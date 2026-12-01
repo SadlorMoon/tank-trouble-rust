@@ -1,0 +1,28 @@
+//! 原创坦克迷宫的确定性无头逻辑底座。
+
+#![forbid(unsafe_code)]
+
+pub mod battle;
+pub mod bullet;
+pub mod config;
+pub mod crate_pickup;
+pub mod math;
+pub mod maze;
+pub mod rng;
+pub mod snapshot;
+pub mod special;
+pub mod tank;
+pub mod weapon;
+
+pub use battle::{Battle, BattleError, Hit, RoundPhase, TickReport};
+pub use bullet::Bullet;
+pub use config::{BattleSettings, MazeOptions};
+pub use math::Point;
+pub use maze::{Cell, DeadEndPenalties, DistanceField, Maze, MazeError, WallHitQuery, WallSegment};
+pub use rng::{GameRng, SplitMix64};
+pub use snapshot::{BulletSnapshot, RenderSnapshot, TankSnapshot};
+pub use tank::{Tank, TankId, TankInput, TankPose};
+
+pub use crate_pickup::CrateSnapshot;
+pub use special::{AimerSnapshot, LaserSnapshot, ProjectileKind, ProjectileSnapshot};
+pub use weapon::WeaponKind;

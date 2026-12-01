@@ -1,0 +1,807 @@
+//! 25 Hz 对战状态。每次成功的步进提交一个 tick。
+
+use std::fmt;
+
+use crate::bullet::{Bullet, BulletStep, MAX_LIVE_BULLETS};
+use crate::config::{BattleSettings, MazeOptions};
+use crate::crate_pickup::CrateSystem;
+use crate::maze::{Cell, Maze, MazeError};
+use crate::rng::{GameRng, SplitMix64};
+use crate::snapshot::RenderSnapshot;
+use crate::special::SpecialWeapons;
+use crate::tank::{Tank, TankId, TankInput, TankPose};
+use crate::weapon::WeaponKind;
+
+pub const AFTERMATH_TICKS: u16 = 125;
+pub const FROZEN_TICKS: u16 = 50;
+pub const RESET_TICKS: u16 = 5;
+pub const END_COUNTDOWN_TICKS: u16 = AFTERMATH_TICKS + FROZEN_TICKS;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RoundPhase {
+    #[default]
+    Playing,
+    Aftermath {
+        ticks_left: u16,
+    },
+    Frozen {
+        ticks_left: u16,
+    },
+    Reset {
+        ticks_left: u16,
+    },
+}
+
+impl RoundPhase {
+    pub const fn end_countdown(self) -> u16 {
+        match self {
+            Self::Playing => END_COUNTDOWN_TICKS,
+            Self::Aftermath { ticks_left } => ticks_left.saturating_add(FROZEN_TICKS),
+            Self::Frozen { ticks_left } => ticks_left,
+            Self::Reset { .. } => 0,
+        }
+    }
+
+    pub const fn frozen(self) -> bool {
+        matches!(self, Self::Frozen { .. } | Self::Reset { .. })
+    }
+
+    pub const fn reset_countdown(self) -> u16 {
+        match self {
+            Self::Reset { ticks_left } => ticks_left,
+            _ => 0,
+        }
+    }
+
+    fn awaiting_result() -> Self {
+        Self::Aftermath {
+            ticks_left: AFTERMATH_TICKS,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BattleError {
+    InvalidSpawn { tank: TankId },
+    InputCount { expected: usize, actual: usize },
+    InvalidTankCount { count: usize },
+    SpawnAreaTooSmall,
+    Maze(MazeError),
+}
+
+impl fmt::Display for BattleError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSpawn { tank } => {
+                write!(formatter, "坦克 {tank} 的出生位姿无效或与墙重叠")
+            }
+            Self::InputCount { expected, actual } => write!(
+                formatter,
+                "每 tick 必须提交 {expected} 份输入，实际收到 {actual} 份"
+            ),
+            Self::InvalidTankCount { count } => {
+                write!(formatter, "对战需要 1 到 3 辆坦克，实际收到 {count} 辆")
+            }
+            Self::SpawnAreaTooSmall => write!(formatter, "连通出生区域至少需要每辆坦克对应两格"),
+            Self::Maze(error) => fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl std::error::Error for BattleError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Maze(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<MazeError> for BattleError {
+    fn from(error: MazeError) -> Self {
+        Self::Maze(error)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hit {
+    pub owner: TankId,
+    pub victim: TankId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TickReport {
+    pub tick: u64,
+    /// 本 tick 的击毁处理顺序为普通弹、激光、其他弹体，各类按创建顺序。
+    pub hits: Vec<Hit>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Battle {
+    maze: Maze,
+    settings: BattleSettings,
+    tick: u64,
+    round_number: u64,
+    phase: RoundPhase,
+    scores: Vec<u64>,
+    fixed_maze: Option<MazeOptions>,
+    rng: SplitMix64,
+    tanks: Vec<Tank>,
+    bullets: Vec<Bullet>,
+    pub(crate) crates: CrateSystem,
+    pub(crate) special: SpecialWeapons,
+}
+
+impl Battle {
+    /// 出生位置必须在迷宫内，位姿为有限数值，并且坦克轮廓不与墙相交。
+    pub fn new(
+        maze: Maze,
+        settings: BattleSettings,
+        spawns: &[TankPose],
+    ) -> Result<Self, BattleError> {
+        Self::from_round(maze, settings, spawns, None, SplitMix64::new(0))
+    }
+
+    /// 用给定种子生成初局。提供选项时，每次重开都沿用给定网格尺寸。
+    pub fn new_random_round(
+        tank_count: usize,
+        settings: BattleSettings,
+        fixed_maze: Option<MazeOptions>,
+        seed: u64,
+    ) -> Result<Self, BattleError> {
+        let mut rng = SplitMix64::new(seed);
+        let (maze, spawns) = Self::generate_round(tank_count, fixed_maze, &mut rng)?;
+        Self::from_round(maze, settings, &spawns, fixed_maze, rng)
+    }
+
+    fn from_round(
+        maze: Maze,
+        settings: BattleSettings,
+        spawns: &[TankPose],
+        fixed_maze: Option<MazeOptions>,
+        mut rng: SplitMix64,
+    ) -> Result<Self, BattleError> {
+        let tanks = Self::spawn_tanks(&maze, spawns)?;
+        let crates = CrateSystem::new(&maze, &tanks, &mut rng);
+        let special = SpecialWeapons::new(tanks.len());
+        Ok(Self {
+            maze,
+            settings,
+            tick: 0,
+            round_number: 1,
+            phase: Self::initial_phase(tanks.len()),
+            scores: vec![0; tanks.len()],
+            fixed_maze,
+            rng,
+            tanks,
+            bullets: Vec::new(),
+            crates,
+            special,
+        })
+    }
+
+    fn initial_phase(tank_count: usize) -> RoundPhase {
+        if tank_count == 1 {
+            RoundPhase::awaiting_result()
+        } else {
+            RoundPhase::Playing
+        }
+    }
+
+    fn validate_tank_count(count: usize) -> Result<(), BattleError> {
+        if (1..=3).contains(&count) {
+            Ok(())
+        } else {
+            Err(BattleError::InvalidTankCount { count })
+        }
+    }
+
+    fn spawn_tanks(maze: &Maze, spawns: &[TankPose]) -> Result<Vec<Tank>, BattleError> {
+        Self::validate_tank_count(spawns.len())?;
+        let mut tanks = Vec::with_capacity(spawns.len());
+        let (width, height) = maze.dimensions();
+        let scale = maze.scale();
+        for (id, &pose) in spawns.iter().enumerate() {
+            let position = pose.position;
+            if !(0.0..f64::from(width) * scale).contains(&position.x)
+                || !(0.0..f64::from(height) * scale).contains(&position.y)
+                || !pose.angle_deg.is_finite()
+            {
+                return Err(BattleError::InvalidSpawn { tank: id });
+            }
+            let tank = Tank::new(id, pose, scale);
+            if tank.is_blocked(maze) {
+                return Err(BattleError::InvalidSpawn { tank: id });
+            }
+            tanks.push(tank);
+        }
+        Ok(tanks)
+    }
+
+    fn generate_round(
+        tank_count: usize,
+        fixed_maze: Option<MazeOptions>,
+        rng: &mut SplitMix64,
+    ) -> Result<(Maze, Vec<TankPose>), BattleError> {
+        Self::validate_tank_count(tank_count)?;
+        let options = fixed_maze.unwrap_or_else(|| MazeOptions {
+            width: 4 + rng.rand_int(9),
+            height: 4 + rng.rand_int(7),
+            ..MazeOptions::default()
+        });
+        let cell_count = u64::from(options.width) * u64::from(options.height);
+        if cell_count < 2 * tank_count as u64 {
+            return Err(BattleError::SpawnAreaTooSmall);
+        }
+        if cell_count > u64::from(u32::MAX) {
+            return Err(BattleError::Maze(MazeError::GridTooLarge));
+        }
+
+        // 小固定网格可能完全分隔。逐迷宫检查连通区并限制重试次数。
+        for _ in 0..128 {
+            let maze = Maze::generate(options, rng)?;
+            let first = rng.rand_int(cell_count as u32) as usize;
+            let mut visited = vec![false; cell_count as usize];
+            let width = options.width as usize;
+            for index in (first..cell_count as usize).chain(0..first) {
+                if visited[index] {
+                    continue;
+                }
+                let cell = Cell::new((index % width) as u32, (index / width) as u32);
+                let mut available = maze.reachable_from(cell);
+                if available.len() < 2 * tank_count {
+                    for cell in available {
+                        visited[cell.x as usize + cell.y as usize * width] = true;
+                    }
+                    continue;
+                }
+                let mut spawns = Vec::with_capacity(tank_count);
+                for _ in 0..tank_count {
+                    let index = rng.rand_int(available.len() as u32) as usize;
+                    let cell = available.swap_remove(index);
+                    let position = maze.cell_center(cell).expect("连通分量中的格子必然有效");
+                    spawns.push(TankPose::new(position, rng.rand_01() * 360.0));
+                }
+                return Ok((maze, spawns));
+            }
+        }
+        Err(BattleError::SpawnAreaTooSmall)
+    }
+
+    /// 重开一个随机回合并保留比分。调用成功后仍处于当前逻辑 tick。
+    pub fn restart_round(&mut self) -> Result<(), BattleError> {
+        let mut rng = self.rng.clone();
+        let (maze, spawns) = Self::generate_round(self.tanks.len(), self.fixed_maze, &mut rng)?;
+        let tanks = Self::spawn_tanks(&maze, &spawns)?;
+        let mut crates = CrateSystem::new(&maze, &tanks, &mut rng);
+        crates.set_enabled(self.crates.enabled());
+        self.special = SpecialWeapons::new(tanks.len());
+        self.crates = crates;
+        self.maze = maze;
+        self.tanks = tanks;
+        self.bullets.clear();
+        self.phase = Self::initial_phase(self.tanks.len());
+        self.round_number += 1;
+        self.rng = rng;
+        Ok(())
+    }
+
+    pub const fn tick(&self) -> u64 {
+        self.tick
+    }
+
+    pub const fn round_number(&self) -> u64 {
+        self.round_number
+    }
+
+    pub const fn phase(&self) -> RoundPhase {
+        self.phase
+    }
+
+    pub fn scores(&self) -> &[u64] {
+        &self.scores
+    }
+
+    pub const fn maze(&self) -> &Maze {
+        &self.maze
+    }
+
+    pub fn tanks(&self) -> &[Tank] {
+        &self.tanks
+    }
+
+    pub fn bullets(&self) -> &[Bullet] {
+        &self.bullets
+    }
+
+    /// 设置道具箱能给出的特殊武器。列举已实现的武器即可，空列表关闭奖池。
+    pub fn set_enabled_specials(&mut self, weapons: &[WeaponKind]) {
+        self.crates.set_enabled(weapons);
+    }
+
+    pub fn enabled_specials(&self) -> &[WeaponKind] {
+        self.crates.enabled()
+    }
+
+    pub fn snapshot(&self) -> RenderSnapshot {
+        RenderSnapshot::capture_battle(self)
+    }
+
+    /// 输入按坦克 ID 排列。移动、拾取、发射，随后推进飞行物。
+    pub fn step(&mut self, inputs: &[TankInput]) -> Result<TickReport, BattleError> {
+        if inputs.len() != self.tanks.len() {
+            return Err(BattleError::InputCount {
+                expected: self.tanks.len(),
+                actual: inputs.len(),
+            });
+        }
+
+        let hits = if self.phase.frozen() {
+            Vec::new()
+        } else {
+            self.step_simulation(inputs)
+        };
+        self.advance_phase()?;
+        self.tick += 1;
+        Ok(TickReport {
+            tick: self.tick,
+            hits,
+        })
+    }
+
+    fn advance_phase(&mut self) -> Result<(), BattleError> {
+        self.phase = match self.phase {
+            RoundPhase::Playing
+                if self.tanks.iter().filter(|tank| tank.is_alive()).count() <= 1 =>
+            {
+                RoundPhase::awaiting_result()
+            }
+            RoundPhase::Playing => RoundPhase::Playing,
+            RoundPhase::Aftermath { ticks_left: 1 } => {
+                let mut survivors = self.tanks.iter().filter(|tank| tank.is_alive());
+                if let (Some(winner), None) = (survivors.next(), survivors.next()) {
+                    self.scores[winner.id()] += 1;
+                }
+                RoundPhase::Frozen {
+                    ticks_left: FROZEN_TICKS,
+                }
+            }
+            RoundPhase::Aftermath { ticks_left } => RoundPhase::Aftermath {
+                ticks_left: ticks_left - 1,
+            },
+            RoundPhase::Frozen { ticks_left: 1 } => RoundPhase::Reset {
+                ticks_left: RESET_TICKS,
+            },
+            RoundPhase::Frozen { ticks_left } => RoundPhase::Frozen {
+                ticks_left: ticks_left - 1,
+            },
+            RoundPhase::Reset { ticks_left: 1 } => return self.restart_round(),
+            RoundPhase::Reset { ticks_left } => RoundPhase::Reset {
+                ticks_left: ticks_left - 1,
+            },
+        };
+        Ok(())
+    }
+
+    fn step_simulation(&mut self, inputs: &[TankInput]) -> Vec<Hit> {
+        for (tank, &input) in self.tanks.iter_mut().zip(inputs) {
+            if tank.is_alive() {
+                tank.advance(&self.maze, input, self.settings.use_smooth_collision);
+            }
+        }
+        self.crates
+            .advance(&self.maze, &mut self.tanks, &mut self.rng);
+        for (tank, &input) in self.tanks.iter_mut().zip(inputs) {
+            let pulled = input.fire && !tank.trigger_pressed;
+            tank.trigger_pressed = input.fire;
+            if pulled && tank.is_alive() && tank.weapon() == WeaponKind::Bullet {
+                let active = self
+                    .bullets
+                    .iter()
+                    .filter(|bullet| bullet.owner() == tank.id())
+                    .count();
+                if active < self.settings.max_bullets.min(MAX_LIVE_BULLETS) {
+                    self.bullets.extend(Bullet::fire(tank, &self.maze));
+                }
+            }
+            self.special
+                .handle_trigger(tank, &self.maze, pulled, input.fire, &mut self.rng);
+        }
+
+        let mut hits = Vec::new();
+        let tanks = &mut self.tanks;
+        self.bullets
+            .retain_mut(|bullet| match bullet.advance(&self.maze, tanks) {
+                BulletStep::Active => true,
+                BulletStep::Expired => false,
+                BulletStep::Hit(victim) => {
+                    tanks[victim].alive = false;
+                    hits.push(Hit {
+                        owner: bullet.owner(),
+                        victim,
+                    });
+                    false
+                }
+            });
+        self.special
+            .advance(&self.maze, tanks, &mut self.rng, &mut hits);
+        hits
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cell, Point};
+
+    fn corridor(width: u32) -> Maze {
+        let passages: Vec<_> = (1..width)
+            .map(|x| (Cell::new(x - 1, 0), Cell::new(x, 0)))
+            .collect();
+        Maze::from_passages(width, 1, &passages).unwrap()
+    }
+
+    #[test]
+    fn a_reflected_shot_can_hit_its_owner() {
+        let maze = corridor(1);
+        let spawn = TankPose::new(maze.cell_center(Cell::new(0, 0)).unwrap(), 0.0);
+        let mut battle = Battle::new(maze, BattleSettings::default(), &[spawn]).unwrap();
+        let fire = TankInput {
+            fire: true,
+            ..TankInput::default()
+        };
+        assert!(battle.step(&[fire]).unwrap().hits.is_empty());
+        assert_eq!(battle.bullets().len(), 1);
+        let hit = (0..8).find_map(|_| battle.step(&[fire]).unwrap().hits.first().copied());
+        assert_eq!(
+            hit,
+            Some(Hit {
+                owner: 0,
+                victim: 0
+            })
+        );
+        assert!(!battle.tanks()[0].is_alive());
+        assert!(battle.bullets().is_empty());
+        battle.step(&[TankInput::default()]).unwrap();
+        battle.step(&[fire]).unwrap();
+        assert!(battle.bullets().is_empty());
+    }
+
+    #[test]
+    fn muzzle_inside_a_wall_cannot_skip_the_wall() {
+        let maze = corridor(1);
+        let s = maze.scale();
+        let edge = maze.wall_thickness() / 2.0;
+        let spawn = TankPose::new(Point::new(s / 2.0, edge + 0.26 * s), 0.0);
+        let tank = Tank::new(0, spawn, s);
+        assert!(Bullet::fire(&tank, &maze).is_none());
+    }
+
+    #[test]
+    fn five_live_bullets_per_tank_and_expiration_reopens_capacity() {
+        let maze = corridor(64);
+        let spawns = [
+            TankPose::new(maze.cell_center(Cell::new(31, 0)).unwrap(), 270.0),
+            TankPose::new(maze.cell_center(Cell::new(32, 0)).unwrap(), 90.0),
+        ];
+        let mut battle = Battle::new(
+            maze,
+            BattleSettings {
+                max_bullets: usize::MAX,
+                ..BattleSettings::default()
+            },
+            &spawns,
+        )
+        .unwrap();
+        let fire = [TankInput {
+            fire: true,
+            ..TankInput::default()
+        }; 2];
+        let idle = [TankInput::default(); 2];
+        for presses in 1..=6 {
+            battle.step(&fire).unwrap();
+            battle.step(&fire).unwrap();
+            battle.step(&idle).unwrap();
+            for id in 0..2 {
+                let count = battle
+                    .bullets()
+                    .iter()
+                    .filter(|shot| shot.owner() == id)
+                    .count();
+                assert_eq!(count, presses.min(5));
+            }
+        }
+        for _ in 0..250 {
+            assert!(battle.step(&idle).unwrap().hits.is_empty());
+        }
+        assert!(battle.bullets().is_empty());
+        battle.step(&fire).unwrap();
+        assert_eq!(battle.bullets().len(), 2);
+    }
+
+    #[test]
+    fn hit_removes_the_round_and_credits_the_first_live_target() {
+        let maze = corridor(3);
+        let mut spawns = [TankPose::new(Point::new(0.0, 0.0), 0.0); 3];
+        spawns[0] = TankPose::new(maze.cell_center(Cell::new(0, 0)).unwrap(), 90.0);
+        spawns[1] = TankPose::new(maze.cell_center(Cell::new(1, 0)).unwrap(), 0.0);
+        spawns[2] = spawns[1];
+        let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+
+        for victim in [1, 2] {
+            let mut inputs = [TankInput::default(); 3];
+            inputs[0].fire = true;
+            assert!(battle.step(&inputs).unwrap().hits.is_empty());
+            inputs[0].fire = false;
+            let mut hits = Vec::new();
+            for _ in 0..8 {
+                hits.extend(battle.step(&inputs).unwrap().hits);
+            }
+            assert_eq!(hits, [Hit { owner: 0, victim }]);
+            assert!(battle.bullets().is_empty());
+            assert!(!battle.tanks()[victim].is_alive());
+        }
+    }
+
+    #[test]
+    fn rejects_bad_spawn_and_input_count_without_advancing() {
+        let maze = corridor(1);
+        for spawn in [
+            TankPose::new(Point::new(0.0, 0.0), 0.0),
+            TankPose::new(Point::new(f64::NAN, 0.0), 0.0),
+            TankPose::new(maze.cell_center(Cell::new(0, 0)).unwrap(), f64::INFINITY),
+        ] {
+            assert_eq!(
+                Battle::new(maze.clone(), BattleSettings::default(), &[spawn]),
+                Err(BattleError::InvalidSpawn { tank: 0 })
+            );
+        }
+        let spawn = TankPose::new(maze.cell_center(Cell::new(0, 0)).unwrap(), 0.0);
+        let mut battle = Battle::new(maze, BattleSettings::default(), &[spawn]).unwrap();
+        let initial = battle.clone();
+        assert_eq!(
+            battle.step(&[]),
+            Err(BattleError::InputCount {
+                expected: 1,
+                actual: 0
+            })
+        );
+        assert_eq!(battle, initial);
+    }
+
+    #[test]
+    fn snapshots_keep_old_values_and_steps_replay_from_same_inputs() {
+        let maze = corridor(8);
+        let spawn = TankPose::new(maze.cell_center(Cell::new(3, 0)).unwrap(), 90.0);
+        let mut battle = Battle::new(maze, BattleSettings::default(), &[spawn]).unwrap();
+        let mut replay = battle.clone();
+        let initial = battle.snapshot();
+        for step in 0..48 {
+            let input = [TankInput {
+                forward: step % 3 == 0,
+                right: step % 5 == 0,
+                fire: step % 7 == 0,
+                ..TankInput::default()
+            }];
+            assert_eq!(battle.step(&input), replay.step(&input));
+            assert_eq!(battle.snapshot(), replay.snapshot());
+            if step == 0 {
+                assert_eq!(battle.snapshot().bullets()[0].owner, 0);
+            }
+        }
+        assert_eq!(initial.tick(), 0);
+        assert_eq!(initial.tanks()[0].pose, spawn);
+        assert!(initial.bullets().is_empty());
+        assert_eq!(battle.tick(), 48);
+    }
+
+    #[test]
+    fn score_is_awarded_once_after_125_live_ticks_and_reset_follows_50_plus_5_ticks() {
+        let maze = corridor(64);
+        let spawn = TankPose::new(maze.cell_center(Cell::new(26, 0)).unwrap(), 90.0);
+        let mut battle = Battle::new(maze, BattleSettings::default(), &[spawn]).unwrap();
+        let idle = [TankInput::default()];
+        assert_eq!(battle.snapshot().end_countdown(), 175);
+        assert!(!battle.snapshot().frozen());
+        for tick in 1..125 {
+            battle.step(&idle).unwrap();
+            assert_eq!(battle.phase().end_countdown(), 175 - tick);
+            assert_eq!(battle.scores(), &[0]);
+        }
+
+        let drive_and_fire = [TankInput {
+            forward: true,
+            fire: true,
+            ..TankInput::default()
+        }];
+        battle.step(&drive_and_fire).unwrap();
+        let frozen = battle.snapshot();
+        assert_eq!(frozen.end_countdown(), 50);
+        assert!(frozen.frozen());
+        assert_eq!(frozen.tanks()[0].score, 1);
+        assert_eq!(frozen.tanks()[0].live_bullets, 1);
+        assert_ne!(frozen.tanks()[0].pose, spawn);
+        let shot_lifetime = battle.bullets()[0].ticks_left();
+
+        for tick in 1..=50 {
+            battle.step(&drive_and_fire).unwrap();
+            let frame = battle.snapshot();
+            assert_eq!(frame.round_number(), 1);
+            assert_eq!(frame.end_countdown(), 50 - tick);
+            assert!(frame.frozen());
+            assert_eq!(frame.tanks(), frozen.tanks());
+            assert_eq!(frame.bullets(), frozen.bullets());
+            assert_eq!(battle.bullets()[0].ticks_left(), shot_lifetime);
+        }
+        for left in (1..=5).rev() {
+            let frame = battle.snapshot();
+            assert_eq!(frame.reset_countdown(), left);
+            assert_eq!(frame.round_number(), 1);
+            assert_eq!(frame.tanks(), frozen.tanks());
+            battle.step(&drive_and_fire).unwrap();
+        }
+
+        let next = battle.snapshot();
+        assert_eq!(next.tick(), 180);
+        assert_eq!(next.round_number(), 2);
+        assert_eq!(next.end_countdown(), 175);
+        assert!(!next.frozen());
+        assert_eq!(next.tanks()[0].score, 1);
+        assert_eq!(next.tanks()[0].live_bullets, 0);
+        assert_ne!(next.dimensions(), frozen.dimensions());
+    }
+
+    #[test]
+    fn second_projectile_can_draw_the_round_during_aftermath() {
+        let maze = corridor(4);
+        let spawns = [
+            TankPose::new(maze.cell_center(Cell::new(1, 0)).unwrap(), 90.0),
+            TankPose::new(maze.cell_center(Cell::new(2, 0)).unwrap(), 270.0),
+        ];
+        let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+        let fire = TankInput {
+            fire: true,
+            ..TankInput::default()
+        };
+        let idle = TankInput::default();
+        assert_eq!(battle.phase(), RoundPhase::Playing);
+        battle.step(&[fire, idle]).unwrap();
+        battle.step(&[idle, fire]).unwrap();
+
+        let first = (0..10).find_map(|_| {
+            let report = battle.step(&[idle, idle]).unwrap();
+            report.hits.first().copied()
+        });
+        assert_eq!(
+            first,
+            Some(Hit {
+                owner: 0,
+                victim: 1
+            })
+        );
+        assert_eq!(battle.phase().end_countdown(), 175);
+        assert!(!battle.tanks()[1].is_alive());
+        assert!(battle.tanks()[0].is_alive());
+        let report = battle.step(&[idle, idle]).unwrap();
+        assert_eq!(
+            report.hits,
+            [Hit {
+                owner: 1,
+                victim: 0
+            }]
+        );
+        assert_eq!(battle.phase().end_countdown(), 174);
+        assert!(battle.tanks().iter().all(|tank| !tank.is_alive()));
+        for _ in 0..124 {
+            battle.step(&[idle, idle]).unwrap();
+        }
+        assert_eq!(battle.phase(), RoundPhase::Frozen { ticks_left: 50 });
+        assert_eq!(battle.scores(), &[0, 0]);
+    }
+
+    #[test]
+    fn special_snapshot_freezes_and_restart_clears_projectiles_but_keeps_pool() {
+        let maze = corridor(32);
+        let start = TankPose::new(maze.cell_center(Cell::new(5, 0)).unwrap(), 90.0);
+        let mut battle = Battle::new(maze, BattleSettings::default(), &[start]).unwrap();
+        battle.set_enabled_specials(&[WeaponKind::Mine, WeaponKind::Laser]);
+        assert_eq!(battle.enabled_specials(), &[WeaponKind::Laser]);
+        battle.tanks[0].set_weapon(WeaponKind::Laser);
+        assert_eq!(battle.snapshot().aimers().len(), 1);
+        assert_eq!(battle.snapshot().tanks()[0].collision_points.len(), 23);
+        let idle = [TankInput::default()];
+        for _ in 1..AFTERMATH_TICKS {
+            battle.step(&idle).unwrap();
+        }
+        battle
+            .step(&[TankInput {
+                fire: true,
+                ..idle[0]
+            }])
+            .unwrap();
+        let frame = battle.snapshot();
+        assert!(frame.frozen());
+        assert_eq!(frame.lasers().len(), 1);
+        assert_eq!(frame.tanks()[0].live_bullets, 1);
+        assert!(frame.aimers().is_empty());
+        battle.step(&idle).unwrap();
+        assert_eq!(battle.snapshot().lasers(), frame.lasers());
+        battle.restart_round().unwrap();
+        let restarted = battle.snapshot();
+        assert!(restarted.lasers().is_empty() && restarted.aimers().is_empty());
+        assert!(restarted.crates().is_empty() && restarted.projectiles().is_empty());
+        assert_eq!(restarted.tanks()[0].weapon, WeaponKind::Bullet);
+        assert_eq!(restarted.tanks()[0].live_bullets, 0);
+        assert_eq!(battle.enabled_specials(), &[WeaponKind::Laser]);
+    }
+
+    #[test]
+    fn random_rounds_are_seeded_with_distinct_connected_spawn_cells() {
+        for count in 1..=3 {
+            for seed in 0..12 {
+                let mut left =
+                    Battle::new_random_round(count, BattleSettings::default(), None, seed).unwrap();
+                let mut right = left.clone();
+                for _ in 0..3 {
+                    let (width, height) = left.maze().dimensions();
+                    assert!((4..=12).contains(&width));
+                    assert!((4..=10).contains(&height));
+
+                    let scale = left.maze().scale();
+                    let mut cells = Vec::new();
+                    for tank in left.tanks() {
+                        let pose = tank.pose();
+                        let cell = Cell::new(
+                            (pose.position.x / scale) as u32,
+                            (pose.position.y / scale) as u32,
+                        );
+                        assert!((0.0..360.0).contains(&pose.angle_deg));
+                        assert!(!cells.contains(&cell));
+                        assert_eq!(left.maze().cell_center(cell), Some(pose.position));
+                        let snapshot = left.snapshot();
+                        assert_eq!(
+                            snapshot.tanks()[tank.id()].collision_points,
+                            tank.collision_points()
+                        );
+                        cells.push(cell);
+                    }
+                    let reachable = left.maze().reachable_from(cells[0]);
+                    assert!(reachable.len() >= 2 * count);
+                    assert!(cells.iter().all(|cell| reachable.contains(cell)));
+                    left.restart_round().unwrap();
+                    right.restart_round().unwrap();
+                    assert_eq!(left, right);
+                }
+                assert_eq!(left.tick(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_maze_size_is_preserved_and_invalid_round_settings_return_errors() {
+        let tiny = Some(MazeOptions {
+            width: 1,
+            height: 2,
+            ..MazeOptions::default()
+        });
+        assert_eq!(
+            Battle::new_random_round(2, BattleSettings::default(), tiny, 10),
+            Err(BattleError::SpawnAreaTooSmall)
+        );
+        assert_eq!(
+            Battle::new_random_round(4, BattleSettings::default(), None, 10),
+            Err(BattleError::InvalidTankCount { count: 4 })
+        );
+        let options = Some(MazeOptions {
+            width: 3,
+            height: 2,
+            ..MazeOptions::default()
+        });
+        let mut battle =
+            Battle::new_random_round(3, BattleSettings::default(), options, 10).unwrap();
+        battle.restart_round().unwrap();
+        assert_eq!(battle.maze().dimensions(), (3, 2));
+        assert_eq!(battle.round_number(), 2);
+        assert_eq!(battle.scores(), &[0, 0, 0]);
+    }
+}

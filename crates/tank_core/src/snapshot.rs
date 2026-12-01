@@ -1,0 +1,205 @@
+//! 无头核心向表现层提供的只读数据。
+
+use std::sync::Arc;
+
+use crate::battle::{Battle, RoundPhase};
+use crate::math::Point;
+use crate::maze::{Maze, WallSegment};
+use crate::special::aimer;
+use crate::tank::{TankId, TankPose};
+use crate::{AimerSnapshot, CrateSnapshot, LaserSnapshot, ProjectileSnapshot, WeaponKind};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TankSnapshot {
+    pub id: TankId,
+    pub pose: TankPose,
+    pub alive: bool,
+    pub score: u64,
+    pub live_bullets: usize,
+    pub collision_points: Vec<Point>,
+    pub weapon: WeaponKind,
+    pub tank_scale: f64,
+    pub hull: [Point; 4],
+    pub turret: [Point; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BulletSnapshot {
+    pub owner: TankId,
+    pub position: Point,
+    pub velocity: Point,
+}
+
+/// 一个逻辑 tick 对应的表现数据。墙段以不可变切片共享。
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenderSnapshot {
+    tick: u64,
+    round_number: u64,
+    phase: RoundPhase,
+    dimensions: (u32, u32),
+    scale: f64,
+    wall_thickness: f64,
+    walls: Arc<[WallSegment]>,
+    tanks: Vec<TankSnapshot>,
+    bullets: Vec<BulletSnapshot>,
+    crates: Vec<CrateSnapshot>,
+    projectiles: Vec<ProjectileSnapshot>,
+    lasers: Vec<LaserSnapshot>,
+    aimers: Vec<AimerSnapshot>,
+}
+
+impl RenderSnapshot {
+    /// `tick` 由调用方的固定步长模拟提供，初态约定为零。
+    pub fn capture(maze: &Maze, tick: u64) -> Self {
+        Self {
+            tick,
+            round_number: 0,
+            phase: RoundPhase::Playing,
+            dimensions: maze.dimensions(),
+            scale: maze.scale(),
+            wall_thickness: maze.wall_thickness(),
+            walls: maze.shared_wall_segments(),
+            tanks: Vec::new(),
+            bullets: Vec::new(),
+            crates: Vec::new(),
+            projectiles: Vec::new(),
+            lasers: Vec::new(),
+            aimers: Vec::new(),
+        }
+    }
+
+    pub fn capture_battle(battle: &Battle) -> Self {
+        let mut snapshot = Self::capture(battle.maze(), battle.tick());
+        snapshot.round_number = battle.round_number();
+        snapshot.phase = battle.phase();
+        snapshot.tanks = battle
+            .tanks()
+            .iter()
+            .map(|tank| {
+                let [hull, turret] = tank.hitbox_corners();
+                TankSnapshot {
+                    id: tank.id(),
+                    pose: tank.pose(),
+                    alive: tank.is_alive(),
+                    score: battle.scores()[tank.id()],
+                    live_bullets: 0,
+                    collision_points: tank.collision_points(),
+                    weapon: tank.weapon(),
+                    tank_scale: tank.tank_scale(),
+                    hull,
+                    turret,
+                }
+            })
+            .collect();
+        snapshot.bullets = battle
+            .bullets()
+            .iter()
+            .map(|bullet| BulletSnapshot {
+                owner: bullet.owner(),
+                position: bullet.position(),
+                velocity: bullet.velocity(),
+            })
+            .collect();
+        for bullet in &snapshot.bullets {
+            snapshot.tanks[bullet.owner].live_bullets += 1;
+        }
+        snapshot.crates = battle.crates.views().collect();
+        snapshot.projectiles = battle.special.projectiles().collect();
+        snapshot.lasers = battle.special.lasers().collect();
+        snapshot.aimers = battle
+            .tanks()
+            .iter()
+            .filter(|tank| battle.special.aimer_ready(tank))
+            .filter_map(|tank| aimer(tank, battle.maze()))
+            .collect();
+        for owner in battle.special.live_owners() {
+            snapshot.tanks[owner].live_bullets += 1;
+        }
+        snapshot
+    }
+
+    pub const fn tick(&self) -> u64 {
+        self.tick
+    }
+
+    pub const fn round_number(&self) -> u64 {
+        self.round_number
+    }
+
+    pub const fn phase(&self) -> RoundPhase {
+        self.phase
+    }
+
+    pub const fn end_countdown(&self) -> u16 {
+        self.phase.end_countdown()
+    }
+
+    pub const fn frozen(&self) -> bool {
+        self.phase.frozen()
+    }
+
+    pub const fn reset_countdown(&self) -> u16 {
+        self.phase.reset_countdown()
+    }
+
+    pub const fn dimensions(&self) -> (u32, u32) {
+        self.dimensions
+    }
+
+    pub const fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    pub const fn wall_thickness(&self) -> f64 {
+        self.wall_thickness
+    }
+
+    pub fn wall_segments(&self) -> &[WallSegment] {
+        &self.walls
+    }
+
+    pub fn tanks(&self) -> &[TankSnapshot] {
+        &self.tanks
+    }
+
+    pub fn bullets(&self) -> &[BulletSnapshot] {
+        &self.bullets
+    }
+    pub fn crates(&self) -> &[CrateSnapshot] {
+        &self.crates
+    }
+    pub fn projectiles(&self) -> &[ProjectileSnapshot] {
+        &self.projectiles
+    }
+    pub fn lasers(&self) -> &[LaserSnapshot] {
+        &self.lasers
+    }
+    pub fn aimers(&self) -> &[AimerSnapshot] {
+        &self.aimers
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_shares_immutable_geometry_and_survives_the_maze() {
+        let maze = Maze::from_passages(1, 1, &[]).unwrap();
+        let first = RenderSnapshot::capture(&maze, 0);
+        let later = RenderSnapshot::capture(&maze, 25);
+        assert_eq!(first.tick(), 0);
+        assert_eq!(later.tick(), 25);
+        assert_eq!(first.dimensions(), (1, 1));
+        assert_eq!(first.scale(), maze.scale());
+        assert_eq!(first.wall_thickness(), maze.wall_thickness());
+        assert!(std::ptr::eq(first.wall_segments(), maze.wall_segments()));
+        assert!(std::ptr::eq(first.wall_segments(), later.wall_segments()));
+
+        drop(maze);
+        assert_eq!(first.wall_segments().len(), 4);
+        assert!(first.wall_segments().iter().any(|wall| {
+            wall.start() == Point::new(0.0, 0.0) && wall.end() == Point::new(first.scale(), 0.0)
+        }));
+    }
+}

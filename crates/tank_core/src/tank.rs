@@ -1,0 +1,595 @@
+//! 原创坦克的输入、局部几何和固定步长移动。
+
+use crate::math::{Aabb, Point};
+use crate::maze::{Maze, WallHitQuery};
+
+use crate::weapon::WeaponKind;
+
+pub const STEPS: usize = 5;
+pub const FORWARD_SPEED: f64 = 4.0;
+pub const REVERSE_SPEED: f64 = 2.5;
+pub const TURN_SPEED_DEG: f64 = 10.0;
+pub const SMOOTH_ROUNDS: usize = 2;
+pub const HULL_HALF_WIDTH: f64 = 30.5;
+pub const HULL_HALF_HEIGHT: f64 = 40.5;
+pub const TANK_SCALE_FACTOR: f64 = 0.55;
+
+const HULL: Aabb = Aabb::new(
+    Point::new(-HULL_HALF_WIDTH, -HULL_HALF_HEIGHT),
+    Point::new(HULL_HALF_WIDTH, HULL_HALF_HEIGHT),
+);
+const HIT_BOUNDARY_TOLERANCE: f64 = 1e-10;
+
+const REAR: [Point; 5] = [
+    Point::new(-30.5, 40.5),
+    Point::new(-15.25, 40.5),
+    Point::new(0.0, 40.5),
+    Point::new(15.25, 40.5),
+    Point::new(30.5, 40.5),
+];
+const RIGHT: [Point; 5] = [
+    Point::new(30.5, -27.0),
+    Point::new(30.5, -13.5),
+    Point::new(30.5, 0.0),
+    Point::new(30.5, 13.5),
+    Point::new(30.5, 27.0),
+];
+const LEFT: [Point; 5] = [
+    Point::new(-30.5, -27.0),
+    Point::new(-30.5, -13.5),
+    Point::new(-30.5, 0.0),
+    Point::new(-30.5, 13.5),
+    Point::new(-30.5, 27.0),
+];
+
+/// 默认武器的 21 个未缩放局部探针，依次为前、后、右、左。
+pub const COLLISION_SAMPLES: [Point; 21] = {
+    let (front, _) = WeaponKind::Bullet.front_samples();
+    [
+        front[0], front[1], front[2], front[3], front[4], front[5], REAR[0], REAR[1], REAR[2],
+        REAR[3], REAR[4], RIGHT[0], RIGHT[1], RIGHT[2], RIGHT[3], RIGHT[4], LEFT[0], LEFT[1],
+        LEFT[2], LEFT[3], LEFT[4],
+    ]
+};
+
+/// 一个 tick 的玩家输入。鼠标或其他设备可在核心外转换为同一组动作。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TankInput {
+    pub forward: bool,
+    pub backward: bool,
+    pub left: bool,
+    pub right: bool,
+    pub fire: bool,
+}
+
+/// 位置使用迷宫局部坐标，角度使用 0° 朝上、顺时针增加的约定。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TankPose {
+    pub position: Point,
+    pub angle_deg: f64,
+}
+
+impl TankPose {
+    pub const fn new(position: Point, angle_deg: f64) -> Self {
+        Self {
+            position,
+            angle_deg,
+        }
+    }
+
+    fn translated(self, delta: Point, fraction: f64) -> Self {
+        Self::new(self.position.offset(delta, fraction), self.angle_deg)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TankTransform {
+    pose: TankPose,
+    scale: f64,
+    right: Point,
+}
+
+impl TankTransform {
+    fn new(pose: TankPose, scale: f64) -> Self {
+        let (sin, cos) = pose.angle_deg.to_radians().sin_cos();
+        Self {
+            pose,
+            scale,
+            right: Point::new(cos, sin),
+        }
+    }
+
+    fn forward(self) -> Point {
+        Point::new(self.right.y, -self.right.x)
+    }
+
+    fn to_world(self, local: Point) -> Point {
+        // 本地 Y 向下，世界位置为 center + local.x * right - local.y * forward。
+        self.pose
+            .position
+            .offset(self.right, local.x * self.scale)
+            .offset(self.forward(), -local.y * self.scale)
+    }
+
+    fn local_vector(self, world: Point) -> Point {
+        Point::new(
+            (world.x * self.right.x + world.y * self.right.y) / self.scale,
+            (world.y * self.right.x - world.x * self.right.y) / self.scale,
+        )
+    }
+
+    fn to_local(self, world: Point) -> Point {
+        self.local_vector(world.offset(self.pose.position, -1.0))
+    }
+}
+
+/// 坦克 ID 是其在对战出生列表中的固定索引。
+pub type TankId = usize;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tank {
+    id: TankId,
+    scale: f64,
+    pose: TankPose,
+    weapon: WeaponKind,
+    pub(crate) alive: bool,
+    pub(crate) trigger_pressed: bool,
+}
+
+impl Tank {
+    pub(crate) fn new(id: TankId, mut pose: TankPose, scale: f64) -> Self {
+        pose.angle_deg = pose.angle_deg.rem_euclid(360.0);
+        Self {
+            id,
+            scale,
+            pose,
+            weapon: WeaponKind::Bullet,
+            alive: true,
+            trigger_pressed: false,
+        }
+    }
+
+    pub const fn id(&self) -> TankId {
+        self.id
+    }
+
+    pub const fn pose(&self) -> TankPose {
+        self.pose
+    }
+
+    pub const fn is_alive(&self) -> bool {
+        self.alive
+    }
+
+    pub const fn weapon(&self) -> WeaponKind {
+        self.weapon
+    }
+
+    pub(crate) fn set_weapon(&mut self, weapon: WeaponKind) {
+        self.weapon = weapon;
+    }
+
+    pub fn tank_scale(&self) -> f64 {
+        TANK_SCALE_FACTOR * self.scale / 100.0
+    }
+
+    /// 将未缩放的坦克局部点转换为迷宫局部坐标。
+    pub fn local_to_global(&self, point: Point) -> Point {
+        TankTransform::new(self.pose, self.tank_scale()).to_world(point)
+    }
+
+    fn samples(&self) -> impl Iterator<Item = Point> {
+        let (front, count) = self.weapon.front_samples();
+        front
+            .into_iter()
+            .take(count)
+            .chain(REAR)
+            .chain(RIGHT)
+            .chain(LEFT)
+    }
+
+    /// 返回当前武器的探针，依次为前、后、右、左。
+    pub fn collision_points(&self) -> Vec<Point> {
+        let transform = TankTransform::new(self.pose, self.tank_scale());
+        self.samples()
+            .map(|point| transform.to_world(point))
+            .collect()
+    }
+
+    fn hit_shapes(&self) -> [Aabb; 2] {
+        [HULL, self.weapon.turret()]
+    }
+
+    pub(crate) fn hitbox_corners(&self) -> [[Point; 4]; 2] {
+        let transform = TankTransform::new(self.pose, self.tank_scale());
+        self.hit_shapes()
+            .map(|shape| shape.corners().map(|point| transform.to_world(point)))
+    }
+
+    pub(crate) fn world_aabb(&self) -> Aabb {
+        let transform = TankTransform::new(self.pose, self.tank_scale());
+        let mut min = self.pose.position;
+        let mut max = min;
+        let profile = self
+            .weapon
+            .turret_outline()
+            .iter()
+            .map(|&(x, y)| Point::new(x, y));
+        for point in HULL.corners().into_iter().chain(profile) {
+            let p = transform.to_world(point);
+            min = Point::new(min.x.min(p.x), min.y.min(p.y));
+            max = Point::new(max.x.max(p.x), max.y.max(p.y));
+        }
+        Aabb::new(min, max)
+    }
+
+    pub fn samples_hit_wall(&self, walls: &(impl WallHitQuery + ?Sized)) -> bool {
+        let transform = TankTransform::new(self.pose, self.tank_scale());
+        self.samples().any(|point| {
+            let world = transform.to_world(point);
+            walls.hit_wall(world.x, world.y)
+        })
+    }
+
+    /// 精确到边界的底盘矩形与当前炮塔轮廓的并集。
+    pub fn contains(&self, point: Point) -> bool {
+        let local = TankTransform::new(self.pose, self.tank_scale()).to_local(point);
+        HULL.padded(HIT_BOUNDARY_TOLERANCE).contains(local)
+            || (self
+                .weapon
+                .turret()
+                .padded(HIT_BOUNDARY_TOLERANCE)
+                .contains(local)
+                && self.turret_contains(local))
+    }
+
+    fn turret_edges(&self) -> impl Iterator<Item = (Point, Point)> {
+        let contour = self.weapon.turret_outline();
+        contour
+            .iter()
+            .zip(contour.iter().cycle().skip(1))
+            .map(|(&(ax, ay), &(bx, by))| (Point::new(ax, ay), Point::new(bx, by)))
+    }
+
+    fn turret_contains(&self, p: Point) -> bool {
+        let mut inside = false;
+        for (a, b) in self.turret_edges() {
+            if crate::math::squared_distance_to_line(a, b, p) <= HIT_BOUNDARY_TOLERANCE.powi(2) {
+                return true;
+            }
+            if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y) {
+                inside = !inside;
+            }
+        }
+        inside
+    }
+
+    pub(crate) fn first_hit(&self, from: Point, delta: Point) -> Option<f64> {
+        let transform = TankTransform::new(self.pose, self.tank_scale());
+        let local = transform.to_local(from);
+        let delta = transform.local_vector(delta);
+        let hull_hit = HULL
+            .padded(HIT_BOUNDARY_TOLERANCE)
+            .segment_entry(local, delta)
+            .map(|entry| entry.time.max(0.0));
+        let turret_hit = self
+            .weapon
+            .turret()
+            .padded(HIT_BOUNDARY_TOLERANCE)
+            .segment_entry(local, delta)
+            .and_then(|_| {
+                if self.turret_contains(local) {
+                    return Some(0.0);
+                }
+                self.turret_edges()
+                    .filter_map(|(a, b)| segment_crossing(local, delta, a, b))
+                    .min_by(f64::total_cmp)
+            });
+        hull_hit
+            .into_iter()
+            .chain(turret_hit)
+            .min_by(f64::total_cmp)
+    }
+
+    pub(crate) fn forward(&self) -> Point {
+        TankTransform::new(self.pose, self.tank_scale()).forward()
+    }
+
+    pub(crate) fn is_blocked(&self, maze: &Maze) -> bool {
+        let scale = self.tank_scale();
+        let transform = TankTransform::new(self.pose, scale);
+        self.samples_hit_wall(maze)
+            || self.hit_shapes().iter().any(|shape| {
+                let (center, half) = shape.center_and_half();
+                maze.overlaps_rotated(
+                    transform.to_world(center),
+                    Point::new(half.x * scale, half.y * scale),
+                    transform.right,
+                )
+            })
+    }
+
+    fn group_blocked(&self, maze: &Maze, pose: TankPose, points: &[Point], expansion: f64) -> bool {
+        let transform = TankTransform::new(pose, self.tank_scale());
+        points.iter().any(|point| {
+            let p = transform.to_world(Point::new(point.x * expansion, point.y * expansion));
+            maze.hit_wall(p.x, p.y)
+        })
+    }
+
+    fn try_pose(&mut self, maze: &Maze, pose: TankPose) -> bool {
+        let candidate = TankTransform::new(pose, self.tank_scale());
+        let previous = TankTransform::new(self.pose, self.tank_scale());
+        if maze.cell_at(pose.position).is_none()
+            || self.samples().any(|point| {
+                let p = candidate.to_world(point);
+                if maze.hit_wall(p.x, p.y) {
+                    return true;
+                }
+                // 密集网格的墙可能只有中心线，端点检测外还要检查探针是否跨线。
+                if maze.wall_thickness() == 0.0 {
+                    let before = previous.to_world(point);
+                    return maze
+                        .first_wall_entry(before, p.offset(before, -1.0))
+                        .is_some();
+                }
+                false
+            })
+        {
+            return false;
+        }
+        self.pose = pose;
+        true
+    }
+
+    pub(crate) fn advance(&mut self, maze: &Maze, input: TankInput, smooth: bool) {
+        let unit = (self.scale / 50.0) / STEPS as f64;
+        let forward = FORWARD_SPEED * unit;
+        let reverse = REVERSE_SPEED * unit;
+        let move_step = f64::from(u8::from(input.forward)) * forward
+            - f64::from(u8::from(input.backward)) * reverse;
+        let turn_step =
+            f64::from(i8::from(input.right) - i8::from(input.left)) * TURN_SPEED_DEG / STEPS as f64;
+        let mut bumped = false;
+        for _ in 0..STEPS {
+            if turn_step != 0.0 {
+                let turned = TankPose::new(
+                    self.pose.position,
+                    (self.pose.angle_deg + turn_step).rem_euclid(360.0),
+                );
+                bumped |= !self.try_pose(maze, turned);
+            }
+            if move_step != 0.0 {
+                let advanced = self.pose.translated(self.forward(), move_step);
+                bumped |= !self.try_pose(maze, advanced);
+            }
+        }
+        if smooth && bumped {
+            for _ in 0..SMOOTH_ROUNDS {
+                self.clear_sides(maze, move_step, reverse);
+                self.clear_ends(maze, forward, reverse);
+            }
+        }
+    }
+
+    fn clear_sides(&mut self, maze: &Maze, move_step: f64, reverse: f64) {
+        let left = self.group_blocked(maze, self.pose, &LEFT, 1.4);
+        let right = self.group_blocked(maze, self.pose, &RIGHT, 1.4);
+        let side = f64::from(i8::from(left) - i8::from(right));
+        if side == 0.0 {
+            return;
+        }
+        let transform = TankTransform::new(self.pose, self.tank_scale());
+        let mut correction = self.pose;
+        if move_step == 0.0 {
+            correction = correction.translated(transform.right, side * reverse);
+        } else {
+            let turn = if move_step < 0.0 { -side } else { side };
+            correction.angle_deg =
+                (correction.angle_deg + turn * TURN_SPEED_DEG / STEPS as f64).rem_euclid(360.0);
+        }
+        self.try_pose(maze, correction);
+    }
+
+    fn clear_ends(&mut self, maze: &Maze, forward: f64, reverse: f64) {
+        let (front, count) = self.weapon.front_samples();
+        let front_hit = self.group_blocked(maze, self.pose, &front[..count], 1.1);
+        let rear_hit = self.group_blocked(maze, self.pose, &REAR, 1.1);
+        let transform = TankTransform::new(self.pose, self.tank_scale());
+        let correction = match (front_hit, rear_hit) {
+            (true, false) => self.pose.translated(transform.forward(), -reverse),
+            (false, true) => self.pose.translated(transform.forward(), forward),
+            (true, true) => {
+                let left = self.group_blocked(maze, self.pose, &LEFT, 1.4);
+                let sign = if left { 1.0 } else { -1.0 };
+                self.pose.translated(transform.right, sign * reverse)
+            }
+            (false, false) => return,
+        };
+        self.try_pose(maze, correction);
+    }
+}
+
+// 求飞行线段与轮廓边的交点参数。近共线时以轮廓端点投影处理切边。
+fn segment_crossing(from: Point, delta: Point, a: Point, b: Point) -> Option<f64> {
+    let cross = |p: Point, q: Point| p.x * q.y - p.y * q.x;
+    let edge = b.offset(a, -1.0);
+    let toward = a.offset(from, -1.0);
+    let determinant = cross(delta, edge);
+    let range = -HIT_BOUNDARY_TOLERANCE..=1.0 + HIT_BOUNDARY_TOLERANCE;
+    if determinant.abs() > HIT_BOUNDARY_TOLERANCE {
+        let time = cross(toward, edge) / determinant;
+        let side = cross(toward, delta) / determinant;
+        return (range.contains(&time) && range.contains(&side)).then_some(time.clamp(0.0, 1.0));
+    }
+    let length = delta.x * delta.x + delta.y * delta.y;
+    if length == 0.0 || cross(toward, delta).abs() > HIT_BOUNDARY_TOLERANCE {
+        return None;
+    }
+    [toward, b.offset(from, -1.0)]
+        .into_iter()
+        .map(|p| (p.x * delta.x + p.y * delta.y) / length)
+        .filter(|time| range.contains(time))
+        .map(|time| time.clamp(0.0, 1.0))
+        .min_by(f64::total_cmp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(value: f64, expected: f64) {
+        assert!((value - expected).abs() < 1e-8, "{value} != {expected}");
+    }
+
+    #[test]
+    fn tank_geometry_uses_unscaled_points_and_precise_world_extents() {
+        let tank = Tank::new(0, TankPose::new(Point::new(200.0, 100.0), 90.0), 100.0);
+        let point = tank.local_to_global(Point::new(30.5, -40.5));
+        close(point.x, 222.275);
+        close(point.y, 116.775);
+        assert_eq!(COLLISION_SAMPLES.len(), 21);
+        assert_eq!(
+            tank.collision_points(),
+            COLLISION_SAMPLES.map(|p| tank.local_to_global(p))
+        );
+        assert!(tank.contains(tank.local_to_global(Point::new(8.0, -55.0))));
+        assert!(!tank.contains(tank.local_to_global(Point::new(22.5, -55.0))));
+        assert_eq!(COLLISION_SAMPLES[4], Point::new(-7.5, -77.5 * 11.0 / 16.0));
+    }
+
+    #[test]
+    fn weapon_switch_changes_front_points_and_turret_dimensions() {
+        let mut tank = Tank::new(0, TankPose::new(Point::new(50.0, 50.0), 0.0), 50.0);
+        let widths_and_heights = [
+            (WeaponKind::Laser, 47.9, 87.5, 8),
+            (WeaponKind::Frag, 45.0, 80.0, 6),
+            (WeaponKind::Gatling, 45.0, 89.95, 6),
+            (WeaponKind::Homing, 45.0, 88.05, 6),
+            (WeaponKind::RcMissile, 45.0, 99.0, 6),
+            (WeaponKind::DeathRay, 45.0, 77.75, 6),
+            (WeaponKind::Mine, 57.3, 50.2, 6),
+        ];
+        for (weapon, width, height, count) in widths_and_heights {
+            tank.set_weapon(weapon);
+            let [min, max] = weapon.turret_bounds();
+            close(max.x - min.x, width);
+            close(max.y - min.y, height);
+            let points = tank.collision_points();
+            assert_eq!(points.len(), count + 15);
+            assert_eq!(points[count], tank.local_to_global(REAR[0]));
+            if weapon == WeaponKind::Laser {
+                assert_eq!(
+                    points[6],
+                    tank.local_to_global(Point::new(0.0, -87.5 * 11.5 / 16.0))
+                );
+                assert_eq!(
+                    points[7],
+                    tank.local_to_global(Point::new(0.0, -87.5 * 9.0 / 16.0))
+                );
+                assert_eq!(
+                    points[1],
+                    tank.local_to_global(Point::new(-61.0 / 2.7, -48.6))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn five_substeps_accumulate_exact_speed_and_opposed_inputs() {
+        assert_eq!((STEPS, SMOOTH_ROUNDS), (5, 2));
+        let maze = Maze::from_passages(1, 1, &[]).unwrap();
+        let s = maze.scale();
+        let start = Point::new(s / 2.0, s / 2.0);
+        let mut tank = Tank::new(0, TankPose::new(start, 0.0), s);
+        for (input, expected) in [
+            (
+                TankInput {
+                    forward: true,
+                    ..TankInput::default()
+                },
+                4.0,
+            ),
+            (
+                TankInput {
+                    backward: true,
+                    ..TankInput::default()
+                },
+                1.5,
+            ),
+            (
+                TankInput {
+                    forward: true,
+                    backward: true,
+                    left: true,
+                    right: true,
+                    fire: false,
+                },
+                3.0,
+            ),
+        ] {
+            tank.advance(&maze, input, true);
+            close(tank.pose().position.y, start.y - expected * (s / 50.0));
+            close(tank.pose().angle_deg, 0.0);
+        }
+        tank.advance(
+            &maze,
+            TankInput {
+                forward: true,
+                right: true,
+                ..TankInput::default()
+            },
+            true,
+        );
+        let expected_x = (1..=5)
+            .map(|step| (f64::from(step) * 2.0).to_radians().sin() * 4.0 * (s / 50.0) / 5.0)
+            .sum::<f64>();
+        close(tank.pose().position.x, start.x + expected_x);
+        close(tank.pose().angle_deg, 10.0);
+    }
+
+    #[test]
+    fn substeps_cannot_cross_zero_width_walls_in_dense_grids() {
+        let maze = Maze::from_passages(64, 1, &[]).unwrap();
+        assert_eq!(maze.wall_thickness(), 0.0);
+        let scale = maze.scale();
+        let wall_x = 32.0 * scale;
+        let start = Point::new(wall_x - 0.4 * scale, 0.5 * scale);
+        let mut tank = Tank::new(0, TankPose::new(start, 90.0), scale);
+        for _ in 0..8 {
+            tank.advance(
+                &maze,
+                TankInput {
+                    forward: true,
+                    ..TankInput::default()
+                },
+                false,
+            );
+        }
+        let rightmost = tank
+            .collision_points()
+            .iter()
+            .map(|p| p.x)
+            .fold(0.0, f64::max);
+        assert!((wall_x - 0.016 * scale..wall_x).contains(&rightmost));
+    }
+
+    #[test]
+    fn two_rounds_clear_the_front_without_crossing_the_wall() {
+        let maze = Maze::from_passages(1, 1, &[]).unwrap();
+        let scale = maze.scale();
+        let edge = maze.wall_thickness() / 2.0;
+        let start = Point::new(scale / 2.0, edge + scale * 0.295);
+        let mut hard = Tank::new(0, TankPose::new(start, 0.0), scale);
+        let mut smooth = hard.clone();
+        let input = TankInput {
+            forward: true,
+            ..TankInput::default()
+        };
+        hard.advance(&maze, input, false);
+        smooth.advance(&maze, input, true);
+        assert_eq!(hard.pose().position, start);
+        assert!(smooth.pose().position.y > hard.pose().position.y);
+        assert!(!smooth.samples_hit_wall(&maze));
+    }
+}
