@@ -2,7 +2,7 @@
 
 use crate::equipment::{record_repulsion, repulsion};
 use crate::math::Point;
-use crate::maze::Maze;
+use crate::maze::{Maze, WallHitQuery};
 use crate::tank::{Tank, TankId};
 
 pub const BULLET_MUZZLE_OFFSET: f64 = 4.5 / 16.0;
@@ -36,9 +36,10 @@ pub(crate) fn muzzle(tank: &Tank, scale: f64) -> Point {
 pub(crate) fn clear_muzzle(tank: &Tank, maze: &Maze) -> Option<Point> {
     let center = tank.pose().position;
     let position = muzzle(tank, maze.scale());
-    (!maze.hit_wall(position.x, position.y)
-        && maze
-            .first_wall_entry(center, position.offset(center, -1.0))
+    let walls = maze.drawn_walls();
+    (!walls.hit_wall(position.x, position.y)
+        && walls
+            .first_entry(center, position.offset(center, -1.0))
             .is_none())
     .then_some(position)
 }
@@ -128,10 +129,11 @@ pub(crate) fn bounce_step(
 ) -> Option<(bool, bool)> {
     let previous = *position;
     let zero_width = maze.wall_thickness() == 0.0;
+    let walls = maze.drawn_walls();
     let blocked = |delta: Point| {
         let next = previous.offset(delta, 1.0);
-        maze.hit_wall(next.x, next.y)
-            || (zero_width && maze.first_wall_entry(previous, delta).is_some())
+        walls.hit_wall(next.x, next.y)
+            || (zero_width && walls.first_entry(previous, delta).is_some())
     };
     if !blocked(*step) {
         *position = previous.offset(*step, 1.0);

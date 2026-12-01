@@ -3,9 +3,11 @@
 mod death_ray;
 mod mine;
 
+use crate::battle::retain_existing;
 use crate::bullet::{advance_bouncing, bounce_step, clear_muzzle, first_contact, Shot};
 use crate::equipment::{advance_toros, ToroTrail};
 use crate::math::direction_from_angle_deg;
+use crate::tank::SkidEffects;
 use crate::{GameRng, Hit, Maze, Point, Tank, TankId, TankInput, WeaponKind};
 
 pub use self::death_ray::{
@@ -341,7 +343,7 @@ impl Flight {
             return *left > 0;
         }
         for _ in 0..FRAGHITCHECKINTERVALS {
-            let wall = maze.first_wall_entry(self.position, self.step);
+            let wall = maze.drawn_walls().first_entry(self.position, self.step);
             let shot = Shot {
                 owner: self.owner,
                 deadly: true,
@@ -487,13 +489,14 @@ pub(crate) fn aimer(tank: &Tank, maze: &Maze) -> Option<AimerSnapshot> {
     let start = clear_muzzle(tank, maze)?;
     let length = AIMERLENGTH * (maze.scale() / 50.0);
     let stride = length / AIMERHITCHECKINTERVALS as f64;
+    let walls = maze.logical_walls();
     let mut direction = tank.forward();
     let mut point = start;
     let mut points = vec![start];
     let mut reflection = None;
     for _ in 0..AIMERHITCHECKINTERVALS {
         let delta = Point::new(direction.x * stride, direction.y * stride);
-        if let Some(entry) = maze.first_wall_entry(point, delta) {
+        if let Some(entry) = walls.first_entry(point, delta) {
             let contact = point.offset(delta, entry.time);
             points.push(contact);
             if reflection.is_some() {
@@ -510,7 +513,7 @@ pub(crate) fn aimer(tank: &Tank, maze: &Maze) -> Option<AimerSnapshot> {
             let remaining = (stride * (1.0 - entry.time)).max(1e-9);
             let after = contact.offset(direction, 1e-9);
             let travel = Point::new(direction.x * remaining, direction.y * remaining);
-            if let Some(second) = maze.first_wall_entry(after, travel) {
+            if let Some(second) = walls.first_entry(after, travel) {
                 point = after.offset(travel, second.time);
                 break;
             }
@@ -589,7 +592,16 @@ pub(crate) struct SpecialWeapons {
     death_rays: Vec<DeathRay>,
     mines: Vec<Mine>,
     remote_aim: Vec<Option<Point>>,
+    aimers: Vec<AimerSnapshot>,
     pub(crate) toro_trails: Vec<ToroTrail>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SpecialFrame {
+    flights: usize,
+    lasers: usize,
+    death_rays: usize,
+    mines: usize,
 }
 
 impl SpecialWeapons {
@@ -601,7 +613,17 @@ impl SpecialWeapons {
             death_rays: Vec::new(),
             mines: Vec::new(),
             remote_aim: vec![None; tank_count],
+            aimers: Vec::new(),
             toro_trails: Vec::new(),
+        }
+    }
+
+    pub(crate) fn frame_start(&self) -> SpecialFrame {
+        SpecialFrame {
+            flights: self.flights.len(),
+            lasers: self.lasers.len(),
+            death_rays: self.death_rays.len(),
+            mines: self.mines.len(),
         }
     }
 
@@ -612,7 +634,11 @@ impl SpecialWeapons {
     pub(crate) fn lasers(&self) -> impl Iterator<Item = LaserSnapshot> + '_ {
         self.lasers.iter().map(|beam| LaserSnapshot {
             owner: beam.owner,
-            points: beam.points.clone(),
+            points: if beam.active_ticks == LASERLIFETIME {
+                Vec::new()
+            } else {
+                beam.points.clone()
+            },
         })
     }
 
@@ -654,8 +680,8 @@ impl SpecialWeapons {
         }
     }
 
-    pub(crate) fn steer_remotes(&mut self, inputs: &[TankInput]) {
-        for flight in &mut self.flights {
+    pub(crate) fn steer_remotes(&mut self, inputs: &[TankInput], frame: SpecialFrame) {
+        for flight in &mut self.flights[..frame.flights] {
             flight.steer_remote(inputs[flight.owner], self.remote_aim[flight.owner]);
         }
     }
@@ -672,6 +698,7 @@ impl SpecialWeapons {
     }
 
     pub(crate) fn debug_cancel_weapon(&mut self, id: TankId) {
+        self.aimers.retain(|aimer| aimer.owner != id);
         if let Some(slot) = self.gatling.get_mut(id) {
             *slot = None;
         }
@@ -690,17 +717,35 @@ impl SpecialWeapons {
         tanks: &mut [Tank],
         smooth: bool,
         hits: &mut Vec<Hit>,
+        effects: &mut SkidEffects<'_>,
     ) {
-        advance_toros(maze, tanks, smooth, &mut self.toro_trails, hits);
+        advance_toros(maze, tanks, smooth, &mut self.toro_trails, hits, effects);
     }
 
-    pub(crate) fn aimer_ready(&self, tank: &Tank) -> bool {
+    fn aimer_ready(&self, tank: &Tank) -> bool {
         tank.is_alive()
             && tank.weapon() == WeaponKind::Laser
             && !self
                 .lasers
                 .iter()
                 .any(|laser| laser.owner == tank.id() && laser.active_ticks > 0)
+    }
+
+    pub(crate) fn sample_aimers(&mut self, maze: &Maze, tanks: &[Tank]) {
+        self.aimers = tanks
+            .iter()
+            .filter(|tank| self.aimer_ready(tank))
+            .filter_map(|tank| aimer(tank, maze))
+            .collect();
+    }
+
+    pub(crate) fn aiming_lines<'a>(
+        &'a self,
+        tanks: &'a [Tank],
+    ) -> impl Iterator<Item = &'a AimerSnapshot> + 'a {
+        self.aimers
+            .iter()
+            .filter(|aimer| self.aimer_ready(&tanks[aimer.owner]))
     }
 
     pub(crate) fn live_owners(&self) -> impl Iterator<Item = TankId> + '_ {
@@ -714,11 +759,7 @@ impl SpecialWeapons {
                     .filter(|laser| laser.active_ticks > 0)
                     .map(|laser| laser.owner),
             )
-            .chain(
-                self.death_rays()
-                    .filter(|ray| ray.active_left > 0)
-                    .map(|ray| ray.owner),
-            )
+            .chain(self.death_rays().map(|ray| ray.owner))
             .chain(self.mines().map(|mine| mine.owner))
     }
 
@@ -731,6 +772,7 @@ impl SpecialWeapons {
         rng: &mut impl GameRng,
     ) {
         let id = tank.id();
+        let gatling_existed = self.gatling[id].is_some();
         if !tank.is_alive() {
             self.gatling[id] = None;
             return;
@@ -768,14 +810,16 @@ impl SpecialWeapons {
                         flight.owner == id && matches!(flight.mode, FlightMode::Homing { .. })
                     }) =>
                 {
-                    self.flights.extend(Flight::fire(
+                    let missile = Flight::fire(
                         tank,
                         maze,
                         tank.forward(),
                         FlightMode::Homing {
                             blind_ticks: HOMINGSTARTUPTIME,
                         },
-                    ));
+                    );
+                    tank.missile_launched = missile.is_some();
+                    self.flights.extend(missile);
                 }
                 WeaponKind::RcMissile => {
                     if let Some(existing) = self.flights.iter_mut().find(|flight| {
@@ -794,7 +838,7 @@ impl SpecialWeapons {
                                 cancelled: false,
                             },
                         );
-                        tank.remote_launched = missile.is_some();
+                        tank.missile_launched = missile.is_some();
                         self.flights.extend(missile);
                     }
                 }
@@ -811,7 +855,7 @@ impl SpecialWeapons {
                 _ => {}
             }
         }
-        if let Some(controller) = &mut self.gatling[id] {
+        if let Some(controller) = self.gatling[id].as_mut().filter(|_| gatling_existed) {
             let (active, shot) = controller.advance(tank, maze, held, rng);
             self.flights.extend(shot);
             if !active {
@@ -827,10 +871,12 @@ impl SpecialWeapons {
         tanks: &mut [Tank],
         rng: &mut impl GameRng,
         hits: &mut Vec<Hit>,
+        frame: SpecialFrame,
     ) {
-        self.lasers
-            .retain_mut(|laser| laser.advance(maze, tanks, hits));
-        self.death_rays.retain_mut(|ray| {
+        retain_existing(&mut self.lasers, frame.lasers, |laser| {
+            laser.advance(maze, tanks, hits)
+        });
+        retain_existing(&mut self.death_rays, frame.death_rays, |ray| {
             if ray.advance(maze, tanks, hits) {
                 return true;
             }
@@ -838,7 +884,7 @@ impl SpecialWeapons {
             false
         });
         let mut fragments = Vec::new();
-        self.flights.retain_mut(|flight| {
+        retain_existing(&mut self.flights, frame.flights, |flight| {
             if flight.advance(maze, tanks, hits) {
                 return true;
             }
@@ -860,7 +906,7 @@ impl SpecialWeapons {
             }
             false
         });
-        self.mines.retain_mut(|mine| {
+        retain_existing(&mut self.mines, frame.mines, |mine| {
             if mine.advance(maze, tanks) {
                 return true;
             }
@@ -1067,9 +1113,21 @@ mod tests {
                 weapons.flights[0].view().velocity.x,
                 4.5 * (maze.scale() / 50.0),
             );
-            weapons.advance(&maze, &mut tanks, &mut rng, &mut hits);
+            weapons.advance(
+                &maze,
+                &mut tanks,
+                &mut rng,
+                &mut hits,
+                weapons.frame_start(),
+            );
             weapons.handle_trigger(&mut tanks[0], &maze, false, true, &mut rng);
-            weapons.advance(&maze, &mut tanks, &mut rng, &mut hits);
+            weapons.advance(
+                &maze,
+                &mut tanks,
+                &mut rng,
+                &mut hits,
+                weapons.frame_start(),
+            );
             assert_eq!(
                 weapons.projectiles().next().unwrap().kind,
                 ProjectileKind::FragBomb
@@ -1080,7 +1138,13 @@ mod tests {
             } else {
                 weapons.flights[0].ticks_left = 1;
             }
-            weapons.advance(&maze, &mut tanks, &mut rng, &mut hits);
+            weapons.advance(
+                &maze,
+                &mut tanks,
+                &mut rng,
+                &mut hits,
+                weapons.frame_start(),
+            );
             assert_eq!(tanks[0].weapon(), WeaponKind::Bullet);
             let views: Vec<_> = weapons.projectiles().collect();
             assert_eq!(views.len(), 40);
@@ -1239,7 +1303,13 @@ mod tests {
         controller.handle_trigger(&mut tanks[0], &maze, true, true, &mut rng);
         let start = controller.flights[0].position;
         for tick in 1..=50 {
-            controller.advance(&maze, &mut tanks, &mut rng, &mut hits);
+            controller.advance(
+                &maze,
+                &mut tanks,
+                &mut rng,
+                &mut hits,
+                controller.frame_start(),
+            );
             let view = controller.flights[0].view();
             close(
                 view.position.x - start.x,
@@ -1248,12 +1318,24 @@ mod tests {
             close(view.position.y, start.y);
             assert_eq!(view.homing_active, tick == 50);
         }
-        controller.advance(&maze, &mut tanks, &mut rng, &mut hits);
+        controller.advance(
+            &maze,
+            &mut tanks,
+            &mut rng,
+            &mut hits,
+            controller.frame_start(),
+        );
         let view = controller.flights[0].view();
         assert_ne!(view.velocity.y, 0.0);
         assert!(view.velocity.x.hypot(view.velocity.y) <= 4.5 * maze.scale() / 50.0 + 1e-12);
         controller.flights[0].ticks_left = 1;
-        controller.advance(&maze, &mut tanks, &mut rng, &mut hits);
+        controller.advance(
+            &maze,
+            &mut tanks,
+            &mut rng,
+            &mut hits,
+            controller.frame_start(),
+        );
         assert!(controller.flights.is_empty());
         assert_eq!(tanks[0].weapon(), WeaponKind::Bullet);
     }

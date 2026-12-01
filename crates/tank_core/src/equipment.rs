@@ -1,6 +1,7 @@
 //! Optional equipment and the geometry shared by projectile contacts.
 
 use crate::math::Aabb;
+use crate::tank::SkidEffects;
 use crate::{Hit, Maze, Point, Tank, TankId, TankInput};
 
 pub const ELTOROCHARGETIME: u32 = 10;
@@ -197,6 +198,7 @@ pub(crate) fn advance_toros(
     smooth: bool,
     trails: &mut Vec<ToroTrail>,
     hits: &mut Vec<Hit>,
+    effects: &mut SkidEffects<'_>,
 ) {
     trails.retain_mut(|trail| {
         trail.age += 1;
@@ -229,7 +231,7 @@ pub(crate) fn advance_toros(
             forward: true,
             ..TankInput::default()
         };
-        let clear = tank.advance_at_speed(maze, input, smooth, ELTOROSPEED);
+        let clear = tank.advance_at_speed(maze, input, smooth, ELTOROSPEED, effects);
         let end = horns(tank, scale);
         let center = tank.pose().position;
         toro.phase = ToroPhase::Running {
@@ -249,7 +251,7 @@ pub(crate) fn advance_toros(
         {
             let travel = victim.pose().position.offset(center, -1.0);
             if ram_hits(victim, start, end, forward, ELTOROSIZE * scale / 50.0)
-                && maze.first_wall_entry(center, travel).is_none()
+                && maze.drawn_walls().first_entry(center, travel).is_none()
             {
                 victim.alive = false;
                 hits.push(Hit {

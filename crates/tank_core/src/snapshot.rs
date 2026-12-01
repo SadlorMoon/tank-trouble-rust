@@ -5,7 +5,6 @@ use std::sync::Arc;
 use crate::battle::{Battle, RoundPhase};
 use crate::math::Point;
 use crate::maze::{Maze, WallSegment};
-use crate::special::aimer;
 use crate::tank::{Tank, TankId, TankPose, TANK_SCALE_FACTOR};
 use crate::{
     AimerSnapshot, CrateSnapshot, DeathRaySnapshot, EquipmentSnapshot, LaserSnapshot, MineSnapshot,
@@ -149,10 +148,9 @@ impl RenderSnapshot {
             .collect();
         snapshot.toro_trails.clone_from(&battle.special.toro_trails);
         snapshot.aimers = battle
-            .tanks()
-            .iter()
-            .filter(|tank| battle.special.aimer_ready(tank))
-            .filter_map(|tank| aimer(tank, battle.maze()))
+            .special
+            .aiming_lines(battle.tanks())
+            .cloned()
             .collect();
         for owner in battle.special.live_owners() {
             snapshot.tanks[owner].live_bullets += 1;

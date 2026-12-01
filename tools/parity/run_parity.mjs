@@ -1062,6 +1062,11 @@ function summarizeDiff(item) {
   return `${fmt(item.rust)} vs ${fmt(item.ref)}`;
 }
 
+function firstLocation(item) {
+  const tick = item.path.match(/^frame\[(\d+)\]/)?.[1];
+  return tick === undefined ? `\`${item.path}\`` : `tick ${tick} \`${item.path}\``;
+}
+
 function renderScenario(result) {
   const lines = [];
   lines.push(`### ${result.index}. \`${result.id}\` — **${result.status}**`);
@@ -1077,7 +1082,7 @@ function renderScenario(result) {
     lines.push('');
     return lines.join('\n');
   }
-  lines.push(`- 首次分歧：tick **${result.first.tick}**，字段 \`${result.first.path}\`，${summarizeDiff(result.first)}`);
+  lines.push(`- 首次分歧：${firstLocation(result.first)}，${summarizeDiff(result.first)}`);
   lines.push(`- 最大位置误差：${fmt(result.maxPos.error, 6)}（${result.maxPos.where ?? '-'}）`);
   lines.push(`- 最大角度误差：${fmt(result.maxAngle.error, 6)}°（${result.maxAngle.where ?? '-'}）`);
   lines.push(`- 分歧字段计数（前 12 项）：`);
@@ -1142,7 +1147,8 @@ function main() {
     log.maxAngle = frameLog.maxAngle;
 
     const status = log.items.length === 0 ? 'PASS' : 'DIFF';
-    const first = log.items[0] ?? null;
+    // Wall records have no tick. Report the first frame difference when one exists.
+    const first = frameLog.items[0] ?? mazeLog.items[0] ?? null;
     let lead = null;
     if (first && /bullets|lasers|projectiles|mines|death_rays|remote_signals/.test(first.path)) {
       const key = first.path.match(/\.(bullets|lasers|projectiles|mines|death_rays|remote_signals)/)?.[1];
@@ -1198,7 +1204,7 @@ function main() {
       lines.push(`| ${r.index} | ${r.group} | \`${r.id}\` | ${r.frames} | **ERROR** | - | - | - |`);
       continue;
     }
-    const first = r.status === 'PASS' ? '-' : `tick ${r.first.tick} \`${r.first.path}\``;
+    const first = r.status === 'PASS' ? '-' : firstLocation(r.first);
     lines.push(`| ${r.index} | ${r.group} | \`${r.id}\` | ${r.frames} | **${r.status}** | ${first} | ${fmt(r.maxPos.error, 6)} | ${fmt(r.maxAngle.error, 6)}° |`);
   }
   lines.push('');
