@@ -6,7 +6,7 @@ use crate::battle::{Battle, RoundPhase};
 use crate::math::Point;
 use crate::maze::{Maze, WallSegment};
 use crate::special::aimer;
-use crate::tank::{TankId, TankPose};
+use crate::tank::{Tank, TankId, TankPose, TANK_SCALE_FACTOR};
 use crate::{
     AimerSnapshot, CrateSnapshot, DeathRaySnapshot, EquipmentSnapshot, LaserSnapshot, MineSnapshot,
     ProjectileSnapshot, RemoteSignalSnapshot, ToroTrail, WeaponKind,
@@ -27,6 +27,15 @@ pub struct TankSnapshot {
     pub hull: [Point; 4],
     pub turret: [Point; 4],
     pub turret_profile: &'static [(f64, f64)],
+}
+
+impl TankSnapshot {
+    /// 用快照公开的武器轮廓查询指定姿态下的线段命中比例。
+    pub fn hit_fraction_at(&self, pose: TankPose, from: Point, to: Point) -> Option<f64> {
+        let mut shape = Tank::new(self.id, pose, self.tank_scale * 100.0 / TANK_SCALE_FACTOR);
+        shape.set_weapon(self.weapon);
+        shape.first_hit(from, to.offset(from, -1.0))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
