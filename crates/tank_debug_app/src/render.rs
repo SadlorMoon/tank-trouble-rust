@@ -1,6 +1,7 @@
 //! 像素密度自适应的矢量光栅化，所有绘制从只读快照取得状态。
 
 use std::{env, fs, io, path::PathBuf};
+use tank_ai::LaikaStatus;
 use tank_core::config::{HEIGHTTOBOTTOM, MOVIEHEIGHT, MOVIEWIDTH};
 use tank_core::tank::{HULL_HALF_HEIGHT, HULL_HALF_WIDTH};
 use tank_core::{Point, ProjectileKind, RenderSnapshot, RoundPhase, TankSnapshot, WeaponKind};
@@ -95,6 +96,7 @@ impl Frame {
         &mut self,
         snapshot: &RenderSnapshot,
         show_probes: bool,
+        laika: Option<LaikaStatus>,
         size: (usize, usize),
     ) -> io::Result<()> {
         let (width, height) = (size.0 as u32, size.1 as u32);
@@ -116,7 +118,7 @@ impl Frame {
         let face = Face::parse(&self.font, 0).ok();
         let mut canvas = Canvas { scene, transform };
         canvas.draw_scene(snapshot, show_probes);
-        canvas.hud(snapshot, show_probes, face.as_ref());
+        canvas.hud(snapshot, show_probes, laika, face.as_ref());
 
         let shown = if reduced {
             let target = pixmap(&mut self.display, width, height)?;
@@ -530,7 +532,13 @@ impl Canvas<'_> {
         }
     }
 
-    fn hud(&mut self, snapshot: &RenderSnapshot, show_probes: bool, face: Option<&Face<'_>>) {
+    fn hud(
+        &mut self,
+        snapshot: &RenderSnapshot,
+        show_probes: bool,
+        laika: Option<LaikaStatus>,
+        face: Option<&Face<'_>>,
+    ) {
         self.rectangle(0.0, ARENA, WIDTH as f32, HEIGHTTOBOTTOM as f32, HUD);
         self.rectangle(0.0, ARENA, WIDTH as f32, 1.0, OUTLINE);
         let Some(face) = face else {
@@ -539,11 +547,16 @@ impl Canvas<'_> {
         for tank in snapshot.tanks() {
             let x = 15.0 + 171.0 * tank.id as f32;
             let state = if tank.alive { "" } else { "  出局" };
+            let name = if tank.id == 1 && laika.is_some() {
+                String::from("Laika AI")
+            } else {
+                format!("玩家 {}", tank.id + 1)
+            };
             self.text(
                 face,
                 (x, 421.0),
                 18.0,
-                &format!("玩家 {}   {}{state}", tank.id + 1, tank.score),
+                &format!("{name}   {}{state}", tank.score),
                 TEAM[tank.id],
             );
             self.text(
@@ -554,12 +567,29 @@ impl Canvas<'_> {
                 WHITE,
             );
         }
+        let mode = if let Some(state) = laika {
+            let action = match state {
+                LaikaStatus::Idle => "待命",
+                LaikaStatus::Pursuing => "追击",
+                LaikaStatus::Collecting => "拾取",
+                LaikaStatus::Retreating => "撤退",
+                LaikaStatus::Dodging => "规避",
+                LaikaStatus::Recovering => "脱困",
+                LaikaStatus::Aiming => "瞄准",
+                LaikaStatus::Firing => "开火",
+            };
+            format!("1P 对战 AI   {action}")
+        } else {
+            String::from("2P 本地对战")
+        };
+        self.text(face, (357.0, 421.0), 15.0, &mode, WHITE);
         let status = match snapshot.phase() {
             RoundPhase::Playing => String::from("对战中"),
             RoundPhase::Aftermath { ticks_left } => {
                 format!("余震 {:.1} 秒", f32::from(ticks_left) / 25.0)
             }
             RoundPhase::Frozen { .. } => match snapshot.tanks().iter().find(|tank| tank.alive) {
+                Some(tank) if tank.id == 1 && laika.is_some() => String::from("Laika 获胜"),
                 Some(tank) => format!("玩家 {} 获胜", tank.id + 1),
                 None => String::from("平局"),
             },
@@ -575,12 +605,17 @@ impl Canvas<'_> {
         self.text(face, (535.0, 442.0), 13.0, &status, MUTED);
         self.rectangle(15.0, 450.0, 662.0, 1.0, OUTLINE);
         let probes = if show_probes { "显示" } else { "隐藏" };
+        let p2_controls = if laika.is_none() {
+            "  方向键 + M"
+        } else {
+            ""
+        };
         self.text(
             face,
             (15.0, 472.0),
             13.0,
             &format!(
-                "WASD + 空格 / Q     方向键 + M     R 重开     F1 / Tab 探针{probes}     Esc 退出"
+                "WASD + 空格 / Q{p2_controls}   F2 模式   R 重开   F1 / Tab 探针{probes}   Esc 退出"
             ),
             MUTED,
         );
@@ -661,7 +696,7 @@ mod tests {
         let battle = Battle::new_random_round(2, BattleSettings::default(), None, 61).unwrap();
         let mut frame = Frame::with_font(Vec::new());
         let size = (1730, 1200);
-        frame.draw(&battle.snapshot(), true, size).unwrap();
+        frame.draw(&battle.snapshot(), true, None, size).unwrap();
         assert_eq!(frame.size(), size);
         assert_eq!(frame.scene.as_ref().unwrap().width(), 1730);
         assert_eq!(frame.pixels().len(), size.0 * size.1);
@@ -682,7 +717,14 @@ mod tests {
         assert!("玩家普通弹激光破片加特林追踪导弹活局探针"
             .chars()
             .all(|ch| face.glyph_index(ch).is_some()));
-        frame.draw(&battle.snapshot(), false, (1384, 960)).unwrap();
+        frame
+            .draw(
+                &battle.snapshot(),
+                false,
+                Some(LaikaStatus::Dodging),
+                (1384, 960),
+            )
+            .unwrap();
         let row_start = 1384 * 805;
         let hud_pixels = &frame.pixels()[row_start..1384 * 847];
         assert!(hud_pixels.contains(&TEAM[0]));
@@ -696,7 +738,9 @@ mod tests {
     fn below_two_times_resolution_is_supersampled_and_letterboxed() {
         let battle = Battle::new_random_round(2, BattleSettings::default(), None, 3).unwrap();
         let mut frame = Frame::with_font(Vec::new());
-        frame.draw(&battle.snapshot(), false, (900, 480)).unwrap();
+        frame
+            .draw(&battle.snapshot(), false, None, (900, 480))
+            .unwrap();
         assert_eq!(frame.size(), (900, 480));
         assert_eq!(frame.scene.as_ref().unwrap().width(), 1384);
         assert_eq!(frame.scene.as_ref().unwrap().height(), 960);

@@ -549,6 +549,12 @@ impl Maze {
             .any(|wall| wall.bounds(half_width).contains(point))
     }
 
+    /// 线段第一次进入墙体的位置，以从 `from` 到 `to` 的比例表示。
+    pub fn wall_entry_fraction(&self, from: Point, to: Point) -> Option<f64> {
+        self.first_wall_entry(from, to.offset(from, -1.0))
+            .map(|entry| entry.time)
+    }
+
     pub(crate) fn overlaps_rotated(&self, center: Point, half: Point, right: Point) -> bool {
         let half_width = self.wall_thickness / 2.0;
         self.walls.iter().any(|wall| {

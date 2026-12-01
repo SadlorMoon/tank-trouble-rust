@@ -8,6 +8,7 @@ use std::error::Error;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use minifb::{Key, KeyRepeat, Window, WindowOptions};
+use tank_ai::LaikaBot;
 use tank_core::config::TICK_DURATION;
 use tank_core::{Battle, BattleSettings, TankInput};
 
@@ -21,7 +22,9 @@ const PLAYER_KEYS: [[Key; 5]; 2] = [
 fn main() -> Result<(), Box<dyn Error>> {
     let time = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let seed = time.as_secs() ^ u64::from(time.subsec_nanos()).rotate_left(32);
-    let mut battle = Battle::new_random_round(2, BattleSettings::default(), None, seed)?;
+    let settings = BattleSettings::default();
+    let mut battle = Battle::new_random_round(2, settings, None, seed)?;
+    let mut laika = None;
     let (width, height) = initial_window_size();
     let mut window = Window::new(
         "坦克迷宫调试台",
@@ -53,7 +56,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             show_probes = !show_probes;
             dirty = true;
         }
-        if window.is_key_pressed(Key::R, KeyRepeat::No) {
+        let switch_mode = window.is_key_pressed(Key::F2, KeyRepeat::No);
+        if switch_mode {
+            laika = if laika.is_some() {
+                None
+            } else {
+                Some(LaikaBot::new(1, settings))
+            };
+        }
+        if switch_mode || window.is_key_pressed(Key::R, KeyRepeat::No) {
             battle.restart_round()?;
             snapshot = battle.snapshot();
             dirty = true;
@@ -75,14 +86,18 @@ fn main() -> Result<(), Box<dyn Error>> {
             });
             let [mut p1, mut p2] = inputs;
             p1.fire |= window.is_key_down(Key::Q) || fire_buffer[0];
-            p2.fire |= fire_buffer[1];
+            if let Some(bot) = &mut laika {
+                p2 = bot.input(battle.maze(), &snapshot);
+            } else {
+                p2.fire |= fire_buffer[1];
+            }
             battle.step(&[p1, p2])?;
+            snapshot = battle.snapshot();
             fire_buffer = [false; 2];
             accumulated -= TICK_DURATION;
             stepped = true;
         }
         if stepped {
-            snapshot = battle.snapshot();
             dirty = true;
         }
 
@@ -92,7 +107,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             continue;
         }
         if dirty || frame.size() != size {
-            frame.draw(&snapshot, show_probes, size)?;
+            frame.draw(
+                &snapshot,
+                show_probes,
+                laika.as_ref().map(LaikaBot::status),
+                size,
+            )?;
             dirty = false;
         }
         window.update_with_buffer(frame.pixels(), size.0, size.1)?;
