@@ -59,10 +59,7 @@ fn remote_locks_the_chassis_steers_by_keys_or_logic_coordinates_and_releases_on_
     let launched = battle.snapshot();
     let missile = launched.projectiles()[0];
     assert_eq!(missile.kind, ProjectileKind::RcMissile);
-    close(
-        missile.position.x - start.position.x,
-        scale * (4.5 / 16.0 + 4.5 / 50.0),
-    );
+    close(missile.position.x - start.position.x, scale * 4.5 / 16.0);
     assert_eq!(launched.tanks()[0].collision_points.len(), 20);
     assert!(launched.tanks()[0].control_locked);
     assert_eq!(launched.remote_signals()[0].target, missile.position);
@@ -117,7 +114,7 @@ fn remote_locks_the_chassis_steers_by_keys_or_logic_coordinates_and_releases_on_
 }
 
 #[test]
-fn remote_expires_on_frame_250_and_cleans_up_on_owner_or_target_death() {
+fn remote_expires_after_250_moving_frames_and_cleans_up_on_owner_or_target_death() {
     let mut battle = arena();
     battle.tanks[0].set_weapon(WeaponKind::RcMissile);
     battle.step(&[FIRE, IDLE]).unwrap();
@@ -126,11 +123,11 @@ fn remote_expires_on_frame_250_and_cleans_up_on_owner_or_target_death() {
     owner_dies.step(&[IDLE, IDLE]).unwrap();
     assert!(owner_dies.snapshot().remote_signals().is_empty());
     assert_eq!(owner_dies.tanks[0].weapon(), WeaponKind::Bullet);
-    for tick in 2..=REMOTELIFETIME {
+    for tick in 2..=REMOTELIFETIME + 1 {
         battle.step(&[IDLE, IDLE]).unwrap();
         assert_eq!(
             battle.snapshot().projectiles().len(),
-            usize::from(tick < REMOTELIFETIME)
+            usize::from(tick <= REMOTELIFETIME)
         );
     }
     assert_eq!(battle.tanks[0].weapon(), WeaponKind::Bullet);
@@ -159,6 +156,7 @@ fn remote_wall_bounce_mirrors_heading_and_can_immediately_hit_owner() {
     let mut battle = line_battle(owner, at(&maze, 62, 0.0), maze);
     battle.tanks[0].set_weapon(WeaponKind::RcMissile);
     assert!(battle.step(&[FIRE, IDLE]).unwrap().hits.is_empty());
+    assert!(battle.step(&[IDLE, IDLE]).unwrap().hits.is_empty());
     let bounced = battle.snapshot().projectiles()[0];
     close(bounced.angle_deg, 180.0);
     assert!(bounced.velocity.y > 0.0);
@@ -181,12 +179,12 @@ fn death_ray_charges_then_hits_through_walls_and_unlocks_after_its_fade() {
     let mut battle = line_battle(owner, at(&maze, 2, 90.0), maze);
     battle.tanks[0].set_weapon(WeaponKind::DeathRay);
     battle.step(&[FIRE, IDLE]).unwrap();
-    for ticks_left in (1..DEATHRAYWARMUPTIME).rev() {
+    for ticks_left in (1..=DEATHRAYWARMUPTIME).rev() {
         let frame = battle.snapshot();
         let ray = &frame.death_rays()[0];
         assert_eq!(ray.warmup_left, ticks_left);
         assert!(ray.points.is_empty());
-        assert!(ray.charge_radius > 0.0);
+        assert_eq!(ray.charge_radius > 0.0, ticks_left < DEATHRAYWARMUPTIME);
         assert!(frame.tanks()[0].control_locked);
         let steer = TankInput {
             backward: true,
@@ -232,7 +230,7 @@ fn death_ray_freezes_and_owner_death_interrupts_warmup_or_active_beam() {
     assert!(warming.snapshot().death_rays().is_empty());
     assert_eq!(warming.tanks[0].weapon(), WeaponKind::Bullet);
 
-    for _ in 1..DEATHRAYWARMUPTIME {
+    for _ in 0..DEATHRAYWARMUPTIME {
         battle.step(&[IDLE, IDLE]).unwrap();
     }
     let active = battle.snapshot();
@@ -262,11 +260,8 @@ fn mine_pickup_provides_three_edge_triggered_deployments_and_round_reset_clears_
         battle.step(&[FIRE, IDLE]).unwrap();
         let frame = battle.snapshot();
         let mine = frame.mines().last().unwrap();
-        close(
-            center.x - mine.position.x,
-            MINESPEED * battle.maze.scale() / 50.0,
-        );
-        assert_eq!(mine.deadly_delay, MINEDEADLY - 1);
+        assert_eq!(mine.position, center);
+        assert_eq!(mine.deadly_delay, MINEDEADLY);
         assert_eq!(frame.tanks()[0].mines_left, 3 - count);
         assert_eq!(
             frame.tanks()[0].weapon,
@@ -277,7 +272,14 @@ fn mine_pickup_provides_three_edge_triggered_deployments_and_round_reset_clears_
             }
         );
         battle.step(&[FIRE, IDLE]).unwrap();
-        assert_eq!(battle.snapshot().mines().len(), count as usize);
+        let moved = battle.snapshot();
+        assert_eq!(moved.mines().len(), count as usize);
+        let mine = moved.mines().last().unwrap();
+        close(
+            center.x - mine.position.x,
+            MINESPEED * battle.maze.scale() / 50.0,
+        );
+        assert_eq!(mine.deadly_delay, MINEDEADLY - 1);
         battle.step(&[IDLE, IDLE]).unwrap();
     }
     battle.restart_round().unwrap();

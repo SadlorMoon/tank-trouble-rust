@@ -3,6 +3,7 @@
 use crate::equipment::{Equipment, EquipmentKind, ToroPhase};
 use crate::math::{Aabb, Point};
 use crate::maze::{Maze, WallHitQuery};
+use crate::rng::GameRng;
 
 use crate::weapon::WeaponKind;
 
@@ -17,7 +18,103 @@ pub const TANK_SCALE_FACTOR: f64 = 0.55;
 
 const TURN_STEP: f64 = TURN_SPEED_DEG / STEPS as f64;
 const END_PROBE_EXPANSION: f64 = 1.1;
-const SIDE_PROBE_EXPANSION: f64 = 1.4;
+const SIDE_PROBE_EXPANSION: f64 = 1.4000000000000001;
+
+#[derive(Clone, Debug, PartialEq)]
+struct SkidRubble {
+    position: Point,
+    velocity: Point,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SkidParticle {
+    alpha: f64,
+    rubble: Option<SkidRubble>,
+}
+
+pub(crate) struct SkidEffects<'a> {
+    pub(crate) rng: &'a mut dyn GameRng,
+    pub(crate) particles: &'a mut Vec<SkidParticle>,
+}
+
+impl SkidEffects<'_> {
+    fn record(&mut self, tank: &Tank, move_step: f64) {
+        // AS1 uses the same RNG for skid particles and the random half-turn.
+        for _ in 0..2 {
+            self.rng.rand_int(20);
+            for _ in 0..(6 + usize::from(move_step == 0.0)) {
+                self.rng.rand_01();
+            }
+            self.particles.push(SkidParticle {
+                alpha: 100.0,
+                rubble: None,
+            });
+        }
+        if self.rng.rand_01() <= 0.3 {
+            return;
+        }
+        self.rng.rand_01(); // Rubble line width.
+        let unit = tank.scale / 50.0;
+        let speed = if move_step == 0.0 {
+            if self.rng.rand_01() <= 0.5 {
+                0.5 * unit
+            } else {
+                -0.5 * unit
+            }
+        } else {
+            -move_step
+        };
+        let direction = tank.movement_direction(-90.0);
+        let vx = speed * direction.x * 5.0 + (self.rng.rand_01() * 2.0 - 1.0) * unit;
+        let vy = speed * direction.y * 5.0 + (self.rng.rand_01() * 2.0 - 1.0) * unit;
+        let center = tank.pose.position;
+        let x = center.x
+            + vx * (self.rng.rand_01() * 3.0 + 1.0)
+            + (self.rng.rand_01() * 2.0 - 1.0) * unit
+            - vy * (self.rng.rand_01() - 0.5) * 4.0;
+        let y = center.y
+            + vy * (self.rng.rand_01() * 3.0 + 1.0)
+            + (self.rng.rand_01() * 2.0 - 1.0) * unit
+            + vx * (self.rng.rand_01() - 0.5) * 4.0;
+        self.particles.push(SkidParticle {
+            alpha: 100.0,
+            rubble: Some(SkidRubble {
+                position: Point::new(x, y),
+                velocity: Point::new(vx, vy),
+            }),
+        });
+    }
+}
+
+impl SkidParticle {
+    pub(crate) fn advance(&mut self, walls: &impl WallHitQuery, rng: &mut impl GameRng) -> bool {
+        if let Some(rubble) = &mut self.rubble {
+            if rubble.velocity.x < 0.5 && rubble.velocity.y < 0.5 {
+                self.alpha -= 15.0 - rng.rand_01() * 10.0;
+            }
+            rubble.velocity.x *= 0.85;
+            rubble.velocity.y *= 0.85;
+            rubble.position = rubble.position.offset(rubble.velocity, 1.0);
+            if walls.hit_wall(rubble.position.x, rubble.position.y) {
+                rubble.velocity = Point::new(0.0, 0.0);
+            }
+        } else {
+            self.alpha -= 4.0 - rng.rand_01() * 2.0;
+        }
+        self.alpha > 0.0
+    }
+}
+
+fn flash_rotation(angle: f64) -> f64 {
+    let angle = angle % 360.0;
+    if angle <= -180.0 {
+        angle + 360.0
+    } else if angle > 180.0 {
+        angle - 360.0
+    } else {
+        angle
+    }
+}
 
 const HULL: Aabb = Aabb::new(
     Point::new(-HULL_HALF_WIDTH, -HULL_HALF_HEIGHT),
@@ -163,7 +260,7 @@ pub struct Tank {
     weapon: WeaponKind,
     pub(crate) equipment: Equipment,
     pub(crate) mines_left: u32,
-    pub(crate) remote_launched: bool,
+    pub(crate) missile_launched: bool,
     pub(crate) alive: bool,
     pub(crate) trigger_pressed: bool,
 }
@@ -178,7 +275,7 @@ impl Tank {
             weapon: WeaponKind::Bullet,
             equipment: Equipment::None,
             mines_left: 0,
-            remote_launched: false,
+            missile_launched: false,
             alive: true,
             trigger_pressed: false,
         }
@@ -202,7 +299,7 @@ impl Tank {
 
     pub(crate) fn set_weapon(&mut self, weapon: WeaponKind) {
         self.weapon = weapon;
-        self.remote_launched = false;
+        self.missile_launched = false;
         self.mines_left = if weapon == WeaponKind::Mine {
             crate::special::MINENUMBER
         } else {
@@ -234,7 +331,7 @@ impl Tank {
             front[5] = Point::new(-35.8, -74.45 * 11.0 / 16.0);
             front[6] = Point::new(35.8, -74.45 * 11.0 / 16.0);
             (front, 7)
-        } else if self.remote_launched {
+        } else if self.missile_launched {
             front[4] = Point::new(0.0, -HULL_HALF_HEIGHT);
             (front, 5)
         } else {
@@ -276,7 +373,7 @@ impl Tank {
     }
 
     fn turret(&self) -> Aabb {
-        if self.remote_launched {
+        if self.missile_launched {
             REMOTE_CRADLE
         } else if self.equipment() == Some(EquipmentKind::ElToro) {
             TORO_TURRET
@@ -286,7 +383,7 @@ impl Tank {
     }
 
     pub(crate) fn turret_outline(&self) -> &'static [(f64, f64)] {
-        if self.remote_launched {
+        if self.missile_launched {
             REMOTE_CRADLE_OUTLINE
         } else if self.equipment() == Some(EquipmentKind::ElToro) {
             TORO_OUTLINE
@@ -388,7 +485,7 @@ impl Tank {
     pub(crate) fn is_blocked(&self, maze: &Maze) -> bool {
         let scale = self.tank_scale();
         let transform = TankTransform::new(self.pose, scale);
-        self.samples_hit_wall(maze)
+        self.samples_hit_wall(&maze.drawn_walls())
             || self.hit_shapes().iter().any(|shape| {
                 let (center, half) = shape.center_and_half();
                 maze.overlaps_rotated(
@@ -399,16 +496,22 @@ impl Tank {
             })
     }
 
-    fn group_blocked(&self, maze: &Maze, points: &[Point], expansion: f64) -> bool {
+    fn group_blocked(&self, walls: &impl WallHitQuery, points: &[Point], expansion: f64) -> bool {
         let transform = TankTransform::new(self.pose, self.tank_scale());
         points.iter().any(|point| {
             let p = transform.to_world(Point::new(point.x * expansion, point.y * expansion));
-            maze.hit_wall(p.x, p.y)
+            walls.hit_wall(p.x, p.y)
         })
     }
 
-    pub(crate) fn advance(&mut self, maze: &Maze, input: TankInput, smooth: bool) {
-        self.advance_at_speed(maze, input, smooth, FORWARD_SPEED);
+    pub(crate) fn advance(
+        &mut self,
+        maze: &Maze,
+        input: TankInput,
+        smooth: bool,
+        effects: &mut SkidEffects<'_>,
+    ) {
+        self.advance_at_speed(maze, input, smooth, FORWARD_SPEED, effects);
     }
 
     pub(crate) fn advance_at_speed(
@@ -417,21 +520,26 @@ impl Tank {
         input: TankInput,
         smooth: bool,
         forward_speed: f64,
+        effects: &mut SkidEffects<'_>,
     ) -> bool {
-        let unit = (self.scale / 50.0) / STEPS as f64;
-        let forward = forward_speed * unit;
-        let reverse = REVERSE_SPEED * unit;
+        let walls = maze.drawn_walls();
+        let unit = self.scale / 50.0;
+        let forward = forward_speed * unit / STEPS as f64;
+        let reverse = REVERSE_SPEED * unit / STEPS as f64;
         let move_step = f64::from(u8::from(input.forward)) * forward
             - f64::from(u8::from(input.backward)) * reverse;
         let turn_step = f64::from(i8::from(input.right) - i8::from(input.left)) * TURN_STEP;
+        self.pose.angle_deg = flash_rotation(self.pose.angle_deg);
         let old_pose = self.pose;
         for _ in 0..STEPS {
-            self.pose.angle_deg += turn_step;
-            self.pose = self.pose.translated(self.forward(), move_step);
+            self.turn(turn_step);
+            self.pose = self
+                .pose
+                .translated(self.movement_direction(-90.0), move_step);
         }
 
         let mut bumped = false;
-        if self.samples_hit_wall(maze) {
+        if self.samples_hit_wall(&walls) {
             self.pose = old_pose;
             let (front, count) = self.front_samples();
             let leading: &[Point] = if move_step > 0.0 {
@@ -442,17 +550,20 @@ impl Tank {
                 &[]
             };
             let mut old_position = old_pose.position;
+            let mut old_rotation = old_pose.angle_deg;
             for _ in 0..STEPS {
-                let previous_angle = self.pose.angle_deg;
-                self.pose.angle_deg += turn_step;
-                if self.samples_hit_wall(maze) {
-                    self.pose.angle_deg = previous_angle;
+                old_rotation = self.pose.angle_deg;
+                self.turn(turn_step);
+                if self.samples_hit_wall(&walls) {
+                    self.pose.angle_deg = old_rotation;
                     bumped = true;
                 }
 
                 old_position = self.pose.position;
-                self.pose = self.pose.translated(self.forward(), move_step);
-                if self.group_blocked(maze, leading, 1.0) {
+                self.pose = self
+                    .pose
+                    .translated(self.movement_direction(-90.0), move_step);
+                if self.group_blocked(&walls, leading, 1.0) {
                     self.pose.position = old_position;
                     bumped = true;
                 }
@@ -460,32 +571,33 @@ impl Tank {
 
             if smooth && bumped {
                 for _ in 0..SMOOTH_ROUNDS {
-                    if self.pose.angle_deg == old_pose.angle_deg {
-                        self.clear_sides(maze, move_step, reverse);
-                        self.clear_ends(maze, forward, reverse);
-                        if self.samples_hit_wall(maze) {
-                            self.pose.angle_deg = old_pose.angle_deg;
-                            if self.samples_hit_wall(maze) {
+                    if self.pose.angle_deg == old_rotation {
+                        self.clear_sides(&walls, move_step, reverse, effects.rng);
+                        self.clear_ends(&walls, forward, reverse);
+                        if self.samples_hit_wall(&walls) {
+                            self.pose.angle_deg = old_rotation;
+                            if self.samples_hit_wall(&walls) {
                                 self.pose.position = old_position;
                             }
                         }
                     }
-                    self.prevent_corner_stick(maze, reverse);
+                    self.prevent_corner_stick(&walls, reverse);
                 }
+                effects.record(self, move_step);
             }
         }
 
         if !bumped {
             let offset = (360.0 + self.pose.angle_deg) % TURN_SPEED_DEG;
             if offset != 0.0 {
-                let angle = self.pose.angle_deg;
-                self.pose.angle_deg += if offset < TURN_SPEED_DEG / 2.0 {
+                let correction = if offset < TURN_SPEED_DEG / 2.0 {
                     -offset
                 } else {
                     TURN_SPEED_DEG - offset
                 };
-                if self.samples_hit_wall(maze) {
-                    self.pose.angle_deg = angle;
+                self.turn(correction);
+                if self.samples_hit_wall(&walls) {
+                    self.turn(-correction);
                 }
             }
         }
@@ -493,49 +605,71 @@ impl Tank {
         !bumped
     }
 
-    fn prevent_corner_stick(&mut self, maze: &Maze, reverse: f64) {
-        let right = TankTransform::new(self.pose, self.tank_scale()).right;
-        if self.group_blocked(maze, &LEFT, 1.0)
-            && !self.group_blocked(maze, &RIGHT, END_PROBE_EXPANSION)
+    fn turn(&mut self, delta: f64) {
+        self.pose.angle_deg = flash_rotation(self.pose.angle_deg + delta);
+    }
+
+    fn movement_direction(&self, offset: f64) -> Point {
+        let angle = (self.pose.angle_deg + offset) * std::f64::consts::PI / 180.0;
+        Point::new(angle.cos(), angle.sin())
+    }
+
+    fn prevent_corner_stick(&mut self, walls: &impl WallHitQuery, reverse: f64) {
+        if self.group_blocked(walls, &LEFT, 1.0)
+            && !self.group_blocked(walls, &RIGHT, END_PROBE_EXPANSION)
         {
-            self.pose = self.pose.translated(right, reverse);
-        } else if self.group_blocked(maze, &RIGHT, 1.0)
-            && !self.group_blocked(maze, &LEFT, END_PROBE_EXPANSION)
+            self.pose = self.pose.translated(self.movement_direction(0.0), reverse);
+        } else if self.group_blocked(walls, &RIGHT, 1.0)
+            && !self.group_blocked(walls, &LEFT, END_PROBE_EXPANSION)
         {
-            self.pose = self.pose.translated(right, -reverse);
+            self.pose = self
+                .pose
+                .translated(self.movement_direction(-180.0), reverse);
         }
     }
 
-    fn clear_sides(&mut self, maze: &Maze, move_step: f64, reverse: f64) {
-        let side = if self.group_blocked(maze, &LEFT, SIDE_PROBE_EXPANSION) {
+    fn clear_sides(
+        &mut self,
+        walls: &impl WallHitQuery,
+        move_step: f64,
+        reverse: f64,
+        rng: &mut dyn GameRng,
+    ) {
+        let side = if self.group_blocked(walls, &LEFT, SIDE_PROBE_EXPANSION) {
             1.0
-        } else if self.group_blocked(maze, &RIGHT, SIDE_PROBE_EXPANSION) {
+        } else if self.group_blocked(walls, &RIGHT, SIDE_PROBE_EXPANSION) {
             -1.0
         } else {
-            // Choose a fixed direction for the half-step so identical inputs replay exactly.
-            self.pose.angle_deg += TURN_STEP / 2.0;
+            self.turn(if rng.rand_01() <= 0.5 {
+                TURN_STEP / 2.0
+            } else {
+                -TURN_STEP / 2.0
+            });
             return;
         };
         if move_step == 0.0 {
-            let right = TankTransform::new(self.pose, self.tank_scale()).right;
-            self.pose = self.pose.translated(right, side * reverse);
+            let direction = self.movement_direction(if side > 0.0 { 0.0 } else { -180.0 });
+            self.pose = self.pose.translated(direction, reverse);
         }
         let direction = if move_step < 0.0 { -side } else { side };
-        self.pose.angle_deg += direction * TURN_STEP;
+        self.turn(direction * TURN_STEP);
     }
 
-    fn clear_ends(&mut self, maze: &Maze, forward: f64, reverse: f64) {
+    fn clear_ends(&mut self, walls: &impl WallHitQuery, forward: f64, reverse: f64) {
         let (front, count) = self.front_samples();
-        let front_hit = self.group_blocked(maze, &front[..count], END_PROBE_EXPANSION);
-        let rear_hit = self.group_blocked(maze, &REAR, END_PROBE_EXPANSION);
-        let transform = TankTransform::new(self.pose, self.tank_scale());
+        let front_hit = self.group_blocked(walls, &front[..count], END_PROBE_EXPANSION);
+        let rear_hit = self.group_blocked(walls, &REAR, END_PROBE_EXPANSION);
         self.pose = match (front_hit, rear_hit) {
-            (true, false) => self.pose.translated(transform.forward(), -reverse),
-            (false, true) => self.pose.translated(transform.forward(), forward),
+            (true, false) => self
+                .pose
+                .translated(self.movement_direction(-90.0), -reverse),
+            (false, true) => self
+                .pose
+                .translated(self.movement_direction(-90.0), forward),
             (true, true) => {
-                let left = self.group_blocked(maze, &LEFT, SIDE_PROBE_EXPANSION);
-                let sign = if left { 1.0 } else { -1.0 };
-                self.pose.translated(transform.right, sign * reverse)
+                let left = self.group_blocked(walls, &LEFT, SIDE_PROBE_EXPANSION);
+                let direction = self.movement_direction(if left { 0.0 } else { -180.0 });
+                self.pose.translated(direction, reverse)
             }
             (false, false) => self.pose,
         };
@@ -569,6 +703,14 @@ fn segment_crossing(from: Point, delta: Point, a: Point, b: Point) -> Option<f64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn drive(tank: &mut Tank, maze: &Maze, input: TankInput, smooth: bool) -> bool {
+        let mut effects = SkidEffects {
+            rng: &mut crate::rng::SplitMix64::new(0),
+            particles: &mut Vec::new(),
+        };
+        tank.advance_at_speed(maze, input, smooth, FORWARD_SPEED, &mut effects)
+    }
 
     fn close(value: f64, expected: f64) {
         assert!((value - expected).abs() < 1e-8, "{value} != {expected}");
@@ -660,11 +802,12 @@ mod tests {
                 3.0,
             ),
         ] {
-            tank.advance(&maze, input, true);
+            drive(&mut tank, &maze, input, true);
             close(tank.pose().position.y, start.y - expected * (s / 50.0));
             close(tank.pose().angle_deg, 0.0);
         }
-        tank.advance(
+        drive(
+            &mut tank,
             &maze,
             TankInput {
                 forward: true,
@@ -692,12 +835,12 @@ mod tests {
             ..TankInput::default()
         };
         assert!(tank.samples_hit_wall(&maze));
-        assert!(tank.advance_at_speed(&maze, forward, false, FORWARD_SPEED));
+        assert!(drive(&mut tank, &maze, forward, false));
         close(tank.pose().position.x, start.x + 0.08 * scale);
 
         let start = Point::new(edge + 0.377 * scale, 0.5 * scale);
         let mut tank = Tank::new(0, TankPose::new(start, 270.0), scale);
-        assert!(tank.advance_at_speed(&maze, forward, false, FORWARD_SPEED));
+        assert!(drive(&mut tank, &maze, forward, false));
         close(tank.pose().position.x, edge + 0.297 * scale);
         assert!(tank.is_blocked(&maze));
         assert!(!tank.samples_hit_wall(&maze));
@@ -719,7 +862,7 @@ mod tests {
                 backward,
                 ..TankInput::default()
             };
-            assert!(!tank.advance_at_speed(&maze, input, false, FORWARD_SPEED));
+            assert!(!drive(&mut tank, &maze, input, false));
             close(tank.pose().position.y, start.y + distance);
             assert!(tank.samples_hit_wall(&maze));
         }
@@ -732,7 +875,7 @@ mod tests {
         let center = Point::new(scale / 2.0, scale / 2.0);
         for (angle, expected) in [(4.9, 0.0), (5.0, 10.0), (356.0, 0.0)] {
             let mut tank = Tank::new(0, TankPose::new(center, angle), scale);
-            tank.advance(&maze, TankInput::default(), false);
+            drive(&mut tank, &maze, TankInput::default(), false);
             close(tank.pose().angle_deg, expected);
         }
 
@@ -740,7 +883,7 @@ mod tests {
         let start = Point::new(center.x, edge + 0.295 * scale);
         let mut tank = Tank::new(0, TankPose::new(start, 14.0), scale);
         assert!(!tank.samples_hit_wall(&maze));
-        tank.advance(&maze, TankInput::default(), true);
+        drive(&mut tank, &maze, TankInput::default(), true);
         close(tank.pose().angle_deg, 14.0);
     }
 
@@ -756,8 +899,8 @@ mod tests {
             forward: true,
             ..TankInput::default()
         };
-        hard.advance(&maze, input, false);
-        smooth.advance(&maze, input, true);
+        drive(&mut hard, &maze, input, false);
+        drive(&mut smooth, &maze, input, true);
         assert_eq!(hard.pose().position, start);
         assert!(smooth.pose().position.y > hard.pose().position.y);
         assert!(!smooth.samples_hit_wall(&maze));

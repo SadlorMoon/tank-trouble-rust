@@ -10,7 +10,7 @@ use crate::maze::{Cell, Maze, MazeError};
 use crate::rng::{GameRng, SplitMix64};
 use crate::snapshot::RenderSnapshot;
 use crate::special::SpecialWeapons;
-use crate::tank::{Tank, TankId, TankInput, TankPose};
+use crate::tank::{SkidEffects, SkidParticle, Tank, TankId, TankInput, TankPose};
 use crate::weapon::WeaponKind;
 use crate::Point;
 
@@ -130,6 +130,7 @@ pub struct Battle {
     rng: SplitMix64,
     tanks: Vec<Tank>,
     bullets: Vec<Bullet>,
+    skid_particles: Vec<SkidParticle>,
     pub(crate) crates: CrateSystem,
     pub(crate) special: SpecialWeapons,
 }
@@ -177,6 +178,7 @@ impl Battle {
             rng,
             tanks,
             bullets: Vec::new(),
+            skid_particles: Vec::new(),
             crates,
             special,
         })
@@ -282,6 +284,7 @@ impl Battle {
         self.maze = maze;
         self.tanks = tanks;
         self.bullets.clear();
+        self.skid_particles.clear();
         self.phase = Self::initial_phase(self.tanks.len());
         self.round_number += 1;
         self.rng = rng;
@@ -430,14 +433,28 @@ impl Battle {
     }
 
     fn step_simulation(&mut self, inputs: &[TankInput]) -> Vec<Hit> {
+        // AS1 先取得本帧的 clip 列表。新建弹体立即可见，从下一帧才开始推进。
+        let existing_bullets = self.bullets.len();
+        let existing_specials = self.special.frame_start();
+        let existing_particles = self.skid_particles.len();
+        let mut skid_effects = SkidEffects {
+            rng: &mut self.rng,
+            particles: &mut self.skid_particles,
+        };
         for (tank, &input) in self.tanks.iter_mut().zip(inputs) {
             if tank.is_alive()
                 && !self.special.locks_control(tank)
                 && !tank.equipment_locks_control()
             {
-                tank.advance(&self.maze, input, self.settings.use_smooth_collision);
+                tank.advance(
+                    &self.maze,
+                    input,
+                    self.settings.use_smooth_collision,
+                    &mut skid_effects,
+                );
             }
         }
+        self.special.sample_aimers(&self.maze, &self.tanks);
         self.crates
             .advance(&self.maze, &mut self.tanks, &mut self.rng);
         for (tank, &input) in self.tanks.iter_mut().zip(inputs) {
@@ -463,15 +480,19 @@ impl Battle {
 
         let mut hits = Vec::new();
         let tanks = &mut self.tanks;
-        self.special.steer_remotes(inputs);
+        self.special.steer_remotes(inputs, existing_specials);
         self.special.advance_equipment(
             &self.maze,
             tanks,
             self.settings.use_smooth_collision,
             &mut hits,
+            &mut SkidEffects {
+                rng: &mut self.rng,
+                particles: &mut self.skid_particles,
+            },
         );
-        self.bullets
-            .retain_mut(|bullet| match bullet.advance(&self.maze, tanks) {
+        retain_existing(&mut self.bullets, existing_bullets, |bullet| {
+            match bullet.advance(&self.maze, tanks) {
                 BulletStep::Active => true,
                 BulletStep::Expired => false,
                 BulletStep::Hit(victim) => {
@@ -482,15 +503,37 @@ impl Battle {
                     });
                     false
                 }
-            });
-        self.special
-            .advance(&self.maze, tanks, &mut self.rng, &mut hits);
+            }
+        });
+        self.special.advance(
+            &self.maze,
+            tanks,
+            &mut self.rng,
+            &mut hits,
+            existing_specials,
+        );
+        retain_existing(&mut self.skid_particles, existing_particles, |particle| {
+            particle.advance(&self.maze.drawn_walls(), &mut self.rng)
+        });
         for tank in tanks {
             let alive = tank.is_alive();
             tank.equipment.finish_tick(alive);
         }
         hits
     }
+}
+
+pub(crate) fn retain_existing<T>(
+    entities: &mut Vec<T>,
+    existing: usize,
+    mut advance: impl FnMut(&mut T) -> bool,
+) {
+    let mut index = 0;
+    entities.retain_mut(|entity| {
+        let keep = index >= existing || advance(entity);
+        index += 1;
+        keep
+    });
 }
 
 #[cfg(test)]
@@ -535,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn firing_with_the_muzzle_inside_a_wall_can_reflect_back_immediately() {
+    fn firing_with_the_muzzle_inside_a_wall_can_reflect_back_on_the_first_move() {
         let maze = corridor(1);
         let s = maze.scale();
         let edge = maze.wall_thickness() / 2.0;
@@ -549,6 +592,12 @@ mod tests {
             fire: true,
             ..TankInput::default()
         }];
+        assert!(battle.step(&fire).unwrap().hits.is_empty());
+        assert_eq!(battle.bullets()[0].position(), muzzle);
+        assert_eq!(
+            battle.bullets()[0].ticks_left(),
+            crate::bullet::BULLET_LIFETIME
+        );
         assert_eq!(
             battle.step(&fire).unwrap().hits,
             [Hit {
@@ -788,12 +837,13 @@ mod tests {
         battle.set_enabled_specials(&[WeaponKind::Bullet, WeaponKind::Laser]);
         assert_eq!(battle.enabled_specials(), &[WeaponKind::Laser]);
         battle.tanks[0].set_weapon(WeaponKind::Laser);
-        assert_eq!(battle.snapshot().aimers().len(), 1);
+        assert!(battle.snapshot().aimers().is_empty());
         assert_eq!(battle.snapshot().tanks()[0].collision_points.len(), 23);
         let idle = [TankInput::default()];
         for _ in 1..AFTERMATH_TICKS {
             battle.step(&idle).unwrap();
         }
+        assert_eq!(battle.snapshot().aimers().len(), 1);
         battle
             .step(&[TankInput {
                 fire: true,

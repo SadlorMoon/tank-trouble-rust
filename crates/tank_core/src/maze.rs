@@ -10,6 +10,7 @@ use crate::math::{Aabb, Point, SegmentEntry};
 use crate::rng::GameRng;
 
 const CARDINAL_STEPS: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+const DEAD_END_DFS_STEPS: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
 const DIAGONAL_STEPS: [(i32, i32); 4] = [(1, -1), (1, 1), (-1, 1), (-1, -1)];
 
 /// 从左上角数起的零基网格坐标。
@@ -219,6 +220,45 @@ pub trait WallHitQuery {
     fn hit_wall(&self, x: f64, y: f64) -> bool;
 }
 
+pub(crate) struct WallGeometry<'a> {
+    segments: &'a [WallSegment],
+    half_width: f64,
+}
+
+impl WallHitQuery for WallGeometry<'_> {
+    fn hit_wall(&self, x: f64, y: f64) -> bool {
+        let point = Point::new(x, y);
+        self.segments
+            .iter()
+            .any(|wall| wall.bounds(self.half_width).contains(point))
+    }
+}
+
+impl WallGeometry<'_> {
+    pub(crate) fn first_entry(&self, from: Point, delta: Point) -> Option<SegmentEntry> {
+        let mut first: Option<SegmentEntry> = None;
+        for wall in self.segments {
+            let Some(entry) = wall.bounds(self.half_width).segment_entry(from, delta) else {
+                continue;
+            };
+            // 从墙面向外移动时，进入点在轨迹起点之前。
+            if entry.time < 0.0 {
+                continue;
+            }
+            first = Some(match first {
+                Some(previous) if (entry.time - previous.time).abs() <= 1e-12 => SegmentEntry {
+                    time: entry.time.min(previous.time),
+                    x: entry.x || previous.x,
+                    y: entry.y || previous.y,
+                },
+                Some(previous) if previous.time < entry.time => previous,
+                _ => entry,
+            });
+        }
+        first
+    }
+}
+
 /// 从一个起点计算的加权最短距离网格。
 #[derive(Clone, Debug, PartialEq)]
 pub struct DistanceField {
@@ -258,6 +298,7 @@ pub struct Maze {
     scale: f64,
     wall_thickness: f64,
     walls: Arc<[WallSegment]>,
+    drawn_walls: Arc<[WallSegment]>,
 }
 
 impl Maze {
@@ -367,11 +408,25 @@ impl Maze {
                 });
             }
         }
+        let walls: Arc<[_]> = walls.into();
+        let drawn_walls = if wall_thickness == 0.0 {
+            Arc::clone(&walls)
+        } else {
+            let floor = |p: Point| Point::new(p.x.floor(), p.y.floor());
+            walls
+                .iter()
+                .map(|wall| WallSegment {
+                    start: floor(wall.start),
+                    end: floor(wall.end),
+                })
+                .collect()
+        };
         Self {
             grid,
             scale,
             wall_thickness,
-            walls: walls.into(),
+            walls,
+            drawn_walls,
         }
     }
 
@@ -442,7 +497,7 @@ impl Maze {
             .collect()
     }
 
-    /// 初始叶格取 `max_penalty`，每向内剥离一层减一，最低为一。
+    /// 按列选择连通分量起点，以 AS1 的深度优先顺序反向剥离死路。
     /// `max_penalty == 0` 时所有惩罚均为零。
     pub fn dead_end_penalties(&self, max_penalty: u32) -> DeadEndPenalties {
         let size = self.grid.size;
@@ -451,29 +506,51 @@ impl Maze {
             return DeadEndPenalties { size, penalties };
         }
 
-        let mut degrees = Vec::with_capacity(size.len);
+        let mut seen = vec![false; size.len];
+        let mut search = Vec::new();
         let mut pending = Vec::new();
-        for (index, penalty) in penalties.iter_mut().enumerate() {
-            let degree = self.grid.open_neighbors(size.cell(index)).count();
-            degrees.push(degree);
-            if degree <= 1 {
-                *penalty = max_penalty;
-                pending.push(index);
-            }
-        }
 
-        let mut cursor = 0;
-        while let Some(&index) = pending.get(cursor) {
-            cursor += 1;
-            for next in self.grid.open_neighbors(size.cell(index)) {
-                let next_index = size.offset(next);
-                if penalties[next_index] != 0 {
+        for x in 0..size.width {
+            for y in 0..size.height {
+                let start = Cell::new(x, y);
+                if seen[size.offset(start)] {
                     continue;
                 }
-                degrees[next_index] -= 1;
-                if degrees[next_index] <= 1 {
-                    penalties[next_index] = penalties[index].saturating_sub(1).max(1);
-                    pending.push(next_index);
+                seen[size.offset(start)] = true;
+                search.push(start);
+                while let Some(cell) = search.pop() {
+                    pending.push(cell);
+                    for (dx, dy) in DEAD_END_DFS_STEPS {
+                        let Some(next) = self.grid.neighbor(cell, dx, dy) else {
+                            continue;
+                        };
+                        let index = size.offset(next);
+                        if self.grid.is_open(cell, next) && !seen[index] {
+                            seen[index] = true;
+                            search.push(next);
+                        }
+                    }
+                }
+
+                while let Some(cell) = pending.pop() {
+                    let index = size.offset(cell);
+                    if penalties[index] != 0 {
+                        continue;
+                    }
+                    let mut penalty = max_penalty;
+                    let mut remaining = self.grid.open_neighbors(cell).filter(|&next| {
+                        let neighbor_penalty = penalties[size.offset(next)];
+                        if neighbor_penalty == 0 {
+                            return true;
+                        }
+                        penalty = penalty.min(neighbor_penalty.saturating_sub(1).max(1));
+                        false
+                    });
+                    let next = remaining.next();
+                    if remaining.next().is_none() {
+                        penalties[index] = penalty;
+                        pending.extend(next);
+                    }
                 }
             }
         }
@@ -542,49 +619,38 @@ impl Maze {
 
     /// 命中包含墙体边界。线宽为零的稠密网格上，中心线本身可命中。
     pub fn hit_wall(&self, x: f64, y: f64) -> bool {
-        let half_width = self.wall_thickness / 2.0;
-        let point = Point::new(x, y);
-        self.walls
-            .iter()
-            .any(|wall| wall.bounds(half_width).contains(point))
+        self.logical_walls().hit_wall(x, y)
     }
 
     /// 线段第一次进入墙体的位置，以从 `from` 到 `to` 的比例表示。
     pub fn wall_entry_fraction(&self, from: Point, to: Point) -> Option<f64> {
-        self.first_wall_entry(from, to.offset(from, -1.0))
+        self.logical_walls()
+            .first_entry(from, to.offset(from, -1.0))
             .map(|entry| entry.time)
+    }
+
+    fn wall_geometry<'a>(&self, segments: &'a [WallSegment]) -> WallGeometry<'a> {
+        WallGeometry {
+            segments,
+            half_width: self.wall_thickness / 2.0,
+        }
+    }
+
+    pub(crate) fn logical_walls(&self) -> WallGeometry<'_> {
+        self.wall_geometry(&self.walls)
+    }
+
+    /// 实体碰撞使用 AS1 drawMaze 向下取整后的线段。
+    pub(crate) fn drawn_walls(&self) -> WallGeometry<'_> {
+        self.wall_geometry(&self.drawn_walls)
     }
 
     pub(crate) fn overlaps_rotated(&self, center: Point, half: Point, right: Point) -> bool {
         let half_width = self.wall_thickness / 2.0;
-        self.walls.iter().any(|wall| {
+        self.drawn_walls.iter().any(|wall| {
             wall.bounds(half_width)
                 .overlaps_rotated(center, half, right)
         })
-    }
-
-    pub(crate) fn first_wall_entry(&self, from: Point, delta: Point) -> Option<SegmentEntry> {
-        let half_width = self.wall_thickness / 2.0;
-        let mut first: Option<SegmentEntry> = None;
-        for wall in self.walls.iter() {
-            let Some(entry) = wall.bounds(half_width).segment_entry(from, delta) else {
-                continue;
-            };
-            // 从墙面向外移动时，进入点在轨迹起点之前。
-            if entry.time < 0.0 {
-                continue;
-            }
-            first = Some(match first {
-                Some(previous) if (entry.time - previous.time).abs() <= 1e-12 => SegmentEntry {
-                    time: entry.time.min(previous.time),
-                    x: entry.x || previous.x,
-                    y: entry.y || previous.y,
-                },
-                Some(previous) if previous.time < entry.time => previous,
-                _ => entry,
-            });
-        }
-        first
     }
 }
 
@@ -704,6 +770,17 @@ mod tests {
         assert_eq!(penalties.penalty_at(Cell::new(4, 1)), None);
         assert_eq!(maze.dead_end_penalties(1).penalty_at(joint), Some(1));
         assert_eq!(maze.dead_end_penalties(0).penalty_at(end), Some(0));
+    }
+
+    #[test]
+    fn dead_end_penalties_follow_the_dfs_stack_on_a_corridor() {
+        let [a, b, c] = [Cell::new(0, 0), Cell::new(1, 0), Cell::new(2, 0)];
+        let maze = Maze::from_passages(3, 1, &[(a, b), (b, c)]).unwrap();
+        let penalties = maze.dead_end_penalties(5);
+        assert_eq!(
+            [a, b, c].map(|cell| penalties.penalty_at(cell)),
+            [Some(3), Some(4), Some(5)]
+        );
     }
 
     #[test]
