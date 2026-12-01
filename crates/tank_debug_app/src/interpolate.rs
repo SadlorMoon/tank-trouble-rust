@@ -27,9 +27,13 @@ impl Snapshots {
         &self.curr_snapshot
     }
 
+    pub fn refresh_sandbox(&mut self, battle: &Battle) {
+        self.curr_snapshot = battle.snapshot();
+        self.match_projectiles();
+    }
+
     pub fn advance(&mut self, battle: &Battle) {
         self.bullet_starts.clear();
-        self.projectile_starts.clear();
         let next = battle.snapshot();
         let last = &self.curr_snapshot;
         if last.round_number() == next.round_number() {
@@ -47,19 +51,26 @@ impl Snapshots {
                     .map_or(view.position, |(previous, _)| previous.position);
                 self.bullet_starts.push(start);
             }
-            self.used_projectiles.clear();
-            self.used_projectiles
-                .resize(last.projectiles().len(), false);
-            for projectile in next.projectiles() {
-                let previous =
-                    match_projectile(projectile, last.projectiles(), &mut self.used_projectiles);
-                self.projectile_starts.push(previous);
-            }
         }
         self.bullet_lifetimes.clear();
         self.bullet_lifetimes
             .extend(battle.bullets().iter().map(|b| b.ticks_left()));
         self.prev_snapshot = std::mem::replace(&mut self.curr_snapshot, next);
+        self.match_projectiles();
+    }
+
+    fn match_projectiles(&mut self) {
+        self.projectile_starts.clear();
+        if self.prev_snapshot.round_number() != self.curr_snapshot.round_number() {
+            return;
+        }
+        let previous = self.prev_snapshot.projectiles();
+        self.used_projectiles.clear();
+        self.used_projectiles.resize(previous.len(), false);
+        for projectile in self.curr_snapshot.projectiles() {
+            let start = match_projectile(projectile, previous, &mut self.used_projectiles);
+            self.projectile_starts.push(start);
+        }
     }
 
     pub fn frame(&self, alpha: f64) -> RenderFrame<'_> {

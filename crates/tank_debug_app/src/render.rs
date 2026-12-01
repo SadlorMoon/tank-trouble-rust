@@ -3,16 +3,17 @@
 mod hud;
 mod tank;
 
+use crate::assets::{Skin, Sprite, Team};
 use crate::interpolate::RenderFrame;
 use hud::{HudCache, HudState};
 use std::io;
 use tank::TankColors;
 use tank_ai::LaikaStatus;
 use tank_core::config::{HEIGHTTOBOTTOM, MOVIEHEIGHT, MOVIEWIDTH};
-use tank_core::{EquipmentSnapshot, Point, ProjectileKind, RenderSnapshot, ToroPhase};
+use tank_core::{EquipmentSnapshot, Point, ProjectileKind, RenderSnapshot, TankPose, ToroPhase};
 use tiny_skia::{
-    Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, StrokeDash,
-    Transform,
+    Color, FillRule, FilterQuality, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap,
+    PixmapPaint, Rect, Stroke, StrokeDash, Transform,
 };
 
 pub const WIDTH: usize = MOVIEWIDTH as usize;
@@ -51,6 +52,8 @@ pub struct Frame {
     static_arena_cache: Option<Pixmap>,
     arena_key: Option<ArenaKey>,
     hud_cache: HudCache,
+    skin: Option<Skin>,
+    skin_enabled: bool,
     pixels: Vec<u32>,
     #[cfg(test)]
     arena_redraws: usize,
@@ -58,16 +61,18 @@ pub struct Frame {
 
 impl Frame {
     pub fn new() -> io::Result<Self> {
-        Ok(Self::with_hud(HudCache::new()?))
+        Ok(Self::with_hud(HudCache::new()?, Skin::discover()))
     }
 
-    fn with_hud(hud_cache: HudCache) -> Self {
+    fn with_hud(hud_cache: HudCache, skin: Option<Skin>) -> Self {
         Self {
             size: (0, 0),
             scene: None,
             static_arena_cache: None,
             arena_key: None,
             hud_cache,
+            skin_enabled: skin.is_some(),
+            skin,
             pixels: Vec::new(),
             #[cfg(test)]
             arena_redraws: 0,
@@ -80,6 +85,12 @@ impl Frame {
 
     pub fn pixels(&self) -> &[u32] {
         &self.pixels
+    }
+
+    pub fn toggle_skin(&mut self) {
+        if self.skin.is_some() {
+            self.skin_enabled = !self.skin_enabled;
+        }
     }
 
     pub fn draw(
@@ -117,11 +128,24 @@ impl Frame {
             }
         }
         scene.data_mut().copy_from_slice(background.data());
-        Canvas { scene, transform }.draw_scene(frame, origin, show_probes, laika.is_some());
+        let active_skin = self.skin.as_ref().filter(|_| self.skin_enabled);
+        Canvas { scene, transform }.draw_scene(
+            frame,
+            origin,
+            show_probes,
+            laika.is_some(),
+            active_skin,
+        );
         self.hud_cache.composite(
             scene,
             transform,
-            HudState::new(snapshot, show_probes, laika),
+            HudState::new(
+                snapshot,
+                show_probes,
+                laika,
+                self.skin.as_ref().map(|_| self.skin_enabled),
+            ),
+            active_skin,
         )?;
 
         self.pixels.resize(scene.pixels().len(), 0);
@@ -201,6 +225,27 @@ struct Canvas<'a> {
 }
 
 impl Canvas<'_> {
+    fn sprite(&mut self, sprite: &Sprite, pose: TankPose, scale: f64, opacity: f64) {
+        let transform = sprite.transform(
+            scale as f32,
+            pose.angle_deg as f32,
+            pose.position.x as f32,
+            pose.position.y as f32,
+        );
+        self.scene.draw_pixmap(
+            0,
+            0,
+            sprite.image.as_ref(),
+            &PixmapPaint {
+                quality: FilterQuality::Bilinear,
+                opacity: opacity as f32,
+                ..PixmapPaint::default()
+            },
+            self.transform.pre_concat(transform),
+            None,
+        );
+    }
+
     fn fill(&mut self, path: &Path, rgb: u32, opacity: u8) {
         self.scene.fill_path(
             path,
@@ -251,6 +296,7 @@ impl Canvas<'_> {
         origin: Point,
         show_probes: bool,
         laika: bool,
+        skin: Option<&Skin>,
     ) {
         let unit = snapshot.scale() / 50.0;
         for signal in snapshot.remote_signals() {
@@ -314,6 +360,20 @@ impl Canvas<'_> {
                 }
             }
             if mine.opacity == 0.0 {
+                continue;
+            }
+            if let Some(sprite) = skin.and_then(|skin| {
+                skin.mine(
+                    mine.armed || mine.detonation_left.is_some(),
+                    Team::player(mine.owner, laika),
+                )
+            }) {
+                self.sprite(
+                    sprite,
+                    TankPose::new(center, mine.angle_deg),
+                    unit * 0.25,
+                    mine.opacity,
+                );
                 continue;
             }
             let color = TankColors::player(mine.owner, laika).turret;
@@ -491,6 +551,7 @@ impl Canvas<'_> {
         origin: Point,
         show_probes: bool,
         laika: bool,
+        skin: Option<&Skin>,
     ) {
         let snapshot = frame.snapshot;
         let unit = snapshot.scale() / 50.0;
@@ -500,6 +561,10 @@ impl Canvas<'_> {
                 continue;
             }
             let center = translated(item.position, origin);
+            if let Some(sprite) = skin.and_then(|skin| skin.crate_pickup.as_ref()) {
+                self.sprite(sprite, TankPose::new(center, item.angle_deg), scale, 1.0);
+                continue;
+            }
             let t = |(x, y)| local(center, item.angle_deg, scale, x, y);
             self.silhouette(
                 &[(-10.0, -10.0), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0)].map(t),
@@ -585,25 +650,79 @@ impl Canvas<'_> {
         }
         for tank in snapshot.tanks().iter().filter(|tank| tank.alive) {
             let pose = frame.tank_pose(tank.id, tank.pose);
+            let center = translated(pose.position, origin);
+            let toro = snapshot.equipment().iter().any(|equipment| {
+                matches!(equipment, EquipmentSnapshot::ElToro { owner, .. } if *owner == tank.id)
+            });
+            if let Some(sprites) =
+                skin.and_then(|skin| skin.tank(tank.weapon, toro, Team::player(tank.id, laika)))
+            {
+                for sprite in sprites {
+                    self.sprite(
+                        sprite,
+                        TankPose::new(center, pose.angle_deg),
+                        tank.tank_scale,
+                        1.0,
+                    );
+                }
+                continue;
+            }
             self.tank(
-                translated(pose.position, origin),
+                center,
                 pose.angle_deg,
                 tank.tank_scale,
                 tank.weapon,
                 TankColors::player(tank.id, laika),
             );
         }
-        self.weapon_effects(snapshot, origin, show_probes, laika);
+        self.weapon_effects(snapshot, origin, show_probes, laika, skin);
         self.equipment(snapshot, origin, laika);
         for (index, bullet) in snapshot.bullets().iter().enumerate() {
             let p = translated(frame.bullet_position(index, bullet.position), origin);
-            self.circle(p, 2.75 * unit, TRACK, 255);
+            if let Some(sprite) = skin.and_then(|skin| skin.bullet.as_ref()) {
+                self.sprite(sprite, TankPose::new(p, 0.0), unit, 1.0);
+            } else {
+                self.circle(p, 2.75 * unit, TRACK, 255);
+            }
         }
         for (index, &projectile) in snapshot.projectiles().iter().enumerate() {
             let projectile = frame.projectile(index, projectile);
             let center = translated(projectile.position, origin);
             let t = |(x, y)| local(center, projectile.angle_deg, unit, x, y);
             let team = TankColors::player(projectile.owner, laika).turret;
+            match projectile.kind {
+                ProjectileKind::RcMissile => {
+                    for (distance, radius, opacity) in
+                        [(6.0, 2.2, 135), (9.0, 1.8, 90), (12.0, 1.2, 45)]
+                    {
+                        self.circle(t((0.0, distance)), radius * unit, team, opacity);
+                    }
+                }
+                ProjectileKind::Homing => {
+                    let trail = if projectile.homing_active {
+                        team
+                    } else {
+                        MUTED
+                    };
+                    for (distance, size, alpha) in
+                        [(6.5, 2.3, 130), (9.0, 1.8, 85), (12.0, 1.4, 40)]
+                    {
+                        self.circle(t((0.0, distance)), size * unit, trail, alpha);
+                    }
+                }
+                _ => {}
+            }
+            if let Some(sprite) = skin.and_then(|skin| {
+                skin.projectile(projectile.kind, Team::player(projectile.owner, laika))
+            }) {
+                self.sprite(
+                    sprite,
+                    TankPose::new(center, projectile.angle_deg),
+                    unit,
+                    projectile.opacity,
+                );
+                continue;
+            }
             match projectile.kind {
                 ProjectileKind::FragBomb => {
                     self.circle(center, 3.6 * unit, TRACK, 255);
@@ -627,11 +746,6 @@ impl Canvas<'_> {
                     );
                 }
                 ProjectileKind::RcMissile => {
-                    for (distance, radius, opacity) in
-                        [(6.0, 2.2, 135), (9.0, 1.8, 90), (12.0, 1.2, 45)]
-                    {
-                        self.circle(t((0.0, distance)), radius * unit, team, opacity);
-                    }
                     self.silhouette(
                         &[
                             (0.0, -5.25),
@@ -651,16 +765,6 @@ impl Canvas<'_> {
                     self.circle(t((0.0, -0.8)), 1.2 * unit, WHITE, 255);
                 }
                 ProjectileKind::Homing => {
-                    let trail = if projectile.homing_active {
-                        team
-                    } else {
-                        MUTED
-                    };
-                    for (distance, size, alpha) in
-                        [(6.5, 2.3, 130), (9.0, 1.8, 85), (12.0, 1.4, 40)]
-                    {
-                        self.circle(t((0.0, distance)), size * unit, trail, alpha);
-                    }
                     self.silhouette(
                         &[
                             (0.0, -5.25),
@@ -721,7 +825,7 @@ mod tests {
         let spawns =
             [3, 9].map(|x| TankPose::new(maze.cell_center(Cell::new(x, 0)).unwrap(), 90.0));
         let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
-        let mut frame = Frame::with_hud(HudCache::default());
+        let mut frame = Frame::with_hud(HudCache::default(), None);
         let size = (1384, 960);
         frame
             .draw(RenderFrame::still(&battle.snapshot()), false, None, size)
@@ -759,7 +863,7 @@ mod tests {
     #[test]
     fn vector_frame_uses_native_size_and_produces_fractional_edge_coverage() {
         let battle = Battle::new_random_round(2, BattleSettings::default(), None, 61).unwrap();
-        let mut frame = Frame::with_hud(HudCache::default());
+        let mut frame = Frame::with_hud(HudCache::default(), None);
         let size = (1730, 1200);
         frame
             .draw(RenderFrame::still(&battle.snapshot()), true, None, size)
@@ -809,7 +913,7 @@ mod tests {
     #[test]
     fn small_windows_render_directly_at_output_size_with_white_letterboxing() {
         let battle = Battle::new_random_round(2, BattleSettings::default(), None, 3).unwrap();
-        let mut frame = Frame::with_hud(HudCache::default());
+        let mut frame = Frame::with_hud(HudCache::default(), None);
         frame
             .draw(
                 RenderFrame::still(&battle.snapshot()),
@@ -828,7 +932,7 @@ mod tests {
     #[test]
     fn background_and_hud_cache_are_reused_and_invalidated_independently() {
         let mut battle = Battle::new_random_round(2, BattleSettings::default(), None, 17).unwrap();
-        let mut frame = Frame::with_hud(HudCache::default());
+        let mut frame = Frame::with_hud(HudCache::default(), None);
         let size = (1384, 960);
         let snapshot = battle.snapshot();
         frame
@@ -894,7 +998,7 @@ mod tests {
             .map(|cell| TankPose::new(maze.cell_center(cell).unwrap(), 0.0));
         let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
         let snapshot = battle.snapshot();
-        let mut frame = Frame::with_hud(HudCache::default());
+        let mut frame = Frame::with_hud(HudCache::default(), None);
         frame
             .draw(
                 RenderFrame::still(&snapshot),

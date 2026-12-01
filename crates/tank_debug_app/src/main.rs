@@ -2,6 +2,7 @@
 
 #![deny(unsafe_code)]
 
+mod assets;
 mod input;
 mod interpolate;
 mod render;
@@ -65,6 +66,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             if keys.take_press(Key::F1) | keys.take_press(Key::Tab) {
                 show_probes = !show_probes;
             }
+            if keys.take_press(Key::F3) {
+                frame.toggle_skin();
+            }
             let switch_mode = keys.take_press(Key::F2);
             if switch_mode {
                 laika = if laika.is_some() {
@@ -78,6 +82,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 snapshots.advance(&battle);
                 accumulated = Duration::ZERO;
                 keys.clear_presses();
+            }
+            if keys.apply_sandbox(&mut battle) {
+                snapshots.refresh_sandbox(&battle);
             }
         }
 

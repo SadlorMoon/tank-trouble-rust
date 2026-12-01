@@ -2,11 +2,12 @@ use std::{collections::HashMap, env, fs, io, path::PathBuf};
 
 use tank_ai::LaikaStatus;
 use tank_core::config::{HEIGHTTOBOTTOM, TICK_HZ};
-use tank_core::{Point, RenderSnapshot, RoundPhase, WeaponKind};
+use tank_core::{EquipmentSnapshot, Point, RenderSnapshot, RoundPhase, TankPose, WeaponKind};
 use tiny_skia::{FillRule, Path, PathBuilder, Pixmap, Transform};
 use ttf_parser::{Face, OutlineBuilder};
 
 use super::{color, paint, pixmap, Canvas, TankColors, ARENA, MUTED, PAGE, TRACK, WIDTH};
+use crate::assets::{Skin, Team};
 
 const PLAYER_NAMES: [&str; 3] = ["玩家 1", "玩家 2", "玩家 3"];
 const AI_NAME: &str = "Laika AI";
@@ -20,6 +21,10 @@ const P1_CONTROLS: &str = "WASD + 空格 / Q";
 const P2_CONTROLS: &str = "   方向键 + M";
 const OTHER_CONTROLS: &str = "   F2 模式   R 重开   F1 / Tab 探针";
 const EXIT: &str = "   Esc 退出";
+const SPRITES: &str = "   F3 原版贴图";
+const VECTORS: &str = "   F3 矢量";
+const SANDBOX: &str =
+    "1 普通弹  2 激光  3 破片  4 加特林  5 追踪  6 遥控  7 死光  8 地雷    9 蛮牛  0 护盾  C 刷箱";
 
 #[derive(Default)]
 pub(super) struct HudCache {
@@ -65,6 +70,7 @@ impl HudCache {
         scene: &mut Pixmap,
         stage: Transform,
         state: HudState,
+        skin: Option<&Skin>,
     ) -> io::Result<()> {
         let y = (stage.ty + ARENA * stage.sy).round() as u32;
         let bottom = ((stage.ty + (ARENA + HEIGHTTOBOTTOM as f32) * stage.sy).round() as u32)
@@ -88,7 +94,7 @@ impl HudCache {
                 scene: hud,
                 transform,
             }
-            .draw_hud(&self.glyphs, &state);
+            .draw_hud(&self.glyphs, &state, skin);
             self.state = Some(state);
             self.transform = Some(transform);
             #[cfg(test)]
@@ -114,6 +120,7 @@ pub(super) struct HudState {
     round: u64,
     phase: Phase,
     show_probes: bool,
+    skin: Option<bool>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -122,6 +129,7 @@ struct Player {
     weapon: WeaponKind,
     live_bullets: usize,
     alive: bool,
+    equipment: &'static str,
 }
 
 #[derive(PartialEq, Eq)]
@@ -138,6 +146,7 @@ impl HudState {
         snapshot: &RenderSnapshot,
         show_probes: bool,
         laika: Option<LaikaStatus>,
+        skin: Option<bool>,
     ) -> Self {
         let mut players = [None, None, None];
         for tank in snapshot.tanks() {
@@ -146,7 +155,17 @@ impl HudState {
                 weapon: tank.weapon,
                 live_bullets: tank.live_bullets,
                 alive: tank.alive,
+                equipment: "",
             });
+        }
+        for equipment in snapshot.equipment() {
+            let (id, label) = match equipment {
+                EquipmentSnapshot::ElToro { owner, .. } => (*owner, "  蛮牛"),
+                EquipmentSnapshot::Shield { owner, .. } => (*owner, "  护盾"),
+            };
+            if let Some(player) = &mut players[id] {
+                player.equipment = label;
+            }
         }
         let phase = match snapshot.phase() {
             RoundPhase::Playing => Phase::Playing,
@@ -166,6 +185,7 @@ impl HudState {
             round: snapshot.round_number(),
             phase,
             show_probes,
+            skin,
         }
     }
 
@@ -179,7 +199,7 @@ impl HudState {
 }
 
 impl Canvas<'_> {
-    fn draw_hud(&mut self, glyphs: &HashMap<char, Glyph>, state: &HudState) {
+    fn draw_hud(&mut self, glyphs: &HashMap<char, Glyph>, state: &HudState, skin: Option<&Skin>) {
         self.rectangle(0.0, 0.0, WIDTH as f32, 1.0, 0xC0C0C0);
         let three_players = state.players[2].is_some();
         let player_x = if three_players {
@@ -190,13 +210,23 @@ impl Canvas<'_> {
         for (id, player) in state.players.iter().enumerate() {
             let Some(player) = player else { continue };
             let x = player_x[id];
-            self.tank(
-                Point::new(f64::from(x + 14.0), 31.0),
-                0.0,
-                0.42,
-                WeaponKind::Bullet,
-                TankColors::player(id, state.laika.is_some()),
-            );
+            let center = Point::new(f64::from(x + 14.0), 31.0);
+            let ai = state.laika.is_some();
+            if let Some(sprites) =
+                skin.and_then(|skin| skin.tank(WeaponKind::Bullet, false, Team::player(id, ai)))
+            {
+                for sprite in sprites {
+                    self.sprite(sprite, TankPose::new(center, 0.0), 0.42, 1.0);
+                }
+            } else {
+                self.tank(
+                    center,
+                    0.0,
+                    0.42,
+                    WeaponKind::Bullet,
+                    TankColors::player(id, ai),
+                );
+            }
             let name = state.player_name(id);
             self.text(glyphs, (x + 36.0, 24.0), 16.0, name, TRACK);
             let score = player.score.to_string();
@@ -209,9 +239,10 @@ impl Canvas<'_> {
             self.text(glyphs, (x + 94.0, 34.0), score_size, &score, TRACK);
             let alive = if player.alive { "" } else { "  出局" };
             let details = format!(
-                "{}  活弹 {}{alive}",
+                "{}  活弹 {}{}{alive}",
                 player.weapon.name(),
-                player.live_bullets
+                player.live_bullets,
+                player.equipment,
             );
             self.text(glyphs, (x + 36.0, 49.0), 12.0, &details, MUTED);
         }
@@ -256,8 +287,14 @@ impl Canvas<'_> {
         } else {
             "隐藏"
         };
-        let controls = format!("{P1_CONTROLS}{p2}{OTHER_CONTROLS}{probes}{EXIT}");
-        self.text(glyphs, (15.0, 73.0), 12.0, &controls, MUTED);
+        let skin = match state.skin {
+            Some(true) => SPRITES,
+            Some(false) => VECTORS,
+            None => "",
+        };
+        let controls = format!("{P1_CONTROLS}{p2}{OTHER_CONTROLS}{probes}{skin}{EXIT}");
+        self.text(glyphs, (15.0, 67.0), 10.0, &controls, MUTED);
+        self.text(glyphs, (15.0, 78.0), 10.0, SANDBOX, MUTED);
     }
 
     fn text(
@@ -299,6 +336,9 @@ fn load_glyphs(face: &Face<'_>) -> Option<HashMap<char, Glyph>> {
             P1_CONTROLS,
             P2_CONTROLS,
             OTHER_CONTROLS,
+            SPRITES,
+            VECTORS,
+            SANDBOX,
             EXIT,
             "0123456789. ·活弹出局显示隐藏第对战中余震秒获胜平准备下一",
             WeaponKind::Bullet.name(),

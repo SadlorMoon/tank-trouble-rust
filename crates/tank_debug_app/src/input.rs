@@ -1,11 +1,33 @@
 use std::{cell::RefCell, rc::Rc};
 
 use minifb::{InputCallback, Key};
-use tank_core::TankInput;
+use tank_core::{Battle, EquipmentKind, TankInput, WeaponKind};
 
 const PLAYER_KEYS: [[Key; 5]; 2] = [
     [Key::W, Key::S, Key::A, Key::D, Key::Space],
     [Key::Up, Key::Down, Key::Left, Key::Right, Key::M],
+];
+
+const WEAPON_KEYS: [Key; 8] = [
+    Key::Key1,
+    Key::Key2,
+    Key::Key3,
+    Key::Key4,
+    Key::Key5,
+    Key::Key6,
+    Key::Key7,
+    Key::Key8,
+];
+
+const SANDBOX_WEAPONS: [WeaponKind; 8] = [
+    WeaponKind::Bullet,
+    WeaponKind::Laser,
+    WeaponKind::Frag,
+    WeaponKind::Gatling,
+    WeaponKind::Homing,
+    WeaponKind::RcMissile,
+    WeaponKind::DeathRay,
+    WeaponKind::Mine,
 ];
 
 pub struct Keyboard {
@@ -57,6 +79,33 @@ impl Keyboard {
         self.pressed.fill(false);
         self.fire_presses.fill(0);
         self.last_fire.fill(false);
+    }
+
+    pub fn apply_sandbox(&mut self, battle: &mut Battle) -> bool {
+        let mut changed = false;
+        for (key, weapon) in WEAPON_KEYS.into_iter().zip(SANDBOX_WEAPONS) {
+            if self.take_press(key) {
+                changed |= battle.debug_set_weapon(0, weapon);
+            }
+        }
+        for (key, equipment) in [
+            (Key::Key9, EquipmentKind::ElToro),
+            (Key::Key0, EquipmentKind::Shield),
+        ] {
+            if !self.take_press(key) {
+                continue;
+            }
+            let tank = &battle.tanks()[0];
+            let selected = (tank.equipment() != Some(equipment)).then_some(equipment);
+            if selected == Some(EquipmentKind::ElToro) && tank.weapon() != WeaponKind::Bullet {
+                changed |= battle.debug_set_weapon(0, WeaponKind::Bullet);
+            }
+            changed |= battle.set_equipment(0, selected);
+        }
+        if self.take_press(Key::C) {
+            changed |= battle.debug_spawn_crate();
+        }
+        changed
     }
 
     pub fn next_tick(&mut self) -> [TankInput; 2] {

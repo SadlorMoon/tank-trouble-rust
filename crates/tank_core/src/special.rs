@@ -671,6 +671,19 @@ impl SpecialWeapons {
         }
     }
 
+    pub(crate) fn debug_cancel_weapon(&mut self, id: TankId) {
+        if let Some(slot) = self.gatling.get_mut(id) {
+            *slot = None;
+        }
+        if let Some(slot) = self.remote_aim.get_mut(id) {
+            *slot = None;
+        }
+        self.flights.retain(|flight| {
+            !(flight.owner == id && matches!(flight.mode, FlightMode::Remote { .. }))
+        });
+        self.death_rays.retain(|ray| ray.view().owner != id);
+    }
+
     pub(crate) fn advance_equipment(
         &mut self,
         maze: &Maze,

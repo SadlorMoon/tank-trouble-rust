@@ -140,7 +140,7 @@ impl CrateSystem {
         });
     }
 
-    fn try_spawn(&mut self, maze: &Maze, tanks: &[Tank], rng: &mut impl GameRng) {
+    pub(crate) fn try_spawn(&mut self, maze: &Maze, tanks: &[Tank], rng: &mut impl GameRng) {
         if self.boxes.len() >= MAX_CRATES || self.enabled.is_empty() {
             return;
         }

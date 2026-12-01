@@ -325,6 +325,27 @@ impl Battle {
         self.crates.enabled()
     }
 
+    /// Immediately equips a living tank in the debug sandbox.
+    pub fn debug_set_weapon(&mut self, id: TankId, weapon: WeaponKind) -> bool {
+        let Some(tank) = self.tanks.get_mut(id).filter(|tank| tank.is_alive()) else {
+            return false;
+        };
+        self.special.debug_cancel_weapon(id);
+        if weapon != WeaponKind::Bullet && tank.equipment() == Some(EquipmentKind::ElToro) {
+            tank.equipment = Equipment::None;
+        }
+        tank.set_weapon(weapon);
+        true
+    }
+
+    /// Attempts one crate spawn without waiting for the regular spawn timer.
+    pub fn debug_spawn_crate(&mut self) -> bool {
+        let before = self.crates.views().count();
+        self.crates
+            .try_spawn(&self.maze, &self.tanks, &mut self.rng);
+        self.crates.views().count() > before
+    }
+
     /// Equips a living tank for the current round. El Toro uses the primary fire input,
     /// so it can only be equipped while the tank holds the ordinary cannon.
     pub fn set_equipment(&mut self, id: TankId, kind: Option<EquipmentKind>) -> bool {
