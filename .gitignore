@@ -1,3 +1,6 @@
 ﻿/target/
 .codex_*.txt
 **/*.rs.bk
+
+/core_4399/
+/ref_classic_v403_diff/
