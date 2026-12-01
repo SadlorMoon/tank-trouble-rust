@@ -15,6 +15,10 @@ pub const HULL_HALF_WIDTH: f64 = 30.5;
 pub const HULL_HALF_HEIGHT: f64 = 40.5;
 pub const TANK_SCALE_FACTOR: f64 = 0.55;
 
+const TURN_STEP: f64 = TURN_SPEED_DEG / STEPS as f64;
+const END_PROBE_EXPANSION: f64 = 1.1;
+const SIDE_PROBE_EXPANSION: f64 = 1.4;
+
 const HULL: Aabb = Aabb::new(
     Point::new(-HULL_HALF_WIDTH, -HULL_HALF_HEIGHT),
     Point::new(HULL_HALF_WIDTH, HULL_HALF_HEIGHT),
@@ -395,37 +399,12 @@ impl Tank {
             })
     }
 
-    fn group_blocked(&self, maze: &Maze, pose: TankPose, points: &[Point], expansion: f64) -> bool {
-        let transform = TankTransform::new(pose, self.tank_scale());
+    fn group_blocked(&self, maze: &Maze, points: &[Point], expansion: f64) -> bool {
+        let transform = TankTransform::new(self.pose, self.tank_scale());
         points.iter().any(|point| {
             let p = transform.to_world(Point::new(point.x * expansion, point.y * expansion));
             maze.hit_wall(p.x, p.y)
         })
-    }
-
-    fn try_pose(&mut self, maze: &Maze, pose: TankPose) -> bool {
-        let candidate = TankTransform::new(pose, self.tank_scale());
-        let previous = TankTransform::new(self.pose, self.tank_scale());
-        if maze.cell_at(pose.position).is_none()
-            || self.samples().any(|point| {
-                let p = candidate.to_world(point);
-                if maze.hit_wall(p.x, p.y) {
-                    return true;
-                }
-                // 密集网格的墙可能只有中心线，端点检测外还要检查探针是否跨线。
-                if maze.wall_thickness() == 0.0 {
-                    let before = previous.to_world(point);
-                    return maze
-                        .first_wall_entry(before, p.offset(before, -1.0))
-                        .is_some();
-                }
-                false
-            })
-        {
-            return false;
-        }
-        self.pose = pose;
-        true
     }
 
     pub(crate) fn advance(&mut self, maze: &Maze, input: TankInput, smooth: bool) {
@@ -444,66 +423,122 @@ impl Tank {
         let reverse = REVERSE_SPEED * unit;
         let move_step = f64::from(u8::from(input.forward)) * forward
             - f64::from(u8::from(input.backward)) * reverse;
-        let turn_step =
-            f64::from(i8::from(input.right) - i8::from(input.left)) * TURN_SPEED_DEG / STEPS as f64;
-        let mut bumped = false;
+        let turn_step = f64::from(i8::from(input.right) - i8::from(input.left)) * TURN_STEP;
+        let old_pose = self.pose;
         for _ in 0..STEPS {
-            if turn_step != 0.0 {
-                let turned = TankPose::new(
-                    self.pose.position,
-                    (self.pose.angle_deg + turn_step).rem_euclid(360.0),
-                );
-                bumped |= !self.try_pose(maze, turned);
+            self.pose.angle_deg += turn_step;
+            self.pose = self.pose.translated(self.forward(), move_step);
+        }
+
+        let mut bumped = false;
+        if self.samples_hit_wall(maze) {
+            self.pose = old_pose;
+            let (front, count) = self.front_samples();
+            let leading: &[Point] = if move_step > 0.0 {
+                &front[..count]
+            } else if move_step < 0.0 {
+                &REAR
+            } else {
+                &[]
+            };
+            let mut old_position = old_pose.position;
+            for _ in 0..STEPS {
+                let previous_angle = self.pose.angle_deg;
+                self.pose.angle_deg += turn_step;
+                if self.samples_hit_wall(maze) {
+                    self.pose.angle_deg = previous_angle;
+                    bumped = true;
+                }
+
+                old_position = self.pose.position;
+                self.pose = self.pose.translated(self.forward(), move_step);
+                if self.group_blocked(maze, leading, 1.0) {
+                    self.pose.position = old_position;
+                    bumped = true;
+                }
             }
-            if move_step != 0.0 {
-                let advanced = self.pose.translated(self.forward(), move_step);
-                bumped |= !self.try_pose(maze, advanced);
+
+            if smooth && bumped {
+                for _ in 0..SMOOTH_ROUNDS {
+                    if self.pose.angle_deg == old_pose.angle_deg {
+                        self.clear_sides(maze, move_step, reverse);
+                        self.clear_ends(maze, forward, reverse);
+                        if self.samples_hit_wall(maze) {
+                            self.pose.angle_deg = old_pose.angle_deg;
+                            if self.samples_hit_wall(maze) {
+                                self.pose.position = old_position;
+                            }
+                        }
+                    }
+                    self.prevent_corner_stick(maze, reverse);
+                }
             }
         }
-        if smooth && bumped {
-            for _ in 0..SMOOTH_ROUNDS {
-                self.clear_sides(maze, move_step, reverse);
-                self.clear_ends(maze, forward, reverse);
+
+        if !bumped {
+            let offset = (360.0 + self.pose.angle_deg) % TURN_SPEED_DEG;
+            if offset != 0.0 {
+                let angle = self.pose.angle_deg;
+                self.pose.angle_deg += if offset < TURN_SPEED_DEG / 2.0 {
+                    -offset
+                } else {
+                    TURN_SPEED_DEG - offset
+                };
+                if self.samples_hit_wall(maze) {
+                    self.pose.angle_deg = angle;
+                }
             }
         }
+        self.pose.angle_deg = self.pose.angle_deg.rem_euclid(360.0);
         !bumped
     }
 
+    fn prevent_corner_stick(&mut self, maze: &Maze, reverse: f64) {
+        let right = TankTransform::new(self.pose, self.tank_scale()).right;
+        if self.group_blocked(maze, &LEFT, 1.0)
+            && !self.group_blocked(maze, &RIGHT, END_PROBE_EXPANSION)
+        {
+            self.pose = self.pose.translated(right, reverse);
+        } else if self.group_blocked(maze, &RIGHT, 1.0)
+            && !self.group_blocked(maze, &LEFT, END_PROBE_EXPANSION)
+        {
+            self.pose = self.pose.translated(right, -reverse);
+        }
+    }
+
     fn clear_sides(&mut self, maze: &Maze, move_step: f64, reverse: f64) {
-        let left = self.group_blocked(maze, self.pose, &LEFT, 1.4);
-        let right = self.group_blocked(maze, self.pose, &RIGHT, 1.4);
-        let side = f64::from(i8::from(left) - i8::from(right));
-        if side == 0.0 {
-            return;
-        }
-        let transform = TankTransform::new(self.pose, self.tank_scale());
-        let mut correction = self.pose;
-        if move_step == 0.0 {
-            correction = correction.translated(transform.right, side * reverse);
+        let side = if self.group_blocked(maze, &LEFT, SIDE_PROBE_EXPANSION) {
+            1.0
+        } else if self.group_blocked(maze, &RIGHT, SIDE_PROBE_EXPANSION) {
+            -1.0
         } else {
-            let turn = if move_step < 0.0 { -side } else { side };
-            correction.angle_deg =
-                (correction.angle_deg + turn * TURN_SPEED_DEG / STEPS as f64).rem_euclid(360.0);
+            // Choose a fixed direction for the half-step so identical inputs replay exactly.
+            self.pose.angle_deg += TURN_STEP / 2.0;
+            return;
+        };
+        if move_step == 0.0 {
+            let right = TankTransform::new(self.pose, self.tank_scale()).right;
+            self.pose = self.pose.translated(right, side * reverse);
         }
-        self.try_pose(maze, correction);
+        let direction = if move_step < 0.0 { -side } else { side };
+        self.pose.angle_deg += direction * TURN_STEP;
     }
 
     fn clear_ends(&mut self, maze: &Maze, forward: f64, reverse: f64) {
         let (front, count) = self.front_samples();
-        let front_hit = self.group_blocked(maze, self.pose, &front[..count], 1.1);
-        let rear_hit = self.group_blocked(maze, self.pose, &REAR, 1.1);
+        let front_hit = self.group_blocked(maze, &front[..count], END_PROBE_EXPANSION);
+        let rear_hit = self.group_blocked(maze, &REAR, END_PROBE_EXPANSION);
         let transform = TankTransform::new(self.pose, self.tank_scale());
-        let correction = match (front_hit, rear_hit) {
+        self.pose = match (front_hit, rear_hit) {
             (true, false) => self.pose.translated(transform.forward(), -reverse),
             (false, true) => self.pose.translated(transform.forward(), forward),
             (true, true) => {
-                let left = self.group_blocked(maze, self.pose, &LEFT, 1.4);
+                let left = self.group_blocked(maze, &LEFT, SIDE_PROBE_EXPANSION);
                 let sign = if left { 1.0 } else { -1.0 };
                 self.pose.translated(transform.right, sign * reverse)
             }
-            (false, false) => return,
+            (false, false) => self.pose,
         };
-        self.try_pose(maze, correction);
     }
 }
 
@@ -646,29 +681,67 @@ mod tests {
     }
 
     #[test]
-    fn substeps_cannot_cross_zero_width_walls_in_dense_grids() {
-        let maze = Maze::from_passages(64, 1, &[]).unwrap();
-        assert_eq!(maze.wall_thickness(), 0.0);
+    fn full_step_only_checks_probes_at_the_final_pose() {
+        let maze = Maze::from_passages(1, 1, &[]).unwrap();
         let scale = maze.scale();
-        let wall_x = 32.0 * scale;
-        let start = Point::new(wall_x - 0.4 * scale, 0.5 * scale);
+        let edge = maze.wall_thickness() / 2.0;
+        let start = Point::new(edge + 0.20 * scale, 0.5 * scale);
         let mut tank = Tank::new(0, TankPose::new(start, 90.0), scale);
-        for _ in 0..8 {
-            tank.advance(
-                &maze,
-                TankInput {
-                    forward: true,
-                    ..TankInput::default()
-                },
-                false,
-            );
+        let forward = TankInput {
+            forward: true,
+            ..TankInput::default()
+        };
+        assert!(tank.samples_hit_wall(&maze));
+        assert!(tank.advance_at_speed(&maze, forward, false, FORWARD_SPEED));
+        close(tank.pose().position.x, start.x + 0.08 * scale);
+
+        let start = Point::new(edge + 0.377 * scale, 0.5 * scale);
+        let mut tank = Tank::new(0, TankPose::new(start, 270.0), scale);
+        assert!(tank.advance_at_speed(&maze, forward, false, FORWARD_SPEED));
+        close(tank.pose().position.x, edge + 0.297 * scale);
+        assert!(tank.is_blocked(&maze));
+        assert!(!tank.samples_hit_wall(&maze));
+    }
+
+    #[test]
+    fn fallback_translation_checks_only_the_leading_probes() {
+        let maze = Maze::from_passages(1, 1, &[]).unwrap();
+        let scale = maze.scale();
+        let edge = maze.wall_thickness() / 2.0;
+        for (angle, start_y, backward, distance) in [
+            (180.0, edge + 0.10 * scale, false, 0.08 * scale),
+            (0.0, edge + 0.20 * scale, true, 0.05 * scale),
+        ] {
+            let start = Point::new(scale / 2.0, start_y);
+            let mut tank = Tank::new(0, TankPose::new(start, angle), scale);
+            let input = TankInput {
+                forward: !backward,
+                backward,
+                ..TankInput::default()
+            };
+            assert!(!tank.advance_at_speed(&maze, input, false, FORWARD_SPEED));
+            close(tank.pose().position.y, start.y + distance);
+            assert!(tank.samples_hit_wall(&maze));
         }
-        let rightmost = tank
-            .collision_points()
-            .iter()
-            .map(|p| p.x)
-            .fold(0.0, f64::max);
-        assert!((wall_x - 0.016 * scale..wall_x).contains(&rightmost));
+    }
+
+    #[test]
+    fn clear_tanks_snap_to_ten_degree_angles_when_the_probes_allow_it() {
+        let maze = Maze::from_passages(1, 1, &[]).unwrap();
+        let scale = maze.scale();
+        let center = Point::new(scale / 2.0, scale / 2.0);
+        for (angle, expected) in [(4.9, 0.0), (5.0, 10.0), (356.0, 0.0)] {
+            let mut tank = Tank::new(0, TankPose::new(center, angle), scale);
+            tank.advance(&maze, TankInput::default(), false);
+            close(tank.pose().angle_deg, expected);
+        }
+
+        let edge = maze.wall_thickness() / 2.0;
+        let start = Point::new(center.x, edge + 0.295 * scale);
+        let mut tank = Tank::new(0, TankPose::new(start, 14.0), scale);
+        assert!(!tank.samples_hit_wall(&maze));
+        tank.advance(&maze, TankInput::default(), true);
+        close(tank.pose().angle_deg, 14.0);
     }
 
     #[test]
@@ -688,5 +761,29 @@ mod tests {
         assert_eq!(hard.pose().position, start);
         assert!(smooth.pose().position.y > hard.pose().position.y);
         assert!(!smooth.samples_hit_wall(&maze));
+    }
+
+    #[test]
+    fn corner_push_checks_clearance_on_the_opposite_side() {
+        let maze = Maze::from_passages(1, 1, &[]).unwrap();
+        let scale = maze.scale();
+        let edge = maze.wall_thickness() / 2.0;
+        let reverse = REVERSE_SPEED * scale / 50.0 / STEPS as f64;
+        let left_x = edge + 0.165 * scale;
+        for (x, direction) in [(left_x, 1.0), (scale - left_x, -1.0)] {
+            let start = Point::new(x, scale / 2.0);
+            let mut tank = Tank::new(0, TankPose::new(start, 0.0), scale);
+            tank.prevent_corner_stick(&maze, reverse);
+            close(tank.pose().position.x, x + direction * reverse);
+            assert!(!tank.samples_hit_wall(&maze));
+        }
+
+        let start = TankPose::new(Point::new(edge + 0.22 * scale, edge + 0.235 * scale), 315.0);
+        let mut tank = Tank::new(0, start, scale);
+        assert!(tank.group_blocked(&maze, &LEFT, 1.0));
+        assert!(!tank.group_blocked(&maze, &RIGHT, 1.0));
+        assert!(tank.group_blocked(&maze, &RIGHT, END_PROBE_EXPANSION));
+        tank.prevent_corner_stick(&maze, reverse);
+        assert_eq!(tank.pose(), start);
     }
 }

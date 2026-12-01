@@ -433,7 +433,7 @@ impl Battle {
                     .filter(|bullet| bullet.owner() == tank.id())
                     .count();
                 if active < self.settings.max_bullets.min(MAX_LIVE_BULLETS) {
-                    self.bullets.extend(Bullet::fire(tank, &self.maze));
+                    self.bullets.push(Bullet::fire(tank, &self.maze));
                 }
             }
             self.special
@@ -514,13 +514,27 @@ mod tests {
     }
 
     #[test]
-    fn muzzle_inside_a_wall_cannot_skip_the_wall() {
+    fn firing_with_the_muzzle_inside_a_wall_can_reflect_back_immediately() {
         let maze = corridor(1);
         let s = maze.scale();
         let edge = maze.wall_thickness() / 2.0;
         let spawn = TankPose::new(Point::new(s / 2.0, edge + 0.26 * s), 0.0);
-        let tank = Tank::new(0, spawn, s);
-        assert!(Bullet::fire(&tank, &maze).is_none());
+        let initial = TankPose::new(maze.cell_center(Cell::new(0, 0)).unwrap(), 0.0);
+        let mut battle = Battle::new(maze, BattleSettings::default(), &[initial]).unwrap();
+        battle.tanks[0] = Tank::new(0, spawn, s);
+        let muzzle = crate::bullet::muzzle(&battle.tanks[0], s);
+        assert!(battle.maze.hit_wall(muzzle.x, muzzle.y));
+        let fire = [TankInput {
+            fire: true,
+            ..TankInput::default()
+        }];
+        assert_eq!(
+            battle.step(&fire).unwrap().hits,
+            [Hit {
+                owner: 0,
+                victim: 0
+            }]
+        );
     }
 
     #[test]

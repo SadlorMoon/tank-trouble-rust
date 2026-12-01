@@ -404,7 +404,7 @@ mod tests {
             scale,
         );
         for left in [1, 0] {
-            let mut shot = Bullet::fire(&shooter, &maze).unwrap();
+            let mut shot = Bullet::fire(&shooter, &maze);
             assert!(matches!(
                 shot.advance(&maze, &mut tanks),
                 BulletStep::Active
@@ -416,7 +416,7 @@ mod tests {
                 if impacts_left == left && impacts[0].unwrap().offset.x > 0.0)
             );
         }
-        let mut third = Bullet::fire(&shooter, &maze).unwrap();
+        let mut third = Bullet::fire(&shooter, &maze);
         assert!((0..10).any(|_| matches!(third.advance(&maze, &mut tanks), BulletStep::Hit(0))));
         for elapsed in 1..=17 {
             let tank = &mut tanks[0];

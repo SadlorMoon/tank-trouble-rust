@@ -126,16 +126,18 @@ pub(crate) fn bounce_step(
     position: &mut Point,
     step: &mut Point,
 ) -> Option<(bool, bool)> {
-    let next = position.offset(*step, 1.0);
-    if !maze.hit_wall(next.x, next.y) && maze.first_wall_entry(*position, *step).is_none() {
-        *position = next;
+    let previous = *position;
+    let zero_width = maze.wall_thickness() == 0.0;
+    let blocked = |delta: Point| {
+        let next = previous.offset(delta, 1.0);
+        maze.hit_wall(next.x, next.y)
+            || (zero_width && maze.first_wall_entry(previous, delta).is_some())
+    };
+    if !blocked(*step) {
+        *position = previous.offset(*step, 1.0);
         return None;
     }
 
-    let blocked = |delta: Point| {
-        let next = position.offset(delta, 1.0);
-        maze.hit_wall(next.x, next.y) || maze.first_wall_entry(*position, delta).is_some()
-    };
     let x_inverted = blocked(Point::new(-step.x, step.y));
     let y_inverted = blocked(Point::new(step.x, -step.y));
     let (flip_x, flip_y) = match (x_inverted, y_inverted) {
@@ -149,8 +151,8 @@ pub(crate) fn bounce_step(
     if flip_y {
         step.y = -step.y;
     }
-    if !blocked(*step) {
-        *position = position.offset(*step, 1.0);
+    if !zero_width || !blocked(*step) {
+        *position = previous.offset(*step, 1.0);
     }
     Some((flip_x, flip_y))
 }
@@ -188,15 +190,15 @@ impl Bullet {
         self.ticks_left
     }
 
-    pub(crate) fn fire(tank: &Tank, maze: &Maze) -> Option<Self> {
+    pub(crate) fn fire(tank: &Tank, maze: &Maze) -> Self {
         let speed = BULLET_SPEED * (maze.scale() / 50.0);
-        Some(Self {
+        Self {
             owner: tank.id(),
-            position: clear_muzzle(tank, maze)?,
+            position: muzzle(tank, maze.scale()),
             velocity: Point::new(0.0, 0.0).offset(tank.forward(), speed),
             ticks_left: BULLET_LIFETIME,
             deadly_delay: BULLET_DEADLY_DELAY,
-        })
+        }
     }
 
     pub(crate) fn advance(&mut self, maze: &Maze, tanks: &mut [Tank]) -> BulletStep {
@@ -204,25 +206,34 @@ impl Bullet {
             self.velocity.x / BULLET_SUBSTEPS as f64,
             self.velocity.y / BULLET_SUBSTEPS as f64,
         );
+        let mut leaving_muzzle = self.ticks_left == BULLET_LIFETIME;
         for _ in 0..BULLET_SUBSTEPS {
-            if let Some(victim) = advance_bouncing(
-                maze,
-                tanks,
-                &mut self.position,
-                &mut step,
-                Shot {
-                    owner: self.owner,
-                    deadly: self.deadly_delay == 0,
-                    leaving_muzzle: self.ticks_left == BULLET_LIFETIME,
-                },
-            ) {
-                return BulletStep::Hit(victim);
+            leaving_muzzle &= bounce_step(maze, &mut self.position, &mut step).is_none();
+            for tank in tanks.iter_mut().filter(|tank| tank.is_alive()) {
+                // A time of zero means the current point is already in the equipment's shape.
+                if let Some((_, normal)) = repulsion(tank, self.position, step, maze.scale())
+                    .filter(|(time, _)| *time == 0.0)
+                {
+                    step = reflect(step, normal);
+                    record_repulsion(tank, self.position);
+                    leaving_muzzle = false;
+                }
             }
         }
         self.velocity = Point::new(
             step.x * BULLET_SUBSTEPS as f64,
             step.y * BULLET_SUBSTEPS as f64,
         );
+        if self.deadly_delay == 0 {
+            for tank in tanks.iter().filter(|tank| tank.is_alive()) {
+                if tank.id() == self.owner && (leaving_muzzle || tank.equipment.protects_owner()) {
+                    continue;
+                }
+                if tank.contains(self.position) {
+                    return BulletStep::Hit(tank.id());
+                }
+            }
+        }
         self.deadly_delay = self.deadly_delay.saturating_sub(1);
         self.ticks_left -= 1;
         if self.ticks_left == 0 {
@@ -248,12 +259,15 @@ mod tests {
         let scale = maze.scale();
         let center = maze.cell_center(Cell::new(0, 0)).unwrap();
         let tank = Tank::new(0, TankPose::new(center, 90.0), scale);
-        let mut bullet = Bullet::fire(&tank, &maze).unwrap();
+        let mut bullet = Bullet::fire(&tank, &maze);
         let start = bullet.position();
         assert!((start.x - center.x - scale * 4.5 / 16.0).abs() < 1e-10);
         assert!((bullet.velocity().x - 4.5 * (scale / 50.0)).abs() < 1e-10);
         assert_eq!(bullet.ticks_left(), 250);
-        assert!(matches!(bullet.advance(&maze, &mut []), BulletStep::Active));
+        assert!(matches!(
+            bullet.advance(&maze, &mut [tank]),
+            BulletStep::Active
+        ));
         assert!((bullet.position().x - start.x - 4.5 * (scale / 50.0)).abs() < 1e-10);
         for _ in 1..249 {
             assert!(matches!(bullet.advance(&maze, &mut []), BulletStep::Active));
@@ -279,5 +293,71 @@ mod tests {
             assert_eq!(step, expected);
             assert_eq!(position, start.offset(expected, 1.0));
         }
+    }
+
+    #[test]
+    fn thick_wall_bounces_check_the_endpoint_even_when_the_segment_clips_a_corner() {
+        let maze = Maze::from_passages(
+            2,
+            2,
+            &[
+                (Cell::new(0, 0), Cell::new(0, 1)),
+                (Cell::new(1, 0), Cell::new(1, 1)),
+                (Cell::new(0, 1), Cell::new(1, 1)),
+            ],
+        )
+        .unwrap();
+        let scale = maze.scale();
+        let half = maze.wall_thickness() / 2.0;
+        let mut position = Point::new(scale - half - 1.0, scale + half - 3.0);
+        let mut step = Point::new(3.0, 4.0);
+        let end = position.offset(step, 1.0);
+        assert!(maze.wall_entry_fraction(position, end).is_some());
+        assert_eq!(bounce_step(&maze, &mut position, &mut step), None);
+        assert_eq!(position, end);
+    }
+
+    #[test]
+    fn a_zero_width_wall_reflects_a_step_across_its_centerline() {
+        let maze = Maze::from_passages(64, 1, &[]).unwrap();
+        assert_eq!(maze.wall_thickness(), 0.0);
+        let scale = maze.scale();
+        let start = Point::new(31.99 * scale, 0.50 * scale);
+        let mut position = start;
+        let mut step = Point::new(0.02 * scale, 0.0);
+        let end = start.offset(step, 1.0);
+        assert!(!maze.hit_wall(end.x, end.y));
+        assert_eq!(
+            bounce_step(&maze, &mut position, &mut step),
+            Some((true, false))
+        );
+        assert_eq!(step, Point::new(-0.02 * scale, 0.0));
+        assert_eq!(position, start.offset(step, 1.0));
+    }
+
+    #[test]
+    fn tank_hits_are_sampled_after_the_last_substep() {
+        let maze = Maze::from_passages(1, 1, &[]).unwrap();
+        let scale = maze.scale();
+        let center = maze.cell_center(Cell::new(0, 0)).unwrap();
+        let target = Tank::new(0, TankPose::new(center, 0.0), scale);
+        let shooter = Tank::new(1, TankPose::new(center, 90.0), scale);
+        let mut tanks = [target];
+        let mut shot = Bullet::fire(&shooter, &maze);
+        let y = center.y - 0.3015 * scale;
+        shot.position = Point::new(center.x - 0.045 * scale, y);
+        let mut direct_hit = shot.clone();
+        direct_hit.position.x -= 0.015 * scale;
+        assert!(!tanks[0].contains(shot.position));
+        assert!(tanks[0].contains(Point::new(center.x, y)));
+        assert!(matches!(
+            shot.advance(&maze, &mut tanks),
+            BulletStep::Active
+        ));
+        assert!(!tanks[0].contains(shot.position));
+        assert!(matches!(
+            direct_hit.advance(&maze, &mut tanks),
+            BulletStep::Hit(0)
+        ));
     }
 }
