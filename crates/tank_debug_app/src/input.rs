@@ -82,10 +82,21 @@ impl Keyboard {
     }
 
     pub fn apply_sandbox(&mut self, battle: &mut Battle) -> bool {
-        let mut changed = false;
+        let (loadout, crate_spawned) = self.apply_sandbox_to(battle, 1);
+        loadout || crate_spawned
+    }
+
+    pub fn apply_duel_sandbox(&mut self, battle: &mut Battle) -> (bool, bool) {
+        self.apply_sandbox_to(battle, 2)
+    }
+
+    fn apply_sandbox_to(&mut self, battle: &mut Battle, players: usize) -> (bool, bool) {
+        let mut loadout = false;
         for (key, weapon) in WEAPON_KEYS.into_iter().zip(SANDBOX_WEAPONS) {
             if self.take_press(key) {
-                changed |= battle.debug_set_weapon(0, weapon);
+                for id in 0..players {
+                    loadout |= battle.debug_set_weapon(id, weapon);
+                }
             }
         }
         for (key, equipment) in [
@@ -95,17 +106,23 @@ impl Keyboard {
             if !self.take_press(key) {
                 continue;
             }
-            let tank = &battle.tanks()[0];
-            let selected = (tank.equipment() != Some(equipment)).then_some(equipment);
-            if selected == Some(EquipmentKind::ElToro) && tank.weapon() != WeaponKind::Bullet {
-                changed |= battle.debug_set_weapon(0, WeaponKind::Bullet);
+            let equip = battle.tanks()[..players]
+                .iter()
+                .any(|tank| tank.is_alive() && tank.equipment() != Some(equipment));
+            let selected = equip.then_some(equipment);
+            for id in 0..players {
+                if selected == Some(EquipmentKind::ElToro)
+                    && battle.tanks()[id].weapon() != WeaponKind::Bullet
+                {
+                    loadout |= battle.debug_set_weapon(id, WeaponKind::Bullet);
+                }
+                loadout |= battle.set_equipment(id, selected);
             }
-            changed |= battle.set_equipment(0, selected);
         }
-        if self.take_press(Key::C) {
-            changed |= battle.debug_spawn_crate();
-        }
-        changed
+        (
+            loadout,
+            self.take_press(Key::C) && battle.debug_spawn_crate(),
+        )
     }
 
     pub fn next_tick(&mut self) -> [TankInput; 2] {
@@ -199,5 +216,41 @@ mod tests {
             let input = keyboard.next_tick()[0];
             input.fire && input.backward
         }));
+    }
+
+    #[test]
+    fn sandbox_keys_preserve_p1_only_and_can_reequip_both_duel_tanks() {
+        let mut keyboard = Keyboard::default();
+        let mut battle = Battle::new_random_round(2, Default::default(), None, 42).unwrap();
+        let press = |keyboard: &mut Keyboard, key| {
+            keyboard.set_key(key, true);
+            keyboard.set_key(key, false);
+        };
+        press(&mut keyboard, Key::Key2);
+        assert!(keyboard.apply_sandbox(&mut battle));
+        assert_eq!(battle.tanks()[0].weapon(), WeaponKind::Laser);
+        assert_eq!(battle.tanks()[1].weapon(), WeaponKind::Bullet);
+
+        press(&mut keyboard, Key::Key8);
+        assert_eq!(keyboard.apply_duel_sandbox(&mut battle), (true, false));
+        assert!(battle
+            .tanks()
+            .iter()
+            .all(|tank| tank.weapon() == WeaponKind::Mine));
+        press(&mut keyboard, Key::Key9);
+        assert_eq!(keyboard.apply_duel_sandbox(&mut battle), (true, false));
+        assert!(battle
+            .tanks()
+            .iter()
+            .all(|tank| tank.weapon() == WeaponKind::Bullet
+                && tank.equipment() == Some(EquipmentKind::ElToro)));
+        press(&mut keyboard, Key::Key9);
+        press(&mut keyboard, Key::Key0);
+        press(&mut keyboard, Key::C);
+        assert_eq!(keyboard.apply_duel_sandbox(&mut battle), (true, true));
+        assert!(battle
+            .tanks()
+            .iter()
+            .all(|tank| tank.equipment() == Some(EquipmentKind::Shield)));
     }
 }

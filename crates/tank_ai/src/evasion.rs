@@ -1,6 +1,10 @@
-use tank_core::math::squared_distance_to_line;
+use tank_core::equipment::{ELTORORUNTIME, ELTOROSPEED};
+use tank_core::math::{direction_from_angle_deg, squared_distance_to_line};
 use tank_core::tank::{FORWARD_SPEED, REVERSE_SPEED};
-use tank_core::{Cell, Maze, Point, ProjectileKind, RenderSnapshot, TankInput, TankSnapshot};
+use tank_core::{
+    Cell, EquipmentSnapshot, Maze, Point, ProjectileKind, RenderSnapshot, TankInput, TankSnapshot,
+    ToroPhase,
+};
 
 use crate::motion::{clear, delta, distance, offset, Motion, MANEUVERS};
 use crate::trajectory::{trace_threat, FlightLine, DODGE_TICKS, FRAG_RANGE};
@@ -8,8 +12,8 @@ use crate::trajectory::{trace_threat, FlightLine, DODGE_TICKS, FRAG_RANGE};
 #[derive(Default)]
 pub(crate) struct Threats {
     flights: Vec<FlightLine>,
-    aimers: Vec<(Point, Point)>,
-    bombs: Vec<Point>,
+    beams: Vec<(Point, Point)>,
+    blasts: Vec<(Point, f64)>,
 }
 
 impl Threats {
@@ -35,7 +39,9 @@ impl Threats {
             if projectile.kind == ProjectileKind::FragBomb
                 && distance(center, projectile.position) < (FRAG_RANGE + 0.5) * maze.scale()
             {
-                threats.bombs.push(projectile.position);
+                threats
+                    .blasts
+                    .push((projectile.position, FRAG_RANGE * maze.scale()));
             }
             trace(
                 projectile.position,
@@ -61,18 +67,70 @@ impl Threats {
                 .chain(std::iter::once((start, reflection.unwrap_or(end))))
             {
                 if squared_distance_to_line(from, to, center) <= reach * reach {
-                    threats.aimers.push((from, to));
+                    threats.beams.push((from, to));
+                }
+            }
+        }
+        for mine in snapshot.mines() {
+            let radius = if mine.armed {
+                FRAG_RANGE * maze.scale()
+            } else {
+                maze.scale() * 0.7
+            };
+            if mine.deadly_delay <= 4 && distance(center, mine.position) < radius {
+                threats.blasts.push((mine.position, radius));
+            }
+        }
+        for ray in snapshot
+            .death_rays()
+            .iter()
+            .filter(|ray| ray.owner != tank.id)
+        {
+            if let Some(shooter) = snapshot.tanks().iter().find(|other| other.id == ray.owner) {
+                let angle = direction_from_angle_deg(shooter.pose.angle_deg);
+                if ray.points.is_empty() {
+                    let end = offset(ray.origin, angle, maze.scale() * 10.0);
+                    threats.beams.push((ray.origin, end));
+                } else {
+                    threats
+                        .beams
+                        .extend(ray.points.windows(2).filter_map(|pair| {
+                            (squared_distance_to_line(pair[0], pair[1], center) <= reach * reach)
+                                .then_some((pair[0], pair[1]))
+                        }));
+                }
+            }
+        }
+        for equipment in snapshot.equipment() {
+            let EquipmentSnapshot::ElToro { owner, phase, .. } = *equipment else {
+                continue;
+            };
+            if owner == tank.id || phase == ToroPhase::Ready {
+                continue;
+            }
+            if let Some(other) = snapshot.tanks().iter().find(|other| other.id == owner) {
+                let from = other.pose.position;
+                let end = offset(
+                    from,
+                    direction_from_angle_deg(other.pose.angle_deg),
+                    maze.scale() * f64::from(ELTORORUNTIME) * ELTOROSPEED / 50.0,
+                );
+                if squared_distance_to_line(from, end, center) <= reach * reach
+                    && clear(maze, from, center)
+                {
+                    threats.beams.push((from, end));
                 }
             }
         }
         threats
     }
 
-    pub(crate) fn nearby_bomb(&self, maze: &Maze, center: Point) -> Option<Cell> {
-        self.bombs
+    pub(crate) fn nearby_blast(&self, maze: &Maze, center: Point) -> Option<Cell> {
+        self.blasts
             .iter()
-            .copied()
-            .filter(|&p| distance(p, center) < FRAG_RANGE * maze.scale() && clear(maze, p, center))
+            .filter_map(|&(p, radius)| {
+                (distance(p, center) < radius && clear(maze, p, center)).then_some(p)
+            })
             .min_by(|&a, &b| distance(a, center).total_cmp(&distance(b, center)))
             .and_then(|p| maze.cell_at(p))
     }
@@ -86,7 +144,7 @@ impl Threats {
         intended: TankInput,
         previous: Option<TankInput>,
     ) -> Option<TankInput> {
-        if self.flights.is_empty() && self.aimers.is_empty() {
+        if self.flights.is_empty() && self.beams.is_empty() {
             return None;
         }
         let idle = TankInput::default();
@@ -167,7 +225,7 @@ impl Threats {
                 }
             }
             if tick < 12 {
-                for &(from, to) in &self.aimers {
+                for &(from, to) in &self.beams {
                     let closest = squared_distance_to_line(from, to, pose.position);
                     if closest < radius * radius {
                         risk.danger += 1.5 * (1.0 - closest.sqrt() / radius) * time_weight;

@@ -7,6 +7,7 @@ use tank_core::special::{
     GATLINGDEADLY, GATLINGHITCHECKINTERVALS, GATLINGLIFETIME, GATLINGSPEED, GATLINGSPINSPEED,
     GATLING_FIRE_INTERVAL, GATLING_SPREAD_DEG, HOMINGDEADLY, HOMINGHITCHECKINTERVALS, HOMINGSPEED,
     HOMINGSTARTUPTIME, LASERDEADLY, LASERHITCHECKINTERVALS, LASERLIFETIME, LASERSPEED,
+    REMOTEHITCHECKINTERVALS,
 };
 use tank_core::{Maze, Point, TankId, TankPose, TankSnapshot, WeaponKind};
 
@@ -199,14 +200,16 @@ impl<'a> FireControl<'a> {
         let Shot::Enemy(eta) = self.trace(pose, 0.0) else {
             return None;
         };
-        if self.shooter.weapon == WeaponKind::Gatling
-            && [-0.5, -0.25, 0.25, 0.5].into_iter().any(|factor| {
-                matches!(self.trace(pose, factor * GATLING_SPREAD_DEG), Shot::SelfHit)
-            })
-        {
+        if self.shooter.weapon == WeaponKind::Gatling && !self.safe_gatling_heading(pose) {
             return None;
         }
         Some(eta)
+    }
+
+    pub(crate) fn safe_gatling_heading(&self, pose: TankPose) -> bool {
+        [-0.5, -0.25, 0.0, 0.25, 0.5]
+            .into_iter()
+            .all(|factor| !matches!(self.trace(pose, factor * GATLING_SPREAD_DEG), Shot::SelfHit))
     }
 
     fn trace(&self, pose: TankPose, spread: f64) -> Shot {
@@ -274,6 +277,17 @@ impl<'a> FireControl<'a> {
                     Some(f64::from(self.delay) + (step as f64 + time) / self.spec.substeps as f64);
             }
         }
+        if self.shooter.weapon == WeaponKind::Homing && enemy.is_none() {
+            let at_startup = flight.position;
+            let own_range = distance(at_startup, pose.position);
+            if self.targets.iter().any(|(_, positions)| {
+                let target = positions[LEAD_TICKS];
+                distance(at_startup, target) + scale * 0.5 < own_range
+                    && clear(self.maze, at_startup, target)
+            }) {
+                enemy = Some(f64::from(HOMINGSTARTUPTIME));
+            }
+        }
         enemy.map_or(Shot::Miss, Shot::Enemy)
     }
 }
@@ -310,8 +324,7 @@ pub(crate) fn trace_threat(
         Some(ProjectileKind::FragBomb | ProjectileKind::Fragment) => FRAGHITCHECKINTERVALS,
         Some(ProjectileKind::Gatling) => GATLINGHITCHECKINTERVALS,
         Some(ProjectileKind::Homing) => HOMINGHITCHECKINTERVALS,
-        #[allow(unreachable_patterns)]
-        Some(_) => BULLET_SUBSTEPS,
+        Some(ProjectileKind::RcMissile) => REMOTEHITCHECKINTERVALS,
     };
     let reflects = kind != Some(ProjectileKind::Fragment);
     let divisor = substeps as f64;

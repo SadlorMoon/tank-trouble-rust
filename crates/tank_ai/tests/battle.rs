@@ -1,6 +1,7 @@
 use tank_ai::{LaikaBot, LaikaStatus};
 use tank_core::{
-    Battle, BattleSettings, Cell, Maze, MazeOptions, Point, TankInput, TankPose, WeaponKind,
+    Battle, BattleSettings, Cell, EquipmentKind, EquipmentSnapshot, Maze, MazeOptions, Point,
+    ProjectileKind, TankInput, TankPose, ToroPhase, WeaponKind,
 };
 
 const P1: usize = 0;
@@ -419,5 +420,210 @@ fn seeded_one_player_match_scores_restarts_and_runs_for_two_thousand_ticks() {
     assert_eq!(
         bot.input(battle.maze(), &snapshot),
         fresh.input(battle.maze(), &snapshot)
+    );
+}
+
+#[test]
+fn mirrored_slots_can_launch_each_special_and_ram() {
+    for id in [0, 1] {
+        for weapon in WeaponKind::IMPLEMENTED_SPECIALS {
+            let target_x = if weapon == WeaponKind::Frag {
+                5.65
+            } else {
+                3.65
+            };
+            let mut spawns = [(1.5, 1.5, 90.0), (target_x, 1.5, 270.0)];
+            if id == 1 {
+                spawns.reverse();
+            }
+            let settings = BattleSettings::default();
+            let mut battle = with_spawns(open_maze(6, 3), settings, &spawns);
+            battle.set_enabled_specials(&[]);
+            assert!(battle.debug_set_weapon(id, weapon));
+            let mut laika = LaikaBot::new(id, settings);
+            let activated = (0..120).any(|_| {
+                let mut inputs = [NEUTRAL; 2];
+                inputs[id] = laika.input(battle.maze(), &battle.snapshot());
+                let report = battle.step(&inputs).unwrap();
+                assert!(!report.hits.iter().any(|hit| hit.victim == id));
+                let state = battle.snapshot();
+                match weapon {
+                    WeaponKind::Laser => state.lasers().iter().any(|p| p.owner == id),
+                    WeaponKind::DeathRay => state.death_rays().iter().any(|p| p.owner == id),
+                    WeaponKind::Mine => state.mines().iter().any(|p| p.owner == id),
+                    _ => {
+                        let kind = match weapon {
+                            WeaponKind::Frag => ProjectileKind::FragBomb,
+                            WeaponKind::Gatling => ProjectileKind::Gatling,
+                            WeaponKind::Homing => ProjectileKind::Homing,
+                            WeaponKind::RcMissile => ProjectileKind::RcMissile,
+                            _ => unreachable!(),
+                        };
+                        state
+                            .projectiles()
+                            .iter()
+                            .any(|p| p.owner == id && p.kind == kind)
+                    }
+                }
+            });
+            assert!(activated, "slot {id} did not activate {weapon:?}");
+        }
+
+        let settings = BattleSettings::default();
+        let mut spawns = [(1.5, 1.5, 90.0), (2.9, 1.5, 270.0)];
+        if id == 1 {
+            spawns.reverse();
+        }
+        let mut battle = with_spawns(open_maze(5, 3), settings, &spawns);
+        assert!(battle.set_equipment(id, Some(EquipmentKind::ElToro)));
+        assert!(battle.set_equipment(1 - id, Some(EquipmentKind::Shield)));
+        let mut laika = LaikaBot::new(id, settings);
+        let mut charging = false;
+        let hit = (0..60).any(|_| {
+            let snapshot = battle.snapshot();
+            charging |= snapshot.equipment().iter().any(|gear| {
+                matches!(gear, EquipmentSnapshot::ElToro { owner, phase: ToroPhase::Charging { .. }, .. } if *owner == id)
+            });
+            let mut inputs = [NEUTRAL; 2];
+            inputs[id] = laika.input(battle.maze(), &snapshot);
+            battle.step(&inputs).unwrap().hits.iter().any(|hit| hit.owner == id && hit.victim == 1 - id)
+        });
+        assert!(charging && hit, "slot {id} did not finish its ram");
+    }
+}
+
+#[test]
+fn both_slots_detonate_frag_only_with_a_clear_enemy_and_safe_owner() {
+    for id in [0, 1] {
+        let settings = BattleSettings::default();
+        let mut spawns = [(1.5, 1.5, 90.0), (6.2, 2.35, 270.0)];
+        if id == 1 {
+            spawns.reverse();
+        }
+        let mut battle = with_spawns(open_maze(8, 3), settings, &spawns);
+        assert!(battle.debug_set_weapon(id, WeaponKind::Frag));
+        let mut inputs = [NEUTRAL; 2];
+        inputs[id] = fire();
+        battle.step(&inputs).unwrap();
+        battle.step(&[NEUTRAL; 2]).unwrap();
+        let mut laika = LaikaBot::new(id, settings);
+        assert!(!laika.input(battle.maze(), &battle.snapshot()).fire);
+        for _ in 0..32 {
+            battle.step(&[NEUTRAL; 2]).unwrap();
+        }
+        inputs[id] = laika.input(battle.maze(), &battle.snapshot());
+        assert!(inputs[id].fire, "slot {id} missed the detonation window");
+        battle.step(&inputs).unwrap();
+        let snapshot = battle.snapshot();
+        assert!(snapshot
+            .projectiles()
+            .iter()
+            .any(|p| p.owner == id && p.kind == ProjectileKind::Fragment));
+        assert!(snapshot.tanks()[id].alive);
+    }
+}
+
+#[test]
+fn sandbox_gatling_reequip_releases_the_old_trigger() {
+    let settings = BattleSettings::default();
+    let mut battle = fixture(open_maze(6, 2), (1.5, 0.5, 90.0), (4.5, 0.5, 270.0));
+    assert!(battle.debug_set_weapon(0, WeaponKind::Gatling));
+    let mut bot = LaikaBot::new(0, settings);
+    let input = bot.input(battle.maze(), &battle.snapshot());
+    assert!(input.fire);
+    battle.step(&[input, NEUTRAL]).unwrap();
+    assert!(battle.debug_set_weapon(0, WeaponKind::Gatling));
+    bot.reset_loadout();
+    let input = bot.input(battle.maze(), &battle.snapshot());
+    assert!(!input.fire);
+    battle.step(&[input, NEUTRAL]).unwrap();
+    assert!((0..25).any(|_| {
+        let input = bot.input(battle.maze(), &battle.snapshot());
+        battle.step(&[input, NEUTRAL]).unwrap();
+        battle
+            .snapshot()
+            .projectiles()
+            .iter()
+            .any(|p| p.owner == 0 && p.kind == ProjectileKind::Gatling)
+    }));
+}
+
+#[test]
+fn p0_and_p1_duel_for_three_thousand_ticks_with_all_crate_weapons() {
+    let settings = BattleSettings::default();
+    let options = MazeOptions {
+        width: 6,
+        height: 5,
+        open_dead_ends: false,
+    };
+    let mut kills = [0; 2];
+    let mut pickups = [0; 2];
+    for seed in [17, 42, 119] {
+        let mut battle = Battle::new_random_round(2, settings, Some(options), seed).unwrap();
+        battle.set_enabled_specials(&WeaponKind::IMPLEMENTED_SPECIALS);
+        let mut bots = [0, 1].map(|id| LaikaBot::new(id, settings).with_round_start_pause());
+        let mut snapshot = battle.snapshot();
+        let mut stalled = [0; 2];
+        let mut stationary = [0; 2];
+        let mut restarts = 0;
+        for _ in 0..3000 {
+            let input: [TankInput; 2] =
+                std::array::from_fn(|id| bots[id].input(battle.maze(), &snapshot));
+            if snapshot.frozen() {
+                assert_eq!(input, [NEUTRAL; 2]);
+            }
+            for hit in battle.step(&input).unwrap().hits {
+                if hit.owner != hit.victim {
+                    kills[hit.owner] += 1;
+                }
+            }
+            let next = battle.snapshot();
+            let restarted = next.round_number() != snapshot.round_number();
+            restarts += usize::from(restarted);
+            for id in [0, 1] {
+                let before = &snapshot.tanks()[id];
+                let after = &next.tanks()[id];
+                if !restarted
+                    && before.weapon == WeaponKind::Bullet
+                    && after.weapon != WeaponKind::Bullet
+                {
+                    pickups[id] += 1;
+                }
+                let advance = (after.pose.position.x - before.pose.position.x)
+                    .hypot(after.pose.position.y - before.pose.position.y);
+                let no_progress = !restarted
+                    && before.alive
+                    && after.alive
+                    && !before.control_locked
+                    && advance < next.scale() * 0.018;
+                if no_progress && (input[id].forward || input[id].backward) {
+                    stalled[id] += 1;
+                } else {
+                    stalled[id] = 0;
+                }
+                assert!(
+                    stalled[id] < 40,
+                    "slot {id} stuck at seed {seed}, tick {}",
+                    next.tick()
+                );
+                stationary[id] = if no_progress { stationary[id] + 1 } else { 0 };
+                assert!(
+                    stationary[id] < 300,
+                    "slot {id} made no progress at seed {seed}, tick {}",
+                    next.tick()
+                );
+            }
+            snapshot = next;
+        }
+        assert_eq!(battle.tick(), 3000);
+        assert!(
+            restarts > 0 && battle.scores().iter().sum::<u64>() > 0,
+            "seed {seed}"
+        );
+    }
+    assert!(kills.iter().all(|&count| count > 0), "kills {kills:?}");
+    assert!(
+        pickups.iter().all(|&count| count > 0),
+        "pickups {pickups:?}"
     );
 }
