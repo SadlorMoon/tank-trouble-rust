@@ -2,22 +2,25 @@
 
 #![deny(unsafe_code)]
 
+mod input;
+mod interpolate;
 mod render;
 
+use std::cell::RefCell;
 use std::error::Error;
+use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use minifb::{Key, KeyRepeat, Window, WindowOptions};
+use minifb::{Key, Window, WindowOptions};
 use tank_ai::LaikaBot;
 use tank_core::config::TICK_DURATION;
-use tank_core::{Battle, BattleSettings, TankInput};
+use tank_core::{Battle, BattleSettings};
 
+use crate::input::{KeyEvents, Keyboard};
+use crate::interpolate::Snapshots;
 use crate::render::{Frame, HEIGHT, WIDTH};
 
-const PLAYER_KEYS: [[Key; 5]; 2] = [
-    [Key::W, Key::S, Key::A, Key::D, Key::Space],
-    [Key::Up, Key::Down, Key::Left, Key::Right, Key::M],
-];
+const MAX_ACCUMULATED: Duration = Duration::from_millis(5 * tank_core::config::TICK_MILLIS);
 
 fn main() -> Result<(), Box<dyn Error>> {
     let time = SystemTime::now().duration_since(UNIX_EPOCH)?;
@@ -35,86 +38,76 @@ fn main() -> Result<(), Box<dyn Error>> {
             ..WindowOptions::default()
         },
     )?;
+    window.set_background_color(255, 255, 255);
     window.set_target_fps(60);
     let mut frame = Frame::new()?;
-    let mut snapshot = battle.snapshot();
+    let keyboard = Rc::new(RefCell::new(Keyboard::default()));
+    window.set_input_callback(Box::new(KeyEvents(Rc::clone(&keyboard))));
+    let mut snapshots = Snapshots::new(&battle);
     let mut show_probes = false;
-    let mut dirty = true;
-    let mut fire_buffer = [false; 2];
     let mut last = Instant::now();
     let mut accumulated = Duration::ZERO;
 
-    while window.is_open() && !window.is_key_down(Key::Escape) {
+    // Keep using buffer presentation while minimized so queued events still reach the callback.
+    while window.is_open() {
         let now = Instant::now();
-        // 窗口长时间暂停后限制补帧。每次模拟调用始终是完整的 40 ms。
-        accumulated += (now - last).min(TICK_DURATION * 5);
+        accumulated = accumulated.saturating_add(now - last).min(MAX_ACCUMULATED);
         last = now;
 
-        if window.is_key_pressed(Key::F1, KeyRepeat::No)
-            || window.is_key_pressed(Key::Tab, KeyRepeat::No)
         {
-            show_probes = !show_probes;
-            dirty = true;
-        }
-        let switch_mode = window.is_key_pressed(Key::F2, KeyRepeat::No);
-        if switch_mode {
-            laika = if laika.is_some() {
-                None
-            } else {
-                Some(LaikaBot::new(1, settings))
-            };
-        }
-        if switch_mode || window.is_key_pressed(Key::R, KeyRepeat::No) {
-            battle.restart_round()?;
-            snapshot = battle.snapshot();
-            dirty = true;
-            accumulated = Duration::ZERO;
-            fire_buffer = [false; 2];
-        }
-        fire_buffer[0] |= window.is_key_pressed(Key::Space, KeyRepeat::No)
-            || window.is_key_pressed(Key::Q, KeyRepeat::No);
-        fire_buffer[1] |= window.is_key_pressed(Key::M, KeyRepeat::No);
-
-        let mut stepped = false;
-        while accumulated >= TICK_DURATION {
-            let inputs = PLAYER_KEYS.map(|[forward, backward, left, right, fire]| TankInput {
-                forward: window.is_key_down(forward),
-                backward: window.is_key_down(backward),
-                left: window.is_key_down(left),
-                right: window.is_key_down(right),
-                fire: window.is_key_down(fire),
-            });
-            let [mut p1, mut p2] = inputs;
-            p1.fire |= window.is_key_down(Key::Q) || fire_buffer[0];
-            if let Some(bot) = &mut laika {
-                p2 = bot.input(battle.maze(), &snapshot);
-            } else {
-                p2.fire |= fire_buffer[1];
+            let mut keys = keyboard.borrow_mut();
+            if keys.take_press(Key::Escape) {
+                break;
             }
-            battle.step(&[p1, p2])?;
-            snapshot = battle.snapshot();
-            fire_buffer = [false; 2];
-            accumulated -= TICK_DURATION;
-            stepped = true;
+            if !window.is_active() {
+                *keys = Keyboard::default();
+            }
+            if keys.take_press(Key::F1) | keys.take_press(Key::Tab) {
+                show_probes = !show_probes;
+            }
+            let switch_mode = keys.take_press(Key::F2);
+            if switch_mode {
+                laika = if laika.is_some() {
+                    None
+                } else {
+                    Some(LaikaBot::new(1, settings))
+                };
+            }
+            if switch_mode | keys.take_press(Key::R) {
+                battle.restart_round()?;
+                snapshots.advance(&battle);
+                accumulated = Duration::ZERO;
+                keys.clear_presses();
+            }
         }
-        if stepped {
-            dirty = true;
+
+        while accumulated >= TICK_DURATION {
+            let mut inputs = keyboard.borrow_mut().next_tick();
+            if let Some(bot) = &mut laika {
+                inputs[1] = bot.input(battle.maze(), snapshots.current());
+            }
+            battle.step(&inputs)?;
+            snapshots.advance(&battle);
+            accumulated -= TICK_DURATION;
         }
 
         let size = window.get_size();
         if size.0 == 0 || size.1 == 0 {
-            window.update();
+            let (width, height) = frame.size();
+            if width == 0 {
+                window.update_with_buffer(&[0xFFFFFF], 1, 1)?;
+            } else {
+                window.update_with_buffer(frame.pixels(), width, height)?;
+            }
             continue;
         }
-        if dirty || frame.size() != size {
-            frame.draw(
-                &snapshot,
-                show_probes,
-                laika.as_ref().map(LaikaBot::status),
-                size,
-            )?;
-            dirty = false;
-        }
+        let alpha = accumulated.div_duration_f64(TICK_DURATION);
+        frame.draw(
+            snapshots.frame(alpha),
+            show_probes,
+            laika.as_ref().map(LaikaBot::status),
+            size,
+        )?;
         window.update_with_buffer(frame.pixels(), size.0, size.1)?;
     }
     Ok(())

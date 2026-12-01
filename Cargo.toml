@@ -1,3 +1,9 @@
 [workspace]
 members = ["crates/tank_core", "crates/tank_ai", "crates/tank_debug_app"]
 resolver = "2"
+
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 3
