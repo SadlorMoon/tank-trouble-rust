@@ -2,6 +2,7 @@
 
 mod hud;
 mod tank;
+mod vfx;
 
 use crate::assets::{Skin, Sprite, Team};
 use crate::interpolate::RenderFrame;
@@ -10,11 +11,13 @@ use std::io;
 use tank::TankColors;
 use tank_ai::LaikaStatus;
 use tank_core::config::{HEIGHTTOBOTTOM, MOVIEHEIGHT, MOVIEWIDTH};
-use tank_core::{EquipmentSnapshot, Point, ProjectileKind, RenderSnapshot, TankPose, ToroPhase};
+use tank_core::{EquipmentSnapshot, Point, ProjectileKind, RenderSnapshot, TankPose};
 use tiny_skia::{
     Color, FillRule, FilterQuality, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap,
-    PixmapPaint, Rect, Stroke, StrokeDash, Transform,
+    PixmapPaint, Rect, Stroke, Transform,
 };
+
+use vfx::Vfx;
 
 pub const WIDTH: usize = MOVIEWIDTH as usize;
 pub const HEIGHT: usize = MOVIEHEIGHT as usize;
@@ -55,6 +58,7 @@ pub struct Frame {
     skin: Option<Skin>,
     skin_enabled: bool,
     pixels: Vec<u32>,
+    vfx: Vfx,
     #[cfg(test)]
     arena_redraws: usize,
 }
@@ -74,6 +78,7 @@ impl Frame {
             skin_enabled: skin.is_some(),
             skin,
             pixels: Vec::new(),
+            vfx: Vfx::default(),
             #[cfg(test)]
             arena_redraws: 0,
         }
@@ -127,9 +132,29 @@ impl Frame {
                 self.arena_redraws += 1;
             }
         }
-        scene.data_mut().copy_from_slice(background.data());
+        self.vfx.update(snapshot);
+        let (dx, dy) = self.vfx.screen_offset(scale);
+        if (dx, dy) == (0, 0) {
+            scene.data_mut().copy_from_slice(background.data());
+        } else {
+            scene.fill(color(PAGE, 255));
+            scene.draw_pixmap(
+                dx,
+                dy,
+                background.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+        }
+        let world_transform = transform.post_translate(dx as f32, dy as f32);
         let active_skin = self.skin.as_ref().filter(|_| self.skin_enabled);
-        Canvas { scene, transform }.draw_scene(
+        Canvas {
+            scene,
+            transform: world_transform,
+        }
+        .draw_scene(
+            &self.vfx,
             frame,
             origin,
             show_probes,
@@ -290,7 +315,7 @@ impl Canvas<'_> {
         }
     }
 
-    fn weapon_effects(
+    fn mines(
         &mut self,
         snapshot: &RenderSnapshot,
         origin: Point,
@@ -299,58 +324,6 @@ impl Canvas<'_> {
         skin: Option<&Skin>,
     ) {
         let unit = snapshot.scale() / 50.0;
-        for signal in snapshot.remote_signals() {
-            let from = translated(signal.source, origin);
-            let to = translated(signal.target, origin);
-            let color = TankColors::player(signal.owner, laika).turret;
-            if let Some(path) = polyline(&[from, to], false) {
-                self.stroke(
-                    &path,
-                    color,
-                    105,
-                    &Stroke {
-                        width: unit as f32,
-                        dash: StrokeDash::new(
-                            vec![4.0 * unit as f32, 5.0 * unit as f32],
-                            (signal.phase * 9.0 * unit) as f32,
-                        ),
-                        ..Stroke::default()
-                    },
-                );
-            }
-            for phase in [signal.phase, (signal.phase + 0.5) % 1.0] {
-                self.ring(
-                    from,
-                    signal.diameter * (0.1 + phase * 0.4),
-                    color,
-                    (120.0 * (1.0 - phase)) as u8,
-                    0.9 * unit,
-                );
-            }
-        }
-        for ray in snapshot.death_rays() {
-            let color = TankColors::player(ray.owner, laika).turret;
-            let center = translated(ray.origin, origin);
-            if ray.charge_radius > 0.0 {
-                self.circle(center, ray.charge_radius, color, 110);
-                self.ring(center, ray.charge_radius, color, 220, unit);
-                self.circle(center, ray.charge_radius * 0.35, WHITE, 230);
-            }
-            let points: Vec<_> = ray.points.iter().map(|&p| translated(p, origin)).collect();
-            if let Some(path) = polyline(&points, false) {
-                let mut style = Stroke {
-                    width: (ray.thickness + 3.0 * unit) as f32,
-                    line_cap: LineCap::Round,
-                    line_join: LineJoin::Round,
-                    ..Stroke::default()
-                };
-                self.stroke(&path, color, 110, &style);
-                style.width = ray.thickness as f32;
-                self.stroke(&path, color, 255, &style);
-                style.width *= 0.45;
-                self.stroke(&path, WHITE, 245, &style);
-            }
-        }
         for mine in snapshot.mines() {
             let center = translated(mine.position, origin);
             if show_probes {
@@ -362,6 +335,7 @@ impl Canvas<'_> {
             if mine.opacity == 0.0 {
                 continue;
             }
+            self.mine_warning(mine, center, unit);
             if let Some(sprite) = skin.and_then(|skin| {
                 skin.mine(
                     mine.armed || mine.detonation_left.is_some(),
@@ -403,91 +377,6 @@ impl Canvas<'_> {
                 WHITE
             };
             self.circle(center, 1.6 * unit, light, opacity);
-        }
-    }
-
-    fn equipment(&mut self, snapshot: &RenderSnapshot, origin: Point, laika: bool) {
-        let unit = snapshot.scale() / 50.0;
-        for equipment in snapshot.equipment() {
-            match *equipment {
-                EquipmentSnapshot::ElToro {
-                    owner,
-                    phase,
-                    horns,
-                    radius,
-                    ..
-                } => {
-                    let color = TankColors::player(owner, laika).turret;
-                    let horns = horns.map(|p| translated(p, origin));
-                    if let Some(path) = polyline(&horns, false) {
-                        self.stroke(
-                            &path,
-                            color,
-                            120,
-                            &Stroke {
-                                width: (1.5 * unit) as f32,
-                                ..Stroke::default()
-                            },
-                        );
-                    }
-                    for horn in horns {
-                        let opacity = match phase {
-                            ToroPhase::Ready => 115,
-                            ToroPhase::Charging { ticks_left } => 255 - 12 * ticks_left as u8,
-                            ToroPhase::Running { .. } => 255,
-                        };
-                        self.circle(horn, radius * 0.75, color, opacity);
-                        self.ring(horn, radius * 0.75, WHITE, opacity, 0.9 * unit);
-                    }
-                }
-                EquipmentSnapshot::Shield {
-                    owner,
-                    center,
-                    radius,
-                    impacts_left,
-                    wave_phase,
-                    impacts,
-                } => {
-                    let center = translated(center, origin);
-                    let color = TankColors::player(owner, laika).turret;
-                    self.circle(
-                        center,
-                        radius,
-                        color,
-                        if impacts_left == 0 { 20 } else { 38 },
-                    );
-                    self.ring(
-                        center,
-                        radius,
-                        color,
-                        if impacts_left == 0 { 118 } else { 225 },
-                        1.5 * unit,
-                    );
-                    self.ring(
-                        center,
-                        radius * (0.45 + 0.55 * f64::from(wave_phase) / 42.0),
-                        WHITE,
-                        if impacts_left == 0 { 35 } else { 95 },
-                        unit,
-                    );
-                    for impact in impacts
-                        .into_iter()
-                        .flatten()
-                        .filter(|impact| impact.age < 12)
-                    {
-                        let age = f64::from(impact.age);
-                        let position =
-                            Point::new(center.x + impact.offset.x, center.y + impact.offset.y);
-                        self.ring(
-                            position,
-                            (1.5 + age * 0.6) * unit,
-                            WHITE,
-                            (235.0 * (1.0 - age / 12.0)) as u8,
-                            1.1 * unit,
-                        );
-                    }
-                }
-            }
         }
     }
 
@@ -547,6 +436,7 @@ impl Canvas<'_> {
 
     fn draw_scene(
         &mut self,
+        vfx: &Vfx,
         frame: RenderFrame<'_>,
         origin: Point,
         show_probes: bool,
@@ -555,6 +445,7 @@ impl Canvas<'_> {
     ) {
         let snapshot = frame.snapshot;
         let unit = snapshot.scale() / 50.0;
+        vfx.draw_clouds(self, origin, true);
         for item in snapshot.crates() {
             let scale = frame.crate_scale(item);
             if scale <= 0.0 {
@@ -595,59 +486,8 @@ impl Canvas<'_> {
             );
         }
 
-        for mark in snapshot.aimers() {
-            let mut points: Vec<_> = mark.points.iter().map(|&p| translated(p, origin)).collect();
-            let split = match mark.reflection {
-                Some(index) => index,
-                None if points.len() == 2 => {
-                    let from = points[0];
-                    let to = points[1];
-                    let length = (to.x - from.x).hypot(to.y - from.y);
-                    let fraction = (20.0 * unit / length).min(1.0);
-                    points.insert(
-                        1,
-                        Point::new(
-                            from.x + (to.x - from.x) * fraction,
-                            from.y + (to.y - from.y) * fraction,
-                        ),
-                    );
-                    1
-                }
-                None => continue,
-            };
-            if let Some(path) = polyline(&points[..=split], false) {
-                self.stroke(
-                    &path,
-                    TankColors::player(mark.owner, laika).turret,
-                    180,
-                    &Stroke {
-                        width: unit as f32,
-                        ..Stroke::default()
-                    },
-                );
-            }
-            if let Some(path) = polyline(&points[split..], false) {
-                self.stroke(
-                    &path,
-                    TankColors::player(mark.owner, laika).turret,
-                    210,
-                    &Stroke {
-                        width: unit as f32,
-                        dash: StrokeDash::new(vec![5.0, 4.0], 0.0),
-                        ..Stroke::default()
-                    },
-                );
-            }
-        }
-
-        for trail in snapshot.toro_trails() {
-            self.silhouette(
-                &trail.corners.map(|p| translated(p, origin)),
-                TankColors::player(trail.owner, laika).turret,
-                168 - trail.age as u8 * 42,
-                0.0,
-            );
-        }
+        vfx.draw_aimers(self, snapshot, origin, laika);
+        self.toro_trails(snapshot, origin, laika);
         for tank in snapshot.tanks().iter().filter(|tank| tank.alive) {
             let pose = frame.tank_pose(tank.id, tank.pose);
             let center = translated(pose.position, origin);
@@ -675,8 +515,11 @@ impl Canvas<'_> {
                 TankColors::player(tank.id, laika),
             );
         }
-        self.weapon_effects(snapshot, origin, show_probes, laika, skin);
+        self.remote_waves(snapshot, origin, laika);
+        self.death_rays(snapshot, origin, laika);
+        self.mines(snapshot, origin, show_probes, laika, skin);
         self.equipment(snapshot, origin, laika);
+        vfx.draw_particles(self, origin, unit, laika);
         for (index, bullet) in snapshot.bullets().iter().enumerate() {
             let p = translated(frame.bullet_position(index, bullet.position), origin);
             if let Some(sprite) = skin.and_then(|skin| skin.bullet.as_ref()) {
@@ -690,28 +533,6 @@ impl Canvas<'_> {
             let center = translated(projectile.position, origin);
             let t = |(x, y)| local(center, projectile.angle_deg, unit, x, y);
             let team = TankColors::player(projectile.owner, laika).turret;
-            match projectile.kind {
-                ProjectileKind::RcMissile => {
-                    for (distance, radius, opacity) in
-                        [(6.0, 2.2, 135), (9.0, 1.8, 90), (12.0, 1.2, 45)]
-                    {
-                        self.circle(t((0.0, distance)), radius * unit, team, opacity);
-                    }
-                }
-                ProjectileKind::Homing => {
-                    let trail = if projectile.homing_active {
-                        team
-                    } else {
-                        MUTED
-                    };
-                    for (distance, size, alpha) in
-                        [(6.5, 2.3, 130), (9.0, 1.8, 85), (12.0, 1.4, 40)]
-                    {
-                        self.circle(t((0.0, distance)), size * unit, trail, alpha);
-                    }
-                }
-                _ => {}
-            }
             if let Some(sprite) = skin.and_then(|skin| {
                 skin.projectile(projectile.kind, Team::player(projectile.owner, laika))
             }) {
@@ -782,25 +603,7 @@ impl Canvas<'_> {
                 }
             }
         }
-        for beam in snapshot.lasers() {
-            let points: Vec<_> = beam.points.iter().map(|&p| translated(p, origin)).collect();
-            if let Some(path) = polyline(&points, false) {
-                let mut style = Stroke {
-                    width: 5.0 * unit as f32,
-                    line_cap: LineCap::Round,
-                    line_join: LineJoin::Round,
-                    ..Stroke::default()
-                };
-                self.stroke(
-                    &path,
-                    TankColors::player(beam.owner, laika).turret,
-                    115,
-                    &style,
-                );
-                style.width = 2.0 * unit as f32;
-                self.stroke(&path, WHITE, 255, &style);
-            }
-        }
+        self.lasers(snapshot, origin, laika);
         if show_probes {
             for tank in snapshot.tanks().iter().filter(|tank| tank.alive) {
                 for &point in &tank.collision_points {
