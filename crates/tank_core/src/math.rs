@@ -12,6 +12,10 @@ impl Point {
         Self { x, y }
     }
 
+    pub(crate) fn dot(self, other: Self) -> f64 {
+        self.x * other.x + self.y * other.y
+    }
+
     pub(crate) fn offset(self, delta: Self, factor: f64) -> Self {
         Self::new(self.x + delta.x * factor, self.y + delta.y * factor)
     }

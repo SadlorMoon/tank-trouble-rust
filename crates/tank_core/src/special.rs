@@ -1,8 +1,21 @@
 //! 特殊武器的逻辑状态与表现数据。
 
-use crate::bullet::{advance_bouncing, clear_muzzle, first_tank_hit};
+mod death_ray;
+mod mine;
+
+use crate::bullet::{advance_bouncing, bounce_step, clear_muzzle, first_contact, Shot};
+use crate::equipment::{advance_toros, ToroTrail};
 use crate::math::direction_from_angle_deg;
-use crate::{GameRng, Hit, Maze, Point, Tank, TankId, WeaponKind};
+use crate::{GameRng, Hit, Maze, Point, Tank, TankId, TankInput, WeaponKind};
+
+pub use self::death_ray::{
+    DeathRaySnapshot, DEATHRAYLIFETIME, DEATHRAYWARMUPTIME, DEATHRAY_MIN_RADIUS,
+};
+pub use self::mine::{
+    MineSnapshot, MINEDEADLY, MINEDETONATETIME, MINEFRAGMENTS, MINEHITCHECKINTERVALS, MINENUMBER,
+    MINESPEED,
+};
+use self::{death_ray::DeathRay, mine::Mine};
 
 pub const LASERSPEED: f64 = 70.0;
 pub const LASERLIFETIME: u32 = 8;
@@ -30,6 +43,14 @@ pub const HOMINGHITCHECKINTERVALS: usize = 5;
 pub const HOMINGSTARTUPTIME: u32 = 50;
 pub const HOMINGDEADLY: u32 = 0;
 pub const HOMING_ACCELERATION: f64 = 0.12;
+pub const REMOTESPEED: f64 = 4.5;
+pub const REMOTETURNSPEED: f64 = 15.0;
+pub const REMOTELIFETIME: u32 = 250;
+pub const REMOTEHITCHECKINTERVALS: usize = 5;
+pub const REMOTEDEADLY: u32 = 0;
+pub const REMOTESIGNALSIZE: f64 = 70.0;
+const REMOTE_ACCELERATION: f64 = 0.35;
+const REMOTE_SIGNAL_INTERVAL: u32 = 24;
 pub const FRAGMENT_FADE_TICKS: u32 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +59,7 @@ pub enum ProjectileKind {
     Fragment,
     Gatling,
     Homing,
+    RcMissile,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,6 +71,15 @@ pub struct ProjectileSnapshot {
     pub angle_deg: f64,
     pub opacity: f64,
     pub homing_active: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RemoteSignalSnapshot {
+    pub owner: TankId,
+    pub source: Point,
+    pub target: Point,
+    pub phase: f64,
+    pub diameter: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -79,6 +110,10 @@ enum FlightMode {
     Homing {
         blind_ticks: u32,
     },
+    Remote {
+        angle_deg: f64,
+        cancelled: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -97,6 +132,7 @@ impl FlightMode {
             Self::Frag { .. } | Self::Fragment { .. } => FRAGHITCHECKINTERVALS,
             Self::Gatling => GATLINGHITCHECKINTERVALS,
             Self::Homing { .. } => HOMINGHITCHECKINTERVALS,
+            Self::Remote { .. } => REMOTEHITCHECKINTERVALS,
         }
     }
 
@@ -105,6 +141,7 @@ impl FlightMode {
             Self::Frag { .. } => (FRAGSPEED, FRAGLIFETIME, FRAGDEADLY),
             Self::Gatling => (GATLINGSPEED, GATLINGLIFETIME, GATLINGDEADLY),
             Self::Homing { .. } => (HOMINGSPEED, HOMINGLIFETIME, HOMINGDEADLY),
+            Self::Remote { .. } => (REMOTESPEED, REMOTELIFETIME, REMOTEDEADLY),
             Self::Fragment { .. } => unreachable!("破片由爆炸产生"),
         }
     }
@@ -139,6 +176,7 @@ impl Flight {
             ),
             FlightMode::Gatling => (ProjectileKind::Gatling, angle, 1.0),
             FlightMode::Homing { .. } => (ProjectileKind::Homing, angle, 1.0),
+            FlightMode::Remote { angle_deg, .. } => (ProjectileKind::RcMissile, angle_deg, 1.0),
         };
         ProjectileSnapshot {
             kind,
@@ -160,6 +198,9 @@ impl Flight {
                 return false;
             }
         }
+        if matches!(self.mode, FlightMode::Remote { .. }) {
+            return self.advance_remote(maze, tanks, hits);
+        }
         let target = if matches!(self.mode, FlightMode::Homing { blind_ticks: 0 }) {
             homing_target(maze, tanks, self.owner, self.position)
         } else {
@@ -171,8 +212,11 @@ impl Flight {
                 tanks,
                 &mut self.position,
                 &mut self.step,
-                self.deadly == 0,
-                (self.ticks_left == self.mode.launch_spec().1).then_some(self.owner),
+                Shot {
+                    owner: self.owner,
+                    deadly: self.deadly == 0,
+                    leaving_muzzle: self.ticks_left == self.mode.launch_spec().1,
+                },
             ) {
                 register_hit(tanks, hits, self.owner, victim);
                 return false;
@@ -185,6 +229,80 @@ impl Flight {
             *blind_ticks = blind_ticks.saturating_sub(1);
         }
         self.deadly = self.deadly.saturating_sub(1);
+        self.ticks_left -= 1;
+        self.ticks_left != 0
+    }
+
+    fn steer_remote(&mut self, input: TankInput, aim: Option<Point>) {
+        let FlightMode::Remote { angle_deg, .. } = &mut self.mode else {
+            return;
+        };
+        if let Some(aim) = aim {
+            let delta = aim.offset(self.position, -1.0);
+            *angle_deg = delta.y.atan2(delta.x).to_degrees() + 90.0;
+            if delta == Point::new(0.0, 0.0) {
+                *angle_deg = 180.0;
+            }
+        } else {
+            let turn = i8::from(input.right) - i8::from(input.left);
+            *angle_deg += f64::from(turn) * REMOTETURNSPEED;
+        }
+        *angle_deg = angle_deg.rem_euclid(360.0);
+    }
+
+    fn advance_remote(&mut self, maze: &Maze, tanks: &mut [Tank], hits: &mut Vec<Hit>) -> bool {
+        let FlightMode::Remote {
+            angle_deg,
+            cancelled,
+        } = &mut self.mode
+        else {
+            unreachable!();
+        };
+        if *cancelled || !tanks[self.owner].is_alive() {
+            return false;
+        }
+        let max = REMOTESPEED * maze.scale() / 50.0 / REMOTEHITCHECKINTERVALS as f64;
+        self.step = self.step.offset(
+            direction_from_angle_deg(*angle_deg),
+            REMOTE_ACCELERATION * max,
+        );
+        let length = self.step.x.hypot(self.step.y);
+        if length > max {
+            self.step = Point::new(0.0, 0.0).offset(self.step, max / length);
+        }
+        let shot = Shot {
+            owner: self.owner,
+            deadly: false,
+            leaving_muzzle: false,
+        };
+        for _ in 0..REMOTEHITCHECKINTERVALS {
+            let start = self.position;
+            if let Some((flip_x, flip_y)) = bounce_step(maze, &mut self.position, &mut self.step) {
+                if flip_x {
+                    *angle_deg = -*angle_deg;
+                }
+                if flip_y {
+                    *angle_deg = 180.0 - *angle_deg;
+                }
+            }
+            let delta = self.position.offset(start, -1.0);
+            if let Some(contact) = first_contact(tanks, start, delta, maze.scale(), shot) {
+                self.position = start.offset(delta, contact.time);
+                let incoming = self.step.y.atan2(self.step.x).to_degrees() + 90.0;
+                contact.resolve(tanks, self.position, &mut self.step);
+                let outgoing = self.step.y.atan2(self.step.x).to_degrees() + 90.0;
+                *angle_deg = incoming + outgoing - *angle_deg;
+            }
+        }
+        *angle_deg = angle_deg.rem_euclid(360.0);
+        if let Some(victim) = tanks.iter().find(|tank| {
+            tank.is_alive()
+                && tank.contains(self.position)
+                && !(tank.id() == self.owner && tank.equipment.protects_owner())
+        }) {
+            register_hit(tanks, hits, self.owner, victim.id());
+            return false;
+        }
         self.ticks_left -= 1;
         self.ticks_left != 0
     }
@@ -224,10 +342,21 @@ impl Flight {
         }
         for _ in 0..FRAGHITCHECKINTERVALS {
             let wall = maze.first_wall_entry(self.position, self.step);
-            if let Some((time, victim)) = first_tank_hit(tanks, self.position, self.step) {
-                if wall.map_or(true, |entry| time < entry.time) {
-                    register_hit(tanks, hits, self.owner, victim);
-                    return false;
+            let shot = Shot {
+                owner: self.owner,
+                deadly: true,
+                leaving_muzzle: false,
+            };
+            if let Some(contact) =
+                first_contact(tanks, self.position, self.step, maze.scale(), shot)
+            {
+                if wall.map_or(true, |entry| contact.time < entry.time) {
+                    self.position = self.position.offset(self.step, contact.time);
+                    if let Some(victim) = contact.resolve(tanks, self.position, &mut self.step) {
+                        register_hit(tanks, hits, self.owner, victim);
+                        return false;
+                    }
+                    continue;
                 }
             }
             if let Some(entry) = wall {
@@ -242,12 +371,14 @@ impl Flight {
     }
 
     fn fragments<'a>(
-        &'a self,
+        owner: TankId,
+        position: Point,
         scale: f64,
+        count: usize,
         rng: &'a mut impl GameRng,
     ) -> impl Iterator<Item = Self> + 'a {
         let unit = (scale / 50.0) / FRAGHITCHECKINTERVALS as f64;
-        (0..FRAGFRAGMENTS).map(move |_| {
+        (0..count).map(move |_| {
             let rotation = f64::from(rng.rand_int(360));
             let spin =
                 f64::from(25 + rng.rand_int(25)) * if rng.rand_01() <= 0.5 { -1.0 } else { 1.0 };
@@ -255,8 +386,8 @@ impl Flight {
             let x_speed = FRAGSPEED - rng.rand_01() * FRAGSPEED + 4.0;
             let y_speed = FRAGSPEED - rng.rand_01() * FRAGSPEED + 4.0;
             Self {
-                owner: self.owner,
-                position: self.position,
+                owner,
+                position,
                 step: Point::new(direction.x * x_speed * unit, direction.y * y_speed * unit),
                 ticks_left: 0,
                 deadly: 0,
@@ -332,8 +463,11 @@ impl Laser {
                 tanks,
                 &mut self.position,
                 &mut self.step,
-                self.deadly == 0,
-                None,
+                Shot {
+                    owner: self.owner,
+                    deadly: self.deadly == 0,
+                    leaving_muzzle: false,
+                },
             );
             self.points.push(self.position);
             if let Some(victim) = hit {
@@ -452,6 +586,10 @@ pub(crate) struct SpecialWeapons {
     flights: Vec<Flight>,
     lasers: Vec<Laser>,
     gatling: Vec<Option<Gatling>>,
+    death_rays: Vec<DeathRay>,
+    mines: Vec<Mine>,
+    remote_aim: Vec<Option<Point>>,
+    pub(crate) toro_trails: Vec<ToroTrail>,
 }
 
 impl SpecialWeapons {
@@ -460,6 +598,10 @@ impl SpecialWeapons {
             flights: Vec::new(),
             lasers: Vec::new(),
             gatling: vec![None; tank_count],
+            death_rays: Vec::new(),
+            mines: Vec::new(),
+            remote_aim: vec![None; tank_count],
+            toro_trails: Vec::new(),
         }
     }
 
@@ -472,6 +614,71 @@ impl SpecialWeapons {
             owner: beam.owner,
             points: beam.points.clone(),
         })
+    }
+
+    pub(crate) fn death_rays(&self) -> impl Iterator<Item = &DeathRaySnapshot> + '_ {
+        self.death_rays.iter().map(DeathRay::view)
+    }
+
+    pub(crate) fn mines(&self) -> impl Iterator<Item = MineSnapshot> + '_ {
+        self.mines.iter().copied().map(Mine::view)
+    }
+
+    pub(crate) fn remote_signals<'a>(
+        &'a self,
+        tanks: &'a [Tank],
+        scale: f64,
+    ) -> impl Iterator<Item = RemoteSignalSnapshot> + 'a {
+        self.flights
+            .iter()
+            .filter(|flight| matches!(flight.mode, FlightMode::Remote { .. }))
+            .map(move |flight| RemoteSignalSnapshot {
+                owner: flight.owner,
+                source: tanks[flight.owner].local_to_global(Point::new(-10.0, 0.0)),
+                target: flight.position,
+                phase: f64::from((REMOTELIFETIME - flight.ticks_left) % REMOTE_SIGNAL_INTERVAL)
+                    / f64::from(REMOTE_SIGNAL_INTERVAL),
+                diameter: REMOTESIGNALSIZE * scale / 50.0,
+            })
+    }
+
+    pub(crate) fn set_remote_aim(&mut self, id: TankId, aim: Option<Point>) -> bool {
+        if aim.map_or(false, |p| !p.x.is_finite() || !p.y.is_finite()) {
+            return false;
+        }
+        if let Some(slot) = self.remote_aim.get_mut(id) {
+            *slot = aim;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn steer_remotes(&mut self, inputs: &[TankInput]) {
+        for flight in &mut self.flights {
+            flight.steer_remote(inputs[flight.owner], self.remote_aim[flight.owner]);
+        }
+    }
+
+    pub(crate) fn locks_control(&self, tank: &Tank) -> bool {
+        let id = tank.id();
+        match tank.weapon() {
+            WeaponKind::RcMissile => self.flights.iter().any(|flight| {
+                flight.owner == id && matches!(flight.mode, FlightMode::Remote { .. })
+            }),
+            WeaponKind::DeathRay => self.death_rays.iter().any(|ray| ray.view().owner == id),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn advance_equipment(
+        &mut self,
+        maze: &Maze,
+        tanks: &mut [Tank],
+        smooth: bool,
+        hits: &mut Vec<Hit>,
+    ) {
+        advance_toros(maze, tanks, smooth, &mut self.toro_trails, hits);
     }
 
     pub(crate) fn aimer_ready(&self, tank: &Tank) -> bool {
@@ -494,6 +701,12 @@ impl SpecialWeapons {
                     .filter(|laser| laser.active_ticks > 0)
                     .map(|laser| laser.owner),
             )
+            .chain(
+                self.death_rays()
+                    .filter(|ray| ray.active_left > 0)
+                    .map(|ray| ray.owner),
+            )
+            .chain(self.mines().map(|mine| mine.owner))
     }
 
     pub(crate) fn handle_trigger(
@@ -507,6 +720,12 @@ impl SpecialWeapons {
         let id = tank.id();
         if !tank.is_alive() {
             self.gatling[id] = None;
+            return;
+        }
+        if tank.equipment() == Some(crate::EquipmentKind::ElToro) {
+            if pulled {
+                tank.equipment.trigger();
+            }
             return;
         }
         if pulled {
@@ -545,6 +764,37 @@ impl SpecialWeapons {
                         },
                     ));
                 }
+                WeaponKind::RcMissile => {
+                    if let Some(existing) = self.flights.iter_mut().find(|flight| {
+                        flight.owner == id && matches!(flight.mode, FlightMode::Remote { .. })
+                    }) {
+                        if let FlightMode::Remote { cancelled, .. } = &mut existing.mode {
+                            *cancelled = true;
+                        }
+                    } else {
+                        let missile = Flight::fire(
+                            tank,
+                            maze,
+                            tank.forward(),
+                            FlightMode::Remote {
+                                angle_deg: tank.pose().angle_deg,
+                                cancelled: false,
+                            },
+                        );
+                        tank.remote_launched = missile.is_some();
+                        self.flights.extend(missile);
+                    }
+                }
+                WeaponKind::DeathRay if !self.locks_control(tank) => {
+                    self.death_rays.push(DeathRay::new(tank, maze));
+                }
+                WeaponKind::Mine if tank.mines_left > 0 => {
+                    self.mines.push(Mine::new(tank, maze));
+                    tank.mines_left -= 1;
+                    if tank.mines_left == 0 {
+                        tank.set_weapon(WeaponKind::Bullet);
+                    }
+                }
                 _ => {}
             }
         }
@@ -567,6 +817,13 @@ impl SpecialWeapons {
     ) {
         self.lasers
             .retain_mut(|laser| laser.advance(maze, tanks, hits));
+        self.death_rays.retain_mut(|ray| {
+            if ray.advance(maze, tanks, hits) {
+                return true;
+            }
+            tanks[ray.view().owner].set_weapon(WeaponKind::Bullet);
+            false
+        });
         let mut fragments = Vec::new();
         self.flights.retain_mut(|flight| {
             if flight.advance(maze, tanks, hits) {
@@ -574,15 +831,53 @@ impl SpecialWeapons {
             }
             match flight.mode {
                 FlightMode::Frag { .. } => {
-                    fragments.extend(flight.fragments(maze.scale(), rng));
+                    fragments.extend(Flight::fragments(
+                        flight.owner,
+                        flight.position,
+                        maze.scale(),
+                        FRAGFRAGMENTS,
+                        rng,
+                    ));
                     tanks[flight.owner].set_weapon(WeaponKind::Bullet);
                 }
-                FlightMode::Homing { .. } => tanks[flight.owner].set_weapon(WeaponKind::Bullet),
+                FlightMode::Homing { .. } | FlightMode::Remote { .. } => {
+                    tanks[flight.owner].set_weapon(WeaponKind::Bullet);
+                }
                 _ => {}
             }
             false
         });
+        self.mines.retain_mut(|mine| {
+            if mine.advance(maze, tanks) {
+                return true;
+            }
+            let view = mine.view();
+            fragments.extend(Flight::fragments(
+                view.owner,
+                view.position,
+                maze.scale(),
+                MINEFRAGMENTS,
+                rng,
+            ));
+            false
+        });
         self.flights.extend(fragments);
+        self.flights.retain(|flight| {
+            let tank = &mut tanks[flight.owner];
+            if matches!(flight.mode, FlightMode::Remote { .. }) && !tank.is_alive() {
+                tank.set_weapon(WeaponKind::Bullet);
+                return false;
+            }
+            true
+        });
+        self.death_rays.retain(|ray| {
+            let tank = &mut tanks[ray.view().owner];
+            if tank.is_alive() {
+                return true;
+            }
+            tank.set_weapon(WeaponKind::Bullet);
+            false
+        });
     }
 }
 
@@ -590,6 +885,48 @@ impl SpecialWeapons {
 mod tests {
     use super::*;
     use crate::{Cell, SplitMix64, TankPose};
+
+    #[test]
+    fn projectiles_and_fragments_reflect_from_the_same_shield_surface() {
+        use crate::equipment::Equipment;
+        use crate::{EquipmentKind, EquipmentSnapshot};
+
+        let maze = corridor(12);
+        let mut tanks = [tank(&maze, 0, Cell::new(3, 0), 90.0, WeaponKind::Bullet)];
+        let scale = maze.scale();
+        tanks[0].equipment = Equipment::new(Some(EquipmentKind::Shield));
+        for _ in 0..35 {
+            tanks[0].equipment.finish_tick(true);
+        }
+        let center = tanks[0].pose().position;
+        let position = center.offset(Point::new(1.0, 0.0), scale * 0.72);
+        let mut hits = Vec::new();
+        for (mode, left) in [
+            (FlightMode::Gatling, 1),
+            (
+                FlightMode::Fragment {
+                    fade: None,
+                    rotation: 0.0,
+                    spin: 0.0,
+                },
+                0,
+            ),
+        ] {
+            let mut flight = Flight {
+                owner: 1,
+                position,
+                step: Point::new(-scale * 0.012, 0.0),
+                ticks_left: 80,
+                deadly: 0,
+                mode,
+            };
+            assert!(flight.advance(&maze, &mut tanks, &mut hits));
+            assert!(flight.step.x > 0.0);
+            assert!(hits.is_empty());
+            assert!(matches!(tanks[0].equipment.view(&tanks[0], scale),
+                Some(EquipmentSnapshot::Shield { impacts_left, .. }) if impacts_left == left));
+        }
+    }
 
     fn corridor(width: u32) -> Maze {
         let edges: Vec<_> = (1..width)

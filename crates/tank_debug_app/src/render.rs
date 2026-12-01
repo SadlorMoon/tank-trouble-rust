@@ -3,7 +3,10 @@
 use std::{env, fs, io, path::PathBuf};
 use tank_core::config::{HEIGHTTOBOTTOM, MOVIEHEIGHT, MOVIEWIDTH};
 use tank_core::tank::{HULL_HALF_HEIGHT, HULL_HALF_WIDTH};
-use tank_core::{Point, ProjectileKind, RenderSnapshot, RoundPhase, TankSnapshot, WeaponKind};
+use tank_core::{
+    EquipmentSnapshot, Point, ProjectileKind, RenderSnapshot, RoundPhase, TankSnapshot, ToroPhase,
+    WeaponKind,
+};
 use tiny_skia::{
     Color, FillRule, FilterQuality, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap,
     PixmapPaint, Rect, Stroke, StrokeDash, Transform,
@@ -231,6 +234,201 @@ impl Canvas<'_> {
         }
     }
 
+    fn ring(&mut self, point: Point, radius: f64, rgb: u32, opacity: u8, width: f64) {
+        if let Some(path) = PathBuilder::from_circle(point.x as f32, point.y as f32, radius as f32)
+        {
+            self.stroke(
+                &path,
+                rgb,
+                opacity,
+                &Stroke {
+                    width: width as f32,
+                    ..Stroke::default()
+                },
+            );
+        }
+    }
+
+    fn weapon_effects(&mut self, snapshot: &RenderSnapshot, origin: Point, show_probes: bool) {
+        let unit = snapshot.scale() / 50.0;
+        for signal in snapshot.remote_signals() {
+            let from = translated(signal.source, origin);
+            let to = translated(signal.target, origin);
+            let color = TEAM[signal.owner];
+            if let Some(path) = polyline(&[from, to], false) {
+                self.stroke(
+                    &path,
+                    color,
+                    105,
+                    &Stroke {
+                        width: unit as f32,
+                        dash: StrokeDash::new(
+                            vec![4.0 * unit as f32, 5.0 * unit as f32],
+                            (signal.phase * 9.0 * unit) as f32,
+                        ),
+                        ..Stroke::default()
+                    },
+                );
+            }
+            for phase in [signal.phase, (signal.phase + 0.5) % 1.0] {
+                self.ring(
+                    from,
+                    signal.diameter * (0.1 + phase * 0.4),
+                    color,
+                    (120.0 * (1.0 - phase)) as u8,
+                    0.9 * unit,
+                );
+            }
+        }
+        for ray in snapshot.death_rays() {
+            let color = TEAM[ray.owner];
+            let center = translated(ray.origin, origin);
+            if ray.charge_radius > 0.0 {
+                self.circle(center, ray.charge_radius, color, 110);
+                self.ring(center, ray.charge_radius, color, 220, unit);
+                self.circle(center, ray.charge_radius * 0.35, WHITE, 230);
+            }
+            let points: Vec<_> = ray.points.iter().map(|&p| translated(p, origin)).collect();
+            if let Some(path) = polyline(&points, false) {
+                let mut style = Stroke {
+                    width: (ray.thickness + 3.0 * unit) as f32,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..Stroke::default()
+                };
+                self.stroke(&path, color, 110, &style);
+                style.width = ray.thickness as f32;
+                self.stroke(&path, color, 255, &style);
+                style.width *= 0.45;
+                self.stroke(&path, WHITE, 245, &style);
+            }
+        }
+        for mine in snapshot.mines() {
+            let center = translated(mine.position, origin);
+            if show_probes {
+                self.ring(center, mine.trigger_radius, PROBE, 175, unit);
+                if mine.opacity == 0.0 {
+                    self.circle(center, 1.3 * unit, PROBE, 205);
+                }
+            }
+            if mine.opacity == 0.0 {
+                continue;
+            }
+            let color = TEAM[mine.owner];
+            let opacity = (255.0 * mine.opacity) as u8;
+            let transform = |(x, y)| local(center, mine.angle_deg, unit, x, y);
+            self.silhouette(
+                &[
+                    (-4.5, -3.5),
+                    (4.5, -3.5),
+                    (6.0, -1.0),
+                    (5.0, 3.5),
+                    (2.0, 4.5),
+                    (-2.0, 4.5),
+                    (-5.0, 3.5),
+                    (-6.0, -1.0),
+                ]
+                .map(transform),
+                color,
+                opacity,
+                unit as f32,
+            );
+            let light = if mine.detonation_left.is_some() {
+                0xFF5939
+            } else if mine.armed {
+                0xFFC451
+            } else {
+                WHITE
+            };
+            self.circle(center, 1.6 * unit, light, opacity);
+        }
+    }
+
+    fn equipment(&mut self, snapshot: &RenderSnapshot, origin: Point) {
+        let unit = snapshot.scale() / 50.0;
+        for equipment in snapshot.equipment() {
+            match *equipment {
+                EquipmentSnapshot::ElToro {
+                    owner,
+                    phase,
+                    horns,
+                    radius,
+                    ..
+                } => {
+                    let color = TEAM[owner];
+                    let horns = horns.map(|p| translated(p, origin));
+                    if let Some(path) = polyline(&horns, false) {
+                        self.stroke(
+                            &path,
+                            color,
+                            120,
+                            &Stroke {
+                                width: (1.5 * unit) as f32,
+                                ..Stroke::default()
+                            },
+                        );
+                    }
+                    for horn in horns {
+                        let opacity = match phase {
+                            ToroPhase::Ready => 115,
+                            ToroPhase::Charging { ticks_left } => 255 - 12 * ticks_left as u8,
+                            ToroPhase::Running { .. } => 255,
+                        };
+                        self.circle(horn, radius * 0.75, color, opacity);
+                        self.ring(horn, radius * 0.75, WHITE, opacity, 0.9 * unit);
+                    }
+                }
+                EquipmentSnapshot::Shield {
+                    owner,
+                    center,
+                    radius,
+                    impacts_left,
+                    wave_phase,
+                    impacts,
+                } => {
+                    let center = translated(center, origin);
+                    let color = TEAM[owner];
+                    self.circle(
+                        center,
+                        radius,
+                        color,
+                        if impacts_left == 0 { 20 } else { 38 },
+                    );
+                    self.ring(
+                        center,
+                        radius,
+                        color,
+                        if impacts_left == 0 { 118 } else { 225 },
+                        1.5 * unit,
+                    );
+                    self.ring(
+                        center,
+                        radius * (0.45 + 0.55 * f64::from(wave_phase) / 42.0),
+                        WHITE,
+                        if impacts_left == 0 { 35 } else { 95 },
+                        unit,
+                    );
+                    for impact in impacts
+                        .into_iter()
+                        .flatten()
+                        .filter(|impact| impact.age < 12)
+                    {
+                        let age = f64::from(impact.age);
+                        let position =
+                            Point::new(center.x + impact.offset.x, center.y + impact.offset.y);
+                        self.ring(
+                            position,
+                            (1.5 + age * 0.6) * unit,
+                            WHITE,
+                            (235.0 * (1.0 - age / 12.0)) as u8,
+                            1.1 * unit,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn silhouette(&mut self, points: &[Point], rgb: u32, opacity: u8, edge: f32) {
         if let Some(path) = polyline(points, true) {
             self.fill(&path, rgb, opacity);
@@ -373,9 +571,19 @@ impl Canvas<'_> {
             }
         }
 
+        for trail in snapshot.toro_trails() {
+            self.silhouette(
+                &trail.corners.map(|p| translated(p, origin)),
+                TEAM[trail.owner],
+                168 - trail.age as u8 * 42,
+                0.0,
+            );
+        }
         for tank in snapshot.tanks().iter().filter(|tank| tank.alive) {
             self.tank(tank, origin);
         }
+        self.weapon_effects(snapshot, origin, show_probes);
+        self.equipment(snapshot, origin);
         for bullet in snapshot.bullets() {
             let p = translated(bullet.position, origin);
             self.circle(p, 2.35 * unit, TRACK, 255);
@@ -406,6 +614,30 @@ impl Canvas<'_> {
                         255,
                         0.0,
                     );
+                }
+                ProjectileKind::RcMissile => {
+                    for (distance, radius, opacity) in
+                        [(6.0, 2.2, 135), (9.0, 1.8, 90), (12.0, 1.2, 45)]
+                    {
+                        self.circle(t((0.0, distance)), radius * unit, team, opacity);
+                    }
+                    self.silhouette(
+                        &[
+                            (0.0, -5.25),
+                            (2.45, -1.8),
+                            (2.45, 1.1),
+                            (3.85, 4.5),
+                            (0.0, 3.5),
+                            (-3.85, 4.5),
+                            (-2.45, 1.1),
+                            (-2.45, -1.8),
+                        ]
+                        .map(t),
+                        team,
+                        255,
+                        unit as f32,
+                    );
+                    self.circle(t((0.0, -0.8)), 1.2 * unit, WHITE, 255);
                 }
                 ProjectileKind::Homing => {
                     let trail = if projectile.homing_active {
@@ -498,16 +730,13 @@ impl Canvas<'_> {
                 );
             }
         }
-        let [min, _] = tank.weapon.turret_bounds();
-        let front = min.y;
-        let team = TEAM[tank.id];
-        let points: Vec<_> = tank
-            .weapon
-            .turret_outline()
+        let front = tank
+            .turret_profile
             .iter()
-            .copied()
-            .map(t)
-            .collect();
+            .map(|&(_, y)| y)
+            .fold(0.0, f64::min);
+        let team = TEAM[tank.id];
+        let points: Vec<_> = tank.turret_profile.iter().copied().map(t).collect();
         self.silhouette(&points, team, 255, 1.0);
         self.circle(center, tank.tank_scale * 8.5, TRACK, 225);
         self.circle(center, tank.tank_scale * 4.5, WHITE, 230);
@@ -654,7 +883,45 @@ impl OutlineBuilder for GlyphOutline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tank_core::{Battle, BattleSettings};
+    use tank_core::{Battle, BattleSettings, Cell, EquipmentKind, Maze, TankInput, TankPose};
+
+    #[test]
+    fn equipped_tanks_add_shield_and_charge_vectors_to_the_headless_frame() {
+        let passages: Vec<_> = (1..12)
+            .map(|x| (Cell::new(x - 1, 0), Cell::new(x, 0)))
+            .collect();
+        let maze = Maze::from_passages(12, 1, &passages).unwrap();
+        let spawns =
+            [3, 9].map(|x| TankPose::new(maze.cell_center(Cell::new(x, 0)).unwrap(), 90.0));
+        let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+        let mut frame = Frame::with_font(Vec::new());
+        let size = (1384, 960);
+        frame.draw(&battle.snapshot(), false, size).unwrap();
+        let before = frame.pixels().to_vec();
+        assert!(battle.set_equipment(0, Some(EquipmentKind::Shield)));
+        assert!(battle.set_equipment(1, Some(EquipmentKind::ElToro)));
+        let idle = TankInput::default();
+        for _ in 0..35 {
+            battle.step(&[idle, idle]).unwrap();
+        }
+        let fire = TankInput { fire: true, ..idle };
+        battle.step(&[idle, fire]).unwrap();
+        let snapshot = battle.snapshot();
+        frame.draw(&snapshot, false, size).unwrap();
+        let mut differences = [0, 0];
+        for (index, (&old, &new)) in before.iter().zip(frame.pixels()).enumerate() {
+            if old != new {
+                differences[usize::from(index % size.0 > size.0 / 2)] += 1;
+            }
+        }
+        assert!(differences[0] > 250 && differences[1] > 100);
+        for _ in 1..10 {
+            battle.step(&[idle, idle]).unwrap();
+        }
+        let snapshot = battle.snapshot();
+        assert_eq!(snapshot.toro_trails().len(), 1);
+        frame.draw(&snapshot, false, size).unwrap();
+    }
 
     #[test]
     fn vector_frame_uses_native_size_and_produces_fractional_edge_coverage() {
@@ -679,7 +946,7 @@ mod tests {
         let battle = Battle::new_random_round(2, BattleSettings::default(), None, 23).unwrap();
         let mut frame = Frame::new().unwrap();
         let face = Face::parse(&frame.font, 0).unwrap();
-        assert!("玩家普通弹激光破片加特林追踪导弹活局探针"
+        assert!("玩家普通弹激光破片加特林追踪导弹遥控死光地雷枚活局探针"
             .chars()
             .all(|ch| face.glyph_index(ch).is_some()));
         frame.draw(&battle.snapshot(), false, (1384, 960)).unwrap();

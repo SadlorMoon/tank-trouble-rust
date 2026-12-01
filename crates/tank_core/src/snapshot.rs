@@ -7,7 +7,10 @@ use crate::math::Point;
 use crate::maze::{Maze, WallSegment};
 use crate::special::aimer;
 use crate::tank::{TankId, TankPose};
-use crate::{AimerSnapshot, CrateSnapshot, LaserSnapshot, ProjectileSnapshot, WeaponKind};
+use crate::{
+    AimerSnapshot, CrateSnapshot, DeathRaySnapshot, EquipmentSnapshot, LaserSnapshot, MineSnapshot,
+    ProjectileSnapshot, RemoteSignalSnapshot, ToroTrail, WeaponKind,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TankSnapshot {
@@ -18,9 +21,12 @@ pub struct TankSnapshot {
     pub live_bullets: usize,
     pub collision_points: Vec<Point>,
     pub weapon: WeaponKind,
+    pub mines_left: u32,
+    pub control_locked: bool,
     pub tank_scale: f64,
     pub hull: [Point; 4],
     pub turret: [Point; 4],
+    pub turret_profile: &'static [(f64, f64)],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -46,6 +52,11 @@ pub struct RenderSnapshot {
     projectiles: Vec<ProjectileSnapshot>,
     lasers: Vec<LaserSnapshot>,
     aimers: Vec<AimerSnapshot>,
+    remote_signals: Vec<RemoteSignalSnapshot>,
+    death_rays: Vec<DeathRaySnapshot>,
+    mines: Vec<MineSnapshot>,
+    equipment: Vec<EquipmentSnapshot>,
+    toro_trails: Vec<ToroTrail>,
 }
 
 impl RenderSnapshot {
@@ -65,6 +76,11 @@ impl RenderSnapshot {
             projectiles: Vec::new(),
             lasers: Vec::new(),
             aimers: Vec::new(),
+            remote_signals: Vec::new(),
+            death_rays: Vec::new(),
+            mines: Vec::new(),
+            equipment: Vec::new(),
+            toro_trails: Vec::new(),
         }
     }
 
@@ -85,9 +101,13 @@ impl RenderSnapshot {
                     live_bullets: 0,
                     collision_points: tank.collision_points(),
                     weapon: tank.weapon(),
+                    mines_left: tank.mines_left,
+                    control_locked: tank.is_alive()
+                        && (tank.equipment_locks_control() || battle.special.locks_control(tank)),
                     tank_scale: tank.tank_scale(),
                     hull,
                     turret,
+                    turret_profile: tank.turret_outline(),
                 }
             })
             .collect();
@@ -106,6 +126,19 @@ impl RenderSnapshot {
         snapshot.crates = battle.crates.views().collect();
         snapshot.projectiles = battle.special.projectiles().collect();
         snapshot.lasers = battle.special.lasers().collect();
+        snapshot.remote_signals = battle
+            .special
+            .remote_signals(battle.tanks(), snapshot.scale)
+            .collect();
+        snapshot.death_rays = battle.special.death_rays().cloned().collect();
+        snapshot.mines = battle.special.mines().collect();
+        snapshot.equipment = battle
+            .tanks()
+            .iter()
+            .filter(|tank| tank.is_alive())
+            .filter_map(|tank| tank.equipment.view(tank, snapshot.scale))
+            .collect();
+        snapshot.toro_trails.clone_from(&battle.special.toro_trails);
         snapshot.aimers = battle
             .tanks()
             .iter()
@@ -174,6 +207,26 @@ impl RenderSnapshot {
     pub fn lasers(&self) -> &[LaserSnapshot] {
         &self.lasers
     }
+    pub fn remote_signals(&self) -> &[RemoteSignalSnapshot] {
+        &self.remote_signals
+    }
+
+    pub fn death_rays(&self) -> &[DeathRaySnapshot] {
+        &self.death_rays
+    }
+
+    pub fn mines(&self) -> &[MineSnapshot] {
+        &self.mines
+    }
+
+    pub fn equipment(&self) -> &[EquipmentSnapshot] {
+        &self.equipment
+    }
+
+    pub fn toro_trails(&self) -> &[ToroTrail] {
+        &self.toro_trails
+    }
+
     pub fn aimers(&self) -> &[AimerSnapshot] {
         &self.aimers
     }

@@ -128,6 +128,7 @@ impl CrateSystem {
                 !self.enabled.is_empty()
                     && tank.is_alive()
                     && tank.weapon() == WeaponKind::Bullet
+                    && tank.equipment() != Some(crate::EquipmentKind::ElToro)
                     && item.touches(tank)
             }) {
                 let choice = rng.rand_int(self.enabled.len() as u32) as usize;
@@ -222,7 +223,8 @@ mod tests {
         let mut tanks = [tank];
         let mut system = CrateSystem::new(&maze, &tanks, &mut rng);
         system.set_enabled(&[WeaponKind::Mine, WeaponKind::Homing, WeaponKind::Homing]);
-        assert_eq!(system.enabled(), &[WeaponKind::Homing]);
+        assert_eq!(system.enabled(), &[WeaponKind::Homing, WeaponKind::Mine]);
+        system.set_enabled(&[WeaponKind::Homing]);
         tanks[0].set_weapon(WeaponKind::Frag);
         system
             .boxes

@@ -1,0 +1,206 @@
+use crate::bullet::muzzle;
+use crate::math::{direction_from_angle_deg, squared_distance_to_line};
+use crate::{Hit, Maze, Point, Tank, TankId};
+
+use super::register_hit;
+
+pub const DEATHRAYWARMUPTIME: u32 = 15;
+pub const DEATHRAYLIFETIME: u32 = 30;
+pub const DEATHRAY_MIN_RADIUS: f64 = 650.0;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeathRaySnapshot {
+    pub owner: TankId,
+    pub origin: Point,
+    pub warmup_left: u32,
+    pub active_left: u32,
+    pub charge_radius: f64,
+    pub thickness: f64,
+    pub points: Vec<Point>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct DeathRay {
+    view: DeathRaySnapshot,
+    heading: Point,
+}
+
+impl DeathRay {
+    pub(super) fn new(tank: &Tank, maze: &Maze) -> Self {
+        Self {
+            view: DeathRaySnapshot {
+                owner: tank.id(),
+                origin: muzzle(tank, maze.scale()),
+                warmup_left: DEATHRAYWARMUPTIME,
+                active_left: 0,
+                charge_radius: 0.0,
+                thickness: 0.0,
+                points: Vec::new(),
+            },
+            heading: tank.forward(),
+        }
+    }
+
+    pub(super) fn view(&self) -> &DeathRaySnapshot {
+        &self.view
+    }
+
+    pub(super) fn advance(&mut self, maze: &Maze, tanks: &mut [Tank], hits: &mut Vec<Hit>) -> bool {
+        let ray = &mut self.view;
+        if !tanks[ray.owner].is_alive() {
+            return false;
+        }
+        let unit = maze.scale() / 50.0;
+        if ray.warmup_left > 0 {
+            ray.warmup_left -= 1;
+            ray.charge_radius += 0.75 * unit;
+            if ray.warmup_left > 0 {
+                return true;
+            }
+            ray.points = trace(maze, tanks, ray.owner, ray.origin, self.heading);
+            ray.active_left = DEATHRAYLIFETIME;
+        }
+        if ray.active_left == 0 {
+            ray.thickness = (ray.thickness - 3.0 * unit).max(0.0);
+            return ray.thickness > 0.0;
+        }
+
+        ray.active_left -= 1;
+        // Flash checks the line already drawn on the clip, then redraws at the new width.
+        let radius_squared = (ray.thickness / 2.0).powi(2);
+        ray.charge_radius = (ray.charge_radius - 5.0 * unit).max(0.0);
+        ray.thickness = (ray.thickness + unit).min(5.0 * unit);
+        if radius_squared == 0.0 {
+            return true;
+        }
+        for victim in 0..tanks.len() {
+            if victim != ray.owner
+                && tanks[victim].is_alive()
+                && tanks[victim].death_ray_probes().any(|point| {
+                    ray.points.windows(2).any(|pair| {
+                        squared_distance_to_line(pair[0], pair[1], point) <= radius_squared
+                    })
+                })
+            {
+                register_hit(tanks, hits, ray.owner, victim);
+            }
+        }
+        true
+    }
+}
+
+struct Arc {
+    target: Option<Point>,
+    angle_deg: f64,
+    turn_deg: f64,
+    samples: u32,
+}
+
+impl Arc {
+    fn acquire(tanks: &[Tank], owner: TankId, origin: Point, step: Point, scale: f64) -> Self {
+        let target = tanks
+            .iter()
+            .filter(|tank| tank.id() != owner && tank.is_alive())
+            .map(|tank| tank.pose().position.offset(origin, -1.0))
+            .filter(|delta| step.dot(*delta) > 0.0)
+            // The source loop takes the later tank slot on an exact distance tie.
+            .rev()
+            .min_by(|a, b| a.dot(*a).total_cmp(&b.dot(*b)));
+        let stride = scale / 16.0;
+        let normal = Point::new(step.y / stride, -step.x / stride);
+        let turn_deg = target.map_or(0.0, |delta| {
+            let lateral = normal.dot(delta);
+            if (lateral * stride).abs() <= 0.00001 {
+                return 0.0;
+            }
+            let radius = (delta.dot(delta) / (2.0 * lateral))
+                .abs()
+                .max(DEATHRAY_MIN_RADIUS * scale / 50.0);
+            (-lateral.signum() * stride / radius).to_degrees()
+        });
+        Self {
+            target: target.map(|delta| origin.offset(delta, 1.0)),
+            angle_deg: step.y.atan2(step.x).to_degrees() + 90.0,
+            turn_deg,
+            samples: 0,
+        }
+    }
+}
+
+fn trace(maze: &Maze, tanks: &[Tank], owner: TankId, origin: Point, heading: Point) -> Vec<Point> {
+    let scale = maze.scale();
+    let stride = scale / 16.0;
+    let mut position = origin;
+    let step = Point::new(0.0, 0.0).offset(heading, stride);
+    let mut arc = Arc::acquire(tanks, owner, origin, step, scale);
+    let mut points = vec![position];
+    let (width, height) = maze.dimensions();
+    let margin = 3.0 * scale / 50.0;
+    // Bound the trace even if a custom maze and target layout keep the ray inside in a loop.
+    let budget = 64 * (u64::from(width) + u64::from(height));
+    for _ in 0..budget {
+        if maze.cell_at(position).is_none() {
+            break;
+        }
+        let direction =
+            direction_from_angle_deg(arc.angle_deg + f64::from(arc.samples) * arc.turn_deg);
+        let delta = Point::new(0.0, 0.0).offset(direction, stride);
+        let previous = position;
+        position = position.offset(delta, 1.0);
+        points.push(position);
+        arc.samples += 1;
+        if arc.target.map_or(false, |target| {
+            delta.dot(target.offset(previous, -1.0)) <= 0.0
+        }) {
+            arc = Arc::acquire(tanks, owner, position, delta, scale);
+        }
+    }
+    while points.len() > 1
+        && points.last().map_or(false, |p| {
+            p.x < margin
+                || p.y < margin
+                || p.x >= f64::from(width) * scale - margin
+                || p.y >= f64::from(height) * scale - margin
+        })
+    {
+        points.pop();
+    }
+    points
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TankPose;
+
+    #[test]
+    fn ray_uses_signed_circular_steps_with_exact_radius_floor_and_reacquires_ahead() {
+        let maze = Maze::from_passages(16, 8, &[]).unwrap();
+        let scale = maze.scale();
+        let start = Point::new(2.0 * scale, 4.0 * scale);
+        let initial = Point::new(scale / 16.0, 0.0);
+        let tank = |id, x, y| {
+            Tank::new(
+                id,
+                TankPose::new(Point::new(x * scale, y * scale), 90.0),
+                scale,
+            )
+        };
+        let tanks = [tank(0, 1.0, 4.0), tank(1, 3.0, 3.75), tank(2, 9.0, 5.5)];
+        let arc = Arc::acquire(&tanks, 0, start, initial, scale);
+        let expected = -(scale / 16.0 / (650.0 * scale / 50.0)).to_degrees();
+        assert!((arc.turn_deg - expected).abs() < 1e-12);
+        assert_eq!(arc.target, Some(tanks[1].pose().position));
+        let points = trace(&maze, &tanks, 0, start, Point::new(1.0, 0.0));
+        for (i, pair) in points.windows(2).take(5).enumerate() {
+            let d = pair[1].offset(pair[0], -1.0);
+            assert!((d.x.hypot(d.y) - scale / 16.0).abs() < 1e-12);
+            assert!((d.y.atan2(d.x).to_degrees() - expected * i as f64).abs() < 1e-10);
+        }
+        assert!(points.windows(3).any(|p| p[2].y - p[1].y > p[1].y - p[0].y));
+        let mirror = [tank(0, 1.0, 4.0), tank(1, 3.0, 4.25)];
+        assert!(
+            (Arc::acquire(&mirror, 0, start, initial, scale).turn_deg + expected).abs() < 1e-12
+        );
+    }
+}

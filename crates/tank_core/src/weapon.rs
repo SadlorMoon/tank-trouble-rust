@@ -17,8 +17,15 @@ pub enum WeaponKind {
 }
 
 impl WeaponKind {
-    pub const IMPLEMENTED_SPECIALS: [Self; 4] =
-        [Self::Laser, Self::Frag, Self::Gatling, Self::Homing];
+    pub const IMPLEMENTED_SPECIALS: [Self; 7] = [
+        Self::Laser,
+        Self::Frag,
+        Self::Gatling,
+        Self::Homing,
+        Self::RcMissile,
+        Self::DeathRay,
+        Self::Mine,
+    ];
 
     pub const fn name(self) -> &'static str {
         match self {

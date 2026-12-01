@@ -6,6 +6,7 @@ pub mod battle;
 pub mod bullet;
 pub mod config;
 pub mod crate_pickup;
+pub mod equipment;
 pub mod math;
 pub mod maze;
 pub mod rng;
@@ -24,5 +25,9 @@ pub use snapshot::{BulletSnapshot, RenderSnapshot, TankSnapshot};
 pub use tank::{Tank, TankId, TankInput, TankPose};
 
 pub use crate_pickup::CrateSnapshot;
-pub use special::{AimerSnapshot, LaserSnapshot, ProjectileKind, ProjectileSnapshot};
+pub use equipment::{EquipmentKind, EquipmentSnapshot, ShieldImpact, ToroPhase, ToroTrail};
+pub use special::{
+    AimerSnapshot, DeathRaySnapshot, LaserSnapshot, MineSnapshot, ProjectileKind,
+    ProjectileSnapshot, RemoteSignalSnapshot,
+};
 pub use weapon::WeaponKind;

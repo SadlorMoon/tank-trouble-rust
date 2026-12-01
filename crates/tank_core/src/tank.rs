@@ -1,5 +1,6 @@
 //! 原创坦克的输入、局部几何和固定步长移动。
 
+use crate::equipment::{Equipment, EquipmentKind, ToroPhase};
 use crate::math::{Aabb, Point};
 use crate::maze::{Maze, WallHitQuery};
 
@@ -18,6 +19,30 @@ const HULL: Aabb = Aabb::new(
     Point::new(-HULL_HALF_WIDTH, -HULL_HALF_HEIGHT),
     Point::new(HULL_HALF_WIDTH, HULL_HALF_HEIGHT),
 );
+const TORO_TURRET: Aabb = Aabb::new(Point::new(-35.8, -51.95), Point::new(35.8, 22.5));
+const TORO_OUTLINE: &[(f64, f64)] = &[
+    (-35.8, -51.95),
+    (-18.0, -37.0),
+    (18.0, -37.0),
+    (35.8, -51.95),
+    (33.0, -24.0),
+    (22.5, -12.0),
+    (22.5, 22.5),
+    (-22.5, 22.5),
+    (-22.5, -12.0),
+    (-33.0, -24.0),
+];
+const REMOTE_CRADLE: Aabb = Aabb::new(Point::new(-22.5, -36.0), Point::new(22.5, 22.5));
+const REMOTE_CRADLE_OUTLINE: &[(f64, f64)] = &[
+    (-22.5, -24.0),
+    (-15.0, -36.0),
+    (15.0, -36.0),
+    (22.5, -24.0),
+    (22.5, 17.0),
+    (13.5, 22.5),
+    (-13.5, 22.5),
+    (-22.5, 17.0),
+];
 const HIT_BOUNDARY_TOLERANCE: f64 = 1e-10;
 
 const REAR: [Point; 5] = [
@@ -132,6 +157,9 @@ pub struct Tank {
     scale: f64,
     pose: TankPose,
     weapon: WeaponKind,
+    pub(crate) equipment: Equipment,
+    pub(crate) mines_left: u32,
+    pub(crate) remote_launched: bool,
     pub(crate) alive: bool,
     pub(crate) trigger_pressed: bool,
 }
@@ -144,6 +172,9 @@ impl Tank {
             scale,
             pose,
             weapon: WeaponKind::Bullet,
+            equipment: Equipment::None,
+            mines_left: 0,
+            remote_launched: false,
             alive: true,
             trigger_pressed: false,
         }
@@ -167,6 +198,20 @@ impl Tank {
 
     pub(crate) fn set_weapon(&mut self, weapon: WeaponKind) {
         self.weapon = weapon;
+        self.remote_launched = false;
+        self.mines_left = if weapon == WeaponKind::Mine {
+            crate::special::MINENUMBER
+        } else {
+            0
+        };
+    }
+
+    pub fn equipment(&self) -> Option<EquipmentKind> {
+        self.equipment.kind()
+    }
+
+    pub(crate) fn equipment_locks_control(&self) -> bool {
+        matches!(self.equipment, Equipment::ElToro(toro) if toro.phase != ToroPhase::Ready)
     }
 
     pub fn tank_scale(&self) -> f64 {
@@ -178,8 +223,23 @@ impl Tank {
         TankTransform::new(self.pose, self.tank_scale()).to_world(point)
     }
 
+    fn front_samples(&self) -> ([Point; 8], usize) {
+        let (mut front, count) = self.weapon.front_samples();
+        if self.equipment() == Some(EquipmentKind::ElToro) {
+            front[4] = Point::new(0.0, -HULL_HALF_HEIGHT);
+            front[5] = Point::new(-35.8, -74.45 * 11.0 / 16.0);
+            front[6] = Point::new(35.8, -74.45 * 11.0 / 16.0);
+            (front, 7)
+        } else if self.remote_launched {
+            front[4] = Point::new(0.0, -HULL_HALF_HEIGHT);
+            (front, 5)
+        } else {
+            (front, count)
+        }
+    }
+
     fn samples(&self) -> impl Iterator<Item = Point> {
-        let (front, count) = self.weapon.front_samples();
+        let (front, count) = self.front_samples();
         front
             .into_iter()
             .take(count)
@@ -196,8 +256,43 @@ impl Tank {
             .collect()
     }
 
+    pub(crate) fn death_ray_probes(&self) -> impl Iterator<Item = Point> + '_ {
+        let (front, count) = self.front_samples();
+        front
+            .into_iter()
+            .take(count)
+            .chain(LEFT)
+            .chain(REAR)
+            .map(|point| self.local_to_global(point))
+    }
+
+    pub(crate) fn hull_contains(&self, point: Point) -> bool {
+        let local = TankTransform::new(self.pose, self.tank_scale()).to_local(point);
+        HULL.padded(HIT_BOUNDARY_TOLERANCE).contains(local)
+    }
+
+    fn turret(&self) -> Aabb {
+        if self.remote_launched {
+            REMOTE_CRADLE
+        } else if self.equipment() == Some(EquipmentKind::ElToro) {
+            TORO_TURRET
+        } else {
+            self.weapon.turret()
+        }
+    }
+
+    pub(crate) fn turret_outline(&self) -> &'static [(f64, f64)] {
+        if self.remote_launched {
+            REMOTE_CRADLE_OUTLINE
+        } else if self.equipment() == Some(EquipmentKind::ElToro) {
+            TORO_OUTLINE
+        } else {
+            self.weapon.turret_outline()
+        }
+    }
+
     fn hit_shapes(&self) -> [Aabb; 2] {
-        [HULL, self.weapon.turret()]
+        [HULL, self.turret()]
     }
 
     pub(crate) fn hitbox_corners(&self) -> [[Point; 4]; 2] {
@@ -210,11 +305,7 @@ impl Tank {
         let transform = TankTransform::new(self.pose, self.tank_scale());
         let mut min = self.pose.position;
         let mut max = min;
-        let profile = self
-            .weapon
-            .turret_outline()
-            .iter()
-            .map(|&(x, y)| Point::new(x, y));
+        let profile = self.turret_outline().iter().map(|&(x, y)| Point::new(x, y));
         for point in HULL.corners().into_iter().chain(profile) {
             let p = transform.to_world(point);
             min = Point::new(min.x.min(p.x), min.y.min(p.y));
@@ -235,16 +326,12 @@ impl Tank {
     pub fn contains(&self, point: Point) -> bool {
         let local = TankTransform::new(self.pose, self.tank_scale()).to_local(point);
         HULL.padded(HIT_BOUNDARY_TOLERANCE).contains(local)
-            || (self
-                .weapon
-                .turret()
-                .padded(HIT_BOUNDARY_TOLERANCE)
-                .contains(local)
+            || (self.turret().padded(HIT_BOUNDARY_TOLERANCE).contains(local)
                 && self.turret_contains(local))
     }
 
     fn turret_edges(&self) -> impl Iterator<Item = (Point, Point)> {
-        let contour = self.weapon.turret_outline();
+        let contour = self.turret_outline();
         contour
             .iter()
             .zip(contour.iter().cycle().skip(1))
@@ -273,7 +360,6 @@ impl Tank {
             .segment_entry(local, delta)
             .map(|entry| entry.time.max(0.0));
         let turret_hit = self
-            .weapon
             .turret()
             .padded(HIT_BOUNDARY_TOLERANCE)
             .segment_entry(local, delta)
@@ -343,8 +429,18 @@ impl Tank {
     }
 
     pub(crate) fn advance(&mut self, maze: &Maze, input: TankInput, smooth: bool) {
+        self.advance_at_speed(maze, input, smooth, FORWARD_SPEED);
+    }
+
+    pub(crate) fn advance_at_speed(
+        &mut self,
+        maze: &Maze,
+        input: TankInput,
+        smooth: bool,
+        forward_speed: f64,
+    ) -> bool {
         let unit = (self.scale / 50.0) / STEPS as f64;
-        let forward = FORWARD_SPEED * unit;
+        let forward = forward_speed * unit;
         let reverse = REVERSE_SPEED * unit;
         let move_step = f64::from(u8::from(input.forward)) * forward
             - f64::from(u8::from(input.backward)) * reverse;
@@ -370,6 +466,7 @@ impl Tank {
                 self.clear_ends(maze, forward, reverse);
             }
         }
+        !bumped
     }
 
     fn clear_sides(&mut self, maze: &Maze, move_step: f64, reverse: f64) {
@@ -392,7 +489,7 @@ impl Tank {
     }
 
     fn clear_ends(&mut self, maze: &Maze, forward: f64, reverse: f64) {
-        let (front, count) = self.weapon.front_samples();
+        let (front, count) = self.front_samples();
         let front_hit = self.group_blocked(maze, self.pose, &front[..count], 1.1);
         let rear_hit = self.group_blocked(maze, self.pose, &REAR, 1.1);
         let transform = TankTransform::new(self.pose, self.tank_scale());

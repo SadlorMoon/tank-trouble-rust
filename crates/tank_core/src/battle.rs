@@ -5,12 +5,14 @@ use std::fmt;
 use crate::bullet::{Bullet, BulletStep, MAX_LIVE_BULLETS};
 use crate::config::{BattleSettings, MazeOptions};
 use crate::crate_pickup::CrateSystem;
+use crate::equipment::{Equipment, EquipmentKind};
 use crate::maze::{Cell, Maze, MazeError};
 use crate::rng::{GameRng, SplitMix64};
 use crate::snapshot::RenderSnapshot;
 use crate::special::SpecialWeapons;
 use crate::tank::{Tank, TankId, TankInput, TankPose};
 use crate::weapon::WeaponKind;
+use crate::Point;
 
 pub const AFTERMATH_TICKS: u16 = 125;
 pub const FROZEN_TICKS: u16 = 50;
@@ -323,6 +325,29 @@ impl Battle {
         self.crates.enabled()
     }
 
+    /// Equips a living tank for the current round. El Toro uses the primary fire input,
+    /// so it can only be equipped while the tank holds the ordinary cannon.
+    pub fn set_equipment(&mut self, id: TankId, kind: Option<EquipmentKind>) -> bool {
+        let Some(tank) = self.tanks.get_mut(id) else {
+            return false;
+        };
+        if !tank.is_alive()
+            || (kind == Some(EquipmentKind::ElToro) && tank.weapon() != WeaponKind::Bullet)
+        {
+            return false;
+        }
+        if tank.equipment() != kind {
+            tank.equipment = Equipment::new(kind);
+        }
+        true
+    }
+
+    /// Sets the persistent remote missile aim in maze-local logical coordinates.
+    /// Passing None restores keyboard steering for this tank.
+    pub fn set_remote_aim(&mut self, id: TankId, aim: Option<Point>) -> bool {
+        self.special.set_remote_aim(id, aim)
+    }
+
     pub fn snapshot(&self) -> RenderSnapshot {
         RenderSnapshot::capture_battle(self)
     }
@@ -385,7 +410,10 @@ impl Battle {
 
     fn step_simulation(&mut self, inputs: &[TankInput]) -> Vec<Hit> {
         for (tank, &input) in self.tanks.iter_mut().zip(inputs) {
-            if tank.is_alive() {
+            if tank.is_alive()
+                && !self.special.locks_control(tank)
+                && !tank.equipment_locks_control()
+            {
                 tank.advance(&self.maze, input, self.settings.use_smooth_collision);
             }
         }
@@ -394,7 +422,11 @@ impl Battle {
         for (tank, &input) in self.tanks.iter_mut().zip(inputs) {
             let pulled = input.fire && !tank.trigger_pressed;
             tank.trigger_pressed = input.fire;
-            if pulled && tank.is_alive() && tank.weapon() == WeaponKind::Bullet {
+            if pulled
+                && tank.is_alive()
+                && tank.weapon() == WeaponKind::Bullet
+                && tank.equipment() != Some(EquipmentKind::ElToro)
+            {
                 let active = self
                     .bullets
                     .iter()
@@ -410,6 +442,13 @@ impl Battle {
 
         let mut hits = Vec::new();
         let tanks = &mut self.tanks;
+        self.special.steer_remotes(inputs);
+        self.special.advance_equipment(
+            &self.maze,
+            tanks,
+            self.settings.use_smooth_collision,
+            &mut hits,
+        );
         self.bullets
             .retain_mut(|bullet| match bullet.advance(&self.maze, tanks) {
                 BulletStep::Active => true,
@@ -425,9 +464,16 @@ impl Battle {
             });
         self.special
             .advance(&self.maze, tanks, &mut self.rng, &mut hits);
+        for tank in tanks {
+            let alive = tank.is_alive();
+            tank.equipment.finish_tick(alive);
+        }
         hits
     }
 }
+
+#[cfg(test)]
+mod weapon_tests;
 
 #[cfg(test)]
 mod tests {
@@ -704,7 +750,7 @@ mod tests {
         let maze = corridor(32);
         let start = TankPose::new(maze.cell_center(Cell::new(5, 0)).unwrap(), 90.0);
         let mut battle = Battle::new(maze, BattleSettings::default(), &[start]).unwrap();
-        battle.set_enabled_specials(&[WeaponKind::Mine, WeaponKind::Laser]);
+        battle.set_enabled_specials(&[WeaponKind::Bullet, WeaponKind::Laser]);
         assert_eq!(battle.enabled_specials(), &[WeaponKind::Laser]);
         battle.tanks[0].set_weapon(WeaponKind::Laser);
         assert_eq!(battle.snapshot().aimers().len(), 1);
