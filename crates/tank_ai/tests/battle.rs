@@ -838,3 +838,54 @@ fn p0_and_p1_duel_for_three_thousand_ticks_with_all_crate_weapons() {
         "pickups {pickups:?}"
     );
 }
+
+#[test]
+fn laser_laikas_do_not_freeze_dodging_through_a_wall() {
+    // 复现两辆激光 Laika 在窄走廊隔着实墙面对面互瞄的场景：
+    // 隔墙瞄准线打不到对方，双方都不应卡死在 Dodging，而应继续绕路机动。
+    let maze = Maze::from_passages(
+        5,
+        3,
+        &[
+            (Cell::new(0, 0), Cell::new(1, 0)),
+            (Cell::new(1, 0), Cell::new(2, 0)),
+            (Cell::new(2, 0), Cell::new(3, 0)),
+            (Cell::new(3, 0), Cell::new(4, 0)),
+            (Cell::new(4, 0), Cell::new(4, 1)),
+            (Cell::new(4, 1), Cell::new(4, 2)),
+            (Cell::new(4, 2), Cell::new(3, 2)),
+            (Cell::new(3, 2), Cell::new(2, 2)),
+            (Cell::new(2, 2), Cell::new(1, 2)),
+            (Cell::new(1, 2), Cell::new(0, 2)),
+        ],
+    )
+    .unwrap();
+    let settings = BattleSettings::default();
+    let mut battle = with_spawns(maze, settings, &[(1.5, 0.5, 180.0), (1.5, 2.5, 0.0)]);
+    assert!(battle.debug_set_weapon(0, WeaponKind::Laser));
+    assert!(battle.debug_set_weapon(1, WeaponKind::Laser));
+    let mut bots = [LaikaBot::new(0, settings), LaikaBot::new(1, settings)];
+    let start0 = battle.tanks()[0].pose().position;
+    let start1 = battle.tanks()[1].pose().position;
+    let mut moved0 = 0.0_f64;
+    let mut moved1 = 0.0_f64;
+    for _ in 0..45 {
+        let snapshot = battle.snapshot();
+        let inputs = [
+            bots[0].input(battle.maze(), &snapshot),
+            bots[1].input(battle.maze(), &snapshot),
+        ];
+        assert_ne!(bots[0].status(), LaikaStatus::Dodging);
+        assert_ne!(bots[1].status(), LaikaStatus::Dodging);
+        battle.step(&inputs).unwrap();
+        let p0 = battle.tanks()[0].pose().position;
+        let p1 = battle.tanks()[1].pose().position;
+        moved0 = moved0.max((p0.x - start0.x).hypot(p0.y - start0.y));
+        moved1 = moved1.max((p1.x - start1.x).hypot(p1.y - start1.y));
+    }
+    let scale = battle.maze().scale();
+    assert!(
+        moved0 > scale * 0.5 && moved1 > scale * 0.5,
+        "laser Laikas stalled across a wall: moved0={moved0:.1}, moved1={moved1:.1}, scale={scale:.1}"
+    );
+}

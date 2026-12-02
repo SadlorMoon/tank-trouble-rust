@@ -107,7 +107,12 @@ pub(crate) fn laika_dodge(
     }
     let mut closest = 2.0;
     let mut dodge = None;
-    for aimer in snapshot.aimers().iter().filter(|a| a.owner != tank.id) {
+    let team_mode = snapshot.tanks().len() == 6;
+    for aimer in snapshot
+        .aimers()
+        .iter()
+        .filter(|a| a.owner != tank.id && !(team_mode && (a.owner < 3) == (tank.id < 3)))
+    {
         let Some(owner) = snapshot
             .tanks()
             .iter()
@@ -380,11 +385,10 @@ impl Threats {
         threats
             .flights
             .retain(|line| squared_distance_to_line(line.from, line.to, center) <= reach * reach);
-        for aimer in snapshot
-            .aimers()
-            .iter()
-            .filter(|aimer| aimer.owner != tank.id)
-        {
+        let team_mode = snapshot.tanks().len() == 6;
+        for aimer in snapshot.aimers().iter().filter(|aimer| {
+            aimer.owner != tank.id && !(team_mode && (aimer.owner < 3) == (tank.id < 3))
+        }) {
             let (Some(&start), Some(&end)) = (aimer.points.first(), aimer.points.last()) else {
                 continue;
             };
@@ -395,7 +399,11 @@ impl Threats {
                 .chain(std::iter::once((start, reflection.unwrap_or(end))))
             {
                 if squared_distance_to_line(from, to, center) <= reach * reach {
-                    threats.beams.push((from, to));
+                    let nearest = closest_point_on_segment(from, to, center);
+                    // 隔着实墙的激光瞄准线打不到本车，不能触发无意义规避导致双方隔墙互锁。
+                    if clear(maze, nearest, center) {
+                        threats.beams.push((from, to));
+                    }
                 }
             }
         }
@@ -729,4 +737,15 @@ pub(crate) fn recover(
         })
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .map_or(TankInput::default(), |(input, _)| input)
+}
+
+fn closest_point_on_segment(from: Point, to: Point, point: Point) -> Point {
+    let seg = delta(to, from);
+    let len_sq = seg.x * seg.x + seg.y * seg.y;
+    if len_sq <= f64::EPSILON {
+        return from;
+    }
+    let rel = delta(point, from);
+    let t = ((rel.x * seg.x + rel.y * seg.y) / len_sq).clamp(0.0, 1.0);
+    offset(from, seg, t)
 }

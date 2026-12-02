@@ -202,7 +202,7 @@ impl Frame {
             ),
             active_skin,
         )?;
-        if laika.is_some() {
+        if laika.is_some() && snapshot.tanks().len() == 2 {
             if let Some(skin) = active_skin {
                 Canvas { scene, transform }.draw_laika_portrait(snapshot, skin);
             }
@@ -222,7 +222,9 @@ impl Frame {
             );
             let mut painter = MenuPainter::new(scene, font, transform);
             painter.draw_round_summary(menu, snapshot);
-            painter.draw_settings_gear(menu);
+            if menu.pauses_battle() {
+                painter.draw_settings_gear(menu);
+            }
             painter.draw_mode_menu(menu);
             painter.draw_settings_panel(menu);
         }
@@ -714,7 +716,8 @@ impl Canvas<'_> {
             let projectile = frame.projectile(index, projectile);
             let center = translated(projectile.position, origin);
             let t = |(x, y)| local(center, projectile.angle_deg, unit, x, y);
-            let team = TankColors::player_for(projectile.owner, snapshot.tanks().len(), laika).turret;
+            let team =
+                TankColors::player_for(projectile.owner, snapshot.tanks().len(), laika).turret;
             if let Some(sprite) = skin
                 .filter(|_| projectile.kind != ProjectileKind::Fragment)
                 .and_then(|skin| {

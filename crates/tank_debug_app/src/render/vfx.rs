@@ -878,9 +878,10 @@ impl Vfx {
             let life = 1.0 - f64::from(spark.age) / f64::from(spark.lifetime);
             let radius = spark.radius * (0.45 + life * 0.55);
             let (rgb, alpha) = match spark.color {
-                SparkColor::Team(owner) => {
-                    (TankColors::player_for(owner, tank_count, laika).turret, 118.0)
-                }
+                SparkColor::Team(owner) => (
+                    TankColors::player_for(owner, tank_count, laika).turret,
+                    118.0,
+                ),
                 SparkColor::Charcoal => (0x19181B, 118.0),
                 SparkColor::Ember => (0xE7953A, 192.0),
             };
@@ -900,7 +901,8 @@ impl Vfx {
             let points = fragment
                 .corners
                 .map(|p| local(center, fragment.angle, unit, p.x, p.y));
-            let rgb = TankColors::player_for(fragment.owner, tank_count, laika).debris(fragment.track);
+            let rgb =
+                TankColors::player_for(fragment.owner, tank_count, laika).debris(fragment.track);
             if let Some(path) = polyline(&points, true) {
                 let alpha = opacity(fragment.alpha);
                 canvas.fill(&path, rgb, alpha);
@@ -1136,8 +1138,13 @@ impl Canvas<'_> {
     }
 
     fn laser_stroke(&mut self, path: &Path, unit: f64, turret: u32, shadow_alpha: u8) {
-        self.stroke(path, BLACK, shadow_alpha, &beam_style(3.0 * unit));
-        self.stroke(path, turret, 255, &beam_style(2.0 * unit));
+        self.stroke(
+            path,
+            BLACK,
+            shadow_alpha,
+            &beam_style((3.2 * unit).max(2.6)),
+        );
+        self.stroke(path, turret, 255, &beam_style((2.2 * unit).max(1.8)));
     }
 
     pub(super) fn aimers(&mut self, frame: RenderFrame<'_>, origin: Point, laika: bool) {
@@ -1161,12 +1168,12 @@ impl Canvas<'_> {
             let mut rng =
                 SplitMix64::new(effect_tick(snapshot) ^ (mark.owner as u64).rotate_left(32));
             if let Some(path) = aimer_path(&points, origin, unit, &mut rng) {
-                self.stroke(&path, BLACK, 51, &beam_style(2.3 * unit));
+                self.stroke(&path, BLACK, 92, &beam_style((2.7 * unit).max(2.3)));
                 self.stroke(
                     &path,
                     TankColors::player_for(mark.owner, snapshot.tanks().len(), laika).turret,
                     255,
-                    &beam_style(1.45 * unit),
+                    &beam_style((1.75 * unit).max(1.5)),
                 );
             }
         }
