@@ -33,6 +33,28 @@ impl TankColors {
         }
     }
 
+    pub(super) fn player_for(id: usize, tank_count: usize, laika: bool) -> Self {
+        if tank_count == 6 {
+            let (body, turret, light, shade, energy) = match id {
+                0 => (0xAB1616, 0xE61919, 0xFF5353, 0xB01515, 0xEF4141),
+                1 => (0x921010, 0xCC1616, 0xFA4B4B, 0x9A1212, 0xDF3535),
+                2 => (0xB82A14, 0xF0381C, 0xFF7058, 0xBD2C16, 0xF4583B),
+                3 => (0x173CB6, 0x1A53FF, 0x729BFF, 0x183CC5, 0x4E80EC),
+                4 => (0x102A8A, 0x1540CC, 0x5A84EE, 0x1432A3, 0x3A68D8),
+                _ => (0x1852A8, 0x2074F0, 0x7AB4FF, 0x1B62CC, 0x4C94FF),
+            };
+            Self {
+                body,
+                turret,
+                energy,
+                light,
+                shade,
+            }
+        } else {
+            Self::player(id, laika)
+        }
+    }
+
     pub(super) fn debris(self, track: bool) -> u32 {
         if track {
             0x41424B

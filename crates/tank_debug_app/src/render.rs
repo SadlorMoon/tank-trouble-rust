@@ -473,6 +473,7 @@ impl Canvas<'_> {
         laika: bool,
         skin: Option<&Skin>,
     ) {
+        let count = snapshot.tanks().len();
         let unit = snapshot.scale() / 50.0;
         for (index, mine) in snapshot.mines().iter().enumerate() {
             let center = translated(mine.position, origin);
@@ -487,10 +488,10 @@ impl Canvas<'_> {
             }
             let active_ticks = vfx.mine_active_ticks(index, snapshot);
             let lit = active_ticks.is_some_and(|ticks| ticks % 20 < 10);
-            let team_color = TankColors::player(mine.owner, laika).energy;
+            let team_color = TankColors::player_for(mine.owner, count, laika).energy;
             self.mine_warning(mine, center, unit, team_color);
             if let Some(sprite) = skin.and_then(|skin| {
-                let team = Team::player(mine.owner, laika);
+                let team = Team::player_for(mine.owner, count, laika);
                 match active_ticks {
                     Some(ticks) => skin.mine_blink(ticks, team),
                     None => skin.mine(false, team),
@@ -663,7 +664,7 @@ impl Canvas<'_> {
                     _ => None,
                 });
             let toro = toro_phase.is_some();
-            let team = Team::player(tank.id, laika);
+            let team = Team::player_for(tank.id, snapshot.tanks().len(), laika);
             if let Some(sprites) = skin.and_then(|skin| {
                 let [hull, turret] = skin.tank(tank.weapon, toro, team)?;
                 let turret = if toro {
@@ -686,7 +687,7 @@ impl Canvas<'_> {
                     pose.angle_deg,
                     tank.tank_scale,
                     tank.weapon,
-                    TankColors::player(tank.id, laika),
+                    TankColors::player_for(tank.id, snapshot.tanks().len(), laika),
                 );
                 if toro {
                     self.toro_horns(center, pose.angle_deg, unit, 255);
@@ -700,7 +701,7 @@ impl Canvas<'_> {
         self.death_rays(snapshot, origin, laika);
         self.mines(vfx, snapshot, origin, show_probes, laika, skin);
         self.shields(frame, origin, laika);
-        vfx.draw_particles(self, origin, unit, laika);
+        vfx.draw_particles(self, origin, unit, laika, snapshot.tanks().len());
         for (index, bullet) in snapshot.bullets().iter().enumerate() {
             let p = translated(frame.bullet_position(index, bullet.position), origin);
             if let Some(sprite) = skin.and_then(|skin| skin.bullet.as_ref()) {
@@ -713,11 +714,14 @@ impl Canvas<'_> {
             let projectile = frame.projectile(index, projectile);
             let center = translated(projectile.position, origin);
             let t = |(x, y)| local(center, projectile.angle_deg, unit, x, y);
-            let team = TankColors::player(projectile.owner, laika).turret;
+            let team = TankColors::player_for(projectile.owner, snapshot.tanks().len(), laika).turret;
             if let Some(sprite) = skin
                 .filter(|_| projectile.kind != ProjectileKind::Fragment)
                 .and_then(|skin| {
-                    skin.projectile(projectile.kind, Team::player(projectile.owner, laika))
+                    skin.projectile(
+                        projectile.kind,
+                        Team::player_for(projectile.owner, snapshot.tanks().len(), laika),
+                    )
                 })
             {
                 self.sprite(

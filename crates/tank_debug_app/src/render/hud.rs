@@ -164,6 +164,7 @@ pub(super) struct HudState {
 #[derive(PartialEq, Eq)]
 struct HudContent {
     players: [Option<Player>; 3],
+    is_3v3: bool,
     laika: Option<LaikaStatus>,
     round: u64,
     phase: Phase,
@@ -197,22 +198,74 @@ impl HudState {
         skin: Option<bool>,
     ) -> Self {
         let mut players = [None, None, None];
-        for tank in snapshot.tanks() {
-            players[tank.id] = Some(Player {
-                score: tank.score,
-                weapon: tank.weapon,
-                live_bullets: tank.live_bullets,
-                alive: tank.alive,
-                equipment: "",
-            });
-        }
-        for equipment in snapshot.equipment() {
-            let (id, label) = match equipment {
-                EquipmentSnapshot::ElToro { owner, .. } => (*owner, "  蛮牛"),
-                EquipmentSnapshot::Shield { owner, .. } => (*owner, "  护盾"),
-            };
-            if let Some(player) = &mut players[id] {
-                player.equipment = label;
+        let is_3v3 = snapshot.tanks().len() == 6;
+        if is_3v3 {
+            let red_alive = snapshot
+                .tanks()
+                .iter()
+                .filter(|t| t.id < 3 && t.alive)
+                .count();
+            let blue_alive = snapshot
+                .tanks()
+                .iter()
+                .filter(|t| t.id >= 3 && t.alive)
+                .count();
+            if let Some(red0) = snapshot.tanks().first() {
+                players[0] = Some(Player {
+                    score: red0.score,
+                    weapon: red0.weapon,
+                    live_bullets: snapshot
+                        .tanks()
+                        .iter()
+                        .filter(|t| t.id < 3)
+                        .map(|t| t.live_bullets)
+                        .sum(),
+                    alive: red_alive > 0,
+                    equipment: match red_alive {
+                        3 => "  红3存活",
+                        2 => "  红2存活",
+                        1 => "  红1存活",
+                        _ => "  全灭",
+                    },
+                });
+            }
+            if let Some(blue0) = snapshot.tanks().get(3) {
+                players[1] = Some(Player {
+                    score: blue0.score,
+                    weapon: blue0.weapon,
+                    live_bullets: snapshot
+                        .tanks()
+                        .iter()
+                        .filter(|t| t.id >= 3)
+                        .map(|t| t.live_bullets)
+                        .sum(),
+                    alive: blue_alive > 0,
+                    equipment: match blue_alive {
+                        3 => "  蓝3存活",
+                        2 => "  蓝2存活",
+                        1 => "  蓝1存活",
+                        _ => "  全灭",
+                    },
+                });
+            }
+        } else {
+            for tank in snapshot.tanks() {
+                players[tank.id] = Some(Player {
+                    score: tank.score,
+                    weapon: tank.weapon,
+                    live_bullets: tank.live_bullets,
+                    alive: tank.alive,
+                    equipment: "",
+                });
+            }
+            for equipment in snapshot.equipment() {
+                let (id, label) = match equipment {
+                    EquipmentSnapshot::ElToro { owner, .. } => (*owner, "  蛮牛"),
+                    EquipmentSnapshot::Shield { owner, .. } => (*owner, "  护盾"),
+                };
+                if let Some(player) = &mut players[id] {
+                    player.equipment = label;
+                }
             }
         }
         let phase = match snapshot.phase() {
@@ -224,13 +277,20 @@ impl HudState {
                 .tanks()
                 .iter()
                 .find(|tank| tank.alive)
-                .map_or(Phase::Draw, |tank| Phase::Winner(tank.id)),
+                .map_or(Phase::Draw, |tank| {
+                    Phase::Winner(if is_3v3 {
+                        usize::from(tank.id >= 3)
+                    } else {
+                        tank.id
+                    })
+                }),
             RoundPhase::Reset { .. } => Phase::Reset,
         };
         Self {
             tick: snapshot.tick(),
             content: HudContent {
                 players,
+                is_3v3,
                 laika,
                 round: snapshot.round_number(),
                 phase,
@@ -243,7 +303,13 @@ impl HudState {
 
 impl HudContent {
     fn player_name(&self, id: usize) -> &'static str {
-        if id == 1 && self.laika.is_some() {
+        if self.is_3v3 {
+            if id == 0 {
+                "红队 Laika x3"
+            } else {
+                "蓝队 Laika x3"
+            }
+        } else if id == 1 && self.laika.is_some() {
             AI_NAME
         } else {
             PLAYER_NAMES[id]
@@ -269,7 +335,7 @@ impl Canvas<'_> {
         for (id, player) in state.players.iter().enumerate() {
             let Some(player) = player else { continue };
             let x = player_x[id];
-            let ai = id == 1 && state.laika.is_some();
+            let ai = !state.is_3v3 && id == 1 && state.laika.is_some();
             let right = id == if three_players { 2 } else { 1 };
             let facing = if right { -1.0 } else { 1.0 };
             let portrait_x = if right {
@@ -278,7 +344,9 @@ impl Canvas<'_> {
                 x + 34.0
             };
             let score_x = portrait_x + 67.0 * facing;
-            let accent = if ai {
+            let accent = if state.is_3v3 {
+                if id == 0 { 0xE61919 } else { 0x1A53FF }
+            } else if ai {
                 0x343B48
             } else {
                 TankColors::player(id, false).turret

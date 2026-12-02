@@ -309,8 +309,10 @@ impl Flight {
             }
         }
         *angle_deg = angle_deg.rem_euclid(360.0);
+        let tank_count = tanks.len();
         if let Some(victim) = tanks.iter().find(|tank| {
             tank.is_alive()
+                && !crate::battle::same_team(tank_count, self.owner, tank.id())
                 && tank.contains(self.position)
                 && !(tank.id() == self.owner && tank.equipment.protects_owner())
         }) {
@@ -414,7 +416,7 @@ fn homing_target(maze: &Maze, tanks: &[Tank], owner: TankId, position: Point) ->
     let distances = maze.homing_distances(cell)?;
     let (_, _, tank_id, target) = tanks
         .iter()
-        .filter(|tank| tank.is_alive())
+        .filter(|tank| tank.is_alive() && !crate::battle::same_team(tanks.len(), owner, tank.id()))
         .filter_map(|tank| {
             let target = maze.cell_at(tank.pose().position)?;
             let distance = distances.distance_to(target)?;

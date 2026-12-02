@@ -75,6 +75,7 @@ impl DeathRay {
         }
         for victim in 0..tanks.len() {
             if victim != ray.owner
+                && !crate::battle::same_team(tanks.len(), ray.owner, victim)
                 && tanks[victim].is_alive()
                 && tanks[victim].death_ray_probes().any(|point| {
                     ray.points.windows(2).any(|pair| {

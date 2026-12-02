@@ -208,6 +208,7 @@ pub enum GameMode {
     LocalTwo,
     LocalThree,
     LaikaDuel,
+    TeamThree,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,6 +259,38 @@ impl GameMode {
             Self::LocalTwo => &[P1, P2],
             Self::LocalThree => &[P1, P2, P3],
             Self::LaikaDuel => &[LAIKA_ONE, LAIKA],
+            Self::TeamThree => &[
+                Participant {
+                    name: "RED 1",
+                    rgb: 0xFF0000,
+                    is_ai: true,
+                },
+                Participant {
+                    name: "RED 2",
+                    rgb: 0xCC1616,
+                    is_ai: true,
+                },
+                Participant {
+                    name: "RED 3",
+                    rgb: 0xF0381C,
+                    is_ai: true,
+                },
+                Participant {
+                    name: "BLUE 1",
+                    rgb: 0x1A53FF,
+                    is_ai: true,
+                },
+                Participant {
+                    name: "BLUE 2",
+                    rgb: 0x1540CC,
+                    is_ai: true,
+                },
+                Participant {
+                    name: "BLUE 3",
+                    rgb: 0x2074F0,
+                    is_ai: true,
+                },
+            ],
         }
     }
 
@@ -267,6 +300,7 @@ impl GameMode {
             Self::LocalTwo => "2P 本地对战",
             Self::LocalThree => "3P 本地对战",
             Self::LaikaDuel => "双 Laika 观战",
+            Self::TeamThree => "3v3 Laika 大地图团战",
         }
     }
 }

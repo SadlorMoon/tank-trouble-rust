@@ -73,6 +73,14 @@ impl Team {
     pub fn player(id: usize, laika: bool) -> Self {
         Self(if id == 1 && laika { 3 } else { id.min(2) })
     }
+
+    pub fn player_for(id: usize, tank_count: usize, laika: bool) -> Self {
+        if tank_count == 6 {
+            Self(if id < 3 { 0 } else { 2 })
+        } else {
+            Self::player(id, laika)
+        }
+    }
 }
 
 type TeamSprites = [Sprite; COLORS.len()];

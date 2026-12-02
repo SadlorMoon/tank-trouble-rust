@@ -241,8 +241,14 @@ impl Keyboard {
     }
 
     pub fn next_tick_for(&mut self, count: usize) -> Vec<TankInput> {
-        (0..count.min(PLAYER_KEYS.len()))
-            .map(|player| self.player_tick(player))
+        (0..count)
+            .map(|player| {
+                if player < PLAYER_KEYS.len() {
+                    self.player_tick(player)
+                } else {
+                    TankInput::default()
+                }
+            })
             .collect()
     }
 

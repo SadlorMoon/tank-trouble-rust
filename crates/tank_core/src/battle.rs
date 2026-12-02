@@ -78,7 +78,7 @@ impl fmt::Display for BattleError {
                 "每 tick 必须提交 {expected} 份输入，实际收到 {actual} 份"
             ),
             Self::InvalidTankCount { count } => {
-                write!(formatter, "对战需要 1 到 3 辆坦克，实际收到 {count} 辆")
+                write!(formatter, "对战需要 1 到 6 辆坦克，实际收到 {count} 辆")
             }
             Self::SpawnAreaTooSmall => write!(formatter, "连通出生区域至少需要每辆坦克对应两格"),
             Self::Maze(error) => fmt::Display::fmt(error, formatter),
@@ -215,7 +215,7 @@ impl Battle {
     }
 
     fn validate_tank_count(count: usize) -> Result<(), BattleError> {
-        if (1..=3).contains(&count) {
+        if (1..=6).contains(&count) {
             Ok(())
         } else {
             Err(BattleError::InvalidTankCount { count })
@@ -422,10 +422,25 @@ impl Battle {
     }
 
     fn advance_phase(&mut self, tank_destroyed: bool) -> Result<(), BattleError> {
+        let is_3v3 = self.tanks.len() == 6;
+        let red_alive = self
+            .tanks
+            .iter()
+            .filter(|tank| tank.id() < 3 && tank.is_alive())
+            .count();
+        let blue_alive = self
+            .tanks
+            .iter()
+            .filter(|tank| tank.id() >= 3 && tank.is_alive())
+            .count();
+        let round_ended = if is_3v3 {
+            red_alive == 0 || blue_alive == 0
+        } else {
+            self.tanks.iter().filter(|tank| tank.is_alive()).count() <= 1
+        };
         self.phase = match self.phase {
             RoundPhase::Playing | RoundPhase::Aftermath { .. }
-                if (self.phase == RoundPhase::Playing || tank_destroyed)
-                    && self.tanks.iter().filter(|tank| tank.is_alive()).count() <= 1 =>
+                if (self.phase == RoundPhase::Playing || tank_destroyed) && round_ended =>
             {
                 // destroyTank resets endCount, then the main loop decrements it this frame.
                 RoundPhase::Aftermath {
@@ -434,9 +449,17 @@ impl Battle {
             }
             RoundPhase::Playing => RoundPhase::Playing,
             RoundPhase::Aftermath { ticks_left: 1 } => {
-                let mut survivors = self.tanks.iter().filter(|tank| tank.is_alive());
-                if let (Some(winner), None) = (survivors.next(), survivors.next()) {
-                    self.scores[winner.id()] += 1;
+                if is_3v3 {
+                    if red_alive > 0 && blue_alive == 0 {
+                        self.scores[0] += 1;
+                    } else if blue_alive > 0 && red_alive == 0 {
+                        self.scores[3] += 1;
+                    }
+                } else {
+                    let mut survivors = self.tanks.iter().filter(|tank| tank.is_alive());
+                    if let (Some(winner), None) = (survivors.next(), survivors.next()) {
+                        self.scores[winner.id()] += 1;
+                    }
                 }
                 RoundPhase::Frozen {
                     ticks_left: FROZEN_TICKS,
@@ -549,6 +572,10 @@ impl Battle {
             .advance_spawn_timer(&self.maze, &self.tanks, &mut self.rng);
         hits
     }
+}
+
+pub(crate) fn same_team(tank_count: usize, owner: TankId, victim: TankId) -> bool {
+    tank_count == 6 && owner != victim && (owner < 3) == (victim < 3)
 }
 
 pub(crate) fn retain_existing<T>(
@@ -1092,8 +1119,8 @@ mod tests {
             Err(BattleError::SpawnAreaTooSmall)
         );
         assert_eq!(
-            Battle::new_random_round(4, BattleSettings::default(), None, 10),
-            Err(BattleError::InvalidTankCount { count: 4 })
+            Battle::new_random_round(7, BattleSettings::default(), None, 10),
+            Err(BattleError::InvalidTankCount { count: 7 })
         );
         let options = Some(MazeOptions {
             width: 3,

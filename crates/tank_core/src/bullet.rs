@@ -163,8 +163,12 @@ pub(crate) fn hit_tanks_at(
     can_hit: impl Fn(&Tank) -> bool,
 ) -> bool {
     let before = hits.len();
+    let tank_count = tanks.len();
     for tank in tanks.iter_mut().filter(|tank| tank.is_alive()) {
-        if can_hit(tank) && tank.contains(position) {
+        if !crate::battle::same_team(tank_count, owner, tank.id())
+            && can_hit(tank)
+            && tank.contains(position)
+        {
             tank.alive = false;
             hits.push(Hit {
                 owner,

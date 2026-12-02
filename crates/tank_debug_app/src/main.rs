@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use minifb::{Key, MouseButton, MouseMode, Window, WindowOptions};
 use tank_ai::LaikaBot;
 use tank_core::config::{TICK_DURATION, TICK_HZ};
-use tank_core::{Battle, BattleSettings, EquipmentKind, GameRng, SplitMix64, WeaponKind};
+use tank_core::{Battle, BattleSettings, EquipmentKind, GameRng, MazeOptions, SplitMix64, WeaponKind};
 
 use crate::input::{KeyEvents, Keyboard};
 use crate::interpolate::Snapshots;
@@ -122,6 +122,15 @@ impl RenderPacing {
     }
 }
 
+fn large_maze_options(seed: u64) -> MazeOptions {
+    let mut rng = SplitMix64::new(seed ^ 0x9e37_79b9_7f4a_7c15);
+    MazeOptions {
+        width: 10 + rng.rand_int(3),
+        height: 9 + rng.rand_int(2),
+        ..MazeOptions::default()
+    }
+}
+
 struct RoundRules {
     randomized: bool,
     rng: SplitMix64,
@@ -142,16 +151,32 @@ impl RoundRules {
         if !self.randomized {
             return;
         }
-        let specials = WeaponKind::IMPLEMENTED_SPECIALS;
-        for id in 0..battle.tanks().len() {
-            let choice = self.rng.rand_int(specials.len() as u32 + 1) as usize;
-            if let Some(&weapon) = specials.get(choice) {
-                battle.debug_set_weapon(id, weapon);
-                if self.rng.rand_int(3) == 0 {
-                    battle.set_equipment(id, Some(EquipmentKind::Shield));
+        if battle.tanks().len() == 6 {
+            let pool = [
+                WeaponKind::Frag,
+                WeaponKind::Gatling,
+                WeaponKind::Homing,
+                WeaponKind::DeathRay,
+                WeaponKind::Mine,
+                WeaponKind::RcMissile,
+            ];
+            for id in 0..battle.tanks().len() {
+                let choice = self.rng.rand_int(pool.len() as u32) as usize;
+                battle.debug_set_weapon(id, pool[choice]);
+                battle.set_equipment(id, Some(EquipmentKind::Shield));
+            }
+        } else {
+            let specials = WeaponKind::IMPLEMENTED_SPECIALS;
+            for id in 0..battle.tanks().len() {
+                let choice = self.rng.rand_int(specials.len() as u32 + 1) as usize;
+                if let Some(&weapon) = specials.get(choice) {
+                    battle.debug_set_weapon(id, weapon);
+                    if self.rng.rand_int(3) == 0 {
+                        battle.set_equipment(id, Some(EquipmentKind::Shield));
+                    }
+                } else {
+                    battle.set_equipment(id, Some(EquipmentKind::ElToro));
                 }
-            } else {
-                battle.set_equipment(id, Some(EquipmentKind::ElToro));
             }
         }
         self.spawn_crate_if_due(battle);
@@ -191,16 +216,30 @@ fn window_title(mode: Mode, pacing: RenderPacing, randomized: bool, muted: bool)
 fn main() -> Result<(), Box<dyn Error>> {
     let time = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let mut match_seed = time.as_secs() ^ u64::from(time.subsec_nanos()).rotate_left(32);
-    let mut mode = GameMode::LocalTwo;
+    let is_3v3 = std::env::args().any(|a| a == "--3v3");
+    let mut mode = if is_3v3 {
+        GameMode::TeamThree
+    } else {
+        GameMode::LocalTwo
+    };
     let mut menu = MenuOverlayState::default();
+    let fixed_maze = is_3v3.then(|| large_maze_options(match_seed));
     let mut battle = menu
         .preferences()
-        .new_random_battle(mode, None, match_seed)?;
+        .new_random_battle(mode, fixed_maze, match_seed)?;
     let mut bots = bots_for_game_mode(mode, menu.preferences().battle_settings());
     let mut pacing = RenderPacing::default();
     let mut rules = RoundRules::new(match_seed.rotate_left(1));
+    if is_3v3 {
+        rules.randomized = true;
+        rules.start_round(&mut battle);
+    }
     let mut audio = audio::AudioEngine::new(std::path::Path::new("."));
-    let (width, height) = initial_window_size();
+    let (width, height) = if is_3v3 {
+        large_window_size()
+    } else {
+        initial_window_size()
+    };
     let mut window = Window::new(
         &window_title_text(mode.label(), pacing, rules.randomized, audio.is_muted()),
         width,
@@ -596,6 +635,35 @@ fn held_keys() -> Option<Vec<Key>> {
 #[cfg(not(target_os = "windows"))]
 fn held_keys() -> Option<Vec<Key>> {
     None
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn large_window_size() -> (usize, usize) {
+    use std::ffi::c_void;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetProcessDpiAwarenessContext(context: *mut c_void) -> i32;
+        fn GetSystemMetrics(index: i32) -> i32;
+    }
+
+    let (screen_width, screen_height) = unsafe {
+        SetProcessDpiAwarenessContext(-4_isize as *mut c_void);
+        (GetSystemMetrics(0), GetSystemMetrics(1))
+    };
+    let scale = (f64::from(screen_width) * 0.96 / WIDTH as f64)
+        .min(f64::from(screen_height) * 0.92 / HEIGHT as f64)
+        .max(1.0);
+    (
+        (WIDTH as f64 * scale).round() as usize,
+        (HEIGHT as f64 * scale).round() as usize,
+    )
+}
+
+#[cfg(not(target_os = "windows"))]
+fn large_window_size() -> (usize, usize) {
+    (WIDTH * 2, HEIGHT * 2)
 }
 
 #[cfg(target_os = "windows")]
