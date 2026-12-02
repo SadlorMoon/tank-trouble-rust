@@ -20,6 +20,8 @@ pub struct Scenario {
     #[serde(default)]
     specials: Vec<Weapon>,
     #[serde(default)]
+    weapons: Vec<Option<Weapon>>,
+    #[serde(default)]
     equipment: Vec<Option<Equipment>>,
     #[serde(default)]
     prelude: Vec<Vec<Input>>,
@@ -288,6 +290,7 @@ pub fn run(scenario: Scenario) -> Result<Value, Box<dyn std::error::Error>> {
         passages,
         spawns,
         specials,
+        weapons,
         equipment,
         prelude,
         inputs,
@@ -325,6 +328,13 @@ pub fn run(scenario: Scenario) -> Result<Value, Box<dyn std::error::Error>> {
     );
     for commands in prelude {
         drive(&mut battle, &commands)?;
+    }
+    for (id, weapon) in weapons.into_iter().enumerate() {
+        if let Some(weapon) = weapon {
+            if !battle.debug_set_weapon(id, weapon.into()) {
+                return Err(format!("weapon setup rejected for tank {id}").into());
+            }
+        }
     }
     for (id, kind) in equipment.into_iter().enumerate() {
         let kind = kind.map(|kind| match kind {
