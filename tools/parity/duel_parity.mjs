@@ -34,8 +34,6 @@ if (!Number.isSafeInteger(ticks) || ticks < 1 || seeds.some(seed => !Number.isSa
 const referenceUrl = new URL('./as1_reference.mjs', import.meta.url);
 const reference = readFileSync(referenceUrl, 'utf8')
   .replaceAll('import.meta.url', JSON.stringify(referenceUrl.href))
-  .replace("join(here, '../../../tank/core_4399')", JSON.stringify(
-    [resolve(root, 'core_4399'), resolve(root, '../../core_4399')].find(path => existsSync(join(path, '05_ai_laika.as')))))
   .replace('this.attemptToMove = attemptToMove;',
     'this.attemptToMove = attemptToMove; this.expandedHitCheck = expandedHitCheck;')
   .replaceAll('clip.onEnterFrame?.();', 'this.activeClip = clip; clip.onEnterFrame?.(); this.activeClip = null;');
