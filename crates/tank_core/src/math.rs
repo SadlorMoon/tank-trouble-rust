@@ -1,5 +1,13 @@
 //! 迷宫局部屏幕坐标中的基础运算。
 
+// 武器脚本使用截断后的圆周率，坦克移动则使用完整精度。
+pub(crate) const AS1_WEAPON_PI: f64 = 3_141_593.0 / 1_000_000.0;
+
+pub(crate) fn as1_weapon_direction(rotation: f64) -> Point {
+    let angle = (rotation - 90.0) * AS1_WEAPON_PI / 180.0;
+    Point::new(angle.cos(), angle.sin())
+}
+
 /// X 向右，Y 向下。各点共享迷宫左上角的局部原点。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Point {

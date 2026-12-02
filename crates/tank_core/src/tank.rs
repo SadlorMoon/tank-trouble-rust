@@ -257,6 +257,7 @@ pub struct Tank {
     id: TankId,
     scale: f64,
     pose: TankPose,
+    movement_origin: TankPose,
     weapon: WeaponKind,
     pub(crate) equipment: Equipment,
     pub(crate) mines_left: u32,
@@ -272,6 +273,7 @@ impl Tank {
             id,
             scale,
             pose,
+            movement_origin: pose,
             weapon: WeaponKind::Bullet,
             equipment: Equipment::None,
             mines_left: 0,
@@ -482,6 +484,10 @@ impl Tank {
         TankTransform::new(self.pose, self.tank_scale()).forward()
     }
 
+    pub(crate) fn weapon_rotation(&self) -> f64 {
+        (self.pose.angle_deg + 180.0).rem_euclid(360.0) - 180.0
+    }
+
     pub(crate) fn is_blocked(&self, maze: &Maze) -> bool {
         let scale = self.tank_scale();
         let transform = TankTransform::new(self.pose, scale);
@@ -522,6 +528,37 @@ impl Tank {
         forward_speed: f64,
         effects: &mut SkidEffects<'_>,
     ) -> bool {
+        self.movement_origin = self.pose;
+        self.advance_motion(maze, input, smooth, forward_speed, effects)
+    }
+
+    pub(crate) fn advance_charge(
+        &mut self,
+        maze: &Maze,
+        smooth: bool,
+        forward_speed: f64,
+        effects: &mut SkidEffects<'_>,
+    ) -> bool {
+        self.advance_motion(
+            maze,
+            TankInput {
+                forward: true,
+                ..TankInput::default()
+            },
+            smooth,
+            forward_speed,
+            effects,
+        )
+    }
+
+    fn advance_motion(
+        &mut self,
+        maze: &Maze,
+        input: TankInput,
+        smooth: bool,
+        forward_speed: f64,
+        effects: &mut SkidEffects<'_>,
+    ) -> bool {
         let walls = maze.drawn_walls();
         let unit = self.scale / 50.0;
         let forward = forward_speed * unit / STEPS as f64;
@@ -530,7 +567,6 @@ impl Tank {
             - f64::from(u8::from(input.backward)) * reverse;
         let turn_step = f64::from(i8::from(input.right) - i8::from(input.left)) * TURN_STEP;
         self.pose.angle_deg = flash_rotation(self.pose.angle_deg);
-        let old_pose = self.pose;
         for _ in 0..STEPS {
             self.turn(turn_step);
             self.pose = self
@@ -540,7 +576,9 @@ impl Tank {
 
         let mut bumped = false;
         if self.samples_hit_wall(&walls) {
-            self.pose = old_pose;
+            // 冲锋直接调用移动函数，碰墙时沿用脚本记录的 oldX/oldY/oldRot。
+            self.pose = self.movement_origin;
+            self.pose.angle_deg = flash_rotation(self.pose.angle_deg);
             let (front, count) = self.front_samples();
             let leading: &[Point] = if move_step > 0.0 {
                 &front[..count]
@@ -549,8 +587,8 @@ impl Tank {
             } else {
                 &[]
             };
-            let mut old_position = old_pose.position;
-            let mut old_rotation = old_pose.angle_deg;
+            let mut old_position = self.pose.position;
+            let mut old_rotation = self.pose.angle_deg;
             for _ in 0..STEPS {
                 old_rotation = self.pose.angle_deg;
                 self.turn(turn_step);
@@ -568,6 +606,7 @@ impl Tank {
                     bumped = true;
                 }
             }
+            self.movement_origin = TankPose::new(old_position, old_rotation);
 
             if smooth && bumped {
                 for _ in 0..SMOOTH_ROUNDS {

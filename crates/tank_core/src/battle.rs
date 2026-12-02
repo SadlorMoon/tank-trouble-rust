@@ -14,10 +14,12 @@ use crate::tank::{SkidEffects, SkidParticle, Tank, TankId, TankInput, TankPose};
 use crate::weapon::WeaponKind;
 use crate::Point;
 
+/// 单坦克回合自开局到冻结的可操作帧数。
 pub const AFTERMATH_TICKS: u16 = 125;
 pub const FROZEN_TICKS: u16 = 50;
 pub const RESET_TICKS: u16 = 5;
 pub const END_COUNTDOWN_TICKS: u16 = AFTERMATH_TICKS + FROZEN_TICKS;
+const KILL_END_COUNTDOWN_TICKS: u16 = 125;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RoundPhase {
@@ -52,12 +54,6 @@ impl RoundPhase {
         match self {
             Self::Reset { ticks_left } => ticks_left,
             _ => 0,
-        }
-    }
-
-    fn awaiting_result() -> Self {
-        Self::Aftermath {
-            ticks_left: AFTERMATH_TICKS,
         }
     }
 }
@@ -186,7 +182,9 @@ impl Battle {
 
     fn initial_phase(tank_count: usize) -> RoundPhase {
         if tank_count == 1 {
-            RoundPhase::awaiting_result()
+            RoundPhase::Aftermath {
+                ticks_left: AFTERMATH_TICKS,
+            }
         } else {
             RoundPhase::Playing
         }
@@ -277,10 +275,8 @@ impl Battle {
         let mut rng = self.rng.clone();
         let (maze, spawns) = Self::generate_round(self.tanks.len(), self.fixed_maze, &mut rng)?;
         let tanks = Self::spawn_tanks(&maze, &spawns)?;
-        let mut crates = CrateSystem::new(&maze, &tanks, &mut rng);
-        crates.set_enabled(self.crates.enabled());
         self.special = SpecialWeapons::new(tanks.len());
-        self.crates = crates;
+        self.crates.reset_round(&maze, &tanks);
         self.maze = maze;
         self.tanks = tanks;
         self.bullets.clear();
@@ -343,10 +339,8 @@ impl Battle {
 
     /// Attempts one crate spawn without waiting for the regular spawn timer.
     pub fn debug_spawn_crate(&mut self) -> bool {
-        let before = self.crates.views().count();
         self.crates
-            .try_spawn(&self.maze, &self.tanks, &mut self.rng);
-        self.crates.views().count() > before
+            .try_spawn(&self.maze, &self.tanks, &mut self.rng)
     }
 
     /// Equips a living tank for the current round. El Toro uses the primary fire input,
@@ -376,7 +370,7 @@ impl Battle {
         RenderSnapshot::capture_battle(self)
     }
 
-    /// 输入按坦克 ID 排列。移动、拾取、发射，随后推进飞行物。
+    /// 输入按坦克 ID 排列。先移动和发射，再处理拾取、飞行物和新箱子。
     pub fn step(&mut self, inputs: &[TankInput]) -> Result<TickReport, BattleError> {
         if inputs.len() != self.tanks.len() {
             return Err(BattleError::InputCount {
@@ -390,7 +384,7 @@ impl Battle {
         } else {
             self.step_simulation(inputs)
         };
-        self.advance_phase()?;
+        self.advance_phase(!hits.is_empty())?;
         self.tick += 1;
         Ok(TickReport {
             tick: self.tick,
@@ -398,12 +392,16 @@ impl Battle {
         })
     }
 
-    fn advance_phase(&mut self) -> Result<(), BattleError> {
+    fn advance_phase(&mut self, tank_destroyed: bool) -> Result<(), BattleError> {
         self.phase = match self.phase {
-            RoundPhase::Playing
-                if self.tanks.iter().filter(|tank| tank.is_alive()).count() <= 1 =>
+            RoundPhase::Playing | RoundPhase::Aftermath { .. }
+                if (self.phase == RoundPhase::Playing || tank_destroyed)
+                    && self.tanks.iter().filter(|tank| tank.is_alive()).count() <= 1 =>
             {
-                RoundPhase::awaiting_result()
+                // destroyTank resets endCount, then the main loop decrements it this frame.
+                RoundPhase::Aftermath {
+                    ticks_left: KILL_END_COUNTDOWN_TICKS - FROZEN_TICKS - 1,
+                }
             }
             RoundPhase::Playing => RoundPhase::Playing,
             RoundPhase::Aftermath { ticks_left: 1 } => {
@@ -418,9 +416,16 @@ impl Battle {
             RoundPhase::Aftermath { ticks_left } => RoundPhase::Aftermath {
                 ticks_left: ticks_left - 1,
             },
-            RoundPhase::Frozen { ticks_left: 1 } => RoundPhase::Reset {
-                ticks_left: RESET_TICKS,
-            },
+            RoundPhase::Frozen { ticks_left: 1 } => {
+                self.bullets.clear();
+                self.skid_particles.clear();
+                self.special = SpecialWeapons::new(self.tanks.len());
+                self.crates.clear();
+                // The cleanup frame also consumes the first reset tick.
+                RoundPhase::Reset {
+                    ticks_left: RESET_TICKS - 1,
+                }
+            }
             RoundPhase::Frozen { ticks_left } => RoundPhase::Frozen {
                 ticks_left: ticks_left - 1,
             },
@@ -455,8 +460,6 @@ impl Battle {
             }
         }
         self.special.sample_aimers(&self.maze, &self.tanks);
-        self.crates
-            .advance(&self.maze, &mut self.tanks, &mut self.rng);
         for (tank, &input) in self.tanks.iter_mut().zip(inputs) {
             let pulled = input.fire && !tank.trigger_pressed;
             tank.trigger_pressed = input.fire;
@@ -477,6 +480,7 @@ impl Battle {
             self.special
                 .handle_trigger(tank, &self.maze, pulled, input.fire, &mut self.rng);
         }
+        self.crates.advance(&self.maze, &mut self.tanks);
 
         let mut hits = Vec::new();
         let tanks = &mut self.tanks;
@@ -491,6 +495,10 @@ impl Battle {
                 particles: &mut self.skid_particles,
             },
         );
+        for tank in &mut *tanks {
+            let alive = tank.is_alive();
+            tank.equipment.advance_shield(alive);
+        }
         retain_existing(&mut self.bullets, existing_bullets, |bullet| {
             match bullet.advance(&self.maze, tanks) {
                 BulletStep::Active => true,
@@ -519,6 +527,8 @@ impl Battle {
             let alive = tank.is_alive();
             tank.equipment.finish_tick(alive);
         }
+        self.crates
+            .advance_spawn_timer(&self.maze, &self.tanks, &mut self.rng);
         hits
     }
 }
@@ -726,7 +736,7 @@ mod tests {
     }
 
     #[test]
-    fn score_is_awarded_once_after_125_live_ticks_and_reset_follows_50_plus_5_ticks() {
+    fn solo_round_scores_once_and_cleans_up_before_reset() {
         let maze = corridor(64);
         let spawn = TankPose::new(maze.cell_center(Cell::new(26, 0)).unwrap(), 90.0);
         let mut battle = Battle::new(maze, BattleSettings::default(), &[spawn]).unwrap();
@@ -759,20 +769,24 @@ mod tests {
             assert_eq!(frame.round_number(), 1);
             assert_eq!(frame.end_countdown(), 50 - tick);
             assert!(frame.frozen());
-            assert_eq!(frame.tanks(), frozen.tanks());
-            assert_eq!(frame.bullets(), frozen.bullets());
-            assert_eq!(battle.bullets()[0].ticks_left(), shot_lifetime);
+            if tick < 50 {
+                assert_eq!(frame.tanks(), frozen.tanks());
+                assert_eq!(frame.bullets(), frozen.bullets());
+                assert_eq!(battle.bullets()[0].ticks_left(), shot_lifetime);
+            }
         }
-        for left in (1..=5).rev() {
+        for left in (1..RESET_TICKS).rev() {
             let frame = battle.snapshot();
             assert_eq!(frame.reset_countdown(), left);
             assert_eq!(frame.round_number(), 1);
-            assert_eq!(frame.tanks(), frozen.tanks());
+            assert!(frame.tanks().is_empty());
+            assert!(frame.bullets().is_empty());
+            assert_eq!(battle.scores(), &[1]);
             battle.step(&drive_and_fire).unwrap();
         }
 
         let next = battle.snapshot();
-        assert_eq!(next.tick(), 180);
+        assert_eq!(next.tick(), 179);
         assert_eq!(next.round_number(), 2);
         assert_eq!(next.end_countdown(), 175);
         assert!(!next.frozen());
@@ -809,7 +823,8 @@ mod tests {
                 victim: 1
             })
         );
-        assert_eq!(battle.phase().end_countdown(), 175);
+        assert_eq!(battle.phase(), RoundPhase::Aftermath { ticks_left: 74 });
+        assert_eq!(battle.phase().end_countdown(), 124);
         assert!(!battle.tanks()[1].is_alive());
         assert!(battle.tanks()[0].is_alive());
         let report = battle.step(&[idle, idle]).unwrap();
@@ -820,9 +835,10 @@ mod tests {
                 victim: 0
             }]
         );
-        assert_eq!(battle.phase().end_countdown(), 174);
+        assert_eq!(battle.phase().end_countdown(), 124);
         assert!(battle.tanks().iter().all(|tank| !tank.is_alive()));
-        for _ in 0..124 {
+        for left in (1..=74).rev() {
+            assert_eq!(battle.phase(), RoundPhase::Aftermath { ticks_left: left });
             battle.step(&[idle, idle]).unwrap();
         }
         assert_eq!(battle.phase(), RoundPhase::Frozen { ticks_left: 50 });

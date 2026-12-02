@@ -10,8 +10,11 @@ use crate::math::{Aabb, Point, SegmentEntry};
 use crate::rng::GameRng;
 
 const CARDINAL_STEPS: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
-const DEAD_END_DFS_STEPS: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+const REACHABLE_DFS_STEPS: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
 const DIAGONAL_STEPS: [(i32, i32); 4] = [(1, -1), (1, 1), (-1, 1), (-1, -1)];
+const AS1_CARDINAL_STEPS: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+const AS1_DIAGONAL_STEPS: [(i32, i32); 4] = [(-1, 1), (1, 1), (-1, -1), (1, -1)];
+const AS1_DIAGONAL_DISTANCE: f64 = 1_414_214.0 / 1_000_000.0;
 
 /// 从左上角数起的零基网格坐标。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +158,19 @@ impl Grid {
     fn open_neighbors(&self, cell: Cell) -> impl Iterator<Item = Cell> + '_ {
         self.cardinal_neighbors(cell)
             .filter(move |&next| self.is_open(cell, next))
+    }
+
+    fn push_unseen_neighbors(&self, cell: Cell, seen: &mut [bool], search: &mut Vec<Cell>) {
+        for (dx, dy) in REACHABLE_DFS_STEPS {
+            let Some(next) = self.neighbor(cell, dx, dy) else {
+                continue;
+            };
+            let index = self.size.offset(next);
+            if self.is_open(cell, next) && !seen[index] {
+                seen[index] = true;
+                search.push(next);
+            }
+        }
     }
 
     fn choose_neighbor(
@@ -488,6 +504,23 @@ impl Maze {
         reachable
     }
 
+    pub(crate) fn reachable_dfs(&self, start: Cell) -> Vec<Cell> {
+        let size = self.grid.size;
+        let Some(index) = size.index(start) else {
+            return Vec::new();
+        };
+        let mut seen = vec![false; size.len];
+        seen[index] = true;
+        let mut search = vec![start];
+        let mut reachable = Vec::new();
+        while let Some(cell) = search.pop() {
+            reachable.push(cell);
+            self.grid
+                .push_unseen_neighbors(cell, &mut seen, &mut search);
+        }
+        reachable
+    }
+
     /// 按行返回至多有一个正交通道的格子，包含孤立格。
     pub fn dead_ends(&self) -> Vec<Cell> {
         let size = self.grid.size;
@@ -520,16 +553,8 @@ impl Maze {
                 search.push(start);
                 while let Some(cell) = search.pop() {
                     pending.push(cell);
-                    for (dx, dy) in DEAD_END_DFS_STEPS {
-                        let Some(next) = self.grid.neighbor(cell, dx, dy) else {
-                            continue;
-                        };
-                        let index = size.offset(next);
-                        if self.grid.is_open(cell, next) && !seen[index] {
-                            seen[index] = true;
-                            search.push(next);
-                        }
-                    }
+                    self.grid
+                        .push_unseen_neighbors(cell, &mut seen, &mut search);
                 }
 
                 while let Some(cell) = pending.pop() {
@@ -600,21 +625,62 @@ impl Maze {
             .then_some(Cell::new(x as u32, y as u32))
     }
 
-    pub(crate) fn next_toward(&self, from: Cell, target: Cell) -> Option<Cell> {
-        let distances = self.distances_from(target)?;
-        let current = distances.distance_to(from)?;
-        CARDINAL_STEPS
-            .into_iter()
-            .chain(DIAGONAL_STEPS)
-            .filter_map(|(dx, dy)| self.grid.neighbor(from, dx, dy))
-            .find(|&next| {
-                let Some(rest) = distances.distance_to(next) else {
-                    return false;
+    pub(crate) fn homing_distances(&self, start: Cell) -> Option<DistanceField> {
+        let size = self.grid.size;
+        let start_index = size.index(start)?;
+        let mut distances = vec![f64::INFINITY; size.len];
+        distances[start_index] = 0.0;
+        let mut pending = std::collections::VecDeque::from([start]);
+        while let Some(cell) = pending.pop_front() {
+            let distance = distances[size.offset(cell)];
+            for (dx, dy) in AS1_CARDINAL_STEPS.into_iter().chain(AS1_DIAGONAL_STEPS) {
+                let Some(next) = self.grid.neighbor(cell, dx, dy) else {
+                    continue;
                 };
-                self.grid.step_cost(from, next).map_or(false, |edge| {
-                    rest < current && (rest + edge - current).abs() < 1e-10
-                })
-            })
+                let index = size.offset(next);
+                if distances[index].is_infinite() && self.grid.step_cost(cell, next).is_some() {
+                    let step = if dx == 0 || dy == 0 {
+                        1.0
+                    } else {
+                        AS1_DIAGONAL_DISTANCE
+                    };
+                    distances[index] = distance + step;
+                    pending.push_back(next);
+                }
+            }
+        }
+        Some(DistanceField { size, distances })
+    }
+
+    pub(crate) fn homing_next(
+        &self,
+        from: Cell,
+        target: Cell,
+        distances: &DistanceField,
+    ) -> Option<Cell> {
+        // 原版从终点回溯起点，同距离时沿用先检查到的邻格。
+        let mut current = target;
+        loop {
+            let mut best = distances.distance_to(current)?;
+            let mut previous = None;
+            for (dx, dy) in AS1_DIAGONAL_STEPS.into_iter().chain(AS1_CARDINAL_STEPS) {
+                let Some(next) = self.grid.neighbor(current, dx, dy) else {
+                    continue;
+                };
+                let Some(distance) = distances.distance_to(next) else {
+                    continue;
+                };
+                if distance < best && self.grid.step_cost(current, next).is_some() {
+                    best = distance;
+                    previous = Some(next);
+                }
+            }
+            let previous = previous?;
+            if previous == from {
+                return Some(current);
+            }
+            current = previous;
+        }
     }
 
     /// 命中包含墙体边界。线宽为零的稠密网格上，中心线本身可命中。

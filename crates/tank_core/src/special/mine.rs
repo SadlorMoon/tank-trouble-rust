@@ -1,5 +1,5 @@
 use crate::bullet::bounce_step;
-use crate::math::direction_from_angle_deg;
+use crate::math::{as1_weapon_direction, direction_from_angle_deg};
 use crate::{Maze, Point, Tank, TankId};
 
 pub const MINESPEED: f64 = 5.5;
@@ -46,7 +46,7 @@ impl Mine {
                 detonation_left: None,
                 trigger_radius: MINE_PROBE_RADIUS * unit,
             },
-            step: Point::new(0.0, 0.0).offset(tank.forward(), speed),
+            step: Point::new(0.0, 0.0).offset(as1_weapon_direction(tank.weapon_rotation()), speed),
             alpha: 100,
         }
     }
@@ -138,5 +138,33 @@ mod tests {
         let tank = Tank::new(0, TankPose::new(mine.view().position, 90.0), scale);
         assert!(mine.advance(&maze, &[tank]));
         assert!(mine.view().armed);
+    }
+
+    #[test]
+    fn mine_reveals_for_either_tank_and_a_committed_countdown_ignores_reentry() {
+        let maze = Maze::from_passages(8, 8, &[]).unwrap();
+        let scale = maze.scale();
+        let center = maze.cell_center(crate::Cell::new(3, 3)).unwrap();
+        let tanks = [0, 1].map(|id| Tank::new(id, TankPose::new(center, 90.0), scale));
+        for tank in &tanks {
+            let mut mine = Mine::new(&tanks[0], &maze);
+            mine.view.settled = true;
+            for tick in 1..=MINEDEADLY + 9 {
+                assert!(mine.advance(&maze, &[]));
+                let expected = 1.0 - f64::from(tick.saturating_sub(MINEDEADLY - 1)) / 10.0;
+                assert!((mine.view().opacity - expected).abs() < 1e-9);
+                assert!(!mine.view().armed);
+            }
+            assert!(mine.advance(&maze, std::slice::from_ref(tank)));
+            assert!(mine.view().armed);
+            assert_eq!(mine.view().opacity, 0.1);
+            assert!(mine.advance(&maze, &[]));
+            assert_eq!(mine.view().detonation_left, Some(5));
+            for remaining in (1..5).rev() {
+                assert!(mine.advance(&maze, &tanks));
+                assert_eq!(mine.view().detonation_left, Some(remaining));
+            }
+            assert!(!mine.advance(&maze, &tanks));
+        }
     }
 }

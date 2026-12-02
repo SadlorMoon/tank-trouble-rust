@@ -1,5 +1,5 @@
 use crate::bullet::muzzle;
-use crate::math::{direction_from_angle_deg, squared_distance_to_line};
+use crate::math::{direction_from_angle_deg, squared_distance_to_line, Aabb};
 use crate::{Hit, Maze, Point, Tank, TankId};
 
 use super::register_hit;
@@ -135,11 +135,20 @@ fn trace(maze: &Maze, tanks: &[Tank], owner: TankId, origin: Point, heading: Poi
     let mut arc = Arc::acquire(tanks, owner, origin, step, scale);
     let mut points = vec![position];
     let (width, height) = maze.dimensions();
-    let margin = 3.0 * scale / 50.0;
+    // drawMaze fills each background tile out to the wall edge plus one pixel.
+    let background = Aabb::new(
+        Point::new(0.0, 0.0),
+        Point::new(
+            (f64::from(width) * scale).floor(),
+            (f64::from(height) * scale).floor(),
+        ),
+    )
+    .padded(maze.wall_thickness() / 2.0 + 1.0);
+    let tip_bounds = background.padded(-3.0 * scale / 50.0);
     // Bound the trace even if a custom maze and target layout keep the ray inside in a loop.
     let budget = 64 * (u64::from(width) + u64::from(height));
     for _ in 0..budget {
-        if maze.cell_at(position).is_none() {
+        if !background.contains(position) {
             break;
         }
         let direction =
@@ -155,14 +164,10 @@ fn trace(maze: &Maze, tanks: &[Tank], owner: TankId, origin: Point, heading: Poi
             arc = Arc::acquire(tanks, owner, position, delta, scale);
         }
     }
-    while points.len() > 1
-        && points.last().map_or(false, |p| {
-            p.x < margin
-                || p.y < margin
-                || p.x >= f64::from(width) * scale - margin
-                || p.y >= f64::from(height) * scale - margin
-        })
-    {
+    while let Some(&point) = points.last() {
+        if points.len() == 1 || tip_bounds.contains(point) {
+            break;
+        }
         points.pop();
     }
     points
@@ -172,6 +177,16 @@ fn trace(maze: &Maze, tanks: &[Tank], owner: TankId, origin: Point, heading: Poi
 mod tests {
     use super::*;
     use crate::TankPose;
+
+    #[test]
+    fn ray_samples_to_the_padded_background_boundary() {
+        let maze = Maze::from_passages(16, 1, &[]).unwrap();
+        let scale = maze.scale();
+        let origin = Point::new((6.7 + 4.5 / 16.0) * scale, scale / 2.0);
+        let points = trace(&maze, &[], 0, origin, Point::new(1.0, 0.0));
+        assert_eq!(points.len(), 145);
+        assert!((points.last().unwrap().x - (origin.x + 144.0 * scale / 16.0)).abs() < 1e-9);
+    }
 
     #[test]
     fn ray_uses_signed_circular_steps_with_exact_radius_floor_and_reacquires_ahead() {
