@@ -30,55 +30,139 @@ const SANDBOX_WEAPONS: [WeaponKind; 8] = [
     WeaponKind::Mine,
 ];
 
+enum SandboxAction {
+    Weapon(WeaponKind),
+    Equipment(EquipmentKind),
+    Crate,
+}
+
+impl SandboxAction {
+    fn from_key(key: Key) -> Option<Self> {
+        match key {
+            Key::Key9 => Some(Self::Equipment(EquipmentKind::ElToro)),
+            Key::Key0 => Some(Self::Equipment(EquipmentKind::Shield)),
+            Key::C => Some(Self::Crate),
+            _ => WEAPON_KEYS
+                .iter()
+                .position(|&weapon_key| weapon_key == key)
+                .map(|index| Self::Weapon(SANDBOX_WEAPONS[index])),
+        }
+    }
+}
+
 pub struct Keyboard {
     held: [bool; Key::Count as usize],
-    pressed: [bool; Key::Count as usize],
-    fire_presses: [u8; 2],
+    blocked: [bool; Key::Count as usize],
+    pressed: [usize; Key::Count as usize],
+    fire_presses: [usize; 2],
     last_fire: [bool; 2],
+    sandbox: Vec<SandboxAction>,
+    window_active: bool,
+    round_frozen: bool,
 }
 
 impl Default for Keyboard {
     fn default() -> Self {
         Self {
             held: [false; Key::Count as usize],
-            pressed: [false; Key::Count as usize],
+            blocked: [false; Key::Count as usize],
+            pressed: [0; Key::Count as usize],
             fire_presses: [0; 2],
             last_fire: [false; 2],
+            sandbox: Vec::new(),
+            window_active: true,
+            round_frozen: false,
         }
     }
 }
 
 impl Keyboard {
     fn set_key(&mut self, key: Key, down: bool) {
-        let Some(held) = self.held.get_mut(key as usize) else {
+        let index = key as usize;
+        let Some(blocked) = self.blocked.get_mut(index) else {
             return;
         };
+        let shortcut = matches!(
+            key,
+            Key::Escape | Key::F1 | Key::Tab | Key::F2 | Key::F3 | Key::F4 | Key::F5 | Key::R
+        );
+        if *blocked || !self.window_active || (self.round_frozen && !shortcut) {
+            *blocked = down;
+            return;
+        }
+        let held = &mut self.held[index];
         if *held == down {
             return;
         }
         *held = down;
-        if down {
-            match key {
-                Key::Space if !self.held[Key::Q as usize] => self.queue_fire(0),
-                Key::Q if !self.held[Key::Space as usize] => self.queue_fire(0),
-                Key::M => self.queue_fire(1),
-                _ => self.pressed[key as usize] = true,
+        if !down {
+            return;
+        }
+        match key {
+            Key::Space if !self.held[Key::Q as usize] => self.queue_fire(0),
+            Key::Q if !self.held[Key::Space as usize] => self.queue_fire(0),
+            Key::Space | Key::Q => {}
+            Key::M => self.queue_fire(1),
+            _ => {
+                if let Some(action) = SandboxAction::from_key(key) {
+                    self.sandbox.push(action);
+                } else {
+                    let presses = &mut self.pressed[key as usize];
+                    *presses = presses.saturating_add(1);
+                }
             }
         }
     }
 
     fn queue_fire(&mut self, player: usize) {
-        self.fire_presses[player] = (self.fire_presses[player] + 1).min(4);
+        self.fire_presses[player] = self.fire_presses[player].saturating_add(1);
     }
 
     pub fn take_press(&mut self, key: Key) -> bool {
-        std::mem::take(&mut self.pressed[key as usize])
+        std::mem::take(&mut self.pressed[key as usize]) != 0
     }
 
-    pub fn clear_presses(&mut self) {
-        self.pressed.fill(false);
+    pub fn take_toggle(&mut self, key: Key) -> bool {
+        std::mem::take(&mut self.pressed[key as usize]) % 2 == 1
+    }
+
+    pub fn reset(&mut self) {
+        // Ignore auto-repeat from a key already down until its release arrives.
+        for (blocked, held) in self.blocked.iter_mut().zip(&mut self.held) {
+            *blocked |= std::mem::take(held);
+        }
+        self.pressed.fill(0);
         self.fire_presses.fill(0);
         self.last_fire.fill(false);
+        self.sandbox.clear();
+    }
+
+    pub fn set_window_active(
+        &mut self,
+        active: bool,
+        interrupted: bool,
+        keys_down: impl FnOnce() -> Option<Vec<Key>>,
+    ) {
+        if interrupted || self.window_active != active {
+            self.reset();
+            self.window_active = active;
+            // On Windows a key released in another window may never send us a key-up.
+            if active {
+                if let Some(keys) = keys_down() {
+                    self.blocked.fill(false);
+                    for key in keys {
+                        self.blocked[key as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn set_round_frozen(&mut self, frozen: bool) {
+        if self.round_frozen != frozen {
+            self.reset();
+            self.round_frozen = frozen;
+        }
     }
 
     pub fn apply_sandbox(&mut self, battle: &mut Battle) -> bool {
@@ -92,49 +176,42 @@ impl Keyboard {
 
     fn apply_sandbox_to(&mut self, battle: &mut Battle, players: usize) -> (bool, bool) {
         let mut loadout = false;
-        for (key, weapon) in WEAPON_KEYS.into_iter().zip(SANDBOX_WEAPONS) {
-            if self.take_press(key) {
-                for id in 0..players {
-                    loadout |= battle.debug_set_weapon(id, weapon);
+        let mut crate_spawned = false;
+        for action in self.sandbox.drain(..) {
+            match action {
+                SandboxAction::Weapon(weapon) => {
+                    for id in 0..players {
+                        loadout |= battle.debug_set_weapon(id, weapon);
+                    }
                 }
+                SandboxAction::Equipment(equipment) => {
+                    loadout |= toggle_equipment(battle, players, equipment);
+                }
+                SandboxAction::Crate => crate_spawned |= battle.debug_spawn_crate(),
             }
         }
-        for (key, equipment) in [
-            (Key::Key9, EquipmentKind::ElToro),
-            (Key::Key0, EquipmentKind::Shield),
-        ] {
-            if !self.take_press(key) {
-                continue;
-            }
-            let equip = battle.tanks()[..players]
-                .iter()
-                .any(|tank| tank.is_alive() && tank.equipment() != Some(equipment));
-            let selected = equip.then_some(equipment);
-            for id in 0..players {
-                if selected == Some(EquipmentKind::ElToro)
-                    && battle.tanks()[id].weapon() != WeaponKind::Bullet
-                {
-                    loadout |= battle.debug_set_weapon(id, WeaponKind::Bullet);
-                }
-                loadout |= battle.set_equipment(id, selected);
-            }
-        }
+        (loadout, crate_spawned)
+    }
+
+    fn movement_axis(&mut self, first: Key, opposite: Key) -> (bool, bool) {
+        let first_held = self.held[first as usize];
+        let opposite_held = self.held[opposite as usize];
+        let first_tap = self.take_press(first);
+        let opposite_tap = self.take_press(opposite);
         (
-            loadout,
-            self.take_press(Key::C) && battle.debug_spawn_crate(),
+            first_held || (first_tap && !opposite_held),
+            opposite_held || (opposite_tap && !first_held),
         )
     }
 
     pub fn next_tick(&mut self) -> [TankInput; 2] {
+        if !self.window_active || self.round_frozen {
+            return [TankInput::default(); 2];
+        }
         std::array::from_fn(|player| {
             let [forward, backward, left, right, fire] = PLAYER_KEYS[player];
-            let mut movement = |key: Key| self.take_press(key) | self.held[key as usize];
-            let (forward, backward, left, right) = (
-                movement(forward),
-                movement(backward),
-                movement(left),
-                movement(right),
-            );
+            let (forward, backward) = self.movement_axis(forward, backward);
+            let (left, right) = self.movement_axis(left, right);
             let pending = &mut self.fire_presses[player];
             let held = self.held[fire as usize] || (player == 0 && self.held[Key::Q as usize]);
             let fire = if *pending == 0 {
@@ -156,6 +233,23 @@ impl Keyboard {
             }
         })
     }
+}
+
+fn toggle_equipment(battle: &mut Battle, players: usize, equipment: EquipmentKind) -> bool {
+    let equip = battle.tanks()[..players]
+        .iter()
+        .any(|tank| tank.is_alive() && tank.equipment() != Some(equipment));
+    let selected = equip.then_some(equipment);
+    let mut changed = false;
+    for id in 0..players {
+        if selected == Some(EquipmentKind::ElToro)
+            && battle.tanks()[id].weapon() != WeaponKind::Bullet
+        {
+            changed |= battle.debug_set_weapon(id, WeaponKind::Bullet);
+        }
+        changed |= battle.set_equipment(id, selected);
+    }
+    changed
 }
 
 pub struct KeyEvents(pub Rc<RefCell<Keyboard>>);
@@ -216,6 +310,180 @@ mod tests {
             let input = keyboard.next_tick()[0];
             input.fire && input.backward
         }));
+    }
+
+    #[test]
+    fn queued_taps_survive_render_polls_and_are_consumed_once_for_both_players() {
+        let keyboard = Rc::new(RefCell::new(Keyboard::default()));
+        let mut events = KeyEvents(Rc::clone(&keyboard));
+        for key in [Key::W, Key::D, Key::Up, Key::Left] {
+            events.set_key_state(key, true);
+        }
+        for fire in [Key::Q, Key::Space].into_iter().cycle().take(9) {
+            tap(&mut events, fire);
+            tap(&mut events, Key::M);
+        }
+        let mut keys = keyboard.borrow_mut();
+        for frame in 0..20 {
+            keys.set_window_active(true, false, || panic!("focus did not change"));
+            keys.set_round_frozen(false);
+            let [p1, p2] = keys.next_tick();
+            assert!(p1.forward && p1.right && p2.forward && p2.left);
+            assert_eq!([p1.fire, p2.fire], [frame < 18 && frame % 2 == 0; 2]);
+        }
+        drop(keys);
+        for key in [Key::W, Key::D, Key::Up, Key::Left] {
+            events.set_key_state(key, false);
+        }
+        assert_eq!(keyboard.borrow_mut().next_tick(), [TankInput::default(); 2]);
+    }
+
+    #[test]
+    fn losing_focus_discards_queues_and_recovers_keys_released_in_another_window() {
+        let keyboard = Rc::new(RefCell::new(Keyboard::default()));
+        let mut events = KeyEvents(Rc::clone(&keyboard));
+        let mut battle = Battle::new_random_round(2, Default::default(), None, 42).unwrap();
+        for key in [Key::W, Key::Q, Key::F2, Key::C] {
+            events.set_key_state(key, true);
+        }
+        tap(&mut events, Key::M);
+        assert!(keyboard.borrow_mut().next_tick()[0].fire);
+        tap(&mut events, Key::M);
+        keyboard
+            .borrow_mut()
+            .set_window_active(false, true, || None);
+        for key in [Key::Q, Key::C, Key::R] {
+            events.set_key_state(key, true);
+        }
+        tap(&mut events, Key::Up);
+        keyboard
+            .borrow_mut()
+            .set_window_active(true, false, || Some(vec![Key::Q, Key::R]));
+        for key in [Key::Q, Key::R] {
+            events.set_key_state(key, true);
+        }
+        {
+            let mut keys = keyboard.borrow_mut();
+            assert!(!keys.take_press(Key::F2));
+            assert!(!keys.take_press(Key::R));
+            assert!(!keys.apply_sandbox(&mut battle));
+            assert_eq!(keys.next_tick(), [TankInput::default(); 2]);
+        }
+
+        events.set_key_state(Key::Q, false);
+        tap(&mut events, Key::Q);
+        events.set_key_state(Key::W, true);
+        let [p1, p2] = keyboard.borrow_mut().next_tick();
+        assert!(p1.forward && p1.fire);
+        assert_eq!(p2, TankInput::default());
+
+        // A loss and regain between two polls must still invalidate the batch.
+        tap(&mut events, Key::M);
+        let mut keys = keyboard.borrow_mut();
+        keys.set_window_active(true, true, || Some(vec![Key::W]));
+        assert_eq!(keys.next_tick(), [TankInput::default(); 2]);
+    }
+
+    #[test]
+    fn restart_and_freeze_discard_gameplay_until_held_keys_are_released() {
+        let mut keys = Keyboard::default();
+        let mut battle = Battle::new_random_round(2, Default::default(), None, 42).unwrap();
+        for restart in [Key::F2, Key::R] {
+            for key in [restart, Key::D, Key::Space, Key::Key2] {
+                keys.set_key(key, true);
+            }
+            assert!(keys.take_press(restart));
+            keys.reset();
+            for key in [restart, Key::D, Key::Space, Key::Key2] {
+                keys.set_key(key, true);
+            }
+            assert!(!keys.take_press(restart));
+            assert!(!keys.apply_sandbox(&mut battle));
+            assert_eq!(keys.next_tick(), [TankInput::default(); 2]);
+            for key in [restart, Key::D, Key::Space, Key::Key2] {
+                keys.set_key(key, false);
+            }
+        }
+
+        keys.set_key(Key::W, true);
+        keys.set_key(Key::Space, true);
+        keys.set_key(Key::C, true);
+        keys.set_round_frozen(true);
+        keys.set_key(Key::M, true);
+        keys.set_key(Key::M, false);
+        keys.set_key(Key::Left, true);
+        keys.set_key(Key::R, true);
+        assert!(keys.take_press(Key::R));
+        assert_eq!(keys.next_tick(), [TankInput::default(); 2]);
+        keys.set_round_frozen(false);
+        for key in [Key::W, Key::Space, Key::C, Key::Left] {
+            keys.set_key(key, true);
+        }
+        assert!(!keys.apply_sandbox(&mut battle));
+        assert_eq!(keys.next_tick(), [TankInput::default(); 2]);
+        keys.set_key(Key::Left, false);
+        keys.set_key(Key::Left, true);
+        assert!(keys.next_tick()[1].left);
+    }
+
+    #[test]
+    fn reversing_to_held_movement_clears_the_opposite_tap() {
+        let keyboard = Rc::new(RefCell::new(Keyboard::default()));
+        let mut events = KeyEvents(Rc::clone(&keyboard));
+        tap(&mut events, Key::W);
+        tap(&mut events, Key::Right);
+        events.set_key_state(Key::S, true);
+        events.set_key_state(Key::Left, true);
+        for _ in 0..2 {
+            let [p1, p2] = keyboard.borrow_mut().next_tick();
+            assert!(p1.backward && !p1.forward && p2.left && !p2.right);
+        }
+    }
+
+    #[test]
+    fn shortcuts_consume_down_edges_and_toggle_once_per_distinct_press() {
+        let keyboard = Rc::new(RefCell::new(Keyboard::default()));
+        let mut events = KeyEvents(Rc::clone(&keyboard));
+        for key in [Key::F1, Key::Tab, Key::F2, Key::R] {
+            events.set_key_state(key, true);
+            assert!(keyboard.borrow_mut().take_press(key));
+            events.set_key_state(key, true);
+            assert!(!keyboard.borrow_mut().take_press(key));
+            events.set_key_state(key, false);
+        }
+        for key in [Key::F3, Key::F4, Key::F5] {
+            tap(&mut events, key);
+            tap(&mut events, key);
+            assert!(!keyboard.borrow_mut().take_toggle(key));
+            events.set_key_state(key, true);
+            events.set_key_state(key, true);
+            assert!(keyboard.borrow_mut().take_toggle(key));
+            events.set_key_state(key, true);
+            assert!(!keyboard.borrow_mut().take_toggle(key));
+        }
+    }
+
+    #[test]
+    fn sandbox_commands_run_in_press_order_and_debounce_held_crate_key() {
+        let keyboard = Rc::new(RefCell::new(Keyboard::default()));
+        let mut events = KeyEvents(Rc::clone(&keyboard));
+        let mut battle = Battle::new_random_round(2, Default::default(), None, 42).unwrap();
+        for key in [Key::Key8, Key::Key2, Key::Key0, Key::Key9] {
+            tap(&mut events, key);
+        }
+        events.set_key_state(Key::C, true);
+        events.set_key_state(Key::C, true);
+        assert!(keyboard.borrow_mut().apply_sandbox(&mut battle));
+        assert_eq!(battle.tanks()[0].equipment(), Some(EquipmentKind::ElToro));
+        assert_eq!(battle.snapshot().crates().len(), 1);
+        assert!(!keyboard.borrow_mut().apply_sandbox(&mut battle));
+
+        for key in [Key::Key8, Key::Key2] {
+            tap(&mut events, key);
+        }
+        assert!(keyboard.borrow_mut().apply_sandbox(&mut battle));
+        assert_eq!(battle.tanks()[0].weapon(), WeaponKind::Laser);
+        assert_eq!(battle.tanks()[0].equipment(), None);
     }
 
     #[test]
