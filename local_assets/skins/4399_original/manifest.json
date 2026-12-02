@@ -1,0 +1,2308 @@
+{
+  "version": 1,
+  "pixels_per_unit": 4,
+  "sources": {
+    "tank": {
+      "path": "swf/Assets/GameTank.swf",
+      "sha256": "d1e004d4c60e2c19a5f7219c3e1fc57f535a3ffdafe8b3784d1ad25a06076fbd"
+    },
+    "crate": {
+      "path": "swf/Assets/Crate.swf",
+      "sha256": "19c320ea8e28095699c5b32bf70cf8a2f5d343f8e892f2fe909f7d049b035f36"
+    },
+    "main": {
+      "path": "swf/TankTroublev40.swf",
+      "sha256": "beb18e24794449acf1b94d2edec1afc9f9de21e360376440ad45704e75df1c50"
+    },
+    "laika": {
+      "path": "swf/Assets/Laika.swf",
+      "sha256": "c5bafd71685fca0d5b133827529ee307e7db39db7fd5361c306905bb8609b65e"
+    }
+  },
+  "weapon_names": [
+    "bullet",
+    "laser",
+    "frag",
+    "gatling",
+    "homing",
+    "el_toro",
+    "death_ray",
+    "mine",
+    "remote"
+  ],
+  "crate_labels": {
+    "laser": "laser",
+    "frag": "frag",
+    "gatling": "gatling",
+    "homing": "homing",
+    "elToro": "el_toro",
+    "deathRay": "death_ray",
+    "mine": "mine",
+    "remote": "remote"
+  },
+  "turret_frames": {
+    "bullet": 1,
+    "bullet_recoil": 2,
+    "bullet_recover": 3,
+    "laser": 5,
+    "frag": 7,
+    "frag_recoil": 8,
+    "frag_recover_1": 9,
+    "frag_recover_2": 10,
+    "frag_recover_3": 11,
+    "gatling": 13,
+    "gatling_spin_2": 14,
+    "gatling_spin_3": 15,
+    "homing": 17,
+    "homing_spent": 18,
+    "death_ray": 20,
+    "death_ray_fire_01": 21,
+    "death_ray_fire_02": 22,
+    "death_ray_fire_03": 23,
+    "death_ray_fire_04": 24,
+    "death_ray_fire_05": 25,
+    "death_ray_fire_06": 26,
+    "death_ray_fire_07": 27,
+    "death_ray_fire_08": 28,
+    "death_ray_fire_09": 29,
+    "death_ray_fire_10": 30,
+    "death_ray_fire_11": 31,
+    "el_toro": 33,
+    "mine": 35,
+    "remote": 37,
+    "remote_spent": 38,
+    "unlabeled_frame_41": 41,
+    "unlabeled_frame_40": 40,
+    "untinted_frame_43": 43
+  },
+  "mine_blink": {
+    "symbol": 233,
+    "frames_per_phase": 10
+  },
+  "laika_head_frames": {
+    "idle": 1,
+    "scoff": 2,
+    "growl": 3,
+    "blink": 1
+  },
+  "sprites": {
+    "tank/hull_base.png": {
+      "anchor": [
+        120,
+        160
+      ],
+      "offset": [
+        -30,
+        -40
+      ],
+      "size": [
+        240,
+        320
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 4,
+        "frame": 1,
+        "background": 2,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          0
+        ]
+      }
+    },
+    "tank/hull_overlay.png": {
+      "anchor": [
+        122,
+        162
+      ],
+      "offset": [
+        -30.5,
+        -40.5
+      ],
+      "size": [
+        244,
+        324
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 4,
+        "frame": 1
+      }
+    },
+    "tank/turrets/bullet_base.png": {
+      "anchor": [
+        90,
+        220
+      ],
+      "offset": [
+        -22.5,
+        -55
+      ],
+      "size": [
+        180,
+        310
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 1,
+        "background": 6,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          -325
+        ]
+      }
+    },
+    "tank/turrets/bullet_overlay.png": {
+      "anchor": [
+        91,
+        220
+      ],
+      "offset": [
+        -22.75,
+        -55
+      ],
+      "size": [
+        182,
+        311
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 1
+      }
+    },
+    "tank/turrets/bullet_recoil_base.png": {
+      "anchor": [
+        90,
+        171
+      ],
+      "offset": [
+        -22.5,
+        -42.75
+      ],
+      "size": [
+        180,
+        261
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 2,
+        "background": 9,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          -202
+        ]
+      }
+    },
+    "tank/turrets/bullet_recoil_overlay.png": {
+      "anchor": [
+        91,
+        171
+      ],
+      "offset": [
+        -22.75,
+        -42.75
+      ],
+      "size": [
+        182,
+        262
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 2
+      }
+    },
+    "tank/turrets/bullet_recover_base.png": {
+      "anchor": [
+        90,
+        190
+      ],
+      "offset": [
+        -22.5,
+        -47.5
+      ],
+      "size": [
+        180,
+        280
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 3,
+        "background": 12,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          -250
+        ]
+      }
+    },
+    "tank/turrets/bullet_recover_overlay.png": {
+      "anchor": [
+        91,
+        190
+      ],
+      "offset": [
+        -22.75,
+        -47.5
+      ],
+      "size": [
+        182,
+        281
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 3
+      }
+    },
+    "tank/turrets/laser_base.png": {
+      "anchor": [
+        96,
+        260
+      ],
+      "offset": [
+        -24,
+        -65
+      ],
+      "size": [
+        192,
+        350
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 5,
+        "background": 15,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          1,
+          -425
+        ]
+      }
+    },
+    "tank/turrets/laser_overlay.png": {
+      "anchor": [
+        96,
+        261
+      ],
+      "offset": [
+        -24,
+        -65.25
+      ],
+      "size": [
+        193,
+        352
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 5
+      }
+    },
+    "tank/turrets/frag_base.png": {
+      "anchor": [
+        90,
+        230
+      ],
+      "offset": [
+        -22.5,
+        -57.5
+      ],
+      "size": [
+        180,
+        320
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 7,
+        "background": 18,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          -450,
+          -1149
+        ]
+      }
+    },
+    "tank/turrets/frag_overlay.png": {
+      "anchor": [
+        91,
+        230
+      ],
+      "offset": [
+        -22.75,
+        -57.5
+      ],
+      "size": [
+        182,
+        321
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 7
+      }
+    },
+    "tank/turrets/frag_recoil_base.png": {
+      "anchor": [
+        90,
+        130
+      ],
+      "offset": [
+        -22.5,
+        -32.5
+      ],
+      "size": [
+        180,
+        220
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 8,
+        "background": 21,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          -450,
+          -649
+        ]
+      }
+    },
+    "tank/turrets/frag_recoil_overlay.png": {
+      "anchor": [
+        91,
+        130
+      ],
+      "offset": [
+        -22.75,
+        -32.5
+      ],
+      "size": [
+        182,
+        221
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 8
+      }
+    },
+    "tank/turrets/frag_recover_1_base.png": {
+      "anchor": [
+        90,
+        141
+      ],
+      "offset": [
+        -22.5,
+        -35.25
+      ],
+      "size": [
+        180,
+        231
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 9,
+        "background": 24,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          -450,
+          -705
+        ]
+      }
+    },
+    "tank/turrets/frag_recover_1_overlay.png": {
+      "anchor": [
+        91,
+        142
+      ],
+      "offset": [
+        -22.75,
+        -35.5
+      ],
+      "size": [
+        182,
+        233
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 9
+      }
+    },
+    "tank/turrets/frag_recover_2_base.png": {
+      "anchor": [
+        90,
+        175
+      ],
+      "offset": [
+        -22.5,
+        -43.75
+      ],
+      "size": [
+        180,
+        265
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 10,
+        "background": 27,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          -450,
+          -872
+        ]
+      }
+    },
+    "tank/turrets/frag_recover_2_overlay.png": {
+      "anchor": [
+        91,
+        175
+      ],
+      "offset": [
+        -22.75,
+        -43.75
+      ],
+      "size": [
+        182,
+        266
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 10
+      }
+    },
+    "tank/turrets/frag_recover_3_base.png": {
+      "anchor": [
+        90,
+        230
+      ],
+      "offset": [
+        -22.5,
+        -57.5
+      ],
+      "size": [
+        180,
+        320
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 11,
+        "background": 30,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          -450,
+          -1150
+        ]
+      }
+    },
+    "tank/turrets/frag_recover_3_overlay.png": {
+      "anchor": [
+        91,
+        230
+      ],
+      "offset": [
+        -22.75,
+        -57.5
+      ],
+      "size": [
+        182,
+        321
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 11
+      }
+    },
+    "tank/turrets/gatling_base.png": {
+      "anchor": [
+        90,
+        230
+      ],
+      "offset": [
+        -22.5,
+        -57.5
+      ],
+      "size": [
+        180,
+        360
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 13,
+        "background": 32,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          -450,
+          -1149
+        ]
+      }
+    },
+    "tank/turrets/gatling_overlay.png": {
+      "anchor": [
+        91,
+        230
+      ],
+      "offset": [
+        -22.75,
+        -57.5
+      ],
+      "size": [
+        182,
+        361
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 13
+      }
+    },
+    "tank/turrets/gatling_spin_2_base.png": {
+      "anchor": [
+        90,
+        230
+      ],
+      "offset": [
+        -22.5,
+        -57.5
+      ],
+      "size": [
+        180,
+        360
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 14,
+        "background": 32,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          -450,
+          -1149
+        ]
+      }
+    },
+    "tank/turrets/gatling_spin_2_overlay.png": {
+      "anchor": [
+        91,
+        230
+      ],
+      "offset": [
+        -22.75,
+        -57.5
+      ],
+      "size": [
+        182,
+        361
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 14
+      }
+    },
+    "tank/turrets/gatling_spin_3_base.png": {
+      "anchor": [
+        90,
+        230
+      ],
+      "offset": [
+        -22.5,
+        -57.5
+      ],
+      "size": [
+        180,
+        360
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 15,
+        "background": 32,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          -450,
+          -1149
+        ]
+      }
+    },
+    "tank/turrets/gatling_spin_3_overlay.png": {
+      "anchor": [
+        91,
+        230
+      ],
+      "offset": [
+        -22.75,
+        -57.5
+      ],
+      "size": [
+        182,
+        361
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 15
+      }
+    },
+    "tank/turrets/homing_base.png": {
+      "anchor": [
+        90,
+        263
+      ],
+      "offset": [
+        -22.5,
+        -65.75
+      ],
+      "size": [
+        180,
+        353
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 17,
+        "background": 37,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          -430
+        ]
+      }
+    },
+    "tank/turrets/homing_overlay.png": {
+      "anchor": [
+        91,
+        263
+      ],
+      "offset": [
+        -22.75,
+        -65.75
+      ],
+      "size": [
+        182,
+        354
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 17
+      }
+    },
+    "tank/turrets/homing_spent_base.png": {
+      "anchor": [
+        90,
+        121
+      ],
+      "offset": [
+        -22.5,
+        -30.25
+      ],
+      "size": [
+        180,
+        211
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 18,
+        "background": 40,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          -77
+        ]
+      }
+    },
+    "tank/turrets/homing_spent_overlay.png": {
+      "anchor": [
+        91,
+        121
+      ],
+      "offset": [
+        -22.75,
+        -30.25
+      ],
+      "size": [
+        182,
+        212
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 18
+      }
+    },
+    "tank/turrets/death_ray_base.png": {
+      "anchor": [
+        90,
+        221
+      ],
+      "offset": [
+        -22.5,
+        -55.25
+      ],
+      "size": [
+        180,
+        311
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 20,
+        "background": 43,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          -327
+        ]
+      }
+    },
+    "tank/turrets/death_ray_overlay.png": {
+      "anchor": [
+        91,
+        221
+      ],
+      "offset": [
+        -22.75,
+        -55.25
+      ],
+      "size": [
+        182,
+        312
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 20
+      }
+    },
+    "tank/turrets/death_ray_fire_01_base.png": {
+      "anchor": [
+        90,
+        221
+      ],
+      "offset": [
+        -22.5,
+        -55.25
+      ],
+      "size": [
+        180,
+        311
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 21,
+        "background": 43,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          -327
+        ]
+      }
+    },
+    "tank/turrets/death_ray_fire_01_overlay.png": {
+      "anchor": [
+        91,
+        221
+      ],
+      "offset": [
+        -22.75,
+        -55.25
+      ],
+      "size": [
+        182,
+        312
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 21
+      }
+    },
+    "tank/turrets/death_ray_fire_02_base.png": {
+      "anchor": [
+        90,
+        221
+      ],
+      "offset": [
+        -22.5,
+        -55.25
+      ],
+      "size": [
+        180,
+        311
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 22,
+        "background": 43,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          -327
+        ]
+      }
+    },
+    "tank/turrets/death_ray_fire_02_overlay.png": {
+      "anchor": [
+        91,
+        221
+      ],
+      "offset": [
+        -22.75,
+        -55.25
+      ],
+      "size": [
+        182,
+        312
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 22
+      }
+    },
+    "tank/turrets/death_ray_fire_03_base.png": {
+      "anchor": [
+        90,
+        221
+      ],
+      "offset": [
+        -22.5,
+        -55.25
+      ],
+      "size": [
+        180,
+        311
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 23,
+        "background": 43,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          -327
+        ]
+      }
+    },
+    "tank/turrets/death_ray_fire_03_overlay.png": {
+      "anchor": [
+        91,
+        221
+      ],
+      "offset": [
+        -22.75,
+        -55.25
+      ],
+      "size": [
+        182,
+        312
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 23
+      }
+    },
+    "tank/turrets/death_ray_fire_04_base.png": {
+      "anchor": [
+        90,
+        221
+      ],
+      "offset": [
+        -22.5,
+        -55.25
+      ],
+      "size": [
+        180,
+        311
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 24,
+        "background": 43,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          -327
+        ]
+      }
+    },
+    "tank/turrets/death_ray_fire_04_overlay.png": {
+      "anchor": [
+        91,
+        221
+      ],
+      "offset": [
+        -22.75,
+        -55.25
+      ],
+      "size": [
+        182,
+        312
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 24
+      }
+    },
+    "tank/turrets/death_ray_fire_05_base.png": {
+      "anchor": [
+        90,
+        221
+      ],
+      "offset": [
+        -22.5,
+        -55.25
+      ],
+      "size": [
+        180,
+        311
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 25,
+        "background": 43,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          -327
+        ]
+      }
+    },
+    "tank/turrets/death_ray_fire_05_overlay.png": {
+      "anchor": [
+        91,
+        221
+      ],
+      "offset": [
+        -22.75,
+        -55.25
+      ],
+      "size": [
+        182,
+        312
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 25
+      }
+    },
+    "tank/turrets/death_ray_fire_06_base.png": {
+      "anchor": [
+        90,
+        221
+      ],
+      "offset": [
+        -22.5,
+        -55.25
+      ],
+      "size": [
+        180,
+        311
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 26,
+        "background": 43,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          -327
+        ]
+      }
+    },
+    "tank/turrets/death_ray_fire_06_overlay.png": {
+      "anchor": [
+        91,
+        221
+      ],
+      "offset": [
+        -22.75,
+        -55.25
+      ],
+      "size": [
+        182,
+        312
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 26
+      }
+    },
+    "tank/turrets/death_ray_fire_07_base.png": {
+      "anchor": [
+        90,
+        221
+      ],
+      "offset": [
+        -22.5,
+        -55.25
+      ],
+      "size": [
+        180,
+        311
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 27,
+        "background": 43,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          -327
+        ]
+      }
+    },
+    "tank/turrets/death_ray_fire_07_overlay.png": {
+      "anchor": [
+        91,
+        221
+      ],
+      "offset": [
+        -22.75,
+        -55.25
+      ],
+      "size": [
+        182,
+        312
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 27
+      }
+    },
+    "tank/turrets/death_ray_fire_08_base.png": {
+      "anchor": [
+        90,
+        221
+      ],
+      "offset": [
+        -22.5,
+        -55.25
+      ],
+      "size": [
+        180,
+        311
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 28,
+        "background": 43,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          -327
+        ]
+      }
+    },
+    "tank/turrets/death_ray_fire_08_overlay.png": {
+      "anchor": [
+        91,
+        221
+      ],
+      "offset": [
+        -22.75,
+        -55.25
+      ],
+      "size": [
+        182,
+        312
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 28
+      }
+    },
+    "tank/turrets/death_ray_fire_09_base.png": {
+      "anchor": [
+        90,
+        221
+      ],
+      "offset": [
+        -22.5,
+        -55.25
+      ],
+      "size": [
+        180,
+        311
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 29,
+        "background": 43,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          -327
+        ]
+      }
+    },
+    "tank/turrets/death_ray_fire_09_overlay.png": {
+      "anchor": [
+        91,
+        221
+      ],
+      "offset": [
+        -22.75,
+        -55.25
+      ],
+      "size": [
+        182,
+        312
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 29
+      }
+    },
+    "tank/turrets/death_ray_fire_10_base.png": {
+      "anchor": [
+        90,
+        221
+      ],
+      "offset": [
+        -22.5,
+        -55.25
+      ],
+      "size": [
+        180,
+        311
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 30,
+        "background": 43,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          -327
+        ]
+      }
+    },
+    "tank/turrets/death_ray_fire_10_overlay.png": {
+      "anchor": [
+        91,
+        221
+      ],
+      "offset": [
+        -22.75,
+        -55.25
+      ],
+      "size": [
+        182,
+        312
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 30
+      }
+    },
+    "tank/turrets/death_ray_fire_11_base.png": {
+      "anchor": [
+        90,
+        221
+      ],
+      "offset": [
+        -22.5,
+        -55.25
+      ],
+      "size": [
+        180,
+        311
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 31,
+        "background": 43,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          -327
+        ]
+      }
+    },
+    "tank/turrets/death_ray_fire_11_overlay.png": {
+      "anchor": [
+        91,
+        221
+      ],
+      "offset": [
+        -22.75,
+        -55.25
+      ],
+      "size": [
+        182,
+        312
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 31
+      }
+    },
+    "tank/turrets/el_toro_base.png": {
+      "anchor": [
+        90,
+        90
+      ],
+      "offset": [
+        -22.5,
+        -22.5
+      ],
+      "size": [
+        180,
+        180
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 33,
+        "background": 50,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          0
+        ]
+      }
+    },
+    "tank/turrets/el_toro_overlay.png": {
+      "anchor": [
+        144,
+        209
+      ],
+      "offset": [
+        -36,
+        -52.25
+      ],
+      "size": [
+        288,
+        300
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 33
+      }
+    },
+    "tank/turrets/mine_base.png": {
+      "anchor": [
+        115,
+        111
+      ],
+      "offset": [
+        -28.75,
+        -27.75
+      ],
+      "size": [
+        230,
+        201
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 35,
+        "background": 53,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          -52
+        ]
+      }
+    },
+    "tank/turrets/mine_overlay.png": {
+      "anchor": [
+        115,
+        111
+      ],
+      "offset": [
+        -28.75,
+        -27.75
+      ],
+      "size": [
+        230,
+        202
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 35
+      }
+    },
+    "tank/turrets/remote_base.png": {
+      "anchor": [
+        90,
+        263
+      ],
+      "offset": [
+        -22.5,
+        -65.75
+      ],
+      "size": [
+        180,
+        397
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 37,
+        "background": 56,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          -321
+        ]
+      }
+    },
+    "tank/turrets/remote_overlay.png": {
+      "anchor": [
+        91,
+        263
+      ],
+      "offset": [
+        -22.75,
+        -65.75
+      ],
+      "size": [
+        182,
+        398
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 37
+      }
+    },
+    "tank/turrets/remote_spent_base.png": {
+      "anchor": [
+        90,
+        121
+      ],
+      "offset": [
+        -22.5,
+        -30.25
+      ],
+      "size": [
+        180,
+        255
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 38,
+        "background": 59,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          32
+        ]
+      }
+    },
+    "tank/turrets/remote_spent_overlay.png": {
+      "anchor": [
+        91,
+        121
+      ],
+      "offset": [
+        -22.75,
+        -30.25
+      ],
+      "size": [
+        182,
+        256
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 38
+      }
+    },
+    "tank/turrets/unlabeled_frame_41_base.png": {
+      "anchor": [
+        150,
+        257
+      ],
+      "offset": [
+        -37.5,
+        -64.25
+      ],
+      "size": [
+        301,
+        347
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 41,
+        "background": 65,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          2,
+          -416
+        ]
+      }
+    },
+    "tank/turrets/unlabeled_frame_41_overlay.png": {
+      "anchor": [
+        151,
+        257
+      ],
+      "offset": [
+        -37.75,
+        -64.25
+      ],
+      "size": [
+        303,
+        348
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 41
+      }
+    },
+    "tank/turrets/untinted_frame_43.png": {
+      "anchor": [
+        91,
+        220
+      ],
+      "offset": [
+        -22.75,
+        -55
+      ],
+      "size": [
+        182,
+        311
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 43
+      }
+    },
+    "tank/turrets/unlabeled_frame_40.png": {
+      "anchor": [
+        111,
+        305
+      ],
+      "offset": [
+        -27.75,
+        -76.25
+      ],
+      "size": [
+        222,
+        396
+      ],
+      "source": {
+        "swf": "tank",
+        "symbol": 68,
+        "frame": 40
+      }
+    },
+    "crates/laser.png": {
+      "anchor": [
+        40,
+        40
+      ],
+      "offset": [
+        -10,
+        -10
+      ],
+      "size": [
+        81,
+        81
+      ],
+      "source": {
+        "swf": "crate",
+        "symbol": 13,
+        "frame": 1
+      }
+    },
+    "crates/frag.png": {
+      "anchor": [
+        40,
+        40
+      ],
+      "offset": [
+        -10,
+        -10
+      ],
+      "size": [
+        81,
+        81
+      ],
+      "source": {
+        "swf": "crate",
+        "symbol": 13,
+        "frame": 2
+      }
+    },
+    "crates/gatling.png": {
+      "anchor": [
+        40,
+        40
+      ],
+      "offset": [
+        -10,
+        -10
+      ],
+      "size": [
+        81,
+        81
+      ],
+      "source": {
+        "swf": "crate",
+        "symbol": 13,
+        "frame": 3
+      }
+    },
+    "crates/homing.png": {
+      "anchor": [
+        40,
+        40
+      ],
+      "offset": [
+        -10,
+        -10
+      ],
+      "size": [
+        81,
+        81
+      ],
+      "source": {
+        "swf": "crate",
+        "symbol": 13,
+        "frame": 4
+      }
+    },
+    "crates/el_toro.png": {
+      "anchor": [
+        40,
+        40
+      ],
+      "offset": [
+        -10,
+        -10
+      ],
+      "size": [
+        81,
+        81
+      ],
+      "source": {
+        "swf": "crate",
+        "symbol": 13,
+        "frame": 5
+      }
+    },
+    "crates/death_ray.png": {
+      "anchor": [
+        40,
+        40
+      ],
+      "offset": [
+        -10,
+        -10
+      ],
+      "size": [
+        81,
+        81
+      ],
+      "source": {
+        "swf": "crate",
+        "symbol": 13,
+        "frame": 6
+      }
+    },
+    "crates/mine.png": {
+      "anchor": [
+        40,
+        40
+      ],
+      "offset": [
+        -10,
+        -10
+      ],
+      "size": [
+        81,
+        81
+      ],
+      "source": {
+        "swf": "crate",
+        "symbol": 13,
+        "frame": 7
+      }
+    },
+    "crates/remote.png": {
+      "anchor": [
+        40,
+        40
+      ],
+      "offset": [
+        -10,
+        -10
+      ],
+      "size": [
+        81,
+        81
+      ],
+      "source": {
+        "swf": "crate",
+        "symbol": 13,
+        "frame": 8
+      }
+    },
+    "crates/crate.png": {
+      "anchor": [
+        40,
+        40
+      ],
+      "offset": [
+        -10,
+        -10
+      ],
+      "size": [
+        81,
+        81
+      ],
+      "source": {
+        "swf": "crate",
+        "symbol": 13,
+        "frame": 1
+      }
+    },
+    "crates/unlabeled_target.png": {
+      "anchor": [
+        25,
+        25
+      ],
+      "offset": [
+        -6.25,
+        -6.25
+      ],
+      "size": [
+        50,
+        50
+      ],
+      "source": {
+        "swf": "crate",
+        "symbol": 13,
+        "frame": 10
+      }
+    },
+    "crates/unlabeled_triangles.png": {
+      "anchor": [
+        26,
+        23
+      ],
+      "offset": [
+        -6.5,
+        -5.75
+      ],
+      "size": [
+        53,
+        47
+      ],
+      "source": {
+        "swf": "crate",
+        "symbol": 13,
+        "frame": 11
+      }
+    },
+    "projectiles/bullet.png": {
+      "anchor": [
+        10,
+        10
+      ],
+      "offset": [
+        -2.5,
+        -2.5
+      ],
+      "size": [
+        20,
+        20
+      ],
+      "source": {
+        "swf": "main",
+        "symbol": 212,
+        "frame": 1
+      }
+    },
+    "projectiles/electric.png": {
+      "anchor": [
+        11,
+        8
+      ],
+      "offset": [
+        -2.75,
+        -2
+      ],
+      "size": [
+        21,
+        20
+      ],
+      "source": {
+        "swf": "main",
+        "symbol": 216,
+        "frame": 1
+      }
+    },
+    "projectiles/frag.png": {
+      "anchor": [
+        14,
+        15
+      ],
+      "offset": [
+        -3.5,
+        -3.75
+      ],
+      "size": [
+        29,
+        30
+      ],
+      "source": {
+        "swf": "main",
+        "symbol": 217,
+        "frame": 1
+      }
+    },
+    "projectiles/fragment.png": {
+      "anchor": [
+        6,
+        7
+      ],
+      "offset": [
+        -1.5,
+        -1.75
+      ],
+      "size": [
+        12,
+        11
+      ],
+      "source": {
+        "swf": "main",
+        "symbol": 219,
+        "frame": 1
+      }
+    },
+    "projectiles/gatling.png": {
+      "anchor": [
+        5,
+        5
+      ],
+      "offset": [
+        -1.25,
+        -1.25
+      ],
+      "size": [
+        10,
+        10
+      ],
+      "source": {
+        "swf": "main",
+        "symbol": 221,
+        "frame": 1
+      }
+    },
+    "projectiles/homing_base.png": {
+      "anchor": [
+        16,
+        25
+      ],
+      "offset": [
+        -4,
+        -6.25
+      ],
+      "size": [
+        32,
+        43
+      ],
+      "source": {
+        "swf": "main",
+        "symbol": 225,
+        "frame": 1,
+        "background": 223,
+        "background_scale": [
+          0.799987792969,
+          0.799987792969
+        ],
+        "background_translation_twips": [
+          0,
+          -16
+        ]
+      }
+    },
+    "projectiles/homing_overlay.png": {
+      "anchor": [
+        16,
+        26
+      ],
+      "offset": [
+        -4,
+        -6.5
+      ],
+      "size": [
+        32,
+        45
+      ],
+      "source": {
+        "swf": "main",
+        "symbol": 225,
+        "frame": 1
+      }
+    },
+    "projectiles/remote_base.png": {
+      "anchor": [
+        16,
+        25
+      ],
+      "offset": [
+        -4,
+        -6.25
+      ],
+      "size": [
+        32,
+        43
+      ],
+      "source": {
+        "swf": "main",
+        "symbol": 237,
+        "frame": 1,
+        "background": 235,
+        "background_scale": [
+          0.228988647461,
+          0.228881835938
+        ],
+        "background_translation_twips": [
+          0,
+          -16
+        ]
+      }
+    },
+    "projectiles/remote_overlay.png": {
+      "anchor": [
+        16,
+        26
+      ],
+      "offset": [
+        -4,
+        -6.5
+      ],
+      "size": [
+        32,
+        45
+      ],
+      "source": {
+        "swf": "main",
+        "symbol": 237,
+        "frame": 1
+      }
+    },
+    "projectiles/mine_idle_base.png": {
+      "anchor": [
+        123,
+        95
+      ],
+      "offset": [
+        -30.75,
+        -23.75
+      ],
+      "size": [
+        246,
+        214
+      ],
+      "source": {
+        "swf": "main",
+        "symbol": 234,
+        "frame": 1,
+        "background": 228,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          61
+        ]
+      }
+    },
+    "projectiles/mine_idle_overlay.png": {
+      "anchor": [
+        124,
+        95
+      ],
+      "offset": [
+        -31,
+        -23.75
+      ],
+      "size": [
+        248,
+        214
+      ],
+      "source": {
+        "swf": "main",
+        "symbol": 234,
+        "frame": 1
+      }
+    },
+    "projectiles/mine_armed_base.png": {
+      "anchor": [
+        123,
+        95
+      ],
+      "offset": [
+        -30.75,
+        -23.75
+      ],
+      "size": [
+        246,
+        214
+      ],
+      "source": {
+        "swf": "main",
+        "symbol": 234,
+        "frame": 2,
+        "background": 228,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          61
+        ],
+        "blinker_frame": 1
+      }
+    },
+    "projectiles/mine_armed_overlay.png": {
+      "anchor": [
+        124,
+        95
+      ],
+      "offset": [
+        -31,
+        -23.75
+      ],
+      "size": [
+        248,
+        214
+      ],
+      "source": {
+        "swf": "main",
+        "symbol": 234,
+        "frame": 2,
+        "blinker_frame": 1
+      }
+    },
+    "projectiles/mine_armed_off_base.png": {
+      "anchor": [
+        123,
+        95
+      ],
+      "offset": [
+        -30.75,
+        -23.75
+      ],
+      "size": [
+        246,
+        214
+      ],
+      "source": {
+        "swf": "main",
+        "symbol": 234,
+        "frame": 2,
+        "background": 228,
+        "background_scale": [
+          1,
+          1
+        ],
+        "background_translation_twips": [
+          0,
+          61
+        ],
+        "blinker_frame": 11
+      }
+    },
+    "projectiles/mine_armed_off_overlay.png": {
+      "anchor": [
+        124,
+        95
+      ],
+      "offset": [
+        -31,
+        -23.75
+      ],
+      "size": [
+        248,
+        214
+      ],
+      "source": {
+        "swf": "main",
+        "symbol": 234,
+        "frame": 2,
+        "blinker_frame": 11
+      }
+    },
+    "effects/scope_circle.png": {
+      "anchor": [
+        22,
+        22
+      ],
+      "offset": [
+        -5.5,
+        -5.5
+      ],
+      "size": [
+        44,
+        44
+      ],
+      "source": {
+        "swf": "main",
+        "symbol": 208,
+        "frame": 1
+      }
+    },
+    "effects/scope_circle_active.png": {
+      "anchor": [
+        22,
+        22
+      ],
+      "offset": [
+        -5.5,
+        -5.5
+      ],
+      "size": [
+        44,
+        44
+      ],
+      "source": {
+        "swf": "main",
+        "symbol": 208,
+        "frame": 2
+      }
+    },
+    "effects/scope_cross.png": {
+      "anchor": [
+        40,
+        40
+      ],
+      "offset": [
+        -10,
+        -10
+      ],
+      "size": [
+        80,
+        81
+      ],
+      "source": {
+        "swf": "main",
+        "symbol": 210,
+        "frame": 1
+      }
+    },
+    "laika/idle.png": {
+      "anchor": [
+        276,
+        473
+      ],
+      "offset": [
+        -69,
+        -118.25
+      ],
+      "size": [
+        546,
+        939
+      ],
+      "source": {
+        "swf": "laika",
+        "symbol": 29,
+        "frame": 1
+      }
+    },
+    "laika/scoff.png": {
+      "anchor": [
+        276,
+        473
+      ],
+      "offset": [
+        -69,
+        -118.25
+      ],
+      "size": [
+        546,
+        939
+      ],
+      "source": {
+        "swf": "laika",
+        "symbol": 29,
+        "frame": 1
+      }
+    },
+    "laika/growl.png": {
+      "anchor": [
+        276,
+        473
+      ],
+      "offset": [
+        -69,
+        -118.25
+      ],
+      "size": [
+        546,
+        939
+      ],
+      "source": {
+        "swf": "laika",
+        "symbol": 29,
+        "frame": 1
+      }
+    },
+    "laika/blink.png": {
+      "anchor": [
+        276,
+        473
+      ],
+      "offset": [
+        -69,
+        -118.25
+      ],
+      "size": [
+        546,
+        939
+      ],
+      "source": {
+        "swf": "laika",
+        "symbol": 29,
+        "frame": 1
+      }
+    }
+  }
+}

@@ -1208,6 +1208,7 @@ mod tests {
     fn aimer_flickers_from_the_muzzle_and_fired_laser_keeps_the_turret_and_shadow_colors() {
         let mut battle = corridor(&[1, 10]);
         assert!(battle.debug_set_weapon(0, WeaponKind::Laser));
+        battle.step(&[IDLE, IDLE]).unwrap();
         let ready = battle.snapshot();
         let unit = ready.scale() / 50.0;
         let muzzle = translated(ready.aimers()[0].points[0], arena_origin(&ready));
@@ -1229,6 +1230,7 @@ mod tests {
         assert!(pixels.windows(2).all(|pair| pair[0] != pair[1]));
 
         battle.step(&[FIRE, IDLE]).unwrap();
+        battle.step(&[IDLE, IDLE]).unwrap();
         let fired = battle.snapshot();
         assert_eq!(fired.lasers().len(), 1);
         draw(&mut frame, &fired);

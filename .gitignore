@@ -1,11 +1,12 @@
 ﻿/target/
+**/target/
 .codex_*.txt
 **/*.rs.bk
 
-/core_4399/
-/ref_classic_v403_diff/
-
-/local_assets/
+/local_assets/flash_2laika/
+/local_assets/crate_sprites/
+/local_assets/gametank_sprites/
+/local_assets/main_sprites/
 PARITY_DIFF_REPORT.md
 
 /.worktrees/
