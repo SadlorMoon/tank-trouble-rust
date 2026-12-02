@@ -4,8 +4,9 @@ mod hud;
 mod tank;
 mod vfx;
 
-use crate::assets::{Skin, Sprite, Team};
+use crate::assets::{CrateItem, Skin, Sprite, Team};
 use crate::interpolate::RenderFrame;
+use crate::menus::{MenuFont, MenuOverlayState, MenuPainter};
 use hud::{HudCache, HudState};
 use std::io;
 use tank::TankColors;
@@ -56,6 +57,7 @@ pub struct Frame {
     static_arena_cache: Option<Pixmap>,
     arena_key: Option<ArenaKey>,
     hud_cache: HudCache,
+    menu_font: Option<MenuFont>,
     skin: Option<Skin>,
     skin_enabled: bool,
     pixels: Vec<u32>,
@@ -66,7 +68,9 @@ pub struct Frame {
 
 impl Frame {
     pub fn new() -> io::Result<Self> {
-        Ok(Self::with_hud(HudCache::new()?, Skin::discover()))
+        let mut frame = Self::with_hud(HudCache::new()?, Skin::discover());
+        frame.menu_font = load_menu_font();
+        Ok(frame)
     }
 
     fn with_hud(hud_cache: HudCache, skin: Option<Skin>) -> Self {
@@ -76,6 +80,7 @@ impl Frame {
             static_arena_cache: None,
             arena_key: None,
             hud_cache,
+            menu_font: None,
             skin_enabled: skin.is_some(),
             skin,
             pixels: Vec::new(),
@@ -83,6 +88,17 @@ impl Frame {
             #[cfg(test)]
             arena_redraws: 0,
         }
+    }
+
+    pub fn stage_point(window_pos: (f32, f32), size: (usize, usize)) -> Point {
+        let width = size.0.max(1) as f32;
+        let height = size.1.max(1) as f32;
+        let scale = (width / WIDTH as f32).min(height / HEIGHT as f32);
+        let (x, y) = center_canvas((width as u32, height as u32), scale);
+        Point::new(
+            f64::from((window_pos.0 - x) / scale),
+            f64::from((window_pos.1 - y) / scale),
+        )
     }
 
     pub fn size(&self) -> (usize, usize) {
@@ -99,11 +115,23 @@ impl Frame {
         }
     }
 
+    #[allow(dead_code)]
     pub fn draw(
         &mut self,
         frame: RenderFrame<'_>,
         show_probes: bool,
         laika: Option<LaikaStatus>,
+        size: (usize, usize),
+    ) -> io::Result<()> {
+        self.draw_with_menu(frame, show_probes, laika, None, size)
+    }
+
+    pub fn draw_with_menu(
+        &mut self,
+        frame: RenderFrame<'_>,
+        show_probes: bool,
+        laika: Option<LaikaStatus>,
+        menu: Option<&MenuOverlayState>,
         size: (usize, usize),
     ) -> io::Result<()> {
         let snapshot = frame.snapshot;
@@ -174,6 +202,25 @@ impl Frame {
             ),
             active_skin,
         )?;
+        if let (Some(menu), Some(font)) = (menu, self.menu_font.as_ref()) {
+            MenuPainter::new(scene, font, world_transform).draw_name_tags(
+                menu,
+                snapshot,
+                origin,
+                |id| {
+                    snapshot
+                        .tanks()
+                        .iter()
+                        .find(|tank| tank.id == id)
+                        .map(|tank| frame.tank_pose(id, tank.pose).position)
+                },
+            );
+            let mut painter = MenuPainter::new(scene, font, transform);
+            painter.draw_round_summary(menu, snapshot);
+            painter.draw_settings_gear(menu);
+            painter.draw_mode_menu(menu);
+            painter.draw_settings_panel(menu);
+        }
 
         self.pixels.resize(scene.pixels().len(), 0);
         let (colors, []) = scene.data().as_chunks::<4>() else {
@@ -186,6 +233,24 @@ impl Frame {
         self.size = size;
         Ok(())
     }
+}
+
+fn load_menu_font() -> Option<MenuFont> {
+    let mut candidates = Vec::new();
+    if let Some(windows) = std::env::var_os("WINDIR") {
+        let fonts = std::path::PathBuf::from(windows).join("Fonts");
+        candidates.extend(["msyhbd.ttc", "msyh.ttc", "simhei.ttf"].map(|name| fonts.join(name)));
+    }
+    candidates.extend([
+        std::path::PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
+        std::path::PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        std::path::PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
+    ]);
+    candidates.into_iter().find_map(|path| {
+        let data = std::fs::read(path).ok()?;
+        let face = ttf_parser::Face::parse(&data, 0).ok()?;
+        MenuFont::from_face(&face)
+    })
 }
 
 fn pixmap(slot: &mut Option<Pixmap>, width: u32, height: u32) -> io::Result<&mut Pixmap> {
@@ -500,21 +565,26 @@ impl Canvas<'_> {
         let snapshot = frame.snapshot;
         let unit = snapshot.scale() / 50.0;
         vfx.draw_clouds(self, origin, true);
-        for item in snapshot.crates() {
+        for (index, item) in snapshot.crates().iter().enumerate() {
             let scale = frame.crate_scale(item);
             if scale <= 0.0 {
                 continue;
             }
             let center = translated(item.position, origin);
             if let Some(sprite) = skin.and_then(|skin| {
-                [
-                    "crates/generic_dots.png",
-                    "crates/generic_triangle.png",
-                    "crates/unlabeled_triangles.png",
-                ]
-                .into_iter()
-                .find_map(|path| skin.sprite_named(path))
-                .or(skin.crate_pickup.as_ref())
+                snapshot
+                    .crate_weapon(index)
+                    .and_then(|weapon| skin.crate_face(CrateItem::Weapon(weapon)))
+                    .or_else(|| {
+                        [
+                            "crates/generic_dots.png",
+                            "crates/generic_triangle.png",
+                            "crates/unlabeled_triangles.png",
+                        ]
+                        .into_iter()
+                        .find_map(|path| skin.sprite_named(path))
+                    })
+                    .or(skin.crate_pickup.as_ref())
             }) {
                 self.sprite(sprite, TankPose::new(center, item.angle_deg), scale, 1.0);
                 continue;

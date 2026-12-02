@@ -328,8 +328,12 @@ impl<'a> FireControl<'a> {
                         Shot::Enemy(tick as f64)
                     };
                 }
-                enemy =
-                    Some(f64::from(self.delay) + (step as f64 + time) / self.spec.substeps as f64);
+                let hit_at =
+                    f64::from(self.delay) + (step as f64 + time) / self.spec.substeps as f64;
+                if self.shooter.weapon == WeaponKind::Laser && step < self.spec.substeps * 2 {
+                    return Shot::Enemy(hit_at);
+                }
+                enemy = Some(hit_at);
             }
         }
         if self.shooter.weapon == WeaponKind::Homing && enemy.is_none() {

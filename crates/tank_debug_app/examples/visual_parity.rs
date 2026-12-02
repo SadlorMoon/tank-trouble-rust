@@ -16,6 +16,9 @@ mod assets;
 #[path = "../src/interpolate.rs"]
 mod interpolate;
 #[allow(dead_code)]
+#[path = "../src/menus.rs"]
+mod menus;
+#[allow(dead_code)]
 #[path = "../src"]
 mod desktop {
     pub mod render;
@@ -241,7 +244,7 @@ fn aimer(output: &Path) -> Result<Pixmap> {
     capture.idle(1)?;
     assert_eq!(capture.snapshot().aimers().len(), 2);
     let first = capture.pixels()?;
-    capture.draw()?;
+    capture.idle(1)?;
     let second = capture.pixels()?;
     assert_ne!(first.data(), second.data());
     save(output, "01-aimer-next-draw", &second)?;

@@ -3,8 +3,10 @@
 #![deny(unsafe_code)]
 
 mod assets;
+mod audio;
 mod input;
 mod interpolate;
+mod menus;
 mod render;
 
 use std::cell::RefCell;
@@ -12,18 +14,20 @@ use std::error::Error;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use minifb::{Key, Window, WindowOptions};
+use minifb::{Key, MouseButton, MouseMode, Window, WindowOptions};
 use tank_ai::LaikaBot;
 use tank_core::config::{TICK_DURATION, TICK_HZ};
 use tank_core::{Battle, BattleSettings, EquipmentKind, GameRng, SplitMix64, WeaponKind};
 
 use crate::input::{KeyEvents, Keyboard};
 use crate::interpolate::Snapshots;
+use crate::menus::{GameMode, MenuEvent, MenuKey, MenuOverlayState};
 use crate::render::{Frame, HEIGHT, WIDTH};
 
 const MAX_ACCUMULATED: Duration = Duration::from_millis(5 * tank_core::config::TICK_MILLIS);
 const EXTRA_CRATE_INTERVAL: u64 = TICK_HZ as u64;
 
+#[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Local,
@@ -31,7 +35,30 @@ enum Mode {
     LaikaDuel,
 }
 
+fn bots_for_game_mode(mode: GameMode, settings: BattleSettings) -> Vec<Option<LaikaBot>> {
+    mode.participants()
+        .iter()
+        .enumerate()
+        .map(|(id, participant)| {
+            participant
+                .is_ai
+                .then(|| LaikaBot::new(id, settings).with_round_start_pause())
+        })
+        .collect()
+}
+
+fn next_game_mode(mode: GameMode) -> GameMode {
+    let choices = GameMode::CHOICES;
+    let index = choices
+        .iter()
+        .position(|&candidate| candidate == mode)
+        .unwrap_or(0);
+    choices[(index + 1) % choices.len()]
+}
+
+#[cfg(test)]
 impl Mode {
+    #[cfg(test)]
     fn next(self) -> Self {
         match self {
             Self::Local => Self::VersusLaika,
@@ -40,6 +67,7 @@ impl Mode {
         }
     }
 
+    #[cfg(test)]
     fn label(self) -> &'static str {
         match self {
             Self::Local => "双人",
@@ -48,6 +76,7 @@ impl Mode {
         }
     }
 
+    #[cfg(test)]
     fn bots(self, settings: BattleSettings) -> [Option<LaikaBot>; 2] {
         [
             (self == Self::LaikaDuel).then(|| LaikaBot::new(0, settings).with_round_start_pause()),
@@ -136,31 +165,44 @@ impl RoundRules {
     }
 }
 
-fn window_title(mode: Mode, pacing: RenderPacing, randomized: bool) -> String {
+fn window_title_text(
+    mode_label: &str,
+    pacing: RenderPacing,
+    randomized: bool,
+    muted: bool,
+) -> String {
     let round = if randomized {
         "随机道具乱斗"
     } else {
         "标准开局"
     };
+    let sound = if muted { "静音" } else { "音效开" };
     format!(
-        "坦克对战 [{}] [{}] [{round}] | F1/Tab探针 F2对战 F3皮肤 F4帧率 F5乱斗(下局配装) R重开 1–8武器 9/0装备 C刷箱",
-        mode.label(),
+        "坦克对战 [{mode_label}] [{}] [{round}] [{sound}] | F1/Tab探针 F2切模式 F3皮肤 F4帧率 F5乱斗 F6静音 F7菜单 F8设置 R重开",
         pacing.label()
     )
 }
 
+#[cfg(test)]
+fn window_title(mode: Mode, pacing: RenderPacing, randomized: bool, muted: bool) -> String {
+    window_title_text(mode.label(), pacing, randomized, muted)
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let time = SystemTime::now().duration_since(UNIX_EPOCH)?;
-    let seed = time.as_secs() ^ u64::from(time.subsec_nanos()).rotate_left(32);
-    let settings = BattleSettings::default();
-    let mut battle = Battle::new_random_round(2, settings, None, seed)?;
-    let mut mode = Mode::Local;
-    let mut bots = mode.bots(settings);
+    let mut match_seed = time.as_secs() ^ u64::from(time.subsec_nanos()).rotate_left(32);
+    let mut mode = GameMode::LocalTwo;
+    let mut menu = MenuOverlayState::default();
+    let mut battle = menu
+        .preferences()
+        .new_random_battle(mode, None, match_seed)?;
+    let mut bots = bots_for_game_mode(mode, menu.preferences().battle_settings());
     let mut pacing = RenderPacing::default();
-    let mut rules = RoundRules::new(seed.rotate_left(1));
+    let mut rules = RoundRules::new(match_seed.rotate_left(1));
+    let mut audio = audio::AudioEngine::new(std::path::Path::new("."));
     let (width, height) = initial_window_size();
     let mut window = Window::new(
-        &window_title(mode, pacing, rules.randomized),
+        &window_title_text(mode.label(), pacing, rules.randomized, audio.is_muted()),
         width,
         height,
         WindowOptions {
@@ -176,7 +218,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let keyboard = Rc::new(RefCell::new(Keyboard::default()));
     window.set_input_callback(Box::new(KeyEvents(Rc::clone(&keyboard))));
     let mut snapshots = Snapshots::new(&battle);
+    menu.start_match(mode, snapshots.current());
     let mut show_probes = false;
+    let mut last_mouse_down = false;
     let mut last = Instant::now();
     let mut accumulated = Duration::ZERO;
 
@@ -191,6 +235,33 @@ fn main() -> Result<(), Box<dyn Error>> {
         #[cfg(not(target_os = "windows"))]
         let interrupted = false;
 
+        let mut start_new_mode: Option<GameMode> = None;
+        let mut applied_prefs = false;
+
+        if size.0 > 0 && size.1 > 0 {
+            let mouse_down = window.get_mouse_down(MouseButton::Left);
+            if mouse_down && !last_mouse_down {
+                if let Some((mx, my)) = window.get_mouse_pos(MouseMode::Clamp) {
+                    let pt = Frame::stage_point((mx, my), size);
+                    match menu.click(pt.x as f32, pt.y as f32) {
+                        MenuEvent::StartMatch(selected) => {
+                            audio.play(audio::SoundEvent::UiClick);
+                            start_new_mode = Some(selected);
+                        }
+                        MenuEvent::ApplySettings(_) => {
+                            audio.play(audio::SoundEvent::UiClick);
+                            applied_prefs = true;
+                        }
+                        MenuEvent::Consumed => {
+                            audio.play(audio::SoundEvent::UiClick);
+                        }
+                        MenuEvent::Ignored => {}
+                    }
+                }
+            }
+            last_mouse_down = mouse_down;
+        }
+
         {
             let mut keys = keyboard.borrow_mut();
             keys.set_window_active(
@@ -198,8 +269,57 @@ fn main() -> Result<(), Box<dyn Error>> {
                 interrupted,
                 held_keys,
             );
-            keys.set_round_frozen(battle.phase().frozen());
-            if keys.take_press(Key::Escape) {
+            keys.set_menu_open(menu.pauses_battle());
+            keys.set_round_frozen(battle.phase().frozen() || menu.pauses_battle());
+            if keys.take_press(Key::F7) {
+                let _ = menu.key(MenuKey::ToggleModes);
+                audio.play(audio::SoundEvent::UiClick);
+            }
+            if keys.take_press(Key::F8) {
+                match menu.key(MenuKey::ToggleSettings) {
+                    MenuEvent::ApplySettings(_) => {
+                        audio.play(audio::SoundEvent::UiClick);
+                        applied_prefs = true;
+                    }
+                    _ => {
+                        audio.play(audio::SoundEvent::UiClick);
+                    }
+                }
+            }
+            if menu.pauses_battle() {
+                if keys.take_press(Key::Escape) {
+                    let _ = menu.key(MenuKey::Escape);
+                    audio.play(audio::SoundEvent::UiClick);
+                }
+                if keys.take_press(Key::Enter) {
+                    match menu.key(MenuKey::Enter) {
+                        MenuEvent::StartMatch(selected) => {
+                            audio.play(audio::SoundEvent::UiClick);
+                            start_new_mode = Some(selected);
+                        }
+                        MenuEvent::ApplySettings(_) => {
+                            audio.play(audio::SoundEvent::UiClick);
+                            applied_prefs = true;
+                        }
+                        _ => {}
+                    }
+                }
+                for (num, key) in [
+                    (1, Key::Key1),
+                    (2, Key::Key2),
+                    (3, Key::Key3),
+                    (4, Key::Key4),
+                ] {
+                    if keys.take_press(key) {
+                        if let MenuEvent::StartMatch(selected) = menu.key(MenuKey::ModeNumber(num))
+                        {
+                            audio.play(audio::SoundEvent::UiClick);
+                            start_new_mode = Some(selected);
+                        }
+                    }
+                }
+                keys.clear_sandbox();
+            } else if keys.take_press(Key::Escape) {
                 break;
             }
             if keys.take_press(Key::F1) | keys.take_press(Key::Tab) {
@@ -210,7 +330,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             let switch_mode = keys.take_press(Key::F2);
             if switch_mode {
-                mode = mode.next();
+                start_new_mode = Some(next_game_mode(mode));
             }
             let switch_pacing = keys.take_toggle(Key::F4);
             if switch_pacing {
@@ -221,36 +341,82 @@ fn main() -> Result<(), Box<dyn Error>> {
             if switch_rules {
                 rules.randomized = !rules.randomized;
             }
-            if switch_mode || switch_pacing || switch_rules {
-                window.set_title(&window_title(mode, pacing, rules.randomized));
+            let switch_mute = keys.take_toggle(Key::F6);
+            if switch_mute {
+                audio.set_muted(!audio.is_muted());
             }
-            if switch_mode | keys.take_press(Key::R) {
+            if applied_prefs {
+                menu.preferences().apply_weapon_pool(&mut battle);
+            }
+            if let Some(new_mode) = start_new_mode {
+                mode = new_mode;
+                match_seed = match_seed.wrapping_add(1);
+                battle = menu
+                    .preferences()
+                    .new_random_battle(mode, None, match_seed)?;
+                if rules.randomized {
+                    rules.start_round(&mut battle);
+                }
+                bots = bots_for_game_mode(mode, menu.preferences().battle_settings());
+                snapshots = Snapshots::new(&battle);
+                menu.start_match(mode, snapshots.current());
+                audio.reset();
+                audio.play(audio::SoundEvent::UiClick);
+                accumulated = Duration::ZERO;
+                keys.reset();
+                keys.set_menu_open(menu.pauses_battle());
+                keys.set_round_frozen(battle.phase().frozen() || menu.pauses_battle());
+                window.set_title(&window_title_text(
+                    mode.label(),
+                    pacing,
+                    rules.randomized || menu.preferences().random_opening,
+                    audio.is_muted(),
+                ));
+            } else if switch_pacing || switch_rules || switch_mute || applied_prefs {
+                window.set_title(&window_title_text(
+                    mode.label(),
+                    pacing,
+                    rules.randomized || menu.preferences().random_opening,
+                    audio.is_muted(),
+                ));
+            }
+            if start_new_mode.is_none() && !menu.pauses_battle() && keys.take_press(Key::R) {
                 battle.restart_round()?;
+                menu.preferences()
+                    .configure_new_round(&mut battle, match_seed);
                 rules.start_round(&mut battle);
-                bots = mode.bots(settings);
+                bots = bots_for_game_mode(mode, menu.preferences().battle_settings());
                 snapshots.advance(&battle);
+                menu.observe_snapshot(snapshots.current());
+                audio.reset();
                 accumulated = Duration::ZERO;
                 keys.reset();
                 keys.set_round_frozen(battle.phase().frozen());
             }
-            let sandbox_changed = if mode == Mode::LaikaDuel {
-                let (loadout, crate_spawned) = keys.apply_duel_sandbox(&mut battle);
-                if loadout {
-                    for bot in bots.iter_mut().flatten() {
-                        bot.reset_loadout();
+            if !menu.pauses_battle() {
+                let sandbox_changed = if mode == GameMode::LaikaDuel {
+                    let (loadout, crate_spawned) = keys.apply_duel_sandbox(&mut battle);
+                    if loadout {
+                        for bot in bots.iter_mut().flatten() {
+                            bot.reset_loadout();
+                        }
                     }
+                    loadout || crate_spawned
+                } else {
+                    keys.apply_sandbox(&mut battle)
+                };
+                if sandbox_changed {
+                    snapshots.refresh_sandbox(&battle);
                 }
-                loadout || crate_spawned
-            } else {
-                keys.apply_sandbox(&mut battle)
-            };
-            if sandbox_changed {
-                snapshots.refresh_sandbox(&battle);
             }
         }
 
-        while accumulated >= TICK_DURATION {
-            let mut inputs = keyboard.borrow_mut().next_tick();
+        if menu.pauses_battle() {
+            accumulated = Duration::ZERO;
+        }
+        while accumulated >= TICK_DURATION && !menu.pauses_battle() {
+            let tank_count = battle.tanks().len();
+            let mut inputs = keyboard.borrow_mut().next_tick_for(tank_count);
             if !battle.phase().frozen() {
                 for (input, bot) in inputs.iter_mut().zip(&mut bots) {
                     if let Some(bot) = bot {
@@ -258,17 +424,22 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
                 }
             }
+            let before_audio = snapshots.current().clone();
             battle.step(&inputs)?;
             let mut keys = keyboard.borrow_mut();
             keys.set_round_frozen(battle.phase().frozen());
             if battle.round_number() != snapshots.current().round_number() {
+                menu.preferences()
+                    .configure_new_round(&mut battle, match_seed);
                 rules.start_round(&mut battle);
-                bots = mode.bots(settings);
+                bots = bots_for_game_mode(mode, menu.preferences().battle_settings());
                 keys.reset();
             } else {
                 rules.spawn_crate_if_due(&mut battle);
             }
             snapshots.advance(&battle);
+            menu.observe_snapshot(snapshots.current());
+            audio::observe_battle_audio(&mut audio, &before_audio, snapshots.current(), &inputs);
             accumulated -= TICK_DURATION;
         }
 
@@ -282,10 +453,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             continue;
         }
         let alpha = pacing.alpha(accumulated);
-        frame.draw(
+        let laika_status = bots.iter().flatten().next().map(LaikaBot::status);
+        frame.draw_with_menu(
             snapshots.frame(alpha),
             show_probes,
-            bots[1].as_ref().map(LaikaBot::status),
+            laika_status,
+            Some(&menu),
             size,
         )?;
         window.update_with_buffer(frame.pixels(), size.0, size.1)?;
@@ -374,8 +547,14 @@ fn held_keys() -> Option<Vec<Key>> {
         (Key::S, b'S'),
         (Key::D, b'D'),
         (Key::Q, b'Q'),
+        (Key::I, b'I'),
+        (Key::J, b'J'),
+        (Key::K, b'K'),
+        (Key::L, b'L'),
         (Key::M, b'M'),
+        (Key::O, b'O'),
         (Key::Space, 0x20),
+        (Key::Enter, 0x0D),
         (Key::Left, 0x25),
         (Key::Up, 0x26),
         (Key::Right, 0x27),
@@ -399,6 +578,9 @@ fn held_keys() -> Option<Vec<Key>> {
         (Key::F3, 0x72),
         (Key::F4, 0x73),
         (Key::F5, 0x74),
+        (Key::F6, 0x75),
+        (Key::F7, 0x76),
+        (Key::F8, 0x77),
     ];
 
     // The high bit is the current key level, independent of focus or queued messages.
@@ -478,7 +660,7 @@ mod tests {
         assert_eq!(pacing.fps(), 25);
         assert_eq!(pacing.alpha(Duration::ZERO), 1.0);
         assert_eq!(pacing.alpha(TICK_DURATION / 2), 1.0);
-        assert!(window_title(Mode::LaikaDuel, pacing, true)
+        assert!(window_title(Mode::LaikaDuel, pacing, true, false)
             .contains("[双Laika] [25Hz原生] [随机道具乱斗]"));
         pacing.toggle();
         assert_eq!(pacing.fps(), 60);
@@ -541,5 +723,47 @@ mod tests {
             .tanks()
             .iter()
             .all(|tank| tank.weapon() == WeaponKind::Bullet && tank.equipment().is_none()));
+    }
+
+    #[test]
+    fn stage_point_maps_scaled_window_center_and_corners() {
+        let center = Frame::stage_point((WIDTH as f32, HEIGHT as f32), (WIDTH * 2, HEIGHT * 2));
+        assert!((center.x - WIDTH as f64 / 2.0).abs() < 1e-4);
+        assert!((center.y - HEIGHT as f64 / 2.0).abs() < 1e-4);
+        let origin = Frame::stage_point((0.0, 0.0), (WIDTH * 2, HEIGHT * 2));
+        assert!(origin.x.abs() < 1e-4 && origin.y.abs() < 1e-4);
+    }
+
+    #[test]
+    fn game_mode_bots_match_participant_counts_and_ai_slots() {
+        let settings = BattleSettings::default();
+        assert_eq!(
+            bots_for_game_mode(GameMode::VersusLaika, settings)
+                .iter()
+                .map(Option::is_some)
+                .collect::<Vec<_>>(),
+            vec![false, true]
+        );
+        assert_eq!(
+            bots_for_game_mode(GameMode::LocalTwo, settings)
+                .iter()
+                .map(Option::is_some)
+                .collect::<Vec<_>>(),
+            vec![false, false]
+        );
+        assert_eq!(
+            bots_for_game_mode(GameMode::LocalThree, settings)
+                .iter()
+                .map(Option::is_some)
+                .collect::<Vec<_>>(),
+            vec![false, false, false]
+        );
+        assert_eq!(
+            bots_for_game_mode(GameMode::LaikaDuel, settings)
+                .iter()
+                .map(Option::is_some)
+                .collect::<Vec<_>>(),
+            vec![true, true]
+        );
     }
 }

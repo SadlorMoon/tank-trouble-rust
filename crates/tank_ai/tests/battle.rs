@@ -340,13 +340,16 @@ fn pursues_an_observed_crate_and_collects_its_weapon() {
     };
     let mut battle = Battle::new_random_round(2, settings, Some(options), 132).unwrap();
     battle.set_enabled_specials(&[WeaponKind::Laser]);
-    for _ in 0..650 {
+    for _ in 0..2000 {
         if !battle.snapshot().crates().is_empty() {
             break;
         }
         battle.step(&[NEUTRAL; 2]).unwrap();
     }
-    assert!(!battle.snapshot().crates().is_empty());
+    assert!(
+        !battle.snapshot().crates().is_empty(),
+        "laser crate did not spawn"
+    );
     let mut bot = LaikaBot::new(BOT, settings);
     let mut collecting = false;
     for _ in 0..240 {
@@ -384,7 +387,7 @@ fn dodges_a_visible_laser_aimer_before_the_player_pulls_the_trigger() {
         &[(0.5, 0.5, 90.0), (5.45, 0.5, 0.0)],
     );
     battle.set_enabled_specials(&[WeaponKind::Laser]);
-    for _ in 0..650 {
+    for _ in 0..2000 {
         if !battle.snapshot().crates().is_empty() {
             break;
         }
@@ -650,7 +653,10 @@ fn remote_pilot_cancels_when_the_stationary_carrier_comes_under_fire() {
             break;
         }
     }
-    assert!(cancelled, "the pilot must release control while the carrier can still dodge");
+    assert!(
+        cancelled,
+        "the pilot must release control while the carrier can still dodge"
+    );
 }
 
 #[test]
@@ -665,9 +671,16 @@ fn shield_carrier_accepts_a_single_intercept_when_the_shield_covers_the_hull() {
     battle.step(&[fire(), NEUTRAL]).unwrap();
     for _ in 0..45 {
         let state = battle.snapshot();
-        if state.equipment().iter().any(|gear| matches!(gear,
-            EquipmentSnapshot::Shield { owner: BOT, impacts_left: 1, .. }))
-        {
+        if state.equipment().iter().any(|gear| {
+            matches!(
+                gear,
+                EquipmentSnapshot::Shield {
+                    owner: BOT,
+                    impacts_left: 1,
+                    ..
+                }
+            )
+        }) {
             assert!(state.tanks()[BOT].alive);
             return;
         }
@@ -738,11 +751,13 @@ fn p0_and_p1_duel_for_three_thousand_ticks_with_all_crate_weapons() {
             let mut next = battle.snapshot();
             let restarted = next.round_number() != snapshot.round_number();
             restarts += usize::from(restarted);
-            if (restarted || next.tick() % 90 == 0)
-                && !next.frozen()
-                && battle.debug_spawn_crate()
+            if (restarted || next.tick() % 90 == 0) && !next.frozen() && battle.debug_spawn_crate()
             {
                 next = battle.snapshot();
+            }
+            if snapshot.tanks().is_empty() || next.tanks().is_empty() {
+                snapshot = next;
+                continue;
             }
             for id in [0, 1] {
                 let before = &snapshot.tanks()[id];

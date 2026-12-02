@@ -503,6 +503,9 @@ mod menus_tests {
                 assert_eq!(state.round_summary(&snapshot), None);
                 for _ in 0..125 {
                     battle.step(&IDLE).unwrap();
+                    if battle.snapshot().frozen() {
+                        break;
+                    }
                 }
                 assert_eq!(
                     state.round_summary(&battle.snapshot()),

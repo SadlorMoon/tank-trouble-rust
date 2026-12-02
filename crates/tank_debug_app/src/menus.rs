@@ -6,7 +6,7 @@ use std::num::NonZeroUsize;
 use tank_core::config::{MOVIEHEIGHT, MOVIEWIDTH};
 use tank_core::crate_pickup::{CRATESPAWNMAZESIZESCALE, CRATESPAWNTIMEBASE, CRATESPAWNTIMERANDOM};
 use tank_core::{
-    Battle, BattleError, BattleSettings, EquipmentKind, GameRng, MazeOptions, Point,
+    Battle, BattleError, BattleSettings, CrateSettings, EquipmentKind, GameRng, MazeOptions, Point,
     RenderSnapshot, SplitMix64, TankId, WeaponKind,
 };
 use tiny_skia::{
@@ -54,7 +54,7 @@ impl CrateSpawnSpeed {
         }
     }
 
-    const fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Quarter => "0.25×",
             Self::Half => "0.5×",
@@ -127,6 +127,7 @@ impl GamePreferences {
     }
 
     /// `reachable` 为 `None` 时计算首箱间隔，否则计算之后的间隔。
+    #[allow(dead_code)]
     pub fn crate_spawn_delay(
         &self,
         rng: &mut impl GameRng,
@@ -152,9 +153,13 @@ impl GamePreferences {
         fixed_maze: Option<MazeOptions>,
         seed: u64,
     ) -> Result<Battle, BattleError> {
-        let mut battle = Battle::new_random_round(
+        let crates = CrateSettings::new(
+            usize::from(self.max_crates),
+            self.crate_spawn_speed.delay_multiplier(),
+        );
+        let mut battle = Battle::new_random_round_with_options(
             mode.participants().len(),
-            self.battle_settings(),
+            self.battle_settings().with_crates(crates),
             fixed_maze,
             seed,
         )?;
@@ -162,11 +167,17 @@ impl GamePreferences {
         Ok(battle)
     }
 
-    /// 在新一局出生后调用一次。开局抽签使用独立于内核的随机流。
-    /// 箱数为 0 时关闭箱子奖池。正数上限与间隔由当前内核的固定规则执行。
-    pub fn configure_new_round(&self, battle: &mut Battle, seed: u64) {
+    /// 仅同步当前局的箱子武器池，不覆盖在场坦克已持有的武器。
+    pub fn apply_weapon_pool(&self, battle: &mut Battle) {
         let weapons: Vec<_> = self.enabled_weapons().collect();
         battle.set_enabled_specials(if self.max_crates == 0 { &[] } else { &weapons });
+    }
+
+    /// 在新一局出生后调用一次。开局抽签使用独立于内核的随机流。
+    /// 箱数为 0 时关闭箱子奖池；正数上限与刷新速率由 `new_random_battle` 传入 `CrateSettings`。
+    pub fn configure_new_round(&self, battle: &mut Battle, seed: u64) {
+        self.apply_weapon_pool(battle);
+        let weapons: Vec<_> = self.enabled_weapons().collect();
         if !self.random_opening || weapons.is_empty() {
             return;
         }
@@ -233,7 +244,7 @@ const LAIKA_ONE: Participant = Participant {
 };
 
 impl GameMode {
-    const CHOICES: [Self; 4] = [
+    pub const CHOICES: [Self; 4] = [
         Self::VersusLaika,
         Self::LocalTwo,
         Self::LocalThree,
@@ -250,7 +261,7 @@ impl GameMode {
         }
     }
 
-    const fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::VersusLaika => "1P 对战 Laika",
             Self::LocalTwo => "2P 本地对战",

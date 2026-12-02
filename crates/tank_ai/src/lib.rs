@@ -335,8 +335,8 @@ impl RoundMemory {
             }
         }
         let threats = Threats::observe(maze, snapshot, tank);
-        let clear_mines = tank.weapon == WeaponKind::Mine
-            && tick.saturating_sub(self.weapon_since) >= 72;
+        let clear_mines =
+            tank.weapon == WeaponKind::Mine && tick.saturating_sub(self.weapon_since) >= 72;
         let ammo_used = snapshot
             .bullets()
             .iter()
@@ -381,7 +381,15 @@ impl RoundMemory {
         {
             if can_press && !dodging && self.status != LaikaStatus::Recovering {
                 if let Some(action) = specials::attack(
-                    maze, snapshot, tank, &targets, &motion, &threats, toro, input, clear_mines,
+                    maze,
+                    snapshot,
+                    tank,
+                    &targets,
+                    &motion,
+                    &threats,
+                    toro,
+                    input,
+                    clear_mines,
                 ) {
                     self.status = if action.fire {
                         LaikaStatus::Firing

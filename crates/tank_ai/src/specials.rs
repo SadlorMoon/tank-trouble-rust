@@ -29,7 +29,9 @@ pub(crate) fn attack(
 ) -> Option<TankInput> {
     match (toro, tank.weapon) {
         (Some(ToroPhase::Ready), _) => ram(maze, tank, targets, motion, threats),
-        (None, WeaponKind::Mine) => lay_mine(maze, snapshot, tank, targets, motion, planned, clear_mines),
+        (None, WeaponKind::Mine) => {
+            lay_mine(maze, snapshot, tank, targets, motion, planned, clear_mines)
+        }
         (None, WeaponKind::RcMissile | WeaponKind::DeathRay) => {
             aimed_launch(maze, tank, targets, motion, threats)
         }
@@ -75,19 +77,18 @@ fn lay_mine(
         }
         escape = next;
     }
-    (clear_mines || targets
-        .iter()
-        .any(|target| {
+    (clear_mines
+        || targets.iter().any(|target| {
             let enemy = target.tank.pose.position;
             let forecast = predict(maze, target, 12.0);
             distance(landing, forecast) < scale * 2.85
                 && (clear(maze, landing, forecast) || clear(maze, pose.position, enemy))
                 && distance(pose.position, enemy) > scale * 0.45
         }))
-        .then_some(TankInput {
-            fire: true,
-            ..planned
-        })
+    .then_some(TankInput {
+        fire: true,
+        ..planned
+    })
 }
 
 fn predict(maze: &Maze, target: &Target<'_>, lead: f64) -> Point {

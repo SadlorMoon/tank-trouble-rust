@@ -3,9 +3,10 @@ use std::{cell::RefCell, rc::Rc};
 use minifb::{InputCallback, Key};
 use tank_core::{Battle, EquipmentKind, TankInput, WeaponKind};
 
-const PLAYER_KEYS: [[Key; 5]; 2] = [
+const PLAYER_KEYS: [[Key; 5]; 3] = [
     [Key::W, Key::S, Key::A, Key::D, Key::Space],
     [Key::Up, Key::Down, Key::Left, Key::Right, Key::M],
+    [Key::I, Key::K, Key::J, Key::L, Key::O],
 ];
 
 const WEAPON_KEYS: [Key; 8] = [
@@ -54,11 +55,12 @@ pub struct Keyboard {
     held: [bool; Key::Count as usize],
     blocked: [bool; Key::Count as usize],
     pressed: [usize; Key::Count as usize],
-    fire_presses: [usize; 2],
-    last_fire: [bool; 2],
+    fire_presses: [usize; 3],
+    last_fire: [bool; 3],
     sandbox: Vec<SandboxAction>,
     window_active: bool,
     round_frozen: bool,
+    menu_open: bool,
 }
 
 impl Default for Keyboard {
@@ -67,11 +69,12 @@ impl Default for Keyboard {
             held: [false; Key::Count as usize],
             blocked: [false; Key::Count as usize],
             pressed: [0; Key::Count as usize],
-            fire_presses: [0; 2],
-            last_fire: [false; 2],
+            fire_presses: [0; 3],
+            last_fire: [false; 3],
             sandbox: Vec::new(),
             window_active: true,
             round_frozen: false,
+            menu_open: false,
         }
     }
 }
@@ -82,10 +85,24 @@ impl Keyboard {
         let Some(blocked) = self.blocked.get_mut(index) else {
             return;
         };
-        let shortcut = matches!(
-            key,
-            Key::Escape | Key::F1 | Key::Tab | Key::F2 | Key::F3 | Key::F4 | Key::F5 | Key::R
-        );
+        let menu_number =
+            self.menu_open && matches!(key, Key::Key1 | Key::Key2 | Key::Key3 | Key::Key4);
+        let shortcut = menu_number
+            || matches!(
+                key,
+                Key::Escape
+                    | Key::Enter
+                    | Key::F1
+                    | Key::Tab
+                    | Key::F2
+                    | Key::F3
+                    | Key::F4
+                    | Key::F5
+                    | Key::F6
+                    | Key::F7
+                    | Key::F8
+                    | Key::R
+            );
         if *blocked || !self.window_active || (self.round_frozen && !shortcut) {
             *blocked = down;
             return;
@@ -103,13 +120,16 @@ impl Keyboard {
             Key::Q if !self.held[Key::Space as usize] => self.queue_fire(0),
             Key::Space | Key::Q => {}
             Key::M => self.queue_fire(1),
+            Key::O => self.queue_fire(2),
             _ => {
-                if let Some(action) = SandboxAction::from_key(key) {
-                    self.sandbox.push(action);
-                } else {
-                    let presses = &mut self.pressed[key as usize];
-                    *presses = presses.saturating_add(1);
+                if !menu_number {
+                    if let Some(action) = SandboxAction::from_key(key) {
+                        self.sandbox.push(action);
+                        return;
+                    }
                 }
+                let presses = &mut self.pressed[key as usize];
+                *presses = presses.saturating_add(1);
             }
         }
     }
@@ -165,6 +185,13 @@ impl Keyboard {
         }
     }
 
+    pub fn set_menu_open(&mut self, open: bool) {
+        if self.menu_open != open {
+            self.reset();
+            self.menu_open = open;
+        }
+    }
+
     pub fn apply_sandbox(&mut self, battle: &mut Battle) -> bool {
         let (loadout, crate_spawned) = self.apply_sandbox_to(battle, 1);
         loadout || crate_spawned
@@ -204,34 +231,47 @@ impl Keyboard {
         )
     }
 
+    pub fn clear_sandbox(&mut self) {
+        self.sandbox.clear();
+    }
+
+    #[cfg(test)]
     pub fn next_tick(&mut self) -> [TankInput; 2] {
+        std::array::from_fn(|player| self.player_tick(player))
+    }
+
+    pub fn next_tick_for(&mut self, count: usize) -> Vec<TankInput> {
+        (0..count.min(PLAYER_KEYS.len()))
+            .map(|player| self.player_tick(player))
+            .collect()
+    }
+
+    fn player_tick(&mut self, player: usize) -> TankInput {
         if !self.window_active || self.round_frozen {
-            return [TankInput::default(); 2];
+            return TankInput::default();
         }
-        std::array::from_fn(|player| {
-            let [forward, backward, left, right, fire] = PLAYER_KEYS[player];
-            let (forward, backward) = self.movement_axis(forward, backward);
-            let (left, right) = self.movement_axis(left, right);
-            let pending = &mut self.fire_presses[player];
-            let held = self.held[fire as usize] || (player == 0 && self.held[Key::Q as usize]);
-            let fire = if *pending == 0 {
-                held
-            } else if self.last_fire[player] {
-                // The core needs a released tick to distinguish two short trigger pulls.
-                false
-            } else {
-                *pending -= 1;
-                true
-            };
-            self.last_fire[player] = fire;
-            TankInput {
-                forward,
-                backward,
-                left,
-                right,
-                fire,
-            }
-        })
+        let [forward, backward, left, right, fire] = PLAYER_KEYS[player];
+        let (forward, backward) = self.movement_axis(forward, backward);
+        let (left, right) = self.movement_axis(left, right);
+        let pending = &mut self.fire_presses[player];
+        let held = self.held[fire as usize] || (player == 0 && self.held[Key::Q as usize]);
+        let fire = if *pending == 0 {
+            held
+        } else if self.last_fire[player] {
+            // The core needs a released tick to distinguish two short trigger pulls.
+            false
+        } else {
+            *pending -= 1;
+            true
+        };
+        self.last_fire[player] = fire;
+        TankInput {
+            forward,
+            backward,
+            left,
+            right,
+            fire,
+        }
     }
 }
 
@@ -520,5 +560,26 @@ mod tests {
             .tanks()
             .iter()
             .all(|tank| tank.equipment() == Some(EquipmentKind::Shield)));
+    }
+
+    #[test]
+    fn menu_open_routes_mode_number_keys_to_presses_instead_of_sandbox() {
+        let mut keyboard = Keyboard::default();
+        keyboard.set_menu_open(true);
+        keyboard.set_round_frozen(true);
+        keyboard.set_key(Key::Key1, true);
+        keyboard.set_key(Key::Key1, false);
+        keyboard.set_key(Key::Key4, true);
+        keyboard.set_key(Key::Key4, false);
+        assert!(keyboard.take_press(Key::Key1));
+        assert!(keyboard.take_press(Key::Key4));
+        assert!(keyboard.sandbox.is_empty());
+
+        keyboard.set_menu_open(false);
+        keyboard.set_round_frozen(false);
+        keyboard.set_key(Key::Key2, true);
+        keyboard.set_key(Key::Key2, false);
+        assert!(!keyboard.take_press(Key::Key2));
+        assert_eq!(keyboard.sandbox.len(), 1);
     }
 }

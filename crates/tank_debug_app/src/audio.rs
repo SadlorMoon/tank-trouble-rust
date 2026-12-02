@@ -588,16 +588,18 @@ impl SoundTracker {
                 ProjectileKind::Fragment if near(shot.opacity, 1.0) => {
                     // The first fade frame remains opaque. Rotation changes on impact and
                     // stays fixed on following frames. New fragments share the blast origin.
-                    if wall_contains(curr, shot.position)
-                        && prev.projectiles().iter().any(|old| {
-                            old.kind == shot.kind
-                                && old.owner == shot.owner
-                                && near(old.opacity, 1.0)
-                                && !near(old.angle_deg, shot.angle_deg)
-                                && moved_toward(old.position, old.velocity, shot.position)
-                                && same_point(old.velocity, shot.velocity)
-                        })
-                    {
+                    let in_wall = wall_contains(curr, shot.position);
+                    if prev.projectiles().iter().any(|old| {
+                        old.kind == shot.kind
+                            && old.owner == shot.owner
+                            && near(old.opacity, 1.0)
+                            && !near(old.angle_deg, shot.angle_deg)
+                            && moved_toward(old.position, old.velocity, shot.position)
+                            && same_point(old.velocity, shot.velocity)
+                            && (in_wall
+                                || (curr.wall_thickness() == 0.0
+                                    && segment_crosses_wall(curr, old.position, shot.position)))
+                    }) {
                         events.push(SoundEvent::FragmentHit);
                     }
                 }
@@ -860,6 +862,41 @@ fn wall_contains(frame: &RenderSnapshot, point: Point) -> bool {
         (coordinate(start.x) - half - 1e-9..=coordinate(end.x) + half + 1e-9).contains(&point.x)
             && (coordinate(start.y) - half - 1e-9..=coordinate(end.y) + half + 1e-9)
                 .contains(&point.y)
+    })
+}
+
+fn segment_crosses_wall(frame: &RenderSnapshot, from: Point, to: Point) -> bool {
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    frame.wall_segments().iter().any(|wall| {
+        let (start, end) = (wall.start(), wall.end());
+        let (min_x, max_x) = (start.x.min(end.x), start.x.max(end.x));
+        let (min_y, max_y) = (start.y.min(end.y), start.y.max(end.y));
+        let (tx0, tx1) = if dx == 0.0 {
+            if (min_x - 1e-9..=max_x + 1e-9).contains(&from.x) {
+                (0.0_f64, 1.0_f64)
+            } else {
+                return false;
+            }
+        } else {
+            let a = (min_x - from.x) / dx;
+            let b = (max_x - from.x) / dx;
+            (a.min(b), a.max(b))
+        };
+        let (ty0, ty1) = if dy == 0.0 {
+            if (min_y - 1e-9..=max_y + 1e-9).contains(&from.y) {
+                (0.0_f64, 1.0_f64)
+            } else {
+                return false;
+            }
+        } else {
+            let a = (min_y - from.y) / dy;
+            let b = (max_y - from.y) / dy;
+            (a.min(b), a.max(b))
+        };
+        let enter = tx0.max(ty0).max(0.0);
+        let exit = tx1.min(ty1).min(1.0);
+        enter <= exit + 1e-9
     })
 }
 
