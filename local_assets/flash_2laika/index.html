@@ -2,50 +2,129 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <title>TankTrouble 原版 4-Laika 大地图对战观战台 (4399 v4.0)</title>
+  <title>TankTrouble 原版 3v3 Laika 团战观战台 (全屏大地图)</title>
   <style>
-    body { margin: 0; font-family: system-ui, -apple-system, "Microsoft YaHei", sans-serif; background: #1e2024; color: #f1f3f5; display: flex; flex-direction: column; align-items: center; padding: 16px; }
-    .bar { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
-    button { background: #374151; color: #fff; border: 1px solid #4b5563; border-radius: 6px; padding: 8px 14px; cursor: pointer; font-size: 14px; }
-    button.active { background: #dc2626; border-color: #f87171; font-weight: 600; }
-    .stage { background: #ffffff; border-radius: 8px; overflow: hidden; box-shadow: 0 10px 30px rgba(0,0,0,0.45); }
-    .tips { max-width: 780px; margin-top: 12px; font-size: 13px; color: #cbd5e1; line-height: 1.7; background: #272b33; padding: 10px 14px; border-radius: 6px; }
-    code { background: #111318; padding: 2px 5px; border-radius: 4px; color: #fbbf24; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: #ffffff;
+      font-family: system-ui, -apple-system, "Microsoft YaHei", sans-serif;
+    }
+    .stage {
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #ffffff;
+    }
+    .stage object,
+    .stage embed {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    .hud-trigger {
+      position: fixed;
+      top: 0;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 9999;
+      padding: 0 24px 10px 24px;
+    }
+    .bar {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+      justify-content: center;
+      background: rgba(24, 26, 32, 0.92);
+      color: #f1f3f5;
+      padding: 8px 14px;
+      border-radius: 0 0 10px 10px;
+      box-shadow: 0 6px 20px rgba(0,0,0,0.35);
+      transform: translateY(-92%);
+      transition: transform 0.2s ease;
+      font-size: 13px;
+    }
+    .hud-trigger:hover .bar,
+    .bar:focus-within {
+      transform: translateY(0);
+    }
+    button {
+      background: #374151;
+      color: #fff;
+      border: 1px solid #4b5563;
+      border-radius: 6px;
+      padding: 5px 11px;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    button.active {
+      background: #dc2626;
+      border-color: #f87171;
+      font-weight: 600;
+    }
+    button.fs-btn {
+      background: #2563eb;
+      border-color: #60a5fa;
+    }
+    .hint-pill {
+      position: fixed;
+      top: 2px;
+      right: 10px;
+      font-size: 11px;
+      color: rgba(100,116,139,0.55);
+      pointer-events: none;
+      z-index: 9998;
+    }
   </style>
 </head>
 <body>
-  <div class="bar">
-    <span>切换版本：</span>
-    <button id="btn4All" class="active" onclick="loadSwf('TankTroublev40_4ai_allweapons.swf', this)">4 Laika 大地图 (100% 盾 + 随机道具)</button>
-    <button id="btnAll" onclick="loadSwf('TankTroublev40_2ai_allweapons.swf', this)">双 Laika 开局随机全道具乱斗</button>
-    <button id="btnNative" onclick="loadSwf('TankTroublev40_2ai.swf', this)">双 Laika 原版普通弹开局</button>
-    <button id="btnOrig" onclick="loadSwf('TankTroublev40.swf', this)">原版 1P vs Laika</button>
+  <div class="hint-pill">鼠标移至顶部可切模式 · 按 F11 全屏</div>
+
+  <div class="hud-trigger">
+    <div class="bar">
+      <button id="btn3v3" class="active" onclick="loadSwf('TankTroublev40_3v3_allweapons.swf', this)">3v3 红蓝团战 (大地图·100%盾·随机道具)</button>
+      <button id="btn4All" onclick="loadSwf('TankTroublev40_4ai_allweapons.swf', this)">4 Laika 混战 (大地图)</button>
+      <button id="btnAll" onclick="loadSwf('TankTroublev40_2ai_allweapons.swf', this)">双 Laika 全道具</button>
+      <button id="btnNative" onclick="loadSwf('TankTroublev40_2ai.swf', this)">双 Laika 原版</button>
+      <button id="btnOrig" onclick="loadSwf('TankTroublev40.swf', this)">原版 1P vs Laika</button>
+      <button class="fs-btn" onclick="toggleFullscreen()">全屏 / 退出 (F11)</button>
+    </div>
   </div>
 
   <div class="stage" id="stage"></div>
 
-  <div class="tips">
-    <strong>说明（基于 100% 原版 4399 SWF 逻辑与素材）：</strong><br/>
-    1. 默认模式为 <b>4 Laika 自动互相对战</b>（红 / 黑 / 绿 / 蓝 4 辆 Laika），每回合固定生成大地图（10~12 × 9~10），且 <b>4 辆车开局 100% 必带护盾 + 随机特殊武器</b>（破片 / 加特林 / 追踪 / 死光 / 地雷 / 遥控），地面箱子高速刷新（含激光 / 蛮牛在内全道具可捡）。<br/>
-    2. 顶部按钮可随时切回双 Laika 或原版 1P 对战，右上角齿轮图标可调原版设置。
-  </div>
-
   <script>
     function loadSwf(file, btn) {
-      document.querySelectorAll('.bar button').forEach(b => b.classList.remove('active'));
+      document.querySelectorAll('.bar button:not(.fs-btn)').forEach(b => b.classList.remove('active'));
       if (btn) btn.classList.add('active');
       const stage = document.getElementById('stage');
       stage.innerHTML = `
-        <object type="application/x-shockwave-flash" data="${file}" width="712" height="490" id="ttGame">
+        <object type="application/x-shockwave-flash" data="${file}" width="100%" height="100%" id="ttGame">
           <param name="movie" value="${file}" />
           <param name="quality" value="high" />
+          <param name="scale" value="showAll" />
           <param name="bgcolor" value="#ffffff" />
           <param name="allowScriptAccess" value="sameDomain" />
-          <embed src="${file}" quality="high" bgcolor="#ffffff" width="712" height="490"
+          <embed src="${file}" quality="high" scale="showAll" bgcolor="#ffffff" width="100%" height="100%"
                  type="application/x-shockwave-flash" allowScriptAccess="sameDomain" />
         </object>`;
     }
-    loadSwf('TankTroublev40_4ai_allweapons.swf', document.getElementById('btn4All'));
+
+    function toggleFullscreen() {
+      if (!document.fullscreenElement) {
+        document.documentElement.requestFullscreen?.().catch(() => {});
+      } else {
+        document.exitFullscreen?.().catch(() => {});
+      }
+    }
+
+    loadSwf('TankTroublev40_3v3_allweapons.swf', document.getElementById('btn3v3'));
   </script>
 </body>
 </html>
