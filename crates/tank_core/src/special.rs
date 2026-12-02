@@ -75,6 +75,7 @@ pub struct ProjectileSnapshot {
     pub angle_deg: f64,
     pub opacity: f64,
     pub homing_active: bool,
+    pub homing_target: Option<TankId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -121,7 +122,7 @@ enum FlightMode {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum HomingPhase {
     Blind(u32),
-    Seeking,
+    Seeking(Option<TankId>),
     Ballistic,
 }
 
@@ -197,7 +198,11 @@ impl Flight {
             velocity: Point::new(0.0, 0.0).offset(self.step, self.mode.substeps() as f64),
             angle_deg,
             opacity,
-            homing_active: matches!(self.mode, FlightMode::Homing(HomingPhase::Seeking)),
+            homing_active: matches!(self.mode, FlightMode::Homing(HomingPhase::Seeking(_))),
+            homing_target: match self.mode {
+                FlightMode::Homing(HomingPhase::Seeking(target)) => target,
+                _ => None,
+            },
         }
     }
 
@@ -213,8 +218,10 @@ impl Flight {
         if matches!(self.mode, FlightMode::Remote { .. }) {
             return self.advance_remote(maze, tanks, hits);
         }
-        if matches!(self.mode, FlightMode::Homing(HomingPhase::Seeking)) {
-            if let Some(target) = homing_target(maze, tanks, self.owner, self.position) {
+        if matches!(self.mode, FlightMode::Homing(HomingPhase::Seeking(_))) {
+            if let Some((target_id, target)) = homing_target(maze, tanks, self.owner, self.position)
+            {
+                self.mode = FlightMode::Homing(HomingPhase::Seeking(Some(target_id)));
                 self.advance_wall_steps(maze, Some(target));
             } else {
                 // 失去目标的这一帧跳过移动，之后按原速度弹道飞行。
@@ -228,7 +235,7 @@ impl Flight {
         }
         if let FlightMode::Homing(HomingPhase::Blind(left)) = self.mode {
             self.mode = FlightMode::Homing(if left == 1 {
-                HomingPhase::Seeking
+                HomingPhase::Seeking(None)
             } else {
                 HomingPhase::Blind(left - 1)
             });
@@ -411,7 +418,12 @@ fn register_hit(tanks: &mut [Tank], hits: &mut Vec<Hit>, owner: TankId, victim: 
     hits.push(Hit { owner, victim });
 }
 
-fn homing_target(maze: &Maze, tanks: &[Tank], owner: TankId, position: Point) -> Option<Point> {
+fn homing_target(
+    maze: &Maze,
+    tanks: &[Tank],
+    owner: TankId,
+    position: Point,
+) -> Option<(TankId, Point)> {
     let cell = maze.cell_at(position)?;
     let distances = maze.homing_distances(cell)?;
     let (_, _, tank_id, target) = tanks
@@ -427,10 +439,11 @@ fn homing_target(maze: &Maze, tanks: &[Tank], owner: TankId, position: Point) ->
         })
         .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(b.2.cmp(&a.2)))?;
     if cell == target {
-        return Some(tanks[tank_id].pose().position);
+        return Some((tank_id, tanks[tank_id].pose().position));
     }
     maze.homing_next(cell, target, &distances)
         .and_then(|next| maze.cell_center(next))
+        .map(|point| (tank_id, point))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1399,7 +1412,10 @@ mod tests {
             tank(&maze, 0, d, 0.0, WeaponKind::Homing),
             tank(&maze, 1, Cell::new(1, 0), 0.0, WeaponKind::Bullet),
         ];
-        assert_eq!(homing_target(&maze, &tanks, 0, start), maze.cell_center(b));
+        assert_eq!(
+            homing_target(&maze, &tanks, 0, start).map(|(_, p)| p),
+            maze.cell_center(b)
+        );
         tanks[0].alive = false;
         assert_eq!(homing_target(&maze, &tanks, 0, start), None);
         let maze = corridor(4);
@@ -1409,12 +1425,12 @@ mod tests {
         ];
         let middle = maze.cell_center(Cell::new(2, 0)).unwrap();
         assert_eq!(
-            homing_target(&maze, &tanks, 0, middle),
+            homing_target(&maze, &tanks, 0, middle).map(|(_, p)| p),
             maze.cell_center(Cell::new(3, 0))
         );
         tanks[1].alive = false;
         assert_eq!(
-            homing_target(&maze, &tanks, 0, middle),
+            homing_target(&maze, &tanks, 0, middle).map(|(_, p)| p),
             maze.cell_center(Cell::new(1, 0))
         );
     }
@@ -1430,7 +1446,7 @@ mod tests {
         let middle = maze.cell_center(Cell::new(3, 0)).unwrap();
         assert_eq!(
             homing_target(&maze, &tanks, 0, middle),
-            maze.cell_center(Cell::new(4, 0))
+            maze.cell_center(Cell::new(4, 0)).map(|p| (2, p))
         );
         let mut missile = Flight {
             owner: 0,
@@ -1438,7 +1454,7 @@ mod tests {
             step: Point::new(0.1, 0.0),
             ticks_left: 10,
             deadly: 0,
-            mode: FlightMode::Homing(HomingPhase::Seeking),
+            mode: FlightMode::Homing(HomingPhase::Seeking(None)),
         };
         tanks.iter_mut().for_each(|tank| tank.alive = false);
         let mut hits = Vec::new();

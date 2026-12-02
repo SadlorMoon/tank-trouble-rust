@@ -596,7 +596,7 @@ impl Canvas<'_> {
     ) {
         let snapshot = frame.snapshot;
         let unit = snapshot.scale() / 50.0;
-        vfx.draw_clouds(self, origin, true);
+        vfx.draw_clouds(self, origin, true, snapshot.tanks().len(), laika);
         for (index, item) in snapshot.crates().iter().enumerate() {
             let scale = frame.crate_scale(item);
             if scale <= 0.0 {

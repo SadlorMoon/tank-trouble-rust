@@ -665,6 +665,7 @@ mod tests {
             angle_deg: 90.0,
             opacity: 1.0,
             homing_active: false,
+            homing_target: None,
         };
         let previous = [shot, ProjectileSnapshot { owner: 1, ..shot }];
         let next = ProjectileSnapshot {
@@ -697,6 +698,7 @@ mod tests {
             angle_deg: 179.0,
             opacity: 1.0,
             homing_active: true,
+            homing_target: None,
         };
         let steered = ProjectileSnapshot {
             position: Point::new(7.0, 3.0),

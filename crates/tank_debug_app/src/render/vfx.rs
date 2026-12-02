@@ -100,6 +100,7 @@ struct Cloud {
     position: Point,
     velocity: Point,
     rgb: u32,
+    team_target: Option<usize>,
     alpha: f64,
     radius: f64,
     growth: f64,
@@ -724,15 +725,27 @@ impl Vfx {
                     scaled(jitter(&mut self.rng), 0.5 * unit),
                 );
                 let offset = translated(backwards, scaled(jitter(&mut self.rng), 2.5 * unit));
-                let rgb = (2 + self.rng.rand_int(4)) * GRAY_STEP;
-                self.clouds.push(cloud(
+                // 严格对齐 homing_missile.as L274-L281：
+                // 追踪弹锁定目标后 50% 尾气变为锁定目标坦克的颜色（targetColor），其余为浅灰。
+                let target_tint = if shot.kind == ProjectileKind::Homing
+                    && shot.homing_active
+                    && self.rng.rand_01() > 0.5
+                {
+                    shot.homing_target
+                } else {
+                    None
+                };
+                let rgb = (6 + self.rng.rand_int(4)) * GRAY_STEP;
+                let mut puff = cloud(
                     translated(shot.position, offset),
                     velocity,
                     unit,
                     rgb,
-                    20.0,
+                    if target_tint.is_some() { 42.0 } else { 24.0 },
                     EXHAUST,
-                ));
+                );
+                puff.team_target = target_tint;
+                self.clouds.push(puff);
             }
         }
         for tank in snapshot.tanks().iter().filter(|tank| tank.alive) {
@@ -868,7 +881,14 @@ impl Vfx {
         }
     }
 
-    pub(super) fn draw_clouds(&self, canvas: &mut Canvas<'_>, origin: Point, ground: bool) {
+    pub(super) fn draw_clouds(
+        &self,
+        canvas: &mut Canvas<'_>,
+        origin: Point,
+        ground: bool,
+        tank_count: usize,
+        laika: bool,
+    ) {
         for cloud in self
             .clouds
             .iter()
@@ -876,15 +896,18 @@ impl Vfx {
         {
             let center = translated(cloud.position, origin);
             let alpha = opacity(cloud.alpha);
+            let rgb = cloud.team_target.map_or(cloud.rgb, |id| {
+                TankColors::player_for(id, tank_count, laika).turret
+            });
             if cloud.style.soft {
                 canvas.radial_disc(
                     center,
                     cloud.radius,
                     &[
-                        (0.0, cloud.rgb, alpha),
-                        (0.26, cloud.rgb, alpha - alpha / 4),
-                        (0.71, cloud.rgb, alpha / 6),
-                        (1.0, cloud.rgb, 0),
+                        (0.0, rgb, alpha),
+                        (0.26, rgb, alpha - alpha / 4),
+                        (0.71, rgb, alpha / 6),
+                        (1.0, rgb, 0),
                     ],
                 );
             } else {
@@ -892,10 +915,10 @@ impl Vfx {
                     center,
                     cloud.radius,
                     &[
-                        (0.0, cloud.rgb, alpha),
-                        (0.55, cloud.rgb, (u16::from(alpha) * 4 / 5) as u8),
-                        (0.84, cloud.rgb, alpha / 3),
-                        (1.0, cloud.rgb, 0),
+                        (0.0, rgb, alpha),
+                        (0.55, rgb, (u16::from(alpha) * 4 / 5) as u8),
+                        (0.84, rgb, alpha / 3),
+                        (1.0, rgb, 0),
                     ],
                 );
             }
@@ -910,7 +933,7 @@ impl Vfx {
         laika: bool,
         tank_count: usize,
     ) {
-        self.draw_clouds(canvas, origin, false);
+        self.draw_clouds(canvas, origin, false, tank_count, laika);
         for spark in &self.sparks {
             let center = translated(spark.position, origin);
             let life = 1.0 - f64::from(spark.age) / f64::from(spark.lifetime);
@@ -1052,6 +1075,7 @@ fn cloud(
         position,
         velocity,
         rgb,
+        team_target: None,
         alpha,
         radius,
         growth: radius * style.growth,
