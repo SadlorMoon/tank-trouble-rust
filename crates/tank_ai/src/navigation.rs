@@ -12,6 +12,16 @@ const DIRECTIONS: [(i32, i32); 8] = [
     (-1, 1),
     (-1, -1),
 ];
+const OPENING_DIRECTIONS: [(i32, i32); 8] = [
+    (-1, 1),
+    (1, 1),
+    (-1, -1),
+    (1, -1),
+    (-1, 0),
+    (1, 0),
+    (0, -1),
+    (0, 1),
+];
 
 pub(crate) struct Navigation {
     maze: Maze,
@@ -63,6 +73,35 @@ impl Navigation {
         path
     }
 
+    /// The opening backtracks down the source distance field. The original
+    /// action stack contains the destination and excludes the starting cell.
+    pub(crate) fn opening_path(&mut self, maze: &Maze, start: Cell, target: Cell) -> Vec<Cell> {
+        let field = self.field(start);
+        let Some(mut remaining) = field.distance_to(target) else {
+            return Vec::new();
+        };
+        let mut path = vec![target];
+        let mut current = target;
+        while current != start {
+            let next = neighbors_in_order(maze, current, OPENING_DIRECTIONS)
+                .filter_map(|(cell, _)| {
+                    let rest = field.distance_to(cell)?;
+                    (rest < remaining).then_some((cell, rest))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            let Some((cell, rest)) = next else {
+                return Vec::new();
+            };
+            if cell != start {
+                path.push(cell);
+            }
+            current = cell;
+            remaining = rest;
+        }
+        path.reverse();
+        path
+    }
+
     pub(crate) fn escape(
         &mut self,
         maze: &Maze,
@@ -95,13 +134,58 @@ impl Navigation {
         path
     }
 
+    pub(crate) fn laika_escape(
+        &mut self,
+        maze: &Maze,
+        start: Cell,
+        sources: &[Cell],
+        steps: usize,
+        avoid_dead_ends: bool,
+    ) -> Vec<Cell> {
+        for &source in sources {
+            self.field(source);
+        }
+        let score = |cell: Cell| {
+            sources
+                .iter()
+                .filter_map(|source| self.fields[&(source.x, source.y)].distance_to(cell))
+                .sum::<f64>()
+                - self.penalty(cell, f64::from(u8::from(avoid_dead_ends)))
+        };
+        let mut path = Vec::with_capacity(steps);
+        let mut current = start;
+        for _ in 0..steps {
+            let mut best = (current, score(current));
+            for (cell, _) in neighbors_in_order(maze, current, OPENING_DIRECTIONS) {
+                let grade = score(cell);
+                if grade > best.1 {
+                    best = (cell, grade);
+                }
+            }
+            path.push(best.0);
+            if best.0 == current {
+                break;
+            }
+            current = best.0;
+        }
+        path
+    }
+
     fn penalty(&self, cell: Cell, weight: f64) -> f64 {
         f64::from(self.penalties.penalty_at(cell).unwrap_or(0)) * weight
     }
 }
 
 fn neighbors(maze: &Maze, from: Cell) -> impl Iterator<Item = (Cell, f64)> + '_ {
-    DIRECTIONS.into_iter().filter_map(move |(dx, dy)| {
+    neighbors_in_order(maze, from, DIRECTIONS)
+}
+
+fn neighbors_in_order(
+    maze: &Maze,
+    from: Cell,
+    directions: [(i32, i32); 8],
+) -> impl Iterator<Item = (Cell, f64)> + '_ {
+    directions.into_iter().filter_map(move |(dx, dy)| {
         let to = Cell::new(
             from.x.checked_add_signed(dx)?,
             from.y.checked_add_signed(dy)?,
