@@ -17,8 +17,8 @@ use super::{color, local, polyline, translated, Canvas, TankColors, WHITE};
 const BLACK: u32 = 0;
 const DUST: u32 = 0xAAAAAA;
 const GRAY_STEP: u32 = 0x111111;
-const TANK_SMOKE_CLOUDS: usize = 10;
-const TANK_FRAGMENTS: usize = 8;
+const TANK_SMOKE_CLOUDS: usize = 15;
+const TANK_FRAGMENTS: usize = 9;
 const FRAG_SMOKE_CLOUDS: usize = 10;
 const MISSILE_IMPACT_CLOUDS: usize = 20;
 const CRATE_DUST_CLOUDS: usize = 20;
@@ -38,12 +38,12 @@ struct CloudStyle {
 }
 
 const EXPLOSION: CloudStyle = CloudStyle {
-    diameter: 11.0,
-    growth: 0.048,
+    diameter: 17.5,
+    growth: 0.052,
     damping: 0.91,
-    fade: (3.6, 1.4),
+    fade: (2.6, 1.1),
     ground: false,
-    soft: true,
+    soft: false,
 };
 const FRAG_SMOKE: CloudStyle = CloudStyle {
     diameter: 5.4,
@@ -64,16 +64,17 @@ const PUFF: CloudStyle = CloudStyle {
     ..LANDING
 };
 const DEBRIS_SMOKE: CloudStyle = CloudStyle {
-    diameter: 2.6,
+    diameter: 3.5,
     damping: 0.9,
-    fade: (3.8, 1.5),
+    fade: (3.4, 1.4),
+    soft: false,
     ..EXPLOSION
 };
 const EXHAUST: CloudStyle = CloudStyle {
-    diameter: 4.0,
-    growth: 0.02,
-    damping: 0.95,
-    fade: (4.0, 4.0),
+    diameter: 5.2,
+    growth: 0.036,
+    damping: 0.96,
+    fade: (2.1, 2.5),
     soft: false,
     ..EXPLOSION
 };
@@ -474,7 +475,7 @@ impl Vfx {
                 velocity,
                 unit,
                 rgb,
-                f64::from(37 + self.rng.rand_int(23)),
+                f64::from(48 + self.rng.rand_int(26)),
                 style,
             );
             if style.soft {
@@ -742,7 +743,7 @@ impl Vfx {
                     velocity,
                     unit,
                     rgb,
-                    if target_tint.is_some() { 42.0 } else { 24.0 },
+                    if target_tint.is_some() { 58.0 } else { 38.0 },
                     EXHAUST,
                 );
                 puff.team_target = target_tint;
@@ -946,8 +947,8 @@ impl Vfx {
                     cloud.radius,
                     &[
                         (0.0, rgb, alpha),
-                        (0.55, rgb, (u16::from(alpha) * 4 / 5) as u8),
-                        (0.84, rgb, alpha / 3),
+                        (0.68, rgb, (u16::from(alpha) * 7 / 8) as u8),
+                        (0.92, rgb, (u16::from(alpha) * 3 / 5) as u8),
                         (1.0, rgb, 0),
                     ],
                 );
@@ -1355,18 +1356,18 @@ impl Canvas<'_> {
                     (1.0, tint, 0),
                 ],
             );
-            // AS1 waveFractions: [0, f1, f2, f3, 250]，f1 线性推进到 60 后重置，对应圆盘内侧白环。
+            // AS1 waveFractions: [0, f1, f2, f3, 250]，f1 线性推进到 60 后重置，对应圆盘内侧柔和白环。
             let phase = f64::from(wave_phase % 30) / 30.0;
-            let peak = (0.14 + 0.36 * phase) as f32;
-            let inner = (peak - 0.12).max(0.0);
-            let outer = (peak + 0.16).min(0.95);
+            let peak = (0.08 + 0.34 * phase) as f32;
+            let inner = (peak - 0.14).max(0.0);
+            let outer = (peak + 0.18).min(0.85);
             self.radial_disc(
                 center,
                 radius,
                 &[
-                    (0.0, WHITE, alpha(28)),
-                    (inner, WHITE, alpha(36)),
-                    (peak, WHITE, alpha(196)),
+                    (0.0, WHITE, alpha(18)),
+                    (inner, WHITE, alpha(24)),
+                    (peak, WHITE, alpha(148)),
                     (outer, WHITE, 0),
                     (1.0, WHITE, 0),
                 ],
@@ -1401,7 +1402,11 @@ impl Canvas<'_> {
         tick: u64,
         impacts: &[Option<tank_core::ShieldImpact>; 2],
     ) {
-        let hex_size = 20.0 * unit;
+        // 原版 eq_shield_graphic.as 在未受击时几乎不显网格，仅在受击涟漪传播时显现细密六边形震动。
+        if !impacts.iter().flatten().any(|hit| hit.age < 12) {
+            return;
+        }
+        let hex_size = 13.5 * unit;
         let row_step = hex_size * 0.85;
         if hex_size <= 1.0 || radius <= 2.0 {
             return;
@@ -1453,9 +1458,15 @@ impl Canvas<'_> {
                     let a = f64::from(k as u32) / 6.0 * std::f64::consts::TAU;
                     Point::new(hx + jx + a.sin() * half, hy + jy + a.cos() * half)
                 });
+                if shake <= 0.0 {
+                    continue;
+                }
+                let ripple = (shake / 5.0).clamp(0.0, 1.0);
+                let fa = (f64::from(fill_alpha) * ripple).round() as u8;
+                let sa = (f64::from(stroke_alpha) * ripple).round() as u8;
                 if let Some(hex) = polyline(&pts, true) {
-                    self.fill(&hex, tint, fill_alpha);
-                    self.stroke(&hex, 0x555555, stroke_alpha, &stroke);
+                    self.fill(&hex, tint, fa);
+                    self.stroke(&hex, WHITE, sa, &stroke);
                 }
             }
         }
@@ -1969,7 +1980,7 @@ mod tests {
             })
             .min()
             .expect("smoke darkens the floor");
-        assert!((0x777777..0xDADADA).contains(&low), "smoke floor {low:06x}");
+        assert!((0x505050..0xDADADA).contains(&low), "smoke floor {low:06x}");
         frame.vfx.debris = debris;
         frame.vfx.clouds = clouds;
         for tick in 1..=30 {
