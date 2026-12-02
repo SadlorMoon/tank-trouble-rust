@@ -92,15 +92,15 @@ impl Keyboard {
                 key,
                 Key::Escape
                     | Key::Enter
-                    | Key::F1
+                    | Key::P
                     | Key::Tab
-                    | Key::F2
-                    | Key::F3
-                    | Key::F4
-                    | Key::F5
-                    | Key::F6
-                    | Key::F7
-                    | Key::F8
+                    | Key::N
+                    | Key::V
+                    | Key::F
+                    | Key::B
+                    | Key::U
+                    | Key::G
+                    | Key::T
                     | Key::R
             );
         if *blocked || !self.window_active || (self.round_frozen && !shortcut) {
@@ -383,7 +383,7 @@ mod tests {
         let keyboard = Rc::new(RefCell::new(Keyboard::default()));
         let mut events = KeyEvents(Rc::clone(&keyboard));
         let mut battle = Battle::new_random_round(2, Default::default(), None, 42).unwrap();
-        for key in [Key::W, Key::Q, Key::F2, Key::C] {
+        for key in [Key::W, Key::Q, Key::N, Key::C] {
             events.set_key_state(key, true);
         }
         tap(&mut events, Key::M);
@@ -404,7 +404,7 @@ mod tests {
         }
         {
             let mut keys = keyboard.borrow_mut();
-            assert!(!keys.take_press(Key::F2));
+            assert!(!keys.take_press(Key::N));
             assert!(!keys.take_press(Key::R));
             assert!(!keys.apply_sandbox(&mut battle));
             assert_eq!(keys.next_tick(), [TankInput::default(); 2]);
@@ -428,7 +428,7 @@ mod tests {
     fn restart_and_freeze_discard_gameplay_until_held_keys_are_released() {
         let mut keys = Keyboard::default();
         let mut battle = Battle::new_random_round(2, Default::default(), None, 42).unwrap();
-        for restart in [Key::F2, Key::R] {
+        for restart in [Key::N, Key::R] {
             for key in [restart, Key::D, Key::Space, Key::Key2] {
                 keys.set_key(key, true);
             }
@@ -484,14 +484,14 @@ mod tests {
     fn shortcuts_consume_down_edges_and_toggle_once_per_distinct_press() {
         let keyboard = Rc::new(RefCell::new(Keyboard::default()));
         let mut events = KeyEvents(Rc::clone(&keyboard));
-        for key in [Key::F1, Key::Tab, Key::F2, Key::R] {
+        for key in [Key::P, Key::Tab, Key::N, Key::R] {
             events.set_key_state(key, true);
             assert!(keyboard.borrow_mut().take_press(key));
             events.set_key_state(key, true);
             assert!(!keyboard.borrow_mut().take_press(key));
             events.set_key_state(key, false);
         }
-        for key in [Key::F3, Key::F4, Key::F5] {
+        for key in [Key::V, Key::F, Key::B, Key::U, Key::G, Key::T] {
             tap(&mut events, key);
             tap(&mut events, key);
             assert!(!keyboard.borrow_mut().take_toggle(key));

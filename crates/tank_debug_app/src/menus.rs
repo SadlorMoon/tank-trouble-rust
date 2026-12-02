@@ -649,7 +649,7 @@ impl MenuFont {
             DRAW_LABEL,
             WIN_LABEL,
             " 0123456789−+",
-            "1-4 Enter Esc F4",
+            "1-4 Enter Esc T",
         ]
         .into_iter()
         .chain(GameMode::CHOICES.map(GameMode::label))
@@ -810,7 +810,7 @@ impl<'a> MenuPainter<'a> {
                 Shortcut::Disabled
             },
         );
-        self.shortcut(MODE_SETTINGS, "F4", 34.0, SETTINGS_LABEL, Shortcut::Hint);
+        self.shortcut(MODE_SETTINGS, "T", 34.0, SETTINGS_LABEL, Shortcut::Hint);
         self.draw_settings_gear(state);
     }
 

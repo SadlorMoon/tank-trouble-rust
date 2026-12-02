@@ -23,13 +23,13 @@ const AI_ACTIONS: [&str; 8] = [
 const P1_CONTROLS: &str = "WASD + 空格 / Q";
 const P2_CONTROLS: &str = "   方向键 + M";
 const P3_CONTROLS: &str = "   IJKL + O";
-const PROBE_CONTROL: &str = "F1 / Tab 探针";
-const MODE_CONTROL: &str = "F2 模式";
+const PROBE_CONTROL: &str = "P / Tab 探针";
+const MODE_CONTROL: &str = "N 模式";
 const OTHER_CONTROLS: &str = "   R 重开";
 const SCORE_SMOKE_TICKS: u64 = 12;
 const EXIT: &str = "   Esc 退出";
-const SPRITES: &str = "   F3 原版贴图";
-const VECTORS: &str = "   F3 矢量";
+const SPRITES: &str = "   V 原版贴图";
+const VECTORS: &str = "   V 矢量";
 const SANDBOX: &str =
     "1 普通弹  2 激光  3 破片  4 加特林  5 追踪  6 遥控  7 死光  8 地雷    9 蛮牛  0 护盾  C 刷箱";
 
@@ -550,6 +550,7 @@ fn load_glyphs(face: &Face<'_>) -> Option<HashMap<char, Glyph>> {
             AI_MODE,
             P1_CONTROLS,
             P2_CONTROLS,
+            P3_CONTROLS,
             PROBE_CONTROL,
             MODE_CONTROL,
             OTHER_CONTROLS,

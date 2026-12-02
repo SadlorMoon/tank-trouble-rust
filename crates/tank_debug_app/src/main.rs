@@ -178,7 +178,7 @@ fn window_title_text(
     };
     let sound = if muted { "静音" } else { "音效开" };
     format!(
-        "坦克对战 [{mode_label}] [{}] [{round}] [{sound}] | F1/Tab探针 F2切模式 F3皮肤 F4帧率 F5乱斗 F6静音 F7菜单 F8设置 R重开",
+        "坦克对战 [{mode_label}] [{}] [{round}] [{sound}] | P/Tab探针 N切模式 V皮肤 F帧率 B乱斗 U静音 G菜单 T设置 R重开",
         pacing.label()
     )
 }
@@ -271,11 +271,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             );
             keys.set_menu_open(menu.pauses_battle());
             keys.set_round_frozen(battle.phase().frozen() || menu.pauses_battle());
-            if keys.take_press(Key::F7) {
+            if keys.take_press(Key::G) {
                 let _ = menu.key(MenuKey::ToggleModes);
                 audio.play(audio::SoundEvent::UiClick);
             }
-            if keys.take_press(Key::F8) {
+            if keys.take_press(Key::T) {
                 match menu.key(MenuKey::ToggleSettings) {
                     MenuEvent::ApplySettings(_) => {
                         audio.play(audio::SoundEvent::UiClick);
@@ -322,26 +322,26 @@ fn main() -> Result<(), Box<dyn Error>> {
             } else if keys.take_press(Key::Escape) {
                 break;
             }
-            if keys.take_press(Key::F1) | keys.take_press(Key::Tab) {
+            if keys.take_press(Key::P) | keys.take_press(Key::Tab) {
                 show_probes = !show_probes;
             }
-            if keys.take_toggle(Key::F3) {
+            if keys.take_toggle(Key::V) {
                 frame.toggle_skin();
             }
-            let switch_mode = keys.take_press(Key::F2);
+            let switch_mode = keys.take_press(Key::N);
             if switch_mode {
                 start_new_mode = Some(next_game_mode(mode));
             }
-            let switch_pacing = keys.take_toggle(Key::F4);
+            let switch_pacing = keys.take_toggle(Key::F);
             if switch_pacing {
                 pacing.toggle();
                 window.set_target_fps(pacing.fps());
             }
-            let switch_rules = keys.take_toggle(Key::F5);
+            let switch_rules = keys.take_toggle(Key::B);
             if switch_rules {
                 rules.randomized = !rules.randomized;
             }
-            let switch_mute = keys.take_toggle(Key::F6);
+            let switch_mute = keys.take_toggle(Key::U);
             if switch_mute {
                 audio.set_muted(!audio.is_muted());
             }
@@ -573,14 +573,14 @@ fn held_keys() -> Option<Vec<Key>> {
         (Key::R, b'R'),
         (Key::Escape, 0x1B),
         (Key::Tab, 0x09),
-        (Key::F1, 0x70),
-        (Key::F2, 0x71),
-        (Key::F3, 0x72),
-        (Key::F4, 0x73),
-        (Key::F5, 0x74),
-        (Key::F6, 0x75),
-        (Key::F7, 0x76),
-        (Key::F8, 0x77),
+        (Key::P, b'P'),
+        (Key::N, b'N'),
+        (Key::V, b'V'),
+        (Key::F, b'F'),
+        (Key::B, b'B'),
+        (Key::U, b'U'),
+        (Key::G, b'G'),
+        (Key::T, b'T'),
     ];
 
     // The high bit is the current key level, independent of focus or queued messages.
