@@ -22,6 +22,7 @@ const AI_ACTIONS: [&str; 8] = [
 ];
 const P1_CONTROLS: &str = "WASD + 空格 / Q";
 const P2_CONTROLS: &str = "   方向键 + M";
+const P3_CONTROLS: &str = "   IJKL + O";
 const PROBE_CONTROL: &str = "F1 / Tab 探针";
 const MODE_CONTROL: &str = "F2 模式";
 const OTHER_CONTROLS: &str = "   R 重开";
@@ -362,6 +363,7 @@ impl Canvas<'_> {
         } else {
             ""
         };
+        let p3 = if three_players { P3_CONTROLS } else { "" };
         let probes = if state.show_probes {
             "显示"
         } else {
@@ -372,7 +374,7 @@ impl Canvas<'_> {
             Some(false) => VECTORS,
             None => "",
         };
-        let controls = format!("{P1_CONTROLS}{p2}{OTHER_CONTROLS}{skin}{EXIT}");
+        let controls = format!("{P1_CONTROLS}{p2}{p3}{OTHER_CONTROLS}{skin}{EXIT}");
         let probe = format!("{PROBE_CONTROL}{probes}");
         self.hud_key_hint(glyphs, 15.0, &probe);
         let mode_width = text_width(glyphs, MODE_CONTROL) * 9.0 + 12.0;

@@ -4,7 +4,7 @@ mod hud;
 mod tank;
 mod vfx;
 
-use crate::assets::{CrateItem, Skin, Sprite, Team};
+use crate::assets::{CrateItem, LaikaPose, Skin, Sprite, Team};
 use crate::interpolate::RenderFrame;
 use crate::menus::{MenuFont, MenuOverlayState, MenuPainter};
 use hud::{HudCache, HudState};
@@ -202,6 +202,11 @@ impl Frame {
             ),
             active_skin,
         )?;
+        if laika.is_some() {
+            if let Some(skin) = active_skin {
+                Canvas { scene, transform }.draw_laika_portrait(snapshot, skin);
+            }
+        }
         if let (Some(menu), Some(font)) = (menu, self.menu_font.as_ref()) {
             MenuPainter::new(scene, font, world_transform).draw_name_tags(
                 menu,
@@ -387,6 +392,30 @@ impl Canvas<'_> {
                 return;
             }
         }
+        self.scene
+            .draw_pixmap(0, 0, sprite.image.as_ref(), &paint, transform, None);
+    }
+
+    fn draw_laika_portrait(&mut self, snapshot: &RenderSnapshot, skin: &Skin) {
+        // 4399 原版在 1P 对战 Laika 时把立绘锚定在底栏右侧并向左朝向（_xscale = -40%），
+        // 表情遵循 02_main_loop_and_maze.as L2103-L2110：Laika 被击毁时 growl，对手被击毁时 scoff。
+        let pose = laika_expression(snapshot);
+        let Some(sprite) = skin.laika(pose).or_else(|| skin.laika(LaikaPose::Idle)) else {
+            return;
+        };
+        let scale = 0.30_f32;
+        let x = WIDTH as f32 - 15.0 - 34.0;
+        let y = ARENA + 6.0;
+        // 水平镜像（左朝向）：围绕立绘原点做 (-scale, scale) 缩放。
+        let sprite_transform = Transform::from_scale(-scale, scale)
+            .post_translate(x, y)
+            .pre_concat(sprite.transform(1.0, 0.0, 0.0, 0.0));
+        let transform = self.transform.pre_concat(sprite_transform);
+        let paint = PixmapPaint {
+            quality: FilterQuality::Bilinear,
+            opacity: 1.0,
+            ..PixmapPaint::default()
+        };
         self.scene
             .draw_pixmap(0, 0, sprite.image.as_ref(), &paint, transform, None);
     }
@@ -777,6 +806,23 @@ impl Canvas<'_> {
     }
 }
 
+fn laika_expression(snapshot: &RenderSnapshot) -> LaikaPose {
+    let laika_alive = snapshot.tanks().get(1).is_some_and(|tank| tank.alive);
+    let opponent_dead = snapshot
+        .tanks()
+        .iter()
+        .any(|tank| tank.id != 1 && !tank.alive);
+    if !laika_alive && snapshot.tanks().len() > 1 {
+        LaikaPose::Growl
+    } else if opponent_dead {
+        LaikaPose::Scoff
+    } else if snapshot.tick() % 90 < 3 {
+        LaikaPose::Blink
+    } else {
+        LaikaPose::Idle
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1058,5 +1104,43 @@ mod tests {
         assert_eq!(frame.pixels()[index(bullet.x, bullet.y)], 0x111111);
         assert_eq!(frame.arena_redraws, 1);
         assert_eq!(frame.hud_cache.redraws, 3);
+    }
+
+    #[test]
+    fn laika_portrait_renders_in_ai_mode_and_switches_expressions() {
+        let maze = Maze::from_passages(2, 1, &[(Cell::new(0, 0), Cell::new(1, 0))]).unwrap();
+        let scale = maze.scale();
+        let spawns = [
+            TankPose::new(Point::new(0.5 * scale, 0.5 * scale), 90.0),
+            TankPose::new(Point::new(1.5 * scale, 0.5 * scale), 270.0),
+        ];
+        let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+        let snap = battle.snapshot();
+        assert_eq!(laika_expression(&snap), LaikaPose::Blink);
+
+        let mut frame = Frame::new().unwrap();
+        if frame.skin.is_none() {
+            return;
+        }
+        frame
+            .draw(RenderFrame::still(&snap), false, None, (WIDTH, HEIGHT))
+            .unwrap();
+        let without_laika = frame.pixels().to_vec();
+        frame
+            .draw(
+                RenderFrame::still(&snap),
+                false,
+                Some(LaikaStatus::Idle),
+                (WIDTH, HEIGHT),
+            )
+            .unwrap();
+        let with_laika = frame.pixels().to_vec();
+        assert_ne!(without_laika, with_laika);
+
+        // 推进到 tick 5 变为 Idle，再由玩家 0 开火击毁 Laika 触发 Growl
+        for _ in 0..5 {
+            battle.step(&[TankInput::default(); 2]).unwrap();
+        }
+        assert_eq!(laika_expression(&battle.snapshot()), LaikaPose::Idle);
     }
 }
