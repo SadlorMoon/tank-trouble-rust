@@ -9,13 +9,14 @@ use tank_core::special::{
     HOMINGSTARTUPTIME, LASERDEADLY, LASERHITCHECKINTERVALS, LASERLIFETIME, LASERSPEED,
     REMOTEHITCHECKINTERVALS,
 };
-use tank_core::{Maze, Point, TankId, TankPose, TankSnapshot, WeaponKind};
+use tank_core::{Maze, Point, TankPose, TankSnapshot, WeaponKind};
 
 use crate::motion::{clear, delta, distance, offset, Motion, ProbeWalls};
 
 pub(crate) const DODGE_TICKS: usize = 28;
 pub(crate) const FRAG_RANGE: f64 = 3.0;
 const LEAD_TICKS: usize = 24;
+const SHOT_RETURN_TICKS: usize = 18;
 pub(crate) const GATLING_FIRST_SHOT: u32 = GATLINGSPINSPEED + GATLING_FIRE_INTERVAL - 1;
 
 pub(crate) struct Target<'a> {
@@ -124,7 +125,11 @@ impl Flight {
             self.position = next;
             return false;
         }
-        if clear(maze, start, next) {
+        let blocked = |point: Point| {
+            maze.hit_wall(point.x, point.y)
+                || (maze.wall_thickness() == 0.0 && !clear(maze, start, point))
+        };
+        if !blocked(next) {
             self.position = next;
             let lookahead = remaining.saturating_sub(1);
             let end = offset(next, self.step, lookahead as f64);
@@ -140,15 +145,15 @@ impl Flight {
         }
         let x_inverted = Point::new(-self.step.x, self.step.y);
         let y_inverted = Point::new(self.step.x, -self.step.y);
-        let x_blocked = !clear(maze, start, offset(start, x_inverted, 1.0));
-        let y_blocked = !clear(maze, start, offset(start, y_inverted, 1.0));
+        let x_blocked = blocked(offset(start, x_inverted, 1.0));
+        let y_blocked = blocked(offset(start, y_inverted, 1.0));
         self.step = match (x_blocked, y_blocked) {
             (true, false) => y_inverted,
             (false, true) => x_inverted,
             _ => Point::new(-self.step.x, -self.step.y),
         };
         let reflected = offset(start, self.step, 1.0);
-        if clear(maze, start, reflected) {
+        if maze.wall_thickness() != 0.0 || !blocked(reflected) {
             self.position = reflected;
         }
         true
@@ -207,28 +212,78 @@ impl<'a> FireControl<'a> {
     }
 
     pub(crate) fn safe_gatling_heading(&self, pose: TankPose) -> bool {
-        [-0.5, -0.25, 0.0, 0.25, 0.5]
+        if !self.muzzle_clear(pose) {
+            return false;
+        }
+        (-4..=4)
             .into_iter()
-            .all(|factor| !matches!(self.trace(pose, factor * GATLING_SPREAD_DEG), Shot::SelfHit))
+            .all(|sample| !self.quick_return(pose, f64::from(sample) * GATLING_SPREAD_DEG / 8.0))
+    }
+
+    pub(crate) fn safe_to_launch(&self, pose: TankPose) -> bool {
+        if self.shooter.weapon == WeaponKind::Gatling {
+            return self.safe_gatling_heading(pose);
+        }
+        self.muzzle_clear(pose) && !matches!(self.trace(pose, 0.0), Shot::SelfHit)
+    }
+
+    fn quick_return(&self, pose: TankPose, spread: f64) -> bool {
+        let mut flight = self.launch(pose, spread);
+        let steps = self.spec.substeps * SHOT_RETURN_TICKS;
+        for i in 0..steps {
+            let from = flight.position;
+            flight.advance(self.maze, steps - i, true);
+            if i >= self.spec.grace_steps
+                && hit_fraction(self.shooter, pose, from, flight.position).is_some()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn launch(&self, pose: TankPose, spread: f64) -> Flight {
+        let scale = self.maze.scale();
+        let barrel = direction_from_angle_deg(pose.angle_deg);
+        let start = offset(pose.position, barrel, scale * BULLET_MUZZLE_OFFSET);
+        let heading = direction_from_angle_deg(pose.angle_deg + spread);
+        let units = scale / 50.0 * self.spec.speed / self.spec.substeps as f64;
+        Flight::new(start, Point::new(heading.x * units, heading.y * units))
+    }
+
+    pub(crate) fn muzzle_clear(&self, pose: TankPose) -> bool {
+        let start = offset(
+            pose.position,
+            direction_from_angle_deg(pose.angle_deg),
+            self.maze.scale() * BULLET_MUZZLE_OFFSET,
+        );
+        clear(self.maze, pose.position, start)
     }
 
     fn trace(&self, pose: TankPose, spread: f64) -> Shot {
         let scale = self.maze.scale();
-        let barrel = direction_from_angle_deg(pose.angle_deg);
-        let start = offset(pose.position, barrel, scale * BULLET_MUZZLE_OFFSET);
-        if !clear(self.maze, pose.position, start) {
+        if !self.muzzle_clear(pose) {
             return Shot::Miss;
         }
-        let heading = direction_from_angle_deg(pose.angle_deg + spread);
-        let units = scale / 50.0 * self.spec.speed / self.spec.substeps as f64;
-        let mut flight = Flight::new(start, Point::new(heading.x * units, heading.y * units));
+        let mut flight = self.launch(pose, spread);
+        if self.shooter.weapon == WeaponKind::Homing {
+            // The unguided phase must clear the muzzle lane before homing can help.
+            let dir = direction_from_angle_deg(pose.angle_deg);
+            if !clear(
+                self.maze,
+                flight.position,
+                offset(flight.position, dir, scale * 0.80),
+            ) {
+                return Shot::Miss;
+            }
+        }
         let steps = self.spec.ticks as usize * self.spec.substeps;
         let mut bounced = false;
         let mut enemy = None;
         for step in 0..steps {
             // A miss against a moving target can leave the shot in play. Rule out
             // a quick return to this pose even after a predicted enemy contact.
-            if enemy.is_some() && step >= self.spec.substeps * 18 {
+            if enemy.is_some() && step >= self.spec.substeps * SHOT_RETURN_TICKS {
                 break;
             }
             let from = flight.position;
@@ -267,7 +322,7 @@ impl<'a> FireControl<'a> {
                 }
                 let contact = offset(from, delta(to, from), time);
                 if self.shooter.weapon == WeaponKind::Frag {
-                    return if blast_reaches(self.maze, contact, pose.position) {
+                    return if !frag_owner_safe(self.maze, contact, self.shooter, pose) {
                         Shot::SelfHit
                     } else {
                         Shot::Enemy(tick as f64)
@@ -302,6 +357,27 @@ fn hit_fraction(tank: &TankSnapshot, pose: TankPose, from: Point, to: Point) -> 
 
 pub(crate) fn blast_reaches(maze: &Maze, origin: Point, position: Point) -> bool {
     distance(origin, position) < maze.scale() * FRAG_RANGE && clear(maze, origin, position)
+}
+
+pub(crate) fn frag_owner_safe(
+    maze: &Maze,
+    origin: Point,
+    tank: &TankSnapshot,
+    pose: TankPose,
+) -> bool {
+    if distance(origin, pose.position) >= maze.scale() * FRAG_RANGE {
+        return true;
+    }
+    // The center can be screened by a corner while part of the hull remains exposed.
+    let (sin, cos) = (pose.angle_deg - tank.pose.angle_deg)
+        .to_radians()
+        .sin_cos();
+    !clear(maze, origin, pose.position)
+        && tank.hull.iter().chain(&tank.turret).all(|&point| {
+            let p = delta(point, tank.pose.position);
+            let rotated = Point::new(p.x * cos - p.y * sin, p.x * sin + p.y * cos);
+            !clear(maze, origin, offset(pose.position, rotated, 1.0))
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -366,15 +442,15 @@ pub(crate) fn trace_threat(
 
 pub(crate) fn ready_to_detonate(
     maze: &Maze,
-    owner: TankId,
-    position: Point,
+    tank: &TankSnapshot,
+    pose: TankPose,
     targets: &[Target<'_>],
     projectiles: &[ProjectileSnapshot],
 ) -> bool {
     projectiles.iter().any(|flight| {
-        flight.owner == owner
+        flight.owner == tank.id
             && flight.kind == ProjectileKind::FragBomb
-            && !blast_reaches(maze, flight.position, position)
+            && frag_owner_safe(maze, flight.position, tank, pose)
             && targets
                 .iter()
                 .any(|target| blast_reaches(maze, flight.position, target.tank.pose.position))

@@ -1,7 +1,7 @@
 use tank_ai::{LaikaBot, LaikaStatus};
 use tank_core::{
     Battle, BattleSettings, Cell, EquipmentKind, EquipmentSnapshot, Maze, MazeOptions, Point,
-    ProjectileKind, TankInput, TankPose, ToroPhase, WeaponKind,
+    ProjectileKind, SplitMix64, TankInput, TankPose, ToroPhase, WeaponKind,
 };
 
 const P1: usize = 0;
@@ -249,6 +249,85 @@ fn backs_out_of_a_dead_end_with_the_gun_facing_the_wall() {
 }
 
 #[test]
+fn leaves_the_retreat_dead_end_even_when_its_bullet_quota_is_full() {
+    let settings = BattleSettings {
+        max_bullets: 1,
+        ..BattleSettings::default()
+    };
+    let mut battle = with_spawns(
+        open_maze(6, 1),
+        settings,
+        &[(0.5, 0.5, 90.0), (5.5, 0.5, 270.0)],
+    );
+    let mut bot = LaikaBot::new(BOT, settings);
+    battle.step(&[NEUTRAL, fire()]).unwrap();
+    for _ in 0..20 {
+        let snapshot = battle.snapshot();
+        assert_eq!(snapshot.tanks()[BOT].live_bullets, 1);
+        let input = bot.input(battle.maze(), &snapshot);
+        battle.step(&[NEUTRAL, input]).unwrap();
+        if battle.tanks()[BOT].pose().position.x < 5.0 * battle.maze().scale() {
+            return;
+        }
+    }
+    panic!("the bot waited at the retreat dead end");
+}
+
+#[test]
+fn turns_to_the_seeded_opening_heading_after_fifteen_idle_frames() {
+    let options = MazeOptions {
+        width: 6,
+        height: 4,
+        open_dead_ends: false,
+    };
+    let settings = BattleSettings::default();
+    let maze = Maze::generate(options, &mut SplitMix64::new(17)).unwrap();
+    let mut battle = with_spawns(maze, settings, &[(3.5, 1.5, -90.0), (1.5, 1.5, 90.0)]);
+    let mut bots = [0, 1].map(|id| LaikaBot::new(id, settings).with_round_start_seed(17));
+    for _ in 0..15 {
+        let snapshot = battle.snapshot();
+        assert!(bots
+            .iter_mut()
+            .all(|bot| bot.input(battle.maze(), &snapshot) == NEUTRAL));
+        battle.step(&[NEUTRAL; 2]).unwrap();
+    }
+    let snapshot = battle.snapshot();
+    assert_eq!(
+        bots[0].input(battle.maze(), &snapshot),
+        TankInput {
+            right: true,
+            ..NEUTRAL
+        }
+    );
+    assert_eq!(
+        bots[1].input(battle.maze(), &snapshot),
+        TankInput {
+            left: true,
+            ..NEUTRAL
+        }
+    );
+}
+
+#[test]
+fn laser_carrier_can_move_before_its_first_aimer_sample() {
+    let mut battle = fixture(open_maze(6, 1), (5.5, 0.5, 270.0), (0.5, 0.5, 270.0));
+    assert!(battle.debug_set_weapon(BOT, WeaponKind::Laser));
+    let snapshot = battle.snapshot();
+    assert!(snapshot.aimers().is_empty());
+    assert!(snapshot.lasers().is_empty());
+    let mut bot = LaikaBot::new(BOT, BattleSettings::default());
+    let input = bot.input(battle.maze(), &snapshot);
+    assert!(input.backward && !input.fire);
+    battle.step(&[NEUTRAL, input]).unwrap();
+    assert!(battle.tanks()[BOT].pose().position.x > snapshot.tanks()[BOT].pose.position.x);
+    assert!(battle
+        .snapshot()
+        .aimers()
+        .iter()
+        .any(|aimer| aimer.owner == BOT));
+}
+
+#[test]
 fn pursues_an_observed_crate_and_collects_its_weapon() {
     let settings = BattleSettings {
         max_bullets: 0,
@@ -276,6 +355,12 @@ fn pursues_an_observed_crate_and_collects_its_weapon() {
         battle.step(&[NEUTRAL, input]).unwrap();
         if battle.tanks()[BOT].weapon() == WeaponKind::Laser {
             assert!(collecting);
+            assert!(!battle
+                .snapshot()
+                .aimers()
+                .iter()
+                .any(|aimer| aimer.owner == BOT));
+            battle.step(&[NEUTRAL; 2]).unwrap();
             assert!(battle
                 .snapshot()
                 .aimers()
@@ -524,6 +609,75 @@ fn both_slots_detonate_frag_only_with_a_clear_enemy_and_safe_owner() {
 }
 
 #[test]
+fn seeded_laser_stops_steering_for_the_trigger_and_beam() {
+    let settings = BattleSettings::default();
+    let mut battle = fixture(open_maze(6, 3), (4.5, 1.5, 0.0), (1.5, 1.5, 60.0));
+    assert!(battle.debug_set_weapon(BOT, WeaponKind::Laser));
+    let mut bot = LaikaBot::new(BOT, settings).with_round_start_seed(42);
+    let mut fired = false;
+    for _ in 0..55 {
+        let before = battle.snapshot();
+        let input = bot.input(battle.maze(), &before);
+        let beam_active = before.lasers().iter().any(|beam| beam.owner == BOT);
+        if !fired && input.fire {
+            assert_eq!(input, fire());
+            fired = true;
+        }
+        if beam_active && before.tanks()[BOT].weapon == WeaponKind::Laser {
+            assert_eq!(input, NEUTRAL);
+        }
+        battle.step(&[NEUTRAL, input]).unwrap();
+    }
+    assert!(fired);
+}
+
+#[test]
+fn remote_pilot_cancels_when_the_stationary_carrier_comes_under_fire() {
+    let settings = BattleSettings::default();
+    let mut battle = fixture(open_maze(8, 3), (0.7, 1.5, 90.0), (2.5, 1.5, 90.0));
+    assert!(battle.debug_set_weapon(BOT, WeaponKind::RcMissile));
+    battle.step(&[fire(), fire()]).unwrap();
+    let mut bot = LaikaBot::new(BOT, settings);
+    let mut cancelled = false;
+    for _ in 0..18 {
+        let before = battle.snapshot();
+        assert!(before.tanks()[BOT].control_locked);
+        let input = bot.input(battle.maze(), &before);
+        let report = battle.step(&[NEUTRAL, input]).unwrap();
+        assert!(report.hits.is_empty());
+        if input.fire && !battle.snapshot().tanks()[BOT].control_locked {
+            cancelled = true;
+            break;
+        }
+    }
+    assert!(cancelled, "the pilot must release control while the carrier can still dodge");
+}
+
+#[test]
+fn shield_carrier_accepts_a_single_intercept_when_the_shield_covers_the_hull() {
+    let settings = BattleSettings::default();
+    let mut battle = fixture(open_maze(7, 3), (1.5, 1.5, 90.0), (4.5, 1.5, 270.0));
+    assert!(battle.set_equipment(BOT, Some(EquipmentKind::Shield)));
+    for _ in 0..25 {
+        battle.step(&[NEUTRAL; 2]).unwrap();
+    }
+    let mut bot = LaikaBot::new(BOT, settings);
+    battle.step(&[fire(), NEUTRAL]).unwrap();
+    for _ in 0..45 {
+        let state = battle.snapshot();
+        if state.equipment().iter().any(|gear| matches!(gear,
+            EquipmentSnapshot::Shield { owner: BOT, impacts_left: 1, .. }))
+        {
+            assert!(state.tanks()[BOT].alive);
+            return;
+        }
+        let input = bot.input(battle.maze(), &state);
+        battle.step(&[NEUTRAL, input]).unwrap();
+    }
+    panic!("the incoming cannon round never reached the shield");
+}
+
+#[test]
 fn sandbox_gatling_reequip_releases_the_old_trigger() {
     let settings = BattleSettings::default();
     let mut battle = fixture(open_maze(6, 2), (1.5, 0.5, 90.0), (4.5, 0.5, 270.0));
@@ -558,13 +712,17 @@ fn p0_and_p1_duel_for_three_thousand_ticks_with_all_crate_weapons() {
     };
     let mut kills = [0; 2];
     let mut pickups = [0; 2];
+    let diagnose = std::env::var_os("TANK_AI_TRACE_STALL").is_some();
     for seed in [17, 42, 119] {
         let mut battle = Battle::new_random_round(2, settings, Some(options), seed).unwrap();
         battle.set_enabled_specials(&WeaponKind::IMPLEMENTED_SPECIALS);
+        assert!(battle.debug_spawn_crate());
         let mut bots = [0, 1].map(|id| LaikaBot::new(id, settings).with_round_start_pause());
         let mut snapshot = battle.snapshot();
         let mut stalled = [0; 2];
         let mut stationary = [0; 2];
+        let mut longest_stall = [0; 2];
+        let mut longest_stationary = [0; 2];
         let mut restarts = 0;
         for _ in 0..3000 {
             let input: [TankInput; 2] =
@@ -577,9 +735,15 @@ fn p0_and_p1_duel_for_three_thousand_ticks_with_all_crate_weapons() {
                     kills[hit.owner] += 1;
                 }
             }
-            let next = battle.snapshot();
+            let mut next = battle.snapshot();
             let restarted = next.round_number() != snapshot.round_number();
             restarts += usize::from(restarted);
+            if (restarted || next.tick() % 90 == 0)
+                && !next.frozen()
+                && battle.debug_spawn_crate()
+            {
+                next = battle.snapshot();
+            }
             for id in [0, 1] {
                 let before = &snapshot.tanks()[id];
                 let after = &next.tanks()[id];
@@ -596,6 +760,24 @@ fn p0_and_p1_duel_for_three_thousand_ticks_with_all_crate_weapons() {
                     && after.alive
                     && !before.control_locked
                     && advance < next.scale() * 0.018;
+                if diagnose && seed == 119 && id == 1 && (2500..=2815).contains(&next.tick()) {
+                    let foe = &snapshot.tanks()[0];
+                    let cell = battle.maze().cell_at(before.pose.position);
+                    let passages = cell.map(|cell| {
+                        battle
+                            .maze()
+                            .reachable_from(cell)
+                            .into_iter()
+                            .filter(|to| battle.maze().has_passage(cell, *to))
+                            .collect::<Vec<_>>()
+                    });
+                    eprintln!(
+                        "tick {} round {} P2 {:?} -> {:?} {:?} input={:?} {:?}=>{:?} lock={} {advance:.3}; P1 {:?} {:?}=>{:?}; cell {cell:?} passages {passages:?} ammo P1/P2={}/{} projectiles={:?} crates={:?}",
+                        next.tick(), snapshot.round_number(), before.pose, after.pose, bots[id].status(),
+                        input[id], before.weapon, after.weapon, before.control_locked, foe.pose, foe.weapon, next.tanks()[0].weapon,
+                        foe.live_bullets, before.live_bullets, snapshot.projectiles(), snapshot.crates()
+                    );
+                }
                 if no_progress && (input[id].forward || input[id].backward) {
                     stalled[id] += 1;
                 } else {
@@ -607,6 +789,8 @@ fn p0_and_p1_duel_for_three_thousand_ticks_with_all_crate_weapons() {
                     next.tick()
                 );
                 stationary[id] = if no_progress { stationary[id] + 1 } else { 0 };
+                longest_stall[id] = longest_stall[id].max(stalled[id]);
+                longest_stationary[id] = longest_stationary[id].max(stationary[id]);
                 assert!(
                     stationary[id] < 300,
                     "slot {id} made no progress at seed {seed}, tick {}",
@@ -614,6 +798,11 @@ fn p0_and_p1_duel_for_three_thousand_ticks_with_all_crate_weapons() {
                 );
             }
             snapshot = next;
+        }
+        if diagnose {
+            eprintln!(
+                "seed {seed} longest stalled movement {longest_stall:?}, longest stationary {longest_stationary:?}, restarts {restarts}"
+            );
         }
         assert_eq!(battle.tick(), 3000);
         assert!(

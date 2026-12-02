@@ -22,6 +22,14 @@ pub(crate) fn distance(a: Point, b: Point) -> f64 {
     (a.x - b.x).hypot(a.y - b.y)
 }
 
+pub(crate) fn dot(a: Point, b: Point) -> f64 {
+    a.x * b.x + a.y * b.y
+}
+
+pub(crate) fn cross(a: Point, b: Point) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
 pub(crate) fn clear(maze: &Maze, from: Point, to: Point) -> bool {
     !maze.hit_wall(to.x, to.y) && maze.wall_entry_fraction(from, to).is_none()
 }
@@ -147,6 +155,14 @@ struct WallBounds {
 
 impl ProbeWalls {
     pub(crate) fn new(maze: &Maze) -> Self {
+        Self::from_maze(maze, false)
+    }
+
+    pub(crate) fn drawn(maze: &Maze) -> Self {
+        Self::from_maze(maze, maze.wall_thickness() != 0.0)
+    }
+
+    fn from_maze(maze: &Maze, round_down: bool) -> Self {
         let (width, height) = maze.dimensions();
         let (width, height) = (width as usize, height as usize);
         let mut walls = Self {
@@ -157,10 +173,17 @@ impl ProbeWalls {
         };
         let cap = maze.wall_thickness() / 2.0;
         let diagonal = Point::new(1.0, 1.0);
+        let coordinates = |p: Point| {
+            if round_down {
+                Point::new(p.x.floor(), p.y.floor())
+            } else {
+                p
+            }
+        };
         for wall in maze.wall_segments() {
             let bounds = WallBounds {
-                min: offset(wall.start(), diagonal, -cap),
-                max: offset(wall.end(), diagonal, cap),
+                min: offset(coordinates(wall.start()), diagonal, -cap),
+                max: offset(coordinates(wall.end()), diagonal, cap),
             };
             let (left, top) = walls.bucket(bounds.min.x, bounds.min.y);
             let (right, bottom) = walls.bucket(bounds.max.x, bounds.max.y);
