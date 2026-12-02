@@ -3,12 +3,14 @@ use tank_core::equipment::ELTOROCHARGETIME;
 use tank_core::special::{FRAGFRAGMENTS, MINEDETONATETIME, MINEFRAGMENTS};
 use tank_core::{
     EquipmentSnapshot, GameRng, MineSnapshot, Point, ProjectileKind, RenderSnapshot, RoundPhase,
-    SplitMix64, TankPose, ToroPhase,
+    SplitMix64, TankPose, ToroPhase, WeaponKind,
 };
 use tiny_skia::{
     FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path, PathBuilder,
     Point as SkPoint, RadialGradient, SpreadMode, Stroke, Transform,
 };
+
+use crate::interpolate::RenderFrame;
 
 use super::{color, local, polyline, translated, Canvas, TankColors, WHITE};
 
@@ -22,7 +24,7 @@ const MISSILE_IMPACT_CLOUDS: usize = 20;
 const CRATE_DUST_CLOUDS: usize = 20;
 const CRATE_PUFF_CLOUDS: usize = 10;
 const MISSILE_SMOKE_CLOUDS: usize = 5;
-const TORO_SNORTS: usize = 15;
+const TORO_SNORTS: usize = 7;
 const AIMER_SEGMENTS: usize = 100;
 
 #[derive(Clone, Copy)]
@@ -32,21 +34,29 @@ struct CloudStyle {
     damping: f64,
     fade: (f64, f64),
     ground: bool,
+    soft: bool,
 }
 
 const EXPLOSION: CloudStyle = CloudStyle {
-    diameter: 15.0,
-    growth: 0.02,
-    damping: 0.93,
-    fade: (3.0, 2.0),
+    diameter: 11.0,
+    growth: 0.048,
+    damping: 0.91,
+    fade: (3.6, 1.4),
     ground: false,
+    soft: true,
+};
+const FRAG_SMOKE: CloudStyle = CloudStyle {
+    diameter: 5.4,
+    fade: (5.5, 1.5),
+    ..EXPLOSION
 };
 const LANDING: CloudStyle = CloudStyle {
     diameter: 10.0,
+    growth: 0.02,
     damping: 0.85,
     fade: (4.0, 2.0),
     ground: true,
-    ..EXPLOSION
+    soft: false,
 };
 const PUFF: CloudStyle = CloudStyle {
     diameter: 15.0,
@@ -54,23 +64,32 @@ const PUFF: CloudStyle = CloudStyle {
     ..LANDING
 };
 const DEBRIS_SMOKE: CloudStyle = CloudStyle {
-    diameter: 3.0,
+    diameter: 2.6,
     damping: 0.9,
-    fade: (3.0, 3.0),
+    fade: (3.8, 1.5),
     ..EXPLOSION
 };
 const EXHAUST: CloudStyle = CloudStyle {
     diameter: 4.0,
+    growth: 0.02,
     damping: 0.95,
     fade: (4.0, 4.0),
+    soft: false,
     ..EXPLOSION
 };
 const SNORT: CloudStyle = CloudStyle {
-    growth: 0.05,
+    diameter: 6.0,
+    growth: 0.065,
     damping: 0.85,
     fade: (10.0, 10.0),
     ground: true,
-    ..EXHAUST
+    soft: true,
+};
+const TORO_EXHAUST: CloudStyle = CloudStyle {
+    diameter: 7.0,
+    damping: 0.83,
+    fade: (8.2, 1.4),
+    ..SNORT
 };
 const MUZZLE_SMOKE: CloudStyle = CloudStyle {
     fade: (9.0, 4.0),
@@ -115,14 +134,12 @@ impl Debris {
         let direction = rng.rand_01() * std::f64::consts::TAU;
         let speed = (1.0 + rng.rand_01() * 3.0) * unit / 1.5;
         let velocity = Point::new(direction.cos() * speed, direction.sin() * speed);
-        let mut corners =
-            [(); 4].map(|()| Point::new(f64::from(rng.rand_int(10)), f64::from(rng.rand_int(10))));
-        let centroid = corners
-            .iter()
-            .copied()
-            .fold(Point::new(0.0, 0.0), translated);
-        corners = corners.map(|point| delta(point, scaled(centroid, 0.25)));
-        corners.sort_by(|a, b| a.y.atan2(a.x).total_cmp(&b.y.atan2(b.x)));
+        let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(x, y)| {
+            Point::new(
+                x * (0.43 + rng.rand_01() * 1.65),
+                y * (0.36 + rng.rand_01() * 1.03),
+            )
+        });
         Self {
             owner,
             track: rng.rand_01() > 0.4,
@@ -135,7 +152,7 @@ impl Debris {
             angle: f64::from(rng.rand_int(360)),
             spin: signed(rng) * 60.0,
             age: 0,
-            alpha: 100.0,
+            alpha: 70.0,
             active: true,
         }
     }
@@ -169,10 +186,7 @@ impl Debris {
             self.velocity = scaled(self.velocity, 0.97);
             self.spin *= 0.97;
         }
-        if !self.active
-            || self.age >= 100
-            || (self.velocity.x.abs() < 0.5 && self.velocity.y.abs() < 0.5)
-        {
+        if !self.active || self.age >= 100 || magnitude(self.velocity) < 0.6 * unit {
             self.alpha -= 5.0;
         }
     }
@@ -196,13 +210,40 @@ struct Flash {
     lifetime: u8,
 }
 
+#[derive(Clone, Copy)]
+enum SparkColor {
+    Team(usize),
+    Charcoal,
+    Ember,
+}
+
+struct Spark {
+    position: Point,
+    velocity: Point,
+    radius: f64,
+    color: SparkColor,
+    age: u8,
+    lifetime: u8,
+}
+
+impl Spark {
+    fn tick(&mut self) -> bool {
+        self.age += 1;
+        self.position = translated(self.position, self.velocity);
+        self.velocity = scaled(self.velocity, 0.89);
+        self.age < self.lifetime
+    }
+}
+
 pub(super) struct Vfx {
     previous: Option<RenderSnapshot>,
     clouds: Vec<Cloud>,
     debris: Vec<Debris>,
     flashes: Vec<Flash>,
+    sparks: Vec<Spark>,
+    mine_blink_started: Vec<Option<u64>>,
+    last_shots: Vec<Option<(WeaponKind, u64)>>,
     rng: SplitMix64,
-    aimer_frame: u64,
     shake: f64,
     offset: Point,
 }
@@ -214,8 +255,10 @@ impl Default for Vfx {
             clouds: Vec::new(),
             debris: Vec::new(),
             flashes: Vec::new(),
+            sparks: Vec::new(),
+            mine_blink_started: Vec::new(),
+            last_shots: Vec::new(),
             rng: SplitMix64::new(0x4399),
-            aimer_frame: 0,
             shake: 0.0,
             offset: Point::new(0.0, 0.0),
         }
@@ -224,9 +267,6 @@ impl Default for Vfx {
 
 impl Vfx {
     pub(super) fn update(&mut self, snapshot: &RenderSnapshot) {
-        if !snapshot.frozen() {
-            self.aimer_frame = self.aimer_frame.wrapping_add(1);
-        }
         if self.previous.as_ref() == Some(snapshot) {
             return;
         }
@@ -237,24 +277,35 @@ impl Vfx {
             self.clouds.clear();
             self.debris.clear();
             self.flashes.clear();
+            self.sparks.clear();
+            self.mine_blink_started.clear();
+            self.last_shots.clear();
+            self.last_shots.resize(snapshot.tanks().len(), None);
+            self.update_mine_timers(None, snapshot);
             self.shake = 0.0;
             self.offset = Point::new(0.0, 0.0);
+            self.rng = SplitMix64::new(0x4399);
             self.previous = Some(snapshot.clone());
             return;
         };
 
         let unit = snapshot.scale() / 50.0;
-        let elapsed = snapshot.tick() - previous.tick();
+        let active_ticks = effect_tick(snapshot).saturating_sub(effect_tick(&previous));
+        self.update_mine_timers(Some(&previous), snapshot);
+        self.last_shots.resize(snapshot.tanks().len(), None);
+        for tank in snapshot.tanks() {
+            let shot = &mut self.last_shots[tank.id];
+            if !tank.alive || shot.is_some_and(|(weapon, _)| weapon != tank.weapon) {
+                *shot = None;
+            }
+        }
         if !previous.frozen() {
-            // A set of skipped draws can straddle the start of the freeze.
-            let frozen_ticks = match snapshot.phase() {
-                RoundPhase::Frozen { ticks_left } => 1 + FROZEN_TICKS - ticks_left,
-                RoundPhase::Reset { ticks_left } => 1 + FROZEN_TICKS + RESET_TICKS - ticks_left,
-                _ => 0,
-            };
-            let active_ticks = elapsed.saturating_sub(u64::from(frozen_ticks));
             for _ in 0..active_ticks {
-                if self.clouds.is_empty() && self.debris.is_empty() && self.flashes.is_empty() {
+                if self.clouds.is_empty()
+                    && self.debris.is_empty()
+                    && self.flashes.is_empty()
+                    && self.sparks.is_empty()
+                {
                     break;
                 }
                 self.advance_particles(snapshot, unit);
@@ -262,18 +313,63 @@ impl Vfx {
             let old_shake = self.shake;
             self.shake = (self.shake - 0.5 * active_ticks as f64).max(0.0);
             self.transitions(&previous, snapshot, unit);
-            if !snapshot.frozen() && elapsed > 0 {
+            if active_ticks > 0 && !snapshot.frozen() {
                 self.emit_continuous(&previous, snapshot, unit);
             }
             if active_ticks > 0 || self.shake != old_shake {
-                let range = self.shake.ceil() as u32;
-                self.offset = Point::new(
-                    f64::from(self.rng.rand_int(range)) - self.shake / 2.0,
-                    f64::from(self.rng.rand_int(range)) - self.shake / 2.0,
-                );
+                let mut shake_rng = SplitMix64::new(effect_tick(snapshot) ^ 0xB9B3);
+                self.offset = scaled(jitter(&mut shake_rng), self.shake / 2.0);
             }
         }
         self.previous = Some(snapshot.clone());
+    }
+
+    fn update_mine_timers(&mut self, previous: Option<&RenderSnapshot>, snapshot: &RenderSnapshot) {
+        let tick = effect_tick(snapshot);
+        let previous_tick = previous.map_or(tick, effect_tick);
+        let old_mines = previous.map_or(&[][..], RenderSnapshot::mines);
+        // Once the warning light activates, match settled mines in creation order.
+        let mut old = old_mines
+            .iter()
+            .zip(self.mine_blink_started.iter().copied());
+        self.mine_blink_started = snapshot
+            .mines()
+            .iter()
+            .map(|mine| {
+                (mine.deadly_delay <= 1).then(|| {
+                    let mut candidates = old.clone();
+                    let matched = candidates.find(|(prior, _)| {
+                        prior.owner == mine.owner
+                            && prior.position == mine.position
+                            && prior.angle_deg == mine.angle_deg
+                            && prior.detonation_left.is_none_or(|left| {
+                                mine.detonation_left.is_some_and(|new| new <= left)
+                            })
+                    });
+                    if let Some((prior, started)) = matched {
+                        old = candidates;
+                        let delay = u64::from(prior.deadly_delay.saturating_sub(1));
+                        return started.unwrap_or((previous_tick + delay).min(tick));
+                    }
+                    tick
+                })
+            })
+            .collect();
+    }
+
+    pub(super) fn mine_active_ticks(&self, index: usize, snapshot: &RenderSnapshot) -> Option<u32> {
+        let started = self.mine_blink_started[index]?;
+        Some((effect_tick(snapshot).saturating_sub(started) % 20) as u32)
+    }
+
+    pub(super) fn shot_age(
+        &self,
+        snapshot: &RenderSnapshot,
+        owner: usize,
+        weapon: WeaponKind,
+    ) -> Option<u64> {
+        let (fired_weapon, tick) = self.last_shots[owner]?;
+        (fired_weapon == weapon).then(|| effect_tick(snapshot).saturating_sub(tick))
     }
 
     pub(super) fn screen_offset(&self, scale: f32) -> (i32, i32) {
@@ -286,20 +382,21 @@ impl Vfx {
 
     fn advance_particles(&mut self, snapshot: &RenderSnapshot, unit: f64) {
         self.clouds.retain_mut(|cloud| cloud.tick(&mut self.rng));
+        self.sparks.retain_mut(Spark::tick);
         self.flashes.retain_mut(|flash| {
             flash.age += 1;
             flash.age < flash.lifetime
         });
         for fragment in &mut self.debris {
-            if fragment.active && !(fragment.age + 1).is_multiple_of(3) {
+            if fragment.active && fragment.age.is_multiple_of(3) {
                 let velocity = scaled(jitter(&mut self.rng), 0.5 * unit);
-                let rgb = self.rng.rand_int(4) * GRAY_STEP;
+                let rgb = (7 + self.rng.rand_int(4)) * GRAY_STEP;
                 self.clouds.push(cloud(
                     fragment.position,
                     velocity,
                     unit,
                     rgb,
-                    30.0,
+                    20.0,
                     DEBRIS_SMOKE,
                 ));
             }
@@ -349,7 +446,8 @@ impl Vfx {
 
     fn burst(&mut self, center: Point, unit: f64, count: usize, style: CloudStyle) {
         for _ in 0..count {
-            let velocity = scaled(jitter(&mut self.rng), unit);
+            let speed = if style.ground { unit } else { 2.15 * unit };
+            let velocity = scaled(jitter(&mut self.rng), speed);
             let (position, rgb) = if style.ground {
                 let drift = scaled(jitter(&mut self.rng), unit);
                 let spread = Point::new(
@@ -364,11 +462,50 @@ impl Vfx {
                     velocity.y * f64::from(1 + self.rng.rand_int(6))
                         + unit * (f64::from(self.rng.rand_int(2)) - 1.0),
                 );
-                (translated(center, offset), self.rng.rand_int(4) * GRAY_STEP)
+                (
+                    translated(center, offset),
+                    (5 + self.rng.rand_int(6)) * GRAY_STEP,
+                )
             };
-            let alpha = f64::from(40 + self.rng.rand_int(20));
-            self.clouds
-                .push(cloud(position, velocity, unit, rgb, alpha, style));
+            let mut cloud = cloud(
+                position,
+                velocity,
+                unit,
+                rgb,
+                f64::from(37 + self.rng.rand_int(23)),
+                style,
+            );
+            if style.soft {
+                let size = 0.48 + self.rng.rand_01() * 0.73;
+                cloud.radius *= size;
+                cloud.growth *= size;
+            }
+            self.clouds.push(cloud);
+        }
+    }
+
+    fn scatter(&mut self, center: Point, owner: usize, unit: f64, count: u8) {
+        let rotation = self.rng.rand_01();
+        for index in 0..count {
+            let angle = std::f64::consts::TAU
+                * (rotation + (f64::from(index) + self.rng.rand_01()) / f64::from(count));
+            let heading = Point::new(angle.cos(), angle.sin());
+            let speed = (2.1 + self.rng.rand_01() * 5.8) * unit;
+            let reach = (2.0 + self.rng.rand_01() * 15.0) * unit;
+            self.sparks.push(Spark {
+                position: translated(center, scaled(heading, reach)),
+                velocity: scaled(heading, speed),
+                radius: (0.35 + 0.98 * self.rng.rand_01().powi(2)) * unit,
+                color: if index.is_multiple_of(4) {
+                    SparkColor::Charcoal
+                } else if index.is_multiple_of(7) {
+                    SparkColor::Ember
+                } else {
+                    SparkColor::Team(owner)
+                },
+                age: 0,
+                lifetime: 9 + self.rng.rand_int(11) as u8,
+            });
         }
     }
 
@@ -395,7 +532,7 @@ impl Vfx {
                 })
             {
                 burst_points.push((shot.owner, shot.position));
-                self.explosion_flash(shot.position, unit, FRAG_SMOKE_CLOUDS);
+                self.explosion_flash(shot.position, shot.owner, unit, FRAG_SMOKE_CLOUDS, 40);
             }
         }
 
@@ -413,7 +550,7 @@ impl Vfx {
                 continue;
             }
             if old.kind != ProjectileKind::FragBomb {
-                self.explosion_flash(old.position, unit, MISSILE_IMPACT_CLOUDS);
+                self.explosion_flash(old.position, old.owner, unit, MISSILE_IMPACT_CLOUDS, 16);
             } else if elapsed > 1 && !burst_points.iter().any(|&(owner, _)| owner == old.owner) {
                 let fragments = |state: &RenderSnapshot| {
                     state
@@ -425,7 +562,7 @@ impl Vfx {
                         .count()
                 };
                 if fragments(snapshot) > fragments(previous) {
-                    self.explosion_flash(old.position, unit, FRAG_SMOKE_CLOUDS);
+                    self.explosion_flash(old.position, old.owner, unit, FRAG_SMOKE_CLOUDS, 40);
                 }
             }
         }
@@ -435,24 +572,35 @@ impl Vfx {
                     .is_some_and(|left| u64::from(left) <= elapsed)
                     && !burst_points.contains(&(mine.owner, mine.position))
             }) {
-                self.explosion_flash(mine.position, unit, FRAG_SMOKE_CLOUDS);
+                self.explosion_flash(mine.position, mine.owner, unit, FRAG_SMOKE_CLOUDS, 40);
             }
         }
     }
 
-    fn explosion_flash(&mut self, center: Point, unit: f64, count: usize) {
-        self.burst(center, unit, count, EXPLOSION);
+    fn explosion_flash(
+        &mut self,
+        center: Point,
+        owner: usize,
+        unit: f64,
+        clouds: usize,
+        sparks: u8,
+    ) {
+        self.burst(center, unit, clouds, FRAG_SMOKE);
+        self.scatter(center, owner, unit, sparks);
         self.flashes.push(Flash {
             position: center,
             muzzle_angle: None,
-            radius: 10.0 * unit,
+            radius: 5.2 * unit,
             age: 0,
-            lifetime: 4,
+            lifetime: 3,
         });
         self.kick();
     }
 
     fn muzzle_flashes(&mut self, previous: &RenderSnapshot, snapshot: &RenderSnapshot, unit: f64) {
+        if previous.tick() == snapshot.tick() {
+            return;
+        }
         let old: Vec<_> = shots(previous).collect();
         let mut matched = vec![false; old.len()];
         let elapsed = snapshot.tick().saturating_sub(previous.tick()).max(1) as f64;
@@ -494,11 +642,25 @@ impl Vfx {
             // A missing match far from the muzzle is an old shot with ambiguous identity.
             if distance(shot.position, muzzle) <= (magnitude(shot.velocity) + 2.0 * unit) * elapsed
             {
+                let weapon = match shot.kind {
+                    None => Some(WeaponKind::Bullet),
+                    Some(ProjectileKind::FragBomb) => Some(WeaponKind::Frag),
+                    Some(ProjectileKind::Gatling) => Some(WeaponKind::Gatling),
+                    _ => None,
+                };
+                if let Some(weapon) = weapon.filter(|&weapon| owner.weapon == weapon && owner.alive)
+                {
+                    self.last_shots[owner.id] = Some((weapon, effect_tick(snapshot)));
+                }
                 self.muzzle(muzzle, pose.angle_deg, unit);
             }
         }
         for laser in snapshot.lasers() {
-            if previous.lasers().iter().all(|old| old.owner != laser.owner) {
+            if previous
+                .lasers()
+                .iter()
+                .all(|old| old.owner != laser.owner || old.points.is_empty())
+            {
                 if let Some(tank) = snapshot.tanks().iter().find(|tank| tank.id == laser.owner) {
                     if let Some(&muzzle) = laser.points.first() {
                         self.muzzle(muzzle, tank.pose.angle_deg, unit);
@@ -525,6 +687,30 @@ impl Vfx {
     }
 
     fn emit_continuous(&mut self, previous: &RenderSnapshot, snapshot: &RenderSnapshot, unit: f64) {
+        for shot in snapshot
+            .projectiles()
+            .iter()
+            .filter(|shot| matches!(shot.kind, ProjectileKind::Gatling | ProjectileKind::Homing))
+        {
+            let is_missile = shot.kind == ProjectileKind::Homing;
+            let reach = if is_missile { 5.0 } else { 2.0 };
+            let tail = local(shot.position, shot.angle_deg, unit, 0.0, reach);
+            self.sparks.push(Spark {
+                position: translated(tail, scaled(jitter(&mut self.rng), 0.75 * unit)),
+                velocity: translated(
+                    scaled(shot.velocity, -0.24),
+                    scaled(jitter(&mut self.rng), 0.48 * unit),
+                ),
+                radius: if is_missile { 1.55 * unit } else { 0.9 * unit },
+                color: if is_missile && snapshot.tick().is_multiple_of(2) {
+                    SparkColor::Team(shot.owner)
+                } else {
+                    SparkColor::Ember
+                },
+                age: 0,
+                lifetime: if is_missile { 7 } else { 4 },
+            });
+        }
         for shot in snapshot.projectiles().iter().filter(|shot| {
             matches!(
                 shot.kind,
@@ -550,6 +736,35 @@ impl Vfx {
             }
         }
         for tank in snapshot.tanks().iter().filter(|tank| tank.alive) {
+            let toro = snapshot
+                .equipment()
+                .iter()
+                .find_map(|equipment| match *equipment {
+                    EquipmentSnapshot::ElToro {
+                        owner,
+                        phase,
+                        horns,
+                        ..
+                    } if owner == tank.id => Some((phase, horns)),
+                    _ => None,
+                });
+            match toro {
+                Some((ToroPhase::Running { ticks_left }, _)) => {
+                    self.toro_exhaust(tank.pose, unit, ticks_left);
+                    continue;
+                }
+                Some((ToroPhase::Charging { ticks_left }, horns))
+                    if ticks_left == ELTOROCHARGETIME - 2 =>
+                {
+                    self.snort(
+                        between(horns[0], horns[1], 0.5),
+                        tank.pose.angle_deg,
+                        unit,
+                        TORO_SNORTS,
+                    );
+                }
+                _ => {}
+            }
             if let Some(old) = previous
                 .tanks()
                 .iter()
@@ -558,22 +773,6 @@ impl Vfx {
                 let motion = delta(tank.pose.position, old.pose.position);
                 if magnitude(motion) > 0.05 * unit {
                     self.track_dust(tank.pose, motion, unit);
-                }
-            }
-        }
-        for &equipment in snapshot.equipment() {
-            if let EquipmentSnapshot::ElToro {
-                owner,
-                phase: ToroPhase::Charging { ticks_left },
-                horns,
-                ..
-            } = equipment
-            {
-                if ticks_left > ELTOROCHARGETIME - 5 {
-                    if let Some(tank) = snapshot.tanks().iter().find(|tank| tank.id == owner) {
-                        let nose = between(horns[0], horns[1], 0.5);
-                        self.snort(nose, tank.pose.angle_deg, unit);
-                    }
                 }
             }
         }
@@ -589,8 +788,8 @@ impl Vfx {
         }
     }
 
-    fn snort(&mut self, center: Point, angle: f64, unit: f64) {
-        for _ in 0..TORO_SNORTS {
+    fn snort(&mut self, center: Point, angle: f64, unit: f64, count: usize) {
+        for _ in 0..count {
             let side = if self.rng.rand_01() > 0.5 { 1.0 } else { -1.0 };
             let position = local(center, angle, unit, 3.125 * side, 3.125);
             let direction = local(
@@ -601,9 +800,42 @@ impl Vfx {
                 0.0,
             );
             let velocity = translated(direction, scaled(jitter(&mut self.rng), unit));
-            let rgb = (6 + self.rng.rand_int(4)) * GRAY_STEP;
+            let rgb = if self.rng.rand_01() > 0.35 {
+                WHITE
+            } else {
+                0xC5CED7
+            };
             self.clouds
-                .push(cloud(position, velocity, unit, rgb, 20.0, SNORT));
+                .push(cloud(position, velocity, unit, rgb, 58.0, SNORT));
+        }
+    }
+
+    fn toro_exhaust(&mut self, pose: TankPose, unit: f64, ticks_left: u32) {
+        let strong = ticks_left.is_multiple_of(3);
+        let alpha = if strong { 66.0 } else { 30.0 };
+        for side in [-1.0, 1.0] {
+            let position = local(pose.position, pose.angle_deg, unit, 5.9 * side, 10.4);
+            let velocity = local(Point::new(0.0, 0.0), pose.angle_deg, unit, side, 4.8);
+            let velocity = translated(velocity, scaled(jitter(&mut self.rng), 0.7 * unit));
+            self.clouds.push(cloud(
+                position,
+                velocity,
+                unit,
+                0x7898B5,
+                alpha,
+                TORO_EXHAUST,
+            ));
+            self.clouds.push(cloud(
+                position,
+                velocity,
+                unit,
+                WHITE,
+                alpha,
+                CloudStyle {
+                    diameter: 3.6,
+                    ..TORO_EXHAUST
+                },
+            ));
         }
     }
 
@@ -613,12 +845,22 @@ impl Vfx {
             .iter()
             .filter(|cloud| cloud.style.ground == ground)
         {
-            canvas.circle(
-                translated(cloud.position, origin),
-                cloud.radius,
-                cloud.rgb,
-                opacity(cloud.alpha),
-            );
+            let center = translated(cloud.position, origin);
+            let alpha = opacity(cloud.alpha);
+            if cloud.style.soft {
+                canvas.radial_disc(
+                    center,
+                    cloud.radius,
+                    &[
+                        (0.0, cloud.rgb, alpha),
+                        (0.26, cloud.rgb, alpha - alpha / 4),
+                        (0.71, cloud.rgb, alpha / 6),
+                        (1.0, cloud.rgb, 0),
+                    ],
+                );
+            } else {
+                canvas.circle(center, cloud.radius, cloud.rgb, alpha);
+            }
         }
     }
 
@@ -629,80 +871,97 @@ impl Vfx {
         unit: f64,
         laika: bool,
     ) {
+        self.draw_clouds(canvas, origin, false);
+        for spark in &self.sparks {
+            let center = translated(spark.position, origin);
+            let life = 1.0 - f64::from(spark.age) / f64::from(spark.lifetime);
+            let radius = spark.radius * (0.45 + life * 0.55);
+            let (rgb, alpha) = match spark.color {
+                SparkColor::Team(owner) => (TankColors::player(owner, laika).turret, 118.0),
+                SparkColor::Charcoal => (0x19181B, 118.0),
+                SparkColor::Ember => (0xE7953A, 192.0),
+            };
+            let angle = spark.velocity.y.atan2(spark.velocity.x).to_degrees();
+            let points = [(1.27, 0.0), (0.0, 0.85), (-1.04, 0.0), (0.0, -0.72)]
+                .map(|(x, y)| local(center, angle, radius, x, y));
+            let tail = translated(center, scaled(spark.velocity, -0.56));
+            if let Some(path) = polyline(&[tail, center], false) {
+                canvas.stroke(&path, rgb, (alpha * life * 0.22) as u8, &beam_style(radius));
+            }
+            if let Some(path) = polyline(&points, true) {
+                canvas.fill(&path, rgb, (alpha * life.sqrt()) as u8);
+            }
+        }
         for fragment in &self.debris {
             let center = translated(fragment.position, origin);
             let points = fragment
                 .corners
                 .map(|p| local(center, fragment.angle, unit, p.x, p.y));
-            let rgb = if fragment.track {
-                // AS1 uses the player's trac color, independently of the turret.
-                match (fragment.owner, laika) {
-                    (0, _) => 0xFF0000,
-                    (1, true) => 0x262626,
-                    (1, false) => 0x00FF00,
-                    _ => 0x0000FF,
-                }
-            } else {
-                TankColors::player(fragment.owner, laika).turret
-            };
+            let rgb = TankColors::player(fragment.owner, laika).debris(fragment.track);
             if let Some(path) = polyline(&points, true) {
                 let alpha = opacity(fragment.alpha);
                 canvas.fill(&path, rgb, alpha);
-                canvas.stroke(&path, BLACK, alpha, &beam_style(1.0));
+                canvas.stroke(&path, BLACK, alpha / 3, &beam_style(0.34 * unit));
             }
         }
-        self.draw_clouds(canvas, origin, false);
         for flash in &self.flashes {
+            let Some(angle) = flash.muzzle_angle else {
+                continue;
+            };
             let progress = f64::from(flash.age) / f64::from(flash.lifetime);
             let radius = flash.radius * (1.0 + progress);
             let center = translated(flash.position, origin);
             let alpha = (255.0 * (1.0 - progress)) as u8;
-            if let Some(angle) = flash.muzzle_angle {
-                let points = [
-                    (0.0, -1.6),
-                    (0.24, -0.4),
-                    (0.66, 0.1),
-                    (0.19, 0.22),
-                    (0.0, 0.65),
-                    (-0.19, 0.22),
-                    (-0.66, 0.1),
-                    (-0.24, -0.4),
-                ]
-                .map(|(x, y)| local(center, angle, radius, x, y));
-                if let Some(path) = polyline(&points, true) {
-                    canvas.fill(&path, 0xFFAE39, alpha);
-                }
-                canvas.circle(center, 0.35 * radius, WHITE, alpha);
-            } else {
-                canvas.radial_disc(
-                    center,
-                    radius,
-                    &[
-                        (0.0, WHITE, alpha),
-                        (0.4, 0xFFDC8C, alpha),
-                        (0.75, 0xFF8F37, alpha / 3),
-                        (1.0, 0xFF8F37, 0),
-                    ],
-                );
+            let points = [
+                (0.0, -1.6),
+                (0.24, -0.4),
+                (0.66, 0.1),
+                (0.19, 0.22),
+                (0.0, 0.65),
+                (-0.19, 0.22),
+                (-0.66, 0.1),
+                (-0.24, -0.4),
+            ]
+            .map(|(x, y)| local(center, angle, radius, x, y));
+            if let Some(path) = polyline(&points, true) {
+                canvas.fill(&path, 0xFFAE39, alpha);
             }
+            canvas.circle(center, 0.35 * radius, WHITE, alpha);
         }
     }
 
-    pub(super) fn draw_aimers(
-        &self,
-        canvas: &mut Canvas<'_>,
-        snapshot: &RenderSnapshot,
-        origin: Point,
-        laika: bool,
-    ) {
-        let unit = snapshot.scale() / 50.0;
-        let mut rng = SplitMix64::new(self.aimer_frame);
-        for mark in snapshot.aimers() {
-            if let Some(path) = aimer_path(&mark.points, origin, unit, &mut rng) {
-                canvas.laser_stroke(&path, unit, TankColors::player(mark.owner, laika).turret);
-            }
+    pub(super) fn draw_blast_flashes(&self, canvas: &mut Canvas<'_>, origin: Point) {
+        for flash in self
+            .flashes
+            .iter()
+            .filter(|flash| flash.muzzle_angle.is_none())
+        {
+            let progress = f64::from(flash.age) / f64::from(flash.lifetime);
+            let radius = flash.radius * (1.0 + progress);
+            let center = translated(flash.position, origin);
+            let alpha = (255.0 * (1.0 - progress)) as u8;
+            canvas.radial_disc(
+                center,
+                radius,
+                &[
+                    (0.0, WHITE, alpha),
+                    (0.22, 0xFFEDCC, alpha),
+                    (0.45, 0xFFBD79, alpha / 2),
+                    (0.69, 0xEE6540, alpha / 5),
+                    (1.0, 0xEE6540, 0),
+                ],
+            );
         }
     }
+}
+
+fn effect_tick(snapshot: &RenderSnapshot) -> u64 {
+    let frozen_ticks = match snapshot.phase() {
+        RoundPhase::Frozen { ticks_left } => 1 + FROZEN_TICKS - ticks_left,
+        RoundPhase::Reset { ticks_left } => 1 + FROZEN_TICKS + RESET_TICKS - ticks_left,
+        _ => 0,
+    };
+    snapshot.tick().saturating_sub(u64::from(frozen_ticks))
 }
 
 #[derive(Clone, Copy)]
@@ -798,11 +1057,23 @@ fn beam_style(width: f64) -> Stroke {
     }
 }
 
+fn arc_path(center: Point, radius: f64, direction: f64, half_sweep: f64) -> Option<Path> {
+    let points: [Point; 13] = std::array::from_fn(|index| {
+        let angle = direction + half_sweep * (index as f64 / 6.0 - 1.0);
+        translated(
+            center,
+            Point::new(radius * angle.cos(), radius * angle.sin()),
+        )
+    });
+    polyline(&points, false)
+}
+
 fn aimer_path(points: &[Point], origin: Point, unit: f64, rng: &mut impl GameRng) -> Option<Path> {
     let mut path = PathBuilder::new();
     let stride = 2.0 * unit;
     let mut remaining = 0.0;
     let mut lit = false;
+    let mut run = 0;
     let mut segments = 0;
     for edge in points.windows(2) {
         let length = distance(edge[0], edge[1]);
@@ -814,7 +1085,8 @@ fn aimer_path(points: &[Point], origin: Point, unit: f64, rng: &mut impl GameRng
                 }
                 segments += 1;
                 remaining = stride;
-                lit = rng.rand_01() > 0.7;
+                lit = rng.rand_01() > 0.69 && run < 2;
+                run = if lit { run + 1 } else { 0 };
                 if lit {
                     let start = translated(between(edge[0], edge[1], covered / length), origin);
                     path.move_to(start.x as f32, start.y as f32);
@@ -823,8 +1095,12 @@ fn aimer_path(points: &[Point], origin: Point, unit: f64, rng: &mut impl GameRng
             let step = remaining.min(length - covered);
             covered += step;
             remaining -= step;
-            if lit {
-                let end = translated(between(edge[0], edge[1], covered / length), origin);
+            let visible = (remaining + step - 0.48 * unit).clamp(0.0, step);
+            if lit && visible > 1e-9 {
+                let end = translated(
+                    between(edge[0], edge[1], (covered - step + visible) / length),
+                    origin,
+                );
                 path.line_to(end.x as f32, end.y as f32);
             }
         }
@@ -834,25 +1110,10 @@ fn aimer_path(points: &[Point], origin: Point, unit: f64, rng: &mut impl GameRng
 
 impl Canvas<'_> {
     fn radial_disc(&mut self, center: Point, radius: f64, stops: &[(f32, u32, u8)]) {
-        self.radial_layer(center, center, radius, radius, stops);
-    }
-
-    fn radial_layer(
-        &mut self,
-        clip_center: Point,
-        center: Point,
-        clip_radius: f64,
-        radius: f64,
-        stops: &[(f32, u32, u8)],
-    ) {
-        let Some(path) = PathBuilder::from_circle(
-            clip_center.x as f32,
-            clip_center.y as f32,
-            clip_radius as f32,
-        ) else {
+        let center = sk_point(center);
+        let Some(path) = PathBuilder::from_circle(center.x, center.y, radius as f32) else {
             return;
         };
-        let center = sk_point(center);
         if let Some(shader) = RadialGradient::new(
             center,
             center,
@@ -871,9 +1132,41 @@ impl Canvas<'_> {
         }
     }
 
-    fn laser_stroke(&mut self, path: &Path, unit: f64, turret: u32) {
-        self.stroke(path, BLACK, 76, &beam_style(3.0 * unit));
+    fn laser_stroke(&mut self, path: &Path, unit: f64, turret: u32, shadow_alpha: u8) {
+        self.stroke(path, BLACK, shadow_alpha, &beam_style(3.0 * unit));
         self.stroke(path, turret, 255, &beam_style(2.0 * unit));
+    }
+
+    pub(super) fn aimers(&mut self, frame: RenderFrame<'_>, origin: Point, laika: bool) {
+        let snapshot = frame.snapshot;
+        let unit = snapshot.scale() / 50.0;
+        for mark in snapshot.aimers() {
+            let mut points = mark.points.clone();
+            if let (Some(start), Some(tank)) =
+                (points.first_mut(), snapshot.tanks().get(mark.owner))
+            {
+                let pose = frame.tank_pose(tank.id, tank.pose);
+                let offset = delta(*start, tank.pose.position);
+                *start = local(
+                    pose.position,
+                    pose.angle_deg - tank.pose.angle_deg,
+                    1.0,
+                    offset.x,
+                    offset.y,
+                );
+            }
+            let mut rng =
+                SplitMix64::new(effect_tick(snapshot) ^ (mark.owner as u64).rotate_left(32));
+            if let Some(path) = aimer_path(&points, origin, unit, &mut rng) {
+                self.stroke(&path, BLACK, 51, &beam_style(2.3 * unit));
+                self.stroke(
+                    &path,
+                    TankColors::player(mark.owner, laika).turret,
+                    255,
+                    &beam_style(1.45 * unit),
+                );
+            }
+        }
     }
 
     pub(super) fn lasers(&mut self, snapshot: &RenderSnapshot, origin: Point, laika: bool) {
@@ -881,153 +1174,150 @@ impl Canvas<'_> {
         for beam in snapshot.lasers() {
             let points: Vec<_> = beam.points.iter().map(|&p| translated(p, origin)).collect();
             if let Some(path) = polyline(&points, false) {
-                self.laser_stroke(&path, unit, TankColors::player(beam.owner, laika).turret);
+                self.laser_stroke(
+                    &path,
+                    unit,
+                    TankColors::player(beam.owner, laika).turret,
+                    76,
+                );
             }
         }
     }
 
-    pub(super) fn equipment(&mut self, snapshot: &RenderSnapshot, origin: Point, laika: bool) {
-        let unit = snapshot.scale() / 50.0;
-        for &equipment in snapshot.equipment() {
-            match equipment {
-                EquipmentSnapshot::Shield {
-                    owner,
-                    center,
-                    radius,
-                    impacts_left,
-                    wave_phase,
-                    impacts,
-                } => {
-                    let center = translated(center, origin);
-                    let rgb = TankColors::player(owner, laika).turret;
-                    let strength = if impacts_left == 0 { 0.55 } else { 1.0 };
-                    let alpha = |value: f64| (value * strength) as u8;
-                    self.radial_disc(
-                        center,
-                        radius,
-                        &[
-                            (0.0, rgb, alpha(12.0)),
-                            (0.62, rgb, alpha(17.0)),
-                            (0.79, rgb, alpha(38.0)),
-                            (0.9, rgb, alpha(130.0)),
-                            (0.965, WHITE, alpha(152.0)),
-                            (0.99, rgb, alpha(130.0)),
-                            (1.0, rgb, 0),
-                        ],
-                    );
-                    let wave = 0.1 + 0.81 * f64::from(wave_phase) / 42.0;
-                    let radius_ratio = wave as f32;
-                    self.radial_disc(
-                        center,
-                        radius,
-                        &[
-                            ((radius_ratio - 0.12).max(0.0), WHITE, 0),
-                            (radius_ratio, WHITE, alpha(134.0 * (1.0 - wave * 0.5))),
-                            ((radius_ratio + 0.075).min(1.0), rgb, 0),
-                        ],
-                    );
-                    for impact in impacts
-                        .into_iter()
-                        .flatten()
-                        .filter(|impact| impact.age < 12)
-                    {
-                        let point = translated(center, impact.offset);
-                        let t = f64::from(impact.age) / 12.0;
-                        let spread = (2.0 + t * 15.0) * unit;
-                        let light = (220.0 * (1.0 - t)) as u8;
-                        // A clipped radial wave travels inward while a separate crest expands outside.
-                        self.radial_layer(
-                            center,
-                            point,
-                            radius,
-                            spread,
-                            &[
-                                (0.0, WHITE, light / 2),
-                                (0.6, rgb, 0),
-                                (0.82, WHITE, light),
-                                (1.0, rgb, 0),
-                            ],
-                        );
-                        self.radial_disc(
-                            point,
-                            spread * 0.74,
-                            &[
-                                (0.0, WHITE, 0),
-                                (0.68, rgb, 0),
-                                (0.84, WHITE, light / 2),
-                                (1.0, rgb, 0),
-                            ],
-                        );
-                    }
-                }
-                EquipmentSnapshot::ElToro {
-                    owner,
-                    phase,
-                    horns,
-                    radius,
-                    ..
-                } => {
-                    let rgb = TankColors::player(owner, laika).turret;
-                    let strength = match phase {
-                        ToroPhase::Ready => 0.28,
-                        ToroPhase::Charging { ticks_left } => {
-                            1.0 - 0.6 * f64::from(ticks_left) / f64::from(ELTOROCHARGETIME)
-                        }
-                        ToroPhase::Running { .. } => 1.0,
-                    };
-                    for horn in horns.map(|p| translated(p, origin)) {
-                        self.radial_disc(
-                            horn,
-                            radius * (0.7 + 0.62 * strength),
-                            &[
-                                (0.0, WHITE, (225.0 * strength) as u8),
-                                (0.28, rgb, (230.0 * strength) as u8),
-                                (0.66, rgb, (127.0 * strength) as u8),
-                                (1.0, rgb, 0),
-                            ],
-                        );
-                    }
+    pub(super) fn shields(&mut self, frame: RenderFrame<'_>, origin: Point, laika: bool) {
+        for &equipment in frame.snapshot.equipment() {
+            let EquipmentSnapshot::Shield {
+                owner,
+                center,
+                radius,
+                impacts_left,
+                wave_phase,
+                impacts,
+            } = equipment
+            else {
+                continue;
+            };
+            if radius <= 0.0 {
+                continue;
+            }
+            let center = frame
+                .snapshot
+                .tanks()
+                .iter()
+                .find(|tank| tank.id == owner)
+                .map_or(center, |tank| frame.tank_pose(owner, tank.pose).position);
+            let center = translated(center, origin);
+            let tint = TankColors::player(owner, laika).turret;
+            let strength = if impacts_left == 0 { 0.62 } else { 1.0 };
+            let alpha = |value: u8| (f64::from(value) * strength).round() as u8;
+            self.radial_disc(
+                center,
+                radius,
+                &[
+                    (0.0, tint, alpha(123)),
+                    (0.34, tint, alpha(128)),
+                    (0.66, tint, alpha(116)),
+                    (0.90, tint, alpha(87)),
+                    (0.98, tint, alpha(60)),
+                    (1.0, tint, 0),
+                ],
+            );
+            let pulse = (f64::from(wave_phase) * 0.19).sin();
+            self.radial_disc(
+                center,
+                radius * (0.72 + 0.05 * pulse),
+                &[
+                    (0.0, 0xFFF8EE, alpha(101)),
+                    (0.26, 0xFFF8EE, alpha(166)),
+                    (0.46, WHITE, alpha(112)),
+                    (0.72, WHITE, alpha(32)),
+                    (1.0, WHITE, 0),
+                ],
+            );
+            for segment in 0..4 {
+                let direction = f64::from(segment) * std::f64::consts::FRAC_PI_2 + pulse * 0.12;
+                if let Some(path) = arc_path(center, radius * 0.92, direction, 0.43) {
+                    self.stroke(&path, 0xE8F5FF, alpha(122), &beam_style(radius * 0.022));
                 }
             }
+            for impact in impacts
+                .into_iter()
+                .flatten()
+                .filter(|impact| impact.age < 12)
+            {
+                let t = f64::from(impact.age) / 12.0;
+                let angle = impact.offset.y.atan2(impact.offset.x);
+                let wave_radius = radius * (0.80 - 0.26 * t);
+                let light = (212.0 * (1.0 - t).powi(2)) as u8;
+                if let Some(path) = arc_path(center, wave_radius, angle, 0.38 + 0.87 * t) {
+                    self.stroke(&path, 0xFFF1DE, light / 4, &beam_style(radius * 0.12));
+                    self.stroke(&path, WHITE, light / 2, &beam_style(radius * 0.064));
+                    self.stroke(&path, WHITE, light, &beam_style(radius * 0.028));
+                }
+            }
+        }
+    }
+
+    pub(super) fn toro_highlight(
+        &mut self,
+        center: Point,
+        angle: f64,
+        unit: f64,
+        phase: ToroPhase,
+    ) {
+        let ToroPhase::Charging { ticks_left } = phase else {
+            return;
+        };
+        let alpha = 48 + ((f64::from(ticks_left) * 1.1).sin().abs() * 84.0) as u8;
+        for side in [-1.0, 1.0] {
+            self.radial_disc(
+                local(center, angle, unit, side * 4.1, -12.2),
+                1.6 * unit,
+                &[
+                    (0.0, WHITE, alpha),
+                    (0.45, WHITE, alpha / 2),
+                    (1.0, WHITE, 0),
+                ],
+            );
         }
     }
 
     pub(super) fn toro_trails(&mut self, snapshot: &RenderSnapshot, origin: Point, laika: bool) {
+        let unit = snapshot.scale() / 50.0;
         for trail in snapshot.toro_trails().iter().rev() {
-            let corners = trail.corners.map(|p| translated(p, origin));
-            let start = between(corners[0], corners[3], 0.5);
-            let end = between(corners[1], corners[2], 0.5);
-            let rgb = TankColors::player(trail.owner, laika).turret;
-            let alpha = opacity(80.0 - f64::from(trail.age) * 20.0);
-            let Some(path) = polyline(&corners, true) else {
+            let [a, b, c, d] = trail.corners;
+            let side = delta(d, a);
+            let angle = side.y.atan2(side.x).to_degrees();
+            let center = translated(between(between(a, d, 0.5), between(b, c, 0.5), 0.5), origin);
+            let center = local(center, angle, unit, 0.0, -3.125);
+            let alpha = (108.0 - f64::from(trail.age) * 23.0).max(0.0) as u8;
+            if alpha == 0 {
                 continue;
-            };
-            if let Some(shader) = LinearGradient::new(
-                sk_point(start),
-                sk_point(end),
-                gradient_stops(&[
-                    (0.0, rgb, alpha / 4),
-                    (0.65, rgb, alpha / 2),
-                    (1.0, rgb, alpha),
-                ]),
-                SpreadMode::Pad,
-                Transform::identity(),
-            ) {
-                let paint = Paint {
-                    shader,
-                    anti_alias: true,
-                    ..Paint::default()
-                };
-                self.scene
-                    .fill_path(&path, &paint, FillRule::Winding, self.transform, None);
             }
+            let rgb = TankColors::player(trail.owner, laika).energy;
+            for (back, front, side) in [(a, b, -1.0), (d, c, 1.0)] {
+                let back = translated(back, origin);
+                let front = translated(front, origin);
+                let shoulders = [
+                    back,
+                    local(front, angle, unit, 2.8 * side, 0.0),
+                    local(front, angle, unit, 0.0, -2.4),
+                ];
+                if let Some(path) = polyline(&shoulders, true) {
+                    self.fill(&path, rgb, alpha);
+                }
+                if let Some(path) = polyline(&[back, front], false) {
+                    self.stroke(&path, WHITE, alpha, &beam_style(0.82 * unit));
+                }
+            }
+            self.toro_horns(center, angle, unit, alpha / 2);
         }
     }
 
     pub(super) fn death_rays(&mut self, snapshot: &RenderSnapshot, origin: Point, laika: bool) {
         let unit = snapshot.scale() / 50.0;
         for ray in snapshot.death_rays() {
-            let rgb = TankColors::player(ray.owner, laika).turret;
+            let rgb = TankColors::player(ray.owner, laika).energy;
             let center = translated(ray.origin, origin);
             if ray.charge_radius > 0.0 {
                 let pulse = 1.0 - f64::from(ray.warmup_left % 5) / 5.0;
@@ -1051,14 +1341,21 @@ impl Canvas<'_> {
                     unit,
                 );
             }
+            if ray.thickness <= 0.0 {
+                continue;
+            }
             let points: Vec<_> = ray.points.iter().map(|&p| translated(p, origin)).collect();
+            let [first, second, ..] = points.as_slice() else {
+                continue;
+            };
             let Some(path) = polyline(&points, false) else {
                 continue;
             };
             let width = ray.thickness * (1.0 + 0.14 * (f64::from(ray.active_left) * 1.7).sin());
-            self.stroke(&path, BLACK, 230, &beam_style(width + unit));
-            self.stroke(&path, rgb, 255, &beam_style(width));
-            let heading = delta(points[1], points[0]);
+            self.stroke(&path, rgb, 65, &beam_style(width + 2.8 * unit));
+            self.stroke(&path, 0x252333, 222, &beam_style(width + 0.75 * unit));
+            self.stroke(&path, rgb, 235, &beam_style(width));
+            let heading = delta(*second, *first);
             let length = magnitude(heading);
             if length <= f64::EPSILON {
                 self.stroke(&path, WHITE, 255, &beam_style(width * 0.5));
@@ -1073,7 +1370,7 @@ impl Canvas<'_> {
             if let Some(shader) = LinearGradient::new(
                 sk_point(start),
                 sk_point(end),
-                gradient_stops(&[(0.0, WHITE, 255), (0.5, rgb, 255), (1.0, WHITE, 255)]),
+                gradient_stops(&[(0.0, WHITE, 213), (0.5, rgb, 192), (1.0, WHITE, 213)]),
                 SpreadMode::Repeat,
                 Transform::identity(),
             ) {
@@ -1085,7 +1382,7 @@ impl Canvas<'_> {
                 self.scene.stroke_path(
                     &path,
                     &paint,
-                    &beam_style(width * 0.5),
+                    &beam_style(width * 0.42),
                     self.transform,
                     None,
                 );
@@ -1093,12 +1390,31 @@ impl Canvas<'_> {
         }
     }
 
-    pub(super) fn remote_waves(&mut self, snapshot: &RenderSnapshot, origin: Point, laika: bool) {
+    pub(super) fn remote_waves(&mut self, frame: RenderFrame<'_>, origin: Point, laika: bool) {
+        let snapshot = frame.snapshot;
         let unit = snapshot.scale() / 50.0;
         for signal in snapshot.remote_signals() {
-            let from = translated(signal.source, origin);
-            let to = translated(signal.target, origin);
-            let rgb = TankColors::player(signal.owner, laika).turret;
+            let source = snapshot
+                .tanks()
+                .iter()
+                .find(|tank| tank.id == signal.owner)
+                .map_or(signal.source, |tank| {
+                    let pose = frame.tank_pose(tank.id, tank.pose);
+                    local(pose.position, pose.angle_deg, tank.tank_scale, -10.0, 0.0)
+                });
+            let target = snapshot
+                .projectiles()
+                .iter()
+                .enumerate()
+                .find(|(_, shot)| {
+                    shot.kind == ProjectileKind::RcMissile && shot.owner == signal.owner
+                })
+                .map_or(signal.target, |(index, &shot)| {
+                    frame.projectile(index, shot).position
+                });
+            let from = translated(source, origin);
+            let to = translated(target, origin);
+            let rgb = TankColors::player(signal.owner, laika).energy;
             let heading = delta(to, from);
             let angle = heading.y.atan2(heading.x);
             if let Some(path) = polyline(&[from, to], false) {
@@ -1108,41 +1424,33 @@ impl Canvas<'_> {
                 let phase = (signal.phase + offset) % 1.0;
                 let center = between(from, to, phase);
                 let radius = signal.diameter * (0.07 + phase * 0.3);
-                let points = [-0.85, -0.57, -0.28, 0.0, 0.28, 0.57, 0.85].map(|bend| {
-                    let direction = angle + bend;
-                    translated(
-                        center,
-                        Point::new(radius * direction.cos(), radius * direction.sin()),
-                    )
-                });
-                if let Some(path) = polyline(&points, false) {
-                    let alpha = (142.0 * (1.0 - phase)) as u8;
-                    self.stroke(&path, rgb, alpha, &beam_style(1.6 * unit));
-                    self.stroke(&path, WHITE, alpha, &beam_style(0.65 * unit));
+                if let Some(path) = arc_path(center, radius, angle, 0.85) {
+                    let alpha = (182.0 * (1.0 - phase)) as u8;
+                    self.stroke(&path, rgb, alpha / 3, &beam_style(2.3 * unit));
+                    self.stroke(&path, rgb, alpha, &beam_style(1.15 * unit));
+                    self.stroke(&path, WHITE, alpha / 2, &beam_style(0.46 * unit));
                 }
             }
         }
     }
 
-    pub(super) fn mine_warning(&mut self, mine: &MineSnapshot, center: Point, unit: f64) {
+    pub(super) fn mine_warning(&mut self, mine: &MineSnapshot, center: Point, unit: f64, rgb: u32) {
         let pulse = match mine.detonation_left {
             Some(left) => {
                 f64::from(MINEDETONATETIME - left.min(MINEDETONATETIME))
                     / f64::from(MINEDETONATETIME)
             }
-            None if mine.deadly_delay > 0 => f64::from(mine.deadly_delay % 6) / 6.0,
             None => return,
         };
-        let alpha = (mine.opacity * (70.0 + 155.0 * pulse)) as u8;
+        let alpha = (mine.opacity * (45.0 + 125.0 * pulse)) as u8;
         self.radial_disc(
             center,
             (8.0 + 4.0 * pulse) * unit,
             &[
-                (0.0, 0xFF9C25, alpha),
-                (0.52, 0xFF5129, alpha / 2),
-                (0.77, 0xFF5129, 0),
-                (0.88, 0xFF5129, alpha),
-                (1.0, 0xFF5129, 0),
+                (0.0, rgb, alpha / 3),
+                (0.60, rgb, 0),
+                (0.84, rgb, alpha),
+                (1.0, rgb, 0),
             ],
         );
     }
@@ -1163,7 +1471,9 @@ fn gradient_stops(stops: &[(f32, u32, u8)]) -> Vec<GradientStop> {
 mod tests {
     use super::*;
     use crate::interpolate::RenderFrame;
-    use crate::render::{arena_origin, Frame, HudCache, FLOOR, HEIGHT, WIDTH};
+    use crate::render::{
+        arena_origin, arena_view, tank::turret_variant, Frame, HudCache, FLOOR, HEIGHT, WIDTH,
+    };
     use tank_core::battle::AFTERMATH_TICKS;
     use tank_core::{Battle, BattleSettings, Cell, EquipmentKind, Maze, TankInput, WeaponKind};
     use tiny_skia::Pixmap;
@@ -1200,8 +1510,22 @@ mod tests {
             .unwrap();
     }
 
-    fn index(point: Point) -> usize {
-        (point.y * 2.0) as usize * SIZE.0 + (point.x * 2.0) as usize
+    fn preview(frame: &Frame, name: &str) {
+        if let Some(directory) = std::env::var_os("TANK_VFX_PREVIEW_DIR") {
+            frame
+                .scene
+                .as_ref()
+                .unwrap()
+                .save_png(std::path::Path::new(&directory).join(name))
+                .unwrap();
+        }
+    }
+
+    fn index(snapshot: &RenderSnapshot, point: Point, offset: (i32, i32)) -> usize {
+        let mut point = sk_point(point);
+        arena_view(snapshot, arena_origin(snapshot)).map_point(&mut point);
+        (point.y * 2.0 + offset.1 as f32) as usize * SIZE.0
+            + (point.x * 2.0 + offset.0 as f32) as usize
     }
 
     #[test]
@@ -1214,30 +1538,56 @@ mod tests {
         let muzzle = translated(ready.aimers()[0].points[0], arena_origin(&ready));
         let turret = TankColors::player(0, false).turret;
         let mut frame = headless();
-        let samples = (2..18).map(|x| index(Point::new(muzzle.x + f64::from(x) * unit, muzzle.y)));
+        let samples = (2..18).map(|x| {
+            index(
+                &ready,
+                Point::new(muzzle.x + f64::from(x) * unit, muzzle.y),
+                (0, 0),
+            )
+        });
         let mut pixels = Vec::new();
-        for _ in 0..8 {
-            draw(&mut frame, &ready);
+        preview_after_draw(&mut frame, &ready, "aimer.png");
+        for tick in 0..8 {
+            let snapshot = battle.snapshot();
+            draw(&mut frame, &snapshot);
+            if tick == 1 {
+                preview(&frame, "aimer-next.png");
+            }
+            let same_tick = frame.pixels().to_vec();
+            draw(&mut frame, &snapshot);
+            assert_eq!(frame.pixels(), same_tick);
             pixels.push(
                 samples
                     .clone()
                     .map(|index| frame.pixels()[index])
                     .collect::<Vec<_>>(),
             );
+            battle.step(&[IDLE, IDLE]).unwrap();
         }
         assert!(pixels.iter().flatten().any(|&pixel| pixel == turret));
         assert!(pixels.iter().flatten().any(|&pixel| pixel == FLOOR));
-        assert!(pixels.windows(2).all(|pair| pair[0] != pair[1]));
+        assert!(pixels.windows(2).filter(|pair| pair[0] != pair[1]).count() >= 5);
 
         battle.step(&[FIRE, IDLE]).unwrap();
         battle.step(&[IDLE, IDLE]).unwrap();
         let fired = battle.snapshot();
         assert_eq!(fired.lasers().len(), 1);
         draw(&mut frame, &fired);
+        battle.step(&[IDLE, IDLE]).unwrap();
+        let beam = battle.snapshot();
+        preview_after_draw(&mut frame, &beam, "laser-fired.png");
         let x = muzzle.x + 23.0 * unit;
-        assert_eq!(frame.pixels()[index(Point::new(x, muzzle.y))], turret);
-        let shadow = frame.pixels()[index(Point::new(x, muzzle.y + 1.25 * unit))];
+        assert_eq!(
+            frame.pixels()[index(&beam, Point::new(x, muzzle.y), (0, 0))],
+            turret
+        );
+        let shadow = frame.pixels()[index(&beam, Point::new(x, muzzle.y + 1.25 * unit), (0, 0))];
         assert!(shadow < FLOOR && shadow != turret);
+    }
+
+    fn preview_after_draw(frame: &mut Frame, snapshot: &RenderSnapshot, name: &str) {
+        draw(frame, snapshot);
+        preview(frame, name);
     }
 
     #[test]
@@ -1266,11 +1616,24 @@ mod tests {
             scene: &mut scene,
             transform: Transform::identity(),
         };
-        canvas.laser_stroke(&path, 1.0, 0xE61919);
+        canvas.laser_stroke(&path, 1.0, 0xE61919, 49);
         for (x, y) in [(12, 10), (84, 10), (85, 50), (85, 130)] {
             assert_eq!(scene.pixel(x, y).unwrap().red(), 0xE6);
         }
         assert_eq!(scene.pixel(85, 140).unwrap().alpha(), 0);
+
+        // A gap that begins before the corner continues around the bend.
+        let points = [
+            Point::new(0.0, 0.0),
+            Point::new(1.8, 0.0),
+            Point::new(1.8, 3.0),
+        ];
+        let path = aimer_path(&points, Point::new(0.0, 0.0), 1.0, &mut AllLit(0)).unwrap();
+        let left = tiny_skia::Point::from_xy(1.52, 0.0);
+        let up = tiny_skia::Point::from_xy(1.8, 0.2);
+        let actual = path.points();
+        assert!((actual[1].x - left.x).abs() < 1e-6 && actual[1].y == left.y);
+        assert!(actual[2].x == up.x && (actual[2].y - up.y).abs() < 1e-6);
     }
 
     #[test]
@@ -1292,6 +1655,7 @@ mod tests {
             })
             .expect("the tank in the next cell is hit");
         draw(&mut frame, &destroyed);
+        preview(&frame, "destroyed.png");
         assert_eq!(frame.vfx.debris.len(), TANK_FRAGMENTS);
         assert_eq!(
             frame
@@ -1303,21 +1667,17 @@ mod tests {
             TANK_SMOKE_CLOUDS
         );
         assert_eq!(frame.vfx.shake, 7.0);
-        let offset = frame.vfx.screen_offset(2.0);
+        let origin = arena_origin(&destroyed);
+        let offset = frame
+            .vfx
+            .screen_offset(2.0 * arena_view(&destroyed, origin).sx);
         assert_ne!(offset, (0, 0));
         let both = frame.pixels().to_vec();
         draw(&mut frame, &destroyed);
         assert_eq!(frame.pixels(), both);
 
-        let origin = arena_origin(&destroyed);
         let wall = Point::new(origin.x + destroyed.scale() * 2.0, origin.y);
-        assert_eq!(
-            both[index(translated(
-                wall,
-                Point::new(offset.0 as f64 / 2.0, offset.1 as f64 / 2.0)
-            ))],
-            super::super::WALL
-        );
+        assert_eq!(both[index(&destroyed, wall, offset)], super::super::WALL);
         let debris = std::mem::take(&mut frame.vfx.debris);
         draw(&mut frame, &destroyed);
         let smoke_only = frame.pixels().to_vec();
@@ -1327,16 +1687,30 @@ mod tests {
             .any(|(&with_debris, &without)| with_debris != without));
         let clouds = std::mem::take(&mut frame.vfx.clouds);
         draw(&mut frame, &destroyed);
-        assert!(smoke_only
+        let low = smoke_only
             .iter()
             .zip(frame.pixels())
-            .any(|(&with_smoke, &without)| {
-                without == FLOOR
-                    && with_smoke < 0xAAAAAA
-                    && (with_smoke >> 16) == (with_smoke & 0xFF)
-            }));
+            .filter_map(|(&with_smoke, &without)| {
+                (without == FLOOR
+                    && with_smoke < FLOOR
+                    && (with_smoke >> 16) == (with_smoke & 0xFF))
+                    .then_some(with_smoke)
+            })
+            .min()
+            .expect("smoke darkens the floor");
+        assert!((0x777777..0xDADADA).contains(&low), "smoke floor {low:06x}");
         frame.vfx.debris = debris;
         frame.vfx.clouds = clouds;
+        for tick in 1..=30 {
+            battle.step(&[IDLE, IDLE]).unwrap();
+            draw(&mut frame, &battle.snapshot());
+            match tick {
+                7 => preview(&frame, "destroyed-spread.png"),
+                15 => preview(&frame, "destroyed-15.png"),
+                30 => preview(&frame, "destroyed-30.png"),
+                _ => {}
+            }
+        }
 
         // Restoring the same entities on a new round clears the remembered destruction.
         battle.restart_round().unwrap();
@@ -1398,7 +1772,7 @@ mod tests {
         let center = translated(spawned.crates()[0].position, arena_origin(&spawned));
         draw(&mut frame, &spawned);
         assert_eq!(frame.vfx.clouds.len(), CRATE_PUFF_CLOUDS);
-        assert!(frame.pixels()[index(center)] < FLOOR);
+        assert!(frame.pixels()[index(&spawned, center, (0, 0))] < FLOOR);
 
         let landed = (0..25)
             .find_map(|_| {
@@ -1448,6 +1822,10 @@ mod tests {
         let mut battle = corridor(&[1, 10]);
         let mut frame = headless();
         assert!(battle.debug_set_weapon(0, WeaponKind::Frag));
+        assert!(battle.set_equipment(0, Some(EquipmentKind::Shield)));
+        for _ in 0..18 {
+            battle.step(&[IDLE, IDLE]).unwrap();
+        }
         draw(&mut frame, &battle.snapshot());
 
         battle.step(&[FIRE, IDLE]).unwrap();
@@ -1462,6 +1840,7 @@ mod tests {
         battle.step(&[FIRE, IDLE]).unwrap();
         let burst = battle.snapshot();
         draw(&mut frame, &burst);
+        preview(&frame, "frag-start.png");
         let position = burst.projectiles()[0].position;
         assert_eq!(burst.projectiles().len(), FRAGFRAGMENTS);
         assert_eq!(frame.vfx.flashes.len(), 1);
@@ -1471,28 +1850,55 @@ mod tests {
                 .vfx
                 .clouds
                 .iter()
-                .filter(|cloud| cloud.style.diameter == EXPLOSION.diameter)
+                .filter(|cloud| cloud.style.diameter == FRAG_SMOKE.diameter)
                 .count(),
             FRAG_SMOKE_CLOUDS
         );
 
-        let (dx, dy) = frame.vfx.screen_offset(2.0);
-        let world = translated(position, arena_origin(&burst));
-        let sample = Point::new(
-            world.x + f64::from(dx) / 2.0,
-            world.y + f64::from(dy) / 2.0 - 3.0,
+        let origin = arena_origin(&burst);
+        let offset = frame.vfx.screen_offset(2.0 * arena_view(&burst, origin).sx);
+        let sample = index(&burst, translated(position, origin), offset);
+        let lit = frame.pixels()[sample] & 0xff;
+        let flashes = std::mem::take(&mut frame.vfx.flashes);
+        draw(&mut frame, &burst);
+        let unlit = frame.pixels()[sample] & 0xff;
+        assert!(
+            lit > unlit + 35,
+            "flash brightens the origin ({unlit} → {lit})"
         );
-        assert!(frame.pixels()[index(sample)] > FLOOR);
+        frame.vfx.flashes = flashes;
         draw(&mut frame, &burst);
         assert_eq!(frame.vfx.flashes.len(), 1);
+        assert_eq!(frame.vfx.sparks.len(), 40);
+        for _ in 0..6 {
+            battle.step(&[IDLE, IDLE]).unwrap();
+            draw(&mut frame, &battle.snapshot());
+            if battle.snapshot().tick() == burst.tick() + 1 {
+                preview(&frame, "frag-next.png");
+            }
+        }
+        assert_eq!(
+            frame
+                .vfx
+                .sparks
+                .iter()
+                .filter(|spark| spark.age == 6)
+                .count(),
+            40
+        );
+        preview(&frame, "frag-spread.png");
     }
 
     #[test]
     fn shield_rasterizes_gradient_rim_and_impact_wave() {
         let mut battle = corridor(&[3, 4]);
         assert!(battle.set_equipment(1, Some(EquipmentKind::Shield)));
-        for _ in 0..35 {
+        let mut preview_frame = headless();
+        for tick in 1..=35 {
             battle.step(&[IDLE, IDLE]).unwrap();
+            if tick == 8 {
+                preview_after_draw(&mut preview_frame, &battle.snapshot(), "shield-opening.png");
+            }
         }
         let charged = battle.snapshot();
         battle.step(&[FIRE, IDLE]).unwrap();
@@ -1520,7 +1926,7 @@ mod tests {
                 scene: &mut scene,
                 transform: Transform::from_scale(2.0, 2.0),
             };
-            canvas.equipment(snapshot, arena_origin(snapshot), false);
+            canvas.shields(RenderFrame::still(snapshot), arena_origin(snapshot), false);
             scene
         };
         let idle = raster(&charged);
@@ -1535,5 +1941,188 @@ mod tests {
             .iter()
             .zip(impact.pixels())
             .any(|(old, new)| { new.red() > old.red() + 45 && new.blue() > old.blue() + 45 }));
+        preview_after_draw(&mut preview_frame, &charged, "shield.png");
+        preview_after_draw(&mut preview_frame, &impacted, "shield-impact.png");
+    }
+
+    #[test]
+    fn png_output_is_identical_at_shared_ticks_at_25_and_60_fps() {
+        let mut battle = corridor(&[1, 6, 10]);
+        assert!(battle.debug_set_weapon(0, WeaponKind::Frag));
+        assert!(battle.debug_set_weapon(2, WeaponKind::Laser));
+        let mut reference = headless();
+        let mut frequent = headless();
+        let size = (WIDTH, HEIGHT);
+        for tick in 0..22 {
+            let snapshot = battle.snapshot();
+            let frame = RenderFrame::still(&snapshot);
+            reference.draw(frame, false, None, size).unwrap();
+            for _ in tick * 12 / 5..(tick + 1) * 12 / 5 {
+                frequent.draw(frame, false, None, size).unwrap();
+            }
+            assert_eq!(reference.pixels(), frequent.pixels(), "tick {tick}");
+            if tick == 3 {
+                assert!(frequent.vfx.shake > 0.0);
+            }
+            if tick == 8 {
+                assert!(!frequent.vfx.sparks.is_empty());
+                let expected = reference.scene.as_ref().unwrap();
+                let png = frequent.scene.as_ref().unwrap().encode_png().unwrap();
+                assert_eq!(&Pixmap::decode_png(&png).unwrap(), expected);
+            }
+            let input = if matches!(tick, 0 | 2) { FIRE } else { IDLE };
+            battle.step(&[input, IDLE, IDLE]).unwrap();
+        }
+    }
+
+    #[test]
+    fn toro_charge_draws_veiled_horn_ghosts_and_white_exhaust() {
+        let mut battle = corridor(&[1, 10]);
+        assert!(battle.set_equipment(0, Some(EquipmentKind::ElToro)));
+        let mut frame = headless();
+        preview_after_draw(&mut frame, &battle.snapshot(), "toro-ready.png");
+        battle.step(&[FIRE, IDLE]).unwrap();
+        for _ in 0..10 {
+            battle.step(&[IDLE, IDLE]).unwrap();
+            let snapshot = battle.snapshot();
+            draw(&mut frame, &snapshot);
+        }
+        assert!(!battle.snapshot().toro_trails().is_empty());
+        assert!(frame
+            .vfx
+            .clouds
+            .iter()
+            .any(|cloud| cloud.rgb == WHITE && cloud.style.soft));
+        preview(&frame, "toro-charge.png");
+        for _ in 0..3 {
+            battle.step(&[IDLE, IDLE]).unwrap();
+            let snapshot = battle.snapshot();
+            draw(&mut frame, &snapshot);
+            if snapshot.equipment().iter().any(|equipment| {
+                matches!(equipment, EquipmentSnapshot::ElToro {
+                    phase: ToroPhase::Running { ticks_left }, ..
+                } if ticks_left.is_multiple_of(3))
+            }) {
+                preview(&frame, "toro-pulse.png");
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn mine_blink_starts_at_one_tick_of_delay_and_counts_logical_ticks() {
+        let mut battle = corridor(&[3, 10]);
+        assert!(battle.debug_set_weapon(0, WeaponKind::Mine));
+        let mut vfx = Vfx::default();
+        vfx.update(&battle.snapshot());
+        battle.step(&[FIRE, IDLE]).unwrap();
+        for _ in 0..7 {
+            battle
+                .step(&[
+                    TankInput {
+                        backward: true,
+                        ..IDLE
+                    },
+                    IDLE,
+                ])
+                .unwrap();
+            vfx.update(&battle.snapshot());
+        }
+        let first = (0..20)
+            .find_map(|_| {
+                battle.step(&[IDLE, IDLE]).unwrap();
+                let snapshot = battle.snapshot();
+                vfx.update(&snapshot);
+                (snapshot.mines()[0].deadly_delay == 1).then_some(snapshot)
+            })
+            .expect("the settled mine enters the flashing timeline");
+        assert_eq!(vfx.mine_active_ticks(0, &first), Some(0));
+        let mut frame = headless();
+        preview_after_draw(&mut frame, &first, "mine-lit.png");
+        for elapsed in 1..=20 {
+            battle.step(&[IDLE, IDLE]).unwrap();
+            let snapshot = battle.snapshot();
+            for _ in 0..3 {
+                vfx.update(&snapshot);
+                assert_eq!(vfx.mine_active_ticks(0, &snapshot), Some(elapsed % 20));
+            }
+            if elapsed == 10 {
+                preview_after_draw(&mut frame, &snapshot, "mine-dim.png");
+            }
+        }
+        let forward = TankInput {
+            forward: true,
+            ..IDLE
+        };
+        let warning = (0..20)
+            .find_map(|_| {
+                battle.step(&[forward, IDLE]).unwrap();
+                let snapshot = battle.snapshot();
+                (snapshot.mines()[0].detonation_left == Some(2)).then_some(snapshot)
+            })
+            .expect("the armed mine warns as the tank departs");
+        preview_after_draw(&mut frame, &warning, "mine-warning.png");
+    }
+
+    #[test]
+    fn remote_and_death_ray_render_their_active_state_headlessly() {
+        let mut battle = corridor(&[1, 10]);
+        assert!(battle.debug_set_weapon(0, WeaponKind::DeathRay));
+        assert!(battle.debug_set_weapon(1, WeaponKind::RcMissile));
+        let mut frame = headless();
+        draw(&mut frame, &battle.snapshot());
+        battle.step(&[FIRE, FIRE]).unwrap();
+        for _ in 0..6 {
+            battle.step(&[IDLE, IDLE]).unwrap();
+            draw(&mut frame, &battle.snapshot());
+        }
+        let charging = battle.snapshot();
+        assert!(charging.death_rays()[0].charge_radius > 0.0);
+        assert_eq!(charging.remote_signals().len(), 1);
+        assert_eq!(
+            turret_variant(&charging, &charging.tanks()[1], None),
+            Some("remote_spent")
+        );
+        preview(&frame, "remote-and-charge.png");
+        while battle.snapshot().death_rays()[0].points.is_empty() {
+            battle.step(&[IDLE, IDLE]).unwrap();
+            draw(&mut frame, &battle.snapshot());
+        }
+        let firing = battle.snapshot();
+        assert_eq!(
+            turret_variant(&firing, &firing.tanks()[0], None),
+            Some("death_ray_fire_01")
+        );
+        preview(&frame, "death-ray.png");
+    }
+
+    #[test]
+    fn preview_rotated_armor_and_stage_margin() {
+        if std::env::var_os("TANK_VFX_PREVIEW_DIR").is_none() {
+            return;
+        }
+        let mut passages: Vec<_> = (0..4)
+            .flat_map(|y| (1..7).map(move |x| (Cell::new(x - 1, y), Cell::new(x, y))))
+            .collect();
+        for (x, y) in [(1, 1), (3, 2), (5, 3)] {
+            passages.push((Cell::new(x, y - 1), Cell::new(x, y)));
+        }
+        let maze = Maze::from_passages(7, 4, &passages).unwrap();
+        let spawns = [(1, 1, 32.0), (5, 2, -46.0)]
+            .map(|(x, y, angle)| TankPose::new(maze.cell_center(Cell::new(x, y)).unwrap(), angle));
+        let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+        assert!(battle.debug_set_weapon(0, WeaponKind::Laser));
+        assert!(battle.set_equipment(1, Some(EquipmentKind::ElToro)));
+        battle.step(&[IDLE, IDLE]).unwrap();
+        let snapshot = battle.snapshot();
+        let mut frame = Frame::new().unwrap();
+        assert!(frame.skin_enabled, "preview needs the local skin pack");
+        for (size, name) in [((WIDTH, HEIGHT), "armor.png"), (SIZE, "armor-2x.png")] {
+            frame
+                .draw(RenderFrame::still(&snapshot), false, None, size)
+                .unwrap();
+            assert_eq!(frame.pixels()[size.0 / 2], WHITE);
+            preview(&frame, name);
+        }
     }
 }

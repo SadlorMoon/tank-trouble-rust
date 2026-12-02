@@ -22,6 +22,7 @@ use vfx::Vfx;
 pub const WIDTH: usize = MOVIEWIDTH as usize;
 pub const HEIGHT: usize = MOVIEHEIGHT as usize;
 const ARENA: f32 = (MOVIEHEIGHT - HEIGHTTOBOTTOM) as f32;
+const ARENA_MARGIN: f32 = 10.0;
 const PAGE: u32 = 0xFFFFFF;
 const FLOOR: u32 = 0xE6E6E6;
 const WALL: u32 = 0x4D4D4D;
@@ -119,11 +120,12 @@ impl Frame {
         };
         let background = pixmap(&mut self.static_arena_cache, width, height)?;
         let origin = arena_origin(snapshot);
+        let arena_transform = arena_view(snapshot, origin).post_concat(transform);
         if self.arena_key.as_ref() != Some(&arena_key) {
             background.fill(color(PAGE, 255));
             Canvas {
                 scene: background,
-                transform,
+                transform: arena_transform,
             }
             .draw_arena(snapshot, origin);
             self.arena_key = Some(arena_key);
@@ -133,7 +135,7 @@ impl Frame {
             }
         }
         self.vfx.update(snapshot);
-        let (dx, dy) = self.vfx.screen_offset(scale);
+        let (dx, dy) = self.vfx.screen_offset(arena_transform.sx);
         if (dx, dy) == (0, 0) {
             scene.data_mut().copy_from_slice(background.data());
         } else {
@@ -147,7 +149,7 @@ impl Frame {
                 None,
             );
         }
-        let world_transform = transform.post_translate(dx as f32, dy as f32);
+        let world_transform = arena_transform.post_translate(dx as f32, dy as f32);
         let active_skin = self.skin.as_ref().filter(|_| self.skin_enabled);
         Canvas {
             scene,
@@ -214,6 +216,19 @@ fn arena_origin(snapshot: &RenderSnapshot) -> Point {
     )
 }
 
+fn arena_view(snapshot: &RenderSnapshot, origin: Point) -> Transform {
+    let border = ((snapshot.scale() / 16.0).floor() + 1.0) as f32;
+    let width = WIDTH as f32 - 2.0 * (origin.x as f32 - border);
+    let height = ARENA - 2.0 * (origin.y as f32 - border);
+    let scale = ((WIDTH as f32 - 2.0 * ARENA_MARGIN) / width)
+        .min((ARENA - 2.0 * ARENA_MARGIN) / height)
+        .min(1.0);
+    Transform::from_scale(scale, scale).post_translate(
+        WIDTH as f32 * (1.0 - scale) / 2.0,
+        ARENA * (1.0 - scale) / 2.0,
+    )
+}
+
 fn translated(p: Point, origin: Point) -> Point {
     Point::new(p.x + origin.x, p.y + origin.y)
 }
@@ -251,24 +266,64 @@ struct Canvas<'a> {
 
 impl Canvas<'_> {
     fn sprite(&mut self, sprite: &Sprite, pose: TankPose, scale: f64, opacity: f64) {
-        let transform = sprite.transform(
+        let sprite_transform = sprite.transform(
             scale as f32,
             pose.angle_deg as f32,
             pose.position.x as f32,
             pose.position.y as f32,
         );
-        self.scene.draw_pixmap(
-            0,
-            0,
-            sprite.image.as_ref(),
-            &PixmapPaint {
-                quality: FilterQuality::Bilinear,
-                opacity: opacity as f32,
-                ..PixmapPaint::default()
-            },
-            self.transform.pre_concat(transform),
-            None,
-        );
+        let transform = self.transform.pre_concat(sprite_transform);
+        let paint = PixmapPaint {
+            quality: FilterQuality::Bilinear,
+            opacity: opacity as f32,
+            ..PixmapPaint::default()
+        };
+        if transform.sx.hypot(transform.ky) < 1.0 {
+            let Some(bounds) = Rect::from_xywh(
+                0.0,
+                0.0,
+                sprite.image.width() as f32,
+                sprite.image.height() as f32,
+            )
+            .and_then(|bounds| bounds.transform(transform)) else {
+                return;
+            };
+            let clip = |edge: f32, limit: u32| edge.clamp(0.0, limit as f32) as u32;
+            let left = clip(bounds.left().floor(), self.scene.width());
+            let top = clip(bounds.top().floor(), self.scene.height());
+            let right = clip(bounds.right().ceil(), self.scene.width());
+            let bottom = clip(bounds.bottom().ceil(), self.scene.height());
+            if left == right || top == bottom {
+                return;
+            }
+            if let Some(mut layer) = Pixmap::new(2 * (right - left), 2 * (bottom - top)) {
+                layer.draw_pixmap(
+                    0,
+                    0,
+                    sprite.image.as_ref(),
+                    &PixmapPaint {
+                        opacity: 1.0,
+                        ..paint
+                    },
+                    transform
+                        .post_translate(-(left as f32), -(top as f32))
+                        .post_scale(2.0, 2.0),
+                    None,
+                );
+                // At half scale, bilinear taps average each 2×2 block in premultiplied RGBA.
+                self.scene.draw_pixmap(
+                    0,
+                    0,
+                    layer.as_ref(),
+                    &paint,
+                    Transform::from_scale(0.5, 0.5).post_translate(left as f32, top as f32),
+                    None,
+                );
+                return;
+            }
+        }
+        self.scene
+            .draw_pixmap(0, 0, sprite.image.as_ref(), &paint, transform, None);
     }
 
     fn fill(&mut self, path: &Path, rgb: u32, opacity: u8) {
@@ -317,6 +372,7 @@ impl Canvas<'_> {
 
     fn mines(
         &mut self,
+        vfx: &Vfx,
         snapshot: &RenderSnapshot,
         origin: Point,
         show_probes: bool,
@@ -324,7 +380,7 @@ impl Canvas<'_> {
         skin: Option<&Skin>,
     ) {
         let unit = snapshot.scale() / 50.0;
-        for mine in snapshot.mines() {
+        for (index, mine) in snapshot.mines().iter().enumerate() {
             let center = translated(mine.position, origin);
             if show_probes {
                 self.ring(center, mine.trigger_radius, PROBE, 175, unit);
@@ -335,12 +391,16 @@ impl Canvas<'_> {
             if mine.opacity == 0.0 {
                 continue;
             }
-            self.mine_warning(mine, center, unit);
+            let active_ticks = vfx.mine_active_ticks(index, snapshot);
+            let lit = active_ticks.is_some_and(|ticks| ticks % 20 < 10);
+            let team_color = TankColors::player(mine.owner, laika).energy;
+            self.mine_warning(mine, center, unit, team_color);
             if let Some(sprite) = skin.and_then(|skin| {
-                skin.mine(
-                    mine.armed || mine.detonation_left.is_some(),
-                    Team::player(mine.owner, laika),
-                )
+                let team = Team::player(mine.owner, laika);
+                match active_ticks {
+                    Some(ticks) => skin.mine_blink(ticks, team),
+                    None => skin.mine(false, team),
+                }
             }) {
                 self.sprite(
                     sprite,
@@ -350,7 +410,7 @@ impl Canvas<'_> {
                 );
                 continue;
             }
-            let color = TankColors::player(mine.owner, laika).turret;
+            let color = if lit { team_color } else { 0x343339 };
             let opacity = (255.0 * mine.opacity) as u8;
             let transform = |(x, y)| local(center, mine.angle_deg, unit, x, y);
             self.silhouette(
@@ -369,13 +429,7 @@ impl Canvas<'_> {
                 opacity,
                 unit as f32,
             );
-            let light = if mine.detonation_left.is_some() {
-                0xFF5939
-            } else if mine.armed {
-                0xFFC451
-            } else {
-                WHITE
-            };
+            let light = if lit { team_color } else { 0x898991 };
             self.circle(center, 1.6 * unit, light, opacity);
         }
     }
@@ -452,7 +506,16 @@ impl Canvas<'_> {
                 continue;
             }
             let center = translated(item.position, origin);
-            if let Some(sprite) = skin.and_then(|skin| skin.crate_pickup.as_ref()) {
+            if let Some(sprite) = skin.and_then(|skin| {
+                [
+                    "crates/generic_dots.png",
+                    "crates/generic_triangle.png",
+                    "crates/unlabeled_triangles.png",
+                ]
+                .into_iter()
+                .find_map(|path| skin.sprite_named(path))
+                .or(skin.crate_pickup.as_ref())
+            }) {
                 self.sprite(sprite, TankPose::new(center, item.angle_deg), scale, 1.0);
                 continue;
             }
@@ -486,39 +549,58 @@ impl Canvas<'_> {
             );
         }
 
-        vfx.draw_aimers(self, snapshot, origin, laika);
+        self.aimers(frame, origin, laika);
         self.toro_trails(snapshot, origin, laika);
         for tank in snapshot.tanks().iter().filter(|tank| tank.alive) {
             let pose = frame.tank_pose(tank.id, tank.pose);
             let center = translated(pose.position, origin);
-            let toro = snapshot.equipment().iter().any(|equipment| {
-                matches!(equipment, EquipmentSnapshot::ElToro { owner, .. } if *owner == tank.id)
-            });
-            if let Some(sprites) =
-                skin.and_then(|skin| skin.tank(tank.weapon, toro, Team::player(tank.id, laika)))
-            {
+            let toro_phase = snapshot
+                .equipment()
+                .iter()
+                .find_map(|equipment| match equipment {
+                    &EquipmentSnapshot::ElToro { owner, phase, .. } if owner == tank.id => {
+                        Some(phase)
+                    }
+                    _ => None,
+                });
+            let toro = toro_phase.is_some();
+            let team = Team::player(tank.id, laika);
+            if let Some(sprites) = skin.and_then(|skin| {
+                let [hull, turret] = skin.tank(tank.weapon, toro, team)?;
+                let turret = if toro {
+                    turret
+                } else {
+                    let age = vfx.shot_age(snapshot, tank.id, tank.weapon);
+                    tank::turret_variant(snapshot, tank, age)
+                        .and_then(|name| skin.turret_variant(name, team))
+                        .unwrap_or(turret)
+                };
+                Some([hull, turret])
+            }) {
+                let pose = TankPose::new(center, pose.angle_deg);
                 for sprite in sprites {
-                    self.sprite(
-                        sprite,
-                        TankPose::new(center, pose.angle_deg),
-                        tank.tank_scale,
-                        1.0,
-                    );
+                    self.sprite(sprite, pose, tank.tank_scale, 1.0);
                 }
-                continue;
+            } else {
+                self.tank(
+                    center,
+                    pose.angle_deg,
+                    tank.tank_scale,
+                    tank.weapon,
+                    TankColors::player(tank.id, laika),
+                );
+                if toro {
+                    self.toro_horns(center, pose.angle_deg, unit, 255);
+                }
             }
-            self.tank(
-                center,
-                pose.angle_deg,
-                tank.tank_scale,
-                tank.weapon,
-                TankColors::player(tank.id, laika),
-            );
+            if let Some(phase) = toro_phase {
+                self.toro_highlight(center, pose.angle_deg, unit, phase);
+            }
         }
-        self.remote_waves(snapshot, origin, laika);
+        self.remote_waves(frame, origin, laika);
         self.death_rays(snapshot, origin, laika);
-        self.mines(snapshot, origin, show_probes, laika, skin);
-        self.equipment(snapshot, origin, laika);
+        self.mines(vfx, snapshot, origin, show_probes, laika, skin);
+        self.shields(frame, origin, laika);
         vfx.draw_particles(self, origin, unit, laika);
         for (index, bullet) in snapshot.bullets().iter().enumerate() {
             let p = translated(frame.bullet_position(index, bullet.position), origin);
@@ -533,9 +615,12 @@ impl Canvas<'_> {
             let center = translated(projectile.position, origin);
             let t = |(x, y)| local(center, projectile.angle_deg, unit, x, y);
             let team = TankColors::player(projectile.owner, laika).turret;
-            if let Some(sprite) = skin.and_then(|skin| {
-                skin.projectile(projectile.kind, Team::player(projectile.owner, laika))
-            }) {
+            if let Some(sprite) = skin
+                .filter(|_| projectile.kind != ProjectileKind::Fragment)
+                .and_then(|skin| {
+                    skin.projectile(projectile.kind, Team::player(projectile.owner, laika))
+                })
+            {
                 self.sprite(
                     sprite,
                     TankPose::new(center, projectile.angle_deg),
@@ -551,10 +636,17 @@ impl Canvas<'_> {
                     self.circle(t((0.0, -1.3)), 0.75 * unit, WHITE, 255);
                 }
                 ProjectileKind::Fragment => {
+                    let opacity = (225.0 * projectile.opacity) as u8;
                     self.silhouette(
-                        &[(0.0, -2.5), (1.8, 0.5), (0.0, 2.0), (-1.6, 0.5)].map(t),
+                        &[(-0.4, -1.95), (0.95, -0.5), (0.3, 1.55), (-0.85, 0.55)].map(t),
+                        0x332C35,
+                        opacity,
+                        0.0,
+                    );
+                    self.silhouette(
+                        &[(-0.4, -1.95), (0.95, -0.5), (-0.24, 0.45)].map(t),
                         team,
-                        (255.0 * projectile.opacity) as u8,
+                        opacity,
                         0.0,
                     );
                 }
@@ -603,6 +695,7 @@ impl Canvas<'_> {
                 }
             }
         }
+        vfx.draw_blast_flashes(self, origin);
         self.lasers(snapshot, origin, laika);
         if show_probes {
             for tank in snapshot.tanks().iter().filter(|tank| tank.alive) {
@@ -618,6 +711,31 @@ impl Canvas<'_> {
 mod tests {
     use super::*;
     use tank_core::{Battle, BattleSettings, Cell, EquipmentKind, Maze, TankInput, TankPose};
+
+    #[test]
+    fn minified_sprites_cover_partial_pixels_on_rotated_edges() {
+        let mut sprite = Sprite {
+            image: Pixmap::new(48, 48).unwrap(),
+            offset: (-6.0, -6.0),
+        };
+        sprite.image.fill(color(0xFF0000, 255));
+        let mut scene = Pixmap::new(26, 26).unwrap();
+        let mut canvas = Canvas {
+            scene: &mut scene,
+            transform: Transform::identity(),
+        };
+        canvas.sprite(
+            &sprite,
+            TankPose::new(Point::new(13.0, 13.0), 32.0),
+            0.75,
+            0.8,
+        );
+        assert_eq!(scene.pixel(13, 13).unwrap().alpha(), 204);
+        assert!(scene
+            .pixels()
+            .iter()
+            .any(|pixel| { (30..175).contains(&pixel.alpha()) && pixel.red() == pixel.alpha() }));
+    }
 
     #[test]
     fn equipped_tanks_add_shield_and_charge_vectors_to_the_headless_frame() {
@@ -812,8 +930,12 @@ mod tests {
             .unwrap();
         let origin = arena_origin(&snapshot);
         let half_wall = (snapshot.scale() / 16.0).floor();
-        let index =
-            |x: f64, y: f64| (y * 2.0).floor() as usize * WIDTH * 2 + (x * 2.0).floor() as usize;
+        let view = arena_view(&snapshot, origin);
+        let index = |x: f64, y: f64| {
+            let mut point = tiny_skia::Point::from_xy(x as f32, y as f32);
+            view.map_point(&mut point);
+            (point.y * 2.0) as usize * WIDTH * 2 + (point.x * 2.0) as usize
+        };
         let x = origin.x + snapshot.scale() * 1.5;
         assert_eq!(
             frame.pixels()[index(x, origin.y - half_wall - 2.0)],

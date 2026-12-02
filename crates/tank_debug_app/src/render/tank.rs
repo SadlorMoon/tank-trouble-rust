@@ -1,8 +1,8 @@
 use tank_core::tank::{HULL_HALF_HEIGHT, HULL_HALF_WIDTH};
-use tank_core::{Point, WeaponKind};
+use tank_core::{Point, ProjectileKind, RenderSnapshot, TankSnapshot, WeaponKind};
 use tiny_skia::{
-    FillRule, GradientStop, LinearGradient, Paint, PathBuilder, Point as SkPoint, SpreadMode,
-    Stroke, Transform,
+    FillRule, GradientStop, LineJoin, LinearGradient, Paint, PathBuilder, Point as SkPoint,
+    SpreadMode, Stroke, Transform,
 };
 
 use super::{add_line, color, Canvas, TRACK};
@@ -11,28 +11,152 @@ use super::{add_line, color, Canvas, TRACK};
 pub(super) struct TankColors {
     body: u32,
     pub(super) turret: u32,
+    pub(super) energy: u32,
     light: u32,
     shade: u32,
 }
 
 impl TankColors {
     pub(super) fn player(id: usize, laika: bool) -> Self {
-        let (body, turret, light, shade) = match (id, laika) {
-            (0, _) => (0xAB1616, 0xE61919, 0xFF5353, 0xB01515),
-            (1, true) => (0x262626, 0x666666, 0x959595, 0x484848),
-            (1, false) => (0x137A13, 0x19D919, 0x76EB58, 0x149714),
-            _ => (0x173CB6, 0x1A53FF, 0x729BFF, 0x183CC5),
+        let (body, turret, light, shade, energy) = match (id, laika) {
+            (0, _) => (0xAB1616, 0xE61919, 0xFF5353, 0xB01515, 0xEF4141),
+            (1, true) => (0x262626, 0x666666, 0x959595, 0x484848, 0x8D95A7),
+            (1, false) => (0x137A13, 0x19D919, 0x76EB58, 0x149714, 0x31BA5B),
+            _ => (0x173CB6, 0x1A53FF, 0x729BFF, 0x183CC5, 0x4E80EC),
         };
         Self {
             body,
             turret,
+            energy,
             light,
             shade,
         }
     }
+
+    pub(super) fn debris(self, track: bool) -> u32 {
+        if track {
+            0x41424B
+        } else {
+            self.body
+        }
+    }
+}
+
+pub(super) fn turret_variant(
+    snapshot: &RenderSnapshot,
+    tank: &TankSnapshot,
+    shot_age: Option<u64>,
+) -> Option<&'static str> {
+    let has_shot = |kind| {
+        snapshot
+            .projectiles()
+            .iter()
+            .any(|shot| shot.owner == tank.id && shot.kind == kind)
+    };
+    match tank.weapon {
+        WeaponKind::Bullet => match shot_age? {
+            0 => Some("bullet_recoil"),
+            1 => Some("bullet_recover"),
+            _ => None,
+        },
+        WeaponKind::Frag => match shot_age? {
+            0 => Some("frag_recoil"),
+            1 => Some("frag_recover_1"),
+            2 => Some("frag_recover_2"),
+            3 => Some("frag_recover_3"),
+            _ => None,
+        },
+        WeaponKind::Gatling => match shot_age? % 3 {
+            1 => Some("gatling_spin_2"),
+            2 => Some("gatling_spin_3"),
+            _ => None,
+        },
+        WeaponKind::Homing if has_shot(ProjectileKind::Homing) => Some("homing_spent"),
+        WeaponKind::RcMissile if tank.control_locked && has_shot(ProjectileKind::RcMissile) => {
+            Some("remote_spent")
+        }
+        WeaponKind::DeathRay => {
+            const FIRING: [&str; 11] = [
+                "death_ray_fire_01",
+                "death_ray_fire_02",
+                "death_ray_fire_03",
+                "death_ray_fire_04",
+                "death_ray_fire_05",
+                "death_ray_fire_06",
+                "death_ray_fire_07",
+                "death_ray_fire_08",
+                "death_ray_fire_09",
+                "death_ray_fire_10",
+                "death_ray_fire_11",
+            ];
+            use tank_core::special::DEATHRAYLIFETIME;
+            let ray = snapshot
+                .death_rays()
+                .iter()
+                .find(|ray| ray.owner == tank.id && !ray.points.is_empty())?;
+            let elapsed = (DEATHRAYLIFETIME - 1).saturating_sub(ray.active_left) as usize;
+            Some(FIRING[elapsed.min(FIRING.len() - 1)])
+        }
+        _ => None,
+    }
 }
 
 impl Canvas<'_> {
+    pub(super) fn toro_horns(&mut self, center: Point, angle: f64, unit: f64, alpha: u8) {
+        if alpha == 0 {
+            return;
+        }
+        let mut path = PathBuilder::new();
+        path.move_to(10.1, -7.7);
+        path.quad_to(17.3, -12.5, 17.7, -20.0);
+        path.line_to(16.8, -25.6);
+        path.quad_to(22.9, -22.4, 24.3, -16.0);
+        path.quad_to(24.4, -9.4, 18.4, -4.0);
+        path.line_to(15.4, -3.5);
+        path.close();
+        let path = path.finish().expect("a closed horn profile");
+        let shader = LinearGradient::new(
+            SkPoint::from_xy(14.7, -16.2),
+            SkPoint::from_xy(22.2, -12.3),
+            vec![
+                GradientStop::new(0.0, color(0xDBE4E9, alpha)),
+                GradientStop::new(0.42, color(0xFFFFFF, alpha)),
+                GradientStop::new(0.53, color(0xF7FAFC, alpha)),
+                GradientStop::new(0.68, color(0xC3CEDB, alpha)),
+                GradientStop::new(1.0, color(0x93A4B5, alpha)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        )
+        .expect("a nonzero horn bevel gradient");
+        let paint = Paint {
+            shader,
+            anti_alias: true,
+            ..Paint::default()
+        };
+        for side in [-1.0, 1.0] {
+            let transform = Transform::from_scale(side * unit as f32, unit as f32)
+                .post_rotate(angle as f32)
+                .post_translate(center.x as f32, center.y as f32);
+            let mut horn = Canvas {
+                scene: self.scene,
+                transform: self.transform.pre_concat(transform),
+            };
+            horn.scene
+                .fill_path(&path, &paint, FillRule::Winding, horn.transform, None);
+            horn.stroke(
+                &path,
+                0x171B23,
+                alpha,
+                &Stroke {
+                    width: 1.36,
+                    line_join: LineJoin::Round,
+                    ..Stroke::default()
+                },
+            );
+        }
+    }
+
     pub(super) fn tank(
         &mut self,
         center: Point,
