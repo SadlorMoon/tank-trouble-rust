@@ -1,6 +1,6 @@
 //! 道具箱刷新、落地动画与四角拾取判定。
 
-use crate::{Cell, GameRng, Maze, Point, Tank, WeaponKind};
+use crate::{Cell, CrateSettings, GameRng, Maze, Point, Tank, WeaponKind};
 
 pub const CRATESPAWNTIMEBASE: u32 = 350;
 pub const CRATESPAWNTIMERANDOM: u32 = 200;
@@ -74,6 +74,7 @@ impl CratePickup {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CrateSystem {
+    settings: CrateSettings,
     timer: f64,
     reachable: Vec<Cell>,
     boxes: Vec<CratePickup>,
@@ -81,15 +82,25 @@ pub(crate) struct CrateSystem {
 }
 
 impl CrateSystem {
-    pub(crate) fn new(maze: &Maze, tanks: &[Tank], rng: &mut impl GameRng) -> Self {
+    pub(crate) fn new(
+        maze: &Maze,
+        tanks: &[Tank],
+        settings: CrateSettings,
+        rng: &mut impl GameRng,
+    ) -> Self {
         let mut system = Self {
-            timer: Self::base_delay(rng),
+            settings,
+            timer: Self::base_delay(rng) * settings.spawn_interval_multiplier(),
             reachable: Vec::new(),
             boxes: Vec::new(),
             enabled: WeaponKind::IMPLEMENTED_SPECIALS.to_vec(),
         };
         system.reset_round(maze, tanks);
         system
+    }
+
+    pub(crate) fn settings(&self) -> CrateSettings {
+        self.settings
     }
 
     pub(crate) fn reset_round(&mut self, maze: &Maze, tanks: &[Tank]) {
@@ -147,8 +158,9 @@ impl CrateSystem {
     ) {
         self.timer -= 1.0;
         if self.timer <= 0.0 {
-            self.timer = Self::base_delay(rng)
-                + CRATESPAWNMAZESIZESCALE / self.reachable.len().max(1) as f64;
+            self.timer = (Self::base_delay(rng)
+                + CRATESPAWNMAZESIZESCALE / self.reachable.len().max(1) as f64)
+                * self.settings.spawn_interval_multiplier();
             self.try_spawn(maze, tanks, rng);
         }
     }
@@ -159,7 +171,7 @@ impl CrateSystem {
         tanks: &[Tank],
         rng: &mut impl GameRng,
     ) -> bool {
-        if self.boxes.len() >= MAX_CRATES || self.reachable.is_empty() {
+        if self.boxes.len() >= self.settings.max_crates() || self.reachable.is_empty() {
             return false;
         }
         let occupied: Vec<_> = tanks
@@ -222,7 +234,7 @@ mod tests {
         let (maze, tank) = corridor();
         let mut rng = SplitMix64::new(7);
         let tanks = [tank];
-        let mut system = CrateSystem::new(&maze, &tanks, &mut rng);
+        let mut system = CrateSystem::new(&maze, &tanks, CrateSettings::default(), &mut rng);
         assert!((350.0..550.0).contains(&system.timer));
         system.timer = 2.0;
         system.advance_spawn_timer(&maze, &tanks, &mut rng);
@@ -243,12 +255,41 @@ mod tests {
     }
 
     #[test]
+    fn first_and_later_crate_spawns_apply_the_configured_multiplier() {
+        let (maze, tank) = corridor();
+        let tanks = [tank];
+        for multiplier in [0.05, 1.0, 2.0] {
+            let mut rng = SplitMix64::new(7);
+            let first_delay =
+                (CrateSystem::base_delay(&mut rng.clone()) * multiplier).ceil() as u32;
+            let mut system =
+                CrateSystem::new(&maze, &tanks, CrateSettings::new(10, multiplier), &mut rng);
+            for _ in 1..first_delay {
+                system.advance_spawn_timer(&maze, &tanks, &mut rng);
+                assert!(system.boxes.is_empty());
+            }
+            let later_delay = (CrateSystem::base_delay(&mut rng.clone())
+                + CRATESPAWNMAZESIZESCALE / 8.0)
+                * multiplier;
+            system.advance_spawn_timer(&maze, &tanks, &mut rng);
+            assert_eq!(system.boxes.len(), 1);
+            assert_eq!(system.timer, later_delay);
+            for _ in 1..(later_delay.ceil() as u32) {
+                system.advance_spawn_timer(&maze, &tanks, &mut rng);
+                assert_eq!(system.boxes.len(), 1);
+            }
+            system.advance_spawn_timer(&maze, &tanks, &mut rng);
+            assert_eq!(system.boxes.len(), 2);
+        }
+    }
+
+    #[test]
     fn box_overshoots_and_lands_then_only_an_unarmed_tank_can_collect() {
         let (maze, tank) = corridor();
         let mut rng = SplitMix64::new(5);
         let scale = maze.scale();
         let mut tanks = [tank];
-        let mut system = CrateSystem::new(&maze, &tanks, &mut rng);
+        let mut system = CrateSystem::new(&maze, &tanks, CrateSettings::default(), &mut rng);
         system.set_enabled(&[WeaponKind::Mine, WeaponKind::Homing, WeaponKind::Homing]);
         assert_eq!(system.enabled(), &[WeaponKind::Homing, WeaponKind::Mine]);
         system.set_enabled(&[WeaponKind::Homing]);

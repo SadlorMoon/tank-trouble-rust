@@ -329,9 +329,11 @@ impl Tank {
     fn front_samples(&self) -> ([Point; 8], usize) {
         let (mut front, count) = self.weapon.front_samples();
         if self.equipment() == Some(EquipmentKind::ElToro) {
+            let (_, half) = TORO_TURRET.center_and_half();
+            let front_y = -half.y * 11.0 / 8.0;
             front[4] = Point::new(0.0, -HULL_HALF_HEIGHT);
-            front[5] = Point::new(-35.8, -74.45 * 11.0 / 16.0);
-            front[6] = Point::new(35.8, -74.45 * 11.0 / 16.0);
+            front[5] = Point::new(-half.x, front_y);
+            front[6] = Point::new(half.x, front_y);
             (front, 7)
         } else if self.missile_launched {
             front[4] = Point::new(0.0, -HULL_HALF_HEIGHT);

@@ -76,6 +76,10 @@ pub(crate) struct Shield {
 }
 
 impl Shield {
+    fn world_radius(size: f64, scale: f64) -> f64 {
+        size * (scale / 100.0)
+    }
+
     fn impacts_left(self) -> usize {
         self.impacts
             .iter()
@@ -92,15 +96,11 @@ impl Shield {
         if self.impacts_left() == 0 {
             self.target_size = 0.0;
         }
-        if self.target_size > self.size {
-            self.size += 2.0;
-        }
-        if self.target_size < self.size {
-            self.size -= 2.0;
-        }
-        if self.target_size == 0.0 {
-            self.size -= 2.0;
-        }
+        self.size = if self.target_size == 0.0 {
+            (self.size - 4.0).max(0.0)
+        } else {
+            self.size + (self.target_size - self.size).clamp(-2.0, 2.0)
+        };
         self.size > 0.0
     }
 }
@@ -169,7 +169,6 @@ impl Equipment {
     }
 
     pub(crate) fn view(self, tank: &Tank, scale: f64) -> Option<EquipmentSnapshot> {
-        let unit = scale / 50.0;
         let owner = tank.id();
         match self {
             Self::None => None,
@@ -183,7 +182,7 @@ impl Equipment {
             Self::Shield(shield) => Some(EquipmentSnapshot::Shield {
                 owner,
                 center: tank.pose().position,
-                radius: shield.size.max(0.0) * unit / 2.0,
+                radius: Shield::world_radius(shield.size, scale),
                 impacts_left: shield.impacts_left(),
                 wave_phase: shield.phase,
                 impacts: shield.impacts,
@@ -355,7 +354,7 @@ pub(crate) fn repulsion(
     match tank.equipment {
         Equipment::Shield(shield) if shield.drawn_size > 0.0 && shield.target_size > 0.0 => {
             let offset = from.offset(center, -1.0);
-            let radius = shield.drawn_size * scale / 100.0;
+            let radius = Shield::world_radius(shield.drawn_size, scale);
             let time = capsule_entry(Point::new(offset.x - 0.5, offset.y), delta, 0.5, radius)?;
             let normal = offset.offset(delta, time);
             (normal.dot(delta) < 0.0).then_some((time, normal))
@@ -374,7 +373,7 @@ pub(crate) fn repulsion(
             let point = from.offset(delta, time);
             let inside = crate::math::squared_distance_to_line(a, b, from) < ELTOROSIZE.powi(2);
             (front.offset(point, -1.0).dot(delta) > 0.0 && (time > 0.0 || inside))
-                .then_some((time, as1_weapon_direction(tank.weapon_rotation())))
+                .then_some((time, forward))
         }
         _ => None,
     }
@@ -401,8 +400,43 @@ pub(crate) fn record_repulsion(tank: &mut Tank, point: Point) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bullet::{first_contact, BulletStep, Shot, BULLET_MUZZLE_OFFSET};
+    use crate::bullet::{first_contact, Shot, BULLET_MUZZLE_OFFSET};
     use crate::{Bullet, Cell, TankPose};
+
+    #[test]
+    fn shield_samples_the_collision_radius_before_shrinking_after_one_impact() {
+        let scale = 80.0;
+        let center = Point::new(200.0, 200.0);
+        let mut tank = Tank::new(0, TankPose::new(center, 90.0), scale);
+        tank.equipment = Equipment::new(Some(EquipmentKind::Shield));
+        for _ in 0..36 {
+            tank.equipment.advance_shield(true);
+        }
+        let from = center.offset(Point::new(0.0, 1.0), 55.0);
+        let incoming = Point::new(0.0, -1.0);
+        assert_eq!(repulsion(&tank, from, incoming, scale).unwrap().0, 0.0);
+        record_repulsion(&mut tank, from);
+        tank.equipment.advance_shield(true);
+        let Some(EquipmentSnapshot::Shield {
+            radius,
+            impacts_left,
+            ..
+        }) = tank.equipment.view(&tank, scale)
+        else {
+            panic!("shield must remain after one impact");
+        };
+        assert_eq!(impacts_left, 1);
+        assert!((radius - 54.4).abs() < 1e-9);
+        assert_eq!(repulsion(&tank, from, incoming, scale).unwrap().0, 0.0);
+        tank.equipment.advance_shield(true);
+        let entry = repulsion(&tank, from, incoming, scale).unwrap().0;
+        assert!((entry - 0.6).abs() < 1e-9);
+        for _ in 0..10 {
+            tank.equipment.advance_shield(true);
+        }
+        assert!(matches!(tank.equipment.view(&tank, scale),
+            Some(EquipmentSnapshot::Shield { radius, .. }) if radius == 48.0));
+    }
 
     #[test]
     fn shield_finishes_same_tick_reflections_before_the_next_frame_shrinks_it() {
@@ -431,12 +465,10 @@ mod tests {
             ),
             scale,
         );
+        let mut hits = Vec::new();
         for left in [1, 0] {
             let mut shot = Bullet::fire(&shooter, &maze);
-            assert!(matches!(
-                shot.advance(&maze, &mut tanks),
-                BulletStep::Active
-            ));
+            assert!(shot.advance(&maze, &mut tanks, &mut hits));
             assert!(shot.velocity().x > 0.0);
             let shield = tanks[0].equipment.view(&tanks[0], scale).unwrap();
             assert!(
@@ -451,10 +483,8 @@ mod tests {
         assert_eq!(shield.size, 70.0);
         assert_eq!(shield.target_size, 50.0);
         let mut third = Bullet::fire(&shooter, &maze);
-        assert!(matches!(
-            third.advance(&maze, &mut tanks),
-            BulletStep::Active
-        ));
+        assert!(third.advance(&maze, &mut tanks, &mut hits));
+        assert!(hits.is_empty());
         assert!(third.velocity().x > 0.0);
         for elapsed in 1..=17 {
             let tank = &mut tanks[0];
@@ -469,8 +499,13 @@ mod tests {
                 if (radius - (70.0 - 4.0 * f64::from(elapsed)) * scale / 100.0).abs() < 1e-9));
         }
         let mut after_shrink = Bullet::fire(&shooter, &maze);
-        assert!(
-            (0..10).any(|_| matches!(after_shrink.advance(&maze, &mut tanks), BulletStep::Hit(0)))
+        assert!((0..10).any(|_| !after_shrink.advance(&maze, &mut tanks, &mut hits)));
+        assert_eq!(
+            hits,
+            [Hit {
+                owner: 1,
+                victim: 0
+            }]
         );
         tanks[0].equipment.advance_shield(true);
         assert_eq!(tanks[0].equipment(), None);

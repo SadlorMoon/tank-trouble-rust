@@ -5,7 +5,7 @@ mod mine;
 
 use crate::battle::retain_existing;
 use crate::bullet::{
-    advance_bouncing, bounce_step, clear_muzzle, first_contact, Shot, BULLET_MUZZLE_OFFSET,
+    bounce_step, clear_muzzle, first_contact, hit_tanks_at, Shot, BULLET_MUZZLE_OFFSET,
 };
 use crate::equipment::{advance_toros, ToroTrail};
 use crate::math::{as1_weapon_direction, direction_from_angle_deg};
@@ -223,7 +223,7 @@ impl Flight {
         } else {
             self.advance_wall_steps(maze, None);
         }
-        if self.deadly == 0 && flight_hits(tanks, hits, self.owner, self.position) {
+        if self.deadly == 0 && hit_tanks_at(tanks, hits, self.owner, self.position, |_| true) {
             return false;
         }
         if let FlightMode::Homing(HomingPhase::Blind(left)) = self.mode {
@@ -370,7 +370,7 @@ impl Flight {
             }
         }
         *rotation = (*rotation + *spin).rem_euclid(360.0);
-        !flight_hits(tanks, hits, self.owner, self.position)
+        !hit_tanks_at(tanks, hits, self.owner, self.position, |_| true)
     }
 
     fn fragments<'a>(
@@ -409,21 +409,6 @@ fn register_hit(tanks: &mut [Tank], hits: &mut Vec<Hit>, owner: TankId, victim: 
     hits.push(Hit { owner, victim });
 }
 
-fn flight_hits(tanks: &mut [Tank], hits: &mut Vec<Hit>, owner: TankId, position: Point) -> bool {
-    let before = hits.len();
-    for tank in tanks
-        .iter_mut()
-        .filter(|t| t.is_alive() && t.contains(position))
-    {
-        tank.alive = false;
-        hits.push(Hit {
-            owner,
-            victim: tank.id(),
-        });
-    }
-    hits.len() != before
-}
-
 fn homing_target(maze: &Maze, tanks: &[Tank], owner: TankId, position: Point) -> Option<Point> {
     let cell = maze.cell_at(position)?;
     let distances = maze.homing_distances(cell)?;
@@ -457,17 +442,22 @@ struct Laser {
 }
 
 impl Laser {
-    fn fire(tank: &Tank, maze: &Maze) -> Option<Self> {
-        let position = clear_muzzle(tank, maze)?;
-        let step = LASERSPEED * (maze.scale() / 50.0) / LASERHITCHECKINTERVALS as f64;
-        Some(Self {
+    fn fire(tank: &Tank, maze: &Maze) -> Self {
+        let scale = maze.scale();
+        let direction = as1_weapon_direction(tank.weapon_rotation());
+        let position = tank
+            .pose()
+            .position
+            .offset(direction, scale * BULLET_MUZZLE_OFFSET);
+        let step = LASERSPEED / LASERHITCHECKINTERVALS as f64 * (scale / 50.0);
+        Self {
             owner: tank.id(),
             position,
-            step: Point::new(0.0, 0.0).offset(tank.forward(), step),
+            step: Point::new(0.0, 0.0).offset(direction, step),
             active_ticks: LASERLIFETIME,
             deadly: LASERDEADLY,
             points: Vec::new(),
-        })
+        }
     }
 
     fn advance(&mut self, maze: &Maze, tanks: &mut [Tank], hits: &mut Vec<Hit>) -> bool {
@@ -479,20 +469,9 @@ impl Laser {
         self.active_ticks -= 1;
         for _ in 0..LASERHITCHECKINTERVALS {
             self.deadly = self.deadly.saturating_sub(1);
-            let hit = advance_bouncing(
-                maze,
-                tanks,
-                &mut self.position,
-                &mut self.step,
-                Shot {
-                    owner: self.owner,
-                    deadly: self.deadly == 0,
-                    leaving_muzzle: false,
-                },
-            );
+            bounce_step(maze, &mut self.position, &mut self.step);
             self.points.push(self.position);
-            if let Some(victim) = hit {
-                register_hit(tanks, hits, self.owner, victim);
+            if self.deadly == 0 && hit_tanks_at(tanks, hits, self.owner, self.position, |_| true) {
                 self.active_ticks = 0;
                 break;
             }
@@ -768,12 +747,7 @@ impl SpecialWeapons {
         self.flights
             .iter()
             .map(|flight| flight.owner)
-            .chain(
-                self.lasers
-                    .iter()
-                    .filter(|laser| laser.active_ticks > 0)
-                    .map(|laser| laser.owner),
-            )
+            .chain(self.lasers.iter().map(|laser| laser.owner))
             .chain(self.death_rays().map(|ray| ray.owner))
             .chain(self.mines().map(|mine| mine.owner))
     }
@@ -801,7 +775,7 @@ impl SpecialWeapons {
         if pulled {
             match tank.weapon() {
                 WeaponKind::Laser if self.aimer_ready(tank) => {
-                    self.lasers.extend(Laser::fire(tank, maze));
+                    self.lasers.push(Laser::fire(tank, maze));
                 }
                 WeaponKind::Frag => {
                     if let Some(existing) = self.flights.iter_mut().find(|flight| {
@@ -1045,7 +1019,7 @@ mod tests {
         );
         let maze = corridor(64);
         let mut tanks = [tank(&maze, 0, Cell::new(25, 0), 90.0, WeaponKind::Laser)];
-        let mut beam = Laser::fire(&tanks[0], &maze).unwrap();
+        let mut beam = Laser::fire(&tanks[0], &maze);
         let start = beam.position;
         let mut hits = Vec::new();
         for tick in 1..=8 {
@@ -1069,7 +1043,7 @@ mod tests {
         let maze = corridor(64);
         let scale = maze.scale();
         let owner = tank(&maze, 0, Cell::new(25, 0), 90.0, WeaponKind::Laser);
-        let mut beam = Laser::fire(&owner, &maze).unwrap();
+        let mut beam = Laser::fire(&owner, &maze);
         let start = beam.position;
         let target_position = start.offset(Point::new(1.0, 0.0), 0.14 * scale);
         let target = Tank::new(1, TankPose::new(target_position, 0.0), scale);

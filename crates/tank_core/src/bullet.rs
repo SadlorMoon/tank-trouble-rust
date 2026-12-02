@@ -4,27 +4,23 @@ use crate::equipment::{record_repulsion, repulsion};
 use crate::math::Point;
 use crate::maze::{Maze, WallHitQuery};
 use crate::tank::{Tank, TankId};
+use crate::Hit;
 
 pub const BULLET_MUZZLE_OFFSET: f64 = 4.5 / 16.0;
 pub const BULLET_SPEED: f64 = 4.5;
 pub const BULLET_LIFETIME: u32 = 250;
 pub const BULLET_SUBSTEPS: usize = 7;
 pub const BULLET_DEADLY_DELAY: u32 = 0;
-pub const MAX_LIVE_BULLETS: usize = 5;
+pub const DEFAULT_LIVE_BULLETS: usize = 5;
+pub const MAX_LIVE_BULLETS: usize = 10;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bullet {
     owner: TankId,
     position: Point,
-    velocity: Point,
+    step: Point,
     ticks_left: u32,
     deadly_delay: u32,
-}
-
-pub(crate) enum BulletStep {
-    Active,
-    Hit(TankId),
-    Expired,
 }
 
 pub(crate) fn muzzle(tank: &Tank, scale: f64) -> Point {
@@ -159,22 +155,24 @@ pub(crate) fn bounce_step(
     Some((flip_x, flip_y))
 }
 
-pub(crate) fn advance_bouncing(
-    maze: &Maze,
+pub(crate) fn hit_tanks_at(
     tanks: &mut [Tank],
-    position: &mut Point,
-    step: &mut Point,
-    mut shot: Shot,
-) -> Option<TankId> {
-    let start = *position;
-    let bounced = bounce_step(maze, position, step);
-    let delta = position.offset(start, -1.0);
-    shot.leaving_muzzle &= bounced.is_none();
-    if let Some(contact) = first_contact(tanks, start, delta, maze.scale(), shot) {
-        *position = start.offset(delta, contact.time);
-        return contact.resolve(tanks, *position, step);
+    hits: &mut Vec<Hit>,
+    owner: TankId,
+    position: Point,
+    can_hit: impl Fn(&Tank) -> bool,
+) -> bool {
+    let before = hits.len();
+    for tank in tanks.iter_mut().filter(|tank| tank.is_alive()) {
+        if can_hit(tank) && tank.contains(position) {
+            tank.alive = false;
+            hits.push(Hit {
+                owner,
+                victim: tank.id(),
+            });
+        }
     }
-    None
+    hits.len() != before
 }
 
 impl Bullet {
@@ -186,63 +184,50 @@ impl Bullet {
     }
     /// 每 tick 的世界坐标位移。
     pub const fn velocity(&self) -> Point {
-        self.velocity
+        Point::new(
+            self.step.x * BULLET_SUBSTEPS as f64,
+            self.step.y * BULLET_SUBSTEPS as f64,
+        )
     }
     pub const fn ticks_left(&self) -> u32 {
         self.ticks_left
     }
 
     pub(crate) fn fire(tank: &Tank, maze: &Maze) -> Self {
-        let speed = BULLET_SPEED * (maze.scale() / 50.0);
+        let scale = maze.scale();
+        let step_size = BULLET_SPEED / BULLET_SUBSTEPS as f64 * (scale / 50.0);
         Self {
             owner: tank.id(),
-            position: muzzle(tank, maze.scale()),
-            velocity: Point::new(0.0, 0.0).offset(tank.forward(), speed),
+            position: muzzle(tank, scale),
+            step: Point::new(0.0, 0.0).offset(tank.forward(), step_size),
             ticks_left: BULLET_LIFETIME,
             deadly_delay: BULLET_DEADLY_DELAY,
         }
     }
 
-    pub(crate) fn advance(&mut self, maze: &Maze, tanks: &mut [Tank]) -> BulletStep {
-        let mut step = Point::new(
-            self.velocity.x / BULLET_SUBSTEPS as f64,
-            self.velocity.y / BULLET_SUBSTEPS as f64,
-        );
+    pub(crate) fn advance(&mut self, maze: &Maze, tanks: &mut [Tank], hits: &mut Vec<Hit>) -> bool {
         let mut leaving_muzzle = self.ticks_left == BULLET_LIFETIME;
         for _ in 0..BULLET_SUBSTEPS {
-            leaving_muzzle &= bounce_step(maze, &mut self.position, &mut step).is_none();
+            leaving_muzzle &= bounce_step(maze, &mut self.position, &mut self.step).is_none();
             for tank in tanks.iter_mut().filter(|tank| tank.is_alive()) {
                 // A time of zero means the current point is already in the equipment's shape.
-                if let Some((_, normal)) = repulsion(tank, self.position, step, maze.scale())
+                if let Some((_, normal)) = repulsion(tank, self.position, self.step, maze.scale())
                     .filter(|(time, _)| *time == 0.0)
                 {
-                    step = reflect(step, normal);
+                    self.step = reflect(self.step, normal);
                     record_repulsion(tank, self.position);
                     leaving_muzzle = false;
                 }
             }
         }
-        self.velocity = Point::new(
-            step.x * BULLET_SUBSTEPS as f64,
-            step.y * BULLET_SUBSTEPS as f64,
-        );
-        if self.deadly_delay == 0 {
-            for tank in tanks.iter().filter(|tank| tank.is_alive()) {
-                if tank.id() == self.owner && (leaving_muzzle || tank.equipment.protects_owner()) {
-                    continue;
-                }
-                if tank.contains(self.position) {
-                    return BulletStep::Hit(tank.id());
-                }
-            }
-        }
+        // 最后一个子步可同时命中重叠的坦克，弹体只移除一次。
+        let hit = self.deadly_delay == 0
+            && hit_tanks_at(tanks, hits, self.owner, self.position, |tank| {
+                tank.id() != self.owner || !(leaving_muzzle || tank.equipment.protects_owner())
+            });
         self.deadly_delay = self.deadly_delay.saturating_sub(1);
         self.ticks_left -= 1;
-        if self.ticks_left == 0 {
-            BulletStep::Expired
-        } else {
-            BulletStep::Active
-        }
+        !hit && self.ticks_left > 0
     }
 }
 
@@ -254,30 +239,32 @@ mod tests {
     #[test]
     fn muzzle_speed_substeps_delay_and_lifetime_match_the_specification() {
         assert_eq!(
-            (BULLET_SUBSTEPS, BULLET_DEADLY_DELAY, MAX_LIVE_BULLETS),
-            (7, 0, 5)
+            (
+                BULLET_SUBSTEPS,
+                BULLET_DEADLY_DELAY,
+                DEFAULT_LIVE_BULLETS,
+                MAX_LIVE_BULLETS
+            ),
+            (7, 0, 5, 10)
         );
         let maze = Maze::from_passages(1, 1, &[]).unwrap();
         let scale = maze.scale();
         let center = maze.cell_center(Cell::new(0, 0)).unwrap();
         let tank = Tank::new(0, TankPose::new(center, 90.0), scale);
         let mut bullet = Bullet::fire(&tank, &maze);
+        let mut hits = Vec::new();
         let start = bullet.position();
         assert!((start.x - center.x - scale * 4.5 / 16.0).abs() < 1e-10);
         assert!((bullet.velocity().x - 4.5 * (scale / 50.0)).abs() < 1e-10);
         assert_eq!(bullet.ticks_left(), 250);
-        assert!(matches!(
-            bullet.advance(&maze, &mut [tank]),
-            BulletStep::Active
-        ));
+        assert!(bullet.advance(&maze, &mut [tank], &mut hits));
         assert!((bullet.position().x - start.x - 4.5 * (scale / 50.0)).abs() < 1e-10);
         for _ in 1..249 {
-            assert!(matches!(bullet.advance(&maze, &mut []), BulletStep::Active));
+            assert!(bullet.advance(&maze, &mut [], &mut hits));
         }
-        assert!(matches!(
-            bullet.advance(&maze, &mut []),
-            BulletStep::Expired
-        ));
+        assert!(!bullet.advance(&maze, &mut [], &mut hits));
+        assert!(hits.is_empty());
+        assert_eq!(bullet.ticks_left(), 0);
     }
 
     #[test]
@@ -352,14 +339,17 @@ mod tests {
         direct_hit.position.x -= 0.015 * scale;
         assert!(!tanks[0].contains(shot.position));
         assert!(tanks[0].contains(Point::new(center.x, y)));
-        assert!(matches!(
-            shot.advance(&maze, &mut tanks),
-            BulletStep::Active
-        ));
+        let mut hits = Vec::new();
+        assert!(shot.advance(&maze, &mut tanks, &mut hits));
+        assert!(hits.is_empty());
         assert!(!tanks[0].contains(shot.position));
-        assert!(matches!(
-            direct_hit.advance(&maze, &mut tanks),
-            BulletStep::Hit(0)
-        ));
+        assert!(!direct_hit.advance(&maze, &mut tanks, &mut hits));
+        assert_eq!(
+            hits,
+            [Hit {
+                owner: 1,
+                victim: 0
+            }]
+        );
     }
 }

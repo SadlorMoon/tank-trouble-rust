@@ -2,8 +2,8 @@
 
 use std::fmt;
 
-use crate::bullet::{Bullet, BulletStep, MAX_LIVE_BULLETS};
-use crate::config::{BattleSettings, MazeOptions};
+use crate::bullet::Bullet;
+use crate::config::{BattleOptions, BattleSettings, CrateSettings, MazeOptions};
 use crate::crate_pickup::CrateSystem;
 use crate::equipment::{Equipment, EquipmentKind};
 use crate::maze::{Cell, Maze, MazeError};
@@ -138,7 +138,16 @@ impl Battle {
         settings: BattleSettings,
         spawns: &[TankPose],
     ) -> Result<Self, BattleError> {
-        Self::from_round(maze, settings, spawns, None, SplitMix64::new(0))
+        Self::new_with_options(maze, settings.with_crates(CrateSettings::default()), spawns)
+    }
+
+    /// 固定出生点及迷宫，使用指定的对战与道具箱规则。
+    pub fn new_with_options(
+        maze: Maze,
+        options: BattleOptions,
+        spawns: &[TankPose],
+    ) -> Result<Self, BattleError> {
+        Self::from_round(maze, options, spawns, None, SplitMix64::new(0))
     }
 
     /// 用给定种子生成初局。提供选项时，每次重开都沿用给定网格尺寸。
@@ -148,24 +157,39 @@ impl Battle {
         fixed_maze: Option<MazeOptions>,
         seed: u64,
     ) -> Result<Self, BattleError> {
+        Self::new_random_round_with_options(
+            tank_count,
+            settings.with_crates(CrateSettings::default()),
+            fixed_maze,
+            seed,
+        )
+    }
+
+    /// 随机生成迷宫和出生点，坦克以普通炮出生。箱子规则随对战保留。
+    pub fn new_random_round_with_options(
+        tank_count: usize,
+        options: BattleOptions,
+        fixed_maze: Option<MazeOptions>,
+        seed: u64,
+    ) -> Result<Self, BattleError> {
         let mut rng = SplitMix64::new(seed);
         let (maze, spawns) = Self::generate_round(tank_count, fixed_maze, &mut rng)?;
-        Self::from_round(maze, settings, &spawns, fixed_maze, rng)
+        Self::from_round(maze, options, &spawns, fixed_maze, rng)
     }
 
     fn from_round(
         maze: Maze,
-        settings: BattleSettings,
+        options: BattleOptions,
         spawns: &[TankPose],
         fixed_maze: Option<MazeOptions>,
         mut rng: SplitMix64,
     ) -> Result<Self, BattleError> {
         let tanks = Self::spawn_tanks(&maze, spawns)?;
-        let crates = CrateSystem::new(&maze, &tanks, &mut rng);
+        let crates = CrateSystem::new(&maze, &tanks, options.crates, &mut rng);
         let special = SpecialWeapons::new(tanks.len());
         Ok(Self {
             maze,
-            settings,
+            settings: options.battle,
             tick: 0,
             round_number: 1,
             phase: Self::initial_phase(tanks.len()),
@@ -315,7 +339,12 @@ impl Battle {
         &self.bullets
     }
 
-    /// 设置道具箱能给出的特殊武器。列举已实现的武器即可，空列表关闭奖池。
+    pub fn crate_settings(&self) -> CrateSettings {
+        self.crates.settings()
+    }
+
+    /// 设置之后生成的箱子奖池。过滤普通弹，合并重复项，按固定列表顺序均匀抽取。
+    /// 空列表关闭奖池。已有箱子保持原奖品，筛选规则跨回合保留。
     pub fn set_enabled_specials(&mut self, weapons: &[WeaponKind]) {
         self.crates.set_enabled(weapons);
     }
@@ -473,7 +502,7 @@ impl Battle {
                     .iter()
                     .filter(|bullet| bullet.owner() == tank.id())
                     .count();
-                if active < self.settings.max_bullets.min(MAX_LIVE_BULLETS) {
+                if active < self.settings.bullet_limit() {
                     self.bullets.push(Bullet::fire(tank, &self.maze));
                 }
             }
@@ -500,18 +529,7 @@ impl Battle {
             tank.equipment.advance_shield(alive);
         }
         retain_existing(&mut self.bullets, existing_bullets, |bullet| {
-            match bullet.advance(&self.maze, tanks) {
-                BulletStep::Active => true,
-                BulletStep::Expired => false,
-                BulletStep::Hit(victim) => {
-                    tanks[victim].alive = false;
-                    hits.push(Hit {
-                        owner: bullet.owner(),
-                        victim,
-                    });
-                    false
-                }
-            }
+            bullet.advance(&self.maze, tanks, &mut hits)
         });
         self.special.advance(
             &self.maze,
@@ -618,69 +636,207 @@ mod tests {
     }
 
     #[test]
-    fn five_live_bullets_per_tank_and_expiration_reopens_capacity() {
+    fn configured_live_bullet_limit_is_per_tank_and_expiration_reopens_capacity() {
         let maze = corridor(64);
         let spawns = [
             TankPose::new(maze.cell_center(Cell::new(31, 0)).unwrap(), 270.0),
             TankPose::new(maze.cell_center(Cell::new(32, 0)).unwrap(), 90.0),
         ];
-        let mut battle = Battle::new(
-            maze,
-            BattleSettings {
-                max_bullets: usize::MAX,
-                ..BattleSettings::default()
-            },
-            &spawns,
-        )
-        .unwrap();
         let fire = [TankInput {
             fire: true,
             ..TankInput::default()
         }; 2];
         let idle = [TankInput::default(); 2];
-        for presses in 1..=6 {
-            battle.step(&fire).unwrap();
-            battle.step(&fire).unwrap();
-            battle.step(&idle).unwrap();
-            for id in 0..2 {
-                let count = battle
-                    .bullets()
-                    .iter()
-                    .filter(|shot| shot.owner() == id)
-                    .count();
-                assert_eq!(count, presses.min(5));
+        for (max_bullets, expected) in [(0, 0), (1, 1), (5, 5), (6, 6), (10, 10), (usize::MAX, 10)]
+        {
+            let settings = BattleSettings {
+                max_bullets,
+                ..BattleSettings::default()
+            };
+            let mut battle = Battle::new(maze.clone(), settings, &spawns).unwrap();
+            for presses in 1..=11 {
+                battle.step(&fire).unwrap();
+                battle.step(&fire).unwrap();
+                battle.step(&idle).unwrap();
+                for id in 0..2 {
+                    let count = battle
+                        .bullets()
+                        .iter()
+                        .filter(|shot| shot.owner() == id)
+                        .count();
+                    assert_eq!(count, presses.min(expected));
+                }
             }
+            for _ in 0..250 {
+                assert!(battle.step(&idle).unwrap().hits.is_empty());
+            }
+            assert!(battle.bullets().is_empty());
+            battle.step(&fire).unwrap();
+            assert_eq!(battle.bullets().len(), 2 * expected.min(1));
         }
-        for _ in 0..250 {
-            assert!(battle.step(&idle).unwrap().hits.is_empty());
-        }
-        assert!(battle.bullets().is_empty());
-        battle.step(&fire).unwrap();
-        assert_eq!(battle.bullets().len(), 2);
     }
 
     #[test]
-    fn hit_removes_the_round_and_credits_the_first_live_target() {
-        let maze = corridor(3);
-        let mut spawns = [TankPose::new(Point::new(0.0, 0.0), 0.0); 3];
-        spawns[0] = TankPose::new(maze.cell_center(Cell::new(0, 0)).unwrap(), 90.0);
-        spawns[1] = TankPose::new(maze.cell_center(Cell::new(1, 0)).unwrap(), 0.0);
-        spawns[2] = spawns[1];
+    fn reflected_bullet_destroys_overlapping_tanks_and_draws_the_round() {
+        let maze = Maze::from_passages(1, 1, &[]).unwrap();
+        let center = maze.cell_center(Cell::new(0, 0)).unwrap();
+        let spawns = [TankPose::new(center, 45.0), TankPose::new(center, 225.0)];
         let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
-
-        for victim in [1, 2] {
-            let mut inputs = [TankInput::default(); 3];
-            inputs[0].fire = true;
-            assert!(battle.step(&inputs).unwrap().hits.is_empty());
-            inputs[0].fire = false;
-            let mut hits = Vec::new();
-            for _ in 0..8 {
-                hits.extend(battle.step(&inputs).unwrap().hits);
-            }
-            assert_eq!(hits, [Hit { owner: 0, victim }]);
-            assert!(battle.bullets().is_empty());
-            assert!(!battle.tanks()[victim].is_alive());
+        let idle = [TankInput::default(); 2];
+        let mut inputs = idle;
+        inputs[0].fire = true;
+        assert!(battle.step(&inputs).unwrap().hits.is_empty());
+        assert_eq!(battle.bullets()[0].ticks_left(), 250);
+        for tick in 2..9 {
+            assert!(battle.step(&idle).unwrap().hits.is_empty());
+            assert_eq!(battle.bullets()[0].ticks_left(), 251 - tick);
         }
+        let report = battle.step(&idle).unwrap();
+        assert_eq!(report.tick, 9);
+        assert_eq!(
+            report.hits,
+            [
+                Hit {
+                    owner: 0,
+                    victim: 0
+                },
+                Hit {
+                    owner: 0,
+                    victim: 1
+                }
+            ]
+        );
+        assert!(battle.bullets().is_empty());
+        assert!(battle.tanks().iter().all(|tank| !tank.is_alive()));
+        assert_eq!(battle.phase().end_countdown(), 124);
+
+        for _ in 0..74 {
+            battle.step(&idle).unwrap();
+        }
+        let frozen = battle.snapshot();
+        assert_eq!(frozen.tick(), 83);
+        assert_eq!(frozen.phase(), RoundPhase::Frozen { ticks_left: 50 });
+        assert_eq!(battle.scores(), &[0, 0]);
+        for _ in 0..50 {
+            assert!(battle.step(&inputs).unwrap().hits.is_empty());
+        }
+        let reset = battle.snapshot();
+        assert_eq!(reset.tick(), 133);
+        assert_eq!(reset.phase(), RoundPhase::Reset { ticks_left: 4 });
+        assert!(reset.tanks().is_empty());
+        for _ in 0..4 {
+            battle.step(&inputs).unwrap();
+        }
+        let next = battle.snapshot();
+        assert_eq!(next.tick(), 137);
+        assert_eq!(next.round_number(), 2);
+        assert_eq!(next.phase(), RoundPhase::Playing);
+        assert!(next.bullets().is_empty());
+        assert!(next
+            .tanks()
+            .iter()
+            .all(|tank| tank.alive && tank.score == 0));
+    }
+
+    #[test]
+    fn straight_shot_scores_once_and_keeps_the_score_across_reset() {
+        let maze = corridor(16);
+        let spawns = [
+            TankPose::new(maze.cell_center(Cell::new(1, 0)).unwrap(), 90.0),
+            TankPose::new(maze.cell_center(Cell::new(15, 0)).unwrap(), 270.0),
+        ];
+        let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+        let mut inputs = [TankInput::default(); 2];
+        inputs[0].fire = true;
+        battle.step(&inputs).unwrap();
+        inputs[0].fire = false;
+        for _ in 2..151 {
+            assert!(battle.step(&inputs).unwrap().hits.is_empty());
+        }
+        let hit = battle.step(&inputs).unwrap();
+        assert_eq!(hit.tick, 151);
+        assert_eq!(
+            hit.hits,
+            [Hit {
+                owner: 0,
+                victim: 1
+            }]
+        );
+        assert_eq!(battle.phase(), RoundPhase::Aftermath { ticks_left: 74 });
+        assert_eq!(battle.scores(), &[0, 0]);
+        for _ in 0..74 {
+            battle.step(&inputs).unwrap();
+        }
+        let frozen = battle.snapshot();
+        assert_eq!(frozen.tick(), 225);
+        assert_eq!(frozen.phase(), RoundPhase::Frozen { ticks_left: 50 });
+        assert_eq!(frozen.tanks()[0].score, 1);
+        for _ in 0..50 {
+            battle.step(&inputs).unwrap();
+        }
+        assert_eq!(battle.phase(), RoundPhase::Reset { ticks_left: 4 });
+        assert_eq!(battle.scores(), &[1, 0]);
+        for _ in 0..4 {
+            battle.step(&inputs).unwrap();
+        }
+        let next = battle.snapshot();
+        assert_eq!(next.tick(), 279);
+        assert_eq!(next.phase(), RoundPhase::Playing);
+        assert_eq!(next.round_number(), 2);
+        assert_eq!(next.tanks()[0].score, 1);
+        assert!(next.tanks().iter().all(|tank| tank.alive));
+    }
+
+    #[test]
+    fn configured_crate_limit_applies_to_manual_and_automatic_spawns() {
+        let maze = corridor(32);
+        let spawns = [
+            TankPose::new(maze.cell_center(Cell::new(0, 0)).unwrap(), 90.0),
+            TankPose::new(maze.cell_center(Cell::new(31, 0)).unwrap(), 270.0),
+        ];
+        for limit in [0, 1, 3, 10] {
+            let crates = CrateSettings::new(limit, 0.05);
+            let options = BattleSettings::default().with_crates(crates);
+            let battle = Battle::new_with_options(maze.clone(), options, &spawns).unwrap();
+            assert_eq!(battle.crate_settings(), crates);
+            let mut manual = battle.clone();
+            for _ in 0..100 {
+                manual.debug_spawn_crate();
+            }
+            assert_eq!(manual.snapshot().crates().len(), limit);
+            let mut automatic = battle;
+            for _ in 0..400 {
+                automatic.step(&[TankInput::default(); 2]).unwrap();
+            }
+            assert_eq!(automatic.snapshot().crates().len(), limit);
+        }
+    }
+
+    #[test]
+    fn seeded_rounds_keep_the_filtered_crate_pool_and_start_with_standard_cannons() {
+        let crates = CrateSettings::new(2, 0.05);
+        let options = BattleSettings::default().with_crates(crates);
+        let mut battle = Battle::new_random_round_with_options(2, options, None, 17).unwrap();
+        assert_eq!(battle.enabled_specials(), &WeaponKind::IMPLEMENTED_SPECIALS);
+        battle.set_enabled_specials(&[WeaponKind::Mine, WeaponKind::Bullet, WeaponKind::Mine]);
+        battle.debug_set_weapon(0, WeaponKind::Frag);
+        battle.restart_round().unwrap();
+        assert_eq!(battle.crate_settings(), crates);
+        assert_eq!(battle.enabled_specials(), &[WeaponKind::Mine]);
+        assert!(battle
+            .tanks()
+            .iter()
+            .all(|tank| tank.weapon() == WeaponKind::Bullet));
+        for _ in 0..100 {
+            battle.debug_spawn_crate();
+        }
+        assert_eq!(battle.snapshot().crate_weapons(), &[WeaponKind::Mine; 2]);
+        battle.set_enabled_specials(&[]);
+        battle.restart_round().unwrap();
+        for _ in 0..100 {
+            assert!(!battle.debug_spawn_crate());
+        }
+        assert!(battle.snapshot().crates().is_empty());
     }
 
     #[test]

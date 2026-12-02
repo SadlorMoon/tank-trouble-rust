@@ -126,8 +126,32 @@ fn laser_holds_the_chassis_until_it_switches_back_to_bullet() {
     assert_eq!(released.tanks()[0].weapon, WeaponKind::Bullet);
     assert_eq!(released.tanks()[0].pose, start);
     assert!(!released.lasers()[0].points.is_empty());
+    assert_eq!(released.tanks()[0].live_bullets, 1);
     battle.step(&[steer, IDLE]).unwrap();
     assert_ne!(battle.tanks[0].pose(), start);
+}
+
+#[test]
+fn laser_locks_on_fire_even_when_the_muzzle_is_inside_a_wall() {
+    let maze = Maze::from_passages(1, 1, &[]).unwrap();
+    let center = maze.cell_center(Cell::new(0, 0)).unwrap();
+    let mut battle = line_battle(
+        TankPose::new(center, 0.0),
+        TankPose::new(center, 180.0),
+        maze,
+    );
+    let scale = battle.maze.scale();
+    let pose = TankPose::new(Point::new(center.x, scale * 0.30), 0.0);
+    battle.tanks[0] = Tank::new(0, pose, scale);
+    assert!(battle.debug_set_weapon(0, WeaponKind::Laser));
+    assert!(crate::bullet::clear_muzzle(&battle.tanks[0], &battle.maze).is_none());
+    battle.step(&[FIRE, IDLE]).unwrap();
+    let fired = battle.snapshot();
+    assert!(fired.tanks()[0].control_locked);
+    assert!(fired.lasers()[0].points.is_empty());
+    assert!(fired.aimers().is_empty());
+    battle.step(&[IDLE, IDLE]).unwrap();
+    assert!(!battle.snapshot().lasers()[0].points.is_empty());
 }
 
 #[test]
@@ -464,6 +488,11 @@ fn toro_uses_ten_charge_ticks_then_fifteen_forced_ticks_with_fading_trail() {
     let mut battle = arena();
     assert!(battle.set_equipment(0, Some(EquipmentKind::ElToro)));
     assert_eq!(battle.tanks[0].collision_points().len(), 22);
+    let tank = &battle.tanks[0];
+    let probes = tank.collision_points();
+    let probe_y = -74.45 * 11.0 / 16.0;
+    assert_eq!(probes[5], tank.local_to_global(Point::new(-35.8, probe_y)));
+    assert_eq!(probes[6], tank.local_to_global(Point::new(35.8, probe_y)));
     let start = battle.tanks[0].pose();
     let throttle = TankInput {
         backward: true,

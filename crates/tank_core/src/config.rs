@@ -1,6 +1,7 @@
 //! 固定逻辑步长、迷宫画布尺寸和生成配置。
 
-use crate::bullet::MAX_LIVE_BULLETS;
+use crate::bullet::{DEFAULT_LIVE_BULLETS, MAX_LIVE_BULLETS};
+use crate::crate_pickup::MAX_CRATES;
 
 use std::time::Duration;
 
@@ -47,7 +48,7 @@ impl Default for MazeOptions {
 /// 对战开始时确定的普通弹及驾驶规则。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BattleSettings {
-    /// 每车普通活弹上限，最高为 5。零表示关闭普通弹发射。
+    /// 每车普通活弹上限，最高为 10。零表示关闭普通弹发射。
     pub max_bullets: usize,
     /// 受阻时执行两轮左右与前后贴墙纠偏。
     pub use_smooth_collision: bool,
@@ -56,10 +57,76 @@ pub struct BattleSettings {
 impl Default for BattleSettings {
     fn default() -> Self {
         Self {
-            max_bullets: MAX_LIVE_BULLETS,
+            max_bullets: DEFAULT_LIVE_BULLETS,
             use_smooth_collision: true,
         }
     }
+}
+
+impl BattleSettings {
+    /// 扩展对战规则，同时保留现有结构体字面量和构造函数。
+    pub const fn with_crates(self, crates: CrateSettings) -> BattleOptions {
+        BattleOptions {
+            battle: self,
+            crates,
+        }
+    }
+
+    pub(crate) fn bullet_limit(self) -> usize {
+        self.max_bullets.min(MAX_LIVE_BULLETS)
+    }
+}
+
+/// 道具箱上限和自动生成间隔。各回合沿用同一配置。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CrateSettings {
+    max_crates: usize,
+    spawn_interval_multiplier: f64,
+}
+
+impl CrateSettings {
+    pub const MAX_LIMIT: usize = 10;
+    pub const MIN_INTERVAL_MULTIPLIER: f64 = 0.05;
+    pub const MAX_INTERVAL_MULTIPLIER: f64 = 2.0;
+
+    /// 箱数限制在 0..=10，零表示禁用生成。倍率限制在 0.05..=2.0，
+    /// NaN 使用默认倍率 1.0。
+    pub fn new(max_crates: usize, spawn_interval_multiplier: f64) -> Self {
+        let spawn_interval_multiplier = if spawn_interval_multiplier.is_nan() {
+            1.0
+        } else {
+            spawn_interval_multiplier
+                .clamp(Self::MIN_INTERVAL_MULTIPLIER, Self::MAX_INTERVAL_MULTIPLIER)
+        };
+        Self {
+            max_crates: max_crates.min(Self::MAX_LIMIT),
+            spawn_interval_multiplier,
+        }
+    }
+
+    pub const fn max_crates(self) -> usize {
+        self.max_crates
+    }
+
+    pub const fn spawn_interval_multiplier(self) -> f64 {
+        self.spawn_interval_multiplier
+    }
+}
+
+impl Default for CrateSettings {
+    fn default() -> Self {
+        Self {
+            max_crates: MAX_CRATES,
+            spawn_interval_multiplier: 1.0,
+        }
+    }
+}
+
+/// 带有道具箱规则的对战配置。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BattleOptions {
+    pub battle: BattleSettings,
+    pub crates: CrateSettings,
 }
 
 #[cfg(test)]
@@ -84,5 +151,26 @@ mod tests {
         assert_eq!(scale_for_grid(0, 4), None);
         assert_eq!(scale_for_grid(4, 0), None);
         assert_eq!(scale_for_grid(0, 0), None);
+    }
+
+    #[test]
+    fn crate_settings_have_legacy_defaults_and_normalize_menu_limits() {
+        let defaults = BattleOptions::default();
+        assert_eq!(defaults.battle.bullet_limit(), 5);
+        assert!(defaults.battle.use_smooth_collision);
+        assert_eq!(defaults.crates, CrateSettings::new(3, 1.0));
+        for (input, expected) in [
+            (f64::NEG_INFINITY, 0.05),
+            (0.05, 0.05),
+            (0.25, 0.25),
+            (2.0, 2.0),
+            (f64::INFINITY, 2.0),
+            (f64::NAN, 1.0),
+        ] {
+            let crates = CrateSettings::new(usize::MAX, input);
+            assert_eq!(crates.max_crates(), 10);
+            assert_eq!(crates.spawn_interval_multiplier(), expected);
+        }
+        assert_eq!(CrateSettings::new(0, 1.0).max_crates(), 0);
     }
 }
