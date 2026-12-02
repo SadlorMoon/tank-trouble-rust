@@ -304,7 +304,11 @@ const projectileKinds = {
 const isLive = clip => clip.activeClip && (!clip.parent || isLive(clip.parent));
 const magnitude = (clip, steps) => [clip.xSpeed * steps, clip.ySpeed * steps];
 function projectileAngle(clip) {
-  return clip._rotation;
+  // These two bullets do not rotate their Flash MovieClips. The adapter's
+  // angle for them describes flight direction. Fragments retain their own spin.
+  return clip.kind === 'fragbomb' || clip.kind === 'gatlingBullet'
+    ? turn(Math.atan2(clip.ySpeed, clip.xSpeed) * 180 / Math.PI + 90)
+    : clip._rotation;
 }
 
 class Runtime {
@@ -381,8 +385,7 @@ class Runtime {
         _xscale: .55 * root.SCALE, _yscale: .55 * root.SCALE, baseColor: 0, turretColor: 0,
         scoreboard: root[`player${id + 1}ScoreBoard`], mouseTank: false });
       this.init(tank);
-      const initWeapon = fixture?.[id]?.weapon ?? scenario.weapons?.[id];
-      root.setWeapon(tank, flashNames[initWeapon] ?? initWeapon ?? 'bullet');
+      root.setWeapon(tank, flashNames[fixture?.[id].weapon] ?? fixture?.[id].weapon ?? 'bullet');
       if (scenario.equipment?.[id] === 'el_toro') root.setWeapon(tank, 'elToro');
       if (scenario.equipment?.[id] === 'shield') root.setEquipment(tank, 'shield');
     }

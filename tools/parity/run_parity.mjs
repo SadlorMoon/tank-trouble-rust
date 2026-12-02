@@ -86,9 +86,9 @@ function armedScenario(specials, inputs) {
     width: ARM_WIDTH,
     height: 1,
     passages: corridor(ARM_WIDTH),
-    spawns: [[...ARM_SHOOTER, 90], [...ARM_TARGET, 270]],
-    weapons: [specials[0] ?? null, null],
-    specials: [],
+    spawns: [[...ARM_START, 90], [...ARM_TARGET, 270]],
+    specials,
+    prelude: armingPrelude(),
     inputs,
   };
 }
@@ -612,26 +612,6 @@ function compareCrates(log, tick, rustList, refList) {
   });
 }
 
-function simplifyPolyline(pts) {
-  if (pts.length <= 2) return pts;
-  const out = [pts[0]];
-  for (let i = 1; i + 1 < pts.length; i++) {
-    const a = out[out.length - 1];
-    const b = pts[i];
-    const c = pts[i + 1];
-    const abx = b[0] - a[0], aby = b[1] - a[1];
-    const bcx = c[0] - b[0], bcy = c[1] - b[1];
-    const cross = Math.abs(abx * bcy - aby * bcx);
-    const dot = abx * bcx + aby * bcy;
-    const len = Math.hypot(abx, aby) * Math.hypot(bcx, bcy);
-    if (len > 1e-9 && (cross / len > 1e-3 || dot < 0)) {
-      out.push(b);
-    }
-  }
-  out.push(pts[pts.length - 1]);
-  return out;
-}
-
 function compareAimers(log, tick, rustList, refList) {
   if (rustList.length !== refList.length) {
     log.add(`frame[${tick}].aimers.length`, rustList.length, refList.length, 'length');
@@ -641,7 +621,7 @@ function compareAimers(log, tick, rustList, refList) {
     const other = refList[i];
     if (!other) return;
     exact(log, `${path}.owner`, aimer.owner, other.owner);
-    points(log, `${path}.points`, simplifyPolyline(aimer.points), simplifyPolyline(other.points));
+    points(log, `${path}.points`, aimer.points, other.points);
     exact(log, `${path}.reflection`, aimer.reflection ?? null, other.reflection ?? null);
   });
 }
