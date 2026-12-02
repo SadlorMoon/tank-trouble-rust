@@ -4,21 +4,21 @@
 //   node tools/parity/run_parity.mjs [--only=<substring>]
 //
 // The Rust side is the black-box JSON adapter (crates/tank_parity). The AS1 side
-// is the faithful headless replay in ./as1_reference.mjs. Every scenario is run
-// through both engines and every observable state field is compared frame by
-// frame. Divergences are reported verbatim (no skipping, no fuzzy "pass").
+// is the headless replay in ./as1_reference.mjs. Every scenario is run through
+// both engines, and the comparable snapshot fields are checked frame by frame.
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { runReference } from './as1_reference.mjs';
+import { runReference, sourceDir } from './as1_reference.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '../..');
-const EXE = join(ROOT, 'target/debug/tank_parity.exe');
-const REPORT = join(ROOT, 'PARITY_DIFF_REPORT.md');
+const TARGET = resolve(process.env.CARGO_TARGET_DIR ?? join(ROOT, 'target'));
+const EXE = join(TARGET, 'debug', process.platform === 'win32' ? 'tank_parity.exe' : 'tank_parity');
+const REPORT = resolve(process.env.PARITY_REPORT ?? join(ROOT, 'PARITY_DIFF_REPORT.md'));
 const TOL = 0.01;
 
 // ---------------------------------------------------------------------------
@@ -439,12 +439,12 @@ const scenarios = [
 // ---------------------------------------------------------------------------
 
 function ensureBinary() {
-  if (existsSync(EXE)) return;
-  process.stderr.write('building tank_parity ...\n');
   const build = spawnSync('cargo', ['build', '-p', 'tank_parity'], {
     cwd: ROOT,
+    env: { ...process.env, CARGO_TARGET_DIR: TARGET },
     stdio: 'inherit',
   });
+  if (build.error) throw build.error;
   if (build.status !== 0) throw new Error('cargo build -p tank_parity failed');
 }
 
@@ -774,41 +774,42 @@ function compareFrames(rust, ref) {
 // Maze comparison
 // ---------------------------------------------------------------------------
 
-function normalizeWall(wall) {
-  const [a, b] = wall;
-  return [a[0], a[1], b[0], b[1]];
+function endpointError(a, b) {
+  return Math.max(Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]));
 }
 
-function matchWalls(rustWalls, refWalls) {
-  const used = new Array(rustWalls.length).fill(false);
-  let matched = 0;
-  let maxError = 0;
-  const unmatched = [];
-  for (const refWall of refWalls) {
-    const r = normalizeWall(refWall);
-    let best = -1;
-    let bestError = Infinity;
-    for (let i = 0; i < rustWalls.length; i++) {
-      if (used[i]) continue;
-      const s = normalizeWall(rustWalls[i]);
-      const error = Math.max(
-        Math.abs(s[0] - r[0]), Math.abs(s[1] - r[1]),
-        Math.abs(s[2] - r[2]), Math.abs(s[3] - r[3]),
+export function matchWalls(rustWalls, refWalls) {
+  const choices = refWalls.map(([a, b]) =>
+    rustWalls.flatMap(([c, d], index) => {
+      const error = Math.min(
+        Math.max(endpointError(a, c), endpointError(b, d)),
+        Math.max(endpointError(a, d), endpointError(b, c)),
       );
-      if (error < bestError) {
-        bestError = error;
-        best = i;
+      return error <= 1.0 ? [{ index, error }] : [];
+    }).sort((a, b) => a.error - b.error),
+  );
+
+  // Reassign a previously matched segment when two references share a candidate.
+  const assignments = new Array(rustWalls.length).fill(null);
+  function assign(ref, seen) {
+    for (const { index, error } of choices[ref]) {
+      if (seen.has(index)) continue;
+      seen.add(index);
+      const previous = assignments[index];
+      if (previous === null || assign(previous.ref, seen)) {
+        assignments[index] = { ref, error };
+        return true;
       }
     }
-    if (best >= 0 && bestError <= 1.0) {
-      used[best] = true;
-      matched++;
-      maxError = Math.max(maxError, bestError);
-    } else {
-      unmatched.push(refWall);
-    }
+    return false;
   }
-  return { matched, maxError, unmatched, rustUnmatched: rustWalls.filter((_, i) => !used[i]) };
+  const unmatched = refWalls.filter((_, index) => !assign(index, new Set()));
+  return {
+    matched: refWalls.length - unmatched.length,
+    maxError: assignments.reduce((max, pair) => Math.max(max, pair?.error ?? 0), 0),
+    unmatched,
+    rustUnmatched: rustWalls.filter((_, index) => assignments[index] === null),
+  };
 }
 
 function compareMazes(rust, ref) {
@@ -921,16 +922,14 @@ const CAUSES = {
     detail:
       'Rust 在同一个 step 内先发射再推进普通弹/特殊弹（crates/tank_core/src/battle.rs:452-466），' +
       '而 AS1 在帧开始时对 clip 列表取快照（tools/parity/as1_reference.mjs:462-477），' +
-      '本帧新建的 bullet/laser/frag/mine clip 要到下一帧才执行 onEnterFrame。' +
-      '因此所有“首次出现”的弹体位置、lifetime 与命中时刻都整体领先 1 tick；' +
-      '把 Rust 第 N 帧与参考第 N-1 帧对齐后误差归零即可证实这一点。',
+      '新建的参考 clip 要到下一帧才执行 onEnterFrame。需按弹体类型和命中帧核对，' +
+      '错位诊断仅供定位，逐帧判定使用原始帧序。',
   },
-  wall_floor: {
-    label: '墙段坐标量化（AS1 drawMaze 使用 Math.floor）',
+  unmatched_walls: {
+    label: '存在未匹配的墙段',
     detail:
-      'AS1 在 02_main_loop_and_maze.as:595-693 的 drawMaze 里对每段墙使用 Math.floor(x*scale)，' +
-      'Rust 在 crates/tank_core/src/maze.rs:335-368 直接使用精确的 f64 格点坐标。' +
-      '墙段拓扑一致，差异仅来自 <1px 的绘制量化，按 1px 容差匹配后无缺失墙段。',
+      '参考侧同一条绘制线段的重复记录已合并。端点按无方向线段做 1px 一对一匹配后仍有剩余。' +
+      '结合该回合的迷宫尺寸和未匹配坐标定位。',
   },
   dead_end_penalty: {
     label: 'deadEnds 惩罚表剥离顺序不一致',
@@ -942,17 +941,8 @@ const CAUSES = {
   aimer_initial: {
     label: '瞄准线在参考侧首帧尚未采样',
     detail:
-      'Rust 每次 snapshot 都解析计算 aimer 几何（crates/tank_core/src/special.rs 的 aimer()），' +
-      '参考实现的 samples 由 aimer clip 的 onEnterFrame 写入（tools/parity/as1_reference.mjs:271-275），' +
-      'fixture 构造出的第 0 帧还没有执行过 onEnterFrame，因此参考 aimers 为空；第 1 帧起两者一致。',
-  },
-  eltoro_radius: {
-    label: 'ElToro 快照半径单位不一致（5 vs 5×SCALE/50）',
-    detail:
-      'Rust 在 crates/tank_core/src/equipment.rs:172 输出 radius = ELTOROSIZE * SCALE/50 = 6.53，' +
-      '参考在 tools/parity/as1_reference.mjs:554 输出 root.ELTOROSIZE = 5（未缩放）。' +
-      'AS1 源码 eq_el_toro.as:171 使用 ELTOROSIZE² 直接与逻辑坐标平方距离比较，' +
-      '而参考把该常量原样暴露为 radius，属于快照字段口径差异。',
+      'Rust prelude 已经采过瞄准几何。参考 fixture 在第 0 帧刚挂载 aimer clip，' +
+      '其 samples 由首个 onEnterFrame 写入。后续帧的轨迹差异另见明细。',
   },
   eltoro_horns: {
     label: 'ElToro 角点快照滞后一帧',
@@ -984,18 +974,15 @@ const CAUSES = {
       '（02_main_loop_and_maze.as:2567-2612、04_crate_pickup.as:55-95）。两边随机流与刷新位置因此分叉。',
   },
   round_timeline: {
-    label: '回合阶段时间线随击杀 tick 平移',
+    label: '回合阶段倒计时与结算时点分歧',
     detail:
-      'Rust 的 125 tick Aftermath、50 tick Frozen、5 tick Reset 在 battle.rs:377-409 中推进；' +
-      '参考在 02_main_loop_and_maze.as 的 endCount/resetCount 中推进同样的时长。' +
-      '由于弹体领先 1 tick 导致击杀帧不同，整条 phase/countdown 时间线整体平移 1 帧；' +
-      '相位内部时长（125/50/5）本身一致。',
+      'Rust 将余震和冻结表示为独立阶段。AS1 destroyTank 重设 endCount，' +
+      '主循环在 endCount 到达 NUMBEROFFRAMESFROZEN 时结算；需要分别核对击杀帧和各阶段长度。',
   },
   shield_lead: {
-    label: '护盾拦截时刻随弹体领先 1 tick',
+    label: '护盾拦截后的收缩时序差异',
     detail:
-      '护盾几何与两次拦截逻辑（crates/tank_core/src/equipment.rs:326-371）与 AS1 eq_shield.as 一致；' +
-      '唯一差异是子弹命中帧由 projectile_lead 决定，导致 impacts 出现时刻整体提前 1 tick。',
+      '初始中心已按车心导出。拦截后半径开始分歧，需对照弹体、护盾 clip 的推进次序和收缩逻辑。',
   },
   mine_lead: {
     label: '地雷投掷/武装/引爆时序随生成 tick 领先 1 tick',
@@ -1021,9 +1008,9 @@ function causeFor(scenario, log) {
   const has = prefix => keys.some(key => key.includes(prefix));
   const causes = [];
   if (has('dead_ends')) causes.push('dead_end_penalty');
-  if (has('walls')) causes.push('wall_floor');
+  if (has('walls')) causes.push('unmatched_walls');
   if (has('aimers')) causes.push('aimer_initial');
-  if (has('equipment') && scenario.id === 'eltoro_charge') causes.push('eltoro_radius', 'eltoro_horns', 'eltoro_kill');
+  if (has('equipment') && scenario.id === 'eltoro_charge') causes.push('eltoro_horns', 'eltoro_kill');
   if (has('crates')) causes.push('crate_rng');
   if (has('projectiles')) {
     if (scenario.id === 'frag_detonation' || scenario.id === 'gatling_burst') causes.push('rng_stream');
@@ -1055,7 +1042,7 @@ function fmt(value, digits = 4) {
 
 function summarizeDiff(item) {
   if (item.kind === 'length') return `长度 ${fmt(item.rust)} vs ${fmt(item.ref)}`;
-  if (item.kind === 'walls') return '存在无法按 1px 容差匹配的墙段';
+  if (item.kind === 'walls') return `未匹配墙段（Rust vs AS1）：${fmt(item.rust)} vs ${fmt(item.ref)}`;
   if (typeof item.rust === 'number' && typeof item.ref === 'number') {
     return `${fmt(item.rust)} vs ${fmt(item.ref)} (Δ=${fmt(Math.abs(item.rust - item.ref))})`;
   }
@@ -1117,11 +1104,11 @@ function main() {
   for (const [index, entry] of selected.entries()) {
     const started = Date.now();
     process.stderr.write(`[${index + 1}/${selected.length}] ${entry.id} ... `);
-    const rust = runRust(entry.scenario);
-    const useFixture = entry.scenario.prelude?.length > 0;
-    const fixture = useFixture ? fixtureFrom(rust) : undefined;
+    let rust;
     let ref;
     try {
+      rust = runRust(entry.scenario);
+      const fixture = entry.scenario.prelude?.length > 0 ? fixtureFrom(rust) : undefined;
       ref = runReference(entry.scenario, fixture);
     } catch (error) {
       results.push({
@@ -1130,7 +1117,8 @@ function main() {
         group: entry.group,
         title: entry.title,
         status: 'ERROR',
-        frames: rust.frames.length,
+        frames: rust?.frames.length ?? 0,
+        causes: [],
         error: String(error?.stack ?? error),
       });
       process.stderr.write('ERROR\n');
@@ -1155,7 +1143,7 @@ function main() {
       if (key) lead = shiftedError(rust.frames, ref.frames, key);
     }
     const mazeSummary = wallStats.map(stat =>
-      `round ${stat.round}: 墙段匹配 ${stat.matched} 段（最大绘制量化 ${fmt(stat.maxError, 4)}px，缺失 ${stat.unmatched.length}/${stat.rustUnmatched.length}）`,
+      `round ${stat.round}: 墙段匹配 ${stat.matched} 段（最大绘制量化 ${fmt(stat.maxError, 4)}px，未匹配 AS1/Rust ${stat.unmatched.length}/${stat.rustUnmatched.length}）`,
     ).join('；');
 
     results.push({
@@ -1187,8 +1175,8 @@ function main() {
   lines.push('');
   lines.push(`生成命令：\`node tools/parity/run_parity.mjs\``);
   lines.push(`生成时间：${new Date().toISOString()}`);
-  lines.push(`Rust 适配器：\`crates/tank_parity\`（黑盒运行 \`target/debug/tank_parity.exe\`，未修改 tank_core/tank_ai/tank_debug_app）`);
-  lines.push(`AS1 基准：\`tools/parity/as1_reference.mjs\`（源目录 \`C:\\\\Users\\\\Cue\\\\Desktop\\\\tank\\\\core_4399\`）`);
+  lines.push(`Rust 适配器：\`crates/tank_parity\`（\`${EXE}\`）`);
+  lines.push(`AS1 基准：\`tools/parity/as1_reference.mjs\`（源码目录 \`${sourceDir}\`）`);
   lines.push('');
   lines.push('## 结果总览');
   lines.push('');
@@ -1209,7 +1197,7 @@ function main() {
   }
   lines.push('');
   lines.push('> 数值容差 0.01。墙段单独按 1px 绘制量化容差匹配（AS1 `drawMaze` 使用 `Math.floor`）。');
-  lines.push('> 所有 DIFF 均保留原始观测值，未跳过任何帧或字段。');
+  lines.push('> DIFF 基于原始帧序和已对齐口径的观测字段。参考桥接未提供的动画相位与命中波龄、以及手动错位诊断不参与判定。');
   lines.push('');
   lines.push('## 逐场景详情');
   lines.push('');
@@ -1229,7 +1217,10 @@ function main() {
   lines.push('');
   const causeCounts = new Map();
   for (const r of results) for (const cause of r.causes) causeCounts.set(cause, (causeCounts.get(cause) ?? 0) + 1);
-  if (causeCounts.size === 0) {
+  if (errors) {
+    lines.push(`有 ${errors} 个场景执行出错，错误详情见逐场景记录。`);
+  }
+  if (pass > 0 && pass === results.length) {
     lines.push('全部场景逐帧一致。');
   } else {
     for (const [cause, count] of [...causeCounts.entries()].sort((a, b) => b[1] - a[1])) {
@@ -1237,12 +1228,13 @@ function main() {
     }
   }
   lines.push('');
-  lines.push('> 本报告只做观测与定位，未修改 `crates/tank_core`、`crates/tank_ai`、`crates/tank_debug_app`。');
+  lines.push('> 本报告记录 Rust 适配器与 AS1 参考桥接的快照差异。');
   lines.push('');
 
   writeFileSync(REPORT, lines.join('\n'));
   process.stdout.write(lines.join('\n'));
   process.stderr.write(`\nreport written to ${REPORT}\n`);
+  if (errors) process.exitCode = 1;
 }
 
-main();
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();

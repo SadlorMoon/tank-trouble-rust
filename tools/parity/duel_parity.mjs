@@ -27,7 +27,6 @@ if (!Number.isSafeInteger(ticks) || ticks < 1 || seeds.some(seed => !Number.isSa
 const referenceUrl = new URL('./as1_reference.mjs', import.meta.url);
 const reference = readFileSync(referenceUrl, 'utf8')
   .replaceAll('import.meta.url', JSON.stringify(referenceUrl.href))
-  .replace("join(here, '../../../tank/core_4399')", "join(here, '../../core_4399')")
   .replace('this.attemptToMove = attemptToMove;',
     'this.attemptToMove = attemptToMove; this.expandedHitCheck = expandedHitCheck;');
 const { Runtime, program, scopeFor, randomSource, sourceDir } = await import(

@@ -1,12 +1,10 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Script } from 'node:vm';
 
-const here = dirname(fileURLToPath(import.meta.url));
-export const sourceDir = resolve(process.env.AS1_SOURCE_DIR ?? join(here, '../../../tank/core_4399'));
-const read = name => readFileSync(join(sourceDir, name), 'utf8');
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const files = {
   gameTank: '03_tank_physics_and_controls.as',
   crate: '04_crate_pickup.as',
@@ -32,6 +30,20 @@ for (const symbol of Object.keys(files)) {
 const mainFile = '02_main_loop_and_maze.as';
 const settingsFile = '01_init_defaults_and_modes/settings_defaults.as';
 const sourceFiles = [mainFile, settingsFile, ...Object.values(files)];
+
+function findSourceDir() {
+  if (process.env.AS1_SOURCE_DIR) return resolve(process.env.AS1_SOURCE_DIR);
+
+  // A linked worktree may use the ignored AS1 files in the enclosing checkout.
+  for (let root = repoRoot; ; root = dirname(root)) {
+    const candidate = join(root, 'core_4399');
+    if (sourceFiles.every(name => existsSync(join(candidate, name)))) return candidate;
+    if (dirname(root) === root) return join(repoRoot, 'core_4399');
+  }
+}
+
+export const sourceDir = findSourceDir();
+const read = name => readFileSync(join(sourceDir, name), 'utf8');
 const noop = () => {};
 const sound = { start: noop, stop: noop };
 const mask = (1n << 64n) - 1n;
@@ -291,7 +303,13 @@ const projectileKinds = {
 };
 const isLive = clip => clip.activeClip && (!clip.parent || isLive(clip.parent));
 const magnitude = (clip, steps) => [clip.xSpeed * steps, clip.ySpeed * steps];
-const clipAngle = clip => clip._rotation;
+function projectileAngle(clip) {
+  // These two bullets do not rotate their Flash MovieClips. The adapter's
+  // angle for them describes flight direction. Fragments retain their own spin.
+  return clip.kind === 'fragbomb' || clip.kind === 'gatlingBullet'
+    ? turn(Math.atan2(clip.ySpeed, clip.xSpeed) * 180 / Math.PI + 90)
+    : clip._rotation;
+}
 
 class Runtime {
   constructor(scenario, fixture) {
@@ -440,10 +458,16 @@ class Runtime {
     const cells = root.reachable;
     if (cells.length) root.calcReachable(root.maze, cells[0].x, cells[0].y);
     const map = this.distances();
+    // drawMaze can emit a boundary stroke twice, with its endpoints reversed.
+    const walls = new Map();
+    for (const { a, b } of root.game.mazemc.strokes) {
+      const key = [a.join(','), b.join(',')].sort().join(':');
+      walls.set(key, [a, b]);
+    }
     return {
       dimensions: [root.WIDTH, root.HEIGHT], scale: root.SCALE,
       wall_thickness: 2 * Math.floor(root.SCALE / 16),
-      walls: root.game.mazemc.strokes.map(({ a, b }) => [a, b]),
+      walls: [...walls.values()],
       reachable: reachable.map(coords), dead_ends: deadEnds.flat(),
       distances: map.flat().map(field => field.flatMap(column => Array.from(column, d => d ?? null))),
     };
@@ -521,7 +545,7 @@ class Runtime {
       })),
       projectiles: this.clips.filter(p => projectileKinds[p.kind]).map(p => ({
         kind: projectileKinds[p.kind][0], owner: owner(p), position: pos(p),
-        velocity: magnitude(p, projectileKinds[p.kind][1]), angle_deg: clipAngle(p),
+        velocity: magnitude(p, projectileKinds[p.kind][1]), angle_deg: projectileAngle(p),
         opacity: p._alpha / 100, homing_active: Boolean(p.homing),
       })),
       crates: select('crate').map(c => ({
@@ -551,9 +575,11 @@ class Runtime {
         owner: owner(e), kind: 'el_toro', phase: e.charging ? 'charging' : e.running ? 'running' : 'ready',
         countdown: e.charging ? e.chargeCounter : e.running ? e.runCounter : 0,
         horns: [e.trace_elToroPositionA, e.trace_elToroPositionB].filter(Boolean).map(coords),
-        radius: root.ELTOROSIZE, impacts_left: 5 - e.trace_hitCount,
+        radius: root.ELTOROSIZE * root.SCALE / 50, impacts_left: 5 - e.trace_hitCount,
       } : {
-        owner: owner(e), kind: 'shield', center: pos(e), radius: e.trace_size * root.SCALE / 100,
+        // The clip only receives its position on the first onEnterFrame.
+        owner: owner(e), kind: 'shield', center: pos(this.tick === 0 ? e.owner : e),
+        radius: e.trace_size * root.SCALE / 100,
         impacts_left: 2 - e.trace_hitCount, wave_phase: null,
         impacts: e.trace_layers.slice(0, e.trace_hitCount).map(layer => ({ offset: coords(layer), age: null })),
       }),
