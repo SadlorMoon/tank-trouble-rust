@@ -215,6 +215,7 @@ struct Flash {
 enum SparkColor {
     Team(usize),
     Charcoal,
+    WallChip,
     Ember,
 }
 
@@ -818,6 +819,35 @@ impl Vfx {
                 }
             }
         }
+        // 严格对齐 death_ray.as L271-L317：
+        // 死光激活期间，在光束穿透墙段的每个交点处以 50% 概率喷出 0x4D4D4D 深灰石屑（寿命 12 帧）。
+        for ray in snapshot
+            .death_rays()
+            .iter()
+            .filter(|ray| ray.active_left > 0 && ray.points.len() >= 2)
+        {
+            for pair in ray.points.windows(2) {
+                for wall in snapshot.wall_segments() {
+                    if let Some(hit) =
+                        segment_intersection(pair[0], pair[1], wall.start(), wall.end())
+                    {
+                        if self.rng.rand_01() <= 0.5 {
+                            let angle = self.rng.rand_01() * std::f64::consts::TAU;
+                            let speed = (0.5 + 2.0 * self.rng.rand_01()) * unit;
+                            let velocity = Point::new(angle.cos() * speed, angle.sin() * speed);
+                            self.sparks.push(Spark {
+                                position: hit,
+                                velocity,
+                                radius: (0.45 + 0.85 * self.rng.rand_01()) * unit,
+                                color: SparkColor::WallChip,
+                                age: 0,
+                                lifetime: 14,
+                            });
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn track_dust(&mut self, pose: TankPose, motion: Point, unit: f64) {
@@ -944,6 +974,7 @@ impl Vfx {
                     118.0,
                 ),
                 SparkColor::Charcoal => (0x19181B, 118.0),
+                SparkColor::WallChip => (0x4D4D4D, 235.0),
                 SparkColor::Ember => (0xE7953A, 192.0),
             };
             let angle = spark.velocity.y.atan2(spark.velocity.x).to_degrees();
@@ -1089,6 +1120,23 @@ fn opacity(percent: f64) -> u8 {
 
 fn magnitude(point: Point) -> f64 {
     point.x.hypot(point.y)
+}
+
+fn segment_intersection(a1: Point, a2: Point, b1: Point, b2: Point) -> Option<Point> {
+    let r = delta(a2, a1);
+    let s = delta(b2, b1);
+    let denom = r.x * s.y - r.y * s.x;
+    if denom.abs() <= 1e-9 {
+        return None;
+    }
+    let qp = delta(b1, a1);
+    let t = (qp.x * s.y - qp.y * s.x) / denom;
+    let u = (qp.x * r.y - qp.y * r.x) / denom;
+    if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+        Some(translated(a1, scaled(r, t)))
+    } else {
+        None
+    }
 }
 
 fn distance(a: Point, b: Point) -> f64 {
@@ -1286,6 +1334,17 @@ impl Canvas<'_> {
             let tint = TankColors::player_for(owner, frame.snapshot.tanks().len(), laika).turret;
             let strength = if impacts_left == 0 { 0.62 } else { 1.0 };
             let alpha = |value: u8| (f64::from(value) * strength).round() as u8;
+            let unit = frame.snapshot.scale() / 50.0;
+            self.draw_shield_hex_grid(
+                center,
+                radius,
+                unit,
+                tint,
+                alpha(34),
+                alpha(52),
+                frame.snapshot.tick(),
+                &impacts,
+            );
             self.radial_disc(
                 center,
                 radius,
@@ -1325,6 +1384,78 @@ impl Canvas<'_> {
                     self.stroke(&path, 0xFFF1DE, light / 4, &beam_style(radius * 0.12));
                     self.stroke(&path, WHITE, light / 2, &beam_style(radius * 0.064));
                     self.stroke(&path, WHITE, light, &beam_style(radius * 0.028));
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_shield_hex_grid(
+        &mut self,
+        center: Point,
+        radius: f64,
+        unit: f64,
+        tint: u32,
+        fill_alpha: u8,
+        stroke_alpha: u8,
+        tick: u64,
+        impacts: &[Option<tank_core::ShieldImpact>; 2],
+    ) {
+        let hex_size = 20.0 * unit;
+        let row_step = hex_size * 0.85;
+        if hex_size <= 1.0 || radius <= 2.0 {
+            return;
+        }
+        let min_row = ((center.y - radius) / row_step).floor() as i64 - 1;
+        let max_row = ((center.y + radius) / row_step).ceil() as i64 + 1;
+        let min_col = ((center.x - radius) / hex_size).floor() as i64 - 1;
+        let max_col = ((center.x + radius) / hex_size).ceil() as i64 + 1;
+        let stroke = beam_style((0.9 * unit).max(0.75));
+        let mut jitter_rng = SplitMix64::new(tick ^ 0x5E1E_D6E0);
+        for row in min_row..=max_row {
+            let row_offset = if row.rem_euclid(2) == 1 {
+                hex_size * 0.25
+            } else {
+                -hex_size * 0.25
+            };
+            let hy = row as f64 * row_step;
+            for col in min_col..=max_col {
+                let hx = col as f64 * hex_size + row_offset;
+                let dist = (hx - center.x).hypot(hy - center.y);
+                if dist >= radius {
+                    continue;
+                }
+                let edge_scale = ((radius - dist) / (hex_size * 0.55)).clamp(0.0, 1.0);
+                let half = hex_size * 0.5 * edge_scale;
+                if half < 1.0 {
+                    continue;
+                }
+                let mut shake = 0.0_f64;
+                for impact in impacts.iter().flatten().filter(|hit| hit.age < 12) {
+                    let hit_pt = translated(center, impact.offset);
+                    let wave_dist = (hx - hit_pt.x).hypot(hy - hit_pt.y);
+                    let wave_front = f64::from(impact.age) * hex_size * 0.65;
+                    if (wave_dist - wave_front).abs() < hex_size * 0.9 {
+                        shake = shake.max(5.0 * (1.0 - f64::from(impact.age) / 12.0));
+                    }
+                }
+                let jx = if shake > 0.0 {
+                    shake * (jitter_rng.rand_01() - 0.5) * unit
+                } else {
+                    0.0
+                };
+                let jy = if shake > 0.0 {
+                    shake * (jitter_rng.rand_01() - 0.5) * unit
+                } else {
+                    0.0
+                };
+                let pts: [Point; 6] = std::array::from_fn(|k| {
+                    let a = f64::from(k as u32) / 6.0 * std::f64::consts::TAU;
+                    Point::new(hx + jx + a.sin() * half, hy + jy + a.cos() * half)
+                });
+                if let Some(hex) = polyline(&pts, true) {
+                    self.fill(&hex, tint, fill_alpha);
+                    self.stroke(&hex, 0x555555, stroke_alpha, &stroke);
                 }
             }
         }
