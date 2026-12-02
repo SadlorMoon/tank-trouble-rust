@@ -776,6 +776,35 @@ impl Vfx {
                 }
             }
         }
+        // 严格对齐新反编译的 DefineSprite_271_shieldGraphic.as L57-L97：
+        // 每次护盾受击（age == 0）在命中点爆发 50 颗队色半透明粒子。
+        for &equipment in snapshot.equipment() {
+            let EquipmentSnapshot::Shield {
+                owner,
+                center,
+                impacts,
+                ..
+            } = equipment
+            else {
+                continue;
+            };
+            for impact in impacts.into_iter().flatten().filter(|hit| hit.age == 0) {
+                let hit_pos = translated(center, impact.offset);
+                for _ in 0..50 {
+                    let angle = self.rng.rand_01() * std::f64::consts::TAU;
+                    let speed = 3.0 * (0.5 + 2.0 * self.rng.rand_01()) * unit;
+                    let velocity = Point::new(angle.cos() * speed, angle.sin() * speed);
+                    self.sparks.push(Spark {
+                        position: translated(hit_pos, velocity),
+                        velocity,
+                        radius: (0.45 + 0.9 * self.rng.rand_01()) * unit,
+                        color: SparkColor::Team(owner),
+                        age: 0,
+                        lifetime: 18,
+                    });
+                }
+            }
+        }
     }
 
     fn track_dust(&mut self, pose: TankPose, motion: Point, unit: f64) {
@@ -1384,31 +1413,54 @@ impl Canvas<'_> {
                 self.stroke(&path, WHITE, 255, &beam_style(width * 0.5));
                 continue;
             }
+            // 严格对齐新反编译的 DefineSprite_215_deathRay.as L396-L413：
+            // 外束与 0.5x 内束使用反向滚动的 WHITE <-> ownerColor 线性渐变，
+            // 并沿光束随机生成 8 段折线电弧（L250-L266）。
             let heading = scaled(heading, 1.0 / length);
-            let start = translated(
-                center,
-                scaled(heading, f64::from(ray.active_left) * 5.0 * unit),
+            let scroll = f64::from(ray.active_left) * 5.5 * unit;
+            for (dir, stroke_w) in [(1.0_f64, width), (-1.0_f64, width * 0.5)] {
+                let start = translated(center, scaled(heading, dir * scroll));
+                let end = translated(start, scaled(heading, dir * 55.0 * unit));
+                if let Some(shader) = LinearGradient::new(
+                    sk_point(start),
+                    sk_point(end),
+                    gradient_stops(&[(0.0, WHITE, 235), (0.5, rgb, 235), (1.0, WHITE, 235)]),
+                    SpreadMode::Repeat,
+                    Transform::identity(),
+                ) {
+                    let paint = Paint {
+                        shader,
+                        anti_alias: true,
+                        ..Paint::default()
+                    };
+                    self.scene.stroke_path(
+                        &path,
+                        &paint,
+                        &beam_style(stroke_w),
+                        self.transform,
+                        None,
+                    );
+                }
+            }
+            let mut arc_rng = SplitMix64::new(
+                effect_tick(snapshot) ^ (ray.owner as u64).rotate_left(24) ^ 0xD3A7_4A1C,
             );
-            let end = translated(start, scaled(heading, 55.0 * unit));
-            if let Some(shader) = LinearGradient::new(
-                sk_point(start),
-                sk_point(end),
-                gradient_stops(&[(0.0, WHITE, 213), (0.5, rgb, 192), (1.0, WHITE, 213)]),
-                SpreadMode::Repeat,
-                Transform::identity(),
-            ) {
-                let paint = Paint {
-                    shader,
-                    anti_alias: true,
-                    ..Paint::default()
-                };
-                self.scene.stroke_path(
-                    &path,
-                    &paint,
-                    &beam_style(width * 0.42),
-                    self.transform,
-                    None,
-                );
+            let stride = (points.len() / 6).max(1);
+            for &anchor in points.iter().step_by(stride).skip(1) {
+                let mut jagged = Vec::with_capacity(9);
+                let mut cur = anchor;
+                jagged.push(cur);
+                for _ in 0..8 {
+                    cur = Point::new(
+                        cur.x + (arc_rng.rand_01() * 10.0 - 5.0) * unit,
+                        cur.y + (arc_rng.rand_01() * 10.0 - 5.0) * unit,
+                    );
+                    jagged.push(cur);
+                }
+                if let Some(bolt) = polyline(&jagged, false) {
+                    self.stroke(&bolt, rgb, 155, &beam_style((1.6 * unit).max(1.3)));
+                    self.stroke(&bolt, WHITE, 210, &beam_style((0.75 * unit).max(0.65)));
+                }
             }
         }
     }
@@ -1440,15 +1492,59 @@ impl Canvas<'_> {
             let rgb = TankColors::player_for(signal.owner, snapshot.tanks().len(), laika).energy;
             let heading = delta(to, from);
             let angle = heading.y.atan2(heading.x);
-            for offset in [0.0, 1.0 / 3.0, 2.0 / 3.0] {
-                let phase = (signal.phase + offset) % 1.0;
-                let center = between(from, to, phase);
-                let radius = signal.diameter * (0.08 + phase * 0.32);
-                if let Some(path) = arc_path(center, radius, angle, 0.9) {
-                    let alpha = (210.0 * (1.0 - phase * 0.85)) as u8;
-                    self.stroke(&path, rgb, alpha / 3, &beam_style((2.6 * unit).max(2.2)));
-                    self.stroke(&path, rgb, alpha, &beam_style((1.35 * unit).max(1.2)));
-                    self.stroke(&path, WHITE, alpha / 2, &beam_style((0.55 * unit).max(0.5)));
+            // 严格对齐新反编译的 DefineSprite_266_rCSignal.as L45-L199：
+            // 90° 扇形径向渐变雷达波束，3 道 team 色脉冲带沿发射方向向外扩散并淡出。
+            let cone_radius = magnitude(heading)
+                .min(signal.diameter * 0.55)
+                .max(12.0 * unit);
+            let half_angle = std::f64::consts::FRAC_PI_4;
+            let mut wedge = PathBuilder::new();
+            wedge.move_to(from.x as f32, from.y as f32);
+            for step in 0..=16 {
+                let a = angle - half_angle + (half_angle * 2.0) * (f64::from(step) / 16.0);
+                wedge.line_to(
+                    (from.x + cone_radius * a.cos()) as f32,
+                    (from.y + cone_radius * a.sin()) as f32,
+                );
+            }
+            wedge.close();
+            if let Some(wedge_path) = wedge.finish() {
+                let mut stops = vec![(0.0_f32, rgb, 0_u8)];
+                let mut bands = [0.0_f64; 3];
+                for (i, off) in [0.0, 1.0 / 3.0, 2.0 / 3.0].into_iter().enumerate() {
+                    bands[i] = (signal.phase + off) % 1.0;
+                }
+                bands.sort_by(|a, b| a.total_cmp(b));
+                for p in bands {
+                    let center_t = (0.08 + 0.84 * p) as f32;
+                    let low = (center_t - 0.06).max(0.01);
+                    let high = (center_t + 0.06).min(0.99);
+                    let peak_alpha = (204.0 * (1.0 - p * 0.72)) as u8;
+                    stops.push((low, rgb, 0));
+                    stops.push((center_t, rgb, peak_alpha));
+                    stops.push((high, rgb, 0));
+                }
+                stops.push((1.0_f32, rgb, 0_u8));
+                if let Some(shader) = RadialGradient::new(
+                    sk_point(from),
+                    sk_point(from),
+                    cone_radius as f32,
+                    gradient_stops(&stops),
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                ) {
+                    let paint = Paint {
+                        shader,
+                        anti_alias: true,
+                        ..Paint::default()
+                    };
+                    self.scene.fill_path(
+                        &wedge_path,
+                        &paint,
+                        FillRule::Winding,
+                        self.transform,
+                        None,
+                    );
                 }
             }
         }
