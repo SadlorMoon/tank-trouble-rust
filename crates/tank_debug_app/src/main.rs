@@ -14,14 +14,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use minifb::{Key, Window, WindowOptions};
 use tank_ai::LaikaBot;
-use tank_core::config::TICK_DURATION;
-use tank_core::{Battle, BattleSettings};
+use tank_core::config::{TICK_DURATION, TICK_HZ};
+use tank_core::{Battle, BattleSettings, EquipmentKind, GameRng, SplitMix64, WeaponKind};
 
 use crate::input::{KeyEvents, Keyboard};
 use crate::interpolate::Snapshots;
 use crate::render::{Frame, HEIGHT, WIDTH};
 
 const MAX_ACCUMULATED: Duration = Duration::from_millis(5 * tank_core::config::TICK_MILLIS);
+const EXTRA_CRATE_INTERVAL: u64 = TICK_HZ as u64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -39,15 +40,11 @@ impl Mode {
         }
     }
 
-    fn title(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
-            Self::Local => "双人本地 [F2切换 | 1-8武器 | 9/0装备 | C刷箱 | R重开 | F3皮肤]",
-            Self::VersusLaika => {
-                "人机对战 (P2 Laika) [F2切换 | 1-8武器 | 9/0装备 | C刷箱 | R重开 | F3皮肤]"
-            }
-            Self::LaikaDuel => {
-                "双 Laika AI 对战 [F2切换 | 1-8双方武器 | 9/0双方装备 | C刷箱 | R重开 | F3皮肤]"
-            }
+            Self::Local => "双人",
+            Self::VersusLaika => "人机",
+            Self::LaikaDuel => "双Laika",
         }
     }
 
@@ -59,6 +56,99 @@ impl Mode {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum RenderPacing {
+    #[default]
+    Interpolated,
+    Native,
+}
+
+impl RenderPacing {
+    fn toggle(&mut self) {
+        *self = match self {
+            Self::Interpolated => Self::Native,
+            Self::Native => Self::Interpolated,
+        };
+    }
+
+    fn fps(self) -> usize {
+        match self {
+            Self::Interpolated => 60,
+            Self::Native => TICK_HZ as usize,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Interpolated => "60Hz插值",
+            Self::Native => "25Hz原生",
+        }
+    }
+
+    fn alpha(self, accumulated: Duration) -> f64 {
+        match self {
+            Self::Interpolated => accumulated.div_duration_f64(TICK_DURATION).min(1.0),
+            Self::Native => 1.0,
+        }
+    }
+}
+
+struct RoundRules {
+    randomized: bool,
+    rng: SplitMix64,
+    next_crate_tick: u64,
+}
+
+impl RoundRules {
+    fn new(seed: u64) -> Self {
+        Self {
+            randomized: false,
+            rng: SplitMix64::new(seed),
+            next_crate_tick: 0,
+        }
+    }
+
+    fn start_round(&mut self, battle: &mut Battle) {
+        self.next_crate_tick = battle.tick();
+        if !self.randomized {
+            return;
+        }
+        let specials = WeaponKind::IMPLEMENTED_SPECIALS;
+        for id in 0..battle.tanks().len() {
+            let choice = self.rng.rand_int(specials.len() as u32 + 1) as usize;
+            if let Some(&weapon) = specials.get(choice) {
+                battle.debug_set_weapon(id, weapon);
+                if self.rng.rand_int(3) == 0 {
+                    battle.set_equipment(id, Some(EquipmentKind::Shield));
+                }
+            } else {
+                battle.set_equipment(id, Some(EquipmentKind::ElToro));
+            }
+        }
+        self.spawn_crate_if_due(battle);
+    }
+
+    fn spawn_crate_if_due(&mut self, battle: &mut Battle) {
+        if self.randomized && !battle.phase().frozen() && battle.tick() >= self.next_crate_tick {
+            battle.debug_spawn_crate();
+            self.next_crate_tick = battle.tick() + EXTRA_CRATE_INTERVAL;
+        }
+    }
+}
+
+fn window_title(mode: Mode, pacing: RenderPacing, randomized: bool) -> String {
+    let round = if randomized {
+        "随机道具乱斗"
+    } else {
+        "标准开局"
+    };
+    format!(
+        "坦克对战 [{}] [{}] [{round}] | F1/Tab探针 F2对战 F3皮肤 F4帧率 F5乱斗(下局配装) R重开 1–8武器 9/0装备 C刷箱",
+        mode.label(),
+        pacing.label()
+    )
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let time = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let seed = time.as_secs() ^ u64::from(time.subsec_nanos()).rotate_left(32);
@@ -66,9 +156,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut battle = Battle::new_random_round(2, settings, None, seed)?;
     let mut mode = Mode::Local;
     let mut bots = mode.bots(settings);
+    let mut pacing = RenderPacing::default();
+    let mut rules = RoundRules::new(seed.rotate_left(1));
     let (width, height) = initial_window_size();
     let mut window = Window::new(
-        mode.title(),
+        &window_title(mode, pacing, rules.randomized),
         width,
         height,
         WindowOptions {
@@ -76,8 +168,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             ..WindowOptions::default()
         },
     )?;
+    #[cfg(target_os = "windows")]
+    window_focus::install(&window)?;
     window.set_background_color(255, 255, 255);
-    window.set_target_fps(60);
+    window.set_target_fps(pacing.fps());
     let mut frame = Frame::new()?;
     let keyboard = Rc::new(RefCell::new(Keyboard::default()));
     window.set_input_callback(Box::new(KeyEvents(Rc::clone(&keyboard))));
@@ -91,32 +185,53 @@ fn main() -> Result<(), Box<dyn Error>> {
         let now = Instant::now();
         accumulated = accumulated.saturating_add(now - last).min(MAX_ACCUMULATED);
         last = now;
+        let size = window.get_size();
+        #[cfg(target_os = "windows")]
+        let interrupted = window_focus::take_interruption();
+        #[cfg(not(target_os = "windows"))]
+        let interrupted = false;
 
         {
             let mut keys = keyboard.borrow_mut();
+            keys.set_window_active(
+                window.is_active() && size.0 != 0 && size.1 != 0,
+                interrupted,
+                held_keys,
+            );
+            keys.set_round_frozen(battle.phase().frozen());
             if keys.take_press(Key::Escape) {
                 break;
-            }
-            if !window.is_active() {
-                *keys = Keyboard::default();
             }
             if keys.take_press(Key::F1) | keys.take_press(Key::Tab) {
                 show_probes = !show_probes;
             }
-            if keys.take_press(Key::F3) {
+            if keys.take_toggle(Key::F3) {
                 frame.toggle_skin();
             }
             let switch_mode = keys.take_press(Key::F2);
             if switch_mode {
                 mode = mode.next();
-                bots = mode.bots(settings);
-                window.set_title(mode.title());
+            }
+            let switch_pacing = keys.take_toggle(Key::F4);
+            if switch_pacing {
+                pacing.toggle();
+                window.set_target_fps(pacing.fps());
+            }
+            let switch_rules = keys.take_toggle(Key::F5);
+            if switch_rules {
+                rules.randomized = !rules.randomized;
+            }
+            if switch_mode || switch_pacing || switch_rules {
+                window.set_title(&window_title(mode, pacing, rules.randomized));
             }
             if switch_mode | keys.take_press(Key::R) {
                 battle.restart_round()?;
+                rules.start_round(&mut battle);
+                bots = mode.bots(settings);
                 snapshots.advance(&battle);
                 accumulated = Duration::ZERO;
-                keys.clear_presses();
+                keys.reset();
+                keys.set_round_frozen(battle.phase().frozen());
             }
             let sandbox_changed = if mode == Mode::LaikaDuel {
                 let (loadout, crate_spawned) = keys.apply_duel_sandbox(&mut battle);
@@ -136,17 +251,27 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         while accumulated >= TICK_DURATION {
             let mut inputs = keyboard.borrow_mut().next_tick();
-            for (input, bot) in inputs.iter_mut().zip(&mut bots) {
-                if let Some(bot) = bot {
-                    *input = bot.input(battle.maze(), snapshots.current());
+            if !battle.phase().frozen() {
+                for (input, bot) in inputs.iter_mut().zip(&mut bots) {
+                    if let Some(bot) = bot {
+                        *input = bot.input(battle.maze(), snapshots.current());
+                    }
                 }
             }
             battle.step(&inputs)?;
+            let mut keys = keyboard.borrow_mut();
+            keys.set_round_frozen(battle.phase().frozen());
+            if battle.round_number() != snapshots.current().round_number() {
+                rules.start_round(&mut battle);
+                bots = mode.bots(settings);
+                keys.reset();
+            } else {
+                rules.spawn_crate_if_due(&mut battle);
+            }
             snapshots.advance(&battle);
             accumulated -= TICK_DURATION;
         }
 
-        let size = window.get_size();
         if size.0 == 0 || size.1 == 0 {
             let (width, height) = frame.size();
             if width == 0 {
@@ -156,7 +281,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             continue;
         }
-        let alpha = accumulated.div_duration_f64(TICK_DURATION);
+        let alpha = pacing.alpha(accumulated);
         frame.draw(
             snapshots.frame(alpha),
             show_probes,
@@ -166,6 +291,129 @@ fn main() -> Result<(), Box<dyn Error>> {
         window.update_with_buffer(frame.pixels(), size.0, size.1)?;
     }
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+mod window_focus {
+    use std::{cell::Cell, ffi::c_void, io};
+
+    use minifb::Window;
+
+    type SubclassProc = extern "system" fn(*mut c_void, u32, usize, isize, usize, usize) -> isize;
+
+    #[link(name = "comctl32")]
+    extern "system" {
+        fn SetWindowSubclass(
+            window: *mut c_void,
+            proc: SubclassProc,
+            id: usize,
+            data: usize,
+        ) -> i32;
+        fn RemoveWindowSubclass(window: *mut c_void, proc: SubclassProc, id: usize) -> i32;
+        fn DefSubclassProc(window: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+    }
+
+    thread_local! {
+        static INTERRUPTED: Cell<bool> = const { Cell::new(true) };
+    }
+
+    pub fn install(window: &Window) -> io::Result<()> {
+        // minifb owns the live HWND on this thread. The callback stores no window pointer.
+        let installed = unsafe { SetWindowSubclass(window.get_window_handle(), observe, 0, 0) };
+        if installed == 0 {
+            return Err(io::Error::other("无法监听窗口失焦和最小化消息"));
+        }
+        Ok(())
+    }
+
+    pub fn take_interruption() -> bool {
+        INTERRUPTED.with(|interrupted| interrupted.replace(false))
+    }
+
+    extern "system" fn observe(
+        window: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+        id: usize,
+        _data: usize,
+    ) -> isize {
+        const WM_SIZE: u32 = 0x0005;
+        const WM_SETFOCUS: u32 = 0x0007;
+        const WM_KILLFOCUS: u32 = 0x0008;
+        const WM_NCDESTROY: u32 = 0x0082;
+        const SIZE_MINIMIZED: usize = 1;
+
+        if matches!(msg, WM_SETFOCUS | WM_KILLFOCUS) || (msg == WM_SIZE && wparam == SIZE_MINIMIZED)
+        {
+            // A loss and regain in one message pump must still clear that input batch.
+            INTERRUPTED.with(|interrupted| interrupted.set(true));
+        }
+        // The live HWND, message and subclass ID come directly from Comctl32.
+        unsafe {
+            if msg == WM_NCDESTROY {
+                RemoveWindowSubclass(window, observe, id);
+            }
+            DefSubclassProc(window, msg, wparam, lparam)
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn held_keys() -> Option<Vec<Key>> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(v_key: i32) -> i16;
+    }
+
+    const KEYS: &[(Key, u8)] = &[
+        (Key::W, b'W'),
+        (Key::A, b'A'),
+        (Key::S, b'S'),
+        (Key::D, b'D'),
+        (Key::Q, b'Q'),
+        (Key::M, b'M'),
+        (Key::Space, 0x20),
+        (Key::Left, 0x25),
+        (Key::Up, 0x26),
+        (Key::Right, 0x27),
+        (Key::Down, 0x28),
+        (Key::Key0, b'0'),
+        (Key::Key1, b'1'),
+        (Key::Key2, b'2'),
+        (Key::Key3, b'3'),
+        (Key::Key4, b'4'),
+        (Key::Key5, b'5'),
+        (Key::Key6, b'6'),
+        (Key::Key7, b'7'),
+        (Key::Key8, b'8'),
+        (Key::Key9, b'9'),
+        (Key::C, b'C'),
+        (Key::R, b'R'),
+        (Key::Escape, 0x1B),
+        (Key::Tab, 0x09),
+        (Key::F1, 0x70),
+        (Key::F2, 0x71),
+        (Key::F3, 0x72),
+        (Key::F4, 0x73),
+        (Key::F5, 0x74),
+    ];
+
+    // The high bit is the current key level, independent of focus or queued messages.
+    Some(
+        KEYS.iter()
+            .filter_map(|&(key, vk)| {
+                (unsafe { GetAsyncKeyState(i32::from(vk)) } < 0).then_some(key)
+            })
+            .collect(),
+    )
+}
+
+#[cfg(not(target_os = "windows"))]
+fn held_keys() -> Option<Vec<Key>> {
+    None
 }
 
 #[cfg(target_os = "windows")]
@@ -187,8 +435,14 @@ fn initial_window_size() -> (usize, usize) {
     };
     let scale = 2.0_f64
         .min(f64::from(screen_width) * 0.94 / WIDTH as f64)
-        .min(f64::from(screen_height) * 0.90 / HEIGHT as f64)
-        .max(1.0);
+        .min(f64::from(screen_height) * 0.90 / HEIGHT as f64);
+    let scale = if scale >= 1.0 {
+        scale.floor()
+    } else if scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
     (
         (WIDTH as f64 * scale).round() as usize,
         (HEIGHT as f64 * scale).round() as usize,
@@ -212,5 +466,80 @@ mod tests {
             assert_eq!(mode.bots(settings).map(|bot| bot.is_some()), slots);
             mode = mode.next();
         }
+    }
+
+    #[test]
+    fn f4_toggles_pacing_and_uses_latest_snapshot_in_native_mode() {
+        let mut pacing = RenderPacing::default();
+        assert_eq!(pacing.fps(), 60);
+        assert_eq!(pacing.alpha(TICK_DURATION / 2), 0.5);
+        assert_eq!(pacing.alpha(TICK_DURATION * 2), 1.0);
+        pacing.toggle();
+        assert_eq!(pacing.fps(), 25);
+        assert_eq!(pacing.alpha(Duration::ZERO), 1.0);
+        assert_eq!(pacing.alpha(TICK_DURATION / 2), 1.0);
+        assert!(window_title(Mode::LaikaDuel, pacing, true)
+            .contains("[双Laika] [25Hz原生] [随机道具乱斗]"));
+        pacing.toggle();
+        assert_eq!(pacing.fps(), 60);
+    }
+
+    #[test]
+    fn f5_samples_all_starting_loadouts_and_adds_crates_on_logical_ticks() {
+        let mut rules = RoundRules::new(42);
+        let mut battle = Battle::new_random_round(2, BattleSettings::default(), None, 52).unwrap();
+        rules.start_round(&mut battle);
+        assert!(battle
+            .tanks()
+            .iter()
+            .all(|tank| tank.weapon() == WeaponKind::Bullet && tank.equipment().is_none()));
+        assert!(battle.snapshot().crates().is_empty());
+
+        rules.randomized = true;
+        let mut weapons = Vec::new();
+        let mut toro = false;
+        let mut shield = false;
+        let mut mixed = false;
+        for _ in 0..64 {
+            battle.restart_round().unwrap();
+            rules.start_round(&mut battle);
+            let tanks = battle.tanks();
+            mixed |= tanks[0].weapon() != tanks[1].weapon()
+                || tanks[0].equipment() != tanks[1].equipment();
+            for tank in tanks {
+                match tank.equipment() {
+                    Some(EquipmentKind::ElToro) => {
+                        assert_eq!(tank.weapon(), WeaponKind::Bullet);
+                        toro = true;
+                    }
+                    equipment => {
+                        assert_ne!(tank.weapon(), WeaponKind::Bullet);
+                        weapons.push(tank.weapon());
+                        shield |= equipment == Some(EquipmentKind::Shield);
+                    }
+                }
+            }
+        }
+        assert!(toro && shield && mixed);
+        assert!(WeaponKind::IMPLEMENTED_SPECIALS
+            .iter()
+            .all(|weapon| weapons.contains(weapon)));
+        assert_eq!(battle.snapshot().crates().len(), 1);
+        for tick in 1..=EXTRA_CRATE_INTERVAL {
+            battle.step(&[Default::default(); 2]).unwrap();
+            rules.spawn_crate_if_due(&mut battle);
+            assert_eq!(
+                battle.snapshot().crates().len(),
+                1 + usize::from(tick == EXTRA_CRATE_INTERVAL)
+            );
+        }
+        rules.randomized = false;
+        battle.restart_round().unwrap();
+        rules.start_round(&mut battle);
+        assert!(battle.snapshot().crates().is_empty());
+        assert!(battle
+            .tanks()
+            .iter()
+            .all(|tank| tank.weapon() == WeaponKind::Bullet && tank.equipment().is_none()));
     }
 }

@@ -1,4 +1,10 @@
-use tank_core::{Battle, CrateSnapshot, Point, ProjectileSnapshot, RenderSnapshot, TankPose};
+use tank_core::bullet::{BULLET_LIFETIME, BULLET_MUZZLE_OFFSET};
+use tank_core::special::{FRAGFRAGMENTS, GATLING_SPREAD_DEG, HOMINGSPEED, MINEFRAGMENTS};
+use tank_core::{
+    Battle, CrateSnapshot, Point, ProjectileKind, ProjectileSnapshot, RenderSnapshot, TankPose,
+};
+
+const POSITION_EPSILON: f64 = 1e-6;
 
 /// Simulation snapshots and correspondences computed once per tick.
 pub struct Snapshots {
@@ -7,7 +13,6 @@ pub struct Snapshots {
     bullet_lifetimes: Vec<u32>,
     bullet_starts: Vec<Point>,
     projectile_starts: Vec<Option<ProjectileSnapshot>>,
-    used_projectiles: Vec<bool>,
 }
 
 impl Snapshots {
@@ -19,7 +24,6 @@ impl Snapshots {
             bullet_lifetimes: battle.bullets().iter().map(|b| b.ticks_left()).collect(),
             bullet_starts: Vec::new(),
             projectile_starts: Vec::new(),
-            used_projectiles: Vec::new(),
         }
     }
 
@@ -28,98 +32,211 @@ impl Snapshots {
     }
 
     pub fn refresh_sandbox(&mut self, battle: &Battle) {
-        self.curr_snapshot = battle.snapshot();
-        self.match_projectiles();
+        if battle.round_number() != self.curr_snapshot.round_number()
+            || battle.tick() != self.curr_snapshot.tick()
+        {
+            *self = Self::new(battle);
+            return;
+        }
+        let next = battle.snapshot();
+        // Equipping a weapon may remove an active remote without advancing the tick.
+        // Carry the other flights' existing correspondences across that removal.
+        if next.projectiles().len() != self.curr_snapshot.projectiles().len() {
+            let mut remaining = next.projectiles().iter().peekable();
+            let mut old = self.curr_snapshot.projectiles().iter();
+            self.projectile_starts.retain(|_| {
+                let kept = old.next() == remaining.peek().copied();
+                if kept {
+                    remaining.next();
+                }
+                kept
+            });
+        }
+        self.curr_snapshot = next;
     }
 
     pub fn advance(&mut self, battle: &Battle) {
+        if battle.round_number() != self.curr_snapshot.round_number()
+            || self.curr_snapshot.tick().checked_add(1) != Some(battle.tick())
+        {
+            *self = Self::new(battle);
+            return;
+        }
         self.bullet_starts.clear();
+        self.projectile_starts.clear();
         let next = battle.snapshot();
         let last = &self.curr_snapshot;
-        if last.round_number() == next.round_number() {
+        if !last.frozen() {
             for (bullet, view) in battle.bullets().iter().zip(next.bullets()) {
-                // Per owner, a regular bullet is fired at most once per tick. Its
-                // remaining lifetime identifies it even when older bullets disappear.
-                let previous_lifetime = bullet.ticks_left() + u32::from(!last.frozen());
-                let start = last
-                    .bullets()
-                    .iter()
-                    .zip(&self.bullet_lifetimes)
-                    .find(|(previous, lifetime)| {
-                        previous.owner == view.owner && **lifetime == previous_lifetime
-                    })
-                    .map_or(view.position, |(previous, _)| previous.position);
+                // New shots retain their full lifetime at the muzzle. Older shots
+                // age together, so owner and lifetime are unique even after removals.
+                let mut start = view.position;
+                if bullet.ticks_left() < BULLET_LIFETIME {
+                    let previous_lifetime = bullet.ticks_left() + 1;
+                    start = last
+                        .bullets()
+                        .iter()
+                        .zip(&self.bullet_lifetimes)
+                        .find(|(previous, lifetime)| {
+                            previous.owner == view.owner && **lifetime == previous_lifetime
+                        })
+                        .map_or(start, |(previous, _)| previous.position);
+                }
                 self.bullet_starts.push(start);
             }
+            self.projectile_starts
+                .resize(next.projectiles().len(), None);
+            match_projectiles(
+                last.projectiles(),
+                next.projectiles(),
+                &mut self.projectile_starts,
+                HOMINGSPEED * next.scale() / 50.0,
+                |projectile| gatling_at_muzzle(projectile, &next),
+            );
         }
         self.bullet_lifetimes.clear();
         self.bullet_lifetimes
             .extend(battle.bullets().iter().map(|b| b.ticks_left()));
         self.prev_snapshot = std::mem::replace(&mut self.curr_snapshot, next);
-        self.match_projectiles();
-    }
-
-    fn match_projectiles(&mut self) {
-        self.projectile_starts.clear();
-        if self.prev_snapshot.round_number() != self.curr_snapshot.round_number() {
-            return;
-        }
-        let previous = self.prev_snapshot.projectiles();
-        self.used_projectiles.clear();
-        self.used_projectiles.resize(previous.len(), false);
-        for projectile in self.curr_snapshot.projectiles() {
-            let start = match_projectile(projectile, previous, &mut self.used_projectiles);
-            self.projectile_starts.push(start);
-        }
     }
 
     pub fn frame(&self, alpha: f64) -> RenderFrame<'_> {
-        let previous = (self.prev_snapshot.round_number() == self.curr_snapshot.round_number()
-            && self.prev_snapshot.tick() != self.curr_snapshot.tick())
-        .then_some(&self.prev_snapshot);
+        let alpha = alpha.clamp(0.0, 1.0);
+        if alpha >= 1.0
+            || alpha.is_nan()
+            || self.prev_snapshot.frozen()
+            || self.prev_snapshot.tick() == self.curr_snapshot.tick()
+        {
+            return RenderFrame::still(&self.curr_snapshot);
+        }
         RenderFrame {
             snapshot: &self.curr_snapshot,
-            previous,
+            previous: Some(&self.prev_snapshot),
             bullet_starts: &self.bullet_starts,
             projectile_starts: &self.projectile_starts,
-            alpha: alpha.clamp(0.0, 1.0),
+            alpha,
+        }
+    }
+}
+
+fn gatling_at_muzzle(projectile: &ProjectileSnapshot, snapshot: &RenderSnapshot) -> bool {
+    if projectile.kind != ProjectileKind::Gatling {
+        return false;
+    }
+    let pose = snapshot.tanks()[projectile.owner].pose;
+    let (sin, cos) = pose.angle_deg.to_radians().sin_cos();
+    let offset = snapshot.scale() * BULLET_MUZZLE_OFFSET;
+    let muzzle = Point::new(
+        pose.position.x + sin * offset,
+        pose.position.y - cos * offset,
+    );
+    squared_length(difference(projectile.position, muzzle)) <= POSITION_EPSILON.powi(2)
+        && angle_delta(pose.angle_deg, projectile.angle_deg).abs()
+            <= GATLING_SPREAD_DEG / 2.0 + POSITION_EPSILON
+}
+
+fn match_projectiles(
+    previous: &[ProjectileSnapshot],
+    current: &[ProjectileSnapshot],
+    starts: &mut [Option<ProjectileSnapshot>],
+    homing_reach: f64,
+    at_muzzle: impl Fn(&ProjectileSnapshot) -> bool,
+) {
+    if previous.is_empty() {
+        return;
+    }
+    // Explosions append whole batches at a shared, stationary origin. Keep these
+    // at that origin even if older fragments from another blast are nearby.
+    let mut existing = current;
+    while let Some(last) = existing
+        .last()
+        .filter(|shot| shot.kind == ProjectileKind::Fragment)
+    {
+        let batch = [FRAGFRAGMENTS, MINEFRAGMENTS].into_iter().find(|&count| {
+            existing.len() >= count
+                && existing[existing.len() - count..].iter().all(|shot| {
+                    shot.kind == last.kind
+                        && shot.owner == last.owner
+                        && shot.position == last.position
+                        && shot.opacity == 1.0
+                })
+        });
+        let Some(count) = batch else { break };
+        existing = &existing[..existing.len() - count];
+    }
+
+    let mut candidates = Vec::new();
+    for (index, shot) in existing
+        .iter()
+        .enumerate()
+        .filter(|(_, shot)| !at_muzzle(shot))
+    {
+        for (old_index, old) in previous.iter().enumerate() {
+            if let Some(error) = match_projectile(old, shot, homing_reach) {
+                candidates.push((error, index, old_index));
+            }
+        }
+    }
+    // Resolve the strongest matches across the whole frame first. A nearby
+    // survivor with a worse prediction must not take another flight's start.
+    candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let mut used = vec![false; previous.len()];
+    for (_, index, old_index) in candidates {
+        if starts[index].is_none() && !used[old_index] {
+            starts[index] = Some(previous[old_index]);
+            used[old_index] = true;
         }
     }
 }
 
 fn match_projectile(
+    old: &ProjectileSnapshot,
     current: &ProjectileSnapshot,
-    previous: &[ProjectileSnapshot],
-    used: &mut [bool],
-) -> Option<ProjectileSnapshot> {
-    // Special-projectile snapshots have no IDs. Only pair the same owner and kind
-    // within one tick's travel, preferring the predicted position and consuming each match once.
-    let velocity = current.velocity;
-    let candidate = previous
-        .iter()
-        .enumerate()
-        .filter(|&(index, old)| {
-            if used[index] || old.owner != current.owner || old.kind != current.kind {
-                return false;
-            }
-            let dx = current.position.x - old.position.x;
-            let dy = current.position.y - old.position.y;
-            let reach = velocity
-                .x
-                .hypot(velocity.y)
-                .max(old.velocity.x.hypot(old.velocity.y));
-            dx.hypot(dy) <= reach + 1e-6
-        })
-        .map(|(index, old)| {
-            let dx = current.position.x - old.position.x - velocity.x;
-            let dy = current.position.y - old.position.y - velocity.y;
-            (dx * dx + dy * dy, index, *old)
-        })
-        .min_by(|a, b| a.0.total_cmp(&b.0));
-    candidate.map(|(_, index, old)| {
-        used[index] = true;
-        old
-    })
+    homing_reach: f64,
+) -> Option<f64> {
+    if old.owner != current.owner || old.kind != current.kind || current.opacity > old.opacity {
+        return None;
+    }
+    if current.kind == ProjectileKind::Fragment {
+        if current.opacity < 1.0 {
+            return (old.position == current.position
+                && old.angle_deg == current.angle_deg
+                && old.velocity == current.velocity
+                && old.opacity > current.opacity)
+                .then_some(0.0);
+        }
+        // An active fragment spins 25–49 degrees per tick, including its wall contact tick.
+        let spin = angle_delta(old.angle_deg, current.angle_deg).abs();
+        if !(25.0 - POSITION_EPSILON..=49.0 + POSITION_EPSILON).contains(&spin) {
+            return None;
+        }
+    }
+    let displacement = difference(current.position, old.position);
+    let reach = if current.kind == ProjectileKind::Homing {
+        homing_reach
+    } else {
+        squared_length(current.velocity)
+            .max(squared_length(old.velocity))
+            .sqrt()
+    };
+    if squared_length(displacement) > (reach + POSITION_EPSILON).powi(2) {
+        return None;
+    }
+    // Steering and reflections change the velocity during a tick. Test the
+    // endpoint velocities and a blend, which also covers straight flight.
+    let middle = point(old.velocity, current.velocity, 0.5);
+    [old.velocity, middle, current.velocity]
+        .into_iter()
+        .map(|velocity| squared_length(difference(displacement, velocity)))
+        .min_by(f64::total_cmp)
+}
+
+fn difference(a: Point, b: Point) -> Point {
+    Point::new(a.x - b.x, a.y - b.y)
+}
+
+fn squared_length(vector: Point) -> f64 {
+    vector.x * vector.x + vector.y * vector.y
 }
 
 #[derive(Clone, Copy)]
@@ -132,7 +249,6 @@ pub struct RenderFrame<'a> {
 }
 
 impl<'a> RenderFrame<'a> {
-    #[cfg(test)]
     pub fn still(snapshot: &'a RenderSnapshot) -> Self {
         Self {
             snapshot,
@@ -194,19 +310,53 @@ fn point(from: Point, to: Point, alpha: f64) -> Point {
 }
 
 fn angle(from: f64, to: f64, alpha: f64) -> f64 {
-    let delta = (to - from + 180.0).rem_euclid(360.0) - 180.0;
-    (from + delta * alpha).rem_euclid(360.0)
+    (from + angle_delta(from, to) * alpha).rem_euclid(360.0)
+}
+
+fn angle_delta(from: f64, to: f64) -> f64 {
+    (to - from + 180.0).rem_euclid(360.0) - 180.0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tank_core::{BattleSettings, Cell, Maze, ProjectileKind, TankInput};
+    use tank_core::crate_pickup::CRATE_TARGET_SCALE;
+    use tank_core::{BattleSettings, Cell, Maze, TankInput, WeaponKind};
+
+    const IDLE: TankInput = TankInput {
+        forward: false,
+        backward: false,
+        left: false,
+        right: false,
+        fire: false,
+    };
+    const FIRE: TankInput = TankInput { fire: true, ..IDLE };
+
+    fn corridor_battle() -> Battle {
+        let passages = (1..12)
+            .map(|x| (Cell::new(x - 1, 0), Cell::new(x, 0)))
+            .chain([(Cell::new(0, 0), Cell::new(0, 1))])
+            .collect::<Vec<_>>();
+        let maze = Maze::from_passages(12, 2, &passages).unwrap();
+        let spawns = [(Cell::new(0, 0), 90.0), (Cell::new(11, 1), 270.0)]
+            .map(|(cell, angle)| TankPose::new(maze.cell_center(cell).unwrap(), angle));
+        Battle::new(maze, BattleSettings::default(), &spawns).unwrap()
+    }
 
     #[test]
     fn interpolates_the_shortest_arc_and_linear_position() {
         assert_eq!(angle(355.0, 5.0, 0.5), 0.0);
         assert_eq!(angle(5.0, 355.0, 0.25), 2.5);
+        assert_eq!(angle(179.0, -179.0, 0.5), 180.0);
+        assert_eq!(angle(-179.0, 179.0, 0.75), 179.5);
+        let mut last = 177.0;
+        for [from, to] in [[177.0, 179.0], [179.0, -179.0], [-179.0, -177.0]] {
+            for alpha in [0.25, 0.5, 0.75, 1.0] {
+                let heading = angle(from, to, alpha);
+                assert_eq!(angle_delta(last, heading), 0.5);
+                last = heading;
+            }
+        }
         assert_eq!(
             point(Point::new(2.0, 6.0), Point::new(10.0, 2.0), 0.25),
             Point::new(4.0, 5.0)
@@ -257,13 +407,252 @@ mod tests {
             landed: false,
         };
         assert_eq!(frame.crate_scale(&crate_view), 0.3);
+        assert_eq!(snapshots.frame(-0.5).bullet_position(0, last), first);
+        for alpha in [1.5, f64::NAN] {
+            assert_eq!(snapshots.frame(alpha).bullet_position(0, last), last);
+        }
 
         battle.restart_round().unwrap();
-        snapshots.advance(&battle);
+        snapshots.refresh_sandbox(&battle);
         let frame = snapshots.frame(0.0);
         let pose = frame.snapshot.tanks()[0].pose;
         assert_eq!(frame.tank_pose(0, pose), pose);
         assert_eq!(frame.crate_scale(&crate_view), 0.6);
+    }
+
+    #[test]
+    fn automatic_round_change_discards_tank_projectile_and_crate_history() {
+        let passages = (1..64)
+            .map(|x| (Cell::new(x - 1, 0), Cell::new(x, 0)))
+            .collect::<Vec<_>>();
+        let maze = Maze::from_passages(64, 1, &passages).unwrap();
+        let spawn = TankPose::new(maze.cell_center(Cell::new(26, 0)).unwrap(), 90.0);
+        let mut battle = Battle::new(maze, BattleSettings::default(), &[spawn]).unwrap();
+        let mut snapshots = Snapshots::new(&battle);
+        for _ in 0..tank_core::battle::AFTERMATH_TICKS - 3 {
+            battle.step(&[IDLE]).unwrap();
+            snapshots.advance(&battle);
+        }
+        assert!(battle.debug_spawn_crate());
+        snapshots.refresh_sandbox(&battle);
+        battle.step(&[FIRE]).unwrap();
+        snapshots.advance(&battle);
+        assert!(battle.debug_set_weapon(0, WeaponKind::Homing));
+        snapshots.refresh_sandbox(&battle);
+        battle.step(&[IDLE]).unwrap();
+        snapshots.advance(&battle);
+        battle.step(&[FIRE]).unwrap();
+        snapshots.advance(&battle);
+        let frozen = snapshots.current().clone();
+        assert!(frozen.frozen());
+        assert!(!frozen.bullets().is_empty());
+        assert!(!frozen.projectiles().is_empty());
+        assert!(frozen.crates()[0].scale > 0.0);
+
+        while battle.round_number() == frozen.round_number() {
+            battle.step(&[IDLE]).unwrap();
+            if battle.round_number() != frozen.round_number() {
+                assert!(battle.debug_spawn_crate());
+            }
+            snapshots.advance(&battle);
+        }
+        let fresh = battle.snapshot();
+        assert_ne!(frozen.tanks()[0].pose, fresh.tanks()[0].pose);
+        assert!(snapshots.bullet_lifetimes.is_empty());
+        assert!(snapshots.bullet_starts.is_empty());
+        assert!(snapshots.projectile_starts.is_empty());
+        for alpha in [0.0, 0.5, 1.0] {
+            let frame = snapshots.frame(alpha);
+            assert_eq!(frame.snapshot, &fresh);
+            assert!(frame.previous.is_none());
+            assert_eq!(
+                frame.tank_pose(0, fresh.tanks()[0].pose),
+                fresh.tanks()[0].pose
+            );
+            assert_eq!(
+                frame.crate_scale(&fresh.crates()[0]),
+                fresh.crates()[0].scale
+            );
+            assert!(frame.snapshot.bullets().is_empty());
+            assert!(frame.snapshot.projectiles().is_empty());
+        }
+    }
+
+    #[test]
+    fn regular_bullets_keep_their_own_start_as_older_shots_expire() {
+        let mut battle = corridor_battle();
+        let mut snapshots = Snapshots::new(&battle);
+        for input in [FIRE, IDLE, FIRE, IDLE, FIRE] {
+            battle.step(&[input, IDLE]).unwrap();
+            snapshots.advance(&battle);
+            if input.fire {
+                let index = battle.bullets().len() - 1;
+                let shot = &battle.bullets()[index];
+                assert_eq!(shot.ticks_left(), BULLET_LIFETIME);
+                assert_eq!(
+                    snapshots.frame(0.0).bullet_position(index, shot.position()),
+                    shot.position()
+                );
+            }
+        }
+        for _ in 0..9 {
+            battle
+                .step(&[
+                    TankInput {
+                        right: true,
+                        ..IDLE
+                    },
+                    IDLE,
+                ])
+                .unwrap();
+            snapshots.advance(&battle);
+        }
+        for _ in 0..13 {
+            battle
+                .step(&[
+                    TankInput {
+                        forward: true,
+                        ..IDLE
+                    },
+                    IDLE,
+                ])
+                .unwrap();
+            snapshots.advance(&battle);
+        }
+        while battle.tick() < u64::from(BULLET_LIFETIME) + 5 {
+            let old = battle.bullets().to_vec();
+            let retained: Vec<_> = old.iter().filter(|shot| shot.ticks_left() > 1).collect();
+            battle.step(&[IDLE; 2]).unwrap();
+            snapshots.advance(&battle);
+            assert_eq!(battle.bullets().len(), retained.len());
+            for (index, (current, previous)) in battle.bullets().iter().zip(retained).enumerate() {
+                assert_eq!(current.ticks_left() + 1, previous.ticks_left());
+                assert_eq!(
+                    snapshots
+                        .frame(0.0)
+                        .bullet_position(index, current.position()),
+                    previous.position()
+                );
+                assert_eq!(
+                    snapshots
+                        .frame(1.0)
+                        .bullet_position(index, current.position()),
+                    current.position()
+                );
+            }
+        }
+        assert!(battle.bullets().is_empty());
+        assert!(battle.tanks().iter().all(|tank| tank.is_alive()));
+    }
+
+    #[test]
+    fn special_flights_hold_the_muzzle_on_birth_and_interpolate_the_first_step() {
+        for (weapon, kind) in [
+            (WeaponKind::Frag, ProjectileKind::FragBomb),
+            (WeaponKind::Gatling, ProjectileKind::Gatling),
+            (WeaponKind::Homing, ProjectileKind::Homing),
+            (WeaponKind::RcMissile, ProjectileKind::RcMissile),
+        ] {
+            let mut battle = corridor_battle();
+            battle.debug_set_weapon(0, weapon);
+            let mut snapshots = Snapshots::new(&battle);
+            let born = (0..20)
+                .find_map(|_| {
+                    battle.step(&[FIRE, IDLE]).unwrap();
+                    snapshots.advance(&battle);
+                    snapshots.current().projectiles().first().copied()
+                })
+                .expect("weapon produces a flight");
+            assert_eq!(born.kind, kind);
+            let muzzle =
+                battle.tanks()[0].pose().position.x + battle.maze().scale() * BULLET_MUZZLE_OFFSET;
+            assert!((born.position.x - muzzle).abs() < POSITION_EPSILON);
+            assert_eq!(snapshots.frame(0.0).projectile(0, born), born);
+
+            battle
+                .step(&[
+                    TankInput {
+                        right: true,
+                        ..FIRE
+                    },
+                    IDLE,
+                ])
+                .unwrap();
+            snapshots.advance(&battle);
+            let next = snapshots.current().projectiles()[0];
+            assert_ne!(born.position, next.position);
+            assert_eq!(
+                snapshots.frame(0.0).projectile(0, next).position,
+                born.position
+            );
+            assert_eq!(
+                snapshots.frame(0.5).projectile(0, next).position,
+                point(born.position, next.position, 0.5)
+            );
+            assert_eq!(snapshots.frame(1.0).projectile(0, next), next);
+        }
+    }
+
+    #[test]
+    fn rapid_gatling_births_do_not_take_an_earlier_shots_start() {
+        let mut battle = corridor_battle();
+        assert!(battle.debug_set_weapon(0, WeaponKind::Gatling));
+        let mut snapshots = Snapshots::new(&battle);
+        for _ in 0..40 {
+            let previous = snapshots.current().projectiles().to_vec();
+            battle.step(&[FIRE, IDLE]).unwrap();
+            snapshots.advance(&battle);
+            let start = snapshots.frame(0.0);
+            for (index, &shot) in start.snapshot.projectiles().iter().enumerate() {
+                let expected = previous
+                    .get(index)
+                    .map_or(shot.position, |old| old.position);
+                assert_eq!(start.projectile(index, shot).position, expected);
+                assert_eq!(
+                    snapshots.frame(0.5).projectile(index, shot).position,
+                    point(expected, shot.position, 0.5)
+                );
+            }
+            if start.snapshot.projectiles().len() == 4 {
+                return;
+            }
+        }
+        panic!("expected four overlapping shots from one burst");
+    }
+
+    #[test]
+    fn a_laser_only_draws_a_trace_after_its_birth_tick() {
+        let mut battle = corridor_battle();
+        battle.debug_set_weapon(0, WeaponKind::Laser);
+        let mut snapshots = Snapshots::new(&battle);
+        battle.step(&[FIRE, IDLE]).unwrap();
+        snapshots.advance(&battle);
+        assert!(snapshots.frame(0.5).snapshot.lasers()[0].points.is_empty());
+        battle.step(&[IDLE; 2]).unwrap();
+        snapshots.advance(&battle);
+        assert!(snapshots.frame(0.0).snapshot.lasers()[0].points.len() > 1);
+    }
+
+    #[test]
+    fn sandbox_removal_keeps_the_other_flights_original_start() {
+        let mut battle = corridor_battle();
+        battle.debug_set_weapon(0, WeaponKind::RcMissile);
+        battle.debug_set_weapon(1, WeaponKind::Homing);
+        let mut snapshots = Snapshots::new(&battle);
+        battle.step(&[FIRE; 2]).unwrap();
+        snapshots.advance(&battle);
+        let born = snapshots.current().projectiles()[1];
+        assert_eq!(born.kind, ProjectileKind::Homing);
+        battle.step(&[IDLE; 2]).unwrap();
+        snapshots.advance(&battle);
+        let moved = snapshots.current().projectiles()[1];
+        assert_ne!(moved.position, born.position);
+
+        assert!(battle.debug_set_weapon(0, WeaponKind::Bullet));
+        snapshots.refresh_sandbox(&battle);
+        let frame = snapshots.frame(0.0);
+        assert_eq!(frame.snapshot.projectiles(), &[moved]);
+        assert_eq!(frame.projectile(0, moved).position, born.position);
     }
 
     #[test]
@@ -278,18 +667,101 @@ mod tests {
             homing_active: false,
         };
         let previous = [shot, ProjectileSnapshot { owner: 1, ..shot }];
-        let mut used = [false; 2];
         let next = ProjectileSnapshot {
             position: Point::new(14.0, 9.0),
             ..shot
         };
-        assert_eq!(match_projectile(&next, &previous, &mut used), Some(shot));
-        assert_eq!(match_projectile(&next, &previous, &mut used), None);
-        let next = ProjectileSnapshot {
+        let too_far = ProjectileSnapshot {
             owner: 1,
             position: Point::new(15.0, 9.0),
             ..next
         };
-        assert_eq!(match_projectile(&next, &previous, &mut used), None);
+        let near = ProjectileSnapshot {
+            position: Point::new(13.0, 9.0),
+            ..next
+        };
+        let mut starts = [None; 3];
+        match_projectiles(&previous, &[near, next, too_far], &mut starts, 4.0, |_| {
+            false
+        });
+        assert_eq!(starts, [None, Some(shot), None]);
+    }
+
+    #[test]
+    fn steering_and_fragment_fades_interpolate_but_new_blasts_stay_at_the_origin() {
+        let old = ProjectileSnapshot {
+            kind: ProjectileKind::Homing,
+            owner: 0,
+            position: Point::new(4.0, 2.0),
+            velocity: Point::new(2.0, 0.0),
+            angle_deg: 179.0,
+            opacity: 1.0,
+            homing_active: true,
+        };
+        let steered = ProjectileSnapshot {
+            position: Point::new(7.0, 3.0),
+            velocity: Point::new(2.0, 2.0),
+            angle_deg: -179.0,
+            ..old
+        };
+        let settled = ProjectileSnapshot {
+            kind: ProjectileKind::Fragment,
+            position: Point::new(8.0, 2.0),
+            angle_deg: 31.0,
+            ..old
+        };
+        let faded = ProjectileSnapshot {
+            opacity: 0.95,
+            ..settled
+        };
+        let mut current = vec![steered, faded];
+        current.extend(
+            [ProjectileSnapshot {
+                angle_deg: 60.0,
+                ..settled
+            }; FRAGFRAGMENTS],
+        );
+        let mut starts = vec![None; current.len()];
+        match_projectiles(&[old, settled], &current, &mut starts, 4.0, |_| false);
+        assert_eq!(&starts[..2], &[Some(old), Some(settled)]);
+        assert!(starts[2..].iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn crate_samples_follow_the_overshoot_to_landing_and_restart_drops_old_state() {
+        let mut battle = corridor_battle();
+        let mut snapshots = Snapshots::new(&battle);
+        assert!(battle.debug_spawn_crate());
+        snapshots.refresh_sandbox(&battle);
+        let birth = snapshots.current().crates()[0];
+        assert_eq!(snapshots.frame(0.5).crate_scale(&birth), 0.0);
+        let target = battle.maze().scale() * CRATE_TARGET_SCALE / 100.0;
+        let mut overshot = false;
+        for _ in 0..40 {
+            let old = snapshots.current().crates()[0];
+            battle.step(&[IDLE; 2]).unwrap();
+            snapshots.advance(&battle);
+            let current = snapshots.current().crates()[0];
+            for alpha in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                assert_eq!(
+                    snapshots.frame(alpha).crate_scale(&current),
+                    lerp(old.scale, current.scale, alpha)
+                );
+            }
+            overshot |= current.scale > target;
+        }
+        let landed = snapshots.current().crates()[0];
+        assert!(overshot && landed.landed);
+        assert_eq!(landed.scale, target);
+        battle.restart_round().unwrap();
+        snapshots.advance(&battle);
+        assert_eq!(
+            snapshots.prev_snapshot.round_number(),
+            battle.round_number()
+        );
+        let fresh = snapshots.frame(0.0);
+        assert!(fresh.snapshot.crates().is_empty());
+        assert!(fresh.snapshot.bullets().is_empty());
+        assert!(fresh.snapshot.projectiles().is_empty());
     }
 }
