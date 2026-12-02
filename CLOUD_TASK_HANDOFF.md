@@ -1,59 +1,50 @@
-# Cloud Task Handoff (`tank-trouble-rust`)
+# Cloud Task Handoff (`tank-trouble-rust`, 单一默认分支 `main`)
 
-本仓库是从本地 4399 经典坦克动荡 Rust 复刻项目同步上来的交接快照。`main` 分支保留了 Wave-1 稳定整合基线（附带无头参考资产与本交接说明），而昨晚与今日由并行编码代理产出的全部 Wave-2 成果分别存放在 9 个远端分支 `origin/sol/w2-*` 上。
+本项目全部源码、9 路并行开发成果、原版反编译参考资产、历史对拍图、本轮完整对话记录以及 `C:\Users\Cue\Desktop\桂\tank` 全量原始归档均**已全部合入并保存在默认分支 `main` 上**（远端只保留唯一默认分支 `main`）。
 
-## 1. 仓库资产分布（均已在 `main` 随仓携带）
+## 1. `main` 目录结构总览
 
-- `crates/tank_core/`：核心物理、迷宫生成、寻路距离场、8 种武器与装备逻辑。
-- `crates/tank_ai/`：Laika AI 导航、反弹躲避、特殊武器策略与对拍 runner。
-- `crates/tank_debug_app/`：渲染、HUD、音效、菜单与 `F2` 双 Laika 对战调试程序。
-- `crates/tank_parity/` & `tools/parity/`：AS1 参考器与 22 场景逐 tick 数值/视觉对拍工具。
-- `core_4399/`：4399 原版 ActionScript 源码参考（纯文本 `.as`，约 0.26 MB）。
-- `ref_classic_v403_diff/`：经典版本差异参考说明。
-- `local_assets/skins/4399_original/`：已导出的 99 张原版 PNG 贴图与 `manifest.json`。
-- `local_assets/sounds/4399_original/`：已导出的 31 个原版 WAV 音效与 `manifest.json`。
-- `local_assets/visual_parity_archive/`：历史并排 Flash vs Rust 视觉对比 PNG（14 张）。
-- `local_assets/flash_2laika/` & `local_assets/{crate,gametank,main}_sprites/`：网页双 Laika SWF 测试包及拆解精灵贴图。
-- `tools/serve_flash_2laika.mjs`：本地双 Laika Flash 对战服务脚本。
-- `docs/CONVERSATION_MESSAGES.md`：本轮完整开发对话记录（175 条核心问答与里程碑汇报，约 244 KB）。
-- `docs/raw_transcript/transcript.jsonl`：原始全量交互事件日志（3.56 MB，便于追查工具命令与精确上下文）。
-- `docs/坦克动荡逆向与复刻讨论_对话记录.md` & `docs/坦克动荡项目_文件位置与目标要点导出.md`：前期逆向分析与目标要点导出。
-- `docs/gui_tank_README.md`、`docs/gui_tank_dump.txt`、`docs/PARITY_DIFF_REPORT.md`、`docs/sol_reports/`：原版抓包清单说明与各路测试报告。
-- **全量原始备份分支 `origin/archive/gui-tank-full`**：完整存放原版只读备份目录 `C:\Users\Cue\Desktop\桂\tank` 的全部 7,531 个文件（约 94.33 MB，含 `classic/`、`export_game/`、`export_game_assets/`、`xml/`、`swf/`、`ffdec` 等）。因单分支超过 5,000 文件会影响部分平台 `Import code` 限制，故拆至独立归档分支存放，按需 `git fetch origin archive/gui-tank-full` 即可完整取用。
+- `crates/tank_core/`：核心物理、迷宫生成、寻路距离场、8 种武器与装备逻辑（含可配普通弹上限与箱子设置）。
+- `crates/tank_ai/`：Laika AI 导航、开局（`opening.rs`）、反弹躲避、特殊武器策略与 30 局对拍压测。
+- `crates/tank_debug_app/`：渲染、视觉特效、HUD（侧视坦克 + 12 tick 跳分灰烟）、音效（`audio.rs` 31 组路由）、菜单（`menus.rs`）、输入排队与 60Hz 插值（`input.rs`、`interpolate.rs`）。
+- `crates/tank_parity/` & `tools/parity/`：AS1 参考器、墙段匹配与 22 场景/多武器无头对比示例（`visual_parity.rs`）。
+- `core_4399/` & `ref_classic_v403_diff/`：提取整理好的 4399 ActionScript 源码与 Classic v4.03 差异笔记。
+- `gui_tank_original/`：完整来自本地只读参考目录 `C:\Users\Cue\Desktop\桂\tank` 的全部 7,531 个文件（含 `classic/`、`export_game/`、`export_game_assets/`、`swf/`、`xml/`、`shell_export/`、`ffdec/`、`ffdec.zip`、`TankTroublev40.swf`、`TankTrouble_dump_4399_and_classic.zip`、`dump_tank.txt`、`README.md`）。
+- `local_assets/`：已导出的原版 PNG 皮肤包（`skins/4399_original/`）、31 个 WAV 音效（`sounds/4399_original/`）、历史 Flash vs Rust 并排对比图（`visual_parity_archive/`）、网页双 Laika Flash 包（`flash_2laika/`）与拆解精灵图。
+- `docs/`：
+  - `docs/CONVERSATION_MESSAGES.md`：本轮完整开发对话记录（175 条主交互）；
+  - `docs/raw_transcript/transcript.jsonl`：原始全量交互事件日志；
+  - `docs/坦克动荡逆向与复刻讨论_对话记录.md` & `docs/坦克动荡项目_文件位置与目标要点导出.md`；
+  - `docs/gui_tank_README.md`、`docs/gui_tank_dump.txt`、`docs/PARITY_DIFF_REPORT.md`、`docs/sol_reports/`。
 
-## 2. 待合入的 9 个远端分支清单（`origin/sol/w2-*`）
+## 2. 合并后当前基线实测结果（`cargo check --workspace --all-targets` 全编译通过）
 
-请先执行 `git fetch origin --prune` 拉全分支，再按推荐顺序逐一合入并验证：
+9 个 Wave-2 功能分支均已成功合入 `main`，合并后 `cargo test --workspace --no-fail-fast` 实测数据：
+- `tank_core`：**86 passed / 0 failed**
+- `tank_debug_app`（bin 单元测试）：**51 passed / 0 failed**
+- `tank_debug_app`（`tests/sound_pack_audio.rs`）：**26 passed / 1 failed**（仅 `frag_fire_burst_and_wall_hits` 报 `0 wall hits`，需随 `tank_core` 新破片/碰撞逻辑适配）
+- `tank_ai`（lib 单元测试）：**2 passed / 0 failed**
+- `tank_ai`（`tests/battle.rs`）：**19 passed / 3 failed**（`dodges_a_visible_laser_aimer_before_the_player_pulls_the_trigger`、`seeded_laser_stops_steering_for_the_trigger_and_beam`、`p0_and_p1_duel_for_three_thousand_ticks_with_all_crate_weapons`，均受新合入的 `tank_core` 武器/箱子步进变化影响）
 
-| 推荐合并顺序 | 分支名 | 最新 Commit | 主要修改文件 | 已知状态与注意事项 |
-| :---: | :--- | :--- | :--- | :--- |
-| 1 | `sol/w2-core-gaps` | `490f07c` | `crates/tank_core/**` | 两轮提交完备。首轮 `f86aece` 通过 79 项 `tank_core` 单测与 `clippy`；次轮 `490f07c` 增加普通弹上限与箱子配置支持，合入后需重跑 `tank_core` 全测与 `run_parity.mjs`。 |
-| 2 | `sol/w2-assets-extra` | `b03246c` | `crates/tank_debug_app/src/assets.rs`, `ASSET_PACK.md`, `tools/export_skin_pack.mjs` | `641de66` 已提交向后兼容的炮塔多帧/地雷/箱面/HUD 查询 API（`assets::tests` 7 项通过）；`b03246c` 为 `export_skin_pack.mjs` 扩展导出 WIP（本地运行会报 `Laika idle pixel difference: 246`，待修该校验）。 |
-| 3 | `sol/w2-audio-4399` | `57e77a2` | `crates/tank_debug_app/src/audio.rs`, `SOUND_PACK.md`, `examples/sound_pack_check.rs`, `tests/sound_pack_*`, `tools/export_sound_pack.mjs` | 31 组音效路由与无音频设备降级封装完成，尚未接入 `main.rs` 主循环（合入后按 `SOUND_PACK.md` 接入并补跑 `cargo test`）。 |
-| 4 | `sol/w2-menus-4399` | `f3ea204` | `crates/tank_debug_app/src/menus.rs`, `examples/menus_preview.rs`, `MENUS_4399_COMPARISON.md` | **已验收通过**：无头预览 `menus_preview` 8 项测试通过，`fmt` / `clippy` 通过。尚未挂入 `main.rs`。 |
-| 5 | `sol/w2-hud-visual` | `da0ad21` | `crates/tank_debug_app/src/render/hud.rs` | **已验收通过**：侧视红黑坦克、内侧比分与 12 tick 跳分灰烟（8 项渲染/HUD 测试与 `clippy` 通过）。另保留了 `backup/w2-hud-pre-polish` 备份。 |
-| 6 | `sol/w2-render-vfx` | `bd06a00` | `crates/tank_debug_app/src/render.rs`, `render/tank.rs`, `render/vfx.rs` | 已完成护盾/蛮牛/破片/击毁烟/激光虚线/抗锯齿精修，在独跑分支测试时 **30 passed** 与严格 `clippy` 通过；注意合入 `main` 时与 `main` 上 `vfx.rs` 的 2 行测试修复有轻微冲突，以本分支为最新并确认单测过关。 |
-| 7 | `sol/w2-feel` | `ba99303` | `crates/tank_debug_app/src/input.rs`, `interpolate.rs`, `main.rs` | 828 行点射排队与 60Hz 插值平滑；独跑时除基线 `vfx.rs:1213` 外 **39 passed**。合入时请在 `main.rs` 顺带挂上 `audio.rs`、`menus.rs`、并清理/串联 `assets.rs` 与 `hud.rs`。 |
-| 8 | `sol/w2-ai-fix` | `3dcb467` | `crates/tank_ai/**`, `tools/parity/duel_parity.mjs` | 包含 `opening.rs` 与 30 局双 Laika 压力矩阵；目前已知 `seeded_laser_stops_steering_for_the_trigger_and_beam`（`crates/tank_ai/tests/battle.rs:631`）存在 1 项失败，需合入后排查修复。 |
-| 9 | `sol/w2-parity-audit` | `5a99695` | `tools/parity/*`, `crates/tank_parity/*`, `crates/tank_debug_app/examples/visual_parity.rs` | `e8de11a` 已过 `wall_matching.test.mjs` **3/3** 与 22 场景 **8 PASS / 14 DIFF**；`5a99695` 新增 `death_ray`/`rc_missile`/`mine_field`/`gatling_homing` 抓帧，待跑一次验证生成无头图无报错。 |
+## 3. Cloud Task 接手后的待完成收尾清单
 
-## 3. Cloud Task 接手后的标准操作流
-
-1. **逐一合并与冲突处理**：从 `main` 拉新集成分支（如 `git checkout -b integrate/w2-all`），按上表 `1 -> 9` 顺序合并，解决 `main.rs`、`vfx.rs` 与 `tank_core` 新接口衔接（如让 `battle_settings` 把普通弹与箱子设置传给 `tank_core`，让 `main.rs` 接入 `audio` 与 `menus`）。
-2. **修复已知遗留单测与脚本小问题**：
-   - 修复 `tank_ai::tests::battle::seeded_laser_stops_steering_for_the_trigger_and_beam`；
-   - 如合入后 `tank_core` 对拍与 `tank_ai` 因物理更新产生微调，顺手更新并重跑 22 场景 `node tools/parity/run_parity.mjs` 及 30 局 `node tools/parity/duel_parity.mjs`；
-   - 修复 `tools/export_skin_pack.mjs` 中的 `Laika idle pixel difference: 246`（如果环境装有 Java + FFDec jar；无头环境下主要确保 `assets::tests` 全绿即可）。
-3. **全量无头验收命令（禁止弹出 GUI 窗口）**：
-   ```bash
-   cargo fmt --all -- --check
-   cargo clippy --workspace --all-targets -- -D warnings
-   cargo test --workspace
-   cargo test -p tank_debug_app --example menus_preview
-   cargo run -p tank_debug_app --example visual_parity -- --out target/visual_verify
-   cargo run -p tank_debug_app --example sound_pack_check
-   node --test crates/tank_parity/wall_matching.test.mjs
-   node tools/parity/run_parity.mjs
-   node tools/parity/duel_parity.mjs
-   ```
-4. **交付方式**：完成后请将最终修改导出为 `git diff` 补丁或 push 到集成新分支，不要改写 `core_4399/` 原版参考源码。
+1. **修复上述 4 项合并后跨模块适配测试**：
+   - 排查并修复 `tank_ai/tests/battle.rs` 的 3 个失败用例；
+   - 排查并适配 `tank_debug_app/tests/sound_pack_audio.rs::frag_fire_burst_and_wall_hits`。
+2. **完成桌面端主程序串联（`crates/tank_debug_app/src/main.rs` 及配套模块）**：
+   - 把已合入的 `audio.rs`（`SOUND_PACK.md` 有接线方法）、`menus.rs`（`MENUS_4399_COMPARISON.md` 有接线接口）、`assets.rs` 扩展帧查询（`ASSET_PACK.md`）与 `hud.rs`、`tank_core` 可配置普通弹上限/箱子参数全部真正串进 `main.rs` 与 `render.rs`。
+3. **继续推进对拍精修与验证（禁止启动 GUI 弹窗）**：
+   - 如需要重新导出扩展贴图，修复 `tools/export_skin_pack.mjs` 中的 `Laika idle pixel difference: 246`；
+   - 跑通以下无头全检并继续消减 `PARITY_DIFF_REPORT` 差异与视觉差距：
+     ```bash
+     cargo fmt --all -- --check
+     cargo clippy --workspace --all-targets -- -D warnings
+     cargo test --workspace
+     cargo test -p tank_debug_app --example menus_preview
+     cargo run -p tank_debug_app --example visual_parity -- --out target/visual_verify
+     cargo run -p tank_debug_app --example sound_pack_check
+     node --test crates/tank_parity/wall_matching.test.mjs
+     node tools/parity/run_parity.mjs
+     node tools/parity/duel_parity.mjs
+     ```
+4. **交付方式**：完成后在 `main`（或推送更新分支/导出 `git diff` 补丁）交付结果，不要修改 `core_4399/` 与 `gui_tank_original/` 原始参考文件。
