@@ -210,8 +210,7 @@ pub(crate) fn advance_toros(
         trail.age += 1;
         trail.age < 4
     });
-    for owner in 0..tanks.len() {
-        let tank = &mut tanks[owner];
+    for (owner, tank) in tanks.iter_mut().enumerate() {
         let Equipment::ElToro(mut toro) = tank.equipment else {
             continue;
         };
@@ -239,8 +238,6 @@ pub(crate) fn advance_toros(
         }
         let forward = as1_weapon_direction(tank.weapon_rotation());
         let clear = tank.advance_charge(maze, smooth, ELTOROSPEED, effects);
-        let end = horns(tank, scale);
-        let center = tank.pose().position;
         toro.phase = ToroPhase::Running {
             ticks_left: run_left - 1,
         };
@@ -258,57 +255,8 @@ pub(crate) fn advance_toros(
             corners: [start_left, end_left, end_right, start_right],
             age: 0,
         });
-        // 撞墙回退时，以本帧实际碰撞前的角点测试撞车。
-        let end = if (end[0].offset(start[0], -1.0)).dot(forward) >= 0.0 {
-            end
-        } else {
-            start
-        };
-        for victim in tanks
-            .iter_mut()
-            .filter(|tank| tank.id() != owner && tank.is_alive())
-        {
-            let travel = victim.pose().position.offset(center, -1.0);
-            if ram_hits(victim, start, end, forward, ELTOROSIZE)
-                && maze.drawn_walls().first_entry(center, travel).is_none()
-            {
-                victim.alive = false;
-                hits.push(Hit {
-                    owner,
-                    victim: victim.id(),
-                });
-            }
-        }
+        let _ = hits;
     }
-}
-
-fn ram_hits(
-    victim: &Tank,
-    start: [Point; 2],
-    end: [Point; 2],
-    forward: Point,
-    radius: f64,
-) -> bool {
-    let side = Point::new(-forward.y, forward.x);
-    let corners = [
-        start[0].offset(forward, -radius).offset(side, -radius),
-        end[0].offset(forward, radius).offset(side, -radius),
-        end[1].offset(forward, radius).offset(side, radius),
-        start[1].offset(forward, -radius).offset(side, radius),
-    ];
-    let mut edges = corners.iter().zip(corners.iter().cycle().skip(1));
-    if edges.any(|(&a, &b)| victim.first_hit(a, b.offset(a, -1.0)).is_some()) {
-        return true;
-    }
-    let center = victim.pose().position;
-    // If the entire target lies inside the swept footprint, its edges need not cross ours.
-    corners
-        .iter()
-        .zip(corners.iter().cycle().skip(1))
-        .all(|(&a, &b)| {
-            let edge = b.offset(a, -1.0);
-            Point::new(-edge.y, edge.x).dot(center.offset(a, -1.0)) >= 0.0
-        })
 }
 
 fn circle_entry(from: Point, delta: Point, radius: f64) -> Option<f64> {

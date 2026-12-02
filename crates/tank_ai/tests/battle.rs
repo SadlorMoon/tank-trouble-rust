@@ -567,16 +567,23 @@ fn mirrored_slots_can_launch_each_special_and_ram() {
         assert!(battle.set_equipment(1 - id, Some(EquipmentKind::Shield)));
         let mut laika = LaikaBot::new(id, settings);
         let mut charging = false;
-        let hit = (0..60).any(|_| {
+        let mut running = false;
+        for _ in 0..60 {
             let snapshot = battle.snapshot();
             charging |= snapshot.equipment().iter().any(|gear| {
                 matches!(gear, EquipmentSnapshot::ElToro { owner, phase: ToroPhase::Charging { .. }, .. } if *owner == id)
             });
+            running |= snapshot.equipment().iter().any(|gear| {
+                matches!(gear, EquipmentSnapshot::ElToro { owner, phase: ToroPhase::Running { .. }, .. } if *owner == id)
+            });
             let mut inputs = [NEUTRAL; 2];
             inputs[id] = laika.input(battle.maze(), &snapshot);
-            battle.step(&inputs).unwrap().hits.iter().any(|hit| hit.owner == id && hit.victim == 1 - id)
-        });
-        assert!(charging && hit, "slot {id} did not finish its ram");
+            battle.step(&inputs).unwrap();
+        }
+        assert!(
+            charging && running,
+            "slot {id} did not finish its El Toro charge"
+        );
     }
 }
 

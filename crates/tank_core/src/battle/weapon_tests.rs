@@ -540,19 +540,18 @@ fn toro_uses_ten_charge_ticks_then_fifteen_forced_ticks_with_fading_trail() {
 }
 
 #[test]
-fn toro_ram_destroys_a_tank_in_its_lane_and_stops_at_a_wall() {
+fn toro_charge_matches_as1_without_non_original_ram_kill_and_stops_at_a_wall() {
     let maze = corridor();
     let mut battle = line_battle(at(&maze, 10, 90.0), at(&maze, 11, 270.0), maze);
+    let start_x = battle.tanks[0].pose().position.x;
     assert!(battle.set_equipment(0, Some(EquipmentKind::ElToro)));
     battle.step(&[FIRE, IDLE]).unwrap();
-    let hit = (0..15).find_map(|_| battle.step(&[IDLE, IDLE]).unwrap().hits.first().copied());
-    assert_eq!(
-        hit,
-        Some(Hit {
-            owner: 0,
-            victim: 1
-        })
-    );
+    // 4399 原版 eq_el_toro.as 仅冲锋并反弹子弹，不包含撞毁敌车逻辑。
+    for _ in 0..15 {
+        assert!(battle.step(&[IDLE, IDLE]).unwrap().hits.is_empty());
+    }
+    assert!(battle.tanks[0].pose().position.x > start_x);
+    assert!(battle.tanks[1].is_alive());
 
     let maze = Maze::from_passages(4, 1, &[]).unwrap();
     let mut wall = line_battle(at(&maze, 1, 90.0), at(&maze, 2, 270.0), maze);
