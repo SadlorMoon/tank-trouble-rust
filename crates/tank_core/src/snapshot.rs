@@ -252,6 +252,16 @@ impl RenderSnapshot {
     pub fn aimers(&self) -> &[AimerSnapshot] {
         &self.aimers
     }
+
+    /// 返回按 4399 可见性规则裁剪后的视角快照，用于人类客户端与 AI 信息公平。
+    ///
+    /// 4399 原版地雷落地并进入潜伏后 `_alpha = 0`（对所有玩家不可见，直到有坦克进入触发圈显形），
+    /// 因此裁剪所有 `opacity <= 0.0` 的隐形地雷，避免客户端或 AI 读取潜伏雷坐标。
+    pub fn visible_for(&self, _viewer: Option<TankId>) -> Self {
+        let mut filtered = self.clone();
+        filtered.mines.retain(|mine| mine.opacity > 0.0);
+        filtered
+    }
 }
 
 #[cfg(test)]
@@ -276,5 +286,64 @@ mod tests {
         assert!(first.wall_segments().iter().any(|wall| {
             wall.start() == Point::new(0.0, 0.0) && wall.end() == Point::new(first.scale(), 0.0)
         }));
+    }
+
+    #[test]
+    fn visible_for_hides_settled_invisible_mines_and_keeps_revealed_ones() {
+        use crate::config::BattleSettings;
+        use crate::tank::{TankInput, TankPose};
+        use crate::Cell;
+        use crate::WeaponKind;
+
+        let maze = Maze::from_passages(
+            3,
+            1,
+            &[
+                (Cell::new(0, 0), Cell::new(1, 0)),
+                (Cell::new(1, 0), Cell::new(2, 0)),
+            ],
+        )
+        .unwrap();
+        let s = maze.scale();
+        let spawns = [
+            TankPose::new(Point::new(0.5 * s, 0.5 * s), 90.0),
+            TankPose::new(Point::new(2.5 * s, 0.5 * s), 270.0),
+        ];
+        let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+        assert!(battle.debug_set_weapon(0, WeaponKind::Mine));
+
+        // 埋雷首帧：地雷可见
+        let fire = TankInput {
+            fire: true,
+            ..TankInput::default()
+        };
+        let idle = TankInput::default();
+        battle.step(&[fire, idle]).unwrap();
+        let laid = battle.snapshot();
+        assert_eq!(laid.mines().len(), 1);
+        assert!(laid.mines()[0].opacity > 0.0);
+        assert_eq!(laid.visible_for(Some(1)).mines().len(), 1);
+
+        // 坦克 0 远离并等待地雷完成潜伏（opacity == 0.0）
+        let mut hidden_seen = false;
+        let drive = TankInput {
+            forward: true,
+            ..TankInput::default()
+        };
+        for tick in 0..80 {
+            let p0 = if tick < 18 { drive } else { idle };
+            battle.step(&[p0, idle]).unwrap();
+            let snap = battle.snapshot();
+            if snap.mines().len() == 1 && snap.mines()[0].opacity == 0.0 {
+                assert!(snap.visible_for(Some(0)).mines().is_empty());
+                assert!(snap.visible_for(Some(1)).mines().is_empty());
+                hidden_seen = true;
+                break;
+            }
+        }
+        assert!(
+            hidden_seen,
+            "mine should settle and become hidden from visible_for"
+        );
     }
 }
