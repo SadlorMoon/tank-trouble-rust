@@ -57,6 +57,7 @@ pub struct RenderSnapshot {
     tanks: Vec<TankSnapshot>,
     bullets: Vec<BulletSnapshot>,
     crates: Vec<CrateSnapshot>,
+    crate_weapons: Vec<WeaponKind>,
     projectiles: Vec<ProjectileSnapshot>,
     lasers: Vec<LaserSnapshot>,
     aimers: Vec<AimerSnapshot>,
@@ -81,6 +82,7 @@ impl RenderSnapshot {
             tanks: Vec::new(),
             bullets: Vec::new(),
             crates: Vec::new(),
+            crate_weapons: Vec::new(),
             projectiles: Vec::new(),
             lasers: Vec::new(),
             aimers: Vec::new(),
@@ -96,6 +98,9 @@ impl RenderSnapshot {
         let mut snapshot = Self::capture(battle.maze(), battle.tick());
         snapshot.round_number = battle.round_number();
         snapshot.phase = battle.phase();
+        if matches!(snapshot.phase, RoundPhase::Reset { .. }) {
+            return snapshot;
+        }
         snapshot.tanks = battle
             .tanks()
             .iter()
@@ -110,8 +115,8 @@ impl RenderSnapshot {
                     collision_points: tank.collision_points(),
                     weapon: tank.weapon(),
                     mines_left: tank.mines_left,
-                    control_locked: tank.is_alive()
-                        && (tank.equipment_locks_control() || battle.special.locks_control(tank)),
+                    control_locked: battle.special.locks_control(tank)
+                        || (tank.is_alive() && tank.equipment_locks_control()),
                     tank_scale: tank.tank_scale(),
                     hull,
                     turret,
@@ -131,7 +136,7 @@ impl RenderSnapshot {
         for bullet in &snapshot.bullets {
             snapshot.tanks[bullet.owner].live_bullets += 1;
         }
-        snapshot.crates = battle.crates.views().collect();
+        (snapshot.crates, snapshot.crate_weapons) = battle.crates.views().unzip();
         snapshot.projectiles = battle.special.projectiles().collect();
         snapshot.lasers = battle.special.lasers().collect();
         snapshot.remote_signals = battle
@@ -207,6 +212,16 @@ impl RenderSnapshot {
     }
     pub fn crates(&self) -> &[CrateSnapshot] {
         &self.crates
+    }
+
+    /// 返回与 `crates()[index]` 对应的武器，越界时返回 `None`。
+    pub fn crate_weapon(&self, index: usize) -> Option<WeaponKind> {
+        self.crate_weapons.get(index).copied()
+    }
+
+    /// 武器与 `crates()` 按同一顺序排列。
+    pub fn crate_weapons(&self) -> &[WeaponKind] {
+        &self.crate_weapons
     }
     pub fn projectiles(&self) -> &[ProjectileSnapshot] {
         &self.projectiles

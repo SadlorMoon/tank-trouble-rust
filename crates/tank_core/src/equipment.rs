@@ -1,8 +1,8 @@
 //! Optional equipment and the geometry shared by projectile contacts.
 
-use crate::math::Aabb;
+use crate::math::{as1_weapon_direction, Aabb};
 use crate::tank::SkidEffects;
-use crate::{Hit, Maze, Point, Tank, TankId, TankInput};
+use crate::{Hit, Maze, Point, Tank, TankId};
 
 pub const ELTOROCHARGETIME: u32 = 10;
 pub const ELTORORUNTIME: u32 = 15;
@@ -62,17 +62,24 @@ pub struct ToroTrail {
 pub(crate) struct ElToro {
     pub(crate) phase: ToroPhase,
     impacts: u32,
+    horns: Option<[Point; 2]>,
+    trail_edge: Option<[Point; 2]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Shield {
     size: f64,
+    drawn_size: f64,
     target_size: f64,
     phase: u32,
     impacts: [Option<ShieldImpact>; SHIELD_MAX_IMPACTS],
 }
 
 impl Shield {
+    fn world_radius(size: f64, scale: f64) -> f64 {
+        size * (scale / 100.0)
+    }
+
     fn impacts_left(self) -> usize {
         self.impacts
             .iter()
@@ -81,6 +88,7 @@ impl Shield {
     }
 
     fn advance(&mut self) -> bool {
+        self.drawn_size = self.size;
         self.phase = (self.phase + 1) % 42;
         for impact in self.impacts.iter_mut().flatten() {
             impact.age = impact.age.saturating_add(1);
@@ -88,15 +96,11 @@ impl Shield {
         if self.impacts_left() == 0 {
             self.target_size = 0.0;
         }
-        if self.target_size > self.size {
-            self.size += 2.0;
-        }
-        if self.target_size < self.size {
-            self.size -= 2.0;
-        }
-        if self.target_size == 0.0 {
-            self.size -= 2.0;
-        }
+        self.size = if self.target_size == 0.0 {
+            (self.size - 4.0).max(0.0)
+        } else {
+            self.size + (self.target_size - self.size).clamp(-2.0, 2.0)
+        };
         self.size > 0.0
     }
 }
@@ -115,9 +119,12 @@ impl Equipment {
             Some(EquipmentKind::ElToro) => Self::ElToro(ElToro {
                 phase: ToroPhase::Ready,
                 impacts: 0,
+                horns: None,
+                trail_edge: None,
             }),
             Some(EquipmentKind::Shield) => Self::Shield(Shield {
                 size: 0.0,
+                drawn_size: 0.0,
                 target_size: SHIELDSIZE,
                 phase: 0,
                 impacts: [None; SHIELD_MAX_IMPACTS],
@@ -147,36 +154,35 @@ impl Equipment {
         matches!(self, Self::ElToro(toro) if matches!(toro.phase, ToroPhase::Running { .. }))
     }
 
-    pub(crate) fn finish_tick(&mut self, alive: bool) {
-        let expired = match self {
-            Self::Shield(shield) if alive => !shield.advance(),
-            Self::ElToro(toro) => {
-                toro.impacts >= ELTORO_MAX_IMPACTS
-                    || toro.phase == (ToroPhase::Running { ticks_left: 0 })
+    pub(crate) fn advance_shield(&mut self, alive: bool) {
+        if let Self::Shield(shield) = self {
+            if !alive || !shield.advance() {
+                *self = Self::None;
             }
-            _ => false,
-        };
-        if expired || !alive {
+        }
+    }
+
+    pub(crate) fn finish_tick(&mut self, alive: bool) {
+        if !alive {
             *self = Self::None;
         }
     }
 
     pub(crate) fn view(self, tank: &Tank, scale: f64) -> Option<EquipmentSnapshot> {
-        let unit = scale / 50.0;
         let owner = tank.id();
         match self {
             Self::None => None,
             Self::ElToro(toro) => Some(EquipmentSnapshot::ElToro {
                 owner,
                 phase: toro.phase,
-                horns: horns(tank, scale),
-                radius: ELTOROSIZE * unit,
-                impacts_left: ELTORO_MAX_IMPACTS - toro.impacts,
+                horns: toro.horns.unwrap_or_else(|| horns(tank, scale)),
+                radius: ELTOROSIZE,
+                impacts_left: ELTORO_MAX_IMPACTS.saturating_sub(toro.impacts),
             }),
             Self::Shield(shield) => Some(EquipmentSnapshot::Shield {
                 owner,
                 center: tank.pose().position,
-                radius: shield.size.max(0.0) * unit / 2.0,
+                radius: Shield::world_radius(shield.size, scale),
                 impacts_left: shield.impacts_left(),
                 wave_phase: shield.phase,
                 impacts: shield.impacts,
@@ -186,7 +192,7 @@ impl Equipment {
 }
 
 fn horns(tank: &Tank, scale: f64) -> [Point; 2] {
-    let forward = tank.forward();
+    let forward = as1_weapon_direction(tank.weapon_rotation());
     let side = Point::new(-forward.y, forward.x);
     let front = tank.pose().position.offset(forward, scale * 4.5 / 16.0);
     [-1.0, 1.0].map(|sign| front.offset(side, sign * scale * 3.0 / 16.0))
@@ -210,47 +216,60 @@ pub(crate) fn advance_toros(
             continue;
         };
         if !tank.is_alive() || toro.impacts >= ELTORO_MAX_IMPACTS {
+            tank.equipment = Equipment::None;
             continue;
         }
+        let scale = maze.scale();
+        let start = horns(tank, scale);
+        toro.horns = Some(start);
         let run_left = match toro.phase {
             ToroPhase::Charging { ticks_left: 1 } => ELTORORUNTIME,
             ToroPhase::Charging { ticks_left } => {
                 toro.phase = ToroPhase::Charging {
                     ticks_left: ticks_left - 1,
                 };
-                tank.equipment = Equipment::ElToro(toro);
-                continue;
+                0
             }
             ToroPhase::Running { ticks_left } => ticks_left,
-            ToroPhase::Ready => continue,
+            ToroPhase::Ready => 0,
         };
-        let scale = maze.scale();
-        let start = horns(tank, scale);
-        let forward = tank.forward();
-        let input = TankInput {
-            forward: true,
-            ..TankInput::default()
-        };
-        let clear = tank.advance_at_speed(maze, input, smooth, ELTOROSPEED, effects);
+        if run_left == 0 {
+            tank.equipment = Equipment::ElToro(toro);
+            continue;
+        }
+        let forward = as1_weapon_direction(tank.weapon_rotation());
+        let clear = tank.advance_charge(maze, smooth, ELTOROSPEED, effects);
         let end = horns(tank, scale);
         let center = tank.pose().position;
         toro.phase = ToroPhase::Running {
-            ticks_left: if clear { run_left - 1 } else { 0 },
+            ticks_left: run_left - 1,
         };
-        tank.equipment = Equipment::ElToro(toro);
-        let [start_left, start_right] = start.map(|p| p.offset(forward, -scale * 5.5 / 16.0));
-        let [end_left, end_right] = end.map(|p| p.offset(forward, -scale * 5.5 / 16.0));
+        let trail_edge = start.map(|p| p.offset(forward, -scale * 5.5 / 16.0));
+        let [start_left, start_right] = toro.trail_edge.unwrap_or(trail_edge);
+        let [end_left, end_right] = trail_edge;
+        toro.trail_edge = Some(trail_edge);
+        tank.equipment = if clear && run_left > 1 {
+            Equipment::ElToro(toro)
+        } else {
+            Equipment::None
+        };
         trails.push(ToroTrail {
             owner,
             corners: [start_left, end_left, end_right, start_right],
             age: 0,
         });
+        // 撞墙回退时，以本帧实际碰撞前的角点测试撞车。
+        let end = if (end[0].offset(start[0], -1.0)).dot(forward) >= 0.0 {
+            end
+        } else {
+            start
+        };
         for victim in tanks
             .iter_mut()
             .filter(|tank| tank.id() != owner && tank.is_alive())
         {
             let travel = victim.pose().position.offset(center, -1.0);
-            if ram_hits(victim, start, end, forward, ELTOROSIZE * scale / 50.0)
+            if ram_hits(victim, start, end, forward, ELTOROSIZE)
                 && maze.drawn_walls().first_entry(center, travel).is_none()
             {
                 victim.alive = false;
@@ -332,24 +351,29 @@ pub(crate) fn repulsion(
     scale: f64,
 ) -> Option<(f64, Point)> {
     let center = tank.pose().position;
-    let unit = scale / 50.0;
     match tank.equipment {
-        Equipment::Shield(shield) if shield.size > 0.0 && shield.impacts_left() > 0 => {
+        Equipment::Shield(shield) if shield.drawn_size > 0.0 && shield.target_size > 0.0 => {
             let offset = from.offset(center, -1.0);
-            let time = circle_entry(offset, delta, shield.size * unit / 2.0)?;
+            let radius = Shield::world_radius(shield.drawn_size, scale);
+            let time = capsule_entry(Point::new(offset.x - 0.5, offset.y), delta, 0.5, radius)?;
             let normal = offset.offset(delta, time);
             (normal.dot(delta) < 0.0).then_some((time, normal))
         }
-        Equipment::ElToro(toro) if toro.impacts < ELTORO_MAX_IMPACTS => {
-            let forward = tank.forward();
-            let side = Point::new(-forward.y, forward.x);
-            let front = center.offset(forward, scale * 4.5 / 16.0);
+        Equipment::ElToro(toro) => {
+            let [a, b] = toro.horns.unwrap_or_else(|| horns(tank, scale));
+            let side = b.offset(a, -1.0);
+            let half_width = side.x.hypot(side.y) / 2.0;
+            let side = Point::new(side.x / (2.0 * half_width), side.y / (2.0 * half_width));
+            let forward = Point::new(side.y, -side.x);
+            let front = a.offset(b.offset(a, -1.0), 0.5);
             let offset = from.offset(front, -1.0);
             let local = Point::new(offset.dot(side), offset.dot(forward));
             let travel = Point::new(delta.dot(side), delta.dot(forward));
-            let time = capsule_entry(local, travel, scale * 3.0 / 16.0, ELTOROSIZE * unit)?;
+            let time = capsule_entry(local, travel, half_width, ELTOROSIZE)?;
             let point = from.offset(delta, time);
-            (front.offset(point, -1.0).dot(delta) > 0.0).then_some((time, forward))
+            let inside = crate::math::squared_distance_to_line(a, b, from) < ELTOROSIZE.powi(2);
+            (front.offset(point, -1.0).dot(delta) > 0.0 && (time > 0.0 || inside))
+                .then_some((time, forward))
         }
         _ => None,
     }
@@ -359,12 +383,13 @@ pub(crate) fn record_repulsion(tank: &mut Tank, point: Point) {
     let center = tank.pose().position;
     match &mut tank.equipment {
         Equipment::Shield(shield) => {
+            // 同帧的后续弹体仍按 targetSize 判定，下一次护盾更新才归零。
+            shield.target_size -= 10.0;
             if let Some(slot) = shield.impacts.iter_mut().find(|impact| impact.is_none()) {
                 *slot = Some(ShieldImpact {
                     offset: point.offset(center, -1.0),
                     age: 0,
                 });
-                shield.target_size -= 10.0;
             }
         }
         Equipment::ElToro(toro) => toro.impacts += 1,
@@ -375,11 +400,46 @@ pub(crate) fn record_repulsion(tank: &mut Tank, point: Point) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bullet::{first_contact, BulletStep, Shot, BULLET_MUZZLE_OFFSET};
+    use crate::bullet::{first_contact, Shot, BULLET_MUZZLE_OFFSET};
     use crate::{Bullet, Cell, TankPose};
 
     #[test]
-    fn shield_grows_holds_two_same_tick_reflections_then_fades() {
+    fn shield_samples_the_collision_radius_before_shrinking_after_one_impact() {
+        let scale = 80.0;
+        let center = Point::new(200.0, 200.0);
+        let mut tank = Tank::new(0, TankPose::new(center, 90.0), scale);
+        tank.equipment = Equipment::new(Some(EquipmentKind::Shield));
+        for _ in 0..36 {
+            tank.equipment.advance_shield(true);
+        }
+        let from = center.offset(Point::new(0.0, 1.0), 55.0);
+        let incoming = Point::new(0.0, -1.0);
+        assert_eq!(repulsion(&tank, from, incoming, scale).unwrap().0, 0.0);
+        record_repulsion(&mut tank, from);
+        tank.equipment.advance_shield(true);
+        let Some(EquipmentSnapshot::Shield {
+            radius,
+            impacts_left,
+            ..
+        }) = tank.equipment.view(&tank, scale)
+        else {
+            panic!("shield must remain after one impact");
+        };
+        assert_eq!(impacts_left, 1);
+        assert!((radius - 54.4).abs() < 1e-9);
+        assert_eq!(repulsion(&tank, from, incoming, scale).unwrap().0, 0.0);
+        tank.equipment.advance_shield(true);
+        let entry = repulsion(&tank, from, incoming, scale).unwrap().0;
+        assert!((entry - 0.6).abs() < 1e-9);
+        for _ in 0..10 {
+            tank.equipment.advance_shield(true);
+        }
+        assert!(matches!(tank.equipment.view(&tank, scale),
+            Some(EquipmentSnapshot::Shield { radius, .. }) if radius == 48.0));
+    }
+
+    #[test]
+    fn shield_finishes_same_tick_reflections_before_the_next_frame_shrinks_it() {
         let maze = Maze::from_passages(8, 8, &[(Cell::new(3, 3), Cell::new(4, 3))]).unwrap();
         let scale = maze.scale();
         let center = maze.cell_center(Cell::new(3, 3)).unwrap();
@@ -387,7 +447,7 @@ mod tests {
         let tank = &mut tanks[0];
         tank.equipment = Equipment::new(Some(EquipmentKind::Shield));
         for tick in 1..=300 {
-            tank.equipment.finish_tick(true);
+            tank.equipment.advance_shield(true);
             let Some(EquipmentSnapshot::Shield { radius, .. }) = tank.equipment.view(tank, scale)
             else {
                 panic!("shield must persist until struck");
@@ -399,18 +459,16 @@ mod tests {
             TankPose::new(
                 center.offset(
                     Point::new(1.0, 0.0),
-                    (0.7 + BULLET_MUZZLE_OFFSET + 0.03) * scale,
+                    (0.7 + BULLET_MUZZLE_OFFSET + 0.03) * scale + 1.0,
                 ),
                 270.0,
             ),
             scale,
         );
+        let mut hits = Vec::new();
         for left in [1, 0] {
             let mut shot = Bullet::fire(&shooter, &maze);
-            assert!(matches!(
-                shot.advance(&maze, &mut tanks),
-                BulletStep::Active
-            ));
+            assert!(shot.advance(&maze, &mut tanks, &mut hits));
             assert!(shot.velocity().x > 0.0);
             let shield = tanks[0].equipment.view(&tanks[0], scale).unwrap();
             assert!(
@@ -418,16 +476,38 @@ mod tests {
                 if impacts_left == left && impacts[0].unwrap().offset.x > 0.0)
             );
         }
+        let tank = &tanks[0];
+        let Equipment::Shield(shield) = tank.equipment else {
+            unreachable!();
+        };
+        assert_eq!(shield.size, 70.0);
+        assert_eq!(shield.target_size, 50.0);
         let mut third = Bullet::fire(&shooter, &maze);
-        assert!((0..10).any(|_| matches!(third.advance(&maze, &mut tanks), BulletStep::Hit(0))));
+        assert!(third.advance(&maze, &mut tanks, &mut hits));
+        assert!(hits.is_empty());
+        assert!(third.velocity().x > 0.0);
         for elapsed in 1..=17 {
             let tank = &mut tanks[0];
-            tank.equipment.finish_tick(true);
+            tank.equipment.advance_shield(true);
+            let Equipment::Shield(shield) = tank.equipment else {
+                unreachable!();
+            };
+            assert_eq!(shield.target_size, 0.0);
+            assert_eq!(shield.drawn_size, 70.0 - 4.0 * f64::from(elapsed - 1));
             assert!(matches!(tank.equipment.view(tank, scale),
                 Some(EquipmentSnapshot::Shield { radius, impacts_left: 0, .. })
                 if (radius - (70.0 - 4.0 * f64::from(elapsed)) * scale / 100.0).abs() < 1e-9));
         }
-        tanks[0].equipment.finish_tick(true);
+        let mut after_shrink = Bullet::fire(&shooter, &maze);
+        assert!((0..10).any(|_| !after_shrink.advance(&maze, &mut tanks, &mut hits)));
+        assert_eq!(
+            hits,
+            [Hit {
+                owner: 1,
+                victim: 0
+            }]
+        );
+        tanks[0].equipment.advance_shield(true);
         assert_eq!(tanks[0].equipment(), None);
     }
 
@@ -446,6 +526,8 @@ mod tests {
         tanks[0].equipment = Equipment::ElToro(ElToro {
             phase: ToroPhase::Running { ticks_left: 10 },
             impacts: 0,
+            horns: None,
+            trail_edge: None,
         });
         assert!(first_contact(&tanks, center, incoming, scale, self_shot).is_none());
 
@@ -463,7 +545,6 @@ mod tests {
             assert!(matches!(tanks[0].equipment.view(&tanks[0], scale),
                 Some(EquipmentSnapshot::ElToro { impacts_left, .. }) if impacts_left == left));
         }
-        tanks[0].equipment.finish_tick(true);
-        assert_eq!(tanks[0].equipment(), None);
+        assert_eq!(tanks[0].equipment(), Some(EquipmentKind::ElToro));
     }
 }

@@ -1,8 +1,8 @@
 use super::*;
 use crate::equipment::{ELTOROCHARGETIME, ELTORORUNTIME, ELTOROSPEED};
 use crate::special::{
-    DEATHRAYLIFETIME, DEATHRAYWARMUPTIME, MINEDEADLY, MINEDETONATETIME, MINENUMBER, MINESPEED,
-    REMOTEDEADLY, REMOTEHITCHECKINTERVALS, REMOTELIFETIME, REMOTESPEED, REMOTETURNSPEED,
+    DEATHRAYLIFETIME, DEATHRAYWARMUPTIME, LASERLIFETIME, MINEDEADLY, MINEDETONATETIME, MINENUMBER,
+    MINESPEED, REMOTEDEADLY, REMOTEHITCHECKINTERVALS, REMOTELIFETIME, REMOTESPEED, REMOTETURNSPEED,
 };
 use crate::{EquipmentSnapshot, ProjectileKind, ToroPhase};
 
@@ -40,6 +40,147 @@ fn close(a: f64, b: f64) {
 }
 
 #[test]
+fn frag_frame_seven_matches_the_seeded_as1_replay() {
+    let edges: Vec<_> = (1..16)
+        .map(|x| (Cell::new(x - 1, 0), Cell::new(x, 0)))
+        .collect();
+    let maze = Maze::from_passages(16, 1, &edges).unwrap();
+    let scale = maze.scale();
+    let mut battle = line_battle(
+        TankPose::new(Point::new(6.7 * scale, 0.5 * scale), 90.0),
+        TankPose::new(Point::new(15.0 * scale, 0.5 * scale), 270.0),
+        maze,
+    );
+    assert!(battle.debug_set_weapon(0, WeaponKind::Frag));
+    for tick in 1..=7 {
+        let input = if tick == 1 || tick == 5 { FIRE } else { IDLE };
+        let report = battle.step(&[input, IDLE]).unwrap();
+        let frame = battle.snapshot();
+        if tick == 5 {
+            let fragments = frame.projectiles();
+            assert_eq!(fragments.len(), 40);
+            assert!(fragments.iter().all(|p| {
+                p.kind == ProjectileKind::Fragment && p.position == fragments[0].position
+            }));
+            close(
+                fragments[0].position.x,
+                (6.7 + 4.5 / 16.0 + 3.0 * 4.5 / 50.0) * scale,
+            );
+        }
+        if tick < 7 {
+            assert!(report.hits.is_empty());
+        } else {
+            assert_eq!(
+                report.hits,
+                [Hit {
+                    owner: 0,
+                    victim: 0
+                }]
+            );
+            assert_eq!(frame.projectiles().len(), 39);
+            assert_eq!(frame.tanks()[0].live_bullets, 39);
+            let shard = frame.projectiles()[0];
+            close(shard.position.x, 322.289_043_932_305);
+            close(shard.position.y, 16.280_981_591_369_677);
+            close(shard.velocity.x, 5.551_808_787_858_121);
+            close(shard.velocity.y, -2.588_191_374_857_802_7);
+            assert_eq!(shard.angle_deg, 238.0);
+        }
+    }
+    for _ in 0..4 {
+        battle.step(&[IDLE, IDLE]).unwrap();
+    }
+    let frame = battle.snapshot();
+    assert!(frame.projectiles().iter().any(|shard| shard.opacity < 1.0));
+    assert_eq!(frame.tanks()[0].live_bullets, frame.projectiles().len());
+}
+
+#[test]
+fn laser_holds_the_chassis_until_it_switches_back_to_bullet() {
+    let mut battle = arena();
+    battle.tanks[0].set_weapon(WeaponKind::Laser);
+    let start = battle.tanks[0].pose();
+    assert!(!battle.snapshot().tanks()[0].control_locked);
+    battle.step(&[FIRE, IDLE]).unwrap();
+    let mut destroyed = battle.clone();
+    destroyed.tanks[0].alive = false;
+    assert!(destroyed.snapshot().tanks()[0].control_locked);
+    for _ in 0..LASERLIFETIME {
+        destroyed.step(&[IDLE, IDLE]).unwrap();
+    }
+    assert!(!destroyed.snapshot().tanks()[0].control_locked);
+
+    let steer = TankInput {
+        right: true,
+        forward: true,
+        ..IDLE
+    };
+    for _ in 0..LASERLIFETIME {
+        let frame = battle.snapshot();
+        assert!(frame.tanks()[0].control_locked);
+        assert_eq!(frame.tanks()[0].pose, start);
+        battle.step(&[steer, IDLE]).unwrap();
+    }
+    let released = battle.snapshot();
+    assert!(!released.tanks()[0].control_locked);
+    assert_eq!(released.tanks()[0].weapon, WeaponKind::Bullet);
+    assert_eq!(released.tanks()[0].pose, start);
+    assert!(!released.lasers()[0].points.is_empty());
+    assert_eq!(released.tanks()[0].live_bullets, 1);
+    battle.step(&[steer, IDLE]).unwrap();
+    assert_ne!(battle.tanks[0].pose(), start);
+}
+
+#[test]
+fn laser_locks_on_fire_even_when_the_muzzle_is_inside_a_wall() {
+    let maze = Maze::from_passages(1, 1, &[]).unwrap();
+    let center = maze.cell_center(Cell::new(0, 0)).unwrap();
+    let mut battle = line_battle(
+        TankPose::new(center, 0.0),
+        TankPose::new(center, 180.0),
+        maze,
+    );
+    let scale = battle.maze.scale();
+    let pose = TankPose::new(Point::new(center.x, scale * 0.30), 0.0);
+    battle.tanks[0] = Tank::new(0, pose, scale);
+    assert!(battle.debug_set_weapon(0, WeaponKind::Laser));
+    assert!(crate::bullet::clear_muzzle(&battle.tanks[0], &battle.maze).is_none());
+    battle.step(&[FIRE, IDLE]).unwrap();
+    let fired = battle.snapshot();
+    assert!(fired.tanks()[0].control_locked);
+    assert!(fired.lasers()[0].points.is_empty());
+    assert!(fired.aimers().is_empty());
+    battle.step(&[IDLE, IDLE]).unwrap();
+    assert!(!battle.snapshot().lasers()[0].points.is_empty());
+}
+
+#[test]
+fn crate_snapshot_keeps_the_weapon_drawn_at_spawn() {
+    let mut battle = arena();
+    battle.set_enabled_specials(&[WeaponKind::Mine]);
+    assert!(battle.debug_spawn_crate());
+    battle.set_enabled_specials(&[WeaponKind::Laser]);
+    assert!(battle.debug_spawn_crate());
+    let frame = battle.snapshot();
+    assert_eq!(frame.crates().len(), 2);
+    assert_eq!(
+        frame.crate_weapons(),
+        &[WeaponKind::Mine, WeaponKind::Laser]
+    );
+    assert_eq!(frame.crate_weapon(0), Some(WeaponKind::Mine));
+    assert_eq!(frame.crate_weapon(2), None);
+
+    battle.tanks[0] = Tank::new(
+        0,
+        TankPose::new(frame.crates()[0].position, 90.0),
+        battle.maze.scale(),
+    );
+    battle.step(&[IDLE, IDLE]).unwrap();
+    assert_eq!(battle.tanks[0].weapon(), WeaponKind::Mine);
+    assert_eq!(battle.snapshot().crate_weapons(), &[WeaponKind::Laser]);
+}
+
+#[test]
 fn remote_locks_the_chassis_steers_by_keys_or_logic_coordinates_and_releases_on_second_press() {
     assert_eq!(
         (
@@ -62,6 +203,7 @@ fn remote_locks_the_chassis_steers_by_keys_or_logic_coordinates_and_releases_on_
     close(missile.position.x - start.position.x, scale * 4.5 / 16.0);
     assert_eq!(launched.tanks()[0].collision_points.len(), 20);
     assert!(launched.tanks()[0].control_locked);
+    assert_eq!(launched.remote_signals()[0].source, start.position);
     assert_eq!(launched.remote_signals()[0].target, missile.position);
     assert_eq!(launched.tanks()[0].live_bullets, 1);
 
@@ -346,6 +488,11 @@ fn toro_uses_ten_charge_ticks_then_fifteen_forced_ticks_with_fading_trail() {
     let mut battle = arena();
     assert!(battle.set_equipment(0, Some(EquipmentKind::ElToro)));
     assert_eq!(battle.tanks[0].collision_points().len(), 22);
+    let tank = &battle.tanks[0];
+    let probes = tank.collision_points();
+    let probe_y = -74.45 * 11.0 / 16.0;
+    assert_eq!(probes[5], tank.local_to_global(Point::new(-35.8, probe_y)));
+    assert_eq!(probes[6], tank.local_to_global(Point::new(35.8, probe_y)));
     let start = battle.tanks[0].pose();
     let throttle = TankInput {
         backward: true,
@@ -368,6 +515,12 @@ fn toro_uses_ten_charge_ticks_then_fifteen_forced_ticks_with_fading_trail() {
         ELTOROSPEED * unit,
     );
     assert_eq!(battle.snapshot().toro_trails().len(), 1);
+    let frame = battle.snapshot();
+    let [a, b, c, d] = frame.toro_trails()[0].corners;
+    assert_eq!([a, d], [b, c]);
+    assert!(matches!(frame.equipment()[0], EquipmentSnapshot::ElToro {
+        horns, radius, ..
+    } if horns[0].x == start.position.x + battle.maze.scale() * 4.5 / 16.0 && radius == 5.0));
     for _ in 1..ELTORORUNTIME {
         battle.step(&[throttle, IDLE]).unwrap();
     }
