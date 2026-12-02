@@ -2,12 +2,15 @@ use std::{collections::HashMap, env, fs, io, path::PathBuf};
 
 use tank_ai::LaikaStatus;
 use tank_core::config::{HEIGHTTOBOTTOM, TICK_HZ};
-use tank_core::{EquipmentSnapshot, Point, RenderSnapshot, RoundPhase, TankPose, WeaponKind};
-use tiny_skia::{FillRule, Path, PathBuilder, Pixmap, Transform};
+use tank_core::{EquipmentSnapshot, Point, RenderSnapshot, RoundPhase, WeaponKind};
+use tiny_skia::{
+    FillRule, GradientStop, Paint, Path, PathBuilder, Pixmap, Point as SkPoint, RadialGradient,
+    SpreadMode, Transform,
+};
 use ttf_parser::{Face, OutlineBuilder};
 
 use super::{color, paint, pixmap, Canvas, TankColors, ARENA, MUTED, PAGE, TRACK, WIDTH};
-use crate::assets::{Skin, Team};
+use crate::assets::Skin;
 
 const PLAYER_NAMES: [&str; 3] = ["玩家 1", "玩家 2", "玩家 3"];
 const AI_NAME: &str = "Laika AI";
@@ -19,7 +22,10 @@ const AI_ACTIONS: [&str; 8] = [
 ];
 const P1_CONTROLS: &str = "WASD + 空格 / Q";
 const P2_CONTROLS: &str = "   方向键 + M";
-const OTHER_CONTROLS: &str = "   F2 模式   R 重开   F1 / Tab 探针";
+const PROBE_CONTROL: &str = "F1 / Tab 探针";
+const MODE_CONTROL: &str = "F2 模式";
+const OTHER_CONTROLS: &str = "   R 重开";
+const SCORE_SMOKE_TICKS: u64 = 12;
 const EXIT: &str = "   Esc 退出";
 const SPRITES: &str = "   F3 原版贴图";
 const VECTORS: &str = "   F3 矢量";
@@ -32,6 +38,8 @@ pub(super) struct HudCache {
     state: Option<HudState>,
     transform: Option<Transform>,
     glyphs: HashMap<char, Glyph>,
+    smoke_start: [Option<u64>; 3],
+    smoke_age: [Option<u64>; 3],
     #[cfg(test)]
     pub(super) redraws: usize,
 }
@@ -70,7 +78,7 @@ impl HudCache {
         scene: &mut Pixmap,
         stage: Transform,
         state: HudState,
-        skin: Option<&Skin>,
+        _skin: Option<&Skin>,
     ) -> io::Result<()> {
         let y = (stage.ty + ARENA * stage.sy).round() as u32;
         let bottom = ((stage.ty + (ARENA + HEIGHTTOBOTTOM as f32) * stage.sy).round() as u32)
@@ -81,8 +89,10 @@ impl HudCache {
         let width = scene.width();
         let height = bottom - y;
         let transform = Transform::from_row(stage.sx, 0.0, 0.0, stage.sy, stage.tx, 0.0);
+        let smoke_age = self.advance_score_smoke(&state);
         let needs_redraw = self.transform != Some(transform)
-            || self.state.as_ref() != Some(&state)
+            || self.state.as_ref().map(|previous| &previous.content) != Some(&state.content)
+            || self.smoke_age != smoke_age
             || self
                 .pixmap
                 .as_ref()
@@ -94,17 +104,49 @@ impl HudCache {
                 scene: hud,
                 transform,
             }
-            .draw_hud(&self.glyphs, &state, skin);
-            self.state = Some(state);
+            .draw_hud(&self.glyphs, &state.content, smoke_age);
+            self.smoke_age = smoke_age;
             self.transform = Some(transform);
             #[cfg(test)]
             {
                 self.redraws += 1;
             }
         }
+        self.state = Some(state);
         let offset = y as usize * width as usize * 4;
         scene.data_mut()[offset..offset + hud.data().len()].copy_from_slice(hud.data());
         Ok(())
+    }
+
+    fn advance_score_smoke(&mut self, state: &HudState) -> [Option<u64>; 3] {
+        let Some(previous) = &self.state else {
+            return [None; 3];
+        };
+        if state.tick < previous.tick
+            || state.content.laika.is_some() != previous.content.laika.is_some()
+        {
+            self.smoke_start = [None; 3];
+            return [None; 3];
+        }
+        std::array::from_fn(|id| {
+            let start = &mut self.smoke_start[id];
+            match (&previous.content.players[id], &state.content.players[id]) {
+                (Some(old), Some(new)) if new.score > old.score => *start = Some(state.tick),
+                (Some(old), Some(new)) if new.score == old.score => {
+                    if previous.content.round != state.content.round {
+                        *start = None;
+                    }
+                }
+                _ => *start = None,
+            }
+            let age = state.tick - (*start)?;
+            if age < SCORE_SMOKE_TICKS {
+                Some(age)
+            } else {
+                *start = None;
+                None
+            }
+        })
     }
 
     #[cfg(all(test, target_os = "windows"))]
@@ -113,8 +155,13 @@ impl HudCache {
     }
 }
 
-#[derive(PartialEq, Eq)]
 pub(super) struct HudState {
+    tick: u64,
+    content: HudContent,
+}
+
+#[derive(PartialEq, Eq)]
+struct HudContent {
     players: [Option<Player>; 3],
     laika: Option<LaikaStatus>,
     round: u64,
@@ -180,15 +227,20 @@ impl HudState {
             RoundPhase::Reset { .. } => Phase::Reset,
         };
         Self {
-            players,
-            laika,
-            round: snapshot.round_number(),
-            phase,
-            show_probes,
-            skin,
+            tick: snapshot.tick(),
+            content: HudContent {
+                players,
+                laika,
+                round: snapshot.round_number(),
+                phase,
+                show_probes,
+                skin,
+            },
         }
     }
+}
 
+impl HudContent {
     fn player_name(&self, id: usize) -> &'static str {
         if id == 1 && self.laika.is_some() {
             AI_NAME
@@ -199,44 +251,68 @@ impl HudState {
 }
 
 impl Canvas<'_> {
-    fn draw_hud(&mut self, glyphs: &HashMap<char, Glyph>, state: &HudState, skin: Option<&Skin>) {
+    fn draw_hud(
+        &mut self,
+        glyphs: &HashMap<char, Glyph>,
+        state: &HudContent,
+        smoke_age: [Option<u64>; 3],
+    ) {
         self.rectangle(0.0, 0.0, WIDTH as f32, 1.0, 0xC0C0C0);
         let three_players = state.players[2].is_some();
+        let card_width = 160.0;
         let player_x = if three_players {
             [15.0, 185.0, 355.0]
         } else {
-            [15.0, 480.0, 0.0]
+            [15.0, WIDTH as f32 - 15.0 - card_width, 0.0]
         };
         for (id, player) in state.players.iter().enumerate() {
             let Some(player) = player else { continue };
             let x = player_x[id];
-            let center = Point::new(f64::from(x + 14.0), 31.0);
-            let ai = state.laika.is_some();
-            if let Some(sprites) =
-                skin.and_then(|skin| skin.tank(WeaponKind::Bullet, false, Team::player(id, ai)))
-            {
-                for sprite in sprites {
-                    self.sprite(sprite, TankPose::new(center, 0.0), 0.42, 1.0);
-                }
+            let ai = id == 1 && state.laika.is_some();
+            let right = id == if three_players { 2 } else { 1 };
+            let facing = if right { -1.0 } else { 1.0 };
+            let portrait_x = if right {
+                x + card_width - 34.0
             } else {
-                self.tank(
-                    center,
-                    0.0,
-                    0.42,
-                    WeaponKind::Bullet,
-                    TankColors::player(id, ai),
-                );
-            }
+                x + 34.0
+            };
+            let score_x = portrait_x + 67.0 * facing;
+            let accent = if ai {
+                0x343B48
+            } else {
+                TankColors::player(id, false).turret
+            };
+            self.rectangle(x, 4.0, card_width, 51.0, 0xF3F4F6);
+            let outer_edge = if right { x + card_width - 3.0 } else { x };
+            self.rectangle(outer_edge, 4.0, 3.0, 51.0, accent);
+
             let name = state.player_name(id);
-            self.text(glyphs, (x + 36.0, 24.0), 16.0, name, TRACK);
-            let score = player.score.to_string();
-            let score_width: f32 = score
-                .chars()
-                .filter_map(|ch| glyphs.get(&ch))
-                .map(|g| g.advance)
-                .sum();
-            let score_size = (74.0 / score_width).min(31.0);
-            self.text(glyphs, (x + 94.0, 34.0), score_size, &score, TRACK);
+            self.draw_score_tank(portrait_x, if ai { 33.0 } else { 39.0 }, facing, accent);
+            if ai {
+                let name_x = portrait_x - text_width(glyphs, name) * 5.0;
+                self.text(glyphs, (name_x + 0.65, 53.5), 10.0, name, 0xC0C3CA);
+                self.text(glyphs, (name_x, 52.5), 10.0, name, TRACK);
+            } else {
+                let name_x = if right {
+                    portrait_x - text_width(glyphs, name) * 6.5
+                } else {
+                    x + 36.0
+                };
+                self.text(glyphs, (name_x, 18.0), 13.0, name, TRACK);
+            }
+
+            if let Some(age) = smoke_age[id] {
+                self.draw_score_smoke(score_x, age);
+            }
+            self.centered_text(
+                glyphs,
+                (score_x, 68.0),
+                40.0,
+                28.0,
+                &player.score.to_string(),
+                TRACK,
+            );
+
             let alive = if player.alive { "" } else { "  出局" };
             let details = format!(
                 "{}  活弹 {}{}{alive}",
@@ -244,10 +320,14 @@ impl Canvas<'_> {
                 player.live_bullets,
                 player.equipment,
             );
-            self.text(glyphs, (x + 36.0, 49.0), 12.0, &details, MUTED);
+            self.centered_text(glyphs, (score_x, 72.0), 51.0, 9.5, &details, MUTED);
         }
 
-        let mode_x = if three_players { 528.0 } else { 278.0 };
+        let status_slot = if three_players {
+            (602.5, 149.0)
+        } else {
+            (WIDTH as f32 / 2.0, 250.0)
+        };
         let mode = if let Some(status) = state.laika {
             let action = match status {
                 LaikaStatus::Idle => AI_ACTIONS[0],
@@ -265,7 +345,7 @@ impl Canvas<'_> {
         } else {
             LOCAL_MODE.to_owned()
         };
-        self.text(glyphs, (mode_x, 22.0), 14.0, &mode, TRACK);
+        self.centered_text(glyphs, status_slot, 22.0, 14.0, &mode, TRACK);
         let phase = match state.phase {
             Phase::Playing => "对战中".to_string(),
             Phase::Aftermath(tenths) => format!("余震 {}.{} 秒", tenths / 10, tenths % 10),
@@ -274,7 +354,7 @@ impl Canvas<'_> {
             Phase::Reset => "准备下一局".to_string(),
         };
         let round = format!("第 {} 局 · {phase}", state.round);
-        self.text(glyphs, (mode_x, 44.0), 12.0, &round, MUTED);
+        self.centered_text(glyphs, status_slot, 44.0, 12.0, &round, MUTED);
 
         self.rectangle(15.0, 56.0, (WIDTH - 30) as f32, 1.0, 0xE1E1E1);
         let p2 = if state.laika.is_none() {
@@ -292,9 +372,135 @@ impl Canvas<'_> {
             Some(false) => VECTORS,
             None => "",
         };
-        let controls = format!("{P1_CONTROLS}{p2}{OTHER_CONTROLS}{probes}{skin}{EXIT}");
-        self.text(glyphs, (15.0, 67.0), 10.0, &controls, MUTED);
-        self.text(glyphs, (15.0, 78.0), 10.0, SANDBOX, MUTED);
+        let controls = format!("{P1_CONTROLS}{p2}{OTHER_CONTROLS}{skin}{EXIT}");
+        let probe = format!("{PROBE_CONTROL}{probes}");
+        self.hud_key_hint(glyphs, 15.0, &probe);
+        let mode_width = text_width(glyphs, MODE_CONTROL) * 9.0 + 12.0;
+        self.hud_key_hint(glyphs, WIDTH as f32 - 15.0 - mode_width, MODE_CONTROL);
+        self.centered_text(
+            glyphs,
+            (WIDTH as f32 / 2.0, 440.0),
+            67.0,
+            10.0,
+            &controls,
+            MUTED,
+        );
+        self.centered_text(
+            glyphs,
+            (WIDTH as f32 / 2.0, 640.0),
+            78.0,
+            10.0,
+            SANDBOX,
+            MUTED,
+        );
+    }
+
+    fn hud_key_hint(&mut self, glyphs: &HashMap<char, Glyph>, x: f32, text: &str) {
+        let width = text_width(glyphs, text) * 9.0 + 12.0;
+        self.rectangle(x, 58.0, width, 13.0, 0xDBDFE5);
+        self.rectangle(x + 1.0, 59.0, width - 2.0, 11.0, 0xF7F8FA);
+        self.text(glyphs, (x + 6.0, 67.0), 9.0, text, MUTED);
+    }
+
+    fn draw_score_tank(&mut self, x: f32, y: f32, facing: f32, accent: u32) {
+        let mut icon = Canvas {
+            scene: self.scene,
+            transform: self.transform.pre_concat(Transform::from_row(
+                1.1 * facing,
+                0.0,
+                0.0,
+                1.0,
+                x,
+                y,
+            )),
+        };
+        let mut track = PathBuilder::new();
+        track.move_to(-25.0, -1.0);
+        track.line_to(23.0, -1.0);
+        track.line_to(27.0, 4.0);
+        track.line_to(21.0, 11.0);
+        track.line_to(-19.0, 11.0);
+        track.line_to(-26.0, 5.0);
+        track.close();
+        if let Some(path) = track.finish() {
+            icon.fill(&path, 0x222831, 255);
+        }
+        for wheel_x in [-17.0, -8.0, 1.0, 10.0, 19.0] {
+            icon.circle(Point::new(wheel_x, 5.0), 2.8, 0xA5ABB6, 255);
+        }
+
+        let mut hull = PathBuilder::new();
+        hull.move_to(-26.0, -3.0);
+        hull.line_to(-19.0, -9.0);
+        hull.line_to(-11.0, -9.0);
+        hull.line_to(-6.0, -15.0);
+        hull.line_to(9.0, -15.0);
+        hull.line_to(14.0, -9.0);
+        hull.line_to(23.0, -8.0);
+        hull.line_to(28.0, -3.0);
+        hull.line_to(23.0, 0.0);
+        hull.line_to(-23.0, 0.0);
+        hull.close();
+        if let Some(path) = hull.finish() {
+            icon.fill(&path, accent, 255);
+        }
+        icon.rectangle(10.0, -14.0, 18.0, 4.0, 0x303640);
+        icon.rectangle(-15.0, -6.0, 31.0, 1.0, 0xF0F1F3);
+    }
+
+    fn draw_score_smoke(&mut self, x: f32, age: u64) {
+        let age = age as f32 / SCORE_SMOKE_TICKS as f32;
+        let opacity = (1.0 - age).powi(2);
+        for (dx, dy, size, gray, alpha) in [
+            (-12.0, 4.0, 8.0, 0x777777, 158.0),
+            (-8.0, -4.0, 9.5, 0x686868, 168.0),
+            (2.0, 6.0, 9.0, 0x838383, 160.0),
+            (10.0, -6.0, 8.5, 0x737373, 160.0),
+            (14.0, 4.0, 7.0, 0x989898, 145.0),
+            (1.5, -11.0, 6.5, 0x888888, 143.0),
+        ] {
+            let center = SkPoint::from_xy(x + dx * (1.0 + 0.45 * age), 30.0 + dy - 7.0 * age);
+            let radius = size * (1.0 + 0.45 * age);
+            let alpha = (alpha * opacity) as u8;
+            let Some(shader) = RadialGradient::new(
+                center,
+                center,
+                radius,
+                vec![
+                    GradientStop::new(0.0, color(gray, alpha)),
+                    GradientStop::new(0.58, color(gray, alpha - alpha / 4)),
+                    GradientStop::new(1.0, color(gray, 0)),
+                ],
+                SpreadMode::Pad,
+                Transform::identity(),
+            ) else {
+                continue;
+            };
+            let Some(path) = PathBuilder::from_circle(center.x, center.y, radius) else {
+                continue;
+            };
+            let paint = Paint {
+                shader,
+                anti_alias: true,
+                ..Paint::default()
+            };
+            self.scene
+                .fill_path(&path, &paint, FillRule::Winding, self.transform, None);
+        }
+    }
+
+    fn centered_text(
+        &mut self,
+        glyphs: &HashMap<char, Glyph>,
+        (x, max_width): (f32, f32),
+        baseline: f32,
+        size: f32,
+        text: &str,
+        rgb: u32,
+    ) {
+        let width = text_width(glyphs, text);
+        let size = size.min(max_width / width);
+        self.text(glyphs, (x - width * size / 2.0, baseline), size, text, rgb);
     }
 
     fn text(
@@ -319,6 +525,13 @@ impl Canvas<'_> {
     }
 }
 
+fn text_width(glyphs: &HashMap<char, Glyph>, text: &str) -> f32 {
+    text.chars()
+        .filter_map(|ch| glyphs.get(&ch))
+        .map(|glyph| glyph.advance)
+        .sum()
+}
+
 struct Glyph {
     outline: Option<Path>,
     advance: f32,
@@ -335,6 +548,8 @@ fn load_glyphs(face: &Face<'_>) -> Option<HashMap<char, Glyph>> {
             AI_MODE,
             P1_CONTROLS,
             P2_CONTROLS,
+            PROBE_CONTROL,
+            MODE_CONTROL,
             OTHER_CONTROLS,
             SPRITES,
             VECTORS,
@@ -385,5 +600,96 @@ impl OutlineBuilder for GlyphOutline {
     }
     fn close(&mut self) {
         self.path.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tank_core::{Battle, BattleSettings};
+
+    #[test]
+    fn score_smoke_tracks_each_player_without_restarting_while_redrawing() {
+        let battle = Battle::new_random_round(2, BattleSettings::default(), None, 23).unwrap();
+        let snapshot = battle.snapshot();
+        let mut hud = HudCache::default();
+        let mut scene = Pixmap::new(WIDTH as u32, ARENA as u32 + HEIGHTTOBOTTOM).unwrap();
+        let mut draw = |hud: &mut HudCache, tick, scores: [u64; 2]| {
+            let mut state = HudState::new(&snapshot, false, None, None);
+            state.tick = tick;
+            for (player, score) in state.content.players.iter_mut().flatten().zip(scores) {
+                player.score = score;
+            }
+            hud.composite(&mut scene, Transform::identity(), state, None)
+                .unwrap();
+        };
+
+        draw(&mut hud, 0, [7, 0]);
+        draw(&mut hud, 1, [7, 0]);
+        assert_eq!(hud.smoke_age, [None; 3]);
+        assert_eq!(hud.redraws, 1);
+
+        draw(&mut hud, 3, [8, 0]);
+        draw(&mut hud, 3, [8, 0]);
+        assert_eq!(hud.smoke_age, [Some(0), None, None]);
+        assert_eq!(hud.redraws, 2);
+        draw(&mut hud, 5, [8, 1]);
+        assert_eq!(hud.smoke_age, [Some(2), Some(0), None]);
+
+        draw(&mut hud, 3 + SCORE_SMOKE_TICKS, [8, 1]);
+        assert_eq!(hud.smoke_age, [None, Some(10), None]);
+        draw(&mut hud, 5 + SCORE_SMOKE_TICKS, [9, 1]);
+        assert_eq!(hud.smoke_age, [Some(0), None, None]);
+        draw(&mut hud, 18, [0, 1]);
+        assert_eq!(hud.smoke_age, [None; 3]);
+        draw(&mut hud, 19, [0, 2]);
+        assert_eq!(hud.smoke_age, [None, Some(0), None]);
+        draw(&mut hud, 0, [0, 2]);
+        assert_eq!(hud.smoke_age, [None; 3]);
+    }
+
+    #[test]
+    fn score_smoke_fades_within_its_score_area_at_native_and_scaled_sizes() {
+        let battle = Battle::new_random_round(2, BattleSettings::default(), None, 23).unwrap();
+        let mut state = HudState::new(&battle.snapshot(), false, Some(LaikaStatus::Idle), None);
+        state.content.players[0].as_mut().unwrap().score = u64::MAX;
+        state.content.players[1].as_mut().unwrap().score = u64::MAX;
+        let hud = HudCache::new().unwrap();
+
+        for scale in [1, 2] {
+            let render = |smoke_age| {
+                let mut scene = Pixmap::new(WIDTH as u32 * scale, HEIGHTTOBOTTOM * scale).unwrap();
+                scene.fill(color(PAGE, 255));
+                Canvas {
+                    scene: &mut scene,
+                    transform: Transform::from_scale(scale as f32, scale as f32),
+                }
+                .draw_hud(&hud.glyphs, &state.content, smoke_age);
+                scene
+            };
+            let idle = render([None; 3]);
+            for (id, center_x) in [116, WIDTH as u32 - 116].into_iter().enumerate() {
+                let darkness = |age| {
+                    let mut smoke_age = [None; 3];
+                    smoke_age[id] = Some(age);
+                    let frame = render(smoke_age);
+                    let mut darkness = 0;
+                    for (i, (base, animated)) in
+                        idle.pixels().iter().zip(frame.pixels()).enumerate()
+                    {
+                        if base != animated {
+                            let x = i as u32 % frame.width() / scale;
+                            let y = i as u32 / frame.width() / scale;
+                            assert!((center_x - 30..center_x + 30).contains(&x));
+                            assert!((4..50).contains(&y));
+                            darkness += u32::from(base.red() - animated.red());
+                        }
+                    }
+                    darkness
+                };
+                let fading = darkness(5);
+                assert!(darkness(0) > fading && fading > darkness(SCORE_SMOKE_TICKS - 1));
+            }
+        }
     }
 }
