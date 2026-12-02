@@ -8,10 +8,22 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const source = resolve(process.argv[2] ?? 'C:/Users/Cue/Desktop/桂/tank');
-const library = resolve(process.argv[3] ?? join(source, 'ffdec/ffdec.jar'));
-const destination = fileURLToPath(new URL('../local_assets/skins/4399_original/', import.meta.url));
+const workspace = fileURLToPath(new URL('..', import.meta.url));
+const archive = 'C:/Users/Cue/Desktop/桂/tank';
+const destination = join(workspace, 'local_assets', 'skins', '4399_original');
+const source = resolve(process.argv[2] ?? process.env.TANK_SWF_DIR ?? findSource());
+const library = resolve(process.argv[3] ?? process.env.FFDEC_JAR ??
+  [join(source, 'ffdec/ffdec.jar'), join(archive, 'ffdec/ffdec.jar')].find(existsSync) ??
+  join(source, 'ffdec/ffdec.jar'));
 const pixelsPerUnit = 4;
+
+function findSource() {
+  for (let dir = resolve(workspace); ; dir = dirname(dir)) {
+    const local = join(dir, 'local_assets', 'flash_2laika');
+    if (existsSync(join(local, 'TankTroublev40.swf'))) return local;
+    if (dir === dirname(dir)) return archive;
+  }
+}
 
 const crates = {
   laser: 'laser', frag: 'frag', gatling: 'gatling', homing: 'homing',
@@ -60,6 +72,15 @@ add('main', 'mine', 2, 'mineOff', 'projectiles/mine_armed_off');
 add('main', 'scopeCircle', 1, 'plain', 'effects/scope_circle');
 add('main', 'scopeCircle', 2, 'plain', 'effects/scope_circle_active');
 add('main', 'scopeCross', 1, 'plain', 'effects/scope_cross');
+add('tank', 'gameTank/turret', 33, 'horns', 'effects/el_toro');
+for (const frame of [21, 26, 31]) {
+  const suffix = String(frame - 20).padStart(2, '0');
+  add('tank', 'gameTank/turret', frame, 'plain', `effects/death_ray_fire_${suffix}`);
+}
+add('main', '#403', 1, 'plain', 'ui/return_menu');
+add('main', '#361', 1, 'art', 'ui/sound_muted');
+add('main', '#361', 2, 'art', 'ui/sound_on');
+add('main', '#287', 1, 'art', 'ui/settings_gear');
 for (const [name, frame] of Object.entries({ idle: 1, scoff: 2, growl: 3, blink: 1 })) {
   add('laika', 'Laika', frame, name === 'blink' ? 'laikaBlink' : 'laika', `laika/${name}`);
 }
@@ -69,6 +90,7 @@ const javaSource = String.raw`
 import com.jpexs.decompiler.flash.SWF;
 import com.jpexs.decompiler.flash.exporters.commonshape.ExportRectangle;
 import com.jpexs.decompiler.flash.exporters.commonshape.Matrix;
+import com.jpexs.decompiler.flash.tags.DefineShape3Tag;
 import com.jpexs.decompiler.flash.timeline.*;
 import com.jpexs.decompiler.flash.types.*;
 import java.awt.AlphaComposite;
@@ -82,6 +104,7 @@ class ExportSkinPack {
     static Path output;
     static int step;
     static java.io.PrintWriter metadata;
+    static java.io.PrintWriter placements;
 
     record Symbol(Timeline timeline, Matrix toRoot) {}
 
@@ -92,7 +115,10 @@ class ExportSkinPack {
 
     static Symbol symbol(SWF swf, String path) {
         var names = path.split("/");
-        var timeline = ((Timelined) swf.getCharacterByExportName(names[0])).getTimeline();
+        var character = names[0].startsWith("#")
+            ? swf.getCharacter(Integer.parseInt(names[0].substring(1)))
+            : swf.getCharacterByExportName(names[0]);
+        var timeline = ((Timelined) character).getTimeline();
         var matrix = new Matrix();
         for (int i = 1; i < names.length; i++) {
             var instance = named(timeline.getFrame(0), names[i]);
@@ -140,6 +166,11 @@ class ExportSkinPack {
 
     static void write(BufferedImage image, RECT canvas, String name, String file,
                       Symbol symbol, int frame, DepthState background) throws Exception {
+        write(image, canvas, name, file, symbol, frame, background, 0, 0);
+    }
+
+    static void write(BufferedImage image, RECT canvas, String name, String file,
+                      Symbol symbol, int frame, DepthState background, double anchorX, double anchorY) throws Exception {
         int left = image.getWidth(), right = 0, top = image.getHeight(), bottom = 0;
         for (int y = 0; y < image.getHeight(); y++) {
             for (int x = 0; x < image.getWidth(); x++) {
@@ -163,14 +194,14 @@ class ExportSkinPack {
             throw new java.io.IOException("No PNG writer for " + name);
         }
         var matrix = background == null ? new Matrix() : new Matrix(background.getDrawingMatrix());
-        metadata.printf(Locale.ROOT, "%s\t%d\t%d\t%d\t%d\t%s\t%d\t%d\t%d\t%.12f\t%.12f\t%.12f\t%.12f%n",
-            name + ".png", -canvas.Xmin / step - left, -canvas.Ymin / step - top,
+        metadata.printf(Locale.ROOT, "%s\t%.12f\t%.12f\t%d\t%d\t%s\t%d\t%d\t%d\t%.12f\t%.12f\t%.12f\t%.12f%n",
+            name + ".png", anchorX - canvas.Xmin / step - left, anchorY - canvas.Ymin / step - top,
             right - left, bottom - top, file, symbol.timeline.id, frame + 1,
             background == null ? 0 : background.characterId,
             matrix.scaleX, matrix.scaleY, matrix.translateX, matrix.translateY);
     }
 
-    static BufferedImage laika(Symbol symbol, RECT canvas, int pose, boolean blink) {
+    static BufferedImage laika(Symbol symbol, RECT canvas, int pose, boolean blink, Predicate<DepthState> keep) {
         var root = symbol.timeline.getFrame(0);
         var head = named(root, "head");
         var outline = named(root, "headOutline");
@@ -182,10 +213,122 @@ class ExportSkinPack {
             headFrame.layers = new TreeMap<>(((Timelined) head.getCharacter()).getTimeline().getFrame(pose).layers);
             outlineFrame.layers = ((Timelined) outline.getCharacter()).getTimeline().getFrame(pose).layers;
             if (blink) headFrame.layers.remove(named(headFrame, "eye").depth);
-            return raster(symbol, root, canvas, d -> true);
+            return raster(symbol, root, canvas, keep);
         } finally {
             headFrame.layers = previousHead;
             outlineFrame.layers = previousOutline;
+        }
+    }
+
+    static void placement(String name, Matrix matrix) {
+        placements.printf(Locale.ROOT, "%s\t%.16f\t%.16f\t%.16f\t%.16f\t%.16f\t%.16f%n",
+            name, matrix.scaleX, matrix.rotateSkew0, matrix.rotateSkew1, matrix.scaleY,
+            matrix.translateX, matrix.translateY);
+    }
+
+    static BufferedImage over(BufferedImage first, BufferedImage... layers) {
+        var result = new BufferedImage(first.getWidth(), first.getHeight(), BufferedImage.TYPE_INT_ARGB_PRE);
+        var graphics = result.createGraphics();
+        graphics.drawImage(first, 0, 0, null);
+        for (var layer : layers) graphics.drawImage(layer, 0, 0, null);
+        graphics.dispose();
+        return result;
+    }
+
+    static int pixelDifference(BufferedImage expected, BufferedImage actual) {
+        var a = (int[]) expected.getRaster().getDataElements(0, 0, expected.getWidth(), expected.getHeight(), null);
+        var b = (int[]) actual.getRaster().getDataElements(0, 0, actual.getWidth(), actual.getHeight(), null);
+        int maxDifference = 0;
+        for (int i = 0; i < a.length; i++) {
+            for (int shift = 0; shift <= 24; shift += 8) {
+                maxDifference = Math.max(maxDifference, Math.abs((a[i] >>> shift & 255) - (b[i] >>> shift & 255)));
+            }
+        }
+        return maxDifference;
+    }
+
+    static void assertSamePixels(String name, BufferedImage expected, BufferedImage actual) {
+        int difference = pixelDifference(expected, actual);
+        if (difference > 2) throw new IllegalStateException(name + " pixel difference: " + difference);
+    }
+
+    static void laikaExports(SWF swf) throws Exception {
+        var laika = symbol(swf, "Laika");
+        var root = laika.timeline.getFrame(0);
+        var head = named(root, "head");
+        var outline = named(root, "headOutline");
+        for (String name : new String[]{"head", "headOutline", "neckA", "neckB", "cylinder"}) {
+            placement(name, new Matrix(named(root, name).getDrawingMatrix()));
+        }
+        var canvas = canvas(laika);
+        Predicate<DepthState> isHead = d -> d == head || d == outline;
+        var body = raster(laika, root, canvas, isHead.negate());
+        write(body, canvas, "laika/body", "laika", laika, 0, null);
+
+        // Use the body pixel grid to preserve antialiasing when the portrait is
+        // placed back at the joint. The PNG anchor stores the subpixel translation.
+        var joint = new Matrix(head.getDrawingMatrix());
+        if (!joint.toTransform().equals(new Matrix(outline.getDrawingMatrix()).toTransform())
+            || !joint.toTransform().equals(java.awt.geom.AffineTransform.getTranslateInstance(
+                joint.translateX, joint.translateY))) {
+            throw new IllegalStateException("Expected Laika head and outline to share a translation");
+        }
+        String[] poses = {"idle", "scoff", "growl", "blink"};
+        for (int i = 0; i < poses.length; i++) {
+            boolean blink = i == 3;
+            int pose = blink ? 0 : i;
+            var portrait = laika(laika, canvas, pose, blink, isHead);
+            var complete = laika(laika, canvas, pose, blink, d -> true);
+            assertSamePixels("Laika " + poses[i], complete, over(body, portrait));
+            write(portrait, canvas, "laika/head_" + poses[i], "laika", laika, 0, null,
+                joint.translateX / step, joint.translateY / step);
+        }
+    }
+
+    static void horns(SWF swf, Symbol turret, Frame frame, RECT canvas, String name) throws Exception {
+        var state = frame.layers.get(4);
+        if (state == null || !(state.getCharacter() instanceof DefineShape3Tag shape) || state.characterId != 51) {
+            throw new IllegalStateException("Unexpected El Toro shape");
+        }
+        var styles = shape.getShapes();
+        var fills = styles.fillStyles.fillStyles;
+        var lines = styles.lineStyles.lineStyles;
+        if (fills.length != 2 || fills[0].fillStyleType != FILLSTYLE.RADIAL_GRADIENT
+            || fills[1].fillStyleType != FILLSTYLE.SOLID || lines.length != 1) {
+            throw new IllegalStateException("Unexpected El Toro fill and line styles");
+        }
+        Predicate<DepthState> keep = d -> d == state;
+        var complete = raster(turret, frame, canvas, keep);
+        write(complete, canvas, name, "tank", turret, frame.frame, null);
+        var invisible = new RGBA(0, 0, 0, 0);
+        var clearFill = new FILLSTYLE();
+        clearFill.inShape3 = true;
+        clearFill.color = invisible;
+        var gradient = fills[0];
+        var white = fills[1];
+        var black = lines[0].color;
+        try {
+            fills[0] = clearFill;
+            lines[0].color = invisible;
+            swf.clearShapeCache();
+            var fill = raster(turret, frame, canvas, keep);
+            fills[1] = clearFill;
+            lines[0].color = black;
+            swf.clearShapeCache();
+            var outline = raster(turret, frame, canvas, keep);
+            fills[0] = gradient;
+            lines[0].color = invisible;
+            swf.clearShapeCache();
+            var shading = raster(turret, frame, canvas, keep);
+            assertSamePixels("El Toro decoration", complete, over(shading, fill, outline));
+            write(fill, canvas, name + "_fill", "tank", turret, frame.frame, null);
+            write(outline, canvas, name + "_outline", "tank", turret, frame.frame, null);
+            write(shading, canvas, name + "_shading", "tank", turret, frame.frame, null);
+        } finally {
+            fills[0] = gradient;
+            fills[1] = white;
+            lines[0].color = black;
+            swf.clearShapeCache();
         }
     }
 
@@ -244,10 +387,14 @@ class ExportSkinPack {
     public static void main(String[] args) throws Exception {
         output = Path.of(args[0]);
         step = Integer.parseInt(args[1]);
-        try (var writer = new java.io.PrintWriter(Files.newBufferedWriter(output.resolve("sprites.tsv")))) {
+        try (var writer = new java.io.PrintWriter(Files.newBufferedWriter(output.resolve("sprites.tsv")));
+             var placementWriter = new java.io.PrintWriter(Files.newBufferedWriter(output.resolve("placements.tsv")))) {
             metadata = writer;
+            placements = placementWriter;
             export();
-            if (writer.checkError()) throw new java.io.IOException("Cannot write sprite metadata");
+            if (writer.checkError() || placementWriter.checkError()) {
+                throw new java.io.IOException("Cannot write sprite metadata");
+            }
         }
     }
 
@@ -266,15 +413,27 @@ class ExportSkinPack {
             var canvas = canvas(symbol);
             if (mode.startsWith("laika")) {
                 int pose = Integer.parseInt(cols[2]) - 1;
-                write(laika(symbol, canvas, pose, mode.equals("laikaBlink")),
+                write(laika(symbol, canvas, pose, mode.equals("laikaBlink"), d -> true),
                     canvas, name, file, symbol, 0, null);
                 continue;
             }
             var frame = frame(symbol.timeline, cols[2]);
-            if (mode.equals("plain") || mode.equals("crate")) {
-                write(raster(symbol, frame, canvas, d -> mode.equals("plain") || d.depth == 1),
+            if (mode.equals("horns")) {
+                horns(swfs.get(file), symbol, frame, canvas, name);
+                continue;
+            }
+            if (mode.equals("plain") || mode.equals("crate") || mode.equals("art")) {
+                Predicate<DepthState> keep = switch (mode) {
+                    case "crate" -> d -> d.depth == 1;
+                    case "art" -> d -> d.depth > 1;
+                    default -> d -> true;
+                };
+                write(raster(symbol, frame, canvas, keep),
                     canvas, name, file, symbol, frame.frame, null);
                 continue;
+            }
+            if (!mode.equals("layers") && !mode.equals("mineOff")) {
+                throw new IllegalArgumentException("Unexpected export mode " + mode);
             }
             var background = named(frame, "background");
             var base = raster(symbol, frame, canvas, d -> d.depth == background.depth);
@@ -303,15 +462,17 @@ class ExportSkinPack {
             write(base, canvas, name + "_base", file, symbol, frame.frame, background);
             write(overlay, canvas, name + "_overlay", file, symbol, frame.frame, null);
         }
+        laikaExports(swfs.get("laika"));
     }
 }
 `;
 
+const swfPrefix = existsSync(join(source, 'TankTroublev40.swf')) ? '' : 'swf/';
 const sources = {
-  tank: 'swf/Assets/GameTank.swf',
-  crate: 'swf/Assets/Crate.swf',
-  main: 'swf/TankTroublev40.swf',
-  laika: 'swf/Assets/Laika.swf',
+  tank: `${swfPrefix}Assets/GameTank.swf`,
+  crate: `${swfPrefix}Assets/Crate.swf`,
+  main: `${swfPrefix}TankTroublev40.swf`,
+  laika: `${swfPrefix}Assets/Laika.swf`,
 };
 
 function writeChanged(path, contents) {
@@ -337,6 +498,7 @@ function regularPath(path, directory) {
 const scratchParent = realpathSync(tmpdir());
 const scratch = mkdtempSync(join(scratchParent, 'tank-skin-export-'));
 try {
+  if (!existsSync(library)) throw new Error(`FFDec jar not found: ${library}. Set FFDEC_JAR or pass the jar path.`);
   const inputs = Object.fromEntries(Object.entries(sources).map(([key, path]) => {
     const swf = join(source, path);
     return [key, { path, swf, sha256: createHash('sha256').update(readFileSync(swf)).digest('hex') }];
@@ -372,6 +534,11 @@ try {
       sprites[path].source.blinker_frame = path.startsWith('projectiles/mine_armed_off') ? 11 : 1;
     }
   }
+  const laikaPlacements = Object.fromEntries(readFileSync(join(scratch, 'placements.tsv'), 'utf8')
+    .trim().split(/\r?\n/).map(line => {
+      const [name, ...values] = line.split('\t');
+      return [name, values.map(Number)];
+    }));
   const manifest = {
     version: 1, pixels_per_unit: pixelsPerUnit,
     sources: Object.fromEntries(Object.entries(inputs).map(([key, { path, sha256 }]) => [key, { path, sha256 }])),
@@ -383,6 +550,7 @@ try {
     },
     mine_blink: { symbol: 233, frames_per_phase: 10 },
     laika_head_frames: { idle: 1, scoff: 2, growl: 3, blink: 1 },
+    laika_placements: laikaPlacements,
     sprites,
   };
   for (const relative of [...Object.keys(sprites), 'manifest.json']) {
