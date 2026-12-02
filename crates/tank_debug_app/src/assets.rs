@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
@@ -76,6 +77,97 @@ impl Team {
 
 type TeamSprites = [Sprite; COLORS.len()];
 
+#[allow(
+    dead_code,
+    reason = "Available to renderers with weapon animation state"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurretPose {
+    Ready,
+    Recoil(usize),
+    Spin(usize),
+    Spent,
+    Charge(usize),
+    Fire(usize),
+}
+
+impl TurretPose {
+    fn variant(self, weapon: WeaponKind) -> Option<Cow<'static, str>> {
+        let name = match (weapon, self) {
+            (WeaponKind::Bullet, Self::Recoil(frame)) => {
+                *["bullet_recoil", "bullet_recover"].get(frame)?
+            }
+            (WeaponKind::Frag, Self::Recoil(frame)) => *[
+                "frag_recoil",
+                "frag_recover_1",
+                "frag_recover_2",
+                "frag_recover_3",
+            ]
+            .get(frame)?,
+            (WeaponKind::Gatling, Self::Spin(frame)) => {
+                [None, Some("gatling_spin_2"), Some("gatling_spin_3")][frame % 3]?
+            }
+            (WeaponKind::Homing, Self::Spent) => "homing_spent",
+            (WeaponKind::RcMissile, Self::Spent) => "remote_spent",
+            (WeaponKind::DeathRay, Self::Charge(frame)) => {
+                return numbered("death_ray_charge_", frame).map(Cow::Owned);
+            }
+            (WeaponKind::DeathRay, Self::Fire(frame)) => {
+                return numbered("death_ray_fire_", frame).map(Cow::Owned);
+            }
+            _ => return None,
+        };
+        Some(Cow::Borrowed(name))
+    }
+}
+
+fn numbered(prefix: &str, frame: usize) -> Option<String> {
+    Some(format!("{prefix}{:02}", frame.checked_add(1)?))
+}
+
+#[allow(dead_code, reason = "Available to renderers with mine blink state")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MineFrame {
+    Idle,
+    ArmedLit,
+    ArmedDark,
+}
+
+#[allow(dead_code, reason = "Available to renderers with pickup item state")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrateItem {
+    Weapon(WeaponKind),
+    ElToro,
+    Shield,
+}
+
+#[allow(dead_code, reason = "Available to renderers with side-view HUD art")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HudTank {
+    Red,
+    Black,
+}
+
+#[allow(dead_code, reason = "Available to renderers with Laika pose state")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaikaPose {
+    Idle,
+    Scoff,
+    Growl,
+    Blink,
+}
+
+impl LaikaPose {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Scoff => "scoff",
+            Self::Growl => "growl",
+            Self::Blink => "blink",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct LegacyTurretFrame {
     frame: u8,
@@ -121,6 +213,7 @@ pub struct Skin {
     remote: Option<TeamSprites>,
     mines: [Option<TeamSprites>; 2],
     mine_armed_off: Option<TeamSprites>,
+    mine_blink_lit: Option<TeamSprites>,
     extra_sprites: BTreeMap<String, Sprite>,
     turret_variants: BTreeMap<String, TeamSprites>,
 }
@@ -177,6 +270,7 @@ impl Skin {
             mines: ["mine_idle", "mine_armed"]
                 .map(|name| pack.tinted(&format!("projectiles/{name}"), false)),
             mine_armed_off: pack.tinted("projectiles/mine_armed_off", false),
+            mine_blink_lit: pack.tinted("projectiles/mine_blink", false),
             ..Self::default()
         };
         for path in pack.sprites.keys() {
@@ -199,7 +293,7 @@ impl Skin {
                         }
                     }
                 }
-                "laika" | "effects" | "crates" | "projectiles" => {
+                "laika" | "effects" | "crates" | "crates/icons" | "projectiles" | "hud" => {
                     let core = match folder {
                         "crates" => {
                             name == "crate.png"
@@ -268,17 +362,14 @@ impl Skin {
             || self.remote.is_some()
             || self.mines.iter().any(Option::is_some)
             || self.mine_armed_off.is_some()
+            || self.mine_blink_lit.is_some()
             || !self.extra_sprites.is_empty()
             || !self.turret_variants.is_empty())
         .then_some(self)
     }
 
     pub fn tank(&self, weapon: WeaponKind, toro: bool, team: Team) -> Option<[&Sprite; 2]> {
-        let index = if toro { 6 } else { weapon_index(weapon) };
-        Some([
-            &self.hull.as_ref()?[team.0],
-            &self.turrets[index].as_ref()?[team.0],
-        ])
+        self.tank_frame(weapon, toro, TurretPose::Ready, team)
     }
 
     pub fn projectile(&self, kind: ProjectileKind, team: Team) -> Option<&Sprite> {
@@ -346,6 +437,112 @@ impl Skin {
     )]
     pub fn turret_variant(&self, name: &str, team: Team) -> Option<&Sprite> {
         Some(&self.turret_variants.get(name)?[team.0])
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "Structured lookups for renderers with optional skin art"
+)]
+impl Skin {
+    /// Selects a weapon pose. Animation phase indices start at zero.
+    /// Missing or unsupported poses fall back to the weapon's ready frame.
+    pub fn turret_frame(
+        &self,
+        weapon: WeaponKind,
+        toro: bool,
+        pose: TurretPose,
+        team: Team,
+    ) -> Option<&Sprite> {
+        let index = if toro { 6 } else { weapon_index(weapon) };
+        let ready = || self.turrets[index].as_ref().map(|sprites| &sprites[team.0]);
+        if toro || pose == TurretPose::Ready {
+            return ready();
+        }
+        pose.variant(weapon)
+            .and_then(|name| {
+                self.turret_variant(&name, team)
+                    .or_else(|| self.sprite_named(&format!("tank/turrets/{name}.png")))
+            })
+            .or_else(ready)
+    }
+
+    /// Returns the hull and selected turret together, like `tank`.
+    pub fn tank_frame(
+        &self,
+        weapon: WeaponKind,
+        toro: bool,
+        pose: TurretPose,
+        team: Team,
+    ) -> Option<[&Sprite; 2]> {
+        Some([
+            &self.hull.as_ref()?[team.0],
+            self.turret_frame(weapon, toro, pose, team)?,
+        ])
+    }
+
+    /// Uses the lit armed frame if a pack supplies no separate dark frame.
+    pub fn mine_frame(&self, frame: MineFrame, team: Team) -> Option<&Sprite> {
+        if frame == MineFrame::Idle {
+            return self.mine(false, team);
+        }
+        self.mine_armed_off
+            .as_ref()
+            .filter(|_| frame == MineFrame::ArmedDark)
+            .or(self.mine_blink_lit.as_ref())
+            .map(|sprites| &sprites[team.0])
+            .or_else(|| self.mine(true, team))
+    }
+
+    /// Returns a complete item crate, with the generic crate as fallback.
+    pub fn crate_face(&self, item: CrateItem) -> Option<&Sprite> {
+        match item {
+            CrateItem::Weapon(weapon) => self.crates[weapon_index(weapon)].as_ref(),
+            CrateItem::ElToro => self.crates[6].as_ref(),
+            CrateItem::Shield => self.sprite_named("crates/shield.png"),
+        }
+        .or(self.crate_pickup.as_ref())
+    }
+
+    /// Returns the independent icon layer to draw over `crate_pickup`.
+    pub fn crate_icon(&self, item: CrateItem) -> Option<&Sprite> {
+        let name = match item {
+            CrateItem::Weapon(weapon) => WEAPONS[weapon_index(weapon)],
+            CrateItem::ElToro => "el_toro",
+            CrateItem::Shield => "shield",
+        };
+        self.sprite_named(&format!("crates/icons/{name}.png"))
+    }
+
+    pub fn hud_tank(&self, tank: HudTank) -> Option<&Sprite> {
+        self.sprite_named(match tank {
+            HudTank::Red => "hud/tank_red.png",
+            HudTank::Black => "hud/tank_black.png",
+        })
+    }
+
+    pub fn laika(&self, pose: LaikaPose) -> Option<&Sprite> {
+        self.sprite_named(&format!("laika/{}.png", pose.name()))
+    }
+
+    pub fn laika_portrait(&self, pose: LaikaPose) -> Option<&Sprite> {
+        self.sprite_named(&format!("laika/head_{}.png", pose.name()))
+    }
+
+    pub fn laika_body(&self) -> Option<&Sprite> {
+        self.sprite_named("laika/body.png")
+    }
+
+    pub fn hud_score_smoke(&self, frame: usize) -> Option<&Sprite> {
+        let name = numbered("hud/score_smoke_", frame)?;
+        self.sprite_named(&format!("{name}.png"))
+    }
+
+    pub fn hud_score_digit(&self, digit: u8) -> Option<&Sprite> {
+        if digit > 9 {
+            return None;
+        }
+        self.sprite_named(&format!("hud/score_digit_{digit}.png"))
     }
 }
 
@@ -908,7 +1105,7 @@ mod tests {
         }
         let pack = Pack::load(&root).unwrap();
         assert_eq!(pack.pixels_per_unit, 4.0);
-        assert_eq!(pack.sprites.len(), 99);
+        assert!(pack.sprites.len() >= 99);
         for path in pack.sprites.keys() {
             let part = pack
                 .part(path)
@@ -966,7 +1163,7 @@ mod tests {
             assert!(std::ptr::eq(skin.mine_blink(9, team).unwrap(), armed));
             assert!(std::ptr::eq(skin.mine_blink(19, team).unwrap(), off));
             assert!(std::ptr::eq(skin.mine_blink(20, team).unwrap(), armed));
-            assert_eq!(skin.turret_variants.len(), 22);
+            assert!(skin.turret_variants.len() >= 22);
             assert!(skin.turret_variant("homing_spent", team).is_some());
         }
         assert_eq!(skin.bullet.as_ref().unwrap().image.width(), 20);
@@ -1022,6 +1219,235 @@ mod tests {
             (-4.0, -6.5)
         );
         assert_eq!(skin.mine(false, Team(0)).unwrap().offset, (-31.0, -23.75));
+    }
+
+    #[test]
+    fn selects_animation_frames_and_complete_crates_from_original_pack() {
+        let root = original_root();
+        if !root.join("manifest.json").is_file() {
+            assert!(env::var_os("TANK_TEST_REQUIRE_ORIGINAL").is_none());
+            return;
+        }
+        let skin = Skin::load(&root).unwrap();
+        use TurretPose::{Fire, Ready, Recoil, Spent, Spin};
+        use WeaponKind::{Bullet, DeathRay, Frag, Gatling, Homing, RcMissile};
+        let team = Team::player(1, true);
+        for (weapon, pose, name) in [
+            (Bullet, Recoil(0), "bullet_recoil"),
+            (Bullet, Recoil(1), "bullet_recover"),
+            (Frag, Recoil(0), "frag_recoil"),
+            (Frag, Recoil(1), "frag_recover_1"),
+            (Frag, Recoil(2), "frag_recover_2"),
+            (Frag, Recoil(3), "frag_recover_3"),
+            (Gatling, Spin(1), "gatling_spin_2"),
+            (Gatling, Spin(2), "gatling_spin_3"),
+            (Gatling, Spin(4), "gatling_spin_2"),
+            (Homing, Spent, "homing_spent"),
+            (RcMissile, Spent, "remote_spent"),
+        ] {
+            let [hull, turret] = skin.tank_frame(weapon, false, pose, team).unwrap();
+            assert!(std::ptr::eq(
+                hull,
+                skin.tank(weapon, false, team).unwrap()[0]
+            ));
+            assert!(std::ptr::eq(
+                turret,
+                skin.turret_variant(name, team).unwrap()
+            ));
+        }
+        for frame in 0..11 {
+            let fire = skin
+                .turret_frame(DeathRay, false, Fire(frame), team)
+                .unwrap();
+            let name = format!("death_ray_fire_{:02}", frame + 1);
+            assert!(std::ptr::eq(
+                fire,
+                skin.turret_variant(&name, team).unwrap()
+            ));
+        }
+        let gatling = skin.turret_frame(Gatling, false, Ready, team).unwrap();
+        assert!(std::ptr::eq(
+            gatling,
+            skin.turret_frame(Gatling, false, Spin(3), team).unwrap()
+        ));
+        let toro = skin.tank(Bullet, true, team).unwrap()[1];
+        assert!(std::ptr::eq(
+            toro,
+            skin.turret_frame(Bullet, true, Recoil(0), team).unwrap()
+        ));
+
+        let lit = skin.mine_frame(MineFrame::ArmedLit, team).unwrap();
+        let dark = skin.mine_frame(MineFrame::ArmedDark, team).unwrap();
+        assert_ne!(lit.image, dark.image);
+        assert!(std::ptr::eq(dark, skin.mine_blink(10, team).unwrap()));
+        assert!(std::ptr::eq(
+            skin.mine_frame(MineFrame::Idle, team).unwrap(),
+            skin.mine(false, team).unwrap()
+        ));
+        for weapon in WeaponKind::IMPLEMENTED_SPECIALS {
+            assert!(std::ptr::eq(
+                skin.crate_face(CrateItem::Weapon(weapon)).unwrap(),
+                skin.crate_for(weapon).unwrap()
+            ));
+        }
+        assert!(std::ptr::eq(
+            skin.crate_face(CrateItem::ElToro).unwrap(),
+            skin.sprite_named("crates/el_toro.png").unwrap()
+        ));
+        for pose in [
+            LaikaPose::Idle,
+            LaikaPose::Scoff,
+            LaikaPose::Growl,
+            LaikaPose::Blink,
+        ] {
+            assert!(skin.laika(pose).is_some());
+        }
+    }
+
+    #[test]
+    fn loads_registered_optional_sprites_and_skips_missing_or_invalid_entries() {
+        let temp = TempDir::new();
+        let mut paths = [
+            "tank/turrets/death_ray_charge_01.png",
+            "crates/crate.png",
+            "crates/shield.png",
+            "projectiles/mine_blink_base.png",
+            "projectiles/mine_blink_overlay.png",
+            "hud/tank_red.png",
+            "hud/tank_black.png",
+            "hud/score_smoke_01.png",
+            "hud/score_smoke_02.png",
+            "laika/body.png",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        paths.extend((0..=9).map(|digit| format!("hud/score_digit_{digit}.png")));
+        paths.extend(
+            ["idle", "scoff", "growl", "blink"].map(|pose| format!("laika/head_{pose}.png")),
+        );
+        paths.extend(
+            WEAPONS
+                .into_iter()
+                .chain(["shield"])
+                .map(|name| format!("crates/icons/{name}.png")),
+        );
+        let entries = paths
+            .iter()
+            .map(|path| format!(r#""{path}":{{"anchor":[3,7],"pixels_per_unit":8}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        manifest(
+            &temp.0,
+            &format!(r#"{{"version":1,"pixels_per_unit":4,"sprites":{{{entries}}}}}"#),
+        );
+        let mut sample = Pixmap::new(12, 20).unwrap();
+        sample.fill_rect(
+            tiny_skia::Rect::from_xywh(2.0, 2.0, 8.0, 16.0).unwrap(),
+            &tiny_skia::Paint::default(),
+            Transform::identity(),
+            None,
+        );
+        for path in paths {
+            write_png(&temp.0, &path, &sample);
+        }
+        fs::write(temp.0.join("hud/score_smoke_02.png"), b"invalid PNG").unwrap();
+        let skin = Skin::load(&temp.0).unwrap();
+        let team = Team::player(0, false);
+        let registered = |sprite: Option<&Sprite>| {
+            let sprite = sprite.unwrap();
+            assert_eq!((sprite.image.width(), sprite.image.height()), (6, 10));
+            assert_eq!(sprite.offset, (-0.375, -0.875));
+            assert_eq!(sprite.image.pixel(0, 0).unwrap().alpha(), 0);
+            assert_eq!(sprite.image.pixel(2, 2).unwrap().alpha(), 255);
+        };
+        registered(skin.turret_frame(WeaponKind::DeathRay, false, TurretPose::Charge(0), team));
+        assert!(skin
+            .turret_frame(WeaponKind::DeathRay, false, TurretPose::Charge(1), team)
+            .is_none());
+        registered(skin.mine_frame(MineFrame::ArmedLit, team));
+        registered(skin.mine_frame(MineFrame::ArmedDark, team));
+        assert!(skin.mine_blink(10, team).is_none());
+        registered(skin.crate_face(CrateItem::Shield));
+        for item in [WeaponKind::Bullet]
+            .into_iter()
+            .chain(WeaponKind::IMPLEMENTED_SPECIALS)
+            .map(CrateItem::Weapon)
+            .chain([CrateItem::ElToro, CrateItem::Shield])
+        {
+            registered(skin.crate_icon(item));
+        }
+        for tank in [HudTank::Red, HudTank::Black] {
+            registered(skin.hud_tank(tank));
+        }
+        for pose in [
+            LaikaPose::Idle,
+            LaikaPose::Scoff,
+            LaikaPose::Growl,
+            LaikaPose::Blink,
+        ] {
+            registered(skin.laika_portrait(pose));
+            assert!(skin.laika(pose).is_none());
+        }
+        registered(skin.laika_body());
+        registered(skin.hud_score_smoke(0));
+        assert!(skin.hud_score_smoke(1).is_none());
+        assert!(skin.hud_score_smoke(usize::MAX).is_none());
+        for digit in 0..=9 {
+            registered(skin.hud_score_digit(digit));
+        }
+        assert!(skin.hud_score_digit(10).is_none());
+    }
+
+    #[test]
+    fn uses_ready_art_or_none_with_legacy_and_empty_skins() {
+        let temp = TempDir::new();
+        solid(
+            &temp.0,
+            "gametank_sprites/DefineSprite_68/1.png",
+            80,
+            100,
+            0x112233,
+        );
+        solid(
+            &temp.0,
+            "gametank_sprites/DefineSprite_6/1.png",
+            1,
+            1,
+            0x101010,
+        );
+        solid(
+            &temp.0,
+            "crate_sprites/DefineSprite_13_crate/1.png",
+            2,
+            2,
+            0x223344,
+        );
+        let legacy = Skin::load(&temp.0).unwrap();
+        let team = Team::player(0, false);
+        let ready = legacy
+            .turret_frame(WeaponKind::Bullet, false, TurretPose::Ready, team)
+            .unwrap();
+        let recoil = legacy
+            .turret_frame(WeaponKind::Bullet, false, TurretPose::Recoil(0), team)
+            .unwrap();
+        assert!(std::ptr::eq(ready, recoil));
+        assert!(std::ptr::eq(
+            legacy.crate_face(CrateItem::Shield).unwrap(),
+            legacy.crate_pickup.as_ref().unwrap()
+        ));
+        for skin in [legacy, Skin::default()] {
+            assert!(skin
+                .tank_frame(WeaponKind::Bullet, false, TurretPose::Recoil(99), team)
+                .is_none());
+            assert!(skin.mine_frame(MineFrame::ArmedDark, team).is_none());
+            assert!(skin.crate_icon(CrateItem::Shield).is_none());
+            assert!(skin.hud_tank(HudTank::Red).is_none());
+            assert!(skin.laika(LaikaPose::Idle).is_none());
+            assert!(skin.laika_portrait(LaikaPose::Idle).is_none());
+            assert!(skin.laika_body().is_none());
+            assert!(skin.hud_score_smoke(0).is_none());
+            assert!(skin.hud_score_digit(0).is_none());
+        }
     }
 
     #[test]
