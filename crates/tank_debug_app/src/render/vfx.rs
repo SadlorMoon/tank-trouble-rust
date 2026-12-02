@@ -859,7 +859,16 @@ impl Vfx {
                     ],
                 );
             } else {
-                canvas.circle(center, cloud.radius, cloud.rgb, alpha);
+                canvas.radial_disc(
+                    center,
+                    cloud.radius,
+                    &[
+                        (0.0, cloud.rgb, alpha),
+                        (0.55, cloud.rgb, (u16::from(alpha) * 4 / 5) as u8),
+                        (0.84, cloud.rgb, alpha / 3),
+                        (1.0, cloud.rgb, 0),
+                    ],
+                );
             }
         }
     }
@@ -1343,12 +1352,16 @@ impl Canvas<'_> {
                         (1.0, BLACK, 0),
                     ],
                 );
-                self.ring(
+                let halo_alpha = opacity(58.0 * (1.0 - pulse));
+                self.radial_disc(
                     center,
-                    ray.charge_radius * (1.0 + 0.45 * pulse),
-                    BLACK,
-                    opacity(70.0 * (1.0 - pulse)),
-                    unit,
+                    ray.charge_radius * (1.35 + 0.55 * pulse),
+                    &[
+                        (0.0, rgb, 0),
+                        (0.58, rgb, halo_alpha),
+                        (0.82, rgb, halo_alpha / 3),
+                        (1.0, rgb, 0),
+                    ],
                 );
             }
             if ray.thickness <= 0.0 {
@@ -1427,18 +1440,15 @@ impl Canvas<'_> {
             let rgb = TankColors::player_for(signal.owner, snapshot.tanks().len(), laika).energy;
             let heading = delta(to, from);
             let angle = heading.y.atan2(heading.x);
-            if let Some(path) = polyline(&[from, to], false) {
-                self.stroke(&path, rgb, 37, &beam_style(0.65 * unit));
-            }
             for offset in [0.0, 1.0 / 3.0, 2.0 / 3.0] {
                 let phase = (signal.phase + offset) % 1.0;
                 let center = between(from, to, phase);
-                let radius = signal.diameter * (0.07 + phase * 0.3);
-                if let Some(path) = arc_path(center, radius, angle, 0.85) {
-                    let alpha = (182.0 * (1.0 - phase)) as u8;
-                    self.stroke(&path, rgb, alpha / 3, &beam_style(2.3 * unit));
-                    self.stroke(&path, rgb, alpha, &beam_style(1.15 * unit));
-                    self.stroke(&path, WHITE, alpha / 2, &beam_style(0.46 * unit));
+                let radius = signal.diameter * (0.08 + phase * 0.32);
+                if let Some(path) = arc_path(center, radius, angle, 0.9) {
+                    let alpha = (210.0 * (1.0 - phase * 0.85)) as u8;
+                    self.stroke(&path, rgb, alpha / 3, &beam_style((2.6 * unit).max(2.2)));
+                    self.stroke(&path, rgb, alpha, &beam_style((1.35 * unit).max(1.2)));
+                    self.stroke(&path, WHITE, alpha / 2, &beam_style((0.55 * unit).max(0.5)));
                 }
             }
         }
