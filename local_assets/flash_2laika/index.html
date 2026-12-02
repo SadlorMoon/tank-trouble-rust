@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <title>TankTrouble 原版双 Laika 对战观战台 (4399 v4.0)</title>
+  <title>TankTrouble 原版 4-Laika 大地图对战观战台 (4399 v4.0)</title>
   <style>
     body { margin: 0; font-family: system-ui, -apple-system, "Microsoft YaHei", sans-serif; background: #1e2024; color: #f1f3f5; display: flex; flex-direction: column; align-items: center; padding: 16px; }
     .bar { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
@@ -16,17 +16,18 @@
 <body>
   <div class="bar">
     <span>切换版本：</span>
-    <button id="btnAll" class="active" onclick="loadSwf('TankTroublev40_2ai_allweapons.swf', this)">双 Laika 开局随机全道具乱斗</button>
-    <button id="btnNative" onclick="loadSwf('TankTroublev40_2ai.swf', this)">双 Laika 原版普通弹开局 (原生三武器)</button>
+    <button id="btn4All" class="active" onclick="loadSwf('TankTroublev40_4ai_allweapons.swf', this)">4 Laika 大地图 (100% 盾 + 随机道具)</button>
+    <button id="btnAll" onclick="loadSwf('TankTroublev40_2ai_allweapons.swf', this)">双 Laika 开局随机全道具乱斗</button>
+    <button id="btnNative" onclick="loadSwf('TankTroublev40_2ai.swf', this)">双 Laika 原版普通弹开局</button>
     <button id="btnOrig" onclick="loadSwf('TankTroublev40.swf', this)">原版 1P vs Laika</button>
   </div>
 
   <div class="stage" id="stage"></div>
 
   <div class="tips">
-    <strong>说明（所有武器判定、弹道与粒子特效均为 100% 原版 4399 SWF）：</strong><br/>
-    1. 默认版本已开启<b>打开即双 Laika 自动持续对战</b>，且每回合开局两辆车都会直接随机获得一种特殊道具（激光 / 破片 / 加特林 / 追踪 / 死光 / 地雷 / 遥控 / 蛮牛，并概率附带护盾），箱子也会高速刷新，方便直接观察所有原版道具与击毁特效。<br/>
-    2. 右上角齿轮图标仍可调原版设置；下方“原版普通弹开局”和“原版 1P vs Laika”可随时切换对比。
+    <strong>说明（基于 100% 原版 4399 SWF 逻辑与素材）：</strong><br/>
+    1. 默认模式为 <b>4 Laika 自动互相对战</b>（红 / 黑 / 绿 / 蓝 4 辆 Laika），每回合固定生成大地图（10~12 × 9~10），且 <b>4 辆车开局 100% 必带护盾 + 随机特殊武器</b>（破片 / 加特林 / 追踪 / 死光 / 地雷 / 遥控），地面箱子高速刷新（含激光 / 蛮牛在内全道具可捡）。<br/>
+    2. 顶部按钮可随时切回双 Laika 或原版 1P 对战，右上角齿轮图标可调原版设置。
   </div>
 
   <script>
@@ -44,7 +45,7 @@
                  type="application/x-shockwave-flash" allowScriptAccess="sameDomain" />
         </object>`;
     }
-    loadSwf('TankTroublev40_2ai_allweapons.swf', document.getElementById('btnAll'));
+    loadSwf('TankTroublev40_4ai_allweapons.swf', document.getElementById('btn4All'));
   </script>
 </body>
 </html>
