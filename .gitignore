@@ -3,11 +3,5 @@
 .codex_*.txt
 **/*.rs.bk
 
-/local_assets/flash_2laika/
-/local_assets/crate_sprites/
-/local_assets/gametank_sprites/
-/local_assets/main_sprites/
-PARITY_DIFF_REPORT.md
-
 /.worktrees/
 /crates/tank_debug_app/sounds/

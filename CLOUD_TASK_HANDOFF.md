@@ -13,10 +13,13 @@
 - `local_assets/skins/4399_original/`：已导出的 99 张原版 PNG 贴图与 `manifest.json`。
 - `local_assets/sounds/4399_original/`：已导出的 31 个原版 WAV 音效与 `manifest.json`。
 - `local_assets/visual_parity_archive/`：历史并排 Flash vs Rust 视觉对比 PNG（14 张）。
+- `local_assets/flash_2laika/` & `local_assets/{crate,gametank,main}_sprites/`：网页双 Laika SWF 测试包及拆解精灵贴图。
 - `tools/serve_flash_2laika.mjs`：本地双 Laika Flash 对战服务脚本。
 - `docs/CONVERSATION_MESSAGES.md`：本轮完整开发对话记录（175 条核心问答与里程碑汇报，约 244 KB）。
 - `docs/raw_transcript/transcript.jsonl`：原始全量交互事件日志（3.56 MB，便于追查工具命令与精确上下文）。
-- `docs/坦克动荡逆向与复刻讨论_对话记录.md`：项目立项前期逆向讨论完整记录。
+- `docs/坦克动荡逆向与复刻讨论_对话记录.md` & `docs/坦克动荡项目_文件位置与目标要点导出.md`：前期逆向分析与目标要点导出。
+- `docs/gui_tank_README.md`、`docs/gui_tank_dump.txt`、`docs/PARITY_DIFF_REPORT.md`、`docs/sol_reports/`：原版抓包清单说明与各路测试报告。
+- **全量原始备份分支 `origin/archive/gui-tank-full`**：完整存放原版只读备份目录 `C:\Users\Cue\Desktop\桂\tank` 的全部 7,531 个文件（约 94.33 MB，含 `classic/`、`export_game/`、`export_game_assets/`、`xml/`、`swf/`、`ffdec` 等）。因单分支超过 5,000 文件会影响部分平台 `Import code` 限制，故拆至独立归档分支存放，按需 `git fetch origin archive/gui-tank-full` 即可完整取用。
 
 ## 2. 待合入的 9 个远端分支清单（`origin/sol/w2-*`）
 

@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>TankTrouble 原版双 Laika 对战观战台 (4399 v4.0)</title>
+  <style>
+    body { margin: 0; font-family: system-ui, -apple-system, "Microsoft YaHei", sans-serif; background: #1e2024; color: #f1f3f5; display: flex; flex-direction: column; align-items: center; padding: 16px; }
+    .bar { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
+    button { background: #374151; color: #fff; border: 1px solid #4b5563; border-radius: 6px; padding: 8px 14px; cursor: pointer; font-size: 14px; }
+    button.active { background: #dc2626; border-color: #f87171; font-weight: 600; }
+    .stage { background: #ffffff; border-radius: 8px; overflow: hidden; box-shadow: 0 10px 30px rgba(0,0,0,0.45); }
+    .tips { max-width: 780px; margin-top: 12px; font-size: 13px; color: #cbd5e1; line-height: 1.7; background: #272b33; padding: 10px 14px; border-radius: 6px; }
+    code { background: #111318; padding: 2px 5px; border-radius: 4px; color: #fbbf24; }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <span>切换版本：</span>
+    <button id="btnAll" class="active" onclick="loadSwf('TankTroublev40_2ai_allweapons.swf', this)">双 Laika 开局随机全道具乱斗</button>
+    <button id="btnNative" onclick="loadSwf('TankTroublev40_2ai.swf', this)">双 Laika 原版普通弹开局 (原生三武器)</button>
+    <button id="btnOrig" onclick="loadSwf('TankTroublev40.swf', this)">原版 1P vs Laika</button>
+  </div>
+
+  <div class="stage" id="stage"></div>
+
+  <div class="tips">
+    <strong>说明（所有武器判定、弹道与粒子特效均为 100% 原版 4399 SWF）：</strong><br/>
+    1. 默认版本已开启<b>打开即双 Laika 自动持续对战</b>，且每回合开局两辆车都会直接随机获得一种特殊道具（激光 / 破片 / 加特林 / 追踪 / 死光 / 地雷 / 遥控 / 蛮牛，并概率附带护盾），箱子也会高速刷新，方便直接观察所有原版道具与击毁特效。<br/>
+    2. 右上角齿轮图标仍可调原版设置；下方“原版普通弹开局”和“原版 1P vs Laika”可随时切换对比。
+  </div>
+
+  <script>
+    function loadSwf(file, btn) {
+      document.querySelectorAll('.bar button').forEach(b => b.classList.remove('active'));
+      if (btn) btn.classList.add('active');
+      const stage = document.getElementById('stage');
+      stage.innerHTML = `
+        <object type="application/x-shockwave-flash" data="${file}" width="712" height="490" id="ttGame">
+          <param name="movie" value="${file}" />
+          <param name="quality" value="high" />
+          <param name="bgcolor" value="#ffffff" />
+          <param name="allowScriptAccess" value="sameDomain" />
+          <embed src="${file}" quality="high" bgcolor="#ffffff" width="712" height="490"
+                 type="application/x-shockwave-flash" allowScriptAccess="sameDomain" />
+        </object>`;
+    }
+    loadSwf('TankTroublev40_2ai_allweapons.swf', document.getElementById('btnAll'));
+  </script>
+</body>
+</html>
