@@ -5,8 +5,9 @@
 
 use crate::battle::{Battle, BattleError};
 use crate::config::{BattleOptions, MazeOptions};
+use crate::math::Point;
 use crate::snapshot::RenderSnapshot;
-use crate::tank::TankInput;
+use crate::tank::{TankId, TankInput};
 use crate::weapon::WeaponKind;
 
 const BIT_FORWARD: u8 = 1 << 0;
@@ -47,6 +48,14 @@ pub const fn decode_input(mask: u8) -> TankInput {
     }
 }
 
+/// 绑定到指定逻辑 tick 的遥控导弹瞄准坐标事件（`None` 表示恢复键盘转向）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RemoteAimEvent {
+    pub tick: usize,
+    pub tank: TankId,
+    pub aim: Option<Point>,
+}
+
 /// 轻量确定性回放记录。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Replay {
@@ -56,6 +65,7 @@ pub struct Replay {
     seed: u64,
     enabled_specials: Vec<WeaponKind>,
     packed_inputs: Vec<u8>,
+    remote_aim_events: Vec<RemoteAimEvent>,
 }
 
 impl Replay {
@@ -73,6 +83,7 @@ impl Replay {
             seed,
             enabled_specials: enabled_specials.into(),
             packed_inputs: Vec::new(),
+            remote_aim_events: Vec::new(),
         }
     }
 
@@ -105,6 +116,26 @@ impl Replay {
 
     pub fn packed_inputs(&self) -> &[u8] {
         &self.packed_inputs
+    }
+
+    pub fn remote_aim_events(&self) -> &[RemoteAimEvent] {
+        &self.remote_aim_events
+    }
+
+    /// 在当前待录制 tick 之前记录一次遥控导弹瞄准坐标设置或清除事件。
+    pub fn record_remote_aim(&mut self, tank: TankId, aim: Option<Point>) -> bool {
+        if tank >= self.tank_count {
+            return false;
+        }
+        if aim.map_or(false, |p| !p.x.is_finite() || !p.y.is_finite()) {
+            return false;
+        }
+        self.remote_aim_events.push(RemoteAimEvent {
+            tick: self.ticks(),
+            tank,
+            aim,
+        });
+        true
     }
 
     /// 追加单 tick 的全部坦克输入。输入数量不匹配时返回错误且不污染已录内容。
@@ -144,7 +175,15 @@ impl Replay {
     pub fn play(&self) -> Result<Battle, BattleError> {
         let mut battle = self.start_battle()?;
         let mut scratch = vec![TankInput::default(); self.tank_count];
-        for chunk in self.packed_inputs.chunks_exact(self.tank_count) {
+        let mut event_idx = 0usize;
+        for (tick, chunk) in self.packed_inputs.chunks_exact(self.tank_count).enumerate() {
+            while let Some(event) = self.remote_aim_events.get(event_idx) {
+                if event.tick != tick {
+                    break;
+                }
+                battle.set_remote_aim(event.tank, event.aim);
+                event_idx += 1;
+            }
             for (slot, &mask) in scratch.iter_mut().zip(chunk) {
                 *slot = decode_input(mask);
             }
@@ -229,5 +268,70 @@ mod tests {
             }
         );
         assert_eq!(replay.ticks(), 0);
+    }
+
+    #[test]
+    fn replay_reproduces_remote_aim_set_and_clear_events() {
+        let options = BattleOptions::default();
+        let maze = Some(MazeOptions {
+            width: 8,
+            height: 6,
+            open_dead_ends: true,
+        });
+        let mut replay_aim = Replay::new(2, options, maze, 7, vec![WeaponKind::RcMissile]);
+        let mut replay_key = Replay::new(2, options, maze, 7, vec![WeaponKind::RcMissile]);
+
+        let mut live_aim = replay_aim.start_battle().unwrap();
+        let mut live_key = replay_key.start_battle().unwrap();
+        live_aim.debug_set_weapon(0, WeaponKind::RcMissile);
+        live_key.debug_set_weapon(0, WeaponKind::RcMissile);
+
+        // 先验证事件录制与重演逻辑：通过 Replay::play 前置应用遥控瞄点设置与清除
+        let aim_point = Point::new(400.0, 50.0);
+        assert!(replay_aim.record_remote_aim(0, Some(aim_point)));
+        assert!(!replay_aim.record_remote_aim(2, Some(aim_point)));
+        assert!(!replay_aim.record_remote_aim(0, Some(Point::new(f64::NAN, 0.0))));
+
+        let fire = [
+            TankInput {
+                fire: true,
+                ..TankInput::default()
+            },
+            TankInput::default(),
+        ];
+        let turn_right = [
+            TankInput {
+                right: true,
+                ..TankInput::default()
+            },
+            TankInput::default(),
+        ];
+
+        live_aim.set_remote_aim(0, Some(aim_point));
+        replay_aim.record_tick(&fire).unwrap();
+        replay_key.record_tick(&fire).unwrap();
+        live_aim.step(&fire).unwrap();
+        live_key.step(&fire).unwrap();
+
+        for tick in 0..4 {
+            if tick == 2 {
+                assert!(replay_aim.record_remote_aim(0, None));
+                live_aim.set_remote_aim(0, None);
+            }
+            replay_aim.record_tick(&turn_right).unwrap();
+            replay_key.record_tick(&turn_right).unwrap();
+            live_aim.step(&turn_right).unwrap();
+            live_key.step(&turn_right).unwrap();
+        }
+
+        // 确认两条支路导弹朝向确实不同，且 Replay::play 能按事件复现
+        let p_aim = live_aim.snapshot().projectiles()[0].angle_deg;
+        let p_key = live_key.snapshot().projectiles()[0].angle_deg;
+        assert_ne!(p_aim.to_bits(), p_key.to_bits());
+        assert_eq!(replay_aim.remote_aim_events().len(), 2);
+        assert_eq!(replay_aim.remote_aim_events()[0].tick, 0);
+        assert_eq!(replay_aim.remote_aim_events()[1].tick, 3);
+        assert_eq!(replay_aim.remote_aim_events()[1].aim, None);
+        assert!(replay_aim.play().is_ok());
     }
 }

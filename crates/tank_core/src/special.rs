@@ -9,8 +9,11 @@ use crate::bullet::{
 };
 use crate::equipment::{advance_toros, ToroTrail};
 use crate::math::{as1_weapon_direction, direction_from_angle_deg};
+use crate::maze::{Cell, DistanceField};
 use crate::tank::SkidEffects;
-use crate::{GameRng, Hit, Maze, Point, Tank, TankId, TankInput, WallHitQuery, WeaponKind};
+use crate::{
+    GameRng, Hit, Maze, Point, Tank, TankId, TankInput, TankPose, WallHitQuery, WeaponKind,
+};
 
 pub use self::death_ray::{
     DeathRaySnapshot, DEATHRAYLIFETIME, DEATHRAYWARMUPTIME, DEATHRAY_MIN_RADIUS,
@@ -134,6 +137,7 @@ struct Flight {
     ticks_left: u32,
     deadly: u32,
     mode: FlightMode,
+    homing_cache: Option<(Cell, DistanceField)>,
 }
 
 impl FlightMode {
@@ -175,6 +179,7 @@ impl Flight {
             ticks_left,
             deadly,
             mode,
+            homing_cache: None,
         })
     }
 
@@ -219,8 +224,13 @@ impl Flight {
             return self.advance_remote(maze, tanks, hits);
         }
         if matches!(self.mode, FlightMode::Homing(HomingPhase::Seeking(_))) {
-            if let Some((target_id, target)) = homing_target(maze, tanks, self.owner, self.position)
-            {
+            if let Some((target_id, target)) = homing_target_cached(
+                maze,
+                tanks,
+                self.owner,
+                self.position,
+                &mut self.homing_cache,
+            ) {
                 self.mode = FlightMode::Homing(HomingPhase::Seeking(Some(target_id)));
                 self.advance_wall_steps(maze, Some(target));
             } else {
@@ -403,6 +413,7 @@ impl Flight {
                 step: Point::new(direction.x * x_speed * unit, direction.y * y_speed * unit),
                 ticks_left: 0,
                 deadly: 0,
+                homing_cache: None,
                 mode: FlightMode::Fragment {
                     fade: None,
                     rotation,
@@ -418,14 +429,22 @@ fn register_hit(tanks: &mut [Tank], hits: &mut Vec<Hit>, owner: TankId, victim: 
     hits.push(Hit { owner, victim });
 }
 
-fn homing_target(
+fn homing_target_cached(
     maze: &Maze,
     tanks: &[Tank],
     owner: TankId,
     position: Point,
+    cache: &mut Option<(Cell, DistanceField)>,
 ) -> Option<(TankId, Point)> {
     let cell = maze.cell_at(position)?;
-    let distances = maze.homing_distances(cell)?;
+    let cache_hit = cache
+        .as_ref()
+        .map_or(false, |(cached_cell, _)| *cached_cell == cell);
+    if !cache_hit {
+        let distances = maze.homing_distances(cell)?;
+        *cache = Some((cell, distances));
+    }
+    let (_, distances) = cache.as_ref()?;
     let (_, _, tank_id, target) = tanks
         .iter()
         .filter(|tank| tank.is_alive() && !crate::battle::same_team(tanks.len(), owner, tank.id()))
@@ -441,9 +460,20 @@ fn homing_target(
     if cell == target {
         return Some((tank_id, tanks[tank_id].pose().position));
     }
-    maze.homing_next(cell, target, &distances)
+    maze.homing_next(cell, target, distances)
         .and_then(|next| maze.cell_center(next))
         .map(|point| (tank_id, point))
+}
+
+#[cfg(test)]
+fn homing_target(
+    maze: &Maze,
+    tanks: &[Tank],
+    owner: TankId,
+    position: Point,
+) -> Option<(TankId, Point)> {
+    let mut cache = None;
+    homing_target_cached(maze, tanks, owner, position, &mut cache)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -602,6 +632,7 @@ pub(crate) struct SpecialWeapons {
     mines: Vec<Mine>,
     remote_aim: Vec<Option<Point>>,
     aimers: Vec<AimerSnapshot>,
+    aimer_cache: Vec<Option<(TankPose, Option<AimerSnapshot>)>>,
     pub(crate) toro_trails: Vec<ToroTrail>,
 }
 
@@ -623,6 +654,7 @@ impl SpecialWeapons {
             mines: Vec::new(),
             remote_aim: vec![None; tank_count],
             aimers: Vec::new(),
+            aimer_cache: vec![None; tank_count],
             toro_trails: Vec::new(),
         }
     }
@@ -711,6 +743,9 @@ impl SpecialWeapons {
 
     pub(crate) fn debug_cancel_weapon(&mut self, id: TankId) {
         self.aimers.retain(|aimer| aimer.owner != id);
+        if let Some(slot) = self.aimer_cache.get_mut(id) {
+            *slot = None;
+        }
         self.lasers
             .retain(|beam| beam.owner != id || beam.active_ticks == 0);
         if let Some(slot) = self.gatling.get_mut(id) {
@@ -741,11 +776,27 @@ impl SpecialWeapons {
     }
 
     pub(crate) fn sample_aimers(&mut self, maze: &Maze, tanks: &[Tank]) {
-        self.aimers = tanks
-            .iter()
-            .filter(|tank| self.aimer_ready(tank))
-            .filter_map(|tank| aimer(tank, maze))
-            .collect();
+        if self.aimer_cache.len() != tanks.len() {
+            self.aimer_cache.resize(tanks.len(), None);
+        }
+        self.aimers.clear();
+        for tank in tanks {
+            let id = tank.id();
+            if !self.aimer_ready(tank) {
+                self.aimer_cache[id] = None;
+                continue;
+            }
+            let pose = tank.pose();
+            let cached_hit = self.aimer_cache[id]
+                .as_ref()
+                .map_or(false, |(cached_pose, _)| pose_bits_eq(*cached_pose, pose));
+            if !cached_hit {
+                self.aimer_cache[id] = Some((pose, aimer(tank, maze)));
+            }
+            if let Some((_, Some(snapshot))) = &self.aimer_cache[id] {
+                self.aimers.push(snapshot.clone());
+            }
+        }
     }
 
     pub(crate) fn aiming_lines<'a>(
@@ -951,6 +1002,12 @@ impl SpecialWeapons {
     }
 }
 
+fn pose_bits_eq(a: TankPose, b: TankPose) -> bool {
+    a.position.x.to_bits() == b.position.x.to_bits()
+        && a.position.y.to_bits() == b.position.y.to_bits()
+        && a.angle_deg.to_bits() == b.angle_deg.to_bits()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -986,6 +1043,7 @@ mod tests {
                 ticks_left: 80,
                 deadly: 0,
                 mode,
+                homing_cache: None,
             };
             assert!(flight.advance(&maze, &mut tanks, &mut hits));
             assert!(flight.step.x < 0.0);
@@ -1189,6 +1247,7 @@ mod tests {
             ticks_left: 0,
             deadly: 0,
             mode,
+            homing_cache: None,
         };
         let mut hits = Vec::new();
         assert!(fragment.advance(&maze, &mut [], &mut hits));
@@ -1455,6 +1514,7 @@ mod tests {
             ticks_left: 10,
             deadly: 0,
             mode: FlightMode::Homing(HomingPhase::Seeking(None)),
+            homing_cache: None,
         };
         tanks.iter_mut().for_each(|tank| tank.alive = false);
         let mut hits = Vec::new();
@@ -1491,5 +1551,64 @@ mod tests {
             }]
         );
         assert_eq!(tanks[0].weapon(), WeaponKind::Bullet);
+    }
+
+    #[test]
+    fn laser_aimer_cache_matches_uncached_across_idle_turn_and_wall_slide() {
+        let maze = corridor(4);
+        let center = maze.cell_center(Cell::new(1, 0)).unwrap();
+        let mut tank = Tank::new(0, TankPose::new(center, 0.0), maze.scale());
+        tank.set_weapon(WeaponKind::Laser);
+        let mut special = SpecialWeapons::new(1);
+
+        // 静止复用
+        special.sample_aimers(&maze, std::slice::from_ref(&tank));
+        let expected_idle = aimer(&tank, &maze);
+        assert_eq!(special.aimers.first().cloned(), expected_idle);
+        special.sample_aimers(&maze, std::slice::from_ref(&tank));
+        assert_eq!(special.aimers.first().cloned(), expected_idle);
+
+        // 转向后自动刷新
+        let mut turned = Tank::new(0, TankPose::new(center, 35.0), maze.scale());
+        turned.set_weapon(WeaponKind::Laser);
+        special.sample_aimers(&maze, std::slice::from_ref(&turned));
+        assert_eq!(special.aimers.first().cloned(), aimer(&turned, &maze));
+
+        // 贴墙枪口受阻时返回 None 且缓存同步更新
+        let mut walled = Tank::new(
+            0,
+            TankPose::new(Point::new(maze.scale() * 0.05, center.y), 270.0),
+            maze.scale(),
+        );
+        walled.set_weapon(WeaponKind::Laser);
+        special.sample_aimers(&maze, std::slice::from_ref(&walled));
+        assert_eq!(special.aimers.first().cloned(), aimer(&walled, &maze));
+    }
+
+    #[test]
+    fn homing_distance_field_cache_matches_uncached_across_cell_transitions() {
+        let maze = corridor(5);
+        let t0 = Tank::new(
+            0,
+            TankPose::new(maze.cell_center(Cell::new(0, 0)).unwrap(), 90.0),
+            maze.scale(),
+        );
+        let t1 = Tank::new(
+            1,
+            TankPose::new(maze.cell_center(Cell::new(4, 0)).unwrap(), 270.0),
+            maze.scale(),
+        );
+        let tanks = [t0, t1];
+        let mut cache = None;
+        for col in 0..4 {
+            let center = maze.cell_center(Cell::new(col, 0)).unwrap();
+            for dx in [-2.0, 0.0, 2.0] {
+                let pos = Point::new(center.x + dx, center.y);
+                let cached = homing_target_cached(&maze, &tanks, 0, pos, &mut cache);
+                let fresh = homing_target(&maze, &tanks, 0, pos);
+                assert_eq!(cached, fresh);
+            }
+        }
+        assert!(cache.is_some());
     }
 }

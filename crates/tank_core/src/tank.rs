@@ -435,51 +435,18 @@ impl Tank {
                 && self.turret_contains(local))
     }
 
-    fn turret_edges(&self) -> impl Iterator<Item = (Point, Point)> {
-        let contour = self.turret_outline();
-        contour
-            .iter()
-            .zip(contour.iter().cycle().skip(1))
-            .map(|(&(ax, ay), &(bx, by))| (Point::new(ax, ay), Point::new(bx, by)))
-    }
-
     fn turret_contains(&self, p: Point) -> bool {
-        let mut inside = false;
-        for (a, b) in self.turret_edges() {
-            if crate::math::squared_distance_to_line(a, b, p) <= HIT_BOUNDARY_TOLERANCE.powi(2) {
-                return true;
-            }
-            if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y) {
-                inside = !inside;
-            }
-        }
-        inside
+        outline_contains(self.turret_outline(), p)
     }
 
     pub(crate) fn first_hit(&self, from: Point, delta: Point) -> Option<f64> {
-        let transform = TankTransform::new(self.pose, self.tank_scale());
-        let local = transform.to_local(from);
-        let delta = transform.local_vector(delta);
-        let hull_hit = HULL
-            .padded(HIT_BOUNDARY_TOLERANCE)
-            .segment_entry(local, delta)
-            .map(|entry| entry.time.max(0.0));
-        let turret_hit = self
-            .turret()
-            .padded(HIT_BOUNDARY_TOLERANCE)
-            .segment_entry(local, delta)
-            .and_then(|_| {
-                if self.turret_contains(local) {
-                    return Some(0.0);
-                }
-                self.turret_edges()
-                    .filter_map(|(a, b)| segment_crossing(local, delta, a, b))
-                    .min_by(f64::total_cmp)
-            });
-        hull_hit
-            .into_iter()
-            .chain(turret_hit)
-            .min_by(f64::total_cmp)
+        first_hit_with_outline(
+            self.pose,
+            self.tank_scale(),
+            self.turret_outline(),
+            from,
+            delta,
+        )
     }
 
     pub(crate) fn forward(&self) -> Point {
@@ -738,6 +705,70 @@ fn segment_crossing(from: Point, delta: Point, a: Point, b: Point) -> Option<f64
         .map(|p| (p.x * delta.x + p.y * delta.y) / length)
         .filter(|time| range.contains(time))
         .map(|time| time.clamp(0.0, 1.0))
+        .min_by(f64::total_cmp)
+}
+
+fn outline_edges(contour: &'static [(f64, f64)]) -> impl Iterator<Item = (Point, Point)> {
+    contour
+        .iter()
+        .zip(contour.iter().cycle().skip(1))
+        .map(|(&(ax, ay), &(bx, by))| (Point::new(ax, ay), Point::new(bx, by)))
+}
+
+fn outline_aabb(contour: &'static [(f64, f64)]) -> Aabb {
+    let (mut min_x, mut min_y) = contour[0];
+    let (mut max_x, mut max_y) = contour[0];
+    for &(x, y) in &contour[1..] {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    Aabb::new(Point::new(min_x, min_y), Point::new(max_x, max_y))
+}
+
+fn outline_contains(contour: &'static [(f64, f64)], p: Point) -> bool {
+    let mut inside = false;
+    for (a, b) in outline_edges(contour) {
+        if crate::math::squared_distance_to_line(a, b, p) <= HIT_BOUNDARY_TOLERANCE.powi(2) {
+            return true;
+        }
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// 实体与快照共用的按姿态命中查询：直接复用当前有效炮塔/装备轮廓（含已发射空弹架与蛮牛侧角）。
+pub(crate) fn first_hit_with_outline(
+    pose: TankPose,
+    tank_scale: f64,
+    turret_outline: &'static [(f64, f64)],
+    from: Point,
+    delta: Point,
+) -> Option<f64> {
+    let transform = TankTransform::new(pose, tank_scale);
+    let local = transform.to_local(from);
+    let delta = transform.local_vector(delta);
+    let hull_hit = HULL
+        .padded(HIT_BOUNDARY_TOLERANCE)
+        .segment_entry(local, delta)
+        .map(|entry| entry.time.max(0.0));
+    let turret_hit = outline_aabb(turret_outline)
+        .padded(HIT_BOUNDARY_TOLERANCE)
+        .segment_entry(local, delta)
+        .and_then(|_| {
+            if outline_contains(turret_outline, local) {
+                return Some(0.0);
+            }
+            outline_edges(turret_outline)
+                .filter_map(|(a, b)| segment_crossing(local, delta, a, b))
+                .min_by(f64::total_cmp)
+        });
+    hull_hit
+        .into_iter()
+        .chain(turret_hit)
         .min_by(f64::total_cmp)
 }
 

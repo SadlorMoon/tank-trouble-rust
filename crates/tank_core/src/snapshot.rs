@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::battle::{Battle, RoundPhase};
 use crate::math::Point;
 use crate::maze::{Maze, WallSegment};
-use crate::tank::{Tank, TankId, TankPose, TANK_SCALE_FACTOR};
+use crate::tank::{first_hit_with_outline, TankId, TankPose};
 use crate::{
     AimerSnapshot, CrateSnapshot, DeathRaySnapshot, EquipmentSnapshot, LaserSnapshot, MineSnapshot,
     ProjectileSnapshot, RemoteSignalSnapshot, ToroTrail, WeaponKind,
@@ -31,9 +31,13 @@ pub struct TankSnapshot {
 impl TankSnapshot {
     /// 用快照公开的武器轮廓查询指定姿态下的线段命中比例。
     pub fn hit_fraction_at(&self, pose: TankPose, from: Point, to: Point) -> Option<f64> {
-        let mut shape = Tank::new(self.id, pose, self.tank_scale * 100.0 / TANK_SCALE_FACTOR);
-        shape.set_weapon(self.weapon);
-        shape.first_hit(from, to.offset(from, -1.0))
+        first_hit_with_outline(
+            pose,
+            self.tank_scale,
+            self.turret_profile,
+            from,
+            to.offset(from, -1.0),
+        )
     }
 }
 
@@ -345,5 +349,87 @@ mod tests {
             hidden_seen,
             "mine should settle and become hidden from visible_for"
         );
+    }
+
+    #[test]
+    fn hit_fraction_at_matches_entity_after_remote_launch_and_with_el_toro() {
+        use crate::battle::Battle;
+        use crate::equipment::EquipmentKind;
+        use crate::maze::Maze;
+        use crate::tank::TankInput;
+
+        let mut edges = Vec::new();
+        for x in 0..4u32 {
+            for y in 0..3u32 {
+                if x + 1 < 4 {
+                    edges.push((
+                        crate::maze::Cell::new(x, y),
+                        crate::maze::Cell::new(x + 1, y),
+                    ));
+                }
+                if y + 1 < 3 {
+                    edges.push((
+                        crate::maze::Cell::new(x, y),
+                        crate::maze::Cell::new(x, y + 1),
+                    ));
+                }
+            }
+        }
+        let maze = Maze::from_passages(4, 3, &edges).unwrap();
+        let center = maze.cell_center(crate::maze::Cell::new(1, 1)).unwrap();
+        let other = maze.cell_center(crate::maze::Cell::new(3, 1)).unwrap();
+        let mut battle = Battle::new(
+            maze,
+            crate::config::BattleSettings::default(),
+            &[TankPose::new(center, 0.0), TankPose::new(other, 180.0)],
+        )
+        .unwrap();
+
+        // 1) 发射遥控导弹后，原弹头位置已为空弹架，实体与快照都应报告未命中。
+        battle.debug_set_weapon(0, WeaponKind::RcMissile);
+        let fire = [
+            TankInput {
+                fire: true,
+                ..TankInput::default()
+            },
+            TankInput::default(),
+        ];
+        battle.step(&fire).unwrap();
+        let snap = battle.snapshot();
+        let tank = &battle.tanks()[0];
+        let tank_snap = &snap.tanks()[0];
+        let scale = tank_snap.tank_scale;
+        // 原遥控导弹弹头伸出至本地 y = -52（在底盘 HULL -40.5 之外），发射后空弹架已收缩至 y = -36
+        let from = Point::new(
+            tank.pose().position.x - 6.0 * scale,
+            tank.pose().position.y - 47.0 * scale,
+        );
+        let to = Point::new(
+            tank.pose().position.x + 6.0 * scale,
+            tank.pose().position.y - 47.0 * scale,
+        );
+        assert_eq!(tank.first_hit(from, to.offset(from, -1.0)), None);
+        assert_eq!(tank_snap.hit_fraction_at(tank.pose(), from, to), None);
+
+        // 2) 装备蛮牛后，侧角区域（本地 x ∈ [20..35], y = -47，在底盘 HULL 之外）实体与快照应完全一致。
+        battle.debug_set_weapon(1, WeaponKind::Bullet);
+        assert!(battle.set_equipment(1, Some(EquipmentKind::ElToro)));
+        let snap2 = battle.snapshot();
+        let toro = &battle.tanks()[1];
+        let toro_snap = &snap2.tanks()[1];
+        let s2 = toro_snap.tank_scale;
+        // 朝向 180° 时本地 (+x, -47) 对应世界 (-x, +47)
+        let h_from = Point::new(
+            toro.pose().position.x - 42.0 * s2,
+            toro.pose().position.y + 47.0 * s2,
+        );
+        let h_to = Point::new(
+            toro.pose().position.x - 18.0 * s2,
+            toro.pose().position.y + 47.0 * s2,
+        );
+        let entity_hit = toro.first_hit(h_from, h_to.offset(h_from, -1.0));
+        let snap_hit = toro_snap.hit_fraction_at(toro.pose(), h_from, h_to);
+        assert!(entity_hit.is_some(), "entity should hit El Toro horn");
+        assert_eq!(snap_hit, entity_hit);
     }
 }
