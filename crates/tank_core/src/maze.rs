@@ -236,42 +236,167 @@ pub trait WallHitQuery {
     fn hit_wall(&self, x: f64, y: f64) -> bool;
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct SpatialWalls {
+    width: usize,
+    height: usize,
+    inv_scale: f64,
+    // 每个格子的墙体 AABB 在 `entries` 中的切片范围 (start, len)。
+    cells: Vec<(u32, u16)>,
+    entries: Vec<Aabb>,
+}
+
+impl SpatialWalls {
+    fn build(
+        width: u32,
+        height: u32,
+        scale: f64,
+        segments: &[WallSegment],
+        half_width: f64,
+    ) -> Self {
+        let w = width as usize;
+        let h = height as usize;
+        let inv_scale = 1.0 / scale;
+        let mut buckets: Vec<Vec<Aabb>> = vec![Vec::new(); w * h];
+        let max_cx = (w - 1) as isize;
+        let max_cy = (h - 1) as isize;
+        for wall in segments {
+            let aabb = wall.bounds(half_width);
+            let cx0 = ((aabb.min.x * inv_scale - 1e-9).floor() as isize).clamp(0, max_cx) as usize;
+            let cx1 = ((aabb.max.x * inv_scale + 1e-9).floor() as isize).clamp(0, max_cx) as usize;
+            let cy0 = ((aabb.min.y * inv_scale - 1e-9).floor() as isize).clamp(0, max_cy) as usize;
+            let cy1 = ((aabb.max.y * inv_scale + 1e-9).floor() as isize).clamp(0, max_cy) as usize;
+            for cy in cy0..=cy1 {
+                let row = cy * w;
+                for cx in cx0..=cx1 {
+                    buckets[row + cx].push(aabb);
+                }
+            }
+        }
+        let total: usize = buckets.iter().map(Vec::len).sum();
+        let mut cells = Vec::with_capacity(w * h);
+        let mut entries = Vec::with_capacity(total);
+        for bucket in buckets {
+            let start = entries.len() as u32;
+            let len = bucket.len() as u16;
+            entries.extend(bucket);
+            cells.push((start, len));
+        }
+        Self {
+            width: w,
+            height: h,
+            inv_scale,
+            cells,
+            entries,
+        }
+    }
+
+    #[inline]
+    fn cell_coord(&self, value: f64, limit: usize) -> usize {
+        ((value * self.inv_scale).floor() as isize).clamp(0, (limit - 1) as isize) as usize
+    }
+
+    #[inline]
+    fn cell_aabbs(&self, cx: usize, cy: usize) -> &[Aabb] {
+        let (start, len) = self.cells[cy * self.width + cx];
+        let start = start as usize;
+        &self.entries[start..start + usize::from(len)]
+    }
+
+    #[inline]
+    fn hit_wall(&self, x: f64, y: f64) -> bool {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        let point = Point::new(x, y);
+        let cx = self.cell_coord(x, self.width);
+        let cy = self.cell_coord(y, self.height);
+        self.cell_aabbs(cx, cy)
+            .iter()
+            .any(|aabb| aabb.contains(point))
+    }
+
+    fn first_entry(&self, from: Point, delta: Point) -> Option<SegmentEntry> {
+        let to = from.offset(delta, 1.0);
+        if !from.x.is_finite() || !from.y.is_finite() || !to.x.is_finite() || !to.y.is_finite() {
+            return None;
+        }
+        let min_x = from.x.min(to.x);
+        let max_x = from.x.max(to.x);
+        let min_y = from.y.min(to.y);
+        let max_y = from.y.max(to.y);
+        let cx0 = self.cell_coord(min_x, self.width);
+        let cx1 = self.cell_coord(max_x, self.width);
+        let cy0 = self.cell_coord(min_y, self.height);
+        let cy1 = self.cell_coord(max_y, self.height);
+        let mut first: Option<SegmentEntry> = None;
+        for cy in cy0..=cy1 {
+            for cx in cx0..=cx1 {
+                for aabb in self.cell_aabbs(cx, cy) {
+                    let Some(entry) = aabb.segment_entry(from, delta) else {
+                        continue;
+                    };
+                    // 从墙面向外移动时，进入点在轨迹起点之前。
+                    if entry.time < 0.0 {
+                        continue;
+                    }
+                    first = Some(match first {
+                        Some(previous) if (entry.time - previous.time).abs() <= 1e-12 => {
+                            SegmentEntry {
+                                time: entry.time.min(previous.time),
+                                x: entry.x || previous.x,
+                                y: entry.y || previous.y,
+                            }
+                        }
+                        Some(previous) if previous.time < entry.time => previous,
+                        _ => entry,
+                    });
+                }
+            }
+        }
+        first
+    }
+
+    fn overlaps_rotated(&self, center: Point, half: Point, right: Point) -> bool {
+        if !center.x.is_finite() || !center.y.is_finite() {
+            return false;
+        }
+        let extent_x = right.x.abs() * half.x + right.y.abs() * half.y;
+        let extent_y = right.y.abs() * half.x + right.x.abs() * half.y;
+        let cx0 = self.cell_coord(center.x - extent_x, self.width);
+        let cx1 = self.cell_coord(center.x + extent_x, self.width);
+        let cy0 = self.cell_coord(center.y - extent_y, self.height);
+        let cy1 = self.cell_coord(center.y + extent_y, self.height);
+        for cy in cy0..=cy1 {
+            for cx in cx0..=cx1 {
+                if self
+                    .cell_aabbs(cx, cy)
+                    .iter()
+                    .any(|aabb| aabb.overlaps_rotated(center, half, right))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 pub(crate) struct WallGeometry<'a> {
-    segments: &'a [WallSegment],
-    half_width: f64,
+    spatial: &'a SpatialWalls,
 }
 
 impl WallHitQuery for WallGeometry<'_> {
+    #[inline]
     fn hit_wall(&self, x: f64, y: f64) -> bool {
-        let point = Point::new(x, y);
-        self.segments
-            .iter()
-            .any(|wall| wall.bounds(self.half_width).contains(point))
+        self.spatial.hit_wall(x, y)
     }
 }
 
 impl WallGeometry<'_> {
+    #[inline]
     pub(crate) fn first_entry(&self, from: Point, delta: Point) -> Option<SegmentEntry> {
-        let mut first: Option<SegmentEntry> = None;
-        for wall in self.segments {
-            let Some(entry) = wall.bounds(self.half_width).segment_entry(from, delta) else {
-                continue;
-            };
-            // 从墙面向外移动时，进入点在轨迹起点之前。
-            if entry.time < 0.0 {
-                continue;
-            }
-            first = Some(match first {
-                Some(previous) if (entry.time - previous.time).abs() <= 1e-12 => SegmentEntry {
-                    time: entry.time.min(previous.time),
-                    x: entry.x || previous.x,
-                    y: entry.y || previous.y,
-                },
-                Some(previous) if previous.time < entry.time => previous,
-                _ => entry,
-            });
-        }
-        first
+        self.spatial.first_entry(from, delta)
     }
 }
 
@@ -315,6 +440,8 @@ pub struct Maze {
     wall_thickness: f64,
     walls: Arc<[WallSegment]>,
     drawn_walls: Arc<[WallSegment]>,
+    logical_spatial: Arc<SpatialWalls>,
+    drawn_spatial: Arc<SpatialWalls>,
 }
 
 impl Maze {
@@ -437,12 +564,29 @@ impl Maze {
                 })
                 .collect()
         };
+        let half_width = wall_thickness / 2.0;
+        let logical_spatial = Arc::new(SpatialWalls::build(
+            width, height, scale, &walls, half_width,
+        ));
+        let drawn_spatial = if wall_thickness == 0.0 {
+            Arc::clone(&logical_spatial)
+        } else {
+            Arc::new(SpatialWalls::build(
+                width,
+                height,
+                scale,
+                &drawn_walls,
+                half_width,
+            ))
+        };
         Self {
             grid,
             scale,
             wall_thickness,
             walls,
             drawn_walls,
+            logical_spatial,
+            drawn_spatial,
         }
     }
 
@@ -695,28 +839,21 @@ impl Maze {
             .map(|entry| entry.time)
     }
 
-    fn wall_geometry<'a>(&self, segments: &'a [WallSegment]) -> WallGeometry<'a> {
-        WallGeometry {
-            segments,
-            half_width: self.wall_thickness / 2.0,
-        }
-    }
-
     pub(crate) fn logical_walls(&self) -> WallGeometry<'_> {
-        self.wall_geometry(&self.walls)
+        WallGeometry {
+            spatial: &self.logical_spatial,
+        }
     }
 
     /// 实体碰撞使用 AS1 drawMaze 向下取整后的线段。
     pub(crate) fn drawn_walls(&self) -> WallGeometry<'_> {
-        self.wall_geometry(&self.drawn_walls)
+        WallGeometry {
+            spatial: &self.drawn_spatial,
+        }
     }
 
     pub(crate) fn overlaps_rotated(&self, center: Point, half: Point, right: Point) -> bool {
-        let half_width = self.wall_thickness / 2.0;
-        self.drawn_walls.iter().any(|wall| {
-            wall.bounds(half_width)
-                .overlaps_rotated(center, half, right)
-        })
+        self.drawn_spatial.overlaps_rotated(center, half, right)
     }
 }
 
@@ -987,5 +1124,62 @@ mod tests {
         assert_eq!(maze.wall_thickness(), 0.0);
         assert!(maze.hit_wall(0.0, y));
         assert!(!maze.hit_wall(1e-8, y));
+    }
+
+    #[test]
+    fn spatial_walls_match_linear_scan_exactly() {
+        let mut rng = SplitMix64::new(0x5A1E_5EED);
+        for (width, height) in [(4, 4), (11, 7), (16, 16), (64, 1)] {
+            let maze = Maze::generate(
+                MazeOptions {
+                    width,
+                    height,
+                    open_dead_ends: false,
+                },
+                &mut rng,
+            )
+            .unwrap();
+            let half = maze.wall_thickness() / 2.0;
+            let span_x = f64::from(width) * maze.scale();
+            let span_y = f64::from(height) * maze.scale();
+            for _ in 0..2000 {
+                let x = rng.rand_01() * (span_x + 40.0) - 20.0;
+                let y = rng.rand_01() * (span_y + 40.0) - 20.0;
+                let pt = Point::new(x, y);
+                let expected_logical = maze.walls.iter().any(|w| w.bounds(half).contains(pt));
+                assert_eq!(maze.logical_walls().hit_wall(x, y), expected_logical);
+                let expected_drawn = maze.drawn_walls.iter().any(|w| w.bounds(half).contains(pt));
+                assert_eq!(maze.drawn_walls().hit_wall(x, y), expected_drawn);
+            }
+            for _ in 0..500 {
+                let from = Point::new(
+                    rng.rand_01() * (span_x + 20.0) - 10.0,
+                    rng.rand_01() * (span_y + 20.0) - 10.0,
+                );
+                let delta = Point::new(
+                    (rng.rand_01() - 0.5) * maze.scale() * 4.0,
+                    (rng.rand_01() - 0.5) * maze.scale() * 4.0,
+                );
+                let mut expected: Option<SegmentEntry> = None;
+                for w in maze.walls.iter() {
+                    let Some(entry) = w.bounds(half).segment_entry(from, delta) else {
+                        continue;
+                    };
+                    if entry.time < 0.0 {
+                        continue;
+                    }
+                    expected = Some(match expected {
+                        Some(prev) if (entry.time - prev.time).abs() <= 1e-12 => SegmentEntry {
+                            time: entry.time.min(prev.time),
+                            x: entry.x || prev.x,
+                            y: entry.y || prev.y,
+                        },
+                        Some(prev) if prev.time < entry.time => prev,
+                        _ => entry,
+                    });
+                }
+                assert_eq!(maze.logical_walls().first_entry(from, delta), expected);
+            }
+        }
     }
 }

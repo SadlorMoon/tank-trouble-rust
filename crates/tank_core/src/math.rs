@@ -29,13 +29,13 @@ impl Point {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Aabb {
-    min: Point,
-    max: Point,
+    pub(crate) min: Point,
+    pub(crate) max: Point,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SegmentEntry {
     // 起点在形状内部时，进入时间可能为负值。
     pub(crate) time: f64,
