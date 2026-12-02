@@ -102,6 +102,30 @@ $env:TANK_SKIN_DIR = 'C:\path\to\my_skin'
 
 桌面调试器现有的箱子快照没有武器类型，当前使用 `Skin::crate_pickup` 绘制通用箱。专用箱可以由 `Skin::crate_for(weapon)` 取用，El Toro 箱可以按 `sprite_named("crates/el_toro.png")` 取用。现有绘制入口使用各武器的主炮塔帧以及 `mine(active, team)` 的两种状态。其余炮塔帧、Laika 表情和地雷闪烁可分别由 `turret_variant`、`sprite_named` 和 `mine_blink(active_ticks, team)` 取用，启用对应动画需要绘制端传入帧或计时状态。
 
+## 动画与 HUD 查询接口
+
+| 接口 | 选帧与回退 |
+| --- | --- |
+| `turret_frame(weapon, toro, pose, team)` | `Ready` 取待机帧。普通弹用 `Recoil(0..2)` 的两帧，破片弹用 `Recoil(0..4)` 的四帧。加特林用 `Spin(n)` 三帧循环，第 0 帧复用待机。追踪与遥控导弹用 `Spent` 取空管。死光用 `Fire(0..11)` 取现有 11 帧，`Charge(n)` 读取可选蓄力帧。缺帧和不适用的状态回退到同武器的待机帧，`toro = true` 取 El Toro 待机帧。 |
+| `tank_frame(weapon, toro, pose, team)` | 同时返回底盘和选中的炮塔，任一缺失时返回 `None`。`tank` 仍等价于选 `Ready`。 |
+| `mine_frame(frame, team)` | `Idle` 取待机。`ArmedLit` 优先使用可选 `mine_blink`，其次使用 `mine_armed`。`ArmedDark` 优先使用 `mine_armed_off`，缺图时按亮相查找。`mine` 和 `mine_blink(active_ticks, team)` 继续使用原有取帧与计时。 |
+| `crate_face(item)` | `CrateItem::Weapon(weapon)`、`ElToro` 和 `Shield` 取完整箱面，缺图时回退到 `crate_pickup`。 |
+| `crate_icon(item)` | 取可独立叠在 `crate_pickup` 上的图标。没有独立图标时可改用 `crate_face(item)`。箱体和图标按各自在清单中的锚点绘制到同一注册点。 |
+| `hud_tank(HudTank::{Red, Black})` | 取左右侧视图，可用现有俯视坦克绘制作为回退。 |
+| `laika(pose)`、`laika_portrait(pose)`、`laika_body()` | 分别取全身表情、独立头像和单独身体。`LaikaPose` 支持 `Idle`、`Scoff`、`Growl`、`Blink`。 |
+| `hud_score_smoke(frame)`、`hud_score_digit(digit)` | 用从 0 开始的烟雾帧索引，以及 0 至 9 的数字。缺图时可使用程序绘制的烟或文字。 |
+
+`4399_original` 基准包可读取上表的待机与发射动画、地雷三态、现有完整武器箱及四张 Laika 全身表情。以下是可选扩展文件的约定，调用方可以逐项提供自制 PNG。每张图都要登记到现有 `manifest.json` 的 `sprites`，沿用 `anchor`（或 `offset`）和 `pixels_per_unit`。单帧编号从 `_01` 起，查询索引从 0 起。带队色的炮塔变体可使用同名的 `_base.png`、`_overlay.png` 及可选 `_underlay.png`，固定颜色则可使用同名的独立 PNG。
+
+| 可选文件 | 用途 |
+| --- | --- |
+| `tank/turrets/death_ray_charge_01.png` 等 | 死光蓄力帧。 |
+| `projectiles/mine_blink_{base,overlay}.png` | 新接口的独立武装亮相。 |
+| `crates/shield.png`、`crates/icons/<item>.png` | 护盾完整箱面及独立箱面图标。图标名沿用武器文件名，护盾用 `shield`。 |
+| `hud/tank_red.png`、`hud/tank_black.png` | 红、黑两张侧视图。 |
+| `laika/body.png`、`laika/head_{idle,scoff,growl,blink}.png` | 独立身体与头像。 |
+| `hud/score_smoke_01.png` 等、`hud/score_digit_0.png` 至 `hud/score_digit_9.png` | 跳分烟雾和数字字形。 |
+
 ## 无头验证
 
 ```powershell
