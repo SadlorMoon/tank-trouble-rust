@@ -1207,6 +1207,9 @@ impl Canvas<'_> {
                 .find(|tank| tank.id == owner)
                 .map_or(center, |tank| frame.tank_pose(owner, tank.pose).position);
             let center = translated(center, origin);
+            // 严格对齐 core_4399/06_weapons_and_equipment/eq_shield.as：
+            // 两层 30% alpha 队色圆盘叠加（等效约 51% 透明红盘）+ 单条向外扩散的 80% 白色环形波，
+            // 无原版不存在的四象限青色外框弧。
             let tint = TankColors::player(owner, laika).turret;
             let strength = if impacts_left == 0 { 0.62 } else { 1.0 };
             let alpha = |value: u8| (f64::from(value) * strength).round() as u8;
@@ -1214,32 +1217,28 @@ impl Canvas<'_> {
                 center,
                 radius,
                 &[
-                    (0.0, tint, alpha(123)),
-                    (0.34, tint, alpha(128)),
-                    (0.66, tint, alpha(116)),
-                    (0.90, tint, alpha(87)),
-                    (0.98, tint, alpha(60)),
+                    (0.0, tint, alpha(130)),
+                    (0.88, tint, alpha(130)),
+                    (0.98, tint, alpha(115)),
                     (1.0, tint, 0),
                 ],
             );
-            let pulse = (f64::from(wave_phase) * 0.19).sin();
+            // AS1 waveFractions: [0, f1, f2, f3, 250]，f1 线性推进到 60 后重置，对应圆盘内侧白环。
+            let phase = f64::from(wave_phase % 30) / 30.0;
+            let peak = (0.14 + 0.36 * phase) as f32;
+            let inner = (peak - 0.12).max(0.0);
+            let outer = (peak + 0.16).min(0.95);
             self.radial_disc(
                 center,
-                radius * (0.72 + 0.05 * pulse),
+                radius,
                 &[
-                    (0.0, 0xFFF8EE, alpha(101)),
-                    (0.26, 0xFFF8EE, alpha(166)),
-                    (0.46, WHITE, alpha(112)),
-                    (0.72, WHITE, alpha(32)),
+                    (0.0, WHITE, alpha(28)),
+                    (inner, WHITE, alpha(36)),
+                    (peak, WHITE, alpha(196)),
+                    (outer, WHITE, 0),
                     (1.0, WHITE, 0),
                 ],
             );
-            for segment in 0..4 {
-                let direction = f64::from(segment) * std::f64::consts::FRAC_PI_2 + pulse * 0.12;
-                if let Some(path) = arc_path(center, radius * 0.92, direction, 0.43) {
-                    self.stroke(&path, 0xE8F5FF, alpha(122), &beam_style(radius * 0.022));
-                }
-            }
             for impact in impacts
                 .into_iter()
                 .flatten()
