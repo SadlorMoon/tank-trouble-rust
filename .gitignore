@@ -7,3 +7,6 @@
 
 /local_assets/
 PARITY_DIFF_REPORT.md
+
+/.worktrees/
+/crates/tank_debug_app/sounds/
