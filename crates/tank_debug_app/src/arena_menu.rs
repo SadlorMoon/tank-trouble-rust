@@ -1,12 +1,12 @@
-//! 统一局内菜单栏：集成「席位编排（2~16车自由混编）」、「对战与画面设置」、「键盘玩家任意改键」。
+//! 统一局内菜单栏：集成「席位与团队编排（2~16车自由混编）」、「对战与画面设置」、「键盘玩家任意改键」。
 
 use minifb::Key;
+use tank_core::config::{MOVIEHEIGHT, MOVIEWIDTH};
 use tank_core::MAX_TANKS;
 use tiny_skia::{Color, Paint, Pixmap, Rect, Transform};
 
 use crate::input::key_name;
 use crate::menus::MenuFont;
-use tank_core::config::{MOVIEHEIGHT as HEIGHT, MOVIEWIDTH as WIDTH};
 
 /// 单个坦克席位的控制者身份。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,14 +15,80 @@ pub enum SeatKind {
     HumanMouse,
     /// 真人键盘玩家（支持 3 套可自定义键位：0=键盘1，1=键盘2，2=键盘3）。
     HumanKeyboard(usize),
-    /// 内置 Rust Laika AI。
+    /// 内置 Rust Laika AI（训练与实战基准对手）。
     Laika,
-    /// 内置示例 Python 猎手 Bot（bots/sample_hunter_bot.py）。
-    PythonHunter,
-    /// 内置示例 Python 躲弹 Bot（bots/sample_dodger_bot.py）。
-    PythonDodger,
-    /// 自定义外部战斗程序命令行。
+    /// 自定义外部战斗程序命令行（通过 `--seat "bot:<cmd>"` 或 `--bot "<cmd>"` 挂载）。
     CustomBot(String),
+}
+
+/// 一个完整席位配置（身份 + 可选队伍）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeatSpec {
+    pub kind: SeatKind,
+    /// `None` = 自由混战；`Some(1)` = 红队，`Some(2)` = 蓝队，`Some(3)` = 绿队，`Some(4)` = 黄队。
+    pub team: Option<u8>,
+}
+
+impl SeatSpec {
+    pub fn new(kind: SeatKind, team: Option<u8>) -> Self {
+        Self { kind, team }
+    }
+
+    /// 解析 CLI 参数，支持可选 `@red` / `@blue` / `@green` / `@yellow` 队伍后缀。
+    pub fn parse_cli(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let (kind_part, team) = if let Some(idx) = trimmed.rfind('@') {
+            let suffix = trimmed[idx + 1..].trim().to_ascii_lowercase();
+            let parsed_team = match suffix.as_str() {
+                "red" | "r" | "1" => Some(Some(1)),
+                "blue" | "b" | "2" => Some(Some(2)),
+                "green" | "g" | "3" => Some(Some(3)),
+                "yellow" | "y" | "gold" | "4" => Some(Some(4)),
+                "ffa" | "none" | "0" => Some(None),
+                _ => None,
+            };
+            if let Some(t) = parsed_team {
+                (&trimmed[..idx], t)
+            } else {
+                (trimmed, None)
+            }
+        } else {
+            (trimmed, None)
+        };
+        let kind = SeatKind::parse_cli(kind_part)?;
+        Some(Self { kind, team })
+    }
+
+    pub fn cycle_team(&mut self) {
+        self.team = match self.team {
+            None => Some(1),
+            Some(1) => Some(2),
+            Some(2) => Some(3),
+            Some(3) => Some(4),
+            _ => None,
+        };
+    }
+
+    pub fn team_label(&self) -> &'static str {
+        match self.team {
+            None => "混战",
+            Some(1) => "红队",
+            Some(2) => "蓝队",
+            Some(3) => "绿队",
+            Some(4) => "黄队",
+            _ => "混战",
+        }
+    }
+
+    pub fn team_color(&self, slot: usize) -> u32 {
+        match self.team {
+            Some(1) => 0xE61919,
+            Some(2) => 0x1A53FF,
+            Some(3) => 0x19D919,
+            Some(4) => 0xE6B800,
+            _ => SEAT_COLORS[slot % SEAT_COLORS.len()],
+        }
+    }
 }
 
 impl SeatKind {
@@ -35,8 +101,6 @@ impl SeatKind {
             "kb2" | "p2" | "human2" => Some(Self::HumanKeyboard(1)),
             "kb3" | "p3" | "human3" => Some(Self::HumanKeyboard(2)),
             "laika" | "ai" => Some(Self::Laika),
-            "hunter" | "py-hunter" | "python-hunter" => Some(Self::PythonHunter),
-            "dodger" | "py-dodger" | "python-dodger" => Some(Self::PythonDodger),
             _ => trimmed
                 .strip_prefix("bot:")
                 .map(|cmd| Self::CustomBot(cmd.trim().to_string())),
@@ -49,9 +113,7 @@ impl SeatKind {
             Self::HumanKeyboard(0) => Self::HumanKeyboard(1),
             Self::HumanKeyboard(1) => Self::HumanKeyboard(2),
             Self::HumanKeyboard(_) => Self::Laika,
-            Self::Laika => Self::PythonHunter,
-            Self::PythonHunter => Self::PythonDodger,
-            Self::PythonDodger => custom_cmds
+            Self::Laika => custom_cmds
                 .first()
                 .cloned()
                 .map_or(Self::HumanMouse, Self::CustomBot),
@@ -73,8 +135,6 @@ impl SeatKind {
             Self::HumanKeyboard(1) => "键盘 P2",
             Self::HumanKeyboard(_) => "键盘 P3",
             Self::Laika => "Laika AI",
-            Self::PythonHunter => "Py 猎手",
-            Self::PythonDodger => "Py 躲弹",
             Self::CustomBot(_) => "外部 Bot",
         }
     }
@@ -84,22 +144,13 @@ impl SeatKind {
             Self::HumanMouse => "鼠标玩家".to_string(),
             Self::HumanKeyboard(p) => format!("键盘P{}", p + 1),
             Self::Laika => format!("Laika-{}", slot + 1),
-            Self::PythonHunter => format!("Py猎-{}", slot + 1),
-            Self::PythonDodger => format!("Py躲-{}", slot + 1),
             Self::CustomBot(_) => format!("Ext-{}", slot + 1),
         }
     }
 
-    pub fn python_cmd(&self) -> Option<String> {
-        let py = if cfg!(target_os = "windows") {
-            "python"
-        } else {
-            "python3"
-        };
+    pub fn external_cmd(&self) -> Option<&str> {
         match self {
-            Self::PythonHunter => Some(format!("{py} bots/sample_hunter_bot.py")),
-            Self::PythonDodger => Some(format!("{py} bots/sample_dodger_bot.py")),
-            Self::CustomBot(cmd) => Some(cmd.clone()),
+            Self::CustomBot(cmd) => Some(cmd.as_str()),
             _ => None,
         }
     }
@@ -149,6 +200,7 @@ pub enum UnifiedMenuAction {
     Consumed,
     ApplySeatsAndStart,
     RestartRound,
+    QuitGame,
     UpdateSettings(ArenaSettingsSnapshot),
     StartKeyCapture { profile: usize, action: usize },
     ResetKeybinds,
@@ -161,17 +213,14 @@ const SEAT_COLORS: [u32; 16] = [
 
 const ACTION_NAMES: [&str; 5] = ["前进", "后退", "左转", "右转", "开火"];
 
-// 舞台逻辑坐标系（680 x 525）下的菜单几何常数
-const TRIGGER_RECT: (f32, f32, f32, f32) = (10.0, 8.0, 74.0, 22.0);
-const PANEL_X: f32 = 58.0;
-const PANEL_Y: f32 = 34.0;
-const PANEL_W: f32 = 564.0;
-const PANEL_H: f32 = 448.0;
+const TRIGGER_RECT: (f32, f32, f32, f32) = (10.0, 8.0, 150.0, 26.0);
+const PANEL_W: f32 = 588.0;
+const PANEL_H: f32 = 460.0;
 
 pub struct UnifiedMenuState {
     pub open: bool,
     pub tab: MenuTab,
-    pub seats: Vec<SeatKind>,
+    pub seats: Vec<SeatSpec>,
     pub custom_bot_cmds: Vec<String>,
     pub settings: ArenaSettingsSnapshot,
     pub keybind_profile: usize,
@@ -179,11 +228,18 @@ pub struct UnifiedMenuState {
 }
 
 impl UnifiedMenuState {
-    pub fn new(seats: Vec<SeatKind>, custom_bot_cmds: Vec<String>, settings: ArenaSettingsSnapshot) -> Self {
+    pub fn new(
+        seats: Vec<SeatSpec>,
+        custom_bot_cmds: Vec<String>,
+        settings: ArenaSettingsSnapshot,
+    ) -> Self {
         let seats = if seats.len() >= 2 {
             seats
         } else {
-            vec![SeatKind::HumanKeyboard(0), SeatKind::Laika]
+            vec![
+                SeatSpec::new(SeatKind::HumanMouse, None),
+                SeatSpec::new(SeatKind::Laika, None),
+            ]
         };
         Self {
             open: false,
@@ -203,8 +259,14 @@ impl UnifiedMenuState {
         }
     }
 
-    pub fn click(&mut self, x: f32, y: f32) -> UnifiedMenuAction {
-        // 1. 左上角常驻「菜单」触发按钮
+    fn panel_origin(stage_w: f32, stage_h: f32) -> (f32, f32) {
+        (
+            ((stage_w - PANEL_W) / 2.0).max(8.0),
+            ((stage_h - PANEL_H) / 2.0).max(8.0),
+        )
+    }
+
+    pub fn click(&mut self, x: f32, y: f32, stage_w: f32, stage_h: f32) -> UnifiedMenuAction {
         if hit(TRIGGER_RECT, x, y) {
             self.toggle();
             return UnifiedMenuAction::Consumed;
@@ -212,18 +274,17 @@ impl UnifiedMenuState {
         if !self.open {
             return UnifiedMenuAction::None;
         }
-        // 点击遮罩外侧关闭菜单
-        if !hit((PANEL_X, PANEL_Y, PANEL_W, PANEL_H), x, y) {
+        let (px, py) = Self::panel_origin(stage_w, stage_h);
+        if !hit((px, py, PANEL_W, PANEL_H), x, y) {
             self.open = false;
             self.capturing = None;
             return UnifiedMenuAction::Consumed;
         }
 
-        // 2. 顶部 3 个标签页 + 右上角关闭按钮
         let tabs = [
-            (MenuTab::Seats, (PANEL_X + 14.0, PANEL_Y + 12.0, 128.0, 28.0)),
-            (MenuTab::Settings, (PANEL_X + 150.0, PANEL_Y + 12.0, 128.0, 28.0)),
-            (MenuTab::Keybinds, (PANEL_X + 286.0, PANEL_Y + 12.0, 128.0, 28.0)),
+            (MenuTab::Seats, (px + 14.0, py + 12.0, 128.0, 28.0)),
+            (MenuTab::Settings, (px + 150.0, py + 12.0, 128.0, 28.0)),
+            (MenuTab::Keybinds, (px + 286.0, py + 12.0, 128.0, 28.0)),
         ];
         for (tab, rect) in tabs {
             if hit(rect, x, y) {
@@ -232,106 +293,119 @@ impl UnifiedMenuState {
                 return UnifiedMenuAction::Consumed;
             }
         }
-        if hit((PANEL_X + PANEL_W - 76.0, PANEL_Y + 12.0, 62.0, 28.0), x, y) {
+        // 退出游戏按钮 & 关闭菜单按钮
+        if hit((px + PANEL_W - 154.0, py + 12.0, 72.0, 28.0), x, y) {
+            return UnifiedMenuAction::QuitGame;
+        }
+        if hit((px + PANEL_W - 74.0, py + 12.0, 60.0, 28.0), x, y) {
             self.open = false;
             self.capturing = None;
             return UnifiedMenuAction::Consumed;
         }
 
         match self.tab {
-            MenuTab::Seats => self.click_seats_tab(x, y),
-            MenuTab::Settings => self.click_settings_tab(x, y),
-            MenuTab::Keybinds => self.click_keybinds_tab(x, y),
+            MenuTab::Seats => self.click_seats_tab(x, y, px, py),
+            MenuTab::Settings => self.click_settings_tab(x, y, px, py),
+            MenuTab::Keybinds => self.click_keybinds_tab(x, y, px, py),
         }
     }
 
-    fn click_seats_tab(&mut self, x: f32, y: f32) -> UnifiedMenuAction {
-        // 快速预设行 (y = PANEL_Y + 52)
-        let py = PANEL_Y + 52.0;
-        type PresetFn = fn() -> Vec<SeatKind>;
-        let presets: [(&str, PresetFn); 4] = [
-            ("1P打AI", || vec![SeatKind::HumanKeyboard(0), SeatKind::Laika]),
-            ("2P本地", || {
-                vec![SeatKind::HumanKeyboard(0), SeatKind::HumanKeyboard(1)]
-            }),
-            ("8车AI混战", || {
+    fn click_seats_tab(&mut self, x: f32, y: f32, px: f32, py: f32) -> UnifiedMenuAction {
+        type PresetFn = fn() -> Vec<SeatSpec>;
+        let presets: [PresetFn; 4] = [
+            || {
                 vec![
-                    SeatKind::PythonHunter,
-                    SeatKind::PythonDodger,
-                    SeatKind::Laika,
-                    SeatKind::Laika,
-                    SeatKind::Laika,
-                    SeatKind::Laika,
-                    SeatKind::Laika,
-                    SeatKind::Laika,
+                    SeatSpec::new(SeatKind::HumanMouse, None),
+                    SeatSpec::new(SeatKind::Laika, None),
                 ]
-            }),
-            ("鼠标+键盘+Py", || {
+            },
+            || {
                 vec![
-                    SeatKind::HumanMouse,
-                    SeatKind::HumanKeyboard(0),
-                    SeatKind::PythonHunter,
-                    SeatKind::PythonDodger,
-                    SeatKind::Laika,
-                    SeatKind::Laika,
+                    SeatSpec::new(SeatKind::HumanKeyboard(0), None),
+                    SeatSpec::new(SeatKind::HumanKeyboard(1), None),
                 ]
-            }),
+            },
+            || {
+                vec![
+                    SeatSpec::new(SeatKind::HumanMouse, Some(1)),
+                    SeatSpec::new(SeatKind::Laika, Some(1)),
+                    SeatSpec::new(SeatKind::Laika, Some(1)),
+                    SeatSpec::new(SeatKind::Laika, Some(1)),
+                    SeatSpec::new(SeatKind::Laika, Some(2)),
+                    SeatSpec::new(SeatKind::Laika, Some(2)),
+                    SeatSpec::new(SeatKind::Laika, Some(2)),
+                    SeatSpec::new(SeatKind::Laika, Some(2)),
+                ]
+            },
+            || {
+                vec![
+                    SeatSpec::new(SeatKind::HumanMouse, None),
+                    SeatSpec::new(SeatKind::HumanKeyboard(0), None),
+                    SeatSpec::new(SeatKind::Laika, None),
+                    SeatSpec::new(SeatKind::Laika, None),
+                    SeatSpec::new(SeatKind::Laika, None),
+                    SeatSpec::new(SeatKind::Laika, None),
+                ]
+            },
         ];
-        for (i, (_, builder)) in presets.iter().enumerate() {
-            let rx = PANEL_X + 14.0 + i as f32 * 136.0;
-            if hit((rx, py, 128.0, 24.0), x, y) {
+        let row_y = py + 52.0;
+        for (i, builder) in presets.iter().enumerate() {
+            let rx = px + 14.0 + i as f32 * 141.0;
+            if hit((rx, row_y, 134.0, 24.0), x, y) {
                 self.seats = builder();
                 return UnifiedMenuAction::Consumed;
             }
         }
 
-        // 席位数量增减行 (y = PANEL_Y + 84)
-        let cy = PANEL_Y + 84.0;
-        if hit((PANEL_X + 14.0, cy, 86.0, 24.0), x, y) && self.seats.len() > 2 {
+        let cy = py + 84.0;
+        if hit((px + 14.0, cy, 84.0, 24.0), x, y) && self.seats.len() > 2 {
             self.seats.pop();
             return UnifiedMenuAction::Consumed;
         }
-        if hit((PANEL_X + 206.0, cy, 86.0, 24.0), x, y) && self.seats.len() < MAX_TANKS {
-            self.seats.push(SeatKind::Laika);
+        if hit((px + 204.0, cy, 84.0, 24.0), x, y) && self.seats.len() < MAX_TANKS {
+            self.seats.push(SeatSpec::new(SeatKind::Laika, None));
             return UnifiedMenuAction::Consumed;
         }
 
-        // 最多 16 个席位卡片（2 列 x 8 行）
-        let grid_y = PANEL_Y + 116.0;
+        let grid_y = py + 116.0;
         for idx in 0..self.seats.len() {
             let col = idx / 8;
             let row = idx % 8;
-            let cx = PANEL_X + 14.0 + col as f32 * 272.0;
-            let cy = grid_y + row as f32 * 33.0;
-            if hit((cx, cy, 264.0, 28.0), x, y) {
-                self.seats[idx] = self.seats[idx].cycle_next(&self.custom_bot_cmds);
+            let cx = px + 14.0 + col as f32 * 284.0;
+            let ry = grid_y + row as f32 * 34.0;
+            // 右侧队伍按钮区域：点击切换 混战/红队/蓝队/绿队/黄队
+            if hit((cx + 194.0, ry, 82.0, 28.0), x, y) {
+                self.seats[idx].cycle_team();
+                return UnifiedMenuAction::Consumed;
+            }
+            // 左侧身份区域：点击切换 真人鼠标/键盘P1..P3/Laika/外部Bot
+            if hit((cx, ry, 192.0, 28.0), x, y) {
+                self.seats[idx].kind = self.seats[idx].kind.cycle_next(&self.custom_bot_cmds);
                 return UnifiedMenuAction::Consumed;
             }
         }
 
-        // 底部动作按钮
-        let by = PANEL_Y + PANEL_H - 42.0;
-        if hit((PANEL_X + 14.0, by, 178.0, 30.0), x, y) {
+        let by = py + PANEL_H - 42.0;
+        if hit((px + 14.0, by, 184.0, 30.0), x, y) {
             self.open = false;
             return UnifiedMenuAction::ApplySeatsAndStart;
         }
-        if hit((PANEL_X + 204.0, by, 130.0, 30.0), x, y) {
+        if hit((px + 210.0, by, 130.0, 30.0), x, y) {
             self.open = false;
             return UnifiedMenuAction::RestartRound;
         }
-        if hit((PANEL_X + PANEL_W - 134.0, by, 120.0, 30.0), x, y) {
+        if hit((px + PANEL_W - 134.0, by, 120.0, 30.0), x, y) {
             self.open = false;
             return UnifiedMenuAction::Consumed;
         }
         UnifiedMenuAction::Consumed
     }
 
-    fn click_settings_tab(&mut self, x: f32, y: f32) -> UnifiedMenuAction {
-        let start_y = PANEL_Y + 62.0;
-        let row_h = 40.0;
+    fn click_settings_tab(&mut self, x: f32, y: f32, px: f32, py: f32) -> UnifiedMenuAction {
+        let start_y = py + 62.0;
         for row in 0..8usize {
-            let ry = start_y + row as f32 * row_h;
-            if hit((PANEL_X + 24.0, ry, PANEL_W - 48.0, 32.0), x, y) {
+            let ry = start_y + row as f32 * 42.0;
+            if hit((px + 24.0, ry, PANEL_W - 48.0, 34.0), x, y) {
                 match row {
                     0 => self.settings.pacing_idx = (self.settings.pacing_idx + 1) % 3,
                     1 => self.settings.skin_enabled = !self.settings.skin_enabled,
@@ -355,23 +429,21 @@ impl UnifiedMenuState {
         UnifiedMenuAction::Consumed
     }
 
-    fn click_keybinds_tab(&mut self, x: f32, y: f32) -> UnifiedMenuAction {
-        // 选择键盘配置 P1 / P2 / P3
-        let py = PANEL_Y + 60.0;
+    fn click_keybinds_tab(&mut self, x: f32, y: f32, px: f32, py: f32) -> UnifiedMenuAction {
+        let row_y = py + 60.0;
         for p in 0..3usize {
-            let rx = PANEL_X + 24.0 + p as f32 * 130.0;
-            if hit((rx, py, 118.0, 28.0), x, y) {
+            let rx = px + 24.0 + p as f32 * 130.0;
+            if hit((rx, row_y, 118.0, 28.0), x, y) {
                 self.keybind_profile = p;
                 self.capturing = None;
                 return UnifiedMenuAction::Consumed;
             }
         }
 
-        // 5 个动作行：点击进入改键监听
-        let start_y = PANEL_Y + 108.0;
+        let start_y = py + 108.0;
         for act in 0..5usize {
             let ry = start_y + act as f32 * 48.0;
-            if hit((PANEL_X + 24.0, ry, PANEL_W - 48.0, 38.0), x, y) {
+            if hit((px + 24.0, ry, PANEL_W - 48.0, 38.0), x, y) {
                 self.capturing = Some((self.keybind_profile, act));
                 return UnifiedMenuAction::StartKeyCapture {
                     profile: self.keybind_profile,
@@ -380,44 +452,51 @@ impl UnifiedMenuState {
             }
         }
 
-        // 恢复默认键位按钮
-        let by = PANEL_Y + PANEL_H - 46.0;
-        if hit((PANEL_X + 24.0, by, 150.0, 30.0), x, y) {
+        let by = py + PANEL_H - 46.0;
+        if hit((px + 24.0, by, 150.0, 30.0), x, y) {
             self.capturing = None;
             return UnifiedMenuAction::ResetKeybinds;
         }
         UnifiedMenuAction::Consumed
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
         pixmap: &mut Pixmap,
         font: &MenuFont,
         transform: Transform,
+        stage_w: f32,
+        stage_h: f32,
         player_keys: &[[Key; 5]; 3],
     ) {
-        // 1. 常驻左上角「菜单」按钮
+        // 1. 左上角常驻「菜单/设置」按钮
         fill_rect(
             pixmap,
             transform,
             TRIGGER_RECT,
             if self.open { 0x0284C7 } else { 0x1E293B },
-            225,
+            240,
         );
         fill_rect(
             pixmap,
             transform,
-            (TRIGGER_RECT.0, TRIGGER_RECT.1, 3.0, TRIGGER_RECT.3),
+            (TRIGGER_RECT.0, TRIGGER_RECT.1, 4.0, TRIGGER_RECT.3),
             0x38BDF8,
             255,
         );
+        let btn_lbl = if self.open {
+            "关闭菜单 (Esc)"
+        } else {
+            "菜单 / 设置 (Esc)"
+        };
         font.draw_text(
             pixmap,
             transform,
-            TRIGGER_RECT.0 + 10.0,
-            TRIGGER_RECT.1 + 15.0,
-            10.5,
-            if self.open { "关闭菜单" } else { "菜单/设置" },
+            TRIGGER_RECT.0 + 14.0,
+            TRIGGER_RECT.1 + 17.0,
+            11.0,
+            btn_lbl,
             0xF8FAFC,
             255,
         );
@@ -426,41 +505,33 @@ impl UnifiedMenuState {
             return;
         }
 
+        let (px, py) = Self::panel_origin(stage_w, stage_h);
+        let full_w = stage_w.max(MOVIEWIDTH as f32);
+        let full_h = stage_h.max(MOVIEHEIGHT as f32);
+
         // 2. 全屏半透明遮罩 + 主面板底板
+        fill_rect(pixmap, transform, (0.0, 0.0, full_w, full_h), 0x0B111A, 185);
         fill_rect(
             pixmap,
             transform,
-            (0.0, 0.0, WIDTH as f32, HEIGHT as f32),
-            0x0B111A,
-            175,
-        );
-        fill_rect(
-            pixmap,
-            transform,
-            (PANEL_X - 1.5, PANEL_Y - 1.5, PANEL_W + 3.0, PANEL_H + 3.0),
+            (px - 1.5, py - 1.5, PANEL_W + 3.0, PANEL_H + 3.0),
             0x334155,
             255,
         );
-        fill_rect(
-            pixmap,
-            transform,
-            (PANEL_X, PANEL_Y, PANEL_W, PANEL_H),
-            0x141C27,
-            250,
-        );
+        fill_rect(pixmap, transform, (px, py, PANEL_W, PANEL_H), 0x141C27, 252);
 
-        // 3. 顶部标签页
+        // 3. 顶部标签页 + 退出游戏 + 关闭
         let tabs = [
-            (MenuTab::Seats, "席位编排", PANEL_X + 14.0),
-            (MenuTab::Settings, "对战设置", PANEL_X + 150.0),
-            (MenuTab::Keybinds, "键盘改键", PANEL_X + 286.0),
+            (MenuTab::Seats, "席位与团队", px + 14.0),
+            (MenuTab::Settings, "对战设置", px + 150.0),
+            (MenuTab::Keybinds, "键盘改键", px + 286.0),
         ];
         for (tab, label, tx) in tabs {
             let active = self.tab == tab;
             fill_rect(
                 pixmap,
                 transform,
-                (tx, PANEL_Y + 12.0, 128.0, 28.0),
+                (tx, py + 12.0, 128.0, 28.0),
                 if active { 0x0284C7 } else { 0x1E293B },
                 255,
             );
@@ -469,48 +540,51 @@ impl UnifiedMenuState {
                 pixmap,
                 transform,
                 tx + (128.0 - w) / 2.0,
-                PANEL_Y + 30.5,
+                py + 30.5,
                 11.5,
                 label,
                 if active { 0xFFFFFF } else { 0xCBD5E1 },
                 255,
             );
         }
-        // 关闭按钮
-        let close_x = PANEL_X + PANEL_W - 76.0;
-        fill_rect(pixmap, transform, (close_x, PANEL_Y + 12.0, 62.0, 28.0), 0x334155, 255);
-        font.draw_text(
-            pixmap,
-            transform,
-            close_x + 15.0,
-            PANEL_Y + 30.0,
-            11.0,
-            "关闭",
-            0xE2E8F0,
-            255,
-        );
+        let quit_x = px + PANEL_W - 154.0;
+        fill_rect(pixmap, transform, (quit_x, py + 12.0, 72.0, 28.0), 0x991B1B, 255);
+        font.draw_text(pixmap, transform, quit_x + 12.0, py + 30.0, 10.5, "退出游戏", 0xFEE2E2, 255);
+
+        let close_x = px + PANEL_W - 74.0;
+        fill_rect(pixmap, transform, (close_x, py + 12.0, 60.0, 28.0), 0x334155, 255);
+        font.draw_text(pixmap, transform, close_x + 15.0, py + 30.0, 10.5, "关闭", 0xE2E8F0, 255);
 
         match self.tab {
-            MenuTab::Seats => self.draw_seats_tab(pixmap, font, transform),
-            MenuTab::Settings => self.draw_settings_tab(pixmap, font, transform),
-            MenuTab::Keybinds => self.draw_keybinds_tab(pixmap, font, transform, player_keys),
+            MenuTab::Seats => self.draw_seats_tab(pixmap, font, transform, px, py),
+            MenuTab::Settings => self.draw_settings_tab(pixmap, font, transform, px, py),
+            MenuTab::Keybinds => {
+                self.draw_keybinds_tab(pixmap, font, transform, px, py, player_keys)
+            }
         }
     }
 
-    fn draw_seats_tab(&self, pixmap: &mut Pixmap, font: &MenuFont, transform: Transform) {
-        let py = PANEL_Y + 52.0;
-        for (i, label) in ["预设:1P打AI", "预设:2P本地", "预设:8车AI", "预设:鼠标+键盘+Py"]
+    fn draw_seats_tab(
+        &self,
+        pixmap: &mut Pixmap,
+        font: &MenuFont,
+        transform: Transform,
+        px: f32,
+        py: f32,
+    ) {
+        let row_y = py + 52.0;
+        for (i, label) in ["预设:1P打AI", "预设:2P本地", "预设:红蓝4v4", "预设:6车混战"]
             .iter()
             .enumerate()
         {
-            let rx = PANEL_X + 14.0 + i as f32 * 136.0;
-            fill_rect(pixmap, transform, (rx, py, 128.0, 24.0), 0x1E293B, 255);
+            let rx = px + 14.0 + i as f32 * 141.0;
+            fill_rect(pixmap, transform, (rx, row_y, 134.0, 24.0), 0x1E293B, 255);
             let w = font.text_width(label, 9.5);
             font.draw_text(
                 pixmap,
                 transform,
-                rx + (128.0 - w) / 2.0,
-                py + 16.0,
+                rx + (134.0 - w) / 2.0,
+                row_y + 16.0,
                 9.5,
                 label,
                 0xCBD5E1,
@@ -518,68 +592,84 @@ impl UnifiedMenuState {
             );
         }
 
-        let cy = PANEL_Y + 84.0;
-        fill_rect(pixmap, transform, (PANEL_X + 14.0, cy, 86.0, 24.0), 0x334155, 255);
-        font.draw_text(pixmap, transform, PANEL_X + 32.0, cy + 16.0, 10.0, "- 减少", 0xF1F5F9, 255);
+        let cy = py + 84.0;
+        fill_rect(pixmap, transform, (px + 14.0, cy, 84.0, 24.0), 0x334155, 255);
+        font.draw_text(pixmap, transform, px + 32.0, cy + 16.0, 10.0, "- 减少", 0xF1F5F9, 255);
 
         let count_txt = format!("当前 {} 车", self.seats.len());
-        font.draw_text(pixmap, transform, PANEL_X + 116.0, cy + 16.5, 11.0, &count_txt, 0x38BDF8, 255);
+        font.draw_text(pixmap, transform, px + 114.0, cy + 16.5, 11.0, &count_txt, 0x38BDF8, 255);
 
-        fill_rect(pixmap, transform, (PANEL_X + 206.0, cy, 86.0, 24.0), 0x0369A1, 255);
-        font.draw_text(pixmap, transform, PANEL_X + 224.0, cy + 16.0, 10.0, "+ 添加", 0xFFFFFF, 255);
+        fill_rect(pixmap, transform, (px + 204.0, cy, 84.0, 24.0), 0x0369A1, 255);
+        font.draw_text(pixmap, transform, px + 222.0, cy + 16.0, 10.0, "+ 添加", 0xFFFFFF, 255);
 
         font.draw_text(
             pixmap,
             transform,
-            PANEL_X + 306.0,
+            px + 300.0,
             cy + 16.0,
             9.5,
-            "点击任意席位切换身份（支持自由混编）",
+            "点左侧切换身份 · 点右侧按钮分队",
             0x94A3B8,
             255,
         );
 
-        let grid_y = PANEL_Y + 116.0;
+        let grid_y = py + 116.0;
         for (idx, seat) in self.seats.iter().enumerate() {
             let col = idx / 8;
             let row = idx % 8;
-            let cx = PANEL_X + 14.0 + col as f32 * 272.0;
-            let ry = grid_y + row as f32 * 33.0;
-            fill_rect(pixmap, transform, (cx, ry, 264.0, 28.0), 0x1E293B, 255);
-            fill_rect(
-                pixmap,
-                transform,
-                (cx, ry, 5.0, 28.0),
-                SEAT_COLORS[idx % SEAT_COLORS.len()],
-                255,
-            );
+            let cx = px + 14.0 + col as f32 * 284.0;
+            let ry = grid_y + row as f32 * 34.0;
+            let bar_color = seat.team_color(idx);
+            fill_rect(pixmap, transform, (cx, ry, 192.0, 28.0), 0x1E293B, 255);
+            fill_rect(pixmap, transform, (cx, ry, 5.0, 28.0), bar_color, 255);
             let left_label = format!("#{:02}", idx + 1);
-            font.draw_text(pixmap, transform, cx + 12.0, ry + 18.0, 10.0, &left_label, 0x94A3B8, 255);
+            font.draw_text(pixmap, transform, cx + 11.0, ry + 18.0, 9.5, &left_label, 0x94A3B8, 255);
             font.draw_text(
                 pixmap,
                 transform,
-                cx + 46.0,
+                cx + 42.0,
                 ry + 18.0,
                 10.5,
-                seat.display_label(),
+                seat.kind.display_label(),
                 0xF8FAFC,
                 255,
             );
-            font.draw_text(pixmap, transform, cx + 196.0, ry + 18.0, 9.0, "点击切换 >", 0x38BDF8, 255);
+
+            // 右侧队伍切换按钮
+            let team_bg = match seat.team {
+                Some(1) => 0x7F1D1D,
+                Some(2) => 0x1E3A8A,
+                Some(3) => 0x14532D,
+                Some(4) => 0x713F12,
+                _ => 0x263244,
+            };
+            fill_rect(pixmap, transform, (cx + 194.0, ry, 82.0, 28.0), team_bg, 255);
+            let tlabel = seat.team_label();
+            let tw = font.text_width(tlabel, 10.0);
+            font.draw_text(
+                pixmap,
+                transform,
+                cx + 194.0 + (82.0 - tw) / 2.0,
+                ry + 18.0,
+                10.0,
+                tlabel,
+                0xF8FAFC,
+                255,
+            );
         }
 
-        let by = PANEL_Y + PANEL_H - 42.0;
-        fill_rect(pixmap, transform, (PANEL_X + 14.0, by, 178.0, 30.0), 0x16A34A, 255);
-        font.draw_text(pixmap, transform, PANEL_X + 44.0, by + 19.5, 11.5, "应用并开始新局", 0xFFFFFF, 255);
+        let by = py + PANEL_H - 42.0;
+        fill_rect(pixmap, transform, (px + 14.0, by, 184.0, 30.0), 0x16A34A, 255);
+        font.draw_text(pixmap, transform, px + 46.0, by + 19.5, 11.5, "应用并开始新局", 0xFFFFFF, 255);
 
-        fill_rect(pixmap, transform, (PANEL_X + 204.0, by, 130.0, 30.0), 0x334155, 255);
-        font.draw_text(pixmap, transform, PANEL_X + 238.0, by + 19.5, 11.0, "重开本局", 0xF1F5F9, 255);
+        fill_rect(pixmap, transform, (px + 210.0, by, 130.0, 30.0), 0x334155, 255);
+        font.draw_text(pixmap, transform, px + 244.0, by + 19.5, 11.0, "重开本局", 0xF1F5F9, 255);
 
-        fill_rect(pixmap, transform, (PANEL_X + PANEL_W - 134.0, by, 120.0, 30.0), 0x1E293B, 255);
+        fill_rect(pixmap, transform, (px + PANEL_W - 134.0, by, 120.0, 30.0), 0x1E293B, 255);
         font.draw_text(
             pixmap,
             transform,
-            PANEL_X + PANEL_W - 102.0,
+            px + PANEL_W - 102.0,
             by + 19.5,
             11.0,
             "返回对局",
@@ -588,7 +678,14 @@ impl UnifiedMenuState {
         );
     }
 
-    fn draw_settings_tab(&self, pixmap: &mut Pixmap, font: &MenuFont, transform: Transform) {
+    fn draw_settings_tab(
+        &self,
+        pixmap: &mut Pixmap,
+        font: &MenuFont,
+        transform: Transform,
+        px: f32,
+        py: f32,
+    ) {
         let s = self.settings;
         let rows: [(&str, &str); 8] = [
             (
@@ -622,23 +719,23 @@ impl UnifiedMenuState {
             ),
         ];
 
-        let start_y = PANEL_Y + 62.0;
+        let start_y = py + 62.0;
         for (i, (label, val)) in rows.iter().enumerate() {
-            let ry = start_y + i as f32 * 40.0;
+            let ry = start_y + i as f32 * 42.0;
             fill_rect(
                 pixmap,
                 transform,
-                (PANEL_X + 24.0, ry, PANEL_W - 48.0, 32.0),
+                (px + 24.0, ry, PANEL_W - 48.0, 34.0),
                 0x1E293B,
                 255,
             );
-            font.draw_text(pixmap, transform, PANEL_X + 38.0, ry + 20.5, 11.0, label, 0xE2E8F0, 255);
+            font.draw_text(pixmap, transform, px + 38.0, ry + 21.5, 11.0, label, 0xE2E8F0, 255);
             let vw = font.text_width(val, 11.0);
             font.draw_text(
                 pixmap,
                 transform,
-                PANEL_X + PANEL_W - 42.0 - vw,
-                ry + 20.5,
+                px + PANEL_W - 42.0 - vw,
+                ry + 21.5,
                 11.0,
                 val,
                 0x38BDF8,
@@ -652,16 +749,18 @@ impl UnifiedMenuState {
         pixmap: &mut Pixmap,
         font: &MenuFont,
         transform: Transform,
+        px: f32,
+        py: f32,
         player_keys: &[[Key; 5]; 3],
     ) {
-        let py = PANEL_Y + 60.0;
+        let row_y = py + 60.0;
         for (p, label) in ["键盘 P1", "键盘 P2", "键盘 P3"].iter().enumerate() {
-            let rx = PANEL_X + 24.0 + p as f32 * 130.0;
+            let rx = px + 24.0 + p as f32 * 130.0;
             let active = self.keybind_profile == p;
             fill_rect(
                 pixmap,
                 transform,
-                (rx, py, 118.0, 28.0),
+                (rx, row_y, 118.0, 28.0),
                 if active { 0x0284C7 } else { 0x1E293B },
                 255,
             );
@@ -670,7 +769,7 @@ impl UnifiedMenuState {
                 pixmap,
                 transform,
                 rx + (118.0 - w) / 2.0,
-                py + 18.5,
+                row_y + 18.5,
                 11.0,
                 label,
                 if active { 0xFFFFFF } else { 0xCBD5E1 },
@@ -678,7 +777,7 @@ impl UnifiedMenuState {
             );
         }
 
-        let start_y = PANEL_Y + 108.0;
+        let start_y = py + 108.0;
         let keys = player_keys[self.keybind_profile];
         for (act, act_name) in ACTION_NAMES.iter().enumerate() {
             let ry = start_y + act as f32 * 48.0;
@@ -686,11 +785,11 @@ impl UnifiedMenuState {
             fill_rect(
                 pixmap,
                 transform,
-                (PANEL_X + 24.0, ry, PANEL_W - 48.0, 38.0),
+                (px + 24.0, ry, PANEL_W - 48.0, 38.0),
                 if listening { 0x075985 } else { 0x1E293B },
                 255,
             );
-            font.draw_text(pixmap, transform, PANEL_X + 40.0, ry + 24.0, 12.0, act_name, 0xF1F5F9, 255);
+            font.draw_text(pixmap, transform, px + 40.0, ry + 24.0, 12.0, act_name, 0xF1F5F9, 255);
             let badge = if listening {
                 "请按任意新键..."
             } else {
@@ -700,7 +799,7 @@ impl UnifiedMenuState {
             font.draw_text(
                 pixmap,
                 transform,
-                PANEL_X + PANEL_W - 44.0 - bw,
+                px + PANEL_W - 44.0 - bw,
                 ry + 24.0,
                 12.0,
                 badge,
@@ -709,9 +808,9 @@ impl UnifiedMenuState {
             );
         }
 
-        let by = PANEL_Y + PANEL_H - 46.0;
-        fill_rect(pixmap, transform, (PANEL_X + 24.0, by, 150.0, 30.0), 0x334155, 255);
-        font.draw_text(pixmap, transform, PANEL_X + 48.0, by + 19.5, 11.0, "恢复默认键位", 0xF1F5F9, 255);
+        let by = py + PANEL_H - 46.0;
+        fill_rect(pixmap, transform, (px + 24.0, by, 150.0, 30.0), 0x334155, 255);
+        font.draw_text(pixmap, transform, px + 48.0, by + 19.5, 11.0, "恢复默认键位", 0xF1F5F9, 255);
     }
 }
 

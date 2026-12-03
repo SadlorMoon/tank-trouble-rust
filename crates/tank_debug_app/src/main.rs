@@ -26,11 +26,11 @@ use tank_core::{
     WeaponKind, MAX_TANKS,
 };
 
-use crate::arena_menu::{ArenaSettingsSnapshot, MenuTab, SeatKind, UnifiedMenuAction, UnifiedMenuState};
+use crate::arena_menu::{ArenaSettingsSnapshot, MenuTab, SeatKind, SeatSpec, UnifiedMenuAction, UnifiedMenuState};
 use crate::input::{mouse_to_tank_input, KeyEvents, Keyboard};
 use crate::interpolate::Snapshots;
 use crate::menus::{GameMode, MenuEvent, MenuKey, MenuOverlayState};
-use crate::render::{ArenaHudInfo, Frame, HEIGHT, WIDTH};
+use crate::render::{right_sidebar_sandbox_click, ArenaHudInfo, Frame, HEIGHT, WIDTH};
 
 const MAX_ACCUMULATED: Duration = Duration::from_millis(5 * tank_core::config::TICK_MILLIS);
 const EXTRA_CRATE_INTERVAL: u64 = TICK_HZ as u64;
@@ -241,7 +241,7 @@ struct LaunchConfig {
     human_p1: bool,
     mouse_mode: bool,
     delay_ticks: usize,
-    seat_specs: Vec<SeatKind>,
+    seat_specs: Vec<SeatSpec>,
     render_png: Option<PathBuf>,
     render_frames: usize,
     render_menu_tab: Option<MenuTab>,
@@ -336,7 +336,7 @@ where
             }
         } else if s == "--seat" {
             if let Some(val) = iter.next() {
-                if let Some(kind) = SeatKind::parse_cli(val.as_ref()) {
+                if let Some(kind) = SeatSpec::parse_cli(val.as_ref()) {
                     cfg.seat_specs.push(kind);
                     cfg.fps_120hz = true;
                 }
@@ -361,25 +361,35 @@ where
 
 #[allow(clippy::type_complexity)]
 fn rebuild_from_seats(
-    seats: &[SeatKind],
+    seats: &[SeatSpec],
     settings: ArenaSettingsSnapshot,
     seed: u64,
 ) -> Result<(Battle, Vec<Option<LaikaBot>>, Vec<Option<SubprocessBot>>, Vec<String>), Box<dyn Error>> {
     let n = seats.len().clamp(2, MAX_TANKS);
     let maze_opts = MazeOptions::for_arena(n);
     let mut battle_opts = BattleOptions::arena(n);
+    for (i, s) in seats.iter().take(n).enumerate() {
+        battle_opts.teams[i] = s.team;
+    }
     if !settings.arena_balanced {
         battle_opts.rule_profile = tank_core::RuleProfile::Classic4399;
         battle_opts.friendly_fire = tank_core::FriendlyFirePolicy::Full;
     }
-    let battle = Battle::new_random_round_with_options(n, battle_opts, Some(maze_opts), seed)?;
+    let battle =
+        Battle::new_random_round_with_options(n, battle_opts, Some(maze_opts), seed)?;
     let mut laika_bots = Vec::with_capacity(n);
     let mut ext_bots = Vec::with_capacity(n);
     let mut names = Vec::with_capacity(n);
     for (slot, seat) in seats.iter().take(n).enumerate() {
-        names.push(seat.hud_name(slot));
-        if let Some(cmd) = seat.python_cmd() {
-            match SubprocessBot::spawn(seat.hud_name(slot), slot, &cmd, 25, settings.delay_ticks) {
+        names.push(seat.kind.hud_name(slot));
+        if let Some(cmd) = seat.kind.external_cmd() {
+            match SubprocessBot::spawn(
+                seat.kind.hud_name(slot),
+                slot,
+                cmd,
+                25,
+                settings.delay_ticks,
+            ) {
                 Ok(bot) => {
                     laika_bots.push(None);
                     ext_bots.push(Some(bot));
@@ -392,7 +402,7 @@ fn rebuild_from_seats(
                     ext_bots.push(None);
                 }
             }
-        } else if *seat == SeatKind::Laika {
+        } else if seat.kind == SeatKind::Laika {
             laika_bots.push(Some(
                 LaikaBot::new(slot, battle_opts.battle).with_round_start_pause(),
             ));
@@ -405,7 +415,57 @@ fn rebuild_from_seats(
     Ok((battle, laika_bots, ext_bots, names))
 }
 
-fn default_seats_for_launch(launch: &LaunchConfig) -> Vec<SeatKind> {
+fn apply_sandbox_item_index(battle: &mut Battle, seats: &[SeatSpec], index: usize) -> bool {
+    const WEAPONS: [WeaponKind; 8] = [
+        WeaponKind::Bullet,
+        WeaponKind::Laser,
+        WeaponKind::Frag,
+        WeaponKind::Gatling,
+        WeaponKind::Homing,
+        WeaponKind::RcMissile,
+        WeaponKind::DeathRay,
+        WeaponKind::Mine,
+    ];
+    let human_slots: Vec<usize> = seats
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| matches!(s.kind, SeatKind::HumanMouse | SeatKind::HumanKeyboard(_)))
+        .map(|(i, _)| i)
+        .collect();
+    let targets: Vec<usize> = if human_slots.is_empty() {
+        vec![0]
+    } else {
+        human_slots
+    };
+    match index {
+        0..=7 => {
+            let mut changed = false;
+            for id in targets {
+                changed |= battle.debug_set_weapon(id, WEAPONS[index]);
+            }
+            changed
+        }
+        8 => {
+            let mut changed = false;
+            for id in targets {
+                changed |= battle.debug_set_weapon(id, WeaponKind::Bullet);
+                changed |= battle.set_equipment(id, Some(EquipmentKind::ElToro));
+            }
+            changed
+        }
+        9 => {
+            let mut changed = false;
+            for id in targets {
+                changed |= battle.set_equipment(id, Some(EquipmentKind::Shield));
+            }
+            changed
+        }
+        10 => battle.debug_spawn_crate(),
+        _ => false,
+    }
+}
+
+fn default_seats_for_launch(launch: &LaunchConfig) -> Vec<SeatSpec> {
     if launch.seat_specs.len() >= 2 {
         return launch.seat_specs.iter().take(MAX_TANKS).cloned().collect();
     }
@@ -414,32 +474,68 @@ fn default_seats_for_launch(launch: &LaunchConfig) -> Vec<SeatKind> {
         let mut cmd_idx = 0usize;
         for slot in 0..n {
             if slot == 0 && launch.human_p1 {
-                seats.push(if launch.mouse_mode {
-                    SeatKind::HumanMouse
-                } else {
-                    SeatKind::HumanKeyboard(0)
-                });
+                seats.push(SeatSpec::new(
+                    if launch.mouse_mode {
+                        SeatKind::HumanMouse
+                    } else {
+                        SeatKind::HumanKeyboard(0)
+                    },
+                    None,
+                ));
             } else if let Some(cmd) = launch.bot_cmds.get(cmd_idx) {
                 cmd_idx += 1;
-                seats.push(SeatKind::CustomBot(cmd.clone()));
+                seats.push(SeatSpec::new(SeatKind::CustomBot(cmd.clone()), None));
             } else {
-                seats.push(SeatKind::Laika);
+                seats.push(SeatSpec::new(SeatKind::Laika, None));
             }
         }
         return seats;
     }
     match launch.mode {
-        GameMode::LocalTwo => vec![SeatKind::HumanKeyboard(0), SeatKind::HumanKeyboard(1)],
-        GameMode::LocalThree => vec![
-            SeatKind::HumanKeyboard(0),
-            SeatKind::HumanKeyboard(1),
-            SeatKind::HumanKeyboard(2),
+        GameMode::LocalTwo => vec![
+            SeatSpec::new(SeatKind::HumanKeyboard(0), None),
+            SeatSpec::new(SeatKind::HumanKeyboard(1), None),
         ],
-        GameMode::VersusLaika => vec![SeatKind::HumanKeyboard(0), SeatKind::Laika],
-        GameMode::LaikaDuel => vec![SeatKind::Laika, SeatKind::Laika],
-        GameMode::LaikaTriple => vec![SeatKind::Laika, SeatKind::Laika, SeatKind::Laika],
-        GameMode::TeamThree => vec![SeatKind::Laika; 6],
+        GameMode::LocalThree => vec![
+            SeatSpec::new(SeatKind::HumanKeyboard(0), None),
+            SeatSpec::new(SeatKind::HumanKeyboard(1), None),
+            SeatSpec::new(SeatKind::HumanKeyboard(2), None),
+        ],
+        GameMode::VersusLaika => vec![
+            SeatSpec::new(SeatKind::HumanKeyboard(0), None),
+            SeatSpec::new(SeatKind::Laika, None),
+        ],
+        GameMode::LaikaDuel => vec![
+            SeatSpec::new(SeatKind::Laika, None),
+            SeatSpec::new(SeatKind::Laika, None),
+        ],
+        GameMode::LaikaTriple => vec![SeatSpec::new(SeatKind::Laika, None); 3],
+        GameMode::TeamThree => vec![
+            SeatSpec::new(SeatKind::Laika, Some(1)),
+            SeatSpec::new(SeatKind::Laika, Some(1)),
+            SeatSpec::new(SeatKind::Laika, Some(1)),
+            SeatSpec::new(SeatKind::Laika, Some(2)),
+            SeatSpec::new(SeatKind::Laika, Some(2)),
+            SeatSpec::new(SeatKind::Laika, Some(2)),
+        ],
     }
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn fullscreen_arena_size() -> (usize, usize) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetSystemMetrics(index: i32) -> i32;
+    }
+    let w = unsafe { GetSystemMetrics(0) }.max(1280) as usize;
+    let h = unsafe { GetSystemMetrics(1) }.max(720) as usize;
+    (w, h)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn fullscreen_arena_size() -> (usize, usize) {
+    (1600, 900)
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -562,7 +658,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                         .map(|r| (replay_cursor, r.tick_count())),
                 });
             }
-            frame.draw(snapshots.frame(1.0), false, None, (WIDTH * 2, HEIGHT * 2))?;
+            let out_sz = if is_arena { (1920, 1080) } else { (WIDTH * 2, HEIGHT * 2) };
+            frame.draw(snapshots.frame(1.0), false, None, out_sz)?;
         }
         if let Some(tab) = launch.render_menu_tab {
             unified_menu.open = true;
@@ -575,7 +672,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 None,
                 &unified_menu,
                 kb.player_keys(),
-                (WIDTH * 2, HEIGHT * 2),
+                if is_arena { (1920, 1080) } else { (WIDTH * 2, HEIGHT * 2) },
             )?;
         }
         frame.save_png(png_path)?;
@@ -595,7 +692,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         rules.start_round(&mut battle);
     }
     let mut audio = audio::AudioEngine::new(std::path::Path::new("."));
-    let (width, height) = if is_3v3 {
+    let (width, height) = if is_arena {
+        fullscreen_arena_size()
+    } else if is_3v3 {
         large_window_size()
     } else {
         initial_window_size()
@@ -606,6 +705,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         height,
         WindowOptions {
             resize: true,
+            borderless: is_arena,
             ..WindowOptions::default()
         },
     )?;
@@ -641,8 +741,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             let mouse_down = window.get_mouse_down(MouseButton::Left);
             if mouse_down && !last_mouse_down {
                 if let Some((mx, my)) = window.get_mouse_pos(MouseMode::Clamp) {
-                    let pt = Frame::stage_point((mx, my), size);
-                    match unified_menu.click(pt.x as f32, pt.y as f32) {
+                    let pt = Frame::stage_point_for((mx, my), size, is_arena);
+                    let (sw, sh) = Frame::stage_dims(is_arena);
+                    let mut quit_requested = false;
+                    match unified_menu.click(pt.x as f32, pt.y as f32, sw, sh) {
                         UnifiedMenuAction::ApplySeatsAndStart => {
                             audio.play(audio::SoundEvent::UiClick);
                             match_seed = match_seed.wrapping_add(1);
@@ -667,6 +769,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                             audio.reset();
                             accumulated = Duration::ZERO;
                             keyboard.borrow_mut().reset();
+                        }
+                        UnifiedMenuAction::QuitGame => {
+                            quit_requested = true;
                         }
                         UnifiedMenuAction::RestartRound => {
                             audio.play(audio::SoundEvent::UiClick);
@@ -711,7 +816,19 @@ fn main() -> Result<(), Box<dyn Error>> {
                                 keyboard.borrow_mut().cancel_key_capture();
                             }
                         }
-                        UnifiedMenuAction::None => match menu.click(pt.x as f32, pt.y as f32) {
+                        UnifiedMenuAction::None => {
+                            if is_arena {
+                                if let Some(item_idx) =
+                                    right_sidebar_sandbox_click(pt.x as f32, pt.y as f32)
+                                {
+                                    if apply_sandbox_item_index(&mut battle, &active_seats, item_idx)
+                                    {
+                                        snapshots.refresh_sandbox(&battle);
+                                        audio.play(audio::SoundEvent::UiClick);
+                                    }
+                                }
+                            } else {
+                                match menu.click(pt.x as f32, pt.y as f32) {
                         MenuEvent::StartMatch(selected) => {
                             audio.play(audio::SoundEvent::UiClick);
                             start_new_mode = Some(selected);
@@ -724,7 +841,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                             audio.play(audio::SoundEvent::UiClick);
                         }
                         MenuEvent::Ignored => {}
-                        },
+                                }
+                            }
+                        }
+                    }
+                    if quit_requested {
+                        break;
                     }
                 }
             }
@@ -927,12 +1049,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                     let mut kb = keyboard.borrow_mut();
                     for (slot, out) in v.iter_mut().enumerate().take(tank_count) {
                         if is_arena {
-                            match active_seats.get(slot) {
+                            match active_seats.get(slot).map(|s| &s.kind) {
                                 Some(SeatKind::HumanMouse) => {
                                     if let (Some(t), Some(mp)) =
                                         (snap.tanks().get(slot).filter(|t| t.alive), mpos)
                                     {
-                                        let target = Frame::world_point(snap, mp, size);
+                                        let target = Frame::world_point(snap, mp, size, is_arena);
                                         let unit = snap.scale() / 50.0;
                                         *out = mouse_to_tank_input(
                                             t.pose, target, unit, m_left, m_right,
@@ -963,7 +1085,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                                 if let (Some(p1), Some(mp)) =
                                     (snap.tanks().first().filter(|t| t.alive), mpos)
                                 {
-                                    let target = Frame::world_point(snap, mp, size);
+                                    let target = Frame::world_point(snap, mp, size, is_arena);
                                     let unit = snap.scale() / 50.0;
                                     *out = mouse_to_tank_input(
                                         p1.pose, target, unit, m_left, m_right,

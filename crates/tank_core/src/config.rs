@@ -49,14 +49,14 @@ impl Default for MazeOptions {
 impl MazeOptions {
     /// 按参赛人数自适应生成竞技场大地图，并自动打通死胡同避免冷场。
     pub const fn for_arena(tank_count: usize) -> Self {
-        let (width, height) = if tank_count <= 4 {
-            (10, 8)
-        } else if tank_count <= 8 {
-            (14, 10)
-        } else if tank_count <= 12 {
-            (18, 14)
+        let (width, height) = if tank_count <= 3 {
+            (8, 6)
+        } else if tank_count <= 6 {
+            (10, 7)
+        } else if tank_count <= 10 {
+            (12, 8)
         } else {
-            (22, 16)
+            (14, 10)
         };
         Self {
             width,
@@ -93,6 +93,7 @@ impl BattleSettings {
             rule_profile: RuleProfile::Classic4399,
             friendly_fire: FriendlyFirePolicy::Full,
             round_timeout_ticks: None,
+            teams: [None; MAX_TANKS],
         }
     }
 
@@ -171,6 +172,8 @@ pub struct BattleOptions {
     pub rule_profile: RuleProfile,
     pub friendly_fire: FriendlyFirePolicy,
     pub round_timeout_ticks: Option<u32>,
+    /// 可选队伍编排（None=自由混战，Some(1..=4)=红/蓝/绿/黄队）。留空表示全员混战。
+    pub teams: [Option<u8>; MAX_TANKS],
 }
 
 impl BattleOptions {
@@ -183,6 +186,7 @@ impl BattleOptions {
             rule_profile: RuleProfile::ArenaBalanced,
             friendly_fire: FriendlyFirePolicy::Full,
             round_timeout_ticks: Some(60 * TICK_HZ),
+            teams: [None; MAX_TANKS],
         }
     }
 }

@@ -8,7 +8,8 @@ use crate::assets::{CrateItem, LaikaPose, Skin, Sprite, Team};
 use crate::interpolate::RenderFrame;
 use crate::arena_menu::UnifiedMenuState;
 use crate::menus::{MenuFont, MenuOverlayState, MenuPainter};
-pub use hud::{ArenaHudInfo, KillFeedEntry};
+#[allow(unused_imports)]
+pub use hud::{right_sidebar_sandbox_click, ArenaHudInfo, KillFeedEntry, ARENA_SIDEBAR_W, ARENA_STAGE_H, ARENA_STAGE_W};
 use hud::{HudCache, HudState};
 use std::io;
 use tank::TankColors;
@@ -100,11 +101,26 @@ impl Frame {
         }
     }
 
+    pub fn stage_dims(arena_mode: bool) -> (f32, f32) {
+        if arena_mode {
+            (ARENA_STAGE_W, ARENA_STAGE_H)
+        } else {
+            (WIDTH as f32, HEIGHT as f32)
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn stage_point(window_pos: (f32, f32), size: (usize, usize)) -> Point {
+        Self::stage_point_for(window_pos, size, false)
+    }
+
+    pub fn stage_point_for(window_pos: (f32, f32), size: (usize, usize), arena_mode: bool) -> Point {
+        let (sw, sh) = Self::stage_dims(arena_mode);
         let width = size.0.max(1) as f32;
         let height = size.1.max(1) as f32;
-        let scale = (width / WIDTH as f32).min(height / HEIGHT as f32);
-        let (x, y) = center_canvas((width as u32, height as u32), scale);
+        let scale = (width / sw).min(height / sh);
+        let x = (width - sw * scale) / 2.0;
+        let y = (height - sh * scale) / 2.0;
         Point::new(
             f64::from((window_pos.0 - x) / scale),
             f64::from((window_pos.1 - y) / scale),
@@ -188,10 +204,11 @@ impl Frame {
         snapshot: &RenderSnapshot,
         window_pos: (f32, f32),
         size: (usize, usize),
+        arena_mode: bool,
     ) -> Point {
-        let stage = Self::stage_point(window_pos, size);
-        let origin = arena_origin(snapshot);
-        let view = arena_view(snapshot, origin);
+        let stage = Self::stage_point_for(window_pos, size, arena_mode);
+        let origin = arena_origin_for(snapshot, arena_mode);
+        let view = arena_view_for(snapshot, origin, arena_mode);
         let inv = view.invert().unwrap_or_default();
         let mut pt = tiny_skia::Point::from_xy(stage.x as f32, stage.y as f32);
         inv.map_point(&mut pt);
@@ -218,9 +235,11 @@ impl Frame {
         size: (usize, usize),
     ) -> io::Result<()> {
         let snapshot = frame.snapshot;
+        let (sw, sh) = Self::stage_dims(self.arena_mode);
         let (width, height) = (size.0 as u32, size.1 as u32);
-        let scale = (width as f32 / WIDTH as f32).min(height as f32 / HEIGHT as f32);
-        let (x, y) = center_canvas((width, height), scale);
+        let scale = (width as f32 / sw).min(height as f32 / sh);
+        let x = (width as f32 - sw * scale) / 2.0;
+        let y = (height as f32 - sh * scale) / 2.0;
         let transform = Transform::from_row(scale, 0.0, 0.0, scale, x, y);
         let scene = pixmap(&mut self.scene, width, height)?;
         let arena_key = ArenaKey {
@@ -230,10 +249,10 @@ impl Frame {
             scene_size: (width, height),
         };
         let background = pixmap(&mut self.static_arena_cache, width, height)?;
-        let origin = arena_origin(snapshot);
-        let arena_transform = arena_view(snapshot, origin).post_concat(transform);
+        let origin = arena_origin_for(snapshot, self.arena_mode);
+        let arena_transform = arena_view_for(snapshot, origin, self.arena_mode).post_concat(transform);
         if self.arena_key.as_ref() != Some(&arena_key) {
-            background.fill(color(PAGE, 255));
+            background.fill(color(if self.arena_mode { 0x111722 } else { PAGE }, 255));
             Canvas {
                 scene: background,
                 transform: arena_transform,
@@ -276,17 +295,13 @@ impl Frame {
             self.arena_mode,
             self.show_trails,
         );
-        let use_arena_hud =
-            self.arena_mode || (snapshot.tanks().len() > 3 && snapshot.tanks().len() != 6);
-        if use_arena_hud {
-            self.hud_cache
-                .composite_arena(scene, transform, snapshot, &self.arena_hud)?;
-            self.hud_cache.draw_kill_feed(
+        if self.arena_mode {
+            self.hud_cache.draw_arena_sidebars(
                 scene,
                 transform,
                 snapshot,
+                &self.arena_hud,
                 &self.kill_feed,
-                &self.arena_hud.bot_names,
             );
         } else {
             self.hud_cache.composite(
@@ -344,12 +359,14 @@ impl Frame {
         size: (usize, usize),
     ) -> io::Result<()> {
         self.draw_with_menu(frame, show_probes, laika, menu, size)?;
+        let (sw, sh) = Self::stage_dims(self.arena_mode);
         let (width, height) = (size.0 as u32, size.1 as u32);
-        let scale = (width as f32 / WIDTH as f32).min(height as f32 / HEIGHT as f32);
-        let (x, y) = center_canvas((width, height), scale);
+        let scale = (width as f32 / sw).min(height as f32 / sh);
+        let x = (width as f32 - sw * scale) / 2.0;
+        let y = (height as f32 - sh * scale) / 2.0;
         let transform = Transform::from_row(scale, 0.0, 0.0, scale, x, y);
         if let (Some(scene), Some(font)) = (self.scene.as_mut(), self.menu_font.as_ref()) {
-            unified.draw(scene, font, transform, player_keys);
+            unified.draw(scene, font, transform, sw, sh, player_keys);
         }
         self.pack_pixels(size);
         Ok(())
@@ -402,32 +419,61 @@ fn pixmap(slot: &mut Option<Pixmap>, width: u32, height: u32) -> io::Result<&mut
         .ok_or_else(|| io::Error::other("无法分配矢量渲染缓冲区"))
 }
 
-fn center_canvas(size: (u32, u32), scale: f32) -> (f32, f32) {
-    (
-        (size.0 as f32 - WIDTH as f32 * scale) / 2.0,
-        (size.1 as f32 - HEIGHT as f32 * scale) / 2.0,
-    )
-}
 
+
+#[cfg(test)]
 fn arena_origin(snapshot: &RenderSnapshot) -> Point {
-    let (width, height) = snapshot.dimensions();
-    Point::new(
-        (WIDTH as f64 - (f64::from(width) * snapshot.scale()).floor()) / 2.0,
-        (f64::from(ARENA) - (f64::from(height) * snapshot.scale()).floor()) / 2.0,
-    )
+    arena_origin_for(snapshot, false)
 }
 
+#[cfg(test)]
 fn arena_view(snapshot: &RenderSnapshot, origin: Point) -> Transform {
+    arena_view_for(snapshot, origin, false)
+}
+
+fn arena_origin_for(snapshot: &RenderSnapshot, arena_mode: bool) -> Point {
+    let (width, height) = snapshot.dimensions();
+    let maze_w = (f64::from(width) * snapshot.scale()).floor();
+    let maze_h = (f64::from(height) * snapshot.scale()).floor();
+    if arena_mode {
+        // 居中在左右侧边栏之间的全高区域 [ARENA_SIDEBAR_W .. ARENA_SIDEBAR_W + WIDTH] x [0 .. ARENA_STAGE_H]
+        Point::new(
+            f64::from(ARENA_SIDEBAR_W) + (WIDTH as f64 - maze_w) / 2.0,
+            (f64::from(ARENA_STAGE_H) - maze_h) / 2.0,
+        )
+    } else {
+        Point::new(
+            (WIDTH as f64 - maze_w) / 2.0,
+            (f64::from(ARENA) - maze_h) / 2.0,
+        )
+    }
+}
+
+fn arena_view_for(snapshot: &RenderSnapshot, origin: Point, arena_mode: bool) -> Transform {
     let border = ((snapshot.scale() / 16.0).floor() + 1.0) as f32;
-    let width = WIDTH as f32 - 2.0 * (origin.x as f32 - border);
-    let height = ARENA - 2.0 * (origin.y as f32 - border);
-    let scale = ((WIDTH as f32 - 2.0 * ARENA_MARGIN) / width)
-        .min((ARENA - 2.0 * ARENA_MARGIN) / height)
-        .min(1.0);
-    Transform::from_scale(scale, scale).post_translate(
-        WIDTH as f32 * (1.0 - scale) / 2.0,
-        ARENA * (1.0 - scale) / 2.0,
-    )
+    if arena_mode {
+        let (gw, gh) = snapshot.dimensions();
+        let maze_w = (f64::from(gw) * snapshot.scale()).floor() as f32 + 2.0 * border;
+        let maze_h = (f64::from(gh) * snapshot.scale()).floor() as f32 + 2.0 * border;
+        let avail_w = WIDTH as f32 - 16.0;
+        let avail_h = ARENA_STAGE_H - 16.0;
+        // 允许放大填满全高竞技场视野，彻底解决大地图坦克显小的问题！
+        let scale = (avail_w / maze_w).min(avail_h / maze_h);
+        let cx = ARENA_SIDEBAR_W + WIDTH as f32 / 2.0;
+        let cy = ARENA_STAGE_H / 2.0;
+        Transform::from_scale(scale, scale)
+            .post_translate(cx * (1.0 - scale), cy * (1.0 - scale))
+    } else {
+        let width = WIDTH as f32 - 2.0 * (origin.x as f32 - border);
+        let height = ARENA - 2.0 * (origin.y as f32 - border);
+        let scale = ((WIDTH as f32 - 2.0 * ARENA_MARGIN) / width)
+            .min((ARENA - 2.0 * ARENA_MARGIN) / height)
+            .min(1.0);
+        Transform::from_scale(scale, scale).post_translate(
+            WIDTH as f32 * (1.0 - scale) / 2.0,
+            ARENA * (1.0 - scale) / 2.0,
+        )
+    }
 }
 
 fn translated(p: Point, origin: Point) -> Point {
@@ -595,6 +641,7 @@ impl Canvas<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mines(
         &mut self,
         vfx: &Vfx,
@@ -603,8 +650,8 @@ impl Canvas<'_> {
         show_probes: bool,
         laika: bool,
         skin: Option<&Skin>,
+        arena_mode: bool,
     ) {
-        let count = snapshot.tanks().len();
         let unit = snapshot.scale() / 50.0;
         for (index, mine) in snapshot.mines().iter().enumerate() {
             let center = translated(mine.position, origin);
@@ -619,10 +666,10 @@ impl Canvas<'_> {
             }
             let active_ticks = vfx.mine_active_ticks(index, snapshot);
             let lit = active_ticks.is_some_and(|ticks| ticks % 20 < 10);
-            let team_color = TankColors::player_for(mine.owner, count, laika).energy;
+            let team_color = TankColors::for_tank(snapshot, mine.owner, laika, arena_mode).energy;
             self.mine_warning(mine, center, unit, team_color);
             if let Some(sprite) = skin.and_then(|skin| {
-                let team = Team::player_for(mine.owner, count, laika);
+                let team = Team::for_tank(snapshot, mine.owner, laika, arena_mode);
                 match active_ticks {
                     Some(ticks) => skin.mine_blink(ticks, team),
                     None => skin.mine(false, team),
@@ -728,7 +775,7 @@ impl Canvas<'_> {
     ) {
         let snapshot = frame.snapshot;
         let unit = snapshot.scale() / 50.0;
-        vfx.draw_clouds(self, origin, true, snapshot.tanks().len(), laika);
+        vfx.draw_clouds(self, snapshot, origin, true, laika, arena_mode);
         for (index, item) in snapshot.crates().iter().enumerate() {
             let scale = frame.crate_scale(item);
             if scale <= 0.0 {
@@ -784,10 +831,10 @@ impl Canvas<'_> {
         }
 
         if show_trails {
-            vfx.draw_trails(self, origin, unit, snapshot.tanks().len(), laika, arena_mode);
+            vfx.draw_trails(self, snapshot, origin, unit, laika, arena_mode);
         }
-        self.aimers(frame, origin, laika);
-        self.toro_trails(snapshot, origin, laika);
+        self.aimers(frame, origin, laika, arena_mode);
+        self.toro_trails(snapshot, origin, laika, arena_mode);
         for tank in snapshot.tanks().iter().filter(|tank| tank.alive) {
             let pose = frame.tank_pose(tank.id, tank.pose);
             let center = translated(pose.position, origin);
@@ -801,7 +848,7 @@ impl Canvas<'_> {
                     _ => None,
                 });
             let toro = toro_phase.is_some();
-            let team = if arena_mode { Team::arena_slot(tank.id) } else { Team::player_for(tank.id, snapshot.tanks().len(), laika) };
+            let team = Team::for_tank(snapshot, tank.id, laika, arena_mode);
             if let Some(sprites) = skin.and_then(|skin| {
                 let [hull, turret] = skin.tank(tank.weapon, toro, team)?;
                 let turret = if toro {
@@ -824,7 +871,7 @@ impl Canvas<'_> {
                     pose.angle_deg,
                     tank.tank_scale,
                     tank.weapon,
-                    if arena_mode { TankColors::arena_slot(tank.id) } else { TankColors::player_for(tank.id, snapshot.tanks().len(), laika) },
+                    TankColors::for_tank(snapshot, tank.id, laika, arena_mode),
                 );
                 if toro {
                     self.toro_horns(center, pose.angle_deg, unit, 255);
@@ -834,20 +881,16 @@ impl Canvas<'_> {
                 self.toro_highlight(center, pose.angle_deg, unit, phase);
             }
         }
-        self.remote_waves(frame, origin, laika);
-        self.death_rays(snapshot, origin, laika);
-        self.mines(vfx, snapshot, origin, show_probes, laika, skin);
-        self.shields(frame, origin, laika);
-        vfx.draw_particles(self, origin, unit, laika, snapshot.tanks().len());
+        self.remote_waves(frame, origin, laika, arena_mode);
+        self.death_rays(snapshot, origin, laika, arena_mode);
+        self.mines(vfx, snapshot, origin, show_probes, laika, skin, arena_mode);
+        self.shields(frame, origin, laika, arena_mode);
+        vfx.draw_particles(self, snapshot, origin, unit, laika, arena_mode);
         let team_colored_bullets = arena_mode || snapshot.tanks().len() > 3;
         for (index, bullet) in snapshot.bullets().iter().enumerate() {
             let p = translated(frame.bullet_position(index, bullet.position), origin);
             if team_colored_bullets {
-                let colors = if arena_mode {
-                    TankColors::arena_slot(bullet.owner)
-                } else {
-                    TankColors::player_for(bullet.owner, snapshot.tanks().len(), laika)
-                };
+                let colors = TankColors::for_tank(snapshot, bullet.owner, laika, arena_mode);
                 self.circle(p, 3.1 * unit, TRACK, 255);
                 self.circle(p, 2.15 * unit, colors.turret, 255);
                 self.circle(
@@ -866,17 +909,21 @@ impl Canvas<'_> {
             let projectile = frame.projectile(index, projectile);
             let center = translated(projectile.position, origin);
             let t = |(x, y)| local(center, projectile.angle_deg, unit, x, y);
-            let team = if arena_mode {
-                TankColors::arena_slot(projectile.owner).turret
-            } else {
-                TankColors::player_for(projectile.owner, snapshot.tanks().len(), laika).turret
-            };
-            if let Some(sprite) = skin.and_then(|skin| {
-                skin.projectile(
+            let team = TankColors::for_tank(snapshot, projectile.owner, laika, arena_mode).turret;
+            // Arena 模式下破片弹/破片/加特林使用带归属色的矢量绘制，避免原版无色灰黑贴图遮盖阵营颜色
+            let use_projectile_sprite = !arena_mode
+                || matches!(
                     projectile.kind,
-                    if arena_mode { Team::arena_slot(projectile.owner) } else { Team::player_for(projectile.owner, snapshot.tanks().len(), laika) },
-                )
-            }) {
+                    ProjectileKind::Homing | ProjectileKind::RcMissile
+                );
+            if let Some(sprite) = skin
+                .filter(|_| use_projectile_sprite)
+                .and_then(|skin| {
+                    skin.projectile(
+                        projectile.kind,
+                        Team::for_tank(snapshot, projectile.owner, laika, arena_mode),
+                    )
+                }) {
                 // 对齐 frag_bomb.as:38-39 & mine.as:31-32：破片精灵按 170% * (SCALE / 50) 缩放。
                 let sprite_scale = if projectile.kind == ProjectileKind::Fragment {
                     1.7 * unit
@@ -958,7 +1005,7 @@ impl Canvas<'_> {
             }
         }
         vfx.draw_blast_flashes(self, origin);
-        self.lasers(snapshot, origin, laika);
+        self.lasers(snapshot, origin, laika, arena_mode);
         if show_probes {
             for tank in snapshot.tanks().iter().filter(|tank| tank.alive) {
                 for &point in &tank.collision_points {

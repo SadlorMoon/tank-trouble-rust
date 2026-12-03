@@ -122,6 +122,7 @@ pub struct Battle {
     friendly_fire: FriendlyFirePolicy,
     round_timeout_ticks: Option<u32>,
     round_ticks: u32,
+    teams: [Option<u8>; MAX_TANKS],
     tick: u64,
     round_number: u64,
     phase: RoundPhase,
@@ -198,6 +199,7 @@ impl Battle {
             friendly_fire: options.friendly_fire,
             round_timeout_ticks: options.round_timeout_ticks,
             round_ticks: 0,
+            teams: options.teams,
             tick: 0,
             round_number: 1,
             phase: Self::initial_phase(tanks.len()),
@@ -342,6 +344,10 @@ impl Battle {
         &self.scores
     }
 
+    pub fn teams(&self) -> &[Option<u8>] {
+        &self.teams
+    }
+
     pub const fn maze(&self) -> &Maze {
         &self.maze
     }
@@ -437,7 +443,8 @@ impl Battle {
     }
 
     fn advance_phase(&mut self, tank_destroyed: bool) -> Result<(), BattleError> {
-        let is_3v3 = self.tanks.len() == 6 && self.rule_profile == RuleProfile::Classic4399;
+        let has_teams = self.teams.iter().any(Option::is_some);
+        let is_3v3 = !has_teams && self.tanks.len() == 6 && self.rule_profile == RuleProfile::Classic4399;
         let red_alive = self
             .tanks
             .iter()
@@ -448,7 +455,25 @@ impl Battle {
             .iter()
             .filter(|tank| tank.id() >= 3 && tank.is_alive())
             .count();
-        let round_ended = if is_3v3 {
+        let faction_of = |id: usize| -> u16 {
+            self.teams
+                .get(id)
+                .copied()
+                .flatten()
+                .map_or(1000 + id as u16, u16::from)
+        };
+        let mut surviving_factions = Vec::new();
+        if has_teams {
+            for tank in self.tanks.iter().filter(|t| t.is_alive()) {
+                let f = faction_of(tank.id());
+                if !surviving_factions.contains(&f) {
+                    surviving_factions.push(f);
+                }
+            }
+        }
+        let round_ended = if has_teams {
+            surviving_factions.len() <= 1
+        } else if is_3v3 {
             red_alive == 0 || blue_alive == 0
         } else {
             self.tanks.iter().filter(|tank| tank.is_alive()).count() <= 1
@@ -471,7 +496,16 @@ impl Battle {
                 }
             }
             RoundPhase::Aftermath { ticks_left: 1 } => {
-                if is_3v3 {
+                if has_teams {
+                    if surviving_factions.len() == 1 {
+                        let win_f = surviving_factions[0];
+                        for tank in &self.tanks {
+                            if faction_of(tank.id()) == win_f {
+                                self.scores[tank.id()] += 1;
+                            }
+                        }
+                    }
+                } else if is_3v3 {
                     if red_alive > 0 && blue_alive == 0 {
                         self.scores[0] += 1;
                     } else if blue_alive > 0 && red_alive == 0 {

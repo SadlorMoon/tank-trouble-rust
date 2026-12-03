@@ -1242,9 +1242,9 @@ impl Vfx {
     pub(super) fn draw_trails(
         &self,
         canvas: &mut Canvas<'_>,
+        snapshot: &RenderSnapshot,
         origin: Point,
         unit: f64,
-        tank_count: usize,
         laika: bool,
         arena_mode: bool,
     ) {
@@ -1257,11 +1257,7 @@ impl Vfx {
             if alpha < 8 {
                 continue;
             }
-            let rgb = if arena_mode {
-                TankColors::arena_slot(seg.owner).turret
-            } else {
-                TankColors::player_for(seg.owner, tank_count, laika).turret
-            };
+            let rgb = TankColors::for_tank(snapshot, seg.owner, laika, arena_mode).turret;
             let from = translated(seg.from, origin);
             let to = translated(seg.to, origin);
             if let Some(path) = polyline(&[from, to], false) {
@@ -1279,13 +1275,15 @@ impl Vfx {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_clouds(
         &self,
         canvas: &mut Canvas<'_>,
+        snapshot: &RenderSnapshot,
         origin: Point,
         ground: bool,
-        tank_count: usize,
         laika: bool,
+        arena_mode: bool,
     ) {
         for cloud in self
             .clouds
@@ -1295,7 +1293,7 @@ impl Vfx {
             let center = translated(cloud.position, origin);
             let alpha = opacity(cloud.alpha);
             let rgb = cloud.team_target.map_or(cloud.rgb, |id| {
-                TankColors::player_for(id, tank_count, laika).turret
+                TankColors::for_tank(snapshot, id, laika, arena_mode).turret
             });
             if cloud.style.soft {
                 canvas.radial_disc(
@@ -1323,22 +1321,24 @@ impl Vfx {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_particles(
         &self,
         canvas: &mut Canvas<'_>,
+        snapshot: &RenderSnapshot,
         origin: Point,
         unit: f64,
         laika: bool,
-        tank_count: usize,
+        arena_mode: bool,
     ) {
-        self.draw_clouds(canvas, origin, false, tank_count, laika);
+        self.draw_clouds(canvas, snapshot, origin, false, laika, arena_mode);
         for spark in &self.sparks {
             let center = translated(spark.position, origin);
             let life = 1.0 - f64::from(spark.age) / f64::from(spark.lifetime);
             let radius = spark.radius * (0.45 + life * 0.55);
             let (rgb, alpha) = match spark.color {
                 SparkColor::Team(owner) => (
-                    TankColors::player_for(owner, tank_count, laika).turret,
+                    TankColors::for_tank(snapshot, owner, laika, arena_mode).turret,
                     118.0,
                 ),
                 SparkColor::Charcoal => (0x19181B, 118.0),
@@ -1362,7 +1362,7 @@ impl Vfx {
                 .corners
                 .map(|p| local(center, fragment.angle, unit, p.x, p.y));
             let rgb =
-                TankColors::player_for(fragment.owner, tank_count, laika).debris(fragment.track);
+                TankColors::for_tank(snapshot, fragment.owner, laika, arena_mode).debris(fragment.track);
             if let Some(path) = polyline(&points, true) {
                 let alpha = opacity(fragment.alpha);
                 canvas.fill(&path, rgb, alpha);
@@ -1625,7 +1625,7 @@ impl Canvas<'_> {
         self.stroke(path, turret, 255, &beam_style((2.2 * unit).max(1.8)));
     }
 
-    pub(super) fn aimers(&mut self, frame: RenderFrame<'_>, origin: Point, laika: bool) {
+    pub(super) fn aimers(&mut self, frame: RenderFrame<'_>, origin: Point, laika: bool, arena_mode: bool) {
         let snapshot = frame.snapshot;
         let unit = snapshot.scale() / 50.0;
         for mark in snapshot.aimers() {
@@ -1649,7 +1649,7 @@ impl Canvas<'_> {
                 self.stroke(&path, BLACK, 92, &beam_style((2.7 * unit).max(2.3)));
                 self.stroke(
                     &path,
-                    TankColors::player_for(mark.owner, snapshot.tanks().len(), laika).turret,
+                    TankColors::for_tank(snapshot, mark.owner, laika, arena_mode).turret,
                     255,
                     &beam_style((1.75 * unit).max(1.5)),
                 );
@@ -1657,23 +1657,22 @@ impl Canvas<'_> {
         }
     }
 
-    pub(super) fn lasers(&mut self, snapshot: &RenderSnapshot, origin: Point, laika: bool) {
+    pub(super) fn lasers(&mut self, snapshot: &RenderSnapshot, origin: Point, laika: bool, arena_mode: bool) {
         let unit = snapshot.scale() / 50.0;
-        let count = snapshot.tanks().len();
         for beam in snapshot.lasers() {
             let points: Vec<_> = beam.points.iter().map(|&p| translated(p, origin)).collect();
             if let Some(path) = polyline(&points, false) {
                 self.laser_stroke(
                     &path,
                     unit,
-                    TankColors::player_for(beam.owner, count, laika).turret,
+                    TankColors::for_tank(snapshot, beam.owner, laika, arena_mode).turret,
                     76,
                 );
             }
         }
     }
 
-    pub(super) fn shields(&mut self, frame: RenderFrame<'_>, origin: Point, laika: bool) {
+    pub(super) fn shields(&mut self, frame: RenderFrame<'_>, origin: Point, laika: bool, arena_mode: bool) {
         for &equipment in frame.snapshot.equipment() {
             let EquipmentSnapshot::Shield {
                 owner,
@@ -1699,7 +1698,7 @@ impl Canvas<'_> {
             // 严格对齐 core_4399/06_weapons_and_equipment/eq_shield.as：
             // 两层 30% alpha 队色圆盘叠加（等效约 51% 透明红盘）+ 单条向外扩散的 80% 白色环形波，
             // 无原版不存在的四象限青色外框弧。
-            let tint = TankColors::player_for(owner, frame.snapshot.tanks().len(), laika).turret;
+            let tint = TankColors::for_tank(frame.snapshot, owner, laika, arena_mode).turret;
             let strength = if impacts_left == 0 { 0.62 } else { 1.0 };
             let alpha = |value: u8| (f64::from(value) * strength).round() as u8;
             let unit = frame.snapshot.scale() / 50.0;
@@ -1863,7 +1862,7 @@ impl Canvas<'_> {
         }
     }
 
-    pub(super) fn toro_trails(&mut self, snapshot: &RenderSnapshot, origin: Point, laika: bool) {
+    pub(super) fn toro_trails(&mut self, snapshot: &RenderSnapshot, origin: Point, laika: bool, arena_mode: bool) {
         let unit = snapshot.scale() / 50.0;
         for trail in snapshot.toro_trails().iter().rev() {
             let [a, b, c, d] = trail.corners;
@@ -1875,7 +1874,7 @@ impl Canvas<'_> {
             if alpha == 0 {
                 continue;
             }
-            let rgb = TankColors::player_for(trail.owner, snapshot.tanks().len(), laika).energy;
+            let rgb = TankColors::for_tank(snapshot, trail.owner, laika, arena_mode).energy;
             for (back, front, side) in [(a, b, -1.0), (d, c, 1.0)] {
                 let back = translated(back, origin);
                 let front = translated(front, origin);
@@ -1895,10 +1894,10 @@ impl Canvas<'_> {
         }
     }
 
-    pub(super) fn death_rays(&mut self, snapshot: &RenderSnapshot, origin: Point, laika: bool) {
+    pub(super) fn death_rays(&mut self, snapshot: &RenderSnapshot, origin: Point, laika: bool, arena_mode: bool) {
         let unit = snapshot.scale() / 50.0;
         for ray in snapshot.death_rays() {
-            let rgb = TankColors::player_for(ray.owner, snapshot.tanks().len(), laika).energy;
+            let rgb = TankColors::for_tank(snapshot, ray.owner, laika, arena_mode).energy;
             let center = translated(ray.origin, origin);
             if ray.charge_radius > 0.0 {
                 // 对齐 death_ray.as:104-135：15 帧蓄力期间炮口亮白+队色脉冲能量球与聚能电弧
@@ -2031,7 +2030,7 @@ impl Canvas<'_> {
         }
     }
 
-    pub(super) fn remote_waves(&mut self, frame: RenderFrame<'_>, origin: Point, laika: bool) {
+    pub(super) fn remote_waves(&mut self, frame: RenderFrame<'_>, origin: Point, laika: bool, arena_mode: bool) {
         let snapshot = frame.snapshot;
         let unit = snapshot.scale() / 50.0;
         for signal in snapshot.remote_signals() {
@@ -2055,7 +2054,7 @@ impl Canvas<'_> {
                 });
             let from = translated(source, origin);
             let to = translated(target, origin);
-            let rgb = TankColors::player_for(signal.owner, snapshot.tanks().len(), laika).energy;
+            let rgb = TankColors::for_tank(snapshot, signal.owner, laika, arena_mode).energy;
             let heading = delta(to, from);
             let angle = heading.y.atan2(heading.x);
             // 严格对齐新反编译的 DefineSprite_266_rCSignal.as L45-L199：
@@ -2608,7 +2607,7 @@ mod tests {
                 scene: &mut scene,
                 transform: Transform::from_scale(2.0, 2.0),
             };
-            canvas.shields(RenderFrame::still(snapshot), arena_origin(snapshot), false);
+            canvas.shields(RenderFrame::still(snapshot), arena_origin(snapshot), false, false);
             scene
         };
         let idle = raster(&charged);

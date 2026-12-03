@@ -86,6 +86,20 @@ impl TankColors {
         }
     }
 
+    pub(super) fn for_tank(snapshot: &RenderSnapshot, id: usize, laika: bool, arena_mode: bool) -> Self {
+        if arena_mode {
+            match snapshot.tanks().get(id).and_then(|t| t.team) {
+                Some(1) => Self::arena_slot(0), // 红队
+                Some(2) => Self::arena_slot(2), // 蓝队
+                Some(3) => Self::arena_slot(1), // 绿队
+                Some(4) => Self::arena_slot(7), // 黄队
+                _ => Self::arena_slot(id),
+            }
+        } else {
+            Self::player_for(id, snapshot.tanks().len(), laika)
+        }
+    }
+
     pub(super) fn debris(self, track: bool) -> u32 {
         // 对齐 02_main_loop_and_maze.as:812-813,984-991：
         // pNtrac 即车身基色 baseColor，pNturc 即炮塔色 turretColor（红/绿/蓝车两者同色，Laika 为深灰+浅灰）。

@@ -95,15 +95,15 @@
    ```bash
    cargo run --release -p tank_arena -- \
      --tanks 8 --rounds 5 --seed 2026 \
-     --bot "python3 bots/sample_hunter_bot.py" \
-     --bot "python3 bots/sample_dodger_bot.py" \
+     --bot "python3 bots/my_bot.py" \
+     --bot "python3 bots/my_bot_v2.py" \
      --replay match.ttrep \
      --telemetry match.telemetry.json
    ```
 2. **120Hz 可视化观战 / 人机对战**：
    ```bash
    # 启动 8 车大地图竞技场并挂载你的 Bot
-   cargo run --release -p tank_debug_app -- --arena 8 --bot "python3 bots/sample_hunter_bot.py"
+   cargo run --release -p tank_debug_app -- --arena 8 --bot "python3 bots/my_bot.py"
    # 精确回放已保存的 .ttrep 录像（按 T 开关全飞行物轨迹）
    cargo run --release -p tank_debug_app -- --replay match.ttrep
    ```

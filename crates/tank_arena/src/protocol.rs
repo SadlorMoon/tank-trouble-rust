@@ -73,8 +73,9 @@ pub fn encode_tick_observation(snapshot: &RenderSnapshot, slot: TankId) -> Strin
         }
         let _ = write!(
             s,
-            "{{\"id\":{},\"x\":{:.2},\"y\":{:.2},\"angle\":{:.2},\"alive\":{},\"weapon\":\"{}\",\"live_bullets\":{},\"locked\":{},\"score\":{}}}",
+            "{{\"id\":{},\"team\":{},\"x\":{:.2},\"y\":{:.2},\"angle\":{:.2},\"alive\":{},\"weapon\":\"{}\",\"live_bullets\":{},\"locked\":{},\"score\":{}}}",
             t.id,
+            t.team.map_or_else(|| "null".to_string(), |tm| tm.to_string()),
             t.pose.position.x,
             t.pose.position.y,
             t.pose.angle_deg,

@@ -14,6 +14,7 @@ use crate::{
 #[derive(Clone, Debug, PartialEq)]
 pub struct TankSnapshot {
     pub id: TankId,
+    pub team: Option<u8>,
     pub pose: TankPose,
     pub alive: bool,
     pub score: u64,
@@ -112,6 +113,7 @@ impl RenderSnapshot {
                 let [hull, turret] = tank.hitbox_corners();
                 TankSnapshot {
                     id: tank.id(),
+                    team: battle.teams().get(tank.id()).copied().flatten(),
                     pose: tank.pose(),
                     alive: tank.is_alive(),
                     score: battle.scores()[tank.id()],

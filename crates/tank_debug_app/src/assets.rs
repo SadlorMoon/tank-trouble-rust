@@ -99,6 +99,20 @@ impl Team {
     pub fn arena_slot(id: usize) -> Self {
         Self(id % COLORS.len())
     }
+
+    pub fn for_tank(snapshot: &tank_core::RenderSnapshot, id: usize, laika: bool, arena_mode: bool) -> Self {
+        if arena_mode {
+            match snapshot.tanks().get(id).and_then(|t| t.team) {
+                Some(1) => Self(0), // 红队
+                Some(2) => Self(2), // 蓝队
+                Some(3) => Self(1), // 绿队
+                Some(4) => Self(7), // 黄队
+                _ => Self::arena_slot(id),
+            }
+        } else {
+            Self::player_for(id, snapshot.tanks().len(), laika)
+        }
+    }
 }
 
 type TeamSprites = [Sprite; COLORS.len()];

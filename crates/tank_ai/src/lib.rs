@@ -625,7 +625,7 @@ impl RoundMemory {
             .filter(|tank| {
                 tank.alive
                     && tank.id != id
-                    && !(snapshot.tanks().len() == 6 && (tank.id < 3) == (id < 3))
+                    && !same_team(snapshot, id, tank.id)
             })
             .map(|tank| {
                 let velocity = self
@@ -983,4 +983,13 @@ fn gatling_shot_due(held: u32) -> bool {
 fn try_to_retaliate(fire: &FireControl<'_>, pose: TankPose) -> bool {
     fire.check_bullet_path(pose)
         .map_or(false, |eta| eta <= 28.0)
+}
+
+fn same_team(snapshot: &RenderSnapshot, a: TankId, b: TankId) -> bool {
+    let ta = snapshot.tanks().get(a).and_then(|t| t.team);
+    let tb = snapshot.tanks().get(b).and_then(|t| t.team);
+    if ta.is_some() || tb.is_some() {
+        return ta.is_some() && ta == tb;
+    }
+    snapshot.tanks().len() == 6 && (a < 3) == (b < 3)
 }
