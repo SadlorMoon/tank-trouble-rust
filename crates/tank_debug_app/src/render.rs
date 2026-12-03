@@ -299,7 +299,7 @@ impl Frame {
         if (dx, dy) == (0, 0) {
             scene.data_mut().copy_from_slice(background.data());
         } else {
-            scene.fill(color(PAGE, 255));
+            scene.fill(color(if self.arena_mode { 0x111722 } else { PAGE }, 255));
             scene.draw_pixmap(
                 dx,
                 dy,

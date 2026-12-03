@@ -243,6 +243,9 @@ struct LaunchConfig {
     delay_ticks: usize,
     seat_specs: Vec<SeatSpec>,
     render_png: Option<PathBuf>,
+    render_seq_dir: Option<PathBuf>,
+    seq_step: usize,
+    demo_weapons: bool,
     render_frames: usize,
     render_menu_tab: Option<MenuTab>,
 }
@@ -267,6 +270,9 @@ where
         delay_ticks: 0,
         seat_specs: Vec::new(),
         render_png: None,
+        render_seq_dir: None,
+        seq_step: 25,
+        demo_weapons: false,
         render_frames: 180,
         render_menu_tab: None,
     };
@@ -334,6 +340,16 @@ where
             if let Some(val) = iter.next() {
                 cfg.render_png = Some(PathBuf::from(val.as_ref()));
             }
+        } else if s == "--render-seq" {
+            if let Some(val) = iter.next() {
+                cfg.render_seq_dir = Some(PathBuf::from(val.as_ref()));
+            }
+        } else if s == "--seq-step" {
+            if let Some(val) = iter.next() {
+                cfg.seq_step = val.as_ref().parse::<usize>().unwrap_or(25).max(1);
+            }
+        } else if s == "--demo-weapons" {
+            cfg.demo_weapons = true;
         } else if s == "--seat" {
             if let Some(val) = iter.next() {
                 if let Some(kind) = SeatSpec::parse_cli(val.as_ref()) {
@@ -612,15 +628,36 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let mut mouse_mode = launch.mouse_mode;
 
-    // Optional headless PNG export mode (for automated visual verification / thumbnail capture)
-    if let Some(ref png_path) = launch.render_png {
+    // Optional headless PNG / dynamic multi-frame sequence export (for automated dynamic visual QA)
+    if launch.render_png.is_some() || launch.render_seq_dir.is_some() {
+        if let Some(ref dir) = launch.render_seq_dir {
+            std::fs::create_dir_all(dir)?;
+        }
+        if launch.demo_weapons {
+            let pool = [
+                WeaponKind::Laser,
+                WeaponKind::Frag,
+                WeaponKind::Gatling,
+                WeaponKind::Homing,
+                WeaponKind::DeathRay,
+                WeaponKind::Mine,
+            ];
+            for id in 0..battle.tanks().len() {
+                battle.debug_set_weapon(id, pool[id % pool.len()]);
+                if id % 2 == 0 {
+                    battle.set_equipment(id, Some(EquipmentKind::Shield));
+                }
+            }
+            battle.debug_spawn_crate();
+            battle.debug_spawn_crate();
+        }
         let mut frame = Frame::new()?;
         if is_arena {
             frame.set_arena_mode(true);
             frame.set_show_trails(true);
         }
         let mut snapshots = Snapshots::new(&battle);
-        for _ in 0..launch.render_frames {
+        for step_idx in 0..launch.render_frames {
             let tank_count = battle.tanks().len();
             let inputs = if let Some(ref rep) = replay_data {
                 if let Some(frame_in) = rep.tick_inputs(replay_cursor) {
@@ -660,8 +697,24 @@ fn main() -> Result<(), Box<dyn Error>> {
                         .map(|r| (replay_cursor, r.tick_count())),
                 });
             }
-            let out_sz = if is_arena { (1920, 1080) } else { (WIDTH * 2, HEIGHT * 2) };
-            frame.draw(snapshots.frame(1.0), false, None, out_sz)?;
+            let out_sz = if is_arena { (1280, 720) } else { (WIDTH * 2, HEIGHT * 2) };
+            let kb_default = Keyboard::default();
+            frame.draw_with_unified_menu(
+                snapshots.frame(1.0),
+                false,
+                None,
+                None,
+                &unified_menu,
+                kb_default.player_keys(),
+                out_sz,
+            )?;
+            if let Some(ref dir) = launch.render_seq_dir {
+                let tick_num = step_idx + 1;
+                if tick_num % launch.seq_step == 0 {
+                    let seq_path = dir.join(format!("frame_{tick_num:04}.png"));
+                    frame.save_png(&seq_path)?;
+                }
+            }
         }
         if let Some(tab) = launch.render_menu_tab {
             unified_menu.open = true;
@@ -674,11 +727,16 @@ fn main() -> Result<(), Box<dyn Error>> {
                 None,
                 &unified_menu,
                 kb.player_keys(),
-                if is_arena { (1920, 1080) } else { (WIDTH * 2, HEIGHT * 2) },
+                if is_arena { (1280, 720) } else { (WIDTH * 2, HEIGHT * 2) },
             )?;
         }
-        frame.save_png(png_path)?;
-        println!("Saved headless render: {}", png_path.display());
+        if let Some(ref png_path) = launch.render_png {
+            frame.save_png(png_path)?;
+            println!("Saved headless render: {}", png_path.display());
+        }
+        if let Some(ref dir) = launch.render_seq_dir {
+            println!("Saved headless sequence in: {}", dir.display());
+        }
         return Ok(());
     }
     let mut pacing = if launch.native_25hz {
