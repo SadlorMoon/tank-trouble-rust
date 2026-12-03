@@ -1,6 +1,7 @@
 name: Windows Server 2016 desktop validation
 
 on:
+  push:
   workflow_dispatch:
     inputs:
       run_tests:
@@ -15,12 +16,8 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: win2016-rdp
-
 jobs:
   validate:
-    if: github.ref == 'refs/heads/dev-arena'
     runs-on: tank-win2016-rdp
     timeout-minutes: 45
     defaults:
@@ -49,7 +46,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run workspace tests
-        if: inputs.run_tests
+        if: github.event_name == 'push' || inputs.run_tests
         run: |
           cargo test --locked --workspace --no-fail-fast
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -58,25 +55,7 @@ jobs:
         if: inputs.preview
         run: |
           Add-Type -AssemblyName System.Drawing
-          Add-Type @'
-          using System;
-          using System.Runtime.InteropServices;
-
-          public static class WindowCapture
-          {
-              [StructLayout(LayoutKind.Sequential)]
-              public struct Rect
-              {
-                  public int Left, Top, Right, Bottom;
-              }
-
-              [DllImport("user32.dll")]
-              public static extern bool GetWindowRect(IntPtr window, out Rect rect);
-
-              [DllImport("user32.dll")]
-              public static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
-          }
-          '@
+          Add-Type -AssemblyName System.Windows.Forms
 
           $output = Join-Path $env:RUNNER_TEMP "tank-preview-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           New-Item -ItemType Directory -Path $output | Out-Null
@@ -97,26 +76,16 @@ jobs:
             }
 
             Start-Sleep -Seconds 2
-            $window = $process.MainWindowHandle
-            $rect = New-Object -TypeName 'WindowCapture+Rect'
-            if (-not [WindowCapture]::GetWindowRect($window, [ref]$rect)) {
-              throw 'Could not read the debug window dimensions.'
-            }
-            $bitmap = [Drawing.Bitmap]::new(($rect.Right - $rect.Left), ($rect.Bottom - $rect.Top))
+            $bounds = [Windows.Forms.SystemInformation]::VirtualScreen
+            $bitmap = [Drawing.Bitmap]::new($bounds.Width, $bounds.Height)
             try {
               $graphics = [Drawing.Graphics]::FromImage($bitmap)
               try {
-                $dc = $graphics.GetHdc()
-                try {
-                  $captured = [WindowCapture]::PrintWindow($window, $dc, 2)
-                } finally {
-                  $graphics.ReleaseHdc($dc)
-                }
+                $graphics.CopyFromScreen($bounds.Location, [Drawing.Point]::Empty, $bounds.Size)
               } finally {
                 $graphics.Dispose()
               }
-              if (-not $captured) { throw 'Windows could not capture the debug app window.' }
-              $bitmap.Save((Join-Path $output 'tank-debug.png'), [Drawing.Imaging.ImageFormat]::Png)
+              $bitmap.Save((Join-Path $output 'rdp-desktop.png'), [Drawing.Imaging.ImageFormat]::Png)
             } finally {
               $bitmap.Dispose()
             }
