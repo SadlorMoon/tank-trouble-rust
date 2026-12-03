@@ -87,17 +87,19 @@ impl Mode {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum RenderPacing {
     #[default]
     Interpolated,
+    Interpolated120,
     Native,
 }
 
 impl RenderPacing {
     fn toggle(&mut self) {
         *self = match self {
-            Self::Interpolated => Self::Native,
+            Self::Interpolated => Self::Interpolated120,
+            Self::Interpolated120 => Self::Native,
             Self::Native => Self::Interpolated,
         };
     }
@@ -105,6 +107,7 @@ impl RenderPacing {
     fn fps(self) -> usize {
         match self {
             Self::Interpolated => 60,
+            Self::Interpolated120 => 120,
             Self::Native => TICK_HZ as usize,
         }
     }
@@ -112,13 +115,16 @@ impl RenderPacing {
     fn label(self) -> &'static str {
         match self {
             Self::Interpolated => "60Hz插值",
+            Self::Interpolated120 => "120Hz插值",
             Self::Native => "25Hz原生",
         }
     }
 
     fn alpha(self, accumulated: Duration) -> f64 {
         match self {
-            Self::Interpolated => accumulated.div_duration_f64(TICK_DURATION).min(1.0),
+            Self::Interpolated | Self::Interpolated120 => {
+                accumulated.div_duration_f64(TICK_DURATION).min(1.0)
+            }
             Self::Native => 1.0,
         }
     }
@@ -220,6 +226,7 @@ struct LaunchConfig {
     mode: GameMode,
     seed: Option<u64>,
     native_25hz: bool,
+    fps_120hz: bool,
     classic_ai_pool: bool,
     is_3v3: bool,
 }
@@ -233,6 +240,7 @@ where
         mode: GameMode::LocalTwo,
         seed: None,
         native_25hz: false,
+        fps_120hz: false,
         classic_ai_pool: false,
         is_3v3: false,
     };
@@ -244,6 +252,10 @@ where
             cfg.is_3v3 = true;
         } else if s == "--native-25hz" {
             cfg.native_25hz = true;
+            cfg.fps_120hz = false;
+        } else if s == "--120hz" || s == "--fps=120" {
+            cfg.fps_120hz = true;
+            cfg.native_25hz = false;
         } else if s == "--classic-ai-pool" {
             cfg.classic_ai_pool = true;
         } else if s == "--ai-ffa" {
@@ -286,6 +298,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut bots = bots_for_game_mode(mode, menu.preferences().battle_settings());
     let mut pacing = if launch.native_25hz {
         RenderPacing::Native
+    } else if launch.fps_120hz {
+        RenderPacing::Interpolated120
     } else {
         RenderPacing::default()
     };
@@ -786,6 +800,11 @@ mod tests {
         assert_eq!(pacing.alpha(TICK_DURATION / 2), 0.5);
         assert_eq!(pacing.alpha(TICK_DURATION * 2), 1.0);
         pacing.toggle();
+        assert_eq!(pacing.fps(), 120);
+        assert_eq!(pacing.alpha(TICK_DURATION / 2), 0.5);
+        assert!(window_title(Mode::LaikaDuel, pacing, false, false)
+            .contains("[双Laika] [120Hz插值]"));
+        pacing.toggle();
         assert_eq!(pacing.fps(), 25);
         assert_eq!(pacing.alpha(Duration::ZERO), 1.0);
         assert_eq!(pacing.alpha(TICK_DURATION / 2), 1.0);
@@ -793,6 +812,8 @@ mod tests {
             .contains("[双Laika] [25Hz原生] [随机道具乱斗]"));
         pacing.toggle();
         assert_eq!(pacing.fps(), 60);
+        let cfg = parse_launch_config(["tank_debug_app", "--120hz"]);
+        assert!(cfg.fps_120hz && !cfg.native_25hz);
     }
 
     #[test]
