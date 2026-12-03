@@ -524,13 +524,19 @@ fn default_seats_for_launch(launch: &LaunchConfig) -> Vec<SeatSpec> {
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn fullscreen_arena_size() -> (usize, usize) {
+    use std::ffi::c_void;
+
     #[link(name = "user32")]
     extern "system" {
+        fn SetProcessDpiAwarenessContext(context: *mut c_void) -> i32;
         fn GetSystemMetrics(index: i32) -> i32;
     }
-    let w = unsafe { GetSystemMetrics(0) }.max(1280) as usize;
-    let h = unsafe { GetSystemMetrics(1) }.max(720) as usize;
-    (w, h)
+    // 必须在创建窗口前开启 Per-Monitor V2 DPI 感知，以 1:1 物理像素渲染，避免 Windows DWM 缩放导致全屏模糊。
+    let (w, h) = unsafe {
+        SetProcessDpiAwarenessContext(-4_isize as *mut c_void);
+        (GetSystemMetrics(0), GetSystemMetrics(1))
+    };
+    (w.max(1280) as usize, h.max(720) as usize)
 }
 
 #[cfg(not(target_os = "windows"))]
