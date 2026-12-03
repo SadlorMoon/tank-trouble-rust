@@ -1,13 +1,16 @@
 //! 高效双轨对局存储：
 //! 1. `.ttrep` 确定性输入回放（每 tick 每车仅 1 字节位掩码，16 车 60 秒约 24 KB）；
-//! 2. `.telemetry.json` AI 复盘摘要（击杀/自杀/阵亡前快照，供 AI 自我改进代码）。
+//! 2. `.telemetry.json` AI 复盘摘要（击杀/自杀/致死威胁/活跃度/超时与 stderr 报错，供 AI 自我改进代码）。
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use tank_core::{Hit, MazeOptions, RenderSnapshot, TankId, TankInput};
+use tank_core::{
+    EquipmentSnapshot, Hit, MazeOptions, ProjectileKind, RenderSnapshot, TankId, TankInput,
+    WeaponKind,
+};
 
 pub fn encode_input_byte(input: TankInput) -> u8 {
     u8::from(input.forward)
@@ -133,6 +136,93 @@ impl ArenaReplay {
     }
 }
 
+fn weapon_label(w: WeaponKind) -> &'static str {
+    match w {
+        WeaponKind::Bullet => "bullet",
+        WeaponKind::Laser => "laser",
+        WeaponKind::Frag => "frag",
+        WeaponKind::Gatling => "gatling",
+        WeaponKind::Homing => "homing",
+        WeaponKind::RcMissile => "rc_missile",
+        WeaponKind::DeathRay => "death_ray",
+        WeaponKind::Mine => "mine",
+    }
+}
+
+fn projectile_label(k: ProjectileKind) -> &'static str {
+    match k {
+        ProjectileKind::FragBomb => "frag_bomb",
+        ProjectileKind::Fragment => "fragment",
+        ProjectileKind::Gatling => "gatling",
+        ProjectileKind::Homing => "homing",
+        ProjectileKind::RcMissile => "rc_missile",
+    }
+}
+
+fn equipment_owner(eq: &EquipmentSnapshot) -> TankId {
+    match *eq {
+        EquipmentSnapshot::Shield { owner, .. } | EquipmentSnapshot::ElToro { owner, .. } => owner,
+    }
+}
+
+fn nearest_threat(snapshot: &RenderSnapshot, vx: f64, vy: f64) -> (&'static str, Option<f64>) {
+    let mut best_kind = "unknown";
+    let mut best_d2 = f64::INFINITY;
+    let mut consider = |kind: &'static str, x: f64, y: f64| {
+        let dx = x - vx;
+        let dy = y - vy;
+        let d2 = dx * dx + dy * dy;
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_kind = kind;
+        }
+    };
+    for b in snapshot.bullets() {
+        consider("bullet", b.position.x, b.position.y);
+    }
+    for p in snapshot.projectiles() {
+        consider(projectile_label(p.kind), p.position.x, p.position.y);
+    }
+    for m in snapshot.mines() {
+        consider("mine", m.position.x, m.position.y);
+    }
+    for l in snapshot.lasers() {
+        for pt in &l.points {
+            consider("laser", pt.x, pt.y);
+        }
+    }
+    for d in snapshot.death_rays() {
+        if d.warmup_left == 0 {
+            for pt in &d.points {
+                consider("death_ray", pt.x, pt.y);
+            }
+        }
+    }
+    if best_d2.is_finite() {
+        (best_kind, Some(best_d2.sqrt()))
+    } else {
+        ("unknown", None)
+    }
+}
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug)]
 pub struct KillRecord {
     pub tick: u64,
@@ -142,6 +232,11 @@ pub struct KillRecord {
     pub suicide: bool,
     pub pre_death_bullets: usize,
     pub victim_pos: [f64; 2],
+    pub victim_angle: f64,
+    pub killer_weapon: &'static str,
+    pub victim_weapon: &'static str,
+    pub nearest_threat_kind: &'static str,
+    pub nearest_threat_dist: Option<f64>,
 }
 
 /// 供 AI 自我改进的对局复盘遥测。
@@ -151,6 +246,12 @@ pub struct MatchTelemetry {
     pub deaths: Vec<u64>,
     pub suicides: Vec<u64>,
     pub alive_ticks: Vec<u64>,
+    pub shots_fired: Vec<u64>,
+    pub crates_picked: Vec<u64>,
+    pub idle_ticks: Vec<u64>,
+    pub timeouts: Vec<u64>,
+    pub exit_codes: Vec<Option<i32>>,
+    pub stderr_tails: Vec<Vec<String>>,
     pub events: Vec<KillRecord>,
     recent_bullet_counts: VecDeque<usize>,
 }
@@ -164,15 +265,95 @@ impl MatchTelemetry {
             deaths: vec![0; n],
             suicides: vec![0; n],
             alive_ticks: vec![0; n],
+            shots_fired: vec![0; n],
+            crates_picked: vec![0; n],
+            idle_ticks: vec![0; n],
+            timeouts: vec![0; n],
+            exit_codes: vec![None; n],
+            stderr_tails: vec![Vec::new(); n],
             events: Vec::new(),
             recent_bullet_counts: VecDeque::with_capacity(64),
         }
     }
 
+    pub fn set_bot_diagnostics(
+        &mut self,
+        slot: usize,
+        timeouts: u64,
+        exit_code: Option<i32>,
+        stderr_tail: Vec<String>,
+    ) {
+        if slot < self.timeouts.len() {
+            self.timeouts[slot] = timeouts;
+            self.exit_codes[slot] = exit_code;
+            self.stderr_tails[slot] = stderr_tail;
+        }
+    }
+
     pub fn observe(&mut self, snapshot: &RenderSnapshot, hits: &[Hit]) {
+        self.observe_inner(None, None, snapshot, hits);
+    }
+
+    pub fn observe_with_inputs(
+        &mut self,
+        prev: &RenderSnapshot,
+        inputs: &[TankInput],
+        after: &RenderSnapshot,
+        hits: &[Hit],
+    ) {
+        self.observe_inner(Some(prev), Some(inputs), after, hits);
+    }
+
+    fn observe_inner(
+        &mut self,
+        prev: Option<&RenderSnapshot>,
+        _inputs: Option<&[TankInput]>,
+        snapshot: &RenderSnapshot,
+        hits: &[Hit],
+    ) {
         for t in snapshot.tanks() {
             if t.alive {
                 self.alive_ticks[t.id] += 1;
+            }
+        }
+        if let Some(prev_snap) = prev {
+            if !prev_snap.frozen()
+                && !snapshot.frozen()
+                && prev_snap.round_number() == snapshot.round_number()
+            {
+                for after_t in snapshot.tanks() {
+                    let Some(prev_t) = prev_snap.tanks().get(after_t.id) else {
+                        continue;
+                    };
+                    if !prev_t.alive || !after_t.alive {
+                        continue;
+                    }
+                    let id = after_t.id;
+                    if after_t.live_bullets > prev_t.live_bullets
+                        || (prev_t.weapon != WeaponKind::Bullet
+                            && after_t.weapon == WeaponKind::Bullet)
+                    {
+                        self.shots_fired[id] += 1;
+                    }
+                    let gained_weapon = prev_t.weapon == WeaponKind::Bullet
+                        && after_t.weapon != WeaponKind::Bullet;
+                    let had_eq = prev_snap
+                        .equipment()
+                        .iter()
+                        .any(|e| equipment_owner(e) == id);
+                    let has_eq = snapshot
+                        .equipment()
+                        .iter()
+                        .any(|e| equipment_owner(e) == id);
+                    if gained_weapon || (!had_eq && has_eq) {
+                        self.crates_picked[id] += 1;
+                    }
+                    let dx = after_t.pose.position.x - prev_t.pose.position.x;
+                    let dy = after_t.pose.position.y - prev_t.pose.position.y;
+                    if dx * dx + dy * dy < 0.0025 {
+                        self.idle_ticks[id] += 1;
+                    }
+                }
             }
         }
         let proj_count = snapshot.bullets().len() + snapshot.projectiles().len();
@@ -180,6 +361,7 @@ impl MatchTelemetry {
             self.recent_bullet_counts.pop_front();
         }
         self.recent_bullet_counts.push_back(proj_count);
+        let threat_snap = prev.unwrap_or(snapshot);
         for &h in hits {
             self.deaths[h.victim] += 1;
             let suicide = h.owner == h.victim;
@@ -188,7 +370,20 @@ impl MatchTelemetry {
             } else {
                 self.kills[h.owner] += 1;
             }
-            let pos = snapshot.tanks()[h.victim].pose.position;
+            let victim_pose = threat_snap
+                .tanks()
+                .get(h.victim)
+                .map_or(snapshot.tanks()[h.victim].pose, |t| t.pose);
+            let killer_weapon = threat_snap
+                .tanks()
+                .get(h.owner)
+                .map_or("unknown", |t| weapon_label(t.weapon));
+            let victim_weapon = threat_snap
+                .tanks()
+                .get(h.victim)
+                .map_or("unknown", |t| weapon_label(t.weapon));
+            let (nearest_threat_kind, nearest_threat_dist) =
+                nearest_threat(threat_snap, victim_pose.position.x, victim_pose.position.y);
             self.events.push(KillRecord {
                 tick: snapshot.tick(),
                 round: snapshot.round_number(),
@@ -196,38 +391,59 @@ impl MatchTelemetry {
                 victim: h.victim,
                 suicide,
                 pre_death_bullets: proj_count,
-                victim_pos: [pos.x, pos.y],
+                victim_pos: [victim_pose.position.x, victim_pose.position.y],
+                victim_angle: victim_pose.angle_deg,
+                killer_weapon,
+                victim_weapon,
+                nearest_threat_kind,
+                nearest_threat_dist,
             });
         }
     }
 
     pub fn to_json(&self, scores: &[u64]) -> String {
-        let mut s = String::with_capacity(2048);
+        let mut s = String::with_capacity(4096);
         s.push_str("{\"bots\":[");
         for i in 0..self.bot_names.len() {
             if i > 0 {
                 s.push(',');
             }
+            let exit_str = self.exit_codes[i].map_or_else(|| "null".to_string(), |c| c.to_string());
             let _ = write!(
                 s,
-                "{{\"slot\":{},\"name\":\"{}\",\"score\":{},\"kills\":{},\"deaths\":{},\"suicides\":{},\"alive_ticks\":{}}}",
+                "{{\"slot\":{},\"name\":\"{}\",\"score\":{},\"kills\":{},\"deaths\":{},\"suicides\":{},\"alive_ticks\":{},\"shots_fired\":{},\"crates_picked\":{},\"idle_ticks\":{},\"timeouts\":{},\"exit_code\":{},\"stderr_tail\":[",
                 i,
-                self.bot_names[i],
+                escape_json_str(&self.bot_names[i]),
                 scores.get(i).copied().unwrap_or(0),
                 self.kills[i],
                 self.deaths[i],
                 self.suicides[i],
-                self.alive_ticks[i]
+                self.alive_ticks[i],
+                self.shots_fired[i],
+                self.crates_picked[i],
+                self.idle_ticks[i],
+                self.timeouts[i],
+                exit_str
             );
+            for (j, err_line) in self.stderr_tails[i].iter().enumerate() {
+                if j > 0 {
+                    s.push(',');
+                }
+                let _ = write!(s, "\"{}\"", escape_json_str(err_line));
+            }
+            s.push_str("]}");
         }
         s.push_str("],\"events\":[");
         for (i, ev) in self.events.iter().enumerate() {
             if i > 0 {
                 s.push(',');
             }
+            let dist_str = ev
+                .nearest_threat_dist
+                .map_or_else(|| "null".to_string(), |d| format!("{d:.1}"));
             let _ = write!(
                 s,
-                "{{\"tick\":{},\"round\":{},\"killer\":{},\"victim\":{},\"suicide\":{},\"projectiles_on_field\":{},\"victim_pos\":[{:.1},{:.1}]}}",
+                "{{\"tick\":{},\"round\":{},\"killer\":{},\"victim\":{},\"suicide\":{},\"projectiles_on_field\":{},\"victim_pos\":[{:.1},{:.1}],\"victim_angle\":{:.1},\"killer_weapon\":\"{}\",\"victim_weapon\":\"{}\",\"nearest_threat_kind\":\"{}\",\"nearest_threat_dist\":{}}}",
                 ev.tick,
                 ev.round,
                 ev.killer,
@@ -235,7 +451,12 @@ impl MatchTelemetry {
                 ev.suicide,
                 ev.pre_death_bullets,
                 ev.victim_pos[0],
-                ev.victim_pos[1]
+                ev.victim_pos[1],
+                ev.victim_angle,
+                ev.killer_weapon,
+                ev.victim_weapon,
+                ev.nearest_threat_kind,
+                dist_str
             );
         }
         s.push_str("]}\n");
@@ -244,5 +465,26 @@ impl MatchTelemetry {
 
     pub fn save_json(&self, path: &Path, scores: &[u64]) -> Result<(), String> {
         fs::write(path, self.to_json(scores)).map_err(|e| format!("写入遥测失败: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_escapes_stderr_and_bot_names_safely() {
+        let mut tel = MatchTelemetry::new(vec!["Bot\"A\\1".to_string()]);
+        tel.set_bot_diagnostics(
+            0,
+            7,
+            Some(1),
+            vec!["Traceback:\n  File \"a.py\"".to_string()],
+        );
+        let json = tel.to_json(&[3]);
+        assert!(json.contains("\"name\":\"Bot\\\"A\\\\1\""));
+        assert!(json.contains("\"timeouts\":7"));
+        assert!(json.contains("\"exit_code\":1"));
+        assert!(json.contains("Traceback:\\n  File \\\"a.py\\\""));
     }
 }

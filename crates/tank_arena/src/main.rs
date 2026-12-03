@@ -104,9 +104,21 @@ fn main() {
             }
         }
         replay.push_tick(&inputs);
+        let prev_snapshot = snapshot;
         let report = battle.step(&inputs).expect("step arena");
         snapshot = battle.snapshot();
-        telemetry.observe(&snapshot, &report.hits);
+        telemetry.observe_with_inputs(&prev_snapshot, &inputs, &snapshot, &report.hits);
+    }
+
+    for (slot, bot_opt) in ext_bots.iter_mut().enumerate() {
+        if let Some(bot) = bot_opt.as_mut() {
+            telemetry.set_bot_diagnostics(
+                slot,
+                bot.timeouts,
+                bot.exited_early(),
+                bot.stderr_tail(),
+            );
+        }
     }
 
     let scores = battle.scores();
@@ -120,15 +132,25 @@ fn main() {
     );
     for (slot, name) in bot_names.iter().enumerate() {
         println!(
-            "  [{:2}] {:12} | score={:2} kills={:2} deaths={:2} suicides={:2} alive_ticks={}",
+            "  [{:2}] {:12} | score={:2} kills={:2} deaths={:2} suicides={:2} shots={:3} crates={:2} idle={:4} timeouts={:3} alive_ticks={}",
             slot + 1,
             name,
             scores[slot],
             telemetry.kills[slot],
             telemetry.deaths[slot],
             telemetry.suicides[slot],
+            telemetry.shots_fired[slot],
+            telemetry.crates_picked[slot],
+            telemetry.idle_ticks[slot],
+            telemetry.timeouts[slot],
             telemetry.alive_ticks[slot]
         );
+        if let Some(code) = telemetry.exit_codes[slot] {
+            eprintln!("       [WARN] {name} exited early with code {code}");
+        }
+        for err_line in &telemetry.stderr_tails[slot] {
+            eprintln!("       [stderr] {err_line}");
+        }
     }
     if let Some(path) = replay_path {
         replay.save_to_file(&path).expect("save replay");

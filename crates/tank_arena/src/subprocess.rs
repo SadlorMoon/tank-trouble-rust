@@ -1,9 +1,10 @@
-//! 外部离线战斗程序子进程运行器：Stdio JSON-Line 协议 + 全席位共享帧截止时间 + tick 防串帧 + 公平观测延迟队列。
+//! 外部离线战斗程序子进程运行器：Stdio JSON-Line 协议 + 全席位共享帧截止时间 + tick 防串帧 + stderr 诊断捕获 + 公平观测延迟队列。
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -11,12 +12,15 @@ use tank_core::{RenderSnapshot, TankId, TankInput};
 
 use crate::protocol::{encode_round_start, encode_tick_observation, parse_action_with_tick};
 
+const STDERR_TAIL_LIMIT: usize = 20;
+
 pub struct SubprocessBot {
     name: String,
     slot: TankId,
     child: Child,
     stdin: ChildStdin,
     rx: Receiver<String>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
     timeout: Duration,
     delay_ticks: usize,
     obs_queue: VecDeque<(u64, String)>,
@@ -40,7 +44,7 @@ impl SubprocessBot {
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("无法启动外部 Bot `{command_line}`: {e}"))?;
         let stdin = child
@@ -51,6 +55,25 @@ impl SubprocessBot {
             .stdout
             .take()
             .ok_or_else(|| "无法获取子进程 stdout".to_string())?;
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LIMIT)));
+        if let Some(stderr) = child.stderr.take() {
+            let tail_ref = Arc::clone(&stderr_tail);
+            thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(mut buf) = tail_ref.lock() {
+                        if buf.len() >= STDERR_TAIL_LIMIT {
+                            buf.pop_front();
+                        }
+                        buf.push_back(trimmed.to_string());
+                    }
+                }
+            });
+        }
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
@@ -66,6 +89,7 @@ impl SubprocessBot {
             child,
             stdin,
             rx,
+            stderr_tail,
             timeout: Duration::from_millis(timeout_ms.max(1)),
             delay_ticks,
             obs_queue: VecDeque::new(),
@@ -76,6 +100,23 @@ impl SubprocessBot {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// 返回子进程最近捕获的若干行 stderr 报错信息（便于黑盒 Bot 调试）。
+    pub fn stderr_tail(&self) -> Vec<String> {
+        self.stderr_tail
+            .lock()
+            .map(|buf| buf.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// 若子进程在对局结束前已提前退出/崩溃，返回其退出码。
+    pub fn exited_early(&mut self) -> Option<i32> {
+        self.child
+            .try_wait()
+            .ok()
+            .flatten()
+            .map(|status| status.code().unwrap_or(-1))
     }
 
     /// 阶段 1：向子进程异步写入本帧观测（不阻塞等待），返回本次实际下发的观测 tick。
