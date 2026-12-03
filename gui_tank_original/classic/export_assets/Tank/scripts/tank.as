@@ -1,1 +1,0 @@
-Object.registerClass("tank",Tank);
