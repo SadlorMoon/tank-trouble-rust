@@ -718,19 +718,22 @@ impl Canvas<'_> {
             let t = |(x, y)| local(center, projectile.angle_deg, unit, x, y);
             let team =
                 TankColors::player_for(projectile.owner, snapshot.tanks().len(), laika).turret;
-            if let Some(sprite) = skin
-                .filter(|_| projectile.kind != ProjectileKind::Fragment)
-                .and_then(|skin| {
-                    skin.projectile(
-                        projectile.kind,
-                        Team::player_for(projectile.owner, snapshot.tanks().len(), laika),
-                    )
-                })
-            {
+            if let Some(sprite) = skin.and_then(|skin| {
+                skin.projectile(
+                    projectile.kind,
+                    Team::player_for(projectile.owner, snapshot.tanks().len(), laika),
+                )
+            }) {
+                // 对齐 frag_bomb.as:38-39 & mine.as:31-32：破片精灵按 170% * (SCALE / 50) 缩放。
+                let sprite_scale = if projectile.kind == ProjectileKind::Fragment {
+                    1.7 * unit
+                } else {
+                    unit
+                };
                 self.sprite(
                     sprite,
                     TankPose::new(center, projectile.angle_deg),
-                    unit,
+                    sprite_scale,
                     projectile.opacity,
                 );
                 continue;
@@ -742,15 +745,15 @@ impl Canvas<'_> {
                     self.circle(t((0.0, -1.3)), 0.75 * unit, WHITE, 255);
                 }
                 ProjectileKind::Fragment => {
-                    let opacity = (225.0 * projectile.opacity) as u8;
+                    let opacity = (240.0 * projectile.opacity) as u8;
                     self.silhouette(
-                        &[(-0.4, -1.95), (0.95, -0.5), (0.3, 1.55), (-0.85, 0.55)].map(t),
-                        0x332C35,
+                        &[(-0.7, -3.3), (1.6, -0.85), (0.5, 2.65), (-1.45, 0.95)].map(t),
+                        0x222026,
                         opacity,
                         0.0,
                     );
                     self.silhouette(
-                        &[(-0.4, -1.95), (0.95, -0.5), (-0.24, 0.45)].map(t),
+                        &[(-0.7, -3.3), (1.6, -0.85), (-0.4, 0.75)].map(t),
                         team,
                         opacity,
                         0.0,

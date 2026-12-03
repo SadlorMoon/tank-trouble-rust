@@ -111,12 +111,18 @@ pub(super) fn turret_variant(
                 "death_ray_fire_10",
                 "death_ray_fire_11",
             ];
-            use tank_core::special::DEATHRAYLIFETIME;
+            use tank_core::special::DEATHRAYWARMUPTIME;
+            // 对齐 02_main_loop_and_maze.as:1405：fireDeathRay 在蓄力开始当帧即调用 owner.turret.play()，
+            // 蓄力期播放第 21..31 帧（death_ray_fire_01..11），光束激活期间保持末帧。
             let ray = snapshot
                 .death_rays()
                 .iter()
-                .find(|ray| ray.owner == tank.id && !ray.points.is_empty())?;
-            let elapsed = (DEATHRAYLIFETIME - 1).saturating_sub(ray.active_left) as usize;
+                .find(|ray| ray.owner == tank.id)?;
+            let elapsed = if ray.warmup_left > 0 {
+                DEATHRAYWARMUPTIME.saturating_sub(ray.warmup_left) as usize
+            } else {
+                FIRING.len() - 1
+            };
             Some(FIRING[elapsed.min(FIRING.len() - 1)])
         }
         _ => None,
