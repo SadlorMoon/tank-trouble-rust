@@ -485,6 +485,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tank_arena"
+version = "0.1.0"
+dependencies = [
+ "tank_ai",
+ "tank_core",
+]
+
+[[package]]
 name = "tank_core"
 version = "0.1.0"
 
@@ -494,6 +502,7 @@ version = "0.1.0"
 dependencies = [
  "minifb",
  "tank_ai",
+ "tank_arena",
  "tank_core",
  "tiny-skia",
  "ttf-parser",
