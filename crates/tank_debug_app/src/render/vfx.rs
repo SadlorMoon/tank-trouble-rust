@@ -1733,31 +1733,53 @@ impl Canvas<'_> {
             let rgb = TankColors::player_for(ray.owner, snapshot.tanks().len(), laika).energy;
             let center = translated(ray.origin, origin);
             if ray.charge_radius > 0.0 {
-                // 对齐 death_ray.as:104-135：15 帧蓄力期间炮口亮白+队色能量球脉冲膨胀，清晰可见
-                let pulse = 1.0 - f64::from(ray.warmup_left % 5) / 5.0;
-                let outer = ray.charge_radius * (1.35 + 0.35 * pulse);
+                // 对齐 death_ray.as:104-135：15 帧蓄力期间炮口亮白+队色脉冲能量球与聚能电弧
+                let charge_progress =
+                    (1.0 - f64::from(ray.warmup_left) / f64::from(tank_core::special::DEATHRAYWARMUPTIME))
+                        .clamp(0.15, 1.0);
+                let pulse = 1.0 - f64::from(ray.warmup_left % 4) / 4.0;
+                let base_r = ray.charge_radius.max(3.5 * unit);
+                let outer = base_r * (1.45 + 0.45 * pulse);
                 self.radial_disc(
                     center,
                     outer,
                     &[
                         (0.0, WHITE, 255),
-                        (0.36, WHITE, 240),
-                        (0.58, rgb, 225),
-                        (0.78, rgb, 120),
+                        (0.38, WHITE, 245),
+                        (0.60, rgb, 235),
+                        (0.82, rgb, 130),
                         (1.0, rgb, 0),
                     ],
                 );
-                let ring_alpha = opacity(185.0 * (1.0 - 0.5 * pulse));
+                let ring_alpha = opacity((150.0 + 95.0 * charge_progress) * (1.0 - 0.35 * pulse));
                 self.radial_disc(
                     center,
-                    ray.charge_radius * (0.95 + 0.65 * pulse),
+                    base_r * (1.1 + 0.85 * (1.0 - pulse)),
                     &[
                         (0.0, WHITE, 0),
-                        (0.62, WHITE, ring_alpha),
-                        (0.78, rgb, ring_alpha / 2),
+                        (0.64, WHITE, ring_alpha),
+                        (0.80, rgb, ring_alpha / 2),
                         (1.0, rgb, 0),
                     ],
                 );
+                if ray.warmup_left > 0 {
+                    let mut charge_rng = SplitMix64::new(
+                        effect_tick(snapshot) ^ (ray.owner as u64).rotate_left(16) ^ 0xC4A8_9E11,
+                    );
+                    let spoke_count = 3 + (charge_progress * 4.0) as usize;
+                    for _ in 0..spoke_count {
+                        let a = charge_rng.rand_01() * std::f64::consts::TAU;
+                        let reach = outer * (1.15 + 0.75 * charge_rng.rand_01());
+                        let mid_a = a + (charge_rng.rand_01() - 0.5) * 0.55;
+                        let mid_r = reach * 0.55;
+                        let p0 = Point::new(center.x + a.cos() * reach, center.y + a.sin() * reach);
+                        let p1 = Point::new(center.x + mid_a.cos() * mid_r, center.y + mid_a.sin() * mid_r);
+                        if let Some(arc) = polyline(&[p0, p1, center], false) {
+                            self.stroke(&arc, rgb, 175, &beam_style((1.35 * unit).max(1.1)));
+                            self.stroke(&arc, WHITE, 220, &beam_style((0.65 * unit).max(0.55)));
+                        }
+                    }
+                }
             }
             if ray.thickness <= 0.0 {
                 continue;

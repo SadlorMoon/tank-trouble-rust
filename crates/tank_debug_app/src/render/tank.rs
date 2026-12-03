@@ -56,10 +56,12 @@ impl TankColors {
     }
 
     pub(super) fn debris(self, track: bool) -> u32 {
+        // 对齐 02_main_loop_and_maze.as:812-813,984-991：
+        // pNtrac 即车身基色 baseColor，pNturc 即炮塔色 turretColor（红/绿/蓝车两者同色，Laika 为深灰+浅灰）。
         if track {
-            0x41424B
-        } else {
             self.body
+        } else {
+            self.turret
         }
     }
 }
