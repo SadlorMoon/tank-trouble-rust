@@ -124,6 +124,16 @@ const MUZZLE_SMOKE: CloudStyle = CloudStyle {
     fade: (9.0, 4.0),
     ..EXHAUST
 };
+// 对齐 02_main_loop_and_maze.as:1463-1498 & 1581-1616：追踪/遥控导弹发射瞬间 15 团 8*unit 灰烟
+const MISSILE_LAUNCH_SMOKE: CloudStyle = CloudStyle {
+    diameter: 8.0,
+    growth: 0.02,
+    damping: 0.90,
+    fade: (4.0, 3.0),
+    ground: false,
+    soft: false,
+    wall_damp: false,
+};
 
 struct Cloud {
     position: Point,
@@ -476,6 +486,18 @@ impl Vfx {
                 self.burst(item.position, unit, CRATE_DUST_CLOUDS, LANDING);
             }
         }
+        // 对齐 mine.as:168-195：地雷落地停稳瞬间喷出 NUMBEROFDUSTCLOUDS / 2 = 10 团地面灰尘
+        for mine in snapshot.mines().iter().filter(|mine| mine.settled) {
+            let was_settled = previous.mines().iter().any(|old| {
+                old.owner == mine.owner
+                    && old.angle_deg == mine.angle_deg
+                    && distance(old.position, mine.position) <= 4.0 * unit
+                    && old.settled
+            });
+            if !was_settled {
+                self.burst(mine.position, unit, CRATE_DUST_CLOUDS / 2, LANDING);
+            }
+        }
         self.detonations(previous, snapshot, unit);
         self.muzzle_flashes(previous, snapshot, unit);
     }
@@ -812,6 +834,37 @@ impl Vfx {
                 {
                     self.last_shots[owner.id] = Some((weapon, effect_tick(snapshot)));
                 }
+                if matches!(
+                    shot.kind,
+                    Some(ProjectileKind::Homing | ProjectileKind::RcMissile)
+                ) {
+                    // 对齐 02_main_loop_and_maze.as:1463-1498 & 1581-1616：发射瞬间 3*5=15 团 8*unit 后喷烟云
+                    let launch_origin =
+                        local(pose.position, pose.angle_deg, snapshot.scale(), 0.0, -2.0 / 16.0);
+                    let back = local(
+                        Point::new(0.0, 0.0),
+                        pose.angle_deg,
+                        snapshot.scale(),
+                        0.0,
+                        0.1,
+                    );
+                    for _ in 0..(3 * MISSILE_SMOKE_CLOUDS) {
+                        let k = self.rng.rand_01();
+                        let velocity = Point::new(
+                            (2.0 * self.rng.rand_01() - 1.0) * unit + back.x * k,
+                            (2.0 * self.rng.rand_01() - 1.0) * unit + back.y * k,
+                        );
+                        let rgb = (6 + self.rng.rand_int(4)) * GRAY_STEP;
+                        self.clouds.push(cloud(
+                            launch_origin,
+                            velocity,
+                            unit,
+                            rgb,
+                            40.0,
+                            MISSILE_LAUNCH_SMOKE,
+                        ));
+                    }
+                }
                 self.muzzle(muzzle, pose.angle_deg, unit);
             }
         }
@@ -1057,6 +1110,28 @@ impl Vfx {
             let velocity = translated(backward, scaled(jitter(&mut self.rng), unit));
             self.clouds
                 .push(cloud(position, velocity, unit, DUST, 45.0, LANDING));
+        }
+        // 对齐 03_tank_physics_and_controls.as:275-322：移动时 70% 概率从履带踢出 0x4D4D4D 深灰碎石
+        if self.rng.rand_01() > 0.3 {
+            let velocity = translated(
+                scaled(backward, 5.0 / 3.0),
+                scaled(jitter(&mut self.rng), unit),
+            );
+            let side_jitter = (self.rng.rand_01() - 0.5) * 4.0;
+            let position = Point::new(
+                pose.position.x + velocity.x * (1.0 + 3.0 * self.rng.rand_01())
+                    - velocity.y * side_jitter,
+                pose.position.y + velocity.y * (1.0 + 3.0 * self.rng.rand_01())
+                    + velocity.x * side_jitter,
+            );
+            self.sparks.push(Spark {
+                position,
+                velocity,
+                radius: (0.5 + self.rng.rand_01()) * unit,
+                color: SparkColor::WallChip,
+                age: 0,
+                lifetime: 10,
+            });
         }
     }
 
@@ -1830,24 +1905,34 @@ impl Canvas<'_> {
                     );
                 }
             }
-            let mut arc_rng = SplitMix64::new(
-                effect_tick(snapshot) ^ (ray.owner as u64).rotate_left(24) ^ 0xD3A7_4A1C,
-            );
-            let stride = (points.len() / 6).max(1);
-            for &anchor in points.iter().step_by(stride).skip(1) {
-                let mut jagged = Vec::with_capacity(9);
-                let mut cur = anchor;
-                jagged.push(cur);
-                for _ in 0..8 {
-                    cur = Point::new(
-                        cur.x + (arc_rng.rand_01() * 10.0 - 5.0) * unit,
-                        cur.y + (arc_rng.rand_01() * 10.0 - 5.0) * unit,
-                    );
-                    jagged.push(cur);
-                }
-                if let Some(bolt) = polyline(&jagged, false) {
-                    self.stroke(&bolt, rgb, 155, &beam_style((1.6 * unit).max(1.3)));
-                    self.stroke(&bolt, WHITE, 210, &beam_style((0.75 * unit).max(0.65)));
+            // 对齐 death_ray.as:230-269：仅在光束穿透墙段的真实交点处以 50% 概率画 8 段锯齿电弧
+            if ray.active_left > 0 {
+                let mut arc_rng = SplitMix64::new(
+                    effect_tick(snapshot) ^ (ray.owner as u64).rotate_left(24) ^ 0xD3A7_4A1C,
+                );
+                for pair in ray.points.windows(2) {
+                    for wall in snapshot.wall_segments() {
+                        if let Some(hit) =
+                            segment_intersection(pair[0], pair[1], wall.start(), wall.end())
+                        {
+                            if arc_rng.rand_01() <= 0.5 {
+                                let mut jagged = Vec::with_capacity(9);
+                                let mut cur = translated(hit, origin);
+                                jagged.push(cur);
+                                for _ in 0..8 {
+                                    cur = Point::new(
+                                        cur.x + (arc_rng.rand_01() * 10.0 - 5.0) * unit,
+                                        cur.y + (arc_rng.rand_01() * 10.0 - 5.0) * unit,
+                                    );
+                                    jagged.push(cur);
+                                }
+                                if let Some(bolt) = polyline(&jagged, false) {
+                                    self.stroke(&bolt, rgb, 175, &beam_style((1.5 * unit).max(1.2)));
+                                    self.stroke(&bolt, WHITE, 215, &beam_style((0.75 * unit).max(0.65)));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
