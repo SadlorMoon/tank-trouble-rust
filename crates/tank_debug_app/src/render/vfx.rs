@@ -283,12 +283,22 @@ impl Spark {
     }
 }
 
+struct TrailSegment {
+    from: Point,
+    to: Point,
+    owner: usize,
+    life: u8,
+    max_life: u8,
+    width_scale: f32,
+}
+
 pub(super) struct Vfx {
     previous: Option<RenderSnapshot>,
     clouds: Vec<Cloud>,
     debris: Vec<Debris>,
     flashes: Vec<Flash>,
     sparks: Vec<Spark>,
+    trails: Vec<TrailSegment>,
     mine_blink_started: Vec<Option<u64>>,
     last_shots: Vec<Option<(WeaponKind, u64)>>,
     rng: SplitMix64,
@@ -304,6 +314,7 @@ impl Default for Vfx {
             debris: Vec::new(),
             flashes: Vec::new(),
             sparks: Vec::new(),
+            trails: Vec::new(),
             mine_blink_started: Vec::new(),
             last_shots: Vec::new(),
             rng: SplitMix64::new(0x4399),
@@ -326,6 +337,7 @@ impl Vfx {
             self.debris.clear();
             self.flashes.clear();
             self.sparks.clear();
+            self.trails.clear();
             self.mine_blink_started.clear();
             self.last_shots.clear();
             self.last_shots.resize(snapshot.tanks().len(), None);
@@ -367,6 +379,47 @@ impl Vfx {
             if active_ticks > 0 || self.shake != old_shake {
                 let mut shake_rng = SplitMix64::new(effect_tick(snapshot) ^ 0xB9B3);
                 self.offset = scaled(jitter(&mut shake_rng), self.shake / 2.0);
+            }
+        }
+        if !previous.frozen() && active_ticks > 0 {
+            for seg in &mut self.trails {
+                seg.life = seg.life.saturating_sub(active_ticks.min(u64::from(u8::MAX)) as u8);
+            }
+            self.trails.retain(|seg| seg.life > 0);
+            if !snapshot.frozen() {
+                for bullet in snapshot.bullets() {
+                    let from = Point::new(
+                        bullet.position.x - bullet.velocity.x,
+                        bullet.position.y - bullet.velocity.y,
+                    );
+                    self.trails.push(TrailSegment {
+                        from,
+                        to: bullet.position,
+                        owner: bullet.owner,
+                        life: 24,
+                        max_life: 24,
+                        width_scale: 1.5,
+                    });
+                }
+                for proj in snapshot.projectiles() {
+                    let from = Point::new(
+                        proj.position.x - proj.velocity.x,
+                        proj.position.y - proj.velocity.y,
+                    );
+                    let width_scale = match proj.kind {
+                        ProjectileKind::Gatling => 1.0,
+                        ProjectileKind::Fragment => 1.1,
+                        _ => 2.1,
+                    };
+                    self.trails.push(TrailSegment {
+                        from,
+                        to: proj.position,
+                        owner: proj.owner,
+                        life: 28,
+                        max_life: 28,
+                        width_scale,
+                    });
+                }
             }
         }
         self.previous = Some(snapshot.clone());
@@ -1183,6 +1236,46 @@ impl Vfx {
                     ..TORO_EXHAUST
                 },
             ));
+        }
+    }
+
+    pub(super) fn draw_trails(
+        &self,
+        canvas: &mut Canvas<'_>,
+        origin: Point,
+        unit: f64,
+        tank_count: usize,
+        laika: bool,
+        arena_mode: bool,
+    ) {
+        if self.trails.is_empty() {
+            return;
+        }
+        for seg in &self.trails {
+            let ratio = f32::from(seg.life) / f32::from(seg.max_life.max(1));
+            let alpha = (185.0 * ratio * ratio) as u8;
+            if alpha < 8 {
+                continue;
+            }
+            let rgb = if arena_mode {
+                TankColors::arena_slot(seg.owner).turret
+            } else {
+                TankColors::player_for(seg.owner, tank_count, laika).turret
+            };
+            let from = translated(seg.from, origin);
+            let to = translated(seg.to, origin);
+            if let Some(path) = polyline(&[from, to], false) {
+                canvas.stroke(
+                    &path,
+                    rgb,
+                    alpha,
+                    &Stroke {
+                        width: (seg.width_scale * unit as f32).max(1.0),
+                        line_cap: LineCap::Round,
+                        ..Stroke::default()
+                    },
+                );
+            }
         }
     }
 

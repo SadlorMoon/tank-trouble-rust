@@ -77,3 +77,18 @@
   - **加特林弹**：队伍色弹芯 + 深色描边；
   - **破片弹 / 破片碎片**：弹体与碎片高光绑定发射者颜色；
   - **追踪弹 / 遥控弹 / 激光 / 死光 / 地雷 / 护盾 / 蛮牛**：全部统一绑定所属坦克调色板颜色。
+
+
+---
+
+## 十、最终拍板与落地实现清单（`dev-arena` 已完成）
+
+1. **外部 AI 唯一接入形态**：仅开放**离线预写战斗程序**（Stdio JSON-Line 子进程沙盒 + `docs/BOT_SDK_黑盒开发指南.md` 黑盒文档，不暴露引擎源码；进程内 Rust Trait 仅保留给内置 `LaikaBot` 与作者自研强化学习训练）。
+2. **公平实时性控制**：逻辑固定 `25Hz`（`40ms/tick`），外部 Bot 单帧硬超时默认 `25ms`；AI vs AI 默认 `delay = 0`，人机对战可通过 `--delay 3`（`120ms`）或 `--delay 4`（`160ms`）模拟人类视觉反应延迟。
+3. **人类专属鼠标操控模式**：桌面端按 `Z`（或 `--mouse`）开关，仅对人类 P1 生效；内部 `mouse_to_tank_input()` 将鼠标指向角度严格翻译为等价的五按键 `forward/backward/left/right/fire`，完全受原生 `10°/tick` 转向速率限制，确保与键盘公平。
+4. **移动设备触屏规范（供后续 WASM / 移动端沿用）**：默认「左侧全向虚拟摇杆（严格按 `10°/tick` 翻译转向）+ 右侧大开火键」，同时在设置中保留「经典五按键布局」供老玩家切换。
+5. **已落地模块与验证**：
+   - `crates/tank_core`：`RuleProfile`（`Classic4399` / `ArenaBalanced`）、`FriendlyFirePolicy`（Arena 默认 `Full`）、`MAX_TANKS = 16`、`MazeOptions::for_arena(2..=16)`、`CrateSettings::MAX_LIMIT = 16`、回合超时防僵局，以及 `ArenaBalanced` 下死光贴脸/右侧修复、加特林贴脸 `deadly=2` 穿透修复、蛮牛冲撞击杀、护盾吸收 1 次特武。
+   - `crates/tank_arena`：独立无头竞技场 CLI、公平观测过滤 `visible_for`、带延迟队列与硬超时的 `SubprocessBot`、紧凑 `.ttrep` 确定性回放（1 字节/车/帧）与 `.telemetry.json` AI 复盘统计导出。
+   - `bots/`：`sample_hunter_bot.py` 与 `sample_dodger_bot.py` 两个零依赖 Python 3 示例战斗程序。
+   - `crates/tank_debug_app`：16 色高对比度坦克调色板与原版贴图染色、同色普通弹/加特林弹与全道具随车配色、暗色现代电竞底栏 HUD + 右上角 3 秒渐隐 Kill Feed、全飞行物反弹轨迹尾迹（`X` 开关）、人类鼠标操控（`Z` 开关）、`--arena <N>` / `--replay <path.ttrep>` / `--bot "<cmd>"` / `--human` / `--mouse` / `--render-png` 完整命令行支持。

@@ -41,7 +41,8 @@ pub(super) struct HudCache {
     glyphs: HashMap<char, Glyph>,
     smoke_start: [Option<u64>; 3],
     smoke_age: [Option<u64>; 3],
-    #[cfg(test)]
+    
+#[cfg(test)]
     pub(super) redraws: usize,
 }
 
@@ -626,7 +627,7 @@ fn load_glyphs(face: &Face<'_>) -> Option<HashMap<char, Glyph>> {
             VECTORS,
             SANDBOX,
             EXIT,
-            "0123456789. ·活弹出局显示隐藏第对战中余震秒获胜平准备下一",
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_:/>[]|().,! ·活弹出局显示隐藏第对战中余震秒获胜平准备下一存淘汰自爆轨迹鼠标开关回放帧率贴图重开退出榜车",
             WeaponKind::Bullet.name(),
         ])
         .chain(AI_ACTIONS)
@@ -634,7 +635,7 @@ fn load_glyphs(face: &Face<'_>) -> Option<HashMap<char, Glyph>> {
     let factor = 1.0 / f32::from(face.units_per_em());
     for ch in strings.flat_map(str::chars) {
         if let std::collections::hash_map::Entry::Vacant(entry) = glyphs.entry(ch) {
-            let glyph = face.glyph_index(ch)?;
+            let Some(glyph) = face.glyph_index(ch) else { continue; };
             let mut builder = GlyphOutline {
                 path: PathBuilder::new(),
                 factor,
@@ -671,6 +672,239 @@ impl OutlineBuilder for GlyphOutline {
     }
     fn close(&mut self) {
         self.path.close();
+    }
+}
+
+
+#[derive(Clone, Debug)]
+pub struct KillFeedEntry {
+    pub killer: Option<usize>,
+    pub victim: usize,
+    pub tick: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ArenaHudInfo {
+    pub bot_names: Vec<String>,
+    pub pacing_label: &'static str,
+    pub show_trails: bool,
+    pub mouse_mode: bool,
+    pub replay_progress: Option<(usize, usize)>,
+}
+
+impl Default for ArenaHudInfo {
+    fn default() -> Self {
+        Self {
+            bot_names: Vec::new(),
+            pacing_label: "120Hz",
+            show_trails: true,
+            mouse_mode: false,
+            replay_progress: None,
+        }
+    }
+}
+
+impl HudCache {
+    pub(super) fn composite_arena(
+        &mut self,
+        scene: &mut Pixmap,
+        stage: Transform,
+        snapshot: &RenderSnapshot,
+        info: &ArenaHudInfo,
+    ) -> io::Result<()> {
+        let y = (stage.ty + ARENA * stage.sy).round() as u32;
+        let bottom = ((stage.ty + (ARENA + HEIGHTTOBOTTOM as f32) * stage.sy).round() as u32)
+            .min(scene.height());
+        if y >= bottom {
+            return Ok(());
+        }
+        let width = scene.width();
+        let height = bottom - y;
+        let transform = Transform::from_row(stage.sx, 0.0, 0.0, stage.sy, stage.tx, 0.0);
+        let hud = pixmap(&mut self.pixmap, width, height)?;
+        hud.fill(color(0x141921, 255));
+        let mut canvas = Canvas {
+            scene: hud,
+            transform,
+        };
+        canvas.draw_arena_hud(&self.glyphs, snapshot, info);
+        let offset = y as usize * width as usize * 4;
+        scene.data_mut()[offset..offset + hud.data().len()].copy_from_slice(hud.data());
+        Ok(())
+    }
+
+    pub(super) fn draw_kill_feed(
+        &self,
+        scene: &mut Pixmap,
+        stage: Transform,
+        snapshot: &RenderSnapshot,
+        entries: &[KillFeedEntry],
+        bot_names: &[String],
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut canvas = Canvas {
+            scene,
+            transform: stage,
+        };
+        let mut row = 0usize;
+        for entry in entries.iter().rev() {
+            let age = snapshot.tick().saturating_sub(entry.tick);
+            if age > 75 || row >= 4 {
+                continue;
+            }
+            let alpha_ratio = if age < 50 {
+                1.0
+            } else {
+                (75 - age) as f32 / 25.0
+            };
+            let bg_alpha = (195.0 * alpha_ratio) as u8;
+            let fg_alpha = (245.0 * alpha_ratio) as u8;
+            let name_of = |id: usize| -> String {
+                bot_names
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Bot-{}", id + 1))
+            };
+            let label = match entry.killer {
+                Some(k) if k == entry.victim => format!("{} 自爆", name_of(entry.victim)),
+                Some(k) => format!("{} > {}", name_of(k), name_of(entry.victim)),
+                None => format!("{} 出局", name_of(entry.victim)),
+            };
+            let accent = TankColors::arena_slot(entry.killer.unwrap_or(entry.victim)).turret;
+            let w = (text_width(&self.glyphs, &label) * 9.5 + 16.0).clamp(84.0, 220.0);
+            let x = WIDTH as f32 - 12.0 - w;
+            let y = 12.0 + row as f32 * 20.0;
+            if let Some(rect) = tiny_skia::Rect::from_xywh(x, y, w, 17.0) {
+                canvas
+                    .scene
+                    .fill_rect(rect, &paint(0x0F172A, bg_alpha), canvas.transform, None);
+            }
+            if let Some(bar) = tiny_skia::Rect::from_xywh(x, y, 3.0, 17.0) {
+                canvas
+                    .scene
+                    .fill_rect(bar, &paint(accent, fg_alpha), canvas.transform, None);
+            }
+            canvas.text_alpha(&self.glyphs, (x + 8.0, y + 12.0), 9.5, &label, 0xF1F5F9, fg_alpha);
+            row += 1;
+        }
+    }
+}
+
+impl Canvas<'_> {
+    fn text_alpha(
+        &mut self,
+        glyphs: &HashMap<char, Glyph>,
+        (mut x, baseline): (f32, f32),
+        size: f32,
+        text: &str,
+        rgb: u32,
+        alpha: u8,
+    ) {
+        let p = paint(rgb, alpha);
+        for glyph in text.chars().filter_map(|ch| glyphs.get(&ch)) {
+            if let Some(path) = &glyph.outline {
+                let transform = self
+                    .transform
+                    .pre_concat(Transform::from_row(size, 0.0, 0.0, -size, x, baseline));
+                self.scene
+                    .fill_path(path, &p, FillRule::Winding, transform, None);
+            }
+            x += glyph.advance * size;
+        }
+    }
+
+    fn draw_arena_hud(
+        &mut self,
+        glyphs: &HashMap<char, Glyph>,
+        snapshot: &RenderSnapshot,
+        info: &ArenaHudInfo,
+    ) {
+        self.rectangle(0.0, 0.0, WIDTH as f32, 1.5, 0x2D3748);
+        let tanks = snapshot.tanks();
+        let total = tanks.len();
+        let alive = tanks.iter().filter(|t| t.alive).count();
+
+        // Top status bar
+        self.rectangle(10.0, 4.0, 56.0, 13.0, 0x0284C7);
+        self.text(glyphs, (14.0, 13.5), 9.0, "AI ARENA", 0xFFFFFF);
+
+        let phase_tag = match snapshot.phase() {
+            RoundPhase::Playing => "对战中",
+            RoundPhase::Aftermath { .. } => "余震",
+            RoundPhase::Frozen { .. } => "结算",
+            RoundPhase::Reset { .. } => "下一局",
+        };
+        let status = if let Some((cur, max)) = info.replay_progress {
+            format!(
+                "回放 {cur}/{max} · 第 {} 局 · 存活 {alive}/{total} · {phase_tag}",
+                snapshot.round_number()
+            )
+        } else {
+            format!(
+                "第 {} 局 · 存活 {alive}/{total} · {phase_tag} · {} · 轨迹:{} · 鼠标:{}",
+                snapshot.round_number(),
+                info.pacing_label,
+                if info.show_trails { "开" } else { "关" },
+                if info.mouse_mode { "开" } else { "关" },
+            )
+        };
+        self.text(glyphs, (74.0, 14.0), 9.5, &status, 0xE2E8F0);
+
+        // Compact multi-column live leaderboard (up to 16 tanks in 1 or 2 rows)
+        let rows = if total > 8 { 2 } else { 1 };
+        let cols = total.div_ceil(rows).max(1);
+        let margin_x = 10.0;
+        let gap = 4.0;
+        let avail_w = WIDTH as f32 - 2.0 * margin_x - gap * (cols.saturating_sub(1)) as f32;
+        let card_w = (avail_w / cols as f32).min(156.0);
+        let card_h = if rows == 1 { 44.0 } else { 21.0 };
+        let start_y = 19.5;
+
+        for (idx, tank) in tanks.iter().enumerate() {
+            let r = idx / cols;
+            let c = idx % cols;
+            let cx = margin_x + c as f32 * (card_w + gap);
+            let cy = start_y + r as f32 * (card_h + 3.0);
+            let accent = TankColors::arena_slot(tank.id).turret;
+            let bg = if tank.alive { 0x1E293B } else { 0x171C24 };
+            let fg = if tank.alive { 0xF8FAFC } else { 0x64748B };
+            self.rectangle(cx, cy, card_w, card_h, bg);
+            self.rectangle(cx, cy, 3.0, card_h, if tank.alive { accent } else { 0x475569 });
+
+            let raw_name = info
+                .bot_names
+                .get(tank.id)
+                .map(String::as_str)
+                .unwrap_or("Bot");
+            let short_name: String = raw_name.chars().take(if cols > 6 { 9 } else { 11 }).collect();
+            let score_txt = tank.score.to_string();
+
+            if rows == 1 {
+                self.text(glyphs, (cx + 6.0, cy + 13.5), if cols > 6 { 8.5 } else { 9.5 }, &short_name, fg);
+                let sw = text_width(glyphs, &score_txt) * 14.0;
+                self.text(glyphs, (cx + card_w - sw - 6.0, cy + 28.0), 14.0, &score_txt, if tank.alive { 0x38BDF8 } else { 0x64748B });
+                let sub = if tank.alive {
+                    tank.weapon.name()
+                } else {
+                    "出局"
+                };
+                self.text(glyphs, (cx + 6.0, cy + 35.0), 8.2, sub, 0x94A3B8);
+            } else {
+                let line = format!("{short_name} {}", tank.score);
+                self.text(glyphs, (cx + 6.0, cy + 14.5), 8.5, &line, fg);
+            }
+        }
+
+        // Bottom key hints
+        self.text(
+            glyphs,
+            (10.0, 77.5),
+            8.2,
+            "X 轨迹开关   Z 人类鼠标模式   F 帧率(60/120/25Hz)   V 贴图/矢量   R 重开   Esc 退出",
+            0x94A3B8,
+        );
     }
 }
 

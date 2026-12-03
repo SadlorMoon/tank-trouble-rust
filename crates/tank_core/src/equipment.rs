@@ -202,6 +202,7 @@ pub(crate) fn advance_toros(
     maze: &Maze,
     tanks: &mut [Tank],
     smooth: bool,
+    arena_balanced: bool,
     trails: &mut Vec<ToroTrail>,
     hits: &mut Vec<Hit>,
     effects: &mut SkidEffects<'_>,
@@ -210,16 +211,16 @@ pub(crate) fn advance_toros(
         trail.age += 1;
         trail.age < 4
     });
-    for (owner, tank) in tanks.iter_mut().enumerate() {
-        let Equipment::ElToro(mut toro) = tank.equipment else {
+    for owner in 0..tanks.len() {
+        let Equipment::ElToro(mut toro) = tanks[owner].equipment else {
             continue;
         };
-        if !tank.is_alive() || toro.impacts >= ELTORO_MAX_IMPACTS {
-            tank.equipment = Equipment::None;
+        if !tanks[owner].is_alive() || toro.impacts >= ELTORO_MAX_IMPACTS {
+            tanks[owner].equipment = Equipment::None;
             continue;
         }
         let scale = maze.scale();
-        let start = horns(tank, scale);
+        let start = horns(&tanks[owner], scale);
         toro.horns = Some(start);
         let run_left = match toro.phase {
             ToroPhase::Charging { ticks_left: 1 } => ELTORORUNTIME,
@@ -233,11 +234,26 @@ pub(crate) fn advance_toros(
             ToroPhase::Ready => 0,
         };
         if run_left == 0 {
-            tank.equipment = Equipment::ElToro(toro);
+            tanks[owner].equipment = Equipment::ElToro(toro);
             continue;
         }
-        let forward = as1_weapon_direction(tank.weapon_rotation());
-        let clear = tank.advance_charge(maze, smooth, ELTOROSPEED, effects);
+        let forward = as1_weapon_direction(tanks[owner].weapon_rotation());
+        let clear = tanks[owner].advance_charge(maze, smooth, ELTOROSPEED, effects);
+        let end = horns(&tanks[owner], scale);
+        if arena_balanced {
+            let mid_start = Point::new((start[0].x + start[1].x) * 0.5, (start[0].y + start[1].y) * 0.5);
+            let mid_end = Point::new((end[0].x + end[1].x) * 0.5, (end[0].y + end[1].y) * 0.5);
+            let probes = [start[0], start[1], mid_start, end[0], end[1], mid_end];
+            for (victim, target) in tanks.iter_mut().enumerate() {
+                if victim != owner
+                    && target.is_alive()
+                    && probes.iter().any(|&p| target.contains(p))
+                {
+                    target.alive = false;
+                    hits.push(Hit { owner, victim });
+                }
+            }
+        }
         toro.phase = ToroPhase::Running {
             ticks_left: run_left - 1,
         };
@@ -245,7 +261,7 @@ pub(crate) fn advance_toros(
         let [start_left, start_right] = toro.trail_edge.unwrap_or(trail_edge);
         let [end_left, end_right] = trail_edge;
         toro.trail_edge = Some(trail_edge);
-        tank.equipment = if clear && run_left > 1 {
+        tanks[owner].equipment = if clear && run_left > 1 {
             Equipment::ElToro(toro)
         } else {
             Equipment::None
@@ -255,7 +271,6 @@ pub(crate) fn advance_toros(
             corners: [start_left, end_left, end_right, start_right],
             age: 0,
         });
-        let _ = hits;
     }
 }
 
@@ -345,6 +360,24 @@ pub(crate) fn record_repulsion(tank: &mut Tank, point: Point) {
     }
 }
 
+/// ArenaBalanced 模式：护盾可挡下一次特殊武器致命打击（直接破盾 2 层保命一次）。
+pub(crate) fn absorb_special_hit(tank: &mut Tank, point: Point) -> bool {
+    let center = tank.pose().position;
+    if let Equipment::Shield(shield) = &mut tank.equipment {
+        if shield.drawn_size > 0.0 && shield.target_size > 0.0 {
+            shield.target_size = 0.0;
+            if let Some(slot) = shield.impacts.iter_mut().find(|impact| impact.is_none()) {
+                *slot = Some(ShieldImpact {
+                    offset: point.offset(center, -1.0),
+                    age: 0,
+                });
+            }
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,7 +449,7 @@ mod tests {
         let mut hits = Vec::new();
         for left in [1, 0] {
             let mut shot = Bullet::fire(&shooter, &maze);
-            assert!(shot.advance(&maze, &mut tanks, &mut hits));
+            assert!(shot.advance(&maze, &mut tanks, &mut hits, false));
             assert!(shot.velocity().x > 0.0);
             let shield = tanks[0].equipment.view(&tanks[0], scale).unwrap();
             assert!(
@@ -431,7 +464,7 @@ mod tests {
         assert_eq!(shield.size, 70.0);
         assert_eq!(shield.target_size, 50.0);
         let mut third = Bullet::fire(&shooter, &maze);
-        assert!(third.advance(&maze, &mut tanks, &mut hits));
+        assert!(third.advance(&maze, &mut tanks, &mut hits, false));
         assert!(hits.is_empty());
         assert!(third.velocity().x > 0.0);
         for elapsed in 1..=17 {
@@ -447,7 +480,7 @@ mod tests {
                 if (radius - (70.0 - 4.0 * f64::from(elapsed)) * scale / 100.0).abs() < 1e-9));
         }
         let mut after_shrink = Bullet::fire(&shooter, &maze);
-        assert!((0..10).any(|_| !after_shrink.advance(&maze, &mut tanks, &mut hits)));
+        assert!((0..10).any(|_| !after_shrink.advance(&maze, &mut tanks, &mut hits, false)));
         assert_eq!(
             hits,
             [Hit {

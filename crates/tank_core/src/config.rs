@@ -6,6 +6,7 @@ use crate::crate_pickup::MAX_CRATES;
 use std::time::Duration;
 
 pub const TICK_HZ: u32 = 25;
+pub const MAX_TANKS: usize = 16;
 pub const TICK_MILLIS: u64 = 1_000 / TICK_HZ as u64;
 pub const TICK_DURATION: Duration = Duration::from_millis(TICK_MILLIS);
 
@@ -45,6 +46,26 @@ impl Default for MazeOptions {
     }
 }
 
+impl MazeOptions {
+    /// 按参赛人数自适应生成竞技场大地图，并自动打通死胡同避免冷场。
+    pub const fn for_arena(tank_count: usize) -> Self {
+        let (width, height) = if tank_count <= 4 {
+            (10, 8)
+        } else if tank_count <= 8 {
+            (14, 10)
+        } else if tank_count <= 12 {
+            (18, 14)
+        } else {
+            (22, 16)
+        };
+        Self {
+            width,
+            height,
+            open_dead_ends: true,
+        }
+    }
+}
+
 /// 对战开始时确定的普通弹及驾驶规则。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BattleSettings {
@@ -69,6 +90,9 @@ impl BattleSettings {
         BattleOptions {
             battle: self,
             crates,
+            rule_profile: RuleProfile::Classic4399,
+            friendly_fire: FriendlyFirePolicy::Full,
+            round_timeout_ticks: None,
         }
     }
 
@@ -85,7 +109,7 @@ pub struct CrateSettings {
 }
 
 impl CrateSettings {
-    pub const MAX_LIMIT: usize = 10;
+    pub const MAX_LIMIT: usize = 16;
     pub const MIN_INTERVAL_MULTIPLIER: f64 = 0.05;
     pub const MAX_INTERVAL_MULTIPLIER: f64 = 2.0;
 
@@ -122,11 +146,45 @@ impl Default for CrateSettings {
     }
 }
 
-/// 带有道具箱规则的对战配置。
+/// 对战规则集：原版 4399 复刻或竞技场修复版。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RuleProfile {
+    #[default]
+    Classic4399,
+    ArenaBalanced,
+}
+
+/// 友伤策略：竞技场默认全友伤。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FriendlyFirePolicy {
+    #[default]
+    Full,
+    SelfOnly,
+    Off,
+}
+
+/// 带有道具箱与竞技场规则的对战配置。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BattleOptions {
     pub battle: BattleSettings,
     pub crates: CrateSettings,
+    pub rule_profile: RuleProfile,
+    pub friendly_fire: FriendlyFirePolicy,
+    pub round_timeout_ticks: Option<u32>,
+}
+
+impl BattleOptions {
+    /// 竞技场默认配置：修复原版道具 Bug、默认全友伤、按人数扩充箱子上限、60 秒防僵局超时。
+    pub fn arena(tank_count: usize) -> Self {
+        let max_crates = tank_count.clamp(3, CrateSettings::MAX_LIMIT);
+        Self {
+            battle: BattleSettings::default(),
+            crates: CrateSettings::new(max_crates, 0.75),
+            rule_profile: RuleProfile::ArenaBalanced,
+            friendly_fire: FriendlyFirePolicy::Full,
+            round_timeout_ticks: Some(60 * TICK_HZ),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -168,7 +226,7 @@ mod tests {
             (f64::NAN, 1.0),
         ] {
             let crates = CrateSettings::new(usize::MAX, input);
-            assert_eq!(crates.max_crates(), 10);
+            assert_eq!(crates.max_crates(), CrateSettings::MAX_LIMIT);
             assert_eq!(crates.spawn_interval_multiplier(), expected);
         }
         assert_eq!(CrateSettings::new(0, 1.0).max_crates(), 0);

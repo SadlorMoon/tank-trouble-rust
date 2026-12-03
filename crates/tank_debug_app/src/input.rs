@@ -1,7 +1,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use minifb::{InputCallback, Key};
-use tank_core::{Battle, EquipmentKind, TankInput, WeaponKind};
+use tank_core::{Battle, EquipmentKind, Point, TankInput, TankPose, WeaponKind};
 
 const PLAYER_KEYS: [[Key; 5]; 3] = [
     [Key::W, Key::S, Key::A, Key::D, Key::Space],
@@ -101,6 +101,8 @@ impl Keyboard {
                     | Key::U
                     | Key::G
                     | Key::T
+                    | Key::X
+                    | Key::Z
                     | Key::R
             );
         if *blocked || !self.window_active || (self.round_frozen && !shortcut) {
@@ -235,7 +237,8 @@ impl Keyboard {
         self.sandbox.clear();
     }
 
-    #[cfg(test)]
+    
+#[cfg(test)]
     pub fn next_tick(&mut self) -> [TankInput; 2] {
         std::array::from_fn(|player| self.player_tick(player))
     }
@@ -305,6 +308,40 @@ impl InputCallback for KeyEvents {
 
     fn set_key_state(&mut self, key: Key, down: bool) {
         self.0.borrow_mut().set_key(key, down);
+    }
+}
+
+
+/// 人类专属鼠标操控映射：严格将鼠标目标方向翻译为等价的 5 按键指令，
+/// 依然受限于引擎原生 10°/tick 转向速度与前后移速，确保不破坏与五按键的公平性。
+pub fn mouse_to_tank_input(
+    pose: TankPose,
+    target_world: Point,
+    unit: f64,
+    left_down: bool,
+    right_down: bool,
+) -> TankInput {
+    let dx = target_world.x - pose.position.x;
+    let dy = target_world.y - pose.position.y;
+    let dist = dx.hypot(dy);
+    // TankTrouble 坐标系：0° 朝正上 (-Y)，90° 朝正右 (+X)
+    let desired_deg = dx.atan2(-dy).to_degrees();
+    let mut delta = (desired_deg - pose.angle_deg) % 360.0;
+    if delta > 180.0 {
+        delta -= 360.0;
+    } else if delta < -180.0 {
+        delta += 360.0;
+    }
+    let left = delta < -5.0;
+    let right = delta > 5.0;
+    let forward = !right_down && dist > 18.0 * unit && delta.abs() < 65.0;
+    let backward = right_down;
+    TankInput {
+        forward,
+        backward,
+        left,
+        right,
+        fire: left_down,
     }
 }
 
@@ -587,5 +624,19 @@ mod tests {
         keyboard.set_key(Key::Key2, false);
         assert!(!keyboard.take_press(Key::Key2));
         assert_eq!(keyboard.sandbox.len(), 1);
+    }
+
+    #[test]
+    fn mouse_mode_translates_heading_to_five_key_equivalent() {
+        let pose = TankPose::new(Point::new(100.0, 100.0), 0.0); // facing UP (-Y)
+        // Target straight ahead (UP): forward only, no turn
+        let up = mouse_to_tank_input(pose, Point::new(100.0, 40.0), 1.0, true, false);
+        assert!(up.forward && !up.left && !up.right && up.fire && !up.backward);
+        // Target to the right (+X): turn right
+        let right = mouse_to_tank_input(pose, Point::new(180.0, 100.0), 1.0, false, false);
+        assert!(right.right && !right.left && !right.forward);
+        // Right mouse button reverses
+        let rev = mouse_to_tank_input(pose, Point::new(100.0, 40.0), 1.0, false, true);
+        assert!(rev.backward && !rev.forward);
     }
 }

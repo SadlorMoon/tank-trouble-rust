@@ -17,14 +17,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use minifb::{Key, MouseButton, MouseMode, Window, WindowOptions};
 use tank_ai::LaikaBot;
 use tank_core::config::{TICK_DURATION, TICK_HZ};
+use std::path::PathBuf;
+use tank_arena::replay_io::ArenaReplay;
+use tank_arena::subprocess::SubprocessBot;
 use tank_core::{
-    Battle, BattleSettings, EquipmentKind, GameRng, MazeOptions, SplitMix64, WeaponKind,
+    Battle, BattleOptions, BattleSettings, EquipmentKind, GameRng, MazeOptions, SplitMix64,
+    WeaponKind, MAX_TANKS,
 };
 
-use crate::input::{KeyEvents, Keyboard};
+use crate::input::{mouse_to_tank_input, KeyEvents, Keyboard};
 use crate::interpolate::Snapshots;
 use crate::menus::{GameMode, MenuEvent, MenuKey, MenuOverlayState};
-use crate::render::{Frame, HEIGHT, WIDTH};
+use crate::render::{ArenaHudInfo, Frame, HEIGHT, WIDTH};
 
 const MAX_ACCUMULATED: Duration = Duration::from_millis(5 * tank_core::config::TICK_MILLIS);
 const EXTRA_CRATE_INTERVAL: u64 = TICK_HZ as u64;
@@ -221,7 +225,7 @@ fn window_title(mode: Mode, pacing: RenderPacing, randomized: bool, muted: bool)
     window_title_text(mode.label(), pacing, randomized, muted)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct LaunchConfig {
     mode: GameMode,
     seed: Option<u64>,
@@ -229,6 +233,14 @@ struct LaunchConfig {
     fps_120hz: bool,
     classic_ai_pool: bool,
     is_3v3: bool,
+    arena_tanks: Option<usize>,
+    replay_path: Option<PathBuf>,
+    bot_cmds: Vec<String>,
+    human_p1: bool,
+    mouse_mode: bool,
+    delay_ticks: usize,
+    render_png: Option<PathBuf>,
+    render_frames: usize,
 }
 
 fn parse_launch_config<I, S>(args: I) -> LaunchConfig
@@ -243,6 +255,14 @@ where
         fps_120hz: false,
         classic_ai_pool: false,
         is_3v3: false,
+        arena_tanks: None,
+        replay_path: None,
+        bot_cmds: Vec::new(),
+        human_p1: false,
+        mouse_mode: false,
+        delay_ticks: 0,
+        render_png: None,
+        render_frames: 180,
     };
     let mut iter = args.into_iter().skip(1);
     while let Some(arg) = iter.next() {
@@ -275,9 +295,81 @@ where
             }
         } else if let Some(val) = s.strip_prefix("--seed=") {
             cfg.seed = val.parse::<u64>().ok();
+        } else if s == "--arena" {
+            let n = iter
+                .next()
+                .and_then(|v| v.as_ref().parse::<usize>().ok())
+                .unwrap_or(8)
+                .clamp(2, MAX_TANKS);
+            cfg.arena_tanks = Some(n);
+            cfg.fps_120hz = true;
+        } else if let Some(val) = s.strip_prefix("--arena=") {
+            let n = val.parse::<usize>().unwrap_or(8).clamp(2, MAX_TANKS);
+            cfg.arena_tanks = Some(n);
+            cfg.fps_120hz = true;
+        } else if s == "--replay" {
+            if let Some(val) = iter.next() {
+                cfg.replay_path = Some(PathBuf::from(val.as_ref()));
+                cfg.fps_120hz = true;
+            }
+        } else if s == "--bot" {
+            if let Some(val) = iter.next() {
+                cfg.bot_cmds.push(val.as_ref().to_string());
+            }
+        } else if s == "--human" {
+            cfg.human_p1 = true;
+        } else if s == "--mouse" {
+            cfg.mouse_mode = true;
+        } else if s == "--delay" {
+            if let Some(val) = iter.next() {
+                cfg.delay_ticks = val.as_ref().parse::<usize>().unwrap_or(0);
+            }
+        } else if s == "--render-png" {
+            if let Some(val) = iter.next() {
+                cfg.render_png = Some(PathBuf::from(val.as_ref()));
+            }
+        } else if s == "--frames" {
+            if let Some(val) = iter.next() {
+                cfg.render_frames = val.as_ref().parse::<usize>().unwrap_or(180);
+            }
         }
     }
     cfg
+}
+
+fn build_arena_seats(
+    tank_count: usize,
+    human_p1: bool,
+    bot_cmds: &[String],
+    delay_ticks: usize,
+    settings: BattleSettings,
+) -> (Vec<Option<LaikaBot>>, Vec<Option<SubprocessBot>>, Vec<String>) {
+    let mut laika_bots = Vec::with_capacity(tank_count);
+    let mut ext_bots = Vec::with_capacity(tank_count);
+    let mut names = Vec::with_capacity(tank_count);
+    let mut cmd_idx = 0usize;
+    for slot in 0..tank_count {
+        if slot == 0 && human_p1 {
+            laika_bots.push(None);
+            ext_bots.push(None);
+            names.push("Human-P1".to_string());
+        } else if let Some(cmd) = bot_cmds.get(cmd_idx) {
+            cmd_idx += 1;
+            let label = format!("Ext-{}", slot + 1);
+            let bot = SubprocessBot::spawn(&label, slot, cmd, 25, delay_ticks)
+                .unwrap_or_else(|e| panic!("{e}"));
+            names.push(bot.name().to_string());
+            laika_bots.push(None);
+            ext_bots.push(Some(bot));
+        } else {
+            names.push(format!("Laika-{}", slot + 1));
+            laika_bots.push(Some(
+                LaikaBot::new(slot, settings).with_round_start_pause(),
+            ));
+            ext_bots.push(None);
+        }
+    }
+    (laika_bots, ext_bots, names)
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -285,17 +377,117 @@ fn main() -> Result<(), Box<dyn Error>> {
     let default_seed = time.as_secs() ^ u64::from(time.subsec_nanos()).rotate_left(32);
     let launch = parse_launch_config(std::env::args());
     let mut match_seed = launch.seed.unwrap_or(default_seed);
-    let is_3v3 = launch.is_3v3;
+
+    let replay_data = launch
+        .replay_path
+        .as_ref()
+        .map(|p| ArenaReplay::load_from_file(p))
+        .transpose()?;
+    let mut replay_cursor = 0usize;
+    let is_arena = replay_data.is_some() || launch.arena_tanks.is_some();
+
+    let is_3v3 = launch.is_3v3 && !is_arena;
     let mut mode = launch.mode;
     let mut menu = MenuOverlayState::default();
-    let fixed_maze = is_3v3.then(|| large_maze_options(match_seed));
-    let mut battle = menu
-        .preferences()
-        .new_random_battle(mode, fixed_maze, match_seed)?;
-    if launch.classic_ai_pool {
-        battle.set_enabled_specials(&[tank_core::WeaponKind::Laser]);
+    let (mut battle, mut bots, mut ext_bots, bot_names) = if let Some(ref rep) = replay_data {
+        let battle_opts = BattleOptions::arena(rep.tank_count);
+        let b = Battle::new_random_round_with_options(
+            rep.tank_count,
+            battle_opts,
+            Some(rep.maze),
+            rep.seed,
+        )?;
+        let n = rep.tank_count;
+        (b, (0..n).map(|_| None).collect(), (0..n).map(|_| None).collect(), rep.bot_names.clone())
+    } else if let Some(n) = launch.arena_tanks {
+        let maze_opts = MazeOptions::for_arena(n);
+        let battle_opts = BattleOptions::arena(n);
+        let b = Battle::new_random_round_with_options(
+            n,
+            battle_opts,
+            Some(maze_opts),
+            match_seed,
+        )?;
+        let (lb, eb, names) = build_arena_seats(
+            n,
+            launch.human_p1,
+            &launch.bot_cmds,
+            launch.delay_ticks,
+            battle_opts.battle,
+        );
+        (b, lb, eb, names)
+    } else {
+        let fixed_maze = is_3v3.then(|| large_maze_options(match_seed));
+        let mut b = menu
+            .preferences()
+            .new_random_battle(mode, fixed_maze, match_seed)?;
+        if launch.classic_ai_pool {
+            b.set_enabled_specials(&[tank_core::WeaponKind::Laser]);
+        }
+        let lb = bots_for_game_mode(mode, menu.preferences().battle_settings());
+        let n = b.tanks().len();
+        (b, lb, (0..n).map(|_| None).collect(), Vec::new())
+    };
+    let mut mouse_mode = launch.mouse_mode;
+
+    // Optional headless PNG export mode (for automated visual verification / thumbnail capture)
+    if let Some(ref png_path) = launch.render_png {
+        let mut frame = Frame::new()?;
+    if is_arena {
+        frame.set_arena_mode(true);
+        frame.set_show_trails(true);
     }
-    let mut bots = bots_for_game_mode(mode, menu.preferences().battle_settings());
+        if is_arena {
+            frame.set_arena_mode(true);
+            frame.set_show_trails(true);
+        }
+        let mut snapshots = Snapshots::new(&battle);
+        for _ in 0..launch.render_frames {
+            let tank_count = battle.tanks().len();
+            let inputs = if let Some(ref rep) = replay_data {
+                if let Some(frame_in) = rep.tick_inputs(replay_cursor) {
+                    replay_cursor += 1;
+                    frame_in
+                } else {
+                    break;
+                }
+            } else {
+                let mut v = vec![tank_core::TankInput::default(); tank_count];
+                if !battle.phase().frozen() {
+                    let snap = snapshots.current();
+                    for (slot, out) in v.iter_mut().enumerate().take(tank_count) {
+                        if let Some(ext) = ext_bots.get_mut(slot).and_then(Option::as_mut) {
+                            *out = ext.decide(snap);
+                        } else if let Some(ai) = bots.get_mut(slot).and_then(Option::as_mut) {
+                            *out = ai.input(battle.maze(), snap);
+                        }
+                    }
+                }
+                v
+            };
+            let report = battle.step(&inputs)?;
+            snapshots.advance(&battle);
+            let tick = snapshots.current().tick();
+            for hit in &report.hits {
+                frame.push_kill_event(Some(hit.owner), hit.victim, tick);
+            }
+            if is_arena {
+                frame.set_arena_hud(ArenaHudInfo {
+                    bot_names: bot_names.clone(),
+                    pacing_label: "120Hz",
+                    show_trails: true,
+                    mouse_mode,
+                    replay_progress: replay_data
+                        .as_ref()
+                        .map(|r| (replay_cursor, r.tick_count())),
+                });
+            }
+            frame.draw(snapshots.frame(1.0), false, None, (WIDTH * 2, HEIGHT * 2))?;
+        }
+        frame.save_png(png_path)?;
+        println!("Saved headless render: {}", png_path.display());
+        return Ok(());
+    }
     let mut pacing = if launch.native_25hz {
         RenderPacing::Native
     } else if launch.fps_120hz {
@@ -441,6 +633,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             if keys.take_toggle(Key::V) {
                 frame.toggle_skin();
             }
+            if keys.take_toggle(Key::X) {
+                frame.toggle_trails();
+            }
+            if keys.take_toggle(Key::Z) {
+                mouse_mode = !mouse_mode;
+            }
             let switch_mode = keys.take_press(Key::N);
             if switch_mode {
                 start_new_mode = Some(next_game_mode(mode));
@@ -530,23 +728,69 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         while accumulated >= TICK_DURATION && !menu.pauses_battle() {
             let tank_count = battle.tanks().len();
-            let mut inputs = keyboard.borrow_mut().next_tick_for(tank_count);
-            if !battle.phase().frozen() {
-                for (input, bot) in inputs.iter_mut().zip(&mut bots) {
-                    if let Some(bot) = bot {
-                        *input = bot.input(battle.maze(), snapshots.current());
+            let inputs = if let Some(ref rep) = replay_data {
+                if let Some(frame_in) = rep.tick_inputs(replay_cursor) {
+                    replay_cursor += 1;
+                    frame_in
+                } else {
+                    vec![tank_core::TankInput::default(); tank_count]
+                }
+            } else {
+                let mut v = keyboard.borrow_mut().next_tick_for(tank_count);
+                // 人类专属鼠标操控模式（仅限 P1 且非 AI 接管时生效，严格遵守 10°/tick 转向限制）
+                if mouse_mode
+                    && bots.first().and_then(Option::as_ref).is_none()
+                    && ext_bots.first().and_then(Option::as_ref).is_none()
+                    && size.0 > 0
+                    && size.1 > 0
+                {
+                    if let (Some(p1), Some(mpos)) = (
+                        snapshots.current().tanks().first().filter(|t| t.alive),
+                        window.get_mouse_pos(MouseMode::Clamp),
+                    ) {
+                        let target = Frame::world_point(snapshots.current(), mpos, size);
+                        let unit = snapshots.current().scale() / 50.0;
+                        v[0] = mouse_to_tank_input(
+                            p1.pose,
+                            target,
+                            unit,
+                            window.get_mouse_down(MouseButton::Left),
+                            window.get_mouse_down(MouseButton::Right),
+                        );
                     }
                 }
-            }
+                if !battle.phase().frozen() {
+                    let snap = snapshots.current();
+                    for (slot, out) in v.iter_mut().enumerate().take(tank_count) {
+                        if let Some(ext) = ext_bots.get_mut(slot).and_then(Option::as_mut) {
+                            *out = ext.decide(snap);
+                        } else if let Some(bot) = bots.get_mut(slot).and_then(Option::as_mut) {
+                            *out = bot.input(battle.maze(), snap);
+                        }
+                    }
+                }
+                v
+            };
             let before_audio = snapshots.current().clone();
-            battle.step(&inputs)?;
+            let report = battle.step(&inputs)?;
+            let kill_tick = battle.tick();
+            for hit in &report.hits {
+                frame.push_kill_event(Some(hit.owner), hit.victim, kill_tick);
+            }
             let mut keys = keyboard.borrow_mut();
             keys.set_round_frozen(battle.phase().frozen());
             if battle.round_number() != snapshots.current().round_number() {
-                menu.preferences()
-                    .configure_new_round(&mut battle, match_seed);
-                rules.start_round(&mut battle);
-                bots = bots_for_game_mode(mode, menu.preferences().battle_settings());
+                if !is_arena {
+                    menu.preferences()
+                        .configure_new_round(&mut battle, match_seed);
+                    rules.start_round(&mut battle);
+                    bots = bots_for_game_mode(mode, menu.preferences().battle_settings());
+                } else {
+                    for bot in bots.iter_mut().flatten() {
+                        bot.reset_loadout();
+                    }
+                    frame.clear_kill_feed();
+                }
                 keys.reset();
             } else {
                 rules.spawn_crate_if_due(&mut battle);
@@ -567,7 +811,22 @@ fn main() -> Result<(), Box<dyn Error>> {
             continue;
         }
         let alpha = pacing.alpha(accumulated);
-        let laika_status = bots.iter().flatten().next().map(LaikaBot::status);
+        let laika_status = if is_arena {
+            None
+        } else {
+            bots.iter().flatten().next().map(LaikaBot::status)
+        };
+        if is_arena {
+            frame.set_arena_hud(ArenaHudInfo {
+                bot_names: bot_names.clone(),
+                pacing_label: pacing.label(),
+                show_trails: true,
+                mouse_mode,
+                replay_progress: replay_data
+                    .as_ref()
+                    .map(|r| (replay_cursor, r.tick_count())),
+            });
+        }
         frame.draw_with_menu(
             snapshots.frame(alpha),
             show_probes,

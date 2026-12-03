@@ -7,6 +7,7 @@ mod vfx;
 use crate::assets::{CrateItem, LaikaPose, Skin, Sprite, Team};
 use crate::interpolate::RenderFrame;
 use crate::menus::{MenuFont, MenuOverlayState, MenuPainter};
+pub use hud::{ArenaHudInfo, KillFeedEntry};
 use hud::{HudCache, HudState};
 use std::io;
 use tank::TankColors;
@@ -62,6 +63,10 @@ pub struct Frame {
     skin_enabled: bool,
     pixels: Vec<u32>,
     vfx: Vfx,
+    arena_mode: bool,
+    show_trails: bool,
+    arena_hud: ArenaHudInfo,
+    kill_feed: Vec<KillFeedEntry>,
     #[cfg(test)]
     arena_redraws: usize,
 }
@@ -85,6 +90,10 @@ impl Frame {
             skin,
             pixels: Vec::new(),
             vfx: Vfx::default(),
+            arena_mode: false,
+            show_trails: false,
+            arena_hud: ArenaHudInfo::default(),
+            kill_feed: Vec::new(),
             #[cfg(test)]
             arena_redraws: 0,
         }
@@ -113,6 +122,69 @@ impl Frame {
         if self.skin.is_some() {
             self.skin_enabled = !self.skin_enabled;
         }
+    }
+
+    pub fn set_arena_mode(&mut self, enabled: bool) {
+        self.arena_mode = enabled;
+        if enabled {
+            self.show_trails = true;
+        }
+    }
+
+    pub fn set_show_trails(&mut self, show: bool) {
+        self.show_trails = show;
+        self.arena_hud.show_trails = show;
+    }
+
+    pub fn toggle_trails(&mut self) -> bool {
+        self.show_trails = !self.show_trails;
+        self.arena_hud.show_trails = self.show_trails;
+        self.show_trails
+    }
+
+    pub fn set_arena_hud(&mut self, info: ArenaHudInfo) {
+        self.arena_hud = info;
+        self.arena_hud.show_trails = self.show_trails;
+    }
+
+    pub fn push_kill_event(&mut self, killer: Option<usize>, victim: usize, tick: u64) {
+        self.kill_feed.push(KillFeedEntry {
+            killer,
+            victim,
+            tick,
+        });
+        if self.kill_feed.len() > 16 {
+            let drain = self.kill_feed.len() - 16;
+            self.kill_feed.drain(..drain);
+        }
+    }
+
+    pub fn clear_kill_feed(&mut self) {
+        self.kill_feed.clear();
+    }
+
+    pub fn save_png(&self, path: &std::path::Path) -> io::Result<()> {
+        let Some(scene) = &self.scene else {
+            return Err(io::Error::other("尚无已渲染帧可导出 PNG"));
+        };
+        scene
+            .save_png(path)
+            .map_err(|e| io::Error::other(format!("保存 PNG 失败: {e}")))
+    }
+
+    /// 将窗口像素坐标反投影为竞技场世界坐标（供人类专属鼠标操控模式使用）。
+    pub fn world_point(
+        snapshot: &RenderSnapshot,
+        window_pos: (f32, f32),
+        size: (usize, usize),
+    ) -> Point {
+        let stage = Self::stage_point(window_pos, size);
+        let origin = arena_origin(snapshot);
+        let view = arena_view(snapshot, origin);
+        let inv = view.invert().unwrap_or_default();
+        let mut pt = tiny_skia::Point::from_xy(stage.x as f32, stage.y as f32);
+        inv.map_point(&mut pt);
+        Point::new(f64::from(pt.x) - origin.x, f64::from(pt.y) - origin.y)
     }
 
     #[allow(dead_code)]
@@ -190,18 +262,34 @@ impl Frame {
             show_probes,
             laika.is_some(),
             active_skin,
+            self.arena_mode,
+            self.show_trails,
         );
-        self.hud_cache.composite(
-            scene,
-            transform,
-            HudState::new(
+        let use_arena_hud =
+            self.arena_mode || (snapshot.tanks().len() > 3 && snapshot.tanks().len() != 6);
+        if use_arena_hud {
+            self.hud_cache
+                .composite_arena(scene, transform, snapshot, &self.arena_hud)?;
+            self.hud_cache.draw_kill_feed(
+                scene,
+                transform,
                 snapshot,
-                show_probes,
-                laika,
-                self.skin.as_ref().map(|_| self.skin_enabled),
-            ),
-            active_skin,
-        )?;
+                &self.kill_feed,
+                &self.arena_hud.bot_names,
+            );
+        } else {
+            self.hud_cache.composite(
+                scene,
+                transform,
+                HudState::new(
+                    snapshot,
+                    show_probes,
+                    laika,
+                    self.skin.as_ref().map(|_| self.skin_enabled),
+                ),
+                active_skin,
+            )?;
+        }
         if laika.is_some() && snapshot.tanks().len() == 2 {
             if let Some(skin) = active_skin {
                 Canvas { scene, transform }.draw_laika_portrait(snapshot, skin);
@@ -585,6 +673,7 @@ impl Canvas<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_scene(
         &mut self,
         vfx: &Vfx,
@@ -593,6 +682,8 @@ impl Canvas<'_> {
         show_probes: bool,
         laika: bool,
         skin: Option<&Skin>,
+        arena_mode: bool,
+        show_trails: bool,
     ) {
         let snapshot = frame.snapshot;
         let unit = snapshot.scale() / 50.0;
@@ -651,6 +742,9 @@ impl Canvas<'_> {
             );
         }
 
+        if show_trails {
+            vfx.draw_trails(self, origin, unit, snapshot.tanks().len(), laika, arena_mode);
+        }
         self.aimers(frame, origin, laika);
         self.toro_trails(snapshot, origin, laika);
         for tank in snapshot.tanks().iter().filter(|tank| tank.alive) {
@@ -666,7 +760,7 @@ impl Canvas<'_> {
                     _ => None,
                 });
             let toro = toro_phase.is_some();
-            let team = Team::player_for(tank.id, snapshot.tanks().len(), laika);
+            let team = if arena_mode { Team::arena_slot(tank.id) } else { Team::player_for(tank.id, snapshot.tanks().len(), laika) };
             if let Some(sprites) = skin.and_then(|skin| {
                 let [hull, turret] = skin.tank(tank.weapon, toro, team)?;
                 let turret = if toro {
@@ -689,7 +783,7 @@ impl Canvas<'_> {
                     pose.angle_deg,
                     tank.tank_scale,
                     tank.weapon,
-                    TankColors::player_for(tank.id, snapshot.tanks().len(), laika),
+                    if arena_mode { TankColors::arena_slot(tank.id) } else { TankColors::player_for(tank.id, snapshot.tanks().len(), laika) },
                 );
                 if toro {
                     self.toro_horns(center, pose.angle_deg, unit, 255);
@@ -704,9 +798,24 @@ impl Canvas<'_> {
         self.mines(vfx, snapshot, origin, show_probes, laika, skin);
         self.shields(frame, origin, laika);
         vfx.draw_particles(self, origin, unit, laika, snapshot.tanks().len());
+        let team_colored_bullets = arena_mode || snapshot.tanks().len() > 3;
         for (index, bullet) in snapshot.bullets().iter().enumerate() {
             let p = translated(frame.bullet_position(index, bullet.position), origin);
-            if let Some(sprite) = skin.and_then(|skin| skin.bullet.as_ref()) {
+            if team_colored_bullets {
+                let colors = if arena_mode {
+                    TankColors::arena_slot(bullet.owner)
+                } else {
+                    TankColors::player_for(bullet.owner, snapshot.tanks().len(), laika)
+                };
+                self.circle(p, 3.1 * unit, TRACK, 255);
+                self.circle(p, 2.15 * unit, colors.turret, 255);
+                self.circle(
+                    Point::new(p.x - 0.55 * unit, p.y - 0.55 * unit),
+                    0.65 * unit,
+                    WHITE,
+                    220,
+                );
+            } else if let Some(sprite) = skin.and_then(|skin| skin.bullet.as_ref()) {
                 self.sprite(sprite, TankPose::new(p, 0.0), unit, 1.0);
             } else {
                 self.circle(p, 2.75 * unit, TRACK, 255);
@@ -716,12 +825,15 @@ impl Canvas<'_> {
             let projectile = frame.projectile(index, projectile);
             let center = translated(projectile.position, origin);
             let t = |(x, y)| local(center, projectile.angle_deg, unit, x, y);
-            let team =
-                TankColors::player_for(projectile.owner, snapshot.tanks().len(), laika).turret;
+            let team = if arena_mode {
+                TankColors::arena_slot(projectile.owner).turret
+            } else {
+                TankColors::player_for(projectile.owner, snapshot.tanks().len(), laika).turret
+            };
             if let Some(sprite) = skin.and_then(|skin| {
                 skin.projectile(
                     projectile.kind,
-                    Team::player_for(projectile.owner, snapshot.tanks().len(), laika),
+                    if arena_mode { Team::arena_slot(projectile.owner) } else { Team::player_for(projectile.owner, snapshot.tanks().len(), laika) },
                 )
             }) {
                 // 对齐 frag_bomb.as:38-39 & mine.as:31-32：破片精灵按 170% * (SCALE / 50) 缩放。
@@ -762,9 +874,9 @@ impl Canvas<'_> {
                 ProjectileKind::Gatling => {
                     self.silhouette(
                         &[(-1.2, -2.0), (1.2, -2.0), (1.2, 1.7), (-1.2, 1.7)].map(t),
-                        TRACK,
+                        if team_colored_bullets { team } else { TRACK },
                         255,
-                        0.0,
+                        if team_colored_bullets { (0.9 * unit) as f32 } else { 0.0 },
                     );
                 }
                 ProjectileKind::RcMissile => {

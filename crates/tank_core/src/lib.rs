@@ -18,7 +18,7 @@ pub mod weapon;
 
 pub use battle::{Battle, BattleError, Hit, RoundPhase, TickReport};
 pub use bullet::Bullet;
-pub use config::{BattleOptions, BattleSettings, CrateSettings, MazeOptions};
+pub use config::{BattleOptions, BattleSettings, CrateSettings, FriendlyFirePolicy, MazeOptions, RuleProfile, MAX_TANKS};
 pub use math::Point;
 pub use maze::{Cell, DeadEndPenalties, DistanceField, Maze, MazeError, WallHitQuery, WallSegment};
 pub use replay::{decode_input, encode_input, RemoteAimEvent, Replay};

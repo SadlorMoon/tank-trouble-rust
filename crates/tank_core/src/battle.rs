@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::bullet::Bullet;
-use crate::config::{BattleOptions, BattleSettings, CrateSettings, MazeOptions};
+use crate::config::{BattleOptions, BattleSettings, CrateSettings, FriendlyFirePolicy, MazeOptions, RuleProfile, MAX_TANKS};
 use crate::crate_pickup::CrateSystem;
 use crate::equipment::{Equipment, EquipmentKind};
 use crate::maze::{Cell, Maze, MazeError};
@@ -78,7 +78,7 @@ impl fmt::Display for BattleError {
                 "每 tick 必须提交 {expected} 份输入，实际收到 {actual} 份"
             ),
             Self::InvalidTankCount { count } => {
-                write!(formatter, "对战需要 1 到 6 辆坦克，实际收到 {count} 辆")
+                write!(formatter, "对战需要 1 到 {MAX_TANKS} 辆坦克，实际收到 {count} 辆")
             }
             Self::SpawnAreaTooSmall => write!(formatter, "连通出生区域至少需要每辆坦克对应两格"),
             Self::Maze(error) => fmt::Display::fmt(error, formatter),
@@ -118,6 +118,10 @@ pub struct TickReport {
 pub struct Battle {
     maze: Maze,
     settings: BattleSettings,
+    rule_profile: RuleProfile,
+    friendly_fire: FriendlyFirePolicy,
+    round_timeout_ticks: Option<u32>,
+    round_ticks: u32,
     tick: u64,
     round_number: u64,
     phase: RoundPhase,
@@ -190,6 +194,10 @@ impl Battle {
         Ok(Self {
             maze,
             settings: options.battle,
+            rule_profile: options.rule_profile,
+            friendly_fire: options.friendly_fire,
+            round_timeout_ticks: options.round_timeout_ticks,
+            round_ticks: 0,
             tick: 0,
             round_number: 1,
             phase: Self::initial_phase(tanks.len()),
@@ -215,7 +223,7 @@ impl Battle {
     }
 
     fn validate_tank_count(count: usize) -> Result<(), BattleError> {
-        if (1..=6).contains(&count) {
+        if (1..=MAX_TANKS).contains(&count) {
             Ok(())
         } else {
             Err(BattleError::InvalidTankCount { count })
@@ -306,6 +314,7 @@ impl Battle {
         self.bullets.clear();
         self.skid_particles.clear();
         self.phase = Self::initial_phase(self.tanks.len());
+        self.round_ticks = 0;
         self.round_number += 1;
         self.rng = rng;
         Ok(())
@@ -315,6 +324,12 @@ impl Battle {
         self.tick
     }
 
+    pub const fn rule_profile(&self) -> RuleProfile {
+        self.rule_profile
+    }
+    pub const fn friendly_fire(&self) -> FriendlyFirePolicy {
+        self.friendly_fire
+    }
     pub const fn round_number(&self) -> u64 {
         self.round_number
     }
@@ -422,7 +437,7 @@ impl Battle {
     }
 
     fn advance_phase(&mut self, tank_destroyed: bool) -> Result<(), BattleError> {
-        let is_3v3 = self.tanks.len() == 6;
+        let is_3v3 = self.tanks.len() == 6 && self.rule_profile == RuleProfile::Classic4399;
         let red_alive = self
             .tanks
             .iter()
@@ -447,7 +462,14 @@ impl Battle {
                     ticks_left: KILL_END_COUNTDOWN_TICKS - FROZEN_TICKS - 1,
                 }
             }
-            RoundPhase::Playing => RoundPhase::Playing,
+            RoundPhase::Playing => {
+                self.round_ticks = self.round_ticks.saturating_add(1);
+                if self.round_timeout_ticks.map_or(false, |limit| self.round_ticks >= limit) {
+                    RoundPhase::Aftermath { ticks_left: 1 }
+                } else {
+                    RoundPhase::Playing
+                }
+            }
             RoundPhase::Aftermath { ticks_left: 1 } => {
                 if is_3v3 {
                     if red_alive > 0 && blue_alive == 0 {
@@ -537,10 +559,12 @@ impl Battle {
         let mut hits = Vec::new();
         let tanks = &mut self.tanks;
         self.special.steer_remotes(inputs, existing_specials);
+        let arena_balanced = self.rule_profile == RuleProfile::ArenaBalanced;
         self.special.advance_equipment(
             &self.maze,
             tanks,
             self.settings.use_smooth_collision,
+            arena_balanced,
             &mut hits,
             &mut SkidEffects {
                 rng: &mut self.rng,
@@ -552,7 +576,7 @@ impl Battle {
             tank.equipment.advance_shield(alive);
         }
         retain_existing(&mut self.bullets, existing_bullets, |bullet| {
-            bullet.advance(&self.maze, tanks, &mut hits)
+            bullet.advance(&self.maze, tanks, &mut hits, arena_balanced)
         });
         self.special.advance(
             &self.maze,
@@ -560,6 +584,7 @@ impl Battle {
             &mut self.rng,
             &mut hits,
             existing_specials,
+            arena_balanced,
         );
         retain_existing(&mut self.skid_particles, existing_particles, |particle| {
             particle.advance(&self.maze.drawn_walls(), &mut self.rng)
@@ -1119,8 +1144,8 @@ mod tests {
             Err(BattleError::SpawnAreaTooSmall)
         );
         assert_eq!(
-            Battle::new_random_round(7, BattleSettings::default(), None, 10),
-            Err(BattleError::InvalidTankCount { count: 7 })
+            Battle::new_random_round(17, BattleSettings::default(), None, 10),
+            Err(BattleError::InvalidTankCount { count: 17 })
         );
         let options = Some(MazeOptions {
             width: 3,
@@ -1133,5 +1158,47 @@ mod tests {
         assert_eq!(battle.maze().dimensions(), (3, 2));
         assert_eq!(battle.round_number(), 2);
         assert_eq!(battle.scores(), &[0, 0, 0]);
+    }
+
+    #[test]
+    fn arena_balanced_supports_sixteen_tanks_ram_kill_and_point_blank_death_ray() {
+        let arena_opts = BattleOptions::arena(16);
+        let maze_opts = MazeOptions::for_arena(16);
+        let mut battle =
+            Battle::new_random_round_with_options(16, arena_opts, Some(maze_opts), 2026).unwrap();
+        assert_eq!(battle.tanks().len(), 16);
+        assert_eq!(battle.rule_profile(), RuleProfile::ArenaBalanced);
+        assert_eq!(battle.friendly_fire(), FriendlyFirePolicy::Full);
+        let inputs = vec![TankInput::default(); 16];
+        battle.step(&inputs).unwrap();
+
+        // Point-blank Death Ray facing victim's right side (0 deg) now kills in ArenaBalanced
+        let open: Vec<_> = (0..6)
+            .flat_map(|x| {
+                (0..6).flat_map(move |y| {
+                    let mut v = Vec::new();
+                    if x + 1 < 6 {
+                        v.push((Cell::new(x, y), Cell::new(x + 1, y)));
+                    }
+                    if y + 1 < 6 {
+                        v.push((Cell::new(x, y), Cell::new(x, y + 1)));
+                    }
+                    v
+                })
+            })
+            .collect();
+        let maze = Maze::from_passages(6, 6, &open).unwrap();
+        let c = maze.cell_center(Cell::new(2, 2)).unwrap();
+        let spawns = [
+            TankPose::new(c, 90.0),
+            TankPose::new(Point::new(c.x + 15.0, c.y), 0.0),
+        ];
+        let mut duel = Battle::new_with_options(maze, BattleOptions::arena(2), &spawns).unwrap();
+        assert!(duel.debug_set_weapon(0, WeaponKind::DeathRay));
+        duel.step(&[TankInput { fire: true, ..TankInput::default() }, TankInput::default()]).unwrap();
+        for _ in 0..20 {
+            duel.step(&[TankInput::default(), TankInput::default()]).unwrap();
+        }
+        assert!(!duel.tanks()[1].is_alive(), "ArenaBalanced Death Ray must hit point-blank");
     }
 }

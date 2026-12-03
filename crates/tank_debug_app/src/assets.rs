@@ -61,12 +61,24 @@ impl Sprite {
 #[derive(Clone, Copy)]
 pub struct Team(usize);
 
-// Red, green, blue and Laika. Each pair is the chassis and turret Color.setRGB value.
-const COLORS: [(u32, u32); 4] = [
-    (0xFF0000, 0xFF0000),
-    (0x00FF00, 0x00FF00),
-    (0x0000FF, 0x0000FF),
-    (0x262626, 0x666666),
+// Red, green, blue, Laika + 12 high-contrast Arena colors (chassis, turret Color.setRGB).
+const COLORS: [(u32, u32); 16] = [
+    (0xFF0000, 0xFF0000), // 0: 红
+    (0x00FF00, 0x00FF00), // 1: 绿
+    (0x0000FF, 0x0000FF), // 2: 蓝
+    (0x262626, 0x666666), // 3: Laika 炭灰
+    (0xFF8C00, 0xFFA500), // 4: 橙
+    (0x00CED1, 0x00E5EE), // 5: 青
+    (0x9932CC, 0xBA55D3), // 6: 紫
+    (0xDAA520, 0xFFD700), // 7: 金黄
+    (0xFF1493, 0xFF69B4), // 8: 粉红
+    (0x008B8B, 0x20B2AA), // 9: 鸭青
+    (0x7FFF00, 0xADFF2F), // 10: 荧光绿
+    (0xFF4500, 0xFF6347), // 11: 珊瑚红
+    (0x4169E1, 0x6495ED), // 12: 宝蓝
+    (0x3CB371, 0x66CDAA), // 13: 薄荷绿
+    (0xDC143C, 0xF05070), // 14: 绯红
+    (0x708090, 0x90A4AE), // 15: 钢蓝灰
 ];
 
 impl Team {
@@ -77,9 +89,15 @@ impl Team {
     pub fn player_for(id: usize, tank_count: usize, laika: bool) -> Self {
         if tank_count == 6 {
             Self(if id < 3 { 0 } else { 2 })
+        } else if tank_count > 3 {
+            Self(id % COLORS.len())
         } else {
             Self::player(id, laika)
         }
+    }
+
+    pub fn arena_slot(id: usize) -> Self {
+        Self(id % COLORS.len())
     }
 }
 

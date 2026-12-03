@@ -1,5 +1,7 @@
 //! 特殊武器的逻辑状态与表现数据。
 
+use crate::bullet::hit_tanks_at_with_profile;
+
 mod death_ray;
 mod mine;
 
@@ -211,7 +213,7 @@ impl Flight {
         }
     }
 
-    fn advance(&mut self, maze: &Maze, tanks: &mut [Tank], hits: &mut Vec<Hit>) -> bool {
+    fn advance(&mut self, maze: &Maze, tanks: &mut [Tank], hits: &mut Vec<Hit>, arena_balanced: bool) -> bool {
         if matches!(self.mode, FlightMode::Fragment { .. }) {
             return self.advance_fragment(maze, tanks, hits);
         }
@@ -221,7 +223,7 @@ impl Flight {
             }
         }
         if matches!(self.mode, FlightMode::Remote { .. }) {
-            return self.advance_remote(maze, tanks, hits);
+            return self.advance_remote(maze, tanks, hits, arena_balanced);
         }
         if matches!(self.mode, FlightMode::Homing(HomingPhase::Seeking(_))) {
             if let Some((target_id, target)) = homing_target_cached(
@@ -240,7 +242,13 @@ impl Flight {
         } else {
             self.advance_wall_steps(maze, None);
         }
-        if self.deadly == 0 && hit_tanks_at(tanks, hits, self.owner, self.position, |_| true) {
+        let owner = self.owner;
+        let is_gatling = matches!(self.mode, FlightMode::Gatling);
+        if (self.deadly == 0 || (arena_balanced && is_gatling))
+            && hit_tanks_at_with_profile(tanks, hits, owner, self.position, arena_balanced, |tank| {
+                self.deadly == 0 || tank.id() != owner
+            })
+        {
             return false;
         }
         if let FlightMode::Homing(HomingPhase::Blind(left)) = self.mode {
@@ -281,7 +289,7 @@ impl Flight {
         *angle_deg = angle_deg.rem_euclid(360.0);
     }
 
-    fn advance_remote(&mut self, maze: &Maze, tanks: &mut [Tank], hits: &mut Vec<Hit>) -> bool {
+    fn advance_remote(&mut self, maze: &Maze, tanks: &mut [Tank], hits: &mut Vec<Hit>, arena_balanced: bool) -> bool {
         let FlightMode::Remote {
             angle_deg,
             cancelled,
@@ -327,13 +335,21 @@ impl Flight {
         }
         *angle_deg = angle_deg.rem_euclid(360.0);
         let tank_count = tanks.len();
-        if let Some(victim) = tanks.iter().find(|tank| {
-            tank.is_alive()
-                && !crate::battle::same_team(tank_count, self.owner, tank.id())
+        if let Some(victim_id) = tanks.iter().find_map(|tank| {
+            let team_immune = !arena_balanced && crate::battle::same_team(tank_count, self.owner, tank.id());
+            (tank.is_alive()
+                && !team_immune
                 && tank.contains(self.position)
-                && !(tank.id() == self.owner && tank.equipment.protects_owner())
+                && !(tank.id() == self.owner && tank.equipment.protects_owner()))
+                .then_some(tank.id())
         }) {
-            register_hit(tanks, hits, self.owner, victim.id());
+            if arena_balanced
+                && victim_id != self.owner
+                && crate::equipment::absorb_special_hit(&mut tanks[victim_id], self.position)
+            {
+                return false;
+            }
+            register_hit(tanks, hits, self.owner, victim_id);
             return false;
         }
         self.ticks_left -= 1;
@@ -765,10 +781,19 @@ impl SpecialWeapons {
         maze: &Maze,
         tanks: &mut [Tank],
         smooth: bool,
+        arena_balanced: bool,
         hits: &mut Vec<Hit>,
         effects: &mut SkidEffects<'_>,
     ) {
-        advance_toros(maze, tanks, smooth, &mut self.toro_trails, hits, effects);
+        advance_toros(
+            maze,
+            tanks,
+            smooth,
+            arena_balanced,
+            &mut self.toro_trails,
+            hits,
+            effects,
+        );
     }
 
     fn aimer_ready(&self, tank: &Tank) -> bool {
@@ -934,12 +959,13 @@ impl SpecialWeapons {
         rng: &mut impl GameRng,
         hits: &mut Vec<Hit>,
         frame: SpecialFrame,
+        arena_balanced: bool,
     ) {
         retain_existing(&mut self.lasers, frame.lasers, |laser| {
             laser.advance(maze, tanks, hits)
         });
         retain_existing(&mut self.death_rays, frame.death_rays, |ray| {
-            if ray.advance(maze, tanks, hits) {
+            if ray.advance(maze, tanks, hits, arena_balanced) {
                 return true;
             }
             tanks[ray.view().owner].set_weapon(WeaponKind::Bullet);
@@ -947,7 +973,7 @@ impl SpecialWeapons {
         });
         let mut fragments = Vec::new();
         retain_existing(&mut self.flights, frame.flights, |flight| {
-            if flight.advance(maze, tanks, hits) {
+            if flight.advance(maze, tanks, hits, arena_balanced) {
                 return true;
             }
             match flight.mode {
@@ -1045,7 +1071,7 @@ mod tests {
                 mode,
                 homing_cache: None,
             };
-            assert!(flight.advance(&maze, &mut tanks, &mut hits));
+            assert!(flight.advance(&maze, &mut tanks, &mut hits, false));
             assert!(flight.step.x < 0.0);
             assert!(hits.is_empty());
             assert!(matches!(
@@ -1184,20 +1210,20 @@ mod tests {
                 weapons.flights[0].view().velocity.x,
                 4.5 * (maze.scale() / 50.0),
             );
-            weapons.advance(
-                &maze,
+            weapons.advance(&maze,
                 &mut tanks,
                 &mut rng,
                 &mut hits,
                 weapons.frame_start(),
+                false,
             );
             weapons.handle_trigger(&mut tanks[0], &maze, false, true, &mut rng);
-            weapons.advance(
-                &maze,
+            weapons.advance(&maze,
                 &mut tanks,
                 &mut rng,
                 &mut hits,
                 weapons.frame_start(),
+                false,
             );
             assert_eq!(
                 weapons.projectiles().next().unwrap().kind,
@@ -1211,7 +1237,7 @@ mod tests {
             } else {
                 weapons.flights[0].ticks_left = 1;
             }
-            weapons.advance(&maze, &mut tanks, &mut rng, &mut hits, frame);
+            weapons.advance(&maze, &mut tanks, &mut rng, &mut hits, frame, false);
             assert_eq!(tanks[0].weapon(), WeaponKind::Bullet);
             let views: Vec<_> = weapons.projectiles().collect();
             assert_eq!(views.len(), 40);
@@ -1250,7 +1276,7 @@ mod tests {
             homing_cache: None,
         };
         let mut hits = Vec::new();
-        assert!(fragment.advance(&maze, &mut [], &mut hits));
+        assert!(fragment.advance(&maze, &mut [], &mut hits, false));
         close(fragment.position.x, edge - 2.0);
         close(fragment.view().velocity.x, -21.0);
         close(fragment.view().angle_deg, 25.0);
@@ -1260,7 +1286,7 @@ mod tests {
         ));
         assert_eq!(fragment.view().opacity, 1.0);
         for tick in 1..=20 {
-            assert_eq!(fragment.advance(&maze, &mut [], &mut hits), tick < 20);
+            assert_eq!(fragment.advance(&maze, &mut [], &mut hits, false), tick < 20);
             assert_eq!(fragment.position.x, edge - 2.0);
             close(fragment.view().opacity, f64::from(20 - tick) / 20.0);
         }
@@ -1270,13 +1296,13 @@ mod tests {
         fragment.mode = mode;
         fragment.position = Point::new(scale * 0.2, scale * 0.5);
         fragment.step = Point::new(scale * 0.09, 0.0);
-        assert!(fragment.advance(&maze, &mut targets, &mut hits));
+        assert!(fragment.advance(&maze, &mut targets, &mut hits, false));
         assert!(hits.is_empty());
 
         fragment.mode = mode;
         fragment.position = Point::new(scale * 0.2, scale * 0.5);
         fragment.step = Point::new(scale * 0.3 / 7.0, 0.0);
-        assert!(!fragment.advance(&maze, &mut targets, &mut hits));
+        assert!(!fragment.advance(&maze, &mut targets, &mut hits, false));
         assert_eq!(
             hits,
             [
@@ -1356,11 +1382,11 @@ mod tests {
         flight.step = Point::new(0.0, 0.0);
         let mut hits = Vec::new();
         for deadly in [1, 0] {
-            assert!(flight.advance(&maze, &mut tanks, &mut hits));
+            assert!(flight.advance(&maze, &mut tanks, &mut hits, false));
             assert_eq!(flight.deadly, deadly);
             assert!(hits.is_empty());
         }
-        assert!(!flight.advance(&maze, &mut tanks, &mut hits));
+        assert!(!flight.advance(&maze, &mut tanks, &mut hits, false));
         assert_eq!(
             hits,
             [Hit {
@@ -1389,7 +1415,7 @@ mod tests {
             .hit_wall(shot.position.x, shot.position.y));
         let mut hits = Vec::new();
         for tick in 1..=125 {
-            assert_eq!(shot.advance(&maze, &mut [], &mut hits), tick < 125);
+            assert_eq!(shot.advance(&maze, &mut [], &mut hits, false), tick < 125);
             assert_eq!(shot.ticks_left, 125 - tick);
             if tick == 1 {
                 assert!(shot.step.x > 0.0);
@@ -1422,12 +1448,12 @@ mod tests {
         controller.handle_trigger(&mut tanks[0], &maze, true, true, &mut rng);
         let start = controller.flights[0].position;
         for tick in 1..=50 {
-            controller.advance(
-                &maze,
+            controller.advance(&maze,
                 &mut tanks,
                 &mut rng,
                 &mut hits,
                 controller.frame_start(),
+                false,
             );
             let view = controller.flights[0].view();
             close(
@@ -1437,23 +1463,23 @@ mod tests {
             close(view.position.y, start.y);
             assert_eq!(view.homing_active, tick == 50);
         }
-        controller.advance(
-            &maze,
+        controller.advance(&maze,
             &mut tanks,
             &mut rng,
             &mut hits,
             controller.frame_start(),
+                false,
         );
         let view = controller.flights[0].view();
         assert_ne!(view.velocity.y, 0.0);
         assert!(view.velocity.x.hypot(view.velocity.y) <= 4.5 * maze.scale() / 50.0 + 1e-12);
         controller.flights[0].ticks_left = 1;
-        controller.advance(
-            &maze,
+        controller.advance(&maze,
             &mut tanks,
             &mut rng,
             &mut hits,
             controller.frame_start(),
+                false,
         );
         assert!(controller.flights.is_empty());
         assert_eq!(tanks[0].weapon(), WeaponKind::Bullet);
@@ -1518,11 +1544,11 @@ mod tests {
         };
         tanks.iter_mut().for_each(|tank| tank.alive = false);
         let mut hits = Vec::new();
-        assert!(missile.advance(&maze, &mut tanks, &mut hits));
+        assert!(missile.advance(&maze, &mut tanks, &mut hits, false));
         assert_eq!(missile.position, middle);
         assert!(!missile.view().homing_active);
         tanks[2].alive = true;
-        assert!(missile.advance(&maze, &mut tanks, &mut hits));
+        assert!(missile.advance(&maze, &mut tanks, &mut hits, false));
         close(missile.position.x, middle.x + 0.5);
         assert_eq!(missile.step, Point::new(0.1, 0.0));
         assert!(!missile.view().homing_active);
@@ -1541,7 +1567,7 @@ mod tests {
         weapons.handle_trigger(&mut tanks[0], &maze, true, true, &mut rng);
         let mut hits = Vec::new();
         let frame = weapons.frame_start();
-        weapons.advance(&maze, &mut tanks, &mut rng, &mut hits, frame);
+        weapons.advance(&maze, &mut tanks, &mut rng, &mut hits, frame, false);
         assert!(weapons.flights.is_empty());
         assert_eq!(
             hits,

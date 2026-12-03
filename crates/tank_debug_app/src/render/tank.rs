@@ -33,6 +33,35 @@ impl TankColors {
         }
     }
 
+    pub(super) fn arena_slot(id: usize) -> Self {
+        const PALETTE: [(u32, u32, u32, u32, u32); 16] = [
+            (0xAB1616, 0xE61919, 0xFF5353, 0xB01515, 0xEF4141), // 0: 红
+            (0x137A13, 0x19D919, 0x76EB58, 0x149714, 0x31BA5B), // 1: 绿
+            (0x173CB6, 0x1A53FF, 0x729BFF, 0x183CC5, 0x4E80EC), // 2: 蓝
+            (0x2B303A, 0x626A78, 0x9AA2B0, 0x3F4652, 0x8D95A7), // 3: 炭灰
+            (0xC96400, 0xFF8C00, 0xFFB84D, 0xB35900, 0xFF9F1C), // 4: 橙
+            (0x008A94, 0x00C8D7, 0x66E6F0, 0x007580, 0x00D4E0), // 5: 青
+            (0x6E1E9E, 0x9B30E8, 0xC678FF, 0x5D1887, 0xA84AF0), // 6: 紫
+            (0xB38600, 0xE6B800, 0xFFE066, 0x997300, 0xF2C922), // 7: 金
+            (0xB80D68, 0xF02492, 0xFF7AC2, 0x9E0A58, 0xF542A4), // 8: 粉
+            (0x0D6E6E, 0x17A6A6, 0x5FD3D3, 0x0A5959, 0x20B8B8), // 9: 鸭青
+            (0x528A00, 0x82D400, 0xB8F553, 0x457500, 0x94E01B), // 10: 荧光绿
+            (0xBD310E, 0xF24E24, 0xFF8A6B, 0xA3290B, 0xF56038), // 11: 珊瑚
+            (0x28479E, 0x4270F0, 0x85A6FF, 0x213B85, 0x5480F5), // 12: 宝蓝
+            (0x1E8255, 0x2EC480, 0x7AE6B5, 0x176B45, 0x3CD18E), // 13: 薄荷
+            (0x9E0E2F, 0xDB1A47, 0xFF6B8E, 0x870A27, 0xE62E59), // 14: 绯红
+            (0x4E5D6C, 0x758A9E, 0xA7BACB, 0x3F4C59, 0x869BB0), // 15: 钢灰
+        ];
+        let (body, turret, light, shade, energy) = PALETTE[id % PALETTE.len()];
+        Self {
+            body,
+            turret,
+            energy,
+            light,
+            shade,
+        }
+    }
+
     pub(super) fn player_for(id: usize, tank_count: usize, laika: bool) -> Self {
         if tank_count == 6 {
             let (body, turret, light, shade, energy) = match id {
@@ -50,6 +79,8 @@ impl TankColors {
                 light,
                 shade,
             }
+        } else if tank_count > 3 {
+            Self::arena_slot(id)
         } else {
             Self::player(id, laika)
         }
