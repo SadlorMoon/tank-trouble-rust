@@ -1209,11 +1209,21 @@ mod window_focus {
         static INTERRUPTED: Cell<bool> = const { Cell::new(true) };
     }
 
+    #[link(name = "imm32")]
+    extern "system" {
+        fn ImmAssociateContext(window: *mut c_void, imc: *mut c_void) -> *mut c_void;
+    }
+
     pub fn install(window: &Window) -> io::Result<()> {
         // minifb owns the live HWND on this thread. The callback stores no window pointer.
-        let installed = unsafe { SetWindowSubclass(window.get_window_handle(), observe, 0, 0) };
+        let hwnd = window.get_window_handle();
+        let installed = unsafe { SetWindowSubclass(hwnd, observe, 0, 0) };
         if installed == 0 {
             return Err(io::Error::other("无法监听窗口失焦和最小化消息"));
+        }
+        // 为当前游戏窗口禁用 Windows 中文输入法上下文，防止按 WASD 等方向键时弹出候选框（不影响其他软件）。
+        unsafe {
+            ImmAssociateContext(hwnd, std::ptr::null_mut());
         }
         Ok(())
     }
