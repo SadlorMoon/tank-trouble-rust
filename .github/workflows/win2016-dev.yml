@@ -2,19 +2,43 @@ name: Windows Server 2016 desktop validation
 
 on:
   push:
+    branches:
+      - dev-arena
+      - dev
   workflow_dispatch:
     inputs:
+      run_build:
+        description: Build tank_debug_app
+        type: boolean
+        default: true
+      release:
+        description: Build and run with --release
+        type: boolean
+        default: false
       run_tests:
         description: Run Rust workspace tests
         type: boolean
         default: true
       preview:
-        description: Open the debug app in the signed-in Windows desktop
+        description: Open tank_debug_app in the signed-in RDP desktop
         type: boolean
         default: false
+      preview_args:
+        description: CLI arguments for tank_debug_app preview
+        type: string
+        default: '--seat mouse --seat p1 --seat laika --seat laika --seat laika --seat laika'
+      preview_seconds:
+        description: Seconds to keep the preview window open
+        type: string
+        default: '45'
+      custom_command:
+        description: Optional PowerShell command to execute on Win2016
+        type: string
+        default: ''
 
 permissions:
-  contents: read
+  contents: write
+  actions: write
 
 jobs:
   validate:
@@ -32,7 +56,9 @@ jobs:
           $git = 'C:\actions-runner\tools\git\cmd'
           $rust = Join-Path $env:USERPROFILE '.cargo\bin'
           foreach ($directory in $git, $rust) {
-            Add-Content -LiteralPath $env:GITHUB_PATH -Value $directory -Encoding utf8
+            if (Test-Path -LiteralPath $directory) {
+              Add-Content -LiteralPath $env:GITHUB_PATH -Value $directory -Encoding utf8
+            }
           }
 
       - name: Check out the selected commit
@@ -40,9 +66,23 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build the debug app
+      - name: Run custom PowerShell command (optional)
+        if: github.event_name == 'workflow_dispatch' && inputs.custom_command != ''
+        env:
+          CUSTOM_CMD: ${{ inputs.custom_command }}
         run: |
-          cargo build --locked -p tank_debug_app
+          Write-Host "Running custom PowerShell command in Session $((Get-Process -Id $PID).SessionId)..."
+          Invoke-Expression $env:CUSTOM_CMD
+          if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build tank_debug_app
+        if: github.event_name == 'push' || inputs.run_build || inputs.preview
+        run: |
+          if ('${{ inputs.release }}' -eq 'true') {
+            cargo build --locked --release -p tank_debug_app
+          } else {
+            cargo build --locked -p tank_debug_app
+          }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run workspace tests
@@ -51,18 +91,37 @@ jobs:
           cargo test --locked --workspace --no-fail-fast
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Preview the debug app in the desktop session
-        if: inputs.preview
+      - name: Preview tank_debug_app in the RDP desktop session
+        if: github.event_name == 'workflow_dispatch' && inputs.preview
+        env:
+          PREVIEW_ARGS: ${{ inputs.preview_args }}
+          PREVIEW_SECONDS: ${{ inputs.preview_seconds }}
         run: |
           Add-Type -AssemblyName System.Drawing
           Add-Type -AssemblyName System.Windows.Forms
 
           $output = Join-Path $env:RUNNER_TEMP "tank-preview-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          New-Item -ItemType Directory -Path $output | Out-Null
-          $app = Join-Path $PWD 'target\debug\tank_debug_app.exe'
-          $process = Start-Process -FilePath $app -WorkingDirectory $PWD -PassThru `
-            -RedirectStandardOutput (Join-Path $output 'stdout.txt') `
-            -RedirectStandardError (Join-Path $output 'stderr.txt')
+          New-Item -ItemType Directory -Path $output -Force | Out-Null
+          $profileDir = if ('${{ inputs.release }}' -eq 'true') { 'release' } else { 'debug' }
+          $app = Join-Path $PWD "target\$profileDir\tank_debug_app.exe"
+
+          $waitSec = 45
+          [void][int]::TryParse($env:PREVIEW_SECONDS, [ref]$waitSec)
+          if ($waitSec -lt 5) { $waitSec = 5 }
+          if ($waitSec -gt 300) { $waitSec = 300 }
+
+          $startParams = @{
+            FilePath               = $app
+            WorkingDirectory       = $PWD
+            PassThru               = $true
+            RedirectStandardOutput = (Join-Path $output 'stdout.txt')
+            RedirectStandardError  = (Join-Path $output 'stderr.txt')
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:PREVIEW_ARGS)) {
+            $startParams['ArgumentList'] = $env:PREVIEW_ARGS
+          }
+
+          $process = Start-Process @startParams
           try {
             $deadline = (Get-Date).AddSeconds(25)
             do {
@@ -75,34 +134,41 @@ jobs:
               throw 'The debug app did not create a window.'
             }
 
-            Start-Sleep -Seconds 2
-            $bounds = [Windows.Forms.SystemInformation]::VirtualScreen
-            $bitmap = [Drawing.Bitmap]::new($bounds.Width, $bounds.Height)
+            Write-Host "Debug window opened in desktop session $($process.SessionId) with args: $($env:PREVIEW_ARGS)"
+            Start-Sleep -Seconds 3
+
+            # Capture live RDP desktop if the RDP window is currently attached/unminimized.
             try {
-              $graphics = [Drawing.Graphics]::FromImage($bitmap)
+              $bounds = [Windows.Forms.SystemInformation]::VirtualScreen
+              $bitmap = [Drawing.Bitmap]::new($bounds.Width, $bounds.Height)
               try {
-                $graphics.CopyFromScreen($bounds.Location, [Drawing.Point]::Empty, $bounds.Size)
+                $graphics = [Drawing.Graphics]::FromImage($bitmap)
+                try {
+                  $graphics.CopyFromScreen($bounds.Location, [Drawing.Point]::Empty, $bounds.Size)
+                } finally {
+                  $graphics.Dispose()
+                }
+                $bitmap.Save((Join-Path $output 'rdp-desktop.png'), [Drawing.Imaging.ImageFormat]::Png)
+                Write-Host 'Captured live RDP desktop screenshot (rdp-desktop.png).'
               } finally {
-                $graphics.Dispose()
+                $bitmap.Dispose()
               }
-              $bitmap.Save((Join-Path $output 'rdp-desktop.png'), [Drawing.Imaging.ImageFormat]::Png)
-            } finally {
-              $bitmap.Dispose()
+            } catch {
+              Write-Warning "CopyFromScreen skipped (RDP may be minimized or detached): $($_.Exception.Message)"
             }
 
-            Write-Host "Debug window opened in desktop session $($process.SessionId)."
-            Wait-Process -Id $process.Id -Timeout 90 -ErrorAction SilentlyContinue
+            Wait-Process -Id $process.Id -Timeout $waitSec -ErrorAction SilentlyContinue
           } finally {
             $process.Refresh()
             if (-not $process.HasExited -and $process.CloseMainWindow()) {
               [void]$process.WaitForExit(3000)
             }
             $process.Refresh()
-            if (-not $process.HasExited) { Stop-Process -Id $process.Id }
+            if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force }
           }
 
-      - name: Upload debug window and app logs
-        if: always() && inputs.preview
+      - name: Upload preview logs and screenshots
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.preview
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: win2016-preview
