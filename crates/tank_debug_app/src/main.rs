@@ -609,10 +609,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Optional headless PNG export mode (for automated visual verification / thumbnail capture)
     if let Some(ref png_path) = launch.render_png {
         let mut frame = Frame::new()?;
-    if is_arena {
-        frame.set_arena_mode(true);
-        frame.set_show_trails(true);
-    }
         if is_arena {
             frame.set_arena_mode(true);
             frame.set_show_trails(true);
@@ -711,9 +707,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
     #[cfg(target_os = "windows")]
     window_focus::install(&window)?;
-    window.set_background_color(255, 255, 255);
+    if is_arena {
+        window.set_background_color(17, 23, 34);
+    } else {
+        window.set_background_color(255, 255, 255);
+    }
     window.set_target_fps(pacing.fps());
     let mut frame = Frame::new()?;
+    if is_arena {
+        frame.set_arena_mode(true);
+        frame.set_show_trails(true);
+    }
     let keyboard = Rc::new(RefCell::new(Keyboard::default()));
     window.set_input_callback(Box::new(KeyEvents(Rc::clone(&keyboard))));
     let mut snapshots = Snapshots::new(&battle);
