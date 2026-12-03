@@ -109,3 +109,54 @@
    ```
 3. **基于 `.telemetry.json` 迭代优化**：
    每次对战导出的 `.telemetry.json` 包含每名选手的 `score`、`kills`、`deaths`、`suicides`（自杀次数）、`alive_ticks`（存活帧数）以及完整击杀事件日志 `events`，可直接用于分析自杀率、躲弹能力与开火时机。
+
+
+---
+
+## 4. 场外无头自博弈与自动迭代指南（Self-Play）
+
+外部战斗程序无需打开图形窗口，可以直接在本地用 `tank_arena` 进行**高速无头自博弈**，快速验证策略改动并迭代程序。
+
+### 4.1 自己打自己（左右互搏）
+
+多次传入 `--bot` 即可把同一个脚本挂载到多个槽位，观察多车混战下的走位、卡位与反弹自杀情况：
+
+```bash
+cargo run --release -p tank_arena -- \
+  --tanks 4 --rounds 30 --seed 1001 \
+  --bot "python3 bots/my_bot.py" \
+  --bot "python3 bots/my_bot.py" \
+  --bot "python3 bots/my_bot.py" \
+  --bot "python3 bots/my_bot.py" \
+  --telemetry selfplay.telemetry.json
+```
+
+### 4.2 新旧版本 A/B 对比 + Laika 基准陪练
+
+将新版本 `v2` 与旧版本 `v1` 以及内置 `LaikaBot`（未指定 `--bot` 的空槽位自动填充 `Laika`）同场竞技，并换多组 `--seed` 排除地图运气：
+
+```bash
+for SEED in 101 202 303 404 505; do
+  cargo run --release -p tank_arena -- \
+    --tanks 6 --rounds 20 --seed $SEED \
+    --bot "python3 bots/my_bot_v2.py" \
+    --bot "python3 bots/my_bot_v2.py" \
+    --bot "python3 bots/my_bot_v1.py" \
+    --bot "python3 bots/my_bot_v1.py" \
+    --replay "replays/ab_${SEED}.ttrep" \
+    --telemetry "eval/ab_${SEED}.telemetry.json"
+done
+```
+
+### 4.3 基于 `.telemetry.json` 的自动进化闭环
+
+建议用外层 Python 驱动脚本串联以下 4 步：
+
+1. **跑批量评测**：并发调用 `tank_arena` 跑 5~10 个不同 seed，共 100~200 回合。
+2. **解析关键诊断指标**（来自 `.telemetry.json`）：
+   - `score / rounds`：净胜率；
+   - `suicides / deaths`：全友伤下的自杀占比（高于 25% 说明贴墙开火或反弹预判不足）；
+   - `alive_ticks`：平均存活时间（衡量躲弹生存能力）；
+   - `events[]`：精确到 `tick`、`victim_pos`、`projectiles_on_field` 的死亡现场日志。
+3. **定向迭代**：将低分或高自杀对局的 `.telemetry.json` 摘要喂给大模型（LLM Coding Agent）或超参数优化器（网格搜索 / 遗传算法 / CMA-ES）调整策略代码或阈值参数。
+4. **回归门禁与可视化抽查**：仅当新版本在多组未见过的 `--seed` 上胜率显著优于旧版本时保留；对关键败局用 `tank_debug_app --replay replays/ab_101.ttrep` 打开 120Hz 轨迹回放肉眼复盘。

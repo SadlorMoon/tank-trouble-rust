@@ -2,6 +2,7 @@
 
 #![deny(unsafe_code)]
 
+mod arena_menu;
 mod assets;
 mod audio;
 mod input;
@@ -25,6 +26,7 @@ use tank_core::{
     WeaponKind, MAX_TANKS,
 };
 
+use crate::arena_menu::{ArenaSettingsSnapshot, MenuTab, SeatKind, UnifiedMenuAction, UnifiedMenuState};
 use crate::input::{mouse_to_tank_input, KeyEvents, Keyboard};
 use crate::interpolate::Snapshots;
 use crate::menus::{GameMode, MenuEvent, MenuKey, MenuOverlayState};
@@ -239,8 +241,10 @@ struct LaunchConfig {
     human_p1: bool,
     mouse_mode: bool,
     delay_ticks: usize,
+    seat_specs: Vec<SeatKind>,
     render_png: Option<PathBuf>,
     render_frames: usize,
+    render_menu_tab: Option<MenuTab>,
 }
 
 fn parse_launch_config<I, S>(args: I) -> LaunchConfig
@@ -261,8 +265,10 @@ where
         human_p1: false,
         mouse_mode: false,
         delay_ticks: 0,
+        seat_specs: Vec::new(),
         render_png: None,
         render_frames: 180,
+        render_menu_tab: None,
     };
     let mut iter = args.into_iter().skip(1);
     while let Some(arg) = iter.next() {
@@ -328,6 +334,22 @@ where
             if let Some(val) = iter.next() {
                 cfg.render_png = Some(PathBuf::from(val.as_ref()));
             }
+        } else if s == "--seat" {
+            if let Some(val) = iter.next() {
+                if let Some(kind) = SeatKind::parse_cli(val.as_ref()) {
+                    cfg.seat_specs.push(kind);
+                    cfg.fps_120hz = true;
+                }
+            }
+        } else if s == "--menu-tab" {
+            if let Some(val) = iter.next() {
+                cfg.render_menu_tab = match val.as_ref() {
+                    "seats" => Some(MenuTab::Seats),
+                    "settings" => Some(MenuTab::Settings),
+                    "keybinds" => Some(MenuTab::Keybinds),
+                    _ => None,
+                };
+            }
         } else if s == "--frames" {
             if let Some(val) = iter.next() {
                 cfg.render_frames = val.as_ref().parse::<usize>().unwrap_or(180);
@@ -337,39 +359,87 @@ where
     cfg
 }
 
-fn build_arena_seats(
-    tank_count: usize,
-    human_p1: bool,
-    bot_cmds: &[String],
-    delay_ticks: usize,
-    settings: BattleSettings,
-) -> (Vec<Option<LaikaBot>>, Vec<Option<SubprocessBot>>, Vec<String>) {
-    let mut laika_bots = Vec::with_capacity(tank_count);
-    let mut ext_bots = Vec::with_capacity(tank_count);
-    let mut names = Vec::with_capacity(tank_count);
-    let mut cmd_idx = 0usize;
-    for slot in 0..tank_count {
-        if slot == 0 && human_p1 {
-            laika_bots.push(None);
-            ext_bots.push(None);
-            names.push("Human-P1".to_string());
-        } else if let Some(cmd) = bot_cmds.get(cmd_idx) {
-            cmd_idx += 1;
-            let label = format!("Ext-{}", slot + 1);
-            let bot = SubprocessBot::spawn(&label, slot, cmd, 25, delay_ticks)
-                .unwrap_or_else(|e| panic!("{e}"));
-            names.push(bot.name().to_string());
-            laika_bots.push(None);
-            ext_bots.push(Some(bot));
-        } else {
-            names.push(format!("Laika-{}", slot + 1));
+#[allow(clippy::type_complexity)]
+fn rebuild_from_seats(
+    seats: &[SeatKind],
+    settings: ArenaSettingsSnapshot,
+    seed: u64,
+) -> Result<(Battle, Vec<Option<LaikaBot>>, Vec<Option<SubprocessBot>>, Vec<String>), Box<dyn Error>> {
+    let n = seats.len().clamp(2, MAX_TANKS);
+    let maze_opts = MazeOptions::for_arena(n);
+    let mut battle_opts = BattleOptions::arena(n);
+    if !settings.arena_balanced {
+        battle_opts.rule_profile = tank_core::RuleProfile::Classic4399;
+        battle_opts.friendly_fire = tank_core::FriendlyFirePolicy::Full;
+    }
+    let battle = Battle::new_random_round_with_options(n, battle_opts, Some(maze_opts), seed)?;
+    let mut laika_bots = Vec::with_capacity(n);
+    let mut ext_bots = Vec::with_capacity(n);
+    let mut names = Vec::with_capacity(n);
+    for (slot, seat) in seats.iter().take(n).enumerate() {
+        names.push(seat.hud_name(slot));
+        if let Some(cmd) = seat.python_cmd() {
+            match SubprocessBot::spawn(seat.hud_name(slot), slot, &cmd, 25, settings.delay_ticks) {
+                Ok(bot) => {
+                    laika_bots.push(None);
+                    ext_bots.push(Some(bot));
+                }
+                Err(err) => {
+                    eprintln!("启动外部 Bot 失败 ({cmd}): {err}，该席位自动降级为 Laika");
+                    laika_bots.push(Some(
+                        LaikaBot::new(slot, battle_opts.battle).with_round_start_pause(),
+                    ));
+                    ext_bots.push(None);
+                }
+            }
+        } else if *seat == SeatKind::Laika {
             laika_bots.push(Some(
-                LaikaBot::new(slot, settings).with_round_start_pause(),
+                LaikaBot::new(slot, battle_opts.battle).with_round_start_pause(),
             ));
+            ext_bots.push(None);
+        } else {
+            laika_bots.push(None);
             ext_bots.push(None);
         }
     }
-    (laika_bots, ext_bots, names)
+    Ok((battle, laika_bots, ext_bots, names))
+}
+
+fn default_seats_for_launch(launch: &LaunchConfig) -> Vec<SeatKind> {
+    if launch.seat_specs.len() >= 2 {
+        return launch.seat_specs.iter().take(MAX_TANKS).cloned().collect();
+    }
+    if let Some(n) = launch.arena_tanks {
+        let mut seats = Vec::with_capacity(n);
+        let mut cmd_idx = 0usize;
+        for slot in 0..n {
+            if slot == 0 && launch.human_p1 {
+                seats.push(if launch.mouse_mode {
+                    SeatKind::HumanMouse
+                } else {
+                    SeatKind::HumanKeyboard(0)
+                });
+            } else if let Some(cmd) = launch.bot_cmds.get(cmd_idx) {
+                cmd_idx += 1;
+                seats.push(SeatKind::CustomBot(cmd.clone()));
+            } else {
+                seats.push(SeatKind::Laika);
+            }
+        }
+        return seats;
+    }
+    match launch.mode {
+        GameMode::LocalTwo => vec![SeatKind::HumanKeyboard(0), SeatKind::HumanKeyboard(1)],
+        GameMode::LocalThree => vec![
+            SeatKind::HumanKeyboard(0),
+            SeatKind::HumanKeyboard(1),
+            SeatKind::HumanKeyboard(2),
+        ],
+        GameMode::VersusLaika => vec![SeatKind::HumanKeyboard(0), SeatKind::Laika],
+        GameMode::LaikaDuel => vec![SeatKind::Laika, SeatKind::Laika],
+        GameMode::LaikaTriple => vec![SeatKind::Laika, SeatKind::Laika, SeatKind::Laika],
+        GameMode::TeamThree => vec![SeatKind::Laika; 6],
+    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -384,12 +454,32 @@ fn main() -> Result<(), Box<dyn Error>> {
         .map(|p| ArenaReplay::load_from_file(p))
         .transpose()?;
     let mut replay_cursor = 0usize;
-    let is_arena = replay_data.is_some() || launch.arena_tanks.is_some();
+    let mut is_arena =
+        replay_data.is_some() || launch.arena_tanks.is_some() || launch.seat_specs.len() >= 2;
+    let mut active_seats = default_seats_for_launch(&launch);
+    let initial_settings = ArenaSettingsSnapshot {
+        pacing_idx: if launch.native_25hz {
+            2
+        } else if launch.fps_120hz || is_arena {
+            1
+        } else {
+            0
+        },
+        skin_enabled: true,
+        show_trails: is_arena,
+        muted: false,
+        randomized: launch.is_3v3 && !is_arena,
+        show_probes: false,
+        arena_balanced: true,
+        delay_ticks: launch.delay_ticks,
+    };
+    let mut unified_menu =
+        UnifiedMenuState::new(active_seats.clone(), launch.bot_cmds.clone(), initial_settings);
 
     let is_3v3 = launch.is_3v3 && !is_arena;
     let mut mode = launch.mode;
     let mut menu = MenuOverlayState::default();
-    let (mut battle, mut bots, mut ext_bots, bot_names) = if let Some(ref rep) = replay_data {
+    let (mut battle, mut bots, mut ext_bots, mut bot_names) = if let Some(ref rep) = replay_data {
         let battle_opts = BattleOptions::arena(rep.tank_count);
         let b = Battle::new_random_round_with_options(
             rep.tank_count,
@@ -398,24 +488,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             rep.seed,
         )?;
         let n = rep.tank_count;
-        (b, (0..n).map(|_| None).collect(), (0..n).map(|_| None).collect(), rep.bot_names.clone())
-    } else if let Some(n) = launch.arena_tanks {
-        let maze_opts = MazeOptions::for_arena(n);
-        let battle_opts = BattleOptions::arena(n);
-        let b = Battle::new_random_round_with_options(
-            n,
-            battle_opts,
-            Some(maze_opts),
-            match_seed,
-        )?;
-        let (lb, eb, names) = build_arena_seats(
-            n,
-            launch.human_p1,
-            &launch.bot_cmds,
-            launch.delay_ticks,
-            battle_opts.battle,
-        );
-        (b, lb, eb, names)
+        (
+            b,
+            (0..n).map(|_| None).collect(),
+            (0..n).map(|_| None).collect(),
+            rep.bot_names.clone(),
+        )
+    } else if is_arena {
+        rebuild_from_seats(&active_seats, unified_menu.settings, match_seed)?
     } else {
         let fixed_maze = is_3v3.then(|| large_maze_options(match_seed));
         let mut b = menu
@@ -484,6 +564,20 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             frame.draw(snapshots.frame(1.0), false, None, (WIDTH * 2, HEIGHT * 2))?;
         }
+        if let Some(tab) = launch.render_menu_tab {
+            unified_menu.open = true;
+            unified_menu.tab = tab;
+            let kb = Keyboard::default();
+            frame.draw_with_unified_menu(
+                snapshots.frame(1.0),
+                false,
+                None,
+                None,
+                &unified_menu,
+                kb.player_keys(),
+                (WIDTH * 2, HEIGHT * 2),
+            )?;
+        }
         frame.save_png(png_path)?;
         println!("Saved headless render: {}", png_path.display());
         return Ok(());
@@ -548,7 +642,76 @@ fn main() -> Result<(), Box<dyn Error>> {
             if mouse_down && !last_mouse_down {
                 if let Some((mx, my)) = window.get_mouse_pos(MouseMode::Clamp) {
                     let pt = Frame::stage_point((mx, my), size);
-                    match menu.click(pt.x as f32, pt.y as f32) {
+                    match unified_menu.click(pt.x as f32, pt.y as f32) {
+                        UnifiedMenuAction::ApplySeatsAndStart => {
+                            audio.play(audio::SoundEvent::UiClick);
+                            match_seed = match_seed.wrapping_add(1);
+                            active_seats = unified_menu.seats.clone();
+                            is_arena = true;
+                            let (b, lb, eb, names) = rebuild_from_seats(
+                                &active_seats,
+                                unified_menu.settings,
+                                match_seed,
+                            )?;
+                            battle = b;
+                            bots = lb;
+                            ext_bots = eb;
+                            bot_names = names;
+                            if rules.randomized {
+                                rules.start_round(&mut battle);
+                            }
+                            frame.set_arena_mode(true);
+                            frame.set_show_trails(unified_menu.settings.show_trails);
+                            frame.clear_kill_feed();
+                            snapshots = Snapshots::new(&battle);
+                            audio.reset();
+                            accumulated = Duration::ZERO;
+                            keyboard.borrow_mut().reset();
+                        }
+                        UnifiedMenuAction::RestartRound => {
+                            audio.play(audio::SoundEvent::UiClick);
+                            battle.restart_round()?;
+                            if rules.randomized {
+                                rules.start_round(&mut battle);
+                            }
+                            for bot in bots.iter_mut().flatten() {
+                                bot.reset_loadout();
+                            }
+                            frame.clear_kill_feed();
+                            snapshots.advance(&battle);
+                            audio.reset();
+                            accumulated = Duration::ZERO;
+                            keyboard.borrow_mut().reset();
+                        }
+                        UnifiedMenuAction::UpdateSettings(s) => {
+                            audio.play(audio::SoundEvent::UiClick);
+                            pacing = match s.pacing_idx {
+                                0 => RenderPacing::Interpolated,
+                                1 => RenderPacing::Interpolated120,
+                                _ => RenderPacing::Native,
+                            };
+                            window.set_target_fps(pacing.fps());
+                            frame.set_skin_enabled(s.skin_enabled);
+                            frame.set_show_trails(s.show_trails);
+                            audio.set_muted(s.muted);
+                            rules.randomized = s.randomized;
+                            show_probes = s.show_probes;
+                        }
+                        UnifiedMenuAction::StartKeyCapture { .. } => {
+                            audio.play(audio::SoundEvent::UiClick);
+                            keyboard.borrow_mut().start_key_capture();
+                        }
+                        UnifiedMenuAction::ResetKeybinds => {
+                            audio.play(audio::SoundEvent::UiClick);
+                            keyboard.borrow_mut().reset_default_keys();
+                        }
+                        UnifiedMenuAction::Consumed => {
+                            audio.play(audio::SoundEvent::UiClick);
+                            if unified_menu.capturing.is_none() {
+                                keyboard.borrow_mut().cancel_key_capture();
+                            }
+                        }
+                        UnifiedMenuAction::None => match menu.click(pt.x as f32, pt.y as f32) {
                         MenuEvent::StartMatch(selected) => {
                             audio.play(audio::SoundEvent::UiClick);
                             start_new_mode = Some(selected);
@@ -561,6 +724,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                             audio.play(audio::SoundEvent::UiClick);
                         }
                         MenuEvent::Ignored => {}
+                        },
                     }
                 }
             }
@@ -574,8 +738,20 @@ fn main() -> Result<(), Box<dyn Error>> {
                 interrupted,
                 held_keys,
             );
-            keys.set_menu_open(menu.pauses_battle());
-            keys.set_round_frozen(battle.phase().frozen() || menu.pauses_battle());
+            if let Some((prof, act)) = unified_menu.capturing {
+                if let Some(new_key) = keys.take_captured_key() {
+                    keys.set_player_key(prof, act, new_key);
+                    unified_menu.capturing = None;
+                    audio.play(audio::SoundEvent::UiClick);
+                }
+            }
+            let paused = menu.pauses_battle() || unified_menu.open;
+            keys.set_menu_open(paused);
+            keys.set_round_frozen(battle.phase().frozen() || paused);
+            if !menu.pauses_battle() && unified_menu.capturing.is_none() && keys.take_press(Key::Escape) {
+                unified_menu.toggle();
+                audio.play(audio::SoundEvent::UiClick);
+            }
             if keys.take_press(Key::G) {
                 let _ = menu.key(MenuKey::ToggleModes);
                 audio.play(audio::SoundEvent::UiClick);
@@ -624,8 +800,6 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
                 }
                 keys.clear_sandbox();
-            } else if keys.take_press(Key::Escape) {
-                break;
             }
             if keys.take_press(Key::P) | keys.take_press(Key::Tab) {
                 show_probes = !show_probes;
@@ -723,10 +897,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
 
-        if menu.pauses_battle() {
+        if menu.pauses_battle() || unified_menu.open {
             accumulated = Duration::ZERO;
         }
-        while accumulated >= TICK_DURATION && !menu.pauses_battle() {
+        while accumulated >= TICK_DURATION && !menu.pauses_battle() && !unified_menu.open {
             let tank_count = battle.tanks().len();
             let inputs = if let Some(ref rep) = replay_data {
                 if let Some(frame_in) = rep.tick_inputs(replay_cursor) {
@@ -736,36 +910,71 @@ fn main() -> Result<(), Box<dyn Error>> {
                     vec![tank_core::TankInput::default(); tank_count]
                 }
             } else {
-                let mut v = keyboard.borrow_mut().next_tick_for(tank_count);
-                // 人类专属鼠标操控模式（仅限 P1 且非 AI 接管时生效，严格遵守 10°/tick 转向限制）
-                if mouse_mode
-                    && bots.first().and_then(Option::as_ref).is_none()
-                    && ext_bots.first().and_then(Option::as_ref).is_none()
-                    && size.0 > 0
-                    && size.1 > 0
-                {
-                    if let (Some(p1), Some(mpos)) = (
-                        snapshots.current().tanks().first().filter(|t| t.alive),
-                        window.get_mouse_pos(MouseMode::Clamp),
-                    ) {
-                        let target = Frame::world_point(snapshots.current(), mpos, size);
-                        let unit = snapshots.current().scale() / 50.0;
-                        v[0] = mouse_to_tank_input(
-                            p1.pose,
-                            target,
-                            unit,
-                            window.get_mouse_down(MouseButton::Left),
-                            window.get_mouse_down(MouseButton::Right),
-                        );
-                    }
-                }
+                let mut v = if is_arena {
+                    vec![tank_core::TankInput::default(); tank_count]
+                } else {
+                    keyboard.borrow_mut().next_tick_for(tank_count)
+                };
                 if !battle.phase().frozen() {
                     let snap = snapshots.current();
+                    let mpos = if size.0 > 0 && size.1 > 0 {
+                        window.get_mouse_pos(MouseMode::Clamp)
+                    } else {
+                        None
+                    };
+                    let m_left = window.get_mouse_down(MouseButton::Left);
+                    let m_right = window.get_mouse_down(MouseButton::Right);
+                    let mut kb = keyboard.borrow_mut();
                     for (slot, out) in v.iter_mut().enumerate().take(tank_count) {
-                        if let Some(ext) = ext_bots.get_mut(slot).and_then(Option::as_mut) {
-                            *out = ext.decide(snap);
-                        } else if let Some(bot) = bots.get_mut(slot).and_then(Option::as_mut) {
-                            *out = bot.input(battle.maze(), snap);
+                        if is_arena {
+                            match active_seats.get(slot) {
+                                Some(SeatKind::HumanMouse) => {
+                                    if let (Some(t), Some(mp)) =
+                                        (snap.tanks().get(slot).filter(|t| t.alive), mpos)
+                                    {
+                                        let target = Frame::world_point(snap, mp, size);
+                                        let unit = snap.scale() / 50.0;
+                                        *out = mouse_to_tank_input(
+                                            t.pose, target, unit, m_left, m_right,
+                                        );
+                                    }
+                                }
+                                Some(SeatKind::HumanKeyboard(profile)) => {
+                                    *out = kb.player_profile_tick(*profile);
+                                }
+                                _ => {
+                                    if let Some(ext) =
+                                        ext_bots.get_mut(slot).and_then(Option::as_mut)
+                                    {
+                                        *out = ext.decide(snap);
+                                    } else if let Some(bot) =
+                                        bots.get_mut(slot).and_then(Option::as_mut)
+                                    {
+                                        *out = bot.input(battle.maze(), snap);
+                                    }
+                                }
+                            }
+                        } else {
+                            if slot == 0
+                                && mouse_mode
+                                && bots.first().and_then(Option::as_ref).is_none()
+                                && ext_bots.first().and_then(Option::as_ref).is_none()
+                            {
+                                if let (Some(p1), Some(mp)) =
+                                    (snap.tanks().first().filter(|t| t.alive), mpos)
+                                {
+                                    let target = Frame::world_point(snap, mp, size);
+                                    let unit = snap.scale() / 50.0;
+                                    *out = mouse_to_tank_input(
+                                        p1.pose, target, unit, m_left, m_right,
+                                    );
+                                }
+                            }
+                            if let Some(ext) = ext_bots.get_mut(slot).and_then(Option::as_mut) {
+                                *out = ext.decide(snap);
+                            } else if let Some(bot) = bots.get_mut(slot).and_then(Option::as_mut) {
+                                *out = bot.input(battle.maze(), snap);
+                            }
                         }
                     }
                 }
@@ -827,11 +1036,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .map(|r| (replay_cursor, r.tick_count())),
             });
         }
-        frame.draw_with_menu(
+        unified_menu.settings.skin_enabled = frame.skin_enabled();
+        let kb_keys = *keyboard.borrow().player_keys();
+        frame.draw_with_unified_menu(
             snapshots.frame(alpha),
             show_probes,
             laika_status,
             Some(&menu),
+            &unified_menu,
+            &kb_keys,
             size,
         )?;
         window.update_with_buffer(frame.pixels(), size.0, size.1)?;

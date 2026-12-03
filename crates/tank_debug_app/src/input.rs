@@ -55,12 +55,15 @@ pub struct Keyboard {
     held: [bool; Key::Count as usize],
     blocked: [bool; Key::Count as usize],
     pressed: [usize; Key::Count as usize],
+    player_keys: [[Key; 5]; 3],
     fire_presses: [usize; 3],
     last_fire: [bool; 3],
     sandbox: Vec<SandboxAction>,
     window_active: bool,
     round_frozen: bool,
     menu_open: bool,
+    capturing_key: bool,
+    captured_key: Option<Key>,
 }
 
 impl Default for Keyboard {
@@ -69,12 +72,15 @@ impl Default for Keyboard {
             held: [false; Key::Count as usize],
             blocked: [false; Key::Count as usize],
             pressed: [0; Key::Count as usize],
+            player_keys: PLAYER_KEYS,
             fire_presses: [0; 3],
             last_fire: [false; 3],
             sandbox: Vec::new(),
             window_active: true,
             round_frozen: false,
             menu_open: false,
+            capturing_key: false,
+            captured_key: None,
         }
     }
 }
@@ -105,6 +111,21 @@ impl Keyboard {
                     | Key::Z
                     | Key::R
             );
+        if self.capturing_key {
+            if down && !*blocked && self.window_active {
+                if key == Key::Escape {
+                    self.capturing_key = false;
+                    self.captured_key = None;
+                } else {
+                    self.capturing_key = false;
+                    self.captured_key = Some(key);
+                }
+                *blocked = true;
+            } else if !down {
+                *blocked = false;
+            }
+            return;
+        }
         if *blocked || !self.window_active || (self.round_frozen && !shortcut) {
             *blocked = down;
             return;
@@ -117,13 +138,24 @@ impl Keyboard {
         if !down {
             return;
         }
-        match key {
-            Key::Space if !self.held[Key::Q as usize] => self.queue_fire(0),
-            Key::Q if !self.held[Key::Space as usize] => self.queue_fire(0),
-            Key::Space | Key::Q => {}
-            Key::M => self.queue_fire(1),
-            Key::O => self.queue_fire(2),
-            _ => {
+        let p0_fire = self.player_keys[0][4];
+        let p1_fire = self.player_keys[1][4];
+        let p2_fire = self.player_keys[2][4];
+        let p0_default_alias = p0_fire == Key::Space;
+        if key == p0_fire {
+            if !p0_default_alias || !self.held[Key::Q as usize] {
+                self.queue_fire(0);
+            }
+        } else if p0_default_alias && key == Key::Q {
+            if !self.held[Key::Space as usize] {
+                self.queue_fire(0);
+            }
+        } else if key == p1_fire {
+            self.queue_fire(1);
+        } else if key == p2_fire {
+            self.queue_fire(2);
+        } else {
+            {
                 if !menu_number {
                     if let Some(action) = SandboxAction::from_key(key) {
                         self.sandbox.push(action);
@@ -255,15 +287,52 @@ impl Keyboard {
             .collect()
     }
 
+    pub fn player_keys(&self) -> &[[Key; 5]; 3] {
+        &self.player_keys
+    }
+
+    pub fn set_player_key(&mut self, player: usize, action: usize, key: Key) {
+        if player < 3 && action < 5 {
+            self.player_keys[player][action] = key;
+        }
+    }
+
+    pub fn reset_default_keys(&mut self) {
+        self.player_keys = PLAYER_KEYS;
+    }
+
+    pub fn start_key_capture(&mut self) {
+        self.capturing_key = true;
+        self.captured_key = None;
+    }
+
+    pub fn cancel_key_capture(&mut self) {
+        self.capturing_key = false;
+        self.captured_key = None;
+    }
+
+    pub fn take_captured_key(&mut self) -> Option<Key> {
+        self.captured_key.take()
+    }
+
+    pub fn player_profile_tick(&mut self, profile: usize) -> TankInput {
+        if profile < 3 {
+            self.player_tick(profile)
+        } else {
+            TankInput::default()
+        }
+    }
+
     fn player_tick(&mut self, player: usize) -> TankInput {
         if !self.window_active || self.round_frozen {
             return TankInput::default();
         }
-        let [forward, backward, left, right, fire] = PLAYER_KEYS[player];
+        let [forward, backward, left, right, fire] = self.player_keys[player];
         let (forward, backward) = self.movement_axis(forward, backward);
         let (left, right) = self.movement_axis(left, right);
         let pending = &mut self.fire_presses[player];
-        let held = self.held[fire as usize] || (player == 0 && self.held[Key::Q as usize]);
+        let alias_q = player == 0 && fire == Key::Space && self.held[Key::Q as usize];
+        let held = self.held[fire as usize] || alias_q;
         let fire = if *pending == 0 {
             held
         } else if self.last_fire[player] {
@@ -311,6 +380,50 @@ impl InputCallback for KeyEvents {
     }
 }
 
+
+pub fn key_name(key: Key) -> &'static str {
+    match key {
+        Key::A => "A", Key::B => "B", Key::C => "C", Key::D => "D", Key::E => "E",
+        Key::F => "F", Key::G => "G", Key::H => "H", Key::I => "I", Key::J => "J",
+        Key::K => "K", Key::L => "L", Key::M => "M", Key::N => "N", Key::O => "O",
+        Key::P => "P", Key::Q => "Q", Key::R => "R", Key::S => "S", Key::T => "T",
+        Key::U => "U", Key::V => "V", Key::W => "W", Key::X => "X", Key::Y => "Y",
+        Key::Z => "Z",
+        Key::Key0 => "0", Key::Key1 => "1", Key::Key2 => "2", Key::Key3 => "3", Key::Key4 => "4",
+        Key::Key5 => "5", Key::Key6 => "6", Key::Key7 => "7", Key::Key8 => "8", Key::Key9 => "9",
+        Key::Space => "Space",
+        Key::Enter => "Enter",
+        Key::Up => "Up",
+        Key::Down => "Down",
+        Key::Left => "Left",
+        Key::Right => "Right",
+        Key::Tab => "Tab",
+        Key::LeftShift => "LShift",
+        Key::RightShift => "RShift",
+        Key::LeftCtrl => "LCtrl",
+        Key::RightCtrl => "RCtrl",
+        Key::LeftAlt => "LAlt",
+        Key::RightAlt => "RAlt",
+        Key::Comma => ",",
+        Key::Period => ".",
+        Key::Slash => "/",
+        Key::Semicolon => ";",
+        Key::Apostrophe => "'",
+        Key::LeftBracket => "[",
+        Key::RightBracket => "]",
+        Key::Minus => "-",
+        Key::Equal => "=",
+        Key::Backspace => "Bksp",
+        Key::NumPad0 => "Num0", Key::NumPad1 => "Num1", Key::NumPad2 => "Num2",
+        Key::NumPad3 => "Num3", Key::NumPad4 => "Num4", Key::NumPad5 => "Num5",
+        Key::NumPad6 => "Num6", Key::NumPad7 => "Num7", Key::NumPad8 => "Num8",
+        Key::NumPad9 => "Num9",
+        Key::F1 => "F1", Key::F2 => "F2", Key::F3 => "F3", Key::F4 => "F4",
+        Key::F5 => "F5", Key::F6 => "F6", Key::F7 => "F7", Key::F8 => "F8",
+        Key::F9 => "F9", Key::F10 => "F10", Key::F11 => "F11", Key::F12 => "F12",
+        _ => "Key",
+    }
+}
 
 /// 人类专属鼠标操控映射：严格将鼠标目标方向翻译为等价的 5 按键指令，
 /// 依然受限于引擎原生 10°/tick 转向速度与前后移速，确保不破坏与五按键的公平性。
@@ -638,5 +751,22 @@ mod tests {
         // Right mouse button reverses
         let rev = mouse_to_tank_input(pose, Point::new(100.0, 40.0), 1.0, false, true);
         assert!(rev.backward && !rev.forward);
+    }
+
+    #[test]
+    fn custom_keybinds_and_capture_work_for_any_keyboard_profile() {
+        let mut kb = Keyboard::default();
+        kb.start_key_capture();
+        kb.set_key(Key::Y, true);
+        kb.set_key(Key::Y, false);
+        let captured = kb.take_captured_key();
+        assert_eq!(captured, Some(Key::Y));
+
+        kb.set_player_key(0, 0, Key::Y); // rebind P1 forward -> Y
+        kb.set_player_key(0, 4, Key::H); // rebind P1 fire -> H
+        kb.set_key(Key::Y, true);
+        kb.set_key(Key::H, true);
+        let inp = kb.player_profile_tick(0);
+        assert!(inp.forward && inp.fire);
     }
 }

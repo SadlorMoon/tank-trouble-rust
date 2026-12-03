@@ -697,6 +697,8 @@ impl MenuFont {
             WIN_LABEL,
             " 0123456789−+",
             "1-4 Enter Esc T",
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_:/>[]|().,!?+ ",
+            "菜单设置席位编排对战键盘改键添加减少当前车应用并开局重开本局返回真人鼠标猎手躲弹外部预设混战渲染帧率插值原生画面皮肤原版贴图矢量飞行物轨迹开启关闭游戏音效静音随机道具乱斗碰撞探针显示隐藏规则模式竞技场平衡全友伤经典复刻反应延迟前进后退左转右转开火请按任意新键恢复默认点击切换自由增删打身份支持度风格尾理核心内公平（）#机猎躲",
         ]
         .into_iter()
         .chain(GameMode::CHOICES.map(GameMode::label))
@@ -707,18 +709,59 @@ impl MenuFont {
         let unit = 1.0 / f32::from(face.units_per_em());
         for ch in labels.flat_map(str::chars) {
             if let std::collections::hash_map::Entry::Vacant(entry) = glyphs.entry(ch) {
-                let id = face.glyph_index(ch)?;
+                let Some(id) = face.glyph_index(ch) else { continue; };
                 let mut outline = GlyphOutline(PathBuilder::new());
                 face.outline_glyph(id, &mut outline);
                 let path = outline
                     .0
                     .finish()
                     .and_then(|path| path.transform(Transform::from_scale(unit, -unit)));
-                let advance = f32::from(face.glyph_hor_advance(id)?) * unit;
+                let advance = f32::from(face.glyph_hor_advance(id).unwrap_or(0)) * unit;
                 entry.insert(Glyph { path, advance });
             }
         }
         Some(Self { glyphs })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn text_width(&self, text: &str, size: f32) -> f32 {
+        text.chars()
+            .filter_map(|ch| self.glyphs.get(&ch))
+            .map(|g| g.advance * size)
+            .sum()
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn draw_text(
+        &self,
+        pixmap: &mut Pixmap,
+        transform: Transform,
+        mut x: f32,
+        baseline: f32,
+        size: f32,
+        text: &str,
+        rgb: u32,
+        alpha: u8,
+    ) {
+        let mut p = Paint::default();
+        p.set_color(Color::from_rgba8(
+            (rgb >> 16) as u8,
+            (rgb >> 8) as u8,
+            rgb as u8,
+            alpha,
+        ));
+        p.anti_alias = true;
+        for ch in text.chars() {
+            if let Some(glyph) = self.glyphs.get(&ch) {
+                if let Some(path) = &glyph.path {
+                    let t = transform.pre_concat(Transform::from_row(
+                        size, 0.0, 0.0, size, x, baseline,
+                    ));
+                    pixmap.fill_path(path, &p, FillRule::Winding, t, None);
+                }
+                x += glyph.advance * size;
+            }
+        }
     }
 }
 

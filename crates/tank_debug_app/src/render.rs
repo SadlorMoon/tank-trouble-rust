@@ -6,6 +6,7 @@ mod vfx;
 
 use crate::assets::{CrateItem, LaikaPose, Skin, Sprite, Team};
 use crate::interpolate::RenderFrame;
+use crate::arena_menu::UnifiedMenuState;
 use crate::menus::{MenuFont, MenuOverlayState, MenuPainter};
 pub use hud::{ArenaHudInfo, KillFeedEntry};
 use hud::{HudCache, HudState};
@@ -122,6 +123,16 @@ impl Frame {
         if self.skin.is_some() {
             self.skin_enabled = !self.skin_enabled;
         }
+    }
+
+    pub fn set_skin_enabled(&mut self, enabled: bool) {
+        if self.skin.is_some() {
+            self.skin_enabled = enabled;
+        }
+    }
+
+    pub fn skin_enabled(&self) -> bool {
+        self.skin_enabled
     }
 
     pub fn set_arena_mode(&mut self, enabled: bool) {
@@ -317,6 +328,37 @@ impl Frame {
             painter.draw_settings_panel(menu);
         }
 
+        self.pack_pixels(size);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_with_unified_menu(
+        &mut self,
+        frame: RenderFrame<'_>,
+        show_probes: bool,
+        laika: Option<LaikaStatus>,
+        menu: Option<&MenuOverlayState>,
+        unified: &UnifiedMenuState,
+        player_keys: &[[minifb::Key; 5]; 3],
+        size: (usize, usize),
+    ) -> io::Result<()> {
+        self.draw_with_menu(frame, show_probes, laika, menu, size)?;
+        let (width, height) = (size.0 as u32, size.1 as u32);
+        let scale = (width as f32 / WIDTH as f32).min(height as f32 / HEIGHT as f32);
+        let (x, y) = center_canvas((width, height), scale);
+        let transform = Transform::from_row(scale, 0.0, 0.0, scale, x, y);
+        if let (Some(scene), Some(font)) = (self.scene.as_mut(), self.menu_font.as_ref()) {
+            unified.draw(scene, font, transform, player_keys);
+        }
+        self.pack_pixels(size);
+        Ok(())
+    }
+
+    fn pack_pixels(&mut self, size: (usize, usize)) {
+        let Some(scene) = self.scene.as_ref() else {
+            return;
+        };
         self.pixels.resize(scene.pixels().len(), 0);
         let (colors, []) = scene.data().as_chunks::<4>() else {
             unreachable!("an RGBA pixmap has four bytes per pixel");
@@ -326,7 +368,6 @@ impl Frame {
             *pixel = u32::from_be_bytes(*rgba) >> 8;
         }
         self.size = size;
-        Ok(())
     }
 }
 

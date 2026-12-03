@@ -19,6 +19,12 @@ mod interpolate;
 #[path = "../src/menus.rs"]
 mod menus;
 #[allow(dead_code)]
+#[path = "../src/input.rs"]
+mod input;
+#[allow(dead_code)]
+#[path = "../src/arena_menu.rs"]
+mod arena_menu;
+#[allow(dead_code)]
 #[path = "../src"]
 mod desktop {
     pub mod render;

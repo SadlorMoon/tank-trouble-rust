@@ -627,7 +627,7 @@ fn load_glyphs(face: &Face<'_>) -> Option<HashMap<char, Glyph>> {
             VECTORS,
             SANDBOX,
             EXIT,
-            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_:/>[]|().,! ·活弹出局显示隐藏第对战中余震秒获胜平准备下一存淘汰自爆轨迹鼠标开关回放帧率贴图重开退出榜车",
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_:/>[]|().,! ·活弹出局显示隐藏第对战中余震秒获胜平准备下一存淘汰自爆轨迹鼠标开关回放帧率贴图重开退出榜车点击左上角菜单设置按席位编排自由混全对部键盘任意改~猎躲鼠玩",
             WeaponKind::Bullet.name(),
         ])
         .chain(AI_ACTIONS)
@@ -902,7 +902,7 @@ impl Canvas<'_> {
             glyphs,
             (10.0, 77.5),
             8.2,
-            "X 轨迹开关   Z 人类鼠标模式   F 帧率(60/120/25Hz)   V 贴图/矢量   R 重开   Esc 退出",
+            "点击左上角 [菜单/设置] 或按 Esc：席位编排(2~16车自由混编) / 全部对战设置 / 键盘任意改键",
             0x94A3B8,
         );
     }
