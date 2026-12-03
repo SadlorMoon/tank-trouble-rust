@@ -124,7 +124,16 @@
       }
     }
 
-    loadSwf('TankTroublev40_3v3_allweapons.swf', document.getElementById('btn3v3'));
+    const qMode = new URLSearchParams(window.location.search).get('mode');
+    if (qMode === '2ai_all') {
+      loadSwf('TankTroublev40_2ai_allweapons.swf', document.getElementById('btnAll'));
+    } else if (qMode === '2ai') {
+      loadSwf('TankTroublev40_2ai.swf', document.getElementById('btnNative'));
+    } else if (qMode === 'orig') {
+      loadSwf('TankTroublev40.swf', document.getElementById('btnOrig'));
+    } else {
+      loadSwf('TankTroublev40_3v3_allweapons.swf', document.getElementById('btn3v3'));
+    }
   </script>
 </body>
 </html>

@@ -208,6 +208,7 @@ pub enum GameMode {
     LocalTwo,
     LocalThree,
     LaikaDuel,
+    LaikaTriple,
     TeamThree,
 }
 
@@ -243,6 +244,16 @@ const LAIKA_ONE: Participant = Participant {
     rgb: P1.rgb,
     is_ai: true,
 };
+const LAIKA_TWO: Participant = Participant {
+    name: "Laika 2",
+    rgb: P2.rgb,
+    is_ai: true,
+};
+const LAIKA_THREE: Participant = Participant {
+    name: "Laika 3",
+    rgb: P3.rgb,
+    is_ai: true,
+};
 
 impl GameMode {
     pub const CHOICES: [Self; 4] = [
@@ -259,6 +270,7 @@ impl GameMode {
             Self::LocalTwo => &[P1, P2],
             Self::LocalThree => &[P1, P2, P3],
             Self::LaikaDuel => &[LAIKA_ONE, LAIKA],
+            Self::LaikaTriple => &[LAIKA_ONE, LAIKA_TWO, LAIKA_THREE],
             Self::TeamThree => &[
                 Participant {
                     name: "RED 1",
@@ -299,7 +311,8 @@ impl GameMode {
             Self::VersusLaika => "1P 对战 Laika",
             Self::LocalTwo => "2P 本地对战",
             Self::LocalThree => "3P 本地对战",
-            Self::LaikaDuel => "双 Laika 观战",
+            Self::LaikaDuel => "双 Laika 原版混战",
+            Self::LaikaTriple => "三 Laika 原版混战",
             Self::TeamThree => "3v3 Laika 大地图团战",
         }
     }

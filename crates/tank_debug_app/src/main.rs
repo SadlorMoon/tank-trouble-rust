@@ -17,7 +17,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use minifb::{Key, MouseButton, MouseMode, Window, WindowOptions};
 use tank_ai::LaikaBot;
 use tank_core::config::{TICK_DURATION, TICK_HZ};
-use tank_core::{Battle, BattleSettings, EquipmentKind, GameRng, MazeOptions, SplitMix64, WeaponKind};
+use tank_core::{
+    Battle, BattleSettings, EquipmentKind, GameRng, MazeOptions, SplitMix64, WeaponKind,
+};
 
 use crate::input::{KeyEvents, Keyboard};
 use crate::interpolate::Snapshots;
@@ -213,22 +215,80 @@ fn window_title(mode: Mode, pacing: RenderPacing, randomized: bool, muted: bool)
     window_title_text(mode.label(), pacing, randomized, muted)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LaunchConfig {
+    mode: GameMode,
+    seed: Option<u64>,
+    native_25hz: bool,
+    classic_ai_pool: bool,
+    is_3v3: bool,
+}
+
+fn parse_launch_config<I, S>(args: I) -> LaunchConfig
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut cfg = LaunchConfig {
+        mode: GameMode::LocalTwo,
+        seed: None,
+        native_25hz: false,
+        classic_ai_pool: false,
+        is_3v3: false,
+    };
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let s = arg.as_ref();
+        if s == "--3v3" {
+            cfg.mode = GameMode::TeamThree;
+            cfg.is_3v3 = true;
+        } else if s == "--native-25hz" {
+            cfg.native_25hz = true;
+        } else if s == "--classic-ai-pool" {
+            cfg.classic_ai_pool = true;
+        } else if s == "--ai-ffa" {
+            let count = iter.next().map(|v| v.as_ref().to_string());
+            cfg.mode = match count.as_deref() {
+                Some("3") => GameMode::LaikaTriple,
+                _ => GameMode::LaikaDuel,
+            };
+        } else if let Some(val) = s.strip_prefix("--ai-ffa=") {
+            cfg.mode = match val {
+                "3" => GameMode::LaikaTriple,
+                _ => GameMode::LaikaDuel,
+            };
+        } else if s == "--seed" {
+            if let Some(val) = iter.next() {
+                cfg.seed = val.as_ref().parse::<u64>().ok();
+            }
+        } else if let Some(val) = s.strip_prefix("--seed=") {
+            cfg.seed = val.parse::<u64>().ok();
+        }
+    }
+    cfg
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let time = SystemTime::now().duration_since(UNIX_EPOCH)?;
-    let mut match_seed = time.as_secs() ^ u64::from(time.subsec_nanos()).rotate_left(32);
-    let is_3v3 = std::env::args().any(|a| a == "--3v3");
-    let mut mode = if is_3v3 {
-        GameMode::TeamThree
-    } else {
-        GameMode::LocalTwo
-    };
+    let default_seed = time.as_secs() ^ u64::from(time.subsec_nanos()).rotate_left(32);
+    let launch = parse_launch_config(std::env::args());
+    let mut match_seed = launch.seed.unwrap_or(default_seed);
+    let is_3v3 = launch.is_3v3;
+    let mut mode = launch.mode;
     let mut menu = MenuOverlayState::default();
     let fixed_maze = is_3v3.then(|| large_maze_options(match_seed));
     let mut battle = menu
         .preferences()
         .new_random_battle(mode, fixed_maze, match_seed)?;
+    if launch.classic_ai_pool {
+        battle.set_enabled_specials(&[tank_core::WeaponKind::Laser]);
+    }
     let mut bots = bots_for_game_mode(mode, menu.preferences().battle_settings());
-    let mut pacing = RenderPacing::default();
+    let mut pacing = if launch.native_25hz {
+        RenderPacing::Native
+    } else {
+        RenderPacing::default()
+    };
     let mut rules = RoundRules::new(match_seed.rotate_left(1));
     if is_3v3 {
         rules.randomized = true;
@@ -433,7 +493,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 keys.set_round_frozen(battle.phase().frozen());
             }
             if !menu.pauses_battle() {
-                let sandbox_changed = if mode == GameMode::LaikaDuel {
+                let sandbox_changed = if matches!(mode, GameMode::LaikaDuel | GameMode::LaikaTriple)
+                {
                     let (loadout, crate_spawned) = keys.apply_duel_sandbox(&mut battle);
                     if loadout {
                         for bot in bots.iter_mut().flatten() {
@@ -833,5 +894,30 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![true, true]
         );
+    }
+
+    #[test]
+    fn laika_triple_spawns_three_ai_bots_and_cli_parses_ai_ffa_flags() {
+        let settings = BattleSettings::default();
+        assert_eq!(
+            bots_for_game_mode(GameMode::LaikaTriple, settings)
+                .iter()
+                .map(Option::is_some)
+                .collect::<Vec<_>>(),
+            vec![true, true, true]
+        );
+        let cfg = parse_launch_config([
+            "tank_debug_app",
+            "--ai-ffa",
+            "3",
+            "--native-25hz",
+            "--seed=42",
+            "--classic-ai-pool",
+        ]);
+        assert_eq!(cfg.mode, GameMode::LaikaTriple);
+        assert!(cfg.native_25hz);
+        assert_eq!(cfg.seed, Some(42));
+        assert!(cfg.classic_ai_pool);
+        assert!(!cfg.is_3v3);
     }
 }
