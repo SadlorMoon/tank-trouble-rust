@@ -1209,9 +1209,27 @@ mod window_focus {
         static INTERRUPTED: Cell<bool> = const { Cell::new(true) };
     }
 
-    #[link(name = "imm32")]
+    #[link(name = "kernel32")]
     extern "system" {
-        fn ImmAssociateContext(window: *mut c_void, imc: *mut c_void) -> *mut c_void;
+        fn LoadLibraryA(name: *const u8) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    }
+
+    fn disable_window_ime(hwnd: *mut c_void) {
+        // 动态加载系统自带的 imm32.dll，兼容 Rust 自带 windows-gnu 工具链（无需静态链接 -limm32）。
+        unsafe {
+            let module = LoadLibraryA(b"imm32.dll\0".as_ptr());
+            if module.is_null() {
+                return;
+            }
+            let proc = GetProcAddress(module, b"ImmAssociateContext\0".as_ptr());
+            if proc.is_null() {
+                return;
+            }
+            let associate: extern "system" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(proc);
+            associate(hwnd, std::ptr::null_mut());
+        }
     }
 
     pub fn install(window: &Window) -> io::Result<()> {
@@ -1222,9 +1240,7 @@ mod window_focus {
             return Err(io::Error::other("无法监听窗口失焦和最小化消息"));
         }
         // 为当前游戏窗口禁用 Windows 中文输入法上下文，防止按 WASD 等方向键时弹出候选框（不影响其他软件）。
-        unsafe {
-            ImmAssociateContext(hwnd, std::ptr::null_mut());
-        }
+        disable_window_ime(hwnd);
         Ok(())
     }
 
