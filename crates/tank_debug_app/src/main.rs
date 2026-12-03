@@ -552,7 +552,11 @@ fn fullscreen_arena_size() -> (usize, usize) {
         SetProcessDpiAwarenessContext(-4_isize as *mut c_void);
         (GetSystemMetrics(0), GetSystemMetrics(1))
     };
-    (w.max(1280) as usize, h.max(720) as usize)
+    if w >= 640 && h >= 480 {
+        (w as usize, h as usize)
+    } else {
+        (1280, 720)
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -751,6 +755,24 @@ fn main() -> Result<(), Box<dyn Error>> {
         rules.randomized = true;
         rules.start_round(&mut battle);
     }
+    if launch.demo_weapons {
+        let pool = [
+            WeaponKind::Laser,
+            WeaponKind::Frag,
+            WeaponKind::Gatling,
+            WeaponKind::Homing,
+            WeaponKind::DeathRay,
+            WeaponKind::Mine,
+        ];
+        for id in 0..battle.tanks().len() {
+            battle.debug_set_weapon(id, pool[id % pool.len()]);
+            if id % 2 == 0 {
+                battle.set_equipment(id, Some(EquipmentKind::Shield));
+            }
+        }
+        battle.debug_spawn_crate();
+        battle.debug_spawn_crate();
+    }
     let mut audio = audio::AudioEngine::new(std::path::Path::new("."));
     let (width, height) = if is_arena {
         fullscreen_arena_size()
@@ -764,7 +786,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         width,
         height,
         WindowOptions {
-            resize: true,
+            resize: !is_arena,
             borderless: is_arena,
             ..WindowOptions::default()
         },
@@ -1260,7 +1282,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             snapshots.frame(alpha),
             show_probes,
             laika_status,
-            Some(&menu),
+            if is_arena { None } else { Some(&menu) },
             &unified_menu,
             &kb_keys,
             size,
