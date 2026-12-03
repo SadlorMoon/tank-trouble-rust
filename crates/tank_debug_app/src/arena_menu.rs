@@ -177,7 +177,7 @@ impl Default for ArenaSettingsSnapshot {
         Self {
             pacing_idx: 1,
             skin_enabled: true,
-            show_trails: true,
+            show_trails: false,
             muted: false,
             randomized: false,
             show_probes: false,

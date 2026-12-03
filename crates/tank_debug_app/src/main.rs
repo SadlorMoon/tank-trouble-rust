@@ -584,7 +584,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             0
         },
         skin_enabled: true,
-        show_trails: is_arena,
+        show_trails: false,
         muted: false,
         randomized: launch.is_3v3 && !is_arena,
         show_probes: false,
@@ -654,7 +654,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut frame = Frame::new()?;
         if is_arena {
             frame.set_arena_mode(true);
-            frame.set_show_trails(true);
+            frame.set_show_trails(false);
         }
         let mut snapshots = Snapshots::new(&battle);
         for step_idx in 0..launch.render_frames {
@@ -690,7 +690,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 frame.set_arena_hud(ArenaHudInfo {
                     bot_names: bot_names.clone(),
                     pacing_label: "120Hz",
-                    show_trails: true,
+                    show_trails: false,
                     mouse_mode,
                     replay_progress: replay_data
                         .as_ref()
@@ -780,7 +780,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut frame = Frame::new()?;
     if is_arena {
         frame.set_arena_mode(true);
-        frame.set_show_trails(true);
+        frame.set_show_trails(false);
     }
     let keyboard = Rc::new(RefCell::new(Keyboard::default()));
     window.set_input_callback(Box::new(KeyEvents(Rc::clone(&keyboard))));
@@ -1247,7 +1247,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             frame.set_arena_hud(ArenaHudInfo {
                 bot_names: bot_names.clone(),
                 pacing_label: pacing.label(),
-                show_trails: true,
+                show_trails: unified_menu.settings.show_trails,
                 mouse_mode,
                 replay_progress: replay_data
                     .as_ref()

@@ -387,38 +387,60 @@ impl Vfx {
             }
             self.trails.retain(|seg| seg.life > 0);
             if !snapshot.frozen() {
+                let step_ticks = active_ticks as f64;
                 for bullet in snapshot.bullets() {
-                    let from = Point::new(
-                        bullet.position.x - bullet.velocity.x,
-                        bullet.position.y - bullet.velocity.y,
-                    );
-                    self.trails.push(TrailSegment {
-                        from,
-                        to: bullet.position,
-                        owner: bullet.owner,
-                        life: 24,
-                        max_life: 24,
-                        width_scale: 1.5,
-                    });
+                    let max_step = magnitude(bullet.velocity) * step_ticks + 3.0 * unit;
+                    let prev_pos = previous
+                        .bullets()
+                        .iter()
+                        .filter(|old| old.owner == bullet.owner)
+                        .map(|old| old.position)
+                        .filter(|&p| distance(p, bullet.position) <= max_step)
+                        .min_by(|&a, &b| {
+                            distance(a, bullet.position).total_cmp(&distance(b, bullet.position))
+                        });
+                    if let Some(from) = prev_pos {
+                        if !hit_wall(snapshot, between(from, bullet.position, 0.5)) {
+                            self.trails.push(TrailSegment {
+                                from,
+                                to: bullet.position,
+                                owner: bullet.owner,
+                                life: 16,
+                                max_life: 16,
+                                width_scale: 1.15,
+                            });
+                        }
+                    }
                 }
                 for proj in snapshot.projectiles() {
-                    let from = Point::new(
-                        proj.position.x - proj.velocity.x,
-                        proj.position.y - proj.velocity.y,
-                    );
-                    let width_scale = match proj.kind {
-                        ProjectileKind::Gatling => 1.0,
-                        ProjectileKind::Fragment => 1.1,
-                        _ => 2.1,
+                    // 破片数量高达 40 且导弹自带原版浓烟，轨迹线仅对破片弹与加特林启用，避免海胆/穿烟杂乱感
+                    let (life, width_scale) = match proj.kind {
+                        ProjectileKind::FragBomb => (16_u8, 1.35_f32),
+                        ProjectileKind::Gatling => (8_u8, 0.75_f32),
+                        _ => continue,
                     };
-                    self.trails.push(TrailSegment {
-                        from,
-                        to: proj.position,
-                        owner: proj.owner,
-                        life: 28,
-                        max_life: 28,
-                        width_scale,
-                    });
+                    let max_step = magnitude(proj.velocity) * step_ticks + 3.0 * unit;
+                    let prev_pos = previous
+                        .projectiles()
+                        .iter()
+                        .filter(|old| old.owner == proj.owner && old.kind == proj.kind)
+                        .map(|old| old.position)
+                        .filter(|&p| distance(p, proj.position) <= max_step)
+                        .min_by(|&a, &b| {
+                            distance(a, proj.position).total_cmp(&distance(b, proj.position))
+                        });
+                    if let Some(from) = prev_pos {
+                        if !hit_wall(snapshot, between(from, proj.position, 0.5)) {
+                            self.trails.push(TrailSegment {
+                                from,
+                                to: proj.position,
+                                owner: proj.owner,
+                                life,
+                                max_life: life,
+                                width_scale,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -1200,13 +1222,10 @@ impl Vfx {
                 0.0,
             );
             let velocity = translated(direction, scaled(jitter(&mut self.rng), unit));
-            let rgb = if self.rng.rand_01() > 0.35 {
-                WHITE
-            } else {
-                0xC5CED7
-            };
+            // 严格对齐 eq_el_toro.as:43：Math.round(random(4) + 6) * 0x111111 中灰鼻息，在浅灰地板上清晰可见
+            let rgb = (6 + self.rng.rand_int(4)) * GRAY_STEP;
             self.clouds
-                .push(cloud(position, velocity, unit, rgb, 58.0, SNORT));
+                .push(cloud(position, velocity, unit, rgb, 52.0, SNORT));
         }
     }
 
@@ -1253,7 +1272,7 @@ impl Vfx {
         }
         for seg in &self.trails {
             let ratio = f32::from(seg.life) / f32::from(seg.max_life.max(1));
-            let alpha = (185.0 * ratio * ratio) as u8;
+            let alpha = (130.0 * ratio * ratio) as u8;
             if alpha < 8 {
                 continue;
             }
@@ -1866,31 +1885,22 @@ impl Canvas<'_> {
         let unit = snapshot.scale() / 50.0;
         for trail in snapshot.toro_trails().iter().rev() {
             let [a, b, c, d] = trail.corners;
-            let side = delta(d, a);
-            let angle = side.y.atan2(side.x).to_degrees();
-            let center = translated(between(between(a, d, 0.5), between(b, c, 0.5), 0.5), origin);
-            let center = local(center, angle, unit, 0.0, -3.125);
-            let alpha = (108.0 - f64::from(trail.age) * 23.0).max(0.0) as u8;
+            // 严格对齐 core_4399/06_weapons_and_equipment/eq_el_toro.as:6-24：
+            // beginFill(myColor, 100), _alpha = 80 每帧 -= 20（80% -> 60% -> 40% -> 20%）的队色实心冲锋色带
+            let alpha = (204.0 - f64::from(trail.age) * 51.0).max(0.0) as u8;
             if alpha == 0 {
                 continue;
             }
             let rgb = TankColors::for_tank(snapshot, trail.owner, laika, arena_mode).energy;
-            for (back, front, side) in [(a, b, -1.0), (d, c, 1.0)] {
-                let back = translated(back, origin);
-                let front = translated(front, origin);
-                let shoulders = [
-                    back,
-                    local(front, angle, unit, 2.8 * side, 0.0),
-                    local(front, angle, unit, 0.0, -2.4),
-                ];
-                if let Some(path) = polyline(&shoulders, true) {
-                    self.fill(&path, rgb, alpha);
-                }
+            let quad = [a, b, c, d].map(|p| translated(p, origin));
+            if let Some(path) = polyline(&quad, true) {
+                self.fill(&path, rgb, alpha);
+            }
+            for (back, front) in [(quad[0], quad[1]), (quad[3], quad[2])] {
                 if let Some(path) = polyline(&[back, front], false) {
-                    self.stroke(&path, WHITE, alpha, &beam_style(0.82 * unit));
+                    self.stroke(&path, WHITE, alpha / 2, &beam_style(0.75 * unit));
                 }
             }
-            self.toro_horns(center, angle, unit, alpha / 2);
         }
     }
 

@@ -698,7 +698,7 @@ impl Default for ArenaHudInfo {
         Self {
             bot_names: Vec::new(),
             pacing_label: "120Hz",
-            show_trails: true,
+            show_trails: false,
             mouse_mode: false,
             replay_progress: None,
         }

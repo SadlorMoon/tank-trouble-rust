@@ -168,9 +168,6 @@ impl Frame {
 
     pub fn set_arena_mode(&mut self, enabled: bool) {
         self.arena_mode = enabled;
-        if enabled {
-            self.show_trails = true;
-        }
     }
 
     pub fn set_show_trails(&mut self, show: bool) {
@@ -920,11 +917,11 @@ impl Canvas<'_> {
             let p = translated(frame.bullet_position(index, bullet.position), origin);
             if team_colored_bullets {
                 let colors = TankColors::for_tank(snapshot, bullet.owner, laika, arena_mode);
-                self.circle(p, 3.1 * unit, TRACK, 255);
-                self.circle(p, 2.15 * unit, colors.turret, 255);
+                self.circle(p, 2.85 * unit, TRACK, 255);
+                self.circle(p, 2.0 * unit, colors.turret, 255);
                 self.circle(
-                    Point::new(p.x - 0.55 * unit, p.y - 0.55 * unit),
-                    0.65 * unit,
+                    Point::new(p.x - 0.5 * unit, p.y - 0.5 * unit),
+                    0.6 * unit,
                     WHITE,
                     220,
                 );
@@ -939,11 +936,14 @@ impl Canvas<'_> {
             let center = translated(projectile.position, origin);
             let t = |(x, y)| local(center, projectile.angle_deg, unit, x, y);
             let team = TankColors::for_tank(snapshot, projectile.owner, laika, arena_mode).turret;
-            // Arena 模式下破片弹/破片/加特林使用带归属色的矢量绘制，避免原版无色灰黑贴图遮盖阵营颜色
+            // Arena 模式保留原版破片弹/破片/导弹精灵轮廓质感，再叠加阵营色标识；加特林使用精致队色圆弹
             let use_projectile_sprite = !arena_mode
                 || matches!(
                     projectile.kind,
-                    ProjectileKind::Homing | ProjectileKind::RcMissile
+                    ProjectileKind::Homing
+                        | ProjectileKind::RcMissile
+                        | ProjectileKind::FragBomb
+                        | ProjectileKind::Fragment
                 );
             if let Some(sprite) = skin
                 .filter(|_| use_projectile_sprite)
@@ -965,6 +965,19 @@ impl Canvas<'_> {
                     sprite_scale,
                     projectile.opacity,
                 );
+                if team_colored_bullets {
+                    match projectile.kind {
+                        ProjectileKind::FragBomb => {
+                            self.circle(center, 1.9 * unit, team, 230);
+                            self.circle(t((0.0, -0.7)), 0.55 * unit, WHITE, 220);
+                        }
+                        ProjectileKind::Fragment => {
+                            let tint_alpha = (165.0 * projectile.opacity) as u8;
+                            self.circle(center, 0.95 * unit, team, tint_alpha);
+                        }
+                        _ => {}
+                    }
+                }
                 continue;
             }
             match projectile.kind {
@@ -989,12 +1002,17 @@ impl Canvas<'_> {
                     );
                 }
                 ProjectileKind::Gatling => {
-                    self.silhouette(
-                        &[(-1.2, -2.0), (1.2, -2.0), (1.2, 1.7), (-1.2, 1.7)].map(t),
-                        if team_colored_bullets { team } else { TRACK },
-                        255,
-                        if team_colored_bullets { (0.9 * unit) as f32 } else { 0.0 },
-                    );
+                    if team_colored_bullets {
+                        self.circle(center, 2.0 * unit, TRACK, 255);
+                        self.circle(center, 1.35 * unit, team, 255);
+                    } else {
+                        self.silhouette(
+                            &[(-1.2, -2.0), (1.2, -2.0), (1.2, 1.7), (-1.2, 1.7)].map(t),
+                            TRACK,
+                            255,
+                            0.0,
+                        );
+                    }
                 }
                 ProjectileKind::RcMissile => {
                     self.silhouette(
