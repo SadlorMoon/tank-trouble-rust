@@ -202,7 +202,7 @@ pub(crate) fn advance_toros(
     maze: &Maze,
     tanks: &mut [Tank],
     smooth: bool,
-    arena_balanced: bool,
+    policy: crate::battle::DamagePolicy,
     trails: &mut Vec<ToroTrail>,
     hits: &mut Vec<Hit>,
     effects: &mut SkidEffects<'_>,
@@ -240,7 +240,7 @@ pub(crate) fn advance_toros(
         let forward = as1_weapon_direction(tanks[owner].weapon_rotation());
         let clear = tanks[owner].advance_charge(maze, smooth, ELTOROSPEED, effects);
         let end = horns(&tanks[owner], scale);
-        if arena_balanced {
+    if policy.arena_balanced {
             let mid_start = Point::new((start[0].x + start[1].x) * 0.5, (start[0].y + start[1].y) * 0.5);
             let mid_end = Point::new((end[0].x + end[1].x) * 0.5, (end[0].y + end[1].y) * 0.5);
             let probes = [start[0], start[1], mid_start, end[0], end[1], mid_end];
@@ -449,7 +449,7 @@ mod tests {
         let mut hits = Vec::new();
         for left in [1, 0] {
             let mut shot = Bullet::fire(&shooter, &maze);
-            assert!(shot.advance(&maze, &mut tanks, &mut hits, false));
+            assert!(shot.advance(&maze, &mut tanks, &mut hits, crate::battle::DamagePolicy::classic()));
             assert!(shot.velocity().x > 0.0);
             let shield = tanks[0].equipment.view(&tanks[0], scale).unwrap();
             assert!(
@@ -464,7 +464,7 @@ mod tests {
         assert_eq!(shield.size, 70.0);
         assert_eq!(shield.target_size, 50.0);
         let mut third = Bullet::fire(&shooter, &maze);
-        assert!(third.advance(&maze, &mut tanks, &mut hits, false));
+        assert!(third.advance(&maze, &mut tanks, &mut hits, crate::battle::DamagePolicy::classic()));
         assert!(hits.is_empty());
         assert!(third.velocity().x > 0.0);
         for elapsed in 1..=17 {
@@ -480,7 +480,7 @@ mod tests {
                 if (radius - (70.0 - 4.0 * f64::from(elapsed)) * scale / 100.0).abs() < 1e-9));
         }
         let mut after_shrink = Bullet::fire(&shooter, &maze);
-        assert!((0..10).any(|_| !after_shrink.advance(&maze, &mut tanks, &mut hits, false)));
+        assert!((0..10).any(|_| !after_shrink.advance(&maze, &mut tanks, &mut hits, crate::battle::DamagePolicy::classic())));
         assert_eq!(
             hits,
             [Hit {

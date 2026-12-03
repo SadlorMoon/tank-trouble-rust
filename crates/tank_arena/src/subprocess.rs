@@ -1,15 +1,15 @@
-//! 外部离线战斗程序子进程运行器：Stdio JSON-Line 协议 + 单步硬超时 + 可选公平观测延迟队列。
+//! 外部离线战斗程序子进程运行器：Stdio JSON-Line 协议 + 全席位共享帧截止时间 + tick 防串帧 + 公平观测延迟队列。
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tank_core::{RenderSnapshot, TankId, TankInput};
 
-use crate::protocol::{encode_round_start, encode_tick_observation, parse_action_line};
+use crate::protocol::{encode_round_start, encode_tick_observation, parse_action_with_tick};
 
 pub struct SubprocessBot {
     name: String,
@@ -19,8 +19,7 @@ pub struct SubprocessBot {
     rx: Receiver<String>,
     timeout: Duration,
     delay_ticks: usize,
-    obs_queue: VecDeque<String>,
-    last_input: TankInput,
+    obs_queue: VecDeque<(u64, String)>,
     last_round: u64,
     pub timeouts: u64,
 }
@@ -70,7 +69,6 @@ impl SubprocessBot {
             timeout: Duration::from_millis(timeout_ms.max(1)),
             delay_ticks,
             obs_queue: VecDeque::new(),
-            last_input: TankInput::default(),
             last_round: 0,
             timeouts: 0,
         })
@@ -80,36 +78,89 @@ impl SubprocessBot {
         &self.name
     }
 
-    pub fn decide(&mut self, snapshot: &RenderSnapshot) -> TankInput {
+    /// 阶段 1：向子进程异步写入本帧观测（不阻塞等待），返回本次实际下发的观测 tick。
+    pub fn send_observation(&mut self, snapshot: &RenderSnapshot) -> Option<u64> {
         if snapshot.round_number() != self.last_round {
             self.last_round = snapshot.round_number();
             self.obs_queue.clear();
-            self.last_input = TankInput::default();
+            // 清空上一回合遗留在通道里的迟到回复
+            while self.rx.try_recv().is_ok() {}
             let header = encode_round_start(snapshot, self.slot);
             let _ = writeln!(self.stdin, "{header}");
             let _ = self.stdin.flush();
         }
         let obs = encode_tick_observation(snapshot, self.slot);
-        self.obs_queue.push_back(obs);
+        self.obs_queue.push_back((snapshot.tick(), obs));
         if self.obs_queue.len() <= self.delay_ticks {
-            return TankInput::default();
+            return None;
         }
-        let payload = self.obs_queue.pop_front().unwrap_or_default();
+        let (sent_tick, payload) = self.obs_queue.pop_front()?;
         if writeln!(self.stdin, "{payload}").is_err() || self.stdin.flush().is_err() {
-            return TankInput::default();
+            return None;
         }
-        match self.rx.recv_timeout(self.timeout) {
-            Ok(line) => {
-                let input = parse_action_line(&line);
-                self.last_input = input;
-                input
-            }
-            Err(_) => {
+        Some(sent_tick)
+    }
+
+    /// 阶段 2：在共享帧截止时间前等待回复；若回复携带过期 tick 则丢弃，超时按公开规则降级为空操作。
+    pub fn recv_action_until(&mut self, deadline: Instant, expected_tick: u64) -> TankInput {
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 self.timeouts += 1;
-                self.last_input
+                return TankInput::default();
+            };
+            match self.rx.recv_timeout(remaining) {
+                Ok(line) => {
+                    let (reply_tick, input) = parse_action_with_tick(&line);
+                    if let Some(t) = reply_tick {
+                        if t < expected_tick {
+                            // 丢弃上一帧迟到的过期回复，继续等本帧回复
+                            continue;
+                        }
+                    }
+                    return input;
+                }
+                Err(_) => {
+                    self.timeouts += 1;
+                    return TankInput::default();
+                }
             }
         }
     }
+
+    pub fn decide(&mut self, snapshot: &RenderSnapshot) -> TankInput {
+        let deadline = Instant::now() + self.timeout;
+        let Some(sent_tick) = self.send_observation(snapshot) else {
+            return TankInput::default();
+        };
+        self.recv_action_until(deadline, sent_tick)
+    }
+}
+
+/// 并行向所有外部 Bot 下发本帧观测，并在同一个共享帧截止时间（`timeout_ms`）内统一回收动作。
+pub fn decide_batch(
+    bots: &mut [Option<SubprocessBot>],
+    snapshot: &RenderSnapshot,
+    timeout_ms: u64,
+) -> Vec<Option<TankInput>> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
+    let mut pending: Vec<Option<u64>> = Vec::with_capacity(bots.len());
+    for bot in bots.iter_mut() {
+        pending.push(bot.as_mut().and_then(|b| b.send_observation(snapshot)));
+    }
+    let mut results = vec![None; bots.len()];
+    for ((bot, sent), out) in bots
+        .iter_mut()
+        .zip(pending)
+        .zip(results.iter_mut())
+    {
+        if let Some(b) = bot.as_mut() {
+            *out = Some(match sent {
+                Some(sent_tick) => b.recv_action_until(deadline, sent_tick),
+                None => TankInput::default(),
+            });
+        }
+    }
+    results
 }
 
 impl Drop for SubprocessBot {

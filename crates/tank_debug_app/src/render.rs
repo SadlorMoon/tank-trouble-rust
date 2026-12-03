@@ -51,7 +51,22 @@ struct ArenaKey {
     round: u64,
     dimensions: (u32, u32),
     wall_count: usize,
+    walls_hash: u64,
+    arena_mode: bool,
     scene_size: (u32, u32),
+}
+
+fn hash_wall_segments(snapshot: &RenderSnapshot) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for seg in snapshot.wall_segments() {
+        let a = seg.start();
+        let b = seg.end();
+        for v in [a.x.to_bits(), a.y.to_bits(), b.x.to_bits(), b.y.to_bits()] {
+            h ^= v;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
 }
 
 pub struct Frame {
@@ -234,6 +249,19 @@ impl Frame {
         menu: Option<&MenuOverlayState>,
         size: (usize, usize),
     ) -> io::Result<()> {
+        self.render_scene_only(frame, show_probes, laika, menu, size)?;
+        self.pack_pixels(size);
+        Ok(())
+    }
+
+    fn render_scene_only(
+        &mut self,
+        frame: RenderFrame<'_>,
+        show_probes: bool,
+        laika: Option<LaikaStatus>,
+        menu: Option<&MenuOverlayState>,
+        size: (usize, usize),
+    ) -> io::Result<()> {
         let snapshot = frame.snapshot;
         let (sw, sh) = Self::stage_dims(self.arena_mode);
         let (width, height) = (size.0 as u32, size.1 as u32);
@@ -246,6 +274,8 @@ impl Frame {
             round: snapshot.round_number(),
             dimensions: snapshot.dimensions(),
             wall_count: snapshot.wall_segments().len(),
+            walls_hash: hash_wall_segments(snapshot),
+            arena_mode: self.arena_mode,
             scene_size: (width, height),
         };
         let background = pixmap(&mut self.static_arena_cache, width, height)?;
@@ -343,7 +373,6 @@ impl Frame {
             painter.draw_settings_panel(menu);
         }
 
-        self.pack_pixels(size);
         Ok(())
     }
 
@@ -358,7 +387,7 @@ impl Frame {
         player_keys: &[[minifb::Key; 5]; 3],
         size: (usize, usize),
     ) -> io::Result<()> {
-        self.draw_with_menu(frame, show_probes, laika, menu, size)?;
+        self.render_scene_only(frame, show_probes, laika, menu, size)?;
         let (sw, sh) = Self::stage_dims(self.arena_mode);
         let (width, height) = (size.0 as u32, size.1 as u32);
         let scale = (width as f32 / sw).min(height as f32 / sh);

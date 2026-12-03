@@ -45,7 +45,7 @@ impl DeathRay {
         &self.view
     }
 
-    pub(super) fn advance(&mut self, maze: &Maze, tanks: &mut [Tank], hits: &mut Vec<Hit>, arena_balanced: bool) -> bool {
+    pub(super) fn advance(&mut self, maze: &Maze, tanks: &mut [Tank], hits: &mut Vec<Hit>, policy: crate::battle::DamagePolicy) -> bool {
         let ray = &mut self.view;
         if !tanks[ray.owner].is_alive() {
             return false;
@@ -74,9 +74,9 @@ impl DeathRay {
             return true;
         }
         for victim in 0..tanks.len() {
-            let team_immune = !arena_balanced && crate::battle::same_team(tanks.len(), ray.owner, victim);
+            let team_immune = !policy.can_damage(tanks.len(), ray.owner, victim);
             if victim != ray.owner && !team_immune && tanks[victim].is_alive() {
-                let hit = if arena_balanced {
+                let hit = if policy.arena_balanced {
                     tanks[victim].collision_points().into_iter().any(|point| {
                         ray.points.windows(2).any(|pair| {
                             squared_distance_to_line(pair[0], pair[1], point) <= radius_squared

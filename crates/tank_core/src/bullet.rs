@@ -162,7 +162,7 @@ pub(crate) fn hit_tanks_at(
     position: Point,
     can_hit: impl Fn(&Tank) -> bool,
 ) -> bool {
-    hit_tanks_at_with_profile(tanks, hits, owner, position, false, can_hit)
+    hit_tanks_at_with_profile(tanks, hits, owner, position, crate::battle::DamagePolicy::classic_default(), can_hit)
 }
 
 pub(crate) fn hit_tanks_at_with_profile(
@@ -170,16 +170,16 @@ pub(crate) fn hit_tanks_at_with_profile(
     hits: &mut Vec<Hit>,
     owner: TankId,
     position: Point,
-    arena_balanced: bool,
+    policy: crate::battle::DamagePolicy,
     can_hit: impl Fn(&Tank) -> bool,
 ) -> bool {
     let mut collided = false;
     let tank_count = tanks.len();
     for tank in tanks.iter_mut().filter(|tank| tank.is_alive()) {
-        let team_immune = !arena_balanced && crate::battle::same_team(tank_count, owner, tank.id());
+        let team_immune = !policy.can_damage(tank_count, owner, tank.id());
         if !team_immune && can_hit(tank) && tank.contains(position) {
             collided = true;
-            if arena_balanced && tank.id() != owner && crate::equipment::absorb_special_hit(tank, position) {
+            if policy.arena_balanced && tank.id() != owner && crate::equipment::absorb_special_hit(tank, position) {
                 continue;
             }
             tank.alive = false;
@@ -222,7 +222,7 @@ impl Bullet {
         }
     }
 
-    pub(crate) fn advance(&mut self, maze: &Maze, tanks: &mut [Tank], hits: &mut Vec<Hit>, arena_balanced: bool) -> bool {
+    pub(crate) fn advance(&mut self, maze: &Maze, tanks: &mut [Tank], hits: &mut Vec<Hit>, policy: crate::battle::DamagePolicy) -> bool {
         let mut leaving_muzzle = self.ticks_left == BULLET_LIFETIME;
         for _ in 0..BULLET_SUBSTEPS {
             leaving_muzzle &= bounce_step(maze, &mut self.position, &mut self.step).is_none();
@@ -239,7 +239,7 @@ impl Bullet {
         }
         // 最后一个子步可同时命中重叠的坦克，弹体只移除一次。
         let hit = self.deadly_delay == 0
-            && hit_tanks_at_with_profile(tanks, hits, self.owner, self.position, arena_balanced, |tank| {
+            && hit_tanks_at_with_profile(tanks, hits, self.owner, self.position, policy, |tank| {
                 tank.id() != self.owner || !(leaving_muzzle || tank.equipment.protects_owner())
             });
         self.deadly_delay = self.deadly_delay.saturating_sub(1);
@@ -274,12 +274,12 @@ mod tests {
         assert!((start.x - center.x - scale * 4.5 / 16.0).abs() < 1e-10);
         assert!((bullet.velocity().x - 4.5 * (scale / 50.0)).abs() < 1e-10);
         assert_eq!(bullet.ticks_left(), 250);
-        assert!(bullet.advance(&maze, &mut [tank], &mut hits, false));
+        assert!(bullet.advance(&maze, &mut [tank], &mut hits, crate::battle::DamagePolicy::classic()));
         assert!((bullet.position().x - start.x - 4.5 * (scale / 50.0)).abs() < 1e-10);
         for _ in 1..249 {
-            assert!(bullet.advance(&maze, &mut [], &mut hits, false));
+            assert!(bullet.advance(&maze, &mut [], &mut hits, crate::battle::DamagePolicy::classic()));
         }
-        assert!(!bullet.advance(&maze, &mut [], &mut hits, false));
+        assert!(!bullet.advance(&maze, &mut [], &mut hits, crate::battle::DamagePolicy::classic()));
         assert!(hits.is_empty());
         assert_eq!(bullet.ticks_left(), 0);
     }
@@ -357,10 +357,10 @@ mod tests {
         assert!(!tanks[0].contains(shot.position));
         assert!(tanks[0].contains(Point::new(center.x, y)));
         let mut hits = Vec::new();
-        assert!(shot.advance(&maze, &mut tanks, &mut hits, false));
+        assert!(shot.advance(&maze, &mut tanks, &mut hits, crate::battle::DamagePolicy::classic()));
         assert!(hits.is_empty());
         assert!(!tanks[0].contains(shot.position));
-        assert!(!direct_hit.advance(&maze, &mut tanks, &mut hits, false));
+        assert!(!direct_hit.advance(&maze, &mut tanks, &mut hits, crate::battle::DamagePolicy::classic()));
         assert_eq!(
             hits,
             [Hit {

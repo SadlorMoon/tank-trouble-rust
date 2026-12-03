@@ -20,7 +20,7 @@ if not "%~1"=="" (
     goto :done
 )
 echo [TankTrouble AI Arena] Launching Fullscreen 120Hz Arena...
-"%APP_EXE%" --seat mouse --seat p1 --seat laika --seat laika --seat laika --seat laika
+"%APP_EXE%" --120hz --seat mouse --seat p1 --seat laika --seat laika --seat laika --seat laika
 :done
 if errorlevel 1 pause
 endlocal

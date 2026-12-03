@@ -4,22 +4,8 @@ use std::path::PathBuf;
 
 use tank_ai::LaikaBot;
 use tank_arena::replay_io::{ArenaReplay, MatchTelemetry};
-use tank_arena::subprocess::SubprocessBot;
+use tank_arena::subprocess::{decide_batch, SubprocessBot};
 use tank_core::{Battle, BattleOptions, MazeOptions, TankInput, MAX_TANKS};
-
-enum Seat {
-    Laika(Box<LaikaBot>),
-    External(SubprocessBot),
-}
-
-impl Seat {
-    fn decide(&mut self, maze: &tank_core::Maze, snapshot: &tank_core::RenderSnapshot) -> TankInput {
-        match self {
-            Self::Laika(bot) => bot.input(maze, snapshot),
-            Self::External(bot) => bot.decide(snapshot),
-        }
-    }
-}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -77,7 +63,8 @@ fn main() {
         Battle::new_random_round_with_options(tank_count, battle_opts, Some(maze_opts), seed)
             .expect("create arena battle");
 
-    let mut seats = Vec::with_capacity(tank_count);
+    let mut laika_bots: Vec<Option<Box<LaikaBot>>> = Vec::with_capacity(tank_count);
+    let mut ext_bots: Vec<Option<SubprocessBot>> = Vec::with_capacity(tank_count);
     let mut bot_names = Vec::with_capacity(tank_count);
     for slot in 0..tank_count {
         if let Some(cmd) = bot_cmds.get(slot) {
@@ -85,12 +72,14 @@ fn main() {
             let bot = SubprocessBot::spawn(&label, slot, cmd, timeout_ms, delay_ticks)
                 .unwrap_or_else(|e| panic!("{e}"));
             bot_names.push(bot.name().to_string());
-            seats.push(Seat::External(bot));
+            laika_bots.push(None);
+            ext_bots.push(Some(bot));
         } else {
             bot_names.push(format!("Laika-{}", slot + 1));
-            seats.push(Seat::Laika(Box::new(
+            laika_bots.push(Some(Box::new(
                 LaikaBot::new(slot, battle_opts.battle).with_round_start_pause(),
             )));
+            ext_bots.push(None);
         }
     }
 
@@ -98,16 +87,26 @@ fn main() {
     let mut telemetry = MatchTelemetry::new(bot_names.clone());
     let max_ticks = rounds * 2000;
 
+    // 每 tick 仅构造一份快照：上一帧步进后的快照直接复用为下一帧输入快照
+    let mut snapshot = battle.snapshot();
     for _ in 0..max_ticks {
         if battle.round_number() > rounds {
             break;
         }
-        let snapshot = battle.snapshot();
-        let inputs: Vec<TankInput> = seats.iter_mut().map(|s| s.decide(battle.maze(), &snapshot)).collect();
+        // 所有外部 Bot 共享同一个帧截止时间并行决策
+        let ext_inputs = decide_batch(&mut ext_bots, &snapshot, timeout_ms);
+        let mut inputs = vec![TankInput::default(); tank_count];
+        for slot in 0..tank_count {
+            if let Some(inp) = ext_inputs[slot] {
+                inputs[slot] = inp;
+            } else if let Some(bot) = laika_bots[slot].as_mut() {
+                inputs[slot] = bot.input(battle.maze(), &snapshot);
+            }
+        }
         replay.push_tick(&inputs);
         let report = battle.step(&inputs).expect("step arena");
-        let after = battle.snapshot();
-        telemetry.observe(&after, &report.hits);
+        snapshot = battle.snapshot();
+        telemetry.observe(&snapshot, &report.hits);
     }
 
     let scores = battle.scores();

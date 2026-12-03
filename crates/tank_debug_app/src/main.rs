@@ -20,7 +20,7 @@ use tank_ai::LaikaBot;
 use tank_core::config::{TICK_DURATION, TICK_HZ};
 use std::path::PathBuf;
 use tank_arena::replay_io::ArenaReplay;
-use tank_arena::subprocess::SubprocessBot;
+use tank_arena::subprocess::{decide_batch, SubprocessBot};
 use tank_core::{
     Battle, BattleOptions, BattleSettings, EquipmentKind, GameRng, MazeOptions, SplitMix64,
     WeaponKind, MAX_TANKS,
@@ -683,7 +683,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let mut pacing = if launch.native_25hz {
         RenderPacing::Native
-    } else if launch.fps_120hz {
+    } else if launch.fps_120hz || is_arena {
         RenderPacing::Interpolated120
     } else {
         RenderPacing::default()
@@ -997,12 +997,26 @@ fn main() -> Result<(), Box<dyn Error>> {
                     audio.is_muted(),
                 ));
             }
-            if start_new_mode.is_none() && !menu.pauses_battle() && keys.take_press(Key::R) {
+            if start_new_mode.is_none()
+                && !menu.pauses_battle()
+                && !unified_menu.open
+                && keys.take_press(Key::R)
+            {
                 battle.restart_round()?;
-                menu.preferences()
-                    .configure_new_round(&mut battle, match_seed);
-                rules.start_round(&mut battle);
-                bots = bots_for_game_mode(mode, menu.preferences().battle_settings());
+                if is_arena {
+                    if rules.randomized {
+                        rules.start_round(&mut battle);
+                    }
+                    for bot in bots.iter_mut().flatten() {
+                        bot.reset_loadout();
+                    }
+                    frame.clear_kill_feed();
+                } else {
+                    menu.preferences()
+                        .configure_new_round(&mut battle, match_seed);
+                    rules.start_round(&mut battle);
+                    bots = bots_for_game_mode(mode, menu.preferences().battle_settings());
+                }
                 snapshots.advance(&battle);
                 menu.observe_snapshot(snapshots.current());
                 audio.reset();
@@ -1032,14 +1046,25 @@ fn main() -> Result<(), Box<dyn Error>> {
         if menu.pauses_battle() || unified_menu.open {
             accumulated = Duration::ZERO;
         }
-        while accumulated >= TICK_DURATION && !menu.pauses_battle() && !unified_menu.open {
+        let replay_finished = replay_data
+            .as_ref()
+            .is_some_and(|rep| replay_cursor >= rep.tick_count());
+        if replay_finished {
+            accumulated = Duration::ZERO;
+        }
+        while accumulated >= TICK_DURATION
+            && !menu.pauses_battle()
+            && !unified_menu.open
+            && !replay_finished
+        {
             let tank_count = battle.tanks().len();
             let inputs = if let Some(ref rep) = replay_data {
                 if let Some(frame_in) = rep.tick_inputs(replay_cursor) {
                     replay_cursor += 1;
                     frame_in
                 } else {
-                    vec![tank_core::TankInput::default(); tank_count]
+                    accumulated = Duration::ZERO;
+                    break;
                 }
             } else {
                 let mut v = if is_arena {
@@ -1056,6 +1081,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                     };
                     let m_left = window.get_mouse_down(MouseButton::Left);
                     let m_right = window.get_mouse_down(MouseButton::Right);
+                    let ext_batch = if is_arena {
+                        decide_batch(&mut ext_bots, snap, 25)
+                    } else {
+                        Vec::new()
+                    };
                     let mut kb = keyboard.borrow_mut();
                     for (slot, out) in v.iter_mut().enumerate().take(tank_count) {
                         if is_arena {
@@ -1075,10 +1105,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                                     *out = kb.player_profile_tick(*profile);
                                 }
                                 _ => {
-                                    if let Some(ext) =
-                                        ext_bots.get_mut(slot).and_then(Option::as_mut)
-                                    {
-                                        *out = ext.decide(snap);
+                                    if let Some(inp) = ext_batch.get(slot).and_then(|x| *x) {
+                                        *out = inp;
                                     } else if let Some(bot) =
                                         bots.get_mut(slot).and_then(Option::as_mut)
                                     {

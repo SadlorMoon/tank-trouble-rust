@@ -593,12 +593,16 @@ impl Battle {
         let mut hits = Vec::new();
         let tanks = &mut self.tanks;
         self.special.steer_remotes(inputs, existing_specials);
-        let arena_balanced = self.rule_profile == RuleProfile::ArenaBalanced;
+        let policy = DamagePolicy {
+            arena_balanced: self.rule_profile == RuleProfile::ArenaBalanced,
+            friendly_fire: self.friendly_fire,
+            teams: self.teams,
+        };
         self.special.advance_equipment(
             &self.maze,
             tanks,
             self.settings.use_smooth_collision,
-            arena_balanced,
+            policy,
             &mut hits,
             &mut SkidEffects {
                 rng: &mut self.rng,
@@ -610,7 +614,7 @@ impl Battle {
             tank.equipment.advance_shield(alive);
         }
         retain_existing(&mut self.bullets, existing_bullets, |bullet| {
-            bullet.advance(&self.maze, tanks, &mut hits, arena_balanced)
+            bullet.advance(&self.maze, tanks, &mut hits, policy)
         });
         self.special.advance(
             &self.maze,
@@ -618,7 +622,7 @@ impl Battle {
             &mut self.rng,
             &mut hits,
             existing_specials,
-            arena_balanced,
+            policy,
         );
         retain_existing(&mut self.skid_particles, existing_particles, |particle| {
             particle.advance(&self.maze.drawn_walls(), &mut self.rng)
@@ -633,8 +637,53 @@ impl Battle {
     }
 }
 
-pub(crate) fn same_team(tank_count: usize, owner: TankId, victim: TankId) -> bool {
-    tank_count == 6 && owner != victim && (owner < 3) == (victim < 3)
+#[derive(Clone, Copy)]
+pub(crate) struct DamagePolicy {
+    pub(crate) arena_balanced: bool,
+    pub(crate) friendly_fire: FriendlyFirePolicy,
+    pub(crate) teams: [Option<u8>; MAX_TANKS],
+}
+
+impl DamagePolicy {
+    pub(crate) const fn classic_default() -> Self {
+        Self {
+            arena_balanced: false,
+            friendly_fire: FriendlyFirePolicy::Full,
+            teams: [None; MAX_TANKS],
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn classic() -> Self {
+        Self {
+            arena_balanced: false,
+            friendly_fire: FriendlyFirePolicy::Full,
+            teams: [None; MAX_TANKS],
+        }
+    }
+
+    pub(crate) fn is_teammate(self, tank_count: usize, a: TankId, b: TankId) -> bool {
+        if a == b {
+            return false;
+        }
+        let has_teams = self.teams.iter().take(tank_count).any(Option::is_some);
+        if has_teams {
+            let ta = self.teams.get(a).copied().flatten();
+            let tb = self.teams.get(b).copied().flatten();
+            return ta.is_some() && ta == tb;
+        }
+        !self.arena_balanced && tank_count == 6 && (a < 3) == (b < 3)
+    }
+
+    pub(crate) fn can_damage(self, tank_count: usize, owner: TankId, victim: TankId) -> bool {
+        match self.friendly_fire {
+            FriendlyFirePolicy::Full => {
+                self.arena_balanced || !self.is_teammate(tank_count, owner, victim)
+            }
+            FriendlyFirePolicy::SelfOnly => !self.is_teammate(tank_count, owner, victim),
+            FriendlyFirePolicy::Off => owner != victim && !self.is_teammate(tank_count, owner, victim),
+        }
+    }
 }
 
 pub(crate) fn retain_existing<T>(

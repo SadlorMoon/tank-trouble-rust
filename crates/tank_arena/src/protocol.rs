@@ -57,7 +57,7 @@ pub fn encode_round_start(snapshot: &RenderSnapshot, slot: TankId) -> String {
 
 /// 每 tick 仅序列化该视角可见的战场状态（通过 `snapshot.visible_for(slot)` 自动过滤隐身地雷）。
 pub fn encode_tick_observation(snapshot: &RenderSnapshot, slot: TankId) -> String {
-    let vis = snapshot.visible_for(Some(slot));
+    let vis = snapshot;
     let mut s = String::with_capacity(2048);
     let _ = write!(
         s,
@@ -127,10 +127,16 @@ pub fn encode_tick_observation(snapshot: &RenderSnapshot, slot: TankId) -> Strin
         );
     }
     s.push_str("],\"mines\":[");
-    for (i, m) in vis.mines().iter().enumerate() {
-        if i > 0 {
+    let mut first_mine = true;
+    for m in vis.mines() {
+        // 严格过滤隐身地雷（opacity == 0 且非自己埋设的已隐藏地雷不可见）
+        if m.opacity <= 0.0 && m.owner != slot {
+            continue;
+        }
+        if !first_mine {
             s.push(',');
         }
+        first_mine = false;
         let _ = write!(
             s,
             "{{\"owner\":{},\"x\":{:.2},\"y\":{:.2},\"armed\":{}}}",
@@ -168,6 +174,54 @@ pub fn encode_tick_observation(snapshot: &RenderSnapshot, slot: TankId) -> Strin
             }
         }
     }
+    s.push_str("],\"aimers\":[");
+    for (i, a) in vis.aimers().iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        let _ = write!(s, "{{\"owner\":{},\"points\":[", a.owner);
+        for (j, pt) in a.points.iter().enumerate() {
+            if j > 0 {
+                s.push(',');
+            }
+            let _ = write!(s, "[{:.1},{:.1}]", pt.x, pt.y);
+        }
+        s.push_str("]}");
+    }
+    s.push_str("],\"lasers\":[");
+    for (i, l) in vis.lasers().iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        let _ = write!(s, "{{\"owner\":{},\"points\":[", l.owner);
+        for (j, pt) in l.points.iter().enumerate() {
+            if j > 0 {
+                s.push(',');
+            }
+            let _ = write!(s, "[{:.1},{:.1}]", pt.x, pt.y);
+        }
+        s.push_str("]}");
+    }
+    s.push_str("],\"death_rays\":[");
+    for (i, d) in vis.death_rays().iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        let _ = write!(
+            s,
+            "{{\"owner\":{},\"warmup_left\":{},\"active\":{},\"points\":[",
+            d.owner,
+            d.warmup_left,
+            d.warmup_left == 0
+        );
+        for (j, pt) in d.points.iter().enumerate() {
+            if j > 0 {
+                s.push(',');
+            }
+            let _ = write!(s, "[{:.1},{:.1}]", pt.x, pt.y);
+        }
+        s.push_str("]}");
+    }
     s.push_str("]}");
     s
 }
@@ -192,6 +246,17 @@ pub fn parse_action_line(line: &str) -> TankInput {
         right: check("right", "r"),
         fire: check("fire", "s"),
     }
+}
+
+/// 解析动作行并提取可选的 `"tick": N` 字段，防止迟到回复串到下一帧。
+pub fn parse_action_with_tick(line: &str) -> (Option<u64>, TankInput) {
+    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    let tick = compact.find("\"tick\":").and_then(|pos| {
+        let rest = &compact[pos + 7..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u64>().ok()
+    });
+    (tick, parse_action_line(line))
 }
 
 #[cfg(test)]
