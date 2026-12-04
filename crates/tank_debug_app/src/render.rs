@@ -6,7 +6,7 @@ mod vfx;
 
 use crate::assets::{CrateItem, LaikaPose, Skin, Sprite, Team};
 use crate::interpolate::RenderFrame;
-use crate::arena_menu::UnifiedMenuState;
+use crate::arena_menu::{TriggerButtonCache, UnifiedMenuState};
 use crate::menus::{MenuFont, MenuOverlayState, MenuPainter};
 #[allow(unused_imports)]
 pub use hud::{right_sidebar_sandbox_click, ArenaHudInfo, KillFeedEntry, ARENA_SIDEBAR_W, ARENA_STAGE_H, ARENA_STAGE_W};
@@ -18,7 +18,7 @@ use tank_core::config::{HEIGHTTOBOTTOM, MOVIEHEIGHT, MOVIEWIDTH};
 use tank_core::{EquipmentSnapshot, Point, ProjectileKind, RenderSnapshot, TankPose};
 use tiny_skia::{
     Color, FillRule, FilterQuality, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap,
-    PixmapPaint, Rect, Stroke, Transform,
+    PixmapMut, PixmapPaint, Rect, Stroke, Transform,
 };
 
 use vfx::Vfx;
@@ -76,6 +76,8 @@ pub struct Frame {
     arena_key: Option<ArenaKey>,
     hud_cache: HudCache,
     menu_font: Option<MenuFont>,
+    menu_trigger_cache: TriggerButtonCache,
+    sprite_scratch: Vec<u8>,
     skin: Option<Skin>,
     skin_enabled: bool,
     pixels: Vec<u32>,
@@ -86,6 +88,25 @@ pub struct Frame {
     kill_feed: Vec<KillFeedEntry>,
     #[cfg(test)]
     arena_redraws: usize,
+    pub bench_stats: Option<RenderBenchStats>,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct RenderBenchStats {
+    pub frames: u64,
+    pub bg_copy_ns: u64,
+    pub vfx_update_ns: u64,
+    pub clouds_ns: u64,
+    pub sprites_ns: u64,
+    pub shields_ns: u64,
+    pub particles_other_ns: u64,
+    pub projectiles_ns: u64,
+    pub sidebars_ns: u64,
+    pub menu_ns: u64,
+    pub pack_ns: u64,
+    pub cloud_count: u64,
+    pub spark_count: u64,
+    pub proj_count: u64,
 }
 
 impl Frame {
@@ -103,6 +124,8 @@ impl Frame {
             arena_key: None,
             hud_cache,
             menu_font: None,
+            menu_trigger_cache: TriggerButtonCache::default(),
+            sprite_scratch: Vec::new(),
             skin_enabled: skin.is_some(),
             skin,
             pixels: Vec::new(),
@@ -113,6 +136,7 @@ impl Frame {
             kill_feed: Vec::new(),
             #[cfg(test)]
             arena_redraws: 0,
+            bench_stats: None,
         }
     }
 
@@ -291,20 +315,26 @@ impl Frame {
                 self.arena_redraws += 1;
             }
         }
+        let t_vfx0 = self.bench_stats.as_ref().map(|_| std::time::Instant::now());
         self.vfx.update(snapshot);
+        if let (Some(t0), Some(st)) = (t_vfx0, self.bench_stats.as_mut()) {
+            st.vfx_update_ns += t0.elapsed().as_nanos() as u64;
+        }
+        let t_bg0 = self.bench_stats.as_ref().map(|_| std::time::Instant::now());
         let (dx, dy) = self.vfx.screen_offset(arena_transform.sx);
         if (dx, dy) == (0, 0) {
             scene.data_mut().copy_from_slice(background.data());
         } else {
-            scene.fill(color(if self.arena_mode { 0x111722 } else { PAGE }, 255));
-            scene.draw_pixmap(
+            blit_shifted_opaque(
+                scene,
+                background,
                 dx,
                 dy,
-                background.as_ref(),
-                &PixmapPaint::default(),
-                Transform::identity(),
-                None,
+                color(if self.arena_mode { 0x111722 } else { PAGE }, 255),
             );
+        }
+        if let (Some(t0), Some(st)) = (t_bg0, self.bench_stats.as_mut()) {
+            st.bg_copy_ns += t0.elapsed().as_nanos() as u64;
         }
         let world_transform = arena_transform.post_translate(dx as f32, dy as f32);
         let active_skin = self.skin.as_ref().filter(|_| self.skin_enabled);
@@ -313,7 +343,9 @@ impl Frame {
             transform: world_transform,
         }
         .draw_scene(
-            &self.vfx,
+            &mut self.vfx,
+            &mut self.sprite_scratch,
+            self.bench_stats.as_mut(),
             frame,
             origin,
             show_probes,
@@ -322,6 +354,7 @@ impl Frame {
             self.arena_mode,
             self.show_trails,
         );
+        let t_hud0 = self.bench_stats.as_ref().map(|_| std::time::Instant::now());
         if self.arena_mode {
             self.hud_cache.draw_arena_sidebars(
                 scene,
@@ -329,7 +362,7 @@ impl Frame {
                 snapshot,
                 &self.arena_hud,
                 &self.kill_feed,
-            );
+            )?;
         } else {
             self.hud_cache.composite(
                 scene,
@@ -342,6 +375,9 @@ impl Frame {
                 ),
                 active_skin,
             )?;
+        }
+        if let (Some(t0), Some(st)) = (t_hud0, self.bench_stats.as_mut()) {
+            st.sidebars_ns += t0.elapsed().as_nanos() as u64;
         }
         if laika.is_some() && snapshot.tanks().len() == 2 {
             if let Some(skin) = active_skin {
@@ -391,10 +427,27 @@ impl Frame {
         let x = (width as f32 - sw * scale) / 2.0;
         let y = (height as f32 - sh * scale) / 2.0;
         let transform = Transform::from_row(scale, 0.0, 0.0, scale, x, y);
+        let t_menu0 = self.bench_stats.as_ref().map(|_| std::time::Instant::now());
         if let (Some(scene), Some(font)) = (self.scene.as_mut(), self.menu_font.as_ref()) {
-            unified.draw(scene, font, transform, sw, sh, player_keys);
+            unified.draw_cached(
+                scene,
+                font,
+                transform,
+                sw,
+                sh,
+                player_keys,
+                &mut self.menu_trigger_cache,
+            );
         }
+        if let (Some(t0), Some(st)) = (t_menu0, self.bench_stats.as_mut()) {
+            st.menu_ns += t0.elapsed().as_nanos() as u64;
+        }
+        let t_pack0 = self.bench_stats.as_ref().map(|_| std::time::Instant::now());
         self.pack_pixels(size);
+        if let (Some(t0), Some(st)) = (t_pack0, self.bench_stats.as_mut()) {
+            st.pack_ns += t0.elapsed().as_nanos() as u64;
+            st.frames += 1;
+        }
         Ok(())
     }
 
@@ -402,13 +455,18 @@ impl Frame {
         let Some(scene) = self.scene.as_ref() else {
             return;
         };
-        self.pixels.resize(scene.pixels().len(), 0);
+        let len = scene.pixels().len();
+        if self.pixels.len() != len {
+            self.pixels.resize(len, 0);
+        }
         let (colors, []) = scene.data().as_chunks::<4>() else {
             unreachable!("an RGBA pixmap has four bytes per pixel");
         };
         for (pixel, rgba) in self.pixels.iter_mut().zip(colors) {
-            // tiny-skia stores RGBA bytes, minifb expects a packed 0x00RRGGBB.
-            *pixel = u32::from_be_bytes(*rgba) >> 8;
+            // tiny-skia stores RGBA bytes ([R, G, B, A]); minifb expects 0x00RRGGBB.
+            // Branchless u32 shuffle allows LLVM to auto-vectorize 8 pixels/iter on AVX2.
+            let v = u32::from_le_bytes(*rgba);
+            *pixel = ((v & 0x0000_00FF) << 16) | (v & 0x0000_FF00) | ((v & 0x00FF_0000) >> 16);
         }
         self.size = size;
     }
@@ -430,6 +488,63 @@ fn load_menu_font() -> Option<MenuFont> {
         let face = ttf_parser::Face::parse(&data, 0).ok()?;
         MenuFont::from_face(&face)
     })
+}
+
+fn blit_shifted_opaque(dst: &mut Pixmap, src: &Pixmap, dx: i32, dy: i32, fill: Color) {
+    let w = dst.width() as i32;
+    let h = dst.height() as i32;
+    if dx.abs() >= w || dy.abs() >= h {
+        dst.fill(fill);
+        return;
+    }
+    let px = fill.premultiply().to_color_u8();
+    let fill_bytes = [px.red(), px.green(), px.blue(), px.alpha()];
+    let w_usize = w as usize;
+    let stride = w_usize * 4;
+    let dst_data = dst.data_mut();
+    let src_data = src.data();
+
+    let (src_x0, dst_x0, copy_w) = if dx >= 0 {
+        (0usize, dx as usize, (w - dx) as usize)
+    } else {
+        ((-dx) as usize, 0usize, (w + dx) as usize)
+    };
+    let copy_bytes = copy_w * 4;
+    let (src_y0, dst_y0, copy_h) = if dy >= 0 {
+        (0usize, dy as usize, (h - dy) as usize)
+    } else {
+        ((-dy) as usize, 0usize, (h + dy) as usize)
+    };
+
+    let fill_row = |row_slice: &mut [u8]| {
+        let (chunks, []) = row_slice.as_chunks_mut::<4>() else {
+            unreachable!("row slice is a multiple of 4 bytes");
+        };
+        chunks.fill(fill_bytes);
+    };
+
+    for row in 0..dst_y0 {
+        fill_row(&mut dst_data[row * stride..(row + 1) * stride]);
+    }
+    for row in (dst_y0 + copy_h)..(h as usize) {
+        fill_row(&mut dst_data[row * stride..(row + 1) * stride]);
+    }
+    for i in 0..copy_h {
+        let d_row = (dst_y0 + i) * stride;
+        let s_row = (src_y0 + i) * stride;
+        if dst_x0 > 0 {
+            fill_row(&mut dst_data[d_row..d_row + dst_x0 * 4]);
+        }
+        let d_off = d_row + dst_x0 * 4;
+        let s_off = s_row + src_x0 * 4;
+        dst_data[d_off..d_off + copy_bytes]
+            .copy_from_slice(&src_data[s_off..s_off + copy_bytes]);
+        let right_start = d_off + copy_bytes;
+        let row_end = d_row + stride;
+        if right_start < row_end {
+            fill_row(&mut dst_data[right_start..row_end]);
+        }
+    }
 }
 
 fn pixmap(slot: &mut Option<Pixmap>, width: u32, height: u32) -> io::Result<&mut Pixmap> {
@@ -538,7 +653,14 @@ struct Canvas<'a> {
 }
 
 impl Canvas<'_> {
-    fn sprite(&mut self, sprite: &Sprite, pose: TankPose, scale: f64, opacity: f64) {
+    fn sprite(
+        &mut self,
+        sprite: &Sprite,
+        pose: TankPose,
+        scale: f64,
+        opacity: f64,
+        scratch: &mut Vec<u8>,
+    ) {
         let sprite_transform = sprite.transform(
             scale as f32,
             pose.angle_deg as f32,
@@ -569,13 +691,22 @@ impl Canvas<'_> {
             if left == right || top == bottom {
                 return;
             }
-            if let Some(mut layer) = Pixmap::new(2 * (right - left), 2 * (bottom - top)) {
+            let lw = 2 * (right - left);
+            let lh = 2 * (bottom - top);
+            let bytes = (lw as usize).saturating_mul(lh as usize).saturating_mul(4);
+            if scratch.len() < bytes {
+                scratch.resize(bytes, 0);
+            } else {
+                scratch[..bytes].fill(0);
+            }
+            if let Some(mut layer) = PixmapMut::from_bytes(&mut scratch[..bytes], lw, lh) {
                 layer.draw_pixmap(
                     0,
                     0,
                     sprite.image.as_ref(),
                     &PixmapPaint {
                         opacity: 1.0,
+                        quality: FilterQuality::Nearest,
                         ..paint
                     },
                     transform
@@ -671,6 +802,7 @@ impl Canvas<'_> {
     fn mines(
         &mut self,
         vfx: &Vfx,
+        scratch: &mut Vec<u8>,
         snapshot: &RenderSnapshot,
         origin: Point,
         show_probes: bool,
@@ -706,6 +838,7 @@ impl Canvas<'_> {
                     TankPose::new(center, mine.angle_deg),
                     unit * 0.25,
                     mine.opacity,
+                    scratch,
                 );
                 continue;
             }
@@ -790,7 +923,9 @@ impl Canvas<'_> {
     #[allow(clippy::too_many_arguments)]
     fn draw_scene(
         &mut self,
-        vfx: &Vfx,
+        vfx: &mut Vfx,
+        scratch: &mut Vec<u8>,
+        mut bench: Option<&mut RenderBenchStats>,
         frame: RenderFrame<'_>,
         origin: Point,
         show_probes: bool,
@@ -801,7 +936,15 @@ impl Canvas<'_> {
     ) {
         let snapshot = frame.snapshot;
         let unit = snapshot.scale() / 50.0;
+        let t0 = bench.as_ref().map(|_| std::time::Instant::now());
         vfx.draw_clouds(self, snapshot, origin, true, laika, arena_mode);
+        if let (Some(t0), Some(st)) = (t0, bench.as_deref_mut()) {
+            st.clouds_ns += t0.elapsed().as_nanos() as u64;
+            st.cloud_count += vfx.cloud_count() as u64;
+            st.spark_count += vfx.spark_count() as u64;
+            st.proj_count += snapshot.projectiles().len() as u64;
+        }
+        let t_spr = bench.as_ref().map(|_| std::time::Instant::now());
         for (index, item) in snapshot.crates().iter().enumerate() {
             let scale = frame.crate_scale(item);
             if scale <= 0.0 {
@@ -823,7 +966,7 @@ impl Canvas<'_> {
                     })
                     .or(skin.crate_pickup.as_ref())
             }) {
-                self.sprite(sprite, TankPose::new(center, item.angle_deg), scale, 1.0);
+                self.sprite(sprite, TankPose::new(center, item.angle_deg), scale, 1.0, scratch);
                 continue;
             }
             let t = |(x, y)| local(center, item.angle_deg, scale, x, y);
@@ -889,7 +1032,7 @@ impl Canvas<'_> {
             }) {
                 let pose = TankPose::new(center, pose.angle_deg);
                 for sprite in sprites {
-                    self.sprite(sprite, pose, tank.tank_scale, 1.0);
+                    self.sprite(sprite, pose, tank.tank_scale, 1.0, scratch);
                 }
             } else {
                 self.tank(
@@ -908,10 +1051,22 @@ impl Canvas<'_> {
             }
         }
         self.remote_waves(frame, origin, laika, arena_mode);
-        self.death_rays(snapshot, origin, laika, arena_mode);
-        self.mines(vfx, snapshot, origin, show_probes, laika, skin, arena_mode);
-        self.shields(frame, origin, laika, arena_mode);
+        self.death_rays(vfx.wall_grid(), snapshot, origin, laika, arena_mode);
+        self.mines(vfx, scratch, snapshot, origin, show_probes, laika, skin, arena_mode);
+        if let (Some(t0), Some(st)) = (t_spr, bench.as_deref_mut()) {
+            st.sprites_ns += t0.elapsed().as_nanos() as u64;
+        }
+        let t_sh = bench.as_ref().map(|_| std::time::Instant::now());
+        self.shields(vfx, frame, origin, laika, arena_mode);
+        if let (Some(t0), Some(st)) = (t_sh, bench.as_deref_mut()) {
+            st.shields_ns += t0.elapsed().as_nanos() as u64;
+        }
+        let t_pt = bench.as_ref().map(|_| std::time::Instant::now());
         vfx.draw_particles(self, snapshot, origin, unit, laika, arena_mode);
+        if let (Some(t0), Some(st)) = (t_pt, bench.as_deref_mut()) {
+            st.particles_other_ns += t0.elapsed().as_nanos() as u64;
+        }
+        let t_pr = bench.as_ref().map(|_| std::time::Instant::now());
         let team_colored_bullets = arena_mode || snapshot.tanks().len() > 3;
         for (index, bullet) in snapshot.bullets().iter().enumerate() {
             let p = translated(frame.bullet_position(index, bullet.position), origin);
@@ -926,7 +1081,7 @@ impl Canvas<'_> {
                     220,
                 );
             } else if let Some(sprite) = skin.and_then(|skin| skin.bullet.as_ref()) {
-                self.sprite(sprite, TankPose::new(p, 0.0), unit, 1.0);
+                self.sprite(sprite, TankPose::new(p, 0.0), unit, 1.0, scratch);
             } else {
                 self.circle(p, 2.75 * unit, TRACK, 255);
             }
@@ -964,6 +1119,7 @@ impl Canvas<'_> {
                     TankPose::new(center, projectile.angle_deg),
                     sprite_scale,
                     projectile.opacity,
+                    scratch,
                 );
                 if team_colored_bullets {
                     match projectile.kind {
@@ -1053,6 +1209,9 @@ impl Canvas<'_> {
         }
         vfx.draw_blast_flashes(self, origin);
         self.lasers(snapshot, origin, laika, arena_mode);
+        if let (Some(t0), Some(st)) = (t_pr, bench.as_deref_mut()) {
+            st.projectiles_ns += t0.elapsed().as_nanos() as u64;
+        }
         if show_probes {
             for tank in snapshot.tanks().iter().filter(|tank| tank.alive) {
                 for &point in &tank.collision_points {
@@ -1097,11 +1256,13 @@ mod tests {
             scene: &mut scene,
             transform: Transform::identity(),
         };
+        let mut scratch = Vec::new();
         canvas.sprite(
             &sprite,
             TankPose::new(Point::new(13.0, 13.0), 32.0),
             0.75,
             0.8,
+            &mut scratch,
         );
         assert_eq!(scene.pixel(13, 13).unwrap().alpha(), 204);
         assert!(scene

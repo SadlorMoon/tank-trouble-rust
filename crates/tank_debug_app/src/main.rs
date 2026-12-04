@@ -13,10 +13,11 @@ mod render;
 use std::cell::RefCell;
 use std::error::Error;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use minifb::{Key, MouseButton, MouseMode, Window, WindowOptions};
-use tank_ai::LaikaBot;
+use tank_ai::{LaikaBot, WorldThreats};
 use tank_core::config::{TICK_DURATION, TICK_HZ};
 use std::path::PathBuf;
 use tank_arena::replay_io::ArenaReplay;
@@ -248,6 +249,7 @@ struct LaunchConfig {
     demo_weapons: bool,
     render_frames: usize,
     render_menu_tab: Option<MenuTab>,
+    bench_render: bool,
 }
 
 fn parse_launch_config<I, S>(args: I) -> LaunchConfig
@@ -275,6 +277,7 @@ where
         demo_weapons: false,
         render_frames: 180,
         render_menu_tab: None,
+        bench_render: false,
     };
     let mut iter = args.into_iter().skip(1);
     while let Some(arg) = iter.next() {
@@ -370,6 +373,8 @@ where
             if let Some(val) = iter.next() {
                 cfg.render_frames = val.as_ref().parse::<usize>().unwrap_or(180);
             }
+        } else if s == "--bench-render" {
+            cfg.bench_render = true;
         }
     }
     cfg
@@ -380,7 +385,7 @@ fn rebuild_from_seats(
     seats: &[SeatSpec],
     settings: ArenaSettingsSnapshot,
     seed: u64,
-) -> Result<(Battle, Vec<Option<LaikaBot>>, Vec<Option<SubprocessBot>>, Vec<String>), Box<dyn Error>> {
+) -> Result<(Battle, Vec<Option<LaikaBot>>, Vec<Option<SubprocessBot>>, Arc<[String]>), Box<dyn Error>> {
     let n = seats.len().clamp(2, MAX_TANKS);
     let maze_opts = MazeOptions::for_arena(n);
     let mut battle_opts = BattleOptions::arena(n);
@@ -428,7 +433,7 @@ fn rebuild_from_seats(
             ext_bots.push(None);
         }
     }
-    Ok((battle, laika_bots, ext_bots, names))
+    Ok((battle, laika_bots, ext_bots, Arc::from(names)))
 }
 
 fn apply_sandbox_item_index(battle: &mut Battle, seats: &[SeatSpec], index: usize) -> bool {
@@ -614,7 +619,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             b,
             (0..n).map(|_| None).collect(),
             (0..n).map(|_| None).collect(),
-            rep.bot_names.clone(),
+            Arc::from(rep.bot_names.clone()),
         )
     } else if is_arena {
         rebuild_from_seats(&active_seats, unified_menu.settings, match_seed)?
@@ -628,12 +633,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         let lb = bots_for_game_mode(mode, menu.preferences().battle_settings());
         let n = b.tanks().len();
-        (b, lb, (0..n).map(|_| None).collect(), Vec::new())
+        (b, lb, (0..n).map(|_| None).collect(), Arc::from([]))
     };
     let mut mouse_mode = launch.mouse_mode;
+    let mut world_threats = WorldThreats::default();
 
-    // Optional headless PNG / dynamic multi-frame sequence export (for automated dynamic visual QA)
-    if launch.render_png.is_some() || launch.render_seq_dir.is_some() {
+    // Optional headless PNG / dynamic multi-frame sequence / render benchmark export
+    if launch.render_png.is_some() || launch.render_seq_dir.is_some() || launch.bench_render {
         if let Some(ref dir) = launch.render_seq_dir {
             std::fs::create_dir_all(dir)?;
         }
@@ -660,8 +666,18 @@ fn main() -> Result<(), Box<dyn Error>> {
             frame.set_arena_mode(true);
             frame.set_show_trails(false);
         }
+        if launch.bench_render {
+            frame.bench_stats = Some(crate::render::RenderBenchStats::default());
+        }
         let mut snapshots = Snapshots::new(&battle);
+        let kb_default = Keyboard::default();
+        let out_sz = if is_arena { (1280, 720) } else { (WIDTH * 2, HEIGHT * 2) };
+        let subframes = if launch.bench_render { 4usize } else { 1usize };
+        let bench_start = Instant::now();
+        let mut sim_elapsed = Duration::ZERO;
+        let mut total_drawn = 0usize;
         for step_idx in 0..launch.render_frames {
+            let sim_t0 = launch.bench_render.then(Instant::now);
             let tank_count = battle.tanks().len();
             let inputs = if let Some(ref rep) = replay_data {
                 if let Some(frame_in) = rep.tick_inputs(replay_cursor) {
@@ -674,11 +690,21 @@ fn main() -> Result<(), Box<dyn Error>> {
                 let mut v = vec![tank_core::TankInput::default(); tank_count];
                 if !battle.phase().frozen() {
                     let snap = snapshots.current();
+                    let laika_count = bots.iter().filter(|b| b.is_some()).count();
+                    let shared_world = if laika_count >= 2 {
+                        world_threats.update(battle.maze(), snap);
+                        Some(&world_threats)
+                    } else {
+                        None
+                    };
                     for (slot, out) in v.iter_mut().enumerate().take(tank_count) {
                         if let Some(ext) = ext_bots.get_mut(slot).and_then(Option::as_mut) {
                             *out = ext.decide(snap);
                         } else if let Some(ai) = bots.get_mut(slot).and_then(Option::as_mut) {
-                            *out = ai.input(battle.maze(), snap);
+                            *out = match shared_world {
+                                Some(w) => ai.input_with_world(battle.maze(), snap, w),
+                                None => ai.input(battle.maze(), snap),
+                            };
                         }
                     }
                 }
@@ -686,13 +712,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             };
             let report = battle.step(&inputs)?;
             snapshots.advance(&battle);
+            if let Some(t0) = sim_t0 {
+                sim_elapsed += t0.elapsed();
+            }
             let tick = snapshots.current().tick();
             for hit in &report.hits {
                 frame.push_kill_event(Some(hit.owner), hit.victim, tick);
             }
             if is_arena {
                 frame.set_arena_hud(ArenaHudInfo {
-                    bot_names: bot_names.clone(),
+                    bot_names: Arc::clone(&bot_names),
                     pacing_label: "120Hz",
                     show_trails: false,
                     mouse_mode,
@@ -701,23 +730,56 @@ fn main() -> Result<(), Box<dyn Error>> {
                         .map(|r| (replay_cursor, r.tick_count())),
                 });
             }
-            let out_sz = if is_arena { (1280, 720) } else { (WIDTH * 2, HEIGHT * 2) };
-            let kb_default = Keyboard::default();
-            frame.draw_with_unified_menu(
-                snapshots.frame(1.0),
-                false,
-                None,
-                None,
-                &unified_menu,
-                kb_default.player_keys(),
-                out_sz,
-            )?;
+            for sub in 0..subframes {
+                let alpha = (sub + 1) as f64 / subframes as f64;
+                frame.draw_with_unified_menu(
+                    snapshots.frame(alpha),
+                    false,
+                    None,
+                    None,
+                    &unified_menu,
+                    kb_default.player_keys(),
+                    out_sz,
+                )?;
+                total_drawn += 1;
+            }
             if let Some(ref dir) = launch.render_seq_dir {
                 let tick_num = step_idx + 1;
                 if tick_num % launch.seq_step == 0 {
                     let seq_path = dir.join(format!("frame_{tick_num:04}.png"));
                     frame.save_png(&seq_path)?;
                 }
+            }
+        }
+        if launch.bench_render {
+            let total_ms = bench_start.elapsed().as_secs_f64() * 1000.0;
+            let sim_ms = sim_elapsed.as_secs_f64() * 1000.0;
+            let render_ms = (total_ms - sim_ms).max(0.0);
+            let ms_per_frame = render_ms / total_drawn.max(1) as f64;
+            let fps = 1000.0 / ms_per_frame.max(1e-6);
+            println!(
+                "RenderBench {}x{} ({} ticks, {} frames @120Hz-sim): total={:.1}ms sim={:.1}ms render={:.1}ms ({:.2} ms/frame, {:.1} FPS)",
+                out_sz.0, out_sz.1, launch.render_frames, total_drawn, total_ms, sim_ms, render_ms, ms_per_frame, fps
+            );
+            if let Some(st) = frame.bench_stats {
+                let f = st.frames.max(1) as f64;
+                let ms = |ns: u64| ns as f64 / 1e6 / f;
+                println!(
+                    "  breakdown (ms/f): vfx_upd={:.2} bg={:.2} g_clouds={:.2} spr+ray={:.2} shields={:.2} part+cl={:.2} proj+las={:.2} hud={:.2} menu={:.2} pack={:.2} | avg clouds={:.0} sparks={:.0} projs={:.0}",
+                    ms(st.vfx_update_ns),
+                    ms(st.bg_copy_ns),
+                    ms(st.clouds_ns),
+                    ms(st.sprites_ns),
+                    ms(st.shields_ns),
+                    ms(st.particles_other_ns),
+                    ms(st.projectiles_ns),
+                    ms(st.sidebars_ns),
+                    ms(st.menu_ns),
+                    ms(st.pack_ns),
+                    st.cloud_count as f64 / f,
+                    st.spark_count as f64 / f,
+                    st.proj_count as f64 / f,
+                );
             }
         }
         if let Some(tab) = launch.render_menu_tab {
@@ -1166,6 +1228,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                     } else {
                         Vec::new()
                     };
+                    let laika_count = bots.iter().filter(|b| b.is_some()).count();
+                    let shared_world = if laika_count >= 2 {
+                        world_threats.update(battle.maze(), snap);
+                        Some(&world_threats)
+                    } else {
+                        None
+                    };
                     let mut kb = keyboard.borrow_mut();
                     for (slot, out) in v.iter_mut().enumerate().take(tank_count) {
                         if is_arena {
@@ -1190,7 +1259,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                                     } else if let Some(bot) =
                                         bots.get_mut(slot).and_then(Option::as_mut)
                                     {
-                                        *out = bot.input(battle.maze(), snap);
+                                        *out = match shared_world {
+                                            Some(w) => bot.input_with_world(battle.maze(), snap, w),
+                                            None => bot.input(battle.maze(), snap),
+                                        };
                                     }
                                 }
                             }
@@ -1213,14 +1285,19 @@ fn main() -> Result<(), Box<dyn Error>> {
                             if let Some(ext) = ext_bots.get_mut(slot).and_then(Option::as_mut) {
                                 *out = ext.decide(snap);
                             } else if let Some(bot) = bots.get_mut(slot).and_then(Option::as_mut) {
-                                *out = bot.input(battle.maze(), snap);
+                                *out = match shared_world {
+                                    Some(w) => bot.input_with_world(battle.maze(), snap, w),
+                                    None => bot.input(battle.maze(), snap),
+                                };
                             }
                         }
                     }
                 }
                 v
             };
-            let before_audio = snapshots.current().clone();
+            let need_audio =
+                audio.status() != audio::QueueStatus::Disabled && !audio.is_muted();
+            let before_audio = need_audio.then(|| snapshots.current().clone());
             let report = battle.step(&inputs)?;
             let kill_tick = battle.tick();
             for hit in &report.hits {
@@ -1246,7 +1323,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             snapshots.advance(&battle);
             menu.observe_snapshot(snapshots.current());
-            audio::observe_battle_audio(&mut audio, &before_audio, snapshots.current(), &inputs);
+            if let Some(ref before) = before_audio {
+                audio::observe_battle_audio(&mut audio, before, snapshots.current(), &inputs);
+            }
             accumulated -= TICK_DURATION;
         }
 
@@ -1267,7 +1346,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         };
         if is_arena {
             frame.set_arena_hud(ArenaHudInfo {
-                bot_names: bot_names.clone(),
+                bot_names: Arc::clone(&bot_names),
                 pacing_label: pacing.label(),
                 show_trails: unified_menu.settings.show_trails,
                 mouse_mode,

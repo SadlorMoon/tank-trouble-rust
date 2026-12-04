@@ -3,7 +3,7 @@
 use minifb::Key;
 use tank_core::config::{MOVIEHEIGHT, MOVIEWIDTH};
 use tank_core::MAX_TANKS;
-use tiny_skia::{Color, Paint, Pixmap, Rect, Transform};
+use tiny_skia::{Color, Paint, Pixmap, PixmapPaint, Rect, Transform};
 
 use crate::input::key_name;
 use crate::menus::MenuFont;
@@ -459,9 +459,31 @@ impl UnifiedMenuState {
         }
         UnifiedMenuAction::Consumed
     }
+}
 
+#[derive(PartialEq, Eq)]
+struct TriggerCacheKey {
+    open: bool,
+    sx: u32,
+    sy: u32,
+    tx: u32,
+    ty: u32,
+    x0: u32,
+    y0: u32,
+    w: u32,
+    h: u32,
+}
+
+/// 缓存左上角常驻「菜单 / 设置 (Esc)」按钮的离屏位图，避免 120Hz 每帧重光栅化中文字形。
+#[derive(Default)]
+pub struct TriggerButtonCache {
+    pixmap: Option<Pixmap>,
+    key: Option<TriggerCacheKey>,
+}
+
+impl UnifiedMenuState {
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(
+    pub fn draw_cached(
         &self,
         pixmap: &mut Pixmap,
         font: &MenuFont,
@@ -469,8 +491,68 @@ impl UnifiedMenuState {
         stage_w: f32,
         stage_h: f32,
         player_keys: &[[Key; 5]; 3],
+        cache: &mut TriggerButtonCache,
     ) {
-        // 1. 左上角常驻「菜单/设置」按钮
+        let (rx, ry, rw, rh) = TRIGGER_RECT;
+        let x0 = (transform.tx + rx * transform.sx)
+            .floor()
+            .clamp(0.0, pixmap.width() as f32) as u32;
+        let y0 = (transform.ty + ry * transform.sy)
+            .floor()
+            .clamp(0.0, pixmap.height() as f32) as u32;
+        let x1 = (transform.tx + (rx + rw) * transform.sx)
+            .ceil()
+            .clamp(0.0, pixmap.width() as f32) as u32;
+        let y1 = (transform.ty + (ry + rh) * transform.sy)
+            .ceil()
+            .clamp(0.0, pixmap.height() as f32) as u32;
+        if x1 > x0 && y1 > y0 {
+            let w = x1 - x0;
+            let h = y1 - y0;
+            let key = TriggerCacheKey {
+                open: self.open,
+                sx: transform.sx.to_bits(),
+                sy: transform.sy.to_bits(),
+                tx: transform.tx.to_bits(),
+                ty: transform.ty.to_bits(),
+                x0,
+                y0,
+                w,
+                h,
+            };
+            if cache.key.as_ref() != Some(&key)
+                || cache
+                    .pixmap
+                    .as_ref()
+                    .is_none_or(|p| p.width() != w || p.height() != h)
+            {
+                if let Some(mut btn) = Pixmap::new(w, h) {
+                    let local_tf = transform.post_translate(-(x0 as f32), -(y0 as f32));
+                    self.draw_trigger_button(&mut btn, font, local_tf);
+                    cache.pixmap = Some(btn);
+                    cache.key = Some(key);
+                }
+            }
+            if let Some(btn) = cache.pixmap.as_ref() {
+                pixmap.draw_pixmap(
+                    x0 as i32,
+                    y0 as i32,
+                    btn.as_ref(),
+                    &PixmapPaint::default(),
+                    Transform::identity(),
+                    None,
+                );
+            } else {
+                self.draw_trigger_button(pixmap, font, transform);
+            }
+        }
+        if !self.open {
+            return;
+        }
+        self.draw_open_panel(pixmap, font, transform, stage_w, stage_h, player_keys);
+    }
+
+    fn draw_trigger_button(&self, pixmap: &mut Pixmap, font: &MenuFont, transform: Transform) {
         fill_rect(
             pixmap,
             transform,
@@ -500,10 +582,35 @@ impl UnifiedMenuState {
             0xF8FAFC,
             255,
         );
+    }
 
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub fn draw(
+        &self,
+        pixmap: &mut Pixmap,
+        font: &MenuFont,
+        transform: Transform,
+        stage_w: f32,
+        stage_h: f32,
+        player_keys: &[[Key; 5]; 3],
+    ) {
+        self.draw_trigger_button(pixmap, font, transform);
         if !self.open {
             return;
         }
+        self.draw_open_panel(pixmap, font, transform, stage_w, stage_h, player_keys);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_open_panel(
+        &self,
+        pixmap: &mut Pixmap,
+        font: &MenuFont,
+        transform: Transform,
+        stage_w: f32,
+        stage_h: f32,
+        player_keys: &[[Key; 5]; 3],
+    ) {
 
         let (px, py) = Self::panel_origin(stage_w, stage_h);
         let full_w = stage_w.max(MOVIEWIDTH as f32);

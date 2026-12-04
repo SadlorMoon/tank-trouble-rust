@@ -1,4 +1,4 @@
-use std::{collections::HashMap, env, fs, io, path::PathBuf};
+use std::{collections::HashMap, env, fs, io, path::PathBuf, sync::Arc};
 
 use tank_ai::LaikaStatus;
 use tank_core::config::{HEIGHTTOBOTTOM, TICK_HZ};
@@ -41,9 +41,82 @@ pub(super) struct HudCache {
     glyphs: HashMap<char, Glyph>,
     smoke_start: [Option<u64>; 3],
     smoke_age: [Option<u64>; 3],
+    arena_sidebars: ArenaSidebarCache,
     
 #[cfg(test)]
     pub(super) redraws: usize,
+}
+
+#[derive(Default)]
+struct ArenaSidebarCache {
+    left_pixmap: Option<Pixmap>,
+    left_key: Option<ArenaLeftKey>,
+    right_static_pixmap: Option<Pixmap>,
+    right_static_key: Option<ArenaRightStaticKey>,
+    right_pixmap: Option<Pixmap>,
+    right_key: Option<ArenaRightKey>,
+}
+
+#[derive(PartialEq, Eq)]
+struct TransformKey {
+    sx: u32,
+    sy: u32,
+    tx: u32,
+    ty: u32,
+    scene_size: (u32, u32),
+}
+
+impl TransformKey {
+    fn new(stage: Transform, scene: &Pixmap) -> Self {
+        Self {
+            sx: stage.sx.to_bits(),
+            sy: stage.sy.to_bits(),
+            tx: stage.tx.to_bits(),
+            ty: stage.ty.to_bits(),
+            scene_size: (scene.width(), scene.height()),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct ArenaTankRowKey {
+    id: usize,
+    alive: bool,
+    score: u64,
+    weapon: WeaponKind,
+    team: Option<u8>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ArenaLeftKey {
+    transform: TransformKey,
+    round: u64,
+    phase_tag: u8,
+    replay_progress: Option<(usize, usize)>,
+    pacing_label: &'static str,
+    bot_names: Arc<[String]>,
+    tanks: Vec<ArenaTankRowKey>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ArenaRightStaticKey {
+    transform: TransformKey,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct KillFeedRowKey {
+    killer: Option<usize>,
+    victim: usize,
+    fg_alpha: u8,
+    accent: u32,
+}
+
+#[derive(PartialEq, Eq)]
+struct ArenaRightKey {
+    transform: TransformKey,
+    bot_names: Arc<[String]>,
+    rows_len: usize,
+    rows: [Option<KillFeedRowKey>; 6],
 }
 
 impl HudCache {
@@ -686,7 +759,7 @@ pub struct KillFeedEntry {
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct ArenaHudInfo {
-    pub bot_names: Vec<String>,
+    pub bot_names: Arc<[String]>,
     pub pacing_label: &'static str,
     pub show_trails: bool,
     pub mouse_mode: bool,
@@ -696,7 +769,7 @@ pub struct ArenaHudInfo {
 impl Default for ArenaHudInfo {
     fn default() -> Self {
         Self {
-            bot_names: Vec::new(),
+            bot_names: Arc::from([]),
             pacing_label: "120Hz",
             show_trails: false,
             mouse_mode: false,
@@ -947,148 +1020,325 @@ pub fn right_sidebar_sandbox_click(stage_x: f32, stage_y: f32) -> Option<usize> 
     None
 }
 
+fn blit_opaque_subrect(dst: &mut Pixmap, src: &Pixmap, dst_x: u32, dst_y: u32) {
+    let dst_w = dst.width() as usize;
+    let src_w = src.width() as usize;
+    let src_h = src.height() as usize;
+    if src_w == 0 || src_h == 0 {
+        return;
+    }
+    let x0 = dst_x as usize;
+    let y0 = dst_y as usize;
+    let copy_w = src_w.min(dst_w.saturating_sub(x0));
+    let copy_h = src_h.min((dst.height() as usize).saturating_sub(y0));
+    if copy_w == 0 || copy_h == 0 {
+        return;
+    }
+    let dst_stride = dst_w * 4;
+    let src_stride = src_w * 4;
+    let row_bytes = copy_w * 4;
+    let dst_data = dst.data_mut();
+    let src_data = src.data();
+    for row in 0..copy_h {
+        let d_off = (y0 + row) * dst_stride + x0 * 4;
+        let s_off = row * src_stride;
+        dst_data[d_off..d_off + row_bytes]
+            .copy_from_slice(&src_data[s_off..s_off + row_bytes]);
+    }
+}
+
 impl HudCache {
     pub(super) fn draw_arena_sidebars(
-        &self,
+        &mut self,
         scene: &mut Pixmap,
         stage: Transform,
         snapshot: &RenderSnapshot,
         info: &ArenaHudInfo,
         kill_feed: &[KillFeedEntry],
-    ) {
-        let mut canvas = Canvas {
-            scene,
-            transform: stage,
-        };
+    ) -> io::Result<()> {
         let left_w = ARENA_SIDEBAR_W;
         let right_x = ARENA_STAGE_W - ARENA_SIDEBAR_W;
+        let scene_w = scene.width();
+        let scene_h = scene.height();
 
-        // 左右侧边栏深色底板与分割线
-        canvas.rectangle(0.0, 0.0, left_w, ARENA_STAGE_H, 0x111722);
-        canvas.rectangle(left_w - 1.5, 0.0, 1.5, ARENA_STAGE_H, 0x263244);
-        canvas.rectangle(right_x, 0.0, left_w, ARENA_STAGE_H, 0x111722);
-        canvas.rectangle(right_x, 0.0, 1.5, ARENA_STAGE_H, 0x263244);
+        let clamp_x = |v: f32| v.clamp(0.0, scene_w as f32);
+        let clamp_y = |v: f32| v.clamp(0.0, scene_h as f32);
+        let y_start = clamp_y(stage.ty.floor()) as u32;
+        let y_end = clamp_y((stage.ty + ARENA_STAGE_H * stage.sy).ceil()) as u32;
+        if y_end <= y_start {
+            return Ok(());
+        }
+        let strip_h = y_end - y_start;
 
-        // === 左侧边栏：对局状态 + 实时坦克榜单 ===
-        let tanks = snapshot.tanks();
-        let total = tanks.len();
-        let alive = tanks.iter().filter(|t| t.alive).count();
-        let phase_tag = match snapshot.phase() {
-            RoundPhase::Playing => "对战中",
-            RoundPhase::Aftermath { .. } => "余震",
-            RoundPhase::Frozen { .. } => "结算",
-            RoundPhase::Reset { .. } => "下一局",
-        };
-        canvas.rectangle(10.0, 42.0, 150.0, 44.0, 0x182230);
-        canvas.rectangle(10.0, 42.0, 150.0, 2.0, 0x0284C7);
-        let title_line = if let Some((cur, max)) = info.replay_progress {
-            format!("回放 {cur}/{max}")
-        } else {
-            format!("第 {} 局 · {phase_tag}", snapshot.round_number())
-        };
-        canvas.text(&self.glyphs, (16.0, 59.0), 10.5, &title_line, 0xF8FAFC);
-        let sub_line = format!(
-            "存活 {alive}/{total} · {}",
-            info.pacing_label
-        );
-        canvas.text(&self.glyphs, (16.0, 77.0), 9.5, &sub_line, 0x38BDF8);
-
-        // 纵向实时榜单（最多 16 车，自动调整行高）
-        let list_y = 94.0;
-        let avail_h = ARENA_STAGE_H - list_y - 10.0;
-        let row_step = (avail_h / total.max(1) as f32).clamp(24.0, 38.0);
-        let card_h = (row_step - 4.0).max(20.0);
-        for (idx, tank) in tanks.iter().enumerate() {
-            let cy = list_y + idx as f32 * row_step;
-            let accent = TankColors::for_tank(snapshot, tank.id, false, true).turret;
-            let bg = if tank.alive { 0x1B2636 } else { 0x141A24 };
-            let fg = if tank.alive { 0xF1F5F9 } else { 0x64748B };
-            canvas.rectangle(10.0, cy, 150.0, card_h, bg);
-            canvas.rectangle(10.0, cy, 4.0, card_h, if tank.alive { accent } else { 0x475569 });
-
-            let team_prefix = match tank.team {
-                Some(1) => "[红]",
-                Some(2) => "[蓝]",
-                Some(3) => "[绿]",
-                Some(4) => "[黄]",
-                _ => "",
+        // === 左侧边栏离屏脏缓存 ===
+        let lx_start = clamp_x(stage.tx.floor()) as u32;
+        let lx_end = clamp_x((stage.tx + left_w * stage.sx).ceil()) as u32;
+        if lx_end > lx_start {
+            let left_px_w = lx_end - lx_start;
+            let phase_tag_id = match snapshot.phase() {
+                RoundPhase::Playing => 0,
+                RoundPhase::Aftermath { .. } => 1,
+                RoundPhase::Frozen { .. } => 2,
+                RoundPhase::Reset { .. } => 3,
             };
-            let raw_name = info
-                .bot_names
-                .get(tank.id)
-                .map(String::as_str)
-                .unwrap_or("Bot");
-            let name_txt = format!("{team_prefix}{raw_name}");
-            let short_name: String = name_txt.chars().take(10).collect();
-            let score_txt = tank.score.to_string();
-            let sw = text_width(&self.glyphs, &score_txt) * 12.0;
+            let tanks = snapshot.tanks();
+            let left_key = ArenaLeftKey {
+                transform: TransformKey::new(stage, scene),
+                round: snapshot.round_number(),
+                phase_tag: phase_tag_id,
+                replay_progress: info.replay_progress,
+                pacing_label: info.pacing_label,
+                bot_names: Arc::clone(&info.bot_names),
+                tanks: tanks
+                    .iter()
+                    .map(|t| ArenaTankRowKey {
+                        id: t.id,
+                        alive: t.alive,
+                        score: t.score,
+                        weapon: t.weapon,
+                        team: t.team,
+                    })
+                    .collect(),
+            };
+            let left_dirty = self.arena_sidebars.left_key.as_ref() != Some(&left_key)
+                || self
+                    .arena_sidebars
+                    .left_pixmap
+                    .as_ref()
+                    .is_none_or(|p| p.width() != left_px_w || p.height() != strip_h);
+            let left_pix = pixmap(&mut self.arena_sidebars.left_pixmap, left_px_w, strip_h)?;
+            if left_dirty {
+                left_pix.fill(color(0x111722, 255));
+                let local_stage = stage.post_translate(-(lx_start as f32), -(y_start as f32));
+                let mut canvas = Canvas {
+                    scene: left_pix,
+                    transform: local_stage,
+                };
+                canvas.rectangle(0.0, 0.0, left_w, ARENA_STAGE_H, 0x111722);
+                canvas.rectangle(left_w - 1.5, 0.0, 1.5, ARENA_STAGE_H, 0x263244);
 
-            if card_h >= 30.0 {
-                canvas.text(&self.glyphs, (19.0, cy + 13.5), 9.5, &short_name, fg);
-                canvas.text(
-                    &self.glyphs,
-                    (154.0 - sw, cy + 20.5),
-                    12.0,
-                    &score_txt,
-                    if tank.alive { 0x38BDF8 } else { 0x64748B },
-                );
-                let sub = if tank.alive { tank.weapon.name() } else { "出局" };
-                canvas.text(&self.glyphs, (19.0, cy + 26.5), 8.5, sub, 0x94A3B8);
-            } else {
-                canvas.text(&self.glyphs, (19.0, cy + 14.5), 9.0, &short_name, fg);
-                canvas.text(
-                    &self.glyphs,
-                    (154.0 - sw, cy + 15.0),
-                    11.0,
-                    &score_txt,
-                    if tank.alive { 0x38BDF8 } else { 0x64748B },
-                );
+                let total = tanks.len();
+                let alive = tanks.iter().filter(|t| t.alive).count();
+                let phase_tag = match phase_tag_id {
+                    0 => "对战中",
+                    1 => "余震",
+                    2 => "结算",
+                    _ => "下一局",
+                };
+                canvas.rectangle(10.0, 42.0, 150.0, 44.0, 0x182230);
+                canvas.rectangle(10.0, 42.0, 150.0, 2.0, 0x0284C7);
+                let title_line = if let Some((cur, max)) = info.replay_progress {
+                    format!("回放 {cur}/{max}")
+                } else {
+                    format!("第 {} 局 · {phase_tag}", snapshot.round_number())
+                };
+                canvas.text(&self.glyphs, (16.0, 59.0), 10.5, &title_line, 0xF8FAFC);
+                let sub_line = format!("存活 {alive}/{total} · {}", info.pacing_label);
+                canvas.text(&self.glyphs, (16.0, 77.0), 9.5, &sub_line, 0x38BDF8);
+
+                // 纵向实时榜单（最多 16 车，自动调整行高）
+                let list_y = 94.0;
+                let avail_h = ARENA_STAGE_H - list_y - 10.0;
+                let row_step = (avail_h / total.max(1) as f32).clamp(24.0, 38.0);
+                let card_h = (row_step - 4.0).max(20.0);
+                for (idx, tank) in tanks.iter().enumerate() {
+                    let cy = list_y + idx as f32 * row_step;
+                    let accent = TankColors::for_tank(snapshot, tank.id, false, true).turret;
+                    let bg = if tank.alive { 0x1B2636 } else { 0x141A24 };
+                    let fg = if tank.alive { 0xF1F5F9 } else { 0x64748B };
+                    canvas.rectangle(10.0, cy, 150.0, card_h, bg);
+                    canvas.rectangle(
+                        10.0,
+                        cy,
+                        4.0,
+                        card_h,
+                        if tank.alive { accent } else { 0x475569 },
+                    );
+
+                    let team_prefix = match tank.team {
+                        Some(1) => "[红]",
+                        Some(2) => "[蓝]",
+                        Some(3) => "[绿]",
+                        Some(4) => "[黄]",
+                        _ => "",
+                    };
+                    let raw_name = info
+                        .bot_names
+                        .get(tank.id)
+                        .map(String::as_str)
+                        .unwrap_or("Bot");
+                    let name_txt = format!("{team_prefix}{raw_name}");
+                    let short_name: String = name_txt.chars().take(10).collect();
+                    let score_txt = tank.score.to_string();
+                    let sw = text_width(&self.glyphs, &score_txt) * 12.0;
+
+                    if card_h >= 30.0 {
+                        canvas.text(&self.glyphs, (19.0, cy + 13.5), 9.5, &short_name, fg);
+                        canvas.text(
+                            &self.glyphs,
+                            (154.0 - sw, cy + 20.5),
+                            12.0,
+                            &score_txt,
+                            if tank.alive { 0x38BDF8 } else { 0x64748B },
+                        );
+                        let sub = if tank.alive {
+                            tank.weapon.name()
+                        } else {
+                            "出局"
+                        };
+                        canvas.text(&self.glyphs, (19.0, cy + 26.5), 8.5, sub, 0x94A3B8);
+                    } else {
+                        canvas.text(&self.glyphs, (19.0, cy + 14.5), 9.0, &short_name, fg);
+                        canvas.text(
+                            &self.glyphs,
+                            (154.0 - sw, cy + 15.0),
+                            11.0,
+                            &score_txt,
+                            if tank.alive { 0x38BDF8 } else { 0x64748B },
+                        );
+                    }
+                }
+                self.arena_sidebars.left_key = Some(left_key);
+            }
+            if let Some(left_pix) = self.arena_sidebars.left_pixmap.as_ref() {
+                blit_opaque_subrect(scene, left_pix, lx_start, y_start);
             }
         }
 
-        // === 右侧边栏：数字键道具测试面板 + 击杀播报 ===
-        let rx = right_x + 10.0;
-        canvas.text(&self.glyphs, (rx, 23.0), 10.5, "道具测试 (数字键/点击)", 0xE2E8F0);
-        for (i, (key_lbl, item_lbl)) in SANDBOX_ITEMS.iter().enumerate() {
-            let y0 = 34.0 + i as f32 * 28.0;
-            canvas.rectangle(rx, y0, 150.0, 24.0, 0x1B2636);
-            canvas.rectangle(rx, y0, 26.0, 24.0, 0x0369A1);
-            let kw = text_width(&self.glyphs, key_lbl) * 10.5;
-            canvas.text(&self.glyphs, (rx + (26.0 - kw) / 2.0, y0 + 16.0), 10.5, key_lbl, 0xFFFFFF);
-            canvas.text(&self.glyphs, (rx + 34.0, y0 + 16.0), 10.0, item_lbl, 0xF1F5F9);
-        }
-
-        // 右侧下方：实时击杀播报（不遮挡游戏场地）
-        let kf_title_y = 358.0;
-        canvas.rectangle(rx, kf_title_y - 12.0, 150.0, 1.0, 0x263244);
-        canvas.text(&self.glyphs, (rx, kf_title_y + 4.0), 10.0, "击杀播报", 0x94A3B8);
-        let mut row = 0usize;
-        for entry in kill_feed.iter().rev() {
-            let age = snapshot.tick().saturating_sub(entry.tick);
-            if age > 100 || row >= 6 {
-                continue;
+        // === 右侧边栏离屏脏缓存（静态道具面板 + 击杀播报分层缓存） ===
+        let rx_start = clamp_x((stage.tx + right_x * stage.sx).floor()) as u32;
+        let rx_end = clamp_x((stage.tx + ARENA_STAGE_W * stage.sx).ceil()) as u32;
+        if rx_end > rx_start {
+            let right_px_w = rx_end - rx_start;
+            let local_stage = stage.post_translate(-(rx_start as f32), -(y_start as f32));
+            let static_key = ArenaRightStaticKey {
+                transform: TransformKey::new(stage, scene),
+            };
+            let static_dirty = self.arena_sidebars.right_static_key.as_ref() != Some(&static_key)
+                || self
+                    .arena_sidebars
+                    .right_static_pixmap
+                    .as_ref()
+                    .is_none_or(|p| p.width() != right_px_w || p.height() != strip_h);
+            let rx = right_x + 10.0;
+            let kf_title_y = 358.0;
+            if static_dirty {
+                let static_pix =
+                    pixmap(&mut self.arena_sidebars.right_static_pixmap, right_px_w, strip_h)?;
+                static_pix.fill(color(0x111722, 255));
+                let mut canvas = Canvas {
+                    scene: static_pix,
+                    transform: local_stage,
+                };
+                canvas.rectangle(right_x, 0.0, left_w, ARENA_STAGE_H, 0x111722);
+                canvas.rectangle(right_x, 0.0, 1.5, ARENA_STAGE_H, 0x263244);
+                canvas.text(
+                    &self.glyphs,
+                    (rx, 23.0),
+                    10.5,
+                    "道具测试 (数字键/点击)",
+                    0xE2E8F0,
+                );
+                for (i, (key_lbl, item_lbl)) in SANDBOX_ITEMS.iter().enumerate() {
+                    let y0 = 34.0 + i as f32 * 28.0;
+                    canvas.rectangle(rx, y0, 150.0, 24.0, 0x1B2636);
+                    canvas.rectangle(rx, y0, 26.0, 24.0, 0x0369A1);
+                    let kw = text_width(&self.glyphs, key_lbl) * 10.5;
+                    canvas.text(
+                        &self.glyphs,
+                        (rx + (26.0 - kw) / 2.0, y0 + 16.0),
+                        10.5,
+                        key_lbl,
+                        0xFFFFFF,
+                    );
+                    canvas.text(&self.glyphs, (rx + 34.0, y0 + 16.0), 10.0, item_lbl, 0xF1F5F9);
+                }
+                canvas.rectangle(rx, kf_title_y - 12.0, 150.0, 1.0, 0x263244);
+                canvas.text(&self.glyphs, (rx, kf_title_y + 4.0), 10.0, "击杀播报", 0x94A3B8);
+                self.arena_sidebars.right_static_key = Some(static_key);
+                // 静态底板变动时强制重绘完整右侧边栏
+                self.arena_sidebars.right_key = None;
             }
-            let alpha_ratio = if age < 75 { 1.0 } else { (100 - age) as f32 / 25.0 };
-            let fg_alpha = (245.0 * alpha_ratio) as u8;
-            let name_of = |id: usize| -> String {
-                info.bot_names
-                    .get(id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("Bot-{}", id + 1))
+
+            let mut rows = [None; 6];
+            let mut rows_len = 0usize;
+            for entry in kill_feed.iter().rev() {
+                let age = snapshot.tick().saturating_sub(entry.tick);
+                if age > 100 || rows_len >= 6 {
+                    continue;
+                }
+                let alpha_ratio = if age < 75 {
+                    1.0
+                } else {
+                    (100 - age) as f32 / 25.0
+                };
+                let fg_alpha = (245.0 * alpha_ratio) as u8;
+                let accent =
+                    TankColors::for_tank(snapshot, entry.killer.unwrap_or(entry.victim), false, true)
+                        .turret;
+                rows[rows_len] = Some(KillFeedRowKey {
+                    killer: entry.killer,
+                    victim: entry.victim,
+                    fg_alpha,
+                    accent,
+                });
+                rows_len += 1;
+            }
+
+            let right_key = ArenaRightKey {
+                transform: TransformKey::new(stage, scene),
+                bot_names: Arc::clone(&info.bot_names),
+                rows_len,
+                rows,
             };
-            let label = match entry.killer {
-                Some(k) if k == entry.victim => format!("{} 自爆", name_of(entry.victim)),
-                Some(k) => format!("{} > {}", name_of(k), name_of(entry.victim)),
-                None => format!("{} 出局", name_of(entry.victim)),
-            };
-            let accent = TankColors::for_tank(snapshot, entry.killer.unwrap_or(entry.victim), false, true).turret;
-            let ky = kf_title_y + 12.0 + row as f32 * 24.0;
-            canvas.rectangle(rx, ky, 150.0, 20.0, 0x182230);
-            canvas.rectangle(rx, ky, 3.0, 20.0, accent);
-            let short_lbl: String = label.chars().take(19).collect();
-            canvas.text_alpha(&self.glyphs, (rx + 8.0, ky + 13.5), 8.8, &short_lbl, 0xF1F5F9, fg_alpha);
-            row += 1;
+            let right_dirty = self.arena_sidebars.right_key.as_ref() != Some(&right_key)
+                || self
+                    .arena_sidebars
+                    .right_pixmap
+                    .as_ref()
+                    .is_none_or(|p| p.width() != right_px_w || p.height() != strip_h);
+            if right_dirty {
+                let right_pix =
+                    pixmap(&mut self.arena_sidebars.right_pixmap, right_px_w, strip_h)?;
+                if let Some(static_pix) = self.arena_sidebars.right_static_pixmap.as_ref() {
+                    right_pix.data_mut().copy_from_slice(static_pix.data());
+                }
+                let mut canvas = Canvas {
+                    scene: right_pix,
+                    transform: local_stage,
+                };
+                for (row, item) in rows.iter().take(rows_len).flatten().enumerate() {
+                    let name_of = |id: usize| -> String {
+                        info.bot_names
+                            .get(id)
+                            .cloned()
+                            .unwrap_or_else(|| format!("Bot-{}", id + 1))
+                    };
+                    let label = match item.killer {
+                        Some(k) if k == item.victim => format!("{} 自爆", name_of(item.victim)),
+                        Some(k) => format!("{} > {}", name_of(k), name_of(item.victim)),
+                        None => format!("{} 出局", name_of(item.victim)),
+                    };
+                    let ky = kf_title_y + 12.0 + row as f32 * 24.0;
+                    canvas.rectangle(rx, ky, 150.0, 20.0, 0x182230);
+                    canvas.rectangle(rx, ky, 3.0, 20.0, item.accent);
+                    let short_lbl: String = label.chars().take(19).collect();
+                    canvas.text_alpha(
+                        &self.glyphs,
+                        (rx + 8.0, ky + 13.5),
+                        8.8,
+                        &short_lbl,
+                        0xF1F5F9,
+                        item.fg_alpha,
+                    );
+                }
+                self.arena_sidebars.right_key = Some(right_key);
+            }
+            if let Some(right_pix) = self.arena_sidebars.right_pixmap.as_ref() {
+                blit_opaque_subrect(scene, right_pix, rx_start, y_start);
+            }
         }
+        Ok(())
     }
 }
 
