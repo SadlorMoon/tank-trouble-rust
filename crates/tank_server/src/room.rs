@@ -1,0 +1,1033 @@
+//! Pure-4399 multi-room lobby, reconnect seat reclaiming, and 25Hz authoritative simulation.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tank_ai::{LaikaBot, WorldThreats};
+use tank_core::{Battle, CrateSettings, Hit, RenderSnapshot, TankInput, MAX_TANKS};
+use tank_net::{
+    decode_input_byte, encode_input_byte, ClientMsg, HostAction, LobbySeat, MatchStartInfo,
+    RoomConfig, SeatRole, ServerMsg, TickFrame,
+};
+use tokio::sync::mpsc;
+use tokio::time::{self, MissedTickBehavior};
+
+const CHECKSUM_INTERVAL_TICKS: u64 = 25;
+const CHECKSUM_RING_CAPACITY: usize = 64;
+/// Keep an active match alive with zero connected humans for 120 seconds before reaping.
+const EMPTY_MATCH_IDLE_SECS: u64 = 120;
+
+#[derive(Clone, Debug)]
+pub(crate) enum OutboundFrame {
+    Binary(Arc<Vec<u8>>),
+    Pong(Vec<u8>),
+}
+
+impl OutboundFrame {
+    pub(crate) fn from_msg(msg: &ServerMsg) -> Self {
+        Self::Binary(Arc::new(msg.encode()))
+    }
+}
+
+pub(crate) enum RoomCommand {
+    Join {
+        client_id: u32,
+        player_name: String,
+        role: SeatRole,
+        reconnect_token: Option<u64>,
+        fallback_token: u64,
+        tx: mpsc::Sender<OutboundFrame>,
+    },
+    ClientMessage {
+        client_id: u32,
+        msg: ClientMsg,
+    },
+    Disconnect {
+        client_id: u32,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct SeatState {
+    slot: u8,
+    occupied: bool,
+    connected: bool,
+    role: SeatRole,
+    ready: bool,
+    name: String,
+    client_id: Option<u32>,
+    reconnect_token: Option<u64>,
+    latest_input: u8,
+}
+
+impl SeatState {
+    fn empty(slot: u8) -> Self {
+        Self {
+            slot,
+            occupied: false,
+            connected: false,
+            role: SeatRole::Human,
+            ready: false,
+            name: String::new(),
+            client_id: None,
+            reconnect_token: None,
+            latest_input: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.occupied = false;
+        self.connected = false;
+        self.role = SeatRole::Human;
+        self.ready = false;
+        self.name.clear();
+        self.client_id = None;
+        self.reconnect_token = None;
+        self.latest_input = 0;
+    }
+
+    fn to_lobby_seat(&self) -> LobbySeat {
+        LobbySeat {
+            slot: self.slot,
+            occupied: self.occupied,
+            connected: self.connected,
+            role: self.role,
+            ready: self.ready,
+            name: self.name.clone(),
+        }
+    }
+}
+
+struct ConnectedClient {
+    slot: Option<u8>,
+    tx: mpsc::Sender<OutboundFrame>,
+}
+
+struct ActiveMatch {
+    seed: u64,
+    tank_count: usize,
+    options: tank_core::BattleOptions,
+    seat_names: Vec<String>,
+    battle: Battle,
+    snapshot: RenderSnapshot,
+    world_threats: WorldThreats,
+    laika_bots: Vec<Option<LaikaBot>>,
+    has_laika: bool,
+    hits_buf: Vec<Hit>,
+    inputs_buf: Vec<TankInput>,
+    input_bytes_buf: Vec<u8>,
+    checksum_ring: VecDeque<(u64, u64)>,
+}
+
+impl ActiveMatch {
+    fn record_checksum(&mut self, tick: u64, checksum: u64) {
+        if self.checksum_ring.len() >= CHECKSUM_RING_CAPACITY {
+            self.checksum_ring.pop_front();
+        }
+        self.checksum_ring.push_back((tick, checksum));
+    }
+
+    fn lookup_checksum(&self, tick: u64) -> Option<u64> {
+        self.checksum_ring
+            .iter()
+            .rev()
+            .find_map(|&(t, sum)| (t == tick).then_some(sum))
+    }
+
+    fn match_start_info(&self, your_slot: Option<u8>) -> MatchStartInfo {
+        MatchStartInfo {
+            seed: self.seed,
+            tank_count: self.tank_count as u8,
+            fixed_maze: None,
+            options: self.options,
+            seat_names: self.seat_names.clone(),
+            your_slot,
+        }
+    }
+}
+
+/// Core pure-4399 room state machine (usable both by the async WebSocket room actor
+/// and directly in deterministic headless latency/bandwidth benchmarks).
+pub struct Room {
+    room_id: String,
+    tick_hz: u32,
+    config: RoomConfig,
+    seats: Vec<SeatState>,
+    clients: HashMap<u32, ConnectedClient>,
+    host_client_id: Option<u32>,
+    active_match: Option<ActiveMatch>,
+    idle_match_ticks: u64,
+}
+
+impl Room {
+    pub fn new(room_id: String, tick_hz: u32) -> Self {
+        let config = RoomConfig::default();
+        let seats = (0..config.max_tanks).map(SeatState::empty).collect();
+        Self {
+            room_id,
+            tick_hz: tick_hz.max(1),
+            config,
+            seats,
+            clients: HashMap::new(),
+            host_client_id: None,
+            active_match: None,
+            idle_match_ticks: 0,
+        }
+    }
+
+    pub fn has_active_match(&self) -> bool {
+        self.active_match.is_some()
+    }
+
+    pub fn current_tick(&self) -> u64 {
+        self.active_match
+            .as_ref()
+            .map_or(0, |m| m.battle.tick())
+    }
+
+    pub fn config(&self) -> RoomConfig {
+        self.config
+    }
+
+    /// Headless helper: configure a room with 1 local human seat + `(total_tanks - 1)` ServerLaika
+    /// bots and immediately start a pure-4399 match with `seed`.
+    pub fn new_headless_benchmark(total_tanks: u8, seed: u64) -> Result<Self, String> {
+        let total_tanks = total_tanks.clamp(2, MAX_TANKS as u8);
+        let mut room = Self::new(format!("bench-{total_tanks}p"), 25);
+        room.config.max_tanks = total_tanks;
+        room.seats = (0..total_tanks).map(SeatState::empty).collect();
+        room.seats[0] = SeatState {
+            slot: 0,
+            occupied: true,
+            connected: true,
+            role: SeatRole::Human,
+            ready: true,
+            name: "BenchP1".to_string(),
+            client_id: Some(1),
+            reconnect_token: Some(1),
+            latest_input: 0,
+        };
+        for slot in 1..total_tanks {
+            room.seats[slot as usize] = SeatState {
+                slot,
+                occupied: true,
+                connected: true,
+                role: SeatRole::ServerLaika,
+                ready: true,
+                name: format!("Laika-{slot}"),
+                client_id: None,
+                reconnect_token: None,
+                latest_input: 0,
+            };
+        }
+        room.start_match_inner(Some(seed))?;
+        Ok(room)
+    }
+
+    /// Headless helper: set the latest 1-byte input for a human slot.
+    pub fn set_slot_input(&mut self, slot: usize, input_byte: u8) {
+        if let Some(seat) = self.seats.get_mut(slot) {
+            seat.latest_input = input_byte & 0x1F;
+        }
+    }
+
+    /// Step one authoritative tick and return the encoded `ServerMsg::TickBroadcast` bytes.
+    pub fn step_headless_tick(&mut self) -> Option<Vec<u8>> {
+        let frame = self.compute_next_tick_frame()?;
+        Some(ServerMsg::TickBroadcast(frame).encode())
+    }
+
+    fn lobby_seats(&self) -> Vec<LobbySeat> {
+        self.seats.iter().map(SeatState::to_lobby_seat).collect()
+    }
+
+    fn host_slot(&self) -> Option<u8> {
+        self.host_client_id
+            .and_then(|cid| self.clients.get(&cid))
+            .and_then(|c| c.slot)
+    }
+
+    fn send_to(&self, client_id: u32, msg: &ServerMsg) {
+        if let Some(client) = self.clients.get(&client_id) {
+            let _ = client.tx.try_send(OutboundFrame::from_msg(msg));
+        }
+    }
+
+    fn broadcast_frame(&self, frame: OutboundFrame) {
+        for client in self.clients.values() {
+            let _ = client.tx.try_send(frame.clone());
+        }
+    }
+
+    fn broadcast_msg(&self, msg: &ServerMsg) {
+        if self.clients.is_empty() {
+            return;
+        }
+        self.broadcast_frame(OutboundFrame::from_msg(msg));
+    }
+
+    fn broadcast_lobby_update(&self, exclude_client: Option<u32>) {
+        if self.clients.is_empty() {
+            return;
+        }
+        let frame = OutboundFrame::from_msg(&ServerMsg::LobbyUpdate {
+            host_slot: self.host_slot(),
+            config: self.config,
+            seats: self.lobby_seats(),
+        });
+        for (&cid, client) in &self.clients {
+            if Some(cid) != exclude_client {
+                let _ = client.tx.try_send(frame.clone());
+            }
+        }
+    }
+
+    fn sanitize_name(raw: String, fallback: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            fallback.to_string()
+        } else {
+            trimmed.chars().take(32).collect()
+        }
+    }
+
+    fn reassign_host_if_needed(&mut self) {
+        let host_valid = self
+            .host_client_id
+            .and_then(|cid| self.clients.get(&cid))
+            .and_then(|c| c.slot)
+            .is_some();
+        if host_valid {
+            return;
+        }
+        self.host_client_id = self
+            .seats
+            .iter()
+            .find(|s| {
+                s.occupied
+                    && s.connected
+                    && matches!(s.role, SeatRole::Human | SeatRole::BotBridge)
+            })
+            .and_then(|s| s.client_id);
+    }
+
+    fn handle_join(
+        &mut self,
+        client_id: u32,
+        player_name: String,
+        role: SeatRole,
+        reconnect_token: Option<u64>,
+        fallback_token: u64,
+        tx: mpsc::Sender<OutboundFrame>,
+    ) {
+        if role == SeatRole::ServerLaika {
+            let _ = tx.try_send(OutboundFrame::from_msg(&ServerMsg::Error {
+                code: 400,
+                message: "ServerLaika seats are managed by the server".to_string(),
+            }));
+            return;
+        }
+
+        // Active match path: reconnect seat reclaiming OR mid-match late-join spectator.
+        if self.active_match.is_some() {
+            if let Some(tok) = reconnect_token {
+                if let Some(slot_idx) = self.seats.iter().position(|s| {
+                    s.occupied
+                        && s.reconnect_token == Some(tok)
+                        && matches!(s.role, SeatRole::Human | SeatRole::BotBridge)
+                }) {
+                    let old_cid = self.seats[slot_idx].client_id;
+                    if let Some(old) = old_cid {
+                        self.clients.remove(&old);
+                        if self.host_client_id == Some(old) {
+                            self.host_client_id = Some(client_id);
+                        }
+                    }
+
+                    let seat = &mut self.seats[slot_idx];
+                    seat.connected = true;
+                    seat.client_id = Some(client_id);
+                    let slot = seat.slot;
+
+                    self.clients.insert(
+                        client_id,
+                        ConnectedClient {
+                            slot: Some(slot),
+                            tx,
+                        },
+                    );
+                    if self.host_client_id.is_none() {
+                        self.host_client_id = Some(client_id);
+                    }
+                    self.idle_match_ticks = 0;
+
+                    let is_host = self.host_client_id == Some(client_id);
+                    let welcome = ServerMsg::Welcome {
+                        client_id,
+                        reconnect_token: tok,
+                        your_slot: Some(slot),
+                        is_host,
+                        room_id: self.room_id.clone(),
+                        config: self.config,
+                        seats: self.lobby_seats(),
+                    };
+                    self.send_to(client_id, &welcome);
+
+                    if let Some(active) = &self.active_match {
+                        let start_msg = ServerMsg::MatchStart(active.match_start_info(Some(slot)));
+                        let snap_msg = ServerMsg::StateSnapshot {
+                            tick: active.battle.tick(),
+                            state_bytes: active.battle.to_state_bytes(),
+                        };
+                        self.send_to(client_id, &start_msg);
+                        self.send_to(client_id, &snap_msg);
+                    }
+
+                    self.broadcast_lobby_update(Some(client_id));
+                    return;
+                }
+            }
+
+            // Mid-match late-join spectator.
+            self.clients
+                .insert(client_id, ConnectedClient { slot: None, tx });
+            self.idle_match_ticks = 0;
+
+            let welcome = ServerMsg::Welcome {
+                client_id,
+                reconnect_token: fallback_token,
+                your_slot: None,
+                is_host: false,
+                room_id: self.room_id.clone(),
+                config: self.config,
+                seats: self.lobby_seats(),
+            };
+            self.send_to(client_id, &welcome);
+
+            if let Some(active) = &self.active_match {
+                let start_msg = ServerMsg::MatchStart(active.match_start_info(None));
+                let snap_msg = ServerMsg::StateSnapshot {
+                    tick: active.battle.tick(),
+                    state_bytes: active.battle.to_state_bytes(),
+                };
+                self.send_to(client_id, &start_msg);
+                self.send_to(client_id, &snap_msg);
+            }
+            return;
+        }
+
+        // Lobby join path.
+        let mut assigned_slot: Option<u8> = None;
+        if matches!(role, SeatRole::Human | SeatRole::BotBridge) {
+            if let Some(seat) = self.seats.iter_mut().find(|s| !s.occupied) {
+                let fallback = format!("P{}", seat.slot + 1);
+                seat.occupied = true;
+                seat.connected = true;
+                seat.role = role;
+                seat.ready = false;
+                seat.name = Self::sanitize_name(player_name, &fallback);
+                seat.client_id = Some(client_id);
+                seat.reconnect_token = Some(fallback_token);
+                seat.latest_input = 0;
+                assigned_slot = Some(seat.slot);
+            }
+        }
+
+        self.clients.insert(
+            client_id,
+            ConnectedClient {
+                slot: assigned_slot,
+                tx,
+            },
+        );
+        if assigned_slot.is_some() && self.host_client_id.is_none() {
+            self.host_client_id = Some(client_id);
+        }
+
+        let is_host = self.host_client_id == Some(client_id);
+        let welcome = ServerMsg::Welcome {
+            client_id,
+            reconnect_token: fallback_token,
+            your_slot: assigned_slot,
+            is_host,
+            room_id: self.room_id.clone(),
+            config: self.config,
+            seats: self.lobby_seats(),
+        };
+        self.send_to(client_id, &welcome);
+        if assigned_slot.is_some() {
+            self.broadcast_lobby_update(Some(client_id));
+        }
+    }
+
+    fn handle_disconnect(&mut self, client_id: u32) -> bool {
+        let Some(client) = self.clients.remove(&client_id) else {
+            return self.should_keep_alive();
+        };
+
+        let mut seat_changed = false;
+        if let Some(slot) = client.slot {
+            if let Some(seat) = self.seats.get_mut(slot as usize) {
+                if seat.client_id == Some(client_id) {
+                    if self.active_match.is_some() {
+                        // Reserve exact slot & reconnect_token during active match; hold neutral input 0.
+                        seat.connected = false;
+                        seat.client_id = None;
+                        seat.latest_input = 0;
+                    } else {
+                        seat.clear();
+                    }
+                    seat_changed = true;
+                }
+            }
+        }
+
+        let was_host = self.host_client_id == Some(client_id);
+        if was_host {
+            self.host_client_id = None;
+            self.reassign_host_if_needed();
+        }
+
+        if (seat_changed || was_host) && !self.clients.is_empty() {
+            self.broadcast_lobby_update(None);
+        }
+
+        self.should_keep_alive()
+    }
+
+    fn should_keep_alive(&self) -> bool {
+        if !self.clients.is_empty() {
+            return true;
+        }
+        if self.active_match.is_some() {
+            let max_idle_ticks = EMPTY_MATCH_IDLE_SECS * u64::from(self.tick_hz);
+            return self.idle_match_ticks < max_idle_ticks;
+        }
+        false
+    }
+
+    fn handle_client_message(&mut self, client_id: u32, msg: ClientMsg) {
+        if !self.clients.contains_key(&client_id) {
+            return;
+        }
+
+        match msg {
+            ClientMsg::Ping { client_time_ms } => {
+                self.send_to(
+                    client_id,
+                    &ServerMsg::Pong {
+                        client_time_ms,
+                        server_tick: self.current_tick(),
+                    },
+                );
+            }
+            ClientMsg::SetReady { ready } => {
+                if self.active_match.is_some() {
+                    return;
+                }
+                if let Some(slot) = self.clients.get(&client_id).and_then(|c| c.slot) {
+                    if let Some(seat) = self.seats.get_mut(slot as usize) {
+                        seat.ready = ready;
+                        self.broadcast_lobby_update(None);
+                    }
+                }
+            }
+            ClientMsg::HostCommand(action) => {
+                if self.host_client_id != Some(client_id) {
+                    self.send_to(
+                        client_id,
+                        &ServerMsg::Error {
+                            code: 403,
+                            message: "only room host can execute host commands".to_string(),
+                        },
+                    );
+                    return;
+                }
+                self.handle_host_action(client_id, action);
+            }
+            ClientMsg::InputTick {
+                tick,
+                input_byte,
+                client_checksum,
+            } => {
+                if let Some(slot) = self.clients.get(&client_id).and_then(|c| c.slot) {
+                    if let Some(seat) = self.seats.get_mut(slot as usize) {
+                        seat.latest_input = input_byte & 0x1F;
+                    }
+                }
+                if let (Some(client_sum), Some(active)) = (client_checksum, &self.active_match) {
+                    if let Some(server_sum) = active.lookup_checksum(tick) {
+                        if server_sum != client_sum {
+                            let snap = ServerMsg::StateSnapshot {
+                                tick: active.battle.tick(),
+                                state_bytes: active.battle.to_state_bytes(),
+                            };
+                            self.send_to(client_id, &snap);
+                        }
+                    }
+                }
+            }
+            ClientMsg::RequestSnapshot { from_tick: _ } => {
+                if let Some(active) = &self.active_match {
+                    let snap = ServerMsg::StateSnapshot {
+                        tick: active.battle.tick(),
+                        state_bytes: active.battle.to_state_bytes(),
+                    };
+                    self.send_to(client_id, &snap);
+                } else {
+                    self.send_to(
+                        client_id,
+                        &ServerMsg::Error {
+                            code: 409,
+                            message: "no active match for snapshot".to_string(),
+                        },
+                    );
+                }
+            }
+            ClientMsg::JoinRoom { .. } => {
+                self.send_to(
+                    client_id,
+                    &ServerMsg::Error {
+                        code: 400,
+                        message: "already joined a room".to_string(),
+                    },
+                );
+            }
+        }
+    }
+
+    fn handle_host_action(&mut self, host_id: u32, action: HostAction) {
+        match action {
+            HostAction::SetConfig(raw_cfg) => {
+                if self.active_match.is_some() {
+                    self.send_to(
+                        host_id,
+                        &ServerMsg::Error {
+                            code: 409,
+                            message: "cannot change config while match is active".to_string(),
+                        },
+                    );
+                    return;
+                }
+                let crate_max = raw_cfg.crate_max.min(10);
+                let sanitized_crate =
+                    CrateSettings::new(usize::from(crate_max), raw_cfg.crate_interval_mult);
+                let requested_max = raw_cfg.max_tanks.clamp(2, MAX_TANKS as u8);
+
+                // Never evict an occupied human/bot-bridge seat when shrinking max_tanks.
+                let min_required = self
+                    .seats
+                    .iter()
+                    .filter(|s| {
+                        s.occupied && matches!(s.role, SeatRole::Human | SeatRole::BotBridge)
+                    })
+                    .map(|s| s.slot + 1)
+                    .max()
+                    .unwrap_or(2)
+                    .max(2);
+                let final_max = requested_max.max(min_required);
+
+                self.config = RoomConfig {
+                    max_tanks: final_max,
+                    max_bullets: raw_cfg.max_bullets.min(10),
+                    use_smooth_collision: raw_cfg.use_smooth_collision,
+                    crate_max,
+                    crate_interval_mult: sanitized_crate.spawn_interval_multiplier(),
+                };
+
+                let target_len = usize::from(self.config.max_tanks);
+                if target_len > self.seats.len() {
+                    for slot in self.seats.len()..target_len {
+                        self.seats.push(SeatState::empty(slot as u8));
+                    }
+                } else if target_len < self.seats.len() {
+                    self.seats.truncate(target_len);
+                }
+
+                self.broadcast_lobby_update(None);
+            }
+            HostAction::AddLaika => {
+                if self.active_match.is_some() {
+                    self.send_to(
+                        host_id,
+                        &ServerMsg::Error {
+                            code: 409,
+                            message: "cannot add Laika while match is active".to_string(),
+                        },
+                    );
+                    return;
+                }
+                if !self.add_laika_seat() {
+                    self.send_to(
+                        host_id,
+                        &ServerMsg::Error {
+                            code: 409,
+                            message: "room is full".to_string(),
+                        },
+                    );
+                    return;
+                }
+                self.broadcast_lobby_update(None);
+            }
+            HostAction::RemoveLaika => {
+                if self.active_match.is_some() {
+                    self.send_to(
+                        host_id,
+                        &ServerMsg::Error {
+                            code: 409,
+                            message: "cannot remove Laika while match is active".to_string(),
+                        },
+                    );
+                    return;
+                }
+                if let Some(seat) = self
+                    .seats
+                    .iter_mut()
+                    .rev()
+                    .find(|s| s.occupied && s.role == SeatRole::ServerLaika)
+                {
+                    seat.clear();
+                    self.broadcast_lobby_update(None);
+                } else {
+                    self.send_to(
+                        host_id,
+                        &ServerMsg::Error {
+                            code: 404,
+                            message: "no ServerLaika seat to remove".to_string(),
+                        },
+                    );
+                }
+            }
+            HostAction::StartMatch { seed } => {
+                if self.active_match.is_some() {
+                    self.send_to(
+                        host_id,
+                        &ServerMsg::Error {
+                            code: 409,
+                            message: "match already active".to_string(),
+                        },
+                    );
+                    return;
+                }
+
+                // Auto-add 1 ServerLaika if only 1 human/bot seat is occupied so solo play works immediately.
+                let occupied_count = self.seats.iter().filter(|s| s.occupied).count();
+                let mut lobby_dirty = false;
+                if occupied_count == 1 && self.add_laika_seat() {
+                    lobby_dirty = true;
+                }
+                if self.compact_occupied_seats() {
+                    lobby_dirty = true;
+                }
+                if lobby_dirty {
+                    self.broadcast_lobby_update(None);
+                }
+
+                if let Err(err) = self.start_match_inner(seed) {
+                    self.send_to(
+                        host_id,
+                        &ServerMsg::Error {
+                            code: 400,
+                            message: err,
+                        },
+                    );
+                    return;
+                }
+
+                // Send personalized MatchStart (with each client's exact your_slot) to every connected client.
+                if let Some(active) = &self.active_match {
+                    for (&cid, client) in &self.clients {
+                        let msg = ServerMsg::MatchStart(active.match_start_info(client.slot));
+                        let _ = client.tx.try_send(OutboundFrame::from_msg(&msg));
+                        let _ = cid;
+                    }
+                }
+            }
+            HostAction::RestartRound => {
+                let Some(active) = &mut self.active_match else {
+                    self.send_to(
+                        host_id,
+                        &ServerMsg::Error {
+                            code: 409,
+                            message: "no active match to restart".to_string(),
+                        },
+                    );
+                    return;
+                };
+                if let Err(err) = active.battle.restart_round() {
+                    self.send_to(
+                        host_id,
+                        &ServerMsg::Error {
+                            code: 500,
+                            message: format!("restart round failed: {err}"),
+                        },
+                    );
+                    return;
+                }
+                let tick = active.battle.tick();
+                let checksum = active.battle.state_checksum();
+                active.checksum_ring.clear();
+                active.record_checksum(tick, checksum);
+                if active.has_laika {
+                    active.battle.snapshot_into(&mut active.snapshot);
+                }
+                let snap_msg = ServerMsg::StateSnapshot {
+                    tick,
+                    state_bytes: active.battle.to_state_bytes(),
+                };
+                self.broadcast_msg(&snap_msg);
+            }
+        }
+    }
+
+    fn add_laika_seat(&mut self) -> bool {
+        let mut next_num = 1u32;
+        while self
+            .seats
+            .iter()
+            .any(|s| s.occupied && s.name == format!("Laika-{next_num}"))
+        {
+            next_num += 1;
+        }
+        let Some(seat) = self.seats.iter_mut().find(|s| !s.occupied) else {
+            return false;
+        };
+        seat.occupied = true;
+        seat.connected = true;
+        seat.role = SeatRole::ServerLaika;
+        seat.ready = true;
+        seat.name = format!("Laika-{next_num}");
+        seat.client_id = None;
+        seat.reconnect_token = None;
+        seat.latest_input = 0;
+        true
+    }
+
+    /// Pack occupied seats into contiguous slots `0..occupied_count` so every slot index
+    /// maps 1:1 to `Battle::tanks()[slot]`. Returns `true` if any seat moved.
+    fn compact_occupied_seats(&mut self) -> bool {
+        let mut write_idx = 0usize;
+        let mut moved = false;
+        for read_idx in 0..self.seats.len() {
+            if self.seats[read_idx].occupied {
+                if read_idx != write_idx {
+                    self.seats.swap(read_idx, write_idx);
+                    self.seats[write_idx].slot = write_idx as u8;
+                    self.seats[read_idx].slot = read_idx as u8;
+                    if let Some(cid) = self.seats[write_idx].client_id {
+                        if let Some(client) = self.clients.get_mut(&cid) {
+                            client.slot = Some(write_idx as u8);
+                        }
+                    }
+                    moved = true;
+                }
+                write_idx += 1;
+            }
+        }
+        moved
+    }
+
+    fn generate_seed(&self) -> u64 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(4399, |d| d.as_nanos() as u64);
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for &b in self.room_id.as_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        mix64(nanos ^ hash)
+    }
+
+    fn start_match_inner(&mut self, seed: Option<u64>) -> Result<(), String> {
+        let tank_count = self.seats.iter().filter(|s| s.occupied).count();
+        if !(2..=MAX_TANKS).contains(&tank_count) {
+            return Err(format!(
+                "match requires 2..={MAX_TANKS} occupied seats, got {tank_count}"
+            ));
+        }
+
+        let actual_seed = seed.unwrap_or_else(|| self.generate_seed());
+        let options = self.config.to_battle_options();
+        let battle = Battle::new_random_round_with_options(tank_count, options, None, actual_seed)
+            .map_err(|e| format!("failed to create battle: {e}"))?;
+
+        let mut seat_names = Vec::with_capacity(tank_count);
+        let mut laika_bots = Vec::with_capacity(tank_count);
+        let mut has_laika = false;
+        for slot in 0..tank_count {
+            let seat = &mut self.seats[slot];
+            seat.latest_input = 0;
+            seat_names.push(seat.name.clone());
+            if seat.role == SeatRole::ServerLaika {
+                has_laika = true;
+                laika_bots.push(Some(
+                    LaikaBot::new(slot, options.battle).with_round_start_seed(actual_seed),
+                ));
+            } else {
+                laika_bots.push(None);
+            }
+        }
+
+        let snapshot = battle.snapshot();
+        let initial_checksum = battle.state_checksum();
+        let mut checksum_ring = VecDeque::with_capacity(CHECKSUM_RING_CAPACITY);
+        checksum_ring.push_back((battle.tick(), initial_checksum));
+
+        self.active_match = Some(ActiveMatch {
+            seed: actual_seed,
+            tank_count,
+            options,
+            seat_names,
+            battle,
+            snapshot,
+            world_threats: WorldThreats::new(),
+            laika_bots,
+            has_laika,
+            hits_buf: Vec::with_capacity(tank_count),
+            inputs_buf: vec![TankInput::default(); tank_count],
+            input_bytes_buf: vec![0u8; tank_count],
+            checksum_ring,
+        });
+        self.idle_match_ticks = 0;
+        Ok(())
+    }
+
+    fn compute_next_tick_frame(&mut self) -> Option<TickFrame> {
+        let active = self.active_match.as_mut()?;
+        let tank_count = active.tank_count;
+
+        if active.has_laika {
+            active.battle.snapshot_into(&mut active.snapshot);
+            active
+                .world_threats
+                .update(active.battle.maze(), &active.snapshot);
+        }
+
+        for slot in 0..tank_count {
+            let seat = &self.seats[slot];
+            let (input, byte) = if let Some(bot) = active.laika_bots[slot].as_mut() {
+                let inp = bot.decide_snapshot_with_threats(
+                    active.battle.maze(),
+                    &active.snapshot,
+                    &active.world_threats,
+                );
+                (inp, encode_input_byte(inp))
+            } else if seat.connected {
+                let byte = seat.latest_input & 0x1F;
+                (decode_input_byte(byte), byte)
+            } else {
+                (TankInput::default(), 0u8)
+            };
+            active.inputs_buf[slot] = input;
+            active.input_bytes_buf[slot] = byte;
+        }
+
+        let new_tick = active
+            .battle
+            .step_into(&active.inputs_buf, &mut active.hits_buf)
+            .ok()?;
+
+        let checksum = active.battle.state_checksum();
+        active.record_checksum(new_tick, checksum);
+        let server_checksum = (new_tick % CHECKSUM_INTERVAL_TICKS == 0).then_some(checksum);
+
+        Some(TickFrame {
+            tick: new_tick,
+            inputs: active.input_bytes_buf.clone(),
+            server_checksum,
+        })
+    }
+
+    fn step_tick(&mut self) -> bool {
+        if self.clients.is_empty() {
+            self.idle_match_ticks = self.idle_match_ticks.saturating_add(1);
+            if !self.should_keep_alive() {
+                return false;
+            }
+        } else {
+            self.idle_match_ticks = 0;
+        }
+
+        if let Some(frame) = self.compute_next_tick_frame() {
+            self.broadcast_msg(&ServerMsg::TickBroadcast(frame));
+        }
+        true
+    }
+
+    pub(crate) fn handle_command(&mut self, cmd: RoomCommand) -> bool {
+        match cmd {
+            RoomCommand::Join {
+                client_id,
+                player_name,
+                role,
+                reconnect_token,
+                fallback_token,
+                tx,
+            } => {
+                self.handle_join(
+                    client_id,
+                    player_name,
+                    role,
+                    reconnect_token,
+                    fallback_token,
+                    tx,
+                );
+                true
+            }
+            RoomCommand::ClientMessage { client_id, msg } => {
+                self.handle_client_message(client_id, msg);
+                true
+            }
+            RoomCommand::Disconnect { client_id } => self.handle_disconnect(client_id),
+        }
+    }
+}
+
+fn mix64(mut value: u64) -> u64 {
+    value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+fn tick_interval_duration(tick_hz: u32) -> Duration {
+    let hz = u64::from(tick_hz.max(1));
+    if 1_000 % hz == 0 {
+        Duration::from_millis(1_000 / hz)
+    } else {
+        Duration::from_nanos(1_000_000_000 / hz)
+    }
+}
+
+pub(crate) async fn run_room(
+    room_id: String,
+    tick_hz: u32,
+    mut rx: mpsc::UnboundedReceiver<RoomCommand>,
+) {
+    let mut room = Room::new(room_id, tick_hz);
+    let mut ticker = time::interval(tick_interval_duration(tick_hz));
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    loop {
+        let has_match = room.has_active_match();
+        tokio::select! {
+            biased;
+            cmd = rx.recv() => {
+                let Some(cmd) = cmd else { break; };
+                if !room.handle_command(cmd) {
+                    break;
+                }
+                if !has_match && room.has_active_match() {
+                    ticker.reset();
+                }
+            }
+            _ = ticker.tick(), if has_match => {
+                if !room.step_tick() {
+                    break;
+                }
+            }
+        }
+    }
+}

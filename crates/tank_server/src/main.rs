@@ -1,3 +1,121 @@
-fn main() {
-    println!("tank_server pure-4399 skeleton");
+//! CLI entry point for the pure-4399 authoritative WebSocket server.
+
+#![forbid(unsafe_code)]
+
+use std::env;
+use std::process;
+
+use tank_server::{run_server, ServerConfig};
+
+fn print_help() {
+    let defaults = ServerConfig::default();
+    println!(
+        "tank_server — Pure 4399 TankTrouble 25Hz authoritative WebSocket server\n\n\
+         USAGE:\n\
+         \ttank_server [OPTIONS]\n\n\
+         OPTIONS:\n\
+         \t--bind <addr>       WebSocket listen address (default: {})\n\
+         \t--max-rooms <N>     Maximum concurrent rooms (default: {})\n\
+         \t--tick-hz <N>       Authoritative simulation tick rate in Hz (default: {})\n\
+         \t-h, --help          Print this help message",
+        defaults.bind_addr, defaults.max_rooms, defaults.tick_hz
+    );
+}
+
+fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<ServerConfig>, String> {
+    let mut cfg = ServerConfig::default();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(None),
+            "--bind" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--bind requires an address argument".to_string())?;
+                cfg.bind_addr = val;
+            }
+            "--max-rooms" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--max-rooms requires a positive integer".to_string())?;
+                let parsed: usize = val
+                    .parse()
+                    .map_err(|_| format!("invalid --max-rooms value: {val}"))?;
+                if parsed == 0 {
+                    return Err("--max-rooms must be >= 1".to_string());
+                }
+                cfg.max_rooms = parsed;
+            }
+            "--tick-hz" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--tick-hz requires a positive integer".to_string())?;
+                let parsed: u32 = val
+                    .parse()
+                    .map_err(|_| format!("invalid --tick-hz value: {val}"))?;
+                if parsed == 0 {
+                    return Err("--tick-hz must be >= 1".to_string());
+                }
+                cfg.tick_hz = parsed;
+            }
+            other => {
+                return Err(format!("unknown argument: {other} (use --help for usage)"));
+            }
+        }
+    }
+    Ok(Some(cfg))
+}
+
+#[tokio::main]
+async fn main() {
+    let config = match parse_args(env::args().skip(1)) {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => {
+            print_help();
+            return;
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            process::exit(2);
+        }
+    };
+
+    if let Err(err) = run_server(config).await {
+        eprintln!("server error: {err}");
+        process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_args_parse_defaults_custom_and_help() {
+        assert_eq!(
+            parse_args(Vec::<String>::new()).unwrap(),
+            Some(ServerConfig {
+                bind_addr: "0.0.0.0:18080".to_string(),
+                max_rooms: 64,
+                tick_hz: 25,
+            })
+        );
+        assert_eq!(
+            parse_args(
+                ["--bind", "127.0.0.1:9999", "--max-rooms", "16", "--tick-hz", "50"]
+                    .into_iter()
+                    .map(String::from)
+            )
+            .unwrap(),
+            Some(ServerConfig {
+                bind_addr: "127.0.0.1:9999".to_string(),
+                max_rooms: 16,
+                tick_hz: 50,
+            })
+        );
+        assert_eq!(parse_args(["--help".to_string()]).unwrap(), None);
+        assert_eq!(parse_args(["-h".to_string()]).unwrap(), None);
+        assert!(parse_args(["--tick-hz".to_string(), "0".to_string()]).is_err());
+        assert!(parse_args(["--unknown".to_string()]).is_err());
+    }
 }

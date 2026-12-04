@@ -7,6 +7,7 @@ mod audio;
 mod input;
 mod interpolate;
 mod menus;
+mod net_client;
 mod render;
 
 use std::cell::RefCell;
@@ -14,16 +15,18 @@ use std::error::Error;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use minifb::{Key, MouseButton, MouseMode, Window, WindowOptions};
+use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use tank_ai::LaikaBot;
 use tank_core::config::{TICK_DURATION, TICK_HZ};
 use tank_core::{
-    Battle, BattleSettings, EquipmentKind, GameRng, MazeOptions, SplitMix64, WeaponKind,
+    Battle, BattleSettings, EquipmentKind, GameRng, MazeOptions, SplitMix64, TankInput, WeaponKind,
 };
+use tank_net::{HostAction, SeatRole, ServerMsg};
 
 use crate::input::{KeyEvents, Keyboard};
 use crate::interpolate::Snapshots;
 use crate::menus::{GameMode, MenuEvent, MenuKey, MenuOverlayState};
+use crate::net_client::{merge_p1_online_input, NetConfig, NetEvent, NetSession, NetTransport};
 use crate::render::{Frame, HEIGHT, WIDTH};
 
 const MAX_ACCUMULATED: Duration = Duration::from_millis(5 * tank_core::config::TICK_MILLIS);
@@ -225,7 +228,7 @@ fn window_title(mode: Mode, pacing: RenderPacing, randomized: bool, muted: bool)
     window_title_text(mode.label(), pacing, randomized, muted)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct LaunchConfig {
     mode: GameMode,
     seed: Option<u64>,
@@ -233,6 +236,33 @@ struct LaunchConfig {
     classic_ai_pool: bool,
     is_3v3: bool,
     bench_render: bool,
+    connect_url: Option<String>,
+    room_id: String,
+    player_name: String,
+    spectate: bool,
+    host_start: bool,
+    add_laika: u8,
+    headless_net_ticks: Option<u64>,
+}
+
+impl LaunchConfig {
+    fn net_config(&self) -> Option<NetConfig> {
+        let url = self.connect_url.as_ref()?.clone();
+        Some(NetConfig {
+            url,
+            room_id: self.room_id.clone(),
+            player_name: self.player_name.clone(),
+            role: if self.spectate {
+                SeatRole::Spectator
+            } else {
+                SeatRole::Human
+            },
+            host_auto_start: self.host_start,
+            add_laika_count: self.add_laika,
+            reconnect_token: None,
+            host_seed: self.seed,
+        })
+    }
 }
 
 fn parse_launch_config<I, S>(args: I) -> LaunchConfig
@@ -247,6 +277,13 @@ where
         classic_ai_pool: false,
         is_3v3: false,
         bench_render: false,
+        connect_url: None,
+        room_id: "lobby".to_string(),
+        player_name: "Player".to_string(),
+        spectate: false,
+        host_start: false,
+        add_laika: 0,
+        headless_net_ticks: None,
     };
     let mut iter = args.into_iter().skip(1);
     while let Some(arg) = iter.next() {
@@ -266,6 +303,10 @@ where
             cfg.bench_render = true;
         } else if s == "--classic-ai-pool" {
             cfg.classic_ai_pool = true;
+        } else if s == "--laika-2" {
+            cfg.mode = GameMode::LaikaDuel;
+        } else if s == "--laika-3" {
+            cfg.mode = GameMode::LaikaTriple;
         } else if s == "--ai-ffa" {
             let count = iter.next().map(|v| v.as_ref().to_string());
             cfg.mode = match count.as_deref() {
@@ -283,6 +324,40 @@ where
             }
         } else if let Some(val) = s.strip_prefix("--seed=") {
             cfg.seed = val.parse::<u64>().ok();
+        } else if s == "--connect" {
+            if let Some(val) = iter.next() {
+                cfg.connect_url = Some(val.as_ref().to_string());
+            }
+        } else if let Some(val) = s.strip_prefix("--connect=") {
+            cfg.connect_url = Some(val.to_string());
+        } else if s == "--room" {
+            if let Some(val) = iter.next() {
+                cfg.room_id = val.as_ref().to_string();
+            }
+        } else if let Some(val) = s.strip_prefix("--room=") {
+            cfg.room_id = val.to_string();
+        } else if s == "--name" {
+            if let Some(val) = iter.next() {
+                cfg.player_name = val.as_ref().to_string();
+            }
+        } else if let Some(val) = s.strip_prefix("--name=") {
+            cfg.player_name = val.to_string();
+        } else if s == "--spectate" {
+            cfg.spectate = true;
+        } else if s == "--host-start" {
+            cfg.host_start = true;
+        } else if s == "--add-laika" {
+            if let Some(val) = iter.next() {
+                cfg.add_laika = val.as_ref().parse::<u8>().unwrap_or(0);
+            }
+        } else if let Some(val) = s.strip_prefix("--add-laika=") {
+            cfg.add_laika = val.parse::<u8>().unwrap_or(0);
+        } else if s == "--headless-net" {
+            if let Some(val) = iter.next() {
+                cfg.headless_net_ticks = val.as_ref().parse::<u64>().ok();
+            }
+        } else if let Some(val) = s.strip_prefix("--headless-net=") {
+            cfg.headless_net_ticks = val.parse::<u64>().ok();
         }
     }
     cfg
@@ -405,12 +480,250 @@ fn run_render_bench_ticks(
     Ok((total_drawn, stats))
 }
 
+fn run_headless_net(config: NetConfig, target_ticks: u64) -> Result<(), Box<dyn Error>> {
+    let transport = NetTransport::connect(config.url.clone());
+    let mut session = NetSession::new(config);
+    let start = Instant::now();
+    let timeout = Duration::from_secs(30);
+    let mut next_input_at = Instant::now();
+
+    loop {
+        let now_ms = start.elapsed().as_millis() as u64;
+        while let Some(event) = transport.try_recv() {
+            match event {
+                NetEvent::Connected => session.on_connected(),
+                NetEvent::Disconnected(reason) => session.on_disconnected(reason),
+                NetEvent::DecodeError(err) => eprintln!("[net] 解码错误: {err}"),
+                NetEvent::Message(msg) => {
+                    session.handle_server_msg(msg, now_ms);
+                    if let Some(err) = session.take_last_error() {
+                        eprintln!("[net] {err}");
+                    }
+                }
+            }
+        }
+        session.poll_periodic_ping(now_ms);
+        if session.in_match() && Instant::now() >= next_input_at {
+            session.send_local_input(TankInput::default());
+            next_input_at = Instant::now() + TICK_DURATION;
+        }
+        for msg in session.drain_outbox() {
+            let _ = transport.send(msg);
+        }
+
+        let done = if target_ticks == 0 {
+            session.is_connected_ready()
+        } else {
+            session.ticks_processed() >= target_ticks
+        };
+        if done || session.is_disconnected() || start.elapsed() >= timeout {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    println!("{}", session.headless_summary_json());
+    let reached = if target_ticks == 0 {
+        session.is_connected_ready()
+    } else {
+        session.ticks_processed() >= target_ticks
+    };
+    if reached {
+        Ok(())
+    } else {
+        Err("无头联机未在超时前完成目标 tick".into())
+    }
+}
+
+fn run_windowed_net(
+    config: NetConfig,
+    mut pacing: RenderPacing,
+    seed: u64,
+) -> Result<(), Box<dyn Error>> {
+    let transport = NetTransport::connect(config.url.clone());
+    let mut session = NetSession::new(config);
+    let preview_battle = Battle::new_random_round(2, BattleSettings::default(), None, seed)?;
+    let mut snapshots = Snapshots::new(&preview_battle);
+    let mut audio = audio::AudioEngine::new(std::path::Path::new("."));
+    let (width, height) = initial_window_size();
+    let initial_title = session.window_title(pacing.label(), audio.is_muted());
+    let mut window = Window::new(
+        &initial_title,
+        width,
+        height,
+        WindowOptions {
+            resize: true,
+            ..WindowOptions::default()
+        },
+    )?;
+    #[cfg(target_os = "windows")]
+    window_focus::install(&window)?;
+    window.set_background_color(255, 255, 255);
+    window.set_target_fps(pacing.fps());
+    let mut frame = Frame::new()?;
+    let keyboard = Rc::new(RefCell::new(Keyboard::default()));
+    window.set_input_callback(Box::new(KeyEvents(Rc::clone(&keyboard))));
+    let mut show_probes = false;
+    let mut last_title = initial_title;
+    let start = Instant::now();
+    let mut last_frame = start;
+    let mut since_last_tick = Duration::ZERO;
+    let mut input_accum = Duration::ZERO;
+
+    while window.is_open() {
+        let now = Instant::now();
+        let dt = now - last_frame;
+        last_frame = now;
+        since_last_tick = since_last_tick.saturating_add(dt).min(TICK_DURATION);
+        input_accum = input_accum.saturating_add(dt).min(MAX_ACCUMULATED);
+        let now_ms = start.elapsed().as_millis() as u64;
+        let size = window.get_size();
+        #[cfg(target_os = "windows")]
+        let interrupted = window_focus::take_interruption();
+        #[cfg(not(target_os = "windows"))]
+        let interrupted = false;
+
+        while let Some(event) = transport.try_recv() {
+            match event {
+                NetEvent::Connected => session.on_connected(),
+                NetEvent::Disconnected(reason) => session.on_disconnected(reason),
+                NetEvent::DecodeError(err) => eprintln!("[net] 解码错误: {err}"),
+                NetEvent::Message(msg) => {
+                    let is_tick = matches!(msg, ServerMsg::TickBroadcast(_));
+                    let need_audio = is_tick
+                        && session.in_match()
+                        && audio.status() != audio::QueueStatus::Disabled
+                        && !audio.is_muted();
+                    let before_audio = need_audio.then(|| snapshots.current().clone());
+                    let upd = session.handle_server_msg(msg, now_ms);
+                    if let Some(err) = session.take_last_error() {
+                        eprintln!("[net] {err}");
+                    }
+                    if upd.battle_reset || upd.snapshot_restored {
+                        if let Some(battle) = session.battle() {
+                            snapshots = Snapshots::new(battle);
+                            if upd.battle_reset {
+                                audio.reset();
+                            }
+                            keyboard.borrow_mut().reset();
+                            since_last_tick = Duration::ZERO;
+                        }
+                    } else if upd.tick_advanced {
+                        if let Some(battle) = session.battle() {
+                            snapshots.advance(battle);
+                            if let Some(ref before) = before_audio {
+                                audio::observe_battle_audio(
+                                    &mut audio,
+                                    before,
+                                    snapshots.current(),
+                                    session.last_tick_inputs(),
+                                );
+                            }
+                            since_last_tick = Duration::ZERO;
+                        }
+                    }
+                }
+            }
+        }
+
+        let lobby_space_pressed =
+            !session.in_match() && window.is_key_pressed(Key::Space, KeyRepeat::No);
+        {
+            let mut keys = keyboard.borrow_mut();
+            keys.set_window_active(
+                window.is_active() && size.0 != 0 && size.1 != 0,
+                interrupted,
+                held_keys,
+            );
+            keys.set_menu_open(false);
+            keys.set_round_frozen(
+                !session.in_match() || session.battle().is_some_and(|b| b.phase().frozen()),
+            );
+            if keys.take_press(Key::Escape) {
+                break;
+            }
+            if keys.take_press(Key::P) | keys.take_press(Key::Tab) {
+                show_probes = !show_probes;
+            }
+            if keys.take_toggle(Key::V) {
+                frame.toggle_skin();
+            }
+            if keys.take_toggle(Key::F) | keys.take_toggle(Key::F4) {
+                pacing.toggle();
+                window.set_target_fps(pacing.fps());
+            }
+            if keys.take_toggle(Key::U) {
+                audio.set_muted(!audio.is_muted());
+            }
+            if !session.in_match() {
+                if keys.take_press(Key::B) && session.send_host_action(HostAction::AddLaika) {
+                    audio.play(audio::SoundEvent::UiClick);
+                }
+                if (keys.take_press(Key::Enter) || lobby_space_pressed)
+                    && session.send_host_action(HostAction::StartMatch { seed: None })
+                {
+                    audio.play(audio::SoundEvent::UiClick);
+                }
+            } else if keys.take_press(Key::R)
+                && session.send_host_action(HostAction::RestartRound)
+            {
+                audio.play(audio::SoundEvent::UiClick);
+            }
+            keys.clear_sandbox();
+        }
+
+        while input_accum >= TICK_DURATION {
+            input_accum -= TICK_DURATION;
+            let pair = keyboard.borrow_mut().next_tick_for(2);
+            if session.in_match() {
+                let merged = merge_p1_online_input(pair[0], pair[1]);
+                session.send_local_input(merged);
+            }
+        }
+
+        session.poll_periodic_ping(now_ms);
+        for msg in session.drain_outbox() {
+            let _ = transport.send(msg);
+        }
+
+        let title = session.window_title(pacing.label(), audio.is_muted());
+        if title != last_title {
+            window.set_title(&title);
+            last_title = title;
+        }
+
+        if size.0 == 0 || size.1 == 0 {
+            let (width, height) = frame.size();
+            if width == 0 {
+                window.update_with_buffer(&[0xFFFFFF], 1, 1)?;
+            } else {
+                window.update_with_buffer(frame.pixels(), width, height)?;
+            }
+            continue;
+        }
+        let alpha = if session.in_match() {
+            pacing.alpha(since_last_tick)
+        } else {
+            1.0
+        };
+        frame.draw_with_menu(snapshots.frame(alpha), show_probes, None, None, size)?;
+        window.update_with_buffer(frame.pixels(), size.0, size.1)?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let time = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let default_seed = time.as_secs() ^ u64::from(time.subsec_nanos()).rotate_left(32);
     let launch = parse_launch_config(std::env::args());
     if launch.bench_render {
         return run_render_bench(launch.pacing, launch.seed.unwrap_or(0x4399));
+    }
+    if let Some(net_cfg) = launch.net_config() {
+        if let Some(ticks) = launch.headless_net_ticks {
+            return run_headless_net(net_cfg, ticks);
+        }
+        return run_windowed_net(net_cfg, launch.pacing, launch.seed.unwrap_or(default_seed));
     }
     let mut match_seed = launch.seed.unwrap_or(default_seed);
     let is_3v3 = launch.is_3v3;
@@ -1144,5 +1457,77 @@ mod tests {
             assert_eq!(drawn, expected_frames);
             assert_eq!(stats.frames, expected_frames as u64);
         }
+    }
+
+    #[test]
+    fn net_client_cli_flags_parse_cleanly() {
+        let defaults = parse_launch_config(["tank_debug_app"]);
+        assert_eq!(defaults.connect_url, None);
+        assert_eq!(defaults.room_id, "lobby");
+        assert_eq!(defaults.player_name, "Player");
+        assert!(!defaults.spectate);
+        assert!(!defaults.host_start);
+        assert_eq!(defaults.add_laika, 0);
+        assert_eq!(defaults.headless_net_ticks, None);
+        assert!(defaults.net_config().is_none());
+
+        let spaced = parse_launch_config([
+            "tank_debug_app",
+            "--120hz",
+            "--connect",
+            "ws://127.0.0.1:18080",
+            "--room",
+            "room4399",
+            "--name",
+            "Alice",
+            "--host-start",
+            "--add-laika",
+            "2",
+            "--headless-net",
+            "150",
+            "--seed",
+            "777",
+        ]);
+        assert_eq!(spaced.pacing, RenderPacing::Smooth120);
+        assert_eq!(spaced.connect_url.as_deref(), Some("ws://127.0.0.1:18080"));
+        assert_eq!(spaced.room_id, "room4399");
+        assert_eq!(spaced.player_name, "Alice");
+        assert!(!spaced.spectate);
+        assert!(spaced.host_start);
+        assert_eq!(spaced.add_laika, 2);
+        assert_eq!(spaced.headless_net_ticks, Some(150));
+        let net = spaced.net_config().expect("net config present");
+        assert_eq!(net.role, SeatRole::Human);
+        assert!(net.host_auto_start);
+        assert_eq!(net.add_laika_count, 2);
+        assert_eq!(net.host_seed, Some(777));
+
+        let equals = parse_launch_config([
+            "tank_debug_app",
+            "--90hz",
+            "--connect=ws://10.0.0.2:18080",
+            "--room=vip",
+            "--name=Obs",
+            "--spectate",
+            "--add-laika=1",
+            "--headless-net=40",
+        ]);
+        assert_eq!(equals.pacing, RenderPacing::Smooth90);
+        let net_eq = equals.net_config().expect("net config present");
+        assert_eq!(net_eq.url, "ws://10.0.0.2:18080");
+        assert_eq!(net_eq.room_id, "vip");
+        assert_eq!(net_eq.player_name, "Obs");
+        assert_eq!(net_eq.role, SeatRole::Spectator);
+        assert_eq!(net_eq.add_laika_count, 1);
+        assert_eq!(equals.headless_net_ticks, Some(40));
+
+        assert_eq!(
+            parse_launch_config(["tank_debug_app", "--laika-2"]).mode,
+            GameMode::LaikaDuel
+        );
+        assert_eq!(
+            parse_launch_config(["tank_debug_app", "--laika-3"]).mode,
+            GameMode::LaikaTriple
+        );
     }
 }

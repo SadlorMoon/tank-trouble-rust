@@ -1,0 +1,856 @@
+use std::time::{Duration, Instant};
+
+use futures_util::{SinkExt, StreamExt};
+use tank_core::{Battle, TankInput};
+use tank_net::{
+    decode_input_byte, encode_input_byte, ClientMsg, HostAction, MatchStartInfo, RoomConfig,
+    SeatRole, ServerMsg,
+};
+use tank_server::{spawn_server, Room, ServerConfig};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct TestClient {
+    ws: WsStream,
+}
+
+impl TestClient {
+    async fn connect(url: &str) -> Self {
+        let (ws, _) = timeout(Duration::from_secs(5), tokio_tungstenite::connect_async(url))
+            .await
+            .expect("ws connect timed out")
+            .expect("ws connect failed");
+        Self { ws }
+    }
+
+    async fn send(&mut self, msg: &ClientMsg) {
+        self.ws
+            .send(Message::Binary(msg.encode()))
+            .await
+            .expect("ws send failed");
+    }
+
+    async fn send_raw_binary(&mut self, bytes: Vec<u8>) {
+        self.ws
+            .send(Message::Binary(bytes))
+            .await
+            .expect("ws raw send failed");
+    }
+
+    async fn recv(&mut self) -> ServerMsg {
+        let deadline = Duration::from_secs(5);
+        loop {
+            let frame = timeout(deadline, self.ws.next())
+                .await
+                .expect("ws recv timed out")
+                .expect("ws stream ended unexpectedly")
+                .expect("ws recv error");
+            match frame {
+                Message::Binary(bytes) => {
+                    return ServerMsg::decode(&bytes).expect("server sent invalid ServerMsg");
+                }
+                Message::Ping(_) | Message::Pong(_) => continue,
+                other => panic!("unexpected ws message: {other:?}"),
+            }
+        }
+    }
+
+    async fn close(mut self) {
+        let _ = self.ws.close(None).await;
+    }
+}
+
+fn step_local(battle: &mut Battle, input_bytes: &[u8]) -> u64 {
+    let inputs: Vec<TankInput> = input_bytes.iter().copied().map(decode_input_byte).collect();
+    let mut hits = Vec::new();
+    battle
+        .step_into(&inputs, &mut hits)
+        .expect("local battle step failed")
+}
+
+#[tokio::test]
+async fn two_clients_plus_laika_deterministic_checksum_sync() {
+    let server = spawn_server(ServerConfig {
+        bind_addr: "127.0.0.1:0".to_string(),
+        max_rooms: 8,
+        tick_hz: 25,
+    })
+    .await
+    .expect("spawn server");
+    let url = server.ws_url();
+
+    let mut client_a = TestClient::connect(&url).await;
+    let mut client_b = TestClient::connect(&url).await;
+
+    // Bad binary frame returns Error(400) without closing the connection.
+    client_a.send_raw_binary(b"BAD!".to_vec()).await;
+    match client_a.recv().await {
+        ServerMsg::Error { code, .. } => assert_eq!(code, 400),
+        other => panic!("expected Error(400) for bad frame, got {other:?}"),
+    }
+
+    // Client A joins room -> slot 0, host.
+    client_a
+        .send(&ClientMsg::JoinRoom {
+            room_id: "sync-room".to_string(),
+            player_name: "Alice".to_string(),
+            role: SeatRole::Human,
+            reconnect_token: None,
+        })
+        .await;
+    match client_a.recv().await {
+        ServerMsg::Welcome {
+            your_slot,
+            is_host,
+            room_id,
+            ..
+        } => {
+            assert_eq!(your_slot, Some(0));
+            assert!(is_host);
+            assert_eq!(room_id, "sync-room");
+        }
+        other => panic!("expected Welcome for A, got {other:?}"),
+    }
+
+    // Client B joins same room -> slot 1, non-host.
+    client_b
+        .send(&ClientMsg::JoinRoom {
+            room_id: "sync-room".to_string(),
+            player_name: "Bob".to_string(),
+            role: SeatRole::Human,
+            reconnect_token: None,
+        })
+        .await;
+    match client_b.recv().await {
+        ServerMsg::Welcome {
+            your_slot, is_host, ..
+        } => {
+            assert_eq!(your_slot, Some(1));
+            assert!(!is_host);
+        }
+        other => panic!("expected Welcome for B, got {other:?}"),
+    }
+
+    // Non-host HostCommand must return Error(403).
+    client_b
+        .send(&ClientMsg::HostCommand(HostAction::AddLaika))
+        .await;
+    loop {
+        match client_b.recv().await {
+            ServerMsg::Error { code, .. } => {
+                assert_eq!(code, 403);
+                break;
+            }
+            ServerMsg::LobbyUpdate { .. } => continue,
+            other => panic!("expected Error(403) for non-host, got {other:?}"),
+        }
+    }
+
+    // Host updates config (with out-of-range values to verify clamping), sets ready, adds Laika, starts match.
+    client_a
+        .send(&ClientMsg::HostCommand(HostAction::SetConfig(RoomConfig {
+            max_tanks: 99,
+            max_bullets: 99,
+            use_smooth_collision: true,
+            crate_max: 99,
+            crate_interval_mult: 1.0,
+        })))
+        .await;
+    client_a.send(&ClientMsg::SetReady { ready: true }).await;
+    client_b.send(&ClientMsg::SetReady { ready: true }).await;
+    client_a
+        .send(&ClientMsg::HostCommand(HostAction::AddLaika))
+        .await;
+    client_a
+        .send(&ClientMsg::HostCommand(HostAction::StartMatch {
+            seed: Some(4399),
+        }))
+        .await;
+
+    let mut start_a: Option<MatchStartInfo> = None;
+    let mut start_b: Option<MatchStartInfo> = None;
+    let mut saw_clamped_config = false;
+    while start_a.is_none() {
+        match client_a.recv().await {
+            ServerMsg::LobbyUpdate { config, .. } => {
+                if config.max_tanks == 8 && config.max_bullets == 10 && config.crate_max == 10 {
+                    saw_clamped_config = true;
+                }
+            }
+            ServerMsg::MatchStart(info) => start_a = Some(info),
+            other => panic!("unexpected msg for A before MatchStart: {other:?}"),
+        }
+    }
+    assert!(saw_clamped_config, "SetConfig clamping should be observed");
+
+    while start_b.is_none() {
+        match client_b.recv().await {
+            ServerMsg::LobbyUpdate { .. } => continue,
+            ServerMsg::MatchStart(info) => start_b = Some(info),
+            other => panic!("unexpected msg for B before MatchStart: {other:?}"),
+        }
+    }
+
+    let info_a = start_a.unwrap();
+    let info_b = start_b.unwrap();
+    assert_eq!(info_a.seed, 4399);
+    assert_eq!(info_a.tank_count, 3);
+    assert_eq!(info_a.your_slot, Some(0));
+    assert_eq!(info_b.your_slot, Some(1));
+    assert_eq!(info_a.seat_names[2], "Laika-1");
+
+    // Ping/Pong check during active match.
+    client_a
+        .send(&ClientMsg::Ping {
+            client_time_ms: 987_654,
+        })
+        .await;
+
+    let mut battle_a = Battle::new_random_round_with_options(
+        usize::from(info_a.tank_count),
+        info_a.options,
+        info_a.fixed_maze,
+        info_a.seed,
+    )
+    .expect("init battle A");
+    let mut battle_b = Battle::new_random_round_with_options(
+        usize::from(info_b.tank_count),
+        info_b.options,
+        info_b.fixed_maze,
+        info_b.seed,
+    )
+    .expect("init battle B");
+
+    let mut saw_pong = false;
+    let mut verified_tick25_a = false;
+    let mut verified_tick25_b = false;
+
+    let mut tick_a = 0u64;
+    let mut tick_b = 0u64;
+    while tick_a < 30 || tick_b < 30 {
+        if tick_a <= tick_b && tick_a < 30 {
+            let inp_a = encode_input_byte(TankInput {
+                forward: tick_a % 3 != 0,
+                backward: false,
+                left: tick_a % 5 == 0,
+                right: false,
+                fire: tick_a == 4 || tick_a == 12,
+            });
+            client_a
+                .send(&ClientMsg::InputTick {
+                    tick: tick_a,
+                    input_byte: inp_a,
+                    client_checksum: None,
+                })
+                .await;
+
+            match client_a.recv().await {
+                ServerMsg::Pong { client_time_ms, .. } => {
+                    assert_eq!(client_time_ms, 987_654);
+                    saw_pong = true;
+                }
+                ServerMsg::TickBroadcast(frame) => {
+                    assert_eq!(frame.inputs.len(), 3);
+                    let stepped = step_local(&mut battle_a, &frame.inputs);
+                    assert_eq!(stepped, frame.tick);
+                    tick_a = frame.tick;
+                    if frame.tick == 25 {
+                        assert_eq!(
+                            frame.server_checksum,
+                            Some(battle_a.state_checksum()),
+                            "Client A tick-25 checksum must match server bit-exact"
+                        );
+                        verified_tick25_a = true;
+                    }
+                }
+                ServerMsg::LobbyUpdate { .. } => {}
+                other => panic!("unexpected msg for A during match: {other:?}"),
+            }
+        } else {
+            let inp_b = encode_input_byte(TankInput {
+                forward: tick_b % 2 == 0,
+                backward: false,
+                left: false,
+                right: tick_b % 4 == 0,
+                fire: tick_b == 7,
+            });
+            client_b
+                .send(&ClientMsg::InputTick {
+                    tick: tick_b,
+                    input_byte: inp_b,
+                    client_checksum: None,
+                })
+                .await;
+
+            match client_b.recv().await {
+                ServerMsg::TickBroadcast(frame) => {
+                    assert_eq!(frame.inputs.len(), 3);
+                    let stepped = step_local(&mut battle_b, &frame.inputs);
+                    assert_eq!(stepped, frame.tick);
+                    tick_b = frame.tick;
+                    if frame.tick == 25 {
+                        assert_eq!(
+                            frame.server_checksum,
+                            Some(battle_b.state_checksum()),
+                            "Client B tick-25 checksum must match server bit-exact"
+                        );
+                        verified_tick25_b = true;
+                    }
+                }
+                ServerMsg::LobbyUpdate { .. } => {}
+                other => panic!("unexpected msg for B during match: {other:?}"),
+            }
+        }
+    }
+
+    assert!(saw_pong, "must receive Pong for Ping");
+    assert!(verified_tick25_a, "Client A must verify tick-25 checksum");
+    assert!(verified_tick25_b, "Client B must verify tick-25 checksum");
+    assert_eq!(battle_a.state_checksum(), battle_b.state_checksum());
+
+    client_a.close().await;
+    client_b.close().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn disconnect_and_reconnect_reclaims_exact_original_seat_and_syncs_state() {
+    let server = spawn_server(ServerConfig {
+        bind_addr: "127.0.0.1:0".to_string(),
+        max_rooms: 8,
+        tick_hz: 25,
+    })
+    .await
+    .expect("spawn server");
+    let url = server.ws_url();
+
+    let mut client_a = TestClient::connect(&url).await;
+    let mut client_b = TestClient::connect(&url).await;
+
+    // Client A joins slot 0 and saves its reconnect_token.
+    client_a
+        .send(&ClientMsg::JoinRoom {
+            room_id: "reclaim-room".to_string(),
+            player_name: "ReclaimA".to_string(),
+            role: SeatRole::Human,
+            reconnect_token: None,
+        })
+        .await;
+    let token_a = match client_a.recv().await {
+        ServerMsg::Welcome {
+            your_slot,
+            reconnect_token,
+            is_host,
+            ..
+        } => {
+            assert_eq!(your_slot, Some(0));
+            assert!(is_host);
+            assert_ne!(reconnect_token, 0);
+            reconnect_token
+        }
+        other => panic!("expected Welcome for A, got {other:?}"),
+    };
+
+    // Client B joins slot 1.
+    client_b
+        .send(&ClientMsg::JoinRoom {
+            room_id: "reclaim-room".to_string(),
+            player_name: "SteadyB".to_string(),
+            role: SeatRole::Human,
+            reconnect_token: None,
+        })
+        .await;
+    match client_b.recv().await {
+        ServerMsg::Welcome { your_slot, .. } => assert_eq!(your_slot, Some(1)),
+        other => panic!("expected Welcome for B, got {other:?}"),
+    }
+
+    // Start match.
+    client_a
+        .send(&ClientMsg::HostCommand(HostAction::StartMatch {
+            seed: Some(2026),
+        }))
+        .await;
+
+    let info_a = loop {
+        match client_a.recv().await {
+            ServerMsg::MatchStart(info) => break info,
+            ServerMsg::LobbyUpdate { .. } => continue,
+            other => panic!("unexpected msg for A: {other:?}"),
+        }
+    };
+    let info_b = loop {
+        match client_b.recv().await {
+            ServerMsg::MatchStart(info) => break info,
+            ServerMsg::LobbyUpdate { .. } => continue,
+            other => panic!("unexpected msg for B: {other:?}"),
+        }
+    };
+
+    let mut battle_a = Battle::new_random_round_with_options(
+        usize::from(info_a.tank_count),
+        info_a.options,
+        info_a.fixed_maze,
+        info_a.seed,
+    )
+    .expect("battle A");
+    let mut battle_b = Battle::new_random_round_with_options(
+        usize::from(info_b.tank_count),
+        info_b.options,
+        info_b.fixed_maze,
+        info_b.seed,
+    )
+    .expect("battle B");
+
+    // Step 15 live ticks with both A and B connected.
+    let drive_a = encode_input_byte(TankInput {
+        forward: true,
+        backward: false,
+        left: true,
+        right: false,
+        fire: false,
+    });
+    client_a
+        .send(&ClientMsg::InputTick {
+            tick: 0,
+            input_byte: drive_a,
+            client_checksum: None,
+        })
+        .await;
+
+    while battle_a.tick() < 15 || battle_b.tick() < 15 {
+        if battle_a.tick() < 15 {
+            if let ServerMsg::TickBroadcast(frame) = client_a.recv().await {
+                assert_eq!(step_local(&mut battle_a, &frame.inputs), frame.tick);
+            }
+        }
+        if battle_b.tick() < 15 {
+            if let ServerMsg::TickBroadcast(frame) = client_b.recv().await {
+                assert_eq!(step_local(&mut battle_b, &frame.inputs), frame.tick);
+            }
+        }
+    }
+
+    // Client A disconnects at tick 15!
+    client_a.close().await;
+
+    // Server continues 10 ticks (to tick 25); Client B observes LobbyUpdate with seat 0 disconnected + host transfer.
+    let mut saw_disconnect_update = false;
+    let mut saw_neutral_slot0 = false;
+    let mut tick25_checksum = None;
+    while battle_b.tick() < 25 {
+        match client_b.recv().await {
+            ServerMsg::LobbyUpdate {
+                host_slot, seats, ..
+            } => {
+                if seats[0].occupied && !seats[0].connected {
+                    saw_disconnect_update = true;
+                    assert_eq!(host_slot, Some(1), "host must transfer cleanly to Client B");
+                }
+            }
+            ServerMsg::TickBroadcast(frame) => {
+                if saw_disconnect_update {
+                    assert_eq!(
+                        frame.inputs[0], 0,
+                        "disconnected slot 0 must hold neutral input 0"
+                    );
+                    saw_neutral_slot0 = true;
+                }
+                assert_eq!(step_local(&mut battle_b, &frame.inputs), frame.tick);
+                if frame.tick == 25 {
+                    assert_eq!(frame.server_checksum, Some(battle_b.state_checksum()));
+                    tick25_checksum = frame.server_checksum;
+                }
+            }
+            other => panic!("unexpected msg for B while A disconnected: {other:?}"),
+        }
+    }
+    assert!(saw_disconnect_update, "must observe seat 0 disconnect");
+    assert!(saw_neutral_slot0, "must observe neutral input for disconnected seat 0");
+    assert!(tick25_checksum.is_some());
+
+    // Client A reconnects with original reconnect_token and reclaims exact slot 0!
+    let mut client_a_re = TestClient::connect(&url).await;
+    client_a_re
+        .send(&ClientMsg::JoinRoom {
+            room_id: "reclaim-room".to_string(),
+            player_name: "ReclaimA".to_string(),
+            role: SeatRole::Human,
+            reconnect_token: Some(token_a),
+        })
+        .await;
+
+    // Expect Welcome -> MatchStart -> StateSnapshot in exact order.
+    match client_a_re.recv().await {
+        ServerMsg::Welcome {
+            your_slot,
+            reconnect_token,
+            seats,
+            ..
+        } => {
+            assert_eq!(your_slot, Some(0), "must reclaim exact original slot 0");
+            assert_eq!(reconnect_token, token_a);
+            assert!(seats[0].occupied && seats[0].connected);
+        }
+        other => panic!("expected Welcome on reconnect, got {other:?}"),
+    }
+
+    match client_a_re.recv().await {
+        ServerMsg::MatchStart(info) => {
+            assert_eq!(info.your_slot, Some(0), "MatchStart must carry reclaimed slot 0");
+            assert_eq!(info.seed, 2026);
+        }
+        other => panic!("expected MatchStart on reconnect, got {other:?}"),
+    }
+
+    let (snap_tick, snap_bytes) = match client_a_re.recv().await {
+        ServerMsg::StateSnapshot { tick, state_bytes } => (tick, state_bytes),
+        other => panic!("expected StateSnapshot on reconnect, got {other:?}"),
+    };
+    let mut battle_a_re =
+        Battle::from_state_bytes(&snap_bytes).expect("decode reconnect StateSnapshot");
+    assert_eq!(battle_a_re.tick(), snap_tick);
+    assert!(
+        snap_tick >= 25 && snap_tick <= 30,
+        "reconnect snapshot tick {snap_tick} should leave >= 20 ticks before tick 50"
+    );
+
+    // Client A immediately resumes sending input commands; verify they take effect and tick-50 checksum matches bit-exact!
+    let resumed_input = encode_input_byte(TankInput {
+        forward: true,
+        backward: false,
+        left: false,
+        right: true,
+        fire: true,
+    });
+    client_a_re
+        .send(&ClientMsg::InputTick {
+            tick: snap_tick,
+            input_byte: resumed_input,
+            client_checksum: None,
+        })
+        .await;
+
+    let mut saw_resumed_input = false;
+    let mut tick50_a = None;
+    let mut tick50_b = None;
+
+    while battle_a_re.tick() < 50 || battle_b.tick() < 50 {
+        if battle_a_re.tick() < 50 {
+            match client_a_re.recv().await {
+                ServerMsg::TickBroadcast(frame) => {
+                    if frame.tick > battle_a_re.tick() {
+                        if frame.inputs[0] == resumed_input {
+                            saw_resumed_input = true;
+                        }
+                        assert_eq!(step_local(&mut battle_a_re, &frame.inputs), frame.tick);
+                        if frame.tick == 50 {
+                            assert_eq!(
+                                frame.server_checksum,
+                                Some(battle_a_re.state_checksum()),
+                                "reconnected Client A must match tick-50 checksum bit-exact"
+                            );
+                            tick50_a = frame.server_checksum;
+                        }
+                    }
+                }
+                ServerMsg::LobbyUpdate { .. } => {}
+                other => panic!("unexpected msg for reconnected A: {other:?}"),
+            }
+        }
+        if battle_b.tick() < 50 {
+            match client_b.recv().await {
+                ServerMsg::TickBroadcast(frame) => {
+                    assert_eq!(step_local(&mut battle_b, &frame.inputs), frame.tick);
+                    if frame.tick == 50 {
+                        assert_eq!(
+                            frame.server_checksum,
+                            Some(battle_b.state_checksum()),
+                            "Client B must match tick-50 checksum bit-exact"
+                        );
+                        tick50_b = frame.server_checksum;
+                    }
+                }
+                ServerMsg::LobbyUpdate { .. } => {}
+                other => panic!("unexpected msg for B: {other:?}"),
+            }
+        }
+    }
+
+    assert!(
+        saw_resumed_input,
+        "reconnected Client A input commands must resume immediately"
+    );
+    assert!(tick50_a.is_some());
+    assert_eq!(tick50_a, tick50_b);
+    assert_eq!(battle_a_re.state_checksum(), battle_b.state_checksum());
+
+    client_a_re.close().await;
+    client_b.close().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn desync_self_healing_and_late_join_spectator_snapshot() {
+    let server = spawn_server(ServerConfig {
+        bind_addr: "127.0.0.1:0".to_string(),
+        max_rooms: 8,
+        tick_hz: 25,
+    })
+    .await
+    .expect("spawn server");
+    let url = server.ws_url();
+
+    let mut host = TestClient::connect(&url).await;
+    host.send(&ClientMsg::JoinRoom {
+        room_id: "heal-room".to_string(),
+        player_name: "SoloHost".to_string(),
+        role: SeatRole::Human,
+        reconnect_token: None,
+    })
+    .await;
+    match host.recv().await {
+        ServerMsg::Welcome {
+            your_slot, is_host, ..
+        } => {
+            assert_eq!(your_slot, Some(0));
+            assert!(is_host);
+        }
+        other => panic!("expected Welcome, got {other:?}"),
+    }
+
+    // Solo host starts match -> server must auto-add 1 ServerLaika so tank_count == 2!
+    host.send(&ClientMsg::HostCommand(HostAction::StartMatch {
+        seed: Some(777),
+    }))
+    .await;
+
+    let start_info = loop {
+        match host.recv().await {
+            ServerMsg::MatchStart(info) => break info,
+            ServerMsg::LobbyUpdate { .. } => continue,
+            other => panic!("expected MatchStart, got {other:?}"),
+        }
+    };
+    assert_eq!(start_info.tank_count, 2, "solo StartMatch must auto-add 1 ServerLaika");
+    assert_eq!(start_info.seat_names[1], "Laika-1");
+
+    // Advance 5 live ticks.
+    let mut host_tick = 0u64;
+    while host_tick < 5 {
+        if let ServerMsg::TickBroadcast(frame) = host.recv().await {
+            host_tick = frame.tick;
+        }
+    }
+
+    // Send deliberately wrong client_checksum for tick 5 -> triggers immediate StateSnapshot!
+    host.send(&ClientMsg::InputTick {
+        tick: 5,
+        input_byte: 1,
+        client_checksum: Some(0xDEAD_BEEF_CAFE_BABE),
+    })
+    .await;
+
+    let mut healed_snap = None;
+    for _ in 0..10 {
+        match host.recv().await {
+            ServerMsg::StateSnapshot { tick, state_bytes } => {
+                let decoded =
+                    Battle::from_state_bytes(&state_bytes).expect("decode self-heal snapshot");
+                assert_eq!(decoded.tick(), tick);
+                assert!(tick >= 5);
+                healed_snap = Some(decoded);
+                break;
+            }
+            ServerMsg::TickBroadcast(_) => continue,
+            other => panic!("unexpected msg waiting for self-heal snapshot: {other:?}"),
+        }
+    }
+    assert!(healed_snap.is_some(), "bad client_checksum must trigger auto StateSnapshot");
+
+    // Explicit RequestSnapshot also works.
+    host.send(&ClientMsg::RequestSnapshot { from_tick: 0 }).await;
+    let mut requested_snap = false;
+    for _ in 0..10 {
+        match host.recv().await {
+            ServerMsg::StateSnapshot { tick, state_bytes } => {
+                let decoded =
+                    Battle::from_state_bytes(&state_bytes).expect("decode requested snapshot");
+                assert_eq!(decoded.tick(), tick);
+                requested_snap = true;
+                break;
+            }
+            ServerMsg::TickBroadcast(_) => continue,
+            other => panic!("unexpected msg waiting for requested snapshot: {other:?}"),
+        }
+    }
+    assert!(requested_snap, "RequestSnapshot must return StateSnapshot");
+
+    // Mid-match late-join spectator connects -> receives Welcome + MatchStart(None) + StateSnapshot.
+    let mut spectator = TestClient::connect(&url).await;
+    spectator
+        .send(&ClientMsg::JoinRoom {
+            room_id: "heal-room".to_string(),
+            player_name: "LateSpec".to_string(),
+            role: SeatRole::Spectator,
+            reconnect_token: None,
+        })
+        .await;
+
+    match spectator.recv().await {
+        ServerMsg::Welcome {
+            your_slot, is_host, ..
+        } => {
+            assert_eq!(your_slot, None);
+            assert!(!is_host);
+        }
+        other => panic!("expected Welcome for spectator, got {other:?}"),
+    }
+    match spectator.recv().await {
+        ServerMsg::MatchStart(info) => {
+            assert_eq!(info.your_slot, None);
+            assert_eq!(info.tank_count, 2);
+            assert_eq!(info.seed, 777);
+        }
+        other => panic!("expected MatchStart for spectator, got {other:?}"),
+    }
+    let (spec_snap_tick, spec_bytes) = match spectator.recv().await {
+        ServerMsg::StateSnapshot { tick, state_bytes } => (tick, state_bytes),
+        other => panic!("expected StateSnapshot for spectator, got {other:?}"),
+    };
+    let mut spec_battle =
+        Battle::from_state_bytes(&spec_bytes).expect("decode spectator snapshot");
+    assert_eq!(spec_battle.tick(), spec_snap_tick);
+
+    // Step spectator to next checksum boundary (tick 25) and verify bit-exact sync!
+    let target_tick = ((spec_snap_tick / 25) + 1) * 25;
+    let mut spec_verified = false;
+    while spec_battle.tick() < target_tick {
+        if let ServerMsg::TickBroadcast(frame) = spectator.recv().await {
+            if frame.tick > spec_battle.tick() {
+                assert_eq!(step_local(&mut spec_battle, &frame.inputs), frame.tick);
+                if frame.tick == target_tick {
+                    assert_eq!(
+                        frame.server_checksum,
+                        Some(spec_battle.state_checksum()),
+                        "late-join spectator must stay bit-exact at tick {target_tick}"
+                    );
+                    spec_verified = true;
+                }
+            }
+        }
+    }
+    assert!(spec_verified);
+
+    // Host triggers RestartRound -> both host and spectator receive StateSnapshot on round 2!
+    host.send(&ClientMsg::HostCommand(HostAction::RestartRound))
+        .await;
+
+    let mut host_round2_sum = None;
+    for _ in 0..128 {
+        match host.recv().await {
+            ServerMsg::StateSnapshot { state_bytes, .. } => {
+                let b = Battle::from_state_bytes(&state_bytes).expect("decode host restart snap");
+                if b.round_number() == 2 {
+                    host_round2_sum = Some(b.state_checksum());
+                    break;
+                }
+            }
+            ServerMsg::TickBroadcast(_) => continue,
+            other => panic!("unexpected msg for host on RestartRound: {other:?}"),
+        }
+    }
+
+    let mut spec_round2_sum = None;
+    for _ in 0..128 {
+        match spectator.recv().await {
+            ServerMsg::StateSnapshot { state_bytes, .. } => {
+                let b = Battle::from_state_bytes(&state_bytes).expect("decode spec restart snap");
+                if b.round_number() == 2 {
+                    spec_round2_sum = Some(b.state_checksum());
+                    break;
+                }
+            }
+            ServerMsg::TickBroadcast(_) => continue,
+            other => panic!("unexpected msg for spectator on RestartRound: {other:?}"),
+        }
+    }
+
+    assert!(host_round2_sum.is_some(), "host must receive round-2 RestartRound snapshot");
+    assert_eq!(
+        host_round2_sum, spec_round2_sum,
+        "host and spectator must snap to bit-exact same round-2 state"
+    );
+
+    host.close().await;
+    spectator.close().await;
+    server.shutdown().await;
+}
+
+#[test]
+fn headless_4p_and_8p_pure_4399_tick_latency_and_bandwidth() {
+    const TICKS: usize = 250;
+
+    for total_tanks in [4u8, 8u8] {
+        let mut room =
+            Room::new_headless_benchmark(total_tanks, 4399).expect("create benchmark room");
+        let mut total_elapsed = Duration::ZERO;
+        let mut max_tick = Duration::ZERO;
+        let mut total_bytes: usize = 0;
+
+        for tick in 0..TICKS {
+            let human_input = encode_input_byte(TankInput {
+                forward: tick % 3 != 0,
+                backward: false,
+                left: tick % 7 < 2,
+                right: tick % 11 == 0,
+                fire: tick % 13 == 0,
+            });
+            room.set_slot_input(0, human_input);
+
+            let t0 = Instant::now();
+            let wire_bytes = room
+                .step_headless_tick()
+                .expect("headless tick must produce TickBroadcast");
+            let dt = t0.elapsed();
+
+            total_elapsed += dt;
+            if dt > max_tick {
+                max_tick = dt;
+            }
+            total_bytes += wire_bytes.len();
+
+            // Verify every broadcast frame decodes cleanly.
+            match ServerMsg::decode(&wire_bytes).expect("decode broadcast") {
+                ServerMsg::TickBroadcast(frame) => {
+                    assert_eq!(frame.inputs.len(), usize::from(total_tanks));
+                    assert_eq!(frame.tick, (tick + 1) as u64);
+                }
+                other => panic!("expected TickBroadcast, got {other:?}"),
+            }
+        }
+
+        let avg_tick_ms = total_elapsed.as_secs_f64() * 1000.0 / TICKS as f64;
+        let max_tick_ms = max_tick.as_secs_f64() * 1000.0;
+        let avg_bytes = total_bytes as f64 / TICKS as f64;
+        let kbps_25hz = avg_bytes * 25.0 * 8.0 / 1000.0;
+
+        println!(
+            "[PURE-4399 {}P BENCH] ticks={} avg_tick={:.3} ms max_tick={:.3} ms avg_broadcast={:.2} B/tick bandwidth={:.3} kbps @25Hz",
+            total_tanks, TICKS, avg_tick_ms, max_tick_ms, avg_bytes, kbps_25hz
+        );
+
+        assert!(
+            avg_tick_ms < 40.0,
+            "{total_tanks}P avg tick {avg_tick_ms:.3} ms must stay well below 40 ms 25Hz budget"
+        );
+        assert!(
+            avg_bytes <= 26.0,
+            "{total_tanks}P avg broadcast {avg_bytes:.2} B/tick exceeded ultra-compact budget"
+        );
+    }
+}
