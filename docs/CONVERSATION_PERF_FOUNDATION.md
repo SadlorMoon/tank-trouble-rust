@@ -2138,3 +2138,339 @@ Release 版 `tank_server.exe` 与 `tank_debug_app.exe` 均已零警告编出！�
 ## [243] 助手 (2026-12-04T13:07:55Z)
 
 发现 `docs/CONVERSATION_PERF_FOUNDATION.md` 同步脚本因 JSON 字段结构不同未提取到消息，正在查看 `transcript.jsonl` 实际字段结构并立即修正后补推。
+
+
+## [244] 助手 (2026-12-04T13:08:56Z)
+
+已将路线 1（远程联机与模式 A Bot 桥）与路线 3（WASM 网页触屏端）的全部代码、一键启动脚本及 243 条完整对话记录推送至 `origin/dev-arena`（`08ada3e`），正在更新最终清单。
+
+
+## [245] 助手 (2026-12-04T13:09:04Z)
+
+**路线 1（远程联机服务端 + 桌面端联机与模式 A 本地 SDK Bot 远程接入桥）+ 路线 3（WASM 网页触屏端）** 已按「Wave 0 ➔ 3 并行 Neon High 子代理 ➔ Wave 2 一次性全量验收」架构全部完成并推送至 `origin/dev-arena`（最新提交 `08ada3e`）。
+
+---
+
+### 1. 本次交付总览
+
+- **Wave 0 — 跨平台状态快照与二进制联机契约 (`91957b5`)**
+  - `tank_core` 新增零依赖确定性二进制状态快照编解码：[state_codec.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/state_codec.rs)、[battle.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/battle.rs)（`Battle::to_state_bytes` / `Battle::from_state_bytes`，6 坦克全武器往返后连续 100 tick FNV-1a 校验和 100% 比特一致）。
+  - 新增纯 Rust 跨平台（Native + `wasm32`）二进制协议 crate：[lib.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_net/src/lib.rs)（1 字节/玩家/tick 紧凑操作帧、`TeamPing` 信号、房间大厅/开局/失步自愈快照与 RTT 测速）。
+
+- **Wave 1A — 轻量级 25Hz 权威 WebSocket 联机服务端 (`crates/tank_server`)**
+  - [lib.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_server/src/lib.rs)、[room.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_server/src/room.rs)、[main.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_server/src/main.rs)、[integration.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_server/tests/integration.rs)。
+  - 支持多房间、房主自动转移、服务端 Laika AI 填充、队内 `TeamPing` 严格阵营隔离（FFA 清空、敌队不可见、观战可见）、64 tick 校验和环形缓冲自动失步检测与 `StateSnapshot` 自愈、中途观战/断线重连瞬间同步。
+  - **实测性能与带宽**：8P（4 人+4 AI）单 tick 平均 **0.417 ms** / 全房下行 **44.0 kbps**；16P（8 人+8 AI）单 tick 平均 **0.821 ms**（25Hz 预算 40 ms）/ 全房下行 **131.6 kbps（~0.13 Mbps）**。
+
+- **Wave 1B — 桌面端非阻塞联机客户端 & 模式 A 本地 SDK Bot 远程桥 (`crates/tank_debug_app`)**
+  - [net_client.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/net_client.rs)、[main.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/main.rs)、[hud.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/render/hud.rs)。
+  - 独立后台线程收发 WebSocket，120Hz 渲染循环完全非阻塞（纯 `try_recv()`）。
+  - 新增 `--connect`、`--room`、`--name`、`--net-team`、`--spectate`、`--host-start`、`--add-laika`、`--headless-net <ticks>`；搭配 `--bot "<cmd>"` 即开启 **模式 A 本地 SDK Bot 远程接入**（本地跑 Python/任意语言 Bot，网络只发 1 字节动作 + 队内信号）。
+
+- **Wave 1C — 零外置 CLI 依赖 WASM 引擎 + HTML5/手机触屏端 (`crates/tank_wasm` & `web/`)**
+  - [lib.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_wasm/src/lib.rs)、[local.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_wasm/src/local.rs)、[replay.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_wasm/src/replay.rs)、[net.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_wasm/src/net.rs)、[json.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_wasm/src/json.rs)。
+  - 发布版 [tank_wasm.wasm](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/tank_wasm.wasm) 仅 **470 KB**，已预编译放入 `web/`。
+  - 前端 [index.html](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/index.html)、[app.js](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/app.js)、[style.css](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/style.css)、[serve.py](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/serve.py)：支持 **本地对战 Laika / 浏览器在线联机（与桌面端及 Bot 同房互通）/ 拖拽 `.ttrep` 回放工坊**；移动端内置 **左手全向虚拟摇杆（严格按 10°/tick 映射为 5 键，保证公平手感）+ 可切 5 键面板 + 右手开火键**。
+
+---
+
+### 2. Wave 2 一次性全量验收结果
+
+| 验收项 | 结果 |
+| --- | --- |
+| `cargo test --workspace`（全部 9 个 crate + 6 条 4399 黄金哈希） | **全部 PASS，0 warnings，0 回归** |
+| Release 编译（`tank_server`、`tank_debug_app`、`tank_wasm.wasm`） | **PASS，0 warnings** |
+| **三端真实跨进程同房联机 E2E 实测** | `tank_server.exe` + 桌面 Mode A Python `striker_bot.py`（120 tick，0 失步）+ 桌面观战端（60 tick，0 失步，11ms RTT）+ `web/tank_wasm.wasm` 实时联机（35 tick，0 失步）+ 真实 8 坦克 3639 tick `.ttrep` WASM 解析寻址 **全部通过** |
+| 120Hz RenderBench（16P `--demo-weapons`） | `9.04 ms/f`（110.7 FPS），`sim=0.64 ms/tick` |
+| `python tools/visual_qa.py --release` | **3/3 动态视觉回归胶片 PASS** |
+
+---
+
+### 3. 你在自己电脑上 `git pull` 后的一键体验脚本
+
+- **启动权威联机服务器**：双击 [Start_Net_Server.cmd](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/Start_Net_Server.cmd)（监听 `ws://0.0.0.0:18080`）
+- **启动桌面 120Hz 联机客户端**：双击 [Start_Net_Client.cmd](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/Start_Net_Client.cmd)（房主在大厅按 `B` 加 Laika、`Enter/Space` 开局、局内 `R` 重开回合）
+- **启动网页 / 手机触屏端（免编译，开箱即用）**：双击 [Start_Web_Client.cmd](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/Start_Web_Client.cmd)，电脑打开 `http://127.0.0.1:8080`，同一 Wi-Fi 手机打开 `http://<你电脑局域网IP>:8080` 即可直接试玩或连入同一个 `ws://<你电脑IP>:18080` 房间和桌面端同场对战！
+- 如需修改 WASM 后重编，运行 [build_wasm.cmd](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/tools/build_wasm.cmd)。
+
+---
+
+### 4. 已登记待办（等你实测反馈后下一轮优先修复）
+
+上次你提到的路线 2 三个体验问题均已完整记录，随时可修：
+1. **6v2 实时观战卡顿**：将 `decide_batch_with_pings` 移出主渲染线程（异步后台收集 Bot 决策），避免 6 个 Python 进程同步阻塞 120Hz GUI。
+2. **开启通信后 Bot 畏手畏脚 / 抽搐**：调优黑盒样板 Bot 与 Laika 友伤避让/信号权重，加滞回防抖消除原地抽搐。
+3. **屏幕指令气泡太频繁、观感杂乱**：增加同队同类型信号聚合/显示节流冷却与快捷键一键开关。
+
+等你拉下来试完联机端和网页触屏端，把这三项和联机/网页端发现的细节一起告诉我，我统一一轮修顺！
+
+
+## [246] 用户 (2026-12-04T13:26:22Z)
+
+<USER_REQUEST>
+待办的不要管，继续推进大方向上的功能，继续规划，三个子代理分多次推进，因为我会有很长一段时间不在电脑前盯着，我要你全自动无人值守推进，重新阅读我最开始想做这个项目时的愿景，然后分多次推进，直到全部做完我再来看效果纠正，开始规划
+</USER_REQUEST>
+<ADDITIONAL_METADATA>
+The current local time is: 2026-12-04T21:26:22+08:00.
+</ADDITIONAL_METADATA>
+
+
+## [247] 助手 (2026-12-04T13:26:22Z)
+
+先重新通读项目最初的愿景与架构规划文档，梳理哪些核心目标已经落地、哪些大方向尚未完成，再据此制定分波次、每波 3 个并行子代理的全自动无人值守推进规划。
+
+
+## [248] 助手 (2026-12-04T13:26:34Z)
+
+我已重新通读你最初的项目愿景文档（[坦克动荡项目_文件位置与目标要点导出.md](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/docs/坦克动荡项目_文件位置与目标要点导出.md) 与 [AI竞技场架构规划.md](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/docs/AI竞技场架构规划.md)）。
+
+对照你的原始长远目标——**「保留 4399 原生手感 + 高性能可训练 + 人类与 AI 信息公平同台 + 自定义显示与超级观赏性 + 多命/团队/多道具 + 合理天梯 + 实时大模型 & 离线代码双赛道 + Win/Web/Android 跨平台全开源」**——目前基座、路线 1（联机）、路线 2（SDK 与回放）、路线 3（WASM 网页触屏）已完成，剩余的所有大方向核心拼图规划为 **3 个连续大波次（Super-Wave A ➔ B ➔ C）**，每波继续采用「主代理 Wave X.0 契约锁定 ➔ **3 个并行 `self` (Neon High) 子代理** ➔ Wave X.2 一次性全量验收并立刻 Commit + Push」的断点安全模式推进。
+
+---
+
+### Super-Wave A：玩法深度进化 + 残局分叉接管 + 声明式主题与超级观战层
+> 对应原愿景：Section E（自定义显示/超级观赏图层）、Section F（残局分叉挑战）、Section H（多命/对称团队图/空投/新装备/缩圈）。**红线：所有扩展均只在 `ArenaBalanced`/显式选项下生效，4399 原版模式零改动，6 条黄金哈希 100% 锁死。**
+
+- **A0（主代理共享契约）**：在 `tank_core` 扩展多命安全点复活（`lives: 1..=5` + 2s 无敌闪烁）、团队对称迷宫与半区出生（`MazeSymmetry::None | MirrorX | Point180`）、高价值空投箱（3s 落点预告圈）、`EquipmentKind::ElectroShield`（电击/脉冲反制）、地雷数量上限/限时自毁、可选僵局缩圈（`StormZone`），并同步升级 `state_codec.rs` 与 `RenderSnapshot`。
+- **A1（3 个并行子代理）**：
+  - **A1-1（Core AI & Arena Engineer）**：升级 `tank_ai`（`LaikaBot` 适配多命无敌期、避开缩圈、争夺空投、使用电击盾）与 `tank_arena`（新增 `--lives`/`--symmetry`/`--airdrop`/`--storm`、`.telemetry.json` 阵亡前 2 秒局部复盘快照、支持 Bot 可选 `"thought"` 思维链字段）。
+  - **A1-2（Desktop Visual & Takeover Engineer）**：在 `tank_debug_app` 落地新机制特效、**残局分叉挑战**（回放任意帧按热键选择存活坦克，瞬间接管该残局继续实操）、**声明式视觉主题包**（`themes/*.json` 内置 Classic 4399 / Neon Cyber / Tactical Blueprint / Esports 四套皮肤，只改渲染绝不碰 Hitbox）、以及仅观战/回放解锁的**超级观赏图层**（多跳弹道预测、危险热力图、AI 思维链弹幕）。
+  - **A1-3（WASM & PWA Web Engineer）**：将上述新机制渲染、**网页端一键残局接管**、主题切换同步至 `tank_wasm` 与 `web/`，并补齐移动端 **PWA** 能力（`manifest.json` + Service Worker 离线本地对战 + 全屏横屏适配 + 开火/命中震动反馈）。
+- **A2（统一验收 & 推送）**：全工作区单测 + 6/6 黄金哈希 + 4399 视觉 QA + 重编 `web/tank_wasm.wasm` + 提交推送。
+
+---
+
+### Super-Wave B：四赛道天梯排位系统 + 守门员试炼 + 网页排行榜大厅 + 大模型实时对战
+> 对应原愿景：Section F（模式一：大模型实时操控 + 思维链弹幕）、Section G（守门员试炼、镜像换边 BO2N、Glicko-2 / OpenSkill 四赛道天梯、`.ttrep` 服务端防作弊验真）。
+
+- **B0（主代理共享契约）**：注册 `crates/tank_ladder`，锁定天梯数据模型与 `tank_server` REST/WebSocket 接口契约。
+- **B1（3 个并行子代理）**：
+  - **B1-1（Ladder & Rating Engine Engineer）**：实现 `crates/tank_ladder`：
+    - **Glicko-2**（1v1 / 团队双边）+ **OpenSkill / Plackett-Luce**（4–16 人多人混战），官方 1:1 Laika 锚定 `1500` 分；
+    - **4 条官方赛道**：人类经典榜、纯算法斗蛐蛐榜、拟人人机混战榜（强制 `delay=4`）、团队协作榜（含人+Laika 双排）；
+    - **守门员试炼**（新 Bot 先过 Laika 镜像试炼再入榜）+ **镜像换边 BO2N** 赛制 + **`.ttrep` 确定性重放防作弊验真器**。
+  - **B1-2（Server API & Replay Hub Engineer）**：扩展 `crates/tank_server` 增加轻量 HTTP API（`/api/ladder`、`/api/replays`、`/api/verify-replay`），支持排位联机房（拟人延迟配置 + 自动录制并验真 `.ttrep`）。
+  - **B1-3（Web Leaderboard & Live LLM Arena Engineer）**：
+    - 在 `web/` 新增 **「天梯排行榜 & 精彩回放广场」** 标签页：查看 4 赛道榜单，任意精彩对局一键在浏览器内回放或直接分叉接管；
+    - 实现 **大模型实时操控桥（`tools/llm_agent_bridge.py`）**：兼容 OpenAI / DeepSeek / Gemini / Ollama 接口，每 300–500ms 异步下发微动作计划 + `thought` 思维链弹幕，支持接入 `tank_arena` / 桌面端 / 联机服（含零 API Key 离线 Mock 模式便于全自动回归测试）。
+- **B2（统一验收 & 推送）**：实跑守门员试炼 + 镜像 BO4 天梯赛 + `.ttrep` 服务端验真 + Mock LLM 实时对局 E2E + 全工作区测试 + 提交推送。
+
+---
+
+### Super-Wave C：高速并行 RL 训练引擎 (`tank_rl`) + 神经网络 Bot 闭环 + 全开源分发收官
+> 对应原愿景：Section 二（高性能让 AI 上限更高、Win/Web/Android 全开源）、Section 三（进程内原生高速批量并行训练与自博弈）。
+
+- **C0（主代理共享契约）**：注册纯 Rust 无重型 C++ 依赖的 `crates/tank_rl`，预热工作区依赖。
+- **C1（3 个并行子代理）**：
+  - **C1-1（RL VecEnv & Feature Engineer）**：实现 `crates/tank_rl` 多线程无锁并行 `VecEnv`（支持 16–256 并行环境 + 吞吐量基准）、结构化稠密 `f32` 特征编码（射线探测 + 局部迷宫 + 威胁弹幕/敌人/武器/多命/空投特征）、可配奖励塑形，以及 `< 0.05 ms/tick` 的纯 Rust 轻量神经网络前向推理器。
+  - **C1-2（RL Trainer & Self-Play Bot Engineer）**：内置无 GPU 可跑通的纯 Rust 自博弈训练 CLI（导出轻量策略权重）+ PyTorch/Python 训练桥（`tools/rl_train_example.py`）+ 可直接上竞技场/天梯/联机服的神经网络样板 Bot，完整跑通「批量训练 ➔ 导出权重 ➔ 守门员试炼 ➔ 入榜 ➔ 浏览器观战」闭环。
+  - **C1-3（Open-Source Packaging & Docs Engineer）**：补全开源总览 [README.md](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/README.md) 与 [ARCHITECTURE.md](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/docs/ARCHITECTURE.md)，补充 Android Capacitor / 桌面分发配置脚手架与一键体验脚本（天梯赛、LLM 实时对战、RL 吞吐基准）。
+- **C2（终极全量回归 & 总结报告）**：全工作区所有 crate 回归 + 6/6 4399 黄金哈希 + 120Hz RenderBench + Visual QA + 完整跨模块 E2E + 推送到 `origin/dev-arena`，并生成一份清晰的**最终成果验收文档**等你回来检阅。
+
+---
+
+### 无人值守执行保障
+- **每波次自动持久化**：A / B / C 每完成一波立刻 commit + 同步对话记录 + push 到 `origin/dev-arena`，断电或长任务中断也零丢失。
+- **4C / 4GB 内存护栏**：全流程强制 `CARGO_BUILD_JOBS=2`，每波仅末尾跑一次全量编译和测试。
+- **你上次提到的 3 个 Route 2 手感/体验待办**：严格按你的要求暂不动，留等你回来整体验收时统一精修。
+
+你确认这份规划后，直接回复开始即可；如果想让我更加彻底地无人值守一口气连续推进完 A ➔ B ➔ C 全部三波不中途停顿，也可以直接使用 `/goal` 指令发给我启动！
+
+
+## [249] 用户 (2026-12-04T13:31:38Z)
+
+<USER_REQUEST>
+goal怎么用，我希望这些全部落盘以后你再开始修待办，修好后将整个项目按你在这个电脑上的能力全部自动测试找bug再修一轮后我来验收，给我提示词
+</USER_REQUEST>
+<ADDITIONAL_METADATA>
+The current local time is: 2026-12-04T21:31:38+08:00.
+</ADDITIONAL_METADATA>
+
+
+## [250] 助手 (2026-12-04T13:31:38Z)
+
+### `/goal` 怎么用
+直接在当前对话输入框里**以 `/goal ` 开头**，把下面整段提示词复制进去发送即可。
+`/goal` 会让我在整个超长任务期间保持**无人值守持续推进**——只要还有未完成的波次、未通过的测试或发现的新 Bug，就不会中途停下来等你确认，直到所有目标全部验收通过、推送到 `origin/dev-arena` 并产出最终验收报告才收尾。
+
+---
+
+### 直接复制发送的 `/goal` 提示词
+
+```text
+/goal 在当前仓库 tank-trouble-rust 的 dev-arena 分支上，全自动无人值守连续执行以下 5 个阶段（Wave A → B → C → D → E），直到全部目标完成、全部测试绿灯、所有改动与完整对话记录均已 commit 并 push 到 origin/dev-arena，最后输出一份完整的中文验收报告 Artifact，期间不要中途停下来询问确认：
+
+【全局硬约束】
+1. 4399 原版手感与视觉零回归：Classic4399 物理、RNG、视觉与 6/6 条 FNV-1a 黄金哈希必须 100% 保持比特一致。
+2. 并行与资源纪律：每个大波次采用「主代理 X0 契约锁定与 Cargo.lock 预热 → 3 个文件边界完全隔离的 self (Neon High, inherit) 子代理并行开发 → 主代理 X2 一次性全量验收、commit、同步对话记录并 push」，严禁使用 swarm；全流程强制 CARGO_BUILD_JOBS=2 保护 4C/4GB 内存；本机 GNU 工具链链接 windows-sys 如需 dlltool 适配继续复用 lld-link 包装方案。
+3. 每完成一个大波次立即 commit + 同步 docs/raw_transcript/transcript_perf_foundation.jsonl 与 docs/CONVERSATION_PERF_FOUNDATION.md + push 到 origin/dev-arena，确保全程断点安全。
+
+【阶段 1：Super-Wave A — 玩法深度 + 残局分叉接管 + 声明式主题与超级观战层】
+- A0：tank_core 增量支持多命安全复活(lives 1..=5 + 2s 无敌闪烁)、团队对称迷宫与半区出生(MirrorX / Point180)、空投高价值箱(3s 预警圈)、ElectroShield 电击反制装备、地雷上限/限时自毁、可选僵局缩圈(StormZone)，并同步 state_codec 与 RenderSnapshot（Classic4399 零改动）。
+- A1（3 并行子代理）：
+  - A1-1：tank_ai(Laika 适配新机制) + tank_arena(CLI 参数、.telemetry.json 阵亡前 2s 复盘快照、Bot 可选 thought 字段)。
+  - A1-2：tank_debug_app(新机制特效、回放任意帧热键分叉接管实操、themes/*.json 四套声明式只读主题皮肤、观战/回放超级观赏图层：多跳轨迹预测/危险热力图/思维链弹幕)。
+  - A1-3：tank_wasm + web/(同步新机制渲染、网页一键残局接管、主题切换、移动端 PWA manifest.json + Service Worker 离线支持 + 震动反馈)。
+- A2：全工作区单测 + 6/6 黄金哈希 + 4399 Visual QA + 重编 web/tank_wasm.wasm + commit & push。
+
+【阶段 2：Super-Wave B — 四赛道天梯 + 守门员试炼 + 网页排行榜大厅 + 大模型实时对战】
+- B0：注册 crates/tank_ladder，锁定天梯数据与服务端 HTTP/WS 接口契约。
+- B1（3 并行子代理）：
+  - B1-1：tank_ladder 实现 Glicko-2(1v1/团队) + OpenSkill(4–16P FFA)，Laika 锚定 1500 分；四条赛道；守门员试炼 + 镜像换边 BO2N 自动赛 + .ttrep 确定性重放防作弊验真器。
+  - B1-2：tank_server 扩展轻量 HTTP API(/api/ladder, /api/replays, /api/verify-replay) 与排位房自动录制验真。
+  - B1-3：web/ 新增「天梯排行榜 & 精彩回放广场」标签页（支持一键浏览器回放与残局接管）+ tools/llm_agent_bridge.py（兼容 OpenAI/DeepSeek/Gemini/Ollama，含零 Key 离线 Mock 模式与 thought 思维链弹幕）。
+- B2：实跑守门员试炼 + 镜像 BO4 天梯 + .ttrep 服务端验真 + Mock LLM 实时对局 E2E + 全工作区回归 + commit & push。
+
+【阶段 3：Super-Wave C — 高速并行 RL 训练引擎 (tank_rl) + 神经 Bot 闭环 + 全开源收官】
+- C0：注册纯 Rust 无重型 C++ 依赖的 crates/tank_rl。
+- C1（3 并行子代理）：
+  - C1-1：tank_rl 多线程无锁并行 VecEnv(16–256 环境吞吐基准)、结构化稠密 f32 特征编码、奖励塑形与 <0.05ms/tick 纯 Rust 轻量神经网络前向推理器。
+  - C1-2：内置无 GPU 可跑通的自博弈训练 CLI(导出策略权重) + tools/rl_train_example.py PyTorch 训练桥 + 可接入竞技场/天梯/联机服的神经策略样板 Bot，打通「训练→导出→守门员→入榜→回放」全闭环。
+  - C1-3：完善开源 README.md、docs/ARCHITECTURE.md、Android Capacitor/桌面打包脚手架与一键启动脚本（天梯/LLM/RL）。
+- C2：全工作区回归 + 吞吐基准 + 全闭环 E2E + commit & push。
+
+【阶段 4：Super-Wave D — 修复已登记的 3 项 Route 2 体验待办】
+在 A/B/C 全部落盘推送后，集中修复并实测验证以下 3 项：
+1. 6v2 实时观战卡顿：将多 Bot 子进程决策(decide_batch_with_pings)改为异步非阻塞后台收集，避免阻塞 120Hz GUI 主渲染循环，并补充性能对比基准验证主线程无卡顿。
+2. 开启 TeamPing 通信后 Bot 畏手畏脚与抽搐：排查并优化 tools/sample_bots 与 tank_ai 中友伤避让/TeamPing 权重与转向滞回防抖，消除原地抽搐并回归 6v2/4v4 胜率与低友伤。
+3. 屏幕 TeamPing 指令气泡过于频繁杂乱：增加同队同类型信号去重聚合、显示节流冷却与快捷键开关，提升观战画面整洁度。
+完成后跑回归测试 + commit & push。
+
+【阶段 5：Super-Wave E — 本机极限能力下的全项目自动化测试、找 Bug 与修复轮】
+对整个仓库执行一轮全面「红队找茬 + 自修复」：
+1. 静态与全量测试：cargo clippy / 零警告检查、全工作区 cargo test --workspace、wasm32-unknown-unknown 发布构建、Python 语法与工具脚本全检查、JS 语法与 Node 加载真实 web/tank_wasm.wasm 全导出函数边界测试。
+2. 跨模块真实 E2E 压测与边界找茬：
+   - 经典 4399 全道具/6 条黄金哈希 + 4399 Visual QA + 120Hz RenderBench；
+   - 新机制组合压测（多命+对称图+空投+电击盾+缩圈+残局接管+多主题无头渲染）；
+   - 联机服 16P 压测 + 桌面端/Mode A Bot 桥/WASM 网页端三端同房互通 + 断线重连/失步自愈/HTTP 天梯验真 API 压测；
+   - 6v2 异步实时观战 + 守门员试炼 + Mock LLM 实时对局 + RL VecEnv 吞吐与权重推理闭环。
+3. 主动记录发现的每一个 Bug、边界异常、内存/性能退化或 UI 渲染问题，全部修复后重跑完整回归确认 0 失败、0 警告、0 失步、0 黄金哈希漂移。
+4. 最终 commit、同步完整对话记录并 push 到 origin/dev-arena，生成一份清晰的《终极全功能交付与自动化验收报告》Artifact（含所有新功能的本地一键体验指引与实测数据）等我回来验收。
+```
+
+---
+
+直接复制上面整段发送即可开始无人值守全自动推进；等你回来时，所有波次代码、一键脚本、实测报告都会已经稳稳推送在 `origin/dev-arena` 上。
+
+
+## [251] 用户 (2026-12-04T13:32:26Z)
+
+<USER_REQUEST>
+/goal 在当前仓库 tank-trouble-rust 的 dev-arena 分支上，全自动无人值守连续执行以下 5 个阶段（Wave A → B → C → D → E），直到全部目标完成、全部测试绿灯、所有改动与完整对话记录均已 commit 并 push 到 origin/dev-arena，最后输出一份完整的中文验收报告 Artifact，期间不要中途停下来询问确认：
+
+【全局硬约束】
+1. 4399 原版手感与视觉零回归：Classic4399 物理、RNG、视觉与 6/6 条 FNV-1a 黄金哈希必须 100% 保持比特一致。
+2. 并行与资源纪律：每个大波次采用「主代理 X0 契约锁定与 Cargo.lock 预热 → 3 个文件边界完全隔离的 self (Neon High, inherit) 子代理并行开发 → 主代理 X2 一次性全量验收、commit、同步对话记录并 push」，严禁使用 swarm；全流程强制 CARGO_BUILD_JOBS=2 保护 4C/4GB 内存；本机 GNU 工具链链接 windows-sys 如需 dlltool 适配继续复用 lld-link 包装方案。
+3. 每完成一个大波次立即 commit + 同步 docs/raw_transcript/transcript_perf_foundation.jsonl 与 docs/CONVERSATION_PERF_FOUNDATION.md + push 到 origin/dev-arena，确保全程断点安全。
+
+【阶段 1：Super-Wave A — 玩法深度 + 残局分叉接管 + 声明式主题与超级观战层】
+- A0：tank_core 增量支持多命安全复活(lives 1..=5 + 2s 无敌闪烁)、团队对称迷宫与半区出生(MirrorX / Point180)、空投高价值箱(3s 预警圈)、ElectroShield 电击反制装备、地雷上限/限时自毁、可选僵局缩圈(StormZone)，并同步 state_codec 与 RenderSnapshot（Classic4399 零改动）。
+- A1（3 并行子代理）：
+  - A1-1：tank_ai(Laika 适配新机制) + tank_arena(CLI 参数、.telemetry.json 阵亡前 2s 复盘快照、Bot 可选 thought 字段)。
+  - A1-2：tank_debug_app(新机制特效、回放任意帧热键分叉接管实操、themes/*.json 四套声明式只读主题皮肤、观战/回放超级观赏图层：多跳轨迹预测/危险热力图/思维链弹幕)。
+  - A1-3：tank_wasm + web/(同步新机制渲染、网页一键残局接管、主题切换、移动端 PWA manifest.json + Service Worker 离线支持 + 震动反馈)。
+- A2：全工作区单测 + 6/6 黄金哈希 + 4399 Visual QA + 重编 web/tank_wasm.wasm + commit & push。
+
+【阶段 2：Super-Wave B — 四赛道天梯 + 守门员试炼 + 网页排行榜大厅 + 大模型实时对战】
+- B0：注册 crates/tank_ladder，锁定天梯数据与服务端 HTTP/WS 接口契约。
+- B1（3 并行子代理）：
+  - B1-1：tank_ladder 实现 Glicko-2(1v1/团队) + OpenSkill(4–16P FFA)，Laika 锚定 1500 分；四条赛道；守门员试炼 + 镜像换边 BO2N 自动赛 + .ttrep 确定性重放防作弊验真器。
+  - B1-2：tank_server 扩展轻量 HTTP API(/api/ladder, /api/replays, /api/verify-replay) 与排位房自动录制验真。
+  - B1-3：web/ 新增「天梯排行榜 & 精彩回放广场」标签页（支持一键浏览器回放与残局接管）+ tools/llm_agent_bridge.py（兼容 OpenAI/DeepSeek/Gemini/Ollama，含零 Key 离线 Mock 模式与 thought 思维链弹幕）。
+- B2：实跑守门员试炼 + 镜像 BO4 天梯 + .ttrep 服务端验真 + Mock LLM 实时对局 E2E + 全工作区回归 + commit & push。
+
+【阶段 3：Super-Wave C — 高速并行 RL 训练引擎 (tank_rl) + 神经 Bot 闭环 + 全开源收官】
+- C0：注册纯 Rust 无重型 C++ 依赖的 crates/tank_rl。
+- C1（3 并行子代理）：
+  - C1-1：tank_rl 多线程无锁并行 VecEnv(16–256 环境吞吐基准)、结构化稠密 f32 特征编码、奖励塑形与 <0.05ms/tick 纯 Rust 轻量神经网络前向推理器。
+  - C1-2：内置无 GPU 可跑通的自博弈训练 CLI(导出策略权重) + tools/rl_train_example.py PyTorch 训练桥 + 可接入竞技场/天梯/联机服的神经策略样板 Bot，打通「训练→导出→守门员→入榜→回放」全闭环。
+  - C1-3：完善开源 README.md、docs/ARCHITECTURE.md、Android Capacitor/桌面打包脚手架与一键启动脚本（天梯/LLM/RL）。
+- C2：全工作区回归 + 吞吐基准 + 全闭环 E2E + commit & push。
+
+【阶段 4：Super-Wave D — 修复已登记的 3 项 Route 2 体验待办】
+在 A/B/C 全部落盘推送后，集中修复并实测验证以下 3 项：
+1. 6v2 实时观战卡顿：将多 Bot 子进程决策(decide_batch_with_pings)改为异步非阻塞后台收集，避免阻塞 120Hz GUI 主渲染循环，并补充性能对比基准验证主线程无卡顿。
+2. 开启 TeamPing 通信后 Bot 畏手畏脚与抽搐：排查并优化 tools/sample_bots 与 tank_ai 中友伤避让/TeamPing 权重与转向滞回防抖，消除原地抽搐并回归 6v2/4v4 胜率与低友伤。
+3. 屏幕 TeamPing 指令气泡过于频繁杂乱：增加同队同类型信号去重聚合、显示节流冷却与快捷键开关，提升观战画面整洁度。
+完成后跑回归测试 + commit & push。
+
+【阶段 5：Super-Wave E — 本机极限能力下的全项目自动化测试、找 Bug 与修复轮】
+对整个仓库执行一轮全面「红队找茬 + 自修复」：
+1. 静态与全量测试：cargo clippy / 零警告检查、全工作区 cargo test --workspace、wasm32-unknown-unknown 发布构建、Python 语法与工具
+</USER_REQUEST>
+<ADDITIONAL_METADATA>
+The current local time is: 2026-12-04T21:32:26+08:00.
+</ADDITIONAL_METADATA>
+
+
+## [252] 助手 (2026-12-04T13:32:26Z)
+
+已启动全自动 `/goal` 无人值守推进，共 5 个阶段（Wave A → B → C → D → E）。现在开始 **阶段 1（Super-Wave A）的 A0 契约扩展**：读取 `tank_core` 核心模块，准备以「Classic4399 默认行为与 6/6 黄金哈希零漂移」为红线，设计并落地多命安全复活、对称团队迷宫、空投高价值箱、电击反制盾、地雷限制与缩圈毒雾。
+
+
+## [253] 助手 (2026-12-04T13:33:23Z)
+
+正在检索工作区中对 `BattleOptions`、`EquipmentKind`、`EquipmentSnapshot` 和 `TankSnapshot` 的模式匹配点，确保 A0 契约扩展不破坏任何既有 crate。
+
+
+## [254] 助手 (2026-12-04T13:34:31Z)
+
+正在实施 Wave A0 核心契约扩展：先更新 `config.rs`、`state_codec.rs`、`tank.rs`、`equipment.rs` 和 `bullet.rs`。
+
+
+## [255] 助手 (2026-12-04T13:37:16Z)
+
+正在完成 `tank_core` 的 `battle.rs`、`snapshot.rs` 与 `lib.rs` 接线，实现安全点多命复活、对称半区出生、空投步进、电击盾反制、缩圈毒雾与黄金哈希保护。
+
+
+## [256] 助手 (2026-12-04T13:40:09Z)
+
+Wave A0 全部核心契约与下游适配已写入，正在验证新增机制单测、全工作区编译检查以及 6/6 条 4399 黄金哈希零漂移。
+
+
+## [257] 助手 (2026-12-04T13:40:57Z)
+
+正在后台跑 Wave A0 单测、6/6 条黄金哈希验证及全工作区检查，完成后立即提交 A0 并并行启动 Wave A1 的 3 个子代理。
+
+
+## [258] 助手 (2026-12-04T13:42:18Z)
+
+Wave A0 全部通过：多命安全复活、对称团队迷宫、3 秒空投预警、电击护盾、地雷限制与缩圈毒雾单测绿灯，**6/6 条 4399 黄金哈希零漂移**，全工作区 9 个 crate 零警告通过。正在提交 A0 基线并立即启动 Wave A1 三个并行子代理。
+
+
+## [259] 助手 (2026-12-04T13:42:39Z)
+
+Wave A0 已提交（`567f6de`）。现并行启动 Wave A1 三个 `self` (Neon High) 子代理：
+- **A1-1**：升级 `tank_ai`（Laika 适配新机制）与 `tank_arena`（新规则 CLI、阵亡前 2s 局部复盘快照与 Bot `"thought"` 思维链字段）；
+- **A1-2**：升级 `tank_debug_app`（新机制特效、回放任意帧热键残局分叉接管、`themes/*.json` 四套声明式主题、观战超级观赏图层）；
+- **A1-3**：升级 `tank_wasm` 与 `web/`（同步新机制渲染、网页一键残局接管、主题切换、移动端 PWA + 震动反馈）。
+
+
+## [260] 助手 (2026-12-04T13:43:37Z)
+
+Wave A1 三个并行子代理已全部启动运行，等待它们完成汇报后立即执行 Wave A2 全量验收与推送。
+
+
+## [261] 助手 (2026-12-04T13:53:52Z)
+
+子代理 A1-3（`tank_wasm` 与 `web/` 网页端新机制渲染、一键残局接管、4 套声明式主题及移动端 PWA/震动反馈）已零警告完工（6/6 单测全绿）。继续等待 A1-1 与 A1-2 汇报。
+
+
+## [262] 助手 (2026-12-04T13:58:29Z)
+
+子代理 A1-1（`tank_ai` 新机制适配与 `tank_arena` SDK v2.1 / 阵亡前 2 秒复盘快照 / `"thought"` 思维链字段）已零警告完工：`tank_ai` 32/32、`tank_arena` 10/10、6/6 条黄金哈希零漂移。现仅剩 A1-2（桌面端新特效、残局接管、声明式主题与超级观战层）收尾。
+
+
+## [263] 助手 (2026-12-04T13:58:57Z)
+
+Wave A1 三个并行子代理已全部零警告完工（A1-1 `tank_ai` 32/32 + `tank_arena` 10/10；A1-2 桌面端 110/110；A1-3 WASM 6/6 + PWA/JS/manifest 校验全绿）。现进入 **Wave A2 统一验收**：运行全工作区测试、重编发布版 `web/tank_wasm.wasm`、Node 实测新 WASM 导出与残局接管、跑 4399 Visual QA，随后提交并推送。
+
+
+## [264] 助手 (2026-12-04T13:59:33Z)
+
+正在后台运行 Wave A2 全工作区测试、4399 Visual QA 及发布版 `web/tank_wasm.wasm` 实测校验，完成后立即提交推送并转入 Super-Wave B。
+
+
+## [265] 助手 (2026-12-04T14:02:51Z)
+
+Wave A2 全部验收通过（全工作区 9 个 crate 测试零失败零警告、6/6 条黄金哈希零漂移、3/3 组 4399 视觉回归通过、发布版 `web/tank_wasm.wasm` 实测新机制与 8 坦克残局接管均通过）。正在提交并推送 Wave A，随后立即进入 **阶段 2（Super-Wave B）**。
