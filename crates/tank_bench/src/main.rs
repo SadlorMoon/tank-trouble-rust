@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 use tank_ai::profile::{ai_profile_snapshot, reset_ai_profile};
-use tank_ai::LaikaBot;
+use tank_ai::{LaikaBot, WorldThreats};
 use tank_arena::protocol::{parse_action_with_tick, PreparedTickObservation};
 use tank_bench::{all_golden_digests, RandomDriver};
 use tank_core::{
@@ -262,6 +262,7 @@ fn bench_laika(tanks: usize, ticks: u64, seed: u64, print_profile: bool) {
         .collect();
     let mut inputs = Vec::with_capacity(tanks);
     let mut snapshot = battle.snapshot();
+    let mut world = WorldThreats::new();
     let mut alive_bot_ticks = 0u64;
     let mut hits = 0usize;
 
@@ -271,12 +272,13 @@ fn bench_laika(tanks: usize, ticks: u64, seed: u64, print_profile: bool) {
     for _ in 0..ticks {
         inputs.clear();
         alive_bot_ticks += snapshot.tanks().iter().filter(|t| t.alive).count() as u64;
+        world.update(battle.maze(), &snapshot);
         for bot in &mut bots {
-            inputs.push(bot.input(battle.maze(), &snapshot));
+            inputs.push(bot.input_with_world(battle.maze(), &snapshot, &world));
         }
         let rep = battle.step(&inputs).unwrap();
         hits += rep.hits.len();
-        snapshot = battle.snapshot();
+        battle.snapshot_into(&mut snapshot);
     }
     let secs = t0.elapsed().as_secs_f64();
     let (a1, b1) = alloc_counters();
@@ -367,6 +369,29 @@ fn bench_arena_ipc_16p() {
         payload_bytes,
         allocs,
         sink & 7
+    );
+
+    // 16P zero-alloc RL f32 observation encoding benchmark
+    let rl_iters = 5_000u64;
+    let mut rl_buf = [0.0f32; tank_core::RL_OBS_DIM];
+    let (ra0, _) = alloc_counters();
+    let sr = Instant::now();
+    let mut rl_acc = 0.0f32;
+    for _ in 0..rl_iters {
+        for slot in 0..16 {
+            tank_core::encode_observation(black_box(&battle), slot, black_box(&mut rl_buf));
+            rl_acc += rl_buf[0] + rl_buf[16];
+        }
+    }
+    let rl_us = sr.elapsed().as_secs_f64() * 1e6 / rl_iters as f64;
+    let rl_allocs = (alloc_counters().0 - ra0) as f64 / rl_iters as f64;
+    println!(
+        "rl_obs_f32_16p       | {:>7.2} us/tick ({:>5.2} us/bot) | dim={} | allocs/t {:>4.1} [{:.0}]",
+        rl_us,
+        rl_us / 16.0,
+        tank_core::RL_OBS_DIM,
+        rl_allocs,
+        rl_acc * 0.0
     );
 }
 

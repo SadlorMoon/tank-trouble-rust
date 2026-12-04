@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use tank_ai::LaikaBot;
+use tank_ai::{LaikaBot, WorldThreats};
 use tank_arena::replay_io::{ArenaReplay, MatchTelemetry};
 use tank_arena::subprocess::{decide_batch, SubprocessBot};
 use tank_core::{Battle, BattleOptions, Hit, MazeOptions, TankInput, MAX_TANKS};
@@ -63,9 +63,11 @@ fn run_match(cfg: &MatchConfig, seed: u64, record_replay: bool) -> MatchOutcome 
     let mut telemetry = MatchTelemetry::new(bot_names.clone());
     let max_ticks = cfg.rounds * 2000;
 
-    // 双缓冲复用 RenderSnapshot、inputs 与 hits，消除无头主循环稳态堆分配
+    // 双缓冲复用 RenderSnapshot、WorldThreats、inputs 与 hits，消除无头主循环稳态堆分配
     let mut snapshot = battle.snapshot();
     let mut next_snapshot = battle.snapshot();
+    let mut world_threats = WorldThreats::new();
+    let has_laika = laika_bots.iter().any(Option::is_some);
     let mut inputs = vec![TankInput::default(); cfg.tank_count];
     let mut hits: Vec<Hit> = Vec::new();
     let mut total_ticks = 0usize;
@@ -75,11 +77,14 @@ fn run_match(cfg: &MatchConfig, seed: u64, record_replay: bool) -> MatchOutcome 
             break;
         }
         let ext_inputs = decide_batch(&mut ext_bots, &snapshot, cfg.timeout_ms);
+        if has_laika {
+            world_threats.update(battle.maze(), &snapshot);
+        }
         for slot in 0..cfg.tank_count {
             inputs[slot] = if let Some(inp) = ext_inputs[slot] {
                 inp
             } else if let Some(bot) = laika_bots[slot].as_mut() {
-                bot.input(battle.maze(), &snapshot)
+                bot.input_with_world(battle.maze(), &snapshot, &world_threats)
             } else {
                 TankInput::default()
             };

@@ -18,6 +18,7 @@ use tank_core::{
     SplitMix64, TankId, TankInput, TankPose, TankSnapshot, WeaponKind,
 };
 
+pub use evasion::WorldThreats;
 use evasion::{recover, Threats};
 use motion::{angle_error, delta, distance, drive_to, offset, turn_to, Motion};
 use navigation::Navigation;
@@ -92,6 +93,25 @@ impl LaikaBot {
     /// Repeated calls with the same frame return the same input. A new round
     /// clears route, motion history, and trigger state automatically.
     pub fn input(&mut self, maze: &Maze, snapshot: &RenderSnapshot) -> TankInput {
+        self.input_opt_world(maze, snapshot, None)
+    }
+
+    /// 与 `input()` 决策 100% 逐位一致，但复用同帧 `WorldThreats` 中预追踪的全场弹道。
+    pub fn input_with_world(
+        &mut self,
+        maze: &Maze,
+        snapshot: &RenderSnapshot,
+        world: &WorldThreats,
+    ) -> TankInput {
+        self.input_opt_world(maze, snapshot, Some(world))
+    }
+
+    fn input_opt_world(
+        &mut self,
+        maze: &Maze,
+        snapshot: &RenderSnapshot,
+        world: Option<&WorldThreats>,
+    ) -> TankInput {
         profile::mark_call();
         let number = snapshot.round_number();
         if self.round.as_ref().map_or(true, |round| {
@@ -129,7 +149,7 @@ impl LaikaBot {
             .find(|tank| tank.id == self.id && tank.alive)
             .filter(|_| !snapshot.frozen() && snapshot.tick() >= round.start_at)
         {
-            Some(tank) => round.decide(maze, snapshot, tank, self.max_bullets, consecutive),
+            Some(tank) => round.decide(maze, snapshot, tank, self.max_bullets, consecutive, world),
             None => {
                 round.status = LaikaStatus::Idle;
                 TankInput::default()
@@ -249,6 +269,7 @@ impl RoundMemory {
         tank: &TankSnapshot,
         max_bullets: usize,
         consecutive: bool,
+        world: Option<&WorldThreats>,
     ) -> TankInput {
         let Some(start) = maze.cell_at(tank.pose.position) else {
             self.status = LaikaStatus::Idle;
@@ -296,7 +317,8 @@ impl RoundMemory {
                     &targets,
                     &mut self.navigation,
                     self.last_input.fire,
-                    !Threats::observe(maze, snapshot, tank).safe_while_still(maze, tank, 9),
+                    !Threats::observe_opt_world(maze, snapshot, tank, world)
+                        .safe_while_still(maze, tank, 9),
                 );
             }
             return TankInput::default();
@@ -317,7 +339,7 @@ impl RoundMemory {
         {
             let _scope = profile::reposition();
             if let Some(input) =
-                self.reposition_input(maze, snapshot, tank, &motion, &targets, start)
+                self.reposition_input(maze, snapshot, tank, &motion, &targets, start, world)
             {
                 return input;
             }
@@ -338,6 +360,7 @@ impl RoundMemory {
                 start,
                 max_bullets,
                 loadout_reset,
+                world,
                 &mut observed_threats,
             ) {
                 return input;
@@ -347,7 +370,7 @@ impl RoundMemory {
             Some(threats) => threats,
             None => {
                 let _scope = profile::threats_observe();
-                Threats::observe(maze, snapshot, tank)
+                Threats::observe_opt_world(maze, snapshot, tank, world)
             }
         };
         let clear_mines =
@@ -545,6 +568,7 @@ impl RoundMemory {
         start: Cell,
         max_bullets: usize,
         loadout_reset: bool,
+        world: Option<&WorldThreats>,
         observed_threats: &mut Option<Threats>,
     ) -> Option<TankInput> {
         let tactics = self.tactics.as_mut()?;
@@ -572,7 +596,7 @@ impl RoundMemory {
             ..self.last_input
         });
         if Threats::extended_hazards(snapshot) {
-            let threats = Threats::observe(maze, snapshot, tank);
+            let threats = Threats::observe_opt_world(maze, snapshot, tank, world);
             if threats
                 .dodge_trajectories(maze, tank, motion, input, previous)
                 .is_some()
@@ -767,6 +791,7 @@ impl RoundMemory {
         };
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn reposition_input(
         &mut self,
         maze: &Maze,
@@ -775,6 +800,7 @@ impl RoundMemory {
         motion: &Motion<'_>,
         targets: &[Target<'_>],
         start: Cell,
+        world: Option<&WorldThreats>,
     ) -> Option<TankInput> {
         let tick = snapshot.tick();
         let position = tank.pose.position;
@@ -837,7 +863,7 @@ impl RoundMemory {
             center
         };
         let planned = drive_to(point, tank.pose, true);
-        let threats = Threats::observe(maze, snapshot, tank);
+        let threats = Threats::observe_opt_world(maze, snapshot, tank, world);
         let dodge = threats.dodge_trajectories(maze, tank, motion, planned, Some(self.last_input));
         self.status = if dodge.is_some() {
             LaikaStatus::Dodging

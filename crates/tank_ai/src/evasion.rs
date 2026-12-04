@@ -391,6 +391,88 @@ struct RiskState {
     covered: Option<(usize, ShieldCovered)>,
 }
 
+#[derive(Clone, Copy)]
+struct TracedSource {
+    origin: Point,
+    speed: f64,
+    skip_owner: Option<tank_core::TankId>,
+    start: usize,
+    end: usize,
+}
+
+/// 同帧共享的全场飞行物 28 帧弹道追踪缓存：16 车同场时每颗弹体仅追踪 1 次，
+/// 所有 `LaikaBot` 只读共享并按各自视野半径过滤，决策与独立追踪 100% 逐位一致。
+#[derive(Default)]
+pub struct WorldThreats {
+    sources: Vec<TracedSource>,
+    flights: Vec<FlightLine>,
+}
+
+impl WorldThreats {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_snapshot(maze: &Maze, snapshot: &RenderSnapshot) -> Self {
+        let mut world = Self::default();
+        world.update(maze, snapshot);
+        world
+    }
+
+    /// 复用内部缓冲，为当前 `snapshot` 预计算全场弹体轨迹。
+    pub fn update(&mut self, maze: &Maze, snapshot: &RenderSnapshot) {
+        self.sources.clear();
+        self.flights.clear();
+        for bullet in snapshot.bullets() {
+            let speed = tank_core::det_math::hypot(bullet.velocity.x, bullet.velocity.y);
+            if speed <= 0.0 {
+                continue;
+            }
+            let start = self.flights.len();
+            trace_threat(maze, bullet.position, bullet.velocity, None, &mut self.flights);
+            let end = self.flights.len();
+            if end > start {
+                self.sources.push(TracedSource {
+                    origin: bullet.position,
+                    speed,
+                    skip_owner: None,
+                    start,
+                    end,
+                });
+            }
+        }
+        for projectile in snapshot.projectiles() {
+            if projectile.kind == ProjectileKind::Fragment && projectile.opacity < 1.0 {
+                continue;
+            }
+            let speed = tank_core::det_math::hypot(projectile.velocity.x, projectile.velocity.y);
+            if speed <= 0.0 {
+                continue;
+            }
+            let start = self.flights.len();
+            trace_threat(
+                maze,
+                projectile.position,
+                projectile.velocity,
+                Some(projectile.kind),
+                &mut self.flights,
+            );
+            let end = self.flights.len();
+            if end > start {
+                let skip_owner =
+                    (projectile.kind == ProjectileKind::RcMissile).then_some(projectile.owner);
+                self.sources.push(TracedSource {
+                    origin: projectile.position,
+                    speed,
+                    skip_owner,
+                    start,
+                    end,
+                });
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Threats {
     flights: Vec<FlightLine>,
@@ -454,43 +536,72 @@ impl Threats {
             })
     }
 
-    pub(crate) fn observe(maze: &Maze, snapshot: &RenderSnapshot, tank: &TankSnapshot) -> Self {
+    pub(crate) fn observe_opt_world(
+        maze: &Maze,
+        snapshot: &RenderSnapshot,
+        tank: &TankSnapshot,
+        world: Option<&WorldThreats>,
+    ) -> Self {
         let mut threats = Self::default();
         let center = tank.pose.position;
         let reach = maze.scale() * (FORWARD_SPEED / 50.0 * DODGE_TICKS as f64 + 0.4);
         let reach_sq = reach * reach;
-        let mut trace = |position, velocity: Point, kind| {
-            let speed = tank_core::det_math::hypot(velocity.x, velocity.y);
-            if speed > 0.0 && distance(center, position) <= reach + speed * DODGE_TICKS as f64 {
-                trace_threat(maze, position, velocity, kind, &mut threats.flights);
+        if let Some(world) = world {
+            for src in &world.sources {
+                if src.skip_owner == Some(tank.id) {
+                    continue;
+                }
+                if distance(center, src.origin) <= reach + src.speed * DODGE_TICKS as f64 {
+                    for &line in &world.flights[src.start..src.end] {
+                        if squared_distance_to_line(line.from, line.to, center) <= reach_sq {
+                            threats.flights.push(line);
+                        }
+                    }
+                }
             }
-        };
-        for bullet in snapshot.bullets() {
-            trace(bullet.position, bullet.velocity, None);
+            for projectile in snapshot.projectiles() {
+                if projectile.kind == ProjectileKind::FragBomb
+                    && distance(center, projectile.position) < (FRAG_RANGE + 0.5) * maze.scale()
+                {
+                    threats
+                        .blasts
+                        .push((projectile.position, FRAG_RANGE * maze.scale()));
+                }
+            }
+        } else {
+            let mut trace = |position, velocity: Point, kind| {
+                let speed = tank_core::det_math::hypot(velocity.x, velocity.y);
+                if speed > 0.0 && distance(center, position) <= reach + speed * DODGE_TICKS as f64 {
+                    trace_threat(maze, position, velocity, kind, &mut threats.flights);
+                }
+            };
+            for bullet in snapshot.bullets() {
+                trace(bullet.position, bullet.velocity, None);
+            }
+            for projectile in snapshot.projectiles() {
+                if projectile.kind == ProjectileKind::Fragment && projectile.opacity < 1.0 {
+                    continue;
+                }
+                if projectile.kind == ProjectileKind::RcMissile && projectile.owner == tank.id {
+                    continue;
+                }
+                if projectile.kind == ProjectileKind::FragBomb
+                    && distance(center, projectile.position) < (FRAG_RANGE + 0.5) * maze.scale()
+                {
+                    threats
+                        .blasts
+                        .push((projectile.position, FRAG_RANGE * maze.scale()));
+                }
+                trace(
+                    projectile.position,
+                    projectile.velocity,
+                    Some(projectile.kind),
+                );
+            }
+            threats
+                .flights
+                .retain(|line| squared_distance_to_line(line.from, line.to, center) <= reach_sq);
         }
-        for projectile in snapshot.projectiles() {
-            if projectile.kind == ProjectileKind::Fragment && projectile.opacity < 1.0 {
-                continue;
-            }
-            if projectile.kind == ProjectileKind::RcMissile && projectile.owner == tank.id {
-                continue;
-            }
-            if projectile.kind == ProjectileKind::FragBomb
-                && distance(center, projectile.position) < (FRAG_RANGE + 0.5) * maze.scale()
-            {
-                threats
-                    .blasts
-                    .push((projectile.position, FRAG_RANGE * maze.scale()));
-            }
-            trace(
-                projectile.position,
-                projectile.velocity,
-                Some(projectile.kind),
-            );
-        }
-        threats
-            .flights
-            .retain(|line| squared_distance_to_line(line.from, line.to, center) <= reach_sq);
         for aimer in snapshot.aimers().iter().filter(|aimer| {
             aimer.owner != tank.id && !crate::same_team(snapshot, aimer.owner, tank.id)
         }) {

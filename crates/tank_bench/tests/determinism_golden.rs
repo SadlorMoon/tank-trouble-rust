@@ -123,3 +123,43 @@ fn golden_laika_2p_classic_bit_exact() {
 fn golden_laika_8p_arena_bit_exact() {
     assert_eq!(run_golden_laika_8p_arena(), EXPECTED_LAIKA_8P);
 }
+
+#[test]
+fn world_threats_matches_independent_laika_bit_exact() {
+    use tank_ai::{LaikaBot, WorldThreats};
+    use tank_bench::{hash_tick_state, input_bits, Fnv1a64};
+    use tank_core::{Battle, BattleOptions, MazeOptions};
+
+    let tanks = 8usize;
+    let seed = 0x8888u64;
+    let opts = BattleOptions::arena(tanks);
+    let maze_opts = MazeOptions::for_arena(tanks);
+    let mut battle =
+        Battle::new_random_round_with_options(tanks, opts, Some(maze_opts), seed).unwrap();
+    let mut bots: Vec<LaikaBot> = (0..tanks)
+        .map(|id| LaikaBot::new(id, opts.battle).with_round_start_seed(seed ^ (id as u64 + 17)))
+        .collect();
+    let mut world = WorldThreats::new();
+    let mut inputs = Vec::with_capacity(tanks);
+    let mut snapshot = battle.snapshot();
+    let mut sh = Fnv1a64::new();
+    let mut ih = Fnv1a64::new();
+    let mut hits = 0usize;
+    for _ in 0..300 {
+        inputs.clear();
+        world.update(battle.maze(), &snapshot);
+        for bot in &mut bots {
+            let inp = bot.input_with_world(battle.maze(), &snapshot, &world);
+            ih.write_u8(input_bits(inp));
+            inputs.push(inp);
+        }
+        let rep = battle.step(&inputs).unwrap();
+        hits += rep.hits.len();
+        battle.snapshot_into(&mut snapshot);
+        hash_tick_state(&mut sh, &snapshot, &rep.hits);
+    }
+    assert_eq!(sh.finish(), EXPECTED_LAIKA_8P.state_hash);
+    assert_eq!(ih.finish(), EXPECTED_LAIKA_8P.input_hash);
+    assert_eq!(battle.round_number(), EXPECTED_LAIKA_8P.rounds);
+    assert_eq!(hits, EXPECTED_LAIKA_8P.hits);
+}

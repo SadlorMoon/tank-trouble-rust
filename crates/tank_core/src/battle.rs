@@ -364,6 +364,10 @@ impl Battle {
         self.crates.settings()
     }
 
+    pub(crate) fn bullet_limit(&self) -> usize {
+        self.settings.bullet_limit()
+    }
+
     /// 设置之后生成的箱子奖池。过滤普通弹，合并重复项，按固定列表顺序均匀抽取。
     /// 空列表关闭奖池。已有箱子保持原奖品，筛选规则跨回合保留。
     pub fn set_enabled_specials(&mut self, weapons: &[WeaponKind]) {
