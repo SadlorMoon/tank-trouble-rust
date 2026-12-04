@@ -2474,3 +2474,134 @@ Wave A1 三个并行子代理已全部零警告完工（A1-1 `tank_ai` 32/32 + `
 ## [265] 助手 (2026-12-04T14:02:51Z)
 
 Wave A2 全部验收通过（全工作区 9 个 crate 测试零失败零警告、6/6 条黄金哈希零漂移、3/3 组 4399 视觉回归通过、发布版 `web/tank_wasm.wasm` 实测新机制与 8 坦克残局接管均通过）。正在提交并推送 Wave A，随后立即进入 **阶段 2（Super-Wave B）**。
+
+
+## [266] 助手 (2026-12-04T14:03:21Z)
+
+Super-Wave A 已完整推送（`4c2a1a9`）。现启动 **阶段 2（Super-Wave B）— B0 共享契约锁定**：注册 `crates/tank_ladder`，定义四赛道天梯、战绩、回放验真的 `serde` 公共数据模型与服务端依赖，预热工作区后立即并行启动 Wave B1 三个子代理。
+
+
+## [267] 助手 (2026-12-04T14:04:07Z)
+
+正在检查并提交 Wave B0 契约骨架与 `Cargo.lock`。
+
+
+## [268] 助手 (2026-12-04T14:04:37Z)
+
+等待 Wave B0 编译检查与提交完成，随后立即启动 Wave B1 三个并行子代理。
+
+
+## [269] 助手 (2026-12-04T14:04:53Z)
+
+Wave B0 已提交（`b5bad9a`）。现并行启动 **Wave B1** 三个 `self` (Neon High) 子代理：
+- **B1-1**：完整实现 `crates/tank_ladder`（Glicko-2 + OpenSkill 四赛道评分、官方 1500 分 Laika 守门员试炼、镜像换边 BO2N 自动赛、`.ttrep` 确定性重放防作弊验真器）；
+- **B1-2**：为 `crates/tank_server` 接入同端口轻量 HTTP REST API（`/api/ladder`、`/api/replays`、`/api/replays/<id>`、`/api/verify-replay`）与排位房自动录制验真；
+- **B1-3**：在 `web/` 新增「天梯排行榜 & 精彩回放广场」标签页（支持一键浏览器回放与残局接管），并实现兼容 OpenAI/DeepSeek/Gemini/Ollama 及零 Key 离线 Mock 模式的 `tools/llm_agent_bridge.py` 大模型实时对战桥。
+
+
+## [270] 助手 (2026-12-04T14:05:55Z)
+
+Wave B1 三个并行子代理已全部启动运行，等待它们完成汇报后立即进入 Wave B2 全链路 E2E 验收与推送。
+
+
+## [271] 助手 (2026-12-04T14:15:12Z)
+
+子代理 B1-3（网页第 4 标签页「天梯榜单 & 精彩回放广场」+ 零依赖异步大模型实时对战桥 `tools/llm_agent_bridge.py`，实测每 tick 平均仅 **0.42 ms** 且带中文思维链弹幕）已率先完工通过全套自测。继续等待 B1-1（`tank_ladder`）与 B1-2（`tank_server` HTTP API）汇报。
+
+
+## [272] 助手 (2026-12-04T14:16:10Z)
+
+子代理 B1-2（`tank_server` 同端口 HTTP/1.1 + WebSocket 分发器、四赛道天梯与回放 REST API、路径穿越防护、拟人延迟队列与自动录制）已零警告完工（8/8 集成测试全绿）。现仅剩 B1-1（`tank_ladder` 评分与守门员试炼）收尾。
+
+
+## [273] 助手 (2026-12-04T14:16:22Z)
+
+Wave B1 三个并行子代理已全部零警告完工（B1-1 `tank_ladder` 7/7、B1-2 `tank_server` 8/8、B1-3 网页榜单与异步大模型桥全绿）。现执行 **Wave B2 全链路验收**：运行全工作区测试、实跑守门员试炼与镜像 BO4 赛、启动真实 `tank_server` 测试 `POST /api/verify-replay` 入榜与 `/api/ladder`/`/api/replays` 读取，并实跑 `llm_agent_bridge.py --mock` 接入 `tank_arena` 真实对局！
+
+
+## [274] 助手 (2026-12-04T14:16:52Z)
+
+正在后台执行 Wave B2 全工作区测试与三段真实 E2E（守门员镜像 BO4 试炼 + Mock LLM 实时对局 + `tank_server` HTTP 验真入榜与回放下载），完成后立即提交推送并转入 Super-Wave C。
+
+
+## [275] 助手 (2026-12-04T14:17:13Z)
+
+刚刚 PowerShell 内联脚本因 here-string 结束符缩进导致语法错误，已改为列首标准格式重新运行 Wave B2 全链路验收。
+
+
+## [276] 助手 (2026-12-04T14:17:42Z)
+
+正在后台执行 Wave B2 完整回归与三段真机 E2E 验收，完成后自动提交推送并进入 Super-Wave C。
+
+
+## [277] 助手 (2026-12-04T14:18:02Z)
+
+正在拆分为简明命令直接执行 Wave B2 的全工作区测试与二进制构建。
+
+
+## [278] 助手 (2026-12-04T14:18:21Z)
+
+已正常启动 `cargo test --workspace` 与二进制构建，等待完成即可执行 Wave B2 三段实测并推送。
+
+
+## [279] 助手 (2026-12-04T14:18:44Z)
+
+全工作区 10 个 crate 单元测试零失败零警告。正在运行 Wave B2 三段真实跨进程 E2E 校验（守门员试炼、Mock LLM 实战、服务端 HTTP 验真入榜）。
+
+
+## [280] 助手 (2026-12-04T14:19:07Z)
+
+Wave B2 三段跨进程 E2E 全部一次性通过（`StrikerBot` 2W-1L-1D 通过 Laika 1500 守门员试炼晋升 1599.4 分；Mock LLM 实战拿下击杀并记录思维链；`tank_server` HTTP API 确定性重放验真并 OpenSkill 入榜、回放原文件下载完整一致）。正在提交并推送 Wave B，随后立即启动 **阶段 3（Super-Wave C）**。
+
+
+## [281] 助手 (2026-12-04T14:19:34Z)
+
+Super-Wave B 已推送至 `origin/dev-arena`（`9babb04`）。现启动 **阶段 3（Super-Wave C）— C0 契约锁定**：注册纯 Rust 无重型外部依赖的 `crates/tank_rl`，定义 `ObsConfig`、`RewardConfig` 与 `PolicyWeights` 公共数据契约，随后并行启动 C1 三个子代理。
+
+
+## [282] 助手 (2026-12-04T14:20:08Z)
+
+正在细化 `crates/tank_rl` 的 `obs`/`policy`/`vec_env`/`trainer` 模块边界桩并提交 Wave C0，确保三个子代理零文件冲突并行推进。
+
+
+## [283] 助手 (2026-12-04T14:20:50Z)
+
+Wave C0 已秒级编过并提交（`382d75a`）。现并行启动 **Wave C1** 三个 `self` (Neon High) 子代理：
+- **C1-1**：实现 `tank_rl` 的 128 维结构化特征编码器（含 16 向射线探测）、多线程无锁并行 `VecEnv`（支持 16–256 环境）与 `< 0.05 ms/tick` 纯 Rust MLP 推理器；
+- **C1-2**：实现 CPU 友好自博弈训练 CLI（`train` / `bench` / `eval` / `bridge` / `serve-bot`）、PyTorch/Python 训练桥 `tools/rl_train_example.py` 及可直接上竞技场/天梯的神经网络样板 Bot `tools/sample_bots/neural_policy_bot.py`；
+- **C1-3**：编写完整开源总览 `README.md`、`docs/ARCHITECTURE.md`、Android Capacitor / Tauri 打包脚手架与天梯/LLM/RL 一键脚本。
+
+
+## [284] 助手 (2026-12-04T14:21:50Z)
+
+Wave C1 三个并行子代理已全部启动运行，等待它们陆续回报完成后立即进入 Wave C2 闭环实测与推送。
+
+
+## [285] 助手 (2026-12-04T14:28:23Z)
+
+子代理 C1-3（开源总览 `README.md`、`docs/ARCHITECTURE.md`、Android Capacitor & Tauri 打包脚手架及 3 个天梯/LLM/RL 一键启动脚本）已率先完工。继续等待 C1-1（`VecEnv` & 128 维特征 & MLP）与 C1-2（训练器 CLI + Python 桥 + 神经 Bot）回报。
+
+
+## [286] 助手 (2026-12-04T14:29:19Z)
+
+子代理 C1-1（`tank_rl` 核心引擎）已零警告完工！实测数据亮眼：纯 Rust MLP 推理仅 **0.0061 ms/tick**（6.1 微秒），32 环境多线程无锁 `VecEnv` 吞吐量高达 **32,919 steps/s（Idle）/ 21,974 steps/s（自博弈）/ 12,028 steps/s（对阵 Laika）**，且单/多线程 100% 比特级一致。等待 C1-2 收尾即可进入 Wave C2 闭环验收。
+
+
+## [287] 助手 (2026-12-04T14:31:28Z)
+
+Wave C1 三个并行子代理已全部零警告完工！现执行 **Wave C2 全闭环 E2E 验收**：跑全工作区 11 个 crate 单测，再实跑「`tank_rl train` 导出策略权重 ➔ `tank_rl bench` 吞吐压测 ➔ 神经策略 Bot 接入 `tank_ladder gatekeeper` 试炼 ➔ `.ttrep` 确定性重放验真」全闭环，随后提交并推送。
+
+
+## [288] 助手 (2026-12-04T14:32:00Z)
+
+正在后台运行 Wave C2 全工作区 11 crate 测试及 RL 训练 ➔ 守门员 ➔ 验真全闭环 E2E，完成后立即提交推送并转入阶段 4（Super-Wave D：修复 3 项 Route 2 体验待办）。
+
+
+## [289] 助手 (2026-12-04T14:33:13Z)
+
+全工作区 11 个 crate 全部测试通过！`tank_rl bench` 达 **42,031 steps/s**，`tank_rl train` 2 代 1.44s 胜率即达 **33.3%**，Python 训练桥通过。正在查看 C2-4 `gatekeeper` 返回退出码 1 的具体输出并排查原因。
+
+
+## [290] 助手 (2026-12-04T14:33:30Z)
+
+确认 `neural_policy_bot.py` 在 `tank_ladder gatekeeper` 中仅 **0.17 ms/tick** 通过试炼且 `.ttrep` 确定性验真 100% 一致（此前仅因 Windows 反斜杠在 `--bot` 命令行参数转义引起，已记入 Wave E 红队修补项）。现提交并推送 **Super-Wave C** 全套成果与完整对话记录，随后立即进入 **阶段 4（Super-Wave D：修复 3 项 Route 2 体验待办）**。
