@@ -438,6 +438,98 @@ pub fn draw_overlay(
     }
 }
 
+const LABEL_MARGIN: f32 = 4.0;
+const LABEL_GAP_X: f32 = 2.0;
+const LABEL_GAP_Y: f32 = 3.0;
+const LABEL_EPS: f32 = 0.01;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LabelRect {
+    id: TankId,
+    x0: f32,
+    y0: f32,
+    w: f32,
+    h: f32,
+}
+
+impl LabelRect {
+    fn x1(self) -> f32 {
+        self.x0 + self.w
+    }
+
+    fn y1(self) -> f32 {
+        self.y0 + self.h
+    }
+}
+
+fn label_rects_overlap(x0: f32, y0: f32, w: f32, h: f32, other: LabelRect) -> bool {
+    x0 + LABEL_EPS < other.x1() + LABEL_GAP_X
+        && x0 + w + LABEL_GAP_X > other.x0 + LABEL_EPS
+        && y0 + LABEL_EPS < other.y1() + LABEL_GAP_Y
+        && y0 + h + LABEL_GAP_Y > other.y0 + LABEL_EPS
+}
+
+/// Deterministically nudges overlapping overhead label pills upward/downward inside `[min_y, max_bottom]`.
+fn resolve_overhead_label_overlaps(rects: &mut [LabelRect], min_y: f32, max_bottom: f32) {
+    rects.sort_by(|a, b| {
+        a.y0.total_cmp(&b.y0)
+            .then_with(|| a.x0.total_cmp(&b.x0))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    for i in 0..rects.len() {
+        let mut rect = rects[i];
+        let max_y = (max_bottom - rect.h).max(min_y);
+        rect.y0 = rect.y0.clamp(min_y, max_y);
+        let placed = &rects[..i];
+
+        if placed
+            .iter()
+            .any(|&other| label_rects_overlap(rect.x0, rect.y0, rect.w, rect.h, other))
+        {
+            let desired_y = rect.y0;
+            let step = rect.h + LABEL_GAP_Y;
+            let mut candidates = Vec::with_capacity(placed.len() * 2 + 10);
+
+            for &other in placed {
+                candidates.push(other.y0 - step);
+                candidates.push(other.y1() + LABEL_GAP_Y);
+            }
+            for k in 1..=(placed.len() + 2) {
+                let delta = k as f32 * step;
+                candidates.push(desired_y - delta);
+                candidates.push(desired_y + delta);
+            }
+            candidates.push(min_y);
+            candidates.push(max_y);
+
+            let mut best: Option<(f32, f32)> = None;
+            for cand_y in candidates {
+                if cand_y < min_y - LABEL_EPS || cand_y > max_y + LABEL_EPS {
+                    continue;
+                }
+                let y = cand_y.clamp(min_y, max_y);
+                if placed
+                    .iter()
+                    .any(|&other| label_rects_overlap(rect.x0, y, rect.w, rect.h, other))
+                {
+                    continue;
+                }
+                let score = (y - desired_y).abs() + if y > desired_y { 0.25 } else { 0.0 };
+                if best.map_or(true, |(_, best_score)| score < best_score) {
+                    best = Some((y, score));
+                }
+            }
+
+            if let Some((best_y, _)) = best {
+                rect.y0 = best_y;
+            }
+        }
+
+        rects[i] = rect;
+    }
+}
+
 fn draw_overhead_labels(
     scene: &mut Pixmap,
     font: &mut SpectatorFont,
@@ -447,11 +539,24 @@ fn draw_overhead_labels(
     overlay: &SpectatorOverlay,
     laika: bool,
 ) {
+    struct PreparedLabel<'a> {
+        rect: LabelRect,
+        header: String,
+        thought: Option<&'a str>,
+        is_you: bool,
+        accent: u32,
+        pad_x: f32,
+        dot_pad: f32,
+        header_size: f32,
+        thought_size: f32,
+    }
+
     let snapshot = frame.snapshot;
     let count = snapshot.tanks().len();
     let scale = snapshot.scale() as f32;
     let takeover_slot = overlay.replay_bar.as_ref().and_then(|b| b.takeover_slot);
 
+    let mut labels: Vec<PreparedLabel<'_>> = Vec::with_capacity(count);
     for tank in snapshot.tanks().iter().filter(|t| t.alive) {
         let pose = frame.tank_pose(tank.id, tank.pose);
         let cx = (pose.position.x + origin.x) as f32;
@@ -487,12 +592,47 @@ fn draw_overhead_labels(
         let pill_w = (header_w + dot_pad).max(thought_w) + pad_x * 2.0;
         let pill_h = if thought.is_some() { 21.5 } else { 13.0 };
 
-        let x = (cx - pill_w / 2.0).clamp(4.0, STAGE_W - pill_w - 4.0);
-        let y = (base_y - pill_h).clamp(4.0, ARENA_H - pill_h - 4.0);
+        let x = (cx - pill_w / 2.0)
+            .clamp(LABEL_MARGIN, (STAGE_W - pill_w - LABEL_MARGIN).max(LABEL_MARGIN));
+        let y = (base_y - pill_h)
+            .clamp(LABEL_MARGIN, (ARENA_H - pill_h - LABEL_MARGIN).max(LABEL_MARGIN));
         let accent = team_accent_color(tank.id, count, laika);
 
-        let bg_rgb = if is_you { 0xFFF9E6 } else { 0xFAFBFD };
-        let border_rgb = if is_you { 0xE67E22 } else { 0xB8C0CC };
+        labels.push(PreparedLabel {
+            rect: LabelRect {
+                id: tank.id,
+                x0: x,
+                y0: y,
+                w: pill_w,
+                h: pill_h,
+            },
+            header,
+            thought,
+            is_you,
+            accent,
+            pad_x,
+            dot_pad,
+            header_size,
+            thought_size,
+        });
+    }
+
+    let mut rects: Vec<LabelRect> = labels.iter().map(|l| l.rect).collect();
+    resolve_overhead_label_overlaps(&mut rects, LABEL_MARGIN, ARENA_H - LABEL_MARGIN);
+    for resolved in rects {
+        if let Some(label) = labels.iter_mut().find(|l| l.rect.id == resolved.id) {
+            label.rect = resolved;
+        }
+    }
+
+    for label in labels {
+        let x = label.rect.x0;
+        let y = label.rect.y0;
+        let pill_w = label.rect.w;
+        let pill_h = label.rect.h;
+        let bg_rgb = if label.is_you { 0xFFF9E6 } else { 0xFAFBFD };
+        let border_rgb = if label.is_you { 0xE67E22 } else { 0xB8C0CC };
+
         fill_rounded_rect(scene, world_transform, x, y, pill_w, pill_h, 3.0, bg_rgb, 218);
         stroke_rounded_rect(
             scene,
@@ -504,30 +644,36 @@ fn draw_overhead_labels(
             3.0,
             border_rgb,
             230,
-            if is_you { 1.3 } else { 0.85 },
+            if label.is_you { 1.3 } else { 0.85 },
         );
 
         // Crisp team dot next to name
-        if let Some(dot) = PathBuilder::from_circle(x + pad_x + 2.6, y + 6.5, 2.4) {
-            scene.fill_path(&dot, &paint(accent, 255), FillRule::Winding, world_transform, None);
+        if let Some(dot) = PathBuilder::from_circle(x + label.pad_x + 2.6, y + 6.5, 2.4) {
+            scene.fill_path(
+                &dot,
+                &paint(label.accent, 255),
+                FillRule::Winding,
+                world_transform,
+                None,
+            );
         }
 
         font.draw_text(
             scene,
             world_transform,
-            (x + pad_x + dot_pad - 1.5, y + 9.4),
-            header_size,
-            &header,
+            (x + label.pad_x + label.dot_pad - 1.5, y + 9.4),
+            label.header_size,
+            &label.header,
             0x20242B,
             245,
         );
 
-        if let Some(th) = thought {
+        if let Some(th) = label.thought {
             font.draw_text(
                 scene,
                 world_transform,
-                (x + pad_x, y + 18.2),
-                thought_size,
+                (x + label.pad_x, y + 18.2),
+                label.thought_size,
                 th,
                 0x5A6474,
                 235,
@@ -1151,5 +1297,101 @@ mod tests {
             Some(500)
         );
         assert_eq!(SpectatorOverlay::replay_bar_hit_test(10.0, 10.0, 500), None);
+    }
+
+    #[test]
+    fn overhead_labels_nudge_apart_when_tanks_are_identical_or_nearby() {
+        let min_y = LABEL_MARGIN;
+        let max_bottom = ARENA_H - LABEL_MARGIN;
+
+        let assert_non_overlapping_and_clamped = |rects: &[LabelRect]| {
+            for (i, a) in rects.iter().enumerate() {
+                assert!(
+                    a.y0 >= min_y - LABEL_EPS && a.y1() <= max_bottom + LABEL_EPS,
+                    "label {} out of vertical bounds: {:?}",
+                    a.id,
+                    a
+                );
+                for b in &rects[i + 1..] {
+                    let x_overlap = a.x0 < b.x1() && a.x1() > b.x0;
+                    let y_overlap = a.y0 < b.y1() && a.y1() > b.y0;
+                    assert!(
+                        !(x_overlap && y_overlap),
+                        "labels {} and {} overlap: {:?} vs {:?}",
+                        a.id,
+                        b.id,
+                        a,
+                        b
+                    );
+                }
+            }
+        };
+
+        // 1. Two tanks at identical mid-arena coordinates (one with thought, one without)
+        let mut identical = vec![
+            LabelRect {
+                id: 0,
+                x0: 220.0,
+                y0: 180.0,
+                w: 84.0,
+                h: 21.5,
+            },
+            LabelRect {
+                id: 1,
+                x0: 220.0,
+                y0: 180.0,
+                w: 72.0,
+                h: 13.0,
+            },
+        ];
+        resolve_overhead_label_overlaps(&mut identical, min_y, max_bottom);
+        assert_non_overlapping_and_clamped(&identical);
+
+        // 2. Three nearby tanks clustered against the top arena boundary
+        let mut top_cluster = vec![
+            LabelRect {
+                id: 0,
+                x0: 140.0,
+                y0: 4.0,
+                w: 80.0,
+                h: 13.0,
+            },
+            LabelRect {
+                id: 1,
+                x0: 148.0,
+                y0: 8.0,
+                w: 78.0,
+                h: 21.5,
+            },
+            LabelRect {
+                id: 2,
+                x0: 144.0,
+                y0: 6.0,
+                w: 76.0,
+                h: 13.0,
+            },
+        ];
+        resolve_overhead_label_overlaps(&mut top_cluster, min_y, max_bottom);
+        assert_non_overlapping_and_clamped(&top_cluster);
+
+        // 3. Two tanks clustered at the bottom arena edge (must nudge upward inside bounds)
+        let mut bottom_cluster = vec![
+            LabelRect {
+                id: 0,
+                x0: 300.0,
+                y0: max_bottom - 13.0,
+                w: 80.0,
+                h: 13.0,
+            },
+            LabelRect {
+                id: 1,
+                x0: 305.0,
+                y0: max_bottom - 21.5,
+                w: 82.0,
+                h: 21.5,
+            },
+        ];
+        resolve_overhead_label_overlaps(&mut bottom_cluster, min_y, max_bottom);
+        assert_non_overlapping_and_clamped(&bottom_cluster);
     }
 }

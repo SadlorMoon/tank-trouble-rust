@@ -6,7 +6,7 @@ title TankTrouble Rust - 4399 Cyber Cricket Live
 echo.
 echo ====================================================================
 echo   TankTrouble Rust - Pure 4399 v4.0 Cyber Cricket Live Spectator
-echo   Lineup : Master4399 vs Laika vs Starter4399 (120Hz Smooth)
+echo   Lineup : Master4399 vs Sniper vs Rusher vs Laika (120Hz Smooth)
 echo --------------------------------------------------------------------
 echo   Hotkeys:
 echo     L          : Toggle bot labels ^& thought bubbles
@@ -30,10 +30,10 @@ if exist "target\release\tank_debug_app.exe" (
 
 if defined APP_EXE (
     echo [4399 Cricket] Using binary: %APP_EXE%
-    "%APP_EXE%" --120hz --bot "cmd:python bots/master_4399_bot.py" --name Master4399 --bot laika --name Laika --bot "cmd:python bots/starter_4399_bot.py" --name Starter4399 %*
+    "%APP_EXE%" --120hz --bot "cmd:python bots/master_4399_bot.py" --name Master4399 --bot "cmd:python bots/sniper_4399_bot.py" --name Sniper --bot "cmd:python bots/rusher_4399_bot.py" --name Rusher --bot laika --name Laika %*
 ) else (
     echo [4399 Cricket] Prebuilt binary not found. Building and launching via cargo...
-    cargo run --release -p tank_debug_app -- --120hz --bot "cmd:python bots/master_4399_bot.py" --name Master4399 --bot laika --name Laika --bot "cmd:python bots/starter_4399_bot.py" --name Starter4399 %*
+    cargo run --release -p tank_debug_app -- --120hz --bot "cmd:python bots/master_4399_bot.py" --name Master4399 --bot "cmd:python bots/sniper_4399_bot.py" --name Sniper --bot "cmd:python bots/rusher_4399_bot.py" --name Rusher --bot laika --name Laika %*
 )
 
 if errorlevel 1 (

@@ -95,7 +95,7 @@ class Starter4399Bot:
             self.prev_fire = False
 
         me = obs.get("me") or {}
-        if not me.get("alive", False) or obs.get("phase") not in ("playing", "aftermath"):
+        if not me.get("alive", False) or obs.get("phase") not in ("playing", "ending", "aftermath"):
             self.prev_fire = False
             return self._out(False, False, False, False, False, "等待回合")
 
@@ -112,8 +112,12 @@ class Starter4399Bot:
         my_id = int(obs.get("my_id", me.get("id", 0)))
         enemies = [t for t in (obs.get("tanks") or []) if t.get("alive") and int(t.get("id", -1)) != my_id]
         if not enemies:
-            self.prev_fire = False
-            return self._out(False, False, False, False, False, "全场清空")
+            # 4 秒胜利倒计时（aftermath / ending）：保持躲避残余弹幕，绝不原地发呆！
+            dodge_angle = self._find_dodge_angle(obs, mx, my, scale, False)
+            if dodge_angle is not None:
+                fwd, bwd, left, right = self._steer_toward(mx, my, mang, dodge_angle, walls, scale)
+                return self._commit(fwd, bwd, left, right, False, "胜利倒计时避弹!")
+            return self._commit(False, False, False, False, False, "胜利倒计时戒备")
         enemy = min(enemies, key=lambda t: math.hypot(t["x"] - mx, t["y"] - my))
         ex, ey = float(enemy["x"]), float(enemy["y"])
         dist_enemy = math.hypot(ex - mx, ey - my)

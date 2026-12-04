@@ -408,8 +408,27 @@ body {
   flex: 1;
   min-width: 0;
   overflow-x: auto;
-  padding: 2px 0;
+  overflow-y: hidden;
+  padding: 2px 0 3px;
   scrollbar-width: thin;
+  scrollbar-color: #c4c4c4 transparent;
+}
+
+.curated-pills::-webkit-scrollbar {
+  height: 5px;
+}
+
+.curated-pills::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.curated-pills::-webkit-scrollbar-thumb {
+  background: #c4c4c4;
+  border-radius: 999px;
+}
+
+.curated-pills::-webkit-scrollbar-thumb:hover {
+  background: #9e9e9e;
 }
 
 .curated-empty {
@@ -519,6 +538,7 @@ body {
 .scrubber-wrap {
   position: relative;
   flex: 1;
+  min-width: 140px;
   height: 22px;
   display: flex;
   align-items: center;
@@ -876,6 +896,31 @@ body {
   .subbar {
     padding: 4px 6px;
   }
+  .curated-strip {
+    gap: 6px;
+  }
+  .curated-pill {
+    height: 24px;
+    padding: 0 8px;
+    font-size: 11.5px;
+  }
+  .curated-refresh {
+    height: 24px;
+  }
+  .takeover-box {
+    margin-left: 0;
+  }
+  .timeline-row {
+    gap: 6px;
+  }
+  .tick-readout {
+    min-width: 64px;
+    font-size: 11.5px;
+  }
+  .meta-readout {
+    max-width: 100%;
+    flex: 1 1 100%;
+  }
   .arcade-input.url-input {
     width: 145px;
   }
@@ -893,5 +938,19 @@ body {
   }
   .footer-hint {
     display: none;
+  }
+}
+
+@media (max-width: 560px) {
+  .curated-strip {
+    flex-wrap: wrap;
+    gap: 5px 6px;
+  }
+  .curated-refresh {
+    margin-left: auto;
+  }
+  .curated-pills {
+    order: 3;
+    flex: 1 1 100%;
   }
 }

@@ -708,6 +708,19 @@ class SpectatorOverlay {
     ctx.save();
     ctx.textBaseline = 'middle';
 
+    const nameFont = '700 10.5px "Microsoft YaHei", "PingFang SC", system-ui, sans-serif';
+    const weapFont = '700 10px "Microsoft YaHei", "PingFang SC", system-ui, sans-serif';
+    const padX = 6;
+    const dotR = 3.2;
+    const dotGap = 5;
+    const sepGap = 8;
+    const pillH = 18;
+    const margin = 6;
+    const gapX = 2;
+    const gapY = 3;
+
+    // 1. Collect all alive tank label boxes
+    const labels = [];
     for (const t of tanks) {
       if (!t.alive) continue;
       const pose = tankPoses.get(t.id);
@@ -723,39 +736,104 @@ class SpectatorOverlay {
       const isSpecial = wKey !== 'bullet';
       const isMine = snap.your_slot !== null && snap.your_slot !== undefined && t.id === snap.your_slot;
 
-      const nameFont = '700 10.5px "Microsoft YaHei", "PingFang SC", system-ui, sans-serif';
-      const weapFont = '700 10px "Microsoft YaHei", "PingFang SC", system-ui, sans-serif';
-
       ctx.font = nameFont;
       const nameW = ctx.measureText(nameStr).width;
       ctx.font = weapFont;
       const weapW = ctx.measureText(weaponStr).width;
-
-      const padX = 6;
-      const dotR = 3.2;
-      const dotGap = 5;
-      const sepGap = 8;
-      const pillH = 18;
       const pillW = Math.ceil(padX + dotR * 2 + dotGap + nameW + sepGap + weapW + padX);
 
       const cx = ox + pose.x * viewScale;
       const anchorY = oy + (pose.y - 17.5 * unit) * viewScale;
-      const px = clamp(Math.round(cx - pillW * 0.5), 6, Math.max(6, cssWidth - pillW - 6));
-      const py = clamp(Math.round(anchorY - pillH), 6, Math.max(6, cssHeight - pillH - 6));
+      const x0 = clamp(Math.round(cx - pillW * 0.5), margin, Math.max(margin, cssWidth - pillW - margin));
+      const y0 = clamp(Math.round(anchorY - pillH), margin, Math.max(margin, cssHeight - pillH - margin));
+
+      labels.push({
+        id: t.id,
+        colors,
+        nameStr,
+        weaponStr,
+        isSpecial,
+        isMine,
+        nameW,
+        pillW,
+        pillH,
+        x0,
+        y0,
+        x1: x0 + pillW,
+        y1: y0 + pillH,
+      });
+    }
+
+    // 2. Deterministic top-to-bottom anti-overlap nudge so nearby tank pills never collide
+    labels.sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0 || a.id - b.id);
+    const overlapsAny = (x0, y0, w, h, placed) => {
+      const x1 = x0 + w;
+      const y1 = y0 + h;
+      for (const p of placed) {
+        if (x0 < p.x1 + gapX && x1 + gapX > p.x0 && y0 < p.y1 + gapY && y1 + gapY > p.y0) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const placed = [];
+    for (const item of labels) {
+      const minY = margin;
+      const maxY = Math.max(margin, cssHeight - item.pillH - margin);
+      if (overlapsAny(item.x0, item.y0, item.pillW, item.pillH, placed)) {
+        const desiredY = item.y0;
+        const step = item.pillH + gapY;
+        const candidates = [];
+        for (const p of placed) {
+          candidates.push(p.y0 - step);
+          candidates.push(p.y1 + gapY);
+        }
+        for (let k = 1; k <= placed.length + 2; k++) {
+          candidates.push(desiredY - k * step);
+          candidates.push(desiredY + k * step);
+        }
+        candidates.push(minY, maxY);
+
+        let bestY = null;
+        let bestScore = Infinity;
+        for (const rawY of candidates) {
+          if (rawY < minY || rawY > maxY) continue;
+          const candY = Math.round(rawY);
+          if (overlapsAny(item.x0, candY, item.pillW, item.pillH, placed)) continue;
+          const score = Math.abs(candY - desiredY) + (candY > desiredY ? 0.25 : 0);
+          if (score < bestScore) {
+            bestScore = score;
+            bestY = candY;
+          }
+        }
+
+        if (bestY !== null) {
+          item.y0 = clamp(bestY, minY, maxY);
+          item.y1 = item.y0 + item.pillH;
+        }
+      }
+      placed.push(item);
+    }
+
+    // 3. Draw resolved overhead pills
+    for (const item of placed) {
+      const px = item.x0;
+      const py = item.y0;
 
       // Light 4399 translucent card
       ctx.fillStyle = 'rgba(255, 255, 255, 0.90)';
-      drawRoundedRect(ctx, px, py, pillW, pillH, 9);
+      drawRoundedRect(ctx, px, py, item.pillW, item.pillH, 9);
       ctx.fill();
 
-      ctx.strokeStyle = isMine ? '#1E1E1E' : hexToRgba(colors.badge, 0.85);
-      ctx.lineWidth = isMine ? 1.8 : 1.25;
+      ctx.strokeStyle = item.isMine ? '#1E1E1E' : hexToRgba(item.colors.badge, 0.85);
+      ctx.lineWidth = item.isMine ? 1.8 : 1.25;
       ctx.stroke();
 
-      const midY = py + pillH * 0.5 + 0.5;
+      const midY = py + item.pillH * 0.5 + 0.5;
       // Team dot
       const dotX = px + padX + dotR;
-      ctx.fillStyle = colors.badge;
+      ctx.fillStyle = item.colors.badge;
       ctx.beginPath();
       ctx.arc(dotX, midY, dotR, 0, Math.PI * 2);
       ctx.fill();
@@ -765,18 +843,18 @@ class SpectatorOverlay {
       ctx.font = nameFont;
       ctx.textAlign = 'left';
       ctx.fillStyle = '#1A1A1A';
-      ctx.fillText(nameStr, curX, midY);
+      ctx.fillText(item.nameStr, curX, midY);
 
-      // Subtle divider dot
-      curX += nameW + sepGap * 0.5;
+      // Subtle divider bar
+      curX += item.nameW + sepGap * 0.5;
       ctx.fillStyle = '#B0B0B0';
-      ctx.fillRect(curX - 0.5, py + 4, 1, pillH - 8);
+      ctx.fillRect(curX - 0.5, py + 4, 1, item.pillH - 8);
 
       // Current weapon tag
       curX += sepGap * 0.5;
       ctx.font = weapFont;
-      ctx.fillStyle = isSpecial ? '#C61A1A' : '#666666';
-      ctx.fillText(weaponStr, curX, midY);
+      ctx.fillStyle = item.isSpecial ? '#C61A1A' : '#666666';
+      ctx.fillText(item.weaponStr, curX, midY);
     }
 
     ctx.restore();

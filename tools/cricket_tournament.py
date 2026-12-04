@@ -29,8 +29,10 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 DEFAULT_ROSTER = (
     "Master4399=cmd:python bots/master_4399_bot.py,"
-    "Laika=laika,"
-    "Starter4399=cmd:python bots/starter_4399_bot.py"
+    "Sniper=cmd:python bots/sniper_4399_bot.py,"
+    "Rusher=cmd:python bots/rusher_4399_bot.py,"
+    "Trapper=cmd:python bots/trapper_4399_bot.py,"
+    "Laika=laika"
 )
 
 NORMAL_WEAPON_KEYS = frozenset({"bullet", "normal", "standard", ""})

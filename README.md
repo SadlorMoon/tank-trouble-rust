@@ -74,7 +74,7 @@ cargo run --release -p tank_arena -- \
 
 ### 4. 赛博斗蛐蛐观战、`.ttrep` 回放工坊与一键残局接管
 
-- **实时 120Hz 赛博斗蛐蛐观战**：双击 [`Start_4399_Cricket_Live.cmd`](Start_4399_Cricket_Live.cmd)，实时观看 `Master4399` vs `Laika` vs `Starter4399` 同场竞技（支持气泡思考词 `L` 与弹道轨迹 `X`）。
+- **实时 120Hz 赛博斗蛐蛐观战**：双击 [`Start_4399_Cricket_Live.cmd`](Start_4399_Cricket_Live.cmd)，实时观看 `Master4399` vs `Sniper`（几何狙击手） vs `Rusher`（重装突击手） vs `Laika` 四方混战（支持气泡思考词 `L` 与轨迹尾迹 `X`）。
 - **锦标赛天梯 & Top-3 精彩回放策展**：运行 [`tools/cricket_tournament.py`](tools/cricket_tournament.py)，自动完成 **镜像 1v1 循环赛 + 多人 FFA 道具大乱斗**，输出完整排行榜并精选 3 场最刺激的 `.ttrep` 回放与 `manifest.json` 存入 `sample_replays/`：
   ```bash
   # 运行完整赛博斗蛐蛐锦标赛并策展 sample_replays/
@@ -101,7 +101,7 @@ cargo run --release -p tank_arena -- \
 | `crates/tank_arena` | 纯正 4399 无头 Bot SDK 竞技场 CLI、JSON-Lines 子进程桥、遥测统计与 `.ttrep` v1 录制编码器 |
 | `crates/tank_debug_app` | 原生桌面客户端（经典本地游玩、联机客户端、赛博斗蛐蛐观战、`.ttrep` 回放工坊与残局接管） |
 | `crates/tank_parity` | 4399 原版行为一致性与确定性校验工具 |
-| `bots/` & `docs/` | 示例 Python Bot（`starter_4399_bot.py`、`master_4399_bot.py`）与 Bot SDK 完整文档 |
+| `bots/` & `docs/` | 5 支零依赖纯 4399 Python Bot（`master_4399_bot.py` 全武器大师、`sniper_4399_bot.py` 几何狙击手、`rusher_4399_bot.py` 重装突击手、`trapper_4399_bot.py` 幽灵陷阱师、`starter_4399_bot.py` 入门模板）与完整中文 SDK 指南 |
 | `tools/` | 10 项武器考场（`weapon_drills.py`）、镜像评测器（`eval_4399_bot.py`）、赛博斗蛐蛐锦标赛策展器（`cricket_tournament.py`）、WASM 构建脚本 |
 | `web/` | 零构建纯原生网页/手机触控端与静态资源服务器（`serve.py`） |
 | `local_assets/` | 4399 原版完整贴图包与 30 条原版 WAV 音效包 |
