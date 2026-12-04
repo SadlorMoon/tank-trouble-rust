@@ -39,6 +39,43 @@ pub struct SubprocessBot {
     pub stale_replies: u64,
 }
 
+/// 兼容 Windows `CommandLineToArgvW` 语义的命令行分词器：
+/// 仅以双引号 `"` 作为含空格参数的定界符，保留 Windows 路径反斜杠与字面量单引号（如 `python -c exec(__import__('base64')...)`）。
+pub(crate) fn split_command_line(command_line: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut in_double_quote = false;
+    let mut chars = command_line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_double_quote {
+            if ch == '"' {
+                in_double_quote = false;
+            } else if ch == '\\' && chars.peek() == Some(&'"') {
+                cur.push('"');
+                chars.next();
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' {
+            in_double_quote = true;
+            in_token = true;
+        } else if ch.is_whitespace() {
+            if in_token {
+                args.push(std::mem::take(&mut cur));
+                in_token = false;
+            }
+        } else {
+            cur.push(ch);
+            in_token = true;
+        }
+    }
+    if in_token {
+        args.push(cur);
+    }
+    args
+}
+
 impl SubprocessBot {
     pub fn spawn(
         name: impl Into<String>,
@@ -47,7 +84,7 @@ impl SubprocessBot {
         timeout_ms: u64,
         delay_ticks: usize,
     ) -> Result<Self, String> {
-        let parts: Vec<&str> = command_line.split_whitespace().collect();
+        let parts = split_command_line(command_line);
         let (program, args) = parts
             .split_first()
             .ok_or_else(|| "外部 Bot 启动命令不能为空".to_string())?;
@@ -363,5 +400,39 @@ impl Drop for SubprocessBot {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_command_line;
+
+    #[test]
+    fn split_command_line_handles_windows_paths_and_quotes() {
+        let parts = split_command_line(
+            r#"python "C:\My Bots\neural_policy_bot.py" --weights "C:\Users\Admin\AppData\Local\Temp\trained.json" --hybrid-safety"#,
+        );
+        assert_eq!(
+            parts,
+            vec![
+                "python",
+                r"C:\My Bots\neural_policy_bot.py",
+                "--weights",
+                r"C:\Users\Admin\AppData\Local\Temp\trained.json",
+                "--hybrid-safety",
+            ]
+        );
+        let inline = split_command_line(
+            "python -u -c exec(__import__('base64').b64decode('YWJj').decode())",
+        );
+        assert_eq!(
+            inline,
+            vec![
+                "python",
+                "-u",
+                "-c",
+                "exec(__import__('base64').b64decode('YWJj').decode())",
+            ]
+        );
     }
 }
