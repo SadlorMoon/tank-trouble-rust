@@ -1,6 +1,6 @@
 # 完整对话记录：Rust 基座性能优化（perf/foundation）
 
-来源：docs/raw_transcript/transcript_perf_foundation.jsonl（会话 229e06ff-3ead-4a17-8d0b-a38d4bb696aa，总计 575 条日志事件，提取出 108 条用户与助手主交互）
+来源：docs/raw_transcript/transcript_perf_foundation.jsonl（会话 229e06ff-3ead-4a17-8d0b-a38d4bb696aa，总计 638 条日志事件，提取出 121 条用户与助手主交互）
 
 ---
 
@@ -898,6 +898,137 @@ The current local time is: 2026-12-04T13:57:39+08:00.
 ## [570] 🤖 助手 (2026-12-04T05:58:08Z)
 
 查到了仓库 `docs/` 原本的对话归档格式（`docs/CONVERSATION_MESSAGES.md` + `docs/raw_transcript/transcript.jsonl`）。为不覆盖历史对话，我把本对话完整导出为 `docs/raw_transcript/transcript_perf_foundation.jsonl` 与可读版 `docs/CONVERSATION_PERF_FOUNDATION.md`（以及优化规划 `docs/perf_foundation_plan.md`），先确认 `transcript.jsonl` 字段结构后立刻生成并推送到 `perf/foundation`。
+
+---
+
+## [574] 🤖 助手 (2026-12-04T05:58:54Z)
+
+本对话已完整归档并推送到远端（`d0b9a5a`）。再快速核对一下 `tank_core` 的依赖与 `Battle` 状态字段，确保对远程联机低配小带宽部署的分析有准确的数据支撑。
+
+---
+
+## [577] 🤖 助手 (2026-12-04T05:59:15Z)
+
+### 1. 本对话归档上传状态
+
+刚才我确实只推送了代码提交，漏传了本对话的完整记录——**刚刚已经按仓库 `docs/` 历史归档规范补传并推送到 `origin/perf/foundation`（提交 `d0b9a5a`）**，新增了 3 个文件（不覆盖历史对话）：
+
+- [CONVERSATION_PERF_FOUNDATION.md](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/docs/CONVERSATION_PERF_FOUNDATION.md)（从完整日志提取的 108 条无截断用户/助手主交互记录）
+- [transcript_perf_foundation.jsonl](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/docs/raw_transcript/transcript_perf_foundation.jsonl)（完整原始会话日志）
+- [perf_foundation_plan.md](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/docs/perf_foundation_plan.md)（本轮基座优化规划）
+
+后续每一轮迭代完成后，我都会同步把**新增代码 + 更新后的完整对话记录**一起提交并推送到对应分支。
+
+---
+
+### 2. 基座对「小带宽、低性能服务器远程多人联机」的适配评估
+
+**结论：这套基座在架构上非常契合小带宽、低配 VPS（如 1–2 核 / 1 GB / 3–5 Mbps 轻量服务器）的多人实时联机，核心难点（跨平台确定性、超低 CPU、超廉价回滚存档、1 字节输入编码）已经全部打通；真正进入联机开发时，只需在 `tank_core` 补 3–4 个很薄的接口即可。**
+
+#### A. 低性能服务器 CPU / 内存实测推算（逻辑固定 25Hz = 每 tick 40 ms）
+
+| 场景 | 单 tick 实测耗时 | 25Hz 单房间占单核 CPU | 1 核理论承载房间数（纯仿真） |
+| --- | --- | --- | --- |
+| 2P 真人房（`core_step`） | 2.13 µs | **0.0053%** | > 10,000 房（瓶颈在 OS 网络栈） |
+| 8P 真人房（`core_step`） | 6.86 µs | **0.017%** | > 4,000 房 |
+| 16P 全武器真人房（`core_step_weapons`） | 18.96 µs | **0.047%** | > 1,500 房（100 房 1600 人仅占 < 5% 单核） |
+| 16P 全 Laika 补位房（`WorldThreats`） | 310 µs | **0.78%** | 单核 ~80–100 房（2 核百房无压力） |
+
+- **内存**：迷宫几何与墙表由 `Arc` 共享，单房稳态 `Battle` 仅几十 KB；哪怕服务端保留 32 帧历史状态用于校验/回滚，单房内存也在 **< 300 KB**。
+
+#### B. 小带宽服务器流量推算（为何能省出 10×–30× 带宽）
+
+因为基座已实现 **跨平台逐位确定性**（[det_math.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/det_math.rs) 纯 Rust `libm` + `SplitMix64` + 零哈希表遍历顺序），联机可以采用 **「服务端权威裁决 + 输入流同步 + 客户端本地预测/回滚（Rollback）」**，而不是每帧广播几 KB 的全图实体坐标快照：
+
+- **输入已极致压缩**：[replay.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/replay.rs#L20-L49) 的 `encode_input` 将 5 键输入压为 **1 字节（低 5 bit）**；桌面端鼠标模式（`mouse_to_tank_input`）也已转为等效 5 键，**无需高频传鼠标坐标**。
+- **上行（客户端 → 服务端）**：`tick(4B) + 当前输入(1B) + 最近4帧防丢包冗余(4B)` ≈ 12–20 B 载荷，25Hz 下含 UDP/IP 包头仅 **~1.2 KB/s（< 10 Kbps）**。
+- **下行（服务端 → 客户端，满编 16P 房）**：`tick(4B) + 16×1B 输入 + 冗余 + 偶发 8B 校验和` ≈ 90–120 B 载荷，25Hz 下单玩家约 **~3.5 KB/s**，**整间 16 人房总下行仅 ~55 KB/s（~0.44 Mbps）**。
+- 一台 **3 Mbps 轻量服务器**即可稳定同时跑 **5–6 间 16P 满编房（~90 人同时激战）** 或 **30+ 间 4P 房**。
+
+#### C. 实时性与一致性：基座已解决的 vs 联机阶段还需补的 4 个小口子
+
+**基座已就绪**：
+1. **本地零操作延迟（实时性）**：25Hz 逻辑与 60/120Hz 插值渲染（[interpolate.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/interpolate.rs)）完全解耦；`Battle::clone` 实测 2P 仅 **0.72 µs**、16P 仅 **1.86 µs**。客户端可以立即预测本地输入，等远端输入到达（如 60–150 ms 延迟，即 2–4 tick）时回滚重演 4 帧 16P 仅耗时 `4 × 19 µs = 0.076 ms`，连 120Hz 单帧预算的 1% 都不到，手感丝滑且无卡顿。
+2. **跨平台逐位一致性**：Windows / Linux / macOS / x86_64 / ARM64 / WASM 共享同一套 `libm` 与确定性规则，6 组 FNV-1a 黄金哈希守卫已锁定。
+
+**后续接入联机层时只需补 4 个小功能（不动现有架构）**：
+1. **`Battle::state_checksum(&self) -> u64` 下沉到 `tank_core`**：目前校验和在 `tank_bench` 里；下沉后服务端每 25 tick（1 秒）随包下发 8 字节哈希，客户端一旦失步（Desync）可秒级发现。
+2. **`Battle` 状态二进制序列化（断线重连 / 中途观战 / 失步纠偏）**：`tank_core` 目前零 `serde` 依赖；补一个可选 `serde` feature 或紧凑二进制编解码，16P 全量状态压缩后仅 ~2–4 KB，仅在进房、重连或失步时下发一次，平时不占带宽。
+3. **防作弊边界取舍（隐身地雷 / 随机种子）**：
+   - 好友房 / 轻量小带宽模式：用 **输入同步 + 服务端权威校验**（最省带宽、客户端最丝滑），代价是客户端内存里持有完整 `Battle` 状态（隐身地雷位置在内存中存在）；
+   - 强防作弊排位模式：服务端权威跑 `Battle::step`，只下发经 `visible_for` 裁剪后的 **二进制 Delta Snapshot（增量快照）**，隐藏对手隐身地雷与未触发随机数，16P 单人下行约 10–15 KB/s，低配 CPU 依然无压力，只是带宽成本略高。
+4. **`RemoteAimEvent` 稀疏量化**：遥控导弹若开放鼠标/坐标引导，把 `f64` 目标点量化为 `u16` 定点网格坐标并在有效 tick 稀疏附带，即可保持与 5-bit 输入同样极低的带宽开销且不破坏确定性。
+
+---
+
+## [578] 👤 用户 (2026-12-04T06:12:36Z)
+
+<USER_REQUEST>
+非常好！但有个注意的点远程联机不全是真人和laika，还有玩家用ai根据sdk接口自训练迭代写出来的自动对战程序，这个也要考虑进去，此外之前写的sdk如果有需要更新优化的也要做
+</USER_REQUEST>
+<ADDITIONAL_METADATA>
+The current local time is: 2026-12-04T14:12:36+08:00.
+</ADDITIONAL_METADATA>
+
+---
+
+## [579] 🤖 助手 (2026-12-04T06:12:37Z)
+
+这个场景非常关键——远程联机同时混编「真人 + 内置 Laika + 玩家本地运行（或托管）的 SDK 自训练外部 AI 代理」时，**观测协议、防作弊、延迟公平性、客户端代理桥接、RL/推理吞吐**都会直接决定 SDK 和联机基座的设计。先完整读取现有的 SDK 文档、打包脚本、`protocol.rs` 和竞技场规划，再结合实情给出全盘设计与 SDK 升级清单。
+
+---
+
+## [590] 🤖 助手 (2026-12-04T06:13:52Z)
+
+这个考虑非常关键——我先检查 `crates/tank_arena/src/subprocess.rs` 和 `tank_core/src/battle.rs`，准备直接把 **远程联机 + 外部 SDK Bot 混编** 所需的基座能力与 **Bot SDK v2.1** 的缺口一并补齐落地（包含 `Battle::state_checksum`、补全人类可见的蛮牛/地雷倒计时/追踪锁敌/回合元信息字段、修正文档 `team` 编号错误、单调 tick 防回滚重发保护、`verify_bot.py` 联机合规体检工具，以及打包器/评测脚本同步）。
+
+---
+
+## [604] 🤖 助手 (2026-12-04T06:15:07Z)
+
+开始实施第一批 Rust 基座与协议升级：在 `tank_core` 内置 `state_checksum()` 零分配确定性校验和，并在 `tank_arena` 落地向后兼容的 SDK v2.1 协议（补全人类可见的蛮牛阶段、地雷倒计时与触发半径、追踪锁敌目标、死光余帧、回合元信息与 `round_end`）以及单调 tick 防回滚重发守卫。
+
+---
+
+## [611] 🤖 助手 (2026-12-04T06:16:30Z)
+
+Rust 基座校验和与 `tank_arena` SDK v2.1 协议已写完。现在同步升级外围 SDK 工具与文档：新增 `tools/verify_bot.py` 联机合规体检工具、修复 `eval_bot.py` 二进制查找优先级、升级 `package_bot_sdk.py` 模板与打包清单，并完整更新 `docs/BOT_SDK_黑盒开发指南.md`。
+
+---
+
+## [618] 🤖 助手 (2026-12-04T06:17:56Z)
+
+SDK v2.1 协议、`verify_bot.py`、打包器与开发指南均已更新完成。现在跑全量编译/单测校验、用 `verify_bot.py` 实测示例 Bot 与打包后的黑盒 `bot_template.py`，并核对 `arena_ipc_16p` 基准吞吐是否仍保持零分配高速。
+
+---
+
+## [622] 🤖 助手 (2026-12-04T06:18:22Z)
+
+修正两处小编译问题（`snapshot.rs` 补 `ToroPhase` 路径、`battle.rs` 去掉已存在的重复 getter），立即重跑完整验证。
+
+---
+
+## [626] 🤖 助手 (2026-12-04T06:18:59Z)
+
+全工作区 `cargo check` 已零警告通过，正在执行单测、黑盒打包、Bot 体检与 IPC 基准，等待完成。
+
+---
+
+## [628] 🤖 助手 (2026-12-04T06:19:52Z)
+
+全量编译、单测、6/6 金标准哈希和打包冒烟都一次过了，`arena_ipc_16p` 仍保持 `32.9 us/tick | 0.0 allocs/t`！顺带实测 `verify_bot.py` 时发现一个小顺序 bug（先排序再切 `[1:]` 导致把最慢冷启动帧算进了稳态峰值），立刻修掉重测，然后把代码与最新完整对话一并提交推送到 `perf/foundation`。
+
+---
+
+## [631] 🤖 助手 (2026-12-04T06:20:14Z)
+
+`bot_template.py` 已 cleanly 通过体检（`p95=0.35ms, steady_max=1.12ms, tick 回传 80/80`）。顺带加固 `verify_bot.py` 在子进程提前崩溃时的管道写入保护（避免写 Round 2 时抛出 `OSError`，直接打印子进程 `stderr`），并核对 `bots/` 目录后再提交推送。
+
+---
+
+## [634] 🤖 助手 (2026-12-04T06:20:44Z)
+
+`verify_bot.py` 异常报错与正常体检均已验证通过。现在将本轮全部基座与 SDK v2.1 升级提交，并同步更新完整对话记录后推送至 `origin/perf/foundation`。
 
 ---
 
