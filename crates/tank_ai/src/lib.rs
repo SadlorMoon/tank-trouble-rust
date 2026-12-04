@@ -1,11 +1,12 @@
 //! Deterministic tank controls driven by visible terrain and render snapshots.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "perf-profile"), forbid(unsafe_code))]
 
 mod evasion;
 mod motion;
 mod navigation;
 mod opening;
+pub mod profile;
 mod specials;
 mod trajectory;
 
@@ -93,12 +94,14 @@ impl LaikaBot {
     /// Repeated calls with the same frame return the same input. A new round
     /// clears route, motion history, and trigger state automatically.
     pub fn input(&mut self, maze: &Maze, snapshot: &RenderSnapshot) -> TankInput {
+        profile::mark_call();
         let number = snapshot.round_number();
         if self.round.as_ref().map_or(true, |round| {
             round.number != number
                 || !round.navigation.matches(maze)
                 || round.last_tick.map_or(false, |tick| tick > snapshot.tick())
         }) {
+            let _scope = profile::init_round();
             let delay = if self.opening_seed.is_some() {
                 ROUND_START_PAUSE
             } else {
@@ -271,7 +274,10 @@ impl RoundMemory {
                 tactics.clear();
             }
         }
-        let targets = self.targets(maze, snapshot, tank.id, consecutive);
+        let targets = {
+            let _scope = profile::targets();
+            self.targets(maze, snapshot, tank.id, consecutive)
+        };
         // A stored aimer can be absent because its muzzle is obstructed.
         // Only a launched beam should keep the laser carrier still.
         let laser_ready = tank.weapon == WeaponKind::Laser
@@ -313,14 +319,20 @@ impl RoundMemory {
             self.progress = None;
             self.reposition = None;
         }
-        if let Some(input) = self.reposition_input(maze, snapshot, tank, &motion, &targets, start) {
-            return input;
+        {
+            let _scope = profile::reposition();
+            if let Some(input) =
+                self.reposition_input(maze, snapshot, tank, &motion, &targets, start)
+            {
+                return input;
+            }
         }
         let own_shield = snapshot.equipment().iter().any(|gear| matches!(gear,
             EquipmentSnapshot::Shield { owner, impacts_left, .. } if *owner == tank.id && *impacts_left > 0));
         // A prolonged exchange needs a fresh shot and route search instead of
         // keeping the opening policy's decaying priorities for the entire duel.
         if toro.is_none() && !own_shield && tick.saturating_sub(self.start_at) < TIMED_GOAL_LIMIT {
+            let _scope = profile::timed_opening();
             if let Some(input) = self.timed_input(
                 maze,
                 snapshot,
@@ -334,7 +346,10 @@ impl RoundMemory {
                 return input;
             }
         }
-        let threats = Threats::observe(maze, snapshot, tank);
+        let threats = {
+            let _scope = profile::threats_observe();
+            Threats::observe(maze, snapshot, tank)
+        };
         let clear_mines =
             tank.weapon == WeaponKind::Mine && tick.saturating_sub(self.weapon_since) >= 72;
         let ammo_used = snapshot
@@ -342,27 +357,37 @@ impl RoundMemory {
             .iter()
             .filter(|shot| shot.owner == tank.id)
             .count();
-        let mut goal = self.choose_goal(
-            maze,
-            snapshot,
-            tank,
-            &targets,
-            &threats,
-            start,
-            (ammo_used, max_bullets),
-            toro.is_some(),
-        );
-        if clear_mines && matches!(goal, Goal::Pursue(..)) && tick / 32 % 2 == tank.id as u64 % 2 {
-            goal = Goal::Retreat;
-        }
-        let planned = self.navigate(maze, tank, &motion, &targets, start, goal, tick);
+        let (goal, planned) = {
+            let _scope = profile::goal_and_nav();
+            let mut goal = self.choose_goal(
+                maze,
+                snapshot,
+                tank,
+                &targets,
+                &threats,
+                start,
+                (ammo_used, max_bullets),
+                toro.is_some(),
+            );
+            if clear_mines
+                && matches!(goal, Goal::Pursue(..))
+                && tick / 32 % 2 == tank.id as u64 % 2
+            {
+                goal = Goal::Retreat;
+            }
+            let planned = self.navigate(maze, tank, &motion, &targets, start, goal, tick);
+            (goal, planned)
+        };
         let recovering = matches!(self.actions.last(), Some(Action::EscapeWall { .. }));
         let previous_dodge =
             (consecutive && self.status == LaikaStatus::Dodging).then_some(TankInput {
                 fire: false,
                 ..self.last_input
             });
-        let evasive = threats.dodge_trajectories(maze, tank, &motion, planned, previous_dodge);
+        let evasive = {
+            let _scope = profile::dodge();
+            threats.dodge_trajectories(maze, tank, &motion, planned, previous_dodge)
+        };
         self.status = if evasive.is_some() {
             LaikaStatus::Dodging
         } else if recovering {
@@ -380,6 +405,7 @@ impl RoundMemory {
             )
         {
             if can_press && !dodging && self.status != LaikaStatus::Recovering {
+                let _scope = profile::specials();
                 if let Some(action) = specials::attack(
                     maze,
                     snapshot,
@@ -412,90 +438,92 @@ impl RoundMemory {
             }
             self.shot_hold = 0;
         }
-        let close_enough = targets
-            .iter()
-            .filter_map(|target| maze.cell_at(target.tank.pose.position))
-            .any(|cell| {
-                self.navigation.distance(start, cell).map_or(false, |d| {
-                    d <= (SHOOT_PATH_NODES - 1) as f64 * std::f64::consts::SQRT_2
-                }) && self.navigation.path_to(maze, start, cell).len() <= SHOOT_PATH_NODES
-            });
-        let holding = self.gatling_held > 0;
-        let weapon_ready = match tank.weapon {
-            WeaponKind::Bullet => ammo_used < max_bullets,
-            WeaponKind::Laser => laser_ready,
-            WeaponKind::Frag => !snapshot
-                .projectiles()
+        {
+            let _scope = profile::fire_and_aim();
+            let close_enough = targets
                 .iter()
-                .any(|flight| flight.owner == tank.id && flight.kind == ProjectileKind::FragBomb),
-            WeaponKind::Homing => !snapshot
-                .projectiles()
-                .iter()
-                .any(|flight| flight.owner == tank.id && flight.kind == ProjectileKind::Homing),
-            WeaponKind::Gatling => !self.gatling_stopped,
-            _ => false,
-        };
-        if can_press && tank.weapon == WeaponKind::Frag && !weapon_ready {
-            let (pose, blocked) = motion.step(tank.pose, input);
-            if !blocked && ready_to_detonate(maze, tank, pose, &targets, snapshot.projectiles()) {
-                input.fire = true;
-            }
-        } else if holding && self.gatling_held < GATLING_TRIGGER_TICKS {
-            let movement = if dodging { input } else { TankInput::default() };
-            let (pose, blocked) = motion.step(tank.pose, movement);
-            let held = self.gatling_held + 1;
-            let due = gatling_shot_due(held);
-            if !blocked
-                && (!due
-                    || FireControl::new(maze, &walls, tank, &targets, self.gatling_held)
-                        .map_or(false, |fire| fire.safe_gatling_heading(pose)))
-            {
-                input = TankInput {
-                    fire: true,
-                    ..movement
-                };
-            }
-        } else if can_press && weapon_ready && close_enough {
-            let (pose, blocked) = if dodging {
-                motion.step(tank.pose, input)
-            } else {
-                (tank.pose, false)
+                .filter_map(|target| maze.cell_at(target.tank.pose.position))
+                .any(|cell| {
+                    self.navigation.distance(start, cell).map_or(false, |d| {
+                        d <= (SHOOT_PATH_NODES - 1) as f64 * std::f64::consts::SQRT_2
+                    }) && self.navigation.path_to(maze, start, cell).len() <= SHOOT_PATH_NODES
+                });
+            let holding = self.gatling_held > 0;
+            let weapon_ready = match tank.weapon {
+                WeaponKind::Bullet => ammo_used < max_bullets,
+                WeaponKind::Laser => laser_ready,
+                WeaponKind::Frag => !snapshot.projectiles().iter().any(|flight| {
+                    flight.owner == tank.id && flight.kind == ProjectileKind::FragBomb
+                }),
+                WeaponKind::Homing => !snapshot.projectiles().iter().any(|flight| {
+                    flight.owner == tank.id && flight.kind == ProjectileKind::Homing
+                }),
+                WeaponKind::Gatling => !self.gatling_stopped,
+                _ => false,
             };
-            // A crate can replace the weapon before this tick's pull is handled.
-            let near_crate = tank.weapon == WeaponKind::Bullet
-                && snapshot
-                    .crates()
-                    .iter()
-                    .any(|item| distance(item.position, pose.position) <= maze.scale() * 0.65);
-            if !blocked && !near_crate {
-                if let Some(fire) =
-                    FireControl::new(maze, &walls, tank, &targets, self.gatling_held)
+            if can_press && tank.weapon == WeaponKind::Frag && !weapon_ready {
+                let (pose, blocked) = motion.step(tank.pose, input);
+                if !blocked && ready_to_detonate(maze, tank, pose, &targets, snapshot.projectiles())
                 {
-                    let safe_shot = if tank.weapon == WeaponKind::Laser {
-                        !dodging && fire.check_bullet_path(pose).is_some()
-                    } else if dodging {
-                        try_to_retaliate(&fire, pose)
-                    } else {
-                        fire.check_bullet_path(pose).is_some()
+                    input.fire = true;
+                }
+            } else if holding && self.gatling_held < GATLING_TRIGGER_TICKS {
+                let movement = if dodging { input } else { TankInput::default() };
+                let (pose, blocked) = motion.step(tank.pose, movement);
+                let held = self.gatling_held + 1;
+                let due = gatling_shot_due(held);
+                if !blocked
+                    && (!due
+                        || FireControl::new(maze, &walls, tank, &targets, self.gatling_held)
+                            .map_or(false, |fire| fire.safe_gatling_heading(pose)))
+                {
+                    input = TankInput {
+                        fire: true,
+                        ..movement
                     };
-                    if safe_shot {
-                        if !dodging {
-                            input = TankInput::default();
-                        }
-                        input.fire = true;
-                        if !dodging
-                            && matches!(
-                                tank.weapon,
-                                WeaponKind::Bullet | WeaponKind::Laser | WeaponKind::Frag
-                            )
-                        {
-                            self.shot_hold = 4;
-                        }
-                        self.aim = None;
-                    } else if !dodging && !holding && self.status != LaikaStatus::Recovering {
-                        if let Some(turn) = self.aim_at_shot(&fire, &motion, tank, tick) {
-                            input = turn;
-                            self.status = LaikaStatus::Aiming;
+                }
+            } else if can_press && weapon_ready && close_enough {
+                let (pose, blocked) = if dodging {
+                    motion.step(tank.pose, input)
+                } else {
+                    (tank.pose, false)
+                };
+                // A crate can replace the weapon before this tick's pull is handled.
+                let near_crate = tank.weapon == WeaponKind::Bullet
+                    && snapshot
+                        .crates()
+                        .iter()
+                        .any(|item| distance(item.position, pose.position) <= maze.scale() * 0.65);
+                if !blocked && !near_crate {
+                    if let Some(fire) =
+                        FireControl::new(maze, &walls, tank, &targets, self.gatling_held)
+                    {
+                        let safe_shot = if tank.weapon == WeaponKind::Laser {
+                            !dodging && fire.check_bullet_path(pose).is_some()
+                        } else if dodging {
+                            try_to_retaliate(&fire, pose)
+                        } else {
+                            fire.check_bullet_path(pose).is_some()
+                        };
+                        if safe_shot {
+                            if !dodging {
+                                input = TankInput::default();
+                            }
+                            input.fire = true;
+                            if !dodging
+                                && matches!(
+                                    tank.weapon,
+                                    WeaponKind::Bullet | WeaponKind::Laser | WeaponKind::Frag
+                                )
+                            {
+                                self.shot_hold = 4;
+                            }
+                            self.aim = None;
+                        } else if !dodging && !holding && self.status != LaikaStatus::Recovering {
+                            if let Some(turn) = self.aim_at_shot(&fire, &motion, tank, tick) {
+                                input = turn;
+                                self.status = LaikaStatus::Aiming;
+                            }
                         }
                     }
                 }

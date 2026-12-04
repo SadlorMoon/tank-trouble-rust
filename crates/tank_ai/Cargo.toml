@@ -4,5 +4,8 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.66"
 
+[features]
+perf-profile = []
+
 [dependencies]
 tank_core = { path = "../tank_core" }
