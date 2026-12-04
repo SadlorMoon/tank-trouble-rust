@@ -3,8 +3,8 @@
 use std::fmt::Write as _;
 
 use tank_core::{
-    EquipmentSnapshot, Point, ProjectileKind, RenderSnapshot, RoundPhase, TankId, TeamPing,
-    TeamPingKind, ToroPhase, WeaponKind,
+    AirdropReward, EquipmentKind, EquipmentSnapshot, Point, ProjectileKind, RenderSnapshot,
+    RoundPhase, TankId, TeamPing, TeamPingKind, ToroPhase, WeaponKind,
 };
 use tank_net::{LobbySeat, RoomConfig, SeatRole};
 
@@ -235,6 +235,14 @@ pub const fn weapon_key(w: WeaponKind) -> &'static str {
     }
 }
 
+pub const fn equipment_key(eq: EquipmentKind) -> &'static str {
+    match eq {
+        EquipmentKind::ElToro => "el_toro",
+        EquipmentKind::Shield => "shield",
+        EquipmentKind::ElectroShield => "electro_shield",
+    }
+}
+
 pub const fn projectile_key(k: ProjectileKind) -> &'static str {
     match k {
         ProjectileKind::FragBomb => "frag_bomb",
@@ -397,6 +405,15 @@ pub fn serialize_render_snapshot(
         w.comma();
         w.key("mines_left");
         w.u32(t.mines_left);
+        w.comma();
+        w.key("lives");
+        w.u8(t.lives);
+        w.comma();
+        w.key("invuln_ticks");
+        w.u32(u32::from(t.invuln_ticks));
+        w.comma();
+        w.key("respawn_delay");
+        w.u32(u32::from(t.respawn_delay));
         w.comma();
         w.key("locked");
         w.bool(t.control_locked);
@@ -808,6 +825,68 @@ pub fn serialize_render_snapshot(
         w.write_team_ping(p);
     }
     w.ch(']');
+
+    // Airdrops (telegraphing & landed high-value crates)
+    w.comma();
+    w.key("airdrops");
+    w.ch('[');
+    for (i, d) in visible.airdrops().iter().enumerate() {
+        if i > 0 {
+            w.comma();
+        }
+        let (reward_kind, reward_name) = match d.reward {
+            AirdropReward::Weapon(wk) => ("weapon", weapon_key(wk)),
+            AirdropReward::Equipment(eq) => ("equipment", equipment_key(eq)),
+        };
+        w.ch('{');
+        w.key("x");
+        w.f64_2(d.position.x);
+        w.comma();
+        w.key("y");
+        w.f64_2(d.position.y);
+        w.comma();
+        w.key("ticks_left");
+        w.u32(d.ticks_left);
+        w.comma();
+        w.key("total_ticks");
+        w.u32(d.total_ticks);
+        w.comma();
+        w.key("reward_kind");
+        w.str(reward_kind);
+        w.comma();
+        w.key("reward_name");
+        w.str(reward_name);
+        w.ch('}');
+    }
+    w.ch(']');
+
+    // StormZone (shrinking poison ring)
+    w.comma();
+    w.key("storm");
+    match visible.storm() {
+        Some(s) => {
+            w.ch('{');
+            w.key("x");
+            w.f64_2(s.center.x);
+            w.comma();
+            w.key("y");
+            w.f64_2(s.center.y);
+            w.comma();
+            w.key("radius");
+            w.f64_2(s.radius);
+            w.comma();
+            w.key("max_radius");
+            w.f64_2(s.max_radius);
+            w.comma();
+            w.key("active");
+            w.bool(s.active);
+            w.comma();
+            w.key("ticks_until_start");
+            w.u32(s.ticks_until_start);
+            w.ch('}');
+        }
+        None => w.raw("null"),
+    }
 
     w.ch('}');
     w.into_bytes()

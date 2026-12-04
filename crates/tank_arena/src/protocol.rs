@@ -6,12 +6,15 @@
 use std::fmt::Write;
 use tank_core::config::TICK_HZ;
 use tank_core::{
-    EquipmentSnapshot, Point, ProjectileKind, RenderSnapshot, RoundPhase, TankId, TankInput,
-    TeamPing, TeamPingKind, ToroPhase, WeaponKind,
+    AirdropReward, EquipmentKind, EquipmentSnapshot, Point, ProjectileKind, RenderSnapshot,
+    RoundPhase, TankId, TankInput, TeamPing, TeamPingKind, ToroPhase, WeaponKind,
 };
 
-/// Bot SDK 观测协议版本号（v2: 折线共线拐点简化 + 完整人类可见战术字段 + 回合元信息）。
+/// Bot SDK 观测协议版本号（v2 / v2.1 增量兼容：折线共线拐点简化 + 完整人类可见战术字段 + 生命/空投/毒雾 + 回合元信息）。
 pub const PROTOCOL_VERSION: u32 = 2;
+
+/// Bot 思考弹幕（CoT Danmaku）最大字符数限制。
+pub const MAX_THOUGHT_CHARS: usize = 120;
 
 /// `round_start` 可选附加对局元信息（帮助本地/联机外部 Bot 适配公平延迟与超时预算）。
 #[derive(Clone, Copy, Debug)]
@@ -68,6 +71,14 @@ fn projectile_str(k: ProjectileKind) -> &'static str {
         ProjectileKind::Gatling => "gatling",
         ProjectileKind::Homing => "homing",
         ProjectileKind::RcMissile => "rc_missile",
+    }
+}
+
+fn equipment_kind_str(eq: EquipmentKind) -> &'static str {
+    match eq {
+        EquipmentKind::Shield => "shield",
+        EquipmentKind::ElToro => "el_toro",
+        EquipmentKind::ElectroShield => "electro_shield",
     }
 }
 
@@ -248,7 +259,7 @@ impl PreparedTickObservation {
             }
             let _ = write!(
                 mid,
-                ",\"x\":{:.2},\"y\":{:.2},\"angle\":{:.2},\"alive\":{},\"weapon\":\"{}\",\"live_bullets\":{},\"locked\":{},\"score\":{}}}",
+                ",\"x\":{:.2},\"y\":{:.2},\"angle\":{:.2},\"alive\":{},\"weapon\":\"{}\",\"live_bullets\":{},\"locked\":{},\"score\":{},\"lives\":{},\"invuln_ticks\":{},\"respawn_delay\":{}}}",
                 t.pose.position.x,
                 t.pose.position.y,
                 t.pose.angle_deg,
@@ -256,7 +267,10 @@ impl PreparedTickObservation {
                 weapon_str(t.weapon),
                 t.live_bullets,
                 t.control_locked,
-                t.score
+                t.score,
+                t.lives,
+                t.invuln_ticks,
+                t.respawn_delay
             );
         }
         mid.push_str("],\"bullets\":[");
@@ -419,7 +433,44 @@ impl PreparedTickObservation {
             write_simplified_polyline(suf, &d.points, 0.2);
             suf.push('}');
         }
-        suf.push_str("],\"team_pings\":[");
+        suf.push_str("],\"airdrops\":[");
+        for (i, d) in snapshot.airdrops().iter().enumerate() {
+            if i > 0 {
+                suf.push(',');
+            }
+            let (reward_kind, reward_name) = match d.reward {
+                AirdropReward::Weapon(w) => ("weapon", weapon_str(w)),
+                AirdropReward::Equipment(eq) => ("equipment", equipment_kind_str(eq)),
+            };
+            let _ = write!(
+                suf,
+                "{{\"x\":{:.2},\"y\":{:.2},\"ticks_left\":{},\"total_ticks\":{},\"landed\":{},\"reward_kind\":\"{}\",\"reward\":\"{}\"}}",
+                d.position.x,
+                d.position.y,
+                d.ticks_left,
+                d.total_ticks,
+                d.ticks_left == 0,
+                reward_kind,
+                reward_name
+            );
+        }
+        suf.push_str("],\"storm\":");
+        match snapshot.storm() {
+            Some(st) => {
+                let _ = write!(
+                    suf,
+                    "{{\"x\":{:.2},\"y\":{:.2},\"radius\":{:.2},\"max_radius\":{:.2},\"active\":{},\"ticks_until_start\":{}}}",
+                    st.center.x,
+                    st.center.y,
+                    st.radius,
+                    st.max_radius,
+                    st.active,
+                    st.ticks_until_start
+                );
+            }
+            None => suf.push_str("null"),
+        }
+        suf.push_str(",\"team_pings\":[");
     }
 
     /// 写入指定席位的完整 JSON 观测行到复用缓冲 `out`（不含队内信号）。
@@ -655,13 +706,169 @@ fn parse_ping_object(bytes: &[u8], start: usize) -> Option<(ParsedPing, usize)> 
     ))
 }
 
-/// 解析动作行，提取可选 `"tick": N`、5 键布尔输入以及可选标准 `"ping": {...}`（零堆分配）。
-pub fn parse_action_with_tick_and_ping(line: &str) -> (Option<u64>, TankInput, Option<ParsedPing>) {
+fn parse_hex4(bytes: &[u8], start: usize) -> Option<u16> {
+    let slice = bytes.get(start..start + 4)?;
+    let s = std::str::from_utf8(slice).ok()?;
+    u16::from_str_radix(s, 16).ok()
+}
+
+fn parse_json_string_at(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let len = bytes.len();
+    let mut i = start + 1;
+    let mut chunk_start = i;
+    let mut out = String::new();
+    while i < len {
+        match bytes[i] {
+            b'"' => {
+                if i > chunk_start {
+                    out.push_str(&String::from_utf8_lossy(&bytes[chunk_start..i]));
+                }
+                return Some((out, i + 1));
+            }
+            b'\\' => {
+                if i > chunk_start {
+                    out.push_str(&String::from_utf8_lossy(&bytes[chunk_start..i]));
+                }
+                i += 1;
+                if i >= len {
+                    return None;
+                }
+                match bytes[i] {
+                    b'"' => {
+                        out.push('"');
+                        i += 1;
+                    }
+                    b'\\' => {
+                        out.push('\\');
+                        i += 1;
+                    }
+                    b'/' => {
+                        out.push('/');
+                        i += 1;
+                    }
+                    b'b' => {
+                        out.push('\u{0008}');
+                        i += 1;
+                    }
+                    b'f' => {
+                        out.push('\u{000C}');
+                        i += 1;
+                    }
+                    b'n' => {
+                        out.push('\n');
+                        i += 1;
+                    }
+                    b'r' => {
+                        out.push('\r');
+                        i += 1;
+                    }
+                    b't' => {
+                        out.push('\t');
+                        i += 1;
+                    }
+                    b'u' => {
+                        if let Some(code1) = parse_hex4(bytes, i + 1) {
+                            i += 5;
+                            if (0xD800..=0xDBFF).contains(&code1)
+                                && bytes.get(i..i + 2) == Some(b"\\u")
+                            {
+                                if let Some(code2) = parse_hex4(bytes, i + 2) {
+                                    if (0xDC00..=0xDFFF).contains(&code2) {
+                                        let combined = 0x10000
+                                            + ((u32::from(code1 - 0xD800)) << 10)
+                                            + u32::from(code2 - 0xDC00);
+                                        if let Some(ch) = char::from_u32(combined) {
+                                            out.push(ch);
+                                        }
+                                        i += 6;
+                                        chunk_start = i;
+                                        continue;
+                                    }
+                                }
+                            }
+                            if let Some(ch) = char::from_u32(u32::from(code1)) {
+                                out.push(ch);
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    other => {
+                        out.push(char::from(other));
+                        i += 1;
+                    }
+                }
+                chunk_start = i;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn skip_json_string_at(bytes: &[u8], start: usize) -> usize {
+    if bytes.get(start) != Some(&b'"') {
+        return start;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+        } else if bytes[i] == b'"' {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    bytes.len()
+}
+
+/// 清洗并截断 Bot 思考弹幕（去除控制字符、合并空白、按 UTF-8 字符截断至 <= 120 字符）。
+pub fn sanitize_thought(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        let normalized = if ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if normalized == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if count >= MAX_THOUGHT_CHARS {
+            break;
+        }
+        out.push(normalized);
+        count += 1;
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// 解析动作行，提取可选 `"tick": N`、5 键布尔输入、可选 `"ping": {...}` 与可选 `"thought": "..."`。
+pub fn parse_action_full(
+    line: &str,
+) -> (Option<u64>, TankInput, Option<ParsedPing>, Option<String>) {
     let bytes = line.as_bytes();
     let len = bytes.len();
     let mut tick: Option<u64> = None;
     let mut input = TankInput::default();
     let mut ping: Option<ParsedPing> = None;
+    let mut thought: Option<String> = None;
     let mut i = 0usize;
 
     while i < len {
@@ -733,11 +940,29 @@ pub fn parse_action_with_tick_and_ping(line: &str) -> (Option<u64>, TankInput, O
                     i = val_start;
                 }
             }
+            b"thought" => {
+                if let Some((raw, next)) = parse_json_string_at(bytes, val_start) {
+                    thought = sanitize_thought(&raw);
+                    i = next;
+                } else {
+                    i = val_start;
+                }
+            }
             _ => {
-                i = val_start;
+                if bytes.get(val_start) == Some(&b'"') {
+                    i = skip_json_string_at(bytes, val_start);
+                } else {
+                    i = val_start;
+                }
             }
         }
     }
+    (tick, input, ping, thought)
+}
+
+/// 解析动作行，提取可选 `"tick": N`、5 键布尔输入以及可选标准 `"ping": {...}`（零堆分配）。
+pub fn parse_action_with_tick_and_ping(line: &str) -> (Option<u64>, TankInput, Option<ParsedPing>) {
+    let (tick, input, ping, _) = parse_action_full(line);
     (tick, input, ping)
 }
 
@@ -873,5 +1098,76 @@ mod tests {
         let pp = parsed_ping.expect("ping parsed");
         assert_eq!(pp.kind, TeamPingKind::Focus { target: 3 });
         assert_eq!(pp.position, Point::new(123.5, 45.0));
+    }
+
+    #[test]
+    fn parses_thought_with_escapes_truncation_and_no_key_injection() {
+        // Contains escaped quotes and a fake `"fire":true` inside thought — must NOT set fire=true
+        let line = r#"{"tick":88,"forward":true,"fire":false,"thought":"绕后包抄！\n不要误判 \"fire\":true 哦\t\u4e2d\u6587"}"#;
+        let (tick, inp, ping, thought) = parse_action_full(line);
+        assert_eq!(tick, Some(88));
+        assert!(inp.forward && !inp.fire);
+        assert!(ping.is_none());
+        assert_eq!(
+            thought.as_deref(),
+            Some("绕后包抄！ 不要误判 \"fire\":true 哦 中文")
+        );
+
+        // UTF-8 multi-byte truncation to <= 120 chars
+        let long_cn = "冲".repeat(150);
+        let line_long = format!(r#"{{"thought":"{long_cn}","right":1}}"#);
+        let (_, inp2, _, thought2) = parse_action_full(&line_long);
+        assert!(inp2.right);
+        let t2 = thought2.expect("truncated thought");
+        assert_eq!(t2.chars().count(), MAX_THOUGHT_CHARS);
+        assert!(t2.chars().all(|c| c == '冲'));
+
+        // Whitespace/control-only thought becomes None
+        let (_, _, _, empty_t) = parse_action_full(r#"{"thought":"  \n\t  ","f":1}"#);
+        assert!(empty_t.is_none());
+    }
+
+    #[test]
+    fn encodes_lives_invuln_respawn_airdrops_and_storm_in_tick_observation() {
+        let mut opts = tank_core::BattleOptions::arena(2);
+        opts.lives_per_tank = 3;
+        opts.airdrop_enabled = true;
+        opts.storm_start_tick = Some(10);
+        let maze = tank_core::MazeOptions::for_arena(2);
+        let mut battle =
+            tank_core::Battle::new_random_round_with_options(2, opts, Some(maze), 42).unwrap();
+        let mut saw_airdrop = false;
+        let mut saw_storm = false;
+        for _ in 0..220 {
+            battle.step(&[TankInput::default(); 2]).unwrap();
+            let snap = battle.snapshot();
+            let obs = encode_tick_observation(&snap, 0);
+            assert!(obs.contains("\"lives\":3"));
+            assert!(obs.contains("\"invuln_ticks\":"));
+            assert!(obs.contains("\"respawn_delay\":"));
+            assert!(obs.contains("\"airdrops\":["));
+            assert!(obs.contains("\"storm\":{"));
+            if !snap.airdrops().is_empty() {
+                assert!(obs.contains("\"reward_kind\":"));
+                assert!(obs.contains("\"ticks_left\":"));
+                saw_airdrop = true;
+            }
+            if snap.storm().is_some_and(|s| s.active) {
+                assert!(obs.contains("\"active\":true"));
+                saw_storm = true;
+            }
+            if saw_airdrop && saw_storm {
+                break;
+            }
+        }
+        assert!(saw_airdrop, "expected airdrop serialized in obs");
+        assert!(saw_storm, "expected active storm serialized in obs");
+
+        // When storm is disabled, storm field must be null
+        let classic_opts = tank_core::BattleOptions::arena(2);
+        let b2 = tank_core::Battle::new_random_round_with_options(2, classic_opts, Some(maze), 7)
+            .unwrap();
+        let obs2 = encode_tick_observation(&b2.snapshot(), 0);
+        assert!(obs2.contains("\"airdrops\":[],\"storm\":null,\"team_pings\":[]"));
     }
 }

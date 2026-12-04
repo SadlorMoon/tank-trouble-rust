@@ -480,6 +480,7 @@ pub(crate) struct Threats {
     beams: Vec<BeamEntry>,
     blasts: Vec<(Point, f64)>,
     mines: Vec<MineSnapshot>,
+    electro_zones: Vec<(Point, f64)>,
     shield: Option<(f64, usize)>,
     max_threat_tick: usize,
 }
@@ -512,7 +513,7 @@ impl Threats {
                 max_tick = max_tick.max(line.end.floor() as usize + 1);
             }
         }
-        if !self.beams.is_empty() {
+        if !self.beams.is_empty() || !self.electro_zones.is_empty() {
             max_tick = max_tick.max(12);
         }
         if !self.mines.is_empty() {
@@ -524,9 +525,14 @@ impl Threats {
     pub(crate) fn extended_hazards(snapshot: &RenderSnapshot) -> bool {
         !snapshot.mines().is_empty()
             || !snapshot.death_rays().is_empty()
-            || snapshot.equipment().iter().any(|equipment| {
-                matches!(equipment,
-                EquipmentSnapshot::ElToro { phase, .. } if *phase != ToroPhase::Ready)
+            || snapshot.equipment().iter().any(|equipment| match equipment {
+                EquipmentSnapshot::ElToro { phase, .. } => *phase != ToroPhase::Ready,
+                EquipmentSnapshot::ElectroShield {
+                    charges_left,
+                    ticks_left,
+                    ..
+                } => *charges_left > 0 && *ticks_left > 0,
+                EquipmentSnapshot::Shield { .. } => false,
             })
             || snapshot.projectiles().iter().any(|shot| {
                 matches!(
@@ -722,6 +728,38 @@ impl Threats {
                     }
                 }
             }
+            if let EquipmentSnapshot::ElectroShield {
+                owner,
+                center: eq_center,
+                radius,
+                charges_left,
+                ticks_left,
+                ..
+            } = *equipment
+            {
+                if charges_left > 0 && ticks_left > 0 {
+                    if owner == tank.id {
+                        let hull = tank
+                            .turret
+                            .iter()
+                            .chain(&tank.hull)
+                            .map(|&p| distance(p, center))
+                            .fold(0.0, f64::max);
+                        if radius > hull + maze.scale() * 0.025 {
+                            threats.shield = Some((radius, usize::from(charges_left)));
+                        }
+                    } else if !crate::same_team(snapshot, owner, tank.id) {
+                        let hazard_radius = radius * 1.15;
+                        if distance(center, eq_center) <= reach + hazard_radius {
+                            threats.electro_zones.push((eq_center, hazard_radius));
+                        }
+                        if distance(center, eq_center) < hazard_radius {
+                            threats.blasts.push((eq_center, hazard_radius));
+                        }
+                    }
+                }
+                continue;
+            }
             let EquipmentSnapshot::ElToro { owner, phase, .. } = *equipment else {
                 continue;
             };
@@ -838,7 +876,11 @@ impl Threats {
         intended: TankInput,
         previous: Option<TankInput>,
     ) -> Option<TankInput> {
-        if self.flight_entries.is_empty() && self.beams.is_empty() && self.mines.is_empty() {
+        if self.flight_entries.is_empty()
+            && self.beams.is_empty()
+            && self.mines.is_empty()
+            && self.electro_zones.is_empty()
+        {
             return None;
         }
         let mut lut = AngleLut::new(tank.pose.angle_deg);
@@ -854,7 +896,11 @@ impl Threats {
         intended: TankInput,
         previous: Option<TankInput>,
     ) -> Option<TankInput> {
-        if self.flight_entries.is_empty() && self.beams.is_empty() && self.mines.is_empty() {
+        if self.flight_entries.is_empty()
+            && self.beams.is_empty()
+            && self.mines.is_empty()
+            && self.electro_zones.is_empty()
+        {
             return None;
         }
         let idle = TankInput::default();
@@ -1133,6 +1179,17 @@ impl Threats {
                     let closest = squared_distance_to_line(beam.from, beam.to, pos);
                     if closest < radius_sq {
                         state.risk.danger += 1.5 * (1.0 - closest.sqrt() / radius) * time_weight;
+                    }
+                }
+                for &(zone_pos, zone_radius) in &self.electro_zones {
+                    let dx = zone_pos.x - pos.x;
+                    let dy = zone_pos.y - pos.y;
+                    if dx.abs() >= zone_radius || dy.abs() >= zone_radius {
+                        continue;
+                    }
+                    let dist = tank_core::det_math::hypot(dx, dy);
+                    if dist < zone_radius && clear(maze, zone_pos, pos) {
+                        state.risk.danger += 2.0 * (1.0 - dist / zone_radius) * time_weight;
                     }
                 }
             }

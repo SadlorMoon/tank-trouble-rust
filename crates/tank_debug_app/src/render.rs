@@ -1,6 +1,7 @@
 //! 像素密度自适应的矢量光栅化，所有绘制从只读快照取得状态。
 
 mod hud;
+mod overlay;
 mod tank;
 mod vfx;
 
@@ -14,7 +15,10 @@ pub use hud::{
     right_sidebar_sandbox_click, ArenaHudInfo, KillFeedEntry, ReplayBarAction, ARENA_SIDEBAR_W,
     ARENA_STAGE_H, ARENA_STAGE_W,
 };
+#[allow(unused_imports)]
+pub use overlay::{infer_tactical_thought, THOUGHT_DECAY_TICKS};
 use crate::spectator::{SpectatorCamera, REPLAY_BAR_H};
+use crate::theme::VisualTheme;
 use hud::{HudCache, HudState};
 use std::io;
 use tank::TankColors;
@@ -35,7 +39,9 @@ pub const HEIGHT: usize = MOVIEHEIGHT as usize;
 const ARENA: f32 = (MOVIEHEIGHT - HEIGHTTOBOTTOM) as f32;
 const ARENA_MARGIN: f32 = 10.0;
 const PAGE: u32 = 0xFFFFFF;
+#[cfg(test)]
 const FLOOR: u32 = 0xE6E6E6;
+#[cfg(test)]
 const WALL: u32 = 0x4D4D4D;
 const TRACK: u32 = 0x111111;
 const WHITE: u32 = 0xFFFFFF;
@@ -60,6 +66,7 @@ struct ArenaKey {
     wall_count: usize,
     walls_hash: u64,
     arena_mode: bool,
+    theme_hash: u64,
     scene_size: (u32, u32),
     view_sx: u32,
     view_tx: u32,
@@ -98,6 +105,11 @@ pub struct Frame {
     kill_feed: Vec<KillFeedEntry>,
     camera: SpectatorCamera,
     active_pings: Vec<TeamPing>,
+    theme: VisualTheme,
+    theme_toast: Option<(String, u16)>,
+    super_overlay: bool,
+    tank_thoughts: Vec<Option<(String, u16)>>,
+    takeover_banner: Option<String>,
     #[cfg(test)]
     arena_redraws: usize,
     pub bench_stats: Option<RenderBenchStats>,
@@ -148,6 +160,11 @@ impl Frame {
             kill_feed: Vec::new(),
             camera: SpectatorCamera::default(),
             active_pings: Vec::new(),
+            theme: VisualTheme::classic_4399(),
+            theme_toast: None,
+            super_overlay: false,
+            tank_thoughts: Vec::new(),
+            takeover_banner: None,
             #[cfg(test)]
             arena_redraws: 0,
             bench_stats: None,
@@ -253,6 +270,74 @@ impl Frame {
         self.active_pings.extend_from_slice(pings);
     }
 
+    pub fn set_theme(&mut self, theme: VisualTheme) {
+        self.theme = theme;
+    }
+
+    pub fn set_theme_with_toast(&mut self, theme: VisualTheme) {
+        let label = format!("主题: {} (F6 切换)", theme.name);
+        self.theme = theme;
+        self.theme_toast = Some((label, 120));
+    }
+
+    #[allow(dead_code)]
+    pub fn theme(&self) -> &VisualTheme {
+        &self.theme
+    }
+
+    pub fn set_super_overlay(&mut self, enabled: bool) {
+        self.super_overlay = enabled;
+    }
+
+    pub fn super_overlay(&self) -> bool {
+        self.super_overlay
+    }
+
+    pub fn set_takeover_banner(&mut self, banner: Option<String>) {
+        self.takeover_banner = banner;
+    }
+
+    #[allow(dead_code)]
+    pub fn set_tank_thoughts(&mut self, thoughts: Vec<Option<(String, u16)>>) {
+        self.tank_thoughts = thoughts;
+    }
+
+    pub fn push_tank_thought(&mut self, slot: usize, text: impl Into<String>) {
+        if self.tank_thoughts.len() <= slot {
+            self.tank_thoughts.resize(slot + 1, None);
+        }
+        let next = text.into();
+        if let Some(Some((cur, ttl))) = self.tank_thoughts.get_mut(slot) {
+            if *cur == next {
+                *ttl = (*ttl).max(THOUGHT_DECAY_TICKS / 2);
+                return;
+            }
+        }
+        self.tank_thoughts[slot] = Some((next, THOUGHT_DECAY_TICKS));
+    }
+
+    pub fn decay_tank_thoughts(&mut self) {
+        for slot in &mut self.tank_thoughts {
+            if let Some((_, ttl)) = slot {
+                if *ttl <= 1 {
+                    *slot = None;
+                } else {
+                    *ttl -= 1;
+                }
+            }
+        }
+    }
+
+    pub fn tick_toasts(&mut self) {
+        if let Some((_, ttl)) = self.theme_toast.as_mut() {
+            if *ttl <= 1 {
+                self.theme_toast = None;
+            } else {
+                *ttl -= 1;
+            }
+        }
+    }
+
     pub fn save_png(&self, path: &std::path::Path) -> io::Result<()> {
         let Some(scene) = &self.scene else {
             return Err(io::Error::other("尚无已渲染帧可导出 PNG"));
@@ -334,19 +419,25 @@ impl Frame {
             wall_count: snapshot.wall_segments().len(),
             walls_hash: hash_wall_segments(snapshot),
             arena_mode: self.arena_mode,
+            theme_hash: self.theme.cache_hash(),
             scene_size: (width, height),
             view_sx: arena_transform.sx.to_bits(),
             view_tx: arena_transform.tx.to_bits(),
             view_ty: arena_transform.ty.to_bits(),
         };
+        let bg_rgb = if self.arena_mode {
+            self.theme.arena_bg
+        } else {
+            self.theme.page_bg
+        };
         let background = pixmap(&mut self.static_arena_cache, width, height)?;
         if self.arena_key.as_ref() != Some(&arena_key) {
-            background.fill(color(if self.arena_mode { 0x111722 } else { PAGE }, 255));
+            background.fill(color(bg_rgb, 255));
             Canvas {
                 scene: background,
                 transform: arena_transform,
             }
-            .draw_arena(snapshot, origin);
+            .draw_arena(snapshot, origin, &self.theme);
             self.arena_key = Some(arena_key);
             #[cfg(test)]
             {
@@ -363,13 +454,7 @@ impl Frame {
         if (dx, dy) == (0, 0) {
             scene.data_mut().copy_from_slice(background.data());
         } else {
-            blit_shifted_opaque(
-                scene,
-                background,
-                dx,
-                dy,
-                color(if self.arena_mode { 0x111722 } else { PAGE }, 255),
-            );
+            blit_shifted_opaque(scene, background, dx, dy, color(bg_rgb, 255));
         }
         if let (Some(t0), Some(st)) = (t_bg0, self.bench_stats.as_mut()) {
             st.bg_copy_ns += t0.elapsed().as_nanos() as u64;
@@ -391,6 +476,8 @@ impl Frame {
             active_skin,
             self.arena_mode,
             self.show_trails,
+            &self.theme,
+            self.super_overlay,
         );
         let t_hud0 = self.bench_stats.as_ref().map(|_| std::time::Instant::now());
         if self.arena_mode {
@@ -433,6 +520,7 @@ impl Frame {
                 snapshot,
                 &self.arena_hud,
                 &self.kill_feed,
+                &self.theme,
             )?;
         } else {
             self.hud_cache.composite(
@@ -446,6 +534,21 @@ impl Frame {
                 ),
                 active_skin,
             )?;
+        }
+        if self.super_overlay || self.takeover_banner.is_some() || self.theme_toast.is_some() {
+            overlay::draw_super_overlay_stage_ui(
+                scene,
+                world_transform,
+                transform,
+                &self.hud_cache,
+                frame,
+                origin,
+                self.super_overlay,
+                &self.tank_thoughts,
+                self.takeover_banner.as_deref(),
+                self.theme_toast.as_ref().map(|(s, _)| s.as_str()),
+                self.arena_mode,
+            );
         }
         if let (Some(t0), Some(st)) = (t_hud0, self.bench_stats.as_mut()) {
             st.sidebars_ns += t0.elapsed().as_nanos() as u64;
@@ -954,7 +1057,7 @@ impl Canvas<'_> {
         }
     }
 
-    fn draw_arena(&mut self, snapshot: &RenderSnapshot, origin: Point) {
+    fn draw_arena(&mut self, snapshot: &RenderSnapshot, origin: Point, theme: &VisualTheme) {
         let (width, height) = snapshot.dimensions();
         let scale = snapshot.scale();
         let width = (f64::from(width) * scale).floor() as f32;
@@ -968,18 +1071,43 @@ impl Canvas<'_> {
             y - border,
             width + 2.0 * border,
             height + 2.0 * border,
-            0x000000,
+            theme.wall_border,
         );
-        self.rectangle(x, y, width, height, FLOOR);
+        self.rectangle(x, y, width, height, theme.floor);
+        self.draw_theme_grid(snapshot, origin, theme);
         let mut walls = PathBuilder::new();
         let snap = |point: Point| translated(Point::new(point.x.floor(), point.y.floor()), origin);
         for wall in snapshot.wall_segments() {
             add_line(&mut walls, snap(wall.start()), snap(wall.end()));
         }
         if let Some(path) = walls.finish() {
+            if let Some(glow_rgb) = theme.wall_glow {
+                if theme.wall_glow_alpha > 0 {
+                    self.stroke(
+                        &path,
+                        glow_rgb,
+                        theme.wall_glow_alpha / 3,
+                        &Stroke {
+                            width: 2.0 * half_wall + 4.5,
+                            line_cap: LineCap::Square,
+                            ..Stroke::default()
+                        },
+                    );
+                    self.stroke(
+                        &path,
+                        glow_rgb,
+                        theme.wall_glow_alpha,
+                        &Stroke {
+                            width: 2.0 * half_wall + 2.0,
+                            line_cap: LineCap::Square,
+                            ..Stroke::default()
+                        },
+                    );
+                }
+            }
             self.stroke(
                 &path,
-                WALL,
+                theme.wall,
                 255,
                 &Stroke {
                     width: 2.0 * half_wall,
@@ -1003,11 +1131,16 @@ impl Canvas<'_> {
         skin: Option<&Skin>,
         arena_mode: bool,
         show_trails: bool,
+        theme: &VisualTheme,
+        super_overlay: bool,
     ) {
         let snapshot = frame.snapshot;
         let unit = snapshot.scale() / 50.0;
         let t0 = bench.as_ref().map(|_| std::time::Instant::now());
         vfx.draw_clouds(self, snapshot, origin, true, laika, arena_mode);
+        if super_overlay {
+            self.draw_danger_heatmap(snapshot, origin);
+        }
         if let (Some(t0), Some(st)) = (t0, bench.as_deref_mut()) {
             st.clouds_ns += t0.elapsed().as_nanos() as u64;
             st.cloud_count += vfx.cloud_count() as u64;
@@ -1069,14 +1202,32 @@ impl Canvas<'_> {
             );
         }
 
+        self.draw_airdrops(snapshot, origin, theme);
+
         if show_trails {
             vfx.draw_trails(self, snapshot, origin, unit, laika, arena_mode);
         }
         self.aimers(frame, origin, laika, arena_mode);
+        if super_overlay {
+            self.draw_bounce_trajectories(frame, origin, laika, arena_mode, theme);
+        }
         self.toro_trails(snapshot, origin, laika, arena_mode);
+        let multi_life = snapshot
+            .tanks()
+            .iter()
+            .any(|t| t.lives > 1 || t.respawn_delay > 0);
         for tank in snapshot.tanks().iter().filter(|tank| tank.alive) {
             let pose = frame.tank_pose(tank.id, tank.pose);
             let center = translated(pose.position, origin);
+            let base_colors = TankColors::for_tank(snapshot, tank.id, laika, arena_mode);
+            let colors = if theme.tank_accent_boost {
+                base_colors.boosted()
+            } else {
+                base_colors
+            };
+            if theme.tank_ring_glow {
+                self.ring(center, 15.5 * unit, colors.energy, 145, (1.8 * unit).max(1.2));
+            }
             let toro_phase = snapshot
                 .equipment()
                 .iter()
@@ -1088,6 +1239,11 @@ impl Canvas<'_> {
                 });
             let toro = toro_phase.is_some();
             let team = Team::for_tank(snapshot, tank.id, laika, arena_mode);
+            let invuln_opacity = if tank.invuln_ticks > 0 && (tank.invuln_ticks / 2) % 2 == 0 {
+                0.62
+            } else {
+                1.0
+            };
             if let Some(sprites) = skin.and_then(|skin| {
                 let [hull, turret] = skin.tank(tank.weapon, toro, team)?;
                 let turret = if toro {
@@ -1102,7 +1258,7 @@ impl Canvas<'_> {
             }) {
                 let pose = TankPose::new(center, pose.angle_deg);
                 for sprite in sprites {
-                    self.sprite(sprite, pose, tank.tank_scale, 1.0, scratch);
+                    self.sprite(sprite, pose, tank.tank_scale, invuln_opacity, scratch);
                 }
             } else {
                 self.tank(
@@ -1110,7 +1266,7 @@ impl Canvas<'_> {
                     pose.angle_deg,
                     tank.tank_scale,
                     tank.weapon,
-                    TankColors::for_tank(snapshot, tank.id, laika, arena_mode),
+                    colors,
                 );
                 if toro {
                     self.toro_horns(center, pose.angle_deg, unit, 255);
@@ -1118,6 +1274,12 @@ impl Canvas<'_> {
             }
             if let Some(phase) = toro_phase {
                 self.toro_highlight(center, pose.angle_deg, unit, phase);
+            }
+            if tank.invuln_ticks > 0 {
+                self.draw_invuln_ring(center, unit, tank.invuln_ticks, snapshot.tick(), theme);
+            }
+            if multi_life {
+                self.draw_tank_life_pips(center, unit, tank.lives);
             }
         }
         self.remote_waves(frame, origin, laika, arena_mode);
@@ -1128,6 +1290,7 @@ impl Canvas<'_> {
         }
         let t_sh = bench.as_ref().map(|_| std::time::Instant::now());
         self.shields(vfx, frame, origin, laika, arena_mode);
+        self.draw_electro_shields(frame, origin, theme);
         if let (Some(t0), Some(st)) = (t_sh, bench.as_deref_mut()) {
             st.shields_ns += t0.elapsed().as_nanos() as u64;
         }
@@ -1137,12 +1300,17 @@ impl Canvas<'_> {
             st.particles_other_ns += t0.elapsed().as_nanos() as u64;
         }
         let t_pr = bench.as_ref().map(|_| std::time::Instant::now());
-        let team_colored_bullets = arena_mode || snapshot.tanks().len() > 3;
+        let team_colored_bullets = arena_mode || snapshot.tanks().len() > 3 || theme.high_contrast_bullets;
         for (index, bullet) in snapshot.bullets().iter().enumerate() {
             let p = translated(frame.bullet_position(index, bullet.position), origin);
             if team_colored_bullets {
-                let colors = TankColors::for_tank(snapshot, bullet.owner, laika, arena_mode);
-                self.circle(p, 2.85 * unit, TRACK, 255);
+                let base = TankColors::for_tank(snapshot, bullet.owner, laika, arena_mode);
+                let colors = if theme.tank_accent_boost {
+                    base.boosted()
+                } else {
+                    base
+                };
+                self.circle(p, 2.85 * unit, theme.bullet_outline, 255);
                 self.circle(p, 2.0 * unit, colors.turret, 255);
                 self.circle(
                     Point::new(p.x - 0.5 * unit, p.y - 0.5 * unit),
@@ -1279,6 +1447,7 @@ impl Canvas<'_> {
         }
         vfx.draw_blast_flashes(self, origin);
         self.lasers(snapshot, origin, laika, arena_mode);
+        self.draw_storm_zone(snapshot, origin, theme);
         if let (Some(t0), Some(st)) = (t_pr, bench.as_deref_mut()) {
             st.projectiles_ns += t0.elapsed().as_nanos() as u64;
         }
@@ -1910,6 +2079,120 @@ mod tests {
             battle.step(&[TankInput::default(); 2]).unwrap();
         }
         assert_eq!(laika_expression(&battle.snapshot()), LaikaPose::Idle);
+    }
+
+    #[test]
+    fn headless_render_wave_a0_mechanics_super_overlay_and_themes_cleanly() {
+        use crate::theme::VisualTheme;
+        use tank_core::{BattleOptions, MazeOptions, MazeSymmetry};
+
+        let mut opts = BattleOptions::arena(4);
+        opts.lives_per_tank = 3;
+        opts.airdrop_enabled = true;
+        opts.storm_start_tick = Some(10);
+        opts.symmetry = MazeSymmetry::MirrorX;
+        let maze = MazeOptions::for_arena(4);
+        let mut battle = Battle::new_random_round_with_options(4, opts, Some(maze), 777).unwrap();
+        assert!(battle.set_equipment(0, Some(EquipmentKind::ElectroShield)));
+
+        // 推进直到预警期、缩圈激活、空投箱预告与落地均被触发
+        let mut saw_airdrop_telegraph = false;
+        let mut saw_airdrop_landed = false;
+        let mut saw_storm_active = false;
+        let idle = [TankInput::default(); 4];
+        let mut frame = Frame::with_hud(HudCache::default(), None);
+        frame.set_arena_mode(true);
+        frame.set_theme(VisualTheme::load_builtin("neon_cyber").unwrap());
+        frame.set_super_overlay(true);
+        frame.push_tank_thought(0, "绕后抢空投...");
+        frame.set_takeover_banner(Some(
+            "[残局接管] 接管 P1 @ Tick 10 | 按 Backspace 返回原回放".to_string(),
+        ));
+        let size = (1280, 720);
+
+        for tick in 0..270 {
+            let mut inputs = idle;
+            if tick == 2 {
+                inputs[0].fire = true;
+            }
+            battle.step(&inputs).unwrap();
+            let snap = battle.snapshot();
+            if snap.airdrops().iter().any(|d| d.ticks_left > 0) {
+                saw_airdrop_telegraph = true;
+                frame
+                    .draw(RenderFrame::still(&snap), false, None, size)
+                    .unwrap();
+            }
+            if snap.airdrops().iter().any(|d| d.ticks_left == 0) {
+                saw_airdrop_landed = true;
+                frame
+                    .draw(RenderFrame::still(&snap), false, None, size)
+                    .unwrap();
+            }
+            if snap.storm().is_some_and(|s| s.active) {
+                saw_storm_active = true;
+            }
+            if saw_airdrop_telegraph && saw_airdrop_landed && saw_storm_active {
+                break;
+            }
+        }
+        assert!(saw_airdrop_telegraph, "expected airdrop telegraph frame");
+        assert!(saw_airdrop_landed, "expected landed airdrop frame");
+        assert!(saw_storm_active, "expected active storm zone");
+
+        // 触发多命复活无敌帧（用对峙双车直道开火确保 invuln_ticks > 0）
+        let corridor = Maze::from_passages(
+            3,
+            1,
+            &[
+                (Cell::new(0, 0), Cell::new(1, 0)),
+                (Cell::new(1, 0), Cell::new(2, 0)),
+            ],
+        )
+        .unwrap();
+        let spawns = [
+            TankPose::new(corridor.cell_center(Cell::new(0, 0)).unwrap(), 90.0),
+            TankPose::new(corridor.cell_center(Cell::new(2, 0)).unwrap(), 270.0),
+        ];
+        let mut life_opts = BattleOptions::default();
+        life_opts.lives_per_tank = 3;
+        life_opts.storm_start_tick = Some(5);
+        let mut life_battle = Battle::new_with_options(corridor, life_opts, &spawns).unwrap();
+        life_battle.set_equipment(0, Some(EquipmentKind::ElectroShield));
+        let fire = TankInput {
+            fire: true,
+            ..TankInput::default()
+        };
+        life_battle.step(&[fire, TankInput::default()]).unwrap();
+        let mut saw_invuln = false;
+        for _ in 0..90 {
+            life_battle.step(&[TankInput::default(); 2]).unwrap();
+            let snap = life_battle.snapshot();
+            if snap.tanks().iter().any(|t| t.alive && t.invuln_ticks > 0) {
+                saw_invuln = true;
+                // 验证全部 4 套主题都能无 panic 渲染，且非默认主题与经典主题像素不同
+                frame.set_arena_mode(false);
+                frame.set_theme(VisualTheme::load_builtin("classic_4399").unwrap());
+                frame
+                    .draw(RenderFrame::still(&snap), false, None, (WIDTH, HEIGHT))
+                    .unwrap();
+                let classic_pixels = frame.pixels().to_vec();
+
+                for theme_id in ["neon_cyber", "tactical_blueprint", "esports_contrast"] {
+                    frame.set_theme(VisualTheme::load_builtin(theme_id).unwrap());
+                    frame
+                        .draw(RenderFrame::still(&snap), false, None, (WIDTH, HEIGHT))
+                        .unwrap();
+                    assert_ne!(
+                        frame.pixels(),
+                        classic_pixels.as_slice(),
+                        "theme {theme_id} should differ visually from classic_4399"
+                    );
+                }
+                break;
+            }
+        }
+        assert!(saw_invuln, "expected multi-life respawn with invuln_ticks > 0");
     }
 
     #[test]

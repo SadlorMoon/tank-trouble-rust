@@ -3,11 +3,14 @@
 //! - `SpectatorCamera`：大地图自由缩放/拖拽/点击榜单跟随视角，默认 1.0x 全图自适应零额外开销。
 
 use std::error::Error;
+use std::sync::Arc;
 
+use tank_ai::LaikaBot;
 use tank_arena::replay_io::ArenaReplay;
 use tank_core::{Battle, BattleOptions, Hit, Point, RenderSnapshot, TankInput, TeamPingBoard};
 use tiny_skia::Transform;
 
+use crate::arena_menu::{SeatKind, SeatSpec};
 use crate::render::{KillFeedEntry, ARENA_SIDEBAR_W, ARENA_STAGE_H, WIDTH};
 
 pub const REPLAY_BAR_H: f32 = 36.0;
@@ -271,6 +274,106 @@ impl ReplayPlayer {
     }
 }
 
+/// 残局接管会话（Endgame Fork Challenge）：
+/// 从回放任意 tick 通过 `Battle::to_state_bytes()` -> `Battle::from_state_bytes()` 克隆确定性战场，
+/// 接管指定坦克为人类操作，其余存活坦克由 `LaikaBot` 接管，支持 `Backspace` 无损返回原回放。
+pub struct TakeoverSession {
+    replay_player: ReplayPlayer,
+    pub fork_frame: usize,
+    pub fork_tick: u64,
+    pub controlled_slot: usize,
+    saved_bot_names: Arc<[String]>,
+    saved_camera: SpectatorCamera,
+}
+
+impl TakeoverSession {
+    #[allow(clippy::type_complexity)]
+    pub fn begin_takeover(
+        replay_player: ReplayPlayer,
+        current_battle: &Battle,
+        preferred_slot: Option<usize>,
+        saved_bot_names: Arc<[String]>,
+        saved_camera: SpectatorCamera,
+    ) -> Result<
+        (
+            Self,
+            Battle,
+            Vec<Option<LaikaBot>>,
+            Vec<SeatSpec>,
+            Arc<[String]>,
+        ),
+        Box<dyn Error>,
+    > {
+        let state_bytes = current_battle.to_state_bytes();
+        let forked_battle = Battle::from_state_bytes(&state_bytes)
+            .map_err(|e| std::io::Error::other(format!("残局状态分叉失败: {e}")))?;
+        let snap = forked_battle.snapshot();
+        let tank_count = snap.tanks().len();
+        let controlled_slot = preferred_slot
+            .filter(|&slot| snap.tanks().get(slot).is_some_and(|t| t.alive))
+            .or_else(|| snap.tanks().iter().find(|t| t.alive).map(|t| t.id))
+            .unwrap_or(0)
+            .min(tank_count.saturating_sub(1));
+
+        let settings = replay_player.battle_options().battle;
+        let mut bots = Vec::with_capacity(tank_count);
+        let mut seats = Vec::with_capacity(tank_count);
+        let mut names = Vec::with_capacity(tank_count);
+        for slot in 0..tank_count {
+            let team = snap.tanks().get(slot).and_then(|t| t.team);
+            let orig = saved_bot_names
+                .get(slot)
+                .cloned()
+                .unwrap_or_else(|| format!("P{}", slot + 1));
+            if slot == controlled_slot {
+                bots.push(None);
+                seats.push(SeatSpec::new(SeatKind::HumanKeyboard(0), team));
+                names.push(format!("P{}(你)", slot + 1));
+            } else {
+                bots.push(Some(LaikaBot::new(slot, settings)));
+                seats.push(SeatSpec::new(SeatKind::Laika, team));
+                names.push(orig);
+            }
+        }
+
+        let fork_frame = replay_player.cursor();
+        let fork_tick = forked_battle.tick();
+        let session = Self {
+            replay_player,
+            fork_frame,
+            fork_tick,
+            controlled_slot,
+            saved_bot_names,
+            saved_camera,
+        };
+        Ok((session, forked_battle, bots, seats, Arc::from(names)))
+    }
+
+    pub fn banner_text(&self) -> String {
+        format!(
+            "[残局接管] 接管 P{} @ Tick {} | 按 Backspace 返回原回放",
+            self.controlled_slot + 1,
+            self.fork_tick
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn restore_replay(
+        mut self,
+        battle: &mut Battle,
+        ping_board: &mut TeamPingBoard,
+    ) -> Result<(ReplayPlayer, Vec<KillFeedEntry>, Arc<[String]>, SpectatorCamera), Box<dyn Error>> {
+        let feed = self.replay_player.seek(battle, self.fork_frame, ping_board)?;
+        self.replay_player.set_paused(true);
+        Ok((
+            self.replay_player,
+            feed,
+            self.saved_bot_names,
+            self.saved_camera,
+        ))
+    }
+}
+
 /// 观战镜头状态：支持全图自适应、滚轮放大、拖拽平移与点击榜单跟随坦克。
 #[derive(Clone, Debug)]
 pub struct SpectatorCamera {
@@ -523,5 +626,113 @@ mod tests {
         let snap = battle.snapshot();
         assert_eq!(snap.tanks()[0].team, Some(1));
         assert_eq!(snap.tanks()[2].team, Some(2));
+    }
+
+    #[test]
+    fn replay_takeover_forks_exact_checksum_diverges_live_and_restores_exact_tick() {
+        let maze = MazeOptions::for_arena(4);
+        let mut battle_opts = BattleOptions::arena(4);
+        battle_opts.teams[0] = Some(1);
+        battle_opts.teams[1] = Some(1);
+        battle_opts.teams[2] = Some(2);
+        battle_opts.teams[3] = Some(2);
+        let mut src_battle =
+            Battle::new_random_round_with_options(4, battle_opts, Some(maze), 4096).unwrap();
+        let names = vec![
+            "Alpha".to_string(),
+            "Beta".to_string(),
+            "Gamma".to_string(),
+            "Delta".to_string(),
+        ];
+        let mut rep = ArenaReplay::new(4096, 4, maze, names.clone())
+            .with_teams(&[Some(1), Some(1), Some(2), Some(2)]);
+        let mut checksums = Vec::new();
+        for t in 0..160usize {
+            let inp = [
+                TankInput {
+                    forward: true,
+                    right: t % 11 < 3,
+                    ..TankInput::default()
+                },
+                TankInput {
+                    forward: true,
+                    left: t % 13 < 2,
+                    ..TankInput::default()
+                },
+                TankInput {
+                    backward: t % 17 < 4,
+                    ..TankInput::default()
+                },
+                TankInput::default(),
+            ];
+            rep.push_tick(&inp);
+            src_battle.step(&inp).unwrap();
+            checksums.push(src_battle.state_checksum());
+        }
+
+        let (mut player, mut battle) = ReplayPlayer::new(rep).unwrap();
+        let mut ping_board = TeamPingBoard::new();
+        let fork_frame = 90usize;
+        player.seek(&mut battle, fork_frame, &mut ping_board).unwrap();
+        let fork_checksum = battle.state_checksum();
+        let fork_tick = battle.tick();
+        assert_eq!(fork_checksum, checksums[fork_frame - 1]);
+
+        let mut cam = SpectatorCamera::default();
+        cam.toggle_follow(1);
+        let (session, mut live_battle, mut bots, seats, takeover_names) =
+            TakeoverSession::begin_takeover(
+                player,
+                &battle,
+                cam.follow_tank,
+                Arc::from(names.clone()),
+                cam.clone(),
+            )
+            .unwrap();
+        // 分叉瞬间比特级精确一致
+        assert_eq!(live_battle.state_checksum(), fork_checksum);
+        assert_eq!(session.fork_frame, fork_frame);
+        assert_eq!(session.fork_tick, fork_tick);
+        let controlled = session.controlled_slot;
+        assert!(bots[controlled].is_none(), "controlled slot must be human");
+        assert!(matches!(seats[controlled].kind, SeatKind::HumanKeyboard(0)));
+        assert!(takeover_names[controlled].contains("你"));
+        assert!(session.banner_text().contains("[残局接管]"));
+        for (slot, bot) in bots.iter().enumerate() {
+            if slot != controlled {
+                assert!(bot.is_some(), "non-controlled slot must be LaikaBot");
+            }
+        }
+
+        // 实时接管推进 20 tick（人类转向+前进+开火，其余由 Laika 驱动），应与原回放自然分叉
+        for step in 0..20usize {
+            let snap = live_battle.snapshot();
+            let mut inputs = vec![TankInput::default(); 4];
+            for slot in 0..4 {
+                if slot == controlled {
+                    inputs[slot] = TankInput {
+                        forward: true,
+                        left: step % 2 == 0,
+                        fire: step == 2,
+                        ..TankInput::default()
+                    };
+                } else if let Some(bot) = bots[slot].as_mut() {
+                    inputs[slot] = bot.input(live_battle.maze(), &snap);
+                }
+            }
+            live_battle.step(&inputs).unwrap();
+        }
+        assert_ne!(live_battle.state_checksum(), checksums[fork_frame + 19]);
+
+        // 按 Backspace 返回原回放：精确恢复原 tick、原校验和与原相机/名单
+        let (restored_player, _feed, restored_names, restored_cam) = session
+            .restore_replay(&mut battle, &mut ping_board)
+            .unwrap();
+        assert_eq!(restored_player.cursor(), fork_frame);
+        assert!(restored_player.is_paused());
+        assert_eq!(battle.tick(), fork_tick);
+        assert_eq!(battle.state_checksum(), fork_checksum);
+        assert_eq!(restored_names.as_ref(), names.as_slice());
+        assert_eq!(restored_cam.follow_tank, cam.follow_tank);
     }
 }

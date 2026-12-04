@@ -12,6 +12,7 @@ use ttf_parser::{Face, OutlineBuilder};
 use super::{color, paint, pixmap, Canvas, TankColors, ARENA, MUTED, PAGE, TRACK, WIDTH};
 use crate::assets::Skin;
 use crate::spectator::{ReplayBarState, REPLAY_BAR_H};
+use crate::theme::VisualTheme;
 
 const PLAYER_NAMES: [&str; 3] = ["玩家 1", "玩家 2", "玩家 3"];
 const AI_NAME: &str = "Laika AI";
@@ -86,11 +87,14 @@ struct ArenaTankRowKey {
     score: u64,
     weapon: WeaponKind,
     team: Option<u8>,
+    lives: u8,
+    respawning: bool,
 }
 
 #[derive(PartialEq, Eq)]
 struct ArenaLeftKey {
     transform: TransformKey,
+    theme_hash: u64,
     round: u64,
     phase_tag: u8,
     replay_progress: Option<(usize, usize)>,
@@ -98,12 +102,14 @@ struct ArenaLeftKey {
     follow_tank: Option<usize>,
     bot_names: Arc<[String]>,
     net_status: Option<String>,
+    storm_active: Option<bool>,
     tanks: Vec<ArenaTankRowKey>,
 }
 
 #[derive(PartialEq, Eq)]
 struct ArenaRightStaticKey {
     transform: TransformKey,
+    theme_hash: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -704,7 +710,7 @@ fn load_glyphs(face: &Face<'_>) -> Option<HashMap<char, Glyph>> {
             VECTORS,
             SANDBOX,
             EXIT,
-            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_:/>[]|().,!+ ·活弹出局显示隐藏第对战中余震秒获胜平准备下一存淘汰自爆轨迹鼠标开关回放帧率贴图重开退出榜车点击左上角菜单设置按席位编排自由混全对部键盘任意改~猎躲鼠玩团队红蓝绿黄道测数字试击杀播报刷箱普通激破片加特林追遥控死光地雷蛮牛护盾具亡射线播放暂停跟随视角集火守线抢区撤退倍速步进缩放信号标签小联机大厅连接已断房主等",
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_:/>[]|().,!+ ·活弹出局显示隐藏第对战中余震秒获胜平准备下一存淘汰自爆轨迹鼠标开关回放帧率贴图重开退出榜车点击左上角菜单设置按席位编排自由混全对部键盘任意改~猎躲鼠玩团队红蓝绿黄道测数字试击杀播报刷箱普通激破片加特林追遥控死光地雷蛮牛护盾具亡射线播放暂停跟随视角集火守线抢区撤退倍速步进缩放信号标签小联机大厅连接已断房主等经典霓虹赛博术图电竞高对比主题切换残接管返回原观透视绕后空投急安全无敌窗口突进电近身压制规避来寻找反弹找蓄力锁释放狙击路口潜伏埋火力命复活缩圈毒雾@",
             WeaponKind::Bullet.name(),
         ])
         .chain(AI_ACTIONS)
@@ -1139,11 +1145,13 @@ impl HudCache {
         snapshot: &RenderSnapshot,
         info: &ArenaHudInfo,
         kill_feed: &[KillFeedEntry],
+        theme: &VisualTheme,
     ) -> io::Result<()> {
         let left_w = ARENA_SIDEBAR_W;
         let right_x = ARENA_STAGE_W - ARENA_SIDEBAR_W;
         let scene_w = scene.width();
         let scene_h = scene.height();
+        let theme_hash = theme.cache_hash();
 
         let clamp_x = |v: f32| v.clamp(0.0, scene_w as f32);
         let clamp_y = |v: f32| v.clamp(0.0, scene_h as f32);
@@ -1166,8 +1174,11 @@ impl HudCache {
                 RoundPhase::Reset { .. } => 3,
             };
             let tanks = snapshot.tanks();
+            let multi_life = tanks.iter().any(|t| t.lives > 1 || t.respawn_delay > 0);
+            let storm_active = snapshot.storm().map(|s| s.active);
             let left_key = ArenaLeftKey {
                 transform: TransformKey::new(stage, scene),
+                theme_hash,
                 round: snapshot.round_number(),
                 phase_tag: phase_tag_id,
                 replay_progress: info.replay_progress,
@@ -1175,6 +1186,7 @@ impl HudCache {
                 follow_tank: info.follow_tank,
                 bot_names: Arc::clone(&info.bot_names),
                 net_status: info.net_status.clone(),
+                storm_active,
                 tanks: tanks
                     .iter()
                     .map(|t| ArenaTankRowKey {
@@ -1183,6 +1195,8 @@ impl HudCache {
                         score: t.score,
                         weapon: t.weapon,
                         team: t.team,
+                        lives: t.lives,
+                        respawning: !t.alive && t.respawn_delay > 0,
                     })
                     .collect(),
             };
@@ -1194,14 +1208,14 @@ impl HudCache {
                     .is_none_or(|p| p.width() != left_px_w || p.height() != strip_h);
             let left_pix = pixmap(&mut self.arena_sidebars.left_pixmap, left_px_w, strip_h)?;
             if left_dirty {
-                left_pix.fill(color(0x111722, 255));
+                left_pix.fill(color(theme.sidebar_bg, 255));
                 let local_stage = stage.post_translate(-(lx_start as f32), -(y_start as f32));
                 let mut canvas = Canvas {
                     scene: left_pix,
                     transform: local_stage,
                 };
-                canvas.rectangle(0.0, 0.0, left_w, ARENA_STAGE_H, 0x111722);
-                canvas.rectangle(left_w - 1.5, 0.0, 1.5, ARENA_STAGE_H, 0x263244);
+                canvas.rectangle(0.0, 0.0, left_w, ARENA_STAGE_H, theme.sidebar_bg);
+                canvas.rectangle(left_w - 1.5, 0.0, 1.5, ARENA_STAGE_H, theme.sidebar_border);
 
                 let total = tanks.len();
                 let alive = tanks.iter().filter(|t| t.alive).count();
@@ -1211,8 +1225,18 @@ impl HudCache {
                     2 => "结算",
                     _ => "下一局",
                 };
-                canvas.rectangle(10.0, 42.0, 150.0, 44.0, 0x182230);
-                canvas.rectangle(10.0, 42.0, 150.0, 2.0, 0x0284C7);
+                canvas.rectangle(10.0, 42.0, 150.0, 44.0, theme.sidebar_card);
+                canvas.rectangle(
+                    10.0,
+                    42.0,
+                    150.0,
+                    2.0,
+                    if storm_active == Some(true) {
+                        theme.storm_border
+                    } else {
+                        theme.sidebar_accent
+                    },
+                );
                 let title_line = if let Some((cur, max)) = info.replay_progress {
                     format!("回放 {cur}/{max}")
                 } else if info
@@ -1221,6 +1245,8 @@ impl HudCache {
                     .is_some_and(|s| s.contains("大厅") || s.contains("连接中") || s.contains("已断开"))
                 {
                     "联机大厅".to_string()
+                } else if storm_active == Some(true) {
+                    format!("第 {} 局 · 缩圈中", snapshot.round_number())
                 } else {
                     format!("第 {} 局 · {phase_tag}", snapshot.round_number())
                 };
@@ -1230,7 +1256,13 @@ impl HudCache {
                 } else {
                     (format!("存活 {alive}/{total} · {}", info.pacing_label), 9.5)
                 };
-                canvas.text(&self.glyphs, (16.0, 77.0), sub_size, &sub_line, 0x38BDF8);
+                canvas.text(
+                    &self.glyphs,
+                    (16.0, 77.0),
+                    sub_size,
+                    &sub_line,
+                    theme.sidebar_highlight,
+                );
 
                 // 纵向实时榜单（最多 16 车，自动调整行高）
                 let list_y = 94.0;
@@ -1239,20 +1271,31 @@ impl HudCache {
                 let card_h = (row_step - 4.0).max(20.0);
                 for (idx, tank) in tanks.iter().enumerate() {
                     let cy = list_y + idx as f32 * row_step;
-                    let accent = TankColors::for_tank(snapshot, tank.id, false, true).turret;
+                    let base = TankColors::for_tank(snapshot, tank.id, false, true);
+                    let accent = if theme.tank_accent_boost {
+                        base.boosted().turret
+                    } else {
+                        base.turret
+                    };
                     let is_followed = info.follow_tank == Some(tank.id);
                     let bg = if is_followed {
                         0x1E3A5F
                     } else if tank.alive {
-                        0x1B2636
+                        theme.sidebar_card
                     } else {
-                        0x141A24
+                        theme.sidebar_card_dead
                     };
                     let fg = if tank.alive { 0xF1F5F9 } else { 0x64748B };
                     canvas.rectangle(10.0, cy, 150.0, card_h, bg);
                     if is_followed {
-                        canvas.rectangle(10.0, cy, 150.0, 1.5, 0x38BDF8);
-                        canvas.rectangle(10.0, cy + card_h - 1.5, 150.0, 1.5, 0x38BDF8);
+                        canvas.rectangle(10.0, cy, 150.0, 1.5, theme.sidebar_highlight);
+                        canvas.rectangle(
+                            10.0,
+                            cy + card_h - 1.5,
+                            150.0,
+                            1.5,
+                            theme.sidebar_highlight,
+                        );
                     }
                     canvas.rectangle(
                         10.0,
@@ -1286,14 +1329,33 @@ impl HudCache {
                             (154.0 - sw, cy + 20.5),
                             12.0,
                             &score_txt,
-                            if tank.alive { 0x38BDF8 } else { 0x64748B },
+                            if tank.alive {
+                                theme.sidebar_highlight
+                            } else {
+                                0x64748B
+                            },
                         );
                         let sub = if tank.alive {
                             tank.weapon.name()
+                        } else if tank.respawn_delay > 0 {
+                            "复活中"
                         } else {
                             "出局"
                         };
                         canvas.text(&self.glyphs, (19.0, cy + 26.5), 8.5, sub, 0x94A3B8);
+                        if multi_life && tank.lives > 0 {
+                            let pips = usize::from(tank.lives.min(5));
+                            let base_x = 132.0 - sw - (pips as f32) * 6.5;
+                            let py = cy + 23.5;
+                            for p in 0..pips {
+                                canvas.circle(
+                                    Point::new(f64::from(base_x + p as f32 * 6.5), f64::from(py)),
+                                    2.3,
+                                    theme.invuln_ring,
+                                    245,
+                                );
+                            }
+                        }
                     } else {
                         canvas.text(&self.glyphs, (19.0, cy + 14.5), 9.0, &short_name, fg);
                         canvas.text(
@@ -1301,8 +1363,25 @@ impl HudCache {
                             (154.0 - sw, cy + 15.0),
                             11.0,
                             &score_txt,
-                            if tank.alive { 0x38BDF8 } else { 0x64748B },
+                            if tank.alive {
+                                theme.sidebar_highlight
+                            } else {
+                                0x64748B
+                            },
                         );
+                        if multi_life && tank.lives > 0 {
+                            let pips = usize::from(tank.lives.min(5));
+                            let base_x = 132.0 - sw - (pips as f32) * 5.2;
+                            let py = cy + 11.5;
+                            for p in 0..pips {
+                                canvas.circle(
+                                    Point::new(f64::from(base_x + p as f32 * 5.2), f64::from(py)),
+                                    1.9,
+                                    theme.invuln_ring,
+                                    245,
+                                );
+                            }
+                        }
                     }
                 }
                 self.arena_sidebars.left_key = Some(left_key);
@@ -1320,6 +1399,7 @@ impl HudCache {
             let local_stage = stage.post_translate(-(rx_start as f32), -(y_start as f32));
             let static_key = ArenaRightStaticKey {
                 transform: TransformKey::new(stage, scene),
+                theme_hash,
             };
             let static_dirty = self.arena_sidebars.right_static_key.as_ref() != Some(&static_key)
                 || self
@@ -1332,13 +1412,13 @@ impl HudCache {
             if static_dirty {
                 let static_pix =
                     pixmap(&mut self.arena_sidebars.right_static_pixmap, right_px_w, strip_h)?;
-                static_pix.fill(color(0x111722, 255));
+                static_pix.fill(color(theme.sidebar_bg, 255));
                 let mut canvas = Canvas {
                     scene: static_pix,
                     transform: local_stage,
                 };
-                canvas.rectangle(right_x, 0.0, left_w, ARENA_STAGE_H, 0x111722);
-                canvas.rectangle(right_x, 0.0, 1.5, ARENA_STAGE_H, 0x263244);
+                canvas.rectangle(right_x, 0.0, left_w, ARENA_STAGE_H, theme.sidebar_bg);
+                canvas.rectangle(right_x, 0.0, 1.5, ARENA_STAGE_H, theme.sidebar_border);
                 canvas.text(
                     &self.glyphs,
                     (rx, 23.0),
@@ -1348,8 +1428,8 @@ impl HudCache {
                 );
                 for (i, (key_lbl, item_lbl)) in SANDBOX_ITEMS.iter().enumerate() {
                     let y0 = 34.0 + i as f32 * 28.0;
-                    canvas.rectangle(rx, y0, 150.0, 24.0, 0x1B2636);
-                    canvas.rectangle(rx, y0, 26.0, 24.0, 0x0369A1);
+                    canvas.rectangle(rx, y0, 150.0, 24.0, theme.sidebar_card);
+                    canvas.rectangle(rx, y0, 26.0, 24.0, theme.sidebar_accent);
                     let kw = text_width(&self.glyphs, key_lbl) * 10.5;
                     canvas.text(
                         &self.glyphs,
@@ -1360,7 +1440,7 @@ impl HudCache {
                     );
                     canvas.text(&self.glyphs, (rx + 34.0, y0 + 16.0), 10.0, item_lbl, 0xF1F5F9);
                 }
-                canvas.rectangle(rx, kf_title_y - 12.0, 150.0, 1.0, 0x263244);
+                canvas.rectangle(rx, kf_title_y - 12.0, 150.0, 1.0, theme.sidebar_border);
                 canvas.text(&self.glyphs, (rx, kf_title_y + 4.0), 10.0, "击杀播报", 0x94A3B8);
                 self.arena_sidebars.right_static_key = Some(static_key);
                 // 静态底板变动时强制重绘完整右侧边栏
@@ -1454,7 +1534,7 @@ impl HudCache {
             if y1 <= y0 {
                 return;
             }
-            let px = color(0x111722, 255).premultiply().to_color_u8();
+            let px = color(theme.arena_bg, 255).premultiply().to_color_u8();
             let fill = [px.red(), px.green(), px.blue(), px.alpha()];
             let stride = dst.width() as usize * 4;
             let data = dst.data_mut();

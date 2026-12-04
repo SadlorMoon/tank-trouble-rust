@@ -109,6 +109,31 @@ impl TankColors {
             self.turret
         }
     }
+
+    /// 供霓虹/高对比主题使用的饱和度与明度增强（经典 4399 主题绝不调用）。
+    pub(super) fn boosted(self) -> Self {
+        fn boost_rgb(rgb: u32, lift: f32) -> u32 {
+            let r = ((rgb >> 16) & 0xFF) as f32;
+            let g = ((rgb >> 8) & 0xFF) as f32;
+            let b = (rgb & 0xFF) as f32;
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let mid = (max_c + min_c) * 0.5;
+            let sat = 1.24_f32;
+            let adjust = |c: f32| -> u32 {
+                let v = (mid + (c - mid) * sat + lift).clamp(0.0, 255.0).round() as u32;
+                v & 0xFF
+            };
+            (adjust(r) << 16) | (adjust(g) << 8) | adjust(b)
+        }
+        Self {
+            body: boost_rgb(self.body, 14.0),
+            turret: boost_rgb(self.turret, 24.0),
+            energy: boost_rgb(self.energy, 28.0),
+            light: boost_rgb(self.light, 22.0),
+            shade: boost_rgb(self.shade, 10.0),
+        }
+    }
 }
 
 pub(super) fn turret_variant(

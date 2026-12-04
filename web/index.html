@@ -4,7 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <meta name="theme-color" content="#0b0f19">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>TankTrouble Rust · WASM Arena</title>
+  <link rel="manifest" href="./manifest.json">
+  <link rel="icon" type="image/svg+xml" href="./icon.svg">
   <link rel="stylesheet" href="./style.css">
 </head>
 <body>
@@ -32,6 +36,18 @@
 
         <div class="topbar-actions">
           <span id="hud-rtt" class="pill pill-rtt hidden" title="WebSocket RTT">RTT --ms</span>
+          <select id="theme-select" class="theme-select" title="视觉主题 (仅改变画布配色)" aria-label="视觉主题">
+            <option value="classic">经典 4399</option>
+            <option value="neon" selected>霓虹赛博</option>
+            <option value="blueprint">战术蓝图</option>
+            <option value="esports">电竞高对比</option>
+          </select>
+          <button id="btn-overlay-toggle" class="icon-btn hidden" title="在回放/观战模式显示 2 次弹射辅助瞄准线">
+            辅助图层: <span id="overlay-toggle-label">关</span>
+          </button>
+          <button id="btn-haptics" class="icon-btn" title="触控开火与受击震动反馈">
+            震动: <span id="haptics-label">开</span>
+          </button>
           <button id="btn-touch-mode" class="icon-btn" title="切换触控模式 (Auto / Joystick / 5-Key / Off)">
             触控: <span id="touch-mode-label">Auto</span>
           </button>
@@ -54,6 +70,11 @@
     <section class="control-deck">
       <!-- Mode 1: Local Instant Play -->
       <div id="panel-local" class="mode-panel active">
+        <div id="takeover-bar" class="takeover-bar hidden">
+          <span class="takeover-badge">🎮 残局接管中</span>
+          <span id="takeover-desc" class="takeover-desc"></span>
+          <button id="btn-return-replay" class="btn btn-sm btn-takeover-return">↩ 返回原回放</button>
+        </div>
         <div class="panel-group">
           <label class="field">
             <span>坦克数</span>
@@ -81,6 +102,37 @@
               <option value="1">组队 1 vs 2</option>
             </select>
           </label>
+          <label class="field">
+            <span>生命</span>
+            <select id="local-lives">
+              <option value="1" selected>1 命</option>
+              <option value="3">3 命</option>
+              <option value="5">5 命</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>对称</span>
+            <select id="local-symmetry">
+              <option value="0" selected>无</option>
+              <option value="1">左右镜像</option>
+              <option value="2">180°对称</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>空投</span>
+            <select id="local-airdrop">
+              <option value="0" selected>关</option>
+              <option value="1">开</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>缩圈</span>
+            <select id="local-storm">
+              <option value="0" selected>关</option>
+              <option value="500">20s</option>
+              <option value="1000">40s</option>
+            </select>
+          </label>
           <label class="field field-seed">
             <span>Seed</span>
             <input id="local-seed" type="number" min="0" step="1" placeholder="随机">
@@ -90,7 +142,7 @@
           <label class="field">
             <span>武器沙盒</span>
             <select id="local-weapon">
-              <option value="">-- 切换 P1 武器 --</option>
+              <option value="">-- 切换武器 --</option>
               <option value="0">普通弹 (Bullet)</option>
               <option value="1">激光 (Laser)</option>
               <option value="2">破片弹 (Frag)</option>
@@ -99,6 +151,16 @@
               <option value="5">遥控导弹 (RC)</option>
               <option value="6">死光 (DeathRay)</option>
               <option value="7">地雷 (Mine)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>装备沙盒</span>
+            <select id="local-equipment">
+              <option value="">-- 切换装备 --</option>
+              <option value="0">无装备 (None)</option>
+              <option value="1">蛮牛 (ElToro)</option>
+              <option value="2">力场护盾 (Shield)</option>
+              <option value="3">⚡ 电击盾 (ElectroShield)</option>
             </select>
           </label>
         </div>
@@ -177,6 +239,17 @@
               </select>
             </label>
             <span id="replay-counter" class="replay-counter">0 / 0</span>
+          </div>
+          <div class="replay-takeover-group">
+            <label class="field">
+              <span>接管坦克</span>
+              <select id="replay-takeover-slot" disabled>
+                <option value="0">P1</option>
+              </select>
+            </label>
+            <button id="btn-replay-takeover" class="btn btn-takeover" disabled>
+              🎮 接管当前残局 (Takeover)
+            </button>
           </div>
         </div>
 

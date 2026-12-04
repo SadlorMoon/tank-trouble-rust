@@ -1,0 +1,20 @@
+{
+  "name": "TankTrouble Rust · WASM Arena",
+  "short_name": "TankTrouble",
+  "description": "Deterministic Rust + WebAssembly TankTrouble arena with Laika AI, online multiplayer, and replay takeover.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b0f19",
+  "theme_color": "#0b0f19",
+  "categories": ["games", "entertainment"],
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

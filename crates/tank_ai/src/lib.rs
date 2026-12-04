@@ -14,8 +14,9 @@ use tank_core::bullet::MAX_LIVE_BULLETS;
 use tank_core::special::{GATLINGBULLETS, GATLING_FIRE_INTERVAL, MINESPEED};
 use tank_core::tank::{FORWARD_SPEED, TURN_SPEED_DEG};
 use tank_core::{
-    BattleSettings, Cell, EquipmentSnapshot, Maze, Point, ProjectileKind, RenderSnapshot,
-    SplitMix64, TankId, TankInput, TankPose, TankSnapshot, TeamPing, TeamPingKind, WeaponKind,
+    AirdropReward, BattleSettings, Cell, EquipmentSnapshot, Maze, Point, ProjectileKind,
+    RenderSnapshot, SplitMix64, TankId, TankInput, TankPose, TankSnapshot, TeamPing, TeamPingKind,
+    WeaponKind,
 };
 
 pub use evasion::WorldThreats;
@@ -200,6 +201,7 @@ enum Goal {
     Collect(Cell),
     Retreat,
     EscapeBlast(Cell),
+    EscapeStorm(Cell),
 }
 
 impl Goal {
@@ -208,7 +210,7 @@ impl Goal {
             Self::Idle => LaikaStatus::Idle,
             Self::Pursue(..) => LaikaStatus::Pursuing,
             Self::Collect(_) => LaikaStatus::Collecting,
-            Self::Retreat => LaikaStatus::Retreating,
+            Self::Retreat | Self::EscapeStorm(_) => LaikaStatus::Retreating,
             Self::EscapeBlast(_) => LaikaStatus::Dodging,
         }
     }
@@ -367,13 +369,14 @@ impl RoundMemory {
                 EquipmentSnapshot::ElToro { owner, phase, .. } if *owner == tank.id => Some(*phase),
                 _ => None,
             });
+        let storm_cell = storm_evacuate_cell(maze, snapshot, tank);
         let motion = Motion::new(maze, tank);
         self.check_progress(tank, maze.scale(), consecutive);
         if !consecutive {
             self.progress = None;
             self.reposition = None;
         }
-        {
+        if storm_cell.is_none() {
             let _scope = profile::reposition();
             if let Some(input) =
                 self.reposition_input(maze, snapshot, tank, &motion, &targets, start, world)
@@ -383,10 +386,24 @@ impl RoundMemory {
         }
         let own_shield = snapshot.equipment().iter().any(|gear| matches!(gear,
             EquipmentSnapshot::Shield { owner, impacts_left, .. } if *owner == tank.id && *impacts_left > 0));
+        let own_electro = snapshot.equipment().iter().any(|gear| matches!(gear,
+            EquipmentSnapshot::ElectroShield { owner, charges_left, ticks_left, .. }
+                if *owner == tank.id && *charges_left > 0 && *ticks_left > 0));
+        let new_mechanics_active = storm_cell.is_some()
+            || own_electro
+            || !snapshot.airdrops().is_empty()
+            || snapshot
+                .tanks()
+                .iter()
+                .any(|other| other.alive && other.id != tank.id && other.invuln_ticks > 5);
         // A prolonged exchange needs a fresh shot and route search instead of
         // keeping the opening policy's decaying priorities for the entire duel.
         let mut observed_threats: Option<Threats> = None;
-        if toro.is_none() && !own_shield && tick.saturating_sub(self.start_at) < TIMED_GOAL_LIMIT {
+        if toro.is_none()
+            && !own_shield
+            && !new_mechanics_active
+            && tick.saturating_sub(self.start_at) < TIMED_GOAL_LIMIT
+        {
             let _scope = profile::timed_opening();
             if let Some(input) = self.timed_input(
                 maze,
@@ -434,6 +451,8 @@ impl RoundMemory {
                 start,
                 (ammo_used, max_bullets),
                 toro.is_some(),
+                own_electro,
+                storm_cell,
             );
             if clear_mines
                 && matches!(goal, Goal::Pursue(..))
@@ -441,7 +460,17 @@ impl RoundMemory {
             {
                 goal = Goal::Retreat;
             }
-            let planned = self.navigate(maze, tank, &motion, &targets, start, goal, tick);
+            let planned = self.navigate(
+                maze,
+                snapshot,
+                tank,
+                &motion,
+                &targets,
+                start,
+                goal,
+                tick,
+                own_electro,
+            );
             (goal, planned)
         };
         let recovering = matches!(self.actions.last(), Some(Action::EscapeWall { .. }));
@@ -463,6 +492,8 @@ impl RoundMemory {
         };
         let mut input = evasive.unwrap_or(planned);
         let dodging = self.status == LaikaStatus::Dodging;
+        let escaping_storm = matches!(goal, Goal::EscapeStorm(_));
+        let keep_moving = dodging || escaping_storm;
         let can_press = !self.last_input.fire && !loadout_reset;
         if toro.is_some()
             || matches!(
@@ -470,7 +501,7 @@ impl RoundMemory {
                 WeaponKind::RcMissile | WeaponKind::DeathRay | WeaponKind::Mine
             )
         {
-            if can_press && !dodging && self.status != LaikaStatus::Recovering {
+            if can_press && !keep_moving && self.status != LaikaStatus::Recovering {
                 let _scope = profile::specials();
                 if let Some(action) = specials::attack(
                     maze,
@@ -524,7 +555,7 @@ impl RoundMemory {
         }
         if self.shot_hold > 0 {
             self.shot_hold -= 1;
-            if !dodging && self.status != LaikaStatus::Recovering {
+            if !keep_moving && self.status != LaikaStatus::Recovering {
                 self.status = LaikaStatus::Firing;
                 return TankInput {
                     fire: true,
@@ -564,7 +595,7 @@ impl RoundMemory {
                     input.fire = true;
                 }
             } else if holding && self.gatling_held < GATLING_TRIGGER_TICKS {
-                let movement = if dodging { input } else { TankInput::default() };
+                let movement = if keep_moving { input } else { TankInput::default() };
                 let (pose, blocked) = motion.step(tank.pose, movement);
                 let held = self.gatling_held + 1;
                 let due = gatling_shot_due(held);
@@ -579,7 +610,7 @@ impl RoundMemory {
                     };
                 }
             } else if can_press && weapon_ready && close_enough {
-                let (pose, blocked) = if dodging {
+                let (pose, blocked) = if keep_moving {
                     motion.step(tank.pose, input)
                 } else {
                     (tank.pose, false)
@@ -595,18 +626,18 @@ impl RoundMemory {
                         FireControl::new(maze, tank, &targets, &allies, self.gatling_held)
                     {
                         let safe_shot = if tank.weapon == WeaponKind::Laser {
-                            !dodging && fire.check_bullet_path(pose).is_some()
-                        } else if dodging {
+                            !keep_moving && fire.check_bullet_path(pose).is_some()
+                        } else if keep_moving {
                             try_to_retaliate(&fire, pose)
                         } else {
                             fire.check_bullet_path(pose).is_some()
                         };
                         if safe_shot {
-                            if !dodging {
+                            if !keep_moving {
                                 input = TankInput::default();
                             }
                             input.fire = true;
-                            if !dodging
+                            if !keep_moving
                                 && matches!(
                                     tank.weapon,
                                     WeaponKind::Bullet | WeaponKind::Laser | WeaponKind::Frag
@@ -615,7 +646,7 @@ impl RoundMemory {
                                 self.shot_hold = 4;
                             }
                             self.aim = None;
-                        } else if !dodging && !holding && self.status != LaikaStatus::Recovering {
+                        } else if !keep_moving && !holding && self.status != LaikaStatus::Recovering {
                             if let Some(turn) = self.aim_at_shot(&fire, &motion, tank, tick) {
                                 input = turn;
                                 self.status = LaikaStatus::Aiming;
@@ -767,6 +798,12 @@ impl RoundMemory {
         id: TankId,
         consecutive: bool,
     ) -> Vec<Target<'a>> {
+        let has_vulnerable = snapshot.tanks().iter().any(|tank| {
+            tank.alive
+                && tank.id != id
+                && !same_team(snapshot, id, tank.id)
+                && tank.invuln_ticks <= 5
+        });
         snapshot
             .tanks()
             .iter()
@@ -774,6 +811,7 @@ impl RoundMemory {
                 tank.alive
                     && tank.id != id
                     && !same_team(snapshot, id, tank.id)
+                    && (!has_vulnerable || tank.invuln_ticks <= 5)
             })
             .map(|tank| {
                 let velocity = self
@@ -842,7 +880,7 @@ impl RoundMemory {
         let Some(team) = tank.team else {
             return;
         };
-        if dodging || matches!(goal, Goal::Retreat | Goal::EscapeBlast(_)) {
+        if dodging || matches!(goal, Goal::Retreat | Goal::EscapeBlast(_) | Goal::EscapeStorm(_)) {
             if tick.saturating_sub(self.last_ping_tick) >= 24 {
                 self.last_ping_tick = tick;
                 self.pending_ping = Some(TeamPing {
@@ -901,9 +939,14 @@ impl RoundMemory {
         start: Cell,
         (ammo_used, max_bullets): (usize, usize),
         toro: bool,
+        own_electro: bool,
+        storm_cell: Option<Cell>,
     ) -> Goal {
         if let Some(source) = threats.nearby_blast(maze, tank.pose.position) {
             return Goal::EscapeBlast(source);
+        }
+        if let Some(center_cell) = storm_cell {
+            return Goal::EscapeStorm(center_cell);
         }
         let my_team = tank.team;
         let nearest = targets
@@ -941,6 +984,51 @@ impl RoundMemory {
                 Some((target.tank.id, cell, raw_dist, score))
             })
             .min_by(|a, b| a.3.total_cmp(&b.3));
+        if !snapshot.airdrops().is_empty() {
+            let has_equipment = snapshot
+                .equipment()
+                .iter()
+                .any(|eq| equipment_owner(eq) == tank.id);
+            let best_airdrop = snapshot
+                .airdrops()
+                .iter()
+                .filter(|drop| eligible_airdrop(drop.reward, tank, toro, has_equipment))
+                .filter_map(|drop| {
+                    let acell = maze.cell_at(drop.position).unwrap_or(drop.cell);
+                    let raw_dist = self.navigation.distance(start, acell)?;
+                    let mut score = raw_dist;
+                    if !allies.is_empty() {
+                        let claimed_by_ally = allies.iter().any(|ally| {
+                            let ally_has_eq = snapshot
+                                .equipment()
+                                .iter()
+                                .any(|eq| equipment_owner(eq) == ally.tank.id);
+                            eligible_airdrop(drop.reward, ally.tank, false, ally_has_eq)
+                                && maze.cell_at(ally.tank.pose.position).is_some_and(|al_cell| {
+                                    self.navigation.distance(al_cell, acell).is_some_and(|ad| {
+                                        ad + 0.25 < raw_dist
+                                            || ((ad - raw_dist).abs() <= 0.25
+                                                && ally.tank.id < tank.id)
+                                    })
+                                })
+                        });
+                        if claimed_by_ally {
+                            score += 3.5;
+                        }
+                    }
+                    Some((acell, raw_dist, score))
+                })
+                .min_by(|a, b| a.2.total_cmp(&b.2));
+            if let Some((acell, dist, score)) = best_airdrop {
+                let cutoff = match nearest {
+                    Some((_, _, range, _)) if ammo_used < max_bullets => (range + 5.0).min(14.0),
+                    _ => 14.0,
+                };
+                if score <= cutoff && dist <= cutoff {
+                    return Goal::Collect(acell);
+                }
+            }
+        }
         let Some((id, cell, range, _)) = nearest else {
             return Goal::Idle;
         };
@@ -987,7 +1075,8 @@ impl RoundMemory {
                     return Goal::Collect(cell);
                 }
             }
-            if max_bullets > 0
+            if !own_electro
+                && max_bullets > 0
                 && ammo_used >= max_bullets
                 && range < 10.0
                 && snapshot.tick() >= self.retry_retreat_at
@@ -1122,12 +1211,14 @@ impl RoundMemory {
     fn navigate(
         &mut self,
         maze: &Maze,
+        snapshot: &RenderSnapshot,
         tank: &TankSnapshot,
         motion: &Motion<'_>,
         targets: &[Target<'_>],
         start: Cell,
         goal: Goal,
         tick: u64,
+        own_electro: bool,
     ) -> TankInput {
         let recovering = matches!(self.actions.last(), Some(Action::EscapeWall { .. }));
         if self.stuck_ticks >= 7 {
@@ -1156,7 +1247,7 @@ impl RoundMemory {
             self.goal = goal;
             self.route_until = tick.saturating_add(32);
             let path = match goal {
-                Goal::Pursue(_, target) | Goal::Collect(target) => {
+                Goal::Pursue(_, target) | Goal::Collect(target) | Goal::EscapeStorm(target) => {
                     self.navigation.path_to(maze, start, target)
                 }
                 Goal::Retreat => {
@@ -1176,6 +1267,17 @@ impl RoundMemory {
                 Goal::Idle => Vec::new(),
             };
             self.actions.clear();
+            if let Goal::EscapeStorm(target) = goal {
+                if start == target {
+                    if let Some(storm) = snapshot.storm() {
+                        self.actions.push(Action::Drive {
+                            point: storm.center,
+                            tolerance: maze.scale() * 0.13,
+                            can_reverse: true,
+                        });
+                    }
+                }
+            }
             if let Goal::Pursue(id, target) = goal {
                 if start == target {
                     if let Some(enemy) = targets.iter().find(|target| target.tank.id == id) {
@@ -1185,9 +1287,22 @@ impl RoundMemory {
                             can_reverse: true,
                         });
                     }
+                } else if own_electro && path.len() <= 2 {
+                    if let Some(enemy) = targets.iter().find(|target| target.tank.id == id) {
+                        if motion::clear(maze, tank.pose.position, enemy.tank.pose.position) {
+                            self.actions.push(Action::Drive {
+                                point: enemy.tank.pose.position,
+                                tolerance: maze.scale() * 0.15,
+                                can_reverse: true,
+                            });
+                            return self.set_input_to_do_actions(tank.pose);
+                        }
+                    }
                 }
             }
-            if !matches!(goal, Goal::Pursue(..)) || path.len() > 1 {
+            if (!matches!(goal, Goal::Pursue(..)) && !matches!(goal, Goal::EscapeStorm(_)))
+                || path.len() > 1
+            {
                 self.actions
                     .extend(path.into_iter().take(6).rev().filter_map(|cell| {
                         maze.cell_center(cell).map(|point| Action::Drive {
@@ -1286,4 +1401,47 @@ pub(crate) fn same_team(snapshot: &RenderSnapshot, a: TankId, b: TankId) -> bool
     let ta = snapshot.tanks().get(a).and_then(|t| t.team);
     let tb = snapshot.tanks().get(b).and_then(|t| t.team);
     ta.is_some() && ta == tb
+}
+
+fn equipment_owner(eq: &EquipmentSnapshot) -> TankId {
+    match *eq {
+        EquipmentSnapshot::Shield { owner, .. }
+        | EquipmentSnapshot::ElToro { owner, .. }
+        | EquipmentSnapshot::ElectroShield { owner, .. } => owner,
+    }
+}
+
+fn eligible_airdrop(
+    reward: AirdropReward,
+    tank: &TankSnapshot,
+    toro: bool,
+    has_equipment: bool,
+) -> bool {
+    match reward {
+        AirdropReward::Weapon(_) => tank.weapon == WeaponKind::Bullet && !toro,
+        AirdropReward::Equipment(_) => !has_equipment,
+    }
+}
+
+fn storm_evacuate_cell(
+    maze: &Maze,
+    snapshot: &RenderSnapshot,
+    tank: &TankSnapshot,
+) -> Option<Cell> {
+    let storm = snapshot.storm()?;
+    if !storm.active && storm.ticks_until_start > 75 {
+        return None;
+    }
+    if distance(tank.pose.position, storm.center) < storm.radius * 0.85 {
+        return None;
+    }
+    let (w, h) = maze.dimensions();
+    let scale = maze.scale();
+    let cx = (storm.center.x / scale)
+        .floor()
+        .clamp(0.0, w.saturating_sub(1) as f64) as u32;
+    let cy = (storm.center.y / scale)
+        .floor()
+        .clamp(0.0, h.saturating_sub(1) as f64) as u32;
+    Some(maze.cell_at(storm.center).unwrap_or(Cell::new(cx, cy)))
 }

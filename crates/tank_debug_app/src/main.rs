@@ -11,6 +11,7 @@ mod menus;
 mod net_client;
 mod render;
 mod spectator;
+mod theme;
 
 use std::cell::RefCell;
 use std::error::Error;
@@ -26,7 +27,7 @@ use tank_arena::replay_io::ArenaReplay;
 use tank_arena::subprocess::{decide_batch_with_pings, SubprocessBot};
 use tank_core::{
     Battle, BattleOptions, BattleSettings, EquipmentKind, FriendlyFirePolicy, GameRng, MazeOptions,
-    SplitMix64, TankInput, TeamPingBoard, WeaponKind, MAX_TANKS,
+    MazeSymmetry, SplitMix64, TankInput, TeamPingBoard, WeaponKind, MAX_TANKS,
 };
 use tank_net::SeatRole;
 
@@ -36,10 +37,11 @@ use crate::interpolate::Snapshots;
 use crate::menus::{GameMode, MenuEvent, MenuKey, MenuOverlayState};
 use crate::net_client::{decide_bridge_bot, NetConfig, NetEvent, NetSession, NetTransport};
 use crate::render::{
-    left_sidebar_tank_click, replay_bar_click, replay_bar_timeline_ratio,
+    infer_tactical_thought, left_sidebar_tank_click, replay_bar_click, replay_bar_timeline_ratio,
     right_sidebar_sandbox_click, ArenaHudInfo, Frame, ReplayBarAction, HEIGHT, WIDTH,
 };
-use crate::spectator::{ReplayPlayer, SpectatorCamera};
+use crate::spectator::{ReplayPlayer, SpectatorCamera, TakeoverSession};
+use crate::theme::ThemeRegistry;
 
 const MAX_ACCUMULATED: Duration = Duration::from_millis(5 * tank_core::config::TICK_MILLIS);
 const EXTRA_CRATE_INTERVAL: u64 = TICK_HZ as u64;
@@ -213,11 +215,22 @@ impl RoundRules {
     }
 }
 
+#[cfg(test)]
 fn window_title_text(
     mode_label: &str,
     pacing: RenderPacing,
     randomized: bool,
     muted: bool,
+) -> String {
+    window_title_with_theme(mode_label, pacing, randomized, muted, "经典 4399")
+}
+
+fn window_title_with_theme(
+    mode_label: &str,
+    pacing: RenderPacing,
+    randomized: bool,
+    muted: bool,
+    theme_name: &str,
 ) -> String {
     let round = if randomized {
         "随机道具乱斗"
@@ -226,9 +239,60 @@ fn window_title_text(
     };
     let sound = if muted { "静音" } else { "音效开" };
     format!(
-        "坦克对战 [{mode_label}] [{}] [{round}] [{sound}] | P/Tab探针 N切模式 V皮肤 F帧率 B乱斗 U静音 G菜单 T设置 R重开",
+        "坦克对战 [{mode_label}] [{}] [{round}] [{sound}] [主题:{theme_name}] | P/Tab探针 N切模式 V皮肤/透视 F帧率 F6主题 B乱斗 U静音 G菜单/接管 T设置 R重开",
         pacing.label()
     )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WaveA0LaunchOpts {
+    lives: u8,
+    symmetry: MazeSymmetry,
+    airdrop: bool,
+    storm_start_tick: Option<u32>,
+    mine_limit: Option<u8>,
+    mine_ttl: Option<u32>,
+}
+
+impl Default for WaveA0LaunchOpts {
+    fn default() -> Self {
+        Self {
+            lives: 1,
+            symmetry: MazeSymmetry::None,
+            airdrop: false,
+            storm_start_tick: None,
+            mine_limit: None,
+            mine_ttl: None,
+        }
+    }
+}
+
+impl WaveA0LaunchOpts {
+    fn has_overrides(&self) -> bool {
+        self.lives > 1
+            || self.symmetry != MazeSymmetry::None
+            || self.airdrop
+            || self.storm_start_tick.is_some()
+            || self.mine_limit.is_some()
+            || self.mine_ttl.is_some()
+    }
+
+    fn apply_to(&self, opts: &mut BattleOptions) {
+        opts.lives_per_tank = self.lives.clamp(1, 5);
+        opts.symmetry = self.symmetry;
+        opts.airdrop_enabled = self.airdrop;
+        opts.storm_start_tick = self.storm_start_tick;
+        opts.mine_limit_per_tank = self.mine_limit;
+        opts.mine_ttl_ticks = self.mine_ttl;
+    }
+}
+
+fn parse_symmetry_arg(raw: &str) -> MazeSymmetry {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mirrorx" | "mirror_x" | "mirror-x" => MazeSymmetry::MirrorX,
+        "point180" | "point_180" | "point-180" | "180" => MazeSymmetry::Point180,
+        _ => MazeSymmetry::None,
+    }
 }
 
 #[cfg(test)]
@@ -270,6 +334,27 @@ struct LaunchConfig {
     host_auto_start: bool,
     add_laika_count: usize,
     headless_net_ticks: Option<u64>,
+    lives: u8,
+    symmetry: MazeSymmetry,
+    airdrop: bool,
+    storm_start_tick: Option<u32>,
+    mine_limit: Option<u8>,
+    mine_ttl: Option<u32>,
+    theme: Option<String>,
+    super_overlay: bool,
+}
+
+impl LaunchConfig {
+    fn wave_a0_opts(&self) -> WaveA0LaunchOpts {
+        WaveA0LaunchOpts {
+            lives: self.lives,
+            symmetry: self.symmetry,
+            airdrop: self.airdrop,
+            storm_start_tick: self.storm_start_tick,
+            mine_limit: self.mine_limit,
+            mine_ttl: self.mine_ttl,
+        }
+    }
 }
 
 fn parse_launch_config<I, S>(args: I) -> LaunchConfig
@@ -310,6 +395,14 @@ where
         host_auto_start: false,
         add_laika_count: 0,
         headless_net_ticks: None,
+        lives: 1,
+        symmetry: MazeSymmetry::None,
+        airdrop: false,
+        storm_start_tick: None,
+        mine_limit: None,
+        mine_ttl: None,
+        theme: None,
+        super_overlay: false,
     };
     let mut iter = args.into_iter().skip(1);
     while let Some(arg) = iter.next() {
@@ -485,6 +578,56 @@ where
             }
         } else if let Some(val) = s.strip_prefix("--headless-net=") {
             cfg.headless_net_ticks = Some(val.parse::<u64>().unwrap_or(0));
+        } else if s == "--lives" {
+            if let Some(val) = iter.next() {
+                if let Ok(n) = val.as_ref().parse::<u8>() {
+                    cfg.lives = n.clamp(1, 5);
+                }
+            }
+        } else if let Some(val) = s.strip_prefix("--lives=") {
+            if let Ok(n) = val.parse::<u8>() {
+                cfg.lives = n.clamp(1, 5);
+            }
+        } else if s == "--symmetry" {
+            if let Some(val) = iter.next() {
+                cfg.symmetry = parse_symmetry_arg(val.as_ref());
+            }
+        } else if let Some(val) = s.strip_prefix("--symmetry=") {
+            cfg.symmetry = parse_symmetry_arg(val);
+        } else if s == "--airdrop" {
+            cfg.airdrop = true;
+        } else if s == "--storm" {
+            if let Some(val) = iter.next() {
+                cfg.storm_start_tick = val.as_ref().parse::<u32>().ok();
+            }
+        } else if let Some(val) = s.strip_prefix("--storm=") {
+            cfg.storm_start_tick = val.parse::<u32>().ok();
+        } else if s == "--mine-limit" {
+            if let Some(val) = iter.next() {
+                cfg.mine_limit = val.as_ref().parse::<u8>().ok().filter(|&n| n > 0);
+            }
+        } else if let Some(val) = s.strip_prefix("--mine-limit=") {
+            cfg.mine_limit = val.parse::<u8>().ok().filter(|&n| n > 0);
+        } else if s == "--mine-ttl" {
+            if let Some(val) = iter.next() {
+                cfg.mine_ttl = val.as_ref().parse::<u32>().ok().filter(|&t| t > 0);
+            }
+        } else if let Some(val) = s.strip_prefix("--mine-ttl=") {
+            cfg.mine_ttl = val.parse::<u32>().ok().filter(|&t| t > 0);
+        } else if s == "--theme" {
+            if let Some(val) = iter.next() {
+                let t = val.as_ref().trim();
+                if !t.is_empty() {
+                    cfg.theme = Some(t.to_string());
+                }
+            }
+        } else if let Some(val) = s.strip_prefix("--theme=") {
+            let t = val.trim();
+            if !t.is_empty() {
+                cfg.theme = Some(t.to_string());
+            }
+        } else if s == "--super-overlay" {
+            cfg.super_overlay = true;
         }
     }
     cfg
@@ -660,6 +803,7 @@ fn run_headless_net(
 fn rebuild_from_seats(
     seats: &[SeatSpec],
     settings: ArenaSettingsSnapshot,
+    wave_a0: WaveA0LaunchOpts,
     seed: u64,
 ) -> Result<(Battle, Vec<Option<LaikaBot>>, Vec<Option<SubprocessBot>>, Arc<[String]>), Box<dyn Error>> {
     let n = seats.len().clamp(2, MAX_TANKS);
@@ -672,6 +816,7 @@ fn rebuild_from_seats(
         battle_opts.rule_profile = tank_core::RuleProfile::Classic4399;
         battle_opts.friendly_fire = tank_core::FriendlyFirePolicy::Full;
     }
+    wave_a0.apply_to(&mut battle_opts);
     let battle =
         Battle::new_random_round_with_options(n, battle_opts, Some(maze_opts), seed)?;
     let mut laika_bots = Vec::with_capacity(n);
@@ -896,9 +1041,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         UnifiedMenuState::new(active_seats.clone(), launch.bot_cmds.clone(), initial_settings);
 
     let is_3v3 = launch.is_3v3 && !is_arena;
+    let wave_a0 = launch.wave_a0_opts();
+    let mut theme_registry = ThemeRegistry::new(launch.theme.as_deref());
     let mut mode = launch.mode;
     let mut menu = MenuOverlayState::default();
     let mut replay_player: Option<ReplayPlayer> = None;
+    let mut takeover_session: Option<TakeoverSession> = None;
     let (mut battle, mut bots, mut ext_bots, mut bot_names) = if is_net {
         let placeholder = Battle::new_random_round_with_options(
             2,
@@ -924,12 +1072,24 @@ fn main() -> Result<(), Box<dyn Error>> {
             names,
         )
     } else if is_arena {
-        rebuild_from_seats(&active_seats, unified_menu.settings, match_seed)?
+        rebuild_from_seats(&active_seats, unified_menu.settings, wave_a0, match_seed)?
     } else {
         let fixed_maze = is_3v3.then(|| large_maze_options(match_seed));
-        let mut b = menu
-            .preferences()
-            .new_random_battle(mode, fixed_maze, match_seed)?;
+        let mut b = if wave_a0.has_overrides() {
+            let mut opts = BattleOptions::default();
+            opts.battle = menu.preferences().battle_settings();
+            wave_a0.apply_to(&mut opts);
+            let n = mode.participants().len();
+            if is_3v3 {
+                for slot in 0..n {
+                    opts.teams[slot] = Some(if slot < 3 { 1 } else { 2 });
+                }
+            }
+            Battle::new_random_round_with_options(n, opts, fixed_maze, match_seed)?
+        } else {
+            menu.preferences()
+                .new_random_battle(mode, fixed_maze, match_seed)?
+        };
         if launch.classic_ai_pool {
             b.set_enabled_specials(&[tank_core::WeaponKind::Laser]);
         }
@@ -985,9 +1145,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             battle.debug_spawn_crate();
         }
         let mut frame = Frame::new()?;
+        frame.set_theme(theme_registry.active().clone());
         if is_arena {
             frame.set_arena_mode(true);
             frame.set_show_trails(false);
+        }
+        if launch.super_overlay && (replay_player.is_some() || launch.net_spectate) {
+            frame.set_super_overlay(true);
         }
         if launch.bench_render {
             frame.bench_stats = Some(crate::render::RenderBenchStats::default());
@@ -1229,7 +1393,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         .as_ref()
         .map(NetSession::window_title)
         .unwrap_or_else(|| {
-            window_title_text(mode.label(), pacing, rules.randomized, audio.is_muted())
+            window_title_with_theme(
+                mode.label(),
+                pacing,
+                rules.randomized,
+                audio.is_muted(),
+                &theme_registry.active().name,
+            )
         });
     if is_net {
         last_net_title = initial_title.clone();
@@ -1246,16 +1416,30 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
     #[cfg(target_os = "windows")]
     window_focus::install(&window)?;
-    if is_arena {
-        window.set_background_color(17, 23, 34);
-    } else {
-        window.set_background_color(255, 255, 255);
-    }
+    let set_win_bg = |win: &mut Window, rgb: u32| {
+        win.set_background_color(
+            ((rgb >> 16) & 0xFF) as u8,
+            ((rgb >> 8) & 0xFF) as u8,
+            (rgb & 0xFF) as u8,
+        );
+    };
+    set_win_bg(
+        &mut window,
+        if is_arena {
+            theme_registry.active().arena_bg
+        } else {
+            theme_registry.active().page_bg
+        },
+    );
     window.set_target_fps(pacing.fps());
     let mut frame = Frame::new()?;
+    frame.set_theme(theme_registry.active().clone());
     if is_arena {
         frame.set_arena_mode(true);
         frame.set_show_trails(false);
+    }
+    if launch.super_overlay && (replay_player.is_some() || launch.net_spectate) {
+        frame.set_super_overlay(true);
     }
     let keyboard = Rc::new(RefCell::new(Keyboard::default()));
     window.set_input_callback(Box::new(KeyEvents(Rc::clone(&keyboard))));
@@ -1358,6 +1542,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                             } else {
                                 audio.play(audio::SoundEvent::UiClick);
                                 replay_player = None;
+                                takeover_session = None;
+                                frame.set_takeover_banner(None);
+                                frame.set_super_overlay(false);
                                 camera.reset();
                                 match_seed = match_seed.wrapping_add(1);
                                 active_seats = unified_menu.seats.clone();
@@ -1365,6 +1552,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                                 let (b, lb, eb, names) = rebuild_from_seats(
                                     &active_seats,
                                     unified_menu.settings,
+                                    wave_a0,
                                     match_seed,
                                 )?;
                                 battle = b;
@@ -1538,12 +1726,64 @@ fn main() -> Result<(), Box<dyn Error>> {
             last_mouse_down = mouse_down;
         }
 
+        frame.tick_toasts();
+        if unified_menu.capturing.is_none() && window.is_key_pressed(Key::F6, KeyRepeat::No) {
+            let next_theme = theme_registry.cycle_next().clone();
+            set_win_bg(
+                &mut window,
+                if is_arena {
+                    next_theme.arena_bg
+                } else {
+                    next_theme.page_bg
+                },
+            );
+            let theme_name = next_theme.name.clone();
+            frame.set_theme_with_toast(next_theme);
+            if let Some(ref tk) = takeover_session {
+                window.set_title(&format!("{} | 主题:{theme_name}", tk.banner_text()));
+            } else if !is_net {
+                window.set_title(&window_title_with_theme(
+                    mode.label(),
+                    pacing,
+                    rules.randomized || menu.preferences().random_opening,
+                    audio.is_muted(),
+                    &theme_name,
+                ));
+            }
+            audio.play(audio::SoundEvent::UiClick);
+        }
+
         // 观战与回放快捷键（仅在 Arena/Replay 模式且菜单关闭时生效，不干扰经典 4399 键位）
         if is_arena && !unified_menu.open {
             if window.is_key_pressed(Key::L, KeyRepeat::No) {
                 camera.show_labels = !camera.show_labels;
             }
-            if window.is_key_pressed(Key::Home, KeyRepeat::No)
+            if takeover_session.is_some() && window.is_key_pressed(Key::Backspace, KeyRepeat::No) {
+                if let Some(session) = takeover_session.take() {
+                    let (player, feed, saved_names, saved_cam) =
+                        session.restore_replay(&mut battle, &mut ping_board)?;
+                    let n = battle.tanks().len();
+                    replay_player = Some(player);
+                    bots = (0..n).map(|_| None).collect();
+                    ext_bots = (0..n).map(|_| None).collect();
+                    bot_names = saved_names;
+                    camera = saved_cam;
+                    frame.set_kill_feed(feed);
+                    frame.set_takeover_banner(None);
+                    snapshots = Snapshots::new(&battle);
+                    audio.reset();
+                    accumulated = Duration::ZERO;
+                    keyboard.borrow_mut().reset();
+                    window.set_title(&window_title_with_theme(
+                        mode.label(),
+                        pacing,
+                        rules.randomized,
+                        audio.is_muted(),
+                        &theme_registry.active().name,
+                    ));
+                    audio.play(audio::SoundEvent::UiClick);
+                }
+            } else if window.is_key_pressed(Key::Home, KeyRepeat::No)
                 || window.is_key_pressed(Key::Backspace, KeyRepeat::No)
             {
                 camera.reset();
@@ -1622,10 +1862,42 @@ fn main() -> Result<(), Box<dyn Error>> {
                 audio.play(audio::SoundEvent::UiClick);
             }
             if !is_net && keys.take_press(Key::G) {
-                let _ = menu.key(MenuKey::ToggleModes);
-                audio.play(audio::SoundEvent::UiClick);
+                if is_arena {
+                    if !unified_menu.open && replay_player.is_some() {
+                        if let Some(player) = replay_player.take() {
+                            let (session, forked_battle, new_bots, new_seats, new_names) =
+                                TakeoverSession::begin_takeover(
+                                    player,
+                                    &battle,
+                                    camera.follow_tank,
+                                    Arc::clone(&bot_names),
+                                    camera.clone(),
+                                )?;
+                            let n = forked_battle.tanks().len();
+                            battle = forked_battle;
+                            bots = new_bots;
+                            ext_bots = (0..n).map(|_| None).collect();
+                            active_seats = new_seats;
+                            bot_names = new_names;
+                            camera.reset();
+                            frame.set_super_overlay(false);
+                            let banner = session.banner_text();
+                            frame.set_takeover_banner(Some(banner.clone()));
+                            window.set_title(&banner);
+                            takeover_session = Some(session);
+                            snapshots = Snapshots::new(&battle);
+                            audio.reset();
+                            accumulated = Duration::ZERO;
+                            keys.reset();
+                            audio.play(audio::SoundEvent::UiClick);
+                        }
+                    }
+                } else {
+                    let _ = menu.key(MenuKey::ToggleModes);
+                    audio.play(audio::SoundEvent::UiClick);
+                }
             }
-            if !is_net && keys.take_press(Key::T) {
+            if !is_net && !is_arena && keys.take_press(Key::T) {
                 match menu.key(MenuKey::ToggleSettings) {
                     MenuEvent::ApplySettings(_) => {
                         audio.play(audio::SoundEvent::UiClick);
@@ -1635,6 +1907,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                         audio.play(audio::SoundEvent::UiClick);
                     }
                 }
+            } else if is_arena {
+                let _ = keys.take_press(Key::T);
             }
             if menu.pauses_battle() {
                 if keys.take_press(Key::Escape) {
@@ -1670,11 +1944,26 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
                 keys.clear_sandbox();
             }
-            if keys.take_press(Key::P) | keys.take_press(Key::Tab) {
+            let spectator_or_replay = replay_player.is_some() || launch.net_spectate;
+            if !spectator_or_replay && frame.super_overlay() {
+                frame.set_super_overlay(false);
+            }
+            if spectator_or_replay && is_arena && !unified_menu.open {
+                if keys.take_press(Key::Tab) {
+                    camera.cycle_follow(snapshots.current());
+                }
+                if keys.take_press(Key::P) {
+                    show_probes = !show_probes;
+                }
+            } else if keys.take_press(Key::P) | keys.take_press(Key::Tab) {
                 show_probes = !show_probes;
             }
             if keys.take_toggle(Key::V) {
-                frame.toggle_skin();
+                if spectator_or_replay {
+                    frame.set_super_overlay(!frame.super_overlay());
+                } else {
+                    frame.toggle_skin();
+                }
             }
             if keys.take_toggle(Key::X) {
                 frame.toggle_trails();
@@ -1720,18 +2009,20 @@ fn main() -> Result<(), Box<dyn Error>> {
                 keys.reset();
                 keys.set_menu_open(menu.pauses_battle());
                 keys.set_round_frozen(battle.phase().frozen() || menu.pauses_battle());
-                window.set_title(&window_title_text(
+                window.set_title(&window_title_with_theme(
                     mode.label(),
                     pacing,
                     rules.randomized || menu.preferences().random_opening,
                     audio.is_muted(),
+                    &theme_registry.active().name,
                 ));
             } else if !is_net && (switch_pacing || switch_rules || switch_mute || applied_prefs) {
-                window.set_title(&window_title_text(
+                window.set_title(&window_title_with_theme(
                     mode.label(),
                     pacing,
                     rules.randomized || menu.preferences().random_opening,
                     audio.is_muted(),
+                    &theme_registry.active().name,
                 ));
             }
             if !is_net
@@ -1854,6 +2145,17 @@ fn main() -> Result<(), Box<dyn Error>> {
                             keyboard.borrow_mut().reset();
                         }
                         snapshots.advance(nb);
+                        if frame.super_overlay() {
+                            frame.decay_tank_thoughts();
+                            let cur_snap = snapshots.current();
+                            if cur_snap.tick().is_multiple_of(8) {
+                                for tank in cur_snap.tanks().iter().filter(|t| t.alive) {
+                                    if let Some(msg) = infer_tactical_thought(cur_snap, tank.id) {
+                                        frame.push_tank_thought(tank.id, msg);
+                                    }
+                                }
+                            }
+                        }
                         if let Some(ref before) = before_audio {
                             audio::observe_battle_audio(
                                 &mut audio,
@@ -1991,6 +2293,33 @@ fn main() -> Result<(), Box<dyn Error>> {
                     let mut kb = keyboard.borrow_mut();
                     for (slot, out) in v.iter_mut().enumerate().take(tank_count) {
                         if is_arena {
+                            let is_takeover_slot = takeover_session
+                                .as_ref()
+                                .is_some_and(|tk| tk.controlled_slot == slot);
+                            if is_takeover_slot {
+                                if mouse_mode {
+                                    if let (Some(t), Some(mp)) =
+                                        (snap.tanks().get(slot).filter(|t| t.alive), mpos)
+                                    {
+                                        let target = Frame::world_point(snap, mp, size, is_arena);
+                                        let unit = snap.scale() / 50.0;
+                                        *out = mouse_to_tank_input(
+                                            t.pose, target, unit, m_left, m_right,
+                                        );
+                                    }
+                                } else {
+                                    let p0 = kb.player_profile_tick(0);
+                                    let p1 = kb.player_profile_tick(1);
+                                    *out = TankInput {
+                                        forward: p0.forward || p1.forward,
+                                        backward: p0.backward || p1.backward,
+                                        left: p0.left || p1.left,
+                                        right: p0.right || p1.right,
+                                        fire: p0.fire || p1.fire,
+                                    };
+                                }
+                                continue;
+                            }
                             match active_seats.get(slot).map(|s| &s.kind) {
                                 Some(SeatKind::HumanMouse) => {
                                     if let (Some(t), Some(mp)) =
@@ -2092,6 +2421,17 @@ fn main() -> Result<(), Box<dyn Error>> {
                 rules.spawn_crate_if_due(&mut battle);
             }
             snapshots.advance(&battle);
+            if frame.super_overlay() {
+                frame.decay_tank_thoughts();
+                let cur_snap = snapshots.current();
+                if cur_snap.tick().is_multiple_of(8) {
+                    for tank in cur_snap.tanks().iter().filter(|t| t.alive) {
+                        if let Some(msg) = infer_tactical_thought(cur_snap, tank.id) {
+                            frame.push_tank_thought(tank.id, msg);
+                        }
+                    }
+                }
+            }
             menu.observe_snapshot(snapshots.current());
             if let Some(ref before) = before_audio {
                 audio::observe_battle_audio(&mut audio, before, snapshots.current(), &inputs);
@@ -2614,5 +2954,48 @@ mod tests {
         let bot_net = build_net_config(&default_bot_cfg).unwrap();
         assert_eq!(bot_net.role, SeatRole::BotBridge);
         assert_eq!(bot_net.player_name, "Bot");
+    }
+
+    #[test]
+    fn wave_a0_and_theme_cli_flags_parse_correctly() {
+        let cfg = parse_launch_config([
+            "tank_debug_app",
+            "--arena=6",
+            "--lives",
+            "3",
+            "--symmetry",
+            "mirrorx",
+            "--airdrop",
+            "--storm",
+            "250",
+            "--mine-limit",
+            "4",
+            "--mine-ttl=300",
+            "--theme",
+            "neon_cyber",
+            "--super-overlay",
+        ]);
+        assert_eq!(cfg.arena_tanks, Some(6));
+        assert_eq!(cfg.lives, 3);
+        assert_eq!(cfg.symmetry, MazeSymmetry::MirrorX);
+        assert!(cfg.airdrop);
+        assert_eq!(cfg.storm_start_tick, Some(250));
+        assert_eq!(cfg.mine_limit, Some(4));
+        assert_eq!(cfg.mine_ttl, Some(300));
+        assert_eq!(cfg.theme.as_deref(), Some("neon_cyber"));
+        assert!(cfg.super_overlay);
+
+        let mut opts = BattleOptions::arena(6);
+        cfg.wave_a0_opts().apply_to(&mut opts);
+        assert_eq!(opts.lives_per_tank, 3);
+        assert_eq!(opts.symmetry, MazeSymmetry::MirrorX);
+        assert!(opts.airdrop_enabled);
+        assert_eq!(opts.storm_start_tick, Some(250));
+        assert_eq!(opts.mine_limit_per_tank, Some(4));
+        assert_eq!(opts.mine_ttl_ticks, Some(300));
+
+        let sym2 = parse_launch_config(["tank_debug_app", "--symmetry=point180", "--lives=9"]);
+        assert_eq!(sym2.symmetry, MazeSymmetry::Point180);
+        assert_eq!(sym2.lives, 5);
     }
 }

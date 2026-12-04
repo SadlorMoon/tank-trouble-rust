@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use tank_core::{RenderSnapshot, TankId, TankInput, TeamPing};
 
 use crate::protocol::{
-    encode_round_end, encode_round_start_with_meta, parse_action_with_tick_and_ping,
-    ParsedPing, PreparedTickObservation, RoundStartMeta,
+    encode_round_end, encode_round_start_with_meta, parse_action_full, ParsedPing,
+    PreparedTickObservation, RoundStartMeta,
 };
 
 const STDERR_TAIL_LIMIT: usize = 20;
@@ -32,6 +32,7 @@ pub struct SubprocessBot {
     last_sent_round_tick: Option<(u64, u64)>,
     last_action: TankInput,
     last_ping: Option<ParsedPing>,
+    last_thought: Option<String>,
     replied_once: bool,
     steady_latencies_us: Vec<u32>,
     pub timeouts: u64,
@@ -108,6 +109,7 @@ impl SubprocessBot {
             last_sent_round_tick: None,
             last_action: TankInput::default(),
             last_ping: None,
+            last_thought: None,
             replied_once: false,
             steady_latencies_us: Vec::with_capacity(512),
             timeouts: 0,
@@ -195,6 +197,7 @@ impl SubprocessBot {
             self.last_sent_round_tick = None;
             self.last_action = TankInput::default();
             self.last_ping = None;
+            self.last_thought = None;
             self.obs_queue.clear();
             // 清空上一回合遗留在通道里的迟到回复
             while self.rx.try_recv().is_ok() {}
@@ -239,6 +242,7 @@ impl SubprocessBot {
         expected_tick: u64,
     ) -> TankInput {
         self.last_ping = None;
+        self.last_thought = None;
         loop {
             let now = Instant::now();
             let Some(remaining) = deadline.checked_duration_since(now) else {
@@ -248,7 +252,8 @@ impl SubprocessBot {
             };
             match self.rx.recv_timeout(remaining) {
                 Ok(line) => {
-                    let (reply_tick, input, parsed_ping) = parse_action_with_tick_and_ping(&line);
+                    let (reply_tick, input, parsed_ping, parsed_thought) =
+                        parse_action_full(&line);
                     if let Some(t) = reply_tick {
                         if t < expected_tick {
                             // 丢弃上一帧迟到的过期回复，继续等本帧回复
@@ -264,6 +269,7 @@ impl SubprocessBot {
                     }
                     self.last_action = input;
                     self.last_ping = parsed_ping;
+                    self.last_thought = parsed_thought;
                     return input;
                 }
                 Err(_) => {
@@ -291,6 +297,11 @@ impl SubprocessBot {
             kind: parsed.kind,
             position: parsed.position,
         })
+    }
+
+    /// 取出本帧外部 Bot 附带的简短思考弹幕（AI CoT Danmaku，已截断清洗至 <=120 UTF-8 字符）。
+    pub fn take_pending_thought(&mut self) -> Option<String> {
+        self.last_thought.take()
     }
 
     pub fn decide(&mut self, snapshot: &RenderSnapshot) -> TankInput {

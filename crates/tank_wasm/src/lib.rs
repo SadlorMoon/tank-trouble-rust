@@ -72,7 +72,31 @@ impl WasmEngine {
         arena_balanced: bool,
         team_mode: bool,
     ) -> u32 {
-        match LocalSession::new(seed, tank_count, arena_balanced, team_mode) {
+        self.local_new_ex(seed, tank_count, arena_balanced, team_mode, 1, 0, false, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn local_new_ex(
+        &mut self,
+        seed: u64,
+        tank_count: u32,
+        arena_balanced: bool,
+        team_mode: bool,
+        lives: u32,
+        symmetry: u32,
+        airdrop: bool,
+        storm_start: u32,
+    ) -> u32 {
+        match LocalSession::new_ex(
+            seed,
+            tank_count,
+            arena_balanced,
+            team_mode,
+            lives,
+            symmetry,
+            airdrop,
+            storm_start,
+        ) {
             Ok(session) => {
                 self.last_error.clear();
                 self.local = Some(session);
@@ -119,6 +143,39 @@ impl WasmEngine {
             return 0;
         };
         u32::from(local.set_weapon(slot, weapon_id))
+    }
+
+    pub fn local_set_equipment(&mut self, slot: usize, equip_id: u32) -> u32 {
+        let Some(local) = self.local.as_mut() else {
+            self.set_err("local session not initialized".to_string());
+            return 0;
+        };
+        u32::from(local.set_equipment(slot, equip_id))
+    }
+
+    pub fn replay_takeover(&mut self, human_slot: usize) -> u32 {
+        let Some(replay) = self.replay.as_ref() else {
+            self.set_err("replay session not loaded".to_string());
+            return 0;
+        };
+        let (battle, names, ping_board) = match replay.clone_takeover_state(human_slot) {
+            Ok(data) => data,
+            Err(e) => {
+                self.set_err(e);
+                return 0;
+            }
+        };
+        match LocalSession::from_takeover(battle, human_slot, names, ping_board) {
+            Ok(session) => {
+                self.last_error.clear();
+                self.local = Some(session);
+                1
+            }
+            Err(e) => {
+                self.set_err(e);
+                0
+            }
+        }
     }
 
     pub fn replay_load(&mut self, text: &str) -> u32 {
@@ -333,6 +390,31 @@ pub extern "C" fn local_new(
 }
 
 #[no_mangle]
+pub extern "C" fn local_new_ex(
+    seed: u64,
+    tank_count: u32,
+    arena_balanced: u32,
+    team_mode: u32,
+    lives: u32,
+    symmetry: u32,
+    airdrop: u32,
+    storm_start: u32,
+) -> u32 {
+    with_engine(|eng| {
+        eng.local_new_ex(
+            seed,
+            tank_count,
+            arena_balanced != 0,
+            team_mode != 0,
+            lives,
+            symmetry,
+            airdrop != 0,
+            storm_start,
+        )
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn local_step(input_byte: u32) -> u32 {
     with_engine(|eng| eng.local_step((input_byte & 0x1F) as u8))
 }
@@ -345,6 +427,11 @@ pub extern "C" fn local_restart_round() -> u32 {
 #[no_mangle]
 pub extern "C" fn local_set_weapon(slot: u32, weapon_id: u32) -> u32 {
     with_engine(|eng| eng.local_set_weapon(slot as usize, weapon_id))
+}
+
+#[no_mangle]
+pub extern "C" fn local_set_equipment(slot: u32, equip_id: u32) -> u32 {
+    with_engine(|eng| eng.local_set_equipment(slot as usize, equip_id))
 }
 
 // ============================================================================
@@ -376,6 +463,11 @@ pub extern "C" fn replay_step() -> u32 {
 #[no_mangle]
 pub extern "C" fn replay_info_json() -> usize {
     with_engine(WasmEngine::replay_info_json)
+}
+
+#[no_mangle]
+pub extern "C" fn replay_takeover(human_slot: u32) -> u32 {
+    with_engine(|eng| eng.replay_takeover(human_slot as usize))
 }
 
 // ============================================================================
@@ -783,6 +875,137 @@ mod tests {
             // Verify invalid weapon returns 0
             assert_eq!(local_set_weapon(0, 99), 0);
             assert_eq!(local_set_weapon(0, WeaponKind::Mine as u32), 1);
+
+            // Verify equipment ABI
+            assert_eq!(local_set_equipment(0, 99), 0);
+            assert_eq!(local_set_equipment(0, 3), 1); // ElectroShield
+            assert_eq!(local_set_equipment(0, 2), 1); // Shield
+            assert_eq!(local_set_equipment(0, 1), 1); // ElToro (auto-resets weapon to Bullet)
+            assert_eq!(local_set_equipment(0, 0), 1); // None
         }
+    }
+
+    #[test]
+    fn local_new_ex_supports_lives_symmetry_airdrop_storm_and_electro_shield() {
+        let mut eng = WasmEngine::new();
+        // 4 tanks, arena_balanced, team_mode, 3 lives, MirrorX (1), airdrop=true, storm_start=10
+        assert_eq!(eng.local_new_ex(202604, 4, true, true, 3, 1, true, 10), 1);
+        assert_eq!(eng.local_set_equipment(0, 3), 1); // ElectroShield
+
+        // Verify initial snapshot has lives=3, electro_shield, and inactive storm countdown
+        let len0 = eng.render_snapshot_json(0);
+        assert!(len0 > 100);
+        let json0 = std::str::from_utf8(eng.out_bytes()).unwrap();
+        assert!(json0.contains("\"lives\":3"));
+        assert!(json0.contains("\"invuln_ticks\":0"));
+        assert!(json0.contains("\"respawn_delay\":0"));
+        assert!(json0.contains("\"kind\":\"electro_shield\""));
+        assert!(json0.contains("\"charges_left\":3"));
+        assert!(json0.contains("\"storm\":{\"x\":"));
+        assert!(json0.contains("\"active\":false"));
+        assert!(json0.contains("\"ticks_until_start\":10"));
+        assert!(json0.contains("\"airdrops\":[]"));
+
+        // Step 185 ticks so storm activates (>= 10) and first airdrop spawns (timer starts at 175)
+        for _ in 0..185 {
+            assert!(eng.local_step(0x00) > 0);
+        }
+        eng.render_snapshot_json(0);
+        let json185 = std::str::from_utf8(eng.out_bytes()).unwrap();
+        assert!(json185.contains("\"active\":true"));
+        assert!(json185.contains("\"airdrops\":[{\"x\":"));
+        assert!(json185.contains("\"reward_kind\":\""));
+        assert!(json185.contains("\"reward_name\":\""));
+
+        // Also test Point180 symmetry (2) and storm disabled (0)
+        assert_eq!(eng.local_new_ex(98765, 2, true, false, 5, 2, false, 0), 1);
+        assert_eq!(eng.local.as_ref().unwrap().battle.lives_per_tank(), 5);
+        assert_eq!(
+            eng.local.as_ref().unwrap().battle.symmetry(),
+            tank_core::MazeSymmetry::Point180
+        );
+        eng.render_snapshot_json(0);
+        let json_p180 = std::str::from_utf8(eng.out_bytes()).unwrap();
+        assert!(json_p180.contains("\"lives\":5"));
+        assert!(json_p180.contains("\"storm\":null"));
+    }
+
+    #[test]
+    fn replay_wave_a0_headers_and_endgame_takeover() {
+        let mut eng = WasmEngine::new();
+        // Takeover before loading replay fails cleanly
+        assert_eq!(eng.replay_takeover(0), 0);
+
+        let seed = 8080u64;
+        let tank_count = 4usize;
+        let maze = MazeOptions::for_arena(tank_count);
+        let mut opts = BattleOptions::arena(tank_count);
+        opts.teams[0] = Some(1);
+        opts.teams[1] = Some(1);
+        opts.teams[2] = Some(2);
+        opts.teams[3] = Some(2);
+        opts.lives_per_tank = 3;
+        opts.symmetry = tank_core::MazeSymmetry::MirrorX;
+        opts.airdrop_enabled = true;
+        opts.storm_start_tick = Some(500);
+        opts.mine_limit_per_tank = Some(4);
+        opts.mine_ttl_ticks = Some(300);
+
+        let mut reference =
+            Battle::new_random_round_with_options(tank_count, opts, Some(maze), seed).unwrap();
+        let mut hex = String::new();
+        let mut checksums = vec![reference.state_checksum()];
+        for t in 0..40usize {
+            let mut inputs = [TankInput::default(); 4];
+            for (slot, inp) in inputs.iter_mut().enumerate() {
+                inp.forward = (t + slot) % 4 < 2;
+                inp.right = (t + slot) % 5 == 0;
+                let _ = write!(hex, "{:02x}", encode_input_byte(*inp));
+            }
+            reference.step(&inputs).unwrap();
+            checksums.push(reference.state_checksum());
+        }
+
+        let ttrep = format!(
+            "TTREP_V1\nseed={seed}\ntanks={tank_count}\nmaze={}x{}:{}\nbots=Red1,Red2,Blue1,Blue2\nteams=1,1,2,2\nlives=3\nsymmetry=mirror_x\nairdrop=1\nstorm=500\nmine_limit=4\nmine_ttl=300\nhex={hex}\n",
+            maze.width,
+            maze.height,
+            u8::from(maze.open_dead_ends),
+        );
+
+        assert_eq!(eng.replay_load(&ttrep), 40);
+        assert_eq!(eng.replay_seek(25), 25);
+        assert_eq!(
+            eng.replay.as_ref().unwrap().battle().state_checksum(),
+            checksums[25]
+        );
+
+        // Invalid slot fails
+        assert_eq!(eng.replay_takeover(9), 0);
+
+        // Takeover tank slot 1 at tick 25
+        assert_eq!(eng.replay_takeover(1), 1);
+        assert_eq!(eng.local.as_ref().unwrap().human_slot(), 1);
+        assert_eq!(
+            eng.local.as_ref().unwrap().battle.state_checksum(),
+            checksums[25]
+        );
+
+        // Step 15 ticks in live takeover mode (slot 1 human, slots 0/2/3 Laika)
+        for expected in 26..=40u32 {
+            assert_eq!(eng.local_step(0x01), expected);
+        }
+        eng.render_snapshot_json(0);
+        let live_json = std::str::from_utf8(eng.out_bytes()).unwrap();
+        assert!(live_json.contains("\"viewer\":1"));
+        assert!(live_json.contains("\"tick\":40"));
+        assert!(live_json.contains("\"names\":[\"Red1\",\"Red2\",\"Blue1\",\"Blue2\"]"));
+
+        // Original replay remains intact at tick 25 for seamless return
+        assert_eq!(eng.replay.as_ref().unwrap().current_tick(), 25);
+        assert_eq!(
+            eng.replay.as_ref().unwrap().battle().state_checksum(),
+            checksums[25]
+        );
     }
 }

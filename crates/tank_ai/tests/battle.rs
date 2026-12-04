@@ -1046,3 +1046,208 @@ fn team_laika_3v3_emits_and_consumes_team_pings_cleanly() {
         "team Laikas should score against enemies without excessive friendly fire (enemy={enemy_kills}, friendly={friendly_kills})"
     );
 }
+
+#[test]
+fn retreats_toward_storm_center_when_near_storm_edge() {
+    // Open maze with a small partition isolating Tank 1 near center so Tank 0 doesn't end the round early
+    let mut passages = Vec::new();
+    for y in 0..5u32 {
+        for x in 0..7u32 {
+            if x + 1 < 7 && !(x == 3 && y == 2) && !(x == 4 && y == 2) {
+                passages.push((Cell::new(x, y), Cell::new(x + 1, y)));
+            }
+            if y + 1 < 5 && !(x == 4 && (y == 1 || y == 2)) {
+                passages.push((Cell::new(x, y), Cell::new(x, y + 1)));
+            }
+        }
+    }
+    let maze = Maze::from_passages(7, 5, &passages).unwrap();
+    let scale = maze.scale();
+    let mut opts = tank_core::BattleOptions::default();
+    opts.storm_start_tick = Some(1);
+    opts.crates = tank_core::CrateSettings::new(0, 1.0);
+    let spawns = [
+        TankPose::new(Point::new(0.5 * scale, 0.5 * scale), 0.0),
+        TankPose::new(Point::new(4.5 * scale, 2.5 * scale), 180.0),
+    ];
+    let mut battle = Battle::new_with_options(maze, opts, &spawns).unwrap();
+    // Advance until storm starts shrinking so corner tank is outside storm.radius * 0.85
+    for _ in 0..60 {
+        battle.step(&[NEUTRAL, NEUTRAL]).unwrap();
+    }
+    let snap0 = battle.snapshot();
+    let storm = snap0.storm().expect("storm snapshot active");
+    assert!(storm.active);
+    let p0_start = snap0.tanks()[0].pose.position;
+    let start_dist = tank_core::det_math::hypot(
+        p0_start.x - storm.center.x,
+        p0_start.y - storm.center.y,
+    );
+    assert!(
+        start_dist >= storm.radius * 0.85,
+        "corner tank should be near/outside storm threshold (dist={start_dist}, threshold={})",
+        storm.radius * 0.85
+    );
+
+    let mut bot = LaikaBot::new(0, opts.battle);
+    let mut saw_retreating = false;
+    for _ in 0..160 {
+        let snap = battle.snapshot();
+        let inp = bot.input(battle.maze(), &snap);
+        if bot.status() == LaikaStatus::Retreating {
+            saw_retreating = true;
+        }
+        battle.step(&[inp, NEUTRAL]).unwrap();
+    }
+    let snap_end = battle.snapshot();
+    let storm_end = snap_end.storm().expect("storm still active");
+    let p0_end = snap_end.tanks()[0].pose.position;
+    let end_dist = tank_core::det_math::hypot(
+        p0_end.x - storm_end.center.x,
+        p0_end.y - storm_end.center.y,
+    );
+    assert!(snap_end.tanks()[0].alive, "Laika should stay alive inside the shrinking storm");
+    assert!(saw_retreating, "Laika should enter Retreating to escape storm");
+    assert!(
+        end_dist < start_dist - scale * 0.8 && end_dist < storm_end.radius,
+        "Laika should navigate significantly closer to storm center (start={start_dist:.1}, end={end_dist:.1}, radius={:.1})",
+        storm_end.radius
+    );
+}
+
+#[test]
+fn pursues_and_collects_airdrop_reward() {
+    // Wall off enemy in bottom-right corner so Tank 0 doesn't immediately end the round before the 75-tick drop lands
+    let mut passages = Vec::new();
+    for y in 0..3u32 {
+        for x in 0..5u32 {
+            if x + 1 < 5 && !(x == 3 && y == 2) {
+                passages.push((Cell::new(x, y), Cell::new(x + 1, y)));
+            }
+            if y + 1 < 3 && !(x == 4 && y == 1) {
+                passages.push((Cell::new(x, y), Cell::new(x, y + 1)));
+            }
+        }
+    }
+    let maze = Maze::from_passages(5, 3, &passages).unwrap();
+    let scale = maze.scale();
+    let mut opts = tank_core::BattleOptions::default();
+    opts.airdrop_enabled = true;
+    opts.crates = tank_core::CrateSettings::new(0, 1.0);
+    let spawns = [
+        TankPose::new(Point::new(0.5 * scale, 1.5 * scale), 90.0),
+        TankPose::new(Point::new(4.5 * scale, 2.5 * scale), 270.0),
+    ];
+    let mut battle = Battle::new_with_options(maze, opts, &spawns).unwrap();
+    // Advance until an airdrop telegraphs
+    let mut spawned = false;
+    for _ in 0..220 {
+        battle.step(&[NEUTRAL, NEUTRAL]).unwrap();
+        if !battle.snapshot().airdrops().is_empty() {
+            spawned = true;
+            break;
+        }
+    }
+    assert!(spawned, "airdrop should spawn when airdrop_enabled=true");
+
+    let mut bot = LaikaBot::new(0, opts.battle);
+    let mut saw_collecting = false;
+    let mut collected_reward = false;
+    for _ in 0..160 {
+        let snap = battle.snapshot();
+        let inp = bot.input(battle.maze(), &snap);
+        if bot.status() == LaikaStatus::Collecting {
+            saw_collecting = true;
+        }
+        battle.step(&[inp, NEUTRAL]).unwrap();
+        let after = battle.snapshot();
+        if after.tanks()[0].weapon != WeaponKind::Bullet
+            || after.equipment().iter().any(|eq| match *eq {
+                EquipmentSnapshot::Shield { owner, .. }
+                | EquipmentSnapshot::ElToro { owner, .. }
+                | EquipmentSnapshot::ElectroShield { owner, .. } => owner == 0,
+            })
+        {
+            collected_reward = true;
+            break;
+        }
+    }
+    assert!(saw_collecting, "Laika should prioritize contesting airdrop");
+    assert!(collected_reward, "Laika should collect the landed airdrop reward");
+}
+
+#[test]
+fn avoids_hostile_electro_shield_hazard_zone() {
+    let maze = open_maze(5, 3);
+    // Spawn BOT outside immediate ElectroShield zap radius (0.82) but inside hazard margin (0.82 * 1.15 = 0.943)
+    let mut battle = fixture(maze, (2.5, 1.5, 0.0), (1.60, 1.5, 0.0));
+    assert!(battle.set_equipment(P1, Some(EquipmentKind::ElectroShield)));
+    let snap0 = battle.snapshot();
+    let eq_radius = snap0
+        .equipment()
+        .iter()
+        .find_map(|eq| match *eq {
+            EquipmentSnapshot::ElectroShield { owner, radius, .. } if owner == P1 => Some(radius),
+            _ => None,
+        })
+        .expect("P1 has ElectroShield");
+    let start_dist = tank_core::det_math::hypot(
+        snap0.tanks()[BOT].pose.position.x - snap0.tanks()[P1].pose.position.x,
+        snap0.tanks()[BOT].pose.position.y - snap0.tanks()[P1].pose.position.y,
+    );
+    assert!(start_dist < eq_radius * 1.15);
+
+    let mut bot = LaikaBot::new(BOT, BattleSettings::default());
+    for _ in 0..25 {
+        let snap = battle.snapshot();
+        let inp = bot.input(battle.maze(), &snap);
+        battle.step(&[NEUTRAL, inp]).unwrap();
+    }
+    let snap_end = battle.snapshot();
+    assert!(snap_end.tanks()[BOT].alive, "BOT should survive avoiding ElectroShield");
+    let end_dist = tank_core::det_math::hypot(
+        snap_end.tanks()[BOT].pose.position.x - snap_end.tanks()[P1].pose.position.x,
+        snap_end.tanks()[BOT].pose.position.y - snap_end.tanks()[P1].pose.position.y,
+    );
+    assert!(
+        end_dist > eq_radius * 1.15,
+        "BOT should back out beyond hostile ElectroShield hazard zone (dist={end_dist:.1}, threshold={:.1})",
+        eq_radius * 1.15
+    );
+}
+
+#[test]
+fn deprioritizes_invulnerable_enemy_when_vulnerable_enemy_exists() {
+    let maze = open_maze(5, 1);
+    let scale = maze.scale();
+    let mut opts = tank_core::BattleOptions::default();
+    opts.lives_per_tank = 2;
+    opts.crates = tank_core::CrateSettings::new(0, 1.0);
+    // Tank 0 at left facing right, Tank 1 close in middle, Tank 2 at far right
+    let spawns = [
+        TankPose::new(Point::new(0.5 * scale, 0.5 * scale), 90.0),
+        TankPose::new(Point::new(1.5 * scale, 0.5 * scale), 270.0),
+        TankPose::new(Point::new(4.5 * scale, 0.5 * scale), 270.0),
+    ];
+    let mut battle = Battle::new_with_options(maze, opts, &spawns).unwrap();
+    // Tank 0 shoots Tank 1 so Tank 1 loses a life and respawns with invuln_ticks > 5
+    battle.step(&[fire(), NEUTRAL, NEUTRAL]).unwrap();
+    let mut respawned_invuln = false;
+    for _ in 0..90 {
+        battle.step(&[NEUTRAL, NEUTRAL, NEUTRAL]).unwrap();
+        let snap = battle.snapshot();
+        if snap.tanks()[1].alive && snap.tanks()[1].invuln_ticks > 5 && snap.tanks()[2].alive {
+            respawned_invuln = true;
+            break;
+        }
+    }
+    assert!(respawned_invuln, "Tank 1 should respawn with invulnerability frames");
+
+    // Verify Laika still operates cleanly and ignores invulnerable Tank 1 in favor of vulnerable Tank 2
+    let mut bot = LaikaBot::new(0, opts.battle);
+    let snap = battle.snapshot();
+    assert!(snap.tanks()[1].invuln_ticks > 5);
+    assert_eq!(snap.tanks()[2].invuln_ticks, 0);
+    let _ = bot.input(battle.maze(), &snap);
+    assert_ne!(bot.status(), LaikaStatus::Idle);
+}

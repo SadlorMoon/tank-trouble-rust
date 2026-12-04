@@ -8,7 +8,9 @@ use std::time::Instant;
 use tank_ai::{LaikaBot, WorldThreats};
 use tank_arena::replay_io::{ArenaReplay, MatchTelemetry};
 use tank_arena::subprocess::{decide_batch_with_pings, SubprocessBot};
-use tank_core::{Battle, BattleOptions, Hit, MazeOptions, TankInput, TeamPingBoard, MAX_TANKS};
+use tank_core::{
+    Battle, BattleOptions, Hit, MazeOptions, MazeSymmetry, TankInput, TeamPingBoard, MAX_TANKS,
+};
 
 struct MatchConfig {
     tank_count: usize,
@@ -17,6 +19,12 @@ struct MatchConfig {
     timeout_ms: u64,
     bot_cmds: Vec<String>,
     teams: [Option<u8>; MAX_TANKS],
+    lives_per_tank: u8,
+    symmetry: MazeSymmetry,
+    airdrop_enabled: bool,
+    storm_start_tick: Option<u32>,
+    mine_limit_per_tank: Option<u8>,
+    mine_ttl_ticks: Option<u32>,
 }
 
 struct MatchOutcome {
@@ -66,10 +74,16 @@ fn print_usage() {
   --jobs <N>               批量压测线程数（默认 CPU 核数）\n\
   --bot \"<cmd>\"            挂载外部 Bot（可重复多次，按顺序占据 0,1,2... 席位，其余补 Laika）\n\
   --teams <t1,t2,...>      团队分组（1..4 表示队伍，0 表示 FFA；顺序与席位一一对应）\n\
+  --lives <1..5>           每回合每车生命数（默认 1；>1 启用安全点复活与 2s 无敌闪烁）\n\
+  --symmetry <mode>        迷宫对称模式：none | mirrorx | point180（默认 none）\n\
+  --airdrop                启用高价值空投箱（3 秒落点预告圈，产出强力武器与装备）\n\
+  --storm <start_tick>     启用僵局缩圈毒雾，并指定开始收缩的回合 tick\n\
+  --mine-limit <N>         限制单车同时在场的地雷上限（超限自动清除最旧地雷）\n\
+  --mine-ttl <ticks>       限制潜伏地雷寿命（到期自动无害失效）\n\
   --delay <ticks>          外部 Bot 观测延迟帧数（默认 0；人机对战推荐 3~4）\n\
   --timeout-ms <ms>        外部 Bot 单帧硬超时毫秒数（默认 25）\n\
-  --replay <path.ttrep>    导出紧凑确定性回放（含队伍分组与 TeamPing 信号）\n\
-  --telemetry <path.json>  导出 AI 复盘遥测 JSON（含误杀、延迟分位数与死亡上下文）\n\
+  --replay <path.ttrep>    导出紧凑确定性回放（含队伍分组、规则标签与 TeamPing 信号）\n\
+  --telemetry <path.json>  导出 AI 复盘遥测 JSON（含死前 2s 快照、弹幕思考、误杀与延迟分位数）\n\
   -h, --help               显示本帮助并退出\n\
 \n\
 示例:\n\
@@ -84,6 +98,12 @@ fn run_match(cfg: &MatchConfig, seed: u64, record_replay: bool) -> MatchOutcome 
     let maze_opts = MazeOptions::for_arena(cfg.tank_count);
     let mut battle_opts = BattleOptions::arena(cfg.tank_count);
     battle_opts.teams = cfg.teams;
+    battle_opts.lives_per_tank = cfg.lives_per_tank;
+    battle_opts.symmetry = cfg.symmetry;
+    battle_opts.airdrop_enabled = cfg.airdrop_enabled;
+    battle_opts.storm_start_tick = cfg.storm_start_tick;
+    battle_opts.mine_limit_per_tank = cfg.mine_limit_per_tank;
+    battle_opts.mine_ttl_ticks = cfg.mine_ttl_ticks;
     let mut battle = Battle::new_random_round_with_options(
         cfg.tank_count,
         battle_opts,
@@ -115,6 +135,7 @@ fn run_match(cfg: &MatchConfig, seed: u64, record_replay: bool) -> MatchOutcome 
     let mut replay = record_replay.then(|| {
         ArenaReplay::new(seed, cfg.tank_count, maze_opts, bot_names.clone())
             .with_teams(&cfg.teams[..cfg.tank_count])
+            .with_battle_options(&battle_opts)
     });
     let mut telemetry = MatchTelemetry::new(bot_names.clone());
     telemetry.set_teams(&cfg.teams[..cfg.tank_count]);
@@ -150,6 +171,14 @@ fn run_match(cfg: &MatchConfig, seed: u64, record_replay: bool) -> MatchOutcome 
                         if let Some(rep) = replay.as_mut() {
                             rep.push_ping(total_ticks, ping);
                         }
+                    }
+                    if let Some(thought) = ext.take_pending_thought() {
+                        telemetry.record_thought(
+                            slot,
+                            snapshot.round_number(),
+                            snapshot.tick(),
+                            thought,
+                        );
                     }
                 }
                 inp
@@ -217,6 +246,12 @@ fn main() {
     let mut timeout_ms = 25u64;
     let mut bot_cmds: Vec<String> = Vec::new();
     let mut teams: [Option<u8>; MAX_TANKS] = [None; MAX_TANKS];
+    let mut lives_per_tank = 1u8;
+    let mut symmetry = MazeSymmetry::None;
+    let mut airdrop_enabled = false;
+    let mut storm_start_tick: Option<u32> = None;
+    let mut mine_limit_per_tank: Option<u8> = None;
+    let mut mine_ttl_ticks: Option<u32> = None;
     let mut replay_path: Option<PathBuf> = None;
     let mut telemetry_path: Option<PathBuf> = None;
 
@@ -271,6 +306,34 @@ fn main() {
                 }
                 i += 2;
             }
+            "--lives" if i + 1 < args.len() => {
+                lives_per_tank = args[i + 1].parse::<u8>().unwrap_or(1).clamp(1, 5);
+                i += 2;
+            }
+            "--symmetry" if i + 1 < args.len() => {
+                symmetry = match args[i + 1].trim().to_ascii_lowercase().as_str() {
+                    "mirrorx" | "mirror_x" => MazeSymmetry::MirrorX,
+                    "point180" | "point_180" => MazeSymmetry::Point180,
+                    _ => MazeSymmetry::None,
+                };
+                i += 2;
+            }
+            "--airdrop" => {
+                airdrop_enabled = true;
+                i += 1;
+            }
+            "--storm" if i + 1 < args.len() => {
+                storm_start_tick = args[i + 1].parse::<u32>().ok();
+                i += 2;
+            }
+            "--mine-limit" if i + 1 < args.len() => {
+                mine_limit_per_tank = args[i + 1].parse::<u8>().ok();
+                i += 2;
+            }
+            "--mine-ttl" if i + 1 < args.len() => {
+                mine_ttl_ticks = args[i + 1].parse::<u32>().ok();
+                i += 2;
+            }
             "--replay" if i + 1 < args.len() => {
                 replay_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
@@ -290,6 +353,12 @@ fn main() {
         timeout_ms,
         bot_cmds,
         teams,
+        lives_per_tank,
+        symmetry,
+        airdrop_enabled,
+        storm_start_tick,
+        mine_limit_per_tank,
+        mine_ttl_ticks,
     };
 
     if !batch_seeds.is_empty() {

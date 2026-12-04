@@ -41,6 +41,91 @@
     retreat:      { color: "#c084fc", label: "BACK" },
   };
 
+  const AIRDROP_REWARD_META = {
+    laser:          { icon: "L", label: "激光", color: "#ef4444" },
+    death_ray:      { icon: "D", label: "死光", color: "#ec4899" },
+    homing:         { icon: "H", label: "追踪", color: "#a855f7" },
+    rc_missile:     { icon: "R", label: "遥控", color: "#06b6d4" },
+    gatling:        { icon: "G", label: "加特林", color: "#eab308" },
+    frag:           { icon: "F", label: "破片", color: "#f97316" },
+    mine:           { icon: "M", label: "地雷", color: "#22c55e" },
+    shield:         { icon: "🛡", label: "护盾", color: "#38bdf8" },
+    electro_shield: { icon: "⚡", label: "电击盾", color: "#22d3ee" },
+    el_toro:        { icon: "🐂", label: "蛮牛", color: "#facc15" },
+  };
+
+  // Declarative Canvas2D Visual Themes (strictly palette-only, zero gameplay changes)
+  const VISUAL_THEMES = {
+    classic: {
+      stageBg: "radial-gradient(circle at center, #d3dce6 0%, #9aa8b8 100%)",
+      floor: "#eef2f6",
+      grid: "rgba(15, 23, 42, 0.08)",
+      wall: "#4b5563",
+      wallRidge: "#6b7280",
+      crateBg: "#ffffff",
+      tread: "#1e293b",
+      hullStroke: "#0f172a",
+      bulletFill: "#1e293b",
+      barrelDefault: "#334155",
+      nameBg: "rgba(15, 23, 42, 0.78)",
+      nameFg: "#ffffff",
+      viewerRing: "rgba(15, 23, 42, 0.55)",
+      stormVeil: "185, 28, 72",
+      stormRing: "#e11d48",
+    },
+    neon: {
+      stageBg: "radial-gradient(circle at center, #131c31 0%, #090d16 100%)",
+      floor: "#121a2e",
+      grid: "rgba(56, 189, 248, 0.1)",
+      wall: "#2c466f",
+      wallRidge: "#38bdf8",
+      crateBg: "#1e293b",
+      tread: "#0b1120",
+      hullStroke: "#050914",
+      bulletFill: "#f8fafc",
+      barrelDefault: "#e2e8f0",
+      nameBg: "rgba(9, 13, 22, 0.76)",
+      nameFg: "#f8fafc",
+      viewerRing: "rgba(255, 255, 255, 0.48)",
+      stormVeil: "157, 23, 125",
+      stormRing: "#f43f5e",
+    },
+    blueprint: {
+      stageBg: "radial-gradient(circle at center, #0d2f54 0%, #06172a 100%)",
+      floor: "#0a2540",
+      grid: "rgba(125, 211, 252, 0.17)",
+      wall: "#1d4e89",
+      wallRidge: "#bae6fd",
+      crateBg: "#103760",
+      tread: "#06182c",
+      hullStroke: "#e0f2fe",
+      bulletFill: "#e0f2fe",
+      barrelDefault: "#bae6fd",
+      nameBg: "rgba(6, 24, 44, 0.84)",
+      nameFg: "#e0f2fe",
+      viewerRing: "rgba(186, 230, 253, 0.72)",
+      stormVeil: "147, 51, 234",
+      stormRing: "#f472b6",
+    },
+    esports: {
+      stageBg: "radial-gradient(circle at center, #181a20 0%, #07080a 100%)",
+      floor: "#111216",
+      grid: "rgba(255, 255, 255, 0.06)",
+      wall: "#cbd5e1",
+      wallRidge: "#ffffff",
+      crateBg: "#1f2430",
+      tread: "#050507",
+      hullStroke: "#ffffff",
+      bulletFill: "#fef08a",
+      barrelDefault: "#f8fafc",
+      nameBg: "rgba(0, 0, 0, 0.86)",
+      nameFg: "#ffffff",
+      viewerRing: "rgba(250, 204, 21, 0.82)",
+      stormVeil: "220, 38, 38",
+      stormRing: "#fb7185",
+    },
+  };
+
   // ==========================================================================
   // Zero-CLI-Dependency WASM Linear-Memory Bridge
   // ==========================================================================
@@ -104,6 +189,22 @@
       ) !== 0;
     }
 
+    localNewEx(seed, tankCount, arenaBalanced, teamMode, lives, symmetry, airdrop, stormStart) {
+      if (typeof this.exports.local_new_ex === "function") {
+        return this.exports.local_new_ex(
+          BigInt(seed),
+          tankCount >>> 0,
+          arenaBalanced ? 1 : 0,
+          teamMode ? 1 : 0,
+          (lives >>> 0) || 1,
+          symmetry >>> 0,
+          airdrop ? 1 : 0,
+          stormStart >>> 0
+        ) !== 0;
+      }
+      return this.localNew(seed, tankCount, arenaBalanced, teamMode);
+    }
+
     localStep(inputByte) {
       return this.exports.local_step(inputByte & 0x1f);
     }
@@ -114,6 +215,11 @@
 
     localSetWeapon(slot, weaponId) {
       return this.exports.local_set_weapon(slot >>> 0, weaponId >>> 0) !== 0;
+    }
+
+    localSetEquipment(slot, equipId) {
+      if (typeof this.exports.local_set_equipment !== "function") return false;
+      return this.exports.local_set_equipment(slot >>> 0, equipId >>> 0) !== 0;
     }
 
     // Mode 1: Replay
@@ -132,6 +238,11 @@
     replayInfo() {
       this.exports.replay_info_json();
       return this.readOutJson();
+    }
+
+    replayTakeover(humanSlot) {
+      if (typeof this.exports.replay_takeover !== "function") return false;
+      return this.exports.replay_takeover(humanSlot >>> 0) !== 0;
     }
 
     // Mode 2: Online WS
@@ -229,6 +340,31 @@
   const touchDpad = $("touch-dpad");
   const touchFireBtn = $("touch-fire");
   const touchModeLabel = $("touch-mode-label");
+  const themeSelect = $("theme-select");
+  const btnOverlayToggle = $("btn-overlay-toggle");
+  const overlayToggleLabel = $("overlay-toggle-label");
+  const btnHaptics = $("btn-haptics");
+  const hapticsLabel = $("haptics-label");
+  const takeoverBar = $("takeover-bar");
+  const takeoverDesc = $("takeover-desc");
+  const btnReturnReplay = $("btn-return-replay");
+  const replayTakeoverSlot = $("replay-takeover-slot");
+  const btnReplayTakeover = $("btn-replay-takeover");
+
+  function storageGet(key, fallback) {
+    try {
+      const val = window.localStorage.getItem(key);
+      return val !== null ? val : fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  function storageSet(key, val) {
+    try {
+      window.localStorage.setItem(key, val);
+    } catch (_) {}
+  }
 
   const state = {
     wasm: null,
@@ -236,6 +372,20 @@
     snapshot: null,
     lastFrameMs: 0,
     simAccumMs: 0,
+
+    // Visual theme, spectator overlay & haptics
+    theme: storageGet("tt_visual_theme", "neon"),
+    superOverlay: false,
+    hapticsEnabled: storageGet("tt_haptics", "1") !== "0",
+    localMaxLives: 1,
+
+    // Endgame Takeover state
+    takeover: {
+      active: false,
+      sourceTick: 0,
+      slot: 0,
+      tankName: "",
+    },
 
     // Input state
     keys: new Set(),
@@ -256,6 +406,7 @@
       playing: false,
       speed: 1.0,
       info: null,
+      takeoverSig: "",
     },
 
     // Online WebSocket state
@@ -515,12 +666,89 @@
     btn.addEventListener("pointercancel", release);
   });
 
+  // ==========================================================================
+  // Visual Theme, Haptic Feedback & Spectator Super Overlay Helpers
+  // ==========================================================================
+  function getTheme() {
+    return VISUAL_THEMES[state.theme] || VISUAL_THEMES.neon;
+  }
+
+  function applyTheme(themeId) {
+    const resolved = VISUAL_THEMES[themeId] ? themeId : "neon";
+    state.theme = resolved;
+    storageSet("tt_visual_theme", resolved);
+    if (themeSelect && themeSelect.value !== resolved) {
+      themeSelect.value = resolved;
+    }
+    if (stageWrap) {
+      stageWrap.style.background = getTheme().stageBg;
+    }
+  }
+
+  function triggerHaptic(pattern) {
+    if (!state.hapticsEnabled) return;
+    if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+      try {
+        navigator.vibrate(pattern);
+      } catch (_) {}
+    }
+  }
+
+  function applyHapticsUi() {
+    if (hapticsLabel) {
+      hapticsLabel.textContent = state.hapticsEnabled ? "开" : "关";
+    }
+    if (btnHaptics) {
+      btnHaptics.classList.toggle("active", state.hapticsEnabled);
+    }
+  }
+
+  function detectPlayerHitAndVibrate(prevSnap, nextSnap) {
+    if (!prevSnap || !nextSnap) return;
+    if (prevSnap.round !== nextSnap.round || nextSnap.tick <= prevSnap.tick) return;
+    const isPlaying =
+      state.mode === "local" || (state.mode === "net" && state.net.yourSlot !== null);
+    if (!isPlaying) return;
+    const viewer = nextSnap.viewer;
+    if (viewer === null || viewer === undefined) return;
+    const prevTank = (prevSnap.tanks || []).find((t) => t.id === viewer);
+    const nextTank = (nextSnap.tanks || []).find((t) => t.id === viewer);
+    if (!prevTank || !nextTank) return;
+    const lostLife = (nextTank.lives ?? 1) < (prevTank.lives ?? 1);
+    const died = prevTank.alive && !nextTank.alive;
+    if (lostLife || died) {
+      triggerHaptic([30, 20, 40]);
+    }
+  }
+
+  function setSnapshotWithHaptics(nextSnap) {
+    const prevSnap = state.snapshot;
+    state.snapshot = nextSnap;
+    detectPlayerHitAndVibrate(prevSnap, nextSnap);
+  }
+
+  function canUseSuperOverlay() {
+    return state.mode === "replay" || (state.mode === "net" && state.net.yourSlot === null);
+  }
+
+  function updateSuperOverlayUi() {
+    const allowed = canUseSuperOverlay();
+    if (btnOverlayToggle) {
+      btnOverlayToggle.classList.toggle("hidden", !allowed);
+      btnOverlayToggle.classList.toggle("active", allowed && state.superOverlay);
+    }
+    if (overlayToggleLabel) {
+      overlayToggleLabel.textContent = state.superOverlay ? "开" : "关";
+    }
+  }
+
   // Fire button
   touchFireBtn.addEventListener("pointerdown", (e) => {
     e.preventDefault();
     touchFireBtn.setPointerCapture(e.pointerId);
     state.touchFire = true;
     touchFireBtn.classList.add("active");
+    triggerHaptic(18);
   });
   const endFire = (e) => {
     e.preventDefault();
@@ -575,12 +803,37 @@
       }
     }
     applyTouchMode();
+    updateSuperOverlayUi();
     updateHud();
   }
 
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => setMode(btn.dataset.mode));
   });
+
+  if (themeSelect) {
+    themeSelect.addEventListener("change", (e) => {
+      applyTheme(e.target.value);
+    });
+  }
+
+  if (btnOverlayToggle) {
+    btnOverlayToggle.addEventListener("click", () => {
+      state.superOverlay = !state.superOverlay;
+      updateSuperOverlayUi();
+    });
+  }
+
+  if (btnHaptics) {
+    btnHaptics.addEventListener("click", () => {
+      state.hapticsEnabled = !state.hapticsEnabled;
+      storageSet("tt_haptics", state.hapticsEnabled ? "1" : "0");
+      applyHapticsUi();
+      if (state.hapticsEnabled) {
+        triggerHaptic(15);
+      }
+    });
+  }
 
   $("btn-touch-mode").addEventListener("click", () => {
     const order = ["auto", "joystick", "dpad", "off"];
@@ -598,23 +851,45 @@
   });
 
   // ==========================================================================
-  // Mode 1: Local Play vs Laika
+  // Mode 1: Local Play vs Laika (with Wave A0 Options & Endgame Takeover)
   // ==========================================================================
+  function clearTakeoverState() {
+    state.takeover.active = false;
+    if (takeoverBar) {
+      takeoverBar.classList.add("hidden");
+    }
+  }
+
   function startLocalMatch() {
     if (!state.wasm) return;
+    clearTakeoverState();
     const count = Number($("local-tanks").value) || 2;
     const arenaBalanced = $("local-rule").value === "1";
     const teamMode = $("local-teams").value === "1";
+    const lives = Math.max(1, Math.min(5, Number($("local-lives")?.value) || 1));
+    const symmetry = Number($("local-symmetry")?.value) || 0;
+    const airdrop = $("local-airdrop")?.value === "1";
+    const stormStart = Number($("local-storm")?.value) || 0;
     const seedInput = $("local-seed").value.trim();
     const seed = seedInput !== ""
       ? Math.max(0, Math.floor(Number(seedInput)))
       : Math.floor(Math.random() * 0x7fffffff);
 
-    const ok = state.wasm.localNew(seed, count, arenaBalanced, teamMode);
+    const ok = state.wasm.localNewEx(
+      seed,
+      count,
+      arenaBalanced,
+      teamMode,
+      lives,
+      symmetry,
+      airdrop,
+      stormStart
+    );
     if (!ok) {
       showOverlay("本地对局初始化失败", state.wasm.lastError());
       return;
     }
+    state.localMaxLives = lives;
     hideOverlay();
     state.simAccumMs = 0;
     state.snapshot = state.wasm.renderSnapshot(0);
@@ -630,10 +905,44 @@
   });
   $("local-weapon").addEventListener("change", (e) => {
     if (!state.wasm || e.target.value === "") return;
-    state.wasm.localSetWeapon(0, Number(e.target.value));
+    const slot = state.snapshot && state.snapshot.viewer !== null && state.snapshot.viewer !== undefined
+      ? state.snapshot.viewer
+      : 0;
+    state.wasm.localSetWeapon(slot, Number(e.target.value));
     e.target.value = "";
     state.snapshot = state.wasm.renderSnapshot(0);
   });
+  if ($("local-equipment")) {
+    $("local-equipment").addEventListener("change", (e) => {
+      if (!state.wasm || e.target.value === "") return;
+      const slot = state.snapshot && state.snapshot.viewer !== null && state.snapshot.viewer !== undefined
+        ? state.snapshot.viewer
+        : 0;
+      state.wasm.localSetEquipment(slot, Number(e.target.value));
+      e.target.value = "";
+      state.snapshot = state.wasm.renderSnapshot(0);
+    });
+  }
+
+  if (btnReturnReplay) {
+    btnReturnReplay.addEventListener("click", () => {
+      if (!state.replay.loaded) {
+        clearTakeoverState();
+        return;
+      }
+      const targetTick = state.takeover.sourceTick || 0;
+      clearTakeoverState();
+      state.replay.playing = false;
+      setMode("replay");
+      if (state.wasm) {
+        const actual = state.wasm.replaySeek(targetTick);
+        state.snapshot = state.wasm.renderSnapshot(1);
+        updateReplayUi(actual, state.replay.info?.total_ticks || 0);
+        syncReplayTakeoverSelect(state.snapshot);
+        updateHud();
+      }
+    });
+  }
 
   // ==========================================================================
   // Mode 2: Browser `.ttrep` Replay Workshop
@@ -684,7 +993,86 @@
     hideOverlay();
     state.snapshot = state.wasm.renderSnapshot(1);
     updateReplayUi(0, total);
+    syncReplayTakeoverSelect(state.snapshot);
     updateHud();
+  }
+
+  function syncReplayTakeoverSelect(snap) {
+    if (!replayTakeoverSlot || !btnReplayTakeover) return;
+    if (!state.replay.loaded || !snap || !Array.isArray(snap.tanks) || snap.tanks.length === 0) {
+      state.replay.takeoverSig = "";
+      replayTakeoverSlot.disabled = true;
+      btnReplayTakeover.disabled = true;
+      return;
+    }
+    const names = snap.names || state.replay.info?.names || [];
+    const sig = snap.tanks
+      .map((t) => `${t.id}:${t.alive ? 1 : 0}:${names[t.id] || ""}`)
+      .join("|");
+    if (sig === state.replay.takeoverSig) {
+      return;
+    }
+    state.replay.takeoverSig = sig;
+
+    const prevVal = replayTakeoverSlot.value;
+    let firstAlive = null;
+    let prevStillAlive = false;
+
+    replayTakeoverSlot.innerHTML = "";
+    for (const t of snap.tanks) {
+      const opt = document.createElement("option");
+      opt.value = String(t.id);
+      const label = names[t.id] || `P${t.id + 1}`;
+      opt.textContent = t.alive ? `#${t.id + 1} ${label}` : `#${t.id + 1} ${label} (阵亡)`;
+      opt.disabled = !t.alive;
+      replayTakeoverSlot.appendChild(opt);
+      if (t.alive) {
+        if (firstAlive === null) firstAlive = String(t.id);
+        if (String(t.id) === prevVal) prevStillAlive = true;
+      }
+    }
+
+    if (prevStillAlive) {
+      replayTakeoverSlot.value = prevVal;
+    } else if (firstAlive !== null) {
+      replayTakeoverSlot.value = firstAlive;
+    }
+    const hasAlive = firstAlive !== null;
+    replayTakeoverSlot.disabled = !hasAlive;
+    btnReplayTakeover.disabled = !hasAlive;
+  }
+
+  function startReplayTakeover() {
+    if (!state.wasm || !state.replay.loaded) return;
+    const slot = Number(replayTakeoverSlot?.value) || 0;
+    const curTick = Number(replayScrubber.value) || 0;
+    const names = state.snapshot?.names || state.replay.info?.names || [];
+    const tankName = names[slot] || `P${slot + 1}`;
+
+    const ok = state.wasm.replayTakeover(slot);
+    if (!ok) {
+      showOverlay("残局接管失败", state.wasm.lastError() || "当前帧所选坦克无法接管");
+      return;
+    }
+
+    state.replay.playing = false;
+    state.takeover = {
+      active: true,
+      sourceTick: curTick,
+      slot,
+      tankName,
+    };
+    if (takeoverDesc) {
+      takeoverDesc.textContent = `操控 #${slot + 1} ${tankName} (源自回放 Tick ${curTick}，其余坦克由 Laika AI 接管)`;
+    }
+    if (takeoverBar) {
+      takeoverBar.classList.remove("hidden");
+    }
+    setMode("local");
+  }
+
+  if (btnReplayTakeover) {
+    btnReplayTakeover.addEventListener("click", startReplayTakeover);
   }
 
   function updateReplayUi(cur, total) {
@@ -734,6 +1122,7 @@
     const actual = state.wasm.replaySeek(cur);
     state.snapshot = state.wasm.renderSnapshot(1);
     updateReplayUi(actual, state.replay.info.total_ticks);
+    syncReplayTakeoverSelect(state.snapshot);
     updateHud();
   });
 
@@ -743,6 +1132,7 @@
     const actual = state.wasm.replayStep();
     state.snapshot = state.wasm.renderSnapshot(1);
     updateReplayUi(actual, state.replay.info.total_ticks);
+    syncReplayTakeoverSelect(state.snapshot);
     updateHud();
   });
 
@@ -756,6 +1146,7 @@
     const actual = state.wasm.replaySeek(target);
     state.snapshot = state.wasm.renderSnapshot(1);
     updateReplayUi(actual, state.replay.info.total_ticks);
+    syncReplayTakeoverSelect(state.snapshot);
     updateHud();
   });
 
@@ -802,6 +1193,7 @@
     netLobbyBar.classList.add("hidden");
     hudRtt.classList.add("hidden");
     applyTouchMode();
+    updateSuperOverlayUi();
     if (state.mode === "net") {
       state.snapshot = null;
       showOverlay("已断开连接", "重新点击“连接房间”加入服务器大厅。");
@@ -882,6 +1274,7 @@
             evt.your_slot !== null ? `已就座 #${evt.your_slot}` : "观战中"
           );
           applyTouchMode();
+          updateSuperOverlayUi();
           if (state.mode === "net" && !state.net.inMatch) {
             showOverlay(
               `已进入房间: ${evt.room_id}`,
@@ -909,6 +1302,7 @@
             updateHud();
           }
           applyTouchMode();
+          updateSuperOverlayUi();
           break;
 
         case "tick":
@@ -923,7 +1317,7 @@
           }
           if (state.mode === "net") {
             hideOverlay();
-            state.snapshot = state.wasm.renderSnapshot(2);
+            setSnapshotWithHaptics(state.wasm.renderSnapshot(2));
             updateHud();
           }
           break;
@@ -1018,29 +1412,141 @@
     const names = snap.names || [];
     const teams = snap.teams || [];
     const scores = snap.scores || [];
-    const aliveMap = new Map();
+    const tankMap = new Map();
+    let multiLivesActive = state.mode === "local" && state.localMaxLives > 1;
     for (const t of snap.tanks || []) {
-      aliveMap.set(t.id, t.alive);
+      tankMap.set(t.id, t);
+      if ((t.lives ?? 1) > 1 || (t.respawn_delay ?? 0) > 0) {
+        multiLivesActive = true;
+      }
     }
 
     const parts = [];
     for (let i = 0; i < scores.length; i++) {
       const team = teams[i] || null;
       const color = tankColor(i, team);
-      const alive = aliveMap.has(i) ? aliveMap.get(i) : true;
+      const tInfo = tankMap.get(i);
+      const alive = tInfo ? tInfo.alive : true;
+      const lives = tInfo && typeof tInfo.lives === "number" ? tInfo.lives : 1;
       const label = names[i] || `P${i + 1}`;
       const teamBadge = team && TEAM_COLORS[team]
         ? `<span class="team-badge" style="background:${TEAM_COLORS[team].bg};color:${TEAM_COLORS[team].stroke}">${TEAM_COLORS[team].label}</span>`
+        : "";
+      const livesHtml = multiLivesActive && lives > 0
+        ? `<span class="lives-pips" title="剩余生命: ${lives}">${"●".repeat(Math.min(5, lives))}</span>`
         : "";
       parts.push(
         `<span class="score-pill${alive ? "" : " dead"}">` +
           `<span class="score-dot" style="background:${color}"></span>` +
           `${teamBadge}<span>${escapeHtml(label)}</span>` +
+          `${livesHtml}` +
           `<span class="score-val">${scores[i]}</span>` +
         `</span>`
       );
     }
     hudScores.innerHTML = parts.join("");
+  }
+
+  // ==========================================================================
+  // Spectator / Replay 2-Bounce Aim Trajectory Preview (Fairness-Safe)
+  // ==========================================================================
+  function intersectRaySegment(ox, oy, dx, dy, x1, y1, x2, y2) {
+    const sx = x2 - x1;
+    const sy = y2 - y1;
+    const denom = dx * sy - dy * sx;
+    if (Math.abs(denom) < 1e-8) return null;
+    const qpx = x1 - ox;
+    const qpy = y1 - oy;
+    const t = (qpx * sy - qpy * sx) / denom;
+    if (t <= 1e-4) return null;
+    const u = (qpx * dy - qpy * dx) / denom;
+    if (u < -1e-4 || u > 1 + 1e-4) return null;
+    return { t, hx: ox + dx * t, hy: oy + dy * t, sx, sy };
+  }
+
+  function traceTwoBounceTrajectory(startX, startY, angleDeg, walls, maxTotalDist) {
+    const rad = (angleDeg * Math.PI) / 180;
+    let dx = Math.sin(rad);
+    let dy = -Math.cos(rad);
+    let ox = startX;
+    let oy = startY;
+    let remaining = maxTotalDist;
+    const points = [[ox, oy]];
+    const bounces = [];
+
+    for (let bounce = 0; bounce < 3 && remaining > 1; bounce++) {
+      let best = null;
+      for (let i = 0; i < walls.length; i++) {
+        const seg = walls[i];
+        const hit = intersectRaySegment(ox, oy, dx, dy, seg[0], seg[1], seg[2], seg[3]);
+        if (hit && hit.t < remaining && (!best || hit.t < best.t)) {
+          best = hit;
+        }
+      }
+      if (!best) {
+        points.push([ox + dx * remaining, oy + dy * remaining]);
+        break;
+      }
+      points.push([best.hx, best.hy]);
+      remaining -= best.t;
+      if (bounce < 2) {
+        bounces.push([best.hx, best.hy]);
+        const segLen = Math.hypot(best.sx, best.sy) || 1;
+        let nx = -best.sy / segLen;
+        let ny = best.sx / segLen;
+        const dot = dx * nx + dy * ny;
+        dx = dx - 2 * dot * nx;
+        dy = dy - 2 * dot * ny;
+        ox = best.hx + dx * 0.6;
+        oy = best.hy + dy * 0.6;
+      }
+    }
+    return { points, bounces };
+  }
+
+  function drawSuperOverlay(snap) {
+    if (!state.superOverlay || !canUseSuperOverlay()) return;
+    const walls = snap.walls || [];
+    if (!walls.length) return;
+    const maxDist = snap.scale * 4.5;
+    const alphas = [0.42, 0.26, 0.14];
+
+    for (const t of snap.tanks || []) {
+      if (!t.alive) continue;
+      const s = t.tank_scale || snap.scale * 0.0055;
+      const rad = (t.angle * Math.PI) / 180;
+      const muzzleX = t.x + Math.sin(rad) * 44 * s;
+      const muzzleY = t.y - Math.cos(rad) * 44 * s;
+      const color = tankColor(t.id, t.team);
+      const { points, bounces } = traceTwoBounceTrajectory(
+        muzzleX,
+        muzzleY,
+        t.angle,
+        walls,
+        maxDist
+      );
+
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = Math.max(1.1, snap.scale * 0.022);
+      ctx.setLineDash([4, 4]);
+      for (let i = 0; i < points.length - 1; i++) {
+        ctx.globalAlpha = alphas[Math.min(i, alphas.length - 1)];
+        ctx.beginPath();
+        ctx.moveTo(points[i][0], points[i][1]);
+        ctx.lineTo(points[i + 1][0], points[i + 1][1]);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+      ctx.fillStyle = color;
+      ctx.globalAlpha = 0.6;
+      for (const bp of bounces) {
+        ctx.beginPath();
+        ctx.arc(bp[0], bp[1], Math.max(1.8, snap.scale * 0.036), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
   }
 
   // ==========================================================================
@@ -1081,11 +1587,13 @@
     ctx.translate(ox, oy);
     ctx.scale(fitScale, fitScale);
 
+    const theme = getTheme();
+
     // 1. Arena Floor + Subtle Cell Grid
-    ctx.fillStyle = "#161f33";
+    ctx.fillStyle = theme.floor;
     ctx.fillRect(0, 0, worldW, worldH);
 
-    ctx.strokeStyle = "rgba(148, 163, 184, 0.08)";
+    ctx.strokeStyle = theme.grid;
     ctx.lineWidth = Math.max(0.8, snap.scale * 0.015);
     ctx.beginPath();
     for (let x = 1; x < snap.width; x++) {
@@ -1121,7 +1629,7 @@
       ctx.translate(cr.x, cr.y);
       ctx.rotate((cr.angle * Math.PI) / 180);
       ctx.globalAlpha = cr.landed ? 1 : 0.72;
-      ctx.fillStyle = "#26334d";
+      ctx.fillStyle = theme.crateBg;
       ctx.strokeStyle = ws.color;
       ctx.lineWidth = Math.max(1.2, half * 0.16);
       ctx.fillRect(-half, -half, half * 2, half * 2);
@@ -1132,6 +1640,93 @@
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillText(ws.letter, 0, half * 0.06);
+      ctx.restore();
+    }
+
+    // 3b. Airdrops (3s Pulsing Warning Rings & Landed Glowing Golden Crates)
+    const adPulse = 0.5 + 0.5 * Math.sin(nowMs * 0.009);
+    for (const ad of snap.airdrops || []) {
+      const meta = AIRDROP_REWARD_META[ad.reward_name] || {
+        icon: "★",
+        label: ad.reward_name || "空投",
+        color: "#facc15",
+      };
+      ctx.save();
+      if (ad.ticks_left > 0) {
+        const total = Math.max(1, ad.total_ticks || 75);
+        const progress = Math.max(0, Math.min(1, 1 - ad.ticks_left / total));
+        const outerR = snap.scale * (0.36 + 0.08 * adPulse);
+        const innerR = snap.scale * Math.max(0.08, 0.36 * (1 - progress * 0.78));
+
+        // Soft pulsing danger/beacon fill
+        ctx.beginPath();
+        ctx.arc(ad.x, ad.y, outerR, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(250, 204, 21, ${0.12 + 0.12 * adPulse})`;
+        ctx.fill();
+        ctx.strokeStyle = `rgba(250, 204, 21, ${0.55 + 0.35 * adPulse})`;
+        ctx.lineWidth = Math.max(1.6, snap.scale * 0.036);
+        ctx.setLineDash([4, 3]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Countdown radial progress arc
+        ctx.beginPath();
+        ctx.arc(
+          ad.x,
+          ad.y,
+          outerR * 0.86,
+          -Math.PI / 2,
+          -Math.PI / 2 + Math.PI * 2 * progress
+        );
+        ctx.strokeStyle = "#f59e0b";
+        ctx.lineWidth = Math.max(2.2, snap.scale * 0.05);
+        ctx.stroke();
+
+        // Shrinking drop target ring
+        ctx.beginPath();
+        ctx.arc(ad.x, ad.y, innerR, 0, Math.PI * 2);
+        ctx.strokeStyle = "#fef08a";
+        ctx.lineWidth = Math.max(1.3, snap.scale * 0.028);
+        ctx.stroke();
+
+        // Countdown label
+        const secs = (ad.ticks_left / 25).toFixed(1);
+        ctx.font = `800 ${Math.max(8, snap.scale * 0.17)}px sans-serif`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "bottom";
+        ctx.fillStyle = "#fef08a";
+        ctx.fillText(`📦 ${meta.label} ${secs}s`, ad.x, ad.y - outerR - 2);
+      } else {
+        // Landed high-value glowing golden crate
+        const half = snap.scale * 0.21;
+        const glowR = snap.scale * (0.34 + 0.07 * adPulse);
+        const grad = ctx.createRadialGradient(ad.x, ad.y, half * 0.3, ad.x, ad.y, glowR);
+        grad.addColorStop(0, "rgba(250, 204, 21, 0.55)");
+        grad.addColorStop(1, "rgba(250, 204, 21, 0)");
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(ad.x, ad.y, glowR, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.translate(ad.x, ad.y);
+        ctx.fillStyle = "#422006";
+        ctx.strokeStyle = "#facc15";
+        ctx.lineWidth = Math.max(2, snap.scale * 0.045);
+        ctx.fillRect(-half, -half, half * 2, half * 2);
+        ctx.strokeRect(-half, -half, half * 2, half * 2);
+
+        // Inner golden highlight frame
+        const inset = half * 0.72;
+        ctx.strokeStyle = "rgba(254, 240, 138, 0.75)";
+        ctx.lineWidth = Math.max(1, snap.scale * 0.018);
+        ctx.strokeRect(-inset, -inset, inset * 2, inset * 2);
+
+        ctx.fillStyle = meta.color || "#fef08a";
+        ctx.font = `800 ${Math.max(9, half * 1.15)}px sans-serif`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(meta.icon, 0, half * 0.06);
+      }
       ctx.restore();
     }
 
@@ -1183,8 +1778,11 @@
       ctx.restore();
     }
 
+    // 5b. Spectator / Replay 2-Bounce Super Overlay (strictly disabled for active human players)
+    drawSuperOverlay(snap);
+
     // 6. Maze Walls (Square Cap matching TankTrouble physics!)
-    ctx.strokeStyle = "#64748b";
+    ctx.strokeStyle = theme.wall;
     ctx.lineWidth = snap.wall_thickness;
     ctx.lineCap = "square";
     ctx.beginPath();
@@ -1195,7 +1793,7 @@
     ctx.stroke();
 
     // Inner bright ridge for arcade crispness
-    ctx.strokeStyle = "#94a3b8";
+    ctx.strokeStyle = theme.wallRidge;
     ctx.lineWidth = Math.max(1, snap.wall_thickness * 0.28);
     ctx.lineCap = "square";
     ctx.stroke();
@@ -1218,12 +1816,38 @@
       eqByOwner.set(eq.owner, eq);
     }
     const names = snap.names || [];
+    const hasMultiLives =
+      (state.mode === "local" && state.localMaxLives > 1) ||
+      (snap.tanks || []).some((tk) => (tk.lives ?? 1) > 1 || (tk.respawn_delay ?? 0) > 0);
 
     for (const t of snap.tanks || []) {
-      if (!t.alive) continue;
       const bodyColor = tankColor(t.id, t.team);
-      const eq = eqByOwner.get(t.id);
       const s = t.tank_scale || snap.scale * 0.0055;
+
+      // Respawning ghost indicator when tank has remaining lives and is awaiting respawn
+      if (!t.alive) {
+        if ((t.respawn_delay ?? 0) > 0 && (t.lives ?? 0) > 0) {
+          ctx.save();
+          ctx.strokeStyle = bodyColor;
+          ctx.globalAlpha = 0.45 + 0.3 * Math.sin(nowMs * 0.015);
+          ctx.lineWidth = Math.max(1.5, snap.scale * 0.032);
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath();
+          ctx.arc(t.x, t.y, 42 * s, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = bodyColor;
+          ctx.font = `700 ${Math.max(8, snap.scale * 0.16)}px sans-serif`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(`复活 ${(t.respawn_delay / 25).toFixed(1)}s`, t.x, t.y);
+          ctx.restore();
+        }
+        continue;
+      }
+
+      const eq = eqByOwner.get(t.id);
+      const invulnTicks = t.invuln_ticks || 0;
 
       // Team ring / player highlight
       if (t.team && TEAM_COLORS[t.team]) {
@@ -1237,7 +1861,7 @@
         ctx.restore();
       } else if (snap.viewer === t.id) {
         ctx.save();
-        ctx.strokeStyle = "rgba(255, 255, 255, 0.45)";
+        ctx.strokeStyle = theme.viewerRing;
         ctx.lineWidth = Math.max(1.2, snap.scale * 0.03);
         ctx.setLineDash([4, 3]);
         ctx.beginPath();
@@ -1249,24 +1873,27 @@
 
       // Hull & Turret (local coordinates: front is -Y, matching TankTrouble angle_deg!)
       ctx.save();
+      if (invulnTicks > 0) {
+        ctx.globalAlpha = 0.62 + 0.38 * Math.sin(nowMs * 0.038);
+      }
       ctx.translate(t.x, t.y);
       ctx.rotate((t.angle * Math.PI) / 180);
 
       // Treads
-      ctx.fillStyle = "#0f172a";
+      ctx.fillStyle = theme.tread;
       ctx.fillRect(-31 * s, -41 * s, 11 * s, 82 * s);
       ctx.fillRect(20 * s, -41 * s, 11 * s, 82 * s);
 
       // Main hull
       ctx.fillStyle = bodyColor;
-      ctx.strokeStyle = "#0b0f19";
+      ctx.strokeStyle = theme.hullStroke;
       ctx.lineWidth = Math.max(1.1, 4.5 * s);
       ctx.fillRect(-24 * s, -39 * s, 48 * s, 78 * s);
       ctx.strokeRect(-24 * s, -39 * s, 48 * s, 78 * s);
 
       // Weapon barrel / turret styling
       const ws = WEAPON_STYLE[t.weapon] || WEAPON_STYLE.bullet;
-      ctx.fillStyle = t.weapon === "bullet" ? "#e2e8f0" : ws.color;
+      ctx.fillStyle = t.weapon === "bullet" ? theme.barrelDefault : ws.color;
       if (t.weapon === "laser") {
         ctx.fillRect(-5 * s, -65 * s, 10 * s, 46 * s);
       } else if (t.weapon === "gatling") {
@@ -1300,7 +1927,30 @@
 
       ctx.restore();
 
-      // Equipment overlays (Shield dome / El Toro horns)
+      // Blinking / Glowing Invulnerability Shield Ring (respawn protection)
+      if (invulnTicks > 0) {
+        const blink = 0.45 + 0.55 * (0.5 + 0.5 * Math.sin(nowMs * 0.032));
+        const invR = 54 * s;
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(t.x, t.y, invR, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(186, 230, 253, ${0.14 * blink})`;
+        ctx.fill();
+        ctx.strokeStyle = `rgba(224, 242, 254, ${0.5 + 0.5 * blink})`;
+        ctx.lineWidth = Math.max(2, snap.scale * 0.045);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(t.x, t.y, invR * 1.14, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(56, 189, 248, ${0.55 * blink})`;
+        ctx.lineWidth = Math.max(1.2, snap.scale * 0.024);
+        ctx.setLineDash([5, 4]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
+
+      // Equipment overlays (Shield dome / El Toro horns / ElectroShield crackling arcs)
       if (eq && eq.kind === "shield" && eq.radius > 0) {
         const pulse = 0.32 + 0.14 * Math.sin((eq.wave_phase || 0) * 0.25);
         ctx.save();
@@ -1322,20 +1972,106 @@
         ctx.lineTo(eq.horns[1][0], eq.horns[1][1]);
         ctx.stroke();
         ctx.restore();
+      } else if (eq && eq.kind === "electro_shield" && eq.radius > 0) {
+        const r = eq.radius;
+        const phase = (eq.pulse_phase || 0) * 0.35 + nowMs * 0.012;
+        const charges = Math.max(0, eq.charges_left || 0);
+        const durFrac = Math.max(0, Math.min(1, (eq.ticks_left || 0) / 250));
+
+        ctx.save();
+        // Translucent electric energy field
+        const grad = ctx.createRadialGradient(eq.x, eq.y, r * 0.2, eq.x, eq.y, r);
+        grad.addColorStop(0, "rgba(34, 211, 238, 0.06)");
+        grad.addColorStop(0.7, "rgba(56, 189, 248, 0.16)");
+        grad.addColorStop(1, "rgba(168, 85, 247, 0.34)");
+        ctx.beginPath();
+        ctx.arc(eq.x, eq.y, r, 0, Math.PI * 2);
+        ctx.fillStyle = grad;
+        ctx.fill();
+
+        // Remaining duration ring
+        ctx.beginPath();
+        ctx.arc(eq.x, eq.y, r * 0.94, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * durFrac);
+        ctx.strokeStyle = "rgba(34, 211, 238, 0.65)";
+        ctx.lineWidth = Math.max(1.4, snap.scale * 0.028);
+        ctx.stroke();
+
+        // 6 crackling animated lightning arcs along the perimeter
+        const arcCount = 6;
+        const segments = 5;
+        for (let a = 0; a < arcCount; a++) {
+          const baseAng = phase * 0.55 + (a * Math.PI * 2) / arcCount;
+          const span = 0.68;
+          ctx.beginPath();
+          for (let j = 0; j <= segments; j++) {
+            const frac = j / segments;
+            const ang = baseAng + frac * span;
+            const jitter =
+              j === 0 || j === segments
+                ? 0
+                : Math.sin(phase * 3.7 + a * 11.3 + j * 5.9) * (r * 0.14);
+            const px = eq.x + Math.cos(ang) * (r + jitter);
+            const py = eq.y + Math.sin(ang) * (r + jitter);
+            if (j === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          ctx.strokeStyle = "rgba(34, 211, 238, 0.85)";
+          ctx.lineWidth = Math.max(2.2, snap.scale * 0.044);
+          ctx.stroke();
+
+          ctx.strokeStyle = "#ecfeff";
+          ctx.lineWidth = Math.max(0.9, snap.scale * 0.016);
+          ctx.stroke();
+        }
+
+        // Charge indicator orbs arranged along upper arc
+        const pipR = Math.max(2.1, snap.scale * 0.046);
+        for (let c = 0; c < charges; c++) {
+          const offset = (c - (charges - 1) / 2) * 0.34;
+          const ang = -Math.PI / 2 + offset;
+          const cx = eq.x + Math.cos(ang) * (r + pipR * 1.6);
+          const cy = eq.y + Math.sin(ang) * (r + pipR * 1.6);
+          ctx.beginPath();
+          ctx.arc(cx, cy, pipR, 0, Math.PI * 2);
+          ctx.fillStyle = "#fde047";
+          ctx.fill();
+          ctx.strokeStyle = "#0891b2";
+          ctx.lineWidth = Math.max(1, pipR * 0.45);
+          ctx.stroke();
+        }
+        ctx.restore();
       }
 
-      // Overhead name + weapon badge
+      // Overhead name + multi-lives pips (●●●)
       const label = names[t.id] || `P${t.id + 1}`;
       ctx.save();
       ctx.font = `700 ${Math.max(8, snap.scale * 0.19)}px sans-serif`;
       ctx.textAlign = "center";
       ctx.textBaseline = "bottom";
-      ctx.fillStyle = "rgba(9, 13, 22, 0.72)";
+      ctx.fillStyle = theme.nameBg;
       const textW = ctx.measureText(label).width;
       const ly = t.y - 46 * s;
-      ctx.fillRect(t.x - textW / 2 - 3, ly - snap.scale * 0.22, textW + 6, snap.scale * 0.24);
-      ctx.fillStyle = "#f8fafc";
+      const boxH = snap.scale * 0.24;
+      ctx.fillRect(t.x - textW / 2 - 3, ly - snap.scale * 0.22, textW + 6, boxH);
+      ctx.fillStyle = theme.nameFg;
       ctx.fillText(label, t.x, ly);
+
+      if (hasMultiLives && (t.lives ?? 1) > 0) {
+        const livesCount = Math.min(5, t.lives);
+        const pipR = Math.max(2.0, snap.scale * 0.042);
+        const pipGap = pipR * 2.8;
+        const startX = t.x - ((livesCount - 1) * pipGap) / 2;
+        const pipY = ly - boxH - pipR * 1.3;
+        for (let lv = 0; lv < livesCount; lv++) {
+          ctx.beginPath();
+          ctx.arc(startX + lv * pipGap, pipY, pipR, 0, Math.PI * 2);
+          ctx.fillStyle = livesCount === 1 ? "#fb7185" : "#34d399";
+          ctx.fill();
+          ctx.strokeStyle = "rgba(9, 13, 22, 0.85)";
+          ctx.lineWidth = Math.max(0.8, pipR * 0.35);
+          ctx.stroke();
+        }
+      }
       ctx.restore();
     }
 
@@ -1343,7 +2079,7 @@
     const bulletR = Math.max(2.2, snap.scale * 0.055);
     for (const b of snap.bullets || []) {
       ctx.save();
-      ctx.fillStyle = "#f8fafc";
+      ctx.fillStyle = theme.bulletFill;
       ctx.beginPath();
       ctx.arc(b.x, b.y, bulletR, 0, Math.PI * 2);
       ctx.fill();
@@ -1441,6 +2177,62 @@
       ctx.restore();
     }
 
+    // 12b. StormZone (Outer Red/Purple Danger Veil + Pulsing Safe Circle Boundary)
+    if (snap.storm) {
+      const st = snap.storm;
+      const stPulse = 0.5 + 0.5 * Math.sin(nowMs * 0.007);
+      ctx.save();
+      if (st.active) {
+        const safeR = Math.max(1, st.radius);
+        // Outer danger veil strictly outside the safe circle using evenodd rule
+        ctx.beginPath();
+        ctx.rect(-pad, -pad, worldW + pad * 2, worldH + pad * 2);
+        ctx.arc(st.x, st.y, safeR, 0, Math.PI * 2, true);
+        ctx.fillStyle = `rgba(${theme.stormVeil}, ${0.26 + 0.1 * stPulse})`;
+        ctx.fill("evenodd");
+
+        // Outer soft crimson-purple glow ring
+        ctx.beginPath();
+        ctx.arc(st.x, st.y, safeR, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(${theme.stormVeil}, ${0.55 + 0.35 * stPulse})`;
+        ctx.lineWidth = Math.max(4, snap.scale * 0.1);
+        ctx.stroke();
+
+        // Crisp pulsing safe circle boundary
+        ctx.beginPath();
+        ctx.arc(st.x, st.y, safeR, 0, Math.PI * 2);
+        ctx.strokeStyle = theme.stormRing;
+        ctx.lineWidth = Math.max(1.8, snap.scale * 0.042);
+        ctx.setLineDash([8, 5]);
+        ctx.lineDashOffset = -(nowMs * 0.025);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      } else if (st.ticks_until_start > 0) {
+        // Pre-storm countdown indicator
+        ctx.beginPath();
+        ctx.arc(st.x, st.y, Math.max(1, st.radius), 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(${theme.stormVeil}, 0.35)`;
+        ctx.lineWidth = Math.max(1.4, snap.scale * 0.03);
+        ctx.setLineDash([6, 6]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        const secs = (st.ticks_until_start / 25).toFixed(1);
+        const banner = `☠ 毒雾缩圈倒计时 ${secs}s`;
+        ctx.font = `700 ${Math.max(9, snap.scale * 0.2)}px sans-serif`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        const tw = ctx.measureText(banner).width;
+        const bx = worldW / 2;
+        const by = snap.scale * 0.1;
+        ctx.fillStyle = "rgba(9, 13, 22, 0.72)";
+        ctx.fillRect(bx - tw / 2 - 6, by, tw + 12, snap.scale * 0.28);
+        ctx.fillStyle = "#fda4af";
+        ctx.fillText(banner, bx, by + snap.scale * 0.04);
+      }
+      ctx.restore();
+    }
+
     // 13. Pulsing TeamPing Tactical Markers
     const pulsePhase = (nowMs % 1000) / 1000;
     for (const p of snap.pings || []) {
@@ -1485,7 +2277,7 @@
           stepped = true;
         }
         if (stepped) {
-          state.snapshot = state.wasm.renderSnapshot(0);
+          setSnapshotWithHaptics(state.wasm.renderSnapshot(0));
           updateHud();
         }
       } else if (state.mode === "replay" && state.replay.loaded && state.replay.playing) {
@@ -1506,6 +2298,7 @@
         if (stepped || !state.replay.playing) {
           state.snapshot = state.wasm.renderSnapshot(1);
           updateReplayUi(cur, total);
+          syncReplayTakeoverSelect(state.snapshot);
           updateHud();
         }
       } else if (state.mode === "net" && state.net.connected && state.net.inMatch && state.net.yourSlot !== null) {
@@ -1563,8 +2356,26 @@
     }
   }
 
+  // ==========================================================================
+  // PWA Service Worker Registration (Graceful on HTTP / file:// origins)
+  // ==========================================================================
+  function registerServiceWorker() {
+    if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
+    const proto = window.location.protocol;
+    const host = window.location.hostname;
+    const allowed = proto === "https:" || host === "localhost" || host === "127.0.0.1";
+    if (!allowed) return;
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("./sw.js").catch(() => {});
+    });
+  }
+
+  applyTheme(state.theme);
+  applyHapticsUi();
+  updateSuperOverlayUi();
   resizeCanvas();
   applyTouchMode();
+  registerServiceWorker();
   requestAnimationFrame(tickLoop);
   loadWasm();
 })();

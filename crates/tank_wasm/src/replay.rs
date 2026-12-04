@@ -1,8 +1,9 @@
 //! Mode 2: Browser `.ttrep` Deterministic Replay Player with sparse 100-tick checkpoints.
 
 use tank_core::{
-    Battle, BattleOptions, FriendlyFirePolicy, Hit, MazeOptions, Point, RenderSnapshot,
-    RuleProfile, TankId, TankInput, TeamPing, TeamPingBoard, TeamPingKind, MAX_TANKS,
+    Battle, BattleOptions, FriendlyFirePolicy, Hit, MazeOptions, MazeSymmetry, Point,
+    RenderSnapshot, RuleProfile, TankId, TankInput, TeamPing, TeamPingBoard, TeamPingKind,
+    MAX_TANKS,
 };
 use tank_net::decode_input_byte;
 
@@ -68,6 +69,12 @@ impl ReplaySession {
         let mut maze_opt: Option<MazeOptions> = None;
         let mut rule_override: Option<RuleProfile> = None;
         let mut ff_override: Option<FriendlyFirePolicy> = None;
+        let mut lives_override: Option<u8> = None;
+        let mut symmetry_override: Option<MazeSymmetry> = None;
+        let mut airdrop_override: Option<bool> = None;
+        let mut storm_override: Option<Option<u32>> = None;
+        let mut mine_limit_override: Option<Option<u8>> = None;
+        let mut mine_ttl_override: Option<Option<u32>> = None;
         let mut names: Vec<String> = Vec::new();
         let mut teams: Vec<Option<u8>> = Vec::new();
         let mut pings: Vec<ReplayPingEvent> = Vec::new();
@@ -117,6 +124,54 @@ impl ReplaySession {
                     "off" => Some(FriendlyFirePolicy::Off),
                     _ => return Err(format!("unknown ff policy: {v}")),
                 };
+            } else if let Some(v) = line.strip_prefix("lives=") {
+                let parsed: u8 = v.trim().parse().map_err(|_| format!("invalid lives: {v}"))?;
+                lives_override = Some(parsed.clamp(1, 5));
+            } else if let Some(v) = line.strip_prefix("symmetry=") {
+                symmetry_override = Some(match v.trim().to_ascii_lowercase().as_str() {
+                    "none" | "0" | "off" => MazeSymmetry::None,
+                    "mirror_x" | "mirrorx" | "mirror" | "1" => MazeSymmetry::MirrorX,
+                    "point180" | "point_180" | "180" | "2" => MazeSymmetry::Point180,
+                    _ => return Err(format!("unknown symmetry: {v}")),
+                });
+            } else if let Some(v) = line.strip_prefix("airdrop=") {
+                airdrop_override = Some(match v.trim().to_ascii_lowercase().as_str() {
+                    "1" | "true" | "on" | "yes" => true,
+                    "0" | "false" | "off" | "no" => false,
+                    _ => return Err(format!("invalid airdrop flag: {v}")),
+                });
+            } else if let Some(v) = line.strip_prefix("storm=") {
+                let trimmed = v.trim().to_ascii_lowercase();
+                storm_override = Some(if matches!(trimmed.as_str(), "" | "none" | "off" | "0") {
+                    None
+                } else {
+                    let t: u32 = trimmed
+                        .parse()
+                        .map_err(|_| format!("invalid storm start tick: {v}"))?;
+                    (t > 0).then_some(t)
+                });
+            } else if let Some(v) = line.strip_prefix("mine_limit=") {
+                let trimmed = v.trim().to_ascii_lowercase();
+                mine_limit_override =
+                    Some(if matches!(trimmed.as_str(), "" | "none" | "off" | "0") {
+                        None
+                    } else {
+                        let n: u8 = trimmed
+                            .parse()
+                            .map_err(|_| format!("invalid mine_limit: {v}"))?;
+                        (n > 0).then_some(n)
+                    });
+            } else if let Some(v) = line.strip_prefix("mine_ttl=") {
+                let trimmed = v.trim().to_ascii_lowercase();
+                mine_ttl_override =
+                    Some(if matches!(trimmed.as_str(), "" | "none" | "off" | "0") {
+                        None
+                    } else {
+                        let t: u32 = trimmed
+                            .parse()
+                            .map_err(|_| format!("invalid mine_ttl: {v}"))?;
+                        (t > 0).then_some(t)
+                    });
             } else if let Some(v) = line
                 .strip_prefix("bots=")
                 .or_else(|| line.strip_prefix("names="))
@@ -218,6 +273,24 @@ impl ReplaySession {
         if let Some(ff) = ff_override {
             battle_opts.friendly_fire = ff;
         }
+        if let Some(lives) = lives_override {
+            battle_opts.lives_per_tank = lives;
+        }
+        if let Some(sym) = symmetry_override {
+            battle_opts.symmetry = sym;
+        }
+        if let Some(airdrop) = airdrop_override {
+            battle_opts.airdrop_enabled = airdrop;
+        }
+        if let Some(storm) = storm_override {
+            battle_opts.storm_start_tick = storm;
+        }
+        if let Some(limit) = mine_limit_override {
+            battle_opts.mine_limit_per_tank = limit;
+        }
+        if let Some(ttl) = mine_ttl_override {
+            battle_opts.mine_ttl_ticks = ttl;
+        }
         for (slot, team) in teams.iter().take(battle_opts.teams.len()).enumerate() {
             battle_opts.teams[slot] = *team;
         }
@@ -279,6 +352,30 @@ impl ReplaySession {
 
     pub fn battle(&self) -> &Battle {
         &self.battle
+    }
+
+    /// Clones the current battle state via deterministic binary state serialization
+    /// along with tank names and active pings for live endgame takeover.
+    pub fn clone_takeover_state(
+        &self,
+        human_slot: usize,
+    ) -> Result<(Battle, Vec<String>, TeamPingBoard), String> {
+        let count = self.battle.tanks().len();
+        if human_slot >= count {
+            return Err(format!("invalid takeover slot: {human_slot}"));
+        }
+        if !self.battle.tanks()[human_slot].is_alive() {
+            return Err(format!("tank {human_slot} is eliminated at current frame"));
+        }
+        let state_bytes = self.battle.to_state_bytes();
+        let cloned = Battle::from_state_bytes(&state_bytes)
+            .map_err(|e| format!("replay takeover state clone failed: {e}"))?;
+        let mut board = TeamPingBoard::new();
+        board.sync(cloned.round_number(), cloned.tick());
+        for &p in self.ping_board.all() {
+            board.push(p);
+        }
+        Ok((cloned, self.names.clone(), board))
     }
 
     fn tick_inputs_into(&self, frame_idx: usize, out: &mut [TankInput]) -> bool {

@@ -23,6 +23,9 @@ mod arena_menu;
 #[path = "../src/spectator.rs"]
 mod spectator;
 #[allow(dead_code)]
+#[path = "../src/theme.rs"]
+mod theme;
+#[allow(dead_code)]
 #[path = "../src"]
 mod desktop {
     pub mod render;

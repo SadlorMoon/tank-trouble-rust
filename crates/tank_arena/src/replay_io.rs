@@ -8,9 +8,13 @@ use std::fs;
 use std::path::Path;
 
 use tank_core::{
-    EquipmentSnapshot, Hit, MazeOptions, Point, ProjectileKind, RenderSnapshot, TankId, TankInput,
-    TeamPing, TeamPingKind, WeaponKind,
+    BattleOptions, EquipmentSnapshot, Hit, MazeOptions, MazeSymmetry, Point, ProjectileKind,
+    RenderSnapshot, TankId, TankInput, TeamPing, TeamPingKind, WeaponKind,
 };
+
+const PRE_DEATH_BUFFER_LEN: usize = 51;
+const PRE_DEATH_OFFSETS: [u64; 4] = [50, 30, 15, 1];
+const RECENT_THOUGHTS_LIMIT: usize = 32;
 
 pub fn encode_input_byte(input: TankInput) -> u8 {
     u8::from(input.forward)
@@ -58,6 +62,22 @@ fn parse_ping_kind(tag: &str, target: Option<TankId>) -> Option<TeamPingKind> {
     }
 }
 
+fn symmetry_tag(sym: MazeSymmetry) -> &'static str {
+    match sym {
+        MazeSymmetry::None => "none",
+        MazeSymmetry::MirrorX => "mirrorx",
+        MazeSymmetry::Point180 => "point180",
+    }
+}
+
+fn parse_symmetry_tag(raw: &str) -> MazeSymmetry {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mirrorx" | "mirror_x" => MazeSymmetry::MirrorX,
+        "point180" | "point_180" => MazeSymmetry::Point180,
+        _ => MazeSymmetry::None,
+    }
+}
+
 /// 紧凑确定性回放记录。
 #[derive(Clone, Debug)]
 pub struct ArenaReplay {
@@ -66,6 +86,12 @@ pub struct ArenaReplay {
     pub maze: MazeOptions,
     pub bot_names: Vec<String>,
     pub teams: Vec<Option<u8>>,
+    pub lives_per_tank: u8,
+    pub symmetry: MazeSymmetry,
+    pub airdrop_enabled: bool,
+    pub storm_start_tick: Option<u32>,
+    pub mine_limit_per_tank: Option<u8>,
+    pub mine_ttl_ticks: Option<u32>,
     pub pings: Vec<ReplayPingEvent>,
     pub frames: Vec<u8>,
 }
@@ -78,6 +104,12 @@ impl ArenaReplay {
             maze,
             bot_names,
             teams: vec![None; tank_count],
+            lives_per_tank: 1,
+            symmetry: MazeSymmetry::None,
+            airdrop_enabled: false,
+            storm_start_tick: None,
+            mine_limit_per_tank: None,
+            mine_ttl_ticks: None,
             pings: Vec::new(),
             frames: Vec::new(),
         }
@@ -87,6 +119,16 @@ impl ArenaReplay {
         self.teams = (0..self.tank_count)
             .map(|i| teams.get(i).copied().flatten())
             .collect();
+        self
+    }
+
+    pub fn with_battle_options(mut self, opts: &BattleOptions) -> Self {
+        self.lives_per_tank = opts.lives_per_tank.clamp(1, 5);
+        self.symmetry = opts.symmetry;
+        self.airdrop_enabled = opts.airdrop_enabled;
+        self.storm_start_tick = opts.storm_start_tick;
+        self.mine_limit_per_tank = opts.mine_limit_per_tank;
+        self.mine_ttl_ticks = opts.mine_ttl_ticks;
         self
     }
 
@@ -135,6 +177,24 @@ impl ArenaReplay {
             }
             out.push('\n');
         }
+        if self.lives_per_tank != 1 {
+            let _ = writeln!(out, "lives={}", self.lives_per_tank);
+        }
+        if self.symmetry != MazeSymmetry::None {
+            let _ = writeln!(out, "symmetry={}", symmetry_tag(self.symmetry));
+        }
+        if self.airdrop_enabled {
+            let _ = writeln!(out, "airdrop=1");
+        }
+        if let Some(storm) = self.storm_start_tick {
+            let _ = writeln!(out, "storm={storm}");
+        }
+        if let Some(limit) = self.mine_limit_per_tank {
+            let _ = writeln!(out, "mine_limit={limit}");
+        }
+        if let Some(ttl) = self.mine_ttl_ticks {
+            let _ = writeln!(out, "mine_ttl={ttl}");
+        }
         if !self.pings.is_empty() {
             out.push_str("pings=");
             for (idx, ev) in self.pings.iter().enumerate() {
@@ -173,6 +233,12 @@ impl ArenaReplay {
         let mut maze = MazeOptions::for_arena(2);
         let mut bot_names = Vec::new();
         let mut teams: Vec<Option<u8>> = Vec::new();
+        let mut lives_per_tank = 1u8;
+        let mut symmetry = MazeSymmetry::None;
+        let mut airdrop_enabled = false;
+        let mut storm_start_tick: Option<u32> = None;
+        let mut mine_limit_per_tank: Option<u8> = None;
+        let mut mine_ttl_ticks: Option<u32> = None;
         let mut pings: Vec<ReplayPingEvent> = Vec::new();
         let mut frames = Vec::new();
         for line in text.lines() {
@@ -202,6 +268,21 @@ impl ArenaReplay {
                         _ => None,
                     })
                     .collect();
+            } else if let Some(v) = line.strip_prefix("lives=") {
+                if let Ok(n) = v.trim().parse::<u8>() {
+                    lives_per_tank = n.clamp(1, 5);
+                }
+            } else if let Some(v) = line.strip_prefix("symmetry=") {
+                symmetry = parse_symmetry_tag(v);
+            } else if let Some(v) = line.strip_prefix("airdrop=") {
+                let trimmed = v.trim();
+                airdrop_enabled = trimmed == "1" || trimmed.eq_ignore_ascii_case("true");
+            } else if let Some(v) = line.strip_prefix("storm=") {
+                storm_start_tick = v.trim().parse::<u32>().ok();
+            } else if let Some(v) = line.strip_prefix("mine_limit=") {
+                mine_limit_per_tank = v.trim().parse::<u8>().ok();
+            } else if let Some(v) = line.strip_prefix("mine_ttl=") {
+                mine_ttl_ticks = v.trim().parse::<u32>().ok();
             } else if let Some(v) = line.strip_prefix("pings=") {
                 for item in v.split(';').filter(|s| !s.is_empty()) {
                     let parts: Vec<&str> = item.split(':').collect();
@@ -258,6 +339,12 @@ impl ArenaReplay {
             maze,
             bot_names,
             teams,
+            lives_per_tank,
+            symmetry,
+            airdrop_enabled,
+            storm_start_tick,
+            mine_limit_per_tank,
+            mine_ttl_ticks,
             pings,
             frames,
         })
@@ -354,6 +441,127 @@ fn escape_json_str(s: &str) -> String {
 }
 
 #[derive(Clone, Debug)]
+struct CompactTankFrame {
+    id: TankId,
+    team: Option<u8>,
+    x: f64,
+    y: f64,
+    angle: f64,
+    alive: bool,
+    weapon: &'static str,
+    lives: u8,
+    invuln_ticks: u16,
+}
+
+#[derive(Clone, Debug)]
+struct CompactProjFrame {
+    kind: &'static str,
+    owner: TankId,
+    x: f64,
+    y: f64,
+    vx: f64,
+    vy: f64,
+}
+
+#[derive(Clone, Debug)]
+struct CompactFrameSummary {
+    round: u64,
+    tick: u64,
+    tanks: Vec<CompactTankFrame>,
+    projectiles: Vec<CompactProjFrame>,
+}
+
+impl CompactFrameSummary {
+    fn from_snapshot(snapshot: &RenderSnapshot) -> Self {
+        let tanks = snapshot
+            .tanks()
+            .iter()
+            .map(|t| CompactTankFrame {
+                id: t.id,
+                team: t.team,
+                x: t.pose.position.x,
+                y: t.pose.position.y,
+                angle: t.pose.angle_deg,
+                alive: t.alive,
+                weapon: weapon_label(t.weapon),
+                lives: t.lives,
+                invuln_ticks: t.invuln_ticks,
+            })
+            .collect();
+        let mut projectiles =
+            Vec::with_capacity(snapshot.bullets().len() + snapshot.projectiles().len());
+        for b in snapshot.bullets() {
+            projectiles.push(CompactProjFrame {
+                kind: "bullet",
+                owner: b.owner,
+                x: b.position.x,
+                y: b.position.y,
+                vx: b.velocity.x,
+                vy: b.velocity.y,
+            });
+        }
+        for p in snapshot.projectiles() {
+            projectiles.push(CompactProjFrame {
+                kind: projectile_label(p.kind),
+                owner: p.owner,
+                x: p.position.x,
+                y: p.position.y,
+                vx: p.velocity.x,
+                vy: p.velocity.y,
+            });
+        }
+        Self {
+            round: snapshot.round_number(),
+            tick: snapshot.tick(),
+            tanks,
+            projectiles,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PreDeathEnemy {
+    pub id: TankId,
+    pub x: f64,
+    pub y: f64,
+    pub angle: f64,
+    pub weapon: &'static str,
+    pub lives: u8,
+    pub dist: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct PreDeathProjectile {
+    pub kind: &'static str,
+    pub owner: TankId,
+    pub x: f64,
+    pub y: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub dist: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct PreDeathKeyframe {
+    pub dt: i64,
+    pub tick: u64,
+    pub self_pos: [f64; 2],
+    pub self_angle: f64,
+    pub self_weapon: &'static str,
+    pub self_lives: u8,
+    pub self_invuln_ticks: u16,
+    pub nearest_enemies: Vec<PreDeathEnemy>,
+    pub nearest_projectiles: Vec<PreDeathProjectile>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BotThoughtRecord {
+    pub round: u64,
+    pub tick: u64,
+    pub text: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct KillRecord {
     pub tick: u64,
     pub round: u64,
@@ -368,6 +576,7 @@ pub struct KillRecord {
     pub victim_weapon: &'static str,
     pub nearest_threat_kind: &'static str,
     pub nearest_threat_dist: Option<f64>,
+    pub pre_death_2s: Vec<PreDeathKeyframe>,
 }
 
 /// 供 AI 自我改进的对局复盘遥测。
@@ -387,8 +596,10 @@ pub struct MatchTelemetry {
     pub latency_ms: Vec<Option<(f64, f64, f64)>>,
     pub exit_codes: Vec<Option<i32>>,
     pub stderr_tails: Vec<Vec<String>>,
+    pub recent_thoughts: Vec<VecDeque<BotThoughtRecord>>,
     pub events: Vec<KillRecord>,
     recent_bullet_counts: VecDeque<usize>,
+    recent_frames: VecDeque<CompactFrameSummary>,
 }
 
 impl MatchTelemetry {
@@ -410,8 +621,10 @@ impl MatchTelemetry {
             latency_ms: vec![None; n],
             exit_codes: vec![None; n],
             stderr_tails: vec![Vec::new(); n],
+            recent_thoughts: vec![VecDeque::new(); n],
             events: Vec::new(),
             recent_bullet_counts: VecDeque::with_capacity(64),
+            recent_frames: VecDeque::with_capacity(PRE_DEATH_BUFFER_LEN + 1),
         }
     }
 
@@ -425,6 +638,35 @@ impl MatchTelemetry {
         if let Some(count) = self.pings_sent.get_mut(sender) {
             *count += 1;
         }
+    }
+
+    pub fn record_thought(
+        &mut self,
+        slot: TankId,
+        round: u64,
+        tick: u64,
+        thought: impl Into<String>,
+    ) {
+        let Some(buf) = self.recent_thoughts.get_mut(slot) else {
+            return;
+        };
+        let Some(cleaned) = crate::protocol::sanitize_thought(&thought.into()) else {
+            return;
+        };
+        if buf
+            .back()
+            .is_some_and(|prev| prev.round == round && prev.text == cleaned)
+        {
+            return;
+        }
+        if buf.len() >= RECENT_THOUGHTS_LIMIT {
+            buf.pop_front();
+        }
+        buf.push_back(BotThoughtRecord {
+            round,
+            tick,
+            text: cleaned,
+        });
     }
 
     pub fn set_bot_diagnostics(
@@ -519,6 +761,7 @@ impl MatchTelemetry {
         }
         self.recent_bullet_counts.push_back(proj_count);
         let threat_snap = prev.unwrap_or(snapshot);
+        self.push_frame_summary(threat_snap);
         for &h in hits {
             self.deaths[h.victim] += 1;
             let suicide = h.owner == h.victim;
@@ -556,6 +799,12 @@ impl MatchTelemetry {
                 .map_or("unknown", |t| weapon_label(t.weapon));
             let (nearest_threat_kind, nearest_threat_dist) =
                 nearest_threat(threat_snap, victim_pose.position.x, victim_pose.position.y);
+            let pre_death_2s = self.extract_pre_death_2s(
+                h.victim,
+                victim_team,
+                snapshot.round_number(),
+                snapshot.tick(),
+            );
             self.events.push(KillRecord {
                 tick: snapshot.tick(),
                 round: snapshot.round_number(),
@@ -570,8 +819,74 @@ impl MatchTelemetry {
                 victim_weapon,
                 nearest_threat_kind,
                 nearest_threat_dist,
+                pre_death_2s,
             });
         }
+    }
+
+    fn push_frame_summary(&mut self, snapshot: &RenderSnapshot) {
+        let round = snapshot.round_number();
+        let tick = snapshot.tick();
+        if let Some(last) = self.recent_frames.back() {
+            if last.round != round {
+                self.recent_frames.clear();
+            } else if last.tick == tick {
+                return;
+            }
+        }
+        if self.recent_frames.len() >= PRE_DEATH_BUFFER_LEN {
+            self.recent_frames.pop_front();
+        }
+        self.recent_frames
+            .push_back(CompactFrameSummary::from_snapshot(snapshot));
+    }
+
+    fn extract_pre_death_2s(
+        &self,
+        victim: TankId,
+        victim_team: Option<u8>,
+        death_round: u64,
+        death_tick: u64,
+    ) -> Vec<PreDeathKeyframe> {
+        let mut chosen_ticks = Vec::with_capacity(PRE_DEATH_OFFSETS.len());
+        let mut out = Vec::with_capacity(PRE_DEATH_OFFSETS.len());
+        for offset in PRE_DEATH_OFFSETS {
+            if death_tick < offset {
+                continue;
+            }
+            let target_tick = death_tick - offset;
+            let best = self
+                .recent_frames
+                .iter()
+                .filter(|f| f.round == death_round && f.tick <= death_tick)
+                .min_by_key(|f| f.tick.abs_diff(target_tick));
+            if let Some(frame) = best {
+                if chosen_ticks.contains(&frame.tick) {
+                    continue;
+                }
+                chosen_ticks.push(frame.tick);
+                if let Some(kf) =
+                    build_pre_death_keyframe(frame, victim, victim_team, death_tick)
+                {
+                    out.push(kf);
+                }
+            }
+        }
+        if out.is_empty() {
+            if let Some(frame) = self
+                .recent_frames
+                .iter()
+                .rev()
+                .find(|f| f.round == death_round)
+            {
+                if let Some(kf) =
+                    build_pre_death_keyframe(frame, victim, victim_team, death_tick)
+                {
+                    out.push(kf);
+                }
+            }
+        }
+        out
     }
 
     pub fn to_json(&self, scores: &[u64]) -> String {
@@ -613,6 +928,19 @@ impl MatchTelemetry {
                 }
                 let _ = write!(s, "\"{}\"", escape_json_str(err_line));
             }
+            s.push_str("],\"thoughts\":[");
+            for (j, th) in self.recent_thoughts[i].iter().enumerate() {
+                if j > 0 {
+                    s.push(',');
+                }
+                let _ = write!(
+                    s,
+                    "{{\"round\":{},\"tick\":{},\"text\":\"{}\"}}",
+                    th.round,
+                    th.tick,
+                    escape_json_str(&th.text)
+                );
+            }
             s.push_str("]}");
         }
         s.push_str("],\"events\":[");
@@ -625,7 +953,7 @@ impl MatchTelemetry {
                 .map_or_else(|| "null".to_string(), |d| format!("{d:.1}"));
             let _ = write!(
                 s,
-                "{{\"tick\":{},\"round\":{},\"killer\":{},\"victim\":{},\"suicide\":{},\"friendly_fire\":{},\"projectiles_on_field\":{},\"victim_pos\":[{:.1},{:.1}],\"victim_angle\":{:.1},\"killer_weapon\":\"{}\",\"victim_weapon\":\"{}\",\"nearest_threat_kind\":\"{}\",\"nearest_threat_dist\":{}}}",
+                "{{\"tick\":{},\"round\":{},\"killer\":{},\"victim\":{},\"suicide\":{},\"friendly_fire\":{},\"projectiles_on_field\":{},\"victim_pos\":[{:.1},{:.1}],\"victim_angle\":{:.1},\"killer_weapon\":\"{}\",\"victim_weapon\":\"{}\",\"nearest_threat_kind\":\"{}\",\"nearest_threat_dist\":{},\"pre_death_2s\":[",
                 ev.tick,
                 ev.round,
                 ev.killer,
@@ -641,6 +969,46 @@ impl MatchTelemetry {
                 ev.nearest_threat_kind,
                 dist_str
             );
+            for (k, kf) in ev.pre_death_2s.iter().enumerate() {
+                if k > 0 {
+                    s.push(',');
+                }
+                let _ = write!(
+                    s,
+                    "{{\"dt\":{},\"tick\":{},\"self\":{{\"x\":{:.1},\"y\":{:.1},\"angle\":{:.1},\"weapon\":\"{}\",\"lives\":{},\"invuln_ticks\":{}}},\"enemies\":[",
+                    kf.dt,
+                    kf.tick,
+                    kf.self_pos[0],
+                    kf.self_pos[1],
+                    kf.self_angle,
+                    kf.self_weapon,
+                    kf.self_lives,
+                    kf.self_invuln_ticks
+                );
+                for (ei, e) in kf.nearest_enemies.iter().enumerate() {
+                    if ei > 0 {
+                        s.push(',');
+                    }
+                    let _ = write!(
+                        s,
+                        "{{\"id\":{},\"x\":{:.1},\"y\":{:.1},\"angle\":{:.1},\"weapon\":\"{}\",\"lives\":{},\"dist\":{:.1}}}",
+                        e.id, e.x, e.y, e.angle, e.weapon, e.lives, e.dist
+                    );
+                }
+                s.push_str("],\"projectiles\":[");
+                for (pi, p) in kf.nearest_projectiles.iter().enumerate() {
+                    if pi > 0 {
+                        s.push(',');
+                    }
+                    let _ = write!(
+                        s,
+                        "{{\"kind\":\"{}\",\"owner\":{},\"x\":{:.1},\"y\":{:.1},\"vx\":{:.1},\"vy\":{:.1},\"dist\":{:.1}}}",
+                        p.kind, p.owner, p.x, p.y, p.vx, p.vy, p.dist
+                    );
+                }
+                s.push_str("]}");
+            }
+            s.push_str("]}");
         }
         s.push_str("]}\n");
         s
@@ -649,6 +1017,71 @@ impl MatchTelemetry {
     pub fn save_json(&self, path: &Path, scores: &[u64]) -> Result<(), String> {
         fs::write(path, self.to_json(scores)).map_err(|e| format!("写入遥测失败: {e}"))
     }
+}
+
+fn build_pre_death_keyframe(
+    frame: &CompactFrameSummary,
+    victim: TankId,
+    victim_team: Option<u8>,
+    death_tick: u64,
+) -> Option<PreDeathKeyframe> {
+    let self_tank = frame.tanks.iter().find(|t| t.id == victim)?;
+    let sx = self_tank.x;
+    let sy = self_tank.y;
+    let mut enemies: Vec<PreDeathEnemy> = frame
+        .tanks
+        .iter()
+        .filter(|t| {
+            t.alive
+                && t.id != victim
+                && !(victim_team.is_some() && t.team == victim_team)
+        })
+        .map(|t| {
+            let dist = tank_core::det_math::hypot(t.x - sx, t.y - sy);
+            PreDeathEnemy {
+                id: t.id,
+                x: t.x,
+                y: t.y,
+                angle: t.angle,
+                weapon: t.weapon,
+                lives: t.lives,
+                dist,
+            }
+        })
+        .collect();
+    enemies.sort_by(|a, b| a.dist.total_cmp(&b.dist));
+    enemies.truncate(2);
+
+    let mut projectiles: Vec<PreDeathProjectile> = frame
+        .projectiles
+        .iter()
+        .map(|p| {
+            let dist = tank_core::det_math::hypot(p.x - sx, p.y - sy);
+            PreDeathProjectile {
+                kind: p.kind,
+                owner: p.owner,
+                x: p.x,
+                y: p.y,
+                vx: p.vx,
+                vy: p.vy,
+                dist,
+            }
+        })
+        .collect();
+    projectiles.sort_by(|a, b| a.dist.total_cmp(&b.dist));
+    projectiles.truncate(3);
+
+    Some(PreDeathKeyframe {
+        dt: frame.tick as i64 - death_tick as i64,
+        tick: frame.tick,
+        self_pos: [sx, sy],
+        self_angle: self_tank.angle,
+        self_weapon: self_tank.weapon,
+        self_lives: self_tank.lives,
+        self_invuln_ticks: self_tank.invuln_ticks,
+        nearest_enemies: enemies,
+        nearest_projectiles: projectiles,
+    })
 }
 
 #[cfg(test)]
@@ -711,5 +1144,122 @@ mod tests {
         assert_eq!(loaded.pings[0].ping.kind, TeamPingKind::Focus { target: 2 });
         assert_eq!(loaded.pings[1].ping.kind, TeamPingKind::MineWarning);
         assert_eq!(loaded.tick_count(), 1);
+        // Default battle options stay at defaults and remain omitted from header
+        assert_eq!(loaded.lives_per_tank, 1);
+        assert_eq!(loaded.symmetry, MazeSymmetry::None);
+        assert!(!loaded.airdrop_enabled);
+        assert_eq!(loaded.storm_start_tick, None);
+        assert_eq!(loaded.mine_limit_per_tank, None);
+        assert_eq!(loaded.mine_ttl_ticks, None);
+    }
+
+    #[test]
+    fn replay_round_trips_wave_a1_metadata_tags_and_omits_defaults() {
+        let tmp = std::env::temp_dir().join("tank_arena_replay_wave_a1_meta_test.ttrep");
+        let maze = MazeOptions::for_arena(4);
+        let mut opts = BattleOptions::arena(4);
+        opts.lives_per_tank = 3;
+        opts.symmetry = MazeSymmetry::MirrorX;
+        opts.airdrop_enabled = true;
+        opts.storm_start_tick = Some(450);
+        opts.mine_limit_per_tank = Some(4);
+        opts.mine_ttl_ticks = Some(300);
+
+        let mut rep = ArenaReplay::new(
+            777,
+            4,
+            maze,
+            vec!["A".into(), "B".into(), "C".into(), "D".into()],
+        )
+        .with_battle_options(&opts);
+        rep.push_tick(&[TankInput::default(); 4]);
+        rep.save_to_file(&tmp).unwrap();
+        let raw = fs::read_to_string(&tmp).unwrap();
+        assert!(raw.contains("lives=3\n"));
+        assert!(raw.contains("symmetry=mirrorx\n"));
+        assert!(raw.contains("airdrop=1\n"));
+        assert!(raw.contains("storm=450\n"));
+        assert!(raw.contains("mine_limit=4\n"));
+        assert!(raw.contains("mine_ttl=300\n"));
+
+        let loaded = ArenaReplay::load_from_file(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(loaded.lives_per_tank, 3);
+        assert_eq!(loaded.symmetry, MazeSymmetry::MirrorX);
+        assert!(loaded.airdrop_enabled);
+        assert_eq!(loaded.storm_start_tick, Some(450));
+        assert_eq!(loaded.mine_limit_per_tank, Some(4));
+        assert_eq!(loaded.mine_ttl_ticks, Some(300));
+    }
+
+    #[test]
+    fn telemetry_records_pre_death_2s_keyframes_and_bot_thoughts() {
+        use tank_core::{Battle, Cell, Maze, TankPose};
+
+        let passages = [
+            (Cell::new(0, 0), Cell::new(1, 0)),
+            (Cell::new(1, 0), Cell::new(2, 0)),
+            (Cell::new(2, 0), Cell::new(3, 0)),
+            (Cell::new(3, 0), Cell::new(4, 0)),
+        ];
+        let maze = Maze::from_passages(5, 1, &passages).unwrap();
+        let s = maze.scale();
+        let spawns = [
+            TankPose::new(Point::new(0.5 * s, 0.5 * s), 90.0),
+            TankPose::new(Point::new(3.5 * s, 0.5 * s), 270.0),
+            TankPose::new(Point::new(4.5 * s, 0.5 * s), 270.0),
+        ];
+        let mut battle =
+            Battle::new_with_options(maze, BattleOptions::default(), &spawns).unwrap();
+        let mut tel = MatchTelemetry::new(vec!["Shooter".into(), "Victim".into(), "Third".into()]);
+        tel.record_thought(0, 1, 10, "瞄准中间目标！");
+        tel.record_thought(0, 1, 11, "瞄准中间目标！"); // duplicate skipped
+        tel.record_thought(0, 1, 60, "开火击杀！");
+
+        let mut prev = battle.snapshot();
+        let mut killed = false;
+        for step in 0..120u32 {
+            let fire_now = step == 55 || step == 57 || step == 59 || step == 61;
+            let inputs = [
+                TankInput {
+                    fire: fire_now,
+                    ..TankInput::default()
+                },
+                TankInput::default(),
+                TankInput::default(),
+            ];
+            let report = battle.step(&inputs).unwrap();
+            let after = battle.snapshot();
+            tel.observe_with_inputs(&prev, &inputs, &after, &report.hits);
+            prev = after;
+            if !report.hits.is_empty() {
+                killed = true;
+                break;
+            }
+        }
+        assert!(killed, "expected Victim to be killed after tick 55");
+        assert_eq!(tel.recent_thoughts[0].len(), 2);
+        assert_eq!(tel.events.len(), 1);
+        let ev = &tel.events[0];
+        assert_eq!(ev.victim, 1);
+        assert_eq!(
+            ev.pre_death_2s.len(),
+            4,
+            "death after tick 50 must include 4 keyframes (-50, -30, -15, -1)"
+        );
+        let dts: Vec<i64> = ev.pre_death_2s.iter().map(|k| k.dt).collect();
+        assert_eq!(dts, vec![-50, -30, -15, -1]);
+        for kf in &ev.pre_death_2s {
+            assert!(kf.nearest_enemies.len() <= 2);
+            assert!(kf.nearest_projectiles.len() <= 3);
+        }
+        // At -1 tick before death, the lethal bullet must appear in nearest_projectiles
+        assert!(!ev.pre_death_2s.last().unwrap().nearest_projectiles.is_empty());
+
+        let json = tel.to_json(&[1, 0, 0]);
+        assert!(json.contains("\"pre_death_2s\":["));
+        assert!(json.contains("\"dt\":-50"));
+        assert!(json.contains("\"dt\":-1"));
+        assert!(json.contains("\"thoughts\":[{\"round\":1,\"tick\":10,\"text\":\"瞄准中间目标！\"}"));
     }
 }
