@@ -666,6 +666,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tank_arena"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tank_ai",
+ "tank_core",
+]
+
+[[package]]
 name = "tank_core"
 version = "0.1.0"
 dependencies = [
