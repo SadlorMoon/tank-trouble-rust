@@ -146,7 +146,7 @@ pub(crate) fn laika_dodge(
             .and_then(|i| aimer.points.get(i).copied())
             .unwrap_or(first);
         let direction = delta(end, segment);
-        let length = direction.x.hypot(direction.y);
+        let length = tank_core::det_math::hypot(direction.x, direction.y);
         if length == 0.0 {
             continue;
         }
@@ -460,7 +460,7 @@ impl Threats {
         let reach = maze.scale() * (FORWARD_SPEED / 50.0 * DODGE_TICKS as f64 + 0.4);
         let reach_sq = reach * reach;
         let mut trace = |position, velocity: Point, kind| {
-            let speed = velocity.x.hypot(velocity.y);
+            let speed = tank_core::det_math::hypot(velocity.x, velocity.y);
             if speed > 0.0 && distance(center, position) <= reach + speed * DODGE_TICKS as f64 {
                 trace_threat(maze, position, velocity, kind, &mut threats.flights);
             }
@@ -629,7 +629,7 @@ impl Threats {
         let radius = maze.scale() * (FORWARD_SPEED / 50.0 * SELF_DODGE_TICKS as f64 + 0.4);
         let mut trace = |position, velocity: Point, kind| {
             if distance(center, position)
-                <= radius + velocity.x.hypot(velocity.y) * SELF_DODGE_TICKS as f64
+                <= radius + tank_core::det_math::hypot(velocity.x, velocity.y) * SELF_DODGE_TICKS as f64
             {
                 trace_threat(maze, position, velocity, kind, &mut threats.flights);
             }
@@ -955,7 +955,7 @@ impl Threats {
                 if dx.abs() >= mine_radius || dy.abs() >= mine_radius {
                     continue;
                 }
-                let dist = dx.hypot(dy);
+                let dist = tank_core::det_math::hypot(dx, dy);
                 if dist < mine_radius && clear(maze, mine.position, pos) {
                     let severity = if mine.armed { 0.85 } else { 2.1 };
                     state.risk.danger += severity * (1.0 - dist / mine_radius) * time_weight;

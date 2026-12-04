@@ -161,7 +161,7 @@ impl Arc {
         });
         Self {
             target: target.map(|delta| origin.offset(delta, 1.0)),
-            angle_deg: step.y.atan2(step.x).to_degrees() + 90.0,
+            angle_deg: crate::det_math::atan2(step.y, step.x).to_degrees() + 90.0,
             turn_deg,
             samples: 0,
         }

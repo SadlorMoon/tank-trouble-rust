@@ -328,7 +328,8 @@ impl Tactics {
                     }
                     self.actions.push(Action::Turn(round_turn(angle)));
                     if gap < maze.scale() / 4.0 {
-                        let scale = maze.scale() / (2.0 * velocity.x.hypot(velocity.y));
+                        let scale =
+                            maze.scale() / (2.0 * tank_core::det_math::hypot(velocity.x, velocity.y));
                         let normal = Point::new(-velocity.y, velocity.x);
                         let a = offset(closest, normal, scale);
                         let b = offset(closest, normal, -scale);
@@ -574,7 +575,7 @@ fn probe(
     // weapon. FireControl still tests the actual weapon before a shot.
     #[allow(clippy::approx_constant)]
     let radians = (angle - 90.0) * 3.141593 / 180.0;
-    let (y, x) = radians.sin_cos();
+    let (y, x) = tank_core::det_math::sin_cos(radians);
     let direction = Point::new(x, y);
     let scale = maze.scale();
     let mut point = offset(
@@ -588,7 +589,8 @@ fn probe(
         advance_sample(walls, &mut point, &mut velocity);
         for tank in tanks.iter().filter(|tank| tank.alive) {
             let displacement = delta(tank.pose.position, point);
-            if displacement.x.hypot(displacement.y) <= tank.tank_scale * 100.0
+            if tank_core::det_math::hypot(displacement.x, displacement.y)
+                <= tank.tank_scale * 100.0
                 && tank.hit_fraction_at(tank.pose, point, point).is_some()
             {
                 return if tank.id == shooter.id {

@@ -1,5 +1,6 @@
 use std::cell::Cell;
 
+use tank_core::det_math;
 use tank_core::math::direction_from_angle_deg;
 use tank_core::tank::{FORWARD_SPEED, REVERSE_SPEED, STEPS, TURN_SPEED_DEG};
 use tank_core::{Maze, Point, TankInput, TankPose, TankSnapshot};
@@ -16,7 +17,7 @@ pub(crate) fn offset(from: Point, direction: Point, amount: f64) -> Point {
 
 #[inline]
 pub(crate) fn heading(direction: Point) -> f64 {
-    direction.x.atan2(-direction.y).to_degrees()
+    det_math::atan2(direction.x, -direction.y).to_degrees()
 }
 
 #[inline]
@@ -26,7 +27,7 @@ pub(crate) fn angle_error(wanted: f64, current: f64) -> f64 {
 
 #[inline]
 pub(crate) fn distance(a: Point, b: Point) -> f64 {
-    (a.x - b.x).hypot(a.y - b.y)
+    det_math::hypot(a.x - b.x, a.y - b.y)
 }
 
 #[inline]
@@ -114,7 +115,7 @@ impl AngleLut {
             if slot.angle_bits == bits {
                 return (slot.rel_sin, slot.rel_cos, slot.forward);
             }
-            let (rel_sin, rel_cos) = (angle_deg - self.origin_angle).to_radians().sin_cos();
+            let (rel_sin, rel_cos) = det_math::sin_cos((angle_deg - self.origin_angle).to_radians());
             let forward = direction_from_angle_deg(angle_deg);
             *slot = TrigEntry {
                 angle_bits: bits,
@@ -124,7 +125,7 @@ impl AngleLut {
             };
             return (rel_sin, rel_cos, forward);
         }
-        let (rel_sin, rel_cos) = (angle_deg - self.origin_angle).to_radians().sin_cos();
+        let (rel_sin, rel_cos) = det_math::sin_cos((angle_deg - self.origin_angle).to_radians());
         let forward = direction_from_angle_deg(angle_deg);
         (rel_sin, rel_cos, forward)
     }
@@ -179,7 +180,8 @@ impl<'a> Motion<'a> {
         if cached.angle_bits == bits {
             return (cached.rel_sin, cached.rel_cos, cached.forward);
         }
-        let (rel_sin, rel_cos) = (angle_deg - self.origin.angle_deg).to_radians().sin_cos();
+        let (rel_sin, rel_cos) =
+            det_math::sin_cos((angle_deg - self.origin.angle_deg).to_radians());
         let forward = direction_from_angle_deg(angle_deg);
         self.last_trig.set(TrigEntry {
             angle_bits: bits,
@@ -203,9 +205,8 @@ impl<'a> Motion<'a> {
     }
 
     fn fits_zero_width(&self, from: TankPose, to: TankPose, to_sin: f64, to_cos: f64) -> bool {
-        let (from_sin, from_cos) = (from.angle_deg - self.origin.angle_deg)
-            .to_radians()
-            .sin_cos();
+        let (from_sin, from_cos) =
+            det_math::sin_cos((from.angle_deg - self.origin.angle_deg).to_radians());
         for p in &self.probes[..self.probe_count] {
             let start = Point::new(
                 from.position.x + p.x * from_cos - p.y * from_sin,

@@ -663,7 +663,7 @@ impl RoundMemory {
                     .filter(|_| consecutive)
                     .map_or(Point::new(0.0, 0.0), |(_, previous)| {
                         let displacement = delta(tank.pose.position, previous.position);
-                        if displacement.x.hypot(displacement.y)
+                        if tank_core::det_math::hypot(displacement.x, displacement.y)
                             <= 1.05 * FORWARD_SPEED * maze.scale() / 50.0
                         {
                             displacement

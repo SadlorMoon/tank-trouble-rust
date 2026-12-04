@@ -6,6 +6,7 @@ pub mod battle;
 pub mod bullet;
 pub mod config;
 pub mod crate_pickup;
+pub mod det_math;
 pub mod equipment;
 pub mod math;
 pub mod maze;

@@ -401,9 +401,8 @@ pub(crate) fn frag_owner_safe(
         return true;
     }
     // The center can be screened by a corner while part of the hull remains exposed.
-    let (sin, cos) = (pose.angle_deg - tank.pose.angle_deg)
-        .to_radians()
-        .sin_cos();
+    let (sin, cos) =
+        tank_core::det_math::sin_cos((pose.angle_deg - tank.pose.angle_deg).to_radians());
     !clear(maze, origin, pose.position)
         && tank.hull.iter().chain(&tank.turret).all(|&point| {
             let p = delta(point, tank.pose.position);

@@ -187,7 +187,7 @@ impl Flight {
     }
 
     fn view(&self) -> ProjectileSnapshot {
-        let angle = self.step.y.atan2(self.step.x).to_degrees() + 90.0;
+        let angle = crate::det_math::atan2(self.step.y, self.step.x).to_degrees() + 90.0;
         let (kind, angle_deg, opacity) = match self.mode {
             FlightMode::Frag { .. } => (ProjectileKind::FragBomb, 0.0, 1.0),
             FlightMode::Fragment { fade, rotation, .. } => (
@@ -280,7 +280,7 @@ impl Flight {
         };
         if let Some(aim) = aim {
             let delta = aim.offset(self.position, -1.0);
-            *angle_deg = delta.y.atan2(delta.x).to_degrees() + 90.0;
+            *angle_deg = crate::det_math::atan2(delta.y, delta.x).to_degrees() + 90.0;
             if delta == Point::new(0.0, 0.0) {
                 *angle_deg = 180.0;
             }
@@ -307,7 +307,7 @@ impl Flight {
             direction_from_angle_deg(*angle_deg),
             REMOTE_ACCELERATION * max,
         );
-        let length = self.step.x.hypot(self.step.y);
+        let length = crate::det_math::hypot(self.step.x, self.step.y);
         if length > max {
             self.step = Point::new(0.0, 0.0).offset(self.step, max / length);
         }
@@ -329,9 +329,9 @@ impl Flight {
             let delta = self.position.offset(start, -1.0);
             if let Some(contact) = first_contact(tanks, start, delta, maze.scale(), shot) {
                 self.position = start.offset(delta, contact.time);
-                let incoming = self.step.y.atan2(self.step.x).to_degrees() + 90.0;
+                let incoming = crate::det_math::atan2(self.step.y, self.step.x).to_degrees() + 90.0;
                 contact.resolve(tanks, self.position, &mut self.step);
-                let outgoing = self.step.y.atan2(self.step.x).to_degrees() + 90.0;
+                let outgoing = crate::det_math::atan2(self.step.y, self.step.x).to_degrees() + 90.0;
                 *angle_deg = incoming + outgoing - *angle_deg;
             }
         }

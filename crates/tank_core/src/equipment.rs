@@ -325,7 +325,7 @@ pub(crate) fn repulsion(
         Equipment::ElToro(toro) => {
             let [a, b] = toro.horns.unwrap_or_else(|| horns(tank, scale));
             let side = b.offset(a, -1.0);
-            let half_width = side.x.hypot(side.y) / 2.0;
+            let half_width = crate::det_math::hypot(side.x, side.y) / 2.0;
             let side = Point::new(side.x / (2.0 * half_width), side.y / (2.0 * half_width));
             let forward = Point::new(side.y, -side.x);
             let front = a.offset(b.offset(a, -1.0), 0.5);

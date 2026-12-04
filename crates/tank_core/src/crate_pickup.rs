@@ -63,7 +63,7 @@ impl CratePickup {
 
     fn touches(&self, tank: &Tank) -> bool {
         let bounds = tank.world_aabb();
-        let (sin, cos) = self.view.angle_deg.to_radians().sin_cos();
+        let (sin, cos) = crate::det_math::sin_cos(self.view.angle_deg.to_radians());
         let r = CRATE_HALF_SIZE * self.view.scale;
         [-r, r].into_iter().any(|x| {
             [-r, r].into_iter().any(|y| {

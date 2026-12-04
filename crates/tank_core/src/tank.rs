@@ -303,7 +303,7 @@ const HULL_BOUND_LOCAL_RADIUS: f64 = 55.0;
 
 #[inline]
 fn right_from_angle_deg(angle_deg: f64) -> Point {
-    let (sin, cos) = angle_deg.to_radians().sin_cos();
+    let (sin, cos) = crate::det_math::sin_cos(angle_deg.to_radians());
     Point::new(cos, sin)
 }
 
@@ -791,7 +791,7 @@ impl Tank {
 
     fn movement_direction(&self, offset: f64) -> Point {
         let angle = (self.pose.angle_deg + offset) * std::f64::consts::PI / 180.0;
-        Point::new(angle.cos(), angle.sin())
+        Point::new(crate::det_math::cos(angle), crate::det_math::sin(angle))
     }
 
     fn prevent_corner_stick(&mut self, walls: &impl WallHitQuery, reverse: f64) {

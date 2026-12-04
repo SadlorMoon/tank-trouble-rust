@@ -3,3 +3,10 @@ name = "tank_core"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.66"
+
+[features]
+default = ["deterministic-math"]
+deterministic-math = ["dep:libm"]
+
+[dependencies]
+libm = { version = "0.2", optional = true }
