@@ -7,7 +7,7 @@ use std::fmt::Write;
 use tank_core::config::TICK_HZ;
 use tank_core::{
     EquipmentSnapshot, Point, ProjectileKind, RenderSnapshot, RoundPhase, TankId, TankInput,
-    ToroPhase, WeaponKind,
+    TeamPing, TeamPingKind, ToroPhase, WeaponKind,
 };
 
 /// Bot SDK 观测协议版本号（v2: 折线共线拐点简化 + 完整人类可见战术字段 + 回合元信息）。
@@ -406,17 +406,29 @@ impl PreparedTickObservation {
             write_simplified_polyline(suf, &d.points, 0.2);
             suf.push('}');
         }
-        suf.push_str("]}");
+        suf.push_str("],\"team_pings\":[");
     }
 
-    /// 写入指定席位的完整 JSON 观测行到复用缓冲 `out`。
+    /// 写入指定席位的完整 JSON 观测行到复用缓冲 `out`（不含队内信号）。
     pub fn encode_into(&self, snapshot: &RenderSnapshot, slot: TankId, out: &mut String) {
+        self.encode_into_with_pings(snapshot, slot, &[], out);
+    }
+
+    /// 写入指定席位的完整 JSON 观测行（自动按队伍隔离过滤 `team_pings`，仅下发同队队友信号）。
+    pub fn encode_into_with_pings(
+        &self,
+        snapshot: &RenderSnapshot,
+        slot: TankId,
+        team_pings: &[TeamPing],
+        out: &mut String,
+    ) {
         out.clear();
         let estimated = self.prefix_before_self.len()
             + 4
             + self.middle_before_mines.len()
             + self.shared_mines.as_ref().map_or(128, String::len)
-            + self.suffix_after_mines.len();
+            + self.suffix_after_mines.len()
+            + 128;
         if out.capacity() < estimated {
             out.reserve(estimated - out.len());
         }
@@ -428,11 +440,46 @@ impl PreparedTickObservation {
             None => write_mines_for_slot(out, snapshot, slot),
         }
         out.push_str(&self.suffix_after_mines);
+        if let Some(my_team) = snapshot.tanks().get(slot).and_then(|t| t.team) {
+            let mut first = true;
+            for p in team_pings {
+                if p.team != my_team || p.sender == slot {
+                    continue;
+                }
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                let _ = write!(
+                    out,
+                    "{{\"sender\":{},\"tick\":{},\"kind\":\"{}\"",
+                    p.sender,
+                    p.tick,
+                    p.kind.as_str()
+                );
+                if let TeamPingKind::Focus { target } = p.kind {
+                    let _ = write!(out, ",\"target\":{target}");
+                }
+                let _ = write!(out, ",\"x\":{:.1},\"y\":{:.1}}}", p.position.x, p.position.y);
+            }
+        }
+        out.push_str("]}");
     }
 
     pub fn encode_for(&self, snapshot: &RenderSnapshot, slot: TankId) -> String {
         let mut s = String::new();
         self.encode_into(snapshot, slot, &mut s);
+        s
+    }
+
+    pub fn encode_for_with_pings(
+        &self,
+        snapshot: &RenderSnapshot,
+        slot: TankId,
+        team_pings: &[TeamPing],
+    ) -> String {
+        let mut s = String::new();
+        self.encode_into_with_pings(snapshot, slot, team_pings, &mut s);
         s
     }
 }
@@ -462,12 +509,146 @@ fn parse_bool_or_one(bytes: &[u8], i: usize) -> bool {
     false
 }
 
-/// 解析动作行并提取可选的 `"tick": N` 字段（零堆分配单遍字节扫描）。
-pub fn parse_action_with_tick(line: &str) -> (Option<u64>, TankInput) {
+/// 外部 Bot 动作回复中可选附带的标准队内战术信号（仅 5 种公开语义，无私有载荷）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParsedPing {
+    pub kind: TeamPingKind,
+    pub position: Point,
+}
+
+fn parse_f64_at(bytes: &[u8], start: usize) -> Option<(f64, usize)> {
+    let mut j = start;
+    if j < bytes.len() && (bytes[j] == b'-' || bytes[j] == b'+') {
+        j += 1;
+    }
+    let mut any_digit = false;
+    while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+        if bytes[j].is_ascii_digit() {
+            any_digit = true;
+        }
+        j += 1;
+    }
+    if !any_digit {
+        return None;
+    }
+    let s = std::str::from_utf8(&bytes[start..j]).ok()?;
+    let val = s.parse::<f64>().ok()?;
+    val.is_finite().then_some((val, j))
+}
+
+fn parse_ping_object(bytes: &[u8], start: usize) -> Option<(ParsedPing, usize)> {
+    if bytes.get(start) != Some(&b'{') {
+        return None;
+    }
+    let mut end = start + 1;
+    let mut depth = 1usize;
+    while end < bytes.len() && depth > 0 {
+        match bytes[end] {
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            _ => {}
+        }
+        end += 1;
+    }
+    let slice = &bytes[start + 1..end.saturating_sub(1)];
+    let mut kind_str: Option<&[u8]> = None;
+    let mut target: Option<usize> = None;
+    let mut x = 0.0_f64;
+    let mut y = 0.0_f64;
+    let mut i = 0usize;
+    while i < slice.len() {
+        if slice[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let ks = i + 1;
+        let mut ke = ks;
+        while ke < slice.len() && slice[ke] != b'"' {
+            ke += 1;
+        }
+        if ke >= slice.len() {
+            break;
+        }
+        let key = &slice[ks..ke];
+        let colon = skip_ws(slice, ke + 1);
+        if colon >= slice.len() || slice[colon] != b':' {
+            i = ke + 1;
+            continue;
+        }
+        let vs = skip_ws(slice, colon + 1);
+        match key {
+            b"kind" => {
+                if slice.get(vs) == Some(&b'"') {
+                    let s0 = vs + 1;
+                    let mut s1 = s0;
+                    while s1 < slice.len() && slice[s1] != b'"' {
+                        s1 += 1;
+                    }
+                    kind_str = Some(&slice[s0..s1]);
+                    i = (s1 + 1).min(slice.len());
+                } else {
+                    i = vs;
+                }
+            }
+            b"target" => {
+                let mut j = vs;
+                let mut acc = 0usize;
+                let mut any = false;
+                while j < slice.len() && slice[j].is_ascii_digit() {
+                    any = true;
+                    acc = acc.saturating_mul(10).saturating_add((slice[j] - b'0') as usize);
+                    j += 1;
+                }
+                if any {
+                    target = Some(acc);
+                }
+                i = j;
+            }
+            b"x" => {
+                if let Some((v, next)) = parse_f64_at(slice, vs) {
+                    x = v;
+                    i = next;
+                } else {
+                    i = vs;
+                }
+            }
+            b"y" => {
+                if let Some((v, next)) = parse_f64_at(slice, vs) {
+                    y = v;
+                    i = next;
+                } else {
+                    i = vs;
+                }
+            }
+            _ => {
+                i = vs;
+            }
+        }
+    }
+    let kind = match kind_str? {
+        b"focus" => TeamPingKind::Focus { target: target? },
+        b"hold_line" => TeamPingKind::HoldLine,
+        b"take_crate" => TeamPingKind::TakeCrate,
+        b"mine_warning" => TeamPingKind::MineWarning,
+        b"retreat" => TeamPingKind::Retreat,
+        _ => return None,
+    };
+    Some((
+        ParsedPing {
+            kind,
+            position: Point::new(x, y),
+        },
+        end,
+    ))
+}
+
+/// 解析动作行，提取可选 `"tick": N`、5 键布尔输入以及可选标准 `"ping": {...}`（零堆分配）。
+pub fn parse_action_with_tick_and_ping(line: &str) -> (Option<u64>, TankInput, Option<ParsedPing>) {
     let bytes = line.as_bytes();
     let len = bytes.len();
     let mut tick: Option<u64> = None;
     let mut input = TankInput::default();
+    let mut ping: Option<ParsedPing> = None;
     let mut i = 0usize;
 
     while i < len {
@@ -531,11 +712,25 @@ pub fn parse_action_with_tick(line: &str) -> (Option<u64>, TankInput) {
                 input.fire |= parse_bool_or_one(bytes, val_start);
                 i = val_start;
             }
+            b"ping" => {
+                if let Some((parsed, next)) = parse_ping_object(bytes, val_start) {
+                    ping = Some(parsed);
+                    i = next;
+                } else {
+                    i = val_start;
+                }
+            }
             _ => {
                 i = val_start;
             }
         }
     }
+    (tick, input, ping)
+}
+
+/// 解析动作行并提取可选的 `"tick": N` 字段（零堆分配单遍字节扫描）。
+pub fn parse_action_with_tick(line: &str) -> (Option<u64>, TankInput) {
+    let (tick, input, _) = parse_action_with_tick_and_ping(line);
     (tick, input)
 }
 
@@ -619,5 +814,51 @@ mod tests {
         assert!(rs.contains("\"timeout_ms\":25"));
         let re = encode_round_end(1, 320, &[2, 1, 0, 0]);
         assert_eq!(re, r#"{"type":"round_end","round":1,"tick":320,"scores":[2,1,0,0]}"#);
+    }
+
+    #[test]
+    fn encodes_team_pings_isolated_and_parses_optional_ping() {
+        let mut opts = tank_core::BattleOptions::arena(4);
+        opts.teams[0] = Some(1);
+        opts.teams[1] = Some(1);
+        opts.teams[2] = Some(2);
+        opts.teams[3] = Some(2);
+        let maze = tank_core::MazeOptions::for_arena(4);
+        let battle =
+            tank_core::Battle::new_random_round_with_options(4, opts, Some(maze), 77).unwrap();
+        let snap = battle.snapshot();
+        let prepared = PreparedTickObservation::from_snapshot(&snap);
+        let pings = [
+            TeamPing {
+                sender: 0,
+                team: 1,
+                tick: 5,
+                kind: TeamPingKind::MineWarning,
+                position: Point::new(88.5, 42.0),
+            },
+            TeamPing {
+                sender: 2,
+                team: 2,
+                tick: 5,
+                kind: TeamPingKind::Focus { target: 0 },
+                position: Point::new(10.0, 20.0),
+            },
+        ];
+        // slot 1（队 1）只能看到队友 0 的 mine_warning，看不到敌队 2 的 focus
+        let obs1 = prepared.encode_for_with_pings(&snap, 1, &pings);
+        assert!(obs1.contains("\"kind\":\"mine_warning\""));
+        assert!(!obs1.contains("\"kind\":\"focus\""));
+        // slot 0（发送者本人）不回显自己发出的 ping
+        let obs0 = prepared.encode_for_with_pings(&snap, 0, &pings);
+        assert!(obs0.contains("\"team_pings\":[]"));
+
+        let (t, inp, parsed_ping) = parse_action_with_tick_and_ping(
+            r#"{"tick":19,"f":1,"s":0,"ping":{"kind":"focus","target":3,"x":123.5,"y":45.0}}"#,
+        );
+        assert_eq!(t, Some(19));
+        assert!(inp.forward && !inp.fire);
+        let pp = parsed_ping.expect("ping parsed");
+        assert_eq!(pp.kind, TeamPingKind::Focus { target: 3 });
+        assert_eq!(pp.position, Point::new(123.5, 45.0));
     }
 }

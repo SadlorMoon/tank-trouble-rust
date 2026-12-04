@@ -536,6 +536,55 @@ impl Threats {
             })
     }
 
+    /// 吸收队友通过 `TeamPingKind::MineWarning` 上报的隐身地雷位置，提前规避误踩。
+    pub(crate) fn add_team_mine_warnings(
+        &mut self,
+        maze: &Maze,
+        tank: &TankSnapshot,
+        team_pings: &[tank_core::TeamPing],
+    ) {
+        let Some(my_team) = tank.team else {
+            return;
+        };
+        let scale = maze.scale();
+        let center = tank.pose.position;
+        let reach = scale * (FORWARD_SPEED / 50.0 * DODGE_TICKS as f64 + 1.0);
+        let mut added = false;
+        for ping in team_pings {
+            if ping.team != my_team
+                || ping.sender == tank.id
+                || !matches!(ping.kind, tank_core::TeamPingKind::MineWarning)
+            {
+                continue;
+            }
+            if distance(center, ping.position) > reach {
+                continue;
+            }
+            if self
+                .mines
+                .iter()
+                .any(|m| distance(m.position, ping.position) < scale * 0.35)
+            {
+                continue;
+            }
+            self.mines.push(MineSnapshot {
+                owner: ping.sender,
+                position: ping.position,
+                angle_deg: 0.0,
+                trigger_radius: scale * 0.56,
+                opacity: 1.0,
+                settled: true,
+                armed: true,
+                deadly_delay: 0,
+                detonation_left: None,
+            });
+            added = true;
+        }
+        if added {
+            self.max_threat_tick = usize::MAX;
+        }
+    }
+
     pub(crate) fn observe_opt_world(
         maze: &Maze,
         snapshot: &RenderSnapshot,

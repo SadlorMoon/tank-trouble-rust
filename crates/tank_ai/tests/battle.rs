@@ -889,3 +889,160 @@ fn laser_laikas_do_not_freeze_dodging_through_a_wall() {
         "laser Laikas stalled across a wall: moved0={moved0:.1}, moved1={moved1:.1}, scale={scale:.1}"
     );
 }
+
+#[test]
+fn team_laika_holds_fire_when_teammate_blocks_shot_line() {
+    // 笔直走廊：[红队0(开火者)] -> [红队1(队友挡在中间)] -> [蓝队2(敌人)]
+    // 全友伤模式下，红队0面对正前方的队友1必须禁射，不能穿队友背心开火。
+    let maze = Maze::from_passages(
+        6,
+        1,
+        &[
+            (Cell::new(0, 0), Cell::new(1, 0)),
+            (Cell::new(1, 0), Cell::new(2, 0)),
+            (Cell::new(2, 0), Cell::new(3, 0)),
+            (Cell::new(3, 0), Cell::new(4, 0)),
+            (Cell::new(4, 0), Cell::new(5, 0)),
+        ],
+    )
+    .unwrap();
+    let s = maze.scale();
+    let mut opts = tank_core::BattleOptions::arena(3);
+    opts.teams[0] = Some(1);
+    opts.teams[1] = Some(1);
+    opts.teams[2] = Some(2);
+    let spawns = [
+        TankPose::new(Point::new(0.5 * s, 0.5 * s), 90.0),
+        TankPose::new(Point::new(2.2 * s, 0.5 * s), 90.0),
+        TankPose::new(Point::new(4.5 * s, 0.5 * s), 270.0),
+    ];
+    let mut battle = Battle::new_with_options(maze, opts, &spawns).unwrap();
+    let mut laika0 = LaikaBot::new(0, opts.battle);
+    let idle = TankInput::default();
+    for tick in 0..50 {
+        let snap = battle.snapshot();
+        let inp0 = laika0.input(battle.maze(), &snap);
+        if tick == 0 {
+            assert!(
+                !inp0.fire,
+                "tick 0: team Laika pointing straight at teammate's back must hold fire"
+            );
+        }
+        let report = battle.step(&[inp0, idle, idle]).unwrap();
+        assert!(
+            report.hits.iter().all(|h| h.victim != 1),
+            "tick {tick}: teammate should never be friendly-fired"
+        );
+    }
+    assert!(
+        battle.tanks()[1].is_alive(),
+        "teammate must remain alive (0 friendly fire)"
+    );
+}
+
+#[test]
+fn team_laika_withholds_frag_detonation_near_teammate() {
+    // 笔直走廊中，红队0放出破片弹飞向蓝队2；当破片弹同时靠近红队队友1与敌人2时，
+    // 红队0绝不应手动引爆把队友一起炸死。
+    let maze = Maze::from_passages(
+        6,
+        1,
+        &[
+            (Cell::new(0, 0), Cell::new(1, 0)),
+            (Cell::new(1, 0), Cell::new(2, 0)),
+            (Cell::new(2, 0), Cell::new(3, 0)),
+            (Cell::new(3, 0), Cell::new(4, 0)),
+            (Cell::new(4, 0), Cell::new(5, 0)),
+        ],
+    )
+    .unwrap();
+    let s = maze.scale();
+    let mut opts = tank_core::BattleOptions::arena(3);
+    opts.teams[0] = Some(1);
+    opts.teams[1] = Some(1);
+    opts.teams[2] = Some(2);
+    let spawns = [
+        TankPose::new(Point::new(0.5 * s, 0.5 * s), 90.0),
+        TankPose::new(Point::new(4.2 * s, 0.5 * s), 90.0),
+        TankPose::new(Point::new(5.4 * s, 0.5 * s), 270.0),
+    ];
+    let mut battle = Battle::new_with_options(maze, opts, &spawns).unwrap();
+    assert!(battle.debug_set_weapon(0, WeaponKind::Frag));
+    let fire = TankInput {
+        fire: true,
+        ..TankInput::default()
+    };
+    let idle = TankInput::default();
+    // 强制发射一颗破片弹，让它飞到安全远离发射者但贴近队友1的位置
+    battle.step(&[fire, idle, idle]).unwrap();
+    for _ in 0..22 {
+        battle.step(&[idle, idle, idle]).unwrap();
+    }
+    let snap = battle.snapshot();
+    assert!(
+        snap.projectiles()
+            .iter()
+            .any(|p| p.owner == 0 && p.kind == tank_core::ProjectileKind::FragBomb),
+        "frag bomb should still be in flight near ally"
+    );
+    let mut laika0 = LaikaBot::new(0, opts.battle);
+    let decision = laika0.input(battle.maze(), &snap);
+    assert!(
+        !decision.fire,
+        "team Laika must not manually detonate FragBomb while teammate is inside blast zone"
+    );
+}
+
+#[test]
+fn team_laika_3v3_emits_and_consumes_team_pings_cleanly() {
+    let mut opts = tank_core::BattleOptions::arena(6);
+    for i in 0..3 {
+        opts.teams[i] = Some(1);
+        opts.teams[i + 3] = Some(2);
+    }
+    let maze_opts = tank_core::MazeOptions::for_arena(6);
+    let mut battle =
+        Battle::new_random_round_with_options(6, opts, Some(maze_opts), 2026).unwrap();
+    let mut bots: Vec<LaikaBot> = (0..6)
+        .map(|slot| LaikaBot::new(slot, opts.battle).with_round_start_pause())
+        .collect();
+    let mut world = tank_ai::WorldThreats::new();
+    let mut board = tank_core::TeamPingBoard::new();
+    let mut total_pings = 0usize;
+    let mut friendly_kills = 0usize;
+    let mut enemy_kills = 0usize;
+    for _ in 0..500 {
+        let snap = battle.snapshot();
+        board.sync(snap.round_number(), snap.tick());
+        world.update(battle.maze(), &snap);
+        let active = board.all().to_vec();
+        let mut inputs = [TankInput::default(); 6];
+        for slot in 0..6 {
+            inputs[slot] = bots[slot].input_with_world_and_pings(
+                battle.maze(),
+                &snap,
+                Some(&world),
+                &active,
+            );
+            if let Some(ping) = bots[slot].pending_ping() {
+                total_pings += 1;
+                board.push(ping);
+            }
+        }
+        let report = battle.step(&inputs).unwrap();
+        for hit in &report.hits {
+            if hit.owner != hit.victim {
+                if opts.teams[hit.owner] == opts.teams[hit.victim] {
+                    friendly_kills += 1;
+                } else {
+                    enemy_kills += 1;
+                }
+            }
+        }
+    }
+    assert!(total_pings > 0, "team Laikas should emit standard TeamPings");
+    assert!(
+        enemy_kills >= friendly_kills,
+        "team Laikas should score against enemies without excessive friendly fire (enemy={enemy_kills}, friendly={friendly_kills})"
+    );
+}

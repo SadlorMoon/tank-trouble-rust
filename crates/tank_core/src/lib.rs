@@ -16,6 +16,7 @@ pub mod rng;
 pub mod snapshot;
 pub mod special;
 pub mod tank;
+pub mod team_ping;
 pub mod weapon;
 
 pub use battle::{Battle, BattleError, Hit, RoundPhase, TickReport};
@@ -28,6 +29,7 @@ pub use rl_obs::{encode_observation, RL_OBS_DIM};
 pub use rng::{GameRng, SplitMix64};
 pub use snapshot::{BulletSnapshot, RenderSnapshot, TankSnapshot};
 pub use tank::{CollisionPoints, Tank, TankId, TankInput, TankPose};
+pub use team_ping::{TeamPing, TeamPingBoard, TeamPingKind};
 
 pub use crate_pickup::CrateSnapshot;
 pub use equipment::{EquipmentKind, EquipmentSnapshot, ShieldImpact, ToroPhase, ToroTrail};

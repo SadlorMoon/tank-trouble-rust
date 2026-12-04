@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use tank_ai::{LaikaBot, WorldThreats};
 use tank_arena::replay_io::{ArenaReplay, MatchTelemetry};
-use tank_arena::subprocess::{decide_batch, SubprocessBot};
-use tank_core::{Battle, BattleOptions, Hit, MazeOptions, TankInput, MAX_TANKS};
+use tank_arena::subprocess::{decide_batch_with_pings, SubprocessBot};
+use tank_core::{Battle, BattleOptions, Hit, MazeOptions, TankInput, TeamPingBoard, MAX_TANKS};
 
 struct MatchConfig {
     tank_count: usize,
@@ -16,6 +16,7 @@ struct MatchConfig {
     delay_ticks: usize,
     timeout_ms: u64,
     bot_cmds: Vec<String>,
+    teams: [Option<u8>; MAX_TANKS],
 }
 
 struct MatchOutcome {
@@ -29,7 +30,8 @@ struct MatchOutcome {
 
 fn run_match(cfg: &MatchConfig, seed: u64, record_replay: bool) -> MatchOutcome {
     let maze_opts = MazeOptions::for_arena(cfg.tank_count);
-    let battle_opts = BattleOptions::arena(cfg.tank_count);
+    let mut battle_opts = BattleOptions::arena(cfg.tank_count);
+    battle_opts.teams = cfg.teams;
     let mut battle = Battle::new_random_round_with_options(
         cfg.tank_count,
         battle_opts,
@@ -63,10 +65,11 @@ fn run_match(cfg: &MatchConfig, seed: u64, record_replay: bool) -> MatchOutcome 
     let mut telemetry = MatchTelemetry::new(bot_names.clone());
     let max_ticks = cfg.rounds * 2000;
 
-    // 双缓冲复用 RenderSnapshot、WorldThreats、inputs 与 hits，消除无头主循环稳态堆分配
+    // 双缓冲复用 RenderSnapshot、WorldThreats、TeamPingBoard、inputs 与 hits，消除无头主循环稳态堆分配
     let mut snapshot = battle.snapshot();
     let mut next_snapshot = battle.snapshot();
     let mut world_threats = WorldThreats::new();
+    let mut ping_board = TeamPingBoard::new();
     let has_laika = laika_bots.iter().any(Option::is_some);
     let mut inputs = vec![TankInput::default(); cfg.tank_count];
     let mut hits: Vec<Hit> = Vec::new();
@@ -76,15 +79,32 @@ fn run_match(cfg: &MatchConfig, seed: u64, record_replay: bool) -> MatchOutcome 
         if battle.round_number() > cfg.rounds {
             break;
         }
-        let ext_inputs = decide_batch(&mut ext_bots, &snapshot, cfg.timeout_ms);
+        ping_board.sync(snapshot.round_number(), snapshot.tick());
+        let active_pings = ping_board.all().to_vec();
+        let ext_inputs =
+            decide_batch_with_pings(&mut ext_bots, &snapshot, cfg.timeout_ms, &active_pings);
         if has_laika {
             world_threats.update(battle.maze(), &snapshot);
         }
         for slot in 0..cfg.tank_count {
             inputs[slot] = if let Some(inp) = ext_inputs[slot] {
+                if let Some(ext) = ext_bots[slot].as_mut() {
+                    if let Some(ping) = ext.take_pending_ping(&snapshot) {
+                        ping_board.push(ping);
+                    }
+                }
                 inp
             } else if let Some(bot) = laika_bots[slot].as_mut() {
-                bot.input_with_world(battle.maze(), &snapshot, &world_threats)
+                let inp = bot.input_with_world_and_pings(
+                    battle.maze(),
+                    &snapshot,
+                    Some(&world_threats),
+                    &active_pings,
+                );
+                if let Some(ping) = bot.pending_ping() {
+                    ping_board.push(ping);
+                }
+                inp
             } else {
                 TankInput::default()
             };
@@ -132,6 +152,7 @@ fn main() {
     let mut delay_ticks = 0usize;
     let mut timeout_ms = 25u64;
     let mut bot_cmds: Vec<String> = Vec::new();
+    let mut teams: [Option<u8>; MAX_TANKS] = [None; MAX_TANKS];
     let mut replay_path: Option<PathBuf> = None;
     let mut telemetry_path: Option<PathBuf> = None;
 
@@ -173,6 +194,15 @@ fn main() {
                 bot_cmds.push(args[i + 1].clone());
                 i += 2;
             }
+            "--teams" if i + 1 < args.len() => {
+                for (slot, part) in args[i + 1].split(',').take(MAX_TANKS).enumerate() {
+                    teams[slot] = match part.trim().parse::<u8>() {
+                        Ok(t) if (1..=4).contains(&t) => Some(t),
+                        _ => None,
+                    };
+                }
+                i += 2;
+            }
             "--replay" if i + 1 < args.len() => {
                 replay_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
@@ -191,6 +221,7 @@ fn main() {
         delay_ticks,
         timeout_ms,
         bot_cmds,
+        teams,
     };
 
     if !batch_seeds.is_empty() {

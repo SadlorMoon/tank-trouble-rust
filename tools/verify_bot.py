@@ -122,6 +122,15 @@ def make_tick(round_num: int, tick: int) -> dict[str, Any]:
                 "points": [[225.0, 125.0], [0.0, 125.0]],
             }
         ],
+        "team_pings": [
+            {
+                "sender": 2,
+                "tick": max(0, tick - 1),
+                "kind": "mine_warning",
+                "x": 120.0,
+                "y": 140.0,
+            }
+        ],
     }
 
 

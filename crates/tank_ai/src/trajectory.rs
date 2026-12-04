@@ -172,6 +172,7 @@ pub(crate) struct FireControl<'a> {
     shooter: &'a TankSnapshot,
     shooter_radius: f64,
     targets: Vec<TargetTrack<'a>>,
+    allies: Vec<TargetTrack<'a>>,
     spec: LaunchSpec,
     delay: u32,
 }
@@ -187,6 +188,7 @@ impl<'a> FireControl<'a> {
         maze: &'a Maze,
         shooter: &'a TankSnapshot,
         targets: &[Target<'a>],
+        allies: &[Target<'a>],
         gatling_held: u32,
     ) -> Option<Self> {
         let spec = LaunchSpec::for_weapon(shooter.weapon)?;
@@ -195,20 +197,28 @@ impl<'a> FireControl<'a> {
         } else {
             0
         };
-        Some(Self {
-            maze,
-            shooter,
-            shooter_radius: shooter.tank_scale * 75.0,
-            spec,
-            delay,
-            targets: targets
+        let build_tracks = |slice: &[Target<'a>]| -> Vec<TargetTrack<'a>> {
+            slice
                 .iter()
                 .map(|target| TargetTrack {
                     tank: target.tank,
                     positions: target.positions(maze),
                     radius: target.tank.tank_scale * 75.0,
                 })
-                .collect(),
+                .collect()
+        };
+        Some(Self {
+            maze,
+            shooter,
+            shooter_radius: shooter.tank_scale * 75.0,
+            spec,
+            delay,
+            targets: build_tracks(targets),
+            allies: if allies.is_empty() {
+                Vec::new()
+            } else {
+                build_tracks(allies)
+            },
         })
     }
 
@@ -244,10 +254,22 @@ impl<'a> FireControl<'a> {
         for i in 0..steps {
             let from = flight.position;
             flight.advance(self.maze, steps - i, true);
-            if i >= self.spec.grace_steps
-                && hit_fraction(self.shooter, pose, from, flight.position).is_some()
-            {
-                return true;
+            if i >= self.spec.grace_steps {
+                let to = flight.position;
+                if hit_fraction(self.shooter, pose, from, to).is_some() {
+                    return true;
+                }
+                if !self.allies.is_empty() {
+                    let tick = self.delay as usize + i / self.spec.substeps + 1;
+                    let lead_idx = tick.min(LEAD_TICKS);
+                    for ally in &self.allies {
+                        let apos = ally.positions[lead_idx];
+                        let ally_pose = TankPose::new(apos, ally.tank.pose.angle_deg);
+                        if hit_fraction(ally.tank, ally_pose, from, to).is_some() {
+                            return true;
+                        }
+                    }
+                }
             }
         }
         false
@@ -323,11 +345,47 @@ impl<'a> FireControl<'a> {
                 if own_hit.is_some() {
                     return Shot::SelfHit;
                 }
+                if !self.allies.is_empty() {
+                    let tick = self.delay as usize + step / self.spec.substeps + 1;
+                    let lead_idx = tick.min(LEAD_TICKS);
+                    for ally in &self.allies {
+                        let apos = ally.positions[lead_idx];
+                        if apos.x + ally.radius < seg_min_x
+                            || apos.x - ally.radius > seg_max_x
+                            || apos.y + ally.radius < seg_min_y
+                            || apos.y - ally.radius > seg_max_y
+                        {
+                            continue;
+                        }
+                        let ally_pose = TankPose::new(apos, ally.tank.pose.angle_deg);
+                        if hit_fraction(ally.tank, ally_pose, from, to).is_some() {
+                            return Shot::SelfHit;
+                        }
+                    }
+                }
                 continue;
             }
             let tick = self.delay as usize + step / self.spec.substeps + 1;
             let lead_idx = tick.min(LEAD_TICKS);
-            let mut first = own_hit.map(|time| (time, self.shooter.id));
+            let mut first = own_hit.map(|time| (time, self.shooter.id, true));
+            if !self.allies.is_empty() {
+                for ally in &self.allies {
+                    let apos = ally.positions[lead_idx];
+                    if apos.x + ally.radius < seg_min_x
+                        || apos.x - ally.radius > seg_max_x
+                        || apos.y + ally.radius < seg_min_y
+                        || apos.y - ally.radius > seg_max_y
+                    {
+                        continue;
+                    }
+                    let ally_pose = TankPose::new(apos, ally.tank.pose.angle_deg);
+                    if let Some(time) = hit_fraction(ally.tank, ally_pose, from, to) {
+                        if first.map_or(true, |hit| (time, ally.tank.id) < (hit.0, hit.1)) {
+                            first = Some((time, ally.tank.id, true));
+                        }
+                    }
+                }
+            }
             for track in &self.targets {
                 let tpos = track.positions[lead_idx];
                 if tpos.x + track.radius < seg_min_x
@@ -339,18 +397,25 @@ impl<'a> FireControl<'a> {
                 }
                 let target = TankPose::new(tpos, track.tank.pose.angle_deg);
                 if let Some(time) = hit_fraction(track.tank, target, from, to) {
-                    if first.map_or(true, |hit| (time, track.tank.id) < hit) {
-                        first = Some((time, track.tank.id));
+                    if first.map_or(true, |hit| (time, track.tank.id) < (hit.0, hit.1)) {
+                        first = Some((time, track.tank.id, false));
                     }
                 }
             }
-            if let Some((time, victim)) = first {
-                if victim == self.shooter.id {
+            if let Some((time, _victim, is_friendly)) = first {
+                if is_friendly {
                     return Shot::SelfHit;
                 }
                 let contact = offset(from, delta(to, from), time);
                 if self.shooter.weapon == WeaponKind::Frag {
-                    return if !frag_owner_safe(self.maze, contact, self.shooter, pose) {
+                    let allies_safe = self.allies.iter().all(|ally| {
+                        let ally_pose =
+                            TankPose::new(ally.positions[lead_idx], ally.tank.pose.angle_deg);
+                        frag_owner_safe(self.maze, contact, ally.tank, ally_pose)
+                    });
+                    return if !frag_owner_safe(self.maze, contact, self.shooter, pose)
+                        || !allies_safe
+                    {
                         Shot::SelfHit
                     } else {
                         Shot::Enemy(tick as f64)
@@ -476,12 +541,16 @@ pub(crate) fn ready_to_detonate(
     tank: &TankSnapshot,
     pose: TankPose,
     targets: &[Target<'_>],
+    allies: &[Target<'_>],
     projectiles: &[ProjectileSnapshot],
 ) -> bool {
     projectiles.iter().any(|flight| {
         flight.owner == tank.id
             && flight.kind == ProjectileKind::FragBomb
             && frag_owner_safe(maze, flight.position, tank, pose)
+            && allies
+                .iter()
+                .all(|ally| frag_owner_safe(maze, flight.position, ally.tank, ally.tank.pose))
             && targets
                 .iter()
                 .any(|target| blast_reaches(maze, flight.position, target.tank.pose.position))

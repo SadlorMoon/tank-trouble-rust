@@ -8,11 +8,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use tank_core::{RenderSnapshot, TankId, TankInput};
+use tank_core::{RenderSnapshot, TankId, TankInput, TeamPing};
 
 use crate::protocol::{
-    encode_round_end, encode_round_start_with_meta, parse_action_with_tick,
-    PreparedTickObservation, RoundStartMeta,
+    encode_round_end, encode_round_start_with_meta, parse_action_with_tick_and_ping,
+    ParsedPing, PreparedTickObservation, RoundStartMeta,
 };
 
 const STDERR_TAIL_LIMIT: usize = 20;
@@ -31,6 +31,7 @@ pub struct SubprocessBot {
     last_round: u64,
     last_sent_round_tick: Option<(u64, u64)>,
     last_action: TankInput,
+    last_ping: Option<ParsedPing>,
     pub timeouts: u64,
     pub stale_replies: u64,
 }
@@ -104,6 +105,7 @@ impl SubprocessBot {
             last_round: 0,
             last_sent_round_tick: None,
             last_action: TankInput::default(),
+            last_ping: None,
             timeouts: 0,
             stale_replies: 0,
         })
@@ -136,14 +138,24 @@ impl SubprocessBot {
         self.send_prepared_observation(snapshot, &prepared)
     }
 
-    /// 复用本帧预序列化公共段落，向子进程异步写入本帧观测。
-    ///
-    /// 内置严格单调 `(round, tick)` 守卫：即使未来接入带 Rollback 的远程联机桥接层，
-    /// 外部无状态 Bot 也绝不会收到回滚倒退或重复的同一 tick。
+    /// 复用本帧预序列化公共段落，向子进程异步写入本帧观测（不含队内信号）。
     pub fn send_prepared_observation(
         &mut self,
         snapshot: &RenderSnapshot,
         prepared: &PreparedTickObservation,
+    ) -> Option<u64> {
+        self.send_prepared_observation_with_pings(snapshot, prepared, &[])
+    }
+
+    /// 复用本帧预序列化公共段落并附带按队隔离的 `team_pings`，向子进程异步写入本帧观测。
+    ///
+    /// 内置严格单调 `(round, tick)` 守卫：即使未来接入带 Rollback 的远程联机桥接层，
+    /// 外部无状态 Bot 也绝不会收到回滚倒退或重复的同一 tick。
+    pub fn send_prepared_observation_with_pings(
+        &mut self,
+        snapshot: &RenderSnapshot,
+        prepared: &PreparedTickObservation,
+        team_pings: &[TeamPing],
     ) -> Option<u64> {
         let round = snapshot.round_number();
         let tick = snapshot.tick();
@@ -161,6 +173,7 @@ impl SubprocessBot {
             self.last_round = round;
             self.last_sent_round_tick = None;
             self.last_action = TankInput::default();
+            self.last_ping = None;
             self.obs_queue.clear();
             // 清空上一回合遗留在通道里的迟到回复
             while self.rx.try_recv().is_ok() {}
@@ -178,14 +191,14 @@ impl SubprocessBot {
         }
         self.last_sent_round_tick = Some((round, tick));
         if self.delay_ticks == 0 {
-            prepared.encode_into(snapshot, self.slot, &mut self.scratch_obs);
+            prepared.encode_into_with_pings(snapshot, self.slot, team_pings, &mut self.scratch_obs);
             if writeln!(self.stdin, "{}", self.scratch_obs).is_err() || self.stdin.flush().is_err()
             {
                 return None;
             }
             return Some(tick);
         }
-        let obs = prepared.encode_for(snapshot, self.slot);
+        let obs = prepared.encode_for_with_pings(snapshot, self.slot, team_pings);
         self.obs_queue.push_back((tick, obs));
         if self.obs_queue.len() <= self.delay_ticks {
             return None;
@@ -199,6 +212,7 @@ impl SubprocessBot {
 
     /// 阶段 2：在共享帧截止时间前等待回复；若回复携带过期 tick 则丢弃，超时按公开规则降级为空操作。
     pub fn recv_action_until(&mut self, deadline: Instant, expected_tick: u64) -> TankInput {
+        self.last_ping = None;
         loop {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 self.timeouts += 1;
@@ -207,7 +221,7 @@ impl SubprocessBot {
             };
             match self.rx.recv_timeout(remaining) {
                 Ok(line) => {
-                    let (reply_tick, input) = parse_action_with_tick(&line);
+                    let (reply_tick, input, parsed_ping) = parse_action_with_tick_and_ping(&line);
                     if let Some(t) = reply_tick {
                         if t < expected_tick {
                             // 丢弃上一帧迟到的过期回复，继续等本帧回复
@@ -216,6 +230,7 @@ impl SubprocessBot {
                         }
                     }
                     self.last_action = input;
+                    self.last_ping = parsed_ping;
                     return input;
                 }
                 Err(_) => {
@@ -230,6 +245,19 @@ impl SubprocessBot {
     /// 返回最近一次有效动作（用于联机回滚跳过重复观测帧时复用）。
     pub fn last_action(&self) -> TankInput {
         self.last_action
+    }
+
+    /// 取出本帧外部 Bot 附带的标准队内战术信号（仅当所属席位属于某队伍时有效）。
+    pub fn take_pending_ping(&mut self, snapshot: &RenderSnapshot) -> Option<TeamPing> {
+        let parsed = self.last_ping.take()?;
+        let team = snapshot.tanks().get(self.slot).and_then(|t| t.team)?;
+        Some(TeamPing {
+            sender: self.slot,
+            team,
+            tick: snapshot.tick(),
+            kind: parsed.kind,
+            position: parsed.position,
+        })
     }
 
     pub fn decide(&mut self, snapshot: &RenderSnapshot) -> TankInput {
@@ -247,6 +275,16 @@ pub fn decide_batch(
     snapshot: &RenderSnapshot,
     timeout_ms: u64,
 ) -> Vec<Option<TankInput>> {
+    decide_batch_with_pings(bots, snapshot, timeout_ms, &[])
+}
+
+/// 带队内标准战术信号的批量外部 Bot 决策。
+pub fn decide_batch_with_pings(
+    bots: &mut [Option<SubprocessBot>],
+    snapshot: &RenderSnapshot,
+    timeout_ms: u64,
+    team_pings: &[TeamPing],
+) -> Vec<Option<TankInput>> {
     if !bots.iter().any(Option::is_some) {
         return vec![None; bots.len()];
     }
@@ -256,7 +294,7 @@ pub fn decide_batch(
     for bot in bots.iter_mut() {
         pending.push(
             bot.as_mut()
-                .and_then(|b| b.send_prepared_observation(snapshot, &prepared)),
+                .and_then(|b| b.send_prepared_observation_with_pings(snapshot, &prepared, team_pings)),
         );
     }
     let mut results = vec![None; bots.len()];

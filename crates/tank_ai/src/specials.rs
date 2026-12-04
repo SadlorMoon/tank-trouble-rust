@@ -21,6 +21,7 @@ pub(crate) fn attack(
     snapshot: &RenderSnapshot,
     tank: &TankSnapshot,
     targets: &[Target<'_>],
+    allies: &[Target<'_>],
     motion: &Motion<'_>,
     threats: &Threats,
     toro: Option<ToroPhase>,
@@ -28,12 +29,12 @@ pub(crate) fn attack(
     clear_mines: bool,
 ) -> Option<TankInput> {
     match (toro, tank.weapon) {
-        (Some(ToroPhase::Ready), _) => ram(maze, tank, targets, motion, threats),
+        (Some(ToroPhase::Ready), _) => ram(maze, tank, targets, allies, motion, threats),
         (None, WeaponKind::Mine) => {
-            lay_mine(maze, snapshot, tank, targets, motion, planned, clear_mines)
+            lay_mine(maze, snapshot, tank, targets, allies, motion, planned, clear_mines)
         }
         (None, WeaponKind::RcMissile | WeaponKind::DeathRay) => {
-            aimed_launch(maze, tank, targets, motion, threats)
+            aimed_launch(maze, tank, targets, allies, motion, threats)
         }
         _ => None,
     }
@@ -44,6 +45,7 @@ fn lay_mine(
     snapshot: &RenderSnapshot,
     tank: &TankSnapshot,
     targets: &[Target<'_>],
+    allies: &[Target<'_>],
     motion: &Motion<'_>,
     planned: TankInput,
     clear_mines: bool,
@@ -66,6 +68,10 @@ fn lay_mine(
             .mines()
             .iter()
             .any(|mine| distance(landing, mine.position) < scale * 0.95)
+        || allies.iter().any(|ally| {
+            let ally_pos = ally.tank.pose.position;
+            distance(landing, ally_pos) < scale * 1.25
+        })
     {
         return None;
     }
@@ -104,6 +110,7 @@ fn aimed_launch(
     maze: &Maze,
     tank: &TankSnapshot,
     targets: &[Target<'_>],
+    allies: &[Target<'_>],
     motion: &Motion<'_>,
     threats: &Threats,
 ) -> Option<TankInput> {
@@ -138,9 +145,28 @@ fn aimed_launch(
         let across = cross(dir, travel).abs();
         if ray {
             let radius = DEATHRAY_MIN_RADIUS * scale / 50.0;
-            along > 0.0 && across <= dot(travel, travel) / (2.0 * radius) + scale * 0.16
+            let hit_ok = along > 0.0 && across <= dot(travel, travel) / (2.0 * radius) + scale * 0.16;
+            if !hit_ok {
+                return false;
+            }
+            // 全友伤防误杀：死光穿墙走廊内有同队队友时禁射
+            !allies.iter().any(|ally| {
+                let ally_pt = predict(maze, ally, lead);
+                let rel = delta(ally_pt, muzzle);
+                let a_along = dot(dir, rel);
+                let a_across = cross(dir, rel).abs();
+                a_along > 0.0
+                    && a_along <= along + scale * 1.5
+                    && a_across <= dot(rel, rel) / (2.0 * radius) + scale * 0.45
+            })
         } else {
+            let clear_ally = !allies.iter().any(|ally| {
+                let rel = delta(ally.tank.pose.position, muzzle);
+                let a_along = dot(dir, rel);
+                a_along > 0.0 && a_along < scale * 1.2 && cross(dir, rel).abs() < scale * 0.45
+            });
             along > 0.0
+                && clear_ally
                 && angle_error(bearing, angle).abs() <= TURN_SPEED_DEG / 2.0
                 && clear(maze, muzzle, offset(muzzle, dir, along.min(scale * 0.5)))
         }
@@ -172,6 +198,7 @@ fn ram(
     maze: &Maze,
     tank: &TankSnapshot,
     targets: &[Target<'_>],
+    allies: &[Target<'_>],
     motion: &Motion<'_>,
     threats: &Threats,
 ) -> Option<TankInput> {
@@ -186,6 +213,12 @@ fn ram(
         for advance in 1..=ELTORORUNTIME {
             let next = TankPose::new(offset(pose.position, direction, stride), angle);
             if !motion.fits(pose, next) {
+                break;
+            }
+            if allies.iter().any(|ally| {
+                let apt = predict(maze, ally, f64::from(ELTOROCHARGETIME + advance));
+                distance(next.position, apt) < scale * 0.52
+            }) {
                 break;
             }
             let intercept = targets.iter().any(|target| {
@@ -219,11 +252,13 @@ fn ram(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn steer_remote(
     maze: &Maze,
     snapshot: &RenderSnapshot,
     tank: &TankSnapshot,
     targets: &[Target<'_>],
+    allies: &[Target<'_>],
     navigation: &mut Navigation,
     trigger_held: bool,
     owner_under_fire: bool,
@@ -274,11 +309,17 @@ pub(crate) fn steer_remote(
     let own_position = tank.pose.position;
     let to_owner = delta(own_position, missile.position);
     let toward_owner = missile.velocity.x * to_owner.x + missile.velocity.y * to_owner.y > 0.0;
+    let ally_ahead = allies.iter().any(|ally| {
+        let to_ally = delta(ally.tank.pose.position, missile.position);
+        let toward_ally = missile.velocity.x * to_ally.x + missile.velocity.y * to_ally.y > 0.0;
+        toward_ally && distance(missile.position, ally.tank.pose.position) < maze.scale() * 0.65
+    });
     TankInput {
         left: error < -REMOTETURNSPEED / 2.0,
         right: error > REMOTETURNSPEED / 2.0,
         fire: !trigger_held
             && ((toward_owner && distance(missile.position, own_position) < maze.scale() * 0.61)
+                || ally_ahead
                 || (owner_under_fire
                     && distance(missile.position, position) > maze.scale() * 0.55)),
         ..TankInput::default()

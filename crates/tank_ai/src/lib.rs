@@ -11,11 +11,11 @@ mod specials;
 mod trajectory;
 
 use tank_core::bullet::MAX_LIVE_BULLETS;
-use tank_core::special::{GATLINGBULLETS, GATLING_FIRE_INTERVAL};
+use tank_core::special::{GATLINGBULLETS, GATLING_FIRE_INTERVAL, MINESPEED};
 use tank_core::tank::{FORWARD_SPEED, TURN_SPEED_DEG};
 use tank_core::{
     BattleSettings, Cell, EquipmentSnapshot, Maze, Point, ProjectileKind, RenderSnapshot,
-    SplitMix64, TankId, TankInput, TankPose, TankSnapshot, WeaponKind,
+    SplitMix64, TankId, TankInput, TankPose, TankSnapshot, TeamPing, TeamPingKind, WeaponKind,
 };
 
 pub use evasion::WorldThreats;
@@ -93,7 +93,7 @@ impl LaikaBot {
     /// Repeated calls with the same frame return the same input. A new round
     /// clears route, motion history, and trigger state automatically.
     pub fn input(&mut self, maze: &Maze, snapshot: &RenderSnapshot) -> TankInput {
-        self.input_opt_world(maze, snapshot, None)
+        self.input_opt_world(maze, snapshot, None, &[])
     }
 
     /// 与 `input()` 决策 100% 逐位一致，但复用同帧 `WorldThreats` 中预追踪的全场弹道。
@@ -103,7 +103,23 @@ impl LaikaBot {
         snapshot: &RenderSnapshot,
         world: &WorldThreats,
     ) -> TankInput {
-        self.input_opt_world(maze, snapshot, Some(world))
+        self.input_opt_world(maze, snapshot, Some(world), &[])
+    }
+
+    /// 团队协同入口：复用同帧 `WorldThreats` 并吸收同队可见的 `TeamPing` 战术信号。
+    pub fn input_with_world_and_pings(
+        &mut self,
+        maze: &Maze,
+        snapshot: &RenderSnapshot,
+        world: Option<&WorldThreats>,
+        team_pings: &[TeamPing],
+    ) -> TankInput {
+        self.input_opt_world(maze, snapshot, world, team_pings)
+    }
+
+    /// 返回本 tick `LaikaBot` 希望向同队广播的标准 `TeamPing`（无信号或非组队模式时返回 `None`）。
+    pub fn pending_ping(&self) -> Option<TeamPing> {
+        self.round.as_ref().and_then(|r| r.pending_ping)
     }
 
     fn input_opt_world(
@@ -111,6 +127,7 @@ impl LaikaBot {
         maze: &Maze,
         snapshot: &RenderSnapshot,
         world: Option<&WorldThreats>,
+        team_pings: &[TeamPing],
     ) -> TankInput {
         profile::mark_call();
         let number = snapshot.round_number();
@@ -141,6 +158,7 @@ impl LaikaBot {
         if round.last_tick == Some(snapshot.tick()) {
             return round.last_input;
         }
+        round.pending_ping = None;
         let consecutive =
             round.last_tick.and_then(|tick| tick.checked_add(1)) == Some(snapshot.tick());
         let input = match snapshot
@@ -149,7 +167,15 @@ impl LaikaBot {
             .find(|tank| tank.id == self.id && tank.alive)
             .filter(|_| !snapshot.frozen() && snapshot.tick() >= round.start_at)
         {
-            Some(tank) => round.decide(maze, snapshot, tank, self.max_bullets, consecutive, world),
+            Some(tank) => round.decide(
+                maze,
+                snapshot,
+                tank,
+                self.max_bullets,
+                consecutive,
+                world,
+                team_pings,
+            ),
             None => {
                 round.status = LaikaStatus::Idle;
                 TankInput::default()
@@ -230,6 +256,9 @@ struct RoundMemory {
     shot_hold: u8,
     gatling_held: u32,
     gatling_stopped: bool,
+    pending_ping: Option<TeamPing>,
+    last_ping_tick: u64,
+    last_focus_target: Option<TankId>,
 }
 
 impl RoundMemory {
@@ -259,9 +288,13 @@ impl RoundMemory {
             shot_hold: 0,
             gatling_held: 0,
             gatling_stopped: false,
+            pending_ping: None,
+            last_ping_tick: 0,
+            last_focus_target: None,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn decide(
         &mut self,
         maze: &Maze,
@@ -270,6 +303,7 @@ impl RoundMemory {
         max_bullets: usize,
         consecutive: bool,
         world: Option<&WorldThreats>,
+        team_pings: &[TeamPing],
     ) -> TankInput {
         let Some(start) = maze.cell_at(tank.pose.position) else {
             self.status = LaikaStatus::Idle;
@@ -295,6 +329,7 @@ impl RoundMemory {
             let _scope = profile::targets();
             self.targets(maze, snapshot, tank.id, consecutive)
         };
+        let allies = self.allies(maze, snapshot, tank.id, consecutive);
         // A stored aimer can be absent because its muzzle is obstructed.
         // Only a launched beam should keep the laser carrier still.
         let laser_ready = tank.weapon == WeaponKind::Laser
@@ -310,15 +345,17 @@ impl RoundMemory {
             self.status = LaikaStatus::Idle;
             if tank.weapon == WeaponKind::RcMissile {
                 self.status = LaikaStatus::Aiming;
+                let mut threats = Threats::observe_opt_world(maze, snapshot, tank, world);
+                threats.add_team_mine_warnings(maze, tank, team_pings);
                 return specials::steer_remote(
                     maze,
                     snapshot,
                     tank,
                     &targets,
+                    &allies,
                     &mut self.navigation,
                     self.last_input.fire,
-                    !Threats::observe_opt_world(maze, snapshot, tank, world)
-                        .safe_while_still(maze, tank, 9),
+                    !threats.safe_while_still(maze, tank, 9),
                 );
             }
             return TankInput::default();
@@ -357,10 +394,12 @@ impl RoundMemory {
                 tank,
                 &motion,
                 &targets,
+                &allies,
                 start,
                 max_bullets,
                 loadout_reset,
                 world,
+                team_pings,
                 &mut observed_threats,
             ) {
                 return input;
@@ -370,7 +409,9 @@ impl RoundMemory {
             Some(threats) => threats,
             None => {
                 let _scope = profile::threats_observe();
-                Threats::observe_opt_world(maze, snapshot, tank, world)
+                let mut t = Threats::observe_opt_world(maze, snapshot, tank, world);
+                t.add_team_mine_warnings(maze, tank, team_pings);
+                t
             }
         };
         let clear_mines =
@@ -387,6 +428,8 @@ impl RoundMemory {
                 snapshot,
                 tank,
                 &targets,
+                &allies,
+                team_pings,
                 &threats,
                 start,
                 (ammo_used, max_bullets),
@@ -434,6 +477,7 @@ impl RoundMemory {
                     snapshot,
                     tank,
                     &targets,
+                    &allies,
                     &motion,
                     &threats,
                     toro,
@@ -445,9 +489,37 @@ impl RoundMemory {
                     } else {
                         LaikaStatus::Aiming
                     };
+                    if let Some(team) = tank.team {
+                        if tank.weapon == WeaponKind::Mine && action.fire {
+                            let (pose, _) = motion.step(tank.pose, action);
+                            let forward =
+                                tank_core::math::direction_from_angle_deg(pose.angle_deg);
+                            let landing = offset(
+                                pose.position,
+                                forward,
+                                -maze.scale() * MINESPEED / (50.0 * 0.25),
+                            );
+                            self.pending_ping = Some(TeamPing {
+                                sender: tank.id,
+                                team,
+                                tick,
+                                kind: TeamPingKind::MineWarning,
+                                position: landing,
+                            });
+                        } else if tank.weapon == WeaponKind::DeathRay && action.fire {
+                            self.pending_ping = Some(TeamPing {
+                                sender: tank.id,
+                                team,
+                                tick,
+                                kind: TeamPingKind::HoldLine,
+                                position: tank.pose.position,
+                            });
+                        }
+                    }
                     return action;
                 }
             }
+            self.maybe_emit_goal_ping(maze, tank, goal, tick, dodging);
             return input;
         }
         if self.shot_hold > 0 {
@@ -486,7 +558,8 @@ impl RoundMemory {
             };
             if can_press && tank.weapon == WeaponKind::Frag && !weapon_ready {
                 let (pose, blocked) = motion.step(tank.pose, input);
-                if !blocked && ready_to_detonate(maze, tank, pose, &targets, snapshot.projectiles())
+                if !blocked
+                    && ready_to_detonate(maze, tank, pose, &targets, &allies, snapshot.projectiles())
                 {
                     input.fire = true;
                 }
@@ -497,7 +570,7 @@ impl RoundMemory {
                 let due = gatling_shot_due(held);
                 if !blocked
                     && (!due
-                        || FireControl::new(maze, tank, &targets, self.gatling_held)
+                        || FireControl::new(maze, tank, &targets, &allies, self.gatling_held)
                             .map_or(false, |fire| fire.safe_gatling_heading(pose)))
                 {
                     input = TankInput {
@@ -518,7 +591,9 @@ impl RoundMemory {
                         .iter()
                         .any(|item| distance(item.position, pose.position) <= maze.scale() * 0.65);
                 if !blocked && !near_crate {
-                    if let Some(fire) = FireControl::new(maze, tank, &targets, self.gatling_held) {
+                    if let Some(fire) =
+                        FireControl::new(maze, tank, &targets, &allies, self.gatling_held)
+                    {
                         let safe_shot = if tank.weapon == WeaponKind::Laser {
                             !dodging && fire.check_bullet_path(pose).is_some()
                         } else if dodging {
@@ -550,6 +625,22 @@ impl RoundMemory {
                 }
             }
         }
+        if laser_ready && self.status == LaikaStatus::Aiming {
+            if let Some(team) = tank.team {
+                if tick.saturating_sub(self.last_ping_tick) >= 18 {
+                    self.last_ping_tick = tick;
+                    self.pending_ping = Some(TeamPing {
+                        sender: tank.id,
+                        team,
+                        tick,
+                        kind: TeamPingKind::HoldLine,
+                        position: tank.pose.position,
+                    });
+                }
+            }
+        } else {
+            self.maybe_emit_goal_ping(maze, tank, goal, tick, dodging);
+        }
         self.track_gatling(tank.weapon, input);
         if input.fire && !dodging {
             self.status = LaikaStatus::Firing;
@@ -565,17 +656,21 @@ impl RoundMemory {
         tank: &TankSnapshot,
         motion: &Motion<'_>,
         targets: &[Target<'_>],
+        allies: &[Target<'_>],
         start: Cell,
         max_bullets: usize,
         loadout_reset: bool,
         world: Option<&WorldThreats>,
+        team_pings: &[TeamPing],
         observed_threats: &mut Option<Threats>,
     ) -> Option<TankInput> {
         let tactics = self.tactics.as_mut()?;
         if !matches!(
             tank.weapon,
             WeaponKind::Bullet | WeaponKind::Laser | WeaponKind::Frag | WeaponKind::Gatling
-        ) || self.stuck_ticks >= 7
+        ) || !allies.is_empty()
+            || !team_pings.is_empty()
+            || self.stuck_ticks >= 7
             || matches!(self.actions.last(), Some(Action::EscapeWall { .. }))
             || loadout_reset
         {
@@ -596,7 +691,8 @@ impl RoundMemory {
             ..self.last_input
         });
         if Threats::extended_hazards(snapshot) {
-            let threats = Threats::observe_opt_world(maze, snapshot, tank, world);
+            let mut threats = Threats::observe_opt_world(maze, snapshot, tank, world);
+            threats.add_team_mine_warnings(maze, tank, team_pings);
             if threats
                 .dodge_trajectories(maze, tank, motion, input, previous)
                 .is_some()
@@ -636,9 +732,9 @@ impl RoundMemory {
                     .any(|p| p.owner == tank.id && p.kind == ProjectileKind::FragBomb);
             let safe = !blocked
                 && if detonate {
-                    ready_to_detonate(maze, tank, pose, targets, snapshot.projectiles())
+                    ready_to_detonate(maze, tank, pose, targets, allies, snapshot.projectiles())
                 } else {
-                    FireControl::new(maze, tank, targets, self.gatling_held)
+                    FireControl::new(maze, tank, targets, allies, self.gatling_held)
                         .map_or(false, |fire| fire.safe_to_launch(pose))
                 };
             if !safe {
@@ -700,6 +796,98 @@ impl RoundMemory {
             .collect()
     }
 
+    fn allies<'a>(
+        &self,
+        maze: &Maze,
+        snapshot: &'a RenderSnapshot,
+        id: TankId,
+        consecutive: bool,
+    ) -> Vec<Target<'a>> {
+        if snapshot.tanks().get(id).and_then(|t| t.team).is_none() {
+            return Vec::new();
+        }
+        snapshot
+            .tanks()
+            .iter()
+            .filter(|tank| tank.alive && tank.id != id && same_team(snapshot, id, tank.id))
+            .map(|tank| {
+                let velocity = self
+                    .observed
+                    .iter()
+                    .find(|(oid, _)| *oid == tank.id)
+                    .filter(|_| consecutive)
+                    .map_or(Point::new(0.0, 0.0), |(_, previous)| {
+                        let displacement = delta(tank.pose.position, previous.position);
+                        if tank_core::det_math::hypot(displacement.x, displacement.y)
+                            <= 1.05 * FORWARD_SPEED * maze.scale() / 50.0
+                        {
+                            displacement
+                        } else {
+                            Point::new(0.0, 0.0)
+                        }
+                    });
+                Target { tank, velocity }
+            })
+            .collect()
+    }
+
+    fn maybe_emit_goal_ping(
+        &mut self,
+        maze: &Maze,
+        tank: &TankSnapshot,
+        goal: Goal,
+        tick: u64,
+        dodging: bool,
+    ) {
+        let Some(team) = tank.team else {
+            return;
+        };
+        if dodging || matches!(goal, Goal::Retreat | Goal::EscapeBlast(_)) {
+            if tick.saturating_sub(self.last_ping_tick) >= 24 {
+                self.last_ping_tick = tick;
+                self.pending_ping = Some(TeamPing {
+                    sender: tank.id,
+                    team,
+                    tick,
+                    kind: TeamPingKind::Retreat,
+                    position: tank.pose.position,
+                });
+            }
+            return;
+        }
+        match goal {
+            Goal::Pursue(target, cell) => {
+                let changed = self.last_focus_target != Some(target);
+                if changed || tick.saturating_sub(self.last_ping_tick) >= 25 {
+                    self.last_focus_target = Some(target);
+                    self.last_ping_tick = tick;
+                    let position = maze.cell_center(cell).unwrap_or(tank.pose.position);
+                    self.pending_ping = Some(TeamPing {
+                        sender: tank.id,
+                        team,
+                        tick,
+                        kind: TeamPingKind::Focus { target },
+                        position,
+                    });
+                }
+            }
+            Goal::Collect(cell) => {
+                if tick.saturating_sub(self.last_ping_tick) >= 20 {
+                    self.last_ping_tick = tick;
+                    let position = maze.cell_center(cell).unwrap_or(tank.pose.position);
+                    self.pending_ping = Some(TeamPing {
+                        sender: tank.id,
+                        team,
+                        tick,
+                        kind: TeamPingKind::TakeCrate,
+                        position,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn choose_goal(
         &mut self,
@@ -707,6 +895,8 @@ impl RoundMemory {
         snapshot: &RenderSnapshot,
         tank: &TankSnapshot,
         targets: &[Target<'_>],
+        allies: &[Target<'_>],
+        team_pings: &[TeamPing],
         threats: &Threats,
         start: Cell,
         (ammo_used, max_bullets): (usize, usize),
@@ -715,14 +905,43 @@ impl RoundMemory {
         if let Some(source) = threats.nearby_blast(maze, tank.pose.position) {
             return Goal::EscapeBlast(source);
         }
+        let my_team = tank.team;
         let nearest = targets
             .iter()
             .filter_map(|target| {
                 let cell = maze.cell_at(target.tank.pose.position)?;
-                Some((target.tank.id, cell, self.navigation.distance(start, cell)?))
+                let raw_dist = self.navigation.distance(start, cell)?;
+                let mut score = raw_dist;
+                if !allies.is_empty() {
+                    // 团队分路包夹：若已有更近队友（或队友已发 Focus 信号）锁定此敌，施加轻微拥挤惩罚
+                    let mut crowding = 0usize;
+                    for ally in allies {
+                        if let Some(acell) = maze.cell_at(ally.tank.pose.position) {
+                            if let Some(adist) = self.navigation.distance(acell, cell) {
+                                if adist + 0.25 < raw_dist
+                                    || ((adist - raw_dist).abs() <= 0.25 && ally.tank.id < tank.id)
+                                {
+                                    crowding += 1;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(tm) = my_team {
+                        for ping in team_pings {
+                            if ping.team == tm
+                                && ping.sender != tank.id
+                                && matches!(ping.kind, TeamPingKind::Focus { target: tid } if tid == target.tank.id)
+                            {
+                                crowding += 1;
+                            }
+                        }
+                    }
+                    score += crowding as f64 * 1.8;
+                }
+                Some((target.tank.id, cell, raw_dist, score))
             })
-            .min_by(|a, b| a.2.total_cmp(&b.2));
-        let Some((id, cell, range)) = nearest else {
+            .min_by(|a, b| a.3.total_cmp(&b.3));
+        let Some((id, cell, range, _)) = nearest else {
             return Goal::Idle;
         };
         if tank.weapon == WeaponKind::Bullet && !toro {
@@ -730,17 +949,41 @@ impl RoundMemory {
                 .crates()
                 .iter()
                 .filter_map(|item| {
-                    let cell = maze.cell_at(item.position)?;
-                    Some((cell, self.navigation.distance(start, cell)?))
+                    let ccell = maze.cell_at(item.position)?;
+                    let raw_dist = self.navigation.distance(start, ccell)?;
+                    let mut score = raw_dist;
+                    if !allies.is_empty() {
+                        let claimed_by_ally = allies.iter().any(|ally| {
+                            ally.tank.weapon == WeaponKind::Bullet
+                                && maze.cell_at(ally.tank.pose.position).is_some_and(|acell| {
+                                    self.navigation.distance(acell, ccell).is_some_and(|ad| {
+                                        ad + 0.25 < raw_dist
+                                            || ((ad - raw_dist).abs() <= 0.25
+                                                && ally.tank.id < tank.id)
+                                    })
+                                })
+                        }) || my_team.is_some_and(|tm| {
+                            team_pings.iter().any(|p| {
+                                p.team == tm
+                                    && p.sender != tank.id
+                                    && matches!(p.kind, TeamPingKind::TakeCrate)
+                                    && distance(p.position, item.position) < maze.scale() * 0.8
+                            })
+                        });
+                        if claimed_by_ally {
+                            score += 3.5;
+                        }
+                    }
+                    Some((ccell, raw_dist, score))
                 })
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((cell, distance)) = best_crate {
+                .min_by(|a, b| a.2.total_cmp(&b.2));
+            if let Some((cell, dist, score)) = best_crate {
                 let cutoff = if ammo_used >= max_bullets {
                     10.0
                 } else {
                     (range + 2.0).min(10.0)
                 };
-                if distance <= cutoff {
+                if score <= cutoff && dist <= cutoff {
                     return Goal::Collect(cell);
                 }
             }

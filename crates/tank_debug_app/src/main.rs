@@ -21,10 +21,10 @@ use tank_ai::{LaikaBot, WorldThreats};
 use tank_core::config::{TICK_DURATION, TICK_HZ};
 use std::path::PathBuf;
 use tank_arena::replay_io::ArenaReplay;
-use tank_arena::subprocess::{decide_batch, SubprocessBot};
+use tank_arena::subprocess::{decide_batch_with_pings, SubprocessBot};
 use tank_core::{
     Battle, BattleOptions, BattleSettings, EquipmentKind, GameRng, MazeOptions, SplitMix64,
-    WeaponKind, MAX_TANKS,
+    TeamPingBoard, WeaponKind, MAX_TANKS,
 };
 
 use crate::arena_menu::{ArenaSettingsSnapshot, MenuTab, SeatKind, SeatSpec, UnifiedMenuAction, UnifiedMenuState};
@@ -637,6 +637,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let mut mouse_mode = launch.mouse_mode;
     let mut world_threats = WorldThreats::default();
+    let mut ping_board = TeamPingBoard::new();
 
     // Optional headless PNG / dynamic multi-frame sequence / render benchmark export
     if launch.render_png.is_some() || launch.render_seq_dir.is_some() || launch.bench_render {
@@ -690,6 +691,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 let mut v = vec![tank_core::TankInput::default(); tank_count];
                 if !battle.phase().frozen() {
                     let snap = snapshots.current();
+                    ping_board.sync(snap.round_number(), snap.tick());
+                    let active_pings = ping_board.all().to_vec();
                     let laika_count = bots.iter().filter(|b| b.is_some()).count();
                     let shared_world = if laika_count >= 2 {
                         world_threats.update(battle.maze(), snap);
@@ -700,11 +703,19 @@ fn main() -> Result<(), Box<dyn Error>> {
                     for (slot, out) in v.iter_mut().enumerate().take(tank_count) {
                         if let Some(ext) = ext_bots.get_mut(slot).and_then(Option::as_mut) {
                             *out = ext.decide(snap);
+                            if let Some(ping) = ext.take_pending_ping(snap) {
+                                ping_board.push(ping);
+                            }
                         } else if let Some(ai) = bots.get_mut(slot).and_then(Option::as_mut) {
-                            *out = match shared_world {
-                                Some(w) => ai.input_with_world(battle.maze(), snap, w),
-                                None => ai.input(battle.maze(), snap),
-                            };
+                            *out = ai.input_with_world_and_pings(
+                                battle.maze(),
+                                snap,
+                                shared_world,
+                                &active_pings,
+                            );
+                            if let Some(ping) = ai.pending_ping() {
+                                ping_board.push(ping);
+                            }
                         }
                     }
                 }
@@ -1216,6 +1227,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 };
                 if !battle.phase().frozen() {
                     let snap = snapshots.current();
+                    ping_board.sync(snap.round_number(), snap.tick());
+                    let active_pings = ping_board.all().to_vec();
                     let mpos = if size.0 > 0 && size.1 > 0 {
                         window.get_mouse_pos(MouseMode::Clamp)
                     } else {
@@ -1224,7 +1237,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     let m_left = window.get_mouse_down(MouseButton::Left);
                     let m_right = window.get_mouse_down(MouseButton::Right);
                     let ext_batch = if is_arena {
-                        decide_batch(&mut ext_bots, snap, 25)
+                        decide_batch_with_pings(&mut ext_bots, snap, 25, &active_pings)
                     } else {
                         Vec::new()
                     };
@@ -1255,14 +1268,26 @@ fn main() -> Result<(), Box<dyn Error>> {
                                 }
                                 _ => {
                                     if let Some(inp) = ext_batch.get(slot).and_then(|x| *x) {
+                                        if let Some(ext) =
+                                            ext_bots.get_mut(slot).and_then(Option::as_mut)
+                                        {
+                                            if let Some(ping) = ext.take_pending_ping(snap) {
+                                                ping_board.push(ping);
+                                            }
+                                        }
                                         *out = inp;
                                     } else if let Some(bot) =
                                         bots.get_mut(slot).and_then(Option::as_mut)
                                     {
-                                        *out = match shared_world {
-                                            Some(w) => bot.input_with_world(battle.maze(), snap, w),
-                                            None => bot.input(battle.maze(), snap),
-                                        };
+                                        *out = bot.input_with_world_and_pings(
+                                            battle.maze(),
+                                            snap,
+                                            shared_world,
+                                            &active_pings,
+                                        );
+                                        if let Some(ping) = bot.pending_ping() {
+                                            ping_board.push(ping);
+                                        }
                                     }
                                 }
                             }
@@ -1284,11 +1309,19 @@ fn main() -> Result<(), Box<dyn Error>> {
                             }
                             if let Some(ext) = ext_bots.get_mut(slot).and_then(Option::as_mut) {
                                 *out = ext.decide(snap);
+                                if let Some(ping) = ext.take_pending_ping(snap) {
+                                    ping_board.push(ping);
+                                }
                             } else if let Some(bot) = bots.get_mut(slot).and_then(Option::as_mut) {
-                                *out = match shared_world {
-                                    Some(w) => bot.input_with_world(battle.maze(), snap, w),
-                                    None => bot.input(battle.maze(), snap),
-                                };
+                                *out = bot.input_with_world_and_pings(
+                                    battle.maze(),
+                                    snap,
+                                    shared_world,
+                                    &active_pings,
+                                );
+                                if let Some(ping) = bot.pending_ping() {
+                                    ping_board.push(ping);
+                                }
                             }
                         }
                     }

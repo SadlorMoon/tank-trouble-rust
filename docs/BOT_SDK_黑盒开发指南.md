@@ -107,6 +107,10 @@
   ],
   "death_rays": [
     {"owner": 2, "warmup_left": 6, "active": false, "active_left": 0, "points": [[300.0, 150.0], [450.0, 150.0]]}
+  ],
+  "team_pings": [
+    {"sender": 1, "tick": 40, "kind": "focus", "target": 2, "x": 300.0, "y": 150.0},
+    {"sender": 3, "tick": 35, "kind": "mine_warning", "x": 140.0, "y": 110.0}
   ]
 }
 ```
@@ -117,6 +121,12 @@
 * `projectiles[].kind` 取值：`"frag_bomb"`, `"fragment"`, `"gatling"`, `"homing"`, `"rc_missile"`。其中 `homing` 额外提供人类肉眼可见的锁敌状态 `homing_active` 与目标槽位 `homing_target`（原版锁定后尾烟染为目标队色）。
 * `mines[]`：仅包含已显形或己方埋设的地雷（隐身敌雷严格过滤）；`detonation_left` 为非 `null` 时表示已触发引爆倒计时，`trigger_radius` 为触发半径。
 * `equipment[]`：`el_toro` 提供 `phase`（`"ready"` / `"charging"` / `"running"`）与当前阶段剩余帧 `ticks_left`。
+* `team_pings[]`：公开标准的队内战术信号（仅在团队模式下由引擎按 `team` 严格隔离下发，敌方不可见，FFA 恒为空数组 `[]`）。支持 5 种标准语义：
+  * `"focus"`（附带 `"target"` 敌方槽位）：队友正在追击/集火该目标；
+  * `"hold_line"`：队友正在激光/死光架线，尽量勿横穿其枪线；
+  * `"take_crate"`：队友正前往 `(x, y)` 拾取道具箱，避免扎堆抢箱；
+  * `"mine_warning"`：队友在 `(x, y)` 埋设了地雷（含隐身雷），队友可提前绕行；
+  * `"retreat"`：队友正被火力逼退，注意让开撤退路线。
 * **折线拐点精简（v2 协议提速）**：`aimers[].points`、`lasers[].points` 与 `death_rays[].points` 已在协议层自动合并共线中间采样点，仅保留**起点、每次墙壁反射拐点（或弧线关键转折点）与当前终点**（例如激光由原 560 点压为 2~9 个拐点，几何线段完全等价）。你的 Bot 应将相邻两点 `[p[i], p[i+1]]` 视作连续线段做碰撞/避障计算，**切勿**假设相邻两点间隔固定为单子步距离。
 * **跨平台比特级确定性**：内核数学函数（`sin`/`cos`/`atan2`/`hypot`）已统一使用纯 Rust `libm` 双精度实现，相同 `seed` 与输入流在 Windows / Linux / macOS / Android / WASM 上产生完全一致的战场结果。
 
@@ -132,6 +142,12 @@
 {"tick":42,"f":1,"b":0,"l":0,"r":1,"s":1}
 ```
 
+团队模式下，动作 JSON 可**可选**附带 1 条标准 `"ping"` 对象向同队队友（包括跨电脑的其他玩家 Bot 与内置 Laika）广播战术信号（仅接受上述 5 种公开语义，不含任意私有载荷）：
+```json
+{"tick":42,"f":1,"b":0,"l":0,"r":0,"s":0,"ping":{"kind":"focus","target":6,"x":310.0,"y":120.0}}
+{"tick":43,"f":1,"b":0,"l":0,"r":0,"s":1,"ping":{"kind":"mine_warning","x":140.0,"y":110.0}}
+```
+
 ---
 
 ## 3. 本地测试与对局复盘
@@ -144,7 +160,7 @@
      --replay match.ttrep \
      --telemetry match.telemetry.json
    ```
-   （未通过 `--bot` 指定的槽位自动由内置强力 AI `Laika` 填充。）
+   （未通过 `--bot` 指定的槽位自动由内置强力 AI `Laika` 填充；团队全友伤赛可附加 `--teams 1,1,1,1,2,2,2,2` 指定每席位阵营 `1..=4`。）
 
    **原生多线程批量对局（无需 Python 外壳，极速统计多 Seed 汇总得分/K/D/自杀/超时）**：
    ```bash
