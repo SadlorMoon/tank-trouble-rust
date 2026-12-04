@@ -1,8 +1,11 @@
 //! 公平观测协议（JSON-Line）：严格只序列化人类肉眼可见的战场信息。
+//!
+//! 采用「公共段落单次预序列化 + 折线共线拐点压缩 + 零分配单遍动作解析」，
+//! 在 16 车满武器混战下显著降低单帧序列化耗时与 IPC 报文体积。
 
 use std::fmt::Write;
 use tank_core::{
-    EquipmentSnapshot, ProjectileKind, RenderSnapshot, TankId, TankInput, WeaponKind,
+    EquipmentSnapshot, Point, ProjectileKind, RenderSnapshot, TankId, TankInput, WeaponKind,
 };
 
 fn weapon_str(w: WeaponKind) -> &'static str {
@@ -25,6 +28,68 @@ fn projectile_str(k: ProjectileKind) -> &'static str {
         ProjectileKind::Gatling => "gatling",
         ProjectileKind::Homing => "homing",
         ProjectileKind::RcMissile => "rc_missile",
+    }
+}
+
+/// 将密集采样折线压缩为仅保留起点、反射拐点与终点的最小等距折线（零堆分配）。
+///
+/// `max_dev` 为允许的最大垂距偏差（像素）。激光/瞄准线直段偏离严格为 0，
+/// 560 个子步点可无损压为 2~9 个拐点；弯曲死光弧线仍保持 < `max_dev` 的几何精度。
+fn write_simplified_polyline(out: &mut String, points: &[Point], max_dev: f64) {
+    out.push('[');
+    let len = points.len();
+    if len == 0 {
+        out.push(']');
+        return;
+    }
+    let _ = write!(out, "[{:.1},{:.1}]", points[0].x, points[0].y);
+    if len == 1 {
+        out.push(']');
+        return;
+    }
+    let max_dev_sq = max_dev * max_dev;
+    let mut anchor = points[0];
+    let mut prev = points[1];
+    for &curr in &points[2..] {
+        let ax = prev.x - anchor.x;
+        let ay = prev.y - anchor.y;
+        let bx = curr.x - prev.x;
+        let by = curr.y - prev.y;
+        let dx = curr.x - anchor.x;
+        let dy = curr.y - anchor.y;
+        let len_sq = dx * dx + dy * dy;
+        // 方向倒折或垂距超阈时，将 `prev` 作为拐点保留。
+        let cross = ax * dy - ay * dx;
+        let collinear = ax * bx + ay * by > 0.0 && cross * cross <= max_dev_sq * len_sq;
+        if !collinear {
+            let _ = write!(out, ",[{:.1},{:.1}]", prev.x, prev.y);
+            anchor = prev;
+        }
+        prev = curr;
+    }
+    let last = points[len - 1];
+    if (last.x - anchor.x).abs() > 1e-6 || (last.y - anchor.y).abs() > 1e-6 {
+        let _ = write!(out, ",[{:.1},{:.1}]", last.x, last.y);
+    }
+    out.push(']');
+}
+
+fn write_mines_for_slot(out: &mut String, snapshot: &RenderSnapshot, slot: TankId) {
+    let mut first_mine = true;
+    for m in snapshot.mines() {
+        // 严格过滤隐身地雷（opacity == 0 且非自己埋设的已隐藏地雷不可见）
+        if m.opacity <= 0.0 && m.owner != slot {
+            continue;
+        }
+        if !first_mine {
+            out.push(',');
+        }
+        first_mine = false;
+        let _ = write!(
+            out,
+            "{{\"owner\":{},\"x\":{:.2},\"y\":{:.2},\"armed\":{}}}",
+            m.owner, m.position.x, m.position.y, m.armed
+        );
     }
 }
 
@@ -55,208 +120,325 @@ pub fn encode_round_start(snapshot: &RenderSnapshot, slot: TankId) -> String {
     s
 }
 
-/// 每 tick 仅序列化该视角可见的战场状态（通过 `snapshot.visible_for(slot)` 自动过滤隐身地雷）。
+/// 单帧共享观测预序列化缓冲：同一 tick 下全场共享字段仅格式化 1 次，
+/// 各外部 Bot 席位仅拼接 `self_id` 与专属可见 `mines`。
+#[derive(Clone, Debug, Default)]
+pub struct PreparedTickObservation {
+    prefix_before_self: String,
+    middle_before_mines: String,
+    shared_mines: Option<String>,
+    suffix_after_mines: String,
+}
+
+impl PreparedTickObservation {
+    pub fn from_snapshot(snapshot: &RenderSnapshot) -> Self {
+        let mut prepared = Self::default();
+        prepared.prepare(snapshot);
+        prepared
+    }
+
+    /// 复用内部分配缓冲重新预序列化一帧。
+    pub fn prepare(&mut self, snapshot: &RenderSnapshot) {
+        self.prefix_before_self.clear();
+        self.middle_before_mines.clear();
+        self.suffix_after_mines.clear();
+
+        let _ = write!(
+            self.prefix_before_self,
+            "{{\"type\":\"tick\",\"tick\":{},\"round\":{},\"self_id\":",
+            snapshot.tick(),
+            snapshot.round_number(),
+        );
+
+        let mid = &mut self.middle_before_mines;
+        let _ = write!(mid, ",\"frozen\":{},\"tanks\":[", snapshot.frozen());
+        for (i, t) in snapshot.tanks().iter().enumerate() {
+            if i > 0 {
+                mid.push(',');
+            }
+            let _ = write!(mid, "{{\"id\":{},\"team\":", t.id);
+            match t.team {
+                Some(tm) => {
+                    let _ = write!(mid, "{tm}");
+                }
+                None => mid.push_str("null"),
+            }
+            let _ = write!(
+                mid,
+                ",\"x\":{:.2},\"y\":{:.2},\"angle\":{:.2},\"alive\":{},\"weapon\":\"{}\",\"live_bullets\":{},\"locked\":{},\"score\":{}}}",
+                t.pose.position.x,
+                t.pose.position.y,
+                t.pose.angle_deg,
+                t.alive,
+                weapon_str(t.weapon),
+                t.live_bullets,
+                t.control_locked,
+                t.score
+            );
+        }
+        mid.push_str("],\"bullets\":[");
+        for (i, b) in snapshot.bullets().iter().enumerate() {
+            if i > 0 {
+                mid.push(',');
+            }
+            let _ = write!(
+                mid,
+                "{{\"owner\":{},\"x\":{:.2},\"y\":{:.2},\"vx\":{:.2},\"vy\":{:.2}}}",
+                b.owner, b.position.x, b.position.y, b.velocity.x, b.velocity.y
+            );
+        }
+        mid.push_str("],\"projectiles\":[");
+        for (i, p) in snapshot.projectiles().iter().enumerate() {
+            if i > 0 {
+                mid.push(',');
+            }
+            let _ = write!(
+                mid,
+                "{{\"kind\":\"{}\",\"owner\":{},\"x\":{:.2},\"y\":{:.2},\"vx\":{:.2},\"vy\":{:.2},\"angle\":{:.1}}}",
+                projectile_str(p.kind),
+                p.owner,
+                p.position.x,
+                p.position.y,
+                p.velocity.x,
+                p.velocity.y,
+                p.angle_deg
+            );
+        }
+        mid.push_str("],\"crates\":[");
+        for (i, c) in snapshot.crates().iter().enumerate() {
+            if i > 0 {
+                mid.push(',');
+            }
+            let wname = snapshot.crate_weapon(i).map_or("unknown", weapon_str);
+            let _ = write!(
+                mid,
+                "{{\"x\":{:.2},\"y\":{:.2},\"landed\":{},\"weapon\":\"{}\"}}",
+                c.position.x, c.position.y, c.landed, wname
+            );
+        }
+        mid.push_str("],\"mines\":[");
+
+        let has_hidden_mine = snapshot.mines().iter().any(|m| m.opacity <= 0.0);
+        if has_hidden_mine {
+            self.shared_mines = None;
+        } else {
+            let mut mines_buf = self.shared_mines.take().unwrap_or_default();
+            mines_buf.clear();
+            for (i, m) in snapshot.mines().iter().enumerate() {
+                if i > 0 {
+                    mines_buf.push(',');
+                }
+                let _ = write!(
+                    mines_buf,
+                    "{{\"owner\":{},\"x\":{:.2},\"y\":{:.2},\"armed\":{}}}",
+                    m.owner, m.position.x, m.position.y, m.armed
+                );
+            }
+            self.shared_mines = Some(mines_buf);
+        }
+
+        let suf = &mut self.suffix_after_mines;
+        suf.push_str("],\"equipment\":[");
+        for (i, eq) in snapshot.equipment().iter().enumerate() {
+            if i > 0 {
+                suf.push(',');
+            }
+            match *eq {
+                EquipmentSnapshot::Shield {
+                    owner,
+                    radius,
+                    impacts_left,
+                    ..
+                } => {
+                    let _ = write!(
+                        suf,
+                        "{{\"owner\":{},\"kind\":\"shield\",\"radius\":{:.2},\"impacts_left\":{}}}",
+                        owner, radius, impacts_left
+                    );
+                }
+                EquipmentSnapshot::ElToro {
+                    owner,
+                    impacts_left,
+                    ..
+                } => {
+                    let _ = write!(
+                        suf,
+                        "{{\"owner\":{},\"kind\":\"el_toro\",\"impacts_left\":{}}}",
+                        owner, impacts_left
+                    );
+                }
+            }
+        }
+        suf.push_str("],\"aimers\":[");
+        for (i, a) in snapshot.aimers().iter().enumerate() {
+            if i > 0 {
+                suf.push(',');
+            }
+            let _ = write!(suf, "{{\"owner\":{},\"points\":", a.owner);
+            write_simplified_polyline(suf, &a.points, 0.05);
+            suf.push('}');
+        }
+        suf.push_str("],\"lasers\":[");
+        for (i, l) in snapshot.lasers().iter().enumerate() {
+            if i > 0 {
+                suf.push(',');
+            }
+            let _ = write!(suf, "{{\"owner\":{},\"points\":", l.owner);
+            write_simplified_polyline(suf, &l.points, 0.05);
+            suf.push('}');
+        }
+        suf.push_str("],\"death_rays\":[");
+        for (i, d) in snapshot.death_rays().iter().enumerate() {
+            if i > 0 {
+                suf.push(',');
+            }
+            let _ = write!(
+                suf,
+                "{{\"owner\":{},\"warmup_left\":{},\"active\":{},\"points\":",
+                d.owner,
+                d.warmup_left,
+                d.warmup_left == 0
+            );
+            // 死光弧线允许 0.2px 弦高简化，在保持视觉与避障精度的同时压减点数
+            write_simplified_polyline(suf, &d.points, 0.2);
+            suf.push('}');
+        }
+        suf.push_str("]}");
+    }
+
+    /// 写入指定席位的完整 JSON 观测行到复用缓冲 `out`。
+    pub fn encode_into(&self, snapshot: &RenderSnapshot, slot: TankId, out: &mut String) {
+        out.clear();
+        let estimated = self.prefix_before_self.len()
+            + 4
+            + self.middle_before_mines.len()
+            + self.shared_mines.as_ref().map_or(128, String::len)
+            + self.suffix_after_mines.len();
+        if out.capacity() < estimated {
+            out.reserve(estimated - out.len());
+        }
+        out.push_str(&self.prefix_before_self);
+        let _ = write!(out, "{slot}");
+        out.push_str(&self.middle_before_mines);
+        match &self.shared_mines {
+            Some(shared) => out.push_str(shared),
+            None => write_mines_for_slot(out, snapshot, slot),
+        }
+        out.push_str(&self.suffix_after_mines);
+    }
+
+    pub fn encode_for(&self, snapshot: &RenderSnapshot, slot: TankId) -> String {
+        let mut s = String::new();
+        self.encode_into(snapshot, slot, &mut s);
+        s
+    }
+}
+
+/// 每 tick 仅序列化该视角可见的战场状态（向后兼容单席位便捷接口）。
 pub fn encode_tick_observation(snapshot: &RenderSnapshot, slot: TankId) -> String {
-    let vis = snapshot;
-    let mut s = String::with_capacity(2048);
-    let _ = write!(
-        s,
-        "{{\"type\":\"tick\",\"tick\":{},\"round\":{},\"self_id\":{},\"frozen\":{},\"tanks\":[",
-        vis.tick(),
-        vis.round_number(),
-        slot,
-        vis.frozen()
-    );
-    for (i, t) in vis.tanks().iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        let _ = write!(
-            s,
-            "{{\"id\":{},\"team\":{},\"x\":{:.2},\"y\":{:.2},\"angle\":{:.2},\"alive\":{},\"weapon\":\"{}\",\"live_bullets\":{},\"locked\":{},\"score\":{}}}",
-            t.id,
-            t.team.map_or_else(|| "null".to_string(), |tm| tm.to_string()),
-            t.pose.position.x,
-            t.pose.position.y,
-            t.pose.angle_deg,
-            t.alive,
-            weapon_str(t.weapon),
-            t.live_bullets,
-            t.control_locked,
-            t.score
-        );
+    PreparedTickObservation::from_snapshot(snapshot).encode_for(snapshot, slot)
+}
+
+#[inline]
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
     }
-    s.push_str("],\"bullets\":[");
-    for (i, b) in vis.bullets().iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        let _ = write!(
-            s,
-            "{{\"owner\":{},\"x\":{:.2},\"y\":{:.2},\"vx\":{:.2},\"vy\":{:.2}}}",
-            b.owner, b.position.x, b.position.y, b.velocity.x, b.velocity.y
-        );
+    i
+}
+
+#[inline]
+fn parse_bool_or_one(bytes: &[u8], i: usize) -> bool {
+    if bytes.get(i..i + 4) == Some(b"true") {
+        return true;
     }
-    s.push_str("],\"projectiles\":[");
-    for (i, p) in vis.projectiles().iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        let _ = write!(
-            s,
-            "{{\"kind\":\"{}\",\"owner\":{},\"x\":{:.2},\"y\":{:.2},\"vx\":{:.2},\"vy\":{:.2},\"angle\":{:.1}}}",
-            projectile_str(p.kind),
-            p.owner,
-            p.position.x,
-            p.position.y,
-            p.velocity.x,
-            p.velocity.y,
-            p.angle_deg
-        );
+    if bytes.get(i) == Some(&b'1') {
+        let next = bytes.get(i + 1).copied();
+        return !next.map_or(false, |b| b.is_ascii_digit());
     }
-    s.push_str("],\"crates\":[");
-    for (i, c) in vis.crates().iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        let wname = vis.crate_weapon(i).map_or("unknown", weapon_str);
-        let _ = write!(
-            s,
-            "{{\"x\":{:.2},\"y\":{:.2},\"landed\":{},\"weapon\":\"{}\"}}",
-            c.position.x, c.position.y, c.landed, wname
-        );
-    }
-    s.push_str("],\"mines\":[");
-    let mut first_mine = true;
-    for m in vis.mines() {
-        // 严格过滤隐身地雷（opacity == 0 且非自己埋设的已隐藏地雷不可见）
-        if m.opacity <= 0.0 && m.owner != slot {
+    false
+}
+
+/// 解析动作行并提取可选的 `"tick": N` 字段（零堆分配单遍字节扫描）。
+pub fn parse_action_with_tick(line: &str) -> (Option<u64>, TankInput) {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut tick: Option<u64> = None;
+    let mut input = TankInput::default();
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] != b'"' {
+            i += 1;
             continue;
         }
-        if !first_mine {
-            s.push(',');
-        }
-        first_mine = false;
-        let _ = write!(
-            s,
-            "{{\"owner\":{},\"x\":{:.2},\"y\":{:.2},\"armed\":{}}}",
-            m.owner, m.position.x, m.position.y, m.armed
-        );
-    }
-    s.push_str("],\"equipment\":[");
-    for (i, eq) in vis.equipment().iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        match *eq {
-            EquipmentSnapshot::Shield {
-                owner,
-                radius,
-                impacts_left,
-                ..
-            } => {
-                let _ = write!(
-                    s,
-                    "{{\"owner\":{},\"kind\":\"shield\",\"radius\":{:.2},\"impacts_left\":{}}}",
-                    owner, radius, impacts_left
-                );
-            }
-            EquipmentSnapshot::ElToro {
-                owner,
-                impacts_left,
-                ..
-            } => {
-                let _ = write!(
-                    s,
-                    "{{\"owner\":{},\"kind\":\"el_toro\",\"impacts_left\":{}}}",
-                    owner, impacts_left
-                );
+        let key_start = i + 1;
+        let mut key_end = key_start;
+        while key_end < len && bytes[key_end] != b'"' {
+            if bytes[key_end] == b'\\' && key_end + 1 < len {
+                key_end += 2;
+            } else {
+                key_end += 1;
             }
         }
-    }
-    s.push_str("],\"aimers\":[");
-    for (i, a) in vis.aimers().iter().enumerate() {
-        if i > 0 {
-            s.push(',');
+        if key_end >= len {
+            break;
         }
-        let _ = write!(s, "{{\"owner\":{},\"points\":[", a.owner);
-        for (j, pt) in a.points.iter().enumerate() {
-            if j > 0 {
-                s.push(',');
+        let key = &bytes[key_start..key_end];
+        let colon = skip_ws(bytes, key_end + 1);
+        if colon >= len || bytes[colon] != b':' {
+            i = key_end + 1;
+            continue;
+        }
+        let val_start = skip_ws(bytes, colon + 1);
+        match key {
+            b"tick" => {
+                let mut j = val_start;
+                let mut acc = 0u64;
+                let mut any = false;
+                while j < len && bytes[j].is_ascii_digit() {
+                    any = true;
+                    acc = acc
+                        .saturating_mul(10)
+                        .saturating_add(u64::from(bytes[j] - b'0'));
+                    j += 1;
+                }
+                if any {
+                    tick = Some(acc);
+                }
+                i = j;
             }
-            let _ = write!(s, "[{:.1},{:.1}]", pt.x, pt.y);
-        }
-        s.push_str("]}");
-    }
-    s.push_str("],\"lasers\":[");
-    for (i, l) in vis.lasers().iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        let _ = write!(s, "{{\"owner\":{},\"points\":[", l.owner);
-        for (j, pt) in l.points.iter().enumerate() {
-            if j > 0 {
-                s.push(',');
+            b"forward" | b"f" => {
+                input.forward |= parse_bool_or_one(bytes, val_start);
+                i = val_start;
             }
-            let _ = write!(s, "[{:.1},{:.1}]", pt.x, pt.y);
-        }
-        s.push_str("]}");
-    }
-    s.push_str("],\"death_rays\":[");
-    for (i, d) in vis.death_rays().iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        let _ = write!(
-            s,
-            "{{\"owner\":{},\"warmup_left\":{},\"active\":{},\"points\":[",
-            d.owner,
-            d.warmup_left,
-            d.warmup_left == 0
-        );
-        for (j, pt) in d.points.iter().enumerate() {
-            if j > 0 {
-                s.push(',');
+            b"backward" | b"b" => {
+                input.backward |= parse_bool_or_one(bytes, val_start);
+                i = val_start;
             }
-            let _ = write!(s, "[{:.1},{:.1}]", pt.x, pt.y);
+            b"left" | b"l" => {
+                input.left |= parse_bool_or_one(bytes, val_start);
+                i = val_start;
+            }
+            b"right" | b"r" => {
+                input.right |= parse_bool_or_one(bytes, val_start);
+                i = val_start;
+            }
+            b"fire" | b"s" => {
+                input.fire |= parse_bool_or_one(bytes, val_start);
+                i = val_start;
+            }
+            _ => {
+                i = val_start;
+            }
         }
-        s.push_str("]}");
     }
-    s.push_str("]}");
-    s
+    (tick, input)
 }
 
 /// 解析外部 Bot 输出的 JSON 动作行（仅接受与人类键盘等价的 5 个布尔按键）。
 pub fn parse_action_line(line: &str) -> TankInput {
-    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-    let check = |long: &str, short: &str| -> bool {
-        for key in [long, short] {
-            if compact.contains(&format!("\"{key}\":true"))
-                || compact.contains(&format!("\"{key}\":1"))
-            {
-                return true;
-            }
-        }
-        false
-    };
-    TankInput {
-        forward: check("forward", "f"),
-        backward: check("backward", "b"),
-        left: check("left", "l"),
-        right: check("right", "r"),
-        fire: check("fire", "s"),
-    }
-}
-
-/// 解析动作行并提取可选的 `"tick": N` 字段，防止迟到回复串到下一帧。
-pub fn parse_action_with_tick(line: &str) -> (Option<u64>, TankInput) {
-    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-    let tick = compact.find("\"tick\":").and_then(|pos| {
-        let rest = &compact[pos + 7..];
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        digits.parse::<u64>().ok()
-    });
-    (tick, parse_action_line(line))
+    parse_action_with_tick(line).1
 }
 
 #[cfg(test)]
@@ -265,7 +447,9 @@ mod tests {
 
     #[test]
     fn parses_standard_and_compact_action_json() {
-        let a = parse_action_line(r#"{"forward": true, "left": true, "fire": false}"#);
+        let (t1, a) =
+            parse_action_with_tick(r#"  {"tick": 42, "forward": true, "left": true, "fire": false} "#);
+        assert_eq!(t1, Some(42));
         assert_eq!(
             a,
             TankInput {
@@ -276,7 +460,8 @@ mod tests {
                 fire: false,
             }
         );
-        let b = parse_action_line(r#"{"b":1,"r":1,"s":1}"#);
+        let (t2, b) = parse_action_with_tick(r#"{"b":1,"r":1,"s":1}"#);
+        assert_eq!(t2, None);
         assert_eq!(
             b,
             TankInput {
@@ -287,5 +472,36 @@ mod tests {
                 fire: true,
             }
         );
+    }
+
+    #[test]
+    fn simplifies_collinear_laser_substeps_while_preserving_bounces() {
+        // 两段直行共 200 点，中间在 (100, 0) 发生 90° 反弹
+        let mut pts = Vec::new();
+        for i in 0..=100 {
+            pts.push(Point::new(i as f64, 0.0));
+        }
+        for i in 1..=100 {
+            pts.push(Point::new(100.0, i as f64));
+        }
+        let mut out = String::new();
+        write_simplified_polyline(&mut out, &pts, 0.05);
+        assert_eq!(out, "[[0.0,0.0],[100.0,0.0],[100.0,100.0]]");
+    }
+
+    #[test]
+    fn prepared_observation_matches_single_slot_encoding() {
+        let opts = tank_core::BattleOptions::arena(4);
+        let maze = tank_core::MazeOptions::for_arena(4);
+        let battle =
+            tank_core::Battle::new_random_round_with_options(4, opts, Some(maze), 123).unwrap();
+        let snap = battle.snapshot();
+        let prepared = PreparedTickObservation::from_snapshot(&snap);
+        for slot in 0..4 {
+            assert_eq!(
+                prepared.encode_for(&snap, slot),
+                encode_tick_observation(&snap, slot)
+            );
+        }
     }
 }

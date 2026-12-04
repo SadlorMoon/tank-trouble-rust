@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use tank_core::{RenderSnapshot, TankId, TankInput};
 
-use crate::protocol::{encode_round_start, encode_tick_observation, parse_action_with_tick};
+use crate::protocol::{
+    encode_round_start, parse_action_with_tick, PreparedTickObservation,
+};
 
 const STDERR_TAIL_LIMIT: usize = 20;
 
@@ -24,6 +26,7 @@ pub struct SubprocessBot {
     timeout: Duration,
     delay_ticks: usize,
     obs_queue: VecDeque<(u64, String)>,
+    scratch_obs: String,
     last_round: u64,
     pub timeouts: u64,
 }
@@ -93,6 +96,7 @@ impl SubprocessBot {
             timeout: Duration::from_millis(timeout_ms.max(1)),
             delay_ticks,
             obs_queue: VecDeque::new(),
+            scratch_obs: String::with_capacity(2048),
             last_round: 0,
             timeouts: 0,
         })
@@ -121,6 +125,16 @@ impl SubprocessBot {
 
     /// 阶段 1：向子进程异步写入本帧观测（不阻塞等待），返回本次实际下发的观测 tick。
     pub fn send_observation(&mut self, snapshot: &RenderSnapshot) -> Option<u64> {
+        let prepared = PreparedTickObservation::from_snapshot(snapshot);
+        self.send_prepared_observation(snapshot, &prepared)
+    }
+
+    /// 复用本帧预序列化公共段落，向子进程异步写入本帧观测。
+    pub fn send_prepared_observation(
+        &mut self,
+        snapshot: &RenderSnapshot,
+        prepared: &PreparedTickObservation,
+    ) -> Option<u64> {
         if snapshot.round_number() != self.last_round {
             self.last_round = snapshot.round_number();
             self.obs_queue.clear();
@@ -130,7 +144,15 @@ impl SubprocessBot {
             let _ = writeln!(self.stdin, "{header}");
             let _ = self.stdin.flush();
         }
-        let obs = encode_tick_observation(snapshot, self.slot);
+        if self.delay_ticks == 0 {
+            prepared.encode_into(snapshot, self.slot, &mut self.scratch_obs);
+            if writeln!(self.stdin, "{}", self.scratch_obs).is_err() || self.stdin.flush().is_err()
+            {
+                return None;
+            }
+            return Some(snapshot.tick());
+        }
+        let obs = prepared.encode_for(snapshot, self.slot);
         self.obs_queue.push_back((snapshot.tick(), obs));
         if self.obs_queue.len() <= self.delay_ticks {
             return None;
@@ -183,10 +205,17 @@ pub fn decide_batch(
     snapshot: &RenderSnapshot,
     timeout_ms: u64,
 ) -> Vec<Option<TankInput>> {
+    if !bots.iter().any(Option::is_some) {
+        return vec![None; bots.len()];
+    }
+    let prepared = PreparedTickObservation::from_snapshot(snapshot);
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
     let mut pending: Vec<Option<u64>> = Vec::with_capacity(bots.len());
     for bot in bots.iter_mut() {
-        pending.push(bot.as_mut().and_then(|b| b.send_observation(snapshot)));
+        pending.push(
+            bot.as_mut()
+                .and_then(|b| b.send_prepared_observation(snapshot, &prepared)),
+        );
     }
     let mut results = vec![None; bots.len()];
     for ((bot, sent), out) in bots

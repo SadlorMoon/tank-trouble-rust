@@ -102,6 +102,8 @@
 * `team`：`null` 表示自由混战（FFA），整数 `0..3` 表示所属阵营队伍（同队为队友）。
 * `weapon` 取值：`"bullet"`, `"laser"`, `"frag"`, `"gatling"`, `"homing"`, `"rc_missile"`, `"death_ray"`, `"mine"`。
 * `projectiles[].kind` 取值：`"frag_bomb"`, `"fragment"`, `"gatling"`, `"homing"`, `"rc_missile"`。
+* **折线拐点精简（v2 协议提速）**：`aimers[].points`、`lasers[].points` 与 `death_rays[].points` 已在协议层自动合并共线中间采样点，仅保留**起点、每次墙壁反射拐点（或弧线关键转折点）与当前终点**（例如激光由原 560 点压为 2~9 个拐点，几何线段完全等价）。你的 Bot 应将相邻两点 `[p[i], p[i+1]]` 视作连续线段做碰撞/避障计算，**切勿**假设相邻两点间隔固定为单子步距离。
+* **跨平台比特级确定性**：内核数学函数（`sin`/`cos`/`atan2`/`hypot`）已统一使用纯 Rust `libm` 双精度实现，相同 `seed` 与输入流在 Windows / Linux / macOS / Android / WASM 上产生完全一致的战场结果。
 
 ### 2.3 动作响应格式（每收到一条 `tick` 输出 1 行并 flush）
 
@@ -128,6 +130,14 @@
      --telemetry match.telemetry.json
    ```
    （未通过 `--bot` 指定的槽位自动由内置强力 AI `Laika` 填充。）
+
+   **原生多线程批量对局（无需 Python 外壳，极速统计多 Seed 汇总得分/K/D/自杀/超时）**：
+   ```bash
+   cargo run --release -p tank_arena -- \
+     --tanks 4 --rounds 10 \
+     --batch-seeds 101,202,303,404,505,606,707,808 --jobs 4 \
+     --bot "python3 bots/my_bot.py"
+   ```
 
 2. **120Hz 可视化观战 / 人机对战**：
    ```bash

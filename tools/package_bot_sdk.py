@@ -78,13 +78,13 @@ README_BLACKBOX = """# TankTrouble AI Arena — 黑盒 Bot 开发沙盒包
 - `eval_bot.py`：多 Seed 并发评测脚本（自动统计胜率、K/D、自杀率、超时与报错日志）
 
 ## 快速开始
-1. 先阅读 `docs/BOT_SDK_黑盒开发指南.md`。
+1. 先阅读 `docs/BOT_SDK_黑盒开发指南.md`（注意 `aimers`/`lasers`/`death_rays` 的 `points` 为精简后的线段拐点序列，按相邻两点构成线段处理即可）。
 2. 复制 `bot_template.py` 为 `my_bot.py` 并实现战斗逻辑。
 3. 运行多 Seed 评测（默认对战内置强力 AI Laika）：
    ```bash
    python3 eval_bot.py --bot "python3 my_bot.py" --mode vs-laika --tanks 4 --rounds 10 --save-replays
    ```
-   （Windows 下可将 `python3` 替换为 `python`）
+   （Windows 下可将 `python3` 替换为 `python`；也可直接调用 `bin/tank_arena --batch-seeds 101,202,303,404 --jobs 4 --bot "python my_bot.py"` 做原生多线程快速压测）
 4. 阅读 `eval_out/eval_report.json` 与 `eval_out/seed_*.telemetry.json`，定位超时、报错、自杀或致死威胁后迭代代码。
 5. 进行新旧版本 A/B 回归对比：
    ```bash
@@ -97,13 +97,16 @@ def locate_target_dir(repo_root: Path) -> Path:
     env_dir = os.environ.get("CARGO_TARGET_DIR")
     if env_dir:
         return Path(env_dir)
+    repo_target = repo_root / "target"
+    if repo_target.exists():
+        return repo_target
     if os.name == "nt":
         local_app = os.environ.get("LOCALAPPDATA")
         if local_app:
             win_dir = Path(local_app) / "tank-trouble-arena-target"
             if win_dir.exists():
                 return win_dir
-    return repo_root / "target"
+    return repo_target
 
 
 def main() -> int:

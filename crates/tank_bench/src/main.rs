@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use tank_ai::profile::{ai_profile_snapshot, reset_ai_profile};
 use tank_ai::LaikaBot;
-use tank_arena::protocol::{encode_tick_observation, parse_action_with_tick};
+use tank_arena::protocol::{parse_action_with_tick, PreparedTickObservation};
 use tank_bench::{all_golden_digests, RandomDriver};
 use tank_core::{
     Battle, BattleOptions, EquipmentKind, GameRng, MazeOptions, RenderSnapshot, SplitMix64,
@@ -339,19 +339,24 @@ fn bench_arena_ipc_16p() {
     let snap = battle.snapshot();
     let sample_reply = "  {\"tick\": 10, \"forward\": true, \"backward\": false, \"left\": true, \"right\": false, \"fire\": true}\n";
     let iters = 1_000u64;
+    let mut prepared = PreparedTickObservation::default();
+    let mut slot_buf = String::with_capacity(4096);
+    // warm up buffer capacities
+    prepared.prepare(&snap);
+    prepared.encode_into(&snap, 0, &mut slot_buf);
     let (a0, _) = alloc_counters();
     let s = Instant::now();
     let mut payload_bytes = 0usize;
     let mut sink = 0usize;
     for _ in 0..iters {
         payload_bytes = 0;
+        prepared.prepare(black_box(&snap));
         for slot in 0..16 {
-            let v = snap.visible_for(Some(slot));
-            let json = encode_tick_observation(black_box(&v), slot);
-            payload_bytes += json.len();
+            prepared.encode_into(black_box(&snap), slot, &mut slot_buf);
+            payload_bytes += slot_buf.len();
             let act = parse_action_with_tick(black_box(sample_reply));
             sink = sink.wrapping_add(usize::from(act.0.is_some()));
-            black_box(json);
+            black_box(&slot_buf);
         }
     }
     let us = s.elapsed().as_secs_f64() * 1e6 / iters as f64;
