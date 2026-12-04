@@ -731,6 +731,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tank_rl"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tank_ai",
+ "tank_core",
+]
+
+[[package]]
 name = "tank_server"
 version = "0.1.0"
 dependencies = [
