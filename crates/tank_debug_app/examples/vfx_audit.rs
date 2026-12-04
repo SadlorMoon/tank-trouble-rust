@@ -20,10 +20,14 @@ mod input;
 #[path = "../src/arena_menu.rs"]
 mod arena_menu;
 #[allow(dead_code)]
+#[path = "../src/spectator.rs"]
+mod spectator;
+#[allow(dead_code)]
 #[path = "../src"]
 mod desktop {
     pub mod render;
 }
+use desktop::render;
 
 use desktop::render::{Frame, HEIGHT, WIDTH};
 use interpolate::Snapshots;

@@ -9,13 +9,20 @@ use crate::interpolate::RenderFrame;
 use crate::arena_menu::{TriggerButtonCache, UnifiedMenuState};
 use crate::menus::{MenuFont, MenuOverlayState, MenuPainter};
 #[allow(unused_imports)]
-pub use hud::{right_sidebar_sandbox_click, ArenaHudInfo, KillFeedEntry, ARENA_SIDEBAR_W, ARENA_STAGE_H, ARENA_STAGE_W};
+pub use hud::{
+    left_sidebar_tank_click, replay_bar_click, replay_bar_timeline_ratio,
+    right_sidebar_sandbox_click, ArenaHudInfo, KillFeedEntry, ReplayBarAction, ARENA_SIDEBAR_W,
+    ARENA_STAGE_H, ARENA_STAGE_W,
+};
+use crate::spectator::{SpectatorCamera, REPLAY_BAR_H};
 use hud::{HudCache, HudState};
 use std::io;
 use tank::TankColors;
 use tank_ai::LaikaStatus;
 use tank_core::config::{HEIGHTTOBOTTOM, MOVIEHEIGHT, MOVIEWIDTH};
-use tank_core::{EquipmentSnapshot, Point, ProjectileKind, RenderSnapshot, TankPose};
+use tank_core::{
+    EquipmentSnapshot, Point, ProjectileKind, RenderSnapshot, TankPose, TeamPing, TeamPingKind,
+};
 use tiny_skia::{
     Color, FillRule, FilterQuality, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap,
     PixmapMut, PixmapPaint, Rect, Stroke, Transform,
@@ -54,6 +61,9 @@ struct ArenaKey {
     walls_hash: u64,
     arena_mode: bool,
     scene_size: (u32, u32),
+    view_sx: u32,
+    view_tx: u32,
+    view_ty: u32,
 }
 
 fn hash_wall_segments(snapshot: &RenderSnapshot) -> u64 {
@@ -86,6 +96,8 @@ pub struct Frame {
     show_trails: bool,
     arena_hud: ArenaHudInfo,
     kill_feed: Vec<KillFeedEntry>,
+    camera: SpectatorCamera,
+    active_pings: Vec<TeamPing>,
     #[cfg(test)]
     arena_redraws: usize,
     pub bench_stats: Option<RenderBenchStats>,
@@ -134,6 +146,8 @@ impl Frame {
             show_trails: false,
             arena_hud: ArenaHudInfo::default(),
             kill_feed: Vec::new(),
+            camera: SpectatorCamera::default(),
+            active_pings: Vec::new(),
             #[cfg(test)]
             arena_redraws: 0,
             bench_stats: None,
@@ -226,6 +240,19 @@ impl Frame {
         self.kill_feed.clear();
     }
 
+    pub fn set_kill_feed(&mut self, entries: Vec<KillFeedEntry>) {
+        self.kill_feed = entries;
+    }
+
+    pub fn set_camera(&mut self, camera: SpectatorCamera) {
+        self.camera = camera;
+    }
+
+    pub fn set_active_pings(&mut self, pings: &[TeamPing]) {
+        self.active_pings.clear();
+        self.active_pings.extend_from_slice(pings);
+    }
+
     pub fn save_png(&self, path: &std::path::Path) -> io::Result<()> {
         let Some(scene) = &self.scene else {
             return Err(io::Error::other("尚无已渲染帧可导出 PNG"));
@@ -291,6 +318,16 @@ impl Frame {
         let y = (height as f32 - sh * scale) / 2.0;
         let transform = Transform::from_row(scale, 0.0, 0.0, scale, x, y);
         let scene = pixmap(&mut self.scene, width, height)?;
+        let origin = arena_origin_for(snapshot, self.arena_mode);
+        let base_view = arena_view_for(snapshot, origin, self.arena_mode);
+        let reserve_bottom_bar = self.arena_mode && self.arena_hud.replay_bar.is_some();
+        let (effective_view, minimap_norm) = if self.arena_mode {
+            self.camera
+                .apply_view(snapshot, origin, base_view, reserve_bottom_bar)
+        } else {
+            (base_view, [0.0, 0.0, 1.0, 1.0])
+        };
+        let arena_transform = effective_view.post_concat(transform);
         let arena_key = ArenaKey {
             round: snapshot.round_number(),
             dimensions: snapshot.dimensions(),
@@ -298,10 +335,11 @@ impl Frame {
             walls_hash: hash_wall_segments(snapshot),
             arena_mode: self.arena_mode,
             scene_size: (width, height),
+            view_sx: arena_transform.sx.to_bits(),
+            view_tx: arena_transform.tx.to_bits(),
+            view_ty: arena_transform.ty.to_bits(),
         };
         let background = pixmap(&mut self.static_arena_cache, width, height)?;
-        let origin = arena_origin_for(snapshot, self.arena_mode);
-        let arena_transform = arena_view_for(snapshot, origin, self.arena_mode).post_concat(transform);
         if self.arena_key.as_ref() != Some(&arena_key) {
             background.fill(color(if self.arena_mode { 0x111722 } else { PAGE }, 255));
             Canvas {
@@ -356,6 +394,39 @@ impl Frame {
         );
         let t_hud0 = self.bench_stats.as_ref().map(|_| std::time::Instant::now());
         if self.arena_mode {
+            if self.camera.show_pings && !self.active_pings.is_empty() {
+                draw_team_pings(
+                    scene,
+                    world_transform,
+                    transform,
+                    &self.hud_cache,
+                    snapshot,
+                    origin,
+                    &self.active_pings,
+                );
+            }
+            if self.camera.show_labels {
+                draw_tank_labels(
+                    scene,
+                    world_transform,
+                    transform,
+                    &self.hud_cache,
+                    frame,
+                    origin,
+                    &self.arena_hud.bot_names,
+                    self.camera.zoom,
+                );
+            }
+            if self.camera.is_zoomed() {
+                draw_minimap(
+                    scene,
+                    transform,
+                    snapshot,
+                    minimap_norm,
+                    self.camera.follow_tank,
+                    reserve_bottom_bar,
+                );
+            }
             self.hud_cache.draw_arena_sidebars(
                 scene,
                 transform,
@@ -1235,6 +1306,286 @@ fn laika_expression(snapshot: &RenderSnapshot) -> LaikaPose {
         LaikaPose::Blink
     } else {
         LaikaPose::Idle
+    }
+}
+
+fn team_ping_rgb(team: u8) -> u32 {
+    match team {
+        1 => 0xEF4444,
+        2 => 0x3B82F6,
+        3 => 0x22C55E,
+        4 => 0xEAB308,
+        _ => 0x38BDF8,
+    }
+}
+
+fn team_ping_label(kind: TeamPingKind) -> &'static str {
+    match kind {
+        TeamPingKind::Focus { .. } => "集火",
+        TeamPingKind::HoldLine => "守线",
+        TeamPingKind::TakeCrate => "抢箱",
+        TeamPingKind::MineWarning => "雷区",
+        TeamPingKind::Retreat => "撤退",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_team_pings(
+    scene: &mut Pixmap,
+    world_transform: Transform,
+    stage_transform: Transform,
+    hud: &HudCache,
+    snapshot: &RenderSnapshot,
+    origin: Point,
+    pings: &[TeamPing],
+) {
+    let stage_inv = stage_transform.invert().unwrap_or_default();
+    let mut stage_canvas = Canvas {
+        scene,
+        transform: stage_transform,
+    };
+    let tick = snapshot.tick();
+    for ping in pings {
+        let age = tick.saturating_sub(ping.tick);
+        if age > 75 {
+            continue;
+        }
+        let fade = if age < 50 {
+            1.0_f32
+        } else {
+            (75 - age) as f32 / 25.0
+        };
+        let accent = team_ping_rgb(ping.team);
+        let mut p = tiny_skia::Point::from_xy(
+            (origin.x + ping.position.x) as f32,
+            (origin.y + ping.position.y) as f32,
+        );
+        world_transform.map_point(&mut p);
+        stage_inv.map_point(&mut p);
+        if p.x < ARENA_SIDEBAR_W || p.x > ARENA_STAGE_W - ARENA_SIDEBAR_W || p.y < 0.0 || p.y > ARENA_STAGE_H {
+            continue;
+        }
+        let pulse = 7.0 + ((age % 20) as f32) * 0.55;
+        let ring_alpha = ((1.0 - ((age % 20) as f32) / 20.0) * 210.0 * fade) as u8;
+        if let Some(circle) = PathBuilder::from_circle(p.x, p.y, pulse) {
+            let stroke = Stroke {
+                width: 1.8,
+                ..Stroke::default()
+            };
+            stage_canvas.stroke(&circle, accent, ring_alpha, &stroke);
+        }
+        if let Some(dot) = PathBuilder::from_circle(p.x, p.y, 2.8) {
+            stage_canvas.fill(&dot, accent, (235.0 * fade) as u8);
+        }
+        // Focus 信号画一条细引导线指向目标坦克
+        if let TeamPingKind::Focus { target } = ping.kind {
+            if let Some(t) = snapshot.tanks().get(target).filter(|t| t.alive) {
+                let mut tp = tiny_skia::Point::from_xy(
+                    (origin.x + t.pose.position.x) as f32,
+                    (origin.y + t.pose.position.y) as f32,
+                );
+                world_transform.map_point(&mut tp);
+                stage_inv.map_point(&mut tp);
+                let mut pb = PathBuilder::new();
+                pb.move_to(p.x, p.y);
+                pb.line_to(tp.x, tp.y);
+                if let Some(line) = pb.finish() {
+                    let st = Stroke {
+                        width: 1.2,
+                        ..Stroke::default()
+                    };
+                    stage_canvas.stroke(&line, accent, (130.0 * fade) as u8, &st);
+                }
+            }
+        }
+        let label = team_ping_label(ping.kind);
+        let tw = hud.measure_text(label, 8.5);
+        let pw = tw + 8.0;
+        let ph = 13.0;
+        let bx = p.x - pw * 0.5;
+        let by = p.y - pulse - ph - 2.0;
+        if let Some(rect) = Rect::from_xywh(bx, by, pw, ph) {
+            stage_canvas.scene.fill_rect(
+                rect,
+                &paint(0x0F172A, (205.0 * fade) as u8),
+                stage_canvas.transform,
+                None,
+            );
+        }
+        if let Some(bar) = Rect::from_xywh(bx, by, 2.5, ph) {
+            stage_canvas.scene.fill_rect(
+                bar,
+                &paint(accent, (240.0 * fade) as u8),
+                stage_canvas.transform,
+                None,
+            );
+        }
+        stage_canvas.text_alpha(
+            hud.glyphs(),
+            (bx + 4.5, by + 9.8),
+            8.5,
+            label,
+            0xF8FAFC,
+            (245.0 * fade) as u8,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tank_labels(
+    scene: &mut Pixmap,
+    world_transform: Transform,
+    stage_transform: Transform,
+    hud: &HudCache,
+    frame: RenderFrame<'_>,
+    origin: Point,
+    bot_names: &[String],
+    camera_zoom: f32,
+) {
+    let snapshot = frame.snapshot;
+    let stage_inv = stage_transform.invert().unwrap_or_default();
+    let mut stage_canvas = Canvas {
+        scene,
+        transform: stage_transform,
+    };
+    for tank in snapshot.tanks().iter().filter(|t| t.alive) {
+        let pose = frame.tank_pose(tank.id, tank.pose);
+        let mut p = tiny_skia::Point::from_xy(
+            (origin.x + pose.position.x) as f32,
+            (origin.y + pose.position.y) as f32,
+        );
+        world_transform.map_point(&mut p);
+        stage_inv.map_point(&mut p);
+        if p.x < ARENA_SIDEBAR_W + 4.0
+            || p.x > ARENA_STAGE_W - ARENA_SIDEBAR_W - 4.0
+            || p.y < 14.0
+            || p.y > ARENA_STAGE_H - 4.0
+        {
+            continue;
+        }
+        let raw_name = bot_names
+            .get(tank.id)
+            .map(String::as_str)
+            .unwrap_or("Bot");
+        let short_name: String = raw_name.chars().take(9).collect();
+        let accent = TankColors::for_tank(snapshot, tank.id, false, true).turret;
+        let tw = hud.measure_text(&short_name, 8.0);
+        let pw = tw + 10.0;
+        let ph = 12.5;
+        let bx = p.x - pw * 0.5;
+        let by = p.y - (13.0 + 13.0 * camera_zoom);
+        if let Some(rect) = Rect::from_xywh(bx, by, pw, ph) {
+            stage_canvas.scene.fill_rect(
+                rect,
+                &paint(0x0F172A, 185),
+                stage_canvas.transform,
+                None,
+            );
+        }
+        if let Some(bar) = Rect::from_xywh(bx, by, 2.5, ph) {
+            stage_canvas
+                .scene
+                .fill_rect(bar, &paint(accent, 235), stage_canvas.transform, None);
+        }
+        stage_canvas.text_alpha(
+            hud.glyphs(),
+            (bx + 5.0, by + 9.2),
+            8.0,
+            &short_name,
+            0xF8FAFC,
+            235,
+        );
+    }
+}
+
+fn draw_minimap(
+    scene: &mut Pixmap,
+    stage_transform: Transform,
+    snapshot: &RenderSnapshot,
+    viewport_norm: [f32; 4],
+    follow_tank: Option<usize>,
+    reserve_bottom_bar: bool,
+) {
+    let (gw, gh) = snapshot.dimensions();
+    let maze_w = (f64::from(gw) * snapshot.scale()).max(1.0) as f32;
+    let maze_h = (f64::from(gh) * snapshot.scale()).max(1.0) as f32;
+    let max_w = 136.0_f32;
+    let max_h = 98.0_f32;
+    let mm_scale = (max_w / maze_w).min(max_h / maze_h);
+    let mw = maze_w * mm_scale;
+    let mh = maze_h * mm_scale;
+    let pad = 6.0_f32;
+    let bottom_limit = if reserve_bottom_bar {
+        ARENA_STAGE_H - REPLAY_BAR_H - 8.0
+    } else {
+        ARENA_STAGE_H - 8.0
+    };
+    let bx = ARENA_STAGE_W - ARENA_SIDEBAR_W - mw - pad * 2.0 - 8.0;
+    let by = bottom_limit - mh - pad * 2.0;
+    let mx = bx + pad;
+    let my = by + pad;
+
+    let mut canvas = Canvas {
+        scene,
+        transform: stage_transform,
+    };
+    if let Some(bg) = Rect::from_xywh(bx, by, mw + pad * 2.0, mh + pad * 2.0) {
+        canvas
+            .scene
+            .fill_rect(bg, &paint(0x0F172A, 215), canvas.transform, None);
+    }
+    if let Some(inner) = Rect::from_xywh(mx, my, mw, mh) {
+        canvas
+            .scene
+            .fill_rect(inner, &paint(0x1E293B, 225), canvas.transform, None);
+    }
+    // 迷宫墙段缩略线
+    let mut wall_pb = PathBuilder::new();
+    for seg in snapshot.wall_segments() {
+        let a = seg.start();
+        let b = seg.end();
+        wall_pb.move_to(mx + a.x as f32 * mm_scale, my + a.y as f32 * mm_scale);
+        wall_pb.line_to(mx + b.x as f32 * mm_scale, my + b.y as f32 * mm_scale);
+    }
+    if let Some(walls_path) = wall_pb.finish() {
+        let st = Stroke {
+            width: 1.0,
+            ..Stroke::default()
+        };
+        canvas.stroke(&walls_path, 0x64748B, 210, &st);
+    }
+    // 存活坦克队色点
+    for tank in snapshot.tanks().iter().filter(|t| t.alive) {
+        let tx = mx + tank.pose.position.x as f32 * mm_scale;
+        let ty = my + tank.pose.position.y as f32 * mm_scale;
+        let rgb = TankColors::for_tank(snapshot, tank.id, false, true).turret;
+        let is_follow = follow_tank == Some(tank.id);
+        if is_follow {
+            if let Some(ring) = PathBuilder::from_circle(tx, ty, 4.2) {
+                canvas.fill(&ring, 0x38BDF8, 255);
+            }
+        }
+        if let Some(dot) = PathBuilder::from_circle(tx, ty, if is_follow { 2.6 } else { 2.2 }) {
+            canvas.fill(&dot, rgb, 255);
+        }
+    }
+    // 当前相机视口亮青色框
+    let vx0 = mx + viewport_norm[0] * mw;
+    let vy0 = my + viewport_norm[1] * mh;
+    let vw = ((viewport_norm[2] - viewport_norm[0]) * mw).max(4.0);
+    let vh = ((viewport_norm[3] - viewport_norm[1]) * mh).max(4.0);
+    let mut vp_pb = PathBuilder::new();
+    vp_pb.move_to(vx0, vy0);
+    vp_pb.line_to(vx0 + vw, vy0);
+    vp_pb.line_to(vx0 + vw, vy0 + vh);
+    vp_pb.line_to(vx0, vy0 + vh);
+    vp_pb.close();
+    if let Some(vp_path) = vp_pb.finish() {
+        let st = Stroke {
+            width: 1.3,
+            ..Stroke::default()
+        };
+        canvas.stroke(&vp_path, 0x38BDF8, 240, &st);
     }
 }
 

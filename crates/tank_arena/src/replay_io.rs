@@ -8,8 +8,8 @@ use std::fs;
 use std::path::Path;
 
 use tank_core::{
-    EquipmentSnapshot, Hit, MazeOptions, ProjectileKind, RenderSnapshot, TankId, TankInput,
-    WeaponKind,
+    EquipmentSnapshot, Hit, MazeOptions, Point, ProjectileKind, RenderSnapshot, TankId, TankInput,
+    TeamPing, TeamPingKind, WeaponKind,
 };
 
 pub fn encode_input_byte(input: TankInput) -> u8 {
@@ -30,6 +30,34 @@ pub fn decode_input_byte(byte: u8) -> TankInput {
     }
 }
 
+/// 回放中记录的稀疏团队语义信号事件。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReplayPingEvent {
+    pub frame_index: usize,
+    pub ping: TeamPing,
+}
+
+fn ping_kind_tag(kind: TeamPingKind) -> (&'static str, Option<TankId>) {
+    match kind {
+        TeamPingKind::Focus { target } => ("focus", Some(target)),
+        TeamPingKind::HoldLine => ("hold_line", None),
+        TeamPingKind::TakeCrate => ("take_crate", None),
+        TeamPingKind::MineWarning => ("mine_warning", None),
+        TeamPingKind::Retreat => ("retreat", None),
+    }
+}
+
+fn parse_ping_kind(tag: &str, target: Option<TankId>) -> Option<TeamPingKind> {
+    match tag {
+        "focus" => Some(TeamPingKind::Focus { target: target? }),
+        "hold_line" => Some(TeamPingKind::HoldLine),
+        "take_crate" => Some(TeamPingKind::TakeCrate),
+        "mine_warning" => Some(TeamPingKind::MineWarning),
+        "retreat" => Some(TeamPingKind::Retreat),
+        _ => None,
+    }
+}
+
 /// 紧凑确定性回放记录。
 #[derive(Clone, Debug)]
 pub struct ArenaReplay {
@@ -37,6 +65,8 @@ pub struct ArenaReplay {
     pub tank_count: usize,
     pub maze: MazeOptions,
     pub bot_names: Vec<String>,
+    pub teams: Vec<Option<u8>>,
+    pub pings: Vec<ReplayPingEvent>,
     pub frames: Vec<u8>,
 }
 
@@ -47,8 +77,21 @@ impl ArenaReplay {
             tank_count,
             maze,
             bot_names,
+            teams: vec![None; tank_count],
+            pings: Vec::new(),
             frames: Vec::new(),
         }
+    }
+
+    pub fn with_teams(mut self, teams: &[Option<u8>]) -> Self {
+        self.teams = (0..self.tank_count)
+            .map(|i| teams.get(i).copied().flatten())
+            .collect();
+        self
+    }
+
+    pub fn push_ping(&mut self, frame_index: usize, ping: TeamPing) {
+        self.pings.push(ReplayPingEvent { frame_index, ping });
     }
 
     pub fn push_tick(&mut self, inputs: &[TankInput]) {
@@ -82,6 +125,39 @@ impl ArenaReplay {
             u8::from(self.maze.open_dead_ends)
         );
         let _ = writeln!(out, "bots={}", self.bot_names.join(","));
+        if self.teams.iter().any(Option::is_some) {
+            out.push_str("teams=");
+            for (idx, team) in self.teams.iter().take(self.tank_count).enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{}", team.unwrap_or(0));
+            }
+            out.push('\n');
+        }
+        if !self.pings.is_empty() {
+            out.push_str("pings=");
+            for (idx, ev) in self.pings.iter().enumerate() {
+                if idx > 0 {
+                    out.push(';');
+                }
+                let (tag, target) = ping_kind_tag(ev.ping.kind);
+                let target_s = target.map_or(-1_isize, |t| t as isize);
+                let _ = write!(
+                    out,
+                    "{}:{}:{}:{}:{}:{:.2}:{:.2}:{}",
+                    ev.frame_index,
+                    ev.ping.sender,
+                    ev.ping.team,
+                    tag,
+                    target_s,
+                    ev.ping.position.x,
+                    ev.ping.position.y,
+                    ev.ping.tick
+                );
+            }
+            out.push('\n');
+        }
         out.push_str("hex=");
         for &b in &self.frames {
             let _ = write!(out, "{b:02x}");
@@ -96,6 +172,8 @@ impl ArenaReplay {
         let mut tank_count = 2usize;
         let mut maze = MazeOptions::for_arena(2);
         let mut bot_names = Vec::new();
+        let mut teams: Vec<Option<u8>> = Vec::new();
+        let mut pings: Vec<ReplayPingEvent> = Vec::new();
         let mut frames = Vec::new();
         for line in text.lines() {
             if let Some(v) = line.strip_prefix("seed=") {
@@ -116,6 +194,53 @@ impl ArenaReplay {
                 };
             } else if let Some(v) = line.strip_prefix("bots=") {
                 bot_names = v.split(',').map(str::to_string).collect();
+            } else if let Some(v) = line.strip_prefix("teams=") {
+                teams = v
+                    .split(',')
+                    .map(|part| match part.trim().parse::<u8>() {
+                        Ok(t) if (1..=4).contains(&t) => Some(t),
+                        _ => None,
+                    })
+                    .collect();
+            } else if let Some(v) = line.strip_prefix("pings=") {
+                for item in v.split(';').filter(|s| !s.is_empty()) {
+                    let parts: Vec<&str> = item.split(':').collect();
+                    if parts.len() < 8 {
+                        continue;
+                    }
+                    let Ok(frame_index) = parts[0].parse::<usize>() else {
+                        continue;
+                    };
+                    let Ok(sender) = parts[1].parse::<TankId>() else {
+                        continue;
+                    };
+                    let Ok(team) = parts[2].parse::<u8>() else {
+                        continue;
+                    };
+                    let target = parts[4]
+                        .parse::<isize>()
+                        .ok()
+                        .and_then(|v| (v >= 0).then_some(v as TankId));
+                    let Some(kind) = parse_ping_kind(parts[3], target) else {
+                        continue;
+                    };
+                    let (Ok(x), Ok(y)) = (parts[5].parse::<f64>(), parts[6].parse::<f64>()) else {
+                        continue;
+                    };
+                    let Ok(tick) = parts[7].parse::<u64>() else {
+                        continue;
+                    };
+                    pings.push(ReplayPingEvent {
+                        frame_index,
+                        ping: TeamPing {
+                            sender,
+                            team,
+                            tick,
+                            kind,
+                            position: Point::new(x, y),
+                        },
+                    });
+                }
             } else if let Some(hex) = line.strip_prefix("hex=") {
                 let bytes = hex.as_bytes();
                 frames.reserve(bytes.len() / 2);
@@ -126,11 +251,14 @@ impl ArenaReplay {
                 }
             }
         }
+        teams.resize(tank_count, None);
         Ok(Self {
             seed,
             tank_count,
             maze,
             bot_names,
+            teams,
+            pings,
             frames,
         })
     }
@@ -230,6 +358,7 @@ pub struct KillRecord {
     pub killer: TankId,
     pub victim: TankId,
     pub suicide: bool,
+    pub friendly_fire: bool,
     pub pre_death_bullets: usize,
     pub victim_pos: [f64; 2],
     pub victim_angle: f64,
@@ -242,14 +371,18 @@ pub struct KillRecord {
 /// 供 AI 自我改进的对局复盘遥测。
 pub struct MatchTelemetry {
     pub bot_names: Vec<String>,
+    pub teams: Vec<Option<u8>>,
     pub kills: Vec<u64>,
+    pub friendly_kills: Vec<u64>,
     pub deaths: Vec<u64>,
     pub suicides: Vec<u64>,
+    pub pings_sent: Vec<u64>,
     pub alive_ticks: Vec<u64>,
     pub shots_fired: Vec<u64>,
     pub crates_picked: Vec<u64>,
     pub idle_ticks: Vec<u64>,
     pub timeouts: Vec<u64>,
+    pub latency_ms: Vec<Option<(f64, f64, f64)>>,
     pub exit_codes: Vec<Option<i32>>,
     pub stderr_tails: Vec<Vec<String>>,
     pub events: Vec<KillRecord>,
@@ -261,18 +394,34 @@ impl MatchTelemetry {
         let n = bot_names.len();
         Self {
             bot_names,
+            teams: vec![None; n],
             kills: vec![0; n],
+            friendly_kills: vec![0; n],
             deaths: vec![0; n],
             suicides: vec![0; n],
+            pings_sent: vec![0; n],
             alive_ticks: vec![0; n],
             shots_fired: vec![0; n],
             crates_picked: vec![0; n],
             idle_ticks: vec![0; n],
             timeouts: vec![0; n],
+            latency_ms: vec![None; n],
             exit_codes: vec![None; n],
             stderr_tails: vec![Vec::new(); n],
             events: Vec::new(),
             recent_bullet_counts: VecDeque::with_capacity(64),
+        }
+    }
+
+    pub fn set_teams(&mut self, teams: &[Option<u8>]) {
+        for (slot, dst) in self.teams.iter_mut().enumerate() {
+            *dst = teams.get(slot).copied().flatten();
+        }
+    }
+
+    pub fn record_ping(&mut self, sender: TankId) {
+        if let Some(count) = self.pings_sent.get_mut(sender) {
+            *count += 1;
         }
     }
 
@@ -287,6 +436,12 @@ impl MatchTelemetry {
             self.timeouts[slot] = timeouts;
             self.exit_codes[slot] = exit_code;
             self.stderr_tails[slot] = stderr_tail;
+        }
+    }
+
+    pub fn set_bot_latency(&mut self, slot: usize, latency_ms: Option<(f64, f64, f64)>) {
+        if let Some(dst) = self.latency_ms.get_mut(slot) {
+            *dst = latency_ms;
         }
     }
 
@@ -365,8 +520,23 @@ impl MatchTelemetry {
         for &h in hits {
             self.deaths[h.victim] += 1;
             let suicide = h.owner == h.victim;
+            let killer_team = threat_snap
+                .tanks()
+                .get(h.owner)
+                .and_then(|t| t.team)
+                .or_else(|| self.teams.get(h.owner).copied().flatten());
+            let victim_team = threat_snap
+                .tanks()
+                .get(h.victim)
+                .and_then(|t| t.team)
+                .or_else(|| self.teams.get(h.victim).copied().flatten());
+            let friendly_fire = !suicide
+                && killer_team.is_some()
+                && killer_team == victim_team;
             if suicide {
                 self.suicides[h.owner] += 1;
+            } else if friendly_fire {
+                self.friendly_kills[h.owner] += 1;
             } else {
                 self.kills[h.owner] += 1;
             }
@@ -390,6 +560,7 @@ impl MatchTelemetry {
                 killer: h.owner,
                 victim: h.victim,
                 suicide,
+                friendly_fire,
                 pre_death_bullets: proj_count,
                 victim_pos: [victim_pose.position.x, victim_pose.position.y],
                 victim_angle: victim_pose.angle_deg,
@@ -409,20 +580,29 @@ impl MatchTelemetry {
                 s.push(',');
             }
             let exit_str = self.exit_codes[i].map_or_else(|| "null".to_string(), |c| c.to_string());
+            let team_str = self.teams[i].map_or_else(|| "null".to_string(), |t| t.to_string());
+            let lat_str = self.latency_ms[i].map_or_else(
+                || "null".to_string(),
+                |(avg, p95, max)| format!("{{\"avg\":{avg:.2},\"p95\":{p95:.2},\"max\":{max:.2}}}"),
+            );
             let _ = write!(
                 s,
-                "{{\"slot\":{},\"name\":\"{}\",\"score\":{},\"kills\":{},\"deaths\":{},\"suicides\":{},\"alive_ticks\":{},\"shots_fired\":{},\"crates_picked\":{},\"idle_ticks\":{},\"timeouts\":{},\"exit_code\":{},\"stderr_tail\":[",
+                "{{\"slot\":{},\"name\":\"{}\",\"team\":{},\"score\":{},\"kills\":{},\"friendly_kills\":{},\"deaths\":{},\"suicides\":{},\"pings_sent\":{},\"alive_ticks\":{},\"shots_fired\":{},\"crates_picked\":{},\"idle_ticks\":{},\"timeouts\":{},\"latency_ms\":{},\"exit_code\":{},\"stderr_tail\":[",
                 i,
                 escape_json_str(&self.bot_names[i]),
+                team_str,
                 scores.get(i).copied().unwrap_or(0),
                 self.kills[i],
+                self.friendly_kills[i],
                 self.deaths[i],
                 self.suicides[i],
+                self.pings_sent[i],
                 self.alive_ticks[i],
                 self.shots_fired[i],
                 self.crates_picked[i],
                 self.idle_ticks[i],
                 self.timeouts[i],
+                lat_str,
                 exit_str
             );
             for (j, err_line) in self.stderr_tails[i].iter().enumerate() {
@@ -443,12 +623,13 @@ impl MatchTelemetry {
                 .map_or_else(|| "null".to_string(), |d| format!("{d:.1}"));
             let _ = write!(
                 s,
-                "{{\"tick\":{},\"round\":{},\"killer\":{},\"victim\":{},\"suicide\":{},\"projectiles_on_field\":{},\"victim_pos\":[{:.1},{:.1}],\"victim_angle\":{:.1},\"killer_weapon\":\"{}\",\"victim_weapon\":\"{}\",\"nearest_threat_kind\":\"{}\",\"nearest_threat_dist\":{}}}",
+                "{{\"tick\":{},\"round\":{},\"killer\":{},\"victim\":{},\"suicide\":{},\"friendly_fire\":{},\"projectiles_on_field\":{},\"victim_pos\":[{:.1},{:.1}],\"victim_angle\":{:.1},\"killer_weapon\":\"{}\",\"victim_weapon\":\"{}\",\"nearest_threat_kind\":\"{}\",\"nearest_threat_dist\":{}}}",
                 ev.tick,
                 ev.round,
                 ev.killer,
                 ev.victim,
                 ev.suicide,
+                ev.friendly_fire,
                 ev.pre_death_bullets,
                 ev.victim_pos[0],
                 ev.victim_pos[1],
@@ -486,5 +667,47 @@ mod tests {
         assert!(json.contains("\"timeouts\":7"));
         assert!(json.contains("\"exit_code\":1"));
         assert!(json.contains("Traceback:\\n  File \\\"a.py\\\""));
+    }
+
+    #[test]
+    fn replay_round_trips_teams_and_pings_and_remains_backwards_compatible() {
+        let tmp = std::env::temp_dir().join("tank_arena_replay_teams_pings_test.ttrep");
+        let maze = MazeOptions::for_arena(4);
+        let mut rep = ArenaReplay::new(
+            2026,
+            4,
+            maze,
+            vec!["A".into(), "B".into(), "C".into(), "D".into()],
+        )
+        .with_teams(&[Some(1), Some(1), Some(2), Some(2)]);
+        rep.push_tick(&[TankInput::default(); 4]);
+        rep.push_ping(
+            0,
+            TeamPing {
+                sender: 0,
+                team: 1,
+                tick: 12,
+                kind: TeamPingKind::Focus { target: 2 },
+                position: Point::new(123.5, 45.25),
+            },
+        );
+        rep.push_ping(
+            0,
+            TeamPing {
+                sender: 1,
+                team: 1,
+                tick: 14,
+                kind: TeamPingKind::MineWarning,
+                position: Point::new(88.0, 99.5),
+            },
+        );
+        rep.save_to_file(&tmp).unwrap();
+        let loaded = ArenaReplay::load_from_file(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(loaded.teams, vec![Some(1), Some(1), Some(2), Some(2)]);
+        assert_eq!(loaded.pings.len(), 2);
+        assert_eq!(loaded.pings[0].ping.kind, TeamPingKind::Focus { target: 2 });
+        assert_eq!(loaded.pings[1].ping.kind, TeamPingKind::MineWarning);
+        assert_eq!(loaded.tick_count(), 1);
     }
 }

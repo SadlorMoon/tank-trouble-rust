@@ -11,6 +11,7 @@ use ttf_parser::{Face, OutlineBuilder};
 
 use super::{color, paint, pixmap, Canvas, TankColors, ARENA, MUTED, PAGE, TRACK, WIDTH};
 use crate::assets::Skin;
+use crate::spectator::{ReplayBarState, REPLAY_BAR_H};
 
 const PLAYER_NAMES: [&str; 3] = ["玩家 1", "玩家 2", "玩家 3"];
 const AI_NAME: &str = "Laika AI";
@@ -94,6 +95,7 @@ struct ArenaLeftKey {
     phase_tag: u8,
     replay_progress: Option<(usize, usize)>,
     pacing_label: &'static str,
+    follow_tank: Option<usize>,
     bot_names: Arc<[String]>,
     tanks: Vec<ArenaTankRowKey>,
 }
@@ -676,7 +678,7 @@ fn text_width(glyphs: &HashMap<char, Glyph>, text: &str) -> f32 {
         .sum()
 }
 
-struct Glyph {
+pub(super) struct Glyph {
     outline: Option<Path>,
     advance: f32,
 }
@@ -700,7 +702,7 @@ fn load_glyphs(face: &Face<'_>) -> Option<HashMap<char, Glyph>> {
             VECTORS,
             SANDBOX,
             EXIT,
-            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_:/>[]|().,! ·活弹出局显示隐藏第对战中余震秒获胜平准备下一存淘汰自爆轨迹鼠标开关回放帧率贴图重开退出榜车点击左上角菜单设置按席位编排自由混全对部键盘任意改~猎躲鼠玩团队红蓝绿黄道测数字试击杀播报刷箱普通激破片加特林追遥控死光地雷蛮牛护盾具亡射线",
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_:/>[]|().,!+ ·活弹出局显示隐藏第对战中余震秒获胜平准备下一存淘汰自爆轨迹鼠标开关回放帧率贴图重开退出榜车点击左上角菜单设置按席位编排自由混全对部键盘任意改~猎躲鼠玩团队红蓝绿黄道测数字试击杀播报刷箱普通激破片加特林追遥控死光地雷蛮牛护盾具亡射线播放暂停跟随视角集火守线抢区撤退倍速步进缩放信号标签小",
             WeaponKind::Bullet.name(),
         ])
         .chain(AI_ACTIONS)
@@ -764,6 +766,8 @@ pub struct ArenaHudInfo {
     pub show_trails: bool,
     pub mouse_mode: bool,
     pub replay_progress: Option<(usize, usize)>,
+    pub follow_tank: Option<usize>,
+    pub replay_bar: Option<ReplayBarState>,
 }
 
 impl Default for ArenaHudInfo {
@@ -774,6 +778,8 @@ impl Default for ArenaHudInfo {
             show_trails: false,
             mouse_mode: false,
             replay_progress: None,
+            follow_tank: None,
+            replay_bar: None,
         }
     }
 }
@@ -868,7 +874,7 @@ impl HudCache {
 }
 
 impl Canvas<'_> {
-    fn text_alpha(
+    pub(super) fn text_alpha(
         &mut self,
         glyphs: &HashMap<char, Glyph>,
         (mut x, baseline): (f32, f32),
@@ -1020,6 +1026,80 @@ pub fn right_sidebar_sandbox_click(stage_x: f32, stage_y: f32) -> Option<usize> 
     None
 }
 
+/// 检测是否点击了左侧边栏的某辆坦克卡片（返回坦克 slot，用于切换观战跟随视角）。
+pub fn left_sidebar_tank_click(stage_x: f32, stage_y: f32, tank_count: usize) -> Option<usize> {
+    if !(10.0..=160.0).contains(&stage_x) || tank_count == 0 {
+        return None;
+    }
+    let list_y = 94.0;
+    let avail_h = ARENA_STAGE_H - list_y - 10.0;
+    let row_step = (avail_h / tank_count as f32).clamp(24.0, 38.0);
+    let card_h = (row_step - 4.0).max(20.0);
+    for idx in 0..tank_count {
+        let cy = list_y + idx as f32 * row_step;
+        if stage_y >= cy && stage_y <= cy + card_h {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ReplayBarAction {
+    TogglePause,
+    StepBack,
+    StepForward,
+    CycleSpeed,
+    CycleFollow,
+    SeekRatio(f32),
+}
+
+const RB_Y0: f32 = ARENA_STAGE_H - REPLAY_BAR_H;
+const RB_PLAY_X: f32 = ARENA_SIDEBAR_W + 8.0;
+const RB_PLAY_W: f32 = 42.0;
+const RB_BACK_X: f32 = RB_PLAY_X + RB_PLAY_W + 4.0;
+const RB_STEP_W: f32 = 26.0;
+const RB_FWD_X: f32 = RB_BACK_X + RB_STEP_W + 3.0;
+const RB_SPEED_X: f32 = RB_FWD_X + RB_STEP_W + 5.0;
+const RB_SPEED_W: f32 = 44.0;
+const RB_FOLLOW_X: f32 = RB_SPEED_X + RB_SPEED_W + 5.0;
+const RB_FOLLOW_W: f32 = 76.0;
+const RB_SCRUB_X: f32 = RB_FOLLOW_X + RB_FOLLOW_W + 10.0;
+const RB_SCRUB_W: f32 = (ARENA_STAGE_W - ARENA_SIDEBAR_W) - RB_SCRUB_X - 96.0;
+
+pub fn replay_bar_timeline_ratio(stage_x: f32, stage_y: f32) -> Option<f32> {
+    if stage_y >= RB_Y0 && stage_y <= ARENA_STAGE_H && stage_x >= RB_SCRUB_X - 4.0 && stage_x <= RB_SCRUB_X + RB_SCRUB_W + 4.0 {
+        Some(((stage_x - RB_SCRUB_X) / RB_SCRUB_W.max(1.0)).clamp(0.0, 1.0))
+    } else {
+        None
+    }
+}
+
+pub fn replay_bar_click(stage_x: f32, stage_y: f32) -> Option<ReplayBarAction> {
+    if stage_y < RB_Y0 || stage_y > ARENA_STAGE_H || stage_x < ARENA_SIDEBAR_W || stage_x > ARENA_STAGE_W - ARENA_SIDEBAR_W {
+        return None;
+    }
+    if (RB_PLAY_X..=RB_PLAY_X + RB_PLAY_W).contains(&stage_x) {
+        return Some(ReplayBarAction::TogglePause);
+    }
+    if (RB_BACK_X..=RB_BACK_X + RB_STEP_W).contains(&stage_x) {
+        return Some(ReplayBarAction::StepBack);
+    }
+    if (RB_FWD_X..=RB_FWD_X + RB_STEP_W).contains(&stage_x) {
+        return Some(ReplayBarAction::StepForward);
+    }
+    if (RB_SPEED_X..=RB_SPEED_X + RB_SPEED_W).contains(&stage_x) {
+        return Some(ReplayBarAction::CycleSpeed);
+    }
+    if (RB_FOLLOW_X..=RB_FOLLOW_X + RB_FOLLOW_W).contains(&stage_x) {
+        return Some(ReplayBarAction::CycleFollow);
+    }
+    if let Some(ratio) = replay_bar_timeline_ratio(stage_x, stage_y) {
+        return Some(ReplayBarAction::SeekRatio(ratio));
+    }
+    None
+}
+
 fn blit_opaque_subrect(dst: &mut Pixmap, src: &Pixmap, dst_x: u32, dst_y: u32) {
     let dst_w = dst.width() as usize;
     let src_w = src.width() as usize;
@@ -1088,6 +1168,7 @@ impl HudCache {
                 phase_tag: phase_tag_id,
                 replay_progress: info.replay_progress,
                 pacing_label: info.pacing_label,
+                follow_tank: info.follow_tank,
                 bot_names: Arc::clone(&info.bot_names),
                 tanks: tanks
                     .iter()
@@ -1144,9 +1225,20 @@ impl HudCache {
                 for (idx, tank) in tanks.iter().enumerate() {
                     let cy = list_y + idx as f32 * row_step;
                     let accent = TankColors::for_tank(snapshot, tank.id, false, true).turret;
-                    let bg = if tank.alive { 0x1B2636 } else { 0x141A24 };
+                    let is_followed = info.follow_tank == Some(tank.id);
+                    let bg = if is_followed {
+                        0x1E3A5F
+                    } else if tank.alive {
+                        0x1B2636
+                    } else {
+                        0x141A24
+                    };
                     let fg = if tank.alive { 0xF1F5F9 } else { 0x64748B };
                     canvas.rectangle(10.0, cy, 150.0, card_h, bg);
+                    if is_followed {
+                        canvas.rectangle(10.0, cy, 150.0, 1.5, 0x38BDF8);
+                        canvas.rectangle(10.0, cy + card_h - 1.5, 150.0, 1.5, 0x38BDF8);
+                    }
                     canvas.rectangle(
                         10.0,
                         cy,
@@ -1338,7 +1430,115 @@ impl HudCache {
                 blit_opaque_subrect(scene, right_pix, rx_start, y_start);
             }
         }
+        if let Some(bar) = info.replay_bar.as_ref() {
+            self.draw_replay_bar(scene, stage, bar);
+        }
+        // 遮罩 16:9 等窗口在 Arena 舞台上下/左右产生的信箱黑边，避免镜头放大时地图溢出到底栏下方。
+        let fill_band = |dst: &mut Pixmap, y0: u32, y1: u32| {
+            let y1 = y1.min(dst.height());
+            if y1 <= y0 {
+                return;
+            }
+            let px = color(0x111722, 255).premultiply().to_color_u8();
+            let fill = [px.red(), px.green(), px.blue(), px.alpha()];
+            let stride = dst.width() as usize * 4;
+            let data = dst.data_mut();
+            let slice = &mut data[y0 as usize * stride..y1 as usize * stride];
+            let (chunks, []) = slice.as_chunks_mut::<4>() else {
+                unreachable!("RGBA pixmap row is a multiple of 4 bytes");
+            };
+            chunks.fill(fill);
+        };
+        if y_start > 0 {
+            fill_band(scene, 0, y_start);
+        }
+        if y_end < scene_h {
+            fill_band(scene, y_end, scene_h);
+        }
         Ok(())
+    }
+
+    pub(super) fn glyphs(&self) -> &HashMap<char, Glyph> {
+        &self.glyphs
+    }
+
+    pub(super) fn measure_text(&self, text: &str, size: f32) -> f32 {
+        text_width(&self.glyphs, text) * size
+    }
+
+    fn draw_replay_bar(&self, scene: &mut Pixmap, stage: Transform, bar: &ReplayBarState) {
+        let mut canvas = Canvas {
+            scene,
+            transform: stage,
+        };
+        let bar_w = ARENA_STAGE_W - 2.0 * ARENA_SIDEBAR_W;
+        canvas.rectangle(ARENA_SIDEBAR_W, RB_Y0, bar_w, REPLAY_BAR_H, 0x0F172A);
+        canvas.rectangle(ARENA_SIDEBAR_W, RB_Y0, bar_w, 1.5, 0x334155);
+
+        let btn_y = RB_Y0 + 6.0;
+        let btn_h = 24.0;
+        let mut draw_btn = |x: f32, w: f32, bg: u32, label: &str, fg: u32| {
+            canvas.rectangle(x, btn_y, w, btn_h, bg);
+            let tw = text_width(&self.glyphs, label) * 9.5;
+            canvas.text(
+                &self.glyphs,
+                (x + (w - tw) * 0.5, btn_y + 15.5),
+                9.5,
+                label,
+                fg,
+            );
+        };
+
+        draw_btn(
+            RB_PLAY_X,
+            RB_PLAY_W,
+            if bar.paused { 0x0284C7 } else { 0x1E293B },
+            if bar.paused { "播放" } else { "暂停" },
+            0xF8FAFC,
+        );
+        draw_btn(RB_BACK_X, RB_STEP_W, 0x1E293B, "-1", 0xE2E8F0);
+        draw_btn(RB_FWD_X, RB_STEP_W, 0x1E293B, "+1", 0xE2E8F0);
+        draw_btn(RB_SPEED_X, RB_SPEED_W, 0x1E3A5F, bar.speed_label, 0x38BDF8);
+        let follow_short: String = bar.follow_label.chars().take(8).collect();
+        draw_btn(RB_FOLLOW_X, RB_FOLLOW_W, 0x1E293B, &follow_short, 0xE2E8F0);
+
+        // 时间轴轨道 + 击杀标记点 + 播放头
+        let track_y = RB_Y0 + 15.0;
+        let track_h = 6.0;
+        canvas.rectangle(RB_SCRUB_X, track_y, RB_SCRUB_W, track_h, 0x1E293B);
+        let total = bar.total.max(1);
+        let ratio = (bar.cursor as f32 / total as f32).clamp(0.0, 1.0);
+        let fill_w = (RB_SCRUB_W * ratio).max(0.0);
+        if fill_w > 0.5 {
+            canvas.rectangle(RB_SCRUB_X, track_y, fill_w, track_h, 0x38BDF8);
+        }
+        for &kf in &bar.kill_frames {
+            let kr = (kf as f32 / total as f32).clamp(0.0, 1.0);
+            let kx = RB_SCRUB_X + RB_SCRUB_W * kr;
+            canvas.rectangle(kx - 1.0, track_y - 3.0, 2.0, track_h + 6.0, 0xEF4444);
+        }
+        let knob_x = RB_SCRUB_X + fill_w;
+        canvas.rectangle(knob_x - 3.0, track_y - 4.0, 6.0, track_h + 8.0, 0xF8FAFC);
+
+        // 右侧时间/帧数读数
+        let cur_s = bar.cursor as f32 / 25.0;
+        let tot_s = bar.total as f32 / 25.0;
+        let time_txt = format!("{cur_s:4.1}/{tot_s:4.1}s");
+        canvas.text(
+            &self.glyphs,
+            (RB_SCRUB_X + RB_SCRUB_W + 10.0, RB_Y0 + 15.5),
+            9.0,
+            &time_txt,
+            0xF8FAFC,
+        );
+        let tick_txt = format!("{}/{}", bar.cursor, bar.total);
+        canvas.text(
+            &self.glyphs,
+            (RB_SCRUB_X + RB_SCRUB_W + 10.0, RB_Y0 + 28.5),
+            8.0,
+            &tick_txt,
+            0x94A3B8,
+        );
     }
 }
 

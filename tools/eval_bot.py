@@ -73,9 +73,11 @@ def build_seat_plan(
     opponent_cmd: str | None,
     bot_copies: int,
     seed_index: int,
-) -> tuple[list[tuple[str, str | None]], list[int], list[int]]:
+    ally_cmd: str | None = None,
+    ally_copies: int = 0,
+) -> tuple[list[tuple[str, str | None]], list[int], list[int], list[int], list[int]]:
     """
-    返回 (slots, candidate_slots, opponent_slots)。
+    返回 (slots, candidate_slots, opponent_slots, primary_bot_slots, ally_slots)。
     slots[i] = (role_label, cmd_or_none_for_laika)，按 seed_index 轮换槽位消除出生点偏差。
     """
     raw: list[tuple[str, str | None]] = []
@@ -93,10 +95,14 @@ def build_seat_plan(
             raw.append((f"opponent_{i + 1}", opponent_cmd))
         while len(raw) < tanks:
             raw.append(("laika", None))
-    else:  # vs-laika
+    else:  # vs-laika (supports optional --ally teammates)
         c_count = max(1, min(bot_copies, tanks - 1))
         for i in range(c_count):
             raw.append((f"candidate_{i + 1}", bot_cmd))
+        if ally_cmd and ally_copies > 0:
+            a_count = min(ally_copies, max(0, tanks - len(raw)))
+            for i in range(a_count):
+                raw.append((f"candidate_ally_{i + 1}", ally_cmd))
         while len(raw) < tanks:
             raw.append(("laika", None))
 
@@ -107,8 +113,10 @@ def build_seat_plan(
         raw = opps + cands + laikas
 
     cand_slots = [idx for idx, (role, _) in enumerate(raw) if role.startswith("candidate")]
+    primary_slots = [idx for idx, (role, _) in enumerate(raw) if role.startswith("candidate_") and not role.startswith("candidate_ally_")]
+    ally_slots = [idx for idx, (role, _) in enumerate(raw) if role.startswith("candidate_ally_")]
     opp_slots = [idx for idx, (role, _) in enumerate(raw) if not role.startswith("candidate")]
-    return raw, cand_slots, opp_slots
+    return raw, cand_slots, opp_slots, primary_slots, ally_slots
 
 
 def run_single_seed(
@@ -118,13 +126,15 @@ def run_single_seed(
     args: argparse.Namespace,
     out_dir: Path,
 ) -> dict[str, Any]:
-    slots, cand_slots, opp_slots = build_seat_plan(
+    slots, cand_slots, opp_slots, primary_slots, ally_slots = build_seat_plan(
         args.mode,
         args.tanks,
         args.bot,
         args.opponent,
         args.copies,
         seed_index,
+        ally_cmd=args.ally,
+        ally_copies=args.ally_copies,
     )
     tel_path = out_dir / f"seed_{seed}.telemetry.json"
     rep_path = out_dir / f"seed_{seed}.ttrep" if args.save_replays else None
@@ -144,6 +154,8 @@ def run_single_seed(
         "--telemetry",
         str(tel_path),
     ]
+    if args.teams:
+        cmd.extend(["--teams", args.teams])
     if rep_path is not None:
         cmd.extend(["--replay", str(rep_path)])
     for _role, bot_cmd in slots:
@@ -163,6 +175,8 @@ def run_single_seed(
         "seed": seed,
         "ok": True,
         "cand_slots": cand_slots,
+        "primary_slots": primary_slots,
+        "ally_slots": ally_slots,
         "opp_slots": opp_slots,
         "replay": str(rep_path) if rep_path else None,
         "telemetry_path": str(tel_path),
@@ -171,8 +185,11 @@ def run_single_seed(
 
 
 def summarize_group(results: list[dict[str, Any]], key: str) -> dict[str, Any]:
-    score = kills = deaths = suicides = alive_ticks = 0
+    score = team_round_wins = kills = friendly_kills = deaths = suicides = pings_sent = alive_ticks = 0
     shots = crates = idle_ticks = timeouts = crashes = 0
+    lat_avgs: list[float] = []
+    lat_p95s: list[float] = []
+    lat_maxs: list[float] = []
     stderr_samples: list[str] = []
     death_weapons: Counter[str] = Counter()
     death_threats: Counter[str] = Counter()
@@ -185,18 +202,37 @@ def summarize_group(results: list[dict[str, Any]], key: str) -> dict[str, Any]:
         bots = tel.get("bots", [])
         target_slots = set(res[key])
         slot_entries += len(target_slots)
+        # 按队去重计算真实回合胜场：同队每名队员每赢一局都会 +1，因此每个队伍只取 1 名代表分数累加。
+        seen_teams: set[int] = set()
         for b in bots:
             if b.get("slot") not in target_slots:
                 continue
-            score += int(b.get("score", 0))
+            b_score = int(b.get("score", 0))
+            score += b_score
+            b_team = b.get("team")
+            if b_team is None:
+                team_round_wins += b_score
+            elif b_team not in seen_teams:
+                seen_teams.add(b_team)
+                team_round_wins += b_score
             kills += int(b.get("kills", 0))
+            friendly_kills += int(b.get("friendly_kills", 0))
             deaths += int(b.get("deaths", 0))
             suicides += int(b.get("suicides", 0))
+            pings_sent += int(b.get("pings_sent", 0))
             alive_ticks += int(b.get("alive_ticks", 0))
             shots += int(b.get("shots_fired", 0))
             crates += int(b.get("crates_picked", 0))
             idle_ticks += int(b.get("idle_ticks", 0))
             timeouts += int(b.get("timeouts", 0))
+            lat = b.get("latency_ms")
+            if isinstance(lat, dict):
+                if isinstance(lat.get("avg"), (int, float)):
+                    lat_avgs.append(float(lat["avg"]))
+                if isinstance(lat.get("p95"), (int, float)):
+                    lat_p95s.append(float(lat["p95"]))
+                if isinstance(lat.get("max"), (int, float)):
+                    lat_maxs.append(float(lat["max"]))
             if b.get("exit_code") is not None:
                 crashes += 1
             for line in b.get("stderr_tail", []):
@@ -210,13 +246,27 @@ def summarize_group(results: list[dict[str, Any]], key: str) -> dict[str, Any]:
 
     kd = round(kills / max(1, deaths), 3)
     suicide_rate = round(suicides / max(1, deaths), 3)
+    friendly_fire_rate = round(friendly_kills / max(1, kills + friendly_kills), 3)
     idle_rate = round(idle_ticks / max(1, alive_ticks), 3)
+    latency_summary = (
+        {
+            "avg": round(sum(lat_avgs) / len(lat_avgs), 2),
+            "p95": round(max(lat_p95s), 2),
+            "max": round(max(lat_maxs), 2),
+        }
+        if lat_avgs
+        else None
+    )
     return {
         "entries": slot_entries,
         "score": score,
+        "round_wins": team_round_wins,
         "kills": kills,
+        "friendly_kills": friendly_kills,
+        "friendly_fire_rate": friendly_fire_rate,
         "deaths": deaths,
         "suicides": suicides,
+        "pings_sent": pings_sent,
         "kd": kd,
         "suicide_rate": suicide_rate,
         "alive_ticks": alive_ticks,
@@ -225,6 +275,7 @@ def summarize_group(results: list[dict[str, Any]], key: str) -> dict[str, Any]:
         "idle_ticks": idle_ticks,
         "idle_rate": idle_rate,
         "timeouts": timeouts,
+        "latency_ms": latency_summary,
         "crashes": crashes,
         "stderr_samples": stderr_samples,
         "death_by_weapon": dict(death_weapons.most_common(6)),
@@ -246,6 +297,13 @@ def main() -> int:
     )
     parser.add_argument("--tanks", type=int, default=4, help="每局总坦克数 2~16（默认 4）")
     parser.add_argument("--copies", type=int, default=1, help="待测 Bot 在单局中占用的席位数（默认 1）")
+    parser.add_argument("--ally", default=None, help="可选：与待测 Bot 同队协作的另一款外部 Bot 启动命令")
+    parser.add_argument("--ally-copies", type=int, default=0, help="同队协作 Bot 占用的席位数（默认 0）")
+    parser.add_argument(
+        "--teams",
+        default=None,
+        help="可选：逗号分隔的队伍分配（如 1,1,1,1,1,1,2,2；0 表示 FFA）。槽位顺序固定为 [--bot x copies, --ally x ally-copies, Laika x 其余]",
+    )
     parser.add_argument("--rounds", type=int, default=10, help="每个 seed 跑多少回合（默认 10）")
     parser.add_argument(
         "--seeds",
@@ -254,7 +312,12 @@ def main() -> int:
     )
     parser.add_argument("--delay", type=int, default=0, help="外部 Bot 观测延迟 tick 数（默认 0）")
     parser.add_argument("--timeout-ms", type=int, default=25, help="单帧硬超时毫秒数（默认 25）")
-    parser.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2), help="并发进程数")
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        help="并发 seed 进程数（留空时自动按 CPU 核数与单局外部 Bot 总数限流，避免多子进程超卖导致调度超时）",
+    )
     parser.add_argument("--arena-bin", default=None, help="tank_arena 可执行文件路径（留空自动查找）")
     parser.add_argument("--out", default="eval_out", help="输出目录（默认 eval_out）")
     parser.add_argument("--save-replays", action="store_true", help="同时保存每个 seed 的 .ttrep 回放")
@@ -265,8 +328,16 @@ def main() -> int:
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    bots_per_match = (
+        args.tanks
+        if args.mode == "selfplay"
+        else max(1, args.copies + (args.ally_copies if args.ally else 0) + (args.copies if args.mode == "ab" else 0))
+    )
+    cpu_cnt = os.cpu_count() or 2
+    jobs = args.jobs if args.jobs is not None else max(1, cpu_cnt // max(2, bots_per_match))
+
     results: list[dict[str, Any]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
         futs = [
             pool.submit(run_single_seed, arena_bin, seed, idx, args, out_dir)
             for idx, seed in enumerate(seeds)
@@ -279,22 +350,30 @@ def main() -> int:
     ok_results = [r for r in results if r.get("ok")]
 
     cand_summary = summarize_group(ok_results, "cand_slots")
+    primary_summary = summarize_group(ok_results, "primary_slots") if args.ally and args.ally_copies > 0 else None
+    ally_summary = summarize_group(ok_results, "ally_slots") if args.ally and args.ally_copies > 0 else None
     opp_summary = summarize_group(ok_results, "opp_slots") if args.mode != "selfplay" else None
 
     total_rounds = len(ok_results) * args.rounds
-    cand_win_rate = round(cand_summary["score"] / max(1, total_rounds), 3)
+    cand_win_rate = round(cand_summary["round_wins"] / max(1, total_rounds), 3)
 
     report = {
         "mode": args.mode,
         "bot": args.bot,
+        "ally": args.ally,
         "opponent": args.opponent,
         "tanks": args.tanks,
         "copies": args.copies,
+        "ally_copies": args.ally_copies,
+        "teams": args.teams,
+        "jobs": jobs,
         "rounds_per_seed": args.rounds,
         "seeds": seeds,
         "total_rounds": total_rounds,
         "candidate_win_rate": cand_win_rate,
         "candidate": cand_summary,
+        "primary_bot": primary_summary,
+        "ally_bot": ally_summary,
         "opponents": opp_summary,
         "runner_errors": errors,
         "per_seed": [
@@ -321,15 +400,33 @@ def main() -> int:
         f"({total_rounds} rounds total, {args.tanks} tanks)"
     )
     print(
-        f"Candidate: score={cand_summary['score']} (win_rate={cand_win_rate:.1%}) "
+        f"Candidate: round_wins={cand_summary['round_wins']}/{total_rounds} (win_rate={cand_win_rate:.1%}, raw_score={cand_summary['score']}) "
         f"K/D={cand_summary['kills']}/{cand_summary['deaths']} ({cand_summary['kd']}) "
-        f"suicides={cand_summary['suicides']} ({cand_summary['suicide_rate']:.1%})"
+        f"ff={cand_summary['friendly_kills']} ({cand_summary['friendly_fire_rate']:.1%}) "
+        f"suicides={cand_summary['suicides']} ({cand_summary['suicide_rate']:.1%}) "
+        f"pings={cand_summary['pings_sent']}"
+    )
+    lat_str = (
+        f" | latency avg={cand_summary['latency_ms']['avg']}ms p95={cand_summary['latency_ms']['p95']}ms max={cand_summary['latency_ms']['max']}ms"
+        if cand_summary.get("latency_ms")
+        else ""
     )
     print(
         f"Activity : shots={cand_summary['shots_fired']} crates={cand_summary['crates_picked']} "
         f"idle_rate={cand_summary['idle_rate']:.1%} timeouts={cand_summary['timeouts']} "
-        f"crashes={cand_summary['crashes']}"
+        f"crashes={cand_summary['crashes']}{lat_str}"
     )
+    if primary_summary and ally_summary:
+        print(
+            f"  Primary: K/D={primary_summary['kills']}/{primary_summary['deaths']} ({primary_summary['kd']}) "
+            f"ff={primary_summary['friendly_kills']} suicides={primary_summary['suicides']} "
+            f"pings={primary_summary['pings_sent']} timeouts={primary_summary['timeouts']}"
+        )
+        print(
+            f"  Ally   : K/D={ally_summary['kills']}/{ally_summary['deaths']} ({ally_summary['kd']}) "
+            f"ff={ally_summary['friendly_kills']} suicides={ally_summary['suicides']} "
+            f"pings={ally_summary['pings_sent']} timeouts={ally_summary['timeouts']}"
+        )
     if cand_summary["death_by_threat"]:
         print(f"Deaths by threat: {cand_summary['death_by_threat']}")
     if cand_summary["stderr_samples"]:
@@ -337,11 +434,12 @@ def main() -> int:
         for line in cand_summary["stderr_samples"][:5]:
             print(f"  ! {line}")
     if opp_summary:
-        opp_win_rate = round(opp_summary["score"] / max(1, total_rounds), 3)
+        opp_win_rate = round(opp_summary["round_wins"] / max(1, total_rounds), 3)
         print(
-            f"Opponents: score={opp_summary['score']} (win_rate={opp_win_rate:.1%}) "
+            f"Opponents: round_wins={opp_summary['round_wins']}/{total_rounds} (win_rate={opp_win_rate:.1%}, raw_score={opp_summary['score']}) "
             f"K/D={opp_summary['kills']}/{opp_summary['deaths']} ({opp_summary['kd']}) "
-            f"suicides={opp_summary['suicides']}"
+            f"ff={opp_summary['friendly_kills']} suicides={opp_summary['suicides']} "
+            f"pings={opp_summary['pings_sent']}"
         )
     if errors:
         print(f"Runner errors ({len(errors)}):")

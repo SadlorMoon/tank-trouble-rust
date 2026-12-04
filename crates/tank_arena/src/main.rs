@@ -28,6 +28,58 @@ struct MatchOutcome {
     replay: Option<ArenaReplay>,
 }
 
+fn derive_bot_label(cmd: &str, slot: usize) -> String {
+    let candidate = cmd
+        .split_whitespace()
+        .rev()
+        .find(|tok| !tok.starts_with('-'))
+        .unwrap_or("");
+    let stem = std::path::Path::new(candidate)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.trim_end_matches("_bot").trim_end_matches("-bot"))
+        .unwrap_or("");
+    if stem.is_empty()
+        || stem.eq_ignore_ascii_case("python")
+        || stem.eq_ignore_ascii_case("python3")
+        || stem.eq_ignore_ascii_case("node")
+    {
+        format!("ExtBot-{}", slot + 1)
+    } else {
+        let short: String = stem.chars().take(12).collect();
+        format!("{short}-{}", slot + 1)
+    }
+}
+
+fn print_usage() {
+    println!(
+        "TankTrouble AI Arena (tank_arena) — 无头确定性对局与评测器\n\
+\n\
+用法:\n\
+  tank_arena [选项]\n\
+\n\
+选项:\n\
+  --tanks <2..16>          总坦克数量（默认 8）\n\
+  --rounds <N>             每个 seed 跑多少回合（默认 3）\n\
+  --seed <u64>             单局随机种子（默认 2026）\n\
+  --batch-seeds <s1,s2..>  多 seed 原生多线程批量压测\n\
+  --jobs <N>               批量压测线程数（默认 CPU 核数）\n\
+  --bot \"<cmd>\"            挂载外部 Bot（可重复多次，按顺序占据 0,1,2... 席位，其余补 Laika）\n\
+  --teams <t1,t2,...>      团队分组（1..4 表示队伍，0 表示 FFA；顺序与席位一一对应）\n\
+  --delay <ticks>          外部 Bot 观测延迟帧数（默认 0；人机对战推荐 3~4）\n\
+  --timeout-ms <ms>        外部 Bot 单帧硬超时毫秒数（默认 25）\n\
+  --replay <path.ttrep>    导出紧凑确定性回放（含队伍分组与 TeamPing 信号）\n\
+  --telemetry <path.json>  导出 AI 复盘遥测 JSON（含误杀、延迟分位数与死亡上下文）\n\
+  -h, --help               显示本帮助并退出\n\
+\n\
+示例:\n\
+  tank_arena --tanks 8 --rounds 5 --teams 1,1,1,1,1,1,2,2 \\\n\
+    --bot \"python striker_bot.py\" --bot \"python striker_bot.py\" --bot \"python striker_bot.py\" \\\n\
+    --bot \"python support_bot.py\" --bot \"python support_bot.py\" --bot \"python support_bot.py\" \\\n\
+    --replay match_6v2.ttrep --telemetry match_6v2.telemetry.json"
+    );
+}
+
 fn run_match(cfg: &MatchConfig, seed: u64, record_replay: bool) -> MatchOutcome {
     let maze_opts = MazeOptions::for_arena(cfg.tank_count);
     let mut battle_opts = BattleOptions::arena(cfg.tank_count);
@@ -45,7 +97,7 @@ fn run_match(cfg: &MatchConfig, seed: u64, record_replay: bool) -> MatchOutcome 
     let mut bot_names = Vec::with_capacity(cfg.tank_count);
     for slot in 0..cfg.tank_count {
         if let Some(cmd) = cfg.bot_cmds.get(slot) {
-            let label = format!("ExtBot-{}", slot + 1);
+            let label = derive_bot_label(cmd, slot);
             let bot = SubprocessBot::spawn(&label, slot, cmd, cfg.timeout_ms, cfg.delay_ticks)
                 .unwrap_or_else(|e| panic!("{e}"));
             bot_names.push(bot.name().to_string());
@@ -60,9 +112,12 @@ fn run_match(cfg: &MatchConfig, seed: u64, record_replay: bool) -> MatchOutcome 
         }
     }
 
-    let mut replay =
-        record_replay.then(|| ArenaReplay::new(seed, cfg.tank_count, maze_opts, bot_names.clone()));
+    let mut replay = record_replay.then(|| {
+        ArenaReplay::new(seed, cfg.tank_count, maze_opts, bot_names.clone())
+            .with_teams(&cfg.teams[..cfg.tank_count])
+    });
     let mut telemetry = MatchTelemetry::new(bot_names.clone());
+    telemetry.set_teams(&cfg.teams[..cfg.tank_count]);
     let max_ticks = cfg.rounds * 2000;
 
     // 双缓冲复用 RenderSnapshot、WorldThreats、TeamPingBoard、inputs 与 hits，消除无头主循环稳态堆分配
@@ -91,6 +146,10 @@ fn run_match(cfg: &MatchConfig, seed: u64, record_replay: bool) -> MatchOutcome 
                 if let Some(ext) = ext_bots[slot].as_mut() {
                     if let Some(ping) = ext.take_pending_ping(&snapshot) {
                         ping_board.push(ping);
+                        telemetry.record_ping(slot);
+                        if let Some(rep) = replay.as_mut() {
+                            rep.push_ping(total_ticks, ping);
+                        }
                     }
                 }
                 inp
@@ -103,6 +162,10 @@ fn run_match(cfg: &MatchConfig, seed: u64, record_replay: bool) -> MatchOutcome 
                 );
                 if let Some(ping) = bot.pending_ping() {
                     ping_board.push(ping);
+                    telemetry.record_ping(slot);
+                    if let Some(rep) = replay.as_mut() {
+                        rep.push_ping(total_ticks, ping);
+                    }
                 }
                 inp
             } else {
@@ -127,6 +190,7 @@ fn run_match(cfg: &MatchConfig, seed: u64, record_replay: bool) -> MatchOutcome 
                 bot.exited_early(),
                 bot.stderr_tail(),
             );
+            telemetry.set_bot_latency(slot, bot.latency_summary_ms());
         }
     }
 
@@ -159,6 +223,10 @@ fn main() {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return;
+            }
             "--tanks" if i + 1 < args.len() => {
                 tank_count = args[i + 1].parse().unwrap_or(8).clamp(2, MAX_TANKS);
                 i += 2;
@@ -303,14 +371,24 @@ fn main() {
         tank_count, maze_opts.width, maze_opts.height, outcome.ticks, rounds
     );
     for (slot, name) in outcome.bot_names.iter().enumerate() {
+        let team_tag = outcome
+            .telemetry
+            .teams
+            .get(slot)
+            .copied()
+            .flatten()
+            .map_or_else(|| "FFA".to_string(), |t| format!("T{t}"));
         println!(
-            "  [{:2}] {:12} | score={:2} kills={:2} deaths={:2} suicides={:2} shots={:3} crates={:2} idle={:4} timeouts={:3} alive_ticks={}",
+            "  [{:2}] {:12} ({:3}) | score={:2} kills={:2} ff={:2} deaths={:2} suicides={:2} pings={:2} shots={:3} crates={:2} idle={:4} timeouts={:3} alive_ticks={}",
             slot + 1,
             name,
+            team_tag,
             outcome.scores[slot],
             outcome.telemetry.kills[slot],
+            outcome.telemetry.friendly_kills[slot],
             outcome.telemetry.deaths[slot],
             outcome.telemetry.suicides[slot],
+            outcome.telemetry.pings_sent[slot],
             outcome.telemetry.shots_fired[slot],
             outcome.telemetry.crates_picked[slot],
             outcome.telemetry.idle_ticks[slot],

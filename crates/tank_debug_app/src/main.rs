@@ -9,6 +9,7 @@ mod input;
 mod interpolate;
 mod menus;
 mod render;
+mod spectator;
 
 use std::cell::RefCell;
 use std::error::Error;
@@ -16,7 +17,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use minifb::{Key, MouseButton, MouseMode, Window, WindowOptions};
+use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use tank_ai::{LaikaBot, WorldThreats};
 use tank_core::config::{TICK_DURATION, TICK_HZ};
 use std::path::PathBuf;
@@ -31,7 +32,11 @@ use crate::arena_menu::{ArenaSettingsSnapshot, MenuTab, SeatKind, SeatSpec, Unif
 use crate::input::{mouse_to_tank_input, KeyEvents, Keyboard};
 use crate::interpolate::Snapshots;
 use crate::menus::{GameMode, MenuEvent, MenuKey, MenuOverlayState};
-use crate::render::{right_sidebar_sandbox_click, ArenaHudInfo, Frame, HEIGHT, WIDTH};
+use crate::render::{
+    left_sidebar_tank_click, replay_bar_click, replay_bar_timeline_ratio,
+    right_sidebar_sandbox_click, ArenaHudInfo, Frame, ReplayBarAction, HEIGHT, WIDTH,
+};
+use crate::spectator::{ReplayPlayer, SpectatorCamera};
 
 const MAX_ACCUMULATED: Duration = Duration::from_millis(5 * tank_core::config::TICK_MILLIS);
 const EXTRA_CRATE_INTERVAL: u64 = TICK_HZ as u64;
@@ -250,6 +255,10 @@ struct LaunchConfig {
     render_frames: usize,
     render_menu_tab: Option<MenuTab>,
     bench_render: bool,
+    show_labels: bool,
+    follow_slot: Option<usize>,
+    initial_zoom_x100: Option<u32>,
+    seek_frame: Option<usize>,
 }
 
 fn parse_launch_config<I, S>(args: I) -> LaunchConfig
@@ -278,6 +287,10 @@ where
         render_frames: 180,
         render_menu_tab: None,
         bench_render: false,
+        show_labels: false,
+        follow_slot: None,
+        initial_zoom_x100: None,
+        seek_frame: None,
     };
     let mut iter = args.into_iter().skip(1);
     while let Some(arg) = iter.next() {
@@ -375,6 +388,22 @@ where
             }
         } else if s == "--bench-render" {
             cfg.bench_render = true;
+        } else if s == "--labels" {
+            cfg.show_labels = true;
+        } else if s == "--follow" {
+            if let Some(val) = iter.next() {
+                cfg.follow_slot = val.as_ref().parse::<usize>().ok();
+            }
+        } else if s == "--zoom" {
+            if let Some(val) = iter.next() {
+                if let Ok(z) = val.as_ref().parse::<f32>() {
+                    cfg.initial_zoom_x100 = Some((z.clamp(1.0, 3.0) * 100.0).round() as u32);
+                }
+            }
+        } else if s == "--seek" {
+            if let Some(val) = iter.next() {
+                cfg.seek_frame = val.as_ref().parse::<usize>().ok();
+            }
         }
     }
     cfg
@@ -580,7 +609,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         .as_ref()
         .map(|p| ArenaReplay::load_from_file(p))
         .transpose()?;
-    let mut replay_cursor = 0usize;
     let mut is_arena =
         replay_data.is_some() || launch.arena_tanks.is_some() || launch.seat_specs.len() >= 2;
     let mut active_seats = default_seats_for_launch(&launch);
@@ -606,20 +634,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     let is_3v3 = launch.is_3v3 && !is_arena;
     let mut mode = launch.mode;
     let mut menu = MenuOverlayState::default();
-    let (mut battle, mut bots, mut ext_bots, mut bot_names) = if let Some(ref rep) = replay_data {
-        let battle_opts = BattleOptions::arena(rep.tank_count);
-        let b = Battle::new_random_round_with_options(
-            rep.tank_count,
-            battle_opts,
-            Some(rep.maze),
-            rep.seed,
-        )?;
+    let mut replay_player: Option<ReplayPlayer> = None;
+    let (mut battle, mut bots, mut ext_bots, mut bot_names) = if let Some(rep) = replay_data {
+        let names: Arc<[String]> = Arc::from(rep.bot_names.clone());
         let n = rep.tank_count;
+        let (player, b) = ReplayPlayer::new(rep)?;
+        replay_player = Some(player);
         (
             b,
             (0..n).map(|_| None).collect(),
             (0..n).map(|_| None).collect(),
-            Arc::from(rep.bot_names.clone()),
+            names,
         )
     } else if is_arena {
         rebuild_from_seats(&active_seats, unified_menu.settings, match_seed)?
@@ -638,6 +663,26 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut mouse_mode = launch.mouse_mode;
     let mut world_threats = WorldThreats::default();
     let mut ping_board = TeamPingBoard::new();
+    let mut camera = SpectatorCamera {
+        show_labels: launch.show_labels || replay_player.is_some(),
+        ..SpectatorCamera::default()
+    };
+    if let Some(slot) = launch.follow_slot {
+        camera.toggle_follow(slot.min(battle.tanks().len().saturating_sub(1)));
+    }
+    if let Some(z100) = launch.initial_zoom_x100 {
+        camera.zoom = (z100 as f32 / 100.0).clamp(1.0, 3.0);
+    }
+    let follow_label_for = |cam: &SpectatorCamera, names: &[String]| -> String {
+        match cam.follow_tank {
+            Some(slot) => names
+                .get(slot)
+                .cloned()
+                .unwrap_or_else(|| format!("跟随#{}", slot + 1)),
+            None if cam.is_zoomed() => format!("{:.1}x", cam.zoom),
+            None => "全图视角".to_string(),
+        }
+    };
 
     // Optional headless PNG / dynamic multi-frame sequence / render benchmark export
     if launch.render_png.is_some() || launch.render_seq_dir.is_some() || launch.bench_render {
@@ -677,88 +722,123 @@ fn main() -> Result<(), Box<dyn Error>> {
         let bench_start = Instant::now();
         let mut sim_elapsed = Duration::ZERO;
         let mut total_drawn = 0usize;
-        for step_idx in 0..launch.render_frames {
-            let sim_t0 = launch.bench_render.then(Instant::now);
-            let tank_count = battle.tanks().len();
-            let inputs = if let Some(ref rep) = replay_data {
-                if let Some(frame_in) = rep.tick_inputs(replay_cursor) {
-                    replay_cursor += 1;
-                    frame_in
-                } else {
-                    break;
-                }
-            } else {
-                let mut v = vec![tank_core::TankInput::default(); tank_count];
-                if !battle.phase().frozen() {
-                    let snap = snapshots.current();
-                    ping_board.sync(snap.round_number(), snap.tick());
-                    let active_pings = ping_board.all().to_vec();
-                    let laika_count = bots.iter().filter(|b| b.is_some()).count();
-                    let shared_world = if laika_count >= 2 {
-                        world_threats.update(battle.maze(), snap);
-                        Some(&world_threats)
-                    } else {
-                        None
-                    };
-                    for (slot, out) in v.iter_mut().enumerate().take(tank_count) {
-                        if let Some(ext) = ext_bots.get_mut(slot).and_then(Option::as_mut) {
-                            *out = ext.decide(snap);
-                            if let Some(ping) = ext.take_pending_ping(snap) {
-                                ping_board.push(ping);
-                            }
-                        } else if let Some(ai) = bots.get_mut(slot).and_then(Option::as_mut) {
-                            *out = ai.input_with_world_and_pings(
-                                battle.maze(),
-                                snap,
-                                shared_world,
-                                &active_pings,
-                            );
-                            if let Some(ping) = ai.pending_ping() {
-                                ping_board.push(ping);
-                            }
-                        }
-                    }
-                }
-                v
-            };
-            let report = battle.step(&inputs)?;
-            snapshots.advance(&battle);
-            if let Some(t0) = sim_t0 {
-                sim_elapsed += t0.elapsed();
-            }
-            let tick = snapshots.current().tick();
-            for hit in &report.hits {
-                frame.push_kill_event(Some(hit.owner), hit.victim, tick);
-            }
+
+        if let (Some(player), Some(seek_to)) = (replay_player.as_mut(), launch.seek_frame) {
+            let feed = player.seek(&mut battle, seek_to, &mut ping_board)?;
+            snapshots = Snapshots::new(&battle);
+            frame.set_kill_feed(feed);
             if is_arena {
+                frame.set_camera(camera.clone());
+                frame.set_active_pings(ping_board.all());
                 frame.set_arena_hud(ArenaHudInfo {
                     bot_names: Arc::clone(&bot_names),
                     pacing_label: "120Hz",
                     show_trails: false,
                     mouse_mode,
-                    replay_progress: replay_data
-                        .as_ref()
-                        .map(|r| (replay_cursor, r.tick_count())),
+                    replay_progress: Some((player.cursor(), player.total_ticks())),
+                    follow_tank: camera.follow_tank,
+                    replay_bar: Some(player.bar_state(follow_label_for(&camera, &bot_names))),
                 });
             }
-            for sub in 0..subframes {
-                let alpha = (sub + 1) as f64 / subframes as f64;
-                frame.draw_with_unified_menu(
-                    snapshots.frame(alpha),
-                    false,
-                    None,
-                    None,
-                    &unified_menu,
-                    kb_default.player_keys(),
-                    out_sz,
-                )?;
-                total_drawn += 1;
-            }
-            if let Some(ref dir) = launch.render_seq_dir {
-                let tick_num = step_idx + 1;
-                if tick_num % launch.seq_step == 0 {
-                    let seq_path = dir.join(format!("frame_{tick_num:04}.png"));
-                    frame.save_png(&seq_path)?;
+            frame.draw_with_unified_menu(
+                snapshots.frame(1.0),
+                false,
+                None,
+                None,
+                &unified_menu,
+                kb_default.player_keys(),
+                out_sz,
+            )?;
+            total_drawn += 1;
+        } else {
+            for step_idx in 0..launch.render_frames {
+                let sim_t0 = launch.bench_render.then(Instant::now);
+                let tank_count = battle.tanks().len();
+                let step_hits = if let Some(player) = replay_player.as_mut() {
+                    if let Some((_inputs, hits)) = player.step_forward(&mut battle, &mut ping_board)? {
+                        hits
+                    } else {
+                        break;
+                    }
+                } else {
+                    let mut v = vec![tank_core::TankInput::default(); tank_count];
+                    if !battle.phase().frozen() {
+                        let snap = snapshots.current();
+                        ping_board.sync(snap.round_number(), snap.tick());
+                        let active_pings = ping_board.all().to_vec();
+                        let laika_count = bots.iter().filter(|b| b.is_some()).count();
+                        let shared_world = if laika_count >= 2 {
+                            world_threats.update(battle.maze(), snap);
+                            Some(&world_threats)
+                        } else {
+                            None
+                        };
+                        for (slot, out) in v.iter_mut().enumerate().take(tank_count) {
+                            if let Some(ext) = ext_bots.get_mut(slot).and_then(Option::as_mut) {
+                                *out = ext.decide(snap);
+                                if let Some(ping) = ext.take_pending_ping(snap) {
+                                    ping_board.push(ping);
+                                }
+                            } else if let Some(ai) = bots.get_mut(slot).and_then(Option::as_mut) {
+                                *out = ai.input_with_world_and_pings(
+                                    battle.maze(),
+                                    snap,
+                                    shared_world,
+                                    &active_pings,
+                                );
+                                if let Some(ping) = ai.pending_ping() {
+                                    ping_board.push(ping);
+                                }
+                            }
+                        }
+                    }
+                    battle.step(&v)?.hits
+                };
+                snapshots.advance(&battle);
+                if let Some(t0) = sim_t0 {
+                    sim_elapsed += t0.elapsed();
+                }
+                let tick = snapshots.current().tick();
+                for hit in &step_hits {
+                    frame.push_kill_event(Some(hit.owner), hit.victim, tick);
+                }
+                if is_arena {
+                    ping_board.sync(snapshots.current().round_number(), tick);
+                    frame.set_camera(camera.clone());
+                    frame.set_active_pings(ping_board.all());
+                    frame.set_arena_hud(ArenaHudInfo {
+                        bot_names: Arc::clone(&bot_names),
+                        pacing_label: "120Hz",
+                        show_trails: false,
+                        mouse_mode,
+                        replay_progress: replay_player
+                            .as_ref()
+                            .map(|p| (p.cursor(), p.total_ticks())),
+                        follow_tank: camera.follow_tank,
+                        replay_bar: replay_player
+                            .as_ref()
+                            .map(|p| p.bar_state(follow_label_for(&camera, &bot_names))),
+                    });
+                }
+                for sub in 0..subframes {
+                    let alpha = (sub + 1) as f64 / subframes as f64;
+                    frame.draw_with_unified_menu(
+                        snapshots.frame(alpha),
+                        false,
+                        None,
+                        None,
+                        &unified_menu,
+                        kb_default.player_keys(),
+                        out_sz,
+                    )?;
+                    total_drawn += 1;
+                }
+                if let Some(ref dir) = launch.render_seq_dir {
+                    let tick_num = step_idx + 1;
+                    if tick_num % launch.seq_step == 0 {
+                        let seq_path = dir.join(format!("frame_{tick_num:04}.png"));
+                        frame.save_png(&seq_path)?;
+                    }
                 }
             }
         }
@@ -883,13 +963,30 @@ fn main() -> Result<(), Box<dyn Error>> {
     menu.start_match(mode, snapshots.current());
     let mut show_probes = false;
     let mut last_mouse_down = false;
+    let mut scrubbing_timeline = false;
+    let mut last_drag_pos: Option<(f32, f32)> = None;
     let mut last = Instant::now();
     let mut accumulated = Duration::ZERO;
+    if let (Some(player), Some(seek_to)) = (replay_player.as_mut(), launch.seek_frame) {
+        let feed = player.seek(&mut battle, seek_to, &mut ping_board)?;
+        snapshots = Snapshots::new(&battle);
+        frame.set_kill_feed(feed);
+    }
 
     // Keep using buffer presentation while minimized so queued events still reach the callback.
     while window.is_open() {
         let now = Instant::now();
-        accumulated = accumulated.saturating_add(now - last).min(MAX_ACCUMULATED);
+        let dt = now - last;
+        let scaled_dt = if let Some(ref player) = replay_player {
+            if player.is_paused() {
+                Duration::ZERO
+            } else {
+                Duration::from_secs_f64((dt.as_secs_f64() * player.speed()).min(0.25))
+            }
+        } else {
+            dt
+        };
+        accumulated = accumulated.saturating_add(scaled_dt).min(MAX_ACCUMULATED);
         last = now;
         let size = window.get_size();
         #[cfg(target_os = "windows")]
@@ -901,7 +998,54 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut applied_prefs = false;
 
         if size.0 > 0 && size.1 > 0 {
+            // 鼠标滚轮缩放 + 右键拖拽平移（仅 Arena / Replay 观战且菜单关闭时生效）
+            if is_arena && !unified_menu.open {
+                if let Some((_, scroll_y)) = window.get_scroll_wheel() {
+                    if scroll_y.abs() > 0.01 {
+                        camera.zoom_by(if scroll_y > 0.0 { 1.15 } else { 1.0 / 1.15 });
+                    }
+                }
+                let has_mouse_human = replay_player.is_none()
+                    && active_seats
+                        .iter()
+                        .any(|s| matches!(s.kind, SeatKind::HumanMouse));
+                if !has_mouse_human && camera.is_zoomed() && window.get_mouse_down(MouseButton::Right)
+                {
+                    if let Some((mx, my)) = window.get_mouse_pos(MouseMode::Clamp) {
+                        let pt = Frame::stage_point_for((mx, my), size, true);
+                        let cur = (pt.x as f32, pt.y as f32);
+                        if let Some((lx, ly)) = last_drag_pos {
+                            camera.pan_by(cur.0 - lx, cur.1 - ly);
+                        }
+                        last_drag_pos = Some(cur);
+                    }
+                } else {
+                    last_drag_pos = None;
+                }
+            } else {
+                last_drag_pos = None;
+            }
+
             let mouse_down = window.get_mouse_down(MouseButton::Left);
+            if !mouse_down {
+                scrubbing_timeline = false;
+            } else if scrubbing_timeline && !unified_menu.open {
+                if let (Some(player), Some((mx, my))) =
+                    (replay_player.as_mut(), window.get_mouse_pos(MouseMode::Clamp))
+                {
+                    let pt = Frame::stage_point_for((mx, my), size, true);
+                    if let Some(ratio) = replay_bar_timeline_ratio(pt.x as f32, pt.y as f32) {
+                        let target = ((player.total_ticks() as f32) * ratio).round() as usize;
+                        if target != player.cursor() {
+                            let feed = player.seek(&mut battle, target, &mut ping_board)?;
+                            snapshots = Snapshots::new(&battle);
+                            frame.set_kill_feed(feed);
+                            audio.reset();
+                            accumulated = Duration::ZERO;
+                        }
+                    }
+                }
+            }
             if mouse_down && !last_mouse_down {
                 if let Some((mx, my)) = window.get_mouse_pos(MouseMode::Clamp) {
                     let pt = Frame::stage_point_for((mx, my), size, is_arena);
@@ -910,6 +1054,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     match unified_menu.click(pt.x as f32, pt.y as f32, sw, sh) {
                         UnifiedMenuAction::ApplySeatsAndStart => {
                             audio.play(audio::SoundEvent::UiClick);
+                            replay_player = None;
+                            camera.reset();
                             match_seed = match_seed.wrapping_add(1);
                             active_seats = unified_menu.seats.clone();
                             is_arena = true;
@@ -938,15 +1084,21 @@ fn main() -> Result<(), Box<dyn Error>> {
                         }
                         UnifiedMenuAction::RestartRound => {
                             audio.play(audio::SoundEvent::UiClick);
-                            battle.restart_round()?;
-                            if rules.randomized {
-                                rules.start_round(&mut battle);
+                            if let Some(player) = replay_player.as_mut() {
+                                let feed = player.seek(&mut battle, 0, &mut ping_board)?;
+                                snapshots = Snapshots::new(&battle);
+                                frame.set_kill_feed(feed);
+                            } else {
+                                battle.restart_round()?;
+                                if rules.randomized {
+                                    rules.start_round(&mut battle);
+                                }
+                                for bot in bots.iter_mut().flatten() {
+                                    bot.reset_loadout();
+                                }
+                                frame.clear_kill_feed();
+                                snapshots.advance(&battle);
                             }
-                            for bot in bots.iter_mut().flatten() {
-                                bot.reset_loadout();
-                            }
-                            frame.clear_kill_feed();
-                            snapshots.advance(&battle);
                             audio.reset();
                             accumulated = Duration::ZERO;
                             keyboard.borrow_mut().reset();
@@ -981,29 +1133,93 @@ fn main() -> Result<(), Box<dyn Error>> {
                         }
                         UnifiedMenuAction::None => {
                             if is_arena {
-                                if let Some(item_idx) =
-                                    right_sidebar_sandbox_click(pt.x as f32, pt.y as f32)
-                                {
-                                    if apply_sandbox_item_index(&mut battle, &active_seats, item_idx)
-                                    {
-                                        snapshots.refresh_sandbox(&battle);
+                                let mut handled = false;
+                                if let Some(player) = replay_player.as_mut() {
+                                    if let Some(act) = replay_bar_click(pt.x as f32, pt.y as f32) {
+                                        handled = true;
+                                        match act {
+                                            ReplayBarAction::TogglePause => {
+                                                if player.is_finished() {
+                                                    let feed = player.seek(&mut battle, 0, &mut ping_board)?;
+                                                    snapshots = Snapshots::new(&battle);
+                                                    frame.set_kill_feed(feed);
+                                                    player.set_paused(false);
+                                                } else {
+                                                    player.toggle_pause();
+                                                }
+                                            }
+                                            ReplayBarAction::StepBack => {
+                                                let feed = player.step_backward(&mut battle, &mut ping_board)?;
+                                                snapshots = Snapshots::new(&battle);
+                                                frame.set_kill_feed(feed);
+                                                accumulated = Duration::ZERO;
+                                            }
+                                            ReplayBarAction::StepForward => {
+                                                player.set_paused(true);
+                                                if let Some((_inp, hits)) = player.step_forward(&mut battle, &mut ping_board)? {
+                                                    let tk = battle.tick();
+                                                    for hit in &hits {
+                                                        frame.push_kill_event(Some(hit.owner), hit.victim, tk);
+                                                    }
+                                                    snapshots.advance(&battle);
+                                                }
+                                                accumulated = Duration::ZERO;
+                                            }
+                                            ReplayBarAction::CycleSpeed => {
+                                                player.cycle_speed();
+                                            }
+                                            ReplayBarAction::CycleFollow => {
+                                                camera.cycle_follow(snapshots.current());
+                                            }
+                                            ReplayBarAction::SeekRatio(ratio) => {
+                                                scrubbing_timeline = true;
+                                                let target = ((player.total_ticks() as f32) * ratio).round() as usize;
+                                                let feed = player.seek(&mut battle, target, &mut ping_board)?;
+                                                snapshots = Snapshots::new(&battle);
+                                                frame.set_kill_feed(feed);
+                                                audio.reset();
+                                                accumulated = Duration::ZERO;
+                                            }
+                                        }
                                         audio.play(audio::SoundEvent::UiClick);
+                                    }
+                                }
+                                if !handled {
+                                    if let Some(slot) = left_sidebar_tank_click(
+                                        pt.x as f32,
+                                        pt.y as f32,
+                                        battle.tanks().len(),
+                                    ) {
+                                        camera.toggle_follow(slot);
+                                        audio.play(audio::SoundEvent::UiClick);
+                                        handled = true;
+                                    }
+                                }
+                                if !handled && replay_player.is_none() {
+                                    if let Some(item_idx) =
+                                        right_sidebar_sandbox_click(pt.x as f32, pt.y as f32)
+                                    {
+                                        if apply_sandbox_item_index(&mut battle, &active_seats, item_idx)
+                                        {
+                                            snapshots.refresh_sandbox(&battle);
+                                            audio.play(audio::SoundEvent::UiClick);
+                                        }
                                     }
                                 }
                             } else {
                                 match menu.click(pt.x as f32, pt.y as f32) {
-                        MenuEvent::StartMatch(selected) => {
-                            audio.play(audio::SoundEvent::UiClick);
-                            start_new_mode = Some(selected);
-                        }
-                        MenuEvent::ApplySettings(_) => {
-                            audio.play(audio::SoundEvent::UiClick);
-                            applied_prefs = true;
-                        }
-                        MenuEvent::Consumed => {
-                            audio.play(audio::SoundEvent::UiClick);
-                        }
-                        MenuEvent::Ignored => {}
+                                    MenuEvent::StartMatch(selected) => {
+                                        audio.play(audio::SoundEvent::UiClick);
+                                        start_new_mode = Some(selected);
+                                    }
+                                    MenuEvent::ApplySettings(_) => {
+                                        audio.play(audio::SoundEvent::UiClick);
+                                        applied_prefs = true;
+                                    }
+                                    MenuEvent::Consumed => {
+                                        audio.play(audio::SoundEvent::UiClick);
+                                    }
+                                    MenuEvent::Ignored => {}
                                 }
                             }
                         }
@@ -1014,6 +1230,63 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
             last_mouse_down = mouse_down;
+        }
+
+        // 观战与回放快捷键（仅在 Arena/Replay 模式且菜单关闭时生效，不干扰经典 4399 键位）
+        if is_arena && !unified_menu.open {
+            if window.is_key_pressed(Key::L, KeyRepeat::No) {
+                camera.show_labels = !camera.show_labels;
+            }
+            if window.is_key_pressed(Key::Home, KeyRepeat::No)
+                || window.is_key_pressed(Key::Backspace, KeyRepeat::No)
+            {
+                camera.reset();
+            }
+            if window.is_key_pressed(Key::Equal, KeyRepeat::Yes) {
+                camera.zoom_by(1.12);
+            }
+            if window.is_key_pressed(Key::Minus, KeyRepeat::Yes) {
+                camera.zoom_by(1.0 / 1.12);
+            }
+            if let Some(player) = replay_player.as_mut() {
+                if window.is_key_pressed(Key::Space, KeyRepeat::No) {
+                    if player.is_finished() {
+                        let feed = player.seek(&mut battle, 0, &mut ping_board)?;
+                        snapshots = Snapshots::new(&battle);
+                        frame.set_kill_feed(feed);
+                        player.set_paused(false);
+                    } else {
+                        player.toggle_pause();
+                    }
+                }
+                if window.is_key_pressed(Key::LeftBracket, KeyRepeat::No) {
+                    player.slower();
+                }
+                if window.is_key_pressed(Key::RightBracket, KeyRepeat::No) {
+                    player.faster();
+                }
+                if window.is_key_pressed(Key::Period, KeyRepeat::Yes)
+                    || window.is_key_pressed(Key::Right, KeyRepeat::Yes)
+                {
+                    player.set_paused(true);
+                    if let Some((_inp, hits)) = player.step_forward(&mut battle, &mut ping_board)? {
+                        let tk = battle.tick();
+                        for hit in &hits {
+                            frame.push_kill_event(Some(hit.owner), hit.victim, tk);
+                        }
+                        snapshots.advance(&battle);
+                    }
+                    accumulated = Duration::ZERO;
+                }
+                if window.is_key_pressed(Key::Comma, KeyRepeat::Yes)
+                    || window.is_key_pressed(Key::Left, KeyRepeat::Yes)
+                {
+                    let feed = player.step_backward(&mut battle, &mut ping_board)?;
+                    snapshots = Snapshots::new(&battle);
+                    frame.set_kill_feed(feed);
+                    accumulated = Duration::ZERO;
+                }
+            }
         }
 
         {
@@ -1155,29 +1428,35 @@ fn main() -> Result<(), Box<dyn Error>> {
                 && !unified_menu.open
                 && keys.take_press(Key::R)
             {
-                battle.restart_round()?;
-                if is_arena {
-                    if rules.randomized {
-                        rules.start_round(&mut battle);
-                    }
-                    for bot in bots.iter_mut().flatten() {
-                        bot.reset_loadout();
-                    }
-                    frame.clear_kill_feed();
+                if let Some(player) = replay_player.as_mut() {
+                    let feed = player.seek(&mut battle, 0, &mut ping_board)?;
+                    snapshots = Snapshots::new(&battle);
+                    frame.set_kill_feed(feed);
                 } else {
-                    menu.preferences()
-                        .configure_new_round(&mut battle, match_seed);
-                    rules.start_round(&mut battle);
-                    bots = bots_for_game_mode(mode, menu.preferences().battle_settings());
+                    battle.restart_round()?;
+                    if is_arena {
+                        if rules.randomized {
+                            rules.start_round(&mut battle);
+                        }
+                        for bot in bots.iter_mut().flatten() {
+                            bot.reset_loadout();
+                        }
+                        frame.clear_kill_feed();
+                    } else {
+                        menu.preferences()
+                            .configure_new_round(&mut battle, match_seed);
+                        rules.start_round(&mut battle);
+                        bots = bots_for_game_mode(mode, menu.preferences().battle_settings());
+                    }
+                    snapshots.advance(&battle);
+                    menu.observe_snapshot(snapshots.current());
                 }
-                snapshots.advance(&battle);
-                menu.observe_snapshot(snapshots.current());
                 audio.reset();
                 accumulated = Duration::ZERO;
                 keys.reset();
                 keys.set_round_frozen(battle.phase().frozen());
             }
-            if !menu.pauses_battle() {
+            if !menu.pauses_battle() && replay_player.is_none() {
                 let sandbox_changed = if matches!(mode, GameMode::LaikaDuel | GameMode::LaikaTriple)
                 {
                     let (loadout, crate_spawned) = keys.apply_duel_sandbox(&mut battle);
@@ -1199,22 +1478,24 @@ fn main() -> Result<(), Box<dyn Error>> {
         if menu.pauses_battle() || unified_menu.open {
             accumulated = Duration::ZERO;
         }
-        let replay_finished = replay_data
+        let replay_halted = replay_player
             .as_ref()
-            .is_some_and(|rep| replay_cursor >= rep.tick_count());
-        if replay_finished {
+            .is_some_and(|p| p.is_paused() || p.is_finished());
+        if replay_halted {
             accumulated = Duration::ZERO;
         }
         while accumulated >= TICK_DURATION
             && !menu.pauses_battle()
             && !unified_menu.open
-            && !replay_finished
+            && !replay_halted
         {
             let tank_count = battle.tanks().len();
-            let inputs = if let Some(ref rep) = replay_data {
-                if let Some(frame_in) = rep.tick_inputs(replay_cursor) {
-                    replay_cursor += 1;
-                    frame_in
+            let need_audio =
+                audio.status() != audio::QueueStatus::Disabled && !audio.is_muted();
+            let before_audio = need_audio.then(|| snapshots.current().clone());
+            let (inputs, hits) = if let Some(player) = replay_player.as_mut() {
+                if let Some((inp, hits)) = player.step_forward(&mut battle, &mut ping_board)? {
+                    (inp, hits)
                 } else {
                     accumulated = Duration::ZERO;
                     break;
@@ -1326,14 +1607,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                         }
                     }
                 }
-                v
+                let report = battle.step(&v)?;
+                (v, report.hits)
             };
-            let need_audio =
-                audio.status() != audio::QueueStatus::Disabled && !audio.is_muted();
-            let before_audio = need_audio.then(|| snapshots.current().clone());
-            let report = battle.step(&inputs)?;
             let kill_tick = battle.tick();
-            for hit in &report.hits {
+            for hit in &hits {
                 frame.push_kill_event(Some(hit.owner), hit.victim, kill_tick);
             }
             let mut keys = keyboard.borrow_mut();
@@ -1378,14 +1656,24 @@ fn main() -> Result<(), Box<dyn Error>> {
             bots.iter().flatten().next().map(LaikaBot::status)
         };
         if is_arena {
+            ping_board.sync(
+                snapshots.current().round_number(),
+                snapshots.current().tick(),
+            );
+            frame.set_camera(camera.clone());
+            frame.set_active_pings(ping_board.all());
             frame.set_arena_hud(ArenaHudInfo {
                 bot_names: Arc::clone(&bot_names),
                 pacing_label: pacing.label(),
                 show_trails: unified_menu.settings.show_trails,
                 mouse_mode,
-                replay_progress: replay_data
+                replay_progress: replay_player
                     .as_ref()
-                    .map(|r| (replay_cursor, r.tick_count())),
+                    .map(|p| (p.cursor(), p.total_ticks())),
+                follow_tank: camera.follow_tank,
+                replay_bar: replay_player
+                    .as_ref()
+                    .map(|p| p.bar_state(follow_label_for(&camera, &bot_names))),
             });
         }
         unified_menu.settings.skin_enabled = frame.skin_enabled();

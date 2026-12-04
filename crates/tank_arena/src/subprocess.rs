@@ -32,6 +32,8 @@ pub struct SubprocessBot {
     last_sent_round_tick: Option<(u64, u64)>,
     last_action: TankInput,
     last_ping: Option<ParsedPing>,
+    replied_once: bool,
+    steady_latencies_us: Vec<u32>,
     pub timeouts: u64,
     pub stale_replies: u64,
 }
@@ -106,6 +108,8 @@ impl SubprocessBot {
             last_sent_round_tick: None,
             last_action: TankInput::default(),
             last_ping: None,
+            replied_once: false,
+            steady_latencies_us: Vec::with_capacity(512),
             timeouts: 0,
             stale_replies: 0,
         })
@@ -130,6 +134,23 @@ impl SubprocessBot {
             .ok()
             .flatten()
             .map(|status| status.code().unwrap_or(-1))
+    }
+
+    /// 返回稳态响应耗时统计 `(avg_ms, p95_ms, max_ms)`（剔除进程冷启动首帧）。
+    pub fn latency_summary_ms(&self) -> Option<(f64, f64, f64)> {
+        if self.steady_latencies_us.is_empty() {
+            return None;
+        }
+        let mut sorted = self.steady_latencies_us.clone();
+        sorted.sort_unstable();
+        let sum: u64 = sorted.iter().map(|&v| u64::from(v)).sum();
+        let avg = (sum as f64 / sorted.len() as f64) / 1000.0;
+        let p95_idx = ((sorted.len() as f64 * 0.95).ceil() as usize)
+            .saturating_sub(1)
+            .min(sorted.len() - 1);
+        let p95 = f64::from(sorted[p95_idx]) / 1000.0;
+        let max = f64::from(*sorted.last().unwrap_or(&0)) / 1000.0;
+        Some((avg, p95, max))
     }
 
     /// 阶段 1：向子进程异步写入本帧观测（不阻塞等待），返回本次实际下发的观测 tick。
@@ -211,10 +232,16 @@ impl SubprocessBot {
     }
 
     /// 阶段 2：在共享帧截止时间前等待回复；若回复携带过期 tick 则丢弃，超时按公开规则降级为空操作。
-    pub fn recv_action_until(&mut self, deadline: Instant, expected_tick: u64) -> TankInput {
+    pub fn recv_action_until(
+        &mut self,
+        sent_at: Instant,
+        deadline: Instant,
+        expected_tick: u64,
+    ) -> TankInput {
         self.last_ping = None;
         loop {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            let now = Instant::now();
+            let Some(remaining) = deadline.checked_duration_since(now) else {
                 self.timeouts += 1;
                 self.last_action = TankInput::default();
                 return TankInput::default();
@@ -228,6 +255,12 @@ impl SubprocessBot {
                             self.stale_replies += 1;
                             continue;
                         }
+                    }
+                    let elapsed_us = sent_at.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+                    if self.replied_once {
+                        self.steady_latencies_us.push(elapsed_us);
+                    } else {
+                        self.replied_once = true;
                     }
                     self.last_action = input;
                     self.last_ping = parsed_ping;
@@ -261,11 +294,12 @@ impl SubprocessBot {
     }
 
     pub fn decide(&mut self, snapshot: &RenderSnapshot) -> TankInput {
-        let deadline = Instant::now() + self.timeout;
         let Some(sent_tick) = self.send_observation(snapshot) else {
             return TankInput::default();
         };
-        self.recv_action_until(deadline, sent_tick)
+        let sent_at = Instant::now();
+        let deadline = sent_at + self.timeout;
+        self.recv_action_until(sent_at, deadline, sent_tick)
     }
 }
 
@@ -289,7 +323,6 @@ pub fn decide_batch_with_pings(
         return vec![None; bots.len()];
     }
     let prepared = PreparedTickObservation::from_snapshot(snapshot);
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
     let mut pending: Vec<Option<u64>> = Vec::with_capacity(bots.len());
     for bot in bots.iter_mut() {
         pending.push(
@@ -297,6 +330,8 @@ pub fn decide_batch_with_pings(
                 .and_then(|b| b.send_prepared_observation_with_pings(snapshot, &prepared, team_pings)),
         );
     }
+    let sent_at = Instant::now();
+    let deadline = sent_at + Duration::from_millis(timeout_ms.max(1));
     let mut results = vec![None; bots.len()];
     for ((bot, sent), out) in bots
         .iter_mut()
@@ -305,7 +340,7 @@ pub fn decide_batch_with_pings(
     {
         if let Some(b) = bot.as_mut() {
             *out = Some(match sent {
-                Some(sent_tick) => b.recv_action_until(deadline, sent_tick),
+                Some(sent_tick) => b.recv_action_until(sent_at, deadline, sent_tick),
                 None => TankInput::default(),
             });
         }
