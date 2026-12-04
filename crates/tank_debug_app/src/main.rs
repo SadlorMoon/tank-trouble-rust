@@ -8,6 +8,7 @@ mod audio;
 mod input;
 mod interpolate;
 mod menus;
+mod net_client;
 mod render;
 mod spectator;
 
@@ -24,14 +25,16 @@ use std::path::PathBuf;
 use tank_arena::replay_io::ArenaReplay;
 use tank_arena::subprocess::{decide_batch_with_pings, SubprocessBot};
 use tank_core::{
-    Battle, BattleOptions, BattleSettings, EquipmentKind, GameRng, MazeOptions, SplitMix64,
-    TeamPingBoard, WeaponKind, MAX_TANKS,
+    Battle, BattleOptions, BattleSettings, EquipmentKind, FriendlyFirePolicy, GameRng, MazeOptions,
+    SplitMix64, TankInput, TeamPingBoard, WeaponKind, MAX_TANKS,
 };
+use tank_net::SeatRole;
 
 use crate::arena_menu::{ArenaSettingsSnapshot, MenuTab, SeatKind, SeatSpec, UnifiedMenuAction, UnifiedMenuState};
 use crate::input::{mouse_to_tank_input, KeyEvents, Keyboard};
 use crate::interpolate::Snapshots;
 use crate::menus::{GameMode, MenuEvent, MenuKey, MenuOverlayState};
+use crate::net_client::{decide_bridge_bot, NetConfig, NetEvent, NetSession, NetTransport};
 use crate::render::{
     left_sidebar_tank_click, replay_bar_click, replay_bar_timeline_ratio,
     right_sidebar_sandbox_click, ArenaHudInfo, Frame, ReplayBarAction, HEIGHT, WIDTH,
@@ -259,6 +262,14 @@ struct LaunchConfig {
     follow_slot: Option<usize>,
     initial_zoom_x100: Option<u32>,
     seek_frame: Option<usize>,
+    connect_url: Option<String>,
+    net_room: String,
+    net_name: Option<String>,
+    net_team: Option<u8>,
+    net_spectate: bool,
+    host_auto_start: bool,
+    add_laika_count: usize,
+    headless_net_ticks: Option<u64>,
 }
 
 fn parse_launch_config<I, S>(args: I) -> LaunchConfig
@@ -291,6 +302,14 @@ where
         follow_slot: None,
         initial_zoom_x100: None,
         seek_frame: None,
+        connect_url: None,
+        net_room: "lobby".to_string(),
+        net_name: None,
+        net_team: None,
+        net_spectate: false,
+        host_auto_start: false,
+        add_laika_count: 0,
+        headless_net_ticks: None,
     };
     let mut iter = args.into_iter().skip(1);
     while let Some(arg) = iter.next() {
@@ -404,9 +423,237 @@ where
             if let Some(val) = iter.next() {
                 cfg.seek_frame = val.as_ref().parse::<usize>().ok();
             }
+        } else if s == "--connect" {
+            if let Some(val) = iter.next() {
+                cfg.connect_url = Some(val.as_ref().to_string());
+                cfg.fps_120hz = true;
+            }
+        } else if let Some(val) = s.strip_prefix("--connect=") {
+            if !val.is_empty() {
+                cfg.connect_url = Some(val.to_string());
+                cfg.fps_120hz = true;
+            }
+        } else if s == "--room" {
+            if let Some(val) = iter.next() {
+                let r = val.as_ref().trim();
+                if !r.is_empty() {
+                    cfg.net_room = r.to_string();
+                }
+            }
+        } else if let Some(val) = s.strip_prefix("--room=") {
+            let r = val.trim();
+            if !r.is_empty() {
+                cfg.net_room = r.to_string();
+            }
+        } else if s == "--name" {
+            if let Some(val) = iter.next() {
+                let n = val.as_ref().trim();
+                if !n.is_empty() {
+                    cfg.net_name = Some(n.to_string());
+                }
+            }
+        } else if let Some(val) = s.strip_prefix("--name=") {
+            let n = val.trim();
+            if !n.is_empty() {
+                cfg.net_name = Some(n.to_string());
+            }
+        } else if s == "--net-team" {
+            if let Some(val) = iter.next() {
+                cfg.net_team = val
+                    .as_ref()
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|t| (1..=4).contains(t));
+            }
+        } else if let Some(val) = s.strip_prefix("--net-team=") {
+            cfg.net_team = val.parse::<u8>().ok().filter(|t| (1..=4).contains(t));
+        } else if s == "--spectate" {
+            cfg.net_spectate = true;
+        } else if s == "--host-start" {
+            cfg.host_auto_start = true;
+        } else if s == "--add-laika" {
+            if let Some(val) = iter.next() {
+                cfg.add_laika_count = val.as_ref().parse::<usize>().unwrap_or(0).min(MAX_TANKS);
+            }
+        } else if let Some(val) = s.strip_prefix("--add-laika=") {
+            cfg.add_laika_count = val.parse::<usize>().unwrap_or(0).min(MAX_TANKS);
+        } else if s == "--headless-net" {
+            if let Some(val) = iter.next() {
+                cfg.headless_net_ticks = Some(val.as_ref().parse::<u64>().unwrap_or(0));
+            } else {
+                cfg.headless_net_ticks = Some(0);
+            }
+        } else if let Some(val) = s.strip_prefix("--headless-net=") {
+            cfg.headless_net_ticks = Some(val.parse::<u64>().unwrap_or(0));
         }
     }
     cfg
+}
+
+fn build_net_config(launch: &LaunchConfig) -> Option<NetConfig> {
+    let url = launch.connect_url.as_ref()?.clone();
+    let role = if launch.net_spectate {
+        SeatRole::Spectator
+    } else if !launch.bot_cmds.is_empty() {
+        SeatRole::BotBridge
+    } else {
+        SeatRole::Human
+    };
+    let player_name = launch.net_name.clone().unwrap_or_else(|| {
+        if role == SeatRole::BotBridge {
+            "Bot".to_string()
+        } else {
+            "Player".to_string()
+        }
+    });
+    let max_tanks = launch
+        .arena_tanks
+        .map_or(8, |n| n.clamp(2, MAX_TANKS) as u8);
+    Some(NetConfig {
+        url,
+        room_id: launch.net_room.clone(),
+        player_name,
+        role,
+        preferred_team: launch.net_team,
+        host_auto_start: launch.host_auto_start,
+        add_laika_count: launch.add_laika_count,
+        arena_balanced: true,
+        friendly_fire: FriendlyFirePolicy::Full,
+        max_tanks,
+        seed: launch.seed,
+    })
+}
+
+fn ensure_net_bridge_bot(
+    bridge_bot: &mut Option<(u8, SubprocessBot)>,
+    slot: u8,
+    cmd: &str,
+    name: &str,
+    delay_ticks: usize,
+) {
+    let needs_spawn = match bridge_bot.as_mut() {
+        Some((cur_slot, bot)) => *cur_slot != slot || bot.exited_early().is_some(),
+        None => true,
+    };
+    if needs_spawn {
+        match SubprocessBot::spawn(name, usize::from(slot), cmd, 25, delay_ticks) {
+            Ok(bot) => *bridge_bot = Some((slot, bot)),
+            Err(err) => {
+                eprintln!("启动联机本地 SDK Bot 失败 ({cmd}): {err}");
+                *bridge_bot = None;
+            }
+        }
+    }
+}
+
+fn step_net_bridge_bot(
+    session: &mut NetSession,
+    bridge_bot: &mut Option<(u8, SubprocessBot)>,
+    bot_cmd: Option<&str>,
+    delay_ticks: usize,
+) {
+    if !session.in_match {
+        return;
+    }
+    let Some(slot) = session.your_slot else {
+        return;
+    };
+    let Some(cmd) = bot_cmd else {
+        return;
+    };
+    ensure_net_bridge_bot(
+        bridge_bot,
+        slot,
+        cmd,
+        &session.config.player_name,
+        delay_ticks,
+    );
+    let Some(battle) = session.battle.as_ref() else {
+        return;
+    };
+    let alive = battle
+        .tanks()
+        .get(usize::from(slot))
+        .is_some_and(|t| t.is_alive());
+    if alive && !battle.phase().frozen() {
+        if let Some((_, bot)) = bridge_bot.as_mut() {
+            let snap = battle.snapshot();
+            let (inp, ping) = decide_bridge_bot(bot, &snap, session.ping_board.all(), 25);
+            session.queue_input(inp, ping);
+            return;
+        }
+    }
+    session.queue_input(TankInput::default(), None);
+}
+
+fn run_headless_net(
+    net_cfg: NetConfig,
+    bot_cmd: Option<String>,
+    delay_ticks: usize,
+    target_ticks: u64,
+) -> Result<(), Box<dyn Error>> {
+    let transport = NetTransport::connect(net_cfg.url.clone());
+    let mut session = NetSession::new(net_cfg);
+    let mut bridge_bot: Option<(u8, SubprocessBot)> = None;
+    let start = Instant::now();
+
+    loop {
+        let now_ms = start.elapsed().as_millis() as u64;
+        session.maybe_send_ping(now_ms);
+        session.flush_to(&transport);
+
+        let first = match transport.recv_timeout(Duration::from_millis(20)) {
+            Ok(ev) => Some(ev),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Some(NetEvent::Disconnected("网络线程已退出".to_string()))
+            }
+        };
+
+        let mut need_decision = false;
+        if let Some(ev) = first {
+            let out = session.handle_event(ev, start.elapsed().as_millis() as u64);
+            need_decision |= out.match_started || out.ticked || out.snapshot_restored;
+            while let Some(extra) = transport.try_recv() {
+                let out2 = session.handle_event(extra, start.elapsed().as_millis() as u64);
+                need_decision |= out2.match_started || out2.ticked || out2.snapshot_restored;
+            }
+        }
+
+        if need_decision && session.in_match {
+            match session.config.role {
+                SeatRole::BotBridge => {
+                    step_net_bridge_bot(
+                        &mut session,
+                        &mut bridge_bot,
+                        bot_cmd.as_deref(),
+                        delay_ticks,
+                    );
+                }
+                SeatRole::Human => {
+                    session.queue_input(TankInput::default(), None);
+                }
+                SeatRole::ServerLaika | SeatRole::Spectator => {}
+            }
+            session.flush_to(&transport);
+        }
+
+        if session.is_disconnected() {
+            break;
+        }
+        if target_ticks > 0 && session.ticks_received >= target_ticks {
+            break;
+        }
+    }
+
+    println!("{}", session.summary_json());
+    if !session.ever_connected {
+        let reason = session
+            .last_error
+            .unwrap_or_else(|| "未能连接到联机服务器".to_string());
+        return Err(reason.into());
+    }
+    Ok(())
 }
 
 #[allow(clippy::type_complexity)]
@@ -604,13 +851,30 @@ fn main() -> Result<(), Box<dyn Error>> {
     let launch = parse_launch_config(std::env::args());
     let mut match_seed = launch.seed.unwrap_or(default_seed);
 
-    let replay_data = launch
-        .replay_path
-        .as_ref()
-        .map(|p| ArenaReplay::load_from_file(p))
-        .transpose()?;
-    let mut is_arena =
-        replay_data.is_some() || launch.arena_tanks.is_some() || launch.seat_specs.len() >= 2;
+    let net_cfg = build_net_config(&launch);
+    if let (Some(cfg), Some(target_ticks)) = (net_cfg.as_ref(), launch.headless_net_ticks) {
+        return run_headless_net(
+            cfg.clone(),
+            launch.bot_cmds.first().cloned(),
+            launch.delay_ticks,
+            target_ticks,
+        );
+    }
+
+    let is_net = net_cfg.is_some();
+    let replay_data = if is_net {
+        None
+    } else {
+        launch
+            .replay_path
+            .as_ref()
+            .map(|p| ArenaReplay::load_from_file(p))
+            .transpose()?
+    };
+    let mut is_arena = is_net
+        || replay_data.is_some()
+        || launch.arena_tanks.is_some()
+        || launch.seat_specs.len() >= 2;
     let mut active_seats = default_seats_for_launch(&launch);
     let initial_settings = ArenaSettingsSnapshot {
         pacing_idx: if launch.native_25hz {
@@ -635,7 +899,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut mode = launch.mode;
     let mut menu = MenuOverlayState::default();
     let mut replay_player: Option<ReplayPlayer> = None;
-    let (mut battle, mut bots, mut ext_bots, mut bot_names) = if let Some(rep) = replay_data {
+    let (mut battle, mut bots, mut ext_bots, mut bot_names) = if is_net {
+        let placeholder = Battle::new_random_round_with_options(
+            2,
+            BattleOptions::arena(2),
+            Some(MazeOptions::for_arena(2)),
+            match_seed,
+        )?;
+        (
+            placeholder,
+            vec![None, None],
+            vec![None, None],
+            Arc::from(["Waiting...".to_string(), "Lobby".to_string()]),
+        )
+    } else if let Some(rep) = replay_data {
         let names: Arc<[String]> = Arc::from(rep.bot_names.clone());
         let n = rep.tank_count;
         let (player, b) = ReplayPlayer::new(rep)?;
@@ -664,7 +941,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut world_threats = WorldThreats::default();
     let mut ping_board = TeamPingBoard::new();
     let mut camera = SpectatorCamera {
-        show_labels: launch.show_labels || replay_player.is_some(),
+        show_labels: launch.show_labels || replay_player.is_some() || launch.net_spectate,
         ..SpectatorCamera::default()
     };
     if let Some(slot) = launch.follow_slot {
@@ -738,6 +1015,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     replay_progress: Some((player.cursor(), player.total_ticks())),
                     follow_tank: camera.follow_tank,
                     replay_bar: Some(player.bar_state(follow_label_for(&camera, &bot_names))),
+                    net_status: None,
                 });
             }
             frame.draw_with_unified_menu(
@@ -818,6 +1096,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         replay_bar: replay_player
                             .as_ref()
                             .map(|p| p.bar_state(follow_label_for(&camera, &bot_names))),
+                        net_status: None,
                     });
                 }
                 for sub in 0..subframes {
@@ -934,8 +1213,29 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         initial_window_size()
     };
+    let mut net_transport: Option<NetTransport> = None;
+    let mut net_session: Option<NetSession> = None;
+    let mut net_bridge_bot: Option<(u8, SubprocessBot)> = None;
+    let net_bot_cmd: Option<String> = launch.bot_cmds.first().cloned();
+    let net_start = Instant::now();
+    let mut last_net_title = String::new();
+    let mut last_net_human_input_at = Instant::now();
+    if let Some(cfg) = net_cfg {
+        net_transport = Some(NetTransport::connect(cfg.url.clone()));
+        net_session = Some(NetSession::new(cfg));
+    }
+
+    let initial_title = net_session
+        .as_ref()
+        .map(NetSession::window_title)
+        .unwrap_or_else(|| {
+            window_title_text(mode.label(), pacing, rules.randomized, audio.is_muted())
+        });
+    if is_net {
+        last_net_title = initial_title.clone();
+    }
     let mut window = Window::new(
-        &window_title_text(mode.label(), pacing, rules.randomized, audio.is_muted()),
+        &initial_title,
         width,
         height,
         WindowOptions {
@@ -1053,38 +1353,44 @@ fn main() -> Result<(), Box<dyn Error>> {
                     let mut quit_requested = false;
                     match unified_menu.click(pt.x as f32, pt.y as f32, sw, sh) {
                         UnifiedMenuAction::ApplySeatsAndStart => {
-                            audio.play(audio::SoundEvent::UiClick);
-                            replay_player = None;
-                            camera.reset();
-                            match_seed = match_seed.wrapping_add(1);
-                            active_seats = unified_menu.seats.clone();
-                            is_arena = true;
-                            let (b, lb, eb, names) = rebuild_from_seats(
-                                &active_seats,
-                                unified_menu.settings,
-                                match_seed,
-                            )?;
-                            battle = b;
-                            bots = lb;
-                            ext_bots = eb;
-                            bot_names = names;
-                            if rules.randomized {
-                                rules.start_round(&mut battle);
+                            if is_net {
+                                audio.play(audio::SoundEvent::UiClick);
+                            } else {
+                                audio.play(audio::SoundEvent::UiClick);
+                                replay_player = None;
+                                camera.reset();
+                                match_seed = match_seed.wrapping_add(1);
+                                active_seats = unified_menu.seats.clone();
+                                is_arena = true;
+                                let (b, lb, eb, names) = rebuild_from_seats(
+                                    &active_seats,
+                                    unified_menu.settings,
+                                    match_seed,
+                                )?;
+                                battle = b;
+                                bots = lb;
+                                ext_bots = eb;
+                                bot_names = names;
+                                if rules.randomized {
+                                    rules.start_round(&mut battle);
+                                }
+                                frame.set_arena_mode(true);
+                                frame.set_show_trails(unified_menu.settings.show_trails);
+                                frame.clear_kill_feed();
+                                snapshots = Snapshots::new(&battle);
+                                audio.reset();
+                                accumulated = Duration::ZERO;
+                                keyboard.borrow_mut().reset();
                             }
-                            frame.set_arena_mode(true);
-                            frame.set_show_trails(unified_menu.settings.show_trails);
-                            frame.clear_kill_feed();
-                            snapshots = Snapshots::new(&battle);
-                            audio.reset();
-                            accumulated = Duration::ZERO;
-                            keyboard.borrow_mut().reset();
                         }
                         UnifiedMenuAction::QuitGame => {
                             quit_requested = true;
                         }
                         UnifiedMenuAction::RestartRound => {
                             audio.play(audio::SoundEvent::UiClick);
-                            if let Some(player) = replay_player.as_mut() {
+                            if let Some(session) = net_session.as_mut() {
+                                session.host_restart_round();
+                            } else if let Some(player) = replay_player.as_mut() {
                                 let feed = player.seek(&mut battle, 0, &mut ping_board)?;
                                 snapshots = Snapshots::new(&battle);
                                 frame.set_kill_feed(feed);
@@ -1188,14 +1494,14 @@ fn main() -> Result<(), Box<dyn Error>> {
                                     if let Some(slot) = left_sidebar_tank_click(
                                         pt.x as f32,
                                         pt.y as f32,
-                                        battle.tanks().len(),
+                                        snapshots.current().tanks().len(),
                                     ) {
                                         camera.toggle_follow(slot);
                                         audio.play(audio::SoundEvent::UiClick);
                                         handled = true;
                                     }
                                 }
-                                if !handled && replay_player.is_none() {
+                                if !handled && replay_player.is_none() && !is_net {
                                     if let Some(item_idx) =
                                         right_sidebar_sandbox_click(pt.x as f32, pt.y as f32)
                                     {
@@ -1305,16 +1611,21 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             let paused = menu.pauses_battle() || unified_menu.open;
             keys.set_menu_open(paused);
-            keys.set_round_frozen(battle.phase().frozen() || paused);
+            let current_frozen = if is_net {
+                snapshots.current().frozen()
+            } else {
+                battle.phase().frozen()
+            };
+            keys.set_round_frozen(current_frozen || paused);
             if !menu.pauses_battle() && unified_menu.capturing.is_none() && keys.take_press(Key::Escape) {
                 unified_menu.toggle();
                 audio.play(audio::SoundEvent::UiClick);
             }
-            if keys.take_press(Key::G) {
+            if !is_net && keys.take_press(Key::G) {
                 let _ = menu.key(MenuKey::ToggleModes);
                 audio.play(audio::SoundEvent::UiClick);
             }
-            if keys.take_press(Key::T) {
+            if !is_net && keys.take_press(Key::T) {
                 match menu.key(MenuKey::ToggleSettings) {
                     MenuEvent::ApplySettings(_) => {
                         audio.play(audio::SoundEvent::UiClick);
@@ -1371,7 +1682,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             if keys.take_toggle(Key::Z) {
                 mouse_mode = !mouse_mode;
             }
-            let switch_mode = keys.take_press(Key::N);
+            let switch_mode = !is_net && keys.take_press(Key::N);
             if switch_mode {
                 start_new_mode = Some(next_game_mode(mode));
             }
@@ -1380,7 +1691,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 pacing.toggle();
                 window.set_target_fps(pacing.fps());
             }
-            let switch_rules = keys.take_toggle(Key::B);
+            let switch_rules = !is_net && keys.take_toggle(Key::B);
             if switch_rules {
                 rules.randomized = !rules.randomized;
             }
@@ -1388,7 +1699,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             if switch_mute {
                 audio.set_muted(!audio.is_muted());
             }
-            if applied_prefs {
+            if !is_net && applied_prefs {
                 menu.preferences().apply_weapon_pool(&mut battle);
             }
             if let Some(new_mode) = start_new_mode {
@@ -1415,7 +1726,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     rules.randomized || menu.preferences().random_opening,
                     audio.is_muted(),
                 ));
-            } else if switch_pacing || switch_rules || switch_mute || applied_prefs {
+            } else if !is_net && (switch_pacing || switch_rules || switch_mute || applied_prefs) {
                 window.set_title(&window_title_text(
                     mode.label(),
                     pacing,
@@ -1423,7 +1734,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     audio.is_muted(),
                 ));
             }
-            if start_new_mode.is_none()
+            if !is_net
+                && start_new_mode.is_none()
                 && !menu.pauses_battle()
                 && !unified_menu.open
                 && keys.take_press(Key::R)
@@ -1456,7 +1768,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 keys.reset();
                 keys.set_round_frozen(battle.phase().frozen());
             }
-            if !menu.pauses_battle() && replay_player.is_none() {
+            if is_net {
+                keys.clear_sandbox();
+            } else if !menu.pauses_battle() && replay_player.is_none() {
                 let sandbox_changed = if matches!(mode, GameMode::LaikaDuel | GameMode::LaikaTriple)
                 {
                     let (loadout, crate_spawned) = keys.apply_duel_sandbox(&mut battle);
@@ -1475,6 +1789,151 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
 
+        if let (Some(transport), Some(session)) = (net_transport.as_ref(), net_session.as_mut()) {
+            let now_ms = net_start.elapsed().as_millis() as u64;
+            if !unified_menu.open && session.is_host {
+                if !session.in_match {
+                    if window.is_key_pressed(Key::Enter, KeyRepeat::No)
+                        || window.is_key_pressed(Key::Space, KeyRepeat::No)
+                    {
+                        session.host_start_match(launch.seed);
+                    }
+                    if window.is_key_pressed(Key::B, KeyRepeat::No) {
+                        session.host_add_laika(None);
+                    }
+                } else if window.is_key_pressed(Key::R, KeyRepeat::No) {
+                    session.host_restart_round();
+                }
+            }
+
+            let mut need_tick_decision = false;
+            while let Some(ev) = transport.try_recv() {
+                let need_audio =
+                    audio.status() != audio::QueueStatus::Disabled && !audio.is_muted();
+                let before_audio = (session.in_match && need_audio)
+                    .then(|| snapshots.current().clone());
+                let out = session.handle_event(ev, net_start.elapsed().as_millis() as u64);
+                if out.lobby_updated && !session.in_match {
+                    let occupied_names: Vec<String> = session
+                        .seats
+                        .iter()
+                        .filter(|s| s.occupied)
+                        .map(|s| s.name.clone())
+                        .collect();
+                    if !occupied_names.is_empty() {
+                        bot_names = Arc::from(occupied_names);
+                    }
+                }
+                if out.match_started {
+                    if let Some(nb) = session.battle.as_ref() {
+                        snapshots = Snapshots::new(nb);
+                        bot_names = Arc::from(session.bot_names.clone());
+                        frame.clear_kill_feed();
+                        audio.reset();
+                        accumulated = Duration::ZERO;
+                        keyboard.borrow_mut().reset();
+                        need_tick_decision = true;
+                    }
+                }
+                if out.snapshot_restored {
+                    if let Some(nb) = session.battle.as_ref() {
+                        snapshots = Snapshots::new(nb);
+                        bot_names = Arc::from(session.bot_names.clone());
+                        accumulated = Duration::ZERO;
+                        need_tick_decision = true;
+                    }
+                }
+                if out.ticked {
+                    if let Some(nb) = session.battle.as_ref() {
+                        let kill_tick = nb.tick();
+                        for hit in &out.hits {
+                            frame.push_kill_event(Some(hit.owner), hit.victim, kill_tick);
+                        }
+                        if nb.round_number() != snapshots.current().round_number() {
+                            frame.clear_kill_feed();
+                            keyboard.borrow_mut().reset();
+                        }
+                        snapshots.advance(nb);
+                        if let Some(ref before) = before_audio {
+                            audio::observe_battle_audio(
+                                &mut audio,
+                                before,
+                                snapshots.current(),
+                                &out.inputs,
+                            );
+                        }
+                        accumulated = Duration::ZERO;
+                        need_tick_decision = true;
+                    }
+                }
+            }
+
+            if session.in_match {
+                match session.config.role {
+                    SeatRole::BotBridge => {
+                        if need_tick_decision {
+                            step_net_bridge_bot(
+                                session,
+                                &mut net_bridge_bot,
+                                net_bot_cmd.as_deref(),
+                                launch.delay_ticks,
+                            );
+                        }
+                    }
+                    SeatRole::Human => {
+                        if !unified_menu.open
+                            && (need_tick_decision
+                                || last_net_human_input_at.elapsed() >= TICK_DURATION)
+                        {
+                            last_net_human_input_at = Instant::now();
+                            let human_input = if mouse_mode {
+                                let snap = snapshots.current();
+                                let mpos = (size.0 > 0 && size.1 > 0)
+                                    .then(|| window.get_mouse_pos(MouseMode::Clamp))
+                                    .flatten();
+                                let m_left = window.get_mouse_down(MouseButton::Left);
+                                let m_right = window.get_mouse_down(MouseButton::Right);
+                                if let (Some(slot), Some(mp)) = (session.your_slot, mpos) {
+                                    if let Some(t) =
+                                        snap.tanks().get(usize::from(slot)).filter(|t| t.alive)
+                                    {
+                                        let target = Frame::world_point(snap, mp, size, true);
+                                        let unit = snap.scale() / 50.0;
+                                        mouse_to_tank_input(t.pose, target, unit, m_left, m_right)
+                                    } else {
+                                        TankInput::default()
+                                    }
+                                } else {
+                                    TankInput::default()
+                                }
+                            } else {
+                                let mut kb = keyboard.borrow_mut();
+                                let p0 = kb.player_profile_tick(0);
+                                let p1 = kb.player_profile_tick(1);
+                                TankInput {
+                                    forward: p0.forward || p1.forward,
+                                    backward: p0.backward || p1.backward,
+                                    left: p0.left || p1.left,
+                                    right: p0.right || p1.right,
+                                    fire: p0.fire || p1.fire,
+                                }
+                            };
+                            session.queue_input(human_input, None);
+                        }
+                    }
+                    SeatRole::ServerLaika | SeatRole::Spectator => {}
+                }
+            }
+
+            session.maybe_send_ping(now_ms);
+            session.flush_to(transport);
+            let title = session.window_title();
+            if title != last_net_title {
+                window.set_title(&title);
+                last_net_title = title;
+            }
+            accumulated = accumulated.min(TICK_DURATION);
+        } else {
         if menu.pauses_battle() || unified_menu.open {
             accumulated = Duration::ZERO;
         }
@@ -1639,6 +2098,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             accumulated -= TICK_DURATION;
         }
+        }
 
         if size.0 == 0 || size.1 == 0 {
             let (width, height) = frame.size();
@@ -1656,25 +2116,45 @@ fn main() -> Result<(), Box<dyn Error>> {
             bots.iter().flatten().next().map(LaikaBot::status)
         };
         if is_arena {
-            ping_board.sync(
-                snapshots.current().round_number(),
-                snapshots.current().tick(),
-            );
-            frame.set_camera(camera.clone());
-            frame.set_active_pings(ping_board.all());
-            frame.set_arena_hud(ArenaHudInfo {
-                bot_names: Arc::clone(&bot_names),
-                pacing_label: pacing.label(),
-                show_trails: unified_menu.settings.show_trails,
-                mouse_mode,
-                replay_progress: replay_player
-                    .as_ref()
-                    .map(|p| (p.cursor(), p.total_ticks())),
-                follow_tank: camera.follow_tank,
-                replay_bar: replay_player
-                    .as_ref()
-                    .map(|p| p.bar_state(follow_label_for(&camera, &bot_names))),
-            });
+            if let Some(session) = net_session.as_mut() {
+                session.ping_board.sync(
+                    snapshots.current().round_number(),
+                    snapshots.current().tick(),
+                );
+                frame.set_camera(camera.clone());
+                frame.set_active_pings(session.ping_board.all());
+                frame.set_arena_hud(ArenaHudInfo {
+                    bot_names: Arc::clone(&bot_names),
+                    pacing_label: pacing.label(),
+                    show_trails: unified_menu.settings.show_trails,
+                    mouse_mode,
+                    replay_progress: None,
+                    follow_tank: camera.follow_tank,
+                    replay_bar: None,
+                    net_status: Some(session.hud_compact_status()),
+                });
+            } else {
+                ping_board.sync(
+                    snapshots.current().round_number(),
+                    snapshots.current().tick(),
+                );
+                frame.set_camera(camera.clone());
+                frame.set_active_pings(ping_board.all());
+                frame.set_arena_hud(ArenaHudInfo {
+                    bot_names: Arc::clone(&bot_names),
+                    pacing_label: pacing.label(),
+                    show_trails: unified_menu.settings.show_trails,
+                    mouse_mode,
+                    replay_progress: replay_player
+                        .as_ref()
+                        .map(|p| (p.cursor(), p.total_ticks())),
+                    follow_tank: camera.follow_tank,
+                    replay_bar: replay_player
+                        .as_ref()
+                        .map(|p| p.bar_state(follow_label_for(&camera, &bot_names))),
+                    net_status: None,
+                });
+            }
         }
         unified_menu.settings.skin_enabled = frame.skin_enabled();
         let kb_keys = *keyboard.borrow().player_keys();
@@ -2078,5 +2558,61 @@ mod tests {
         assert_eq!(cfg.seed, Some(42));
         assert!(cfg.classic_ai_pool);
         assert!(!cfg.is_3v3);
+    }
+
+    #[test]
+    fn net_client_cli_connect_flags_parse_correctly() {
+        let cfg = parse_launch_config([
+            "tank_debug_app",
+            "--connect",
+            "ws://127.0.0.1:18080",
+            "--room",
+            "arena1",
+            "--name",
+            "Striker",
+            "--net-team",
+            "2",
+            "--host-start",
+            "--add-laika",
+            "3",
+            "--headless-net",
+            "150",
+            "--bot",
+            "python bot.py",
+        ]);
+        assert_eq!(cfg.connect_url.as_deref(), Some("ws://127.0.0.1:18080"));
+        assert_eq!(cfg.net_room, "arena1");
+        assert_eq!(cfg.net_name.as_deref(), Some("Striker"));
+        assert_eq!(cfg.net_team, Some(2));
+        assert!(cfg.host_auto_start);
+        assert_eq!(cfg.add_laika_count, 3);
+        assert_eq!(cfg.headless_net_ticks, Some(150));
+        let net = build_net_config(&cfg).unwrap();
+        assert_eq!(net.role, SeatRole::BotBridge);
+        assert_eq!(net.player_name, "Striker");
+        assert_eq!(net.preferred_team, Some(2));
+
+        let spectate_cfg = parse_launch_config([
+            "tank_debug_app",
+            "--connect=ws://127.0.0.1:18080",
+            "--spectate",
+            "--headless-net=0",
+        ]);
+        assert_eq!(spectate_cfg.net_room, "lobby");
+        assert_eq!(spectate_cfg.headless_net_ticks, Some(0));
+        let spectate_net = build_net_config(&spectate_cfg).unwrap();
+        assert_eq!(spectate_net.role, SeatRole::Spectator);
+        assert_eq!(spectate_net.player_name, "Player");
+
+        let default_bot_cfg = parse_launch_config([
+            "tank_debug_app",
+            "--connect",
+            "ws://localhost:18080",
+            "--bot",
+            "python my_bot.py",
+        ]);
+        let bot_net = build_net_config(&default_bot_cfg).unwrap();
+        assert_eq!(bot_net.role, SeatRole::BotBridge);
+        assert_eq!(bot_net.player_name, "Bot");
     }
 }

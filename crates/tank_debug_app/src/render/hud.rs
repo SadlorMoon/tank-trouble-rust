@@ -97,6 +97,7 @@ struct ArenaLeftKey {
     pacing_label: &'static str,
     follow_tank: Option<usize>,
     bot_names: Arc<[String]>,
+    net_status: Option<String>,
     tanks: Vec<ArenaTankRowKey>,
 }
 
@@ -702,7 +703,7 @@ fn load_glyphs(face: &Face<'_>) -> Option<HashMap<char, Glyph>> {
             VECTORS,
             SANDBOX,
             EXIT,
-            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_:/>[]|().,!+ ·活弹出局显示隐藏第对战中余震秒获胜平准备下一存淘汰自爆轨迹鼠标开关回放帧率贴图重开退出榜车点击左上角菜单设置按席位编排自由混全对部键盘任意改~猎躲鼠玩团队红蓝绿黄道测数字试击杀播报刷箱普通激破片加特林追遥控死光地雷蛮牛护盾具亡射线播放暂停跟随视角集火守线抢区撤退倍速步进缩放信号标签小",
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_:/>[]|().,!+ ·活弹出局显示隐藏第对战中余震秒获胜平准备下一存淘汰自爆轨迹鼠标开关回放帧率贴图重开退出榜车点击左上角菜单设置按席位编排自由混全对部键盘任意改~猎躲鼠玩团队红蓝绿黄道测数字试击杀播报刷箱普通激破片加特林追遥控死光地雷蛮牛护盾具亡射线播放暂停跟随视角集火守线抢区撤退倍速步进缩放信号标签小联机大厅连接已断房主等",
             WeaponKind::Bullet.name(),
         ])
         .chain(AI_ACTIONS)
@@ -768,6 +769,7 @@ pub struct ArenaHudInfo {
     pub replay_progress: Option<(usize, usize)>,
     pub follow_tank: Option<usize>,
     pub replay_bar: Option<ReplayBarState>,
+    pub net_status: Option<String>,
 }
 
 impl Default for ArenaHudInfo {
@@ -780,6 +782,7 @@ impl Default for ArenaHudInfo {
             replay_progress: None,
             follow_tank: None,
             replay_bar: None,
+            net_status: None,
         }
     }
 }
@@ -1170,6 +1173,7 @@ impl HudCache {
                 pacing_label: info.pacing_label,
                 follow_tank: info.follow_tank,
                 bot_names: Arc::clone(&info.bot_names),
+                net_status: info.net_status.clone(),
                 tanks: tanks
                     .iter()
                     .map(|t| ArenaTankRowKey {
@@ -1210,12 +1214,22 @@ impl HudCache {
                 canvas.rectangle(10.0, 42.0, 150.0, 2.0, 0x0284C7);
                 let title_line = if let Some((cur, max)) = info.replay_progress {
                     format!("回放 {cur}/{max}")
+                } else if info
+                    .net_status
+                    .as_deref()
+                    .is_some_and(|s| s.contains("大厅") || s.contains("连接中") || s.contains("已断开"))
+                {
+                    "联机大厅".to_string()
                 } else {
                     format!("第 {} 局 · {phase_tag}", snapshot.round_number())
                 };
                 canvas.text(&self.glyphs, (16.0, 59.0), 10.5, &title_line, 0xF8FAFC);
-                let sub_line = format!("存活 {alive}/{total} · {}", info.pacing_label);
-                canvas.text(&self.glyphs, (16.0, 77.0), 9.5, &sub_line, 0x38BDF8);
+                let (sub_line, sub_size) = if let Some(ref net) = info.net_status {
+                    (net.chars().take(22).collect(), 8.8)
+                } else {
+                    (format!("存活 {alive}/{total} · {}", info.pacing_label), 9.5)
+                };
+                canvas.text(&self.glyphs, (16.0, 77.0), sub_size, &sub_line, 0x38BDF8);
 
                 // 纵向实时榜单（最多 16 车，自动调整行高）
                 let list_y = 94.0;

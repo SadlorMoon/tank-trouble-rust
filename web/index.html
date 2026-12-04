@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0f19">
+  <title>TankTrouble Rust · WASM Arena</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Compact HUD & Navigation -->
+    <header class="topbar">
+      <div class="topbar-row topbar-main">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <span class="brand-title">TANK<span class="accent">TROUBLE</span></span>
+          <span class="brand-badge">WASM</span>
+        </div>
+
+        <nav class="mode-tabs" role="tablist" aria-label="Game Mode">
+          <button class="tab-btn active" data-mode="local" role="tab" aria-selected="true">
+            本地对战 <span class="tab-sub">vs Laika</span>
+          </button>
+          <button class="tab-btn" data-mode="net" role="tab" aria-selected="false">
+            在线联机 <span class="tab-sub">WS</span>
+          </button>
+          <button class="tab-btn" data-mode="replay" role="tab" aria-selected="false">
+            回放工坊 <span class="tab-sub">.ttrep</span>
+          </button>
+        </nav>
+
+        <div class="topbar-actions">
+          <span id="hud-rtt" class="pill pill-rtt hidden" title="WebSocket RTT">RTT --ms</span>
+          <button id="btn-touch-mode" class="icon-btn" title="切换触控模式 (Auto / Joystick / 5-Key / Off)">
+            触控: <span id="touch-mode-label">Auto</span>
+          </button>
+          <button id="btn-fullscreen" class="icon-btn" title="全屏切换">全屏</button>
+        </div>
+      </div>
+
+      <!-- Compact Live HUD Telemetry Strip -->
+      <div class="topbar-row hud-strip">
+        <div class="hud-meta">
+          <span class="hud-chip">回合 <strong id="hud-round">1</strong></span>
+          <span class="hud-chip">Tick <strong id="hud-tick">0</strong></span>
+          <span id="hud-phase" class="hud-chip phase-playing">PLAYING</span>
+        </div>
+        <div id="hud-scores" class="score-pills" aria-label="Scoreboard"></div>
+      </div>
+    </header>
+
+    <!-- Collapsible Mode Control Panels -->
+    <section class="control-deck">
+      <!-- Mode 1: Local Instant Play -->
+      <div id="panel-local" class="mode-panel active">
+        <div class="panel-group">
+          <label class="field">
+            <span>坦克数</span>
+            <select id="local-tanks">
+              <option value="2" selected>2 (1v1)</option>
+              <option value="3">3</option>
+              <option value="4">4 (2v2)</option>
+              <option value="6">6 (3v3)</option>
+              <option value="8">8</option>
+              <option value="12">12</option>
+              <option value="16">16</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>规则</span>
+            <select id="local-rule">
+              <option value="1" selected>竞技场平衡</option>
+              <option value="0">经典 4399</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>阵营</span>
+            <select id="local-teams">
+              <option value="0" selected>混战 FFA</option>
+              <option value="1">组队 1 vs 2</option>
+            </select>
+          </label>
+          <label class="field field-seed">
+            <span>Seed</span>
+            <input id="local-seed" type="number" min="0" step="1" placeholder="随机">
+          </label>
+          <button id="btn-local-start" class="btn btn-primary">新开一局</button>
+          <button id="btn-local-restart" class="btn">重开回合</button>
+          <label class="field">
+            <span>武器沙盒</span>
+            <select id="local-weapon">
+              <option value="">-- 切换 P1 武器 --</option>
+              <option value="0">普通弹 (Bullet)</option>
+              <option value="1">激光 (Laser)</option>
+              <option value="2">破片弹 (Frag)</option>
+              <option value="3">加特林 (Gatling)</option>
+              <option value="4">追踪导弹 (Homing)</option>
+              <option value="5">遥控导弹 (RC)</option>
+              <option value="6">死光 (DeathRay)</option>
+              <option value="7">地雷 (Mine)</option>
+            </select>
+          </label>
+        </div>
+        <div class="hint-line">
+          键盘: <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> 或方向键移动，<kbd>Space</kbd>/<kbd>J</kbd>/<kbd>M</kbd> 开火 · 移动端支持左摇杆/5键 + 右开火键
+        </div>
+      </div>
+
+      <!-- Mode 2: Online WebSocket Multiplayer -->
+      <div id="panel-net" class="mode-panel">
+        <div class="panel-group">
+          <label class="field field-url">
+            <span>服务器 WS</span>
+            <input id="net-url" type="text" value="ws://127.0.0.1:18080" spellcheck="false">
+          </label>
+          <label class="field field-sm">
+            <span>房间</span>
+            <input id="net-room" type="text" value="lobby" maxlength="32">
+          </label>
+          <label class="field field-sm">
+            <span>昵称</span>
+            <input id="net-name" type="text" value="WebTank" maxlength="24">
+          </label>
+          <label class="field">
+            <span>身份</span>
+            <select id="net-role">
+              <option value="0" selected>玩家 Human</option>
+              <option value="3">观战 Spectator</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>队伍</span>
+            <select id="net-team">
+              <option value="0" selected>FFA</option>
+              <option value="1">Team 1 (红)</option>
+              <option value="2">Team 2 (蓝)</option>
+              <option value="3">Team 3 (绿)</option>
+              <option value="4">Team 4 (黄)</option>
+            </select>
+          </label>
+          <button id="btn-net-connect" class="btn btn-primary">连接房间</button>
+          <span id="net-status" class="status-badge offline">未连接</span>
+        </div>
+
+        <div id="net-lobby-bar" class="lobby-bar hidden">
+          <div class="lobby-actions">
+            <span id="net-host-tag" class="host-tag hidden">房主</span>
+            <button id="btn-net-add-laika" class="btn btn-sm">+ Laika AI</button>
+            <button id="btn-net-remove-laika" class="btn btn-sm">- Laika</button>
+            <button id="btn-net-start" class="btn btn-sm btn-accent">开始比赛</button>
+            <button id="btn-net-restart" class="btn btn-sm">重开回合</button>
+          </div>
+          <div id="net-seats" class="seat-list"></div>
+        </div>
+      </div>
+
+      <!-- Mode 3: .ttrep Replay Workshop -->
+      <div id="panel-replay" class="mode-panel">
+        <div class="panel-group replay-top">
+          <label id="replay-dropzone" class="dropzone" for="replay-file">
+            <input id="replay-file" type="file" accept=".ttrep,.txt" hidden>
+            <span id="replay-file-label">点击选择或拖放 <code>.ttrep</code> 回放文件</span>
+          </label>
+          <div class="replay-controls">
+            <button id="btn-replay-play" class="btn btn-primary" disabled>播放</button>
+            <button id="btn-replay-prev" class="btn" title="后退 1 帧" disabled>&lt; 帧</button>
+            <button id="btn-replay-next" class="btn" title="前进 1 帧" disabled>帧 &gt;</button>
+            <label class="field">
+              <span>倍速</span>
+              <select id="replay-speed">
+                <option value="0.25">0.25x</option>
+                <option value="0.5">0.5x</option>
+                <option value="1" selected>1x</option>
+                <option value="2">2x</option>
+                <option value="4">4x</option>
+              </select>
+            </label>
+            <span id="replay-counter" class="replay-counter">0 / 0</span>
+          </div>
+        </div>
+
+        <div class="timeline-wrap">
+          <div id="replay-kill-markers" class="kill-markers" aria-hidden="true"></div>
+          <input id="replay-scrubber" type="range" min="0" max="0" value="0" disabled aria-label="Replay Timeline">
+        </div>
+      </div>
+    </section>
+
+    <!-- Main Arcade Stage + Mobile Touch Layer -->
+    <main id="stage-wrap" class="stage-wrap">
+      <canvas id="stage" width="800" height="540"></canvas>
+
+      <!-- Status / Error / WASM Missing Banner -->
+      <div id="stage-overlay" class="stage-overlay">
+        <div class="overlay-card">
+          <h2 id="overlay-title">正在加载 TankTrouble WASM 引擎...</h2>
+          <p id="overlay-desc">加载 <code>./tank_wasm.wasm</code> 中，请稍候。</p>
+          <pre id="overlay-code" class="overlay-code hidden"></pre>
+        </div>
+      </div>
+
+      <!-- Mobile Touch Controls Overlay (Fairness-Preserving 5-Key Equivalent) -->
+      <div id="touch-layer" class="touch-layer hidden" aria-label="Touch Controls">
+        <!-- Left Thumb: Omnidirectional Virtual Joystick -->
+        <div id="touch-joystick" class="joystick-zone">
+          <div class="joystick-base">
+            <div class="joystick-cross"></div>
+            <div id="joystick-knob" class="joystick-knob"></div>
+          </div>
+          <span class="touch-caption">STEER (5-KEY)</span>
+        </div>
+
+        <!-- Left Thumb Alternative: Classic 5-Button D-Pad -->
+        <div id="touch-dpad" class="dpad-zone hidden">
+          <button class="dpad-btn dpad-up" data-bit="1" aria-label="Forward">▲</button>
+          <button class="dpad-btn dpad-left" data-bit="4" aria-label="Left">◀</button>
+          <button class="dpad-btn dpad-right" data-bit="8" aria-label="Right">▶</button>
+          <button class="dpad-btn dpad-down" data-bit="2" aria-label="Backward">▼</button>
+        </div>
+
+        <!-- Right Thumb: Big FIRE Button -->
+        <div class="fire-zone">
+          <button id="touch-fire" class="fire-btn" aria-label="Fire">FIRE</button>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>
