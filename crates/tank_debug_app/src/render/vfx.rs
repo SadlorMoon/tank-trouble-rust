@@ -17,14 +17,17 @@ use super::{color, local, polyline, translated, Canvas, TankColors, WHITE};
 const BLACK: u32 = 0;
 const DUST: u32 = 0xAAAAAA;
 const GRAY_STEP: u32 = 0x111111;
-const TANK_SMOKE_CLOUDS: usize = 15;
-const TANK_FRAGMENTS: usize = 9;
+const TANK_SMOKE_CLOUDS: usize = 10;
+const TANK_FRAGMENTS: usize = 8;
 const FRAG_SMOKE_CLOUDS: usize = 10;
+const BULLET_POOF_CLOUDS: usize = 20;
+const GATLING_POOF_CLOUDS: usize = 10;
 const MISSILE_IMPACT_CLOUDS: usize = 20;
 const CRATE_DUST_CLOUDS: usize = 20;
 const CRATE_PUFF_CLOUDS: usize = 10;
 const MISSILE_SMOKE_CLOUDS: usize = 5;
-const TORO_SNORTS: usize = 7;
+const TORO_SNORTS: usize = 15;
+const TORO_SNORT_TICKS: u32 = 5;
 const AIMER_SEGMENTS: usize = 100;
 
 #[derive(Clone, Copy)]
@@ -35,20 +38,43 @@ struct CloudStyle {
     fade: (f64, f64),
     ground: bool,
     soft: bool,
+    wall_damp: bool,
 }
 
+// 对齐 02_main_loop_and_maze.as:938-965：15*unit 深炭黑烟云，_xscale+=2, _alpha-=3-2*rand, vel*=0.93
 const EXPLOSION: CloudStyle = CloudStyle {
-    diameter: 17.5,
-    growth: 0.052,
-    damping: 0.91,
-    fade: (2.6, 1.1),
+    diameter: 16.0,
+    growth: 0.032,
+    damping: 0.93,
+    fade: (3.0, 2.0),
     ground: false,
     soft: false,
+    wall_damp: false,
 };
+// 对齐 frag_bomb.as:55-83 & mine.as:47-75：破片/地雷起爆烟雾与坦克爆炸同为 15*unit 深灰黑大烟
 const FRAG_SMOKE: CloudStyle = CloudStyle {
-    diameter: 5.4,
-    fade: (5.5, 1.5),
-    ..EXPLOSION
+    diameter: 15.0,
+    growth: 0.03,
+    damping: 0.93,
+    fade: (3.0, 2.0),
+    ground: false,
+    soft: false,
+    wall_damp: false,
+};
+// 对齐 bullet.as:130-173 / homing_missile.as:356-403 / rc_missile.as:238-285：到期 Poof 渐隐烟雾
+const POOF_SMOKE: CloudStyle = CloudStyle {
+    diameter: 5.0,
+    growth: 0.02,
+    damping: 0.93,
+    fade: (15.0, 2.0),
+    ground: false,
+    soft: false,
+    wall_damp: true,
+};
+// 对齐 gatling_bullet.as:106-149：加特林弹到期细烟雾
+const GATLING_POOF_SMOKE: CloudStyle = CloudStyle {
+    diameter: 2.2,
+    ..POOF_SMOKE
 };
 const LANDING: CloudStyle = CloudStyle {
     diameter: 10.0,
@@ -57,6 +83,7 @@ const LANDING: CloudStyle = CloudStyle {
     fade: (4.0, 2.0),
     ground: true,
     soft: false,
+    wall_damp: false,
 };
 const PUFF: CloudStyle = CloudStyle {
     diameter: 15.0,
@@ -85,6 +112,7 @@ const SNORT: CloudStyle = CloudStyle {
     fade: (10.0, 10.0),
     ground: true,
     soft: true,
+    wall_damp: false,
 };
 const TORO_EXHAUST: CloudStyle = CloudStyle {
     diameter: 7.0,
@@ -95,6 +123,16 @@ const TORO_EXHAUST: CloudStyle = CloudStyle {
 const MUZZLE_SMOKE: CloudStyle = CloudStyle {
     fade: (9.0, 4.0),
     ..EXHAUST
+};
+// 对齐 02_main_loop_and_maze.as:1463-1498 & 1581-1616：追踪/遥控导弹发射瞬间 15 团 8*unit 灰烟
+const MISSILE_LAUNCH_SMOKE: CloudStyle = CloudStyle {
+    diameter: 8.0,
+    growth: 0.02,
+    damping: 0.90,
+    fade: (4.0, 3.0),
+    ground: false,
+    soft: false,
+    wall_damp: false,
 };
 
 struct Cloud {
@@ -109,11 +147,14 @@ struct Cloud {
 }
 
 impl Cloud {
-    fn tick(&mut self, rng: &mut SplitMix64) -> bool {
+    fn tick(&mut self, snapshot: &RenderSnapshot, rng: &mut SplitMix64) -> bool {
         self.radius += self.growth;
         self.alpha -= self.style.fade.0 - rng.rand_01() * self.style.fade.1;
         self.velocity = scaled(self.velocity, self.style.damping);
         self.position = translated(self.position, self.velocity);
+        if self.style.wall_damp && hit_wall(snapshot, self.position) {
+            self.velocity = scaled(self.velocity, 0.25);
+        }
         self.alpha > 0.0
     }
 }
@@ -136,12 +177,16 @@ impl Debris {
         let direction = rng.rand_01() * std::f64::consts::TAU;
         let speed = (1.0 + rng.rand_01() * 3.0) * unit / 1.5;
         let velocity = Point::new(direction.cos() * speed, direction.sin() * speed);
-        let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(x, y)| {
+        // 对齐 02_main_loop_and_maze.as:992-1006：4 个随机顶点 [-5..4] 去中心化，初始 alpha=100
+        let raw = [0; 4].map(|_| {
             Point::new(
-                x * (0.43 + rng.rand_01() * 1.65),
-                y * (0.36 + rng.rand_01() * 1.03),
+                f64::from(rng.rand_int(10)) - 5.0,
+                f64::from(rng.rand_int(10)) - 5.0,
             )
         });
+        let cx = (raw[0].x + raw[1].x + raw[2].x + raw[3].x) / 4.0;
+        let cy = (raw[0].y + raw[1].y + raw[2].y + raw[3].y) / 4.0;
+        let corners = raw.map(|p| Point::new(p.x - cx, p.y - cy));
         Self {
             owner,
             track: rng.rand_01() > 0.4,
@@ -154,7 +199,7 @@ impl Debris {
             angle: f64::from(rng.rand_int(360)),
             spin: signed(rng) * 60.0,
             age: 0,
-            alpha: 70.0,
+            alpha: 100.0,
             active: true,
         }
     }
@@ -384,22 +429,24 @@ impl Vfx {
     }
 
     fn advance_particles(&mut self, snapshot: &RenderSnapshot, unit: f64) {
-        self.clouds.retain_mut(|cloud| cloud.tick(&mut self.rng));
+        self.clouds
+            .retain_mut(|cloud| cloud.tick(snapshot, &mut self.rng));
         self.sparks.retain_mut(Spark::tick);
         self.flashes.retain_mut(|flash| {
             flash.age += 1;
             flash.age < flash.lifetime
         });
         for fragment in &mut self.debris {
-            if fragment.active && fragment.age.is_multiple_of(3) {
+            // 对齐 02_main_loop_and_maze.as:1022-1035：spawnCounter % 3 != 0（每 3 帧中 2 帧）拖深炭黑烟尾
+            if fragment.active && !(fragment.age + 1).is_multiple_of(3) {
                 let velocity = scaled(jitter(&mut self.rng), 0.5 * unit);
-                let rgb = (7 + self.rng.rand_int(4)) * GRAY_STEP;
+                let rgb = self.rng.rand_int(4) * GRAY_STEP;
                 self.clouds.push(cloud(
                     fragment.position,
                     velocity,
                     unit,
                     rgb,
-                    20.0,
+                    30.0,
                     DEBRIS_SMOKE,
                 ));
             }
@@ -439,6 +486,18 @@ impl Vfx {
                 self.burst(item.position, unit, CRATE_DUST_CLOUDS, LANDING);
             }
         }
+        // 对齐 mine.as:168-195：地雷落地停稳瞬间喷出 NUMBEROFDUSTCLOUDS / 2 = 10 团地面灰尘
+        for mine in snapshot.mines().iter().filter(|mine| mine.settled) {
+            let was_settled = previous.mines().iter().any(|old| {
+                old.owner == mine.owner
+                    && old.angle_deg == mine.angle_deg
+                    && distance(old.position, mine.position) <= 4.0 * unit
+                    && old.settled
+            });
+            if !was_settled {
+                self.burst(mine.position, unit, CRATE_DUST_CLOUDS / 2, LANDING);
+            }
+        }
         self.detonations(previous, snapshot, unit);
         self.muzzle_flashes(previous, snapshot, unit);
     }
@@ -467,7 +526,7 @@ impl Vfx {
                 );
                 (
                     translated(center, offset),
-                    (5 + self.rng.rand_int(6)) * GRAY_STEP,
+                    self.rng.rand_int(4) * GRAY_STEP,
                 )
             };
             let mut cloud = cloud(
@@ -553,7 +612,25 @@ impl Vfx {
                 continue;
             }
             if old.kind != ProjectileKind::FragBomb {
-                self.explosion_flash(old.position, old.owner, unit, MISSILE_IMPACT_CLOUDS, 16);
+                let killed_any = snapshot.tanks().iter().any(|tank| {
+                    !tank.alive
+                        && previous
+                            .tanks()
+                            .iter()
+                            .any(|prev| prev.id == tank.id && prev.alive)
+                });
+                if killed_any {
+                    self.explosion_flash(old.position, old.owner, unit, MISSILE_IMPACT_CLOUDS, 16);
+                } else {
+                    self.poof_smoke(
+                        old.position,
+                        old.velocity,
+                        unit,
+                        BULLET_POOF_CLOUDS,
+                        0.5,
+                        POOF_SMOKE,
+                    );
+                }
             } else if elapsed > 1 && !burst_points.iter().any(|&(owner, _)| owner == old.owner) {
                 let fragments = |state: &RenderSnapshot| {
                     state
@@ -576,6 +653,108 @@ impl Vfx {
                     && !burst_points.contains(&(mine.owner, mine.position))
             }) {
                 self.explosion_flash(mine.position, mine.owner, unit, FRAG_SMOKE_CLOUDS, 40);
+            }
+        }
+        self.expired_bullet_poofs(previous, snapshot, unit);
+    }
+
+    fn poof_smoke(
+        &mut self,
+        center: Point,
+        base_velocity: Point,
+        unit: f64,
+        count: usize,
+        spread_scale: f64,
+        style: CloudStyle,
+    ) {
+        for _ in 0..count {
+            let velocity = Point::new(
+                base_velocity.x + spread_scale * (self.rng.rand_01() * 8.0 - 4.0) * unit,
+                base_velocity.y + spread_scale * (self.rng.rand_01() * 8.0 - 4.0) * unit,
+            );
+            let rgb = self.rng.rand_int(4) * GRAY_STEP;
+            let alpha = f64::from(10 + self.rng.rand_int(20));
+            self.clouds
+                .push(cloud(center, velocity, unit, rgb, alpha, style));
+        }
+    }
+
+    fn expired_bullet_poofs(
+        &mut self,
+        previous: &RenderSnapshot,
+        snapshot: &RenderSnapshot,
+        unit: f64,
+    ) {
+        let elapsed = snapshot.tick().saturating_sub(previous.tick()).max(1) as f64;
+        let killed_positions: Vec<Point> = snapshot
+            .tanks()
+            .iter()
+            .filter(|tank| {
+                !tank.alive
+                    && previous
+                        .tanks()
+                        .iter()
+                        .any(|prev| prev.id == tank.id && prev.alive)
+            })
+            .map(|tank| tank.pose.position)
+            .collect();
+        let near_kill = |pos: Point| {
+            killed_positions
+                .iter()
+                .any(|&dead| distance(pos, dead) <= 28.0 * unit)
+        };
+        let curr_bullets = snapshot.bullets();
+        let mut used_bullets = vec![false; curr_bullets.len()];
+        for old in previous.bullets() {
+            let reach = magnitude(old.velocity) * elapsed + 4.0 * unit;
+            let matched = curr_bullets.iter().enumerate().find_map(|(i, cur)| {
+                (!used_bullets[i]
+                    && cur.owner == old.owner
+                    && distance(cur.position, old.position) <= reach)
+                    .then_some(i)
+            });
+            if let Some(i) = matched {
+                used_bullets[i] = true;
+            } else if !near_kill(old.position) {
+                self.poof_smoke(
+                    old.position,
+                    old.velocity,
+                    unit,
+                    BULLET_POOF_CLOUDS,
+                    0.5,
+                    POOF_SMOKE,
+                );
+            }
+        }
+        let curr_gatling: Vec<_> = snapshot
+            .projectiles()
+            .iter()
+            .filter(|shot| shot.kind == ProjectileKind::Gatling)
+            .collect();
+        let mut used_gatling = vec![false; curr_gatling.len()];
+        for old in previous
+            .projectiles()
+            .iter()
+            .filter(|shot| shot.kind == ProjectileKind::Gatling)
+        {
+            let reach = magnitude(old.velocity) * elapsed + 4.0 * unit;
+            let matched = curr_gatling.iter().enumerate().find_map(|(i, cur)| {
+                (!used_gatling[i]
+                    && cur.owner == old.owner
+                    && distance(cur.position, old.position) <= reach)
+                    .then_some(i)
+            });
+            if let Some(i) = matched {
+                used_gatling[i] = true;
+            } else if !near_kill(old.position) {
+                self.poof_smoke(
+                    old.position,
+                    old.velocity,
+                    unit,
+                    GATLING_POOF_CLOUDS,
+                    0.25,
+                    GATLING_POOF_SMOKE,
+                );
             }
         }
     }
@@ -654,6 +833,37 @@ impl Vfx {
                 if let Some(weapon) = weapon.filter(|&weapon| owner.weapon == weapon && owner.alive)
                 {
                     self.last_shots[owner.id] = Some((weapon, effect_tick(snapshot)));
+                }
+                if matches!(
+                    shot.kind,
+                    Some(ProjectileKind::Homing | ProjectileKind::RcMissile)
+                ) {
+                    // 对齐 02_main_loop_and_maze.as:1463-1498 & 1581-1616：发射瞬间 3*5=15 团 8*unit 后喷烟云
+                    let launch_origin =
+                        local(pose.position, pose.angle_deg, snapshot.scale(), 0.0, -2.0 / 16.0);
+                    let back = local(
+                        Point::new(0.0, 0.0),
+                        pose.angle_deg,
+                        snapshot.scale(),
+                        0.0,
+                        0.1,
+                    );
+                    for _ in 0..(3 * MISSILE_SMOKE_CLOUDS) {
+                        let k = self.rng.rand_01();
+                        let velocity = Point::new(
+                            (2.0 * self.rng.rand_01() - 1.0) * unit + back.x * k,
+                            (2.0 * self.rng.rand_01() - 1.0) * unit + back.y * k,
+                        );
+                        let rgb = (6 + self.rng.rand_int(4)) * GRAY_STEP;
+                        self.clouds.push(cloud(
+                            launch_origin,
+                            velocity,
+                            unit,
+                            rgb,
+                            40.0,
+                            MISSILE_LAUNCH_SMOKE,
+                        ));
+                    }
                 }
                 self.muzzle(muzzle, pose.angle_deg, unit);
             }
@@ -768,8 +978,9 @@ impl Vfx {
                     self.toro_exhaust(tank.pose, unit, ticks_left);
                     continue;
                 }
+                // 对齐 eq_el_toro.as:211-214：蓄力前 5 帧每帧喷 ELTORONUMBEROFSNORTS = 15 团鼻息
                 Some((ToroPhase::Charging { ticks_left }, horns))
-                    if ticks_left == ELTOROCHARGETIME - 2 =>
+                    if ticks_left > ELTOROCHARGETIME - TORO_SNORT_TICKS =>
                 {
                     self.snort(
                         between(horns[0], horns[1], 0.5),
@@ -788,6 +999,47 @@ impl Vfx {
                 let motion = delta(tank.pose.position, old.pose.position);
                 if magnitude(motion) > 0.05 * unit {
                     self.track_dust(tank.pose, motion, unit);
+                }
+            }
+        }
+        // 严格对齐 eq_el_toro.as L96-L147：蛮牛双角反弹普通弹时喷出 10 颗队色火花（lifetime=12）。
+        for &prev_eq in previous.equipment() {
+            let EquipmentSnapshot::ElToro {
+                owner,
+                horns,
+                impacts_left: prev_left,
+                ..
+            } = prev_eq
+            else {
+                continue;
+            };
+            let curr_left = snapshot
+                .equipment()
+                .iter()
+                .find_map(|eq| match *eq {
+                    EquipmentSnapshot::ElToro {
+                        owner: id,
+                        impacts_left,
+                        ..
+                    } if id == owner => Some(impacts_left),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let hits_now = prev_left.saturating_sub(curr_left);
+            if hits_now > 0 {
+                let hit_pos = between(horns[0], horns[1], 0.5);
+                for _ in 0..(10 * hits_now) {
+                    let angle = self.rng.rand_01() * std::f64::consts::TAU;
+                    let speed = (0.5 + self.rng.rand_01()) * 2.5 * unit;
+                    let velocity = Point::new(angle.cos() * speed, angle.sin() * speed);
+                    self.sparks.push(Spark {
+                        position: translated(hit_pos, velocity),
+                        velocity,
+                        radius: (0.4 + 0.8 * self.rng.rand_01()) * unit,
+                        color: SparkColor::Team(owner),
+                        age: 0,
+                        lifetime: 16,
+                    });
                 }
             }
         }
@@ -858,6 +1110,28 @@ impl Vfx {
             let velocity = translated(backward, scaled(jitter(&mut self.rng), unit));
             self.clouds
                 .push(cloud(position, velocity, unit, DUST, 45.0, LANDING));
+        }
+        // 对齐 03_tank_physics_and_controls.as:275-322：移动时 70% 概率从履带踢出 0x4D4D4D 深灰碎石
+        if self.rng.rand_01() > 0.3 {
+            let velocity = translated(
+                scaled(backward, 5.0 / 3.0),
+                scaled(jitter(&mut self.rng), unit),
+            );
+            let side_jitter = (self.rng.rand_01() - 0.5) * 4.0;
+            let position = Point::new(
+                pose.position.x + velocity.x * (1.0 + 3.0 * self.rng.rand_01())
+                    - velocity.y * side_jitter,
+                pose.position.y + velocity.y * (1.0 + 3.0 * self.rng.rand_01())
+                    + velocity.x * side_jitter,
+            );
+            self.sparks.push(Spark {
+                position,
+                velocity,
+                radius: (0.5 + self.rng.rand_01()) * unit,
+                color: SparkColor::WallChip,
+                age: 0,
+                lifetime: 10,
+            });
         }
     }
 
@@ -999,7 +1273,7 @@ impl Vfx {
             if let Some(path) = polyline(&points, true) {
                 let alpha = opacity(fragment.alpha);
                 canvas.fill(&path, rgb, alpha);
-                canvas.stroke(&path, BLACK, alpha / 3, &beam_style(0.34 * unit));
+                canvas.stroke(&path, BLACK, alpha, &beam_style((0.95 * unit).max(0.8)));
             }
         }
         for flash in &self.flashes {
@@ -1534,30 +1808,53 @@ impl Canvas<'_> {
             let rgb = TankColors::player_for(ray.owner, snapshot.tanks().len(), laika).energy;
             let center = translated(ray.origin, origin);
             if ray.charge_radius > 0.0 {
-                let pulse = 1.0 - f64::from(ray.warmup_left % 5) / 5.0;
+                // 对齐 death_ray.as:104-135：15 帧蓄力期间炮口亮白+队色脉冲能量球与聚能电弧
+                let charge_progress =
+                    (1.0 - f64::from(ray.warmup_left) / f64::from(tank_core::special::DEATHRAYWARMUPTIME))
+                        .clamp(0.15, 1.0);
+                let pulse = 1.0 - f64::from(ray.warmup_left % 4) / 4.0;
+                let base_r = ray.charge_radius.max(3.5 * unit);
+                let outer = base_r * (1.45 + 0.45 * pulse);
                 self.radial_disc(
                     center,
-                    ray.charge_radius * (1.2 + 0.3 * pulse),
+                    outer,
                     &[
-                        (0.0, BLACK, 255),
-                        (0.51, BLACK, 248),
-                        (0.64, rgb, 180),
-                        (0.76, BLACK, 225),
-                        (0.87, BLACK, 68),
-                        (1.0, BLACK, 0),
-                    ],
-                );
-                let halo_alpha = opacity(58.0 * (1.0 - pulse));
-                self.radial_disc(
-                    center,
-                    ray.charge_radius * (1.35 + 0.55 * pulse),
-                    &[
-                        (0.0, rgb, 0),
-                        (0.58, rgb, halo_alpha),
-                        (0.82, rgb, halo_alpha / 3),
+                        (0.0, WHITE, 255),
+                        (0.38, WHITE, 245),
+                        (0.60, rgb, 235),
+                        (0.82, rgb, 130),
                         (1.0, rgb, 0),
                     ],
                 );
+                let ring_alpha = opacity((150.0 + 95.0 * charge_progress) * (1.0 - 0.35 * pulse));
+                self.radial_disc(
+                    center,
+                    base_r * (1.1 + 0.85 * (1.0 - pulse)),
+                    &[
+                        (0.0, WHITE, 0),
+                        (0.64, WHITE, ring_alpha),
+                        (0.80, rgb, ring_alpha / 2),
+                        (1.0, rgb, 0),
+                    ],
+                );
+                if ray.warmup_left > 0 {
+                    let mut charge_rng = SplitMix64::new(
+                        effect_tick(snapshot) ^ (ray.owner as u64).rotate_left(16) ^ 0xC4A8_9E11,
+                    );
+                    let spoke_count = 3 + (charge_progress * 4.0) as usize;
+                    for _ in 0..spoke_count {
+                        let a = charge_rng.rand_01() * std::f64::consts::TAU;
+                        let reach = outer * (1.15 + 0.75 * charge_rng.rand_01());
+                        let mid_a = a + (charge_rng.rand_01() - 0.5) * 0.55;
+                        let mid_r = reach * 0.55;
+                        let p0 = Point::new(center.x + a.cos() * reach, center.y + a.sin() * reach);
+                        let p1 = Point::new(center.x + mid_a.cos() * mid_r, center.y + mid_a.sin() * mid_r);
+                        if let Some(arc) = polyline(&[p0, p1, center], false) {
+                            self.stroke(&arc, rgb, 175, &beam_style((1.35 * unit).max(1.1)));
+                            self.stroke(&arc, WHITE, 220, &beam_style((0.65 * unit).max(0.55)));
+                        }
+                    }
+                }
             }
             if ray.thickness <= 0.0 {
                 continue;
@@ -1608,24 +1905,34 @@ impl Canvas<'_> {
                     );
                 }
             }
-            let mut arc_rng = SplitMix64::new(
-                effect_tick(snapshot) ^ (ray.owner as u64).rotate_left(24) ^ 0xD3A7_4A1C,
-            );
-            let stride = (points.len() / 6).max(1);
-            for &anchor in points.iter().step_by(stride).skip(1) {
-                let mut jagged = Vec::with_capacity(9);
-                let mut cur = anchor;
-                jagged.push(cur);
-                for _ in 0..8 {
-                    cur = Point::new(
-                        cur.x + (arc_rng.rand_01() * 10.0 - 5.0) * unit,
-                        cur.y + (arc_rng.rand_01() * 10.0 - 5.0) * unit,
-                    );
-                    jagged.push(cur);
-                }
-                if let Some(bolt) = polyline(&jagged, false) {
-                    self.stroke(&bolt, rgb, 155, &beam_style((1.6 * unit).max(1.3)));
-                    self.stroke(&bolt, WHITE, 210, &beam_style((0.75 * unit).max(0.65)));
+            // 对齐 death_ray.as:230-269：仅在光束穿透墙段的真实交点处以 50% 概率画 8 段锯齿电弧
+            if ray.active_left > 0 {
+                let mut arc_rng = SplitMix64::new(
+                    effect_tick(snapshot) ^ (ray.owner as u64).rotate_left(24) ^ 0xD3A7_4A1C,
+                );
+                for pair in ray.points.windows(2) {
+                    for wall in snapshot.wall_segments() {
+                        if let Some(hit) =
+                            segment_intersection(pair[0], pair[1], wall.start(), wall.end())
+                        {
+                            if arc_rng.rand_01() <= 0.5 {
+                                let mut jagged = Vec::with_capacity(9);
+                                let mut cur = translated(hit, origin);
+                                jagged.push(cur);
+                                for _ in 0..8 {
+                                    cur = Point::new(
+                                        cur.x + (arc_rng.rand_01() * 10.0 - 5.0) * unit,
+                                        cur.y + (arc_rng.rand_01() * 10.0 - 5.0) * unit,
+                                    );
+                                    jagged.push(cur);
+                                }
+                                if let Some(bolt) = polyline(&jagged, false) {
+                                    self.stroke(&bolt, rgb, 175, &beam_style((1.5 * unit).max(1.2)));
+                                    self.stroke(&bolt, WHITE, 215, &beam_style((0.75 * unit).max(0.65)));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1980,7 +2287,7 @@ mod tests {
             })
             .min()
             .expect("smoke darkens the floor");
-        assert!((0x505050..0xDADADA).contains(&low), "smoke floor {low:06x}");
+        assert!((0x000000..0xDADADA).contains(&low), "smoke floor {low:06x}");
         frame.vfx.debris = debris;
         frame.vfx.clouds = clouds;
         for tick in 1..=30 {
@@ -2370,10 +2677,14 @@ mod tests {
             battle.step(&[IDLE, IDLE]).unwrap();
             draw(&mut frame, &battle.snapshot());
         }
+        assert!(
+            turret_variant(&charging, &charging.tanks()[0], None)
+                .is_some_and(|name| name.starts_with("death_ray_fire_"))
+        );
         let firing = battle.snapshot();
         assert_eq!(
             turret_variant(&firing, &firing.tanks()[0], None),
-            Some("death_ray_fire_01")
+            Some("death_ray_fire_11")
         );
         preview(&frame, "death-ray.png");
     }

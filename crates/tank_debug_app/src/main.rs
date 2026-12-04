@@ -17,7 +17,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use minifb::{Key, MouseButton, MouseMode, Window, WindowOptions};
 use tank_ai::LaikaBot;
 use tank_core::config::{TICK_DURATION, TICK_HZ};
-use tank_core::{Battle, BattleSettings, EquipmentKind, GameRng, MazeOptions, SplitMix64, WeaponKind};
+use tank_core::{
+    Battle, BattleSettings, EquipmentKind, GameRng, MazeOptions, SplitMix64, WeaponKind,
+};
 
 use crate::input::{KeyEvents, Keyboard};
 use crate::interpolate::Snapshots;
@@ -85,17 +87,19 @@ impl Mode {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum RenderPacing {
     #[default]
     Interpolated,
+    Interpolated120,
     Native,
 }
 
 impl RenderPacing {
     fn toggle(&mut self) {
         *self = match self {
-            Self::Interpolated => Self::Native,
+            Self::Interpolated => Self::Interpolated120,
+            Self::Interpolated120 => Self::Native,
             Self::Native => Self::Interpolated,
         };
     }
@@ -103,6 +107,7 @@ impl RenderPacing {
     fn fps(self) -> usize {
         match self {
             Self::Interpolated => 60,
+            Self::Interpolated120 => 120,
             Self::Native => TICK_HZ as usize,
         }
     }
@@ -110,13 +115,16 @@ impl RenderPacing {
     fn label(self) -> &'static str {
         match self {
             Self::Interpolated => "60Hz插值",
+            Self::Interpolated120 => "120Hz插值",
             Self::Native => "25Hz原生",
         }
     }
 
     fn alpha(self, accumulated: Duration) -> f64 {
         match self {
-            Self::Interpolated => accumulated.div_duration_f64(TICK_DURATION).min(1.0),
+            Self::Interpolated | Self::Interpolated120 => {
+                accumulated.div_duration_f64(TICK_DURATION).min(1.0)
+            }
             Self::Native => 1.0,
         }
     }
@@ -213,22 +221,88 @@ fn window_title(mode: Mode, pacing: RenderPacing, randomized: bool, muted: bool)
     window_title_text(mode.label(), pacing, randomized, muted)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LaunchConfig {
+    mode: GameMode,
+    seed: Option<u64>,
+    native_25hz: bool,
+    fps_120hz: bool,
+    classic_ai_pool: bool,
+    is_3v3: bool,
+}
+
+fn parse_launch_config<I, S>(args: I) -> LaunchConfig
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut cfg = LaunchConfig {
+        mode: GameMode::LocalTwo,
+        seed: None,
+        native_25hz: false,
+        fps_120hz: false,
+        classic_ai_pool: false,
+        is_3v3: false,
+    };
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let s = arg.as_ref();
+        if s == "--3v3" {
+            cfg.mode = GameMode::TeamThree;
+            cfg.is_3v3 = true;
+        } else if s == "--native-25hz" {
+            cfg.native_25hz = true;
+            cfg.fps_120hz = false;
+        } else if s == "--120hz" || s == "--fps=120" {
+            cfg.fps_120hz = true;
+            cfg.native_25hz = false;
+        } else if s == "--classic-ai-pool" {
+            cfg.classic_ai_pool = true;
+        } else if s == "--ai-ffa" {
+            let count = iter.next().map(|v| v.as_ref().to_string());
+            cfg.mode = match count.as_deref() {
+                Some("3") => GameMode::LaikaTriple,
+                _ => GameMode::LaikaDuel,
+            };
+        } else if let Some(val) = s.strip_prefix("--ai-ffa=") {
+            cfg.mode = match val {
+                "3" => GameMode::LaikaTriple,
+                _ => GameMode::LaikaDuel,
+            };
+        } else if s == "--seed" {
+            if let Some(val) = iter.next() {
+                cfg.seed = val.as_ref().parse::<u64>().ok();
+            }
+        } else if let Some(val) = s.strip_prefix("--seed=") {
+            cfg.seed = val.parse::<u64>().ok();
+        }
+    }
+    cfg
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let time = SystemTime::now().duration_since(UNIX_EPOCH)?;
-    let mut match_seed = time.as_secs() ^ u64::from(time.subsec_nanos()).rotate_left(32);
-    let is_3v3 = std::env::args().any(|a| a == "--3v3");
-    let mut mode = if is_3v3 {
-        GameMode::TeamThree
-    } else {
-        GameMode::LocalTwo
-    };
+    let default_seed = time.as_secs() ^ u64::from(time.subsec_nanos()).rotate_left(32);
+    let launch = parse_launch_config(std::env::args());
+    let mut match_seed = launch.seed.unwrap_or(default_seed);
+    let is_3v3 = launch.is_3v3;
+    let mut mode = launch.mode;
     let mut menu = MenuOverlayState::default();
     let fixed_maze = is_3v3.then(|| large_maze_options(match_seed));
     let mut battle = menu
         .preferences()
         .new_random_battle(mode, fixed_maze, match_seed)?;
+    if launch.classic_ai_pool {
+        battle.set_enabled_specials(&[tank_core::WeaponKind::Laser]);
+    }
     let mut bots = bots_for_game_mode(mode, menu.preferences().battle_settings());
-    let mut pacing = RenderPacing::default();
+    let mut pacing = if launch.native_25hz {
+        RenderPacing::Native
+    } else if launch.fps_120hz {
+        RenderPacing::Interpolated120
+    } else {
+        RenderPacing::default()
+    };
     let mut rules = RoundRules::new(match_seed.rotate_left(1));
     if is_3v3 {
         rules.randomized = true;
@@ -433,7 +507,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 keys.set_round_frozen(battle.phase().frozen());
             }
             if !menu.pauses_battle() {
-                let sandbox_changed = if mode == GameMode::LaikaDuel {
+                let sandbox_changed = if matches!(mode, GameMode::LaikaDuel | GameMode::LaikaTriple)
+                {
                     let (loadout, crate_spawned) = keys.apply_duel_sandbox(&mut battle);
                     if loadout {
                         for bot in bots.iter_mut().flatten() {
@@ -530,12 +605,37 @@ mod window_focus {
         static INTERRUPTED: Cell<bool> = const { Cell::new(true) };
     }
 
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(name: *const u8) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    }
+
+    fn disable_window_ime(hwnd: *mut c_void) {
+        // 动态加载系统自带 imm32.dll，兼容 windows-gnu 工具链且防止按 WASD 时弹出中文输入法候选框。
+        unsafe {
+            let module = LoadLibraryA(b"imm32.dll\0".as_ptr());
+            if module.is_null() {
+                return;
+            }
+            let proc = GetProcAddress(module, b"ImmAssociateContext\0".as_ptr());
+            if proc.is_null() {
+                return;
+            }
+            let associate: extern "system" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(proc);
+            associate(hwnd, std::ptr::null_mut());
+        }
+    }
+
     pub fn install(window: &Window) -> io::Result<()> {
+        let hwnd = window.get_window_handle();
         // minifb owns the live HWND on this thread. The callback stores no window pointer.
-        let installed = unsafe { SetWindowSubclass(window.get_window_handle(), observe, 0, 0) };
+        let installed = unsafe { SetWindowSubclass(hwnd, observe, 0, 0) };
         if installed == 0 {
             return Err(io::Error::other("无法监听窗口失焦和最小化消息"));
         }
+        disable_window_ime(hwnd);
         Ok(())
     }
 
@@ -725,6 +825,11 @@ mod tests {
         assert_eq!(pacing.alpha(TICK_DURATION / 2), 0.5);
         assert_eq!(pacing.alpha(TICK_DURATION * 2), 1.0);
         pacing.toggle();
+        assert_eq!(pacing.fps(), 120);
+        assert_eq!(pacing.alpha(TICK_DURATION / 2), 0.5);
+        assert!(window_title(Mode::LaikaDuel, pacing, false, false)
+            .contains("[双Laika] [120Hz插值]"));
+        pacing.toggle();
         assert_eq!(pacing.fps(), 25);
         assert_eq!(pacing.alpha(Duration::ZERO), 1.0);
         assert_eq!(pacing.alpha(TICK_DURATION / 2), 1.0);
@@ -732,6 +837,8 @@ mod tests {
             .contains("[双Laika] [25Hz原生] [随机道具乱斗]"));
         pacing.toggle();
         assert_eq!(pacing.fps(), 60);
+        let cfg = parse_launch_config(["tank_debug_app", "--120hz"]);
+        assert!(cfg.fps_120hz && !cfg.native_25hz);
     }
 
     #[test]
@@ -833,5 +940,30 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![true, true]
         );
+    }
+
+    #[test]
+    fn laika_triple_spawns_three_ai_bots_and_cli_parses_ai_ffa_flags() {
+        let settings = BattleSettings::default();
+        assert_eq!(
+            bots_for_game_mode(GameMode::LaikaTriple, settings)
+                .iter()
+                .map(Option::is_some)
+                .collect::<Vec<_>>(),
+            vec![true, true, true]
+        );
+        let cfg = parse_launch_config([
+            "tank_debug_app",
+            "--ai-ffa",
+            "3",
+            "--native-25hz",
+            "--seed=42",
+            "--classic-ai-pool",
+        ]);
+        assert_eq!(cfg.mode, GameMode::LaikaTriple);
+        assert!(cfg.native_25hz);
+        assert_eq!(cfg.seed, Some(42));
+        assert!(cfg.classic_ai_pool);
+        assert!(!cfg.is_3v3);
     }
 }
