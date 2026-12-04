@@ -1,0 +1,38 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "TankTrouble Rust Arena",
+  "version": "0.2.0",
+  "identifier": "io.tanktrouble.arena",
+  "build": {
+    "frontendDist": "../web",
+    "beforeBuildCommand": ""
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "label": "main",
+        "title": "TankTrouble Rust · WASM Arena",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 960,
+        "minHeight": 640,
+        "resizable": true,
+        "fullscreen": false,
+        "center": true,
+        "backgroundColor": "#0b0f19"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss: http: https:;"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "Game",
+    "shortDescription": "Deterministic Rust + WASM TankTrouble AI Arena",
+    "longDescription": "High-fidelity 4399 v4.0 TankTrouble deterministic physics core, 2-16 tank AI Arena, online multiplayer, and replay workbench.",
+    "icon": []
+  }
+}
