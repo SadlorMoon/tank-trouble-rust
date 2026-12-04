@@ -7,6 +7,10 @@ edition = "2021"
 tank_core = { path = "../tank_core" }
 tank_ai = { path = "../tank_ai" }
 tank_net = { path = "../tank_net" }
+tank_arena = { path = "../tank_arena" }
+tank_ladder = { path = "../tank_ladder" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

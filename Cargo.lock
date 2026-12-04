@@ -704,6 +704,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tank_ladder"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tank_ai",
+ "tank_arena",
+ "tank_core",
+]
+
+[[package]]
 name = "tank_net"
 version = "0.1.0"
 dependencies = [
@@ -724,8 +735,12 @@ name = "tank_server"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "serde",
+ "serde_json",
  "tank_ai",
+ "tank_arena",
  "tank_core",
+ "tank_ladder",
  "tank_net",
  "tokio",
  "tokio-tungstenite",
