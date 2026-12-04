@@ -696,9 +696,8 @@ impl Canvas<'_> {
             let bytes = (lw as usize).saturating_mul(lh as usize).saturating_mul(4);
             if scratch.len() < bytes {
                 scratch.resize(bytes, 0);
-            } else {
-                scratch[..bytes].fill(0);
             }
+            scratch[..bytes].fill(0);
             if let Some(mut layer) = PixmapMut::from_bytes(&mut scratch[..bytes], lw, lh) {
                 layer.draw_pixmap(
                     0,
@@ -1560,5 +1559,402 @@ mod tests {
             battle.step(&[TankInput::default(); 2]).unwrap();
         }
         assert_eq!(laika_expression(&battle.snapshot()), LaikaPose::Idle);
+    }
+
+    #[test]
+    #[ignore = "Manual 4399 per-weapon visual audit: run with TANK_VISUAL_AUDIT_DIR=<dir> cargo test --release -p tank_debug_app visual_audit_all_4399_weapons_and_effects -- --ignored --nocapture"]
+    fn visual_audit_all_4399_weapons_and_effects() {
+        use std::path::PathBuf;
+        use tank_core::{EquipmentKind, WeaponKind};
+
+        let out_dir = std::env::var("TANK_VISUAL_AUDIT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("target/visual_audit_4399"));
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let size = (WIDTH * 2, HEIGHT * 2);
+
+        let open_corridor = || {
+            let mut passages = Vec::new();
+            for y in 0..4 {
+                for x in 0..6 {
+                    if x + 1 < 6 && !(x == 2 && (y == 1 || y == 2)) {
+                        passages.push((Cell::new(x, y), Cell::new(x + 1, y)));
+                    }
+                    if y + 1 < 4 {
+                        passages.push((Cell::new(x, y), Cell::new(x, y + 1)));
+                    }
+                }
+            }
+            Maze::from_passages(6, 4, &passages).unwrap()
+        };
+
+        let step_and_draw = |battle: &mut Battle,
+                             frame: &mut Frame,
+                             inputs: &[TankInput],
+                             laika: Option<LaikaStatus>| {
+            battle.step(inputs).unwrap();
+            let snap = battle.snapshot();
+            frame
+                .draw(RenderFrame::still(&snap), false, laika, size)
+                .unwrap();
+        };
+
+        let idle = TankInput::default();
+        let fire = TankInput {
+            fire: true,
+            ..idle
+        };
+
+        // 01: Classic 1P vs Laika (classic HUD + Laika portrait + black/red tanks)
+        {
+            let maze = open_corridor();
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(1, 1)).unwrap(), 90.0),
+                TankPose::new(maze.cell_center(Cell::new(4, 2)).unwrap(), 270.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            let mut frame = Frame::new().unwrap();
+            for _ in 0..6 {
+                step_and_draw(&mut battle, &mut frame, &[idle, idle], Some(LaikaStatus::Idle));
+            }
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], Some(LaikaStatus::Idle));
+            for _ in 0..8 {
+                step_and_draw(
+                    &mut battle,
+                    &mut frame,
+                    &[TankInput { forward: true, ..idle }, idle],
+                    Some(LaikaStatus::Idle),
+                );
+            }
+            frame
+                .save_png(&out_dir.join("01_classic_1p_vs_laika.png"))
+                .unwrap();
+        }
+
+        // 02: Bullet muzzle flash + recoil + expiry poof smoke
+        {
+            let maze = open_corridor();
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(0, 0)).unwrap(), 110.0),
+                TankPose::new(maze.cell_center(Cell::new(5, 3)).unwrap(), 0.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            let mut frame = Frame::new().unwrap();
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            for _ in 0..249 {
+                step_and_draw(&mut battle, &mut frame, &[idle, idle], None);
+            }
+            // Bullet #1 expires right around tick 250 -> poof smoke; fire bullet #2 for muzzle flash!
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            step_and_draw(&mut battle, &mut frame, &[idle, idle], None);
+            frame
+                .save_png(&out_dir.join("02_bullet_muzzle_and_poof.png"))
+                .unwrap();
+        }
+
+        // 03: Laser aimer (dashed reflection + shadow) + active Laser beam
+        {
+            let maze = open_corridor();
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(1, 1)).unwrap(), 45.0),
+                TankPose::new(maze.cell_center(Cell::new(1, 3)).unwrap(), 80.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            battle.debug_set_weapon(0, WeaponKind::Laser);
+            battle.debug_set_weapon(1, WeaponKind::Laser);
+            let mut frame = Frame::new().unwrap();
+            step_and_draw(&mut battle, &mut frame, &[idle, idle], None);
+            step_and_draw(&mut battle, &mut frame, &[idle, fire], None);
+            step_and_draw(&mut battle, &mut frame, &[idle, idle], None);
+            frame
+                .save_png(&out_dir.join("03_laser_aimer_and_beam.png"))
+                .unwrap();
+        }
+
+        // 04: Frag bomb + 40-fragment detonation + flash + smoke + screen shake
+        {
+            let maze = open_corridor();
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(0, 0)).unwrap(), 90.0),
+                TankPose::new(maze.cell_center(Cell::new(5, 3)).unwrap(), 270.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            battle.debug_set_weapon(0, WeaponKind::Frag);
+            let mut frame = Frame::new().unwrap();
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            for _ in 0..16 {
+                step_and_draw(&mut battle, &mut frame, &[idle, idle], None);
+            }
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            step_and_draw(&mut battle, &mut frame, &[idle, idle], None);
+            frame
+                .save_png(&out_dir.join("04_frag_explosion_40_fragments.png"))
+                .unwrap();
+        }
+
+        // 05: Gatling 3-frame spin + muzzle flash + spread stream
+        {
+            let maze = open_corridor();
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(0, 0)).unwrap(), 95.0),
+                TankPose::new(maze.cell_center(Cell::new(5, 3)).unwrap(), 270.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            battle.debug_set_weapon(0, WeaponKind::Gatling);
+            let mut frame = Frame::new().unwrap();
+            for _ in 0..28 {
+                step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            }
+            frame
+                .save_png(&out_dir.join("05_gatling_spin_and_spread.png"))
+                .unwrap();
+        }
+
+        // 06: Homing missile (spent turret + 50t blind smoke + locked-on target-colored smoke)
+        {
+            let maze = open_corridor();
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(1, 0)).unwrap(), 90.0),
+                TankPose::new(maze.cell_center(Cell::new(4, 3)).unwrap(), 270.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            battle.debug_set_weapon(0, WeaponKind::Homing);
+            let mut frame = Frame::new().unwrap();
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            for _ in 0..64 {
+                step_and_draw(&mut battle, &mut frame, &[idle, idle], None);
+            }
+            frame
+                .save_png(&out_dir.join("06_homing_locked_target_smoke.png"))
+                .unwrap();
+        }
+
+        // 07: RC Missile (spent turret + 90 deg radial gradient 3-band radar waves + feathered smoke)
+        {
+            let maze = open_corridor();
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(1, 1)).unwrap(), 90.0),
+                TankPose::new(maze.cell_center(Cell::new(5, 3)).unwrap(), 270.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            battle.debug_set_weapon(0, WeaponKind::RcMissile);
+            let mut frame = Frame::new().unwrap();
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            for _ in 0..18 {
+                step_and_draw(
+                    &mut battle,
+                    &mut frame,
+                    &[TankInput { right: true, ..idle }, idle],
+                    None,
+                );
+            }
+            frame
+                .save_png(&out_dir.join("07_rc_missile_90deg_radar_waves.png"))
+                .unwrap();
+        }
+
+        // 08: Death Ray (charging orb + dual reverse-gradient arc piercing wall + lightning + WallChip)
+        {
+            let maze = open_corridor();
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(1, 1)).unwrap(), 90.0),
+                TankPose::new(maze.cell_center(Cell::new(4, 1)).unwrap(), 270.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            battle.debug_set_weapon(0, WeaponKind::DeathRay);
+            battle.debug_set_weapon(1, WeaponKind::DeathRay);
+            let mut frame = Frame::new().unwrap();
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            for t in 1..=22 {
+                let p2 = if t == 12 { fire } else { idle };
+                step_and_draw(&mut battle, &mut frame, &[idle, p2], None);
+            }
+            frame
+                .save_png(&out_dir.join("08_death_ray_charge_and_wall_pierce.png"))
+                .unwrap();
+        }
+
+        // 09: Mine (newly laid + armed blinking warning ring + 40-fragment detonation)
+        {
+            let maze = open_corridor();
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(1, 0)).unwrap(), 90.0),
+                TankPose::new(maze.cell_center(Cell::new(4, 0)).unwrap(), 270.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            battle.debug_set_weapon(0, WeaponKind::Mine);
+            let mut frame = Frame::new().unwrap();
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            // Drive forward away from mine #1, then drop mine #2 so both armed & fresh are visible
+            for _ in 0..14 {
+                step_and_draw(
+                    &mut battle,
+                    &mut frame,
+                    &[TankInput { forward: true, ..idle }, idle],
+                    None,
+                );
+            }
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            // Reverse slightly so P1 triggers mine #2 or stays visible with armed ring
+            for _ in 0..10 {
+                step_and_draw(
+                    &mut battle,
+                    &mut frame,
+                    &[TankInput { forward: true, ..idle }, idle],
+                    None,
+                );
+            }
+            // Show probes=true on mine frame? Keep show_probes=false to see authentic mine visuals!
+            frame
+                .save_png(&out_dir.join("09_mine_laid_and_armed.png"))
+                .unwrap();
+        }
+
+        // 10: Shield (translucent team disc + inner white wave + 8x8 hex grid + 50-spark impact!)
+        {
+            let maze = open_corridor();
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(1, 0)).unwrap(), 90.0),
+                TankPose::new(maze.cell_center(Cell::new(3, 0)).unwrap(), 270.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            battle.set_equipment(1, Some(EquipmentKind::Shield));
+            let mut frame = Frame::new().unwrap();
+            for _ in 0..14 {
+                step_and_draw(&mut battle, &mut frame, &[idle, idle], None);
+            }
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            // Step until bullet hits shield and triggers impact burst
+            for _ in 0..35 {
+                let prev_impacts = battle
+                    .snapshot()
+                    .equipment()
+                    .iter()
+                    .find_map(|eq| match eq {
+                        EquipmentSnapshot::Shield { impacts, .. } => {
+                            Some(impacts.iter().flatten().count())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                step_and_draw(&mut battle, &mut frame, &[idle, idle], None);
+                let cur_impacts = battle
+                    .snapshot()
+                    .equipment()
+                    .iter()
+                    .find_map(|eq| match eq {
+                        EquipmentSnapshot::Shield { impacts, .. } => {
+                            Some(impacts.iter().flatten().count())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                if cur_impacts > prev_impacts {
+                    // Advance 1 tick so 50 sparks and eccentric shockwave expand visibly
+                    step_and_draw(&mut battle, &mut frame, &[idle, idle], None);
+                    break;
+                }
+            }
+            frame
+                .save_png(&out_dir.join("10_shield_hex_impact_50_sparks.png"))
+                .unwrap();
+        }
+
+        // 11: El Toro (charging white snort clouds + high-speed charge with 4-frame afterimages)
+        {
+            let maze = open_corridor();
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(0, 0)).unwrap(), 90.0),
+                TankPose::new(maze.cell_center(Cell::new(1, 3)).unwrap(), 90.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            battle.set_equipment(0, Some(EquipmentKind::ElToro));
+            battle.set_equipment(1, Some(EquipmentKind::ElToro));
+            let mut frame = Frame::new().unwrap();
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            for t in 1..=14 {
+                let p2 = if t == 10 { fire } else { idle };
+                step_and_draw(&mut battle, &mut frame, &[idle, p2], None);
+            }
+            frame
+                .save_png(&out_dir.join("11_el_toro_snort_and_charge.png"))
+                .unwrap();
+        }
+
+        // 12: Tank destruction (polygon rotating debris + charcoal tail smoke + crates landing)
+        {
+            let maze = open_corridor();
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(1, 0)).unwrap(), 90.0),
+                TankPose::new(maze.cell_center(Cell::new(2, 0)).unwrap(), 270.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            battle.debug_spawn_crate();
+            battle.debug_spawn_crate();
+            battle.debug_spawn_crate();
+            let mut frame = Frame::new().unwrap();
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            for _ in 0..22 {
+                step_and_draw(&mut battle, &mut frame, &[idle, idle], None);
+                if !battle.snapshot().tanks()[1].alive {
+                    for _ in 0..4 {
+                        step_and_draw(&mut battle, &mut frame, &[idle, idle], None);
+                    }
+                    break;
+                }
+            }
+            frame
+                .save_png(&out_dir.join("12_tank_destroy_debris_and_crates.png"))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn sprite_scratch_clears_previous_pixels_when_growing_for_larger_sprite() {
+        let mut small = Pixmap::new(32, 32).unwrap();
+        small.fill(color(0xFF0000, 255));
+        let small_sprite = Sprite {
+            image: small,
+            offset: (-4.0, -4.0),
+        };
+        let mut large = Pixmap::new(64, 64).unwrap();
+        // Paint only a small center dot so corners of the larger sprite must stay transparent.
+        if let Some(rect) = Rect::from_xywh(28.0, 28.0, 8.0, 8.0) {
+            let paint = Paint {
+                shader: tiny_skia::Shader::SolidColor(color(0x00FF00, 255)),
+                ..Paint::default()
+            };
+            large.fill_rect(rect, &paint, Transform::identity(), None);
+        }
+        let large_sprite = Sprite {
+            image: large,
+            offset: (-8.0, -8.0),
+        };
+        let mut scene = Pixmap::new(80, 80).unwrap();
+        scene.fill(color(0xE6E6E6, 255));
+        let mut canvas = Canvas {
+            scene: &mut scene,
+            transform: Transform::identity(),
+        };
+        let mut scratch = Vec::new();
+        canvas.sprite(
+            &small_sprite,
+            TankPose::new(Point::new(20.0, 20.0), 0.0),
+            0.5,
+            1.0,
+            &mut scratch,
+        );
+        canvas.sprite(
+            &large_sprite,
+            TankPose::new(Point::new(56.0, 56.0), 45.0),
+            0.5,
+            1.0,
+            &mut scratch,
+        );
+        // Corner near the larger rotated sprite must remain clean floor gray (0xE6), never red!
+        let corner = scene.pixel(51, 51).unwrap();
+        assert_eq!(corner.red(), 0xE6);
+        assert_eq!(corner.green(), 0xE6);
+        assert_eq!(corner.blue(), 0xE6);
     }
 }

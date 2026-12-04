@@ -439,7 +439,6 @@ const CLOUD_TEX_RADIUS: f32 = 15.0;
 const CLOUD_1TO1_MAX_RADIUS: u16 = 64;
 const CLOUD_1TO1_CACHE_CAP: usize = 512;
 
-const SHIELD_TEX_CENTER: f32 = 32.0;
 const SHIELD_TEX_RADIUS: f32 = 30.0;
 const SHIELD_WAVE_OUTER_RATIO: f32 = 0.62;
 const SHIELD_1TO1_MAX_RADIUS: u16 = 160;
@@ -2315,15 +2314,6 @@ impl Canvas<'_> {
             }
             if !drew_1to1 {
                 let scale = radius as f32 / SHIELD_TEX_RADIUS;
-                let local_tf = Transform::from_row(
-                    scale,
-                    0.0,
-                    0.0,
-                    scale,
-                    center.x as f32 - SHIELD_TEX_CENTER * scale,
-                    center.y as f32 - SHIELD_TEX_CENTER * scale,
-                );
-                let tf = ctf.pre_concat(local_tf);
                 let paint = PixmapPaint {
                     opacity: strength as f32,
                     quality: FilterQuality::Bilinear,
@@ -2335,6 +2325,15 @@ impl Canvas<'_> {
                     }
                 }
                 if let Some(base_pix) = vfx.shield_base_sprites.get(&tint) {
+                    let bh = (base_pix.width() / 2) as f32;
+                    let tf = ctf.pre_concat(Transform::from_row(
+                        scale,
+                        0.0,
+                        0.0,
+                        scale,
+                        center.x as f32 - bh * scale,
+                        center.y as f32 - bh * scale,
+                    ));
                     self.scene
                         .draw_pixmap(0, 0, base_pix.as_ref(), &paint, tf, None);
                 }
