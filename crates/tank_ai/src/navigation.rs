@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use tank_core::{Cell, DeadEndPenalties, DistanceField, Maze};
 
@@ -25,16 +25,14 @@ const OPENING_DIRECTIONS: [(i32, i32); 8] = [
 
 pub(crate) struct Navigation {
     maze: Maze,
-    penalties: DeadEndPenalties,
-    fields: BTreeMap<(u32, u32), DistanceField>,
+    penalties: Arc<DeadEndPenalties>,
 }
 
 impl Navigation {
     pub(crate) fn new(maze: &Maze) -> Self {
         Self {
             maze: maze.clone(),
-            penalties: maze.dead_end_penalties(5),
-            fields: BTreeMap::new(),
+            penalties: maze.shared_dead_end_penalties(5),
         }
     }
 
@@ -46,17 +44,14 @@ impl Navigation {
         self.field(to).distance_to(from)
     }
 
-    fn field(&mut self, target: Cell) -> &DistanceField {
-        self.fields.entry((target.x, target.y)).or_insert_with(|| {
-            self.maze
-                .distances_from(target)
-                .expect("AI cells come from the maze")
-        })
+    fn field(&self, target: Cell) -> &DistanceField {
+        self.maze
+            .shared_distances_from(target)
+            .expect("AI cells come from the maze")
     }
 
     pub(crate) fn path_to(&mut self, maze: &Maze, start: Cell, target: Cell) -> Vec<Cell> {
-        self.field(target);
-        let field = &self.fields[&(target.x, target.y)];
+        let field = self.field(target);
         let mut path = vec![start];
         let mut current = start;
         while let Some(remaining) = field.distance_to(current) {
@@ -109,13 +104,10 @@ impl Navigation {
         sources: &[Cell],
         steps: usize,
     ) -> Vec<Cell> {
-        for &source in sources {
-            self.field(source);
-        }
         let score = |cell: Cell| {
             let distance: f64 = sources
                 .iter()
-                .filter_map(|source| self.fields[&(source.x, source.y)].distance_to(cell))
+                .filter_map(|&source| self.field(source).distance_to(cell))
                 .sum();
             (distance - self.penalty(cell, 0.45), distance)
         };
@@ -142,13 +134,10 @@ impl Navigation {
         steps: usize,
         avoid_dead_ends: bool,
     ) -> Vec<Cell> {
-        for &source in sources {
-            self.field(source);
-        }
         let score = |cell: Cell| {
             sources
                 .iter()
-                .filter_map(|source| self.fields[&(source.x, source.y)].distance_to(cell))
+                .filter_map(|&source| self.field(source).distance_to(cell))
                 .sum::<f64>()
                 - self.penalty(cell, f64::from(u8::from(avoid_dead_ends)))
         };

@@ -1,6 +1,6 @@
 use tank_core::math::direction_from_angle_deg;
 use tank_core::tank::{FORWARD_SPEED, REVERSE_SPEED, STEPS, TURN_SPEED_DEG};
-use tank_core::{Maze, Point, TankInput, TankPose, TankSnapshot, WallHitQuery};
+use tank_core::{Maze, Point, TankInput, TankPose, TankSnapshot};
 
 pub(crate) fn delta(to: Point, from: Point) -> Point {
     Point::new(to.x - from.x, to.y - from.y)
@@ -62,16 +62,14 @@ pub(crate) fn drive_to(point: Point, pose: TankPose, can_reverse: bool) -> TankI
 /// live simulation, and a blocked projection cannot authorize a moving shot.
 pub(crate) struct Motion<'a> {
     maze: &'a Maze,
-    walls: &'a ProbeWalls,
     origin: TankPose,
     probes: Vec<Point>,
 }
 
 impl<'a> Motion<'a> {
-    pub(crate) fn new(maze: &'a Maze, walls: &'a ProbeWalls, tank: &TankSnapshot) -> Self {
+    pub(crate) fn new(maze: &'a Maze, tank: &TankSnapshot) -> Self {
         Self {
             maze,
-            walls,
             origin: tank.pose,
             probes: tank
                 .collision_points
@@ -100,7 +98,7 @@ impl<'a> Motion<'a> {
                     .zip(self.probes_at(to))
                     .all(|(start, end)| clear(self.maze, start, end))
             } else {
-                self.probes_at(to).all(|p| !self.walls.hit_wall(p.x, p.y))
+                self.probes_at(to).all(|p| !self.maze.hit_wall(p.x, p.y))
             }
     }
 
@@ -136,80 +134,6 @@ impl<'a> Motion<'a> {
             }
         }
         (pose, bumped)
-    }
-}
-
-/// A short list of the visible square-capped walls overlapping each grid cell.
-pub(crate) struct ProbeWalls {
-    scale: f64,
-    width: usize,
-    height: usize,
-    cells: Vec<Vec<WallBounds>>,
-}
-
-#[derive(Clone, Copy)]
-struct WallBounds {
-    min: Point,
-    max: Point,
-}
-
-impl ProbeWalls {
-    pub(crate) fn new(maze: &Maze) -> Self {
-        Self::from_maze(maze, false)
-    }
-
-    pub(crate) fn drawn(maze: &Maze) -> Self {
-        Self::from_maze(maze, maze.wall_thickness() != 0.0)
-    }
-
-    fn from_maze(maze: &Maze, round_down: bool) -> Self {
-        let (width, height) = maze.dimensions();
-        let (width, height) = (width as usize, height as usize);
-        let mut walls = Self {
-            scale: maze.scale(),
-            width,
-            height,
-            cells: vec![Vec::new(); width * height],
-        };
-        let cap = maze.wall_thickness() / 2.0;
-        let diagonal = Point::new(1.0, 1.0);
-        let coordinates = |p: Point| {
-            if round_down {
-                Point::new(p.x.floor(), p.y.floor())
-            } else {
-                p
-            }
-        };
-        for wall in maze.wall_segments() {
-            let bounds = WallBounds {
-                min: offset(coordinates(wall.start()), diagonal, -cap),
-                max: offset(coordinates(wall.end()), diagonal, cap),
-            };
-            let (left, top) = walls.bucket(bounds.min.x, bounds.min.y);
-            let (right, bottom) = walls.bucket(bounds.max.x, bounds.max.y);
-            for y in top..=bottom {
-                for x in left..=right {
-                    walls.cells[y * width + x].push(bounds);
-                }
-            }
-        }
-        walls
-    }
-
-    fn bucket(&self, x: f64, y: f64) -> (usize, usize) {
-        (
-            ((x / self.scale) as usize).min(self.width - 1),
-            ((y / self.scale) as usize).min(self.height - 1),
-        )
-    }
-}
-
-impl WallHitQuery for ProbeWalls {
-    fn hit_wall(&self, x: f64, y: f64) -> bool {
-        let (col, row) = self.bucket(x, y);
-        self.cells[row * self.width + col]
-            .iter()
-            .any(|wall| x >= wall.min.x && x <= wall.max.x && y >= wall.min.y && y <= wall.max.y)
     }
 }
 

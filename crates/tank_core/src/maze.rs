@@ -3,7 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::config::{scale_for_grid, MazeOptions};
 use crate::math::{Aabb, Point, SegmentEntry};
@@ -257,9 +257,11 @@ impl SpatialWalls {
         let w = width as usize;
         let h = height as usize;
         let inv_scale = 1.0 / scale;
-        let mut buckets: Vec<Vec<Aabb>> = vec![Vec::new(); w * h];
+        let cell_count = w * h;
         let max_cx = (w - 1) as isize;
         let max_cy = (h - 1) as isize;
+
+        let mut counts = vec![0u32; cell_count];
         for wall in segments {
             let aabb = wall.bounds(half_width);
             let cx0 = ((aabb.min.x * inv_scale - 1e-9).floor() as isize).clamp(0, max_cx) as usize;
@@ -269,19 +271,37 @@ impl SpatialWalls {
             for cy in cy0..=cy1 {
                 let row = cy * w;
                 for cx in cx0..=cx1 {
-                    buckets[row + cx].push(aabb);
+                    counts[row + cx] += 1;
                 }
             }
         }
-        let total: usize = buckets.iter().map(Vec::len).sum();
-        let mut cells = Vec::with_capacity(w * h);
-        let mut entries = Vec::with_capacity(total);
-        for bucket in buckets {
-            let start = entries.len() as u32;
-            let len = bucket.len() as u16;
-            entries.extend(bucket);
-            cells.push((start, len));
+
+        let mut cells = Vec::with_capacity(cell_count);
+        let mut cursor = 0u32;
+        for &len in &counts {
+            cells.push((cursor, len as u16));
+            cursor += len;
         }
+        let mut offsets: Vec<u32> = cells.iter().map(|&(start, _)| start).collect();
+        let zero = Aabb::new(Point::new(0.0, 0.0), Point::new(0.0, 0.0));
+        let mut entries = vec![zero; cursor as usize];
+
+        for wall in segments {
+            let aabb = wall.bounds(half_width);
+            let cx0 = ((aabb.min.x * inv_scale - 1e-9).floor() as isize).clamp(0, max_cx) as usize;
+            let cx1 = ((aabb.max.x * inv_scale + 1e-9).floor() as isize).clamp(0, max_cx) as usize;
+            let cy0 = ((aabb.min.y * inv_scale - 1e-9).floor() as isize).clamp(0, max_cy) as usize;
+            let cy1 = ((aabb.max.y * inv_scale + 1e-9).floor() as isize).clamp(0, max_cy) as usize;
+            for cy in cy0..=cy1 {
+                let row = cy * w;
+                for cx in cx0..=cx1 {
+                    let slot = offsets[row + cx] as usize;
+                    entries[slot] = aabb;
+                    offsets[row + cx] += 1;
+                }
+            }
+        }
+
         Self {
             width: w,
             height: h,
@@ -314,6 +334,35 @@ impl SpatialWalls {
         self.cell_aabbs(cx, cy)
             .iter()
             .any(|aabb| aabb.contains(point))
+    }
+
+    #[inline]
+    fn box_clear(&self, center: Point, half_extent: f64) -> bool {
+        if !center.x.is_finite() || !center.y.is_finite() {
+            return false;
+        }
+        let min_x = center.x - half_extent;
+        let max_x = center.x + half_extent;
+        let min_y = center.y - half_extent;
+        let max_y = center.y + half_extent;
+        let cx0 = self.cell_coord(min_x, self.width);
+        let cx1 = self.cell_coord(max_x, self.width);
+        let cy0 = self.cell_coord(min_y, self.height);
+        let cy1 = self.cell_coord(max_y, self.height);
+        for cy in cy0..=cy1 {
+            for cx in cx0..=cx1 {
+                for aabb in self.cell_aabbs(cx, cy) {
+                    if max_x >= aabb.min.x
+                        && min_x <= aabb.max.x
+                        && max_y >= aabb.min.y
+                        && min_y <= aabb.max.y
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     fn first_entry(&self, from: Point, delta: Point) -> Option<SegmentEntry> {
@@ -433,15 +482,60 @@ impl DeadEndPenalties {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
+struct MazeNavCache {
+    dead_end_5: OnceLock<Arc<DeadEndPenalties>>,
+    distances: Box<[OnceLock<DistanceField>]>,
+}
+
+impl MazeNavCache {
+    fn new(cell_count: usize) -> Self {
+        let mut distances = Vec::with_capacity(cell_count);
+        for _ in 0..cell_count {
+            distances.push(OnceLock::new());
+        }
+        Self {
+            dead_end_5: OnceLock::new(),
+            distances: distances.into_boxed_slice(),
+        }
+    }
+}
+
+/// 指向迷宫绘制墙（AS1 `drawMaze` 向下取整线段）的只读碰撞查询视图。
+#[derive(Clone, Copy)]
+pub struct DrawnWalls<'a> {
+    maze: &'a Maze,
+}
+
+impl WallHitQuery for DrawnWalls<'_> {
+    #[inline]
+    fn hit_wall(&self, x: f64, y: f64) -> bool {
+        self.maze.hit_drawn_wall(x, y)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Maze {
-    grid: Grid,
+    grid: Arc<Grid>,
     scale: f64,
     wall_thickness: f64,
     walls: Arc<[WallSegment]>,
     drawn_walls: Arc<[WallSegment]>,
     logical_spatial: Arc<SpatialWalls>,
     drawn_spatial: Arc<SpatialWalls>,
+    nav_cache: Arc<MazeNavCache>,
+}
+
+impl PartialEq for Maze {
+    fn eq(&self, other: &Self) -> bool {
+        self.grid == other.grid
+            && self.scale == other.scale
+            && self.wall_thickness == other.wall_thickness
+            && self.walls == other.walls
+            && self.drawn_walls == other.drawn_walls
+            && self.logical_spatial == other.logical_spatial
+            && self.drawn_spatial == other.drawn_spatial
+    }
 }
 
 impl Maze {
@@ -579,14 +673,16 @@ impl Maze {
                 half_width,
             ))
         };
+        let cell_count = grid.size.len;
         Self {
-            grid,
+            grid: Arc::new(grid),
             scale,
             wall_thickness,
             walls,
             drawn_walls,
             logical_spatial,
             drawn_spatial,
+            nav_cache: Arc::new(MazeNavCache::new(cell_count)),
         }
     }
 
@@ -827,9 +923,50 @@ impl Maze {
         }
     }
 
+    /// 返回同迷宫共享缓存的死胡同惩罚表（`max_penalty == 5` 复用懒加载缓存）。
+    pub fn shared_dead_end_penalties(&self, max_penalty: u32) -> Arc<DeadEndPenalties> {
+        if max_penalty == 5 {
+            Arc::clone(
+                self.nav_cache
+                    .dead_end_5
+                    .get_or_init(|| Arc::new(self.dead_end_penalties(5))),
+            )
+        } else {
+            Arc::new(self.dead_end_penalties(max_penalty))
+        }
+    }
+
+    /// 返回同迷宫共享缓存的八方向加权最短距离场。越界起点返回 `None`。
+    pub fn shared_distances_from(&self, start: Cell) -> Option<&DistanceField> {
+        let index = self.grid.size.index(start)?;
+        Some(self.nav_cache.distances[index].get_or_init(|| {
+            self.distances_from(start)
+                .expect("validated cell index must yield a distance field")
+        }))
+    }
+
     /// 命中包含墙体边界。线宽为零的稠密网格上，中心线本身可命中。
+    #[inline]
     pub fn hit_wall(&self, x: f64, y: f64) -> bool {
         self.logical_walls().hit_wall(x, y)
+    }
+
+    /// 命中向下取整后的绘制墙体（对齐 AS1 `drawMaze`）。
+    #[inline]
+    pub fn hit_drawn_wall(&self, x: f64, y: f64) -> bool {
+        self.drawn_spatial.hit_wall(x, y)
+    }
+
+    /// 获取实现 `WallHitQuery` 的绘制墙查询视图。
+    #[inline]
+    pub fn drawn_wall_query(&self) -> DrawnWalls<'_> {
+        DrawnWalls { maze: self }
+    }
+
+    /// 保守检测以 `center` 为中心、半边长为 `half_extent` 的轴对齐方形是否与所有逻辑墙不相交。
+    #[inline]
+    pub fn is_box_clear_logical(&self, center: Point, half_extent: f64) -> bool {
+        self.logical_spatial.box_clear(center, half_extent)
     }
 
     /// 线段第一次进入墙体的位置，以从 `from` 到 `to` 的比例表示。

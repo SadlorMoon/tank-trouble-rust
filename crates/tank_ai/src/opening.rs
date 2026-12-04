@@ -2,11 +2,11 @@ use tank_core::bullet::{BULLET_LIFETIME, BULLET_MUZZLE_OFFSET, BULLET_SPEED};
 use tank_core::tank::TURN_SPEED_DEG;
 use tank_core::{
     Cell, GameRng, Maze, Point, ProjectileKind, RenderSnapshot, SplitMix64, TankInput, TankPose,
-    TankSnapshot, WeaponKind,
+    TankSnapshot, WallHitQuery, WeaponKind,
 };
 
 use crate::evasion::{advance_sample, laika_dodge, sampled_clear, Dodge};
-use crate::motion::{delta, distance, offset, ProbeWalls};
+use crate::motion::{delta, distance, offset};
 use crate::navigation::Navigation;
 use crate::LaikaStatus;
 
@@ -18,7 +18,6 @@ const NEAR_MISS_CELLS: f64 = 2.0;
 
 pub(crate) struct Tactics {
     rng: SplitMix64,
-    walls: ProbeWalls,
     period: u8,
     priority: f64,
     aggression: f64,
@@ -43,10 +42,9 @@ enum Action {
 }
 
 impl Tactics {
-    pub(crate) fn new(maze: &Maze, rng: SplitMix64) -> Self {
+    pub(crate) fn new(rng: SplitMix64) -> Self {
         Self {
             rng,
-            walls: ProbeWalls::drawn(maze),
             period: 0,
             priority: 0.0,
             aggression: AGGRESSIVENESS,
@@ -143,7 +141,8 @@ impl Tactics {
                 );
             }
         }
-        if let Some(dodge) = laika_dodge(maze, &self.walls, navigation, snapshot, tank, start) {
+        let drawn_walls = maze.drawn_wall_query();
+        if let Some(dodge) = laika_dodge(maze, &drawn_walls, navigation, snapshot, tank, start) {
             offer(1.0, Goal::Dodge(dodge), 10);
         }
 
@@ -229,7 +228,7 @@ impl Tactics {
                 Goal::Shoot(target) => {
                     let (angle, fire) = shot_angle(
                         maze,
-                        &self.walls,
+                        &drawn_walls,
                         navigation,
                         tanks,
                         tank,
@@ -374,9 +373,10 @@ impl Tactics {
         {
             return;
         }
+        let drawn_walls = maze.drawn_wall_query();
         let shot = probe(
             maze,
-            &self.walls,
+            &drawn_walls,
             navigation,
             snapshot.tanks(),
             tank,
@@ -511,7 +511,7 @@ fn turn(angle: f64, current: f64) -> TankInput {
 
 fn shot_angle(
     maze: &Maze,
-    walls: &ProbeWalls,
+    walls: &(impl WallHitQuery + ?Sized),
     navigation: &mut Navigation,
     tanks: &[TankSnapshot],
     tank: &TankSnapshot,
@@ -564,7 +564,7 @@ enum Probe {
 
 fn probe(
     maze: &Maze,
-    walls: &ProbeWalls,
+    walls: &(impl WallHitQuery + ?Sized),
     navigation: &mut Navigation,
     tanks: &[TankSnapshot],
     shooter: &TankSnapshot,

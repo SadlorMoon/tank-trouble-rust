@@ -11,7 +11,7 @@ use tank_core::special::{
 };
 use tank_core::{Maze, Point, TankPose, TankSnapshot, WeaponKind};
 
-use crate::motion::{clear, delta, distance, offset, Motion, ProbeWalls};
+use crate::motion::{clear, delta, distance, offset, Motion};
 
 pub(crate) const DODGE_TICKS: usize = 28;
 pub(crate) const FRAG_RANGE: f64 = 3.0;
@@ -25,14 +25,14 @@ pub(crate) struct Target<'a> {
 }
 
 impl Target<'_> {
-    fn positions(&self, maze: &Maze, walls: &ProbeWalls) -> [Point; LEAD_TICKS + 1] {
+    fn positions(&self, maze: &Maze) -> [Point; LEAD_TICKS + 1] {
         let mut pose = self.tank.pose;
         let mut travel = self.velocity;
         let mut positions = [pose.position; LEAD_TICKS + 1];
         if travel.x == 0.0 && travel.y == 0.0 {
             return positions;
         }
-        let motion = Motion::new(maze, walls, self.tank);
+        let motion = Motion::new(maze, self.tank);
         for next in &mut positions[1..] {
             if travel.x != 0.0 || travel.y != 0.0 {
                 let candidate = TankPose::new(offset(pose.position, travel, 1.0), pose.angle_deg);
@@ -178,7 +178,6 @@ pub(crate) struct FireControl<'a> {
 impl<'a> FireControl<'a> {
     pub(crate) fn new(
         maze: &'a Maze,
-        walls: &ProbeWalls,
         shooter: &'a TankSnapshot,
         targets: &[Target<'a>],
         gatling_held: u32,
@@ -196,7 +195,7 @@ impl<'a> FireControl<'a> {
             delay,
             targets: targets
                 .iter()
-                .map(|target| (target.tank, target.positions(maze, walls)))
+                .map(|target| (target.tank, target.positions(maze)))
                 .collect(),
         })
     }

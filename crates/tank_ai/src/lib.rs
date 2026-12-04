@@ -10,8 +10,6 @@ pub mod profile;
 mod specials;
 mod trajectory;
 
-use std::sync::Arc;
-
 use tank_core::bullet::MAX_LIVE_BULLETS;
 use tank_core::special::{GATLINGBULLETS, GATLING_FIRE_INTERVAL};
 use tank_core::tank::{FORWARD_SPEED, TURN_SPEED_DEG};
@@ -21,7 +19,7 @@ use tank_core::{
 };
 
 use evasion::{recover, Threats};
-use motion::{angle_error, delta, distance, drive_to, offset, turn_to, Motion, ProbeWalls};
+use motion::{angle_error, delta, distance, drive_to, offset, turn_to, Motion};
 use navigation::Navigation;
 use opening::Tactics;
 use trajectory::{ready_to_detonate, FireControl, Target, GATLING_FIRST_SHOT};
@@ -192,7 +190,6 @@ struct RoundMemory {
     start_at: u64,
     tactics: Option<Tactics>,
     navigation: Navigation,
-    walls: Arc<ProbeWalls>,
     last_tick: Option<u64>,
     last_input: TankInput,
     observed: Vec<(TankId, TankPose)>,
@@ -220,9 +217,8 @@ impl RoundMemory {
         Self {
             number,
             start_at,
-            tactics: opening_rng.map(|rng| Tactics::new(maze, rng)),
+            tactics: opening_rng.map(Tactics::new),
             navigation: Navigation::new(maze),
-            walls: Arc::new(ProbeWalls::new(maze)),
             last_tick: None,
             last_input: TankInput::default(),
             observed: Vec::new(),
@@ -312,8 +308,7 @@ impl RoundMemory {
                 EquipmentSnapshot::ElToro { owner, phase, .. } if *owner == tank.id => Some(*phase),
                 _ => None,
             });
-        let walls = Arc::clone(&self.walls);
-        let motion = Motion::new(maze, &walls, tank);
+        let motion = Motion::new(maze, tank);
         self.check_progress(tank, maze.scale(), consecutive);
         if !consecutive {
             self.progress = None;
@@ -474,7 +469,7 @@ impl RoundMemory {
                 let due = gatling_shot_due(held);
                 if !blocked
                     && (!due
-                        || FireControl::new(maze, &walls, tank, &targets, self.gatling_held)
+                        || FireControl::new(maze, tank, &targets, self.gatling_held)
                             .map_or(false, |fire| fire.safe_gatling_heading(pose)))
                 {
                     input = TankInput {
@@ -495,9 +490,7 @@ impl RoundMemory {
                         .iter()
                         .any(|item| distance(item.position, pose.position) <= maze.scale() * 0.65);
                 if !blocked && !near_crate {
-                    if let Some(fire) =
-                        FireControl::new(maze, &walls, tank, &targets, self.gatling_held)
-                    {
+                    if let Some(fire) = FireControl::new(maze, tank, &targets, self.gatling_held) {
                         let safe_shot = if tank.weapon == WeaponKind::Laser {
                             !dodging && fire.check_bullet_path(pose).is_some()
                         } else if dodging {
@@ -614,7 +607,7 @@ impl RoundMemory {
                 && if detonate {
                     ready_to_detonate(maze, tank, pose, targets, snapshot.projectiles())
                 } else {
-                    FireControl::new(maze, &self.walls, tank, targets, self.gatling_held)
+                    FireControl::new(maze, tank, targets, self.gatling_held)
                         .map_or(false, |fire| fire.safe_to_launch(pose))
                 };
             if !safe {

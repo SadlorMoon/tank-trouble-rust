@@ -10,7 +10,7 @@ use tank_core::{
     TankSnapshot, ToroPhase, WallHitQuery,
 };
 
-use crate::motion::{clear, delta, distance, dot, offset, Motion, ProbeWalls, MANEUVERS};
+use crate::motion::{clear, delta, distance, dot, offset, Motion, MANEUVERS};
 use crate::navigation::Navigation;
 use crate::trajectory::{trace_threat, FlightLine, DODGE_TICKS, FRAG_RANGE};
 
@@ -31,7 +31,7 @@ pub(crate) enum Dodge {
 
 pub(crate) fn laika_dodge(
     maze: &Maze,
-    walls: &ProbeWalls,
+    walls: &(impl WallHitQuery + ?Sized),
     navigation: &mut Navigation,
     snapshot: &RenderSnapshot,
     tank: &TankSnapshot,
@@ -186,7 +186,7 @@ pub(crate) fn laika_dodge(
 #[allow(clippy::too_many_arguments)]
 fn dodge_flights(
     maze: &Maze,
-    walls: &ProbeWalls,
+    walls: &(impl WallHitQuery + ?Sized),
     navigation: &mut Navigation,
     tank: &TankSnapshot,
     start: Cell,
@@ -277,7 +277,11 @@ fn projection(position: Point, origin: Point, velocity: Point) -> f64 {
         / (velocity.x * velocity.x + velocity.y * velocity.y)
 }
 
-pub(crate) fn sampled_clear(walls: &ProbeWalls, from: Point, to: Point) -> bool {
+pub(crate) fn sampled_clear(
+    walls: &(impl WallHitQuery + ?Sized),
+    from: Point,
+    to: Point,
+) -> bool {
     let range = distance(from, to);
     let direction = delta(to, from);
     !(1..=range.ceil() as usize).any(|i| {
@@ -287,7 +291,7 @@ pub(crate) fn sampled_clear(walls: &ProbeWalls, from: Point, to: Point) -> bool 
 }
 
 fn first_bounce(
-    walls: &ProbeWalls,
+    walls: &(impl WallHitQuery + ?Sized),
     mut point: Point,
     mut step: Point,
     substeps: usize,
@@ -301,7 +305,11 @@ fn first_bounce(
     None
 }
 
-pub(crate) fn advance_sample(walls: &ProbeWalls, point: &mut Point, velocity: &mut Point) -> bool {
+pub(crate) fn advance_sample(
+    walls: &(impl WallHitQuery + ?Sized),
+    point: &mut Point,
+    velocity: &mut Point,
+) -> bool {
     let next = offset(*point, *velocity, 1.0);
     if !walls.hit_wall(next.x, next.y) {
         *point = next;
