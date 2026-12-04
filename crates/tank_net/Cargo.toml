@@ -1,0 +1,7 @@
+[package]
+name = "tank_net"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tank_core = { path = "../tank_core" }

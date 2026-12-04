@@ -1,0 +1,787 @@
+//! 纯净 4399 v4.0 跨平台二进制联机协议（零外部依赖，完整兼容 Native 与 wasm32）。
+
+#![forbid(unsafe_code)]
+
+use std::fmt;
+
+use tank_core::{
+    BattleOptions, BattleSettings, CrateSettings, MazeOptions, TankInput, MAX_TANKS,
+};
+
+pub const PROTOCOL_MAGIC: [u8; 2] = *b"TT";
+pub const NET_PROTOCOL_VERSION: u8 = 1;
+pub const DEFAULT_SERVER_PORT: u16 = 18080;
+
+#[inline]
+pub const fn encode_input_byte(input: TankInput) -> u8 {
+    (input.forward as u8)
+        | ((input.backward as u8) << 1)
+        | ((input.left as u8) << 2)
+        | ((input.right as u8) << 3)
+        | ((input.fire as u8) << 4)
+}
+
+#[inline]
+pub const fn decode_input_byte(byte: u8) -> TankInput {
+    TankInput {
+        forward: (byte & 1) != 0,
+        backward: (byte & 2) != 0,
+        left: (byte & 4) != 0,
+        right: (byte & 8) != 0,
+        fire: (byte & 16) != 0,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NetError {
+    Truncated,
+    InvalidMagic,
+    UnsupportedVersion(u8),
+    InvalidTag(u8),
+    InvalidUtf8,
+    LimitExceeded(&'static str),
+}
+
+impl fmt::Display for NetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated => write!(f, "网络帧数据截断"),
+            Self::InvalidMagic => write!(f, "网络帧魔数无效"),
+            Self::UnsupportedVersion(v) => write!(f, "不支持的网络协议版本: {v}"),
+            Self::InvalidTag(t) => write!(f, "未知消息或枚举标记: {t}"),
+            Self::InvalidUtf8 => write!(f, "字符串 UTF-8 解码失败"),
+            Self::LimitExceeded(ctx) => write!(f, "字段超出安全长度上限: {ctx}"),
+        }
+    }
+}
+
+impl std::error::Error for NetError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SeatRole {
+    Human = 0,
+    BotBridge = 1,
+    ServerLaika = 2,
+    Spectator = 3,
+}
+
+impl SeatRole {
+    fn from_u8(v: u8) -> Result<Self, NetError> {
+        match v {
+            0 => Ok(Self::Human),
+            1 => Ok(Self::BotBridge),
+            2 => Ok(Self::ServerLaika),
+            3 => Ok(Self::Spectator),
+            _ => Err(NetError::InvalidTag(v)),
+        }
+    }
+}
+
+/// 纯 4399 房间配置（仅包含原版 4399 参数）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoomConfig {
+    pub max_tanks: u8,
+    pub max_bullets: u8,
+    pub use_smooth_collision: bool,
+    pub crate_max: u8,
+    pub crate_interval_mult: f64,
+}
+
+impl Default for RoomConfig {
+    fn default() -> Self {
+        Self {
+            max_tanks: 4,
+            max_bullets: 5,
+            use_smooth_collision: true,
+            crate_max: 3,
+            crate_interval_mult: 1.0,
+        }
+    }
+}
+
+impl RoomConfig {
+    pub fn to_battle_options(self) -> BattleOptions {
+        BattleSettings {
+            max_bullets: usize::from(self.max_bullets.min(10)),
+            use_smooth_collision: self.use_smooth_collision,
+        }
+        .with_crates(CrateSettings::new(
+            usize::from(self.crate_max.min(10)),
+            self.crate_interval_mult,
+        ))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LobbySeat {
+    pub slot: u8,
+    pub occupied: bool,
+    pub connected: bool,
+    pub role: SeatRole,
+    pub ready: bool,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MatchStartInfo {
+    pub seed: u64,
+    pub tank_count: u8,
+    pub fixed_maze: Option<MazeOptions>,
+    pub options: BattleOptions,
+    pub seat_names: Vec<String>,
+    pub your_slot: Option<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TickFrame {
+    pub tick: u64,
+    pub inputs: Vec<u8>,
+    pub server_checksum: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HostAction {
+    StartMatch { seed: Option<u64> },
+    AddLaika,
+    RemoveLaika,
+    RestartRound,
+    SetConfig(RoomConfig),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClientMsg {
+    JoinRoom {
+        room_id: String,
+        player_name: String,
+        role: SeatRole,
+        reconnect_token: Option<u64>,
+    },
+    SetReady {
+        ready: bool,
+    },
+    HostCommand(HostAction),
+    InputTick {
+        tick: u64,
+        input_byte: u8,
+        client_checksum: Option<u64>,
+    },
+    RequestSnapshot {
+        from_tick: u64,
+    },
+    Ping {
+        client_time_ms: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ServerMsg {
+    Welcome {
+        client_id: u32,
+        reconnect_token: u64,
+        your_slot: Option<u8>,
+        is_host: bool,
+        room_id: String,
+        config: RoomConfig,
+        seats: Vec<LobbySeat>,
+    },
+    LobbyUpdate {
+        host_slot: Option<u8>,
+        config: RoomConfig,
+        seats: Vec<LobbySeat>,
+    },
+    MatchStart(MatchStartInfo),
+    TickBroadcast(TickFrame),
+    StateSnapshot {
+        tick: u64,
+        state_bytes: Vec<u8>,
+    },
+    Pong {
+        client_time_ms: u64,
+        server_tick: u64,
+    },
+    Error {
+        code: u16,
+        message: String,
+    },
+}
+
+struct Writer {
+    buf: Vec<u8>,
+}
+
+impl Writer {
+    fn new(cap: usize, tag: u8) -> Self {
+        let mut buf = Vec::with_capacity(cap + 4);
+        buf.extend_from_slice(&PROTOCOL_MAGIC);
+        buf.push(NET_PROTOCOL_VERSION);
+        buf.push(tag);
+        Self { buf }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.buf
+    }
+
+    fn u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    fn bool(&mut self, v: bool) {
+        self.buf.push(u8::from(v));
+    }
+
+    fn u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn f64(&mut self, v: f64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn opt_slot(&mut self, slot: Option<u8>) {
+        self.u8(slot.unwrap_or(255));
+    }
+
+    fn str(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        let len = bytes.len().min(u16::MAX as usize);
+        self.u16(len as u16);
+        self.buf.extend_from_slice(&bytes[..len]);
+    }
+
+    fn room_config(&mut self, cfg: RoomConfig) {
+        self.u8(cfg.max_tanks);
+        self.u8(cfg.max_bullets);
+        self.bool(cfg.use_smooth_collision);
+        self.u8(cfg.crate_max);
+        self.f64(cfg.crate_interval_mult);
+    }
+
+    fn seats(&mut self, seats: &[LobbySeat]) {
+        let n = seats.len().min(MAX_TANKS);
+        self.u8(n as u8);
+        for s in &seats[..n] {
+            self.u8(s.slot);
+            self.bool(s.occupied);
+            self.bool(s.connected);
+            self.u8(s.role as u8);
+            self.bool(s.ready);
+            self.str(&s.name);
+        }
+    }
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn open(bytes: &'a [u8]) -> Result<(u8, Self), NetError> {
+        if bytes.len() < 4 {
+            return Err(NetError::Truncated);
+        }
+        if bytes[0..2] != PROTOCOL_MAGIC {
+            return Err(NetError::InvalidMagic);
+        }
+        if bytes[2] != NET_PROTOCOL_VERSION {
+            return Err(NetError::UnsupportedVersion(bytes[2]));
+        }
+        Ok((bytes[3], Self { bytes, pos: 4 }))
+    }
+
+    fn slice(&mut self, len: usize) -> Result<&'a [u8], NetError> {
+        if self.bytes.len().saturating_sub(self.pos) < len {
+            return Err(NetError::Truncated);
+        }
+        let out = &self.bytes[self.pos..self.pos + len];
+        self.pos += len;
+        Ok(out)
+    }
+
+    fn u8(&mut self) -> Result<u8, NetError> {
+        Ok(self.slice(1)?[0])
+    }
+
+    fn bool(&mut self) -> Result<bool, NetError> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            v => Err(NetError::InvalidTag(v)),
+        }
+    }
+
+    fn u16(&mut self) -> Result<u16, NetError> {
+        let mut a = [0u8; 2];
+        a.copy_from_slice(self.slice(2)?);
+        Ok(u16::from_le_bytes(a))
+    }
+
+    fn u32(&mut self) -> Result<u32, NetError> {
+        let mut a = [0u8; 4];
+        a.copy_from_slice(self.slice(4)?);
+        Ok(u32::from_le_bytes(a))
+    }
+
+    fn u64(&mut self) -> Result<u64, NetError> {
+        let mut a = [0u8; 8];
+        a.copy_from_slice(self.slice(8)?);
+        Ok(u64::from_le_bytes(a))
+    }
+
+    fn f64(&mut self) -> Result<f64, NetError> {
+        let mut a = [0u8; 8];
+        a.copy_from_slice(self.slice(8)?);
+        Ok(f64::from_le_bytes(a))
+    }
+
+    fn opt_slot(&mut self) -> Result<Option<u8>, NetError> {
+        let v = self.u8()?;
+        Ok((v != 255).then_some(v))
+    }
+
+    fn str(&mut self, max_len: usize) -> Result<String, NetError> {
+        let len = usize::from(self.u16()?);
+        if len > max_len {
+            return Err(NetError::LimitExceeded("string"));
+        }
+        let raw = self.slice(len)?;
+        std::str::from_utf8(raw)
+            .map(str::to_string)
+            .map_err(|_| NetError::InvalidUtf8)
+    }
+
+    fn room_config(&mut self) -> Result<RoomConfig, NetError> {
+        Ok(RoomConfig {
+            max_tanks: self.u8()?,
+            max_bullets: self.u8()?,
+            use_smooth_collision: self.bool()?,
+            crate_max: self.u8()?,
+            crate_interval_mult: self.f64()?,
+        })
+    }
+
+    fn seats(&mut self) -> Result<Vec<LobbySeat>, NetError> {
+        let n = usize::from(self.u8()?);
+        if n > MAX_TANKS {
+            return Err(NetError::LimitExceeded("seats"));
+        }
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(LobbySeat {
+                slot: self.u8()?,
+                occupied: self.bool()?,
+                connected: self.bool()?,
+                role: SeatRole::from_u8(self.u8()?)?,
+                ready: self.bool()?,
+                name: self.str(64)?,
+            });
+        }
+        Ok(out)
+    }
+}
+
+impl ClientMsg {
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::JoinRoom {
+                room_id,
+                player_name,
+                role,
+                reconnect_token,
+            } => {
+                let mut w = Writer::new(48, 1);
+                w.str(room_id);
+                w.str(player_name);
+                w.u8(*role as u8);
+                w.bool(reconnect_token.is_some());
+                if let Some(tok) = *reconnect_token {
+                    w.u64(tok);
+                }
+                w.finish()
+            }
+            Self::SetReady { ready } => {
+                let mut w = Writer::new(4, 2);
+                w.bool(*ready);
+                w.finish()
+            }
+            Self::HostCommand(act) => {
+                let mut w = Writer::new(24, 3);
+                match *act {
+                    HostAction::StartMatch { seed } => {
+                        w.u8(0);
+                        w.bool(seed.is_some());
+                        if let Some(s) = seed {
+                            w.u64(s);
+                        }
+                    }
+                    HostAction::AddLaika => w.u8(1),
+                    HostAction::RemoveLaika => w.u8(2),
+                    HostAction::RestartRound => w.u8(3),
+                    HostAction::SetConfig(cfg) => {
+                        w.u8(4);
+                        w.room_config(cfg);
+                    }
+                }
+                w.finish()
+            }
+            Self::InputTick {
+                tick,
+                input_byte,
+                client_checksum,
+            } => {
+                let mut w = Writer::new(24, 4);
+                w.u64(*tick);
+                w.u8(*input_byte & 0x1F);
+                w.bool(client_checksum.is_some());
+                if let Some(c) = *client_checksum {
+                    w.u64(c);
+                }
+                w.finish()
+            }
+            Self::RequestSnapshot { from_tick } => {
+                let mut w = Writer::new(12, 5);
+                w.u64(*from_tick);
+                w.finish()
+            }
+            Self::Ping { client_time_ms } => {
+                let mut w = Writer::new(12, 6);
+                w.u64(*client_time_ms);
+                w.finish()
+            }
+        }
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, NetError> {
+        let (tag, mut r) = Reader::open(bytes)?;
+        match tag {
+            1 => Ok(Self::JoinRoom {
+                room_id: r.str(64)?,
+                player_name: r.str(64)?,
+                role: SeatRole::from_u8(r.u8()?)?,
+                reconnect_token: if r.bool()? { Some(r.u64()?) } else { None },
+            }),
+            2 => Ok(Self::SetReady { ready: r.bool()? }),
+            3 => {
+                let act = match r.u8()? {
+                    0 => HostAction::StartMatch {
+                        seed: if r.bool()? { Some(r.u64()?) } else { None },
+                    },
+                    1 => HostAction::AddLaika,
+                    2 => HostAction::RemoveLaika,
+                    3 => HostAction::RestartRound,
+                    4 => HostAction::SetConfig(r.room_config()?),
+                    v => return Err(NetError::InvalidTag(v)),
+                };
+                Ok(Self::HostCommand(act))
+            }
+            4 => Ok(Self::InputTick {
+                tick: r.u64()?,
+                input_byte: r.u8()? & 0x1F,
+                client_checksum: if r.bool()? { Some(r.u64()?) } else { None },
+            }),
+            5 => Ok(Self::RequestSnapshot { from_tick: r.u64()? }),
+            6 => Ok(Self::Ping {
+                client_time_ms: r.u64()?,
+            }),
+            v => Err(NetError::InvalidTag(v)),
+        }
+    }
+}
+
+impl ServerMsg {
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::Welcome {
+                client_id,
+                reconnect_token,
+                your_slot,
+                is_host,
+                room_id,
+                config,
+                seats,
+            } => {
+                let mut w = Writer::new(128, 1);
+                w.u32(*client_id);
+                w.u64(*reconnect_token);
+                w.opt_slot(*your_slot);
+                w.bool(*is_host);
+                w.str(room_id);
+                w.room_config(*config);
+                w.seats(seats);
+                w.finish()
+            }
+            Self::LobbyUpdate {
+                host_slot,
+                config,
+                seats,
+            } => {
+                let mut w = Writer::new(96, 2);
+                w.opt_slot(*host_slot);
+                w.room_config(*config);
+                w.seats(seats);
+                w.finish()
+            }
+            Self::MatchStart(info) => {
+                let mut w = Writer::new(128, 3);
+                w.u64(info.seed);
+                w.u8(info.tank_count);
+                w.bool(info.fixed_maze.is_some());
+                if let Some(m) = info.fixed_maze {
+                    w.u32(m.width);
+                    w.u32(m.height);
+                    w.bool(m.open_dead_ends);
+                }
+                w.u32(info.options.battle.max_bullets as u32);
+                w.bool(info.options.battle.use_smooth_collision);
+                w.u32(info.options.crates.max_crates() as u32);
+                w.f64(info.options.crates.spawn_interval_multiplier());
+                let n = info.seat_names.len().min(MAX_TANKS);
+                w.u8(n as u8);
+                for name in &info.seat_names[..n] {
+                    w.str(name);
+                }
+                w.opt_slot(info.your_slot);
+                w.finish()
+            }
+            Self::TickBroadcast(frame) => {
+                let mut w = Writer::new(24 + frame.inputs.len(), 4);
+                w.u64(frame.tick);
+                let n = frame.inputs.len().min(MAX_TANKS);
+                w.u8(n as u8);
+                for &b in &frame.inputs[..n] {
+                    w.u8(b & 0x1F);
+                }
+                w.bool(frame.server_checksum.is_some());
+                if let Some(c) = frame.server_checksum {
+                    w.u64(c);
+                }
+                w.finish()
+            }
+            Self::StateSnapshot { tick, state_bytes } => {
+                let mut w = Writer::new(16 + state_bytes.len(), 5);
+                w.u64(*tick);
+                w.u32(state_bytes.len() as u32);
+                w.buf.extend_from_slice(state_bytes);
+                w.finish()
+            }
+            Self::Pong {
+                client_time_ms,
+                server_tick,
+            } => {
+                let mut w = Writer::new(20, 6);
+                w.u64(*client_time_ms);
+                w.u64(*server_tick);
+                w.finish()
+            }
+            Self::Error { code, message } => {
+                let mut w = Writer::new(32 + message.len(), 7);
+                w.u16(*code);
+                w.str(message);
+                w.finish()
+            }
+        }
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, NetError> {
+        let (tag, mut r) = Reader::open(bytes)?;
+        match tag {
+            1 => Ok(Self::Welcome {
+                client_id: r.u32()?,
+                reconnect_token: r.u64()?,
+                your_slot: r.opt_slot()?,
+                is_host: r.bool()?,
+                room_id: r.str(64)?,
+                config: r.room_config()?,
+                seats: r.seats()?,
+            }),
+            2 => Ok(Self::LobbyUpdate {
+                host_slot: r.opt_slot()?,
+                config: r.room_config()?,
+                seats: r.seats()?,
+            }),
+            3 => {
+                let seed = r.u64()?;
+                let tank_count = r.u8()?;
+                let fixed_maze = if r.bool()? {
+                    Some(MazeOptions {
+                        width: r.u32()?,
+                        height: r.u32()?,
+                        open_dead_ends: r.bool()?,
+                    })
+                } else {
+                    None
+                };
+                let battle = BattleSettings {
+                    max_bullets: r.u32()? as usize,
+                    use_smooth_collision: r.bool()?,
+                };
+                let crates = CrateSettings::new(r.u32()? as usize, r.f64()?);
+                let name_cnt = usize::from(r.u8()?);
+                if name_cnt > MAX_TANKS {
+                    return Err(NetError::LimitExceeded("seat_names"));
+                }
+                let mut seat_names = Vec::with_capacity(name_cnt);
+                for _ in 0..name_cnt {
+                    seat_names.push(r.str(64)?);
+                }
+                let your_slot = r.opt_slot()?;
+                Ok(Self::MatchStart(MatchStartInfo {
+                    seed,
+                    tank_count,
+                    fixed_maze,
+                    options: battle.with_crates(crates),
+                    seat_names,
+                    your_slot,
+                }))
+            }
+            4 => {
+                let tick = r.u64()?;
+                let n = usize::from(r.u8()?);
+                if n > MAX_TANKS {
+                    return Err(NetError::LimitExceeded("inputs"));
+                }
+                let inputs = r.slice(n)?.to_vec();
+                let server_checksum = if r.bool()? { Some(r.u64()?) } else { None };
+                Ok(Self::TickBroadcast(TickFrame {
+                    tick,
+                    inputs,
+                    server_checksum,
+                }))
+            }
+            5 => {
+                let tick = r.u64()?;
+                let len = r.u32()? as usize;
+                if len > 2 * 1024 * 1024 {
+                    return Err(NetError::LimitExceeded("state_bytes"));
+                }
+                let state_bytes = r.slice(len)?.to_vec();
+                Ok(Self::StateSnapshot { tick, state_bytes })
+            }
+            6 => Ok(Self::Pong {
+                client_time_ms: r.u64()?,
+                server_tick: r.u64()?,
+            }),
+            7 => Ok(Self::Error {
+                code: r.u16()?,
+                message: r.str(256)?,
+            }),
+            v => Err(NetError::InvalidTag(v)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pure_4399_net_messages_round_trip_and_stay_compact() {
+        let inp = TankInput {
+            forward: true,
+            backward: false,
+            left: true,
+            right: false,
+            fire: true,
+        };
+        assert_eq!(decode_input_byte(encode_input_byte(inp)), inp);
+
+        let clients = [
+            ClientMsg::JoinRoom {
+                room_id: "room4399".into(),
+                player_name: "P1".into(),
+                role: SeatRole::Human,
+                reconnect_token: Some(0x1234_5678_9abc_def0),
+            },
+            ClientMsg::SetReady { ready: true },
+            ClientMsg::HostCommand(HostAction::StartMatch { seed: Some(42) }),
+            ClientMsg::HostCommand(HostAction::AddLaika),
+            ClientMsg::HostCommand(HostAction::RemoveLaika),
+            ClientMsg::HostCommand(HostAction::RestartRound),
+            ClientMsg::HostCommand(HostAction::SetConfig(RoomConfig::default())),
+            ClientMsg::InputTick {
+                tick: 125,
+                input_byte: encode_input_byte(inp),
+                client_checksum: Some(0xdead_beef_cafe_babe),
+            },
+            ClientMsg::RequestSnapshot { from_tick: 100 },
+            ClientMsg::Ping {
+                client_time_ms: 99999,
+            },
+        ];
+        for m in &clients {
+            let enc = m.encode();
+            assert_eq!(ClientMsg::decode(&enc).unwrap(), *m);
+        }
+
+        let tick_msg = ServerMsg::TickBroadcast(TickFrame {
+            tick: 50,
+            inputs: vec![1, 5, 16, 0],
+            server_checksum: None,
+        });
+        let tick_bytes = tick_msg.encode();
+        assert!(
+            tick_bytes.len() <= 24,
+            "4P tick broadcast must stay ultra-compact, got {} B",
+            tick_bytes.len()
+        );
+        assert_eq!(ServerMsg::decode(&tick_bytes).unwrap(), tick_msg);
+
+        let servers = [
+            ServerMsg::Welcome {
+                client_id: 7,
+                reconnect_token: 424242,
+                your_slot: Some(0),
+                is_host: true,
+                room_id: "room4399".into(),
+                config: RoomConfig::default(),
+                seats: vec![LobbySeat {
+                    slot: 0,
+                    occupied: true,
+                    connected: true,
+                    role: SeatRole::Human,
+                    ready: true,
+                    name: "P1".into(),
+                }],
+            },
+            ServerMsg::LobbyUpdate {
+                host_slot: Some(0),
+                config: RoomConfig::default(),
+                seats: vec![],
+            },
+            ServerMsg::MatchStart(MatchStartInfo {
+                seed: 2026,
+                tank_count: 3,
+                fixed_maze: Some(MazeOptions::default()),
+                options: RoomConfig::default().to_battle_options(),
+                seat_names: vec!["P1".into(), "P2".into(), "Laika".into()],
+                your_slot: Some(1),
+            }),
+            ServerMsg::StateSnapshot {
+                tick: 50,
+                state_bytes: vec![1, 2, 3, 4],
+            },
+            ServerMsg::Pong {
+                client_time_ms: 123,
+                server_tick: 50,
+            },
+            ServerMsg::Error {
+                code: 403,
+                message: "only host".into(),
+            },
+        ];
+        for m in &servers {
+            let enc = m.encode();
+            assert_eq!(ServerMsg::decode(&enc).unwrap(), *m);
+        }
+    }
+}

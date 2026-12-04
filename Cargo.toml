@@ -1,5 +1,12 @@
 [workspace]
-members = ["crates/tank_core", "crates/tank_ai", "crates/tank_debug_app", "crates/tank_parity"]
+members = [
+    "crates/tank_core",
+    "crates/tank_ai",
+    "crates/tank_net",
+    "crates/tank_server",
+    "crates/tank_debug_app",
+    "crates/tank_parity",
+]
 resolver = "2"
 
 [profile.dev]

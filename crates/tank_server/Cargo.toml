@@ -1,0 +1,12 @@
+[package]
+name = "tank_server"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tank_core = { path = "../tank_core" }
+tank_ai = { path = "../tank_ai" }
+tank_net = { path = "../tank_net" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

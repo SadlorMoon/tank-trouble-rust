@@ -6,6 +6,8 @@ edition = "2021"
 [dependencies]
 tank_ai = { path = "../tank_ai" }
 tank_core = { path = "../tank_core" }
+tank_net = { path = "../tank_net" }
+tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 minifb = { version = "0.29", default-features = false, features = ["x11"] }
 tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd", "png-format"] }
 ttf-parser = "0.25"
