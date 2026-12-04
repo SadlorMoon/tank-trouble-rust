@@ -15,6 +15,7 @@ pub mod rl_obs;
 pub mod rng;
 pub mod snapshot;
 pub mod special;
+pub(crate) mod state_codec;
 pub mod tank;
 pub mod team_ping;
 pub mod weapon;

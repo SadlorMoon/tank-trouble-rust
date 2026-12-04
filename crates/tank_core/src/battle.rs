@@ -137,6 +137,154 @@ pub struct Battle {
 }
 
 impl Battle {
+    /// 导出完整确定性二进制战场状态快照（含迷宫、RNG 状态、全部实体、武器、计时器与比分），
+    /// 供远程联机断线重连、中途观战与校验失步自愈使用。
+    pub fn to_state_bytes(&self) -> Vec<u8> {
+        use crate::state_codec::{BinWriter, STATE_MAGIC, STATE_VERSION};
+        let Self {
+            maze,
+            settings,
+            rule_profile,
+            friendly_fire,
+            round_timeout_ticks,
+            round_ticks,
+            teams,
+            tick,
+            round_number,
+            phase,
+            scores,
+            fixed_maze,
+            rng,
+            tanks,
+            bullets,
+            skid_particles,
+            crates,
+            special,
+        } = self;
+        let mut w = BinWriter::with_capacity(1024);
+        w.write_bytes(&STATE_MAGIC);
+        w.write_u8(STATE_VERSION);
+        maze.encode_state(&mut w);
+        w.write_battle_settings(*settings);
+        w.write_rule_profile(*rule_profile);
+        w.write_friendly_fire(*friendly_fire);
+        w.write_bool(round_timeout_ticks.is_some());
+        if let Some(t) = *round_timeout_ticks {
+            w.write_u32(t);
+        }
+        w.write_u32(*round_ticks);
+        w.write_u8(tanks.len() as u8);
+        for &team in teams.iter().take(tanks.len()) {
+            w.write_u8(team.unwrap_or(u8::MAX));
+        }
+        w.write_u64(*tick);
+        w.write_u64(*round_number);
+        w.write_round_phase(*phase);
+        for &score in scores.iter().take(tanks.len()) {
+            w.write_u64(score);
+        }
+        w.write_bool(fixed_maze.is_some());
+        if let Some(m) = *fixed_maze {
+            w.write_maze_options(m);
+        }
+        w.write_u64(rng.state());
+        for tank in tanks {
+            tank.encode_state(&mut w);
+        }
+        w.write_u32(bullets.len() as u32);
+        for bullet in bullets {
+            bullet.encode_state(&mut w);
+        }
+        w.write_u32(skid_particles.len() as u32);
+        for skid in skid_particles {
+            skid.encode_state(&mut w);
+        }
+        crates.encode_state(&mut w);
+        special.encode_state(&mut w);
+        w.into_bytes()
+    }
+
+    /// 从 `Battle::to_state_bytes` 导出的二进制字节流比特级精确还原完整战场状态。
+    pub fn from_state_bytes(bytes: &[u8]) -> Result<Self, String> {
+        use crate::state_codec::{BinReader, STATE_MAGIC, STATE_VERSION};
+        let mut r = BinReader::new(bytes);
+        if r.read_exact::<4>()? != STATE_MAGIC {
+            return Err("无效战场状态快照魔数".to_string());
+        }
+        let ver = r.read_u8()?;
+        if ver != STATE_VERSION {
+            return Err(format!("不支持的状态快照版本: {ver}"));
+        }
+        let maze = Maze::decode_state(&mut r)?;
+        let settings = r.read_battle_settings()?;
+        let rule_profile = r.read_rule_profile()?;
+        let friendly_fire = r.read_friendly_fire()?;
+        let round_timeout_ticks = if r.read_bool()? {
+            Some(r.read_u32()?)
+        } else {
+            None
+        };
+        let round_ticks = r.read_u32()?;
+        let tank_count = usize::from(r.read_u8()?);
+        if tank_count == 0 || tank_count > MAX_TANKS {
+            return Err(format!("状态快照坦克数量无效: {tank_count}"));
+        }
+        let mut teams = [None; MAX_TANKS];
+        for slot in teams.iter_mut().take(tank_count) {
+            let t = r.read_u8()?;
+            *slot = (t != u8::MAX).then_some(t);
+        }
+        let tick = r.read_u64()?;
+        let round_number = r.read_u64()?;
+        let phase = r.read_round_phase()?;
+        let mut scores = [0u64; MAX_TANKS];
+        for slot in scores.iter_mut().take(tank_count) {
+            *slot = r.read_u64()?;
+        }
+        let fixed_maze = if r.read_bool()? {
+            Some(r.read_maze_options()?)
+        } else {
+            None
+        };
+        let rng = SplitMix64::new(r.read_u64()?);
+        let mut tanks = Vec::with_capacity(tank_count);
+        for _ in 0..tank_count {
+            tanks.push(Tank::decode_state(&mut r)?);
+        }
+        let b_len = r.read_len(512)?;
+        let mut bullets = Vec::with_capacity(b_len);
+        for _ in 0..b_len {
+            bullets.push(Bullet::decode_state(&mut r)?);
+        }
+        let s_len = r.read_len(4096)?;
+        let mut skid_particles = Vec::with_capacity(s_len);
+        for _ in 0..s_len {
+            skid_particles.push(SkidParticle::decode_state(&mut r)?);
+        }
+        let crates = CrateSystem::decode_state(&mut r)?;
+        let special = SpecialWeapons::decode_state(&mut r, &maze, &tanks)?;
+        Ok(Self {
+            maze,
+            settings,
+            rule_profile,
+            friendly_fire,
+            round_timeout_ticks,
+            round_ticks,
+            teams,
+            tick,
+            round_number,
+            phase,
+            scores,
+            fixed_maze,
+            rng,
+            tanks,
+            bullets,
+            skid_particles,
+            crates,
+            special,
+        })
+    }
+
     /// 出生位置必须在迷宫内，位姿为有限数值，并且坦克轮廓不与墙相交。
     pub fn new(
         maze: Maze,
@@ -1308,5 +1456,59 @@ mod tests {
             duel.step(&[TankInput::default(), TankInput::default()]).unwrap();
         }
         assert!(!duel.tanks()[1].is_alive(), "ArenaBalanced Death Ray must hit point-blank");
+    }
+
+    #[test]
+    fn battle_state_bytes_round_trip_matches_future_simulation_bit_exact() {
+        let mut opts = BattleOptions::arena(6);
+        opts.teams = [
+            Some(0), Some(0), Some(0), Some(1), Some(1), Some(1),
+            None, None, None, None, None, None, None, None, None, None,
+        ];
+        let maze_opts = MazeOptions::for_arena(6);
+        let mut a = Battle::new_random_round_with_options(6, opts, Some(maze_opts), 4242).unwrap();
+        let _ = a.debug_set_weapon(0, WeaponKind::Gatling);
+        let _ = a.debug_set_weapon(1, WeaponKind::Laser);
+        let _ = a.debug_set_weapon(2, WeaponKind::Mine);
+        let _ = a.debug_set_weapon(3, WeaponKind::DeathRay);
+        let _ = a.debug_set_weapon(4, WeaponKind::RcMissile);
+        let _ = a.debug_set_weapon(5, WeaponKind::Frag);
+
+        for tick in 0..80_u32 {
+            let inputs: Vec<TankInput> = (0..6)
+                .map(|i| TankInput {
+                    forward: (tick + i as u32) % 3 != 0,
+                    backward: (tick + i as u32) % 11 == 0,
+                    left: (tick + i as u32) % 5 == 0,
+                    right: (tick + i as u32) % 7 == 0,
+                    fire: (tick % 12) == (i as u32 * 2),
+                })
+                .collect();
+            a.step(&inputs).unwrap();
+        }
+
+        let bytes = a.to_state_bytes();
+        let mut b = Battle::from_state_bytes(&bytes).expect("decode battle state bytes");
+        assert_eq!(a.state_checksum(), b.state_checksum(), "immediate checksum mismatch");
+
+        for tick in 80..180_u32 {
+            let inputs: Vec<TankInput> = (0..6)
+                .map(|i| TankInput {
+                    forward: (tick + i as u32 * 3) % 4 != 0,
+                    backward: (tick + i as u32) % 9 == 0,
+                    left: (tick + i as u32) % 6 == 0,
+                    right: (tick + i as u32) % 8 == 0,
+                    fire: (tick % 10) == (i as u32),
+                })
+                .collect();
+            let ra = a.step(&inputs).unwrap();
+            let rb = b.step(&inputs).unwrap();
+            assert_eq!(ra.hits.len(), rb.hits.len(), "hit count diverged at tick {tick}");
+            assert_eq!(
+                a.state_checksum(),
+                b.state_checksum(),
+                "checksum diverged at tick {tick}"
+            );
+        }
     }
 }

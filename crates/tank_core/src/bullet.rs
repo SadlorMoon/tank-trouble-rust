@@ -23,6 +23,33 @@ pub struct Bullet {
     deadly_delay: u32,
 }
 
+impl Bullet {
+    pub(crate) fn encode_state(&self, w: &mut crate::state_codec::BinWriter) {
+        let Self {
+            owner,
+            position,
+            step,
+            ticks_left,
+            deadly_delay,
+        } = self;
+        w.write_u8(*owner as u8);
+        w.write_point(*position);
+        w.write_point(*step);
+        w.write_u32(*ticks_left);
+        w.write_u32(*deadly_delay);
+    }
+
+    pub(crate) fn decode_state(r: &mut crate::state_codec::BinReader<'_>) -> Result<Self, String> {
+        Ok(Self {
+            owner: usize::from(r.read_u8()?),
+            position: r.read_point()?,
+            step: r.read_point()?,
+            ticks_left: r.read_u32()?,
+            deadly_delay: r.read_u32()?,
+        })
+    }
+}
+
 pub(crate) fn muzzle(tank: &Tank, scale: f64) -> Point {
     tank.pose()
         .position

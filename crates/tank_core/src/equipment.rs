@@ -113,6 +113,120 @@ pub(crate) enum Equipment {
 }
 
 impl Equipment {
+    pub(crate) fn encode_state(&self, w: &mut crate::state_codec::BinWriter) {
+        match *self {
+            Self::None => w.write_u8(0),
+            Self::ElToro(ElToro {
+                phase,
+                impacts,
+                horns,
+                trail_edge,
+            }) => {
+                w.write_u8(1);
+                match phase {
+                    ToroPhase::Ready => {
+                        w.write_u8(0);
+                        w.write_u32(0);
+                    }
+                    ToroPhase::Charging { ticks_left } => {
+                        w.write_u8(1);
+                        w.write_u32(ticks_left);
+                    }
+                    ToroPhase::Running { ticks_left } => {
+                        w.write_u8(2);
+                        w.write_u32(ticks_left);
+                    }
+                }
+                w.write_u32(impacts);
+                w.write_bool(horns.is_some());
+                if let Some([a, b]) = horns {
+                    w.write_point(a);
+                    w.write_point(b);
+                }
+                w.write_bool(trail_edge.is_some());
+                if let Some([a, b]) = trail_edge {
+                    w.write_point(a);
+                    w.write_point(b);
+                }
+            }
+            Self::Shield(Shield {
+                size,
+                drawn_size,
+                target_size,
+                phase,
+                impacts,
+            }) => {
+                w.write_u8(2);
+                w.write_f64(size);
+                w.write_f64(drawn_size);
+                w.write_f64(target_size);
+                w.write_u32(phase);
+                for imp in impacts {
+                    w.write_bool(imp.is_some());
+                    if let Some(ShieldImpact { offset, age }) = imp {
+                        w.write_point(offset);
+                        w.write_u32(age);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn decode_state(r: &mut crate::state_codec::BinReader<'_>) -> Result<Self, String> {
+        match r.read_u8()? {
+            0 => Ok(Self::None),
+            1 => {
+                let ptag = r.read_u8()?;
+                let ticks_left = r.read_u32()?;
+                let phase = match ptag {
+                    0 => ToroPhase::Ready,
+                    1 => ToroPhase::Charging { ticks_left },
+                    2 => ToroPhase::Running { ticks_left },
+                    v => return Err(format!("未知蛮牛阶段: {v}")),
+                };
+                let impacts = r.read_u32()?;
+                let horns = if r.read_bool()? {
+                    Some([r.read_point()?, r.read_point()?])
+                } else {
+                    None
+                };
+                let trail_edge = if r.read_bool()? {
+                    Some([r.read_point()?, r.read_point()?])
+                } else {
+                    None
+                };
+                Ok(Self::ElToro(ElToro {
+                    phase,
+                    impacts,
+                    horns,
+                    trail_edge,
+                }))
+            }
+            2 => {
+                let size = r.read_f64()?;
+                let drawn_size = r.read_f64()?;
+                let target_size = r.read_f64()?;
+                let phase = r.read_u32()?;
+                let mut impacts = [None; SHIELD_MAX_IMPACTS];
+                for slot in &mut impacts {
+                    if r.read_bool()? {
+                        let offset = r.read_point()?;
+                        let age = r.read_u32()?;
+                        *slot = Some(ShieldImpact { offset, age });
+                    }
+                }
+                Ok(Self::Shield(Shield {
+                    size,
+                    drawn_size,
+                    target_size,
+                    phase,
+                    impacts,
+                }))
+            }
+            v => Err(format!("未知装备编号: {v}")),
+        }
+    }
+
     pub(crate) fn new(kind: Option<EquipmentKind>) -> Self {
         match kind {
             None => Self::None,

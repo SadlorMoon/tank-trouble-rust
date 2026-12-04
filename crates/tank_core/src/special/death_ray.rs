@@ -27,6 +27,64 @@ pub(super) struct DeathRay {
 }
 
 impl DeathRay {
+    pub(super) fn encode_state(&self, w: &mut crate::state_codec::BinWriter) {
+        let Self {
+            view,
+            heading,
+            bounds: _,
+        } = self;
+        w.write_u8(view.owner as u8);
+        w.write_point(view.origin);
+        w.write_u32(view.warmup_left);
+        w.write_u32(view.active_left);
+        w.write_f64(view.charge_radius);
+        w.write_f64(view.thickness);
+        w.write_u32(view.points.len() as u32);
+        for &p in &view.points {
+            w.write_point(p);
+        }
+        w.write_point(*heading);
+    }
+
+    pub(super) fn decode_state(r: &mut crate::state_codec::BinReader<'_>) -> Result<Self, String> {
+        let owner = usize::from(r.read_u8()?);
+        let origin = r.read_point()?;
+        let warmup_left = r.read_u32()?;
+        let active_left = r.read_u32()?;
+        let charge_radius = r.read_f64()?;
+        let thickness = r.read_f64()?;
+        let plen = r.read_len(4096)?;
+        let mut points = Vec::with_capacity(plen);
+        for _ in 0..plen {
+            points.push(r.read_point()?);
+        }
+        let heading = r.read_point()?;
+        let bounds = points.first().copied().map(|first| {
+            let mut min = first;
+            let mut max = first;
+            for &p in &points[1..] {
+                min.x = min.x.min(p.x);
+                min.y = min.y.min(p.y);
+                max.x = max.x.max(p.x);
+                max.y = max.y.max(p.y);
+            }
+            Aabb::new(min, max)
+        });
+        Ok(Self {
+            view: DeathRaySnapshot {
+                owner,
+                origin,
+                warmup_left,
+                active_left,
+                charge_radius,
+                thickness,
+                points,
+            },
+            heading,
+            bounds,
+        })
+    }
+
     pub(super) fn new(tank: &Tank, maze: &Maze) -> Self {
         Self {
             view: DeathRaySnapshot {

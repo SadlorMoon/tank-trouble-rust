@@ -87,6 +87,29 @@ impl SkidEffects<'_> {
 }
 
 impl SkidParticle {
+    pub(crate) fn encode_state(&self, w: &mut crate::state_codec::BinWriter) {
+        let Self { alpha, rubble } = self;
+        w.write_f64(*alpha);
+        w.write_bool(rubble.is_some());
+        if let Some(SkidRubble { position, velocity }) = rubble {
+            w.write_point(*position);
+            w.write_point(*velocity);
+        }
+    }
+
+    pub(crate) fn decode_state(r: &mut crate::state_codec::BinReader<'_>) -> Result<Self, String> {
+        let alpha = r.read_f64()?;
+        let rubble = if r.read_bool()? {
+            Some(SkidRubble {
+                position: r.read_point()?,
+                velocity: r.read_point()?,
+            })
+        } else {
+            None
+        };
+        Ok(Self { alpha, rubble })
+    }
+
     pub(crate) fn advance(&mut self, walls: &impl WallHitQuery, rng: &mut impl GameRng) -> bool {
         if let Some(rubble) = &mut self.rubble {
             if rubble.velocity.x < 0.5 && rubble.velocity.y < 0.5 {
@@ -392,6 +415,58 @@ impl Tank {
             alive: true,
             trigger_pressed: false,
         }
+    }
+
+    pub(crate) fn encode_state(&self, w: &mut crate::state_codec::BinWriter) {
+        let Self {
+            id,
+            scale,
+            pose,
+            cached_right: _,
+            movement_origin,
+            weapon,
+            equipment,
+            mines_left,
+            missile_launched,
+            alive,
+            trigger_pressed,
+        } = self;
+        w.write_u8(*id as u8);
+        w.write_f64(*scale);
+        w.write_pose(*pose);
+        w.write_pose(*movement_origin);
+        w.write_weapon(*weapon);
+        equipment.encode_state(w);
+        w.write_u32(*mines_left);
+        w.write_bool(*missile_launched);
+        w.write_bool(*alive);
+        w.write_bool(*trigger_pressed);
+    }
+
+    pub(crate) fn decode_state(r: &mut crate::state_codec::BinReader<'_>) -> Result<Self, String> {
+        let id = usize::from(r.read_u8()?);
+        let scale = r.read_f64()?;
+        let pose = r.read_pose()?;
+        let movement_origin = r.read_pose()?;
+        let weapon = r.read_weapon()?;
+        let equipment = Equipment::decode_state(r)?;
+        let mines_left = r.read_u32()?;
+        let missile_launched = r.read_bool()?;
+        let alive = r.read_bool()?;
+        let trigger_pressed = r.read_bool()?;
+        Ok(Self {
+            id,
+            scale,
+            pose,
+            cached_right: right_from_angle_deg(pose.angle_deg),
+            movement_origin,
+            weapon,
+            equipment,
+            mines_left,
+            missile_launched,
+            alive,
+            trigger_pressed,
+        })
     }
 
     #[inline]

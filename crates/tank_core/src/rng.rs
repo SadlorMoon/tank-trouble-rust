@@ -20,6 +20,10 @@ impl SplitMix64 {
         Self { state: seed }
     }
 
+    pub(crate) const fn state(&self) -> u64 {
+        self.state
+    }
+
     fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut value = self.state;

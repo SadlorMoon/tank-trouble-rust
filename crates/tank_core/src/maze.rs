@@ -604,6 +604,30 @@ impl Maze {
         Ok(Self::from_grid(grid))
     }
 
+    pub(crate) fn encode_state(&self, w: &mut crate::state_codec::BinWriter) {
+        w.write_u32(self.grid.size.width);
+        w.write_u32(self.grid.size.height);
+        for p in &self.grid.passages {
+            let bits = u8::from(p.east) | (u8::from(p.south) << 1);
+            w.write_u8(bits);
+        }
+    }
+
+    pub(crate) fn decode_state(r: &mut crate::state_codec::BinReader<'_>) -> Result<Self, String> {
+        let width = r.read_u32()?;
+        let height = r.read_u32()?;
+        if width == 0 || height == 0 || width > 64 || height > 64 {
+            return Err(format!("无效迷宫尺寸: {width}x{height}"));
+        }
+        let mut grid = Grid::closed(width, height).map_err(|e| e.to_string())?;
+        for slot in &mut grid.passages {
+            let bits = r.read_u8()?;
+            slot.east = (bits & 1) != 0;
+            slot.south = (bits & 2) != 0;
+        }
+        Ok(Self::from_grid(grid))
+    }
+
     fn from_grid(grid: Grid) -> Self {
         let GridSize { width, height, .. } = grid.size;
         let scale = scale_for_grid(width, height).expect("网格尺寸已验证");
