@@ -12,6 +12,8 @@ pub const TICK_DURATION: Duration = Duration::from_millis(TICK_MILLIS);
 pub const MOVIEWIDTH: u32 = 692;
 pub const MOVIEHEIGHT: u32 = 480;
 pub const HEIGHTTOBOTTOM: u32 = 80;
+/// 纯 4399 房间支持的坦克数量上限（兼容 1P/2P/3P/3v3 及最多 8 人纯 4399 对局）。
+pub const MAX_TANKS: usize = 8;
 
 /// 每格的画布单位数。任一维为零时返回 `None`。
 pub fn scale_for_grid(width: u32, height: u32) -> Option<f64> {

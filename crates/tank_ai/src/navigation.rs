@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use tank_core::{Cell, DeadEndPenalties, DistanceField, Maze};
 
 const DIRECTIONS: [(i32, i32); 8] = [
@@ -25,16 +23,21 @@ const OPENING_DIRECTIONS: [(i32, i32); 8] = [
 
 pub(crate) struct Navigation {
     maze: Maze,
+    width: usize,
     penalties: DeadEndPenalties,
-    fields: BTreeMap<(u32, u32), DistanceField>,
+    fields: Vec<Option<DistanceField>>,
 }
 
 impl Navigation {
     pub(crate) fn new(maze: &Maze) -> Self {
+        let (width, height) = maze.dimensions();
+        let width = width as usize;
+        let height = height as usize;
         Self {
             maze: maze.clone(),
+            width,
             penalties: maze.dead_end_penalties(5),
-            fields: BTreeMap::new(),
+            fields: vec![None; width * height],
         }
     }
 
@@ -42,21 +45,31 @@ impl Navigation {
         std::ptr::eq(self.maze.wall_segments(), maze.wall_segments())
     }
 
+    #[inline]
+    fn cell_index(&self, cell: Cell) -> usize {
+        cell.y as usize * self.width + cell.x as usize
+    }
+
     pub(crate) fn distance(&mut self, from: Cell, to: Cell) -> Option<f64> {
         self.field(to).distance_to(from)
     }
 
     fn field(&mut self, target: Cell) -> &DistanceField {
-        self.fields.entry((target.x, target.y)).or_insert_with(|| {
-            self.maze
-                .distances_from(target)
-                .expect("AI cells come from the maze")
-        })
+        let idx = self.cell_index(target);
+        if self.fields[idx].is_none() {
+            self.fields[idx] = Some(
+                self.maze
+                    .distances_from(target)
+                    .expect("AI cells come from the maze"),
+            );
+        }
+        self.fields[idx].as_ref().expect("distance field populated")
     }
 
     pub(crate) fn path_to(&mut self, maze: &Maze, start: Cell, target: Cell) -> Vec<Cell> {
+        let idx = self.cell_index(target);
         self.field(target);
-        let field = &self.fields[&(target.x, target.y)];
+        let field = self.fields[idx].as_ref().expect("distance field populated");
         let mut path = vec![start];
         let mut current = start;
         while let Some(remaining) = field.distance_to(current) {
@@ -115,7 +128,11 @@ impl Navigation {
         let score = |cell: Cell| {
             let distance: f64 = sources
                 .iter()
-                .filter_map(|source| self.fields[&(source.x, source.y)].distance_to(cell))
+                .filter_map(|&source| {
+                    self.fields[self.cell_index(source)]
+                        .as_ref()
+                        .and_then(|f| f.distance_to(cell))
+                })
                 .sum();
             (distance - self.penalty(cell, 0.45), distance)
         };
@@ -148,7 +165,11 @@ impl Navigation {
         let score = |cell: Cell| {
             sources
                 .iter()
-                .filter_map(|source| self.fields[&(source.x, source.y)].distance_to(cell))
+                .filter_map(|&source| {
+                    self.fields[self.cell_index(source)]
+                        .as_ref()
+                        .and_then(|f| f.distance_to(cell))
+                })
                 .sum::<f64>()
                 - self.penalty(cell, f64::from(u8::from(avoid_dead_ends)))
         };
@@ -171,6 +192,7 @@ impl Navigation {
         path
     }
 
+    #[inline]
     fn penalty(&self, cell: Cell, weight: f64) -> f64 {
         f64::from(self.penalties.penalty_at(cell).unwrap_or(0)) * weight
     }

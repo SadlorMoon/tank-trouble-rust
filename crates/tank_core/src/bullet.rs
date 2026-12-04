@@ -86,7 +86,11 @@ pub(crate) fn first_contact(
         .filter(|tank| tank.is_alive())
         .filter_map(|tank| {
             let victim = tank.id();
-            let equipment = repulsion(tank, from, delta, scale);
+            let equipment = if tank.equipment().is_some() {
+                repulsion(tank, from, delta, scale)
+            } else {
+                None
+            };
             let skip_hull = victim == shot.owner
                 && (tank.equipment.protects_owner()
                     || (shot.leaving_muzzle && tank.contains(from)));
@@ -180,6 +184,31 @@ pub(crate) fn hit_tanks_at(
 }
 
 impl Bullet {
+    pub(crate) fn encode_state(&self, w: &mut crate::state_codec::BinWriter) {
+        let Self {
+            owner,
+            position,
+            step,
+            ticks_left,
+            deadly_delay,
+        } = self;
+        w.write_u8(*owner as u8);
+        w.write_point(*position);
+        w.write_point(*step);
+        w.write_u32(*ticks_left);
+        w.write_u32(*deadly_delay);
+    }
+
+    pub(crate) fn decode_state(r: &mut crate::state_codec::BinReader<'_>) -> Result<Self, String> {
+        Ok(Self {
+            owner: usize::from(r.read_u8()?),
+            position: r.read_point()?,
+            step: r.read_point()?,
+            ticks_left: r.read_u32()?,
+            deadly_delay: r.read_u32()?,
+        })
+    }
+
     pub const fn owner(&self) -> TankId {
         self.owner
     }
@@ -213,7 +242,7 @@ impl Bullet {
         let mut leaving_muzzle = self.ticks_left == BULLET_LIFETIME;
         for _ in 0..BULLET_SUBSTEPS {
             leaving_muzzle &= bounce_step(maze, &mut self.position, &mut self.step).is_none();
-            for tank in tanks.iter_mut().filter(|tank| tank.is_alive()) {
+            for tank in tanks.iter_mut().filter(|tank| tank.is_alive() && tank.equipment().is_some()) {
                 // A time of zero means the current point is already in the equipment's shape.
                 if let Some((_, normal)) = repulsion(tank, self.position, self.step, maze.scale())
                     .filter(|(time, _)| *time == 0.0)

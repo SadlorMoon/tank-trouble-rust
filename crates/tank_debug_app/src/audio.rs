@@ -1490,6 +1490,9 @@ pub fn observe_battle_audio(
     if engine.status() == QueueStatus::Disabled {
         return QueueStatus::Disabled;
     }
+    if engine.is_muted() {
+        return QueueStatus::Accepted;
+    }
     engine
         .backend
         .submit(&engine.tracker.observe(before, after, inputs))

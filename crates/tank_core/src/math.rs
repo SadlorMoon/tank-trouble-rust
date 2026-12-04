@@ -5,7 +5,7 @@ pub(crate) const AS1_WEAPON_PI: f64 = 3_141_593.0 / 1_000_000.0;
 
 pub(crate) fn as1_weapon_direction(rotation: f64) -> Point {
     let angle = (rotation - 90.0) * AS1_WEAPON_PI / 180.0;
-    Point::new(angle.cos(), angle.sin())
+    Point::new(crate::det_math::cos(angle), crate::det_math::sin(angle))
 }
 
 /// X 向右，Y 向下。各点共享迷宫左上角的局部原点。
@@ -123,7 +123,7 @@ impl Aabb {
 /// 的弧度值，屏幕坐标下 `(dx, dy) = (cos θ, sin θ)`。
 pub fn direction_from_angle_deg(angle_deg: f64) -> Point {
     let radians = (angle_deg - 90.0).to_radians();
-    let (y, x) = radians.sin_cos();
+    let (y, x) = crate::det_math::sin_cos(radians);
     Point::new(x, y)
 }
 

@@ -257,9 +257,11 @@ impl SpatialWalls {
         let w = width as usize;
         let h = height as usize;
         let inv_scale = 1.0 / scale;
-        let mut buckets: Vec<Vec<Aabb>> = vec![Vec::new(); w * h];
+        let cell_count = w * h;
         let max_cx = (w - 1) as isize;
         let max_cy = (h - 1) as isize;
+
+        let mut counts = vec![0u32; cell_count];
         for wall in segments {
             let aabb = wall.bounds(half_width);
             let cx0 = ((aabb.min.x * inv_scale - 1e-9).floor() as isize).clamp(0, max_cx) as usize;
@@ -269,19 +271,37 @@ impl SpatialWalls {
             for cy in cy0..=cy1 {
                 let row = cy * w;
                 for cx in cx0..=cx1 {
-                    buckets[row + cx].push(aabb);
+                    counts[row + cx] += 1;
                 }
             }
         }
-        let total: usize = buckets.iter().map(Vec::len).sum();
-        let mut cells = Vec::with_capacity(w * h);
-        let mut entries = Vec::with_capacity(total);
-        for bucket in buckets {
-            let start = entries.len() as u32;
-            let len = bucket.len() as u16;
-            entries.extend(bucket);
-            cells.push((start, len));
+
+        let mut cells = Vec::with_capacity(cell_count);
+        let mut cursor = 0u32;
+        for &len in &counts {
+            cells.push((cursor, len as u16));
+            cursor += len;
         }
+        let mut offsets: Vec<u32> = cells.iter().map(|&(start, _)| start).collect();
+        let zero = Aabb::new(Point::new(0.0, 0.0), Point::new(0.0, 0.0));
+        let mut entries = vec![zero; cursor as usize];
+
+        for wall in segments {
+            let aabb = wall.bounds(half_width);
+            let cx0 = ((aabb.min.x * inv_scale - 1e-9).floor() as isize).clamp(0, max_cx) as usize;
+            let cx1 = ((aabb.max.x * inv_scale + 1e-9).floor() as isize).clamp(0, max_cx) as usize;
+            let cy0 = ((aabb.min.y * inv_scale - 1e-9).floor() as isize).clamp(0, max_cy) as usize;
+            let cy1 = ((aabb.max.y * inv_scale + 1e-9).floor() as isize).clamp(0, max_cy) as usize;
+            for cy in cy0..=cy1 {
+                let row = cy * w;
+                for cx in cx0..=cx1 {
+                    let slot = offsets[row + cx] as usize;
+                    entries[slot] = aabb;
+                    offsets[row + cx] += 1;
+                }
+            }
+        }
+
         Self {
             width: w,
             height: h,
@@ -314,6 +334,35 @@ impl SpatialWalls {
         self.cell_aabbs(cx, cy)
             .iter()
             .any(|aabb| aabb.contains(point))
+    }
+
+    #[inline]
+    fn box_clear(&self, center: Point, half_extent: f64) -> bool {
+        if !center.x.is_finite() || !center.y.is_finite() {
+            return false;
+        }
+        let min_x = center.x - half_extent;
+        let max_x = center.x + half_extent;
+        let min_y = center.y - half_extent;
+        let max_y = center.y + half_extent;
+        let cx0 = self.cell_coord(min_x, self.width);
+        let cx1 = self.cell_coord(max_x, self.width);
+        let cy0 = self.cell_coord(min_y, self.height);
+        let cy1 = self.cell_coord(max_y, self.height);
+        for cy in cy0..=cy1 {
+            for cx in cx0..=cx1 {
+                for aabb in self.cell_aabbs(cx, cy) {
+                    if max_x >= aabb.min.x
+                        && min_x <= aabb.max.x
+                        && max_y >= aabb.min.y
+                        && min_y <= aabb.max.y
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     fn first_entry(&self, from: Point, delta: Point) -> Option<SegmentEntry> {
@@ -413,6 +462,7 @@ impl DistanceField {
     }
 
     /// 距离以格为单位。不可达或越界的目标返回 `None`。
+    #[inline]
     pub fn distance_to(&self, cell: Cell) -> Option<f64> {
         let distance = self.distances[self.size.index(cell)?];
         distance.is_finite().then_some(distance)
@@ -505,6 +555,31 @@ impl Maze {
         let mut grid = Grid::closed(width, height)?;
         for &(from, to) in passages {
             grid.open(from, to)?;
+        }
+        Ok(Self::from_grid(grid))
+    }
+
+    pub(crate) fn encode_state(&self, w: &mut crate::state_codec::BinWriter) {
+        w.write_u32(self.grid.size.width);
+        w.write_u32(self.grid.size.height);
+        for p in &self.grid.passages {
+            let bits = u8::from(p.east) | (u8::from(p.south) << 1);
+            w.write_u8(bits);
+        }
+    }
+
+    pub(crate) fn decode_state(r: &mut crate::state_codec::BinReader<'_>) -> Result<Self, String> {
+        let width = r.read_u32()?;
+        let height = r.read_u32()?;
+        let total = u64::from(width) * u64::from(height);
+        if width == 0 || height == 0 || width > 256 || height > 256 || total > 4096 {
+            return Err(format!("无效迷宫尺寸: {width}x{height}"));
+        }
+        let mut grid = Grid::closed(width, height).map_err(|e| e.to_string())?;
+        for slot in &mut grid.passages {
+            let bits = r.read_u8()?;
+            slot.east = (bits & 1) != 0;
+            slot.south = (bits & 2) != 0;
         }
         Ok(Self::from_grid(grid))
     }
@@ -837,6 +912,12 @@ impl Maze {
         self.logical_walls()
             .first_entry(from, to.offset(from, -1.0))
             .map(|entry| entry.time)
+    }
+
+    /// 判断以 `center` 为中心、半边长为 `half_extent` 的轴对齐正方形是否不与任何逻辑墙体相交。
+    #[inline]
+    pub fn box_clear(&self, center: Point, half_extent: f64) -> bool {
+        self.logical_spatial.box_clear(center, half_extent)
     }
 
     pub(crate) fn logical_walls(&self) -> WallGeometry<'_> {
@@ -1179,6 +1260,21 @@ mod tests {
                     });
                 }
                 assert_eq!(maze.logical_walls().first_entry(from, delta), expected);
+            }
+            for _ in 0..500 {
+                let center = Point::new(
+                    rng.rand_01() * (span_x + 20.0) - 10.0,
+                    rng.rand_01() * (span_y + 20.0) - 10.0,
+                );
+                let half_ext = rng.rand_01() * maze.scale() * 0.4;
+                let expected_clear = !maze.walls.iter().any(|w| {
+                    let aabb = w.bounds(half);
+                    center.x + half_ext >= aabb.min.x
+                        && center.x - half_ext <= aabb.max.x
+                        && center.y + half_ext >= aabb.min.y
+                        && center.y - half_ext <= aabb.max.y
+                });
+                assert_eq!(maze.box_clear(center, half_ext), expected_clear);
             }
         }
     }

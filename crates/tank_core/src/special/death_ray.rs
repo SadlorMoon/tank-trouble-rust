@@ -23,9 +23,71 @@ pub struct DeathRaySnapshot {
 pub(super) struct DeathRay {
     view: DeathRaySnapshot,
     heading: Point,
+    bounds: Option<Aabb>,
 }
 
 impl DeathRay {
+    pub(super) fn encode_state(&self, w: &mut crate::state_codec::BinWriter) {
+        let Self {
+            view,
+            heading,
+            bounds: _,
+        } = self;
+        w.write_u8(view.owner as u8);
+        w.write_point(view.origin);
+        w.write_u32(view.warmup_left);
+        w.write_u32(view.active_left);
+        w.write_f64(view.charge_radius);
+        w.write_f64(view.thickness);
+        w.write_u32(view.points.len() as u32);
+        for &p in &view.points {
+            w.write_point(p);
+        }
+        w.write_point(*heading);
+    }
+
+    pub(super) fn decode_state(r: &mut crate::state_codec::BinReader<'_>) -> Result<Self, String> {
+        let owner = usize::from(r.read_u8()?);
+        let origin = r.read_point()?;
+        let warmup_left = r.read_u32()?;
+        let active_left = r.read_u32()?;
+        let charge_radius = r.read_f64()?;
+        let thickness = r.read_f64()?;
+        let plen = r.read_len(4096)?;
+        let mut points = Vec::with_capacity(plen);
+        for _ in 0..plen {
+            points.push(r.read_point()?);
+        }
+        let heading = r.read_point()?;
+        let bounds = Self::compute_bounds(&points);
+        Ok(Self {
+            view: DeathRaySnapshot {
+                owner,
+                origin,
+                warmup_left,
+                active_left,
+                charge_radius,
+                thickness,
+                points,
+            },
+            heading,
+            bounds,
+        })
+    }
+
+    fn compute_bounds(points: &[Point]) -> Option<Aabb> {
+        let &first = points.first()?;
+        let mut min = first;
+        let mut max = first;
+        for &p in &points[1..] {
+            min.x = min.x.min(p.x);
+            min.y = min.y.min(p.y);
+            max.x = max.x.max(p.x);
+            max.y = max.y.max(p.y);
+        }
+        Some(Aabb::new(min, max))
+    }
+
     pub(super) fn new(tank: &Tank, maze: &Maze) -> Self {
         Self {
             view: DeathRaySnapshot {
@@ -38,6 +100,7 @@ impl DeathRay {
                 points: Vec::new(),
             },
             heading: tank.forward(),
+            bounds: None,
         }
     }
 
@@ -58,6 +121,7 @@ impl DeathRay {
                 return true;
             }
             ray.points = trace(maze, tanks, ray.owner, ray.origin, self.heading);
+            self.bounds = Self::compute_bounds(&ray.points);
             ray.active_left = DEATHRAYLIFETIME;
         }
         if ray.active_left == 0 {
@@ -67,23 +131,42 @@ impl DeathRay {
 
         ray.active_left -= 1;
         // Flash checks the line already drawn on the clip, then redraws at the new width.
-        let radius_squared = (ray.thickness / 2.0).powi(2);
+        let half_width = ray.thickness / 2.0;
+        let radius_squared = half_width.powi(2);
         ray.charge_radius = (ray.charge_radius - 5.0 * unit).max(0.0);
         ray.thickness = (ray.thickness + unit).min(5.0 * unit);
         if radius_squared == 0.0 {
             return true;
         }
+        let Some(bounds) = self.bounds else {
+            return true;
+        };
         for victim in 0..tanks.len() {
             if victim != ray.owner
                 && !crate::battle::same_team(tanks.len(), ray.owner, victim)
                 && tanks[victim].is_alive()
-                && tanks[victim].death_ray_probes().any(|point| {
-                    ray.points.windows(2).any(|pair| {
-                        squared_distance_to_line(pair[0], pair[1], point) <= radius_squared
-                    })
-                })
             {
-                register_hit(tanks, hits, ray.owner, victim);
+                let tank = &tanks[victim];
+                let pos = tank.pose().position;
+                let tank_bound = tank.bound_radius() + half_width;
+                if pos.x + tank_bound < bounds.min.x
+                    || pos.x - tank_bound > bounds.max.x
+                    || pos.y + tank_bound < bounds.min.y
+                    || pos.y - tank_bound > bounds.max.y
+                {
+                    continue;
+                }
+                let tank_bound_sq = tank_bound * tank_bound;
+                let probes = tank.death_ray_probes_inline();
+                let hit = ray.points.windows(2).any(|pair| {
+                    squared_distance_to_line(pair[0], pair[1], pos) <= tank_bound_sq
+                        && probes.iter().any(|&point| {
+                            squared_distance_to_line(pair[0], pair[1], point) <= radius_squared
+                        })
+                });
+                if hit {
+                    register_hit(tanks, hits, ray.owner, victim);
+                }
             }
         }
         true
@@ -121,7 +204,7 @@ impl Arc {
         });
         Self {
             target: target.map(|delta| origin.offset(delta, 1.0)),
-            angle_deg: step.y.atan2(step.x).to_degrees() + 90.0,
+            angle_deg: crate::det_math::atan2(step.y, step.x).to_degrees() + 90.0,
             turn_deg,
             samples: 0,
         }

@@ -97,6 +97,7 @@ impl Keyboard {
                     | Key::N
                     | Key::V
                     | Key::F
+                    | Key::F4
                     | Key::B
                     | Key::U
                     | Key::G

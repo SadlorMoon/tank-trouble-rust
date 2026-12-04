@@ -3,9 +3,10 @@
 use std::sync::Arc;
 
 use crate::battle::{Battle, RoundPhase};
+use crate::config::MAX_TANKS;
 use crate::math::Point;
 use crate::maze::{Maze, WallSegment};
-use crate::tank::{first_hit_with_outline, TankId, TankPose};
+use crate::tank::{first_hit_with_outline, CollisionPoints, TankId, TankPose};
 use crate::{
     AimerSnapshot, CrateSnapshot, DeathRaySnapshot, EquipmentSnapshot, LaserSnapshot, MineSnapshot,
     ProjectileSnapshot, RemoteSignalSnapshot, ToroTrail, WeaponKind,
@@ -18,7 +19,7 @@ pub struct TankSnapshot {
     pub alive: bool,
     pub score: u64,
     pub live_bullets: usize,
-    pub collision_points: Vec<Point>,
+    pub collision_points: CollisionPoints,
     pub weapon: WeaponKind,
     pub mines_left: u32,
     pub control_locked: bool,
@@ -100,71 +101,90 @@ impl RenderSnapshot {
 
     pub fn capture_battle(battle: &Battle) -> Self {
         let mut snapshot = Self::capture(battle.maze(), battle.tick());
-        snapshot.round_number = battle.round_number();
-        snapshot.phase = battle.phase();
-        if matches!(snapshot.phase, RoundPhase::Reset { .. }) {
-            return snapshot;
-        }
-        snapshot.tanks = battle
-            .tanks()
-            .iter()
-            .map(|tank| {
-                let [hull, turret] = tank.hitbox_corners();
-                TankSnapshot {
-                    id: tank.id(),
-                    pose: tank.pose(),
-                    alive: tank.is_alive(),
-                    score: battle.scores()[tank.id()],
-                    live_bullets: 0,
-                    collision_points: tank.collision_points(),
-                    weapon: tank.weapon(),
-                    mines_left: tank.mines_left,
-                    control_locked: battle.special.locks_control(tank)
-                        || (tank.is_alive() && tank.equipment_locks_control()),
-                    tank_scale: tank.tank_scale(),
-                    hull,
-                    turret,
-                    turret_profile: tank.turret_outline(),
-                }
-            })
-            .collect();
-        snapshot.bullets = battle
-            .bullets()
-            .iter()
-            .map(|bullet| BulletSnapshot {
-                owner: bullet.owner(),
-                position: bullet.position(),
-                velocity: bullet.velocity(),
-            })
-            .collect();
-        for bullet in &snapshot.bullets {
-            snapshot.tanks[bullet.owner].live_bullets += 1;
-        }
-        (snapshot.crates, snapshot.crate_weapons) = battle.crates.views().unzip();
-        snapshot.projectiles = battle.special.projectiles().collect();
-        snapshot.lasers = battle.special.lasers().collect();
-        snapshot.remote_signals = battle
-            .special
-            .remote_signals(battle.tanks(), snapshot.scale)
-            .collect();
-        snapshot.death_rays = battle.special.death_rays().cloned().collect();
-        snapshot.mines = battle.special.mines().collect();
-        snapshot.equipment = battle
-            .tanks()
-            .iter()
-            .filter(|tank| tank.is_alive())
-            .filter_map(|tank| tank.equipment.view(tank, snapshot.scale))
-            .collect();
-        snapshot.toro_trails.clone_from(&battle.special.toro_trails);
-        snapshot.aimers = battle
-            .special
-            .aiming_lines(battle.tanks())
-            .cloned()
-            .collect();
-        for owner in battle.special.live_owners() {
-            snapshot.tanks[owner].live_bullets += 1;
-        }
+        snapshot.capture_battle_into(battle);
         snapshot
+    }
+
+    /// 复用已有 `RenderSnapshot` 的所有内部 `Vec` 容量刷新当前帧快照，消除稳态堆分配。
+    pub fn capture_battle_into(&mut self, battle: &Battle) {
+        let maze = battle.maze();
+        self.tick = battle.tick();
+        self.round_number = battle.round_number();
+        self.phase = battle.phase();
+        self.dimensions = maze.dimensions();
+        self.scale = maze.scale();
+        self.wall_thickness = maze.wall_thickness();
+        if !std::ptr::eq(self.walls.as_ref(), maze.wall_segments()) {
+            self.walls = maze.shared_wall_segments();
+        }
+        self.tanks.clear();
+        self.bullets.clear();
+        self.crates.clear();
+        self.crate_weapons.clear();
+        self.projectiles.clear();
+        self.lasers.clear();
+        self.aimers.clear();
+        self.remote_signals.clear();
+        self.death_rays.clear();
+        self.mines.clear();
+        self.equipment.clear();
+        self.toro_trails.clear();
+        if matches!(self.phase, RoundPhase::Reset { .. }) {
+            return;
+        }
+        let scores = battle.scores();
+        self.tanks.extend(battle.tanks().iter().map(|tank| {
+            let [hull, turret] = tank.hitbox_corners();
+            TankSnapshot {
+                id: tank.id(),
+                pose: tank.pose(),
+                alive: tank.is_alive(),
+                score: scores[tank.id()],
+                live_bullets: 0,
+                collision_points: tank.collision_points_inline(),
+                weapon: tank.weapon(),
+                mines_left: tank.mines_left,
+                control_locked: battle.special.locks_control(tank)
+                    || (tank.is_alive() && tank.equipment_locks_control()),
+                tank_scale: tank.tank_scale(),
+                hull,
+                turret,
+                turret_profile: tank.turret_outline(),
+            }
+        }));
+        self.bullets.extend(battle.bullets().iter().map(|bullet| BulletSnapshot {
+            owner: bullet.owner(),
+            position: bullet.position(),
+            velocity: bullet.velocity(),
+        }));
+        for bullet in &self.bullets {
+            self.tanks[bullet.owner].live_bullets += 1;
+        }
+        for (crate_view, weapon) in battle.crates.views() {
+            self.crates.push(crate_view);
+            self.crate_weapons.push(weapon);
+        }
+        self.projectiles.extend(battle.special.projectiles());
+        self.lasers.extend(battle.special.lasers());
+        self.remote_signals
+            .extend(battle.special.remote_signals(battle.tanks(), self.scale));
+        self.death_rays
+            .extend(battle.special.death_rays().cloned());
+        self.mines.extend(battle.special.mines());
+        self.equipment.extend(
+            battle
+                .tanks()
+                .iter()
+                .filter(|tank| tank.is_alive())
+                .filter_map(|tank| tank.equipment.view(tank, self.scale)),
+        );
+        self.toro_trails
+            .extend_from_slice(&battle.special.toro_trails);
+        self.aimers
+            .extend(battle.special.aiming_lines(battle.tanks()).cloned());
+        for owner in battle.special.live_owners() {
+            self.tanks[owner].live_bullets += 1;
+        }
     }
 
     pub const fn tick(&self) -> u64 {
@@ -266,6 +286,325 @@ impl RenderSnapshot {
         filtered.mines.retain(|mine| mine.opacity > 0.0);
         filtered
     }
+
+    /// 计算跨平台一致的 64 位 FNV-1a 状态校验和（零堆分配），
+    /// 供远程联机服务端/客户端周期性比对失步（Desync）及回放验真。
+    pub fn state_checksum(&self) -> u64 {
+        let mut h = fnv_header(
+            self.round_number,
+            self.tick,
+            self.phase,
+            self.dimensions,
+            self.scale,
+        );
+
+        fnv_mix(&mut h, self.tanks.len() as u64);
+        for t in &self.tanks {
+            fnv_mix_tank(
+                &mut h,
+                t.id,
+                t.alive,
+                t.control_locked,
+                t.score,
+                t.weapon,
+                t.mines_left,
+                t.live_bullets,
+                t.pose,
+            );
+        }
+
+        fnv_mix(&mut h, self.bullets.len() as u64);
+        for b in &self.bullets {
+            fnv_mix_bullet(&mut h, b.owner, b.position, b.velocity);
+        }
+
+        fnv_mix(&mut h, self.projectiles.len() as u64);
+        for p in &self.projectiles {
+            fnv_mix_projectile(&mut h, p);
+        }
+
+        fnv_mix(&mut h, self.crates.len() as u64);
+        for (i, c) in self.crates.iter().enumerate() {
+            fnv_mix_crate(&mut h, c, self.crate_weapons.get(i).copied());
+        }
+
+        fnv_mix(&mut h, self.mines.len() as u64);
+        for m in &self.mines {
+            fnv_mix_mine(&mut h, m);
+        }
+
+        fnv_mix(&mut h, self.equipment.len() as u64);
+        for eq in &self.equipment {
+            fnv_mix_equipment(&mut h, eq);
+        }
+
+        fnv_mix(&mut h, self.lasers.len() as u64);
+        for l in &self.lasers {
+            fnv_mix_laser(&mut h, l.owner, &l.points);
+        }
+
+        fnv_mix(&mut h, self.death_rays.len() as u64);
+        for d in &self.death_rays {
+            fnv_mix_death_ray(&mut h, d);
+        }
+
+        h
+    }
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+#[inline]
+fn fnv_mix(h: &mut u64, v: u64) {
+    *h ^= v;
+    *h = h.wrapping_mul(FNV_PRIME);
+}
+
+#[inline]
+fn fnv_mix_f64(h: &mut u64, v: f64) {
+    // 规范化 -0.0 与 +0.0，避免符号位差异
+    let bits = if v == 0.0 { 0u64 } else { v.to_bits() };
+    fnv_mix(h, bits);
+}
+
+fn fnv_header(
+    round_number: u64,
+    tick: u64,
+    phase: RoundPhase,
+    dimensions: (u32, u32),
+    scale: f64,
+) -> u64 {
+    let mut h = FNV_OFFSET;
+    fnv_mix(&mut h, round_number);
+    fnv_mix(&mut h, tick);
+    let (phase_tag, phase_ticks) = match phase {
+        RoundPhase::Playing => (0u64, 0u64),
+        RoundPhase::Aftermath { ticks_left } => (1, u64::from(ticks_left)),
+        RoundPhase::Frozen { ticks_left } => (2, u64::from(ticks_left)),
+        RoundPhase::Reset { ticks_left } => (3, u64::from(ticks_left)),
+    };
+    fnv_mix(&mut h, phase_tag);
+    fnv_mix(&mut h, phase_ticks);
+    fnv_mix(&mut h, u64::from(dimensions.0));
+    fnv_mix(&mut h, u64::from(dimensions.1));
+    fnv_mix_f64(&mut h, scale);
+    h
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn fnv_mix_tank(
+    h: &mut u64,
+    id: TankId,
+    alive: bool,
+    control_locked: bool,
+    score: u64,
+    weapon: WeaponKind,
+    mines_left: u32,
+    live_bullets: usize,
+    pose: TankPose,
+) {
+    fnv_mix(h, id as u64);
+    fnv_mix(h, u64::from(alive));
+    fnv_mix(h, u64::from(control_locked));
+    fnv_mix(h, score);
+    fnv_mix(h, weapon as u64);
+    fnv_mix(h, u64::from(mines_left));
+    fnv_mix(h, live_bullets as u64);
+    fnv_mix_f64(h, pose.position.x);
+    fnv_mix_f64(h, pose.position.y);
+    fnv_mix_f64(h, pose.angle_deg);
+}
+
+#[inline]
+fn fnv_mix_bullet(h: &mut u64, owner: TankId, position: Point, velocity: Point) {
+    fnv_mix(h, owner as u64);
+    fnv_mix_f64(h, position.x);
+    fnv_mix_f64(h, position.y);
+    fnv_mix_f64(h, velocity.x);
+    fnv_mix_f64(h, velocity.y);
+}
+
+#[inline]
+fn fnv_mix_projectile(h: &mut u64, p: &ProjectileSnapshot) {
+    fnv_mix(h, p.owner as u64);
+    fnv_mix(h, p.kind as u64);
+    fnv_mix(h, u64::from(p.homing_active));
+    fnv_mix(h, p.homing_target.map_or(u64::MAX, |id| id as u64));
+    fnv_mix_f64(h, p.position.x);
+    fnv_mix_f64(h, p.position.y);
+    fnv_mix_f64(h, p.velocity.x);
+    fnv_mix_f64(h, p.velocity.y);
+    fnv_mix_f64(h, p.angle_deg);
+}
+
+#[inline]
+fn fnv_mix_crate(h: &mut u64, c: &CrateSnapshot, weapon: Option<WeaponKind>) {
+    fnv_mix(h, u64::from(c.landed));
+    fnv_mix(h, weapon.map_or(255u64, |w| w as u64));
+    fnv_mix_f64(h, c.position.x);
+    fnv_mix_f64(h, c.position.y);
+}
+
+#[inline]
+fn fnv_mix_mine(h: &mut u64, m: &MineSnapshot) {
+    fnv_mix(h, m.owner as u64);
+    fnv_mix(h, u64::from(m.armed));
+    fnv_mix(h, u64::from(m.settled));
+    fnv_mix(h, m.detonation_left.map_or(u64::MAX, u64::from));
+    fnv_mix_f64(h, m.position.x);
+    fnv_mix_f64(h, m.position.y);
+}
+
+#[inline]
+fn fnv_mix_equipment(h: &mut u64, eq: &EquipmentSnapshot) {
+    match *eq {
+        EquipmentSnapshot::Shield {
+            owner,
+            radius,
+            impacts_left,
+            wave_phase,
+            ..
+        } => {
+            fnv_mix(h, 1);
+            fnv_mix(h, owner as u64);
+            fnv_mix(h, impacts_left as u64);
+            fnv_mix(h, u64::from(wave_phase));
+            fnv_mix_f64(h, radius);
+        }
+        EquipmentSnapshot::ElToro {
+            owner,
+            phase,
+            impacts_left,
+            ..
+        } => {
+            fnv_mix(h, 2);
+            fnv_mix(h, owner as u64);
+            fnv_mix(h, u64::from(impacts_left));
+            let (pt, pl) = match phase {
+                crate::equipment::ToroPhase::Ready => (0u64, 0u64),
+                crate::equipment::ToroPhase::Charging { ticks_left } => (1, u64::from(ticks_left)),
+                crate::equipment::ToroPhase::Running { ticks_left } => (2, u64::from(ticks_left)),
+            };
+            fnv_mix(h, pt);
+            fnv_mix(h, pl);
+        }
+    }
+}
+
+#[inline]
+fn fnv_mix_laser(h: &mut u64, owner: TankId, points: &[Point]) {
+    fnv_mix(h, owner as u64);
+    fnv_mix(h, points.len() as u64);
+    if let Some(last) = points.last() {
+        fnv_mix_f64(h, last.x);
+        fnv_mix_f64(h, last.y);
+    }
+}
+
+#[inline]
+fn fnv_mix_death_ray(h: &mut u64, d: &DeathRaySnapshot) {
+    fnv_mix(h, d.owner as u64);
+    fnv_mix(h, u64::from(d.warmup_left));
+    fnv_mix(h, u64::from(d.active_left));
+    fnv_mix(h, d.points.len() as u64);
+}
+
+/// 直接在 `Battle` 上零堆分配计算与 `RenderSnapshot::state_checksum()` 比特一致的 64 位校验和。
+pub(crate) fn checksum_battle(battle: &Battle) -> u64 {
+    let maze = battle.maze();
+    let phase = battle.phase();
+    let scale = maze.scale();
+    let mut h = fnv_header(
+        battle.round_number(),
+        battle.tick(),
+        phase,
+        maze.dimensions(),
+        scale,
+    );
+    if matches!(phase, RoundPhase::Reset { .. }) {
+        for _ in 0..8 {
+            fnv_mix(&mut h, 0);
+        }
+        return h;
+    }
+
+    let mut live_bullets = [0usize; MAX_TANKS];
+    for b in battle.bullets() {
+        live_bullets[b.owner()] += 1;
+    }
+    for owner in battle.special.live_owners() {
+        live_bullets[owner] += 1;
+    }
+
+    let scores = battle.scores();
+    let tanks = battle.tanks();
+    fnv_mix(&mut h, tanks.len() as u64);
+    for t in tanks {
+        let control_locked =
+            battle.special.locks_control(t) || (t.is_alive() && t.equipment_locks_control());
+        fnv_mix_tank(
+            &mut h,
+            t.id(),
+            t.is_alive(),
+            control_locked,
+            scores[t.id()],
+            t.weapon(),
+            t.mines_left,
+            live_bullets[t.id()],
+            t.pose(),
+        );
+    }
+
+    let bullets = battle.bullets();
+    fnv_mix(&mut h, bullets.len() as u64);
+    for b in bullets {
+        fnv_mix_bullet(&mut h, b.owner(), b.position(), b.velocity());
+    }
+
+    let proj_count = battle.special.projectiles().count();
+    fnv_mix(&mut h, proj_count as u64);
+    for p in battle.special.projectiles() {
+        fnv_mix_projectile(&mut h, &p);
+    }
+
+    let crate_count = battle.crates.views().count();
+    fnv_mix(&mut h, crate_count as u64);
+    for (c, w) in battle.crates.views() {
+        fnv_mix_crate(&mut h, &c, Some(w));
+    }
+
+    let mine_count = battle.special.mines().count();
+    fnv_mix(&mut h, mine_count as u64);
+    for m in battle.special.mines() {
+        fnv_mix_mine(&mut h, &m);
+    }
+
+    let equip_count = tanks
+        .iter()
+        .filter(|t| t.is_alive() && t.equipment().is_some())
+        .count();
+    fnv_mix(&mut h, equip_count as u64);
+    for t in tanks.iter().filter(|t| t.is_alive()) {
+        if let Some(eq) = t.equipment.view(t, scale) {
+            fnv_mix_equipment(&mut h, &eq);
+        }
+    }
+
+    let laser_count = battle.special.lasers_ref().count();
+    fnv_mix(&mut h, laser_count as u64);
+    for (owner, points) in battle.special.lasers_ref() {
+        fnv_mix_laser(&mut h, owner, points);
+    }
+
+    let ray_count = battle.special.death_rays().count();
+    fnv_mix(&mut h, ray_count as u64);
+    for d in battle.special.death_rays() {
+        fnv_mix_death_ray(&mut h, d);
+    }
+
+    h
 }
 
 #[cfg(test)]

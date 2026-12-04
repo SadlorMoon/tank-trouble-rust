@@ -15,7 +15,7 @@ use tank_core::config::{HEIGHTTOBOTTOM, MOVIEHEIGHT, MOVIEWIDTH};
 use tank_core::{EquipmentSnapshot, Point, ProjectileKind, RenderSnapshot, TankPose};
 use tiny_skia::{
     Color, FillRule, FilterQuality, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap,
-    PixmapPaint, Rect, Stroke, Transform,
+    PixmapMut, PixmapPaint, Rect, Stroke, Transform,
 };
 
 use vfx::Vfx;
@@ -58,12 +58,32 @@ pub struct Frame {
     arena_key: Option<ArenaKey>,
     hud_cache: HudCache,
     menu_font: Option<MenuFont>,
+    sprite_scratch: Vec<u8>,
     skin: Option<Skin>,
     skin_enabled: bool,
     pixels: Vec<u32>,
     vfx: Vfx,
     #[cfg(test)]
     arena_redraws: usize,
+    pub bench_stats: Option<RenderBenchStats>,
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct RenderBenchStats {
+    pub frames: u64,
+    pub bg_copy_ns: u64,
+    pub vfx_update_ns: u64,
+    pub clouds_ns: u64,
+    pub sprites_ns: u64,
+    pub shields_ns: u64,
+    pub particles_other_ns: u64,
+    pub projectiles_ns: u64,
+    pub hud_ns: u64,
+    pub menu_ns: u64,
+    pub pack_ns: u64,
+    pub cloud_count: u64,
+    pub spark_count: u64,
+    pub proj_count: u64,
 }
 
 impl Frame {
@@ -81,12 +101,14 @@ impl Frame {
             arena_key: None,
             hud_cache,
             menu_font: None,
+            sprite_scratch: Vec::new(),
             skin_enabled: skin.is_some(),
             skin,
             pixels: Vec::new(),
             vfx: Vfx::default(),
             #[cfg(test)]
             arena_redraws: 0,
+            bench_stats: None,
         }
     }
 
@@ -113,6 +135,16 @@ impl Frame {
         if self.skin.is_some() {
             self.skin_enabled = !self.skin_enabled;
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn save_png(&self, path: &std::path::Path) -> io::Result<()> {
+        let Some(scene) = &self.scene else {
+            return Err(io::Error::other("尚无已渲染帧可导出 PNG"));
+        };
+        scene
+            .save_png(path)
+            .map_err(|e| io::Error::other(format!("保存 PNG 失败: {e}")))
     }
 
     #[allow(dead_code)]
@@ -162,20 +194,20 @@ impl Frame {
                 self.arena_redraws += 1;
             }
         }
+        let t_vfx0 = self.bench_stats.as_ref().map(|_| std::time::Instant::now());
         self.vfx.update(snapshot);
+        if let (Some(t0), Some(st)) = (t_vfx0, self.bench_stats.as_mut()) {
+            st.vfx_update_ns += t0.elapsed().as_nanos() as u64;
+        }
+        let t_bg0 = self.bench_stats.as_ref().map(|_| std::time::Instant::now());
         let (dx, dy) = self.vfx.screen_offset(arena_transform.sx);
         if (dx, dy) == (0, 0) {
             scene.data_mut().copy_from_slice(background.data());
         } else {
-            scene.fill(color(PAGE, 255));
-            scene.draw_pixmap(
-                dx,
-                dy,
-                background.as_ref(),
-                &PixmapPaint::default(),
-                Transform::identity(),
-                None,
-            );
+            blit_shifted_opaque(scene, background, dx, dy, color(PAGE, 255));
+        }
+        if let (Some(t0), Some(st)) = (t_bg0, self.bench_stats.as_mut()) {
+            st.bg_copy_ns += t0.elapsed().as_nanos() as u64;
         }
         let world_transform = arena_transform.post_translate(dx as f32, dy as f32);
         let active_skin = self.skin.as_ref().filter(|_| self.skin_enabled);
@@ -184,13 +216,16 @@ impl Frame {
             transform: world_transform,
         }
         .draw_scene(
-            &self.vfx,
+            &mut self.vfx,
+            &mut self.sprite_scratch,
+            self.bench_stats.as_mut(),
             frame,
             origin,
             show_probes,
             laika.is_some(),
             active_skin,
         );
+        let t_hud0 = self.bench_stats.as_ref().map(|_| std::time::Instant::now());
         self.hud_cache.composite(
             scene,
             transform,
@@ -207,6 +242,10 @@ impl Frame {
                 Canvas { scene, transform }.draw_laika_portrait(snapshot, skin);
             }
         }
+        if let (Some(t0), Some(st)) = (t_hud0, self.bench_stats.as_mut()) {
+            st.hud_ns += t0.elapsed().as_nanos() as u64;
+        }
+        let t_menu0 = self.bench_stats.as_ref().map(|_| std::time::Instant::now());
         if let (Some(menu), Some(font)) = (menu, self.menu_font.as_ref()) {
             MenuPainter::new(scene, font, world_transform).draw_name_tags(
                 menu,
@@ -228,17 +267,94 @@ impl Frame {
             painter.draw_mode_menu(menu);
             painter.draw_settings_panel(menu);
         }
+        if let (Some(t0), Some(st)) = (t_menu0, self.bench_stats.as_mut()) {
+            st.menu_ns += t0.elapsed().as_nanos() as u64;
+        }
 
-        self.pixels.resize(scene.pixels().len(), 0);
+        let t_pack0 = self.bench_stats.as_ref().map(|_| std::time::Instant::now());
+        self.pack_pixels(size);
+        if let (Some(t0), Some(st)) = (t_pack0, self.bench_stats.as_mut()) {
+            st.pack_ns += t0.elapsed().as_nanos() as u64;
+            st.frames += 1;
+        }
+        Ok(())
+    }
+
+    fn pack_pixels(&mut self, size: (usize, usize)) {
+        let Some(scene) = self.scene.as_ref() else {
+            return;
+        };
+        let len = scene.pixels().len();
+        if self.pixels.len() != len {
+            self.pixels.resize(len, 0);
+        }
         let (colors, []) = scene.data().as_chunks::<4>() else {
             unreachable!("an RGBA pixmap has four bytes per pixel");
         };
         for (pixel, rgba) in self.pixels.iter_mut().zip(colors) {
-            // tiny-skia stores RGBA bytes, minifb expects a packed 0x00RRGGBB.
-            *pixel = u32::from_be_bytes(*rgba) >> 8;
+            // tiny-skia stores RGBA bytes ([R, G, B, A]); minifb expects 0x00RRGGBB.
+            // Branchless u32 shuffle allows LLVM to auto-vectorize 8 pixels/iter on AVX2.
+            let v = u32::from_le_bytes(*rgba);
+            *pixel = ((v & 0x0000_00FF) << 16) | (v & 0x0000_FF00) | ((v & 0x00FF_0000) >> 16);
         }
         self.size = size;
-        Ok(())
+    }
+}
+
+fn blit_shifted_opaque(dst: &mut Pixmap, src: &Pixmap, dx: i32, dy: i32, fill: Color) {
+    let w = dst.width() as i32;
+    let h = dst.height() as i32;
+    if dx.abs() >= w || dy.abs() >= h {
+        dst.fill(fill);
+        return;
+    }
+    let px = fill.premultiply().to_color_u8();
+    let fill_bytes = [px.red(), px.green(), px.blue(), px.alpha()];
+    let w_usize = w as usize;
+    let stride = w_usize * 4;
+    let dst_data = dst.data_mut();
+    let src_data = src.data();
+
+    let (src_x0, dst_x0, copy_w) = if dx >= 0 {
+        (0usize, dx as usize, (w - dx) as usize)
+    } else {
+        ((-dx) as usize, 0usize, (w + dx) as usize)
+    };
+    let copy_bytes = copy_w * 4;
+    let (src_y0, dst_y0, copy_h) = if dy >= 0 {
+        (0usize, dy as usize, (h - dy) as usize)
+    } else {
+        ((-dy) as usize, 0usize, (h + dy) as usize)
+    };
+
+    let fill_row = |row_slice: &mut [u8]| {
+        let (chunks, []) = row_slice.as_chunks_mut::<4>() else {
+            unreachable!("row slice is a multiple of 4 bytes");
+        };
+        chunks.fill(fill_bytes);
+    };
+
+    for row in 0..dst_y0 {
+        fill_row(&mut dst_data[row * stride..(row + 1) * stride]);
+    }
+    for row in (dst_y0 + copy_h)..(h as usize) {
+        fill_row(&mut dst_data[row * stride..(row + 1) * stride]);
+    }
+    for i in 0..copy_h {
+        let d_row = (dst_y0 + i) * stride;
+        let s_row = (src_y0 + i) * stride;
+        if dst_x0 > 0 {
+            fill_row(&mut dst_data[d_row..d_row + dst_x0 * 4]);
+        }
+        let d_off = d_row + dst_x0 * 4;
+        let s_off = s_row + src_x0 * 4;
+        dst_data[d_off..d_off + copy_bytes]
+            .copy_from_slice(&src_data[s_off..s_off + copy_bytes]);
+        let right_start = d_off + copy_bytes;
+        let row_end = d_row + stride;
+        if right_start < row_end {
+            fill_row(&mut dst_data[right_start..row_end]);
+        }
     }
 }
 
@@ -337,7 +453,14 @@ struct Canvas<'a> {
 }
 
 impl Canvas<'_> {
-    fn sprite(&mut self, sprite: &Sprite, pose: TankPose, scale: f64, opacity: f64) {
+    fn sprite(
+        &mut self,
+        sprite: &Sprite,
+        pose: TankPose,
+        scale: f64,
+        opacity: f64,
+        scratch: &mut Vec<u8>,
+    ) {
         let sprite_transform = sprite.transform(
             scale as f32,
             pose.angle_deg as f32,
@@ -368,13 +491,21 @@ impl Canvas<'_> {
             if left == right || top == bottom {
                 return;
             }
-            if let Some(mut layer) = Pixmap::new(2 * (right - left), 2 * (bottom - top)) {
+            let lw = 2 * (right - left);
+            let lh = 2 * (bottom - top);
+            let bytes = (lw as usize).saturating_mul(lh as usize).saturating_mul(4);
+            if scratch.len() < bytes {
+                scratch.resize(bytes, 0);
+            }
+            scratch[..bytes].fill(0);
+            if let Some(mut layer) = PixmapMut::from_bytes(&mut scratch[..bytes], lw, lh) {
                 layer.draw_pixmap(
                     0,
                     0,
                     sprite.image.as_ref(),
                     &PixmapPaint {
                         opacity: 1.0,
+                        quality: FilterQuality::Nearest,
                         ..paint
                     },
                     transform
@@ -466,9 +597,11 @@ impl Canvas<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mines(
         &mut self,
         vfx: &Vfx,
+        scratch: &mut Vec<u8>,
         snapshot: &RenderSnapshot,
         origin: Point,
         show_probes: bool,
@@ -504,6 +637,7 @@ impl Canvas<'_> {
                     TankPose::new(center, mine.angle_deg),
                     unit * 0.25,
                     mine.opacity,
+                    scratch,
                 );
                 continue;
             }
@@ -585,9 +719,12 @@ impl Canvas<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_scene(
         &mut self,
-        vfx: &Vfx,
+        vfx: &mut Vfx,
+        scratch: &mut Vec<u8>,
+        mut bench: Option<&mut RenderBenchStats>,
         frame: RenderFrame<'_>,
         origin: Point,
         show_probes: bool,
@@ -596,7 +733,15 @@ impl Canvas<'_> {
     ) {
         let snapshot = frame.snapshot;
         let unit = snapshot.scale() / 50.0;
+        let t0 = bench.as_ref().map(|_| std::time::Instant::now());
         vfx.draw_clouds(self, origin, true, snapshot.tanks().len(), laika);
+        if let (Some(t0), Some(st)) = (t0, bench.as_deref_mut()) {
+            st.clouds_ns += t0.elapsed().as_nanos() as u64;
+            st.cloud_count += vfx.cloud_count() as u64;
+            st.spark_count += vfx.spark_count() as u64;
+            st.proj_count += snapshot.projectiles().len() as u64;
+        }
+        let t_spr = bench.as_ref().map(|_| std::time::Instant::now());
         for (index, item) in snapshot.crates().iter().enumerate() {
             let scale = frame.crate_scale(item);
             if scale <= 0.0 {
@@ -618,7 +763,13 @@ impl Canvas<'_> {
                     })
                     .or(skin.crate_pickup.as_ref())
             }) {
-                self.sprite(sprite, TankPose::new(center, item.angle_deg), scale, 1.0);
+                self.sprite(
+                    sprite,
+                    TankPose::new(center, item.angle_deg),
+                    scale,
+                    1.0,
+                    scratch,
+                );
                 continue;
             }
             let t = |(x, y)| local(center, item.angle_deg, scale, x, y);
@@ -681,7 +832,7 @@ impl Canvas<'_> {
             }) {
                 let pose = TankPose::new(center, pose.angle_deg);
                 for sprite in sprites {
-                    self.sprite(sprite, pose, tank.tank_scale, 1.0);
+                    self.sprite(sprite, pose, tank.tank_scale, 1.0, scratch);
                 }
             } else {
                 self.tank(
@@ -700,14 +851,26 @@ impl Canvas<'_> {
             }
         }
         self.remote_waves(frame, origin, laika);
-        self.death_rays(snapshot, origin, laika);
-        self.mines(vfx, snapshot, origin, show_probes, laika, skin);
-        self.shields(frame, origin, laika);
+        self.death_rays(vfx.wall_grid(), snapshot, origin, laika);
+        self.mines(vfx, scratch, snapshot, origin, show_probes, laika, skin);
+        if let (Some(t0), Some(st)) = (t_spr, bench.as_deref_mut()) {
+            st.sprites_ns += t0.elapsed().as_nanos() as u64;
+        }
+        let t_sh = bench.as_ref().map(|_| std::time::Instant::now());
+        self.shields(vfx, frame, origin, laika);
+        if let (Some(t0), Some(st)) = (t_sh, bench.as_deref_mut()) {
+            st.shields_ns += t0.elapsed().as_nanos() as u64;
+        }
+        let t_pt = bench.as_ref().map(|_| std::time::Instant::now());
         vfx.draw_particles(self, origin, unit, laika, snapshot.tanks().len());
+        if let (Some(t0), Some(st)) = (t_pt, bench.as_deref_mut()) {
+            st.particles_other_ns += t0.elapsed().as_nanos() as u64;
+        }
+        let t_pr = bench.as_ref().map(|_| std::time::Instant::now());
         for (index, bullet) in snapshot.bullets().iter().enumerate() {
             let p = translated(frame.bullet_position(index, bullet.position), origin);
             if let Some(sprite) = skin.and_then(|skin| skin.bullet.as_ref()) {
-                self.sprite(sprite, TankPose::new(p, 0.0), unit, 1.0);
+                self.sprite(sprite, TankPose::new(p, 0.0), unit, 1.0, scratch);
             } else {
                 self.circle(p, 2.75 * unit, TRACK, 255);
             }
@@ -735,6 +898,7 @@ impl Canvas<'_> {
                     TankPose::new(center, projectile.angle_deg),
                     sprite_scale,
                     projectile.opacity,
+                    scratch,
                 );
                 continue;
             }
@@ -806,6 +970,9 @@ impl Canvas<'_> {
         }
         vfx.draw_blast_flashes(self, origin);
         self.lasers(snapshot, origin, laika);
+        if let (Some(t0), Some(st)) = (t_pr, bench.as_deref_mut()) {
+            st.projectiles_ns += t0.elapsed().as_nanos() as u64;
+        }
         if show_probes {
             for tank in snapshot.tanks().iter().filter(|tank| tank.alive) {
                 for &point in &tank.collision_points {
@@ -850,11 +1017,13 @@ mod tests {
             scene: &mut scene,
             transform: Transform::identity(),
         };
+        let mut scratch = Vec::new();
         canvas.sprite(
             &sprite,
             TankPose::new(Point::new(13.0, 13.0), 32.0),
             0.75,
             0.8,
+            &mut scratch,
         );
         assert_eq!(scene.pixel(13, 13).unwrap().alpha(), 204);
         assert!(scene
@@ -1152,5 +1321,398 @@ mod tests {
             battle.step(&[TankInput::default(); 2]).unwrap();
         }
         assert_eq!(laika_expression(&battle.snapshot()), LaikaPose::Idle);
+    }
+
+    #[test]
+    #[ignore = "Manual 4399 per-weapon visual audit: run with TANK_VISUAL_AUDIT_DIR=<dir> cargo test -p tank_debug_app visual_audit_all_4399_weapons_and_effects -- --ignored --nocapture"]
+    fn visual_audit_all_4399_weapons_and_effects() {
+        use std::path::PathBuf;
+        use tank_core::{EquipmentKind, WeaponKind};
+
+        let out_dir = std::env::var("TANK_VISUAL_AUDIT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("target/visual_audit_4399"));
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let size = (WIDTH * 2, HEIGHT * 2);
+
+        let open_corridor = || {
+            let mut passages = Vec::new();
+            for y in 0..4 {
+                for x in 0..6 {
+                    if x + 1 < 6 && !(x == 2 && (y == 1 || y == 2)) {
+                        passages.push((Cell::new(x, y), Cell::new(x + 1, y)));
+                    }
+                    if y + 1 < 4 {
+                        passages.push((Cell::new(x, y), Cell::new(x, y + 1)));
+                    }
+                }
+            }
+            Maze::from_passages(6, 4, &passages).unwrap()
+        };
+
+        let step_and_draw = |battle: &mut Battle,
+                             frame: &mut Frame,
+                             inputs: &[TankInput],
+                             laika: Option<LaikaStatus>| {
+            battle.step(inputs).unwrap();
+            let snap = battle.snapshot();
+            frame
+                .draw(RenderFrame::still(&snap), false, laika, size)
+                .unwrap();
+        };
+
+        let idle = TankInput::default();
+        let fire = TankInput {
+            fire: true,
+            ..idle
+        };
+
+        // 01: Classic 1P vs Laika (classic HUD + Laika portrait + black/red tanks)
+        {
+            let maze = open_corridor();
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(1, 1)).unwrap(), 90.0),
+                TankPose::new(maze.cell_center(Cell::new(4, 2)).unwrap(), 270.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            let mut frame = Frame::new().unwrap();
+            for _ in 0..6 {
+                step_and_draw(&mut battle, &mut frame, &[idle, idle], Some(LaikaStatus::Idle));
+            }
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], Some(LaikaStatus::Idle));
+            for _ in 0..8 {
+                step_and_draw(
+                    &mut battle,
+                    &mut frame,
+                    &[TankInput { forward: true, ..idle }, idle],
+                    Some(LaikaStatus::Idle),
+                );
+            }
+            frame
+                .save_png(&out_dir.join("01_classic_1p_vs_laika.png"))
+                .unwrap();
+        }
+
+        // 02: Bullet muzzle flash + recoil + expiry poof smoke
+        {
+            let maze = open_corridor();
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(0, 0)).unwrap(), 110.0),
+                TankPose::new(maze.cell_center(Cell::new(5, 3)).unwrap(), 0.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            let mut frame = Frame::new().unwrap();
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            for _ in 0..249 {
+                step_and_draw(&mut battle, &mut frame, &[idle, idle], None);
+            }
+            // Bullet #1 expires right around tick 250 -> poof smoke; fire bullet #2 for muzzle flash!
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            step_and_draw(&mut battle, &mut frame, &[idle, idle], None);
+            frame
+                .save_png(&out_dir.join("02_bullet_muzzle_and_poof.png"))
+                .unwrap();
+        }
+
+        // 03: Laser aimer (dashed reflection + shadow) + active Laser beam
+        {
+            let maze = open_corridor();
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(1, 1)).unwrap(), 45.0),
+                TankPose::new(maze.cell_center(Cell::new(1, 3)).unwrap(), 80.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            battle.debug_set_weapon(0, WeaponKind::Laser);
+            battle.debug_set_weapon(1, WeaponKind::Laser);
+            let mut frame = Frame::new().unwrap();
+            step_and_draw(&mut battle, &mut frame, &[idle, idle], None);
+            step_and_draw(&mut battle, &mut frame, &[idle, fire], None);
+            step_and_draw(&mut battle, &mut frame, &[idle, idle], None);
+            frame
+                .save_png(&out_dir.join("03_laser_aimer_and_beam.png"))
+                .unwrap();
+        }
+
+        // 04: Frag bomb + 40-fragment detonation + flash + smoke + screen shake
+        {
+            let maze = open_corridor();
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(0, 0)).unwrap(), 90.0),
+                TankPose::new(maze.cell_center(Cell::new(5, 3)).unwrap(), 270.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            battle.debug_set_weapon(0, WeaponKind::Frag);
+            let mut frame = Frame::new().unwrap();
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            for _ in 0..16 {
+                step_and_draw(&mut battle, &mut frame, &[idle, idle], None);
+            }
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            step_and_draw(&mut battle, &mut frame, &[idle, idle], None);
+            frame
+                .save_png(&out_dir.join("04_frag_explosion_40_fragments.png"))
+                .unwrap();
+        }
+
+        // 05: Gatling 3-frame spin + muzzle flash + spread stream
+        {
+            let maze = open_corridor();
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(0, 0)).unwrap(), 95.0),
+                TankPose::new(maze.cell_center(Cell::new(5, 3)).unwrap(), 270.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            battle.debug_set_weapon(0, WeaponKind::Gatling);
+            let mut frame = Frame::new().unwrap();
+            for _ in 0..28 {
+                step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            }
+            frame
+                .save_png(&out_dir.join("05_gatling_spin_and_spread.png"))
+                .unwrap();
+        }
+
+        // 06: Homing missile (spent turret + 50t blind smoke + locked-on target-colored smoke)
+        {
+            let maze = open_corridor();
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(1, 0)).unwrap(), 90.0),
+                TankPose::new(maze.cell_center(Cell::new(4, 3)).unwrap(), 270.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            battle.debug_set_weapon(0, WeaponKind::Homing);
+            let mut frame = Frame::new().unwrap();
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            for _ in 0..64 {
+                step_and_draw(&mut battle, &mut frame, &[idle, idle], None);
+            }
+            frame
+                .save_png(&out_dir.join("06_homing_locked_target_smoke.png"))
+                .unwrap();
+        }
+
+        // 07: RC Missile (spent turret + 90 deg radial gradient 3-band radar waves + feathered smoke)
+        {
+            let maze = open_corridor();
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(1, 1)).unwrap(), 90.0),
+                TankPose::new(maze.cell_center(Cell::new(5, 3)).unwrap(), 270.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            battle.debug_set_weapon(0, WeaponKind::RcMissile);
+            let mut frame = Frame::new().unwrap();
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            for _ in 0..18 {
+                step_and_draw(
+                    &mut battle,
+                    &mut frame,
+                    &[TankInput { right: true, ..idle }, idle],
+                    None,
+                );
+            }
+            frame
+                .save_png(&out_dir.join("07_rc_missile_90deg_radar_waves.png"))
+                .unwrap();
+        }
+
+        // 08: Death Ray (charging orb + dual reverse-gradient arc piercing wall + lightning + WallChip)
+        {
+            let maze = open_corridor();
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(1, 1)).unwrap(), 90.0),
+                TankPose::new(maze.cell_center(Cell::new(4, 1)).unwrap(), 270.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            battle.debug_set_weapon(0, WeaponKind::DeathRay);
+            battle.debug_set_weapon(1, WeaponKind::DeathRay);
+            let mut frame = Frame::new().unwrap();
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            for t in 1..=22 {
+                let p2 = if t == 12 { fire } else { idle };
+                step_and_draw(&mut battle, &mut frame, &[idle, p2], None);
+            }
+            frame
+                .save_png(&out_dir.join("08_death_ray_charge_and_wall_pierce.png"))
+                .unwrap();
+        }
+
+        // 09: Mine (newly laid + armed blinking warning ring + 40-fragment detonation)
+        {
+            let maze = open_corridor();
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(1, 0)).unwrap(), 90.0),
+                TankPose::new(maze.cell_center(Cell::new(4, 0)).unwrap(), 270.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            battle.debug_set_weapon(0, WeaponKind::Mine);
+            let mut frame = Frame::new().unwrap();
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            // Drive forward away from mine #1, then drop mine #2 so both armed & fresh are visible
+            for _ in 0..14 {
+                step_and_draw(
+                    &mut battle,
+                    &mut frame,
+                    &[TankInput { forward: true, ..idle }, idle],
+                    None,
+                );
+            }
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            for _ in 0..10 {
+                step_and_draw(
+                    &mut battle,
+                    &mut frame,
+                    &[TankInput { forward: true, ..idle }, idle],
+                    None,
+                );
+            }
+            frame
+                .save_png(&out_dir.join("09_mine_laid_and_armed.png"))
+                .unwrap();
+        }
+
+        // 10: Shield (translucent team disc + inner white wave + 8x8 hex grid + 50-spark impact!)
+        {
+            let maze = open_corridor();
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(1, 0)).unwrap(), 90.0),
+                TankPose::new(maze.cell_center(Cell::new(3, 0)).unwrap(), 270.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            battle.set_equipment(1, Some(EquipmentKind::Shield));
+            let mut frame = Frame::new().unwrap();
+            for _ in 0..14 {
+                step_and_draw(&mut battle, &mut frame, &[idle, idle], None);
+            }
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            for _ in 0..35 {
+                let prev_impacts = battle
+                    .snapshot()
+                    .equipment()
+                    .iter()
+                    .find_map(|eq| match eq {
+                        EquipmentSnapshot::Shield { impacts, .. } => {
+                            Some(impacts.iter().flatten().count())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                step_and_draw(&mut battle, &mut frame, &[idle, idle], None);
+                let cur_impacts = battle
+                    .snapshot()
+                    .equipment()
+                    .iter()
+                    .find_map(|eq| match eq {
+                        EquipmentSnapshot::Shield { impacts, .. } => {
+                            Some(impacts.iter().flatten().count())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                if cur_impacts > prev_impacts {
+                    step_and_draw(&mut battle, &mut frame, &[idle, idle], None);
+                    break;
+                }
+            }
+            frame
+                .save_png(&out_dir.join("10_shield_hex_impact_50_sparks.png"))
+                .unwrap();
+        }
+
+        // 11: El Toro (charging white snort clouds + high-speed charge with 4-frame afterimages)
+        {
+            let maze = open_corridor();
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(0, 0)).unwrap(), 90.0),
+                TankPose::new(maze.cell_center(Cell::new(1, 3)).unwrap(), 90.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            battle.set_equipment(0, Some(EquipmentKind::ElToro));
+            battle.set_equipment(1, Some(EquipmentKind::ElToro));
+            let mut frame = Frame::new().unwrap();
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            for t in 1..=14 {
+                let p2 = if t == 10 { fire } else { idle };
+                step_and_draw(&mut battle, &mut frame, &[idle, p2], None);
+            }
+            frame
+                .save_png(&out_dir.join("11_el_toro_snort_and_charge.png"))
+                .unwrap();
+        }
+
+        // 12: Tank destruction (polygon rotating debris + charcoal tail smoke + crates landing)
+        {
+            let maze = open_corridor();
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(1, 0)).unwrap(), 90.0),
+                TankPose::new(maze.cell_center(Cell::new(2, 0)).unwrap(), 270.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            battle.debug_spawn_crate();
+            battle.debug_spawn_crate();
+            battle.debug_spawn_crate();
+            let mut frame = Frame::new().unwrap();
+            step_and_draw(&mut battle, &mut frame, &[fire, idle], None);
+            for _ in 0..22 {
+                step_and_draw(&mut battle, &mut frame, &[idle, idle], None);
+                if !battle.snapshot().tanks()[1].alive {
+                    for _ in 0..4 {
+                        step_and_draw(&mut battle, &mut frame, &[idle, idle], None);
+                    }
+                    break;
+                }
+            }
+            frame
+                .save_png(&out_dir.join("12_tank_destroy_debris_and_crates.png"))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn sprite_scratch_clears_previous_pixels_when_growing_for_larger_sprite() {
+        let mut small = Pixmap::new(32, 32).unwrap();
+        small.fill(color(0xFF0000, 255));
+        let small_sprite = Sprite {
+            image: small,
+            offset: (-4.0, -4.0),
+        };
+        let mut large = Pixmap::new(64, 64).unwrap();
+        // Paint only a small center dot so corners of the larger sprite must stay transparent.
+        if let Some(rect) = Rect::from_xywh(28.0, 28.0, 8.0, 8.0) {
+            let paint = Paint {
+                shader: tiny_skia::Shader::SolidColor(color(0x00FF00, 255)),
+                ..Paint::default()
+            };
+            large.fill_rect(rect, &paint, Transform::identity(), None);
+        }
+        let large_sprite = Sprite {
+            image: large,
+            offset: (-8.0, -8.0),
+        };
+        let mut scene = Pixmap::new(80, 80).unwrap();
+        scene.fill(color(0xE6E6E6, 255));
+        let mut canvas = Canvas {
+            scene: &mut scene,
+            transform: Transform::identity(),
+        };
+        let mut scratch = Vec::new();
+        canvas.sprite(
+            &small_sprite,
+            TankPose::new(Point::new(20.0, 20.0), 0.0),
+            0.5,
+            1.0,
+            &mut scratch,
+        );
+        canvas.sprite(
+            &large_sprite,
+            TankPose::new(Point::new(56.0, 56.0), 45.0),
+            0.5,
+            1.0,
+            &mut scratch,
+        );
+        // Corner near the larger rotated sprite must remain clean floor gray (0xE6), never red!
+        let corner = scene.pixel(51, 51).unwrap();
+        assert_eq!(corner.red(), 0xE6);
+        assert_eq!(corner.green(), 0xE6);
+        assert_eq!(corner.blue(), 0xE6);
     }
 }

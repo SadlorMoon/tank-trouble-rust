@@ -7,6 +7,7 @@ use crate::battle::retain_existing;
 use crate::bullet::{
     bounce_step, clear_muzzle, first_contact, hit_tanks_at, Shot, BULLET_MUZZLE_OFFSET,
 };
+use crate::config::MAX_TANKS;
 use crate::equipment::{advance_toros, ToroTrail};
 use crate::math::{as1_weapon_direction, direction_from_angle_deg};
 use crate::maze::{Cell, DistanceField};
@@ -184,7 +185,7 @@ impl Flight {
     }
 
     fn view(&self) -> ProjectileSnapshot {
-        let angle = self.step.y.atan2(self.step.x).to_degrees() + 90.0;
+        let angle = crate::det_math::atan2(self.step.y, self.step.x).to_degrees() + 90.0;
         let (kind, angle_deg, opacity) = match self.mode {
             FlightMode::Frag { .. } => (ProjectileKind::FragBomb, 0.0, 1.0),
             FlightMode::Fragment { fade, rotation, .. } => (
@@ -270,7 +271,7 @@ impl Flight {
         };
         if let Some(aim) = aim {
             let delta = aim.offset(self.position, -1.0);
-            *angle_deg = delta.y.atan2(delta.x).to_degrees() + 90.0;
+            *angle_deg = crate::det_math::atan2(delta.y, delta.x).to_degrees() + 90.0;
             if delta == Point::new(0.0, 0.0) {
                 *angle_deg = 180.0;
             }
@@ -297,7 +298,7 @@ impl Flight {
             direction_from_angle_deg(*angle_deg),
             REMOTE_ACCELERATION * max,
         );
-        let length = self.step.x.hypot(self.step.y);
+        let length = crate::det_math::hypot(self.step.x, self.step.y);
         if length > max {
             self.step = Point::new(0.0, 0.0).offset(self.step, max / length);
         }
@@ -319,9 +320,11 @@ impl Flight {
             let delta = self.position.offset(start, -1.0);
             if let Some(contact) = first_contact(tanks, start, delta, maze.scale(), shot) {
                 self.position = start.offset(delta, contact.time);
-                let incoming = self.step.y.atan2(self.step.x).to_degrees() + 90.0;
+                let incoming =
+                    crate::det_math::atan2(self.step.y, self.step.x).to_degrees() + 90.0;
                 contact.resolve(tanks, self.position, &mut self.step);
-                let outgoing = self.step.y.atan2(self.step.x).to_degrees() + 90.0;
+                let outgoing =
+                    crate::det_math::atan2(self.step.y, self.step.x).to_degrees() + 90.0;
                 *angle_deg = incoming + outgoing - *angle_deg;
             }
         }
@@ -352,7 +355,7 @@ impl Flight {
         } else {
             amount
         };
-        let length = self.step.dot(self.step).sqrt();
+        let length = crate::det_math::sqrt(self.step.dot(self.step));
         let unit = scale / 50.0;
         let max = HOMINGSPEED / HOMINGHITCHECKINTERVALS as f64 * unit;
         if length > max {
@@ -625,14 +628,15 @@ impl Gatling {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SpecialWeapons {
+    tank_count: usize,
     flights: Vec<Flight>,
     lasers: Vec<Laser>,
-    gatling: Vec<Option<Gatling>>,
+    gatling: [Option<Gatling>; MAX_TANKS],
     death_rays: Vec<DeathRay>,
     mines: Vec<Mine>,
-    remote_aim: Vec<Option<Point>>,
+    remote_aim: [Option<Point>; MAX_TANKS],
     aimers: Vec<AimerSnapshot>,
-    aimer_cache: Vec<Option<(TankPose, Option<AimerSnapshot>)>>,
+    aimer_cache: [Option<(TankPose, Option<AimerSnapshot>)>; MAX_TANKS],
     pub(crate) toro_trails: Vec<ToroTrail>,
 }
 
@@ -647,16 +651,386 @@ pub(crate) struct SpecialFrame {
 impl SpecialWeapons {
     pub(crate) fn new(tank_count: usize) -> Self {
         Self {
+            tank_count,
             flights: Vec::new(),
             lasers: Vec::new(),
-            gatling: vec![None; tank_count],
+            gatling: std::array::from_fn(|_| None),
             death_rays: Vec::new(),
             mines: Vec::new(),
-            remote_aim: vec![None; tank_count],
+            remote_aim: [None; MAX_TANKS],
             aimers: Vec::new(),
-            aimer_cache: vec![None; tank_count],
+            aimer_cache: std::array::from_fn(|_| None),
             toro_trails: Vec::new(),
         }
+    }
+
+    pub(crate) fn encode_state(&self, w: &mut crate::state_codec::BinWriter) {
+        let Self {
+            tank_count,
+            flights,
+            lasers,
+            gatling,
+            death_rays,
+            mines,
+            remote_aim,
+            aimers,
+            aimer_cache: _,
+            toro_trails,
+        } = self;
+        w.write_u8(*tank_count as u8);
+        w.write_u32(flights.len() as u32);
+        for f in flights {
+            let Flight {
+                owner,
+                position,
+                step,
+                ticks_left,
+                deadly,
+                mode,
+                homing_cache: _,
+            } = f;
+            w.write_u8(*owner as u8);
+            w.write_point(*position);
+            w.write_point(*step);
+            w.write_u32(*ticks_left);
+            w.write_u32(*deadly);
+            match *mode {
+                FlightMode::Frag { detonated } => {
+                    w.write_u8(0);
+                    w.write_bool(detonated);
+                }
+                FlightMode::Fragment {
+                    fade,
+                    rotation,
+                    spin,
+                } => {
+                    w.write_u8(1);
+                    w.write_bool(fade.is_some());
+                    if let Some(v) = fade {
+                        w.write_u32(v);
+                    }
+                    w.write_f64(rotation);
+                    w.write_f64(spin);
+                }
+                FlightMode::Gatling => w.write_u8(2),
+                FlightMode::Homing(phase) => {
+                    w.write_u8(3);
+                    match phase {
+                        HomingPhase::Blind(left) => {
+                            w.write_u8(0);
+                            w.write_u32(left);
+                        }
+                        HomingPhase::Seeking(target) => {
+                            w.write_u8(1);
+                            w.write_u8(target.map_or(255, |id| id as u8));
+                        }
+                        HomingPhase::Ballistic => w.write_u8(2),
+                    }
+                }
+                FlightMode::Remote {
+                    angle_deg,
+                    cancelled,
+                } => {
+                    w.write_u8(4);
+                    w.write_f64(angle_deg);
+                    w.write_bool(cancelled);
+                }
+            }
+        }
+        w.write_u32(lasers.len() as u32);
+        for beam in lasers {
+            let Laser {
+                owner,
+                position,
+                step,
+                active_ticks,
+                deadly,
+                points,
+            } = beam;
+            w.write_u8(*owner as u8);
+            w.write_point(*position);
+            w.write_point(*step);
+            w.write_u32(*active_ticks);
+            w.write_u32(*deadly);
+            w.write_u32(points.len() as u32);
+            for &p in points {
+                w.write_point(p);
+            }
+        }
+        for slot in gatling.iter().take(*tank_count) {
+            w.write_bool(slot.is_some());
+            if let Some(Gatling {
+                warmup,
+                counter,
+                remaining,
+                cooldown,
+            }) = slot
+            {
+                w.write_u32(*warmup);
+                w.write_u32(*counter);
+                w.write_u32(*remaining);
+                w.write_bool(cooldown.is_some());
+                if let Some(cd) = cooldown {
+                    w.write_u32(*cd);
+                }
+            }
+        }
+        w.write_u32(death_rays.len() as u32);
+        for ray in death_rays {
+            ray.encode_state(w);
+        }
+        w.write_u32(mines.len() as u32);
+        for mine in mines {
+            mine.encode_state(w);
+        }
+        for aim in remote_aim.iter().take(*tank_count) {
+            w.write_bool(aim.is_some());
+            if let Some(p) = aim {
+                w.write_point(*p);
+            }
+        }
+        w.write_u32(aimers.len() as u32);
+        for aimer in aimers {
+            w.write_u8(aimer.owner as u8);
+            w.write_u32(aimer.points.len() as u32);
+            for &p in &aimer.points {
+                w.write_point(p);
+            }
+            w.write_bool(aimer.reflection.is_some());
+            if let Some(idx) = aimer.reflection {
+                w.write_u32(idx as u32);
+            }
+        }
+        w.write_u32(toro_trails.len() as u32);
+        for trail in toro_trails {
+            let ToroTrail {
+                owner,
+                corners,
+                age,
+            } = trail;
+            w.write_u8(*owner as u8);
+            for &c in corners {
+                w.write_point(c);
+            }
+            w.write_u32(*age);
+        }
+    }
+
+    pub(crate) fn decode_state(
+        r: &mut crate::state_codec::BinReader<'_>,
+        expected_tank_count: usize,
+    ) -> Result<Self, String> {
+        let tank_count = usize::from(r.read_u8()?);
+        if tank_count == 0 || tank_count > MAX_TANKS || tank_count != expected_tank_count {
+            return Err(format!("无效坦克数量: {tank_count}"));
+        }
+        let check_owner = |owner: usize| -> Result<(), String> {
+            if owner >= tank_count {
+                return Err(format!("无效实体归属坦克 ID: {owner}"));
+            }
+            Ok(())
+        };
+        let f_len = r.read_len(2048)?;
+        let mut flights = Vec::with_capacity(f_len);
+        for _ in 0..f_len {
+            let owner = usize::from(r.read_u8()?);
+            check_owner(owner)?;
+            let position = r.read_point()?;
+            let step = r.read_point()?;
+            let ticks_left = r.read_u32()?;
+            let deadly = r.read_u32()?;
+            let mode = match r.read_u8()? {
+                0 => FlightMode::Frag {
+                    detonated: r.read_bool()?,
+                },
+                1 => {
+                    let fade = if r.read_bool()? {
+                        Some(r.read_u32()?)
+                    } else {
+                        None
+                    };
+                    let rotation = r.read_f64()?;
+                    let spin = r.read_f64()?;
+                    FlightMode::Fragment {
+                        fade,
+                        rotation,
+                        spin,
+                    }
+                }
+                2 => FlightMode::Gatling,
+                3 => {
+                    let hp = match r.read_u8()? {
+                        0 => HomingPhase::Blind(r.read_u32()?),
+                        1 => {
+                            let tid = r.read_u8()?;
+                            if tid != 255 {
+                                check_owner(usize::from(tid))?;
+                            }
+                            HomingPhase::Seeking((tid != 255).then_some(usize::from(tid)))
+                        }
+                        2 => HomingPhase::Ballistic,
+                        v => return Err(format!("未知追踪阶段: {v}")),
+                    };
+                    FlightMode::Homing(hp)
+                }
+                4 => FlightMode::Remote {
+                    angle_deg: r.read_f64()?,
+                    cancelled: r.read_bool()?,
+                },
+                v => return Err(format!("未知飞行物类型: {v}")),
+            };
+            flights.push(Flight {
+                owner,
+                position,
+                step,
+                ticks_left,
+                deadly,
+                mode,
+                homing_cache: None,
+            });
+        }
+        let l_len = r.read_len(64)?;
+        let mut lasers = Vec::with_capacity(l_len);
+        for _ in 0..l_len {
+            let owner = usize::from(r.read_u8()?);
+            check_owner(owner)?;
+            let position = r.read_point()?;
+            let step = r.read_point()?;
+            let active_ticks = r.read_u32()?;
+            let deadly = r.read_u32()?;
+            let p_len = r.read_len(4096)?;
+            let mut points = Vec::with_capacity(p_len);
+            for _ in 0..p_len {
+                points.push(r.read_point()?);
+            }
+            lasers.push(Laser {
+                owner,
+                position,
+                step,
+                active_ticks,
+                deadly,
+                points,
+            });
+        }
+        let mut gatling: [Option<Gatling>; MAX_TANKS] = std::array::from_fn(|_| None);
+        for slot in gatling.iter_mut().take(tank_count) {
+            if r.read_bool()? {
+                let warmup = r.read_u32()?;
+                let counter = r.read_u32()?;
+                let remaining = r.read_u32()?;
+                let cooldown = if r.read_bool()? {
+                    Some(r.read_u32()?)
+                } else {
+                    None
+                };
+                *slot = Some(Gatling {
+                    warmup,
+                    counter,
+                    remaining,
+                    cooldown,
+                });
+            }
+        }
+        let d_len = r.read_len(64)?;
+        let mut death_rays = Vec::with_capacity(d_len);
+        for _ in 0..d_len {
+            let ray = DeathRay::decode_state(r)?;
+            check_owner(ray.view().owner)?;
+            death_rays.push(ray);
+        }
+        let m_len = r.read_len(256)?;
+        let mut mines = Vec::with_capacity(m_len);
+        for _ in 0..m_len {
+            let mine = Mine::decode_state(r)?;
+            check_owner(mine.view().owner)?;
+            mines.push(mine);
+        }
+        let mut remote_aim = [None; MAX_TANKS];
+        for slot in remote_aim.iter_mut().take(tank_count) {
+            if r.read_bool()? {
+                *slot = Some(r.read_point()?);
+            }
+        }
+        let a_len = r.read_len(MAX_TANKS)?;
+        let mut aimers = Vec::with_capacity(a_len);
+        for _ in 0..a_len {
+            let owner = usize::from(r.read_u8()?);
+            check_owner(owner)?;
+            let p_len = r.read_len(256)?;
+            let mut points = Vec::with_capacity(p_len);
+            for _ in 0..p_len {
+                points.push(r.read_point()?);
+            }
+            let reflection = if r.read_bool()? {
+                let idx = r.read_u32()? as usize;
+                if idx >= points.len() {
+                    return Err(format!("无效激光瞄准折点索引: {idx}"));
+                }
+                Some(idx)
+            } else {
+                None
+            };
+            aimers.push(AimerSnapshot {
+                owner,
+                points,
+                reflection,
+            });
+        }
+        let t_len = r.read_len(256)?;
+        let mut toro_trails = Vec::with_capacity(t_len);
+        for _ in 0..t_len {
+            let owner = usize::from(r.read_u8()?);
+            check_owner(owner)?;
+            let corners = [
+                r.read_point()?,
+                r.read_point()?,
+                r.read_point()?,
+                r.read_point()?,
+            ];
+            let age = r.read_u32()?;
+            toro_trails.push(ToroTrail {
+                owner,
+                corners,
+                age,
+            });
+        }
+        Ok(Self {
+            tank_count,
+            flights,
+            lasers,
+            gatling,
+            death_rays,
+            mines,
+            remote_aim,
+            aimers,
+            aimer_cache: std::array::from_fn(|_| None),
+            toro_trails,
+        })
+    }
+
+    pub(crate) fn gatling_state(&self, id: TankId) -> Option<(u32, u32)> {
+        if id >= self.tank_count {
+            return None;
+        }
+        let g = self.gatling[id].as_ref()?;
+        if g.cooldown.is_some() {
+            return Some((0, 0));
+        }
+        let warmup_left = GATLINGSPINSPEED.saturating_sub(g.warmup);
+        let fire_ticks_left = if g.remaining == 0 {
+            0
+        } else {
+            warmup_left.saturating_sub(1)
+                + (GATLING_FIRE_INTERVAL - g.counter)
+                + (g.remaining - 1) * GATLING_FIRE_INTERVAL
+        };
+        Some((warmup_left, fire_ticks_left))
+    }
+
+    pub(crate) fn lasers_ref(&self) -> impl Iterator<Item = (TankId, &[Point])> + '_ {
+        self.lasers
+            .iter()
+            .map(|beam| (beam.owner, beam.points.as_slice()))
     }
 
     pub(crate) fn frame_start(&self) -> SpecialFrame {
@@ -709,15 +1083,11 @@ impl SpecialWeapons {
     }
 
     pub(crate) fn set_remote_aim(&mut self, id: TankId, aim: Option<Point>) -> bool {
-        if aim.map_or(false, |p| !p.x.is_finite() || !p.y.is_finite()) {
+        if id >= self.tank_count || aim.map_or(false, |p| !p.x.is_finite() || !p.y.is_finite()) {
             return false;
         }
-        if let Some(slot) = self.remote_aim.get_mut(id) {
-            *slot = aim;
-            true
-        } else {
-            false
-        }
+        self.remote_aim[id] = aim;
+        true
     }
 
     pub(crate) fn steer_remotes(&mut self, inputs: &[TankInput], frame: SpecialFrame) {
@@ -776,9 +1146,6 @@ impl SpecialWeapons {
     }
 
     pub(crate) fn sample_aimers(&mut self, maze: &Maze, tanks: &[Tank]) {
-        if self.aimer_cache.len() != tanks.len() {
-            self.aimer_cache.resize(tanks.len(), None);
-        }
         self.aimers.clear();
         for tank in tanks {
             let id = tank.id();

@@ -28,26 +28,97 @@ pub(super) struct Mine {
     view: MineSnapshot,
     step: Point,
     alpha: u8,
+    probe_offsets: [Point; 13],
 }
 
 impl Mine {
+    pub(super) fn encode_state(&self, w: &mut crate::state_codec::BinWriter) {
+        let Self {
+            view,
+            step,
+            alpha,
+            probe_offsets: _,
+        } = self;
+        w.write_u8(view.owner as u8);
+        w.write_point(view.position);
+        w.write_f64(view.angle_deg);
+        w.write_bool(view.settled);
+        w.write_f64(view.opacity);
+        w.write_u32(view.deadly_delay);
+        w.write_bool(view.armed);
+        w.write_bool(view.detonation_left.is_some());
+        if let Some(left) = view.detonation_left {
+            w.write_u32(left);
+        }
+        w.write_f64(view.trigger_radius);
+        w.write_point(*step);
+        w.write_u8(*alpha);
+    }
+
+    pub(super) fn decode_state(r: &mut crate::state_codec::BinReader<'_>) -> Result<Self, String> {
+        let owner = usize::from(r.read_u8()?);
+        let position = r.read_point()?;
+        let angle_deg = r.read_f64()?;
+        let settled = r.read_bool()?;
+        let opacity = r.read_f64()?;
+        let deadly_delay = r.read_u32()?;
+        let armed = r.read_bool()?;
+        let detonation_left = if r.read_bool()? {
+            Some(r.read_u32()?)
+        } else {
+            None
+        };
+        let trigger_radius = r.read_f64()?;
+        let step = r.read_point()?;
+        let alpha = r.read_u8()?;
+        let probe_offsets = std::array::from_fn(|probe| {
+            let direction =
+                direction_from_angle_deg(angle_deg + 90.0 + (0.5 * (probe as f64)).to_degrees());
+            Point::new(direction.x * trigger_radius, direction.y * trigger_radius)
+        });
+        Ok(Self {
+            view: MineSnapshot {
+                owner,
+                position,
+                angle_deg,
+                settled,
+                opacity,
+                deadly_delay,
+                armed,
+                detonation_left,
+                trigger_radius,
+            },
+            step,
+            alpha,
+            probe_offsets,
+        })
+    }
+
     pub(super) fn new(tank: &Tank, maze: &Maze) -> Self {
         let unit = maze.scale() / 50.0;
         let speed = -MINESPEED * unit / MINEHITCHECKINTERVALS as f64;
+        let angle_deg = (tank.pose().angle_deg + 180.0).rem_euclid(360.0);
+        let trigger_radius = MINE_PROBE_RADIUS * unit;
+        let probe_offsets = std::array::from_fn(|probe| {
+            let direction =
+                direction_from_angle_deg(angle_deg + 90.0 + (0.5 * (probe as f64)).to_degrees());
+            Point::new(direction.x * trigger_radius, direction.y * trigger_radius)
+        });
         Self {
             view: MineSnapshot {
                 owner: tank.id(),
                 position: tank.pose().position,
-                angle_deg: (tank.pose().angle_deg + 180.0).rem_euclid(360.0),
+                angle_deg,
                 settled: false,
                 opacity: 1.0,
                 deadly_delay: MINEDEADLY,
                 armed: false,
                 detonation_left: None,
-                trigger_radius: MINE_PROBE_RADIUS * unit,
+                trigger_radius,
             },
             step: Point::new(0.0, 0.0).offset(as1_weapon_direction(tank.weapon_rotation()), speed),
             alpha: 100,
+            probe_offsets,
         }
     }
 
@@ -70,15 +141,22 @@ impl Mine {
         }
 
         if mine.deadly_delay == 0 && mine.detonation_left.is_none() {
-            let occupied = (0..13).any(|probe| {
-                let direction = direction_from_angle_deg(
-                    mine.angle_deg + 90.0 + (0.5 * f64::from(probe)).to_degrees(),
-                );
-                let position = mine.position.offset(direction, mine.trigger_radius);
-                tanks
-                    .iter()
-                    .any(|tank| tank.is_alive() && tank.hull_contains(position))
-            });
+            let mut occupied = false;
+            for tank in tanks.iter().filter(|tank| tank.is_alive()) {
+                let bound = mine.trigger_radius + tank.hull_bound_radius();
+                let dx = tank.pose().position.x - mine.position.x;
+                let dy = tank.pose().position.y - mine.position.y;
+                if dx * dx + dy * dy > bound * bound {
+                    continue;
+                }
+                if self.probe_offsets.iter().any(|&delta| {
+                    let position = Point::new(mine.position.x + delta.x, mine.position.y + delta.y);
+                    tank.hull_contains(position)
+                }) {
+                    occupied = true;
+                    break;
+                }
+            }
             if occupied {
                 mine.armed = true;
             } else if mine.armed {

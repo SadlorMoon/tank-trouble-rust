@@ -61,7 +61,7 @@ impl CratePickup {
 
     fn touches(&self, tank: &Tank) -> bool {
         let bounds = tank.world_aabb();
-        let (sin, cos) = self.view.angle_deg.to_radians().sin_cos();
+        let (sin, cos) = crate::det_math::sin_cos(self.view.angle_deg.to_radians());
         let r = CRATE_HALF_SIZE * self.view.scale;
         [-r, r].into_iter().any(|x| {
             [-r, r].into_iter().any(|y| {
@@ -82,6 +82,83 @@ pub(crate) struct CrateSystem {
 }
 
 impl CrateSystem {
+    pub(crate) fn encode_state(&self, w: &mut crate::state_codec::BinWriter) {
+        let Self {
+            settings,
+            timer,
+            reachable,
+            boxes,
+            enabled,
+        } = self;
+        w.write_crate_settings(*settings);
+        w.write_f64(*timer);
+        w.write_u32(reachable.len() as u32);
+        for &cell in reachable {
+            w.write_cell(cell);
+        }
+        w.write_u32(boxes.len() as u32);
+        for b in boxes {
+            let CratePickup {
+                cell,
+                view,
+                weapon,
+                scale_speed,
+            } = b;
+            w.write_cell(*cell);
+            w.write_point(view.position);
+            w.write_f64(view.angle_deg);
+            w.write_f64(view.scale);
+            w.write_bool(view.landed);
+            w.write_weapon(*weapon);
+            w.write_f64(*scale_speed);
+        }
+        w.write_u32(enabled.len() as u32);
+        for &weapon in enabled {
+            w.write_weapon(weapon);
+        }
+    }
+
+    pub(crate) fn decode_state(r: &mut crate::state_codec::BinReader<'_>) -> Result<Self, String> {
+        let settings = r.read_crate_settings()?;
+        let timer = r.read_f64()?;
+        let r_len = r.read_len(4096)?;
+        let mut reachable = Vec::with_capacity(r_len);
+        for _ in 0..r_len {
+            reachable.push(r.read_cell()?);
+        }
+        let b_len = r.read_len(64)?;
+        let mut boxes = Vec::with_capacity(b_len);
+        for _ in 0..b_len {
+            let cell = r.read_cell()?;
+            let view = CrateSnapshot {
+                position: r.read_point()?,
+                angle_deg: r.read_f64()?,
+                scale: r.read_f64()?,
+                landed: r.read_bool()?,
+            };
+            let weapon = r.read_weapon()?;
+            let scale_speed = r.read_f64()?;
+            boxes.push(CratePickup {
+                cell,
+                view,
+                weapon,
+                scale_speed,
+            });
+        }
+        let e_len = r.read_len(16)?;
+        let mut enabled = Vec::with_capacity(e_len);
+        for _ in 0..e_len {
+            enabled.push(r.read_weapon()?);
+        }
+        Ok(Self {
+            settings,
+            timer,
+            reachable,
+            boxes,
+            enabled,
+        })
+    }
+
     pub(crate) fn new(
         maze: &Maze,
         tanks: &[Tank],

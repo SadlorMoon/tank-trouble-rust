@@ -167,10 +167,17 @@ enum Shot {
     Enemy(f64),
 }
 
+struct TargetTrack<'a> {
+    tank: &'a TankSnapshot,
+    positions: [Point; LEAD_TICKS + 1],
+    radius: f64,
+}
+
 pub(crate) struct FireControl<'a> {
     maze: &'a Maze,
     shooter: &'a TankSnapshot,
-    targets: Vec<(&'a TankSnapshot, [Point; LEAD_TICKS + 1])>,
+    shooter_radius: f64,
+    targets: Vec<TargetTrack<'a>>,
     spec: LaunchSpec,
     delay: u32,
 }
@@ -192,11 +199,16 @@ impl<'a> FireControl<'a> {
         Some(Self {
             maze,
             shooter,
+            shooter_radius: shooter.tank_scale * 75.0,
             spec,
             delay,
             targets: targets
                 .iter()
-                .map(|target| (target.tank, target.positions(maze, walls)))
+                .map(|target| TargetTrack {
+                    tank: target.tank,
+                    positions: target.positions(maze, walls),
+                    radius: target.tank.tank_scale * 75.0,
+                })
                 .collect(),
         })
     }
@@ -233,10 +245,20 @@ impl<'a> FireControl<'a> {
         for i in 0..steps {
             let from = flight.position;
             flight.advance(self.maze, steps - i, true);
-            if i >= self.spec.grace_steps
-                && hit_fraction(self.shooter, pose, from, flight.position).is_some()
-            {
-                return true;
+            if i >= self.spec.grace_steps {
+                let to = flight.position;
+                let seg_min_x = from.x.min(to.x);
+                let seg_max_x = from.x.max(to.x);
+                let seg_min_y = from.y.min(to.y);
+                let seg_max_y = from.y.max(to.y);
+                if pose.position.x + self.shooter_radius >= seg_min_x
+                    && pose.position.x - self.shooter_radius <= seg_max_x
+                    && pose.position.y + self.shooter_radius >= seg_min_y
+                    && pose.position.y - self.shooter_radius <= seg_max_y
+                    && hit_fraction(self.shooter, pose, from, to).is_some()
+                {
+                    return true;
+                }
             }
         }
         false
@@ -292,9 +314,17 @@ impl<'a> FireControl<'a> {
                 continue;
             }
             let to = flight.position;
-            let own_hit = if bounced
+            let seg_min_x = from.x.min(to.x);
+            let seg_max_x = from.x.max(to.x);
+            let seg_min_y = from.y.min(to.y);
+            let seg_max_y = from.y.max(to.y);
+            let own_hit = if (bounced
                 || step >= self.spec.substeps
-                || self.shooter.weapon == WeaponKind::Laser
+                || self.shooter.weapon == WeaponKind::Laser)
+                && pose.position.x + self.shooter_radius >= seg_min_x
+                && pose.position.x - self.shooter_radius <= seg_max_x
+                && pose.position.y + self.shooter_radius >= seg_min_y
+                && pose.position.y - self.shooter_radius <= seg_max_y
             {
                 hit_fraction(self.shooter, pose, from, to)
             } else {
@@ -307,12 +337,21 @@ impl<'a> FireControl<'a> {
                 continue;
             }
             let tick = self.delay as usize + step / self.spec.substeps + 1;
+            let lead_idx = tick.min(LEAD_TICKS);
             let mut first = own_hit.map(|time| (time, self.shooter.id));
-            for (tank, positions) in &self.targets {
-                let target = TankPose::new(positions[tick.min(LEAD_TICKS)], tank.pose.angle_deg);
-                if let Some(time) = hit_fraction(tank, target, from, to) {
-                    if first.map_or(true, |hit| (time, tank.id) < hit) {
-                        first = Some((time, tank.id));
+            for track in &self.targets {
+                let tpos = track.positions[lead_idx];
+                if tpos.x + track.radius < seg_min_x
+                    || tpos.x - track.radius > seg_max_x
+                    || tpos.y + track.radius < seg_min_y
+                    || tpos.y - track.radius > seg_max_y
+                {
+                    continue;
+                }
+                let target = TankPose::new(tpos, track.tank.pose.angle_deg);
+                if let Some(time) = hit_fraction(track.tank, target, from, to) {
+                    if first.map_or(true, |hit| (time, track.tank.id) < hit) {
+                        first = Some((time, track.tank.id));
                     }
                 }
             }
@@ -339,8 +378,8 @@ impl<'a> FireControl<'a> {
         if self.shooter.weapon == WeaponKind::Homing && enemy.is_none() {
             let at_startup = flight.position;
             let own_range = distance(at_startup, pose.position);
-            if self.targets.iter().any(|(_, positions)| {
-                let target = positions[LEAD_TICKS];
+            if self.targets.iter().any(|track| {
+                let target = track.positions[LEAD_TICKS];
                 distance(at_startup, target) + scale * 0.5 < own_range
                     && clear(self.maze, at_startup, target)
             }) {
@@ -373,9 +412,8 @@ pub(crate) fn frag_owner_safe(
         return true;
     }
     // The center can be screened by a corner while part of the hull remains exposed.
-    let (sin, cos) = (pose.angle_deg - tank.pose.angle_deg)
-        .to_radians()
-        .sin_cos();
+    let (sin, cos) =
+        tank_core::det_math::sin_cos((pose.angle_deg - tank.pose.angle_deg).to_radians());
     !clear(maze, origin, pose.position)
         && tank.hull.iter().chain(&tank.turret).all(|&point| {
             let p = delta(point, tank.pose.position);

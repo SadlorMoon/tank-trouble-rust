@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use tank_core::battle::{FROZEN_TICKS, RESET_TICKS};
 use tank_core::equipment::ELTOROCHARGETIME;
 use tank_core::special::{FRAGFRAGMENTS, MINEDETONATETIME, MINEFRAGMENTS};
@@ -6,8 +7,9 @@ use tank_core::{
     SplitMix64, TankPose, ToroPhase, WeaponKind,
 };
 use tiny_skia::{
-    FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path, PathBuilder,
-    Point as SkPoint, RadialGradient, SpreadMode, Stroke, Transform,
+    FillRule, FilterQuality, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path,
+    PathBuilder, Pixmap, PixmapPaint, Point as SkPoint, RadialGradient, SpreadMode, Stroke,
+    Transform,
 };
 
 use crate::interpolate::RenderFrame;
@@ -147,12 +149,12 @@ struct Cloud {
 }
 
 impl Cloud {
-    fn tick(&mut self, snapshot: &RenderSnapshot, rng: &mut SplitMix64) -> bool {
+    fn tick(&mut self, snapshot: &RenderSnapshot, grid: &VfxWallGrid, rng: &mut SplitMix64) -> bool {
         self.radius += self.growth;
         self.alpha -= self.style.fade.0 - rng.rand_01() * self.style.fade.1;
         self.velocity = scaled(self.velocity, self.style.damping);
         self.position = translated(self.position, self.velocity);
-        if self.style.wall_damp && hit_wall(snapshot, self.position) {
+        if self.style.wall_damp && grid.hit_wall(snapshot, self.position) {
             self.velocity = scaled(self.velocity, 0.25);
         }
         self.alpha > 0.0
@@ -204,7 +206,7 @@ impl Debris {
         }
     }
 
-    fn tick(&mut self, snapshot: &RenderSnapshot, unit: f64) {
+    fn tick(&mut self, snapshot: &RenderSnapshot, grid: &VfxWallGrid, unit: f64) {
         self.age += 1;
         if self.active {
             let next = translated(self.position, self.velocity);
@@ -220,7 +222,7 @@ impl Debris {
                 if self
                     .corners
                     .iter()
-                    .any(|point| hit_wall(snapshot, local(position, angle, unit, point.x, point.y)))
+                    .any(|point| grid.hit_wall(snapshot, local(position, angle, unit, point.x, point.y)))
                 {
                     self.active = false;
                     break;
@@ -239,14 +241,408 @@ impl Debris {
     }
 }
 
-// RenderSnapshot exposes the same immutable wall segments and thickness used by Maze::hit_wall.
-fn hit_wall(snapshot: &RenderSnapshot, point: Point) -> bool {
-    let half = snapshot.wall_thickness() / 2.0;
-    snapshot.wall_segments().iter().any(|wall| {
-        let (start, end) = (wall.start(), wall.end());
-        (start.x - half..=end.x + half).contains(&point.x)
-            && (start.y - half..=end.y + half).contains(&point.y)
-    })
+/// 轻量墙段空间网格：避免云烟/碎片/死光每帧 O(N*W) 线性扫描所有迷宫墙段。
+#[derive(Default)]
+pub(super) struct VfxWallGrid {
+    key: Option<(usize, usize, u64, u32, u32, u64)>,
+    width: usize,
+    height: usize,
+    inv_scale: f64,
+    half: f64,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    offsets: Vec<u32>,
+    indices: Vec<u32>,
+}
+
+impl VfxWallGrid {
+    fn sync(&mut self, snapshot: &RenderSnapshot) {
+        let walls = snapshot.wall_segments();
+        let (w, h) = snapshot.dimensions();
+        let key = (
+            walls.as_ptr() as usize,
+            walls.len(),
+            snapshot.wall_thickness().to_bits(),
+            w,
+            h,
+            snapshot.scale().to_bits(),
+        );
+        if self.key == Some(key) {
+            return;
+        }
+        self.key = Some(key);
+        let width = (w as usize).max(1);
+        let height = (h as usize).max(1);
+        let scale = snapshot.scale().max(1.0);
+        let inv_scale = 1.0 / scale;
+        let half = snapshot.wall_thickness() / 2.0;
+        self.width = width;
+        self.height = height;
+        self.inv_scale = inv_scale;
+        self.half = half;
+
+        let cell_count = width * height;
+        self.offsets.clear();
+        self.offsets.resize(cell_count + 1, 0);
+        if walls.is_empty() {
+            self.min_x = 1.0;
+            self.max_x = -1.0;
+            self.min_y = 1.0;
+            self.max_y = -1.0;
+            self.indices.clear();
+            return;
+        }
+
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let max_cx = width as isize - 1;
+        let max_cy = height as isize - 1;
+
+        for wall in walls {
+            let (s, e) = (wall.start(), wall.end());
+            let wx0 = s.x - half;
+            let wx1 = e.x + half;
+            let wy0 = s.y - half;
+            let wy1 = e.y + half;
+            min_x = min_x.min(wx0);
+            max_x = max_x.max(wx1);
+            min_y = min_y.min(wy0);
+            max_y = max_y.max(wy1);
+            let cx0 = ((wx0 * inv_scale).floor() as isize).clamp(0, max_cx) as usize;
+            let cx1 = ((wx1 * inv_scale).floor() as isize).clamp(0, max_cx) as usize;
+            let cy0 = ((wy0 * inv_scale).floor() as isize).clamp(0, max_cy) as usize;
+            let cy1 = ((wy1 * inv_scale).floor() as isize).clamp(0, max_cy) as usize;
+            for cy in cy0..=cy1 {
+                let row = cy * width;
+                for cx in cx0..=cx1 {
+                    self.offsets[row + cx + 1] += 1;
+                }
+            }
+        }
+        self.min_x = min_x;
+        self.max_x = max_x;
+        self.min_y = min_y;
+        self.max_y = max_y;
+
+        for i in 1..=cell_count {
+            self.offsets[i] += self.offsets[i - 1];
+        }
+        let total = self.offsets[cell_count] as usize;
+        self.indices.clear();
+        self.indices.resize(total, 0);
+        let mut cursor = self.offsets[..cell_count].to_vec();
+        for (idx, wall) in walls.iter().enumerate() {
+            let (s, e) = (wall.start(), wall.end());
+            let cx0 = (((s.x - half) * inv_scale).floor() as isize).clamp(0, max_cx) as usize;
+            let cx1 = (((e.x + half) * inv_scale).floor() as isize).clamp(0, max_cx) as usize;
+            let cy0 = (((s.y - half) * inv_scale).floor() as isize).clamp(0, max_cy) as usize;
+            let cy1 = (((e.y + half) * inv_scale).floor() as isize).clamp(0, max_cy) as usize;
+            for cy in cy0..=cy1 {
+                let row = cy * width;
+                for cx in cx0..=cx1 {
+                    let pos = &mut cursor[row + cx];
+                    self.indices[*pos as usize] = idx as u32;
+                    *pos += 1;
+                }
+            }
+        }
+    }
+
+    fn hit_wall(&self, snapshot: &RenderSnapshot, point: Point) -> bool {
+        if point.x < self.min_x
+            || point.x > self.max_x
+            || point.y < self.min_y
+            || point.y > self.max_y
+        {
+            return false;
+        }
+        let cx = ((point.x * self.inv_scale).floor() as isize)
+            .clamp(0, self.width as isize - 1) as usize;
+        let cy = ((point.y * self.inv_scale).floor() as isize)
+            .clamp(0, self.height as isize - 1) as usize;
+        let cell = cy * self.width + cx;
+        let start = self.offsets[cell] as usize;
+        let end = self.offsets[cell + 1] as usize;
+        let walls = snapshot.wall_segments();
+        let half = self.half;
+        for &idx in &self.indices[start..end] {
+            let wall = walls[idx as usize];
+            let (s, e) = (wall.start(), wall.end());
+            if (s.x - half..=e.x + half).contains(&point.x)
+                && (s.y - half..=e.y + half).contains(&point.y)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn for_each_wall_in_segment(
+        &self,
+        snapshot: &RenderSnapshot,
+        a: Point,
+        b: Point,
+        scratch: &mut Vec<u32>,
+        mut f: impl FnMut(tank_core::WallSegment),
+    ) {
+        let walls = snapshot.wall_segments();
+        if walls.is_empty() || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let sx0 = a.x.min(b.x);
+        let sx1 = a.x.max(b.x);
+        let sy0 = a.y.min(b.y);
+        let sy1 = a.y.max(b.y);
+        if sx1 < self.min_x || sx0 > self.max_x || sy1 < self.min_y || sy0 > self.max_y {
+            return;
+        }
+        let max_cx = self.width as isize - 1;
+        let max_cy = self.height as isize - 1;
+        let cx0 = ((sx0 * self.inv_scale).floor() as isize).clamp(0, max_cx) as usize;
+        let cx1 = ((sx1 * self.inv_scale).floor() as isize).clamp(0, max_cx) as usize;
+        let cy0 = ((sy0 * self.inv_scale).floor() as isize).clamp(0, max_cy) as usize;
+        let cy1 = ((sy1 * self.inv_scale).floor() as isize).clamp(0, max_cy) as usize;
+        if cx0 == cx1 && cy0 == cy1 {
+            let cell = cy0 * self.width + cx0;
+            let start = self.offsets[cell] as usize;
+            let end = self.offsets[cell + 1] as usize;
+            for &idx in &self.indices[start..end] {
+                f(walls[idx as usize]);
+            }
+            return;
+        }
+        scratch.clear();
+        for cy in cy0..=cy1 {
+            let row = cy * self.width;
+            for cx in cx0..=cx1 {
+                let cell = row + cx;
+                let start = self.offsets[cell] as usize;
+                let end = self.offsets[cell + 1] as usize;
+                scratch.extend_from_slice(&self.indices[start..end]);
+            }
+        }
+        scratch.sort_unstable();
+        scratch.dedup();
+        for &idx in scratch.iter() {
+            f(walls[idx as usize]);
+        }
+    }
+}
+
+const CLOUD_TEX_SIZE: u32 = 32;
+const CLOUD_TEX_CENTER: f32 = 16.0;
+const CLOUD_TEX_RADIUS: f32 = 15.0;
+const CLOUD_1TO1_MAX_RADIUS: u16 = 64;
+const CLOUD_1TO1_CACHE_CAP: usize = 512;
+
+const SHIELD_TEX_RADIUS: f32 = 30.0;
+const SHIELD_WAVE_OUTER_RATIO: f32 = 0.62;
+const SHIELD_1TO1_MAX_RADIUS: u16 = 160;
+const SHIELD_1TO1_CACHE_CAP: usize = 256;
+
+fn quantize_radius(r: f32, max_r: u16) -> Option<u16> {
+    let r = r.round();
+    if r < 1.0 || r > f32::from(max_r) {
+        return None;
+    }
+    let ri = r as u16;
+    if ri <= 16 {
+        Some(ri)
+    } else {
+        Some((ri + 1) & !1)
+    }
+}
+
+fn bake_cloud_sprite_radius(soft: bool, rgb: u32, radius_px: u16) -> Option<Pixmap> {
+    let r = f32::from(radius_px);
+    let half = u32::from(radius_px) + 1;
+    let size = half * 2;
+    let c = half as f32;
+    let mut pix = Pixmap::new(size, size)?;
+    let center = SkPoint::from_xy(c, c);
+    let path = PathBuilder::from_circle(c, c, r)?;
+    let stops = if soft {
+        gradient_stops(&[
+            (0.0, rgb, 255),
+            (0.26, rgb, 191),
+            (0.71, rgb, 42),
+            (1.0, rgb, 0),
+        ])
+    } else {
+        gradient_stops(&[
+            (0.0, rgb, 255),
+            (0.68, rgb, 223),
+            (0.92, rgb, 153),
+            (1.0, rgb, 0),
+        ])
+    };
+    let shader = RadialGradient::new(
+        center,
+        center,
+        r,
+        stops,
+        SpreadMode::Pad,
+        Transform::identity(),
+    )?;
+    let paint = Paint {
+        shader,
+        anti_alias: true,
+        ..Paint::default()
+    };
+    pix.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    Some(pix)
+}
+
+fn bake_shield_base_radius(tint: u32, radius_px: u16) -> Option<Pixmap> {
+    let r = f32::from(radius_px);
+    let half = u32::from(radius_px) + 1;
+    let size = half * 2;
+    let c = half as f32;
+    let mut pix = Pixmap::new(size, size)?;
+    let center = SkPoint::from_xy(c, c);
+    let path = PathBuilder::from_circle(c, c, r)?;
+    let stops = gradient_stops(&[
+        (0.0, tint, 130),
+        (0.88, tint, 130),
+        (0.98, tint, 115),
+        (1.0, tint, 0),
+    ]);
+    let shader = RadialGradient::new(
+        center,
+        center,
+        r,
+        stops,
+        SpreadMode::Pad,
+        Transform::identity(),
+    )?;
+    let paint = Paint {
+        shader,
+        anti_alias: true,
+        ..Paint::default()
+    };
+    pix.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    Some(pix)
+}
+
+fn bake_shield_wave_radius(phase_idx: u8, full_radius_px: u16) -> Option<Pixmap> {
+    let full_r = f32::from(full_radius_px);
+    let crop_r = (full_r * SHIELD_WAVE_OUTER_RATIO).ceil().max(2.0);
+    let half = crop_r as u32 + 1;
+    let size = half * 2;
+    let c = half as f32;
+    let mut pix = Pixmap::new(size, size)?;
+    let center = SkPoint::from_xy(c, c);
+    let path = PathBuilder::from_circle(c, c, crop_r)?;
+    let phase = f64::from(phase_idx) / 30.0;
+    let peak = (0.08 + 0.34 * phase) as f32;
+    let inner = (peak - 0.14).max(0.0);
+    let outer = (peak + 0.18).min(0.85);
+    let stops = gradient_stops(&[
+        (0.0, WHITE, 18),
+        (inner, WHITE, 24),
+        (peak, WHITE, 148),
+        (outer, WHITE, 0),
+        (1.0, WHITE, 0),
+    ]);
+    let shader = RadialGradient::new(
+        center,
+        center,
+        full_r,
+        stops,
+        SpreadMode::Pad,
+        Transform::identity(),
+    )?;
+    let paint = Paint {
+        shader,
+        anti_alias: true,
+        ..Paint::default()
+    };
+    pix.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    Some(pix)
+}
+
+fn bake_shield_base_sprite(tint: u32) -> Option<Pixmap> {
+    bake_shield_base_radius(tint, SHIELD_TEX_RADIUS as u16)
+}
+
+fn bake_shield_wave_sprite(phase_idx: u8) -> Option<Pixmap> {
+    bake_shield_wave_radius(phase_idx, SHIELD_TEX_RADIUS as u16)
+}
+
+fn bake_cloud_sprite(soft: bool, rgb: u32) -> Option<Pixmap> {
+    let mut pix = Pixmap::new(CLOUD_TEX_SIZE, CLOUD_TEX_SIZE)?;
+    let center = SkPoint::from_xy(CLOUD_TEX_CENTER, CLOUD_TEX_CENTER);
+    let path = PathBuilder::from_circle(CLOUD_TEX_CENTER, CLOUD_TEX_CENTER, CLOUD_TEX_RADIUS)?;
+    let stops = if soft {
+        gradient_stops(&[
+            (0.0, rgb, 255),
+            (0.26, rgb, 191),
+            (0.71, rgb, 42),
+            (1.0, rgb, 0),
+        ])
+    } else {
+        gradient_stops(&[
+            (0.0, rgb, 255),
+            (0.68, rgb, 223),
+            (0.92, rgb, 153),
+            (1.0, rgb, 0),
+        ])
+    };
+    let shader = RadialGradient::new(
+        center,
+        center,
+        CLOUD_TEX_RADIUS,
+        stops,
+        SpreadMode::Pad,
+        Transform::identity(),
+    )?;
+    let paint = Paint {
+        shader,
+        anti_alias: true,
+        ..Paint::default()
+    };
+    pix.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    Some(pix)
+}
+
+fn same_vfx_snapshot(a: &RenderSnapshot, b: &RenderSnapshot) -> bool {
+    if a.round_number() != b.round_number()
+        || a.tick() != b.tick()
+        || a.phase() != b.phase()
+        || a.dimensions() != b.dimensions()
+        || a.scale().to_bits() != b.scale().to_bits()
+        || !std::ptr::eq(a.wall_segments(), b.wall_segments())
+        || a.tanks().len() != b.tanks().len()
+        || a.bullets().len() != b.bullets().len()
+        || a.projectiles().len() != b.projectiles().len()
+        || a.crates().len() != b.crates().len()
+        || a.mines().len() != b.mines().len()
+        || a.lasers().len() != b.lasers().len()
+        || a.death_rays().len() != b.death_rays().len()
+        || a.equipment().len() != b.equipment().len()
+    {
+        return false;
+    }
+    if a.tanks().iter().zip(b.tanks()).any(|(x, y)| {
+        x.id != y.id
+            || x.alive != y.alive
+            || x.weapon != y.weapon
+            || x.pose != y.pose
+            || x.score != y.score
+    }) {
+        return false;
+    }
+    a.bullets() == b.bullets()
+        && a.projectiles() == b.projectiles()
+        && a.crates() == b.crates()
+        && a.mines() == b.mines()
+        && a.lasers() == b.lasers()
+        && a.death_rays() == b.death_rays()
+        && a.equipment() == b.equipment()
 }
 
 struct Flash {
@@ -294,6 +690,13 @@ pub(super) struct Vfx {
     rng: SplitMix64,
     shake: f64,
     offset: Point,
+    wall_grid: VfxWallGrid,
+    cloud_sprites: HashMap<(bool, u32), Pixmap>,
+    cloud_1to1_sprites: HashMap<(bool, u32, u16), Pixmap>,
+    shield_base_sprites: HashMap<u32, Pixmap>,
+    shield_wave_sprites: [Option<Pixmap>; 30],
+    shield_base_1to1: HashMap<(u32, u16), Pixmap>,
+    shield_wave_1to1: HashMap<(u8, u16), Pixmap>,
 }
 
 impl Default for Vfx {
@@ -309,13 +712,37 @@ impl Default for Vfx {
             rng: SplitMix64::new(0x4399),
             shake: 0.0,
             offset: Point::new(0.0, 0.0),
+            wall_grid: VfxWallGrid::default(),
+            cloud_sprites: HashMap::new(),
+            cloud_1to1_sprites: HashMap::new(),
+            shield_base_sprites: HashMap::new(),
+            shield_wave_sprites: std::array::from_fn(|_| None),
+            shield_base_1to1: HashMap::new(),
+            shield_wave_1to1: HashMap::new(),
         }
     }
 }
 
 impl Vfx {
+    pub(super) fn wall_grid(&self) -> &VfxWallGrid {
+        &self.wall_grid
+    }
+
+    pub(super) fn cloud_count(&self) -> usize {
+        self.clouds.len()
+    }
+
+    pub(super) fn spark_count(&self) -> usize {
+        self.sparks.len()
+    }
+
     pub(super) fn update(&mut self, snapshot: &RenderSnapshot) {
-        if self.previous.as_ref() == Some(snapshot) {
+        self.wall_grid.sync(snapshot);
+        if self
+            .previous
+            .as_ref()
+            .is_some_and(|prev| same_vfx_snapshot(prev, snapshot))
+        {
             return;
         }
         let previous = self.previous.take();
@@ -429,8 +856,10 @@ impl Vfx {
     }
 
     fn advance_particles(&mut self, snapshot: &RenderSnapshot, unit: f64) {
+        let grid = &self.wall_grid;
+        let rng = &mut self.rng;
         self.clouds
-            .retain_mut(|cloud| cloud.tick(snapshot, &mut self.rng));
+            .retain_mut(|cloud| cloud.tick(snapshot, grid, rng));
         self.sparks.retain_mut(Spark::tick);
         self.flashes.retain_mut(|flash| {
             flash.age += 1;
@@ -439,8 +868,8 @@ impl Vfx {
         for fragment in &mut self.debris {
             // 对齐 02_main_loop_and_maze.as:1022-1035：spawnCounter % 3 != 0（每 3 帧中 2 帧）拖深炭黑烟尾
             if fragment.active && !(fragment.age + 1).is_multiple_of(3) {
-                let velocity = scaled(jitter(&mut self.rng), 0.5 * unit);
-                let rgb = self.rng.rand_int(4) * GRAY_STEP;
+                let velocity = scaled(jitter(rng), 0.5 * unit);
+                let rgb = rng.rand_int(4) * GRAY_STEP;
                 self.clouds.push(cloud(
                     fragment.position,
                     velocity,
@@ -450,7 +879,7 @@ impl Vfx {
                     DEBRIS_SMOKE,
                 ));
             }
-            fragment.tick(snapshot, unit);
+            fragment.tick(snapshot, grid, unit);
         }
         self.debris.retain(|fragment| fragment.alpha > 0.0);
     }
@@ -1074,31 +1503,35 @@ impl Vfx {
         }
         // 严格对齐 death_ray.as L271-L317：
         // 死光激活期间，在光束穿透墙段的每个交点处以 50% 概率喷出 0x4D4D4D 深灰石屑（寿命 12 帧）。
+        let mut wall_scratch = Vec::new();
         for ray in snapshot
             .death_rays()
             .iter()
             .filter(|ray| ray.active_left > 0 && ray.points.len() >= 2)
         {
             for pair in ray.points.windows(2) {
-                for wall in snapshot.wall_segments() {
-                    if let Some(hit) =
-                        segment_intersection(pair[0], pair[1], wall.start(), wall.end())
-                    {
-                        if self.rng.rand_01() <= 0.5 {
-                            let angle = self.rng.rand_01() * std::f64::consts::TAU;
-                            let speed = (0.5 + 2.0 * self.rng.rand_01()) * unit;
-                            let velocity = Point::new(angle.cos() * speed, angle.sin() * speed);
-                            self.sparks.push(Spark {
-                                position: hit,
-                                velocity,
-                                radius: (0.45 + 0.85 * self.rng.rand_01()) * unit,
-                                color: SparkColor::WallChip,
-                                age: 0,
-                                lifetime: 14,
-                            });
+                let rng = &mut self.rng;
+                let sparks = &mut self.sparks;
+                self.wall_grid
+                    .for_each_wall_in_segment(snapshot, pair[0], pair[1], &mut wall_scratch, |wall| {
+                        if let Some(hit) =
+                            segment_intersection(pair[0], pair[1], wall.start(), wall.end())
+                        {
+                            if rng.rand_01() <= 0.5 {
+                                let angle = rng.rand_01() * std::f64::consts::TAU;
+                                let speed = (0.5 + 2.0 * rng.rand_01()) * unit;
+                                let velocity = Point::new(angle.cos() * speed, angle.sin() * speed);
+                                sparks.push(Spark {
+                                    position: hit,
+                                    velocity,
+                                    radius: (0.45 + 0.85 * rng.rand_01()) * unit,
+                                    color: SparkColor::WallChip,
+                                    age: 0,
+                                    lifetime: 14,
+                                });
+                            }
                         }
-                    }
-                }
+                    });
             }
         }
     }
@@ -1187,51 +1620,91 @@ impl Vfx {
     }
 
     pub(super) fn draw_clouds(
-        &self,
+        &mut self,
         canvas: &mut Canvas<'_>,
         origin: Point,
         ground: bool,
         tank_count: usize,
         laika: bool,
     ) {
-        for cloud in self
-            .clouds
-            .iter()
-            .filter(|cloud| cloud.style.ground == ground)
-        {
-            let center = translated(cloud.position, origin);
+        let clouds = &self.clouds;
+        let sprites = &mut self.cloud_sprites;
+        let sprites_1to1 = &mut self.cloud_1to1_sprites;
+        let tf = canvas.transform;
+        let axis_aligned_uniform =
+            tf.kx == 0.0 && tf.ky == 0.0 && (tf.sx - tf.sy).abs() < 1e-4 && tf.sx > 0.0;
+        for cloud in clouds.iter().filter(|cloud| cloud.style.ground == ground) {
             let alpha = opacity(cloud.alpha);
+            if alpha <= 1 || cloud.radius <= 0.0 {
+                continue;
+            }
+            let center = translated(cloud.position, origin);
             let rgb = cloud.team_target.map_or(cloud.rgb, |id| {
                 TankColors::player_for(id, tank_count, laika).turret
             });
-            if cloud.style.soft {
-                canvas.radial_disc(
-                    center,
-                    cloud.radius,
-                    &[
-                        (0.0, rgb, alpha),
-                        (0.26, rgb, alpha - alpha / 4),
-                        (0.71, rgb, alpha / 6),
-                        (1.0, rgb, 0),
-                    ],
+            if axis_aligned_uniform {
+                let screen_r = (cloud.radius as f32) * tf.sx;
+                if let Some(r_bucket) = quantize_radius(screen_r, CLOUD_1TO1_MAX_RADIUS) {
+                    let key1 = (cloud.style.soft, rgb, r_bucket);
+                    if !sprites_1to1.contains_key(&key1) {
+                        if sprites_1to1.len() >= CLOUD_1TO1_CACHE_CAP {
+                            sprites_1to1.clear();
+                        }
+                        if let Some(baked) = bake_cloud_sprite_radius(key1.0, key1.1, key1.2) {
+                            sprites_1to1.insert(key1, baked);
+                        }
+                    }
+                    if let Some(sprite) = sprites_1to1.get(&key1) {
+                        let half = (sprite.width() / 2) as f32;
+                        let sx = (center.x as f32) * tf.sx + tf.tx - half;
+                        let sy = (center.y as f32) * tf.sy + tf.ty - half;
+                        let paint = PixmapPaint {
+                            opacity: f32::from(alpha) / 255.0,
+                            ..PixmapPaint::default()
+                        };
+                        canvas.scene.draw_pixmap(
+                            sx.round() as i32,
+                            sy.round() as i32,
+                            sprite.as_ref(),
+                            &paint,
+                            Transform::identity(),
+                            None,
+                        );
+                        continue;
+                    }
+                }
+            }
+            let key = (cloud.style.soft, rgb);
+            if !sprites.contains_key(&key) {
+                if let Some(baked) = bake_cloud_sprite(key.0, key.1) {
+                    sprites.insert(key, baked);
+                }
+            }
+            if let Some(sprite) = sprites.get(&key) {
+                let scale = cloud.radius as f32 / CLOUD_TEX_RADIUS;
+                let local_tf = Transform::from_row(
+                    scale,
+                    0.0,
+                    0.0,
+                    scale,
+                    center.x as f32 - CLOUD_TEX_CENTER * scale,
+                    center.y as f32 - CLOUD_TEX_CENTER * scale,
                 );
-            } else {
-                canvas.radial_disc(
-                    center,
-                    cloud.radius,
-                    &[
-                        (0.0, rgb, alpha),
-                        (0.68, rgb, (u16::from(alpha) * 7 / 8) as u8),
-                        (0.92, rgb, (u16::from(alpha) * 3 / 5) as u8),
-                        (1.0, rgb, 0),
-                    ],
-                );
+                let draw_tf = tf.pre_concat(local_tf);
+                let paint = PixmapPaint {
+                    opacity: f32::from(alpha) / 255.0,
+                    quality: FilterQuality::Bilinear,
+                    ..PixmapPaint::default()
+                };
+                canvas
+                    .scene
+                    .draw_pixmap(0, 0, sprite.as_ref(), &paint, draw_tf, None);
             }
         }
     }
 
     pub(super) fn draw_particles(
-        &self,
+        &mut self,
         canvas: &mut Canvas<'_>,
         origin: Point,
         unit: f64,
@@ -1255,9 +1728,21 @@ impl Vfx {
             let angle = spark.velocity.y.atan2(spark.velocity.x).to_degrees();
             let points = [(1.27, 0.0), (0.0, 0.85), (-1.04, 0.0), (0.0, -0.72)]
                 .map(|(x, y)| local(center, angle, radius, x, y));
-            let tail = translated(center, scaled(spark.velocity, -0.56));
-            if let Some(path) = polyline(&[tail, center], false) {
-                canvas.stroke(&path, rgb, (alpha * life * 0.22) as u8, &beam_style(radius));
+            let tail_alpha = (alpha * life * 0.22) as u8;
+            if tail_alpha >= 4 {
+                let tail = translated(center, scaled(spark.velocity, -0.56));
+                if let Some(path) = polyline(&[tail, center], false) {
+                    canvas.stroke(
+                        &path,
+                        rgb,
+                        tail_alpha,
+                        &Stroke {
+                            width: radius as f32,
+                            line_cap: LineCap::Butt,
+                            ..Stroke::default()
+                        },
+                    );
+                }
             }
             if let Some(path) = polyline(&points, true) {
                 canvas.fill(&path, rgb, (alpha * life.sqrt()) as u8);
@@ -1458,15 +1943,30 @@ fn arc_path(center: Point, radius: f64, direction: f64, half_sweep: f64) -> Opti
     polyline(&points, false)
 }
 
-fn aimer_path(points: &[Point], origin: Point, unit: f64, rng: &mut impl GameRng) -> Option<Path> {
+fn aimer_path(
+    first_override: Option<Point>,
+    points: &[Point],
+    origin: Point,
+    unit: f64,
+    rng: &mut impl GameRng,
+) -> Option<Path> {
+    if points.len() < 2 {
+        return None;
+    }
     let mut path = PathBuilder::new();
     let stride = 2.0 * unit;
     let mut remaining = 0.0;
     let mut lit = false;
     let mut run = 0;
     let mut segments = 0;
-    for edge in points.windows(2) {
-        let length = distance(edge[0], edge[1]);
+    for idx in 0..points.len() - 1 {
+        let p0 = if idx == 0 {
+            first_override.unwrap_or(points[0])
+        } else {
+            points[idx]
+        };
+        let p1 = points[idx + 1];
+        let length = distance(p0, p1);
         let mut covered = 0.0;
         while covered + 1e-9 < length {
             if remaining <= 1e-9 {
@@ -1478,7 +1978,7 @@ fn aimer_path(points: &[Point], origin: Point, unit: f64, rng: &mut impl GameRng
                 lit = rng.rand_01() > 0.69 && run < 2;
                 run = if lit { run + 1 } else { 0 };
                 if lit {
-                    let start = translated(between(edge[0], edge[1], covered / length), origin);
+                    let start = translated(between(p0, p1, covered / length), origin);
                     path.move_to(start.x as f32, start.y as f32);
                 }
             }
@@ -1488,7 +1988,7 @@ fn aimer_path(points: &[Point], origin: Point, unit: f64, rng: &mut impl GameRng
             let visible = (remaining + step - 0.48 * unit).clamp(0.0, step);
             if lit && visible > 1e-9 {
                 let end = translated(
-                    between(edge[0], edge[1], (covered - step + visible) / length),
+                    between(p0, p1, (covered - step + visible) / length),
                     origin,
                 );
                 path.line_to(end.x as f32, end.y as f32);
@@ -1536,29 +2036,45 @@ impl Canvas<'_> {
         let snapshot = frame.snapshot;
         let unit = snapshot.scale() / 50.0;
         for mark in snapshot.aimers() {
-            let mut points = mark.points.clone();
-            if let (Some(start), Some(tank)) =
-                (points.first_mut(), snapshot.tanks().get(mark.owner))
-            {
-                let pose = frame.tank_pose(tank.id, tank.pose);
-                let offset = delta(*start, tank.pose.position);
-                *start = local(
-                    pose.position,
-                    pose.angle_deg - tank.pose.angle_deg,
-                    1.0,
-                    offset.x,
-                    offset.y,
-                );
-            }
+            let first_override = mark
+                .points
+                .first()
+                .zip(snapshot.tanks().get(mark.owner))
+                .map(|(&start, tank)| {
+                    let pose = frame.tank_pose(tank.id, tank.pose);
+                    let offset = delta(start, tank.pose.position);
+                    local(
+                        pose.position,
+                        pose.angle_deg - tank.pose.angle_deg,
+                        1.0,
+                        offset.x,
+                        offset.y,
+                    )
+                });
             let mut rng =
                 SplitMix64::new(effect_tick(snapshot) ^ (mark.owner as u64).rotate_left(32));
-            if let Some(path) = aimer_path(&points, origin, unit, &mut rng) {
-                self.stroke(&path, BLACK, 92, &beam_style((2.7 * unit).max(2.3)));
+            if let Some(path) = aimer_path(first_override, &mark.points, origin, unit, &mut rng) {
+                self.stroke(
+                    &path,
+                    BLACK,
+                    92,
+                    &Stroke {
+                        width: (2.7 * unit).max(2.3) as f32,
+                        line_cap: LineCap::Butt,
+                        line_join: LineJoin::Round,
+                        ..Stroke::default()
+                    },
+                );
                 self.stroke(
                     &path,
                     TankColors::player_for(mark.owner, snapshot.tanks().len(), laika).turret,
                     255,
-                    &beam_style((1.75 * unit).max(1.5)),
+                    &Stroke {
+                        width: (1.75 * unit).max(1.5) as f32,
+                        line_cap: LineCap::Butt,
+                        line_join: LineJoin::Round,
+                        ..Stroke::default()
+                    },
                 );
             }
         }
@@ -1580,7 +2096,13 @@ impl Canvas<'_> {
         }
     }
 
-    pub(super) fn shields(&mut self, frame: RenderFrame<'_>, origin: Point, laika: bool) {
+    pub(super) fn shields(
+        &mut self,
+        vfx: &mut Vfx,
+        frame: RenderFrame<'_>,
+        origin: Point,
+        laika: bool,
+    ) {
         for &equipment in frame.snapshot.equipment() {
             let EquipmentSnapshot::Shield {
                 owner,
@@ -1620,32 +2142,107 @@ impl Canvas<'_> {
                 frame.snapshot.tick(),
                 &impacts,
             );
-            self.radial_disc(
-                center,
-                radius,
-                &[
-                    (0.0, tint, alpha(130)),
-                    (0.88, tint, alpha(130)),
-                    (0.98, tint, alpha(115)),
-                    (1.0, tint, 0),
-                ],
-            );
-            // AS1 waveFractions: [0, f1, f2, f3, 250]，f1 线性推进到 60 后重置，对应圆盘内侧柔和白环。
-            let phase = f64::from(wave_phase % 30) / 30.0;
-            let peak = (0.08 + 0.34 * phase) as f32;
-            let inner = (peak - 0.14).max(0.0);
-            let outer = (peak + 0.18).min(0.85);
-            self.radial_disc(
-                center,
-                radius,
-                &[
-                    (0.0, WHITE, alpha(18)),
-                    (inner, WHITE, alpha(24)),
-                    (peak, WHITE, alpha(148)),
-                    (outer, WHITE, 0),
-                    (1.0, WHITE, 0),
-                ],
-            );
+            let ctf = self.transform;
+            let axis_aligned_uniform =
+                ctf.kx == 0.0 && ctf.ky == 0.0 && (ctf.sx - ctf.sy).abs() < 1e-4 && ctf.sx > 0.0;
+            let phase_idx = (wave_phase % 30) as u8;
+            let mut drew_1to1 = false;
+            if axis_aligned_uniform {
+                let screen_r = (radius as f32) * ctf.sx;
+                if let Some(r_bucket) = quantize_radius(screen_r, SHIELD_1TO1_MAX_RADIUS) {
+                    let sx_center = (center.x as f32) * ctf.sx + ctf.tx;
+                    let sy_center = (center.y as f32) * ctf.sy + ctf.ty;
+                    let base_key = (tint, r_bucket);
+                    if !vfx.shield_base_1to1.contains_key(&base_key) {
+                        if vfx.shield_base_1to1.len() >= SHIELD_1TO1_CACHE_CAP {
+                            vfx.shield_base_1to1.clear();
+                        }
+                        if let Some(baked) = bake_shield_base_radius(tint, r_bucket) {
+                            vfx.shield_base_1to1.insert(base_key, baked);
+                        }
+                    }
+                    let wave_key = (phase_idx, r_bucket);
+                    if !vfx.shield_wave_1to1.contains_key(&wave_key) {
+                        if vfx.shield_wave_1to1.len() >= SHIELD_1TO1_CACHE_CAP {
+                            vfx.shield_wave_1to1.clear();
+                        }
+                        if let Some(baked) = bake_shield_wave_radius(phase_idx, r_bucket) {
+                            vfx.shield_wave_1to1.insert(wave_key, baked);
+                        }
+                    }
+                    if let (Some(base_pix), Some(wave_pix)) = (
+                        vfx.shield_base_1to1.get(&base_key),
+                        vfx.shield_wave_1to1.get(&wave_key),
+                    ) {
+                        let paint = PixmapPaint {
+                            opacity: strength as f32,
+                            ..PixmapPaint::default()
+                        };
+                        let bh = (base_pix.width() / 2) as f32;
+                        self.scene.draw_pixmap(
+                            (sx_center - bh).round() as i32,
+                            (sy_center - bh).round() as i32,
+                            base_pix.as_ref(),
+                            &paint,
+                            Transform::identity(),
+                            None,
+                        );
+                        let wh = (wave_pix.width() / 2) as f32;
+                        self.scene.draw_pixmap(
+                            (sx_center - wh).round() as i32,
+                            (sy_center - wh).round() as i32,
+                            wave_pix.as_ref(),
+                            &paint,
+                            Transform::identity(),
+                            None,
+                        );
+                        drew_1to1 = true;
+                    }
+                }
+            }
+            if !drew_1to1 {
+                let scale = radius as f32 / SHIELD_TEX_RADIUS;
+                let paint = PixmapPaint {
+                    opacity: strength as f32,
+                    quality: FilterQuality::Bilinear,
+                    ..PixmapPaint::default()
+                };
+                if !vfx.shield_base_sprites.contains_key(&tint) {
+                    if let Some(baked) = bake_shield_base_sprite(tint) {
+                        vfx.shield_base_sprites.insert(tint, baked);
+                    }
+                }
+                if let Some(base_pix) = vfx.shield_base_sprites.get(&tint) {
+                    let bh = (base_pix.width() / 2) as f32;
+                    let tf = ctf.pre_concat(Transform::from_row(
+                        scale,
+                        0.0,
+                        0.0,
+                        scale,
+                        center.x as f32 - bh * scale,
+                        center.y as f32 - bh * scale,
+                    ));
+                    self.scene
+                        .draw_pixmap(0, 0, base_pix.as_ref(), &paint, tf, None);
+                }
+                let pi = phase_idx as usize;
+                if vfx.shield_wave_sprites[pi].is_none() {
+                    vfx.shield_wave_sprites[pi] = bake_shield_wave_sprite(phase_idx);
+                }
+                if let Some(wave_pix) = vfx.shield_wave_sprites[pi].as_ref() {
+                    let wh = (wave_pix.width() / 2) as f32;
+                    let w_tf = ctf.pre_concat(Transform::from_row(
+                        scale,
+                        0.0,
+                        0.0,
+                        scale,
+                        center.x as f32 - wh * scale,
+                        center.y as f32 - wh * scale,
+                    ));
+                    self.scene
+                        .draw_pixmap(0, 0, wave_pix.as_ref(), &paint, w_tf, None);
+                }
+            }
             for impact in impacts
                 .into_iter()
                 .flatten()
@@ -1802,7 +2399,13 @@ impl Canvas<'_> {
         }
     }
 
-    pub(super) fn death_rays(&mut self, snapshot: &RenderSnapshot, origin: Point, laika: bool) {
+    pub(super) fn death_rays(
+        &mut self,
+        wall_grid: &VfxWallGrid,
+        snapshot: &RenderSnapshot,
+        origin: Point,
+        laika: bool,
+    ) {
         let unit = snapshot.scale() / 50.0;
         for ray in snapshot.death_rays() {
             let rgb = TankColors::player_for(ray.owner, snapshot.tanks().len(), laika).energy;
@@ -1910,29 +2513,36 @@ impl Canvas<'_> {
                 let mut arc_rng = SplitMix64::new(
                     effect_tick(snapshot) ^ (ray.owner as u64).rotate_left(24) ^ 0xD3A7_4A1C,
                 );
+                let mut wall_scratch = Vec::new();
                 for pair in ray.points.windows(2) {
-                    for wall in snapshot.wall_segments() {
-                        if let Some(hit) =
-                            segment_intersection(pair[0], pair[1], wall.start(), wall.end())
-                        {
-                            if arc_rng.rand_01() <= 0.5 {
-                                let mut jagged = Vec::with_capacity(9);
-                                let mut cur = translated(hit, origin);
-                                jagged.push(cur);
-                                for _ in 0..8 {
-                                    cur = Point::new(
-                                        cur.x + (arc_rng.rand_01() * 10.0 - 5.0) * unit,
-                                        cur.y + (arc_rng.rand_01() * 10.0 - 5.0) * unit,
-                                    );
+                    wall_grid.for_each_wall_in_segment(
+                        snapshot,
+                        pair[0],
+                        pair[1],
+                        &mut wall_scratch,
+                        |wall| {
+                            if let Some(hit) =
+                                segment_intersection(pair[0], pair[1], wall.start(), wall.end())
+                            {
+                                if arc_rng.rand_01() <= 0.5 {
+                                    let mut jagged = Vec::with_capacity(9);
+                                    let mut cur = translated(hit, origin);
                                     jagged.push(cur);
-                                }
-                                if let Some(bolt) = polyline(&jagged, false) {
-                                    self.stroke(&bolt, rgb, 175, &beam_style((1.5 * unit).max(1.2)));
-                                    self.stroke(&bolt, WHITE, 215, &beam_style((0.75 * unit).max(0.65)));
+                                    for _ in 0..8 {
+                                        cur = Point::new(
+                                            cur.x + (arc_rng.rand_01() * 10.0 - 5.0) * unit,
+                                            cur.y + (arc_rng.rand_01() * 10.0 - 5.0) * unit,
+                                        );
+                                        jagged.push(cur);
+                                    }
+                                    if let Some(bolt) = polyline(&jagged, false) {
+                                        self.stroke(&bolt, rgb, 175, &beam_style((1.5 * unit).max(1.2)));
+                                        self.stroke(&bolt, WHITE, 215, &beam_style((0.75 * unit).max(0.65)));
+                                    }
                                 }
                             }
-                        }
-                    }
+                        },
+                    );
                 }
             }
         }
@@ -2198,7 +2808,7 @@ mod tests {
             Point::new(85.0, 210.0),
         ];
         let mut rng = AllLit(0);
-        let path = aimer_path(&points, Point::new(0.0, 0.0), 1.0, &mut rng).unwrap();
+        let path = aimer_path(None, &points, Point::new(0.0, 0.0), 1.0, &mut rng).unwrap();
         assert_eq!(rng.0, 100);
         let mut scene = Pixmap::new(100, 220).unwrap();
         let mut canvas = Canvas {
@@ -2217,7 +2827,7 @@ mod tests {
             Point::new(1.8, 0.0),
             Point::new(1.8, 3.0),
         ];
-        let path = aimer_path(&points, Point::new(0.0, 0.0), 1.0, &mut AllLit(0)).unwrap();
+        let path = aimer_path(None, &points, Point::new(0.0, 0.0), 1.0, &mut AllLit(0)).unwrap();
         let left = tiny_skia::Point::from_xy(1.52, 0.0);
         let up = tiny_skia::Point::from_xy(1.8, 0.2);
         let actual = path.points();
@@ -2342,7 +2952,9 @@ mod tests {
         };
         let corner = local(start, 0.0, unit, -2.5, -1.0);
         assert!(battle.maze().hit_wall(corner.x, corner.y));
-        debris.tick(&snapshot, unit);
+        let mut grid = VfxWallGrid::default();
+        grid.sync(&snapshot);
+        debris.tick(&snapshot, &grid, unit);
         assert!(!debris.active);
         assert_eq!(debris.position, start);
         assert_eq!(debris.alpha, 95.0);
@@ -2515,7 +3127,13 @@ mod tests {
                 scene: &mut scene,
                 transform: Transform::from_scale(2.0, 2.0),
             };
-            canvas.shields(RenderFrame::still(snapshot), arena_origin(snapshot), false);
+            let mut vfx = Vfx::default();
+            canvas.shields(
+                &mut vfx,
+                RenderFrame::still(snapshot),
+                arena_origin(snapshot),
+                false,
+            );
             scene
         };
         let idle = raster(&charged);

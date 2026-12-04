@@ -87,6 +87,29 @@ impl SkidEffects<'_> {
 }
 
 impl SkidParticle {
+    pub(crate) fn encode_state(&self, w: &mut crate::state_codec::BinWriter) {
+        let Self { alpha, rubble } = self;
+        w.write_f64(*alpha);
+        w.write_bool(rubble.is_some());
+        if let Some(SkidRubble { position, velocity }) = rubble {
+            w.write_point(*position);
+            w.write_point(*velocity);
+        }
+    }
+
+    pub(crate) fn decode_state(r: &mut crate::state_codec::BinReader<'_>) -> Result<Self, String> {
+        let alpha = r.read_f64()?;
+        let rubble = if r.read_bool()? {
+            Some(SkidRubble {
+                position: r.read_point()?,
+                velocity: r.read_point()?,
+            })
+        } else {
+            None
+        };
+        Ok(Self { alpha, rubble })
+    }
+
     pub(crate) fn advance(&mut self, walls: &impl WallHitQuery, rng: &mut impl GameRng) -> bool {
         if let Some(rubble) = &mut self.rubble {
             if rubble.velocity.x < 0.5 && rubble.velocity.y < 0.5 {
@@ -208,6 +231,105 @@ impl TankPose {
     }
 }
 
+pub const MAX_COLLISION_POINTS: usize = 23;
+
+/// 栈内联的坦克碰撞探针数组，零堆分配且兼容 `&[Point]` 切片用法。
+#[derive(Clone, Copy)]
+pub struct CollisionPoints {
+    data: [Point; MAX_COLLISION_POINTS],
+    len: u8,
+}
+
+impl CollisionPoints {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            data: [Point::new(0.0, 0.0); MAX_COLLISION_POINTS],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, point: Point) {
+        let idx = usize::from(self.len);
+        self.data[idx] = point;
+        self.len += 1;
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[Point] {
+        &self.data[..usize::from(self.len)]
+    }
+}
+
+impl Default for CollisionPoints {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::ops::Deref for CollisionPoints {
+    type Target = [Point];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[Point]> for CollisionPoints {
+    #[inline]
+    fn as_ref(&self) -> &[Point] {
+        self.as_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a CollisionPoints {
+    type Item = &'a Point;
+    type IntoIter = std::slice::Iter<'a, Point>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl std::fmt::Debug for CollisionPoints {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
+impl PartialEq for CollisionPoints {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<Vec<Point>> for CollisionPoints {
+    #[inline]
+    fn eq(&self, other: &Vec<Point>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<[Point]> for CollisionPoints {
+    #[inline]
+    fn eq(&self, other: &[Point]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+const TANK_BOUND_LOCAL_RADIUS: f64 = 75.0;
+const HULL_BOUND_LOCAL_RADIUS: f64 = 55.0;
+
+#[inline]
+fn right_from_angle_deg(angle_deg: f64) -> Point {
+    let (sin, cos) = crate::det_math::sin_cos(angle_deg.to_radians());
+    Point::new(cos, sin)
+}
+
 #[derive(Clone, Copy)]
 struct TankTransform {
     pose: TankPose,
@@ -216,19 +338,26 @@ struct TankTransform {
 }
 
 impl TankTransform {
+    #[inline]
     fn new(pose: TankPose, scale: f64) -> Self {
-        let (sin, cos) = pose.angle_deg.to_radians().sin_cos();
         Self {
             pose,
             scale,
-            right: Point::new(cos, sin),
+            right: right_from_angle_deg(pose.angle_deg),
         }
     }
 
+    #[inline]
+    const fn with_right(pose: TankPose, scale: f64, right: Point) -> Self {
+        Self { pose, scale, right }
+    }
+
+    #[inline]
     fn forward(self) -> Point {
         Point::new(self.right.y, -self.right.x)
     }
 
+    #[inline]
     fn to_world(self, local: Point) -> Point {
         // 本地 Y 向下，世界位置为 center + local.x * right - local.y * forward。
         self.pose
@@ -237,6 +366,7 @@ impl TankTransform {
             .offset(self.forward(), -local.y * self.scale)
     }
 
+    #[inline]
     fn local_vector(self, world: Point) -> Point {
         Point::new(
             (world.x * self.right.x + world.y * self.right.y) / self.scale,
@@ -244,6 +374,7 @@ impl TankTransform {
         )
     }
 
+    #[inline]
     fn to_local(self, world: Point) -> Point {
         self.local_vector(world.offset(self.pose.position, -1.0))
     }
@@ -257,6 +388,7 @@ pub struct Tank {
     id: TankId,
     scale: f64,
     pose: TankPose,
+    cached_right: Point,
     movement_origin: TankPose,
     weapon: WeaponKind,
     pub(crate) equipment: Equipment,
@@ -269,10 +401,12 @@ pub struct Tank {
 impl Tank {
     pub(crate) fn new(id: TankId, mut pose: TankPose, scale: f64) -> Self {
         pose.angle_deg = pose.angle_deg.rem_euclid(360.0);
+        let cached_right = right_from_angle_deg(pose.angle_deg);
         Self {
             id,
             scale,
             pose,
+            cached_right,
             movement_origin: pose,
             weapon: WeaponKind::Bullet,
             equipment: Equipment::None,
@@ -281,6 +415,68 @@ impl Tank {
             alive: true,
             trigger_pressed: false,
         }
+    }
+
+    pub(crate) fn encode_state(&self, w: &mut crate::state_codec::BinWriter) {
+        let Self {
+            id,
+            scale,
+            pose,
+            cached_right: _,
+            movement_origin,
+            weapon,
+            equipment,
+            mines_left,
+            missile_launched,
+            alive,
+            trigger_pressed,
+        } = self;
+        w.write_u8(*id as u8);
+        w.write_f64(*scale);
+        w.write_pose(*pose);
+        w.write_pose(*movement_origin);
+        w.write_weapon(*weapon);
+        equipment.encode_state(w);
+        w.write_u32(*mines_left);
+        w.write_bool(*missile_launched);
+        w.write_bool(*alive);
+        w.write_bool(*trigger_pressed);
+    }
+
+    pub(crate) fn decode_state(r: &mut crate::state_codec::BinReader<'_>) -> Result<Self, String> {
+        let id = usize::from(r.read_u8()?);
+        let scale = r.read_f64()?;
+        let pose = r.read_pose()?;
+        let movement_origin = r.read_pose()?;
+        let weapon = r.read_weapon()?;
+        let equipment = Equipment::decode_state(r)?;
+        let mines_left = r.read_u32()?;
+        let missile_launched = r.read_bool()?;
+        let alive = r.read_bool()?;
+        let trigger_pressed = r.read_bool()?;
+        Ok(Self {
+            id,
+            scale,
+            pose,
+            cached_right: right_from_angle_deg(pose.angle_deg),
+            movement_origin,
+            weapon,
+            equipment,
+            mines_left,
+            missile_launched,
+            alive,
+            trigger_pressed,
+        })
+    }
+
+    #[inline]
+    fn sync_right(&mut self) {
+        self.cached_right = right_from_angle_deg(self.pose.angle_deg);
+    }
+
+    #[inline]
+    fn transform(&self) -> TankTransform {
+        TankTransform::with_right(self.pose, self.tank_scale(), self.cached_right)
     }
 
     pub const fn id(&self) -> TankId {
@@ -322,8 +518,9 @@ impl Tank {
     }
 
     /// 将未缩放的坦克局部点转换为迷宫局部坐标。
+    #[inline]
     pub fn local_to_global(&self, point: Point) -> Point {
-        TankTransform::new(self.pose, self.tank_scale()).to_world(point)
+        self.transform().to_world(point)
     }
 
     fn front_samples(&self) -> ([Point; 8], usize) {
@@ -353,26 +550,51 @@ impl Tank {
             .chain(LEFT)
     }
 
+    /// 返回当前武器的探针（栈内联零堆分配），依次为前、后、右、左。
+    #[inline]
+    pub fn collision_points_inline(&self) -> CollisionPoints {
+        let transform = self.transform();
+        let mut points = CollisionPoints::new();
+        for point in self.samples() {
+            points.push(transform.to_world(point));
+        }
+        points
+    }
+
     /// 返回当前武器的探针，依次为前、后、右、左。
     pub fn collision_points(&self) -> Vec<Point> {
-        let transform = TankTransform::new(self.pose, self.tank_scale());
-        self.samples()
-            .map(|point| transform.to_world(point))
-            .collect()
+        self.collision_points_inline().as_slice().to_vec()
     }
 
-    pub(crate) fn death_ray_probes(&self) -> impl Iterator<Item = Point> + '_ {
+    pub(crate) fn death_ray_probes_inline(&self) -> CollisionPoints {
+        let transform = self.transform();
         let (front, count) = self.front_samples();
-        front
-            .into_iter()
-            .take(count)
-            .chain(LEFT)
-            .chain(REAR)
-            .map(|point| self.local_to_global(point))
+        let mut points = CollisionPoints::new();
+        for point in front.into_iter().take(count).chain(LEFT).chain(REAR) {
+            points.push(transform.to_world(point));
+        }
+        points
     }
 
+    #[inline]
+    pub(crate) fn hull_bound_radius(&self) -> f64 {
+        HULL_BOUND_LOCAL_RADIUS * self.tank_scale()
+    }
+
+    #[inline]
+    pub(crate) fn bound_radius(&self) -> f64 {
+        TANK_BOUND_LOCAL_RADIUS * self.tank_scale()
+    }
+
+    #[inline]
     pub(crate) fn hull_contains(&self, point: Point) -> bool {
-        let local = TankTransform::new(self.pose, self.tank_scale()).to_local(point);
+        let dx = point.x - self.pose.position.x;
+        let dy = point.y - self.pose.position.y;
+        let bound = self.hull_bound_radius();
+        if dx * dx + dy * dy > bound * bound {
+            return false;
+        }
+        let local = self.transform().to_local(point);
         HULL.padded(HIT_BOUNDARY_TOLERANCE).contains(local)
     }
 
@@ -401,13 +623,13 @@ impl Tank {
     }
 
     pub(crate) fn hitbox_corners(&self) -> [[Point; 4]; 2] {
-        let transform = TankTransform::new(self.pose, self.tank_scale());
+        let transform = self.transform();
         self.hit_shapes()
             .map(|shape| shape.corners().map(|point| transform.to_world(point)))
     }
 
     pub(crate) fn world_aabb(&self) -> Aabb {
-        let transform = TankTransform::new(self.pose, self.tank_scale());
+        let transform = self.transform();
         let mut min = self.pose.position;
         let mut max = min;
         let profile = self.turret_outline().iter().map(|&(x, y)| Point::new(x, y));
@@ -420,7 +642,7 @@ impl Tank {
     }
 
     pub fn samples_hit_wall(&self, walls: &(impl WallHitQuery + ?Sized)) -> bool {
-        let transform = TankTransform::new(self.pose, self.tank_scale());
+        let transform = self.transform();
         self.samples().any(|point| {
             let world = transform.to_world(point);
             walls.hit_wall(world.x, world.y)
@@ -428,8 +650,15 @@ impl Tank {
     }
 
     /// 精确到边界的底盘矩形与当前炮塔轮廓的并集。
+    #[inline]
     pub fn contains(&self, point: Point) -> bool {
-        let local = TankTransform::new(self.pose, self.tank_scale()).to_local(point);
+        let dx = point.x - self.pose.position.x;
+        let dy = point.y - self.pose.position.y;
+        let bound = self.bound_radius();
+        if dx * dx + dy * dy > bound * bound {
+            return false;
+        }
+        let local = self.transform().to_local(point);
         HULL.padded(HIT_BOUNDARY_TOLERANCE).contains(local)
             || (self.turret().padded(HIT_BOUNDARY_TOLERANCE).contains(local)
                 && self.turret_contains(local))
@@ -439,18 +668,24 @@ impl Tank {
         outline_contains(self.turret_outline(), p)
     }
 
+    #[inline]
     pub(crate) fn first_hit(&self, from: Point, delta: Point) -> Option<f64> {
-        first_hit_with_outline(
-            self.pose,
-            self.tank_scale(),
-            self.turret_outline(),
-            from,
-            delta,
-        )
+        let bound = self.bound_radius();
+        let to = from.offset(delta, 1.0);
+        let pos = self.pose.position;
+        if pos.x + bound < from.x.min(to.x)
+            || pos.x - bound > from.x.max(to.x)
+            || pos.y + bound < from.y.min(to.y)
+            || pos.y - bound > from.y.max(to.y)
+        {
+            return None;
+        }
+        first_hit_with_transform(self.transform(), self.turret_outline(), from, delta)
     }
 
+    #[inline]
     pub(crate) fn forward(&self) -> Point {
-        TankTransform::new(self.pose, self.tank_scale()).forward()
+        self.transform().forward()
     }
 
     pub(crate) fn weapon_rotation(&self) -> f64 {
@@ -459,7 +694,7 @@ impl Tank {
 
     pub(crate) fn is_blocked(&self, maze: &Maze) -> bool {
         let scale = self.tank_scale();
-        let transform = TankTransform::new(self.pose, scale);
+        let transform = self.transform();
         self.samples_hit_wall(&maze.drawn_walls())
             || self.hit_shapes().iter().any(|shape| {
                 let (center, half) = shape.center_and_half();
@@ -472,7 +707,7 @@ impl Tank {
     }
 
     fn group_blocked(&self, walls: &impl WallHitQuery, points: &[Point], expansion: f64) -> bool {
-        let transform = TankTransform::new(self.pose, self.tank_scale());
+        let transform = self.transform();
         points.iter().any(|point| {
             let p = transform.to_world(Point::new(point.x * expansion, point.y * expansion));
             walls.hit_wall(p.x, p.y)
@@ -536,6 +771,7 @@ impl Tank {
             - f64::from(u8::from(input.backward)) * reverse;
         let turn_step = f64::from(i8::from(input.right) - i8::from(input.left)) * TURN_STEP;
         self.pose.angle_deg = flash_rotation(self.pose.angle_deg);
+        self.sync_right();
         for _ in 0..STEPS {
             self.turn(turn_step);
             self.pose = self
@@ -548,6 +784,7 @@ impl Tank {
             // 冲锋直接调用移动函数，碰墙时沿用脚本记录的 oldX/oldY/oldRot。
             self.pose = self.movement_origin;
             self.pose.angle_deg = flash_rotation(self.pose.angle_deg);
+            self.sync_right();
             let (front, count) = self.front_samples();
             let leading: &[Point] = if move_step > 0.0 {
                 &front[..count]
@@ -558,11 +795,14 @@ impl Tank {
             };
             let mut old_position = self.pose.position;
             let mut old_rotation = self.pose.angle_deg;
+            let mut old_right = self.cached_right;
             for _ in 0..STEPS {
                 old_rotation = self.pose.angle_deg;
+                old_right = self.cached_right;
                 self.turn(turn_step);
                 if self.samples_hit_wall(&walls) {
                     self.pose.angle_deg = old_rotation;
+                    self.cached_right = old_right;
                     bumped = true;
                 }
 
@@ -584,6 +824,7 @@ impl Tank {
                         self.clear_ends(&walls, forward, reverse);
                         if self.samples_hit_wall(&walls) {
                             self.pose.angle_deg = old_rotation;
+                            self.cached_right = old_right;
                             if self.samples_hit_wall(&walls) {
                                 self.pose.position = old_position;
                             }
@@ -603,23 +844,29 @@ impl Tank {
                 } else {
                     TURN_SPEED_DEG - offset
                 };
+                let prev_right = self.cached_right;
                 self.turn(correction);
                 if self.samples_hit_wall(&walls) {
-                    self.turn(-correction);
+                    self.pose.angle_deg = flash_rotation(self.pose.angle_deg - correction);
+                    self.cached_right = prev_right;
                 }
             }
         }
         self.pose.angle_deg = self.pose.angle_deg.rem_euclid(360.0);
+        self.sync_right();
         !bumped
     }
 
     fn turn(&mut self, delta: f64) {
-        self.pose.angle_deg = flash_rotation(self.pose.angle_deg + delta);
+        if delta != 0.0 {
+            self.pose.angle_deg = flash_rotation(self.pose.angle_deg + delta);
+            self.sync_right();
+        }
     }
 
     fn movement_direction(&self, offset: f64) -> Point {
         let angle = (self.pose.angle_deg + offset) * std::f64::consts::PI / 180.0;
-        Point::new(angle.cos(), angle.sin())
+        Point::new(crate::det_math::cos(angle), crate::det_math::sin(angle))
     }
 
     fn prevent_corner_stick(&mut self, walls: &impl WallHitQuery, reverse: f64) {
@@ -748,7 +995,20 @@ pub(crate) fn first_hit_with_outline(
     from: Point,
     delta: Point,
 ) -> Option<f64> {
-    let transform = TankTransform::new(pose, tank_scale);
+    first_hit_with_transform(
+        TankTransform::new(pose, tank_scale),
+        turret_outline,
+        from,
+        delta,
+    )
+}
+
+fn first_hit_with_transform(
+    transform: TankTransform,
+    turret_outline: &'static [(f64, f64)],
+    from: Point,
+    delta: Point,
+) -> Option<f64> {
     let local = transform.to_local(from);
     let delta = transform.local_vector(delta);
     let hull_hit = HULL

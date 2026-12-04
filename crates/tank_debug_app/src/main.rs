@@ -90,42 +90,46 @@ impl Mode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum RenderPacing {
     #[default]
-    Interpolated,
-    Interpolated120,
-    Native,
+    Smooth60,
+    Smooth90,
+    Smooth120,
+    Native25,
 }
 
 impl RenderPacing {
     fn toggle(&mut self) {
         *self = match self {
-            Self::Interpolated => Self::Interpolated120,
-            Self::Interpolated120 => Self::Native,
-            Self::Native => Self::Interpolated,
+            Self::Smooth60 => Self::Smooth90,
+            Self::Smooth90 => Self::Smooth120,
+            Self::Smooth120 => Self::Native25,
+            Self::Native25 => Self::Smooth60,
         };
     }
 
     fn fps(self) -> usize {
         match self {
-            Self::Interpolated => 60,
-            Self::Interpolated120 => 120,
-            Self::Native => TICK_HZ as usize,
+            Self::Smooth60 => 60,
+            Self::Smooth90 => 90,
+            Self::Smooth120 => 120,
+            Self::Native25 => TICK_HZ as usize,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Self::Interpolated => "60Hz插值",
-            Self::Interpolated120 => "120Hz插值",
-            Self::Native => "25Hz原生",
+            Self::Smooth60 => "60Hz插值",
+            Self::Smooth90 => "90Hz插值",
+            Self::Smooth120 => "120Hz插值",
+            Self::Native25 => "25Hz原生",
         }
     }
 
     fn alpha(self, accumulated: Duration) -> f64 {
         match self {
-            Self::Interpolated | Self::Interpolated120 => {
+            Self::Smooth60 | Self::Smooth90 | Self::Smooth120 => {
                 accumulated.div_duration_f64(TICK_DURATION).min(1.0)
             }
-            Self::Native => 1.0,
+            Self::Native25 => 1.0,
         }
     }
 }
@@ -211,7 +215,7 @@ fn window_title_text(
     };
     let sound = if muted { "静音" } else { "音效开" };
     format!(
-        "坦克对战 [{mode_label}] [{}] [{round}] [{sound}] | P/Tab探针 N切模式 V皮肤 F帧率 B乱斗 U静音 G菜单 T设置 R重开",
+        "坦克对战 [{mode_label}] [{}] [{round}] [{sound}] | P/Tab探针 N切模式 V皮肤 F/F4帧率 B乱斗 U静音 G菜单 T设置 R重开",
         pacing.label()
     )
 }
@@ -225,10 +229,10 @@ fn window_title(mode: Mode, pacing: RenderPacing, randomized: bool, muted: bool)
 struct LaunchConfig {
     mode: GameMode,
     seed: Option<u64>,
-    native_25hz: bool,
-    fps_120hz: bool,
+    pacing: RenderPacing,
     classic_ai_pool: bool,
     is_3v3: bool,
+    bench_render: bool,
 }
 
 fn parse_launch_config<I, S>(args: I) -> LaunchConfig
@@ -239,10 +243,10 @@ where
     let mut cfg = LaunchConfig {
         mode: GameMode::LocalTwo,
         seed: None,
-        native_25hz: false,
-        fps_120hz: false,
+        pacing: RenderPacing::default(),
         classic_ai_pool: false,
         is_3v3: false,
+        bench_render: false,
     };
     let mut iter = args.into_iter().skip(1);
     while let Some(arg) = iter.next() {
@@ -250,12 +254,16 @@ where
         if s == "--3v3" {
             cfg.mode = GameMode::TeamThree;
             cfg.is_3v3 = true;
-        } else if s == "--native-25hz" {
-            cfg.native_25hz = true;
-            cfg.fps_120hz = false;
+        } else if s == "--25hz" || s == "--native-25hz" || s == "--fps=25" {
+            cfg.pacing = RenderPacing::Native25;
+        } else if s == "--60hz" || s == "--fps=60" {
+            cfg.pacing = RenderPacing::Smooth60;
+        } else if s == "--90hz" || s == "--fps=90" {
+            cfg.pacing = RenderPacing::Smooth90;
         } else if s == "--120hz" || s == "--fps=120" {
-            cfg.fps_120hz = true;
-            cfg.native_25hz = false;
+            cfg.pacing = RenderPacing::Smooth120;
+        } else if s == "--bench-render" {
+            cfg.bench_render = true;
         } else if s == "--classic-ai-pool" {
             cfg.classic_ai_pool = true;
         } else if s == "--ai-ffa" {
@@ -280,10 +288,130 @@ where
     cfg
 }
 
+fn run_render_bench(pacing: RenderPacing, seed: u64) -> Result<(), Box<dyn Error>> {
+    const BENCH_TICKS: usize = 180;
+    let _ = run_render_bench_ticks(pacing, seed, BENCH_TICKS)?;
+    Ok(())
+}
+
+fn run_render_bench_ticks(
+    pacing: RenderPacing,
+    seed: u64,
+    ticks: usize,
+) -> Result<(usize, crate::render::RenderBenchStats), Box<dyn Error>> {
+    let mode = GameMode::LaikaTriple;
+    let mut menu = MenuOverlayState::default();
+    let settings = BattleSettings::default();
+    let mut battle = menu.preferences().new_random_battle(mode, None, seed)?;
+    let mut rules = RoundRules::new(seed.rotate_left(1));
+    rules.randomized = true;
+    rules.start_round(&mut battle);
+    let mut bots = bots_for_game_mode(mode, settings);
+    let mut snapshots = Snapshots::new(&battle);
+    menu.start_match(mode, snapshots.current());
+    let mut frame = Frame::new()?;
+    frame.bench_stats = Some(crate::render::RenderBenchStats::default());
+    let out_sz = (WIDTH * 2, HEIGHT * 2);
+    let target_fps = pacing.fps();
+    let logic_hz = TICK_HZ as usize;
+    let bench_start = Instant::now();
+    let mut sim_elapsed = Duration::ZERO;
+    let mut total_drawn = 0usize;
+
+    for tick_idx in 0..ticks {
+        let sim_t0 = Instant::now();
+        let tank_count = battle.tanks().len();
+        let mut inputs = vec![tank_core::TankInput::default(); tank_count];
+        if !battle.phase().frozen() {
+            let snap = snapshots.current();
+            for (input, bot) in inputs.iter_mut().zip(&mut bots) {
+                if let Some(bot) = bot {
+                    *input = bot.input(battle.maze(), snap);
+                }
+            }
+        }
+        battle.step(&inputs)?;
+        if battle.round_number() != snapshots.current().round_number() {
+            rules.start_round(&mut battle);
+            bots = bots_for_game_mode(mode, settings);
+        } else {
+            rules.spawn_crate_if_due(&mut battle);
+        }
+        snapshots.advance(&battle);
+        menu.observe_snapshot(snapshots.current());
+        sim_elapsed += sim_t0.elapsed();
+
+        let laika_status = bots.iter().flatten().next().map(LaikaBot::status);
+        let frame_start = tick_idx * target_fps / logic_hz;
+        let frame_end = ((tick_idx + 1) * target_fps / logic_hz).max(frame_start + 1);
+        for f_idx in frame_start..frame_end {
+            let alpha = match pacing {
+                RenderPacing::Native25 => 1.0,
+                _ => {
+                    let t = (f_idx as f64) * (logic_hz as f64) / (target_fps as f64);
+                    (t - tick_idx as f64).clamp(0.0, 1.0)
+                }
+            };
+            frame.draw_with_menu(
+                snapshots.frame(alpha),
+                false,
+                laika_status,
+                Some(&menu),
+                out_sz,
+            )?;
+            total_drawn += 1;
+        }
+    }
+
+    let total_ms = bench_start.elapsed().as_secs_f64() * 1000.0;
+    let sim_ms = sim_elapsed.as_secs_f64() * 1000.0;
+    let render_ms = (total_ms - sim_ms).max(0.0);
+    let ms_per_frame = render_ms / total_drawn.max(1) as f64;
+    let fps = 1000.0 / ms_per_frame.max(1e-6);
+    println!(
+        "RenderBench {}x{} ({} ticks, {} frames @{}): total={:.1}ms sim={:.1}ms render={:.1}ms ({:.2} ms/frame, {:.1} FPS)",
+        out_sz.0,
+        out_sz.1,
+        ticks,
+        total_drawn,
+        pacing.label(),
+        total_ms,
+        sim_ms,
+        render_ms,
+        ms_per_frame,
+        fps
+    );
+    let stats = frame.bench_stats.unwrap_or_default();
+    if stats.frames > 0 {
+        let f = stats.frames as f64;
+        let ms = |ns: u64| ns as f64 / 1e6 / f;
+        println!(
+            "  breakdown (ms/f): vfx_upd={:.2} bg={:.2} g_clouds={:.2} spr+ray={:.2} shields={:.2} part+cl={:.2} proj+las={:.2} hud={:.2} menu={:.2} pack={:.2} | avg clouds={:.0} sparks={:.0} projs={:.0}",
+            ms(stats.vfx_update_ns),
+            ms(stats.bg_copy_ns),
+            ms(stats.clouds_ns),
+            ms(stats.sprites_ns),
+            ms(stats.shields_ns),
+            ms(stats.particles_other_ns),
+            ms(stats.projectiles_ns),
+            ms(stats.hud_ns),
+            ms(stats.menu_ns),
+            ms(stats.pack_ns),
+            stats.cloud_count as f64 / f,
+            stats.spark_count as f64 / f,
+            stats.proj_count as f64 / f,
+        );
+    }
+    Ok((total_drawn, stats))
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let time = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let default_seed = time.as_secs() ^ u64::from(time.subsec_nanos()).rotate_left(32);
     let launch = parse_launch_config(std::env::args());
+    if launch.bench_render {
+        return run_render_bench(launch.pacing, launch.seed.unwrap_or(0x4399));
+    }
     let mut match_seed = launch.seed.unwrap_or(default_seed);
     let is_3v3 = launch.is_3v3;
     let mut mode = launch.mode;
@@ -296,13 +424,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         battle.set_enabled_specials(&[tank_core::WeaponKind::Laser]);
     }
     let mut bots = bots_for_game_mode(mode, menu.preferences().battle_settings());
-    let mut pacing = if launch.native_25hz {
-        RenderPacing::Native
-    } else if launch.fps_120hz {
-        RenderPacing::Interpolated120
-    } else {
-        RenderPacing::default()
-    };
+    let mut pacing = launch.pacing;
     let mut rules = RoundRules::new(match_seed.rotate_left(1));
     if is_3v3 {
         rules.randomized = true;
@@ -445,7 +567,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             if switch_mode {
                 start_new_mode = Some(next_game_mode(mode));
             }
-            let switch_pacing = keys.take_toggle(Key::F);
+            let switch_pacing = keys.take_toggle(Key::F) | keys.take_toggle(Key::F4);
             if switch_pacing {
                 pacing.toggle();
                 window.set_target_fps(pacing.fps());
@@ -538,7 +660,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
                 }
             }
-            let before_audio = snapshots.current().clone();
+            let need_audio = audio.status() != audio::QueueStatus::Disabled && !audio.is_muted();
+            let before_audio = need_audio.then(|| snapshots.current().clone());
             battle.step(&inputs)?;
             let mut keys = keyboard.borrow_mut();
             keys.set_round_frozen(battle.phase().frozen());
@@ -553,7 +676,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             snapshots.advance(&battle);
             menu.observe_snapshot(snapshots.current());
-            audio::observe_battle_audio(&mut audio, &before_audio, snapshots.current(), &inputs);
+            if let Some(ref before) = before_audio {
+                audio::observe_battle_audio(&mut audio, before, snapshots.current(), &inputs);
+            }
             accumulated -= TICK_DURATION;
         }
 
@@ -716,6 +841,7 @@ fn held_keys() -> Option<Vec<Key>> {
         (Key::N, b'N'),
         (Key::V, b'V'),
         (Key::F, b'F'),
+        (Key::F4, 0x73),
         (Key::B, b'B'),
         (Key::U, b'U'),
         (Key::G, b'G'),
@@ -821,24 +947,64 @@ mod tests {
     #[test]
     fn f4_toggles_pacing_and_uses_latest_snapshot_in_native_mode() {
         let mut pacing = RenderPacing::default();
+        assert_eq!(pacing, RenderPacing::Smooth60);
         assert_eq!(pacing.fps(), 60);
+        assert_eq!(pacing.label(), "60Hz插值");
         assert_eq!(pacing.alpha(TICK_DURATION / 2), 0.5);
         assert_eq!(pacing.alpha(TICK_DURATION * 2), 1.0);
+
         pacing.toggle();
+        assert_eq!(pacing, RenderPacing::Smooth90);
+        assert_eq!(pacing.fps(), 90);
+        assert_eq!(pacing.label(), "90Hz插值");
+        assert_eq!(pacing.alpha(TICK_DURATION / 2), 0.5);
+        assert!(window_title(Mode::LaikaDuel, pacing, false, false)
+            .contains("[双Laika] [90Hz插值]"));
+
+        pacing.toggle();
+        assert_eq!(pacing, RenderPacing::Smooth120);
         assert_eq!(pacing.fps(), 120);
+        assert_eq!(pacing.label(), "120Hz插值");
         assert_eq!(pacing.alpha(TICK_DURATION / 2), 0.5);
         assert!(window_title(Mode::LaikaDuel, pacing, false, false)
             .contains("[双Laika] [120Hz插值]"));
+
         pacing.toggle();
+        assert_eq!(pacing, RenderPacing::Native25);
         assert_eq!(pacing.fps(), 25);
+        assert_eq!(pacing.label(), "25Hz原生");
         assert_eq!(pacing.alpha(Duration::ZERO), 1.0);
         assert_eq!(pacing.alpha(TICK_DURATION / 2), 1.0);
         assert!(window_title(Mode::LaikaDuel, pacing, true, false)
             .contains("[双Laika] [25Hz原生] [随机道具乱斗]"));
+
         pacing.toggle();
+        assert_eq!(pacing, RenderPacing::Smooth60);
         assert_eq!(pacing.fps(), 60);
-        let cfg = parse_launch_config(["tank_debug_app", "--120hz"]);
-        assert!(cfg.fps_120hz && !cfg.native_25hz);
+
+        assert_eq!(
+            parse_launch_config(["tank_debug_app", "--60hz"]).pacing,
+            RenderPacing::Smooth60
+        );
+        assert_eq!(
+            parse_launch_config(["tank_debug_app", "--90hz"]).pacing,
+            RenderPacing::Smooth90
+        );
+        assert_eq!(
+            parse_launch_config(["tank_debug_app", "--120hz"]).pacing,
+            RenderPacing::Smooth120
+        );
+        assert_eq!(
+            parse_launch_config(["tank_debug_app", "--25hz"]).pacing,
+            RenderPacing::Native25
+        );
+        assert_eq!(
+            parse_launch_config(["tank_debug_app", "--native-25hz"]).pacing,
+            RenderPacing::Native25
+        );
+        let bench_cfg = parse_launch_config(["tank_debug_app", "--bench-render", "--90hz"]);
+        assert!(bench_cfg.bench_render);
+        assert_eq!(bench_cfg.pacing, RenderPacing::Smooth90);
     }
 
     #[test]
@@ -961,9 +1127,22 @@ mod tests {
             "--classic-ai-pool",
         ]);
         assert_eq!(cfg.mode, GameMode::LaikaTriple);
-        assert!(cfg.native_25hz);
+        assert_eq!(cfg.pacing, RenderPacing::Native25);
         assert_eq!(cfg.seed, Some(42));
         assert!(cfg.classic_ai_pool);
         assert!(!cfg.is_3v3);
+    }
+
+    #[test]
+    fn bench_render_produces_exact_interpolated_frame_counts_for_60_90_120hz() {
+        for (pacing, expected_frames) in [
+            (RenderPacing::Smooth60, 12),
+            (RenderPacing::Smooth90, 18),
+            (RenderPacing::Smooth120, 24),
+        ] {
+            let (drawn, stats) = run_render_bench_ticks(pacing, 0x4399, 5).unwrap();
+            assert_eq!(drawn, expected_frames);
+            assert_eq!(stats.frames, expected_frames as u64);
+        }
     }
 }

@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::bullet::Bullet;
-use crate::config::{BattleOptions, BattleSettings, CrateSettings, MazeOptions};
+use crate::config::{BattleOptions, BattleSettings, CrateSettings, MazeOptions, MAX_TANKS};
 use crate::crate_pickup::CrateSystem;
 use crate::equipment::{Equipment, EquipmentKind};
 use crate::maze::{Cell, Maze, MazeError};
@@ -78,7 +78,10 @@ impl fmt::Display for BattleError {
                 "每 tick 必须提交 {expected} 份输入，实际收到 {actual} 份"
             ),
             Self::InvalidTankCount { count } => {
-                write!(formatter, "对战需要 1 到 6 辆坦克，实际收到 {count} 辆")
+                write!(
+                    formatter,
+                    "对战需要 1 到 {MAX_TANKS} 辆坦克，实际收到 {count} 辆"
+                )
             }
             Self::SpawnAreaTooSmall => write!(formatter, "连通出生区域至少需要每辆坦克对应两格"),
             Self::Maze(error) => fmt::Display::fmt(error, formatter),
@@ -121,7 +124,7 @@ pub struct Battle {
     tick: u64,
     round_number: u64,
     phase: RoundPhase,
-    scores: Vec<u64>,
+    scores: [u64; MAX_TANKS],
     fixed_maze: Option<MazeOptions>,
     rng: SplitMix64,
     tanks: Vec<Tank>,
@@ -132,6 +135,138 @@ pub struct Battle {
 }
 
 impl Battle {
+    /// 将当前完整对战状态序列化为跨平台确定性的纯 4399 二进制字节流（`TTST` v1）。
+    pub fn to_state_bytes(&self) -> Vec<u8> {
+        use crate::state_codec::{BinWriter, STATE_MAGIC, STATE_VERSION};
+
+        let Self {
+            maze,
+            settings,
+            tick,
+            round_number,
+            phase,
+            scores,
+            fixed_maze,
+            rng,
+            tanks,
+            bullets,
+            skid_particles,
+            crates,
+            special,
+        } = self;
+
+        let mut w = BinWriter::with_capacity(2048);
+        w.write_bytes(&STATE_MAGIC);
+        w.write_u8(STATE_VERSION);
+        maze.encode_state(&mut w);
+        w.write_battle_settings(*settings);
+        w.write_u64(*tick);
+        w.write_u64(*round_number);
+        w.write_round_phase(*phase);
+        w.write_u8(tanks.len() as u8);
+        for &score in scores.iter().take(tanks.len()) {
+            w.write_u64(score);
+        }
+        w.write_bool(fixed_maze.is_some());
+        if let Some(m) = fixed_maze {
+            w.write_maze_options(*m);
+        }
+        w.write_u64(rng.state());
+        for tank in tanks {
+            tank.encode_state(&mut w);
+        }
+        w.write_u32(bullets.len() as u32);
+        for bullet in bullets {
+            bullet.encode_state(&mut w);
+        }
+        w.write_u32(skid_particles.len() as u32);
+        for skid in skid_particles {
+            skid.encode_state(&mut w);
+        }
+        crates.encode_state(&mut w);
+        special.encode_state(&mut w);
+        w.into_bytes()
+    }
+
+    /// 从 `Battle::to_state_bytes` 导出的二进制字节流比特级精确还原完整对战状态。
+    pub fn from_state_bytes(bytes: &[u8]) -> Result<Self, String> {
+        use crate::state_codec::{BinReader, STATE_MAGIC, STATE_VERSION};
+
+        let mut r = BinReader::new(bytes);
+        let magic = r.read_exact::<4>()?;
+        if magic != STATE_MAGIC {
+            return Err("无效的状态快照魔数".to_string());
+        }
+        let version = r.read_u8()?;
+        if version != STATE_VERSION {
+            return Err(format!("不支持的状态快照版本: {version}"));
+        }
+        let maze = Maze::decode_state(&mut r)?;
+        let settings = r.read_battle_settings()?;
+        let tick = r.read_u64()?;
+        let round_number = r.read_u64()?;
+        let phase = r.read_round_phase()?;
+        let tank_count = usize::from(r.read_u8()?);
+        if tank_count == 0 || tank_count > MAX_TANKS {
+            return Err(format!("无效坦克数量: {tank_count}"));
+        }
+        let mut scores = [0u64; MAX_TANKS];
+        for slot in scores.iter_mut().take(tank_count) {
+            *slot = r.read_u64()?;
+        }
+        let fixed_maze = if r.read_bool()? {
+            Some(r.read_maze_options()?)
+        } else {
+            None
+        };
+        let rng = SplitMix64::new(r.read_u64()?);
+        let mut tanks = Vec::with_capacity(tank_count);
+        for expected_id in 0..tank_count {
+            let tank = Tank::decode_state(&mut r)?;
+            if tank.id() != expected_id {
+                return Err(format!(
+                    "坦克槽位索引不匹配: 期望 {expected_id}, 实际 {}",
+                    tank.id()
+                ));
+            }
+            tanks.push(tank);
+        }
+        let b_len = r.read_len(256)?;
+        let mut bullets = Vec::with_capacity(b_len);
+        for _ in 0..b_len {
+            let bullet = Bullet::decode_state(&mut r)?;
+            if bullet.owner() >= tank_count {
+                return Err(format!("无效普通弹归属坦克 ID: {}", bullet.owner()));
+            }
+            bullets.push(bullet);
+        }
+        let s_len = r.read_len(2048)?;
+        let mut skid_particles = Vec::with_capacity(s_len);
+        for _ in 0..s_len {
+            skid_particles.push(SkidParticle::decode_state(&mut r)?);
+        }
+        let crates = CrateSystem::decode_state(&mut r)?;
+        let special = SpecialWeapons::decode_state(&mut r, tank_count)?;
+        if r.remaining() != 0 {
+            return Err(format!("状态快照末尾存在 {} 字节多余数据", r.remaining()));
+        }
+        Ok(Self {
+            maze,
+            settings,
+            tick,
+            round_number,
+            phase,
+            scores,
+            fixed_maze,
+            rng,
+            tanks,
+            bullets,
+            skid_particles,
+            crates,
+            special,
+        })
+    }
+
     /// 出生位置必须在迷宫内，位姿为有限数值，并且坦克轮廓不与墙相交。
     pub fn new(
         maze: Maze,
@@ -193,7 +328,7 @@ impl Battle {
             tick: 0,
             round_number: 1,
             phase: Self::initial_phase(tanks.len()),
-            scores: vec![0; tanks.len()],
+            scores: [0; MAX_TANKS],
             fixed_maze,
             rng,
             tanks,
@@ -215,7 +350,7 @@ impl Battle {
     }
 
     fn validate_tank_count(count: usize) -> Result<(), BattleError> {
-        if (1..=6).contains(&count) {
+        if (1..=MAX_TANKS).contains(&count) {
             Ok(())
         } else {
             Err(BattleError::InvalidTankCount { count })
@@ -324,7 +459,7 @@ impl Battle {
     }
 
     pub fn scores(&self) -> &[u64] {
-        &self.scores
+        &self.scores[..self.tanks.len()]
     }
 
     pub const fn maze(&self) -> &Maze {
@@ -395,12 +530,32 @@ impl Battle {
         self.special.set_remote_aim(id, aim)
     }
 
+    /// 查询指定坦克的加特林活动状态，返回 `(warmup_left, fire_ticks_left)`。
+    /// 若该坦克当前未处于加特林发射/预热/收枪流程中则返回 `None`。
+    pub fn gatling_state(&self, id: TankId) -> Option<(u32, u32)> {
+        self.special.gatling_state(id)
+    }
+
     pub fn snapshot(&self) -> RenderSnapshot {
         RenderSnapshot::capture_battle(self)
     }
 
-    /// 输入按坦克 ID 排列。先移动和发射，再处理拾取、飞行物和新箱子。
-    pub fn step(&mut self, inputs: &[TankInput]) -> Result<TickReport, BattleError> {
+    /// 复用已有 `RenderSnapshot` 的内部缓冲刷新当前帧快照（零稳态堆分配）。
+    pub fn snapshot_into(&self, snapshot: &mut RenderSnapshot) {
+        snapshot.capture_battle_into(self);
+    }
+
+    /// 零堆分配计算当前对战状态的 64 位 FNV-1a 校验和，与 `self.snapshot().state_checksum()` 比特一致。
+    pub fn state_checksum(&self) -> u64 {
+        crate::snapshot::checksum_battle(self)
+    }
+
+    /// 复用调用方 `hits` 缓冲步进一个 tick，消除稳态 `Vec<Hit>` 分配。返回步进后的逻辑 tick。
+    pub fn step_into(
+        &mut self,
+        inputs: &[TankInput],
+        hits: &mut Vec<Hit>,
+    ) -> Result<u64, BattleError> {
         if inputs.len() != self.tanks.len() {
             return Err(BattleError::InputCount {
                 expected: self.tanks.len(),
@@ -408,17 +563,20 @@ impl Battle {
             });
         }
 
-        let hits = if self.phase.frozen() {
-            Vec::new()
-        } else {
-            self.step_simulation(inputs)
-        };
+        hits.clear();
+        if !self.phase.frozen() {
+            self.step_simulation_into(inputs, hits);
+        }
         self.advance_phase(!hits.is_empty())?;
         self.tick += 1;
-        Ok(TickReport {
-            tick: self.tick,
-            hits,
-        })
+        Ok(self.tick)
+    }
+
+    /// 输入按坦克 ID 排列。先移动和发射，再处理拾取、飞行物和新箱子。
+    pub fn step(&mut self, inputs: &[TankInput]) -> Result<TickReport, BattleError> {
+        let mut hits = Vec::new();
+        let tick = self.step_into(inputs, &mut hits)?;
+        Ok(TickReport { tick, hits })
     }
 
     fn advance_phase(&mut self, tank_destroyed: bool) -> Result<(), BattleError> {
@@ -489,7 +647,7 @@ impl Battle {
         Ok(())
     }
 
-    fn step_simulation(&mut self, inputs: &[TankInput]) -> Vec<Hit> {
+    fn step_simulation_into(&mut self, inputs: &[TankInput], hits: &mut Vec<Hit>) {
         // AS1 先取得本帧的 clip 列表。新建弹体立即可见，从下一帧才开始推进。
         let existing_bullets = self.bullets.len();
         let existing_specials = self.special.frame_start();
@@ -534,14 +692,13 @@ impl Battle {
         }
         self.crates.advance(&self.maze, &mut self.tanks);
 
-        let mut hits = Vec::new();
         let tanks = &mut self.tanks;
         self.special.steer_remotes(inputs, existing_specials);
         self.special.advance_equipment(
             &self.maze,
             tanks,
             self.settings.use_smooth_collision,
-            &mut hits,
+            hits,
             &mut SkidEffects {
                 rng: &mut self.rng,
                 particles: &mut self.skid_particles,
@@ -552,15 +709,10 @@ impl Battle {
             tank.equipment.advance_shield(alive);
         }
         retain_existing(&mut self.bullets, existing_bullets, |bullet| {
-            bullet.advance(&self.maze, tanks, &mut hits)
+            bullet.advance(&self.maze, tanks, hits)
         });
-        self.special.advance(
-            &self.maze,
-            tanks,
-            &mut self.rng,
-            &mut hits,
-            existing_specials,
-        );
+        self.special
+            .advance(&self.maze, tanks, &mut self.rng, hits, existing_specials);
         retain_existing(&mut self.skid_particles, existing_particles, |particle| {
             particle.advance(&self.maze.drawn_walls(), &mut self.rng)
         });
@@ -570,7 +722,6 @@ impl Battle {
         }
         self.crates
             .advance_spawn_timer(&self.maze, &self.tanks, &mut self.rng);
-        hits
     }
 }
 
@@ -1119,8 +1270,10 @@ mod tests {
             Err(BattleError::SpawnAreaTooSmall)
         );
         assert_eq!(
-            Battle::new_random_round(7, BattleSettings::default(), None, 10),
-            Err(BattleError::InvalidTankCount { count: 7 })
+            Battle::new_random_round(MAX_TANKS + 1, BattleSettings::default(), None, 10),
+            Err(BattleError::InvalidTankCount {
+                count: MAX_TANKS + 1
+            })
         );
         let options = Some(MazeOptions {
             width: 3,
@@ -1133,5 +1286,157 @@ mod tests {
         assert_eq!(battle.maze().dimensions(), (3, 2));
         assert_eq!(battle.round_number(), 2);
         assert_eq!(battle.scores(), &[0, 0, 0]);
+    }
+
+    #[test]
+    fn battle_state_bytes_round_trip_matches_future_simulation_bit_exact() {
+        let mut passages = Vec::new();
+        for x in 0..8u32 {
+            for y in 0..6u32 {
+                if x + 1 < 8 {
+                    passages.push((Cell::new(x, y), Cell::new(x + 1, y)));
+                }
+                if y + 1 < 6 {
+                    passages.push((Cell::new(x, y), Cell::new(x, y + 1)));
+                }
+            }
+        }
+        let maze = Maze::from_passages(8, 6, &passages).unwrap();
+        let spawns = [
+            TankPose::new(maze.cell_center(Cell::new(1, 1)).unwrap(), 90.0),
+            TankPose::new(maze.cell_center(Cell::new(6, 1)).unwrap(), 180.0),
+            TankPose::new(maze.cell_center(Cell::new(1, 4)).unwrap(), 0.0),
+            TankPose::new(maze.cell_center(Cell::new(6, 4)).unwrap(), 270.0),
+        ];
+        let options = BattleSettings::default().with_crates(CrateSettings::new(4, 0.25));
+        let mut original = Battle::new_with_options(maze, options, &spawns).unwrap();
+
+        // 覆盖 Gatling、Laser、Mine、DeathRay、Frag、RcMissile、Shield、ElToro 与普通弹/道具箱
+        assert!(original.set_equipment(0, Some(EquipmentKind::Shield)));
+        assert!(original.set_equipment(1, Some(EquipmentKind::ElToro)));
+        assert!(original.debug_set_weapon(0, WeaponKind::Gatling));
+        assert!(original.debug_set_weapon(2, WeaponKind::Mine));
+        assert!(original.debug_set_weapon(3, WeaponKind::Frag));
+        original.debug_spawn_crate();
+
+        let make_inputs = |tick: u32| -> [TankInput; 4] {
+            [
+                TankInput {
+                    forward: tick % 5 < 3,
+                    backward: false,
+                    left: tick % 9 < 2,
+                    right: tick % 11 == 0,
+                    fire: tick < 45 || (55..75).contains(&tick) || tick % 17 == 0,
+                },
+                TankInput {
+                    forward: tick % 4 < 2,
+                    backward: tick % 13 == 0,
+                    left: false,
+                    right: tick % 7 < 3,
+                    fire: tick == 5 || tick % 21 == 0,
+                },
+                TankInput {
+                    forward: tick % 6 < 4,
+                    backward: false,
+                    left: tick % 8 < 2,
+                    right: false,
+                    fire: tick == 2 || tick == 10 || tick == 30 || tick == 60 || tick % 19 == 0,
+                },
+                TankInput {
+                    forward: tick % 5 < 2,
+                    backward: tick % 11 < 2,
+                    left: tick % 7 == 0,
+                    right: tick % 9 < 2,
+                    fire: tick == 3 || tick == 22 || tick == 48 || tick == 70 || tick % 23 == 0,
+                },
+            ]
+        };
+
+        for tick in 0..80u32 {
+            if tick == 25 {
+                if original.tanks()[1].is_alive() {
+                    original.debug_set_weapon(1, WeaponKind::Laser);
+                }
+                if original.tanks()[3].is_alive() {
+                    original.debug_set_weapon(3, WeaponKind::RcMissile);
+                    original.set_remote_aim(3, Some(Point::new(260.0, 180.0)));
+                }
+            }
+            if tick == 45 {
+                if original.tanks()[2].is_alive() {
+                    original.debug_set_weapon(2, WeaponKind::DeathRay);
+                }
+            }
+            if tick == 65 {
+                if original.tanks()[0].is_alive() {
+                    original.debug_set_weapon(0, WeaponKind::Homing);
+                }
+                original.set_remote_aim(3, None);
+            }
+            let inputs = make_inputs(tick);
+            original.step(&inputs).unwrap();
+            assert_eq!(original.state_checksum(), original.snapshot().state_checksum());
+        }
+
+        let bytes = original.to_state_bytes();
+        let mut restored = Battle::from_state_bytes(&bytes).expect("state bytes must decode");
+        assert_eq!(restored.state_checksum(), original.state_checksum());
+        assert_eq!(restored.snapshot(), original.snapshot());
+
+        for tick in 80..180u32 {
+            let inputs = make_inputs(tick);
+            let rep_orig = original.step(&inputs).unwrap();
+            let rep_rest = restored.step(&inputs).unwrap();
+            assert_eq!(rep_rest.tick, rep_orig.tick);
+            assert_eq!(rep_rest.hits, rep_orig.hits, "hits diverged at tick {tick}");
+            assert_eq!(
+                restored.state_checksum(),
+                original.state_checksum(),
+                "checksum diverged at tick {tick}"
+            );
+            assert_eq!(
+                restored.state_checksum(),
+                restored.snapshot().state_checksum(),
+                "Battle vs RenderSnapshot checksum diverged at tick {tick}"
+            );
+        }
+    }
+
+    #[test]
+    fn step_into_snapshot_into_gatling_state_and_eight_tanks_work() {
+        let maze_opts = Some(MazeOptions {
+            width: 8,
+            height: 6,
+            open_dead_ends: true,
+        });
+        let mut a =
+            Battle::new_random_round(MAX_TANKS, BattleSettings::default(), maze_opts, 4399)
+                .unwrap();
+        let mut b = a.clone();
+        assert_eq!(a.tanks().len(), MAX_TANKS);
+        assert_eq!(a.scores().len(), MAX_TANKS);
+
+        a.debug_set_weapon(0, WeaponKind::Gatling);
+        b.debug_set_weapon(0, WeaponKind::Gatling);
+        assert_eq!(a.gatling_state(0), None);
+
+        let mut reusable_snap = a.snapshot();
+        let mut hits = Vec::new();
+        for tick in 0..40u32 {
+            let mut inputs = [TankInput::default(); MAX_TANKS];
+            inputs[0].fire = true;
+            inputs[1].forward = tick % 2 == 0;
+            inputs[2].right = tick % 3 == 0;
+            let report = a.step(&inputs).unwrap();
+            let tick_b = b.step_into(&inputs, &mut hits).unwrap();
+            assert_eq!(tick_b, report.tick);
+            assert_eq!(hits, report.hits);
+            b.snapshot_into(&mut reusable_snap);
+            assert_eq!(reusable_snap, a.snapshot());
+            assert_eq!(b.state_checksum(), reusable_snap.state_checksum());
+            if tick == 0 {
+                assert_eq!(a.gatling_state(0), Some((10, 69)));
+            }
+        }
     }
 }
