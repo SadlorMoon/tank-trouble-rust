@@ -250,20 +250,22 @@ impl HudState {
             }
         } else {
             for tank in snapshot.tanks() {
-                players[tank.id] = Some(Player {
-                    score: tank.score,
-                    weapon: tank.weapon,
-                    live_bullets: tank.live_bullets,
-                    alive: tank.alive,
-                    equipment: "",
-                });
+                if let Some(slot) = players.get_mut(tank.id) {
+                    *slot = Some(Player {
+                        score: tank.score,
+                        weapon: tank.weapon,
+                        live_bullets: tank.live_bullets,
+                        alive: tank.alive,
+                        equipment: "",
+                    });
+                }
             }
             for equipment in snapshot.equipment() {
                 let (id, label) = match equipment {
                     EquipmentSnapshot::ElToro { owner, .. } => (*owner, "  蛮牛"),
                     EquipmentSnapshot::Shield { owner, .. } => (*owner, "  护盾"),
                 };
-                if let Some(player) = &mut players[id] {
+                if let Some(Some(player)) = players.get_mut(id) {
                     player.equipment = label;
                 }
             }
@@ -312,7 +314,7 @@ impl HudContent {
         } else if id == 1 && self.laika.is_some() {
             AI_NAME
         } else {
-            PLAYER_NAMES[id]
+            PLAYER_NAMES.get(id).copied().unwrap_or("玩家 1")
         }
     }
 }

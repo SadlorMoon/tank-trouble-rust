@@ -1,0 +1,1155 @@
+//! Sleek 4399-aesthetic Spectator & Replay HUD overlay (Kill Feed, overhead labels, trails, replay bar).
+
+use std::collections::{HashMap, VecDeque};
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+use tank_core::config::{HEIGHTTOBOTTOM, MOVIEHEIGHT, MOVIEWIDTH};
+use tank_core::{Hit, Point, ProjectileKind, RenderSnapshot, TankId, WeaponKind};
+use tiny_skia::{
+    Color, FillRule, LineCap, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, Transform,
+};
+use ttf_parser::{Face, OutlineBuilder};
+
+use crate::interpolate::RenderFrame;
+
+const STAGE_W: f32 = MOVIEWIDTH as f32;
+const STAGE_H: f32 = MOVIEHEIGHT as f32;
+const ARENA_H: f32 = (MOVIEHEIGHT - HEIGHTTOBOTTOM) as f32;
+
+pub const MAX_KILL_FEED: usize = 4;
+pub const KILL_FEED_LIFETIME_SECS: f32 = 3.5;
+pub const MAX_TRAIL_TICKS: usize = 30;
+const MAX_THOUGHT_DISPLAY_CHARS: usize = 26;
+
+// Replay bar layout inside the unused bottom 28px strip (y = 452..480)
+const BAR_Y: f32 = STAGE_H - 28.0;
+const BAR_H: f32 = 28.0;
+const TRACK_X: f32 = 212.0;
+const TRACK_W: f32 = STAGE_W - TRACK_X - 16.0;
+const TRACK_Y: f32 = BAR_Y + 11.0;
+const TRACK_H: f32 = 6.0;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct KillFeedEntry {
+    pub killer_id: TankId,
+    pub killer_name: String,
+    pub victim_id: TankId,
+    pub victim_name: String,
+    pub weapon_label: String,
+    pub is_self: bool,
+    pub age_secs: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReplayBarState {
+    pub current_tick: u32,
+    pub total_ticks: u32,
+    pub speed_label: &'static str,
+    pub paused: bool,
+    pub kill_ticks: Vec<u32>,
+    pub takeover_slot: Option<usize>,
+    pub takeover_name: Option<String>,
+    pub takeover_origin_tick: Option<u32>,
+}
+
+/// Overlay state passed into `Frame::render_with_spectator`.
+#[derive(Clone, Debug, Default)]
+pub struct SpectatorOverlay {
+    pub show_labels: bool,
+    pub show_trails: bool,
+    pub show_kill_feed: bool,
+    pub names: Vec<String>,
+    pub thoughts: Vec<Option<String>>,
+    pub kill_feed: VecDeque<KillFeedEntry>,
+    pub trails: Vec<VecDeque<Point>>,
+    pub replay_bar: Option<ReplayBarState>,
+}
+
+impl SpectatorOverlay {
+    pub fn new(names: Vec<String>, show_labels: bool) -> Self {
+        let count = names.len();
+        Self {
+            show_labels,
+            show_trails: false,
+            show_kill_feed: true,
+            names,
+            thoughts: vec![None; count],
+            kill_feed: VecDeque::with_capacity(MAX_KILL_FEED + 1),
+            trails: vec![VecDeque::with_capacity(MAX_TRAIL_TICKS); count],
+            replay_bar: None,
+        }
+    }
+
+    pub fn set_names(&mut self, names: Vec<String>) {
+        let count = names.len();
+        self.names = names;
+        if self.thoughts.len() < count {
+            self.thoughts.resize(count, None);
+        }
+        if self.trails.len() < count {
+            self.trails
+                .resize_with(count, || VecDeque::with_capacity(MAX_TRAIL_TICKS));
+        }
+    }
+
+    pub fn set_thought(&mut self, slot: usize, thought: Option<String>) {
+        if slot >= self.thoughts.len() {
+            self.thoughts.resize(slot + 1, None);
+        }
+        self.thoughts[slot] = thought.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(truncate_chars(trimmed, MAX_THOUGHT_DISPLAY_CHARS))
+            }
+        });
+    }
+
+    pub fn clear_thoughts(&mut self) {
+        for slot in &mut self.thoughts {
+            *slot = None;
+        }
+    }
+
+    pub fn clear_trails(&mut self) {
+        for trail in &mut self.trails {
+            trail.clear();
+        }
+    }
+
+    pub fn clear_kill_feed(&mut self) {
+        self.kill_feed.clear();
+    }
+
+    pub fn advance_time(&mut self, dt_secs: f32) {
+        if dt_secs <= 0.0 {
+            return;
+        }
+        for entry in &mut self.kill_feed {
+            entry.age_secs += dt_secs;
+        }
+        while self
+            .kill_feed
+            .front()
+            .is_some_and(|e| e.age_secs >= KILL_FEED_LIFETIME_SECS)
+        {
+            self.kill_feed.pop_front();
+        }
+    }
+
+    /// Samples each alive tank's current position into its 30-tick breadcrumb ring buffer.
+    pub fn record_trails(&mut self, snapshot: &RenderSnapshot) {
+        let count = snapshot.tanks().len();
+        if self.trails.len() != count {
+            self.trails
+                .resize_with(count, || VecDeque::with_capacity(MAX_TRAIL_TICKS));
+        }
+        for tank in snapshot.tanks() {
+            let Some(trail) = self.trails.get_mut(tank.id) else {
+                continue;
+            };
+            if !tank.alive {
+                trail.clear();
+                continue;
+            }
+            let pos = tank.pose.position;
+            let moved_enough = trail.back().map_or(true, |prev| {
+                let dx = pos.x - prev.x;
+                let dy = pos.y - prev.y;
+                dx * dx + dy * dy >= 0.04
+            });
+            if moved_enough {
+                if trail.len() >= MAX_TRAIL_TICKS {
+                    trail.pop_front();
+                }
+                trail.push_back(pos);
+            }
+        }
+    }
+
+    /// Records kill feed cards from deterministic `Hit` events on a tick transition.
+    pub fn record_hits(&mut self, before: &RenderSnapshot, after: &RenderSnapshot, hits: &[Hit]) {
+        for &hit in hits {
+            let is_self = hit.owner == hit.victim;
+            let killer_name = self.tank_name(hit.owner);
+            let victim_name = self.tank_name(hit.victim);
+            let weapon_label = if is_self {
+                "Self".to_string()
+            } else {
+                infer_weapon_tag(hit, before, after).to_string()
+            };
+            if self.kill_feed.len() >= MAX_KILL_FEED {
+                self.kill_feed.pop_front();
+            }
+            self.kill_feed.push_back(KillFeedEntry {
+                killer_id: hit.owner,
+                killer_name,
+                victim_id: hit.victim,
+                victim_name,
+                weapon_label,
+                is_self,
+                age_secs: 0.0,
+            });
+        }
+    }
+
+    pub fn tank_name(&self, id: TankId) -> String {
+        self.names
+            .get(id)
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| format!("P{}", id + 1))
+    }
+
+    /// Hit-tests a stage-coordinate click against the replay progress track.
+    pub fn replay_bar_hit_test(stage_x: f32, stage_y: f32, total_ticks: u32) -> Option<u32> {
+        if total_ticks == 0 {
+            return None;
+        }
+        if stage_y >= BAR_Y && stage_y <= STAGE_H && stage_x >= TRACK_X - 4.0 && stage_x <= TRACK_X + TRACK_W + 4.0 {
+            let ratio = ((stage_x - TRACK_X) / TRACK_W).clamp(0.0, 1.0);
+            Some((ratio * total_ticks as f32).round() as u32)
+        } else {
+            None
+        }
+    }
+}
+
+struct CachedGlyph {
+    outline: Option<Path>,
+    advance: f32,
+}
+
+/// On-demand vector glyph cache supporting arbitrary ASCII & CJK bot names and thought strings.
+pub struct SpectatorFont {
+    font_data: Option<Vec<u8>>,
+    glyphs: HashMap<char, CachedGlyph>,
+}
+
+impl Default for SpectatorFont {
+    fn default() -> Self {
+        Self::load()
+    }
+}
+
+impl SpectatorFont {
+    pub fn load() -> Self {
+        let mut paths = Vec::new();
+        if let Some(windows) = env::var_os("WINDIR") {
+            let fonts = PathBuf::from(windows).join("Fonts");
+            paths.extend(
+                ["msyhbd.ttc", "msyh.ttc", "simhei.ttf", "simsun.ttc"]
+                    .map(|file| fonts.join(file)),
+            );
+        }
+        paths.extend([
+            PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
+            PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+            PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
+        ]);
+        let font_data = paths.into_iter().find_map(|path| {
+            let data = fs::read(path).ok()?;
+            Face::parse(&data, 0).ok()?;
+            Some(data)
+        });
+        Self {
+            font_data,
+            glyphs: HashMap::new(),
+        }
+    }
+
+    fn ensure_chars(&mut self, text: &str) {
+        let Some(data) = self.font_data.as_deref() else {
+            return;
+        };
+        if text.chars().all(|ch| self.glyphs.contains_key(&ch)) {
+            return;
+        }
+        let Ok(face) = Face::parse(data, 0) else {
+            return;
+        };
+        let factor = 1.0 / f32::from(face.units_per_em());
+        for ch in text.chars() {
+            if self.glyphs.contains_key(&ch) {
+                continue;
+            }
+            let glyph = if let Some(gid) = face.glyph_index(ch) {
+                let mut builder = GlyphBuilder {
+                    path: PathBuilder::new(),
+                    factor,
+                };
+                face.outline_glyph(gid, &mut builder);
+                CachedGlyph {
+                    outline: builder.path.finish(),
+                    advance: f32::from(face.glyph_hor_advance(gid).unwrap_or(0)) * factor,
+                }
+            } else {
+                CachedGlyph {
+                    outline: None,
+                    advance: 0.45,
+                }
+            };
+            self.glyphs.insert(ch, glyph);
+        }
+    }
+
+    fn measure(&mut self, text: &str, size: f32) -> f32 {
+        self.ensure_chars(text);
+        text.chars()
+            .filter_map(|ch| self.glyphs.get(&ch))
+            .map(|g| g.advance * size)
+            .sum()
+    }
+
+    fn draw_text(
+        &mut self,
+        scene: &mut Pixmap,
+        transform: Transform,
+        (mut x, baseline_y): (f32, f32),
+        size: f32,
+        text: &str,
+        rgb: u32,
+        opacity: u8,
+    ) {
+        if opacity == 0 || text.is_empty() {
+            return;
+        }
+        self.ensure_chars(text);
+        let p = paint(rgb, opacity);
+        for ch in text.chars() {
+            let Some(glyph) = self.glyphs.get(&ch) else {
+                continue;
+            };
+            if let Some(outline) = &glyph.outline {
+                let t = transform.pre_concat(Transform::from_row(
+                    size,
+                    0.0,
+                    0.0,
+                    -size,
+                    x,
+                    baseline_y,
+                ));
+                scene.fill_path(outline, &p, FillRule::Winding, t, None);
+            }
+            x += glyph.advance * size;
+        }
+    }
+}
+
+struct GlyphBuilder {
+    path: PathBuilder,
+    factor: f32,
+}
+
+impl OutlineBuilder for GlyphBuilder {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.path.move_to(x * self.factor, y * self.factor);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.path.line_to(x * self.factor, y * self.factor);
+    }
+    fn quad_to(&mut self, a: f32, b: f32, x: f32, y: f32) {
+        let f = self.factor;
+        self.path.quad_to(a * f, b * f, x * f, y * f);
+    }
+    fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) {
+        let f = self.factor;
+        self.path
+            .cubic_to(a * f, b * f, c * f, d * f, x * f, y * f);
+    }
+    fn close(&mut self) {
+        self.path.close();
+    }
+}
+
+/// Draws faint team-colored breadcrumb movement trails in world space (called under tanks).
+pub fn draw_trails(
+    scene: &mut Pixmap,
+    world_transform: Transform,
+    overlay: &SpectatorOverlay,
+    snapshot: &RenderSnapshot,
+    origin: Point,
+    laika: bool,
+) {
+    if !overlay.show_trails {
+        return;
+    }
+    let count = snapshot.tanks().len();
+    let unit = (snapshot.scale() / 50.0) as f32;
+    for (id, trail) in overlay.trails.iter().enumerate() {
+        if trail.is_empty() {
+            continue;
+        }
+        let rgb = team_accent_color(id, count, laika);
+        let len = trail.len() as f32;
+        for (idx, pos) in trail.iter().enumerate() {
+            let t = (idx as f32 + 1.0) / len;
+            let alpha = (18.0 + 96.0 * t * t).clamp(12.0, 125.0) as u8;
+            let radius = (1.1 + 1.65 * t) * unit;
+            let cx = (pos.x + origin.x) as f32;
+            let cy = (pos.y + origin.y) as f32;
+            if let Some(circle) = PathBuilder::from_circle(cx, cy, radius) {
+                scene.fill_path(
+                    &circle,
+                    &paint(rgb, alpha),
+                    FillRule::Winding,
+                    world_transform,
+                    None,
+                );
+            }
+        }
+    }
+}
+
+/// Draws overhead labels, Kill Feed cards, Replay Progress Bar, and Endgame Takeover banner.
+pub fn draw_overlay(
+    scene: &mut Pixmap,
+    font: &mut SpectatorFont,
+    stage_transform: Transform,
+    world_transform: Transform,
+    frame: RenderFrame<'_>,
+    origin: Point,
+    overlay: &SpectatorOverlay,
+    laika: bool,
+) {
+    let snapshot = frame.snapshot;
+
+    if overlay.show_labels {
+        draw_overhead_labels(
+            scene,
+            font,
+            world_transform,
+            frame,
+            origin,
+            overlay,
+            laika,
+        );
+    }
+
+    if overlay.show_kill_feed && !overlay.kill_feed.is_empty() {
+        draw_kill_feed(scene, font, stage_transform, overlay, snapshot.tanks().len(), laika);
+    }
+
+    if let Some(bar) = overlay.replay_bar.as_ref() {
+        draw_replay_bar(scene, font, stage_transform, bar);
+    }
+}
+
+fn draw_overhead_labels(
+    scene: &mut Pixmap,
+    font: &mut SpectatorFont,
+    world_transform: Transform,
+    frame: RenderFrame<'_>,
+    origin: Point,
+    overlay: &SpectatorOverlay,
+    laika: bool,
+) {
+    let snapshot = frame.snapshot;
+    let count = snapshot.tanks().len();
+    let scale = snapshot.scale() as f32;
+    let takeover_slot = overlay.replay_bar.as_ref().and_then(|b| b.takeover_slot);
+
+    for tank in snapshot.tanks().iter().filter(|t| t.alive) {
+        let pose = frame.tank_pose(tank.id, tank.pose);
+        let cx = (pose.position.x + origin.x) as f32;
+        let base_y = (pose.position.y + origin.y) as f32 - scale * 0.56;
+        let name = overlay.tank_name(tank.id);
+        let weapon_tag = short_weapon_tag(tank.weapon);
+        let is_you = takeover_slot == Some(tank.id);
+
+        let header = if is_you {
+            if weapon_tag.is_empty() {
+                format!("★{name}")
+            } else {
+                format!("★{name} [{weapon_tag}]")
+            }
+        } else if weapon_tag.is_empty() {
+            name
+        } else {
+            format!("{name} [{weapon_tag}]")
+        };
+
+        let thought = overlay
+            .thoughts
+            .get(tank.id)
+            .and_then(Option::as_deref)
+            .filter(|s| !s.is_empty());
+
+        let header_size = 8.5_f32;
+        let thought_size = 7.2_f32;
+        let header_w = font.measure(&header, header_size);
+        let thought_w = thought.map_or(0.0, |t| font.measure(t, thought_size));
+        let dot_pad = 9.0;
+        let pad_x = 5.0;
+        let pill_w = (header_w + dot_pad).max(thought_w) + pad_x * 2.0;
+        let pill_h = if thought.is_some() { 21.5 } else { 13.0 };
+
+        let x = (cx - pill_w / 2.0).clamp(4.0, STAGE_W - pill_w - 4.0);
+        let y = (base_y - pill_h).clamp(4.0, ARENA_H - pill_h - 4.0);
+        let accent = team_accent_color(tank.id, count, laika);
+
+        let bg_rgb = if is_you { 0xFFF9E6 } else { 0xFAFBFD };
+        let border_rgb = if is_you { 0xE67E22 } else { 0xB8C0CC };
+        fill_rounded_rect(scene, world_transform, x, y, pill_w, pill_h, 3.0, bg_rgb, 218);
+        stroke_rounded_rect(
+            scene,
+            world_transform,
+            x,
+            y,
+            pill_w,
+            pill_h,
+            3.0,
+            border_rgb,
+            230,
+            if is_you { 1.3 } else { 0.85 },
+        );
+
+        // Crisp team dot next to name
+        if let Some(dot) = PathBuilder::from_circle(x + pad_x + 2.6, y + 6.5, 2.4) {
+            scene.fill_path(&dot, &paint(accent, 255), FillRule::Winding, world_transform, None);
+        }
+
+        font.draw_text(
+            scene,
+            world_transform,
+            (x + pad_x + dot_pad - 1.5, y + 9.4),
+            header_size,
+            &header,
+            0x20242B,
+            245,
+        );
+
+        if let Some(th) = thought {
+            font.draw_text(
+                scene,
+                world_transform,
+                (x + pad_x, y + 18.2),
+                thought_size,
+                th,
+                0x5A6474,
+                235,
+            );
+        }
+    }
+}
+
+fn draw_kill_feed(
+    scene: &mut Pixmap,
+    font: &mut SpectatorFont,
+    stage_transform: Transform,
+    overlay: &SpectatorOverlay,
+    tank_count: usize,
+    laika: bool,
+) {
+    let mut y = 10.0_f32;
+    let font_size = 9.5_f32;
+    let card_h = 18.5_f32;
+    let gap = 4.0_f32;
+
+    for entry in overlay.kill_feed.iter().rev().take(MAX_KILL_FEED) {
+        let remaining = (KILL_FEED_LIFETIME_SECS - entry.age_secs).max(0.0);
+        if remaining <= 0.0 {
+            continue;
+        }
+        let fade = (remaining / 0.8).clamp(0.0, 1.0);
+        let bg_alpha = (224.0 * fade) as u8;
+        let border_alpha = (210.0 * fade) as u8;
+        let text_alpha = (248.0 * fade) as u8;
+
+        let killer_accent = team_accent_color(entry.killer_id, tank_count, laika);
+        let victim_accent = team_accent_color(entry.victim_id, tank_count, laika);
+
+        let badge = format!("[{}]", entry.weapon_label);
+        let (card_w, layout) = if entry.is_self {
+            let w_name = font.measure(&entry.victim_name, font_size);
+            let w_badge = font.measure(&badge, font_size - 0.8);
+            let total = 10.0 + w_name + 5.0 + w_badge + 8.0;
+            (total, (w_name, w_badge, 0.0))
+        } else {
+            let w_killer = font.measure(&entry.killer_name, font_size);
+            let w_badge = font.measure(&badge, font_size - 0.8);
+            let w_victim = font.measure(&entry.victim_name, font_size);
+            let total = 10.0 + w_killer + 5.0 + w_badge + 5.0 + w_victim + 8.0;
+            (total, (w_killer, w_badge, w_victim))
+        };
+
+        let x = (STAGE_W - 10.0 - card_w).max(12.0);
+        fill_rounded_rect(scene, stage_transform, x, y, card_w, card_h, 3.0, 0xF7F8FA, bg_alpha);
+        stroke_rounded_rect(
+            scene,
+            stage_transform,
+            x,
+            y,
+            card_w,
+            card_h,
+            3.0,
+            0xC4CAD4,
+            border_alpha,
+            0.9,
+        );
+        // Left team stripe
+        if let Some(stripe) = Rect::from_xywh(x, y + 2.0, 3.0, card_h - 4.0) {
+            scene.fill_rect(stripe, &paint(killer_accent, text_alpha), stage_transform, None);
+        }
+
+        let baseline = y + 12.6;
+        let mut cursor_x = x + 8.0;
+        if entry.is_self {
+            font.draw_text(
+                scene,
+                stage_transform,
+                (cursor_x, baseline),
+                font_size,
+                &entry.victim_name,
+                darken_for_light_bg(victim_accent),
+                text_alpha,
+            );
+            cursor_x += layout.0 + 5.0;
+            font.draw_text(
+                scene,
+                stage_transform,
+                (cursor_x, baseline),
+                font_size - 0.8,
+                &badge,
+                0xA33B2A,
+                text_alpha,
+            );
+        } else {
+            font.draw_text(
+                scene,
+                stage_transform,
+                (cursor_x, baseline),
+                font_size,
+                &entry.killer_name,
+                darken_for_light_bg(killer_accent),
+                text_alpha,
+            );
+            cursor_x += layout.0 + 5.0;
+            font.draw_text(
+                scene,
+                stage_transform,
+                (cursor_x, baseline),
+                font_size - 0.8,
+                &badge,
+                0x525B6B,
+                text_alpha,
+            );
+            cursor_x += layout.1 + 5.0;
+            font.draw_text(
+                scene,
+                stage_transform,
+                (cursor_x, baseline),
+                font_size,
+                &entry.victim_name,
+                darken_for_light_bg(victim_accent),
+                text_alpha,
+            );
+        }
+
+        y += card_h + gap;
+    }
+}
+
+fn draw_replay_bar(
+    scene: &mut Pixmap,
+    font: &mut SpectatorFont,
+    stage_transform: Transform,
+    bar: &ReplayBarState,
+) {
+    // 1. Bottom bar container (replaces unused sandbox hint strip cleanly at y = 452..480)
+    if let Some(bg) = Rect::from_xywh(0.0, BAR_Y, STAGE_W, BAR_H) {
+        scene.fill_rect(bg, &paint(0xF3F5F8, 250), stage_transform, None);
+    }
+    if let Some(sep) = Rect::from_xywh(0.0, BAR_Y, STAGE_W, 1.0) {
+        scene.fill_rect(sep, &paint(0xC5CBD4, 255), stage_transform, None);
+    }
+
+    // Play / Pause icon on the left
+    let icon_x = 14.0_f32;
+    let icon_cy = BAR_Y + BAR_H / 2.0;
+    if bar.takeover_slot.is_some() {
+        // Active amber takeover dot
+        if let Some(dot) = PathBuilder::from_circle(icon_x + 4.0, icon_cy, 4.2) {
+            scene.fill_path(&dot, &paint(0xE67E22, 255), FillRule::Winding, stage_transform, None);
+        }
+    } else if bar.paused {
+        // Play triangle (indicating paused -> click/Space to play)
+        let mut tri = PathBuilder::new();
+        tri.move_to(icon_x, icon_cy - 5.0);
+        tri.line_to(icon_x + 8.5, icon_cy);
+        tri.line_to(icon_x, icon_cy + 5.0);
+        tri.close();
+        if let Some(p) = tri.finish() {
+            scene.fill_path(&p, &paint(0x2B303A, 255), FillRule::Winding, stage_transform, None);
+        }
+    } else {
+        // Two pause bars (currently playing)
+        for dx in [0.0, 5.0] {
+            if let Some(r) = Rect::from_xywh(icon_x + dx, icon_cy - 5.0, 3.0, 10.0) {
+                scene.fill_rect(r, &paint(0x2B303A, 255), stage_transform, None);
+            }
+        }
+    }
+
+    // Speed pill badge
+    let speed_x = 30.0_f32;
+    let speed_w = 38.0_f32;
+    let speed_text = if bar.takeover_slot.is_some() {
+        "LIVE"
+    } else {
+        bar.speed_label
+    };
+    let badge_bg = if bar.takeover_slot.is_some() {
+        0xFCE8D5
+    } else {
+        0xE4E8F0
+    };
+    let badge_fg = if bar.takeover_slot.is_some() {
+        0xB94A00
+    } else {
+        0x222831
+    };
+    fill_rounded_rect(
+        scene,
+        stage_transform,
+        speed_x,
+        BAR_Y + 6.0,
+        speed_w,
+        16.0,
+        3.0,
+        badge_bg,
+        255,
+    );
+    let sw = font.measure(speed_text, 9.0);
+    font.draw_text(
+        scene,
+        stage_transform,
+        (speed_x + (speed_w - sw) / 2.0, BAR_Y + 17.2),
+        9.0,
+        speed_text,
+        badge_fg,
+        255,
+    );
+
+    // Tick counter
+    let tick_text = format!("Tick {} / {}", bar.current_tick, bar.total_ticks);
+    font.draw_text(
+        scene,
+        stage_transform,
+        (76.0, BAR_Y + 17.4),
+        9.5,
+        &tick_text,
+        0x333A45,
+        255,
+    );
+
+    // Timeline track
+    fill_rounded_rect(
+        scene,
+        stage_transform,
+        TRACK_X,
+        TRACK_Y,
+        TRACK_W,
+        TRACK_H,
+        3.0,
+        0xD5DAE3,
+        255,
+    );
+
+    let total = bar.total_ticks.max(1) as f32;
+    let progress = (bar.current_tick.min(bar.total_ticks) as f32 / total).clamp(0.0, 1.0);
+    let fill_w = (TRACK_W * progress).max(0.0);
+    if fill_w > 0.5 {
+        let fill_color = if bar.takeover_slot.is_some() {
+            0xE67E22
+        } else {
+            0x2D6CDF
+        };
+        fill_rounded_rect(
+            scene,
+            stage_transform,
+            TRACK_X,
+            TRACK_Y,
+            fill_w,
+            TRACK_H,
+            3.0,
+            fill_color,
+            255,
+        );
+    }
+
+    // Red vertical markers at every kill_tick
+    for &kt in &bar.kill_ticks {
+        let frac = (kt as f32 / total).clamp(0.0, 1.0);
+        let mx = TRACK_X + frac * TRACK_W;
+        if let Some(mark) = Rect::from_xywh(mx - 1.0, TRACK_Y - 3.5, 2.0, TRACK_H + 7.0) {
+            scene.fill_rect(mark, &paint(0xE02424, 235), stage_transform, None);
+        }
+    }
+
+    // Playhead knob
+    let knob_x = TRACK_X + progress * TRACK_W;
+    let knob_y = TRACK_Y + TRACK_H / 2.0;
+    if let Some(outer) = PathBuilder::from_circle(knob_x, knob_y, 5.5) {
+        scene.fill_path(&outer, &paint(0x222831, 255), FillRule::Winding, stage_transform, None);
+    }
+    if let Some(inner) = PathBuilder::from_circle(knob_x, knob_y, 2.8) {
+        scene.fill_path(&inner, &paint(0xFFFFFF, 255), FillRule::Winding, stage_transform, None);
+    }
+
+    // 2. Prominent Endgame Takeover banner at top-center
+    if let Some(slot) = bar.takeover_slot {
+        let slot_label = bar
+            .takeover_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|n| format!("P{} ({n})", slot + 1))
+            .unwrap_or_else(|| format!("P{}", slot + 1));
+        let banner_text = format!("[TAKEOVER: {slot_label} — Backspace 返回录像 | C 切车]");
+        let text_size = 11.0_f32;
+        let tw = font.measure(&banner_text, text_size);
+        let bw = (tw + 24.0).min(STAGE_W - 24.0);
+        let bh = 24.0_f32;
+        let bx = (STAGE_W - bw) / 2.0;
+        let by = 8.0_f32;
+
+        fill_rounded_rect(scene, stage_transform, bx, by, bw, bh, 4.0, 0xFFF7EB, 240);
+        stroke_rounded_rect(scene, stage_transform, bx, by, bw, bh, 4.0, 0xE67E22, 255, 1.5);
+        font.draw_text(
+            scene,
+            stage_transform,
+            (bx + (bw - tw) / 2.0, by + 16.0),
+            text_size,
+            &banner_text,
+            0x9A3B00,
+            255,
+        );
+    }
+}
+
+fn short_weapon_tag(weapon: WeaponKind) -> &'static str {
+    match weapon {
+        WeaponKind::Bullet => "",
+        WeaponKind::Laser => "Laser",
+        WeaponKind::Frag => "Frag",
+        WeaponKind::Gatling => "Gatling",
+        WeaponKind::Homing => "Homing",
+        WeaponKind::RcMissile => "RC",
+        WeaponKind::DeathRay => "Ray",
+        WeaponKind::Mine => "Mine",
+    }
+}
+
+fn infer_weapon_tag(hit: Hit, before: &RenderSnapshot, after: &RenderSnapshot) -> &'static str {
+    let owner = hit.owner;
+    if after
+        .death_rays()
+        .iter()
+        .any(|r| r.owner == owner && r.warmup_left == 0 && r.active_left > 0)
+    {
+        return "DeathRay";
+    }
+    if after.lasers().iter().any(|l| l.owner == owner) {
+        return "Laser";
+    }
+    let victim_pos = after
+        .tanks()
+        .get(hit.victim)
+        .or_else(|| before.tanks().get(hit.victim))
+        .map_or(Point::new(0.0, 0.0), |t| t.pose.position);
+    let dist_sq = |a: Point, b: Point| {
+        let dx = a.x - b.x;
+        let dy = a.y - b.y;
+        dx * dx + dy * dy
+    };
+
+    let mut best: Option<(&'static str, f64)> = None;
+    let mut consider = |tag: &'static str, d2: f64| {
+        if best.map_or(true, |(_, cur)| d2 < cur) {
+            best = Some((tag, d2));
+        }
+    };
+
+    let before_b = before.bullets().iter().filter(|b| b.owner == owner).count();
+    let after_b = after.bullets().iter().filter(|b| b.owner == owner).count();
+    if before_b > after_b {
+        for b in before.bullets().iter().filter(|b| b.owner == owner) {
+            consider("Bullet", dist_sq(b.position, victim_pos));
+        }
+    }
+
+    for kind in [
+        ProjectileKind::RcMissile,
+        ProjectileKind::Homing,
+        ProjectileKind::Gatling,
+        ProjectileKind::FragBomb,
+        ProjectileKind::Fragment,
+    ] {
+        let bc = before
+            .projectiles()
+            .iter()
+            .filter(|p| p.owner == owner && p.kind == kind)
+            .count();
+        let ac = after
+            .projectiles()
+            .iter()
+            .filter(|p| p.owner == owner && p.kind == kind)
+            .count();
+        if bc > ac {
+            let tag = match kind {
+                ProjectileKind::RcMissile => "Remote",
+                ProjectileKind::Homing => "Homing",
+                ProjectileKind::Gatling => "Gatling",
+                ProjectileKind::FragBomb => "Frag",
+                ProjectileKind::Fragment => {
+                    let mine_gone = before.mines().iter().filter(|m| m.owner == owner).count()
+                        > after.mines().iter().filter(|m| m.owner == owner).count();
+                    if mine_gone {
+                        "Mine"
+                    } else {
+                        "Frag"
+                    }
+                }
+            };
+            for p in before
+                .projectiles()
+                .iter()
+                .filter(|p| p.owner == owner && p.kind == kind)
+            {
+                consider(tag, dist_sq(p.position, victim_pos));
+            }
+        }
+    }
+
+    if let Some((tag, _)) = best {
+        return tag;
+    }
+
+    before
+        .tanks()
+        .get(owner)
+        .map_or("Bullet", |t| match t.weapon {
+            WeaponKind::Bullet => "Bullet",
+            WeaponKind::Laser => "Laser",
+            WeaponKind::Frag => "Frag",
+            WeaponKind::Gatling => "Gatling",
+            WeaponKind::Homing => "Homing",
+            WeaponKind::RcMissile => "Remote",
+            WeaponKind::DeathRay => "DeathRay",
+            WeaponKind::Mine => "Mine",
+        })
+}
+
+fn team_accent_color(id: usize, tank_count: usize, laika: bool) -> u32 {
+    if tank_count == 6 {
+        return if id < 3 { 0xE61919 } else { 0x1A53FF };
+    }
+    match (id, laika) {
+        (0, _) => 0xE61919,
+        (1, true) => 0x454C59,
+        (1, false) => 0x16B816,
+        (2, _) => 0x1A53FF,
+        (3, _) => 0xE67E22,
+        (4, _) => 0x8E44AD,
+        (5, _) => 0x0097A7,
+        (6, _) => 0xD81B60,
+        _ => 0xB8860B,
+    }
+}
+
+fn darken_for_light_bg(rgb: u32) -> u32 {
+    let r = (((rgb >> 16) & 0xFF) as f32 * 0.78) as u32;
+    let g = (((rgb >> 8) & 0xFF) as f32 * 0.78) as u32;
+    let b = ((rgb & 0xFF) as f32 * 0.78) as u32;
+    (r << 16) | (g << 8) | b
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn paint(rgb: u32, opacity: u8) -> Paint<'static> {
+    let mut p = Paint::default();
+    p.set_color(Color::from_rgba8(
+        (rgb >> 16) as u8,
+        (rgb >> 8) as u8,
+        rgb as u8,
+        opacity,
+    ));
+    p.anti_alias = true;
+    p
+}
+
+fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.quad_to(x + w, y, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.quad_to(x + w, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.quad_to(x, y + h, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.quad_to(x, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+fn fill_rounded_rect(
+    scene: &mut Pixmap,
+    transform: Transform,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    rgb: u32,
+    opacity: u8,
+) {
+    if let Some(path) = rounded_rect_path(x, y, w, h, r) {
+        scene.fill_path(&path, &paint(rgb, opacity), FillRule::Winding, transform, None);
+    }
+}
+
+fn stroke_rounded_rect(
+    scene: &mut Pixmap,
+    transform: Transform,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    rgb: u32,
+    opacity: u8,
+    width: f32,
+) {
+    if let Some(path) = rounded_rect_path(x, y, w, h, r) {
+        scene.stroke_path(
+            &path,
+            &paint(rgb, opacity),
+            &Stroke {
+                width,
+                line_cap: LineCap::Round,
+                ..Stroke::default()
+            },
+            transform,
+            None,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::{Frame, HEIGHT, WIDTH};
+    use tank_core::{Battle, BattleSettings, TankInput, WeaponKind};
+
+    #[test]
+    fn spectator_overlay_renders_kill_feed_labels_trails_and_replay_bar_without_panic() {
+        let mut battle = Battle::new_random_round(4, BattleSettings::default(), None, 4399).unwrap();
+        battle.debug_set_weapon(0, WeaponKind::Laser);
+        battle.debug_set_weapon(1, WeaponKind::Frag);
+
+        let mut overlay = SpectatorOverlay::new(
+            vec![
+                "PyBot".to_string(),
+                "Laika".to_string(),
+                "Cricket3".to_string(),
+                "Dummy4".to_string(),
+            ],
+            true,
+        );
+        overlay.show_trails = true;
+        overlay.set_thought(0, Some("aiming bounce shot!".to_string()));
+        overlay.set_thought(1, Some("dodging laser".to_string()));
+
+        let before = battle.snapshot();
+        for _ in 0..8 {
+            battle
+                .step(&[
+                    TankInput {
+                        forward: true,
+                        ..TankInput::default()
+                    },
+                    TankInput {
+                        right: true,
+                        forward: true,
+                        ..TankInput::default()
+                    },
+                    TankInput::default(),
+                    TankInput::default(),
+                ])
+                .unwrap();
+            overlay.record_trails(&battle.snapshot());
+        }
+        let after = battle.snapshot();
+
+        overlay.record_hits(
+            &before,
+            &after,
+            &[
+                Hit { owner: 0, victim: 1 },
+                Hit { owner: 2, victim: 2 },
+            ],
+        );
+        assert_eq!(overlay.kill_feed.len(), 2);
+        assert!(!overlay.kill_feed[0].is_self);
+        assert!(overlay.kill_feed[1].is_self);
+        assert_eq!(overlay.kill_feed[1].weapon_label, "Self");
+
+        overlay.replay_bar = Some(ReplayBarState {
+            current_tick: 120,
+            total_ticks: 500,
+            speed_label: "1.0x",
+            paused: false,
+            kill_ticks: vec![80, 240, 410],
+            takeover_slot: Some(0),
+            takeover_name: Some("PyBot".to_string()),
+            takeover_origin_tick: Some(120),
+        });
+
+        let mut frame = Frame::new().unwrap();
+        frame
+            .draw(RenderFrame::still(&after), false, None, (WIDTH, HEIGHT))
+            .unwrap();
+        let baseline = frame.pixels().to_vec();
+
+        frame
+            .render_with_spectator(
+                RenderFrame::still(&after),
+                false,
+                None,
+                None,
+                Some(&overlay),
+                (WIDTH, HEIGHT),
+            )
+            .unwrap();
+        let with_spectator = frame.pixels().to_vec();
+        assert_ne!(baseline, with_spectator, "spectator overlay must draw visible pixels");
+
+        // Verify Kill Feed fades and expires cleanly after 3.5s
+        overlay.advance_time(3.6);
+        assert!(overlay.kill_feed.is_empty());
+
+        // Verify replay bar hit test maps start & end ticks cleanly
+        assert_eq!(
+            SpectatorOverlay::replay_bar_hit_test(TRACK_X, BAR_Y + 12.0, 500),
+            Some(0)
+        );
+        assert_eq!(
+            SpectatorOverlay::replay_bar_hit_test(TRACK_X + TRACK_W, BAR_Y + 12.0, 500),
+            Some(500)
+        );
+        assert_eq!(SpectatorOverlay::replay_bar_hit_test(10.0, 10.0, 500), None);
+    }
+}

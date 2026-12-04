@@ -5,9 +5,13 @@ Serves:
   /                     -> <repo_root>/web/
   /assets/skins/<path>  -> <repo_root>/local_assets/skins/4399_original/<path>
   /assets/sounds/<path> -> <repo_root>/local_assets/sounds/4399_original/<path>
+  /api/replays          -> JSON catalog of <repo_root>/sample_replays/*.ttrep
+  /sample_replays/<f>   -> <repo_root>/sample_replays/<f>.ttrep (strict read-only)
 """
 
 import argparse
+import io
+import json
 import os
 import posixpath
 import socket
@@ -21,6 +25,7 @@ WEB_ROOT = Path(__file__).resolve().parent
 REPO_ROOT = WEB_ROOT.parent
 SKINS_ROOT = (REPO_ROOT / "local_assets" / "skins" / "4399_original").resolve()
 SOUNDS_ROOT = (REPO_ROOT / "local_assets" / "sounds" / "4399_original").resolve()
+SAMPLE_REPLAYS_ROOT = (REPO_ROOT / "sample_replays").resolve()
 
 MIME_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -68,6 +73,144 @@ def _safe_join(base_dir: Path, rel_posix_path: str) -> Path | None:
     return resolved
 
 
+def _fallback_replay_title(filename: str) -> str:
+    stem = Path(filename).stem
+    pretty = " ".join(part for part in stem.replace("-", "_").split("_") if part)
+    return pretty or stem or filename
+
+
+def _load_replay_manifest(replays_dir: Path) -> tuple[dict[str, dict[str, str]], list[str]]:
+    """Optionally read sample_replays/manifest.json for curated Chinese titles & subtitles."""
+    manifest_path = replays_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return {}, []
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return {}, []
+
+    meta_by_file: dict[str, dict[str, str]] = {}
+    order: list[str] = []
+
+    def _register(fname: object, entry: object) -> None:
+        if not isinstance(fname, str) or not fname.strip():
+            return
+        key = Path(fname.strip()).name
+        if not key.lower().endswith(".ttrep"):
+            return
+        title = ""
+        subtitle = ""
+        if isinstance(entry, dict):
+            raw_title = entry.get("title") or entry.get("name") or ""
+            raw_sub = (
+                entry.get("subtitle")
+                or entry.get("description")
+                or entry.get("desc")
+                or ""
+            )
+            if isinstance(raw_title, str):
+                title = raw_title.strip()
+            if isinstance(raw_sub, str):
+                subtitle = raw_sub.strip()
+        elif isinstance(entry, str):
+            title = entry.strip()
+        if key not in meta_by_file:
+            order.append(key)
+        meta_by_file[key] = {"title": title, "subtitle": subtitle}
+
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                _register(item.get("file") or item.get("filename"), item)
+    elif isinstance(raw, dict):
+        items = raw.get("replays") or raw.get("entries") or raw.get("items")
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict):
+                    _register(item.get("file") or item.get("filename"), item)
+        else:
+            for k, v in raw.items():
+                _register(k, v)
+
+    return meta_by_file, order
+
+
+def list_sample_replays(replays_dir: Path | None = None) -> dict[str, list[dict[str, object]]]:
+    """Scan sample_replays/ for .ttrep files and merge optional manifest.json metadata."""
+    base_dir = (replays_dir if replays_dir is not None else SAMPLE_REPLAYS_ROOT).resolve()
+    if not base_dir.is_dir():
+        return {"replays": []}
+
+    meta_by_file, manifest_order = _load_replay_manifest(base_dir)
+    found: dict[str, int] = {}
+    try:
+        for entry in base_dir.iterdir():
+            name = entry.name
+            if not name or name.startswith(".") or not name.lower().endswith(".ttrep"):
+                continue
+            try:
+                resolved = entry.resolve()
+                resolved.relative_to(base_dir)
+                if not resolved.is_file():
+                    continue
+                size_bytes = int(resolved.stat().st_size)
+            except (OSError, ValueError):
+                continue
+            found[name] = size_bytes
+    except OSError:
+        return {"replays": []}
+
+    ordered_names = [f for f in manifest_order if f in found]
+    seen = set(ordered_names)
+    ordered_names.extend(sorted(f for f in found if f not in seen))
+
+    replays: list[dict[str, object]] = []
+    for fname in ordered_names:
+        meta = meta_by_file.get(fname, {})
+        title = meta.get("title") or _fallback_replay_title(fname)
+        subtitle = meta.get("subtitle") or ""
+        replays.append(
+            {
+                "file": fname,
+                "title": title,
+                "subtitle": subtitle,
+                "size_bytes": found[fname],
+                "url": f"/sample_replays/{urllib.parse.quote(fname)}",
+            }
+        )
+    return {"replays": replays}
+
+
+def _resolve_sample_replay_file(raw_url_path: str, replays_dir: Path | None = None) -> tuple[int, Path | None]:
+    """Validate /sample_replays/<filename>.ttrep strictly. Returns (HTTPStatus, Path|None)."""
+    base_dir = (replays_dir if replays_dir is not None else SAMPLE_REPLAYS_ROOT).resolve()
+    decoded = urllib.parse.unquote(raw_url_path)
+    if not decoded.startswith("/sample_replays/"):
+        return HTTPStatus.FORBIDDEN, None
+
+    sub = decoded[len("/sample_replays/") :]
+    if (
+        not sub
+        or "/" in sub
+        or "\\" in sub
+        or "\x00" in sub
+        or ":" in sub
+        or ".." in sub
+        or sub in (".", "..")
+        or not sub.lower().endswith(".ttrep")
+    ):
+        return HTTPStatus.FORBIDDEN, None
+
+    resolved = _safe_join(base_dir, sub)
+    if resolved is None or resolved.parent != base_dir or resolved.suffix.lower() != ".ttrep":
+        return HTTPStatus.FORBIDDEN, None
+
+    if not resolved.is_file():
+        return HTTPStatus.NOT_FOUND, None
+
+    return HTTPStatus.OK, resolved
+
+
 class Tank4399Handler(SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -101,10 +244,12 @@ class Tank4399Handler(SimpleHTTPRequestHandler):
         req_path = parsed.path or "/"
         if req_path == "/":
             ext = ".html"
+        elif req_path == "/api/replays":
+            ext = ".json"
         else:
             ext = Path(req_path).suffix.lower()
 
-        if ext in NO_CACHE_EXTS:
+        if req_path == "/api/replays" or ext in NO_CACHE_EXTS:
             self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
             self.send_header("Pragma", "no-cache")
             self.send_header("Expires", "0")
@@ -117,6 +262,40 @@ class Tank4399Handler(SimpleHTTPRequestHandler):
         super().end_headers()
 
     def send_head(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        req_path = parsed.path or "/"
+
+        if req_path == "/api/replays":
+            payload = json.dumps(list_sample_replays(), ensure_ascii=False).encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            return io.BytesIO(payload)
+
+        if req_path == "/sample_replays" or req_path.startswith("/sample_replays/"):
+            status, resolved = _resolve_sample_replay_file(req_path)
+            if status != HTTPStatus.OK or resolved is None:
+                msg = "Forbidden replay path" if status == HTTPStatus.FORBIDDEN else "Replay not found"
+                self.send_error(status, msg)
+                return None
+            try:
+                f = open(resolved, "rb")
+            except OSError:
+                self.send_error(HTTPStatus.NOT_FOUND, "Replay not found")
+                return None
+            try:
+                fs = os.fstat(f.fileno())
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(fs.st_size))
+                self.send_header("Last-Modified", self.date_time_string(fs.st_mtime))
+                self.end_headers()
+                return f
+            except Exception:
+                f.close()
+                raise
+
         path = self.translate_path(self.path)
         if os.path.isdir(path):
             index = os.path.join(path, "index.html")
@@ -183,6 +362,7 @@ def main() -> int:
     print(f"[4399 Web] Web root   : {WEB_ROOT}")
     print(f"[4399 Web] Skins mount: /assets/skins  -> {SKINS_ROOT} (exists={SKINS_ROOT.is_dir()})")
     print(f"[4399 Web] Sound mount: /assets/sounds -> {SOUNDS_ROOT} (exists={SOUNDS_ROOT.is_dir()})")
+    print(f"[4399 Web] Replays API: /api/replays   -> {SAMPLE_REPLAYS_ROOT} (exists={SAMPLE_REPLAYS_ROOT.is_dir()})")
     wasm_path = WEB_ROOT / "tank_wasm.wasm"
     if not wasm_path.is_file():
         print(f"[4399 Web] WARNING: {wasm_path} not found yet. Run tools/build_wasm.cmd first.")

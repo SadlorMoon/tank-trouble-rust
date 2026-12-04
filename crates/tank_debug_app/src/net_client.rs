@@ -311,6 +311,7 @@ impl NetSession {
                         self.ticks_processed = 0;
                         self.last_checksum_tick = 0;
                         self.last_tick_inputs.clear();
+                        self.hits_scratch.clear();
                         update.battle_reset = true;
                     }
                     Err(err) => {
@@ -373,6 +374,7 @@ impl NetSession {
                         self.state = ConnectionState::InMatch;
                         self.snapshots_applied += 1;
                         self.last_tick_inputs.clear();
+                        self.hits_scratch.clear();
                         update.snapshot_restored = true;
                     }
                     Err(err) => {
@@ -452,6 +454,22 @@ impl NetSession {
 
     pub fn battle(&self) -> Option<&Battle> {
         self.battle.as_ref()
+    }
+
+    pub fn your_slot(&self) -> Option<u8> {
+        self.your_slot
+    }
+
+    pub fn seats(&self) -> &[LobbySeat] {
+        &self.seats
+    }
+
+    pub fn room_config(&self) -> RoomConfig {
+        self.room_config
+    }
+
+    pub fn last_tick_hits(&self) -> &[Hit] {
+        &self.hits_scratch
     }
 
     pub fn last_tick_inputs(&self) -> &[TankInput] {
@@ -534,6 +552,11 @@ impl NetSession {
                 };
                 let seat_tag = if self.config.role == SeatRole::Spectator {
                     "观战".to_string()
+                } else if self.config.role == SeatRole::BotBridge {
+                    match self.your_slot {
+                        Some(slot) => format!("Bot桥 P{}", slot + 1),
+                        None => "Bot桥".to_string(),
+                    }
                 } else if let Some(slot) = self.your_slot {
                     format!("P{}", slot + 1)
                 } else {

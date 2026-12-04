@@ -19,6 +19,9 @@ mod interpolate;
 #[path = "../src/menus.rs"]
 mod menus;
 #[allow(dead_code)]
+#[path = "../src/spectator_hud.rs"]
+mod spectator_hud;
+#[allow(dead_code)]
 #[path = "../src"]
 mod desktop {
     pub mod render;

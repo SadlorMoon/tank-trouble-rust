@@ -17,6 +17,20 @@ const STEP_MS = 40.0; // Authentic 4399 25Hz fixed simulation tick
 const PACING_ORDER = ['auto', '120', '90', '60', '25'];
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder('utf-8');
+const TRAIL_MAX_TICKS = 28;
+const KILL_FEED_DURATION_MS = 3500;
+const KILL_FEED_MAX_ITEMS = 4;
+
+const SHORT_WEAPON_LABELS_ZH = {
+  bullet: '普通',
+  laser: '激光',
+  frag: '破片',
+  gatling: '加特林',
+  homing: '追踪',
+  remote: '遥控',
+  death_ray: '死光',
+  mine: '地雷',
+};
 
 // TankInput 5-key bitmask (matches tank_core / tank_wasm contract)
 const BIT_FWD = 1;
@@ -36,6 +50,74 @@ function lerp(a, b, t) {
 function lerpAngleDeg(a, b, t) {
   const diff = ((((b - a) % 360) + 540) % 360) - 180;
   return a + diff * t;
+}
+
+function hexToRgba(hex, alpha01) {
+  const a = clamp(alpha01, 0, 1);
+  const clean = String(hex || '#333333').replace('#', '');
+  const norm = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean;
+  const n = parseInt(norm, 16) || 0;
+  const r = (n >> 16) & 255;
+  const g = (n >> 8) & 255;
+  const b = n & 255;
+  return `rgba(${r},${g},${b},${a.toFixed(3)})`;
+}
+
+function drawRoundedRect(ctx, x, y, w, h, r) {
+  const rad = Math.min(r, w * 0.5, h * 0.5);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.lineTo(x + w - rad, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+  ctx.lineTo(x + w, y + h - rad);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+  ctx.lineTo(x + rad, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+  ctx.lineTo(x, y + rad);
+  ctx.quadraticCurveTo(x, y, x + rad, y);
+  ctx.closePath();
+}
+
+function distToSegmentSq(px, py, ax, ay, bx, by) {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq <= 1e-8) {
+    const ex = px - ax;
+    const ey = py - ay;
+    return ex * ex + ey * ey;
+  }
+  const t = clamp(((px - ax) * dx + (py - ay) * dy) / lenSq, 0, 1);
+  const cx = ax + t * dx;
+  const cy = ay + t * dy;
+  const ex = px - cx;
+  const ey = py - cy;
+  return ex * ex + ey * ey;
+}
+
+function formatDurationTicks(ticks) {
+  const totalSec = Math.max(0, Number(ticks) || 0) / 25.0;
+  if (totalSec < 60) {
+    return `${totalSec.toFixed(1)}s`;
+  }
+  const mins = Math.floor(totalSec / 60);
+  const rem = Math.floor(totalSec % 60);
+  return `${mins}:${String(rem).padStart(2, '0')}`;
+}
+
+function getTankDisplayName(snap, tankId) {
+  const names = Array.isArray(snap?.names) ? snap.names : [];
+  const raw = names[tankId];
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    return raw.trim();
+  }
+  const aiMask = Number(snap?.ai_mask) || 0;
+  return isLaikaSlot(tankId, aiMask) ? 'Laika' : `P${tankId + 1}`;
+}
+
+function truncateLabel(text, maxChars = 14) {
+  const s = String(text || '');
+  return s.length > maxChars ? `${s.slice(0, maxChars - 1)}…` : s;
 }
 
 function toU64BigInt(v) {
@@ -288,6 +370,515 @@ class WasmBridge {
 }
 
 // ============================================================================
+// Pure 4399 Cyber Cricket Spectator Overlay (Labels, 28-Tick Trails, Kill Feed)
+// ============================================================================
+class SpectatorOverlay {
+  constructor() {
+    this.trails = new Map(); // tankId -> { pts: Array(TRAIL_MAX_TICKS), head: 0, count: 0 }
+    this.lastTrailRound = -1;
+    this.lastTrailTick = -1;
+
+    this.killFeed = [];
+    this.nextKillId = 1;
+    this.lastEventSeq = null;
+    this.lastKillRound = -1;
+    this.lastKillTick = -1;
+    this.prevAlive = new Map();
+    this.prevScores = new Map();
+    this.prevHazards = [];
+  }
+
+  clearTrails() {
+    this.trails.clear();
+    this.lastTrailRound = -1;
+    this.lastTrailTick = -1;
+  }
+
+  clearKillFeed() {
+    this.killFeed.length = 0;
+    this.lastEventSeq = null;
+    this.lastKillRound = -1;
+    this.lastKillTick = -1;
+    this.prevAlive.clear();
+    this.prevScores.clear();
+    this.prevHazards = [];
+  }
+
+  clearAll() {
+    this.clearTrails();
+    this.clearKillFeed();
+  }
+
+  _pushTrailPoint(tankId, x, y, teleportLimit) {
+    let ring = this.trails.get(tankId);
+    if (!ring) {
+      ring = { pts: new Array(TRAIL_MAX_TICKS), head: 0, count: 0 };
+      this.trails.set(tankId, ring);
+    }
+    if (ring.count > 0) {
+      const prevIdx = (ring.head - 1 + TRAIL_MAX_TICKS) % TRAIL_MAX_TICKS;
+      const prev = ring.pts[prevIdx];
+      if (prev && Math.hypot(x - prev.x, y - prev.y) > teleportLimit) {
+        ring.head = 0;
+        ring.count = 0;
+      }
+    }
+    ring.pts[ring.head] = { x, y };
+    ring.head = (ring.head + 1) % TRAIL_MAX_TICKS;
+    if (ring.count < TRAIL_MAX_TICKS) ring.count += 1;
+  }
+
+  _collectHazards(snap) {
+    const hazards = [];
+    if (Array.isArray(snap.bullets)) {
+      for (const b of snap.bullets) {
+        hazards.push({ owner: Number(b.owner), x: Number(b.x), y: Number(b.y) });
+      }
+    }
+    if (Array.isArray(snap.projectiles)) {
+      for (const p of snap.projectiles) {
+        hazards.push({ owner: Number(p.owner), x: Number(p.x), y: Number(p.y) });
+      }
+    }
+    if (Array.isArray(snap.mines)) {
+      for (const m of snap.mines) {
+        hazards.push({ owner: Number(m.owner), x: Number(m.x), y: Number(m.y) });
+      }
+    }
+    return hazards;
+  }
+
+  _inferKillerId(snap, victim) {
+    const scale = Number(snap.scale) || 50;
+    const vx = Number(victim.x);
+    const vy = Number(victim.y);
+    const tanks = Array.isArray(snap.tanks) ? snap.tanks : [];
+
+    // 1. Score delta on the same tick
+    const scorers = [];
+    for (const t of tanks) {
+      if (t.id === victim.id) continue;
+      const prevScore = this.prevScores.get(t.id);
+      if (prevScore !== undefined && Number(t.score) > prevScore) {
+        scorers.push(t.id);
+      }
+    }
+    if (scorers.length === 1) return scorers[0];
+
+    // 2. Active laser or death-ray beam passing through victim
+    const beamRadiusSq = (scale * 0.65) * (scale * 0.65);
+    const beams = [];
+    if (Array.isArray(snap.lasers)) beams.push(...snap.lasers);
+    if (Array.isArray(snap.death_rays)) beams.push(...snap.death_rays);
+    for (const beam of beams) {
+      const pts = Array.isArray(beam.points) ? beam.points : [];
+      for (let i = 1; i < pts.length; i++) {
+        const a = pts[i - 1];
+        const b = pts[i];
+        if (!Array.isArray(a) || !Array.isArray(b)) continue;
+        if (distToSegmentSq(vx, vy, Number(a[0]), Number(a[1]), Number(b[0]), Number(b[1])) <= beamRadiusSq) {
+          if (Number.isFinite(Number(beam.owner))) return Number(beam.owner);
+        }
+      }
+    }
+
+    // 3. El Toro charge trail collision
+    if (Array.isArray(snap.toro_trails)) {
+      const toroLim = scale * 0.85;
+      for (const tr of snap.toro_trails) {
+        if (Number(tr.owner) === victim.id) continue;
+        if (Math.hypot(vx - Number(tr.x), vy - Number(tr.y)) <= toroLim) {
+          return Number(tr.owner);
+        }
+      }
+    }
+
+    // 4. Nearest previous-tick bullet / projectile / mine near victim
+    let bestOtherOwner = null;
+    let bestOtherDist = scale * 1.15;
+    let bestSelfDist = scale * 0.9;
+    for (const h of this.prevHazards) {
+      if (!Number.isFinite(h.owner)) continue;
+      const d = Math.hypot(vx - h.x, vy - h.y);
+      if (h.owner !== victim.id) {
+        if (d < bestOtherDist) {
+          bestOtherDist = d;
+          bestOtherOwner = h.owner;
+        }
+      } else if (d < bestSelfDist) {
+        bestSelfDist = d;
+      }
+    }
+    if (bestOtherOwner !== null) return bestOtherOwner;
+    if (bestSelfDist < scale * 0.9) return victim.id;
+
+    // 5. Explosion metadata fallback if owner is present
+    if (Array.isArray(snap.explosions)) {
+      for (const ex of snap.explosions) {
+        if (ex && ex.owner !== undefined && ex.owner !== null) {
+          const d = Math.hypot(vx - Number(ex.x), vy - Number(ex.y));
+          if (d <= scale * 0.8) return Number(ex.owner);
+        }
+      }
+    }
+
+    return null;
+  }
+
+  update(snap, nowMs) {
+    // Expire old kill feed items smoothly
+    while (this.killFeed.length > 0 && nowMs - this.killFeed[this.killFeed.length - 1].createdAt >= KILL_FEED_DURATION_MS) {
+      this.killFeed.pop();
+    }
+
+    if (!snap || !snap.valid) return;
+
+    const round = Number(snap.round) || 0;
+    const tick = Number(snap.tick) || 0;
+    const scale = Number(snap.scale) || 50;
+    const teleportLimit = scale * 1.5;
+    const tanks = Array.isArray(snap.tanks) ? snap.tanks : [];
+    const aiMask = Number(snap.ai_mask) || 0;
+
+    // 1. Update 28-tick ring-buffered trails (reset on round change or backward seek)
+    if (this.lastTrailRound !== -1 && (round !== this.lastTrailRound || tick < this.lastTrailTick)) {
+      this.clearTrails();
+    }
+    if (tick !== this.lastTrailTick) {
+      this.lastTrailRound = round;
+      this.lastTrailTick = tick;
+      for (const t of tanks) {
+        if (t.alive) {
+          this._pushTrailPoint(t.id, Number(t.x), Number(t.y), teleportLimit);
+        }
+      }
+    }
+
+    // 2. Detect alive -> dead transitions on event_seq change
+    const seq = snap.event_seq;
+    const roundOrSeekReset =
+      this.lastKillRound !== -1 && (round !== this.lastKillRound || tick < this.lastKillTick);
+    if (roundOrSeekReset) {
+      this.prevAlive.clear();
+      this.prevScores.clear();
+      for (const t of tanks) {
+        this.prevAlive.set(t.id, Boolean(t.alive));
+        this.prevScores.set(t.id, Number(t.score) || 0);
+      }
+      this.prevHazards = this._collectHazards(snap);
+      this.lastEventSeq = seq ?? null;
+      this.lastKillRound = round;
+      this.lastKillTick = tick;
+      return;
+    }
+
+    const isNewSeq =
+      seq !== undefined && seq !== null ? seq !== this.lastEventSeq : tick !== this.lastKillTick;
+
+    if (isNewSeq) {
+      const hadPrev = this.prevAlive.size > 0;
+      for (const t of tanks) {
+        const wasAlive = hadPrev ? this.prevAlive.get(t.id) === true : t.palive === true;
+        if (wasAlive && !t.alive) {
+          const victimName = truncateLabel(getTankDisplayName(snap, t.id), 14);
+          const victimColor = getTeamColors(t.id, aiMask).badge;
+          const killerId = this._inferKillerId(snap, t);
+          let entry;
+          if (killerId !== null && killerId !== t.id) {
+            entry = {
+              id: this.nextKillId++,
+              killerName: truncateLabel(getTankDisplayName(snap, killerId), 14),
+              killerColor: getTeamColors(killerId, aiMask).badge,
+              victimName,
+              victimColor,
+              verb: '击毁',
+              createdAt: nowMs,
+            };
+          } else if (killerId === t.id) {
+            entry = {
+              id: this.nextKillId++,
+              killerName: null,
+              killerColor: null,
+              victimName,
+              victimColor,
+              verb: '误伤自爆',
+              createdAt: nowMs,
+            };
+          } else {
+            entry = {
+              id: this.nextKillId++,
+              killerName: null,
+              killerColor: null,
+              victimName,
+              victimColor,
+              verb: '已阵亡',
+              createdAt: nowMs,
+            };
+          }
+          this.killFeed.unshift(entry);
+          if (this.killFeed.length > KILL_FEED_MAX_ITEMS) {
+            this.killFeed.length = KILL_FEED_MAX_ITEMS;
+          }
+        }
+      }
+
+      this.prevAlive.clear();
+      this.prevScores.clear();
+      for (const t of tanks) {
+        this.prevAlive.set(t.id, Boolean(t.alive));
+        this.prevScores.set(t.id, Number(t.score) || 0);
+      }
+      this.prevHazards = this._collectHazards(snap);
+      this.lastEventSeq = seq ?? null;
+      this.lastKillRound = round;
+      this.lastKillTick = tick;
+    }
+  }
+
+  drawTrails(ctx, snap, ox, oy, viewScale, tankPoses) {
+    if (!snap || !snap.valid || this.trails.size === 0) return;
+    const tanks = Array.isArray(snap.tanks) ? snap.tanks : [];
+    const aiMask = Number(snap.ai_mask) || 0;
+    const teleportLimit = (Number(snap.scale) || 50) * 1.5;
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    for (const t of tanks) {
+      const ring = this.trails.get(t.id);
+      if (!ring || ring.count === 0) continue;
+
+      const ordered = [];
+      const start = (ring.head - ring.count + TRAIL_MAX_TICKS) % TRAIL_MAX_TICKS;
+      for (let i = 0; i < ring.count; i++) {
+        const pt = ring.pts[(start + i) % TRAIL_MAX_TICKS];
+        if (pt) ordered.push(pt);
+      }
+      const pose = tankPoses.get(t.id);
+      if (t.alive && pose) {
+        const last = ordered[ordered.length - 1];
+        if (!last || Math.hypot(pose.x - last.x, pose.y - last.y) <= teleportLimit) {
+          ordered.push({ x: pose.x, y: pose.y });
+        }
+      }
+      if (ordered.length < 2) continue;
+
+      const colors = getTeamColors(t.id, aiMask);
+      const trailHex = colors.badge;
+      const denom = Math.max(1, ordered.length - 1);
+
+      for (let i = 1; i < ordered.length; i++) {
+        const a = ordered[i - 1];
+        const b = ordered[i];
+        if (Math.hypot(b.x - a.x, b.y - a.y) > teleportLimit) continue;
+        const frac = i / denom; // 0 (oldest) -> 1 (newest)
+        const alpha = 0.05 + frac * frac * 0.30;
+        ctx.strokeStyle = hexToRgba(trailHex, alpha);
+        ctx.lineWidth = Math.max(1.2, (1.2 + frac * 2.4) * viewScale);
+        ctx.beginPath();
+        ctx.moveTo(ox + a.x * viewScale, oy + a.y * viewScale);
+        ctx.lineTo(ox + b.x * viewScale, oy + b.y * viewScale);
+        ctx.stroke();
+
+        // Crisp subtle breadcrumb dot every 2 ticks
+        if (i % 2 === 0) {
+          ctx.fillStyle = hexToRgba(trailHex, alpha * 1.15);
+          ctx.beginPath();
+          ctx.arc(
+            ox + b.x * viewScale,
+            oy + b.y * viewScale,
+            Math.max(1.1, (0.9 + frac * 1.35) * viewScale),
+            0,
+            Math.PI * 2
+          );
+          ctx.fill();
+        }
+      }
+    }
+
+    ctx.restore();
+  }
+
+  drawLabels(ctx, snap, ox, oy, unit, viewScale, tankPoses, cssWidth, cssHeight) {
+    if (!snap || !snap.valid) return;
+    const tanks = Array.isArray(snap.tanks) ? snap.tanks : [];
+    const aiMask = Number(snap.ai_mask) || 0;
+
+    ctx.save();
+    ctx.textBaseline = 'middle';
+
+    for (const t of tanks) {
+      if (!t.alive) continue;
+      const pose = tankPoses.get(t.id);
+      if (!pose) continue;
+
+      const colors = getTeamColors(t.id, aiMask);
+      const nameStr = truncateLabel(getTankDisplayName(snap, t.id), 12);
+      const wKey = normalizeWeaponKey(t.weapon);
+      let weaponStr = SHORT_WEAPON_LABELS_ZH[wKey] || '普通';
+      if (wKey === 'mine' && t.mines_left !== undefined) {
+        weaponStr += `×${t.mines_left}`;
+      }
+      const isSpecial = wKey !== 'bullet';
+      const isMine = snap.your_slot !== null && snap.your_slot !== undefined && t.id === snap.your_slot;
+
+      const nameFont = '700 10.5px "Microsoft YaHei", "PingFang SC", system-ui, sans-serif';
+      const weapFont = '700 10px "Microsoft YaHei", "PingFang SC", system-ui, sans-serif';
+
+      ctx.font = nameFont;
+      const nameW = ctx.measureText(nameStr).width;
+      ctx.font = weapFont;
+      const weapW = ctx.measureText(weaponStr).width;
+
+      const padX = 6;
+      const dotR = 3.2;
+      const dotGap = 5;
+      const sepGap = 8;
+      const pillH = 18;
+      const pillW = Math.ceil(padX + dotR * 2 + dotGap + nameW + sepGap + weapW + padX);
+
+      const cx = ox + pose.x * viewScale;
+      const anchorY = oy + (pose.y - 17.5 * unit) * viewScale;
+      const px = clamp(Math.round(cx - pillW * 0.5), 6, Math.max(6, cssWidth - pillW - 6));
+      const py = clamp(Math.round(anchorY - pillH), 6, Math.max(6, cssHeight - pillH - 6));
+
+      // Light 4399 translucent card
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.90)';
+      drawRoundedRect(ctx, px, py, pillW, pillH, 9);
+      ctx.fill();
+
+      ctx.strokeStyle = isMine ? '#1E1E1E' : hexToRgba(colors.badge, 0.85);
+      ctx.lineWidth = isMine ? 1.8 : 1.25;
+      ctx.stroke();
+
+      const midY = py + pillH * 0.5 + 0.5;
+      // Team dot
+      const dotX = px + padX + dotR;
+      ctx.fillStyle = colors.badge;
+      ctx.beginPath();
+      ctx.arc(dotX, midY, dotR, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Player / Bot name
+      let curX = dotX + dotR + dotGap;
+      ctx.font = nameFont;
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#1A1A1A';
+      ctx.fillText(nameStr, curX, midY);
+
+      // Subtle divider dot
+      curX += nameW + sepGap * 0.5;
+      ctx.fillStyle = '#B0B0B0';
+      ctx.fillRect(curX - 0.5, py + 4, 1, pillH - 8);
+
+      // Current weapon tag
+      curX += sepGap * 0.5;
+      ctx.font = weapFont;
+      ctx.fillStyle = isSpecial ? '#C61A1A' : '#666666';
+      ctx.fillText(weaponStr, curX, midY);
+    }
+
+    ctx.restore();
+  }
+
+  drawKillFeed(ctx, cssWidth, nowMs) {
+    if (this.killFeed.length === 0) return;
+
+    ctx.save();
+    ctx.textBaseline = 'middle';
+    const fontBold = '800 11.5px "Microsoft YaHei", "PingFang SC", system-ui, sans-serif';
+    const fontVerb = '700 11px "Microsoft YaHei", "PingFang SC", system-ui, sans-serif';
+    const cardH = 26;
+    const gap = 6;
+    const rightMargin = 10;
+    let y = 10;
+
+    for (const item of this.killFeed) {
+      const ageMs = Math.max(0, nowMs - item.createdAt);
+      if (ageMs >= KILL_FEED_DURATION_MS) continue;
+
+      const enterT = clamp(ageMs / 160, 0, 1);
+      const fadeOutT =
+        ageMs > KILL_FEED_DURATION_MS - 900
+          ? clamp((KILL_FEED_DURATION_MS - ageMs) / 900, 0, 1)
+          : 1.0;
+      const alpha = enterT * fadeOutT;
+      const slideX = (1 - enterT) * 16;
+
+      ctx.font = fontBold;
+      const killerW = item.killerName ? ctx.measureText(item.killerName).width : 0;
+      const victimW = ctx.measureText(item.victimName).width;
+      ctx.font = fontVerb;
+      const verbW = ctx.measureText(item.verb).width;
+
+      const padLeft = 11;
+      const padRight = 10;
+      const gapText = 6;
+      const contentW = item.killerName
+        ? killerW + gapText + verbW + gapText + victimW
+        : victimW + gapText + verbW;
+      const cardW = Math.ceil(padLeft + contentW + padRight);
+      const x = Math.round(cssWidth - rightMargin - cardW + slideX);
+
+      ctx.globalAlpha = alpha;
+
+      // Soft drop shadow + Pure 4399 translucent light card
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.08)';
+      drawRoundedRect(ctx, x, y + 2, cardW, cardH, 6);
+      ctx.fill();
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.93)';
+      drawRoundedRect(ctx, x, y, cardW, cardH, 6);
+      ctx.fill();
+
+      ctx.strokeStyle = 'rgba(77, 77, 77, 0.35)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      // Colored left accent stripe
+      const accentColor = item.killerColor || item.victimColor || '#E61919';
+      ctx.fillStyle = accentColor;
+      drawRoundedRect(ctx, x, y, 4, cardH, 3);
+      ctx.fill();
+
+      const midY = y + cardH * 0.5 + 0.5;
+      let tx = x + padLeft;
+      ctx.textAlign = 'left';
+
+      if (item.killerName) {
+        ctx.font = fontBold;
+        ctx.fillStyle = item.killerColor || '#1E1E1E';
+        ctx.fillText(item.killerName, tx, midY);
+        tx += killerW + gapText;
+
+        ctx.font = fontVerb;
+        ctx.fillStyle = '#555555';
+        ctx.fillText(item.verb, tx, midY);
+        tx += verbW + gapText;
+
+        ctx.font = fontBold;
+        ctx.fillStyle = item.victimColor || '#1E1E1E';
+        ctx.fillText(item.victimName, tx, midY);
+      } else {
+        ctx.font = fontBold;
+        ctx.fillStyle = item.victimColor || '#1E1E1E';
+        ctx.fillText(item.victimName, tx, midY);
+        tx += victimW + gapText;
+
+        ctx.font = fontVerb;
+        ctx.fillStyle = '#555555';
+        ctx.fillText(item.verb, tx, midY);
+      }
+
+      y += cardH + gap;
+    }
+
+    ctx.restore();
+  }
+}
+
+// ============================================================================
 // Pure 4399 Canvas Renderer with Offscreen Maze Cache & Smooth Interpolation
 // ============================================================================
 class Renderer4399 {
@@ -381,7 +972,7 @@ class Renderer4399 {
     }
   }
 
-  render(snap, alpha, modeLabel, emptyMessage) {
+  render(snap, alpha, modeLabel, emptyMessage, spectatorCtx = null) {
     this.resize();
     const ctx = this.ctx;
 
@@ -459,6 +1050,11 @@ class Renderer4399 {
     // 4. Laser aimer dotted reflection
     this.vfx.drawAimers(ctx, snap, ox, oy, viewScale);
 
+    // 4.5. Optional Cyber Cricket breadcrumb trails (X)
+    if (spectatorCtx && spectatorCtx.showTrails && spectatorCtx.overlay) {
+      spectatorCtx.overlay.drawTrails(ctx, snap, ox, oy, viewScale, tankPoses);
+    }
+
     // 5. El Toro charge trails
     this.vfx.drawToroTrails(ctx, snap, ox, oy, viewScale);
 
@@ -493,8 +1089,14 @@ class Renderer4399 {
         }
       }
 
-      // Subtle indicator arrow above local player's tank in online/multiplayer matches
-      if (snap.your_slot !== null && snap.your_slot !== undefined && t.id === snap.your_slot && tanks.length > 2) {
+      // Subtle indicator arrow above local player's tank in online/multiplayer matches (when labels are off)
+      if (
+        !(spectatorCtx && spectatorCtx.showLabels) &&
+        snap.your_slot !== null &&
+        snap.your_slot !== undefined &&
+        t.id === snap.your_slot &&
+        tanks.length > 2
+      ) {
         const sx = ox + pose.x * viewScale;
         const sy = oy + (pose.y - 16 * unit) * viewScale;
         ctx.save();
@@ -569,6 +1171,11 @@ class Renderer4399 {
     // 15. Fired laser beams
     this.vfx.drawLasers(ctx, snap, ox, oy, viewScale);
 
+    // 15.5. Optional overhead name & weapon tags (L)
+    if (spectatorCtx && spectatorCtx.showLabels && spectatorCtx.overlay) {
+      spectatorCtx.overlay.drawLabels(ctx, snap, ox, oy, unit, viewScale, tankPoses, this.cssWidth, this.cssHeight);
+    }
+
     // 16. Minimalist corner round badge inside stage
     if (modeLabel) {
       ctx.save();
@@ -577,6 +1184,11 @@ class Renderer4399 {
       ctx.textAlign = 'left';
       ctx.fillText(`R${snap.round || 1} · T${snap.tick || 0} · ${modeLabel}`, 10, 18);
       ctx.restore();
+    }
+
+    // 17. Auto Kill Feed toast (top-right inside canvas, 3.5s fade)
+    if (spectatorCtx && spectatorCtx.overlay) {
+      spectatorCtx.overlay.drawKillFeed(ctx, this.cssWidth, spectatorCtx.nowMs || performance.now());
     }
   }
 }
@@ -856,6 +1468,7 @@ class Tank4399App {
     this.sprites = new Sprites4399('/assets/skins');
     this.audio = new Audio4399('/assets/sounds');
     this.vfx = new Vfx4399();
+    this.spectator = new SpectatorOverlay();
     this.renderer = new Renderer4399(this.dom.canvas, this.sprites, this.vfx);
     this.input = new InputController(this.dom, this.audio);
 
@@ -863,6 +1476,11 @@ class Tank4399App {
     this.activeTab = 'local';
     this.localPreset = '1p_laika';
     this.latestSnap = null;
+
+    // Cyber Cricket Spectator Overlays (L Labels, X Trails)
+    this.showLabels = false;
+    this.showTrails = false;
+    this.labelsManualOverride = false;
 
     // Pacing & Telemetry
     this.pacingMode = 'auto';
@@ -896,9 +1514,14 @@ class Tank4399App {
     this.replayInfo = null;
     this.replayPlaying = false;
     this.replaySpeed = 1.0;
+    this.curatedReplays = [];
+    this.activeCuratedFile = null;
+    this.activeReplayTitle = '';
+    this.replayLoadSeq = 0;
 
     this._initDefaults();
     this._bindUiEvents();
+    this._syncOverlayButtons();
   }
 
   _collectDom() {
@@ -917,6 +1540,8 @@ class Tank4399App {
       tpsReadout: byId('tpsReadout'),
       rttWrap: byId('rttWrap'),
       rttReadout: byId('rttReadout'),
+      btnToggleLabels: byId('btnToggleLabels'),
+      btnToggleTrails: byId('btnToggleTrails'),
       btnTouchToggle: byId('btnTouchToggle'),
       btnMute: byId('btnMute'),
       btnFullscreen: byId('btnFullscreen'),
@@ -945,9 +1570,13 @@ class Tank4399App {
       takeoverSlot: byId('takeoverSlot'),
       btnTakeover: byId('btnTakeover'),
       btnCancelTakeover: byId('btnCancelTakeover'),
+      curatedStrip: byId('curatedStrip'),
+      curatedPills: byId('curatedPills'),
+      btnRefreshReplays: byId('btnRefreshReplays'),
       replayTickText: byId('replayTickText'),
       replayScrubber: byId('replayScrubber'),
       killMarkers: byId('killMarkers'),
+      replayKillBadge: byId('replayKillBadge'),
       replayMetaText: byId('replayMetaText'),
       // Stage & HUD
       stageWrap: byId('stageWrap'),
@@ -982,7 +1611,8 @@ class Tank4399App {
     window.addEventListener('pointerdown', unlockOnce, { passive: true });
     window.addEventListener('click', unlockOnce, { passive: true });
 
-    // Load original 4399 sprites + 30 sounds + WASM core in parallel
+    // Load original 4399 sprites + 30 sounds + WASM core + Curated Replay Gallery in parallel
+    this.fetchCuratedReplays();
     const [wasmResult] = await Promise.allSettled([
       this.wasm.load('./tank_wasm.wasm'),
       this.sprites.init(),
@@ -1017,6 +1647,20 @@ class Tank4399App {
     this.dom.pacingSelect.addEventListener('change', () => {
       this.pacingMode = this.dom.pacingSelect.value;
       this.lastRenderPerfMs = 0;
+      this.dom.pacingSelect.blur();
+    });
+
+    // Spectator Overlay Toggles (L Labels, X Trails)
+    this.dom.btnToggleLabels.addEventListener('click', () => {
+      this.audio.unlock();
+      this.audio.playUiClick();
+      this.toggleLabels();
+    });
+
+    this.dom.btnToggleTrails.addEventListener('click', () => {
+      this.audio.unlock();
+      this.audio.playUiClick();
+      this.toggleTrails();
     });
 
     // Mute toggle
@@ -1052,6 +1696,7 @@ class Tank4399App {
       if (this.wasm.ready) {
         this.wasm.localRestartRound();
         this.vfx.reset();
+        this.spectator.clearAll();
         this.audio.resetSequence();
         this._refreshSnapshot(0);
       }
@@ -1078,6 +1723,14 @@ class Tank4399App {
     });
 
     // Online controls
+    this.dom.netRole.addEventListener('change', () => {
+      if (!this.labelsManualOverride) {
+        this.showLabels = this._defaultLabelsForContext();
+        this._syncOverlayButtons();
+      }
+      this.dom.netRole.blur();
+    });
+
     this.dom.btnNetConnect.addEventListener('click', () => {
       this.audio.unlock();
       this.audio.playUiClick();
@@ -1118,6 +1771,12 @@ class Tank4399App {
     });
 
     // Replay controls
+    this.dom.btnRefreshReplays.addEventListener('click', () => {
+      this.audio.unlock();
+      this.audio.playUiClick();
+      this.fetchCuratedReplays(true);
+    });
+
     this.dom.replayFileInput.addEventListener('change', (e) => {
       const file = e.target.files?.[0];
       if (file) this.loadReplayFile(file);
@@ -1127,10 +1786,7 @@ class Tank4399App {
     this.dom.btnReplayPlay.addEventListener('click', () => {
       this.audio.unlock();
       this.audio.playUiClick();
-      if (this.replayInfo?.loaded && !this.replayInfo.takeover) {
-        this.replayPlaying = !this.replayPlaying;
-        this._updateReplayUi();
-      }
+      this.toggleReplayPlayback();
     });
 
     this.dom.btnReplayStepBack.addEventListener('click', () => {
@@ -1139,6 +1795,7 @@ class Tank4399App {
       const target = Math.max(0, (this.replayInfo.current_tick || 0) - 1);
       this.wasm.replaySeek(target);
       this.vfx.reset();
+      this.spectator.clearAll();
       this._syncReplayState();
     });
 
@@ -1151,6 +1808,11 @@ class Tank4399App {
 
     this.dom.replaySpeed.addEventListener('change', () => {
       this.replaySpeed = Number(this.dom.replaySpeed.value) || 1.0;
+      this.dom.replaySpeed.blur();
+    });
+
+    this.dom.takeoverSlot.addEventListener('change', () => {
+      this.dom.takeoverSlot.blur();
     });
 
     this.dom.replayScrubber.addEventListener('input', () => {
@@ -1159,8 +1821,13 @@ class Tank4399App {
       const target = Number(this.dom.replayScrubber.value) || 0;
       this.wasm.replaySeek(target);
       this.vfx.reset();
+      this.spectator.clearAll();
       this.audio.resetSequence();
       this._syncReplayState();
+    });
+
+    this.dom.replayScrubber.addEventListener('change', () => {
+      this.dom.replayScrubber.blur();
     });
 
     this.dom.btnTakeover.addEventListener('click', () => {
@@ -1199,7 +1866,7 @@ class Tank4399App {
       }
     });
 
-    // Global hotkeys (R, F4, U, G, Backspace, Space in replay)
+    // Global hotkeys (R, F4, U, L, X, G, Backspace, Space in replay)
     document.addEventListener('click', (e) => {
       const btn = e.target && e.target.closest ? e.target.closest('button') : null;
       if (btn) btn.blur();
@@ -1213,9 +1880,16 @@ class Tank4399App {
         const muted = this.audio.toggleMute();
         this.dom.btnMute.textContent = muted ? '音效: 关' : '音效: 开';
         this.dom.btnMute.classList.toggle('active', muted);
+      } else if (e.code === 'KeyL') {
+        e.preventDefault();
+        this.toggleLabels();
+      } else if (e.code === 'KeyX') {
+        e.preventDefault();
+        this.toggleTrails();
       } else if (e.code === 'KeyR' && this.activeTab === 'local' && this.wasm.ready) {
         this.wasm.localRestartRound();
         this.vfx.reset();
+        this.spectator.clearAll();
         this.audio.resetSequence();
         this._refreshSnapshot(0);
       } else if (e.code === 'KeyG' && this.activeTab === 'replay' && this.replayInfo?.loaded && !this.replayInfo.takeover) {
@@ -1226,10 +1900,63 @@ class Tank4399App {
         this.cancelTakeover();
       } else if (e.code === 'Space' && this.activeTab === 'replay' && this.replayInfo?.loaded && !this.replayInfo.takeover) {
         e.preventDefault();
-        this.replayPlaying = !this.replayPlaying;
-        this._updateReplayUi();
+        this.toggleReplayPlayback();
       }
     });
+  }
+
+  toggleReplayPlayback() {
+    if (!this.replayInfo?.loaded || this.replayInfo.takeover) return;
+    if (!this.replayPlaying) {
+      const total = Number(this.replayInfo.total_ticks) || 0;
+      const cur = Number(this.replayInfo.current_tick) || 0;
+      if (total > 0 && cur >= total) {
+        this.wasm.replaySeek(0);
+        this.vfx.reset();
+        this.spectator.clearAll();
+        this.audio.resetSequence();
+        this.logicAccumMs = 0;
+        this.replayPlaying = true;
+        this._syncReplayState();
+        return;
+      }
+    }
+    this.replayPlaying = !this.replayPlaying;
+    this._updateReplayUi();
+  }
+
+  _isOnlineSpectator() {
+    if (this.activeTab !== 'online') return false;
+    return Number(this.dom.netRole.value) === 3 || (this.netJoined && this.netYourSlot === null);
+  }
+
+  _defaultLabelsForContext() {
+    if (this.activeTab === 'replay') return true;
+    if (this._isOnlineSpectator()) return true;
+    if (this.activeTab === 'local' && this.localPreset === '3laika') return true;
+    return false;
+  }
+
+  _syncOverlayButtons() {
+    if (this.dom.btnToggleLabels) {
+      this.dom.btnToggleLabels.textContent = this.showLabels ? '名牌: 开' : '名牌: 关';
+      this.dom.btnToggleLabels.classList.toggle('active', this.showLabels);
+    }
+    if (this.dom.btnToggleTrails) {
+      this.dom.btnToggleTrails.textContent = this.showTrails ? '轨迹: 开' : '轨迹: 关';
+      this.dom.btnToggleTrails.classList.toggle('active', this.showTrails);
+    }
+  }
+
+  toggleLabels() {
+    this.labelsManualOverride = true;
+    this.showLabels = !this.showLabels;
+    this._syncOverlayButtons();
+  }
+
+  toggleTrails() {
+    this.showTrails = !this.showTrails;
+    this._syncOverlayButtons();
   }
 
   cyclePacingMode() {
@@ -1255,8 +1982,13 @@ class Tank4399App {
 
     this.logicAccumMs = 0;
     this.vfx.reset();
+    this.spectator.clearAll();
     this.audio.resetSequence();
     this.lastScoreKey = '';
+
+    this.labelsManualOverride = false;
+    this.showLabels = this._defaultLabelsForContext();
+    this._syncOverlayButtons();
 
     if (this.wasm.ready) {
       const modeId = tab === 'local' ? 0 : tab === 'online' ? 1 : 2;
@@ -1269,6 +2001,10 @@ class Tank4399App {
     this.localPreset = preset;
     for (const btn of this.dom.presetBtns) {
       btn.classList.toggle('selected-preset', btn.dataset.preset === preset);
+    }
+    if (!this.labelsManualOverride) {
+      this.showLabels = this._defaultLabelsForContext();
+      this._syncOverlayButtons();
     }
     if (!this.wasm.ready) return;
 
@@ -1288,6 +2024,7 @@ class Tank4399App {
     this.wasm.localNew(randomSeedBigInt(), tankCount, aiMask);
     this.logicAccumMs = 0;
     this.vfx.reset();
+    this.spectator.clearAll();
     this.audio.resetSequence();
     this.lastScoreKey = '';
     this._refreshSnapshot(0);
@@ -1324,6 +2061,7 @@ class Tank4399App {
     this.netLastInputByte = -1;
     this.netLastSnapTick = -1;
     this.vfx.reset();
+    this.spectator.clearAll();
     this.audio.resetSequence();
 
     this._setNetStatus('连接中...', '');
@@ -1438,6 +2176,10 @@ class Tank4399App {
       this.dom.netLobbyBar.classList.remove('hidden');
       this.dom.netSyncBadge.classList.remove('hidden');
       this.dom.btnNetResync.classList.remove('hidden');
+      if (!this.labelsManualOverride) {
+        this.showLabels = this._defaultLabelsForContext();
+        this._syncOverlayButtons();
+      }
     } else if (type === 'pong' && evt.client_time_ms) {
       const rtt = Math.max(0, Date.now() - Number(evt.client_time_ms));
       this.netRttMs = rtt;
@@ -1538,28 +2280,152 @@ class Tank4399App {
     this.dom.netStatusBadge.className = 'status-badge' + (style ? ` ${style}` : '');
   }
 
-  // ---- Tab 3: Replay Workshop & Endgame Takeover ----
+  // ---- Tab 3: Replay Workshop, Curated Gallery & Endgame Takeover ----
+  async fetchCuratedReplays(isManualRefresh = false) {
+    if (!this.dom.curatedPills) return;
+    if (isManualRefresh) {
+      this.dom.btnRefreshReplays.disabled = true;
+      this.dom.btnRefreshReplays.textContent = '刷新中...';
+    }
+    try {
+      const resp = await fetch('/api/replays', { cache: 'no-cache' });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      const list = Array.isArray(data?.replays) ? data.replays : [];
+      this.curatedReplays = list;
+      this._renderCuratedPills();
+    } catch (err) {
+      this.curatedReplays = [];
+      this.dom.curatedPills.replaceChildren();
+      const empty = document.createElement('span');
+      empty.className = 'curated-empty';
+      empty.textContent = '暂无在线精选列表 (可拖入 .ttrep 或点击打开)';
+      this.dom.curatedPills.appendChild(empty);
+    } finally {
+      if (isManualRefresh) {
+        this.dom.btnRefreshReplays.disabled = false;
+        this.dom.btnRefreshReplays.textContent = '↻ 刷新';
+      }
+    }
+  }
+
+  _renderCuratedPills() {
+    const container = this.dom.curatedPills;
+    if (!container) return;
+    container.replaceChildren();
+
+    if (!Array.isArray(this.curatedReplays) || this.curatedReplays.length === 0) {
+      const empty = document.createElement('span');
+      empty.className = 'curated-empty';
+      empty.textContent = '暂无预置录像 (可将 .ttrep 放入 sample_replays/ 或直接拖入画布)';
+      container.appendChild(empty);
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const item of this.curatedReplays) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'curated-pill' + (this.activeCuratedFile === item.file ? ' active' : '');
+      btn.dataset.replayFile = item.file;
+      btn.setAttribute('role', 'listitem');
+      const sizeKb = item.size_bytes ? `${Math.max(1, Math.round(item.size_bytes / 1024))}KB` : '';
+      btn.title = [item.title, item.subtitle, sizeKb].filter(Boolean).join(' · ');
+
+      const titleSpan = document.createElement('span');
+      titleSpan.textContent = item.title || item.file;
+      btn.appendChild(titleSpan);
+
+      if (item.subtitle) {
+        const subSpan = document.createElement('span');
+        subSpan.className = 'curated-pill-sub';
+        subSpan.textContent = truncateLabel(item.subtitle, 16);
+        btn.appendChild(subSpan);
+      }
+
+      btn.addEventListener('click', () => {
+        this.audio.unlock();
+        this.audio.playUiClick();
+        this.loadCuratedReplay(item, btn);
+      });
+      frag.appendChild(btn);
+    }
+    container.appendChild(frag);
+  }
+
+  _updateActiveCuratedPill() {
+    if (!this.dom.curatedPills) return;
+    const pills = this.dom.curatedPills.querySelectorAll('.curated-pill');
+    for (const pill of pills) {
+      pill.classList.toggle('active', Boolean(this.activeCuratedFile) && pill.dataset.replayFile === this.activeCuratedFile);
+    }
+  }
+
+  async loadCuratedReplay(item, pillEl = null) {
+    if (!this.wasm.ready) {
+      this.dom.replayMetaText.textContent = 'WASM 核心尚未加载完成';
+      return;
+    }
+    const seq = ++this.replayLoadSeq;
+    const label = item.title || item.file;
+    this.dom.replayMetaText.textContent = `正在加载精选录像: ${label}...`;
+    if (pillEl) pillEl.classList.add('loading');
+
+    try {
+      const resp = await fetch(item.url, { cache: 'no-cache' });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const buf = await resp.arrayBuffer();
+      if (seq !== this.replayLoadSeq) return;
+      this._loadReplayBytes(new Uint8Array(buf), label, {
+        autoPlay: true,
+        curatedFile: item.file,
+        subtitle: item.subtitle || '',
+      });
+    } catch (err) {
+      if (seq !== this.replayLoadSeq) return;
+      this.dom.replayMetaText.textContent = `加载精选录像失败 (${label}): ${err.message}`;
+    } finally {
+      if (pillEl) pillEl.classList.remove('loading');
+    }
+  }
+
+  _loadReplayBytes(bytes, displayTitle, opts = {}) {
+    if (!this.wasm.ready) return false;
+    const ok = this.wasm.replayLoad(bytes);
+    if (!ok) {
+      this.dom.replayMetaText.textContent = `无法解析录像文件: ${displayTitle}`;
+      return false;
+    }
+    this.activeCuratedFile = opts.curatedFile || null;
+    this.activeReplayTitle = displayTitle;
+    this._updateActiveCuratedPill();
+
+    this.replayPlaying = Boolean(opts.autoPlay);
+    this.logicAccumMs = 0;
+    this.vfx.reset();
+    this.spectator.clearAll();
+    this.audio.resetSequence();
+    this._syncReplayState();
+    this._populateReplaySlotsAndMarkers(displayTitle, opts.subtitle || '');
+    return true;
+  }
+
   async loadReplayFile(file) {
     if (!this.wasm.ready) return;
+    const seq = ++this.replayLoadSeq;
     try {
       const buf = await file.arrayBuffer();
-      const ok = this.wasm.replayLoad(new Uint8Array(buf));
-      if (!ok) {
-        this.dom.replayMetaText.textContent = `无法解析录像文件: ${file.name}`;
-        return;
-      }
-      this.replayPlaying = false;
-      this.logicAccumMs = 0;
-      this.vfx.reset();
-      this.audio.resetSequence();
-      this._syncReplayState();
-      this._populateReplaySlotsAndMarkers(file.name);
+      if (seq !== this.replayLoadSeq) return;
+      this._loadReplayBytes(new Uint8Array(buf), file.name, {
+        autoPlay: false,
+        curatedFile: null,
+      });
     } catch (err) {
       this.dom.replayMetaText.textContent = `读取失败: ${err.message}`;
     }
   }
 
-  _populateReplaySlotsAndMarkers(fileName) {
+  _populateReplaySlotsAndMarkers(displayTitle, subtitle = '') {
     const info = this.replayInfo;
     if (!info || !info.loaded) return;
 
@@ -1584,11 +2450,20 @@ class Tank4399App {
       const mark = document.createElement('span');
       mark.className = 'kill-tick';
       mark.style.left = `${clamp((tick / total) * 100, 0, 100).toFixed(2)}%`;
-      mark.title = `击毁时刻: tick ${tick}`;
+      mark.title = `击毁时刻: T${tick} (${formatDurationTicks(tick)})`;
       this.dom.killMarkers.appendChild(mark);
     }
 
-    this.dom.replayMetaText.textContent = `${fileName} · ${count}辆坦克 · ${kills.length}次击毁`;
+    const durationStr = formatDurationTicks(info.total_ticks || 0);
+    if (this.dom.replayKillBadge) {
+      this.dom.replayKillBadge.textContent = `击杀点: ${kills.length} · ${durationStr}`;
+      this.dom.replayKillBadge.classList.remove('hidden');
+    }
+
+    const metaParts = [displayTitle, `${count}辆坦克`];
+    if (subtitle) metaParts.push(subtitle);
+    this.dom.replayMetaText.textContent = metaParts.join(' · ');
+    this.dom.replayMetaText.title = metaParts.join(' · ');
   }
 
   _syncReplayState() {
@@ -1642,6 +2517,7 @@ class Tank4399App {
     this.replayPlaying = false;
     this.logicAccumMs = 0;
     this.vfx.reset();
+    this.spectator.clearAll();
     this.audio.resetSequence();
     this._syncReplayState();
   }
@@ -1847,6 +2723,7 @@ class Tank4399App {
       this.frameTimestamps.push(now);
 
       this.vfx.update(renderDtSec, this.latestSnap);
+      this.spectator.update(this.latestSnap, now);
 
       const modeLabel =
         this.pacingMode === 'auto'
@@ -1861,10 +2738,15 @@ class Tank4399App {
             ? '已进入联机大厅 — 等待房主开始对战'
             : '输入服务器地址 (如 ws://127.0.0.1:18080) 并点击连接房间'
           : this.activeTab === 'replay'
-            ? '点击“打开 .ttrep 录像”或直接将 .ttrep 文件拖入此处'
+            ? '点击上方“精选斗蛐蛐录像”、打开 .ttrep 或直接拖入文件到此处'
             : '正在初始化 Pure 4399 战场...';
 
-      this.renderer.render(this.latestSnap, alpha, modeLabel, emptyMsg);
+      this.renderer.render(this.latestSnap, alpha, modeLabel, emptyMsg, {
+        overlay: this.spectator,
+        showLabels: this.showLabels,
+        showTrails: this.showTrails,
+        nowMs: now,
+      });
       this._updateHudStrip(this.latestSnap);
     }
 

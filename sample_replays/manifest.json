@@ -1,0 +1,25 @@
+{
+  "replays": [
+    {
+      "file": "01_master_vs_laika.ttrep",
+      "title": "巅峰单挑: Master4399 vs Laika",
+      "subtitle": "1v1 镜像赛精选 · 胜者: Master4399 · 击杀: 1 (普通弹×1)",
+      "seed": 439950,
+      "ticks": 377
+    },
+    {
+      "file": "02_three_way_melee.ttrep",
+      "title": "三方混战: Master4399 vs Laika vs Starter4399",
+      "subtitle": "多人混战精选 · 胜者: Laika · 击杀: 1 (普通弹×1)",
+      "seed": 440951,
+      "ticks": 414
+    },
+    {
+      "file": "03_special_weapons_clash.ttrep",
+      "title": "特殊武器决战: 追踪导弹 vs 加特林",
+      "subtitle": "4399 经典道具狂欢 · 胜者: 平局 · 击杀: 2 (普通弹×1 / 追踪弹×1)",
+      "seed": 448953,
+      "ticks": 211
+    }
+  ]
+}

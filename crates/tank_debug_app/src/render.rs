@@ -7,6 +7,7 @@ mod vfx;
 use crate::assets::{CrateItem, LaikaPose, Skin, Sprite, Team};
 use crate::interpolate::RenderFrame;
 use crate::menus::{MenuFont, MenuOverlayState, MenuPainter};
+use crate::spectator_hud::{self, SpectatorFont, SpectatorOverlay};
 use hud::{HudCache, HudState};
 use std::io;
 use tank::TankColors;
@@ -58,6 +59,7 @@ pub struct Frame {
     arena_key: Option<ArenaKey>,
     hud_cache: HudCache,
     menu_font: Option<MenuFont>,
+    spectator_font: Option<SpectatorFont>,
     sprite_scratch: Vec<u8>,
     skin: Option<Skin>,
     skin_enabled: bool,
@@ -101,6 +103,7 @@ impl Frame {
             arena_key: None,
             hud_cache,
             menu_font: None,
+            spectator_font: None,
             sprite_scratch: Vec::new(),
             skin_enabled: skin.is_some(),
             skin,
@@ -166,6 +169,18 @@ impl Frame {
         menu: Option<&MenuOverlayState>,
         size: (usize, usize),
     ) -> io::Result<()> {
+        self.render_with_spectator(frame, show_probes, laika, menu, None, size)
+    }
+
+    pub fn render_with_spectator(
+        &mut self,
+        frame: RenderFrame<'_>,
+        show_probes: bool,
+        laika: Option<LaikaStatus>,
+        menu: Option<&MenuOverlayState>,
+        spectator: Option<&SpectatorOverlay>,
+        size: (usize, usize),
+    ) -> io::Result<()> {
         let snapshot = frame.snapshot;
         let (width, height) = (size.0 as u32, size.1 as u32);
         let scale = (width as f32 / WIDTH as f32).min(height as f32 / HEIGHT as f32);
@@ -211,6 +226,16 @@ impl Frame {
         }
         let world_transform = arena_transform.post_translate(dx as f32, dy as f32);
         let active_skin = self.skin.as_ref().filter(|_| self.skin_enabled);
+        if let Some(spec) = spectator {
+            spectator_hud::draw_trails(
+                scene,
+                world_transform,
+                spec,
+                snapshot,
+                origin,
+                laika.is_some(),
+            );
+        }
         Canvas {
             scene,
             transform: world_transform,
@@ -269,6 +294,19 @@ impl Frame {
         }
         if let (Some(t0), Some(st)) = (t_menu0, self.bench_stats.as_mut()) {
             st.menu_ns += t0.elapsed().as_nanos() as u64;
+        }
+        if let Some(spec) = spectator {
+            let font = self.spectator_font.get_or_insert_with(SpectatorFont::load);
+            spectator_hud::draw_overlay(
+                scene,
+                font,
+                transform,
+                world_transform,
+                frame,
+                origin,
+                spec,
+                laika.is_some(),
+            );
         }
 
         let t_pack0 = self.bench_stats.as_ref().map(|_| std::time::Instant::now());

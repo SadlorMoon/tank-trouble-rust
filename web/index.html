@@ -39,9 +39,11 @@
           <span id="rttWrap" class="hidden"><span class="sep">|</span> <span id="rttReadout">-- ms</span></span>
         </div>
 
-        <button id="btnTouchToggle" class="icon-btn" title="显示/隐藏虚拟摇杆触控">手柄</button>
-        <button id="btnMute" class="icon-btn" title="静音切换 (U)">音效: 开</button>
-        <button id="btnFullscreen" class="icon-btn" title="全屏切换">全屏</button>
+        <button id="btnToggleLabels" type="button" class="icon-btn" title="切换头顶名牌与武器标签 (L)">名牌: 关</button>
+        <button id="btnToggleTrails" type="button" class="icon-btn" title="切换坦克移动轨迹 (X)">轨迹: 关</button>
+        <button id="btnTouchToggle" type="button" class="icon-btn" title="显示/隐藏虚拟摇杆触控">手柄</button>
+        <button id="btnMute" type="button" class="icon-btn" title="静音切换 (U)">音效: 开</button>
+        <button id="btnFullscreen" type="button" class="icon-btn" title="全屏切换">全屏</button>
       </div>
     </header>
 
@@ -144,12 +146,21 @@
           </div>
         </div>
 
+        <div id="curatedStrip" class="curated-strip">
+          <span class="curated-label">精选斗蛐蛐录像</span>
+          <div id="curatedPills" class="curated-pills" role="list" aria-label="精选斗蛐蛐录像">
+            <span class="curated-empty">正在扫描精选录像...</span>
+          </div>
+          <button id="btnRefreshReplays" type="button" class="arcade-btn small curated-refresh" title="刷新精选录像列表">↻ 刷新</button>
+        </div>
+
         <div class="timeline-row">
           <span id="replayTickText" class="tick-readout">0 / 0</span>
           <div class="scrubber-wrap">
             <input id="replayScrubber" type="range" min="0" max="0" value="0" disabled />
             <div id="killMarkers" class="kill-markers" aria-hidden="true"></div>
           </div>
+          <span id="replayKillBadge" class="kill-badge hidden" title="红线为击杀时刻">击杀点: 0</span>
           <span id="replayMetaText" class="meta-readout">拖入 .ttrep 文件到画布或点击打开</span>
         </div>
       </div>
@@ -209,7 +220,7 @@
       <span class="sep">|</span>
       <span>2P: 方向键 + M / Enter</span>
       <span class="sep">|</span>
-      <span>R 重开 · F4 切换刷新率 · U 静音 · G 残局接管</span>
+      <span>R 重开 · F4 切换刷新率 · U 静音 · L 名牌 · X 轨迹 · G 残局接管</span>
     </footer>
   </div>
 
