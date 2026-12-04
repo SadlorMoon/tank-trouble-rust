@@ -126,7 +126,7 @@ pub struct Battle {
     tick: u64,
     round_number: u64,
     phase: RoundPhase,
-    scores: Vec<u64>,
+    scores: [u64; MAX_TANKS],
     fixed_maze: Option<MazeOptions>,
     rng: SplitMix64,
     tanks: Vec<Tank>,
@@ -203,7 +203,7 @@ impl Battle {
             tick: 0,
             round_number: 1,
             phase: Self::initial_phase(tanks.len()),
-            scores: vec![0; tanks.len()],
+            scores: [0; MAX_TANKS],
             fixed_maze,
             rng,
             tanks,
@@ -341,7 +341,7 @@ impl Battle {
     }
 
     pub fn scores(&self) -> &[u64] {
-        &self.scores
+        &self.scores[..self.tanks.len()]
     }
 
     pub fn teams(&self) -> &[Option<u8>] {
@@ -420,26 +420,37 @@ impl Battle {
         RenderSnapshot::capture_battle(self)
     }
 
+    /// 复用已有 `RenderSnapshot` 缓冲刷新当前帧快照，避免稳态堆分配。
+    pub fn snapshot_into(&self, snapshot: &mut RenderSnapshot) {
+        snapshot.capture_battle_into(self);
+    }
+
     /// 输入按坦克 ID 排列。先移动和发射，再处理拾取、飞行物和新箱子。
     pub fn step(&mut self, inputs: &[TankInput]) -> Result<TickReport, BattleError> {
+        let mut hits = Vec::new();
+        let tick = self.step_into(inputs, &mut hits)?;
+        Ok(TickReport { tick, hits })
+    }
+
+    /// 复用外部 `hits` 缓冲推进一个逻辑 tick，返回推进后的 tick 编号。
+    pub fn step_into(
+        &mut self,
+        inputs: &[TankInput],
+        hits: &mut Vec<Hit>,
+    ) -> Result<u64, BattleError> {
         if inputs.len() != self.tanks.len() {
             return Err(BattleError::InputCount {
                 expected: self.tanks.len(),
                 actual: inputs.len(),
             });
         }
-
-        let hits = if self.phase.frozen() {
-            Vec::new()
-        } else {
-            self.step_simulation(inputs)
-        };
+        hits.clear();
+        if !self.phase.frozen() {
+            self.step_simulation(inputs, hits);
+        }
         self.advance_phase(!hits.is_empty())?;
         self.tick += 1;
-        Ok(TickReport {
-            tick: self.tick,
-            hits,
-        })
+        Ok(self.tick)
     }
 
     fn advance_phase(&mut self, tank_destroyed: bool) -> Result<(), BattleError> {
@@ -462,17 +473,19 @@ impl Battle {
                 .flatten()
                 .map_or(1000 + id as u16, u16::from)
         };
-        let mut surviving_factions = Vec::new();
+        let mut surviving_factions = [0u16; MAX_TANKS];
+        let mut surviving_count = 0usize;
         if has_teams {
             for tank in self.tanks.iter().filter(|t| t.is_alive()) {
                 let f = faction_of(tank.id());
-                if !surviving_factions.contains(&f) {
-                    surviving_factions.push(f);
+                if !surviving_factions[..surviving_count].contains(&f) {
+                    surviving_factions[surviving_count] = f;
+                    surviving_count += 1;
                 }
             }
         }
         let round_ended = if has_teams {
-            surviving_factions.len() <= 1
+            surviving_count <= 1
         } else if is_3v3 {
             red_alive == 0 || blue_alive == 0
         } else {
@@ -497,7 +510,7 @@ impl Battle {
             }
             RoundPhase::Aftermath { ticks_left: 1 } => {
                 if has_teams {
-                    if surviving_factions.len() == 1 {
+                    if surviving_count == 1 {
                         let win_f = surviving_factions[0];
                         for tank in &self.tanks {
                             if faction_of(tank.id()) == win_f {
@@ -545,7 +558,7 @@ impl Battle {
         Ok(())
     }
 
-    fn step_simulation(&mut self, inputs: &[TankInput]) -> Vec<Hit> {
+    fn step_simulation(&mut self, inputs: &[TankInput], hits: &mut Vec<Hit>) {
         // AS1 先取得本帧的 clip 列表。新建弹体立即可见，从下一帧才开始推进。
         let existing_bullets = self.bullets.len();
         let existing_specials = self.special.frame_start();
@@ -590,7 +603,6 @@ impl Battle {
         }
         self.crates.advance(&self.maze, &mut self.tanks);
 
-        let mut hits = Vec::new();
         let tanks = &mut self.tanks;
         self.special.steer_remotes(inputs, existing_specials);
         let policy = DamagePolicy {
@@ -603,24 +615,28 @@ impl Battle {
             tanks,
             self.settings.use_smooth_collision,
             policy,
-            &mut hits,
+            hits,
             &mut SkidEffects {
                 rng: &mut self.rng,
                 particles: &mut self.skid_particles,
             },
         );
-        for tank in &mut *tanks {
+        let mut repulsor_mask = 0u16;
+        for (idx, tank) in tanks.iter_mut().enumerate() {
             let alive = tank.is_alive();
             tank.equipment.advance_shield(alive);
+            if alive && tank.equipment().is_some() {
+                repulsor_mask |= 1u16 << idx;
+            }
         }
         retain_existing(&mut self.bullets, existing_bullets, |bullet| {
-            bullet.advance(&self.maze, tanks, &mut hits, policy)
+            bullet.advance(&self.maze, tanks, hits, policy, repulsor_mask)
         });
         self.special.advance(
             &self.maze,
             tanks,
             &mut self.rng,
-            &mut hits,
+            hits,
             existing_specials,
             policy,
         );
@@ -633,7 +649,6 @@ impl Battle {
         }
         self.crates
             .advance_spawn_timer(&self.maze, &self.tanks, &mut self.rng);
-        hits
     }
 }
 

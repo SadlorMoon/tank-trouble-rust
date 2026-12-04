@@ -86,7 +86,11 @@ pub(crate) fn first_contact(
         .filter(|tank| tank.is_alive())
         .filter_map(|tank| {
             let victim = tank.id();
-            let equipment = repulsion(tank, from, delta, scale);
+            let equipment = if tank.equipment().is_some() {
+                repulsion(tank, from, delta, scale)
+            } else {
+                None
+            };
             let skip_hull = victim == shot.owner
                 && (tank.equipment.protects_owner()
                     || (shot.leaving_muzzle && tank.contains(from)));
@@ -222,18 +226,35 @@ impl Bullet {
         }
     }
 
-    pub(crate) fn advance(&mut self, maze: &Maze, tanks: &mut [Tank], hits: &mut Vec<Hit>, policy: crate::battle::DamagePolicy) -> bool {
+    pub(crate) fn advance(
+        &mut self,
+        maze: &Maze,
+        tanks: &mut [Tank],
+        hits: &mut Vec<Hit>,
+        policy: crate::battle::DamagePolicy,
+        repulsor_mask: u16,
+    ) -> bool {
         let mut leaving_muzzle = self.ticks_left == BULLET_LIFETIME;
         for _ in 0..BULLET_SUBSTEPS {
             leaving_muzzle &= bounce_step(maze, &mut self.position, &mut self.step).is_none();
-            for tank in tanks.iter_mut().filter(|tank| tank.is_alive()) {
-                // A time of zero means the current point is already in the equipment's shape.
-                if let Some((_, normal)) = repulsion(tank, self.position, self.step, maze.scale())
-                    .filter(|(time, _)| *time == 0.0)
-                {
-                    self.step = reflect(self.step, normal);
-                    record_repulsion(tank, self.position);
-                    leaving_muzzle = false;
+            if repulsor_mask != 0 {
+                let mut mask = repulsor_mask;
+                while mask != 0 {
+                    let idx = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let tank = &mut tanks[idx];
+                    if !tank.is_alive() {
+                        continue;
+                    }
+                    // A time of zero means the current point is already in the equipment's shape.
+                    if let Some((_, normal)) =
+                        repulsion(tank, self.position, self.step, maze.scale())
+                            .filter(|(time, _)| *time == 0.0)
+                    {
+                        self.step = reflect(self.step, normal);
+                        record_repulsion(tank, self.position);
+                        leaving_muzzle = false;
+                    }
                 }
             }
         }
@@ -274,12 +295,12 @@ mod tests {
         assert!((start.x - center.x - scale * 4.5 / 16.0).abs() < 1e-10);
         assert!((bullet.velocity().x - 4.5 * (scale / 50.0)).abs() < 1e-10);
         assert_eq!(bullet.ticks_left(), 250);
-        assert!(bullet.advance(&maze, &mut [tank], &mut hits, crate::battle::DamagePolicy::classic()));
+        assert!(bullet.advance(&maze, &mut [tank], &mut hits, crate::battle::DamagePolicy::classic(), 0));
         assert!((bullet.position().x - start.x - 4.5 * (scale / 50.0)).abs() < 1e-10);
         for _ in 1..249 {
-            assert!(bullet.advance(&maze, &mut [], &mut hits, crate::battle::DamagePolicy::classic()));
+            assert!(bullet.advance(&maze, &mut [], &mut hits, crate::battle::DamagePolicy::classic(), 0));
         }
-        assert!(!bullet.advance(&maze, &mut [], &mut hits, crate::battle::DamagePolicy::classic()));
+        assert!(!bullet.advance(&maze, &mut [], &mut hits, crate::battle::DamagePolicy::classic(), 0));
         assert!(hits.is_empty());
         assert_eq!(bullet.ticks_left(), 0);
     }
@@ -357,10 +378,10 @@ mod tests {
         assert!(!tanks[0].contains(shot.position));
         assert!(tanks[0].contains(Point::new(center.x, y)));
         let mut hits = Vec::new();
-        assert!(shot.advance(&maze, &mut tanks, &mut hits, crate::battle::DamagePolicy::classic()));
+        assert!(shot.advance(&maze, &mut tanks, &mut hits, crate::battle::DamagePolicy::classic(), 0));
         assert!(hits.is_empty());
         assert!(!tanks[0].contains(shot.position));
-        assert!(!direct_hit.advance(&maze, &mut tanks, &mut hits, crate::battle::DamagePolicy::classic()));
+        assert!(!direct_hit.advance(&maze, &mut tanks, &mut hits, crate::battle::DamagePolicy::classic(), 0));
         assert_eq!(
             hits,
             [Hit {

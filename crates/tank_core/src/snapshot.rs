@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::battle::{Battle, RoundPhase};
 use crate::math::Point;
 use crate::maze::{Maze, WallSegment};
-use crate::tank::{first_hit_with_outline, TankId, TankPose};
+use crate::tank::{first_hit_with_outline, CollisionPoints, TankId, TankPose};
 use crate::{
     AimerSnapshot, CrateSnapshot, DeathRaySnapshot, EquipmentSnapshot, LaserSnapshot, MineSnapshot,
     ProjectileSnapshot, RemoteSignalSnapshot, ToroTrail, WeaponKind,
@@ -19,7 +19,7 @@ pub struct TankSnapshot {
     pub alive: bool,
     pub score: u64,
     pub live_bullets: usize,
-    pub collision_points: Vec<Point>,
+    pub collision_points: CollisionPoints,
     pub weapon: WeaponKind,
     pub mines_left: u32,
     pub control_locked: bool,
@@ -101,72 +101,91 @@ impl RenderSnapshot {
 
     pub fn capture_battle(battle: &Battle) -> Self {
         let mut snapshot = Self::capture(battle.maze(), battle.tick());
-        snapshot.round_number = battle.round_number();
-        snapshot.phase = battle.phase();
-        if matches!(snapshot.phase, RoundPhase::Reset { .. }) {
-            return snapshot;
-        }
-        snapshot.tanks = battle
-            .tanks()
-            .iter()
-            .map(|tank| {
-                let [hull, turret] = tank.hitbox_corners();
-                TankSnapshot {
-                    id: tank.id(),
-                    team: battle.teams().get(tank.id()).copied().flatten(),
-                    pose: tank.pose(),
-                    alive: tank.is_alive(),
-                    score: battle.scores()[tank.id()],
-                    live_bullets: 0,
-                    collision_points: tank.collision_points(),
-                    weapon: tank.weapon(),
-                    mines_left: tank.mines_left,
-                    control_locked: battle.special.locks_control(tank)
-                        || (tank.is_alive() && tank.equipment_locks_control()),
-                    tank_scale: tank.tank_scale(),
-                    hull,
-                    turret,
-                    turret_profile: tank.turret_outline(),
-                }
-            })
-            .collect();
-        snapshot.bullets = battle
-            .bullets()
-            .iter()
-            .map(|bullet| BulletSnapshot {
-                owner: bullet.owner(),
-                position: bullet.position(),
-                velocity: bullet.velocity(),
-            })
-            .collect();
-        for bullet in &snapshot.bullets {
-            snapshot.tanks[bullet.owner].live_bullets += 1;
-        }
-        (snapshot.crates, snapshot.crate_weapons) = battle.crates.views().unzip();
-        snapshot.projectiles = battle.special.projectiles().collect();
-        snapshot.lasers = battle.special.lasers().collect();
-        snapshot.remote_signals = battle
-            .special
-            .remote_signals(battle.tanks(), snapshot.scale)
-            .collect();
-        snapshot.death_rays = battle.special.death_rays().cloned().collect();
-        snapshot.mines = battle.special.mines().collect();
-        snapshot.equipment = battle
-            .tanks()
-            .iter()
-            .filter(|tank| tank.is_alive())
-            .filter_map(|tank| tank.equipment.view(tank, snapshot.scale))
-            .collect();
-        snapshot.toro_trails.clone_from(&battle.special.toro_trails);
-        snapshot.aimers = battle
-            .special
-            .aiming_lines(battle.tanks())
-            .cloned()
-            .collect();
-        for owner in battle.special.live_owners() {
-            snapshot.tanks[owner].live_bullets += 1;
-        }
+        snapshot.capture_battle_into(battle);
         snapshot
+    }
+
+    /// 复用已有 `RenderSnapshot` 的所有内部 `Vec` 容量刷新当前帧快照，消除稳态堆分配。
+    pub fn capture_battle_into(&mut self, battle: &Battle) {
+        let maze = battle.maze();
+        self.tick = battle.tick();
+        self.round_number = battle.round_number();
+        self.phase = battle.phase();
+        self.dimensions = maze.dimensions();
+        self.scale = maze.scale();
+        self.wall_thickness = maze.wall_thickness();
+        if !std::ptr::eq(self.walls.as_ref(), maze.wall_segments()) {
+            self.walls = maze.shared_wall_segments();
+        }
+        self.tanks.clear();
+        self.bullets.clear();
+        self.crates.clear();
+        self.crate_weapons.clear();
+        self.projectiles.clear();
+        self.lasers.clear();
+        self.aimers.clear();
+        self.remote_signals.clear();
+        self.death_rays.clear();
+        self.mines.clear();
+        self.equipment.clear();
+        self.toro_trails.clear();
+        if matches!(self.phase, RoundPhase::Reset { .. }) {
+            return;
+        }
+        let teams = battle.teams();
+        let scores = battle.scores();
+        self.tanks.extend(battle.tanks().iter().map(|tank| {
+            let [hull, turret] = tank.hitbox_corners();
+            TankSnapshot {
+                id: tank.id(),
+                team: teams.get(tank.id()).copied().flatten(),
+                pose: tank.pose(),
+                alive: tank.is_alive(),
+                score: scores[tank.id()],
+                live_bullets: 0,
+                collision_points: tank.collision_points_inline(),
+                weapon: tank.weapon(),
+                mines_left: tank.mines_left,
+                control_locked: battle.special.locks_control(tank)
+                    || (tank.is_alive() && tank.equipment_locks_control()),
+                tank_scale: tank.tank_scale(),
+                hull,
+                turret,
+                turret_profile: tank.turret_outline(),
+            }
+        }));
+        self.bullets.extend(battle.bullets().iter().map(|bullet| BulletSnapshot {
+            owner: bullet.owner(),
+            position: bullet.position(),
+            velocity: bullet.velocity(),
+        }));
+        for bullet in &self.bullets {
+            self.tanks[bullet.owner].live_bullets += 1;
+        }
+        for (crate_view, weapon) in battle.crates.views() {
+            self.crates.push(crate_view);
+            self.crate_weapons.push(weapon);
+        }
+        self.projectiles.extend(battle.special.projectiles());
+        self.lasers.extend(battle.special.lasers());
+        self.remote_signals
+            .extend(battle.special.remote_signals(battle.tanks(), self.scale));
+        self.death_rays
+            .extend(battle.special.death_rays().cloned());
+        self.mines.extend(battle.special.mines());
+        self.equipment.extend(
+            battle
+                .tanks()
+                .iter()
+                .filter(|tank| tank.is_alive())
+                .filter_map(|tank| tank.equipment.view(tank, self.scale)),
+        );
+        self.toro_trails.extend_from_slice(&battle.special.toro_trails);
+        self.aimers
+            .extend(battle.special.aiming_lines(battle.tanks()).cloned());
+        for owner in battle.special.live_owners() {
+            self.tanks[owner].live_bullets += 1;
+        }
     }
 
     pub const fn tick(&self) -> u64 {

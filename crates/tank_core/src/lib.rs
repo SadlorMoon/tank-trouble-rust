@@ -24,7 +24,7 @@ pub use maze::{Cell, DeadEndPenalties, DistanceField, Maze, MazeError, WallHitQu
 pub use replay::{decode_input, encode_input, RemoteAimEvent, Replay};
 pub use rng::{GameRng, SplitMix64};
 pub use snapshot::{BulletSnapshot, RenderSnapshot, TankSnapshot};
-pub use tank::{Tank, TankId, TankInput, TankPose};
+pub use tank::{CollisionPoints, Tank, TankId, TankInput, TankPose};
 
 pub use crate_pickup::CrateSnapshot;
 pub use equipment::{EquipmentKind, EquipmentSnapshot, ShieldImpact, ToroPhase, ToroTrail};

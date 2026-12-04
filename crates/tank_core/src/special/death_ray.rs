@@ -23,6 +23,7 @@ pub struct DeathRaySnapshot {
 pub(super) struct DeathRay {
     view: DeathRaySnapshot,
     heading: Point,
+    bounds: Option<Aabb>,
 }
 
 impl DeathRay {
@@ -38,6 +39,7 @@ impl DeathRay {
                 points: Vec::new(),
             },
             heading: tank.forward(),
+            bounds: None,
         }
     }
 
@@ -58,6 +60,17 @@ impl DeathRay {
                 return true;
             }
             ray.points = trace(maze, tanks, ray.owner, ray.origin, self.heading);
+            self.bounds = ray.points.first().copied().map(|first| {
+                let mut min = first;
+                let mut max = first;
+                for &p in &ray.points[1..] {
+                    min.x = min.x.min(p.x);
+                    min.y = min.y.min(p.y);
+                    max.x = max.x.max(p.x);
+                    max.y = max.y.max(p.y);
+                }
+                Aabb::new(min, max)
+            });
             ray.active_left = DEATHRAYLIFETIME;
         }
         if ray.active_left == 0 {
@@ -67,26 +80,45 @@ impl DeathRay {
 
         ray.active_left -= 1;
         // Flash checks the line already drawn on the clip, then redraws at the new width.
-        let radius_squared = (ray.thickness / 2.0).powi(2);
+        let half_width = ray.thickness / 2.0;
+        let radius_squared = half_width.powi(2);
         ray.charge_radius = (ray.charge_radius - 5.0 * unit).max(0.0);
         ray.thickness = (ray.thickness + unit).min(5.0 * unit);
         if radius_squared == 0.0 {
             return true;
         }
+        let Some(bounds) = self.bounds else {
+            return true;
+        };
         for victim in 0..tanks.len() {
             let team_immune = !policy.can_damage(tanks.len(), ray.owner, victim);
             if victim != ray.owner && !team_immune && tanks[victim].is_alive() {
+                let tank = &tanks[victim];
+                let pos = tank.pose().position;
+                let tank_bound = tank.bound_radius() + half_width;
+                if pos.x + tank_bound < bounds.min.x
+                    || pos.x - tank_bound > bounds.max.x
+                    || pos.y + tank_bound < bounds.min.y
+                    || pos.y - tank_bound > bounds.max.y
+                {
+                    continue;
+                }
+                let tank_bound_sq = tank_bound * tank_bound;
                 let hit = if policy.arena_balanced {
-                    tanks[victim].collision_points().into_iter().any(|point| {
-                        ray.points.windows(2).any(|pair| {
-                            squared_distance_to_line(pair[0], pair[1], point) <= radius_squared
-                        })
-                    }) || ray.points.iter().any(|&p| tanks[victim].hull_contains(p))
+                    let probes = tank.collision_points_inline();
+                    ray.points.windows(2).any(|pair| {
+                        squared_distance_to_line(pair[0], pair[1], pos) <= tank_bound_sq
+                            && probes.iter().any(|&point| {
+                                squared_distance_to_line(pair[0], pair[1], point) <= radius_squared
+                            })
+                    }) || ray.points.iter().any(|&p| tank.hull_contains(p))
                 } else {
-                    tanks[victim].death_ray_probes().any(|point| {
-                        ray.points.windows(2).any(|pair| {
-                            squared_distance_to_line(pair[0], pair[1], point) <= radius_squared
-                        })
+                    let probes = tank.death_ray_probes_inline();
+                    ray.points.windows(2).any(|pair| {
+                        squared_distance_to_line(pair[0], pair[1], pos) <= tank_bound_sq
+                            && probes.iter().any(|&point| {
+                                squared_distance_to_line(pair[0], pair[1], point) <= radius_squared
+                            })
                     })
                 };
                 if hit {

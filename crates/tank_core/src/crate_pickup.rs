@@ -1,5 +1,7 @@
 //! 道具箱刷新、落地动画与四角拾取判定。
 
+use std::sync::Arc;
+
 use crate::{Cell, CrateSettings, GameRng, Maze, Point, Tank, WeaponKind};
 
 pub const CRATESPAWNTIMEBASE: u32 = 350;
@@ -76,9 +78,9 @@ impl CratePickup {
 pub(crate) struct CrateSystem {
     settings: CrateSettings,
     timer: f64,
-    reachable: Vec<Cell>,
+    reachable: Arc<[Cell]>,
     boxes: Vec<CratePickup>,
-    enabled: Vec<WeaponKind>,
+    enabled: Arc<[WeaponKind]>,
 }
 
 impl CrateSystem {
@@ -91,9 +93,9 @@ impl CrateSystem {
         let mut system = Self {
             settings,
             timer: Self::base_delay(rng) * settings.spawn_interval_multiplier(),
-            reachable: Vec::new(),
+            reachable: Arc::from([]),
             boxes: Vec::new(),
-            enabled: WeaponKind::IMPLEMENTED_SPECIALS.to_vec(),
+            enabled: Arc::from(WeaponKind::IMPLEMENTED_SPECIALS),
         };
         system.reset_round(maze, tanks);
         system
@@ -108,7 +110,10 @@ impl CrateSystem {
         self.reachable = tanks
             .first()
             .and_then(|tank| maze.cell_at(tank.pose().position))
-            .map_or_else(Vec::new, |start| maze.reachable_dfs(start));
+            .map_or_else(
+                || Arc::from([]),
+                |start| Arc::from(maze.reachable_dfs(start)),
+            );
     }
 
     pub(crate) fn clear(&mut self) {
@@ -123,7 +128,8 @@ impl CrateSystem {
         self.enabled = WeaponKind::IMPLEMENTED_SPECIALS
             .into_iter()
             .filter(|weapon| weapons.contains(weapon))
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
     }
 
     pub(crate) fn enabled(&self) -> &[WeaponKind] {

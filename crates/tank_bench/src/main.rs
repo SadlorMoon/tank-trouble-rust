@@ -205,8 +205,20 @@ fn bench_micro_and_mcts(tanks: usize) {
     let rollout_us = s.elapsed().as_secs_f64() * 1e6 / rollout_iters as f64;
     let rollouts_per_8ms = 8_000.0 / rollout_us;
 
+    let mut reused_snap = battle.snapshot();
+    let (sa0, sb0) = alloc_counters();
+    let s = Instant::now();
+    for _ in 0..snap_iters {
+        battle.snapshot_into(&mut reused_snap);
+        sink = sink.wrapping_add(reused_snap.tanks().len());
+    }
+    let snap_into_us = s.elapsed().as_secs_f64() * 1e6 / snap_iters as f64;
+    let (sa1, sb1) = alloc_counters();
+    let snap_into_allocs = (sa1 - sa0) as f64 / snap_iters as f64;
+    let snap_into_bytes = (sb1 - sb0) as f64 / snap_iters as f64;
+
     println!(
-        "micro {tanks:>2}P | snap {snap_us:>5.2} us ({snap_allocs:>4.1} allocs, {snap_bytes:>5.0} B) | clone {clone_us:>5.2} us ({clone_allocs:>4.1} allocs) | restart {restart_us:>6.1} us | MCTS-8 {rollout_us:>6.1} us ({rollouts_per_8ms:>5.0}/8ms) [{}]",
+        "micro {tanks:>2}P | snap {snap_us:>5.2} us ({snap_allocs:>4.1} allocs, {snap_bytes:>5.0} B) | snap_into {snap_into_us:>4.2} us ({snap_into_allocs:>3.1} allocs, {snap_into_bytes:>4.0} B) | clone {clone_us:>5.2} us ({clone_allocs:>4.1} allocs) | restart {restart_us:>5.1} us | MCTS-8 {rollout_us:>6.1} us ({rollouts_per_8ms:>5.0}/8ms) [{}]",
         sink & 7
     );
 }

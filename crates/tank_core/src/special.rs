@@ -15,6 +15,7 @@ use crate::maze::{Cell, DistanceField};
 use crate::tank::SkidEffects;
 use crate::{
     GameRng, Hit, Maze, Point, Tank, TankId, TankInput, TankPose, WallHitQuery, WeaponKind,
+    MAX_TANKS,
 };
 
 pub use self::death_ray::{
@@ -643,14 +644,15 @@ impl Gatling {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SpecialWeapons {
+    tank_count: usize,
     flights: Vec<Flight>,
     lasers: Vec<Laser>,
-    gatling: Vec<Option<Gatling>>,
+    gatling: [Option<Gatling>; MAX_TANKS],
     death_rays: Vec<DeathRay>,
     mines: Vec<Mine>,
-    remote_aim: Vec<Option<Point>>,
+    remote_aim: [Option<Point>; MAX_TANKS],
     aimers: Vec<AimerSnapshot>,
-    aimer_cache: Vec<Option<(TankPose, Option<AimerSnapshot>)>>,
+    aimer_cache: [Option<(TankPose, Option<AimerSnapshot>)>; MAX_TANKS],
     pub(crate) toro_trails: Vec<ToroTrail>,
 }
 
@@ -665,14 +667,15 @@ pub(crate) struct SpecialFrame {
 impl SpecialWeapons {
     pub(crate) fn new(tank_count: usize) -> Self {
         Self {
+            tank_count,
             flights: Vec::new(),
             lasers: Vec::new(),
-            gatling: vec![None; tank_count],
+            gatling: std::array::from_fn(|_| None),
             death_rays: Vec::new(),
             mines: Vec::new(),
-            remote_aim: vec![None; tank_count],
+            remote_aim: [None; MAX_TANKS],
             aimers: Vec::new(),
-            aimer_cache: vec![None; tank_count],
+            aimer_cache: std::array::from_fn(|_| None),
             toro_trails: Vec::new(),
         }
     }
@@ -727,15 +730,11 @@ impl SpecialWeapons {
     }
 
     pub(crate) fn set_remote_aim(&mut self, id: TankId, aim: Option<Point>) -> bool {
-        if aim.map_or(false, |p| !p.x.is_finite() || !p.y.is_finite()) {
+        if aim.map_or(false, |p| !p.x.is_finite() || !p.y.is_finite()) || id >= self.tank_count {
             return false;
         }
-        if let Some(slot) = self.remote_aim.get_mut(id) {
-            *slot = aim;
-            true
-        } else {
-            false
-        }
+        self.remote_aim[id] = aim;
+        true
     }
 
     pub(crate) fn steer_remotes(&mut self, inputs: &[TankInput], frame: SpecialFrame) {
@@ -803,9 +802,6 @@ impl SpecialWeapons {
     }
 
     pub(crate) fn sample_aimers(&mut self, maze: &Maze, tanks: &[Tank]) {
-        if self.aimer_cache.len() != tanks.len() {
-            self.aimer_cache.resize(tanks.len(), None);
-        }
         self.aimers.clear();
         for tank in tanks {
             let id = tank.id();
