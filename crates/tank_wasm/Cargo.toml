@@ -1,0 +1,13 @@
+[package]
+name = "tank_wasm"
+version = "0.1.0"
+edition = "2021"
+description = "Pure 4399 v4.0 WebAssembly runtime (local vs Laika, .ttrep replay + takeover, and WebSocket multiplayer)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+tank_core = { path = "../tank_core" }
+tank_ai = { path = "../tank_ai" }
+tank_net = { path = "../tank_net" }

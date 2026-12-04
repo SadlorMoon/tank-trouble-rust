@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>坦克动荡 4399 v4.0 · 纯正网页/移动端</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Arcade Chrome Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-badge">4399</span>
+        <span class="brand-title">坦克动荡 v4.0</span>
+      </div>
+
+      <nav class="mode-tabs" role="tablist" aria-label="游戏模式">
+        <button class="tab-btn active" data-tab="local" role="tab" aria-selected="true">本地 4399 对战</button>
+        <button class="tab-btn" data-tab="online" role="tab" aria-selected="false">在线联机 (与桌面端互通)</button>
+        <button class="tab-btn" data-tab="replay" role="tab" aria-selected="false">回放工坊 (.ttrep + 残局接管)</button>
+      </nav>
+
+      <div class="topbar-controls">
+        <label class="pacing-wrap" title="渲染刷新率模式 (F4 切换)">
+          <select id="pacingSelect" class="arcade-select" aria-label="渲染帧率模式">
+            <option value="auto" selected>自动高刷 (Auto)</option>
+            <option value="120">120Hz 插值</option>
+            <option value="90">90Hz 插值</option>
+            <option value="60">60Hz 插值</option>
+            <option value="25">25Hz 原生</option>
+          </select>
+        </label>
+
+        <div id="telemetryPill" class="telemetry-pill" title="实时渲染 FPS / 逻辑 TPS / 网络延迟">
+          <span id="fpsReadout">-- FPS</span>
+          <span class="sep">|</span>
+          <span id="tpsReadout">25 TPS</span>
+          <span id="rttWrap" class="hidden"><span class="sep">|</span> <span id="rttReadout">-- ms</span></span>
+        </div>
+
+        <button id="btnTouchToggle" class="icon-btn" title="显示/隐藏虚拟摇杆触控">手柄</button>
+        <button id="btnMute" class="icon-btn" title="静音切换 (U)">音效: 开</button>
+        <button id="btnFullscreen" class="icon-btn" title="全屏切换">全屏</button>
+      </div>
+    </header>
+
+    <!-- Sub-toolbar: Tab-specific Pure 4399 Controls -->
+    <section class="subbar">
+      <!-- Tab 1: Local 4399 Battle -->
+      <div id="panelLocal" class="tab-panel active">
+        <div class="panel-row">
+          <div class="btn-group">
+            <button class="arcade-btn primary" data-preset="1p_laika">1P vs Laika</button>
+            <button class="arcade-btn" data-preset="2p_local">双人同屏 (WASD+方向键)</button>
+            <button class="arcade-btn" data-preset="1p_2laika">1P vs 双Laika</button>
+            <button class="arcade-btn" data-preset="3laika">三Laika观战</button>
+          </div>
+          <div class="btn-group">
+            <button id="btnLocalRestart" class="arcade-btn accent">重新开局 (R)</button>
+            <button id="btnWeaponDrawer" class="arcade-btn">武器/装备测试 ▾</button>
+          </div>
+        </div>
+        <div id="weaponDrawer" class="weapon-drawer hidden">
+          <span class="drawer-label">1P 武器:</span>
+          <button class="chip-btn" data-weapon="0">普通弹</button>
+          <button class="chip-btn" data-weapon="1">反射激光</button>
+          <button class="chip-btn" data-weapon="2">破片炸弹</button>
+          <button class="chip-btn" data-weapon="3">加特林</button>
+          <button class="chip-btn" data-weapon="4">追踪导弹</button>
+          <button class="chip-btn" data-weapon="5">遥控导弹</button>
+          <button class="chip-btn" data-weapon="6">死光炮</button>
+          <button class="chip-btn" data-weapon="7">隐形地雷</button>
+          <span class="drawer-divider"></span>
+          <span class="drawer-label">装备:</span>
+          <button class="chip-btn" data-equip="0">无装备</button>
+          <button class="chip-btn" data-equip="1">能量护盾</button>
+          <button class="chip-btn" data-equip="2">公牛冲锋</button>
+        </div>
+      </div>
+
+      <!-- Tab 2: Online Multiplayer -->
+      <div id="panelOnline" class="tab-panel">
+        <div class="panel-row online-form">
+          <label class="field">
+            <span>服务器</span>
+            <input id="netWsUrl" type="text" class="arcade-input url-input" placeholder="ws://127.0.0.1:18080" />
+          </label>
+          <label class="field">
+            <span>房间号</span>
+            <input id="netRoomId" type="text" class="arcade-input short-input" value="room4399" maxlength="32" />
+          </label>
+          <label class="field">
+            <span>昵称</span>
+            <input id="netNickname" type="text" class="arcade-input short-input" value="WebP1" maxlength="16" />
+          </label>
+          <label class="field">
+            <span>身份</span>
+            <select id="netRole" class="arcade-select">
+              <option value="0" selected>参战</option>
+              <option value="3">观战</option>
+            </select>
+          </label>
+          <button id="btnNetConnect" class="arcade-btn primary">连接房间</button>
+          <span id="netStatusBadge" class="status-badge">未连接</span>
+          <span id="netSyncBadge" class="status-badge ok hidden">0 不同步</span>
+          <button id="btnNetResync" class="arcade-btn small hidden" title="向服务器请求权威快照">请求同步</button>
+        </div>
+
+        <div id="netLobbyBar" class="lobby-bar hidden">
+          <div id="netSeatList" class="seat-list"></div>
+          <div class="lobby-actions">
+            <button id="btnNetReady" class="arcade-btn">准备</button>
+            <button id="btnNetAddLaika" class="arcade-btn host-only hidden">+ 加 Laika</button>
+            <button id="btnNetRemoveLaika" class="arcade-btn host-only hidden">- 删 Laika</button>
+            <button id="btnNetStart" class="arcade-btn primary host-only hidden">开始对战</button>
+            <button id="btnNetRestart" class="arcade-btn accent host-only hidden">下一局</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Replay Workshop + Endgame Takeover -->
+      <div id="panelReplay" class="tab-panel">
+        <div class="panel-row replay-row">
+          <label class="arcade-btn file-btn">
+            打开 .ttrep 录像
+            <input id="replayFileInput" type="file" accept=".ttrep,application/octet-stream" hidden />
+          </label>
+          <button id="btnReplayPlay" class="arcade-btn primary" disabled>播放 / 暂停 (Space)</button>
+          <button id="btnReplayStepBack" class="arcade-btn small" disabled title="后退 1 帧">-1t</button>
+          <button id="btnReplayStepFwd" class="arcade-btn small" disabled title="前进 1 帧">+1t</button>
+          <select id="replaySpeed" class="arcade-select" title="回放倍速">
+            <option value="0.25">0.25x</option>
+            <option value="0.5">0.5x</option>
+            <option value="1" selected>1x</option>
+            <option value="2">2x</option>
+            <option value="4">4x</option>
+          </select>
+
+          <div class="takeover-box">
+            <select id="takeoverSlot" class="arcade-select" disabled title="选择接管坦克槽位"></select>
+            <button id="btnTakeover" class="arcade-btn accent" disabled>一键残局接管 (G)</button>
+            <button id="btnCancelTakeover" class="arcade-btn hidden">返回原录像 (Backspace)</button>
+          </div>
+        </div>
+
+        <div class="timeline-row">
+          <span id="replayTickText" class="tick-readout">0 / 0</span>
+          <div class="scrubber-wrap">
+            <input id="replayScrubber" type="range" min="0" max="0" value="0" disabled />
+            <div id="killMarkers" class="kill-markers" aria-hidden="true"></div>
+          </div>
+          <span id="replayMetaText" class="meta-readout">拖入 .ttrep 文件到画布或点击打开</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main 4399 Arena Stage -->
+    <main id="stageWrap" class="stage-wrap">
+      <div id="dropHint" class="drop-overlay hidden">松开即可加载 .ttrep 回放文件</div>
+      <div id="wasmStatusBanner" class="wasm-banner">正在加载 Pure 4399 WASM 核心与原版素材...</div>
+      <div id="takeoverBanner" class="takeover-banner hidden">
+        正在实时接管 <strong id="takeoverSlotLabel">P1</strong> 对战 Laika (WASD/方向键移动，空格开火，Backspace 返回原录像)
+      </div>
+
+      <canvas id="gameCanvas" class="game-canvas" aria-label="坦克动荡 4399 战场"></canvas>
+
+      <!-- Authentic 4399 Bottom Score & Laika Strip -->
+      <div id="scoreStrip" class="score-strip">
+        <div id="scoreCards" class="score-cards"></div>
+        <div id="laikaBox" class="laika-box hidden">
+          <canvas id="laikaPortraitCanvas" width="76" height="64"></canvas>
+          <div class="laika-meta">
+            <span class="laika-name">Laika AI</span>
+            <span id="laikaMood" class="laika-mood">待命</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Mobile / Touch Fairness-Preserving Controls Overlay -->
+      <div id="touchLayer" class="touch-layer hidden" aria-label="移动端触控手柄">
+        <div class="touch-left">
+          <div class="touch-mode-switch">
+            <button id="btnPadMode" class="pad-switch-btn">切为十字键</button>
+          </div>
+          <!-- Analog Joystick (strictly quantized to 5-key 4399 TankInput) -->
+          <div id="joystickZone" class="joystick-zone">
+            <div class="joystick-base">
+              <div id="joystickKnob" class="joystick-knob"></div>
+            </div>
+          </div>
+          <!-- 5-Key Classic D-Pad -->
+          <div id="dpadZone" class="dpad-zone hidden">
+            <button class="dpad-btn up" data-bit="1">▲</button>
+            <button class="dpad-btn left" data-bit="4">◀</button>
+            <button class="dpad-btn right" data-bit="8">▶</button>
+            <button class="dpad-btn down" data-bit="2">▼</button>
+          </div>
+        </div>
+
+        <div class="touch-right">
+          <button id="btnTouchFire" class="fire-btn" aria-label="开火">FIRE</button>
+        </div>
+      </div>
+    </main>
+
+    <footer class="footer-hint">
+      <span>1P: WASD + Space (单人时也可用方向键 + M)</span>
+      <span class="sep">|</span>
+      <span>2P: 方向键 + M / Enter</span>
+      <span class="sep">|</span>
+      <span>R 重开 · F4 切换刷新率 · U 静音 · G 残局接管</span>
+    </footer>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

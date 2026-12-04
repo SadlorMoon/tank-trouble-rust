@@ -6,6 +6,7 @@ members = [
     "crates/tank_server",
     "crates/tank_debug_app",
     "crates/tank_parity",
+    "crates/tank_wasm",
 ]
 resolver = "2"
 
