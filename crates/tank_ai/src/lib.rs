@@ -326,6 +326,7 @@ impl RoundMemory {
             EquipmentSnapshot::Shield { owner, impacts_left, .. } if *owner == tank.id && *impacts_left > 0));
         // A prolonged exchange needs a fresh shot and route search instead of
         // keeping the opening policy's decaying priorities for the entire duel.
+        let mut observed_threats: Option<Threats> = None;
         if toro.is_none() && !own_shield && tick.saturating_sub(self.start_at) < TIMED_GOAL_LIMIT {
             let _scope = profile::timed_opening();
             if let Some(input) = self.timed_input(
@@ -337,13 +338,17 @@ impl RoundMemory {
                 start,
                 max_bullets,
                 loadout_reset,
+                &mut observed_threats,
             ) {
                 return input;
             }
         }
-        let threats = {
-            let _scope = profile::threats_observe();
-            Threats::observe(maze, snapshot, tank)
+        let threats = match observed_threats {
+            Some(threats) => threats,
+            None => {
+                let _scope = profile::threats_observe();
+                Threats::observe(maze, snapshot, tank)
+            }
         };
         let clear_mines =
             tank.weapon == WeaponKind::Mine && tick.saturating_sub(self.weapon_since) >= 72;
@@ -540,6 +545,7 @@ impl RoundMemory {
         start: Cell,
         max_bullets: usize,
         loadout_reset: bool,
+        observed_threats: &mut Option<Threats>,
     ) -> Option<TankInput> {
         let tactics = self.tactics.as_mut()?;
         if !matches!(
@@ -572,6 +578,7 @@ impl RoundMemory {
                 .is_some()
                 || threats.nearby_blast(maze, tank.pose.position).is_some()
             {
+                *observed_threats = Some(threats);
                 tactics.clear();
                 return None;
             }

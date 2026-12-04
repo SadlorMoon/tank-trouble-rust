@@ -462,6 +462,7 @@ impl DistanceField {
     }
 
     /// 距离以格为单位。不可达或越界的目标返回 `None`。
+    #[inline]
     pub fn distance_to(&self, cell: Cell) -> Option<f64> {
         let distance = self.distances[self.size.index(cell)?];
         distance.is_finite().then_some(distance)
@@ -857,6 +858,7 @@ impl Maze {
     }
 
     /// 将迷宫内的世界坐标转换为格坐标。
+    #[inline]
     pub fn cell_at(&self, point: Point) -> Option<Cell> {
         let (width, height) = self.dimensions();
         let x = (point.x / self.scale).floor();

@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+
 use tank_core::bullet::{BULLET_SPEED, BULLET_SUBSTEPS};
 use tank_core::equipment::{ELTORORUNTIME, ELTOROSPEED};
 use tank_core::math::{direction_from_angle_deg, squared_distance_to_line};
@@ -10,7 +12,7 @@ use tank_core::{
     TankSnapshot, ToroPhase, WallHitQuery,
 };
 
-use crate::motion::{clear, delta, distance, dot, offset, Motion, MANEUVERS};
+use crate::motion::{clear, delta, distance, dot, offset, AngleLut, Motion, MANEUVERS};
 use crate::navigation::Navigation;
 use crate::trajectory::{trace_threat, FlightLine, DODGE_TICKS, FRAG_RANGE};
 
@@ -329,16 +331,114 @@ pub(crate) fn advance_sample(
 
 const SELF_DODGE_TICKS: usize = 10;
 
+#[derive(Clone, Copy)]
+struct FlightEntry {
+    line: FlightLine,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+}
+
+#[derive(Clone, Copy)]
+struct BeamEntry {
+    from: Point,
+    to: Point,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+}
+
+#[derive(Clone)]
+enum ShieldCovered {
+    Small(u64),
+    Large(Vec<bool>),
+}
+
+impl ShieldCovered {
+    #[inline]
+    fn new(len: usize) -> Self {
+        if len <= 64 {
+            Self::Small(0)
+        } else {
+            Self::Large(vec![false; len])
+        }
+    }
+
+    #[inline]
+    fn is_blocked(&self, index: usize) -> bool {
+        match self {
+            Self::Small(mask) => (*mask & (1u64 << index)) != 0,
+            Self::Large(bits) => bits[index],
+        }
+    }
+
+    #[inline]
+    fn mark_blocked(&mut self, index: usize) {
+        match self {
+            Self::Small(mask) => *mask |= 1u64 << index,
+            Self::Large(bits) => bits[index] = true,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RiskState {
+    pose: tank_core::TankPose,
+    risk: Risk,
+    coast_blocked: bool,
+    covered: Option<(usize, ShieldCovered)>,
+}
+
 #[derive(Default)]
 pub(crate) struct Threats {
     flights: Vec<FlightLine>,
-    beams: Vec<(Point, Point)>,
+    flight_entries: Vec<FlightEntry>,
+    beams: Vec<BeamEntry>,
     blasts: Vec<(Point, f64)>,
     mines: Vec<MineSnapshot>,
     shield: Option<(f64, usize)>,
+    max_threat_tick: usize,
 }
 
 impl Threats {
+    fn push_beam(&mut self, from: Point, to: Point) {
+        self.beams.push(BeamEntry {
+            from,
+            to,
+            min_x: from.x.min(to.x),
+            max_x: from.x.max(to.x),
+            min_y: from.y.min(to.y),
+            max_y: from.y.max(to.y),
+        });
+    }
+
+    fn finalize(&mut self) {
+        self.flight_entries.clear();
+        self.flight_entries.reserve(self.flights.len());
+        let mut max_tick = 0usize;
+        for &line in &self.flights {
+            self.flight_entries.push(FlightEntry {
+                line,
+                min_x: line.from.x.min(line.to.x),
+                max_x: line.from.x.max(line.to.x),
+                min_y: line.from.y.min(line.to.y),
+                max_y: line.from.y.max(line.to.y),
+            });
+            if line.end >= 0.0 {
+                max_tick = max_tick.max(line.end.floor() as usize + 1);
+            }
+        }
+        if !self.beams.is_empty() {
+            max_tick = max_tick.max(12);
+        }
+        if !self.mines.is_empty() {
+            max_tick = usize::MAX;
+        }
+        self.max_threat_tick = max_tick;
+    }
+
     pub(crate) fn extended_hazards(snapshot: &RenderSnapshot) -> bool {
         !snapshot.mines().is_empty()
             || !snapshot.death_rays().is_empty()
@@ -358,11 +458,10 @@ impl Threats {
         let mut threats = Self::default();
         let center = tank.pose.position;
         let reach = maze.scale() * (FORWARD_SPEED / 50.0 * DODGE_TICKS as f64 + 0.4);
+        let reach_sq = reach * reach;
         let mut trace = |position, velocity: Point, kind| {
-            if velocity.x.hypot(velocity.y) > 0.0
-                && distance(center, position)
-                    <= reach + velocity.x.hypot(velocity.y) * DODGE_TICKS as f64
-            {
+            let speed = velocity.x.hypot(velocity.y);
+            if speed > 0.0 && distance(center, position) <= reach + speed * DODGE_TICKS as f64 {
                 trace_threat(maze, position, velocity, kind, &mut threats.flights);
             }
         };
@@ -391,7 +490,7 @@ impl Threats {
         }
         threats
             .flights
-            .retain(|line| squared_distance_to_line(line.from, line.to, center) <= reach * reach);
+            .retain(|line| squared_distance_to_line(line.from, line.to, center) <= reach_sq);
         for aimer in snapshot.aimers().iter().filter(|aimer| {
             aimer.owner != tank.id && !crate::same_team(snapshot, aimer.owner, tank.id)
         }) {
@@ -404,11 +503,11 @@ impl Threats {
                 .into_iter()
                 .chain(std::iter::once((start, reflection.unwrap_or(end))))
             {
-                if squared_distance_to_line(from, to, center) <= reach * reach {
+                if squared_distance_to_line(from, to, center) <= reach_sq {
                     let nearest = closest_point_on_segment(from, to, center);
                     // 隔着实墙的激光瞄准线打不到本车，不能触发无意义规避导致双方隔墙互锁。
                     if clear(maze, nearest, center) {
-                        threats.beams.push((from, to));
+                        threats.push_beam(from, to);
                     }
                 }
             }
@@ -432,14 +531,13 @@ impl Threats {
                 let angle = direction_from_angle_deg(shooter.pose.angle_deg);
                 if ray.points.is_empty() {
                     let end = offset(ray.origin, angle, maze.scale() * 10.0);
-                    threats.beams.push((ray.origin, end));
+                    threats.push_beam(ray.origin, end);
                 } else {
-                    threats
-                        .beams
-                        .extend(ray.points.windows(2).filter_map(|pair| {
-                            (squared_distance_to_line(pair[0], pair[1], center) <= reach * reach)
-                                .then_some((pair[0], pair[1]))
-                        }));
+                    for pair in ray.points.windows(2) {
+                        if squared_distance_to_line(pair[0], pair[1], center) <= reach_sq {
+                            threats.push_beam(pair[0], pair[1]);
+                        }
+                    }
                 }
             }
         }
@@ -477,13 +575,14 @@ impl Threats {
                     direction_from_angle_deg(other.pose.angle_deg),
                     maze.scale() * f64::from(ELTORORUNTIME) * ELTOROSPEED / 50.0,
                 );
-                if squared_distance_to_line(from, end, center) <= reach * reach
+                if squared_distance_to_line(from, end, center) <= reach_sq
                     && clear(maze, from, center)
                 {
-                    threats.beams.push((from, end));
+                    threats.push_beam(from, end);
                 }
             }
         }
+        threats.finalize();
         threats
     }
 
@@ -495,9 +594,10 @@ impl Threats {
     ) -> bool {
         let center = tank.pose.position;
         let radius = maze.scale() * 0.31;
+        let radius_sq = radius * radius;
         self.beams
             .iter()
-            .all(|&(from, to)| squared_distance_to_line(from, to, center) > radius * radius)
+            .all(|beam| squared_distance_to_line(beam.from, beam.to, center) > radius_sq)
             && self.flights.iter().all(|line| {
                 let end = line.end.min(horizon as f64);
                 end <= line.start
@@ -509,7 +609,7 @@ impl Threats {
                             (end - line.start) / (line.end - line.start),
                         ),
                         center,
-                    ) > radius * radius
+                    ) > radius_sq
             })
             && self.mines.iter().all(|mine| {
                 !mine.armed || !super::trajectory::blast_reaches(maze, mine.position, center)
@@ -544,15 +644,19 @@ impl Threats {
         {
             trace(p.position, p.velocity, Some(p.kind));
         }
-        if threats.flights.is_empty()
-            || threats
-                .risk(maze, tank, motion, intended, 5, SELF_DODGE_TICKS)
-                .danger
-                == 0.0
+        if threats.flights.is_empty() {
+            return None;
+        }
+        threats.finalize();
+        let mut lut = AngleLut::new(tank.pose.angle_deg);
+        if threats
+            .risk(maze, tank, motion, &mut lut, intended, 5, SELF_DODGE_TICKS)
+            .danger
+            == 0.0
         {
             return None;
         }
-        threats.dodge_trajectories(maze, tank, motion, intended, previous)
+        threats.dodge_trajectories_with_lut(maze, tank, motion, &mut lut, intended, previous)
     }
 
     pub(crate) fn nearby_blast(&self, maze: &Maze, center: Point) -> Option<Cell> {
@@ -574,44 +678,184 @@ impl Threats {
         intended: TankInput,
         previous: Option<TankInput>,
     ) -> Option<TankInput> {
-        if self.flights.is_empty() && self.beams.is_empty() && self.mines.is_empty() {
+        if self.flight_entries.is_empty() && self.beams.is_empty() && self.mines.is_empty() {
+            return None;
+        }
+        let mut lut = AngleLut::new(tank.pose.angle_deg);
+        self.dodge_trajectories_with_lut(maze, tank, motion, &mut lut, intended, previous)
+    }
+
+    fn dodge_trajectories_with_lut(
+        &self,
+        maze: &Maze,
+        tank: &TankSnapshot,
+        motion: &Motion<'_>,
+        lut: &mut AngleLut,
+        intended: TankInput,
+        previous: Option<TankInput>,
+    ) -> Option<TankInput> {
+        if self.flight_entries.is_empty() && self.beams.is_empty() && self.mines.is_empty() {
             return None;
         }
         let idle = TankInput::default();
-        let standing = self.risk(maze, tank, motion, idle, 0, DODGE_TICKS);
-        let driving = self.risk(maze, tank, motion, intended, 5, DODGE_TICKS);
+        let standing = self.risk(maze, tank, motion, lut, idle, 0, DODGE_TICKS);
+        let driving = self.risk(maze, tank, motion, lut, intended, 5, DODGE_TICKS);
         if standing.danger == 0.0 && driving.danger == 0.0 {
             return None;
         }
-        let best = std::iter::once(idle)
-            .chain(MANEUVERS)
-            .chain(std::iter::once(intended))
-            .flat_map(|input| {
-                let turning = input.left || input.right;
-                [(input, 5), (input, 9)]
-                    .into_iter()
-                    .take(if turning { 2 } else { 1 })
-            })
-            .map(|(input, steering)| {
-                let risk = self.risk(maze, tank, motion, input, steering, DODGE_TICKS);
-                let continuity = if previous == Some(input) { 0.012 } else { 0.0 };
-                (input, risk.danger + risk.blocked - continuity)
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))?;
-        Some(best.0)
+
+        let cont = |input: TankInput| if previous == Some(input) { 0.012 } else { 0.0 };
+        let mut best_input = idle;
+        let mut best_score = standing.danger + standing.blocked - cont(idle);
+
+        let mut eval_input = |input: TankInput, precomputed_5: Option<Risk>| {
+            let continuity = cont(input);
+            let turning = input.left || input.right;
+            if !turning {
+                let risk = match precomputed_5 {
+                    Some(r) => r,
+                    None => {
+                        let mut state = self.initial_state(tank);
+                        if !self.advance_risk(
+                            &mut state,
+                            maze,
+                            motion,
+                            lut,
+                            input,
+                            5,
+                            0,
+                            DODGE_TICKS,
+                            Some(best_score + continuity),
+                        ) {
+                            return;
+                        }
+                        state.risk
+                    }
+                };
+                let score = risk.danger + risk.blocked - continuity;
+                if score.total_cmp(&best_score) == Ordering::Less {
+                    best_score = score;
+                    best_input = input;
+                }
+                return;
+            }
+
+            // Evaluate shared prefix [0..5) once, then branch for steering=5 and steering=9.
+            let mut prefix = self.initial_state(tank);
+            if !self.advance_risk(
+                &mut prefix,
+                maze,
+                motion,
+                lut,
+                input,
+                5,
+                0,
+                5.min(DODGE_TICKS),
+                Some(best_score + continuity),
+            ) {
+                return;
+            }
+
+            // Branch 1: steering = 5
+            if let Some(r5) = precomputed_5 {
+                let score = r5.danger + r5.blocked - continuity;
+                if score.total_cmp(&best_score) == Ordering::Less {
+                    best_score = score;
+                    best_input = input;
+                }
+            } else {
+                let mut state5 = prefix.clone();
+                if self.advance_risk(
+                    &mut state5,
+                    maze,
+                    motion,
+                    lut,
+                    input,
+                    5,
+                    5,
+                    DODGE_TICKS,
+                    Some(best_score + continuity),
+                ) {
+                    let score = state5.risk.danger + state5.risk.blocked - continuity;
+                    if score.total_cmp(&best_score) == Ordering::Less {
+                        best_score = score;
+                        best_input = input;
+                    }
+                }
+            }
+
+            // Branch 2: steering = 9 (uses potentially tighter best_score from Branch 1)
+            let mut state9 = prefix;
+            if self.advance_risk(
+                &mut state9,
+                maze,
+                motion,
+                lut,
+                input,
+                9,
+                5,
+                DODGE_TICKS,
+                Some(best_score + continuity),
+            ) {
+                let score = state9.risk.danger + state9.risk.blocked - continuity;
+                if score.total_cmp(&best_score) == Ordering::Less {
+                    best_score = score;
+                    best_input = input;
+                }
+            }
+        };
+
+        for input in MANEUVERS {
+            let pre5 = (input == intended).then_some(driving);
+            eval_input(input, pre5);
+        }
+        eval_input(intended, Some(driving));
+
+        Some(best_input)
     }
 
+    #[inline]
+    fn initial_state(&self, tank: &TankSnapshot) -> RiskState {
+        RiskState {
+            pose: tank.pose,
+            risk: Risk::default(),
+            coast_blocked: false,
+            covered: self
+                .shield
+                .map(|(_, capacity)| (capacity, ShieldCovered::new(self.flight_entries.len()))),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn risk(
         &self,
         maze: &Maze,
         tank: &TankSnapshot,
         motion: &Motion<'_>,
+        lut: &mut AngleLut,
         input: TankInput,
         steering: usize,
         horizon: usize,
     ) -> Risk {
-        let mut risk = Risk::default();
-        let mut pose = tank.pose;
+        let mut state = self.initial_state(tank);
+        self.advance_risk(&mut state, maze, motion, lut, input, steering, 0, horizon, None);
+        state.risk
+    }
+
+    /// Advances `state` across `[start_tick..end_tick)`. Returns `false` if pruned by `prune_at`.
+    #[allow(clippy::too_many_arguments)]
+    fn advance_risk(
+        &self,
+        state: &mut RiskState,
+        maze: &Maze,
+        motion: &Motion<'_>,
+        lut: &mut AngleLut,
+        input: TankInput,
+        steering: usize,
+        start_tick: usize,
+        end_tick: usize,
+        prune_at: Option<f64>,
+    ) -> bool {
         let move_only = TankInput {
             left: false,
             right: false,
@@ -619,90 +863,130 @@ impl Threats {
         };
         let scale = maze.scale();
         let radius = scale * 0.28;
+        let radius_sq = radius * radius;
+        let shield_radius = self.shield.map_or(0.0, |(r, _)| r);
+        let shield_radius_sq = shield_radius * shield_radius;
+        let flight_pad = radius.max(shield_radius);
         let stationary = input == TankInput::default();
-        let mut coast_blocked = false;
-        let mut covered = self
-            .shield
-            .map(|(_, capacity)| (capacity, vec![false; self.flights.len()]));
-        for tick in 0..horizon {
-            let before = pose.position;
-            if !stationary && !coast_blocked {
+        let stop_tick = end_tick.min(self.max_threat_tick.max(if stationary { 0 } else { steering }));
+
+        for tick in start_tick..stop_tick {
+            let before = state.pose.position;
+            if !stationary && !state.coast_blocked {
                 let command = if tick < steering { input } else { move_only };
-                let (next, blocked) = motion.step(pose, command);
+                let (next, blocked) = motion.step_cached(state.pose, command, lut);
                 if blocked && tick < steering {
-                    risk.blocked += 0.006;
+                    state.risk.blocked += 0.006;
                 }
-                coast_blocked = tick >= steering && next == pose;
-                pose = next;
+                state.coast_blocked = tick >= steering && next == state.pose;
+                state.pose = next;
             }
+            if tick >= self.max_threat_tick {
+                if let Some(limit) = prune_at {
+                    if (state.risk.danger + state.risk.blocked).total_cmp(&limit) != Ordering::Less {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            let pos = state.pose.position;
+            let pose_min_x = before.x.min(pos.x);
+            let pose_max_x = before.x.max(pos.x);
+            let pose_min_y = before.y.min(pos.y);
+            let pose_max_y = before.y.max(pos.y);
+
             let start = tick as f64;
-            let travel = delta(pose.position, before);
+            let end_f = start + 1.0;
+            let travel = delta(pos, before);
             let time_weight = 1.0 / (1.0 + start * 0.09);
-            for (index, line) in self.flights.iter().enumerate() {
+
+            for (index, entry) in self.flight_entries.iter().enumerate() {
+                let line = entry.line;
                 let from = start.max(line.start);
-                let to = (start + 1.0).min(line.end);
+                let to = end_f.min(line.end);
                 if from > to {
                     continue;
                 }
+                if pose_max_x + flight_pad < entry.min_x
+                    || pose_min_x - flight_pad > entry.max_x
+                    || pose_max_y + flight_pad < entry.min_y
+                    || pose_min_y - flight_pad > entry.max_y
+                {
+                    continue;
+                }
+                let line_delta = delta(line.to, line.from);
+                let duration = line.end - line.start;
                 let relative = |t: f64| {
-                    let shell = offset(
-                        line.from,
-                        delta(line.to, line.from),
-                        (t - line.start) / (line.end - line.start),
-                    );
+                    let shell = offset(line.from, line_delta, (t - line.start) / duration);
                     delta(shell, offset(before, travel, t - start))
                 };
                 let incoming = relative(from);
                 let outgoing = relative(to);
                 let closest = squared_distance_to_line(incoming, outgoing, Point::new(0.0, 0.0));
-                if let Some((remaining, blocked)) = &mut covered {
-                    if blocked[index] {
+                if let Some((remaining, blocked)) = &mut state.covered {
+                    if blocked.is_blocked(index) {
                         continue;
                     }
-                    let shield_radius = self.shield.map_or(0.0, |(radius, _)| radius);
                     if *remaining > 0
                         && tick < 8
-                        && closest < shield_radius * shield_radius
+                        && closest < shield_radius_sq
                         && dot(incoming, delta(outgoing, incoming)) < 0.0
                     {
                         *remaining -= 1;
-                        blocked[index] = true;
+                        blocked.mark_blocked(index);
                         continue;
                     }
                 }
-                if closest < radius * radius {
-                    risk.danger += (1.0 - closest.sqrt() / radius) * time_weight;
+                if closest < radius_sq {
+                    state.risk.danger += (1.0 - closest.sqrt() / radius) * time_weight;
                 }
             }
             for mine in &self.mines {
                 if mine.deadly_delay as usize > tick + 1 || (!mine.armed && tick >= 9) {
                     continue;
                 }
-                let distance = distance(mine.position, pose.position);
-                let radius = if mine.armed {
+                let mine_radius = if mine.armed {
                     FRAG_RANGE * scale
                 } else {
                     mine.trigger_radius + scale * 0.31
                 };
-                if distance < radius && clear(maze, mine.position, pose.position) {
+                let dx = mine.position.x - pos.x;
+                let dy = mine.position.y - pos.y;
+                if dx.abs() >= mine_radius || dy.abs() >= mine_radius {
+                    continue;
+                }
+                let dist = dx.hypot(dy);
+                if dist < mine_radius && clear(maze, mine.position, pos) {
                     let severity = if mine.armed { 0.85 } else { 2.1 };
-                    risk.danger += severity * (1.0 - distance / radius) * time_weight;
+                    state.risk.danger += severity * (1.0 - dist / mine_radius) * time_weight;
                 }
             }
             if tick < 12 {
-                for &(from, to) in &self.beams {
-                    let closest = squared_distance_to_line(from, to, pose.position);
-                    if closest < radius * radius {
-                        risk.danger += 1.5 * (1.0 - closest.sqrt() / radius) * time_weight;
+                for beam in &self.beams {
+                    if pos.x + radius < beam.min_x
+                        || pos.x - radius > beam.max_x
+                        || pos.y + radius < beam.min_y
+                        || pos.y - radius > beam.max_y
+                    {
+                        continue;
+                    }
+                    let closest = squared_distance_to_line(beam.from, beam.to, pos);
+                    if closest < radius_sq {
+                        state.risk.danger += 1.5 * (1.0 - closest.sqrt() / radius) * time_weight;
                     }
                 }
             }
+            if let Some(limit) = prune_at {
+                if (state.risk.danger + state.risk.blocked).total_cmp(&limit) != Ordering::Less {
+                    return false;
+                }
+            }
         }
-        risk
+        true
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Risk {
     danger: f64,
     blocked: f64,

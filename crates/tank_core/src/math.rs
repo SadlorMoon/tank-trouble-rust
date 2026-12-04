@@ -20,10 +20,12 @@ impl Point {
         Self { x, y }
     }
 
+    #[inline]
     pub(crate) fn dot(self, other: Self) -> f64 {
         self.x * other.x + self.y * other.y
     }
 
+    #[inline]
     pub(crate) fn offset(self, delta: Self, factor: f64) -> Self {
         Self::new(self.x + delta.x * factor, self.y + delta.y * factor)
     }
@@ -57,6 +59,7 @@ impl Aabb {
         ]
     }
 
+    #[inline]
     pub(crate) fn contains(self, point: Point) -> bool {
         point.x >= self.min.x
             && point.x <= self.max.x
@@ -128,6 +131,7 @@ pub fn direction_from_angle_deg(angle_deg: f64) -> Point {
 }
 
 /// 点 `p` 到闭线段 `a–b` 的距离平方。端点重合时使用点到点距离。
+#[inline]
 pub fn squared_distance_to_line(a: Point, b: Point, p: Point) -> f64 {
     let ab_x = b.x - a.x;
     let ab_y = b.y - a.y;
