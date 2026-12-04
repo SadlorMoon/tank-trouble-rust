@@ -257,6 +257,19 @@ pub fn hash_tick_state(h: &mut Fnv1a64, snap: &RenderSnapshot, hits: &[Hit]) {
                 h.write_u32(left);
                 h.write_u32(impacts_left);
             }
+            EquipmentSnapshot::ElectroShield {
+                owner,
+                radius,
+                charges_left,
+                ticks_left,
+                ..
+            } => {
+                h.write_u8(3);
+                h.write_usize(owner);
+                h.write_f64(radius);
+                h.write_u8(charges_left);
+                h.write_u32(ticks_left);
+            }
         }
     }
 

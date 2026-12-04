@@ -289,7 +289,9 @@ fn projectile_label(k: ProjectileKind) -> &'static str {
 
 fn equipment_owner(eq: &EquipmentSnapshot) -> TankId {
     match *eq {
-        EquipmentSnapshot::Shield { owner, .. } | EquipmentSnapshot::ElToro { owner, .. } => owner,
+        EquipmentSnapshot::Shield { owner, .. }
+        | EquipmentSnapshot::ElToro { owner, .. }
+        | EquipmentSnapshot::ElectroShield { owner, .. } => owner,
     }
 }
 

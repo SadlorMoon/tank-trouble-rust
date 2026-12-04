@@ -15,6 +15,8 @@ pub const SMOOTH_ROUNDS: usize = 2;
 pub const HULL_HALF_WIDTH: f64 = 30.5;
 pub const HULL_HALF_HEIGHT: f64 = 40.5;
 pub const TANK_SCALE_FACTOR: f64 = 0.55;
+pub const RESPAWN_DELAY_TICKS: u16 = 25;
+pub const RESPAWN_INVULN_TICKS: u16 = 50;
 
 const TURN_STEP: f64 = TURN_SPEED_DEG / STEPS as f64;
 const END_PROBE_EXPANSION: f64 = 1.1;
@@ -396,6 +398,9 @@ pub struct Tank {
     pub(crate) missile_launched: bool,
     pub(crate) alive: bool,
     pub(crate) trigger_pressed: bool,
+    pub(crate) lives: u8,
+    pub(crate) invuln_ticks: u16,
+    pub(crate) respawn_delay: u16,
 }
 
 impl Tank {
@@ -414,6 +419,9 @@ impl Tank {
             missile_launched: false,
             alive: true,
             trigger_pressed: false,
+            lives: 1,
+            invuln_ticks: 0,
+            respawn_delay: 0,
         }
     }
 
@@ -430,6 +438,9 @@ impl Tank {
             missile_launched,
             alive,
             trigger_pressed,
+            lives,
+            invuln_ticks,
+            respawn_delay,
         } = self;
         w.write_u8(*id as u8);
         w.write_f64(*scale);
@@ -441,6 +452,9 @@ impl Tank {
         w.write_bool(*missile_launched);
         w.write_bool(*alive);
         w.write_bool(*trigger_pressed);
+        w.write_u8(*lives);
+        w.write_u16(*invuln_ticks);
+        w.write_u16(*respawn_delay);
     }
 
     pub(crate) fn decode_state(r: &mut crate::state_codec::BinReader<'_>) -> Result<Self, String> {
@@ -454,6 +468,9 @@ impl Tank {
         let missile_launched = r.read_bool()?;
         let alive = r.read_bool()?;
         let trigger_pressed = r.read_bool()?;
+        let lives = r.read_u8()?;
+        let invuln_ticks = r.read_u16()?;
+        let respawn_delay = r.read_u16()?;
         Ok(Self {
             id,
             scale,
@@ -466,6 +483,9 @@ impl Tank {
             missile_launched,
             alive,
             trigger_pressed,
+            lives,
+            invuln_ticks,
+            respawn_delay,
         })
     }
 
@@ -489,6 +509,59 @@ impl Tank {
 
     pub const fn is_alive(&self) -> bool {
         self.alive
+    }
+
+    pub const fn lives(&self) -> u8 {
+        self.lives
+    }
+
+    pub const fn invuln_ticks(&self) -> u16 {
+        self.invuln_ticks
+    }
+
+    pub const fn respawn_delay(&self) -> u16 {
+        self.respawn_delay
+    }
+
+    pub const fn is_invulnerable(&self) -> bool {
+        self.invuln_ticks > 0
+    }
+
+    pub const fn has_remaining_presence(&self) -> bool {
+        self.alive || self.lives > 0
+    }
+
+    /// 对坦克施加一次致命打击。若处于复活无敌期则免疫返回 `false`；
+    /// 否则扣减 1 条命，若仍有余命则启动安全点复活倒计时。
+    pub(crate) fn apply_lethal_hit(&mut self) -> bool {
+        if !self.alive || self.invuln_ticks > 0 {
+            return false;
+        }
+        self.alive = false;
+        self.lives = self.lives.saturating_sub(1);
+        if self.lives > 0 {
+            self.respawn_delay = RESPAWN_DELAY_TICKS;
+        }
+        true
+    }
+
+    pub(crate) fn tick_invuln(&mut self) {
+        self.invuln_ticks = self.invuln_ticks.saturating_sub(1);
+    }
+
+    pub(crate) fn respawn_at(&mut self, mut pose: TankPose) {
+        pose.angle_deg = pose.angle_deg.rem_euclid(360.0);
+        self.pose = pose;
+        self.movement_origin = pose;
+        self.sync_right();
+        self.weapon = WeaponKind::Bullet;
+        self.equipment = Equipment::None;
+        self.mines_left = 0;
+        self.missile_launched = false;
+        self.trigger_pressed = false;
+        self.alive = true;
+        self.respawn_delay = 0;
+        self.invuln_ticks = RESPAWN_INVULN_TICKS;
     }
 
     pub const fn weapon(&self) -> WeaponKind {

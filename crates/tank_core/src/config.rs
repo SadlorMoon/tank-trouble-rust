@@ -94,6 +94,12 @@ impl BattleSettings {
             friendly_fire: FriendlyFirePolicy::Full,
             round_timeout_ticks: None,
             teams: [None; MAX_TANKS],
+            lives_per_tank: 1,
+            symmetry: MazeSymmetry::None,
+            airdrop_enabled: false,
+            storm_start_tick: None,
+            mine_limit_per_tank: None,
+            mine_ttl_ticks: None,
         }
     }
 
@@ -164,8 +170,19 @@ pub enum FriendlyFirePolicy {
     Off,
 }
 
+/// 迷宫对称生成模式（默认 `None` 保持 4399 原版随机生成）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MazeSymmetry {
+    #[default]
+    None,
+    /// 左右镜像对称（适合双边团队半区公平对抗）。
+    MirrorX,
+    /// 180° 中心点对称（适合双边公平对称竞技）。
+    Point180,
+}
+
 /// 带有道具箱与竞技场规则的对战配置。
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BattleOptions {
     pub battle: BattleSettings,
     pub crates: CrateSettings,
@@ -174,6 +191,24 @@ pub struct BattleOptions {
     pub round_timeout_ticks: Option<u32>,
     /// 可选队伍编排（None=自由混战，Some(1..=4)=红/蓝/绿/黄队）。留空表示全员混战。
     pub teams: [Option<u8>; MAX_TANKS],
+    /// 每回合初始生命条数（1..=5，默认 1 条即原版一击淘汰；>1 启用安全点复活与 2s 无敌闪烁）。
+    pub lives_per_tank: u8,
+    /// 迷宫对称模式（默认 None 保持 4399 原版非对称迷宫）。
+    pub symmetry: MazeSymmetry,
+    /// 是否启用高价值空投箱（3 秒落点预告圈，可产出强力武器与装备）。
+    pub airdrop_enabled: bool,
+    /// 可选僵局缩圈毒雾起始 tick（None 表示关闭；Some(t) 表示回合进行 t tick 后安全区开始收缩）。
+    pub storm_start_tick: Option<u32>,
+    /// 单辆坦克场上同时存在地雷上限（None 表示原版不限；Some(n) 超限时自动清除最旧地雷）。
+    pub mine_limit_per_tank: Option<u8>,
+    /// 潜伏地雷自动过期寿命（None 表示原版永不过期；Some(t) 到期自动无害失效）。
+    pub mine_ttl_ticks: Option<u32>,
+}
+
+impl Default for BattleOptions {
+    fn default() -> Self {
+        BattleSettings::default().with_crates(CrateSettings::default())
+    }
 }
 
 impl BattleOptions {
@@ -187,6 +222,12 @@ impl BattleOptions {
             friendly_fire: FriendlyFirePolicy::Full,
             round_timeout_ticks: Some(60 * TICK_HZ),
             teams: [None; MAX_TANKS],
+            lives_per_tank: 1,
+            symmetry: MazeSymmetry::None,
+            airdrop_enabled: false,
+            storm_start_tick: None,
+            mine_limit_per_tank: None,
+            mine_ttl_ticks: None,
         }
     }
 }

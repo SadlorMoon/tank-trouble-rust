@@ -732,6 +732,38 @@ pub fn serialize_render_snapshot(
                 w.key("impacts_left");
                 w.u32(impacts_left);
             }
+            EquipmentSnapshot::ElectroShield {
+                owner,
+                center,
+                radius,
+                charges_left,
+                ticks_left,
+                pulse_phase,
+            } => {
+                w.key("kind");
+                w.str("electro_shield");
+                w.comma();
+                w.key("owner");
+                w.usize(owner);
+                w.comma();
+                w.key("x");
+                w.f64_2(center.x);
+                w.comma();
+                w.key("y");
+                w.f64_2(center.y);
+                w.comma();
+                w.key("radius");
+                w.f64_2(radius);
+                w.comma();
+                w.key("charges_left");
+                w.u32(u32::from(charges_left));
+                w.comma();
+                w.key("ticks_left");
+                w.u32(ticks_left);
+                w.comma();
+                w.key("pulse_phase");
+                w.u32(pulse_phase);
+            }
         }
         w.ch('}');
     }

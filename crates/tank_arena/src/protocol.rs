@@ -369,6 +369,19 @@ impl PreparedTickObservation {
                         owner, phase_name, ticks_left, impacts_left
                     );
                 }
+                EquipmentSnapshot::ElectroShield {
+                    owner,
+                    radius,
+                    charges_left,
+                    ticks_left,
+                    ..
+                } => {
+                    let _ = write!(
+                        suf,
+                        "{{\"owner\":{},\"kind\":\"electro_shield\",\"radius\":{:.2},\"charges_left\":{},\"ticks_left\":{}}}",
+                        owner, radius, charges_left, ticks_left
+                    );
+                }
             }
         }
         suf.push_str("],\"aimers\":[");

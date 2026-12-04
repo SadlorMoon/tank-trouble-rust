@@ -10,6 +10,197 @@ pub const CRATESPAWNMAZESIZESCALE: f64 = 2000.0;
 pub const MAX_CRATES: usize = 3;
 pub const CRATE_HALF_SIZE: f64 = 10.0;
 pub const CRATE_TARGET_SCALE: f64 = 1.5;
+pub const AIRDROP_TELEGRAPH_TICKS: u32 = 75;
+pub const AIRDROP_INTERVAL_TICKS: u32 = 350;
+
+/// 高价值空投箱奖励类型：强力主武器或独立装备（护盾 / 蛮牛 / 电击盾）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AirdropReward {
+    Weapon(WeaponKind),
+    Equipment(crate::EquipmentKind),
+}
+
+/// 空投箱表现快照（`ticks_left > 0` 为 3 秒预告圈，`ticks_left == 0` 为已落地可拾取高价值箱）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AirdropSnapshot {
+    pub position: Point,
+    pub cell: Cell,
+    pub ticks_left: u32,
+    pub total_ticks: u32,
+    pub reward: AirdropReward,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AirdropSystem {
+    enabled: bool,
+    timer: u32,
+    drops: Vec<AirdropSnapshot>,
+}
+
+const AIRDROP_POOL: [AirdropReward; 8] = [
+    AirdropReward::Weapon(WeaponKind::Laser),
+    AirdropReward::Weapon(WeaponKind::DeathRay),
+    AirdropReward::Weapon(WeaponKind::Homing),
+    AirdropReward::Weapon(WeaponKind::RcMissile),
+    AirdropReward::Weapon(WeaponKind::Gatling),
+    AirdropReward::Equipment(crate::EquipmentKind::Shield),
+    AirdropReward::Equipment(crate::EquipmentKind::ElectroShield),
+    AirdropReward::Equipment(crate::EquipmentKind::ElToro),
+];
+
+impl AirdropSystem {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            timer: if enabled { AIRDROP_INTERVAL_TICKS / 2 } else { 0 },
+            drops: Vec::new(),
+        }
+    }
+
+    pub(crate) fn reset_round(&mut self) {
+        self.drops.clear();
+        self.timer = if self.enabled { AIRDROP_INTERVAL_TICKS / 2 } else { 0 };
+    }
+
+    pub(crate) fn views(&self) -> &[AirdropSnapshot] {
+        &self.drops
+    }
+
+    pub(crate) fn encode_state(&self, w: &mut crate::state_codec::BinWriter) {
+        w.write_bool(self.enabled);
+        w.write_u32(self.timer);
+        w.write_u32(self.drops.len() as u32);
+        for d in &self.drops {
+            w.write_point(d.position);
+            w.write_cell(d.cell);
+            w.write_u32(d.ticks_left);
+            w.write_u32(d.total_ticks);
+            match d.reward {
+                AirdropReward::Weapon(wk) => {
+                    w.write_u8(0);
+                    w.write_weapon(wk);
+                }
+                AirdropReward::Equipment(eq) => {
+                    w.write_u8(1);
+                    w.write_equipment_kind(eq);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn decode_state(r: &mut crate::state_codec::BinReader<'_>) -> Result<Self, String> {
+        let enabled = r.read_bool()?;
+        let timer = r.read_u32()?;
+        let len = r.read_len(32)?;
+        let mut drops = Vec::with_capacity(len);
+        for _ in 0..len {
+            let position = r.read_point()?;
+            let cell = r.read_cell()?;
+            let ticks_left = r.read_u32()?;
+            let total_ticks = r.read_u32()?;
+            let reward = match r.read_u8()? {
+                0 => AirdropReward::Weapon(r.read_weapon()?),
+                1 => AirdropReward::Equipment(r.read_equipment_kind()?),
+                v => return Err(format!("未知空投奖励类型: {v}")),
+            };
+            drops.push(AirdropSnapshot {
+                position,
+                cell,
+                ticks_left,
+                total_ticks,
+                reward,
+            });
+        }
+        Ok(Self {
+            enabled,
+            timer,
+            drops,
+        })
+    }
+
+    pub(crate) fn advance(
+        &mut self,
+        maze: &Maze,
+        tanks: &mut [Tank],
+        rng: &mut impl GameRng,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let pickup_r = maze.scale() * 0.42;
+        let pickup_r2 = pickup_r * pickup_r;
+        self.drops.retain_mut(|drop| {
+            if drop.ticks_left > 0 {
+                drop.ticks_left -= 1;
+                return true;
+            }
+            for tank in tanks.iter_mut().filter(|t| t.is_alive()) {
+                let p = tank.pose().position;
+                let dx = p.x - drop.position.x;
+                let dy = p.y - drop.position.y;
+                if dx * dx + dy * dy <= pickup_r2 {
+                    match drop.reward {
+                        AirdropReward::Weapon(w) => {
+                            if tank.equipment() == Some(crate::EquipmentKind::ElToro) {
+                                tank.equipment = crate::equipment::Equipment::None;
+                            }
+                            tank.set_weapon(w);
+                            return false;
+                        }
+                        AirdropReward::Equipment(eq) => {
+                            if eq == crate::EquipmentKind::ElToro && tank.weapon() != WeaponKind::Bullet {
+                                tank.set_weapon(WeaponKind::Bullet);
+                            }
+                            tank.equipment = crate::equipment::Equipment::new(Some(eq));
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        });
+
+        if self.drops.len() >= 2 {
+            return;
+        }
+        if self.timer > 0 {
+            self.timer -= 1;
+            return;
+        }
+        self.timer = AIRDROP_INTERVAL_TICKS;
+        let (w, h) = maze.dimensions();
+        let center = Point::new(f64::from(w) * maze.scale() * 0.5, f64::from(h) * maze.scale() * 0.5);
+        // 优先在偏中路的可达格中选择空投落点，激发团战争夺。
+        let origin = tanks
+            .iter()
+            .find(|t| t.is_alive())
+            .and_then(|t| maze.cell_at(t.pose().position))
+            .unwrap_or(Cell::new(w / 2, h / 2));
+        let mut candidates = maze.reachable_from(origin);
+        candidates.retain(|&c| !self.drops.iter().any(|d| d.cell == c));
+        if candidates.is_empty() {
+            return;
+        }
+        candidates.sort_by(|&a, &b| {
+            let pa = maze.cell_center(a).unwrap_or(center);
+            let pb = maze.cell_center(b).unwrap_or(center);
+            let da = crate::det_math::hypot(pa.x - center.x, pa.y - center.y);
+            let db = crate::det_math::hypot(pb.x - center.x, pb.y - center.y);
+            da.total_cmp(&db)
+        });
+        let top_k = (candidates.len() / 2).max(1);
+        let cell = candidates[rng.rand_int(top_k as u32) as usize];
+        let position = maze.cell_center(cell).expect("空投格必有效");
+        let reward = AIRDROP_POOL[rng.rand_int(AIRDROP_POOL.len() as u32) as usize];
+        self.drops.push(AirdropSnapshot {
+            position,
+            cell,
+            ticks_left: AIRDROP_TELEGRAPH_TICKS,
+            total_ticks: AIRDROP_TELEGRAPH_TICKS,
+            reward,
+        });
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CrateSnapshot {

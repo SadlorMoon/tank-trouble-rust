@@ -3,8 +3,11 @@
 use std::fmt;
 
 use crate::bullet::Bullet;
-use crate::config::{BattleOptions, BattleSettings, CrateSettings, FriendlyFirePolicy, MazeOptions, RuleProfile, MAX_TANKS};
-use crate::crate_pickup::CrateSystem;
+use crate::config::{
+    BattleOptions, BattleSettings, CrateSettings, FriendlyFirePolicy, MazeOptions, MazeSymmetry,
+    RuleProfile, MAX_TANKS,
+};
+use crate::crate_pickup::{AirdropSystem, CrateSystem};
 use crate::equipment::{Equipment, EquipmentKind};
 use crate::maze::{Cell, Maze, MazeError};
 use crate::rng::{GameRng, SplitMix64};
@@ -114,6 +117,16 @@ pub struct TickReport {
     pub hits: Vec<Hit>,
 }
 
+/// 缩圈毒雾（StormZone）实时状态快照；未开启缩圈时为 `None`。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StormSnapshot {
+    pub center: Point,
+    pub radius: f64,
+    pub max_radius: f64,
+    pub active: bool,
+    pub ticks_until_start: u32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Battle {
     maze: Maze,
@@ -123,6 +136,11 @@ pub struct Battle {
     round_timeout_ticks: Option<u32>,
     round_ticks: u32,
     teams: [Option<u8>; MAX_TANKS],
+    lives_per_tank: u8,
+    symmetry: MazeSymmetry,
+    storm_start_tick: Option<u32>,
+    mine_limit_per_tank: Option<u8>,
+    mine_ttl_ticks: Option<u32>,
     tick: u64,
     round_number: u64,
     phase: RoundPhase,
@@ -133,6 +151,7 @@ pub struct Battle {
     bullets: Vec<Bullet>,
     skid_particles: Vec<SkidParticle>,
     pub(crate) crates: CrateSystem,
+    pub(crate) airdrops: AirdropSystem,
     pub(crate) special: SpecialWeapons,
 }
 
@@ -149,6 +168,11 @@ impl Battle {
             round_timeout_ticks,
             round_ticks,
             teams,
+            lives_per_tank,
+            symmetry,
+            storm_start_tick,
+            mine_limit_per_tank,
+            mine_ttl_ticks,
             tick,
             round_number,
             phase,
@@ -159,6 +183,7 @@ impl Battle {
             bullets,
             skid_particles,
             crates,
+            airdrops,
             special,
         } = self;
         let mut w = BinWriter::with_capacity(1024);
@@ -200,6 +225,21 @@ impl Battle {
             skid.encode_state(&mut w);
         }
         crates.encode_state(&mut w);
+        airdrops.encode_state(&mut w);
+        w.write_u8(*lives_per_tank);
+        w.write_maze_symmetry(*symmetry);
+        w.write_bool(storm_start_tick.is_some());
+        if let Some(t) = *storm_start_tick {
+            w.write_u32(t);
+        }
+        w.write_bool(mine_limit_per_tank.is_some());
+        if let Some(m) = *mine_limit_per_tank {
+            w.write_u8(m);
+        }
+        w.write_bool(mine_ttl_ticks.is_some());
+        if let Some(t) = *mine_ttl_ticks {
+            w.write_u32(t);
+        }
         special.encode_state(&mut w);
         w.into_bytes()
     }
@@ -262,6 +302,24 @@ impl Battle {
             skid_particles.push(SkidParticle::decode_state(&mut r)?);
         }
         let crates = CrateSystem::decode_state(&mut r)?;
+        let airdrops = AirdropSystem::decode_state(&mut r)?;
+        let lives_per_tank = r.read_u8()?.clamp(1, 5);
+        let symmetry = r.read_maze_symmetry()?;
+        let storm_start_tick = if r.read_bool()? {
+            Some(r.read_u32()?)
+        } else {
+            None
+        };
+        let mine_limit_per_tank = if r.read_bool()? {
+            Some(r.read_u8()?)
+        } else {
+            None
+        };
+        let mine_ttl_ticks = if r.read_bool()? {
+            Some(r.read_u32()?)
+        } else {
+            None
+        };
         let special = SpecialWeapons::decode_state(&mut r, &maze, &tanks)?;
         Ok(Self {
             maze,
@@ -271,6 +329,11 @@ impl Battle {
             round_timeout_ticks,
             round_ticks,
             teams,
+            lives_per_tank,
+            symmetry,
+            storm_start_tick,
+            mine_limit_per_tank,
+            mine_ttl_ticks,
             tick,
             round_number,
             phase,
@@ -281,6 +344,7 @@ impl Battle {
             bullets,
             skid_particles,
             crates,
+            airdrops,
             special,
         })
     }
@@ -326,7 +390,13 @@ impl Battle {
         seed: u64,
     ) -> Result<Self, BattleError> {
         let mut rng = SplitMix64::new(seed);
-        let (maze, spawns) = Self::generate_round(tank_count, fixed_maze, &mut rng)?;
+        let (maze, spawns) = Self::generate_round_with_symmetry(
+            tank_count,
+            fixed_maze,
+            options.symmetry,
+            &options.teams,
+            &mut rng,
+        )?;
         Self::from_round(maze, options, &spawns, fixed_maze, rng)
     }
 
@@ -337,8 +407,13 @@ impl Battle {
         fixed_maze: Option<MazeOptions>,
         mut rng: SplitMix64,
     ) -> Result<Self, BattleError> {
-        let tanks = Self::spawn_tanks(&maze, spawns)?;
+        let lives_per_tank = options.lives_per_tank.clamp(1, 5);
+        let mut tanks = Self::spawn_tanks(&maze, spawns)?;
+        for tank in &mut tanks {
+            tank.lives = lives_per_tank;
+        }
         let crates = CrateSystem::new(&maze, &tanks, options.crates, &mut rng);
+        let airdrops = AirdropSystem::new(options.airdrop_enabled);
         let special = SpecialWeapons::new(tanks.len());
         Ok(Self {
             maze,
@@ -348,6 +423,11 @@ impl Battle {
             round_timeout_ticks: options.round_timeout_ticks,
             round_ticks: 0,
             teams: options.teams,
+            lives_per_tank,
+            symmetry: options.symmetry,
+            storm_start_tick: options.storm_start_tick,
+            mine_limit_per_tank: options.mine_limit_per_tank,
+            mine_ttl_ticks: options.mine_ttl_ticks,
             tick: 0,
             round_number: 1,
             phase: Self::initial_phase(tanks.len()),
@@ -358,6 +438,7 @@ impl Battle {
             bullets: Vec::new(),
             skid_particles: Vec::new(),
             crates,
+            airdrops,
             special,
         })
     }
@@ -400,6 +481,107 @@ impl Battle {
             tanks.push(tank);
         }
         Ok(tanks)
+    }
+
+    fn generate_round_with_symmetry(
+        tank_count: usize,
+        fixed_maze: Option<MazeOptions>,
+        symmetry: MazeSymmetry,
+        teams: &[Option<u8>; MAX_TANKS],
+        rng: &mut SplitMix64,
+    ) -> Result<(Maze, Vec<TankPose>), BattleError> {
+        if symmetry == MazeSymmetry::None {
+            return Self::generate_round(tank_count, fixed_maze, rng);
+        }
+        Self::validate_tank_count(tank_count)?;
+        let options = fixed_maze.unwrap_or_else(|| MazeOptions::for_arena(tank_count));
+        let cell_count = u64::from(options.width) * u64::from(options.height);
+        if cell_count < 2 * tank_count as u64 {
+            return Err(BattleError::SpawnAreaTooSmall);
+        }
+        let maze = Maze::generate_symmetric(options, symmetry, rng)?;
+        let (w, h) = maze.dimensions();
+        let half_w = w.div_ceil(2);
+        let mirror_cell = |c: Cell| match symmetry {
+            MazeSymmetry::None => c,
+            MazeSymmetry::MirrorX => Cell::new(w - 1 - c.x, c.y),
+            MazeSymmetry::Point180 => Cell::new(w - 1 - c.x, h - 1 - c.y),
+        };
+        let mut left_cells: Vec<Cell> = (0..h)
+            .flat_map(|y| (0..half_w).map(move |x| Cell::new(x, y)))
+            .collect();
+        let mut right_cells: Vec<Cell> = (0..h)
+            .flat_map(|y| (w - half_w..w).map(move |x| Cell::new(x, y)))
+            .collect();
+        let has_teams = teams.iter().take(tank_count).any(Option::is_some);
+        let mut used = vec![false; (w * h) as usize];
+        let mut spawns = Vec::with_capacity(tank_count);
+        let first_team = if has_teams {
+            teams.iter().take(tank_count).find_map(|t| *t)
+        } else {
+            None
+        };
+        let mut left_picked: Vec<(Cell, f64)> = Vec::new();
+        let mut right_mirror_cursor = 0usize;
+        for id in 0..tank_count {
+            let on_left = if has_teams {
+                teams[id] == first_team
+            } else {
+                id < tank_count.div_ceil(2)
+            };
+            let (cell, angle) = if on_left {
+                let mut chosen = None;
+                while !left_cells.is_empty() {
+                    let idx = rng.rand_int(left_cells.len() as u32) as usize;
+                    let c = left_cells.swap_remove(idx);
+                    if !used[(c.y * w + c.x) as usize] {
+                        chosen = Some(c);
+                        break;
+                    }
+                }
+                let c = chosen.unwrap_or_else(|| {
+                    (0..w * h)
+                        .find(|&k| !used[k as usize])
+                        .map(|k| Cell::new(k % w, k / w))
+                        .unwrap_or(Cell::new(0, 0))
+                });
+                let ang = 90.0 + (rng.rand_01() - 0.5) * 60.0;
+                left_picked.push((c, ang));
+                (c, ang)
+            } else {
+                let mut chosen = None;
+                while right_mirror_cursor < left_picked.len() {
+                    let (lc, lang) = left_picked[right_mirror_cursor];
+                    right_mirror_cursor += 1;
+                    let mc = mirror_cell(lc);
+                    if !used[(mc.y * w + mc.x) as usize] {
+                        let mang = match symmetry {
+                            MazeSymmetry::MirrorX => (360.0 - lang).rem_euclid(360.0),
+                            MazeSymmetry::Point180 => (lang + 180.0).rem_euclid(360.0),
+                            MazeSymmetry::None => lang,
+                        };
+                        chosen = Some((mc, mang));
+                        break;
+                    }
+                }
+                chosen.unwrap_or_else(|| {
+                    let mut fallback = Cell::new(w - 1, h - 1);
+                    while !right_cells.is_empty() {
+                        let idx = rng.rand_int(right_cells.len() as u32) as usize;
+                        let c = right_cells.swap_remove(idx);
+                        if !used[(c.y * w + c.x) as usize] {
+                            fallback = c;
+                            break;
+                        }
+                    }
+                    (fallback, 270.0)
+                })
+            };
+            used[(cell.y * w + cell.x) as usize] = true;
+            let pos = maze.cell_center(cell).expect("对称出生格有效");
+            spawns.push(TankPose::new(pos, angle));
+        }
+        Ok((maze, spawns))
     }
 
     fn generate_round(
@@ -455,10 +637,20 @@ impl Battle {
     /// 重开一个随机回合并保留比分。调用成功后仍处于当前逻辑 tick。
     pub fn restart_round(&mut self) -> Result<(), BattleError> {
         let mut rng = self.rng.clone();
-        let (maze, spawns) = Self::generate_round(self.tanks.len(), self.fixed_maze, &mut rng)?;
-        let tanks = Self::spawn_tanks(&maze, &spawns)?;
+        let (maze, spawns) = Self::generate_round_with_symmetry(
+            self.tanks.len(),
+            self.fixed_maze,
+            self.symmetry,
+            &self.teams,
+            &mut rng,
+        )?;
+        let mut tanks = Self::spawn_tanks(&maze, &spawns)?;
+        for tank in &mut tanks {
+            tank.lives = self.lives_per_tank;
+        }
         self.special = SpecialWeapons::new(tanks.len());
         self.crates.reset_round(&maze, &tanks);
+        self.airdrops.reset_round();
         self.maze = maze;
         self.tanks = tanks;
         self.bullets.clear();
@@ -494,6 +686,45 @@ impl Battle {
 
     pub fn teams(&self) -> &[Option<u8>] {
         &self.teams
+    }
+
+    pub const fn lives_per_tank(&self) -> u8 {
+        self.lives_per_tank
+    }
+
+    pub const fn symmetry(&self) -> MazeSymmetry {
+        self.symmetry
+    }
+
+    /// 返回当前缩圈毒雾快照（关闭缩圈时为 `None`）。
+    pub fn storm_snapshot(&self) -> Option<StormSnapshot> {
+        let start = self.storm_start_tick?;
+        let (w, h) = self.maze.dimensions();
+        let scale = self.maze.scale();
+        let center = Point::new(f64::from(w) * scale * 0.5, f64::from(h) * scale * 0.5);
+        let max_radius = crate::det_math::hypot(center.x, center.y) + scale * 0.25;
+        let min_radius = scale * 1.1;
+        if self.round_ticks < start {
+            Some(StormSnapshot {
+                center,
+                radius: max_radius,
+                max_radius,
+                active: false,
+                ticks_until_start: start - self.round_ticks,
+            })
+        } else {
+            let elapsed = self.round_ticks - start;
+            let shrink_span = 500.0;
+            let t = (f64::from(elapsed) / shrink_span).clamp(0.0, 1.0);
+            let radius = max_radius + (min_radius - max_radius) * t;
+            Some(StormSnapshot {
+                center,
+                radius,
+                max_radius,
+                active: true,
+                ticks_until_start: 0,
+            })
+        }
     }
 
     pub const fn maze(&self) -> &Maze {
@@ -617,12 +848,12 @@ impl Battle {
         let red_alive = self
             .tanks
             .iter()
-            .filter(|tank| tank.id() < 3 && tank.is_alive())
+            .filter(|tank| tank.id() < 3 && tank.has_remaining_presence())
             .count();
         let blue_alive = self
             .tanks
             .iter()
-            .filter(|tank| tank.id() >= 3 && tank.is_alive())
+            .filter(|tank| tank.id() >= 3 && tank.has_remaining_presence())
             .count();
         let faction_of = |id: usize| -> u16 {
             self.teams
@@ -634,7 +865,7 @@ impl Battle {
         let mut surviving_factions = [0u16; MAX_TANKS];
         let mut surviving_count = 0usize;
         if has_teams {
-            for tank in self.tanks.iter().filter(|t| t.is_alive()) {
+            for tank in self.tanks.iter().filter(|t| t.has_remaining_presence()) {
                 let f = faction_of(tank.id());
                 if !surviving_factions[..surviving_count].contains(&f) {
                     surviving_factions[surviving_count] = f;
@@ -647,7 +878,7 @@ impl Battle {
         } else if is_3v3 {
             red_alive == 0 || blue_alive == 0
         } else {
-            self.tanks.iter().filter(|tank| tank.is_alive()).count() <= 1
+            self.tanks.iter().filter(|tank| tank.has_remaining_presence()).count() <= 1
         };
         self.phase = match self.phase {
             RoundPhase::Playing | RoundPhase::Aftermath { .. }
@@ -683,7 +914,7 @@ impl Battle {
                         self.scores[3] += 1;
                     }
                 } else {
-                    let mut survivors = self.tanks.iter().filter(|tank| tank.is_alive());
+                    let mut survivors = self.tanks.iter().filter(|tank| tank.has_remaining_presence());
                     if let (Some(winner), None) = (survivors.next(), survivors.next()) {
                         self.scores[winner.id()] += 1;
                     }
@@ -700,6 +931,7 @@ impl Battle {
                 self.skid_particles.clear();
                 self.special = SpecialWeapons::new(self.tanks.len());
                 self.crates.clear();
+                self.airdrops.reset_round();
                 // The cleanup frame also consumes the first reset tick.
                 RoundPhase::Reset {
                     ticks_left: RESET_TICKS - 1,
@@ -716,7 +948,78 @@ impl Battle {
         Ok(())
     }
 
+    fn advance_respawns(&mut self) {
+        if self.lives_per_tank <= 1 {
+            return;
+        }
+        let (w, h) = self.maze.dimensions();
+        let storm = self.storm_snapshot();
+        let tank_count = self.tanks.len();
+        for id in 0..tank_count {
+            if self.tanks[id].is_alive() {
+                self.tanks[id].tick_invuln();
+                continue;
+            }
+            if self.tanks[id].respawn_delay == 0 {
+                continue;
+            }
+            self.tanks[id].respawn_delay -= 1;
+            if self.tanks[id].respawn_delay > 0 || self.tanks[id].lives == 0 {
+                continue;
+            }
+            let origin = self
+                .tanks
+                .iter()
+                .find(|t| t.is_alive())
+                .and_then(|t| self.maze.cell_at(t.pose().position))
+                .unwrap_or(Cell::new(w / 2, h / 2));
+            let candidates = self.maze.reachable_from(origin);
+            let my_team = self.teams.get(id).copied().flatten();
+            let mut best_cell = origin;
+            let mut best_score = f64::NEG_INFINITY;
+            for cell in candidates {
+                let Some(pos) = self.maze.cell_center(cell) else { continue };
+                if let Some(s) = storm {
+                    if s.active && crate::det_math::hypot(pos.x - s.center.x, pos.y - s.center.y) > s.radius * 0.9 {
+                        continue;
+                    }
+                }
+                let mut min_hostile_d = f64::INFINITY;
+                let mut overlap = false;
+                for other in &self.tanks {
+                    if !other.is_alive() || other.id() == id {
+                        continue;
+                    }
+                    let d = crate::det_math::hypot(
+                        pos.x - other.pose().position.x,
+                        pos.y - other.pose().position.y,
+                    );
+                    if d < self.maze.scale() * 0.75 {
+                        overlap = true;
+                        break;
+                    }
+                    let ot = self.teams.get(other.id()).copied().flatten();
+                    let friendly = my_team.is_some() && my_team == ot;
+                    if !friendly {
+                        min_hostile_d = min_hostile_d.min(d);
+                    }
+                }
+                if overlap {
+                    continue;
+                }
+                if min_hostile_d > best_score {
+                    best_score = min_hostile_d;
+                    best_cell = cell;
+                }
+            }
+            let pos = self.maze.cell_center(best_cell).unwrap_or(self.tanks[id].pose().position);
+            let angle = self.rng.rand_01() * 360.0;
+            self.tanks[id].respawn_at(TankPose::new(pos, angle));
+        }
+    }
+
     fn step_simulation(&mut self, inputs: &[TankInput], hits: &mut Vec<Hit>) {
+        self.advance_respawns();
         // AS1 先取得本帧的 clip 列表。新建弹体立即可见，从下一帧才开始推进。
         let existing_bullets = self.bullets.len();
         let existing_specials = self.special.frame_start();
@@ -756,11 +1059,20 @@ impl Battle {
                     self.bullets.push(Bullet::fire(tank, &self.maze));
                 }
             }
-            self.special
-                .handle_trigger(tank, &self.maze, pulled, input.fire, &mut self.rng);
+            self.special.handle_trigger_with_limits(
+                tank,
+                &self.maze,
+                pulled,
+                input.fire,
+                &mut self.rng,
+                self.mine_limit_per_tank,
+            );
         }
         self.crates.advance(&self.maze, &mut self.tanks);
+        self.airdrops
+            .advance(&self.maze, &mut self.tanks, &mut self.rng);
 
+        let storm_active = self.storm_snapshot().filter(|s| s.active);
         let tanks = &mut self.tanks;
         self.special.steer_remotes(inputs, existing_specials);
         let policy = DamagePolicy {
@@ -779,6 +1091,7 @@ impl Battle {
                 particles: &mut self.skid_particles,
             },
         );
+        crate::equipment::advance_electro_zaps(tanks, self.maze.scale(), policy, hits);
         let mut repulsor_mask = 0u16;
         for (idx, tank) in tanks.iter_mut().enumerate() {
             let alive = tank.is_alive();
@@ -790,14 +1103,31 @@ impl Battle {
         retain_existing(&mut self.bullets, existing_bullets, |bullet| {
             bullet.advance(&self.maze, tanks, hits, policy, repulsor_mask)
         });
-        self.special.advance(
+        self.special.advance_with_limits(
             &self.maze,
             tanks,
             &mut self.rng,
             hits,
             existing_specials,
             policy,
+            self.mine_ttl_ticks,
         );
+        if let Some(storm) = storm_active {
+            for tank in tanks.iter_mut() {
+                if !tank.is_alive() {
+                    continue;
+                }
+                let p = tank.pose().position;
+                let dist = crate::det_math::hypot(p.x - storm.center.x, p.y - storm.center.y);
+                if dist > storm.radius && tank.apply_lethal_hit() {
+                    let id = tank.id();
+                    hits.push(Hit {
+                        owner: id,
+                        victim: id,
+                    });
+                }
+            }
+        }
         retain_existing(&mut self.skid_particles, existing_particles, |particle| {
             particle.advance(&self.maze.drawn_walls(), &mut self.rng)
         });
@@ -1509,6 +1839,65 @@ mod tests {
                 b.state_checksum(),
                 "checksum diverged at tick {tick}"
             );
+        }
+    }
+
+    #[test]
+    fn wave_a0_multi_lives_symmetry_airdrop_electro_mine_limits_and_storm_work_and_round_trip() {
+        let mut opts = BattleOptions::arena(4);
+        opts.teams = [
+            Some(1), Some(1), Some(2), Some(2),
+            None, None, None, None, None, None, None, None, None, None, None, None,
+        ];
+        opts.lives_per_tank = 3;
+        opts.symmetry = MazeSymmetry::MirrorX;
+        opts.airdrop_enabled = true;
+        opts.storm_start_tick = Some(20);
+        opts.mine_limit_per_tank = Some(2);
+        opts.mine_ttl_ticks = Some(40);
+        let maze_opts = MazeOptions { width: 8, height: 6, open_dead_ends: true };
+        let mut b = Battle::new_random_round_with_options(4, opts, Some(maze_opts), 9001).unwrap();
+        // Verify symmetric spawns (Team 1 on left half, Team 2 on right half)
+        let mid_x = 4.0 * b.maze().scale();
+        assert!(b.tanks()[0].pose().position.x <= mid_x);
+        assert!(b.tanks()[2].pose().position.x >= mid_x);
+        assert_eq!(b.tanks()[0].lives(), 3);
+        // Equip ElectroShield and Mine
+        assert!(b.set_equipment(0, Some(EquipmentKind::ElectroShield)));
+        assert!(b.debug_set_weapon(1, WeaponKind::Mine));
+
+        let mut saw_airdrop = false;
+        let mut saw_storm = false;
+        for tick in 0..220_u32 {
+            let inputs = [
+                TankInput { forward: tick % 2 == 0, fire: tick % 9 == 0, ..TankInput::default() },
+                TankInput { fire: tick % 5 == 0, ..TankInput::default() },
+                TankInput { left: tick % 3 == 0, forward: true, ..TankInput::default() },
+                TankInput { right: tick % 4 == 0, forward: true, ..TankInput::default() },
+            ];
+            b.step(&inputs).unwrap();
+            let snap = b.snapshot();
+            if !snap.airdrops().is_empty() {
+                saw_airdrop = true;
+            }
+            if snap.storm().map_or(false, |s| s.active) {
+                saw_storm = true;
+            }
+            let mine_cnt = snap.mines().iter().filter(|m| m.owner == 1).count();
+            assert!(mine_cnt <= 2, "mine limit per tank exceeded: {mine_cnt}");
+        }
+        assert!(saw_airdrop, "expected at least one airdrop telegraph/crate");
+        assert!(saw_storm, "expected storm zone to activate");
+
+        // Full binary state codec v2 round-trip must remain bit-exact
+        let bytes = b.to_state_bytes();
+        let mut b2 = Battle::from_state_bytes(&bytes).expect("decode v2 state");
+        assert_eq!(b.state_checksum(), b2.state_checksum());
+        for _ in 0..40 {
+            let inp = [TankInput::default(); 4];
+            b.step(&inp).unwrap();
+            b2.step(&inp).unwrap();
+            assert_eq!(b.state_checksum(), b2.state_checksum());
         }
     }
 }

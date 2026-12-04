@@ -443,8 +443,9 @@ impl Flight {
 }
 
 fn register_hit(tanks: &mut [Tank], hits: &mut Vec<Hit>, owner: TankId, victim: TankId) {
-    tanks[victim].alive = false;
-    hits.push(Hit { owner, victim });
+    if tanks[victim].apply_lethal_hit() {
+        hits.push(Hit { owner, victim });
+    }
 }
 
 fn homing_target_cached(
@@ -1133,6 +1134,50 @@ impl SpecialWeapons {
             .chain(self.lasers.iter().map(|laser| laser.owner))
             .chain(self.death_rays().map(|ray| ray.owner))
             .chain(self.mines().map(|mine| mine.owner))
+    }
+
+    pub(crate) fn handle_trigger_with_limits(
+        &mut self,
+        tank: &mut Tank,
+        maze: &Maze,
+        pulled: bool,
+        held: bool,
+        rng: &mut impl GameRng,
+        mine_limit_per_tank: Option<u8>,
+    ) {
+        let before_mines = self.mines.len();
+        self.handle_trigger(tank, maze, pulled, held, rng);
+        if self.mines.len() > before_mines {
+            if let Some(limit) = mine_limit_per_tank {
+                let cap = usize::from(limit.max(1));
+                let owner = tank.id();
+                let mut count = self.mines.iter().filter(|m| m.view().owner == owner).count();
+                while count > cap {
+                    if let Some(pos) = self.mines.iter().position(|m| m.view().owner == owner) {
+                        self.mines.remove(pos);
+                        count -= 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn advance_with_limits(
+        &mut self,
+        maze: &Maze,
+        tanks: &mut [Tank],
+        rng: &mut impl GameRng,
+        hits: &mut Vec<Hit>,
+        frame: SpecialFrame,
+        policy: crate::battle::DamagePolicy,
+        mine_ttl_ticks: Option<u32>,
+    ) {
+        self.advance(maze, tanks, rng, hits, frame, policy);
+        if mine_ttl_ticks.is_some() {
+            self.mines.retain(|m| !m.is_expired(mine_ttl_ticks));
+        }
     }
 
     pub(crate) fn handle_trigger(

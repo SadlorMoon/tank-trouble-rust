@@ -11,11 +11,15 @@ pub const ELTOROSIZE: f64 = 5.0;
 pub const ELTORO_MAX_IMPACTS: u32 = 5;
 pub const SHIELDSIZE: f64 = 70.0;
 pub const SHIELD_MAX_IMPACTS: usize = 2;
+pub const ELECTRO_SHIELD_RADIUS_FACTOR: f64 = 0.82;
+pub const ELECTRO_SHIELD_MAX_CHARGES: u8 = 3;
+pub const ELECTRO_SHIELD_DURATION_TICKS: u32 = 250;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EquipmentKind {
     ElToro,
     Shield,
+    ElectroShield,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +52,14 @@ pub enum EquipmentSnapshot {
         impacts_left: usize,
         wave_phase: u32,
         impacts: [Option<ShieldImpact>; SHIELD_MAX_IMPACTS],
+    },
+    ElectroShield {
+        owner: TankId,
+        center: Point,
+        radius: f64,
+        charges_left: u8,
+        ticks_left: u32,
+        pulse_phase: u32,
     },
 }
 
@@ -106,10 +118,30 @@ impl Shield {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ElectroShield {
+    charges_left: u8,
+    ticks_left: u32,
+    pulse_phase: u32,
+}
+
+impl ElectroShield {
+    fn world_radius(scale: f64) -> f64 {
+        ELECTRO_SHIELD_RADIUS_FACTOR * scale
+    }
+
+    fn advance(&mut self) -> bool {
+        self.pulse_phase = (self.pulse_phase + 1) % 30;
+        self.ticks_left = self.ticks_left.saturating_sub(1);
+        self.charges_left > 0 && self.ticks_left > 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Equipment {
     None,
     ElToro(ElToro),
     Shield(Shield),
+    ElectroShield(ElectroShield),
 }
 
 impl Equipment {
@@ -169,6 +201,16 @@ impl Equipment {
                     }
                 }
             }
+            Self::ElectroShield(ElectroShield {
+                charges_left,
+                ticks_left,
+                pulse_phase,
+            }) => {
+                w.write_u8(3);
+                w.write_u8(charges_left);
+                w.write_u32(ticks_left);
+                w.write_u32(pulse_phase);
+            }
         }
     }
 
@@ -223,6 +265,11 @@ impl Equipment {
                     impacts,
                 }))
             }
+            3 => Ok(Self::ElectroShield(ElectroShield {
+                charges_left: r.read_u8()?,
+                ticks_left: r.read_u32()?,
+                pulse_phase: r.read_u32()?,
+            })),
             v => Err(format!("未知装备编号: {v}")),
         }
     }
@@ -243,6 +290,11 @@ impl Equipment {
                 phase: 0,
                 impacts: [None; SHIELD_MAX_IMPACTS],
             }),
+            Some(EquipmentKind::ElectroShield) => Self::ElectroShield(ElectroShield {
+                charges_left: ELECTRO_SHIELD_MAX_CHARGES,
+                ticks_left: ELECTRO_SHIELD_DURATION_TICKS,
+                pulse_phase: 0,
+            }),
         }
     }
 
@@ -251,6 +303,7 @@ impl Equipment {
             Self::None => None,
             Self::ElToro(_) => Some(EquipmentKind::ElToro),
             Self::Shield(_) => Some(EquipmentKind::Shield),
+            Self::ElectroShield(_) => Some(EquipmentKind::ElectroShield),
         }
     }
 
@@ -269,10 +322,18 @@ impl Equipment {
     }
 
     pub(crate) fn advance_shield(&mut self, alive: bool) {
-        if let Self::Shield(shield) = self {
-            if !alive || !shield.advance() {
-                *self = Self::None;
+        match self {
+            Self::Shield(shield) => {
+                if !alive || !shield.advance() {
+                    *self = Self::None;
+                }
             }
+            Self::ElectroShield(es) => {
+                if !alive || !es.advance() {
+                    *self = Self::None;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -300,6 +361,14 @@ impl Equipment {
                 impacts_left: shield.impacts_left(),
                 wave_phase: shield.phase,
                 impacts: shield.impacts,
+            }),
+            Self::ElectroShield(es) => Some(EquipmentSnapshot::ElectroShield {
+                owner,
+                center: tank.pose().position,
+                radius: ElectroShield::world_radius(scale),
+                charges_left: es.charges_left,
+                ticks_left: es.ticks_left,
+                pulse_phase: es.pulse_phase,
             }),
         }
     }
@@ -362,8 +431,8 @@ pub(crate) fn advance_toros(
                 if victim != owner
                     && target.is_alive()
                     && probes.iter().any(|&p| target.contains(p))
+                    && target.apply_lethal_hit()
                 {
-                    target.alive = false;
                     hits.push(Hit { owner, victim });
                 }
             }
@@ -452,6 +521,13 @@ pub(crate) fn repulsion(
             (front.offset(point, -1.0).dot(delta) > 0.0 && (time > 0.0 || inside))
                 .then_some((time, forward))
         }
+        Equipment::ElectroShield(es) if es.charges_left > 0 && es.ticks_left > 0 => {
+            let offset = from.offset(center, -1.0);
+            let radius = ElectroShield::world_radius(scale);
+            let time = capsule_entry(Point::new(offset.x - 0.5, offset.y), delta, 0.5, radius)?;
+            let normal = offset.offset(delta, time);
+            (normal.dot(delta) < 0.0).then_some((time, normal))
+        }
         _ => None,
     }
 }
@@ -469,27 +545,87 @@ pub(crate) fn record_repulsion(tank: &mut Tank, point: Point) {
                 });
             }
         }
+        Equipment::ElectroShield(es) => {
+            es.charges_left = es.charges_left.saturating_sub(1);
+        }
         Equipment::ElToro(toro) => toro.impacts += 1,
         Equipment::None => {}
     }
 }
 
-/// ArenaBalanced 模式：护盾可挡下一次特殊武器致命打击（直接破盾 2 层保命一次）。
+/// ArenaBalanced 模式：护盾或电击盾可挡下一次特殊武器致命打击（破盾保命一次）。
 pub(crate) fn absorb_special_hit(tank: &mut Tank, point: Point) -> bool {
     let center = tank.pose().position;
-    if let Equipment::Shield(shield) = &mut tank.equipment {
-        if shield.drawn_size > 0.0 && shield.target_size > 0.0 {
-            shield.target_size = 0.0;
-            if let Some(slot) = shield.impacts.iter_mut().find(|impact| impact.is_none()) {
-                *slot = Some(ShieldImpact {
-                    offset: point.offset(center, -1.0),
-                    age: 0,
-                });
+    match &mut tank.equipment {
+        Equipment::Shield(shield) => {
+            if shield.drawn_size > 0.0 && shield.target_size > 0.0 {
+                shield.target_size = 0.0;
+                if let Some(slot) = shield.impacts.iter_mut().find(|impact| impact.is_none()) {
+                    *slot = Some(ShieldImpact {
+                        offset: point.offset(center, -1.0),
+                        age: 0,
+                    });
+                }
+                return true;
             }
-            return true;
         }
+        Equipment::ElectroShield(es) => {
+            if es.charges_left > 0 && es.ticks_left > 0 {
+                es.charges_left = 0;
+                return true;
+            }
+        }
+        _ => {}
     }
     false
+}
+
+/// 电击护盾近距脉冲反制：在 ArenaBalanced 模式下对进入电弧圈的敌方坦克释放致命电击（消耗 1 格电荷）。
+pub(crate) fn advance_electro_zaps(
+    tanks: &mut [Tank],
+    scale: f64,
+    policy: crate::battle::DamagePolicy,
+    hits: &mut Vec<Hit>,
+) {
+    if !policy.arena_balanced {
+        return;
+    }
+    let radius = ElectroShield::world_radius(scale);
+    let r2 = radius * radius;
+    let tank_count = tanks.len();
+    for owner in 0..tank_count {
+        let (alive, center, charges, ticks_left) = match tanks[owner].equipment {
+            Equipment::ElectroShield(es) if tanks[owner].is_alive() => {
+                (true, tanks[owner].pose().position, es.charges_left, es.ticks_left)
+            }
+            _ => continue,
+        };
+        if !alive || charges == 0 || ticks_left == 0 {
+            continue;
+        }
+        let mut used = false;
+        for victim in 0..tank_count {
+            if victim == owner || !tanks[victim].is_alive() {
+                continue;
+            }
+            if !policy.can_damage(tank_count, owner, victim) {
+                continue;
+            }
+            let p = tanks[victim].pose().position;
+            let dx = p.x - center.x;
+            let dy = p.y - center.y;
+            if dx * dx + dy * dy <= r2 && tanks[victim].apply_lethal_hit() {
+                hits.push(Hit { owner, victim });
+                used = true;
+                break;
+            }
+        }
+        if used {
+            if let Equipment::ElectroShield(es) = &mut tanks[owner].equipment {
+                es.charges_left = es.charges_left.saturating_sub(1);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

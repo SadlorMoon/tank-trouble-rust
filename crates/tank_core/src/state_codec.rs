@@ -3,15 +3,16 @@
 
 use crate::battle::RoundPhase;
 use crate::config::{
-    BattleSettings, CrateSettings, FriendlyFirePolicy, MazeOptions, RuleProfile,
+    BattleSettings, CrateSettings, FriendlyFirePolicy, MazeOptions, MazeSymmetry, RuleProfile,
 };
+use crate::equipment::EquipmentKind;
 use crate::math::Point;
 use crate::maze::Cell;
 use crate::tank::TankPose;
 use crate::weapon::WeaponKind;
 
 pub(crate) const STATE_MAGIC: [u8; 4] = *b"TTST";
-pub(crate) const STATE_VERSION: u8 = 1;
+pub(crate) const STATE_VERSION: u8 = 2;
 
 pub(crate) struct BinWriter {
     buf: Vec<u8>,
@@ -146,6 +147,22 @@ impl BinWriter {
         self.write_u32(m.width);
         self.write_u32(m.height);
         self.write_bool(m.open_dead_ends);
+    }
+
+    pub(crate) fn write_maze_symmetry(&mut self, sym: MazeSymmetry) {
+        self.write_u8(match sym {
+            MazeSymmetry::None => 0,
+            MazeSymmetry::MirrorX => 1,
+            MazeSymmetry::Point180 => 2,
+        });
+    }
+
+    pub(crate) fn write_equipment_kind(&mut self, kind: EquipmentKind) {
+        self.write_u8(match kind {
+            EquipmentKind::ElToro => 0,
+            EquipmentKind::Shield => 1,
+            EquipmentKind::ElectroShield => 2,
+        });
     }
 }
 
@@ -283,5 +300,23 @@ impl<'a> BinReader<'a> {
             height: self.read_u32()?,
             open_dead_ends: self.read_bool()?,
         })
+    }
+
+    pub(crate) fn read_maze_symmetry(&mut self) -> Result<MazeSymmetry, String> {
+        match self.read_u8()? {
+            0 => Ok(MazeSymmetry::None),
+            1 => Ok(MazeSymmetry::MirrorX),
+            2 => Ok(MazeSymmetry::Point180),
+            v => Err(format!("未知对称模式编号: {v}")),
+        }
+    }
+
+    pub(crate) fn read_equipment_kind(&mut self) -> Result<EquipmentKind, String> {
+        match self.read_u8()? {
+            0 => Ok(EquipmentKind::ElToro),
+            1 => Ok(EquipmentKind::Shield),
+            2 => Ok(EquipmentKind::ElectroShield),
+            v => Err(format!("未知装备类型编号: {v}")),
+        }
     }
 }

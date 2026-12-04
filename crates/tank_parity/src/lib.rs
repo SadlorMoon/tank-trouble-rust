@@ -258,6 +258,17 @@ fn frame(battle: &Battle, base_tick: u64, hits: &[tank_core::Hit]) -> Value {
                 json!({"owner":owner, "kind":"shield", "center":point(center), "radius":radius,
                    "impacts_left":impacts_left,"wave_phase":wave_phase,"impacts":offsets})
             }
+            EquipmentSnapshot::ElectroShield {
+                owner,
+                center,
+                radius,
+                charges_left,
+                ticks_left,
+                pulse_phase,
+            } => {
+                json!({"owner":owner, "kind":"electro_shield", "center":point(center), "radius":radius,
+                   "charges_left":charges_left, "ticks_left":ticks_left, "pulse_phase":pulse_phase})
+            }
         })
         .collect();
     let trails: Vec<_> = snapshot

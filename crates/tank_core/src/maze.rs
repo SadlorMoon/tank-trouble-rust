@@ -604,6 +604,129 @@ impl Maze {
         Ok(Self::from_grid(grid))
     }
 
+    /// 生成可选对称迷宫：`None` 完全等同于原版 `Maze::generate`；
+    /// `MirrorX`（左右镜像）与 `Point180`（180° 中心对称）保证团队双边地形完全公平且全图连通。
+    pub fn generate_symmetric(
+        options: MazeOptions,
+        symmetry: crate::config::MazeSymmetry,
+        rng: &mut impl GameRng,
+    ) -> Result<Self, MazeError> {
+        if symmetry == crate::config::MazeSymmetry::None || options.width < 2 {
+            return Self::generate(options, rng);
+        }
+        let mut grid = Grid::closed(options.width, options.height)?;
+        let w = options.width;
+        let h = options.height;
+        let mirror_cell = |c: Cell| -> Cell {
+            match symmetry {
+                crate::config::MazeSymmetry::None => c,
+                crate::config::MazeSymmetry::MirrorX => Cell::new(w - 1 - c.x, c.y),
+                crate::config::MazeSymmetry::Point180 => Cell::new(w - 1 - c.x, h - 1 - c.y),
+            }
+        };
+        let open_pair = |g: &mut Grid, a: Cell, b: Cell| {
+            let _ = g.open(a, b);
+            let _ = g.open(mirror_cell(a), mirror_cell(b));
+        };
+
+        // 在左半区（含奇宽中列）做随机 DFS 生成基础通道，并实时镜像到右半区。
+        let half_w = w.div_ceil(2);
+        let mut visited = vec![false; (half_w * h) as usize];
+        let half_idx = |c: Cell| (c.y * half_w + c.x) as usize;
+        let start = Cell::new(rng.rand_int(half_w), rng.rand_int(h));
+        let mut stack = vec![start];
+        visited[half_idx(start)] = true;
+        while let Some(cur) = stack.last().copied() {
+            let mut choices = [Cell::new(0, 0); 4];
+            let mut n = 0usize;
+            for (dx, dy) in CARDINAL_STEPS {
+                let Some(nx) = cur.x.checked_add_signed(dx) else { continue };
+                let Some(ny) = cur.y.checked_add_signed(dy) else { continue };
+                if nx < half_w && ny < h {
+                    let next = Cell::new(nx, ny);
+                    if !visited[half_idx(next)] {
+                        choices[n] = next;
+                        n += 1;
+                    }
+                }
+            }
+            if n == 0 {
+                stack.pop();
+            } else {
+                let next = choices[rng.rand_int(n as u32) as usize];
+                visited[half_idx(next)] = true;
+                open_pair(&mut grid, cur, next);
+                stack.push(next);
+            }
+        }
+
+        // 在中缝打开 2~3 条对称跨区桥梁，确保左右/上下完全连通且提供多条进攻路线。
+        if w % 2 == 0 {
+            let left_seam = half_w - 1;
+            let right_seam = half_w;
+            let bridge_count = (h.min(3)).max(1);
+            for i in 0..bridge_count {
+                let y = if bridge_count == 1 {
+                    h / 2
+                } else {
+                    ((i * (h - 1)) / (bridge_count - 1)).min(h - 1)
+                };
+                open_pair(&mut grid, Cell::new(left_seam, y), Cell::new(right_seam, y));
+            }
+        } else {
+            // 奇宽中列本身对称，中列与左右均已被 open_pair 连通，额外打通中列上下确保中路流畅。
+            let mid_x = half_w - 1;
+            for y in 0..h.saturating_sub(1) {
+                if rng.rand_01() < 0.6 {
+                    open_pair(&mut grid, Cell::new(mid_x, y), Cell::new(mid_x, y + 1));
+                }
+            }
+        }
+
+        // 可选对称破死胡同（增加战术回路）。
+        if options.open_dead_ends {
+            for y in 0..h {
+                for x in 0..half_w {
+                    let cur = Cell::new(x, y);
+                    let deg = grid.open_neighbors(cur).count();
+                    if deg <= 1 {
+                        let closed: Vec<Cell> = grid
+                            .cardinal_neighbors(cur)
+                            .filter(|&nb| !grid.is_open(cur, nb))
+                            .collect();
+                        if !closed.is_empty() {
+                            let pick = closed[rng.rand_int(closed.len() as u32) as usize];
+                            open_pair(&mut grid, cur, pick);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 兜底连通性修复（保持对称）。
+        let maze = Self::from_grid(grid);
+        let reach = maze.reachable_from(Cell::new(0, 0));
+        if reach.len() == (w * h) as usize {
+            Ok(maze)
+        } else {
+            let mut g = (*maze.grid).clone();
+            for y in 0..h {
+                for x in 0..w.saturating_sub(1) {
+                    if rng.rand_01() < 0.25 {
+                        open_pair(&mut g, Cell::new(x, y), Cell::new(x + 1, y));
+                    }
+                }
+            }
+            for y in 0..h.saturating_sub(1) {
+                open_pair(&mut g, Cell::new(0, y), Cell::new(0, y + 1));
+            }
+            for x in 0..w.saturating_sub(1) {
+                open_pair(&mut g, Cell::new(x, h / 2), Cell::new(x + 1, h / 2));
+            }
+            Ok(Self::from_grid(g))
+        }
+    }
+
     pub(crate) fn encode_state(&self, w: &mut crate::state_codec::BinWriter) {
         w.write_u32(self.grid.size.width);
         w.write_u32(self.grid.size.height);

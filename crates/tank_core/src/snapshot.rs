@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use crate::battle::{Battle, RoundPhase};
+use crate::battle::{Battle, RoundPhase, StormSnapshot};
+use crate::crate_pickup::AirdropSnapshot;
 use crate::math::Point;
 use crate::maze::{Maze, WallSegment};
 use crate::tank::{first_hit_with_outline, CollisionPoints, TankId, TankPose};
@@ -22,6 +23,9 @@ pub struct TankSnapshot {
     pub collision_points: CollisionPoints,
     pub weapon: WeaponKind,
     pub mines_left: u32,
+    pub lives: u8,
+    pub invuln_ticks: u16,
+    pub respawn_delay: u16,
     pub control_locked: bool,
     pub tank_scale: f64,
     pub hull: [Point; 4],
@@ -71,6 +75,8 @@ pub struct RenderSnapshot {
     mines: Vec<MineSnapshot>,
     equipment: Vec<EquipmentSnapshot>,
     toro_trails: Vec<ToroTrail>,
+    airdrops: Vec<AirdropSnapshot>,
+    storm: Option<StormSnapshot>,
 }
 
 impl RenderSnapshot {
@@ -96,6 +102,8 @@ impl RenderSnapshot {
             mines: Vec::new(),
             equipment: Vec::new(),
             toro_trails: Vec::new(),
+            airdrops: Vec::new(),
+            storm: None,
         }
     }
 
@@ -129,6 +137,8 @@ impl RenderSnapshot {
         self.mines.clear();
         self.equipment.clear();
         self.toro_trails.clear();
+        self.airdrops.clear();
+        self.storm = battle.storm_snapshot();
         if matches!(self.phase, RoundPhase::Reset { .. }) {
             return;
         }
@@ -146,6 +156,9 @@ impl RenderSnapshot {
                 collision_points: tank.collision_points_inline(),
                 weapon: tank.weapon(),
                 mines_left: tank.mines_left,
+                lives: tank.lives(),
+                invuln_ticks: tank.invuln_ticks(),
+                respawn_delay: tank.respawn_delay(),
                 control_locked: battle.special.locks_control(tank)
                     || (tank.is_alive() && tank.equipment_locks_control()),
                 tank_scale: tank.tank_scale(),
@@ -181,6 +194,7 @@ impl RenderSnapshot {
                 .filter_map(|tank| tank.equipment.view(tank, self.scale)),
         );
         self.toro_trails.extend_from_slice(&battle.special.toro_trails);
+        self.airdrops.extend_from_slice(battle.airdrops.views());
         self.aimers
             .extend(battle.special.aiming_lines(battle.tanks()).cloned());
         for owner in battle.special.live_owners() {
@@ -278,6 +292,14 @@ impl RenderSnapshot {
         &self.aimers
     }
 
+    pub fn airdrops(&self) -> &[AirdropSnapshot] {
+        &self.airdrops
+    }
+
+    pub const fn storm(&self) -> Option<StormSnapshot> {
+        self.storm
+    }
+
     /// 返回按 4399 可见性规则裁剪后的视角快照，用于人类客户端与 AI 信息公平。
     ///
     /// 4399 原版地雷落地并进入潜伏后 `_alpha = 0`（对所有玩家不可见，直到有坦克进入触发圈显形），
@@ -332,6 +354,12 @@ impl RenderSnapshot {
             mix_f64(&mut h, t.pose.position.x);
             mix_f64(&mut h, t.pose.position.y);
             mix_f64(&mut h, t.pose.angle_deg);
+            // 仅在启用多命/无敌状态时混入，确保 Classic4399 的 6 条黄金哈希零漂移。
+            if t.lives != 1 || t.invuln_ticks != 0 || t.respawn_delay != 0 {
+                mix(&mut h, u64::from(t.lives));
+                mix(&mut h, u64::from(t.invuln_ticks));
+                mix(&mut h, u64::from(t.respawn_delay));
+            }
         }
 
         mix(&mut h, self.bullets.len() as u64);
@@ -411,7 +439,38 @@ impl RenderSnapshot {
                     mix(&mut h, pt);
                     mix(&mut h, pl);
                 }
+                EquipmentSnapshot::ElectroShield {
+                    owner,
+                    radius,
+                    charges_left,
+                    ticks_left,
+                    pulse_phase,
+                    ..
+                } => {
+                    mix(&mut h, 3);
+                    mix(&mut h, owner as u64);
+                    mix(&mut h, u64::from(charges_left));
+                    mix(&mut h, u64::from(ticks_left));
+                    mix(&mut h, u64::from(pulse_phase));
+                    mix_f64(&mut h, radius);
+                }
             }
+        }
+
+        if !self.airdrops.is_empty() {
+            mix(&mut h, 0xA10D_0001);
+            mix(&mut h, self.airdrops.len() as u64);
+            for d in &self.airdrops {
+                mix(&mut h, u64::from(d.ticks_left));
+                mix_f64(&mut h, d.position.x);
+                mix_f64(&mut h, d.position.y);
+            }
+        }
+        if let Some(s) = self.storm {
+            mix(&mut h, 0x5700_0001);
+            mix(&mut h, u64::from(s.active));
+            mix(&mut h, u64::from(s.ticks_until_start));
+            mix_f64(&mut h, s.radius);
         }
 
         mix(&mut h, self.lasers.len() as u64);

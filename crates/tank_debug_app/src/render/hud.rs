@@ -339,6 +339,7 @@ impl HudState {
                 let (id, label) = match equipment {
                     EquipmentSnapshot::ElToro { owner, .. } => (*owner, "  蛮牛"),
                     EquipmentSnapshot::Shield { owner, .. } => (*owner, "  护盾"),
+                    EquipmentSnapshot::ElectroShield { owner, .. } => (*owner, "  电盾"),
                 };
                 if let Some(player) = &mut players[id] {
                     player.equipment = label;

@@ -20,9 +20,12 @@ pub mod tank;
 pub mod team_ping;
 pub mod weapon;
 
-pub use battle::{Battle, BattleError, Hit, RoundPhase, TickReport};
+pub use battle::{Battle, BattleError, Hit, RoundPhase, StormSnapshot, TickReport};
 pub use bullet::Bullet;
-pub use config::{BattleOptions, BattleSettings, CrateSettings, FriendlyFirePolicy, MazeOptions, RuleProfile, MAX_TANKS};
+pub use config::{
+    BattleOptions, BattleSettings, CrateSettings, FriendlyFirePolicy, MazeOptions, MazeSymmetry,
+    RuleProfile, MAX_TANKS,
+};
 pub use math::Point;
 pub use maze::{Cell, DeadEndPenalties, DistanceField, Maze, MazeError, WallHitQuery, WallSegment};
 pub use replay::{decode_input, encode_input, RemoteAimEvent, Replay};
@@ -32,7 +35,7 @@ pub use snapshot::{BulletSnapshot, RenderSnapshot, TankSnapshot};
 pub use tank::{CollisionPoints, Tank, TankId, TankInput, TankPose};
 pub use team_ping::{TeamPing, TeamPingBoard, TeamPingKind};
 
-pub use crate_pickup::CrateSnapshot;
+pub use crate_pickup::{AirdropReward, AirdropSnapshot, CrateSnapshot};
 pub use equipment::{EquipmentKind, EquipmentSnapshot, ShieldImpact, ToroPhase, ToroTrail};
 pub use special::{
     AimerSnapshot, DeathRaySnapshot, LaserSnapshot, MineSnapshot, ProjectileKind,

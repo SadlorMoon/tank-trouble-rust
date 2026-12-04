@@ -28,6 +28,7 @@ pub(super) struct Mine {
     view: MineSnapshot,
     step: Point,
     alpha: u8,
+    age: u32,
     probe_offsets: [Point; 13],
 }
 
@@ -37,6 +38,7 @@ impl Mine {
             view,
             step,
             alpha,
+            age,
             probe_offsets: _,
         } = self;
         w.write_u8(view.owner as u8);
@@ -53,6 +55,7 @@ impl Mine {
         w.write_f64(view.trigger_radius);
         w.write_point(*step);
         w.write_u8(*alpha);
+        w.write_u32(*age);
     }
 
     pub(super) fn decode_state(r: &mut crate::state_codec::BinReader<'_>) -> Result<Self, String> {
@@ -71,6 +74,7 @@ impl Mine {
         let trigger_radius = r.read_f64()?;
         let step = r.read_point()?;
         let alpha = r.read_u8()?;
+        let age = r.read_u32()?;
         let probe_offsets = std::array::from_fn(|probe| {
             let direction =
                 direction_from_angle_deg(angle_deg + 90.0 + (0.5 * (probe as f64)).to_degrees());
@@ -90,6 +94,7 @@ impl Mine {
             },
             step,
             alpha,
+            age,
             probe_offsets,
         })
     }
@@ -118,6 +123,7 @@ impl Mine {
             },
             step: Point::new(0.0, 0.0).offset(as1_weapon_direction(tank.weapon_rotation()), speed),
             alpha: 100,
+            age: 0,
             probe_offsets,
         }
     }
@@ -126,8 +132,13 @@ impl Mine {
         self.view
     }
 
+    pub(super) fn is_expired(&self, ttl_ticks: Option<u32>) -> bool {
+        ttl_ticks.map_or(false, |ttl| !self.view.armed && self.view.detonation_left.is_none() && self.age >= ttl)
+    }
+
     /// Returns false when the mine must be replaced with fragments.
     pub(super) fn advance(&mut self, maze: &Maze, tanks: &[Tank]) -> bool {
+        self.age = self.age.saturating_add(1);
         let mine = &mut self.view;
         if !mine.settled {
             for _ in 0..MINEHITCHECKINTERVALS {

@@ -210,14 +210,18 @@ pub(crate) fn hit_tanks_at_with_profile(
         let team_immune = !policy.can_damage(tank_count, owner, tank.id());
         if !team_immune && can_hit(tank) && tank.contains(position) {
             collided = true;
+            if tank.is_invulnerable() {
+                continue;
+            }
             if policy.arena_balanced && tank.id() != owner && crate::equipment::absorb_special_hit(tank, position) {
                 continue;
             }
-            tank.alive = false;
-            hits.push(Hit {
-                owner,
-                victim: tank.id(),
-            });
+            if tank.apply_lethal_hit() {
+                hits.push(Hit {
+                    owner,
+                    victim: tank.id(),
+                });
+            }
         }
     }
     collided

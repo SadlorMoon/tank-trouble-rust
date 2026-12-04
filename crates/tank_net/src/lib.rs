@@ -673,6 +673,25 @@ impl ServerMsg {
                 for &team in info.options.teams.iter().take(usize::from(info.tank_count)) {
                     w.opt_team(team);
                 }
+                w.u8(info.options.lives_per_tank.clamp(1, 5));
+                w.u8(match info.options.symmetry {
+                    tank_core::MazeSymmetry::None => 0,
+                    tank_core::MazeSymmetry::MirrorX => 1,
+                    tank_core::MazeSymmetry::Point180 => 2,
+                });
+                w.bool(info.options.airdrop_enabled);
+                w.bool(info.options.storm_start_tick.is_some());
+                if let Some(t) = info.options.storm_start_tick {
+                    w.u32(t);
+                }
+                w.bool(info.options.mine_limit_per_tank.is_some());
+                if let Some(m) = info.options.mine_limit_per_tank {
+                    w.u8(m);
+                }
+                w.bool(info.options.mine_ttl_ticks.is_some());
+                if let Some(t) = info.options.mine_ttl_ticks {
+                    w.u32(t);
+                }
                 w.u8(info.bot_names.len().min(MAX_TANKS) as u8);
                 for name in info.bot_names.iter().take(MAX_TANKS) {
                     w.str(name);
@@ -800,6 +819,17 @@ impl ServerMsg {
                 for slot in teams.iter_mut().take(usize::from(tank_count)) {
                     *slot = r.opt_team()?;
                 }
+                let lives_per_tank = r.u8()?.clamp(1, 5);
+                let symmetry = match r.u8()? {
+                    0 => tank_core::MazeSymmetry::None,
+                    1 => tank_core::MazeSymmetry::MirrorX,
+                    2 => tank_core::MazeSymmetry::Point180,
+                    v => return Err(NetError::InvalidTag(v)),
+                };
+                let airdrop_enabled = r.bool()?;
+                let storm_start_tick = if r.bool()? { Some(r.u32()?) } else { None };
+                let mine_limit_per_tank = if r.bool()? { Some(r.u8()?) } else { None };
+                let mine_ttl_ticks = if r.bool()? { Some(r.u32()?) } else { None };
                 let name_cnt = usize::from(r.u8()?);
                 if name_cnt > MAX_TANKS {
                     return Err(NetError::LimitExceeded("bot_names"));
@@ -820,6 +850,12 @@ impl ServerMsg {
                         friendly_fire,
                         round_timeout_ticks,
                         teams,
+                        lives_per_tank,
+                        symmetry,
+                        airdrop_enabled,
+                        storm_start_tick,
+                        mine_limit_per_tank,
+                        mine_ttl_ticks,
                     },
                     bot_names,
                     your_slot,
