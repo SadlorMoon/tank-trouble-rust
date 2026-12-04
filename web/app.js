@@ -54,6 +54,13 @@
     el_toro:        { icon: "🐂", label: "蛮牛", color: "#facc15" },
   };
 
+  const TRACK_META = {
+    "classic-human":  { label: "人类经典榜", cls: "track-classic-human" },
+    "code-bot-ffa":   { label: "纯算法斗蛐蛐榜", cls: "track-code-bot-ffa" },
+    "human-ai-mixed": { label: "拟人人机混战榜", cls: "track-human-ai-mixed" },
+    "team-arena":     { label: "团队协作榜", cls: "track-team-arena" },
+  };
+
   // Declarative Canvas2D Visual Themes (strictly palette-only, zero gameplay changes)
   const VISUAL_THEMES = {
     classic: {
@@ -350,6 +357,20 @@
   const btnReturnReplay = $("btn-return-replay");
   const replayTakeoverSlot = $("replay-takeover-slot");
   const btnReplayTakeover = $("btn-replay-takeover");
+  const replayVerifyTrack = $("replay-verify-track");
+  const btnReplayVerify = $("btn-replay-verify");
+  const ladderStage = $("ladder-stage");
+  const ladderApiUrlInput = $("ladder-api-url");
+  const btnLadderRefresh = $("btn-ladder-refresh");
+  const ladderStatusEl = $("ladder-status");
+  const ladderTrackPills = $("ladder-track-pills");
+  const ladderTrackCaption = $("ladder-track-caption");
+  const ladderUpdatedAt = $("ladder-updated-at");
+  const ladderTbody = $("ladder-tbody");
+  const replaysCountCaption = $("replays-count-caption");
+  const replaysSourceBadge = $("replays-source-badge");
+  const replayPlazaList = $("replay-plaza-list");
+  const appToast = $("app-toast");
 
   function storageGet(key, fallback) {
     try {
@@ -407,6 +428,21 @@
       speed: 1.0,
       info: null,
       takeoverSig: "",
+      rawText: "",
+      filename: "",
+    },
+
+    // Ladder & Replay Plaza state
+    ladder: {
+      track: "all",
+      customUrl: false,
+      loadedOnce: false,
+      loading: false,
+      offline: false,
+      snapshot: null,
+      replays: [],
+      replaysOffline: false,
+      toastTimer: null,
     },
 
     // Online WebSocket state
@@ -774,31 +810,42 @@
     hudRtt.classList.toggle("hidden", nextMode !== "net" || !state.net.connected);
     state.simAccumMs = 0;
 
-    if (state.wasm) {
-      if (nextMode === "local") {
-        hideOverlay();
-        state.snapshot = state.wasm.renderSnapshot(0);
-      } else if (nextMode === "replay") {
-        if (state.replay.loaded) {
+    const isLadder = nextMode === "ladder";
+    if (stageWrap) stageWrap.classList.toggle("hidden", isLadder);
+    if (ladderStage) ladderStage.classList.toggle("hidden", !isLadder);
+
+    if (isLadder) {
+      if (!state.ladder.loadedOnce) {
+        refreshLadderAndReplays();
+      }
+    } else {
+      resizeCanvas();
+      if (state.wasm) {
+        if (nextMode === "local") {
           hideOverlay();
-          state.snapshot = state.wasm.renderSnapshot(1);
-        } else {
-          state.snapshot = null;
-          showOverlay(
-            "回放工坊 (.ttrep)",
-            "选择或拖放由 tank_arena 导出的 .ttrep 回放文件，即可在浏览器中进行 100% 确定性逐帧复盘与时间轴秒跳。"
-          );
-        }
-      } else if (nextMode === "net") {
-        if (state.net.inMatch) {
-          hideOverlay();
-          state.snapshot = state.wasm.renderSnapshot(2);
-        } else {
-          state.snapshot = null;
-          showOverlay(
-            "在线联机 (WebSocket + tank_net)",
-            "填写服务器 WebSocket 地址（如 ws://127.0.0.1:18080），点击“连接房间”加入大厅或开始比赛。"
-          );
+          state.snapshot = state.wasm.renderSnapshot(0);
+        } else if (nextMode === "replay") {
+          if (state.replay.loaded) {
+            hideOverlay();
+            state.snapshot = state.wasm.renderSnapshot(1);
+          } else {
+            state.snapshot = null;
+            showOverlay(
+              "回放工坊 (.ttrep)",
+              "选择或拖放由 tank_arena 导出的 .ttrep 回放文件，即可在浏览器中进行 100% 确定性逐帧复盘与时间轴秒跳。"
+            );
+          }
+        } else if (nextMode === "net") {
+          if (state.net.inMatch) {
+            hideOverlay();
+            state.snapshot = state.wasm.renderSnapshot(2);
+          } else {
+            state.snapshot = null;
+            showOverlay(
+              "在线联机 (WebSocket + tank_net)",
+              "填写服务器 WebSocket 地址（如 ws://127.0.0.1:18080），点击“连接房间”加入大厅或开始比赛。"
+            );
+          }
         }
       }
     }
@@ -956,17 +1003,20 @@
   const btnReplayPrev = $("btn-replay-prev");
   const btnReplayNext = $("btn-replay-next");
 
-  function loadReplayText(name, text) {
-    if (!state.wasm) return;
+  function loadReplayText(name, text, options = {}) {
+    if (!state.wasm) return false;
+    const autoPlay = options.autoPlay !== false;
     const total = state.wasm.replayLoad(text);
     if (!total) {
       showOverlay("回放解析失败", state.wasm.lastError() || "无效的 .ttrep 文件格式");
-      return;
+      return false;
     }
     const info = state.wasm.replayInfo();
     state.replay.loaded = true;
-    state.replay.playing = true;
+    state.replay.playing = autoPlay;
     state.replay.info = info;
+    state.replay.rawText = text;
+    state.replay.filename = name;
     state.simAccumMs = 0;
 
     $("replay-file-label").textContent = `${name} (${info.tank_count}车 · ${total}帧)`;
@@ -976,7 +1026,8 @@
     btnReplayPlay.disabled = false;
     btnReplayPrev.disabled = false;
     btnReplayNext.disabled = false;
-    btnReplayPlay.textContent = "暂停";
+    btnReplayPlay.textContent = autoPlay ? "暂停" : "播放";
+    if (btnReplayVerify) btnReplayVerify.disabled = false;
 
     // Render red kill markers along timeline scrubber
     replayKillMarkers.innerHTML = "";
@@ -995,6 +1046,7 @@
     updateReplayUi(0, total);
     syncReplayTakeoverSelect(state.snapshot);
     updateHud();
+    return true;
   }
 
   function syncReplayTakeoverSelect(snap) {
@@ -1042,9 +1094,12 @@
     btnReplayTakeover.disabled = !hasAlive;
   }
 
-  function startReplayTakeover() {
-    if (!state.wasm || !state.replay.loaded) return;
-    const slot = Number(replayTakeoverSlot?.value) || 0;
+  function startReplayTakeover(explicitSlot) {
+    if (!state.wasm || !state.replay.loaded) return false;
+    const slot =
+      typeof explicitSlot === "number" && Number.isFinite(explicitSlot)
+        ? explicitSlot
+        : Number(replayTakeoverSlot?.value) || 0;
     const curTick = Number(replayScrubber.value) || 0;
     const names = state.snapshot?.names || state.replay.info?.names || [];
     const tankName = names[slot] || `P${slot + 1}`;
@@ -1052,7 +1107,7 @@
     const ok = state.wasm.replayTakeover(slot);
     if (!ok) {
       showOverlay("残局接管失败", state.wasm.lastError() || "当前帧所选坦克无法接管");
-      return;
+      return false;
     }
 
     state.replay.playing = false;
@@ -1069,10 +1124,11 @@
       takeoverBar.classList.remove("hidden");
     }
     setMode("local");
+    return true;
   }
 
   if (btnReplayTakeover) {
-    btnReplayTakeover.addEventListener("click", startReplayTakeover);
+    btnReplayTakeover.addEventListener("click", () => startReplayTakeover());
   }
 
   function updateReplayUi(cur, total) {
@@ -1374,6 +1430,581 @@
     if (!state.wasm) return;
     wsSendBytes(state.wasm.netEncodeHostRestart());
   });
+
+  // ==========================================================================
+  // Mode 4: Ladder Leaderboard, Featured Replay Plaza & Replay Verification
+  // ==========================================================================
+  function showToast(message, tone = "info", durationMs = 5200) {
+    if (!appToast) return;
+    if (state.ladder.toastTimer) {
+      clearTimeout(state.ladder.toastTimer);
+      state.ladder.toastTimer = null;
+    }
+    appToast.textContent = message;
+    appToast.className = `app-toast${tone === "success" ? " toast-success" : tone === "error" ? " toast-error" : tone === "warn" ? " toast-warn" : ""}`;
+    state.ladder.toastTimer = setTimeout(() => {
+      appToast.classList.add("hidden");
+      state.ladder.toastTimer = null;
+    }, durationMs);
+  }
+
+  function deriveHttpBaseFromWs(wsUrl) {
+    const raw = String(wsUrl || "").trim();
+    if (!raw) return "http://127.0.0.1:18080";
+    let http = raw
+      .replace(/^wss:\/\//i, "https://")
+      .replace(/^ws:\/\//i, "http://");
+    if (!/^https?:\/\//i.test(http)) {
+      http = `http://${http}`;
+    }
+    return http.replace(/\/+$/, "");
+  }
+
+  function getLadderApiBase() {
+    const val = ladderApiUrlInput ? ladderApiUrlInput.value.trim() : "";
+    if (val) return deriveHttpBaseFromWs(val);
+    return deriveHttpBaseFromWs($("net-url")?.value || "ws://127.0.0.1:18080");
+  }
+
+  function syncLadderUrlFromNet() {
+    if (!ladderApiUrlInput || state.ladder.customUrl) return;
+    ladderApiUrlInput.value = deriveHttpBaseFromWs($("net-url")?.value || "ws://127.0.0.1:18080");
+  }
+
+  function setLadderStatus(cls, text) {
+    if (!ladderStatusEl) return;
+    ladderStatusEl.className = `status-badge ${cls}`;
+    ladderStatusEl.textContent = text;
+  }
+
+  function setReplaysBadge(cls, text) {
+    if (!replaysSourceBadge) return;
+    replaysSourceBadge.className = `status-badge ${cls}`;
+    replaysSourceBadge.textContent = text;
+  }
+
+  function trackBadgeHtml(trackSlug) {
+    const meta = TRACK_META[trackSlug] || { label: trackSlug || "未知赛道", cls: "track-code-bot-ffa" };
+    return `<span class="track-badge ${meta.cls}" title="${escapeHtml(trackSlug || "")}">${escapeHtml(meta.label)}</span>`;
+  }
+
+  function formatUnixTime(unixSec) {
+    if (!unixSec) return "本地演示";
+    try {
+      const d = new Date(Number(unixSec) * 1000);
+      if (Number.isNaN(d.getTime())) return "--";
+      return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    } catch (_) {
+      return "--";
+    }
+  }
+
+  function buildOfflineLadderFallback() {
+    return {
+      version: 1,
+      updated_unix: 0,
+      players: [
+        {
+          name: "Laika (Official 1500)",
+          track: "classic-human",
+          rating: 1500.0,
+          rd: 30.0,
+          matches: 0,
+          wins: 0,
+          losses: 0,
+          draws: 0,
+          gatekeeper_passed: true,
+          is_anchor: true,
+        },
+        {
+          name: "Laika (Official 1500)",
+          track: "code-bot-ffa",
+          rating: 1500.0,
+          rd: 30.0,
+          matches: 0,
+          wins: 0,
+          losses: 0,
+          draws: 0,
+          gatekeeper_passed: true,
+          is_anchor: true,
+        },
+        {
+          name: "Laika (Official 1500)",
+          track: "human-ai-mixed",
+          rating: 1500.0,
+          rd: 30.0,
+          matches: 0,
+          wins: 0,
+          losses: 0,
+          draws: 0,
+          gatekeeper_passed: true,
+          is_anchor: true,
+        },
+        {
+          name: "Laika (Official 1500)",
+          track: "team-arena",
+          rating: 1500.0,
+          rd: 30.0,
+          matches: 0,
+          wins: 0,
+          losses: 0,
+          draws: 0,
+          gatekeeper_passed: true,
+          is_anchor: true,
+        },
+      ],
+      recent_matches: [],
+    };
+  }
+
+  function renderLadderTable() {
+    if (!ladderTbody) return;
+    const track = state.ladder.track;
+    if (ladderTrackCaption) {
+      ladderTrackCaption.textContent =
+        track === "all"
+          ? "全部 4 条官方赛道"
+          : `${TRACK_META[track]?.label || track} (${track})`;
+    }
+
+    const snap = state.ladder.snapshot || buildOfflineLadderFallback();
+    const players = Array.isArray(snap.players) ? snap.players : [];
+    const filtered = players
+      .filter((p) => track === "all" || p.track === track)
+      .slice()
+      .sort((a, b) => {
+        const diff = (Number(b.rating) || 0) - (Number(a.rating) || 0);
+        if (Math.abs(diff) > 1e-6) return diff;
+        if (Boolean(b.is_anchor) !== Boolean(a.is_anchor)) return b.is_anchor ? 1 : -1;
+        return (Number(b.matches) || 0) - (Number(a.matches) || 0);
+      });
+
+    if (ladderUpdatedAt) {
+      ladderUpdatedAt.textContent = state.ladder.offline
+        ? "离线演示 · 未连接服务端"
+        : `更新于 ${formatUnixTime(snap.updated_unix)} · ${filtered.length} 名选手`;
+    }
+
+    if (filtered.length === 0) {
+      ladderTbody.innerHTML =
+        `<tr><td colspan="5" class="ladder-empty">当前赛道暂无选手记录，可在「回放工坊」上传 .ttrep 提交验真入榜！</td></tr>`;
+      return;
+    }
+
+    const rows = filtered.map((p, idx) => {
+      const rank = idx + 1;
+      const rankCls = rank <= 3 ? ` rank-${rank}` : "";
+      const anchorBadge = p.is_anchor
+        ? `<span class="badge-pill badge-anchor" title="官方基准守门员 (锚定 1500 分)">官方守门员</span>`
+        : "";
+      const gkBadge = p.gatekeeper_passed
+        ? `<span class="badge-pill badge-gatekeeper" title="已击败官方守门员通过试炼">已过试炼</span>`
+        : "";
+      const ratingNum = Math.round(Number(p.rating) || 1500);
+      const rdNum = Math.round(Number(p.rd) || 0);
+      const w = Number(p.wins) || 0;
+      const l = Number(p.losses) || 0;
+      const d = Number(p.draws) || 0;
+      return (
+        `<tr class="${p.is_anchor ? "row-anchor" : ""}">` +
+          `<td class="col-rank"><span class="rank-badge${rankCls}">${rank}</span></td>` +
+          `<td><div class="player-cell"><span class="player-name">${escapeHtml(p.name || "Unknown")}</span>${anchorBadge}${gkBadge}</div></td>` +
+          `<td>${trackBadgeHtml(p.track)}</td>` +
+          `<td><span class="rating-val">${ratingNum}</span><span class="rd-val">±${rdNum}</span></td>` +
+          `<td class="record-val"><span class="record-w">${w}</span>-<span class="record-l">${l}</span>-<span class="record-d">${d}</span></td>` +
+        `</tr>`
+      );
+    });
+
+    if (state.ladder.offline) {
+      rows.push(
+        `<tr><td colspan="5" class="ladder-empty">⚠️ 无法连接天梯服务 (<code>${escapeHtml(getLadderApiBase())}</code>)，当前显示官方守门员基准预览。启动 <code>tank_server</code> 后点击「刷新榜单」即可实时同步。</td></tr>`
+      );
+    }
+
+    ladderTbody.innerHTML = rows.join("");
+  }
+
+  function renderReplayPlaza() {
+    if (!replayPlazaList) return;
+    const track = state.ladder.track;
+
+    if (state.ladder.replaysOffline) {
+      if (replaysCountCaption) {
+        replaysCountCaption.textContent = "离线回退 · 支持本地拖放 .ttrep 或试玩内置实时对战";
+      }
+      replayPlazaList.innerHTML =
+        `<div class="replay-item offline-fallback">` +
+          `<div class="replay-item-head">` +
+            `<span class="replay-item-title">📦 离线示例入口 · 本地 .ttrep 回放与内置残局试玩</span>` +
+            `<span class="status-badge connecting">离线模式</span>` +
+          `</div>` +
+          `<div class="replay-item-meta">` +
+            `${trackBadgeHtml("code-bot-ffa")}` +
+            `<span>未检测到在线回放服务 (${escapeHtml(getLadderApiBase())})，可直接导入本地 <code>.ttrep</code> 录像观看与接管，或立刻进入本地 WASM 实时对局。</span>` +
+          `</div>` +
+          `<div class="replay-item-actions">` +
+            `<button class="btn btn-primary btn-sm" data-offline-action="import">📂 导入本地 .ttrep 回放</button>` +
+            `<button class="btn btn-takeover btn-sm" data-offline-action="demo">⚡ 启动内置实时对战</button>` +
+          `</div>` +
+        `</div>`;
+      return;
+    }
+
+    const allReplays = Array.isArray(state.ladder.replays) ? state.ladder.replays : [];
+    const filtered = allReplays.filter((r) => track === "all" || r.track === track);
+
+    if (replaysCountCaption) {
+      replaysCountCaption.textContent = `共 ${filtered.length} 场验真回放 · 100% 确定性还原`;
+    }
+
+    if (filtered.length === 0) {
+      replayPlazaList.innerHTML =
+        `<div class="ladder-empty">当前赛道暂无已归档回放。<br>前往「回放工坊」加载 <code>.ttrep</code> 并点击「📤 提交验真入榜」，即可分享到回放广场！</div>`;
+      return;
+    }
+
+    replayPlazaList.innerHTML = filtered
+      .map((item) => {
+        const title = item.filename || item.id;
+        const ticks = Number(item.total_ticks) || 0;
+        const secs = (ticks / 25).toFixed(1);
+        const kb = ((Number(item.bytes) || 0) / 1024).toFixed(1);
+        const shortHash = String(item.verified_checksum || "").slice(0, 10) || "verified";
+        const participants = Array.isArray(item.participants) ? item.participants : [];
+        const scores = Array.isArray(item.scores) ? item.scores : [];
+        const pHtml = participants
+          .map((name, idx) => {
+            const sc = scores[idx] !== undefined ? scores[idx] : 0;
+            return `<span class="replay-p-chip">${escapeHtml(name)}<strong>${sc}</strong></span>`;
+          })
+          .join("");
+
+        return (
+          `<div class="replay-item" data-replay-id="${escapeHtml(item.id)}">` +
+            `<div class="replay-item-head">` +
+              `<span class="replay-item-title">${escapeHtml(title)}</span>` +
+              `<span class="checksum-chip" title="确定性验真校验和: ${escapeHtml(item.verified_checksum || "")}">✓ ${escapeHtml(shortHash)}</span>` +
+            `</div>` +
+            `<div class="replay-item-meta">` +
+              `${trackBadgeHtml(item.track)}` +
+              `<span>${ticks} 帧 (${secs}s)</span>` +
+              `<span>· ${kb} KB</span>` +
+            `</div>` +
+            `<div class="replay-participants">${pHtml || `<span class="replay-p-chip">未知参战方</span>`}</div>` +
+            `<div class="replay-item-actions">` +
+              `<button class="btn btn-primary btn-sm" data-plaza-action="watch" data-replay-id="${escapeHtml(item.id)}" data-replay-name="${escapeHtml(title)}">▶ 浏览器回放</button>` +
+              `<button class="btn btn-takeover btn-sm" data-plaza-action="takeover" data-replay-id="${escapeHtml(item.id)}" data-replay-name="${escapeHtml(title)}">🎮 一键残局接管</button>` +
+            `</div>` +
+          `</div>`
+        );
+      })
+      .join("");
+  }
+
+  async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 4500) {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      const resp = await fetch(url, {
+        ...options,
+        signal: controller ? controller.signal : undefined,
+      });
+      if (!resp.ok) {
+        const errBody = await resp.text().catch(() => "");
+        throw new Error(`HTTP ${resp.status}${errBody ? `: ${errBody.slice(0, 120)}` : ""}`);
+      }
+      return await resp.json();
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async function fetchTextWithTimeout(url, timeoutMs = 6000) {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      const resp = await fetch(url, { signal: controller ? controller.signal : undefined });
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status} ${resp.statusText}`);
+      }
+      return await resp.text();
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async function refreshLadderAndReplays() {
+    if (state.ladder.loading) return;
+    state.ladder.loading = true;
+    state.ladder.loadedOnce = true;
+    const base = getLadderApiBase();
+
+    setLadderStatus("connecting", "同步中...");
+    setReplaysBadge("connecting", "加载中...");
+    if (btnLadderRefresh) btnLadderRefresh.disabled = true;
+
+    const [ladderRes, replaysRes] = await Promise.allSettled([
+      fetchJsonWithTimeout(`${base}/api/ladder`),
+      fetchJsonWithTimeout(`${base}/api/replays`),
+    ]);
+
+    if (ladderRes.status === "fulfilled" && ladderRes.value && Array.isArray(ladderRes.value.players)) {
+      state.ladder.snapshot = ladderRes.value;
+      state.ladder.offline = false;
+      setLadderStatus("online", "在线 · 已同步");
+    } else {
+      state.ladder.snapshot = buildOfflineLadderFallback();
+      state.ladder.offline = true;
+      setLadderStatus("error", "离线演示模式");
+    }
+
+    if (replaysRes.status === "fulfilled" && Array.isArray(replaysRes.value)) {
+      state.ladder.replays = replaysRes.value;
+      state.ladder.replaysOffline = false;
+      setReplaysBadge("online", `在线 (${replaysRes.value.length})`);
+    } else {
+      state.ladder.replays = [];
+      state.ladder.replaysOffline = true;
+      setReplaysBadge("error", "离线模式");
+    }
+
+    renderLadderTable();
+    renderReplayPlaza();
+
+    state.ladder.loading = false;
+    if (btnLadderRefresh) btnLadderRefresh.disabled = false;
+  }
+
+  async function openPlazaReplay(replayId, replayName, doTakeover) {
+    if (!state.wasm) {
+      showToast("WASM 引擎尚未就绪，请稍候重试。", "warn");
+      return;
+    }
+    const base = getLadderApiBase();
+    const url = `${base}/api/replays/${encodeURIComponent(replayId)}`;
+    showToast(doTakeover ? `正在拉取残局录像: ${replayName}...` : `正在加载回放: ${replayName}...`, "info", 3000);
+
+    let ttrepText;
+    try {
+      ttrepText = await fetchTextWithTimeout(url);
+    } catch (err) {
+      showToast(`无法获取回放 ${replayName}: ${err.message}`, "error");
+      return;
+    }
+
+    setMode("replay");
+    const ok = loadReplayText(replayName, ttrepText, { autoPlay: !doTakeover });
+    if (!ok) {
+      showToast(`回放 ${replayName} 解析失败`, "error");
+      return;
+    }
+
+    if (!doTakeover) {
+      showToast(`▶ 开始播放回放: ${replayName}`, "success", 3200);
+      return;
+    }
+
+    // Choose an exciting mid-match moment (just before first kill, or 35% of total_ticks)
+    const info = state.replay.info || {};
+    const total = Number(info.total_ticks) || 0;
+    const killTicks = Array.isArray(info.kill_ticks) ? info.kill_ticks : [];
+    let targetTick = Math.floor(total * 0.35);
+    if (killTicks.length > 0) {
+      const firstKill = Number(killTicks[0]) || 0;
+      targetTick = firstKill > 40 ? firstKill - 30 : Math.floor(firstKill * 0.65);
+    }
+    targetTick = Math.max(0, Math.min(Math.max(0, total - 1), targetTick));
+
+    let actualTick = state.wasm.replaySeek(targetTick);
+    let snap = state.wasm.renderSnapshot(1);
+    let aliveTank = pickTakeoverTank(snap);
+
+    // Fallback earlier if everyone happens to be dead at targetTick
+    if (!aliveTank && actualTick > 0) {
+      const retryTick = Math.max(0, actualTick - 50);
+      actualTick = state.wasm.replaySeek(retryTick);
+      snap = state.wasm.renderSnapshot(1);
+      aliveTank = pickTakeoverTank(snap);
+    }
+    if (!aliveTank) {
+      actualTick = state.wasm.replaySeek(0);
+      snap = state.wasm.renderSnapshot(1);
+      aliveTank = pickTakeoverTank(snap);
+    }
+
+    state.snapshot = snap;
+    updateReplayUi(actualTick, total);
+    syncReplayTakeoverSelect(snap);
+
+    if (!aliveTank) {
+      showToast("未找到可接管的存活坦克，已为您停留在回放工坊。", "warn");
+      return;
+    }
+
+    if (replayTakeoverSlot) {
+      replayTakeoverSlot.value = String(aliveTank.id);
+    }
+    if (startReplayTakeover(aliveTank.id)) {
+      const names = snap?.names || info.names || [];
+      const label = names[aliveTank.id] || `P${aliveTank.id + 1}`;
+      showToast(`🎮 已接管 #${aliveTank.id + 1} ${label} (Tick ${actualTick})，立即开战！`, "success", 4200);
+    }
+  }
+
+  function pickTakeoverTank(snap) {
+    if (!snap || !Array.isArray(snap.tanks)) return null;
+    const slot0 = snap.tanks.find((t) => t.id === 0 && t.alive);
+    if (slot0) return slot0;
+    return snap.tanks.find((t) => t.alive) || null;
+  }
+
+  async function verifyCurrentReplayToLadder() {
+    if (!state.replay.loaded || !state.replay.rawText) {
+      showToast("请先在回放工坊加载一个 .ttrep 回放文件。", "warn");
+      return;
+    }
+    const base = getLadderApiBase();
+    const track = replayVerifyTrack ? replayVerifyTrack.value : "code-bot-ffa";
+    const payload = {
+      track,
+      ttrep_text: state.replay.rawText,
+      claimed_checksum: null,
+      record_to_ladder: true,
+      replay_name: state.replay.filename || "web-upload.ttrep",
+    };
+
+    if (btnReplayVerify) {
+      btnReplayVerify.disabled = true;
+      btnReplayVerify.textContent = "⏳ 验真中...";
+    }
+
+    try {
+      const res = await fetchJsonWithTimeout(
+        `${base}/api/verify-replay`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        },
+        12000
+      );
+
+      const v = res && res.verification ? res.verification : null;
+      if (!v) {
+        showToast("服务端返回了非预期的验真响应格式。", "error");
+        return;
+      }
+
+      const shortChecksum = String(v.final_checksum || "").slice(0, 12) || "-";
+      const deltas = Array.isArray(res.recorded_match?.rating_deltas)
+        ? res.recorded_match.rating_deltas
+        : [];
+      const deltaStr = deltas.length
+        ? "\n评分变动: " +
+          deltas
+            .map(([name, delta]) => {
+              const num = Number(delta) || 0;
+              return `${name} ${num >= 0 ? "+" : ""}${num.toFixed(1)}`;
+            })
+            .join(" · ")
+        : "";
+
+      if (v.valid) {
+        const recTag = res.recorded_match ? "并已计入天梯榜单" : "（未计榜）";
+        showToast(
+          `✅ 验真通过${recTag}！\n校验和: ${shortChecksum} · ${v.rounds} 回合 / ${v.total_ticks} 帧${deltaStr}`,
+          "success",
+          7000
+        );
+        if (state.ladder.loadedOnce) {
+          refreshLadderAndReplays();
+        }
+      } else {
+        showToast(
+          `❌ 回放验真未通过: ${v.reason || "校验失败"}\n校验和: ${shortChecksum}`,
+          "error",
+          6500
+        );
+      }
+    } catch (err) {
+      showToast(
+        `❌ 提交验真失败 (${base}/api/verify-replay)\n${err.message}`,
+        "error",
+        6500
+      );
+    } finally {
+      if (btnReplayVerify) {
+        btnReplayVerify.disabled = !state.replay.loaded;
+        btnReplayVerify.textContent = "📤 提交验真入榜";
+      }
+    }
+  }
+
+  if (btnReplayVerify) {
+    btnReplayVerify.addEventListener("click", verifyCurrentReplayToLadder);
+  }
+
+  if ($("net-url")) {
+    $("net-url").addEventListener("input", syncLadderUrlFromNet);
+  }
+
+  if (ladderApiUrlInput) {
+    ladderApiUrlInput.addEventListener("input", () => {
+      state.ladder.customUrl = ladderApiUrlInput.value.trim().length > 0;
+    });
+    ladderApiUrlInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        refreshLadderAndReplays();
+      }
+    });
+  }
+
+  if (btnLadderRefresh) {
+    btnLadderRefresh.addEventListener("click", refreshLadderAndReplays);
+  }
+
+  if (ladderTrackPills) {
+    ladderTrackPills.addEventListener("click", (e) => {
+      const pill = e.target.closest(".track-pill");
+      if (!pill) return;
+      const track = pill.dataset.track || "all";
+      state.ladder.track = track;
+      ladderTrackPills.querySelectorAll(".track-pill").forEach((el) => {
+        el.classList.toggle("active", el === pill);
+      });
+      renderLadderTable();
+      renderReplayPlaza();
+    });
+  }
+
+  if (replayPlazaList) {
+    replayPlazaList.addEventListener("click", (e) => {
+      const btn = e.target.closest("button");
+      if (!btn) return;
+      const offlineAct = btn.dataset.offlineAction;
+      if (offlineAct === "import") {
+        setMode("replay");
+        if (replayFileInput) replayFileInput.click();
+        return;
+      }
+      if (offlineAct === "demo") {
+        setMode("local");
+        startLocalMatch();
+        return;
+      }
+      const plazaAct = btn.dataset.plazaAction;
+      const replayId = btn.dataset.replayId;
+      const replayName = btn.dataset.replayName || replayId;
+      if (plazaAct === "watch" && replayId) {
+        openPlazaReplay(replayId, replayName, false);
+      } else if (plazaAct === "takeover" && replayId) {
+        openPlazaReplay(replayId, replayName, true);
+      }
+    });
+  }
+
+  syncLadderUrlFromNet();
 
   // ==========================================================================
   // HUD Scoreboard Rendering
@@ -2313,7 +2944,9 @@
       }
     }
 
-    renderFrame(nowMs);
+    if (state.mode !== "ladder") {
+      renderFrame(nowMs);
+    }
     requestAnimationFrame(tickLoop);
   }
 

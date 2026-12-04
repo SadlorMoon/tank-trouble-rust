@@ -32,6 +32,9 @@
           <button class="tab-btn" data-mode="replay" role="tab" aria-selected="false">
             回放工坊 <span class="tab-sub">.ttrep</span>
           </button>
+          <button class="tab-btn" data-mode="ladder" role="tab" aria-selected="false">
+            🏆 天梯榜单 <span class="tab-sub">Arena</span>
+          </button>
         </nav>
 
         <div class="topbar-actions">
@@ -251,12 +254,93 @@
               🎮 接管当前残局 (Takeover)
             </button>
           </div>
+          <div class="replay-verify-group">
+            <label class="field">
+              <span>赛道</span>
+              <select id="replay-verify-track" title="选择提交验真入榜的天梯赛道">
+                <option value="code-bot-ffa" selected>纯算法斗蛐蛐</option>
+                <option value="classic-human">人类经典榜</option>
+                <option value="human-ai-mixed">拟人人机混战</option>
+                <option value="team-arena">团队协作榜</option>
+              </select>
+            </label>
+            <button id="btn-replay-verify" class="btn btn-verify" disabled title="将当前 .ttrep 提交至天梯服务端进行确定性重放验真并入榜">
+              📤 提交验真入榜
+            </button>
+          </div>
         </div>
 
         <div class="timeline-wrap">
           <div id="replay-kill-markers" class="kill-markers" aria-hidden="true"></div>
           <input id="replay-scrubber" type="range" min="0" max="0" value="0" disabled aria-label="Replay Timeline">
         </div>
+      </div>
+
+      <!-- Mode 4: Ladder Leaderboard & Replay Plaza Controls -->
+      <div id="panel-ladder" class="mode-panel">
+        <div class="panel-group ladder-top">
+          <label class="field field-url">
+            <span>API 服务器</span>
+            <input id="ladder-api-url" type="text" value="http://127.0.0.1:18080" spellcheck="false" placeholder="http://127.0.0.1:18080">
+          </label>
+          <button id="btn-ladder-refresh" class="btn btn-primary">🔄 刷新榜单</button>
+          <span id="ladder-status" class="status-badge offline">未加载</span>
+          <div id="ladder-track-pills" class="track-pills" role="group" aria-label="赛道筛选">
+            <button class="track-pill active" data-track="all">全部</button>
+            <button class="track-pill" data-track="classic-human">人类经典榜</button>
+            <button class="track-pill" data-track="code-bot-ffa">纯算法斗蛐蛐榜</button>
+            <button class="track-pill" data-track="human-ai-mixed">拟人人机混战榜</button>
+            <button class="track-pill" data-track="team-arena">团队协作榜</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Mode 4 Main Workspace: Ladder Leaderboard & Replay Plaza -->
+    <section id="ladder-stage" class="ladder-stage hidden" aria-label="天梯榜单与精彩回放广场">
+      <div class="ladder-grid">
+        <!-- Card 1: Leaderboard Table -->
+        <article class="ladder-card">
+          <header class="ladder-card-head">
+            <div class="ladder-card-title-wrap">
+              <h2 class="ladder-card-title">🏆 天梯排行榜</h2>
+              <span id="ladder-track-caption" class="ladder-card-sub">全部赛道</span>
+            </div>
+            <span id="ladder-updated-at" class="ladder-meta-tag">--</span>
+          </header>
+          <div class="ladder-table-wrap">
+            <table class="ladder-table">
+              <thead>
+                <tr>
+                  <th class="col-rank">#</th>
+                  <th class="col-player">选手</th>
+                  <th class="col-track">赛道</th>
+                  <th class="col-rating">评分 (RD)</th>
+                  <th class="col-record">战绩 W-L-D</th>
+                </tr>
+              </thead>
+              <tbody id="ladder-tbody">
+                <tr>
+                  <td colspan="5" class="ladder-empty">点击「刷新榜单」连接天梯服务获取实时排名。</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+
+        <!-- Card 2: Featured Replay Plaza -->
+        <article class="ladder-card">
+          <header class="ladder-card-head">
+            <div class="ladder-card-title-wrap">
+              <h2 class="ladder-card-title">🎬 精彩对局回放广场</h2>
+              <span id="replays-count-caption" class="ladder-card-sub">确定性验真录像 · 一键观看或残局接管</span>
+            </div>
+            <span id="replays-source-badge" class="status-badge offline">等待同步</span>
+          </header>
+          <div id="replay-plaza-list" class="replay-plaza-list">
+            <div class="ladder-empty">正在等待回放广场数据...</div>
+          </div>
+        </article>
       </div>
     </section>
 
@@ -298,6 +382,9 @@
         </div>
       </div>
     </main>
+
+    <!-- Non-blocking Toast Notification -->
+    <div id="app-toast" class="app-toast hidden" role="status" aria-live="polite"></div>
   </div>
 
   <script src="./app.js"></script>

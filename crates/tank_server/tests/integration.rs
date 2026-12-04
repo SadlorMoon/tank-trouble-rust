@@ -1,12 +1,20 @@
-use std::time::{Duration, Instant};
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
+use tank_arena::replay_io::ArenaReplay;
 use tank_core::{
     Battle, BattleOptions, MazeOptions, Point, TankInput, TeamPingKind, MAX_TANKS,
 };
+use tank_ladder::{
+    LadderSnapshot, ReplaySummary, TrackId, VerifyReplayRequest, VerifyReplayResponse,
+};
 use tank_net::{
     decode_input_byte, encode_input_byte, ClientMsg, HostAction, MatchStartInfo, NetPing,
-    SeatRole, ServerMsg, TickFrame,
+    RoomConfig, SeatRole, ServerMsg, TickFrame,
 };
 use tank_server::room::ActiveMatch;
 use tank_server::{start_server, ServerConfig};
@@ -63,6 +71,7 @@ async fn end_to_end_two_clients_plus_laika_deterministic_checksum_sync() {
         max_rooms: 8,
         tick_hz: 100,
         verbose: false,
+        ..ServerConfig::default()
     })
     .await
     .expect("start_server failed");
@@ -288,6 +297,7 @@ async fn team_ping_isolation_across_teammates_opponents_and_spectator() {
         max_rooms: 8,
         tick_hz: 50,
         verbose: false,
+        ..ServerConfig::default()
     })
     .await
     .expect("start_server failed");
@@ -423,6 +433,7 @@ async fn desync_self_healing_and_late_join_spectator_snapshot() {
         max_rooms: 8,
         tick_hz: 50,
         verbose: false,
+        ..ServerConfig::default()
     })
     .await
     .expect("start_server failed");
@@ -629,6 +640,7 @@ async fn solo_auto_laika_host_transfer_and_invalid_frame_resilience() {
         max_rooms: 4,
         tick_hz: 50,
         verbose: false,
+        ..ServerConfig::default()
     })
     .await
     .expect("start_server failed");
@@ -778,4 +790,575 @@ fn headless_8p_and_16p_server_tick_performance_and_bandwidth() {
             "{tank_count}P average TickBroadcast size {avg_bytes:.1}B unexpectedly large!"
         );
     }
+}
+
+// ============================================================================
+// HTTP/1.1 REST API + Dual-Protocol + Delay Queue Integration Tests
+// ============================================================================
+
+struct RawHttpResponse {
+    status: u16,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+async fn send_raw_http(addr: std::net::SocketAddr, request: &str) -> RawHttpResponse {
+    let stream = timeout(Duration::from_secs(5), TcpStream::connect(addr))
+        .await
+        .expect("http connect timeout")
+        .expect("http connect failed");
+
+    let mut data = request.as_bytes();
+    while !data.is_empty() {
+        stream.writable().await.expect("http writable failed");
+        match stream.try_write(data) {
+            Ok(0) => panic!("http write returned 0"),
+            Ok(n) => data = &data[n..],
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => panic!("http write failed: {e}"),
+        }
+    }
+
+    let mut raw = Vec::new();
+    let mut tmp = [0u8; 4096];
+    timeout(Duration::from_secs(5), async {
+        loop {
+            stream.readable().await.expect("http readable failed");
+            match stream.try_read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&tmp[..n]),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("http read failed: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("http read timed out");
+
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("missing CRLFCRLF in HTTP response");
+    let head = std::str::from_utf8(&raw[..split]).expect("non-UTF-8 HTTP response headers");
+    let body = String::from_utf8_lossy(&raw[split + 4..]).into_owned();
+
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().expect("missing HTTP status line");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("missing status code")
+        .parse()
+        .expect("invalid status code");
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    RawHttpResponse {
+        status,
+        headers,
+        body,
+    }
+}
+
+fn make_temp_data_dir(label: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!(
+        "tank_server_test_{label}_{}_{}_{}",
+        std::process::id(),
+        nanos,
+        seq
+    ));
+    fs::create_dir_all(&dir).expect("create temp data dir");
+    dir
+}
+
+#[tokio::test]
+async fn http_api_serves_health_ladder_replays_and_cors_on_same_port_as_websocket() {
+    let data_dir = make_temp_data_dir("dual_port");
+    let replay_dir = data_dir.join("replays");
+    fs::create_dir_all(&replay_dir).expect("create replay_dir");
+
+    // Pre-populate a valid .ttrep file before server startup to verify disk discovery.
+    let mut pre_replay = ArenaReplay::new(
+        4242,
+        2,
+        MazeOptions::for_arena(2),
+        vec!["AlphaBot".into(), "BetaBot".into()],
+    );
+    pre_replay.push_tick(&[
+        TankInput {
+            forward: true,
+            ..TankInput::default()
+        },
+        TankInput {
+            right: true,
+            fire: true,
+            ..TankInput::default()
+        },
+    ]);
+    let pre_path = replay_dir.join("preexisting_match_01.ttrep");
+    pre_replay
+        .save_to_file(&pre_path)
+        .expect("save pre-existing replay");
+
+    let server = start_server(ServerConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        max_rooms: 8,
+        tick_hz: 100,
+        verbose: false,
+        data_dir: Some(data_dir.clone()),
+        record_replays: true,
+    })
+    .await
+    .expect("start_server failed");
+    let addr = server.local_addr();
+    let ws_url = server.ws_url();
+
+    // 1. OPTIONS preflight CORS check (`OPTIONS *` and `OPTIONS /api/ladder`).
+    for target in ["*", "/api/ladder"] {
+        let opt = send_raw_http(
+            addr,
+            &format!("OPTIONS {target} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(opt.status, 204);
+        assert_eq!(
+            opt.headers.get("access-control-allow-origin").map(String::as_str),
+            Some("*")
+        );
+        assert_eq!(
+            opt.headers.get("access-control-allow-methods").map(String::as_str),
+            Some("GET, POST, OPTIONS")
+        );
+        assert_eq!(
+            opt.headers.get("access-control-allow-headers").map(String::as_str),
+            Some("Content-Type")
+        );
+    }
+
+    // 2. GET /api/health before any WebSocket room exists.
+    let health = send_raw_http(addr, "GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(health.status, 200);
+    assert_eq!(
+        health
+            .headers
+            .get("access-control-allow-origin")
+            .map(String::as_str),
+        Some("*")
+    );
+    let health_json: serde_json::Value =
+        serde_json::from_str(&health.body).expect("parse health JSON");
+    assert_eq!(health_json["ok"], true);
+    assert_eq!(health_json["rooms"], 0);
+    assert_eq!(health_json["replays"], 1);
+
+    // 3. Connect a WebSocket client on the EXACT same port and start a live match.
+    let mut ws = connect_client(&ws_url).await;
+    send_msg(
+        &mut ws,
+        &ClientMsg::JoinRoom {
+            room_id: "dual-room".into(),
+            player_name: "DualPlayer".into(),
+            role: SeatRole::Human,
+            preferred_team: None,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut ws, |m| matches!(m, ServerMsg::Welcome { .. }).then_some(())).await;
+    send_msg(
+        &mut ws,
+        &ClientMsg::HostCommand(HostAction::StartMatch { seed: Some(1337) }),
+    )
+    .await;
+    let _ = recv_until(&mut ws, |m| matches!(m, ServerMsg::MatchStart(_)).then_some(())).await;
+    // Wait for at least 5 ticks so the auto-recorder accumulates frames.
+    let _ = recv_until(&mut ws, |m| match m {
+        ServerMsg::TickBroadcast(f) if f.tick >= 5 => Some(f.tick),
+        _ => None,
+    })
+    .await;
+
+    // Simultaneous HTTP health check while WebSocket room is actively ticking!
+    let health_live =
+        send_raw_http(addr, "GET /api/health HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(health_live.status, 200);
+    let health_live_json: serde_json::Value =
+        serde_json::from_str(&health_live.body).expect("parse live health JSON");
+    assert_eq!(health_live_json["rooms"], 1);
+
+    // 4. GET /api/ladder (full + filtered by ?track=code-bot-ffa).
+    let ladder_all =
+        send_raw_http(addr, "GET /api/ladder HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(ladder_all.status, 200);
+    let snap_all: LadderSnapshot =
+        serde_json::from_str(&ladder_all.body).expect("parse LadderSnapshot");
+    assert!(snap_all.players.len() >= 4);
+
+    let ladder_ffa = send_raw_http(
+        addr,
+        "GET /api/ladder?track=code-bot-ffa HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    assert_eq!(ladder_ffa.status, 200);
+    let snap_ffa: LadderSnapshot =
+        serde_json::from_str(&ladder_ffa.body).expect("parse filtered LadderSnapshot");
+    assert!(!snap_ffa.players.is_empty());
+    assert!(snap_ffa
+        .players
+        .iter()
+        .all(|p| p.track == TrackId::CodeBotFfa));
+    assert!(snap_ffa
+        .recent_matches
+        .iter()
+        .all(|m| m.track == TrackId::CodeBotFfa));
+
+    // 5. GET /api/replays & GET /api/replays/<id> for pre-existing replay.
+    let replays_resp =
+        send_raw_http(addr, "GET /api/replays HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+    assert_eq!(replays_resp.status, 200);
+    let summaries: Vec<ReplaySummary> =
+        serde_json::from_str(&replays_resp.body).expect("parse ReplaySummary list");
+    assert!(summaries.iter().any(|r| r.id == "preexisting_match_01"));
+
+    let raw_rep = send_raw_http(
+        addr,
+        "GET /api/replays/preexisting_match_01 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    assert_eq!(raw_rep.status, 200);
+    assert_eq!(
+        raw_rep.headers.get("content-type").map(String::as_str),
+        Some("text/plain; charset=utf-8")
+    );
+    assert!(raw_rep.body.starts_with("TTREP_V1"));
+    assert!(raw_rep.body.contains("bots=AlphaBot,BetaBot"));
+
+    // 6. Strict path traversal rejection (400 Bad Request) & missing replay (404 Not Found).
+    for bad_path in [
+        "/api/replays/../ladder.json",
+        "/api/replays/..%2Fladder",
+        "/api/replays/a/b",
+        "/api/replays/preexisting_match_01.ttrep",
+    ] {
+        let bad = send_raw_http(
+            addr,
+            &format!("GET {bad_path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(
+            bad.status, 400,
+            "path traversal / invalid id '{bad_path}' must return 400"
+        );
+        assert_eq!(
+            bad.headers.get("access-control-allow-origin").map(String::as_str),
+            Some("*")
+        );
+    }
+
+    let missing = send_raw_http(
+        addr,
+        "GET /api/replays/nonexistent_replay_404 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await;
+    assert_eq!(missing.status, 404);
+
+    // 7. Disconnect WS client -> room closes and auto-persists its recorded .ttrep replay!
+    drop(ws);
+    let mut recorded_id: Option<String> = None;
+    for _ in 0..40 {
+        let resp =
+            send_raw_http(addr, "GET /api/replays HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        let list: Vec<ReplaySummary> =
+            serde_json::from_str(&resp.body).expect("parse replays after disconnect");
+        if let Some(found) = list.first().filter(|r| r.id.starts_with("dual-room_r1_")) {
+            recorded_id = Some(found.id.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let rec_id = recorded_id.expect("auto-recorded room replay should appear newest-first on GET /api/replays");
+    let rec_body = send_raw_http(
+        addr,
+        &format!("GET /api/replays/{rec_id} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(rec_body.status, 200);
+    assert!(rec_body.body.starts_with("TTREP_V1"));
+    assert!(rec_body.body.contains("DualPlayer"));
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn http_api_verify_replay_endpoint_handles_json_post() {
+    let data_dir = make_temp_data_dir("verify_post");
+    let server = start_server(ServerConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        max_rooms: 4,
+        tick_hz: 50,
+        verbose: false,
+        data_dir: Some(data_dir.clone()),
+        record_replays: false,
+    })
+    .await
+    .expect("start_server failed");
+    let addr = server.local_addr();
+
+    // 1. Valid JSON VerifyReplayRequest -> 200 OK with well-formed VerifyReplayResponse JSON.
+    let sample_ttrep = "\
+TTREP_V1\n\
+seed=20260401\n\
+tanks=2\n\
+maze=10x8:1\n\
+bots=BotA,BotB\n\
+hex=01020102\n";
+    let req_payload = VerifyReplayRequest {
+        track: TrackId::CodeBotFfa,
+        ttrep_text: sample_ttrep.to_string(),
+        claimed_checksum: None,
+        record_to_ladder: true,
+        replay_name: Some("uploaded_match_01".to_string()),
+    };
+    let req_body = serde_json::to_string(&req_payload).expect("serialize VerifyReplayRequest");
+    let raw_req = format!(
+        "POST /api/verify-replay HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         \r\n\
+         {}",
+        req_body.len(),
+        req_body
+    );
+    let resp = send_raw_http(addr, &raw_req).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(
+        resp.headers
+            .get("access-control-allow-origin")
+            .map(String::as_str),
+        Some("*")
+    );
+    let parsed: VerifyReplayResponse =
+        serde_json::from_str(&resp.body).expect("parse VerifyReplayResponse JSON");
+    if parsed.verification.valid {
+        assert!(parsed.recorded_match.is_some());
+        let saved_id = parsed
+            .replay_id
+            .as_deref()
+            .expect("valid recorded replay must return replay_id");
+        let fetch = send_raw_http(
+            addr,
+            &format!("GET /api/replays/{saved_id} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(fetch.status, 200);
+        assert_eq!(fetch.body, sample_ttrep);
+    } else {
+        assert!(parsed.recorded_match.is_none());
+        assert!(parsed.replay_id.is_none());
+    }
+
+    // 2. Deliberately invalid replay text -> 200 OK with valid=false and no ladder mutation.
+    let bad_payload = VerifyReplayRequest {
+        track: TrackId::CodeBotFfa,
+        ttrep_text: "NOT_A_TTREP_FILE".to_string(),
+        claimed_checksum: Some("deadbeef".to_string()),
+        record_to_ladder: true,
+        replay_name: None,
+    };
+    let bad_body = serde_json::to_string(&bad_payload).expect("serialize bad request");
+    let bad_req = format!(
+        "POST /api/verify-replay HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         \r\n\
+         {}",
+        bad_body.len(),
+        bad_body
+    );
+    let bad_resp = send_raw_http(addr, &bad_req).await;
+    assert_eq!(bad_resp.status, 200);
+    let bad_parsed: VerifyReplayResponse =
+        serde_json::from_str(&bad_resp.body).expect("parse invalid VerifyReplayResponse JSON");
+    assert!(!bad_parsed.verification.valid);
+    assert!(bad_parsed.recorded_match.is_none());
+    assert!(bad_parsed.replay_id.is_none());
+
+    // 3. Malformed JSON -> 400 Bad Request cleanly.
+    let malformed = "{not valid json";
+    let malformed_req = format!(
+        "POST /api/verify-replay HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         \r\n\
+         {}",
+        malformed.len(),
+        malformed
+    );
+    let malformed_resp = send_raw_http(addr, &malformed_req).await;
+    assert_eq!(malformed_resp.status, 400);
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn room_delay_ticks_buffers_inputs_cleanly() {
+    // Part 1: Deterministic unit verification of exact 3-tick FIFO input delay on ActiveMatch.
+    let maze = MazeOptions::for_arena(2);
+    let options = BattleOptions::arena(2);
+    let participants = vec![
+        ("HumanA".to_string(), None, false, Some(1)),
+        ("HumanB".to_string(), None, false, Some(2)),
+    ];
+    let mut active =
+        ActiveMatch::new(20261204, maze, options, 3, participants).expect("ActiveMatch::new");
+    assert_eq!(active.delay_ticks(), 3);
+
+    let mut mirror = Battle::new_random_round_with_options(2, options, Some(maze), 20261204)
+        .expect("mirror init");
+
+    let fwd = encode_input_byte(TankInput {
+        forward: true,
+        ..TankInput::default()
+    });
+    let left_fire = encode_input_byte(TankInput {
+        left: true,
+        fire: true,
+        ..TankInput::default()
+    });
+
+    // At tick 0, submit `fwd` for slot 0 -> must take effect at pre_tick=3 (output tick 4).
+    active.set_client_input(0, fwd);
+
+    for step_idx in 1..=25u64 {
+        if step_idx == 2 {
+            // At pre_tick=1 (after tick 1), submit `left_fire` -> must take effect at pre_tick=4 (output tick 5).
+            active.set_client_input(0, left_fire);
+        }
+        let out = active.step_tick().expect("step_tick");
+        assert_eq!(out.tick, step_idx);
+        match step_idx {
+            1..=3 => assert_eq!(
+                out.inputs[0], 0,
+                "tick {step_idx} must still have neutral input due to delay_ticks=3"
+            ),
+            4 => assert_eq!(
+                out.inputs[0], fwd,
+                "tick 4 must apply the input submitted at tick 0"
+            ),
+            5..=25 => assert_eq!(
+                out.inputs[0], left_fire,
+                "tick {step_idx} must apply and hold the input submitted at tick 1"
+            ),
+            _ => unreachable!(),
+        }
+        let decoded: Vec<TankInput> = out.inputs.iter().copied().map(decode_input_byte).collect();
+        mirror.step(&decoded).expect("mirror step");
+        if step_idx == 25 {
+            assert_eq!(
+                out.server_checksum,
+                Some(mirror.state_checksum()),
+                "delayed room must remain 100% deterministic with zero desync"
+            );
+        }
+    }
+
+    // Part 2: End-to-end WebSocket room configured with `delay_ticks = 3` stays bit-identical!
+    let server = start_server(ServerConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        max_rooms: 4,
+        tick_hz: 100,
+        verbose: false,
+        ..ServerConfig::default()
+    })
+    .await
+    .expect("start_server failed");
+    let url = server.ws_url();
+
+    let mut client = connect_client(&url).await;
+    send_msg(
+        &mut client,
+        &ClientMsg::JoinRoom {
+            room_id: "delay-room".into(),
+            player_name: "DelayedHuman".into(),
+            role: SeatRole::Human,
+            preferred_team: None,
+        },
+    )
+    .await;
+    let _ = recv_until(&mut client, |m| matches!(m, ServerMsg::Welcome { .. }).then_some(())).await;
+
+    let mut cfg = RoomConfig::default();
+    cfg.delay_ticks = 3;
+    send_msg(&mut client, &ClientMsg::HostCommand(HostAction::SetConfig(cfg))).await;
+    let applied_delay = recv_until(&mut client, |m| match m {
+        ServerMsg::LobbyUpdate { config, .. } if config.delay_ticks == 3 => Some(config.delay_ticks),
+        _ => None,
+    })
+    .await;
+    assert_eq!(applied_delay, 3);
+
+    send_msg(
+        &mut client,
+        &ClientMsg::HostCommand(HostAction::StartMatch { seed: Some(8888) }),
+    )
+    .await;
+    let start_info = recv_until(&mut client, |m| match m {
+        ServerMsg::MatchStart(info) => Some(info),
+        _ => None,
+    })
+    .await;
+
+    let mut ws_mirror = Battle::new_random_round_with_options(
+        usize::from(start_info.tank_count),
+        start_info.options,
+        Some(start_info.maze),
+        start_info.seed,
+    )
+    .expect("ws_mirror init");
+
+    // Send an input immediately; it will be buffered by 3 ticks and applied cleanly without desync.
+    send_msg(
+        &mut client,
+        &ClientMsg::InputTick {
+            tick: 1,
+            input_byte: fwd,
+            ping: None,
+            client_checksum: None,
+        },
+    )
+    .await;
+
+    for expected_tick in 1..=25u64 {
+        let frame = recv_until(&mut client, |m| match m {
+            ServerMsg::TickBroadcast(f) => Some(f),
+            _ => None,
+        })
+        .await;
+        assert_eq!(frame.tick, expected_tick);
+        let decoded: Vec<TankInput> = frame.inputs.iter().copied().map(decode_input_byte).collect();
+        ws_mirror.step(&decoded).expect("ws_mirror step");
+        if expected_tick == 25 {
+            assert_eq!(
+                frame.server_checksum,
+                Some(ws_mirror.state_checksum()),
+                "WebSocket room with delay_ticks=3 must match server_checksum at tick 25"
+            );
+        }
+    }
+
+    server.shutdown().await;
 }

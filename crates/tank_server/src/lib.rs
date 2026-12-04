@@ -1,12 +1,15 @@
-//! Lightweight multi-room WebSocket server for deterministic TankTrouble Arena matches.
+//! Lightweight multi-room WebSocket + HTTP/1.1 REST API server for deterministic
+//! TankTrouble Arena matches, ladder snapshots, and `.ttrep` replay hosting.
 
 #![forbid(unsafe_code)]
 
+pub mod http_api;
 pub mod room;
 
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use futures_util::{SinkExt, StreamExt};
@@ -17,18 +20,23 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::http_api::{handle_http_connection, peek_is_websocket, ReplayHub};
 use crate::room::{spawn_room, ClientSender, RoomCommand, RoomHandle};
 
 /// Bounded per-client outbound message queue depth so a slow client never stalls a room.
 const CLIENT_OUTBOUND_QUEUE: usize = 256;
 
-/// Runtime configuration for the TankTrouble WebSocket server.
+/// Runtime configuration for the TankTrouble WebSocket + HTTP API server.
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub bind_addr: String,
     pub max_rooms: usize,
     pub tick_hz: u32,
     pub verbose: bool,
+    /// Optional directory for `ladder.json` and `replays/*.ttrep`. `None` uses in-memory storage.
+    pub data_dir: Option<PathBuf>,
+    /// Enable automatic `.ttrep` replay recording when room rounds complete or matches end.
+    pub record_replays: bool,
 }
 
 impl Default for ServerConfig {
@@ -38,13 +46,16 @@ impl Default for ServerConfig {
             max_rooms: 64,
             tick_hz: TICK_HZ,
             verbose: true,
+            data_dir: None,
+            record_replays: false,
         }
     }
 }
 
-/// Handle to a running background WebSocket server (ideal for integration tests).
+/// Handle to a running background server (ideal for integration tests).
 pub struct RunningServer {
     local_addr: SocketAddr,
+    hub: Arc<ReplayHub>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: Option<JoinHandle<()>>,
 }
@@ -56,6 +67,14 @@ impl RunningServer {
 
     pub fn ws_url(&self) -> String {
         format!("ws://{}", self.local_addr)
+    }
+
+    pub fn http_url(&self) -> String {
+        format!("http://{}", self.local_addr)
+    }
+
+    pub fn hub(&self) -> Arc<ReplayHub> {
+        Arc::clone(&self.hub)
     }
 
     /// Gracefully stop accepting new connections and wait for the accept loop to exit.
@@ -86,10 +105,11 @@ struct RegistryState {
 struct RoomRegistry {
     config: ServerConfig,
     state: Mutex<RegistryState>,
+    hub: Arc<ReplayHub>,
 }
 
 impl RoomRegistry {
-    fn new(config: ServerConfig) -> Arc<Self> {
+    fn new(config: ServerConfig, hub: Arc<ReplayHub>) -> Arc<Self> {
         Arc::new(Self {
             config,
             state: Mutex::new(RegistryState {
@@ -97,7 +117,14 @@ impl RoomRegistry {
                 next_client_id: 1,
                 next_generation: 1,
             }),
+            hub,
         })
+    }
+
+    fn active_room_count(&self) -> usize {
+        let mut guard = self.state.lock().expect("registry mutex poisoned");
+        guard.rooms.retain(|_, handle| !handle.is_closed());
+        guard.rooms.len()
     }
 
     fn alloc_client_id(&self) -> u32 {
@@ -149,6 +176,8 @@ impl RoomRegistry {
             generation,
             self.config.tick_hz,
             self.config.verbose,
+            self.config.record_replays,
+            Some(Arc::clone(&self.hub)),
             cleanup,
         );
         guard.rooms.insert(room_id.to_string(), handle.clone());
@@ -156,16 +185,21 @@ impl RoomRegistry {
     }
 }
 
-/// Bind and start the WebSocket server in a background Tokio task.
+/// Bind and start the dual HTTP/1.1 + WebSocket server in a background Tokio task.
 pub async fn start_server(config: ServerConfig) -> io::Result<RunningServer> {
     let listener = TcpListener::bind(&config.bind_addr).await?;
     let local_addr = listener.local_addr()?;
-    let registry = RoomRegistry::new(config.clone());
+    let hub = Arc::new(ReplayHub::new(config.data_dir.clone()));
+    let registry = RoomRegistry::new(config.clone(), Arc::clone(&hub));
 
     if config.verbose {
+        let data_label = config
+            .data_dir
+            .as_ref()
+            .map_or_else(|| "<in-memory>".to_string(), |p| p.display().to_string());
         eprintln!(
-            "[tank_server] listening on ws://{} (max_rooms={}, tick_hz={}Hz)",
-            local_addr, config.max_rooms, config.tick_hz
+            "[tank_server] listening on http://{0} & ws://{0} (max_rooms={1}, tick_hz={2}Hz, data_dir={3}, record_replays={4})",
+            local_addr, config.max_rooms, config.tick_hz, data_label, config.record_replays
         );
     }
 
@@ -201,12 +235,13 @@ pub async fn start_server(config: ServerConfig) -> io::Result<RunningServer> {
 
     Ok(RunningServer {
         local_addr,
+        hub,
         shutdown_tx: Some(shutdown_tx),
         join_handle: Some(join_handle),
     })
 }
 
-/// Run the WebSocket server in the foreground until the task is cancelled.
+/// Run the WebSocket + HTTP API server in the foreground until the task is cancelled.
 pub async fn run_server(config: ServerConfig) -> io::Result<()> {
     let mut server = start_server(config).await?;
     if let Some(handle) = server.join_handle.take() {
@@ -216,6 +251,35 @@ pub async fn run_server(config: ServerConfig) -> io::Result<()> {
 }
 
 async fn handle_connection(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    registry: Arc<RoomRegistry>,
+) {
+    match peek_is_websocket(&stream).await {
+        Ok(None) => return,
+        Ok(Some(true)) => handle_ws_connection(stream, peer_addr, registry).await,
+        Ok(Some(false)) => {
+            let reg_for_count = Arc::clone(&registry);
+            let hub = Arc::clone(&registry.hub);
+            let verbose = registry.config.verbose;
+            handle_http_connection(
+                stream,
+                peer_addr,
+                hub,
+                move || reg_for_count.active_room_count(),
+                verbose,
+            )
+            .await;
+        }
+        Err(err) => {
+            if registry.config.verbose {
+                eprintln!("[tank_server] peek failed from {peer_addr}: {err}");
+            }
+        }
+    }
+}
+
+async fn handle_ws_connection(
     stream: TcpStream,
     peer_addr: SocketAddr,
     registry: Arc<RoomRegistry>,

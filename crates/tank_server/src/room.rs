@@ -2,19 +2,24 @@
 //! `LaikaBot` execution, team-isolated tactical ping routing, and desync self-healing.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tank_ai::{LaikaBot, WorldThreats};
+use tank_arena::replay_io::ArenaReplay;
 use tank_core::{
-    Battle, BattleOptions, Hit, MazeOptions, RenderSnapshot, TankInput, TeamPing, TeamPingBoard,
-    TeamPingKind, MAX_TANKS,
+    Battle, BattleOptions, Hit, MazeOptions, RenderSnapshot, RoundPhase, TankInput, TeamPing,
+    TeamPingBoard, TeamPingKind, MAX_TANKS,
 };
+use tank_ladder::TrackId;
 use tank_net::{
     decode_input_byte, encode_input_byte, HostAction, LobbySeat, MatchStartInfo, NetPing,
     RoomConfig, SeatRole, ServerMsg, TickFrame,
 };
 use tokio::sync::mpsc;
 use tokio::time::{self, MissedTickBehavior};
+
+use crate::http_api::{sanitize_id_segment, ReplayHub};
 
 /// Maximum number of recent `(tick, state_checksum)` entries kept for desync detection.
 const CHECKSUM_HISTORY_CAPACITY: usize = 64;
@@ -170,6 +175,8 @@ pub struct TickStepOutput {
     pub inputs: Vec<u8>,
     pub raw_pings: Vec<NetPing>,
     pub server_checksum: Option<u64>,
+    pub latest_checksum: u64,
+    pub round_completed: bool,
 }
 
 /// Self-contained deterministic match simulation state (usable both inside the live
@@ -190,6 +197,9 @@ pub struct ActiveMatch {
     pending_client_pings: Vec<NetPing>,
     last_ping_tick: Vec<Option<u64>>,
     checksum_history: VecDeque<(u64, u64)>,
+    track: TrackId,
+    replay: Option<ArenaReplay>,
+    last_persisted_ticks: usize,
 }
 
 impl ActiveMatch {
@@ -261,7 +271,55 @@ impl ActiveMatch {
             pending_client_pings: Vec::new(),
             last_ping_tick: vec![None; tank_count],
             checksum_history,
+            track: TrackId::CodeBotFfa,
+            replay: None,
+            last_persisted_ticks: 0,
         })
+    }
+
+    /// Enable tick-by-tick `.ttrep` replay recording on this active match.
+    pub fn with_replay_recording(mut self, track: TrackId) -> Self {
+        let teams: Vec<Option<u8>> = self.slots.iter().map(|s| s.team).collect();
+        let replay = ArenaReplay::new(
+            self.start_info.seed,
+            self.slots.len(),
+            self.start_info.maze,
+            self.start_info.bot_names.clone(),
+        )
+        .with_teams(&teams)
+        .with_battle_options(&self.start_info.options);
+        self.track = track;
+        self.replay = Some(replay);
+        self.last_persisted_ticks = 0;
+        self
+    }
+
+    pub fn delay_ticks(&self) -> u8 {
+        self.delay_ticks
+    }
+
+    pub fn track(&self) -> TrackId {
+        self.track
+    }
+
+    pub fn latest_checksum(&self) -> u64 {
+        self.render_snapshot.state_checksum()
+    }
+
+    pub fn replay(&self) -> Option<&ArenaReplay> {
+        self.replay.as_ref()
+    }
+
+    pub fn has_unpersisted_replay_ticks(&self) -> bool {
+        self.replay
+            .as_ref()
+            .is_some_and(|r| r.tick_count() > self.last_persisted_ticks)
+    }
+
+    pub fn mark_replay_persisted(&mut self) {
+        if let Some(r) = &self.replay {
+            self.last_persisted_ticks = r.tick_count();
+        }
     }
 
     pub fn tank_count(&self) -> usize {
@@ -289,7 +347,14 @@ impl ActiveMatch {
         } else {
             let apply_tick = self.battle.tick().saturating_add(u64::from(self.delay_ticks));
             let queue = &mut self.delayed_inputs[slot];
-            if queue.len() >= 32 {
+            if let Some(back) = queue.back_mut() {
+                if back.0 == apply_tick {
+                    back.1 = sanitized;
+                    return;
+                }
+            }
+            let max_depth = usize::from(self.delay_ticks).saturating_add(2).max(4);
+            while queue.len() >= max_depth {
                 queue.pop_front();
             }
             queue.push_back((apply_tick, sanitized));
@@ -424,6 +489,7 @@ impl ActiveMatch {
     pub fn step_tick(&mut self) -> Result<TickStepOutput, String> {
         let pre_tick = self.battle.tick();
         let pre_round = self.battle.round_number();
+        let pre_phase = self.battle.phase();
         self.ping_board.sync(pre_round, pre_tick);
 
         // Apply any delayed inputs scheduled for `pre_tick`.
@@ -513,6 +579,14 @@ impl ActiveMatch {
             .step_into(&tank_inputs, &mut self.hits_buf)
             .map_err(|e| format!("battle step failed: {e}"))?;
 
+        if let Some(replay) = self.replay.as_mut() {
+            let frame_index = replay.tick_count();
+            for &net_ping in &tick_pings {
+                replay.push_ping(frame_index, TeamPing::from(net_ping));
+            }
+            replay.frames.extend_from_slice(&input_bytes);
+        }
+
         self.battle.snapshot_into(&mut self.render_snapshot);
         self.ping_board.sync(self.battle.round_number(), new_tick);
 
@@ -522,6 +596,9 @@ impl ActiveMatch {
         }
         self.checksum_history.push_back((new_tick, checksum));
 
+        let post_phase = self.battle.phase();
+        let round_completed = !matches!(pre_phase, RoundPhase::Frozen { .. })
+            && matches!(post_phase, RoundPhase::Frozen { .. });
         let server_checksum = (new_tick % CHECKSUM_BROADCAST_INTERVAL == 0).then_some(checksum);
 
         Ok(TickStepOutput {
@@ -529,6 +606,8 @@ impl ActiveMatch {
             inputs: input_bytes,
             raw_pings: tick_pings,
             server_checksum,
+            latest_checksum: checksum,
+            round_completed,
         })
     }
 }
@@ -547,10 +626,18 @@ struct RoomState {
     match_counter: u64,
     tick_interval: Duration,
     verbose: bool,
+    record_replays: bool,
+    replay_hub: Option<Arc<ReplayHub>>,
 }
 
 impl RoomState {
-    fn new(room_id: String, tick_hz: u32, verbose: bool) -> Self {
+    fn new(
+        room_id: String,
+        tick_hz: u32,
+        verbose: bool,
+        record_replays: bool,
+        replay_hub: Option<Arc<ReplayHub>>,
+    ) -> Self {
         let config = RoomConfig::default();
         let seats = (0..config.max_tanks).map(SeatEntry::empty).collect();
         let clamped_hz = tick_hz.max(1);
@@ -565,6 +652,48 @@ impl RoomState {
             match_counter: 0,
             tick_interval,
             verbose,
+            record_replays,
+            replay_hub,
+        }
+    }
+
+    fn persist_active_replay(&mut self, reason: &str) {
+        if !self.record_replays {
+            return;
+        }
+        let Some(hub) = self.replay_hub.as_ref().cloned() else {
+            return;
+        };
+        let Some(active) = self.active_match.as_mut() else {
+            return;
+        };
+        if !active.has_unpersisted_replay_ticks() {
+            return;
+        }
+        let room_seg = sanitize_id_segment(&self.room_id, "room", 32);
+        let round = active.battle.round_number();
+        let checksum_hex = format!("{:016x}", active.latest_checksum());
+        let replay_id = format!("{room_seg}_r{round}_{checksum_hex}");
+        let scores = active.battle.scores().to_vec();
+        let track = active.track();
+
+        let save_res = active.replay().map(|replay| {
+            hub.store_arena_replay(replay_id.clone(), track, scores, checksum_hex, replay)
+        });
+        match save_res {
+            Some(Ok(summary)) => {
+                active.mark_replay_persisted();
+                self.log(&format!(
+                    "persisted replay '{}' ({} ticks, {} bytes, reason={reason})",
+                    summary.filename, summary.total_ticks, summary.bytes
+                ));
+            }
+            Some(Err(err)) => {
+                self.log(&format!(
+                    "failed to persist replay '{replay_id}' (reason={reason}): {err}"
+                ));
+            }
+            None => {}
         }
     }
 
@@ -806,6 +935,7 @@ impl RoomState {
                 self.start_match(client_id, seed);
             }
             HostAction::RestartRound => {
+                self.persist_active_replay("restart_round");
                 let (tick, round, state_bytes) = {
                     let Some(active) = self.active_match.as_mut() else {
                         self.send_error(client_id, 409, "no active match to restart");
@@ -839,6 +969,7 @@ impl RoomState {
     }
 
     fn start_match(&mut self, requester_id: u32, seed: Option<u64>) {
+        self.persist_active_replay("match_replaced");
         let occupied_count = self.seats.iter().filter(|s| s.occupant.is_some()).count();
         if occupied_count == 0 {
             self.send_error(requester_id, 400, "need at least 1 seated player to start match");
@@ -865,6 +996,7 @@ impl RoomState {
         }
 
         let mut participants = Vec::new();
+        let mut participant_roles = Vec::new();
         let mut client_to_match_slot: HashMap<u32, u8> = HashMap::new();
         for seat in &self.seats {
             let Some(occupant) = &seat.occupant else {
@@ -872,11 +1004,13 @@ impl RoomState {
             };
             let match_slot = participants.len() as u8;
             match occupant {
-                SeatOccupant::Client { client_id, .. } => {
+                SeatOccupant::Client { client_id, role } => {
                     client_to_match_slot.insert(*client_id, match_slot);
+                    participant_roles.push(*role);
                     participants.push((seat.name.clone(), seat.team, false, Some(*client_id)));
                 }
                 SeatOccupant::ServerLaika => {
+                    participant_roles.push(SeatRole::ServerLaika);
                     participants.push((seat.name.clone(), seat.team, true, None));
                 }
             }
@@ -913,7 +1047,9 @@ impl RoomState {
             nanos ^ self.match_counter.wrapping_mul(0x9E37_79B9_7F4A_7C15)
         });
 
-        let active = match ActiveMatch::new(
+        let track = infer_room_track(&options.teams[..tank_count], &participant_roles, self.config.delay_ticks);
+
+        let mut active = match ActiveMatch::new(
             actual_seed,
             maze,
             options,
@@ -926,6 +1062,9 @@ impl RoomState {
                 return;
             }
         };
+        if self.record_replays {
+            active = active.with_replay_recording(track);
+        }
 
         for client in self.clients.values_mut() {
             client.match_slot = client_to_match_slot.get(&client.client_id).copied();
@@ -1098,6 +1237,8 @@ impl RoomState {
             }
         };
 
+        let round_completed = step.round_completed;
+
         if step.raw_pings.is_empty() {
             // Fast path: zero pings this tick, encode once and share across all clients.
             let raw = ServerMsg::TickBroadcast(TickFrame {
@@ -1123,7 +1264,32 @@ impl RoomState {
                 client.sender.send_msg(&frame);
             }
         }
+
+        if round_completed {
+            self.persist_active_replay("round_completed");
+        }
     }
+}
+
+fn infer_room_track(teams: &[Option<u8>], roles: &[SeatRole], delay_ticks: u8) -> TrackId {
+    if teams.iter().any(Option::is_some) {
+        return TrackId::TeamArena;
+    }
+    if delay_ticks > 0 {
+        return TrackId::HumanAiMixed;
+    }
+    let all_human = !roles.is_empty() && roles.iter().all(|&r| r == SeatRole::Human);
+    if all_human {
+        return TrackId::ClassicHuman;
+    }
+    let all_bots = !roles.is_empty()
+        && roles
+            .iter()
+            .all(|&r| matches!(r, SeatRole::BotBridge | SeatRole::ServerLaika));
+    if all_bots {
+        return TrackId::CodeBotFfa;
+    }
+    TrackId::HumanAiMixed
 }
 
 /// Spawn a dedicated asynchronous actor task for a single room.
@@ -1132,13 +1298,21 @@ pub fn spawn_room(
     generation: u64,
     tick_hz: u32,
     verbose: bool,
+    record_replays: bool,
+    replay_hub: Option<Arc<ReplayHub>>,
     on_close: RoomCleanupFn,
 ) -> RoomHandle {
     let (tx, mut rx) = mpsc::unbounded_channel::<RoomCommand>();
     let handle = RoomHandle { generation, tx };
 
     tokio::spawn(async move {
-        let mut state = RoomState::new(room_id.clone(), tick_hz, verbose);
+        let mut state = RoomState::new(
+            room_id.clone(),
+            tick_hz,
+            verbose,
+            record_replays,
+            replay_hub,
+        );
         state.log("room created");
 
         let mut ticker = time::interval(state.tick_interval);
@@ -1177,6 +1351,7 @@ pub fn spawn_room(
             }
         }
 
+        state.persist_active_replay("match_end");
         state.log("room closed (empty)");
         on_close(&room_id, generation);
     });

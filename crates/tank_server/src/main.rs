@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::env;
+use std::path::PathBuf;
 use std::process;
 
 use tank_core::config::TICK_HZ;
@@ -11,7 +12,7 @@ use tank_server::{run_server, ServerConfig};
 
 fn print_usage() {
     println!(
-        "TankTrouble Arena Authoritative WebSocket Server\n\
+        "TankTrouble Arena Authoritative WebSocket + HTTP API Server\n\
          \n\
          USAGE:\n\
              tank_server [OPTIONS]\n\
@@ -20,12 +21,17 @@ fn print_usage() {
              --bind <ADDR>        Listen address (default: 0.0.0.0:{DEFAULT_SERVER_PORT})\n\
              --max-rooms <N>      Maximum concurrent rooms (default: 64)\n\
              --tick-hz <N>        Authoritative simulation tick rate in Hz (default: {TICK_HZ})\n\
+             --data-dir <PATH>    Directory for ladder.json and replays/*.ttrep (default: data/server)\n\
+             --record-replays     Automatically record .ttrep replays on round completion / match end\n\
              -h, --help           Show this help message and exit"
     );
 }
 
 fn parse_args() -> Result<Option<ServerConfig>, String> {
-    let mut cfg = ServerConfig::default();
+    let mut cfg = ServerConfig {
+        data_dir: Some(PathBuf::from("data/server")),
+        ..ServerConfig::default()
+    };
     let mut args = env::args().skip(1);
 
     while let Some(arg) = args.next() {
@@ -63,6 +69,18 @@ fn parse_args() -> Result<Option<ServerConfig>, String> {
                     return Err("--tick-hz must be between 1 and 250".into());
                 }
                 cfg.tick_hz = parsed;
+            }
+            "--data-dir" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--data-dir requires a <PATH> value".to_string())?;
+                if val.trim().is_empty() {
+                    return Err("--data-dir must not be empty".into());
+                }
+                cfg.data_dir = Some(PathBuf::from(val));
+            }
+            "--record-replays" => {
+                cfg.record_replays = true;
             }
             other => {
                 return Err(format!("unknown argument: '{other}' (use --help for usage)"));
