@@ -34,12 +34,18 @@
   };
 
   const PING_STYLE = {
-    focus:        { color: "#ef4444", label: "FOCUS" },
-    hold_line:    { color: "#38bdf8", label: "HOLD" },
-    take_crate:   { color: "#facc15", label: "CRATE" },
-    mine_warning: { color: "#f97316", label: "MINE!" },
-    retreat:      { color: "#c084fc", label: "BACK" },
+    focus:        { color: "#ef4444", icon: "◎", label: "集火" },
+    hold_line:    { color: "#38bdf8", icon: "━", label: "守线" },
+    take_crate:   { color: "#facc15", icon: "◆", label: "抢箱" },
+    mine_warning: { color: "#f97316", icon: "▲", label: "雷区" },
+    retreat:      { color: "#c084fc", icon: "↩", label: "撤退" },
   };
+
+  const PING_DISPLAY_LIFETIME_TICKS = 45;
+  const PING_FADE_OUT_TICKS = 18;
+  const PING_DEDUP_RADIUS_CELLS = 2.2;
+  const PING_MAX_PER_TEAM = 2;
+  const PING_MAX_TOTAL = 4;
 
   const AIRDROP_REWARD_META = {
     laser:          { icon: "L", label: "激光", color: "#ef4444" },
@@ -397,6 +403,7 @@
     // Visual theme, spectator overlay & haptics
     theme: storageGet("tt_visual_theme", "neon"),
     superOverlay: false,
+    showTeamPings: storageGet("tt_show_team_pings", "1") !== "0",
     hapticsEnabled: storageGet("tt_haptics", "1") !== "0",
     localMaxLives: 1,
 
@@ -590,6 +597,16 @@
       e.code === "Space"
     ) {
       e.preventDefault();
+    }
+    if (e.code === "KeyP" && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      state.showTeamPings = !state.showTeamPings;
+      storageSet("tt_show_team_pings", state.showTeamPings ? "1" : "0");
+      showToast(
+        `队内信号显示: ${state.showTeamPings ? "开启" : "关闭"}`,
+        "info",
+        2200
+      );
+      return;
     }
     state.keys.add(e.code);
   });
@@ -2181,6 +2198,80 @@
   }
 
   // ==========================================================================
+  // TeamPing Display Throttling, Spatial/Kind Dedup & Urgency Capping
+  // ==========================================================================
+  function pingUrgency(kind) {
+    if (kind === "focus" || kind === "mine_warning") return 3;
+    if (kind === "take_crate") return 2;
+    return 1;
+  }
+
+  function filterDisplayPings(pings, currentTick, scale) {
+    if (!Array.isArray(pings) || pings.length === 0) return [];
+    const nowTick = Number(currentTick) || 0;
+    const dedupDist = Math.max(0, Number(scale) || 0) * PING_DEDUP_RADIUS_CELLS;
+
+    const fresh = [];
+    for (let i = 0; i < pings.length; i++) {
+      const p = pings[i];
+      if (!p) continue;
+      const pTick = Number(p.tick) || 0;
+      if (pTick > nowTick) continue;
+      if (nowTick - pTick > PING_DISPLAY_LIFETIME_TICKS) continue;
+      fresh.push({ ping: p, tick: pTick, urgency: pingUrgency(p.kind), idx: i });
+    }
+    if (fresh.length === 0) return [];
+
+    // Step 1: newest-first spatial + kind deduplication within the same team
+    fresh.sort((a, b) => {
+      if (b.tick !== a.tick) return b.tick - a.tick;
+      if (b.urgency !== a.urgency) return b.urgency - a.urgency;
+      return b.idx - a.idx;
+    });
+
+    const deduped = [];
+    for (const item of fresh) {
+      const p = item.ping;
+      let duplicate = false;
+      for (const kept of deduped) {
+        const kp = kept.ping;
+        if (kp.team !== p.team) continue;
+        if (kp.kind === p.kind) {
+          duplicate = true;
+          break;
+        }
+        const dist = Math.hypot((kp.x || 0) - (p.x || 0), (kp.y || 0) - (p.y || 0));
+        if (dist <= dedupDist) {
+          duplicate = true;
+          break;
+        }
+      }
+      if (!duplicate) {
+        deduped.push(item);
+      }
+    }
+
+    // Step 2: prioritize highest urgency then newest; cap <= 2 per team and <= 4 total
+    deduped.sort((a, b) => {
+      if (b.urgency !== a.urgency) return b.urgency - a.urgency;
+      if (b.tick !== a.tick) return b.tick - a.tick;
+      return b.idx - a.idx;
+    });
+
+    const teamCounts = new Map();
+    const out = [];
+    for (const item of deduped) {
+      if (out.length >= PING_MAX_TOTAL) break;
+      const teamKey = item.ping.team ?? 0;
+      const count = teamCounts.get(teamKey) || 0;
+      if (count >= PING_MAX_PER_TEAM) continue;
+      teamCounts.set(teamKey, count + 1);
+      out.push(item.ping);
+    }
+    return out;
+  }
+
+  // ==========================================================================
   // DPR-Scaled Responsive Canvas2D Renderer
   // ==========================================================================
   function resizeCanvas() {
@@ -2864,26 +2955,97 @@
       ctx.restore();
     }
 
-    // 13. Pulsing TeamPing Tactical Markers
-    const pulsePhase = (nowMs % 1000) / 1000;
-    for (const p of snap.pings || []) {
-      const style = PING_STYLE[p.kind] || PING_STYLE.focus;
-      const baseR = snap.scale * (0.2 + pulsePhase * 0.35);
-      ctx.save();
-      ctx.strokeStyle = style.color;
-      ctx.globalAlpha = 1 - pulsePhase * 0.75;
-      ctx.lineWidth = Math.max(1.5, snap.scale * 0.04);
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, baseR, 0, Math.PI * 2);
-      ctx.stroke();
+    // 13. Compact Translucent TeamPing Tactical Markers (Press P to toggle)
+    if (state.showTeamPings && Array.isArray(snap.pings) && snap.pings.length > 0) {
+      const visiblePings = filterDisplayPings(snap.pings, snap.tick, snap.scale);
+      const fadeStart = PING_DISPLAY_LIFETIME_TICKS - PING_FADE_OUT_TICKS;
+      const pulsePhase = (nowMs % 900) / 900;
+      const tankById = new Map();
+      for (const tk of snap.tanks || []) {
+        tankById.set(tk.id, tk);
+      }
 
-      ctx.globalAlpha = 0.95;
-      ctx.fillStyle = style.color;
-      ctx.font = `800 ${Math.max(8, snap.scale * 0.18)}px sans-serif`;
-      ctx.textAlign = "center";
-      ctx.textBaseline = "bottom";
-      ctx.fillText(style.label, p.x, p.y - snap.scale * 0.24);
-      ctx.restore();
+      for (let i = visiblePings.length - 1; i >= 0; i--) {
+        const p = visiblePings[i];
+        const age = Math.max(0, (snap.tick || 0) - (p.tick || 0));
+        const fade =
+          age <= fadeStart
+            ? 1
+            : Math.max(0, Math.min(1, (PING_DISPLAY_LIFETIME_TICKS - age) / PING_FADE_OUT_TICKS));
+        if (fade <= 0.01) continue;
+
+        const style = PING_STYLE[p.kind] || PING_STYLE.focus;
+        const accent =
+          p.team && TEAM_COLORS[p.team] ? TEAM_COLORS[p.team].stroke : style.color;
+        const innerR = snap.scale * 0.14;
+        const rippleR = snap.scale * (0.14 + pulsePhase * 0.22);
+
+        ctx.save();
+        // Expanding translucent ripple ring
+        ctx.strokeStyle = accent;
+        ctx.globalAlpha = (1 - pulsePhase) * 0.55 * fade;
+        ctx.lineWidth = Math.max(1.0, snap.scale * 0.024);
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, rippleR, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Crisp inner anchor ring + tiny center dot
+        ctx.globalAlpha = 0.62 * fade;
+        ctx.lineWidth = Math.max(0.9, snap.scale * 0.02);
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, innerR, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.globalAlpha = 0.75 * fade;
+        ctx.fillStyle = accent;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, Math.max(1.5, snap.scale * 0.042), 0, Math.PI * 2);
+        ctx.fill();
+
+        // Subtle focus target line when target tank is alive
+        if (p.kind === "focus" && p.target !== null && p.target !== undefined) {
+          const targetTank = tankById.get(p.target);
+          if (targetTank && targetTank.alive) {
+            const d = Math.hypot(targetTank.x - p.x, targetTank.y - p.y);
+            if (d > snap.scale * 0.35) {
+              ctx.globalAlpha = 0.3 * fade;
+              ctx.strokeStyle = accent;
+              ctx.lineWidth = Math.max(0.8, snap.scale * 0.018);
+              ctx.beginPath();
+              ctx.moveTo(p.x, p.y);
+              ctx.lineTo(targetTank.x, targetTank.y);
+              ctx.stroke();
+            }
+          }
+        }
+
+        // Sleek compact translucent icon + label pill badge
+        const fontSize = Math.max(7, snap.scale * 0.145);
+        ctx.font = `700 ${fontSize}px sans-serif`;
+        const badgeText = `${style.icon || "•"} ${style.label}`;
+        const textW = ctx.measureText(badgeText).width;
+        const barW = Math.max(2, snap.scale * 0.045);
+        const padX = Math.max(3, snap.scale * 0.065);
+        const pillW = barW + textW + padX * 2;
+        const pillH = fontSize * 1.42;
+        const bx = Math.max(2, Math.min(worldW - pillW - 2, p.x - pillW * 0.5));
+        const by = Math.max(2, p.y - innerR - pillH - snap.scale * 0.07);
+
+        ctx.globalAlpha = 0.52 * fade;
+        ctx.fillStyle = "#0f172a";
+        ctx.fillRect(bx, by, pillW, pillH);
+
+        ctx.globalAlpha = 0.8 * fade;
+        ctx.fillStyle = accent;
+        ctx.fillRect(bx, by, barW, pillH);
+
+        ctx.globalAlpha = 0.88 * fade;
+        ctx.fillStyle = "#f8fafc";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(badgeText, bx + barW + padX * 0.8, by + pillH * 0.52);
+        ctx.restore();
+      }
     }
 
     ctx.restore();

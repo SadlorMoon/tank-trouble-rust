@@ -105,6 +105,7 @@ pub struct Frame {
     kill_feed: Vec<KillFeedEntry>,
     camera: SpectatorCamera,
     active_pings: Vec<TeamPing>,
+    show_team_pings: bool,
     theme: VisualTheme,
     theme_toast: Option<(String, u16)>,
     super_overlay: bool,
@@ -160,6 +161,7 @@ impl Frame {
             kill_feed: Vec::new(),
             camera: SpectatorCamera::default(),
             active_pings: Vec::new(),
+            show_team_pings: true,
             theme: VisualTheme::classic_4399(),
             theme_toast: None,
             super_overlay: false,
@@ -268,6 +270,16 @@ impl Frame {
     pub fn set_active_pings(&mut self, pings: &[TeamPing]) {
         self.active_pings.clear();
         self.active_pings.extend_from_slice(pings);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_show_team_pings(&mut self, show: bool) {
+        self.show_team_pings = show;
+    }
+
+    #[allow(dead_code)]
+    pub fn show_team_pings(&self) -> bool {
+        self.show_team_pings
     }
 
     pub fn set_theme(&mut self, theme: VisualTheme) {
@@ -481,7 +493,7 @@ impl Frame {
         );
         let t_hud0 = self.bench_stats.as_ref().map(|_| std::time::Instant::now());
         if self.arena_mode {
-            if self.camera.show_pings && !self.active_pings.is_empty() {
+            if self.show_team_pings && self.camera.show_pings && !self.active_pings.is_empty() {
                 draw_team_pings(
                     scene,
                     world_transform,
@@ -1478,6 +1490,12 @@ fn laika_expression(snapshot: &RenderSnapshot) -> LaikaPose {
     }
 }
 
+pub const PING_DISPLAY_LIFETIME_TICKS: u64 = 45;
+pub const PING_FADE_OUT_TICKS: u64 = 18;
+const PING_DEDUP_RADIUS_CELLS: f64 = 2.2;
+const PING_MAX_PER_TEAM: usize = 2;
+const PING_MAX_TOTAL: usize = 4;
+
 fn team_ping_rgb(team: u8) -> u32 {
     match team {
         1 => 0xEF4444,
@@ -1498,6 +1516,155 @@ fn team_ping_label(kind: TeamPingKind) -> &'static str {
     }
 }
 
+fn team_ping_urgency(kind: TeamPingKind) -> u8 {
+    match kind {
+        TeamPingKind::Focus { .. } | TeamPingKind::MineWarning => 3,
+        TeamPingKind::TakeCrate => 2,
+        TeamPingKind::Retreat | TeamPingKind::HoldLine => 1,
+    }
+}
+
+/// 过滤、去重并限流需要展示在战场上的队内战术信号：
+/// - 仅保留最近 `45` tick（1.8 秒）内的新鲜信号；
+/// - 同队同类型信号，或距离同队已保留更新信号 `<= 2.2 * scale` 的重叠信号，仅保留最新一条；
+/// - 每队最多同时显示 `2` 条（优先紧急度 `Focus`/`MineWarning` > `TakeCrate` > `Retreat`/`HoldLine` 与最新时间），全屏总计 `<= 4` 条。
+pub fn filter_display_pings(
+    pings: &[TeamPing],
+    current_tick: u64,
+    scale: f64,
+) -> Vec<TeamPing> {
+    let dedup_radius = scale.max(0.0) * PING_DEDUP_RADIUS_CELLS;
+
+    let mut fresh: Vec<(usize, TeamPing)> = pings
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, p)| {
+            p.tick <= current_tick && current_tick - p.tick <= PING_DISPLAY_LIFETIME_TICKS
+        })
+        .collect();
+    if fresh.is_empty() {
+        return Vec::new();
+    }
+
+    // 第一步：按最新时间优先（同 tick 按紧急度与提交顺序降序）执行同队同类型 + 空间去重
+    fresh.sort_by(|(idx_a, a), (idx_b, b)| {
+        b.tick
+            .cmp(&a.tick)
+            .then_with(|| team_ping_urgency(b.kind).cmp(&team_ping_urgency(a.kind)))
+            .then_with(|| idx_b.cmp(idx_a))
+    });
+
+    let mut deduped: Vec<(usize, TeamPing)> = Vec::with_capacity(fresh.len());
+    for (idx, cand) in fresh {
+        let is_dup = deduped.iter().any(|(_, kept)| {
+            if kept.team != cand.team {
+                return false;
+            }
+            if kept.kind.as_str() == cand.kind.as_str() {
+                return true;
+            }
+            let dist =
+                (kept.position.x - cand.position.x).hypot(kept.position.y - cand.position.y);
+            dist <= dedup_radius
+        });
+        if !is_dup {
+            deduped.push((idx, cand));
+        }
+    }
+
+    // 第二步：按紧急度优先、最新时间次之，限制每队 <= 2 条且全屏 <= 4 条
+    deduped.sort_by(|(idx_a, a), (idx_b, b)| {
+        team_ping_urgency(b.kind)
+            .cmp(&team_ping_urgency(a.kind))
+            .then_with(|| b.tick.cmp(&a.tick))
+            .then_with(|| idx_b.cmp(idx_a))
+    });
+
+    let mut team_counts: Vec<(u8, usize)> = Vec::new();
+    let mut out = Vec::with_capacity(PING_MAX_TOTAL);
+    for (_, ping) in deduped {
+        if out.len() >= PING_MAX_TOTAL {
+            break;
+        }
+        if let Some((_, count)) = team_counts.iter_mut().find(|(t, _)| *t == ping.team) {
+            if *count >= PING_MAX_PER_TEAM {
+                continue;
+            }
+            *count += 1;
+        } else {
+            team_counts.push((ping.team, 1));
+        }
+        out.push(ping);
+    }
+    out
+}
+
+fn draw_ping_icon(
+    canvas: &mut Canvas<'_>,
+    kind: TeamPingKind,
+    cx: f32,
+    cy: f32,
+    accent: u32,
+    alpha: u8,
+) {
+    let r = 2.4_f32;
+    let stroke = Stroke {
+        width: 1.0,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    match kind {
+        TeamPingKind::Focus { .. } => {
+            if let Some(ring) = PathBuilder::from_circle(cx, cy, r) {
+                canvas.stroke(&ring, accent, alpha, &stroke);
+            }
+            if let Some(dot) = PathBuilder::from_circle(cx, cy, 0.9) {
+                canvas.fill(&dot, accent, alpha);
+            }
+        }
+        TeamPingKind::MineWarning => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx, cy - r);
+            pb.line_to(cx + r, cy + r * 0.85);
+            pb.line_to(cx - r, cy + r * 0.85);
+            pb.close();
+            if let Some(tri) = pb.finish() {
+                canvas.stroke(&tri, accent, alpha, &stroke);
+            }
+        }
+        TeamPingKind::TakeCrate => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx, cy - r);
+            pb.line_to(cx + r, cy);
+            pb.line_to(cx, cy + r);
+            pb.line_to(cx - r, cy);
+            pb.close();
+            if let Some(diamond) = pb.finish() {
+                canvas.fill(&diamond, accent, alpha);
+            }
+        }
+        TeamPingKind::Retreat => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx + r * 0.7, cy - r * 0.8);
+            pb.line_to(cx - r * 0.7, cy);
+            pb.line_to(cx + r * 0.7, cy + r * 0.8);
+            if let Some(chev) = pb.finish() {
+                canvas.stroke(&chev, accent, alpha, &stroke);
+            }
+        }
+        TeamPingKind::HoldLine => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r, cy);
+            pb.line_to(cx + r, cy);
+            if let Some(bar) = pb.finish() {
+                canvas.stroke(&bar, accent, alpha, &stroke);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_team_pings(
     scene: &mut Pixmap,
@@ -1508,22 +1675,29 @@ fn draw_team_pings(
     origin: Point,
     pings: &[TeamPing],
 ) {
+    let tick = snapshot.tick();
+    let visible = filter_display_pings(pings, tick, snapshot.scale());
+    if visible.is_empty() {
+        return;
+    }
     let stage_inv = stage_transform.invert().unwrap_or_default();
     let mut stage_canvas = Canvas {
         scene,
         transform: stage_transform,
     };
-    let tick = snapshot.tick();
-    for ping in pings {
+    let fade_start = PING_DISPLAY_LIFETIME_TICKS - PING_FADE_OUT_TICKS;
+    // 逆序绘制，确保最高优先级 / 最新的信号浮在最上层
+    for ping in visible.iter().rev() {
         let age = tick.saturating_sub(ping.tick);
-        if age > 75 {
-            continue;
-        }
-        let fade = if age < 50 {
+        let fade = if age <= fade_start {
             1.0_f32
         } else {
-            (75 - age) as f32 / 25.0
+            ((PING_DISPLAY_LIFETIME_TICKS.saturating_sub(age)) as f32 / PING_FADE_OUT_TICKS as f32)
+                .clamp(0.0, 1.0)
         };
+        if fade <= 0.01 {
+            continue;
+        }
         let accent = team_ping_rgb(ping.team);
         let mut p = tiny_skia::Point::from_xy(
             (origin.x + ping.position.x) as f32,
@@ -1531,22 +1705,37 @@ fn draw_team_pings(
         );
         world_transform.map_point(&mut p);
         stage_inv.map_point(&mut p);
-        if p.x < ARENA_SIDEBAR_W || p.x > ARENA_STAGE_W - ARENA_SIDEBAR_W || p.y < 0.0 || p.y > ARENA_STAGE_H {
+        if p.x < ARENA_SIDEBAR_W
+            || p.x > ARENA_STAGE_W - ARENA_SIDEBAR_W
+            || p.y < 0.0
+            || p.y > ARENA_STAGE_H
+        {
             continue;
         }
-        let pulse = 7.0 + ((age % 20) as f32) * 0.55;
-        let ring_alpha = ((1.0 - ((age % 20) as f32) / 20.0) * 210.0 * fade) as u8;
-        if let Some(circle) = PathBuilder::from_circle(p.x, p.y, pulse) {
+
+        // 1) 紧凑半透明扩散波纹环 + 细锚点环
+        let ripple_phase = (age % 22) as f32 / 22.0;
+        let ripple_r = 5.0 + ripple_phase * 6.5;
+        let ripple_alpha = ((1.0 - ripple_phase) * 145.0 * fade) as u8;
+        if let Some(circle) = PathBuilder::from_circle(p.x, p.y, ripple_r) {
             let stroke = Stroke {
-                width: 1.8,
+                width: 1.2,
                 ..Stroke::default()
             };
-            stage_canvas.stroke(&circle, accent, ring_alpha, &stroke);
+            stage_canvas.stroke(&circle, accent, ripple_alpha, &stroke);
         }
-        if let Some(dot) = PathBuilder::from_circle(p.x, p.y, 2.8) {
-            stage_canvas.fill(&dot, accent, (235.0 * fade) as u8);
+        if let Some(anchor) = PathBuilder::from_circle(p.x, p.y, 4.2) {
+            let stroke = Stroke {
+                width: 0.95,
+                ..Stroke::default()
+            };
+            stage_canvas.stroke(&anchor, accent, (150.0 * fade) as u8, &stroke);
         }
-        // Focus 信号画一条细引导线指向目标坦克
+        if let Some(dot) = PathBuilder::from_circle(p.x, p.y, 1.7) {
+            stage_canvas.fill(&dot, accent, (185.0 * fade) as u8);
+        }
+
+        // 2) Focus 信号画一条轻量化低透明引导线指向存活目标
         if let TeamPingKind::Focus { target } = ping.kind {
             if let Some(t) = snapshot.tanks().get(target).filter(|t| t.alive) {
                 let mut tp = tiny_skia::Point::from_xy(
@@ -1555,47 +1744,65 @@ fn draw_team_pings(
                 );
                 world_transform.map_point(&mut tp);
                 stage_inv.map_point(&mut tp);
-                let mut pb = PathBuilder::new();
-                pb.move_to(p.x, p.y);
-                pb.line_to(tp.x, tp.y);
-                if let Some(line) = pb.finish() {
-                    let st = Stroke {
-                        width: 1.2,
-                        ..Stroke::default()
-                    };
-                    stage_canvas.stroke(&line, accent, (130.0 * fade) as u8, &st);
+                let dist = (tp.x - p.x).hypot(tp.y - p.y);
+                if dist > 12.0 {
+                    let mut pb = PathBuilder::new();
+                    pb.move_to(p.x, p.y);
+                    pb.line_to(tp.x, tp.y);
+                    if let Some(line) = pb.finish() {
+                        let st = Stroke {
+                            width: 0.9,
+                            ..Stroke::default()
+                        };
+                        stage_canvas.stroke(&line, accent, (75.0 * fade) as u8, &st);
+                    }
                 }
             }
         }
+
+        // 3) 精致紧凑的半透明图标+短文字徽章（固定高度防上下跳动，低遮挡保证下方坦克与子弹清晰可读）
         let label = team_ping_label(ping.kind);
-        let tw = hud.measure_text(label, 8.5);
-        let pw = tw + 8.0;
-        let ph = 13.0;
-        let bx = p.x - pw * 0.5;
-        let by = p.y - pulse - ph - 2.0;
+        let font_sz = 7.4_f32;
+        let tw = hud.measure_text(label, font_sz);
+        let icon_slot = 8.5_f32;
+        let pw = 2.0 + icon_slot + tw + 4.5;
+        let ph = 11.0_f32;
+        let bx = (p.x - pw * 0.5).clamp(
+            ARENA_SIDEBAR_W + 4.0,
+            ARENA_STAGE_W - ARENA_SIDEBAR_W - pw - 4.0,
+        );
+        let by = (p.y - 10.5 - ph).max(6.0);
         if let Some(rect) = Rect::from_xywh(bx, by, pw, ph) {
             stage_canvas.scene.fill_rect(
                 rect,
-                &paint(0x0F172A, (205.0 * fade) as u8),
+                &paint(0x0F172A, (130.0 * fade) as u8),
                 stage_canvas.transform,
                 None,
             );
         }
-        if let Some(bar) = Rect::from_xywh(bx, by, 2.5, ph) {
+        if let Some(bar) = Rect::from_xywh(bx, by, 2.0, ph) {
             stage_canvas.scene.fill_rect(
                 bar,
-                &paint(accent, (240.0 * fade) as u8),
+                &paint(accent, (195.0 * fade) as u8),
                 stage_canvas.transform,
                 None,
             );
         }
+        draw_ping_icon(
+            &mut stage_canvas,
+            ping.kind,
+            bx + 2.0 + icon_slot * 0.5,
+            by + ph * 0.5,
+            accent,
+            (215.0 * fade) as u8,
+        );
         stage_canvas.text_alpha(
             hud.glyphs(),
-            (bx + 4.5, by + 9.8),
-            8.5,
+            (bx + 2.0 + icon_slot + 1.0, by + 8.3),
+            font_sz,
             label,
             0xF8FAFC,
-            (245.0 * fade) as u8,
+            (225.0 * fade) as u8,
         );
     }
 }
@@ -2590,5 +2797,190 @@ mod tests {
         assert_eq!(corner.red(), 0xE6);
         assert_eq!(corner.green(), 0xE6);
         assert_eq!(corner.blue(), 0xE6);
+    }
+
+    #[test]
+    fn filter_display_pings_deduplicates_stacked_same_team_pings_and_keeps_newest() {
+        let scale = 50.0;
+        // 2.2 * scale = 110.0
+        let pings = vec![
+            TeamPing {
+                sender: 0,
+                team: 1,
+                tick: 90,
+                kind: TeamPingKind::Focus { target: 4 },
+                position: Point::new(100.0, 100.0),
+            },
+            // Same team, within 2.2 * scale (distance 60 <= 110), fresher -> supersedes older stacked ping
+            TeamPing {
+                sender: 1,
+                team: 1,
+                tick: 96,
+                kind: TeamPingKind::TakeCrate,
+                position: Point::new(160.0, 100.0),
+            },
+            // Same team, same kind (TakeCrate) far away but older -> deduped by kind
+            TeamPing {
+                sender: 2,
+                team: 1,
+                tick: 92,
+                kind: TeamPingKind::TakeCrate,
+                position: Point::new(500.0, 500.0),
+            },
+            // Different team at the exact same spot -> must NOT be deduplicated against team 1
+            TeamPing {
+                sender: 4,
+                team: 2,
+                tick: 94,
+                kind: TeamPingKind::Focus { target: 0 },
+                position: Point::new(160.0, 100.0),
+            },
+        ];
+
+        let kept = filter_display_pings(&pings, 100, scale);
+        assert_eq!(kept.len(), 2);
+        assert!(kept
+            .iter()
+            .any(|p| p.team == 1 && p.tick == 96 && matches!(p.kind, TeamPingKind::TakeCrate)));
+        assert!(kept
+            .iter()
+            .any(|p| p.team == 2 && p.tick == 94 && matches!(p.kind, TeamPingKind::Focus { target: 0 })));
+    }
+
+    #[test]
+    fn filter_display_pings_enforces_per_team_and_total_caps_by_urgency() {
+        let scale = 50.0;
+        let mut pings = Vec::new();
+        // 12 well-separated pings across 3 teams (4 per team)
+        for team in 1u8..=3 {
+            let y = f64::from(team) * 300.0;
+            pings.push(TeamPing {
+                sender: usize::from(team) * 4,
+                team,
+                tick: 99,
+                kind: TeamPingKind::HoldLine,
+                position: Point::new(50.0, y),
+            });
+            pings.push(TeamPing {
+                sender: usize::from(team) * 4 + 1,
+                team,
+                tick: 98,
+                kind: TeamPingKind::Retreat,
+                position: Point::new(250.0, y),
+            });
+            pings.push(TeamPing {
+                sender: usize::from(team) * 4 + 2,
+                team,
+                tick: 95,
+                kind: TeamPingKind::TakeCrate,
+                position: Point::new(450.0, y),
+            });
+            pings.push(TeamPing {
+                sender: usize::from(team) * 4 + 3,
+                team,
+                tick: 92 + u64::from(team),
+                kind: if team == 2 {
+                    TeamPingKind::MineWarning
+                } else {
+                    TeamPingKind::Focus { target: 0 }
+                },
+                position: Point::new(650.0, y),
+            });
+        }
+        assert_eq!(pings.len(), 12);
+
+        let kept = filter_display_pings(&pings, 100, scale);
+        assert!(kept.len() <= 4, "expected total cap <= 4, got {}", kept.len());
+        assert_eq!(kept.len(), 4);
+        for team in 1u8..=3 {
+            let team_n = kept.iter().filter(|p| p.team == team).count();
+            assert!(team_n <= 2, "expected <= 2 pings for team {team}, got {team_n}");
+        }
+        // All 3 urgency-3 pings (Focus / MineWarning) must be kept ahead of TakeCrate / HoldLine / Retreat
+        let high_urgency_count = kept
+            .iter()
+            .filter(|p| matches!(p.kind, TeamPingKind::Focus { .. } | TeamPingKind::MineWarning))
+            .count();
+        assert_eq!(high_urgency_count, 3);
+        assert!(kept.iter().any(|p| matches!(p.kind, TeamPingKind::TakeCrate)));
+        assert!(!kept
+            .iter()
+            .any(|p| matches!(p.kind, TeamPingKind::HoldLine | TeamPingKind::Retreat)));
+    }
+
+    #[test]
+    fn filter_display_pings_drops_pings_older_than_45_ticks() {
+        let scale = 50.0;
+        let current_tick = 100;
+        let pings = vec![
+            TeamPing {
+                sender: 0,
+                team: 1,
+                tick: 54, // age 46 -> dropped
+                kind: TeamPingKind::Focus { target: 1 },
+                position: Point::new(100.0, 100.0),
+            },
+            TeamPing {
+                sender: 1,
+                team: 1,
+                tick: 55, // age 45 -> kept
+                kind: TeamPingKind::MineWarning,
+                position: Point::new(300.0, 100.0),
+            },
+            TeamPing {
+                sender: 2,
+                team: 2,
+                tick: 105, // future tick -> dropped
+                kind: TeamPingKind::TakeCrate,
+                position: Point::new(500.0, 100.0),
+            },
+        ];
+
+        let kept = filter_display_pings(&pings, current_tick, scale);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].tick, 55);
+        assert!(matches!(kept[0].kind, TeamPingKind::MineWarning));
+    }
+
+    #[test]
+    fn set_show_team_pings_false_disables_ping_rendering() {
+        let battle = Battle::new_random_round(2, BattleSettings::default(), None, 41).unwrap();
+        let snapshot = battle.snapshot();
+        let size = (1280, 720);
+        let ping_pos = snapshot.tanks()[0].pose.position;
+        let ping = TeamPing {
+            sender: 0,
+            team: 1,
+            tick: snapshot.tick(),
+            kind: TeamPingKind::Focus { target: 1 },
+            position: ping_pos,
+        };
+
+        let mut frame = Frame::with_hud(HudCache::default(), None);
+        frame.set_arena_mode(true);
+        assert!(frame.show_team_pings());
+
+        // Baseline: no pings
+        frame.set_active_pings(&[]);
+        frame
+            .draw(RenderFrame::still(&snapshot), false, None, size)
+            .unwrap();
+        let no_ping_pixels = frame.pixels().to_vec();
+
+        // With pings enabled -> visibly draws ping marker
+        frame.set_active_pings(&[ping]);
+        frame
+            .draw(RenderFrame::still(&snapshot), false, None, size)
+            .unwrap();
+        let with_ping_pixels = frame.pixels().to_vec();
+        assert_ne!(no_ping_pixels, with_ping_pixels);
+
+        // Disabled via set_show_team_pings(false) -> skips ping overlay completely
+        frame.set_show_team_pings(false);
+        assert!(!frame.show_team_pings());
+        frame
+            .draw(RenderFrame::still(&snapshot), false, None, size)
+            .unwrap();
+        assert_eq!(frame.pixels(), no_ping_pixels.as_slice());
     }
 }

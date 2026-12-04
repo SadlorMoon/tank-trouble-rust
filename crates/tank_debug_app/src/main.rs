@@ -4,6 +4,7 @@
 
 mod arena_menu;
 mod assets;
+mod async_bots;
 mod audio;
 mod input;
 mod interpolate;
@@ -24,7 +25,7 @@ use tank_ai::{LaikaBot, WorldThreats};
 use tank_core::config::{TICK_DURATION, TICK_HZ};
 use std::path::PathBuf;
 use tank_arena::replay_io::ArenaReplay;
-use tank_arena::subprocess::{decide_batch_with_pings, SubprocessBot};
+use tank_arena::subprocess::SubprocessBot;
 use tank_core::{
     Battle, BattleOptions, BattleSettings, EquipmentKind, FriendlyFirePolicy, GameRng, MazeOptions,
     MazeSymmetry, SplitMix64, TankInput, TeamPingBoard, WeaponKind, MAX_TANKS,
@@ -32,6 +33,7 @@ use tank_core::{
 use tank_net::SeatRole;
 
 use crate::arena_menu::{ArenaSettingsSnapshot, MenuTab, SeatKind, SeatSpec, UnifiedMenuAction, UnifiedMenuState};
+use crate::async_bots::AsyncBotPool;
 use crate::input::{mouse_to_tank_input, KeyEvents, Keyboard};
 use crate::interpolate::Snapshots;
 use crate::menus::{GameMode, MenuEvent, MenuKey, MenuOverlayState};
@@ -342,6 +344,7 @@ struct LaunchConfig {
     mine_ttl: Option<u32>,
     theme: Option<String>,
     super_overlay: bool,
+    no_pings: bool,
 }
 
 impl LaunchConfig {
@@ -403,6 +406,7 @@ where
         mine_ttl: None,
         theme: None,
         super_overlay: false,
+        no_pings: false,
     };
     let mut iter = args.into_iter().skip(1);
     while let Some(arg) = iter.next() {
@@ -628,6 +632,8 @@ where
             }
         } else if s == "--super-overlay" {
             cfg.super_overlay = true;
+        } else if s == "--no-pings" {
+            cfg.no_pings = true;
         }
     }
     cfg
@@ -1339,6 +1345,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         return Ok(());
     }
+    let mut async_bots = AsyncBotPool::new(ext_bots, 25);
     let mut pacing = if launch.native_25hz {
         RenderPacing::Native
     } else if launch.fps_120hz || is_arena {
@@ -1434,16 +1441,27 @@ fn main() -> Result<(), Box<dyn Error>> {
     window.set_target_fps(pacing.fps());
     let mut frame = Frame::new()?;
     frame.set_theme(theme_registry.active().clone());
+    frame.set_show_team_pings(!launch.no_pings);
     if is_arena {
         frame.set_arena_mode(true);
         frame.set_show_trails(false);
     }
-    if launch.super_overlay && (replay_player.is_some() || launch.net_spectate) {
+    let is_all_ai_arena = is_arena
+        && !is_net
+        && !active_seats
+            .iter()
+            .any(|s| matches!(s.kind, SeatKind::HumanMouse | SeatKind::HumanKeyboard(_)));
+    if launch.super_overlay
+        && (replay_player.is_some() || launch.net_spectate || is_all_ai_arena)
+    {
         frame.set_super_overlay(true);
     }
     let keyboard = Rc::new(RefCell::new(Keyboard::default()));
     window.set_input_callback(Box::new(KeyEvents(Rc::clone(&keyboard))));
     let mut snapshots = Snapshots::new(&battle);
+    if !is_net && replay_player.is_none() && async_bots.has_any() && !battle.phase().frozen() {
+        async_bots.submit_tick(snapshots.current(), ping_board.all());
+    }
     menu.start_match(mode, snapshots.current());
     let mut show_probes = false;
     let mut last_mouse_down = false;
@@ -1557,7 +1575,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                                 )?;
                                 battle = b;
                                 bots = lb;
-                                ext_bots = eb;
+                                async_bots = AsyncBotPool::new(eb, 25);
                                 bot_names = names;
                                 if rules.randomized {
                                     rules.start_round(&mut battle);
@@ -1566,6 +1584,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                                 frame.set_show_trails(unified_menu.settings.show_trails);
                                 frame.clear_kill_feed();
                                 snapshots = Snapshots::new(&battle);
+                                if async_bots.has_any() && !battle.phase().frozen() {
+                                    async_bots.submit_tick(snapshots.current(), ping_board.all());
+                                }
                                 audio.reset();
                                 accumulated = Duration::ZERO;
                                 keyboard.borrow_mut().reset();
@@ -1584,6 +1605,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                                 frame.set_kill_feed(feed);
                             } else {
                                 battle.restart_round()?;
+                                async_bots.reset_round(battle.round_number());
                                 if rules.randomized {
                                     rules.start_round(&mut battle);
                                 }
@@ -1592,6 +1614,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                                 }
                                 frame.clear_kill_feed();
                                 snapshots.advance(&battle);
+                                if async_bots.has_any() && !battle.phase().frozen() {
+                                    async_bots.submit_tick(snapshots.current(), ping_board.all());
+                                }
                             }
                             audio.reset();
                             accumulated = Duration::ZERO;
@@ -1765,7 +1790,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     let n = battle.tanks().len();
                     replay_player = Some(player);
                     bots = (0..n).map(|_| None).collect();
-                    ext_bots = (0..n).map(|_| None).collect();
+                    async_bots = AsyncBotPool::empty();
                     bot_names = saved_names;
                     camera = saved_cam;
                     frame.set_kill_feed(feed);
@@ -1873,10 +1898,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                                     Arc::clone(&bot_names),
                                     camera.clone(),
                                 )?;
-                            let n = forked_battle.tanks().len();
                             battle = forked_battle;
                             bots = new_bots;
-                            ext_bots = (0..n).map(|_| None).collect();
+                            async_bots = AsyncBotPool::empty();
                             active_seats = new_seats;
                             bot_names = new_names;
                             camera.reset();
@@ -1944,7 +1968,14 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
                 keys.clear_sandbox();
             }
-            let spectator_or_replay = replay_player.is_some() || launch.net_spectate;
+            let is_all_ai_arena = is_arena
+                && !is_net
+                && takeover_session.is_none()
+                && !active_seats
+                    .iter()
+                    .any(|s| matches!(s.kind, SeatKind::HumanMouse | SeatKind::HumanKeyboard(_)));
+            let spectator_or_replay =
+                replay_player.is_some() || launch.net_spectate || is_all_ai_arena;
             if !spectator_or_replay && frame.super_overlay() {
                 frame.set_super_overlay(false);
             }
@@ -1953,8 +1984,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                     camera.cycle_follow(snapshots.current());
                 }
                 if keys.take_press(Key::P) {
-                    show_probes = !show_probes;
+                    frame.set_show_team_pings(!frame.show_team_pings());
                 }
+            } else if is_arena && !unified_menu.open && keys.take_press(Key::P) {
+                frame.set_show_team_pings(!frame.show_team_pings());
             } else if keys.take_press(Key::P) | keys.take_press(Key::Tab) {
                 show_probes = !show_probes;
             }
@@ -2001,6 +2034,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     rules.start_round(&mut battle);
                 }
                 bots = bots_for_game_mode(mode, menu.preferences().battle_settings());
+                async_bots = AsyncBotPool::empty();
                 snapshots = Snapshots::new(&battle);
                 menu.start_match(mode, snapshots.current());
                 audio.reset();
@@ -2037,6 +2071,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     frame.set_kill_feed(feed);
                 } else {
                     battle.restart_round()?;
+                    async_bots.reset_round(battle.round_number());
                     if is_arena {
                         if rules.randomized {
                             rules.start_round(&mut battle);
@@ -2052,6 +2087,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                         bots = bots_for_game_mode(mode, menu.preferences().battle_settings());
                     }
                     snapshots.advance(&battle);
+                    if async_bots.has_any() && !battle.phase().frozen() {
+                        async_bots.submit_tick(snapshots.current(), ping_board.all());
+                    }
                     menu.observe_snapshot(snapshots.current());
                 }
                 audio.reset();
@@ -2245,6 +2283,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         if replay_halted {
             accumulated = Duration::ZERO;
         }
+        if replay_player.is_none() && async_bots.has_any() {
+            let polled = async_bots.poll_results();
+            for (_slot, ping) in polled.pings {
+                ping_board.push(ping);
+            }
+            for (slot, thought) in polled.thoughts {
+                frame.push_tank_thought(slot, thought);
+            }
+        }
         while accumulated >= TICK_DURATION
             && !menu.pauses_battle()
             && !unified_menu.open
@@ -2268,9 +2315,21 @@ fn main() -> Result<(), Box<dyn Error>> {
                     keyboard.borrow_mut().next_tick_for(tank_count)
                 };
                 if !battle.phase().frozen() {
+                    if async_bots.has_any() {
+                        let polled = async_bots.poll_results();
+                        for (_slot, ping) in polled.pings {
+                            ping_board.push(ping);
+                        }
+                        for (slot, thought) in polled.thoughts {
+                            frame.push_tank_thought(slot, thought);
+                        }
+                    }
                     let snap = snapshots.current();
                     ping_board.sync(snap.round_number(), snap.tick());
                     let active_pings = ping_board.all().to_vec();
+                    if async_bots.has_any() {
+                        async_bots.submit_tick(snap, &active_pings);
+                    }
                     let mpos = if size.0 > 0 && size.1 > 0 {
                         window.get_mouse_pos(MouseMode::Clamp)
                     } else {
@@ -2278,11 +2337,6 @@ fn main() -> Result<(), Box<dyn Error>> {
                     };
                     let m_left = window.get_mouse_down(MouseButton::Left);
                     let m_right = window.get_mouse_down(MouseButton::Right);
-                    let ext_batch = if is_arena {
-                        decide_batch_with_pings(&mut ext_bots, snap, 25, &active_pings)
-                    } else {
-                        Vec::new()
-                    };
                     let laika_count = bots.iter().filter(|b| b.is_some()).count();
                     let shared_world = if laika_count >= 2 {
                         world_threats.update(battle.maze(), snap);
@@ -2336,15 +2390,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                                     *out = kb.player_profile_tick(*profile);
                                 }
                                 _ => {
-                                    if let Some(inp) = ext_batch.get(slot).and_then(|x| *x) {
-                                        if let Some(ext) =
-                                            ext_bots.get_mut(slot).and_then(Option::as_mut)
-                                        {
-                                            if let Some(ping) = ext.take_pending_ping(snap) {
-                                                ping_board.push(ping);
-                                            }
-                                        }
-                                        *out = inp;
+                                    if async_bots.has_bot(slot) {
+                                        *out = async_bots.latest_input(slot);
                                     } else if let Some(bot) =
                                         bots.get_mut(slot).and_then(Option::as_mut)
                                     {
@@ -2364,7 +2411,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                             if slot == 0
                                 && mouse_mode
                                 && bots.first().and_then(Option::as_ref).is_none()
-                                && ext_bots.first().and_then(Option::as_ref).is_none()
+                                && !async_bots.has_bot(0)
                             {
                                 if let (Some(p1), Some(mp)) =
                                     (snap.tanks().first().filter(|t| t.alive), mpos)
@@ -2376,11 +2423,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                                     );
                                 }
                             }
-                            if let Some(ext) = ext_bots.get_mut(slot).and_then(Option::as_mut) {
-                                *out = ext.decide(snap);
-                                if let Some(ping) = ext.take_pending_ping(snap) {
-                                    ping_board.push(ping);
-                                }
+                            if async_bots.has_bot(slot) {
+                                *out = async_bots.latest_input(slot);
                             } else if let Some(bot) = bots.get_mut(slot).and_then(Option::as_mut) {
                                 *out = bot.input_with_world_and_pings(
                                     battle.maze(),
@@ -2405,6 +2449,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let mut keys = keyboard.borrow_mut();
             keys.set_round_frozen(battle.phase().frozen());
             if battle.round_number() != snapshots.current().round_number() {
+                async_bots.reset_round(battle.round_number());
                 if !is_arena {
                     menu.preferences()
                         .configure_new_round(&mut battle, match_seed);
@@ -2421,13 +2466,20 @@ fn main() -> Result<(), Box<dyn Error>> {
                 rules.spawn_crate_if_due(&mut battle);
             }
             snapshots.advance(&battle);
+            if replay_player.is_none() && async_bots.has_any() && !battle.phase().frozen() {
+                let next_snap = snapshots.current();
+                ping_board.sync(next_snap.round_number(), next_snap.tick());
+                async_bots.submit_tick(next_snap, ping_board.all());
+            }
+            frame.decay_tank_thoughts();
             if frame.super_overlay() {
-                frame.decay_tank_thoughts();
                 let cur_snap = snapshots.current();
                 if cur_snap.tick().is_multiple_of(8) {
                     for tank in cur_snap.tanks().iter().filter(|t| t.alive) {
-                        if let Some(msg) = infer_tactical_thought(cur_snap, tank.id) {
-                            frame.push_tank_thought(tank.id, msg);
+                        if !async_bots.has_bot(tank.id) {
+                            if let Some(msg) = infer_tactical_thought(cur_snap, tank.id) {
+                                frame.push_tank_thought(tank.id, msg);
+                            }
                         }
                     }
                 }

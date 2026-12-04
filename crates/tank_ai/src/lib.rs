@@ -33,6 +33,8 @@ const ROUND_START_PAUSE: u64 = 15;
 const RETREAT_RETRY_TICKS: u64 = 64;
 const REPOSITION_AFTER: u64 = 64;
 const TIMED_GOAL_LIMIT: u64 = 360;
+const TEAM_PING_COOLDOWN_TICKS: u64 = 48;
+const TEAM_PING_FRESH_TICKS: u64 = 60;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LaikaStatus {
@@ -259,8 +261,9 @@ struct RoundMemory {
     gatling_held: u32,
     gatling_stopped: bool,
     pending_ping: Option<TeamPing>,
-    last_ping_tick: u64,
+    last_ping_tick: Option<u64>,
     last_focus_target: Option<TankId>,
+    last_crate_ping_cell: Option<Cell>,
 }
 
 impl RoundMemory {
@@ -291,9 +294,15 @@ impl RoundMemory {
             gatling_held: 0,
             gatling_stopped: false,
             pending_ping: None,
-            last_ping_tick: 0,
+            last_ping_tick: None,
             last_focus_target: None,
+            last_crate_ping_cell: None,
         }
+    }
+
+    fn can_emit_ping(&self, tick: u64) -> bool {
+        self.last_ping_tick
+            .map_or(true, |last| tick.saturating_sub(last) >= TEAM_PING_COOLDOWN_TICKS)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -521,30 +530,34 @@ impl RoundMemory {
                         LaikaStatus::Aiming
                     };
                     if let Some(team) = tank.team {
-                        if tank.weapon == WeaponKind::Mine && action.fire {
-                            let (pose, _) = motion.step(tank.pose, action);
-                            let forward =
-                                tank_core::math::direction_from_angle_deg(pose.angle_deg);
-                            let landing = offset(
-                                pose.position,
-                                forward,
-                                -maze.scale() * MINESPEED / (50.0 * 0.25),
-                            );
-                            self.pending_ping = Some(TeamPing {
-                                sender: tank.id,
-                                team,
-                                tick,
-                                kind: TeamPingKind::MineWarning,
-                                position: landing,
-                            });
-                        } else if tank.weapon == WeaponKind::DeathRay && action.fire {
-                            self.pending_ping = Some(TeamPing {
-                                sender: tank.id,
-                                team,
-                                tick,
-                                kind: TeamPingKind::HoldLine,
-                                position: tank.pose.position,
-                            });
+                        if self.can_emit_ping(tick) {
+                            if tank.weapon == WeaponKind::Mine && action.fire {
+                                let (pose, _) = motion.step(tank.pose, action);
+                                let forward =
+                                    tank_core::math::direction_from_angle_deg(pose.angle_deg);
+                                let landing = offset(
+                                    pose.position,
+                                    forward,
+                                    -maze.scale() * MINESPEED / (50.0 * 0.25),
+                                );
+                                self.last_ping_tick = Some(tick);
+                                self.pending_ping = Some(TeamPing {
+                                    sender: tank.id,
+                                    team,
+                                    tick,
+                                    kind: TeamPingKind::MineWarning,
+                                    position: landing,
+                                });
+                            } else if tank.weapon == WeaponKind::DeathRay && action.fire {
+                                self.last_ping_tick = Some(tick);
+                                self.pending_ping = Some(TeamPing {
+                                    sender: tank.id,
+                                    team,
+                                    tick,
+                                    kind: TeamPingKind::HoldLine,
+                                    position: tank.pose.position,
+                                });
+                            }
                         }
                     }
                     return action;
@@ -658,8 +671,8 @@ impl RoundMemory {
         }
         if laser_ready && self.status == LaikaStatus::Aiming {
             if let Some(team) = tank.team {
-                if tick.saturating_sub(self.last_ping_tick) >= 18 {
-                    self.last_ping_tick = tick;
+                if self.can_emit_ping(tick) {
+                    self.last_ping_tick = Some(tick);
                     self.pending_ping = Some(TeamPing {
                         sender: tank.id,
                         team,
@@ -880,25 +893,29 @@ impl RoundMemory {
         let Some(team) = tank.team else {
             return;
         };
+        if !self.can_emit_ping(tick) {
+            return;
+        }
         if dodging || matches!(goal, Goal::Retreat | Goal::EscapeBlast(_) | Goal::EscapeStorm(_)) {
-            if tick.saturating_sub(self.last_ping_tick) >= 24 {
-                self.last_ping_tick = tick;
-                self.pending_ping = Some(TeamPing {
-                    sender: tank.id,
-                    team,
-                    tick,
-                    kind: TeamPingKind::Retreat,
-                    position: tank.pose.position,
-                });
-            }
+            self.last_ping_tick = Some(tick);
+            self.pending_ping = Some(TeamPing {
+                sender: tank.id,
+                team,
+                tick,
+                kind: TeamPingKind::Retreat,
+                position: tank.pose.position,
+            });
             return;
         }
         match goal {
             Goal::Pursue(target, cell) => {
                 let changed = self.last_focus_target != Some(target);
-                if changed || tick.saturating_sub(self.last_ping_tick) >= 25 {
+                let refresh_due = self
+                    .last_ping_tick
+                    .map_or(true, |last| tick.saturating_sub(last) >= 75);
+                if changed || refresh_due {
                     self.last_focus_target = Some(target);
-                    self.last_ping_tick = tick;
+                    self.last_ping_tick = Some(tick);
                     let position = maze.cell_center(cell).unwrap_or(tank.pose.position);
                     self.pending_ping = Some(TeamPing {
                         sender: tank.id,
@@ -910,8 +927,13 @@ impl RoundMemory {
                 }
             }
             Goal::Collect(cell) => {
-                if tick.saturating_sub(self.last_ping_tick) >= 20 {
-                    self.last_ping_tick = tick;
+                let changed = self.last_crate_ping_cell != Some(cell);
+                let refresh_due = self
+                    .last_ping_tick
+                    .map_or(true, |last| tick.saturating_sub(last) >= 75);
+                if changed || refresh_due {
+                    self.last_crate_ping_cell = Some(cell);
+                    self.last_ping_tick = Some(tick);
                     let position = maze.cell_center(cell).unwrap_or(tank.pose.position);
                     self.pending_ping = Some(TeamPing {
                         sender: tank.id,
@@ -949,6 +971,8 @@ impl RoundMemory {
             return Goal::EscapeStorm(center_cell);
         }
         let my_team = tank.team;
+        let now_tick = snapshot.tick();
+        let prev_goal = self.goal;
         let nearest = targets
             .iter()
             .filter_map(|target| {
@@ -956,30 +980,38 @@ impl RoundMemory {
                 let raw_dist = self.navigation.distance(start, cell)?;
                 let mut score = raw_dist;
                 if !allies.is_empty() {
-                    // 团队分路包夹：若已有更近队友（或队友已发 Focus 信号）锁定此敌，施加轻微拥挤惩罚
-                    let mut crowding = 0usize;
+                    // 团队分路包夹：仅统计更近队友与新鲜(<60t)且去重的队友 Focus 信号，
+                    // 并为当前已锁定目标施加平滑滞回，避免因零星 ping 在双目标间抖动。
+                    let mut ally_crowding = 0usize;
                     for ally in allies {
                         if let Some(acell) = maze.cell_at(ally.tank.pose.position) {
                             if let Some(adist) = self.navigation.distance(acell, cell) {
-                                if adist + 0.25 < raw_dist
-                                    || ((adist - raw_dist).abs() <= 0.25 && ally.tank.id < tank.id)
+                                if adist + 0.35 < raw_dist
+                                    || ((adist - raw_dist).abs() <= 0.35 && ally.tank.id < tank.id)
                                 {
-                                    crowding += 1;
+                                    ally_crowding += 1;
                                 }
                             }
                         }
                     }
+                    let mut ping_senders_mask = 0u32;
                     if let Some(tm) = my_team {
                         for ping in team_pings {
                             if ping.team == tm
                                 && ping.sender != tank.id
+                                && now_tick.saturating_sub(ping.tick) < TEAM_PING_FRESH_TICKS
                                 && matches!(ping.kind, TeamPingKind::Focus { target: tid } if tid == target.tank.id)
+                                && ping.sender < 32
                             {
-                                crowding += 1;
+                                ping_senders_mask |= 1u32 << ping.sender;
                             }
                         }
                     }
-                    score += crowding as f64 * 1.8;
+                    let ping_crowding = (ping_senders_mask.count_ones() as f64 * 0.85).min(1.7);
+                    score += ally_crowding as f64 * 1.4 + ping_crowding;
+                    if matches!(prev_goal, Goal::Pursue(prev_id, _) if prev_id == target.tank.id) {
+                        score -= 1.15;
+                    }
                 }
                 Some((target.tank.id, cell, raw_dist, score))
             })
@@ -1050,16 +1082,21 @@ impl RoundMemory {
                                                 && ally.tank.id < tank.id)
                                     })
                                 })
-                        }) || my_team.is_some_and(|tm| {
-                            team_pings.iter().any(|p| {
-                                p.team == tm
-                                    && p.sender != tank.id
-                                    && matches!(p.kind, TeamPingKind::TakeCrate)
-                                    && distance(p.position, item.position) < maze.scale() * 0.8
-                            })
-                        });
+                        }) || (raw_dist > 1.5
+                            && my_team.is_some_and(|tm| {
+                                team_pings.iter().any(|p| {
+                                    p.team == tm
+                                        && p.sender != tank.id
+                                        && now_tick.saturating_sub(p.tick) < TEAM_PING_FRESH_TICKS
+                                        && matches!(p.kind, TeamPingKind::TakeCrate)
+                                        && distance(p.position, item.position) < maze.scale() * 0.8
+                                })
+                            }));
                         if claimed_by_ally {
                             score += 3.5;
+                        }
+                        if prev_goal == Goal::Collect(ccell) {
+                            score -= 0.75;
                         }
                     }
                     Some((ccell, raw_dist, score))

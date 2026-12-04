@@ -453,13 +453,28 @@ class SupportBot:
 
         self.prev_tank_pos: dict[int, tuple[float, float]] = {}
         self.tank_vel: dict[int, tuple[float, float]] = {}
-        self.pos_history: deque[tuple[float, float]] = deque(maxlen=12)
+        self.pos_history: deque[tuple[float, float]] = deque(maxlen=10)
+        self.flip_history: deque[int] = deque(maxlen=10)
         self.unstuck_ticks: int = 0
         self.unstuck_turn: int = 1
+        self.unstuck_action: tuple[int, int, int, int] = (0, 1, 0, 1)
         self.last_fire_tick: int = -100
         self.last_ping_tick: int = -100
         self.last_ping_kind: str = ""
         self.last_crate_target: tuple[int, int] | None = None
+        self.committed_target_id: int | None = None
+        self.target_commit_until: int = 0
+        self.committed_crate_cell: int | None = None
+        self.crate_commit_until: int = 0
+        self.committed_flank_cell: int | None = None
+        self.flank_commit_until: int = 0
+        self.last_turn: int = 0
+        self.turn_commit_until: int = 0
+        self.last_drive: int = 0
+        self.drive_commit_until: int = 0
+        self.last_action: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self.evading: bool = False
+        self.last_flank_flip_tick: int = -100
         self.known_mine_hazards: list[tuple[float, float, int]] = []
         self.active_focus_pings: dict[int, tuple[int, float, float, int]] = {}
         self.active_crate_claims: dict[int, tuple[float, float, int]] = {}
@@ -483,12 +498,27 @@ class SupportBot:
         self.prev_tank_pos.clear()
         self.tank_vel.clear()
         self.pos_history.clear()
+        self.flip_history.clear()
         self.unstuck_ticks = 0
         self.unstuck_turn = 1 if (self.my_slot % 2 == 0) else -1
+        self.unstuck_action = (0, 1, 0, 1) if self.unstuck_turn > 0 else (0, 1, 1, 0)
         self.last_fire_tick = -100
         self.last_ping_tick = -100
         self.last_ping_kind = ""
         self.last_crate_target = None
+        self.committed_target_id = None
+        self.target_commit_until = 0
+        self.committed_crate_cell = None
+        self.crate_commit_until = 0
+        self.committed_flank_cell = None
+        self.flank_commit_until = 0
+        self.last_turn = 0
+        self.turn_commit_until = 0
+        self.last_drive = 0
+        self.drive_commit_until = 0
+        self.last_action = (0, 0, 0, 0)
+        self.evading = False
+        self.last_flank_flip_tick = -100
         self.known_mine_hazards.clear()
         self.active_focus_pings.clear()
         self.active_crate_claims.clear()
@@ -658,6 +688,7 @@ class SupportBot:
         enemies: list[dict[str, Any]],
         my_aimer_pts: list[list[float]] | None,
         dist_from_me: list[int],
+        is_direct: bool = True,
     ) -> bool:
         s = maze.scale
         tx, ty = float(me["x"]), float(me["y"])
@@ -667,60 +698,57 @@ class SupportBot:
         muzzle_off = s * 4.5 / 16.0
         mx, my = tx + dx * muzzle_off, ty + dy * muzzle_off
 
-        # 3-ray muzzle clearance check
-        min_clear = muzzle_off + maze.ht + (0.65 * s if weapon in ("frag", "homing") else 0.28 * s)
-        side_off = 0.13 * s
+        # 3-ray muzzle clearance check (prevents point-blank wall/corner self-kills)
+        min_clear = muzzle_off + maze.ht + (0.52 * s if weapon in ("frag", "homing") else 0.18 * s)
+        side_off = 0.12 * s
         for lat in (0.0, -side_off, side_off):
             wt, _, _, whit = maze.raycast(tx + px * lat, ty + py * lat, dx, dy, min_clear + 2.0)
             if whit != 0 and wt < min_clear:
                 return False
 
         if weapon in ("bullet", "gatling"):
-            wt0, _, _, whit0 = maze.raycast(mx, my, dx, dy, 1.85 * s)
-            if whit0 == 1 and abs(dx) < 0.38 and wt0 < 1.75 * s:
+            wt0, _, _, whit0 = maze.raycast(mx, my, dx, dy, 1.45 * s)
+            if whit0 == 1 and abs(dx) < 0.28 and wt0 < 1.35 * s:
                 return False
-            if whit0 == 2 and abs(dy) < 0.38 and wt0 < 1.75 * s:
+            if whit0 == 2 and abs(dy) < 0.28 and wt0 < 1.35 * s:
                 return False
-
-        if allies:
-            cone_r2 = (2.3 * s) ** 2
-            for a in allies:
-                adx, ady = float(a["x"]) - tx, float(a["y"]) - ty
-                ad2 = adx * adx + ady * ady
-                if ad2 < cone_r2 and ad2 > 1e-3:
-                    if (adx * dx + ady * dy) / math.sqrt(ad2) > 0.85:
-                        return False
 
         if weapon == "death_ray":
-            max_len = (maze.w + maze.h) * s
-            ex, ey = tx + dx * max_len, ty + dy * max_len
-            ally_r2 = (1.10 * s) ** 2
+            max_len = min((maze.w + maze.h) * s, max(target_dist + 2.5 * s, 9.0 * s))
+            ex, ey = mx + dx * max_len, my + dy * max_len
+            ally_r2 = (0.54 * s) ** 2
             for a in allies:
                 ax, ay = float(a["x"]), float(a["y"])
                 avx, avy = self.tank_vel.get(int(a["id"]), (0.0, 0.0))
-                for dt in (0.0, 5.0, 10.0):
-                    if pt_seg_dist_sq(ax + avx * dt, ay + avy * dt, mx, my, ex, ey) < ally_r2:
-                        return False
+                if pt_seg_dist_sq(ax, ay, mx, my, ex, ey) < ally_r2:
+                    return False
+                if pt_seg_dist_sq(ax + avx * 4.0, ay + avy * 4.0, mx, my, ex, ey) < ally_r2:
+                    return False
             return True
 
         if weapon == "laser":
-            ally_r2 = (0.75 * s) ** 2
-            self_r2 = (0.58 * s) ** 2
+            ally_r2 = (0.48 * s) ** 2
+            self_r2 = (0.46 * s) ** 2
+            rem_d = target_dist + 0.4 * s
             if my_aimer_pts and len(my_aimer_pts) >= 2:
                 for i in range(len(my_aimer_pts) - 1):
+                    if rem_d <= 0.0:
+                        break
                     x1, y1 = float(my_aimer_pts[i][0]), float(my_aimer_pts[i][1])
                     x2, y2 = float(my_aimer_pts[i + 1][0]), float(my_aimer_pts[i + 1][1])
+                    seg_len = math.hypot(x2 - x1, y2 - y1)
+                    if seg_len > rem_d and seg_len > 1e-4:
+                        ratio = rem_d / seg_len
+                        x2, y2 = x1 + (x2 - x1) * ratio, y1 + (y2 - y1) * ratio
                     for a in allies:
                         ax, ay = float(a["x"]), float(a["y"])
-                        avx, avy = self.tank_vel.get(int(a["id"]), (0.0, 0.0))
                         if pt_seg_dist_sq(ax, ay, x1, y1, x2, y2) < ally_r2:
-                            return False
-                        if pt_seg_dist_sq(ax + avx * 4.0, ay + avy * 4.0, x1, y1, x2, y2) < ally_r2:
                             return False
                     if i >= 1 and pt_seg_dist_sq(tx, ty, x1, y1, x2, y2) < self_r2:
                         return False
+                    rem_d -= seg_len
                 return True
-            segs = maze.trace_bounces(mx, my, dx, dy, 3, 15.0 * s)
+            segs = maze.trace_bounces(mx, my, dx, dy, 1 if is_direct else 2, rem_d)
             for idx, (x1, y1, x2, y2, _, _) in enumerate(segs):
                 for a in allies:
                     if pt_seg_dist_sq(float(a["x"]), float(a["y"]), x1, y1, x2, y2) < ally_r2:
@@ -730,19 +758,19 @@ class SupportBot:
             return True
 
         if weapon == "frag":
-            hit_t, _, _, _ = maze.raycast(mx, my, dx, dy, min(target_dist + 0.5 * s, 9.0 * s))
+            hit_t, _, _, _ = maze.raycast(mx, my, dx, dy, min(target_dist + 0.4 * s, 8.5 * s))
             impact_d = min(hit_t, target_dist)
             ix, iy = mx + dx * impact_d, my + dy * impact_d
-            if math.hypot(ix - tx, iy - ty) < 2.8 * s:
+            if math.hypot(ix - tx, iy - ty) < 2.3 * s:
                 return False
-            blast_r2 = (3.1 * s) ** 2
-            path_r2 = (0.88 * s) ** 2
+            blast_r2 = (2.4 * s) ** 2
+            path_r2 = (0.50 * s) ** 2
             for a in allies:
                 ax, ay = float(a["x"]), float(a["y"])
                 if pt_seg_dist_sq(ax, ay, mx, my, ix, iy) < path_r2:
                     return False
                 d2 = (ax - ix) ** 2 + (ay - iy) ** 2
-                if d2 < (2.1 * s) ** 2 or (d2 < blast_r2 and maze.has_los(ix, iy, ax, ay)):
+                if d2 < (1.8 * s) ** 2 or (d2 < blast_r2 and maze.has_los(ix, iy, ax, ay)):
                     return False
             return True
 
@@ -751,50 +779,78 @@ class SupportBot:
                 (dist_from_me[maze.cell_of(float(e["x"]), float(e["y"]))] for e in enemies if dist_from_me[maze.cell_of(float(e["x"]), float(e["y"]))] >= 0),
                 default=99,
             )
+            hit_t, _, _, _ = maze.raycast(mx, my, dx, dy, 2.2 * s)
+            ex, ey = mx + dx * hit_t, my + dy * hit_t
             for a in allies:
                 ax, ay = float(a["x"]), float(a["y"])
-                if (ax - tx) ** 2 + (ay - ty) ** 2 < (3.8 * s) ** 2:
+                if pt_seg_dist_sq(ax, ay, mx, my, ex, ey) < (0.52 * s) ** 2:
                     return False
                 ad = dist_from_me[maze.cell_of(ax, ay)]
-                if ad >= 0 and ad <= min_ed + 1:
+                if ad >= 0 and ad < min_ed and (ax - tx) ** 2 + (ay - ty) ** 2 < (2.4 * s) ** 2:
                     return False
-            return 1 <= min_ed <= 5
+            return 1 <= min_ed <= 6
 
         if weapon == "rc_missile":
-            ex, ey = mx + dx * 2.6 * s, my + dy * 2.6 * s
+            hit_t, _, _, _ = maze.raycast(mx, my, dx, dy, 2.2 * s)
+            ex, ey = mx + dx * hit_t, my + dy * hit_t
             for a in allies:
-                if pt_seg_dist_sq(float(a["x"]), float(a["y"]), mx, my, ex, ey) < (0.92 * s) ** 2:
+                if pt_seg_dist_sq(float(a["x"]), float(a["y"]), mx, my, ex, ey) < (0.52 * s) ** 2:
                     return False
             return True
 
-        in_team = len(allies) > 0
-        max_b = 4 if (weapon == "bullet" and in_team) else (2 if weapon == "bullet" else 1)
-        max_d = (16.5 * s if in_team else 10.5 * s) if weapon == "bullet" else 8.0 * s
-        segs = maze.trace_bounces(mx, my, dx, dy, max_b, max_d)
-        ally_r0_sq = (0.95 * s) ** 2
-        ally_rb_sq = (0.84 * s) ** 2
-        self_r2 = (0.72 * s) ** 2
+        # Normal bullet / gatling: narrow unobstructed tube (<= 0.52*S), stopped strictly at first wall hit
         bullet_spd = 4.5 * maze.unit
+        ally_r0_sq = (0.52 * s) ** 2
+        ally_pred_sq = (0.48 * s) ** 2
+        ally_r1_sq = (0.48 * s) ** 2
+        self_r2 = (0.52 * s) ** 2
         mvx, mvy = self.tank_vel.get(int(me["id"]), (0.0, 0.0))
 
-        for idx, (x1, y1, x2, y2, dist_before, _) in enumerate(segs):
-            if in_team:
-                ar2 = ally_r0_sq if idx == 0 else ally_rb_sq
+        if is_direct:
+            max_check = min(max(target_dist + 2.5 * s, 7.5 * s), 9.5 * s)
+            t0, hx0, hy0, hit0 = maze.raycast(mx, my, dx, dy, max_check)
+            if allies:
                 for a in allies:
                     ax, ay = float(a["x"]), float(a["y"])
-                    if pt_seg_dist_sq(ax, ay, x1, y1, x2, y2) < ar2:
+                    if pt_seg_dist_sq(ax, ay, mx, my, hx0, hy0) < ally_r0_sq:
                         return False
                     avx, avy = self.tank_vel.get(int(a["id"]), (0.0, 0.0))
-                    t_est = min(22.0, (dist_before + math.hypot(ax - x1, ay - y1)) / max(0.5, bullet_spd))
-                    if pt_seg_dist_sq(ax + avx * t_est, ay + avy * t_est, x1, y1, x2, y2) < ar2:
+                    t_est = min(8.0, math.hypot(ax - mx, ay - my) / max(0.5, bullet_spd))
+                    if pt_seg_dist_sq(ax + avx * t_est, ay + avy * t_est, mx, my, hx0, hy0) < ally_pred_sq:
                         return False
-                    if idx == 0 and t_est > 4.0:
-                        if pt_seg_dist_sq(ax + avx * (t_est * 0.5), ay + avy * (t_est * 0.5), x1, y1, x2, y2) < ar2:
+            if hit0 != 0 and t0 < 4.0 * s:
+                rx = hx0 - dx * 0.8
+                ry = hy0 - dy * 0.8
+                rdx, rdy = (dx, -dy) if hit0 == 1 else (-dx, dy)
+                t1, hx1, hy1, _ = maze.raycast(rx, ry, rdx, rdy, 4.2 * s)
+                if pt_seg_dist_sq(tx, ty, rx, ry, hx1, hy1) < self_r2:
+                    return False
+                t_self = min(14.0, (t0 + math.hypot(tx - rx, ty - ry)) / max(0.5, bullet_spd))
+                if pt_seg_dist_sq(tx + mvx * t_self, ty + mvy * t_self, rx, ry, hx1, hy1) < self_r2:
+                    return False
+                if allies and t0 < 3.4 * s:
+                    lim1 = min(t1, 2.6 * s)
+                    ax1, ay1 = rx + rdx * lim1, ry + rdy * lim1
+                    for a in allies:
+                        if pt_seg_dist_sq(float(a["x"]), float(a["y"]), rx, ry, ax1, ay1) < ally_r1_sq:
                             return False
-            if 1 <= idx <= 2:
+            return True
+
+        segs = maze.trace_bounces(mx, my, dx, dy, 1, min(target_dist + 0.35 * s, 7.0 * s))
+        for idx, (x1, y1, x2, y2, dist_before, _) in enumerate(segs):
+            if allies:
+                for a in allies:
+                    ax, ay = float(a["x"]), float(a["y"])
+                    if pt_seg_dist_sq(ax, ay, x1, y1, x2, y2) < ally_r0_sq:
+                        return False
+                    avx, avy = self.tank_vel.get(int(a["id"]), (0.0, 0.0))
+                    t_est = min(8.0, (dist_before + math.hypot(ax - x1, ay - y1)) / max(0.5, bullet_spd))
+                    if pt_seg_dist_sq(ax + avx * t_est, ay + avy * t_est, x1, y1, x2, y2) < ally_pred_sq:
+                        return False
+            if idx == 1:
                 if pt_seg_dist_sq(tx, ty, x1, y1, x2, y2) < self_r2:
                     return False
-                t_self = min(18.0, (dist_before + math.hypot(tx - x1, ty - y1)) / max(0.5, bullet_spd))
+                t_self = min(12.0, (dist_before + math.hypot(tx - x1, ty - y1)) / max(0.5, bullet_spd))
                 if pt_seg_dist_sq(tx + mvx * t_self, ty + mvy * t_self, x1, y1, x2, y2) < self_r2:
                     return False
         return True
@@ -829,7 +885,7 @@ class SupportBot:
                             return (my_ang, d, int(e["id"]), True)
 
         best: tuple[float, float, float, int, bool] | None = None
-        max_direct_d = 6.5 * s if in_team else 8.5 * s
+        max_direct_d = 8.5 * s
 
         for e in enemies:
             eid = int(e["id"])
@@ -839,11 +895,11 @@ class SupportBot:
             if d0 < 1e-3:
                 continue
 
-            focus_b = 3.0 if eid in self.active_focus_pings else 0.0
+            focus_b = 1.4 if eid in self.active_focus_pings else 0.0
 
             if weapon == "death_ray" and d0 < 11.5 * s:
                 ang = angle_to(dx0, dy0)
-                if self._is_shot_safe(maze, me, ang, d0, allies, enemies, None, dist_from_me):
+                if self._is_shot_safe(maze, me, ang, d0, allies, enemies, None, dist_from_me, True):
                     err = abs(wrap_deg(ang - my_ang))
                     sc = 12.0 + focus_b - d0 / s - err * 0.04
                     if best is None or sc > best[0]:
@@ -860,23 +916,23 @@ class SupportBot:
                 mx, my = tx + ux * muzzle_off, ty + uy * muzzle_off
                 if maze.has_los(tx, ty, lx, ly) and maze.has_los(mx, my, lx, ly):
                     ang = angle_to(ldx, ldy)
-                    if self._is_shot_safe(maze, me, ang, ld, allies, enemies, my_aimer_pts, dist_from_me):
+                    if self._is_shot_safe(maze, me, ang, ld, allies, enemies, my_aimer_pts, dist_from_me, True):
                         err = abs(wrap_deg(ang - my_ang))
-                        sc = 11.5 + focus_b - ld / s - err * 0.035
+                        sc = 12.0 + focus_b - ld / s - err * 0.035
                         if best is None or sc > best[0]:
                             best = (sc, ang, ld, eid, True)
                         continue
                 if d0 < max_direct_d and maze.has_los(tx, ty, ex, ey):
                     ang = angle_to(dx0, dy0)
-                    if self._is_shot_safe(maze, me, ang, d0, allies, enemies, my_aimer_pts, dist_from_me):
+                    if self._is_shot_safe(maze, me, ang, d0, allies, enemies, my_aimer_pts, dist_from_me, True):
                         err = abs(wrap_deg(ang - my_ang))
-                        sc = 10.5 + focus_b - d0 / s - err * 0.035
+                        sc = 11.0 + focus_b - d0 / s - err * 0.035
                         if best is None or sc > best[0]:
                             best = (sc, ang, d0, eid, True)
                         continue
 
-            if weapon in ("bullet", "gatling", "laser") and d0 < 4.8 * s:
-                if in_team and any((float(a["x"]) - ex) ** 2 + (float(a["y"]) - ey) ** 2 < (1.6 * s) ** 2 for a in allies):
+            if weapon in ("bullet", "gatling", "laser") and d0 < 5.0 * s:
+                if in_team and any((float(a["x"]) - ex) ** 2 + (float(a["y"]) - ey) ** 2 < (0.75 * s) ** 2 for a in allies):
                     continue
                 mid_x, mid_y = (tx + ex) * 0.5, (ty + ey) * 0.5
                 search_r = 2.8 * s
@@ -888,7 +944,7 @@ class SupportBot:
                     ry = 2.0 * wy - ey
                     bdx, bdy = ex - tx, ry - ty
                     bd = math.hypot(bdx, bdy)
-                    if bd < 1.3 * s or bd > 6.0 * s:
+                    if bd < 1.3 * s or bd > 6.2 * s:
                         continue
                     ux, uy = bdx / bd, bdy / bd
                     mx, my = tx + ux * muzzle_off, ty + uy * muzzle_off
@@ -897,9 +953,9 @@ class SupportBot:
                         sx1, sy1, sx2, sy2, _, _ = segs[1]
                         if pt_seg_dist_sq(ex, ey, sx1, sy1, sx2, sy2) < (0.28 * s) ** 2:
                             ang = angle_to(bdx, bdy)
-                            if self._is_shot_safe(maze, me, ang, bd, allies, enemies, my_aimer_pts, dist_from_me):
+                            if self._is_shot_safe(maze, me, ang, bd, allies, enemies, my_aimer_pts, dist_from_me, False):
                                 err = abs(wrap_deg(ang - my_ang))
-                                sc = 5.0 + focus_b * 0.5 - bd / s - err * 0.05
+                                sc = 5.5 + focus_b * 0.4 - bd / s - err * 0.05
                                 if best is None or sc > best[0]:
                                     best = (sc, ang, bd, eid, False)
 
@@ -911,7 +967,7 @@ class SupportBot:
                     rx = 2.0 * wx - ex
                     bdx, bdy = rx - tx, ey - ty
                     bd = math.hypot(bdx, bdy)
-                    if bd < 1.3 * s or bd > 6.0 * s:
+                    if bd < 1.3 * s or bd > 6.2 * s:
                         continue
                     ux, uy = bdx / bd, bdy / bd
                     mx, my = tx + ux * muzzle_off, ty + uy * muzzle_off
@@ -920,9 +976,9 @@ class SupportBot:
                         sx1, sy1, sx2, sy2, _, _ = segs[1]
                         if pt_seg_dist_sq(ex, ey, sx1, sy1, sx2, sy2) < (0.28 * s) ** 2:
                             ang = angle_to(bdx, bdy)
-                            if self._is_shot_safe(maze, me, ang, bd, allies, enemies, my_aimer_pts, dist_from_me):
+                            if self._is_shot_safe(maze, me, ang, bd, allies, enemies, my_aimer_pts, dist_from_me, False):
                                 err = abs(wrap_deg(ang - my_ang))
-                                sc = 5.0 + focus_b * 0.5 - bd / s - err * 0.05
+                                sc = 5.5 + focus_b * 0.4 - bd / s - err * 0.05
                                 if best is None or sc > best[0]:
                                     best = (sc, ang, bd, eid, False)
 
@@ -933,6 +989,9 @@ class SupportBot:
     def _choose_uncontested_crate(
         self,
         maze: FastMaze,
+        self_id: int,
+        my_x: float,
+        my_y: float,
         my_weapon: str,
         has_shield: bool,
         crates: list[dict[str, Any]],
@@ -944,7 +1003,7 @@ class SupportBot:
         if not crates:
             return None
         s = maze.scale
-        alive_ally_ids = {int(a["id"]) for a in allies}
+        ally_by_id = {int(a["id"]): a for a in allies}
         my_val = CRATE_VALUE.get(my_weapon, 0.0) if my_weapon != "bullet" else 0.0
 
         best: tuple[float, float, float, int] | None = None
@@ -958,30 +1017,38 @@ class SupportBot:
             if not is_equip and my_weapon != "bullet" and cval <= my_val + 0.8:
                 continue
 
-            # Strictly skip crates already claimed by a living teammate's `take_crate`
-            if any(
-                snd in alive_ally_ids and (clx - cx) ** 2 + (cly - cy) ** 2 < (1.25 * s) ** 2
-                for snd, (clx, cly, _) in self.active_crate_claims.items()
-            ):
-                continue
-
             ccell = maze.cell_of(cx, cy)
             if ccell in avoid_cells:
                 continue
             my_d = dist_from_me[ccell]
             if my_d < 0 or my_d > 14:
                 continue
+            my_px = math.hypot(my_x - cx, my_y - cy)
 
-            # Quick Euclidean proximity check against enemies & allies
+            # Deterministic tie-breaking on teammate `take_crate` claims prevents 2-Support ping-pong!
+            yield_to_ally = False
+            for snd, (clx, cly, _) in self.active_crate_claims.items():
+                ally = ally_by_id.get(snd)
+                if ally is None:
+                    continue
+                if (clx - cx) ** 2 + (cly - cy) ** 2 < (1.25 * s) ** 2:
+                    ally_px = math.hypot(float(ally["x"]) - cx, float(ally["y"]) - cy)
+                    if ally_px + 0.4 * s < my_px or (abs(ally_px - my_px) <= 0.4 * s and snd < self_id):
+                        yield_to_ally = True
+                        break
+            if yield_to_ally:
+                continue
+
             min_e_px = min((math.hypot(float(e["x"]) - cx, float(e["y"]) - cy) for e in enemies), default=9999.0)
-            if min_e_px < 1.3 * s and my_d >= 4:
+            if min_e_px < 1.2 * s and my_d >= 4:
                 continue
             min_a_px = min((math.hypot(float(a["x"]) - cx, float(a["y"]) - cy) for a in allies), default=9999.0)
-            if min_a_px < 1.1 * s and my_d > 2:
+            if min_a_px < 1.0 * s and my_d > 2:
                 continue
 
             landed_b = 1.0 if cr.get("landed", True) else 0.0
-            sc = cval * 2.0 + landed_b - my_d * 0.95 + (0.6 if min_e_px > my_d * s else -0.6)
+            commit_b = 2.2 if ccell == self.committed_crate_cell else 0.0
+            sc = cval * 2.0 + landed_b + commit_b - my_d * 0.95 + (0.6 if min_e_px > my_d * s else -0.6)
             if best is None or sc > best[0]:
                 best = (sc, cx, cy, ccell)
 
@@ -1131,6 +1198,7 @@ class SupportBot:
                 break
 
         pending_ping: dict[str, Any] | None = None
+        can_ping = my_team is not None and (tick - self.last_ping_tick >= 48)
         mine_hazards: list[tuple[float, float, float]] = []
         for mn in mines:
             mx, my = float(mn.get("x", 0.0)), float(mn.get("y", 0.0))
@@ -1138,21 +1206,35 @@ class SupportBot:
             det_left = mn.get("detonation_left")
             mine_hazards.append((mx, my, 2.4 * s if det_left is not None else trig + 0.45 * s))
             mkey = (int(mx // (s * 0.5)), int(my // (s * 0.5)))
-            if my_team is not None and mkey not in self.spotted_mines and mn.get("armed", False):
+            if can_ping and pending_ping is None and mkey not in self.spotted_mines and mn.get("armed", False):
                 self.spotted_mines.add(mkey)
                 pending_ping = {"kind": "mine_warning", "x": round(mx, 1), "y": round(my, 1)}
 
         for kx, ky, _ in self.known_mine_hazards:
             mine_hazards.append((kx, ky, 1.08 * s))
 
+        # Only avoid actual mines in BFS (never panic-blacklist cells from ally retreat pings)
         avoid_cells: set[int] = set()
         for mx, my, _ in mine_hazards:
             avoid_cells.add(maze.cell_of(mx, my))
-        for _, rx, ry, _ in self.active_retreats:
-            avoid_cells.add(maze.cell_of(rx, ry))
 
         my_cell = maze.cell_of(my_x, my_y)
         dist_from_me, first_step = maze.bfs_field(my_cell, avoid_cells)
+
+        # Compute immediate threats early for clean evasion hysteresis and commitment breaks
+        threat_lanes = self._build_threat_lanes(maze, my_x, my_y, bullets, projectiles)
+        beam_hazards = self._collect_beam_hazards(self_id, lasers, aimers, death_rays, s)
+        cur_danger = 0.0
+        for x1, y1, x2, y2, rad, w, ts in threat_lanes:
+            if pt_seg_dist_sq(my_x, my_y, x1, y1, x2, y2) < rad * rad:
+                cur_danger += w / (ts * 0.25 + 1.0)
+        for x1, y1, x2, y2, rad, w in beam_hazards:
+            if pt_seg_dist_sq(my_x, my_y, x1, y1, x2, y2) < rad * rad:
+                cur_danger += w
+        if cur_danger >= 35.0:
+            self.evading = True
+        elif cur_danger < 15.0:
+            self.evading = False
 
         el_toro_threats: list[tuple[float, float, float, float]] = []
         enemy_by_id = {int(e["id"]): e for e in enemies}
@@ -1163,27 +1245,57 @@ class SupportBot:
                     edx, edy = dir_from_deg(float(et["angle"]))
                     el_toro_threats.append((float(et["x"]), float(et["y"]), edx, edy))
 
-        # 1. Support Macro Decision: Uncontested Crates -> Flanking Focused Enemy
+        # 1. Support Macro Decision with 15-tick commitment: Uncontested Crates -> Flanking Focused Enemy
         chosen_crate = self._choose_uncontested_crate(
-            maze, my_weapon, has_shield, crates, allies, enemies, avoid_cells, dist_from_me
+            maze, self_id, my_x, my_y, my_weapon, has_shield, crates, allies, enemies, avoid_cells, dist_from_me
         )
 
         focus_enemy = None
         best_e_sc = -1e9
         for e in enemies:
             eid = int(e["id"])
-            ecell = maze.cell_of(float(e["x"]), float(e["y"]))
+            ex, ey = float(e["x"]), float(e["y"])
+            ecell = maze.cell_of(ex, ey)
             cd = dist_from_me[ecell]
             if cd < 0:
                 cd = 30
-            sc = -cd * 1.1
+            sc = -cd * 1.25
             if eid in self.active_focus_pings:
-                sc += 5.0
+                sc += 1.8
             if e.get("locked", False):
-                sc += 2.5
+                sc += 2.2
+            if maze.has_los(my_x, my_y, ex, ey):
+                sc += 2.0
+            if eid == self.committed_target_id:
+                sc += 1.6
             if sc > best_e_sc:
                 best_e_sc = sc
                 focus_enemy = e
+
+        committed_e = enemy_by_id.get(self.committed_target_id) if self.committed_target_id is not None else None
+        if committed_e is not None and tick < self.target_commit_until and cur_danger < 110.0:
+            if focus_enemy is not None and int(focus_enemy["id"]) != self.committed_target_id:
+                fex, fey = float(focus_enemy["x"]), float(focus_enemy["y"])
+                cex, cey = float(committed_e["x"]), float(committed_e["y"])
+                if (
+                    math.hypot(fex - my_x, fey - my_y) < 2.6 * s
+                    and maze.has_los(my_x, my_y, fex, fey)
+                    and not maze.has_los(my_x, my_y, cex, cey)
+                ):
+                    self.committed_target_id = int(focus_enemy["id"])
+                    self.target_commit_until = tick + 15
+                    self.committed_flank_cell = None
+                else:
+                    focus_enemy = committed_e
+            else:
+                focus_enemy = committed_e
+        elif focus_enemy is not None:
+            if int(focus_enemy["id"]) != self.committed_target_id:
+                self.committed_flank_cell = None
+            self.committed_target_id = int(focus_enemy["id"])
+            self.target_commit_until = tick + 15
+        else:
+            self.committed_target_id = None
 
         goal_x, goal_y = my_x, my_y
         claiming_crate = False
@@ -1192,41 +1304,67 @@ class SupportBot:
         if chosen_crate is not None:
             cx, cy, ccell = chosen_crate
             claiming_crate = True
+            if ccell != self.committed_crate_cell:
+                self.committed_crate_cell = ccell
+                self.crate_commit_until = tick + 16
             if ccell == my_cell or maze.has_los(my_x, my_y, cx, cy):
                 goal_x, goal_y = cx, cy
             else:
                 goal_x, goal_y = maze.cell_center(first_step[ccell])
             ckey = (int(cx // s), int(cy // s))
-            if my_team is not None and pending_ping is None:
-                if ckey != self.last_crate_target or tick - self.last_ping_tick >= 20:
-                    pending_ping = {"kind": "take_crate", "x": round(cx, 1), "y": round(cy, 1)}
-                    self.last_crate_target = ckey
+            if can_ping and pending_ping is None and (ckey != self.last_crate_target or tick - self.last_ping_tick >= 80):
+                pending_ping = {"kind": "take_crate", "x": round(cx, 1), "y": round(cy, 1)}
+                self.last_crate_target = ckey
         elif focus_enemy is not None:
+            self.committed_crate_cell = None
             ex, ey = float(focus_enemy["x"]), float(focus_enemy["y"])
             dist_e = math.hypot(ex - my_x, ey - my_y)
             has_e_los = maze.has_los(my_x, my_y, ex, ey)
-            if has_e_los and 2.2 * s <= dist_e <= 6.2 * s and my_weapon in ("laser", "death_ray", "gatling"):
+            if has_e_los and 2.0 * s <= dist_e <= 6.2 * s and my_weapon in ("laser", "death_ray", "gatling"):
                 holding_line = True
                 ux, uy = (ex - my_x) / max(1.0, dist_e), (ey - my_y) / max(1.0, dist_e)
-                if tick % 35 == 0:
+                if tick - self.last_flank_flip_tick >= 36:
                     self.flank_sign = -self.flank_sign
-                goal_x = my_x - uy * self.flank_sign * 0.9 * s
-                goal_y = my_y + ux * self.flank_sign * 0.9 * s
+                    self.last_flank_flip_tick = tick
+                cand_x = my_x - uy * self.flank_sign * 0.9 * s
+                cand_y = my_y + ux * self.flank_sign * 0.9 * s
+                if not maze.near_wall_collision(cand_x, cand_y, 0.28 * s + maze.ht):
+                    goal_x, goal_y = cand_x, cand_y
+                else:
+                    goal_x, goal_y = my_x + ux * (0.8 * s if dist_e > 3.2 * s else -0.6 * s), my_y + uy * (0.8 * s if dist_e > 3.2 * s else -0.6 * s)
             else:
-                flank_cell = self._choose_flank_cell(maze, my_cell, focus_enemy, allies, avoid_cells, dist_from_me)
+                # Commit to flank cell for 15 ticks so Support doesn't twitch between two adjacent cells
+                if (
+                    self.committed_flank_cell is not None
+                    and tick < self.flank_commit_until
+                    and self.committed_flank_cell not in avoid_cells
+                    and self.committed_flank_cell != my_cell
+                    and dist_from_me[self.committed_flank_cell] >= 0
+                ):
+                    flank_cell = self.committed_flank_cell
+                else:
+                    flank_cell = self._choose_flank_cell(maze, my_cell, focus_enemy, allies, avoid_cells, dist_from_me)
+                    self.committed_flank_cell = flank_cell
+                    self.flank_commit_until = tick + 15
                 if flank_cell == my_cell:
                     holding_line = has_e_los
-                    # Drift subtly so we don't idle in place
                     if has_e_los:
                         ux, uy = (ex - my_x) / max(1.0, dist_e), (ey - my_y) / max(1.0, dist_e)
-                        if tick % 32 == 0:
+                        if tick - self.last_flank_flip_tick >= 36:
                             self.flank_sign = -self.flank_sign
-                        goal_x = my_x - uy * self.flank_sign * 0.8 * s
-                        goal_y = my_y + ux * self.flank_sign * 0.8 * s
+                            self.last_flank_flip_tick = tick
+                        cand_x = my_x - uy * self.flank_sign * 0.85 * s
+                        cand_y = my_y + ux * self.flank_sign * 0.85 * s
+                        if not maze.near_wall_collision(cand_x, cand_y, 0.28 * s + maze.ht):
+                            goal_x, goal_y = cand_x, cand_y
+                        else:
+                            goal_x, goal_y = ex, ey
                     else:
                         goal_x, goal_y = maze.cell_center(my_cell)
                 else:
                     goal_x, goal_y = maze.cell_center(first_step[flank_cell])
+        else:
+            self.committed_crate_cell = None
 
         # 2. Aiming Solution
         shot_sol = None
@@ -1238,38 +1376,50 @@ class SupportBot:
         if shot_sol is not None:
             aim_deg, tgt_dist, _, is_direct = shot_sol
             aim_err = abs(wrap_deg(aim_deg - my_ang))
-            max_snap = (35.0 if claiming_crate else 75.0) if is_direct else 45.0
+            max_snap = (40.0 if claiming_crate else 75.0) if is_direct else 45.0
             if aim_err <= max_snap:
                 aim_override_deg = aim_deg
-                want_snap_aim = is_direct and (not claiming_crate or tgt_dist < 3.8 * s)
+                want_snap_aim = is_direct and (not claiming_crate or tgt_dist < 4.2 * s)
 
-        # 3. 18-tick threat lanes & 9-action MPC Rollout
-        threat_lanes = self._build_threat_lanes(maze, my_x, my_y, bullets, projectiles)
-        beam_hazards = self._collect_beam_hazards(self_id, lasers, aimers, death_rays, s)
-
-        self.pos_history.append((my_x, my_y))
-        if len(self.pos_history) >= 11 and self.unstuck_ticks <= 0:
-            ox, oy = self.pos_history[0]
-            if (my_x - ox) ** 2 + (my_y - oy) ** 2 < (0.18 * s) ** 2:
-                self.unstuck_ticks = 7
-                self.unstuck_turn = -self.unstuck_turn
-
+        # 3. 10-tick Stuck / Oscillation Detector + Hysteresis MPC Rollout
         fwd_spd = 4.0 * unit
         bwd_spd = 2.5 * unit
         tank_clear = 0.23 * s + maze.ht
 
-        cur_danger = 0.0
-        for x1, y1, x2, y2, rad, w, ts in threat_lanes:
-            if pt_seg_dist_sq(my_x, my_y, x1, y1, x2, y2) < rad * rad:
-                cur_danger += w / (ts * 0.25 + 1.0)
-        for x1, y1, x2, y2, rad, w in beam_hazards:
-            if pt_seg_dist_sq(my_x, my_y, x1, y1, x2, y2) < rad * rad:
-                cur_danger += w
+        self.pos_history.append((my_x, my_y))
+        if self.unstuck_ticks <= 0 and len(self.pos_history) >= 10:
+            ox, oy = self.pos_history[0]
+            moved_sq = (my_x - ox) ** 2 + (my_y - oy) ** 2
+            oscillating = sum(self.flip_history) >= 4
+            trying_to_move = not (want_snap_aim and aim_override_deg is not None and abs(wrap_deg(aim_override_deg - my_ang)) <= 15.0)
+            if (trying_to_move and moved_sq < (0.22 * s) ** 2) or oscillating:
+                self.unstuck_ticks = 10
+                self.unstuck_turn = -self.unstuck_turn
+                fx, fy = dir_from_deg(my_ang)
+                fwd_clear = not maze.near_wall_collision(my_x + fx * fwd_spd * 3.0, my_y + fy * fwd_spd * 3.0, tank_clear)
+                bwd_clear = not maze.near_wall_collision(my_x - fx * bwd_spd * 3.0, my_y - fy * bwd_spd * 3.0, tank_clear)
+                tl = 1 if self.unstuck_turn < 0 else 0
+                tr = 1 if self.unstuck_turn > 0 else 0
+                if bwd_clear and not fwd_clear:
+                    self.unstuck_action = (0, 1, tl, tr)
+                elif fwd_clear:
+                    self.unstuck_action = (1, 0, tl, tr)
+                else:
+                    self.unstuck_action = (0, 1, tl, tr)
+                self.pos_history.clear()
+                self.flip_history.clear()
 
         nav_dx = goal_x - my_x
         nav_dy = goal_y - my_y
         nav_dist = math.hypot(nav_dx, nav_dy)
         nav_ang = angle_to(nav_dx, nav_dy) if nav_dist > 2.0 else my_ang
+
+        use_aim_steer = aim_override_deg is not None and not self.evading
+        desired_ang = aim_override_deg if use_aim_steer else nav_ang
+        head_err = wrap_deg(desired_ang - my_ang)
+        if abs(head_err) >= 135.0 and self.last_turn != 0 and tick >= self.turn_commit_until:
+            self.turn_commit_until = tick + 4
+        deadzone_deg = 12.0 if self.last_turn == 0 else 8.0
 
         best_action = (0, 0, 0, 0)
         best_cost = 1e18
@@ -1316,32 +1466,55 @@ class SupportBot:
                         if pt_seg_dist_sq(sim_x, sim_y, ex, ey, ex + edx * 3.5 * s, ey + edy * 3.5 * s) < (0.88 * s) ** 2:
                             danger += 275.0 * inv_st
 
-                    for a in allies:
-                        ad2 = (sim_x - float(a["x"])) ** 2 + (sim_y - float(a["y"])) ** 2
-                        if ad2 < (1.25 * s) ** 2:
-                            danger += 24.0 * (1.0 - ad2 / ((1.25 * s) ** 2))
+                    if not self.evading:
+                        for a in allies:
+                            ad2 = (sim_x - float(a["x"])) ** 2 + (sim_y - float(a["y"])) ** 2
+                            if ad2 < (0.76 * s) ** 2:
+                                danger += 5.5 * (1.0 - ad2 / ((0.76 * s) ** 2))
 
             end_dist = math.hypot(goal_x - sim_x, goal_y - sim_y)
-            nav_cost = (end_dist - nav_dist) / s * (26.0 if claiming_crate else 20.0)
+            nav_cost = (end_dist - nav_dist) / s * (25.0 if claiming_crate else 20.0)
 
-            if aim_override_deg is not None and danger < 35.0 and cur_danger < 35.0:
+            if use_aim_steer and danger < 45.0:
                 ang_err_1 = abs(wrap_deg(aim_override_deg - (my_ang + (-10.0 if l else (10.0 if r else 0.0)))))
-                ang_cost = ang_err_1 * (0.50 if want_snap_aim else 0.25)
+                ang_cost = ang_err_1 * (0.54 if want_snap_aim else 0.28)
                 if want_snap_aim and ang_err_1 < 18.0 and not claiming_crate:
                     nav_cost *= 0.35
+                if abs(head_err) <= 5.5 and (l or r):
+                    ang_cost += 9.0
             else:
                 fwd_err = abs(wrap_deg(nav_ang - sim_ang))
                 bwd_err = abs(wrap_deg(nav_ang - (sim_ang + 180.0)))
-                ang_cost = min(fwd_err, bwd_err + 22.0) * 0.09
+                ang_cost = min(fwd_err, bwd_err + 24.0) * 0.09
+                if danger < 45.0 and abs(head_err) <= deadzone_deg and (l or r):
+                    ang_cost += 8.5
 
-            idle_pen = 8.0 if (f == 0 and b == 0 and not want_snap_aim) else 0.0
+            allow_still_snap = (
+                want_snap_aim
+                and aim_override_deg is not None
+                and abs(head_err) <= 22.0
+                and cur_danger < 15.0
+                and danger < 15.0
+            )
+            idle_pen = 7.5 if (f == 0 and b == 0 and not allow_still_snap) else 0.0
+
+            turn_cmd = -1 if l else (1 if r else 0)
+            drive_cmd = 1 if f else (-1 if b else 0)
+            hyst_cost = 0.0
+            if not self.evading and cur_danger < 25.0 and danger < 28.0:
+                if self.last_turn != 0 and turn_cmd == -self.last_turn:
+                    hyst_cost += 18.0 if tick < self.turn_commit_until else 10.5
+                if self.last_drive != 0 and drive_cmd == -self.last_drive:
+                    hyst_cost += 16.0 if tick < self.drive_commit_until else 9.5
+            if (f, b, l, r) == self.last_action and danger < 35.0:
+                hyst_cost -= 1.4
 
             unstuck_cost = 0.0
-            if self.unstuck_ticks > 0 and danger < 30.0:
-                if b == 1 and l == (1 if self.unstuck_turn < 0 else 0) and r == (1 if self.unstuck_turn > 0 else 0):
-                    unstuck_cost = -34.0
+            if self.unstuck_ticks > 0 and cur_danger < 45.0 and danger < 50.0:
+                if (f, b, l, r) == self.unstuck_action:
+                    unstuck_cost = -46.0
 
-            total_cost = danger + wall_pen + nav_cost + ang_cost + idle_pen + unstuck_cost
+            total_cost = danger + wall_pen + nav_cost + ang_cost + idle_pen + hyst_cost + unstuck_cost
             if total_cost < best_cost:
                 best_cost = total_cost
                 best_action = (f, b, l, r)
@@ -1351,25 +1524,39 @@ class SupportBot:
             self.unstuck_ticks -= 1
 
         f, b, l, r = best_action
+        turn_now = -1 if l else (1 if r else 0)
+        drive_now = 1 if f else (-1 if b else 0)
+        reversed_now = (
+            (self.last_turn != 0 and turn_now == -self.last_turn)
+            or (self.last_drive != 0 and drive_now == -self.last_drive)
+        )
+        self.flip_history.append(1 if reversed_now else 0)
+        if turn_now != 0 and turn_now != self.last_turn and abs(head_err) >= 120.0:
+            self.turn_commit_until = tick + 4
+        if drive_now != 0 and drive_now != self.last_drive:
+            self.drive_commit_until = tick + 4
+        self.last_turn = turn_now
+        self.last_drive = drive_now
+        self.last_action = best_action
         post_ang = my_ang + (-10.0 if l else (10.0 if r else 0.0))
 
-        # 4. Final Firing Decision (post-turn double-checked)
+        # 4. Final Firing Decision (decisive, quantum-safe tolerance, unobstructed safety check)
         fire = 0
         if my_frag_bomb is not None:
             fbx, fby = float(my_frag_bomb["x"]), float(my_frag_bomb["y"])
-            if math.hypot(fbx - my_x, fby - my_y) > 2.6 * s and all(
-                math.hypot(fbx - float(a["x"]), fby - float(a["y"])) > 2.6 * s for a in allies
+            if math.hypot(fbx - my_x, fby - my_y) > 2.2 * s and all(
+                math.hypot(fbx - float(a["x"]), fby - float(a["y"])) > 2.2 * s for a in allies
             ):
                 for e in enemies:
                     if math.hypot(fbx - float(e["x"]), fby - float(e["y"])) < 1.9 * s and maze.has_los(fbx, fby, float(e["x"]), float(e["y"])):
                         fire = 1
                         break
         elif my_weapon == "mine":
-            ally_near = any((float(a["x"]) - my_x) ** 2 + (float(a["y"]) - my_y) ** 2 < (2.7 * s) ** 2 for a in allies)
-            enemy_near = any((1.5 * s) ** 2 < (float(e["x"]) - my_x) ** 2 + (float(e["y"]) - my_y) ** 2 < (6.0 * s) ** 2 for e in enemies)
+            ally_near = any((float(a["x"]) - my_x) ** 2 + (float(a["y"]) - my_y) ** 2 < (2.2 * s) ** 2 for a in allies)
+            enemy_near = any((1.3 * s) ** 2 < (float(e["x"]) - my_x) ** 2 + (float(e["y"]) - my_y) ** 2 < (6.0 * s) ** 2 for e in enemies)
             if not ally_near and enemy_near and len(maze.adj[my_cell]) >= 2:
                 fire = 1
-                if my_team is not None:
+                if can_ping and pending_ping is None:
                     pending_ping = {"kind": "mine_warning", "x": round(my_x, 1), "y": round(my_y, 1)}
         elif shot_sol is not None:
             aim_deg, tgt_dist, _, is_direct = shot_sol
@@ -1386,30 +1573,32 @@ class SupportBot:
             elif my_weapon != "gatling" and tick - self.last_fire_tick < 2:
                 can_shoot = False
 
-            if my_weapon in ("death_ray", "rc_missile") and (cur_danger > 25.0 or best_danger > 25.0):
+            if my_weapon in ("death_ray", "rc_missile") and (cur_danger > 45.0 or best_danger > 45.0):
                 can_shoot = False
 
-            fire_tol = 7.5 if (tgt_dist < 2.2 * s and is_direct) else (5.5 if is_direct else 3.2)
+            if is_direct:
+                fire_tol = max(6.2, min(11.5, math.degrees(math.atan2(0.27 * s, max(0.5 * s, tgt_dist))) + 1.8))
+            else:
+                fire_tol = 5.5
             if my_weapon == "laser":
-                fire_tol = 2.5 if my_aimer_pts is None else 4.0
+                fire_tol = 4.0
             elif my_weapon == "death_ray":
-                fire_tol = 4.5
+                fire_tol = 5.5
 
             if can_shoot and min(err_now, err_post) <= fire_tol:
-                if self._is_shot_safe(maze, me, my_ang, tgt_dist, allies, enemies, my_aimer_pts, dist_from_me) and (
+                if self._is_shot_safe(maze, me, my_ang, tgt_dist, allies, enemies, my_aimer_pts, dist_from_me, is_direct) and (
                     (l == 0 and r == 0)
-                    or self._is_shot_safe(maze, me, post_ang, tgt_dist, allies, enemies, my_aimer_pts, dist_from_me)
+                    or self._is_shot_safe(maze, me, post_ang, tgt_dist, allies, enemies, my_aimer_pts, dist_from_me, is_direct)
                 ):
                     fire = 1
                     self.last_fire_tick = tick
 
-        # 5. TeamPing emission: retreat / hold_line (take_crate & mine_warning set above)
-        if my_team is not None and pending_ping is None:
-            if cur_danger > 90.0 and (tick - self.last_ping_tick >= 16 or self.last_ping_kind != "retreat"):
+        # 5. Clean TeamPing emission (strict >= 48-tick per-bot cooldown, meaningful changes only)
+        if can_ping and pending_ping is None:
+            if cur_danger > 145.0:
                 pending_ping = {"kind": "retreat", "x": round(my_x, 1), "y": round(my_y, 1)}
             elif (holding_line or my_weapon in ("laser", "death_ray")) and shot_sol is not None:
-                if tick - self.last_ping_tick >= 18 or self.last_ping_kind != "hold_line":
-                    pending_ping = {"kind": "hold_line", "x": round(my_x, 1), "y": round(my_y, 1)}
+                pending_ping = {"kind": "hold_line", "x": round(my_x, 1), "y": round(my_y, 1)}
 
         out: dict[str, Any] = {"tick": tick, "f": f, "b": b, "l": l, "r": r, "s": fire}
         if pending_ping is not None:
