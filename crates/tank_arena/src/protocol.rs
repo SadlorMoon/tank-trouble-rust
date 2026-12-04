@@ -4,9 +4,49 @@
 //! 在 16 车满武器混战下显著降低单帧序列化耗时与 IPC 报文体积。
 
 use std::fmt::Write;
+use tank_core::config::TICK_HZ;
 use tank_core::{
-    EquipmentSnapshot, Point, ProjectileKind, RenderSnapshot, TankId, TankInput, WeaponKind,
+    EquipmentSnapshot, Point, ProjectileKind, RenderSnapshot, RoundPhase, TankId, TankInput,
+    ToroPhase, WeaponKind,
 };
+
+/// Bot SDK 观测协议版本号（v2: 折线共线拐点简化 + 完整人类可见战术字段 + 回合元信息）。
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// `round_start` 可选附加对局元信息（帮助本地/联机外部 Bot 适配公平延迟与超时预算）。
+#[derive(Clone, Copy, Debug)]
+pub struct RoundStartMeta {
+    pub delay_ticks: usize,
+    pub timeout_ms: u64,
+    pub tick_hz: u32,
+}
+
+impl Default for RoundStartMeta {
+    fn default() -> Self {
+        Self {
+            delay_ticks: 0,
+            timeout_ms: 25,
+            tick_hz: TICK_HZ,
+        }
+    }
+}
+
+fn phase_str(phase: RoundPhase) -> &'static str {
+    match phase {
+        RoundPhase::Playing => "playing",
+        RoundPhase::Aftermath { .. } => "aftermath",
+        RoundPhase::Frozen { .. } => "frozen",
+        RoundPhase::Reset { .. } => "reset",
+    }
+}
+
+fn toro_phase_fields(phase: ToroPhase) -> (&'static str, u32) {
+    match phase {
+        ToroPhase::Ready => ("ready", 0),
+        ToroPhase::Charging { ticks_left } => ("charging", ticks_left),
+        ToroPhase::Running { ticks_left } => ("running", ticks_left),
+    }
+}
 
 fn weapon_str(w: WeaponKind) -> &'static str {
     match w {
@@ -87,22 +127,42 @@ fn write_mines_for_slot(out: &mut String, snapshot: &RenderSnapshot, slot: TankI
         first_mine = false;
         let _ = write!(
             out,
-            "{{\"owner\":{},\"x\":{:.2},\"y\":{:.2},\"armed\":{}}}",
+            "{{\"owner\":{},\"x\":{:.2},\"y\":{:.2},\"armed\":{},\"detonation_left\":",
             m.owner, m.position.x, m.position.y, m.armed
         );
+        match m.detonation_left {
+            Some(left) => {
+                let _ = write!(out, "{left}");
+            }
+            None => out.push_str("null"),
+        }
+        let _ = write!(out, ",\"trigger_radius\":{:.2}}}", m.trigger_radius);
     }
 }
 
 /// 回合开始时下发一次静态迷宫几何（不含任何 PRNG 种子或隐藏信息）。
 pub fn encode_round_start(snapshot: &RenderSnapshot, slot: TankId) -> String {
+    encode_round_start_with_meta(snapshot, slot, RoundStartMeta::default())
+}
+
+/// 回合开始时下发静态迷宫几何与对局配置元信息（协议版本、tick_hz、公平延迟与超时预算）。
+pub fn encode_round_start_with_meta(
+    snapshot: &RenderSnapshot,
+    slot: TankId,
+    meta: RoundStartMeta,
+) -> String {
     let (w, h) = snapshot.dimensions();
     let mut s = String::with_capacity(2048);
     let _ = write!(
         s,
-        "{{\"type\":\"round_start\",\"slot\":{},\"tank_count\":{},\"round\":{},\"maze\":{{\"width\":{},\"height\":{},\"scale\":{:.4},\"wall_thickness\":{:.4},\"walls\":[",
+        "{{\"type\":\"round_start\",\"protocol_version\":{},\"slot\":{},\"tank_count\":{},\"round\":{},\"tick_hz\":{},\"delay_ticks\":{},\"timeout_ms\":{},\"maze\":{{\"width\":{},\"height\":{},\"scale\":{:.4},\"wall_thickness\":{:.4},\"walls\":[",
+        PROTOCOL_VERSION,
         slot,
         snapshot.tanks().len(),
         snapshot.round_number(),
+        meta.tick_hz,
+        meta.delay_ticks,
+        meta.timeout_ms,
         w,
         h,
         snapshot.scale(),
@@ -117,6 +177,24 @@ pub fn encode_round_start(snapshot: &RenderSnapshot, slot: TankId) -> String {
         let _ = write!(s, "[{:.2},{:.2},{:.2},{:.2}]", a.x, a.y, b.x, b.y);
     }
     s.push_str("]}}");
+    s
+}
+
+/// 回合结束通知（无需回复，供自学习/强化学习 Bot 干净结算本回合奖励与重置状态）。
+pub fn encode_round_end(round: u64, tick: u64, scores: &[u64]) -> String {
+    let mut s = String::with_capacity(96 + scores.len() * 6);
+    let _ = write!(
+        s,
+        "{{\"type\":\"round_end\",\"round\":{},\"tick\":{},\"scores\":[",
+        round, tick
+    );
+    for (i, &score) in scores.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        let _ = write!(s, "{score}");
+    }
+    s.push_str("]}");
     s
 }
 
@@ -151,7 +229,12 @@ impl PreparedTickObservation {
         );
 
         let mid = &mut self.middle_before_mines;
-        let _ = write!(mid, ",\"frozen\":{},\"tanks\":[", snapshot.frozen());
+        let _ = write!(
+            mid,
+            ",\"phase\":\"{}\",\"frozen\":{},\"tanks\":[",
+            phase_str(snapshot.phase()),
+            snapshot.frozen()
+        );
         for (i, t) in snapshot.tanks().iter().enumerate() {
             if i > 0 {
                 mid.push(',');
@@ -194,7 +277,7 @@ impl PreparedTickObservation {
             }
             let _ = write!(
                 mid,
-                "{{\"kind\":\"{}\",\"owner\":{},\"x\":{:.2},\"y\":{:.2},\"vx\":{:.2},\"vy\":{:.2},\"angle\":{:.1}}}",
+                "{{\"kind\":\"{}\",\"owner\":{},\"x\":{:.2},\"y\":{:.2},\"vx\":{:.2},\"vy\":{:.2},\"angle\":{:.1}",
                 projectile_str(p.kind),
                 p.owner,
                 p.position.x,
@@ -203,6 +286,16 @@ impl PreparedTickObservation {
                 p.velocity.y,
                 p.angle_deg
             );
+            if p.kind == ProjectileKind::Homing {
+                let _ = write!(mid, ",\"homing_active\":{},\"homing_target\":", p.homing_active);
+                match p.homing_target {
+                    Some(tid) => {
+                        let _ = write!(mid, "{tid}");
+                    }
+                    None => mid.push_str("null"),
+                }
+            }
+            mid.push('}');
         }
         mid.push_str("],\"crates\":[");
         for (i, c) in snapshot.crates().iter().enumerate() {
@@ -230,9 +323,16 @@ impl PreparedTickObservation {
                 }
                 let _ = write!(
                     mines_buf,
-                    "{{\"owner\":{},\"x\":{:.2},\"y\":{:.2},\"armed\":{}}}",
+                    "{{\"owner\":{},\"x\":{:.2},\"y\":{:.2},\"armed\":{},\"detonation_left\":",
                     m.owner, m.position.x, m.position.y, m.armed
                 );
+                match m.detonation_left {
+                    Some(left) => {
+                        let _ = write!(mines_buf, "{left}");
+                    }
+                    None => mines_buf.push_str("null"),
+                }
+                let _ = write!(mines_buf, ",\"trigger_radius\":{:.2}}}", m.trigger_radius);
             }
             self.shared_mines = Some(mines_buf);
         }
@@ -258,13 +358,15 @@ impl PreparedTickObservation {
                 }
                 EquipmentSnapshot::ElToro {
                     owner,
+                    phase,
                     impacts_left,
                     ..
                 } => {
+                    let (phase_name, ticks_left) = toro_phase_fields(phase);
                     let _ = write!(
                         suf,
-                        "{{\"owner\":{},\"kind\":\"el_toro\",\"impacts_left\":{}}}",
-                        owner, impacts_left
+                        "{{\"owner\":{},\"kind\":\"el_toro\",\"phase\":\"{}\",\"ticks_left\":{},\"impacts_left\":{}}}",
+                        owner, phase_name, ticks_left, impacts_left
                     );
                 }
             }
@@ -294,10 +396,11 @@ impl PreparedTickObservation {
             }
             let _ = write!(
                 suf,
-                "{{\"owner\":{},\"warmup_left\":{},\"active\":{},\"points\":",
+                "{{\"owner\":{},\"warmup_left\":{},\"active\":{},\"active_left\":{},\"points\":",
                 d.owner,
                 d.warmup_left,
-                d.warmup_left == 0
+                d.warmup_left == 0,
+                d.active_left
             );
             // 死光弧线允许 0.2px 弦高简化，在保持视觉与避障精度的同时压减点数
             write_simplified_polyline(suf, &d.points, 0.2);
@@ -498,10 +601,23 @@ mod tests {
         let snap = battle.snapshot();
         let prepared = PreparedTickObservation::from_snapshot(&snap);
         for slot in 0..4 {
-            assert_eq!(
-                prepared.encode_for(&snap, slot),
-                encode_tick_observation(&snap, slot)
-            );
+            let line = prepared.encode_for(&snap, slot);
+            assert_eq!(line, encode_tick_observation(&snap, slot));
+            assert!(line.contains("\"phase\":\"playing\""));
         }
+        let rs = encode_round_start_with_meta(
+            &snap,
+            0,
+            RoundStartMeta {
+                delay_ticks: 3,
+                timeout_ms: 25,
+                tick_hz: 25,
+            },
+        );
+        assert!(rs.contains("\"protocol_version\":2"));
+        assert!(rs.contains("\"delay_ticks\":3"));
+        assert!(rs.contains("\"timeout_ms\":25"));
+        let re = encode_round_end(1, 320, &[2, 1, 0, 0]);
+        assert_eq!(re, r#"{"type":"round_end","round":1,"tick":320,"scores":[2,1,0,0]}"#);
     }
 }

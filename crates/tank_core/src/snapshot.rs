@@ -287,6 +287,153 @@ impl RenderSnapshot {
         filtered.mines.retain(|mine| mine.opacity > 0.0);
         filtered
     }
+
+    /// 计算跨平台一致的 64 位 FNV-1a 状态校验和（零堆分配），
+    /// 供远程联机服务端/客户端周期性比对失步（Desync）及回放验真。
+    pub fn state_checksum(&self) -> u64 {
+        const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const PRIME: u64 = 0x0100_0000_01b3;
+        #[inline]
+        fn mix(h: &mut u64, v: u64) {
+            *h ^= v;
+            *h = h.wrapping_mul(PRIME);
+        }
+        #[inline]
+        fn mix_f64(h: &mut u64, v: f64) {
+            // 规范化 -0.0 与 +0.0，避免符号位差异
+            let bits = if v == 0.0 { 0u64 } else { v.to_bits() };
+            mix(h, bits);
+        }
+
+        let mut h = OFFSET;
+        mix(&mut h, self.round_number);
+        mix(&mut h, self.tick);
+        let (phase_tag, phase_ticks) = match self.phase {
+            RoundPhase::Playing => (0u64, 0u64),
+            RoundPhase::Aftermath { ticks_left } => (1, u64::from(ticks_left)),
+            RoundPhase::Frozen { ticks_left } => (2, u64::from(ticks_left)),
+            RoundPhase::Reset { ticks_left } => (3, u64::from(ticks_left)),
+        };
+        mix(&mut h, phase_tag);
+        mix(&mut h, phase_ticks);
+        mix(&mut h, u64::from(self.dimensions.0));
+        mix(&mut h, u64::from(self.dimensions.1));
+        mix_f64(&mut h, self.scale);
+
+        mix(&mut h, self.tanks.len() as u64);
+        for t in &self.tanks {
+            mix(&mut h, t.id as u64);
+            mix(&mut h, u64::from(t.alive));
+            mix(&mut h, u64::from(t.control_locked));
+            mix(&mut h, t.score);
+            mix(&mut h, t.weapon as u64);
+            mix(&mut h, t.live_bullets as u64);
+            mix(&mut h, t.team.map_or(255u64, u64::from));
+            mix_f64(&mut h, t.pose.position.x);
+            mix_f64(&mut h, t.pose.position.y);
+            mix_f64(&mut h, t.pose.angle_deg);
+        }
+
+        mix(&mut h, self.bullets.len() as u64);
+        for b in &self.bullets {
+            mix(&mut h, b.owner as u64);
+            mix_f64(&mut h, b.position.x);
+            mix_f64(&mut h, b.position.y);
+            mix_f64(&mut h, b.velocity.x);
+            mix_f64(&mut h, b.velocity.y);
+        }
+
+        mix(&mut h, self.projectiles.len() as u64);
+        for p in &self.projectiles {
+            mix(&mut h, p.owner as u64);
+            mix(&mut h, p.kind as u64);
+            mix(&mut h, u64::from(p.homing_active));
+            mix(&mut h, p.homing_target.map_or(u64::MAX, |id| id as u64));
+            mix_f64(&mut h, p.position.x);
+            mix_f64(&mut h, p.position.y);
+            mix_f64(&mut h, p.velocity.x);
+            mix_f64(&mut h, p.velocity.y);
+            mix_f64(&mut h, p.angle_deg);
+        }
+
+        mix(&mut h, self.crates.len() as u64);
+        for (i, c) in self.crates.iter().enumerate() {
+            mix(&mut h, u64::from(c.landed));
+            mix(&mut h, self.crate_weapons.get(i).map_or(255u64, |&w| w as u64));
+            mix_f64(&mut h, c.position.x);
+            mix_f64(&mut h, c.position.y);
+        }
+
+        mix(&mut h, self.mines.len() as u64);
+        for m in &self.mines {
+            mix(&mut h, m.owner as u64);
+            mix(&mut h, u64::from(m.armed));
+            mix(&mut h, u64::from(m.settled));
+            mix(&mut h, m.detonation_left.map_or(u64::MAX, u64::from));
+            mix_f64(&mut h, m.position.x);
+            mix_f64(&mut h, m.position.y);
+        }
+
+        mix(&mut h, self.equipment.len() as u64);
+        for eq in &self.equipment {
+            match *eq {
+                EquipmentSnapshot::Shield {
+                    owner,
+                    radius,
+                    impacts_left,
+                    wave_phase,
+                    ..
+                } => {
+                    mix(&mut h, 1);
+                    mix(&mut h, owner as u64);
+                    mix(&mut h, impacts_left as u64);
+                    mix(&mut h, u64::from(wave_phase));
+                    mix_f64(&mut h, radius);
+                }
+                EquipmentSnapshot::ElToro {
+                    owner,
+                    phase,
+                    impacts_left,
+                    ..
+                } => {
+                    mix(&mut h, 2);
+                    mix(&mut h, owner as u64);
+                    mix(&mut h, u64::from(impacts_left));
+                    let (pt, pl) = match phase {
+                        crate::equipment::ToroPhase::Ready => (0u64, 0u64),
+                        crate::equipment::ToroPhase::Charging { ticks_left } => {
+                            (1, u64::from(ticks_left))
+                        }
+                        crate::equipment::ToroPhase::Running { ticks_left } => {
+                            (2, u64::from(ticks_left))
+                        }
+                    };
+                    mix(&mut h, pt);
+                    mix(&mut h, pl);
+                }
+            }
+        }
+
+        mix(&mut h, self.lasers.len() as u64);
+        for l in &self.lasers {
+            mix(&mut h, l.owner as u64);
+            mix(&mut h, l.points.len() as u64);
+            if let Some(last) = l.points.last() {
+                mix_f64(&mut h, last.x);
+                mix_f64(&mut h, last.y);
+            }
+        }
+
+        mix(&mut h, self.death_rays.len() as u64);
+        for d in &self.death_rays {
+            mix(&mut h, d.owner as u64);
+            mix(&mut h, u64::from(d.warmup_left));
+            mix(&mut h, u64::from(d.active_left));
+            mix(&mut h, d.points.len() as u64);
+        }
+
+        h
+    }
 }
 
 #[cfg(test)]

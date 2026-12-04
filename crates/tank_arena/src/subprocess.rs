@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use tank_core::{RenderSnapshot, TankId, TankInput};
 
 use crate::protocol::{
-    encode_round_start, parse_action_with_tick, PreparedTickObservation,
+    encode_round_end, encode_round_start_with_meta, parse_action_with_tick,
+    PreparedTickObservation, RoundStartMeta,
 };
 
 const STDERR_TAIL_LIMIT: usize = 20;
@@ -28,7 +29,10 @@ pub struct SubprocessBot {
     obs_queue: VecDeque<(u64, String)>,
     scratch_obs: String,
     last_round: u64,
+    last_sent_round_tick: Option<(u64, u64)>,
+    last_action: TankInput,
     pub timeouts: u64,
+    pub stale_replies: u64,
 }
 
 impl SubprocessBot {
@@ -98,7 +102,10 @@ impl SubprocessBot {
             obs_queue: VecDeque::new(),
             scratch_obs: String::with_capacity(2048),
             last_round: 0,
+            last_sent_round_tick: None,
+            last_action: TankInput::default(),
             timeouts: 0,
+            stale_replies: 0,
         })
     }
 
@@ -130,30 +137,56 @@ impl SubprocessBot {
     }
 
     /// 复用本帧预序列化公共段落，向子进程异步写入本帧观测。
+    ///
+    /// 内置严格单调 `(round, tick)` 守卫：即使未来接入带 Rollback 的远程联机桥接层，
+    /// 外部无状态 Bot 也绝不会收到回滚倒退或重复的同一 tick。
     pub fn send_prepared_observation(
         &mut self,
         snapshot: &RenderSnapshot,
         prepared: &PreparedTickObservation,
     ) -> Option<u64> {
-        if snapshot.round_number() != self.last_round {
-            self.last_round = snapshot.round_number();
+        let round = snapshot.round_number();
+        let tick = snapshot.tick();
+        if let Some((prev_round, prev_tick)) = self.last_sent_round_tick {
+            if round == prev_round && tick <= prev_tick {
+                return None;
+            }
+        }
+        if round != self.last_round {
+            if self.last_round > 0 {
+                let scores: Vec<u64> = snapshot.tanks().iter().map(|t| t.score).collect();
+                let end_msg = encode_round_end(self.last_round, tick, &scores);
+                let _ = writeln!(self.stdin, "{end_msg}");
+            }
+            self.last_round = round;
+            self.last_sent_round_tick = None;
+            self.last_action = TankInput::default();
             self.obs_queue.clear();
             // 清空上一回合遗留在通道里的迟到回复
             while self.rx.try_recv().is_ok() {}
-            let header = encode_round_start(snapshot, self.slot);
+            let header = encode_round_start_with_meta(
+                snapshot,
+                self.slot,
+                RoundStartMeta {
+                    delay_ticks: self.delay_ticks,
+                    timeout_ms: self.timeout.as_millis() as u64,
+                    ..RoundStartMeta::default()
+                },
+            );
             let _ = writeln!(self.stdin, "{header}");
             let _ = self.stdin.flush();
         }
+        self.last_sent_round_tick = Some((round, tick));
         if self.delay_ticks == 0 {
             prepared.encode_into(snapshot, self.slot, &mut self.scratch_obs);
             if writeln!(self.stdin, "{}", self.scratch_obs).is_err() || self.stdin.flush().is_err()
             {
                 return None;
             }
-            return Some(snapshot.tick());
+            return Some(tick);
         }
         let obs = prepared.encode_for(snapshot, self.slot);
-        self.obs_queue.push_back((snapshot.tick(), obs));
+        self.obs_queue.push_back((tick, obs));
         if self.obs_queue.len() <= self.delay_ticks {
             return None;
         }
@@ -169,6 +202,7 @@ impl SubprocessBot {
         loop {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 self.timeouts += 1;
+                self.last_action = TankInput::default();
                 return TankInput::default();
             };
             match self.rx.recv_timeout(remaining) {
@@ -177,17 +211,25 @@ impl SubprocessBot {
                     if let Some(t) = reply_tick {
                         if t < expected_tick {
                             // 丢弃上一帧迟到的过期回复，继续等本帧回复
+                            self.stale_replies += 1;
                             continue;
                         }
                     }
+                    self.last_action = input;
                     return input;
                 }
                 Err(_) => {
                     self.timeouts += 1;
+                    self.last_action = TankInput::default();
                     return TankInput::default();
                 }
             }
         }
+    }
+
+    /// 返回最近一次有效动作（用于联机回滚跳过重复观测帧时复用）。
+    pub fn last_action(&self) -> TankInput {
+        self.last_action
     }
 
     pub fn decide(&mut self, snapshot: &RenderSnapshot) -> TankInput {

@@ -30,6 +30,8 @@ import sys
 def main() -> None:
     maze = None
     my_slot = 0
+    delay_ticks = 0
+    timeout_ms = 25
 
     for raw in sys.stdin:
         line = raw.strip()
@@ -44,20 +46,20 @@ def main() -> None:
         if msg_type == "round_start":
             my_slot = msg.get("slot", 0)
             maze = msg.get("maze")
+            delay_ticks = msg.get("delay_ticks", 0)
+            timeout_ms = msg.get("timeout_ms", 25)
+            continue
+
+        if msg_type == "round_end":
+            # 回合结束通知（无需回复），可在此结算奖励或清理本回合状态
             continue
 
         if msg_type == "tick":
             tick = msg.get("tick", 0)
-            # TODO: 在此处实现你的决策逻辑（结合 maze 与 msg 里的 tanks/bullets/projectiles/crates/mines/aimers/lasers/death_rays）
-            action = {
-                "tick": tick,
-                "forward": False,
-                "backward": False,
-                "left": False,
-                "right": False,
-                "fire": False,
-            }
-            sys.stdout.write(json.dumps(action) + "\\n")
+            # TODO: 在此处实现你的决策逻辑（结合 maze、delay_ticks、timeout_ms 与 msg 里的战场状态）
+            # 紧凑动作写法：f=forward, b=backward, l=left, r=right, s=fire；务必回传 tick 防联机/超时串帧
+            action = {"tick": tick, "f": 0, "b": 0, "l": 0, "r": 0, "s": 0}
+            sys.stdout.write(json.dumps(action, separators=(",", ":")) + "\\n")
             sys.stdout.flush()
 
 
@@ -75,11 +77,15 @@ README_BLACKBOX = """# TankTrouble AI Arena — 黑盒 Bot 开发沙盒包
 - `bin/tank_debug_app(.exe)`：120Hz 可视化观战与回放器（若打包时已编译）
 - `docs/BOT_SDK_黑盒开发指南.md`：完整黑盒物理常数、协议 Schema 与自博弈说明
 - `bot_template.py`：零策略最小通信模板（复制后修改即可开写）
+- `verify_bot.py`：2 秒协议合规与联机实时延迟体检工具
 - `eval_bot.py`：多 Seed 并发评测脚本（自动统计胜率、K/D、自杀率、超时与报错日志）
 
 ## 快速开始
 1. 先阅读 `docs/BOT_SDK_黑盒开发指南.md`（注意 `aimers`/`lasers`/`death_rays` 的 `points` 为精简后的线段拐点序列，按相邻两点构成线段处理即可）。
-2. 复制 `bot_template.py` 为 `my_bot.py` 并实现战斗逻辑。
+2. 复制 `bot_template.py` 为 `my_bot.py` 并实现战斗逻辑，先用 `verify_bot.py` 做 2 秒协议与延迟体检：
+   ```bash
+   python3 verify_bot.py --bot "python3 my_bot.py"
+   ```
 3. 运行多 Seed 评测（默认对战内置强力 AI Laika）：
    ```bash
    python3 eval_bot.py --bot "python3 my_bot.py" --mode vs-laika --tanks 4 --rounds 10 --save-replays
@@ -157,11 +163,12 @@ def main() -> int:
         out_dir / "docs" / "BOT_SDK_黑盒开发指南.md",
     )
     shutil.copy2(repo_root / "tools" / "eval_bot.py", out_dir / "eval_bot.py")
+    shutil.copy2(repo_root / "tools" / "verify_bot.py", out_dir / "verify_bot.py")
     (out_dir / "bot_template.py").write_text(BOT_TEMPLATE, encoding="utf-8")
     (out_dir / "README_BLACKBOX.txt").write_text(README_BLACKBOX, encoding="utf-8")
 
     print(f"[OK] 纯黑盒 Bot SDK 已导出至: {out_dir}")
-    print("包含文件：bin/tank_arena, docs/BOT_SDK_黑盒开发指南.md, eval_bot.py, bot_template.py, README_BLACKBOX.txt")
+    print("包含文件：bin/tank_arena, docs/BOT_SDK_黑盒开发指南.md, verify_bot.py, eval_bot.py, bot_template.py, README_BLACKBOX.txt")
     return 0
 
 

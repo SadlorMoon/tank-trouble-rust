@@ -429,6 +429,12 @@ impl Battle {
         snapshot.capture_battle_into(self);
     }
 
+    /// 计算与 `self.snapshot().state_checksum()` 完全一致的 64 位 FNV-1a 状态校验和，
+    /// 供联机同步失步检测与回放验真使用。
+    pub fn state_checksum(&self) -> u64 {
+        self.snapshot().state_checksum()
+    }
+
     /// 输入按坦克 ID 排列。先移动和发射，再处理拾取、飞行物和新箱子。
     pub fn step(&mut self, inputs: &[TankInput]) -> Result<TickReport, BattleError> {
         let mut hits = Vec::new();

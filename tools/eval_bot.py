@@ -43,11 +43,6 @@ def find_arena_bin(explicit: str | None) -> Path:
     if cargo_target:
         candidates.append(Path(cargo_target) / "release" / exe)
         candidates.append(Path(cargo_target) / "debug" / exe)
-    if os.name == "nt":
-        local_app = os.environ.get("LOCALAPPDATA")
-        if local_app:
-            candidates.append(Path(local_app) / "tank-trouble-arena-target" / "release" / exe)
-            candidates.append(Path(local_app) / "tank-trouble-arena-target" / "debug" / exe)
     repo_root = script_dir.parent
     candidates.extend(
         [
@@ -57,6 +52,11 @@ def find_arena_bin(explicit: str | None) -> Path:
             Path("target/debug") / exe,
         ]
     )
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            candidates.append(Path(local_app) / "tank-trouble-arena-target" / "release" / exe)
+            candidates.append(Path(local_app) / "tank-trouble-arena-target" / "debug" / exe)
     for c in candidates:
         if c.exists():
             return c

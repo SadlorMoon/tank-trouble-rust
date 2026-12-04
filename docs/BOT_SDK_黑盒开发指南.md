@@ -42,14 +42,18 @@
 
 你的程序启动后循环从 `stdin` 逐行读取 JSON，每收到一条 `"type": "tick"` 消息，必须在超时预算内（默认 `25 ms`）向 `stdout` 输出 **1 行 JSON 动作并 flush**。超时或格式错误将自动降级为空操作（松开全部按键）。**调试日志请统一打印到 `stderr`**（引擎会自动捕获最后 20 行写入 `.telemetry.json`，绝不要向 `stdout` 打印非动作内容）。
 
-### 2.1 回合开始消息（`round_start`，仅在每回合开始发一次，无需回复）
+### 2.1 回合开始与结束消息（`round_start` / `round_end`，均无需回复）
 
 ```json
 {
   "type": "round_start",
+  "protocol_version": 2,
   "slot": 0,
   "tank_count": 4,
   "round": 1,
+  "tick_hz": 25,
+  "delay_ticks": 0,
+  "timeout_ms": 25,
   "maze": {
     "width": 10,
     "height": 8,
@@ -60,6 +64,12 @@
 }
 ```
 
+每回合结束切入下一回合前，宿主会发送 1 条 `round_end` 通知（无需回复，供自学习/强化学习 Bot 结算回合胜负与清理缓存）：
+
+```json
+{"type": "round_end", "round": 1, "tick": 320, "scores": [2, 1, 0, 0]}
+```
+
 ### 2.2 每帧观测消息（`tick`，每帧发一次，必须回复 1 行动作 JSON）
 
 ```json
@@ -68,6 +78,7 @@
   "tick": 42,
   "round": 1,
   "self_id": 0,
+  "phase": "playing",
   "frozen": false,
   "tanks": [
     {"id": 0, "team": null, "x": 120.5, "y": 88.0, "angle": 45.0, "alive": true, "weapon": "bullet", "live_bullets": 1, "locked": false, "score": 2}
@@ -76,16 +87,17 @@
     {"owner": 1, "x": 200.0, "y": 100.0, "vx": -3.2, "vy": 1.8}
   ],
   "projectiles": [
-    {"kind": "homing", "owner": 2, "x": 300.0, "y": 150.0, "vx": 2.0, "vy": -2.0, "angle": -45.0}
+    {"kind": "homing", "owner": 2, "x": 300.0, "y": 150.0, "vx": 2.0, "vy": -2.0, "angle": -45.0, "homing_active": true, "homing_target": 0}
   ],
   "crates": [
     {"x": 420.0, "y": 260.0, "landed": true, "weapon": "laser"}
   ],
   "mines": [
-    {"owner": 0, "x": 150.0, "y": 90.0, "armed": true}
+    {"owner": 0, "x": 150.0, "y": 90.0, "armed": true, "detonation_left": null, "trigger_radius": 28.0}
   ],
   "equipment": [
-    {"owner": 3, "kind": "shield", "radius": 24.5, "impacts_left": 1}
+    {"owner": 3, "kind": "shield", "radius": 24.5, "impacts_left": 1},
+    {"owner": 1, "kind": "el_toro", "phase": "charging", "ticks_left": 6, "impacts_left": 3}
   ],
   "aimers": [
     {"owner": 1, "points": [[120.0, 88.0], [180.0, 50.0]]}
@@ -94,14 +106,17 @@
     {"owner": 1, "points": [[120.0, 88.0], [260.0, 12.0]]}
   ],
   "death_rays": [
-    {"owner": 2, "warmup_left": 6, "active": false, "points": [[300.0, 150.0], [450.0, 150.0]]}
+    {"owner": 2, "warmup_left": 6, "active": false, "active_left": 0, "points": [[300.0, 150.0], [450.0, 150.0]]}
   ]
 }
 ```
 
-* `team`：`null` 表示自由混战（FFA），整数 `0..3` 表示所属阵营队伍（同队为队友）。
+* `phase`：回合阶段，取值 `"playing"` / `"aftermath"` / `"frozen"` / `"reset"`（同时保留布尔字段 `"frozen"` 兼容旧版 Bot）。
+* `team`：`null` 表示自由混战（FFA），整数 `1..=4`（红=1、蓝=2、绿=3、黄=4）表示所属阵营队伍（同队为队友）。
 * `weapon` 取值：`"bullet"`, `"laser"`, `"frag"`, `"gatling"`, `"homing"`, `"rc_missile"`, `"death_ray"`, `"mine"`。
-* `projectiles[].kind` 取值：`"frag_bomb"`, `"fragment"`, `"gatling"`, `"homing"`, `"rc_missile"`。
+* `projectiles[].kind` 取值：`"frag_bomb"`, `"fragment"`, `"gatling"`, `"homing"`, `"rc_missile"`。其中 `homing` 额外提供人类肉眼可见的锁敌状态 `homing_active` 与目标槽位 `homing_target`（原版锁定后尾烟染为目标队色）。
+* `mines[]`：仅包含已显形或己方埋设的地雷（隐身敌雷严格过滤）；`detonation_left` 为非 `null` 时表示已触发引爆倒计时，`trigger_radius` 为触发半径。
+* `equipment[]`：`el_toro` 提供 `phase`（`"ready"` / `"charging"` / `"running"`）与当前阶段剩余帧 `ticks_left`。
 * **折线拐点精简（v2 协议提速）**：`aimers[].points`、`lasers[].points` 与 `death_rays[].points` 已在协议层自动合并共线中间采样点，仅保留**起点、每次墙壁反射拐点（或弧线关键转折点）与当前终点**（例如激光由原 560 点压为 2~9 个拐点，几何线段完全等价）。你的 Bot 应将相邻两点 `[p[i], p[i+1]]` 视作连续线段做碰撞/避障计算，**切勿**假设相邻两点间隔固定为单子步距离。
 * **跨平台比特级确定性**：内核数学函数（`sin`/`cos`/`atan2`/`hypot`）已统一使用纯 Rust `libm` 双精度实现，相同 `seed` 与输入流在 Windows / Linux / macOS / Android / WASM 上产生完全一致的战场结果。
 
@@ -197,3 +212,21 @@ python3 tools/package_bot_sdk.py --build --out dist_bot_sdk
    - 再查 `idle_rate`（卡墙/静止占比）、`suicide_rate`（全友伤自杀占比，高于 25% 说明贴墙开火或反弹预判不足）、`death_by_threat`（主要死因分布）。
 3. **定向改写代码**：把 `eval_report.json` 与低分对局的 `seed_*.telemetry.json` 喂给大模型或参数优化器修改 Bot 代码。
 4. **多 Seed 回归门禁 + 回放抽查**：仅当新版本在未见过的 `--seeds` 上胜率与 K/D 稳定优于旧版本时保留，并用 `tank_debug_app --replay eval_out/seed_101.ttrep` 肉眼复盘关键败局。
+
+---
+
+## 5. 远程多人联机接入规范（真人 + Laika + 外部 SDK Bot 混编）
+
+你的 Bot 按本指南完成本地开发后，**无需修改任何协议代码**即可无缝接入未来的远程多人服务器，与真人玩家、内置 `Laika` 以及其他玩家的自研/强化学习 Bot 同局对抗：
+
+1. **零服务端 AI 算力 + 小带宽本地代理架构**：
+   - 玩家的 Python / C++ / Rust / PyTorch / ONNX Bot 运行在**玩家本机**，由官方轻量化本地客户端/桥接器通过 `stdin`/`stdout` JSON-Line 喂帧，再将 5 键动作压缩为 **1 字节/tick** 发送到远程服务端（服务器不承担任何外部 Bot 推理算力，也不在公网上发膨胀 JSON）。
+   - 对强防作弊排位房间，服务端仅向本地桥接器下发经战争迷雾裁剪后的紧凑二进制增量快照（隐藏敌方隐身地雷与随机种子），桥接器在本地还原为完全相同的 SDK v2 JSON 喂给你的 Bot。
+2. **严格单调 `tick` 投递与防串帧要求**：
+   - 桥接层内置单调 `(round, tick)` 守卫：即使发生网络回滚（Rollback），外部 Bot 也**绝不会收到倒退或重复的同一 tick**。
+   - **联机强制建议**：每帧回复务必回传 `"tick"` 字段（如 `{"tick":42,"f":1,"b":0,"l":0,"r":0,"s":1}`），单步稳态推理耗时控制在 `round_start.timeout_ms`（默认 `25 ms`）以内，并正确处理 `round_start.delay_ticks`（人机混编房通常为 `3~4` tick）。
+3. **上线前 2 秒合规体检（`verify_bot.py`）**：
+   ```bash
+   python3 tools/verify_bot.py --bot "python3 my_bot.py"
+   ```
+   自动校验多回合切换、无杂散 stdout 输出、`tick` 回传完整性以及 `avg / p95 / steady_max` 延迟是否达标。
