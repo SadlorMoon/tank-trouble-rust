@@ -1384,3 +1384,189 @@ flowchart LR
 ## [166] 助手 (2026-12-04T07:53:10Z)
 
 发现刚才导出 `CONVERSATION_PERF_FOUNDATION.md` 时字段名不匹配导致写出了 0 条消息，我立刻查看 `transcript_full.jsonl` 的实际字段结构并修复重新导出推送。
+
+
+## [167] 助手 (2026-12-04T07:55:22Z)
+
+合并与逐道具、逐场景的 4399 视觉核对已经全部完成并推送至 `origin/dev-arena`（同时快进同步 `origin/perf/foundation`，最新提交 `e046db2`）。**你要求逐道具重新视觉复检非常关键——本次核对当场抓出了 2 个此前优化引入的真实渲染 Bug 并已彻底修好。**
+
+---
+
+### 一、本次视觉审计揪出并修复的 2 个真实 Bug
+
+1. **严重花屏 Bug：`sprite_scratch` 扩容未清零导致旋转贴图残留条纹**（[render.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/render.rs#L694-L702)）
+   - **现象**：在逐道具出图的第 12 场景中，旋转后的道具箱贴图背景出现了前一辆红色坦克的水平红灰条纹花屏。
+   - **根因**：`if scratch.len() < bytes { scratch.resize(bytes, 0); } else { scratch[..bytes].fill(0); }` 在后一个贴图包围盒更大触发 `resize` 时，仅把扩容新增的尾部填 0，未清零原有前缀像素。
+   - **修复与防回归**：改为扩容后无条件 `scratch[..bytes].fill(0)`，全量核查了 `tank_debug_app` 其余全部复用的缓冲均无类似问题，并新增防回归单元测试 `sprite_scratch_clears_previous_pixels_when_growing_for_larger_sprite`。
+2. **护盾大图降级路径 1px 偏移**（[vfx.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/render/vfx.rs#L2316-L2340)）
+   - **现象**：超大缩放下（`screen_r > 160` 走降级路径）护盾底盘位图实际中心为 `31.0`，代码却减去了常量 `32.0`，偏移 `1 * scale` 像素。
+   - **修复**：统一改用 `(base_pix.width() / 2) as f32` 对齐实际位图中心。
+
+---
+
+### 二、4399 逐道具、逐场景实机编译画面核对结果（全部 `--release` 目视通过）
+
+已在 [render.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/render.rs#L1566-L1910) 中固化可复跑的 `visual_audit_all_4399_weapons_and_effects` 审计用例，逐项确认均与 [4399_原版机制与特效源码逐条核对清单.md](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/docs/4399_原版机制与特效源码逐条核对清单.md) 一致：
+
+- **经典场景**：1P vs Laika（经典白底迷宫、底栏、右下角 Laika 反应式立绘自动切换 `scoff`/`idle`）、2P、3P、3v3、以及 Arena 统一菜单全部三页（席位与团队 / 对战设置 / 键盘改键）。
+- **全部 7 种正式武器 + 2 种装备 + 销毁/箱子**：
+  1. **普通弹**：炮口橙色火光、经典黑弹、反弹与底栏活弹计数。
+  2. **激光**：带黑色阴影的闪烁虚线反射瞄准线 + 发射主束外发光与亮白核。
+  3. **破片弹**：引爆中心闪光、浓烟、40 枚破片飞散与震屏偏移无撕裂。
+  4. **加特林**：多管转管炮塔、连射枪口火光、±5.5° 散射弹流与尾火星。
+  5. **追踪导弹**：`homing_spent` 空管炮塔、前 50 帧灰烟、第 51 帧锁敌后精准切换为被锁定目标坦克色的羽化尾烟。
+  6. **遥控导弹**：`remote_spent` 空管炮塔、车体天线朝导弹方向的 90° 径向渐变 3 波段红色雷达波与羽化灰烟。
+  7. **死光**：多环炮塔、15 帧蓄力球、30 帧反向双层渐变穿墙光束、沿束折线电弧及穿墙交点深灰石屑（`WallChip`）。
+  8. **隐形地雷**：3 爪埋雷炮塔、落地灰尘、延时渐隐、绿/蓝武装指示灯与警示圈。
+  9. **护盾**：透明队色圆盘、内侧扩散白环、8×8 六边形能量网、以及受击瞬间 50 颗队色火花 + 偏心白色冲击波弧 + 六边形波纹。
+  10. **蛮牛（El Toro）**：牛角炮塔、蓄力期双侧白色鼻息烟（`snort`）与冲锋期 4 帧半透明残影。
+  11. **坦克击毁与道具箱**：多边形旋转残骸、炭黑尾烟、箱面原版武器图标（修复花屏后边缘完全干净）。
+- **多人竞技场动态序列**：`visual_qa.py --release` 的 6 车混战、红蓝 4v4、6 车全特武同色 3 组 6 帧序列 + 16P 全特武同屏画面全部通过。
+
+---
+
+### 三、最终验证数据与同步状态
+
+- `cargo check --workspace --all-targets`：0 代码警告、0 错误。
+- `cargo test --workspace`：全量通过（含 `tank_bench` 6/6 FNV-1a 金标零漂移、`tank_debug_app` 70 单测 + 27 音频测试）。
+- **120Hz 渲染基准（`--release`）**：
+  - `16P --demo-weapons`：`8.21 ms/frame`（**121.7 FPS**）
+  - `6P --demo-weapons`：`5.54 ms/frame`（**180.6 FPS**）
+- 本轮完整对话记录已同步至 [CONVERSATION_PERF_FOUNDATION.md](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/docs/CONVERSATION_PERF_FOUNDATION.md)（166 条记录）与 [transcript_perf_foundation.jsonl](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/docs/raw_transcript/transcript_perf_foundation.jsonl) 并推送。
+
+---
+
+### 你在自己电脑上拉取验证的命令
+
+```bash
+git fetch origin
+git checkout dev-arena
+git pull origin dev-arena
+cargo run --release -p tank_debug_app          # 经典 4399 模式（数字键 1-0 / C 可直接试全部武器装备）
+cargo run --release -p tank_debug_app -- --arena 8 --demo-weapons   # 8车全特武竞技场
+```
+
+你先在自己电脑上拉下来编译试玩、核对手感和特效，确认没问题后再叫我，我们就按你拍板的顺序推进：**路线 2（黑盒 SDK 实战体检 + 观战工作台精修）➔ 路线 1（远程联机 MVP）➔ 路线 3（WASM 网页端）**。
+
+
+## [168] 用户 (2026-12-04T08:07:32Z)
+
+我拉取后直接运行目录下之前的编译cmd可以吗
+
+
+## [169] 助手 (2026-12-04T08:07:54Z)
+
+**可以，完全可以直接运行 [Start_TankArena.cmd](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/Start_TankArena.cmd)。**
+
+具体行为和两个小提示：
+1. **自动重编最新代码**：脚本会执行 `cargo build --release -p tank_debug_app`（输出到 `%LOCALAPPDATA%\tank-trouble-arena-target`），拉取 `dev-arena` 后运行会自动编译最新提交；因为本轮新引入了纯 Rust 依赖 `libm`，首次运行会顺带拉取编译它（很小，几秒完成）。
+2. **默认启动全屏 120Hz 竞技场**：编完会自动以 `鼠标 P1 + 键盘 P2 + 4×Laika` 启动，右侧面板直接点击或按数字键 `1–0 / C` 即可逐个实测全部武器、护盾、蛮牛和刷箱，按 `Esc` 还能切团队/人数/规则。
+3. **顺手验经典 4399 白底 + Laika 立绘模式**：如果还想验原版白底窗口，无需再编译，直接运行 cmd 刚编好的同一份 exe 即可：
+   ```cmd
+   "%LOCALAPPDATA%\tank-trouble-arena-target\release\tank_debug_app.exe"
+   ```
+   （进窗口后按 `N` 可在 `2P / 人机(含右下角Laika立绘) / 3P / 3v3` 间切换，数字键 `1–0 / C` 同样可直接测全道具。）
+
+
+## [170] 用户 (2026-12-04T09:55:49Z)
+
+开始路线二，有需要你可以开neon high子代理
+
+
+## [171] 助手 (2026-12-04T09:55:49Z)
+
+我先调研当前 `.ttrep` 回放结构、`tank_debug_app` 的观战与回放主循环，以及 `eval_bot.py` / `package_bot_sdk.py` 的现有能力，明确路线二的具体拆解方案。
+
+
+## [172] 助手 (2026-12-04T09:57:00Z)
+
+我已摸清回放与评测链路的现状，并制定了路线二的两条并行推进主线：
+1. **黑盒 SDK v2.2 实战与团队遥测补强**：给 `.ttrep` 补齐向后兼容的 `teams` 与 `pings` 字段，给 `.telemetry.json` 与 `eval_bot.py` 补齐 `friendly_kills`（友伤误杀）、`pings_sent` 与 `--teams` 团队评测模式，然后派独立 `Neon High` 子代理在纯黑盒目录里真实写出两款配合型 Bot 打 6v2 / 4v4 做全链路体检。
+2. **观战与复盘工作台精修**：在 `tank_debug_app` 中实现带关键帧秒跳的 `ReplayPlayer`（暂停/单帧进退/`0.25x–4x` 倍速/可拖动时间轴与击杀标记）、大地图滚轮缩放与点击榜单跟随视角+小地图、坦克头顶名称标签以及 `TeamPing` 战场可视化气泡，同时严格保证经典 4399 零回归。
+
+我现在先查看 `tank_arena/src/main.rs` 中回放与遥测写入点，开始第一步升级。
+
+
+## [173] 助手 (2026-12-04T10:00:35Z)
+
+已完成 `tank_arena` 的团队回放/遥测升级与 `eval_bot.py` 的 `--teams` / `--ally` 支持。现在我运行 `tank_arena` 单测并打包独立的纯黑盒 SDK v2.2 沙盒包，马上启动独立 `Neon High` 子代理去做真实 6v2 黑盒对抗体检，同时并行开工观战与回放工作台。
+
+
+## [174] 助手 (2026-12-04T10:02:18Z)
+
+`tank_arena` 6 项测试全过，正在编译 `--release` 并打包纯黑盒 SDK。趁这个间隙，我先阅读 `render.rs` 与 `render/hud.rs` 的视口变换与侧边栏布局代码，设计观战工作台的镜头变换、小地图与回放时间轴条。
+
+
+## [175] 助手 (2026-12-04T10:02:46Z)
+
+第一步已通过测试，纯黑盒 SDK v2.2 沙盒包已导出至 `scratch/route2_blackbox_sdk`。现在我并行推进第二、三步：
+- 启动独立 `Neon High` 子代理在纯黑盒目录里（严禁看任何 Rust 引擎源码）基于 SDK 编写 `striker_bot.py` 与 `support_bot.py`，实测 6v2 / 4v4 / FFA 对抗并输出真实体检报告与 `.ttrep` 回放；
+- 同时我在主线程推进 `tank_debug_app` 的观战与复盘工作台（`ReplayPlayer` 关键帧秒跳、`SpectatorCamera` 缩放/跟随/小地图、底部时间轴控制条、头顶名称标签与 `TeamPing` 战场可视化）。
+
+
+## [176] 助手 (2026-12-04T10:11:45Z)
+
+已写好 [spectator.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/spectator.rs)（含关键帧秒跳单元测试），并把底栏回放控制条、左侧榜单高亮/点击命中、头顶 Bot 名称标签、`TeamPing` 战场可视化标点和放大态小地图全部接入 `hud.rs` 与 `render.rs`。接下来查看 `main.rs` 的回放与交互主循环，将其完整串通。
+
+
+## [177] 助手 (2026-12-04T10:14:51Z)
+
+观战与回放工作台全部接入完成（包含关键帧秒跳、底部时间轴与击杀标记、滚轮缩放/拖拽/点击榜单跟随、小地图、头顶名称标签以及 `TeamPing` 战场可视化）。现在先跑 `tank_debug_app` 编译与单测验证。
+
+
+## [178] 助手 (2026-12-04T10:19:23Z)
+
+全工作区 `cargo check --all-targets` 已零代码警告通过。现在一边等待 `tank_debug_app` 全量单测与 `release` 编译完成，一边等待纯黑盒 `Neon High` 子代理回报 6v2 / 4v4 实战体检结果。
+
+
+## [179] 助手 (2026-12-04T10:20:24Z)
+
+`tank_debug_app` 71 项单测（含回放秒跳比特级校验）+ 27 项音频测试全过，且 `release` 版已编出。我先用 `tank_arena` 生成一份带团队与 `TeamPing` 信号的 4v4 `.ttrep` 回放，立刻用新版 `tank_debug_app` 渲染出「全图回放工作台」与「放大跟随 + 小地图」两张高清图进行目视验收。
+
+
+## [180] 助手 (2026-12-04T10:21:43Z)
+
+目视检查 [wb_fullmap_t120.png](file:///C:/Users/Administrator/.gemini/antigravity/brain/229e06ff-3ead-4a17-8d0b-a38d4bb696aa/scratch/route2_workbench_qa/wb_fullmap_t120.png) 和 [wb_follow_zoom_t120.png](file:///C:/Users/Administrator/.gemini/antigravity/brain/229e06ff-3ead-4a17-8d0b-a38d4bb696aa/scratch/route2_workbench_qa/wb_follow_zoom_t120.png)，整体回放控制栏、红点时间轴、团队色还原、小地图、以及红蓝双方的 `集火` 信号脉冲都清晰到位，同时目检抓出 3 个细节瑕疵：
+1. 放大视角时，战场地块会溢出到 `1280×720` 上下黑边区（回放条下方露出一截地图）；
+2. 回放栏跟随按钮宽 64px 截断了 `"Laika-1"` 的末尾数字；
+3. 放大至 1.9x 时头顶名称胶囊固定偏移 `-22px` 略压到坦克顶边。
+
+我现在立刻把这 3 处全部修干净。
+
+
+## [181] 助手 (2026-12-04T10:22:38Z)
+
+纯黑盒 `Neon High` 子代理已圆满完成 6v2 / 4v4 / FFA 全链路体检并返回详尽报告：
+- 两款零依赖黑盒协作 Bot（`striker_bot.py` + `support_bot.py`）通过 `verify_bot.py`（`p95 = 0.94ms / 1.64ms`），在 6v2（3×Striker + 3×Support vs 2×Laika）拿下 **72.2% 真实团队胜率（13/18 局）**，4v4 做到 **0 误杀队友**（Laika 4 次），4P FFA 胜率 25%（K/D 0.778），且导出 5 份带千余条 `TeamPing` 的真实 `.ttrep` 回放。
+- 体检同时精准抓出了 5 类高价值痛点：`eval_bot.py` 团队胜率未除以队伍人数导致显示 `433.3%` 且默认并发数在 6-Bot 模式下过载、`tank_arena --help` 未输出帮助反而直接开跑、`verify_bot.py` 压测场景过轻且把冷启动首帧误判为超时、`telemetry.json` 缺每 Bot 耗时分位数与真实脚本名、以及黑盒指南缺部分武器常数与 `team_pings` 线缆细节。
+
+现在进入第四步，一口气把这 5 项 SDK/工具/遥测痛点全部修齐。先快速查看 `subprocess.rs` 的结构以便加入低开销延迟统计。
+
+
+## [182] 助手 (2026-12-04T10:24:38Z)
+
+已升级 `tank_arena`（补齐 `-h/--help`、按脚本名自动命名外部 Bot、批量下发后再起算公平截止时间、以及稳态延迟分位数写入 `.telemetry.json`）。接下来读取 `verify_bot.py` 与黑盒开发指南，同步修齐 `eval_bot.py`、`verify_bot.py` 与文档缺口。
+
+
+## [183] 助手 (2026-12-04T10:27:48Z)
+
+黑盒体检暴露的 5 类问题（`eval_bot.py` 团队胜率算法/拆分统计/并发限流、`tank_arena --help` 与按脚本自动命名、`verify_bot.py` 12×8 团队压测与冷启动排除、`.telemetry.json` 延迟分位数、以及黑盒指南物理常数与 `team_pings` 线缆规则）已全部修齐。
+
+现在进入第五步全量验证：重编 `release` 双程序、跑全工作区单测与黄金哈希、用新版工具复验黑盒 `striker_bot.py` + `support_bot.py` 的 6v2 实战，并用新版观战工作台渲染真实 6v2 回放截图目检修复效果。
+
+
+## [184] 助手 (2026-12-04T10:28:42Z)
+
+全工作区测试、release 编译、升级版 `verify_bot.py` / `eval_bot.py` 6v2 复测、真实 6v2 回放工作台出图和 120Hz 渲染基准正在执行，完成后立刻目视检查新截图。
+
+
+## [185] 助手 (2026-12-04T10:30:57Z)
+
+全工作区单测、升级版 `verify_bot` / `eval_bot` 6v2 复测、`visual_qa` 和 120Hz 基准（16P 全特武达到 **142.1 FPS / 7.04 ms/f**）全部通过。我现在目视检查最新渲染的真实 6v2 黑盒回放工作台截图，确认此前发现的 3 处显示瑕疵已全部消除。
+
+
+## [186] 助手 (2026-12-04T10:31:36Z)
+
+目视复检 [wb_6v2_fullmap.png](file:///C:/Users/Administrator/.gemini/antigravity/brain/229e06ff-3ead-4a17-8d0b-a38d4bb696aa/scratch/route2_final_qa/wb_6v2_fullmap.png) 与 [wb_6v2_follow_zoom.png](file:///C:/Users/Administrator/.gemini/antigravity/brain/229e06ff-3ead-4a17-8d0b-a38d4bb696aa/scratch/route2_final_qa/wb_6v2_follow_zoom.png) 全部过关：上下黑边溢出已彻底遮罩消除，放大 1.9x 时 `striker-1` / `striker-2` / `Laika-7` 头顶标签干净悬浮在车体上方，红蓝双方黑盒 Bot 与 Laika 的实时 `撤退`/`集火` 信号脉冲、右下小地图与 14 个击杀红点时间轴均清晰锐利。
+
+现在进入最后一步：提交路线二全部代码与文档、同步完整对话记录并推送至 `origin/dev-arena`。
