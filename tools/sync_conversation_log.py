@@ -17,12 +17,36 @@ RAW_OUT = REPO_ROOT / "docs" / "raw_transcript" / "transcript_pure_4399.jsonl"
 
 USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 META_RE = re.compile(r"\s*<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>\s*", re.DOTALL)
+SECRET_CAPTURE_PATTERNS = [
+    re.compile(r"密码\s*[:：]?\s*([^\s，,。;；\"'<>\\]+)"),
+    re.compile(r'\$env:SSH_PW\s*=\s*\\?"([^"\\]+)\\?"'),
+    re.compile(r"password\s*=\s*\\?['\"]([^'\"\\]+)\\?['\"]", re.IGNORECASE),
+]
 
 
-def clean_user_content(raw: str) -> str:
+def extract_secrets(text: str) -> set[str]:
+    found: set[str] = set()
+    for pat in SECRET_CAPTURE_PATTERNS:
+        for m in pat.finditer(text):
+            val = m.group(1)
+            if len(val) >= 4 and val != "[REDACTED]":
+                found.add(val)
+    return found
+
+
+def redact_secrets(text: str, extra_secrets: set[str] | None = None) -> str:
+    secrets = extract_secrets(text)
+    if extra_secrets:
+        secrets |= extra_secrets
+    for secret in sorted(secrets, key=len, reverse=True):
+        text = text.replace(secret, "[REDACTED]")
+    return text
+
+
+def clean_user_content(raw: str, extra_secrets: set[str] | None = None) -> str:
     m = USER_REQ_RE.search(raw)
     text = m.group(1) if m else META_RE.sub("", raw)
-    return text.strip()
+    return redact_secrets(text.strip(), extra_secrets)
 
 
 def find_logs_dir(conv_id: str) -> Path:
@@ -39,39 +63,45 @@ def sync_conversation(conv_id: str) -> tuple[int, int, int]:
     src_for_md = full_src if full_src.exists() else compact_src
 
     RAW_OUT.parent.mkdir(parents=True, exist_ok=True)
+    known_secrets: set[str] = set()
     if compact_src.exists():
-        shutil.copy2(compact_src, RAW_OUT)
+        raw_text = compact_src.read_text(encoding="utf-8", errors="replace")
+        known_secrets |= extract_secrets(raw_text)
+    full_text = src_for_md.read_text(encoding="utf-8", errors="replace")
+    known_secrets |= extract_secrets(full_text)
+
+    if compact_src.exists():
+        RAW_OUT.write_text(redact_secrets(raw_text, known_secrets), encoding="utf-8", newline="\n")
 
     total_events = 0
     user_count = 0
     assistant_count = 0
     sections: list[str] = []
 
-    with src_for_md.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            total_events += 1
-            ev = json.loads(line)
-            ev_type = ev.get("type")
-            ts = ev.get("created_at", "")
-            content = ev.get("content")
-            if not isinstance(content, str) or not content.strip():
-                continue
+    for line in full_text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        total_events += 1
+        ev = json.loads(line)
+        ev_type = ev.get("type")
+        ts = ev.get("created_at", "")
+        content = ev.get("content")
+        if not isinstance(content, str) or not content.strip():
+            continue
 
-            if ev_type == "USER_INPUT":
-                cleaned = clean_user_content(content)
-                if not cleaned:
-                    continue
-                user_count += 1
-                sections.append(f"## User #{user_count} ({ts})\n\n{cleaned}\n")
-            elif ev_type == "PLANNER_RESPONSE":
-                cleaned = content.strip()
-                if not cleaned:
-                    continue
-                assistant_count += 1
-                sections.append(f"### Assistant #{assistant_count} ({ts})\n\n{cleaned}\n")
+        if ev_type == "USER_INPUT":
+            cleaned = clean_user_content(content, known_secrets)
+            if not cleaned:
+                continue
+            user_count += 1
+            sections.append(f"## User #{user_count} ({ts})\n\n{cleaned}\n")
+        elif ev_type == "PLANNER_RESPONSE":
+            cleaned = redact_secrets(content.strip(), known_secrets)
+            if not cleaned:
+                continue
+            assistant_count += 1
+            sections.append(f"### Assistant #{assistant_count} ({ts})\n\n{cleaned}\n")
 
     header = (
         "# 纯净 4399 v4.0 完整开发对话记录\n\n"

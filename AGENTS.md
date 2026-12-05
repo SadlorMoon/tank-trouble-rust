@@ -21,3 +21,8 @@ description: Mandatory project rules and persistent user preferences for tank-tr
   - 原生 Rust 测试与编译需设置 `$env:CARGO_BUILD_JOBS = "2"` 与 `-D warnings`（本机 MinGW 需通过 `dlltool-lld.cmd` 包装器链接 `windows-sys`）。
   - 编译 `tank_wasm`（`--target wasm32-unknown-unknown`）前必须先 `Remove-Item Env:RUSTFLAGS`，编译后同步覆盖 `web/tank_wasm.wasm`。
   - 修改桌面端/Bot 后需保持 `target/release/tank_debug_app.exe` 与 `target/release/tank_arena.exe` 为最新 Release 构建。
+
+## 3. 远程 SSH 操作用户电脑的硬性权限边界
+- 通过 SSH 远程连接用户电脑协助拉取、编译、测试或启动演示时，**仅拥有用户桌面 `tanktest` 文件夹（`%USERPROFILE%\Desktop\tanktest`）内的访问与修改权限**。
+- 严禁读取、枚举或修改 `Desktop\tanktest` 以外的任何用户目录或文件，且严禁将 SSH 密码写入任何仓库文件。
+
