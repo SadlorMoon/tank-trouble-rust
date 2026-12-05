@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 2580 条步骤事件）
-> 完整无截断渲染：60 轮用户输入，531 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 2664 条步骤事件）
+> 完整无截断渲染：61 轮用户输入，539 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -4328,3 +4328,58 @@ ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEd0QO7lTTXYvgGriaSdo0ndxcYB3wZun8wtNBSO6eHr
 ### Assistant #531 (2026-12-05T08:17:30Z)
 
 横屏截图整体效果非常干净清晰，顺手在 [style.css](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/style.css) 里微调一下：横屏手机模式下隐藏右侧栏最底部的 `FPS/TPS` 小标签（与竖屏一致），避免与 `FIRE` 键轻微挨边；接着同步完整对话记录并推送到远端。
+
+### Assistant #532 (2026-12-05T08:18:30Z)
+
+已加上**一键横屏**按键，而且专门适配了**微信、QQ、iOS Safari 等禁止系统自动旋屏/全屏的内置浏览器**，现在直接刷新网页就能生效（`11111` 端口服务正在运行，无需重启）！
+
+### 改动说明
+1. **右侧快捷栏新增 `横屏` / `竖屏` 切换按钮**（[index.html](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/index.html)）
+   - 在右侧栏「全屏」上方新增 `#btnRotateLandscape`（`横屏`），点击即切为横屏并变为高亮 `竖屏`，再点一键切回竖屏。
+2. **双策略切换：系统横屏 + CSS 90° 软横屏兜底**（[style.css](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/style.css)、[app.js](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/app.js)）
+   - 在微信 / QQ / 支付宝 / 钉钉 / iOS Safari 等受限浏览器里**零延迟直接启用 90° 顺时针软横屏**（`body.force-landscape` 旋转 `#appViewport`），无需系统权限；
+   - 在 Android Chrome 等支持原生锁屏的浏览器会先尝试全屏 + `screen.orientation.lock('landscape')`（带 `280ms` 超时防卡死），失败自动无缝回退到软横屏；
+   - 如果手机本身之后物理横过来了，会自动退出软横屏，绝不出现二次旋转。
+3. **软横屏下全套画面与触控精准映射**（[app.js](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/app.js)）
+   - **画布尺寸**：改为读取 `canvas.clientWidth × clientHeight`，旋转后画布自动按真实横屏比例（如 `844×390`）满屏居中重绘，打开浮层菜单依然零压缩；
+   - **虚拟摇杆 & `调键位` 拖拽**：通过 `viewportToAppPoint()` 将触控坐标做 90° 逆变换，横屏拿手机推摇杆、拖键位方向 1:1 丝滑贴合，同时自动切到横屏触控布局（并自动开启手柄）。
+
+### 验证与提交
+- 已在 `390×844` 竖屏浏览器模拟微信无旋屏环境实测通过：点击 `横屏` → 画布切换 `844×390`、左右侧栏与三组触控按键完整显示、摇杆上下左右与 `调键位` 拖拽方向精确对齐、浮层菜单打开零压缩、点击 `竖屏` 无损还原，**0 控制台报错**。
+- 已同步完整对话记录并推送至远端 `main`（commit `aba6aba`）。
+
+## User #61 (2026-12-05T08:45:20Z)
+
+1多人对战没法限额客户端那样选对手2特效还是比客户端差，质感还是不一，特别是死线，反正就没有原版的感觉
+
+### Assistant #533 (2026-12-05T08:45:20Z)
+
+先逐行对比桌面端与网页端的两处差距：桌面端多人选对手配置逻辑，以及桌面端 `render/vfx.rs`、`sprites.rs`（尤其是死光炮、爆炸、激光、护盾、坦克与墙体质感）的实现细节。
+
+### Assistant #534 (2026-12-05T08:48:24Z)
+
+已查清全部根因：
+1. **多人选对手差距**：网页端「多人/乱斗」目前只有写死的全 Laika 预设，而服务端已支持 2–8 人及 2v2 任意混编 5 种 AI（`Laika / Master4399 / Sniper / Rusher / Trapper`），只要开放槽位编辑器即可与桌面端一致自由选敌/选队友；
+2. **死光炮与特效质感差距**：网页端死光炮画成了静态三层纯色直线，缺了桌面端原版最核心的**双向反向滚动能量波渐变**、**蓄力空心脉冲环**、**3→7道聚能电弧**与**穿墙石屑**；同时还缺了桌面端的**履带尘土+踢石子**、**8角星炮口火光**、**棱形带拖尾火花**、**护盾受击50粒子爆发**、**蛮牛双角残影与鼻息**，并且多画了桌面端没有的坦克/箱子灰色假阴影、护盾底色偏荧光。
+
+先补齐 WASM 快照里死光倒计时/弹丸速度等字段并重编核心，接着同时实现多人自由选敌与 100% 原版特效质感。
+
+### Assistant #535 (2026-12-05T08:51:17Z)
+
+多人自由选对手/队友槽位编辑器与联机大厅快捷加 Bot 已接入完成（WASM 新字段同步编译成功）。现在按桌面端 `render/vfx.rs` 与 `render.rs` 逐像素重做 [sprites4399.js](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/sprites4399.js)、[vfx4399.js](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/vfx4399.js) 与 [app.js](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/app.js) 的死光炮、爆炸、炮口火光、履带尘石、护盾、蛮牛与激光特效质感。
+
+### Assistant #536 (2026-12-05T08:55:39Z)
+
+死光炮双向反向滚动能量波、蓄力脉冲环、8段穿墙电弧、穿墙石屑、履带尘石、8角星炮口火光、棱形火花、护盾50粒子爆发、蛮牛残影鼻息以及无假阴影原版质感已全部写入并过语法检查；现在启动浏览器实测死光炮蓄力/发射画面与多人自定义选对手开战流程。
+
+### Assistant #537 (2026-12-05T08:56:00Z)
+
+已拉起桌面浏览器测试代理，正在实拍死光炮蓄力与发射瞬间截图，并验证多人混战/2v2自由选对手及召唤 Master4399 + Sniper 实战开局。
+
+### Assistant #538 (2026-12-05T08:58:14Z)
+
+测试代理已全部通过（0 报错），我先查看实拍的死光炮蓄力、死光炮发射、多人选敌界面和 3P 实战截图确认视觉质感，无瑕疵后立即同步对话记录并推送代码。
+
+### Assistant #539 (2026-12-05T08:58:30Z)
+
+实拍截图效果极赞：死光炮的暗边轮廓 + 双向反向滚动白红能量波 + 8段穿墙电弧 + 穿墙石屑、护盾受击50颗菱形火花 + 六边形震动涟漪 + 定向冲击弧、履带尘土 + 踢石子、以及无假阴影的锐利原版坦克全部还原到位，3P 自选 `Master4399 + Sniper` 也顺畅开打。顺手把截图里看到的两个小细节（弹窗打开自动回顶、Toast 提示条层级置顶不遮挡计分卡）修干净，再同步对话记录并推送代码。

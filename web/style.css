@@ -938,6 +938,154 @@ body.force-landscape .app-viewport {
   color: var(--ink-muted);
 }
 
+/* Multiplayer Free Opponent & Team Roster Builder */
+.multi-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.multi-quick-templates {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.multi-slot-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: 7px;
+  margin-bottom: 10px;
+}
+
+.multi-slot-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px;
+  background: #fafafa;
+  border: 1.5px solid var(--border);
+  border-radius: 8px;
+}
+
+.multi-slot-card.is-human {
+  background: #fff6f5;
+  border-color: rgba(230, 25, 25, 0.45);
+}
+
+.multi-slot-card.team-red {
+  border-color: rgba(230, 25, 25, 0.48);
+  background: #fff8f7;
+}
+
+.multi-slot-card.team-blue {
+  border-color: rgba(26, 83, 255, 0.45);
+  background: #f5f8ff;
+}
+
+.multi-slot-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.multi-slot-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 900;
+  color: #1e1e1e;
+}
+
+.multi-slot-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1px solid rgba(0, 0, 0, 0.35);
+  flex-shrink: 0;
+}
+
+.multi-slot-role {
+  font-size: 10px;
+  font-weight: 800;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #e9ecef;
+  color: #334155;
+}
+
+.multi-slot-role.red {
+  background: #ffe4e2;
+  color: #c81616;
+}
+
+.multi-slot-role.blue {
+  background: #e2ecff;
+  color: #1445d6;
+}
+
+.multi-slot-remove {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid #cccccc;
+  border-radius: 50%;
+  background: #ffffff;
+  color: #555555;
+  font-size: 12px;
+  font-weight: 900;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.multi-slot-remove:hover {
+  background: #ffe4e4;
+  border-color: var(--red-4399);
+  color: #b51414;
+}
+
+.multi-slot-select {
+  width: 100%;
+  height: 26px;
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.multi-slot-human-tag {
+  height: 26px;
+  display: flex;
+  align-items: center;
+  padding: 0 7px;
+  border-radius: var(--radius);
+  background: #ffffff;
+  border: 1px dashed rgba(230, 25, 25, 0.4);
+  font-size: 11.5px;
+  font-weight: 800;
+  color: #b81111;
+}
+
+.multi-options-row {
+  margin-bottom: 10px;
+}
+
+.multi-cta-row {
+  margin-bottom: 4px;
+}
+
+.local-divider {
+  margin: 10px 0 8px;
+  border-top: 1px dashed var(--border);
+}
+
 /* Shared Arcade Inputs & Buttons inside Modal & Replay Dock */
 .arcade-select,
 .arcade-input {

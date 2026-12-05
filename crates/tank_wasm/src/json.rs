@@ -380,6 +380,10 @@ pub fn write_render_snapshot_json(
         push_f64(out, px);
         out.push_str(",\"py\":");
         push_f64(out, py);
+        out.push_str(",\"vx\":");
+        push_f64(out, proj.velocity.x);
+        out.push_str(",\"vy\":");
+        push_f64(out, proj.velocity.y);
         out.push_str(",\"angle\":");
         push_f64(out, proj.angle_deg);
         out.push_str(",\"pangle\":");
@@ -539,7 +543,11 @@ pub fn write_render_snapshot_json(
         push_f64(out, ray.charge_radius);
         out.push_str(",\"thickness\":");
         push_f64(out, ray.thickness);
-        out.push('}');
+        let _ = write!(
+            out,
+            ",\"warmup_left\":{},\"active_left\":{}}}",
+            ray.warmup_left, ray.active_left
+        );
     }
 
     // Mines (respect 4399 visibility: settled invisible mines have opacity == 0.0,
@@ -612,6 +620,7 @@ pub fn write_render_snapshot_json(
             EquipmentSnapshot::ElToro {
                 owner,
                 phase,
+                horns,
                 impacts_left,
                 ..
             } => {
@@ -622,9 +631,17 @@ pub fn write_render_snapshot_json(
                 };
                 let _ = write!(
                     out,
-                    "{{\"kind\":\"el_toro\",\"owner\":{},\"phase\":\"{}\",\"ticks\":{},\"impacts_left\":{}}}",
+                    "{{\"kind\":\"el_toro\",\"owner\":{},\"phase\":\"{}\",\"ticks\":{},\"impacts_left\":{},\"horns\":[[",
                     owner, phase_name, ticks, impacts_left
                 );
+                push_f64(out, horns[0].x);
+                out.push(',');
+                push_f64(out, horns[0].y);
+                out.push_str("],[");
+                push_f64(out, horns[1].x);
+                out.push(',');
+                push_f64(out, horns[1].y);
+                out.push_str("]]}");
             }
         }
     }
@@ -654,7 +671,7 @@ pub fn write_render_snapshot_json(
         push_f64(out, angle);
         out.push_str(",\"alpha\":");
         push_f64(out, alpha);
-        out.push_str(",\"corners\":[");
+        let _ = write!(out, ",\"age\":{},\"corners\":[", trail.age);
         for (j, c) in trail.corners.iter().enumerate() {
             if j > 0 {
                 out.push(',');

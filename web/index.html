@@ -16,11 +16,11 @@
     <canvas id="gameCanvas" class="game-canvas" aria-label="坦克动荡 4399 战场"></canvas>
     <div id="dropHint" class="drop-overlay hidden">松开即可加载 .ttrep 回放文件</div>
     <div id="wasmStatusBanner" class="wasm-banner">正在加载 Pure 4399 WASM 核心与原版素材...</div>
-    <div id="toastBanner" class="toast-banner hidden" role="status" aria-live="polite"></div>
     <div id="takeoverBanner" class="takeover-banner hidden">
       正在实时接管 <strong id="takeoverSlotLabel">P1</strong> 对战 Laika (WASD/方向键移动，空格开火，Backspace 返回原录像)
     </div>
   </main>
+  <div id="toastBanner" class="toast-banner hidden" role="status" aria-live="polite"></div>
 
   <!-- Left Side Rail: Brand, Round Pill, Team Score, Vertical Score Cards & Laika Portrait -->
   <aside id="leftRail" class="left-rail" aria-label="战局计分与状态">
@@ -131,28 +131,59 @@
           </div>
         </section>
 
-        <!-- Tab 2: Local Multiplayer & Brawl Sandbox -->
+        <!-- Tab 2: Custom Multiplayer Roster Builder & Local Sandbox -->
         <section id="panelLocal" class="tab-panel">
           <div class="section-head">
-            <h2 class="section-title">本地预设与乱斗沙盒</h2>
-            <span class="section-sub">纯 WASM 25Hz 原版物理内核 · 最高 120/144Hz 丝滑插值</span>
+            <h2 class="section-title">多人对战 · 自由选对手 / 队友</h2>
+            <span class="section-sub">支持 2–8 人混战与 2v2 团队，每个槽位自由选 Bot；全 Laika 本地秒开，含高阶 Bot 自动联机开房</span>
           </div>
 
-          <div class="btn-group wrap-group">
-            <button class="arcade-btn selected-preset" data-preset="1p_laika">1P vs Laika</button>
-            <button class="arcade-btn" data-preset="2p_local">双人同屏 (WASD+方向键)</button>
-            <button class="arcade-btn" data-preset="1p_2laika">1P vs 双Laika</button>
-            <button class="arcade-btn" data-preset="3laika">三Laika观战</button>
-            <button class="arcade-btn" data-preset="4p_large" title="10×7 大迷宫 + 分散出生，1P vs 3 Laika">4P 大迷宫混战</button>
-            <button class="arcade-btn" data-preset="team_2v2" title="10×7 大迷宫 + 对角出生，P1+红AI vs 蓝双AI">2v2 团队战</button>
+          <div class="multi-toolbar">
+            <div class="rule-switch-group" role="group" aria-label="多人赛制">
+              <button id="multiModeFfa" type="button" class="arcade-btn small selected-preset" aria-pressed="true">多人混战 (FFA)</button>
+              <button id="multiMode2v2" type="button" class="arcade-btn small" aria-pressed="false">2v2 团队战</button>
+            </div>
+            <div class="multi-quick-templates">
+              <span class="drawer-label">快捷阵容:</span>
+              <button type="button" class="chip-btn" data-multi-template="ffa3_elite">1v2双强</button>
+              <button type="button" class="chip-btn" data-multi-template="ffa4_allstar">4P全明星</button>
+              <button type="button" class="chip-btn" data-multi-template="team2v2_elite">2v2巅峰</button>
+              <button type="button" class="chip-btn" data-multi-template="ffa4_laika">4P全Laika</button>
+            </div>
           </div>
+
+          <div id="multiSlotList" class="multi-slot-list" aria-label="多人对战槽位列表"></div>
+
+          <div class="duel-options-row multi-options-row">
+            <div class="btn-group">
+              <button id="btnMultiAddSlot" type="button" class="arcade-btn small">+ 添加对手 (最多8人)</button>
+              <label class="checkbox-field">
+                <input id="multiBrawlMode" type="checkbox" />
+                <span>护盾道具乱斗</span>
+              </label>
+              <label class="checkbox-field">
+                <input id="multiLargeMaze" type="checkbox" checked />
+                <span>10×7 大迷宫</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="duel-cta-row multi-cta-row">
+            <button id="btnStartMulti" type="button" class="arcade-btn primary duel-start-btn">开始多人对战</button>
+            <span id="multiStatusText" class="duel-status-text">4人混战 · P1 vs Master4399 + Sniper + Rusher</span>
+          </div>
+
+          <div class="local-divider"></div>
 
           <div class="panel-row modal-row">
-            <div class="btn-group">
-              <button id="btnLocalModalRestart" type="button" class="arcade-btn accent">重新开局 (R)</button>
-              <button id="btnLocalModalBrawl" type="button" class="arcade-btn" aria-pressed="false">护盾道具乱斗 (B)</button>
-              <button id="btnLocalSpawnCrate" type="button" class="arcade-btn">刷道具箱 (C)</button>
-              <button id="btnWeaponDrawer" type="button" class="arcade-btn">武器/装备测试 ▾</button>
+            <div class="btn-group wrap-group">
+              <span class="drawer-label">同屏/沙盒:</span>
+              <button class="arcade-btn small" data-preset="2p_local">双人同屏 (WASD+方向键)</button>
+              <button class="arcade-btn small" data-preset="3laika">三Laika观战</button>
+              <button id="btnLocalModalRestart" type="button" class="arcade-btn accent small">重新开局 (R)</button>
+              <button id="btnLocalModalBrawl" type="button" class="arcade-btn small" aria-pressed="false">乱斗 (B)</button>
+              <button id="btnLocalSpawnCrate" type="button" class="arcade-btn small">刷道具箱 (C)</button>
+              <button id="btnWeaponDrawer" type="button" class="arcade-btn small">武器/装备测试 ▾</button>
             </div>
           </div>
 
@@ -227,6 +258,18 @@
             <div id="netSeatList" class="seat-list"></div>
             <div class="lobby-rules">
               <div id="netHostRules" class="host-rules host-only hidden">
+                <label class="field">
+                  <span>人数</span>
+                  <select id="netMaxTanksSelect" class="arcade-select small" aria-label="房间最大人数">
+                    <option value="2">2人</option>
+                    <option value="3">3人</option>
+                    <option value="4" selected>4人</option>
+                    <option value="5">5人</option>
+                    <option value="6">6人</option>
+                    <option value="7">7人</option>
+                    <option value="8">8人</option>
+                  </select>
+                </label>
                 <button id="btnNetRuleBrawl" type="button" class="arcade-btn small rule-toggle" aria-pressed="false">护盾乱斗</button>
                 <button id="btnNetRuleLargeMaze" type="button" class="arcade-btn small rule-toggle" aria-pressed="false">10×7大迷宫</button>
                 <button id="btnNetRuleTeam2v2" type="button" class="arcade-btn small rule-toggle" aria-pressed="false">2v2团队</button>
@@ -243,7 +286,11 @@
                 <option value="4">Trapper</option>
               </select>
               <button id="btnNetAddBot" type="button" class="arcade-btn host-only hidden">+ 加 Bot</button>
-              <button id="btnNetAddLaika" type="button" class="arcade-btn host-only hidden">+ 加 Laika</button>
+              <button id="btnNetAddLaika" type="button" class="arcade-btn host-only hidden">+ Laika</button>
+              <button type="button" class="arcade-btn small host-only hidden" data-quick-bot="1">+ Master</button>
+              <button type="button" class="arcade-btn small host-only hidden" data-quick-bot="2">+ Sniper</button>
+              <button type="button" class="arcade-btn small host-only hidden" data-quick-bot="3">+ Rusher</button>
+              <button type="button" class="arcade-btn small host-only hidden" data-quick-bot="4">+ Trapper</button>
               <button id="btnNetRemoveLaika" type="button" class="arcade-btn host-only hidden">- 删 AI</button>
               <button id="btnNetStart" type="button" class="arcade-btn primary host-only hidden">开始对战</button>
               <button id="btnNetRestart" type="button" class="arcade-btn accent host-only hidden">下一局</button>

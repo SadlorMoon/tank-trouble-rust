@@ -3,16 +3,16 @@
 
 const PIXELS_PER_UNIT = 4.0;
 
-// Authentic 4399 team color definitions for slots 0..7 + Laika override.
+// Authentic 4399 team color definitions matching Desktop assets.rs COLORS & render/tank.rs TankColors.
 export const TEAM_PALETTE = [
   { name: '红方', hull: '#FF0000', turret: '#FF0000', body: '#AB1616', vecTurret: '#E61919', light: '#FF5353', shade: '#B01515', energy: '#EF4141', badge: '#E61919' },
   { name: '绿方', hull: '#00FF00', turret: '#00FF00', body: '#137A13', vecTurret: '#19D919', light: '#76EB58', shade: '#149714', energy: '#31BA5B', badge: '#19B819' },
   { name: '蓝方', hull: '#0000FF', turret: '#0000FF', body: '#173CB6', vecTurret: '#1A53FF', light: '#729BFF', shade: '#183CC5', energy: '#4E80EC', badge: '#1A53FF' },
-  { name: '黄方', hull: '#E6B800', turret: '#E6B800', body: '#B08B00', vecTurret: '#E6B800', light: '#FFE066', shade: '#8C6D00', energy: '#F2C91D', badge: '#D4A400' },
-  { name: '紫方', hull: '#9B30FF', turret: '#9B30FF', body: '#6C1FB8', vecTurret: '#9B30FF', light: '#C68AFF', shade: '#52158C', energy: '#AD52FF', badge: '#9B30FF' },
-  { name: '青方', hull: '#00B8CC', turret: '#00B8CC', body: '#00818F', vecTurret: '#00B8CC', light: '#5CE6F5', shade: '#00636E', energy: '#1AD1E6', badge: '#009FB0' },
-  { name: '橙方', hull: '#FF7700', turret: '#FF7700', body: '#BA5700', vecTurret: '#FF7700', light: '#FFA857', shade: '#914300', energy: '#FF881F', badge: '#E86A00' },
-  { name: '洋红', hull: '#E62E8A', turret: '#E62E8A', body: '#A81E63', vecTurret: '#E62E8A', light: '#FF75BA', shade: '#82144B', energy: '#F2499D', badge: '#D9267F' },
+  { name: '橙方', hull: '#E67E22', turret: '#E67E22', body: '#B35912', vecTurret: '#E67E22', light: '#FFA95C', shade: '#9E4B0D', energy: '#F39C3D', badge: '#E67E22' },
+  { name: '紫方', hull: '#9B30FF', turret: '#9B30FF', body: '#6D1AB8', vecTurret: '#9B30FF', light: '#C688FF', shade: '#5E14A3', energy: '#B05CFF', badge: '#9B30FF' },
+  { name: '青方', hull: '#00B8CC', turret: '#00B8CC', body: '#008291', vecTurret: '#00B8CC', light: '#5EE6F5', shade: '#006E7A', energy: '#26D0E3', badge: '#009FB0' },
+  { name: '洋红', hull: '#E62E8A', turret: '#E62E8A', body: '#A81D62', vecTurret: '#E62E8A', light: '#FF78BC', shade: '#941655', energy: '#F052A1', badge: '#D9267F' },
+  { name: '金方', hull: '#C89B00', turret: '#C89B00', body: '#947200', vecTurret: '#C89B00', light: '#F5CF4C', shade: '#806200', energy: '#E0B319', badge: '#C89B00' },
 ];
 
 export const LAIKA_COLORS = {
@@ -400,8 +400,6 @@ export class Sprites4399 {
       }
     }
 
-    this._drawTankShadow(ctx, ox, oy, x, y, angleDeg, tankScale, viewScale);
-
     if (hull && turret) {
       this.drawSprite(ctx, hull, ox, oy, x, y, angleDeg, tankScale, viewScale, 1.0);
       this.drawSprite(ctx, turret, ox, oy, x, y, angleDeg, tankScale, viewScale, 1.0);
@@ -570,13 +568,11 @@ export class Sprites4399 {
     }
 
     if (sprite) {
-      this._drawCrateShadow(ctx, ox, oy, crate.x, crate.y, angle, crateScale, viewScale);
       this.drawSprite(ctx, sprite, ox, oy, crate.x, crate.y, angle, crateScale, viewScale, 1.0);
       return;
     }
 
     // Vector wooden crate fallback
-    this._drawCrateShadow(ctx, ox, oy, crate.x, crate.y, angle, crateScale, viewScale);
     ctx.save();
     ctx.translate(ox + crate.x * viewScale, oy + crate.y * viewScale);
     ctx.rotate((angle * Math.PI) / 180);
@@ -666,6 +662,18 @@ export class Sprites4399 {
 
     if (sprite) {
       this.drawSprite(ctx, sprite, ox, oy, x, y, angleDeg, scale, viewScale, opacity);
+      if (kind === 'gatling') {
+        // Desktop render.rs L970-972: vivid team-colored core dot on Gatling rounds
+        const laika = isLaikaSlot(owner, aiMask, isTeam2v2);
+        const coreColor = laika ? '#4E5766' : getTeamColors(owner, aiMask, isTeam2v2).vecTurret;
+        ctx.save();
+        ctx.globalAlpha = 235 / 255;
+        ctx.fillStyle = coreColor;
+        ctx.beginPath();
+        ctx.arc(ox + x * viewScale, oy + y * viewScale, 1.05 * unit * viewScale, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
       return;
     }
 

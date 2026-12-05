@@ -1410,9 +1410,9 @@ class Renderer4399 {
     c.fillStyle = '#E6E6E6';
     c.fillRect(ox, oy, drawW, drawH);
 
-    // #4D4D4D square-cap walls matching desktop render.rs draw_arena()
+    // #4D4D4D square-cap walls matching Desktop render.rs draw_arena() (2 * floor(scale / 16))
     if (walls.length > 0) {
-      const wallThick = Number(snap.wall_thickness) > 0 ? Number(snap.wall_thickness) : Math.max(2, halfWall * 2);
+      const wallThick = Math.max(2, halfWall * 2);
       c.strokeStyle = '#4D4D4D';
       c.lineWidth = Math.max(1.5, wallThick * viewScale);
       c.lineCap = 'square';
@@ -1503,8 +1503,8 @@ class Renderer4399 {
       tankPoses.set(t.id, { x: ix, y: iy, angle: ia });
     }
 
-    // 4. Laser aimer dotted reflection
-    this.vfx.drawAimers(ctx, snap, ox, oy, viewScale);
+    // 4. Laser aimer dotted reflection (interpolated muzzle!)
+    this.vfx.drawAimers(ctx, snap, ox, oy, viewScale, tankPoses);
 
     // 4.5. Optional Cyber Cricket breadcrumb trails (X)
     if (spectatorCtx && spectatorCtx.showTrails && spectatorCtx.overlay) {
@@ -1571,11 +1571,11 @@ class Renderer4399 {
       }
     }
 
-    // 7. Remote RC signal waves
-    this.vfx.drawRemoteWaves(ctx, snap, ox, oy, viewScale, tankPoses);
+    // 7. Remote RC signal waves (antenna-anchored + interpolated missile target!)
+    this.vfx.drawRemoteWaves(ctx, snap, ox, oy, viewScale, tankPoses, alpha);
 
-    // 8. Death rays
-    this.vfx.drawDeathRays(ctx, snap, ox, oy, viewScale);
+    // 8. Death rays (exact Desktop dual counter-scrolling plasma waves + wall lightning!)
+    this.vfx.drawDeathRays(ctx, snap, ox, oy, viewScale, alpha);
 
     // 9. Mines (warning pulse + blinking sprite)
     if (Array.isArray(snap.mines)) {
@@ -2375,6 +2375,11 @@ class Tank4399App {
     this.selectedDuelBotKind = 0;
     this.duelBrawlMode = false;
     this.duelLargeMaze = false;
+    // Custom Multiplayer (FFA 2-8P / 2v2 Team) Roster Builder state
+    this.multiTeam2v2 = false;
+    this.multiBotSlots = [1, 2, 3]; // Default 4P All-Star: Master4399 + Sniper + Rusher
+    this.multiBrawlMode = false;
+    this.multiLargeMaze = true;
     this.pendingDuel = null;
     this.activeDuelBotName = null;
     this.toastTimer = null;
@@ -2488,7 +2493,16 @@ class Tank4399App {
       duelLargeMaze: byId('duelLargeMaze'),
       btnStartDuel: byId('btnStartDuel'),
       duelStatusText: byId('duelStatusText'),
-      // Local Tab
+      // Local & Custom Multiplayer Tab
+      multiModeFfa: byId('multiModeFfa'),
+      multiMode2v2: byId('multiMode2v2'),
+      multiTemplateBtns: Array.from(document.querySelectorAll('[data-multi-template]')),
+      multiSlotList: byId('multiSlotList'),
+      btnMultiAddSlot: byId('btnMultiAddSlot'),
+      multiBrawlMode: byId('multiBrawlMode'),
+      multiLargeMaze: byId('multiLargeMaze'),
+      btnStartMulti: byId('btnStartMulti'),
+      multiStatusText: byId('multiStatusText'),
       presetBtns: Array.from(document.querySelectorAll('[data-preset]')),
       btnLocalModalRestart: byId('btnLocalModalRestart'),
       btnLocalModalBrawl: byId('btnLocalModalBrawl'),
@@ -2510,6 +2524,7 @@ class Tank4399App {
       netLobbyBar: byId('netLobbyBar'),
       netSeatList: byId('netSeatList'),
       netHostRules: byId('netHostRules'),
+      netMaxTanksSelect: byId('netMaxTanksSelect'),
       btnNetRuleBrawl: byId('btnNetRuleBrawl'),
       btnNetRuleLargeMaze: byId('btnNetRuleLargeMaze'),
       btnNetRuleTeam2v2: byId('btnNetRuleTeam2v2'),
@@ -2518,6 +2533,7 @@ class Tank4399App {
       netBotSelect: byId('netBotSelect'),
       btnNetAddBot: byId('btnNetAddBot'),
       btnNetAddLaika: byId('btnNetAddLaika'),
+      netQuickBotBtns: Array.from(document.querySelectorAll('[data-quick-bot]')),
       btnNetRemoveLaika: byId('btnNetRemoveLaika'),
       btnNetStart: byId('btnNetStart'),
       btnNetRestart: byId('btnNetRestart'),
@@ -2633,6 +2649,8 @@ class Tank4399App {
     } else {
       this.setMenuTab(this.menuTab);
     }
+    const body = this.dom.menuModal?.querySelector('.menu-body');
+    if (body) body.scrollTop = 0;
   }
 
   closeMenu() {
@@ -2749,6 +2767,273 @@ class Tank4399App {
     }
 
     this._syncDuelStatusText();
+    this._renderMultiRoster();
+  }
+
+  _botEntryByKind(kind) {
+    return this.botCatalog.find((b) => b.kind === kind) || this.botCatalog[0] || DEFAULT_BOT_CATALOG[0];
+  }
+
+  _renderMultiRoster() {
+    const container = this.dom.multiSlotList;
+    if (!container) return;
+
+    const is2v2 = Boolean(this.multiTeam2v2);
+    if (is2v2) {
+      while (this.multiBotSlots.length < 3) this.multiBotSlots.push(0);
+      if (this.multiBotSlots.length > 3) this.multiBotSlots = this.multiBotSlots.slice(0, 3);
+    } else {
+      if (this.multiBotSlots.length < 1) this.multiBotSlots = [0];
+      if (this.multiBotSlots.length > 7) this.multiBotSlots = this.multiBotSlots.slice(0, 7);
+    }
+
+    const totalTanks = 1 + this.multiBotSlots.length;
+    const aiMask = ((1 << totalTanks) - 1) & ~1;
+    const frag = document.createDocumentFragment();
+
+    // Slot 0: P1 (Human)
+    const p1Card = document.createElement('div');
+    p1Card.className = 'multi-slot-card is-human' + (is2v2 ? ' team-red' : '');
+    const p1Head = document.createElement('div');
+    p1Head.className = 'multi-slot-head';
+    const p1Title = document.createElement('span');
+    p1Title.className = 'multi-slot-title';
+    const p1Dot = document.createElement('span');
+    p1Dot.className = 'multi-slot-dot';
+    p1Dot.style.background = getTeamColors(0, aiMask, is2v2).badge;
+    p1Title.appendChild(p1Dot);
+    p1Title.appendChild(document.createTextNode('1号位 · P1'));
+    const p1Role = document.createElement('span');
+    p1Role.className = 'multi-slot-role' + (is2v2 ? ' red' : '');
+    p1Role.textContent = is2v2 ? '红队1 (你)' : '玩家 (你)';
+    p1Head.appendChild(p1Title);
+    p1Head.appendChild(p1Role);
+    const p1Tag = document.createElement('div');
+    p1Tag.className = 'multi-slot-human-tag';
+    p1Tag.textContent = '本地操控 (WASD / 摇杆)';
+    p1Card.appendChild(p1Head);
+    p1Card.appendChild(p1Tag);
+    frag.appendChild(p1Card);
+
+    // Slots 1..N: Configurable AI Bots
+    this.multiBotSlots.forEach((botKind, idx) => {
+      const slot = idx + 1;
+      const card = document.createElement('div');
+      card.className =
+        'multi-slot-card' + (is2v2 ? (slot < 2 ? ' team-red' : ' team-blue') : '');
+
+      const head = document.createElement('div');
+      head.className = 'multi-slot-head';
+
+      const title = document.createElement('span');
+      title.className = 'multi-slot-title';
+      const dot = document.createElement('span');
+      dot.className = 'multi-slot-dot';
+      dot.style.background = getTeamColors(slot, aiMask, is2v2).badge;
+      title.appendChild(dot);
+      title.appendChild(document.createTextNode(`${slot + 1}号位`));
+
+      const rightBox = document.createElement('span');
+      rightBox.style.display = 'inline-flex';
+      rightBox.style.alignItems = 'center';
+      rightBox.style.gap = '4px';
+
+      const roleTag = document.createElement('span');
+      roleTag.className =
+        'multi-slot-role' + (is2v2 ? (slot < 2 ? ' red' : ' blue') : '');
+      roleTag.textContent = is2v2
+        ? slot === 1
+          ? '红队队友'
+          : `蓝队${slot - 1}`
+        : `对手 ${slot}`;
+      rightBox.appendChild(roleTag);
+
+      if (!is2v2 && this.multiBotSlots.length > 1) {
+        const rmBtn = document.createElement('button');
+        rmBtn.type = 'button';
+        rmBtn.className = 'multi-slot-remove';
+        rmBtn.title = '移除此对手';
+        rmBtn.textContent = '×';
+        rmBtn.addEventListener('click', () => {
+          this.audio.playUiClick();
+          this.multiBotSlots.splice(idx, 1);
+          this._renderMultiRoster();
+        });
+        rightBox.appendChild(rmBtn);
+      }
+
+      head.appendChild(title);
+      head.appendChild(rightBox);
+
+      const sel = document.createElement('select');
+      sel.className = 'arcade-select multi-slot-select';
+      sel.setAttribute('aria-label', `${slot + 1}号位 AI 选择`);
+      for (const bot of this.botCatalog) {
+        const opt = document.createElement('option');
+        opt.value = String(bot.kind);
+        opt.textContent = bot.title ? `${bot.name} · ${bot.title}` : bot.name;
+        if (bot.kind === botKind) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      sel.addEventListener('change', () => {
+        this.multiBotSlots[idx] = Number(sel.value) || 0;
+        this._syncMultiStatusText();
+        sel.blur();
+      });
+
+      card.appendChild(head);
+      card.appendChild(sel);
+      frag.appendChild(card);
+    });
+
+    container.replaceChildren(frag);
+    this._syncMultiStatusText();
+  }
+
+  _syncMultiStatusText() {
+    const is2v2 = Boolean(this.multiTeam2v2);
+    if (this.dom.multiModeFfa) {
+      this.dom.multiModeFfa.classList.toggle('selected-preset', !is2v2);
+      this.dom.multiModeFfa.setAttribute('aria-pressed', String(!is2v2));
+    }
+    if (this.dom.multiMode2v2) {
+      this.dom.multiMode2v2.classList.toggle('selected-preset', is2v2);
+      this.dom.multiMode2v2.setAttribute('aria-pressed', String(is2v2));
+    }
+    if (this.dom.btnMultiAddSlot) {
+      const canAdd = !is2v2 && this.multiBotSlots.length < 7;
+      this.dom.btnMultiAddSlot.classList.toggle('hidden', is2v2);
+      this.dom.btnMultiAddSlot.disabled = !canAdd;
+      this.dom.btnMultiAddSlot.textContent = canAdd
+        ? `+ 添加对手 (${1 + this.multiBotSlots.length}/8)`
+        : '已达最大 8 人';
+    }
+    if (this.dom.multiBrawlMode) {
+      this.dom.multiBrawlMode.checked = Boolean(this.multiBrawlMode);
+    }
+    if (this.dom.multiLargeMaze) {
+      this.dom.multiLargeMaze.checked = Boolean(this.multiLargeMaze);
+    }
+    if (this.dom.multiStatusText) {
+      const botNames = this.multiBotSlots.map((k) => this._botEntryByKind(k).name);
+      const allLaikaLocal = this.multiBotSlots.every((k) => k === 0) && 1 + this.multiBotSlots.length <= 4;
+      const modeDesc = is2v2
+        ? `2v2 团队 · 红(P1+${botNames[0] || 'Laika'}) vs 蓝(${botNames[1] || 'Laika'}+${botNames[2] || 'Laika'})`
+        : `${1 + this.multiBotSlots.length}人混战 · P1 vs ${botNames.join(' + ')}`;
+      const extras = [];
+      if (this.multiBrawlMode) extras.push('护盾乱斗');
+      if (this.multiLargeMaze) extras.push('10×7大迷宫');
+      extras.push(allLaikaLocal ? '本地秒开' : '联机AI房');
+      this.dom.multiStatusText.textContent = `${modeDesc} · ${extras.join(' · ')}`;
+    }
+  }
+
+  applyMultiTemplate(tpl) {
+    if (tpl === 'ffa3_elite') {
+      this.multiTeam2v2 = false;
+      this.multiBotSlots = [1, 2]; // Master4399 + Sniper
+      this.multiLargeMaze = false;
+    } else if (tpl === 'ffa4_allstar') {
+      this.multiTeam2v2 = false;
+      this.multiBotSlots = [1, 2, 3]; // Master4399 + Sniper + Rusher
+      this.multiLargeMaze = true;
+    } else if (tpl === 'team2v2_elite') {
+      this.multiTeam2v2 = true;
+      this.multiBotSlots = [1, 2, 4]; // P1+Master vs Sniper+Trapper
+      this.multiLargeMaze = true;
+    } else if (tpl === 'ffa4_laika') {
+      this.multiTeam2v2 = false;
+      this.multiBotSlots = [0, 0, 0];
+      this.multiLargeMaze = true;
+    }
+    this._renderMultiRoster();
+  }
+
+  startCustomMultiMatch() {
+    if (!this.wasm.ready) {
+      this.showToast('WASM 核心尚未加载完成', 'warn');
+      return;
+    }
+    const is2v2 = Boolean(this.multiTeam2v2);
+    const botKinds = is2v2
+      ? [
+          this.multiBotSlots[0] ?? 0,
+          this.multiBotSlots[1] ?? 0,
+          this.multiBotSlots[2] ?? 0,
+        ]
+      : this.multiBotSlots.slice(0, 7);
+    if (botKinds.length === 0) botKinds.push(0);
+
+    const totalTanks = 1 + botKinds.length;
+    const brawl = Boolean(this.multiBrawlMode);
+    const largeMaze = is2v2 ? true : Boolean(this.multiLargeMaze);
+    const allLaikaLocal = botKinds.every((k) => k === 0) && totalTanks <= 4;
+
+    if (allLaikaLocal) {
+      // Zero-latency local WASM match!
+      this._clearPendingDuel();
+      if (this.netConnected) this.disconnectOnline();
+      this.activeDuelBotName = null;
+      this.localBrawlMode = brawl;
+      this._syncBrawlButton();
+      this.wasm.localSetBrawl(brawl ? 1 : 0);
+      this.switchTab('local');
+      this.localPreset = is2v2 ? 'team_2v2' : totalTanks >= 4 ? '4p_large' : totalTanks === 3 ? '1p_2laika' : '1p_laika';
+      const aiMask = ((1 << totalTanks) - 1) & ~1;
+      this.wasm.localNewConfigured(randomSeedBigInt(), totalTanks, aiMask, largeMaze ? 1 : 0, is2v2 ? 1 : 0);
+      this.logicAccumMs = 0;
+      this.vfx.reset();
+      this.spectator.clearAll();
+      this.audio.resetSequence();
+      this.lastScoreKey = '';
+      if (!this.labelsManualOverride) {
+        this.labelMode = totalTanks > 2 || brawl ? 'translucent' : 'hidden';
+        this._syncOverlayButtons();
+      }
+      this._refreshSnapshot(0);
+      this.closeMenu();
+      this.showToast(
+        is2v2 ? '开始本地 2v2 团队战 (全 Laika)' : `开始本地 ${totalTanks}人混战 (全 Laika)`,
+        'ok',
+        1800
+      );
+      return;
+    }
+
+    // Server-powered custom multi-bot room (2-8P FFA or 2v2 with any mix of Master4399 / Sniper / Rusher / Trapper / Laika)
+    const botNames = botKinds.map((k) => this._botEntryByKind(k).name);
+    const summaryName = is2v2
+      ? `2v2 (${botNames[0]} vs ${botNames[1]}+${botNames[2]})`
+      : `${totalTanks}P (${botNames.join('+')})`;
+    const randHex = Math.floor(Math.random() * 0xffff)
+      .toString(16)
+      .padStart(4, '0');
+    const roomId = `${is2v2 ? 't2v2' : `ffa${totalTanks}`}_${randHex}`;
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const wsUrl =
+      (this.dom.netWsUrl?.value || '').trim() ||
+      (location.host ? `${proto}://${location.host}/ws` : 'ws://127.0.0.1:11111/ws');
+
+    this._clearPendingDuel();
+    this.dom.netWsUrl.value = wsUrl;
+    this.dom.netRoomId.value = roomId;
+    this.dom.netRole.value = '0';
+    this.activeDuelBotName = summaryName;
+    this.pendingDuel = {
+      botKinds,
+      maxTanks: totalTanks,
+      team2v2: is2v2,
+      name: summaryName,
+      brawl,
+      largeMaze,
+      stage: 'connecting',
+      startTimer: null,
+    };
+
+    this.switchTab('online');
+    this.closeMenu();
+    this.showToast(`正在组建 ${summaryName}...`, '', 4000);
+    this.connectOnline();
   }
 
   _syncDuelStatusText() {
@@ -2817,6 +3102,9 @@ class Tank4399App {
     this.activeDuelBotName = bot.name;
     this.pendingDuel = {
       kind: bot.kind,
+      botKinds: [bot.kind],
+      maxTanks: 2,
+      team2v2: false,
       id: bot.id,
       name: bot.name,
       brawl,
@@ -2963,6 +3251,56 @@ class Tank4399App {
       this.audio.unlock();
       this.audio.playUiClick();
       this.startDuel1v1();
+    });
+
+    // Custom Multiplayer Roster Builder controls
+    this.dom.multiModeFfa?.addEventListener('click', () => {
+      this.audio.playUiClick();
+      this.multiTeam2v2 = false;
+      this._renderMultiRoster();
+    });
+
+    this.dom.multiMode2v2?.addEventListener('click', () => {
+      this.audio.playUiClick();
+      this.multiTeam2v2 = true;
+      this.multiLargeMaze = true;
+      this._renderMultiRoster();
+    });
+
+    for (const btn of this.dom.multiTemplateBtns || []) {
+      btn.addEventListener('click', () => {
+        this.audio.playUiClick();
+        this.applyMultiTemplate(btn.dataset.multiTemplate);
+      });
+    }
+
+    this.dom.btnMultiAddSlot?.addEventListener('click', () => {
+      this.audio.playUiClick();
+      if (!this.multiTeam2v2 && this.multiBotSlots.length < 7) {
+        // Cycle through distinct elite bots as default when adding a slot
+        const nextKind = ((this.multiBotSlots.length) % 4) + 1;
+        this.multiBotSlots.push(nextKind);
+        if (1 + this.multiBotSlots.length >= 4) {
+          this.multiLargeMaze = true;
+        }
+        this._renderMultiRoster();
+      }
+    });
+
+    this.dom.multiBrawlMode?.addEventListener('change', () => {
+      this.multiBrawlMode = Boolean(this.dom.multiBrawlMode.checked);
+      this._syncMultiStatusText();
+    });
+
+    this.dom.multiLargeMaze?.addEventListener('change', () => {
+      this.multiLargeMaze = Boolean(this.dom.multiLargeMaze.checked);
+      this._syncMultiStatusText();
+    });
+
+    this.dom.btnStartMulti?.addEventListener('click', () => {
+      this.audio.unlock();
+      this.audio.playUiClick();
+      this.startCustomMultiMatch();
     });
 
     // Pacing selector
@@ -3128,6 +3466,14 @@ class Tank4399App {
       this._copyInviteLink();
     });
 
+    this.dom.netMaxTanksSelect?.addEventListener('change', () => {
+      const nextMax = clamp(Number(this.dom.netMaxTanksSelect.value) || 4, 2, 8);
+      const patch = { max_tanks: nextMax };
+      if (nextMax >= 4) patch.large_maze = true;
+      this._sendOnlineRuleToggle(patch);
+      this.dom.netMaxTanksSelect.blur();
+    });
+
     this.dom.btnNetRuleBrawl?.addEventListener('click', () => {
       this.audio.playUiClick();
       this._sendOnlineRuleToggle({ brawl_mode: !this.netConfig.brawl_mode });
@@ -3166,6 +3512,14 @@ class Tank4399App {
       this.audio.playUiClick();
       this._sendWsBytes(this.wasm.netEncodeHostAddLaika());
     });
+
+    for (const btn of this.dom.netQuickBotBtns || []) {
+      btn.addEventListener('click', () => {
+        this.audio.playUiClick();
+        const kind = Number(btn.dataset.quickBot) || 0;
+        this._sendWsBytes(this.wasm.netEncodeHostAddBot(kind));
+      });
+    }
 
     this.dom.btnNetRemoveLaika?.addEventListener('click', () => {
       this.audio.playUiClick();
@@ -3888,12 +4242,15 @@ class Tank4399App {
       this.dom.btnNetRuleTeam2v2.classList.toggle('rule-blue', t2v2);
       this.dom.btnNetRuleTeam2v2.setAttribute('aria-pressed', String(t2v2));
     }
+    if (this.dom.netMaxTanksSelect) {
+      this.dom.netMaxTanksSelect.value = String(clamp(Number(cfg.max_tanks) || 4, 2, 8));
+    }
     if (this.dom.netRuleBadge) {
-      const parts = [];
+      const parts = [`${Number(cfg.max_tanks) || 4}人上限`];
       if (brawl) parts.push('护盾乱斗');
       if (large) parts.push('10×7大迷宫');
       if (t2v2) parts.push('2v2');
-      this.dom.netRuleBadge.textContent = parts.length ? `模式: ${parts.join(' · ')}` : '模式: 标准经典';
+      this.dom.netRuleBadge.textContent = `模式: ${parts.join(' · ')}`;
     }
     this._syncBrawlButton();
   }
@@ -3928,20 +4285,30 @@ class Tank4399App {
         this.labelMode = this._defaultLabelModeForContext();
         this._syncOverlayButtons();
       }
-      // Automated 1v1 Bot Duel bootstrap: configure room + summon chosen Bot + auto-start!
+      // Automated 1v1 / Custom Multi-Bot Match bootstrap: configure room + summon all chosen Bots + auto-start!
       if (this.pendingDuel && this.pendingDuel.stage === 'connecting' && this.netIsHost) {
         const duel = this.pendingDuel;
         duel.stage = 'adding_bot';
+        const botKinds = Array.isArray(duel.botKinds) && duel.botKinds.length > 0 ? duel.botKinds : [duel.kind ?? 0];
+        const maxTanks = Math.max(2, Number(duel.maxTanks) || 1 + botKinds.length);
         this._sendWsBytes(
-          this.wasm.netEncodeHostConfig(2, 5, duel.brawl ? 1 : 0, duel.largeMaze ? 1 : 0, 0)
+          this.wasm.netEncodeHostConfig(
+            maxTanks,
+            5,
+            duel.brawl ? 1 : 0,
+            duel.largeMaze ? 1 : 0,
+            duel.team2v2 ? 1 : 0
+          )
         );
-        this._sendWsBytes(this.wasm.netEncodeHostAddBot(duel.kind));
+        for (const kind of botKinds) {
+          this._sendWsBytes(this.wasm.netEncodeHostAddBot(kind));
+        }
         duel.startTimer = window.setTimeout(() => {
           if (this.pendingDuel === duel && duel.stage === 'adding_bot') {
             duel.stage = 'starting';
             this._sendWsBytes(this.wasm.netEncodeHostStart(false, 0n));
           }
-        }, 320);
+        }, 420);
       }
     } else if (type === 'pong' && evt.client_time_ms) {
       const rtt = Math.max(0, Date.now() - Number(evt.client_time_ms));
@@ -3977,8 +4344,9 @@ class Tank4399App {
       if (snap && snap.valid) {
         if (this.pendingDuel) {
           const name = this.pendingDuel.name;
+          const isMulti = (this.pendingDuel.botKinds?.length || 1) > 1;
           this._clearPendingDuel();
-          this.showToast(`1v1 对决开始：vs ${name}`, 'ok', 1800);
+          this.showToast(isMulti ? `多人对战开始：${name}` : `1v1 对决开始：vs ${name}`, 'ok', 1800);
         }
         if (snap.tick !== this.netLastSnapTick) {
           this.netLastSnapTick = snap.tick;
@@ -4044,8 +4412,11 @@ class Tank4399App {
     this._syncOnlineRuleUi();
     this._updateOnlineButtons();
 
-    // If a 1v1 Bot duel just seated our opponent, start immediately!
-    if (this.pendingDuel && this.pendingDuel.stage === 'adding_bot' && seats.length >= 2 && this.netIsHost) {
+    // If a 1v1 or Custom Multi-Bot match just seated all opponents, start immediately!
+    const expectedSeats = this.pendingDuel
+      ? 1 + (Array.isArray(this.pendingDuel.botKinds) ? this.pendingDuel.botKinds.length : 1)
+      : 2;
+    if (this.pendingDuel && this.pendingDuel.stage === 'adding_bot' && seats.length >= expectedSeats && this.netIsHost) {
       const duel = this.pendingDuel;
       if (duel.startTimer) {
         clearTimeout(duel.startTimer);
@@ -4064,6 +4435,7 @@ class Tank4399App {
       this.dom.netBotSelect,
       this.dom.btnNetAddBot,
       this.dom.btnNetAddLaika,
+      ...(this.dom.netQuickBotBtns || []),
       this.dom.btnNetRemoveLaika,
       this.dom.btnNetStart,
       this.dom.btnNetRestart,
