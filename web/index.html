@@ -100,6 +100,7 @@
           <button class="tab-btn" data-tab="local" role="tab" aria-selected="false">多人/乱斗</button>
           <button class="tab-btn" data-tab="online" role="tab" aria-selected="false">在线联机</button>
           <button class="tab-btn" data-tab="replay" role="tab" aria-selected="false">回放工坊</button>
+          <button class="tab-btn" data-tab="touch" role="tab" aria-selected="false">搓屏设置</button>
         </nav>
         <button id="btnCloseMenu" type="button" class="close-menu-btn" title="关闭菜单 (Esc)">× 关闭</button>
       </header>
@@ -326,61 +327,116 @@
             <span id="replayMetaText" class="meta-readout">拖入 .ttrep 文件到画布、点击打开或选择上方精选录像</span>
           </div>
         </section>
+
+        <!-- Tab 5: Independent Mobile Touch & All-Button Size Settings -->
+        <section id="panelTouch" class="tab-panel">
+          <div class="section-head">
+            <h2 class="section-title">手机搓屏与全按钮大小设置</h2>
+            <span class="section-sub">单摇杆灵活走位 · 所有触控与侧栏按钮均可独立调大小 · 横竖屏分别记忆</span>
+          </div>
+
+          <div class="touch-settings-grid">
+            <div class="touch-setting-card">
+              <div class="touch-setting-label">单摇杆手感</div>
+              <div class="rule-switch-group" role="group" aria-label="单摇杆手感">
+                <button id="btnStickModeSmart" type="button" class="arcade-btn small selected-preset" aria-pressed="true">灵动单摇杆 (推荐)</button>
+                <button id="btnStickModeHeading" type="button" class="arcade-btn small" aria-pressed="false">纯车头跟手</button>
+              </div>
+              <span class="touch-setting-hint">灵动单摇杆：轻推原地微调瞄准 · 急转原地甩头不顶墙 · 反向拉杆秒切顺向倒车</span>
+            </div>
+
+            <div class="touch-setting-card">
+              <div class="touch-setting-label">触控开关</div>
+              <div class="btn-group wrap-group">
+                <label class="checkbox-field">
+                  <input id="chkTouchEnabled" type="checkbox" />
+                  <span>显示虚拟摇杆与开火键</span>
+                </label>
+                <label class="checkbox-field">
+                  <input id="chkFloatingStick" type="checkbox" checked />
+                  <span>随手浮动摇杆 (左半屏随点随控)</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="touch-sliders-box">
+            <label class="touch-slider-row">
+              <span class="touch-slider-name">摇杆大小</span>
+              <input id="modalStickScaleRange" type="range" min="0.6" max="1.6" step="0.05" value="1" />
+              <span id="modalStickScaleVal" class="editor-val">100%</span>
+            </label>
+            <label class="touch-slider-row">
+              <span class="touch-slider-name">开火键大小</span>
+              <input id="modalFireScaleRange" type="range" min="0.6" max="1.6" step="0.05" value="1" />
+              <span id="modalFireScaleVal" class="editor-val">100%</span>
+            </label>
+            <label class="touch-slider-row">
+              <span class="touch-slider-name">侧栏按钮大小</span>
+              <input id="modalRailScaleRange" type="range" min="0.65" max="1.5" step="0.05" value="1" />
+              <span id="modalRailScaleVal" class="editor-val">100%</span>
+            </label>
+            <label class="touch-slider-row">
+              <span class="touch-slider-name">手柄透明度</span>
+              <input id="modalTouchOpacityRange" type="range" min="0.3" max="1" step="0.05" value="0.85" />
+              <span id="modalTouchOpacityVal" class="editor-val">85%</span>
+            </label>
+          </div>
+
+          <div class="duel-cta-row">
+            <button id="btnTouchEnterDrag" type="button" class="arcade-btn primary duel-start-btn">去画面拖动位置</button>
+            <button id="btnTouchModalReset" type="button" class="arcade-btn">全部恢复默认</button>
+          </div>
+        </section>
       </div>
     </div>
   </div>
 
-  <!-- Customizable Mobile Touch Controls (3 Freely Draggable & Resizable Clusters) -->
+  <!-- Customizable Mobile Touch Controls (Clean Single-Stick + Fire, All Buttons Independently Resizable) -->
   <div id="touchLayer" class="touch-layer hidden" aria-label="移动端触控手柄">
+    <!-- Left-side invisible touch catcher for floating joystick -->
+    <div id="touchStickCatcher" class="touch-stick-catcher" aria-hidden="true"></div>
+
     <!-- Floating Layout Editor Toolbar (visible ONLY in .touch-editing mode) -->
-    <div id="touchEditorBar" class="touch-editor-bar hidden" role="region" aria-label="自定义键位编辑栏">
-      <span class="editor-title">拖动 摇杆 / 开火 / 倒车 到任意位置</span>
+    <div id="touchEditorBar" class="touch-editor-bar hidden" role="region" aria-label="自定义键位与大小编辑栏">
+      <span class="editor-title">拖动 摇杆 / 开火 到任意位置</span>
       <label class="editor-slider">
-        <span>大小</span>
-        <input id="touchScaleRange" type="range" min="0.75" max="1.35" step="0.05" value="1" />
-        <span id="touchScaleVal" class="editor-val">100%</span>
+        <span>摇杆</span>
+        <input id="touchStickScaleRange" type="range" min="0.6" max="1.6" step="0.05" value="1" />
+        <span id="touchStickScaleVal" class="editor-val">100%</span>
+      </label>
+      <label class="editor-slider">
+        <span>开火</span>
+        <input id="touchFireScaleRange" type="range" min="0.6" max="1.6" step="0.05" value="1" />
+        <span id="touchFireScaleVal" class="editor-val">100%</span>
+      </label>
+      <label class="editor-slider">
+        <span>侧栏</span>
+        <input id="touchRailScaleRange" type="range" min="0.65" max="1.5" step="0.05" value="1" />
+        <span id="touchRailScaleVal" class="editor-val">100%</span>
       </label>
       <label class="editor-slider">
         <span>透明</span>
-        <input id="touchOpacityRange" type="range" min="0.35" max="0.95" step="0.05" value="0.85" />
+        <input id="touchOpacityRange" type="range" min="0.3" max="1" step="0.05" value="0.85" />
         <span id="touchOpacityVal" class="editor-val">85%</span>
       </label>
       <button id="btnTouchResetLayout" type="button" class="arcade-btn small">恢复默认</button>
       <button id="btnTouchDoneEdit" type="button" class="arcade-btn primary small">完成保存</button>
     </div>
 
-    <!-- Cluster 1: Left Stick / D-Pad + 3-Mode Switcher -->
-    <div id="touchStickCluster" class="touch-cluster" data-cluster="stick">
+    <!-- Cluster 1: Single Agile Joystick -->
+    <div id="touchStickCluster" class="touch-cluster touch-stick-cluster" data-cluster="stick">
       <div class="touch-drag-badge">摇杆 · 拖动</div>
-      <div class="touch-mode-switch">
-        <button id="btnPadMode" type="button" class="pad-switch-btn">智能摇杆</button>
-      </div>
       <div id="joystickZone" class="joystick-zone">
         <div class="joystick-base">
-          <span class="joy-dir-hint joy-dir-up">前</span>
-          <span class="joy-dir-hint joy-dir-down">后</span>
+          <div class="joystick-aim-ring" aria-hidden="true"></div>
           <div id="joystickKnob" class="joystick-knob"></div>
         </div>
       </div>
-      <div id="dpadZone" class="dpad-zone hidden">
-        <button class="dpad-btn up" data-bit="1" type="button">▲</button>
-        <button class="dpad-btn left" data-bit="4" type="button">◀</button>
-        <button class="dpad-btn right" data-bit="8" type="button">▶</button>
-        <button class="dpad-btn down" data-bit="2" type="button">▼</button>
-      </div>
     </div>
 
-    <!-- Cluster 2: Dedicated Reverse Button -->
-    <div id="touchRevCluster" class="touch-cluster" data-cluster="rev">
-      <div class="touch-drag-badge">倒车 · 拖动</div>
-      <button id="btnTouchRev" type="button" class="rev-btn" aria-label="倒车">
-        <span class="rev-main">倒车</span>
-        <span class="rev-sub">REV</span>
-      </button>
-    </div>
-
-    <!-- Cluster 3: Right Fire Button -->
-    <div id="touchFireCluster" class="touch-cluster" data-cluster="fire">
+    <!-- Cluster 2: Right Fire Button -->
+    <div id="touchFireCluster" class="touch-cluster touch-fire-cluster" data-cluster="fire">
       <div class="touch-drag-badge">开火 · 拖动</div>
       <button id="btnTouchFire" type="button" class="fire-btn" aria-label="开火">FIRE</button>
     </div>

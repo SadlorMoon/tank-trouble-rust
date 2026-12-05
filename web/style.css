@@ -18,7 +18,9 @@
   --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.08);
   --shadow-md: 0 8px 28px rgba(0, 0, 0, 0.16);
   --radius: 6px;
-  --touch-scale: 1;
+  --stick-scale: 1;
+  --fire-scale: 1;
+  --rail-scale: 1;
   --touch-opacity: 0.85;
 }
 
@@ -196,6 +198,8 @@ body.force-landscape .app-viewport {
   width: 152px;
   max-height: calc(100% - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
   pointer-events: none;
+  transform: scale(var(--rail-scale, 1));
+  transform-origin: top left;
 }
 
 .left-rail > * {
@@ -548,6 +552,8 @@ body.force-landscape .app-viewport {
   align-items: stretch;
   gap: 5px;
   width: 78px;
+  transform: scale(var(--rail-scale, 1));
+  transform-origin: top right;
 }
 
 .rail-btn {
@@ -654,7 +660,8 @@ body.force-landscape .app-viewport {
   position: fixed;
   bottom: max(10px, env(safe-area-inset-bottom));
   left: 50%;
-  transform: translateX(-50%);
+  transform: translateX(-50%) scale(var(--rail-scale, 1));
+  transform-origin: bottom center;
   z-index: 24;
   width: min(760px, 92%);
   padding: 6px 10px;
@@ -1549,8 +1556,67 @@ body.force-landscape .app-viewport {
 }
 
 /* ============================================================================
-   Customizable Mobile Touch Controls (3 Freely Draggable & Resizable Clusters)
+   Mobile Touch Settings Tab & Clean Single-Stick + Fire Touch Controls
    ============================================================================ */
+.touch-settings-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.touch-setting-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 12px;
+  background: #f7f8fa;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+
+.touch-setting-label {
+  font-size: 12.5px;
+  font-weight: 900;
+  color: #111111;
+}
+
+.touch-setting-hint {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--ink-muted);
+}
+
+.touch-sliders-box {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 11px 13px;
+  background: #fafafa;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  margin-bottom: 12px;
+}
+
+.touch-slider-row {
+  display: grid;
+  grid-template-columns: 92px 1fr 44px;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+  font-weight: 800;
+  color: #222222;
+}
+
+.touch-slider-row input[type="range"] {
+  width: 100%;
+  accent-color: var(--red-4399);
+}
+
+.touch-slider-name {
+  white-space: nowrap;
+}
+
 .touch-layer {
   position: fixed;
   inset: 0;
@@ -1558,6 +1624,21 @@ body.force-landscape .app-viewport {
   z-index: 30;
   touch-action: none;
   overscroll-behavior: none;
+}
+
+.touch-stick-catcher {
+  position: fixed;
+  left: 0;
+  bottom: 0;
+  width: 48%;
+  height: 66%;
+  pointer-events: none;
+  touch-action: none;
+  z-index: 1;
+}
+
+.touch-layer.floating-stick:not(.touch-editing) .touch-stick-catcher {
+  pointer-events: auto;
 }
 
 .touch-layer.touch-editing {
@@ -1574,7 +1655,7 @@ body.force-landscape .app-viewport {
   pointer-events: auto;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px 10px;
   flex-wrap: wrap;
   justify-content: center;
   padding: 7px 12px;
@@ -1602,21 +1683,22 @@ body.force-landscape .app-viewport {
 }
 
 .editor-slider input[type="range"] {
-  width: 74px;
+  width: 64px;
   accent-color: var(--blue-4399);
 }
 
 .editor-val {
   font-family: ui-monospace, Consolas, monospace;
   font-size: 11px;
-  min-width: 34px;
+  min-width: 36px;
+  text-align: right;
 }
 
 .touch-cluster {
   position: fixed;
   left: 50%;
   top: 50%;
-  transform: translate(-50%, -50%) scale(var(--touch-scale, 1));
+  z-index: 2;
   opacity: var(--touch-opacity, 0.85);
   pointer-events: auto;
   touch-action: none;
@@ -1628,6 +1710,14 @@ body.force-landscape .app-viewport {
   border-radius: 16px;
   border: 2px dashed transparent;
   transition: border-color 0.12s, background 0.12s;
+}
+
+.touch-stick-cluster {
+  transform: translate(-50%, -50%) scale(var(--stick-scale, 1));
+}
+
+.touch-fire-cluster {
+  transform: translate(-50%, -50%) scale(var(--fire-scale, 1));
 }
 
 .touch-layer.touch-editing .touch-cluster {
@@ -1660,22 +1750,9 @@ body.force-landscape .app-viewport {
   display: inline-block;
 }
 
-.pad-switch-btn {
-  border: 1px solid rgba(0, 0, 0, 0.25);
-  background: rgba(255, 255, 255, 0.82);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
-  color: #222222;
-  border-radius: 999px;
-  padding: 2px 9px;
-  font-size: 11px;
-  font-weight: 800;
-  cursor: pointer;
-}
-
 .joystick-zone {
-  width: 124px;
-  height: 124px;
+  width: 126px;
+  height: 126px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1684,10 +1761,10 @@ body.force-landscape .app-viewport {
 
 .joystick-base {
   position: relative;
-  width: 112px;
-  height: 112px;
+  width: 116px;
+  height: 116px;
   border-radius: 50%;
-  background: rgba(30, 30, 30, 0.13);
+  background: rgba(30, 30, 30, 0.12);
   border: 2px solid rgba(30, 30, 30, 0.34);
   backdrop-filter: blur(2px);
   -webkit-backdrop-filter: blur(2px);
@@ -1696,72 +1773,34 @@ body.force-landscape .app-viewport {
   justify-content: center;
 }
 
-.joy-dir-hint {
-  display: none;
+.joystick-aim-ring {
   position: absolute;
-  font-size: 10px;
-  font-weight: 900;
-  color: rgba(30, 30, 30, 0.55);
+  width: 44%;
+  height: 44%;
+  border-radius: 50%;
+  border: 1.5px dashed rgba(30, 30, 30, 0.22);
   pointer-events: none;
-}
-
-.joy-dir-up {
-  top: 5px;
-}
-
-.joy-dir-down {
-  bottom: 5px;
-}
-
-.joystick-zone.tank-mode .joy-dir-hint {
-  display: block;
 }
 
 .joystick-knob {
-  width: 46px;
-  height: 46px;
+  width: 48px;
+  height: 48px;
   border-radius: 50%;
-  background: rgba(35, 35, 35, 0.72);
-  border: 2px solid rgba(255, 255, 255, 0.94);
-  box-shadow: 0 2px 7px rgba(0, 0, 0, 0.28);
+  background: rgba(35, 35, 35, 0.76);
+  border: 2.5px solid rgba(255, 255, 255, 0.95);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
   transform: translate(0px, 0px);
   pointer-events: none;
+  transition: background 0.1s;
 }
 
-.dpad-zone {
-  display: grid;
-  grid-template-columns: repeat(3, 42px);
-  grid-template-rows: repeat(3, 42px);
-  gap: 4px;
-  touch-action: none;
+.joystick-knob.reversing {
+  background: rgba(230, 106, 0, 0.86);
 }
-
-.dpad-btn {
-  border: 2px solid rgba(30, 30, 30, 0.42);
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.74);
-  color: #111111;
-  font-size: 17px;
-  font-weight: 900;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  touch-action: none;
-}
-
-.dpad-btn.active {
-  background: rgba(34, 34, 34, 0.88);
-  color: #ffffff;
-}
-
-.dpad-btn.up { grid-column: 2; grid-row: 1; }
-.dpad-btn.left { grid-column: 1; grid-row: 2; }
-.dpad-btn.right { grid-column: 3; grid-row: 2; }
-.dpad-btn.down { grid-column: 2; grid-row: 3; }
 
 .fire-btn {
-  width: 84px;
-  height: 84px;
+  width: 86px;
+  height: 86px;
   border-radius: 50%;
   border: 3px solid rgba(153, 15, 15, 0.88);
   background: rgba(230, 25, 25, 0.78);
@@ -1777,42 +1816,6 @@ body.force-landscape .app-viewport {
 .fire-btn.active {
   transform: scale(0.93);
   background: rgba(185, 15, 15, 0.94);
-}
-
-.rev-btn {
-  width: 66px;
-  height: 66px;
-  border-radius: 50%;
-  border: 2.5px solid rgba(30, 41, 59, 0.82);
-  background: rgba(51, 65, 85, 0.76);
-  color: #ffffff;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 1px;
-  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.22);
-  touch-action: none;
-  cursor: pointer;
-}
-
-.rev-main {
-  font-size: 13px;
-  font-weight: 900;
-  line-height: 1.05;
-}
-
-.rev-sub {
-  font-size: 9px;
-  font-weight: 800;
-  opacity: 0.82;
-  letter-spacing: 0.5px;
-}
-
-.rev-btn.active {
-  transform: scale(0.93);
-  background: rgba(230, 106, 0, 0.92);
-  border-color: #9e4500;
 }
 
 /* ============================================================================
@@ -1888,10 +1891,6 @@ body.force-landscape .app-viewport {
     width: 72px;
     height: 72px;
     font-size: 14px;
-  }
-  .rev-btn {
-    width: 56px;
-    height: 56px;
   }
 }
 
@@ -1970,14 +1969,10 @@ body.force-landscape .fire-btn {
   height: 72px;
   font-size: 14px;
 }
-body.force-landscape .rev-btn {
-  width: 56px;
-  height: 56px;
-}
 
 @media (max-width: 700px) and (orientation: portrait) {
   body:not(.force-landscape) .left-rail {
-    width: calc(100% - 16px - env(safe-area-inset-left) - env(safe-area-inset-right));
+    width: calc((100% - 16px - env(safe-area-inset-left) - env(safe-area-inset-right)) / var(--rail-scale, 1));
     max-width: none;
     flex-direction: row;
     flex-wrap: wrap;

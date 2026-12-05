@@ -1687,46 +1687,46 @@ class Renderer4399 {
 }
 
 // ============================================================================
-// Fairness-Preserving Input Controller (Desktop Keyboard + Customizable Mobile Touch Controls)
+// Input Controller (Desktop Keyboard + Agile Single-Stick Mobile Touch Controls)
 // ============================================================================
-const PAD_MODES = ['smart', 'tank', 'dpad'];
-const PAD_MODE_LABELS = {
-  smart: '智能摇杆',
-  tank: '坦克摇杆',
-  dpad: '十字键',
-};
+const PAD_MODES = ['smart', 'heading'];
 const DEFAULT_TOUCH_LAYOUT_LANDSCAPE = {
-  stick: { xPct: 14, yPct: 74 },
-  rev: { xPct: 75, yPct: 82 },
-  fire: { xPct: 89, yPct: 75 },
-  scale: 1.0,
+  stick: { xPct: 14, yPct: 73 },
+  fire: { xPct: 87, yPct: 76 },
+  stickScale: 1.0,
+  fireScale: 1.0,
+  railScale: 1.0,
   opacity: 0.85,
 };
 const DEFAULT_TOUCH_LAYOUT_PORTRAIT = {
-  stick: { xPct: 24, yPct: 83 },
-  rev: { xPct: 58, yPct: 86 },
-  fire: { xPct: 82, yPct: 83 },
-  scale: 1.0,
+  stick: { xPct: 24, yPct: 82 },
+  fire: { xPct: 80, yPct: 82 },
+  stickScale: 1.0,
+  fireScale: 1.0,
+  railScale: 1.0,
   opacity: 0.85,
 };
 
 class InputController {
-  constructor(dom, audio, onToast = null) {
+  constructor(dom, audio, onToast = null, onEnterDragEdit = null) {
     this.dom = dom;
     this.audio = audio;
     this.onToast = onToast;
+    this.onEnterDragEdit = onEnterDragEdit;
     this.keys = new Set();
 
     // Touch state
     this.touchEnabled = false;
     this.editMode = false;
     this.padMode = this._loadSavedPadMode();
+    this.floatingStick = this._loadSavedFloatingStick();
     this.smartInReverse = false;
     this.joyPointerId = null;
+    this.joySourceEl = null;
+    this.joyOriginAppPt = null;
     this.joyVec = { x: 0, y: 0 };
-    this.dpadBits = 0;
     this.firePointers = new Set();
-    this.revPointers = new Set();
+    this.fireTapPending = false;
     this.layout = this._loadOrientationLayout();
 
     this._bindKeyboard();
@@ -1744,21 +1744,30 @@ class InputController {
     return 'smart';
   }
 
+  _loadSavedFloatingStick() {
+    try {
+      const v = localStorage.getItem('tt4399_floating_stick');
+      if (v === '0' || v === 'false') return false;
+    } catch (_) {}
+    return true;
+  }
+
   _isLandscape() {
     return isForceLandscapeActive() || window.innerWidth >= window.innerHeight;
   }
 
   _layoutStorageKey() {
-    return this._isLandscape() ? 'tt4399_touch_layout_landscape' : 'tt4399_touch_layout_portrait';
+    return this._isLandscape() ? 'tt4399_touch_layout_landscape_v2' : 'tt4399_touch_layout_portrait_v2';
   }
 
   _defaultLayoutForOrientation() {
     const src = this._isLandscape() ? DEFAULT_TOUCH_LAYOUT_LANDSCAPE : DEFAULT_TOUCH_LAYOUT_PORTRAIT;
     return {
       stick: { ...src.stick },
-      rev: { ...src.rev },
       fire: { ...src.fire },
-      scale: src.scale,
+      stickScale: src.stickScale,
+      fireScale: src.fireScale,
+      railScale: src.railScale,
       opacity: src.opacity,
     };
   }
@@ -1769,21 +1778,20 @@ class InputController {
       const raw = localStorage.getItem(this._layoutStorageKey());
       if (!raw) return def;
       const parsed = JSON.parse(raw);
+      const legacyScale = Number(parsed?.scale);
       return {
         stick: {
           xPct: clamp(Number(parsed?.stick?.xPct) || def.stick.xPct, 6, 94),
           yPct: clamp(Number(parsed?.stick?.yPct) || def.stick.yPct, 10, 92),
         },
-        rev: {
-          xPct: clamp(Number(parsed?.rev?.xPct) || def.rev.xPct, 6, 94),
-          yPct: clamp(Number(parsed?.rev?.yPct) || def.rev.yPct, 10, 92),
-        },
         fire: {
           xPct: clamp(Number(parsed?.fire?.xPct) || def.fire.xPct, 6, 94),
           yPct: clamp(Number(parsed?.fire?.yPct) || def.fire.yPct, 10, 92),
         },
-        scale: clamp(Number(parsed?.scale) || def.scale, 0.75, 1.35),
-        opacity: clamp(Number(parsed?.opacity) || def.opacity, 0.35, 0.95),
+        stickScale: clamp(Number(parsed?.stickScale) || legacyScale || def.stickScale, 0.6, 1.6),
+        fireScale: clamp(Number(parsed?.fireScale) || legacyScale || def.fireScale, 0.6, 1.6),
+        railScale: clamp(Number(parsed?.railScale) || def.railScale, 0.65, 1.5),
+        opacity: clamp(Number(parsed?.opacity) || def.opacity, 0.3, 1.0),
       };
     } catch (_) {
       return def;
@@ -1802,59 +1810,101 @@ class InputController {
   }
 
   _applyTouchLayout() {
-    const clusters = [
-      ['stick', this.dom.touchStickCluster],
-      ['rev', this.dom.touchRevCluster],
-      ['fire', this.dom.touchFireCluster],
-    ];
-    for (const [key, el] of clusters) {
-      if (!el || !this.layout[key]) continue;
-      el.style.left = `${this.layout[key].xPct.toFixed(2)}%`;
-      el.style.top = `${this.layout[key].yPct.toFixed(2)}%`;
+    const stickEl = this.dom.touchStickCluster;
+    const fireEl = this.dom.touchFireCluster;
+    if (stickEl && this.layout.stick && this.joyOriginAppPt === null) {
+      stickEl.style.left = `${this.layout.stick.xPct.toFixed(2)}%`;
+      stickEl.style.top = `${this.layout.stick.yPct.toFixed(2)}%`;
     }
+    if (fireEl && this.layout.fire) {
+      fireEl.style.left = `${this.layout.fire.xPct.toFixed(2)}%`;
+      fireEl.style.top = `${this.layout.fire.yPct.toFixed(2)}%`;
+    }
+    const stickStr = this.layout.stickScale.toFixed(2);
+    const fireStr = this.layout.fireScale.toFixed(2);
+    const railStr = this.layout.railScale.toFixed(2);
+    const opStr = this.layout.opacity.toFixed(2);
+
     if (this.dom.touchLayer) {
-      this.dom.touchLayer.style.setProperty('--touch-scale', this.layout.scale.toFixed(2));
-      this.dom.touchLayer.style.setProperty('--touch-opacity', this.layout.opacity.toFixed(2));
+      this.dom.touchLayer.style.setProperty('--stick-scale', stickStr);
+      this.dom.touchLayer.style.setProperty('--fire-scale', fireStr);
+      this.dom.touchLayer.style.setProperty('--touch-opacity', opStr);
+      this.dom.touchLayer.classList.toggle('floating-stick', Boolean(this.floatingStick));
     }
-    if (this.dom.touchScaleRange) {
-      this.dom.touchScaleRange.value = String(this.layout.scale);
+    document.documentElement.style.setProperty('--rail-scale', railStr);
+
+    const syncSlider = (rangeEl, valEl, num) => {
+      if (rangeEl) rangeEl.value = String(num);
+      if (valEl) valEl.textContent = `${Math.round(num * 100)}%`;
+    };
+    syncSlider(this.dom.touchStickScaleRange, this.dom.touchStickScaleVal, this.layout.stickScale);
+    syncSlider(this.dom.touchFireScaleRange, this.dom.touchFireScaleVal, this.layout.fireScale);
+    syncSlider(this.dom.touchRailScaleRange, this.dom.touchRailScaleVal, this.layout.railScale);
+    syncSlider(this.dom.touchOpacityRange, this.dom.touchOpacityVal, this.layout.opacity);
+
+    syncSlider(this.dom.modalStickScaleRange, this.dom.modalStickScaleVal, this.layout.stickScale);
+    syncSlider(this.dom.modalFireScaleRange, this.dom.modalFireScaleVal, this.layout.fireScale);
+    syncSlider(this.dom.modalRailScaleRange, this.dom.modalRailScaleVal, this.layout.railScale);
+    syncSlider(this.dom.modalTouchOpacityRange, this.dom.modalTouchOpacityVal, this.layout.opacity);
+
+    if (this.dom.chkTouchEnabled) {
+      this.dom.chkTouchEnabled.checked = Boolean(this.touchEnabled);
     }
-    if (this.dom.touchScaleVal) {
-      this.dom.touchScaleVal.textContent = `${Math.round(this.layout.scale * 100)}%`;
-    }
-    if (this.dom.touchOpacityRange) {
-      this.dom.touchOpacityRange.value = String(this.layout.opacity);
-    }
-    if (this.dom.touchOpacityVal) {
-      this.dom.touchOpacityVal.textContent = `${Math.round(this.layout.opacity * 100)}%`;
+    if (this.dom.chkFloatingStick) {
+      this.dom.chkFloatingStick.checked = Boolean(this.floatingStick);
     }
   }
 
   _applyPadModeUi() {
-    const isDpad = this.padMode === 'dpad';
-    this.dom.joystickZone?.classList.toggle('hidden', isDpad);
-    this.dom.joystickZone?.classList.toggle('tank-mode', this.padMode === 'tank');
-    this.dom.dpadZone?.classList.toggle('hidden', !isDpad);
-    if (this.dom.btnPadMode) {
-      this.dom.btnPadMode.textContent = PAD_MODE_LABELS[this.padMode] || '智能摇杆';
+    const isSmart = this.padMode === 'smart';
+    if (this.dom.btnStickModeSmart) {
+      this.dom.btnStickModeSmart.classList.toggle('selected-preset', isSmart);
+      this.dom.btnStickModeSmart.setAttribute('aria-pressed', String(isSmart));
+    }
+    if (this.dom.btnStickModeHeading) {
+      this.dom.btnStickModeHeading.classList.toggle('selected-preset', !isSmart);
+      this.dom.btnStickModeHeading.setAttribute('aria-pressed', String(!isSmart));
+    }
+  }
+
+  _setPadMode(mode) {
+    if (!PAD_MODES.includes(mode)) return;
+    this.padMode = mode;
+    try {
+      localStorage.setItem('tt4399_pad_mode', this.padMode);
+    } catch (_) {}
+    this._clearTouchActiveInputs();
+    this._applyPadModeUi();
+  }
+
+  _setFloatingStick(enabled) {
+    this.floatingStick = Boolean(enabled);
+    try {
+      localStorage.setItem('tt4399_floating_stick', this.floatingStick ? '1' : '0');
+    } catch (_) {}
+    this._clearTouchActiveInputs();
+    this._applyTouchLayout();
+  }
+
+  _restoreStickHomePos() {
+    this.joyOriginAppPt = null;
+    if (this.dom.touchStickCluster && this.layout.stick) {
+      this.dom.touchStickCluster.style.left = `${this.layout.stick.xPct.toFixed(2)}%`;
+      this.dom.touchStickCluster.style.top = `${this.layout.stick.yPct.toFixed(2)}%`;
     }
   }
 
   _clearTouchActiveInputs() {
     this.joyPointerId = null;
+    this.joySourceEl = null;
     this.joyVec = { x: 0, y: 0 };
-    this.dpadBits = 0;
     this.smartInReverse = false;
     this.firePointers.clear();
-    this.revPointers.clear();
+    this.fireTapPending = false;
+    this._restoreStickHomePos();
     this._updateJoystickVisual(0, 0);
+    this.dom.joystickKnob?.classList.remove('reversing');
     this.dom.btnTouchFire?.classList.remove('active');
-    this.dom.btnTouchRev?.classList.remove('active');
-    if (this.dom.dpadZone) {
-      for (const btn of this.dom.dpadZone.querySelectorAll('.dpad-btn')) {
-        btn.classList.remove('active');
-      }
-    }
   }
 
   setEditMode(enabled) {
@@ -1901,7 +1951,7 @@ class InputController {
   }
 
   _bindTouch() {
-    // Only auto-enable touch controls on touch-primary devices (phones/tablets); desktop stays clean
+    // Auto-enable touch controls on phones/tablets; desktop stays clean unless toggled
     const coarse = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
     const noHover = window.matchMedia && window.matchMedia('(hover: none)').matches;
     if (coarse && noHover) {
@@ -1917,37 +1967,33 @@ class InputController {
       this.setTouchVisible(!this.touchEnabled);
     });
 
-    this.dom.btnPadMode?.addEventListener('click', (e) => {
-      if (this.editMode) {
-        e.preventDefault();
-        return;
-      }
-      this.audio.unlock();
-      this.audio.playUiClick();
-      const idx = PAD_MODES.indexOf(this.padMode);
-      this.padMode = PAD_MODES[(idx + 1) % PAD_MODES.length];
-      try {
-        localStorage.setItem('tt4399_pad_mode', this.padMode);
-      } catch (_) {}
-      this._clearTouchActiveInputs();
-      this._applyPadModeUi();
-      if (this.onToast) {
-        const desc =
-          this.padMode === 'smart'
-            ? '智能摇杆（宽滞回防误倒车 + 右侧独立倒车键）'
-            : this.padMode === 'tank'
-              ? '坦克直控摇杆（上下进退 · 左右转向 · 永不自动翻转）'
-              : '经典十字键（4向独立按键）';
-        this.onToast(`手柄模式：${desc}`, '', 2000);
-      }
+    this.dom.chkTouchEnabled?.addEventListener('change', () => {
+      this.setTouchVisible(Boolean(this.dom.chkTouchEnabled.checked));
     });
 
-    // Virtual analog joystick
+    this.dom.chkFloatingStick?.addEventListener('change', () => {
+      this._setFloatingStick(Boolean(this.dom.chkFloatingStick.checked));
+    });
+
+    this.dom.btnStickModeSmart?.addEventListener('click', () => {
+      this.audio.playUiClick();
+      this._setPadMode('smart');
+    });
+
+    this.dom.btnStickModeHeading?.addEventListener('click', () => {
+      this.audio.playUiClick();
+      this._setPadMode('heading');
+    });
+
+    // Agile single analog joystick (supports both fixed zone AND left-side floating spawn)
     const joyZone = this.dom.joystickZone;
+    const stickCatcher = this.dom.touchStickCatcher;
     const updateJoy = (clientX, clientY) => {
       const rect = joyZone.getBoundingClientRect();
-      const maxRadius = Math.max(24, Math.min(rect.width, rect.height) * 0.30);
-      const center = viewportToAppPoint(rect.left + rect.width * 0.5, rect.top + rect.height * 0.5);
+      const maxRadius = Math.max(24, Math.min(rect.width, rect.height) * 0.32);
+      const center =
+        this.joyOriginAppPt ||
+        viewportToAppPoint(rect.left + rect.width * 0.5, rect.top + rect.height * 0.5);
       const pt = viewportToAppPoint(clientX, clientY);
       let dx = pt.x - center.x;
       let dy = pt.y - center.y;
@@ -1958,92 +2004,70 @@ class InputController {
       }
       this.joyVec.x = dx / maxRadius;
       this.joyVec.y = dy / maxRadius;
-      // Visual knob offset compensates for cluster CSS scale
-      const invScale = 1 / Math.max(0.5, this.layout.scale || 1);
+      const invScale = 1 / Math.max(0.5, this.layout.stickScale || 1);
       this._updateJoystickVisual(dx * invScale, dy * invScale);
     };
 
-    joyZone?.addEventListener('pointerdown', (e) => {
+    const startJoy = (e, sourceEl, spawnAtTouch) => {
       if (this.editMode) return;
       this.audio.unlock();
       if (this.joyPointerId !== null) return;
       this.joyPointerId = e.pointerId;
-      joyZone.setPointerCapture(e.pointerId);
+      this.joySourceEl = sourceEl;
+      sourceEl.setPointerCapture(e.pointerId);
+      if (spawnAtTouch && this.dom.touchStickCluster) {
+        const { w: vw, h: vh } = getAppViewportSize();
+        const pt = viewportToAppPoint(e.clientX, e.clientY);
+        const cxPct = clamp((pt.x / Math.max(1, vw)) * 100, 9, 46);
+        const cyPct = clamp((pt.y / Math.max(1, vh)) * 100, 22, 90);
+        this.dom.touchStickCluster.style.left = `${cxPct.toFixed(2)}%`;
+        this.dom.touchStickCluster.style.top = `${cyPct.toFixed(2)}%`;
+        this.joyOriginAppPt = { x: (cxPct / 100) * vw, y: (cyPct / 100) * vh };
+      } else {
+        this.joyOriginAppPt = null;
+      }
       updateJoy(e.clientX, e.clientY);
       e.preventDefault();
-    });
+    };
 
-    joyZone?.addEventListener('pointermove', (e) => {
+    const moveJoy = (e) => {
       if (this.editMode || e.pointerId !== this.joyPointerId) return;
       updateJoy(e.clientX, e.clientY);
       e.preventDefault();
-    });
+    };
 
     const releaseJoy = (e) => {
       if (e.pointerId !== this.joyPointerId) return;
       this.joyPointerId = null;
+      this.joySourceEl = null;
       this.joyVec = { x: 0, y: 0 };
       this.smartInReverse = false;
+      this._restoreStickHomePos();
       this._updateJoystickVisual(0, 0);
+      this.dom.joystickKnob?.classList.remove('reversing');
     };
+
+    joyZone?.addEventListener('pointerdown', (e) => startJoy(e, joyZone, false));
+    joyZone?.addEventListener('pointermove', moveJoy);
     joyZone?.addEventListener('pointerup', releaseJoy);
     joyZone?.addEventListener('pointercancel', releaseJoy);
 
-    // 5-key D-Pad buttons
-    const dpadBtns = this.dom.dpadZone ? this.dom.dpadZone.querySelectorAll('.dpad-btn') : [];
-    const activeDpadPointers = new Map();
-    const recomputeDpad = () => {
-      let bits = 0;
-      for (const b of activeDpadPointers.values()) bits |= b;
-      this.dpadBits = bits;
-      for (const btn of dpadBtns) {
-        const bit = Number(btn.dataset.bit) || 0;
-        btn.classList.toggle('active', (bits & bit) !== 0);
-      }
-    };
-
-    for (const btn of dpadBtns) {
-      const bit = Number(btn.dataset.bit) || 0;
-      btn.addEventListener('pointerdown', (e) => {
-        if (this.editMode) return;
-        this.audio.unlock();
-        btn.setPointerCapture(e.pointerId);
-        activeDpadPointers.set(e.pointerId, bit);
-        recomputeDpad();
-        e.preventDefault();
-      });
-      const up = (e) => {
-        activeDpadPointers.delete(e.pointerId);
-        recomputeDpad();
-      };
-      btn.addEventListener('pointerup', up);
-      btn.addEventListener('pointercancel', up);
-    }
-
-    // Dedicated Reverse button (multi-touch independent)
-    const revBtn = this.dom.btnTouchRev;
-    revBtn?.addEventListener('pointerdown', (e) => {
-      if (this.editMode) return;
-      this.audio.unlock();
-      revBtn.setPointerCapture(e.pointerId);
-      this.revPointers.add(e.pointerId);
-      revBtn.classList.add('active');
-      e.preventDefault();
+    stickCatcher?.addEventListener('pointerdown', (e) => {
+      if (!this.floatingStick) return;
+      startJoy(e, stickCatcher, true);
     });
-    const releaseRev = (e) => {
-      this.revPointers.delete(e.pointerId);
-      if (this.revPointers.size === 0) revBtn?.classList.remove('active');
-    };
-    revBtn?.addEventListener('pointerup', releaseRev);
-    revBtn?.addEventListener('pointercancel', releaseRev);
+    stickCatcher?.addEventListener('pointermove', moveJoy);
+    stickCatcher?.addEventListener('pointerup', releaseJoy);
+    stickCatcher?.addEventListener('pointercancel', releaseJoy);
 
-    // Fire button (multi-touch independent)
+    // Fire button (multi-touch independent + 1-tick tap latch so quick phone taps NEVER drop shots!)
     const fireBtn = this.dom.btnTouchFire;
     fireBtn?.addEventListener('pointerdown', (e) => {
       if (this.editMode) return;
       this.audio.unlock();
       fireBtn.setPointerCapture(e.pointerId);
       this.firePointers.add(e.pointerId);
+      this.fireTapPending = true;
       fireBtn.classList.add('active');
       if (navigator.vibrate) navigator.vibrate(12);
       e.preventDefault();
@@ -2063,35 +2087,45 @@ class InputController {
       this.setEditMode(!this.editMode);
     });
 
+    this.dom.btnTouchEnterDrag?.addEventListener('click', () => {
+      this.audio.unlock();
+      this.audio.playUiClick();
+      if (this.onEnterDragEdit) this.onEnterDragEdit();
+      this.setEditMode(true);
+    });
+
     this.dom.btnTouchDoneEdit?.addEventListener('click', () => {
       this.audio.playUiClick();
       this.setEditMode(false);
-      if (this.onToast) this.onToast('已保存当前方向自定义键位', 'ok', 1800);
+      if (this.onToast) this.onToast('已保存当前方向键位与按钮大小', 'ok', 1800);
     });
 
-    this.dom.btnTouchResetLayout?.addEventListener('click', () => {
+    const resetAll = () => {
       this.audio.playUiClick();
       this.layout = this._defaultLayoutForOrientation();
       this._applyTouchLayout();
       this._saveOrientationLayout();
-      if (this.onToast) this.onToast('已恢复默认触控键位', '', 1600);
-    });
+      if (this.onToast) this.onToast('已恢复默认键位与按钮大小', '', 1600);
+    };
+    this.dom.btnTouchResetLayout?.addEventListener('click', resetAll);
+    this.dom.btnTouchModalReset?.addEventListener('click', resetAll);
 
-    this.dom.touchScaleRange?.addEventListener('input', () => {
-      this.layout.scale = clamp(Number(this.dom.touchScaleRange.value) || 1.0, 0.75, 1.35);
-      this._applyTouchLayout();
-      this._saveOrientationLayout();
-    });
-
-    this.dom.touchOpacityRange?.addEventListener('input', () => {
-      this.layout.opacity = clamp(Number(this.dom.touchOpacityRange.value) || 0.85, 0.35, 0.95);
-      this._applyTouchLayout();
-      this._saveOrientationLayout();
-    });
+    const bindRange = (els, key, lo, hi) => {
+      for (const el of els) {
+        el?.addEventListener('input', () => {
+          this.layout[key] = clamp(Number(el.value) || 1.0, lo, hi);
+          this._applyTouchLayout();
+          this._saveOrientationLayout();
+        });
+      }
+    };
+    bindRange([this.dom.touchStickScaleRange, this.dom.modalStickScaleRange], 'stickScale', 0.6, 1.6);
+    bindRange([this.dom.touchFireScaleRange, this.dom.modalFireScaleRange], 'fireScale', 0.6, 1.6);
+    bindRange([this.dom.touchRailScaleRange, this.dom.modalRailScaleRange], 'railScale', 0.65, 1.5);
+    bindRange([this.dom.touchOpacityRange, this.dom.modalTouchOpacityRange], 'opacity', 0.3, 1.0);
 
     const clusters = [
       ['stick', this.dom.touchStickCluster],
-      ['rev', this.dom.touchRevCluster],
       ['fire', this.dom.touchFireCluster],
     ];
     for (const [key, el] of clusters) {
@@ -2153,6 +2187,9 @@ class InputController {
     this.touchEnabled = Boolean(visible);
     this.dom.touchLayer?.classList.toggle('hidden', !this.touchEnabled);
     this.dom.btnTouchToggle?.classList.toggle('active', this.touchEnabled);
+    if (this.dom.chkTouchEnabled) {
+      this.dom.chkTouchEnabled.checked = this.touchEnabled;
+    }
     if (!this.touchEnabled) {
       this._clearTouchActiveInputs();
     }
@@ -2165,40 +2202,18 @@ class InputController {
   }
 
   /**
-   * Translates virtual joystick + dedicated Reverse button strictly into a legal 5-bit 4399 TankInput byte.
-   * Modes:
-   *   - 'smart': heading joystick with wide hysteresis (enter reverse > 125 deg, exit < 88 deg) + dedicated REV override.
-   *   - 'tank':  direct WASD-style analog mapping (zero auto-flip ever).
-   *   - 'dpad':  classic 4-way D-Pad + dedicated REV button.
+   * Agile Single-Joystick translator -> legal 5-bit 4399 TankInput byte.
+   *   - Light push (0.14 <= mag < 0.36): pure in-place precision rotation (no unwanted forward creep!).
+   *   - Full push (mag >= 0.36):
+   *       * 'smart': <= 55° drives forward + steers; 55°..118° pivots sharply in place (zero wall-slam!);
+   *                  >= 118° (exit <= 96°) seamlessly drives in reverse with tail aligned to stick!
+   *       * 'heading': always turns nose to stick (<= 55° drives forward; > 55° pivots sharply in place).
    */
   _joystickToBitmask(snap, controlledSlot) {
-    const revHeld = this.revPointers.size > 0;
     const mag = Math.hypot(this.joyVec.x, this.joyVec.y);
-
-    // Tank direct analog mode: zero auto-flip ever!
-    if (this.padMode === 'tank') {
-      let bits = 0;
-      if (revHeld) {
-        bits |= BIT_BACK;
-      } else {
-        if (this.joyVec.y < -0.22) bits |= BIT_FWD;
-        if (this.joyVec.y > 0.22) bits |= BIT_BACK;
-      }
-      if (this.joyVec.x < -0.25) bits |= BIT_LEFT;
-      if (this.joyVec.x > 0.25) bits |= BIT_RIGHT;
-      return bits;
-    }
-
-    // Smart heading mode with dedicated REV button override
-    if (revHeld) {
-      let bits = BIT_BACK;
-      if (this.joyVec.x < -0.22) bits |= BIT_LEFT;
-      else if (this.joyVec.x > 0.22) bits |= BIT_RIGHT;
-      return bits;
-    }
-
-    if (mag < 0.18) {
+    if (mag < 0.14) {
       this.smartInReverse = false;
+      this.dom.joystickKnob?.classList.remove('reversing');
       return 0;
     }
 
@@ -2206,13 +2221,17 @@ class InputController {
     const desiredDeg = ((Math.atan2(this.joyVec.x, -this.joyVec.y) * 180) / Math.PI + 360) % 360;
 
     let curDeg = null;
+    let controllingRc = false;
     if (snap && snap.valid) {
       const tank = Array.isArray(snap.tanks) ? snap.tanks.find((t) => t.id === controlledSlot) : null;
       if (tank && tank.control_locked && Array.isArray(snap.projectiles)) {
         const rc = snap.projectiles.find(
           (p) => p.owner === controlledSlot && normalizeProjectileKey(p.kind) === 'remote'
         );
-        if (rc) curDeg = Number(rc.angle) || 0;
+        if (rc) {
+          curDeg = Number(rc.angle) || 0;
+          controllingRc = true;
+        }
       }
       if (curDeg === null && tank && tank.alive) {
         curDeg = Number(tank.angle) || 0;
@@ -2221,6 +2240,7 @@ class InputController {
 
     // Fallback when tank angle unavailable: direct 4-way
     if (curDeg === null) {
+      this.dom.joystickKnob?.classList.remove('reversing');
       let bits = 0;
       if (this.joyVec.y < -0.22) bits |= BIT_FWD;
       if (this.joyVec.y > 0.22) bits |= BIT_BACK;
@@ -2232,24 +2252,59 @@ class InputController {
     const delta = ((((desiredDeg - curDeg) % 360) + 540) % 360) - 180;
     const absDelta = Math.abs(delta);
 
-    // Wide hysteresis prevents jittery forward/reverse flipping near 110 deg!
-    if (!this.smartInReverse && absDelta > 125) {
+    // RC missile flies continuously forward — only steer left/right with crisp 5° deadzone
+    if (controllingRc) {
+      this.smartInReverse = false;
+      this.dom.joystickKnob?.classList.remove('reversing');
+      let bits = BIT_FWD;
+      if (delta > 5) bits |= BIT_RIGHT;
+      else if (delta < -5) bits |= BIT_LEFT;
+      return bits;
+    }
+
+    // Inner precision aim ring: light thumb tilt rotates tank cleanly in place without creeping into walls!
+    if (mag < 0.36) {
+      this.smartInReverse = false;
+      this.dom.joystickKnob?.classList.remove('reversing');
+      let bits = 0;
+      if (delta > 5) bits |= BIT_RIGHT;
+      else if (delta < -5) bits |= BIT_LEFT;
+      return bits;
+    }
+
+    // Pure nose-following mode ('heading'): never auto-reverses; pivots cleanly > 55° so corners never slam walls
+    if (this.padMode === 'heading') {
+      this.smartInReverse = false;
+      this.dom.joystickKnob?.classList.remove('reversing');
+      let bits = 0;
+      if (delta > 5) bits |= BIT_RIGHT;
+      else if (delta < -5) bits |= BIT_LEFT;
+      if (absDelta <= 55) bits |= BIT_FWD;
+      return bits;
+    }
+
+    // Default 'smart' agile bi-directional single stick:
+    //   - Enter reverse cleanly when pulling behind tank (>= 118°), exit hysteresis at <= 96°
+    if (!this.smartInReverse && absDelta >= 118) {
       this.smartInReverse = true;
-    } else if (this.smartInReverse && absDelta < 88) {
+    } else if (this.smartInReverse && absDelta <= 96) {
       this.smartInReverse = false;
     }
+    this.dom.joystickKnob?.classList.toggle('reversing', this.smartInReverse);
 
     let bits = 0;
     if (!this.smartInReverse) {
-      if (delta > 8) bits |= BIT_RIGHT;
-      else if (delta < -8) bits |= BIT_LEFT;
-      if (absDelta < 82 || mag > 0.48) bits |= BIT_FWD;
+      if (delta > 5) bits |= BIT_RIGHT;
+      else if (delta < -5) bits |= BIT_LEFT;
+      // Only drive forward once aligned within 55° so sharp turns pivot in place cleanly!
+      if (absDelta <= 55) bits |= BIT_FWD;
     } else {
-      bits |= BIT_BACK;
       const revDeg = (desiredDeg + 180) % 360;
       const revDelta = ((((revDeg - curDeg) % 360) + 540) % 360) - 180;
-      if (revDelta > 8) bits |= BIT_RIGHT;
-      else if (revDelta < -8) bits |= BIT_LEFT;
+      const absRevDelta = Math.abs(revDelta);
+      if (revDelta > 5) bits |= BIT_RIGHT;
+      else if (revDelta < -5) bits |= BIT_LEFT;
+      if (absRevDelta <= 58) bits |= BIT_BACK;
     }
     return bits;
   }
@@ -2272,14 +2327,11 @@ class InputController {
 
     // Never drive or fire via touch while editing custom touch button layout!
     if (this.touchEnabled && !this.editMode) {
-      if (this.padMode === 'dpad') {
-        let db = this.dpadBits;
-        if (this.revPointers.size > 0) db = (db & ~BIT_FWD) | BIT_BACK;
-        bits |= db;
-      } else {
-        bits |= this._joystickToBitmask(snap, controlledSlot);
+      bits |= this._joystickToBitmask(snap, controlledSlot);
+      if (this.firePointers.size > 0 || this.fireTapPending) {
+        bits |= BIT_FIRE;
+        this.fireTapPending = false;
       }
-      if (this.firePointers.size > 0) bits |= BIT_FIRE;
     }
     return bits;
   }
@@ -2358,7 +2410,12 @@ class Tank4399App {
     this.vfx = new Vfx4399();
     this.spectator = new SpectatorOverlay();
     this.renderer = new Renderer4399(this.dom.canvas, this.sprites, this.vfx);
-    this.input = new InputController(this.dom, this.audio, (msg, style, ms) => this.showToast(msg, style, ms));
+    this.input = new InputController(
+      this.dom,
+      this.audio,
+      (msg, style, ms) => this.showToast(msg, style, ms),
+      () => this.closeMenu()
+    );
 
     // Active gameplay engine mode: 'local' (0), 'online' (1), 'replay' (2)
     this.activeTab = 'local';
@@ -2486,6 +2543,22 @@ class Tank4399App {
       panelLocal: byId('panelLocal'),
       panelOnline: byId('panelOnline'),
       panelReplay: byId('panelReplay'),
+      panelTouch: byId('panelTouch'),
+      // Mobile Touch Settings Tab
+      btnStickModeSmart: byId('btnStickModeSmart'),
+      btnStickModeHeading: byId('btnStickModeHeading'),
+      chkTouchEnabled: byId('chkTouchEnabled'),
+      chkFloatingStick: byId('chkFloatingStick'),
+      modalStickScaleRange: byId('modalStickScaleRange'),
+      modalStickScaleVal: byId('modalStickScaleVal'),
+      modalFireScaleRange: byId('modalFireScaleRange'),
+      modalFireScaleVal: byId('modalFireScaleVal'),
+      modalRailScaleRange: byId('modalRailScaleRange'),
+      modalRailScaleVal: byId('modalRailScaleVal'),
+      modalTouchOpacityRange: byId('modalTouchOpacityRange'),
+      modalTouchOpacityVal: byId('modalTouchOpacityVal'),
+      btnTouchEnterDrag: byId('btnTouchEnterDrag'),
+      btnTouchModalReset: byId('btnTouchModalReset'),
       // Duel 1v1 Tab
       duelBotGrid: byId('duelBotGrid'),
       duelRuleClassic: byId('duelRuleClassic'),
@@ -2565,24 +2638,25 @@ class Tank4399App {
       takeoverBanner: byId('takeoverBanner'),
       takeoverSlotLabel: byId('takeoverSlotLabel'),
       canvas: byId('gameCanvas'),
-      // Customizable Mobile Touch Controls
+      // Customizable Mobile Touch Controls (Single Stick + Fire + Independent Button Sizes)
       touchLayer: byId('touchLayer'),
+      touchStickCatcher: byId('touchStickCatcher'),
       touchEditorBar: byId('touchEditorBar'),
-      touchScaleRange: byId('touchScaleRange'),
-      touchScaleVal: byId('touchScaleVal'),
+      touchStickScaleRange: byId('touchStickScaleRange'),
+      touchStickScaleVal: byId('touchStickScaleVal'),
+      touchFireScaleRange: byId('touchFireScaleRange'),
+      touchFireScaleVal: byId('touchFireScaleVal'),
+      touchRailScaleRange: byId('touchRailScaleRange'),
+      touchRailScaleVal: byId('touchRailScaleVal'),
       touchOpacityRange: byId('touchOpacityRange'),
       touchOpacityVal: byId('touchOpacityVal'),
       btnTouchResetLayout: byId('btnTouchResetLayout'),
       btnTouchDoneEdit: byId('btnTouchDoneEdit'),
       touchStickCluster: byId('touchStickCluster'),
-      touchRevCluster: byId('touchRevCluster'),
       touchFireCluster: byId('touchFireCluster'),
-      btnPadMode: byId('btnPadMode'),
       joystickZone: byId('joystickZone'),
       joystickKnob: byId('joystickKnob'),
-      dpadZone: byId('dpadZone'),
       btnTouchFire: byId('btnTouchFire'),
-      btnTouchRev: byId('btnTouchRev'),
     };
   }
 
@@ -2659,7 +2733,7 @@ class Tank4399App {
   }
 
   setMenuTab(tab) {
-    const valid = ['duel', 'local', 'online', 'replay'].includes(tab) ? tab : 'duel';
+    const valid = ['duel', 'local', 'online', 'replay', 'touch'].includes(tab) ? tab : 'duel';
     this.menuTab = valid;
     for (const btn of this.dom.tabBtns) {
       const active = btn.dataset.tab === valid;
@@ -2670,6 +2744,7 @@ class Tank4399App {
     this.dom.panelLocal?.classList.toggle('active', valid === 'local');
     this.dom.panelOnline?.classList.toggle('active', valid === 'online');
     this.dom.panelReplay?.classList.toggle('active', valid === 'replay');
+    this.dom.panelTouch?.classList.toggle('active', valid === 'touch');
   }
 
   _syncReplayDockVisibility() {
