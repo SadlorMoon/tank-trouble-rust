@@ -82,6 +82,7 @@ pub struct ArenaConfig {
     pub timeout_ms: u64,
     pub start_weapons: Vec<(TankId, WeaponKind)>,
     pub start_equips: Vec<(TankId, Option<EquipmentKind>)>,
+    pub brawl_shield: bool,
     pub spawn_crate_at_start: bool,
     pub replay_path: Option<PathBuf>,
     pub telemetry_path: Option<PathBuf>,
@@ -103,6 +104,7 @@ impl Default for ArenaConfig {
             timeout_ms: 100,
             start_weapons: Vec::new(),
             start_equips: Vec::new(),
+            brawl_shield: false,
             spawn_crate_at_start: false,
             replay_path: None,
             telemetry_path: None,
@@ -556,6 +558,9 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
             round_seed,
         )
         .map_err(|e| format!("failed to build round {round_number}: {e}"))?;
+        if config.brawl_shield {
+            battle.set_brawl_shield(true);
+        }
 
         for &(slot, weapon) in &config.start_weapons {
             if slot < tank_count {

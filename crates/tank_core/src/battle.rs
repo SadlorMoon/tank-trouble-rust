@@ -128,6 +128,8 @@ pub struct Battle {
     fixed_maze: Option<MazeOptions>,
     spread_spawns: bool,
     team_2v2: bool,
+    brawl_shield: bool,
+    brawl_shield_grace: [u8; MAX_TANKS],
     rng: SplitMix64,
     tanks: Vec<Tank>,
     bullets: Vec<Bullet>,
@@ -151,6 +153,8 @@ impl Battle {
             fixed_maze,
             spread_spawns,
             team_2v2,
+            brawl_shield,
+            brawl_shield_grace,
             rng,
             tanks,
             bullets,
@@ -189,9 +193,21 @@ impl Battle {
         }
         crates.encode_state(&mut w);
         special.encode_state(&mut w);
-        let flags = u8::from(*spread_spawns) | (u8::from(*team_2v2) << 1);
+        let has_grace = brawl_shield_grace
+            .iter()
+            .take(tanks.len())
+            .any(|&g| g != 0);
+        let flags = u8::from(*spread_spawns)
+            | (u8::from(*team_2v2) << 1)
+            | (u8::from(*brawl_shield) << 2)
+            | (u8::from(has_grace) << 3);
         if flags != 0 {
             w.write_u8(flags);
+            if has_grace {
+                for &g in brawl_shield_grace.iter().take(tanks.len()) {
+                    w.write_u8(g);
+                }
+            }
         }
         w.into_bytes()
     }
@@ -255,11 +271,20 @@ impl Battle {
         }
         let crates = CrateSystem::decode_state(&mut r)?;
         let special = SpecialWeapons::decode_state(&mut r, tank_count)?;
-        let (spread_spawns, team_2v2) = if r.remaining() == 1 {
+        let mut brawl_shield_grace = [0u8; MAX_TANKS];
+        let (spread_spawns, team_2v2, brawl_shield) = if r.remaining() >= 1 {
             let flags = r.read_u8()?;
-            ((flags & 1) != 0, (flags & 2) != 0)
+            let spread = (flags & 1) != 0;
+            let team = (flags & 2) != 0;
+            let brawl = (flags & 4) != 0;
+            if (flags & 8) != 0 {
+                for slot in brawl_shield_grace.iter_mut().take(tank_count) {
+                    *slot = r.read_u8()?;
+                }
+            }
+            (spread, team, brawl)
         } else {
-            (false, false)
+            (false, false, false)
         };
         if r.remaining() != 0 {
             return Err(format!("状态快照末尾存在 {} 字节多余数据", r.remaining()));
@@ -274,6 +299,8 @@ impl Battle {
             fixed_maze,
             spread_spawns,
             team_2v2,
+            brawl_shield,
+            brawl_shield_grace,
             rng,
             tanks,
             bullets,
@@ -371,6 +398,8 @@ impl Battle {
             fixed_maze,
             spread_spawns: false,
             team_2v2: false,
+            brawl_shield: false,
+            brawl_shield_grace: [0; MAX_TANKS],
             rng,
             tanks,
             bullets: Vec::new(),
@@ -622,6 +651,7 @@ impl Battle {
         self.tanks = tanks;
         self.bullets.clear();
         self.skid_particles.clear();
+        self.brawl_shield_grace = [0; MAX_TANKS];
         self.phase = Self::initial_phase(self.tanks.len());
         self.round_number += 1;
         self.rng = rng;
@@ -646,6 +676,19 @@ impl Battle {
 
     pub fn set_fixed_maze(&mut self, fixed_maze: Option<MazeOptions>) {
         self.fixed_maze = fixed_maze;
+    }
+
+    /// 乱斗全伤护盾开关：开启后护盾可抵挡 2 次任意武器致死伤害（附带 15 tick / 0.6s 多段伤害保护窗），
+    /// 关闭时 100% 保持原版 4399 护盾规则（仅反弹普通弹）。
+    pub const fn brawl_shield(&self) -> bool {
+        self.brawl_shield
+    }
+
+    pub fn set_brawl_shield(&mut self, enabled: bool) {
+        self.brawl_shield = enabled;
+        if !enabled {
+            self.brawl_shield_grace = [0; MAX_TANKS];
+        }
     }
 
     /// 返回坦克所属阵营：`Some(0)` 红队 / `Some(1)` 蓝队；FFA 混战返回 `None`。
@@ -908,6 +951,16 @@ impl Battle {
         self.crates.advance(&self.maze, &mut self.tanks);
 
         let tanks = &mut self.tanks;
+        let tank_count = tanks.len();
+        if self.brawl_shield {
+            for grace in self.brawl_shield_grace.iter_mut().take(tank_count) {
+                *grace = grace.saturating_sub(1);
+            }
+        }
+        let mut was_alive = [false; MAX_TANKS];
+        for (i, tank) in tanks.iter().enumerate() {
+            was_alive[i] = tank.is_alive();
+        }
         self.special.steer_remotes(inputs, existing_specials);
         self.special.advance_equipment(
             &self.maze,
@@ -923,11 +976,63 @@ impl Battle {
             let alive = tank.is_alive();
             tank.equipment.advance_shield(alive);
         }
+        let mut prev_shield_impacts = [0usize; MAX_TANKS];
+        if self.brawl_shield {
+            for (i, tank) in tanks.iter().enumerate() {
+                prev_shield_impacts[i] = tank.equipment.shield_impacts_left();
+            }
+        }
         retain_existing(&mut self.bullets, existing_bullets, |bullet| {
             bullet.advance(&self.maze, tanks, hits)
         });
+        if self.brawl_shield {
+            for (i, tank) in tanks.iter().enumerate() {
+                if tank.equipment.shield_impacts_left() < prev_shield_impacts[i] {
+                    self.brawl_shield_grace[i] = self.brawl_shield_grace[i].max(15);
+                }
+            }
+        }
         self.special
             .advance(&self.maze, tanks, &mut self.rng, hits, existing_specials);
+        if self.brawl_shield && !hits.is_empty() {
+            let scale = self.maze.scale();
+            let positions: [Point; MAX_TANKS] = std::array::from_fn(|i| {
+                tanks
+                    .get(i)
+                    .map_or(Point::new(0.0, 0.0), |t| t.pose().position)
+            });
+            let grace = &mut self.brawl_shield_grace;
+            hits.retain(|hit| {
+                let victim = hit.victim;
+                if victim >= tank_count || !was_alive[victim] {
+                    return true;
+                }
+                if grace[victim] > 0 {
+                    tanks[victim].alive = true;
+                    return false;
+                }
+                if tanks[victim].equipment.shield_impacts_left() > 0 {
+                    tanks[victim].alive = true;
+                    let v_pos = positions[victim];
+                    let dir = if hit.owner < tank_count && hit.owner != victim {
+                        let delta = positions[hit.owner].offset(v_pos, -1.0);
+                        let len = crate::det_math::hypot(delta.x, delta.y);
+                        if len > 1e-6 {
+                            Point::new(delta.x / len, delta.y / len)
+                        } else {
+                            Point::new(1.0, 0.0)
+                        }
+                    } else {
+                        Point::new(1.0, 0.0)
+                    };
+                    let impact_pt = v_pos.offset(dir, scale * 0.55);
+                    crate::equipment::record_repulsion(&mut tanks[victim], impact_pt);
+                    grace[victim] = 32;
+                    return false;
+                }
+                true
+            });
+        }
         retain_existing(&mut self.skid_particles, existing_particles, |particle| {
             particle.advance(&self.maze.drawn_walls(), &mut self.rng)
         });
@@ -1653,5 +1758,103 @@ mod tests {
                 assert_eq!(a.gatling_state(0), Some((10, 69)));
             }
         }
+    }
+
+    #[test]
+    fn brawl_shield_blocks_two_lethal_special_hits_while_classic_unchanged() {
+        let maze = Maze::from_passages(5, 3, &[(Cell::new(1, 1), Cell::new(2, 1)), (Cell::new(2, 1), Cell::new(3, 1))]).unwrap();
+        let left = maze.cell_center(Cell::new(1, 1)).unwrap();
+        let right = maze.cell_center(Cell::new(3, 1)).unwrap();
+        let spawns = [TankPose::new(left, 90.0), TankPose::new(right, 270.0)];
+
+        // 1) Classic mode (brawl_shield == false): Laser pierces Shield and kills immediately.
+        let mut classic = Battle::new(maze.clone(), BattleSettings::default(), &spawns).unwrap();
+        assert!(!classic.brawl_shield());
+        assert!(classic.set_equipment(1, Some(EquipmentKind::Shield)));
+        assert!(classic.debug_set_weapon(0, WeaponKind::Laser));
+        // Let shield deploy and fire laser straight across corridor.
+        for _ in 0..35 {
+            classic.step(&[TankInput::default(), TankInput::default()]).unwrap();
+        }
+        let mut fire_p0 = [TankInput::default(), TankInput::default()];
+        fire_p0[0].fire = true;
+        let mut classic_killed = false;
+        for _ in 0..12 {
+            let rep = classic.step(&fire_p0).unwrap();
+            if rep.hits.iter().any(|h| h.victim == 1) {
+                classic_killed = true;
+                break;
+            }
+            fire_p0[0].fire = false;
+        }
+        assert!(classic_killed, "Classic 4399 Laser must pierce Shield");
+
+        // 2) Brawl shield mode (brawl_shield == true): blocks 2 lethal special hits (DeathRay + Laser),
+        //    with 15-tick grace protecting against multi-tick DeathRay, then 3rd hit kills cleanly.
+        let mut brawl = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+        brawl.set_brawl_shield(true);
+        assert!(brawl.brawl_shield());
+        assert!(brawl.set_equipment(1, Some(EquipmentKind::Shield)));
+        for _ in 0..35 {
+            brawl.step(&[TankInput::default(), TankInput::default()]).unwrap();
+        }
+        assert_eq!(brawl.tanks()[1].equipment.shield_impacts_left(), 2);
+
+        // Hit #1: Full multi-tick DeathRay beam consumes only 1 charge (thanks to 15-tick grace).
+        assert!(brawl.debug_set_weapon(0, WeaponKind::DeathRay));
+        let mut inputs = [TankInput::default(), TankInput::default()];
+        inputs[0].fire = true;
+        for t in 0..60 {
+            let rep = brawl.step(&inputs).unwrap();
+            assert!(
+                rep.hits.is_empty(),
+                "DeathRay hit #1 must be absorbed at tick {t}"
+            );
+            inputs[0].fire = false;
+        }
+        assert!(brawl.tanks()[1].is_alive(), "Tank 1 must survive Hit #1 (DeathRay)");
+        assert_eq!(
+            brawl.tanks()[1].equipment.shield_impacts_left(),
+            1,
+            "Multi-tick DeathRay must consume exactly 1 shield charge"
+        );
+
+        // Verify state_codec round-trip preserves brawl_shield flag.
+        let encoded = brawl.to_state_bytes();
+        let mut brawl = Battle::from_state_bytes(&encoded).expect("brawl state bytes decode");
+        assert!(brawl.brawl_shield());
+
+        // Hit #2: Laser consumes the 2nd shield charge; tank still survives!
+        assert!(brawl.debug_set_weapon(0, WeaponKind::Laser));
+        inputs[0].fire = true;
+        for t in 0..35 {
+            let rep = brawl.step(&inputs).unwrap();
+            assert!(
+                rep.hits.is_empty(),
+                "Laser hit #2 must be absorbed at tick {t}"
+            );
+            inputs[0].fire = false;
+        }
+        assert!(brawl.tanks()[1].is_alive(), "Tank 1 must survive Hit #2 (Laser)");
+        assert_eq!(
+            brawl.tanks()[1].equipment.shield_impacts_left(),
+            0,
+            "2nd lethal hit must deplete remaining shield charge"
+        );
+
+        // Hit #3: After grace expires and shield is gone, Laser kills Tank 1!
+        assert!(brawl.debug_set_weapon(0, WeaponKind::Laser));
+        inputs[0].fire = true;
+        let mut killed_on_third = false;
+        for _ in 0..12 {
+            let rep = brawl.step(&inputs).unwrap();
+            if rep.hits.iter().any(|h| h.victim == 1) {
+                killed_on_third = true;
+                break;
+            }
+            inputs[0].fire = false;
+        }
+        assert!(killed_on_third, "3rd lethal hit must kill Tank 1 once brawl shield is spent");
+        assert!(!brawl.tanks()[1].is_alive());
     }
 }

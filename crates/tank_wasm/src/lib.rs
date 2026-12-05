@@ -939,9 +939,11 @@ mod tests {
         // Start standard 3-tank session (P1 + 2 Laikas)
         assert_eq!(local_set_brawl(0), 1);
         assert_eq!(local_new(0x4399_B4A1, 3, 0b110), 1);
+        assert_eq!(with_engine(|e| e.local_brawl_shield_enabled()), Some(false));
 
-        // Enable Brawl mode -> immediately equips Shield + random 4399 special weapon + spawns a crate
+        // Enable Brawl mode -> immediately equips Shield (2-hit omnidirectional brawl shield) + random 4399 special weapon + spawns a crate
         assert_eq!(local_set_brawl(1), 1);
+        assert_eq!(with_engine(|e| e.local_brawl_shield_enabled()), Some(true));
         assert!(render_snapshot_json(0) > 0);
         let brawl_snap = read_out_str();
         assert_all_tanks_brawl_equipped(&brawl_snap, 3);
@@ -963,6 +965,7 @@ mod tests {
 
         // Survives manual round restart cleanly with Shield + special weapons re-applied
         assert_eq!(local_restart_round(), 1);
+        assert_eq!(with_engine(|e| e.local_brawl_shield_enabled()), Some(true));
         assert!(render_snapshot_json(0) > 0);
         let restarted = read_out_str();
         assert!(restarted.contains("\"round\":2"));
@@ -971,6 +974,7 @@ mod tests {
 
         // Preserves brawl mode across preset switch (e.g. 3-Laika spectator)
         assert_eq!(local_new(0x4399_31A1, 3, 0b111), 1);
+        assert_eq!(with_engine(|e| e.local_brawl_shield_enabled()), Some(true));
         assert!(render_snapshot_json(0) > 0);
         let preset_snap = read_out_str();
         assert_all_tanks_brawl_equipped(&preset_snap, 3);
@@ -982,9 +986,11 @@ mod tests {
         assert!(render_snapshot_json(0) > 0);
         assert_valid_json(&read_out_str());
 
-        // Turn brawl mode off -> next round starts cleanly with default Bullet & no Shield
+        // Turn brawl mode off -> brawl_shield immediately disables & next round starts cleanly with default Bullet & no Shield
         assert_eq!(local_set_brawl(0), 1);
+        assert_eq!(with_engine(|e| e.local_brawl_shield_enabled()), Some(false));
         assert_eq!(local_restart_round(), 1);
+        assert_eq!(with_engine(|e| e.local_brawl_shield_enabled()), Some(false));
         assert!(render_snapshot_json(0) > 0);
         let normal_snap = read_out_str();
         assert_valid_json(&normal_snap);

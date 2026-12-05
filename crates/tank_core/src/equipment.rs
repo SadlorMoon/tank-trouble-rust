@@ -282,6 +282,13 @@ impl Equipment {
         }
     }
 
+    pub(crate) fn shield_impacts_left(self) -> usize {
+        match self {
+            Self::Shield(shield) => shield.impacts_left(),
+            _ => 0,
+        }
+    }
+
     pub(crate) fn view(self, tank: &Tank, scale: f64) -> Option<EquipmentSnapshot> {
         let owner = tank.id();
         match self {

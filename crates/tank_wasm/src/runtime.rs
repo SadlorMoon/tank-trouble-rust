@@ -72,7 +72,7 @@ impl Engine {
     pub fn local_new(&mut self, seed: u64, tank_count: u32, ai_mask: u32) -> u32 {
         let count = tank_count.clamp(2, 8) as usize;
         let settings = BattleSettings::default();
-        let Ok(battle) = Battle::new_random_round(count, settings, None, seed) else {
+        let Ok(mut battle) = Battle::new_random_round(count, settings, None, seed) else {
             return 0;
         };
         let masked_ai = ai_mask & ((1u32 << count) - 1);
@@ -100,6 +100,7 @@ impl Engine {
             .as_ref()
             .map_or(self.local_brawl_mode, |s| s.brawl_mode);
         self.local_brawl_mode = brawl_mode;
+        battle.set_brawl_shield(brawl_mode);
         let next_seq = prev_seq.wrapping_add(1);
         let tracker = FrameTracker::new(&battle, next_seq);
         let mut session = LocalSession {
@@ -158,18 +159,20 @@ impl Engine {
         {
             return 0;
         }
-        if local.brawl_mode {
-            if local.battle.round_number() != prev_round {
+        if local.battle.round_number() != prev_round {
+            local.battle.set_brawl_shield(local.brawl_mode);
+            if local.brawl_mode {
                 local.apply_brawl_loadout();
-            } else if local.battle.phase() == RoundPhase::Playing
-                && local.battle.tick() >= local.next_brawl_crate_tick
-            {
-                let _ = local.battle.debug_spawn_crate();
-                local.next_brawl_crate_tick = local
-                    .battle
-                    .tick()
-                    .saturating_add(BRAWL_CRATE_INTERVAL_TICKS);
             }
+        } else if local.brawl_mode
+            && local.battle.phase() == RoundPhase::Playing
+            && local.battle.tick() >= local.next_brawl_crate_tick
+        {
+            let _ = local.battle.debug_spawn_crate();
+            local.next_brawl_crate_tick = local
+                .battle
+                .tick()
+                .saturating_add(BRAWL_CRATE_INTERVAL_TICKS);
         }
         local.tracker.advance(&local.battle, &self.inputs_scratch);
         1
@@ -187,6 +190,7 @@ impl Engine {
                 *slot = Some(LaikaBot::new(id, local.settings).with_round_start_pause());
             }
         }
+        local.battle.set_brawl_shield(local.brawl_mode);
         if local.brawl_mode {
             local.apply_brawl_loadout();
         } else {
@@ -206,11 +210,17 @@ impl Engine {
             return 1;
         };
         local.brawl_mode = enable;
+        local.battle.set_brawl_shield(enable);
         if enable {
             local.apply_brawl_loadout();
             local.tracker.refresh_sandbox(&local.battle);
         }
         1
+    }
+
+    #[cfg(test)]
+    pub fn local_brawl_shield_enabled(&self) -> Option<bool> {
+        self.local.as_ref().map(|s| s.battle.brawl_shield())
     }
 
     pub fn local_spawn_crate(&mut self) -> u32 {
@@ -862,6 +872,7 @@ struct LocalSession {
 
 impl LocalSession {
     fn apply_brawl_loadout(&mut self) {
+        self.battle.set_brawl_shield(true);
         let count = self.battle.tanks().len();
         for id in 0..count {
             if !self.battle.tanks().get(id).is_some_and(|t| t.is_alive()) {

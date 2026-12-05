@@ -2248,6 +2248,9 @@ class Tank4399App {
     this.dom.btnLocalBrawl.classList.toggle('active', on);
     this.dom.btnLocalBrawl.setAttribute('aria-pressed', String(on));
     this.dom.btnLocalBrawl.textContent = on ? '护盾道具乱斗: 开 (B)' : '护盾道具乱斗 (B)';
+    this.dom.btnLocalBrawl.title = on
+      ? '护盾乱斗已开启：全员护盾可抵挡2次任意致命伤害 + 随机特殊武器 + 每2秒刷箱 (B 关闭)'
+      : '开局全员护盾（护盾可抵挡2次任意致命伤害） + 随机原版4399道具 + 每2秒额外刷箱 (B)';
   }
 
   toggleLocalBrawl() {
@@ -2815,13 +2818,22 @@ class Tank4399App {
     const tanks = Array.isArray(snap.tanks) ? snap.tanks : [];
     const names = Array.isArray(snap.names) ? snap.names : [];
     const aiMask = Number(snap.ai_mask) || 0;
+    const equipByOwner = new Map();
+    if (Array.isArray(snap.equipment)) {
+      for (const eq of snap.equipment) {
+        if (eq && eq.owner !== undefined && eq.owner !== null) {
+          equipByOwner.set(Number(eq.owner), eq);
+        }
+      }
+    }
 
     const key =
       tanks
-        .map(
-          (t) =>
-            `${t.id}:${t.score}:${t.alive ? 1 : 0}:${t.weapon}:${t.live_bullets ?? 0}:${t.max_bullets ?? 5}:${t.mines_left ?? 0}:${names[t.id] || ''}`
-        )
+        .map((t) => {
+          const eq = equipByOwner.get(t.id);
+          const eqTag = eq ? `${eq.kind}:${eq.impacts_left ?? 0}` : '';
+          return `${t.id}:${t.score}:${t.alive ? 1 : 0}:${t.weapon}:${t.live_bullets ?? 0}:${t.max_bullets ?? 5}:${t.mines_left ?? 0}:${eqTag}:${names[t.id] || ''}`;
+        })
         .join('|') + `|ai=${aiMask}|me=${snap.your_slot}`;
 
     if (key !== this.lastScoreKey) {
@@ -2848,7 +2860,16 @@ class Tank4399App {
         wp.className = 'score-weapon';
         const wKey = normalizeWeaponKey(t.weapon);
         let wText = WEAPON_LABELS_ZH[wKey] || '普通炮弹';
-        if (!t.alive) wText = '已击毁';
+        if (!t.alive) {
+          wText = '已击毁';
+        } else {
+          const eq = equipByOwner.get(t.id);
+          if (eq && eq.kind === 'shield') {
+            wText += ` · 盾×${eq.impacts_left ?? 2}`;
+          } else if (eq && eq.kind === 'el_toro') {
+            wText += ` · 蛮牛×${eq.impacts_left ?? 1}`;
+          }
+        }
         wp.textContent = wText;
 
         info.appendChild(nm);

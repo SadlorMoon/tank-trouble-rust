@@ -30,6 +30,7 @@ OPTIONS:
   --timeout-ms <u64>          Subprocess bot per-tick timeout in ms (default: 100)
   --start-weapon <SLOT>:<W>   Repeatable: bullet|laser|frag|gatling|homing|remote|rc_missile|death_ray|mine
   --start-equip <SLOT>:<E>    Repeatable: shield|el_toro|none
+  --brawl-shield              Enable omnidirectional 2-hit Brawl Shield (blocks any lethal weapon)
   --spawn-crate-at-start      Attempt to spawn one crate at tick 0 of each round
   --replay <PATH>             Save .ttrep v1 replay (round 1 if --rounds 1, else most action-packed round)
   --telemetry <PATH>          Write full JSON TelemetryReport to file
@@ -190,6 +191,9 @@ fn parse_args() -> Result<CliArgs, String> {
                     .next()
                     .ok_or_else(|| "--start-equip requires <SLOT>:<EQUIP>".to_string())?;
                 config.start_equips.push(parse_slot_equip(&val)?);
+            }
+            "--brawl-shield" => {
+                config.brawl_shield = true;
             }
             "--spawn-crate-at-start" => {
                 config.spawn_crate_at_start = true;

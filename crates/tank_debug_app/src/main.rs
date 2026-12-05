@@ -234,6 +234,7 @@ impl RoundRules {
     }
 
     fn start_round(&mut self, battle: &mut Battle) {
+        battle.set_brawl_shield(self.randomized);
         self.next_crate_tick = battle.tick();
         if !self.randomized {
             return;
@@ -244,6 +245,7 @@ impl RoundRules {
     }
 
     fn activate_mid_round(&mut self, battle: &mut Battle) {
+        battle.set_brawl_shield(true);
         if !battle.phase().frozen() {
             self.grant_brawl_loadouts(battle);
             battle.debug_spawn_crate();
@@ -266,7 +268,7 @@ fn window_title_text(
     muted: bool,
 ) -> String {
     let round = if randomized {
-        "随机道具乱斗"
+        "护盾道具乱斗·全伤2次"
     } else {
         "标准开局"
     };
@@ -1069,7 +1071,11 @@ fn cricket_window_title(
     } else {
         format!("{tank_count}P")
     };
-    let rules = if brawl { "护盾道具乱斗" } else { "标准斗蛐蛐" };
+    let rules = if brawl {
+        "护盾道具乱斗·全伤2次"
+    } else {
+        "标准斗蛐蛐"
+    };
     let rec = if recording { " [REC]" } else { "" };
     format!(
         "坦克对战 [{state} {format_tag}] [{rules}]{rec} [{}] [{sound}] | Space暂停 B乱斗 C刷箱 L悬标 X轨迹 R重开 F4帧率 U静音",
@@ -1561,6 +1567,7 @@ fn run_cricket(launch: LaunchConfig, default_seed: u64) -> Result<(), Box<dyn Er
         }
         if window.is_key_pressed(Key::B, KeyRepeat::No) {
             rules.randomized = !rules.randomized;
+            battle.set_brawl_shield(rules.randomized);
             audio.play(audio::SoundEvent::UiClick);
             if rules.randomized {
                 if active_fixed_maze.is_none() {
@@ -1881,8 +1888,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut rules = RoundRules::new(match_seed.rotate_left(1));
     if is_3v3 || launch.brawl {
         rules.randomized = true;
-        rules.start_round(&mut battle);
     }
+    rules.start_round(&mut battle);
     let mut audio = audio::AudioEngine::new(std::path::Path::new("."));
     let (width, height) = if is_3v3 {
         large_window_size()
@@ -2028,6 +2035,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let switch_rules = keys.take_toggle(Key::B);
             if switch_rules {
                 rules.randomized = !rules.randomized;
+                battle.set_brawl_shield(rules.randomized);
                 if rules.randomized {
                     rules.activate_mid_round(&mut battle);
                     for bot in bots.iter_mut().flatten() {
@@ -2050,9 +2058,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 battle = menu
                     .preferences()
                     .new_random_battle(mode, None, match_seed)?;
-                if rules.randomized {
-                    rules.start_round(&mut battle);
-                }
+                rules.start_round(&mut battle);
                 bots = bots_for_game_mode(mode, menu.preferences().battle_settings());
                 snapshots = Snapshots::new(&battle);
                 menu.start_match(mode, snapshots.current());
@@ -2437,7 +2443,7 @@ mod tests {
         assert_eq!(pacing.alpha(Duration::ZERO), 1.0);
         assert_eq!(pacing.alpha(TICK_DURATION / 2), 1.0);
         assert!(window_title(Mode::LaikaDuel, pacing, true, false)
-            .contains("[双Laika] [25Hz原生] [随机道具乱斗]"));
+            .contains("[双Laika] [25Hz原生] [护盾道具乱斗·全伤2次]"));
 
         pacing.toggle();
         assert_eq!(pacing, RenderPacing::Smooth60);
@@ -2473,6 +2479,7 @@ mod tests {
         let mut rules = RoundRules::new(42);
         let mut battle = Battle::new_random_round(2, BattleSettings::default(), None, 52).unwrap();
         rules.start_round(&mut battle);
+        assert!(!battle.brawl_shield());
         assert!(battle
             .tanks()
             .iter()
@@ -2485,6 +2492,7 @@ mod tests {
         for _ in 0..64 {
             battle.restart_round().unwrap();
             rules.start_round(&mut battle);
+            assert!(battle.brawl_shield());
             let tanks = battle.tanks();
             mixed |= tanks[0].weapon() != tanks[1].weapon();
             for tank in tanks {
@@ -2509,6 +2517,7 @@ mod tests {
         rules.randomized = false;
         battle.restart_round().unwrap();
         rules.start_round(&mut battle);
+        assert!(!battle.brawl_shield());
         assert!(battle.snapshot().crates().is_empty());
         assert!(battle
             .tanks()
@@ -2552,7 +2561,7 @@ mod tests {
 
         let brawl_title =
             cricket_window_title(4, false, false, false, true, RenderPacing::Smooth120, false);
-        assert!(brawl_title.contains("[护盾道具乱斗]"));
+        assert!(brawl_title.contains("[护盾道具乱斗·全伤2次]"));
         assert!(brawl_title.contains("B乱斗 C刷箱"));
 
         let normal_title =
@@ -2580,6 +2589,7 @@ mod tests {
                 battle.restart_round().unwrap();
             }
             rules.start_round(&mut battle);
+            assert!(battle.brawl_shield());
             assert_eq!(battle.tanks().len(), 4);
             for tank in battle.tanks() {
                 assert_eq!(
