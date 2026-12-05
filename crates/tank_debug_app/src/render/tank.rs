@@ -7,7 +7,7 @@ use tiny_skia::{
 
 use super::{add_line, color, Canvas, TRACK};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TankColors {
     body: u32,
     pub(super) turret: u32,
@@ -22,7 +22,12 @@ impl TankColors {
             (0, _) => (0xAB1616, 0xE61919, 0xFF5353, 0xB01515, 0xEF4141),
             (1, true) => (0x262626, 0x666666, 0x959595, 0x484848, 0x8D95A7),
             (1, false) => (0x137A13, 0x19D919, 0x76EB58, 0x149714, 0x31BA5B),
-            _ => (0x173CB6, 0x1A53FF, 0x729BFF, 0x183CC5, 0x4E80EC),
+            (2, _) => (0x173CB6, 0x1A53FF, 0x729BFF, 0x183CC5, 0x4E80EC),
+            (3, _) => (0xB35912, 0xE67E22, 0xFFA95C, 0x9E4B0D, 0xF39C3D),
+            (4, _) => (0x6D1AB8, 0x9B30FF, 0xC688FF, 0x5E14A3, 0xB05CFF),
+            (5, _) => (0x008291, 0x00B8CC, 0x5EE6F5, 0x006E7A, 0x26D0E3),
+            (6, _) => (0xA81D62, 0xE62E8A, 0xFF78BC, 0x941655, 0xF052A1),
+            _ => (0x947200, 0xC89B00, 0xF5CF4C, 0x806200, 0xE0B319),
         };
         Self {
             body,

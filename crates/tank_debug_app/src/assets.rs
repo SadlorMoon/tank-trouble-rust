@@ -58,20 +58,36 @@ impl Sprite {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Team(usize);
 
-// Red, green, blue and Laika. Each pair is the chassis and turret Color.setRGB value.
-const COLORS: [(u32, u32); 4] = [
+// Red, green, blue, Laika, orange, purple, cyan, magenta, gold.
+// Each pair is the chassis and turret Color.setRGB value.
+const COLORS: [(u32, u32); 9] = [
     (0xFF0000, 0xFF0000),
     (0x00FF00, 0x00FF00),
     (0x0000FF, 0x0000FF),
     (0x262626, 0x666666),
+    (0xE67E22, 0xE67E22),
+    (0x9B30FF, 0x9B30FF),
+    (0x00B8CC, 0x00B8CC),
+    (0xE62E8A, 0xE62E8A),
+    (0xC89B00, 0xC89B00),
 ];
 
 impl Team {
     pub fn player(id: usize, laika: bool) -> Self {
-        Self(if id == 1 && laika { 3 } else { id.min(2) })
+        Self(match (id, laika) {
+            (1, true) => 3,
+            (0, _) => 0,
+            (1, false) => 1,
+            (2, _) => 2,
+            (3, _) => 4,
+            (4, _) => 5,
+            (5, _) => 6,
+            (6, _) => 7,
+            _ => 8,
+        })
     }
 
     pub fn player_for(id: usize, tank_count: usize, laika: bool) -> Self {
@@ -1603,5 +1619,32 @@ mod tests {
         write_png(&temp.0, "tank/hull_base.png", &Pixmap::new(7, 1).unwrap());
         let teams = pack.tinted("tank/hull", true).unwrap();
         assert!(teams.iter().all(|sprite| sprite.image == overlay));
+    }
+
+    #[test]
+    fn eight_player_team_palette_maps_distinct_slots_and_preserves_classic_modes() {
+        assert_eq!(Team::player(0, false), Team(0));
+        assert_eq!(Team::player(1, false), Team(1));
+        assert_eq!(Team::player(1, true), Team(3));
+        assert_eq!(Team::player(2, false), Team(2));
+        assert_eq!(Team::player(3, false), Team(4));
+        assert_eq!(Team::player(4, false), Team(5));
+        assert_eq!(Team::player(5, false), Team(6));
+        assert_eq!(Team::player(6, false), Team(7));
+        assert_eq!(Team::player(7, false), Team(8));
+
+        let teams_8p: Vec<Team> = (0..8).map(|id| Team::player_for(id, 8, false)).collect();
+        for (i, a) in teams_8p.iter().enumerate() {
+            for b in &teams_8p[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        // 3v3 stays red vs blue
+        for id in 0..3 {
+            assert_eq!(Team::player_for(id, 6, false), Team(0));
+        }
+        for id in 3..6 {
+            assert_eq!(Team::player_for(id, 6, false), Team(2));
+        }
     }
 }

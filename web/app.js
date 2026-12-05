@@ -120,6 +120,66 @@ function truncateLabel(text, maxChars = 14) {
   return s.length > maxChars ? `${s.slice(0, maxChars - 1)}…` : s;
 }
 
+function getTankAmmoState(tank, snap) {
+  const wKey = normalizeWeaponKey(tank.weapon);
+  const maxBullets = clamp(
+    Number.isFinite(Number(tank.max_bullets)) ? Math.trunc(Number(tank.max_bullets)) : 5,
+    0,
+    10
+  );
+  let liveBullets = Number(tank.live_bullets);
+  if (!Number.isFinite(liveBullets)) {
+    liveBullets = 0;
+    if (Array.isArray(snap?.bullets)) {
+      for (const b of snap.bullets) {
+        if (Number(b.owner) === tank.id) liveBullets += 1;
+      }
+    }
+  }
+  liveBullets = Math.max(0, Math.trunc(liveBullets));
+
+  if (wKey === 'bullet') {
+    const liveClamped = Math.min(maxBullets, liveBullets);
+    const remaining = Math.max(0, maxBullets - liveClamped);
+    return {
+      kind: 'bullet',
+      weapon: wKey,
+      max: maxBullets,
+      live: liveClamped,
+      rawLive: liveBullets,
+      remaining,
+      empty: maxBullets > 0 && remaining === 0,
+    };
+  }
+
+  if (wKey === 'mine') {
+    const minesTotal = 3;
+    const minesLeft = clamp(
+      Number.isFinite(Number(tank.mines_left)) ? Math.trunc(Number(tank.mines_left)) : minesTotal,
+      0,
+      minesTotal
+    );
+    return {
+      kind: 'mine',
+      weapon: wKey,
+      max: minesTotal,
+      remaining: minesLeft,
+      live: Math.max(0, minesTotal - minesLeft),
+      rawLive: Math.max(0, minesTotal - minesLeft),
+      empty: minesLeft === 0,
+    };
+  }
+
+  return {
+    kind: 'special',
+    weapon: wKey,
+    inFlight: liveBullets > 0,
+    live: liveBullets,
+    rawLive: liveBullets,
+    empty: false,
+  };
+}
+
 function toU64BigInt(v) {
   try {
     if (typeof v === 'bigint') return BigInt.asUintN(64, v);
@@ -714,6 +774,9 @@ class SpectatorOverlay {
     const dotR = 3.2;
     const dotGap = 5;
     const sepGap = 8;
+    const pipR = 2.4;
+    const pipStep = 6.8;
+    const pipSepGap = 5;
     const pillH = 18;
     const margin = 6;
     const gapX = 2;
@@ -729,10 +792,11 @@ class SpectatorOverlay {
       const colors = getTeamColors(t.id, aiMask);
       const nameStr = truncateLabel(getTankDisplayName(snap, t.id), 12);
       const wKey = normalizeWeaponKey(t.weapon);
-      let weaponStr = SHORT_WEAPON_LABELS_ZH[wKey] || '普通';
-      if (wKey === 'mine' && t.mines_left !== undefined) {
-        weaponStr += `×${t.mines_left}`;
-      }
+      const weaponStr = SHORT_WEAPON_LABELS_ZH[wKey] || '普通';
+      const ammo = getTankAmmoState(t, snap);
+      const pipCount =
+        ammo.kind === 'bullet' ? ammo.max : ammo.kind === 'mine' ? ammo.max : 1;
+      const pipsW = pipCount > 0 ? pipSepGap + (pipCount - 1) * pipStep + pipR * 2 : 0;
       const isSpecial = wKey !== 'bullet';
       const isMine = snap.your_slot !== null && snap.your_slot !== undefined && t.id === snap.your_slot;
 
@@ -740,7 +804,7 @@ class SpectatorOverlay {
       const nameW = ctx.measureText(nameStr).width;
       ctx.font = weapFont;
       const weapW = ctx.measureText(weaponStr).width;
-      const pillW = Math.ceil(padX + dotR * 2 + dotGap + nameW + sepGap + weapW + padX);
+      const pillW = Math.ceil(padX + dotR * 2 + dotGap + nameW + sepGap + weapW + pipsW + padX);
 
       const cx = ox + pose.x * viewScale;
       const anchorY = oy + (pose.y - 17.5 * unit) * viewScale;
@@ -752,9 +816,12 @@ class SpectatorOverlay {
         colors,
         nameStr,
         weaponStr,
+        ammo,
+        pipCount,
         isSpecial,
         isMine,
         nameW,
+        weapW,
         pillW,
         pillH,
         x0,
@@ -855,6 +922,32 @@ class SpectatorOverlay {
       ctx.font = weapFont;
       ctx.fillStyle = item.isSpecial ? '#C61A1A' : '#666666';
       ctx.fillText(item.weaponStr, curX, midY);
+
+      // Mini ammo pips (filled = ready, hollow = live in flight / laid)
+      if (item.pipCount > 0) {
+        let pipX = curX + item.weapW + pipSepGap + pipR;
+        const pipY = py + item.pillH * 0.5;
+        const teamHex = item.colors.badge;
+        const ringStroke = item.ammo.empty ? '#D9480F' : teamHex;
+        const ringFill = item.ammo.empty ? 'rgba(217, 72, 15, 0.16)' : hexToRgba(teamHex, 0.16);
+        for (let i = 0; i < item.pipCount; i++) {
+          const isFilled =
+            item.ammo.kind === 'special' ? !item.ammo.inFlight : i < item.ammo.remaining;
+          ctx.beginPath();
+          ctx.arc(pipX, pipY, pipR, 0, Math.PI * 2);
+          if (isFilled) {
+            ctx.fillStyle = teamHex;
+            ctx.fill();
+          } else {
+            ctx.fillStyle = ringFill;
+            ctx.fill();
+            ctx.strokeStyle = ringStroke;
+            ctx.lineWidth = 1.25;
+            ctx.stroke();
+          }
+          pipX += pipStep;
+        }
+      }
     }
 
     ctx.restore();
@@ -1212,8 +1305,9 @@ class Renderer4399 {
     // 11. Air smoke clouds, sparks & hull debris
     this.vfx.drawAirParticles(ctx, ox, oy, viewScale);
 
-    // 12. Standard bullets (smoothly interpolated)
-    if (Array.isArray(snap.bullets)) {
+    // 12. Standard bullets (smoothly interpolated, always team-colored for instant 2P-8P attribution)
+    if (Array.isArray(snap.bullets) && snap.bullets.length > 0) {
+      ctx.save();
       for (const b of snap.bullets) {
         const px = b.px !== undefined ? Number(b.px) : Number(b.x);
         const py = b.py !== undefined ? Number(b.py) : Number(b.y);
@@ -1222,8 +1316,9 @@ class Renderer4399 {
         const jumped = Math.hypot(x - px, y - py) > teleportLimit;
         const ix = jumped ? x : lerp(px, x, alpha);
         const iy = jumped ? y : lerp(py, y, alpha);
-        this.sprites.drawBullet(ctx, ox, oy, ix, iy, unit, viewScale);
+        this._drawTeamBullet(ctx, ox, oy, ix, iy, b.owner, aiMask, unit, viewScale);
       }
+      ctx.restore();
     }
 
     // 13. Special projectiles (Frag, Fragment, Gatling, Homing, RC Missile)
@@ -1268,6 +1363,34 @@ class Renderer4399 {
     if (spectatorCtx && spectatorCtx.overlay) {
       spectatorCtx.overlay.drawKillFeed(ctx, this.cssWidth, spectatorCtx.nowMs || performance.now());
     }
+  }
+
+  _drawTeamBullet(ctx, ox, oy, x, y, owner, aiMask, unit, viewScale) {
+    const sx = ox + x * viewScale;
+    const sy = oy + y * viewScale;
+    const s = unit * viewScale;
+    const laika = isLaikaSlot(owner, aiMask);
+    const colors = getTeamColors(owner, aiMask);
+    const bodyColor = laika ? '#3D4552' : (colors.vecTurret || colors.badge);
+    const specColor = laika ? '#E6EDF5' : 'rgba(255, 255, 255, 0.90)';
+
+    // Crisp dark outer outline
+    ctx.beginPath();
+    ctx.arc(sx, sy, 3.05 * s, 0, Math.PI * 2);
+    ctx.fillStyle = '#1E232B';
+    ctx.fill();
+
+    // Vivid team-colored core
+    ctx.beginPath();
+    ctx.arc(sx, sy, 2.25 * s, 0, Math.PI * 2);
+    ctx.fillStyle = bodyColor;
+    ctx.fill();
+
+    // Upper-left specular highlight
+    ctx.beginPath();
+    ctx.arc(sx - 0.72 * s, sy - 0.72 * s, 0.8 * s, 0, Math.PI * 2);
+    ctx.fillStyle = specColor;
+    ctx.fill();
   }
 }
 
@@ -2625,7 +2748,10 @@ class Tank4399App {
 
     const key =
       tanks
-        .map((t) => `${t.id}:${t.score}:${t.alive ? 1 : 0}:${t.weapon}:${names[t.id] || ''}`)
+        .map(
+          (t) =>
+            `${t.id}:${t.score}:${t.alive ? 1 : 0}:${t.weapon}:${t.live_bullets ?? 0}:${t.max_bullets ?? 5}:${t.mines_left ?? 0}:${names[t.id] || ''}`
+        )
         .join('|') + `|ai=${aiMask}|me=${snap.your_slot}`;
 
     if (key !== this.lastScoreKey) {
@@ -2652,12 +2778,70 @@ class Tank4399App {
         wp.className = 'score-weapon';
         const wKey = normalizeWeaponKey(t.weapon);
         let wText = WEAPON_LABELS_ZH[wKey] || '普通炮弹';
-        if (wKey === 'mine' && t.mines_left !== undefined) wText += ` (${t.mines_left})`;
         if (!t.alive) wText = '已击毁';
         wp.textContent = wText;
 
         info.appendChild(nm);
         info.appendChild(wp);
+
+        if (t.alive) {
+          const ammo = getTankAmmoState(t, snap);
+          const ammoRow = document.createElement('div');
+          ammoRow.className = 'ammo-row' + (ammo.empty ? ' empty' : '');
+          ammoRow.style.setProperty('--team-color', colors.badge);
+          ammoRow.style.setProperty('--team-tint', hexToRgba(colors.badge, 0.16));
+
+          if (ammo.kind === 'bullet') {
+            ammoRow.title = ammo.empty
+              ? `空仓 · 飞${ammo.rawLive}`
+              : `剩余 ${ammo.remaining}/${ammo.max} 发 · 飞${ammo.rawLive}`;
+            const pips = document.createElement('span');
+            pips.className = 'ammo-pips';
+            for (let i = 0; i < ammo.max; i++) {
+              const pip = document.createElement('span');
+              pip.className =
+                i < ammo.remaining
+                  ? 'ammo-pip ready'
+                  : 'ammo-pip live' + (ammo.empty ? ' empty' : '');
+              pips.appendChild(pip);
+            }
+            const readout = document.createElement('span');
+            readout.className = 'ammo-text' + (ammo.empty ? ' empty' : '');
+            readout.textContent = ammo.empty ? '空仓' : `余${ammo.remaining}/${ammo.max}`;
+            ammoRow.appendChild(pips);
+            ammoRow.appendChild(readout);
+          } else if (ammo.kind === 'mine') {
+            ammoRow.title = `剩余地雷 ${ammo.remaining}/${ammo.max} · 已布${ammo.live}`;
+            const pips = document.createElement('span');
+            pips.className = 'ammo-pips';
+            for (let i = 0; i < ammo.max; i++) {
+              const pip = document.createElement('span');
+              pip.className =
+                i < ammo.remaining
+                  ? 'ammo-pip mine ready'
+                  : 'ammo-pip mine live' + (ammo.empty ? ' empty' : '');
+              pips.appendChild(pip);
+            }
+            const readout = document.createElement('span');
+            readout.className = 'ammo-text' + (ammo.empty ? ' empty' : '');
+            readout.textContent = `雷 ${ammo.remaining}/${ammo.max}`;
+            ammoRow.appendChild(pips);
+            ammoRow.appendChild(readout);
+          } else {
+            ammoRow.title = ammo.inFlight ? `特殊武器飞行中 (${ammo.live})` : '特殊武器就绪';
+            const badge = document.createElement('span');
+            badge.className = 'ammo-status ' + (ammo.inFlight ? 'in-flight' : 'ready');
+            const pip = document.createElement('span');
+            pip.className = ammo.inFlight ? 'ammo-pip live pulsing' : 'ammo-pip ready';
+            const lbl = document.createElement('span');
+            lbl.textContent = ammo.inFlight ? '飞行中' : '就绪';
+            badge.appendChild(pip);
+            badge.appendChild(lbl);
+            ammoRow.appendChild(badge);
+          }
+
+          info.appendChild(ammoRow);
+        }
 
         const val = document.createElement('span');
         val.className = 'score-val';

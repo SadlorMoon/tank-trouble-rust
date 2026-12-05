@@ -905,24 +905,39 @@ impl Canvas<'_> {
             st.particles_other_ns += t0.elapsed().as_nanos() as u64;
         }
         let t_pr = bench.as_ref().map(|_| std::time::Instant::now());
+        let tank_count = snapshot.tanks().len();
         for (index, bullet) in snapshot.bullets().iter().enumerate() {
             let p = translated(frame.bullet_position(index, bullet.position), origin);
-            if let Some(sprite) = skin.and_then(|skin| skin.bullet.as_ref()) {
-                self.sprite(sprite, TankPose::new(p, 0.0), unit, 1.0, scratch);
+            let is_laika_owner = laika && tank_count != 6 && bullet.owner == 1;
+            let core_rgb = if is_laika_owner {
+                0x3D4552
             } else {
-                self.circle(p, 2.75 * unit, TRACK, 255);
-            }
+                TankColors::player_for(bullet.owner, tank_count, laika).turret
+            };
+            let highlight_alpha = if is_laika_owner { 215 } else { 165 };
+            self.circle(p, 3.05 * unit, 0x1E232B, 245);
+            self.circle(p, 2.25 * unit, core_rgb, 255);
+            self.circle(
+                Point::new(p.x - 0.65 * unit, p.y - 0.65 * unit),
+                0.85 * unit,
+                WHITE,
+                highlight_alpha,
+            );
         }
         for (index, &projectile) in snapshot.projectiles().iter().enumerate() {
             let projectile = frame.projectile(index, projectile);
             let center = translated(projectile.position, origin);
             let t = |(x, y)| local(center, projectile.angle_deg, unit, x, y);
-            let team =
-                TankColors::player_for(projectile.owner, snapshot.tanks().len(), laika).turret;
+            let team = TankColors::player_for(projectile.owner, tank_count, laika).turret;
+            let gatling_core = if laika && tank_count != 6 && projectile.owner == 1 {
+                0x4E5766
+            } else {
+                team
+            };
             if let Some(sprite) = skin.and_then(|skin| {
                 skin.projectile(
                     projectile.kind,
-                    Team::player_for(projectile.owner, snapshot.tanks().len(), laika),
+                    Team::player_for(projectile.owner, tank_count, laika),
                 )
             }) {
                 // 对齐 frag_bomb.as:38-39 & mine.as:31-32：破片精灵按 170% * (SCALE / 50) 缩放。
@@ -938,6 +953,9 @@ impl Canvas<'_> {
                     projectile.opacity,
                     scratch,
                 );
+                if projectile.kind == ProjectileKind::Gatling {
+                    self.circle(center, 1.05 * unit, gatling_core, 235);
+                }
                 continue;
             }
             match projectile.kind {
@@ -965,6 +983,12 @@ impl Canvas<'_> {
                     self.silhouette(
                         &[(-1.2, -2.0), (1.2, -2.0), (1.2, 1.7), (-1.2, 1.7)].map(t),
                         TRACK,
+                        255,
+                        0.0,
+                    );
+                    self.silhouette(
+                        &[(-0.75, -1.35), (0.75, -1.35), (0.75, 1.05), (-0.75, 1.05)].map(t),
+                        gatling_core,
                         255,
                         0.0,
                     );
@@ -1318,9 +1342,95 @@ mod tests {
                 (WIDTH * 2, HEIGHT * 2),
             )
             .unwrap();
-        assert_eq!(frame.pixels()[index(bullet.x, bullet.y)], 0x111111);
+        let unit = fired.scale() / 50.0;
+        assert_eq!(
+            frame.pixels()[index(bullet.x + 0.5 * unit, bullet.y + 0.5 * unit)],
+            0xE61919
+        );
         assert_eq!(frame.arena_redraws, 1);
         assert_eq!(frame.hud_cache.redraws, 3);
+    }
+
+    #[test]
+    fn eight_player_tank_colors_and_team_colored_bullets_are_distinct() {
+        let colors_8p: Vec<TankColors> = (0..8)
+            .map(|id| TankColors::player_for(id, 8, false))
+            .collect();
+        for (i, a) in colors_8p.iter().enumerate() {
+            for b in &colors_8p[i + 1..] {
+                assert_ne!(a.turret, b.turret, "slots must have distinct turret colors");
+            }
+        }
+        assert_eq!(TankColors::player_for(3, 4, false).turret, 0xE67E22);
+        assert_eq!(TankColors::player_for(4, 8, false).turret, 0x9B30FF);
+        assert_eq!(TankColors::player_for(5, 8, false).turret, 0x00B8CC);
+        assert_eq!(TankColors::player_for(6, 8, false).turret, 0xE62E8A);
+        assert_eq!(TankColors::player_for(7, 8, false).turret, 0xC89B00);
+
+        // Verify Red (slot 0), Green (slot 1), and Laika (slot 1 w/ laika=true) ordinary bullets
+        let maze = Maze::from_passages(
+            6,
+            2,
+            &[
+                (Cell::new(0, 0), Cell::new(1, 0)),
+                (Cell::new(2, 0), Cell::new(3, 0)),
+                (Cell::new(4, 0), Cell::new(5, 0)),
+            ],
+        )
+        .unwrap();
+        let spawns = [
+            TankPose::new(maze.cell_center(Cell::new(0, 0)).unwrap(), 90.0),
+            TankPose::new(maze.cell_center(Cell::new(2, 0)).unwrap(), 90.0),
+        ];
+        let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+        let fire = TankInput {
+            fire: true,
+            ..TankInput::default()
+        };
+        battle.step(&[fire, fire]).unwrap();
+        let snap = battle.snapshot();
+        assert_eq!(snap.bullets().len(), 2);
+
+        let origin = arena_origin(&snap);
+        let unit = snap.scale() / 50.0;
+        let view = arena_view(&snap, origin);
+        let index = |x: f64, y: f64| {
+            let mut point = tiny_skia::Point::from_xy(x as f32, y as f32);
+            view.map_point(&mut point);
+            (point.y * 2.0) as usize * WIDTH * 2 + (point.x * 2.0) as usize
+        };
+
+        let mut frame = Frame::with_hud(HudCache::default(), None);
+        frame
+            .draw(
+                RenderFrame::still(&snap),
+                false,
+                None,
+                (WIDTH * 2, HEIGHT * 2),
+            )
+            .unwrap();
+        let b0 = translated(snap.bullets()[0].position, origin);
+        let b1 = translated(snap.bullets()[1].position, origin);
+        let p0 = frame.pixels()[index(b0.x + 0.5 * unit, b0.y + 0.5 * unit)];
+        let p1 = frame.pixels()[index(b1.x + 0.5 * unit, b1.y + 0.5 * unit)];
+        let (r0, g0, bl0) = ((p0 >> 16) & 0xFF, (p0 >> 8) & 0xFF, p0 & 0xFF);
+        let (r1, g1, bl1) = ((p1 >> 16) & 0xFF, (p1 >> 8) & 0xFF, p1 & 0xFF);
+        assert!(r0 > g0 + 100 && r0 > bl0 + 100, "P1 bullet should be red-dominant: {p0:#08X}");
+        assert!(g1 > r1 + 100 && g1 > bl1 + 100, "P2 bullet should be green-dominant: {p1:#08X}");
+
+        // With Laika active, slot 1 bullet core renders crisp charcoal #3D4552 with bright top-left highlight
+        frame
+            .draw(
+                RenderFrame::still(&snap),
+                false,
+                Some(LaikaStatus::Idle),
+                (WIDTH * 2, HEIGHT * 2),
+            )
+            .unwrap();
+        let p1_laika = frame.pixels()[index(b1.x + 0.5 * unit, b1.y + 0.5 * unit)];
+        let p1_glint = frame.pixels()[index(b1.x - 0.65 * unit, b1.y - 0.65 * unit)];
+        assert_eq!(p1_laika, 0x3D4552, "Laika bullet core should be charcoal #3D4552");
+        assert!((p1_glint >> 16) > (p1_laika >> 16) + 80, "Laika bullet should have bright specular highlight");
     }
 
     #[test]

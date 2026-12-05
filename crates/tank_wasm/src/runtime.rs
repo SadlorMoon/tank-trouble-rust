@@ -304,6 +304,8 @@ impl Engine {
                 self.net.is_host = is_host;
                 self.net.room_id = room_id;
                 self.net.config = config;
+                self.net.match_max_bullets =
+                    self.net.config.to_battle_options().battle.max_bullets.min(10);
                 self.net.update_seats(seats);
                 self.net.last_code = 0;
                 self.net.last_message.clear();
@@ -315,6 +317,8 @@ impl Engine {
                 seats,
             } => {
                 self.net.config = config;
+                self.net.match_max_bullets =
+                    self.net.config.to_battle_options().battle.max_bullets.min(10);
                 self.net.is_host = self.net.your_slot.is_some() && self.net.your_slot == host_slot;
                 self.net.update_seats(seats);
                 self.net.last_code = 0;
@@ -337,6 +341,7 @@ impl Engine {
                         }
                         names.truncate(count);
                         self.net.match_names = names;
+                        self.net.match_max_bullets = info.options.battle.max_bullets.min(10);
                         self.net.desync = false;
                         self.net.server_tick = battle.tick();
                         self.net.next_event_seq = self.net.next_event_seq.wrapping_add(1).max(1);
@@ -713,6 +718,7 @@ impl Engine {
                         your_slot,
                         &local.names,
                         local.ai_mask,
+                        local.settings.max_bullets.min(10),
                     );
                 } else {
                     write_invalid_snapshot_json(&mut self.json_buf);
@@ -727,6 +733,7 @@ impl Engine {
                         self.net.your_slot.map(usize::from),
                         &self.net.match_names,
                         self.net.ai_mask,
+                        self.net.match_max_bullets,
                     );
                 } else {
                     write_invalid_snapshot_json(&mut self.json_buf);
@@ -753,6 +760,7 @@ impl Engine {
                         self.replay.takeover_slot,
                         &replay.names,
                         ai_mask,
+                        replay.battle_options().battle.max_bullets.min(10),
                     );
                 } else {
                     write_invalid_snapshot_json(&mut self.json_buf);
@@ -782,6 +790,7 @@ struct NetSession {
     config: RoomConfig,
     seats: Vec<LobbySeat>,
     match_names: Vec<String>,
+    match_max_bullets: usize,
     ai_mask: u32,
     server_tick: u64,
     last_client_time_ms: u64,
@@ -804,6 +813,11 @@ impl NetSession {
             config: RoomConfig::default(),
             seats: Vec::new(),
             match_names: Vec::new(),
+            match_max_bullets: RoomConfig::default()
+                .to_battle_options()
+                .battle
+                .max_bullets
+                .min(10),
             ai_mask: 0,
             server_tick: 0,
             last_client_time_ms: 0,

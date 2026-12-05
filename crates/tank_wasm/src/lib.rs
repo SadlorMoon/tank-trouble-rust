@@ -463,7 +463,18 @@ mod tests {
             assert!(snap.contains("\"valid\":true"));
             assert!(snap.contains("\"names\":[\"P1\",\"Laika\"]"));
             assert!(snap.contains("\"ai_mask\":2"));
+            assert!(snap.contains("\"max_bullets\":5"));
+            if tick == 0 {
+                assert!(
+                    snap.contains("\"live_bullets\":0,\"max_bullets\":5"),
+                    "expected live_bullets=0 before firing: {snap}"
+                );
+            }
             if tick == 2 {
+                assert!(
+                    snap.contains("\"live_bullets\":1,\"max_bullets\":5"),
+                    "expected live_bullets=1 on fire tick: {snap}"
+                );
                 if snap.contains("\"sounds\":[\"bullet\"") || snap.contains("\"bullet\"") {
                     saw_bullet_sound = true;
                 }

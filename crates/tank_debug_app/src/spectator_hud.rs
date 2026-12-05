@@ -6,7 +6,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use tank_core::config::{HEIGHTTOBOTTOM, MOVIEHEIGHT, MOVIEWIDTH};
-use tank_core::{Hit, Point, ProjectileKind, RenderSnapshot, TankId, WeaponKind};
+use tank_core::{
+    EquipmentSnapshot, Hit, Point, ProjectileKind, RenderSnapshot, RoundPhase, TankId, WeaponKind,
+};
 use tiny_skia::{
     Color, FillRule, LineCap, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, Transform,
 };
@@ -416,6 +418,18 @@ pub fn draw_overlay(
     laika: bool,
 ) {
     let snapshot = frame.snapshot;
+    let count = snapshot.tanks().len();
+
+    if count > 3 && count != 6 {
+        draw_multi_tank_score_strip(
+            scene,
+            font,
+            stage_transform,
+            snapshot,
+            overlay,
+            laika,
+        );
+    }
 
     if overlay.show_labels {
         draw_overhead_labels(
@@ -430,7 +444,7 @@ pub fn draw_overlay(
     }
 
     if overlay.show_kill_feed && !overlay.kill_feed.is_empty() {
-        draw_kill_feed(scene, font, stage_transform, overlay, snapshot.tanks().len(), laika);
+        draw_kill_feed(scene, font, stage_transform, overlay, count, laika);
     }
 
     if let Some(bar) = overlay.replay_bar.as_ref() {
@@ -543,6 +557,10 @@ fn draw_overhead_labels(
         rect: LabelRect,
         header: String,
         thought: Option<&'a str>,
+        weapon: WeaponKind,
+        live_bullets: usize,
+        mines_left: u32,
+        pips_w: f32,
         is_you: bool,
         accent: u32,
         pad_x: f32,
@@ -589,7 +607,9 @@ fn draw_overhead_labels(
         let thought_w = thought.map_or(0.0, |t| font.measure(t, thought_size));
         let dot_pad = 9.0;
         let pad_x = 5.0;
-        let pill_w = (header_w + dot_pad).max(thought_w) + pad_x * 2.0;
+        let pips_w = overhead_pips_width(tank.weapon);
+        let pip_gap = 5.0;
+        let pill_w = (header_w + dot_pad + pip_gap + pips_w).max(thought_w) + pad_x * 2.0;
         let pill_h = if thought.is_some() { 21.5 } else { 13.0 };
 
         let x = (cx - pill_w / 2.0)
@@ -608,6 +628,10 @@ fn draw_overhead_labels(
             },
             header,
             thought,
+            weapon: tank.weapon,
+            live_bullets: tank.live_bullets,
+            mines_left: tank.mines_left,
+            pips_w,
             is_you,
             accent,
             pad_x,
@@ -668,6 +692,22 @@ fn draw_overhead_labels(
             245,
         );
 
+        // Right-aligned mini ammo pips on the header row
+        let pips_left_x = x + pill_w - label.pad_x - label.pips_w;
+        draw_mini_ammo_pips(
+            scene,
+            world_transform,
+            pips_left_x,
+            y + 6.5,
+            label.weapon,
+            label.live_bullets,
+            label.mines_left,
+            true,
+            label.accent,
+            2.0,
+            5.2,
+        );
+
         if let Some(th) = label.thought {
             font.draw_text(
                 scene,
@@ -679,6 +719,353 @@ fn draw_overhead_labels(
                 235,
             );
         }
+    }
+}
+
+fn overhead_pips_width(weapon: WeaponKind) -> f32 {
+    match weapon {
+        WeaponKind::Bullet => 4.0 * 5.2 + 4.0,
+        WeaponKind::Mine => 2.0 * 5.2 + 4.0,
+        _ => 6.4,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_mini_ammo_pips(
+    scene: &mut Pixmap,
+    transform: Transform,
+    left_x: f32,
+    center_y: f32,
+    weapon: WeaponKind,
+    live_bullets: usize,
+    mines_left: u32,
+    alive: bool,
+    accent: u32,
+    radius: f32,
+    step: f32,
+) {
+    let ring_stroke = Stroke {
+        width: 1.1,
+        ..Stroke::default()
+    };
+    let subtle_border = Stroke {
+        width: 0.55,
+        ..Stroke::default()
+    };
+    match weapon {
+        WeaponKind::Bullet => {
+            const MAX_BULLETS: usize = 5;
+            let live = live_bullets.min(MAX_BULLETS);
+            let ready = MAX_BULLETS - live;
+            let empty = alive && live >= MAX_BULLETS;
+            for i in 0..MAX_BULLETS {
+                let cx = left_x + radius + i as f32 * step;
+                if !alive {
+                    if let Some(c) = PathBuilder::from_circle(cx, center_y, radius) {
+                        scene.fill_path(&c, &paint(0xE8EBF0, 220), FillRule::Winding, transform, None);
+                    }
+                    if let Some(c) = PathBuilder::from_circle(cx, center_y, (radius - 0.15).max(0.5)) {
+                        scene.stroke_path(&c, &paint(0xA8B0BC, 210), &ring_stroke, transform, None);
+                    }
+                } else if i < ready {
+                    if let Some(c) = PathBuilder::from_circle(cx, center_y, radius) {
+                        scene.fill_path(&c, &paint(accent, 255), FillRule::Winding, transform, None);
+                        scene.stroke_path(&c, &paint(0x1E232B, 60), &subtle_border, transform, None);
+                    }
+                } else {
+                    let ring_rgb = if empty { 0xE04F16 } else { accent };
+                    let fill_alpha = if empty { 48 } else { 32 };
+                    if let Some(c) = PathBuilder::from_circle(cx, center_y, radius) {
+                        scene.fill_path(&c, &paint(ring_rgb, fill_alpha), FillRule::Winding, transform, None);
+                    }
+                    if let Some(c) = PathBuilder::from_circle(cx, center_y, (radius - 0.12).max(0.5)) {
+                        scene.stroke_path(&c, &paint(ring_rgb, 245), &ring_stroke, transform, None);
+                    }
+                }
+            }
+        }
+        WeaponKind::Mine => {
+            const MAX_MINES: usize = 3;
+            let left = (mines_left as usize).min(MAX_MINES);
+            for i in 0..MAX_MINES {
+                let cx = left_x + radius + i as f32 * step;
+                if !alive {
+                    if let Some(c) = PathBuilder::from_circle(cx, center_y, radius) {
+                        scene.fill_path(&c, &paint(0xE8EBF0, 220), FillRule::Winding, transform, None);
+                    }
+                    if let Some(c) = PathBuilder::from_circle(cx, center_y, (radius - 0.15).max(0.5)) {
+                        scene.stroke_path(&c, &paint(0xA8B0BC, 210), &ring_stroke, transform, None);
+                    }
+                } else if i < left {
+                    if let Some(c) = PathBuilder::from_circle(cx, center_y, radius) {
+                        scene.fill_path(&c, &paint(accent, 255), FillRule::Winding, transform, None);
+                        scene.stroke_path(&c, &paint(0x1E232B, 60), &subtle_border, transform, None);
+                    }
+                } else {
+                    if let Some(c) = PathBuilder::from_circle(cx, center_y, radius) {
+                        scene.fill_path(&c, &paint(accent, 30), FillRule::Winding, transform, None);
+                    }
+                    if let Some(c) = PathBuilder::from_circle(cx, center_y, (radius - 0.12).max(0.5)) {
+                        scene.stroke_path(&c, &paint(accent, 240), &ring_stroke, transform, None);
+                    }
+                }
+            }
+        }
+        _ => {
+            let cx = left_x + radius + 1.1;
+            if !alive {
+                if let Some(c) = PathBuilder::from_circle(cx, center_y, radius) {
+                    scene.fill_path(&c, &paint(0xE8EBF0, 220), FillRule::Winding, transform, None);
+                }
+                if let Some(c) = PathBuilder::from_circle(cx, center_y, (radius - 0.15).max(0.5)) {
+                    scene.stroke_path(&c, &paint(0xA8B0BC, 210), &ring_stroke, transform, None);
+                }
+            } else if live_bullets == 0 {
+                if let Some(glow) = PathBuilder::from_circle(cx, center_y, radius + 1.2) {
+                    scene.fill_path(&glow, &paint(accent, 75), FillRule::Winding, transform, None);
+                }
+                if let Some(core) = PathBuilder::from_circle(cx, center_y, radius + 0.1) {
+                    scene.fill_path(&core, &paint(accent, 255), FillRule::Winding, transform, None);
+                }
+                if let Some(glint) = PathBuilder::from_circle(cx - 0.5, center_y - 0.5, 0.65) {
+                    scene.fill_path(&glint, &paint(0xFFFFFF, 185), FillRule::Winding, transform, None);
+                }
+            } else {
+                if let Some(c) = PathBuilder::from_circle(cx, center_y, radius) {
+                    scene.fill_path(&c, &paint(accent, 36), FillRule::Winding, transform, None);
+                }
+                if let Some(c) = PathBuilder::from_circle(cx, center_y, (radius - 0.1).max(0.5)) {
+                    scene.stroke_path(&c, &paint(accent, 245), &ring_stroke, transform, None);
+                }
+            }
+        }
+    }
+}
+
+/// Draws sleek compact bottom cards for 4P–8P Cricket & Replay matches with real bot names,
+/// team accent bars, scores, weapon/equipment tags, and visual 5-pip ammo magazines.
+fn draw_multi_tank_score_strip(
+    scene: &mut Pixmap,
+    font: &mut SpectatorFont,
+    stage_transform: Transform,
+    snapshot: &RenderSnapshot,
+    overlay: &SpectatorOverlay,
+    laika: bool,
+) {
+    let tanks = snapshot.tanks();
+    let count = tanks.len();
+    if count <= 3 || count == 6 {
+        return;
+    }
+
+    let has_replay_bar = overlay.replay_bar.is_some();
+    let strip_h = if has_replay_bar {
+        BAR_Y - ARENA_H
+    } else {
+        STAGE_H - ARENA_H
+    };
+
+    // Clean opaque backing over the bottom HUD area (never clashes with classic 3-card HUD or replay bar)
+    if let Some(bg) = Rect::from_xywh(0.0, ARENA_H, STAGE_W, strip_h) {
+        scene.fill_rect(bg, &paint(0xFFFFFF, 255), stage_transform, None);
+    }
+    if let Some(sep) = Rect::from_xywh(0.0, ARENA_H, STAGE_W, 1.0) {
+        scene.fill_rect(sep, &paint(0xC0C0C0, 255), stage_transform, None);
+    }
+
+    let margin_x = 8.0_f32;
+    let gap = if count <= 5 { 6.0_f32 } else { 4.0_f32 };
+    let card_w = (STAGE_W - margin_x * 2.0 - gap * (count - 1) as f32) / count as f32;
+    let card_y = ARENA_H + if has_replay_bar { 3.0 } else { 4.0 };
+    let card_h = if has_replay_bar { 46.0 } else { 52.0 };
+    let compact = count > 5;
+
+    for (idx, tank) in tanks.iter().enumerate() {
+        let cx = margin_x + idx as f32 * (card_w + gap);
+        let accent = team_accent_color(tank.id, count, laika);
+        let bg_rgb = if tank.alive { 0xF4F6F9 } else { 0xEAECEF };
+        let border_rgb = if tank.alive { 0xD2D8E2 } else { 0xDCDEE3 };
+
+        fill_rounded_rect(scene, stage_transform, cx, card_y, card_w, card_h, 3.0, bg_rgb, 255);
+        stroke_rounded_rect(
+            scene,
+            stage_transform,
+            cx,
+            card_y,
+            card_w,
+            card_h,
+            3.0,
+            border_rgb,
+            240,
+            0.8,
+        );
+        if let Some(stripe) = Rect::from_xywh(cx, card_y + 1.5, 3.2, card_h - 3.0) {
+            scene.fill_rect(
+                stripe,
+                &paint(accent, if tank.alive { 255 } else { 135 }),
+                stage_transform,
+                None,
+            );
+        }
+
+        // Row 1: real bot name (left) + score (right)
+        let score_text = tank.score.to_string();
+        let score_size = if compact { 11.5 } else { 14.5 };
+        let score_w = font.measure(&score_text, score_size);
+        let score_x = cx + card_w - 5.5 - score_w;
+        font.draw_text(
+            scene,
+            stage_transform,
+            (score_x, card_y + if compact { 13.5 } else { 15.5 }),
+            score_size,
+            &score_text,
+            if tank.alive {
+                darken_for_light_bg(accent)
+            } else {
+                0x6B7280
+            },
+            255,
+        );
+
+        let name_size = if compact { 8.3 } else { 9.8 };
+        let max_name_w = (score_x - (cx + 7.0) - 4.0).max(20.0);
+        let mut display_name = overlay.tank_name(tank.id);
+        if font.measure(&display_name, name_size) > max_name_w {
+            let max_chars = if compact { 7 } else { 12 };
+            display_name = truncate_chars(&display_name, max_chars);
+            while display_name.chars().count() > 2
+                && font.measure(&display_name, name_size) > max_name_w
+            {
+                let n = display_name.chars().count().saturating_sub(2);
+                display_name = truncate_chars(&overlay.tank_name(tank.id), n.max(2));
+            }
+        }
+        font.draw_text(
+            scene,
+            stage_transform,
+            (cx + 7.0, card_y + if compact { 12.8 } else { 14.5 }),
+            name_size,
+            &display_name,
+            if tank.alive { 0x1E232B } else { 0x7A8290 },
+            255,
+        );
+
+        // Row 2: visual ammo/mine/special pips + crisp count status
+        let pip_r = if compact { 1.85 } else { 2.25 };
+        let pip_step = if compact { 4.8 } else { 5.8 };
+        let pip_y = card_y + card_h * 0.56;
+        let pip_x = cx + 7.0;
+        draw_mini_ammo_pips(
+            scene,
+            stage_transform,
+            pip_x,
+            pip_y,
+            tank.weapon,
+            tank.live_bullets,
+            tank.mines_left,
+            tank.alive,
+            accent,
+            pip_r,
+            pip_step,
+        );
+
+        let pips_w = match tank.weapon {
+            WeaponKind::Bullet => 4.0 * pip_step + pip_r * 2.0,
+            WeaponKind::Mine => 2.0 * pip_step + pip_r * 2.0,
+            _ => pip_r * 2.0 + 2.2,
+        };
+        let (ammo_text, ammo_rgb) = if !tank.alive {
+            ("出局".to_owned(), 0xB83227)
+        } else {
+            match tank.weapon {
+                WeaponKind::Bullet => {
+                    let live = tank.live_bullets.min(5);
+                    if live >= 5 {
+                        ("空仓".to_owned(), 0xD9480F)
+                    } else if compact {
+                        (format!("余{}", 5 - live), 0x4B5563)
+                    } else {
+                        (format!("余{}/5", 5 - live), 0x4B5563)
+                    }
+                }
+                WeaponKind::Mine => {
+                    let left = (tank.mines_left as usize).min(3);
+                    (format!("雷{left}/3"), 0x4B5563)
+                }
+                _ => {
+                    let status = if tank.live_bullets > 0 { "飞行" } else { "就绪" };
+                    (status.to_owned(), 0x4B5563)
+                }
+            }
+        };
+        let ammo_size = if compact { 7.6 } else { 8.4 };
+        font.draw_text(
+            scene,
+            stage_transform,
+            (pip_x + pips_w + 4.0, pip_y + ammo_size * 0.34),
+            ammo_size,
+            &ammo_text,
+            ammo_rgb,
+            245,
+        );
+
+        // Row 3: weapon & equipment tag line
+        let equip = snapshot.equipment().iter().find_map(|eq| match eq {
+            EquipmentSnapshot::Shield { owner, .. } if *owner == tank.id => Some("护盾"),
+            EquipmentSnapshot::ElToro { owner, .. } if *owner == tank.id => Some("蛮牛"),
+            _ => None,
+        });
+        let weapon_label = match tank.weapon {
+            WeaponKind::Bullet => "普通弹",
+            WeaponKind::Laser => "激光",
+            WeaponKind::Frag => "破片",
+            WeaponKind::Gatling => "加特林",
+            WeaponKind::Homing => "追踪",
+            WeaponKind::RcMissile => "遥控",
+            WeaponKind::DeathRay => "死光",
+            WeaponKind::Mine => "地雷",
+        };
+        let tag_line = match equip {
+            Some(eq) => format!("{weapon_label} · {eq}"),
+            None => weapon_label.to_owned(),
+        };
+        font.draw_text(
+            scene,
+            stage_transform,
+            (cx + 7.0, card_y + card_h - 4.5),
+            if compact { 7.2 } else { 7.8 },
+            &tag_line,
+            0x667085,
+            235,
+        );
+    }
+
+    // Live Cricket footer when replay bar is absent
+    if !has_replay_bar {
+        if let Some(line) = Rect::from_xywh(10.0, ARENA_H + 59.0, STAGE_W - 20.0, 1.0) {
+            scene.fill_rect(line, &paint(0xE1E4EA, 255), stage_transform, None);
+        }
+        let phase_label = match snapshot.phase() {
+            RoundPhase::Playing => "对战中",
+            RoundPhase::Aftermath { .. } => "余震",
+            RoundPhase::Frozen { .. } => "本局结算",
+            RoundPhase::Reset { .. } => "准备下一局",
+        };
+        let footer = format!(
+            "第 {} 局 · {count}P 混战 · {phase_label}   |   L 悬浮标   T 轨迹   K 击杀播报",
+            snapshot.round_number()
+        );
+        let footer_size = 9.2_f32;
+        let fw = font.measure(&footer, footer_size);
+        font.draw_text(
+            scene,
+            stage_transform,
+            (((STAGE_W - fw) / 2.0).max(10.0), STAGE_H - 6.5),
+            footer_size,
+            &footer,
+            0x5A6474,
+            240,
+        );
     }
 }
 
@@ -1099,10 +1486,10 @@ fn team_accent_color(id: usize, tank_count: usize, laika: bool) -> u32 {
         (1, false) => 0x16B816,
         (2, _) => 0x1A53FF,
         (3, _) => 0xE67E22,
-        (4, _) => 0x8E44AD,
-        (5, _) => 0x0097A7,
-        (6, _) => 0xD81B60,
-        _ => 0xB8860B,
+        (4, _) => 0x9B30FF,
+        (5, _) => 0x00B8CC,
+        (6, _) => 0xE62E8A,
+        _ => 0xC89B00,
     }
 }
 
@@ -1393,5 +1780,117 @@ mod tests {
         ];
         resolve_overhead_label_overlaps(&mut bottom_cluster, min_y, max_bottom);
         assert_non_overlapping_and_clamped(&bottom_cluster);
+    }
+
+    #[test]
+    fn overhead_ammo_pips_and_multi_tank_bottom_strip_render_for_4p_and_8p() {
+        // 1. Verify all 8 accent colors are distinct
+        let accents: Vec<u32> = (0..8).map(|id| team_accent_color(id, 8, false)).collect();
+        for (i, a) in accents.iter().enumerate() {
+            for b in &accents[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+
+        // 2. Render 4P Live Cricket (no replay bar) with mixed weapons, live bullets & mines
+        let mut battle4 = Battle::new_random_round(4, BattleSettings::default(), None, 77).unwrap();
+        battle4.debug_set_weapon(1, WeaponKind::Mine);
+        battle4.debug_set_weapon(2, WeaponKind::Laser);
+        let fire = TankInput {
+            fire: true,
+            ..TankInput::default()
+        };
+        // Tank 0 fires 2 ordinary bullets, Tank 1 lays 1 mine (2 left)
+        battle4.step(&[fire, fire, TankInput::default(), TankInput::default()]).unwrap();
+        for _ in 0..3 {
+            battle4.step(&[TankInput::default(); 4]).unwrap();
+        }
+        battle4.step(&[fire, TankInput::default(), TankInput::default(), TankInput::default()]).unwrap();
+        let snap4 = battle4.snapshot();
+
+        let overlay4 = SpectatorOverlay::new(
+            vec![
+                "Master4399".to_string(),
+                "Sniper".to_string(),
+                "Rusher".to_string(),
+                "Laika".to_string(),
+            ],
+            true,
+        );
+        let mut frame = Frame::new().unwrap();
+        frame
+            .draw(RenderFrame::still(&snap4), false, None, (WIDTH, HEIGHT))
+            .unwrap();
+        let base_pixels = frame.pixels().to_vec();
+        frame
+            .render_with_spectator(
+                RenderFrame::still(&snap4),
+                false,
+                None,
+                None,
+                Some(&overlay4),
+                (WIDTH, HEIGHT),
+            )
+            .unwrap();
+        assert_ne!(base_pixels, frame.pixels(), "4P spectator strip & overhead pips must render");
+
+        // 3. Render 8P Replay mode (with replay bar) and verify mini ammo pip helper handles empty magazine
+        let battle8 = Battle::new_random_round(8, BattleSettings::default(), None, 88).unwrap();
+        let snap8 = battle8.snapshot();
+        let mut overlay8 = SpectatorOverlay::new(
+            (1..=8).map(|i| format!("Bot{i}")).collect(),
+            true,
+        );
+        overlay8.replay_bar = Some(ReplayBarState {
+            current_tick: 40,
+            total_ticks: 200,
+            speed_label: "1.0x",
+            paused: false,
+            kill_ticks: vec![20, 90],
+            takeover_slot: None,
+            takeover_name: None,
+            takeover_origin_tick: None,
+        });
+        frame
+            .render_with_spectator(
+                RenderFrame::still(&snap8),
+                false,
+                None,
+                None,
+                Some(&overlay8),
+                (WIDTH, HEIGHT),
+            )
+            .unwrap();
+
+        // Direct pip rendering check: partial (2 live -> 3 solid + 2 hollow) vs empty (5 live)
+        let mut pix_partial = Pixmap::new(64, 24).unwrap();
+        let mut pix_empty = Pixmap::new(64, 24).unwrap();
+        draw_mini_ammo_pips(
+            &mut pix_partial,
+            Transform::identity(),
+            4.0,
+            12.0,
+            WeaponKind::Bullet,
+            2,
+            0,
+            true,
+            0xE61919,
+            2.0,
+            5.2,
+        );
+        draw_mini_ammo_pips(
+            &mut pix_empty,
+            Transform::identity(),
+            4.0,
+            12.0,
+            WeaponKind::Bullet,
+            5,
+            0,
+            true,
+            0xE61919,
+            2.0,
+            5.2,
+        );
+        assert_ne!(pix_partial.data(), pix_empty.data());
     }
 }

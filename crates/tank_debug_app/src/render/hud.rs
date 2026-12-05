@@ -13,6 +13,8 @@ use super::{color, paint, pixmap, Canvas, TankColors, ARENA, MUTED, PAGE, TRACK,
 use crate::assets::Skin;
 
 const PLAYER_NAMES: [&str; 3] = ["玩家 1", "玩家 2", "玩家 3"];
+const DEFAULT_MAX_BULLETS: usize = 5;
+const MAX_MINE_PIPS: usize = 3;
 const AI_NAME: &str = "Laika AI";
 const LOCAL_MODE: &str = "2P 本地对战";
 const THREE_PLAYER_MODE: &str = "3P 本地对战";
@@ -164,6 +166,8 @@ pub(super) struct HudState {
 #[derive(PartialEq, Eq)]
 struct HudContent {
     players: [Option<Player>; 3],
+    multi_players: Vec<Player>,
+    max_bullets: usize,
     is_3v3: bool,
     laika: Option<LaikaStatus>,
     round: u64,
@@ -172,11 +176,13 @@ struct HudContent {
     skin: Option<bool>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Player {
+    id: usize,
     score: u64,
     weapon: WeaponKind,
     live_bullets: usize,
+    mines_left: u32,
     alive: bool,
     equipment: &'static str,
 }
@@ -198,7 +204,10 @@ impl HudState {
         skin: Option<bool>,
     ) -> Self {
         let mut players = [None, None, None];
-        let is_3v3 = snapshot.tanks().len() == 6;
+        let mut multi_players = Vec::new();
+        let count = snapshot.tanks().len();
+        let is_3v3 = count == 6;
+        let is_multi = count > 3 && !is_3v3;
         if is_3v3 {
             let red_alive = snapshot
                 .tanks()
@@ -212,6 +221,7 @@ impl HudState {
                 .count();
             if let Some(red0) = snapshot.tanks().first() {
                 players[0] = Some(Player {
+                    id: 0,
                     score: red0.score,
                     weapon: red0.weapon,
                     live_bullets: snapshot
@@ -220,6 +230,7 @@ impl HudState {
                         .filter(|t| t.id < 3)
                         .map(|t| t.live_bullets)
                         .sum(),
+                    mines_left: red0.mines_left,
                     alive: red_alive > 0,
                     equipment: match red_alive {
                         3 => "  红3存活",
@@ -231,6 +242,7 @@ impl HudState {
             }
             if let Some(blue0) = snapshot.tanks().get(3) {
                 players[1] = Some(Player {
+                    id: 1,
                     score: blue0.score,
                     weapon: blue0.weapon,
                     live_bullets: snapshot
@@ -239,6 +251,7 @@ impl HudState {
                         .filter(|t| t.id >= 3)
                         .map(|t| t.live_bullets)
                         .sum(),
+                    mines_left: blue0.mines_left,
                     alive: blue_alive > 0,
                     equipment: match blue_alive {
                         3 => "  蓝3存活",
@@ -248,13 +261,38 @@ impl HudState {
                     },
                 });
             }
+        } else if is_multi {
+            multi_players = snapshot
+                .tanks()
+                .iter()
+                .map(|tank| Player {
+                    id: tank.id,
+                    score: tank.score,
+                    weapon: tank.weapon,
+                    live_bullets: tank.live_bullets,
+                    mines_left: tank.mines_left,
+                    alive: tank.alive,
+                    equipment: "",
+                })
+                .collect();
+            for equipment in snapshot.equipment() {
+                let (id, label) = match equipment {
+                    EquipmentSnapshot::ElToro { owner, .. } => (*owner, " 蛮牛"),
+                    EquipmentSnapshot::Shield { owner, .. } => (*owner, " 护盾"),
+                };
+                if let Some(player) = multi_players.iter_mut().find(|p| p.id == id) {
+                    player.equipment = label;
+                }
+            }
         } else {
             for tank in snapshot.tanks() {
                 if let Some(slot) = players.get_mut(tank.id) {
                     *slot = Some(Player {
+                        id: tank.id,
                         score: tank.score,
                         weapon: tank.weapon,
                         live_bullets: tank.live_bullets,
+                        mines_left: tank.mines_left,
                         alive: tank.alive,
                         equipment: "",
                     });
@@ -262,8 +300,8 @@ impl HudState {
             }
             for equipment in snapshot.equipment() {
                 let (id, label) = match equipment {
-                    EquipmentSnapshot::ElToro { owner, .. } => (*owner, "  蛮牛"),
-                    EquipmentSnapshot::Shield { owner, .. } => (*owner, "  护盾"),
+                    EquipmentSnapshot::ElToro { owner, .. } => (*owner, " 蛮牛"),
+                    EquipmentSnapshot::Shield { owner, .. } => (*owner, " 护盾"),
                 };
                 if let Some(Some(player)) = players.get_mut(id) {
                     player.equipment = label;
@@ -292,6 +330,8 @@ impl HudState {
             tick: snapshot.tick(),
             content: HudContent {
                 players,
+                multi_players,
+                max_bullets: DEFAULT_MAX_BULLETS,
                 is_3v3,
                 laika,
                 round: snapshot.round_number(),
@@ -304,17 +344,19 @@ impl HudState {
 }
 
 impl HudContent {
-    fn player_name(&self, id: usize) -> &'static str {
+    fn player_name(&self, id: usize) -> String {
         if self.is_3v3 {
             if id == 0 {
-                "红队 Laika x3"
+                "红队 Laika x3".to_owned()
             } else {
-                "蓝队 Laika x3"
+                "蓝队 Laika x3".to_owned()
             }
+        } else if !self.multi_players.is_empty() {
+            format!("P{}", id + 1)
         } else if id == 1 && self.laika.is_some() {
-            AI_NAME
+            AI_NAME.to_owned()
         } else {
-            PLAYER_NAMES.get(id).copied().unwrap_or("玩家 1")
+            PLAYER_NAMES.get(id).copied().unwrap_or("玩家 1").to_owned()
         }
     }
 }
@@ -327,6 +369,10 @@ impl Canvas<'_> {
         smoke_age: [Option<u64>; 3],
     ) {
         self.rectangle(0.0, 0.0, WIDTH as f32, 1.0, 0xC0C0C0);
+        if !state.multi_players.is_empty() {
+            self.draw_multi_player_hud(glyphs, state);
+            return;
+        }
         let three_players = state.players[2].is_some();
         let card_width = 160.0;
         let player_x = if three_players {
@@ -360,16 +406,16 @@ impl Canvas<'_> {
             let name = state.player_name(id);
             self.draw_score_tank(portrait_x, if ai { 33.0 } else { 39.0 }, facing, accent);
             if ai {
-                let name_x = portrait_x - text_width(glyphs, name) * 5.0;
-                self.text(glyphs, (name_x + 0.65, 53.5), 10.0, name, 0xC0C3CA);
-                self.text(glyphs, (name_x, 52.5), 10.0, name, TRACK);
+                let name_x = portrait_x - text_width(glyphs, &name) * 5.0;
+                self.text(glyphs, (name_x + 0.65, 53.5), 10.0, &name, 0xC0C3CA);
+                self.text(glyphs, (name_x, 52.5), 10.0, &name, TRACK);
             } else {
                 let name_x = if right {
-                    portrait_x - text_width(glyphs, name) * 6.5
+                    portrait_x - text_width(glyphs, &name) * 6.5
                 } else {
                     x + 36.0
                 };
-                self.text(glyphs, (name_x, 18.0), 13.0, name, TRACK);
+                self.text(glyphs, (name_x, 18.0), 13.0, &name, TRACK);
             }
 
             if let Some(age) = smoke_age[id] {
@@ -384,14 +430,24 @@ impl Canvas<'_> {
                 TRACK,
             );
 
-            let alive = if player.alive { "" } else { "  出局" };
-            let details = format!(
-                "{}  活弹 {}{}{alive}",
-                player.weapon.name(),
-                player.live_bullets,
-                player.equipment,
-            );
-            self.centered_text(glyphs, (score_x, 72.0), 51.0, 9.5, &details, MUTED);
+            if state.is_3v3 {
+                let details = format!("活弹 {}{}", player.live_bullets, player.equipment);
+                self.centered_text(glyphs, (score_x, 74.0), 51.0, 9.5, &details, MUTED);
+            } else {
+                self.draw_ammo_row(
+                    glyphs,
+                    player,
+                    state.max_bullets,
+                    accent,
+                    score_x,
+                    74.0,
+                    51.0,
+                    2.35,
+                    6.0,
+                    8.8,
+                    false,
+                );
+            }
         }
 
         let status_slot = if three_players {
@@ -465,6 +521,208 @@ impl Canvas<'_> {
             SANDBOX,
             MUTED,
         );
+    }
+
+    fn draw_multi_player_hud(&mut self, glyphs: &HashMap<char, Glyph>, state: &HudContent) {
+        let count = state.multi_players.len();
+        let margin = 10.0_f32;
+        let gap = if count <= 5 { 6.0_f32 } else { 4.0_f32 };
+        let card_w = (WIDTH as f32 - margin * 2.0 - gap * (count.saturating_sub(1) as f32))
+            / count.max(1) as f32;
+        let compact = count > 5;
+        for (idx, player) in state.multi_players.iter().enumerate() {
+            let x = margin + idx as f32 * (card_w + gap);
+            let accent = TankColors::player(player.id, false).turret;
+            let bg = if player.alive { 0xF3F4F6 } else { 0xEAECEF };
+            self.rectangle(x, 4.0, card_w, 51.0, bg);
+            self.rectangle(x, 4.0, 3.0, 51.0, accent);
+
+            let name = state.player_name(player.id);
+            let name_size = if compact { 9.5 } else { 11.0 };
+            self.text(
+                glyphs,
+                (x + 7.0, 17.5),
+                name_size,
+                &name,
+                if player.alive { TRACK } else { MUTED },
+            );
+
+            let score_str = player.score.to_string();
+            let score_size = if compact { 14.0 } else { 18.0 };
+            let score_w = text_width(glyphs, &score_str) * score_size;
+            self.text(
+                glyphs,
+                (x + card_w - 6.0 - score_w, 21.0),
+                score_size,
+                &score_str,
+                TRACK,
+            );
+
+            self.draw_ammo_row(
+                glyphs,
+                player,
+                state.max_bullets,
+                accent,
+                x + 3.0 + (card_w - 3.0) / 2.0,
+                card_w - 8.0,
+                46.5,
+                if compact { 1.9 } else { 2.3 },
+                if compact { 4.9 } else { 5.9 },
+                if compact { 7.8 } else { 8.6 },
+                compact,
+            );
+        }
+
+        self.rectangle(15.0, 58.0, (WIDTH - 30) as f32, 1.0, 0xE1E1E1);
+        let phase = match state.phase {
+            Phase::Playing => "对战中".to_string(),
+            Phase::Aftermath(tenths) => format!("余震 {}.{} 秒", tenths / 10, tenths % 10),
+            Phase::Winner(id) => format!("{} 获胜", state.player_name(id)),
+            Phase::Draw => "平局".to_string(),
+            Phase::Reset => "准备下一局".to_string(),
+        };
+        let footer = format!("{count}P 对战 · 第 {} 局 · {phase}", state.round);
+        self.centered_text(glyphs, (WIDTH as f32 / 2.0, 440.0), 72.0, 10.5, &footer, MUTED);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_ammo_row(
+        &mut self,
+        glyphs: &HashMap<char, Glyph>,
+        player: &Player,
+        max_bullets: usize,
+        accent: u32,
+        center_x: f32,
+        max_width: f32,
+        baseline_y: f32,
+        pip_radius: f32,
+        pip_step: f32,
+        font_size: f32,
+        compact: bool,
+    ) {
+        let pip_y = baseline_y - font_size * 0.34;
+        let gap = if compact { 3.0 } else { 4.0 };
+        match player.weapon {
+            WeaponKind::Bullet => {
+                let total = max_bullets.max(1);
+                let live = player.live_bullets.min(total);
+                let remaining = total - live;
+                let empty = player.alive && live >= total;
+                let pips_w = (total - 1) as f32 * pip_step + pip_radius * 2.0;
+                let (label, label_rgb) = if !player.alive {
+                    ("出局".to_owned(), 0xB83227)
+                } else if empty {
+                    (format!("空仓{}", player.equipment), 0xD9480F)
+                } else if compact {
+                    (format!("余{remaining}{}", player.equipment), MUTED)
+                } else {
+                    (format!("余{remaining}/{total}{}", player.equipment), MUTED)
+                };
+                let raw_tw = text_width(glyphs, &label).max(0.01);
+                let size = font_size.min((max_width - pips_w - gap).max(12.0) / raw_tw);
+                let total_w = pips_w + gap + raw_tw * size;
+                let start_x = center_x - total_w / 2.0;
+                for i in 0..total {
+                    let pt = Point::new(
+                        f64::from(start_x + pip_radius + i as f32 * pip_step),
+                        f64::from(pip_y),
+                    );
+                    if !player.alive {
+                        self.circle(pt, f64::from(pip_radius), 0xE6E9EF, 220);
+                        self.ring(pt, f64::from(pip_radius - 0.15), 0xA8B0BC, 210, 1.0);
+                    } else if i < remaining {
+                        self.circle(pt, f64::from(pip_radius), accent, 255);
+                        self.ring(pt, f64::from(pip_radius), 0x1E232B, 65, 0.65);
+                    } else {
+                        let ring_rgb = if empty { 0xD9480F } else { accent };
+                        self.circle(pt, f64::from(pip_radius), ring_rgb, if empty { 42 } else { 30 });
+                        self.ring(pt, f64::from(pip_radius - 0.15), ring_rgb, 240, 1.15);
+                    }
+                }
+                self.text(
+                    glyphs,
+                    (start_x + pips_w + gap, baseline_y),
+                    size,
+                    &label,
+                    label_rgb,
+                );
+            }
+            WeaponKind::Mine => {
+                let total = MAX_MINE_PIPS;
+                let left = (player.mines_left as usize).min(total);
+                let pips_w = (total - 1) as f32 * pip_step + pip_radius * 2.0;
+                let (label, label_rgb) = if !player.alive {
+                    ("出局".to_owned(), 0xB83227)
+                } else {
+                    (format!("地雷 {left}/{total}{}", player.equipment), MUTED)
+                };
+                let raw_tw = text_width(glyphs, &label).max(0.01);
+                let size = font_size.min((max_width - pips_w - gap).max(12.0) / raw_tw);
+                let total_w = pips_w + gap + raw_tw * size;
+                let start_x = center_x - total_w / 2.0;
+                for i in 0..total {
+                    let pt = Point::new(
+                        f64::from(start_x + pip_radius + i as f32 * pip_step),
+                        f64::from(pip_y),
+                    );
+                    if !player.alive {
+                        self.circle(pt, f64::from(pip_radius), 0xE6E9EF, 220);
+                        self.ring(pt, f64::from(pip_radius - 0.15), 0xA8B0BC, 210, 1.0);
+                    } else if i < left {
+                        self.circle(pt, f64::from(pip_radius), accent, 255);
+                        self.ring(pt, f64::from(pip_radius), 0x1E232B, 65, 0.65);
+                    } else {
+                        self.circle(pt, f64::from(pip_radius), accent, 30);
+                        self.ring(pt, f64::from(pip_radius - 0.15), accent, 235, 1.15);
+                    }
+                }
+                self.text(
+                    glyphs,
+                    (start_x + pips_w + gap, baseline_y),
+                    size,
+                    &label,
+                    label_rgb,
+                );
+            }
+            _ => {
+                let pips_w = pip_radius * 2.0;
+                let (label, label_rgb) = if !player.alive {
+                    (format!("{} 出局", player.weapon.name()), 0xB83227)
+                } else if player.live_bullets > 0 {
+                    (
+                        format!("{} 飞行中{}", player.weapon.name(), player.equipment),
+                        MUTED,
+                    )
+                } else {
+                    (
+                        format!("{} 就绪{}", player.weapon.name(), player.equipment),
+                        MUTED,
+                    )
+                };
+                let raw_tw = text_width(glyphs, &label).max(0.01);
+                let size = font_size.min((max_width - pips_w - gap).max(12.0) / raw_tw);
+                let total_w = pips_w + gap + raw_tw * size;
+                let start_x = center_x - total_w / 2.0;
+                let pt = Point::new(f64::from(start_x + pip_radius), f64::from(pip_y));
+                if !player.alive {
+                    self.circle(pt, f64::from(pip_radius), 0xE6E9EF, 220);
+                    self.ring(pt, f64::from(pip_radius - 0.15), 0xA8B0BC, 210, 1.0);
+                } else if player.live_bullets == 0 {
+                    self.circle(pt, f64::from(pip_radius + 1.0), accent, 70);
+                    self.circle(pt, f64::from(pip_radius), accent, 255);
+                } else {
+                    self.circle(pt, f64::from(pip_radius), accent, 34);
+                    self.ring(pt, f64::from(pip_radius - 0.15), accent, 240, 1.15);
+                }
+                self.text(
+                    glyphs,
+                    (start_x + pips_w + gap, baseline_y),
+                    size,
+                    &label,
+                    label_rgb,
+                );
+            }
+        }
     }
 
     fn hud_key_hint(&mut self, glyphs: &HashMap<char, Glyph>, x: f32, text: &str) {
@@ -628,7 +886,7 @@ fn load_glyphs(face: &Face<'_>) -> Option<HashMap<char, Glyph>> {
             VECTORS,
             SANDBOX,
             EXIT,
-            "0123456789. ·活弹出局显示隐藏第对战中余震秒获胜平准备下一",
+            "0123456789. ·/活弹出局显示隐藏第对战中余震秒获胜平准备下一满空仓就绪飞行红蓝队存全灭x蛮牛护盾P",
             WeaponKind::Bullet.name(),
         ])
         .chain(AI_ACTIONS)
@@ -763,6 +1021,49 @@ mod tests {
                 let fading = darkness(5);
                 assert!(darkness(0) > fading && fading > darkness(SCORE_SMOKE_TICKS - 1));
             }
+        }
+    }
+
+    #[test]
+    fn hud_renders_ammo_pips_for_partial_empty_mine_special_and_4p_cards() {
+        let hud = HudCache::new().unwrap();
+        let render_state = |state: &HudState| {
+            let mut scene = Pixmap::new(WIDTH as u32 * 2, HEIGHTTOBOTTOM * 2).unwrap();
+            scene.fill(color(PAGE, 255));
+            Canvas {
+                scene: &mut scene,
+                transform: Transform::from_scale(2.0, 2.0),
+            }
+            .draw_hud(&hud.glyphs, &state.content, [None; 3]);
+            scene
+        };
+
+        // 1. Classic 2P: Bullet with 2 live (3 solid + 2 hollow) vs 5 live (empty!) vs Mine (2/3)
+        let battle = Battle::new_random_round(2, BattleSettings::default(), None, 23).unwrap();
+        let mut state_partial = HudState::new(&battle.snapshot(), false, None, None);
+        state_partial.content.players[0].as_mut().unwrap().live_bullets = 2;
+        state_partial.content.players[1].as_mut().unwrap().weapon = WeaponKind::Mine;
+        state_partial.content.players[1].as_mut().unwrap().mines_left = 2;
+        let pix_partial = render_state(&state_partial);
+
+        let mut state_empty = HudState::new(&battle.snapshot(), false, None, None);
+        state_empty.content.players[0].as_mut().unwrap().live_bullets = 5;
+        state_empty.content.players[1].as_mut().unwrap().weapon = WeaponKind::Laser;
+        state_empty.content.players[1].as_mut().unwrap().live_bullets = 1;
+        let pix_empty = render_state(&state_empty);
+        assert_ne!(
+            pix_partial.data(),
+            pix_empty.data(),
+            "ammo pip states must visibly update the bottom HUD cards"
+        );
+
+        // 2. 4P & 8P non-spectator compact cards render cleanly without panic
+        for count in [4, 8] {
+            let b = Battle::new_random_round(count, BattleSettings::default(), None, 4399).unwrap();
+            let state = HudState::new(&b.snapshot(), false, None, None);
+            assert_eq!(state.content.multi_players.len(), count);
+            let pix = render_state(&state);
+            assert!(pix.pixels().iter().any(|p| p.red() != 0xFF || p.green() != 0xFF));
         }
     }
 }

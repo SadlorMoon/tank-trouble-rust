@@ -214,6 +214,7 @@ pub fn write_render_snapshot_json(
     your_slot: Option<usize>,
     names: &[String],
     ai_mask: u32,
+    max_bullets: usize,
 ) {
     out.clear();
     let snap = &tracker.curr;
@@ -301,11 +302,13 @@ pub fn write_render_snapshot_json(
         push_f64(out, pangle);
         let _ = write!(
             out,
-            ",\"alive\":{},\"palive\":{},\"score\":{},\"weapon\":\"{}\",\"mines_left\":{},\"control_locked\":{},\"tank_scale\":",
+            ",\"alive\":{},\"palive\":{},\"score\":{},\"weapon\":\"{}\",\"live_bullets\":{},\"max_bullets\":{},\"mines_left\":{},\"control_locked\":{},\"tank_scale\":",
             tank.alive,
             palive,
             tank.score,
             weapon_key(tank.weapon),
+            tank.live_bullets,
+            max_bullets,
             tank.mines_left,
             tank.control_locked
         );
