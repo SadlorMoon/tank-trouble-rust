@@ -875,6 +875,7 @@ class Master4399Bot:
         hull_r: float,
         shield_impacts: int,
         horizon: int = 20,
+        shield_r: float = 0.0,
     ) -> tuple[
         list[list[tuple[float, float, float, float, float, float, float, float, float, float]]],
         list[tuple[float, float, float, float, float, float]],
@@ -888,8 +889,13 @@ class Master4399Bot:
         static_lines: list[tuple[float, float, float, float, float, float]] = []
         static_circles: list[tuple[float, float, float, float]] = []
 
-        # 4399 护盾仅拦截普通弹与遥控导弹！对加特林/破片/追踪/激光/死光/地雷无效！
-        bullet_w_scale = 0.20 if shield_impacts >= 2 else (0.55 if shield_impacts == 1 else 1.0)
+        # 持盾仍主动避弹保盾！高权重避开本体直击，并叠加外圈护盾边缘保盾斥力，绝不白白撞弹破盾。
+        bullet_w_scale = 0.80 if shield_impacts >= 2 else (0.92 if shield_impacts == 1 else 1.0)
+        remote_w_scale = 0.86 if shield_impacts >= 2 else (0.94 if shield_impacts == 1 else 1.0)
+        use_shield_rim = shield_impacts > 0
+        eff_shield_r = (shield_r if shield_r > hull_r + 0.04 * scale else 0.68 * scale) if use_shield_rim else 0.0
+        rim_rad = eff_shield_r + 2.0 * unit
+        rim_w_scale = 0.38 if shield_impacts >= 2 else 0.48
 
         # 1. 普通子弹
         for b in obs.get("bullets") or []:
@@ -923,6 +929,17 @@ class Master4399Bot:
                 min_y = (py if py < ny else ny) - cur_rad
                 max_y = (ny if py < ny else py) + cur_rad
                 dynamic[t].append((px, py, nx, ny, cur_rad, w, min_x, max_x, min_y, max_y))
+                if use_shield_rim and rim_rad > cur_rad:
+                    add_rim = (owner != my_id) or (
+                        has_bounced or (not leaving_me and (mx - px) * pvx + (my - py) * pvy > 0.0)
+                    )
+                    if add_rim:
+                        rim_w = (1.0 - t * 0.028) * 145.0 * rim_w_scale
+                        rmin_x = (px if px < nx else nx) - rim_rad
+                        rmax_x = (nx if px < nx else px) + rim_rad
+                        rmin_y = (py if py < ny else ny) - rim_rad
+                        rmax_y = (ny if py < ny else py) + rim_rad
+                        dynamic[t].append((px, py, nx, ny, rim_rad, rim_w, rmin_x, rmax_x, rmin_y, rmax_y))
                 px, py = nx, ny
 
         # 2. 特殊飞行物（frag / fragment / gatling / homing / remote）
@@ -960,11 +977,12 @@ class Master4399Bot:
             else:
                 extra_r = 5.5 * unit
             rad = hull_r + extra_r
-            w_scale = bullet_w_scale if kind == "remote" else 1.0
+            w_scale = remote_w_scale if kind == "remote" else 1.0
             base_w = (
                 195.0 if kind in ("homing", "remote")
                 else (170.0 if kind == "frag" else (165.0 if kind == "gatling" else 145.0))
             )
+            rim_eligible = use_shield_rim and kind in ("homing", "remote", "gatling")
             dx_me, dy_me = mx - px0, my - py0
             leaving_me = (
                 owner == my_id
@@ -1007,6 +1025,17 @@ class Master4399Bot:
                 min_y = (py if py < ny else ny) - cur_rad
                 max_y = (ny if py < ny else py) + cur_rad
                 dynamic[t].append((px, py, nx, ny, cur_rad, w, min_x, max_x, min_y, max_y))
+                if rim_eligible and rim_rad > cur_rad:
+                    add_rim = (owner != my_id) or (
+                        has_bounced or (not leaving_me and (mx - px) * pvx + (my - py) * pvy > 0.0)
+                    )
+                    if add_rim:
+                        rim_w = (1.0 - t * 0.028) * base_w * rim_w_scale
+                        rmin_x = (px if px < nx else nx) - rim_rad
+                        rmax_x = (nx if px < nx else px) + rim_rad
+                        rmin_y = (py if py < ny else ny) - rim_rad
+                        rmax_y = (ny if py < ny else py) + rim_rad
+                        dynamic[t].append((px, py, nx, ny, rim_rad, rim_w, rmin_x, rmax_x, rmin_y, rmax_y))
                 px, py = nx, ny
 
         # 3. 敌方激光瞄准线 & 激发光束（护盾不挡激光！）
@@ -1550,7 +1579,7 @@ class Master4399Bot:
                 break
         rc_dist_me = math.hypot(rx - mx, ry - my)
         rc_heading_me = ((mx - rx) * rvx + (my - ry) * rvy) > 0.0
-        rc_self_crash = (not has_shield) and rc_dist_me < 0.72 * scale and rc_heading_me
+        rc_self_crash = rc_dist_me < 0.72 * scale and rc_heading_me
 
         if imminent_self_danger or rc_self_crash:
             cancel_pulse = not self.prev_fire
@@ -1890,7 +1919,7 @@ class Master4399Bot:
         ally_hit_r = hull_r * 1.18
 
         weapon = str(me.get("weapon", "bullet"))
-        has_shield, _shield_r, shield_impacts = self._get_shield_info(me, obs, my_id)
+        has_shield, shield_r, shield_impacts = self._get_shield_info(me, obs, my_id)
         shield_blocks_bullet = has_shield and shield_impacts >= 2
         toro_phase = self._get_el_toro_phase(me, obs, my_id)
 
@@ -1977,7 +2006,7 @@ class Master4399Bot:
 
         # 构建 20 帧多威胁场
         dynamic, static_lines, static_circles = self._build_threats(
-            obs, maze, my_id, mx, my, hull_r, shield_impacts, horizon=20
+            obs, maze, my_id, mx, my, hull_r, shield_impacts, horizon=20, shield_r=shield_r
         )
 
         # 选择最优目标敌人（FFA 纯选最近；2v2 略优先不被队友遮挡射线的敌人形成交叉火力）
@@ -2036,7 +2065,7 @@ class Master4399Bot:
         nav_goal_x, nav_goal_y = ex, ey
         thought = (
             "主动破局压进!" if aggressive_hunt
-            else ("护盾顶弹突进" if shield_blocks_bullet else "战术迂回推进")
+            else ("护盾控距保盾" if has_shield else "战术迂回推进")
         )
         chasing_crate = False
 
@@ -2107,7 +2136,7 @@ class Master4399Bot:
                 thought = "掩护队友走位"
 
         # 防贴身重叠死锁与满弹夹拉扯（带滞回锁存，杜绝 0.52*scale 边界前后抽搐与满弹夹贴脸发呆！）
-        sep_enter = 0.46 * scale if shield_blocks_bullet else 0.58 * scale
+        sep_enter = 0.54 * scale if shield_blocks_bullet else 0.58 * scale
         sep_exit = 1.18 * scale
         if self.sep_latch_ticks > 0:
             self.sep_latch_ticks -= 1
@@ -2131,7 +2160,7 @@ class Master4399Bot:
                 has_l = maze.has_los(ncx, ncy, ex, ey, pad=0.0)
                 deg_b = 0.75 * scale if len(maze.adj[nb]) >= 2 else -0.95 * scale
                 if mag_empty:
-                    los_b = -0.25 * scale if (has_l and not shield_blocks_bullet) else 0.35 * scale
+                    los_b = -0.25 * scale if has_l else 0.35 * scale
                 else:
                     los_b = 0.55 * scale if has_l else 0.0
                 sc = d_ne + deg_b + los_b
@@ -2771,7 +2800,7 @@ class Master4399Bot:
             cadence_ok = (
                 live_b == 0
                 or tick - self.last_bullet_tick >= min_gap
-                or (not enemy_has_sh and (dist_enemy < 1.65 * scale or shield_blocks_bullet))
+                or (not enemy_has_sh and (dist_enemy < 1.65 * scale or (shield_blocks_bullet and dist_enemy < 2.6 * scale)))
             )
             if live_b < max_b and cadence_ok:
                 cur_hit, _ = self._check_ray_hits_target_safely(
@@ -2786,7 +2815,7 @@ class Master4399Bot:
                 ):
                     want_fire = True
                     thought = (
-                        "护盾近身强杀!" if shield_blocks_bullet
+                        "护盾压枪强杀!" if (shield_blocks_bullet and not enemy_has_sh)
                         else ("反弹弹道狙击!" if not direct_los else "普通炮精确命中")
                     )
                 else:
@@ -2806,8 +2835,8 @@ class Master4399Bot:
                                 want_fire = True
                                 thought = "反弹弹道狙击!" if not direct_los else "普通炮直瞄开火"
                             elif direct_los and dist_enemy < 3.6 * scale:
-                                prefer_stand_aim = not shield_blocks_bullet
-                                thought = "护盾压枪锁敌" if shield_blocks_bullet else "瞄准敌方坦克"
+                                prefer_stand_aim = True
+                                thought = "护盾控距锁敌" if has_shield else "瞄准敌方坦克"
                     elif ally_blocks_direct:
                         thought = "避让队友火力"
 
@@ -2844,7 +2873,7 @@ class Master4399Bot:
         )
 
         if now_danger > 55.0 and not want_fire:
-            thought = "高压弹幕闪避"
+            thought = "走位护盾避弹" if has_shield else "高压弹幕闪避"
 
         # ============ 上升沿开火与地雷/子弹节拍记录 ============
         fire_cmd = want_fire if hold_fire else (want_fire and not self.prev_fire)

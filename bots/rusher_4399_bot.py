@@ -781,6 +781,7 @@ class Rusher4399Bot:
         hull_r: float,
         has_shield: bool,
         shield_hits_left: int = 0,
+        shield_r: float = 0.0,
     ) -> tuple[
         list[list[tuple[float, float, float, float, float, float, float, float, float, float]]],
         list[tuple[float, float, float, float, float, float]],
@@ -795,8 +796,14 @@ class Rusher4399Bot:
         static_lines: list[tuple[float, float, float, float, float, float]] = []
         static_circles: list[tuple[float, float, float, float]] = []
 
-        # 突击手满盾狂暴顶敌弹强推，仅剩 1 击时提高警觉，己方反弹弹始终全权重躲避不破己盾！
-        enemy_proj_scale = (0.16 if shield_hits_left >= 2 else 0.58) if has_shield else 0.98
+        # 突击手护盾蛇皮突进：即使持满盾也积极走位避弹并保护大号护盾外圈，带着双层完整护盾压到近身！
+        enemy_bullet_scale = (0.78 if shield_hits_left >= 2 else 0.90) if has_shield else 0.98
+        remote_w_scale = (0.85 if shield_hits_left >= 2 else 0.92) if has_shield else 1.0
+        enemy_lethal_scale = 0.95 if has_shield else 1.0
+        use_shield_rim = has_shield and shield_hits_left > 0
+        eff_shield_r = (shield_r if shield_r > hull_r + 0.04 * scale else 0.68 * scale) if use_shield_rim else 0.0
+        rim_rad = eff_shield_r + 2.0 * unit
+        rim_w_scale = 0.36 if shield_hits_left >= 2 else 0.46
 
         for b in obs.get("bullets") or []:
             bx, by = float(b["x"]), float(b["y"])
@@ -807,7 +814,7 @@ class Rusher4399Bot:
             if math.hypot(bx - mx, by - my) > spd * horizon + 2.8 * scale:
                 continue
             owner = int(b.get("owner", -1))
-            b_weight_scale = 1.15 if owner == my_id else enemy_proj_scale
+            b_weight_scale = 1.15 if owner == my_id else enemy_bullet_scale
             dx_me, dy_me = mx - bx, my - by
             leaving_me = (
                 owner == my_id
@@ -829,6 +836,17 @@ class Rusher4399Bot:
                 min_y = (py if py < ny else ny) - cur_rad
                 max_y = (ny if py < ny else py) + cur_rad
                 dynamic[t].append((px, py, nx, ny, cur_rad, w, min_x, max_x, min_y, max_y))
+                if use_shield_rim and rim_rad > cur_rad:
+                    add_rim = (owner != my_id) or (
+                        has_bounced or (not leaving_me and (mx - px) * pvx + (my - py) * pvy > 0.0)
+                    )
+                    if add_rim:
+                        rim_w = (1.0 - t * 0.035) * 140.0 * rim_w_scale
+                        rmin_x = (px if px < nx else nx) - rim_rad
+                        rmax_x = (nx if px < nx else px) + rim_rad
+                        rmin_y = (py if py < ny else ny) - rim_rad
+                        rmax_y = (ny if py < ny else py) + rim_rad
+                        dynamic[t].append((px, py, nx, ny, rim_rad, rim_w, rmin_x, rmax_x, rmin_y, rmax_y))
                 px, py = nx, ny
 
         for p in obs.get("projectiles") or []:
@@ -859,7 +877,8 @@ class Rusher4399Bot:
             extra_r = (0.82 * scale) if (kind == "frag" and owner != my_id) else (7.5 * unit if kind == "homing" else 5.0 * unit)
             rad = hull_r + extra_r
             base_w = 235.0 if kind in ("homing", "remote") else (150.0 if kind == "frag" else 130.0)
-            p_weight_scale = 1.15 if owner == my_id else enemy_proj_scale
+            p_weight_scale = 1.15 if owner == my_id else (remote_w_scale if kind == "remote" else enemy_lethal_scale)
+            rim_eligible = use_shield_rim and kind in ("homing", "remote", "gatling")
             dx_me, dy_me = mx - px0, my - py0
             leaving_me = (
                 owner == my_id
@@ -901,6 +920,17 @@ class Rusher4399Bot:
                 min_y = (py if py < ny else ny) - cur_rad
                 max_y = (ny if py < ny else py) + cur_rad
                 dynamic[t].append((px, py, nx, ny, cur_rad, w, min_x, max_x, min_y, max_y))
+                if rim_eligible and rim_rad > cur_rad:
+                    add_rim = (owner != my_id) or (
+                        has_bounced or (not leaving_me and (mx - px) * pvx + (my - py) * pvy > 0.0)
+                    )
+                    if add_rim:
+                        rim_w = (1.0 - t * 0.033) * base_w * rim_w_scale
+                        rmin_x = (px if px < nx else nx) - rim_rad
+                        rmax_x = (nx if px < nx else px) + rim_rad
+                        rmin_y = (py if py < ny else ny) - rim_rad
+                        rmax_y = (ny if py < ny else py) + rim_rad
+                        dynamic[t].append((px, py, nx, ny, rim_rad, rim_w, rmin_x, rmax_x, rmin_y, rmax_y))
                 px, py = nx, ny
 
         for a in obs.get("aimers") or []:
@@ -912,7 +942,7 @@ class Rusher4399Bot:
                     float(pts[i][0]), float(pts[i][1]),
                     float(pts[i + 1][0]), float(pts[i + 1][1]),
                     hull_r + 11.0 * unit,
-                    150.0 * (0.15 if has_shield else 1.0),
+                    150.0 * (0.92 if has_shield else 1.0),
                 ))
         for beam in obs.get("lasers") or []:
             pts = beam.get("points") or []
@@ -1278,7 +1308,7 @@ class Rusher4399Bot:
                 break
         rc_dist_me = math.hypot(rx - mx, ry - my)
         rc_heading_me = ((mx - rx) * rvx + (my - ry) * rvy) > 0.0
-        rc_self_crash = (not has_shield) and rc_dist_me < 0.70 * scale and rc_heading_me
+        rc_self_crash = rc_dist_me < 0.70 * scale and rc_heading_me
 
         if imminent_self_danger or rc_self_crash:
             cancel_pulse = not self.prev_fire
@@ -1452,8 +1482,8 @@ class Rusher4399Bot:
         hard_wall_pad = hull_r * (12.0 / 44.0)
         start_in_wall = maze.point_hits_wall(mx, my, wall_pad)
         ccx, ccy = maze.cell_center(maze.cell_idx(mx, my))
-        # 突击手强烈渴望全速前进缩短距离！
-        advance_weight = 2.15 if has_shield else 1.85
+        # 突击手强烈渴望全速前进缩短距离（持盾也走蛇皮避弹，不盲冲吃弹）
+        advance_weight = 1.95 if has_shield else 1.85
         unstuck_active = (self.stuck_ticks >= 14) and (not holding_for_aim) and (now_danger < 18.0)
         hard_unstuck = (self.stuck_ticks >= 22) and unstuck_active and (now_danger < 12.0)
         nav_diff_now = angle_diff(mang, nav_ang)
@@ -1599,7 +1629,7 @@ class Rusher4399Bot:
         weapon = str(me.get("weapon", "bullet"))
         if weapon != "gatling":
             self.gatling_holding = False
-        has_shield, _, shield_left = self._get_shield_info(me, obs, my_id)
+        has_shield, shield_r, shield_left = self._get_shield_info(me, obs, my_id)
         toro_phase = self._get_el_toro_phase(me, obs, my_id)
 
         self._update_known_mines(obs, tick, scale)
@@ -1640,7 +1670,7 @@ class Rusher4399Bot:
 
         self._update_enemy_velocities(enemies)
         dynamic, static_lines, static_circles = self._build_threats(
-            obs, maze, my_id, mx, my, hull_r, has_shield, shield_left
+            obs, maze, my_id, mx, my, hull_r, has_shield, shield_left, shield_r=shield_r
         )
 
         # 突击手优先撕咬距离最近的猎物（2v2 略优先不被队友遮挡的目标）
@@ -1691,7 +1721,7 @@ class Rusher4399Bot:
         # ============ 导航目标：全速压进 or 抢护盾/蛮牛/加特林/破片箱 ============
         aggressive_hunt = self.no_combat_ticks >= 90
         nav_goal_x, nav_goal_y = ex, ey
-        thought = "主动破局压进!" if aggressive_hunt else ("护盾顶弹强推!" if has_shield else "全速压进!")
+        thought = "主动破局压进!" if aggressive_hunt else ("护盾蛇皮突进!" if has_shield else "全速压进!")
         chasing_crate = False
 
         live_b_now = int(me.get("live_bullets", 0))
@@ -1748,7 +1778,7 @@ class Rusher4399Bot:
                 thought = "掩护队友走位"
 
         # 防贴身重叠死锁与满弹夹拉扯（带滞回锁存，杜绝 0.88*scale 边界前后抽搐与满弹夹贴脸发呆！）
-        sep_enter = 0.65 * scale if has_shield else 0.85 * scale
+        sep_enter = 0.72 * scale if has_shield else 0.85 * scale
         sep_exit = 1.25 * scale
         if self.sep_latch_ticks > 0:
             self.sep_latch_ticks -= 1
@@ -2184,7 +2214,7 @@ class Rusher4399Bot:
                 )
                 if cur_hit:
                     want_fire = True
-                    thought = "护盾顶弹强推!" if has_shield else "突击火力压制!"
+                    thought = "护盾蛇皮强压!" if has_shield else "突击火力压制!"
                 else:
                     shot_ang, _ = self._find_best_shot_angle(
                         maze, mx, my, mang, best_enemy, enemies, evx, evy,
@@ -2195,7 +2225,7 @@ class Rusher4399Bot:
                         aim_angle = shot_ang
                         if abs(angle_diff(mang, shot_ang)) < 8.5:
                             want_fire = True
-                            thought = "护盾顶弹强推!" if has_shield else "贴脸强打!"
+                            thought = "护盾蛇皮强压!" if has_shield else "贴脸强打!"
                     elif ally_blocks_direct:
                         thought = "避让队友火力"
 
@@ -2222,7 +2252,7 @@ class Rusher4399Bot:
             wp_y,
             aim_angle,
             prefer_stand_aim and (
-                self._eval_pose_danger(mx, my, 0, dynamic, static_lines, static_circles) < (65.0 if has_shield else 42.0)
+                self._eval_pose_danger(mx, my, 0, dynamic, static_lines, static_circles) < (46.0 if has_shield else 42.0)
             ),
             has_shield,
             dynamic,
@@ -2233,8 +2263,8 @@ class Rusher4399Bot:
             own_ahead_pen=own_ahead_pen,
         )
 
-        if now_danger > 50.0 and not has_shield:
-            thought = "极限闪避反打"
+        if now_danger > 50.0:
+            thought = "护盾蛇皮避弹" if has_shield else "极限闪避反打"
 
         fire_cmd = want_fire if hold_fire else (want_fire and not self.prev_fire)
         # 发弹当帧物理护栏：tank.advance 先于 Bullet::fire 执行，绝不边前进/甩尾边射弹追撞炮口（即使持盾也不浪费盾格）！

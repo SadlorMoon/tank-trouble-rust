@@ -783,6 +783,7 @@ class Sniper4399Bot:
         hull_r: float,
         has_shield: bool,
         shield_hits_left: int = 0,
+        shield_r: float = 0.0,
     ) -> tuple[
         list[list[tuple[float, float, float, float, float, float, float, float, float, float]]],
         list[tuple[float, float, float, float, float, float]],
@@ -797,8 +798,14 @@ class Sniper4399Bot:
         static_lines: list[tuple[float, float, float, float, float, float]] = []
         static_circles: list[tuple[float, float, float, float]] = []
 
-        # 狙击手谨慎控血：护盾满格可适度顶敌弹，仅剩 1 击时提高警觉，己方反弹弹始终 100% 规避！
-        enemy_proj_scale = (0.32 if shield_hits_left >= 2 else 0.65) if has_shield else 1.15
+        # 狙击手谨慎保盾：持盾也保持高权重主动闪避，并叠加外圈护盾边缘保盾斥力，绝不白挨弹破盾！
+        enemy_bullet_scale = (0.82 if shield_hits_left >= 2 else 0.94) if has_shield else 1.15
+        remote_w_scale = (0.88 if shield_hits_left >= 2 else 0.96) if has_shield else 1.15
+        enemy_lethal_scale = 1.05 if has_shield else 1.15
+        use_shield_rim = has_shield and shield_hits_left > 0
+        eff_shield_r = (shield_r if shield_r > hull_r + 0.04 * scale else 0.68 * scale) if use_shield_rim else 0.0
+        rim_rad = eff_shield_r + 2.0 * unit
+        rim_w_scale = 0.40 if shield_hits_left >= 2 else 0.50
 
         for b in obs.get("bullets") or []:
             bx, by = float(b["x"]), float(b["y"])
@@ -809,7 +816,7 @@ class Sniper4399Bot:
             if math.hypot(bx - mx, by - my) > spd * horizon + 3.0 * scale:
                 continue
             owner = int(b.get("owner", -1))
-            b_weight_scale = 1.15 if owner == my_id else enemy_proj_scale
+            b_weight_scale = 1.15 if owner == my_id else enemy_bullet_scale
             dx_me, dy_me = mx - bx, my - by
             leaving_me = (
                 owner == my_id
@@ -831,6 +838,17 @@ class Sniper4399Bot:
                 min_y = (py if py < ny else ny) - cur_rad
                 max_y = (ny if py < ny else py) + cur_rad
                 dynamic[t].append((px, py, nx, ny, cur_rad, w, min_x, max_x, min_y, max_y))
+                if use_shield_rim and rim_rad > cur_rad:
+                    add_rim = (owner != my_id) or (
+                        has_bounced or (not leaving_me and (mx - px) * pvx + (my - py) * pvy > 0.0)
+                    )
+                    if add_rim:
+                        rim_w = (1.0 - t * 0.03) * 150.0 * rim_w_scale
+                        rmin_x = (px if px < nx else nx) - rim_rad
+                        rmax_x = (nx if px < nx else px) + rim_rad
+                        rmin_y = (py if py < ny else ny) - rim_rad
+                        rmax_y = (ny if py < ny else py) + rim_rad
+                        dynamic[t].append((px, py, nx, ny, rim_rad, rim_w, rmin_x, rmax_x, rmin_y, rmax_y))
                 px, py = nx, ny
 
         for p in obs.get("projectiles") or []:
@@ -862,7 +880,8 @@ class Sniper4399Bot:
             extra_r = (0.85 * scale) if (kind == "frag" and owner != my_id) else (7.5 * unit if kind == "homing" else 5.5 * unit)
             rad = hull_r + extra_r
             base_w = 235.0 if kind in ("homing", "remote") else (160.0 if kind == "frag" else 135.0)
-            p_weight_scale = 1.15 if owner == my_id else enemy_proj_scale
+            p_weight_scale = 1.15 if owner == my_id else (remote_w_scale if kind == "remote" else enemy_lethal_scale)
+            rim_eligible = use_shield_rim and kind in ("homing", "remote", "gatling")
             dx_me, dy_me = mx - px0, my - py0
             leaving_me = (
                 owner == my_id
@@ -904,6 +923,17 @@ class Sniper4399Bot:
                 min_y = (py if py < ny else ny) - cur_rad
                 max_y = (ny if py < ny else py) + cur_rad
                 dynamic[t].append((px, py, nx, ny, cur_rad, w, min_x, max_x, min_y, max_y))
+                if rim_eligible and rim_rad > cur_rad:
+                    add_rim = (owner != my_id) or (
+                        has_bounced or (not leaving_me and (mx - px) * pvx + (my - py) * pvy > 0.0)
+                    )
+                    if add_rim:
+                        rim_w = (1.0 - t * 0.03) * base_w * rim_w_scale
+                        rmin_x = (px if px < nx else nx) - rim_rad
+                        rmax_x = (nx if px < nx else px) + rim_rad
+                        rmin_y = (py if py < ny else ny) - rim_rad
+                        rmax_y = (ny if py < ny else py) + rim_rad
+                        dynamic[t].append((px, py, nx, ny, rim_rad, rim_w, rmin_x, rmax_x, rmin_y, rmax_y))
                 px, py = nx, ny
 
         for a in obs.get("aimers") or []:
@@ -915,7 +945,7 @@ class Sniper4399Bot:
                     float(pts[i][0]), float(pts[i][1]),
                     float(pts[i + 1][0]), float(pts[i + 1][1]),
                     hull_r + 12.0 * unit,
-                    175.0 * (0.25 if has_shield else 1.0),
+                    175.0,
                 ))
         for beam in obs.get("lasers") or []:
             pts = beam.get("points") or []
@@ -1280,10 +1310,10 @@ class Sniper4399Bot:
         cur_en_d = dist_from_en[my_idx]
         euclid_cells = math.hypot(ex - mx, ey - my) / scale
 
-        # 持盾时适度前压，无盾时严守 2.5~4.5 格甜蜜点
-        ideal_min = 1.6 if has_shield else 2.5
-        ideal_max = 3.2 if has_shield else 4.5
-        kiting = (not has_shield) and (euclid_cells < 2.25 or cur_en_d <= 2)
+        # 持盾时也谨慎护盾游走拉扯，绝不贸然贴脸换盾！
+        ideal_min = 2.1 if has_shield else 2.5
+        ideal_max = 3.8 if has_shield else 4.5
+        kiting = (euclid_cells < (1.85 if has_shield else 2.25)) or (cur_en_d <= (1 if has_shield else 2))
 
         best_idx = my_idx
         best_score = -1e18
@@ -1386,7 +1416,7 @@ class Sniper4399Bot:
                 break
         rc_dist_me = math.hypot(rx - mx, ry - my)
         rc_heading_me = ((mx - rx) * rvx + (my - ry) * rvy) > 0.0
-        rc_self_crash = (not has_shield) and rc_dist_me < 0.72 * scale and rc_heading_me
+        rc_self_crash = rc_dist_me < 0.72 * scale and rc_heading_me
 
         if imminent_self_danger or rc_self_crash:
             cancel_pulse = not self.prev_fire
@@ -1712,7 +1742,7 @@ class Sniper4399Bot:
         weapon = str(me.get("weapon", "bullet"))
         if weapon != "gatling":
             self.gatling_holding = False
-        has_shield, _, shield_left = self._get_shield_info(me, obs, my_id)
+        has_shield, shield_r, shield_left = self._get_shield_info(me, obs, my_id)
         toro_phase = self._get_el_toro_phase(me, obs, my_id)
 
         self._update_known_mines(obs, tick, scale)
@@ -1753,7 +1783,7 @@ class Sniper4399Bot:
 
         self._update_enemy_velocities(enemies)
         dynamic, static_lines, static_circles = self._build_threats(
-            obs, maze, my_id, mx, my, hull_r, has_shield, shield_left
+            obs, maze, my_id, mx, my, hull_r, has_shield, shield_left, shield_r=shield_r
         )
 
         # 选定主目标敌人（FFA 优先最近威胁；2v2 略优先不被队友遮挡的敌人）
@@ -1813,7 +1843,7 @@ class Sniper4399Bot:
             nav_goal_x, nav_goal_y, is_kiting = self._pick_sniper_vantage(
                 maze, mx, my, ex, ey, has_shield
             )
-            thought = "拉扯控距中" if is_kiting else ("护盾稳健狙击" if has_shield else "寻找几何狙击位")
+            thought = "拉扯控距中" if is_kiting else ("护盾游走狙击" if has_shield else "寻找几何狙击位")
         chasing_crate = False
 
         live_b_now = int(me.get("live_bullets", 0))
@@ -2380,7 +2410,7 @@ class Sniper4399Bot:
         )
 
         if now_danger > 50.0 and not want_fire:
-            thought = "优雅避弹"
+            thought = "护盾游走避弹" if has_shield else "优雅避弹"
 
         fire_cmd = want_fire if hold_fire else (want_fire and not self.prev_fire)
         # 发弹当帧物理护栏：tank.advance 先于 Bullet::fire 执行，绝不边前进/甩尾边射弹追撞炮口（即使持盾也不浪费盾格）！

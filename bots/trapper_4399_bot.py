@@ -798,6 +798,7 @@ class Trapper4399Bot:
         hull_r: float,
         has_shield: bool,
         shield_hits_left: int = 0,
+        shield_r: float = 0.0,
     ) -> tuple[
         list[list[tuple[float, float, float, float, float, float, float, float, float, float]]],
         list[tuple[float, float, float, float, float, float]],
@@ -812,7 +813,14 @@ class Trapper4399Bot:
         static_lines: list[tuple[float, float, float, float, float, float]] = []
         static_circles: list[tuple[float, float, float, float]] = []
 
-        enemy_proj_scale = (0.26 if shield_hits_left >= 2 else 0.62) if has_shield else 1.08
+        # 陷阱师持盾保盾控场：高权重躲避敌弹并叠加护盾外圈保盾斥力，稳守雷区与死角！
+        enemy_bullet_scale = (0.80 if shield_hits_left >= 2 else 0.92) if has_shield else 1.08
+        remote_w_scale = (0.86 if shield_hits_left >= 2 else 0.94) if has_shield else 1.08
+        enemy_lethal_scale = 1.02 if has_shield else 1.08
+        use_shield_rim = has_shield and shield_hits_left > 0
+        eff_shield_r = (shield_r if shield_r > hull_r + 0.04 * scale else 0.68 * scale) if use_shield_rim else 0.0
+        rim_rad = eff_shield_r + 2.0 * unit
+        rim_w_scale = 0.39 if shield_hits_left >= 2 else 0.49
 
         for b in obs.get("bullets") or []:
             bx, by = float(b["x"]), float(b["y"])
@@ -823,7 +831,7 @@ class Trapper4399Bot:
             if math.hypot(bx - mx, by - my) > spd * horizon + 3.0 * scale:
                 continue
             owner = int(b.get("owner", -1))
-            b_weight_scale = 1.15 if owner == my_id else enemy_proj_scale
+            b_weight_scale = 1.15 if owner == my_id else enemy_bullet_scale
             dx_me, dy_me = mx - bx, my - by
             leaving_me = (
                 owner == my_id
@@ -845,6 +853,17 @@ class Trapper4399Bot:
                 min_y = (py if py < ny else ny) - cur_rad
                 max_y = (ny if py < ny else py) + cur_rad
                 dynamic[t].append((px, py, nx, ny, cur_rad, w, min_x, max_x, min_y, max_y))
+                if use_shield_rim and rim_rad > cur_rad:
+                    add_rim = (owner != my_id) or (
+                        has_bounced or (not leaving_me and (mx - px) * pvx + (my - py) * pvy > 0.0)
+                    )
+                    if add_rim:
+                        rim_w = (1.0 - t * 0.031) * 145.0 * rim_w_scale
+                        rmin_x = (px if px < nx else nx) - rim_rad
+                        rmax_x = (nx if px < nx else px) + rim_rad
+                        rmin_y = (py if py < ny else ny) - rim_rad
+                        rmax_y = (ny if py < ny else py) + rim_rad
+                        dynamic[t].append((px, py, nx, ny, rim_rad, rim_w, rmin_x, rmax_x, rmin_y, rmax_y))
                 px, py = nx, ny
 
         for p in obs.get("projectiles") or []:
@@ -875,7 +894,8 @@ class Trapper4399Bot:
             extra_r = (0.85 * scale) if (kind == "frag" and owner != my_id) else (7.5 * unit if kind == "homing" else 5.2 * unit)
             rad = hull_r + extra_r
             base_w = 235.0 if kind in ("homing", "remote") else (155.0 if kind == "frag" else 132.0)
-            p_weight_scale = 1.15 if owner == my_id else enemy_proj_scale
+            p_weight_scale = 1.15 if owner == my_id else (remote_w_scale if kind == "remote" else enemy_lethal_scale)
+            rim_eligible = use_shield_rim and kind in ("homing", "remote", "gatling")
             dx_me, dy_me = mx - px0, my - py0
             leaving_me = (
                 owner == my_id
@@ -917,6 +937,17 @@ class Trapper4399Bot:
                 min_y = (py if py < ny else ny) - cur_rad
                 max_y = (ny if py < ny else py) + cur_rad
                 dynamic[t].append((px, py, nx, ny, cur_rad, w, min_x, max_x, min_y, max_y))
+                if rim_eligible and rim_rad > cur_rad:
+                    add_rim = (owner != my_id) or (
+                        has_bounced or (not leaving_me and (mx - px) * pvx + (my - py) * pvy > 0.0)
+                    )
+                    if add_rim:
+                        rim_w = (1.0 - t * 0.03) * base_w * rim_w_scale
+                        rmin_x = (px if px < nx else nx) - rim_rad
+                        rmax_x = (nx if px < nx else px) + rim_rad
+                        rmin_y = (py if py < ny else ny) - rim_rad
+                        rmax_y = (ny if py < ny else py) + rim_rad
+                        dynamic[t].append((px, py, nx, ny, rim_rad, rim_w, rmin_x, rmax_x, rmin_y, rmax_y))
                 px, py = nx, ny
 
         for a in obs.get("aimers") or []:
@@ -928,7 +959,7 @@ class Trapper4399Bot:
                     float(pts[i][0]), float(pts[i][1]),
                     float(pts[i + 1][0]), float(pts[i + 1][1]),
                     hull_r + 12.0 * unit,
-                    168.0 * (0.25 if has_shield else 1.0),
+                    168.0,
                 ))
         for beam in obs.get("lasers") or []:
             pts = beam.get("points") or []
@@ -1292,8 +1323,8 @@ class Trapper4399Bot:
                 gx, gy = maze.cell_center(best_idx)
                 return gx, gy, "路口暗埋隐形雷"
 
-        # 模式 B：已有己方雷区且无护盾 -> 敌方靠近雷区时站对侧「诱敌入雷区」，若敌方龟缩则主动逼近压迫！
-        if own_mines and not has_shield and weapon in ("bullet", "mine", "frag", "homing", "remote") and euclid_cells < 4.2:
+        # 模式 B：已有己方雷区 -> 即使持盾也优先保盾并站对侧「诱敌入雷区」，若敌方龟缩则主动逼近压迫！
+        if own_mines and weapon in ("bullet", "mine", "frag", "homing", "remote") and euclid_cells < (3.8 if has_shield else 4.2):
             best_idx = -1
             best_sc = -1e18
             for idx in range(n_cells):
@@ -1320,8 +1351,8 @@ class Trapper4399Bot:
                 gx, gy = maze.cell_center(best_idx)
                 return gx, gy, "诱敌入雷区"
 
-        # 模式 C：被激进突击手贴近（< 1.85 格且无护盾）-> 绕拐角风筝拉扯！
-        if not has_shield and euclid_cells < 1.85 and weapon not in ("gatling",):
+        # 模式 C：被激进突击手贴近 -> 即使持盾也保持安全距离绕拐角风筝保盾！
+        if euclid_cells < (1.45 if has_shield else 1.85) and weapon not in ("gatling",):
             best_idx = my_idx
             best_sc = -1e18
             for idx in range(n_cells):
@@ -1343,7 +1374,7 @@ class Trapper4399Bot:
 
         # 默认：向敌方战术迂回压迫（持遥控/追踪时可稍留拐角掩体）
         if has_shield:
-            return ex, ey, "护盾布控推进"
+            return ex, ey, "护盾控场布雷"
         return ex, ey, "幽灵绕角伏击"
 
     def _pick_safe_sanctuary(
@@ -1410,7 +1441,7 @@ class Trapper4399Bot:
                 break
         rc_dist_me = math.hypot(rx - mx, ry - my)
         rc_heading_me = ((mx - rx) * rvx + (my - ry) * rvy) > 0.0
-        rc_self_crash = (not has_shield) and rc_dist_me < 0.72 * scale and rc_heading_me
+        rc_self_crash = rc_dist_me < 0.72 * scale and rc_heading_me
 
         if imminent_self_danger or rc_self_crash:
             cancel_pulse = not self.prev_fire
@@ -1735,7 +1766,7 @@ class Trapper4399Bot:
         if weapon != "gatling":
             self.gatling_holding = False
         mines_left = int(me.get("mines_left", 0))
-        has_shield, _, shield_left = self._get_shield_info(me, obs, my_id)
+        has_shield, shield_r, shield_left = self._get_shield_info(me, obs, my_id)
         toro_phase = self._get_el_toro_phase(me, obs, my_id)
 
         self._update_known_mines(obs, tick, scale)
@@ -1776,7 +1807,7 @@ class Trapper4399Bot:
 
         self._update_enemy_velocities(enemies)
         dynamic, static_lines, static_circles = self._build_threats(
-            obs, maze, my_id, mx, my, hull_r, has_shield, shield_left
+            obs, maze, my_id, mx, my, hull_r, has_shield, shield_left, shield_r=shield_r
         )
 
         best_enemy = min(
@@ -2383,7 +2414,7 @@ class Trapper4399Bot:
         )
 
         if now_danger > 55.0 and not want_fire:
-            thought = "风筝拉扯中"
+            thought = "护盾控场避弹" if has_shield else "风筝拉扯中"
 
         fire_cmd = want_fire if hold_fire else (want_fire and not self.prev_fire)
         # 发弹当帧物理护栏：tank.advance 先于 Bullet::fire 执行，绝不边前进/甩尾边射弹追撞炮口（即使持盾也不浪费盾格）！

@@ -49,8 +49,8 @@ pub(crate) struct Shot {
 
 pub(crate) struct TankContact {
     pub(crate) time: f64,
-    victim: TankId,
-    normal: Option<Point>,
+    pub(crate) victim: TankId,
+    pub(crate) normal: Option<Point>,
 }
 
 impl TankContact {

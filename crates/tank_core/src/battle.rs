@@ -961,7 +961,9 @@ impl Battle {
         for (i, tank) in tanks.iter().enumerate() {
             was_alive[i] = tank.is_alive();
         }
+        let scale = self.maze.scale();
         self.special.steer_remotes(inputs, existing_specials);
+        let toro_hits_start = hits.len();
         self.special.advance_equipment(
             &self.maze,
             tanks,
@@ -972,6 +974,17 @@ impl Battle {
                 particles: &mut self.skid_particles,
             },
         );
+        if self.brawl_shield && hits.len() > toro_hits_start {
+            absorb_brawl_shield_hits(
+                tanks,
+                &was_alive,
+                &mut self.brawl_shield_grace,
+                hits,
+                toro_hits_start,
+                scale,
+                16,
+            );
+        }
         for tank in &mut *tanks {
             let alive = tank.is_alive();
             tank.equipment.advance_shield(alive);
@@ -982,57 +995,38 @@ impl Battle {
                 prev_shield_impacts[i] = tank.equipment.shield_impacts_left();
             }
         }
+        let bullet_hits_start = hits.len();
         retain_existing(&mut self.bullets, existing_bullets, |bullet| {
             bullet.advance(&self.maze, tanks, hits)
         });
         if self.brawl_shield {
             for (i, tank) in tanks.iter().enumerate() {
                 if tank.equipment.shield_impacts_left() < prev_shield_impacts[i] {
-                    self.brawl_shield_grace[i] = self.brawl_shield_grace[i].max(15);
+                    self.brawl_shield_grace[i] = self.brawl_shield_grace[i].max(2);
                 }
             }
+            if hits.len() > bullet_hits_start {
+                absorb_brawl_shield_hits(
+                    tanks,
+                    &was_alive,
+                    &mut self.brawl_shield_grace,
+                    hits,
+                    bullet_hits_start,
+                    scale,
+                    2,
+                );
+            }
         }
-        self.special
-            .advance(&self.maze, tanks, &mut self.rng, hits, existing_specials);
-        if self.brawl_shield && !hits.is_empty() {
-            let scale = self.maze.scale();
-            let positions: [Point; MAX_TANKS] = std::array::from_fn(|i| {
-                tanks
-                    .get(i)
-                    .map_or(Point::new(0.0, 0.0), |t| t.pose().position)
-            });
-            let grace = &mut self.brawl_shield_grace;
-            hits.retain(|hit| {
-                let victim = hit.victim;
-                if victim >= tank_count || !was_alive[victim] {
-                    return true;
-                }
-                if grace[victim] > 0 {
-                    tanks[victim].alive = true;
-                    return false;
-                }
-                if tanks[victim].equipment.shield_impacts_left() > 0 {
-                    tanks[victim].alive = true;
-                    let v_pos = positions[victim];
-                    let dir = if hit.owner < tank_count && hit.owner != victim {
-                        let delta = positions[hit.owner].offset(v_pos, -1.0);
-                        let len = crate::det_math::hypot(delta.x, delta.y);
-                        if len > 1e-6 {
-                            Point::new(delta.x / len, delta.y / len)
-                        } else {
-                            Point::new(1.0, 0.0)
-                        }
-                    } else {
-                        Point::new(1.0, 0.0)
-                    };
-                    let impact_pt = v_pos.offset(dir, scale * 0.55);
-                    crate::equipment::record_repulsion(&mut tanks[victim], impact_pt);
-                    grace[victim] = 32;
-                    return false;
-                }
-                true
-            });
-        }
+        self.special.advance_with_brawl(
+            &self.maze,
+            tanks,
+            &mut self.rng,
+            hits,
+            existing_specials,
+            self.brawl_shield,
+            &was_alive,
+            &mut self.brawl_shield_grace,
+        );
         retain_existing(&mut self.skid_particles, existing_particles, |particle| {
             particle.advance(&self.maze.drawn_walls(), &mut self.rng)
         });
@@ -1043,6 +1037,59 @@ impl Battle {
         self.crates
             .advance_spawn_timer(&self.maze, &self.tanks, &mut self.rng);
     }
+}
+
+pub(crate) fn absorb_brawl_shield_hits(
+    tanks: &mut [Tank],
+    was_alive: &[bool; MAX_TANKS],
+    grace: &mut [u8; MAX_TANKS],
+    hits: &mut Vec<Hit>,
+    start_idx: usize,
+    scale: f64,
+    grace_ticks: u8,
+) {
+    let tank_count = tanks.len();
+    let positions: [Point; MAX_TANKS] = std::array::from_fn(|i| {
+        tanks
+            .get(i)
+            .map_or(Point::new(0.0, 0.0), |t| t.pose().position)
+    });
+    let mut idx = 0usize;
+    hits.retain(|hit| {
+        let cur = idx;
+        idx += 1;
+        if cur < start_idx {
+            return true;
+        }
+        let victim = hit.victim;
+        if victim >= tank_count || !was_alive[victim] {
+            return true;
+        }
+        if grace[victim] > 0 {
+            tanks[victim].alive = true;
+            return false;
+        }
+        if tanks[victim].equipment.shield_impacts_left() > 0 {
+            tanks[victim].alive = true;
+            let v_pos = positions[victim];
+            let dir = if hit.owner < tank_count && hit.owner != victim {
+                let delta = positions[hit.owner].offset(v_pos, -1.0);
+                let len = crate::det_math::hypot(delta.x, delta.y);
+                if len > 1e-6 {
+                    Point::new(delta.x / len, delta.y / len)
+                } else {
+                    Point::new(1.0, 0.0)
+                }
+            } else {
+                Point::new(1.0, 0.0)
+            };
+            let impact_pt = v_pos.offset(dir, scale * 0.55);
+            crate::equipment::record_repulsion(&mut tanks[victim], impact_pt);
+            grace[victim] = grace[victim].max(grace_ticks);
+            return false;
+        }
+        true
+    });
 }
 
 pub(crate) fn same_team(tank_count: usize, owner: TankId, victim: TankId) -> bool {
@@ -1856,5 +1903,88 @@ mod tests {
         }
         assert!(killed_on_third, "3rd lethal hit must kill Tank 1 once brawl shield is spent");
         assert!(!brawl.tanks()[1].is_alive());
+    }
+
+    #[test]
+    fn brawl_shield_destroys_guided_missiles_and_gatling_breaks_shield_cleanly() {
+        let maze = Maze::from_passages(
+            5,
+            3,
+            &[(Cell::new(1, 1), Cell::new(2, 1)), (Cell::new(2, 1), Cell::new(3, 1))],
+        )
+        .unwrap();
+        let left = maze.cell_center(Cell::new(1, 1)).unwrap();
+        let right = maze.cell_center(Cell::new(3, 1)).unwrap();
+        let spawns = [TankPose::new(left, 90.0), TankPose::new(right, 270.0)];
+
+        // 1) RC Missile hitting Brawl Shield consumes 1 layer and is immediately destroyed!
+        let mut b1 = Battle::new(maze.clone(), BattleSettings::default(), &spawns).unwrap();
+        b1.set_brawl_shield(true);
+        assert!(b1.set_equipment(1, Some(EquipmentKind::Shield)));
+        for _ in 0..35 {
+            b1.step(&[TankInput::default(), TankInput::default()]).unwrap();
+        }
+        assert!(b1.debug_set_weapon(0, WeaponKind::RcMissile));
+        let mut inp = [TankInput::default(), TankInput::default()];
+        inp[0].fire = true;
+        for _ in 0..80 {
+            b1.step(&inp).unwrap();
+            inp[0].fire = false;
+        }
+        assert!(b1.tanks()[1].is_alive(), "Single RC missile must not kill shielded target");
+        assert_eq!(
+            b1.tanks()[1].equipment.shield_impacts_left(),
+            1,
+            "RC missile must consume strictly 1 shield layer and detonate"
+        );
+        assert!(
+            b1.snapshot().projectiles().is_empty(),
+            "RC missile must be destroyed on shield impact (never keep flying)"
+        );
+
+        // 2) Homing Missile hitting Brawl Shield consumes 1 layer and is immediately destroyed!
+        let mut b2 = Battle::new(maze.clone(), BattleSettings::default(), &spawns).unwrap();
+        b2.set_brawl_shield(true);
+        assert!(b2.set_equipment(1, Some(EquipmentKind::Shield)));
+        for _ in 0..35 {
+            b2.step(&[TankInput::default(), TankInput::default()]).unwrap();
+        }
+        assert!(b2.debug_set_weapon(0, WeaponKind::Homing));
+        inp[0].fire = true;
+        for _ in 0..80 {
+            b2.step(&inp).unwrap();
+            inp[0].fire = false;
+        }
+        assert!(b2.tanks()[1].is_alive(), "Single Homing missile must not kill shielded target");
+        assert_eq!(
+            b2.tanks()[1].equipment.shield_impacts_left(),
+            1,
+            "Homing missile must consume strictly 1 shield layer and detonate"
+        );
+        assert!(
+            b2.snapshot().projectiles().is_empty(),
+            "Homing missile must be destroyed on shield impact"
+        );
+
+        // 3) Gatling volley breaks Shield #1 -> Shield #2 -> kills quickly (no 32-tick swallowed rounds)!
+        let mut b3 = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+        b3.set_brawl_shield(true);
+        assert!(b3.set_equipment(1, Some(EquipmentKind::Shield)));
+        for _ in 0..35 {
+            b3.step(&[TankInput::default(), TankInput::default()]).unwrap();
+        }
+        assert!(b3.debug_set_weapon(0, WeaponKind::Gatling));
+        let mut hold_fire = [TankInput::default(), TankInput::default()];
+        hold_fire[0].fire = true;
+        let mut kill_tick = None;
+        for t in 0..60 {
+            let rep = b3.step(&hold_fire).unwrap();
+            if rep.hits.iter().any(|h| h.victim == 1) {
+                kill_tick = Some(t);
+                break;
+            }
+        }
+        let kt = kill_tick.expect("Gatling volley must break 2-layer Brawl Shield and kill");
+        assert!(kt < 45, "Gatling should break 2 shield layers and kill briskly, got tick {kt}");
     }
 }
