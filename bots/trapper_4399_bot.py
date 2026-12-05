@@ -819,17 +819,18 @@ class Trapper4399Bot:
             px, py, pvx, pvy = bx, by, vx, vy
             has_bounced = False
             rad = hull_r + 5.8 * unit
+            own_rad = 0.238 * scale
             for t in range(horizon):
                 nx, ny, pvx, pvy, bnc = maze.step_projectile(px, py, pvx, pvy, bounce=True)
                 if bnc:
                     has_bounced = True
-                if not (leaving_me and not has_bounced and t < 4):
-                    w = (1.0 - t * 0.031) * 145.0 * b_weight_scale
-                    min_x = (px if px < nx else nx) - rad
-                    max_x = (nx if px < nx else px) + rad
-                    min_y = (py if py < ny else ny) - rad
-                    max_y = (ny if py < ny else py) + rad
-                    dynamic[t].append((px, py, nx, ny, rad, w, min_x, max_x, min_y, max_y))
+                cur_rad = own_rad if (leaving_me and not has_bounced and t < 4) else rad
+                w = (1.0 - t * 0.031) * 145.0 * b_weight_scale
+                min_x = (px if px < nx else nx) - cur_rad
+                max_x = (nx if px < nx else px) + cur_rad
+                min_y = (py if py < ny else ny) - cur_rad
+                max_y = (ny if py < ny else py) + cur_rad
+                dynamic[t].append((px, py, nx, ny, cur_rad, w, min_x, max_x, min_y, max_y))
                 px, py = nx, ny
 
         for p in obs.get("projectiles") or []:
@@ -870,6 +871,7 @@ class Trapper4399Bot:
             )
             px, py, pvx, pvy = px0, py0, vx, vy
             has_bounced = False
+            own_rad = 0.238 * scale
             homing_on_me = kind == "homing" and bool(p.get("locked")) and (
                 p.get("target") is None or int(p.get("target", -1)) == my_id
             )
@@ -887,14 +889,20 @@ class Trapper4399Bot:
                 if bnc:
                     has_bounced = True
                 if not bounce and bnc:
-                    break
-                if not (leaving_me and not has_bounced and t < 4):
                     w = (1.0 - t * 0.03) * base_w * p_weight_scale
                     min_x = (px if px < nx else nx) - rad
                     max_x = (nx if px < nx else px) + rad
                     min_y = (py if py < ny else ny) - rad
                     max_y = (ny if py < ny else py) + rad
                     dynamic[t].append((px, py, nx, ny, rad, w, min_x, max_x, min_y, max_y))
+                    break
+                cur_rad = own_rad if (leaving_me and not has_bounced and t < 4) else rad
+                w = (1.0 - t * 0.03) * base_w * p_weight_scale
+                min_x = (px if px < nx else nx) - cur_rad
+                max_x = (nx if px < nx else px) + cur_rad
+                min_y = (py if py < ny else ny) - cur_rad
+                max_y = (ny if py < ny else py) + cur_rad
+                dynamic[t].append((px, py, nx, ny, cur_rad, w, min_x, max_x, min_y, max_y))
                 px, py = nx, ny
 
         for a in obs.get("aimers") or []:
@@ -1052,6 +1060,18 @@ class Trapper4399Bot:
         pts = maze.trace_bounce_ray(sx, sy, dx, dy, max_dist, max_bounces=max_bounces)
         if len(pts) < 2:
             return False, 1e9
+        seg0_len = math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1])
+        if seg0_len < 0.14 * maze.scale:
+            return False, 1e9
+        if not has_shield and len(pts) >= 3 and seg0_len < 0.50 * maze.scale:
+            seg1_len = math.hypot(pts[2][0] - pts[1][0], pts[2][1] - pts[1][1])
+            if seg1_len > 1e-6:
+                dot_back = (
+                    (pts[1][0] - pts[0][0]) * (pts[2][0] - pts[1][0])
+                    + (pts[1][1] - pts[0][1]) * (pts[2][1] - pts[1][1])
+                ) / (seg0_len * seg1_len)
+                if dot_back < -0.55:
+                    return False, 1e9
 
         acc_dist = 0.0
         er2 = enemy_r * enemy_r
@@ -1436,6 +1456,52 @@ class Trapper4399Bot:
 
     # ------------------------ 9 动作幽灵步法求解 ------------------------
 
+    @staticmethod
+    def _own_ahead_fwd_penalty(
+        obs: dict[str, Any],
+        my_id: int,
+        mx: float,
+        my: float,
+        mang: float,
+        scale: float,
+        shield_protects_bullet: bool,
+    ) -> float:
+        fx, fy = angle_to_vec(mang)
+        max_pen = 0.0
+        if not shield_protects_bullet:
+            for b in obs.get("bullets") or []:
+                if int(b.get("owner", -1)) != my_id:
+                    continue
+                rx = float(b["x"]) - mx
+                ry = float(b["y"]) - my
+                fwd_d = rx * fx + ry * fy
+                if 0.0 < fwd_d < 0.65 * scale:
+                    side_d = abs(rx * (-fy) + ry * fx)
+                    if side_d < 0.30 * scale:
+                        vx, vy = float(b.get("vx", 0.0)), float(b.get("vy", 0.0))
+                        if vx * fx + vy * fy > 0.0:
+                            pen = 260.0 if fwd_d < 0.45 * scale else 95.0
+                            if pen > max_pen:
+                                max_pen = pen
+        for p in obs.get("projectiles") or []:
+            if int(p.get("owner", -1)) != my_id:
+                continue
+            kind = str(p.get("kind", ""))
+            if kind not in ("frag", "gatling", "homing"):
+                continue
+            rx = float(p["x"]) - mx
+            ry = float(p["y"]) - my
+            fwd_d = rx * fx + ry * fy
+            if 0.0 < fwd_d < 0.65 * scale:
+                side_d = abs(rx * (-fy) + ry * fx)
+                if side_d < 0.30 * scale:
+                    vx, vy = float(p.get("vx", 0.0)), float(p.get("vy", 0.0))
+                    if vx * fx + vy * fy > 0.0:
+                        pen = 280.0 if fwd_d < 0.48 * scale else 110.0
+                        if pen > max_pen:
+                            max_pen = pen
+        return max_pen
+
     def _select_best_motion(
         self,
         maze: MazeMap,
@@ -1451,6 +1517,7 @@ class Trapper4399Bot:
         static_circles: list[tuple[float, float, float, float]],
         hull_r: float,
         allies: list[dict[str, Any]] | None = None,
+        own_ahead_pen: float = 0.0,
     ) -> tuple[bool, bool, bool, bool, float]:
         scale = maze.scale
         unit = scale * 0.02
@@ -1529,12 +1596,17 @@ class Trapper4399Bot:
                     else:
                         sx, sy = nx, ny
                 if has_any_threat:
-                    d_t = self._eval_pose_danger(sx, sy, t, dynamic, static_lines, static_circles)
+                    d_t = self._eval_pose_danger(sx, sy, t - 1, dynamic, static_lines, static_circles)
                     cost += d_t * (1.28 if t <= 3 else 0.76)
 
+            if own_ahead_pen > 0.0 and mv > 0:
+                cost += own_ahead_pen
+
             if has_any_threat:
-                for t in (8, 12, 16):
-                    cost += self._eval_pose_danger(sx, sy, t, dynamic, static_lines, static_circles) * 0.45
+                n_dyn = len(dynamic)
+                for t in (7, 11, 15):
+                    if t < n_dyn:
+                        cost += self._eval_pose_danger(sx, sy, t, dynamic, static_lines, static_circles) * 0.45
 
             if maze.point_hits_wall(sx, sy, hull_r * 0.86):
                 if not start_in_wall or (
@@ -1650,9 +1722,10 @@ class Trapper4399Bot:
             )
             sx, sy = self._pick_safe_sanctuary(maze, mx, my, dynamic, static_lines, static_circles)
             wp_sx, wp_sy, _ = self._choose_nav_waypoint(maze, mx, my, sx, sy, pad=hull_r * 0.88)
+            own_ahead_pen = self._own_ahead_fwd_penalty(obs, my_id, mx, my, mang, scale, False)
             fwd, bwd, left, right, _ = self._select_best_motion(
                 maze, mx, my, mang, wp_sx, wp_sy, None, False, dynamic, static_lines, static_circles, hull_r,
-                allies=allies,
+                allies=allies, own_ahead_pen=own_ahead_pen,
             )
             return self._commit(fwd, bwd, left, right, False, "风筝拉扯中")
 
@@ -1825,8 +1898,8 @@ class Trapper4399Bot:
                     ax1, ay1 = float(aimer[i + 1][0]), float(aimer[i + 1][1])
                     seg_len = math.hypot(ax1 - ax0, ay1 - ay0)
                     inv_l2 = (1.0 / (seg_len * seg_len)) if seg_len > 1e-6 else 0.0
-                    if i >= 1 and not has_shield:
-                        if point_seg_dist(mx, my, ax0, ay0, ax1, ay1) < self_hit_r * 0.95:
+                    if i >= 1:
+                        if point_seg_dist(mx, my, ax0, ay0, ax1, ay1) < self_hit_r * 1.05:
                             aimer_hits_self = True
                             break
                     ally_t: float | None = None
@@ -1857,10 +1930,10 @@ class Trapper4399Bot:
                 thought = "幽灵拐角激光"
             else:
                 cur_ok, _ = self._check_ray_hits_enemies_safely(
-                    maze, mx, my, mang, enemies, enemy_hit_r * 1.0, self_hit_r, 10.5 * scale, 2, has_shield,
+                    maze, mx, my, mang, enemies, enemy_hit_r * 1.0, self_hit_r, 10.5 * scale, 2, False,
                     allies=allies, ally_r=ally_hit_r,
                 )
-                if cur_ok and not aimer_hits_ally:
+                if cur_ok and not aimer_hits_self and not aimer_hits_ally:
                     want_fire = True
                     prefer_stand_aim = True
                     aim_angle = mang
@@ -2166,6 +2239,7 @@ class Trapper4399Bot:
                     thought = "避让队友火力"
 
         # ============ 9 动作幽灵走位与避险 ============
+        own_ahead_pen = self._own_ahead_fwd_penalty(obs, my_id, mx, my, mang, scale, has_shield)
         fwd, bwd, left, right, now_danger = self._select_best_motion(
             maze,
             mx,
@@ -2175,19 +2249,38 @@ class Trapper4399Bot:
             wp_y,
             aim_angle,
             prefer_stand_aim and (
-                self._eval_pose_danger(mx, my, 1, dynamic, static_lines, static_circles) < 38.0
+                self._eval_pose_danger(mx, my, 0, dynamic, static_lines, static_circles) < 38.0
             ),
             dynamic,
             static_lines,
             static_circles,
             hull_r,
             allies=allies,
+            own_ahead_pen=own_ahead_pen,
         )
 
         if now_danger > 55.0 and not want_fire:
             thought = "风筝拉扯中"
 
         fire_cmd = want_fire if hold_fire else (want_fire and not self.prev_fire)
+        # 发弹当帧物理护栏：tank.advance 先于 Bullet::fire 执行，绝不边前进/甩尾边射弹追撞炮口！
+        if fire_cmd and toro_phase is None:
+            is_frag_det = weapon == "frag" and self._get_my_frag(me, obs, my_id) is not None
+            if weapon == "laser":
+                if now_danger <= 50.0:
+                    fwd = False
+                    bwd = False
+                    left = False
+                    right = False
+            elif weapon in ("bullet", "frag", "homing") and not is_frag_det:
+                if not (weapon == "bullet" and has_shield):
+                    if now_danger <= 50.0:
+                        fwd = False
+                        if now_danger <= 35.0 and weapon == "bullet":
+                            left = False
+                            right = False
+                    elif fwd:
+                        fire_cmd = False
         if fire_cmd and weapon == "mine":
             fx, fy = angle_to_vec(mang)
             drop_x = max(maze.wall_half + 4.0, min(maze.world_w - maze.wall_half - 4.0, mx - fx * 0.38 * scale))

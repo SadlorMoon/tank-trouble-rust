@@ -897,17 +897,18 @@ class Master4399Bot:
             px, py, pvx, pvy = bx, by, vx, vy
             has_bounced = False
             rad = hull_r + 6.0 * unit
+            own_rad = 0.238 * scale
             for t in range(horizon):
                 nx, ny, pvx, pvy, bnc = maze.step_projectile(px, py, pvx, pvy, bounce=True)
                 if bnc:
                     has_bounced = True
-                if not (leaving_me and not has_bounced and t < 3):
-                    w = (1.0 - t * 0.028) * 145.0 * bullet_w_scale
-                    min_x = (px if px < nx else nx) - rad
-                    max_x = (nx if px < nx else px) + rad
-                    min_y = (py if py < ny else ny) - rad
-                    max_y = (ny if py < ny else py) + rad
-                    dynamic[t].append((px, py, nx, ny, rad, w, min_x, max_x, min_y, max_y))
+                cur_rad = own_rad if (leaving_me and not has_bounced and t < 4) else rad
+                w = (1.0 - t * 0.028) * 145.0 * bullet_w_scale
+                min_x = (px if px < nx else nx) - cur_rad
+                max_x = (nx if px < nx else px) + cur_rad
+                min_y = (py if py < ny else ny) - cur_rad
+                max_y = (ny if py < ny else py) + cur_rad
+                dynamic[t].append((px, py, nx, ny, cur_rad, w, min_x, max_x, min_y, max_y))
                 px, py = nx, ny
 
         # 2. 特殊飞行物（frag / fragment / gatling / homing / remote）
@@ -959,6 +960,7 @@ class Master4399Bot:
             )
             px, py, pvx, pvy = px0, py0, vx, vy
             has_bounced = False
+            own_rad = 0.238 * scale
             homing_on_me = kind == "homing" and bool(p.get("locked")) and (
                 p.get("target") is None or int(p.get("target", -1)) == my_id
             )
@@ -984,13 +986,13 @@ class Master4399Bot:
                     max_y = (ny if py < ny else py) + rad
                     dynamic[t].append((px, py, nx, ny, rad, w, min_x, max_x, min_y, max_y))
                     break
-                if not (leaving_me and not has_bounced and t < 3):
-                    w = (1.0 - t * 0.028) * base_w * w_scale
-                    min_x = (px if px < nx else nx) - rad
-                    max_x = (nx if px < nx else px) + rad
-                    min_y = (py if py < ny else ny) - rad
-                    max_y = (ny if py < ny else py) + rad
-                    dynamic[t].append((px, py, nx, ny, rad, w, min_x, max_x, min_y, max_y))
+                cur_rad = own_rad if (leaving_me and not has_bounced and t < 4) else rad
+                w = (1.0 - t * 0.028) * base_w * w_scale
+                min_x = (px if px < nx else nx) - cur_rad
+                max_x = (nx if px < nx else px) + cur_rad
+                min_y = (py if py < ny else ny) - cur_rad
+                max_y = (ny if py < ny else py) + cur_rad
+                dynamic[t].append((px, py, nx, ny, cur_rad, w, min_x, max_x, min_y, max_y))
                 px, py = nx, ny
 
         # 3. 敌方激光瞄准线 & 激发光束（护盾不挡激光！）
@@ -1589,6 +1591,51 @@ class Master4399Bot:
 
     # ------------------------ 9 动作平滑避险与移动规划 ------------------------
 
+    @staticmethod
+    def _own_ahead_fwd_penalty(
+        obs: dict[str, Any],
+        my_id: int,
+        mx: float,
+        my: float,
+        mang: float,
+        scale: float,
+        shield_protects_bullet: bool,
+    ) -> float:
+        fx, fy = angle_to_vec(mang)
+        max_pen = 0.0
+        if not shield_protects_bullet:
+            for b in obs.get("bullets") or []:
+                if int(b.get("owner", -1)) != my_id:
+                    continue
+                rx = float(b["x"]) - mx
+                ry = float(b["y"]) - my
+                fwd_d = rx * fx + ry * fy
+                if 0.0 < fwd_d < 0.44 * scale:
+                    side_d = abs(rx * (-fy) + ry * fx)
+                    if side_d < 0.26 * scale:
+                        vx, vy = float(b.get("vx", 0.0)), float(b.get("vy", 0.0))
+                        if vx * fx + vy * fy > 0.0:
+                            if 160.0 > max_pen:
+                                max_pen = 160.0
+        for p in obs.get("projectiles") or []:
+            if int(p.get("owner", -1)) != my_id:
+                continue
+            kind = str(p.get("kind", ""))
+            if kind not in ("frag", "gatling", "homing"):
+                continue
+            rx = float(p["x"]) - mx
+            ry = float(p["y"]) - my
+            fwd_d = rx * fx + ry * fy
+            clear_d = 0.48 * scale if kind == "homing" else 0.44 * scale
+            if 0.0 < fwd_d < clear_d:
+                side_d = abs(rx * (-fy) + ry * fx)
+                if side_d < 0.26 * scale:
+                    vx, vy = float(p.get("vx", 0.0)), float(p.get("vy", 0.0))
+                    if vx * fx + vy * fy > 0.0:
+                        if 175.0 > max_pen:
+                            max_pen = 175.0
+        return max_pen
+
     def _select_best_motion(
         self,
         maze: MazeMap,
@@ -1605,6 +1652,7 @@ class Master4399Bot:
         hull_r: float,
         prefer_reverse_aim: bool = False,
         allies: list[dict[str, Any]] | None = None,
+        own_ahead_pen: float = 0.0,
     ) -> tuple[bool, bool, bool, bool, float]:
         """评估 9 种基础机动组合，返回 (fwd, bwd, left, right, current_danger)。"""
         scale = maze.scale
@@ -1692,8 +1740,11 @@ class Master4399Bot:
                     else:
                         sx, sy = nx, ny
                 if has_any_threat:
-                    d_t = self._eval_pose_danger(sx, sy, t, dynamic, static_lines, static_circles)
+                    d_t = self._eval_pose_danger(sx, sy, t - 1, dynamic, static_lines, static_circles)
                     cost += d_t * (1.30 if t <= 3 else 0.80)
+
+            if own_ahead_pen > 0.0 and mv > 0:
+                cost += own_ahead_pen
 
             # 延长检查（假设停驻在终点）防止刚走出一步又撞上弹幕
             if has_any_threat:
@@ -1845,13 +1896,20 @@ class Master4399Bot:
                         cand_set.add(nb2)
                 best_cx, best_cy = maze.cell_center(my_c)
                 best_c_score = 1e18
+                has_live_frags = any(
+                    p.get("kind") == "fragment" and p.get("armed", True)
+                    for p in (obs.get("projectiles") or [])
+                )
                 for c_idx in cand_set:
                     ccx, ccy = maze.cell_center(c_idx)
                     cd = 0.0
-                    for t_chk in (4, 8, 12, 16, 20, 24):
+                    for t_chk in (0, 2, 4, 8, 12, 16, 20, 24):
                         cd += self._eval_pose_danger(ccx, ccy, t_chk, dynamic, static_lines, static_circles)
                     deg = len(maze.adj[c_idx])
-                    deg_pen = 140.0 if deg <= 1 else (-28.0 if deg >= 3 else 0.0)
+                    if has_live_frags and cd < 1.0:
+                        deg_pen = 0.0
+                    else:
+                        deg_pen = 140.0 if deg <= 1 else (-28.0 if deg >= 3 else 0.0)
                     dist_pen = math.hypot(ccx - mx, ccy - my) * 0.08
                     sc = cd + deg_pen + dist_pen
                     if sc < best_c_score:
@@ -1862,9 +1920,10 @@ class Master4399Bot:
                     best_cx, best_cy, _ = self._choose_nav_waypoint(
                         maze, mx, my, best_cx, best_cy, pad=hull_r * 0.90
                     )
+            own_ahead_pen = self._own_ahead_fwd_penalty(obs, my_id, mx, my, mang, scale, False)
             fwd, bwd, left, right, _ = self._select_best_motion(
                 maze, mx, my, mang, best_cx, best_cy, None, False, dynamic, static_lines, static_circles, hull_r,
-                allies=allies,
+                allies=allies, own_ahead_pen=own_ahead_pen,
             )
             return self._commit(fwd, bwd, left, right, False, "胜利倒计时避弹保命!")
 
@@ -2149,7 +2208,7 @@ class Master4399Bot:
                     maze, mx, my, mang, ex, ey, enemy_hit_r * 0.95, self_hit_r, 9.5 * scale, 3, False, 2.2,
                     allies=allies, ally_r=ally_hit_r,
                 )
-                if cur_ok and not aimer_hits_ally:
+                if cur_ok and not aimer_hits_self and not aimer_hits_ally:
                     want_fire = True
                     prefer_stand_aim = True
                     aim_angle = mang
@@ -2622,7 +2681,8 @@ class Master4399Bot:
                     thought = "避让队友火力"
 
         # ============ 9 动作避险与平滑移动求解 ============
-        low_danger_1 = self._eval_pose_danger(mx, my, 1, dynamic, static_lines, static_circles) < 40.0
+        low_danger_1 = self._eval_pose_danger(mx, my, 0, dynamic, static_lines, static_circles) < 40.0
+        own_ahead_pen = self._own_ahead_fwd_penalty(obs, my_id, mx, my, mang, scale, has_shield)
         fwd, bwd, left, right, now_danger = self._select_best_motion(
             maze,
             mx,
@@ -2638,6 +2698,7 @@ class Master4399Bot:
             hull_r,
             prefer_reverse_aim=prefer_reverse_aim and low_danger_1,
             allies=allies,
+            own_ahead_pen=own_ahead_pen,
         )
 
         if now_danger > 55.0 and not want_fire:
@@ -2645,6 +2706,24 @@ class Master4399Bot:
 
         # ============ 上升沿开火与地雷/子弹节拍记录 ============
         fire_cmd = want_fire if hold_fire else (want_fire and not self.prev_fire)
+        # 发弹当帧物理护栏：tank.advance 先于 Bullet::fire 执行，绝不边前进边射弹追撞炮口！
+        if fire_cmd and toro_phase is None:
+            is_frag_det = weapon == "frag" and self._get_my_frag(me, obs, my_id) is not None
+            if weapon == "laser":
+                if now_danger <= 50.0:
+                    fwd = False
+                    bwd = False
+                    left = False
+                    right = False
+            elif weapon in ("bullet", "frag", "homing") and not is_frag_det:
+                if not (weapon == "bullet" and has_shield):
+                    if now_danger <= 50.0:
+                        fwd = False
+                        if now_danger <= 35.0 and weapon == "bullet":
+                            left = False
+                            right = False
+                    elif fwd:
+                        fire_cmd = False
         if fire_cmd:
             if weapon == "mine":
                 fx, fy = angle_to_vec(mang)
