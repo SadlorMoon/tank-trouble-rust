@@ -31,6 +31,8 @@ OPTIONS:
   --start-weapon <SLOT>:<W>   Repeatable: bullet|laser|frag|gatling|homing|remote|rc_missile|death_ray|mine
   --start-equip <SLOT>:<E>    Repeatable: shield|el_toro|none
   --brawl-shield              Enable omnidirectional 2-hit Brawl Shield (blocks any lethal weapon)
+  --spread-spawns             Spread initial tank spawns maximally across maze cells
+  --team-2v2                  Enable 2v2 team mode (requires 4 bots: slots 0&1 Red vs slots 2&3 Blue)
   --spawn-crate-at-start      Attempt to spawn one crate at tick 0 of each round
   --replay <PATH>             Save .ttrep v1 replay (round 1 if --rounds 1, else most action-packed round)
   --telemetry <PATH>          Write full JSON TelemetryReport to file
@@ -194,6 +196,12 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--brawl-shield" => {
                 config.brawl_shield = true;
+            }
+            "--spread-spawns" => {
+                config.spread_spawns = true;
+            }
+            "--team-2v2" => {
+                config.team_2v2 = true;
             }
             "--spawn-crate-at-start" => {
                 config.spawn_crate_at_start = true;

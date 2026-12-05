@@ -83,6 +83,8 @@ pub struct ArenaConfig {
     pub start_weapons: Vec<(TankId, WeaponKind)>,
     pub start_equips: Vec<(TankId, Option<EquipmentKind>)>,
     pub brawl_shield: bool,
+    pub spread_spawns: bool,
+    pub team_2v2: bool,
     pub spawn_crate_at_start: bool,
     pub replay_path: Option<PathBuf>,
     pub telemetry_path: Option<PathBuf>,
@@ -105,6 +107,8 @@ impl Default for ArenaConfig {
             start_weapons: Vec::new(),
             start_equips: Vec::new(),
             brawl_shield: false,
+            spread_spawns: false,
+            team_2v2: false,
             spawn_crate_at_start: false,
             replay_path: None,
             telemetry_path: None,
@@ -551,12 +555,23 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
         let round_number = (round_idx + 1) as u64;
         let round_seed = config.seed.wrapping_add(round_idx as u64);
 
-        let mut battle = Battle::new_random_round_with_options(
-            tank_count,
-            options,
-            config.fixed_maze,
-            round_seed,
-        )
+        let mut battle = if config.team_2v2 || config.spread_spawns {
+            Battle::new_configured_round(
+                tank_count,
+                options,
+                config.fixed_maze,
+                round_seed,
+                config.spread_spawns,
+                config.team_2v2,
+            )
+        } else {
+            Battle::new_random_round_with_options(
+                tank_count,
+                options,
+                config.fixed_maze,
+                round_seed,
+            )
+        }
         .map_err(|e| format!("failed to build round {round_number}: {e}"))?;
         if config.brawl_shield {
             battle.set_brawl_shield(true);

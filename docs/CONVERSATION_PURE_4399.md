@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 2901 条步骤事件）
-> 完整无截断渲染：66 轮用户输入，564 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 2958 条步骤事件）
+> 完整无截断渲染：67 轮用户输入，574 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -4558,3 +4558,84 @@ ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEd0QO7lTTXYvgGriaSdo0ndxcYB3wZun8wtNBSO6eHr
 ### Assistant #564 (2026-12-05T11:34:44Z)
 
 两张桌面端 `1280×720` 菜单与右侧快捷栏预览图视觉验收通过：字体清晰无缺字、居中战场零挤压，4 标签浮窗与网页端风格和交互完全一致。我现在执行推送前强制步骤——同步完整对话记录、做密钥安全检查，然后提交并推送到远端。
+
+### Assistant #565 (2026-12-05T11:35:43Z)
+
+全部四项已经落地、实测通过并推送到 `origin/main`（commit `2a79800`），新版服务端也已在 `0.0.0.0:11111` 恢复在线运行：
+
+### 1. 实时对局数据记录与查询（联机 + 本地全覆盖）
+- 新增 [telemetry.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_server/src/telemetry.rs) 并在 [http.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_server/src/http.rs)、[lib.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_server/src/lib.rs)、[room.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_server/src/room.rs) 接入：
+  - `GET /api/stats`：实时查看在线 WebSocket 客户端数、活跃房间、每个座位/AI 的实时分数、回合数、以及最近对局记录。
+  - `POST /api/telemetry`：[app.js](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/app.js) 在本地 WASM 模式每回合结束时通过 `navigator.sendBeacon` 静默上报本局模式/比分/胜者/设备类型；服务端联机房也会自动记录每回合结果。
+  - 所有记录按 JSONL 持久化到 `logs/matches.jsonl`（已加入 [.gitignore](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/.gitignore)，不会污染仓库）。
+
+### 2. 8 人大乱斗严重掉帧修复（服务端 + 渲染端双管齐下）
+- **服务端根因修复**（[room.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_server/src/room.rs)）：原来 8 人混战时 7 个 Python Bot 是串行阻塞调用的（总耗时 > 70ms 直接打穿 40ms/tick 预算）。现改为每槽独立后台工作线程 `AsyncServerBot`，每 tick 并行派发给所有**存活** Bot、跳过已击毁坦克，并统一在 `28ms` 共享截止时间内回收结果（偶发超时复用上帧输入），实测 1P + 7 路 Python Bot 护盾乱斗连打 R1–R6 稳定流畅、零不同步。
+- **渲染端热路径优化**（[vfx4399.js](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/vfx4399.js)、[app.js](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/app.js)）：
+  - 护盾圆盘与内部能量波全部改为离线缓存精灵（`shieldBaseCache` / `shieldWaveCache`），将每帧最多 16 次 `createRadialGradient` 降为 **0 次**，质感完全一致。
+  - 重写火花渲染循环：去掉每颗火花一次 `ctx.save()/restore()`、`Math.atan2` 与字符串拼接。
+  - 5~8 人混战自动启用动态粒子预算（烟雾上限 220、火花上限 160、履带尘隔帧减半、护盾受击火花 20 颗），1v1–4P 仍保持 100% 原版全量粒子。
+  - 消除每帧 `canvas.clientWidth` 强制布局读取（改为 `ResizeObserver` 脏标记），并缓存名牌 `measureText()` 宽度。
+
+### 3. 手机发烫缓解（重点针对华为 Mate 60 Pro 等高刷高 DPR 机型）
+- [style.css](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/style.css)：在移动端（`@media (pointer: coarse), (max-width: 900px)` 与 `body.force-landscape`）彻底关闭十余处盖在画布上的 `backdrop-filter: blur(...)`，改用清爽高透纯白底，大幅降低移动 GPU 合成器每帧全屏模糊功耗。
+- [app.js](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/app.js)：移动端 Canvas DPR 上限收至 `1.5`（桌面端 `2.0`，在 3x 屏手机上像素着色量直接下降约 2.8 倍），且移动端默认帧率档位改为 `60Hz`（仍可在设置里随时切 `90Hz / 120Hz / Auto` 并记住你的偏好）。
+
+### 4. 网页端侧边栏 + 4 标签悬浮菜单完整移植到桌面端
+- 升级了 [menus.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/menus.rs)、[main.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/main.rs)、[render.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/render.rs)、[input.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/input.rs) 及 [menus_preview.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/examples/menus_preview.rs)：
+  - **纯正 4399 亮色街机风格 + 动态按需字体缓存**（任意中英文 Bot 名、回放名都不会缺字），悬浮弹窗盖在全屏居中战场之上，**永不挤压画面**。
+  - **常驻右侧快捷操作栏**：`菜单/关闭`、`1v1选敌`、`重开`、`乱斗:开`、`刷箱`、`音效`、`帧率(Auto/120/90/60/25Hz)`、`设置`，全程支持鼠标悬停与点击。
+  - **4 标签悬浮菜单**：
+    1. **原版 1v1**：点选 5 大 AI（`Laika` / `Master4399` / `Sniper` / `Rusher` / `Trapper`）+ 经典/护盾乱斗 + 10×7 大迷宫。
+    2. **多人/乱斗**：2~6P FFA / 2v2 自定义 Bot 阵容点选、5 套快捷阵容（含双人同屏、4P 全明星、2v2 巅峰、3v3 大地图）+ **10 键武器/装备实时测试条**。
+    3. **对战设置**：完整保留武器池开关、弹数/箱子/平滑碰撞/随机开局/帧率/轨迹/名牌/音效设置。
+    4. **回放工坊**：自动扫描 `sample_replays/*.ttrep`，点选即可在桌面端内直接播放、拖进度条与残局接管。
+- 验证通过：`tank_server` 8 项测试、`tank_debug_app` 130 项测试全部通过，Release 二进制均已编译完成；桌面端双页 `1280×720` 渲染预览见 [desktop_menu_preview.png](file:///C:/Users/Administrator/.gemini/antigravity/brain/229e06ff-3ead-4a17-8d0b-a38d4bb696aa/scratch/desktop_menu_preview.png) 与 [desktop_menu_tab2_preview.png](file:///C:/Users/Administrator/.gemini/antigravity/brain/229e06ff-3ead-4a17-8d0b-a38d4bb696aa/scratch/desktop_menu_tab2_preview.png)。
+
+> 如果你们现在想继续在 `192.168.10.105:5555` 的 Redroid 上抓 Android 实机帧率或功耗日志，直接告诉我一声我就连上去测！
+
+## User #67 (2026-12-05T12:15:44Z)
+
+现在SDK完善了吗，没完善就完善，完善了就给我提示词我让另一个开始训练bot并通过和我们的5个bot对战来自迭代，用什么语言可以达到最强性能
+
+### Assistant #566 (2026-12-05T12:15:45Z)
+
+我先核查一下仓库里现有的 Bot SDK 协议、竞技场评测工具（`tank_arena`）、高速训练环境（如 VecEnv / Rust 原生接口）以及现有文档，确认还有没有缺口，再给你最准确的完善方案、语言选型建议和可直接交给另一个 Agent 跑自博弈迭代的完整提示词。
+
+### Assistant #567 (2026-12-05T12:16:08Z)
+
+我发现了几个非常关键的 SDK 缺口（例如 `docs/BOT_SDK_4399_指南.md` 里的 CLI 示例参数还是旧版 `--p0/--p1`，与真实 `tank_arena` 的 `--bot` 参数不一致，而且缺少专门针对 5 大 Bot 的并行一键自迭代考场脚本）。我再核查一下 `protocol.rs`、`runner.rs` 与 `tank_arena.exe` 的现状，然后一口气把 SDK 补全到生产级。
+
+### Assistant #568 (2026-12-05T12:16:26Z)
+
+我已定位到 SDK 的 4 项具体补强点，现在直接完善到生产级：
+1. 在 `tank_arena` 协议补充 `brawl_shield` 观测字段，并在 CLI 补齐 `--team-2v2` / `--spread-spawns`；
+2. 新增原生高性能 Rust Bot 官方模板（`crates/tank_arena/examples/starter_rust_bot.rs`，零额外配置直接复用 `TickObservation`/`BotAction` 强类型协议）；
+3. 新增多核并行 5 大 Bot 一键镜像考场 `tools/eval_gauntlet.py`（一次对阵 `Laika / Master4399 / Sniper / Rusher / Trapper`，自动输出胜率、单帧耗时、综合评分与最惨败局死因解剖）；
+4. 修正并更新 `docs/BOT_SDK_4399_指南.md` 中的旧版 CLI 参数与最新协议字段。
+
+先读取 `protocol.rs` 与 `runner.rs` 对应位置准备修改。
+
+### Assistant #569 (2026-12-05T12:17:25Z)
+
+`tank_arena` 的协议与 CLI 增强已完成，接下来创建官方高性能原生 Rust Bot 模板（`crates/tank_arena/examples/starter_rust_bot.rs`）和多核并行 5 大 Bot 一键镜像自迭代考场（`tools/eval_gauntlet.py`）。
+
+### Assistant #570 (2026-12-05T12:18:42Z)
+
+`starter_rust_bot.rs` 和并行 5 大 Bot 考场 `tools/eval_gauntlet.py` 已创建完毕，现在更新 `docs/BOT_SDK_4399_指南.md` 修正旧版 CLI 参数并补齐新协议/考场文档，同时编译测试 `tank_arena` 与原生 Rust 模板。
+
+### Assistant #571 (2026-12-05T12:19:48Z)
+
+`docs/BOT_SDK_4399_指南.md` 已同步更新，`tank_arena` 单元测试和 Release 编译（含 `starter_rust_bot.exe`）正在后台进行，完成后我立刻跑一次 5 大 Bot 并行考场冒烟实测再推送。
+
+### Assistant #572 (2026-12-05T12:20:32Z)
+
+`tank_arena` 全部 6 项测试已通过，正在编译 Release 版 `tank_arena.exe` 与原生 Rust Bot 模板 `starter_rust_bot.exe`。
+
+### Assistant #573 (2026-12-05T12:21:15Z)
+
+`tank_arena.exe` 和原生 Rust 模板 `starter_rust_bot.exe` 已零警告编完，现在直接跑一遍 `tools/eval_gauntlet.py`（并行 5 大 Bot 镜像考场冒烟实测）验证整条自迭代链路与 Rust 单帧延迟。
+
+### Assistant #574 (2026-12-05T12:21:29Z)
+
+冒烟实测非常惊艳：原生 Rust 模板对阵全部 5 大 Bot 的 10 局镜像赛 **仅用 `0.9 秒`** 跑完，平均单帧延迟低至 **`0.12 ~ 0.18 ms`**，`Death Autopsy` 和最惨败局 `.ttrep` 回放也一次生成成功。我现在同步对话记录、做密钥扫描并推送 SDK 升级到 `origin/main`。

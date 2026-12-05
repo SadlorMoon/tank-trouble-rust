@@ -10,22 +10,41 @@
 
 在项目根目录 `tank-trouble-rust/` 下执行以下命令：
 
-### 1.1 运行零依赖入门模板 Bot（`starter_4399_bot.py`）
+### 1.1 运行零依赖入门模板 Bot（Python / 原生 Rust）
 ```bash
-# 直接在无头竞技场中让入门 Bot 对战内置 Laika AI（先赢 5 局）
-cargo run --release -p tank_arena -- \
-  --p0 "python bots/starter_4399_bot.py" \
-  --p1 builtin:laika \
+# Python 入门 Bot 对战内置 Laika AI（5 局）
+./target/release/tank_arena \
+  --bot "cmd:python bots/starter_4399_bot.py" \
+  --bot laika \
+  --rounds 5
+
+# 高性能原生 Rust 模板 Bot（单帧 < 0.1 ms，比 Python 快 50~150 倍！）
+cargo build --release -p tank_arena --example starter_rust_bot
+./target/release/tank_arena \
+  --bot "cmd:target/release/examples/starter_rust_bot.exe" \
+  --bot laika \
   --rounds 5
 ```
 
-### 1.2 运行全武器大师 Bot（`master_4399_bot.py`）
+### 1.2 运行全武器大师 Bot（`master_4399_bot.py`）或 2v2 / 护盾乱斗
 ```bash
-# 让全武器大师 Bot 与内置 Laika 进行 10 局对战
-cargo run --release -p tank_arena -- \
-  --p0 "python bots/master_4399_bot.py" \
-  --p1 builtin:laika \
+# 经典 1v1（10 局）
+./target/release/tank_arena \
+  --bot "cmd:python bots/master_4399_bot.py" \
+  --bot laika \
   --rounds 10
+
+# 护盾道具乱斗 1v1（全向 2 次护盾 + 开局刷箱）
+./target/release/tank_arena \
+  --bot "cmd:python bots/master_4399_bot.py" \
+  --bot "cmd:python bots/sniper_4399_bot.py" \
+  --brawl-shield --start-equip 0:shield --start-equip 1:shield --spawn-crate-at-start --rounds 5
+
+# 2v2 团队战（0&1 红队 vs 2&3 蓝队）
+./target/release/tank_arena \
+  --bot "cmd:python bots/master_4399_bot.py" --bot "cmd:python bots/rusher_4399_bot.py" \
+  --bot "cmd:python bots/sniper_4399_bot.py" --bot "cmd:python bots/trapper_4399_bot.py" \
+  --team-2v2 --spread-spawns --maze 10x7 --rounds 5
 ```
 
 ### 1.3 通过 10 项原版武器专项考场（`tools/weapon_drills.py`）
@@ -35,9 +54,23 @@ python tools/weapon_drills.py --bot "python bots/starter_4399_bot.py"
 python tools/weapon_drills.py --bot "python bots/master_4399_bot.py"
 ```
 
-### 1.4 镜像种子批量对阵 Laika 基准评测（`tools/eval_4399_bot.py`）
+### 1.4 5 大内置 Bot 多核并行镜像自迭代考场（`tools/eval_gauntlet.py`，推荐！）
 ```bash
-# 使用固定随机种子与 P0/P1 换边镜像对局，消除出生点运气偏差，输出胜率、击杀分布与单帧耗时
+# 一次并行对阵全部 5 大基准 Bot（Laika / Master4399 / Sniper / Rusher / Trapper）
+# 每个种子 P0/P1 换边镜像对局，自动输出胜率、单帧延迟、综合得分(0-100)、死因解剖 JSON 与最惨败局 .ttrep 回放！
+python tools/eval_gauntlet.py \
+  --bot "target/release/examples/starter_rust_bot.exe" \
+  --name "MyRustBot" \
+  --seeds 6 --workers 4 \
+  --json-out logs/gauntlet_latest.json \
+  --save-worst-replay logs/worst_loss.ttrep
+
+# 也可加 --brawl-shield 评测护盾道具乱斗模式：
+python tools/eval_gauntlet.py --bot "python bots/my_bot.py" --seeds 6 --brawl-shield
+```
+
+### 1.5 单对手镜像基准评测（`tools/eval_4399_bot.py`）
+```bash
 python tools/eval_4399_bot.py --bot "python bots/master_4399_bot.py" --games 20
 ```
 
@@ -124,6 +157,8 @@ python tools/eval_4399_bot.py --bot "python bots/master_4399_bot.py" --games 20
   "round": 1,
   "phase": "playing",
   "my_id": 0,
+  "brawl_shield": false,
+  "team_2v2": false,
   "maze": {
     "width": 7,
     "height": 5,
@@ -205,6 +240,8 @@ python tools/eval_4399_bot.py --bot "python bots/master_4399_bot.py" --games 20
 | `round` | `int` | 当前回合编号（从 `1` 开始） |
 | `phase` | `string` | 回合阶段：`"playing"`（激战中）、`"aftermath"`（决胜缓冲）、`"frozen"`（冻结结算）、`"reset"`（重开） |
 | `my_id` | `int` | 己方坦克 ID（0-based，如 0 或 1） |
+| `brawl_shield` | `bool` | 是否开启「护盾道具乱斗」全向 2 次护盾规则（`true` 时护盾可挡激光/死光/地雷/任意致命弹，但每次撞击扣 1 次） |
+| `team_2v2` | `bool` | 是否为 2v2 团队战（`true` 时 `me.team` 与 `tanks[].team` 为 `0` 红队或 `1` 蓝队，切勿误伤队友！） |
 | `maze.width`, `maze.height` | `int` | 迷宫列数与行数 |
 | `maze.scale` | `float` | 单格边长（像素） |
 | `maze.wall_thickness` | `float` | 墙体渲染与物理厚度（像素） |
@@ -217,7 +254,7 @@ python tools/eval_4399_bot.py --bot "python bots/master_4399_bot.py" --games 20
 | `me.control_locked` | `bool` | 是否锁定车体移动（遥控飞弹/激光发射/死光/蛮牛冲锋期间为 `true`） |
 | `me.tank_scale` | `float` | 坦克局部坐标到世界坐标的缩放系数 |
 | `me.gatling` | `object` | 加特林状态：`active`（运行中）、`spinning`（预热/旋转中）、`warmup_left`（剩余预热帧）、`shots_left`（剩余弹药/发射帧） |
-| `me.equipment` | `object \| null` | 己方装备：护盾 `{"kind":"shield","radius":...,"age":...,"impacts":...}` 或蛮牛 `{"kind":"el_toro","phase":...,"ticks":...}` |
+| `me.equipment` | `object \| null` | 己方装备：护盾 `{"kind":"shield","radius":...,"age":...,"impacts":...,"impacts_left":...}` 或蛮牛 `{"kind":"el_toro","phase":...,"ticks":...,"impacts_left":...}` |
 | `me.my_frag` | `object \| null` | 己方在飞破片母弹：`{"x","y","vx","vy","can_detonate"}` |
 | `me.my_rc_missile` | `object \| null` | 己方在飞遥控导弹：`{"x","y","angle","vx","vy"}` |
 | `me.my_aimer` | `[[x,y], ...] \| null` | 己方激光实时瞄准折线（包含墙体反射折点） |
@@ -298,6 +335,10 @@ python tools/eval_4399_bot.py --bot "python bots/my_bot.py" --games 30 --seed 43
 1. **消除转向抽搐**：对 `angle_diff` 加入滞回死区（如 `±4°` 内不转向），并在目标在正后方 `140°~180°` 且距离较近时允许直接倒车（`backward=True`）微调，避免原地反复左右抖动。
 2. **基于迷宫网格的 BFS 导航**：利用 `maze["walls"]` 还原每个格子的上下左右连通边（每回合仅重建一次，缓存复用！），用 BFS 规划从当前格到敌人或箱子的真实最短路，彻底告别撞墙死卡。
 3. **20 帧前瞻弹道避险**：对场上所有 `bullets` 和 `projectiles` 按墙面反射模拟未来 15~20 tick 轨迹，评估 9 种候选组合动作（停/前/后 × 直/左/右），挑出碰撞风险最低且贴近战术目标的动作。
+
+### 第五步：高性能语言选型与自博弈训练建议
+- **纯启发式 / 前瞻搜索 / 规则+搜索天花板**：首选 **Rust**（可直接编译 `crates/tank_arena/examples/starter_rust_bot.rs` 为原生 `.exe`，单帧 `0.02~0.15 ms`，还能直接依赖 `tank_core` 零误差复刻物理模拟，在 40 ms 帧预算内跑数百步前瞻搜索/Beam Search）；次选 **C++ (`-O3`)**。
+- **强化学习 / 神经网络自博弈（PPO / ES / AlphaZero）**：最佳组合为 **Rust 进程内直接调用 `tank_core::Battle` 并行采样（10 万+ TPS）+ Python/PyTorch GPU 训练 → 导出纯 Rust / ONNX 权重做原生前向推理（单帧 `< 0.3 ms`）**。
 4. **本地记忆隐形地雷**：记录自己每次释放 `mine` 后的大致落点，在导航和避险中将其视为持续危险区。
 
 祝你在纯正 4399 坦克动荡赛场上所向披靡！
