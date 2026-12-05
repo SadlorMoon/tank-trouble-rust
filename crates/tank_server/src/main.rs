@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::env;
+use std::path::{Path, PathBuf};
 use std::process;
 
 use tank_server::{run_server, ServerConfig};
@@ -10,13 +11,14 @@ use tank_server::{run_server, ServerConfig};
 fn print_help() {
     let defaults = ServerConfig::default();
     println!(
-        "tank_server — Pure 4399 TankTrouble 25Hz authoritative WebSocket server\n\n\
+        "tank_server — Pure 4399 TankTrouble unified HTTP + 25Hz WebSocket server\n\n\
          USAGE:\n\
          \ttank_server [OPTIONS]\n\n\
          OPTIONS:\n\
-         \t--bind <addr>       WebSocket listen address (default: {})\n\
+         \t--bind <addr>       HTTP & WebSocket listen address (default: {})\n\
          \t--max-rooms <N>     Maximum concurrent rooms (default: {})\n\
          \t--tick-hz <N>       Authoritative simulation tick rate in Hz (default: {})\n\
+         \t--web-dir <path>    Serve web/mobile client files from directory (auto: ./web if index.html exists)\n\
          \t-h, --help          Print this help message",
         defaults.bind_addr, defaults.max_rooms, defaults.tick_hz
     );
@@ -58,6 +60,12 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<ServerCo
                 }
                 cfg.tick_hz = parsed;
             }
+            "--web-dir" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--web-dir requires a directory path".to_string())?;
+                cfg.web_dir = Some(PathBuf::from(val));
+            }
             other => {
                 return Err(format!("unknown argument: {other} (use --help for usage)"));
             }
@@ -68,7 +76,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<ServerCo
 
 #[tokio::main]
 async fn main() {
-    let config = match parse_args(env::args().skip(1)) {
+    let mut config = match parse_args(env::args().skip(1)) {
         Ok(Some(cfg)) => cfg,
         Ok(None) => {
             print_help();
@@ -79,6 +87,10 @@ async fn main() {
             process::exit(2);
         }
     };
+
+    if config.web_dir.is_none() && Path::new("web").join("index.html").is_file() {
+        config.web_dir = Some(PathBuf::from("web"));
+    }
 
     if let Err(err) = run_server(config).await {
         eprintln!("server error: {err}");
@@ -98,24 +110,36 @@ mod tests {
                 bind_addr: "0.0.0.0:18080".to_string(),
                 max_rooms: 64,
                 tick_hz: 25,
+                web_dir: None,
             })
         );
         assert_eq!(
             parse_args(
-                ["--bind", "127.0.0.1:9999", "--max-rooms", "16", "--tick-hz", "50"]
-                    .into_iter()
-                    .map(String::from)
+                [
+                    "--bind",
+                    "127.0.0.1:9999",
+                    "--max-rooms",
+                    "16",
+                    "--tick-hz",
+                    "50",
+                    "--web-dir",
+                    "web",
+                ]
+                .into_iter()
+                .map(String::from)
             )
             .unwrap(),
             Some(ServerConfig {
                 bind_addr: "127.0.0.1:9999".to_string(),
                 max_rooms: 16,
                 tick_hz: 50,
+                web_dir: Some(PathBuf::from("web")),
             })
         );
         assert_eq!(parse_args(["--help".to_string()]).unwrap(), None);
         assert_eq!(parse_args(["-h".to_string()]).unwrap(), None);
         assert!(parse_args(["--tick-hz".to_string(), "0".to_string()]).is_err());
+        assert!(parse_args(["--web-dir".to_string()]).is_err());
         assert!(parse_args(["--unknown".to_string()]).is_err());
     }
 }

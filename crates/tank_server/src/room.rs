@@ -5,7 +5,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tank_ai::{LaikaBot, WorldThreats};
-use tank_core::{Battle, CrateSettings, Hit, RenderSnapshot, TankInput, MAX_TANKS};
+use tank_core::{
+    Battle, CrateSettings, EquipmentKind, GameRng, Hit, MazeOptions, RenderSnapshot, RoundPhase,
+    SplitMix64, TankInput, WeaponKind, MAX_TANKS,
+};
 use tank_net::{
     decode_input_byte, encode_input_byte, ClientMsg, HostAction, LobbySeat, MatchStartInfo,
     RoomConfig, SeatRole, ServerMsg, TickFrame,
@@ -17,6 +20,16 @@ const CHECKSUM_INTERVAL_TICKS: u64 = 25;
 const CHECKSUM_RING_CAPACITY: usize = 64;
 /// Keep an active match alive with zero connected humans for 120 seconds before reaping.
 const EMPTY_MATCH_IDLE_SECS: u64 = 120;
+const BRAWL_CRATE_INTERVAL_TICKS: u64 = 50;
+const BRAWL_SPECIAL_WEAPONS: [WeaponKind; 7] = [
+    WeaponKind::Laser,
+    WeaponKind::Frag,
+    WeaponKind::Gatling,
+    WeaponKind::Homing,
+    WeaponKind::DeathRay,
+    WeaponKind::Mine,
+    WeaponKind::RcMissile,
+];
 
 #[derive(Clone, Debug)]
 pub(crate) enum OutboundFrame {
@@ -107,8 +120,13 @@ struct ConnectedClient {
 struct ActiveMatch {
     seed: u64,
     tank_count: usize,
+    fixed_maze: Option<MazeOptions>,
     options: tank_core::BattleOptions,
     seat_names: Vec<String>,
+    brawl_mode: bool,
+    spread_spawns: bool,
+    team_2v2: bool,
+    next_brawl_crate_tick: u64,
     battle: Battle,
     snapshot: RenderSnapshot,
     world_threats: WorldThreats,
@@ -135,14 +153,25 @@ impl ActiveMatch {
             .find_map(|&(t, sum)| (t == tick).then_some(sum))
     }
 
+    fn apply_brawl_loadout(&mut self) {
+        apply_brawl_round_loadout(&mut self.battle, self.seed, &mut self.laika_bots);
+        self.next_brawl_crate_tick = self
+            .battle
+            .tick()
+            .saturating_add(BRAWL_CRATE_INTERVAL_TICKS);
+    }
+
     fn match_start_info(&self, your_slot: Option<u8>) -> MatchStartInfo {
         MatchStartInfo {
             seed: self.seed,
             tank_count: self.tank_count as u8,
-            fixed_maze: None,
+            fixed_maze: self.fixed_maze,
             options: self.options,
             seat_names: self.seat_names.clone(),
             your_slot,
+            brawl_mode: self.brawl_mode,
+            spread_spawns: self.spread_spawns,
+            team_2v2: self.team_2v2,
         }
     }
 }
@@ -234,7 +263,7 @@ impl Room {
 
     /// Step one authoritative tick and return the encoded `ServerMsg::TickBroadcast` bytes.
     pub fn step_headless_tick(&mut self) -> Option<Vec<u8>> {
-        let frame = self.compute_next_tick_frame()?;
+        let (frame, _) = self.compute_next_tick_frame()?;
         Some(ServerMsg::TickBroadcast(frame).encode())
     }
 
@@ -613,7 +642,12 @@ impl Room {
                 let crate_max = raw_cfg.crate_max.min(10);
                 let sanitized_crate =
                     CrateSettings::new(usize::from(crate_max), raw_cfg.crate_interval_mult);
-                let requested_max = raw_cfg.max_tanks.clamp(2, MAX_TANKS as u8);
+                let requested_max = if raw_cfg.team_2v2 {
+                    raw_cfg.max_tanks.max(4)
+                } else {
+                    raw_cfg.max_tanks
+                }
+                .clamp(2, MAX_TANKS as u8);
 
                 // Never evict an occupied human/bot-bridge seat when shrinking max_tanks.
                 let min_required = self
@@ -634,6 +668,9 @@ impl Room {
                     use_smooth_collision: raw_cfg.use_smooth_collision,
                     crate_max,
                     crate_interval_mult: sanitized_crate.spawn_interval_multiplier(),
+                    brawl_mode: raw_cfg.brawl_mode,
+                    large_maze: raw_cfg.large_maze,
+                    team_2v2: raw_cfg.team_2v2,
                 };
 
                 let target_len = usize::from(self.config.max_tanks);
@@ -711,10 +748,16 @@ impl Room {
                     return;
                 }
 
-                // Auto-add 1 ServerLaika if only 1 human/bot seat is occupied so solo play works immediately.
+                // Auto-fill ServerLaika seats when solo (to 2) or 2v2 mode (to 4) so play starts immediately.
                 let occupied_count = self.seats.iter().filter(|s| s.occupied).count();
                 let mut lobby_dirty = false;
-                if occupied_count == 1 && self.add_laika_seat() {
+                if self.config.team_2v2 {
+                    while self.seats.iter().filter(|s| s.occupied).count() < 4
+                        && self.add_laika_seat()
+                    {
+                        lobby_dirty = true;
+                    }
+                } else if occupied_count == 1 && self.add_laika_seat() {
                     lobby_dirty = true;
                 }
                 if self.compact_occupied_seats() {
@@ -742,6 +785,13 @@ impl Room {
                         let _ = client.tx.try_send(OutboundFrame::from_msg(&msg));
                         let _ = cid;
                     }
+                    if active.brawl_mode {
+                        let snap = ServerMsg::StateSnapshot {
+                            tick: active.battle.tick(),
+                            state_bytes: active.battle.to_state_bytes(),
+                        };
+                        self.broadcast_msg(&snap);
+                    }
                 }
             }
             HostAction::RestartRound => {
@@ -764,6 +814,9 @@ impl Room {
                         },
                     );
                     return;
+                }
+                if active.brawl_mode {
+                    active.apply_brawl_loadout();
                 }
                 let tick = active.battle.tick();
                 let checksum = active.battle.state_checksum();
@@ -850,8 +903,24 @@ impl Room {
 
         let actual_seed = seed.unwrap_or_else(|| self.generate_seed());
         let options = self.config.to_battle_options();
-        let battle = Battle::new_random_round_with_options(tank_count, options, None, actual_seed)
-            .map_err(|e| format!("failed to create battle: {e}"))?;
+        let use_large_maze = self.config.large_maze || self.config.team_2v2;
+        let fixed_maze = use_large_maze.then_some(MazeOptions {
+            width: 10,
+            height: 7,
+            open_dead_ends: false,
+        });
+        let spread_spawns = use_large_maze;
+        let team_2v2 = self.config.team_2v2 && tank_count == 4;
+        let brawl_mode = self.config.brawl_mode;
+        let mut battle = Battle::new_configured_round(
+            tank_count,
+            options,
+            fixed_maze,
+            actual_seed,
+            spread_spawns,
+            team_2v2,
+        )
+        .map_err(|e| format!("failed to create battle: {e}"))?;
 
         let mut seat_names = Vec::with_capacity(tank_count);
         let mut laika_bots = Vec::with_capacity(tank_count);
@@ -870,6 +939,10 @@ impl Room {
             }
         }
 
+        if brawl_mode {
+            apply_brawl_round_loadout(&mut battle, actual_seed, &mut laika_bots);
+        }
+
         let snapshot = battle.snapshot();
         let initial_checksum = battle.state_checksum();
         let mut checksum_ring = VecDeque::with_capacity(CHECKSUM_RING_CAPACITY);
@@ -878,8 +951,13 @@ impl Room {
         self.active_match = Some(ActiveMatch {
             seed: actual_seed,
             tank_count,
+            fixed_maze,
             options,
             seat_names,
+            brawl_mode,
+            spread_spawns,
+            team_2v2,
+            next_brawl_crate_tick: battle.tick().saturating_add(BRAWL_CRATE_INTERVAL_TICKS),
             battle,
             snapshot,
             world_threats: WorldThreats::new(),
@@ -894,7 +972,7 @@ impl Room {
         Ok(())
     }
 
-    fn compute_next_tick_frame(&mut self) -> Option<TickFrame> {
+    fn compute_next_tick_frame(&mut self) -> Option<(TickFrame, bool)> {
         let active = self.active_match.as_mut()?;
         let tank_count = active.tank_count;
 
@@ -924,20 +1002,40 @@ impl Room {
             active.input_bytes_buf[slot] = byte;
         }
 
+        let prev_round = active.battle.round_number();
         let new_tick = active
             .battle
             .step_into(&active.inputs_buf, &mut active.hits_buf)
             .ok()?;
 
+        let mut broadcast_snapshot = false;
+        if active.brawl_mode {
+            if active.battle.round_number() != prev_round {
+                active.apply_brawl_loadout();
+                broadcast_snapshot = true;
+            } else if active.battle.phase() == RoundPhase::Playing
+                && new_tick >= active.next_brawl_crate_tick
+            {
+                if active.battle.debug_spawn_crate() {
+                    broadcast_snapshot = true;
+                }
+                active.next_brawl_crate_tick = new_tick.saturating_add(BRAWL_CRATE_INTERVAL_TICKS);
+            }
+        }
+
         let checksum = active.battle.state_checksum();
         active.record_checksum(new_tick, checksum);
-        let server_checksum = (new_tick % CHECKSUM_INTERVAL_TICKS == 0).then_some(checksum);
+        let server_checksum =
+            (!broadcast_snapshot && new_tick % CHECKSUM_INTERVAL_TICKS == 0).then_some(checksum);
 
-        Some(TickFrame {
-            tick: new_tick,
-            inputs: active.input_bytes_buf.clone(),
-            server_checksum,
-        })
+        Some((
+            TickFrame {
+                tick: new_tick,
+                inputs: active.input_bytes_buf.clone(),
+                server_checksum,
+            },
+            broadcast_snapshot,
+        ))
     }
 
     fn step_tick(&mut self) -> bool {
@@ -950,8 +1048,18 @@ impl Room {
             self.idle_match_ticks = 0;
         }
 
-        if let Some(frame) = self.compute_next_tick_frame() {
+        if let Some((frame, broadcast_snapshot)) = self.compute_next_tick_frame() {
+            let snap_tick = frame.tick;
             self.broadcast_msg(&ServerMsg::TickBroadcast(frame));
+            if broadcast_snapshot {
+                if let Some(active) = &self.active_match {
+                    let snap = ServerMsg::StateSnapshot {
+                        tick: snap_tick,
+                        state_bytes: active.battle.to_state_bytes(),
+                    };
+                    self.broadcast_msg(&snap);
+                }
+            }
         }
         true
     }
@@ -983,6 +1091,29 @@ impl Room {
             RoomCommand::Disconnect { client_id } => self.handle_disconnect(client_id),
         }
     }
+}
+
+fn apply_brawl_round_loadout(battle: &mut Battle, seed: u64, bots: &mut [Option<LaikaBot>]) {
+    battle.set_brawl_shield(true);
+    let round_seed = seed
+        ^ battle
+            .round_number()
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ 0x4399_B4A1_5EED_CAFE;
+    let mut rng = SplitMix64::new(round_seed);
+    let count = battle.tanks().len();
+    for id in 0..count {
+        if !battle.tanks().get(id).is_some_and(|t| t.is_alive()) {
+            continue;
+        }
+        let idx = rng.rand_int(BRAWL_SPECIAL_WEAPONS.len() as u32) as usize;
+        battle.debug_set_weapon(id, BRAWL_SPECIAL_WEAPONS[idx]);
+        battle.set_equipment(id, Some(EquipmentKind::Shield));
+        if let Some(Some(bot)) = bots.get_mut(id) {
+            bot.reset_loadout();
+        }
+    }
+    let _ = battle.debug_spawn_crate();
 }
 
 fn mix64(mut value: u64) -> u64 {

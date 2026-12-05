@@ -27,20 +27,36 @@ export const LAIKA_COLORS = {
   badge: '#333333',
 };
 
-export function isLaikaSlot(slot, aiMask = 0) {
+// Matches desktop crates/tank_debug_app/src/render/tank.rs player_for_mode() & spectator_hud.rs
+export const TEAM_2V2_PALETTE = [
+  { name: '红队1', hull: '#FF0000', turret: '#FF0000', body: '#AB1616', vecTurret: '#E61919', light: '#FF5353', shade: '#B01515', energy: '#EF4141', badge: '#E61919' },
+  { name: '红队2', hull: '#FF5A1F', turret: '#FF5A1F', body: '#C43B14', vecTurret: '#FF5A1F', light: '#FF9366', shade: '#A82E0C', energy: '#FF6B35', badge: '#FF6B35' },
+  { name: '蓝队1', hull: '#0000FF', turret: '#0000FF', body: '#173CB6', vecTurret: '#1A53FF', light: '#729BFF', shade: '#183CC5', energy: '#4E80EC', badge: '#1A53FF' },
+  { name: '蓝队2', hull: '#00A6CC', turret: '#00A6CC', body: '#007594', vecTurret: '#00A6CC', light: '#5EE6F5', shade: '#005E78', energy: '#1BC5E0', badge: '#0099CC' },
+];
+
+export function isLaikaSlot(slot, aiMask = 0, isTeam2v2 = false) {
+  if (isTeam2v2) return false;
   return slot === 1 && ((aiMask & (1 << 1)) !== 0);
 }
 
-export function getTeamColors(slot, aiMask = 0) {
-  if (isLaikaSlot(slot, aiMask)) {
+export function getTeamColors(slot, aiMask = 0, isTeam2v2 = false) {
+  if (isTeam2v2) {
+    const idx = Math.max(0, Number(slot) || 0) % TEAM_2V2_PALETTE.length;
+    return TEAM_2V2_PALETTE[idx];
+  }
+  if (isLaikaSlot(slot, aiMask, false)) {
     return LAIKA_COLORS;
   }
   const idx = Math.max(0, Number(slot) || 0) % TEAM_PALETTE.length;
   return TEAM_PALETTE[idx];
 }
 
-export function getTeamCacheKey(slot, aiMask = 0) {
-  if (isLaikaSlot(slot, aiMask)) return 'laika';
+export function getTeamCacheKey(slot, aiMask = 0, isTeam2v2 = false) {
+  if (isTeam2v2) {
+    return `t2v2_${Math.max(0, Number(slot) || 0) % TEAM_2V2_PALETTE.length}`;
+  }
+  if (isLaikaSlot(slot, aiMask, false)) return 'laika';
   return `p${Math.max(0, Number(slot) || 0) % TEAM_PALETTE.length}`;
 }
 
@@ -259,7 +275,7 @@ export class Sprites4399 {
    * Returns a cached offscreen Canvas with base tinted to exact 4399 team RGB + overlay composited on top.
    * Zero per-frame pixel manipulation at 120Hz.
    */
-  getTinted(prefix, slot, aiMask = 0, isChassis = false) {
+  getTinted(prefix, slot, aiMask = 0, isChassis = false, isTeam2v2 = false) {
     if (!this.enabled) return null;
     const baseEntry = this.rawImages.get(`${prefix}_base.png`);
     const overEntry = this.rawImages.get(`${prefix}_overlay.png`);
@@ -267,12 +283,12 @@ export class Sprites4399 {
       return null;
     }
 
-    const teamKey = getTeamCacheKey(slot, aiMask);
+    const teamKey = getTeamCacheKey(slot, aiMask, isTeam2v2);
     const cacheKey = `${prefix}|${isChassis ? 'H' : 'T'}|${teamKey}`;
     const cached = this.tintedCache.get(cacheKey);
     if (cached) return cached;
 
-    const colors = getTeamColors(slot, aiMask);
+    const colors = getTeamColors(slot, aiMask, isTeam2v2);
     const tintHex = isChassis ? colors.hull : colors.turret;
     const ppu = this.ppu;
 
@@ -336,23 +352,23 @@ export class Sprites4399 {
     return true;
   }
 
-  drawTank(ctx, ox, oy, x, y, angleDeg, tankScale, weapon, turretVariant, hasElToro, slot, aiMask, viewScale) {
+  drawTank(ctx, ox, oy, x, y, angleDeg, tankScale, weapon, turretVariant, hasElToro, slot, aiMask, viewScale, isTeam2v2 = false) {
     const weaponKey = normalizeWeaponKey(weapon);
-    const hull = this.getTinted('tank/hull', slot, aiMask, true);
+    const hull = this.getTinted('tank/hull', slot, aiMask, true, isTeam2v2);
 
     let turret = null;
     if (hasElToro) {
-      turret = this.getTinted('tank/turrets/el_toro', slot, aiMask, false);
+      turret = this.getTinted('tank/turrets/el_toro', slot, aiMask, false, isTeam2v2);
     } else {
       if (turretVariant) {
         const cleanVariant = String(turretVariant).replace(/\.png$/, '');
-        turret = this.getTinted(`tank/turrets/${cleanVariant}`, slot, aiMask, false);
+        turret = this.getTinted(`tank/turrets/${cleanVariant}`, slot, aiMask, false, isTeam2v2);
       }
       if (!turret) {
-        turret = this.getTinted(`tank/turrets/${weaponKey}`, slot, aiMask, false);
+        turret = this.getTinted(`tank/turrets/${weaponKey}`, slot, aiMask, false, isTeam2v2);
       }
       if (!turret) {
-        turret = this.getTinted('tank/turrets/bullet', slot, aiMask, false);
+        turret = this.getTinted('tank/turrets/bullet', slot, aiMask, false, isTeam2v2);
       }
     }
 
@@ -363,12 +379,12 @@ export class Sprites4399 {
     }
 
     // Crisp 4399 vector fallback (matches crates/tank_debug_app/src/render/tank.rs).
-    this._drawVectorTank(ctx, ox, oy, x, y, angleDeg, tankScale, weaponKey, hasElToro, slot, aiMask, viewScale);
+    this._drawVectorTank(ctx, ox, oy, x, y, angleDeg, tankScale, weaponKey, hasElToro, slot, aiMask, viewScale, isTeam2v2);
     return false;
   }
 
-  _drawVectorTank(ctx, ox, oy, x, y, angleDeg, tankScale, weaponKey, hasElToro, slot, aiMask, viewScale) {
-    const c = getTeamColors(slot, aiMask);
+  _drawVectorTank(ctx, ox, oy, x, y, angleDeg, tankScale, weaponKey, hasElToro, slot, aiMask, viewScale, isTeam2v2 = false) {
+    const c = getTeamColors(slot, aiMask, isTeam2v2);
     ctx.save();
     ctx.translate(ox + x * viewScale, oy + y * viewScale);
     ctx.rotate((angleDeg * Math.PI) / 180);
@@ -596,7 +612,7 @@ export class Sprites4399 {
     ctx.restore();
   }
 
-  drawProjectile(ctx, ox, oy, proj, x, y, angleDeg, unit, aiMask, viewScale) {
+  drawProjectile(ctx, ox, oy, proj, x, y, angleDeg, unit, aiMask, viewScale, isTeam2v2 = false) {
     const kind = normalizeProjectileKey(proj.kind);
     const owner = Number(proj.owner) || 0;
     const opacity = proj.opacity !== undefined ? Number(proj.opacity) : 1.0;
@@ -611,9 +627,9 @@ export class Sprites4399 {
     } else if (kind === 'gatling') {
       sprite = this.getStatic('projectiles/gatling.png');
     } else if (kind === 'homing') {
-      sprite = this.getTinted('projectiles/homing', owner, aiMask, false);
+      sprite = this.getTinted('projectiles/homing', owner, aiMask, false, isTeam2v2);
     } else if (kind === 'remote') {
-      sprite = this.getTinted('projectiles/remote', owner, aiMask, false);
+      sprite = this.getTinted('projectiles/remote', owner, aiMask, false, isTeam2v2);
     }
 
     if (sprite) {
@@ -622,7 +638,7 @@ export class Sprites4399 {
     }
 
     // Crisp vector fallback
-    const c = getTeamColors(owner, aiMask);
+    const c = getTeamColors(owner, aiMask, isTeam2v2);
     ctx.save();
     if (opacity < 0.999) ctx.globalAlpha *= opacity;
     ctx.translate(ox + x * viewScale, oy + y * viewScale);
@@ -668,7 +684,7 @@ export class Sprites4399 {
     ctx.restore();
   }
 
-  drawMine(ctx, ox, oy, mine, unit, aiMask, viewScale) {
+  drawMine(ctx, ox, oy, mine, unit, aiMask, viewScale, isTeam2v2 = false) {
     const opacity = mine.opacity !== undefined ? Number(mine.opacity) : 1.0;
     if (opacity <= 0.001) return;
     const owner = Number(mine.owner) || 0;
@@ -680,9 +696,9 @@ export class Sprites4399 {
     if (armed) {
       prefix = lit ? 'projectiles/mine_armed' : 'projectiles/mine_armed_off';
     }
-    let sprite = this.getTinted(prefix, owner, aiMask, false);
+    let sprite = this.getTinted(prefix, owner, aiMask, false, isTeam2v2);
     if (!sprite && armed) {
-      sprite = this.getTinted('projectiles/mine_armed', owner, aiMask, false);
+      sprite = this.getTinted('projectiles/mine_armed', owner, aiMask, false, isTeam2v2);
     }
     if (sprite) {
       // Desktop render.rs L638: mine PNGs are scaled at unit * 0.25!
@@ -691,7 +707,7 @@ export class Sprites4399 {
     }
 
     // Vector fallback
-    const c = getTeamColors(owner, aiMask);
+    const c = getTeamColors(owner, aiMask, isTeam2v2);
     ctx.save();
     ctx.globalAlpha *= opacity;
     ctx.translate(ox + mine.x * viewScale, oy + mine.y * viewScale);

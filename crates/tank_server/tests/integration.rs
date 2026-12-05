@@ -1,7 +1,8 @@
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
-use tank_core::{Battle, TankInput};
+use tank_core::{Battle, EquipmentSnapshot, TankInput, WeaponKind};
 use tank_net::{
     decode_input_byte, encode_input_byte, ClientMsg, HostAction, MatchStartInfo, RoomConfig,
     SeatRole, ServerMsg,
@@ -78,6 +79,7 @@ async fn two_clients_plus_laika_deterministic_checksum_sync() {
         bind_addr: "127.0.0.1:0".to_string(),
         max_rooms: 8,
         tick_hz: 25,
+        web_dir: None,
     })
     .await
     .expect("spawn server");
@@ -158,6 +160,9 @@ async fn two_clients_plus_laika_deterministic_checksum_sync() {
             use_smooth_collision: true,
             crate_max: 99,
             crate_interval_mult: 1.0,
+            brawl_mode: false,
+            large_maze: false,
+            team_2v2: false,
         })))
         .await;
     client_a.send(&ClientMsg::SetReady { ready: true }).await;
@@ -323,6 +328,7 @@ async fn disconnect_and_reconnect_reclaims_exact_original_seat_and_syncs_state()
         bind_addr: "127.0.0.1:0".to_string(),
         max_rooms: 8,
         tick_hz: 25,
+        web_dir: None,
     })
     .await
     .expect("spawn server");
@@ -600,6 +606,7 @@ async fn desync_self_healing_and_late_join_spectator_snapshot() {
         bind_addr: "127.0.0.1:0".to_string(),
         max_rooms: 8,
         tick_hz: 25,
+        web_dir: None,
     })
     .await
     .expect("spawn server");
@@ -853,4 +860,235 @@ fn headless_4p_and_8p_pure_4399_tick_latency_and_bandwidth() {
             "{total_tanks}P avg broadcast {avg_bytes:.2} B/tick exceeded ultra-compact budget"
         );
     }
+}
+
+async fn raw_http_request(addr: std::net::SocketAddr, request: &str) -> (String, Vec<u8>) {
+    let stream = timeout(Duration::from_secs(5), TcpStream::connect(addr))
+        .await
+        .expect("http connect timeout")
+        .expect("http connect failed");
+
+    let mut pending = request.as_bytes();
+    while !pending.is_empty() {
+        stream.writable().await.expect("http writable");
+        match stream.try_write(pending) {
+            Ok(n) => pending = &pending[n..],
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => panic!("http write error: {e}"),
+        }
+    }
+
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let read_result = timeout(Duration::from_secs(5), async {
+        loop {
+            stream.readable().await.expect("http readable");
+            match stream.try_read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("http read error: {e}"),
+            }
+        }
+    })
+    .await;
+    assert!(read_result.is_ok(), "http response read timed out");
+
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("missing HTTP header terminator");
+    let headers = String::from_utf8_lossy(&raw[..split]).into_owned();
+    let body = raw[split + 4..].to_vec();
+    (headers, body)
+}
+
+#[tokio::test]
+async fn unified_single_port_serves_http_and_ws_with_online_modes() {
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+    let server = spawn_server(ServerConfig {
+        bind_addr: "127.0.0.1:0".to_string(),
+        max_rooms: 8,
+        tick_hz: 25,
+        web_dir: Some(web_dir),
+    })
+    .await
+    .expect("spawn unified server");
+    let addr = server.local_addr();
+
+    // 1. GET / returns index.html with 200 OK
+    let (hdr_index, body_index) = raw_http_request(
+        addr,
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(hdr_index.starts_with("HTTP/1.1 200 OK"), "got: {hdr_index}");
+    assert!(
+        hdr_index.to_ascii_lowercase().contains("text/html"),
+        "expected text/html: {hdr_index}"
+    );
+    assert!(
+        hdr_index
+            .to_ascii_lowercase()
+            .contains("no-cache, no-store, must-revalidate"),
+        "expected no-store cache header: {hdr_index}"
+    );
+    assert!(!body_index.is_empty());
+
+    // 2. GET /api/health returns 200 OK JSON with rooms=0, tick_hz=25
+    let (hdr_health, body_health) = raw_http_request(
+        addr,
+        "GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(hdr_health.starts_with("HTTP/1.1 200 OK"), "got: {hdr_health}");
+    let health_str = String::from_utf8(body_health).expect("utf8 health");
+    assert_eq!(health_str, "{\"ok\":true,\"rooms\":0,\"tick_hz\":25}");
+
+    // 3. GET /tank_wasm.wasm returns application/wasm with WASM magic header
+    let (hdr_wasm, body_wasm) = raw_http_request(
+        addr,
+        "GET /tank_wasm.wasm HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(hdr_wasm.starts_with("HTTP/1.1 200 OK"), "got: {hdr_wasm}");
+    assert!(
+        hdr_wasm.to_ascii_lowercase().contains("application/wasm"),
+        "expected application/wasm: {hdr_wasm}"
+    );
+    assert!(body_wasm.starts_with(b"\0asm"), "expected WASM binary magic");
+
+    // 4. GET /api/replays returns valid JSON catalog
+    let (hdr_replays, body_replays) = raw_http_request(
+        addr,
+        "GET /api/replays HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(hdr_replays.starts_with("HTTP/1.1 200 OK"), "got: {hdr_replays}");
+    let replays_str = String::from_utf8(body_replays).expect("utf8 replays");
+    assert!(replays_str.starts_with("{\"replays\":["), "got: {replays_str}");
+    assert!(replays_str.contains(".ttrep"), "expected sample replay in catalog: {replays_str}");
+
+    // 5. Security: path traversal -> 403, POST -> 405, missing file -> 404
+    let (hdr_trav, _) = raw_http_request(
+        addr,
+        "GET /../Cargo.toml HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(hdr_trav.starts_with("HTTP/1.1 403 Forbidden"), "got: {hdr_trav}");
+
+    let (hdr_post, _) = raw_http_request(
+        addr,
+        "POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        hdr_post.starts_with("HTTP/1.1 405 Method Not Allowed"),
+        "got: {hdr_post}"
+    );
+
+    let (hdr_404, _) = raw_http_request(
+        addr,
+        "GET /definitely_does_not_exist.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(hdr_404.starts_with("HTTP/1.1 404 Not Found"), "got: {hdr_404}");
+
+    // 6. Connect live WebSocket client on /ws on the EXACT same port and test Brawl + Large Maze + 2v2!
+    let ws_url = format!("{}/ws", server.ws_url());
+    let mut client = TestClient::connect(&ws_url).await;
+    client
+        .send(&ClientMsg::JoinRoom {
+            room_id: "unified-2v2-brawl".to_string(),
+            player_name: "HostWeb".to_string(),
+            role: SeatRole::Human,
+            reconnect_token: None,
+        })
+        .await;
+    match client.recv().await {
+        ServerMsg::Welcome {
+            your_slot, is_host, ..
+        } => {
+            assert_eq!(your_slot, Some(0));
+            assert!(is_host);
+        }
+        other => panic!("expected Welcome, got {other:?}"),
+    }
+
+    // Health endpoint now reflects 1 active room on the exact same port!
+    let (_, body_health_after) = raw_http_request(
+        addr,
+        "GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(
+        String::from_utf8(body_health_after).unwrap(),
+        "{\"ok\":true,\"rooms\":1,\"tick_hz\":25}"
+    );
+
+    // Enable Brawl + Large Maze + 2v2 and start match.
+    client
+        .send(&ClientMsg::HostCommand(HostAction::SetConfig(RoomConfig {
+            max_tanks: 4,
+            max_bullets: 5,
+            use_smooth_collision: true,
+            crate_max: 3,
+            crate_interval_mult: 1.0,
+            brawl_mode: true,
+            large_maze: true,
+            team_2v2: true,
+        })))
+        .await;
+    client
+        .send(&ClientMsg::HostCommand(HostAction::StartMatch {
+            seed: Some(439901),
+        }))
+        .await;
+
+    let start_info = loop {
+        match client.recv().await {
+            ServerMsg::LobbyUpdate { .. } => continue,
+            ServerMsg::MatchStart(info) => break info,
+            other => panic!("expected MatchStart, got {other:?}"),
+        }
+    };
+    assert_eq!(start_info.tank_count, 4, "2v2 must auto-fill to 4 tanks");
+    assert!(start_info.brawl_mode);
+    assert!(start_info.spread_spawns);
+    assert!(start_info.team_2v2);
+    assert_eq!(
+        start_info.fixed_maze.map(|m| (m.width, m.height)),
+        Some((10, 7))
+    );
+
+    // Server broadcasts initial Brawl StateSnapshot right after MatchStart so client stays 0-desync!
+    let snap_bytes = match client.recv().await {
+        ServerMsg::StateSnapshot { tick, state_bytes } => {
+            assert_eq!(tick, 0);
+            state_bytes
+        }
+        other => panic!("expected initial brawl StateSnapshot, got {other:?}"),
+    };
+    let battle = Battle::from_state_bytes(&snap_bytes).expect("decode initial brawl snapshot");
+    assert!(battle.brawl_shield());
+    assert!(battle.is_team_2v2());
+    assert_eq!(battle.maze().dimensions(), (10, 7));
+    let render_snap = battle.snapshot();
+    assert_eq!(render_snap.tanks().len(), 4);
+    for t in render_snap.tanks() {
+        assert_ne!(
+            t.weapon,
+            WeaponKind::Bullet,
+            "every tank must start with a special weapon in online brawl mode"
+        );
+    }
+    let shield_count = render_snap
+        .equipment()
+        .iter()
+        .filter(|eq| matches!(eq, EquipmentSnapshot::Shield { .. }))
+        .count();
+    assert_eq!(shield_count, 4, "every tank must start with Shield in online brawl mode");
+
+    client.close().await;
+    server.shutdown().await;
 }

@@ -2,8 +2,8 @@
 
 use tank_ai::{LaikaBot, WorldThreats};
 use tank_core::{
-    Battle, BattleSettings, EquipmentKind, GameRng, Hit, RoundPhase, SplitMix64, TankInput,
-    WeaponKind,
+    Battle, BattleSettings, CrateSettings, EquipmentKind, GameRng, Hit, MazeOptions, RoundPhase,
+    SplitMix64, TankInput, WeaponKind,
 };
 use tank_net::{
     decode_input_byte, ClientMsg, HostAction, LobbySeat, RoomConfig, SeatRole, ServerMsg,
@@ -69,10 +69,32 @@ impl Engine {
 
     // ---- Mode 0: Local 4399 Play ----
 
-    pub fn local_new(&mut self, seed: u64, tank_count: u32, ai_mask: u32) -> u32 {
+    pub fn local_new_configured(
+        &mut self,
+        seed: u64,
+        tank_count: u32,
+        ai_mask: u32,
+        large_maze: u32,
+        team_2v2: u32,
+    ) -> u32 {
         let count = tank_count.clamp(2, 8) as usize;
         let settings = BattleSettings::default();
-        let Ok(mut battle) = Battle::new_random_round(count, settings, None, seed) else {
+        let options = settings.with_crates(CrateSettings::default());
+        let use_large_maze = large_maze != 0 || team_2v2 != 0;
+        let fixed_maze = use_large_maze.then_some(MazeOptions {
+            width: 10,
+            height: 7,
+            open_dead_ends: false,
+        });
+        let use_team_2v2 = team_2v2 != 0 && count == 4;
+        let Ok(mut battle) = Battle::new_configured_round(
+            count,
+            options,
+            fixed_maze,
+            seed,
+            use_large_maze,
+            use_team_2v2,
+        ) else {
             return 0;
         };
         let masked_ai = ai_mask & ((1u32 << count) - 1);
@@ -334,6 +356,24 @@ impl Engine {
         self.write_out_bytes(&bytes)
     }
 
+    pub fn net_encode_host_config(
+        &mut self,
+        max_tanks: u8,
+        max_bullets: u8,
+        brawl_mode: u8,
+        large_maze: u8,
+        team_2v2: u8,
+    ) -> u32 {
+        let mut cfg = self.net.config;
+        cfg.max_tanks = max_tanks.clamp(2, 8);
+        cfg.max_bullets = max_bullets.min(10);
+        cfg.brawl_mode = brawl_mode != 0;
+        cfg.large_maze = large_maze != 0;
+        cfg.team_2v2 = team_2v2 != 0;
+        let bytes = ClientMsg::HostCommand(HostAction::SetConfig(cfg)).encode();
+        self.write_out_bytes(&bytes)
+    }
+
     pub fn net_encode_input(&mut self, input_byte: u8) -> u32 {
         let (tick, client_checksum) = match &self.net.battle {
             Some(b) => {
@@ -412,13 +452,16 @@ impl Engine {
                 "lobby"
             }
             ServerMsg::MatchStart(info) => {
-                match Battle::new_random_round_with_options(
+                match Battle::new_configured_round(
                     usize::from(info.tank_count),
                     info.options,
                     info.fixed_maze,
                     info.seed,
+                    info.spread_spawns,
+                    info.team_2v2,
                 ) {
-                    Ok(battle) => {
+                    Ok(mut battle) => {
+                        battle.set_brawl_shield(info.brawl_mode);
                         self.net.your_slot = info.your_slot;
                         let count = usize::from(info.tank_count);
                         let mut names = info.seat_names;
@@ -545,6 +588,7 @@ impl Engine {
                 client_time_ms: self.net.last_client_time_ms,
                 code: self.net.last_code,
                 message: &self.net.last_message,
+                config: self.net.config,
                 seats: &self.net.seats,
             },
         );

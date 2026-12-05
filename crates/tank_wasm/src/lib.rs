@@ -79,7 +79,18 @@ pub extern "C" fn out_len() -> usize {
 
 #[no_mangle]
 pub extern "C" fn local_new(seed: u64, tank_count: u32, ai_mask: u32) -> u32 {
-    with_engine(|e| e.local_new(seed, tank_count, ai_mask))
+    local_new_configured(seed, tank_count, ai_mask, 0, 0)
+}
+
+#[no_mangle]
+pub extern "C" fn local_new_configured(
+    seed: u64,
+    tank_count: u32,
+    ai_mask: u32,
+    large_maze: u32,
+    team_2v2: u32,
+) -> u32 {
+    with_engine(|e| e.local_new_configured(seed, tank_count, ai_mask, large_maze, team_2v2))
 }
 
 #[no_mangle]
@@ -161,6 +172,19 @@ pub extern "C" fn net_encode_host_start(has_seed: u8, seed: u64) -> u32 {
 #[no_mangle]
 pub extern "C" fn net_encode_host_restart() -> u32 {
     with_engine(|e| e.net_encode_host_restart())
+}
+
+#[no_mangle]
+pub extern "C" fn net_encode_host_config(
+    max_tanks: u8,
+    max_bullets: u8,
+    brawl_mode: u8,
+    large_maze: u8,
+    team_2v2: u8,
+) -> u32 {
+    with_engine(|e| {
+        e.net_encode_host_config(max_tanks, max_bullets, brawl_mode, large_maze, team_2v2)
+    })
 }
 
 #[no_mangle]
@@ -613,6 +637,20 @@ mod tests {
             ClientMsg::decode(&read_out_bytes()).unwrap(),
             ClientMsg::HostCommand(HostAction::RestartRound)
         );
+        assert!(net_encode_host_config(4, 6, 1, 1, 1) > 0);
+        assert_eq!(
+            ClientMsg::decode(&read_out_bytes()).unwrap(),
+            ClientMsg::HostCommand(HostAction::SetConfig(RoomConfig {
+                max_tanks: 4,
+                max_bullets: 6,
+                use_smooth_collision: true,
+                crate_max: 3,
+                crate_interval_mult: 1.0,
+                brawl_mode: true,
+                large_maze: true,
+                team_2v2: true,
+            }))
+        );
         assert!(net_encode_ping(12345) > 0);
         assert_eq!(
             ClientMsg::decode(&read_out_bytes()).unwrap(),
@@ -658,9 +696,17 @@ mod tests {
         assert!(welcome_json.contains("\"is_host\":true"));
 
         // 3. Feed LobbyUpdate
+        let custom_cfg = RoomConfig {
+            max_tanks: 4,
+            max_bullets: 5,
+            brawl_mode: true,
+            large_maze: true,
+            team_2v2: true,
+            ..RoomConfig::default()
+        };
         let lobby = ServerMsg::LobbyUpdate {
             host_slot: Some(0),
-            config: RoomConfig::default(),
+            config: custom_cfg,
             seats,
         }
         .encode();
@@ -668,8 +714,13 @@ mod tests {
         let lobby_json = read_out_str();
         assert_valid_json(&lobby_json);
         assert!(lobby_json.contains("\"type\":\"lobby\""));
+        assert!(lobby_json.contains(
+            "\"config\":{\"max_tanks\":4,\"max_bullets\":5,\"brawl_mode\":true,\"large_maze\":true,\"team_2v2\":true}"
+        ));
         assert!(net_lobby_json() > 0);
-        assert_valid_json(&read_out_str());
+        let polled_lobby = read_out_str();
+        assert_valid_json(&polled_lobby);
+        assert!(polled_lobby.contains("\"brawl_mode\":true,\"large_maze\":true,\"team_2v2\":true"));
 
         // 4. Feed MatchStart & run reference Battle directly in parallel
         let start_info = MatchStartInfo {
@@ -683,6 +734,9 @@ mod tests {
             options: RoomConfig::default().to_battle_options(),
             seat_names: vec!["Alice".into(), "Laika".into()],
             your_slot: Some(0),
+            brawl_mode: false,
+            spread_spawns: false,
+            team_2v2: false,
         };
         let mut ref_battle = Battle::new_random_round_with_options(
             usize::from(start_info.tank_count),
@@ -1004,5 +1058,27 @@ mod tests {
             0,
             "normal round after disabling brawl should have no Shield: {normal_snap}"
         );
+        assert!(normal_snap.contains("\"brawl_mode\":false"));
+        assert!(normal_snap.contains("\"team_2v2\":false"));
+    }
+
+    #[test]
+    fn local_new_configured_supports_large_maze_and_team_2v2_flags() {
+        assert_eq!(local_set_brawl(0), 1);
+        assert_eq!(local_new_configured(0x4399_2222, 4, 0b1110, 1, 1), 1);
+        assert!(render_snapshot_json(0) > 0);
+        let snap = read_out_str();
+        assert_valid_json(&snap);
+        assert!(snap.contains("\"dimensions\":[10,7]"), "expected 10x7 maze: {snap}");
+        assert!(snap.contains("\"team_2v2\":true"), "expected team_2v2=true: {snap}");
+        assert!(snap.contains("\"brawl_mode\":false"), "expected brawl_mode=false: {snap}");
+
+        assert_eq!(local_set_brawl(1), 1);
+        assert!(render_snapshot_json(0) > 0);
+        let brawl_snap = read_out_str();
+        assert_valid_json(&brawl_snap);
+        assert!(brawl_snap.contains("\"brawl_mode\":true"), "expected brawl_mode=true: {brawl_snap}");
+        assert!(brawl_snap.contains("\"team_2v2\":true"));
+        assert_eq!(local_set_brawl(0), 1);
     }
 }

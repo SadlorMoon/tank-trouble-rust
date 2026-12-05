@@ -1,14 +1,17 @@
-//! Pure-4399 authoritative 25Hz WebSocket server for TankTrouble.
+//! Pure-4399 authoritative 25Hz WebSocket + unified HTTP static/API server for TankTrouble.
 
 #![forbid(unsafe_code)]
 
+mod http;
 pub mod room;
 
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use tank_net::{ClientMsg, ServerMsg, DEFAULT_SERVER_PORT};
@@ -22,12 +25,13 @@ use room::{run_room, OutboundFrame, RoomCommand};
 
 const CLIENT_OUTBOUND_QUEUE: usize = 512;
 
-/// Configuration for the pure-4399 authoritative WebSocket server.
+/// Configuration for the pure-4399 unified HTTP + WebSocket server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerConfig {
     pub bind_addr: String,
     pub max_rooms: usize,
     pub tick_hz: u32,
+    pub web_dir: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -36,12 +40,13 @@ impl Default for ServerConfig {
             bind_addr: format!("0.0.0.0:{DEFAULT_SERVER_PORT}"),
             max_rooms: 64,
             tick_hz: 25,
+            web_dir: None,
         }
     }
 }
 
-struct ServerState {
-    config: ServerConfig,
+pub(crate) struct ServerState {
+    pub(crate) config: ServerConfig,
     next_client_id: AtomicU32,
     next_token_seq: AtomicU64,
     rooms: Mutex<HashMap<String, mpsc::UnboundedSender<RoomCommand>>>,
@@ -102,6 +107,12 @@ impl ServerState {
             rooms.remove(room_id);
         }
     }
+
+    pub(crate) fn active_room_count(&self) -> usize {
+        let mut rooms = self.rooms.lock().unwrap_or_else(|e| e.into_inner());
+        rooms.retain(|_, tx| !tx.is_closed());
+        rooms.len()
+    }
 }
 
 /// Handle to a background running `tank_server` instance (primarily for integration tests).
@@ -118,6 +129,10 @@ impl RunningServer {
 
     pub fn ws_url(&self) -> String {
         format!("ws://{}", self.local_addr)
+    }
+
+    pub fn http_url(&self) -> String {
+        format!("http://{}", self.local_addr)
     }
 
     pub async fn shutdown(mut self) {
@@ -157,10 +172,18 @@ pub async fn spawn_server(config: ServerConfig) -> io::Result<RunningServer> {
 pub async fn run_server(config: ServerConfig) -> io::Result<()> {
     let listener = TcpListener::bind(&config.bind_addr).await?;
     let local_addr = listener.local_addr()?;
-    println!(
-        "tank_server listening on ws://{local_addr} (max_rooms={}, tick_hz={})",
-        config.max_rooms, config.tick_hz
-    );
+    match &config.web_dir {
+        Some(dir) => println!(
+            "tank_server listening on http://{local_addr}/ & ws://{local_addr}/ws (web_dir={}, max_rooms={}, tick_hz={})",
+            dir.display(),
+            config.max_rooms,
+            config.tick_hz
+        ),
+        None => println!(
+            "tank_server listening on ws://{local_addr} (max_rooms={}, tick_hz={})",
+            config.max_rooms, config.tick_hz
+        ),
+    }
     serve_listener(listener, config, None).await
 }
 
@@ -203,6 +226,22 @@ async fn serve_listener(
 
 async fn serve_connection(stream: TcpStream, state: Arc<ServerState>) {
     let _ = stream.set_nodelay(true);
+    let mut peek_buf = [0u8; 4096];
+    let peeked = match tokio::time::timeout(
+        Duration::from_secs(5),
+        http::peek_http_head(&stream, &mut peek_buf),
+    )
+    .await
+    {
+        Ok(Ok(n)) if n > 0 => n,
+        _ => return,
+    };
+
+    if !http::is_websocket_upgrade(&peek_buf[..peeked]) {
+        http::handle_http_connection(stream, state).await;
+        return;
+    }
+
     let Ok(ws_stream) = tokio_tungstenite::accept_async(stream).await else {
         return;
     };

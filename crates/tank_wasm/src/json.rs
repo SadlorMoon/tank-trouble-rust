@@ -6,7 +6,7 @@ use tank_core::special::{DEATHRAYLIFETIME, DEATHRAYWARMUPTIME};
 use tank_core::{
     Battle, EquipmentSnapshot, ProjectileKind, RoundPhase, TankId, ToroPhase, WeaponKind,
 };
-use tank_net::{LobbySeat, SeatRole};
+use tank_net::{LobbySeat, RoomConfig, SeatRole};
 
 use crate::tracker::FrameTracker;
 
@@ -108,6 +108,7 @@ pub struct NetEventView<'a> {
     pub client_time_ms: u64,
     pub code: u16,
     pub message: &'a str,
+    pub config: RoomConfig,
     pub seats: &'a [LobbySeat],
 }
 
@@ -129,7 +130,15 @@ pub fn write_net_event_json(out: &mut String, ev: &NetEventView<'_>) {
         ev.server_tick, ev.client_time_ms, ev.code
     );
     push_escaped_str(out, ev.message);
-    out.push_str(",\"seats\":[");
+    let _ = write!(
+        out,
+        ",\"config\":{{\"max_tanks\":{},\"max_bullets\":{},\"brawl_mode\":{},\"large_maze\":{},\"team_2v2\":{}}},\"seats\":[",
+        ev.config.max_tanks,
+        ev.config.max_bullets,
+        ev.config.brawl_mode,
+        ev.config.large_maze,
+        ev.config.team_2v2
+    );
     for (i, seat) in ev.seats.iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -252,7 +261,13 @@ pub fn write_render_snapshot_json(
         }
         push_escaped_str(out, name);
     }
-    let _ = write!(out, "],\"ai_mask\":{},\"walls\":[", ai_mask);
+    let _ = write!(
+        out,
+        "],\"ai_mask\":{},\"team_2v2\":{},\"brawl_mode\":{},\"walls\":[",
+        ai_mask,
+        battle.is_team_2v2(),
+        battle.brawl_shield()
+    );
 
     for (i, wall) in snap.wall_segments().iter().enumerate() {
         if i > 0 {

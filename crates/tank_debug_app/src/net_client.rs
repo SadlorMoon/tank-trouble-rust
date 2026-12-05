@@ -298,13 +298,16 @@ impl NetSession {
                 update.lobby_changed = true;
             }
             ServerMsg::MatchStart(info) => {
-                match Battle::new_random_round_with_options(
+                match Battle::new_configured_round(
                     usize::from(info.tank_count),
                     info.options,
                     info.fixed_maze,
                     info.seed,
+                    info.spread_spawns,
+                    info.team_2v2,
                 ) {
-                    Ok(battle) => {
+                    Ok(mut battle) => {
+                        battle.set_brawl_shield(info.brawl_mode);
                         self.your_slot = info.your_slot;
                         self.battle = Some(battle);
                         self.state = ConnectionState::InMatch;
@@ -653,6 +656,9 @@ mod tests {
             options: RoomConfig::default().to_battle_options(),
             seat_names: (0..tank_count).map(|i| format!("P{}", i + 1)).collect(),
             your_slot: Some(0),
+            brawl_mode: false,
+            spread_spawns: false,
+            team_2v2: false,
         }
     }
 

@@ -15,6 +15,12 @@ import { Vfx4399 } from './vfx4399.js';
 
 const STEP_MS = 40.0; // Authentic 4399 25Hz fixed simulation tick
 const PACING_ORDER = ['auto', '120', '90', '60', '25'];
+const LABEL_MODE_ORDER = ['translucent', 'compact', 'hidden'];
+const LABEL_MODE_NAMES = {
+  translucent: '透标',
+  compact: '精简',
+  hidden: '关',
+};
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder('utf-8');
 const TRAIL_MAX_TICKS = 28;
@@ -95,6 +101,26 @@ function distToSegmentSq(px, py, ax, ay, bx, by) {
   return ex * ex + ey * ey;
 }
 
+function pointDistSqToRect(px, py, x0, y0, x1, y1) {
+  const cx = clamp(px, x0, x1);
+  const cy = clamp(py, y0, y1);
+  const dx = px - cx;
+  const dy = py - cy;
+  return dx * dx + dy * dy;
+}
+
+function drawHaloText(ctx, text, x, y, fillStyle, haloStyle, haloWidth = 2.6) {
+  if (haloStyle && haloWidth > 0) {
+    ctx.lineJoin = 'round';
+    ctx.miterLimit = 2;
+    ctx.lineWidth = haloWidth;
+    ctx.strokeStyle = haloStyle;
+    ctx.strokeText(text, x, y);
+  }
+  ctx.fillStyle = fillStyle;
+  ctx.fillText(text, x, y);
+}
+
 function formatDurationTicks(ticks) {
   const totalSec = Math.max(0, Number(ticks) || 0) / 25.0;
   if (totalSec < 60) {
@@ -112,7 +138,12 @@ function getTankDisplayName(snap, tankId) {
     return raw.trim();
   }
   const aiMask = Number(snap?.ai_mask) || 0;
-  return isLaikaSlot(tankId, aiMask) ? 'Laika' : `P${tankId + 1}`;
+  const isTeam2v2 = Boolean(snap?.team_2v2);
+  if (isTeam2v2) {
+    if (tankId === 0) return 'P1';
+    return (aiMask & (1 << tankId)) !== 0 ? `AI${tankId + 1}` : `P${tankId + 1}`;
+  }
+  return isLaikaSlot(tankId, aiMask, false) ? 'Laika' : `P${tankId + 1}`;
 }
 
 function truncateLabel(text, maxChars = 14) {
@@ -288,6 +319,19 @@ class WasmBridge {
     return this.exports.local_new(toU64BigInt(seedBigInt), tankCount >>> 0, aiMask >>> 0);
   }
 
+  localNewConfigured(seedBigInt, tankCount, aiMask, largeMaze = 0, team2v2 = 0) {
+    if (this.has('local_new_configured')) {
+      return this.exports.local_new_configured(
+        toU64BigInt(seedBigInt),
+        tankCount >>> 0,
+        aiMask >>> 0,
+        largeMaze ? 1 : 0,
+        team2v2 ? 1 : 0
+      );
+    }
+    return this.localNew(seedBigInt, tankCount, aiMask);
+  }
+
   localStep(p0Byte, p1Byte) {
     if (!this.has('local_step')) return 0;
     return this.exports.local_step(p0Byte & 0xff, p1Byte & 0xff);
@@ -368,6 +412,18 @@ class WasmBridge {
   netEncodeHostRestart() {
     if (!this.has('net_encode_host_restart')) return new Uint8Array(0);
     return this._readOutBytes(this.exports.net_encode_host_restart());
+  }
+
+  netEncodeHostConfig(maxTanks, maxBullets, brawlMode, largeMaze, team2v2) {
+    if (!this.has('net_encode_host_config')) return new Uint8Array(0);
+    const len = this.exports.net_encode_host_config(
+      maxTanks >>> 0,
+      maxBullets >>> 0,
+      brawlMode ? 1 : 0,
+      largeMaze ? 1 : 0,
+      team2v2 ? 1 : 0
+    );
+    return this._readOutBytes(len);
   }
 
   netEncodeInput(inputByte) {
@@ -646,19 +702,20 @@ class SpectatorOverlay {
       seq !== undefined && seq !== null ? seq !== this.lastEventSeq : tick !== this.lastKillTick;
 
     if (isNewSeq) {
+      const isTeam2v2 = Boolean(snap.team_2v2);
       const hadPrev = this.prevAlive.size > 0;
       for (const t of tanks) {
         const wasAlive = hadPrev ? this.prevAlive.get(t.id) === true : t.palive === true;
         if (wasAlive && !t.alive) {
           const victimName = truncateLabel(getTankDisplayName(snap, t.id), 14);
-          const victimColor = getTeamColors(t.id, aiMask).badge;
+          const victimColor = getTeamColors(t.id, aiMask, isTeam2v2).badge;
           const killerId = this._inferKillerId(snap, t);
           let entry;
           if (killerId !== null && killerId !== t.id) {
             entry = {
               id: this.nextKillId++,
               killerName: truncateLabel(getTankDisplayName(snap, killerId), 14),
-              killerColor: getTeamColors(killerId, aiMask).badge,
+              killerColor: getTeamColors(killerId, aiMask, isTeam2v2).badge,
               victimName,
               victimColor,
               verb: '击毁',
@@ -709,6 +766,7 @@ class SpectatorOverlay {
     if (!snap || !snap.valid || this.trails.size === 0) return;
     const tanks = Array.isArray(snap.tanks) ? snap.tanks : [];
     const aiMask = Number(snap.ai_mask) || 0;
+    const isTeam2v2 = Boolean(snap.team_2v2);
     const teleportLimit = (Number(snap.scale) || 50) * 1.5;
 
     ctx.save();
@@ -734,7 +792,7 @@ class SpectatorOverlay {
       }
       if (ordered.length < 2) continue;
 
-      const colors = getTeamColors(t.id, aiMask);
+      const colors = getTeamColors(t.id, aiMask, isTeam2v2);
       const trailHex = colors.badge;
       const denom = Math.max(1, ordered.length - 1);
 
@@ -770,68 +828,116 @@ class SpectatorOverlay {
     ctx.restore();
   }
 
-  drawLabels(ctx, snap, ox, oy, unit, viewScale, tankPoses, cssWidth, cssHeight) {
-    if (!snap || !snap.valid) return;
+  drawLabels(ctx, snap, ox, oy, unit, viewScale, tankPoses, cssWidth, cssHeight, labelMode = 'translucent') {
+    if (!snap || !snap.valid || labelMode === 'hidden') return;
     const tanks = Array.isArray(snap.tanks) ? snap.tanks : [];
     const aiMask = Number(snap.ai_mask) || 0;
+    const isTeam2v2 = Boolean(snap.team_2v2);
+    const scale = Number(snap.scale) || 50;
+    const isCompact = labelMode === 'compact';
+
+    const equipByOwner = new Map();
+    if (Array.isArray(snap.equipment)) {
+      for (const eq of snap.equipment) {
+        if (eq && eq.owner !== undefined && eq.owner !== null) {
+          equipByOwner.set(Number(eq.owner), eq);
+        }
+      }
+    }
 
     ctx.save();
     ctx.textBaseline = 'middle';
 
     const nameFont = '700 10.5px "Microsoft YaHei", "PingFang SC", system-ui, sans-serif';
-    const weapFont = '700 10px "Microsoft YaHei", "PingFang SC", system-ui, sans-serif';
-    const padX = 6;
-    const dotR = 3.2;
-    const dotGap = 5;
-    const sepGap = 8;
-    const pipR = 2.4;
-    const pipStep = 6.8;
+    const metaFont = '700 9.5px "Microsoft YaHei", "PingFang SC", system-ui, sans-serif';
+    const padX = 5;
+    const dotR = 2.9;
+    const dotGap = 4.5;
+    const tagGap = 4.5;
+    const pipR = 2.2;
+    const pipStep = 6.0;
     const pipSepGap = 5;
-    const pillH = 18;
-    const margin = 6;
-    const gapX = 2;
+    const pillH = isCompact ? 16 : 17.5;
+    const margin = 5;
+    const gapX = 2.5;
     const gapY = 3;
+    const tankOffsetPx = Math.max(13, 17.0 * unit * viewScale);
 
-    // 1. Collect all alive tank label boxes
+    // 1. Collect all alive tank label boxes (with top-edge auto-flip below tank)
     const labels = [];
     for (const t of tanks) {
       if (!t.alive) continue;
       const pose = tankPoses.get(t.id);
       if (!pose) continue;
 
-      const colors = getTeamColors(t.id, aiMask);
-      const nameStr = truncateLabel(getTankDisplayName(snap, t.id), 12);
+      const colors = getTeamColors(t.id, aiMask, isTeam2v2);
+      const isMine = snap.your_slot !== null && snap.your_slot !== undefined && t.id === snap.your_slot;
+      const teamPrefix = isTeam2v2 ? (t.id < 2 ? '[红]' : '[蓝]') : '';
+      const rawName = truncateLabel(getTankDisplayName(snap, t.id), isCompact ? 8 : 10);
+      const nameStr = isMine ? `★${rawName}` : rawName;
+
       const wKey = normalizeWeaponKey(t.weapon);
-      const weaponStr = SHORT_WEAPON_LABELS_ZH[wKey] || '普通';
+      const isSpecial = wKey !== 'bullet';
+      const weaponTag = !isCompact && isSpecial ? `[${SHORT_WEAPON_LABELS_ZH[wKey] || '特武'}]` : '';
+
+      const eq = equipByOwner.get(t.id);
+      let equipTag = '';
+      let equipColor = '#1456C4';
+      if (!isCompact && eq) {
+        const k = String(eq.kind || eq.type || '').toLowerCase();
+        if (k === 'shield') {
+          const left = eq.impacts_left !== undefined ? Number(eq.impacts_left) : 2;
+          equipTag = `盾${left}`;
+          equipColor = left <= 1 ? '#C45100' : '#1456C4';
+        } else if (k === 'el_toro' || k === 'eltoro') {
+          equipTag = '蛮牛';
+          equipColor = '#B85200';
+        }
+      }
+
       const ammo = getTankAmmoState(t, snap);
       const pipCount =
         ammo.kind === 'bullet' ? ammo.max : ammo.kind === 'mine' ? ammo.max : 1;
       const pipsW = pipCount > 0 ? pipSepGap + (pipCount - 1) * pipStep + pipR * 2 : 0;
-      const isSpecial = wKey !== 'bullet';
-      const isMine = snap.your_slot !== null && snap.your_slot !== undefined && t.id === snap.your_slot;
 
+      ctx.font = metaFont;
+      const teamW = teamPrefix ? ctx.measureText(teamPrefix).width + 2 : 0;
+      const weapW = weaponTag ? ctx.measureText(weaponTag).width : 0;
+      const equipW = equipTag ? ctx.measureText(equipTag).width : 0;
       ctx.font = nameFont;
       const nameW = ctx.measureText(nameStr).width;
-      ctx.font = weapFont;
-      const weapW = ctx.measureText(weaponStr).width;
-      const pillW = Math.ceil(padX + dotR * 2 + dotGap + nameW + sepGap + weapW + pipsW + padX);
+
+      let extraW = 0;
+      if (weapW > 0) extraW += tagGap + weapW;
+      if (equipW > 0) extraW += tagGap + equipW;
+      const pillW = Math.ceil(padX + dotR * 2 + dotGap + teamW + nameW + extraW + pipsW + padX);
 
       const cx = ox + pose.x * viewScale;
-      const anchorY = oy + (pose.y - 17.5 * unit) * viewScale;
-      const x0 = clamp(Math.round(cx - pillW * 0.5), margin, Math.max(margin, cssWidth - pillW - margin));
-      const y0 = clamp(Math.round(anchorY - pillH), margin, Math.max(margin, cssHeight - pillH - margin));
+      const tankScreenY = oy + pose.y * viewScale;
+      const maxX = Math.max(margin, cssWidth - pillW - margin);
+      const maxY = Math.max(margin, cssHeight - pillH - margin);
+      const x0 = clamp(Math.round(cx - pillW * 0.5), margin, maxX);
+      // Auto-flip cleanly below tank hull when near top wall
+      const aboveY = tankScreenY - tankOffsetPx - pillH;
+      const rawY = aboveY < margin ? tankScreenY + tankOffsetPx : aboveY;
+      const y0 = clamp(Math.round(rawY), margin, maxY);
 
       labels.push({
         id: t.id,
+        pose,
         colors,
+        teamPrefix,
+        teamW,
         nameStr,
-        weaponStr,
+        nameW,
+        weaponTag,
+        weapW,
+        equipTag,
+        equipW,
+        equipColor,
         ammo,
         pipCount,
-        isSpecial,
         isMine,
-        nameW,
-        weapW,
         pillW,
         pillH,
         x0,
@@ -841,7 +947,7 @@ class SpectatorOverlay {
       });
     }
 
-    // 2. Deterministic top-to-bottom anti-overlap nudge so nearby tank pills never collide
+    // 2. Deterministic vertical + horizontal anti-overlap nudge (mirrors desktop spectator_hud.rs)
     labels.sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0 || a.id - b.id);
     const overlapsAny = (x0, y0, w, h, placed) => {
       const x1 = x0 + w;
@@ -856,103 +962,193 @@ class SpectatorOverlay {
 
     const placed = [];
     for (const item of labels) {
+      const minX = margin;
+      const maxX = Math.max(margin, cssWidth - item.pillW - margin);
       const minY = margin;
       const maxY = Math.max(margin, cssHeight - item.pillH - margin);
       if (overlapsAny(item.x0, item.y0, item.pillW, item.pillH, placed)) {
+        const desiredX = item.x0;
         const desiredY = item.y0;
-        const step = item.pillH + gapY;
+        const stepY = item.pillH + gapY;
         const candidates = [];
         for (const p of placed) {
-          candidates.push(p.y0 - step);
-          candidates.push(p.y1 + gapY);
+          candidates.push([desiredX, p.y0 - stepY]);
+          candidates.push([desiredX, p.y1 + gapY]);
+          const leftX = p.x0 - item.pillW - gapX;
+          const rightX = p.x1 + gapX;
+          candidates.push([leftX, desiredY]);
+          candidates.push([rightX, desiredY]);
+          candidates.push([leftX, p.y0]);
+          candidates.push([rightX, p.y0]);
         }
         for (let k = 1; k <= placed.length + 2; k++) {
-          candidates.push(desiredY - k * step);
-          candidates.push(desiredY + k * step);
+          candidates.push([desiredX, desiredY - k * stepY]);
+          candidates.push([desiredX, desiredY + k * stepY]);
         }
-        candidates.push(minY, maxY);
+        candidates.push([desiredX, minY], [desiredX, maxY]);
 
-        let bestY = null;
+        let best = null;
         let bestScore = Infinity;
-        for (const rawY of candidates) {
-          if (rawY < minY || rawY > maxY) continue;
-          const candY = Math.round(rawY);
-          if (overlapsAny(item.x0, candY, item.pillW, item.pillH, placed)) continue;
-          const score = Math.abs(candY - desiredY) + (candY > desiredY ? 0.25 : 0);
+        for (const [rawX, rawY] of candidates) {
+          if (rawX < minX - 0.5 || rawX > maxX + 0.5 || rawY < minY - 0.5 || rawY > maxY + 0.5) continue;
+          const cx = Math.round(clamp(rawX, minX, maxX));
+          const cy = Math.round(clamp(rawY, minY, maxY));
+          if (overlapsAny(cx, cy, item.pillW, item.pillH, placed)) continue;
+          const dx = Math.abs(cx - desiredX);
+          const dy = Math.abs(cy - desiredY);
+          const score = Math.hypot(dx * 0.9, dy) + (cy > desiredY ? 0.25 : 0);
           if (score < bestScore) {
             bestScore = score;
-            bestY = candY;
+            best = [cx, cy];
           }
         }
 
-        if (bestY !== null) {
-          item.y0 = clamp(bestY, minY, maxY);
+        if (best) {
+          item.x0 = best[0];
+          item.y0 = best[1];
+          item.x1 = item.x0 + item.pillW;
           item.y1 = item.y0 + item.pillH;
         }
       }
       placed.push(item);
     }
 
-    // 3. Draw resolved overhead pills
+    // Precompute screen-space hazard positions once for close-combat/projectile auto-fade
+    const hazardThreshPx = 1.35 * scale * viewScale;
+    const hazardThreshSq = hazardThreshPx * hazardThreshPx;
+    const hazardsScreen = [];
+    if (Array.isArray(snap.bullets)) {
+      for (const b of snap.bullets) {
+        hazardsScreen.push({ x: ox + Number(b.x) * viewScale, y: oy + Number(b.y) * viewScale });
+      }
+    }
+    if (Array.isArray(snap.projectiles)) {
+      for (const p of snap.projectiles) {
+        hazardsScreen.push({ x: ox + Number(p.x) * viewScale, y: oy + Number(p.y) * viewScale });
+      }
+    }
+    if (Array.isArray(snap.mines)) {
+      for (const m of snap.mines) {
+        const op = m.opacity !== undefined ? Number(m.opacity) : 1.0;
+        if (op > 0.01) {
+          hazardsScreen.push({ x: ox + Number(m.x) * viewScale, y: oy + Number(m.y) * viewScale });
+        }
+      }
+    }
+
+    const shouldFadeLabel = (item) => {
+      const myTeam = isTeam2v2 ? (item.id < 2 ? 0 : 1) : -1;
+      let minEnemy = Infinity;
+      let minAlly = Infinity;
+      for (const other of tanks) {
+        if (!other.alive || other.id === item.id) continue;
+        const op = tankPoses.get(other.id);
+        if (!op) continue;
+        const d = Math.hypot(op.x - item.pose.x, op.y - item.pose.y);
+        const isMate = isTeam2v2 && (other.id < 2 ? 0 : 1) === myTeam;
+        if (isMate) minAlly = Math.min(minAlly, d);
+        else minEnemy = Math.min(minEnemy, d);
+      }
+      if (minEnemy < 2.4 * scale || minAlly < 1.1 * scale) {
+        return true;
+      }
+      for (const h of hazardsScreen) {
+        if (pointDistSqToRect(h.x, h.y, item.x0, item.y0, item.x1, item.y1) < hazardThreshSq) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    // 3. Draw ultra-translucent anti-obstruction overhead pills
     for (const item of placed) {
       const px = item.x0;
       const py = item.y0;
+      const faded = shouldFadeLabel(item);
 
-      // Light 4399 translucent card
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.90)';
-      drawRoundedRect(ctx, px, py, item.pillW, item.pillH, 9);
+      const bgAlpha = faded ? 0.08 : 0.28;
+      const borderAlpha = faded ? 0.15 : item.isMine ? 0.56 : 0.42;
+      const textAlpha = faded ? 0.68 : 0.94;
+      const haloAlpha = faded ? 0.52 : 0.78;
+      const pipAlpha = faded ? 0.66 : 0.92;
+      const haloStyle = `rgba(255, 255, 255, ${haloAlpha.toFixed(2)})`;
+
+      // Frosted translucent backing
+      ctx.fillStyle = item.isMine
+        ? `rgba(255, 249, 230, ${bgAlpha.toFixed(2)})`
+        : `rgba(255, 255, 255, ${bgAlpha.toFixed(2)})`;
+      drawRoundedRect(ctx, px, py, item.pillW, item.pillH, 6);
       ctx.fill();
 
-      ctx.strokeStyle = item.isMine ? '#1E1E1E' : hexToRgba(item.colors.badge, 0.85);
-      ctx.lineWidth = item.isMine ? 1.8 : 1.25;
+      ctx.strokeStyle = item.isMine
+        ? `rgba(230, 126, 34, ${borderAlpha.toFixed(2)})`
+        : hexToRgba(item.colors.badge, borderAlpha);
+      ctx.lineWidth = item.isMine ? 1.25 : 0.9;
       ctx.stroke();
 
       const midY = py + item.pillH * 0.5 + 0.5;
       // Team dot
       const dotX = px + padX + dotR;
-      ctx.fillStyle = item.colors.badge;
+      ctx.fillStyle = hexToRgba(item.colors.badge, pipAlpha);
       ctx.beginPath();
       ctx.arc(dotX, midY, dotR, 0, Math.PI * 2);
       ctx.fill();
 
-      // Player / Bot name
       let curX = dotX + dotR + dotGap;
-      ctx.font = nameFont;
       ctx.textAlign = 'left';
-      ctx.fillStyle = '#1A1A1A';
-      ctx.fillText(item.nameStr, curX, midY);
 
-      // Subtle divider bar
-      curX += item.nameW + sepGap * 0.5;
-      ctx.fillStyle = '#B0B0B0';
-      ctx.fillRect(curX - 0.5, py + 4, 1, item.pillH - 8);
+      // Optional 2v2 [红]/[蓝] prefix
+      if (item.teamPrefix) {
+        ctx.font = metaFont;
+        const teamHex = item.id < 2 ? '#C81616' : '#1445D6';
+        drawHaloText(ctx, item.teamPrefix, curX, midY, hexToRgba(teamHex, textAlpha), haloStyle, 2.4);
+        curX += item.teamW;
+      }
 
-      // Current weapon tag
-      curX += sepGap * 0.5;
-      ctx.font = weapFont;
-      ctx.fillStyle = item.isSpecial ? '#C61A1A' : '#666666';
-      ctx.fillText(item.weaponStr, curX, midY);
+      // Player / Bot name with soft white halo stroke
+      ctx.font = nameFont;
+      drawHaloText(ctx, item.nameStr, curX, midY, `rgba(22, 28, 36, ${textAlpha.toFixed(2)})`, haloStyle, 2.6);
+      curX += item.nameW;
+
+      // Special weapon tag (translucent mode only)
+      if (item.weaponTag) {
+        curX += tagGap;
+        ctx.font = metaFont;
+        drawHaloText(ctx, item.weaponTag, curX, midY, `rgba(198, 26, 26, ${textAlpha.toFixed(2)})`, haloStyle, 2.4);
+        curX += item.weapW;
+      }
+
+      // Compact shield / El Toro indicator (translucent mode only)
+      if (item.equipTag) {
+        curX += tagGap;
+        ctx.font = metaFont;
+        drawHaloText(ctx, item.equipTag, curX, midY, hexToRgba(item.equipColor, textAlpha), haloStyle, 2.4);
+        curX += item.equipW;
+      }
 
       // Mini ammo pips (filled = ready, hollow = live in flight / laid)
       if (item.pipCount > 0) {
-        let pipX = curX + item.weapW + pipSepGap + pipR;
+        let pipX = curX + pipSepGap + pipR;
         const pipY = py + item.pillH * 0.5;
         const teamHex = item.colors.badge;
         const ringStroke = item.ammo.empty ? '#D9480F' : teamHex;
-        const ringFill = item.ammo.empty ? 'rgba(217, 72, 15, 0.16)' : hexToRgba(teamHex, 0.16);
+        const ringFill = item.ammo.empty ? `rgba(217, 72, 15, ${(0.18 * pipAlpha).toFixed(2)})` : hexToRgba(teamHex, 0.16 * pipAlpha);
         for (let i = 0; i < item.pipCount; i++) {
           const isFilled =
             item.ammo.kind === 'special' ? !item.ammo.inFlight : i < item.ammo.remaining;
           ctx.beginPath();
           ctx.arc(pipX, pipY, pipR, 0, Math.PI * 2);
           if (isFilled) {
-            ctx.fillStyle = teamHex;
+            ctx.fillStyle = hexToRgba(teamHex, pipAlpha);
             ctx.fill();
+            ctx.strokeStyle = `rgba(255, 255, 255, ${(0.55 * pipAlpha).toFixed(2)})`;
+            ctx.lineWidth = 0.7;
+            ctx.stroke();
           } else {
             ctx.fillStyle = ringFill;
             ctx.fill();
-            ctx.strokeStyle = ringStroke;
-            ctx.lineWidth = 1.25;
+            ctx.strokeStyle = hexToRgba(ringStroke, pipAlpha);
+            ctx.lineWidth = 1.15;
             ctx.stroke();
           }
           pipX += pipStep;
@@ -1177,6 +1373,7 @@ class Renderer4399 {
     const viewScale = layout.viewScale;
     const unit = layout.scale / 50.0;
     const aiMask = Number(snap.ai_mask) || 0;
+    const isTeam2v2 = Boolean(snap.team_2v2);
     const teleportLimit = layout.scale * 1.5;
 
     // 1. Blit cached static arena background with screen shake
@@ -1260,7 +1457,8 @@ class Renderer4399 {
         hasToro,
         t.id,
         aiMask,
-        viewScale
+        viewScale,
+        isTeam2v2
       );
 
       if (hasToro) {
@@ -1272,7 +1470,7 @@ class Renderer4399 {
 
       // Subtle indicator arrow above local player's tank in online/multiplayer matches (when labels are off)
       if (
-        !(spectatorCtx && spectatorCtx.showLabels) &&
+        !(spectatorCtx && spectatorCtx.labelMode && spectatorCtx.labelMode !== 'hidden') &&
         snap.your_slot !== null &&
         snap.your_slot !== undefined &&
         t.id === snap.your_slot &&
@@ -1281,7 +1479,7 @@ class Renderer4399 {
         const sx = ox + pose.x * viewScale;
         const sy = oy + (pose.y - 16 * unit) * viewScale;
         ctx.save();
-        ctx.fillStyle = getTeamColors(t.id, aiMask).badge;
+        ctx.fillStyle = getTeamColors(t.id, aiMask, isTeam2v2).badge;
         ctx.strokeStyle = '#FFFFFF';
         ctx.lineWidth = 1.5;
         ctx.beginPath();
@@ -1304,8 +1502,8 @@ class Renderer4399 {
     // 9. Mines (warning pulse + blinking sprite)
     if (Array.isArray(snap.mines)) {
       for (const mine of snap.mines) {
-        this.vfx.drawMineWarning(ctx, mine, ox, oy, unit, aiMask, viewScale);
-        this.sprites.drawMine(ctx, ox, oy, mine, unit, aiMask, viewScale);
+        this.vfx.drawMineWarning(ctx, mine, ox, oy, unit, aiMask, viewScale, isTeam2v2);
+        this.sprites.drawMine(ctx, ox, oy, mine, unit, aiMask, viewScale, isTeam2v2);
       }
     }
 
@@ -1326,7 +1524,7 @@ class Renderer4399 {
         const jumped = Math.hypot(x - px, y - py) > teleportLimit;
         const ix = jumped ? x : lerp(px, x, alpha);
         const iy = jumped ? y : lerp(py, y, alpha);
-        this._drawTeamBullet(ctx, ox, oy, ix, iy, b.owner, aiMask, unit, viewScale);
+        this._drawTeamBullet(ctx, ox, oy, ix, iy, b.owner, aiMask, unit, viewScale, isTeam2v2);
       }
       ctx.restore();
     }
@@ -1344,7 +1542,7 @@ class Renderer4399 {
         const ix = jumped ? x : lerp(px, x, alpha);
         const iy = jumped ? y : lerp(py, y, alpha);
         const ia = jumped ? a : lerpAngleDeg(pa, a, alpha);
-        this.sprites.drawProjectile(ctx, ox, oy, p, ix, iy, ia, unit, aiMask, viewScale);
+        this.sprites.drawProjectile(ctx, ox, oy, p, ix, iy, ia, unit, aiMask, viewScale, isTeam2v2);
       }
     }
 
@@ -1354,9 +1552,20 @@ class Renderer4399 {
     // 15. Fired laser beams
     this.vfx.drawLasers(ctx, snap, ox, oy, viewScale);
 
-    // 15.5. Optional overhead name & weapon tags (L)
-    if (spectatorCtx && spectatorCtx.showLabels && spectatorCtx.overlay) {
-      spectatorCtx.overlay.drawLabels(ctx, snap, ox, oy, unit, viewScale, tankPoses, this.cssWidth, this.cssHeight);
+    // 15.5. Ultra-translucent overhead name & weapon tags (L cycles 透标 -> 精简 -> 关)
+    if (spectatorCtx && spectatorCtx.labelMode && spectatorCtx.labelMode !== 'hidden' && spectatorCtx.overlay) {
+      spectatorCtx.overlay.drawLabels(
+        ctx,
+        snap,
+        ox,
+        oy,
+        unit,
+        viewScale,
+        tankPoses,
+        this.cssWidth,
+        this.cssHeight,
+        spectatorCtx.labelMode
+      );
     }
 
     // 16. Minimalist corner round badge inside stage
@@ -1365,7 +1574,10 @@ class Renderer4399 {
       ctx.font = '700 11px ui-monospace, Consolas, monospace';
       ctx.fillStyle = 'rgba(0,0,0,0.45)';
       ctx.textAlign = 'left';
-      ctx.fillText(`R${snap.round || 1} · T${snap.tick || 0} · ${modeLabel}`, 10, 18);
+      const tags = [`R${snap.round || 1}`, `T${snap.tick || 0}`, modeLabel];
+      if (isTeam2v2) tags.push('2v2团队战');
+      if (snap.brawl_mode) tags.push('护盾乱斗·全伤2次');
+      ctx.fillText(tags.join(' · '), 10, 18);
       ctx.restore();
     }
 
@@ -1375,12 +1587,12 @@ class Renderer4399 {
     }
   }
 
-  _drawTeamBullet(ctx, ox, oy, x, y, owner, aiMask, unit, viewScale) {
+  _drawTeamBullet(ctx, ox, oy, x, y, owner, aiMask, unit, viewScale, isTeam2v2 = false) {
     const sx = ox + x * viewScale;
     const sy = oy + y * viewScale;
     const s = unit * viewScale;
-    const laika = isLaikaSlot(owner, aiMask);
-    const colors = getTeamColors(owner, aiMask);
+    const laika = isLaikaSlot(owner, aiMask, isTeam2v2);
+    const colors = getTeamColors(owner, aiMask, isTeam2v2);
     const bodyColor = laika ? '#3D4552' : (colors.vecTurret || colors.badge);
     const specColor = laika ? '#E6EDF5' : 'rgba(255, 255, 255, 0.90)';
 
@@ -1457,8 +1669,10 @@ class InputController {
   }
 
   _bindTouch() {
+    // Only auto-enable touch controls on touch-primary devices (phones/tablets); desktop stays clean with mouse/keyboard
     const coarse = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
-    if (coarse || 'ontouchstart' in window) {
+    const noHover = window.matchMedia && window.matchMedia('(hover: none)').matches;
+    if (coarse && noHover) {
       this.setTouchVisible(true);
     }
 
@@ -1479,11 +1693,11 @@ class InputController {
       this._updateJoystickVisual();
     });
 
-    // Virtual analog joystick
+    // Virtual analog joystick (radius scales smoothly between portrait 132px and landscape 96px)
     const joyZone = this.dom.joystickZone;
-    const maxRadius = 38;
     const updateJoy = (clientX, clientY) => {
       const rect = joyZone.getBoundingClientRect();
+      const maxRadius = Math.max(24, rect.width * 0.30);
       const cx = rect.left + rect.width * 0.5;
       const cy = rect.top + rect.height * 0.5;
       let dx = clientX - cx;
@@ -1689,10 +1903,11 @@ class Tank4399App {
     this.localBrawlMode = false;
     this.latestSnap = null;
 
-    // Cyber Cricket Spectator Overlays (L Labels, X Trails)
-    this.showLabels = false;
+    // Cyber Cricket Spectator Overlays (L Labels: translucent -> compact -> hidden, X Trails)
+    this.labelMode = 'hidden';
     this.showTrails = false;
     this.labelsManualOverride = false;
+    this.subbarCollapsed = false;
 
     // Pacing & Telemetry
     this.pacingMode = 'auto';
@@ -1721,6 +1936,15 @@ class Tank4399App {
     this.netLastInputSentAt = 0;
     this.netLastInputByte = -1;
     this.netLastSnapTick = -1;
+    this.netAutoCollapsedMatch = false;
+    this.netInviteToastTimer = null;
+    this.netConfig = {
+      max_tanks: 4,
+      max_bullets: 5,
+      brawl_mode: false,
+      large_maze: false,
+      team_2v2: false,
+    };
 
     // Replay & Endgame Takeover state
     this.replayInfo = null;
@@ -1732,14 +1956,20 @@ class Tank4399App {
     this.replayLoadSeq = 0;
 
     this._initDefaults();
+    this._applyUrlParams();
     this._bindUiEvents();
+    this.labelMode = this._defaultLabelModeForContext();
     this._syncOverlayButtons();
     this._syncBrawlButton();
+    this._syncOnlineRuleUi();
+    this._syncSubbarToggleUi();
   }
 
   _collectDom() {
     const byId = (id) => document.getElementById(id);
     return {
+      subbar: byId('subbar'),
+      btnToggleSubbar: byId('btnToggleSubbar'),
       tabBtns: Array.from(document.querySelectorAll('.tab-btn')),
       panelLocal: byId('panelLocal'),
       panelOnline: byId('panelOnline'),
@@ -1766,11 +1996,17 @@ class Tank4399App {
       netNickname: byId('netNickname'),
       netRole: byId('netRole'),
       btnNetConnect: byId('btnNetConnect'),
+      btnNetCopyInvite: byId('btnNetCopyInvite'),
       netStatusBadge: byId('netStatusBadge'),
       netSyncBadge: byId('netSyncBadge'),
       btnNetResync: byId('btnNetResync'),
       netLobbyBar: byId('netLobbyBar'),
       netSeatList: byId('netSeatList'),
+      netHostRules: byId('netHostRules'),
+      btnNetRuleBrawl: byId('btnNetRuleBrawl'),
+      btnNetRuleLargeMaze: byId('btnNetRuleLargeMaze'),
+      btnNetRuleTeam2v2: byId('btnNetRuleTeam2v2'),
+      netRuleBadge: byId('netRuleBadge'),
       btnNetReady: byId('btnNetReady'),
       btnNetAddLaika: byId('btnNetAddLaika'),
       btnNetRemoveLaika: byId('btnNetRemoveLaika'),
@@ -1800,6 +2036,7 @@ class Tank4399App {
       takeoverBanner: byId('takeoverBanner'),
       takeoverSlotLabel: byId('takeoverSlotLabel'),
       canvas: byId('gameCanvas'),
+      teamScorePill: byId('teamScorePill'),
       scoreCards: byId('scoreCards'),
       laikaBox: byId('laikaBox'),
       laikaPortraitCanvas: byId('laikaPortraitCanvas'),
@@ -1816,8 +2053,61 @@ class Tank4399App {
 
   _initDefaults() {
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    const host = location.hostname || '127.0.0.1';
-    this.dom.netWsUrl.value = `${proto}://${host}:18080`;
+    if (location.host) {
+      this.dom.netWsUrl.value = `${proto}://${location.host}/ws`;
+    } else {
+      this.dom.netWsUrl.value = 'ws://127.0.0.1:11111/ws';
+    }
+  }
+
+  _applyUrlParams() {
+    try {
+      const params = new URLSearchParams(location.search);
+      const room = params.get('room');
+      const name = params.get('name');
+      const ws = params.get('ws');
+      const tab = (params.get('tab') || '').toLowerCase();
+
+      if (room && room.trim()) {
+        this.dom.netRoomId.value = room.trim().slice(0, 32);
+      }
+      if (name && name.trim()) {
+        this.dom.netNickname.value = name.trim().slice(0, 16);
+      }
+      if (ws && ws.trim()) {
+        this.dom.netWsUrl.value = ws.trim();
+      }
+      if (tab === 'online' || tab === 'replay' || tab === 'local') {
+        this.initialUrlTab = tab;
+      } else if (room && room.trim()) {
+        this.initialUrlTab = 'online';
+      } else {
+        this.initialUrlTab = null;
+      }
+    } catch (_) {
+      this.initialUrlTab = null;
+    }
+  }
+
+  _isCompactViewport() {
+    return window.innerWidth <= 900 || window.innerHeight <= 580;
+  }
+
+  setSubbarCollapsed(collapsed) {
+    this.subbarCollapsed = Boolean(collapsed);
+    if (this.dom.subbar) {
+      this.dom.subbar.classList.toggle('collapsed', this.subbarCollapsed);
+    }
+    this._syncSubbarToggleUi();
+    requestAnimationFrame(() => this.renderer.resize());
+  }
+
+  _syncSubbarToggleUi() {
+    const btn = this.dom.btnToggleSubbar;
+    if (!btn) return;
+    btn.textContent = this.subbarCollapsed ? '菜单 ▾' : '收起 ▴';
+    btn.setAttribute('aria-expanded', String(!this.subbarCollapsed));
+    btn.classList.toggle('active', !this.subbarCollapsed);
   }
 
   async start() {
@@ -1839,7 +2129,13 @@ class Tank4399App {
       if (this.localBrawlMode) {
         this.wasm.localSetBrawl(1);
       }
-      this.startLocalPreset('1p_laika');
+      this.startLocalPreset('1p_laika', { autoCollapse: false });
+      if (this.initialUrlTab && this.initialUrlTab !== 'local') {
+        this.switchTab(this.initialUrlTab);
+      } else if (window.innerHeight <= 520) {
+        // Maximize arena canvas immediately on landscape phones
+        this.setSubbarCollapsed(true);
+      }
     } else {
       this.dom.wasmStatusBanner.textContent =
         '未找到或无法加载 tank_wasm.wasm — 请先运行 tools\\build_wasm.cmd 编译核心';
@@ -1899,12 +2195,29 @@ class Tank4399App {
       }
     });
 
+    // Collapsible subbar drawer (mobile portrait & landscape)
+    this.dom.btnToggleSubbar?.addEventListener('click', () => {
+      this.audio.unlock();
+      this.audio.playUiClick();
+      this.setSubbarCollapsed(!this.subbarCollapsed);
+    });
+
+    const handleViewportResize = () => {
+      if (!this._isCompactViewport() && this.subbarCollapsed) {
+        this.setSubbarCollapsed(false);
+      } else {
+        requestAnimationFrame(() => this.renderer.resize());
+      }
+    };
+    window.addEventListener('resize', handleViewportResize, { passive: true });
+    window.addEventListener('orientationchange', handleViewportResize, { passive: true });
+
     // Local presets
     for (const btn of this.dom.presetBtns) {
       btn.addEventListener('click', () => {
         this.audio.unlock();
         this.audio.playUiClick();
-        this.startLocalPreset(btn.dataset.preset);
+        this.startLocalPreset(btn.dataset.preset, { autoCollapse: true });
       });
     }
 
@@ -1955,7 +2268,7 @@ class Tank4399App {
     // Online controls
     this.dom.netRole.addEventListener('change', () => {
       if (!this.labelsManualOverride) {
-        this.showLabels = this._defaultLabelsForContext();
+        this.labelMode = this._defaultLabelModeForContext();
         this._syncOverlayButtons();
       }
       this.dom.netRole.blur();
@@ -1966,6 +2279,33 @@ class Tank4399App {
       this.audio.playUiClick();
       if (this.netConnected) this.disconnectOnline();
       else this.connectOnline();
+    });
+
+    this.dom.btnNetCopyInvite?.addEventListener('click', () => {
+      this.audio.unlock();
+      this.audio.playUiClick();
+      this._copyInviteLink();
+    });
+
+    this.dom.btnNetRuleBrawl?.addEventListener('click', () => {
+      this.audio.playUiClick();
+      this._sendOnlineRuleToggle({ brawl_mode: !this.netConfig.brawl_mode });
+    });
+
+    this.dom.btnNetRuleLargeMaze?.addEventListener('click', () => {
+      this.audio.playUiClick();
+      this._sendOnlineRuleToggle({ large_maze: !this.netConfig.large_maze });
+    });
+
+    this.dom.btnNetRuleTeam2v2?.addEventListener('click', () => {
+      this.audio.playUiClick();
+      const next2v2 = !this.netConfig.team_2v2;
+      const patch = { team_2v2: next2v2 };
+      if (next2v2) {
+        patch.large_maze = true;
+        patch.max_tanks = Math.max(4, Number(this.netConfig.max_tanks) || 4);
+      }
+      this._sendOnlineRuleToggle(patch);
     });
 
     this.dom.btnNetReady.addEventListener('click', () => {
@@ -2174,17 +2514,28 @@ class Tank4399App {
     return Number(this.dom.netRole.value) === 3 || (this.netJoined && this.netYourSlot === null);
   }
 
-  _defaultLabelsForContext() {
-    if (this.activeTab === 'replay') return true;
-    if (this._isOnlineSpectator()) return true;
-    if (this.activeTab === 'local' && this.localPreset === '3laika') return true;
-    return false;
+  _defaultLabelModeForContext() {
+    if (this.activeTab === 'replay') return 'translucent';
+    if (this.activeTab === 'online') return 'translucent';
+    if (this.activeTab === 'local') {
+      if (
+        this.localBrawlMode ||
+        this.localPreset === '1p_2laika' ||
+        this.localPreset === '3laika' ||
+        this.localPreset === '4p_large' ||
+        this.localPreset === 'team_2v2'
+      ) {
+        return 'translucent';
+      }
+    }
+    return 'hidden';
   }
 
   _syncOverlayButtons() {
     if (this.dom.btnToggleLabels) {
-      this.dom.btnToggleLabels.textContent = this.showLabels ? '名牌: 开' : '名牌: 关';
-      this.dom.btnToggleLabels.classList.toggle('active', this.showLabels);
+      const labelName = LABEL_MODE_NAMES[this.labelMode] || '透标';
+      this.dom.btnToggleLabels.textContent = `名牌: ${labelName}`;
+      this.dom.btnToggleLabels.classList.toggle('active', this.labelMode !== 'hidden');
     }
     if (this.dom.btnToggleTrails) {
       this.dom.btnToggleTrails.textContent = this.showTrails ? '轨迹: 开' : '轨迹: 关';
@@ -2194,7 +2545,8 @@ class Tank4399App {
 
   toggleLabels() {
     this.labelsManualOverride = true;
-    this.showLabels = !this.showLabels;
+    const idx = LABEL_MODE_ORDER.indexOf(this.labelMode);
+    this.labelMode = LABEL_MODE_ORDER[(idx + 1) % LABEL_MODE_ORDER.length];
     this._syncOverlayButtons();
   }
 
@@ -2224,6 +2576,11 @@ class Tank4399App {
     this.dom.rttWrap.classList.toggle('hidden', tab !== 'online' || this.netRttMs === null);
     this.dom.takeoverBanner.classList.toggle('hidden', !(tab === 'replay' && this.replayInfo?.takeover));
 
+    // Expanding subbar when switching tabs ensures user sees the newly selected tab's controls
+    if (this.subbarCollapsed) {
+      this.setSubbarCollapsed(false);
+    }
+
     this.logicAccumMs = 0;
     this.vfx.reset();
     this.spectator.clearAll();
@@ -2231,7 +2588,7 @@ class Tank4399App {
     this.lastScoreKey = '';
 
     this.labelsManualOverride = false;
-    this.showLabels = this._defaultLabelsForContext();
+    this.labelMode = this._defaultLabelModeForContext();
     this._syncOverlayButtons();
 
     if (this.wasm.ready) {
@@ -2247,15 +2604,19 @@ class Tank4399App {
     this.dom.btnLocalBrawl.classList.toggle('brawl-active', on);
     this.dom.btnLocalBrawl.classList.toggle('active', on);
     this.dom.btnLocalBrawl.setAttribute('aria-pressed', String(on));
-    this.dom.btnLocalBrawl.textContent = on ? '护盾道具乱斗: 开 (B)' : '护盾道具乱斗 (B)';
+    this.dom.btnLocalBrawl.textContent = on ? '护盾道具乱斗 · 全伤2次 (B)' : '护盾道具乱斗 (B)';
     this.dom.btnLocalBrawl.title = on
-      ? '护盾乱斗已开启：全员护盾可抵挡2次任意致命伤害 + 随机特殊武器 + 每2秒刷箱 (B 关闭)'
+      ? '护盾道具乱斗已开启：全员护盾可抵挡2次任意致命伤害 + 随机原版4399道具 + 每2秒刷箱 (B 关闭)'
       : '开局全员护盾（护盾可抵挡2次任意致命伤害） + 随机原版4399道具 + 每2秒额外刷箱 (B)';
   }
 
   toggleLocalBrawl() {
     this.localBrawlMode = !this.localBrawlMode;
     this._syncBrawlButton();
+    if (!this.labelsManualOverride) {
+      this.labelMode = this._defaultLabelModeForContext();
+      this._syncOverlayButtons();
+    }
     if (this.wasm.ready) {
       this.wasm.localSetBrawl(this.localBrawlMode ? 1 : 0);
       this.lastScoreKey = '';
@@ -2270,20 +2631,22 @@ class Tank4399App {
     }
   }
 
-  startLocalPreset(preset) {
+  startLocalPreset(preset, opts = {}) {
     this.localPreset = preset;
     for (const btn of this.dom.presetBtns) {
       btn.classList.toggle('selected-preset', btn.dataset.preset === preset);
     }
     this._syncBrawlButton();
     if (!this.labelsManualOverride) {
-      this.showLabels = this._defaultLabelsForContext();
+      this.labelMode = this._defaultLabelModeForContext();
       this._syncOverlayButtons();
     }
     if (!this.wasm.ready) return;
 
     let tankCount = 2;
     let aiMask = 0b10;
+    let largeMaze = 0;
+    let team2v2 = 0;
     if (preset === '2p_local') {
       tankCount = 2;
       aiMask = 0;
@@ -2293,15 +2656,29 @@ class Tank4399App {
     } else if (preset === '3laika') {
       tankCount = 3;
       aiMask = 0b111;
+    } else if (preset === '4p_large') {
+      tankCount = 4;
+      aiMask = 0b1110;
+      largeMaze = 1;
+      team2v2 = 0;
+    } else if (preset === 'team_2v2') {
+      tankCount = 4;
+      aiMask = 0b1110;
+      largeMaze = 1;
+      team2v2 = 1;
     }
 
-    this.wasm.localNew(randomSeedBigInt(), tankCount, aiMask);
+    this.wasm.localNewConfigured(randomSeedBigInt(), tankCount, aiMask, largeMaze, team2v2);
     this.logicAccumMs = 0;
     this.vfx.reset();
     this.spectator.clearAll();
     this.audio.resetSequence();
     this.lastScoreKey = '';
     this._refreshSnapshot(0);
+
+    if (opts.autoCollapse && this._isCompactViewport()) {
+      this.setSubbarCollapsed(true);
+    }
   }
 
   // ---- Tab 2: Online Multiplayer ----
@@ -2383,7 +2760,7 @@ class Tank4399App {
 
       ws.onerror = () => {
         if (this.ws !== ws) return;
-        this._setNetStatus('连接出错 (检查端口 18080)', 'warn');
+        this._setNetStatus('连接出错 (检查服务器是否已启动)', 'warn');
       };
 
       ws.onclose = () => {
@@ -2416,12 +2793,100 @@ class Tank4399App {
     this.netConnected = false;
     this.netJoined = false;
     this.netRttMs = null;
+    this.netAutoCollapsedMatch = false;
     this.dom.btnNetConnect.textContent = '连接房间';
     this.dom.netLobbyBar.classList.add('hidden');
     this.dom.netSyncBadge.classList.add('hidden');
     this.dom.btnNetResync.classList.add('hidden');
     this.dom.rttWrap.classList.add('hidden');
     this._setNetStatus(label, '');
+  }
+
+  _copyInviteLink() {
+    const roomId = this.dom.netRoomId.value.trim() || 'room4399';
+    const base = location.origin && location.origin !== 'null' ? `${location.origin}${location.pathname}` : location.href.split('?')[0];
+    const inviteUrl = `${base}?tab=online&room=${encodeURIComponent(roomId)}`;
+
+    const showCopied = () => {
+      const btn = this.dom.btnNetCopyInvite;
+      if (!btn) return;
+      btn.textContent = '已复制!';
+      btn.classList.add('copied');
+      if (this.netInviteToastTimer) clearTimeout(this.netInviteToastTimer);
+      this.netInviteToastTimer = window.setTimeout(() => {
+        btn.textContent = '复制邀请链接';
+        btn.classList.remove('copied');
+        this.netInviteToastTimer = null;
+      }, 1800);
+    };
+
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(inviteUrl).then(showCopied).catch(() => {
+        this._fallbackCopyText(inviteUrl);
+        showCopied();
+      });
+    } else {
+      this._fallbackCopyText(inviteUrl);
+      showCopied();
+    }
+  }
+
+  _fallbackCopyText(text) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    } catch (_) {}
+  }
+
+  _sendOnlineRuleToggle(patch) {
+    if (!this.netConnected || !this.netIsHost || !this.wasm.ready) return;
+    const next = { ...this.netConfig, ...patch };
+    this.netConfig = next;
+    this._syncOnlineRuleUi();
+    const frame = this.wasm.netEncodeHostConfig(
+      Number(next.max_tanks) || 4,
+      Number(next.max_bullets) || 5,
+      next.brawl_mode ? 1 : 0,
+      next.large_maze ? 1 : 0,
+      next.team_2v2 ? 1 : 0
+    );
+    this._sendWsBytes(frame);
+  }
+
+  _syncOnlineRuleUi() {
+    const cfg = this.netConfig || {};
+    const brawl = Boolean(cfg.brawl_mode);
+    const large = Boolean(cfg.large_maze);
+    const t2v2 = Boolean(cfg.team_2v2);
+
+    if (this.dom.btnNetRuleBrawl) {
+      this.dom.btnNetRuleBrawl.classList.toggle('active', brawl);
+      this.dom.btnNetRuleBrawl.setAttribute('aria-pressed', String(brawl));
+    }
+    if (this.dom.btnNetRuleLargeMaze) {
+      this.dom.btnNetRuleLargeMaze.classList.toggle('active', large);
+      this.dom.btnNetRuleLargeMaze.classList.toggle('rule-dark', large);
+      this.dom.btnNetRuleLargeMaze.setAttribute('aria-pressed', String(large));
+    }
+    if (this.dom.btnNetRuleTeam2v2) {
+      this.dom.btnNetRuleTeam2v2.classList.toggle('active', t2v2);
+      this.dom.btnNetRuleTeam2v2.classList.toggle('rule-blue', t2v2);
+      this.dom.btnNetRuleTeam2v2.setAttribute('aria-pressed', String(t2v2));
+    }
+    if (this.dom.netRuleBadge) {
+      const parts = [];
+      if (brawl) parts.push('护盾乱斗');
+      if (large) parts.push('10×7大迷宫');
+      if (t2v2) parts.push('2v2');
+      this.dom.netRuleBadge.textContent = parts.length ? `模式: ${parts.join(' · ')}` : '模式: 标准经典';
+    }
   }
 
   _sendWsBytes(bytes) {
@@ -2451,7 +2916,7 @@ class Tank4399App {
       this.dom.netSyncBadge.classList.remove('hidden');
       this.dom.btnNetResync.classList.remove('hidden');
       if (!this.labelsManualOverride) {
-        this.showLabels = this._defaultLabelsForContext();
+        this.labelMode = this._defaultLabelModeForContext();
         this._syncOverlayButtons();
       }
     } else if (type === 'pong' && evt.client_time_ms) {
@@ -2487,6 +2952,10 @@ class Tank4399App {
           this.netLastTickPerfMs = performance.now();
           this.tickTimestamps.push(this.netLastTickPerfMs);
         }
+        if (!this.netAutoCollapsedMatch && this._isCompactViewport()) {
+          this.netAutoCollapsedMatch = true;
+          this.setSubbarCollapsed(true);
+        }
         this.latestSnap = snap;
         this.audio.playSnapshotSounds(snap);
       }
@@ -2496,7 +2965,17 @@ class Tank4399App {
   _renderLobby(lobby) {
     if (typeof lobby.is_host === 'boolean') this.netIsHost = lobby.is_host;
     if (lobby.your_slot !== undefined && lobby.your_slot !== null) this.netYourSlot = lobby.your_slot;
+    if (lobby.config && typeof lobby.config === 'object') {
+      this.netConfig = {
+        max_tanks: Number(lobby.config.max_tanks) || this.netConfig.max_tanks || 4,
+        max_bullets: Number(lobby.config.max_bullets) || this.netConfig.max_bullets || 5,
+        brawl_mode: Boolean(lobby.config.brawl_mode),
+        large_maze: Boolean(lobby.config.large_maze),
+        team_2v2: Boolean(lobby.config.team_2v2),
+      };
+    }
 
+    const isTeam2v2 = Boolean(this.netConfig.team_2v2);
     const allSeats = Array.isArray(lobby.seats) ? lobby.seats : [];
     const seats = allSeats.filter((s) => s.occupied !== false);
     const aiMask = seats.reduce(
@@ -2512,10 +2991,11 @@ class Tank4399App {
       chip.className = 'seat-chip' + (slot === this.netYourSlot ? ' me' : '');
       const dot = document.createElement('span');
       dot.className = 'seat-dot';
-      dot.style.background = getTeamColors(slot, aiMask).badge;
+      dot.style.background = getTeamColors(slot, aiMask, isTeam2v2).badge;
 
       const label = document.createElement('span');
       const tags = [];
+      if (isTeam2v2) tags.push(slot < 2 ? '红队' : '蓝队');
       if (seat.is_host || (lobby.is_host && slot === this.netYourSlot)) tags.push('房主');
       if (seat.is_ai || String(seat.role || '').toLowerCase().includes('laika')) tags.push('AI');
       if (seat.ready) tags.push('已准备');
@@ -2532,6 +3012,7 @@ class Tank4399App {
       }
     }
     this.dom.netSeatList.replaceChildren(frag);
+    this._syncOnlineRuleUi();
     this._updateOnlineButtons();
   }
 
@@ -2539,13 +3020,14 @@ class Tank4399App {
     this.dom.btnNetReady.textContent = this.netReady ? '取消准备' : '准备';
     this.dom.btnNetReady.classList.toggle('primary', !this.netReady);
     const hostEls = [
+      this.dom.netHostRules,
       this.dom.btnNetAddLaika,
       this.dom.btnNetRemoveLaika,
       this.dom.btnNetStart,
       this.dom.btnNetRestart,
     ];
     for (const el of hostEls) {
-      el.classList.toggle('hidden', !this.netIsHost);
+      if (el) el.classList.toggle('hidden', !this.netIsHost);
     }
   }
 
@@ -2812,12 +3294,14 @@ class Tank4399App {
         this.lastScoreKey = '__empty__';
         this.dom.scoreCards.replaceChildren();
         this.dom.laikaBox.classList.add('hidden');
+        this.dom.teamScorePill?.classList.add('hidden');
       }
       return;
     }
     const tanks = Array.isArray(snap.tanks) ? snap.tanks : [];
     const names = Array.isArray(snap.names) ? snap.names : [];
     const aiMask = Number(snap.ai_mask) || 0;
+    const isTeam2v2 = Boolean(snap.team_2v2);
     const equipByOwner = new Map();
     if (Array.isArray(snap.equipment)) {
       for (const eq of snap.equipment) {
@@ -2827,6 +3311,9 @@ class Tank4399App {
       }
     }
 
+    const redTeamScore = Number(tanks[0]?.score) || 0;
+    const blueTeamScore = Number(tanks[2]?.score) || 0;
+
     const key =
       tanks
         .map((t) => {
@@ -2834,13 +3321,32 @@ class Tank4399App {
           const eqTag = eq ? `${eq.kind}:${eq.impacts_left ?? 0}` : '';
           return `${t.id}:${t.score}:${t.alive ? 1 : 0}:${t.weapon}:${t.live_bullets ?? 0}:${t.max_bullets ?? 5}:${t.mines_left ?? 0}:${eqTag}:${names[t.id] || ''}`;
         })
-        .join('|') + `|ai=${aiMask}|me=${snap.your_slot}`;
+        .join('|') + `|ai=${aiMask}|me=${snap.your_slot}|2v2=${isTeam2v2 ? 1 : 0}`;
 
     if (key !== this.lastScoreKey) {
       this.lastScoreKey = key;
+
+      if (this.dom.teamScorePill) {
+        if (isTeam2v2) {
+          this.dom.teamScorePill.classList.remove('hidden');
+          const redSpan = document.createElement('span');
+          redSpan.className = 'team-score-red';
+          redSpan.textContent = `红队 ${redTeamScore}`;
+          const sepSpan = document.createElement('span');
+          sepSpan.className = 'team-score-sep';
+          sepSpan.textContent = ':';
+          const blueSpan = document.createElement('span');
+          blueSpan.className = 'team-score-blue';
+          blueSpan.textContent = `${blueTeamScore} 蓝队`;
+          this.dom.teamScorePill.replaceChildren(redSpan, sepSpan, blueSpan);
+        } else {
+          this.dom.teamScorePill.classList.add('hidden');
+        }
+      }
+
       const frag = document.createDocumentFragment();
       for (const t of tanks) {
-        const colors = getTeamColors(t.id, aiMask);
+        const colors = getTeamColors(t.id, aiMask, isTeam2v2);
         const card = document.createElement('div');
         card.className = 'score-card' + (!t.alive ? ' dead' : '') + (t.id === snap.your_slot ? ' mine' : '');
 
@@ -2853,24 +3359,47 @@ class Tank4399App {
 
         const nm = document.createElement('span');
         nm.className = 'score-name';
-        const defaultName = isLaikaSlot(t.id, aiMask) ? 'Laika AI' : `P${t.id + 1}`;
-        nm.textContent = names[t.id] || defaultName;
+        if (isTeam2v2) {
+          const teamBadge = document.createElement('span');
+          teamBadge.className = 'team-tag ' + (t.id < 2 ? 'red' : 'blue');
+          teamBadge.textContent = t.id < 2 ? '[红]' : '[蓝]';
+          nm.appendChild(teamBadge);
+        }
+        const defaultName = isTeam2v2
+          ? t.id === 0
+            ? 'P1'
+            : (aiMask & (1 << t.id)) !== 0
+              ? `AI${t.id + 1}`
+              : `P${t.id + 1}`
+          : isLaikaSlot(t.id, aiMask, false)
+            ? 'Laika AI'
+            : `P${t.id + 1}`;
+        nm.appendChild(document.createTextNode(names[t.id] || defaultName));
 
         const wp = document.createElement('span');
         wp.className = 'score-weapon';
         const wKey = normalizeWeaponKey(t.weapon);
-        let wText = WEAPON_LABELS_ZH[wKey] || '普通炮弹';
         if (!t.alive) {
-          wText = '已击毁';
+          wp.textContent = '已击毁';
         } else {
+          wp.appendChild(document.createTextNode(WEAPON_LABELS_ZH[wKey] || '普通炮弹'));
           const eq = equipByOwner.get(t.id);
-          if (eq && eq.kind === 'shield') {
-            wText += ` · 盾×${eq.impacts_left ?? 2}`;
-          } else if (eq && eq.kind === 'el_toro') {
-            wText += ` · 蛮牛×${eq.impacts_left ?? 1}`;
+          if (eq) {
+            const k = String(eq.kind || eq.type || '').toLowerCase();
+            if (k === 'shield') {
+              const left = eq.impacts_left !== undefined ? Number(eq.impacts_left) : 2;
+              const badge = document.createElement('span');
+              badge.className = 'equip-tag ' + (left <= 1 ? 'shield-low' : 'shield');
+              badge.textContent = `盾×${left}`;
+              wp.appendChild(badge);
+            } else if (k === 'el_toro' || k === 'eltoro') {
+              const badge = document.createElement('span');
+              badge.className = 'equip-tag toro';
+              badge.textContent = '蛮牛';
+              wp.appendChild(badge);
+            }
           }
         }
-        wp.textContent = wText;
 
         info.appendChild(nm);
         info.appendChild(wp);
@@ -2936,7 +3465,8 @@ class Tank4399App {
 
         const val = document.createElement('span');
         val.className = 'score-val';
-        val.textContent = String(t.score ?? 0);
+        const shownScore = isTeam2v2 ? (t.id < 2 ? redTeamScore : blueTeamScore) : t.score ?? 0;
+        val.textContent = String(shownScore);
 
         card.appendChild(sw);
         card.appendChild(info);
@@ -2946,8 +3476,8 @@ class Tank4399App {
       this.dom.scoreCards.replaceChildren(frag);
     }
 
-    // Authentic 4399 Laika animated expression portrait when Laika is present
-    const hasLaika = (aiMask & (1 << 1)) !== 0 && tanks.length >= 2;
+    // Authentic 4399 Laika animated expression portrait when classic Laika is present (not 2v2 red ally)
+    const hasLaika = !isTeam2v2 && (aiMask & (1 << 1)) !== 0 && tanks.length >= 2;
     this.dom.laikaBox.classList.toggle('hidden', !hasLaika);
     if (hasLaika) {
       const laikaTank = tanks[1];
@@ -3089,14 +3619,14 @@ class Tank4399App {
         this.activeTab === 'online'
           ? this.netConnected
             ? '已进入联机大厅 — 等待房主开始对战'
-            : '输入服务器地址 (如 ws://127.0.0.1:18080) 并点击连接房间'
+            : '点击“连接房间”加入联机大厅 (已自动配置同源服务器地址)'
           : this.activeTab === 'replay'
             ? '点击上方“精选斗蛐蛐录像”、打开 .ttrep 或直接拖入文件到此处'
             : '正在初始化 Pure 4399 战场...';
 
       this.renderer.render(this.latestSnap, alpha, modeLabel, emptyMsg, {
         overlay: this.spectator,
-        showLabels: this.showLabels,
+        labelMode: this.labelMode,
         showTrails: this.showTrails,
         nowMs: now,
       });

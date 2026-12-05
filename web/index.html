@@ -16,9 +16,9 @@
       </div>
 
       <nav class="mode-tabs" role="tablist" aria-label="游戏模式">
-        <button class="tab-btn active" data-tab="local" role="tab" aria-selected="true">本地 4399 对战</button>
-        <button class="tab-btn" data-tab="online" role="tab" aria-selected="false">在线联机 (与桌面端互通)</button>
-        <button class="tab-btn" data-tab="replay" role="tab" aria-selected="false">回放工坊 (.ttrep + 残局接管)</button>
+        <button class="tab-btn active" data-tab="local" role="tab" aria-selected="true">本地对战</button>
+        <button class="tab-btn" data-tab="online" role="tab" aria-selected="false" title="在线联机 (与桌面端互通)">在线联机</button>
+        <button class="tab-btn" data-tab="replay" role="tab" aria-selected="false" title="回放工坊 (.ttrep + 残局接管)">回放工坊</button>
       </nav>
 
       <div class="topbar-controls">
@@ -39,24 +39,27 @@
           <span id="rttWrap" class="hidden"><span class="sep">|</span> <span id="rttReadout">-- ms</span></span>
         </div>
 
-        <button id="btnToggleLabels" type="button" class="icon-btn" title="切换头顶名牌与武器标签 (L)">名牌: 关</button>
+        <button id="btnToggleLabels" type="button" class="icon-btn" title="循环切换头顶名牌: 透标 → 精简 → 关 (L)">名牌: 透标</button>
         <button id="btnToggleTrails" type="button" class="icon-btn" title="切换坦克移动轨迹 (X)">轨迹: 关</button>
         <button id="btnTouchToggle" type="button" class="icon-btn" title="显示/隐藏虚拟摇杆触控">手柄</button>
         <button id="btnMute" type="button" class="icon-btn" title="静音切换 (U)">音效: 开</button>
         <button id="btnFullscreen" type="button" class="icon-btn" title="全屏切换">全屏</button>
+        <button id="btnToggleSubbar" type="button" class="icon-btn subbar-toggle-btn" title="展开/收起模式与房间控制栏" aria-expanded="true">收起 ▴</button>
       </div>
     </header>
 
     <!-- Sub-toolbar: Tab-specific Pure 4399 Controls -->
-    <section class="subbar">
+    <section id="subbar" class="subbar">
       <!-- Tab 1: Local 4399 Battle -->
       <div id="panelLocal" class="tab-panel active">
         <div class="panel-row">
           <div class="btn-group">
-            <button class="arcade-btn primary" data-preset="1p_laika">1P vs Laika</button>
+            <button class="arcade-btn" data-preset="1p_laika">1P vs Laika</button>
             <button class="arcade-btn" data-preset="2p_local">双人同屏 (WASD+方向键)</button>
             <button class="arcade-btn" data-preset="1p_2laika">1P vs 双Laika</button>
             <button class="arcade-btn" data-preset="3laika">三Laika观战</button>
+            <button class="arcade-btn" data-preset="4p_large" title="10×7 大迷宫 + 分散出生，1P vs 3 Laika">4P 大迷宫混战</button>
+            <button class="arcade-btn" data-preset="team_2v2" title="10×7 大迷宫 + 对角出生，P1+红AI vs 蓝双AI">2v2 团队战</button>
           </div>
           <div class="btn-group">
             <button id="btnLocalRestart" class="arcade-btn accent">重新开局 (R)</button>
@@ -88,7 +91,7 @@
         <div class="panel-row online-form">
           <label class="field">
             <span>服务器</span>
-            <input id="netWsUrl" type="text" class="arcade-input url-input" placeholder="ws://127.0.0.1:18080" />
+            <input id="netWsUrl" type="text" class="arcade-input url-input" placeholder="ws://127.0.0.1:11111/ws" />
           </label>
           <label class="field">
             <span>房间号</span>
@@ -105,20 +108,29 @@
               <option value="3">观战</option>
             </select>
           </label>
-          <button id="btnNetConnect" class="arcade-btn primary">连接房间</button>
+          <button id="btnNetConnect" type="button" class="arcade-btn primary">连接房间</button>
+          <button id="btnNetCopyInvite" type="button" class="arcade-btn" title="复制邀请链接，好友打开即自动定位到此房间">复制邀请链接</button>
           <span id="netStatusBadge" class="status-badge">未连接</span>
           <span id="netSyncBadge" class="status-badge ok hidden">0 不同步</span>
-          <button id="btnNetResync" class="arcade-btn small hidden" title="向服务器请求权威快照">请求同步</button>
+          <button id="btnNetResync" type="button" class="arcade-btn small hidden" title="向服务器请求权威快照">请求同步</button>
         </div>
 
         <div id="netLobbyBar" class="lobby-bar hidden">
           <div id="netSeatList" class="seat-list"></div>
+          <div class="lobby-rules">
+            <div id="netHostRules" class="host-rules host-only hidden">
+              <button id="btnNetRuleBrawl" type="button" class="arcade-btn small rule-toggle" aria-pressed="false" title="全员护盾乱斗 (可抵挡2次任意致命伤害)">护盾乱斗</button>
+              <button id="btnNetRuleLargeMaze" type="button" class="arcade-btn small rule-toggle" aria-pressed="false" title="10×7 大迷宫 + 分散出生">10×7大迷宫</button>
+              <button id="btnNetRuleTeam2v2" type="button" class="arcade-btn small rule-toggle" aria-pressed="false" title="2v2 红蓝团队战">2v2团队</button>
+            </div>
+            <span id="netRuleBadge" class="status-badge rule-badge">模式: 标准经典</span>
+          </div>
           <div class="lobby-actions">
-            <button id="btnNetReady" class="arcade-btn">准备</button>
-            <button id="btnNetAddLaika" class="arcade-btn host-only hidden">+ 加 Laika</button>
-            <button id="btnNetRemoveLaika" class="arcade-btn host-only hidden">- 删 Laika</button>
-            <button id="btnNetStart" class="arcade-btn primary host-only hidden">开始对战</button>
-            <button id="btnNetRestart" class="arcade-btn accent host-only hidden">下一局</button>
+            <button id="btnNetReady" type="button" class="arcade-btn">准备</button>
+            <button id="btnNetAddLaika" type="button" class="arcade-btn host-only hidden">+ 加 Laika</button>
+            <button id="btnNetRemoveLaika" type="button" class="arcade-btn host-only hidden">- 删 Laika</button>
+            <button id="btnNetStart" type="button" class="arcade-btn primary host-only hidden">开始对战</button>
+            <button id="btnNetRestart" type="button" class="arcade-btn accent host-only hidden">下一局</button>
           </div>
         </div>
       </div>
@@ -180,6 +192,7 @@
 
       <!-- Authentic 4399 Bottom Score & Laika Strip -->
       <div id="scoreStrip" class="score-strip">
+        <div id="teamScorePill" class="team-score-pill hidden" aria-label="2v2 团队比分"></div>
         <div id="scoreCards" class="score-cards"></div>
         <div id="laikaBox" class="laika-box hidden">
           <canvas id="laikaPortraitCanvas" width="76" height="64"></canvas>

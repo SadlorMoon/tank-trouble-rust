@@ -78,7 +78,7 @@ impl SeatRole {
     }
 }
 
-/// 纯 4399 房间配置（仅包含原版 4399 参数）。
+/// 纯 4399 房间配置（包含原版 4399 参数及乱斗/大地图/2v2 对局模式开关）。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RoomConfig {
     pub max_tanks: u8,
@@ -86,6 +86,9 @@ pub struct RoomConfig {
     pub use_smooth_collision: bool,
     pub crate_max: u8,
     pub crate_interval_mult: f64,
+    pub brawl_mode: bool,
+    pub large_maze: bool,
+    pub team_2v2: bool,
 }
 
 impl Default for RoomConfig {
@@ -96,6 +99,9 @@ impl Default for RoomConfig {
             use_smooth_collision: true,
             crate_max: 3,
             crate_interval_mult: 1.0,
+            brawl_mode: false,
+            large_maze: false,
+            team_2v2: false,
         }
     }
 }
@@ -131,6 +137,9 @@ pub struct MatchStartInfo {
     pub options: BattleOptions,
     pub seat_names: Vec<String>,
     pub your_slot: Option<u8>,
+    pub brawl_mode: bool,
+    pub spread_spawns: bool,
+    pub team_2v2: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -264,6 +273,10 @@ impl Writer {
         self.bool(cfg.use_smooth_collision);
         self.u8(cfg.crate_max);
         self.f64(cfg.crate_interval_mult);
+        let flags = u8::from(cfg.brawl_mode)
+            | (u8::from(cfg.large_maze) << 1)
+            | (u8::from(cfg.team_2v2) << 2);
+        self.u8(flags);
     }
 
     fn seats(&mut self, seats: &[LobbySeat]) {
@@ -361,12 +374,21 @@ impl<'a> Reader<'a> {
     }
 
     fn room_config(&mut self) -> Result<RoomConfig, NetError> {
+        let max_tanks = self.u8()?;
+        let max_bullets = self.u8()?;
+        let use_smooth_collision = self.bool()?;
+        let crate_max = self.u8()?;
+        let crate_interval_mult = self.f64()?;
+        let flags = self.u8()?;
         Ok(RoomConfig {
-            max_tanks: self.u8()?,
-            max_bullets: self.u8()?,
-            use_smooth_collision: self.bool()?,
-            crate_max: self.u8()?,
-            crate_interval_mult: self.f64()?,
+            max_tanks,
+            max_bullets,
+            use_smooth_collision,
+            crate_max,
+            crate_interval_mult,
+            brawl_mode: (flags & 1) != 0,
+            large_maze: (flags & 2) != 0,
+            team_2v2: (flags & 4) != 0,
         })
     }
 
@@ -551,6 +573,10 @@ impl ServerMsg {
                     w.str(name);
                 }
                 w.opt_slot(info.your_slot);
+                let flags = u8::from(info.brawl_mode)
+                    | (u8::from(info.spread_spawns) << 1)
+                    | (u8::from(info.team_2v2) << 2);
+                w.u8(flags);
                 w.finish()
             }
             Self::TickBroadcast(frame) => {
@@ -635,6 +661,7 @@ impl ServerMsg {
                     seat_names.push(r.str(64)?);
                 }
                 let your_slot = r.opt_slot()?;
+                let flags = r.u8()?;
                 Ok(Self::MatchStart(MatchStartInfo {
                     seed,
                     tank_count,
@@ -642,6 +669,9 @@ impl ServerMsg {
                     options: battle.with_crates(crates),
                     seat_names,
                     your_slot,
+                    brawl_mode: (flags & 1) != 0,
+                    spread_spawns: (flags & 2) != 0,
+                    team_2v2: (flags & 4) != 0,
                 }))
             }
             4 => {
@@ -707,7 +737,12 @@ mod tests {
             ClientMsg::HostCommand(HostAction::AddLaika),
             ClientMsg::HostCommand(HostAction::RemoveLaika),
             ClientMsg::HostCommand(HostAction::RestartRound),
-            ClientMsg::HostCommand(HostAction::SetConfig(RoomConfig::default())),
+            ClientMsg::HostCommand(HostAction::SetConfig(RoomConfig {
+                brawl_mode: true,
+                large_maze: true,
+                team_2v2: true,
+                ..RoomConfig::default()
+            })),
             ClientMsg::InputTick {
                 tick: 125,
                 input_byte: encode_input_byte(inp),
@@ -765,6 +800,9 @@ mod tests {
                 options: RoomConfig::default().to_battle_options(),
                 seat_names: vec!["P1".into(), "P2".into(), "Laika".into()],
                 your_slot: Some(1),
+                brawl_mode: true,
+                spread_spawns: true,
+                team_2v2: false,
             }),
             ServerMsg::StateSnapshot {
                 tick: 50,
