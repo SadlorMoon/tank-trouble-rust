@@ -69,7 +69,7 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
 
 ### 1. 直接让模板 Bot 与内置对手开打
 ```bash
-# 查看完整引擎 CLI 参数（支持 2~8 人混战、2v2、--brawl-shield 护盾乱斗、--maze、--replay 等）
+# 查看完整引擎 CLI 参数（支持 2~16 人混战、2v2、--teams 任意编队、--brawl-shield 护盾乱斗、--maze、--replay 等）
 ./bin/tank_arena.exe --help
 
 # Python 模板 vs Laika（5 局）

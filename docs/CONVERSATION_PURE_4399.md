@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 3122 条步骤事件）
-> 完整无截断渲染：71 轮用户输入，603 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 3135 条步骤事件）
+> 完整无截断渲染：72 轮用户输入，605 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -4975,3 +4975,33 @@ git clone --branch sdk-blackbox --single-branch https://github.com/SadlorMoon/ta
 ### Assistant #603 (2026-12-05T13:10:18Z)
 
 两张 16 人 `8v8` 预览图视觉验收非常惊艳：4×4 共 16 张编队卡片与红/蓝/绿/黄点击切队标签整齐无溢出，`14×9` 超大迷宫里 16 辆车、半透明阵营护盾与底部阵营存活/得分 HUD 清爽利落。等 `tank_arena.exe` 编译完立刻同步对话记录并推送到 `main`。
+
+### Assistant #604 (2026-12-05T13:11:17Z)
+
+桌面端 `main` 分支的 **2~16 人任意编队** 已经补齐、全量测试通过、Release 编译完成并推送到 `origin/main`（commit `05a6279`），网页端/联机房间保持 8 人上限不变：
+
+### 已完成改动
+1. **核心上限 16 人 + 网页服务端稳守 8 人**
+   - [config.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/config.rs)：`MAX_TANKS` 提升至 **`16`**（全部原版 4399 黄金哈希与状态序列化测试零回归）。
+   - [room.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_server/src/room.rs)：联机房间显式锁定 `MAX_SERVER_ROOM_TANKS = 8`，网页端维持 2~8 人轻量上限。
+2. **桌面端「多人/乱斗」菜单支持 2~16 人自由分队**（[menus.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/menus.rs)、[main.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/main.rs)、[bot_pool.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/bot_pool.rs)）
+   - 顶部三态模式切换：**`自由混战 (FFA)`** / **`2v2 团队`** / **`自定义分队`**；
+   - 支持 `+ 加对手`、`- 删对手`、`+4` 快速扩编至 **16 人**，卡片网格自动在 3×2 / 4×3 / 4×4 间自适应；
+   - `自定义分队` 下每个槽位（含 P1 与所有 AI）都有独立可点击阵营标签，支持在 **`红队` / `蓝队` / `绿队` / `黄队`** 四阵营间自由切队（点击 AI 卡片主体仍可切换 `Laika / Master4399 / Sniper / Rusher / Trapper`），并内置一键预设：`双人同屏`、`4P全明星`、`2v2巅峰`、`3v3大地图`、`1v3首领`、`4v4军团`、`8v8史诗 (16P)`、`16人混战 (FFA)`；
+   - 命令行同样支持 `--teams 0,1,1,...`，并按人数自动匹配大地图（4~8 人 `10×7`、9~12 人 `12×8`、13~16 人 **`14×9` 超大迷宫** + 分散出生）。
+3. **16 车配色、四阵营涂装与紧凑计分条**（[tank.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/render/tank.rs)、[assets.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/assets.rs)、[vfx.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/render/vfx.rs)、[hud.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/render/hud.rs)、[spectator_hud.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/spectator_hud.rs)）
+   - 保留 0~7 号位原版配色不变，补齐 8~15 号位高对比度 FFA 配色及红/蓝/绿/黄四阵营统一涂装（车体、子弹、护盾、特效、`[红]/[蓝]/[绿]/[黄]` 头顶透标全同步）；
+   - 超过 4 人的团队战自动切换为按阵营聚合的底部计分卡（显示阵营分、`N/M活` 存活点数、弹药与护盾状态）；9~16 人混战自动排布为紧凑双排计分条。
+
+### 验收结果
+- 全工作区测试全绿（0 失败、0 警告）：`tank_core` 100 项、`tank_ai` 30 项、`tank_arena` 6 项、`tank_net` 1 项、`tank_server` 8 项、`tank_debug_app` 131 项；
+- Release 二进制 `target/release/tank_debug_app.exe` 与 `target/release/tank_arena.exe` 均已更新；
+- `1280×720` 渲染预览验收：[desktop_16p_menu_preview.png](file:///C:/Users/Administrator/.gemini/antigravity/brain/229e06ff-3ead-4a17-8d0b-a38d4bb696aa/scratch/desktop_16p_menu_preview.png)（16 人 8v8 分队菜单）与 [desktop_16p_arena_preview.png](file:///C:/Users/Administrator/.gemini/antigravity/brain/229e06ff-3ead-4a17-8d0b-a38d4bb696aa/scratch/desktop_16p_arena_preview.png)（16 车 8v8 `14×9` 实战画面）。
+
+## User #72 (2026-12-05T13:13:15Z)
+
+帮我重新拉一下黑盒分支
+
+### Assistant #605 (2026-12-05T13:13:19Z)
+
+好嘞！我先把刚升级支持 **2~16 人任意编队** 的新版 `tank_arena.exe` 和 `tank_viewer.exe` 重新打包推送到 `sdk-blackbox` 分支，然后再帮你把你电脑里的 `Desktop\tanktest\tank-sdk-blackbox` 刷新拉取到最新版本。
