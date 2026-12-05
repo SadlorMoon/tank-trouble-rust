@@ -223,10 +223,14 @@ const STYLE_TORO_EXHAUST = {
 };
 
 const MAX_CLOUDS = 480;
+const MAX_CLOUDS_CROWD = 220;
 const MAX_DEBRIS = 96;
 const MAX_SPARKS = 360;
+const MAX_SPARKS_CROWD = 160;
 const CLOUD_SPRITE_SIZE = 64;
 const CLOUD_SPRITE_RADIUS = 30;
+const SHIELD_SPRITE_SIZE = 128;
+const SHIELD_SPRITE_RADIUS = 62;
 const SHIELD_WAVE_OUTER_RATIO = 0.62;
 const SPARK_ALPHA_TEAM = 118 / 255;
 const SPARK_ALPHA_CHARCOAL = 118 / 255;
@@ -263,8 +267,11 @@ export class Vfx4399 {
     this.prevCrates = [];
     this.prevMines = [];
     this.timeSec = 0;
+    this.crowdMode = false;
     this.cloudSpriteCache = new Map(); // `${soft?1:0}|${hex}` -> offscreen canvas
     this.deathRayTileCache = new Map(); // hex -> 64x2 tileable linear gradient canvas
+    this.shieldBaseCache = new Map(); // hex -> 128x128 baked shield disc canvas
+    this.shieldWaveCache = new Map(); // phaseIdx (0..29) -> 128x128 baked shield wave canvas
   }
 
   reset() {
@@ -306,7 +313,8 @@ export class Vfx4399 {
   }
 
   _pushCloud(x, y, vx, vy, unit, colorHex, alpha, style) {
-    if (this.clouds.length >= MAX_CLOUDS) return;
+    const cap = this.crowdMode ? MAX_CLOUDS_CROWD : MAX_CLOUDS;
+    if (this.clouds.length >= cap) return;
     let radius = (style.diameter * unit) * 0.5;
     let growth = radius * style.growth;
     if (style.soft) {
@@ -370,7 +378,8 @@ export class Vfx4399 {
   }
 
   _pushSpark(x, y, vx, vy, radius, colorHex, baseAlpha, lifetime) {
-    if (this.sparks.length >= MAX_SPARKS) return;
+    const cap = this.crowdMode ? MAX_SPARKS_CROWD : MAX_SPARKS;
+    if (this.sparks.length >= cap) return;
     this.sparks.push({
       x,
       y,
@@ -484,6 +493,7 @@ export class Vfx4399 {
       const unit = (Number(snap.scale) || 50) / 50.0;
       const aiMask = Number(snap.ai_mask) || 0;
       const isTeam2v2 = Boolean(snap.team_2v2);
+      this.crowdMode = Array.isArray(snap.tanks) && snap.tanks.length >= 5;
 
       // Consume discrete explosion events once per event_seq
       const seq = snap.event_seq;
@@ -852,6 +862,8 @@ export class Vfx4399 {
     }
 
     // Continuous 5-cloud missile exhaust with 50% target color tint (Desktop vfx.rs L1356-1391)
+    const missileSmokeCount = this.crowdMode ? 3 : MISSILE_SMOKE_CLOUDS;
+    const cloudCap = this.crowdMode ? MAX_CLOUDS_CROWD : MAX_CLOUDS;
     for (const proj of curProjs) {
       const kind = normalizeProjectileKey(proj.kind);
       if (kind !== 'homing' && kind !== 'remote') continue;
@@ -860,8 +872,8 @@ export class Vfx4399 {
       const pvx = proj.vx !== undefined ? Number(proj.vx) : px - (proj.px !== undefined ? Number(proj.px) : px);
       const pvy = proj.vy !== undefined ? Number(proj.vy) : py - (proj.py !== undefined ? Number(proj.py) : py);
       const backwards = localPt(0, 0, Number(proj.angle) || 0, unit, 0, 8.0);
-      for (let m = 0; m < MISSILE_SMOKE_CLOUDS; m++) {
-        if (this.clouds.length >= MAX_CLOUDS) break;
+      for (let m = 0; m < missileSmokeCount; m++) {
+        if (this.clouds.length >= cloudCap) break;
         const targetTint =
           kind === 'homing' &&
           proj.locked &&
@@ -959,7 +971,8 @@ export class Vfx4399 {
             const hitY = Array.isArray(imp)
               ? Number(imp[1])
               : Number(eq.y ?? 0) + Number(imp.dy ?? imp.offset?.[1] ?? 0);
-            for (let s = 0; s < 50; s++) {
+            const shieldSparkCount = this.crowdMode ? 20 : 50;
+            for (let s = 0; s < shieldSparkCount; s++) {
               const ang = Math.random() * Math.PI * 2;
               const spd = 3.0 * (0.5 + 2.0 * Math.random()) * unit;
               const vx = Math.cos(ang) * spd;
@@ -1038,20 +1051,23 @@ export class Vfx4399 {
         if (mLen > 0.05 * unit && mLen < 18 * unit) {
           const bx = (-3.0 * unit * mx) / mLen;
           const by = (-3.0 * unit * my) / mLen;
-          for (const side of [-1, 1]) {
-            const p0 = localPt(tx, ty, ang, unit, side * 6.0, 9.0);
-            this._pushCloud(
-              p0.x,
-              p0.y,
-              bx + (Math.random() * 2 - 1) * unit,
-              by + (Math.random() * 2 - 1) * unit,
-              unit,
-              DUST_HEX,
-              45,
-              STYLE_LANDING
-            );
+          if (!this.crowdMode || ((tickNum + t.id) & 1) === 0) {
+            const sides = this.crowdMode ? [(tickNum + t.id) & 2 ? 1 : -1] : [-1, 1];
+            for (const side of sides) {
+              const p0 = localPt(tx, ty, ang, unit, side * 6.0, 9.0);
+              this._pushCloud(
+                p0.x,
+                p0.y,
+                bx + (Math.random() * 2 - 1) * unit,
+                by + (Math.random() * 2 - 1) * unit,
+                unit,
+                DUST_HEX,
+                45,
+                STYLE_LANDING
+              );
+            }
           }
-          if (Math.random() > 0.3) {
+          if (Math.random() > (this.crowdMode ? 0.65 : 0.3)) {
             const pvx = bx * (5 / 3) + (Math.random() * 2 - 1) * unit;
             const pvy = by * (5 / 3) + (Math.random() * 2 - 1) * unit;
             const sideJitter = (Math.random() - 0.5) * 4.0;
@@ -1170,38 +1186,47 @@ export class Vfx4399 {
     this._drawClouds(ctx, ox, oy, viewScale, false);
 
     // Authentic 4-point velocity-aligned diamond sparks with motion tails (Desktop vfx.rs L1717-1752)
-    for (const sp of this.sparks) {
-      const life = Math.max(0, 1 - sp.age / sp.lifetime);
-      if (life <= 0.01) continue;
-      const r = sp.radius * (0.45 + life * 0.55);
-      const sx = ox + sp.x * viewScale;
-      const sy = oy + sp.y * viewScale;
-      const baseAlpha = sp.baseAlpha !== undefined ? sp.baseAlpha : SPARK_ALPHA_TEAM;
-      const tailAlpha = baseAlpha * life * 0.22;
+    // Fast path: zero ctx.save/restore, zero atan2, zero hexToRgba string churn per spark.
+    if (this.sparks.length > 0) {
       ctx.save();
-      if (tailAlpha >= 4 / 255) {
-        const tx = ox + (sp.x - sp.vx * 0.56) * viewScale;
-        const ty = oy + (sp.y - sp.vy * 0.56) * viewScale;
+      ctx.lineCap = 'butt';
+      for (let i = 0; i < this.sparks.length; i++) {
+        const sp = this.sparks[i];
+        const life = 1 - sp.age / sp.lifetime;
+        if (life <= 0.01) continue;
+        const r = sp.radius * (0.45 + life * 0.55);
+        const sx = ox + sp.x * viewScale;
+        const sy = oy + sp.y * viewScale;
+        const baseAlpha = sp.baseAlpha !== undefined ? sp.baseAlpha : SPARK_ALPHA_TEAM;
+        const tailAlpha = baseAlpha * life * 0.22;
+        const rs = Math.max(0.7, r * viewScale);
+
+        if (tailAlpha >= 4 / 255) {
+          ctx.globalAlpha = tailAlpha;
+          ctx.strokeStyle = sp.color;
+          ctx.lineWidth = Math.max(0.75, rs);
+          ctx.beginPath();
+          ctx.moveTo(ox + (sp.x - sp.vx * 0.56) * viewScale, oy + (sp.y - sp.vy * 0.56) * viewScale);
+          ctx.lineTo(sx, sy);
+          ctx.stroke();
+        }
+
+        const vLen = Math.hypot(sp.vx, sp.vy);
+        const ux = vLen > 1e-6 ? sp.vx / vLen : 1;
+        const uy = vLen > 1e-6 ? sp.vy / vLen : 0;
+        const px = -uy;
+        const py = ux;
+
+        ctx.globalAlpha = baseAlpha * Math.sqrt(life);
+        ctx.fillStyle = sp.color;
         ctx.beginPath();
-        ctx.moveTo(tx, ty);
-        ctx.lineTo(sx, sy);
-        ctx.strokeStyle = hexToRgba(sp.color, tailAlpha);
-        ctx.lineWidth = Math.max(0.75, r * viewScale);
-        ctx.lineCap = 'butt';
-        ctx.stroke();
+        ctx.moveTo(sx + ux * 1.27 * rs, sy + uy * 1.27 * rs);
+        ctx.lineTo(sx + px * 0.85 * rs, sy + py * 0.85 * rs);
+        ctx.lineTo(sx - ux * 1.04 * rs, sy - uy * 1.04 * rs);
+        ctx.lineTo(sx - px * 0.72 * rs, sy - py * 0.72 * rs);
+        ctx.closePath();
+        ctx.fill();
       }
-      const ang = Math.atan2(sp.vy, sp.vx);
-      const rs = Math.max(0.7, r * viewScale);
-      ctx.translate(sx, sy);
-      ctx.rotate(ang);
-      ctx.beginPath();
-      ctx.moveTo(1.27 * rs, 0);
-      ctx.lineTo(0, 0.85 * rs);
-      ctx.lineTo(-1.04 * rs, 0);
-      ctx.lineTo(0, -0.72 * rs);
-      ctx.closePath();
-      ctx.fillStyle = hexToRgba(sp.color, baseAlpha * Math.sqrt(life));
-      ctx.fill();
       ctx.restore();
     }
 
@@ -1729,6 +1754,57 @@ export class Vfx4399 {
    *   3. Expanding white internal energy wave cropped at 0.62 * radius (peak 0.08 + 0.34*phase, alpha 148/255)
    *   4. 3-layer bright directional shockwave arc (#FFF1DE / #FFFFFF / #FFFFFF)
    */
+  _getShieldBaseSprite(tintHex) {
+    let canvas = this.shieldBaseCache.get(tintHex);
+    if (canvas) return canvas;
+    if (this.shieldBaseCache.size > 32) this.shieldBaseCache.clear();
+    canvas = document.createElement('canvas');
+    canvas.width = SHIELD_SPRITE_SIZE;
+    canvas.height = SHIELD_SPRITE_SIZE;
+    const cctx = canvas.getContext('2d');
+    const c = SHIELD_SPRITE_SIZE * 0.5;
+    const [r, g, b] = parseHexRgb(tintHex);
+    const grad = cctx.createRadialGradient(c, c, 0, c, c, SHIELD_SPRITE_RADIUS);
+    grad.addColorStop(0.0, `rgba(${r},${g},${b},${(130 / 255).toFixed(4)})`);
+    grad.addColorStop(0.88, `rgba(${r},${g},${b},${(130 / 255).toFixed(4)})`);
+    grad.addColorStop(0.98, `rgba(${r},${g},${b},${(115 / 255).toFixed(4)})`);
+    grad.addColorStop(1.0, `rgba(${r},${g},${b},0)`);
+    cctx.fillStyle = grad;
+    cctx.beginPath();
+    cctx.arc(c, c, SHIELD_SPRITE_RADIUS, 0, Math.PI * 2);
+    cctx.fill();
+    this.shieldBaseCache.set(tintHex, canvas);
+    return canvas;
+  }
+
+  _getShieldWaveSprite(phaseIdx) {
+    const idx = ((phaseIdx % 30) + 30) % 30;
+    let canvas = this.shieldWaveCache.get(idx);
+    if (canvas) return canvas;
+    canvas = document.createElement('canvas');
+    canvas.width = SHIELD_SPRITE_SIZE;
+    canvas.height = SHIELD_SPRITE_SIZE;
+    const cctx = canvas.getContext('2d');
+    const c = SHIELD_SPRITE_SIZE * 0.5;
+    const wavePhase = idx / 30.0;
+    const peak = 0.08 + 0.34 * wavePhase;
+    const inner = Math.max(0, peak - 0.14);
+    const outer = Math.min(0.85, peak + 0.18);
+    const cropR = SHIELD_SPRITE_RADIUS * SHIELD_WAVE_OUTER_RATIO;
+    const grad = cctx.createRadialGradient(c, c, 0, c, c, SHIELD_SPRITE_RADIUS);
+    grad.addColorStop(0.0, `rgba(255,255,255,${(18 / 255).toFixed(4)})`);
+    grad.addColorStop(inner, `rgba(255,255,255,${(24 / 255).toFixed(4)})`);
+    grad.addColorStop(peak, `rgba(255,255,255,${(148 / 255).toFixed(4)})`);
+    grad.addColorStop(outer, 'rgba(255,255,255,0)');
+    grad.addColorStop(1.0, 'rgba(255,255,255,0)');
+    cctx.fillStyle = grad;
+    cctx.beginPath();
+    cctx.arc(c, c, cropR, 0, Math.PI * 2);
+    cctx.fill();
+    this.shieldWaveCache.set(idx, canvas);
+    return canvas;
+  }
+
   drawShields(ctx, snap, ox, oy, viewScale, tankPoses) {
     if (!Array.isArray(snap.equipment) || snap.equipment.length === 0) return;
     const unit = (Number(snap.scale) || 50) / 50.0;
@@ -1755,7 +1831,7 @@ export class Vfx4399 {
       const tint = colors.vecTurret;
       const impactsLeft = eq.impacts_left !== undefined ? Number(eq.impacts_left) : 2;
       const strength = impactsLeft === 0 ? 0.62 : 1.0;
-      const wavePhase = ((Number(eq.wave_phase ?? eq.age) || 0) % 30) / 30.0;
+      const phaseIdx = Math.floor(Number(eq.wave_phase ?? eq.age) || 0);
 
       const rawImpacts = Array.isArray(eq.impacts) ? eq.impacts.filter(Boolean) : [];
       const rawCx = Number(eq.x ?? eq.center?.[0] ?? cx);
@@ -1783,34 +1859,14 @@ export class Vfx4399 {
         this._drawShieldHexGrid(ctx, sx, sy, sr, unit * viewScale, tint, strength, tick, activeImpacts, viewScale);
       }
 
-      // 2. Authentic base disc: (0.0: 130/255, 0.88: 130/255, 0.98: 115/255, 1.0: 0) * strength
-      const baseAlphaInner = (130 / 255) * strength;
-      const baseAlphaEdge = (115 / 255) * strength;
-      const discGrad = ctx.createRadialGradient(sx, sy, 0, sx, sy, sr);
-      discGrad.addColorStop(0.0, hexToRgba(tint, baseAlphaInner));
-      discGrad.addColorStop(0.88, hexToRgba(tint, baseAlphaInner));
-      discGrad.addColorStop(0.98, hexToRgba(tint, baseAlphaEdge));
-      discGrad.addColorStop(1.0, hexToRgba(tint, 0));
-      ctx.fillStyle = discGrad;
-      ctx.beginPath();
-      ctx.arc(sx, sy, sr, 0, Math.PI * 2);
-      ctx.fill();
-
-      // 3. Authentic expanding white internal energy wave cropped at 0.62 * radius
-      const peak = 0.08 + 0.34 * wavePhase;
-      const inner = Math.max(0, peak - 0.14);
-      const outer = Math.min(0.85, peak + 0.18);
-      const cropR = Math.max(1.5, sr * SHIELD_WAVE_OUTER_RATIO);
-      const waveGrad = ctx.createRadialGradient(sx, sy, 0, sx, sy, sr);
-      waveGrad.addColorStop(0.0, `rgba(255,255,255,${((18 / 255) * strength).toFixed(3)})`);
-      waveGrad.addColorStop(inner, `rgba(255,255,255,${((24 / 255) * strength).toFixed(3)})`);
-      waveGrad.addColorStop(peak, `rgba(255,255,255,${((148 / 255) * strength).toFixed(3)})`);
-      waveGrad.addColorStop(outer, 'rgba(255,255,255,0)');
-      waveGrad.addColorStop(1.0, 'rgba(255,255,255,0)');
-      ctx.fillStyle = waveGrad;
-      ctx.beginPath();
-      ctx.arc(sx, sy, cropR, 0, Math.PI * 2);
-      ctx.fill();
+      // 2 & 3. Baked offscreen shield base disc & expanding internal wave (0 radial gradients/frame!)
+      const drawR = sr * (SHIELD_SPRITE_SIZE * 0.5 / SHIELD_SPRITE_RADIUS);
+      const baseSpr = this._getShieldBaseSprite(tint);
+      const waveSpr = this._getShieldWaveSprite(phaseIdx);
+      ctx.globalAlpha = strength;
+      ctx.drawImage(baseSpr, sx - drawR, sy - drawR, drawR * 2, drawR * 2);
+      ctx.drawImage(waveSpr, sx - drawR, sy - drawR, drawR * 2, drawR * 2);
+      ctx.globalAlpha = 1.0;
 
       // 4. 3-layer bright directional shockwave arc (#FFF1DE / #FFFFFF / #FFFFFF)
       ctx.lineCap = 'round';

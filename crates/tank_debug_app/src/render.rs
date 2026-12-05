@@ -271,7 +271,7 @@ impl Frame {
             st.hud_ns += t0.elapsed().as_nanos() as u64;
         }
         let t_menu0 = self.bench_stats.as_ref().map(|_| std::time::Instant::now());
-        if let (Some(menu), Some(font)) = (menu, self.menu_font.as_ref()) {
+        if let (Some(menu), Some(font)) = (menu, self.menu_font.as_mut()) {
             MenuPainter::new(scene, font, world_transform).draw_name_tags(
                 menu,
                 snapshot,
@@ -286,14 +286,6 @@ impl Frame {
             );
             let mut painter = MenuPainter::new(scene, font, transform);
             painter.draw_round_summary(menu, snapshot);
-            if menu.pauses_battle() {
-                painter.draw_settings_gear(menu);
-            }
-            painter.draw_mode_menu(menu);
-            painter.draw_settings_panel(menu);
-        }
-        if let (Some(t0), Some(st)) = (t_menu0, self.bench_stats.as_mut()) {
-            st.menu_ns += t0.elapsed().as_nanos() as u64;
         }
         if let Some(spec) = spectator {
             let font = self.spectator_font.get_or_insert_with(SpectatorFont::load);
@@ -307,6 +299,13 @@ impl Frame {
                 spec,
                 laika.is_some(),
             );
+        }
+        if let (Some(menu), Some(font)) = (menu, self.menu_font.as_mut()) {
+            let mut painter = MenuPainter::new(scene, font, transform);
+            painter.draw_window_ui(menu, size);
+        }
+        if let (Some(t0), Some(st)) = (t_menu0, self.bench_stats.as_mut()) {
+            st.menu_ns += t0.elapsed().as_nanos() as u64;
         }
 
         let t_pack0 = self.bench_stats.as_ref().map(|_| std::time::Instant::now());
@@ -397,21 +396,7 @@ fn blit_shifted_opaque(dst: &mut Pixmap, src: &Pixmap, dx: i32, dy: i32, fill: C
 }
 
 fn load_menu_font() -> Option<MenuFont> {
-    let mut candidates = Vec::new();
-    if let Some(windows) = std::env::var_os("WINDIR") {
-        let fonts = std::path::PathBuf::from(windows).join("Fonts");
-        candidates.extend(["msyhbd.ttc", "msyh.ttc", "simhei.ttf"].map(|name| fonts.join(name)));
-    }
-    candidates.extend([
-        std::path::PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
-        std::path::PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
-        std::path::PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
-    ]);
-    candidates.into_iter().find_map(|path| {
-        let data = std::fs::read(path).ok()?;
-        let face = ttf_parser::Face::parse(&data, 0).ok()?;
-        MenuFont::from_face(&face)
-    })
+    MenuFont::load()
 }
 
 fn pixmap(slot: &mut Option<Pixmap>, width: u32, height: u32) -> io::Result<&mut Pixmap> {

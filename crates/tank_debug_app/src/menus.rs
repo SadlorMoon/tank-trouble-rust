@@ -1,16 +1,20 @@
-//! 对战菜单、偏好设置及基于逻辑 tick 的覆盖层。坐标使用 692 × 480 逻辑舞台。
+//! Pure-4399 Light Arcade 桌面端悬浮菜单（4 标签页）与常驻右侧快捷栏。
+//! 弹窗与右侧栏采用窗口像素空间自适应绘制，绝不挤压居中战场画布。
 
 use std::collections::HashMap;
+use std::env;
+use std::fs;
 use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 
-use tank_core::config::{MOVIEHEIGHT, MOVIEWIDTH};
 use tank_core::crate_pickup::{CRATESPAWNMAZESIZESCALE, CRATESPAWNTIMEBASE, CRATESPAWNTIMERANDOM};
 use tank_core::{
     Battle, BattleError, BattleSettings, CrateSettings, EquipmentKind, GameRng, MazeOptions, Point,
     RenderSnapshot, SplitMix64, TankId, WeaponKind,
 };
 use tiny_skia::{
-    Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, Transform,
+    Color, FillRule, LineCap, LineJoin, Paint, Path as SkiaPath, PathBuilder, Pixmap, Rect, Stroke,
+    Transform,
 };
 use ttf_parser::{Face, OutlineBuilder};
 
@@ -23,6 +27,188 @@ const SPECIALS: [WeaponKind; 7] = [
     WeaponKind::Mine,
     WeaponKind::RcMissile,
 ];
+
+/// 4399 桌面端内置 5 位 AI 对手（与网页端完全对齐）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BotKind {
+    #[default]
+    Laika,
+    Master4399,
+    Sniper,
+    Rusher,
+    Trapper,
+}
+
+impl BotKind {
+    pub const ALL: [Self; 5] = [
+        Self::Laika,
+        Self::Master4399,
+        Self::Sniper,
+        Self::Rusher,
+        Self::Trapper,
+    ];
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Laika => Self::Master4399,
+            Self::Master4399 => Self::Sniper,
+            Self::Sniper => Self::Rusher,
+            Self::Rusher => Self::Trapper,
+            Self::Trapper => Self::Laika,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Laika => "Laika",
+            Self::Master4399 => "Master4399",
+            Self::Sniper => "Sniper",
+            Self::Rusher => "Rusher",
+            Self::Trapper => "Trapper",
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Laika => "原版 4399 AI",
+            Self::Master4399 => "全武器大师 · S级",
+            Self::Sniper => "折射狙击手",
+            Self::Rusher => "狂暴突击手",
+            Self::Trapper => "诡雷控场师",
+        }
+    }
+
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Laika => "本地秒开",
+            Self::Master4399 => "S 级",
+            Self::Sniper => "狙击",
+            Self::Rusher => "突击",
+            Self::Trapper => "控场",
+        }
+    }
+
+    pub const fn desc_lines(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Laika => ("经典官方内置 Rust AI", "零延迟秒开，原汁原味手感"),
+            Self::Master4399 => ("精通激光折射与死光预判", "高阶走位闪避的全能大师"),
+            Self::Sniper => ("擅长卡角反弹与远距狙击", "精准穿墙预测敌方走位"),
+            Self::Rusher => ("高速贴脸压迫与积极抢箱", "近距压制节奏极快的突击手"),
+            Self::Trapper => ("擅长关键通道布雷与控场", "利用道具反手围堵限制走位"),
+        }
+    }
+
+    pub const fn script_rel_path(self) -> Option<&'static str> {
+        match self {
+            Self::Laika => None,
+            Self::Master4399 => Some("bots/master_4399_bot.py"),
+            Self::Sniper => Some("bots/sniper_4399_bot.py"),
+            Self::Rusher => Some("bots/rusher_4399_bot.py"),
+            Self::Trapper => Some("bots/trapper_4399_bot.py"),
+        }
+    }
+
+    pub const fn accent_color(self) -> u32 {
+        match self {
+            Self::Laika => 0x262626,
+            Self::Master4399 => 0xE61919,
+            Self::Sniper => 0x1A53FF,
+            Self::Rusher => 0xE66A00,
+            Self::Trapper => 0x16A34A,
+        }
+    }
+}
+
+/// 对局槽位控制器：本地人类玩家或内置/Python AI Bot。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotController {
+    Human(usize),
+    Bot(BotKind),
+}
+
+impl SlotController {
+    pub const fn is_human(self) -> bool {
+        matches!(self, Self::Human(_))
+    }
+}
+
+/// 从菜单发出的自定义对局配置。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatchConfig {
+    pub label: String,
+    pub slots: Vec<SlotController>,
+    pub brawl: bool,
+    pub large_maze: bool,
+    pub team_2v2: bool,
+    pub team_3v3: bool,
+}
+
+impl MatchConfig {
+    pub fn from_game_mode(mode: GameMode) -> Self {
+        let slots = match mode {
+            GameMode::VersusLaika => vec![SlotController::Human(0), SlotController::Bot(BotKind::Laika)],
+            GameMode::LocalTwo => vec![SlotController::Human(0), SlotController::Human(1)],
+            GameMode::LocalThree => vec![
+                SlotController::Human(0),
+                SlotController::Human(1),
+                SlotController::Human(2),
+            ],
+            GameMode::LaikaDuel => vec![SlotController::Bot(BotKind::Laika); 2],
+            GameMode::LaikaTriple => vec![SlotController::Bot(BotKind::Laika); 3],
+            GameMode::TeamThree => vec![SlotController::Bot(BotKind::Laika); 6],
+        };
+        Self {
+            label: mode.label().to_string(),
+            slots,
+            brawl: mode == GameMode::TeamThree,
+            large_maze: mode == GameMode::TeamThree,
+            team_2v2: false,
+            team_3v3: mode == GameMode::TeamThree,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MenuTab {
+    #[default]
+    Duel,
+    Multi,
+    Settings,
+    Replay,
+}
+
+impl MenuTab {
+    pub const ALL: [Self; 4] = [Self::Duel, Self::Multi, Self::Settings, Self::Replay];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Duel => "原版 1v1",
+            Self::Multi => "多人/乱斗",
+            Self::Settings => "对战设置",
+            Self::Replay => "回放工坊",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayEntry {
+    pub filename: String,
+    pub display_title: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+}
+
+impl ReplayEntry {
+    pub fn size_label(&self) -> String {
+        if self.size_bytes >= 1024 * 1024 {
+            format!("{:.1} MB", self.size_bytes as f64 / (1024.0 * 1024.0))
+        } else if self.size_bytes >= 1024 {
+            format!("{:.1} KB", self.size_bytes as f64 / 1024.0)
+        } else {
+            format!("{} B", self.size_bytes)
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CrateSpawnSpeed {
@@ -60,7 +246,7 @@ impl CrateSpawnSpeed {
             Self::Half => "0.5×",
             Self::Normal => "1×",
             Self::Double => "2×",
-            Self::Brawl => "快速乱斗",
+            Self::Brawl => "乱斗",
         }
     }
 }
@@ -139,11 +325,24 @@ impl GamePreferences {
         (f64::from(base) + size_delay) * self.crate_spawn_speed.delay_multiplier()
     }
 
-    /// 传递所选值。当前内核另外对可同时在场的普通弹执行 5 发硬上限。
     pub fn battle_settings(&self) -> BattleSettings {
         BattleSettings {
             max_bullets: usize::from(self.max_bullets),
             use_smooth_collision: self.use_smooth_collision,
+        }
+    }
+
+    pub fn crate_settings(&self, brawl_override: bool) -> CrateSettings {
+        if brawl_override {
+            CrateSettings::new(
+                usize::from(self.max_crates.max(5)),
+                self.crate_spawn_speed.delay_multiplier().min(0.45),
+            )
+        } else {
+            CrateSettings::new(
+                usize::from(self.max_crates),
+                self.crate_spawn_speed.delay_multiplier(),
+            )
         }
     }
 
@@ -153,10 +352,7 @@ impl GamePreferences {
         fixed_maze: Option<MazeOptions>,
         seed: u64,
     ) -> Result<Battle, BattleError> {
-        let crates = CrateSettings::new(
-            usize::from(self.max_crates),
-            self.crate_spawn_speed.delay_multiplier(),
-        );
+        let crates = self.crate_settings(false);
         let mut battle = Battle::new_random_round_with_options(
             mode.participants().len(),
             self.battle_settings().with_crates(crates),
@@ -167,14 +363,11 @@ impl GamePreferences {
         Ok(battle)
     }
 
-    /// 仅同步当前局的箱子武器池，不覆盖在场坦克已持有的武器。
     pub fn apply_weapon_pool(&self, battle: &mut Battle) {
         let weapons: Vec<_> = self.enabled_weapons().collect();
         battle.set_enabled_specials(if self.max_crates == 0 { &[] } else { &weapons });
     }
 
-    /// 在新一局出生后调用一次。开局抽签使用独立于内核的随机流。
-    /// 箱数为 0 时关闭箱子奖池；正数上限与刷新速率由 `new_random_battle` 传入 `CrateSettings`。
     pub fn configure_new_round(&self, battle: &mut Battle, seed: u64) {
         self.apply_weapon_pool(battle);
         let weapons: Vec<_> = self.enabled_weapons().collect();
@@ -184,7 +377,6 @@ impl GamePreferences {
 
         let mut rng =
             SplitMix64::new(seed ^ battle.round_number().wrapping_mul(0xD133_71C9_5A2B_61E3));
-        // 快速乱斗另有蛮牛可抽，剩余开局装备独立以 1/5 概率附加护盾。
         let brawl = self.crate_spawn_speed == CrateSpawnSpeed::Brawl;
         let choice_count = weapons.len() + usize::from(brawl);
         for id in 0..battle.tanks().len() {
@@ -226,12 +418,12 @@ const P1: Participant = Participant {
 };
 const P2: Participant = Participant {
     name: "玩家 2",
-    rgb: 0x00FF00,
+    rgb: 0x00AA00,
     is_ai: false,
 };
 const P3: Participant = Participant {
     name: "玩家 3",
-    rgb: 0x0000FF,
+    rgb: 0x1A53FF,
     is_ai: false,
 };
 const LAIKA: Participant = Participant {
@@ -255,6 +447,10 @@ const LAIKA_THREE: Participant = Participant {
     is_ai: true,
 };
 
+const SLOT_COLORS: [u32; 8] = [
+    0xE61919, 0x19A819, 0x1A53FF, 0xE66A00, 0x8B2FC9, 0x0D9488, 0xDB2777, 0x4B5563,
+];
+
 impl GameMode {
     pub const CHOICES: [Self; 4] = [
         Self::VersusLaika,
@@ -263,7 +459,6 @@ impl GameMode {
         Self::LaikaDuel,
     ];
 
-    /// 下标对应 `TankId`。宿主据此分配本地输入和 AI。
     pub const fn participants(self) -> &'static [Participant] {
         match self {
             Self::VersusLaika => &[P1, LAIKA],
@@ -322,18 +517,30 @@ impl GameMode {
 pub enum MenuKey {
     ToggleModes,
     ToggleSettings,
-    /// 模式菜单打开时的数字快捷键 1–4。
+    /// 菜单打开时的数字快捷键 1–4（切换 4 个标签页）。
     ModeNumber(u8),
     Enter,
     Escape,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuEvent {
     Ignored,
     Consumed,
-    StartMatch(GameMode),
+    StartMatch(MatchConfig),
     ApplySettings(GamePreferences),
+    RestartRound,
+    ToggleBrawl,
+    SpawnCrate,
+    ToggleAudio,
+    CyclePacing,
+    SetPacingIndex(usize),
+    ToggleTrails,
+    CycleHudLabels,
+    GrantWeapon(WeaponKind),
+    GrantEquipment(EquipmentKind),
+    StartReplay(PathBuf),
+    ExitReplay,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -342,31 +549,152 @@ pub enum RoundSummary {
     Draw,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct NameTag {
-    pub participant: Participant,
+    pub name: String,
+    pub rgb: u32,
     pub center: Point,
     pub opacity: u8,
 }
 
+/// 同步来自宿主运行时的显示状态，供右侧快捷栏和设置面板实时高亮。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeUiState {
+    pub brawl_active: bool,
+    pub audio_muted: bool,
+    pub pacing_index: usize,
+    pub pacing_short: &'static str,
+    pub trails_enabled: bool,
+    pub label_mode_short: &'static str,
+    pub in_replay: bool,
+    pub active_replay_name: Option<String>,
+}
+
+impl Default for RuntimeUiState {
+    fn default() -> Self {
+        Self {
+            brawl_active: false,
+            audio_muted: false,
+            pacing_index: 3, // 60Hz default
+            pacing_short: "60Hz",
+            trails_enabled: false,
+            label_mode_short: "透标",
+            in_replay: false,
+            active_replay_name: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HitTarget {
+    // Right Quick-Action Side Rail
+    RailMenu,
+    RailQuickDuel,
+    RailRestart,
+    RailBrawl,
+    RailCrate,
+    RailAudio,
+    RailPacing,
+    RailSettings,
+    RailExitReplay,
+    // Modal Header
+    Tab(MenuTab),
+    CloseModal,
+    // Tab 1: 1v1 Duel
+    DuelBot(usize),
+    DuelRuleClassic,
+    DuelRuleBrawl,
+    DuelLargeMaze,
+    DuelStart,
+    ResumeMatch,
+    // Tab 2: Multi / Brawl
+    MultiModeFfa,
+    MultiMode2v2,
+    MultiAddBot,
+    MultiRemoveBot,
+    MultiBrawl,
+    MultiLargeMaze,
+    MultiSlotCycle(usize),
+    MultiPreset2pLocal,
+    MultiPreset3Laika,
+    MultiPreset4pAllstar,
+    MultiPreset2v2Elite,
+    MultiPreset3v3Large,
+    SandboxWeapon(WeaponKind),
+    SandboxEquip(EquipmentKind),
+    SandboxCrate,
+    MultiStart,
+    // Tab 3: Settings
+    SettingAllWeapons,
+    SettingWeapon(usize),
+    SettingBullets(i8),
+    SettingCrates(i8),
+    SettingCrateSpeed(usize),
+    SettingSmoothCollision,
+    SettingRandomOpening,
+    SettingPacing(usize),
+    SettingTrails,
+    SettingHudLabels,
+    SettingAudio,
+    SettingDefaults,
+    SettingApplyClose,
+    // Tab 4: Replay Workshop
+    ReplayRefresh,
+    ReplayExit,
+    ReplayPlay(usize),
+}
+
 #[derive(Debug)]
 pub struct MenuOverlayState {
-    mode: GameMode,
-    show_modes: bool,
+    menu_open: bool,
+    active_tab: MenuTab,
     preferences: GamePreferences,
-    draft: Option<GamePreferences>,
     round_start: Option<(u64, u64)>,
+    active_names: Vec<String>,
+    active_colors: Vec<u32>,
+    active_team_2v2: bool,
+    // Tab 1: 1v1 state
+    duel_bot: BotKind,
+    duel_brawl: bool,
+    duel_large_maze: bool,
+    // Tab 2: Multi / Brawl roster state
+    multi_team_2v2: bool,
+    multi_bot_slots: Vec<BotKind>,
+    multi_brawl: bool,
+    multi_large_maze: bool,
+    sandbox_feedback: Option<String>,
+    // Tab 4: Replay entries
+    replays: Vec<ReplayEntry>,
+    // Live synced host state
+    runtime: RuntimeUiState,
+    // Hover state
+    hovered: Option<HitTarget>,
 }
 
 impl Default for MenuOverlayState {
     fn default() -> Self {
-        Self {
-            mode: GameMode::default(),
-            show_modes: true,
+        let mut state = Self {
+            menu_open: false,
+            active_tab: MenuTab::Duel,
             preferences: GamePreferences::default(),
-            draft: None,
             round_start: None,
-        }
+            active_names: vec!["玩家 1".to_string(), "Laika".to_string()],
+            active_colors: vec![0xE61919, 0x262626],
+            active_team_2v2: false,
+            duel_bot: BotKind::Laika,
+            duel_brawl: false,
+            duel_large_maze: false,
+            multi_team_2v2: false,
+            multi_bot_slots: vec![BotKind::Master4399, BotKind::Sniper, BotKind::Rusher],
+            multi_brawl: false,
+            multi_large_maze: true,
+            sandbox_feedback: None,
+            replays: Vec::new(),
+            runtime: RuntimeUiState::default(),
+            hovered: None,
+        };
+        state.refresh_replays();
+        state
     }
 }
 
@@ -378,22 +706,85 @@ impl MenuOverlayState {
     pub fn enable_brawl_defaults(&mut self) {
         self.preferences.set_max_crates(5);
         self.preferences.crate_spawn_speed = CrateSpawnSpeed::Half;
+        self.duel_brawl = true;
+        self.multi_brawl = true;
     }
 
     pub const fn pauses_battle(&self) -> bool {
-        self.show_modes || self.draft.is_some()
+        self.menu_open
     }
 
-    /// 宿主成功创建新比赛后调用。新比赛的回合编号可以与上一场相同。
+    #[allow(dead_code)]
+    pub const fn active_tab(&self) -> MenuTab {
+        self.active_tab
+    }
+
+    pub fn open_tab(&mut self, tab: MenuTab) {
+        self.active_tab = tab;
+        self.menu_open = true;
+        if tab == MenuTab::Replay {
+            self.refresh_replays();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn close(&mut self) {
+        self.menu_open = false;
+    }
+
+    pub fn toggle_menu(&mut self) {
+        self.menu_open = !self.menu_open;
+        if self.menu_open && self.active_tab == MenuTab::Replay {
+            self.refresh_replays();
+        }
+    }
+
+    pub fn sync_runtime(&mut self, runtime: RuntimeUiState) {
+        self.runtime = runtime;
+    }
+
+    pub fn set_sandbox_feedback(&mut self, msg: impl Into<String>) {
+        self.sandbox_feedback = Some(msg.into());
+    }
+
+    #[allow(dead_code)]
+    pub fn set_duel_bot(&mut self, bot: BotKind) {
+        self.duel_bot = bot;
+    }
+
+    #[allow(dead_code)]
+    pub fn set_duel_brawl(&mut self, brawl: bool) {
+        self.duel_brawl = brawl;
+    }
+
+    pub fn refresh_replays(&mut self) {
+        self.replays = scan_sample_replays();
+    }
+
+    /// 兼容既有调用：使用 `GameMode` 更新当前对局显示名与颜色并关闭菜单。
     pub fn start_match(&mut self, mode: GameMode, snapshot: &RenderSnapshot) {
-        self.mode = mode;
-        self.show_modes = false;
-        self.draft = None;
+        let participants = mode.participants();
+        let names = participants.iter().map(|p| p.name.to_string()).collect();
+        let colors = participants.iter().map(|p| p.rgb).collect();
+        self.start_custom_match(names, colors, false, snapshot);
+    }
+
+    pub fn start_custom_match(
+        &mut self,
+        names: Vec<String>,
+        colors: Vec<u32>,
+        team_2v2: bool,
+        snapshot: &RenderSnapshot,
+    ) {
+        self.active_names = names;
+        self.active_colors = colors;
+        self.active_team_2v2 = team_2v2;
+        self.menu_open = false;
         self.round_start = None;
+        self.sandbox_feedback = None;
         self.observe_snapshot(snapshot);
     }
 
-    /// 传入每个逻辑 tick 的快照，包括新回合刚生成时的第一帧。
     pub fn observe_snapshot(&mut self, snapshot: &RenderSnapshot) {
         let round = snapshot.round_number();
         if self.round_start.is_none_or(|(current, _)| round > current) {
@@ -401,71 +792,540 @@ impl MenuOverlayState {
         }
     }
 
-    pub fn key(&mut self, key: MenuKey) -> MenuEvent {
-        if self.draft.is_some() {
-            return match key {
-                MenuKey::ToggleSettings | MenuKey::Enter => self.apply_settings(),
-                MenuKey::Escape => {
-                    self.draft = None;
-                    MenuEvent::Consumed
-                }
-                _ => MenuEvent::Consumed,
-            };
+    pub fn build_duel_config(&self) -> MatchConfig {
+        let rule_tag = if self.duel_brawl { "乱斗1v1" } else { "经典1v1" };
+        MatchConfig {
+            label: format!("1P vs {} · {rule_tag}", self.duel_bot.name()),
+            slots: vec![SlotController::Human(0), SlotController::Bot(self.duel_bot)],
+            brawl: self.duel_brawl,
+            large_maze: self.duel_large_maze,
+            team_2v2: false,
+            team_3v3: false,
         }
+    }
+
+    pub fn build_multi_config(&self) -> MatchConfig {
+        let mut slots = Vec::with_capacity(self.multi_bot_slots.len() + 1);
+        slots.push(SlotController::Human(0));
+        if self.multi_team_2v2 {
+            for i in 0..3 {
+                let bot = self.multi_bot_slots.get(i).copied().unwrap_or(BotKind::Laika);
+                slots.push(SlotController::Bot(bot));
+            }
+            let label = if self.multi_brawl {
+                "2v2 乱斗团队战".to_string()
+            } else {
+                "2v2 团队战".to_string()
+            };
+            MatchConfig {
+                label,
+                slots,
+                brawl: self.multi_brawl,
+                large_maze: self.multi_large_maze,
+                team_2v2: true,
+                team_3v3: false,
+            }
+        } else {
+            let count = self.multi_bot_slots.len().clamp(1, 5);
+            for &bot in self.multi_bot_slots.iter().take(count) {
+                slots.push(SlotController::Bot(bot));
+            }
+            let total = slots.len();
+            let label = if self.multi_brawl {
+                format!("{total}P 护盾乱斗")
+            } else {
+                format!("{total}P 自由混战")
+            };
+            MatchConfig {
+                label,
+                slots,
+                brawl: self.multi_brawl,
+                large_maze: self.multi_large_maze,
+                team_2v2: false,
+                team_3v3: false,
+            }
+        }
+    }
+
+    pub fn key(&mut self, key: MenuKey) -> MenuEvent {
         match key {
             MenuKey::ToggleModes => {
-                self.show_modes = self.round_start.is_none() || !self.show_modes;
+                self.toggle_menu();
                 MenuEvent::Consumed
             }
-            MenuKey::ToggleSettings => self.toggle_settings(),
-            MenuKey::ModeNumber(number) if self.show_modes => number
-                .checked_sub(1)
-                .and_then(|index| GameMode::CHOICES.get(usize::from(index)))
-                .map_or(MenuEvent::Consumed, |&mode| MenuEvent::StartMatch(mode)),
-            MenuKey::Enter if self.show_modes => MenuEvent::StartMatch(self.mode),
-            MenuKey::Escape if self.show_modes && self.round_start.is_some() => {
-                self.show_modes = false;
+            MenuKey::ToggleSettings => {
+                if self.menu_open && self.active_tab == MenuTab::Settings {
+                    self.menu_open = false;
+                } else {
+                    self.open_tab(MenuTab::Settings);
+                }
                 MenuEvent::Consumed
             }
-            _ if self.show_modes => MenuEvent::Consumed,
+            MenuKey::Escape => {
+                if self.menu_open {
+                    self.menu_open = false;
+                } else {
+                    self.open_tab(self.active_tab);
+                }
+                MenuEvent::Consumed
+            }
+            MenuKey::ModeNumber(num) if self.menu_open => {
+                if let Some(&tab) = num
+                    .checked_sub(1)
+                    .and_then(|i| MenuTab::ALL.get(usize::from(i)))
+                {
+                    self.open_tab(tab);
+                }
+                MenuEvent::Consumed
+            }
+            MenuKey::Enter if self.menu_open => match self.active_tab {
+                MenuTab::Duel => MenuEvent::StartMatch(self.build_duel_config()),
+                MenuTab::Multi => MenuEvent::StartMatch(self.build_multi_config()),
+                MenuTab::Settings => {
+                    self.menu_open = false;
+                    MenuEvent::ApplySettings(self.preferences)
+                }
+                MenuTab::Replay => {
+                    if let Some(first) = self.replays.first() {
+                        self.menu_open = false;
+                        MenuEvent::StartReplay(first.path.clone())
+                    } else {
+                        MenuEvent::Consumed
+                    }
+                }
+            },
+            _ if self.menu_open => MenuEvent::Consumed,
             _ => MenuEvent::Ignored,
         }
     }
 
-    /// 点击测试使用逻辑舞台坐标，调用方负责将窗口坐标反变换。
-    pub fn click(&mut self, x: f32, y: f32) -> MenuEvent {
-        if self.gear().contains(x, y)
-            || (self.show_modes && self.draft.is_none() && MODE_SETTINGS.contains(x, y))
-        {
-            return self.toggle_settings();
+    /// 每帧更新鼠标悬停目标（窗口像素坐标）。
+    pub fn set_hover(&mut self, cursor: Option<(f32, f32)>, window_size: (usize, usize)) {
+        self.hovered = cursor.and_then(|(mx, my)| self.hit_test(mx, my, window_size));
+    }
+
+    /// 窗口像素坐标点击测试与事件派发。
+    pub fn click_window(&mut self, mx: f32, my: f32, window_size: (usize, usize)) -> MenuEvent {
+        let target = self.hit_test(mx, my, window_size);
+        if let Some(hit) = target {
+            return self.activate(hit);
         }
-        if let Some(draft) = &mut self.draft {
-            if APPLY.contains(x, y) {
-                return self.apply_settings();
-            }
-            if CANCEL.contains(x, y) {
-                return self.key(MenuKey::Escape);
-            }
-            if let Some(control) = settings_controls().find(|control| control.area().contains(x, y))
-            {
-                control.edit(draft);
+        // 弹窗打开时点击半透明遮罩外部直接收起菜单，防止误穿到战场。
+        if self.menu_open {
+            let layout = ModalLayout::for_window(window_size);
+            if !layout.card_win.contains(mx, my) {
+                self.menu_open = false;
             }
             return MenuEvent::Consumed;
         }
-        if self.show_modes {
-            if MODE_START.contains(x, y) {
-                return self.key(MenuKey::Enter);
-            }
-            if MODE_BACK.contains(x, y) {
-                return self.key(MenuKey::Escape);
-            }
-            return GameMode::CHOICES
-                .into_iter()
-                .enumerate()
-                .find(|(index, _)| mode_card(*index).contains(x, y))
-                .map_or(MenuEvent::Consumed, |(_, mode)| MenuEvent::StartMatch(mode));
-        }
         MenuEvent::Ignored
+    }
+
+    fn hit_test(&self, mx: f32, my: f32, window_size: (usize, usize)) -> Option<HitTarget> {
+        // 1. Always check Right Quick-Action Side Rail (except if modal card covers it)
+        let modal = ModalLayout::for_window(window_size);
+        if self.menu_open && modal.card_win.contains(mx, my) {
+            let (lx, ly) = modal.to_local(mx, my);
+            return self.hit_test_modal_local(lx, ly);
+        }
+        let rail = RailLayout::for_window(window_size, self.runtime.in_replay);
+        for (target, area) in rail.buttons() {
+            if area.contains(mx, my) {
+                return Some(target);
+            }
+        }
+        None
+    }
+
+    fn hit_test_modal_local(&self, x: f32, y: f32) -> Option<HitTarget> {
+        if MODAL_CLOSE.contains(x, y) {
+            return Some(HitTarget::CloseModal);
+        }
+        for (idx, &tab) in MenuTab::ALL.iter().enumerate() {
+            if modal_tab_rect(idx).contains(x, y) {
+                return Some(HitTarget::Tab(tab));
+            }
+        }
+        match self.active_tab {
+            MenuTab::Duel => {
+                for idx in 0..BotKind::ALL.len() {
+                    if duel_bot_card(idx).contains(x, y) {
+                        return Some(HitTarget::DuelBot(idx));
+                    }
+                }
+                if DUEL_RULE_CLASSIC.contains(x, y) {
+                    return Some(HitTarget::DuelRuleClassic);
+                }
+                if DUEL_RULE_BRAWL.contains(x, y) {
+                    return Some(HitTarget::DuelRuleBrawl);
+                }
+                if DUEL_LARGE_MAZE.contains(x, y) {
+                    return Some(HitTarget::DuelLargeMaze);
+                }
+                if DUEL_START_BTN.contains(x, y) {
+                    return Some(HitTarget::DuelStart);
+                }
+                if RESUME_BTN.contains(x, y) {
+                    return Some(HitTarget::ResumeMatch);
+                }
+            }
+            MenuTab::Multi => {
+                if MULTI_MODE_FFA.contains(x, y) {
+                    return Some(HitTarget::MultiModeFfa);
+                }
+                if MULTI_MODE_2V2.contains(x, y) {
+                    return Some(HitTarget::MultiMode2v2);
+                }
+                if !self.multi_team_2v2 {
+                    if MULTI_ADD_BTN.contains(x, y) {
+                        return Some(HitTarget::MultiAddBot);
+                    }
+                    if MULTI_DEL_BTN.contains(x, y) {
+                        return Some(HitTarget::MultiRemoveBot);
+                    }
+                }
+                if MULTI_BRAWL_CHK.contains(x, y) {
+                    return Some(HitTarget::MultiBrawl);
+                }
+                if MULTI_MAZE_CHK.contains(x, y) {
+                    return Some(HitTarget::MultiLargeMaze);
+                }
+                let bot_count = if self.multi_team_2v2 {
+                    3
+                } else {
+                    self.multi_bot_slots.len().clamp(1, 5)
+                };
+                for bot_idx in 0..bot_count {
+                    if multi_slot_card(bot_idx + 1).contains(x, y) {
+                        return Some(HitTarget::MultiSlotCycle(bot_idx));
+                    }
+                }
+                for (target, area) in MULTI_PRESETS {
+                    if area.contains(x, y) {
+                        return Some(target);
+                    }
+                }
+                for (target, area) in SANDBOX_PILLS {
+                    if area.contains(x, y) {
+                        return Some(target);
+                    }
+                }
+                if DUEL_START_BTN.contains(x, y) {
+                    return Some(HitTarget::MultiStart);
+                }
+                if RESUME_BTN.contains(x, y) {
+                    return Some(HitTarget::ResumeMatch);
+                }
+            }
+            MenuTab::Settings => {
+                if SET_ALL_WEAPONS.contains(x, y) {
+                    return Some(HitTarget::SettingAllWeapons);
+                }
+                for idx in 0..SPECIALS.len() {
+                    if setting_weapon_row(idx).contains(x, y) {
+                        return Some(HitTarget::SettingWeapon(idx));
+                    }
+                }
+                if setting_stepper_btn(SET_BULLETS_Y, -1).contains(x, y) {
+                    return Some(HitTarget::SettingBullets(-1));
+                }
+                if setting_stepper_btn(SET_BULLETS_Y, 1).contains(x, y) {
+                    return Some(HitTarget::SettingBullets(1));
+                }
+                if setting_stepper_btn(SET_CRATES_Y, -1).contains(x, y) {
+                    return Some(HitTarget::SettingCrates(-1));
+                }
+                if setting_stepper_btn(SET_CRATES_Y, 1).contains(x, y) {
+                    return Some(HitTarget::SettingCrates(1));
+                }
+                for idx in 0..CrateSpawnSpeed::CHOICES.len() {
+                    if setting_crate_speed_pill(idx).contains(x, y) {
+                        return Some(HitTarget::SettingCrateSpeed(idx));
+                    }
+                }
+                if SET_SMOOTH_SWITCH.contains(x, y) {
+                    return Some(HitTarget::SettingSmoothCollision);
+                }
+                if SET_RANDOM_SWITCH.contains(x, y) {
+                    return Some(HitTarget::SettingRandomOpening);
+                }
+                for idx in 0..5 {
+                    if setting_pacing_pill(idx).contains(x, y) {
+                        return Some(HitTarget::SettingPacing(idx));
+                    }
+                }
+                if SET_TRAILS_BTN.contains(x, y) {
+                    return Some(HitTarget::SettingTrails);
+                }
+                if SET_HUD_BTN.contains(x, y) {
+                    return Some(HitTarget::SettingHudLabels);
+                }
+                if SET_AUDIO_BTN.contains(x, y) {
+                    return Some(HitTarget::SettingAudio);
+                }
+                if SET_DEFAULTS_BTN.contains(x, y) {
+                    return Some(HitTarget::SettingDefaults);
+                }
+                if SET_APPLY_BTN.contains(x, y) {
+                    return Some(HitTarget::SettingApplyClose);
+                }
+            }
+            MenuTab::Replay => {
+                if REPLAY_REFRESH_BTN.contains(x, y) {
+                    return Some(HitTarget::ReplayRefresh);
+                }
+                if self.runtime.in_replay && REPLAY_EXIT_BTN.contains(x, y) {
+                    return Some(HitTarget::ReplayExit);
+                }
+                for idx in 0..self.replays.len().min(5) {
+                    if replay_card(idx).contains(x, y) {
+                        return Some(HitTarget::ReplayPlay(idx));
+                    }
+                }
+                if RESUME_BTN.contains(x, y) || DUEL_START_BTN.contains(x, y) {
+                    if self.runtime.in_replay && DUEL_START_BTN.contains(x, y) {
+                        return Some(HitTarget::ReplayExit);
+                    }
+                    return Some(HitTarget::ResumeMatch);
+                }
+            }
+        }
+        None
+    }
+
+    fn activate(&mut self, target: HitTarget) -> MenuEvent {
+        match target {
+            HitTarget::RailMenu => {
+                self.toggle_menu();
+                MenuEvent::Consumed
+            }
+            HitTarget::RailQuickDuel => {
+                self.open_tab(MenuTab::Duel);
+                MenuEvent::Consumed
+            }
+            HitTarget::RailRestart => {
+                self.menu_open = false;
+                MenuEvent::RestartRound
+            }
+            HitTarget::RailBrawl => MenuEvent::ToggleBrawl,
+            HitTarget::RailCrate => MenuEvent::SpawnCrate,
+            HitTarget::RailAudio => MenuEvent::ToggleAudio,
+            HitTarget::RailPacing => MenuEvent::CyclePacing,
+            HitTarget::RailSettings => {
+                self.open_tab(MenuTab::Settings);
+                MenuEvent::Consumed
+            }
+            HitTarget::RailExitReplay | HitTarget::ReplayExit => {
+                self.menu_open = false;
+                MenuEvent::ExitReplay
+            }
+            HitTarget::Tab(tab) => {
+                self.open_tab(tab);
+                MenuEvent::Consumed
+            }
+            HitTarget::CloseModal | HitTarget::ResumeMatch => {
+                self.menu_open = false;
+                MenuEvent::Consumed
+            }
+            HitTarget::DuelBot(idx) => {
+                if let Some(&bot) = BotKind::ALL.get(idx) {
+                    self.duel_bot = bot;
+                }
+                MenuEvent::Consumed
+            }
+            HitTarget::DuelRuleClassic => {
+                self.duel_brawl = false;
+                MenuEvent::Consumed
+            }
+            HitTarget::DuelRuleBrawl => {
+                self.duel_brawl = true;
+                MenuEvent::Consumed
+            }
+            HitTarget::DuelLargeMaze => {
+                self.duel_large_maze = !self.duel_large_maze;
+                MenuEvent::Consumed
+            }
+            HitTarget::DuelStart => {
+                self.menu_open = false;
+                MenuEvent::StartMatch(self.build_duel_config())
+            }
+            HitTarget::MultiModeFfa => {
+                self.multi_team_2v2 = false;
+                if self.multi_bot_slots.is_empty() {
+                    self.multi_bot_slots.push(BotKind::Laika);
+                }
+                MenuEvent::Consumed
+            }
+            HitTarget::MultiMode2v2 => {
+                self.multi_team_2v2 = true;
+                while self.multi_bot_slots.len() < 3 {
+                    self.multi_bot_slots.push(BotKind::Laika);
+                }
+                self.multi_large_maze = true;
+                MenuEvent::Consumed
+            }
+            HitTarget::MultiAddBot => {
+                if self.multi_bot_slots.len() < 5 {
+                    let next = BotKind::ALL[(self.multi_bot_slots.len() + 1) % BotKind::ALL.len()];
+                    self.multi_bot_slots.push(next);
+                }
+                MenuEvent::Consumed
+            }
+            HitTarget::MultiRemoveBot => {
+                if self.multi_bot_slots.len() > 1 {
+                    self.multi_bot_slots.pop();
+                }
+                MenuEvent::Consumed
+            }
+            HitTarget::MultiBrawl => {
+                self.multi_brawl = !self.multi_brawl;
+                MenuEvent::Consumed
+            }
+            HitTarget::MultiLargeMaze => {
+                self.multi_large_maze = !self.multi_large_maze;
+                MenuEvent::Consumed
+            }
+            HitTarget::MultiSlotCycle(idx) => {
+                if let Some(slot) = self.multi_bot_slots.get_mut(idx) {
+                    *slot = slot.next();
+                }
+                MenuEvent::Consumed
+            }
+            HitTarget::MultiPreset2pLocal => {
+                self.menu_open = false;
+                MenuEvent::StartMatch(MatchConfig {
+                    label: "双人同屏 (WASD+方向键)".to_string(),
+                    slots: vec![SlotController::Human(0), SlotController::Human(1)],
+                    brawl: self.multi_brawl,
+                    large_maze: false,
+                    team_2v2: false,
+                    team_3v3: false,
+                })
+            }
+            HitTarget::MultiPreset3Laika => {
+                self.menu_open = false;
+                MenuEvent::StartMatch(MatchConfig {
+                    label: "三Laika观战".to_string(),
+                    slots: vec![SlotController::Bot(BotKind::Laika); 3],
+                    brawl: self.multi_brawl,
+                    large_maze: self.multi_large_maze,
+                    team_2v2: false,
+                    team_3v3: false,
+                })
+            }
+            HitTarget::MultiPreset4pAllstar => {
+                self.multi_team_2v2 = false;
+                self.multi_bot_slots = vec![BotKind::Master4399, BotKind::Sniper, BotKind::Rusher];
+                self.multi_large_maze = true;
+                self.sandbox_feedback = Some("已填充 4P全明星 阵容，点击下方开始！".to_string());
+                MenuEvent::Consumed
+            }
+            HitTarget::MultiPreset2v2Elite => {
+                self.multi_team_2v2 = true;
+                self.multi_bot_slots = vec![BotKind::Master4399, BotKind::Sniper, BotKind::Rusher];
+                self.multi_large_maze = true;
+                self.sandbox_feedback = Some("已填充 2v2巅峰 阵容，点击下方开始！".to_string());
+                MenuEvent::Consumed
+            }
+            HitTarget::MultiPreset3v3Large => {
+                self.menu_open = false;
+                MenuEvent::StartMatch(MatchConfig {
+                    label: "3v3 大地图乱斗".to_string(),
+                    slots: vec![
+                        SlotController::Bot(BotKind::Master4399),
+                        SlotController::Bot(BotKind::Laika),
+                        SlotController::Bot(BotKind::Rusher),
+                        SlotController::Bot(BotKind::Sniper),
+                        SlotController::Bot(BotKind::Laika),
+                        SlotController::Bot(BotKind::Trapper),
+                    ],
+                    brawl: true,
+                    large_maze: true,
+                    team_2v2: false,
+                    team_3v3: true,
+                })
+            }
+            HitTarget::SandboxWeapon(weapon) => {
+                self.sandbox_feedback = Some(format!("已赋予 P1: {}", weapon.name()));
+                MenuEvent::GrantWeapon(weapon)
+            }
+            HitTarget::SandboxEquip(equip) => {
+                let label = match equip {
+                    EquipmentKind::Shield => "能量护盾",
+                    EquipmentKind::ElToro => "公牛冲锋",
+                };
+                self.sandbox_feedback = Some(format!("已切换 P1 装备: {label}"));
+                MenuEvent::GrantEquipment(equip)
+            }
+            HitTarget::SandboxCrate => {
+                self.sandbox_feedback = Some("已在战场刷出道具箱".to_string());
+                MenuEvent::SpawnCrate
+            }
+            HitTarget::MultiStart => {
+                self.menu_open = false;
+                MenuEvent::StartMatch(self.build_multi_config())
+            }
+            HitTarget::SettingAllWeapons => {
+                let all_on = self.preferences.weapons.iter().all(|&e| e);
+                self.preferences.set_all_weapons(!all_on);
+                MenuEvent::ApplySettings(self.preferences)
+            }
+            HitTarget::SettingWeapon(idx) => {
+                if let Some(&w) = SPECIALS.get(idx) {
+                    let cur = self.preferences.weapon_enabled(w);
+                    self.preferences.set_weapon_enabled(w, !cur);
+                }
+                MenuEvent::ApplySettings(self.preferences)
+            }
+            HitTarget::SettingBullets(delta) => {
+                let next = self.preferences.max_bullets().saturating_add_signed(delta);
+                self.preferences.set_max_bullets(next);
+                MenuEvent::ApplySettings(self.preferences)
+            }
+            HitTarget::SettingCrates(delta) => {
+                let next = self.preferences.max_crates().saturating_add_signed(delta);
+                self.preferences.set_max_crates(next);
+                MenuEvent::ApplySettings(self.preferences)
+            }
+            HitTarget::SettingCrateSpeed(idx) => {
+                if let Some(&speed) = CrateSpawnSpeed::CHOICES.get(idx) {
+                    self.preferences.crate_spawn_speed = speed;
+                }
+                MenuEvent::ApplySettings(self.preferences)
+            }
+            HitTarget::SettingSmoothCollision => {
+                self.preferences.use_smooth_collision = !self.preferences.use_smooth_collision;
+                MenuEvent::ApplySettings(self.preferences)
+            }
+            HitTarget::SettingRandomOpening => {
+                self.preferences.random_opening = !self.preferences.random_opening;
+                MenuEvent::ApplySettings(self.preferences)
+            }
+            HitTarget::SettingPacing(idx) => MenuEvent::SetPacingIndex(idx),
+            HitTarget::SettingTrails => MenuEvent::ToggleTrails,
+            HitTarget::SettingHudLabels => MenuEvent::CycleHudLabels,
+            HitTarget::SettingAudio => MenuEvent::ToggleAudio,
+            HitTarget::SettingDefaults => {
+                self.preferences = GamePreferences::default();
+                MenuEvent::ApplySettings(self.preferences)
+            }
+            HitTarget::SettingApplyClose => {
+                self.menu_open = false;
+                MenuEvent::ApplySettings(self.preferences)
+            }
+            HitTarget::ReplayRefresh => {
+                self.refresh_replays();
+                MenuEvent::Consumed
+            }
+            HitTarget::ReplayPlay(idx) => {
+                if let Some(entry) = self.replays.get(idx) {
+                    self.menu_open = false;
+                    MenuEvent::StartReplay(entry.path.clone())
+                } else {
+                    MenuEvent::Consumed
+                }
+            }
+        }
     }
 
     pub fn name_tags<'a>(
@@ -475,17 +1335,25 @@ impl MenuOverlayState {
         position: impl Fn(TankId) -> Option<Point> + 'a,
     ) -> impl Iterator<Item = NameTag> + 'a {
         let opacity = self.tag_opacity(snapshot);
-        let participants = self.mode.participants();
         snapshot.tanks().iter().filter_map(move |tank| {
             if opacity == 0 || !tank.alive {
                 return None;
             }
-            let participant = *participants.get(tank.id)?;
+            let name = self
+                .active_names
+                .get(tank.id)
+                .cloned()
+                .unwrap_or_else(|| format!("P{}", tank.id + 1));
+            let rgb = self
+                .active_colors
+                .get(tank.id)
+                .copied()
+                .unwrap_or_else(|| SLOT_COLORS[tank.id % SLOT_COLORS.len()]);
             let center = position(tank.id).unwrap_or(tank.pose.position);
-            // AS2 的 18 px 文本框在锚点上方 20 px，按字形居中绘制。
             let y = (center.y - 0.55 * snapshot.scale()).max(10.0) - 9.0;
             Some(NameTag {
-                participant,
+                name,
+                rgb,
                 center: Point::new(origin.x + center.x, origin.y + y),
                 opacity,
             })
@@ -517,219 +1385,234 @@ impl MenuOverlayState {
         ((remaining * 255 + 5) / 10) as u8
     }
 
-    fn gear(&self) -> Area {
-        Area::new(
-            636.0,
-            if self.show_modes { 18.0 } else { 426.0 },
-            38.0,
-            38.0,
-        )
-    }
-
-    fn toggle_settings(&mut self) -> MenuEvent {
-        if self.draft.is_some() {
-            self.apply_settings()
+    fn winner_label(&self, id: TankId) -> String {
+        if self.active_team_2v2 {
+            if id < 2 {
+                "红队获胜".to_string()
+            } else {
+                "蓝队获胜".to_string()
+            }
         } else {
-            self.draft = Some(self.preferences);
-            MenuEvent::Consumed
-        }
-    }
-
-    fn apply_settings(&mut self) -> MenuEvent {
-        let Some(draft) = self.draft.take() else {
-            return MenuEvent::Ignored;
-        };
-        self.preferences = draft;
-        MenuEvent::ApplySettings(draft)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Area {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-}
-
-impl Area {
-    const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
-        Self { x, y, w, h }
-    }
-
-    fn contains(self, x: f32, y: f32) -> bool {
-        (self.x..self.x + self.w).contains(&x) && (self.y..self.y + self.h).contains(&y)
-    }
-
-    fn center(self) -> (f32, f32) {
-        (self.x + self.w / 2.0, self.y + self.h / 2.0)
-    }
-}
-
-const STAGE: Area = Area::new(0.0, 0.0, MOVIEWIDTH as f32, MOVIEHEIGHT as f32);
-const MODES: Area = Area::new(70.0, 66.0, 552.0, 352.0);
-const MODE_SETTINGS: Area = Area::new(528.0, 18.0, 108.0, 38.0);
-const MODE_START: Area = Area::new(251.0, 364.0, 176.0, 34.0);
-const MODE_BACK: Area = Area::new(439.0, 364.0, 159.0, 34.0);
-const SETTINGS: Area = Area::new(70.0, 34.0, 552.0, 412.0);
-const ALL: Area = Area::new(230.0, 116.0, 74.0, 26.0);
-const SMOOTH: Area = Area::new(344.0, 302.0, 254.0, 34.0);
-const RANDOM: Area = Area::new(344.0, 342.0, 254.0, 34.0);
-const DEFAULTS: Area = Area::new(94.0, 391.0, 108.0, 35.0);
-const CANCEL: Area = Area::new(214.0, 391.0, 108.0, 35.0);
-const APPLY: Area = Area::new(442.0, 391.0, 156.0, 35.0);
-
-fn mode_card(index: usize) -> Area {
-    Area::new(
-        94.0 + (index % 2) as f32 * 260.0,
-        159.0 + (index / 2) as f32 * 98.0,
-        244.0,
-        84.0,
-    )
-}
-
-#[derive(Clone, Copy)]
-enum SettingControl {
-    Weapon(usize),
-    All,
-    Bullets(i8),
-    Crates(i8),
-    CrateSpeed(usize),
-    SmoothCollision,
-    RandomOpening,
-    Defaults,
-}
-
-fn settings_controls() -> impl Iterator<Item = SettingControl> {
-    use SettingControl::*;
-    (0..SPECIALS.len())
-        .map(Weapon)
-        .chain([All, Bullets(-1), Bullets(1), Crates(-1), Crates(1)])
-        .chain((0..CrateSpawnSpeed::CHOICES.len()).map(CrateSpeed))
-        .chain([SmoothCollision, RandomOpening, Defaults])
-}
-
-impl SettingControl {
-    fn area(self) -> Area {
-        match self {
-            Self::Weapon(index) => Area::new(94.0, 150.0 + index as f32 * 32.0, 210.0, 27.0),
-            Self::All => ALL,
-            Self::Bullets(step) => step_button(step, 150.0),
-            Self::Crates(step) => step_button(step, 188.0),
-            Self::CrateSpeed(index) => match index {
-                4 => Area::new(536.0, 260.0, 62.0, 29.0),
-                _ => Area::new(344.0 + index as f32 * 48.0, 260.0, 44.0, 29.0),
-            },
-            Self::SmoothCollision => SMOOTH,
-            Self::RandomOpening => RANDOM,
-            Self::Defaults => DEFAULTS,
-        }
-    }
-
-    fn edit(self, draft: &mut GamePreferences) {
-        match self {
-            Self::Weapon(index) => {
-                let weapon = SPECIALS[index];
-                draft.set_weapon_enabled(weapon, !draft.weapon_enabled(weapon));
-            }
-            Self::All => draft.set_all_weapons(!draft.weapons.iter().all(|&enabled| enabled)),
-            Self::Bullets(step) => {
-                draft.set_max_bullets(draft.max_bullets().saturating_add_signed(step))
-            }
-            Self::Crates(step) => {
-                draft.set_max_crates(draft.max_crates().saturating_add_signed(step))
-            }
-            Self::CrateSpeed(index) => draft.crate_spawn_speed = CrateSpawnSpeed::CHOICES[index],
-            Self::SmoothCollision => draft.use_smooth_collision = !draft.use_smooth_collision,
-            Self::RandomOpening => draft.random_opening = !draft.random_opening,
-            Self::Defaults => *draft = GamePreferences::default(),
+            let name = self
+                .active_names
+                .get(id)
+                .map(String::as_str)
+                .unwrap_or("玩家");
+            format!("{name} 获胜")
         }
     }
 }
 
-fn step_button(step: i8, y: f32) -> Area {
-    Area::new(if step < 0 { 483.0 } else { 568.0 }, y, 30.0, 30.0)
+/// 扫描 `sample_replays/` 目录中的 `.ttrep` 回放文件。
+pub fn scan_sample_replays() -> Vec<ReplayEntry> {
+    let mut dirs = Vec::new();
+    dirs.push(PathBuf::from("sample_replays"));
+    dirs.push(PathBuf::from("tank-trouble-rust/sample_replays"));
+    dirs.push(PathBuf::from("../sample_replays"));
+    dirs.push(PathBuf::from("../../sample_replays"));
+    if let Ok(exe) = env::current_exe() {
+        for depth in 1..=4 {
+            if let Some(anc) = exe.ancestors().nth(depth) {
+                dirs.push(anc.join("sample_replays"));
+            }
+        }
+    }
+
+    let Some(dir) = dirs.into_iter().find(|p| p.is_dir()) else {
+        return Vec::new();
+    };
+    let Ok(read_dir) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for item in read_dir.flatten() {
+        let path = item.path();
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ttrep"))
+        {
+            let filename = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("replay.ttrep")
+                .to_string();
+            let size_bytes = item.metadata().map(|m| m.len()).unwrap_or(0);
+            let display_title = prettify_replay_name(&filename);
+            entries.push(ReplayEntry {
+                filename,
+                display_title,
+                path,
+                size_bytes,
+            });
+        }
+    }
+    entries.sort_by(|a, b| a.filename.cmp(&b.filename));
+    entries
 }
 
-const SELECT_MODE: &str = "选择对战模式";
-const SETTINGS_TITLE: &str = "对战设置";
-const WEAPONS_TITLE: &str = "特殊武器";
-const RULES_TITLE: &str = "回合规则";
-const BULLETS_LABEL: &str = "普通弹上限";
-const CRATES_LABEL: &str = "在场箱子上限";
-const DELAY_LABEL: &str = "箱子生成间隔";
-const SMOOTH_LABEL: &str = "平滑贴墙碰撞";
-const RANDOM_LABEL: &str = "随机开局装备";
-const PICK_LABEL: &str = "选择模式";
-const START_LABEL: &str = "开始对战";
-const BACK_LABEL: &str = "返回对战";
-const SETTINGS_LABEL: &str = "设置";
-const ALL_LABEL: &str = "全部开启";
-const NONE_LABEL: &str = "全部关闭";
-const DEFAULTS_LABEL: &str = "恢复默认";
-const CANCEL_LABEL: &str = "取消";
-const APPLY_LABEL: &str = "应用设置";
-const DRAW_LABEL: &str = "平局";
-const WIN_LABEL: &str = "获胜";
+fn prettify_replay_name(filename: &str) -> String {
+    match filename {
+        "01_master_vs_laika.ttrep" => "01 · Master4399 对决 Laika 精选".to_string(),
+        "02_three_way_melee.ttrep" => "02 · 三方混战争霸赛".to_string(),
+        "03_special_weapons_clash.ttrep" => "03 · 全特殊武器乱斗高光".to_string(),
+        other => other.strip_suffix(".ttrep").unwrap_or(other).to_string(),
+    }
+}
 
-/// 用宿主选定的字体预载字形。返回 `None` 表示该字体缺少界面所需的字符。
+// ============================================================================
+// Dynamic Lazy Glyph Cache in MenuFont (Regular + Bold, arbitrary Unicode!)
+// ============================================================================
+
+struct Glyph {
+    path: Option<SkiaPath>,
+    advance: f32,
+}
+
+/// 动态按需矢量字形缓存：保留原始字体字节，首次遇到任意中/英文/符号自动解析并缓存。
 pub struct MenuFont {
-    glyphs: HashMap<char, Glyph>,
+    regular_data: Vec<u8>,
+    bold_data: Option<Vec<u8>>,
+    glyphs: HashMap<(char, bool), Glyph>,
 }
 
 impl MenuFont {
-    pub fn from_face(face: &Face<'_>) -> Option<Self> {
-        let labels = [
-            SELECT_MODE,
-            SETTINGS_TITLE,
-            WEAPONS_TITLE,
-            RULES_TITLE,
-            BULLETS_LABEL,
-            CRATES_LABEL,
-            DELAY_LABEL,
-            SMOOTH_LABEL,
-            RANDOM_LABEL,
-            PICK_LABEL,
-            START_LABEL,
-            BACK_LABEL,
-            SETTINGS_LABEL,
-            ALL_LABEL,
-            NONE_LABEL,
-            DEFAULTS_LABEL,
-            CANCEL_LABEL,
-            APPLY_LABEL,
-            DRAW_LABEL,
-            WIN_LABEL,
-            " 0123456789−+",
-            "1-4 Enter Esc T",
-        ]
-        .into_iter()
-        .chain(GameMode::CHOICES.map(GameMode::label))
-        .chain([P1.name, P2.name, P3.name, LAIKA.name, LAIKA_ONE.name])
-        .chain(CrateSpawnSpeed::CHOICES.map(CrateSpawnSpeed::label))
-        .chain(SPECIALS.map(WeaponKind::name));
-        let mut glyphs = HashMap::new();
+    pub fn load() -> Option<Self> {
+        let mut regular_candidates = Vec::new();
+        let mut bold_candidates = Vec::new();
+        if let Some(windows) = env::var_os("WINDIR") {
+            let fonts = PathBuf::from(windows).join("Fonts");
+            regular_candidates.extend(["msyh.ttc", "msyhbd.ttc", "simhei.ttf", "simsun.ttc"].map(|f| fonts.join(f)));
+            bold_candidates.extend(["msyhbd.ttc", "simhei.ttf", "msyh.ttc"].map(|f| fonts.join(f)));
+        }
+        regular_candidates.extend([
+            PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+            PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
+            PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
+        ]);
+        bold_candidates.extend([
+            PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
+            PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+            PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
+        ]);
+
+        let load_valid = |paths: Vec<PathBuf>| -> Option<Vec<u8>> {
+            paths.into_iter().find_map(|path| {
+                let data = fs::read(path).ok()?;
+                Face::parse(&data, 0).ok()?;
+                Some(data)
+            })
+        };
+
+        let regular = load_valid(regular_candidates)?;
+        let bold = load_valid(bold_candidates);
+        Self::from_bytes(regular, bold)
+    }
+
+    pub fn from_bytes(regular_data: Vec<u8>, bold_data: Option<Vec<u8>>) -> Option<Self> {
+        Face::parse(&regular_data, 0).ok()?;
+        let valid_bold = bold_data.filter(|d| Face::parse(d, 0).is_ok());
+        Some(Self {
+            regular_data,
+            bold_data: valid_bold,
+            glyphs: HashMap::with_capacity(256),
+        })
+    }
+
+    fn ensure_chars(&mut self, text: &str, bold: bool) {
+        let effective_bold = bold && self.bold_data.is_some();
+        if text.chars().all(|ch| self.glyphs.contains_key(&(ch, effective_bold))) {
+            return;
+        }
+        let data = if effective_bold {
+            self.bold_data.as_deref().unwrap_or(&self.regular_data)
+        } else {
+            &self.regular_data
+        };
+        let Ok(face) = Face::parse(data, 0) else {
+            return;
+        };
         let unit = 1.0 / f32::from(face.units_per_em());
-        for ch in labels.flat_map(str::chars) {
-            if let std::collections::hash_map::Entry::Vacant(entry) = glyphs.entry(ch) {
-                let id = face.glyph_index(ch)?;
+        for ch in text.chars() {
+            if self.glyphs.contains_key(&(ch, effective_bold)) {
+                continue;
+            }
+            let glyph = if let Some(gid) = face.glyph_index(ch) {
                 let mut outline = GlyphOutline(PathBuilder::new());
-                face.outline_glyph(id, &mut outline);
+                face.outline_glyph(gid, &mut outline);
                 let path = outline
                     .0
                     .finish()
-                    .and_then(|path| path.transform(Transform::from_scale(unit, -unit)));
-                let advance = f32::from(face.glyph_hor_advance(id)?) * unit;
-                entry.insert(Glyph { path, advance });
+                    .and_then(|p| p.transform(Transform::from_scale(unit, -unit)));
+                let advance = f32::from(face.glyph_hor_advance(gid).unwrap_or(0)) * unit;
+                Glyph { path, advance }
+            } else {
+                Glyph {
+                    path: None,
+                    advance: 0.45,
+                }
+            };
+            self.glyphs.insert((ch, effective_bold), glyph);
+        }
+    }
+
+    pub fn measure(&mut self, text: &str, size: f32, bold: bool) -> f32 {
+        let effective_bold = bold && self.bold_data.is_some();
+        self.ensure_chars(text, effective_bold);
+        text.chars()
+            .filter_map(|ch| self.glyphs.get(&(ch, effective_bold)))
+            .map(|g| g.advance * size)
+            .sum()
+    }
+
+    fn draw_run(
+        &mut self,
+        pixmap: &mut Pixmap,
+        base_transform: Transform,
+        (mut x, baseline_y): (f32, f32),
+        size: f32,
+        bold: bool,
+        text: &str,
+        rgb: u32,
+        opacity: u8,
+    ) {
+        if text.is_empty() || opacity == 0 {
+            return;
+        }
+        let effective_bold = bold && self.bold_data.is_some();
+        self.ensure_chars(text, effective_bold);
+        let p = paint(rgb, opacity);
+        for ch in text.chars() {
+            let Some(glyph) = self.glyphs.get(&(ch, effective_bold)) else {
+                continue;
+            };
+            if let Some(outline) = &glyph.path {
+                let t = base_transform
+                    .pre_concat(Transform::from_row(size, 0.0, 0.0, size, x, baseline_y));
+                pixmap.fill_path(outline, &p, FillRule::Winding, t, None);
+            }
+            x += glyph.advance * size;
+        }
+    }
+
+    fn text_path(&mut self, text: &str, size: f32, bold: bool) -> Option<SkiaPath> {
+        let effective_bold = bold && self.bold_data.is_some();
+        self.ensure_chars(text, effective_bold);
+        let mut path = PathBuilder::new();
+        let mut x = 0.0;
+        for ch in text.chars() {
+            if let Some(glyph) = self.glyphs.get(&(ch, effective_bold)) {
+                if let Some(outline) = &glyph.path {
+                    let transform = Transform::from_row(size, 0.0, 0.0, size, x, 0.0);
+                    if let Some(transformed) = outline.clone().transform(transform) {
+                        path.push_path(&transformed);
+                    }
+                }
+                x += size * glyph.advance;
             }
         }
-        Some(Self { glyphs })
+        path.finish()
     }
-}
-
-struct Glyph {
-    path: Option<Path>,
-    advance: f32,
 }
 
 struct GlyphOutline(PathBuilder);
@@ -752,34 +1635,276 @@ impl OutlineBuilder for GlyphOutline {
     }
 }
 
-const BACKDROP: u32 = 0x111B20;
-const PANEL: u32 = 0x19272E;
-const CARD: u32 = 0x22343C;
-const ACTIVE_CARD: u32 = 0x2A3D35;
-const EDGE: u32 = 0x59727C;
-const TEXT: u32 = 0xF2F7F4;
-const MUTED: u32 = 0xB7CACB;
-const ACCENT: u32 = 0xBCE9A0;
-const NEUTRAL: u32 = 0xBCD0DA;
-const DISABLED: u32 = 0x889EA6;
+// ============================================================================
+// Pure-4399 Light Arcade Palette & Responsive Geometry
+// ============================================================================
 
-#[derive(Clone, Copy)]
-enum Shortcut {
-    Hint,
-    Button,
-    Primary,
-    Disabled,
+const VEIL_BG: u32 = 0x0F141E;
+const CARD_WHITE: u32 = 0xFFFFFF;
+const SURFACE_GRAY: u32 = 0xF6F7F9;
+const SURFACE_HOVER: u32 = 0xEEF2F7;
+const SURFACE_MUTED: u32 = 0xEEF1F5;
+const BORDER_LIGHT: u32 = 0xE2E8F0;
+const BORDER_MED: u32 = 0xCBD5E1;
+const BORDER_STRONG: u32 = 0x2B2B2B;
+const BORDER_HOVER: u32 = 0x94A3B8;
+const TEXT_PRIMARY: u32 = 0x1D2433;
+const TEXT_SECONDARY: u32 = 0x5A667A;
+const TEXT_SUBTLE: u32 = 0x8693A8;
+const RED_4399: u32 = 0xE61919;
+const RED_HOVER: u32 = 0xCC1414;
+const RED_DARK: u32 = 0xB81111;
+const RED_TINT: u32 = 0xFFF4F3;
+const RED_SOFT_BORDER: u32 = 0xF5B5B2;
+const BLUE_4399: u32 = 0x1A53FF;
+const BLUE_HOVER: u32 = 0x1445DB;
+const BLUE_DARK: u32 = 0x123DCC;
+const BLUE_TINT: u32 = 0xF2F6FF;
+const BLUE_SOFT_BORDER: u32 = 0xA8C2FF;
+const ORANGE_BRAWL: u32 = 0xE66A00;
+const ORANGE_HOVER: u32 = 0xCF5E00;
+const ORANGE_DARK: u32 = 0xB85200;
+const ORANGE_TINT: u32 = 0xFFF5EB;
+const DARK_PILL: u32 = 0x1D2433;
+const DARK_HOVER: u32 = 0x2B354A;
+const GREEN_OK: u32 = 0x15803D;
+
+#[derive(Clone, Copy, Debug)]
+struct Area {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
 }
 
-/// 纯 CPU 绘制。菜单使用舞台变换，浮标可用与坦克相同的插值坐标和世界变换。
+impl Area {
+    const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    fn contains(self, x: f32, y: f32) -> bool {
+        x >= self.x && x <= self.x + self.w && y >= self.y && y <= self.y + self.h
+    }
+
+    fn center(self) -> (f32, f32) {
+        (self.x + self.w * 0.5, self.y + self.h * 0.5)
+    }
+
+    fn inset(self, dx: f32, dy: f32) -> Self {
+        Self::new(
+            self.x + dx,
+            self.y + dy,
+            (self.w - 2.0 * dx).max(0.0),
+            (self.h - 2.0 * dy).max(0.0),
+        )
+    }
+}
+
+// Logical modal dimensions: 760 x 540
+const MODAL_W: f32 = 760.0;
+const MODAL_H: f32 = 540.0;
+const MODAL_CARD: Area = Area::new(0.0, 0.0, MODAL_W, MODAL_H);
+const MODAL_HEADER: Area = Area::new(0.0, 0.0, MODAL_W, 54.0);
+const MODAL_CLOSE: Area = Area::new(682.0, 13.0, 64.0, 28.0);
+
+fn modal_tab_rect(idx: usize) -> Area {
+    const XS: [f32; 4] = [232.0, 326.0, 426.0, 520.0];
+    const WS: [f32; 4] = [88.0, 94.0, 88.0, 88.0];
+    Area::new(XS[idx], 13.0, WS[idx], 28.0)
+}
+
+// Tab 1: 1v1 Duel
+fn duel_bot_card(idx: usize) -> Area {
+    let col = (idx % 3) as f32;
+    let row = (idx / 3) as f32;
+    Area::new(20.0 + col * 244.0, 114.0 + row * 120.0, 232.0, 108.0)
+}
+const DUEL_HINT_CARD: Area = Area::new(20.0 + 2.0 * 244.0, 114.0 + 120.0, 232.0, 108.0);
+const DUEL_OPTIONS_BAR: Area = Area::new(20.0, 360.0, 720.0, 54.0);
+const DUEL_RULE_CLASSIC: Area = Area::new(32.0, 372.0, 132.0, 30.0);
+const DUEL_RULE_BRAWL: Area = Area::new(172.0, 372.0, 152.0, 30.0);
+const DUEL_LARGE_MAZE: Area = Area::new(588.0, 372.0, 140.0, 30.0);
+const DUEL_START_BTN: Area = Area::new(20.0, 438.0, 186.0, 44.0);
+const RESUME_BTN: Area = Area::new(218.0, 438.0, 134.0, 44.0);
+
+// Tab 2: Multi / Brawl
+const MULTI_MODE_FFA: Area = Area::new(20.0, 68.0, 122.0, 28.0);
+const MULTI_MODE_2V2: Area = Area::new(148.0, 68.0, 100.0, 28.0);
+const MULTI_ADD_BTN: Area = Area::new(260.0, 68.0, 78.0, 28.0);
+const MULTI_DEL_BTN: Area = Area::new(344.0, 68.0, 78.0, 28.0);
+const MULTI_BRAWL_CHK: Area = Area::new(452.0, 68.0, 106.0, 28.0);
+const MULTI_MAZE_CHK: Area = Area::new(566.0, 68.0, 116.0, 28.0);
+
+fn multi_slot_card(slot_idx: usize) -> Area {
+    let col = (slot_idx % 3) as f32;
+    let row = (slot_idx / 3) as f32;
+    Area::new(20.0 + col * 244.0, 108.0 + row * 74.0, 232.0, 64.0)
+}
+
+const MULTI_PRESET_BAR: Area = Area::new(20.0, 260.0, 720.0, 44.0);
+const MULTI_PRESETS: [(HitTarget, Area); 5] = [
+    (HitTarget::MultiPreset2pLocal, Area::new(98.0, 269.0, 180.0, 26.0)),
+    (HitTarget::MultiPreset3Laika, Area::new(286.0, 269.0, 104.0, 26.0)),
+    (HitTarget::MultiPreset4pAllstar, Area::new(398.0, 269.0, 104.0, 26.0)),
+    (HitTarget::MultiPreset2v2Elite, Area::new(510.0, 269.0, 100.0, 26.0)),
+    (HitTarget::MultiPreset3v3Large, Area::new(618.0, 269.0, 112.0, 26.0)),
+];
+
+const SANDBOX_BAR: Area = Area::new(20.0, 314.0, 720.0, 108.0);
+const SANDBOX_PILLS: [(HitTarget, Area); 10] = [
+    (HitTarget::SandboxWeapon(WeaponKind::DeathRay), Area::new(32.0, 348.0, 132.0, 28.0)),
+    (HitTarget::SandboxWeapon(WeaponKind::Laser), Area::new(173.0, 348.0, 132.0, 28.0)),
+    (HitTarget::SandboxWeapon(WeaponKind::Frag), Area::new(314.0, 348.0, 132.0, 28.0)),
+    (HitTarget::SandboxWeapon(WeaponKind::Gatling), Area::new(455.0, 348.0, 132.0, 28.0)),
+    (HitTarget::SandboxWeapon(WeaponKind::Homing), Area::new(596.0, 348.0, 132.0, 28.0)),
+    (HitTarget::SandboxWeapon(WeaponKind::RcMissile), Area::new(32.0, 384.0, 132.0, 28.0)),
+    (HitTarget::SandboxWeapon(WeaponKind::Mine), Area::new(173.0, 384.0, 132.0, 28.0)),
+    (HitTarget::SandboxEquip(EquipmentKind::Shield), Area::new(314.0, 384.0, 132.0, 28.0)),
+    (HitTarget::SandboxEquip(EquipmentKind::ElToro), Area::new(455.0, 384.0, 132.0, 28.0)),
+    (HitTarget::SandboxCrate, Area::new(596.0, 384.0, 132.0, 28.0)),
+];
+
+// Tab 3: Settings
+const SET_LEFT_CARD: Area = Area::new(20.0, 68.0, 290.0, 358.0);
+const SET_RIGHT_CARD: Area = Area::new(324.0, 68.0, 416.0, 358.0);
+const SET_ALL_WEAPONS: Area = Area::new(214.0, 78.0, 84.0, 24.0);
+const SET_BULLETS_Y: f32 = 112.0;
+const SET_CRATES_Y: f32 = 150.0;
+const SET_SMOOTH_SWITCH: Area = Area::new(338.0, 244.0, 190.0, 32.0);
+const SET_RANDOM_SWITCH: Area = Area::new(536.0, 244.0, 190.0, 32.0);
+const SET_TRAILS_BTN: Area = Area::new(338.0, 346.0, 122.0, 32.0);
+const SET_HUD_BTN: Area = Area::new(468.0, 346.0, 132.0, 32.0);
+const SET_AUDIO_BTN: Area = Area::new(608.0, 346.0, 118.0, 32.0);
+const SET_DEFAULTS_BTN: Area = Area::new(20.0, 444.0, 118.0, 38.0);
+const SET_APPLY_BTN: Area = Area::new(584.0, 444.0, 156.0, 38.0);
+
+fn setting_weapon_row(idx: usize) -> Area {
+    Area::new(32.0, 114.0 + idx as f32 * 43.0, 266.0, 36.0)
+}
+
+fn setting_stepper_btn(y: f32, delta: i8) -> Area {
+    Area::new(if delta < 0 { 616.0 } else { 694.0 }, y, 32.0, 28.0)
+}
+
+fn setting_crate_speed_pill(idx: usize) -> Area {
+    Area::new(338.0 + idx as f32 * 78.0, 204.0, 72.0, 28.0)
+}
+
+fn setting_pacing_pill(idx: usize) -> Area {
+    Area::new(338.0 + idx as f32 * 78.0, 304.0, 72.0, 28.0)
+}
+
+// Tab 4: Replay Workshop
+const REPLAY_REFRESH_BTN: Area = Area::new(642.0, 68.0, 98.0, 28.0);
+const REPLAY_EXIT_BTN: Area = Area::new(524.0, 68.0, 110.0, 28.0);
+
+fn replay_card(idx: usize) -> Area {
+    Area::new(20.0, 114.0 + idx as f32 * 60.0, 720.0, 52.0)
+}
+
+struct ModalLayout {
+    scale: f32,
+    origin_x: f32,
+    origin_y: f32,
+    card_win: Area,
+}
+
+impl ModalLayout {
+    fn for_window(size: (usize, usize)) -> Self {
+        let w = size.0.max(1) as f32;
+        let h = size.1.max(1) as f32;
+        let sx = (w - 32.0) / MODAL_W;
+        let sy = (h - 32.0) / MODAL_H;
+        let scale = sx.min(sy).clamp(0.55, 1.15);
+        let cw = MODAL_W * scale;
+        let ch = MODAL_H * scale;
+        let ox = ((w - cw) * 0.5).round();
+        let oy = ((h - ch) * 0.5).round();
+        Self {
+            scale,
+            origin_x: ox,
+            origin_y: oy,
+            card_win: Area::new(ox, oy, cw, ch),
+        }
+    }
+
+    fn transform(&self) -> Transform {
+        Transform::from_row(self.scale, 0.0, 0.0, self.scale, self.origin_x, self.origin_y)
+    }
+
+    fn to_local(&self, mx: f32, my: f32) -> (f32, f32) {
+        ((mx - self.origin_x) / self.scale, (my - self.origin_y) / self.scale)
+    }
+}
+
+struct RailLayout {
+    scale: f32,
+    x: f32,
+    top_y: f32,
+    w: f32,
+    btn_h: f32,
+    gap: f32,
+    in_replay: bool,
+}
+
+impl RailLayout {
+    fn for_window(size: (usize, usize), in_replay: bool) -> Self {
+        let w = size.0.max(1) as f32;
+        let h = size.1.max(1) as f32;
+        let scale = (h / 720.0).clamp(0.76, 1.22);
+        let rail_w = (82.0 * scale).round();
+        let btn_h = (30.0 * scale).round();
+        let gap = (6.0 * scale).round();
+        let margin_r = (10.0 * scale).round();
+        let top_y = (12.0 * scale).round();
+        Self {
+            scale,
+            x: (w - rail_w - margin_r).max(4.0),
+            top_y,
+            w: rail_w,
+            btn_h,
+            gap,
+            in_replay,
+        }
+    }
+
+    fn buttons(&self) -> Vec<(HitTarget, Area)> {
+        let mut items = vec![
+            HitTarget::RailMenu,
+            HitTarget::RailQuickDuel,
+            HitTarget::RailRestart,
+            HitTarget::RailBrawl,
+            HitTarget::RailCrate,
+            HitTarget::RailAudio,
+            HitTarget::RailPacing,
+            HitTarget::RailSettings,
+        ];
+        if self.in_replay {
+            items.push(HitTarget::RailExitReplay);
+        }
+        items
+            .into_iter()
+            .enumerate()
+            .map(|(i, target)| {
+                let y = self.top_y + i as f32 * (self.btn_h + self.gap);
+                (target, Area::new(self.x, y, self.w, self.btn_h))
+            })
+            .collect()
+    }
+}
+
+// ============================================================================
+// Pure CPU Painter: Light Arcade Right Side-Rail + 4-Tab Floating Overlay Modal
+// ============================================================================
+
 pub struct MenuPainter<'a> {
     pixmap: &'a mut Pixmap,
-    font: &'a MenuFont,
+    font: &'a mut MenuFont,
     transform: Transform,
 }
 
 impl<'a> MenuPainter<'a> {
-    pub fn new(pixmap: &'a mut Pixmap, font: &'a MenuFont, transform: Transform) -> Self {
+    pub fn new(pixmap: &'a mut Pixmap, font: &'a mut MenuFont, transform: Transform) -> Self {
         Self {
             pixmap,
             font,
@@ -795,166 +1920,28 @@ impl<'a> MenuPainter<'a> {
         position: impl Fn(TankId) -> Option<Point>,
     ) {
         for tag in state.name_tags(snapshot, origin, position) {
-            let Some(text) = self.text_path(tag.participant.name, 18.0) else {
+            let Some(text) = self.font.text_path(&tag.name, 17.0, true) else {
                 continue;
             };
             let x = tag.center.x as f32;
             let y = tag.center.y as f32;
-            self.draw_text_path(&text, (x, y + 3.0), true, 0, tag.opacity / 3);
             let transform = self.text_transform(&text, (x, y), true);
             self.pixmap.stroke_path(
                 &text,
-                &paint(BACKDROP, tag.opacity),
+                &paint(0xFFFFFF, tag.opacity),
                 &Stroke {
-                    width: 1.8,
+                    width: 2.6,
                     line_join: LineJoin::Round,
                     ..Stroke::default()
                 },
                 transform,
                 None,
             );
-            self.draw_text_path(&text, (x, y), true, tag.participant.rgb, tag.opacity);
-        }
-    }
-
-    pub fn draw_mode_menu(&mut self, state: &MenuOverlayState) {
-        if !state.show_modes || state.draft.is_some() {
-            return;
-        }
-        self.fill(STAGE, BACKDROP, 255);
-        self.tile(MODES, PANEL, EDGE);
-        self.left((94.0, 107.0), 31.0, SELECT_MODE, TEXT);
-        self.divider(137.0);
-        for (index, mode) in GameMode::CHOICES.into_iter().enumerate() {
-            let card = mode_card(index);
-            let selected = mode == state.mode;
-            if selected {
-                self.tile(card, ACTIVE_CARD, ACCENT);
-                self.fill(
-                    Area::new(card.x, card.y + 10.0, 4.0, card.h - 20.0),
-                    ACCENT,
-                    255,
-                );
-            } else {
-                self.tile(card, CARD, EDGE);
-            }
-            let key = Area::new(card.x + 18.0, card.y + 24.0, 36.0, 36.0);
-            self.button(key, &(index + 1).to_string(), 19.0, selected);
-            self.left((card.x + 68.0, card.center().1), 20.0, mode.label(), TEXT);
-        }
-        self.divider(352.0);
-        self.shortcut(
-            Area::new(84.0, 364.0, 155.0, 34.0),
-            "1-4",
-            34.0,
-            PICK_LABEL,
-            Shortcut::Hint,
-        );
-        self.shortcut(MODE_START, "Enter", 50.0, START_LABEL, Shortcut::Primary);
-        self.shortcut(
-            MODE_BACK,
-            "Esc",
-            34.0,
-            BACK_LABEL,
-            if state.round_start.is_some() {
-                Shortcut::Button
-            } else {
-                Shortcut::Disabled
-            },
-        );
-        self.shortcut(MODE_SETTINGS, "T", 34.0, SETTINGS_LABEL, Shortcut::Hint);
-        self.draw_settings_gear(state);
-    }
-
-    pub fn draw_settings_panel(&mut self, state: &MenuOverlayState) {
-        let Some(draft) = &state.draft else { return };
-        self.fill(STAGE, BACKDROP, if state.show_modes { 255 } else { 174 });
-        self.tile(SETTINGS, PANEL, EDGE);
-        self.left((94.0, 76.0), 29.0, SETTINGS_TITLE, TEXT);
-        self.divider(106.0);
-        self.fill(Area::new(323.0, 127.0, 1.0, 240.0), EDGE, 255);
-        self.left((94.0, 129.0), 18.0, WEAPONS_TITLE, TEXT);
-        self.left((344.0, 129.0), 18.0, RULES_TITLE, TEXT);
-
-        let all_enabled = draft.weapons.iter().all(|&enabled| enabled);
-        let all_label = if all_enabled { NONE_LABEL } else { ALL_LABEL };
-        self.button(ALL, all_label, 12.0, false);
-        for (index, weapon) in SPECIALS.into_iter().enumerate() {
-            let area = SettingControl::Weapon(index).area();
-            let enabled = draft.weapon_enabled(weapon);
-            let y = area.center().1;
-            self.fill(area, if enabled { CARD } else { BACKDROP }, 255);
-            self.draw_weapon_icon(
-                (area.x + 15.0, y),
-                weapon,
-                if enabled { ACCENT } else { MUTED },
-            );
-            self.left(
-                (area.x + 33.0, y),
-                15.0,
-                weapon.name(),
-                if enabled { TEXT } else { MUTED },
-            );
-            self.draw_checkbox(
-                Area::new(area.x + area.w - 26.0, y - 9.0, 18.0, 18.0),
-                enabled,
-            );
-        }
-
-        self.draw_stepper(150.0, BULLETS_LABEL, draft.max_bullets());
-        self.draw_stepper(188.0, CRATES_LABEL, draft.max_crates());
-        self.left((344.0, 243.0), 15.0, DELAY_LABEL, TEXT);
-        for (index, speed) in CrateSpawnSpeed::CHOICES.into_iter().enumerate() {
-            self.button(
-                SettingControl::CrateSpeed(index).area(),
-                speed.label(),
-                12.0,
-                speed == draft.crate_spawn_speed,
-            );
-        }
-
-        self.left((SMOOTH.x, SMOOTH.center().1), 15.0, SMOOTH_LABEL, TEXT);
-        self.draw_switch(SMOOTH, draft.use_smooth_collision);
-        self.left((RANDOM.x, RANDOM.center().1), 15.0, RANDOM_LABEL, TEXT);
-        self.draw_switch(RANDOM, draft.random_opening);
-        self.divider(382.0);
-        self.button(DEFAULTS, DEFAULTS_LABEL, 14.0, false);
-        self.shortcut(CANCEL, "Esc", 34.0, CANCEL_LABEL, Shortcut::Button);
-        self.shortcut(APPLY, "Enter", 50.0, APPLY_LABEL, Shortcut::Primary);
-        self.draw_settings_gear(state);
-    }
-
-    pub fn draw_settings_gear(&mut self, state: &MenuOverlayState) {
-        let area = state.gear();
-        let active = state.draft.is_some();
-        let (cx, cy) = area.center();
-        self.tile(
-            area,
-            if active { ACCENT } else { CARD },
-            if active { ACCENT } else { EDGE },
-        );
-        let mut gear = PathBuilder::new();
-        for tooth in 0..8 {
-            for (index, radius) in [8.0, 11.0, 11.0, 8.0].into_iter().enumerate() {
-                let angle = (tooth as f32 + index as f32 / 4.0) * std::f32::consts::FRAC_PI_4;
-                let (sin, cos) = angle.sin_cos();
-                let x = cx + radius * cos;
-                let y = cy + radius * sin;
-                if tooth == 0 && index == 0 {
-                    gear.move_to(x, y);
-                } else {
-                    gear.line_to(x, y);
-                }
-            }
-        }
-        gear.close();
-        gear.push_circle(cx, cy, 3.6);
-        if let Some(path) = gear.finish() {
             self.pixmap.fill_path(
-                &path,
-                &paint(if active { BACKDROP } else { TEXT }, 255),
-                FillRule::EvenOdd,
-                self.transform,
+                &text,
+                &paint(tag.rgb, tag.opacity),
+                FillRule::Winding,
+                transform,
                 None,
             );
         }
@@ -967,35 +1954,1106 @@ impl<'a> MenuPainter<'a> {
         let mut mark = PathBuilder::new();
         let (label, highlight) = match state.round_summary(snapshot) {
             Some(RoundSummary::Winner(id)) => {
-                let Some(player) = state.mode.participants().get(id) else {
-                    return;
-                };
                 trace_line(&mut mark, &[(-5.0, 0.0), (-1.5, 4.0), (6.0, -5.0)]);
-                (format!("{} {WIN_LABEL}", player.name), ACCENT)
+                (state.winner_label(id), RED_4399)
             }
             Some(RoundSummary::Draw) => {
                 trace_line(&mut mark, &[(-5.0, -2.5), (5.0, -2.5)]);
                 trace_line(&mut mark, &[(-5.0, 2.5), (5.0, 2.5)]);
-                (DRAW_LABEL.to_owned(), NEUTRAL)
+                ("平局".to_string(), TEXT_SECONDARY)
             }
             None => return,
         };
-        let banner = Area::new(239.0, 64.0, 214.0, 46.0);
-        let badge = Area::new(banner.x + 10.0, banner.y + 9.0, 28.0, 28.0);
-        self.tile(banner, PANEL, highlight);
-        self.fill(
-            Area::new(banner.x, banner.y + 4.0, 4.0, banner.h - 8.0),
-            highlight,
-            255,
-        );
-        self.tile(badge, highlight, highlight);
-        self.stroke_symbol(mark, badge.center(), BACKDROP);
-        self.centered(
-            (banner.center().0 + 19.0, banner.center().1),
-            20.0,
+        let banner = Area::new(226.0, 56.0, 240.0, 44.0);
+        let badge = Area::new(banner.x + 10.0, banner.y + 8.0, 28.0, 28.0);
+        self.rounded_shadow(banner, 9.0, 0.0, 3.0, 36);
+        self.rounded_box(banner, 9.0, CARD_WHITE, 246, highlight, 1.8);
+        self.rounded_box(badge, 6.0, highlight, 255, highlight, 1.0);
+        self.stroke_symbol(mark, badge.center(), CARD_WHITE, 2.0);
+        self.text_centered(
+            (banner.center().0 + 18.0, banner.center().1),
+            18.0,
+            true,
             &label,
-            TEXT,
+            TEXT_PRIMARY,
         );
+    }
+
+    /// 在窗口像素坐标系中绘制常驻右侧快捷操作栏 + 4 标签页悬浮弹窗。
+    pub fn draw_window_ui(&mut self, state: &MenuOverlayState, window_size: (usize, usize)) {
+        let prev_transform = self.transform;
+        self.transform = Transform::identity();
+        if state.menu_open {
+            // Full-window translucent dark veil (NEVER squishes arena!)
+            self.fill(
+                Area::new(0.0, 0.0, window_size.0 as f32, window_size.1 as f32),
+                VEIL_BG,
+                108,
+            );
+        }
+        self.draw_right_rail(state, window_size);
+        if state.menu_open {
+            self.draw_floating_modal(state, window_size);
+        }
+        self.transform = prev_transform;
+    }
+
+    fn draw_right_rail(&mut self, state: &MenuOverlayState, window_size: (usize, usize)) {
+        let rail = RailLayout::for_window(window_size, state.runtime.in_replay);
+        let font_sz = (12.0 * rail.scale).round().max(10.0);
+        let radius = (7.0 * rail.scale).max(4.0);
+
+        for (target, area) in rail.buttons() {
+            let hovered = state.hovered == Some(target);
+            let (label, bg, border, text_color, bold) = match target {
+                HitTarget::RailMenu => {
+                    if state.menu_open {
+                        (
+                            "关闭",
+                            if hovered { DARK_HOVER } else { DARK_PILL },
+                            0x101521,
+                            CARD_WHITE,
+                            true,
+                        )
+                    } else {
+                        (
+                            "菜单",
+                            if hovered { RED_HOVER } else { RED_4399 },
+                            RED_DARK,
+                            CARD_WHITE,
+                            true,
+                        )
+                    }
+                }
+                HitTarget::RailQuickDuel => (
+                    "1v1选敌",
+                    if hovered { DARK_HOVER } else { DARK_PILL },
+                    0x101521,
+                    CARD_WHITE,
+                    true,
+                ),
+                HitTarget::RailRestart => (
+                    "重开",
+                    if hovered { BLUE_HOVER } else { BLUE_4399 },
+                    BLUE_DARK,
+                    CARD_WHITE,
+                    true,
+                ),
+                HitTarget::RailBrawl => {
+                    if state.runtime.brawl_active {
+                        (
+                            "乱斗:开",
+                            if hovered { ORANGE_HOVER } else { ORANGE_BRAWL },
+                            ORANGE_DARK,
+                            CARD_WHITE,
+                            true,
+                        )
+                    } else {
+                        (
+                            "乱斗",
+                            if hovered { SURFACE_HOVER } else { CARD_WHITE },
+                            if hovered { BORDER_HOVER } else { BORDER_MED },
+                            TEXT_PRIMARY,
+                            true,
+                        )
+                    }
+                }
+                HitTarget::RailCrate => (
+                    "刷箱",
+                    if hovered { SURFACE_HOVER } else { CARD_WHITE },
+                    if hovered { BORDER_HOVER } else { BORDER_MED },
+                    TEXT_PRIMARY,
+                    true,
+                ),
+                HitTarget::RailAudio => {
+                    let lbl = if state.runtime.audio_muted {
+                        "音效:关"
+                    } else {
+                        "音效:开"
+                    };
+                    (
+                        lbl,
+                        if hovered {
+                            SURFACE_HOVER
+                        } else if state.runtime.audio_muted {
+                            SURFACE_MUTED
+                        } else {
+                            CARD_WHITE
+                        },
+                        if hovered { BORDER_HOVER } else { BORDER_MED },
+                        if state.runtime.audio_muted {
+                            TEXT_SECONDARY
+                        } else {
+                            TEXT_PRIMARY
+                        },
+                        true,
+                    )
+                }
+                HitTarget::RailPacing => (
+                    state.runtime.pacing_short,
+                    if hovered { SURFACE_HOVER } else { CARD_WHITE },
+                    if hovered { BORDER_HOVER } else { BORDER_MED },
+                    TEXT_PRIMARY,
+                    true,
+                ),
+                HitTarget::RailSettings => (
+                    "设置",
+                    if hovered { SURFACE_HOVER } else { CARD_WHITE },
+                    if hovered { BORDER_HOVER } else { BORDER_MED },
+                    TEXT_PRIMARY,
+                    true,
+                ),
+                HitTarget::RailExitReplay => (
+                    "退出回放",
+                    if hovered { RED_HOVER } else { RED_TINT },
+                    RED_4399,
+                    if hovered { CARD_WHITE } else { RED_4399 },
+                    true,
+                ),
+                _ => continue,
+            };
+
+            let alpha = if bg == CARD_WHITE { 236 } else { 250 };
+            self.rounded_shadow(area, radius, 0.0, 2.0 * rail.scale, 24);
+            self.rounded_box(area, radius, bg, alpha, border, 1.2);
+            self.text_centered(area.center(), font_sz, bold, label, text_color);
+        }
+    }
+
+    fn draw_floating_modal(&mut self, state: &MenuOverlayState, window_size: (usize, usize)) {
+        let layout = ModalLayout::for_window(window_size);
+        self.transform = layout.transform();
+
+        // 2. Crisp Light Arcade Card + drop shadow
+        self.rounded_shadow(MODAL_CARD, 12.0, 0.0, 10.0, 48);
+        self.rounded_shadow(MODAL_CARD, 12.0, 0.0, 3.0, 28);
+        self.rounded_box(MODAL_CARD, 12.0, CARD_WHITE, 252, BORDER_STRONG, 1.8);
+
+        // 3. Top Header Bar
+        self.rounded_top_bar(MODAL_HEADER, 11.0, SURFACE_GRAY);
+        self.fill(Area::new(1.0, 53.5, MODAL_W - 2.0, 1.2), BORDER_LIGHT, 255);
+
+        // Brand badge + title
+        let badge = Area::new(14.0, 15.0, 42.0, 24.0);
+        self.rounded_box(badge, 5.0, RED_4399, 255, RED_4399, 0.5);
+        self.text_centered(badge.center(), 12.5, true, "4399", CARD_WHITE);
+        self.text_left((64.0, 27.0), 14.5, true, "坦克动荡 · 桌面端", TEXT_PRIMARY);
+
+        // 4 Tab Pills
+        for (idx, &tab) in MenuTab::ALL.iter().enumerate() {
+            let rect = modal_tab_rect(idx);
+            let active = state.active_tab == tab;
+            let hovered = state.hovered == Some(HitTarget::Tab(tab));
+            let (bg, border, fg) = if active {
+                (DARK_PILL, DARK_PILL, CARD_WHITE)
+            } else if hovered {
+                (SURFACE_HOVER, BORDER_HOVER, TEXT_PRIMARY)
+            } else {
+                (CARD_WHITE, BORDER_MED, TEXT_PRIMARY)
+            };
+            self.rounded_box(rect, 6.0, bg, 255, border, 1.1);
+            self.text_centered(rect.center(), 12.5, true, tab.label(), fg);
+        }
+
+        // Close × button
+        let close_hover = state.hovered == Some(HitTarget::CloseModal);
+        self.rounded_box(
+            MODAL_CLOSE,
+            6.0,
+            if close_hover { RED_TINT } else { CARD_WHITE },
+            255,
+            if close_hover { RED_4399 } else { BORDER_MED },
+            1.1,
+        );
+        self.text_centered(
+            MODAL_CLOSE.center(),
+            12.0,
+            true,
+            "× 关闭",
+            if close_hover { RED_4399 } else { TEXT_PRIMARY },
+        );
+
+        // 4. Tab Body
+        match state.active_tab {
+            MenuTab::Duel => self.draw_tab_duel(state),
+            MenuTab::Multi => self.draw_tab_multi(state),
+            MenuTab::Settings => self.draw_tab_settings(state),
+            MenuTab::Replay => self.draw_tab_replay(state),
+        }
+
+        // Footer keyboard shortcut strip inside modal bottom
+        self.fill(Area::new(20.0, 504.0, 720.0, 1.0), BORDER_LIGHT, 255);
+        self.text_left(
+            (20.0, 521.0),
+            11.0,
+            false,
+            "快捷键：1-4 切页 · Enter 开始 · Esc / M 收起菜单 · R 重开 · B 乱斗 · C 刷箱 · U 静音 · F4 帧率",
+            TEXT_SUBTLE,
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Tab 1: 原版 1v1
+    // ------------------------------------------------------------------------
+    fn draw_tab_duel(&mut self, state: &MenuOverlayState) {
+        self.text_left((20.0, 80.0), 16.0, true, "选择你的 1v1 对手", TEXT_PRIMARY);
+        self.text_left(
+            (20.0, 100.0),
+            11.5,
+            false,
+            "Laika 原生 Rust 零延迟秒开；Master4399 / Sniper / Rusher / Trapper 后台异步独立进程对战",
+            TEXT_SECONDARY,
+        );
+
+        for (idx, &bot) in BotKind::ALL.iter().enumerate() {
+            let area = duel_bot_card(idx);
+            let selected = state.duel_bot == bot;
+            let hovered = state.hovered == Some(HitTarget::DuelBot(idx));
+            let (bg, border, sw) = if selected {
+                (RED_TINT, RED_4399, 2.0)
+            } else if hovered {
+                (SURFACE_HOVER, BORDER_HOVER, 1.4)
+            } else {
+                (SURFACE_GRAY, BORDER_LIGHT, 1.2)
+            };
+            self.rounded_box(area, 9.0, bg, 255, border, sw);
+
+            // Color dot + Bot Name
+            self.circle((area.x + 18.0, area.y + 22.0), 5.0, bot.accent_color());
+            self.text_left((area.x + 30.0, area.y + 22.0), 14.5, true, bot.name(), TEXT_PRIMARY);
+
+            // Badge pill top-right
+            let badge_w = (self.font.measure(bot.badge(), 10.5, true) + 14.0).max(40.0);
+            let badge = Area::new(area.x + area.w - badge_w - 10.0, area.y + 12.0, badge_w, 20.0);
+            self.rounded_box(
+                badge,
+                5.0,
+                if selected { RED_4399 } else { 0xE9ECEF },
+                255,
+                if selected { RED_4399 } else { BORDER_MED },
+                0.8,
+            );
+            self.text_centered(
+                badge.center(),
+                10.5,
+                true,
+                bot.badge(),
+                if selected { CARD_WHITE } else { TEXT_PRIMARY },
+            );
+
+            // Subtitle + 2-line desc
+            self.text_left((area.x + 13.0, area.y + 48.0), 12.0, true, bot.title(), 0x334155);
+            let (l1, l2) = bot.desc_lines();
+            self.text_left((area.x + 13.0, area.y + 70.0), 11.0, false, l1, TEXT_SECONDARY);
+            self.text_left((area.x + 13.0, area.y + 88.0), 11.0, false, l2, TEXT_SECONDARY);
+        }
+
+        // 6th slot info card: Controls & Pure 4399 tips
+        self.rounded_box(DUEL_HINT_CARD, 9.0, CARD_WHITE, 255, BORDER_LIGHT, 1.2);
+        self.text_left(
+            (DUEL_HINT_CARD.x + 14.0, DUEL_HINT_CARD.y + 22.0),
+            12.5,
+            true,
+            "桌面端操作指南",
+            TEXT_PRIMARY,
+        );
+        self.text_left(
+            (DUEL_HINT_CARD.x + 14.0, DUEL_HINT_CARD.y + 46.0),
+            11.0,
+            false,
+            "1P 移动：W A S D · 开火：空格 / Q",
+            TEXT_SECONDARY,
+        );
+        self.text_left(
+            (DUEL_HINT_CARD.x + 14.0, DUEL_HINT_CARD.y + 66.0),
+            11.0,
+            false,
+            "2P 移动：方向键 · 开火：M",
+            TEXT_SECONDARY,
+        );
+        self.text_left(
+            (DUEL_HINT_CARD.x + 14.0, DUEL_HINT_CARD.y + 88.0),
+            11.0,
+            true,
+            "提示：右侧快捷栏随时一键重开/乱斗",
+            BLUE_4399,
+        );
+
+        // Options row
+        self.rounded_box(DUEL_OPTIONS_BAR, 8.0, SURFACE_GRAY, 255, BORDER_LIGHT, 1.1);
+        self.draw_toggle_pill(
+            DUEL_RULE_CLASSIC,
+            "原版经典 1v1",
+            !state.duel_brawl,
+            RED_4399,
+            state.hovered == Some(HitTarget::DuelRuleClassic),
+        );
+        self.draw_toggle_pill(
+            DUEL_RULE_BRAWL,
+            "护盾道具乱斗 1v1",
+            state.duel_brawl,
+            ORANGE_BRAWL,
+            state.hovered == Some(HitTarget::DuelRuleBrawl),
+        );
+        self.draw_checkbox_pill(
+            DUEL_LARGE_MAZE,
+            "10×7 大迷宫",
+            state.duel_large_maze,
+            state.hovered == Some(HitTarget::DuelLargeMaze),
+        );
+
+        // CTA Row
+        self.draw_primary_cta(
+            DUEL_START_BTN,
+            "开始 1v1 对决",
+            state.hovered == Some(HitTarget::DuelStart),
+        );
+        self.draw_secondary_btn(
+            RESUME_BTN,
+            "继续当前对局",
+            state.hovered == Some(HitTarget::ResumeMatch),
+        );
+
+        let rule_s = if state.duel_brawl {
+            "护盾道具乱斗"
+        } else {
+            "经典原版"
+        };
+        let maze_s = if state.duel_large_maze {
+            " · 10×7大迷宫"
+        } else {
+            ""
+        };
+        let status = format!("已选：{} · {rule_s}{maze_s}", state.duel_bot.name());
+        self.text_left((368.0, 460.0), 12.5, true, &status, TEXT_SECONDARY);
+    }
+
+    // ------------------------------------------------------------------------
+    // Tab 2: 多人/乱斗
+    // ------------------------------------------------------------------------
+    fn draw_tab_multi(&mut self, state: &MenuOverlayState) {
+        self.draw_toggle_pill(
+            MULTI_MODE_FFA,
+            "自由混战 (FFA)",
+            !state.multi_team_2v2,
+            RED_4399,
+            state.hovered == Some(HitTarget::MultiModeFfa),
+        );
+        self.draw_toggle_pill(
+            MULTI_MODE_2V2,
+            "2v2 团队战",
+            state.multi_team_2v2,
+            BLUE_4399,
+            state.hovered == Some(HitTarget::MultiMode2v2),
+        );
+
+        if !state.multi_team_2v2 {
+            let can_add = state.multi_bot_slots.len() < 5;
+            let can_del = state.multi_bot_slots.len() > 1;
+            self.draw_small_btn(
+                MULTI_ADD_BTN,
+                "+ 加对手",
+                can_add,
+                state.hovered == Some(HitTarget::MultiAddBot),
+            );
+            self.draw_small_btn(
+                MULTI_DEL_BTN,
+                "- 删对手",
+                can_del,
+                state.hovered == Some(HitTarget::MultiRemoveBot),
+            );
+        }
+
+        self.draw_checkbox_pill(
+            MULTI_BRAWL_CHK,
+            "护盾乱斗",
+            state.multi_brawl,
+            state.hovered == Some(HitTarget::MultiBrawl),
+        );
+        self.draw_checkbox_pill(
+            MULTI_MAZE_CHK,
+            "10×7大迷宫",
+            state.multi_large_maze,
+            state.hovered == Some(HitTarget::MultiLargeMaze),
+        );
+
+        let total_players = if state.multi_team_2v2 {
+            4
+        } else {
+            state.multi_bot_slots.len().clamp(1, 5) + 1
+        };
+        let count_pill = Area::new(690.0, 68.0, 50.0, 28.0);
+        self.rounded_box(count_pill, 6.0, DARK_PILL, 255, DARK_PILL, 1.0);
+        self.text_centered(count_pill.center(), 11.5, true, &format!("{total_players}人"), CARD_WHITE);
+
+        // Slot 0: Human P1
+        let p1_card = multi_slot_card(0);
+        self.rounded_box(p1_card, 8.0, RED_TINT, 255, RED_SOFT_BORDER, 1.4);
+        self.circle((p1_card.x + 16.0, p1_card.y + 20.0), 5.0, RED_4399);
+        self.text_left((p1_card.x + 27.0, p1_card.y + 20.0), 12.5, true, "P1 · 玩家 1", TEXT_PRIMARY);
+        let p1_tag = if state.multi_team_2v2 { "红队 主控" } else { "人类主控" };
+        self.draw_inline_badge(
+            p1_card.x + p1_card.w - 66.0,
+            p1_card.y + 11.0,
+            56.0,
+            18.0,
+            p1_tag,
+            0xFFE4E2,
+            RED_4399,
+        );
+        self.text_left(
+            (p1_card.x + 12.0, p1_card.y + 46.0),
+            11.0,
+            false,
+            "WASD 移动 · 空格 / Q 开火",
+            RED_DARK,
+        );
+
+        // Bot Slots (1..total)
+        let bot_count = total_players - 1;
+        for bot_idx in 0..bot_count {
+            let slot_idx = bot_idx + 1;
+            let bot = state
+                .multi_bot_slots
+                .get(bot_idx)
+                .copied()
+                .unwrap_or(BotKind::Laika);
+            let card = multi_slot_card(slot_idx);
+            let hovered = state.hovered == Some(HitTarget::MultiSlotCycle(bot_idx));
+            let (bg, border, role_text, role_bg, role_fg, dot_color) = if state.multi_team_2v2 {
+                if slot_idx == 1 {
+                    (
+                        if hovered { 0xFFECEB } else { RED_TINT },
+                        if hovered { RED_4399 } else { RED_SOFT_BORDER },
+                        "红队 队友",
+                        0xFFE4E2,
+                        RED_4399,
+                        RED_4399,
+                    )
+                } else {
+                    (
+                        if hovered { 0xE6EFFF } else { BLUE_TINT },
+                        if hovered { BLUE_4399 } else { BLUE_SOFT_BORDER },
+                        "蓝队 敌方",
+                        0xE2ECFF,
+                        BLUE_4399,
+                        BLUE_4399,
+                    )
+                }
+            } else {
+                (
+                    if hovered { SURFACE_HOVER } else { SURFACE_GRAY },
+                    if hovered { RED_4399 } else { BORDER_MED },
+                    "AI 对手",
+                    0xE9ECEF,
+                    TEXT_SECONDARY,
+                    SLOT_COLORS[slot_idx % SLOT_COLORS.len()],
+                )
+            };
+            self.rounded_box(card, 8.0, bg, 255, border, if hovered { 1.6 } else { 1.2 });
+            self.circle((card.x + 16.0, card.y + 20.0), 5.0, dot_color);
+            self.text_left(
+                (card.x + 27.0, card.y + 20.0),
+                12.5,
+                true,
+                &format!("P{} · {}", slot_idx + 1, bot.name()),
+                TEXT_PRIMARY,
+            );
+            self.draw_inline_badge(
+                card.x + card.w - 66.0,
+                card.y + 11.0,
+                56.0,
+                18.0,
+                role_text,
+                role_bg,
+                role_fg,
+            );
+            self.text_left(
+                (card.x + 12.0, card.y + 46.0),
+                11.0,
+                false,
+                &format!("{} · 点击切换对手", bot.title()),
+                TEXT_SECONDARY,
+            );
+        }
+
+        // Quick Presets Bar
+        self.rounded_box(MULTI_PRESET_BAR, 8.0, SURFACE_GRAY, 255, BORDER_LIGHT, 1.1);
+        self.text_left((30.0, 282.0), 11.5, true, "快捷阵容:", TEXT_PRIMARY);
+        let preset_labels = [
+            "双人同屏 (WASD+方向键)",
+            "三Laika观战",
+            "4P全明星",
+            "2v2巅峰",
+            "3v3大地图",
+        ];
+        for ((target, area), label) in MULTI_PRESETS.into_iter().zip(preset_labels) {
+            let hovered = state.hovered == Some(target);
+            self.rounded_box(
+                area,
+                6.0,
+                if hovered { DARK_PILL } else { CARD_WHITE },
+                255,
+                if hovered { DARK_PILL } else { BORDER_MED },
+                1.0,
+            );
+            self.text_centered(
+                area.center(),
+                11.0,
+                true,
+                label,
+                if hovered { CARD_WHITE } else { TEXT_PRIMARY },
+            );
+        }
+
+        // Sandbox Weapon / Equipment Test Strip
+        self.rounded_box(SANDBOX_BAR, 8.0, SURFACE_GRAY, 255, BORDER_LIGHT, 1.1);
+        self.text_left(
+            (32.0, 330.0),
+            12.0,
+            true,
+            "武器 / 装备实时测试 (立即赋予 P1)",
+            TEXT_PRIMARY,
+        );
+        if let Some(ref fb) = state.sandbox_feedback {
+            self.text_right((726.0, 330.0), 11.5, true, fb, GREEN_OK);
+        } else {
+            self.text_right((726.0, 330.0), 11.0, false, "点击任意按钮立即在当前战局生效", TEXT_SUBTLE);
+        }
+
+        let sandbox_labels = [
+            ("死光炮", RED_TINT, RED_SOFT_BORDER, RED_DARK),
+            ("反射激光", CARD_WHITE, BORDER_MED, TEXT_PRIMARY),
+            ("破片", CARD_WHITE, BORDER_MED, TEXT_PRIMARY),
+            ("加特林", CARD_WHITE, BORDER_MED, TEXT_PRIMARY),
+            ("追踪", CARD_WHITE, BORDER_MED, TEXT_PRIMARY),
+            ("遥控", CARD_WHITE, BORDER_MED, TEXT_PRIMARY),
+            ("地雷", CARD_WHITE, BORDER_MED, TEXT_PRIMARY),
+            ("护盾", BLUE_TINT, BLUE_SOFT_BORDER, BLUE_4399),
+            ("蛮牛", ORANGE_TINT, 0xF5BE84, ORANGE_BRAWL),
+            ("刷箱", 0xECFDF3, 0x86EFAC, GREEN_OK),
+        ];
+        for ((target, area), (label, base_bg, base_border, base_fg)) in
+            SANDBOX_PILLS.into_iter().zip(sandbox_labels)
+        {
+            let hovered = state.hovered == Some(target);
+            self.rounded_box(
+                area,
+                6.0,
+                if hovered { DARK_PILL } else { base_bg },
+                255,
+                if hovered { DARK_PILL } else { base_border },
+                1.1,
+            );
+            self.text_centered(
+                area.center(),
+                12.0,
+                true,
+                label,
+                if hovered { CARD_WHITE } else { base_fg },
+            );
+        }
+
+        // Bottom CTA
+        self.draw_primary_cta(
+            DUEL_START_BTN,
+            "开始自定义对战",
+            state.hovered == Some(HitTarget::MultiStart),
+        );
+        self.draw_secondary_btn(
+            RESUME_BTN,
+            "继续当前对局",
+            state.hovered == Some(HitTarget::ResumeMatch),
+        );
+
+        let bot_names: Vec<&str> = state
+            .multi_bot_slots
+            .iter()
+            .take(bot_count)
+            .map(|b| b.name())
+            .collect();
+        let mode_s = if state.multi_team_2v2 {
+            "2v2 团队"
+        } else {
+            "自由混战"
+        };
+        let summary = format!("{total_players}P {mode_s} · P1 + {}", bot_names.join(" / "));
+        self.text_left((368.0, 460.0), 12.0, true, &summary, TEXT_SECONDARY);
+    }
+
+    // ------------------------------------------------------------------------
+    // Tab 3: 对战设置
+    // ------------------------------------------------------------------------
+    fn draw_tab_settings(&mut self, state: &MenuOverlayState) {
+        let prefs = state.preferences;
+
+        // Left Card: Weapon Pool
+        self.rounded_box(SET_LEFT_CARD, 9.0, SURFACE_GRAY, 255, BORDER_LIGHT, 1.1);
+        self.text_left((34.0, 90.0), 14.0, true, "特殊武器池", TEXT_PRIMARY);
+
+        let all_on = prefs.weapons.iter().all(|&e| e);
+        let all_hover = state.hovered == Some(HitTarget::SettingAllWeapons);
+        self.rounded_box(
+            SET_ALL_WEAPONS,
+            5.0,
+            if all_hover { DARK_PILL } else { CARD_WHITE },
+            255,
+            if all_hover { DARK_PILL } else { BORDER_MED },
+            1.0,
+        );
+        self.text_centered(
+            SET_ALL_WEAPONS.center(),
+            11.0,
+            true,
+            if all_on { "全部关闭" } else { "全部开启" },
+            if all_hover { CARD_WHITE } else { TEXT_PRIMARY },
+        );
+
+        for (idx, weapon) in SPECIALS.into_iter().enumerate() {
+            let area = setting_weapon_row(idx);
+            let enabled = prefs.weapon_enabled(weapon);
+            let hovered = state.hovered == Some(HitTarget::SettingWeapon(idx));
+            let y = area.center().1;
+            self.rounded_box(
+                area,
+                6.0,
+                if hovered {
+                    SURFACE_HOVER
+                } else if enabled {
+                    CARD_WHITE
+                } else {
+                    SURFACE_MUTED
+                },
+                255,
+                if enabled { BORDER_MED } else { BORDER_LIGHT },
+                1.0,
+            );
+            self.draw_weapon_icon(
+                (area.x + 18.0, y),
+                weapon,
+                if enabled { RED_4399 } else { TEXT_SUBTLE },
+            );
+            self.text_left(
+                (area.x + 38.0, y),
+                12.5,
+                enabled,
+                weapon.name(),
+                if enabled { TEXT_PRIMARY } else { TEXT_SUBTLE },
+            );
+            self.draw_checkbox(
+                Area::new(area.x + area.w - 28.0, y - 9.0, 18.0, 18.0),
+                enabled,
+            );
+        }
+
+        // Right Card: Rules, Pacing & Display
+        self.rounded_box(SET_RIGHT_CARD, 9.0, SURFACE_GRAY, 255, BORDER_LIGHT, 1.1);
+        self.text_left((338.0, 90.0), 14.0, true, "回合规则 · 帧率与音频", TEXT_PRIMARY);
+
+        self.draw_stepper_row(
+            SET_BULLETS_Y,
+            "普通弹上限",
+            prefs.max_bullets(),
+            state.hovered == Some(HitTarget::SettingBullets(-1)),
+            state.hovered == Some(HitTarget::SettingBullets(1)),
+        );
+        self.draw_stepper_row(
+            SET_CRATES_Y,
+            "在场箱子上限",
+            prefs.max_crates(),
+            state.hovered == Some(HitTarget::SettingCrates(-1)),
+            state.hovered == Some(HitTarget::SettingCrates(1)),
+        );
+
+        self.text_left((338.0, 192.0), 12.0, true, "箱子刷新间隔", TEXT_SECONDARY);
+        for (idx, speed) in CrateSpawnSpeed::CHOICES.into_iter().enumerate() {
+            let area = setting_crate_speed_pill(idx);
+            let active = prefs.crate_spawn_speed == speed;
+            let hovered = state.hovered == Some(HitTarget::SettingCrateSpeed(idx));
+            let active_bg = if speed == CrateSpawnSpeed::Brawl {
+                ORANGE_BRAWL
+            } else {
+                RED_4399
+            };
+            self.draw_toggle_pill(area, speed.label(), active, active_bg, hovered);
+        }
+
+        self.draw_switch_row(
+            SET_SMOOTH_SWITCH,
+            "平滑贴墙碰撞",
+            prefs.use_smooth_collision,
+            state.hovered == Some(HitTarget::SettingSmoothCollision),
+        );
+        self.draw_switch_row(
+            SET_RANDOM_SWITCH,
+            "随机开局装备",
+            prefs.random_opening,
+            state.hovered == Some(HitTarget::SettingRandomOpening),
+        );
+
+        self.text_left((338.0, 292.0), 12.0, true, "渲染帧率 (Pacing)", TEXT_SECONDARY);
+        let pacing_labels = ["Auto", "120Hz", "90Hz", "60Hz", "25Hz"];
+        for (idx, label) in pacing_labels.into_iter().enumerate() {
+            let area = setting_pacing_pill(idx);
+            let active = state.runtime.pacing_index == idx;
+            let hovered = state.hovered == Some(HitTarget::SettingPacing(idx));
+            self.draw_toggle_pill(area, label, active, DARK_PILL, hovered);
+        }
+
+        let trails_lbl = if state.runtime.trails_enabled {
+            "轨迹: 开"
+        } else {
+            "轨迹: 关"
+        };
+        self.draw_toggle_pill(
+            SET_TRAILS_BTN,
+            trails_lbl,
+            state.runtime.trails_enabled,
+            BLUE_4399,
+            state.hovered == Some(HitTarget::SettingTrails),
+        );
+
+        let hud_lbl = format!("名牌: {}", state.runtime.label_mode_short);
+        self.draw_toggle_pill(
+            SET_HUD_BTN,
+            &hud_lbl,
+            state.runtime.label_mode_short != "关",
+            DARK_PILL,
+            state.hovered == Some(HitTarget::SettingHudLabels),
+        );
+
+        let audio_lbl = if state.runtime.audio_muted {
+            "音效: 关"
+        } else {
+            "音效: 开"
+        };
+        self.draw_toggle_pill(
+            SET_AUDIO_BTN,
+            audio_lbl,
+            !state.runtime.audio_muted,
+            GREEN_OK,
+            state.hovered == Some(HitTarget::SettingAudio),
+        );
+
+        // Footer
+        self.draw_secondary_btn(
+            SET_DEFAULTS_BTN,
+            "恢复默认",
+            state.hovered == Some(HitTarget::SettingDefaults),
+        );
+        self.text_left(
+            (150.0, 463.0),
+            11.5,
+            false,
+            "武器池、帧率与显示开关即时生效 · 弹数/箱子数下回合生效",
+            TEXT_SECONDARY,
+        );
+        self.draw_primary_cta(
+            SET_APPLY_BTN,
+            "应用并返回",
+            state.hovered == Some(HitTarget::SettingApplyClose),
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Tab 4: 回放工坊
+    // ------------------------------------------------------------------------
+    fn draw_tab_replay(&mut self, state: &MenuOverlayState) {
+        self.text_left((20.0, 80.0), 16.0, true, "回放工坊 · 精选 .ttrep 录像", TEXT_PRIMARY);
+        self.text_left(
+            (20.0, 100.0),
+            11.5,
+            false,
+            "点击录像卡片立即播放 · 回放中支持 Space 暂停 / [ ] 倍速 / G 残局接管 / 点击进度条跳转",
+            TEXT_SECONDARY,
+        );
+
+        self.draw_small_btn(
+            REPLAY_REFRESH_BTN,
+            "刷新列表",
+            true,
+            state.hovered == Some(HitTarget::ReplayRefresh),
+        );
+        if state.runtime.in_replay {
+            let hover = state.hovered == Some(HitTarget::ReplayExit);
+            self.rounded_box(
+                REPLAY_EXIT_BTN,
+                6.0,
+                if hover { RED_HOVER } else { RED_TINT },
+                255,
+                RED_4399,
+                1.2,
+            );
+            self.text_centered(
+                REPLAY_EXIT_BTN.center(),
+                11.5,
+                true,
+                "退出回放",
+                if hover { CARD_WHITE } else { RED_4399 },
+            );
+        }
+
+        if state.replays.is_empty() {
+            let empty = Area::new(20.0, 124.0, 720.0, 180.0);
+            self.rounded_box(empty, 9.0, SURFACE_GRAY, 255, BORDER_LIGHT, 1.2);
+            self.text_centered(
+                (empty.center().0, empty.center().1 - 12.0),
+                14.5,
+                true,
+                "未在 sample_replays/ 目录找到 .ttrep 回放文件",
+                TEXT_PRIMARY,
+            );
+            self.text_centered(
+                (empty.center().0, empty.center().1 + 14.0),
+                12.0,
+                false,
+                "可将录像文件放入 sample_replays/ 后点击右上角「刷新列表」",
+                TEXT_SECONDARY,
+            );
+        } else {
+            for (idx, entry) in state.replays.iter().take(5).enumerate() {
+                let area = replay_card(idx);
+                let is_playing = state
+                    .runtime
+                    .active_replay_name
+                    .as_deref()
+                    .is_some_and(|n| n == entry.filename);
+                let hovered = state.hovered == Some(HitTarget::ReplayPlay(idx));
+                let (bg, border, sw) = if is_playing {
+                    (BLUE_TINT, BLUE_4399, 1.8)
+                } else if hovered {
+                    (RED_TINT, RED_4399, 1.5)
+                } else {
+                    (SURFACE_GRAY, BORDER_LIGHT, 1.1)
+                };
+                self.rounded_box(area, 8.0, bg, 255, border, sw);
+
+                // Left REC badge
+                let rec = Area::new(area.x + 12.0, area.y + 15.0, 40.0, 22.0);
+                self.rounded_box(
+                    rec,
+                    5.0,
+                    if is_playing { BLUE_4399 } else { RED_4399 },
+                    255,
+                    if is_playing { BLUE_4399 } else { RED_4399 },
+                    0.8,
+                );
+                self.text_centered(rec.center(), 10.5, true, "REC", CARD_WHITE);
+
+                self.text_left(
+                    (area.x + 64.0, area.y + 20.0),
+                    13.5,
+                    true,
+                    &entry.display_title,
+                    TEXT_PRIMARY,
+                );
+                self.text_left(
+                    (area.x + 64.0, area.y + 38.0),
+                    11.0,
+                    false,
+                    &format!("{}  ·  {}", entry.filename, entry.size_label()),
+                    TEXT_SECONDARY,
+                );
+
+                let play_pill = Area::new(area.x + area.w - 92.0, area.y + 12.0, 80.0, 28.0);
+                self.rounded_box(
+                    play_pill,
+                    6.0,
+                    if is_playing {
+                        BLUE_4399
+                    } else if hovered {
+                        RED_HOVER
+                    } else {
+                        RED_4399
+                    },
+                    255,
+                    if is_playing { BLUE_DARK } else { RED_DARK },
+                    1.0,
+                );
+                self.text_centered(
+                    play_pill.center(),
+                    12.0,
+                    true,
+                    if is_playing { "播放中" } else { "播放" },
+                    CARD_WHITE,
+                );
+            }
+        }
+
+        // Bottom footer
+        if state.runtime.in_replay {
+            self.draw_primary_cta(
+                DUEL_START_BTN,
+                "退出回放返回实战",
+                state.hovered == Some(HitTarget::ReplayExit),
+            );
+            self.draw_secondary_btn(
+                RESUME_BTN,
+                "收起菜单观看",
+                state.hovered == Some(HitTarget::ResumeMatch),
+            );
+            if let Some(ref active) = state.runtime.active_replay_name {
+                self.text_left(
+                    (368.0, 460.0),
+                    12.0,
+                    true,
+                    &format!("当前正在播放：{active}"),
+                    BLUE_4399,
+                );
+            }
+        } else {
+            self.draw_secondary_btn(
+                DUEL_START_BTN,
+                "返回当前对局",
+                state.hovered == Some(HitTarget::ResumeMatch),
+            );
+            self.text_left(
+                (224.0, 460.0),
+                12.0,
+                false,
+                &format!("共扫描到 {} 个 .ttrep 精选录像文件", state.replays.len()),
+                TEXT_SECONDARY,
+            );
+        }
+    }
+
+    // ========================================================================
+    // UI Primitives
+    // ========================================================================
+
+    fn draw_primary_cta(&mut self, area: Area, label: &str, hovered: bool) {
+        self.rounded_shadow(area, 8.0, 0.0, 2.0, 32);
+        self.rounded_box(
+            area,
+            8.0,
+            if hovered { RED_HOVER } else { RED_4399 },
+            255,
+            RED_DARK,
+            1.2,
+        );
+        self.text_centered(area.center(), 14.5, true, label, CARD_WHITE);
+    }
+
+    fn draw_secondary_btn(&mut self, area: Area, label: &str, hovered: bool) {
+        self.rounded_box(
+            area,
+            8.0,
+            if hovered { SURFACE_HOVER } else { CARD_WHITE },
+            255,
+            if hovered { BORDER_HOVER } else { BORDER_MED },
+            1.2,
+        );
+        self.text_centered(area.center(), 13.0, true, label, TEXT_PRIMARY);
+    }
+
+    fn draw_small_btn(&mut self, area: Area, label: &str, enabled: bool, hovered: bool) {
+        let (bg, border, fg) = if !enabled {
+            (SURFACE_MUTED, BORDER_LIGHT, TEXT_SUBTLE)
+        } else if hovered {
+            (SURFACE_HOVER, BORDER_HOVER, TEXT_PRIMARY)
+        } else {
+            (CARD_WHITE, BORDER_MED, TEXT_PRIMARY)
+        };
+        self.rounded_box(area, 6.0, bg, 255, border, 1.0);
+        self.text_centered(area.center(), 11.5, true, label, fg);
+    }
+
+    fn draw_toggle_pill(
+        &mut self,
+        area: Area,
+        label: &str,
+        active: bool,
+        active_bg: u32,
+        hovered: bool,
+    ) {
+        let (bg, border, fg) = if active {
+            (active_bg, active_bg, CARD_WHITE)
+        } else if hovered {
+            (SURFACE_HOVER, BORDER_HOVER, TEXT_PRIMARY)
+        } else {
+            (CARD_WHITE, BORDER_MED, TEXT_PRIMARY)
+        };
+        self.rounded_box(area, 6.0, bg, 255, border, 1.1);
+        self.text_centered(area.center(), 12.0, true, label, fg);
+    }
+
+    fn draw_checkbox_pill(&mut self, area: Area, label: &str, checked: bool, hovered: bool) {
+        let (bg, border) = if checked {
+            (RED_TINT, RED_SOFT_BORDER)
+        } else if hovered {
+            (SURFACE_HOVER, BORDER_HOVER)
+        } else {
+            (CARD_WHITE, BORDER_MED)
+        };
+        self.rounded_box(area, 6.0, bg, 255, border, 1.1);
+        let box_area = Area::new(area.x + 8.0, area.center().1 - 7.5, 15.0, 15.0);
+        self.draw_checkbox(box_area, checked);
+        self.text_left((area.x + 29.0, area.center().1), 12.0, true, label, TEXT_PRIMARY);
+    }
+
+    fn draw_inline_badge(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        label: &str,
+        bg: u32,
+        fg: u32,
+    ) {
+        let area = Area::new(x, y, w, h);
+        self.rounded_box(area, 4.0, bg, 255, bg, 0.5);
+        self.text_centered(area.center(), 10.0, true, label, fg);
+    }
+
+    fn draw_stepper_row(
+        &mut self,
+        y: f32,
+        label: &str,
+        value: u8,
+        hover_minus: bool,
+        hover_plus: bool,
+    ) {
+        self.text_left((338.0, y + 14.0), 12.5, true, label, TEXT_PRIMARY);
+        let minus = setting_stepper_btn(y, -1);
+        let plus = setting_stepper_btn(y, 1);
+        self.draw_small_btn(minus, "−", true, hover_minus);
+        self.text_centered((671.0, y + 14.0), 14.5, true, &value.to_string(), TEXT_PRIMARY);
+        self.draw_small_btn(plus, "+", true, hover_plus);
+    }
+
+    fn draw_switch_row(&mut self, area: Area, label: &str, enabled: bool, hovered: bool) {
+        self.rounded_box(
+            area,
+            7.0,
+            if hovered { SURFACE_HOVER } else { CARD_WHITE },
+            255,
+            if enabled { RED_SOFT_BORDER } else { BORDER_MED },
+            1.0,
+        );
+        self.text_left((area.x + 12.0, area.center().1), 12.0, true, label, TEXT_PRIMARY);
+        let sw = Area::new(area.x + area.w - 46.0, area.center().1 - 9.0, 36.0, 18.0);
+        self.rounded_box(
+            sw,
+            9.0,
+            if enabled { RED_4399 } else { BORDER_MED },
+            255,
+            if enabled { RED_DARK } else { BORDER_MED },
+            0.8,
+        );
+        let knob_x = sw.x + if enabled { 27.0 } else { 9.0 };
+        self.circle((knob_x, sw.center().1), 6.5, CARD_WHITE);
+    }
+
+    fn draw_checkbox(&mut self, area: Area, enabled: bool) {
+        if enabled {
+            self.rounded_box(area, 4.0, RED_4399, 255, RED_DARK, 0.8);
+            let mut check = PathBuilder::new();
+            trace_line(&mut check, &[(-4.0, 0.2), (-1.0, 3.2), (4.5, -3.2)]);
+            self.stroke_symbol(check, area.center(), CARD_WHITE, 1.9);
+        } else {
+            self.rounded_box(area, 4.0, CARD_WHITE, 255, BORDER_HOVER, 1.2);
+        }
     }
 
     fn draw_weapon_icon(&mut self, center: (f32, f32), weapon: WeaponKind, color: u32) {
@@ -1058,27 +3116,16 @@ impl<'a> MenuPainter<'a> {
             }
             WeaponKind::Bullet => return,
         }
-        self.stroke_symbol(icon, center, color);
+        self.stroke_symbol(icon, center, color, 1.6);
     }
 
-    fn draw_checkbox(&mut self, area: Area, enabled: bool) {
-        if enabled {
-            self.tile(area, ACCENT, ACCENT);
-            let mut check = PathBuilder::new();
-            trace_line(&mut check, &[(-4.5, 0.0), (-1.0, 3.5), (5.0, -3.5)]);
-            self.stroke_symbol(check, area.center(), BACKDROP);
-        } else {
-            self.tile(area, BACKDROP, DISABLED);
-        }
-    }
-
-    fn stroke_symbol(&mut self, symbol: PathBuilder, center: (f32, f32), color: u32) {
+    fn stroke_symbol(&mut self, symbol: PathBuilder, center: (f32, f32), color: u32, width: f32) {
         if let Some(path) = symbol.finish() {
             self.pixmap.stroke_path(
                 &path,
                 &paint(color, 255),
                 &Stroke {
-                    width: 1.7,
+                    width,
                     line_cap: LineCap::Round,
                     line_join: LineJoin::Round,
                     ..Stroke::default()
@@ -1089,67 +3136,11 @@ impl<'a> MenuPainter<'a> {
         }
     }
 
-    fn shortcut(&mut self, area: Area, key: &str, key_width: f32, label: &str, style: Shortcut) {
-        let (label_color, key_edge) = match style {
-            Shortcut::Hint => (MUTED, DISABLED),
-            Shortcut::Button => {
-                self.tile(area, CARD, EDGE);
-                (TEXT, DISABLED)
-            }
-            Shortcut::Primary => {
-                self.tile(area, ACCENT, ACCENT);
-                (BACKDROP, BACKDROP)
-            }
-            Shortcut::Disabled => {
-                self.tile(area, PANEL, EDGE);
-                (DISABLED, EDGE)
-            }
-        };
-        if let Some(label) = self.text_path(label, 14.0) {
-            let (cx, cy) = area.center();
-            let gap = 9.0;
-            let x = cx - (key_width + gap + label.bounds().width()) / 2.0;
-            let keycap = Area::new(x, cy - 12.0, key_width, 24.0);
-            self.tile(keycap, BACKDROP, key_edge);
-            self.centered(
-                keycap.center(),
-                13.0,
-                key,
-                if matches!(style, Shortcut::Disabled) {
-                    MUTED
-                } else {
-                    TEXT
-                },
-            );
-            self.draw_text_path(&label, (x + key_width + gap, cy), false, label_color, 255);
-        }
-    }
-
-    fn divider(&mut self, y: f32) {
-        self.fill(Area::new(94.0, y, 504.0, 1.0), EDGE, 255);
-    }
-
-    fn draw_stepper(&mut self, y: f32, label: &str, value: u8) {
-        self.left((344.0, y + 15.0), 15.0, label, TEXT);
-        self.button(step_button(-1, y), "−", 18.0, false);
-        self.centered((540.5, y + 15.0), 18.0, &value.to_string(), TEXT);
-        self.button(step_button(1, y), "+", 18.0, false);
-    }
-
-    fn draw_switch(&mut self, area: Area, enabled: bool) {
-        let switch = Area::new(area.x + area.w - 37.0, area.center().1 - 9.0, 37.0, 18.0);
-        self.tile(
-            switch,
-            if enabled { ACCENT } else { CARD },
-            if enabled { ACCENT } else { EDGE },
-        );
-        let x = switch.x + if enabled { 27.5 } else { 9.5 };
-        let mut builder = PathBuilder::new();
-        builder.push_circle(x, switch.center().1, 5.0);
-        if let Some(path) = builder.finish() {
+    fn circle(&mut self, center: (f32, f32), radius: f32, rgb: u32) {
+        if let Some(path) = PathBuilder::from_circle(center.0, center.1, radius) {
             self.pixmap.fill_path(
                 &path,
-                &paint(if enabled { BACKDROP } else { MUTED }, 255),
+                &paint(rgb, 255),
                 FillRule::Winding,
                 self.transform,
                 None,
@@ -1157,46 +3148,68 @@ impl<'a> MenuPainter<'a> {
         }
     }
 
-    fn button(&mut self, area: Area, label: &str, size: f32, selected: bool) {
-        self.tile(
-            area,
-            if selected { ACCENT } else { CARD },
-            if selected { ACCENT } else { EDGE },
-        );
-        self.centered(
-            area.center(),
-            size,
-            label,
-            if selected { BACKDROP } else { TEXT },
-        );
-    }
-
-    fn tile(&mut self, area: Area, background: u32, edge: u32) {
-        let Area { x, y, w, h } = area;
-        let radius = 2.5;
-        let mut path = PathBuilder::new();
-        path.move_to(x + radius, y);
-        path.line_to(x + w - radius, y);
-        path.quad_to(x + w, y, x + w, y + radius);
-        path.line_to(x + w, y + h - radius);
-        path.quad_to(x + w, y + h, x + w - radius, y + h);
-        path.line_to(x + radius, y + h);
-        path.quad_to(x, y + h, x, y + h - radius);
-        path.line_to(x, y + radius);
-        path.quad_to(x, y, x + radius, y);
-        path.close();
-        if let Some(path) = path.finish() {
+    fn rounded_shadow(&mut self, area: Area, radius: f32, dx: f32, dy: f32, opacity: u8) {
+        let shadow = Area::new(area.x + dx, area.y + dy, area.w, area.h).inset(-1.0, -1.0);
+        if let Some(path) = rounded_rect_path(shadow, radius + 1.0) {
             self.pixmap.fill_path(
                 &path,
-                &paint(background, 255),
+                &paint(0x000000, opacity),
                 FillRule::Winding,
                 self.transform,
                 None,
             );
-            self.pixmap.stroke_path(
+        }
+    }
+
+    fn rounded_box(
+        &mut self,
+        area: Area,
+        radius: f32,
+        bg: u32,
+        opacity: u8,
+        border: u32,
+        stroke_width: f32,
+    ) {
+        if let Some(path) = rounded_rect_path(area, radius) {
+            self.pixmap.fill_path(
                 &path,
-                &paint(edge, 255),
-                &Stroke::default(),
+                &paint(bg, opacity),
+                FillRule::Winding,
+                self.transform,
+                None,
+            );
+            if stroke_width > 0.0 {
+                self.pixmap.stroke_path(
+                    &path,
+                    &paint(border, 255),
+                    &Stroke {
+                        width: stroke_width,
+                        ..Stroke::default()
+                    },
+                    self.transform,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn rounded_top_bar(&mut self, area: Area, radius: f32, bg: u32) {
+        let Area { x, y, w, h } = area.inset(0.8, 0.8);
+        let r = radius.min(w * 0.5).min(h);
+        let mut pb = PathBuilder::new();
+        pb.move_to(x + r, y);
+        pb.line_to(x + w - r, y);
+        pb.quad_to(x + w, y, x + w, y + r);
+        pb.line_to(x + w, y + h);
+        pb.line_to(x, y + h);
+        pb.line_to(x, y + r);
+        pb.quad_to(x, y, x + r, y);
+        pb.close();
+        if let Some(path) = pb.finish() {
+            self.pixmap.fill_path(
+                &path,
+                &paint(bg, 255),
+                FillRule::Winding,
                 self.transform,
                 None,
             );
@@ -1210,62 +3223,73 @@ impl<'a> MenuPainter<'a> {
         }
     }
 
-    fn text_path(&self, text: &str, size: f32) -> Option<Path> {
-        let mut path = PathBuilder::new();
-        let mut x = 0.0;
-        for glyph in text.chars().filter_map(|ch| self.font.glyphs.get(&ch)) {
-            if let Some(outline) = &glyph.path {
-                let transform = Transform::from_row(size, 0.0, 0.0, size, x, 0.0);
-                if let Some(outline) = outline.clone().transform(transform) {
-                    path.push_path(&outline);
-                }
-            }
-            x += size * glyph.advance;
-        }
-        path.finish()
-    }
-
-    fn text_transform(&self, path: &Path, point: (f32, f32), center_x: bool) -> Transform {
-        // 按可见字形的边界定位，中英文混排共享整个标签的中心点。
+    fn text_transform(&self, path: &SkiaPath, point: (f32, f32), center_x: bool) -> Transform {
         let bounds = path.bounds();
         let x = if center_x {
-            (bounds.left() + bounds.right()) / 2.0
+            (bounds.left() + bounds.right()) * 0.5
         } else {
             bounds.left()
         };
-        let y = (bounds.top() + bounds.bottom()) / 2.0;
+        let y = (bounds.top() + bounds.bottom()) * 0.5;
         self.transform.pre_translate(point.0 - x, point.1 - y)
     }
 
-    fn draw_text_path(
-        &mut self,
-        path: &Path,
-        point: (f32, f32),
-        center_x: bool,
-        rgb: u32,
-        opacity: u8,
-    ) {
-        let transform = self.text_transform(path, point, center_x);
-        self.pixmap.fill_path(
-            path,
-            &paint(rgb, opacity),
-            FillRule::Winding,
-            transform,
-            None,
+    fn text_centered(&mut self, center: (f32, f32), size: f32, bold: bool, text: &str, rgb: u32) {
+        let width = self.font.measure(text, size, bold);
+        let x = center.0 - width * 0.5;
+        let baseline_y = center.1 + size * 0.35;
+        self.font
+            .draw_run(self.pixmap, self.transform, (x, baseline_y), size, bold, text, rgb, 255);
+    }
+
+    fn text_left(&mut self, anchor: (f32, f32), size: f32, bold: bool, text: &str, rgb: u32) {
+        let baseline_y = anchor.1 + size * 0.35;
+        self.font.draw_run(
+            self.pixmap,
+            self.transform,
+            (anchor.0, baseline_y),
+            size,
+            bold,
+            text,
+            rgb,
+            255,
         );
     }
 
-    fn centered(&mut self, point: (f32, f32), size: f32, text: &str, rgb: u32) {
-        if let Some(path) = self.text_path(text, size) {
-            self.draw_text_path(&path, point, true, rgb, 255);
-        }
+    fn text_right(&mut self, anchor: (f32, f32), size: f32, bold: bool, text: &str, rgb: u32) {
+        let width = self.font.measure(text, size, bold);
+        let baseline_y = anchor.1 + size * 0.35;
+        self.font.draw_run(
+            self.pixmap,
+            self.transform,
+            (anchor.0 - width, baseline_y),
+            size,
+            bold,
+            text,
+            rgb,
+            255,
+        );
     }
+}
 
-    fn left(&mut self, point: (f32, f32), size: f32, text: &str, rgb: u32) {
-        if let Some(path) = self.text_path(text, size) {
-            self.draw_text_path(&path, point, false, rgb, 255);
-        }
+fn rounded_rect_path(area: Area, radius: f32) -> Option<SkiaPath> {
+    let Area { x, y, w, h } = area;
+    if w <= 0.0 || h <= 0.0 {
+        return None;
     }
+    let r = radius.min(w * 0.5).min(h * 0.5);
+    let mut path = PathBuilder::new();
+    path.move_to(x + r, y);
+    path.line_to(x + w - r, y);
+    path.quad_to(x + w, y, x + w, y + r);
+    path.line_to(x + w, y + h - r);
+    path.quad_to(x + w, y + h, x + w - r, y + h);
+    path.line_to(x + r, y + h);
+    path.quad_to(x, y + h, x, y + h - r);
+    path.line_to(x, y + r);
+    path.quad_to(x, y, x + r, y);
+    path.close();
+    path.finish()
 }
 
 fn trace_line(path: &mut PathBuilder, points: &[(f32, f32)]) {
@@ -1289,4 +3313,95 @@ fn paint(color: u32, opacity: u8) -> Paint<'static> {
         opacity,
     ));
     paint
+}
+
+/// 查找 `bots/<name>.py` 路径，兼容从仓库根目录、crate 目录或 `target/release/` 运行。
+#[allow(dead_code)]
+pub fn resolve_bot_script(rel_path: &str) -> Option<PathBuf> {
+    let rel = Path::new(rel_path);
+    let mut candidates = vec![
+        rel.to_path_buf(),
+        PathBuf::from("tank-trouble-rust").join(rel),
+        PathBuf::from("..").join(rel),
+        PathBuf::from("../..").join(rel),
+    ];
+    if let Ok(exe) = env::current_exe() {
+        for depth in 1..=4 {
+            if let Some(anc) = exe.ancestors().nth(depth) {
+                candidates.push(anc.join(rel));
+            }
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lazy_menu_font_caches_arbitrary_chinese_and_ascii_chars() {
+        let Some(mut font) = MenuFont::load() else {
+            return;
+        };
+        let w1 = font.measure("原版 1v1 · Master4399 · 诡雷控场师 · 01_master_vs_laika.ttrep", 14.0, true);
+        let w2 = font.measure("护盾道具乱斗 · 死光炮 · 回放工坊", 12.0, false);
+        assert!(w1 > 100.0);
+        assert!(w2 > 50.0);
+        assert!(font.glyphs.len() >= 25);
+    }
+
+    #[test]
+    fn right_rail_and_modal_hit_test_switch_tabs_roster_and_emit_events() {
+        let mut menu = MenuOverlayState::default();
+        let win = (1280, 720);
+        assert!(!menu.pauses_battle());
+
+        // Click Rail "1v1选敌" -> opens Modal on Tab 1 (Duel)
+        let rail = RailLayout::for_window(win, false);
+        let buttons = rail.buttons();
+        let (_, duel_btn) = buttons.iter().find(|(t, _)| *t == HitTarget::RailQuickDuel).unwrap();
+        let ev = menu.click_window(duel_btn.center().0, duel_btn.center().1, win);
+        assert_eq!(ev, MenuEvent::Consumed);
+        assert!(menu.pauses_battle());
+        assert_eq!(menu.active_tab(), MenuTab::Duel);
+
+        // Inside Modal Tab 1: pick Master4399 (index 1), enable Brawl, click Start
+        let modal = ModalLayout::for_window(win);
+        let to_win = |a: Area| {
+            let (cx, cy) = a.center();
+            (modal.origin_x + cx * modal.scale, modal.origin_y + cy * modal.scale)
+        };
+        let (x, y) = to_win(duel_bot_card(1));
+        assert_eq!(menu.click_window(x, y, win), MenuEvent::Consumed);
+        let (x, y) = to_win(DUEL_RULE_BRAWL);
+        assert_eq!(menu.click_window(x, y, win), MenuEvent::Consumed);
+        let (x, y) = to_win(DUEL_START_BTN);
+        match menu.click_window(x, y, win) {
+            MenuEvent::StartMatch(cfg) => {
+                assert!(cfg.brawl);
+                assert_eq!(cfg.slots, vec![SlotController::Human(0), SlotController::Bot(BotKind::Master4399)]);
+            }
+            other => panic!("expected StartMatch, got {other:?}"),
+        }
+        assert!(!menu.pauses_battle());
+
+        // Switch to Tab 2 (Multi), cycle slot 1 bot, test weapon sandbox button
+        menu.open_tab(MenuTab::Multi);
+        let initial_bot = menu.multi_bot_slots[0];
+        let (x, y) = to_win(multi_slot_card(1));
+        assert_eq!(menu.click_window(x, y, win), MenuEvent::Consumed);
+        assert_eq!(menu.multi_bot_slots[0], initial_bot.next());
+
+        let (x, y) = to_win(SANDBOX_PILLS[0].1);
+        assert_eq!(menu.click_window(x, y, win), MenuEvent::GrantWeapon(WeaponKind::DeathRay));
+
+        // Clicking Rail Brawl when modal is closed emits ToggleBrawl
+        menu.close();
+        let (_, brawl_btn) = buttons.iter().find(|(t, _)| *t == HitTarget::RailBrawl).unwrap();
+        assert_eq!(
+            menu.click_window(brawl_btn.center().0, brawl_btn.center().1, win),
+            MenuEvent::ToggleBrawl
+        );
+    }
 }

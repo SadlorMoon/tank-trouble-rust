@@ -1764,10 +1764,8 @@ body.force-landscape .app-viewport {
   width: 116px;
   height: 116px;
   border-radius: 50%;
-  background: rgba(30, 30, 30, 0.12);
+  background: rgba(30, 30, 30, 0.14);
   border: 2px solid rgba(30, 30, 30, 0.34);
-  backdrop-filter: blur(2px);
-  -webkit-backdrop-filter: blur(2px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2018,4 +2016,41 @@ body.force-landscape .fire-btn {
   body:not(.force-landscape) .telemetry-pill {
     display: none;
   }
+}
+
+/* Mobile Thermal Relief: disable expensive per-frame compositor backdrop-filter blurs
+   over the live 60-120Hz canvas on touch phones (Kirin/Adreno/WebView), using crisp light fills instead. */
+@media (pointer: coarse), (max-width: 900px) {
+  .rail-mode-pill,
+  .team-score-pill,
+  .score-card,
+  .laika-box,
+  .rail-btn,
+  .telemetry-pill,
+  .replay-dock,
+  .menu-backdrop {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+  .rail-mode-pill,
+  .team-score-pill,
+  .score-card,
+  .laika-box,
+  .rail-btn,
+  .telemetry-pill,
+  .replay-dock {
+    background: rgba(255, 255, 255, 0.93);
+  }
+}
+
+body.force-landscape .rail-mode-pill,
+body.force-landscape .team-score-pill,
+body.force-landscape .score-card,
+body.force-landscape .laika-box,
+body.force-landscape .rail-btn,
+body.force-landscape .telemetry-pill,
+body.force-landscape .replay-dock,
+body.force-landscape .menu-backdrop {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }

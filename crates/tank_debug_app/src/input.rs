@@ -61,6 +61,7 @@ pub struct Keyboard {
     window_active: bool,
     round_frozen: bool,
     menu_open: bool,
+    p2_human_active: bool,
 }
 
 impl Default for Keyboard {
@@ -75,6 +76,7 @@ impl Default for Keyboard {
             window_active: true,
             round_frozen: false,
             menu_open: false,
+            p2_human_active: true,
         }
     }
 }
@@ -87,7 +89,9 @@ impl Keyboard {
         };
         let menu_number =
             self.menu_open && matches!(key, Key::Key1 | Key::Key2 | Key::Key3 | Key::Key4);
+        let menu_m = !self.p2_human_active && key == Key::M;
         let shortcut = menu_number
+            || menu_m
             || matches!(
                 key,
                 Key::Escape
@@ -120,7 +124,7 @@ impl Keyboard {
             Key::Space if !self.held[Key::Q as usize] => self.queue_fire(0),
             Key::Q if !self.held[Key::Space as usize] => self.queue_fire(0),
             Key::Space | Key::Q => {}
-            Key::M => self.queue_fire(1),
+            Key::M if self.p2_human_active => self.queue_fire(1),
             Key::O => self.queue_fire(2),
             _ => {
                 if !menu_number {
@@ -191,6 +195,10 @@ impl Keyboard {
             self.reset();
             self.menu_open = open;
         }
+    }
+
+    pub fn set_p2_human_active(&mut self, active: bool) {
+        self.p2_human_active = active;
     }
 
     pub fn apply_sandbox(&mut self, battle: &mut Battle) -> bool {

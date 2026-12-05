@@ -2,11 +2,13 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc as std_mpsc;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tank_ai::{LaikaBot, WorldThreats};
-use tank_arena::{build_tick_observation, SubprocessBot};
+use tank_arena::{build_tick_observation, SubprocessBot, TickObservation};
 use tank_core::{
     Battle, CrateSettings, EquipmentKind, GameRng, Hit, MazeOptions, RenderSnapshot, RoundPhase,
     SplitMix64, TankInput, WeaponKind, MAX_TANKS,
@@ -19,12 +21,18 @@ use tokio::sync::mpsc;
 use tokio::time::{self, MissedTickBehavior};
 
 use crate::bots;
+use crate::telemetry::{
+    now_unix_ms, LiveRoomStats, LiveSeatStats, RoundPlayerSummary, ServerRoundRecord,
+    TelemetryStore,
+};
 
 const CHECKSUM_INTERVAL_TICKS: u64 = 25;
 const CHECKSUM_RING_CAPACITY: usize = 64;
 /// Keep an active match alive with zero connected humans for 120 seconds before reaping.
 const EMPTY_MATCH_IDLE_SECS: u64 = 120;
 const SUBPROCESS_BOT_TIMEOUT: Duration = Duration::from_millis(60);
+/// Shared per-tick deadline across all parallel Python subprocess bots (keeps 25Hz = 40ms rock-solid).
+const PARALLEL_BOT_TICK_DEADLINE: Duration = Duration::from_millis(28);
 const BRAWL_CRATE_INTERVAL_TICKS: u64 = 50;
 const BRAWL_SPECIAL_WEAPONS: [WeaponKind; 7] = [
     WeaponKind::Laser,
@@ -129,9 +137,122 @@ struct ConnectedClient {
     tx: mpsc::Sender<OutboundFrame>,
 }
 
+enum BotWorkerMsg {
+    Step {
+        tick: u64,
+        obs: Box<TickObservation>,
+    },
+    End(Vec<u64>),
+}
+
+/// Non-blocking per-slot worker thread wrapping a `SubprocessBot` so 7 Python bots in 8P Brawl
+/// execute concurrently within one shared tick deadline instead of blocking sequentially.
+struct AsyncServerBot {
+    req_tx: Option<std_mpsc::SyncSender<BotWorkerMsg>>,
+    resp_rx: std_mpsc::Receiver<(u64, TankInput)>,
+    last_input: TankInput,
+    in_flight_tick: Option<u64>,
+}
+
+impl AsyncServerBot {
+    fn new(slot: usize, mut sub: SubprocessBot) -> Self {
+        let (req_tx, req_rx) = std_mpsc::sync_channel::<BotWorkerMsg>(1);
+        let (resp_tx, resp_rx) = std_mpsc::channel::<(u64, TankInput)>();
+        let _ = thread::Builder::new()
+            .name(format!("tank-bot-{slot}"))
+            .spawn(move || {
+                while let Ok(msg) = req_rx.recv() {
+                    match msg {
+                        BotWorkerMsg::Step { tick, obs } => {
+                            let inp = sub.step(&obs);
+                            if resp_tx.send((tick, inp)).is_err() {
+                                break;
+                            }
+                        }
+                        BotWorkerMsg::End(scores) => {
+                            sub.send_end(&scores);
+                            break;
+                        }
+                    }
+                }
+            });
+        Self {
+            req_tx: Some(req_tx),
+            resp_rx,
+            last_input: TankInput::default(),
+            in_flight_tick: None,
+        }
+    }
+
+    fn drain_late_replies(&mut self) {
+        while let Ok((tick, inp)) = self.resp_rx.try_recv() {
+            self.last_input = inp;
+            if self.in_flight_tick == Some(tick) {
+                self.in_flight_tick = None;
+            }
+        }
+    }
+
+    fn dispatch(&mut self, tick: u64, obs: TickObservation) -> bool {
+        self.drain_late_replies();
+        if self.in_flight_tick.is_some() {
+            return false;
+        }
+        let Some(tx) = &self.req_tx else {
+            return false;
+        };
+        match tx.try_send(BotWorkerMsg::Step {
+            tick,
+            obs: Box::new(obs),
+        }) {
+            Ok(()) => {
+                self.in_flight_tick = Some(tick);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn collect_until(&mut self, target_tick: u64, deadline: Instant) -> TankInput {
+        self.drain_late_replies();
+        if self.in_flight_tick != Some(target_tick) {
+            return self.last_input;
+        }
+        loop {
+            let now = Instant::now();
+            let rem = deadline.saturating_duration_since(now);
+            if rem.is_zero() {
+                return self.last_input;
+            }
+            match self.resp_rx.recv_timeout(rem) {
+                Ok((tick, inp)) => {
+                    self.last_input = inp;
+                    if tick == target_tick {
+                        self.in_flight_tick = None;
+                        return inp;
+                    }
+                }
+                Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                    return self.last_input;
+                }
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                    self.in_flight_tick = None;
+                    return TankInput::default();
+                }
+            }
+        }
+    }
+
+    fn send_end(&mut self, scores: &[u64]) {
+        if let Some(tx) = self.req_tx.take() {
+            let _ = tx.try_send(BotWorkerMsg::End(scores.to_vec()));
+        }
+    }
+}
+
 enum ServerBot {
     Laika(LaikaBot),
-    Subprocess(SubprocessBot),
+    Subprocess(AsyncServerBot),
 }
 
 struct ActiveMatch {
@@ -144,6 +265,8 @@ struct ActiveMatch {
     spread_spawns: bool,
     team_2v2: bool,
     next_brawl_crate_tick: u64,
+    round_start_tick: u64,
+    prev_scores: Vec<u64>,
     battle: Battle,
     snapshot: RenderSnapshot,
     world_threats: WorldThreats,
@@ -211,6 +334,7 @@ pub struct Room {
     room_id: String,
     tick_hz: u32,
     repo_root: PathBuf,
+    telemetry: Option<Arc<TelemetryStore>>,
     config: RoomConfig,
     seats: Vec<SeatState>,
     clients: HashMap<u32, ConnectedClient>,
@@ -225,12 +349,22 @@ impl Room {
     }
 
     pub fn with_repo_root(room_id: String, tick_hz: u32, repo_root: PathBuf) -> Self {
+        Self::with_repo_root_and_telemetry(room_id, tick_hz, repo_root, None)
+    }
+
+    pub(crate) fn with_repo_root_and_telemetry(
+        room_id: String,
+        tick_hz: u32,
+        repo_root: PathBuf,
+        telemetry: Option<Arc<TelemetryStore>>,
+    ) -> Self {
         let config = RoomConfig::default();
         let seats = (0..config.max_tanks).map(SeatState::empty).collect();
         Self {
             room_id,
             tick_hz: tick_hz.max(1),
             repo_root,
+            telemetry,
             config,
             seats,
             clients: HashMap::new(),
@@ -334,6 +468,7 @@ impl Room {
     }
 
     fn broadcast_lobby_update(&self, exclude_client: Option<u32>) {
+        self.sync_room_telemetry();
         if self.clients.is_empty() {
             return;
         }
@@ -347,6 +482,73 @@ impl Room {
                 let _ = client.tx.try_send(frame.clone());
             }
         }
+    }
+
+    fn sync_room_telemetry(&self) {
+        let Some(store) = &self.telemetry else {
+            return;
+        };
+        let (in_match, round, tick, scores, tank_count, brawl_mode, team_2v2) =
+            if let Some(active) = &self.active_match {
+                (
+                    true,
+                    active.battle.round_number(),
+                    active.battle.tick(),
+                    active.battle.scores().to_vec(),
+                    active.tank_count,
+                    active.brawl_mode,
+                    active.team_2v2,
+                )
+            } else {
+                let occupied = self.seats.iter().filter(|s| s.occupied).count();
+                (
+                    false,
+                    0,
+                    0,
+                    Vec::new(),
+                    occupied,
+                    self.config.brawl_mode,
+                    self.config.team_2v2,
+                )
+            };
+
+        let seats = self
+            .seats
+            .iter()
+            .filter(|s| s.occupied)
+            .map(|s| {
+                let role = if s.bot_kind.is_some() {
+                    "bot"
+                } else {
+                    match s.role {
+                        SeatRole::Human => "human",
+                        SeatRole::BotBridge => "bot_bridge",
+                        SeatRole::ServerLaika => "bot",
+                        SeatRole::Spectator => "spectator",
+                    }
+                };
+                LiveSeatStats {
+                    slot: s.slot,
+                    name: s.name.clone(),
+                    role,
+                    connected: s.connected,
+                    score: scores.get(s.slot as usize).copied().unwrap_or(0),
+                }
+            })
+            .collect();
+
+        store.update_room(LiveRoomStats {
+            room_id: self.room_id.clone(),
+            in_match,
+            brawl_mode,
+            team_2v2,
+            tank_count,
+            human_clients: self.clients.len(),
+            round,
+            tick,
+            seats,
+            updated_at_ms: now_unix_ms(),
+        });
     }
 
     fn sanitize_name(raw: String, fallback: &str) -> String {
@@ -1078,6 +1280,9 @@ impl Room {
         let mut checksum_ring = VecDeque::with_capacity(CHECKSUM_RING_CAPACITY);
         checksum_ring.push_back((battle.tick(), initial_checksum));
 
+        let initial_scores = battle.scores().to_vec();
+        let start_tick = battle.tick();
+
         self.active_match = Some(ActiveMatch {
             seed: actual_seed,
             tank_count,
@@ -1087,7 +1292,9 @@ impl Room {
             brawl_mode,
             spread_spawns,
             team_2v2,
-            next_brawl_crate_tick: battle.tick().saturating_add(BRAWL_CRATE_INTERVAL_TICKS),
+            next_brawl_crate_tick: start_tick.saturating_add(BRAWL_CRATE_INTERVAL_TICKS),
+            round_start_tick: start_tick,
+            prev_scores: initial_scores,
             battle,
             snapshot,
             world_threats: WorldThreats::new(),
@@ -1100,6 +1307,7 @@ impl Room {
             checksum_ring,
         });
         self.idle_match_ticks = 0;
+        self.sync_room_telemetry();
         Ok(())
     }
 
@@ -1116,20 +1324,18 @@ impl Room {
                 .update(active.battle.maze(), &active.snapshot);
         }
 
+        let current_tick = active.battle.tick();
         let round_num = active.battle.round_number();
         let max_bullets = active.options.battle.max_bullets;
+        let deadline = Instant::now() + PARALLEL_BOT_TICK_DEADLINE;
+        let mut dispatched_slots = [false; MAX_TANKS];
+
+        // Phase 1: Dispatch all alive subprocess bots concurrently so 7 Python bots in 8P Brawl
+        // overlap in parallel instead of stacking sequentially on the room actor thread.
         for slot in 0..tank_count {
-            let seat = &self.seats[slot];
-            let (input, byte) = match active.server_bots[slot].as_mut() {
-                Some(ServerBot::Laika(bot)) => {
-                    let inp = bot.decide_snapshot_with_threats(
-                        active.battle.maze(),
-                        &active.snapshot,
-                        &active.world_threats,
-                    );
-                    (inp, encode_input_byte(inp))
-                }
-                Some(ServerBot::Subprocess(sub)) => {
+            if let Some(ServerBot::Subprocess(sub)) = active.server_bots[slot].as_mut() {
+                let is_alive = active.snapshot.tanks().get(slot).is_some_and(|t| t.alive);
+                if is_alive {
                     let obs = build_tick_observation(
                         &active.battle,
                         &active.snapshot,
@@ -1137,17 +1343,58 @@ impl Room {
                         Some(round_num),
                         max_bullets,
                     );
-                    let inp = sub.step(&obs);
-                    (inp, encode_input_byte(inp))
+                    dispatched_slots[slot] = sub.dispatch(current_tick, obs);
+                } else {
+                    sub.drain_late_replies();
                 }
+            }
+        }
+
+        // Phase 2: Compute Rust Laika bots & human inputs while Python worker threads are running.
+        for slot in 0..tank_count {
+            let seat = &self.seats[slot];
+            match active.server_bots[slot].as_mut() {
+                Some(ServerBot::Laika(bot)) => {
+                    let is_alive = active.snapshot.tanks().get(slot).is_some_and(|t| t.alive);
+                    let inp = if is_alive {
+                        bot.decide_snapshot_with_threats(
+                            active.battle.maze(),
+                            &active.snapshot,
+                            &active.world_threats,
+                        )
+                    } else {
+                        TankInput::default()
+                    };
+                    active.inputs_buf[slot] = inp;
+                    active.input_bytes_buf[slot] = encode_input_byte(inp);
+                }
+                Some(ServerBot::Subprocess(_)) => {}
                 None if seat.connected => {
                     let byte = seat.latest_input & 0x1F;
-                    (decode_input_byte(byte), byte)
+                    active.inputs_buf[slot] = decode_input_byte(byte);
+                    active.input_bytes_buf[slot] = byte;
                 }
-                None => (TankInput::default(), 0u8),
-            };
-            active.inputs_buf[slot] = input;
-            active.input_bytes_buf[slot] = byte;
+                None => {
+                    active.inputs_buf[slot] = TankInput::default();
+                    active.input_bytes_buf[slot] = 0u8;
+                }
+            }
+        }
+
+        // Phase 3: Collect replies from subprocess bots under one shared tick deadline.
+        for slot in 0..tank_count {
+            if let Some(ServerBot::Subprocess(sub)) = active.server_bots[slot].as_mut() {
+                let is_alive = active.snapshot.tanks().get(slot).is_some_and(|t| t.alive);
+                let inp = if !is_alive {
+                    TankInput::default()
+                } else if dispatched_slots[slot] {
+                    sub.collect_until(current_tick, deadline)
+                } else {
+                    sub.last_input
+                };
+                active.inputs_buf[slot] = inp;
+                active.input_bytes_buf[slot] = encode_input_byte(inp);
+            }
         }
 
         let prev_round = active.battle.round_number();
@@ -1157,8 +1404,58 @@ impl Room {
             .ok()?;
 
         let mut broadcast_snapshot = false;
+        let round_changed = active.battle.round_number() != prev_round;
+        let mut round_record: Option<ServerRoundRecord> = None;
+
+        if round_changed {
+            let new_scores = active.battle.scores().to_vec();
+            let mut winner: Option<String> = None;
+            for (idx, &sc) in new_scores.iter().enumerate() {
+                let old = active.prev_scores.get(idx).copied().unwrap_or(0);
+                if sc > old {
+                    if let Some(name) = active.seat_names.get(idx) {
+                        winner = Some(match winner {
+                            None => name.clone(),
+                            Some(prev) => format!("{prev} & {name}"),
+                        });
+                    }
+                }
+            }
+            let players = (0..tank_count)
+                .map(|i| RoundPlayerSummary {
+                    name: active
+                        .seat_names
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_else(|| format!("P{}", i + 1)),
+                    score: new_scores.get(i).copied().unwrap_or(0),
+                    is_bot: active.server_bots.get(i).is_some_and(Option::is_some),
+                })
+                .collect();
+            let mode = if active.team_2v2 {
+                "2v2".to_string()
+            } else if tank_count == 2 {
+                "1v1".to_string()
+            } else {
+                format!("{tank_count}p_ffa")
+            };
+            round_record = Some(ServerRoundRecord {
+                room_id: self.room_id.clone(),
+                mode,
+                brawl_mode: active.brawl_mode,
+                team_2v2: active.team_2v2,
+                round: prev_round,
+                duration_ticks: new_tick.saturating_sub(active.round_start_tick),
+                tank_count,
+                winner,
+                players,
+            });
+            active.prev_scores = new_scores;
+            active.round_start_tick = new_tick;
+        }
+
         if active.brawl_mode {
-            if active.battle.round_number() != prev_round {
+            if round_changed {
                 active.apply_brawl_loadout();
                 broadcast_snapshot = true;
             } else if active.battle.phase() == RoundPhase::Playing
@@ -1175,15 +1472,20 @@ impl Room {
         active.record_checksum(new_tick, checksum);
         let server_checksum =
             (!broadcast_snapshot && new_tick % CHECKSUM_INTERVAL_TICKS == 0).then_some(checksum);
+        let frame = TickFrame {
+            tick: new_tick,
+            inputs: active.input_bytes_buf.clone(),
+            server_checksum,
+        };
 
-        Some((
-            TickFrame {
-                tick: new_tick,
-                inputs: active.input_bytes_buf.clone(),
-                server_checksum,
-            },
-            broadcast_snapshot,
-        ))
+        if let (Some(store), Some(rec)) = (&self.telemetry, round_record) {
+            store.record_server_round(rec);
+        }
+        if round_changed || new_tick % CHECKSUM_INTERVAL_TICKS == 0 {
+            self.sync_room_telemetry();
+        }
+
+        Some((frame, broadcast_snapshot))
     }
 
     fn step_tick(&mut self) -> bool {
@@ -1272,11 +1574,11 @@ fn spawn_server_bot(
     let clean_path = bots::clean_path_for_command(&script_path);
     let cmd = format!("python \"{clean_path}\"");
     match SubprocessBot::spawn(&cmd, SUBPROCESS_BOT_TIMEOUT) {
-        Ok(sub) => ServerBot::Subprocess(sub),
+        Ok(sub) => ServerBot::Subprocess(AsyncServerBot::new(slot, sub)),
         Err(err) => {
             let cmd3 = format!("python3 \"{clean_path}\"");
             match SubprocessBot::spawn(&cmd3, SUBPROCESS_BOT_TIMEOUT) {
-                Ok(sub) => ServerBot::Subprocess(sub),
+                Ok(sub) => ServerBot::Subprocess(AsyncServerBot::new(slot, sub)),
                 Err(err3) => {
                     eprintln!(
                         "[tank_server] failed to spawn {} ({}): {err}; python3 fallback: {err3}; falling back to LaikaBot",
@@ -1334,9 +1636,15 @@ pub(crate) async fn run_room(
     room_id: String,
     tick_hz: u32,
     repo_root: PathBuf,
+    telemetry: Arc<TelemetryStore>,
     mut rx: mpsc::UnboundedReceiver<RoomCommand>,
 ) {
-    let mut room = Room::with_repo_root(room_id, tick_hz, repo_root);
+    let mut room = Room::with_repo_root_and_telemetry(
+        room_id.clone(),
+        tick_hz,
+        repo_root,
+        Some(Arc::clone(&telemetry)),
+    );
     let mut ticker = time::interval(tick_interval_duration(tick_hz));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -1360,4 +1668,5 @@ pub(crate) async fn run_room(
             }
         }
     }
+    telemetry.remove_room(&room_id);
 }

@@ -7,3 +7,4 @@
 /crates/tank_debug_app/sounds/
 __pycache__/
 *.pyc
+/logs/

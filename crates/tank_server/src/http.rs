@@ -14,6 +14,7 @@ use tokio::time::timeout;
 use crate::ServerState;
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_POST_BODY_BYTES: usize = 8 * 1024;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -106,7 +107,7 @@ impl HttpResponse {
             reason: "Method Not Allowed",
             content_type: "text/plain; charset=utf-8",
             cache_control: CACHE_NO_STORE,
-            extra_headers: "Allow: GET, HEAD\r\n",
+            extra_headers: "Allow: GET, HEAD, POST\r\n",
             body: b"405 Method Not Allowed\n".to_vec(),
             head_only: false,
         }
@@ -126,18 +127,41 @@ impl HttpResponse {
 }
 
 async fn read_http_request(stream: &TcpStream) -> io::Result<Vec<u8>> {
+    let max_total = MAX_HTTP_HEADER_BYTES + MAX_POST_BODY_BYTES;
     let mut req = Vec::with_capacity(1024);
     let mut chunk = [0u8; 2048];
+    let mut expected_total: Option<usize> = None;
+
     loop {
+        if let Some(target_len) = expected_total {
+            if req.len() >= target_len {
+                break;
+            }
+        }
         stream.readable().await?;
         match stream.try_read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                let remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(req.len());
+                let cap = expected_total.unwrap_or(max_total).min(max_total);
+                let remaining = cap.saturating_sub(req.len());
                 let take = n.min(remaining);
                 req.extend_from_slice(&chunk[..take]);
-                if contains_header_terminator(&req) || req.len() >= MAX_HTTP_HEADER_BYTES {
-                    break;
+                if expected_total.is_none() {
+                    if let Some(hdr_end) = find_header_terminator(&req) {
+                        let body_start = hdr_end + 4;
+                        let content_len = parse_content_length(&req[..hdr_end]);
+                        if content_len > MAX_POST_BODY_BYTES {
+                            // Truncate safely; handler will reject 413.
+                            expected_total = Some(body_start + MAX_POST_BODY_BYTES + 1);
+                        } else {
+                            expected_total = Some(body_start + content_len);
+                        }
+                        if req.len() >= expected_total.unwrap_or(body_start) {
+                            break;
+                        }
+                    } else if req.len() >= MAX_HTTP_HEADER_BYTES {
+                        break;
+                    }
                 }
             }
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
@@ -145,6 +169,23 @@ async fn read_http_request(stream: &TcpStream) -> io::Result<Vec<u8>> {
         }
     }
     Ok(req)
+}
+
+fn parse_content_length(header_bytes: &[u8]) -> usize {
+    let Ok(text) = std::str::from_utf8(header_bytes) else {
+        return 0;
+    };
+    for line in text.lines().skip(1) {
+        let line = line.trim_end_matches('\r');
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                if let Ok(n) = value.trim().parse::<usize>() {
+                    return n;
+                }
+            }
+        }
+    }
+    0
 }
 
 async fn write_response(stream: &TcpStream, resp: &HttpResponse) -> io::Result<()> {
@@ -212,9 +253,10 @@ async fn build_http_response(raw_req: &[u8], state: &ServerState) -> HttpRespons
         return HttpResponse::text(400, "Bad Request", "400 Bad Request\n", false);
     }
 
-    let head_only = match method {
-        "GET" => false,
-        "HEAD" => true,
+    let (is_post, head_only) = match method {
+        "GET" => (false, false),
+        "HEAD" => (false, true),
+        "POST" => (true, false),
         _ => return HttpResponse::method_not_allowed(),
     };
 
@@ -226,12 +268,64 @@ async fn build_http_response(raw_req: &[u8], state: &ServerState) -> HttpRespons
         return HttpResponse::text(400, "Bad Request", "400 Bad Request\n", head_only);
     }
 
+    if is_post {
+        if decoded_path != "/api/telemetry" {
+            return HttpResponse::method_not_allowed();
+        }
+        let declared_len = parse_content_length(&raw_req[..header_end]);
+        if declared_len > MAX_POST_BODY_BYTES {
+            return HttpResponse::text(
+                413,
+                "Payload Too Large",
+                "413 Payload Too Large\n",
+                false,
+            );
+        }
+        let body_start = header_end.saturating_add(4);
+        let body_bytes = if body_start < raw_req.len() {
+            let slice = &raw_req[body_start..];
+            if declared_len > 0 && declared_len <= slice.len() {
+                &slice[..declared_len]
+            } else {
+                slice
+            }
+        } else {
+            b""
+        };
+        let Ok(body_str) = std::str::from_utf8(body_bytes) else {
+            return HttpResponse::text(400, "Bad Request", "invalid utf-8 body\n", false);
+        };
+        let telemetry = Arc::clone(&state.telemetry);
+        let body_owned = body_str.to_string();
+        return match tokio::task::spawn_blocking(move || {
+            telemetry.record_client_telemetry(&body_owned)
+        })
+        .await
+        {
+            Ok(Ok(())) => HttpResponse::json("{\"ok\":true}".to_string(), false),
+            Ok(Err(reason)) => HttpResponse::text(400, "Bad Request", reason, false),
+            Err(_) => HttpResponse::text(
+                500,
+                "Internal Server Error",
+                "500 Internal Server Error\n",
+                false,
+            ),
+        };
+    }
+
     if decoded_path == "/api/health" {
         let body = format!(
             "{{\"ok\":true,\"rooms\":{},\"tick_hz\":{}}}",
             state.active_room_count(),
             state.config.tick_hz
         );
+        return HttpResponse::json(body, head_only);
+    }
+
+    if decoded_path == "/api/stats" {
+        let body = state
+            .telemetry
+            .stats_json(state.config.tick_hz, state.active_ws_clients());
         return HttpResponse::json(body, head_only);
     }
 

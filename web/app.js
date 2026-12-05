@@ -15,6 +15,11 @@ import { Vfx4399 } from './vfx4399.js';
 
 const STEP_MS = 40.0; // Authentic 4399 25Hz fixed simulation tick
 const PACING_ORDER = ['auto', '120', '90', '60', '25'];
+const IS_MOBILE_DEVICE = Boolean(
+  (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
+    (typeof navigator !== 'undefined' &&
+      /Android|iPhone|iPad|iPod|HarmonyOS|Huawei|Mobile/i.test(navigator.userAgent || ''))
+);
 const LABEL_MODE_ORDER = ['translucent', 'compact', 'hidden'];
 const LABEL_MODE_NAMES = {
   translucent: '透标',
@@ -552,6 +557,19 @@ class SpectatorOverlay {
     this.prevAlive = new Map();
     this.prevScores = new Map();
     this.prevHazards = [];
+    this._textWidthCache = new Map();
+  }
+
+  _measureWidth(ctx, font, text) {
+    if (!text) return 0;
+    const key = `${font}|${text}`;
+    let w = this._textWidthCache.get(key);
+    if (w !== undefined) return w;
+    if (this._textWidthCache.size > 256) this._textWidthCache.clear();
+    ctx.font = font;
+    w = ctx.measureText(text).width;
+    this._textWidthCache.set(key, w);
+    return w;
   }
 
   clearTrails() {
@@ -940,12 +958,10 @@ class SpectatorOverlay {
         ammo.kind === 'bullet' ? ammo.max : ammo.kind === 'mine' ? ammo.max : 1;
       const pipsW = pipCount > 0 ? pipSepGap + (pipCount - 1) * pipStep + pipR * 2 : 0;
 
-      ctx.font = metaFont;
-      const teamW = teamPrefix ? ctx.measureText(teamPrefix).width + 2 : 0;
-      const weapW = weaponTag ? ctx.measureText(weaponTag).width : 0;
-      const equipW = equipTag ? ctx.measureText(equipTag).width : 0;
-      ctx.font = nameFont;
-      const nameW = ctx.measureText(nameStr).width;
+      const teamW = teamPrefix ? this._measureWidth(ctx, metaFont, teamPrefix) + 2 : 0;
+      const weapW = weaponTag ? this._measureWidth(ctx, metaFont, weaponTag) : 0;
+      const equipW = equipTag ? this._measureWidth(ctx, metaFont, equipTag) : 0;
+      const nameW = this._measureWidth(ctx, nameFont, nameStr);
 
       let extraW = 0;
       if (weapW > 0) extraW += tagGap + weapW;
@@ -1311,10 +1327,23 @@ class Renderer4399 {
     this.cssWidth = 800;
     this.cssHeight = 520;
     this.dpr = 1;
+    this._needsResize = true;
+    const markDirty = () => {
+      this._needsResize = true;
+    };
+    window.addEventListener('resize', markDirty, { passive: true });
+    window.addEventListener('orientationchange', markDirty, { passive: true });
+    if (typeof ResizeObserver !== 'undefined') {
+      this._resizeObserver = new ResizeObserver(markDirty);
+      this._resizeObserver.observe(canvas);
+    }
   }
 
   resize() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    this._needsResize = false;
+    // Cap DPR at 1.5 on phones/coarse touch devices (2.8x fewer pixels on Mate 60 Pro / 3x screens -> much cooler!)
+    const maxDpr = IS_MOBILE_DEVICE ? 1.5 : 2.0;
+    const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
     const rawW = this.canvas.clientWidth || getAppViewportSize().w;
     const rawH = this.canvas.clientHeight || getAppViewportSize().h;
     const w = Math.max(240, Math.round(rawW));
@@ -1427,7 +1456,9 @@ class Renderer4399 {
   }
 
   render(snap, alpha, modeLabel, emptyMessage, spectatorCtx = null) {
-    this.resize();
+    if (this._needsResize || this.canvas.width === 0) {
+      this.resize();
+    }
     const ctx = this.ctx;
 
     if (!snap || !snap.valid) {
@@ -2448,14 +2479,20 @@ class Tank4399App {
     this.showTrails = false;
     this.labelsManualOverride = false;
 
-    // Pacing & Telemetry
-    this.pacingMode = 'auto';
+    // Pacing & Telemetry (default 60Hz on mobile for thermal comfort; 90/120/Auto always selectable!)
+    this.pacingMode = this._loadSavedPacingMode();
+    if (this.dom.pacingSelect) {
+      this.dom.pacingSelect.value = this.pacingMode;
+    }
     this.logicAccumMs = 0;
     this.lastFramePerfMs = performance.now();
     this.lastRenderPerfMs = 0;
     this.frameTimestamps = [];
     this.tickTimestamps = [];
     this.lastTelemetryUpdate = 0;
+    this._localTelemetryRound = -1;
+    this._localTelemetryStartTick = 0;
+    this._localTelemetryPrevScores = [];
 
     // HUD cache to avoid redundant DOM rebuilds at 120Hz
     this.lastScoreKey = '';
@@ -3381,6 +3418,9 @@ class Tank4399App {
     // Pacing selector
     this.dom.pacingSelect?.addEventListener('change', () => {
       this.pacingMode = this.dom.pacingSelect.value;
+      try {
+        localStorage.setItem('tt4399_pacing_mode', this.pacingMode);
+      } catch (_) {}
       this.lastRenderPerfMs = 0;
       this.dom.pacingSelect.blur();
     });
@@ -4772,12 +4812,87 @@ class Tank4399App {
     this._syncReplayState();
   }
 
+  _loadSavedPacingMode() {
+    try {
+      const saved = localStorage.getItem('tt4399_pacing_mode');
+      if (PACING_ORDER.includes(saved)) return saved;
+    } catch (_) {}
+    return IS_MOBILE_DEVICE ? '60' : 'auto';
+  }
+
+  _trackLocalRoundTelemetry(snap) {
+    if (this.activeTab !== 'local' || !snap || !snap.valid) return;
+    const round = Number(snap.round) || 0;
+    const tick = Number(snap.tick) || 0;
+    const tanks = Array.isArray(snap.tanks) ? snap.tanks : [];
+    const curScores = tanks.map((t) => Number(t.score) || 0);
+
+    if (this._localTelemetryRound < 0 || round < this._localTelemetryRound || tick < this._localTelemetryStartTick) {
+      this._localTelemetryRound = round;
+      this._localTelemetryStartTick = tick;
+      this._localTelemetryPrevScores = curScores;
+      return;
+    }
+
+    if (round > this._localTelemetryRound) {
+      const aiMask = Number(snap.ai_mask) || 0;
+      const isTeam2v2 = Boolean(snap.team_2v2);
+      const winners = [];
+      for (let i = 0; i < tanks.length; i++) {
+        const prev = this._localTelemetryPrevScores[i] || 0;
+        if (curScores[i] > prev) {
+          winners.push(getTankDisplayName(snap, tanks[i].id));
+        }
+      }
+      const payload = {
+        mode: isTeam2v2 ? '2v2' : this.localPreset || 'local',
+        brawl_mode: Boolean(snap.brawl_mode),
+        team_2v2: isTeam2v2,
+        round: this._localTelemetryRound,
+        duration_ticks: Math.max(0, tick - this._localTelemetryStartTick),
+        tank_count: tanks.length,
+        winner: winners.length > 0 ? winners.join(' & ') : null,
+        device: IS_MOBILE_DEVICE ? 'mobile' : 'desktop',
+        players: tanks.map((t, idx) => ({
+          name: getTankDisplayName(snap, t.id),
+          score: curScores[idx] || 0,
+          is_bot: (aiMask & (1 << t.id)) !== 0,
+        })),
+      };
+      this._sendClientTelemetry(payload);
+      this._localTelemetryRound = round;
+      this._localTelemetryStartTick = tick;
+      this._localTelemetryPrevScores = curScores;
+    }
+  }
+
+  _sendClientTelemetry(payload) {
+    if (location.protocol !== 'http:' && location.protocol !== 'https:') return;
+    try {
+      const body = JSON.stringify(payload);
+      if (navigator.sendBeacon) {
+        const blob = new Blob([body], { type: 'application/json' });
+        navigator.sendBeacon('/api/telemetry', blob);
+      } else if (typeof fetch === 'function') {
+        fetch('/api/telemetry', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body,
+          keepalive: true,
+        }).catch(() => {});
+      }
+    } catch (_) {}
+  }
+
   // ---- Snapshot, Score Strip & Laika Portrait ----
   _refreshSnapshot(modeId) {
     const snap = this.wasm.renderSnapshotJson(modeId);
     if (snap) {
       this.latestSnap = snap;
       this.audio.playSnapshotSounds(snap);
+      if (modeId === 0) {
+        this._trackLocalRoundTelemetry(snap);
+      }
     }
     return snap;
   }

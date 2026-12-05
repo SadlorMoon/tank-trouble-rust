@@ -5,12 +5,13 @@
 mod bots;
 mod http;
 pub mod room;
+mod telemetry;
 
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -49,6 +50,8 @@ impl Default for ServerConfig {
 pub(crate) struct ServerState {
     pub(crate) config: ServerConfig,
     pub(crate) repo_root: PathBuf,
+    pub(crate) telemetry: Arc<telemetry::TelemetryStore>,
+    active_ws_clients: AtomicUsize,
     next_client_id: AtomicU32,
     next_token_seq: AtomicU64,
     rooms: Mutex<HashMap<String, mpsc::UnboundedSender<RoomCommand>>>,
@@ -57,13 +60,20 @@ pub(crate) struct ServerState {
 impl ServerState {
     fn new(config: ServerConfig) -> Self {
         let repo_root = bots::resolve_repo_root(config.web_dir.as_deref());
+        let telemetry = Arc::new(telemetry::TelemetryStore::new(&repo_root));
         Self {
             config,
             repo_root,
+            telemetry,
+            active_ws_clients: AtomicUsize::new(0),
             next_client_id: AtomicU32::new(1),
             next_token_seq: AtomicU64::new(1),
             rooms: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(crate) fn active_ws_clients(&self) -> usize {
+        self.active_ws_clients.load(Ordering::Relaxed)
     }
 
     fn next_client_id(&self) -> u32 {
@@ -104,6 +114,7 @@ impl ServerState {
             room_id.to_string(),
             self.config.tick_hz,
             self.repo_root.clone(),
+            Arc::clone(&self.telemetry),
             rx,
         ));
         rooms.insert(room_id.to_string(), tx.clone());
@@ -254,6 +265,15 @@ async fn serve_connection(stream: TcpStream, state: Arc<ServerState>) {
     let Ok(ws_stream) = tokio_tungstenite::accept_async(stream).await else {
         return;
     };
+
+    struct WsClientGuard(Arc<ServerState>);
+    impl Drop for WsClientGuard {
+        fn drop(&mut self) {
+            self.0.active_ws_clients.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    state.active_ws_clients.fetch_add(1, Ordering::Relaxed);
+    let _ws_guard = WsClientGuard(Arc::clone(&state));
 
     let (mut ws_sink, mut ws_read) = ws_stream.split();
     let (out_tx, mut out_rx) = mpsc::channel::<OutboundFrame>(CLIENT_OUTBOUND_QUEUE);
