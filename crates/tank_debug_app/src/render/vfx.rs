@@ -1625,6 +1625,7 @@ impl Vfx {
         origin: Point,
         ground: bool,
         tank_count: usize,
+        is_2v2: bool,
         laika: bool,
     ) {
         let clouds = &self.clouds;
@@ -1640,7 +1641,7 @@ impl Vfx {
             }
             let center = translated(cloud.position, origin);
             let rgb = cloud.team_target.map_or(cloud.rgb, |id| {
-                TankColors::player_for(id, tank_count, laika).turret
+                TankColors::player_for_mode(id, tank_count, is_2v2, laika).turret
             });
             if axis_aligned_uniform {
                 let screen_r = (cloud.radius as f32) * tf.sx;
@@ -1710,15 +1711,16 @@ impl Vfx {
         unit: f64,
         laika: bool,
         tank_count: usize,
+        is_2v2: bool,
     ) {
-        self.draw_clouds(canvas, origin, false, tank_count, laika);
+        self.draw_clouds(canvas, origin, false, tank_count, is_2v2, laika);
         for spark in &self.sparks {
             let center = translated(spark.position, origin);
             let life = 1.0 - f64::from(spark.age) / f64::from(spark.lifetime);
             let radius = spark.radius * (0.45 + life * 0.55);
             let (rgb, alpha) = match spark.color {
                 SparkColor::Team(owner) => (
-                    TankColors::player_for(owner, tank_count, laika).turret,
+                    TankColors::player_for_mode(owner, tank_count, is_2v2, laika).turret,
                     118.0,
                 ),
                 SparkColor::Charcoal => (0x19181B, 118.0),
@@ -1753,8 +1755,8 @@ impl Vfx {
             let points = fragment
                 .corners
                 .map(|p| local(center, fragment.angle, unit, p.x, p.y));
-            let rgb =
-                TankColors::player_for(fragment.owner, tank_count, laika).debris(fragment.track);
+            let rgb = TankColors::player_for_mode(fragment.owner, tank_count, is_2v2, laika)
+                .debris(fragment.track);
             if let Some(path) = polyline(&points, true) {
                 let alpha = opacity(fragment.alpha);
                 canvas.fill(&path, rgb, alpha);
@@ -2067,7 +2069,7 @@ impl Canvas<'_> {
                 );
                 self.stroke(
                     &path,
-                    TankColors::player_for(mark.owner, snapshot.tanks().len(), laika).turret,
+                    TankColors::player_for_snapshot(mark.owner, snapshot, laika).turret,
                     255,
                     &Stroke {
                         width: (1.75 * unit).max(1.5) as f32,
@@ -2082,14 +2084,13 @@ impl Canvas<'_> {
 
     pub(super) fn lasers(&mut self, snapshot: &RenderSnapshot, origin: Point, laika: bool) {
         let unit = snapshot.scale() / 50.0;
-        let count = snapshot.tanks().len();
         for beam in snapshot.lasers() {
             let points: Vec<_> = beam.points.iter().map(|&p| translated(p, origin)).collect();
             if let Some(path) = polyline(&points, false) {
                 self.laser_stroke(
                     &path,
                     unit,
-                    TankColors::player_for(beam.owner, count, laika).turret,
+                    TankColors::player_for_snapshot(beam.owner, snapshot, laika).turret,
                     76,
                 );
             }
@@ -2128,7 +2129,7 @@ impl Canvas<'_> {
             // 严格对齐 core_4399/06_weapons_and_equipment/eq_shield.as：
             // 两层 30% alpha 队色圆盘叠加（等效约 51% 透明红盘）+ 单条向外扩散的 80% 白色环形波，
             // 无原版不存在的四象限青色外框弧。
-            let tint = TankColors::player_for(owner, frame.snapshot.tanks().len(), laika).turret;
+            let tint = TankColors::player_for_snapshot(owner, frame.snapshot, laika).turret;
             let strength = if impacts_left == 0 { 0.62 } else { 1.0 };
             let alpha = |value: u8| (f64::from(value) * strength).round() as u8;
             let unit = frame.snapshot.scale() / 50.0;
@@ -2379,7 +2380,7 @@ impl Canvas<'_> {
             if alpha == 0 {
                 continue;
             }
-            let rgb = TankColors::player_for(trail.owner, snapshot.tanks().len(), laika).energy;
+            let rgb = TankColors::player_for_snapshot(trail.owner, snapshot, laika).energy;
             for (back, front, side) in [(a, b, -1.0), (d, c, 1.0)] {
                 let back = translated(back, origin);
                 let front = translated(front, origin);
@@ -2408,7 +2409,7 @@ impl Canvas<'_> {
     ) {
         let unit = snapshot.scale() / 50.0;
         for ray in snapshot.death_rays() {
-            let rgb = TankColors::player_for(ray.owner, snapshot.tanks().len(), laika).energy;
+            let rgb = TankColors::player_for_snapshot(ray.owner, snapshot, laika).energy;
             let center = translated(ray.origin, origin);
             if ray.charge_radius > 0.0 {
                 // 对齐 death_ray.as:104-135：15 帧蓄力期间炮口亮白+队色脉冲能量球与聚能电弧
@@ -2572,7 +2573,7 @@ impl Canvas<'_> {
                 });
             let from = translated(source, origin);
             let to = translated(target, origin);
-            let rgb = TankColors::player_for(signal.owner, snapshot.tanks().len(), laika).energy;
+            let rgb = TankColors::player_for_snapshot(signal.owner, snapshot, laika).energy;
             let heading = delta(to, from);
             let angle = heading.y.atan2(heading.x);
             // 严格对齐新反编译的 DefineSprite_266_rCSignal.as L45-L199：

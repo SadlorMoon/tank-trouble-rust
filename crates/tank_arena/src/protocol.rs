@@ -153,6 +153,8 @@ pub struct MyDeathRayObs {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeObs {
     pub id: TankId,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub team: Option<u8>,
     pub x: f64,
     pub y: f64,
     pub angle: f64,
@@ -175,6 +177,8 @@ pub struct MeObs {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TankObs {
     pub id: TankId,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub team: Option<u8>,
     pub x: f64,
     pub y: f64,
     pub angle: f64,
@@ -456,6 +460,7 @@ pub fn build_tick_observation(
         .iter()
         .map(|t| TankObs {
             id: t.id,
+            team: visible.team_of(t.id),
             x: t.pose.position.x,
             y: t.pose.position.y,
             angle: t.pose.angle_deg,
@@ -514,6 +519,7 @@ pub fn build_tick_observation(
             });
         MeObs {
             id: t.id,
+            team: visible.team_of(t.id),
             x: t.pose.position.x,
             y: t.pose.position.y,
             angle: t.pose.angle_deg,
@@ -535,6 +541,7 @@ pub fn build_tick_observation(
     } else {
         MeObs {
             id: my_id,
+            team: visible.team_of(my_id),
             x: 0.0,
             y: 0.0,
             angle: 0.0,

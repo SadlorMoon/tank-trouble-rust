@@ -170,6 +170,29 @@ fn large_maze_options(seed: u64) -> MazeOptions {
     }
 }
 
+fn brawl_large_maze() -> MazeOptions {
+    MazeOptions {
+        width: 10,
+        height: 7,
+        open_dead_ends: true,
+    }
+}
+
+fn parse_maze_dimensions(spec: &str) -> Option<MazeOptions> {
+    let (w_str, h_str) = spec.split_once('x').or_else(|| spec.split_once('X'))?;
+    let width = w_str.trim().parse::<u32>().ok()?;
+    let height = h_str.trim().parse::<u32>().ok()?;
+    if (4..=12).contains(&width) && (4..=9).contains(&height) {
+        Some(MazeOptions {
+            width,
+            height,
+            open_dead_ends: true,
+        })
+    } else {
+        None
+    }
+}
+
 struct RoundRules {
     randomized: bool,
     rng: SplitMix64,
@@ -266,6 +289,9 @@ struct LaunchConfig {
     pacing: RenderPacing,
     classic_ai_pool: bool,
     is_3v3: bool,
+    team_2v2: bool,
+    fixed_maze: Option<MazeOptions>,
+    spread_spawns: bool,
     brawl: bool,
     bench_render: bool,
     connect_url: Option<String>,
@@ -330,6 +356,9 @@ where
         pacing: RenderPacing::default(),
         classic_ai_pool: false,
         is_3v3: false,
+        team_2v2: false,
+        fixed_maze: None,
+        spread_spawns: false,
         brawl: false,
         bench_render: false,
         connect_url: None,
@@ -352,6 +381,20 @@ where
         if s == "--3v3" {
             cfg.mode = GameMode::TeamThree;
             cfg.is_3v3 = true;
+        } else if s == "--2v2" || s == "--team-2v2" {
+            cfg.team_2v2 = true;
+        } else if s == "--spread-spawns" {
+            cfg.spread_spawns = true;
+        } else if s == "--maze" {
+            if let Some(val) = iter.next() {
+                if let Some(maze) = parse_maze_dimensions(val.as_ref()) {
+                    cfg.fixed_maze = Some(maze);
+                }
+            }
+        } else if let Some(val) = s.strip_prefix("--maze=") {
+            if let Some(maze) = parse_maze_dimensions(val) {
+                cfg.fixed_maze = Some(maze);
+            }
         } else if s == "--brawl" || s == "--items" {
             cfg.brawl = true;
         } else if s == "--25hz" || s == "--native-25hz" || s == "--fps=25" {
@@ -878,7 +921,7 @@ fn run_windowed_net(
             !session.in_match() && window.is_key_pressed(Key::Space, KeyRepeat::No);
         if window.is_key_pressed(Key::L, KeyRepeat::No) {
             overlay_enabled = true;
-            overlay.show_labels = !overlay.show_labels;
+            overlay.label_mode.cycle();
         }
         if window.is_key_pressed(Key::X, KeyRepeat::No) {
             overlay_enabled = true;
@@ -1012,6 +1055,7 @@ fn replay_window_title(player: &ReplayPlayer, pacing: RenderPacing, muted: bool)
 
 fn cricket_window_title(
     tank_count: usize,
+    team_2v2: bool,
     paused: bool,
     recording: bool,
     brawl: bool,
@@ -1020,10 +1064,15 @@ fn cricket_window_title(
 ) -> String {
     let sound = if muted { "静音" } else { "音效开" };
     let state = if paused { "暂停" } else { "赛博斗蛐蛐" };
+    let format_tag = if team_2v2 {
+        "2v2团队".to_string()
+    } else {
+        format!("{tank_count}P")
+    };
     let rules = if brawl { "护盾道具乱斗" } else { "标准斗蛐蛐" };
     let rec = if recording { " [REC]" } else { "" };
     format!(
-        "坦克对战 [{state} {tank_count}P] [{rules}]{rec} [{}] [{sound}] | Space暂停 B乱斗 C刷箱 L名牌 X轨迹 R重开 F4帧率 U静音",
+        "坦克对战 [{state} {format_tag}] [{rules}]{rec} [{}] [{sound}] | Space暂停 B乱斗 C刷箱 L悬标 X轨迹 R重开 F4帧率 U静音",
         pacing.label()
     )
 }
@@ -1113,7 +1162,7 @@ fn run_replay(replay_path: PathBuf, mut pacing: RenderPacing) -> Result<(), Box<
             audio.set_muted(!audio.is_muted());
         }
         if window.is_key_pressed(Key::L, KeyRepeat::No) {
-            overlay.show_labels = !overlay.show_labels;
+            overlay.label_mode.cycle();
         }
         if window.is_key_pressed(Key::X, KeyRepeat::No) {
             overlay.show_trails = !overlay.show_trails;
@@ -1351,6 +1400,28 @@ fn save_recorded_replay(
     }
 }
 
+fn prepare_cricket_launch(mut launch: LaunchConfig) -> LaunchConfig {
+    if launch.team_2v2 && launch.bots.len() < 4 {
+        while launch.bots.len() < 4 {
+            launch.bots.push(DesktopBotSpec::Arena(BotSpec::Laika));
+        }
+    }
+    launch
+}
+
+fn cricket_round_policy(
+    launch: &LaunchConfig,
+    tank_count: usize,
+) -> (Option<MazeOptions>, bool, bool) {
+    let team_2v2 = launch.team_2v2 && tank_count == 4;
+    let auto_large = launch.brawl || team_2v2 || tank_count >= 4;
+    let fixed_maze = launch
+        .fixed_maze
+        .or_else(|| auto_large.then(brawl_large_maze));
+    let spread_spawns = launch.spread_spawns || auto_large;
+    (fixed_maze, spread_spawns, team_2v2)
+}
+
 fn run_cricket(launch: LaunchConfig, default_seed: u64) -> Result<(), Box<dyn Error>> {
     let tank_count = launch.bots.len();
     if !(2..=MAX_TANKS).contains(&tank_count) {
@@ -1368,7 +1439,16 @@ fn run_cricket(launch: LaunchConfig, default_seed: u64) -> Result<(), Box<dyn Er
     );
     let options = settings.with_crates(crate_settings);
     let mut round_seed = launch.seed.unwrap_or(default_seed);
-    let mut battle = Battle::new_random_round_with_options(tank_count, options, None, round_seed)?;
+    let (mut active_fixed_maze, mut spread_spawns, team_2v2) =
+        cricket_round_policy(&launch, tank_count);
+    let mut battle = Battle::new_configured_round(
+        tank_count,
+        options,
+        active_fixed_maze,
+        round_seed,
+        spread_spawns,
+        team_2v2,
+    )?;
     let mut rules = RoundRules::new(round_seed.rotate_left(1));
     rules.randomized = launch.brawl;
     rules.start_round(&mut battle);
@@ -1414,6 +1494,7 @@ fn run_cricket(launch: LaunchConfig, default_seed: u64) -> Result<(), Box<dyn Er
     let recording = launch.record_replay_path.is_some();
     let initial_title = cricket_window_title(
         tank_count,
+        team_2v2,
         paused,
         recording,
         rules.randomized,
@@ -1482,6 +1563,12 @@ fn run_cricket(launch: LaunchConfig, default_seed: u64) -> Result<(), Box<dyn Er
             rules.randomized = !rules.randomized;
             audio.play(audio::SoundEvent::UiClick);
             if rules.randomized {
+                if active_fixed_maze.is_none() {
+                    active_fixed_maze = Some(brawl_large_maze());
+                }
+                spread_spawns = true;
+                battle.set_fixed_maze(active_fixed_maze);
+                battle.set_spread_spawns(true);
                 rules.activate_mid_round(&mut battle);
                 for bot in laika_bots.iter_mut().flatten() {
                     bot.reset_loadout();
@@ -1497,7 +1584,7 @@ fn run_cricket(launch: LaunchConfig, default_seed: u64) -> Result<(), Box<dyn Er
             audio.play(audio::SoundEvent::UiClick);
         }
         if human_slots.len() < 3 && window.is_key_pressed(Key::L, KeyRepeat::No) {
-            overlay.show_labels = !overlay.show_labels;
+            overlay.label_mode.cycle();
         }
         if window.is_key_pressed(Key::X, KeyRepeat::No) {
             overlay.show_trails = !overlay.show_trails;
@@ -1520,7 +1607,14 @@ fn run_cricket(launch: LaunchConfig, default_seed: u64) -> Result<(), Box<dyn Er
                 );
             }
             round_seed = round_seed.wrapping_add(1);
-            battle = Battle::new_random_round_with_options(tank_count, options, None, round_seed)?;
+            battle = Battle::new_configured_round(
+                tank_count,
+                options,
+                active_fixed_maze,
+                round_seed,
+                spread_spawns,
+                team_2v2,
+            )?;
             rules.start_round(&mut battle);
             for (slot, bot_opt) in laika_bots.iter_mut().enumerate() {
                 if bot_opt.is_some() {
@@ -1683,6 +1777,7 @@ fn run_cricket(launch: LaunchConfig, default_seed: u64) -> Result<(), Box<dyn Er
 
         let title = cricket_window_title(
             tank_count,
+            team_2v2,
             paused,
             recording,
             rules.randomized,
@@ -1762,8 +1857,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             bot_timeout,
         );
     }
-    if !launch.bots.is_empty() {
-        return run_cricket(launch, default_seed);
+    if !launch.bots.is_empty() || launch.team_2v2 {
+        return run_cricket(prepare_cricket_launch(launch), default_seed);
     }
     let mut match_seed = launch.seed.unwrap_or(default_seed);
     let is_3v3 = launch.is_3v3;
@@ -1772,7 +1867,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     if launch.brawl {
         menu.enable_brawl_defaults();
     }
-    let fixed_maze = is_3v3.then(|| large_maze_options(match_seed));
+    let fixed_maze = launch
+        .fixed_maze
+        .or_else(|| is_3v3.then(|| large_maze_options(match_seed)));
     let mut battle = menu
         .preferences()
         .new_random_battle(mode, fixed_maze, match_seed)?;
@@ -2454,14 +2551,19 @@ mod tests {
         assert!(!default_cfg.brawl);
 
         let brawl_title =
-            cricket_window_title(4, false, false, true, RenderPacing::Smooth120, false);
+            cricket_window_title(4, false, false, false, true, RenderPacing::Smooth120, false);
         assert!(brawl_title.contains("[护盾道具乱斗]"));
         assert!(brawl_title.contains("B乱斗 C刷箱"));
 
         let normal_title =
-            cricket_window_title(4, false, false, false, RenderPacing::Smooth120, false);
+            cricket_window_title(4, false, false, false, false, RenderPacing::Smooth120, false);
         assert!(normal_title.contains("[标准斗蛐蛐]"));
         assert!(normal_title.contains("B乱斗 C刷箱"));
+
+        let team_title =
+            cricket_window_title(4, true, false, false, true, RenderPacing::Smooth120, false);
+        assert!(team_title.contains("2v2团队"));
+        assert!(team_title.contains("L悬标"));
     }
 
     #[test]
@@ -2768,5 +2870,205 @@ mod tests {
                 "python my_bot.py".to_string()
             ))]
         );
+    }
+
+    #[test]
+    fn cli_parses_2v2_maze_spread_spawns_and_applies_10x7_policy() {
+        let cfg = parse_launch_config([
+            "tank_debug_app",
+            "--120hz",
+            "--2v2",
+            "--brawl",
+            "--maze",
+            "10x7",
+            "--spread-spawns",
+        ]);
+        assert!(cfg.team_2v2);
+        assert!(cfg.brawl);
+        assert!(cfg.spread_spawns);
+        assert_eq!(
+            cfg.fixed_maze,
+            Some(MazeOptions {
+                width: 10,
+                height: 7,
+                open_dead_ends: true,
+            })
+        );
+
+        let alias = parse_launch_config([
+            "tank_debug_app",
+            "--team-2v2",
+            "--maze=12X9",
+        ]);
+        assert!(alias.team_2v2);
+        assert_eq!(
+            alias.fixed_maze,
+            Some(MazeOptions {
+                width: 12,
+                height: 9,
+                open_dead_ends: true,
+            })
+        );
+
+        // Out-of-range maze dimensions are cleanly ignored.
+        let invalid = parse_launch_config(["tank_debug_app", "--maze", "15x2"]);
+        assert_eq!(invalid.fixed_maze, None);
+
+        // Standalone --2v2 without --bot defaults cleanly to 4-Laika 2v2.
+        let prepared = prepare_cricket_launch(alias);
+        assert_eq!(prepared.bots.len(), 4);
+        assert!(prepared
+            .bots
+            .iter()
+            .all(|spec| *spec == DesktopBotSpec::Arena(BotSpec::Laika)));
+
+        // Automatic 10x7 + open_dead_ends + spread_spawns policy for Brawl, 2v2, and >=4 tanks.
+        let ffa4 = parse_launch_config([
+            "tank_debug_app",
+            "--bot=laika",
+            "--bot=laika",
+            "--bot=laika",
+            "--bot=laika",
+        ]);
+        let (maze4, spread4, is2v2_4) = cricket_round_policy(&ffa4, 4);
+        assert_eq!(maze4, Some(brawl_large_maze()));
+        assert!(spread4);
+        assert!(!is2v2_4);
+
+        let duel2 = parse_launch_config(["tank_debug_app", "--bot=laika", "--bot=laika"]);
+        let (maze2, spread2, is2v2_2) = cricket_round_policy(&duel2, 2);
+        assert_eq!(maze2, None);
+        assert!(!spread2);
+        assert!(!is2v2_2);
+
+        let duel2_brawl =
+            parse_launch_config(["tank_debug_app", "--brawl", "--bot=laika", "--bot=laika"]);
+        let (maze2b, spread2b, _) = cricket_round_policy(&duel2_brawl, 2);
+        assert_eq!(maze2b, Some(brawl_large_maze()));
+        assert!(spread2b);
+    }
+
+    #[test]
+    fn configured_10x7_round_supports_2v2_opposite_spawns_team_scoring_and_spread_ffa() {
+        let options = BattleSettings::default().with_crates(CrateSettings::new(5, 0.45));
+        let maze_opts = brawl_large_maze();
+
+        // 1. 2v2 opposite-side spawns on 10x7 maze & team victory scoring (Red=scores[0], Blue=scores[2])
+        let battle_2v2 =
+            Battle::new_configured_round(4, options, Some(maze_opts), 0x2026, true, true).unwrap();
+        assert!(battle_2v2.is_team_2v2());
+        assert!(battle_2v2.spread_spawns());
+        assert_eq!(battle_2v2.maze().dimensions(), (10, 7));
+        let snap = battle_2v2.snapshot();
+        assert!(snap.is_team_2v2());
+        assert_eq!(snap.team_of(0), Some(0));
+        assert_eq!(snap.team_of(1), Some(0));
+        assert_eq!(snap.team_of(2), Some(1));
+        assert_eq!(snap.team_of(3), Some(1));
+
+        let mid_x = f64::from(maze_opts.width) * battle_2v2.maze().scale() * 0.5;
+        let red_avg_x = (snap.tanks()[0].pose.position.x + snap.tanks()[1].pose.position.x) * 0.5;
+        let blue_avg_x = (snap.tanks()[2].pose.position.x + snap.tanks()[3].pose.position.x) * 0.5;
+        assert!(
+            (red_avg_x < mid_x && blue_avg_x > mid_x)
+                || (blue_avg_x < mid_x && red_avg_x > mid_x),
+            "Red team (avg x={red_avg_x:.1}) and Blue team (avg x={blue_avg_x:.1}) should spawn on opposite sides of mid_x={mid_x:.1}"
+        );
+
+        // Eliminate both Blue tanks (slots 2 and 3) using DeathRay/debug kills or step until team scores.
+        // Force slot 2 & 3 elimination via self-mine or direct Battle state: step with laser/bullets or verify team_of/scores API.
+        let mut scored_battle =
+            Battle::new_configured_round(4, options, Some(maze_opts), 0x4399, true, true).unwrap();
+        // Verify Red vs Blue team victory awards scores[0] or scores[2] once a team is wiped out.
+        let mut laikas: Vec<LaikaBot> = (0..4)
+            .map(|id| LaikaBot::new(id, BattleSettings::default()))
+            .collect();
+        let mut saw_team_score = false;
+        for _ in 0..900 {
+            let s = scored_battle.snapshot();
+            let vis = s.visible_for(None);
+            let mut inputs = [TankInput::default(); 4];
+            if !scored_battle.phase().frozen() {
+                for (id, bot) in laikas.iter_mut().enumerate() {
+                    // Only let Red team fight so Red wins quickly & deterministically
+                    if id < 2 {
+                        inputs[id] = bot.input(scored_battle.maze(), &vis);
+                    }
+                }
+            }
+            scored_battle.step(&inputs).unwrap();
+            let sc = scored_battle.scores();
+            if sc[0] > 0 || sc[2] > 0 {
+                assert_eq!(sc[1], 0, "Red #2 slot score stays 0 in 2v2");
+                assert_eq!(sc[3], 0, "Blue #2 slot score stays 0 in 2v2");
+                saw_team_score = true;
+                break;
+            }
+        }
+        assert!(
+            saw_team_score,
+            "2v2 match should award team victory to scores[0] or scores[2]"
+        );
+
+        // 2. Spread FFA spawns on 10x7 maze: verify every pair of tanks starts >= 4 BFS cells apart!
+        let ffa =
+            Battle::new_configured_round(4, options, Some(maze_opts), 0x7777, true, false).unwrap();
+        assert!(!ffa.is_team_2v2());
+        assert!(ffa.spread_spawns());
+        let maze = ffa.maze();
+        let scale = maze.scale();
+        let cells: Vec<(u32, u32)> = ffa
+            .snapshot()
+            .tanks()
+            .iter()
+            .map(|t| {
+                (
+                    (t.pose.position.x / scale).floor() as u32,
+                    (t.pose.position.y / scale).floor() as u32,
+                )
+            })
+            .collect();
+        let bfs_dist = |a: (u32, u32), b: (u32, u32)| -> usize {
+            use std::collections::VecDeque;
+            let (w, h) = maze.dimensions();
+            let mut dist = vec![usize::MAX; (w * h) as usize];
+            let idx = |(x, y): (u32, u32)| (y * w + x) as usize;
+            let mut q = VecDeque::new();
+            dist[idx(a)] = 0;
+            q.push_back(a);
+            while let Some((cx, cy)) = q.pop_front() {
+                let d = dist[idx((cx, cy))];
+                if (cx, cy) == b {
+                    return d;
+                }
+                let cur = tank_core::Cell::new(cx, cy);
+                for (nx, ny) in [
+                    (cx.wrapping_sub(1), cy),
+                    (cx + 1, cy),
+                    (cx, cy.wrapping_sub(1)),
+                    (cx, cy + 1),
+                ] {
+                    if nx < w && ny < h {
+                        let next = tank_core::Cell::new(nx, ny);
+                        if maze.has_passage(cur, next) && dist[idx((nx, ny))] == usize::MAX {
+                            dist[idx((nx, ny))] = d + 1;
+                            q.push_back((nx, ny));
+                        }
+                    }
+                }
+            }
+            usize::MAX
+        };
+        for i in 0..cells.len() {
+            for j in (i + 1)..cells.len() {
+                let d = bfs_dist(cells[i], cells[j]);
+                assert!(
+                    d >= 4,
+                    "spread FFA spawns {:?} and {:?} must be >= 4 BFS cells apart, got {d}",
+                    cells[i],
+                    cells[j]
+                );
+            }
+        }
     }
 }

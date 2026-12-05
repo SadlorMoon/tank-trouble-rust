@@ -679,7 +679,8 @@ impl RoundMemory {
             .filter(|tank| {
                 tank.alive
                     && tank.id != id
-                    && !(snapshot.tanks().len() == 6 && (tank.id < 3) == (id < 3))
+                    && !(snapshot.team_of(tank.id).is_some()
+                        && snapshot.team_of(tank.id) == snapshot.team_of(id))
             })
             .map(|tank| {
                 let velocity = self

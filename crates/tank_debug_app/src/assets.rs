@@ -6,7 +6,7 @@ use std::{
 };
 
 use tank_core::tank::{HULL_HALF_HEIGHT, HULL_HALF_WIDTH};
-use tank_core::{ProjectileKind, WeaponKind};
+use tank_core::{ProjectileKind, RenderSnapshot, WeaponKind};
 use tiny_skia::{ColorU8, FilterQuality, IntRect, Pixmap, PixmapPaint, Transform};
 
 const PIXELS_PER_UNIT: f32 = 4.0;
@@ -61,9 +61,9 @@ impl Sprite {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Team(usize);
 
-// Red, green, blue, Laika, orange, purple, cyan, magenta, gold.
+// Red, green, blue, Laika, orange, purple, cyan, magenta, gold, coral-red (2v2 Red #2).
 // Each pair is the chassis and turret Color.setRGB value.
-const COLORS: [(u32, u32); 9] = [
+const COLORS: [(u32, u32); 10] = [
     (0xFF0000, 0xFF0000),
     (0x00FF00, 0x00FF00),
     (0x0000FF, 0x0000FF),
@@ -73,6 +73,7 @@ const COLORS: [(u32, u32); 9] = [
     (0x00B8CC, 0x00B8CC),
     (0xE62E8A, 0xE62E8A),
     (0xC89B00, 0xC89B00),
+    (0xFF5A2E, 0xFF5A2E),
 ];
 
 impl Team {
@@ -95,6 +96,19 @@ impl Team {
             Self(if id < 3 { 0 } else { 2 })
         } else {
             Self::player(id, laika)
+        }
+    }
+
+    pub fn player_for_snapshot(id: usize, snapshot: &RenderSnapshot, laika: bool) -> Self {
+        if snapshot.is_team_2v2() {
+            match id {
+                0 => Self(0),
+                1 => Self(9),
+                2 => Self(2),
+                _ => Self(6),
+            }
+        } else {
+            Self::player_for(id, snapshot.tanks().len(), laika)
         }
     }
 }
@@ -1646,5 +1660,21 @@ mod tests {
         for id in 3..6 {
             assert_eq!(Team::player_for(id, 6, false), Team(2));
         }
+
+        // 2v2 uses distinct Red-family (Red #1 = 0, Coral-Red #2 = 9) vs Blue-family (Blue #1 = 2, Cyan-Blue #2 = 6)
+        let battle_2v2 = tank_core::Battle::new_configured_round(
+            4,
+            tank_core::BattleSettings::default().with_crates(tank_core::CrateSettings::default()),
+            None,
+            0x2026,
+            true,
+            true,
+        )
+        .unwrap();
+        let snap = battle_2v2.snapshot();
+        assert_eq!(Team::player_for_snapshot(0, &snap, true), Team(0));
+        assert_eq!(Team::player_for_snapshot(1, &snap, true), Team(9));
+        assert_eq!(Team::player_for_snapshot(2, &snap, true), Team(2));
+        assert_eq!(Team::player_for_snapshot(3, &snap, true), Team(6));
     }
 }

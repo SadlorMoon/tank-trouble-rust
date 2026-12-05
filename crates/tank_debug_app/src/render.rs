@@ -646,7 +646,6 @@ impl Canvas<'_> {
         laika: bool,
         skin: Option<&Skin>,
     ) {
-        let count = snapshot.tanks().len();
         let unit = snapshot.scale() / 50.0;
         for (index, mine) in snapshot.mines().iter().enumerate() {
             let center = translated(mine.position, origin);
@@ -661,10 +660,10 @@ impl Canvas<'_> {
             }
             let active_ticks = vfx.mine_active_ticks(index, snapshot);
             let lit = active_ticks.is_some_and(|ticks| ticks % 20 < 10);
-            let team_color = TankColors::player_for(mine.owner, count, laika).energy;
+            let team_color = TankColors::player_for_snapshot(mine.owner, snapshot, laika).energy;
             self.mine_warning(mine, center, unit, team_color);
             if let Some(sprite) = skin.and_then(|skin| {
-                let team = Team::player_for(mine.owner, count, laika);
+                let team = Team::player_for_snapshot(mine.owner, snapshot, laika);
                 match active_ticks {
                     Some(ticks) => skin.mine_blink(ticks, team),
                     None => skin.mine(false, team),
@@ -772,7 +771,14 @@ impl Canvas<'_> {
         let snapshot = frame.snapshot;
         let unit = snapshot.scale() / 50.0;
         let t0 = bench.as_ref().map(|_| std::time::Instant::now());
-        vfx.draw_clouds(self, origin, true, snapshot.tanks().len(), laika);
+        vfx.draw_clouds(
+            self,
+            origin,
+            true,
+            snapshot.tanks().len(),
+            snapshot.is_team_2v2(),
+            laika,
+        );
         if let (Some(t0), Some(st)) = (t0, bench.as_deref_mut()) {
             st.clouds_ns += t0.elapsed().as_nanos() as u64;
             st.cloud_count += vfx.cloud_count() as u64;
@@ -855,7 +861,7 @@ impl Canvas<'_> {
                     _ => None,
                 });
             let toro = toro_phase.is_some();
-            let team = Team::player_for(tank.id, snapshot.tanks().len(), laika);
+            let team = Team::player_for_snapshot(tank.id, snapshot, laika);
             if let Some(sprites) = skin.and_then(|skin| {
                 let [hull, turret] = skin.tank(tank.weapon, toro, team)?;
                 let turret = if toro {
@@ -878,7 +884,7 @@ impl Canvas<'_> {
                     pose.angle_deg,
                     tank.tank_scale,
                     tank.weapon,
-                    TankColors::player_for(tank.id, snapshot.tanks().len(), laika),
+                    TankColors::player_for_snapshot(tank.id, snapshot, laika),
                 );
                 if toro {
                     self.toro_horns(center, pose.angle_deg, unit, 255);
@@ -900,19 +906,27 @@ impl Canvas<'_> {
             st.shields_ns += t0.elapsed().as_nanos() as u64;
         }
         let t_pt = bench.as_ref().map(|_| std::time::Instant::now());
-        vfx.draw_particles(self, origin, unit, laika, snapshot.tanks().len());
+        vfx.draw_particles(
+            self,
+            origin,
+            unit,
+            laika,
+            snapshot.tanks().len(),
+            snapshot.is_team_2v2(),
+        );
         if let (Some(t0), Some(st)) = (t_pt, bench.as_deref_mut()) {
             st.particles_other_ns += t0.elapsed().as_nanos() as u64;
         }
         let t_pr = bench.as_ref().map(|_| std::time::Instant::now());
         let tank_count = snapshot.tanks().len();
+        let is_2v2 = snapshot.is_team_2v2();
         for (index, bullet) in snapshot.bullets().iter().enumerate() {
             let p = translated(frame.bullet_position(index, bullet.position), origin);
-            let is_laika_owner = laika && tank_count != 6 && bullet.owner == 1;
+            let is_laika_owner = laika && tank_count != 6 && !is_2v2 && bullet.owner == 1;
             let core_rgb = if is_laika_owner {
                 0x3D4552
             } else {
-                TankColors::player_for(bullet.owner, tank_count, laika).turret
+                TankColors::player_for_snapshot(bullet.owner, snapshot, laika).turret
             };
             let highlight_alpha = if is_laika_owner { 215 } else { 165 };
             self.circle(p, 3.05 * unit, 0x1E232B, 245);
@@ -928,8 +942,8 @@ impl Canvas<'_> {
             let projectile = frame.projectile(index, projectile);
             let center = translated(projectile.position, origin);
             let t = |(x, y)| local(center, projectile.angle_deg, unit, x, y);
-            let team = TankColors::player_for(projectile.owner, tank_count, laika).turret;
-            let gatling_core = if laika && tank_count != 6 && projectile.owner == 1 {
+            let team = TankColors::player_for_snapshot(projectile.owner, snapshot, laika).turret;
+            let gatling_core = if laika && tank_count != 6 && !is_2v2 && projectile.owner == 1 {
                 0x4E5766
             } else {
                 team
@@ -937,7 +951,7 @@ impl Canvas<'_> {
             if let Some(sprite) = skin.and_then(|skin| {
                 skin.projectile(
                     projectile.kind,
-                    Team::player_for(projectile.owner, tank_count, laika),
+                    Team::player_for_snapshot(projectile.owner, snapshot, laika),
                 )
             }) {
                 // 对齐 frag_bomb.as:38-39 & mine.as:31-32：破片精灵按 170% * (SCALE / 50) 缩放。

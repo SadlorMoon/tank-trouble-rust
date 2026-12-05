@@ -653,6 +653,132 @@ class Master4399Bot:
     # ------------------------ 提取特殊武器状态（带兼容回退） ------------------------
 
     @staticmethod
+    def _tank_has_shield(tank: dict[str, Any], obs: dict[str, Any]) -> bool:
+        eq = tank.get("equipment")
+        if not isinstance(eq, dict):
+            tid = int(tank.get("id", -1))
+            for item in obs.get("equipment") or []:
+                if isinstance(item, dict) and int(item.get("owner", -1)) == tid:
+                    eq = item
+                    break
+        if not isinstance(eq, dict) or eq.get("kind") != "shield":
+            return False
+        radius = float(eq.get("radius", 0.0))
+        if "impacts_left" in eq:
+            left = max(0, int(eq["impacts_left"]))
+        else:
+            left = max(0, 2 - int(eq.get("impacts", 0)))
+        return left > 0 and radius > 12.0
+
+    @staticmethod
+    def _ray_hits_ally_first(
+        pts: list[tuple[float, float]] | list[list[float]],
+        allies: list[dict[str, Any]] | None,
+        ally_r: float,
+        stop_dist: float | None = None,
+    ) -> bool:
+        """检查折线射线是否在到达 stop_dist 之前先命中任一队友（allies 为空时零开销）。"""
+        if not allies or len(pts) < 2:
+            return False
+        ar2 = ally_r * ally_r
+        acc_dist = 0.0
+        for seg_idx in range(len(pts) - 1):
+            if stop_dist is not None and acc_dist > stop_dist:
+                break
+            x0, y0 = float(pts[seg_idx][0]), float(pts[seg_idx][1])
+            x1, y1 = float(pts[seg_idx + 1][0]), float(pts[seg_idx + 1][1])
+            seg_len = math.hypot(x1 - x0, y1 - y0)
+            if seg_len < 1e-6:
+                continue
+            inv_l2 = 1.0 / (seg_len * seg_len)
+            for a in allies:
+                ax, ay = float(a["x"]), float(a["y"])
+                if point_seg_dist_sq(ax, ay, x0, y0, x1, y1) <= ar2:
+                    t = ((ax - x0) * (x1 - x0) + (ay - y0) * (y1 - y0)) * inv_l2
+                    t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+                    if stop_dist is None or acc_dist + seg_len * t <= stop_dist:
+                        return True
+            acc_dist += seg_len
+        return False
+
+    @staticmethod
+    def _line_hits_ally(
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        allies: list[dict[str, Any]] | None,
+        ally_r: float,
+    ) -> bool:
+        """检查直线段 (x0,y0)->(x1,y1) 是否穿过任一队友（用于穿墙死光/直瞄遮挡/蛮牛冲锋校验）。"""
+        if not allies:
+            return False
+        ar2 = ally_r * ally_r
+        for a in allies:
+            if point_seg_dist_sq(float(a["x"]), float(a["y"]), x0, y0, x1, y1) <= ar2:
+                return True
+        return False
+
+    @staticmethod
+    def _angle_hits_ally_first(
+        maze: MazeMap,
+        mx: float,
+        my: float,
+        angle_deg: float,
+        enemies: list[dict[str, Any]],
+        enemy_r: float,
+        allies: list[dict[str, Any]] | None,
+        ally_r: float,
+        max_dist: float,
+        max_bounces: int,
+    ) -> bool:
+        """从炮口沿 angle_deg 追踪弹道，检查是否会在命中任何敌人之前先误伤队友。"""
+        if not allies:
+            return False
+        dx, dy = angle_to_vec(angle_deg)
+        muzzle = 0.28125 * maze.scale
+        sx = mx + dx * muzzle
+        sy = my + dy * muzzle
+        # 也检查贴脸炮口到起点之间是否正对队友
+        if Master4399Bot._line_hits_ally(mx, my, sx, sy, allies, ally_r):
+            return True
+        pts = maze.trace_bounce_ray(sx, sy, dx, dy, max_dist, max_bounces=max_bounces)
+        if len(pts) < 2:
+            return False
+        er2 = enemy_r * enemy_r
+        ar2 = ally_r * ally_r
+        acc_dist = 0.0
+        for seg_idx in range(len(pts) - 1):
+            x0, y0 = pts[seg_idx]
+            x1, y1 = pts[seg_idx + 1]
+            seg_len = math.hypot(x1 - x0, y1 - y0)
+            if seg_len < 1e-6:
+                continue
+            inv_l2 = 1.0 / (seg_len * seg_len)
+            best_ally_t: float | None = None
+            for a in allies:
+                ax, ay = float(a["x"]), float(a["y"])
+                if point_seg_dist_sq(ax, ay, x0, y0, x1, y1) <= ar2:
+                    t = ((ax - x0) * (x1 - x0) + (ay - y0) * (y1 - y0)) * inv_l2
+                    t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+                    if best_ally_t is None or t < best_ally_t:
+                        best_ally_t = t
+            best_enemy_t: float | None = None
+            for e in enemies:
+                ex0, ey0 = float(e["x"]), float(e["y"])
+                if point_seg_dist_sq(ex0, ey0, x0, y0, x1, y1) <= er2:
+                    t = ((ex0 - x0) * (x1 - x0) + (ey0 - y0) * (y1 - y0)) * inv_l2
+                    t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+                    if best_enemy_t is None or t < best_enemy_t:
+                        best_enemy_t = t
+            if best_ally_t is not None and (best_enemy_t is None or best_ally_t <= best_enemy_t):
+                return True
+            if best_enemy_t is not None:
+                return False
+            acc_dist += seg_len
+        return False
+
+    @staticmethod
     def _get_shield_info(me: dict[str, Any], obs: dict[str, Any], my_id: int) -> tuple[bool, float, int]:
         eq = me.get("equipment")
         if not isinstance(eq, dict):
@@ -1020,8 +1146,10 @@ class Master4399Bot:
         shield_blocks: bool,
         min_perp_wall: float = 0.60,
         after_enemy_self_dist: float = 2.0,
+        allies: list[dict[str, Any]] | None = None,
+        ally_r: float = 0.0,
     ) -> bool:
-        """严格校验按实际朝向 angle_deg 开火是否会近距离反弹误伤自己。"""
+        """严格校验按实际朝向 angle_deg 开火是否会近距离反弹误伤自己或误伤队友。"""
         dx, dy = angle_to_vec(angle_deg)
         scale = maze.scale
         muzzle = 0.28125 * scale
@@ -1048,7 +1176,7 @@ class Master4399Bot:
                 if dot_back < -0.55:
                     return False
 
-        if shield_blocks:
+        if shield_blocks and not allies:
             return True
 
         acc_dist = 0.0
@@ -1069,7 +1197,7 @@ class Master4399Bot:
                 ht = max(0.0, min(1.0, ht))
                 enemy_hit_dist = acc_dist + seg_len * ht
 
-            if seg_idx >= 1:
+            if not shield_blocks and seg_idx >= 1:
                 d_self2 = point_seg_dist_sq(mx, my, ax, ay, bx, by)
                 if d_self2 <= sr_before2:
                     st = ((mx - ax) * (bx - ax) + (my - ay) * (by - ay)) / (seg_len * seg_len)
@@ -1083,6 +1211,11 @@ class Master4399Bot:
                         return False
 
             acc_dist += seg_len
+
+        if allies and ally_r > 0.0:
+            stop_d = enemy_hit_dist if enemy_hit_dist is not None else min(max_dist, 4.5 * scale)
+            if self._ray_hits_ally_first(pts, allies, ally_r, stop_dist=stop_d):
+                return False
         return True
 
     def _check_ray_hits_target_safely(
@@ -1099,8 +1232,10 @@ class Master4399Bot:
         max_bounces: int,
         shield_blocks: bool,
         after_enemy_self_dist: float = 1.9,
+        allies: list[dict[str, Any]] | None = None,
+        ally_r: float = 0.0,
     ) -> tuple[bool, float]:
-        """检查从炮口沿 angle_deg 发射的弹道是否安全命中敌人，返回 (命中, 飞行距离)。"""
+        """检查从炮口沿 angle_deg 发射的弹道是否安全命中敌人且不误伤队友，返回 (命中, 飞行距离)。"""
         dx, dy = angle_to_vec(angle_deg)
         scale = maze.scale
         muzzle = 0.28125 * scale
@@ -1163,6 +1298,11 @@ class Master4399Bot:
             acc_dist += seg_len
 
         if hit_enemy_dist is not None:
+            if allies and ally_r > 0.0:
+                if self._line_hits_ally(mx, my, sx, sy, allies, ally_r) or self._ray_hits_ally_first(
+                    pts, allies, ally_r, stop_dist=hit_enemy_dist
+                ):
+                    return False, 1e9
             return True, hit_enemy_dist
         return False, 1e9
 
@@ -1173,8 +1313,10 @@ class Master4399Bot:
         my: float,
         angle_deg: float,
         self_r: float,
+        allies: list[dict[str, Any]] | None = None,
+        ally_r: float = 0.0,
     ) -> tuple[float, float, int] | None:
-        """精确推演追踪导弹 50 帧盲飞弹道，返回唤醒点 (wx, wy, cell_idx)；若盲飞期自伤返回 None。"""
+        """精确推演追踪导弹 50 帧盲飞弹道，返回唤醒点 (wx, wy, cell_idx)；若盲飞期自伤或撞队友返回 None。"""
         dx, dy = angle_to_vec(angle_deg)
         scale = maze.scale
         unit = scale * 0.02
@@ -1183,9 +1325,12 @@ class Master4399Bot:
         py = my + dy * muzzle
         if maze.point_hits_wall(px, py, 2.0) or not maze.has_los(mx, my, px, py, 0.0):
             return None
+        if allies and ally_r > 0.0 and self._line_hits_ally(mx, my, px, py, allies, ally_r):
+            return None
         spd = 4.5 * unit
         vx, vy = dx * spd, dy * spd
         sr2 = (self_r * 1.35) ** 2
+        ar2 = ally_r * ally_r
         bounced = False
         for t in range(50):
             nx, ny, vx, vy, bnc = maze.step_projectile(px, py, vx, vy, bounce=True)
@@ -1193,6 +1338,10 @@ class Master4399Bot:
                 bounced = True
             if (t >= 2 or bounced) and point_seg_dist_sq(mx, my, px, py, nx, ny) <= sr2:
                 return None
+            if allies and ally_r > 0.0:
+                for a in allies:
+                    if point_seg_dist_sq(float(a["x"]), float(a["y"]), px, py, nx, ny) <= ar2:
+                        return None
             px, py = nx, ny
         return px, py, maze.cell_idx(px, py)
 
@@ -1213,6 +1362,8 @@ class Master4399Bot:
         max_bounces: int,
         has_shield: bool,
         after_enemy_self_dist: float = 1.9,
+        allies: list[dict[str, Any]] | None = None,
+        ally_r: float = 0.0,
     ) -> tuple[float | None, float]:
         """利用直瞄 + 墙壁镜像虚像法，极速搜寻最优直瞄或 1~2 跳反弹射击角。"""
         dist = math.hypot(ex - mx, ey - my)
@@ -1250,7 +1401,8 @@ class Master4399Bot:
         for cand in candidates:
             ok, ray_d = self._check_ray_hits_target_safely(
                 maze, mx, my, cand, ex, ey, enemy_r, self_r, max_dist, max_bounces,
-                has_shield, after_enemy_self_dist=after_enemy_self_dist
+                has_shield, after_enemy_self_dist=after_enemy_self_dist,
+                allies=allies, ally_r=ally_r,
             )
             if ok:
                 # 综合考量弹道飞行距离与所需转向角
@@ -1365,6 +1517,7 @@ class Master4399Bot:
         static_circles: list[tuple[float, float, float, float]],
         hull_r: float,
         has_shield: bool,
+        allies: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         scale = maze.scale
         mx, my = float(me["x"]), float(me["y"])
@@ -1373,7 +1526,7 @@ class Master4399Bot:
         rvx, rvy = float(rc.get("vx", 0.0)), float(rc.get("vy", 0.0))
         ex, ey = float(enemy["x"]), float(enemy["y"])
 
-        # 1. 紧急取消判定：本体面临未来 10 帧内的致命危险，或导弹回旋逼近本体
+        # 1. 紧急取消判定：本体面临未来 10 帧内的致命危险，或导弹回旋逼近本体/队友
         imminent_self_danger = False
         for t in range(11):
             if self._eval_pose_danger(mx, my, t, dynamic, static_lines, static_circles) > 95.0:
@@ -1387,10 +1540,46 @@ class Master4399Bot:
             cancel_pulse = not self.prev_fire
             return self._commit(False, False, False, False, cancel_pulse, "遥控紧急取消避险!")
 
-        # 2. 以导弹坐标为起点的迷宫 BFS 追踪敌方坦克
+        if allies:
+            for a in allies:
+                ax, ay = float(a["x"]), float(a["y"])
+                d_ra = math.hypot(rx - ax, ry - ay)
+                heading_ally = ((ax - rx) * rvx + (ay - ry) * rvy) > 0.0
+                if d_ra < 0.45 * scale or (d_ra < 0.74 * scale and heading_ally):
+                    cancel_pulse = not self.prev_fire
+                    return self._commit(False, False, False, False, cancel_pulse, "避让队友火力")
+
+        # 2. 以导弹坐标为起点的迷宫 BFS 追踪敌方坦克（2v2 绕开队友所在格与身体）
+        rc_avoid: set[int] | None = None
+        if allies:
+            rc_c = maze.cell_idx(rx, ry)
+            en_c = maze.cell_idx(ex, ey)
+            rc_avoid = set()
+            for a in allies:
+                ac = maze.cell_idx(float(a["x"]), float(a["y"]))
+                if ac != rc_c and ac != en_c:
+                    rc_avoid.add(ac)
         wp_x, wp_y, _ = self._choose_nav_waypoint(
-            maze, rx, ry, ex, ey, pad=max(5.0, maze.wall_half + 0.14 * scale)
+            maze, rx, ry, ex, ey, pad=max(5.0, maze.wall_half + 0.14 * scale), avoid_cells=rc_avoid
         )
+        # 若直飞航点线段擦过队友，侧偏绕开队友
+        if allies:
+            ally_rc_r = hull_r * 1.30
+            for a in allies:
+                ax, ay = float(a["x"]), float(a["y"])
+                if point_seg_dist(ax, ay, rx, ry, wp_x, wp_y) < ally_rc_r:
+                    vx_w, vy_w = wp_x - rx, wp_y - ry
+                    wl = math.hypot(vx_w, vy_w) + 1e-6
+                    nx_p, ny_p = -vy_w / wl, vx_w / wl
+                    side = 1.0 if ((ax - rx) * nx_p + (ay - ry) * ny_p) < 0.0 else -1.0
+                    cand_x = ax + side * nx_p * (ally_rc_r + 0.25 * scale)
+                    cand_y = ay + side * ny_p * (ally_rc_r + 0.25 * scale)
+                    if not maze.point_hits_wall(cand_x, cand_y, 6.0):
+                        wp_x, wp_y = cand_x, cand_y
+                    elif math.hypot(rx - ax, ry - ay) < 0.90 * scale:
+                        cancel_pulse = not self.prev_fire
+                        return self._commit(False, False, False, False, cancel_pulse, "避让队友火力")
+                    break
         # 结合当前速度方向略微补偿转向惯性（遥控导弹每帧转向 15°）
         desired_ang = vec_to_angle(wp_x - rx, wp_y - ry)
         diff = angle_diff(rang, desired_ang)
@@ -1415,6 +1604,7 @@ class Master4399Bot:
         static_circles: list[tuple[float, float, float, float]],
         hull_r: float,
         prefer_reverse_aim: bool = False,
+        allies: list[dict[str, Any]] | None = None,
     ) -> tuple[bool, bool, bool, bool, float]:
         """评估 9 种基础机动组合，返回 (fwd, bwd, left, right, current_danger)。"""
         scale = maze.scale
@@ -1519,6 +1709,14 @@ class Master4399Bot:
                 ):
                     cost += 6.0
 
+            # 2v2 协同间距微调（FFA 时 allies 为空零开销）：避免与队友挤在同一格互相卡位
+            if allies and now_danger < 45.0:
+                min_space = 0.92 * scale
+                for a in allies:
+                    d_a = math.hypot(sx - float(a["x"]), sy - float(a["y"]))
+                    if d_a < min_space:
+                        cost += (min_space - d_a) * 0.45
+
             # 目标推进与瞄准收益（核心修正：瞄准角使用 1-tick 转向后朝向 ang1，彻底消除 30° 过冲锁死！）
             if (prefer_stand_aim or prefer_reverse_aim) and aim_angle is not None:
                 ang_err = abs(angle_diff(ang1, aim_angle))
@@ -1596,6 +1794,7 @@ class Master4399Bot:
         hull_r = 44.0 * tank_scale
         enemy_hit_r = 35.0 * tank_scale
         self_hit_r = 46.0 * tank_scale
+        ally_hit_r = hull_r * 1.18
 
         weapon = str(me.get("weapon", "bullet"))
         has_shield, _shield_r, shield_impacts = self._get_shield_info(me, obs, my_id)
@@ -1604,9 +1803,21 @@ class Master4399Bot:
 
         self._sync_remembered_mines(obs, tick, scale)
 
+        my_team = me.get("team")
+        tanks = obs.get("tanks") or []
+        allies = (
+            [
+                t for t in tanks
+                if t.get("alive") and int(t.get("id", -1)) != my_id and t.get("team") == my_team
+            ]
+            if my_team is not None
+            else []
+        )
         enemies = [
-            t for t in (obs.get("tanks") or [])
-            if t.get("alive") and int(t.get("id", -1)) != my_id
+            t for t in tanks
+            if t.get("alive")
+            and int(t.get("id", -1)) != my_id
+            and (my_team is None or t.get("team") != my_team)
         ]
         if not enemies:
             # 4 秒胜利结算倒计时：绝不原地发呆！26 帧前瞻主动逃离弹幕与追踪导弹确保活到结算！
@@ -1652,9 +1863,14 @@ class Master4399Bot:
                         maze, mx, my, best_cx, best_cy, pad=hull_r * 0.90
                     )
             fwd, bwd, left, right, _ = self._select_best_motion(
-                maze, mx, my, mang, best_cx, best_cy, None, False, dynamic, static_lines, static_circles, hull_r
+                maze, mx, my, mang, best_cx, best_cy, None, False, dynamic, static_lines, static_circles, hull_r,
+                allies=allies,
             )
             return self._commit(fwd, bwd, left, right, False, "胜利倒计时避弹保命!")
+
+        unshielded_allies = (
+            [a for a in allies if not self._tank_has_shield(a, obs)] if allies else []
+        )
 
         self._update_enemy_velocities(enemies)
 
@@ -1663,27 +1879,36 @@ class Master4399Bot:
             obs, maze, my_id, mx, my, hull_r, shield_impacts, horizon=20
         )
 
-        # 选择最优目标敌人（优先迷宫 BFS 距离最近）
+        # 选择最优目标敌人（FFA 纯选最近；2v2 略优先不被队友遮挡射线的敌人形成交叉火力）
         my_cell = maze.cell_idx(mx, my)
         best_enemy = enemies[0]
-        best_enemy_dist = 1e9
+        best_enemy_score = 1e18
         for e in enemies:
-            ed = math.hypot(float(e["x"]) - mx, float(e["y"]) - my)
-            if ed < best_enemy_dist:
-                best_enemy_dist = ed
+            e_x0, e_y0 = float(e["x"]), float(e["y"])
+            ed = math.hypot(e_x0 - mx, e_y0 - my)
+            sc = ed
+            if allies and len(enemies) > 1:
+                if self._line_hits_ally(mx, my, e_x0, e_y0, allies, ally_hit_r):
+                    sc += 1.2 * scale
+            if sc < best_enemy_score:
+                best_enemy_score = sc
                 best_enemy = e
         ex, ey = float(best_enemy["x"]), float(best_enemy["y"])
         eid = int(best_enemy.get("id", -1))
         evx, evy = self.enemy_vel.get(eid, (0.0, 0.0))
-        dist_enemy = best_enemy_dist
+        dist_enemy = math.hypot(ex - mx, ey - my)
         ang_to_enemy = vec_to_angle(ex - mx, ey - my)
         direct_los = maze.has_los(mx, my, ex, ey, pad=0.0)
+        ally_blocks_direct = bool(
+            allies and direct_los and self._line_hits_ally(mx, my, ex, ey, allies, ally_hit_r)
+        )
 
         # ============ 最高优先级：遥控导弹飞行中（车体已锁） ============
         rc = self._get_my_rc(me, obs, my_id)
         if rc is not None:
             return self._control_rc_missile(
-                obs, maze, me, rc, best_enemy, dynamic, static_lines, static_circles, hull_r, shield_blocks_bullet
+                obs, maze, me, rc, best_enemy, dynamic, static_lines, static_circles, hull_r, shield_blocks_bullet,
+                allies=allies,
             )
 
         # ============ 锁车演出期（死光/蛮牛冲锋/激光激发） ============
@@ -1752,6 +1977,28 @@ class Master4399Bot:
         wp_x, wp_y, bfs_steps = self._choose_nav_waypoint(
             maze, mx, my, nav_goal_x, nav_goal_y, pad=hull_r * 0.90, avoid_cells=avoid_mine_cells
         )
+
+        # 2v2 队友遮挡直视线时主动侧移拉出交叉火力枪线（避免排队卡死）
+        if ally_blocks_direct and not chasing_crate and weapon != "mine":
+            best_flank: tuple[float, float] | None = None
+            best_flank_sc = -1e18
+            for nb in maze.adj[my_cell]:
+                if nb in avoid_mine_cells:
+                    continue
+                ncx, ncy = maze.cell_center(nb)
+                clear_los = (
+                    maze.has_los(ncx, ncy, ex, ey, pad=0.0)
+                    and not self._line_hits_ally(ncx, ncy, ex, ey, allies, ally_hit_r)
+                )
+                d_ally = min(math.hypot(ncx - float(a["x"]), ncy - float(a["y"])) for a in allies)
+                d_en = math.hypot(ncx - ex, ncy - ey)
+                sc = (2.2 * scale if clear_los else 0.0) + min(d_ally, 2.0 * scale) * 0.8 - d_en * 0.25
+                if sc > best_flank_sc:
+                    best_flank_sc = sc
+                    best_flank = (ncx, ncy)
+            if best_flank is not None:
+                wp_x, wp_y = best_flank
+                thought = "掩护队友走位"
 
         # 防贴身重叠死锁：与敌方距离过近 (< 0.48*scale) 时炮口会穿透敌方导致无法开火，立刻拉开到最佳点射距！
         sep_thresh = 0.40 * scale if shield_blocks_bullet else 0.52 * scale
@@ -1828,12 +2075,20 @@ class Master4399Bot:
             short_clear = maze.has_los(
                 mx, my, mx + fx * 0.72 * scale, my + fy * 0.72 * scale, pad=hull_r * 0.70
             )
-            charge_safe = True
+            ally_in_charge = bool(
+                allies and self._line_hits_ally(
+                    mx, my, mx + fx * min(dist_enemy, 2.2 * scale), my + fy * min(dist_enemy, 2.2 * scale),
+                    allies, ally_hit_r,
+                )
+            )
+            charge_safe = not ally_in_charge
             for t_chk in (0, 3, 6, 9):
                 if self._eval_pose_danger(mx, my, t_chk, dynamic, static_lines, static_circles) > 95.0:
                     charge_safe = False
                     break
-            if charge_safe and (
+            if ally_in_charge:
+                thought = "掩护队友走位"
+            elif charge_safe and (
                 (long_clear and abs(angle_diff(mang, desired_toro)) < 22.0)
                 or (short_clear and dist_enemy < 2.4 * scale and abs(angle_diff(mang, desired_toro)) < 28.0)
             ):
@@ -1850,33 +2105,51 @@ class Master4399Bot:
             aimer = self._get_my_aimer(me, obs, my_id)
             aimer_hits_enemy = False
             aimer_hits_self = False
+            aimer_hits_ally = False
             ex_lead = ex + evx * 2.0
             ey_lead = ey + evy * 2.0
             if aimer is not None:
                 for i in range(len(aimer) - 1):
                     ax0, ay0 = float(aimer[i][0]), float(aimer[i][1])
                     ax1, ay1 = float(aimer[i + 1][0]), float(aimer[i + 1][1])
+                    seg_len = math.hypot(ax1 - ax0, ay1 - ay0)
+                    inv_l2 = (1.0 / (seg_len * seg_len)) if seg_len > 1e-6 else 0.0
                     if i >= 1:
                         if point_seg_dist(mx, my, ax0, ay0, ax1, ay1) < self_hit_r * 1.05:
                             aimer_hits_self = True
                             break
+                    ally_t: float | None = None
+                    if allies:
+                        for a in allies:
+                            a_x, a_y = float(a["x"]), float(a["y"])
+                            if point_seg_dist(a_x, a_y, ax0, ay0, ax1, ay1) < ally_hit_r:
+                                t = max(0.0, min(1.0, ((a_x - ax0) * (ax1 - ax0) + (a_y - ay0) * (ay1 - ay0)) * inv_l2))
+                                if ally_t is None or t < ally_t:
+                                    ally_t = t
+                    enemy_t: float | None = None
                     if (
                         point_seg_dist(ex, ey, ax0, ay0, ax1, ay1) < enemy_hit_r * 1.02
                         or point_seg_dist(ex_lead, ey_lead, ax0, ay0, ax1, ay1) < enemy_hit_r * 0.95
                     ):
+                        enemy_t = max(0.0, min(1.0, ((ex - ax0) * (ax1 - ax0) + (ey - ay0) * (ay1 - ay0)) * inv_l2))
+                    if ally_t is not None and (enemy_t is None or ally_t <= enemy_t):
+                        aimer_hits_ally = True
+                        break
+                    if enemy_t is not None:
                         aimer_hits_enemy = True
                         break
 
-            if aimer_hits_enemy and not aimer_hits_self:
+            if aimer_hits_enemy and not aimer_hits_self and not aimer_hits_ally:
                 want_fire = True
                 prefer_stand_aim = True
                 aim_angle = mang
                 thought = "激光瞄准线锁定!"
             else:
                 cur_ok, _ = self._check_ray_hits_target_safely(
-                    maze, mx, my, mang, ex, ey, enemy_hit_r * 0.95, self_hit_r, 9.5 * scale, 3, False, 2.2
+                    maze, mx, my, mang, ex, ey, enemy_hit_r * 0.95, self_hit_r, 9.5 * scale, 3, False, 2.2,
+                    allies=allies, ally_r=ally_hit_r,
                 )
-                if cur_ok:
+                if cur_ok and not aimer_hits_ally:
                     want_fire = True
                     prefer_stand_aim = True
                     aim_angle = mang
@@ -1884,7 +2157,8 @@ class Master4399Bot:
                 else:
                     shot_ang, _ = self._find_best_shot_angle(
                         maze, mx, my, mang, ex, ey, evx * 0.25, evy * 0.25,
-                        enemy_hit_r, self_hit_r, 70.0 * unit, 9.0 * scale, 2, False
+                        enemy_hit_r, self_hit_r, 70.0 * unit, 9.0 * scale, 2, False,
+                        allies=allies, ally_r=ally_hit_r,
                     )
                     if shot_ang is not None:
                         aim_angle = shot_ang
@@ -1895,6 +2169,8 @@ class Master4399Bot:
                         else:
                             prefer_stand_aim = True
                             thought = "激光微调反射角"
+                    elif aimer_hits_ally or ally_blocks_direct:
+                        thought = "避让队友火力"
                     else:
                         aim_angle = ang_to_enemy
                         thought = "激光切入反射走廊"
@@ -1912,13 +2188,24 @@ class Master4399Bot:
                 los_fm = maze.has_los(fx, fy, mx, my, pad=0.0)
                 # 严铁律：护盾不挡破片！必须隔墙（not los_fm）或超远（>3.6*scale）才可二次引爆！
                 self_safe = (not los_fm) or d_fm > 3.6 * scale
+                # 2v2 防误伤：引爆前确认所有无盾存活队友均在破片安全区外（隔墙或 > 2.2*scale）
+                allies_safe = True
+                if unshielded_allies:
+                    for a in unshielded_allies:
+                        ax, ay = float(a["x"]), float(a["y"])
+                        if math.hypot(fx - ax, fy - ay) <= 2.2 * scale and maze.has_los(fx, fy, ax, ay, pad=0.0):
+                            allies_safe = False
+                            break
                 passing_closest = ((ex - fx) * fvx + (ey - fy) * fvy) <= 0.0
-
-                if can_det and self_safe and los_fe and (
+                enemy_in_blast = los_fe and (
                     d_fe < 1.75 * scale or (passing_closest and d_fe < 2.60 * scale)
-                ):
+                )
+
+                if can_det and self_safe and allies_safe and enemy_in_blast:
                     want_fire = True
                     thought = "隔墙破片安全引爆!"
+                elif can_det and self_safe and enemy_in_blast and not allies_safe:
+                    thought = "避让队友火力"
                 else:
                     # 仍在破片或敌方直视线内（直击也会炸 40 破片！）：立刻闪入最近掩体格打破视线！
                     if los_fm or (direct_los and d_fe < 1.5 * scale):
@@ -1947,6 +2234,7 @@ class Master4399Bot:
                     maze, mx, my, mang, ex, ey, evx, evy,
                     enemy_hit_r * 1.65, self_hit_r, 4.5 * unit, 9.0 * scale, 2, False,
                     after_enemy_self_dist=0.0,
+                    allies=allies, ally_r=ally_hit_r,
                 )
                 # 查找 1 步可达且能隔墙遮蔽敌方爆炸点的掩体格
                 cover_cell_pt: tuple[float, float] | None = None
@@ -1973,10 +2261,13 @@ class Master4399Bot:
                     prefer_stand_aim = diff_s < 48.0
                     if diff_s < 8.0 and self._is_angle_safe_from_self_ricochet(
                         maze, mx, my, mang, ex, ey, enemy_hit_r, self_hit_r,
-                        5.5 * scale, 2, False, min_perp_wall=0.50, after_enemy_self_dist=0.0
+                        5.5 * scale, 2, False, min_perp_wall=0.50, after_enemy_self_dist=0.0,
+                        allies=allies, ally_r=ally_hit_r,
                     ):
                         want_fire = True
                         thought = "隔墙/掩体破片发射!"
+                elif ally_blocks_direct:
+                    thought = "避让队友火力"
                 elif direct_los and not safe_direct_launch:
                     # 近距离无掩体直视：先拉回拐角处再反弹发射，绝不贴脸炸死自己！
                     if cover_cell_pt is not None:
@@ -1995,7 +2286,8 @@ class Master4399Bot:
                         and maze.has_los(mx, my, mx + fx0 * 1.15 * scale, my + fy0 * 1.15 * scale, pad=4.0)
                         and self._is_angle_safe_from_self_ricochet(
                             maze, mx, my, mang, ex, ey, enemy_hit_r, self_hit_r,
-                            4.5 * scale, 2, False, min_perp_wall=0.65, after_enemy_self_dist=0.0
+                            4.5 * scale, 2, False, min_perp_wall=0.65, after_enemy_self_dist=0.0,
+                            allies=allies, ally_r=ally_hit_r,
                         )
                     ):
                         want_fire = True
@@ -2012,16 +2304,26 @@ class Master4399Bot:
             gat_active = bool(gat.get("active")) or bool(gat.get("spinning"))
             warmup_left = int(gat.get("warmup_left", 0))
             shots_left = int(gat.get("shots_left", 20))
+            gat_ally_r = ally_hit_r * 1.12
             shot_ang, _ = self._find_best_shot_angle(
                 maze, mx, my, mang, ex, ey, evx, evy,
                 enemy_hit_r * 1.40, self_hit_r, 5.5 * unit, 7.2 * scale, 1, False,
                 after_enemy_self_dist=1.15,
+                allies=allies, ally_r=gat_ally_r,
             )
-            aim_angle = shot_ang if shot_ang is not None else (ang_to_enemy if direct_los else None)
+            aim_angle = shot_ang if shot_ang is not None else (ang_to_enemy if (direct_los and not ally_blocks_direct) else None)
 
-            gat_safe_start = self._is_angle_safe_from_self_ricochet(
+            gat_ally_blocked = bool(
+                allies and (
+                    self._angle_hits_ally_first(maze, mx, my, mang, enemies, enemy_hit_r, allies, gat_ally_r, 6.2 * scale, 1)
+                    or self._angle_hits_ally_first(maze, mx, my, (mang - 6.0) % 360.0, enemies, enemy_hit_r, allies, ally_hit_r, 4.5 * scale, 0)
+                    or self._angle_hits_ally_first(maze, mx, my, (mang + 6.0) % 360.0, enemies, enemy_hit_r, allies, ally_hit_r, 4.5 * scale, 0)
+                )
+            )
+            gat_safe_start = (not gat_ally_blocked) and self._is_angle_safe_from_self_ricochet(
                 maze, mx, my, mang, ex, ey, enemy_hit_r, self_hit_r,
-                5.0 * scale, 2, False, min_perp_wall=0.72, after_enemy_self_dist=1.20
+                5.0 * scale, 2, False, min_perp_wall=0.72, after_enemy_self_dist=1.20,
+                allies=allies, ally_r=gat_ally_r,
             )
             fx, fy = angle_to_vec(mang)
             wall_close = not maze.has_los(mx, my, mx + fx * 0.58 * scale, my + fy * 0.58 * scale, pad=2.5)
@@ -2029,7 +2331,11 @@ class Master4399Bot:
             now_d2 = self._eval_pose_danger(mx, my, 2, dynamic, static_lines, static_circles)
 
             if gat_active:
-                if warmup_left > 0:
+                if gat_ally_blocked:
+                    want_fire = False
+                    hold_fire = False
+                    thought = "避让队友火力"
+                elif warmup_left > 0:
                     if not wall_close and now_d0 < 85.0:
                         want_fire = True
                         hold_fire = True
@@ -2072,7 +2378,8 @@ class Master4399Bot:
                     # 先检验 shot_ang 是否在安全射界，再转向瞄准；切忌未转向时用当前 mang 误判而拒绝转向！
                     shot_safe = self._is_angle_safe_from_self_ricochet(
                         maze, mx, my, shot_ang, ex, ey, enemy_hit_r, self_hit_r,
-                        5.0 * scale, 2, False, min_perp_wall=0.68, after_enemy_self_dist=1.15
+                        5.0 * scale, 2, False, min_perp_wall=0.68, after_enemy_self_dist=1.15,
+                        allies=allies, ally_r=gat_ally_r,
                     )
                     if shot_safe:
                         prefer_stand_aim = diff_g < 55.0
@@ -2080,10 +2387,14 @@ class Master4399Bot:
                             want_fire = True
                             hold_fire = True
                             thought = "加特林预热启动!"
+                        elif gat_ally_blocked and diff_g < 14.0:
+                            thought = "避让队友火力"
                         else:
                             thought = "加特林转角压枪"
                     else:
                         thought = "加特林拉出安全射界"
+                elif ally_blocks_direct or gat_ally_blocked:
+                    thought = "避让队友火力"
 
         # ---------- 武器 5：追踪导弹 (Homing - 精确 50 帧盲飞唤醒点解算!) ----------
         elif weapon == "homing":
@@ -2093,6 +2404,7 @@ class Master4399Bot:
                 enemy_cell = maze.cell_idx(ex, ey)
                 dist_e, _ = maze.bfs_to(enemy_cell)
                 dist_m, _ = maze.bfs_to(my_cell)
+                ally_dists = [maze.bfs_to(maze.cell_idx(float(a["x"]), float(a["y"])))[0] for a in allies] if allies else []
                 cand_angs: list[float] = [
                     mang,
                     ang_to_enemy,
@@ -2109,13 +2421,16 @@ class Master4399Bot:
                 cur_h_ok = False
 
                 for idx_c, c_ang in enumerate(cand_angs):
-                    sim = self._sim_homing_50(maze, mx, my, c_ang, self_hit_r)
+                    sim = self._sim_homing_50(maze, mx, my, c_ang, self_hit_r, allies=allies, ally_r=ally_hit_r)
                     if sim is None:
                         continue
                     wx0, wy0, wcell = sim
                     de = dist_e[wcell]
                     dm = dist_m[wcell]
                     if de < 0 or dm < 0:
+                        continue
+                    # 2v2 严防追踪弹唤醒后锁到更近的队友！
+                    if ally_dists and any(0 <= da[wcell] <= de for da in ally_dists):
                         continue
                     margin = dm - de
                     d_we = math.hypot(wx0 - ex, wy0 - ey)
@@ -2141,20 +2456,30 @@ class Master4399Bot:
                     aim_angle = best_h_ang
                     prefer_stand_aim = abs(angle_diff(mang, best_h_ang)) < 55.0
                     thought = "对准追踪唤醒通道"
+                elif ally_blocks_direct:
+                    thought = "避让队友火力"
                 else:
                     thought = "拉近寻追踪发射位"
 
         # ---------- 武器 6：遥控导弹待发射 (Remote) ----------
         elif weapon == "remote":
-            desired = ang_to_enemy if direct_los else vec_to_angle(wp_x - mx, wp_y - my)
+            desired = ang_to_enemy if (direct_los and not ally_blocks_direct) else vec_to_angle(wp_x - mx, wp_y - my)
             aim_angle = desired
             fx, fy = angle_to_vec(mang)
             muzzle_clear = maze.has_los(mx, my, mx + fx * 0.72 * scale, my + fy * 0.72 * scale, pad=5.0)
+            ally_blocks_rc = bool(
+                allies and self._angle_hits_ally_first(
+                    maze, mx, my, mang, enemies, enemy_hit_r, allies, ally_hit_r, 2.2 * scale, 1
+                )
+            )
             safe_to_lock = (
-                self._eval_pose_danger(mx, my, 0, dynamic, static_lines, static_circles) < 25.0
+                (not ally_blocks_rc)
+                and self._eval_pose_danger(mx, my, 0, dynamic, static_lines, static_circles) < 25.0
                 and self._eval_pose_danger(mx, my, 4, dynamic, static_lines, static_circles) < 25.0
             )
-            if muzzle_clear and safe_to_lock and abs(angle_diff(mang, desired)) < 32.0:
+            if ally_blocks_rc:
+                thought = "避让队友火力"
+            elif muzzle_clear and safe_to_lock and abs(angle_diff(mang, desired)) < 32.0:
                 want_fire = True
                 thought = "发射遥控导弹!"
             else:
@@ -2168,13 +2493,27 @@ class Master4399Bot:
             lead_y = max(pad_b, min(maze.world_h - pad_b, ey + evy * 6.5))
             dr_ang = vec_to_angle(lead_x - mx, lead_y - my)
             aim_angle = dr_ang
-            prefer_stand_aim = True
-            safe_for_charge = True
-            for t_chk in range(0, 15, 2):
-                if self._eval_pose_danger(mx, my, t_chk, dynamic, static_lines, static_circles) > 75.0:
-                    safe_for_charge = False
-                    break
-            if safe_for_charge and abs(angle_diff(mang, dr_ang)) < 6.0:
+            dr_ally_blocked = False
+            if allies:
+                span = math.hypot(maze.world_w, maze.world_h)
+                dr_r = hull_r * 1.35
+                dx_d, dy_d = angle_to_vec(dr_ang)
+                dx_m, dy_m = angle_to_vec(mang)
+                if self._line_hits_ally(mx, my, mx + dx_d * span, my + dy_d * span, allies, dr_r) or (
+                    abs(angle_diff(mang, dr_ang)) < 12.0
+                    and self._line_hits_ally(mx, my, mx + dx_m * span, my + dy_m * span, allies, dr_r)
+                ):
+                    dr_ally_blocked = True
+            prefer_stand_aim = not dr_ally_blocked
+            safe_for_charge = not dr_ally_blocked
+            if safe_for_charge:
+                for t_chk in range(0, 15, 2):
+                    if self._eval_pose_danger(mx, my, t_chk, dynamic, static_lines, static_circles) > 75.0:
+                        safe_for_charge = False
+                        break
+            if dr_ally_blocked:
+                thought = "避让队友火力"
+            elif safe_for_charge and abs(angle_diff(mang, dr_ang)) < 6.0:
                 want_fire = True
                 thought = "死光穿墙蓄力!"
             else:
@@ -2186,6 +2525,9 @@ class Master4399Bot:
             far_from_old = all(
                 math.hypot(mx - pmx, my - pmy) > 0.92 * scale
                 for pmx, pmy, _pt, _ow in self.remembered_mines
+            )
+            far_from_allies = (not allies) or all(
+                math.hypot(mx - float(a["x"]), my - float(a["y"])) > 0.95 * scale for a in allies
             )
             # 尚有余雷时无法开炮：绝不顶着敌方直视裸冲！优先借掩体安全布完 3 雷切回主炮！
             if direct_los and dist_enemy < 3.4 * scale:
@@ -2208,12 +2550,15 @@ class Master4399Bot:
                 and len(maze.adj[my_cell]) >= 2
                 and tick - self.last_mine_tick >= 12
                 and far_from_old
+                and far_from_allies
                 and rear_clear
                 and moving_away
                 and (bfs_steps <= 6 or dist_enemy < 5.5 * scale or tick > 25)
             ):
                 want_fire = True
                 thought = f"通道布设隐形雷(余{mines_left})"
+            elif not far_from_allies:
+                thought = "掩护队友走位"
             else:
                 thought = "借掩体布雷解锁主炮"
 
@@ -2230,11 +2575,13 @@ class Master4399Bot:
             if live_b < max_b and cadence_ok:
                 cur_hit, _ = self._check_ray_hits_target_safely(
                     maze, mx, my, mang, ex, ey, enemy_hit_r * 1.05, self_hit_r,
-                    7.5 * scale, 2, shield_blocks_bullet, after_enemy_self_dist=1.85
+                    7.5 * scale, 2, shield_blocks_bullet, after_enemy_self_dist=1.85,
+                    allies=unshielded_allies, ally_r=ally_hit_r,
                 )
                 if cur_hit and self._is_angle_safe_from_self_ricochet(
                     maze, mx, my, mang, ex, ey, enemy_hit_r, self_hit_r,
-                    6.0 * scale, 3, shield_blocks_bullet, min_perp_wall=0.55, after_enemy_self_dist=1.85
+                    6.0 * scale, 3, shield_blocks_bullet, min_perp_wall=0.55, after_enemy_self_dist=1.85,
+                    allies=unshielded_allies, ally_r=ally_hit_r,
                 ):
                     want_fire = True
                     thought = (
@@ -2244,20 +2591,35 @@ class Master4399Bot:
                 else:
                     shot_ang, _ = self._find_best_shot_angle(
                         maze, mx, my, mang, ex, ey, evx, evy,
-                        enemy_hit_r, self_hit_r, 4.5 * unit, 7.2 * scale, 2, shield_blocks_bullet
+                        enemy_hit_r, self_hit_r, 4.5 * unit, 7.2 * scale, 2, shield_blocks_bullet,
+                        allies=unshielded_allies, ally_r=ally_hit_r,
                     )
                     if shot_ang is not None:
                         if not chasing_crate or dist_enemy < 2.6 * scale:
                             aim_angle = shot_ang
                             if abs(angle_diff(mang, shot_ang)) < 6.5 and self._is_angle_safe_from_self_ricochet(
                                 maze, mx, my, mang, ex, ey, enemy_hit_r, self_hit_r,
-                                6.0 * scale, 3, shield_blocks_bullet, min_perp_wall=0.55, after_enemy_self_dist=1.85
+                                6.0 * scale, 3, shield_blocks_bullet, min_perp_wall=0.55, after_enemy_self_dist=1.85,
+                                allies=unshielded_allies, ally_r=ally_hit_r,
                             ):
                                 want_fire = True
                                 thought = "反弹弹道狙击!" if not direct_los else "普通炮直瞄开火"
                             elif direct_los and dist_enemy < 3.6 * scale:
                                 prefer_stand_aim = not shield_blocks_bullet
                                 thought = "护盾压枪锁敌" if shield_blocks_bullet else "瞄准敌方坦克"
+                    elif ally_blocks_direct:
+                        thought = "避让队友火力"
+
+        # 2v2 最终友军火力安全兜底（FFA 时 allies 为空零开销）
+        if want_fire and allies and toro_phase is None and weapon not in ("mine", "death_ray"):
+            if not (weapon == "frag" and self._get_my_frag(me, obs, my_id) is not None):
+                chk_allies = unshielded_allies if weapon == "bullet" else allies
+                if chk_allies and self._angle_hits_ally_first(
+                    maze, mx, my, mang, enemies, enemy_hit_r, chk_allies, ally_hit_r, 7.5 * scale, 2
+                ):
+                    want_fire = False
+                    hold_fire = False
+                    thought = "避让队友火力"
 
         # ============ 9 动作避险与平滑移动求解 ============
         low_danger_1 = self._eval_pose_danger(mx, my, 1, dynamic, static_lines, static_circles) < 40.0
@@ -2275,6 +2637,7 @@ class Master4399Bot:
             static_circles,
             hull_r,
             prefer_reverse_aim=prefer_reverse_aim and low_danger_1,
+            allies=allies,
         )
 
         if now_danger > 55.0 and not want_fire:

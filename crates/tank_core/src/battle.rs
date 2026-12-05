@@ -126,6 +126,8 @@ pub struct Battle {
     phase: RoundPhase,
     scores: [u64; MAX_TANKS],
     fixed_maze: Option<MazeOptions>,
+    spread_spawns: bool,
+    team_2v2: bool,
     rng: SplitMix64,
     tanks: Vec<Tank>,
     bullets: Vec<Bullet>,
@@ -147,6 +149,8 @@ impl Battle {
             phase,
             scores,
             fixed_maze,
+            spread_spawns,
+            team_2v2,
             rng,
             tanks,
             bullets,
@@ -185,6 +189,10 @@ impl Battle {
         }
         crates.encode_state(&mut w);
         special.encode_state(&mut w);
+        let flags = u8::from(*spread_spawns) | (u8::from(*team_2v2) << 1);
+        if flags != 0 {
+            w.write_u8(flags);
+        }
         w.into_bytes()
     }
 
@@ -247,6 +255,12 @@ impl Battle {
         }
         let crates = CrateSystem::decode_state(&mut r)?;
         let special = SpecialWeapons::decode_state(&mut r, tank_count)?;
+        let (spread_spawns, team_2v2) = if r.remaining() == 1 {
+            let flags = r.read_u8()?;
+            ((flags & 1) != 0, (flags & 2) != 0)
+        } else {
+            (false, false)
+        };
         if r.remaining() != 0 {
             return Err(format!("状态快照末尾存在 {} 字节多余数据", r.remaining()));
         }
@@ -258,6 +272,8 @@ impl Battle {
             phase,
             scores,
             fixed_maze,
+            spread_spawns,
+            team_2v2,
             rng,
             tanks,
             bullets,
@@ -307,9 +323,32 @@ impl Battle {
         fixed_maze: Option<MazeOptions>,
         seed: u64,
     ) -> Result<Self, BattleError> {
+        Self::new_configured_round(tank_count, options, fixed_maze, seed, false, false)
+    }
+
+    /// 带可选远距分散出生（`spread_spawns`）与 2v2 团队模式（`team_2v2`）的随机回合构造。
+    /// 当两项均为 `false` 时与原版 4399 出生序列 100% 比特级一致。
+    pub fn new_configured_round(
+        tank_count: usize,
+        options: BattleOptions,
+        fixed_maze: Option<MazeOptions>,
+        seed: u64,
+        spread_spawns: bool,
+        team_2v2: bool,
+    ) -> Result<Self, BattleError> {
+        let team_2v2 = team_2v2 && tank_count == 4;
         let mut rng = SplitMix64::new(seed);
-        let (maze, spawns) = Self::generate_round(tank_count, fixed_maze, &mut rng)?;
-        Self::from_round(maze, options, &spawns, fixed_maze, rng)
+        let (maze, spawns) = Self::generate_round_with_policy(
+            tank_count,
+            fixed_maze,
+            spread_spawns,
+            team_2v2,
+            &mut rng,
+        )?;
+        let mut battle = Self::from_round(maze, options, &spawns, fixed_maze, rng)?;
+        battle.spread_spawns = spread_spawns;
+        battle.team_2v2 = team_2v2;
+        Ok(battle)
     }
 
     fn from_round(
@@ -330,6 +369,8 @@ impl Battle {
             phase: Self::initial_phase(tanks.len()),
             scores: [0; MAX_TANKS],
             fixed_maze,
+            spread_spawns: false,
+            team_2v2: false,
             rng,
             tanks,
             bullets: Vec::new(),
@@ -379,9 +420,11 @@ impl Battle {
         Ok(tanks)
     }
 
-    fn generate_round(
+    fn generate_round_with_policy(
         tank_count: usize,
         fixed_maze: Option<MazeOptions>,
+        spread_spawns: bool,
+        team_2v2: bool,
         rng: &mut SplitMix64,
     ) -> Result<(Maze, Vec<TankPose>), BattleError> {
         Self::validate_tank_count(tank_count)?;
@@ -416,6 +459,14 @@ impl Battle {
                     }
                     continue;
                 }
+                if team_2v2 && tank_count == 4 {
+                    let spawns = Self::pick_team_2v2_spawns(&maze, &available, rng);
+                    return Ok((maze, spawns));
+                }
+                if spread_spawns && tank_count >= 2 {
+                    let spawns = Self::pick_spread_spawns(&maze, &available, tank_count, rng);
+                    return Ok((maze, spawns));
+                }
                 let mut spawns = Vec::with_capacity(tank_count);
                 for _ in 0..tank_count {
                     let index = rng.rand_int(available.len() as u32) as usize;
@@ -429,10 +480,141 @@ impl Battle {
         Err(BattleError::SpawnAreaTooSmall)
     }
 
+    /// 贪心最远 BFS 距离分散采样，彻底避免 4~8 人出生贴脸。
+    fn pick_spread_spawns(
+        maze: &Maze,
+        available: &[Cell],
+        tank_count: usize,
+        rng: &mut SplitMix64,
+    ) -> Vec<TankPose> {
+        let mut chosen: Vec<Cell> = Vec::with_capacity(tank_count);
+        let mut fields = Vec::with_capacity(tank_count);
+
+        let first_idx = rng.rand_int(available.len() as u32) as usize;
+        let first_cell = available[first_idx];
+        chosen.push(first_cell);
+        if let Some(df) = maze.distances_from(first_cell) {
+            fields.push(df);
+        }
+
+        while chosen.len() < tank_count {
+            let mut best_cell = available[0];
+            let mut best_score = -1.0_f64;
+            let mut tie_count = 0u32;
+            for &cand in available {
+                if chosen.contains(&cand) {
+                    continue;
+                }
+                let min_bfs = fields
+                    .iter()
+                    .filter_map(|df| df.distance_to(cand))
+                    .fold(f64::INFINITY, f64::min);
+                let min_euclid = chosen
+                    .iter()
+                    .map(|c| {
+                        let dx = f64::from(cand.x) - f64::from(c.x);
+                        let dy = f64::from(cand.y) - f64::from(c.y);
+                        crate::det_math::hypot(dx, dy)
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                let score = if min_bfs.is_finite() {
+                    min_bfs * 100.0 + min_euclid * 10.0
+                } else {
+                    min_euclid * 10.0
+                };
+                if score > best_score + 1e-6 {
+                    best_score = score;
+                    best_cell = cand;
+                    tie_count = 1;
+                } else if (score - best_score).abs() <= 1e-6 {
+                    tie_count += 1;
+                    if rng.rand_int(tie_count) == 0 {
+                        best_cell = cand;
+                    }
+                }
+            }
+            chosen.push(best_cell);
+            if let Some(df) = maze.distances_from(best_cell) {
+                fields.push(df);
+            }
+        }
+
+        chosen
+            .into_iter()
+            .map(|cell| {
+                let pos = maze.cell_center(cell).expect("连通分量中的格子必然有效");
+                TankPose::new(pos, rng.rand_01() * 360.0)
+            })
+            .collect()
+    }
+
+    /// 2v2 团队左右分边出生：红队 (0, 1) 落左半区上下错开，蓝队 (2, 3) 落右半区上下错开。
+    fn pick_team_2v2_spawns(
+        maze: &Maze,
+        available: &[Cell],
+        rng: &mut SplitMix64,
+    ) -> Vec<TankPose> {
+        let (w, _h) = maze.dimensions();
+        let left_max_x = (w / 3).max(1).min(w.saturating_sub(1));
+        let right_min_x = w.saturating_sub(1).saturating_sub((w / 3).max(1));
+
+        let left_pool: Vec<Cell> = available.iter().copied().filter(|c| c.x <= left_max_x).collect();
+        let right_pool: Vec<Cell> = available
+            .iter()
+            .copied()
+            .filter(|c| c.x >= right_min_x)
+            .collect();
+
+        if left_pool.len() < 2 || right_pool.len() < 2 {
+            return Self::pick_spread_spawns(maze, available, 4, rng);
+        }
+
+        let pick_far_pair = |pool: &[Cell], rng: &mut SplitMix64| -> (Cell, Cell) {
+            let a = pool[rng.rand_int(pool.len() as u32) as usize];
+            let df_a = maze.distances_from(a);
+            let mut b = pool[0];
+            let mut best = -1.0_f64;
+            for &cand in pool {
+                if cand == a {
+                    continue;
+                }
+                let d_bfs = df_a.as_ref().and_then(|df| df.distance_to(cand)).unwrap_or(0.0);
+                let dy = (f64::from(cand.y) - f64::from(a.y)).abs();
+                let score = d_bfs * 10.0 + dy * 15.0;
+                if score > best {
+                    best = score;
+                    b = cand;
+                }
+            }
+            (a, b)
+        };
+
+        let (r0, r1) = pick_far_pair(&left_pool, rng);
+        let (b0, b1) = pick_far_pair(&right_pool, rng);
+        let red_angles = [60.0, 90.0, 120.0];
+        let blue_angles = [240.0, 270.0, 300.0];
+        let to_pose = |cell: Cell, angles: [f64; 3], rng: &mut SplitMix64| {
+            let pos = maze.cell_center(cell).expect("连通分量中的格子必然有效");
+            TankPose::new(pos, angles[rng.rand_int(3) as usize])
+        };
+        vec![
+            to_pose(r0, red_angles, rng),
+            to_pose(r1, red_angles, rng),
+            to_pose(b0, blue_angles, rng),
+            to_pose(b1, blue_angles, rng),
+        ]
+    }
+
     /// 重开一个随机回合并保留比分。调用成功后仍处于当前逻辑 tick。
     pub fn restart_round(&mut self) -> Result<(), BattleError> {
         let mut rng = self.rng.clone();
-        let (maze, spawns) = Self::generate_round(self.tanks.len(), self.fixed_maze, &mut rng)?;
+        let (maze, spawns) = Self::generate_round_with_policy(
+            self.tanks.len(),
+            self.fixed_maze,
+            self.spread_spawns,
+            self.team_2v2,
+            &mut rng,
+        )?;
         let tanks = Self::spawn_tanks(&maze, &spawns)?;
         self.special = SpecialWeapons::new(tanks.len());
         self.crates.reset_round(&maze, &tanks);
@@ -444,6 +626,37 @@ impl Battle {
         self.round_number += 1;
         self.rng = rng;
         Ok(())
+    }
+
+    pub const fn spread_spawns(&self) -> bool {
+        self.spread_spawns
+    }
+
+    pub fn set_spread_spawns(&mut self, enabled: bool) {
+        self.spread_spawns = enabled;
+    }
+
+    pub const fn is_team_2v2(&self) -> bool {
+        self.team_2v2 && self.tanks.len() == 4
+    }
+
+    pub fn set_team_2v2(&mut self, enabled: bool) {
+        self.team_2v2 = enabled && self.tanks.len() == 4;
+    }
+
+    pub fn set_fixed_maze(&mut self, fixed_maze: Option<MazeOptions>) {
+        self.fixed_maze = fixed_maze;
+    }
+
+    /// 返回坦克所属阵营：`Some(0)` 红队 / `Some(1)` 蓝队；FFA 混战返回 `None`。
+    pub fn team_of(&self, id: TankId) -> Option<u8> {
+        if self.is_team_2v2() {
+            Some(u8::from(id >= 2))
+        } else if self.tanks.len() == 6 {
+            Some(u8::from(id >= 3))
+        } else {
+            None
+        }
     }
 
     pub const fn tick(&self) -> u64 {
@@ -580,18 +793,20 @@ impl Battle {
     }
 
     fn advance_phase(&mut self, tank_destroyed: bool) -> Result<(), BattleError> {
+        let is_2v2 = self.is_team_2v2();
         let is_3v3 = self.tanks.len() == 6;
+        let team_split = if is_2v2 { 2 } else { 3 };
         let red_alive = self
             .tanks
             .iter()
-            .filter(|tank| tank.id() < 3 && tank.is_alive())
+            .filter(|tank| tank.id() < team_split && tank.is_alive())
             .count();
         let blue_alive = self
             .tanks
             .iter()
-            .filter(|tank| tank.id() >= 3 && tank.is_alive())
+            .filter(|tank| tank.id() >= team_split && tank.is_alive())
             .count();
-        let round_ended = if is_3v3 {
+        let round_ended = if is_2v2 || is_3v3 {
             red_alive == 0 || blue_alive == 0
         } else {
             self.tanks.iter().filter(|tank| tank.is_alive()).count() <= 1
@@ -607,11 +822,11 @@ impl Battle {
             }
             RoundPhase::Playing => RoundPhase::Playing,
             RoundPhase::Aftermath { ticks_left: 1 } => {
-                if is_3v3 {
+                if is_2v2 || is_3v3 {
                     if red_alive > 0 && blue_alive == 0 {
                         self.scores[0] += 1;
                     } else if blue_alive > 0 && red_alive == 0 {
-                        self.scores[3] += 1;
+                        self.scores[team_split] += 1;
                     }
                 } else {
                     let mut survivors = self.tanks.iter().filter(|tank| tank.is_alive());

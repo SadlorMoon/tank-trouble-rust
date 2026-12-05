@@ -169,6 +169,7 @@ struct HudContent {
     multi_players: Vec<Player>,
     max_bullets: usize,
     is_3v3: bool,
+    is_2v2: bool,
     laika: Option<LaikaStatus>,
     round: u64,
     phase: Phase,
@@ -207,6 +208,7 @@ impl HudState {
         let mut multi_players = Vec::new();
         let count = snapshot.tanks().len();
         let is_3v3 = count == 6;
+        let is_2v2 = snapshot.is_team_2v2();
         let is_multi = count > 3 && !is_3v3;
         if is_3v3 {
             let red_alive = snapshot
@@ -333,6 +335,7 @@ impl HudState {
                 multi_players,
                 max_bullets: DEFAULT_MAX_BULLETS,
                 is_3v3,
+                is_2v2,
                 laika,
                 round: snapshot.round_number(),
                 phase,
@@ -532,7 +535,7 @@ impl Canvas<'_> {
         let compact = count > 5;
         for (idx, player) in state.multi_players.iter().enumerate() {
             let x = margin + idx as f32 * (card_w + gap);
-            let accent = TankColors::player(player.id, false).turret;
+            let accent = TankColors::player_for_mode(player.id, count, state.is_2v2, false).turret;
             let bg = if player.alive { 0xF3F4F6 } else { 0xEAECEF };
             self.rectangle(x, 4.0, card_w, 51.0, bg);
             self.rectangle(x, 4.0, 3.0, 51.0, accent);

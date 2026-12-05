@@ -56,10 +56,39 @@ pub struct ReplayBarState {
     pub takeover_origin_tick: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LabelMode {
+    /// Compact translucent 1-line `[● Name ●●●●●]` that auto-fades in close combat (thoughts shown on bottom cards).
+    #[default]
+    CompactAutoFade,
+    /// Shows 2nd-line thought above tank when safe, auto-collapses thought & fades when close to enemy or bullets!
+    FullAutoFade,
+    /// Hides all overhead labels (thoughts still live on bottom score cards).
+    Hidden,
+}
+
+impl LabelMode {
+    pub fn cycle(&mut self) {
+        *self = match self {
+            Self::CompactAutoFade => Self::FullAutoFade,
+            Self::FullAutoFade => Self::Hidden,
+            Self::Hidden => Self::CompactAutoFade,
+        };
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::CompactAutoFade => "精简",
+            Self::FullAutoFade => "气泡",
+            Self::Hidden => "关",
+        }
+    }
+}
+
 /// Overlay state passed into `Frame::render_with_spectator`.
 #[derive(Clone, Debug, Default)]
 pub struct SpectatorOverlay {
-    pub show_labels: bool,
+    pub label_mode: LabelMode,
     pub show_trails: bool,
     pub show_kill_feed: bool,
     pub names: Vec<String>,
@@ -73,7 +102,11 @@ impl SpectatorOverlay {
     pub fn new(names: Vec<String>, show_labels: bool) -> Self {
         let count = names.len();
         Self {
-            show_labels,
+            label_mode: if show_labels {
+                LabelMode::CompactAutoFade
+            } else {
+                LabelMode::Hidden
+            },
             show_trails: false,
             show_kill_feed: true,
             names,
@@ -380,12 +413,13 @@ pub fn draw_trails(
         return;
     }
     let count = snapshot.tanks().len();
+    let is_2v2 = snapshot.is_team_2v2();
     let unit = (snapshot.scale() / 50.0) as f32;
     for (id, trail) in overlay.trails.iter().enumerate() {
         if trail.is_empty() {
             continue;
         }
-        let rgb = team_accent_color(id, count, laika);
+        let rgb = team_accent_color(id, count, is_2v2, laika);
         let len = trail.len() as f32;
         for (idx, pos) in trail.iter().enumerate() {
             let t = (idx as f32 + 1.0) / len;
@@ -419,8 +453,9 @@ pub fn draw_overlay(
 ) {
     let snapshot = frame.snapshot;
     let count = snapshot.tanks().len();
+    let is_2v2 = snapshot.is_team_2v2();
 
-    if count > 3 && count != 6 {
+    if count >= 2 && count != 6 {
         draw_multi_tank_score_strip(
             scene,
             font,
@@ -431,7 +466,7 @@ pub fn draw_overlay(
         );
     }
 
-    if overlay.show_labels {
+    if overlay.label_mode != LabelMode::Hidden {
         draw_overhead_labels(
             scene,
             font,
@@ -444,7 +479,7 @@ pub fn draw_overlay(
     }
 
     if overlay.show_kill_feed && !overlay.kill_feed.is_empty() {
-        draw_kill_feed(scene, font, stage_transform, overlay, count, laika);
+        draw_kill_feed(scene, font, stage_transform, overlay, count, is_2v2, laika);
     }
 
     if let Some(bar) = overlay.replay_bar.as_ref() {
@@ -544,6 +579,50 @@ fn resolve_overhead_label_overlaps(rects: &mut [LabelRect], min_y: f32, max_bott
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn compute_label_fade(
+    frame: RenderFrame<'_>,
+    origin: Point,
+    tank_id: TankId,
+    tank_pos: Point,
+    label_cx: f32,
+    label_cy: f32,
+    scale: f32,
+) -> bool {
+    let snapshot = frame.snapshot;
+    let my_team = snapshot.team_of(tank_id);
+    let mut min_enemy_dist = f32::INFINITY;
+    let mut min_ally_dist = f32::INFINITY;
+    for other in snapshot.tanks().iter().filter(|o| o.alive && o.id != tank_id) {
+        let op = frame.tank_pose(other.id, other.pose).position;
+        let dist = ((op.x - tank_pos.x) as f32).hypot((op.y - tank_pos.y) as f32);
+        let is_teammate = my_team.is_some() && my_team == snapshot.team_of(other.id);
+        if is_teammate {
+            min_ally_dist = min_ally_dist.min(dist);
+        } else {
+            min_enemy_dist = min_enemy_dist.min(dist);
+        }
+    }
+    let combat_close = min_enemy_dist < 2.4 * scale || min_ally_dist < 1.1 * scale;
+    if combat_close {
+        return true;
+    }
+
+    let bullet_thresh_sq = (1.25 * scale) * (1.25 * scale);
+    let bullet_near = snapshot.bullets().iter().enumerate().any(|(i, b)| {
+        let bp = frame.bullet_position(i, b.position);
+        let dx = (bp.x + origin.x) as f32 - label_cx;
+        let dy = (bp.y + origin.y) as f32 - label_cy;
+        dx * dx + dy * dy < bullet_thresh_sq
+    }) || snapshot.projectiles().iter().enumerate().any(|(i, &p)| {
+        let pp = frame.projectile(i, p).position;
+        let dx = (pp.x + origin.x) as f32 - label_cx;
+        let dy = (pp.y + origin.y) as f32 - label_cy;
+        dx * dx + dy * dy < bullet_thresh_sq
+    });
+    bullet_near
+}
+
 fn draw_overhead_labels(
     scene: &mut Pixmap,
     font: &mut SpectatorFont,
@@ -561,24 +640,48 @@ fn draw_overhead_labels(
         live_bullets: usize,
         mines_left: u32,
         pips_w: f32,
+        pip_radius: f32,
+        pip_step: f32,
         is_you: bool,
         accent: u32,
         pad_x: f32,
         dot_pad: f32,
+        dot_r: f32,
         header_size: f32,
         thought_size: f32,
+        bg_alpha: u8,
+        border_alpha: u8,
+        text_alpha: u8,
+        thought_alpha: u8,
+        pips_alpha: u8,
+        dot_alpha: u8,
     }
 
     let snapshot = frame.snapshot;
     let count = snapshot.tanks().len();
+    let is_2v2 = snapshot.is_team_2v2();
     let scale = snapshot.scale() as f32;
     let takeover_slot = overlay.replay_bar.as_ref().and_then(|b| b.takeover_slot);
+    let mode = overlay.label_mode;
+    if mode == LabelMode::Hidden {
+        return;
+    }
 
     let mut labels: Vec<PreparedLabel<'_>> = Vec::with_capacity(count);
     for tank in snapshot.tanks().iter().filter(|t| t.alive) {
         let pose = frame.tank_pose(tank.id, tank.pose);
         let cx = (pose.position.x + origin.x) as f32;
-        let base_y = (pose.position.y + origin.y) as f32 - scale * 0.56;
+        let base_y = (pose.position.y + origin.y) as f32 - scale * 0.58;
+        let fade = compute_label_fade(
+            frame,
+            origin,
+            tank.id,
+            pose.position,
+            cx,
+            base_y - 8.0,
+            scale,
+        );
+
         let name = overlay.tank_name(tank.id);
         let weapon_tag = short_weapon_tag(tank.weapon);
         let is_you = takeover_slot == Some(tank.id);
@@ -595,28 +698,104 @@ fn draw_overhead_labels(
             format!("{name} [{weapon_tag}]")
         };
 
-        let thought = overlay
+        let raw_thought = overlay
             .thoughts
             .get(tank.id)
             .and_then(Option::as_deref)
             .filter(|s| !s.is_empty());
 
-        let header_size = 8.5_f32;
-        let thought_size = 7.2_f32;
+        let (
+            thought,
+            header_size,
+            thought_size,
+            pad_x,
+            dot_pad,
+            dot_r,
+            pip_gap,
+            pip_radius,
+            pip_step,
+            pill_h,
+            bg_alpha,
+            border_alpha,
+            text_alpha,
+            thought_alpha,
+            pips_alpha,
+            dot_alpha,
+        ) = match mode {
+            LabelMode::CompactAutoFade => {
+                let (bg_a, border_a, text_a, pips_a, dot_a) = if fade {
+                    (42, 55, 130, 140, 140)
+                } else {
+                    (110, 125, 230, 235, 235)
+                };
+                (
+                    None,
+                    7.6_f32,
+                    7.0_f32,
+                    3.5_f32,
+                    7.2_f32,
+                    2.0_f32,
+                    3.8_f32,
+                    1.65_f32,
+                    4.3_f32,
+                    11.2_f32,
+                    bg_a,
+                    border_a,
+                    text_a,
+                    0_u8,
+                    pips_a,
+                    dot_a,
+                )
+            }
+            LabelMode::FullAutoFade if fade => (
+                None,
+                7.6_f32,
+                7.0_f32,
+                3.5_f32,
+                7.2_f32,
+                2.0_f32,
+                3.8_f32,
+                1.65_f32,
+                4.3_f32,
+                11.2_f32,
+                48,
+                58,
+                135,
+                0_u8,
+                145,
+                145,
+            ),
+            LabelMode::FullAutoFade => (
+                raw_thought,
+                8.2_f32,
+                7.0_f32,
+                4.5_f32,
+                8.4_f32,
+                2.2_f32,
+                4.5_f32,
+                1.85_f32,
+                4.8_f32,
+                if raw_thought.is_some() { 20.4 } else { 12.2 },
+                145,
+                155,
+                235,
+                220,
+                240,
+                245,
+            ),
+            LabelMode::Hidden => unreachable!(),
+        };
+
         let header_w = font.measure(&header, header_size);
         let thought_w = thought.map_or(0.0, |t| font.measure(t, thought_size));
-        let dot_pad = 9.0;
-        let pad_x = 5.0;
-        let pips_w = overhead_pips_width(tank.weapon);
-        let pip_gap = 5.0;
+        let pips_w = overhead_pips_width(tank.weapon, pip_radius, pip_step);
         let pill_w = (header_w + dot_pad + pip_gap + pips_w).max(thought_w) + pad_x * 2.0;
-        let pill_h = if thought.is_some() { 21.5 } else { 13.0 };
 
         let x = (cx - pill_w / 2.0)
             .clamp(LABEL_MARGIN, (STAGE_W - pill_w - LABEL_MARGIN).max(LABEL_MARGIN));
         let y = (base_y - pill_h)
             .clamp(LABEL_MARGIN, (ARENA_H - pill_h - LABEL_MARGIN).max(LABEL_MARGIN));
-        let accent = team_accent_color(tank.id, count, laika);
+        let accent = team_accent_color(tank.id, count, is_2v2, laika);
 
         labels.push(PreparedLabel {
             rect: LabelRect {
@@ -632,12 +811,21 @@ fn draw_overhead_labels(
             live_bullets: tank.live_bullets,
             mines_left: tank.mines_left,
             pips_w,
+            pip_radius,
+            pip_step,
             is_you,
             accent,
             pad_x,
             dot_pad,
+            dot_r,
             header_size,
             thought_size,
+            bg_alpha,
+            border_alpha,
+            text_alpha,
+            thought_alpha,
+            pips_alpha,
+            dot_alpha,
         });
     }
 
@@ -657,7 +845,17 @@ fn draw_overhead_labels(
         let bg_rgb = if label.is_you { 0xFFF9E6 } else { 0xFAFBFD };
         let border_rgb = if label.is_you { 0xE67E22 } else { 0xB8C0CC };
 
-        fill_rounded_rect(scene, world_transform, x, y, pill_w, pill_h, 3.0, bg_rgb, 218);
+        fill_rounded_rect(
+            scene,
+            world_transform,
+            x,
+            y,
+            pill_w,
+            pill_h,
+            2.6,
+            bg_rgb,
+            label.bg_alpha,
+        );
         stroke_rounded_rect(
             scene,
             world_transform,
@@ -665,17 +863,22 @@ fn draw_overhead_labels(
             y,
             pill_w,
             pill_h,
-            3.0,
+            2.6,
             border_rgb,
-            230,
-            if label.is_you { 1.3 } else { 0.85 },
+            label.border_alpha,
+            if label.is_you { 1.15 } else { 0.75 },
         );
 
+        let header_mid_y = y + if label.thought.is_some() { 6.1 } else { pill_h * 0.5 };
         // Crisp team dot next to name
-        if let Some(dot) = PathBuilder::from_circle(x + label.pad_x + 2.6, y + 6.5, 2.4) {
+        if let Some(dot) = PathBuilder::from_circle(
+            x + label.pad_x + label.dot_r,
+            header_mid_y,
+            label.dot_r,
+        ) {
             scene.fill_path(
                 &dot,
-                &paint(label.accent, 255),
+                &paint(label.accent, label.dot_alpha),
                 FillRule::Winding,
                 world_transform,
                 None,
@@ -685,11 +888,14 @@ fn draw_overhead_labels(
         font.draw_text(
             scene,
             world_transform,
-            (x + label.pad_x + label.dot_pad - 1.5, y + 9.4),
+            (
+                x + label.pad_x + label.dot_pad - 1.0,
+                header_mid_y + label.header_size * 0.34,
+            ),
             label.header_size,
             &label.header,
             0x20242B,
-            245,
+            label.text_alpha,
         );
 
         // Right-aligned mini ammo pips on the header row
@@ -698,36 +904,41 @@ fn draw_overhead_labels(
             scene,
             world_transform,
             pips_left_x,
-            y + 6.5,
+            header_mid_y,
             label.weapon,
             label.live_bullets,
             label.mines_left,
             true,
             label.accent,
-            2.0,
-            5.2,
+            label.pip_radius,
+            label.pip_step,
+            label.pips_alpha,
         );
 
         if let Some(th) = label.thought {
             font.draw_text(
                 scene,
                 world_transform,
-                (x + label.pad_x, y + 18.2),
+                (x + label.pad_x, y + 17.5),
                 label.thought_size,
                 th,
-                0x5A6474,
-                235,
+                0x475467,
+                label.thought_alpha,
             );
         }
     }
 }
 
-fn overhead_pips_width(weapon: WeaponKind) -> f32 {
+fn overhead_pips_width(weapon: WeaponKind, radius: f32, step: f32) -> f32 {
     match weapon {
-        WeaponKind::Bullet => 4.0 * 5.2 + 4.0,
-        WeaponKind::Mine => 2.0 * 5.2 + 4.0,
-        _ => 6.4,
+        WeaponKind::Bullet => 4.0 * step + radius * 2.0,
+        WeaponKind::Mine => 2.0 * step + radius * 2.0,
+        _ => radius * 2.0 + 2.2,
     }
+}
+
+fn scale_alpha(base: u8, opacity: u8) -> u8 {
+    ((u16::from(base) * u16::from(opacity) + 127) / 255) as u8
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -743,15 +954,17 @@ fn draw_mini_ammo_pips(
     accent: u32,
     radius: f32,
     step: f32,
+    opacity: u8,
 ) {
     let ring_stroke = Stroke {
-        width: 1.1,
+        width: 1.05,
         ..Stroke::default()
     };
     let subtle_border = Stroke {
         width: 0.55,
         ..Stroke::default()
     };
+    let a = |base: u8| scale_alpha(base, opacity);
     match weapon {
         WeaponKind::Bullet => {
             const MAX_BULLETS: usize = 5;
@@ -762,24 +975,24 @@ fn draw_mini_ammo_pips(
                 let cx = left_x + radius + i as f32 * step;
                 if !alive {
                     if let Some(c) = PathBuilder::from_circle(cx, center_y, radius) {
-                        scene.fill_path(&c, &paint(0xE8EBF0, 220), FillRule::Winding, transform, None);
+                        scene.fill_path(&c, &paint(0xE8EBF0, a(220)), FillRule::Winding, transform, None);
                     }
                     if let Some(c) = PathBuilder::from_circle(cx, center_y, (radius - 0.15).max(0.5)) {
-                        scene.stroke_path(&c, &paint(0xA8B0BC, 210), &ring_stroke, transform, None);
+                        scene.stroke_path(&c, &paint(0xA8B0BC, a(210)), &ring_stroke, transform, None);
                     }
                 } else if i < ready {
                     if let Some(c) = PathBuilder::from_circle(cx, center_y, radius) {
-                        scene.fill_path(&c, &paint(accent, 255), FillRule::Winding, transform, None);
-                        scene.stroke_path(&c, &paint(0x1E232B, 60), &subtle_border, transform, None);
+                        scene.fill_path(&c, &paint(accent, a(255)), FillRule::Winding, transform, None);
+                        scene.stroke_path(&c, &paint(0x1E232B, a(60)), &subtle_border, transform, None);
                     }
                 } else {
                     let ring_rgb = if empty { 0xE04F16 } else { accent };
                     let fill_alpha = if empty { 48 } else { 32 };
                     if let Some(c) = PathBuilder::from_circle(cx, center_y, radius) {
-                        scene.fill_path(&c, &paint(ring_rgb, fill_alpha), FillRule::Winding, transform, None);
+                        scene.fill_path(&c, &paint(ring_rgb, a(fill_alpha)), FillRule::Winding, transform, None);
                     }
                     if let Some(c) = PathBuilder::from_circle(cx, center_y, (radius - 0.12).max(0.5)) {
-                        scene.stroke_path(&c, &paint(ring_rgb, 245), &ring_stroke, transform, None);
+                        scene.stroke_path(&c, &paint(ring_rgb, a(245)), &ring_stroke, transform, None);
                     }
                 }
             }
@@ -791,22 +1004,22 @@ fn draw_mini_ammo_pips(
                 let cx = left_x + radius + i as f32 * step;
                 if !alive {
                     if let Some(c) = PathBuilder::from_circle(cx, center_y, radius) {
-                        scene.fill_path(&c, &paint(0xE8EBF0, 220), FillRule::Winding, transform, None);
+                        scene.fill_path(&c, &paint(0xE8EBF0, a(220)), FillRule::Winding, transform, None);
                     }
                     if let Some(c) = PathBuilder::from_circle(cx, center_y, (radius - 0.15).max(0.5)) {
-                        scene.stroke_path(&c, &paint(0xA8B0BC, 210), &ring_stroke, transform, None);
+                        scene.stroke_path(&c, &paint(0xA8B0BC, a(210)), &ring_stroke, transform, None);
                     }
                 } else if i < left {
                     if let Some(c) = PathBuilder::from_circle(cx, center_y, radius) {
-                        scene.fill_path(&c, &paint(accent, 255), FillRule::Winding, transform, None);
-                        scene.stroke_path(&c, &paint(0x1E232B, 60), &subtle_border, transform, None);
+                        scene.fill_path(&c, &paint(accent, a(255)), FillRule::Winding, transform, None);
+                        scene.stroke_path(&c, &paint(0x1E232B, a(60)), &subtle_border, transform, None);
                     }
                 } else {
                     if let Some(c) = PathBuilder::from_circle(cx, center_y, radius) {
-                        scene.fill_path(&c, &paint(accent, 30), FillRule::Winding, transform, None);
+                        scene.fill_path(&c, &paint(accent, a(30)), FillRule::Winding, transform, None);
                     }
                     if let Some(c) = PathBuilder::from_circle(cx, center_y, (radius - 0.12).max(0.5)) {
-                        scene.stroke_path(&c, &paint(accent, 240), &ring_stroke, transform, None);
+                        scene.stroke_path(&c, &paint(accent, a(240)), &ring_stroke, transform, None);
                     }
                 }
             }
@@ -815,35 +1028,35 @@ fn draw_mini_ammo_pips(
             let cx = left_x + radius + 1.1;
             if !alive {
                 if let Some(c) = PathBuilder::from_circle(cx, center_y, radius) {
-                    scene.fill_path(&c, &paint(0xE8EBF0, 220), FillRule::Winding, transform, None);
+                    scene.fill_path(&c, &paint(0xE8EBF0, a(220)), FillRule::Winding, transform, None);
                 }
                 if let Some(c) = PathBuilder::from_circle(cx, center_y, (radius - 0.15).max(0.5)) {
-                    scene.stroke_path(&c, &paint(0xA8B0BC, 210), &ring_stroke, transform, None);
+                    scene.stroke_path(&c, &paint(0xA8B0BC, a(210)), &ring_stroke, transform, None);
                 }
             } else if live_bullets == 0 {
                 if let Some(glow) = PathBuilder::from_circle(cx, center_y, radius + 1.2) {
-                    scene.fill_path(&glow, &paint(accent, 75), FillRule::Winding, transform, None);
+                    scene.fill_path(&glow, &paint(accent, a(75)), FillRule::Winding, transform, None);
                 }
                 if let Some(core) = PathBuilder::from_circle(cx, center_y, radius + 0.1) {
-                    scene.fill_path(&core, &paint(accent, 255), FillRule::Winding, transform, None);
+                    scene.fill_path(&core, &paint(accent, a(255)), FillRule::Winding, transform, None);
                 }
                 if let Some(glint) = PathBuilder::from_circle(cx - 0.5, center_y - 0.5, 0.65) {
-                    scene.fill_path(&glint, &paint(0xFFFFFF, 185), FillRule::Winding, transform, None);
+                    scene.fill_path(&glint, &paint(0xFFFFFF, a(185)), FillRule::Winding, transform, None);
                 }
             } else {
                 if let Some(c) = PathBuilder::from_circle(cx, center_y, radius) {
-                    scene.fill_path(&c, &paint(accent, 36), FillRule::Winding, transform, None);
+                    scene.fill_path(&c, &paint(accent, a(36)), FillRule::Winding, transform, None);
                 }
                 if let Some(c) = PathBuilder::from_circle(cx, center_y, (radius - 0.1).max(0.5)) {
-                    scene.stroke_path(&c, &paint(accent, 245), &ring_stroke, transform, None);
+                    scene.stroke_path(&c, &paint(accent, a(245)), &ring_stroke, transform, None);
                 }
             }
         }
     }
 }
 
-/// Draws sleek compact bottom cards for 4P–8P Cricket & Replay matches with real bot names,
-/// team accent bars, scores, weapon/equipment tags, and visual 5-pip ammo magazines.
+/// Draws sleek compact bottom cards for 2P–8P Cricket & Replay matches with real bot names,
+/// 2v2 team badges, team accent bars, scores, visual ammo magazines, and live Chinese thoughts.
 fn draw_multi_tank_score_strip(
     scene: &mut Pixmap,
     font: &mut SpectatorFont,
@@ -854,9 +1067,12 @@ fn draw_multi_tank_score_strip(
 ) {
     let tanks = snapshot.tanks();
     let count = tanks.len();
-    if count <= 3 || count == 6 {
+    if count < 2 || count == 6 {
         return;
     }
+    let is_2v2 = snapshot.is_team_2v2();
+    let red_team_score = tanks.first().map_or(0, |t| t.score);
+    let blue_team_score = tanks.get(2).map_or(0, |t| t.score);
 
     let has_replay_bar = overlay.replay_bar.is_some();
     let strip_h = if has_replay_bar {
@@ -865,7 +1081,7 @@ fn draw_multi_tank_score_strip(
         STAGE_H - ARENA_H
     };
 
-    // Clean opaque backing over the bottom HUD area (never clashes with classic 3-card HUD or replay bar)
+    // Clean opaque backing over the bottom HUD area (never clashes with classic HUD or replay bar)
     if let Some(bg) = Rect::from_xywh(0.0, ARENA_H, STAGE_W, strip_h) {
         scene.fill_rect(bg, &paint(0xFFFFFF, 255), stage_transform, None);
     }
@@ -873,8 +1089,14 @@ fn draw_multi_tank_score_strip(
         scene.fill_rect(sep, &paint(0xC0C0C0, 255), stage_transform, None);
     }
 
-    let margin_x = 8.0_f32;
-    let gap = if count <= 5 { 6.0_f32 } else { 4.0_f32 };
+    let margin_x = if count <= 3 { 10.0_f32 } else { 8.0_f32 };
+    let gap = if count <= 3 {
+        8.0_f32
+    } else if count <= 5 {
+        6.0_f32
+    } else {
+        4.0_f32
+    };
     let card_w = (STAGE_W - margin_x * 2.0 - gap * (count - 1) as f32) / count as f32;
     let card_y = ARENA_H + if has_replay_bar { 3.0 } else { 4.0 };
     let card_h = if has_replay_bar { 46.0 } else { 52.0 };
@@ -882,7 +1104,7 @@ fn draw_multi_tank_score_strip(
 
     for (idx, tank) in tanks.iter().enumerate() {
         let cx = margin_x + idx as f32 * (card_w + gap);
-        let accent = team_accent_color(tank.id, count, laika);
+        let accent = team_accent_color(tank.id, count, is_2v2, laika);
         let bg_rgb = if tank.alive { 0xF4F6F9 } else { 0xEAECEF };
         let border_rgb = if tank.alive { 0xD2D8E2 } else { 0xDCDEE3 };
 
@@ -908,8 +1130,17 @@ fn draw_multi_tank_score_strip(
             );
         }
 
-        // Row 1: real bot name (left) + score (right)
-        let score_text = tank.score.to_string();
+        // Row 1: optional 2v2 [红]/[蓝] badge + real bot name (left) + score (right)
+        let shown_score = if is_2v2 {
+            if tank.id < 2 {
+                red_team_score
+            } else {
+                blue_team_score
+            }
+        } else {
+            tank.score
+        };
+        let score_text = shown_score.to_string();
         let score_size = if compact { 11.5 } else { 14.5 };
         let score_w = font.measure(&score_text, score_size);
         let score_x = cx + card_w - 5.5 - score_w;
@@ -927,23 +1158,32 @@ fn draw_multi_tank_score_strip(
             255,
         );
 
-        let name_size = if compact { 8.3 } else { 9.8 };
-        let max_name_w = (score_x - (cx + 7.0) - 4.0).max(20.0);
-        let mut display_name = overlay.tank_name(tank.id);
-        if font.measure(&display_name, name_size) > max_name_w {
-            let max_chars = if compact { 7 } else { 12 };
-            display_name = truncate_chars(&display_name, max_chars);
-            while display_name.chars().count() > 2
-                && font.measure(&display_name, name_size) > max_name_w
-            {
-                let n = display_name.chars().count().saturating_sub(2);
-                display_name = truncate_chars(&overlay.tank_name(tank.id), n.max(2));
-            }
+        let name_size = if compact { 8.3 } else { 9.6 };
+        let name_baseline = card_y + if compact { 12.8 } else { 14.5 };
+        let mut name_x = cx + 7.0;
+        if is_2v2 {
+            let (badge, badge_rgb) = if tank.id < 2 {
+                ("[红]", 0xC81616)
+            } else {
+                ("[蓝]", 0x1445D6)
+            };
+            font.draw_text(
+                scene,
+                stage_transform,
+                (name_x, name_baseline),
+                name_size - 0.6,
+                badge,
+                if tank.alive { badge_rgb } else { 0x7A8290 },
+                255,
+            );
+            name_x += font.measure(badge, name_size - 0.6) + 2.5;
         }
+        let max_name_w = (score_x - name_x - 4.0).max(18.0);
+        let display_name = fit_text_width(font, &overlay.tank_name(tank.id), name_size, max_name_w);
         font.draw_text(
             scene,
             stage_transform,
-            (cx + 7.0, card_y + if compact { 12.8 } else { 14.5 }),
+            (name_x, name_baseline),
             name_size,
             &display_name,
             if tank.alive { 0x1E232B } else { 0x7A8290 },
@@ -951,9 +1191,9 @@ fn draw_multi_tank_score_strip(
         );
 
         // Row 2: visual ammo/mine/special pips + crisp count status
-        let pip_r = if compact { 1.85 } else { 2.25 };
-        let pip_step = if compact { 4.8 } else { 5.8 };
-        let pip_y = card_y + card_h * 0.56;
+        let pip_r = if compact { 1.85 } else { 2.2 };
+        let pip_step = if compact { 4.8 } else { 5.6 };
+        let pip_y = card_y + card_h * 0.54;
         let pip_x = cx + 7.0;
         draw_mini_ammo_pips(
             scene,
@@ -967,13 +1207,10 @@ fn draw_multi_tank_score_strip(
             accent,
             pip_r,
             pip_step,
+            255,
         );
 
-        let pips_w = match tank.weapon {
-            WeaponKind::Bullet => 4.0 * pip_step + pip_r * 2.0,
-            WeaponKind::Mine => 2.0 * pip_step + pip_r * 2.0,
-            _ => pip_r * 2.0 + 2.2,
-        };
+        let pips_w = overhead_pips_width(tank.weapon, pip_r, pip_step);
         let (ammo_text, ammo_rgb) = if !tank.alive {
             ("出局".to_owned(), 0xB83227)
         } else {
@@ -998,7 +1235,7 @@ fn draw_multi_tank_score_strip(
                 }
             }
         };
-        let ammo_size = if compact { 7.6 } else { 8.4 };
+        let ammo_size = if compact { 7.6 } else { 8.2 };
         font.draw_text(
             scene,
             stage_transform,
@@ -1009,10 +1246,10 @@ fn draw_multi_tank_score_strip(
             245,
         );
 
-        // Row 3: weapon & equipment tag line
+        // Row 3: weapon/equipment + live bot Chinese thought (always visible on bottom card!)
         let equip = snapshot.equipment().iter().find_map(|eq| match eq {
-            EquipmentSnapshot::Shield { owner, .. } if *owner == tank.id => Some("护盾"),
-            EquipmentSnapshot::ElToro { owner, .. } if *owner == tank.id => Some("蛮牛"),
+            EquipmentSnapshot::Shield { owner, .. } if *owner == tank.id => Some("盾"),
+            EquipmentSnapshot::ElToro { owner, .. } if *owner == tank.id => Some("牛"),
             _ => None,
         });
         let weapon_label = match tank.weapon {
@@ -1025,19 +1262,78 @@ fn draw_multi_tank_score_strip(
             WeaponKind::DeathRay => "死光",
             WeaponKind::Mine => "地雷",
         };
-        let tag_line = match equip {
-            Some(eq) => format!("{weapon_label} · {eq}"),
-            None => weapon_label.to_owned(),
-        };
-        font.draw_text(
-            scene,
-            stage_transform,
-            (cx + 7.0, card_y + card_h - 4.5),
-            if compact { 7.2 } else { 7.8 },
-            &tag_line,
-            0x667085,
-            235,
-        );
+        let live_thought = tank
+            .alive
+            .then(|| {
+                overlay
+                    .thoughts
+                    .get(tank.id)
+                    .and_then(Option::as_deref)
+                    .filter(|s| !s.is_empty())
+            })
+            .flatten();
+
+        let row3_size = if compact { 7.1 } else { 7.7 };
+        let row3_y = card_y + card_h - 4.2;
+        let max_row3_w = (card_w - 12.0).max(20.0);
+
+        if let Some(th) = live_thought {
+            if compact {
+                let text = fit_text_width(font, th, row3_size, max_row3_w);
+                font.draw_text(
+                    scene,
+                    stage_transform,
+                    (cx + 7.0, row3_y),
+                    row3_size,
+                    &text,
+                    0x344054,
+                    245,
+                );
+            } else {
+                let prefix = match equip {
+                    Some(eq) => format!("{weapon_label}[{eq}] · "),
+                    None => format!("{weapon_label} · "),
+                };
+                let prefix_w = font.measure(&prefix, row3_size);
+                font.draw_text(
+                    scene,
+                    stage_transform,
+                    (cx + 7.0, row3_y),
+                    row3_size,
+                    &prefix,
+                    0x667085,
+                    235,
+                );
+                let rem_w = (max_row3_w - prefix_w).max(16.0);
+                let fit_thought = fit_text_width(font, th, row3_size, rem_w);
+                font.draw_text(
+                    scene,
+                    stage_transform,
+                    (cx + 7.0 + prefix_w, row3_y),
+                    row3_size,
+                    &fit_thought,
+                    0x2B3648,
+                    250,
+                );
+            }
+        } else {
+            let tag_line = match equip {
+                Some("盾") => format!("{weapon_label} · 护盾"),
+                Some("牛") => format!("{weapon_label} · 蛮牛"),
+                Some(eq) => format!("{weapon_label} · {eq}"),
+                None => weapon_label.to_owned(),
+            };
+            let fitted = fit_text_width(font, &tag_line, row3_size, max_row3_w);
+            font.draw_text(
+                scene,
+                stage_transform,
+                (cx + 7.0, row3_y),
+                row3_size,
+                &fitted,
+                if tank.alive { 0x667085 } else { 0x8A93A2 },
+                235,
+            );
+        }
     }
 
     // Live Cricket footer when replay bar is absent
@@ -1051,21 +1347,80 @@ fn draw_multi_tank_score_strip(
             RoundPhase::Frozen { .. } => "本局结算",
             RoundPhase::Reset { .. } => "准备下一局",
         };
-        let footer = format!(
-            "第 {} 局 · {count}P 混战 · {phase_label}   |   L 悬浮标   T 轨迹   K 击杀播报",
-            snapshot.round_number()
-        );
-        let footer_size = 9.2_f32;
-        let fw = font.measure(&footer, footer_size);
-        font.draw_text(
-            scene,
-            stage_transform,
-            (((STAGE_W - fw) / 2.0).max(10.0), STAGE_H - 6.5),
-            footer_size,
-            &footer,
-            0x5A6474,
-            240,
-        );
+        let label_hint = format!("L悬标:{}", overlay.label_mode.short_label());
+        let footer_size = 9.0_f32;
+        let baseline = STAGE_H - 6.3;
+
+        if is_2v2 {
+            let red_seg = format!("红队 {red_team_score}");
+            let vs_seg = " : ";
+            let blue_seg = format!("{blue_team_score} 蓝队");
+            let meta_seg = format!(
+                " · 2v2 团队战 · 第{}局 {phase_label}   |   {label_hint}   X轨迹   B乱斗",
+                snapshot.round_number()
+            );
+            let w_red = font.measure(&red_seg, footer_size);
+            let w_vs = font.measure(vs_seg, footer_size);
+            let w_blue = font.measure(&blue_seg, footer_size);
+            let w_meta = font.measure(&meta_seg, footer_size);
+            let badge_w = w_red + w_vs + w_blue + 10.0;
+            let total_w = badge_w + w_meta;
+            let start_x = ((STAGE_W - total_w) / 2.0).max(10.0);
+
+            fill_rounded_rect(
+                scene,
+                stage_transform,
+                start_x,
+                ARENA_H + 62.0,
+                badge_w,
+                14.5,
+                3.0,
+                0xEEF1F6,
+                255,
+            );
+            stroke_rounded_rect(
+                scene,
+                stage_transform,
+                start_x,
+                ARENA_H + 62.0,
+                badge_w,
+                14.5,
+                3.0,
+                0xCFD6E2,
+                255,
+                0.75,
+            );
+            let mut x = start_x + 5.0;
+            font.draw_text(scene, stage_transform, (x, baseline), footer_size, &red_seg, 0xC81616, 255);
+            x += w_red;
+            font.draw_text(scene, stage_transform, (x, baseline), footer_size, vs_seg, 0x344054, 255);
+            x += w_vs;
+            font.draw_text(scene, stage_transform, (x, baseline), footer_size, &blue_seg, 0x1445D6, 255);
+            font.draw_text(
+                scene,
+                stage_transform,
+                (start_x + badge_w, baseline),
+                footer_size,
+                &meta_seg,
+                0x5A6474,
+                245,
+            );
+        } else {
+            let footer = format!(
+                "第 {} 局 · {count}P 混战 · {phase_label}   |   {label_hint}   X轨迹   B乱斗",
+                snapshot.round_number()
+            );
+            let fw = font.measure(&footer, footer_size);
+            font.draw_text(
+                scene,
+                stage_transform,
+                (((STAGE_W - fw) / 2.0).max(10.0), baseline),
+                footer_size,
+                &footer,
+                0x5A6474,
+                240,
+            );
+        }
     }
 }
 
@@ -1075,6 +1430,7 @@ fn draw_kill_feed(
     stage_transform: Transform,
     overlay: &SpectatorOverlay,
     tank_count: usize,
+    is_2v2: bool,
     laika: bool,
 ) {
     let mut y = 10.0_f32;
@@ -1092,8 +1448,8 @@ fn draw_kill_feed(
         let border_alpha = (210.0 * fade) as u8;
         let text_alpha = (248.0 * fade) as u8;
 
-        let killer_accent = team_accent_color(entry.killer_id, tank_count, laika);
-        let victim_accent = team_accent_color(entry.victim_id, tank_count, laika);
+        let killer_accent = team_accent_color(entry.killer_id, tank_count, is_2v2, laika);
+        let victim_accent = team_accent_color(entry.victim_id, tank_count, is_2v2, laika);
 
         let badge = format!("[{}]", entry.weapon_label);
         let (card_w, layout) = if entry.is_self {
@@ -1476,7 +1832,15 @@ fn infer_weapon_tag(hit: Hit, before: &RenderSnapshot, after: &RenderSnapshot) -
         })
 }
 
-fn team_accent_color(id: usize, tank_count: usize, laika: bool) -> u32 {
+fn team_accent_color(id: usize, tank_count: usize, is_2v2: bool, laika: bool) -> u32 {
+    if is_2v2 {
+        return match id {
+            0 => 0xE61919,
+            1 => 0xFF6B35,
+            2 => 0x1A53FF,
+            _ => 0x0099CC,
+        };
+    }
     if tank_count == 6 {
         return if id < 3 { 0xE61919 } else { 0x1A53FF };
     }
@@ -1491,6 +1855,34 @@ fn team_accent_color(id: usize, tank_count: usize, laika: bool) -> u32 {
         (6, _) => 0xE62E8A,
         _ => 0xC89B00,
     }
+}
+
+fn fit_text_width(font: &mut SpectatorFont, text: &str, size: f32, max_w: f32) -> String {
+    if max_w <= 4.0 || text.is_empty() {
+        return String::new();
+    }
+    if font.measure(text, size) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let mut candidate: String = chars[..mid].iter().collect();
+        candidate.push('…');
+        if font.measure(&candidate, size) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        return String::new();
+    }
+    let mut out: String = chars[..lo].iter().collect();
+    out.push('…');
+    out
 }
 
 fn darken_for_light_bg(rgb: u32) -> u32 {
@@ -1785,7 +2177,9 @@ mod tests {
     #[test]
     fn overhead_ammo_pips_and_multi_tank_bottom_strip_render_for_4p_and_8p() {
         // 1. Verify all 8 accent colors are distinct
-        let accents: Vec<u32> = (0..8).map(|id| team_accent_color(id, 8, false)).collect();
+        let accents: Vec<u32> = (0..8)
+            .map(|id| team_accent_color(id, 8, false, false))
+            .collect();
         for (i, a) in accents.iter().enumerate() {
             for b in &accents[i + 1..] {
                 assert_ne!(a, b);
@@ -1877,6 +2271,7 @@ mod tests {
             0xE61919,
             2.0,
             5.2,
+            255,
         );
         draw_mini_ammo_pips(
             &mut pix_empty,
@@ -1890,7 +2285,191 @@ mod tests {
             0xE61919,
             2.0,
             5.2,
+            255,
         );
         assert_ne!(pix_partial.data(), pix_empty.data());
+    }
+
+    #[test]
+    fn label_mode_cycles_auto_fades_in_close_combat_and_renders_2v2_and_2p_live_thoughts() {
+        // 1. Verify LabelMode cycling and short labels
+        let mut mode = LabelMode::default();
+        assert_eq!(mode, LabelMode::CompactAutoFade);
+        assert_eq!(mode.short_label(), "精简");
+        mode.cycle();
+        assert_eq!(mode, LabelMode::FullAutoFade);
+        assert_eq!(mode.short_label(), "气泡");
+        mode.cycle();
+        assert_eq!(mode, LabelMode::Hidden);
+        assert_eq!(mode.short_label(), "关");
+        mode.cycle();
+        assert_eq!(mode, LabelMode::CompactAutoFade);
+
+        // 2. Verify 2v2 accent colors are distinct Red-family (0,1) vs Blue-family (2,3)
+        let c0 = team_accent_color(0, 4, true, false);
+        let c1 = team_accent_color(1, 4, true, false);
+        let c2 = team_accent_color(2, 4, true, false);
+        let c3 = team_accent_color(3, 4, true, false);
+        assert_eq!(c0, 0xE61919);
+        assert_eq!(c1, 0xFF6B35);
+        assert_eq!(c2, 0x1A53FF);
+        assert_eq!(c3, 0x0099CC);
+
+        // 3. Build a 2v2 configured round on 10x7 maze with live Chinese thoughts and render all 3 LabelModes
+        let options = BattleSettings::default().with_crates(tank_core::CrateSettings::new(5, 0.45));
+        let maze_opts = tank_core::MazeOptions {
+            width: 10,
+            height: 7,
+            open_dead_ends: true,
+        };
+        let battle_2v2 =
+            Battle::new_configured_round(4, options, Some(maze_opts), 0x4399, true, true).unwrap();
+        let snap_2v2 = battle_2v2.snapshot();
+        assert!(snap_2v2.is_team_2v2());
+
+        let mut overlay = SpectatorOverlay::new(
+            vec![
+                "Master4399".to_string(),
+                "Sniper".to_string(),
+                "Rusher".to_string(),
+                "Laika".to_string(),
+            ],
+            true,
+        );
+        overlay.set_thought(0, Some("反弹弹道狙击!".to_string()));
+        overlay.set_thought(1, Some("激光架点封路".to_string()));
+        overlay.set_thought(2, Some("近身强攻压制".to_string()));
+        overlay.set_thought(3, Some("锁定开火!".to_string()));
+
+        let mut frame = Frame::new().unwrap();
+        let mut rendered = Vec::new();
+        for mode in [
+            LabelMode::CompactAutoFade,
+            LabelMode::FullAutoFade,
+            LabelMode::Hidden,
+        ] {
+            overlay.label_mode = mode;
+            frame
+                .render_with_spectator(
+                    RenderFrame::still(&snap_2v2),
+                    false,
+                    None,
+                    None,
+                    Some(&overlay),
+                    (WIDTH, HEIGHT),
+                )
+                .unwrap();
+            rendered.push(frame.pixels().to_vec());
+        }
+        assert_ne!(
+            rendered[0], rendered[1],
+            "CompactAutoFade and FullAutoFade should render distinct overhead pills when safe"
+        );
+        assert_ne!(
+            rendered[0], rendered[2],
+            "CompactAutoFade and Hidden should render differently"
+        );
+
+        // 4. Verify close-quarters enemy vs teammate vs bullet proximity auto-fade helper
+        let passages: Vec<_> = (1..8)
+            .map(|x| (tank_core::Cell::new(x - 1, 0), tank_core::Cell::new(x, 0)))
+            .collect();
+        let corridor = tank_core::Maze::from_passages(8, 1, &passages).unwrap();
+        let scale = corridor.scale();
+        // Tanks 0 & 1 (far from 2 & 3), 0 & 1 are 1.5*scale apart (safe for teammates, close for enemies!)
+        let spawns = [
+            tank_core::TankPose::new(Point::new(0.5 * scale, 0.5 * scale), 90.0),
+            tank_core::TankPose::new(Point::new(2.0 * scale, 0.5 * scale), 90.0),
+            tank_core::TankPose::new(Point::new(6.0 * scale, 0.5 * scale), 270.0),
+            tank_core::TankPose::new(Point::new(7.5 * scale, 0.5 * scale), 270.0),
+        ];
+        let mut ffa_close = Battle::new(corridor.clone(), BattleSettings::default(), &spawns).unwrap();
+        let snap_ffa = ffa_close.snapshot();
+        let origin = Point::new(0.0, 0.0);
+        let p0 = snap_ffa.tanks()[0].pose.position;
+        assert!(
+            compute_label_fade(
+                RenderFrame::still(&snap_ffa),
+                origin,
+                0,
+                p0,
+                p0.x as f32,
+                (p0.y - scale * 0.58 - 8.0) as f32,
+                scale as f32,
+            ),
+            "FFA enemy at 1.5*scale (< 2.4*scale) must trigger auto-fade"
+        );
+
+        // Enable 2v2: tank 1 is now tank 0's teammate at 1.5*scale (>= 1.1*scale), enemies are >= 5.5*scale away -> NO fade!
+        ffa_close.set_team_2v2(true);
+        let snap_team = ffa_close.snapshot();
+        assert!(
+            !compute_label_fade(
+                RenderFrame::still(&snap_team),
+                origin,
+                0,
+                p0,
+                p0.x as f32,
+                (p0.y - scale * 0.58 - 8.0) as f32,
+                scale as f32,
+            ),
+            "2v2 teammate at 1.5*scale should NOT falsely trigger combat fade"
+        );
+
+        // Fire a bullet from tank 0 so a bullet is right near its label -> triggers bullet_near auto-fade!
+        ffa_close
+            .step(&[
+                TankInput {
+                    fire: true,
+                    ..TankInput::default()
+                },
+                TankInput::default(),
+                TankInput::default(),
+                TankInput::default(),
+            ])
+            .unwrap();
+        let snap_bullet = ffa_close.snapshot();
+        let p0_b = snap_bullet.tanks()[0].pose.position;
+        assert!(
+            compute_label_fade(
+                RenderFrame::still(&snap_bullet),
+                origin,
+                0,
+                p0_b,
+                p0_b.x as f32,
+                (p0_b.y - scale * 0.58 - 8.0) as f32,
+                scale as f32,
+            ),
+            "nearby bullet within 1.25*scale of label must trigger auto-fade"
+        );
+
+        // 5. Verify 2P Live Cricket bottom strip renders with live thoughts even when overhead labels are Hidden
+        let battle2 = Battle::new_random_round(2, BattleSettings::default(), None, 99).unwrap();
+        let snap2 = battle2.snapshot();
+        let mut overlay2 = SpectatorOverlay::new(
+            vec!["Master4399".to_string(), "Laika".to_string()],
+            false,
+        );
+        overlay2.set_thought(0, Some("贴墙反弹预判".to_string()));
+        overlay2.set_thought(1, Some("追击敌方".to_string()));
+        frame
+            .draw(RenderFrame::still(&snap2), false, None, (WIDTH, HEIGHT))
+            .unwrap();
+        let classic_2p = frame.pixels().to_vec();
+        frame
+            .render_with_spectator(
+                RenderFrame::still(&snap2),
+                false,
+                None,
+                None,
+                Some(&overlay2),
+                (WIDTH, HEIGHT),
+            )
+            .unwrap();
+        assert_ne!(
+            classic_2p,
+            frame.pixels(),
+            "2P spectator overlay must render bottom score strip with live thoughts even when labels are Hidden"
+        );
     }
 }

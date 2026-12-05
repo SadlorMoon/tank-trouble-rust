@@ -55,6 +55,7 @@ pub struct RenderSnapshot {
     tick: u64,
     round_number: u64,
     phase: RoundPhase,
+    team_2v2: bool,
     dimensions: (u32, u32),
     scale: f64,
     wall_thickness: f64,
@@ -80,6 +81,7 @@ impl RenderSnapshot {
             tick,
             round_number: 0,
             phase: RoundPhase::Playing,
+            team_2v2: false,
             dimensions: maze.dimensions(),
             scale: maze.scale(),
             wall_thickness: maze.wall_thickness(),
@@ -111,6 +113,7 @@ impl RenderSnapshot {
         self.tick = battle.tick();
         self.round_number = battle.round_number();
         self.phase = battle.phase();
+        self.team_2v2 = battle.is_team_2v2();
         self.dimensions = maze.dimensions();
         self.scale = maze.scale();
         self.wall_thickness = maze.wall_thickness();
@@ -209,6 +212,20 @@ impl RenderSnapshot {
 
     pub const fn reset_countdown(&self) -> u16 {
         self.phase.reset_countdown()
+    }
+
+    pub fn is_team_2v2(&self) -> bool {
+        self.team_2v2 && self.tanks.len() == 4
+    }
+
+    pub fn team_of(&self, id: TankId) -> Option<u8> {
+        if self.is_team_2v2() {
+            Some(u8::from(id >= 2))
+        } else if self.tanks.len() == 6 {
+            Some(u8::from(id >= 3))
+        } else {
+            None
+        }
     }
 
     pub const fn dimensions(&self) -> (u32, u32) {

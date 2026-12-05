@@ -7,13 +7,14 @@ echo.
 echo ====================================================================
 echo   TankTrouble Rust - Pure 4399 v4.0 Shield + Random Items Brawl
 echo   Lineup : Master4399 vs Sniper vs Rusher vs Laika (120Hz Smooth)
+echo   Arena  : 10x7 Large Maze + Spread Spawns (1080p Readable Tactical Map)
 echo   Rules  : Every tank starts with Shield + Random 4399 Weapon
 echo            2 initial crates + fast crate drops (max 5 on arena)
 echo --------------------------------------------------------------------
 echo   Hotkeys:
 echo     B          : Toggle Shield+Items Brawl
 echo     C          : Spawn Crate
-echo     L          : Labels
+echo     L          : Cycle Label Mode (Compact/Bubble/Off)
 echo     X          : Trails
 echo     F4         : 60/90/120/25Hz
 echo     U          : Mute / Unmute original 4399 audio

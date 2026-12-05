@@ -60,6 +60,39 @@ impl TankColors {
         }
     }
 
+    pub(super) fn player_for_mode(
+        id: usize,
+        tank_count: usize,
+        is_2v2: bool,
+        laika: bool,
+    ) -> Self {
+        if is_2v2 {
+            let (body, turret, light, shade, energy) = match id {
+                0 => (0xAB1616, 0xE61919, 0xFF5353, 0xB01515, 0xEF4141),
+                1 => (0xC43B14, 0xFF5A1F, 0xFF9366, 0xA82E0C, 0xFF6B35),
+                2 => (0x173CB6, 0x1A53FF, 0x729BFF, 0x183CC5, 0x4E80EC),
+                _ => (0x007594, 0x00A6CC, 0x5EE6F5, 0x005E78, 0x1BC5E0),
+            };
+            Self {
+                body,
+                turret,
+                energy,
+                light,
+                shade,
+            }
+        } else {
+            Self::player_for(id, tank_count, laika)
+        }
+    }
+
+    pub(super) fn player_for_snapshot(
+        id: usize,
+        snapshot: &RenderSnapshot,
+        laika: bool,
+    ) -> Self {
+        Self::player_for_mode(id, snapshot.tanks().len(), snapshot.is_team_2v2(), laika)
+    }
+
     pub(super) fn debris(self, track: bool) -> u32 {
         // 对齐 02_main_loop_and_maze.as:812-813,984-991：
         // pNtrac 即车身基色 baseColor，pNturc 即炮塔色 turretColor（红/绿/蓝车两者同色，Laika 为深灰+浅灰）。
