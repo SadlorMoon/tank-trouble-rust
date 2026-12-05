@@ -28,10 +28,10 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 DEFAULT_ROSTER = (
-    "Master4399=cmd:python bots/master_4399_bot.py,"
-    "Sniper=cmd:python bots/sniper_4399_bot.py,"
-    "Rusher=cmd:python bots/rusher_4399_bot.py,"
-    "Trapper=cmd:python bots/trapper_4399_bot.py,"
+    "Master4399=master,"
+    "Sniper=sniper,"
+    "Rusher=rusher,"
+    "Trapper=trapper,"
     "Laika=laika"
 )
 
@@ -213,6 +213,10 @@ def resolve_arena_cmd(arena_override: Optional[str], root: Path) -> List[str]:
         return [str(p)]
 
     exe_names = ("tank_arena.exe", "tank_arena") if os.name == "nt" else ("tank_arena", "tank_arena.exe")
+    for exe_name in exe_names:
+        candidate = root / "bin" / exe_name
+        if candidate.is_file():
+            return [str(candidate)]
     search_bases: List[Path] = [root / "target"]
     env_target = os.environ.get("CARGO_TARGET_DIR")
     if env_target:

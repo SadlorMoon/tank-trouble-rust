@@ -18,7 +18,7 @@ USAGE:
   tank_arena [OPTIONS]
 
 OPTIONS:
-  --bot <SPEC>                Repeatable (2..=8): `laika` | `dummy` | `cmd:<COMMAND>`
+  --bot <SPEC>                Repeatable (2..=8): `laika` | `master` | `sniper` | `rusher` | `trapper` | `dummy` | `cmd:<COMMAND>`
   --name <NAME>               Repeatable display name per slot (defaults to Laika1/Bot1/etc.)
   --seed <u64>                Initial RNG seed (default: 4399; round r uses seed + r)
   --rounds <usize>            Number of rounds to run (default: 1)

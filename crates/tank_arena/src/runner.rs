@@ -14,6 +14,7 @@ use tank_core::{
     WeaponKind, MAX_TANKS,
 };
 
+use crate::builtin_bots::EmbeddedBotKind;
 use crate::protocol::{build_tick_observation, weapon_to_str};
 use crate::subprocess_bot::SubprocessBot;
 use crate::ttrep::TtrepReplay;
@@ -25,6 +26,10 @@ pub const PRE_DEATH_SAMPLE_STRIDE: usize = 5;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BotSpec {
     Laika,
+    Master,
+    Sniper,
+    Rusher,
+    Trapper,
     Dummy,
     Command(String),
 }
@@ -34,6 +39,18 @@ impl BotSpec {
         let trimmed = raw.trim();
         if trimmed.eq_ignore_ascii_case("laika") {
             return Ok(Self::Laika);
+        }
+        if trimmed.eq_ignore_ascii_case("master") || trimmed.eq_ignore_ascii_case("master4399") {
+            return Ok(Self::Master);
+        }
+        if trimmed.eq_ignore_ascii_case("sniper") {
+            return Ok(Self::Sniper);
+        }
+        if trimmed.eq_ignore_ascii_case("rusher") {
+            return Ok(Self::Rusher);
+        }
+        if trimmed.eq_ignore_ascii_case("trapper") {
+            return Ok(Self::Trapper);
         }
         if trimmed.eq_ignore_ascii_case("dummy") {
             return Ok(Self::Dummy);
@@ -46,13 +63,17 @@ impl BotSpec {
             return Ok(Self::Command(cmd.to_string()));
         }
         Err(format!(
-            "invalid --bot spec `{raw}` (expected `laika`, `dummy`, or `cmd:<COMMAND>`)"
+            "invalid --bot spec `{raw}` (expected `laika`, `master`, `sniper`, `rusher`, `trapper`, `dummy`, or `cmd:<COMMAND>`)"
         ))
     }
 
     pub fn kind_label(&self) -> String {
         match self {
             Self::Laika => "laika".to_string(),
+            Self::Master => "master".to_string(),
+            Self::Sniper => "sniper".to_string(),
+            Self::Rusher => "rusher".to_string(),
+            Self::Trapper => "trapper".to_string(),
             Self::Dummy => "dummy".to_string(),
             Self::Command(cmd) => format!("cmd:{cmd}"),
         }
@@ -61,6 +82,10 @@ impl BotSpec {
     pub fn default_name(&self, slot: usize) -> String {
         match self {
             Self::Laika => format!("Laika{}", slot + 1),
+            Self::Master => EmbeddedBotKind::Master.display_name().to_string(),
+            Self::Sniper => EmbeddedBotKind::Sniper.display_name().to_string(),
+            Self::Rusher => EmbeddedBotKind::Rusher.display_name().to_string(),
+            Self::Trapper => EmbeddedBotKind::Trapper.display_name().to_string(),
             Self::Dummy => format!("Dummy{}", slot + 1),
             Self::Command(_) => format!("Bot{}", slot + 1),
         }
@@ -212,6 +237,30 @@ impl SlotRuntime {
             BotSpec::Laika => {
                 SlotController::Laika(LaikaBot::new(slot, settings).with_round_start_seed(seed))
             }
+            BotSpec::Master => SlotController::Subprocess(SubprocessBot::spawn_embedded_python(
+                EmbeddedBotKind::Master.label(),
+                EmbeddedBotKind::Master.payload_b64(),
+                EmbeddedBotKind::Master.mask_key(),
+                timeout,
+            )?),
+            BotSpec::Sniper => SlotController::Subprocess(SubprocessBot::spawn_embedded_python(
+                EmbeddedBotKind::Sniper.label(),
+                EmbeddedBotKind::Sniper.payload_b64(),
+                EmbeddedBotKind::Sniper.mask_key(),
+                timeout,
+            )?),
+            BotSpec::Rusher => SlotController::Subprocess(SubprocessBot::spawn_embedded_python(
+                EmbeddedBotKind::Rusher.label(),
+                EmbeddedBotKind::Rusher.payload_b64(),
+                EmbeddedBotKind::Rusher.mask_key(),
+                timeout,
+            )?),
+            BotSpec::Trapper => SlotController::Subprocess(SubprocessBot::spawn_embedded_python(
+                EmbeddedBotKind::Trapper.label(),
+                EmbeddedBotKind::Trapper.payload_b64(),
+                EmbeddedBotKind::Trapper.mask_key(),
+                timeout,
+            )?),
             BotSpec::Dummy => SlotController::Dummy,
             BotSpec::Command(cmd) => SlotController::Subprocess(SubprocessBot::spawn(cmd, timeout)?),
         };

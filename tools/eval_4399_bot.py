@@ -83,6 +83,10 @@ def resolve_arena_cmd(arena_override: Optional[str], root: Path) -> List[str]:
         return [str(p)]
 
     exe_names = ("tank_arena.exe", "tank_arena") if os.name == "nt" else ("tank_arena", "tank_arena.exe")
+    for exe_name in exe_names:
+        candidate = root / "bin" / exe_name
+        if candidate.is_file():
+            return [str(candidate)]
     for profile in ("release", "debug"):
         for exe_name in exe_names:
             candidate = root / "target" / profile / exe_name

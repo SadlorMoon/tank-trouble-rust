@@ -147,6 +147,93 @@ impl SubprocessBot {
         })
     }
 
+    /// Spawns a built-in embedded black-box Python bot via an isolated in-memory pipe
+    /// (`python -I -B`) without writing any source files to disk or exposing source on argv.
+    pub fn spawn_embedded_python(
+        label: &str,
+        payload_b64: &str,
+        mask_key: u8,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        const BOOTSTRAP: &str = "import base64,sys,zlib;k=int(sys.argv[1]);r=base64.b64decode(sys.stdin.readline().strip());s=zlib.decompress(bytes((b^((k+i*37)&255))for i,b in enumerate(r))).decode('utf-8');exec(compile(s,'<bot>','exec'),{'__name__':'__main__'})";
+        let key_arg = mask_key.to_string();
+
+        let mut last_err = String::new();
+        let mut spawned: Option<Child> = None;
+        for prog in ["python", "python3"] {
+            match Command::new(prog)
+                .args(["-I", "-B", "-c", BOOTSTRAP, &key_arg])
+                .env("PYTHONUTF8", "1")
+                .env("PYTHONIOENCODING", "utf-8")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+            {
+                Ok(child) => {
+                    spawned = Some(child);
+                    break;
+                }
+                Err(e) => {
+                    last_err = format!("{prog}: {e}");
+                }
+            }
+        }
+
+        let mut child = spawned.ok_or_else(|| {
+            format!("failed to spawn built-in bot `{label}` (requires Python 3 on PATH): {last_err}")
+        })?;
+
+        let stdin_raw = child
+            .stdin
+            .take()
+            .ok_or_else(|| format!("failed to open stdin for built-in bot `{label}`"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| format!("failed to open stdout for built-in bot `{label}`"))?;
+
+        let mut stdin = BufWriter::new(stdin_raw);
+        stdin
+            .write_all(payload_b64.trim().as_bytes())
+            .and_then(|()| stdin.write_all(b"\n"))
+            .and_then(|()| stdin.flush())
+            .map_err(|e| format!("failed to initialize built-in bot `{label}`: {e}"))?;
+
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut buf = Vec::with_capacity(256);
+            loop {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf);
+                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+                        if tx.send(trimmed).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            command: format!("builtin:{label}"),
+            child: Some(child),
+            stdin: Some(stdin),
+            rx,
+            timeout,
+            timeouts: 0,
+            total_ticks: 0,
+            total_latency_us: 0,
+            max_latency_us: 0,
+            last_thought: None,
+            alive: true,
+        })
+    }
+
     /// Sends one `TickObservation` JSON line and waits up to `timeout` for a `BotAction` reply.
     /// Never deadlocks even if the child stalls or exits early.
     pub fn step(&mut self, obs: &TickObservation) -> TankInput {

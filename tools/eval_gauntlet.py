@@ -32,10 +32,10 @@ from typing import Any, Dict, List, Optional, Tuple
 BENCHMARK_BOTS: Dict[str, Tuple[str, str, float]] = {
     # key: (display_name, tank_arena --bot spec, composite weight)
     "laika": ("Laika", "laika", 0.20),
-    "master": ("Master4399", "cmd:python bots/master_4399_bot.py", 0.30),
-    "sniper": ("Sniper", "cmd:python bots/sniper_4399_bot.py", 0.18),
-    "rusher": ("Rusher", "cmd:python bots/rusher_4399_bot.py", 0.16),
-    "trapper": ("Trapper", "cmd:python bots/trapper_4399_bot.py", 0.16),
+    "master": ("Master4399", "master", 0.30),
+    "sniper": ("Sniper", "sniper", 0.18),
+    "rusher": ("Rusher", "rusher", 0.16),
+    "trapper": ("Trapper", "trapper", 0.16),
 }
 
 
@@ -61,6 +61,10 @@ def resolve_arena_cmd(arena_override: Optional[str], root: Path) -> List[str]:
             raise FileNotFoundError(f"Arena binary not found: {p}")
         return [str(p)]
     exe_names = ("tank_arena.exe", "tank_arena") if os.name == "nt" else ("tank_arena", "tank_arena.exe")
+    for name in exe_names:
+        cand = root / "bin" / name
+        if cand.is_file():
+            return [str(cand)]
     for profile in ("release", "debug"):
         for name in exe_names:
             cand = root / "target" / profile / name
@@ -71,7 +75,7 @@ def resolve_arena_cmd(arena_override: Optional[str], root: Path) -> List[str]:
 
 def normalize_bot_spec(raw: str) -> str:
     s = raw.strip()
-    if s.lower() in ("laika", "dummy") or s.lower().startswith("cmd:"):
+    if s.lower() in ("laika", "master", "master4399", "sniper", "rusher", "trapper", "dummy") or s.lower().startswith("cmd:"):
         return s
     return f"cmd:{s}"
 

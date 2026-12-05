@@ -1,6 +1,7 @@
 //! Pure 4399 v4.0 headless Bot SDK arena, `.ttrep` v1 codec, and telemetry evaluator.
 #![forbid(unsafe_code)]
 
+pub mod builtin_bots;
 pub mod protocol;
 pub mod runner;
 pub mod subprocess_bot;
