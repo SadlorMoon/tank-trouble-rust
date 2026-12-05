@@ -110,6 +110,7 @@ pub struct ArenaConfig {
     pub brawl_shield: bool,
     pub spread_spawns: bool,
     pub team_2v2: bool,
+    pub teams: Option<Vec<u8>>,
     pub spawn_crate_at_start: bool,
     pub replay_path: Option<PathBuf>,
     pub telemetry_path: Option<PathBuf>,
@@ -134,6 +135,7 @@ impl Default for ArenaConfig {
             brawl_shield: false,
             spread_spawns: false,
             team_2v2: false,
+            teams: None,
             spawn_crate_at_start: false,
             replay_path: None,
             telemetry_path: None,
@@ -624,6 +626,9 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
         .map_err(|e| format!("failed to build round {round_number}: {e}"))?;
         if config.brawl_shield {
             battle.set_brawl_shield(true);
+        }
+        if let Some(teams) = &config.teams {
+            battle.set_custom_teams(teams)?;
         }
 
         for &(slot, weapon) in &config.start_weapons {

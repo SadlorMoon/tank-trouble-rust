@@ -33,6 +33,7 @@ OPTIONS:
   --brawl-shield              Enable omnidirectional 2-hit Brawl Shield (blocks any lethal weapon)
   --spread-spawns             Spread initial tank spawns maximally across maze cells
   --team-2v2                  Enable 2v2 team mode (requires 4 bots: slots 0&1 Red vs slots 2&3 Blue)
+  --teams <T0,T1,...>         Arbitrary custom team IDs per slot (e.g. 0,1,1 for 1v2; 0,0,1,1,1 for 2v3; 0,0,1,1,2,2 for 2v2v2)
   --spawn-crate-at-start      Attempt to spawn one crate at tick 0 of each round
   --replay <PATH>             Save .ttrep v1 replay (round 1 if --rounds 1, else most action-packed round)
   --telemetry <PATH>          Write full JSON TelemetryReport to file
@@ -202,6 +203,20 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--team-2v2" => {
                 config.team_2v2 = true;
+            }
+            "--teams" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--teams requires comma-separated team IDs, e.g. 0,1,1".to_string())?;
+                let parsed: Result<Vec<u8>, String> = val
+                    .split(',')
+                    .map(|s| {
+                        s.trim()
+                            .parse::<u8>()
+                            .map_err(|_| format!("invalid team id `{s}` in --teams `{val}`"))
+                    })
+                    .collect();
+                config.teams = Some(parsed?);
             }
             "--spawn-crate-at-start" => {
                 config.spawn_crate_at_start = true;

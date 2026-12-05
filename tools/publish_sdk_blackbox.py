@@ -86,6 +86,11 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
   --bot "cmd:python templates/python/starter_bot.py" --bot laika \\
   --bot master --bot sniper \\
   --team-2v2 --spread-spawns --maze 10x7 --rounds 3
+
+# 任意自定义多人编队示例（支持 1v2 / 1v3 / 2v3 / 2v2v2 / 4v4 等，每槽指定队伍号！）
+./bin/tank_arena.exe \\
+  --bot "cmd:python templates/python/starter_bot.py" --bot master --bot sniper \\
+  --teams 0,1,1 --spread-spawns --maze 10x7 --rounds 3
 ```
 
 ### 2. 编译高性能独立 Rust Bot（`< 0.1 ms/tick`）

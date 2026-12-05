@@ -128,6 +128,7 @@ pub struct Battle {
     fixed_maze: Option<MazeOptions>,
     spread_spawns: bool,
     team_2v2: bool,
+    custom_teams: Option<[u8; MAX_TANKS]>,
     brawl_shield: bool,
     brawl_shield_grace: [u8; MAX_TANKS],
     rng: SplitMix64,
@@ -153,6 +154,7 @@ impl Battle {
             fixed_maze,
             spread_spawns,
             team_2v2,
+            custom_teams,
             brawl_shield,
             brawl_shield_grace,
             rng,
@@ -200,12 +202,18 @@ impl Battle {
         let flags = u8::from(*spread_spawns)
             | (u8::from(*team_2v2) << 1)
             | (u8::from(*brawl_shield) << 2)
-            | (u8::from(has_grace) << 3);
+            | (u8::from(has_grace) << 3)
+            | (u8::from(custom_teams.is_some()) << 4);
         if flags != 0 {
             w.write_u8(flags);
             if has_grace {
                 for &g in brawl_shield_grace.iter().take(tanks.len()) {
                     w.write_u8(g);
+                }
+            }
+            if let Some(teams) = custom_teams {
+                for &t in teams.iter().take(tanks.len()) {
+                    w.write_u8(t);
                 }
             }
         }
@@ -272,6 +280,7 @@ impl Battle {
         let crates = CrateSystem::decode_state(&mut r)?;
         let special = SpecialWeapons::decode_state(&mut r, tank_count)?;
         let mut brawl_shield_grace = [0u8; MAX_TANKS];
+        let mut custom_teams: Option<[u8; MAX_TANKS]> = None;
         let (spread_spawns, team_2v2, brawl_shield) = if r.remaining() >= 1 {
             let flags = r.read_u8()?;
             let spread = (flags & 1) != 0;
@@ -281,6 +290,13 @@ impl Battle {
                 for slot in brawl_shield_grace.iter_mut().take(tank_count) {
                     *slot = r.read_u8()?;
                 }
+            }
+            if (flags & 16) != 0 {
+                let mut arr = [0u8; MAX_TANKS];
+                for slot in arr.iter_mut().take(tank_count) {
+                    *slot = r.read_u8()?;
+                }
+                custom_teams = Some(arr);
             }
             (spread, team, brawl)
         } else {
@@ -299,6 +315,7 @@ impl Battle {
             fixed_maze,
             spread_spawns,
             team_2v2,
+            custom_teams,
             brawl_shield,
             brawl_shield_grace,
             rng,
@@ -398,6 +415,7 @@ impl Battle {
             fixed_maze,
             spread_spawns: false,
             team_2v2: false,
+            custom_teams: None,
             brawl_shield: false,
             brawl_shield_grace: [0; MAX_TANKS],
             rng,
@@ -691,8 +709,40 @@ impl Battle {
         }
     }
 
-    /// 返回坦克所属阵营：`Some(0)` 红队 / `Some(1)` 蓝队；FFA 混战返回 `None`。
+    /// 自定义任意多人编队（例如 1v2: `[0,1,1]`、2v3: `[0,0,1,1,1]`、2v2v2: `[0,0,1,1,2,2]`、4v4: `[0,0,0,0,1,1,1,1]`）。
+    /// 不调用时保持默认 FFA / 2v2 / 3v3 规则，经典 4399 零影响。
+    pub fn set_custom_teams(&mut self, teams: &[u8]) -> Result<(), String> {
+        if teams.len() != self.tanks.len() {
+            return Err(format!(
+                "custom teams length ({}) must match tank_count ({})",
+                teams.len(),
+                self.tanks.len()
+            ));
+        }
+        let first = teams[0];
+        if teams.iter().all(|&t| t == first) {
+            return Err("custom teams must contain at least 2 distinct teams".to_string());
+        }
+        let mut arr = [0u8; MAX_TANKS];
+        for (i, &t) in teams.iter().enumerate() {
+            arr[i] = t;
+        }
+        self.custom_teams = Some(arr);
+        Ok(())
+    }
+
+    pub fn custom_teams(&self) -> Option<[u8; MAX_TANKS]> {
+        self.custom_teams
+    }
+
+    /// 返回坦克所属阵营：`Some(team_id)`；FFA 混战返回 `None`。
     pub fn team_of(&self, id: TankId) -> Option<u8> {
+        if let Some(teams) = self.custom_teams {
+            if id < self.tanks.len() {
+                return Some(teams[id]);
+            }
+            return None;
+        }
         if self.is_team_2v2() {
             Some(u8::from(id >= 2))
         } else if self.tanks.len() == 6 {
@@ -836,8 +886,9 @@ impl Battle {
     }
 
     fn advance_phase(&mut self, tank_destroyed: bool) -> Result<(), BattleError> {
-        let is_2v2 = self.is_team_2v2();
-        let is_3v3 = self.tanks.len() == 6;
+        let custom_teams = self.custom_teams;
+        let is_2v2 = custom_teams.is_none() && self.is_team_2v2();
+        let is_3v3 = custom_teams.is_none() && self.tanks.len() == 6;
         let team_split = if is_2v2 { 2 } else { 3 };
         let red_alive = self
             .tanks
@@ -849,7 +900,26 @@ impl Battle {
             .iter()
             .filter(|tank| tank.id() >= team_split && tank.is_alive())
             .count();
-        let round_ended = if is_2v2 || is_3v3 {
+
+        let mut custom_sole_team: Option<u8> = None;
+        let mut custom_multiple_teams = false;
+        if let Some(teams) = custom_teams {
+            for tank in self.tanks.iter().filter(|t| t.is_alive()) {
+                let tid = teams[tank.id()];
+                match custom_sole_team {
+                    None => custom_sole_team = Some(tid),
+                    Some(prev) if prev != tid => {
+                        custom_multiple_teams = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let round_ended = if custom_teams.is_some() {
+            !custom_multiple_teams
+        } else if is_2v2 || is_3v3 {
             red_alive == 0 || blue_alive == 0
         } else {
             self.tanks.iter().filter(|tank| tank.is_alive()).count() <= 1
@@ -865,7 +935,17 @@ impl Battle {
             }
             RoundPhase::Playing => RoundPhase::Playing,
             RoundPhase::Aftermath { ticks_left: 1 } => {
-                if is_2v2 || is_3v3 {
+                if let Some(teams) = custom_teams {
+                    if !custom_multiple_teams {
+                        if let Some(win_team) = custom_sole_team {
+                            for slot in 0..self.tanks.len() {
+                                if teams[slot] == win_team {
+                                    self.scores[slot] += 1;
+                                }
+                            }
+                        }
+                    }
+                } else if is_2v2 || is_3v3 {
                     if red_alive > 0 && blue_alive == 0 {
                         self.scores[0] += 1;
                     } else if blue_alive > 0 && red_alive == 0 {

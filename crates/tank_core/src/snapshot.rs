@@ -56,6 +56,7 @@ pub struct RenderSnapshot {
     round_number: u64,
     phase: RoundPhase,
     team_2v2: bool,
+    custom_teams: Option<[u8; crate::MAX_TANKS]>,
     dimensions: (u32, u32),
     scale: f64,
     wall_thickness: f64,
@@ -82,6 +83,7 @@ impl RenderSnapshot {
             round_number: 0,
             phase: RoundPhase::Playing,
             team_2v2: false,
+            custom_teams: None,
             dimensions: maze.dimensions(),
             scale: maze.scale(),
             wall_thickness: maze.wall_thickness(),
@@ -114,6 +116,7 @@ impl RenderSnapshot {
         self.round_number = battle.round_number();
         self.phase = battle.phase();
         self.team_2v2 = battle.is_team_2v2();
+        self.custom_teams = battle.custom_teams();
         self.dimensions = maze.dimensions();
         self.scale = maze.scale();
         self.wall_thickness = maze.wall_thickness();
@@ -219,6 +222,12 @@ impl RenderSnapshot {
     }
 
     pub fn team_of(&self, id: TankId) -> Option<u8> {
+        if let Some(teams) = self.custom_teams {
+            if id < self.tanks.len() {
+                return Some(teams[id]);
+            }
+            return None;
+        }
         if self.is_team_2v2() {
             Some(u8::from(id >= 2))
         } else if self.tanks.len() == 6 {
