@@ -2221,6 +2221,12 @@ class Master4399Bot:
 
 
 def main() -> None:
+    for stream in (sys.stdin, sys.stdout):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     bot = Master4399Bot()
     stdin = sys.stdin
     stdout = sys.stdout

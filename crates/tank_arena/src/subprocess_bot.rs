@@ -96,6 +96,8 @@ impl SubprocessBot {
 
         let mut child = Command::new(program)
             .args(rest)
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -114,12 +116,13 @@ impl SubprocessBot {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
+            let mut buf = Vec::with_capacity(256);
             loop {
-                line.clear();
-                match reader.read_line(&mut line) {
+                buf.clear();
+                match reader.read_until(b'\n', &mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf);
                         let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
                         if tx.send(trimmed).is_err() {
                             break;
