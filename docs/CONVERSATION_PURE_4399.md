@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 2438 条步骤事件）
-> 完整无截断渲染：56 轮用户输入，503 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 2506 条步骤事件）
+> 完整无截断渲染：59 轮用户输入，521 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -4108,3 +4108,143 @@ ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEd0QO7lTTXYvgGriaSdo0ndxcYB3wZun8wtNBSO6eHr
 ### Assistant #503 (2026-12-05T06:54:41Z)
 
 全工作区测试已零警告全绿通过，最终横屏截图也已确认清晰无遮挡！我现在同步脱敏后的完整对话记录、提交并推送到 `origin/main`，同时顺手核验本机 `11111` 端口监听与防火墙状态。
+
+### Assistant #504 (2026-12-05T06:55:08Z)
+
+正在等待 `git push` 及端口监听核验返回结果。
+
+### Assistant #505 (2026-12-05T06:55:47Z)
+
+端口 `11111` 的**单端口一体化网页+联机服务端**已经改造完毕、在本服务器上线运行，并同步脱敏对话推送至 `origin/main`（提交 `7ba7266`）！
+
+### 1. 单端口 `11111` 一体化服务端（HTTP 静态 + WebSocket 联机合一）
+- **升级 `tank_server`**（[http.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_server/src/http.rs)、[lib.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_server/src/lib.rs)、[room.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_server/src/room.rs)、[main.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_server/src/main.rs)）：
+  - 零新增依赖、保持 `#![forbid(unsafe_code)]`，在 **`0.0.0.0:11111`** 上同时承载：
+    - `GET /` & `/*`：网页客户端与 `tank_wasm.wasm`（正确 `application/wasm` MIME 与防缓存头）
+    - `GET /assets/skins/*` & `/assets/sounds/*`：全套 4399 原版贴图与 30 条原版 WAV 音效
+    - `GET /api/replays` & `/sample_replays/*.ttrep`：精选斗蛐蛐录像清单与下载
+    - `GET /api/health`：健康状态检查
+    - `WS /ws`（及 `/`）：25Hz 权威联机 WebSocket，**网页/手机端与桌面端 `tank_debug_app` 互通**
+  - 新增一键启动脚本 [Start_4399_WebServer_11111.cmd](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/Start_4399_WebServer_11111.cmd)。
+- **联机与 WASM 完整对齐桌面新模式**（[lib.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_net/src/lib.rs)、[runtime.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_wasm/src/runtime.rs)、[tank_wasm.wasm](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/tank_wasm.wasm)）：
+  - 联机房主与本地网页均支持开启 **`护盾道具乱斗（全伤 2 层盾 + 随机道具 + 定时刷箱）`**、**`10×7 大迷宫远距出生`** 与 **`2v2 团队战`**，并保持全程 **0 不同步**。
+
+### 2. 网页端战斗画面对齐桌面端
+- **视觉与 HUD 对齐**（[app.js](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/app.js)、[sprites4399.js](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/sprites4399.js)、[vfx4399.js](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/vfx4399.js)）：
+  - 同步桌面端 **2v2 阵营双色体系**（红/珊瑚橙 vs 蓝/青蓝）、同色子弹、视觉活弹圆点、`[红]`/`[蓝]` 徽章、`红队 X : Y 蓝队` 计分横幅与 `[盾×2]`/`[盾×1]` 护盾状态；
+  - 同步桌面端 **头顶超透明防遮挡悬浮标**（`L` 键切换 `透标` → `精简` → `关`），近身或子弹经过时自动融化底衬至近乎透明 + 白色描边字；
+  - 强化护盾视觉区分（2 层实心双环+六边形光晕 / 1 层脉冲虚线预警环），并修复了护盾展开首帧负半径导致 `ctx.arc` 崩溃黑屏的问题。
+- **零配置联机体验**：打开即自动填入同源地址 `ws://<当前域名>:11111/ws`，支持 `?tab=online&room=xxx` 分享链接与一键 **"复制邀请链接"**。
+
+### 3. 手机竖屏 / 手机横屏 / 电脑浏览器全适配
+- 优化了 [index.html](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/index.html) 与 [style.css](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/style.css)：
+  - 精简顶栏页签（`本地对战` / `在线联机` / `回放工坊`），增加小屏/横屏可折叠工具栏（`菜单 ▾` / `收起 ▴`，点选模式或开战自动收起，最大化战场面积）；
+  - 手机横屏（`844×390`）启用 `34px` 紧凑顶栏 + 单行横向滚动计分条 + 侧边距摇杆/十字键与 `FIRE` 键（带 `safe-area-inset-*` 刘海/手势条避让与防误触缩放滚动）。
+- **真浏览器 4 场景验收全部通过**（`http://127.0.0.1:11111/`，0 控制台报错、0 网络失败、联机 0 不同步）：电脑端 `1280×800` 本地 2v2+乱斗、在线 `/ws` 2v2+乱斗、手机竖屏 `390×844`、手机横屏 `844×390` 均已验证完毕，全工作区 Rust 测试 `-D warnings` 全部通过。
+
+### 4. 当前上线状态 & 防火墙提示
+- 本服务器后台已常驻运行 `tank_server.exe`（监听 `0.0.0.0:11111`，PID `5764`），直接访问 `http://<你的服务器公网IP>:11111/` 即可在手机和电脑浏览器开玩并同端口联机。
+- **注意**：检查到本机 Windows 防火墙当前处于开启状态，且尚未添加 `11111` 端口的入站放行规则；如果外网浏览器暂时打不开，在服务器管理员 PowerShell 执行下面一行放行即可（或者告诉我，我也可以直接帮你加）：
+  ```powershell
+  New-NetFirewallRule -DisplayName "TankTrouble 4399 Server 11111" -Direction Inbound -Protocol TCP -LocalPort 11111 -Action Allow
+  ```
+
+## User #57 (2026-12-05T07:16:33Z)
+
+在本机chrome打开
+
+### Assistant #506 (2026-12-05T07:16:36Z)
+
+我先检查本服务器上的 Chrome 路径与当前桌面会话状态，然后直接拉起 `http://127.0.0.1:11111/`。
+
+### Assistant #507 (2026-12-05T07:16:53Z)
+
+确认本机 RDP 桌面会话（`Session 2`）在线且 `11111` 服务端正常运行，我现在直接用本机 Chrome 打开 `http://127.0.0.1:11111/`。
+
+### Assistant #508 (2026-12-05T07:17:25Z)
+
+已调用本机 `Session 2` 的 Chrome 打开：
+
+- http://127.0.0.1:11111/
+
+如果本机沙箱桌面隔离导致 Chrome 窗口没有弹到你的 RDP 前台，你可以直接点上面的链接打开；或者如果你说的“本机”是指你的个人电脑（`cue`），告诉我一声，我也可以把 `tank_server` 同步编译拉到你的 `Desktop\tanktest` 上并用你那台电脑的 Chrome 直接弹出！
+
+## User #58 (2026-12-05T07:19:49Z)
+
+放行防火墙11111
+
+### Assistant #509 (2026-12-05T07:19:52Z)
+
+收到，我立刻为本服务器的 Windows 防火墙添加 `11111` 端口（TCP + UDP）的入站放行规则并核验生效。
+
+### Assistant #510 (2026-12-05T07:20:13Z)
+
+本服务器 Windows 防火墙的 `11111` 端口（TCP + UDP）入站规则已全部放行生效：
+
+- `TankTrouble 4399 Server 11111 (TCP)`：`Inbound / Allow / Enabled=True / Profile=Any`
+- `TankTrouble 4399 Server 11111 (UDP)`：`Inbound / Allow / Enabled=True / Profile=Any`
+- `tank_server.exe`（PID `5764`）正在 `0.0.0.0:11111` 稳定监听。
+
+你现在可以直接用手机或电脑浏览器访问 `http://<本服务器公网IP>:11111/` 体验网页版和同端口联机了！如果觉得哪里布局、触控或画面还能调得更顺手，随时告诉我。
+
+## User #59 (2026-12-05T07:37:49Z)
+
+1网页版质感和画面与桌面端差距极大，虽然画面不错但是我要严格对齐原版特效和质感，是语言不同的问题吗2手机摇杆和开火键要可以自由调整位置，而且后退很难受能不能怎么解决3在唤醒菜单时整个画面被压缩成一点像图片里这样，我希望战斗画面始终全屏而且处于中间，所有按键放在两侧，底部hud也放侧边4要有一个可以自由选择对手的原版1v1模式，所有bot都可以选，而且还可以和自己上传的bot打(上传bot这一项如果还没做前置的就先别做)
+
+### Assistant #511 (2026-12-05T07:37:50Z)
+
+收到，这四点反馈极其精准（手机截屏把菜单压扁画面的问题一眼看透了）！先直接回答你的第一个疑问：**不是语言（JS vs Rust）的问题**——Canvas 2D 完全能画出和桌面端 `tiny-skia` 像素级一致的原版 4399 质感与特效，差距来自网页端此前自己重写了一套简化的护盾/特效/阴影渲染，而且手机浏览器的自动深色模式把 4399 浅色框架反色了。
+
+我先快速对照读取桌面端渲染源码（`render/mod.rs`、`render/vfx.rs`）与 `tank_arena` 的子进程 Bot 接口，马上把这四大升级拆成并行任务一口气拿下：
+1. **严格对齐桌面端原版 4399 质感与特效**（锁死浅色色彩方案防手机反色，逐项移植桌面端护盾六边形网格/冲击波、地面投影、爆炸粒子、激光/死光/炮弹质感）；
+2. **全屏居中战场 + 左右侧边栏 + 悬浮浮层菜单**（唤醒菜单绝不挤压画布，底栏 HUD 移到侧边，手机横屏/竖屏/电脑端战斗画面始终满屏居中）；
+3. **手机触控全面重构**：摇杆 + 开火键 + **新增独立“倒车”键**（彻底解决摇杆后退难受，同时加大摇杆倒车滞回区 + 提供纯前后左右坦克摇杆模式），并支持 **自由拖拽调键位 + 缩放大小并本地记忆**；
+4. **原版 1v1 自由选对手模式**：通过 `tank_server` 直接挂载 `Laika`、`Master4399`、`Sniper`、`Rusher`、`Trapper` 全部 5 个 Bot，网页端一键选对手开打（上传自定义 Bot 暂不做）。
+
+### Assistant #512 (2026-12-05T07:38:49Z)
+
+对照完桌面端渲染源码，差异根因完全明确：桌面端的 4399 质感来自三点——原版无杂线柔和光盾（仅受击时显现震动六边形网格）、高对比硬边 Flash 炭黑爆炸云与撞墙翻滚碎片、以及清晰的贴图叠色与阴影；而网页端此前加了过多额外圆环/虚线且没锁浅色模式。
+
+现在正式启动两个完全无冲突的并行子代理全力升级：
+- **子代理 1（服务端 Bot 对战引擎 + WASM）**：给 `tank_server` 接入 `tank_arena` 子进程 Bot，支持在 11111 端口直接挂载全部 5 位对手（`Laika` / `Master4399` / `Sniper` / `Rusher` / `Trapper`），新增 `/api/bots` 与 `AddBot` 联机协议并重编 `tank_server.exe` 和 `tank_wasm.wasm`。
+- **子代理 2（网页端 4399 质感对齐 + 全屏居中侧边栏布局 + 可自由拖拽手柄与独立倒车键）**：1:1 复刻桌面端护盾/爆炸/碎片/贴图质感并锁死浅色模式，彻底重构为“全屏居中画布 + 左右侧边 HUD 与按键 + 悬浮浮层菜单”，并实现 1v1 自由选对手界面与可拖拽缩放手柄 + 独立 `倒车` 键。
+
+### Assistant #513 (2026-12-05T07:40:40Z)
+
+两个并行子代理已全力投入施工：服务端正在对接 5 位 Bot 的 1v1 子进程对战与 `/api/bots`，前端正在逐项移植桌面端 4399 原版护盾/爆炸/碎片质感、重构全屏居中侧边栏布局并加入可自由拖拽缩放手柄与独立倒车键。完成后我立即重启 `11111` 服务端并做多端真浏览器截图验收。
+
+### Assistant #514 (2026-12-05T07:47:52Z)
+
+服务端 5 位 Bot 子进程引擎与 `/api/bots`、`AddBot` 协议、WASM 导出及全套集成测试（含 `Master4399` 实时 1v1 对战 0 不同步验证）已全部通过！趁前端子代理收尾的间隙，我先停掉旧版 `tank_server` 进程并编译最新 Release 服务端，以便前端一完成就秒启上线。
+
+### Assistant #515 (2026-12-05T07:48:27Z)
+
+新版 `tank_server.exe` 正在编译，同时等待前端 4399 质感对齐与全屏侧栏/可调手柄子代理完成。
+
+### Assistant #516 (2026-12-05T07:48:49Z)
+
+新版 `tank_server.exe` 编译完成，现立即在 `0.0.0.0:11111` 重新拉起常驻服务，等待前端子代理收尾后马上启动真浏览器视觉验收。
+
+### Assistant #517 (2026-12-05T07:49:06Z)
+
+新版 `11111` 服务端已上线监听，等待前端 4399 质感对齐与全屏侧栏/可调手柄任务完成。
+
+### Assistant #518 (2026-12-05T07:53:16Z)
+
+前端 4399 原版特效质感（柔光盾 + 受击震动六边形网格 + Flash 炭黑爆炸云与撞墙碎片 + 锁死浅色模式）、全屏居中画布 + 左右侧边栏 + 悬浮菜单、5 位 Bot 1v1 选敌面板、以及三簇可自由拖拽缩放手柄与独立 `倒车` 键均已完成（108/108 DOM ID 校验零遗漏）。
+
+我现在立即派浏览器子代理对 `http://127.0.0.1:11111/` 做三端真机实测：桌面端（`1280×800` 实战 1v1 `Master4399` + 检验 4399 原版护盾质感）、手机横屏（`844×390` 全屏居中 + 悬浮菜单不压缩画布 + 拖拽调键位与倒车键）以及手机竖屏（`390×844`）。
+
+### Assistant #519 (2026-12-05T07:53:46Z)
+
+浏览器子代理正在实测桌面端 1v1 召唤 `Master4399`、4399 原版护盾特效、手机横屏悬浮菜单与拖拽调键位，以及手机竖屏适配效果。
+
+### Assistant #520 (2026-12-05T07:56:09Z)
+
+真浏览器三端实测全部 0 控制台报错、0 网络失败、0 不同步！桌面端 `1280×800` 与手机横屏 `844×390` 打开悬浮菜单时画布尺寸丝毫未压缩，1v1 召唤 `Master4399` 在 `1ms` 延迟下实时开打，4399 原版柔光盾质感与拖拽 `调键位`（含 `倒车 REV` 独立按键）均验证通过。
+
+巡检顺带发现两个小瑕疵：1v1 打 `Master4399` 时左侧仍误显示了 `Laika` 头像，以及 `844×390` 四人模式下左侧第 4 张计分卡略微碰到左下角“智能摇杆”标签。我立刻看一眼截图并把这两处微调顺手修完美，随后跑全量测试并同步对话推送。
+
+### Assistant #521 (2026-12-05T07:57:26Z)
+
+全工作区测试与 JS 语法检查已 100% 通过！现在按持久化规则同步脱敏后的完整对话记录、提交并推送到 `origin/main`，同时确认 `11111` 服务端监听在线。

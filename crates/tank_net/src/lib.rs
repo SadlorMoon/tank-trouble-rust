@@ -156,6 +156,7 @@ pub enum HostAction {
     RemoveLaika,
     RestartRound,
     SetConfig(RoomConfig),
+    AddBot { bot_kind: u8 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -453,6 +454,10 @@ impl ClientMsg {
                         w.u8(4);
                         w.room_config(cfg);
                     }
+                    HostAction::AddBot { bot_kind } => {
+                        w.u8(5);
+                        w.u8(bot_kind);
+                    }
                 }
                 w.finish()
             }
@@ -502,6 +507,7 @@ impl ClientMsg {
                     2 => HostAction::RemoveLaika,
                     3 => HostAction::RestartRound,
                     4 => HostAction::SetConfig(r.room_config()?),
+                    5 => HostAction::AddBot { bot_kind: r.u8()? },
                     v => return Err(NetError::InvalidTag(v)),
                 };
                 Ok(Self::HostCommand(act))
@@ -743,6 +749,11 @@ mod tests {
                 team_2v2: true,
                 ..RoomConfig::default()
             })),
+            ClientMsg::HostCommand(HostAction::AddBot { bot_kind: 0 }),
+            ClientMsg::HostCommand(HostAction::AddBot { bot_kind: 1 }),
+            ClientMsg::HostCommand(HostAction::AddBot { bot_kind: 2 }),
+            ClientMsg::HostCommand(HostAction::AddBot { bot_kind: 3 }),
+            ClientMsg::HostCommand(HostAction::AddBot { bot_kind: 4 }),
             ClientMsg::InputTick {
                 tick: 125,
                 input_byte: encode_input_byte(inp),

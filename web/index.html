@@ -2,241 +2,339 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
+  <meta name="color-scheme" content="light only" />
+  <meta name="supported-color-schemes" content="light only" />
+  <meta name="theme-color" content="#ffffff" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <title>坦克动荡 4399 v4.0 · 纯正网页/移动端</title>
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
-  <div id="app" class="app-shell">
-    <!-- Top Arcade Chrome Bar -->
-    <header class="topbar">
-      <div class="brand">
-        <span class="brand-badge">4399</span>
-        <span class="brand-title">坦克动荡 v4.0</span>
+  <!-- Always-Fullscreen Centered 4399 Battlefield (NEVER compressed by menus!) -->
+  <main id="stageWrap" class="stage-wrap">
+    <canvas id="gameCanvas" class="game-canvas" aria-label="坦克动荡 4399 战场"></canvas>
+    <div id="dropHint" class="drop-overlay hidden">松开即可加载 .ttrep 回放文件</div>
+    <div id="wasmStatusBanner" class="wasm-banner">正在加载 Pure 4399 WASM 核心与原版素材...</div>
+    <div id="toastBanner" class="toast-banner hidden" role="status" aria-live="polite"></div>
+    <div id="takeoverBanner" class="takeover-banner hidden">
+      正在实时接管 <strong id="takeoverSlotLabel">P1</strong> 对战 Laika (WASD/方向键移动，空格开火，Backspace 返回原录像)
+    </div>
+  </main>
+
+  <!-- Left Side Rail: Brand, Round Pill, Team Score, Vertical Score Cards & Laika Portrait -->
+  <aside id="leftRail" class="left-rail" aria-label="战局计分与状态">
+    <div class="rail-brand">
+      <span class="brand-badge">4399</span>
+      <span id="railModePill" class="rail-mode-pill">R1 · 经典1v1</span>
+    </div>
+    <div id="teamScorePill" class="team-score-pill hidden" aria-label="2v2 团队比分"></div>
+    <div id="scoreCards" class="score-cards"></div>
+    <div id="laikaBox" class="laika-box hidden">
+      <canvas id="laikaPortraitCanvas" width="68" height="58"></canvas>
+      <div class="laika-meta">
+        <span class="laika-name">Laika AI</span>
+        <span id="laikaMood" class="laika-mood">待命</span>
       </div>
+    </div>
+  </aside>
 
-      <nav class="mode-tabs" role="tablist" aria-label="游戏模式">
-        <button class="tab-btn active" data-tab="local" role="tab" aria-selected="true">本地对战</button>
-        <button class="tab-btn" data-tab="online" role="tab" aria-selected="false" title="在线联机 (与桌面端互通)">在线联机</button>
-        <button class="tab-btn" data-tab="replay" role="tab" aria-selected="false" title="回放工坊 (.ttrep + 残局接管)">回放工坊</button>
-      </nav>
+  <!-- Right Side Rail: Compact Frosted Quick Controls -->
+  <aside id="rightRail" class="right-rail" aria-label="快捷操作">
+    <button id="btnOpenMenu" type="button" class="rail-btn primary" title="打开模式、联机与设置菜单 (Esc)">菜单</button>
+    <button id="btnQuickDuel" type="button" class="rail-btn duel-accent" title="1v1 自由选敌 (Laika / Master4399 / Sniper / Rusher / Trapper)">1v1选敌</button>
+    <button id="btnLocalRestart" type="button" class="rail-btn accent" title="重新开局 / 下一局 (R)">重开</button>
+    <button id="btnLocalBrawl" type="button" class="rail-btn" aria-pressed="false" title="切换护盾道具乱斗 (B)">乱斗</button>
+    <button id="btnToggleLabels" type="button" class="rail-btn" title="循环切换头顶名牌: 透标 → 精简 → 关 (L)">名牌:透标</button>
+    <button id="btnTouchToggle" type="button" class="rail-btn" title="显示/隐藏虚拟触控手柄">手柄</button>
+    <button id="btnEditTouch" type="button" class="rail-btn" title="拖拽与缩放触控键位">调键位</button>
+    <button id="btnMute" type="button" class="rail-btn" title="静音切换 (U)">音效:开</button>
+    <button id="btnFullscreen" type="button" class="rail-btn" title="全屏切换">全屏</button>
+    <div id="telemetryPill" class="telemetry-pill" title="实时渲染 FPS / 逻辑 TPS / 网络延迟">
+      <span id="fpsReadout">-- FPS</span>
+      <span class="sep">|</span>
+      <span id="tpsReadout">25 TPS</span>
+      <span id="rttWrap" class="hidden"><span class="sep">|</span><span id="rttReadout">--ms</span></span>
+    </div>
+  </aside>
 
-      <div class="topbar-controls">
-        <label class="pacing-wrap" title="渲染刷新率模式 (F4 切换)">
-          <select id="pacingSelect" class="arcade-select" aria-label="渲染帧率模式">
-            <option value="auto" selected>自动高刷 (Auto)</option>
-            <option value="120">120Hz 插值</option>
-            <option value="90">90Hz 插值</option>
-            <option value="60">60Hz 插值</option>
-            <option value="25">25Hz 原生</option>
-          </select>
-        </label>
+  <!-- Slim Floating Replay Dock (ONLY visible while in Replay mode) -->
+  <section id="replayDock" class="replay-dock hidden" aria-label="回放控制条">
+    <div class="replay-dock-controls">
+      <button id="btnReplayPlay" type="button" class="arcade-btn primary small" disabled>播放</button>
+      <button id="btnReplayStepBack" type="button" class="arcade-btn small" disabled title="后退 1 帧">-1t</button>
+      <button id="btnReplayStepFwd" type="button" class="arcade-btn small" disabled title="前进 1 帧">+1t</button>
+      <select id="replaySpeed" class="arcade-select small" title="回放倍速">
+        <option value="0.25">0.25x</option>
+        <option value="0.5">0.5x</option>
+        <option value="1" selected>1x</option>
+        <option value="2">2x</option>
+        <option value="4">4x</option>
+      </select>
+      <span id="replayTickText" class="tick-readout">0 / 0</span>
+      <div class="scrubber-wrap">
+        <input id="replayScrubber" type="range" min="0" max="0" value="0" disabled />
+        <div id="killMarkers" class="kill-markers" aria-hidden="true"></div>
+      </div>
+      <div class="takeover-box">
+        <select id="takeoverSlot" class="arcade-select small" disabled title="选择接管坦克槽位"></select>
+        <button id="btnTakeover" type="button" class="arcade-btn accent small" disabled>接管 (G)</button>
+        <button id="btnCancelTakeover" type="button" class="arcade-btn small hidden">返回录像</button>
+      </div>
+      <button id="btnReplayOpenMenu" type="button" class="arcade-btn small" title="切换其它录像">换片</button>
+    </div>
+  </section>
 
-        <div id="telemetryPill" class="telemetry-pill" title="实时渲染 FPS / 逻辑 TPS / 网络延迟">
-          <span id="fpsReadout">-- FPS</span>
-          <span class="sep">|</span>
-          <span id="tpsReadout">25 TPS</span>
-          <span id="rttWrap" class="hidden"><span class="sep">|</span> <span id="rttReadout">-- ms</span></span>
+  <!-- Floating Overlay Menu Modal (NEVER resizes or squishes the canvas!) -->
+  <div id="menuModal" class="menu-modal hidden" role="dialog" aria-modal="true" aria-label="游戏菜单">
+    <div id="menuBackdrop" class="menu-backdrop"></div>
+    <div class="menu-card">
+      <header class="menu-header">
+        <div class="menu-brand">
+          <span class="brand-badge">4399</span>
+          <span class="brand-title">坦克动荡 v4.0</span>
         </div>
+        <nav class="mode-tabs" role="tablist" aria-label="功能分区">
+          <button class="tab-btn active" data-tab="duel" role="tab" aria-selected="true">原版 1v1</button>
+          <button class="tab-btn" data-tab="local" role="tab" aria-selected="false">多人/乱斗</button>
+          <button class="tab-btn" data-tab="online" role="tab" aria-selected="false">在线联机</button>
+          <button class="tab-btn" data-tab="replay" role="tab" aria-selected="false">回放工坊</button>
+        </nav>
+        <button id="btnCloseMenu" type="button" class="close-menu-btn" title="关闭菜单 (Esc)">× 关闭</button>
+      </header>
 
-        <button id="btnToggleLabels" type="button" class="icon-btn" title="循环切换头顶名牌: 透标 → 精简 → 关 (L)">名牌: 透标</button>
-        <button id="btnToggleTrails" type="button" class="icon-btn" title="切换坦克移动轨迹 (X)">轨迹: 关</button>
-        <button id="btnTouchToggle" type="button" class="icon-btn" title="显示/隐藏虚拟摇杆触控">手柄</button>
-        <button id="btnMute" type="button" class="icon-btn" title="静音切换 (U)">音效: 开</button>
-        <button id="btnFullscreen" type="button" class="icon-btn" title="全屏切换">全屏</button>
-        <button id="btnToggleSubbar" type="button" class="icon-btn subbar-toggle-btn" title="展开/收起模式与房间控制栏" aria-expanded="true">收起 ▴</button>
-      </div>
-    </header>
+      <div class="menu-body">
+        <!-- Tab 1: Pure 4399 1v1 Free Opponent Selector -->
+        <section id="panelDuel" class="tab-panel active">
+          <div class="section-head">
+            <h2 class="section-title">选择你的 1v1 对手</h2>
+            <span class="section-sub">Laika 本地零延迟秒开；高阶 Bot 自动接入联机对战房</span>
+          </div>
 
-    <!-- Sub-toolbar: Tab-specific Pure 4399 Controls -->
-    <section id="subbar" class="subbar">
-      <!-- Tab 1: Local 4399 Battle -->
-      <div id="panelLocal" class="tab-panel active">
-        <div class="panel-row">
-          <div class="btn-group">
-            <button class="arcade-btn" data-preset="1p_laika">1P vs Laika</button>
+          <div id="duelBotGrid" class="bot-grid" role="radiogroup" aria-label="1v1 对手列表"></div>
+
+          <div class="duel-options-row">
+            <div class="rule-switch-group" role="group" aria-label="1v1 规则">
+              <button id="duelRuleClassic" type="button" class="arcade-btn selected-preset" aria-pressed="true">经典原版 1v1</button>
+              <button id="duelRuleBrawl" type="button" class="arcade-btn" aria-pressed="false">护盾道具乱斗 1v1</button>
+            </div>
+            <label class="checkbox-field">
+              <input id="duelLargeMaze" type="checkbox" />
+              <span>10×7 大迷宫</span>
+            </label>
+          </div>
+
+          <div class="duel-cta-row">
+            <button id="btnStartDuel" type="button" class="arcade-btn primary duel-start-btn">开始 1v1 对决</button>
+            <span id="duelStatusText" class="duel-status-text">已选：Laika · 经典原版 1v1</span>
+          </div>
+        </section>
+
+        <!-- Tab 2: Local Multiplayer & Brawl Sandbox -->
+        <section id="panelLocal" class="tab-panel">
+          <div class="section-head">
+            <h2 class="section-title">本地预设与乱斗沙盒</h2>
+            <span class="section-sub">纯 WASM 25Hz 原版物理内核 · 最高 120/144Hz 丝滑插值</span>
+          </div>
+
+          <div class="btn-group wrap-group">
+            <button class="arcade-btn selected-preset" data-preset="1p_laika">1P vs Laika</button>
             <button class="arcade-btn" data-preset="2p_local">双人同屏 (WASD+方向键)</button>
             <button class="arcade-btn" data-preset="1p_2laika">1P vs 双Laika</button>
             <button class="arcade-btn" data-preset="3laika">三Laika观战</button>
             <button class="arcade-btn" data-preset="4p_large" title="10×7 大迷宫 + 分散出生，1P vs 3 Laika">4P 大迷宫混战</button>
             <button class="arcade-btn" data-preset="team_2v2" title="10×7 大迷宫 + 对角出生，P1+红AI vs 蓝双AI">2v2 团队战</button>
           </div>
-          <div class="btn-group">
-            <button id="btnLocalRestart" class="arcade-btn accent">重新开局 (R)</button>
-            <button id="btnLocalBrawl" class="arcade-btn" aria-pressed="false" title="开局全员护盾（护盾可抵挡2次任意致命伤害） + 随机原版4399道具 + 每2秒额外刷箱 (B)">护盾道具乱斗 (B)</button>
-            <button id="btnLocalSpawnCrate" class="arcade-btn" title="立即在战场刷出一个原版道具箱 (C)">刷道具箱 (C)</button>
-            <button id="btnWeaponDrawer" class="arcade-btn">武器/装备测试 ▾</button>
-          </div>
-        </div>
-        <div id="weaponDrawer" class="weapon-drawer hidden">
-          <span class="drawer-label">1P 武器:</span>
-          <button class="chip-btn" data-weapon="0">普通弹</button>
-          <button class="chip-btn" data-weapon="1">反射激光</button>
-          <button class="chip-btn" data-weapon="2">破片炸弹</button>
-          <button class="chip-btn" data-weapon="3">加特林</button>
-          <button class="chip-btn" data-weapon="4">追踪导弹</button>
-          <button class="chip-btn" data-weapon="5">遥控导弹</button>
-          <button class="chip-btn" data-weapon="6">死光炮</button>
-          <button class="chip-btn" data-weapon="7">隐形地雷</button>
-          <span class="drawer-divider"></span>
-          <span class="drawer-label">装备:</span>
-          <button class="chip-btn" data-equip="0">无装备</button>
-          <button class="chip-btn" data-equip="1">能量护盾</button>
-          <button class="chip-btn" data-equip="2">公牛冲锋</button>
-        </div>
-      </div>
 
-      <!-- Tab 2: Online Multiplayer -->
-      <div id="panelOnline" class="tab-panel">
-        <div class="panel-row online-form">
-          <label class="field">
-            <span>服务器</span>
-            <input id="netWsUrl" type="text" class="arcade-input url-input" placeholder="ws://127.0.0.1:11111/ws" />
-          </label>
-          <label class="field">
-            <span>房间号</span>
-            <input id="netRoomId" type="text" class="arcade-input short-input" value="room4399" maxlength="32" />
-          </label>
-          <label class="field">
-            <span>昵称</span>
-            <input id="netNickname" type="text" class="arcade-input short-input" value="WebP1" maxlength="16" />
-          </label>
-          <label class="field">
-            <span>身份</span>
-            <select id="netRole" class="arcade-select">
-              <option value="0" selected>参战</option>
-              <option value="3">观战</option>
-            </select>
-          </label>
-          <button id="btnNetConnect" type="button" class="arcade-btn primary">连接房间</button>
-          <button id="btnNetCopyInvite" type="button" class="arcade-btn" title="复制邀请链接，好友打开即自动定位到此房间">复制邀请链接</button>
-          <span id="netStatusBadge" class="status-badge">未连接</span>
-          <span id="netSyncBadge" class="status-badge ok hidden">0 不同步</span>
-          <button id="btnNetResync" type="button" class="arcade-btn small hidden" title="向服务器请求权威快照">请求同步</button>
-        </div>
-
-        <div id="netLobbyBar" class="lobby-bar hidden">
-          <div id="netSeatList" class="seat-list"></div>
-          <div class="lobby-rules">
-            <div id="netHostRules" class="host-rules host-only hidden">
-              <button id="btnNetRuleBrawl" type="button" class="arcade-btn small rule-toggle" aria-pressed="false" title="全员护盾乱斗 (可抵挡2次任意致命伤害)">护盾乱斗</button>
-              <button id="btnNetRuleLargeMaze" type="button" class="arcade-btn small rule-toggle" aria-pressed="false" title="10×7 大迷宫 + 分散出生">10×7大迷宫</button>
-              <button id="btnNetRuleTeam2v2" type="button" class="arcade-btn small rule-toggle" aria-pressed="false" title="2v2 红蓝团队战">2v2团队</button>
-            </div>
-            <span id="netRuleBadge" class="status-badge rule-badge">模式: 标准经典</span>
-          </div>
-          <div class="lobby-actions">
-            <button id="btnNetReady" type="button" class="arcade-btn">准备</button>
-            <button id="btnNetAddLaika" type="button" class="arcade-btn host-only hidden">+ 加 Laika</button>
-            <button id="btnNetRemoveLaika" type="button" class="arcade-btn host-only hidden">- 删 Laika</button>
-            <button id="btnNetStart" type="button" class="arcade-btn primary host-only hidden">开始对战</button>
-            <button id="btnNetRestart" type="button" class="arcade-btn accent host-only hidden">下一局</button>
-          </div>
-        </div>
-      </div>
-
-      <!-- Tab 3: Replay Workshop + Endgame Takeover -->
-      <div id="panelReplay" class="tab-panel">
-        <div class="panel-row replay-row">
-          <label class="arcade-btn file-btn">
-            打开 .ttrep 录像
-            <input id="replayFileInput" type="file" accept=".ttrep,application/octet-stream" hidden />
-          </label>
-          <button id="btnReplayPlay" class="arcade-btn primary" disabled>播放 / 暂停 (Space)</button>
-          <button id="btnReplayStepBack" class="arcade-btn small" disabled title="后退 1 帧">-1t</button>
-          <button id="btnReplayStepFwd" class="arcade-btn small" disabled title="前进 1 帧">+1t</button>
-          <select id="replaySpeed" class="arcade-select" title="回放倍速">
-            <option value="0.25">0.25x</option>
-            <option value="0.5">0.5x</option>
-            <option value="1" selected>1x</option>
-            <option value="2">2x</option>
-            <option value="4">4x</option>
-          </select>
-
-          <div class="takeover-box">
-            <select id="takeoverSlot" class="arcade-select" disabled title="选择接管坦克槽位"></select>
-            <button id="btnTakeover" class="arcade-btn accent" disabled>一键残局接管 (G)</button>
-            <button id="btnCancelTakeover" class="arcade-btn hidden">返回原录像 (Backspace)</button>
-          </div>
-        </div>
-
-        <div id="curatedStrip" class="curated-strip">
-          <span class="curated-label">精选斗蛐蛐录像</span>
-          <div id="curatedPills" class="curated-pills" role="list" aria-label="精选斗蛐蛐录像">
-            <span class="curated-empty">正在扫描精选录像...</span>
-          </div>
-          <button id="btnRefreshReplays" type="button" class="arcade-btn small curated-refresh" title="刷新精选录像列表">↻ 刷新</button>
-        </div>
-
-        <div class="timeline-row">
-          <span id="replayTickText" class="tick-readout">0 / 0</span>
-          <div class="scrubber-wrap">
-            <input id="replayScrubber" type="range" min="0" max="0" value="0" disabled />
-            <div id="killMarkers" class="kill-markers" aria-hidden="true"></div>
-          </div>
-          <span id="replayKillBadge" class="kill-badge hidden" title="红线为击杀时刻">击杀点: 0</span>
-          <span id="replayMetaText" class="meta-readout">拖入 .ttrep 文件到画布或点击打开</span>
-        </div>
-      </div>
-    </section>
-
-    <!-- Main 4399 Arena Stage -->
-    <main id="stageWrap" class="stage-wrap">
-      <div id="dropHint" class="drop-overlay hidden">松开即可加载 .ttrep 回放文件</div>
-      <div id="wasmStatusBanner" class="wasm-banner">正在加载 Pure 4399 WASM 核心与原版素材...</div>
-      <div id="takeoverBanner" class="takeover-banner hidden">
-        正在实时接管 <strong id="takeoverSlotLabel">P1</strong> 对战 Laika (WASD/方向键移动，空格开火，Backspace 返回原录像)
-      </div>
-
-      <canvas id="gameCanvas" class="game-canvas" aria-label="坦克动荡 4399 战场"></canvas>
-
-      <!-- Authentic 4399 Bottom Score & Laika Strip -->
-      <div id="scoreStrip" class="score-strip">
-        <div id="teamScorePill" class="team-score-pill hidden" aria-label="2v2 团队比分"></div>
-        <div id="scoreCards" class="score-cards"></div>
-        <div id="laikaBox" class="laika-box hidden">
-          <canvas id="laikaPortraitCanvas" width="76" height="64"></canvas>
-          <div class="laika-meta">
-            <span class="laika-name">Laika AI</span>
-            <span id="laikaMood" class="laika-mood">待命</span>
-          </div>
-        </div>
-      </div>
-
-      <!-- Mobile / Touch Fairness-Preserving Controls Overlay -->
-      <div id="touchLayer" class="touch-layer hidden" aria-label="移动端触控手柄">
-        <div class="touch-left">
-          <div class="touch-mode-switch">
-            <button id="btnPadMode" class="pad-switch-btn">切为十字键</button>
-          </div>
-          <!-- Analog Joystick (strictly quantized to 5-key 4399 TankInput) -->
-          <div id="joystickZone" class="joystick-zone">
-            <div class="joystick-base">
-              <div id="joystickKnob" class="joystick-knob"></div>
+          <div class="panel-row modal-row">
+            <div class="btn-group">
+              <button id="btnLocalModalRestart" type="button" class="arcade-btn accent">重新开局 (R)</button>
+              <button id="btnLocalModalBrawl" type="button" class="arcade-btn" aria-pressed="false">护盾道具乱斗 (B)</button>
+              <button id="btnLocalSpawnCrate" type="button" class="arcade-btn">刷道具箱 (C)</button>
+              <button id="btnWeaponDrawer" type="button" class="arcade-btn">武器/装备测试 ▾</button>
             </div>
           </div>
-          <!-- 5-Key Classic D-Pad -->
-          <div id="dpadZone" class="dpad-zone hidden">
-            <button class="dpad-btn up" data-bit="1">▲</button>
-            <button class="dpad-btn left" data-bit="4">◀</button>
-            <button class="dpad-btn right" data-bit="8">▶</button>
-            <button class="dpad-btn down" data-bit="2">▼</button>
-          </div>
-        </div>
 
-        <div class="touch-right">
-          <button id="btnTouchFire" class="fire-btn" aria-label="开火">FIRE</button>
+          <div id="weaponDrawer" class="weapon-drawer hidden">
+            <span class="drawer-label">1P 武器:</span>
+            <button class="chip-btn" data-weapon="0">普通弹</button>
+            <button class="chip-btn" data-weapon="1">反射激光</button>
+            <button class="chip-btn" data-weapon="2">破片炸弹</button>
+            <button class="chip-btn" data-weapon="3">加特林</button>
+            <button class="chip-btn" data-weapon="4">追踪导弹</button>
+            <button class="chip-btn" data-weapon="5">遥控导弹</button>
+            <button class="chip-btn" data-weapon="6">死光炮</button>
+            <button class="chip-btn" data-weapon="7">隐形地雷</button>
+            <span class="drawer-divider"></span>
+            <span class="drawer-label">装备:</span>
+            <button class="chip-btn" data-equip="0">无装备</button>
+            <button class="chip-btn" data-equip="1">能量护盾</button>
+            <button class="chip-btn" data-equip="2">公牛冲锋</button>
+          </div>
+
+          <div class="settings-strip">
+            <label class="field">
+              <span>刷新率</span>
+              <select id="pacingSelect" class="arcade-select" aria-label="渲染帧率模式">
+                <option value="auto" selected>自动高刷 (Auto)</option>
+                <option value="120">120Hz 插值</option>
+                <option value="90">90Hz 插值</option>
+                <option value="60">60Hz 插值</option>
+                <option value="25">25Hz 原生</option>
+              </select>
+            </label>
+            <button id="btnToggleTrails" type="button" class="arcade-btn" title="切换坦克移动轨迹 (X)">轨迹: 关</button>
+            <span class="shortcut-hint">1P: WASD+Space · 2P: 方向键+M · R重开 · B乱斗 · C刷箱 · L名牌 · X轨迹</span>
+          </div>
+        </section>
+
+        <!-- Tab 3: Online Multiplayer -->
+        <section id="panelOnline" class="tab-panel">
+          <div class="section-head">
+            <h2 class="section-title">在线联机大厅</h2>
+            <span class="section-sub">与桌面端 tank_server 互通 · 支持 2-8 人房间与 5 种 AI Bot</span>
+          </div>
+
+          <div class="panel-row online-form">
+            <label class="field">
+              <span>服务器</span>
+              <input id="netWsUrl" type="text" class="arcade-input url-input" placeholder="ws://127.0.0.1:11111/ws" />
+            </label>
+            <label class="field">
+              <span>房间号</span>
+              <input id="netRoomId" type="text" class="arcade-input short-input" value="room4399" maxlength="32" />
+            </label>
+            <label class="field">
+              <span>昵称</span>
+              <input id="netNickname" type="text" class="arcade-input short-input" value="WebP1" maxlength="16" />
+            </label>
+            <label class="field">
+              <span>身份</span>
+              <select id="netRole" class="arcade-select">
+                <option value="0" selected>参战</option>
+                <option value="3">观战</option>
+              </select>
+            </label>
+            <button id="btnNetConnect" type="button" class="arcade-btn primary">连接房间</button>
+            <button id="btnNetCopyInvite" type="button" class="arcade-btn" title="复制邀请链接，好友打开即自动定位到此房间">复制邀请链接</button>
+            <span id="netStatusBadge" class="status-badge">未连接</span>
+            <span id="netSyncBadge" class="status-badge ok hidden">0 不同步</span>
+            <button id="btnNetResync" type="button" class="arcade-btn small hidden" title="向服务器请求权威快照">请求同步</button>
+          </div>
+
+          <div id="netLobbyBar" class="lobby-bar hidden">
+            <div id="netSeatList" class="seat-list"></div>
+            <div class="lobby-rules">
+              <div id="netHostRules" class="host-rules host-only hidden">
+                <button id="btnNetRuleBrawl" type="button" class="arcade-btn small rule-toggle" aria-pressed="false">护盾乱斗</button>
+                <button id="btnNetRuleLargeMaze" type="button" class="arcade-btn small rule-toggle" aria-pressed="false">10×7大迷宫</button>
+                <button id="btnNetRuleTeam2v2" type="button" class="arcade-btn small rule-toggle" aria-pressed="false">2v2团队</button>
+              </div>
+              <span id="netRuleBadge" class="status-badge rule-badge">模式: 标准经典</span>
+            </div>
+            <div class="lobby-actions">
+              <button id="btnNetReady" type="button" class="arcade-btn">准备</button>
+              <select id="netBotSelect" class="arcade-select host-only hidden" aria-label="选择要添加的 AI Bot">
+                <option value="0">Laika</option>
+                <option value="1">Master4399</option>
+                <option value="2">Sniper</option>
+                <option value="3">Rusher</option>
+                <option value="4">Trapper</option>
+              </select>
+              <button id="btnNetAddBot" type="button" class="arcade-btn host-only hidden">+ 加 Bot</button>
+              <button id="btnNetAddLaika" type="button" class="arcade-btn host-only hidden">+ 加 Laika</button>
+              <button id="btnNetRemoveLaika" type="button" class="arcade-btn host-only hidden">- 删 AI</button>
+              <button id="btnNetStart" type="button" class="arcade-btn primary host-only hidden">开始对战</button>
+              <button id="btnNetRestart" type="button" class="arcade-btn accent host-only hidden">下一局</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 4: Replay Workshop -->
+        <section id="panelReplay" class="tab-panel">
+          <div class="section-head">
+            <h2 class="section-title">回放工坊 &amp; 残局接管</h2>
+            <span class="section-sub">加载 .ttrep 录像后自动收起菜单并在底部弹出精简播放条</span>
+          </div>
+
+          <div class="panel-row replay-row">
+            <label class="arcade-btn file-btn">
+              打开本地 .ttrep 录像
+              <input id="replayFileInput" type="file" accept=".ttrep,application/octet-stream" hidden />
+            </label>
+            <button id="btnRefreshReplays" type="button" class="arcade-btn small" title="刷新精选录像列表">↻ 刷新精选</button>
+            <button id="btnReplayWatchNow" type="button" class="arcade-btn primary small hidden">收起菜单观看</button>
+            <span id="replayKillBadge" class="kill-badge hidden" title="红线为击杀时刻">击杀点: 0</span>
+          </div>
+
+          <div id="curatedStrip" class="curated-strip">
+            <span class="curated-label">精选斗蛐蛐录像</span>
+            <div id="curatedPills" class="curated-pills" role="list" aria-label="精选斗蛐蛐录像">
+              <span class="curated-empty">正在扫描精选录像...</span>
+            </div>
+          </div>
+
+          <div class="replay-meta-bar">
+            <span id="replayMetaText" class="meta-readout">拖入 .ttrep 文件到画布、点击打开或选择上方精选录像</span>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- Customizable Mobile Touch Controls (3 Freely Draggable & Resizable Clusters) -->
+  <div id="touchLayer" class="touch-layer hidden" aria-label="移动端触控手柄">
+    <!-- Floating Layout Editor Toolbar (visible ONLY in .touch-editing mode) -->
+    <div id="touchEditorBar" class="touch-editor-bar hidden" role="region" aria-label="自定义键位编辑栏">
+      <span class="editor-title">拖动 摇杆 / 开火 / 倒车 到任意位置</span>
+      <label class="editor-slider">
+        <span>大小</span>
+        <input id="touchScaleRange" type="range" min="0.75" max="1.35" step="0.05" value="1" />
+        <span id="touchScaleVal" class="editor-val">100%</span>
+      </label>
+      <label class="editor-slider">
+        <span>透明</span>
+        <input id="touchOpacityRange" type="range" min="0.35" max="0.95" step="0.05" value="0.85" />
+        <span id="touchOpacityVal" class="editor-val">85%</span>
+      </label>
+      <button id="btnTouchResetLayout" type="button" class="arcade-btn small">恢复默认</button>
+      <button id="btnTouchDoneEdit" type="button" class="arcade-btn primary small">完成保存</button>
+    </div>
+
+    <!-- Cluster 1: Left Stick / D-Pad + 3-Mode Switcher -->
+    <div id="touchStickCluster" class="touch-cluster" data-cluster="stick">
+      <div class="touch-drag-badge">摇杆 · 拖动</div>
+      <div class="touch-mode-switch">
+        <button id="btnPadMode" type="button" class="pad-switch-btn">智能摇杆</button>
+      </div>
+      <div id="joystickZone" class="joystick-zone">
+        <div class="joystick-base">
+          <span class="joy-dir-hint joy-dir-up">前</span>
+          <span class="joy-dir-hint joy-dir-down">后</span>
+          <div id="joystickKnob" class="joystick-knob"></div>
         </div>
       </div>
-    </main>
+      <div id="dpadZone" class="dpad-zone hidden">
+        <button class="dpad-btn up" data-bit="1" type="button">▲</button>
+        <button class="dpad-btn left" data-bit="4" type="button">◀</button>
+        <button class="dpad-btn right" data-bit="8" type="button">▶</button>
+        <button class="dpad-btn down" data-bit="2" type="button">▼</button>
+      </div>
+    </div>
 
-    <footer class="footer-hint">
-      <span>1P: WASD + Space (单人时也可用方向键 + M)</span>
-      <span class="sep">|</span>
-      <span>2P: 方向键 + M / Enter</span>
-      <span class="sep">|</span>
-      <span>R 重开 · B 护盾乱斗 · C 刷箱 · F4 切换刷新率 · U 静音 · L 名牌 · X 轨迹 · G 残局接管</span>
-    </footer>
+    <!-- Cluster 2: Dedicated Reverse Button -->
+    <div id="touchRevCluster" class="touch-cluster" data-cluster="rev">
+      <div class="touch-drag-badge">倒车 · 拖动</div>
+      <button id="btnTouchRev" type="button" class="rev-btn" aria-label="倒车">
+        <span class="rev-main">倒车</span>
+        <span class="rev-sub">REV</span>
+      </button>
+    </div>
+
+    <!-- Cluster 3: Right Fire Button -->
+    <div id="touchFireCluster" class="touch-cluster" data-cluster="fire">
+      <div class="touch-drag-badge">开火 · 拖动</div>
+      <button id="btnTouchFire" type="button" class="fire-btn" aria-label="开火">FIRE</button>
+    </div>
   </div>
 
   <script type="module" src="./app.js"></script>

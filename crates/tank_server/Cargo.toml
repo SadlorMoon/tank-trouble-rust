@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 tank_core = { path = "../tank_core" }
 tank_ai = { path = "../tank_ai" }
+tank_arena = { path = "../tank_arena" }
 tank_net = { path = "../tank_net" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake"] }

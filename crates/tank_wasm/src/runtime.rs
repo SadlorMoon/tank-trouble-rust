@@ -338,6 +338,11 @@ impl Engine {
         self.write_out_bytes(&bytes)
     }
 
+    pub fn net_encode_host_add_bot(&mut self, bot_kind: u8) -> u32 {
+        let bytes = ClientMsg::HostCommand(HostAction::AddBot { bot_kind }).encode();
+        self.write_out_bytes(&bytes)
+    }
+
     pub fn net_encode_host_remove_laika(&mut self) -> u32 {
         let bytes = ClientMsg::HostCommand(HostAction::RemoveLaika).encode();
         self.write_out_bytes(&bytes)

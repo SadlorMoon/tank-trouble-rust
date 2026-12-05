@@ -235,6 +235,20 @@ async fn build_http_response(raw_req: &[u8], state: &ServerState) -> HttpRespons
         return HttpResponse::json(body, head_only);
     }
 
+    if decoded_path == "/api/bots" {
+        let repo_root = state.repo_root.clone();
+        let task = tokio::task::spawn_blocking(move || crate::bots::bots_catalog_json(&repo_root));
+        return match task.await {
+            Ok(body) => HttpResponse::json(body, head_only),
+            Err(_) => HttpResponse::text(
+                500,
+                "Internal Server Error",
+                "500 Internal Server Error\n",
+                head_only,
+            ),
+        };
+    }
+
     let Some(web_dir) = state.config.web_dir.clone() else {
         return HttpResponse::text(404, "Not Found", "404 Not Found\n", head_only);
     };

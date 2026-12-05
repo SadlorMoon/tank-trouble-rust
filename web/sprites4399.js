@@ -342,6 +342,8 @@ export class Sprites4399 {
   drawSprite(ctx, sprite, ox, oy, x, y, angleDeg, entityScale, viewScale, alpha = 1.0) {
     if (!sprite || !sprite.image || alpha <= 0) return false;
     ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    if ('imageSmoothingQuality' in ctx) ctx.imageSmoothingQuality = 'high';
     if (alpha < 0.999) ctx.globalAlpha *= alpha;
     ctx.translate(ox + x * viewScale, oy + y * viewScale);
     if (angleDeg !== 0) ctx.rotate((angleDeg * Math.PI) / 180);
@@ -350,6 +352,32 @@ export class Sprites4399 {
     ctx.drawImage(sprite.image, sprite.offset[0] * this.ppu, sprite.offset[1] * this.ppu);
     ctx.restore();
     return true;
+  }
+
+  _drawTankShadow(ctx, ox, oy, x, y, angleDeg, tankScale, viewScale) {
+    const s = tankScale * viewScale;
+    ctx.save();
+    ctx.translate(ox + x * viewScale + 4.8 * s, oy + y * viewScale + 6.4 * s);
+    ctx.rotate((angleDeg * Math.PI) / 180);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.14)';
+    ctx.beginPath();
+    if (typeof ctx.roundRect === 'function') {
+      ctx.roundRect(-29 * s, -39 * s, 58 * s, 78 * s, 9 * s);
+    } else {
+      ctx.rect(-29 * s, -39 * s, 58 * s, 78 * s);
+    }
+    ctx.fill();
+    ctx.restore();
+  }
+
+  _drawCrateShadow(ctx, ox, oy, x, y, angleDeg, crateScale, viewScale) {
+    const s = crateScale * viewScale;
+    ctx.save();
+    ctx.translate(ox + x * viewScale + 1.4 * s, oy + y * viewScale + 1.9 * s);
+    ctx.rotate((angleDeg * Math.PI) / 180);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.15)';
+    ctx.fillRect(-10 * s, -10 * s, 20 * s, 20 * s);
+    ctx.restore();
   }
 
   drawTank(ctx, ox, oy, x, y, angleDeg, tankScale, weapon, turretVariant, hasElToro, slot, aiMask, viewScale, isTeam2v2 = false) {
@@ -371,6 +399,8 @@ export class Sprites4399 {
         turret = this.getTinted('tank/turrets/bullet', slot, aiMask, false, isTeam2v2);
       }
     }
+
+    this._drawTankShadow(ctx, ox, oy, x, y, angleDeg, tankScale, viewScale);
 
     if (hull && turret) {
       this.drawSprite(ctx, hull, ox, oy, x, y, angleDeg, tankScale, viewScale, 1.0);
@@ -540,11 +570,13 @@ export class Sprites4399 {
     }
 
     if (sprite) {
+      this._drawCrateShadow(ctx, ox, oy, crate.x, crate.y, angle, crateScale, viewScale);
       this.drawSprite(ctx, sprite, ox, oy, crate.x, crate.y, angle, crateScale, viewScale, 1.0);
       return;
     }
 
     // Vector wooden crate fallback
+    this._drawCrateShadow(ctx, ox, oy, crate.x, crate.y, angle, crateScale, viewScale);
     ctx.save();
     ctx.translate(ox + crate.x * viewScale, oy + crate.y * viewScale);
     ctx.rotate((angle * Math.PI) / 180);

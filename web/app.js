@@ -398,6 +398,13 @@ class WasmBridge {
     return this._readOutBytes(this.exports.net_encode_host_add_laika());
   }
 
+  netEncodeHostAddBot(botKind = 0) {
+    if (this.has('net_encode_host_add_bot')) {
+      return this._readOutBytes(this.exports.net_encode_host_add_bot(botKind >>> 0));
+    }
+    return this.netEncodeHostAddLaika();
+  }
+
   netEncodeHostRemoveLaika() {
     if (!this.has('net_encode_host_remove_laika')) return new Uint8Array(0);
     return this._readOutBytes(this.exports.net_encode_host_remove_laika());
@@ -1159,7 +1166,7 @@ class SpectatorOverlay {
     ctx.restore();
   }
 
-  drawKillFeed(ctx, cssWidth, nowMs) {
+  drawKillFeed(ctx, cssWidth, nowMs, rightInset = 92) {
     if (this.killFeed.length === 0) return;
 
     ctx.save();
@@ -1168,7 +1175,7 @@ class SpectatorOverlay {
     const fontVerb = '700 11px "Microsoft YaHei", "PingFang SC", system-ui, sans-serif';
     const cardH = 26;
     const gap = 6;
-    const rightMargin = 10;
+    const rightMargin = Math.max(10, rightInset);
     let y = 10;
 
     for (const item of this.killFeed) {
@@ -1290,7 +1297,7 @@ class Renderer4399 {
     }
   }
 
-  _computeLayout(snap) {
+  _computeLayout(snap, replayDockVisible = false) {
     const dims = Array.isArray(snap.dimensions) ? snap.dimensions : [10, 7];
     const scale = Number(snap.scale) || 50;
     const worldW = dims[0] * scale;
@@ -1298,12 +1305,42 @@ class Renderer4399 {
     const halfWall = Math.floor(scale / 16);
     const pad = halfWall + 4;
 
-    const availW = Math.max(100, this.cssWidth - 16);
-    const availH = Math.max(100, this.cssHeight - 16);
+    const isPortrait = this.cssWidth < 700 && this.cssHeight > this.cssWidth;
+    let leftPad;
+    let rightPad;
+    let topPad;
+    let bottomPad;
+    if (isPortrait) {
+      leftPad = 10;
+      rightPad = 76;
+      topPad = 94;
+      bottomPad = replayDockVisible ? 64 : 16;
+    } else if (this.cssWidth >= 1024 && this.cssHeight > 540) {
+      leftPad = 166;
+      rightPad = 92;
+      topPad = 10;
+      bottomPad = replayDockVisible ? 58 : 10;
+    } else {
+      leftPad = 136;
+      rightPad = 78;
+      topPad = 6;
+      bottomPad = replayDockVisible ? 52 : 6;
+    }
+
+    const availW = Math.max(120, this.cssWidth - leftPad - rightPad);
+    const availH = Math.max(120, this.cssHeight - topPad - bottomPad);
     const viewScale = Math.min(availW / (worldW + pad * 2), availH / (worldH + pad * 2));
-    const ox = (this.cssWidth - worldW * viewScale) * 0.5;
-    const oy = (this.cssHeight - worldH * viewScale) * 0.5;
-    return { worldW, worldH, scale, halfWall, viewScale, ox, oy };
+    const drawW = worldW * viewScale;
+    const drawH = worldH * viewScale;
+    const padPx = pad * viewScale;
+
+    // Keep battlefield dead-centered horizontally whenever it fits cleanly between side rails!
+    const idealOx = (this.cssWidth - drawW) * 0.5;
+    const minOx = leftPad + padPx;
+    const maxOx = this.cssWidth - rightPad - drawW - padPx;
+    const ox = minOx <= maxOx ? clamp(idealOx, minOx, maxOx) : leftPad + (availW - drawW) * 0.5;
+    const oy = topPad + (availH - drawH) * 0.5;
+    return { worldW, worldH, scale, halfWall, viewScale, ox, oy, rightPad };
   }
 
   _ensureArenaCache(snap, layout) {
@@ -1364,7 +1401,8 @@ class Renderer4399 {
       return;
     }
 
-    const layout = this._computeLayout(snap);
+    const replayDockVisible = Boolean(spectatorCtx && spectatorCtx.replayDockVisible);
+    const layout = this._computeLayout(snap, replayDockVisible);
     this._ensureArenaCache(snap, layout);
 
     const shake = this.vfx.getShakePixels(layout.viewScale);
@@ -1568,22 +1606,14 @@ class Renderer4399 {
       );
     }
 
-    // 16. Minimalist corner round badge inside stage
-    if (modeLabel) {
-      ctx.save();
-      ctx.font = '700 11px ui-monospace, Consolas, monospace';
-      ctx.fillStyle = 'rgba(0,0,0,0.45)';
-      ctx.textAlign = 'left';
-      const tags = [`R${snap.round || 1}`, `T${snap.tick || 0}`, modeLabel];
-      if (isTeam2v2) tags.push('2v2团队战');
-      if (snap.brawl_mode) tags.push('护盾乱斗·全伤2次');
-      ctx.fillText(tags.join(' · '), 10, 18);
-      ctx.restore();
-    }
-
-    // 17. Auto Kill Feed toast (top-right inside canvas, 3.5s fade)
+    // 16. Auto Kill Feed toast (kept clear of Right Side Rail, 3.5s fade)
     if (spectatorCtx && spectatorCtx.overlay) {
-      spectatorCtx.overlay.drawKillFeed(ctx, this.cssWidth, spectatorCtx.nowMs || performance.now());
+      spectatorCtx.overlay.drawKillFeed(
+        ctx,
+        this.cssWidth,
+        spectatorCtx.nowMs || performance.now(),
+        (layout.rightPad || 88) + 8
+      );
     }
   }
 
@@ -1617,24 +1647,191 @@ class Renderer4399 {
 }
 
 // ============================================================================
-// Fairness-Preserving Input Controller (Desktop Keyboard + Mobile Joystick/D-Pad)
+// Fairness-Preserving Input Controller (Desktop Keyboard + Customizable Mobile Touch Controls)
 // ============================================================================
+const PAD_MODES = ['smart', 'tank', 'dpad'];
+const PAD_MODE_LABELS = {
+  smart: '智能摇杆',
+  tank: '坦克摇杆',
+  dpad: '十字键',
+};
+const DEFAULT_TOUCH_LAYOUT_LANDSCAPE = {
+  stick: { xPct: 14, yPct: 74 },
+  rev: { xPct: 75, yPct: 82 },
+  fire: { xPct: 89, yPct: 75 },
+  scale: 1.0,
+  opacity: 0.85,
+};
+const DEFAULT_TOUCH_LAYOUT_PORTRAIT = {
+  stick: { xPct: 24, yPct: 83 },
+  rev: { xPct: 58, yPct: 86 },
+  fire: { xPct: 82, yPct: 83 },
+  scale: 1.0,
+  opacity: 0.85,
+};
+
 class InputController {
-  constructor(dom, audio) {
+  constructor(dom, audio, onToast = null) {
     this.dom = dom;
     this.audio = audio;
+    this.onToast = onToast;
     this.keys = new Set();
 
     // Touch state
     this.touchEnabled = false;
-    this.useDpad = false;
+    this.editMode = false;
+    this.padMode = this._loadSavedPadMode();
+    this.smartInReverse = false;
     this.joyPointerId = null;
     this.joyVec = { x: 0, y: 0 };
     this.dpadBits = 0;
     this.firePointers = new Set();
+    this.revPointers = new Set();
+    this.layout = this._loadOrientationLayout();
 
     this._bindKeyboard();
     this._bindTouch();
+    this._bindLayoutEditor();
+    this._applyPadModeUi();
+    this._applyTouchLayout();
+  }
+
+  _loadSavedPadMode() {
+    try {
+      const v = localStorage.getItem('tt4399_pad_mode');
+      if (PAD_MODES.includes(v)) return v;
+    } catch (_) {}
+    return 'smart';
+  }
+
+  _isLandscape() {
+    return window.innerWidth >= window.innerHeight;
+  }
+
+  _layoutStorageKey() {
+    return this._isLandscape() ? 'tt4399_touch_layout_landscape' : 'tt4399_touch_layout_portrait';
+  }
+
+  _defaultLayoutForOrientation() {
+    const src = this._isLandscape() ? DEFAULT_TOUCH_LAYOUT_LANDSCAPE : DEFAULT_TOUCH_LAYOUT_PORTRAIT;
+    return {
+      stick: { ...src.stick },
+      rev: { ...src.rev },
+      fire: { ...src.fire },
+      scale: src.scale,
+      opacity: src.opacity,
+    };
+  }
+
+  _loadOrientationLayout() {
+    const def = this._defaultLayoutForOrientation();
+    try {
+      const raw = localStorage.getItem(this._layoutStorageKey());
+      if (!raw) return def;
+      const parsed = JSON.parse(raw);
+      return {
+        stick: {
+          xPct: clamp(Number(parsed?.stick?.xPct) || def.stick.xPct, 6, 94),
+          yPct: clamp(Number(parsed?.stick?.yPct) || def.stick.yPct, 10, 92),
+        },
+        rev: {
+          xPct: clamp(Number(parsed?.rev?.xPct) || def.rev.xPct, 6, 94),
+          yPct: clamp(Number(parsed?.rev?.yPct) || def.rev.yPct, 10, 92),
+        },
+        fire: {
+          xPct: clamp(Number(parsed?.fire?.xPct) || def.fire.xPct, 6, 94),
+          yPct: clamp(Number(parsed?.fire?.yPct) || def.fire.yPct, 10, 92),
+        },
+        scale: clamp(Number(parsed?.scale) || def.scale, 0.75, 1.35),
+        opacity: clamp(Number(parsed?.opacity) || def.opacity, 0.35, 0.95),
+      };
+    } catch (_) {
+      return def;
+    }
+  }
+
+  _saveOrientationLayout() {
+    try {
+      localStorage.setItem(this._layoutStorageKey(), JSON.stringify(this.layout));
+    } catch (_) {}
+  }
+
+  reloadLayoutForOrientation() {
+    this.layout = this._loadOrientationLayout();
+    this._applyTouchLayout();
+  }
+
+  _applyTouchLayout() {
+    const clusters = [
+      ['stick', this.dom.touchStickCluster],
+      ['rev', this.dom.touchRevCluster],
+      ['fire', this.dom.touchFireCluster],
+    ];
+    for (const [key, el] of clusters) {
+      if (!el || !this.layout[key]) continue;
+      el.style.left = `${this.layout[key].xPct.toFixed(2)}%`;
+      el.style.top = `${this.layout[key].yPct.toFixed(2)}%`;
+    }
+    if (this.dom.touchLayer) {
+      this.dom.touchLayer.style.setProperty('--touch-scale', this.layout.scale.toFixed(2));
+      this.dom.touchLayer.style.setProperty('--touch-opacity', this.layout.opacity.toFixed(2));
+    }
+    if (this.dom.touchScaleRange) {
+      this.dom.touchScaleRange.value = String(this.layout.scale);
+    }
+    if (this.dom.touchScaleVal) {
+      this.dom.touchScaleVal.textContent = `${Math.round(this.layout.scale * 100)}%`;
+    }
+    if (this.dom.touchOpacityRange) {
+      this.dom.touchOpacityRange.value = String(this.layout.opacity);
+    }
+    if (this.dom.touchOpacityVal) {
+      this.dom.touchOpacityVal.textContent = `${Math.round(this.layout.opacity * 100)}%`;
+    }
+  }
+
+  _applyPadModeUi() {
+    const isDpad = this.padMode === 'dpad';
+    this.dom.joystickZone?.classList.toggle('hidden', isDpad);
+    this.dom.joystickZone?.classList.toggle('tank-mode', this.padMode === 'tank');
+    this.dom.dpadZone?.classList.toggle('hidden', !isDpad);
+    if (this.dom.btnPadMode) {
+      this.dom.btnPadMode.textContent = PAD_MODE_LABELS[this.padMode] || '智能摇杆';
+    }
+  }
+
+  _clearTouchActiveInputs() {
+    this.joyPointerId = null;
+    this.joyVec = { x: 0, y: 0 };
+    this.dpadBits = 0;
+    this.smartInReverse = false;
+    this.firePointers.clear();
+    this.revPointers.clear();
+    this._updateJoystickVisual(0, 0);
+    this.dom.btnTouchFire?.classList.remove('active');
+    this.dom.btnTouchRev?.classList.remove('active');
+    if (this.dom.dpadZone) {
+      for (const btn of this.dom.dpadZone.querySelectorAll('.dpad-btn')) {
+        btn.classList.remove('active');
+      }
+    }
+  }
+
+  setEditMode(enabled) {
+    const next = Boolean(enabled);
+    if (next && !this.touchEnabled) {
+      this.setTouchVisible(true);
+    }
+    this.editMode = next;
+    this._clearTouchActiveInputs();
+    this.dom.touchLayer?.classList.toggle('touch-editing', this.editMode);
+    this.dom.touchEditorBar?.classList.toggle('hidden', !this.editMode);
+    this.dom.btnEditTouch?.classList.toggle('active', this.editMode);
+    if (this.editMode) {
+      this._applyTouchLayout();
+    } else {
+      this._saveOrientationLayout();
+    }
   }
 
   _bindKeyboard() {
@@ -1653,12 +1850,7 @@ class InputController {
 
     window.addEventListener('blur', () => {
       this.keys.clear();
-      this.joyPointerId = null;
-      this.joyVec = { x: 0, y: 0 };
-      this.dpadBits = 0;
-      this.firePointers.clear();
-      this._updateJoystickVisual();
-      this.dom.btnTouchFire.classList.remove('active');
+      this._clearTouchActiveInputs();
     });
   }
 
@@ -1669,31 +1861,48 @@ class InputController {
   }
 
   _bindTouch() {
-    // Only auto-enable touch controls on touch-primary devices (phones/tablets); desktop stays clean with mouse/keyboard
+    // Only auto-enable touch controls on touch-primary devices (phones/tablets); desktop stays clean
     const coarse = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
     const noHover = window.matchMedia && window.matchMedia('(hover: none)').matches;
     if (coarse && noHover) {
       this.setTouchVisible(true);
     }
 
-    this.dom.btnTouchToggle.addEventListener('click', () => {
+    this.dom.btnTouchToggle?.addEventListener('click', () => {
       this.audio.unlock();
       this.audio.playUiClick();
+      if (this.touchEnabled && this.editMode) {
+        this.setEditMode(false);
+      }
       this.setTouchVisible(!this.touchEnabled);
     });
 
-    this.dom.btnPadMode.addEventListener('click', () => {
+    this.dom.btnPadMode?.addEventListener('click', (e) => {
+      if (this.editMode) {
+        e.preventDefault();
+        return;
+      }
       this.audio.unlock();
-      this.useDpad = !this.useDpad;
-      this.dom.joystickZone.classList.toggle('hidden', this.useDpad);
-      this.dom.dpadZone.classList.toggle('hidden', !this.useDpad);
-      this.dom.btnPadMode.textContent = this.useDpad ? '切为模拟摇杆' : '切为十字键';
-      this.joyVec = { x: 0, y: 0 };
-      this.dpadBits = 0;
-      this._updateJoystickVisual();
+      this.audio.playUiClick();
+      const idx = PAD_MODES.indexOf(this.padMode);
+      this.padMode = PAD_MODES[(idx + 1) % PAD_MODES.length];
+      try {
+        localStorage.setItem('tt4399_pad_mode', this.padMode);
+      } catch (_) {}
+      this._clearTouchActiveInputs();
+      this._applyPadModeUi();
+      if (this.onToast) {
+        const desc =
+          this.padMode === 'smart'
+            ? '智能摇杆（宽滞回防误倒车 + 右侧独立倒车键）'
+            : this.padMode === 'tank'
+              ? '坦克直控摇杆（上下进退 · 左右转向 · 永不自动翻转）'
+              : '经典十字键（4向独立按键）';
+        this.onToast(`手柄模式：${desc}`, '', 2000);
+      }
     });
 
-    // Virtual analog joystick (radius scales smoothly between portrait 132px and landscape 96px)
+    // Virtual analog joystick
     const joyZone = this.dom.joystickZone;
     const updateJoy = (clientX, clientY) => {
       const rect = joyZone.getBoundingClientRect();
@@ -1709,10 +1918,13 @@ class InputController {
       }
       this.joyVec.x = dx / maxRadius;
       this.joyVec.y = dy / maxRadius;
-      this._updateJoystickVisual(dx, dy);
+      // Visual knob offset compensates for cluster CSS scale
+      const invScale = 1 / Math.max(0.5, this.layout.scale || 1);
+      this._updateJoystickVisual(dx * invScale, dy * invScale);
     };
 
-    joyZone.addEventListener('pointerdown', (e) => {
+    joyZone?.addEventListener('pointerdown', (e) => {
+      if (this.editMode) return;
       this.audio.unlock();
       if (this.joyPointerId !== null) return;
       this.joyPointerId = e.pointerId;
@@ -1721,8 +1933,8 @@ class InputController {
       e.preventDefault();
     });
 
-    joyZone.addEventListener('pointermove', (e) => {
-      if (e.pointerId !== this.joyPointerId) return;
+    joyZone?.addEventListener('pointermove', (e) => {
+      if (this.editMode || e.pointerId !== this.joyPointerId) return;
       updateJoy(e.clientX, e.clientY);
       e.preventDefault();
     });
@@ -1731,13 +1943,14 @@ class InputController {
       if (e.pointerId !== this.joyPointerId) return;
       this.joyPointerId = null;
       this.joyVec = { x: 0, y: 0 };
+      this.smartInReverse = false;
       this._updateJoystickVisual(0, 0);
     };
-    joyZone.addEventListener('pointerup', releaseJoy);
-    joyZone.addEventListener('pointercancel', releaseJoy);
+    joyZone?.addEventListener('pointerup', releaseJoy);
+    joyZone?.addEventListener('pointercancel', releaseJoy);
 
     // 5-key D-Pad buttons
-    const dpadBtns = this.dom.dpadZone.querySelectorAll('.dpad-btn');
+    const dpadBtns = this.dom.dpadZone ? this.dom.dpadZone.querySelectorAll('.dpad-btn') : [];
     const activeDpadPointers = new Map();
     const recomputeDpad = () => {
       let bits = 0;
@@ -1752,6 +1965,7 @@ class InputController {
     for (const btn of dpadBtns) {
       const bit = Number(btn.dataset.bit) || 0;
       btn.addEventListener('pointerdown', (e) => {
+        if (this.editMode) return;
         this.audio.unlock();
         btn.setPointerCapture(e.pointerId);
         activeDpadPointers.set(e.pointerId, bit);
@@ -1766,9 +1980,27 @@ class InputController {
       btn.addEventListener('pointercancel', up);
     }
 
+    // Dedicated Reverse button (multi-touch independent)
+    const revBtn = this.dom.btnTouchRev;
+    revBtn?.addEventListener('pointerdown', (e) => {
+      if (this.editMode) return;
+      this.audio.unlock();
+      revBtn.setPointerCapture(e.pointerId);
+      this.revPointers.add(e.pointerId);
+      revBtn.classList.add('active');
+      e.preventDefault();
+    });
+    const releaseRev = (e) => {
+      this.revPointers.delete(e.pointerId);
+      if (this.revPointers.size === 0) revBtn?.classList.remove('active');
+    };
+    revBtn?.addEventListener('pointerup', releaseRev);
+    revBtn?.addEventListener('pointercancel', releaseRev);
+
     // Fire button (multi-touch independent)
     const fireBtn = this.dom.btnTouchFire;
-    fireBtn.addEventListener('pointerdown', (e) => {
+    fireBtn?.addEventListener('pointerdown', (e) => {
+      if (this.editMode) return;
       this.audio.unlock();
       fireBtn.setPointerCapture(e.pointerId);
       this.firePointers.add(e.pointerId);
@@ -1778,36 +2010,162 @@ class InputController {
     });
     const releaseFire = (e) => {
       this.firePointers.delete(e.pointerId);
-      if (this.firePointers.size === 0) fireBtn.classList.remove('active');
+      if (this.firePointers.size === 0) fireBtn?.classList.remove('active');
     };
-    fireBtn.addEventListener('pointerup', releaseFire);
-    fireBtn.addEventListener('pointercancel', releaseFire);
+    fireBtn?.addEventListener('pointerup', releaseFire);
+    fireBtn?.addEventListener('pointercancel', releaseFire);
+  }
+
+  _bindLayoutEditor() {
+    this.dom.btnEditTouch?.addEventListener('click', () => {
+      this.audio.unlock();
+      this.audio.playUiClick();
+      this.setEditMode(!this.editMode);
+    });
+
+    this.dom.btnTouchDoneEdit?.addEventListener('click', () => {
+      this.audio.playUiClick();
+      this.setEditMode(false);
+      if (this.onToast) this.onToast('已保存当前方向自定义键位', 'ok', 1800);
+    });
+
+    this.dom.btnTouchResetLayout?.addEventListener('click', () => {
+      this.audio.playUiClick();
+      this.layout = this._defaultLayoutForOrientation();
+      this._applyTouchLayout();
+      this._saveOrientationLayout();
+      if (this.onToast) this.onToast('已恢复默认触控键位', '', 1600);
+    });
+
+    this.dom.touchScaleRange?.addEventListener('input', () => {
+      this.layout.scale = clamp(Number(this.dom.touchScaleRange.value) || 1.0, 0.75, 1.35);
+      this._applyTouchLayout();
+      this._saveOrientationLayout();
+    });
+
+    this.dom.touchOpacityRange?.addEventListener('input', () => {
+      this.layout.opacity = clamp(Number(this.dom.touchOpacityRange.value) || 0.85, 0.35, 0.95);
+      this._applyTouchLayout();
+      this._saveOrientationLayout();
+    });
+
+    const clusters = [
+      ['stick', this.dom.touchStickCluster],
+      ['rev', this.dom.touchRevCluster],
+      ['fire', this.dom.touchFireCluster],
+    ];
+    for (const [key, el] of clusters) {
+      if (!el) continue;
+      let dragPid = null;
+      let startX = 0;
+      let startY = 0;
+      let origXPct = 50;
+      let origYPct = 50;
+
+      el.addEventListener(
+        'pointerdown',
+        (e) => {
+          if (!this.editMode) return;
+          dragPid = e.pointerId;
+          startX = e.clientX;
+          startY = e.clientY;
+          origXPct = this.layout[key].xPct;
+          origYPct = this.layout[key].yPct;
+          el.classList.add('dragging');
+          el.setPointerCapture(e.pointerId);
+          e.preventDefault();
+          e.stopPropagation();
+        },
+        true
+      );
+
+      el.addEventListener(
+        'pointermove',
+        (e) => {
+          if (!this.editMode || e.pointerId !== dragPid) return;
+          const vw = Math.max(1, window.innerWidth);
+          const vh = Math.max(1, window.innerHeight);
+          const dxPct = ((e.clientX - startX) / vw) * 100;
+          const dyPct = ((e.clientY - startY) / vh) * 100;
+          this.layout[key].xPct = clamp(origXPct + dxPct, 6, 94);
+          this.layout[key].yPct = clamp(origYPct + dyPct, 10, 92);
+          el.style.left = `${this.layout[key].xPct.toFixed(2)}%`;
+          el.style.top = `${this.layout[key].yPct.toFixed(2)}%`;
+          e.preventDefault();
+          e.stopPropagation();
+        },
+        true
+      );
+
+      const finishDrag = (e) => {
+        if (e.pointerId !== dragPid) return;
+        dragPid = null;
+        el.classList.remove('dragging');
+        this._saveOrientationLayout();
+      };
+      el.addEventListener('pointerup', finishDrag, true);
+      el.addEventListener('pointercancel', finishDrag, true);
+    }
   }
 
   setTouchVisible(visible) {
     this.touchEnabled = Boolean(visible);
-    this.dom.touchLayer.classList.toggle('hidden', !this.touchEnabled);
-    this.dom.btnTouchToggle.classList.toggle('active', this.touchEnabled);
+    this.dom.touchLayer?.classList.toggle('hidden', !this.touchEnabled);
+    this.dom.btnTouchToggle?.classList.toggle('active', this.touchEnabled);
+    if (!this.touchEnabled) {
+      this._clearTouchActiveInputs();
+    }
   }
 
   _updateJoystickVisual(dx = 0, dy = 0) {
-    this.dom.joystickKnob.style.transform = `translate(${dx.toFixed(1)}px, ${dy.toFixed(1)}px)`;
+    if (this.dom.joystickKnob) {
+      this.dom.joystickKnob.style.transform = `translate(${dx.toFixed(1)}px, ${dy.toFixed(1)}px)`;
+    }
   }
 
   /**
-   * Translates virtual joystick vector strictly into a legal 5-bit 4399 TankInput byte.
-   * Respects exact 10 deg/tick turn-rate fairness by comparing desired heading vs controlled tank/RC missile angle.
+   * Translates virtual joystick + dedicated Reverse button strictly into a legal 5-bit 4399 TankInput byte.
+   * Modes:
+   *   - 'smart': heading joystick with wide hysteresis (enter reverse > 125 deg, exit < 88 deg) + dedicated REV override.
+   *   - 'tank':  direct WASD-style analog mapping (zero auto-flip ever).
+   *   - 'dpad':  classic 4-way D-Pad + dedicated REV button.
    */
   _joystickToBitmask(snap, controlledSlot) {
+    const revHeld = this.revPointers.size > 0;
     const mag = Math.hypot(this.joyVec.x, this.joyVec.y);
-    if (mag < 0.18) return 0;
+
+    // Tank direct analog mode: zero auto-flip ever!
+    if (this.padMode === 'tank') {
+      let bits = 0;
+      if (revHeld) {
+        bits |= BIT_BACK;
+      } else {
+        if (this.joyVec.y < -0.22) bits |= BIT_FWD;
+        if (this.joyVec.y > 0.22) bits |= BIT_BACK;
+      }
+      if (this.joyVec.x < -0.25) bits |= BIT_LEFT;
+      if (this.joyVec.x > 0.25) bits |= BIT_RIGHT;
+      return bits;
+    }
+
+    // Smart heading mode with dedicated REV button override
+    if (revHeld) {
+      let bits = BIT_BACK;
+      if (this.joyVec.x < -0.22) bits |= BIT_LEFT;
+      else if (this.joyVec.x > 0.22) bits |= BIT_RIGHT;
+      return bits;
+    }
+
+    if (mag < 0.18) {
+      this.smartInReverse = false;
+      return 0;
+    }
 
     // 4399 angle convention: 0 deg = Up (-Y), 90 deg = Right (+X), 180 deg = Down (+Y), 270 deg = Left (-X)
     const desiredDeg = ((Math.atan2(this.joyVec.x, -this.joyVec.y) * 180) / Math.PI + 360) % 360;
 
     let curDeg = null;
     if (snap && snap.valid) {
-      // If tank is steering an active RC missile, align steering against the RC missile heading
       const tank = Array.isArray(snap.tanks) ? snap.tanks.find((t) => t.id === controlledSlot) : null;
       if (tank && tank.control_locked && Array.isArray(snap.projectiles)) {
         const rc = snap.projectiles.find(
@@ -1823,23 +2181,29 @@ class InputController {
     // Fallback when tank angle unavailable: direct 4-way
     if (curDeg === null) {
       let bits = 0;
-      if (this.joyVec.y < -0.25) bits |= BIT_FWD;
-      if (this.joyVec.y > 0.25) bits |= BIT_BACK;
+      if (this.joyVec.y < -0.22) bits |= BIT_FWD;
+      if (this.joyVec.y > 0.22) bits |= BIT_BACK;
       if (this.joyVec.x < -0.25) bits |= BIT_LEFT;
       if (this.joyVec.x > 0.25) bits |= BIT_RIGHT;
       return bits;
     }
 
     const delta = ((((desiredDeg - curDeg) % 360) + 540) % 360) - 180;
-    let bits = 0;
+    const absDelta = Math.abs(delta);
 
-    if (Math.abs(delta) <= 110) {
-      // Forward hemisphere: turn shortest arc and drive forward
+    // Wide hysteresis prevents jittery forward/reverse flipping near 110 deg!
+    if (!this.smartInReverse && absDelta > 125) {
+      this.smartInReverse = true;
+    } else if (this.smartInReverse && absDelta < 88) {
+      this.smartInReverse = false;
+    }
+
+    let bits = 0;
+    if (!this.smartInReverse) {
       if (delta > 8) bits |= BIT_RIGHT;
       else if (delta < -8) bits |= BIT_LEFT;
-      if (Math.abs(delta) < 78 || mag > 0.45) bits |= BIT_FWD;
+      if (absDelta < 82 || mag > 0.48) bits |= BIT_FWD;
     } else {
-      // Reverse hemisphere: back up smoothly while steering rear toward joystick direction
       bits |= BIT_BACK;
       const revDeg = (desiredDeg + 180) % 360;
       const revDelta = ((((revDeg - curDeg) % 360) + 540) % 360) - 180;
@@ -1865,8 +2229,15 @@ class InputController {
       if (this.keys.has('KeyM') || this.keys.has('Enter')) bits |= BIT_FIRE;
     }
 
-    if (this.touchEnabled) {
-      bits |= this.useDpad ? this.dpadBits : this._joystickToBitmask(snap, controlledSlot);
+    // Never drive or fire via touch while editing custom touch button layout!
+    if (this.touchEnabled && !this.editMode) {
+      if (this.padMode === 'dpad') {
+        let db = this.dpadBits;
+        if (this.revPointers.size > 0) db = (db & ~BIT_FWD) | BIT_BACK;
+        bits |= db;
+      } else {
+        bits |= this._joystickToBitmask(snap, controlledSlot);
+      }
       if (this.firePointers.size > 0) bits |= BIT_FIRE;
     }
     return bits;
@@ -1884,6 +2255,57 @@ class InputController {
 }
 
 // ============================================================================
+// Built-in 1v1 Bot Catalog (enriched dynamically from GET /api/bots)
+// ============================================================================
+const DEFAULT_BOT_CATALOG = [
+  {
+    kind: 0,
+    id: 'laika',
+    name: 'Laika',
+    title: '原版 4399 AI',
+    desc: '经典官方 AI，本地 WASM 秒开零延迟，也可联机添加',
+    badge: '本地秒开',
+    available: true,
+  },
+  {
+    kind: 1,
+    id: 'master',
+    name: 'Master4399',
+    title: '全武器大师 · S级',
+    desc: '精通激光折射、死光预判与走位闪避的顶级大师',
+    badge: 'S 级',
+    available: true,
+  },
+  {
+    kind: 2,
+    id: 'sniper',
+    name: 'Sniper',
+    title: '折射狙击手',
+    desc: '擅长卡角折射、远距穿墙反弹与精准预判射击',
+    badge: '狙击',
+    available: true,
+  },
+  {
+    kind: 3,
+    id: 'rusher',
+    name: 'Rusher',
+    title: '狂暴突击手',
+    desc: '高速贴脸压迫、积极抢箱与近距压制打法',
+    badge: '突击',
+    available: true,
+  },
+  {
+    kind: 4,
+    id: 'trapper',
+    name: 'Trapper',
+    title: '诡雷控场师',
+    desc: '擅长关键通道布雷、道具控场与反手围堵',
+    badge: '控场',
+    available: true,
+  },
+];
+
+// ============================================================================
 // Main Application Controller
 // ============================================================================
 class Tank4399App {
@@ -1895,19 +2317,31 @@ class Tank4399App {
     this.vfx = new Vfx4399();
     this.spectator = new SpectatorOverlay();
     this.renderer = new Renderer4399(this.dom.canvas, this.sprites, this.vfx);
-    this.input = new InputController(this.dom, this.audio);
+    this.input = new InputController(this.dom, this.audio, (msg, style, ms) => this.showToast(msg, style, ms));
 
-    // App mode: 'local' (0), 'online' (1), 'replay' (2)
+    // Active gameplay engine mode: 'local' (0), 'online' (1), 'replay' (2)
     this.activeTab = 'local';
+    // Floating modal state (independent of activeTab so opening/browsing menu never squishes or resets canvas!)
+    this.menuOpen = false;
+    this.menuTab = 'duel';
+
     this.localPreset = '1p_laika';
     this.localBrawlMode = false;
     this.latestSnap = null;
+
+    // 1v1 Bot Opponent Selector state
+    this.botCatalog = DEFAULT_BOT_CATALOG.map((b) => ({ ...b }));
+    this.selectedDuelBotKind = 0;
+    this.duelBrawlMode = false;
+    this.duelLargeMaze = false;
+    this.pendingDuel = null;
+    this.activeDuelBotName = null;
+    this.toastTimer = null;
 
     // Cyber Cricket Spectator Overlays (L Labels: translucent -> compact -> hidden, X Trails)
     this.labelMode = 'hidden';
     this.showTrails = false;
     this.labelsManualOverride = false;
-    this.subbarCollapsed = false;
 
     // Pacing & Telemetry
     this.pacingMode = 'auto';
@@ -1921,6 +2355,7 @@ class Tank4399App {
     // HUD cache to avoid redundant DOM rebuilds at 120Hz
     this.lastScoreKey = '';
     this.lastLaikaPose = '';
+    this.lastRailModeText = '';
 
     // Online Multiplayer state
     this.ws = null;
@@ -1936,7 +2371,6 @@ class Tank4399App {
     this.netLastInputSentAt = 0;
     this.netLastInputByte = -1;
     this.netLastSnapTick = -1;
-    this.netAutoCollapsedMatch = false;
     this.netInviteToastTimer = null;
     this.netConfig = {
       max_tanks: 4,
@@ -1957,40 +2391,67 @@ class Tank4399App {
 
     this._initDefaults();
     this._applyUrlParams();
+    this._renderBotCatalog();
     this._bindUiEvents();
     this.labelMode = this._defaultLabelModeForContext();
     this._syncOverlayButtons();
     this._syncBrawlButton();
     this._syncOnlineRuleUi();
-    this._syncSubbarToggleUi();
+    this._syncReplayDockVisibility();
   }
 
   _collectDom() {
     const byId = (id) => document.getElementById(id);
     return {
-      subbar: byId('subbar'),
-      btnToggleSubbar: byId('btnToggleSubbar'),
-      tabBtns: Array.from(document.querySelectorAll('.tab-btn')),
-      panelLocal: byId('panelLocal'),
-      panelOnline: byId('panelOnline'),
-      panelReplay: byId('panelReplay'),
-      presetBtns: Array.from(document.querySelectorAll('[data-preset]')),
+      // Side Rails
+      leftRail: byId('leftRail'),
+      railModePill: byId('railModePill'),
+      teamScorePill: byId('teamScorePill'),
+      scoreCards: byId('scoreCards'),
+      laikaBox: byId('laikaBox'),
+      laikaPortraitCanvas: byId('laikaPortraitCanvas'),
+      laikaMood: byId('laikaMood'),
+      rightRail: byId('rightRail'),
+      btnOpenMenu: byId('btnOpenMenu'),
+      btnQuickDuel: byId('btnQuickDuel'),
       btnLocalRestart: byId('btnLocalRestart'),
       btnLocalBrawl: byId('btnLocalBrawl'),
-      btnLocalSpawnCrate: byId('btnLocalSpawnCrate'),
-      btnWeaponDrawer: byId('btnWeaponDrawer'),
-      weaponDrawer: byId('weaponDrawer'),
-      pacingSelect: byId('pacingSelect'),
+      btnToggleLabels: byId('btnToggleLabels'),
+      btnTouchToggle: byId('btnTouchToggle'),
+      btnEditTouch: byId('btnEditTouch'),
+      btnMute: byId('btnMute'),
+      btnFullscreen: byId('btnFullscreen'),
+      telemetryPill: byId('telemetryPill'),
       fpsReadout: byId('fpsReadout'),
       tpsReadout: byId('tpsReadout'),
       rttWrap: byId('rttWrap'),
       rttReadout: byId('rttReadout'),
-      btnToggleLabels: byId('btnToggleLabels'),
+      // Floating Menu Modal
+      menuModal: byId('menuModal'),
+      menuBackdrop: byId('menuBackdrop'),
+      btnCloseMenu: byId('btnCloseMenu'),
+      tabBtns: Array.from(document.querySelectorAll('.tab-btn')),
+      panelDuel: byId('panelDuel'),
+      panelLocal: byId('panelLocal'),
+      panelOnline: byId('panelOnline'),
+      panelReplay: byId('panelReplay'),
+      // Duel 1v1 Tab
+      duelBotGrid: byId('duelBotGrid'),
+      duelRuleClassic: byId('duelRuleClassic'),
+      duelRuleBrawl: byId('duelRuleBrawl'),
+      duelLargeMaze: byId('duelLargeMaze'),
+      btnStartDuel: byId('btnStartDuel'),
+      duelStatusText: byId('duelStatusText'),
+      // Local Tab
+      presetBtns: Array.from(document.querySelectorAll('[data-preset]')),
+      btnLocalModalRestart: byId('btnLocalModalRestart'),
+      btnLocalModalBrawl: byId('btnLocalModalBrawl'),
+      btnLocalSpawnCrate: byId('btnLocalSpawnCrate'),
+      btnWeaponDrawer: byId('btnWeaponDrawer'),
+      weaponDrawer: byId('weaponDrawer'),
+      pacingSelect: byId('pacingSelect'),
       btnToggleTrails: byId('btnToggleTrails'),
-      btnTouchToggle: byId('btnTouchToggle'),
-      btnMute: byId('btnMute'),
-      btnFullscreen: byId('btnFullscreen'),
-      // Online
+      // Online Tab
       netWsUrl: byId('netWsUrl'),
       netRoomId: byId('netRoomId'),
       netNickname: byId('netNickname'),
@@ -2008,11 +2469,16 @@ class Tank4399App {
       btnNetRuleTeam2v2: byId('btnNetRuleTeam2v2'),
       netRuleBadge: byId('netRuleBadge'),
       btnNetReady: byId('btnNetReady'),
+      netBotSelect: byId('netBotSelect'),
+      btnNetAddBot: byId('btnNetAddBot'),
       btnNetAddLaika: byId('btnNetAddLaika'),
       btnNetRemoveLaika: byId('btnNetRemoveLaika'),
       btnNetStart: byId('btnNetStart'),
       btnNetRestart: byId('btnNetRestart'),
-      // Replay
+      // Replay Tab & Slim Floating Replay Dock
+      replayDock: byId('replayDock'),
+      btnReplayOpenMenu: byId('btnReplayOpenMenu'),
+      btnReplayWatchNow: byId('btnReplayWatchNow'),
       replayFileInput: byId('replayFileInput'),
       btnReplayPlay: byId('btnReplayPlay'),
       btnReplayStepBack: byId('btnReplayStepBack'),
@@ -2029,25 +2495,32 @@ class Tank4399App {
       killMarkers: byId('killMarkers'),
       replayKillBadge: byId('replayKillBadge'),
       replayMetaText: byId('replayMetaText'),
-      // Stage & HUD
+      // Stage
       stageWrap: byId('stageWrap'),
       dropHint: byId('dropHint'),
       wasmStatusBanner: byId('wasmStatusBanner'),
+      toastBanner: byId('toastBanner'),
       takeoverBanner: byId('takeoverBanner'),
       takeoverSlotLabel: byId('takeoverSlotLabel'),
       canvas: byId('gameCanvas'),
-      teamScorePill: byId('teamScorePill'),
-      scoreCards: byId('scoreCards'),
-      laikaBox: byId('laikaBox'),
-      laikaPortraitCanvas: byId('laikaPortraitCanvas'),
-      laikaMood: byId('laikaMood'),
-      // Touch
+      // Customizable Mobile Touch Controls
       touchLayer: byId('touchLayer'),
+      touchEditorBar: byId('touchEditorBar'),
+      touchScaleRange: byId('touchScaleRange'),
+      touchScaleVal: byId('touchScaleVal'),
+      touchOpacityRange: byId('touchOpacityRange'),
+      touchOpacityVal: byId('touchOpacityVal'),
+      btnTouchResetLayout: byId('btnTouchResetLayout'),
+      btnTouchDoneEdit: byId('btnTouchDoneEdit'),
+      touchStickCluster: byId('touchStickCluster'),
+      touchRevCluster: byId('touchRevCluster'),
+      touchFireCluster: byId('touchFireCluster'),
       btnPadMode: byId('btnPadMode'),
       joystickZone: byId('joystickZone'),
       joystickKnob: byId('joystickKnob'),
       dpadZone: byId('dpadZone'),
       btnTouchFire: byId('btnTouchFire'),
+      btnTouchRev: byId('btnTouchRev'),
     };
   }
 
@@ -2077,7 +2550,7 @@ class Tank4399App {
       if (ws && ws.trim()) {
         this.dom.netWsUrl.value = ws.trim();
       }
-      if (tab === 'online' || tab === 'replay' || tab === 'local') {
+      if (tab === 'online' || tab === 'replay' || tab === 'local' || tab === 'duel') {
         this.initialUrlTab = tab;
       } else if (room && room.trim()) {
         this.initialUrlTab = 'online';
@@ -2089,25 +2562,264 @@ class Tank4399App {
     }
   }
 
-  _isCompactViewport() {
-    return window.innerWidth <= 900 || window.innerHeight <= 580;
-  }
-
-  setSubbarCollapsed(collapsed) {
-    this.subbarCollapsed = Boolean(collapsed);
-    if (this.dom.subbar) {
-      this.dom.subbar.classList.toggle('collapsed', this.subbarCollapsed);
+  showToast(text, style = '', durationMs = 2400) {
+    const el = this.dom.toastBanner;
+    if (!el) return;
+    el.textContent = text;
+    el.className = 'toast-banner' + (style ? ` ${style}` : '');
+    if (this.toastTimer) clearTimeout(this.toastTimer);
+    if (durationMs > 0) {
+      this.toastTimer = window.setTimeout(() => {
+        el.classList.add('hidden');
+        this.toastTimer = null;
+      }, durationMs);
     }
-    this._syncSubbarToggleUi();
-    requestAnimationFrame(() => this.renderer.resize());
   }
 
-  _syncSubbarToggleUi() {
-    const btn = this.dom.btnToggleSubbar;
-    if (!btn) return;
-    btn.textContent = this.subbarCollapsed ? '菜单 ▾' : '收起 ▴';
-    btn.setAttribute('aria-expanded', String(!this.subbarCollapsed));
-    btn.classList.toggle('active', !this.subbarCollapsed);
+  openMenu(tab = null) {
+    if (this.input.editMode) {
+      this.input.setEditMode(false);
+    }
+    this.menuOpen = true;
+    this.dom.menuModal?.classList.remove('hidden');
+    if (tab) {
+      this.setMenuTab(tab);
+    } else {
+      this.setMenuTab(this.menuTab);
+    }
+  }
+
+  closeMenu() {
+    this.menuOpen = false;
+    this.dom.menuModal?.classList.add('hidden');
+  }
+
+  setMenuTab(tab) {
+    const valid = ['duel', 'local', 'online', 'replay'].includes(tab) ? tab : 'duel';
+    this.menuTab = valid;
+    for (const btn of this.dom.tabBtns) {
+      const active = btn.dataset.tab === valid;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+    }
+    this.dom.panelDuel?.classList.toggle('active', valid === 'duel');
+    this.dom.panelLocal?.classList.toggle('active', valid === 'local');
+    this.dom.panelOnline?.classList.toggle('active', valid === 'online');
+    this.dom.panelReplay?.classList.toggle('active', valid === 'replay');
+  }
+
+  _syncReplayDockVisibility() {
+    const show = this.activeTab === 'replay';
+    this.dom.replayDock?.classList.toggle('hidden', !show);
+    this.dom.btnReplayWatchNow?.classList.toggle('hidden', !(this.replayInfo?.loaded));
+  }
+
+  async fetchBotCatalog() {
+    try {
+      const resp = await fetch('/api/bots', { cache: 'no-cache' });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      const list = Array.isArray(data?.bots) ? data.bots : [];
+      if (list.length === 0) return;
+      const byKind = new Map(DEFAULT_BOT_CATALOG.map((b) => [b.kind, b]));
+      this.botCatalog = list.map((b) => {
+        const k = Number(b.kind) || 0;
+        const fallback = byKind.get(k) || {};
+        return {
+          kind: k,
+          id: b.id || fallback.id || `bot${k}`,
+          name: b.name || fallback.name || `Bot ${k}`,
+          title: b.title || fallback.title || '',
+          desc: b.desc || fallback.desc || '',
+          badge: fallback.badge || (k === 0 ? '本地秒开' : '联机 AI'),
+          available: b.available !== false,
+        };
+      });
+      this._renderBotCatalog();
+    } catch (_) {
+      // Keep built-in fallback catalog seamlessly
+    }
+  }
+
+  _renderBotCatalog() {
+    const grid = this.dom.duelBotGrid;
+    if (grid) {
+      const frag = document.createDocumentFragment();
+      for (const bot of this.botCatalog) {
+        const card = document.createElement('button');
+        card.type = 'button';
+        card.className = 'bot-card' + (bot.kind === this.selectedDuelBotKind ? ' selected' : '');
+        card.dataset.botKind = String(bot.kind);
+        card.setAttribute('role', 'radio');
+        card.setAttribute('aria-checked', String(bot.kind === this.selectedDuelBotKind));
+
+        const top = document.createElement('div');
+        top.className = 'bot-card-top';
+        const nm = document.createElement('span');
+        nm.className = 'bot-name';
+        nm.textContent = bot.name;
+        const badge = document.createElement('span');
+        badge.className = 'bot-badge';
+        badge.textContent = bot.badge || (bot.kind === 0 ? '本地秒开' : '联机 AI');
+        top.appendChild(nm);
+        top.appendChild(badge);
+
+        const title = document.createElement('span');
+        title.className = 'bot-title';
+        title.textContent = bot.title || '';
+
+        const desc = document.createElement('span');
+        desc.className = 'bot-desc';
+        desc.textContent = bot.desc || '';
+
+        card.appendChild(top);
+        if (bot.title) card.appendChild(title);
+        if (bot.desc) card.appendChild(desc);
+
+        card.addEventListener('click', () => {
+          this.audio.unlock();
+          this.audio.playUiClick();
+          this.selectedDuelBotKind = bot.kind;
+          this._renderBotCatalog();
+          this._syncDuelStatusText();
+        });
+        frag.appendChild(card);
+      }
+      grid.replaceChildren(frag);
+    }
+
+    // Also populate Online Lobby Bot selector
+    if (this.dom.netBotSelect) {
+      const prev = this.dom.netBotSelect.value;
+      const frag = document.createDocumentFragment();
+      for (const bot of this.botCatalog) {
+        const opt = document.createElement('option');
+        opt.value = String(bot.kind);
+        opt.textContent = bot.title ? `${bot.name} (${bot.title})` : bot.name;
+        frag.appendChild(opt);
+      }
+      this.dom.netBotSelect.replaceChildren(frag);
+      if (prev) this.dom.netBotSelect.value = prev;
+    }
+
+    this._syncDuelStatusText();
+  }
+
+  _syncDuelStatusText() {
+    const bot = this.botCatalog.find((b) => b.kind === this.selectedDuelBotKind) || this.botCatalog[0];
+    if (this.dom.duelRuleClassic) {
+      this.dom.duelRuleClassic.classList.toggle('selected-preset', !this.duelBrawlMode);
+      this.dom.duelRuleClassic.setAttribute('aria-pressed', String(!this.duelBrawlMode));
+    }
+    if (this.dom.duelRuleBrawl) {
+      this.dom.duelRuleBrawl.classList.toggle('selected-preset', this.duelBrawlMode);
+      this.dom.duelRuleBrawl.setAttribute('aria-pressed', String(this.duelBrawlMode));
+    }
+    if (this.dom.duelStatusText && bot) {
+      const ruleName = this.duelBrawlMode ? '护盾道具乱斗 1v1' : '经典原版 1v1';
+      const mazeStr = this.duelLargeMaze ? ' · 10×7大迷宫' : '';
+      this.dom.duelStatusText.textContent = `已选：${bot.name} · ${ruleName}${mazeStr}`;
+    }
+  }
+
+  startDuel1v1() {
+    if (!this.wasm.ready) {
+      this.showToast('WASM 核心尚未加载完成', 'warn');
+      return;
+    }
+    const bot = this.botCatalog.find((b) => b.kind === this.selectedDuelBotKind) || this.botCatalog[0];
+    const brawl = Boolean(this.duelBrawlMode);
+    const largeMaze = Boolean(this.duelLargeMaze);
+
+    if (bot.kind === 0) {
+      // Instant zero-latency local WASM 1v1 vs Laika
+      this._clearPendingDuel();
+      if (this.netConnected) this.disconnectOnline();
+      this.activeDuelBotName = 'Laika';
+      this.localBrawlMode = brawl;
+      this._syncBrawlButton();
+      this.wasm.localSetBrawl(brawl ? 1 : 0);
+      this.switchTab('local');
+      this.localPreset = '1p_laika';
+      for (const btn of this.dom.presetBtns) {
+        btn.classList.toggle('selected-preset', btn.dataset.preset === '1p_laika');
+      }
+      this.wasm.localNewConfigured(randomSeedBigInt(), 2, 0b10, largeMaze ? 1 : 0, 0);
+      this.logicAccumMs = 0;
+      this.vfx.reset();
+      this.spectator.clearAll();
+      this.audio.resetSequence();
+      this.lastScoreKey = '';
+      this._refreshSnapshot(0);
+      this.closeMenu();
+      this.showToast(`开始 1v1：vs Laika (${brawl ? '护盾乱斗' : '经典原版'})`, 'ok', 1800);
+      return;
+    }
+
+    // Server-powered 1v1 Bot duel (Master4399 / Sniper / Rusher / Trapper)
+    const randHex = Math.floor(Math.random() * 0xffff)
+      .toString(16)
+      .padStart(4, '0');
+    const roomId = `duel_${bot.id}_${randHex}`;
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const wsUrl = (this.dom.netWsUrl?.value || '').trim() || (location.host ? `${proto}://${location.host}/ws` : 'ws://127.0.0.1:11111/ws');
+
+    this._clearPendingDuel();
+    this.dom.netWsUrl.value = wsUrl;
+    this.dom.netRoomId.value = roomId;
+    this.dom.netRole.value = '0';
+    this.activeDuelBotName = bot.name;
+    this.pendingDuel = {
+      kind: bot.kind,
+      id: bot.id,
+      name: bot.name,
+      brawl,
+      largeMaze,
+      stage: 'connecting',
+      startTimer: null,
+    };
+
+    this.switchTab('online');
+    this.closeMenu();
+    this.showToast(`正在召唤 ${bot.name}...`, '', 4000);
+    this.connectOnline();
+  }
+
+  _clearPendingDuel() {
+    if (this.pendingDuel?.startTimer) {
+      clearTimeout(this.pendingDuel.startTimer);
+    }
+    this.pendingDuel = null;
+  }
+
+  restartActiveMatch() {
+    if (!this.wasm.ready) return;
+    if (this.activeTab === 'online') {
+      if (this.netConnected && this.netIsHost) {
+        this._sendWsBytes(this.wasm.netEncodeHostRestart());
+        this.showToast('正在开启下一局...', '', 1400);
+      } else {
+        this.showToast('联机模式下仅房主可重开下一局', 'warn', 1800);
+      }
+      return;
+    }
+    if (this.activeTab === 'replay') {
+      if (this.replayInfo?.loaded) {
+        if (this.replayInfo.takeover) this.cancelTakeover();
+        this.wasm.replaySeek(0);
+        this.vfx.reset();
+        this.spectator.clearAll();
+        this.audio.resetSequence();
+        this.replayPlaying = true;
+        this._syncReplayState();
+      }
+      return;
+    }
+    this.wasm.localRestartRound();
+    this.vfx.reset();
+    this.spectator.clearAll();
+    this.audio.resetSequence();
+    this._refreshSnapshot(0);
   }
 
   async start() {
@@ -2116,7 +2828,8 @@ class Tank4399App {
     window.addEventListener('pointerdown', unlockOnce, { passive: true });
     window.addEventListener('click', unlockOnce, { passive: true });
 
-    // Load original 4399 sprites + 30 sounds + WASM core + Curated Replay Gallery in parallel
+    // Load original 4399 sprites + 30 sounds + WASM core + Bot Catalog + Curated Replay Gallery in parallel
+    this.fetchBotCatalog();
     this.fetchCuratedReplays();
     const [wasmResult] = await Promise.allSettled([
       this.wasm.load('./tank_wasm.wasm'),
@@ -2129,12 +2842,14 @@ class Tank4399App {
       if (this.localBrawlMode) {
         this.wasm.localSetBrawl(1);
       }
-      this.startLocalPreset('1p_laika', { autoCollapse: false });
-      if (this.initialUrlTab && this.initialUrlTab !== 'local') {
-        this.switchTab(this.initialUrlTab);
-      } else if (window.innerHeight <= 520) {
-        // Maximize arena canvas immediately on landscape phones
-        this.setSubbarCollapsed(true);
+      this.startLocalPreset('1p_laika');
+      if (this.initialUrlTab === 'online') {
+        this.switchTab('online');
+        this.openMenu('online');
+      } else if (this.initialUrlTab === 'replay') {
+        this.openMenu('replay');
+      } else if (this.initialUrlTab === 'duel') {
+        this.openMenu('duel');
       }
     } else {
       this.dom.wasmStatusBanner.textContent =
@@ -2148,45 +2863,92 @@ class Tank4399App {
   }
 
   _bindUiEvents() {
-    // Mode Tabs
+    // Floating Overlay Menu open/close/tabs
+    this.dom.btnOpenMenu?.addEventListener('click', () => {
+      this.audio.unlock();
+      this.audio.playUiClick();
+      if (this.menuOpen) this.closeMenu();
+      else this.openMenu();
+    });
+
+    this.dom.btnQuickDuel?.addEventListener('click', () => {
+      this.audio.unlock();
+      this.audio.playUiClick();
+      this.openMenu('duel');
+    });
+
+    this.dom.btnCloseMenu?.addEventListener('click', () => {
+      this.audio.playUiClick();
+      this.closeMenu();
+    });
+
+    this.dom.menuBackdrop?.addEventListener('click', () => {
+      this.audio.playUiClick();
+      this.closeMenu();
+    });
+
     for (const btn of this.dom.tabBtns) {
       btn.addEventListener('click', () => {
         this.audio.unlock();
         this.audio.playUiClick();
-        this.switchTab(btn.dataset.tab);
+        this.setMenuTab(btn.dataset.tab);
       });
     }
 
+    // 1v1 Duel Tab controls
+    this.dom.duelRuleClassic?.addEventListener('click', () => {
+      this.audio.playUiClick();
+      this.duelBrawlMode = false;
+      this._syncDuelStatusText();
+    });
+
+    this.dom.duelRuleBrawl?.addEventListener('click', () => {
+      this.audio.playUiClick();
+      this.duelBrawlMode = true;
+      this._syncDuelStatusText();
+    });
+
+    this.dom.duelLargeMaze?.addEventListener('change', () => {
+      this.duelLargeMaze = Boolean(this.dom.duelLargeMaze.checked);
+      this._syncDuelStatusText();
+    });
+
+    this.dom.btnStartDuel?.addEventListener('click', () => {
+      this.audio.unlock();
+      this.audio.playUiClick();
+      this.startDuel1v1();
+    });
+
     // Pacing selector
-    this.dom.pacingSelect.addEventListener('change', () => {
+    this.dom.pacingSelect?.addEventListener('change', () => {
       this.pacingMode = this.dom.pacingSelect.value;
       this.lastRenderPerfMs = 0;
       this.dom.pacingSelect.blur();
     });
 
     // Spectator Overlay Toggles (L Labels, X Trails)
-    this.dom.btnToggleLabels.addEventListener('click', () => {
+    this.dom.btnToggleLabels?.addEventListener('click', () => {
       this.audio.unlock();
       this.audio.playUiClick();
       this.toggleLabels();
     });
 
-    this.dom.btnToggleTrails.addEventListener('click', () => {
+    this.dom.btnToggleTrails?.addEventListener('click', () => {
       this.audio.unlock();
       this.audio.playUiClick();
       this.toggleTrails();
     });
 
     // Mute toggle
-    this.dom.btnMute.addEventListener('click', () => {
+    this.dom.btnMute?.addEventListener('click', () => {
       this.audio.unlock();
       const muted = this.audio.toggleMute();
-      this.dom.btnMute.textContent = muted ? '音效: 关' : '音效: 开';
+      this.dom.btnMute.textContent = muted ? '音效:关' : '音效:开';
       this.dom.btnMute.classList.toggle('active', muted);
     });
 
     // Fullscreen toggle
-    this.dom.btnFullscreen.addEventListener('click', () => {
+    this.dom.btnFullscreen?.addEventListener('click', () => {
       this.audio.unlock();
       if (!document.fullscreenElement) {
         document.documentElement.requestFullscreen?.().catch(() => {});
@@ -2195,19 +2957,9 @@ class Tank4399App {
       }
     });
 
-    // Collapsible subbar drawer (mobile portrait & landscape)
-    this.dom.btnToggleSubbar?.addEventListener('click', () => {
-      this.audio.unlock();
-      this.audio.playUiClick();
-      this.setSubbarCollapsed(!this.subbarCollapsed);
-    });
-
     const handleViewportResize = () => {
-      if (!this._isCompactViewport() && this.subbarCollapsed) {
-        this.setSubbarCollapsed(false);
-      } else {
-        requestAnimationFrame(() => this.renderer.resize());
-      }
+      this.input.reloadLayoutForOrientation();
+      requestAnimationFrame(() => this.renderer.resize());
     };
     window.addEventListener('resize', handleViewportResize, { passive: true });
     window.addEventListener('orientationchange', handleViewportResize, { passive: true });
@@ -2217,27 +2969,41 @@ class Tank4399App {
       btn.addEventListener('click', () => {
         this.audio.unlock();
         this.audio.playUiClick();
-        this.startLocalPreset(btn.dataset.preset, { autoCollapse: true });
+        if (this.netConnected) this.disconnectOnline();
+        this._clearPendingDuel();
+        this.activeDuelBotName = null;
+        this.switchTab('local');
+        this.startLocalPreset(btn.dataset.preset);
+        this.closeMenu();
       });
     }
 
-    this.dom.btnLocalRestart.addEventListener('click', () => {
+    this.dom.btnLocalRestart?.addEventListener('click', () => {
       this.audio.unlock();
       this.audio.playUiClick();
-      if (this.wasm.ready) {
-        this.wasm.localRestartRound();
-        this.vfx.reset();
-        this.spectator.clearAll();
-        this.audio.resetSequence();
-        this._refreshSnapshot(0);
-      }
+      this.restartActiveMatch();
     });
 
-    this.dom.btnLocalBrawl?.addEventListener('click', () => {
+    this.dom.btnLocalModalRestart?.addEventListener('click', () => {
       this.audio.unlock();
       this.audio.playUiClick();
-      this.toggleLocalBrawl();
+      this.switchTab('local');
+      this.restartActiveMatch();
+      this.closeMenu();
     });
+
+    const handleBrawlClick = () => {
+      this.audio.unlock();
+      this.audio.playUiClick();
+      if (this.activeTab === 'online' && this.netConnected && this.netIsHost) {
+        this._sendOnlineRuleToggle({ brawl_mode: !this.netConfig.brawl_mode });
+        this.showToast(this.netConfig.brawl_mode ? '联机房已开启护盾乱斗' : '联机房已切回经典模式', '', 1600);
+      } else {
+        this.toggleLocalBrawl();
+      }
+    };
+    this.dom.btnLocalBrawl?.addEventListener('click', handleBrawlClick);
+    this.dom.btnLocalModalBrawl?.addEventListener('click', handleBrawlClick);
 
     this.dom.btnLocalSpawnCrate?.addEventListener('click', () => {
       this.audio.unlock();
@@ -2245,13 +3011,13 @@ class Tank4399App {
       this.spawnLocalCrate();
     });
 
-    this.dom.btnWeaponDrawer.addEventListener('click', () => {
+    this.dom.btnWeaponDrawer?.addEventListener('click', () => {
       this.audio.unlock();
       const hidden = this.dom.weaponDrawer.classList.toggle('hidden');
       this.dom.btnWeaponDrawer.textContent = hidden ? '武器/装备测试 ▾' : '武器/装备测试 ▴';
     });
 
-    this.dom.weaponDrawer.addEventListener('click', (e) => {
+    this.dom.weaponDrawer?.addEventListener('click', (e) => {
       const btn = e.target.closest('button');
       if (!btn || !this.wasm.ready) return;
       this.audio.unlock();
@@ -2266,7 +3032,7 @@ class Tank4399App {
     });
 
     // Online controls
-    this.dom.netRole.addEventListener('change', () => {
+    this.dom.netRole?.addEventListener('change', () => {
       if (!this.labelsManualOverride) {
         this.labelMode = this._defaultLabelModeForContext();
         this._syncOverlayButtons();
@@ -2274,11 +3040,17 @@ class Tank4399App {
       this.dom.netRole.blur();
     });
 
-    this.dom.btnNetConnect.addEventListener('click', () => {
+    this.dom.btnNetConnect?.addEventListener('click', () => {
       this.audio.unlock();
       this.audio.playUiClick();
-      if (this.netConnected) this.disconnectOnline();
-      else this.connectOnline();
+      this._clearPendingDuel();
+      this.activeDuelBotName = null;
+      if (this.netConnected) {
+        this.disconnectOnline();
+      } else {
+        this.switchTab('online');
+        this.connectOnline();
+      }
     });
 
     this.dom.btnNetCopyInvite?.addEventListener('click', () => {
@@ -2308,58 +3080,81 @@ class Tank4399App {
       this._sendOnlineRuleToggle(patch);
     });
 
-    this.dom.btnNetReady.addEventListener('click', () => {
+    this.dom.btnNetReady?.addEventListener('click', () => {
       this.audio.playUiClick();
       this.netReady = !this.netReady;
       this._sendWsBytes(this.wasm.netEncodeSetReady(this.netReady));
       this._updateOnlineButtons();
     });
 
-    this.dom.btnNetAddLaika.addEventListener('click', () => {
+    this.dom.btnNetAddBot?.addEventListener('click', () => {
+      this.audio.playUiClick();
+      const kind = Number(this.dom.netBotSelect?.value) || 0;
+      this._sendWsBytes(this.wasm.netEncodeHostAddBot(kind));
+    });
+
+    this.dom.btnNetAddLaika?.addEventListener('click', () => {
       this.audio.playUiClick();
       this._sendWsBytes(this.wasm.netEncodeHostAddLaika());
     });
 
-    this.dom.btnNetRemoveLaika.addEventListener('click', () => {
+    this.dom.btnNetRemoveLaika?.addEventListener('click', () => {
       this.audio.playUiClick();
       this._sendWsBytes(this.wasm.netEncodeHostRemoveLaika());
     });
 
-    this.dom.btnNetStart.addEventListener('click', () => {
+    this.dom.btnNetStart?.addEventListener('click', () => {
       this.audio.playUiClick();
       this._sendWsBytes(this.wasm.netEncodeHostStart(false, 0n));
+      this.closeMenu();
     });
 
-    this.dom.btnNetRestart.addEventListener('click', () => {
+    this.dom.btnNetRestart?.addEventListener('click', () => {
       this.audio.playUiClick();
       this._sendWsBytes(this.wasm.netEncodeHostRestart());
+      this.closeMenu();
     });
 
-    this.dom.btnNetResync.addEventListener('click', () => {
+    this.dom.btnNetResync?.addEventListener('click', () => {
       this.audio.playUiClick();
       this._sendWsBytes(this.wasm.netEncodeRequestSnapshot());
     });
 
     // Replay controls
-    this.dom.btnRefreshReplays.addEventListener('click', () => {
+    this.dom.btnReplayOpenMenu?.addEventListener('click', () => {
+      this.audio.playUiClick();
+      this.openMenu('replay');
+    });
+
+    this.dom.btnReplayWatchNow?.addEventListener('click', () => {
+      this.audio.playUiClick();
+      this.switchTab('replay');
+      this.closeMenu();
+    });
+
+    this.dom.btnRefreshReplays?.addEventListener('click', () => {
       this.audio.unlock();
       this.audio.playUiClick();
       this.fetchCuratedReplays(true);
     });
 
-    this.dom.replayFileInput.addEventListener('change', (e) => {
+    this.dom.replayFileInput?.addEventListener('change', (e) => {
       const file = e.target.files?.[0];
-      if (file) this.loadReplayFile(file);
+      if (file) {
+        this.switchTab('replay');
+        this.loadReplayFile(file);
+        this.closeMenu();
+      }
       e.target.value = '';
     });
 
-    this.dom.btnReplayPlay.addEventListener('click', () => {
+    this.dom.btnReplayPlay?.addEventListener('click', () => {
       this.audio.unlock();
       this.audio.playUiClick();
       this.toggleReplayPlayback();
     });
 
-    this.dom.btnReplayStepBack.addEventListener('click', () => {
+    this.dom.btnReplayStepBack?.addEventListener('click', () => {
       if (!this.replayInfo?.loaded || this.replayInfo.takeover) return;
       this.replayPlaying = false;
       const target = Math.max(0, (this.replayInfo.current_tick || 0) - 1);
@@ -2369,14 +3164,14 @@ class Tank4399App {
       this._syncReplayState();
     });
 
-    this.dom.btnReplayStepFwd.addEventListener('click', () => {
+    this.dom.btnReplayStepFwd?.addEventListener('click', () => {
       if (!this.replayInfo?.loaded || this.replayInfo.takeover) return;
       this.replayPlaying = false;
       this.wasm.replayStep(0);
       this._syncReplayState();
     });
 
-    this.dom.replaySpeed.addEventListener('change', () => {
+    this.dom.replaySpeed?.addEventListener('change', () => {
       this.replaySpeed = Number(this.dom.replaySpeed.value) || 1.0;
       this.dom.replaySpeed.blur();
     });
@@ -2442,13 +3237,25 @@ class Tank4399App {
       if (btn) btn.blur();
     });
     window.addEventListener('keydown', (e) => {
+      if (e.code === 'Escape') {
+        if (this.input.editMode) {
+          this.input.setEditMode(false);
+          e.preventDefault();
+          return;
+        }
+        if (this.menuOpen) {
+          this.closeMenu();
+          e.preventDefault();
+          return;
+        }
+      }
       if (this.input._isTypingTarget(e.target)) return;
       if (e.code === 'F4') {
         e.preventDefault();
         this.cyclePacingMode();
       } else if (e.code === 'KeyU') {
         const muted = this.audio.toggleMute();
-        this.dom.btnMute.textContent = muted ? '音效: 关' : '音效: 开';
+        this.dom.btnMute.textContent = muted ? '音效:关' : '音效:开';
         this.dom.btnMute.classList.toggle('active', muted);
       } else if (e.code === 'KeyL') {
         e.preventDefault();
@@ -2456,18 +3263,20 @@ class Tank4399App {
       } else if (e.code === 'KeyX') {
         e.preventDefault();
         this.toggleTrails();
-      } else if (e.code === 'KeyR' && this.activeTab === 'local' && this.wasm.ready) {
-        this.wasm.localRestartRound();
-        this.vfx.reset();
-        this.spectator.clearAll();
-        this.audio.resetSequence();
-        this._refreshSnapshot(0);
-      } else if (e.code === 'KeyB' && this.activeTab === 'local') {
+      } else if (e.code === 'KeyR' && this.wasm.ready) {
+        if (!e.repeat && (this.activeTab === 'local' || (this.activeTab === 'online' && this.netConnected && this.netIsHost))) {
+          this.restartActiveMatch();
+        }
+      } else if (e.code === 'KeyB') {
         if (!e.repeat) {
           e.preventDefault();
           this.audio.unlock();
           this.audio.playUiClick();
-          this.toggleLocalBrawl();
+          if (this.activeTab === 'online' && this.netConnected && this.netIsHost) {
+            this._sendOnlineRuleToggle({ brawl_mode: !this.netConfig.brawl_mode });
+          } else if (this.activeTab === 'local') {
+            this.toggleLocalBrawl();
+          }
         }
       } else if (e.code === 'KeyC' && this.activeTab === 'local' && this.wasm.ready) {
         if (!e.repeat) {
@@ -2534,7 +3343,7 @@ class Tank4399App {
   _syncOverlayButtons() {
     if (this.dom.btnToggleLabels) {
       const labelName = LABEL_MODE_NAMES[this.labelMode] || '透标';
-      this.dom.btnToggleLabels.textContent = `名牌: ${labelName}`;
+      this.dom.btnToggleLabels.textContent = `名牌:${labelName}`;
       this.dom.btnToggleLabels.classList.toggle('active', this.labelMode !== 'hidden');
     }
     if (this.dom.btnToggleTrails) {
@@ -2563,23 +3372,15 @@ class Tank4399App {
   }
 
   switchTab(tab) {
-    if (this.activeTab === tab) return;
+    if (this.activeTab === tab) {
+      this._syncReplayDockVisibility();
+      return;
+    }
     this.activeTab = tab;
-    for (const btn of this.dom.tabBtns) {
-      const active = btn.dataset.tab === tab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-    }
-    this.dom.panelLocal.classList.toggle('active', tab === 'local');
-    this.dom.panelOnline.classList.toggle('active', tab === 'online');
-    this.dom.panelReplay.classList.toggle('active', tab === 'replay');
-    this.dom.rttWrap.classList.toggle('hidden', tab !== 'online' || this.netRttMs === null);
-    this.dom.takeoverBanner.classList.toggle('hidden', !(tab === 'replay' && this.replayInfo?.takeover));
-
-    // Expanding subbar when switching tabs ensures user sees the newly selected tab's controls
-    if (this.subbarCollapsed) {
-      this.setSubbarCollapsed(false);
-    }
+    this.dom.rttWrap?.classList.toggle('hidden', tab !== 'online' || this.netRttMs === null);
+    this.dom.takeoverBanner?.classList.toggle('hidden', !(tab === 'replay' && this.replayInfo?.takeover));
+    this._syncReplayDockVisibility();
+    this._syncBrawlButton();
 
     this.logicAccumMs = 0;
     this.vfx.reset();
@@ -2599,15 +3400,25 @@ class Tank4399App {
 
   // ---- Tab 1: Local 4399 Play ----
   _syncBrawlButton() {
-    if (!this.dom.btnLocalBrawl) return;
-    const on = Boolean(this.localBrawlMode);
-    this.dom.btnLocalBrawl.classList.toggle('brawl-active', on);
-    this.dom.btnLocalBrawl.classList.toggle('active', on);
-    this.dom.btnLocalBrawl.setAttribute('aria-pressed', String(on));
-    this.dom.btnLocalBrawl.textContent = on ? '护盾道具乱斗 · 全伤2次 (B)' : '护盾道具乱斗 (B)';
-    this.dom.btnLocalBrawl.title = on
-      ? '护盾道具乱斗已开启：全员护盾可抵挡2次任意致命伤害 + 随机原版4399道具 + 每2秒刷箱 (B 关闭)'
-      : '开局全员护盾（护盾可抵挡2次任意致命伤害） + 随机原版4399道具 + 每2秒额外刷箱 (B)';
+    const on =
+      this.activeTab === 'online'
+        ? Boolean(this.netConfig?.brawl_mode)
+        : Boolean(this.localBrawlMode);
+    if (this.dom.btnLocalBrawl) {
+      this.dom.btnLocalBrawl.classList.toggle('brawl-active', on);
+      this.dom.btnLocalBrawl.setAttribute('aria-pressed', String(on));
+      this.dom.btnLocalBrawl.textContent = on ? '乱斗:开' : '乱斗';
+      this.dom.btnLocalBrawl.title = on
+        ? '护盾道具乱斗已开启：全员护盾可抵挡2次任意致命伤害 + 随机道具 (B 关闭)'
+        : '开局全员护盾 + 随机原版4399道具 + 定时刷箱 (B)';
+    }
+    if (this.dom.btnLocalModalBrawl) {
+      const localOn = Boolean(this.localBrawlMode);
+      this.dom.btnLocalModalBrawl.classList.toggle('brawl-active', localOn);
+      this.dom.btnLocalModalBrawl.classList.toggle('active', localOn);
+      this.dom.btnLocalModalBrawl.setAttribute('aria-pressed', String(localOn));
+      this.dom.btnLocalModalBrawl.textContent = localOn ? '护盾道具乱斗 · 全伤2次 (B)' : '护盾道具乱斗 (B)';
+    }
   }
 
   toggleLocalBrawl() {
@@ -2675,10 +3486,6 @@ class Tank4399App {
     this.audio.resetSequence();
     this.lastScoreKey = '';
     this._refreshSnapshot(0);
-
-    if (opts.autoCollapse && this._isCompactViewport()) {
-      this.setSubbarCollapsed(true);
-    }
   }
 
   // ---- Tab 2: Online Multiplayer ----
@@ -2761,10 +3568,18 @@ class Tank4399App {
       ws.onerror = () => {
         if (this.ws !== ws) return;
         this._setNetStatus('连接出错 (检查服务器是否已启动)', 'warn');
+        if (this.pendingDuel) {
+          this.showToast(`无法连接服务器召唤 ${this.pendingDuel.name}，请确认 tank_server 已运行`, 'warn', 3500);
+          this._clearPendingDuel();
+        }
       };
 
       ws.onclose = () => {
         if (this.ws !== ws) return;
+        if (this.pendingDuel) {
+          this.showToast(`与服务器断开连接 (${this.pendingDuel.name})`, 'warn', 3000);
+          this._clearPendingDuel();
+        }
         this._cleanupSocketState('已断开');
       };
     } catch (err) {
@@ -2793,7 +3608,6 @@ class Tank4399App {
     this.netConnected = false;
     this.netJoined = false;
     this.netRttMs = null;
-    this.netAutoCollapsedMatch = false;
     this.dom.btnNetConnect.textContent = '连接房间';
     this.dom.netLobbyBar.classList.add('hidden');
     this.dom.netSyncBadge.classList.add('hidden');
@@ -2887,6 +3701,7 @@ class Tank4399App {
       if (t2v2) parts.push('2v2');
       this.dom.netRuleBadge.textContent = parts.length ? `模式: ${parts.join(' · ')}` : '模式: 标准经典';
     }
+    this._syncBrawlButton();
   }
 
   _sendWsBytes(bytes) {
@@ -2919,13 +3734,32 @@ class Tank4399App {
         this.labelMode = this._defaultLabelModeForContext();
         this._syncOverlayButtons();
       }
+      // Automated 1v1 Bot Duel bootstrap: configure room + summon chosen Bot + auto-start!
+      if (this.pendingDuel && this.pendingDuel.stage === 'connecting' && this.netIsHost) {
+        const duel = this.pendingDuel;
+        duel.stage = 'adding_bot';
+        this._sendWsBytes(
+          this.wasm.netEncodeHostConfig(2, 5, duel.brawl ? 1 : 0, duel.largeMaze ? 1 : 0, 0)
+        );
+        this._sendWsBytes(this.wasm.netEncodeHostAddBot(duel.kind));
+        duel.startTimer = window.setTimeout(() => {
+          if (this.pendingDuel === duel && duel.stage === 'adding_bot') {
+            duel.stage = 'starting';
+            this._sendWsBytes(this.wasm.netEncodeHostStart(false, 0n));
+          }
+        }, 320);
+      }
     } else if (type === 'pong' && evt.client_time_ms) {
       const rtt = Math.max(0, Date.now() - Number(evt.client_time_ms));
       this.netRttMs = rtt;
-      this.dom.rttReadout.textContent = `${rtt} ms`;
+      this.dom.rttReadout.textContent = `${rtt}ms`;
       if (this.activeTab === 'online') this.dom.rttWrap.classList.remove('hidden');
     } else if (type === 'error') {
       this._setNetStatus(`错误: ${evt.message || evt.code || 'unknown'}`, 'warn');
+      if (this.pendingDuel) {
+        this.showToast(`召唤 ${this.pendingDuel.name} 失败: ${evt.message || evt.code || 'error'}`, 'warn', 3200);
+        this._clearPendingDuel();
+      }
     }
 
     if (evt.desync) {
@@ -2947,14 +3781,15 @@ class Tank4399App {
     if (this.activeTab === 'online') {
       const snap = this.wasm.renderSnapshotJson(1);
       if (snap && snap.valid) {
+        if (this.pendingDuel) {
+          const name = this.pendingDuel.name;
+          this._clearPendingDuel();
+          this.showToast(`1v1 对决开始：vs ${name}`, 'ok', 1800);
+        }
         if (snap.tick !== this.netLastSnapTick) {
           this.netLastSnapTick = snap.tick;
           this.netLastTickPerfMs = performance.now();
           this.tickTimestamps.push(this.netLastTickPerfMs);
-        }
-        if (!this.netAutoCollapsedMatch && this._isCompactViewport()) {
-          this.netAutoCollapsedMatch = true;
-          this.setSubbarCollapsed(true);
         }
         this.latestSnap = snap;
         this.audio.playSnapshotSounds(snap);
@@ -3014,6 +3849,17 @@ class Tank4399App {
     this.dom.netSeatList.replaceChildren(frag);
     this._syncOnlineRuleUi();
     this._updateOnlineButtons();
+
+    // If a 1v1 Bot duel just seated our opponent, start immediately!
+    if (this.pendingDuel && this.pendingDuel.stage === 'adding_bot' && seats.length >= 2 && this.netIsHost) {
+      const duel = this.pendingDuel;
+      if (duel.startTimer) {
+        clearTimeout(duel.startTimer);
+        duel.startTimer = null;
+      }
+      duel.stage = 'starting';
+      this._sendWsBytes(this.wasm.netEncodeHostStart(false, 0n));
+    }
   }
 
   _updateOnlineButtons() {
@@ -3021,6 +3867,8 @@ class Tank4399App {
     this.dom.btnNetReady.classList.toggle('primary', !this.netReady);
     const hostEls = [
       this.dom.netHostRules,
+      this.dom.netBotSelect,
+      this.dom.btnNetAddBot,
       this.dom.btnNetAddLaika,
       this.dom.btnNetRemoveLaika,
       this.dom.btnNetStart,
@@ -3132,11 +3980,15 @@ class Tank4399App {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const buf = await resp.arrayBuffer();
       if (seq !== this.replayLoadSeq) return;
-      this._loadReplayBytes(new Uint8Array(buf), label, {
+      const loaded = this._loadReplayBytes(new Uint8Array(buf), label, {
         autoPlay: true,
         curatedFile: item.file,
         subtitle: item.subtitle || '',
       });
+      if (loaded) {
+        this.switchTab('replay');
+        this.closeMenu();
+      }
     } catch (err) {
       if (seq !== this.replayLoadSeq) return;
       this.dom.replayMetaText.textContent = `加载精选录像失败 (${label}): ${err.message}`;
@@ -3234,7 +4086,7 @@ class Tank4399App {
     const takeover = Boolean(loaded && info.takeover);
 
     this.dom.btnReplayPlay.disabled = !loaded || takeover;
-    this.dom.btnReplayPlay.textContent = this.replayPlaying ? '暂停 (Space)' : '播放 (Space)';
+    this.dom.btnReplayPlay.textContent = this.replayPlaying ? '暂停' : '播放';
     this.dom.btnReplayStepBack.disabled = !loaded || takeover;
     this.dom.btnReplayStepFwd.disabled = !loaded || takeover;
     this.dom.replayScrubber.disabled = !loaded || takeover;
@@ -3243,6 +4095,7 @@ class Tank4399App {
     this.dom.btnTakeover.classList.toggle('hidden', takeover);
     this.dom.btnCancelTakeover.classList.toggle('hidden', !takeover);
     this.dom.takeoverBanner.classList.toggle('hidden', !(this.activeTab === 'replay' && takeover));
+    this.dom.btnReplayWatchNow?.classList.toggle('hidden', !loaded);
 
     if (loaded) {
       const total = Number(info.total_ticks) || 0;
@@ -3308,6 +4161,33 @@ class Tank4399App {
         if (eq && eq.owner !== undefined && eq.owner !== null) {
           equipByOwner.set(Number(eq.owner), eq);
         }
+      }
+    }
+
+    if (this.dom.railModePill) {
+      const roundNum = Number(snap.round) || 1;
+      let modeTag = '经典';
+      if (this.activeTab === 'replay') {
+        modeTag = this.replayInfo?.takeover ? '残局接管' : '回放';
+      } else if (isTeam2v2) {
+        modeTag = '2v2团队';
+      } else if (snap.brawl_mode) {
+        modeTag = '护盾乱斗';
+      } else if (this.activeDuelBotName) {
+        modeTag = `vs ${this.activeDuelBotName}`;
+      } else if (this.activeTab === 'online') {
+        modeTag = '在线联机';
+      } else if (this.localPreset === '2p_local') {
+        modeTag = '双人同屏';
+      } else if (this.localPreset === '4p_large') {
+        modeTag = '4P大迷宫';
+      } else {
+        modeTag = '经典1v1';
+      }
+      const pillText = `R${roundNum} · ${modeTag}`;
+      if (pillText !== this.lastRailModeText) {
+        this.lastRailModeText = pillText;
+        this.dom.railModePill.textContent = pillText;
       }
     }
 
@@ -3476,8 +4356,13 @@ class Tank4399App {
       this.dom.scoreCards.replaceChildren(frag);
     }
 
-    // Authentic 4399 Laika animated expression portrait when classic Laika is present (not 2v2 red ally)
-    const hasLaika = !isTeam2v2 && (aiMask & (1 << 1)) !== 0 && tanks.length >= 2;
+    // Authentic 4399 Laika animated expression portrait only when classic Laika (not Master4399/Sniper/Rusher/Trapper or 2v2) is in slot 1
+    const slot1Name = tanks.length >= 2 ? getTankDisplayName(snap, 1) : '';
+    const hasLaika =
+      !isTeam2v2 &&
+      (aiMask & (1 << 1)) !== 0 &&
+      tanks.length >= 2 &&
+      slot1Name.toLowerCase().startsWith('laika');
     this.dom.laikaBox.classList.toggle('hidden', !hasLaika);
     if (hasLaika) {
       const laikaTank = tanks[1];
@@ -3617,17 +4502,20 @@ class Tank4399App {
 
       const emptyMsg =
         this.activeTab === 'online'
-          ? this.netConnected
-            ? '已进入联机大厅 — 等待房主开始对战'
-            : '点击“连接房间”加入联机大厅 (已自动配置同源服务器地址)'
+          ? this.pendingDuel
+            ? `正在召唤 ${this.pendingDuel.name}...`
+            : this.netConnected
+              ? '已进入联机大厅 — 点击右侧“菜单”或等待房主开始对战'
+              : '点击右侧“菜单”进入在线联机大厅，或点击“1v1选敌”开战'
           : this.activeTab === 'replay'
-            ? '点击上方“精选斗蛐蛐录像”、打开 .ttrep 或直接拖入文件到此处'
+            ? '点击右侧“菜单”选择精选斗蛐蛐录像，或直接拖入 .ttrep 文件'
             : '正在初始化 Pure 4399 战场...';
 
       this.renderer.render(this.latestSnap, alpha, modeLabel, emptyMsg, {
         overlay: this.spectator,
         labelMode: this.labelMode,
         showTrails: this.showTrails,
+        replayDockVisible: this.activeTab === 'replay',
         nowMs: now,
       });
       this._updateHudStrip(this.latestSnap);

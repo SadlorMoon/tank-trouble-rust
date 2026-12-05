@@ -160,6 +160,11 @@ pub extern "C" fn net_encode_host_add_laika() -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn net_encode_host_add_bot(bot_kind: u8) -> u32 {
+    with_engine(|e| e.net_encode_host_add_bot(bot_kind))
+}
+
+#[no_mangle]
 pub extern "C" fn net_encode_host_remove_laika() -> u32 {
     with_engine(|e| e.net_encode_host_remove_laika())
 }
@@ -622,6 +627,13 @@ mod tests {
             ClientMsg::decode(&read_out_bytes()).unwrap(),
             ClientMsg::HostCommand(HostAction::AddLaika)
         );
+        for bot_kind in 0..=4u8 {
+            assert!(net_encode_host_add_bot(bot_kind) > 0);
+            assert_eq!(
+                ClientMsg::decode(&read_out_bytes()).unwrap(),
+                ClientMsg::HostCommand(HostAction::AddBot { bot_kind })
+            );
+        }
         assert!(net_encode_host_remove_laika() > 0);
         assert_eq!(
             ClientMsg::decode(&read_out_bytes()).unwrap(),

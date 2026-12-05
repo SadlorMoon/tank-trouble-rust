@@ -1,10 +1,12 @@
 //! Pure-4399 multi-room lobby, reconnect seat reclaiming, and 25Hz authoritative simulation.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tank_ai::{LaikaBot, WorldThreats};
+use tank_arena::{build_tick_observation, SubprocessBot};
 use tank_core::{
     Battle, CrateSettings, EquipmentKind, GameRng, Hit, MazeOptions, RenderSnapshot, RoundPhase,
     SplitMix64, TankInput, WeaponKind, MAX_TANKS,
@@ -16,10 +18,13 @@ use tank_net::{
 use tokio::sync::mpsc;
 use tokio::time::{self, MissedTickBehavior};
 
+use crate::bots;
+
 const CHECKSUM_INTERVAL_TICKS: u64 = 25;
 const CHECKSUM_RING_CAPACITY: usize = 64;
 /// Keep an active match alive with zero connected humans for 120 seconds before reaping.
 const EMPTY_MATCH_IDLE_SECS: u64 = 120;
+const SUBPROCESS_BOT_TIMEOUT: Duration = Duration::from_millis(60);
 const BRAWL_CRATE_INTERVAL_TICKS: u64 = 50;
 const BRAWL_SPECIAL_WEAPONS: [WeaponKind; 7] = [
     WeaponKind::Laser,
@@ -72,6 +77,7 @@ struct SeatState {
     client_id: Option<u32>,
     reconnect_token: Option<u64>,
     latest_input: u8,
+    bot_kind: Option<u8>,
 }
 
 impl SeatState {
@@ -86,6 +92,7 @@ impl SeatState {
             client_id: None,
             reconnect_token: None,
             latest_input: 0,
+            bot_kind: None,
         }
     }
 
@@ -98,6 +105,11 @@ impl SeatState {
         self.client_id = None;
         self.reconnect_token = None;
         self.latest_input = 0;
+        self.bot_kind = None;
+    }
+
+    fn is_server_bot(&self) -> bool {
+        self.occupied && self.bot_kind.is_some()
     }
 
     fn to_lobby_seat(&self) -> LobbySeat {
@@ -117,6 +129,11 @@ struct ConnectedClient {
     tx: mpsc::Sender<OutboundFrame>,
 }
 
+enum ServerBot {
+    Laika(LaikaBot),
+    Subprocess(SubprocessBot),
+}
+
 struct ActiveMatch {
     seed: u64,
     tank_count: usize,
@@ -130,12 +147,24 @@ struct ActiveMatch {
     battle: Battle,
     snapshot: RenderSnapshot,
     world_threats: WorldThreats,
-    laika_bots: Vec<Option<LaikaBot>>,
+    server_bots: Vec<Option<ServerBot>>,
+    has_server_bots: bool,
     has_laika: bool,
     hits_buf: Vec<Hit>,
     inputs_buf: Vec<TankInput>,
     input_bytes_buf: Vec<u8>,
     checksum_ring: VecDeque<(u64, u64)>,
+}
+
+impl Drop for ActiveMatch {
+    fn drop(&mut self) {
+        let scores = self.battle.scores();
+        for bot in self.server_bots.iter_mut().flatten() {
+            if let ServerBot::Subprocess(sub) = bot {
+                sub.send_end(scores);
+            }
+        }
+    }
 }
 
 impl ActiveMatch {
@@ -154,7 +183,7 @@ impl ActiveMatch {
     }
 
     fn apply_brawl_loadout(&mut self) {
-        apply_brawl_round_loadout(&mut self.battle, self.seed, &mut self.laika_bots);
+        apply_brawl_round_loadout(&mut self.battle, self.seed, &mut self.server_bots);
         self.next_brawl_crate_tick = self
             .battle
             .tick()
@@ -181,6 +210,7 @@ impl ActiveMatch {
 pub struct Room {
     room_id: String,
     tick_hz: u32,
+    repo_root: PathBuf,
     config: RoomConfig,
     seats: Vec<SeatState>,
     clients: HashMap<u32, ConnectedClient>,
@@ -191,11 +221,16 @@ pub struct Room {
 
 impl Room {
     pub fn new(room_id: String, tick_hz: u32) -> Self {
+        Self::with_repo_root(room_id, tick_hz, bots::resolve_repo_root(None))
+    }
+
+    pub fn with_repo_root(room_id: String, tick_hz: u32, repo_root: PathBuf) -> Self {
         let config = RoomConfig::default();
         let seats = (0..config.max_tanks).map(SeatState::empty).collect();
         Self {
             room_id,
             tick_hz: tick_hz.max(1),
+            repo_root,
             config,
             seats,
             clients: HashMap::new(),
@@ -236,6 +271,7 @@ impl Room {
             client_id: Some(1),
             reconnect_token: Some(1),
             latest_input: 0,
+            bot_kind: None,
         };
         for slot in 1..total_tanks {
             room.seats[slot as usize] = SeatState {
@@ -248,6 +284,7 @@ impl Room {
                 client_id: None,
                 reconnect_token: None,
                 latest_input: 0,
+                bot_kind: Some(0),
             };
         }
         room.start_match_inner(Some(seed))?;
@@ -336,6 +373,7 @@ impl Room {
             .find(|s| {
                 s.occupied
                     && s.connected
+                    && s.client_id.is_some()
                     && matches!(s.role, SeatRole::Human | SeatRole::BotBridge)
             })
             .and_then(|s| s.client_id);
@@ -459,6 +497,7 @@ impl Room {
                 seat.client_id = Some(client_id);
                 seat.reconnect_token = Some(fallback_token);
                 seat.latest_input = 0;
+                seat.bot_kind = None;
                 assigned_slot = Some(seat.slot);
             }
         }
@@ -649,12 +688,14 @@ impl Room {
                 }
                 .clamp(2, MAX_TANKS as u8);
 
-                // Never evict an occupied human/bot-bridge seat when shrinking max_tanks.
+                // Never evict an occupied external human/bot-bridge client seat when shrinking max_tanks.
                 let min_required = self
                     .seats
                     .iter()
                     .filter(|s| {
-                        s.occupied && matches!(s.role, SeatRole::Human | SeatRole::BotBridge)
+                        s.occupied
+                            && s.client_id.is_some()
+                            && matches!(s.role, SeatRole::Human | SeatRole::BotBridge)
                     })
                     .map(|s| s.slot + 1)
                     .max()
@@ -707,6 +748,39 @@ impl Room {
                 }
                 self.broadcast_lobby_update(None);
             }
+            HostAction::AddBot { bot_kind } => {
+                if self.active_match.is_some() {
+                    self.send_to(
+                        host_id,
+                        &ServerMsg::Error {
+                            code: 409,
+                            message: "cannot add bot while match is active".to_string(),
+                        },
+                    );
+                    return;
+                }
+                let Some(entry) = bots::lookup_bot(bot_kind) else {
+                    self.send_to(
+                        host_id,
+                        &ServerMsg::Error {
+                            code: 400,
+                            message: format!("unknown bot_kind: {bot_kind}"),
+                        },
+                    );
+                    return;
+                };
+                if !self.add_bot_seat(entry) {
+                    self.send_to(
+                        host_id,
+                        &ServerMsg::Error {
+                            code: 409,
+                            message: "room is full".to_string(),
+                        },
+                    );
+                    return;
+                }
+                self.broadcast_lobby_update(None);
+            }
             HostAction::RemoveLaika => {
                 if self.active_match.is_some() {
                     self.send_to(
@@ -722,7 +796,7 @@ impl Room {
                     .seats
                     .iter_mut()
                     .rev()
-                    .find(|s| s.occupied && s.role == SeatRole::ServerLaika)
+                    .find(|s| s.is_server_bot())
                 {
                     seat.clear();
                     self.broadcast_lobby_update(None);
@@ -731,7 +805,7 @@ impl Room {
                         host_id,
                         &ServerMsg::Error {
                             code: 404,
-                            message: "no ServerLaika seat to remove".to_string(),
+                            message: "no server bot seat to remove".to_string(),
                         },
                     );
                 }
@@ -815,6 +889,12 @@ impl Room {
                     );
                     return;
                 }
+                for (slot, bot_opt) in active.server_bots.iter_mut().enumerate() {
+                    if let Some(ServerBot::Laika(bot)) = bot_opt {
+                        *bot = LaikaBot::new(slot, active.options.battle)
+                            .with_round_start_seed(active.seed);
+                    }
+                }
                 if active.brawl_mode {
                     active.apply_brawl_loadout();
                 }
@@ -822,7 +902,7 @@ impl Room {
                 let checksum = active.battle.state_checksum();
                 active.checksum_ring.clear();
                 active.record_checksum(tick, checksum);
-                if active.has_laika {
+                if active.has_server_bots {
                     active.battle.snapshot_into(&mut active.snapshot);
                 }
                 let snap_msg = ServerMsg::StateSnapshot {
@@ -854,6 +934,46 @@ impl Room {
         seat.client_id = None;
         seat.reconnect_token = None;
         seat.latest_input = 0;
+        seat.bot_kind = Some(0);
+        true
+    }
+
+    fn unique_bot_name(&self, base: &str) -> String {
+        if !self.seats.iter().any(|s| s.occupied && s.name == base) {
+            return base.to_string();
+        }
+        let mut num = 2u32;
+        loop {
+            let candidate = format!("{base}-{num}");
+            if !self
+                .seats
+                .iter()
+                .any(|s| s.occupied && s.name == candidate)
+            {
+                return candidate;
+            }
+            num += 1;
+        }
+    }
+
+    fn add_bot_seat(&mut self, entry: &bots::BotCatalogEntry) -> bool {
+        let name = self.unique_bot_name(entry.name);
+        let Some(seat) = self.seats.iter_mut().find(|s| !s.occupied) else {
+            return false;
+        };
+        seat.occupied = true;
+        seat.connected = true;
+        seat.role = if entry.kind == 0 {
+            SeatRole::ServerLaika
+        } else {
+            SeatRole::BotBridge
+        };
+        seat.ready = true;
+        seat.name = name;
+        seat.client_id = None;
+        seat.reconnect_token = None;
+        seat.latest_input = 0;
+        seat.bot_kind = Some(entry.kind);
         true
     }
 
@@ -923,24 +1043,34 @@ impl Room {
         .map_err(|e| format!("failed to create battle: {e}"))?;
 
         let mut seat_names = Vec::with_capacity(tank_count);
-        let mut laika_bots = Vec::with_capacity(tank_count);
+        let mut server_bots = Vec::with_capacity(tank_count);
+        let mut has_server_bots = false;
         let mut has_laika = false;
+        let repo_root = self.repo_root.clone();
         for slot in 0..tank_count {
             let seat = &mut self.seats[slot];
             seat.latest_input = 0;
             seat_names.push(seat.name.clone());
-            if seat.role == SeatRole::ServerLaika {
-                has_laika = true;
-                laika_bots.push(Some(
-                    LaikaBot::new(slot, options.battle).with_round_start_seed(actual_seed),
-                ));
+            if let Some(bot_kind) = seat.bot_kind {
+                has_server_bots = true;
+                let bot = spawn_server_bot(
+                    &repo_root,
+                    bot_kind,
+                    slot,
+                    options.battle,
+                    actual_seed,
+                );
+                if matches!(bot, ServerBot::Laika(_)) {
+                    has_laika = true;
+                }
+                server_bots.push(Some(bot));
             } else {
-                laika_bots.push(None);
+                server_bots.push(None);
             }
         }
 
         if brawl_mode {
-            apply_brawl_round_loadout(&mut battle, actual_seed, &mut laika_bots);
+            apply_brawl_round_loadout(&mut battle, actual_seed, &mut server_bots);
         }
 
         let snapshot = battle.snapshot();
@@ -961,7 +1091,8 @@ impl Room {
             battle,
             snapshot,
             world_threats: WorldThreats::new(),
-            laika_bots,
+            server_bots,
+            has_server_bots,
             has_laika,
             hits_buf: Vec::with_capacity(tank_count),
             inputs_buf: vec![TankInput::default(); tank_count],
@@ -976,27 +1107,44 @@ impl Room {
         let active = self.active_match.as_mut()?;
         let tank_count = active.tank_count;
 
-        if active.has_laika {
+        if active.has_server_bots {
             active.battle.snapshot_into(&mut active.snapshot);
+        }
+        if active.has_laika {
             active
                 .world_threats
                 .update(active.battle.maze(), &active.snapshot);
         }
 
+        let round_num = active.battle.round_number();
+        let max_bullets = active.options.battle.max_bullets;
         for slot in 0..tank_count {
             let seat = &self.seats[slot];
-            let (input, byte) = if let Some(bot) = active.laika_bots[slot].as_mut() {
-                let inp = bot.decide_snapshot_with_threats(
-                    active.battle.maze(),
-                    &active.snapshot,
-                    &active.world_threats,
-                );
-                (inp, encode_input_byte(inp))
-            } else if seat.connected {
-                let byte = seat.latest_input & 0x1F;
-                (decode_input_byte(byte), byte)
-            } else {
-                (TankInput::default(), 0u8)
+            let (input, byte) = match active.server_bots[slot].as_mut() {
+                Some(ServerBot::Laika(bot)) => {
+                    let inp = bot.decide_snapshot_with_threats(
+                        active.battle.maze(),
+                        &active.snapshot,
+                        &active.world_threats,
+                    );
+                    (inp, encode_input_byte(inp))
+                }
+                Some(ServerBot::Subprocess(sub)) => {
+                    let obs = build_tick_observation(
+                        &active.battle,
+                        &active.snapshot,
+                        slot,
+                        Some(round_num),
+                        max_bullets,
+                    );
+                    let inp = sub.step(&obs);
+                    (inp, encode_input_byte(inp))
+                }
+                None if seat.connected => {
+                    let byte = seat.latest_input & 0x1F;
+                    (decode_input_byte(byte), byte)
+                }
+                None => (TankInput::default(), 0u8),
             };
             active.inputs_buf[slot] = input;
             active.input_bytes_buf[slot] = byte;
@@ -1093,7 +1241,57 @@ impl Room {
     }
 }
 
-fn apply_brawl_round_loadout(battle: &mut Battle, seed: u64, bots: &mut [Option<LaikaBot>]) {
+fn spawn_server_bot(
+    repo_root: &Path,
+    bot_kind: u8,
+    slot: usize,
+    settings: tank_core::BattleSettings,
+    actual_seed: u64,
+) -> ServerBot {
+    if bot_kind == 0 {
+        return ServerBot::Laika(LaikaBot::new(slot, settings).with_round_start_seed(actual_seed));
+    }
+    let Some(entry) = bots::lookup_bot(bot_kind) else {
+        eprintln!(
+            "[tank_server] unknown bot_kind={bot_kind} for slot {slot}, falling back to LaikaBot"
+        );
+        return ServerBot::Laika(LaikaBot::new(slot, settings).with_round_start_seed(actual_seed));
+    };
+    let Some(script_path) = bots::script_path(repo_root, entry) else {
+        return ServerBot::Laika(LaikaBot::new(slot, settings).with_round_start_seed(actual_seed));
+    };
+    if !script_path.is_file() {
+        eprintln!(
+            "[tank_server] bot script missing for {} ({}), falling back to LaikaBot",
+            entry.name,
+            script_path.display()
+        );
+        return ServerBot::Laika(LaikaBot::new(slot, settings).with_round_start_seed(actual_seed));
+    }
+
+    let clean_path = bots::clean_path_for_command(&script_path);
+    let cmd = format!("python \"{clean_path}\"");
+    match SubprocessBot::spawn(&cmd, SUBPROCESS_BOT_TIMEOUT) {
+        Ok(sub) => ServerBot::Subprocess(sub),
+        Err(err) => {
+            let cmd3 = format!("python3 \"{clean_path}\"");
+            match SubprocessBot::spawn(&cmd3, SUBPROCESS_BOT_TIMEOUT) {
+                Ok(sub) => ServerBot::Subprocess(sub),
+                Err(err3) => {
+                    eprintln!(
+                        "[tank_server] failed to spawn {} ({}): {err}; python3 fallback: {err3}; falling back to LaikaBot",
+                        entry.name, clean_path
+                    );
+                    ServerBot::Laika(
+                        LaikaBot::new(slot, settings).with_round_start_seed(actual_seed),
+                    )
+                }
+            }
+        }
+    }
+}
+
+fn apply_brawl_round_loadout(battle: &mut Battle, seed: u64, bots: &mut [Option<ServerBot>]) {
     battle.set_brawl_shield(true);
     let round_seed = seed
         ^ battle
@@ -1109,7 +1307,7 @@ fn apply_brawl_round_loadout(battle: &mut Battle, seed: u64, bots: &mut [Option<
         let idx = rng.rand_int(BRAWL_SPECIAL_WEAPONS.len() as u32) as usize;
         battle.debug_set_weapon(id, BRAWL_SPECIAL_WEAPONS[idx]);
         battle.set_equipment(id, Some(EquipmentKind::Shield));
-        if let Some(Some(bot)) = bots.get_mut(id) {
+        if let Some(Some(ServerBot::Laika(bot))) = bots.get_mut(id) {
             bot.reset_loadout();
         }
     }
@@ -1135,9 +1333,10 @@ fn tick_interval_duration(tick_hz: u32) -> Duration {
 pub(crate) async fn run_room(
     room_id: String,
     tick_hz: u32,
+    repo_root: PathBuf,
     mut rx: mpsc::UnboundedReceiver<RoomCommand>,
 ) {
-    let mut room = Room::new(room_id, tick_hz);
+    let mut room = Room::with_repo_root(room_id, tick_hz, repo_root);
     let mut ticker = time::interval(tick_interval_duration(tick_hz));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 

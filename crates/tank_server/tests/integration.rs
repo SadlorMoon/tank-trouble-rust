@@ -1092,3 +1092,189 @@ async fn unified_single_port_serves_http_and_ws_with_online_modes() {
     client.close().await;
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn api_bots_and_live_1v1_master4399_subprocess_bot_zero_desync() {
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+    let server = spawn_server(ServerConfig {
+        bind_addr: "127.0.0.1:0".to_string(),
+        max_rooms: 8,
+        tick_hz: 25,
+        web_dir: Some(web_dir),
+    })
+    .await
+    .expect("spawn server with bots");
+    let addr = server.local_addr();
+
+    // 1. GET /api/bots returns all 5 bots with available:true
+    let (hdr_bots, body_bots) = raw_http_request(
+        addr,
+        "GET /api/bots HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(hdr_bots.starts_with("HTTP/1.1 200 OK"), "got: {hdr_bots}");
+    assert!(
+        hdr_bots.to_ascii_lowercase().contains("application/json"),
+        "expected application/json: {hdr_bots}"
+    );
+    let bots_str = String::from_utf8(body_bots).expect("utf8 bots json");
+    assert!(bots_str.starts_with("{\"bots\":["), "got: {bots_str}");
+    for expected in [
+        "\"kind\":0,\"id\":\"laika\",\"name\":\"Laika\"",
+        "\"kind\":1,\"id\":\"master\",\"name\":\"Master4399\"",
+        "\"kind\":2,\"id\":\"sniper\",\"name\":\"Sniper\"",
+        "\"kind\":3,\"id\":\"rusher\",\"name\":\"Rusher\"",
+        "\"kind\":4,\"id\":\"trapper\",\"name\":\"Trapper\"",
+    ] {
+        assert!(
+            bots_str.contains(expected),
+            "missing bot catalog entry {expected} in {bots_str}"
+        );
+    }
+    assert!(
+        !bots_str.contains("\"available\":false"),
+        "all 5 repo bots should be available: {bots_str}"
+    );
+
+    // 2. Host joins a 1v1 room, adds Master4399 (and tests duplicate naming + removal)
+    let ws_url = format!("{}/ws", server.ws_url());
+    let mut host = TestClient::connect(&ws_url).await;
+    host.send(&ClientMsg::JoinRoom {
+        room_id: "master-1v1".to_string(),
+        player_name: "Challenger".to_string(),
+        role: SeatRole::Human,
+        reconnect_token: None,
+    })
+    .await;
+    match host.recv().await {
+        ServerMsg::Welcome {
+            your_slot, is_host, ..
+        } => {
+            assert_eq!(your_slot, Some(0));
+            assert!(is_host);
+        }
+        other => panic!("expected Welcome, got {other:?}"),
+    }
+
+    // Invalid bot_kind returns Error(400)
+    host.send(&ClientMsg::HostCommand(HostAction::AddBot {
+        bot_kind: 99,
+    }))
+    .await;
+    match host.recv().await {
+        ServerMsg::Error { code, .. } => assert_eq!(code, 400),
+        other => panic!("expected Error(400) for invalid bot_kind, got {other:?}"),
+    }
+
+    // Add Master4399 twice -> Master4399, Master4399-2, then remove duplicate
+    host.send(&ClientMsg::HostCommand(HostAction::AddBot {
+        bot_kind: 1,
+    }))
+    .await;
+    match host.recv().await {
+        ServerMsg::LobbyUpdate { seats, .. } => {
+            assert!(seats[1].occupied);
+            assert!(seats[1].connected);
+            assert!(seats[1].ready);
+            assert_eq!(seats[1].role, SeatRole::BotBridge);
+            assert_eq!(seats[1].name, "Master4399");
+        }
+        other => panic!("expected LobbyUpdate after AddBot(1), got {other:?}"),
+    }
+
+    host.send(&ClientMsg::HostCommand(HostAction::AddBot {
+        bot_kind: 1,
+    }))
+    .await;
+    match host.recv().await {
+        ServerMsg::LobbyUpdate { seats, .. } => {
+            assert!(seats[2].occupied);
+            assert_eq!(seats[2].role, SeatRole::BotBridge);
+            assert_eq!(seats[2].name, "Master4399-2");
+        }
+        other => panic!("expected LobbyUpdate after duplicate AddBot(1), got {other:?}"),
+    }
+
+    host.send(&ClientMsg::HostCommand(HostAction::RemoveLaika))
+        .await;
+    match host.recv().await {
+        ServerMsg::LobbyUpdate { seats, .. } => {
+            assert!(seats[1].occupied && seats[1].name == "Master4399");
+            assert!(!seats[2].occupied);
+        }
+        other => panic!("expected LobbyUpdate after RemoveLaika, got {other:?}"),
+    }
+
+    // Start 1v1 match vs Master4399
+    host.send(&ClientMsg::HostCommand(HostAction::StartMatch {
+        seed: Some(439909),
+    }))
+    .await;
+
+    let start_info = loop {
+        match host.recv().await {
+            ServerMsg::LobbyUpdate { .. } => continue,
+            ServerMsg::MatchStart(info) => break info,
+            other => panic!("expected MatchStart, got {other:?}"),
+        }
+    };
+    assert_eq!(start_info.tank_count, 2);
+    assert_eq!(start_info.seat_names, vec!["Challenger", "Master4399"]);
+
+    let mut local_battle = Battle::new_random_round_with_options(
+        usize::from(start_info.tank_count),
+        start_info.options,
+        start_info.fixed_maze,
+        start_info.seed,
+    )
+    .expect("init local battle");
+
+    // Step 25 ticks cleanly with live Master4399 inputs and verify bit-exact tick-25 checksum!
+    let mut saw_bot_input = false;
+    let mut verified_tick25 = false;
+    while local_battle.tick() < 25 {
+        let next_t = local_battle.tick() + 1;
+        let inp = encode_input_byte(TankInput {
+            forward: next_t % 2 == 0,
+            backward: false,
+            left: next_t % 5 == 0,
+            right: false,
+            fire: next_t == 8,
+        });
+        host.send(&ClientMsg::InputTick {
+            tick: next_t,
+            input_byte: inp,
+            client_checksum: None,
+        })
+        .await;
+
+        match host.recv().await {
+            ServerMsg::TickBroadcast(frame) => {
+                assert_eq!(frame.inputs.len(), 2);
+                if frame.inputs[1] != 0 {
+                    saw_bot_input = true;
+                }
+                assert_eq!(step_local(&mut local_battle, &frame.inputs), frame.tick);
+                if frame.tick == 25 {
+                    assert_eq!(
+                        frame.server_checksum,
+                        Some(local_battle.state_checksum()),
+                        "1v1 Master4399 tick-25 checksum must match bit-exact (0 desync)"
+                    );
+                    verified_tick25 = true;
+                }
+            }
+            ServerMsg::LobbyUpdate { .. } => {}
+            other => panic!("unexpected msg during Master4399 1v1: {other:?}"),
+        }
+    }
+
+    assert!(
+        saw_bot_input,
+        "Master4399 subprocess bot must emit live non-zero inputs within 25 ticks"
+    );
+    assert!(verified_tick25, "must verify tick-25 checksum");
+
+    host.close().await;
+    server.shutdown().await;
+}

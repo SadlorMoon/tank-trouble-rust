@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod bots;
 mod http;
 pub mod room;
 
@@ -47,6 +48,7 @@ impl Default for ServerConfig {
 
 pub(crate) struct ServerState {
     pub(crate) config: ServerConfig,
+    pub(crate) repo_root: PathBuf,
     next_client_id: AtomicU32,
     next_token_seq: AtomicU64,
     rooms: Mutex<HashMap<String, mpsc::UnboundedSender<RoomCommand>>>,
@@ -54,8 +56,10 @@ pub(crate) struct ServerState {
 
 impl ServerState {
     fn new(config: ServerConfig) -> Self {
+        let repo_root = bots::resolve_repo_root(config.web_dir.as_deref());
         Self {
             config,
+            repo_root,
             next_client_id: AtomicU32::new(1),
             next_token_seq: AtomicU64::new(1),
             rooms: Mutex::new(HashMap::new()),
@@ -96,7 +100,12 @@ impl ServerState {
             return Err("max rooms limit reached");
         }
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(run_room(room_id.to_string(), self.config.tick_hz, rx));
+        tokio::spawn(run_room(
+            room_id.to_string(),
+            self.config.tick_hz,
+            self.repo_root.clone(),
+            rx,
+        ));
         rooms.insert(room_id.to_string(), tx.clone());
         Ok(tx)
     }
