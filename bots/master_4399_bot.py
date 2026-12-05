@@ -557,6 +557,7 @@ class Master4399Bot:
         self.homing_wake_pos: tuple[float, float] | None = None
         self.sweep_dir: float = 1.0
         self.stuck_ticks: int = 0
+        self.no_combat_ticks: int = 0
         self.prev_my_pos: tuple[float, float] | None = None
 
     def _reset_round(self, rnd: int) -> None:
@@ -571,6 +572,7 @@ class Master4399Bot:
         self.homing_launch_tick = -999
         self.homing_wake_pos = None
         self.stuck_ticks = 0
+        self.no_combat_ticks = 0
         self.prev_my_pos = None
 
     def _ensure_maze(self, obs: dict[str, Any]) -> MazeMap:
@@ -628,22 +630,25 @@ class Master4399Bot:
 
         if not self.remembered_mines:
             return
-        # 2. 若某颗记忆雷位置附近出现大量破片，说明它已引爆，移除记忆
+        # 2. 清理过期记忆雷，若某颗记忆雷位置附近出现大量破片说明已引爆，移除记忆
         frags = [
             p for p in (obs.get("projectiles") or [])
             if p.get("kind") == "fragment" and p.get("armed", True)
         ]
-        if frags:
-            keep = []
-            r2 = (0.70 * scale) ** 2
-            for mx0, my0, pt, owner in self.remembered_mines:
+        keep = []
+        r2 = (0.70 * scale) ** 2
+        for mx0, my0, pt, owner in self.remembered_mines:
+            if tick - pt >= 1500:
+                continue
+            if frags:
                 burst = sum(
                     1 for f in frags
                     if (float(f["x"]) - mx0) ** 2 + (float(f["y"]) - my0) ** 2 < r2
                 )
-                if burst < 4 and tick - pt < 1500:
-                    keep.append((mx0, my0, pt, owner))
-            self.remembered_mines = keep
+                if burst >= 4:
+                    continue
+            keep.append((mx0, my0, pt, owner))
+        self.remembered_mines = keep
 
     # ------------------------ 提取特殊武器状态（带兼容回退） ------------------------
 
@@ -793,7 +798,16 @@ class Master4399Bot:
                 continue
             if spd < 0.15:
                 continue
-            max_reach = spd * horizon + 2.8 * scale
+            # 破片不反弹：背向我方或偏离过远的破片 O(1) 剪枝，防止 40 破片爆发造成单帧超时！
+            if kind == "fragment":
+                dx_m, dy_m = mx - px0, my - py0
+                if dx_m * vx + dy_m * vy < -0.25 * scale * spd:
+                    continue
+                perp = abs(dx_m * vy - dy_m * vx) / spd
+                if perp > 1.5 * scale:
+                    continue
+            sim_h = 12 if kind == "fragment" else horizon
+            max_reach = spd * sim_h + 2.8 * scale
             if math.hypot(px0 - mx, py0 - my) > max_reach:
                 continue
             bounce = kind != "fragment"
@@ -822,7 +836,7 @@ class Master4399Bot:
             homing_on_me = kind == "homing" and bool(p.get("locked")) and (
                 p.get("target") is None or int(p.get("target", -1)) == my_id
             )
-            for t in range(horizon):
+            for t in range(sim_h):
                 if homing_on_me and t < 16:
                     ddx, ddy = mx - px, my - py
                     dd = math.hypot(ddx, ddy) + 1e-6
@@ -920,10 +934,15 @@ class Master4399Bot:
                 static_circles.append((mx0, my0, trig_r + hull_r + 0.34 * scale, 260.0))
 
         dup_r2 = (0.30 * scale) ** 2
-        for pmx, pmy, _pt, _owner in self.remembered_mines:
+        cur_tick = int(obs.get("tick", 0))
+        no_active_fire = (not static_lines) and (not any(dynamic))
+        for pmx, pmy, pt, _owner in self.remembered_mines:
             if any((pmx - vx0) ** 2 + (pmy - vy0) ** 2 < dup_r2 for vx0, vy0 in vis_mine_pts):
                 continue
-            static_circles.append((pmx, pmy, hull_r + 0.48 * scale, 420.0))
+            if self.stuck_ticks >= 20 and no_active_fire and (cur_tick - pt > 500):
+                static_circles.append((pmx, pmy, hull_r + 0.30 * scale, 180.0))
+            else:
+                static_circles.append((pmx, pmy, hull_r + 0.48 * scale, 420.0))
 
         return dynamic, static_lines, static_circles
 
@@ -1412,19 +1431,44 @@ class Master4399Bot:
         nav_dist = math.hypot(nav_dx, nav_dy)
         nav_ang = vec_to_angle(nav_dx, nav_dy) if nav_dist > 2.0 else mang
 
-        # 检查是否发生卡墙（连续多帧位移极小）
+        # 检查是否发生卡墙（连续多帧位移极小；正常静止瞄准/预热期不误累计）
+        holding_for_aim = (prefer_stand_aim or prefer_reverse_aim) and (aim_angle is not None)
         if self.prev_my_pos is not None:
             if math.hypot(mx - self.prev_my_pos[0], my - self.prev_my_pos[1]) < 0.35 * unit:
-                self.stuck_ticks += 1
+                if (not holding_for_aim) or self.no_combat_ticks >= 40:
+                    self.stuck_ticks += 1
+                else:
+                    self.stuck_ticks = 0
             else:
                 self.stuck_ticks = 0
         self.prev_my_pos = (mx, my)
 
         best_move = (0, 0)
         best_cost = 1e18
-        wall_pad = hull_r * 0.88
+        # 正常走廊保持 hull_r*0.88 车头防刮角；一旦贴壁滑入 (< 38.7*tank_scale)，立刻切为严格小于半宽的 28.5*tank_scale + 回格心零罚，彻底杜绝贴墙瘫痪！
+        norm_wall_pad = hull_r * 0.88
+        tight_wall_pad = hull_r * (28.5 / 44.0)
+        hard_wall_pad = hull_r * (12.0 / 44.0)
+        start_in_wall = maze.point_hits_wall(mx, my, norm_wall_pad)
+        ccx, ccy = maze.cell_center(maze.cell_idx(mx, my))
         n_dyn = len(dynamic)
         extra_ticks = (8, 11, 14, 18, 22) if n_dyn > 20 else (8, 12, 16)
+        unstuck_active = (self.stuck_ticks >= 12) and ((not holding_for_aim) or self.stuck_ticks >= 30)
+        hard_unstuck = (self.stuck_ticks >= 25) and unstuck_active and (now_danger <= 60.0)
+        nav_diff_now = angle_diff(mang, nav_ang)
+        want_turn_nav = 1 if nav_diff_now >= 0.0 else -1
+        unstuck_pair: tuple[int, int] | None = None
+        if hard_unstuck:
+            u_phase = ((self.stuck_ticks - 25) // 8) % 4
+            if u_phase == 0:
+                unstuck_pair = (-1, want_turn_nav)
+            elif u_phase == 1:
+                unstuck_pair = (1, want_turn_nav)
+            elif u_phase == 2:
+                unstuck_pair = (-1, -want_turn_nav)
+            else:
+                unstuck_pair = (1, -want_turn_nav)
+        bump_pen = 4.0 if hard_unstuck else 22.0
 
         for mv, tr in CANDIDATE_MOVES:
             sx, sy, sang = mx, my, mang
@@ -1439,9 +1483,22 @@ class Master4399Bot:
                     spd = fwd_spd if mv > 0 else -bwd_spd
                     nx = sx + vx * spd
                     ny = sy + vy * spd
-                    if maze.point_hits_wall(nx, ny, wall_pad):
+                    if start_in_wall:
+                        moving_to_center = (
+                            (nx - ccx) * (nx - ccx) + (ny - ccy) * (ny - ccy)
+                            < (sx - ccx) * (sx - ccx) + (sy - ccy) * (sy - ccy)
+                        )
+                        if moving_to_center:
+                            hits_wall = maze.point_hits_wall(nx, ny, hard_wall_pad)
+                        elif self.stuck_ticks >= 4:
+                            hits_wall = maze.point_hits_wall(nx, ny, tight_wall_pad)
+                        else:
+                            hits_wall = maze.point_hits_wall(nx, ny, norm_wall_pad)
+                    else:
+                        hits_wall = maze.point_hits_wall(nx, ny, norm_wall_pad)
+                    if hits_wall:
                         bumped = True
-                        cost += 22.0
+                        cost += bump_pen
                     else:
                         sx, sy = nx, ny
                 if has_any_threat:
@@ -1454,9 +1511,13 @@ class Master4399Bot:
                     if t < n_dyn:
                         cost += self._eval_pose_danger(sx, sy, t, dynamic, static_lines, static_circles) * 0.48
 
-            # 贴墙微罚：鼓励沿走廊中心丝滑通行
+            # 贴墙微罚：鼓励沿走廊中心丝滑通行（起点已在墙边时仅惩罚远离格心）
             if maze.point_hits_wall(sx, sy, hull_r * 1.12):
-                cost += 6.0
+                if not start_in_wall or (
+                    (sx - ccx) * (sx - ccx) + (sy - ccy) * (sy - ccy)
+                    >= (mx - ccx) * (mx - ccx) + (my - ccy) * (my - ccy)
+                ):
+                    cost += 6.0
 
             # 目标推进与瞄准收益（核心修正：瞄准角使用 1-tick 转向后朝向 ang1，彻底消除 30° 过冲锁死！）
             if (prefer_stand_aim or prefer_reverse_aim) and aim_angle is not None:
@@ -1486,9 +1547,16 @@ class Master4399Bot:
                 if aim_angle is not None:
                     cost += abs(angle_diff(ang1, aim_angle)) * 0.36
 
-            # 防卡墙脱困偏置
-            if self.stuck_ticks > 8 and mv < 0 and not bumped:
+            # 防卡墙/死角脱困系统
+            if self.stuck_ticks > 8 and (not holding_for_aim) and mv < 0 and not bumped:
                 cost -= 10.0
+            if unstuck_active:
+                if mv == 0 and tr == 0 and now_danger <= 60.0:
+                    cost += 35.0
+                if abs(nav_diff_now) > 15.0 and mv == 0 and tr == want_turn_nav:
+                    cost -= 18.0
+                if unstuck_pair is not None and (mv, tr) == unstuck_pair:
+                    cost -= 45.0
 
             # 滞回防抖奖励（精准瞄准期缩小滞回，防止卡在 6° 误差拒不微调！）
             if (mv, tr) == self.prev_action:
@@ -1627,17 +1695,23 @@ class Master4399Bot:
         if bool(me.get("control_locked", False)):
             return self._commit(False, False, False, False, False, "激光激发锁定")
 
-        # 记忆地雷避让格集合（供导航绕路，不封锁当前脚下格）
+        # 记忆地雷避让格集合（供导航绕路，不封锁当前脚下格；卡住时忽略 20s 以上陈旧记忆雷）
         avoid_mine_cells: set[int] = set()
-        for pmx, pmy, _pt, _ow in self.remembered_mines:
+        for pmx, pmy, pt, _ow in self.remembered_mines:
+            if self.stuck_ticks >= 20 and (tick - pt > 500):
+                continue
             if math.hypot(mx - pmx, my - pmy) > 0.55 * scale:
                 c_idx = maze.cell_idx(pmx, pmy)
                 if c_idx != my_cell:
                     avoid_mine_cells.add(c_idx)
 
-        # ============ 导航目标决策：道具箱优先 vs 追踪弹规避 vs 护盾压制 vs 追击敌人 ============
+        # ============ 导航目标决策：超时主动破局 > 道具箱优先 vs 追踪弹规避 vs 护盾压制 vs 追击敌人 ============
+        aggressive_hunt = self.no_combat_ticks >= 90
         nav_goal_x, nav_goal_y = ex, ey
-        thought = "护盾顶弹突进" if shield_blocks_bullet else "战术迂回推进"
+        thought = (
+            "主动破局压进!" if aggressive_hunt
+            else ("护盾顶弹突进" if shield_blocks_bullet else "战术迂回推进")
+        )
         chasing_crate = False
 
         # 检测追踪导弹态势（被追击 / 己方盲飞中 / 己方已锁敌）
@@ -1656,7 +1730,7 @@ class Master4399Bot:
                     else:
                         my_blind_homing = p
 
-        if weapon == "bullet" and toro_phase is None and chasing_homing is None:
+        if weapon == "bullet" and toro_phase is None and chasing_homing is None and not aggressive_hunt:
             landed_crates = [c for c in (obs.get("crates") or []) if c.get("landed")]
             if landed_crates:
                 best_c_score = -1e9
@@ -1678,6 +1752,25 @@ class Master4399Bot:
         wp_x, wp_y, bfs_steps = self._choose_nav_waypoint(
             maze, mx, my, nav_goal_x, nav_goal_y, pad=hull_r * 0.90, avoid_cells=avoid_mine_cells
         )
+
+        # 防贴身重叠死锁：与敌方距离过近 (< 0.48*scale) 时炮口会穿透敌方导致无法开火，立刻拉开到最佳点射距！
+        sep_thresh = 0.40 * scale if shield_blocks_bullet else 0.52 * scale
+        if dist_enemy < sep_thresh and toro_phase is None and weapon != "mine" and not chasing_crate:
+            best_sep: tuple[float, float] | None = None
+            best_sep_sc = -1e18
+            for nb in maze.adj[my_cell]:
+                if nb in avoid_mine_cells:
+                    continue
+                ncx, ncy = maze.cell_center(nb)
+                d_ne = math.hypot(ncx - ex, ncy - ey)
+                los_b = 0.65 * scale if maze.has_los(ncx, ncy, ex, ey, pad=0.0) else 0.0
+                sc = d_ne + los_b
+                if sc > best_sep_sc:
+                    best_sep_sc = sc
+                    best_sep = (ncx, ncy)
+            if best_sep is not None:
+                wp_x, wp_y = best_sep
+                thought = "拉开炮口射距!"
 
         # 若被锁定追踪弹追击，按迷宫 BFS 远距离绕角风筝（绝不钻死胡同！同时下面火控仍可反杀对手！）
         if chasing_homing is not None:
@@ -2112,6 +2205,7 @@ class Master4399Bot:
             moving_away = abs(angle_diff(mang, wp_ang_m)) < 62.0
             if (
                 mines_left > 0
+                and len(maze.adj[my_cell]) >= 2
                 and tick - self.last_mine_tick >= 12
                 and far_from_old
                 and rear_clear
@@ -2197,6 +2291,11 @@ class Master4399Bot:
                 self.last_mine_tick = tick
             elif weapon == "bullet" and toro_phase is None:
                 self.last_bullet_tick = tick
+
+        if fire_cmd and weapon != "mine":
+            self.no_combat_ticks = 0
+        else:
+            self.no_combat_ticks += 1
 
         return self._commit(fwd, bwd, left, right, fire_cmd, thought)
 

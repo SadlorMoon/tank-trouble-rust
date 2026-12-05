@@ -1,7 +1,10 @@
 //! Core stateful WASM runtime managing Mode 0 (Local), Mode 1 (Net), and Mode 2 (Replay + Takeover).
 
 use tank_ai::{LaikaBot, WorldThreats};
-use tank_core::{Battle, BattleSettings, EquipmentKind, Hit, TankInput, WeaponKind};
+use tank_core::{
+    Battle, BattleSettings, EquipmentKind, GameRng, Hit, RoundPhase, SplitMix64, TankInput,
+    WeaponKind,
+};
 use tank_net::{
     decode_input_byte, ClientMsg, HostAction, LobbySeat, RoomConfig, SeatRole, ServerMsg,
 };
@@ -14,6 +17,16 @@ use crate::tracker::FrameTracker;
 use crate::ttrep::TtrepReplay;
 
 const REPLAY_KEYFRAME_INTERVAL: u32 = 100;
+const BRAWL_CRATE_INTERVAL_TICKS: u64 = 50; // 2.0s at 25Hz
+const BRAWL_SPECIAL_WEAPONS: [WeaponKind; 7] = [
+    WeaponKind::Laser,
+    WeaponKind::Frag,
+    WeaponKind::Gatling,
+    WeaponKind::Homing,
+    WeaponKind::DeathRay,
+    WeaponKind::Mine,
+    WeaponKind::RcMissile,
+];
 
 pub struct Engine {
     pub out_buf: Vec<u8>,
@@ -21,6 +34,7 @@ pub struct Engine {
     threats_scratch: WorldThreats,
     hits_scratch: Vec<Hit>,
     inputs_scratch: Vec<TankInput>,
+    local_brawl_mode: bool,
     local: Option<LocalSession>,
     net: NetSession,
     replay: ReplaySession,
@@ -34,6 +48,7 @@ impl Engine {
             threats_scratch: WorldThreats::new(),
             hits_scratch: Vec::with_capacity(16),
             inputs_scratch: Vec::with_capacity(8),
+            local_brawl_mode: false,
             local: None,
             net: NetSession::new(),
             replay: ReplaySession::new(),
@@ -80,15 +95,29 @@ impl Engine {
             }
         }
         let prev_seq = self.local.as_ref().map_or(0, |s| s.tracker.event_seq);
-        let tracker = FrameTracker::new(&battle, prev_seq.wrapping_add(1));
-        self.local = Some(LocalSession {
+        let brawl_mode = self
+            .local
+            .as_ref()
+            .map_or(self.local_brawl_mode, |s| s.brawl_mode);
+        self.local_brawl_mode = brawl_mode;
+        let next_seq = prev_seq.wrapping_add(1);
+        let tracker = FrameTracker::new(&battle, next_seq);
+        let mut session = LocalSession {
             battle,
             settings,
             ai_mask: masked_ai,
             bots,
             names,
             tracker,
-        });
+            brawl_mode,
+            brawl_rng: SplitMix64::new(seed ^ 0x4399_B4A1_5EED_CAFE),
+            next_brawl_crate_tick: BRAWL_CRATE_INTERVAL_TICKS,
+        };
+        if session.brawl_mode {
+            session.apply_brawl_loadout();
+            session.tracker = FrameTracker::new(&session.battle, next_seq);
+        }
+        self.local = Some(session);
         1
     }
 
@@ -121,12 +150,26 @@ impl Engine {
             self.inputs_scratch.push(input);
         }
 
+        let prev_round = local.battle.round_number();
         if local
             .battle
             .step_into(&self.inputs_scratch, &mut self.hits_scratch)
             .is_err()
         {
             return 0;
+        }
+        if local.brawl_mode {
+            if local.battle.round_number() != prev_round {
+                local.apply_brawl_loadout();
+            } else if local.battle.phase() == RoundPhase::Playing
+                && local.battle.tick() >= local.next_brawl_crate_tick
+            {
+                let _ = local.battle.debug_spawn_crate();
+                local.next_brawl_crate_tick = local
+                    .battle
+                    .tick()
+                    .saturating_add(BRAWL_CRATE_INTERVAL_TICKS);
+            }
         }
         local.tracker.advance(&local.battle, &self.inputs_scratch);
         1
@@ -144,7 +187,40 @@ impl Engine {
                 *slot = Some(LaikaBot::new(id, local.settings).with_round_start_pause());
             }
         }
+        if local.brawl_mode {
+            local.apply_brawl_loadout();
+        } else {
+            local.next_brawl_crate_tick = local
+                .battle
+                .tick()
+                .saturating_add(BRAWL_CRATE_INTERVAL_TICKS);
+        }
         local.tracker.reset_to(&local.battle);
+        1
+    }
+
+    pub fn local_set_brawl(&mut self, enabled: u32) -> u32 {
+        let enable = enabled != 0;
+        self.local_brawl_mode = enable;
+        let Some(local) = self.local.as_mut() else {
+            return 1;
+        };
+        local.brawl_mode = enable;
+        if enable {
+            local.apply_brawl_loadout();
+            local.tracker.refresh_sandbox(&local.battle);
+        }
+        1
+    }
+
+    pub fn local_spawn_crate(&mut self) -> u32 {
+        let Some(local) = self.local.as_mut() else {
+            return 0;
+        };
+        if !local.battle.debug_spawn_crate() {
+            return 0;
+        }
+        local.tracker.refresh_sandbox(&local.battle);
         1
     }
 
@@ -779,6 +855,32 @@ struct LocalSession {
     bots: Vec<Option<LaikaBot>>,
     names: Vec<String>,
     tracker: FrameTracker,
+    brawl_mode: bool,
+    brawl_rng: SplitMix64,
+    next_brawl_crate_tick: u64,
+}
+
+impl LocalSession {
+    fn apply_brawl_loadout(&mut self) {
+        let count = self.battle.tanks().len();
+        for id in 0..count {
+            if !self.battle.tanks().get(id).is_some_and(|t| t.is_alive()) {
+                continue;
+            }
+            let idx = self.brawl_rng.rand_int(BRAWL_SPECIAL_WEAPONS.len() as u32) as usize;
+            let weapon = BRAWL_SPECIAL_WEAPONS[idx];
+            self.battle.debug_set_weapon(id, weapon);
+            self.battle.set_equipment(id, Some(EquipmentKind::Shield));
+            if let Some(Some(bot)) = self.bots.get_mut(id) {
+                bot.reset_loadout();
+            }
+        }
+        let _ = self.battle.debug_spawn_crate();
+        self.next_brawl_crate_tick = self
+            .battle
+            .tick()
+            .saturating_add(BRAWL_CRATE_INTERVAL_TICKS);
+    }
 }
 
 struct NetSession {

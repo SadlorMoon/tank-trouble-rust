@@ -308,6 +308,16 @@ class WasmBridge {
     return this.exports.local_set_equipment(slot >>> 0, equipId >>> 0);
   }
 
+  localSetBrawl(enabled) {
+    if (!this.has('local_set_brawl')) return 0;
+    return this.exports.local_set_brawl(enabled ? 1 : 0);
+  }
+
+  localSpawnCrate() {
+    if (!this.has('local_spawn_crate')) return 0;
+    return this.exports.local_spawn_crate();
+  }
+
   // Mode 1: Online Multiplayer
   netReset() {
     if (this.has('net_reset')) this.exports.net_reset();
@@ -1676,6 +1686,7 @@ class Tank4399App {
     // App mode: 'local' (0), 'online' (1), 'replay' (2)
     this.activeTab = 'local';
     this.localPreset = '1p_laika';
+    this.localBrawlMode = false;
     this.latestSnap = null;
 
     // Cyber Cricket Spectator Overlays (L Labels, X Trails)
@@ -1723,6 +1734,7 @@ class Tank4399App {
     this._initDefaults();
     this._bindUiEvents();
     this._syncOverlayButtons();
+    this._syncBrawlButton();
   }
 
   _collectDom() {
@@ -1734,6 +1746,8 @@ class Tank4399App {
       panelReplay: byId('panelReplay'),
       presetBtns: Array.from(document.querySelectorAll('[data-preset]')),
       btnLocalRestart: byId('btnLocalRestart'),
+      btnLocalBrawl: byId('btnLocalBrawl'),
+      btnLocalSpawnCrate: byId('btnLocalSpawnCrate'),
       btnWeaponDrawer: byId('btnWeaponDrawer'),
       weaponDrawer: byId('weaponDrawer'),
       pacingSelect: byId('pacingSelect'),
@@ -1822,6 +1836,9 @@ class Tank4399App {
 
     if (wasmResult.status === 'fulfilled') {
       this.dom.wasmStatusBanner.classList.add('hidden');
+      if (this.localBrawlMode) {
+        this.wasm.localSetBrawl(1);
+      }
       this.startLocalPreset('1p_laika');
     } else {
       this.dom.wasmStatusBanner.textContent =
@@ -1901,6 +1918,18 @@ class Tank4399App {
         this.audio.resetSequence();
         this._refreshSnapshot(0);
       }
+    });
+
+    this.dom.btnLocalBrawl?.addEventListener('click', () => {
+      this.audio.unlock();
+      this.audio.playUiClick();
+      this.toggleLocalBrawl();
+    });
+
+    this.dom.btnLocalSpawnCrate?.addEventListener('click', () => {
+      this.audio.unlock();
+      this.audio.playUiClick();
+      this.spawnLocalCrate();
     });
 
     this.dom.btnWeaponDrawer.addEventListener('click', () => {
@@ -2093,6 +2122,20 @@ class Tank4399App {
         this.spectator.clearAll();
         this.audio.resetSequence();
         this._refreshSnapshot(0);
+      } else if (e.code === 'KeyB' && this.activeTab === 'local') {
+        if (!e.repeat) {
+          e.preventDefault();
+          this.audio.unlock();
+          this.audio.playUiClick();
+          this.toggleLocalBrawl();
+        }
+      } else if (e.code === 'KeyC' && this.activeTab === 'local' && this.wasm.ready) {
+        if (!e.repeat) {
+          e.preventDefault();
+          this.audio.unlock();
+          this.audio.playUiClick();
+          this.spawnLocalCrate();
+        }
       } else if (e.code === 'KeyG' && this.activeTab === 'replay' && this.replayInfo?.loaded && !this.replayInfo.takeover) {
         e.preventDefault();
         this.triggerTakeover();
@@ -2198,11 +2241,38 @@ class Tank4399App {
   }
 
   // ---- Tab 1: Local 4399 Play ----
+  _syncBrawlButton() {
+    if (!this.dom.btnLocalBrawl) return;
+    const on = Boolean(this.localBrawlMode);
+    this.dom.btnLocalBrawl.classList.toggle('brawl-active', on);
+    this.dom.btnLocalBrawl.classList.toggle('active', on);
+    this.dom.btnLocalBrawl.setAttribute('aria-pressed', String(on));
+    this.dom.btnLocalBrawl.textContent = on ? '护盾道具乱斗: 开 (B)' : '护盾道具乱斗 (B)';
+  }
+
+  toggleLocalBrawl() {
+    this.localBrawlMode = !this.localBrawlMode;
+    this._syncBrawlButton();
+    if (this.wasm.ready) {
+      this.wasm.localSetBrawl(this.localBrawlMode ? 1 : 0);
+      this.lastScoreKey = '';
+      this._refreshSnapshot(0);
+    }
+  }
+
+  spawnLocalCrate() {
+    if (!this.wasm.ready) return;
+    if (this.wasm.localSpawnCrate()) {
+      this._refreshSnapshot(0);
+    }
+  }
+
   startLocalPreset(preset) {
     this.localPreset = preset;
     for (const btn of this.dom.presetBtns) {
       btn.classList.toggle('selected-preset', btn.dataset.preset === preset);
     }
+    this._syncBrawlButton();
     if (!this.labelsManualOverride) {
       this.showLabels = this._defaultLabelsForContext();
       this._syncOverlayButtons();

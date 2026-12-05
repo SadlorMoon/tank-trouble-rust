@@ -143,6 +143,7 @@ class MazeMap:
                 self.trap_score[idx] = 1.45 if near_hub else 0.9
             else:
                 self.trap_score[idx] = -2.0
+        self._bfs_cache: dict[int, tuple[list[int], list[int]]] = {}
 
     def cell_of(self, x: float, y: float) -> tuple[int, int]:
         c = int(x * self.inv_scale)
@@ -166,6 +167,9 @@ class MazeMap:
         return (c + 0.5) * self.scale, (r + 0.5) * self.scale
 
     def bfs_to(self, goal_idx: int) -> tuple[list[int], list[int]]:
+        cached = self._bfs_cache.get(goal_idx)
+        if cached is not None:
+            return cached
         n = self.width * self.height
         dist = [-1] * n
         nxt = [-1] * n
@@ -178,6 +182,30 @@ class MazeMap:
             du = dist[u] + 1
             for v in adj[u]:
                 if dist[v] == -1:
+                    dist[v] = du
+                    nxt[v] = u
+                    q.append(v)
+        res = (dist, nxt)
+        self._bfs_cache[goal_idx] = res
+        return res
+
+    def bfs_to_avoiding(
+        self, goal_idx: int, avoid_cells: set[int]
+    ) -> tuple[list[int], list[int]]:
+        if not avoid_cells:
+            return self.bfs_to(goal_idx)
+        n = self.width * self.height
+        dist = [-1] * n
+        nxt = [-1] * n
+        dist[goal_idx] = 0
+        nxt[goal_idx] = goal_idx
+        q: deque[int] = deque([goal_idx])
+        adj = self.adj
+        while q:
+            u = q.popleft()
+            du = dist[u] + 1
+            for v in adj[u]:
+                if dist[v] == -1 and v not in avoid_cells:
                     dist[v] = du
                     nxt[v] = u
                     q.append(v)
@@ -469,6 +497,7 @@ class Trapper4399Bot:
         self.known_mines: list[tuple[float, float, int, int]] = []
         self.last_mine_tick: int = -999
         self.stuck_ticks: int = 0
+        self.no_combat_ticks: int = 0
         self.prev_my_pos: tuple[float, float] | None = None
         self.gatling_holding: bool = False
 
@@ -481,6 +510,7 @@ class Trapper4399Bot:
         self.known_mines.clear()
         self.last_mine_tick = -999
         self.stuck_ticks = 0
+        self.no_combat_ticks = 0
         self.prev_my_pos = None
         self.gatling_holding = False
 
@@ -522,7 +552,7 @@ class Trapper4399Bot:
                 self.enemy_vel.pop(stale, None)
 
     def _update_known_mines(self, obs: dict[str, Any], tick: int, scale: float) -> None:
-        merge_r2 = (0.35 * scale) ** 2
+        merge_r2 = (0.52 * scale) ** 2
         for m in obs.get("mines") or []:
             mx0, my0 = float(m["x"]), float(m["y"])
             owner = int(m.get("owner", -1))
@@ -684,6 +714,8 @@ class Trapper4399Bot:
 
         for p in obs.get("projectiles") or []:
             kind = str(p.get("kind", ""))
+            if kind == "fragment" and not p.get("armed", True):
+                continue
             px0, py0 = float(p["x"]), float(p["y"])
             vx, vy = float(p.get("vx", 0.0)), float(p.get("vy", 0.0))
             spd = math.hypot(vx, vy)
@@ -792,8 +824,10 @@ class Trapper4399Bot:
                     ex0, ey0 = ox + dx * span, oy + dy * span
                 static_lines.append((ox, oy, ex0, ey0, ray_rad, ray_w))
 
+        vis_mine_pts: list[tuple[float, float]] = []
         for m in obs.get("mines") or []:
             mx0, my0 = float(m["x"]), float(m["y"])
+            vis_mine_pts.append((mx0, my0))
             trig_r = float(m.get("trigger_radius", 0.14 * scale))
             armed = bool(m.get("armed", False))
             cd = m.get("countdown")
@@ -805,11 +839,19 @@ class Trapper4399Bot:
             else:
                 static_circles.append((mx0, my0, trig_r + hull_r + 0.25 * scale, 195.0))
 
-        # 陷阱师对每一颗记忆雷都保持高度敬畏，绝不自踩！
-        for kx, ky, _kt, ko in self.known_mines:
-            rad_m = hull_r + (0.52 if ko != my_id else 0.46) * scale
-            w_m = 290.0 if ko != my_id else 235.0
-            static_circles.append((kx, ky, rad_m, w_m))
+        # 陷阱师对每一颗记忆雷都保持高度敬畏，绝不自踩（超时卡死时略降陈旧记忆雷权重防锁死）
+        dup_r2 = (0.30 * scale) ** 2
+        cur_tick = int(obs.get("tick", 0))
+        no_active_fire = (not static_lines) and (not any(dynamic))
+        for kx, ky, kt, ko in self.known_mines:
+            if any((kx - vx0) ** 2 + (ky - vy0) ** 2 < dup_r2 for vx0, vy0 in vis_mine_pts):
+                continue
+            if self.stuck_ticks >= 20 and no_active_fire and (cur_tick - kt > 500):
+                static_circles.append((kx, ky, hull_r + 0.28 * scale, 105.0))
+            else:
+                rad_m = hull_r + (0.52 if ko != my_id else 0.46) * scale
+                w_m = 290.0 if ko != my_id else 235.0
+                static_circles.append((kx, ky, rad_m, w_m))
 
         return dynamic, static_lines, static_circles
 
@@ -991,18 +1033,24 @@ class Trapper4399Bot:
         gx: float,
         gy: float,
         pad: float,
+        avoid_cells: set[int] | None = None,
     ) -> tuple[float, float, int]:
         s_idx = maze.cell_idx(sx, sy)
         g_idx = maze.cell_idx(gx, gy)
         if s_idx == g_idx:
             return gx, gy, 0
 
-        dist, nxt = maze.bfs_to(g_idx)
+        if avoid_cells:
+            dist, nxt = maze.bfs_to_avoiding(g_idx, avoid_cells)
+            if dist[s_idx] < 0:
+                dist, nxt = maze.bfs_to(g_idx)
+        else:
+            dist, nxt = maze.bfs_to(g_idx)
         cell_dist = dist[s_idx]
         if cell_dist < 0:
             return gx, gy, 999
 
-        if maze.has_los(sx, sy, gx, gy, pad=pad):
+        if not avoid_cells and maze.has_los(sx, sy, gx, gy, pad=pad):
             return gx, gy, cell_dist
 
         chain: list[int] = []
@@ -1021,7 +1069,8 @@ class Trapper4399Bot:
         for idx in reversed(chain):
             wx, wy = maze.cell_center(idx)
             if maze.has_los(sx, sy, wx, wy, pad=pad):
-                return wx, wy, cell_dist
+                if not avoid_cells or all(c not in avoid_cells for c in chain[: chain.index(idx) + 1]):
+                    return wx, wy, cell_dist
         wx, wy = maze.cell_center(chain[0])
         return wx, wy, cell_dist
 
@@ -1246,19 +1295,43 @@ class Trapper4399Bot:
         nav_dist = math.hypot(nav_dx, nav_dy)
         nav_ang = vec_to_angle(nav_dx, nav_dy) if nav_dist > 2.0 else mang
 
+        holding_for_aim = prefer_stand_aim and (aim_angle is not None)
         if self.prev_my_pos is not None:
             if math.hypot(mx - self.prev_my_pos[0], my - self.prev_my_pos[1]) < 0.35 * unit:
-                self.stuck_ticks += 1
+                if (not holding_for_aim) or self.prev_action == (0, 0):
+                    self.stuck_ticks += 1
+                else:
+                    self.stuck_ticks = max(0, self.stuck_ticks - 1)
             else:
                 self.stuck_ticks = 0
         self.prev_my_pos = (mx, my)
 
         best_move = (0, 0)
         best_cost = 1e18
-        wall_pad = hull_r * 0.88
+        wall_pad = hull_r * (28.5 / 44.0)
+        hard_wall_pad = hull_r * (12.0 / 44.0)
+        start_in_wall = maze.point_hits_wall(mx, my, wall_pad)
+        ccx, ccy = maze.cell_center(maze.cell_idx(mx, my))
+        unstuck_active = (self.stuck_ticks >= 12) and ((not holding_for_aim) or self.stuck_ticks >= 30)
+        hard_unstuck = (self.stuck_ticks >= 25) and unstuck_active and (now_danger <= 60.0)
+        nav_diff_now = angle_diff(mang, nav_ang)
+        want_turn_nav = 1 if nav_diff_now >= 0.0 else -1
+        unstuck_pair: tuple[int, int] | None = None
+        if hard_unstuck:
+            u_phase = ((self.stuck_ticks - 25) // 8) % 4
+            if u_phase == 0:
+                unstuck_pair = (-1, want_turn_nav)
+            elif u_phase == 1:
+                unstuck_pair = (1, want_turn_nav)
+            elif u_phase == 2:
+                unstuck_pair = (-1, -want_turn_nav)
+            else:
+                unstuck_pair = (1, -want_turn_nav)
+        bump_pen = 4.0 if hard_unstuck else 23.0
 
         for mv, tr in CANDIDATE_MOVES:
             sx, sy, sang = mx, my, mang
+            ang1 = (mang + tr * turn_spd) % 360.0
             cost = 0.0
             bumped = False
             sim_ticks = 6 if has_any_threat else 3
@@ -1269,9 +1342,19 @@ class Trapper4399Bot:
                     spd = fwd_spd if mv > 0 else -bwd_spd
                     nx = sx + vx * spd
                     ny = sy + vy * spd
-                    if maze.point_hits_wall(nx, ny, wall_pad):
+                    if start_in_wall:
+                        moving_to_center = (
+                            (nx - ccx) * (nx - ccx) + (ny - ccy) * (ny - ccy)
+                            < (sx - ccx) * (sx - ccx) + (sy - ccy) * (sy - ccy)
+                        )
+                        hits_wall = maze.point_hits_wall(
+                            nx, ny, hard_wall_pad if moving_to_center else wall_pad
+                        )
+                    else:
+                        hits_wall = maze.point_hits_wall(nx, ny, wall_pad)
+                    if hits_wall:
                         bumped = True
-                        cost += 23.0
+                        cost += bump_pen
                     else:
                         sx, sy = nx, ny
                 if has_any_threat:
@@ -1282,34 +1365,45 @@ class Trapper4399Bot:
                 for t in (8, 12, 16):
                     cost += self._eval_pose_danger(sx, sy, t, dynamic, static_lines, static_circles) * 0.45
 
-            if maze.point_hits_wall(sx, sy, hull_r * 1.12):
-                cost += 6.0
+            if maze.point_hits_wall(sx, sy, hull_r * 0.86):
+                if not start_in_wall or (
+                    (sx - ccx) * (sx - ccx) + (sy - ccy) * (sy - ccy)
+                    >= (mx - ccx) * (mx - ccx) + (my - ccy) * (my - ccy)
+                ):
+                    cost += 5.0
 
             if prefer_stand_aim and aim_angle is not None:
-                cost += abs(angle_diff(sang, aim_angle)) * 0.56
+                cost += abs(angle_diff(ang1, aim_angle)) * 1.40
                 if mv != 0:
                     cost += 2.6
             else:
                 end_dist = math.hypot(nav_x - sx, nav_y - sy)
                 cost += (end_dist - nav_dist) * 1.55
-                diff_fwd = abs(angle_diff(sang, nav_ang))
-                diff_bwd = abs(angle_diff((sang + 180.0) % 360.0, nav_ang))
+                diff_fwd = abs(angle_diff(ang1, nav_ang))
+                diff_bwd = abs(angle_diff((ang1 + 180.0) % 360.0, nav_ang))
                 if nav_dist < 1.3 * scale and diff_bwd + 15.0 < diff_fwd and not bumped:
-                    cost += diff_bwd * 0.22
+                    cost += diff_bwd * 0.25
                 else:
-                    cost += diff_fwd * 0.28
+                    cost += diff_fwd * 0.34
                     if mv < 0 and now_danger < 22.0:
                         cost += 4.2
                 if aim_angle is not None:
-                    cost += abs(angle_diff(sang, aim_angle)) * 0.24
+                    cost += abs(angle_diff(ang1, aim_angle)) * 0.30
 
-            if self.stuck_ticks > 8 and mv < 0 and not bumped:
+            if self.stuck_ticks > 8 and (not holding_for_aim) and mv < 0 and not bumped:
                 cost -= 10.0
+            if unstuck_active:
+                if mv == 0 and tr == 0 and now_danger <= 60.0:
+                    cost += 35.0
+                if abs(nav_diff_now) > 15.0 and mv == 0 and tr == want_turn_nav:
+                    cost -= 18.0
+                if unstuck_pair is not None and (mv, tr) == unstuck_pair:
+                    cost -= 45.0
 
             if (mv, tr) == self.prev_action:
-                cost -= 2.3
+                cost -= 0.50 if holding_for_aim else 2.0
             elif tr == 0 and aim_angle is not None and abs(angle_diff(mang, aim_angle)) < 4.5:
-                cost -= 1.6
+                cost -= 1.4
 
             if cost < best_cost:
                 best_cost = cost
@@ -1397,14 +1491,29 @@ class Trapper4399Bot:
         if bool(me.get("control_locked", False)):
             return self._commit(False, False, False, False, False, "幽灵拐角激光")
 
-        # ============ 陷阱师导航目标：布雷/诱敌/风筝 vs 抢地雷/遥控/追踪/破片箱 ============
-        nav_goal_x, nav_goal_y, thought = self._pick_trapper_tactical_goal(
-            maze, my_id, mx, my, ex, ey, weapon, mines_left, has_shield
-        )
+        # 记忆地雷避让格集合（供导航绕开雷区，卡住时忽略 >20s 陈旧记忆雷）
+        my_cell = maze.cell_idx(mx, my)
+        avoid_mine_cells: set[int] = set()
+        for kx, ky, kt, _ko in self.known_mines:
+            if self.stuck_ticks >= 20 and (tick - kt > 500):
+                continue
+            if math.hypot(mx - kx, my - ky) > 0.55 * scale:
+                c_idx = maze.cell_idx(kx, ky)
+                if c_idx != my_cell:
+                    avoid_mine_cells.add(c_idx)
+
+        # ============ 陷阱师导航目标：超时主动破局 > 布雷/诱敌/风筝 vs 抢箱 ============
+        aggressive_hunt = self.no_combat_ticks >= 90
+        if aggressive_hunt:
+            nav_goal_x, nav_goal_y, thought = ex, ey, "主动破局压进!"
+        else:
+            nav_goal_x, nav_goal_y, thought = self._pick_trapper_tactical_goal(
+                maze, my_id, mx, my, ex, ey, weapon, mines_left, has_shield
+            )
         chasing_crate = False
 
         landed_crates = [c for c in (obs.get("crates") or []) if c.get("landed")]
-        if landed_crates:
+        if landed_crates and not aggressive_hunt:
             best_c_score = -1e9
             best_c = None
             for c in landed_crates:
@@ -1430,11 +1539,29 @@ class Trapper4399Bot:
             nav_goal_x, nav_goal_y = ex, ey
 
         wp_x, wp_y, bfs_steps = self._choose_nav_waypoint(
-            maze, mx, my, nav_goal_x, nav_goal_y, pad=hull_r * 0.92
+            maze, mx, my, nav_goal_x, nav_goal_y, pad=hull_r * 0.72, avoid_cells=avoid_mine_cells
         )
+
+        # 防贴身重叠死锁：与敌方距离过近 (< 0.90*scale) 时立刻拉开到有效炮口射距！
+        if dist_enemy < 0.90 * scale and toro_phase is None and weapon != "mine" and not chasing_crate:
+            best_sep: tuple[float, float] | None = None
+            best_sep_sc = -1e18
+            for nb in maze.adj[my_cell]:
+                if nb in avoid_mine_cells:
+                    continue
+                ncx, ncy = maze.cell_center(nb)
+                d_ne = math.hypot(ncx - ex, ncy - ey)
+                los_b = 0.65 * scale if maze.has_los(ncx, ncy, ex, ey, pad=0.0) else 0.0
+                sc = d_ne + los_b
+                if sc > best_sep_sc:
+                    best_sep_sc = sc
+                    best_sep = (ncx, ncy)
+            if best_sep is not None:
+                wp_x, wp_y = best_sep
+                thought = "风筝拉扯中"
         # 始终计算一条指向敌人的 BFS 航向，供拐角发射遥控/追踪弹使用
         en_wp_x, en_wp_y, en_bfs_steps = self._choose_nav_waypoint(
-            maze, mx, my, ex, ey, pad=hull_r * 0.85
+            maze, mx, my, ex, ey, pad=hull_r * 0.72, avoid_cells=avoid_mine_cells
         )
 
         # ============ 10 种 4399 原版武器与装备火控 ============
@@ -1493,7 +1620,10 @@ class Trapper4399Bot:
                     )
                     if shot_ang is not None:
                         aim_angle = shot_ang
-                        prefer_stand_aim = abs(angle_diff(mang, shot_ang)) < 50.0
+                        if abs(angle_diff(mang, shot_ang)) <= 5.2:
+                            prefer_stand_aim = False
+                        else:
+                            prefer_stand_aim = abs(angle_diff(mang, shot_ang)) < 50.0
                         thought = "幽灵拐角激光"
                     else:
                         aim_angle = ang_to_enemy
@@ -1641,19 +1771,30 @@ class Trapper4399Bot:
                 thought = "幽灵死光暗杀"
 
         elif weapon == "mine":
-            # 陷阱师招牌：精准在三岔/四岔路口与咽喉要道暗埋隐形雷！
-            my_cell = maze.cell_idx(mx, my)
+            # 陷阱师招牌：精准在三岔/四岔路口与咽喉要道暗埋隐形雷（严禁死胡同封死自己！）
             cell_deg = maze.deg[my_cell]
             far_from_old = all(
                 math.hypot(mx - kx, my - ky) > 1.05 * scale for kx, ky, _, _ in self.known_mines
             )
-            in_good_spot = (cell_deg >= 3) or (cell_deg == 2 and (en_bfs_steps <= 4 or dist_enemy < 3.6 * scale))
+            fx_m, fy_m = angle_to_vec(mang)
+            rear_clear = maze.has_los(
+                mx, my, mx - fx_m * 0.56 * scale, my - fy_m * 0.56 * scale, pad=3.0
+            )
+            wp_ang_m = vec_to_angle(wp_x - mx, wp_y - my)
+            moving_away = abs(angle_diff(mang, wp_ang_m)) < 65.0
+            in_good_spot = (
+                (cell_deg >= 3)
+                or (cell_deg == 2 and (en_bfs_steps <= 4 or dist_enemy < 4.0 * scale or aggressive_hunt or tick > 35))
+            )
             if (
                 mines_left > 0
+                and cell_deg >= 2
+                and rear_clear
+                and moving_away
                 and tick - self.last_mine_tick >= 16
                 and far_from_old
                 and in_good_spot
-                and 0.95 * scale < dist_enemy < 5.2 * scale
+                and (dist_enemy < 5.5 * scale or aggressive_hunt or tick > 35)
             ):
                 want_fire = True
                 thought = "路口暗埋隐形雷"
@@ -1712,6 +1853,11 @@ class Trapper4399Bot:
             drop_y = max(maze.wall_half + 4.0, min(maze.world_h - maze.wall_half - 4.0, my - fy * 0.38 * scale))
             self.known_mines.append((drop_x, drop_y, tick, my_id))
             self.last_mine_tick = tick
+
+        if fire_cmd and weapon != "mine":
+            self.no_combat_ticks = 0
+        else:
+            self.no_combat_ticks += 1
 
         return self._commit(fwd, bwd, left, right, fire_cmd, thought)
 

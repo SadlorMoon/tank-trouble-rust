@@ -102,6 +102,16 @@ pub extern "C" fn local_set_equipment(slot: u32, equip_id: u32) -> u32 {
     with_engine(|e| e.local_set_equipment(slot, equip_id))
 }
 
+#[no_mangle]
+pub extern "C" fn local_set_brawl(enabled: u32) -> u32 {
+    with_engine(|e| e.local_set_brawl(enabled))
+}
+
+#[no_mangle]
+pub extern "C" fn local_spawn_crate() -> u32 {
+    with_engine(|e| e.local_spawn_crate())
+}
+
 // ============================================================================
 // 3. Mode 1 — Online 4399 Multiplayer (`tank_net` v1)
 // ============================================================================
@@ -900,6 +910,93 @@ mod tests {
         assert_eq!(
             extract_json_str(&back_s45, "checksum"),
             checksum_at_45.to_string()
+        );
+    }
+
+    #[test]
+    fn local_brawl_mode_equips_shield_and_special_weapons_across_restarts_and_presets() {
+        fn assert_all_tanks_brawl_equipped(snap: &str, expected_tanks: usize) {
+            assert_valid_json(snap);
+            assert!(snap.contains("\"valid\":true"), "invalid snap: {snap}");
+            assert!(
+                !snap.contains("\"weapon\":\"bullet\""),
+                "all tanks must hold a non-Bullet 4399 special weapon in brawl mode: {snap}"
+            );
+            let shield_count = snap.matches("\"kind\":\"shield\"").count();
+            assert_eq!(
+                shield_count, expected_tanks,
+                "expected {expected_tanks} active shields in brawl mode: {snap}"
+            );
+            for slot in 0..expected_tanks {
+                let needle = format!("\"kind\":\"shield\",\"owner\":{slot}");
+                assert!(
+                    snap.contains(&needle),
+                    "expected shield for tank slot {slot}: {snap}"
+                );
+            }
+        }
+
+        // Start standard 3-tank session (P1 + 2 Laikas)
+        assert_eq!(local_set_brawl(0), 1);
+        assert_eq!(local_new(0x4399_B4A1, 3, 0b110), 1);
+
+        // Enable Brawl mode -> immediately equips Shield + random 4399 special weapon + spawns a crate
+        assert_eq!(local_set_brawl(1), 1);
+        assert!(render_snapshot_json(0) > 0);
+        let brawl_snap = read_out_str();
+        assert_all_tanks_brawl_equipped(&brawl_snap, 3);
+        assert!(
+            !brawl_snap.contains("\"crates\":[]"),
+            "brawl enable should spawn an initial crate: {brawl_snap}"
+        );
+
+        // Manual crate spawn export works and updates snapshot
+        let prev_crates = brawl_snap.matches("\"landed\":").count();
+        assert_eq!(local_spawn_crate(), 1);
+        assert!(render_snapshot_json(0) > 0);
+        let crate_snap = read_out_str();
+        assert_valid_json(&crate_snap);
+        assert!(
+            crate_snap.matches("\"landed\":").count() >= prev_crates + 1,
+            "local_spawn_crate should add a crate: {crate_snap}"
+        );
+
+        // Survives manual round restart cleanly with Shield + special weapons re-applied
+        assert_eq!(local_restart_round(), 1);
+        assert!(render_snapshot_json(0) > 0);
+        let restarted = read_out_str();
+        assert!(restarted.contains("\"round\":2"));
+        assert_all_tanks_brawl_equipped(&restarted, 3);
+        assert!(!restarted.contains("\"crates\":[]"));
+
+        // Preserves brawl mode across preset switch (e.g. 3-Laika spectator)
+        assert_eq!(local_new(0x4399_31A1, 3, 0b111), 1);
+        assert!(render_snapshot_json(0) > 0);
+        let preset_snap = read_out_str();
+        assert_all_tanks_brawl_equipped(&preset_snap, 3);
+
+        // Stepping 50+ ticks runs cleanly and drops periodic brawl crates
+        for _ in 0..55 {
+            assert_eq!(local_step(0, 0), 1);
+        }
+        assert!(render_snapshot_json(0) > 0);
+        assert_valid_json(&read_out_str());
+
+        // Turn brawl mode off -> next round starts cleanly with default Bullet & no Shield
+        assert_eq!(local_set_brawl(0), 1);
+        assert_eq!(local_restart_round(), 1);
+        assert!(render_snapshot_json(0) > 0);
+        let normal_snap = read_out_str();
+        assert_valid_json(&normal_snap);
+        assert_eq!(
+            normal_snap.matches("\"weapon\":\"bullet\"").count(),
+            3,
+            "normal round after disabling brawl should start with Bullet: {normal_snap}"
+        );
+        assert_eq!(
+            normal_snap.matches("\"kind\":\"shield\"").count(),
+            0,
+            "normal round after disabling brawl should have no Shield: {normal_snap}"
         );
     }
 }

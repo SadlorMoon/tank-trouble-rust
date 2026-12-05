@@ -375,6 +375,11 @@ impl MenuOverlayState {
         &self.preferences
     }
 
+    pub fn enable_brawl_defaults(&mut self) {
+        self.preferences.set_max_crates(5);
+        self.preferences.crate_spawn_speed = CrateSpawnSpeed::Half;
+    }
+
     pub const fn pauses_battle(&self) -> bool {
         self.show_modes || self.draft.is_some()
     }

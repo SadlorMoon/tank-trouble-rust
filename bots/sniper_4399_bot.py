@@ -127,6 +127,7 @@ class MazeMap:
                     self.adj[idx].append(idx - 1)
                 if c + 1 < self.width and not self.v_walls[r][c + 1]:
                     self.adj[idx].append(idx + 1)
+        self._bfs_cache: dict[int, tuple[list[int], list[int]]] = {}
 
     def cell_of(self, x: float, y: float) -> tuple[int, int]:
         c = int(x * self.inv_scale)
@@ -150,6 +151,9 @@ class MazeMap:
         return (c + 0.5) * self.scale, (r + 0.5) * self.scale
 
     def bfs_to(self, goal_idx: int) -> tuple[list[int], list[int]]:
+        cached = self._bfs_cache.get(goal_idx)
+        if cached is not None:
+            return cached
         n = self.width * self.height
         dist = [-1] * n
         nxt = [-1] * n
@@ -162,6 +166,30 @@ class MazeMap:
             du = dist[u] + 1
             for v in adj[u]:
                 if dist[v] == -1:
+                    dist[v] = du
+                    nxt[v] = u
+                    q.append(v)
+        res = (dist, nxt)
+        self._bfs_cache[goal_idx] = res
+        return res
+
+    def bfs_to_avoiding(
+        self, goal_idx: int, avoid_cells: set[int]
+    ) -> tuple[list[int], list[int]]:
+        if not avoid_cells:
+            return self.bfs_to(goal_idx)
+        n = self.width * self.height
+        dist = [-1] * n
+        nxt = [-1] * n
+        dist[goal_idx] = 0
+        nxt[goal_idx] = goal_idx
+        q: deque[int] = deque([goal_idx])
+        adj = self.adj
+        while q:
+            u = q.popleft()
+            du = dist[u] + 1
+            for v in adj[u]:
+                if dist[v] == -1 and v not in avoid_cells:
                     dist[v] = du
                     nxt[v] = u
                     q.append(v)
@@ -453,6 +481,7 @@ class Sniper4399Bot:
         self.known_mines: list[tuple[float, float, int, int]] = []
         self.last_mine_tick: int = -999
         self.stuck_ticks: int = 0
+        self.no_combat_ticks: int = 0
         self.prev_my_pos: tuple[float, float] | None = None
         self.gatling_holding: bool = False
 
@@ -465,6 +494,7 @@ class Sniper4399Bot:
         self.known_mines.clear()
         self.last_mine_tick = -999
         self.stuck_ticks = 0
+        self.no_combat_ticks = 0
         self.prev_my_pos = None
         self.gatling_holding = False
 
@@ -507,7 +537,7 @@ class Sniper4399Bot:
 
     def _update_known_mines(self, obs: dict[str, Any], tick: int, scale: float) -> None:
         # 记录场上所有可见地雷（敌方地雷潜伏前也会显形约 20 帧）
-        merge_r2 = (0.35 * scale) ** 2
+        merge_r2 = (0.52 * scale) ** 2
         for m in obs.get("mines") or []:
             mx0, my0 = float(m["x"]), float(m["y"])
             owner = int(m.get("owner", -1))
@@ -670,6 +700,8 @@ class Sniper4399Bot:
 
         for p in obs.get("projectiles") or []:
             kind = str(p.get("kind", ""))
+            if kind == "fragment" and not p.get("armed", True):
+                continue
             px0, py0 = float(p["x"]), float(p["y"])
             vx, vy = float(p.get("vx", 0.0)), float(p.get("vy", 0.0))
             spd = math.hypot(vx, vy)
@@ -779,8 +811,10 @@ class Sniper4399Bot:
                     ex0, ey0 = ox + dx * span, oy + dy * span
                 static_lines.append((ox, oy, ex0, ey0, ray_rad, ray_w))
 
+        vis_mine_pts: list[tuple[float, float]] = []
         for m in obs.get("mines") or []:
             mx0, my0 = float(m["x"]), float(m["y"])
+            vis_mine_pts.append((mx0, my0))
             trig_r = float(m.get("trigger_radius", 0.14 * scale))
             armed = bool(m.get("armed", False))
             cd = m.get("countdown")
@@ -792,8 +826,16 @@ class Sniper4399Bot:
             else:
                 static_circles.append((mx0, my0, trig_r + hull_r + 0.25 * scale, 195.0))
 
-        for kx, ky, _kt, _ko in self.known_mines:
-            static_circles.append((kx, ky, hull_r + 0.44 * scale, 210.0))
+        dup_r2 = (0.30 * scale) ** 2
+        cur_tick = int(obs.get("tick", 0))
+        no_active_fire = (not static_lines) and (not any(dynamic))
+        for kx, ky, kt, _ko in self.known_mines:
+            if any((kx - vx0) ** 2 + (ky - vy0) ** 2 < dup_r2 for vx0, vy0 in vis_mine_pts):
+                continue
+            if self.stuck_ticks >= 20 and no_active_fire and (cur_tick - kt > 500):
+                static_circles.append((kx, ky, hull_r + 0.28 * scale, 95.0))
+            else:
+                static_circles.append((kx, ky, hull_r + 0.44 * scale, 210.0))
 
         return dynamic, static_lines, static_circles
 
@@ -1015,18 +1057,24 @@ class Sniper4399Bot:
         gx: float,
         gy: float,
         pad: float,
+        avoid_cells: set[int] | None = None,
     ) -> tuple[float, float, int]:
         s_idx = maze.cell_idx(sx, sy)
         g_idx = maze.cell_idx(gx, gy)
         if s_idx == g_idx:
             return gx, gy, 0
 
-        dist, nxt = maze.bfs_to(g_idx)
+        if avoid_cells:
+            dist, nxt = maze.bfs_to_avoiding(g_idx, avoid_cells)
+            if dist[s_idx] < 0:
+                dist, nxt = maze.bfs_to(g_idx)
+        else:
+            dist, nxt = maze.bfs_to(g_idx)
         cell_dist = dist[s_idx]
         if cell_dist < 0:
             return gx, gy, 999
 
-        if maze.has_los(sx, sy, gx, gy, pad=pad):
+        if not avoid_cells and maze.has_los(sx, sy, gx, gy, pad=pad):
             return gx, gy, cell_dist
 
         chain: list[int] = []
@@ -1045,7 +1093,8 @@ class Sniper4399Bot:
         for idx in reversed(chain):
             wx, wy = maze.cell_center(idx)
             if maze.has_los(sx, sy, wx, wy, pad=pad):
-                return wx, wy, cell_dist
+                if not avoid_cells or all(c not in avoid_cells for c in chain[: chain.index(idx) + 1]):
+                    return wx, wy, cell_dist
         wx, wy = maze.cell_center(chain[0])
         return wx, wy, cell_dist
 
@@ -1101,7 +1150,7 @@ class Sniper4399Bot:
             deg_bonus = 8.0 if deg >= 2 else -18.0
             los_bonus = 24.0 if maze.has_los(cx, cy, ex, ey, pad=0.0) else 0.0
             # 行或列对齐有利于走廊 1 跳切角
-            rc_c, rc_r = divmod(idx, maze.width)
+            rc_r, rc_c = divmod(idx, maze.width)
             ec_c, ec_r = maze.cell_of(ex, ey)
             axis_bonus = 10.0 if (rc_r == ec_r or rc_c == ec_c) else 0.0
 
@@ -1218,19 +1267,43 @@ class Sniper4399Bot:
         nav_dist = math.hypot(nav_dx, nav_dy)
         nav_ang = vec_to_angle(nav_dx, nav_dy) if nav_dist > 2.0 else mang
 
+        holding_for_aim = prefer_stand_aim and (aim_angle is not None)
         if self.prev_my_pos is not None:
             if math.hypot(mx - self.prev_my_pos[0], my - self.prev_my_pos[1]) < 0.35 * unit:
-                self.stuck_ticks += 1
+                if (not holding_for_aim) or self.prev_action == (0, 0):
+                    self.stuck_ticks += 1
+                else:
+                    self.stuck_ticks = max(0, self.stuck_ticks - 1)
             else:
                 self.stuck_ticks = 0
         self.prev_my_pos = (mx, my)
 
         best_move = (0, 0)
         best_cost = 1e18
-        wall_pad = hull_r * 0.88
+        wall_pad = hull_r * (28.5 / 44.0)
+        hard_wall_pad = hull_r * (12.0 / 44.0)
+        start_in_wall = maze.point_hits_wall(mx, my, wall_pad)
+        ccx, ccy = maze.cell_center(maze.cell_idx(mx, my))
+        unstuck_active = (self.stuck_ticks >= 12) and ((not holding_for_aim) or self.stuck_ticks >= 30)
+        hard_unstuck = (self.stuck_ticks >= 25) and unstuck_active and (now_danger <= 60.0)
+        nav_diff_now = angle_diff(mang, nav_ang)
+        want_turn_nav = 1 if nav_diff_now >= 0.0 else -1
+        unstuck_pair: tuple[int, int] | None = None
+        if hard_unstuck:
+            u_phase = ((self.stuck_ticks - 25) // 8) % 4
+            if u_phase == 0:
+                unstuck_pair = (-1, want_turn_nav)
+            elif u_phase == 1:
+                unstuck_pair = (1, want_turn_nav)
+            elif u_phase == 2:
+                unstuck_pair = (-1, -want_turn_nav)
+            else:
+                unstuck_pair = (1, -want_turn_nav)
+        bump_pen = 4.0 if hard_unstuck else 24.0
 
         for mv, tr in CANDIDATE_MOVES:
             sx, sy, sang = mx, my, mang
+            ang1 = (mang + tr * turn_spd) % 360.0
             cost = 0.0
             bumped = False
             sim_ticks = 6 if has_any_threat else 3
@@ -1241,9 +1314,19 @@ class Sniper4399Bot:
                     spd = fwd_spd if mv > 0 else -bwd_spd
                     nx = sx + vx * spd
                     ny = sy + vy * spd
-                    if maze.point_hits_wall(nx, ny, wall_pad):
+                    if start_in_wall:
+                        moving_to_center = (
+                            (nx - ccx) * (nx - ccx) + (ny - ccy) * (ny - ccy)
+                            < (sx - ccx) * (sx - ccx) + (sy - ccy) * (sy - ccy)
+                        )
+                        hits_wall = maze.point_hits_wall(
+                            nx, ny, hard_wall_pad if moving_to_center else wall_pad
+                        )
+                    else:
+                        hits_wall = maze.point_hits_wall(nx, ny, wall_pad)
+                    if hits_wall:
                         bumped = True
-                        cost += 24.0
+                        cost += bump_pen
                     else:
                         sx, sy = nx, ny
                 if has_any_threat:
@@ -1254,40 +1337,51 @@ class Sniper4399Bot:
                 for t in (8, 12, 16):
                     cost += self._eval_pose_danger(sx, sy, t, dynamic, static_lines, static_circles) * 0.45
 
-            if maze.point_hits_wall(sx, sy, hull_r * 1.12):
-                cost += 6.5
+            if maze.point_hits_wall(sx, sy, hull_r * 0.86):
+                if not start_in_wall or (
+                    (sx - ccx) * (sx - ccx) + (sy - ccy) * (sy - ccy)
+                    >= (mx - ccx) * (mx - ccx) + (my - ccy) * (my - ccy)
+                ):
+                    cost += 5.0
 
             if prefer_stand_aim and aim_angle is not None:
-                ang_err = abs(angle_diff(sang, aim_angle))
-                # 狙击手耐心稳态瞄准：接近目标角时强力抑制抖动
-                cost += ang_err * 0.65
+                ang_err = abs(angle_diff(ang1, aim_angle))
+                # 狙击手精准稳态瞄准：使用 1-tick 朝向 ang1 彻底消除 60° 过冲锁死！
+                cost += ang_err * 1.45
                 if mv != 0:
                     cost += 3.2
                 if tr == 0 and abs(angle_diff(mang, aim_angle)) < 4.5:
-                    cost -= 3.5
+                    cost -= 2.2
             else:
                 end_dist = math.hypot(nav_x - sx, nav_y - sy)
                 cost += (end_dist - nav_dist) * 1.50
-                diff_fwd = abs(angle_diff(sang, nav_ang))
-                diff_bwd = abs(angle_diff((sang + 180.0) % 360.0, nav_ang))
+                diff_fwd = abs(angle_diff(ang1, nav_ang))
+                diff_bwd = abs(angle_diff((ang1 + 180.0) % 360.0, nav_ang))
                 # 狙击手擅长边倒车拉扯边保持炮口朝前
                 if nav_dist < 1.65 * scale and diff_bwd + 12.0 < diff_fwd and not bumped:
-                    cost += diff_bwd * 0.20
+                    cost += diff_bwd * 0.24
                 else:
-                    cost += diff_fwd * 0.28
+                    cost += diff_fwd * 0.34
                     if mv < 0 and now_danger < 20.0:
                         cost += 3.5
                 if aim_angle is not None:
-                    cost += abs(angle_diff(sang, aim_angle)) * 0.30
+                    cost += abs(angle_diff(ang1, aim_angle)) * 0.34
 
-            if self.stuck_ticks > 8 and mv < 0 and not bumped:
+            if self.stuck_ticks > 8 and (not holding_for_aim) and mv < 0 and not bumped:
                 cost -= 10.0
+            if unstuck_active:
+                if mv == 0 and tr == 0 and now_danger <= 60.0:
+                    cost += 35.0
+                if abs(nav_diff_now) > 15.0 and mv == 0 and tr == want_turn_nav:
+                    cost -= 18.0
+                if unstuck_pair is not None and (mv, tr) == unstuck_pair:
+                    cost -= 45.0
 
-            # 强滞回死区：杜绝原地左右抽搐
+            # 滞回死区：精准瞄准期缩小滞回防止卡在 6° 误差拒不微调
             if (mv, tr) == self.prev_action:
-                cost -= 2.8
-            elif tr == 0 and aim_angle is not None and abs(angle_diff(mang, aim_angle)) < 5.0:
-                cost -= 2.2
+                cost -= 0.55 if holding_for_aim else 2.2
+            elif tr == 0 and aim_angle is not None and abs(angle_diff(mang, aim_angle)) < 4.5:
+                cost -= 1.6
 
             if cost < best_cost:
                 best_cost = cost
@@ -1376,15 +1470,32 @@ class Sniper4399Bot:
         if bool(me.get("control_locked", False)):
             return self._commit(False, False, False, False, False, "激光精准切角")
 
-        # ============ 狙击手导航策略：优先抢激光/死光/破片箱，否则拉扯控距 ============
-        nav_goal_x, nav_goal_y, is_kiting = self._pick_sniper_vantage(
-            maze, mx, my, ex, ey, has_shield
-        )
-        thought = "拉扯控距中" if is_kiting else ("护盾稳健狙击" if has_shield else "寻找几何狙击位")
+        # 记忆地雷避让格集合（供导航绕开雷区，不封锁当前脚下格）
+        my_cell = maze.cell_idx(mx, my)
+        avoid_mine_cells: set[int] = set()
+        for kx, ky, kt, _ko in self.known_mines:
+            if self.stuck_ticks >= 20 and (tick - kt > 500):
+                continue
+            if math.hypot(mx - kx, my - ky) > 0.55 * scale:
+                c_idx = maze.cell_idx(kx, ky)
+                if c_idx != my_cell:
+                    avoid_mine_cells.add(c_idx)
+
+        # ============ 狙击手导航策略：超时主动破局 > 优先抢箱 > 拉扯控距 ============
+        aggressive_hunt = self.no_combat_ticks >= 90
+        if aggressive_hunt:
+            nav_goal_x, nav_goal_y = ex, ey
+            is_kiting = False
+            thought = "主动破局压进!"
+        else:
+            nav_goal_x, nav_goal_y, is_kiting = self._pick_sniper_vantage(
+                maze, mx, my, ex, ey, has_shield
+            )
+            thought = "拉扯控距中" if is_kiting else ("护盾稳健狙击" if has_shield else "寻找几何狙击位")
         chasing_crate = False
 
         landed_crates = [c for c in (obs.get("crates") or []) if c.get("landed")]
-        if landed_crates:
+        if landed_crates and not aggressive_hunt:
             best_c_score = -1e9
             best_c = None
             for c in landed_crates:
@@ -1413,8 +1524,26 @@ class Sniper4399Bot:
             is_kiting = False
 
         wp_x, wp_y, bfs_steps = self._choose_nav_waypoint(
-            maze, mx, my, nav_goal_x, nav_goal_y, pad=hull_r * 0.92
+            maze, mx, my, nav_goal_x, nav_goal_y, pad=hull_r * 0.72, avoid_cells=avoid_mine_cells
         )
+
+        # 防贴身重叠死锁：与敌方距离过近 (< 0.92*scale) 时炮口会穿透敌方，立刻拉开到干净射距！
+        if dist_enemy < 0.92 * scale and toro_phase is None and weapon != "mine" and not chasing_crate:
+            best_sep: tuple[float, float] | None = None
+            best_sep_sc = -1e18
+            for nb in maze.adj[my_cell]:
+                if nb in avoid_mine_cells:
+                    continue
+                ncx, ncy = maze.cell_center(nb)
+                d_ne = math.hypot(ncx - ex, ncy - ey)
+                los_b = 0.65 * scale if maze.has_los(ncx, ncy, ex, ey, pad=0.0) else 0.0
+                sc = d_ne + los_b
+                if sc > best_sep_sc:
+                    best_sep_sc = sc
+                    best_sep = (ncx, ncy)
+            if best_sep is not None:
+                wp_x, wp_y = best_sep
+                thought = "拉扯控距中"
 
         # ============ 10 种 4399 原版武器与装备火控 ============
         want_fire = False
@@ -1477,7 +1606,10 @@ class Sniper4399Bot:
                     )
                     if shot_ang is not None:
                         aim_angle = shot_ang
-                        prefer_stand_aim = abs(angle_diff(mang, shot_ang)) < 50.0
+                        if abs(angle_diff(mang, shot_ang)) <= 5.2:
+                            prefer_stand_aim = False
+                        else:
+                            prefer_stand_aim = abs(angle_diff(mang, shot_ang)) < 50.0
                         thought = "激光精准切角"
                     else:
                         aim_angle = ang_to_enemy
@@ -1620,7 +1752,7 @@ class Sniper4399Bot:
                 if self._eval_pose_danger(mx, my, t, dynamic, static_lines, static_circles) > 85.0:
                     safe_for_charge = False
                     break
-            if safe_for_charge and abs(angle_diff(mang, dr_ang)) < 5.0:
+            if safe_for_charge and abs(angle_diff(mang, dr_ang)) < 5.8:
                 want_fire = True
                 thought = "死光隔墙狙杀"
             else:
@@ -1628,22 +1760,29 @@ class Sniper4399Bot:
 
         elif weapon == "mine":
             mines_left = int(me.get("mines_left", 0))
-            my_cell = maze.cell_idx(mx, my)
             cell_deg = len(maze.adj[my_cell])
             far_from_old = all(
-                math.hypot(mx - kx, my - ky) > 1.15 * scale for kx, ky, _, _ in self.known_mines
+                math.hypot(mx - kx, my - ky) > 1.05 * scale for kx, ky, _, _ in self.known_mines
             )
+            fx_m, fy_m = angle_to_vec(mang)
+            rear_clear = maze.has_los(
+                mx, my, mx - fx_m * 0.56 * scale, my - fy_m * 0.56 * scale, pad=3.0
+            )
+            wp_ang_m = vec_to_angle(wp_x - mx, wp_y - my)
+            moving_away = abs(angle_diff(mang, wp_ang_m)) < 65.0
             if (
                 mines_left > 0
-                and tick - self.last_mine_tick >= 18
+                and cell_deg >= 2
+                and rear_clear
+                and moving_away
+                and tick - self.last_mine_tick >= 16
                 and far_from_old
-                and 1.0 * scale < dist_enemy < 4.6 * scale
-                and (cell_deg >= 2 or bfs_steps <= 3)
+                and (dist_enemy < 5.2 * scale or bfs_steps <= 6 or tick > 25)
             ):
                 want_fire = True
                 thought = "退路暗布防线"
             else:
-                thought = "拉扯控距中" if is_kiting else "撤离路线布雷"
+                thought = "主动破局压进!" if aggressive_hunt else ("拉扯控距中" if is_kiting else "撤离路线布雷")
 
         else:
             # 普通弹：狙击手王牌——1~2 跳几何反射狙击！
@@ -1710,6 +1849,11 @@ class Sniper4399Bot:
             drop_y = max(maze.wall_half + 4.0, min(maze.world_h - maze.wall_half - 4.0, my - fy * 0.38 * scale))
             self.known_mines.append((drop_x, drop_y, tick, my_id))
             self.last_mine_tick = tick
+
+        if fire_cmd and weapon != "mine":
+            self.no_combat_ticks = 0
+        else:
+            self.no_combat_ticks += 1
 
         return self._commit(fwd, bwd, left, right, fire_cmd, thought)
 

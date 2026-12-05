@@ -20,7 +20,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
-use tank_ai::{LaikaBot, WorldThreats};
+use tank_ai::{LaikaBot, LaikaStatus, WorldThreats};
 use tank_arena::{BotSpec, TtrepReplay};
 use tank_core::config::{TICK_DURATION, TICK_HZ};
 use tank_core::{
@@ -41,7 +41,20 @@ use crate::spectator_hud::{ReplayBarState, SpectatorOverlay};
 const DEFAULT_BOT_TIMEOUT_MS: u64 = 100;
 
 const MAX_ACCUMULATED: Duration = Duration::from_millis(5 * tank_core::config::TICK_MILLIS);
-const EXTRA_CRATE_INTERVAL: u64 = TICK_HZ as u64;
+const EXTRA_CRATE_INTERVAL: u64 = (TICK_HZ as u64) * 2;
+
+fn laika_status_label(status: LaikaStatus) -> &'static str {
+    match status {
+        LaikaStatus::Idle => "待命观察",
+        LaikaStatus::Pursuing => "追击敌方",
+        LaikaStatus::Collecting => "抢夺道具",
+        LaikaStatus::Retreating => "战术撤退",
+        LaikaStatus::Dodging => "闪避弹幕",
+        LaikaStatus::Recovering => "脱困调整",
+        LaikaStatus::Aiming => "瞄准锁敌",
+        LaikaStatus::Firing => "锁定开火!",
+    }
+}
 
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -172,40 +185,47 @@ impl RoundRules {
         }
     }
 
+    fn grant_brawl_loadouts(&mut self, battle: &mut Battle) {
+        let specials = WeaponKind::IMPLEMENTED_SPECIALS;
+        for id in 0..battle.tanks().len() {
+            if !battle.tanks()[id].is_alive() {
+                continue;
+            }
+            let choice = self.rng.rand_int(specials.len() as u32) as usize;
+            battle.debug_set_weapon(id, specials[choice]);
+            battle.set_equipment(id, Some(EquipmentKind::Shield));
+        }
+    }
+
+    fn spawn_initial_crates(battle: &mut Battle) {
+        let target = battle.crate_settings().max_crates().min(2);
+        let mut spawned = 0usize;
+        for _ in 0..8 {
+            if spawned >= target {
+                break;
+            }
+            if battle.debug_spawn_crate() {
+                spawned += 1;
+            }
+        }
+    }
+
     fn start_round(&mut self, battle: &mut Battle) {
         self.next_crate_tick = battle.tick();
         if !self.randomized {
             return;
         }
-        if battle.tanks().len() == 6 {
-            let pool = [
-                WeaponKind::Frag,
-                WeaponKind::Gatling,
-                WeaponKind::Homing,
-                WeaponKind::DeathRay,
-                WeaponKind::Mine,
-                WeaponKind::RcMissile,
-            ];
-            for id in 0..battle.tanks().len() {
-                let choice = self.rng.rand_int(pool.len() as u32) as usize;
-                battle.debug_set_weapon(id, pool[choice]);
-                battle.set_equipment(id, Some(EquipmentKind::Shield));
-            }
-        } else {
-            let specials = WeaponKind::IMPLEMENTED_SPECIALS;
-            for id in 0..battle.tanks().len() {
-                let choice = self.rng.rand_int(specials.len() as u32 + 1) as usize;
-                if let Some(&weapon) = specials.get(choice) {
-                    battle.debug_set_weapon(id, weapon);
-                    if self.rng.rand_int(3) == 0 {
-                        battle.set_equipment(id, Some(EquipmentKind::Shield));
-                    }
-                } else {
-                    battle.set_equipment(id, Some(EquipmentKind::ElToro));
-                }
-            }
+        self.grant_brawl_loadouts(battle);
+        Self::spawn_initial_crates(battle);
+        self.next_crate_tick = battle.tick() + EXTRA_CRATE_INTERVAL;
+    }
+
+    fn activate_mid_round(&mut self, battle: &mut Battle) {
+        if !battle.phase().frozen() {
+            self.grant_brawl_loadouts(battle);
+            battle.debug_spawn_crate();
         }
-        self.spawn_crate_if_due(battle);
+        self.next_crate_tick = battle.tick() + EXTRA_CRATE_INTERVAL;
     }
 
     fn spawn_crate_if_due(&mut self, battle: &mut Battle) {
@@ -246,6 +266,7 @@ struct LaunchConfig {
     pacing: RenderPacing,
     classic_ai_pool: bool,
     is_3v3: bool,
+    brawl: bool,
     bench_render: bool,
     connect_url: Option<String>,
     room_id: String,
@@ -309,6 +330,7 @@ where
         pacing: RenderPacing::default(),
         classic_ai_pool: false,
         is_3v3: false,
+        brawl: false,
         bench_render: false,
         connect_url: None,
         room_id: "lobby".to_string(),
@@ -330,6 +352,8 @@ where
         if s == "--3v3" {
             cfg.mode = GameMode::TeamThree;
             cfg.is_3v3 = true;
+        } else if s == "--brawl" || s == "--items" {
+            cfg.brawl = true;
         } else if s == "--25hz" || s == "--native-25hz" || s == "--fps=25" {
             cfg.pacing = RenderPacing::Native25;
         } else if s == "--60hz" || s == "--fps=60" {
@@ -613,7 +637,7 @@ impl OnlineBotDriver {
                 let bot = bot_slot.get_or_insert_with(|| LaikaBot::new(slot, settings));
                 let visible = full_snapshot.visible_for(None);
                 let input = bot.input(battle.maze(), &visible);
-                (input, Some(format!("laika:{:?}", bot.status())))
+                (input, Some(laika_status_label(bot.status()).to_string()))
             }
             Self::Dummy => (TankInput::default(), None),
         }
@@ -990,14 +1014,16 @@ fn cricket_window_title(
     tank_count: usize,
     paused: bool,
     recording: bool,
+    brawl: bool,
     pacing: RenderPacing,
     muted: bool,
 ) -> String {
     let sound = if muted { "静音" } else { "音效开" };
     let state = if paused { "暂停" } else { "赛博斗蛐蛐" };
+    let rules = if brawl { "护盾道具乱斗" } else { "标准斗蛐蛐" };
     let rec = if recording { " [REC]" } else { "" };
     format!(
-        "坦克对战 [{state} {tank_count}P]{rec} [{}] [{sound}] | Space暂停 L名牌 X轨迹 R重开 F4帧率 U静音",
+        "坦克对战 [{state} {tank_count}P] [{rules}]{rec} [{}] [{sound}] | Space暂停 B乱斗 C刷箱 L名牌 X轨迹 R重开 F4帧率 U静音",
         pacing.label()
     )
 }
@@ -1336,10 +1362,16 @@ fn run_cricket(launch: LaunchConfig, default_seed: u64) -> Result<(), Box<dyn Er
 
     let names = launch.cricket_names();
     let settings = BattleSettings::default();
-    let crate_settings = CrateSettings::default();
+    let crate_settings = CrateSettings::new(
+        if launch.brawl { 5 } else { 4 },
+        if launch.brawl { 0.45 } else { 0.75 },
+    );
     let options = settings.with_crates(crate_settings);
     let mut round_seed = launch.seed.unwrap_or(default_seed);
     let mut battle = Battle::new_random_round_with_options(tank_count, options, None, round_seed)?;
+    let mut rules = RoundRules::new(round_seed.rotate_left(1));
+    rules.randomized = launch.brawl;
+    rules.start_round(&mut battle);
 
     let timeout = Duration::from_millis(launch.bot_timeout_ms.max(1));
     let mut bot_pool = AsyncBotPool::from_specs(&launch.bots, timeout)?;
@@ -1380,8 +1412,14 @@ fn run_cricket(launch: LaunchConfig, default_seed: u64) -> Result<(), Box<dyn Er
     let (width, height) = initial_window_size();
     let mut paused = false;
     let recording = launch.record_replay_path.is_some();
-    let initial_title =
-        cricket_window_title(tank_count, paused, recording, pacing, audio.is_muted());
+    let initial_title = cricket_window_title(
+        tank_count,
+        paused,
+        recording,
+        rules.randomized,
+        pacing,
+        audio.is_muted(),
+    );
     let mut window = Window::new(
         &initial_title,
         width,
@@ -1440,6 +1478,24 @@ fn run_cricket(launch: LaunchConfig, default_seed: u64) -> Result<(), Box<dyn Er
         if window.is_key_pressed(Key::U, KeyRepeat::No) {
             audio.set_muted(!audio.is_muted());
         }
+        if window.is_key_pressed(Key::B, KeyRepeat::No) {
+            rules.randomized = !rules.randomized;
+            audio.play(audio::SoundEvent::UiClick);
+            if rules.randomized {
+                rules.activate_mid_round(&mut battle);
+                for bot in laika_bots.iter_mut().flatten() {
+                    bot.reset_loadout();
+                }
+                snapshots.refresh_sandbox(&battle);
+            }
+        }
+        if window.is_key_pressed(Key::C, KeyRepeat::No)
+            && !battle.phase().frozen()
+            && battle.debug_spawn_crate()
+        {
+            snapshots.refresh_sandbox(&battle);
+            audio.play(audio::SoundEvent::UiClick);
+        }
         if human_slots.len() < 3 && window.is_key_pressed(Key::L, KeyRepeat::No) {
             overlay.show_labels = !overlay.show_labels;
         }
@@ -1465,6 +1521,7 @@ fn run_cricket(launch: LaunchConfig, default_seed: u64) -> Result<(), Box<dyn Er
             }
             round_seed = round_seed.wrapping_add(1);
             battle = Battle::new_random_round_with_options(tank_count, options, None, round_seed)?;
+            rules.start_round(&mut battle);
             for (slot, bot_opt) in laika_bots.iter_mut().enumerate() {
                 if bot_opt.is_some() {
                     *bot_opt = Some(LaikaBot::new(slot, settings).with_round_start_seed(round_seed));
@@ -1537,7 +1594,10 @@ fn run_cricket(launch: LaunchConfig, default_seed: u64) -> Result<(), Box<dyn Er
                                 ) {
                                     inputs[slot] =
                                         bot.decide_snapshot_with_threats(battle.maze(), vis, th);
-                                    overlay.set_thought(slot, Some(format!("{:?}", bot.status())));
+                                    overlay.set_thought(
+                                        slot,
+                                        Some(laika_status_label(bot.status()).to_string()),
+                                    );
                                 }
                             }
                             DesktopBotSpec::Arena(BotSpec::Dummy) => {
@@ -1579,6 +1639,7 @@ fn run_cricket(launch: LaunchConfig, default_seed: u64) -> Result<(), Box<dyn Er
                     recorded_inputs.clear();
                     recorded_ticks = 0;
                     overlay.clear_trails();
+                    rules.start_round(&mut battle);
                     for (slot, bot_opt) in laika_bots.iter_mut().enumerate() {
                         if bot_opt.is_some() {
                             *bot_opt = Some(
@@ -1589,6 +1650,8 @@ fn run_cricket(launch: LaunchConfig, default_seed: u64) -> Result<(), Box<dyn Er
                         }
                     }
                     keyboard.borrow_mut().reset();
+                } else {
+                    rules.spawn_crate_if_due(&mut battle);
                 }
 
                 snapshots.advance(&battle);
@@ -1618,8 +1681,14 @@ fn run_cricket(launch: LaunchConfig, default_seed: u64) -> Result<(), Box<dyn Er
             }
         }
 
-        let title =
-            cricket_window_title(tank_count, paused, recording, pacing, audio.is_muted());
+        let title = cricket_window_title(
+            tank_count,
+            paused,
+            recording,
+            rules.randomized,
+            pacing,
+            audio.is_muted(),
+        );
         if title != last_title {
             window.set_title(&title);
             last_title = title;
@@ -1700,6 +1769,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let is_3v3 = launch.is_3v3;
     let mut mode = launch.mode;
     let mut menu = MenuOverlayState::default();
+    if launch.brawl {
+        menu.enable_brawl_defaults();
+    }
     let fixed_maze = is_3v3.then(|| large_maze_options(match_seed));
     let mut battle = menu
         .preferences()
@@ -1710,7 +1782,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut bots = bots_for_game_mode(mode, menu.preferences().battle_settings());
     let mut pacing = launch.pacing;
     let mut rules = RoundRules::new(match_seed.rotate_left(1));
-    if is_3v3 {
+    if is_3v3 || launch.brawl {
         rules.randomized = true;
         rules.start_round(&mut battle);
     }
@@ -1859,6 +1931,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             let switch_rules = keys.take_toggle(Key::B);
             if switch_rules {
                 rules.randomized = !rules.randomized;
+                if rules.randomized {
+                    rules.activate_mid_round(&mut battle);
+                    for bot in bots.iter_mut().flatten() {
+                        bot.reset_loadout();
+                    }
+                    snapshots.refresh_sandbox(&battle);
+                    audio.play(audio::SoundEvent::UiClick);
+                }
             }
             let switch_mute = keys.take_toggle(Key::U);
             if switch_mute {
@@ -2304,40 +2384,29 @@ mod tests {
 
         rules.randomized = true;
         let mut weapons = Vec::new();
-        let mut toro = false;
-        let mut shield = false;
         let mut mixed = false;
         for _ in 0..64 {
             battle.restart_round().unwrap();
             rules.start_round(&mut battle);
             let tanks = battle.tanks();
-            mixed |= tanks[0].weapon() != tanks[1].weapon()
-                || tanks[0].equipment() != tanks[1].equipment();
+            mixed |= tanks[0].weapon() != tanks[1].weapon();
             for tank in tanks {
-                match tank.equipment() {
-                    Some(EquipmentKind::ElToro) => {
-                        assert_eq!(tank.weapon(), WeaponKind::Bullet);
-                        toro = true;
-                    }
-                    equipment => {
-                        assert_ne!(tank.weapon(), WeaponKind::Bullet);
-                        weapons.push(tank.weapon());
-                        shield |= equipment == Some(EquipmentKind::Shield);
-                    }
-                }
+                assert_eq!(tank.equipment(), Some(EquipmentKind::Shield));
+                assert_ne!(tank.weapon(), WeaponKind::Bullet);
+                weapons.push(tank.weapon());
             }
         }
-        assert!(toro && shield && mixed);
+        assert!(mixed);
         assert!(WeaponKind::IMPLEMENTED_SPECIALS
             .iter()
             .all(|weapon| weapons.contains(weapon)));
-        assert_eq!(battle.snapshot().crates().len(), 1);
+        assert_eq!(battle.snapshot().crates().len(), 2);
         for tick in 1..=EXTRA_CRATE_INTERVAL {
             battle.step(&[Default::default(); 2]).unwrap();
             rules.spawn_crate_if_due(&mut battle);
             assert_eq!(
                 battle.snapshot().crates().len(),
-                1 + usize::from(tick == EXTRA_CRATE_INTERVAL)
+                2 + usize::from(tick == EXTRA_CRATE_INTERVAL)
             );
         }
         rules.randomized = false;
@@ -2348,6 +2417,126 @@ mod tests {
             .tanks()
             .iter()
             .all(|tank| tank.weapon() == WeaponKind::Bullet && tank.equipment().is_none()));
+    }
+
+    #[test]
+    fn brawl_cli_flags_and_cricket_title_parse_and_format_cleanly() {
+        let brawl_cfg = parse_launch_config([
+            "tank_debug_app",
+            "--120hz",
+            "--brawl",
+            "--bot",
+            "cmd:python bots/master_4399_bot.py",
+            "--name",
+            "Master4399",
+            "--bot",
+            "laika",
+            "--name",
+            "Laika",
+        ]);
+        assert!(brawl_cfg.brawl);
+        assert_eq!(brawl_cfg.pacing, RenderPacing::Smooth120);
+        assert_eq!(brawl_cfg.bots.len(), 2);
+        assert!(brawl_cfg.bot_errors.is_empty());
+
+        let items_cfg = parse_launch_config([
+            "tank_debug_app",
+            "--120hz",
+            "--items",
+            "--bot=laika",
+            "--bot=dummy",
+        ]);
+        assert!(items_cfg.brawl);
+        assert_eq!(items_cfg.pacing, RenderPacing::Smooth120);
+        assert_eq!(items_cfg.bots.len(), 2);
+
+        let default_cfg = parse_launch_config(["tank_debug_app", "--bot=laika", "--bot=dummy"]);
+        assert!(!default_cfg.brawl);
+
+        let brawl_title =
+            cricket_window_title(4, false, false, true, RenderPacing::Smooth120, false);
+        assert!(brawl_title.contains("[护盾道具乱斗]"));
+        assert!(brawl_title.contains("B乱斗 C刷箱"));
+
+        let normal_title =
+            cricket_window_title(4, false, false, false, RenderPacing::Smooth120, false);
+        assert!(normal_title.contains("[标准斗蛐蛐]"));
+        assert!(normal_title.contains("B乱斗 C刷箱"));
+    }
+
+    #[test]
+    fn brawl_round_rules_gives_every_tank_shield_and_special_weapon_in_4p_match() {
+        let options = BattleSettings::default().with_crates(CrateSettings::new(5, 0.45));
+        let mut battle =
+            Battle::new_random_round_with_options(4, options, None, 0x4399).unwrap();
+        let mut rules = RoundRules::new(0x4399_u64.rotate_left(1));
+        rules.randomized = true;
+        let mut seen_weapons = Vec::new();
+        let mut rounds_with_two_crates = 0usize;
+        for round in 0..24 {
+            if round > 0 {
+                battle.restart_round().unwrap();
+            }
+            rules.start_round(&mut battle);
+            assert_eq!(battle.tanks().len(), 4);
+            for tank in battle.tanks() {
+                assert_eq!(
+                    tank.equipment(),
+                    Some(EquipmentKind::Shield),
+                    "every tank must start with Shield in Brawl mode"
+                );
+                assert_ne!(
+                    tank.weapon(),
+                    WeaponKind::Bullet,
+                    "every tank must start with a 4399 special weapon in Brawl mode"
+                );
+                assert!(WeaponKind::IMPLEMENTED_SPECIALS.contains(&tank.weapon()));
+                seen_weapons.push(tank.weapon());
+            }
+            if battle.snapshot().crates().len() == 2 {
+                rounds_with_two_crates += 1;
+            }
+        }
+        assert!(rounds_with_two_crates >= 16);
+        assert!(WeaponKind::IMPLEMENTED_SPECIALS
+            .iter()
+            .all(|weapon| seen_weapons.contains(weapon)));
+
+        // On a standard 11x7 arena, Brawl always drops 2 initial crates and continues every 50 ticks.
+        let mut standard = Battle::new_random_round_with_options(
+            4,
+            options,
+            Some(MazeOptions::default()),
+            0x4399,
+        )
+        .unwrap();
+        rules.start_round(&mut standard);
+        assert_eq!(standard.snapshot().crates().len(), 2);
+        for tick in 1..=EXTRA_CRATE_INTERVAL {
+            standard.step(&[TankInput::default(); 4]).unwrap();
+            rules.spawn_crate_if_due(&mut standard);
+            assert_eq!(
+                standard.snapshot().crates().len(),
+                2 + usize::from(tick == EXTRA_CRATE_INTERVAL)
+            );
+        }
+    }
+
+    #[test]
+    fn laika_status_labels_are_localized_in_chinese() {
+        let cases = [
+            (LaikaStatus::Idle, "待命观察"),
+            (LaikaStatus::Pursuing, "追击敌方"),
+            (LaikaStatus::Collecting, "抢夺道具"),
+            (LaikaStatus::Retreating, "战术撤退"),
+            (LaikaStatus::Dodging, "闪避弹幕"),
+            (LaikaStatus::Recovering, "脱困调整"),
+            (LaikaStatus::Aiming, "瞄准锁敌"),
+            (LaikaStatus::Firing, "锁定开火!"),
+        ];
+        for (status, expected) in cases {
+            assert_eq!(laika_status_label(status), expected);
+        }
     }
 
     #[test]
