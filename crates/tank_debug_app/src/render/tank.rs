@@ -18,7 +18,7 @@ pub(super) struct TankColors {
 
 impl TankColors {
     pub(super) fn player(id: usize, laika: bool) -> Self {
-        let (body, turret, light, shade, energy) = match (id, laika) {
+        let (body, turret, light, shade, energy) = match (id % 16, laika) {
             (0, _) => (0xAB1616, 0xE61919, 0xFF5353, 0xB01515, 0xEF4141),
             (1, true) => (0x262626, 0x666666, 0x959595, 0x484848, 0x8D95A7),
             (1, false) => (0x137A13, 0x19D919, 0x76EB58, 0x149714, 0x31BA5B),
@@ -27,7 +27,32 @@ impl TankColors {
             (4, _) => (0x6D1AB8, 0x9B30FF, 0xC688FF, 0x5E14A3, 0xB05CFF),
             (5, _) => (0x008291, 0x00B8CC, 0x5EE6F5, 0x006E7A, 0x26D0E3),
             (6, _) => (0xA81D62, 0xE62E8A, 0xFF78BC, 0x941655, 0xF052A1),
-            _ => (0x947200, 0xC89B00, 0xF5CF4C, 0x806200, 0xE0B319),
+            (7, _) => (0x947200, 0xC89B00, 0xF5CF4C, 0x806200, 0xE0B319),
+            // 8..15: high-contrast extended FFA palette for 9-16 player matches
+            (8, _) => (0x0E745E, 0x14B896, 0x6EE7CE, 0x0A5C4A, 0x2DD4B0),
+            (9, _) => (0xB83D32, 0xFF5E52, 0xFFA099, 0x992D24, 0xFF786E),
+            (10, _) => (0x3730A3, 0x4F46E5, 0x9591FA, 0x2B2585, 0x6D66F2),
+            (11, _) => (0x5A8C0A, 0x84CC16, 0xBEF264, 0x4A7308, 0x9FE034),
+            (12, _) => (0x026AA7, 0x0EA5E9, 0x7DD3FC, 0x035388, 0x38BDF8),
+            (13, _) => (0x9F1239, 0xE11D48, 0xFDA4AF, 0x881337, 0xF43F5E),
+            (14, _) => (0x92400E, 0xD97706, 0xFCD34D, 0x78350F, 0xF59E0B),
+            _ => (0x7E22CE, 0xC026D3, 0xF0ABFC, 0x6B21A8, 0xD946EF),
+        };
+        Self {
+            body,
+            turret,
+            energy,
+            light,
+            shade,
+        }
+    }
+
+    pub(super) fn for_team(team_id: u8) -> Self {
+        let (body, turret, light, shade, energy) = match team_id % 4 {
+            0 => (0xAB1616, 0xE61919, 0xFF5353, 0xB01515, 0xEF4141), // Red
+            1 => (0x173CB6, 0x1A53FF, 0x729BFF, 0x183CC5, 0x4E80EC), // Blue
+            2 => (0x137A13, 0x19B819, 0x76EB58, 0x149714, 0x31BA5B), // Green
+            _ => (0xB36800, 0xE68A00, 0xFFC04D, 0x945200, 0xF59E0B), // Gold/Orange
         };
         Self {
             body,
@@ -90,7 +115,25 @@ impl TankColors {
         snapshot: &RenderSnapshot,
         laika: bool,
     ) -> Self {
-        Self::player_for_mode(id, snapshot.tanks().len(), snapshot.is_team_2v2(), laika)
+        let count = snapshot.tanks().len();
+        if snapshot.is_team_2v2()
+            && snapshot.team_of(0) == Some(0)
+            && snapshot.team_of(1) == Some(0)
+            && snapshot.team_of(2) == Some(1)
+            && snapshot.team_of(3) == Some(1)
+        {
+            return Self::player_for_mode(id, count, true, laika);
+        }
+        if count == 6
+            && (0..3).all(|i| snapshot.team_of(i) == Some(0))
+            && (3..6).all(|i| snapshot.team_of(i) == Some(1))
+        {
+            return Self::player_for(id, count, laika);
+        }
+        if let Some(team_id) = snapshot.team_of(id) {
+            return Self::for_team(team_id);
+        }
+        Self::player(id, laika)
     }
 
     pub(super) fn debris(self, track: bool) -> u32 {

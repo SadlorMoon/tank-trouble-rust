@@ -452,14 +452,12 @@ pub fn draw_trails(
     if !overlay.show_trails {
         return;
     }
-    let count = snapshot.tanks().len();
-    let is_2v2 = snapshot.is_team_2v2();
     let unit = (snapshot.scale() / 50.0) as f32;
     for (id, trail) in overlay.trails.iter().enumerate() {
         if trail.is_empty() {
             continue;
         }
-        let rgb = team_accent_color(id, count, is_2v2, laika);
+        let rgb = team_accent_color_for_snapshot(id, snapshot, laika);
         let len = trail.len() as f32;
         for (idx, pos) in trail.iter().enumerate() {
             let t = (idx as f32 + 1.0) / len;
@@ -493,9 +491,9 @@ pub fn draw_overlay(
 ) {
     let snapshot = frame.snapshot;
     let count = snapshot.tanks().len();
-    let is_2v2 = snapshot.is_team_2v2();
+    let is_classic_3v3 = is_classic_3v3_snapshot(snapshot);
 
-    if count >= 2 && count != 6 {
+    if count >= 2 && !is_classic_3v3 {
         draw_multi_tank_score_strip(
             scene,
             font,
@@ -519,7 +517,7 @@ pub fn draw_overlay(
     }
 
     if overlay.show_kill_feed && !overlay.kill_feed.is_empty() {
-        draw_kill_feed(scene, font, stage_transform, overlay, count, is_2v2, laika);
+        draw_kill_feed(scene, font, stage_transform, overlay, snapshot, laika);
     }
 
     if let Some(bar) = overlay.replay_bar.as_ref() {
@@ -749,7 +747,6 @@ fn draw_overhead_labels(
 
     let snapshot = frame.snapshot;
     let count = snapshot.tanks().len();
-    let is_2v2 = snapshot.is_team_2v2();
     let scale = snapshot.scale() as f32;
     let takeover_slot = overlay.replay_bar.as_ref().and_then(|b| b.takeover_slot);
     let mode = overlay.label_mode;
@@ -757,14 +754,15 @@ fn draw_overhead_labels(
         return;
     }
 
-    let header_size = 7.4_f32;
-    let thought_size = 6.6_f32;
-    let pad_x = 3.2_f32;
-    let dot_r = 1.9_f32;
-    let dot_pad = 6.6_f32;
-    let pip_gap = 3.6_f32;
-    let pip_radius = 1.55_f32;
-    let pip_step = 4.1_f32;
+    let ultra_compact = count >= 9;
+    let header_size = if ultra_compact { 6.5_f32 } else { 7.4_f32 };
+    let thought_size = if ultra_compact { 5.8_f32 } else { 6.6_f32 };
+    let pad_x = if ultra_compact { 2.6_f32 } else { 3.2_f32 };
+    let dot_r = if ultra_compact { 1.65_f32 } else { 1.9_f32 };
+    let dot_pad = if ultra_compact { 5.6_f32 } else { 6.6_f32 };
+    let pip_gap = if ultra_compact { 2.8_f32 } else { 3.6_f32 };
+    let pip_radius = if ultra_compact { 1.3_f32 } else { 1.55_f32 };
+    let pip_step = if ultra_compact { 3.4_f32 } else { 4.1_f32 };
 
     let mut labels: Vec<PreparedLabel<'_>> = Vec::with_capacity(count);
     for tank in snapshot.tanks().iter().filter(|t| t.alive) {
@@ -772,7 +770,13 @@ fn draw_overhead_labels(
         let cx = (pose.position.x + origin.x) as f32;
         let tank_screen_y = (pose.position.y + origin.y) as f32;
 
-        let name = overlay.tank_name(tank.id);
+        let raw_name = overlay.tank_name(tank.id);
+        let name = if let Some(team) = snapshot.team_of(tank.id) {
+            let (_, prefix, _, _) = team_badge_meta(team);
+            format!("{prefix}{raw_name}")
+        } else {
+            raw_name
+        };
         let weapon_tag = short_weapon_tag(tank.weapon);
         let is_you = takeover_slot == Some(tank.id);
 
@@ -800,7 +804,13 @@ fn draw_overhead_labels(
             LabelMode::Hidden => unreachable!(),
         };
 
-        let pill_h = if thought.is_some() { 18.4 } else { 10.6 };
+        let pill_h = if thought.is_some() {
+            if ultra_compact { 16.2 } else { 18.4 }
+        } else if ultra_compact {
+            9.6
+        } else {
+            10.6
+        };
         let header_w = font.measure(&header, header_size);
         let thought_w = thought.map_or(0.0, |t| font.measure(t, thought_size));
         let pips_w = overhead_pips_width(tank.weapon, pip_radius, pip_step);
@@ -809,7 +819,7 @@ fn draw_overhead_labels(
         let x = (cx - pill_w / 2.0)
             .clamp(LABEL_MARGIN, (STAGE_W - pill_w - LABEL_MARGIN).max(LABEL_MARGIN));
         let y = overhead_label_anchor_y(tank_screen_y, scale, pill_h);
-        let accent = team_accent_color(tank.id, count, is_2v2, laika);
+        let accent = team_accent_color_for_snapshot(tank.id, snapshot, laika);
 
         labels.push(PreparedLabel {
             rect: LabelRect {
@@ -1095,8 +1105,8 @@ fn draw_mini_ammo_pips(
     }
 }
 
-/// Draws sleek compact bottom cards for 2P–8P Cricket & Replay matches with real bot names,
-/// 2v2 team badges, team accent bars, scores, visual ammo magazines, and weapon/shield status.
+/// Draws sleek compact bottom cards for 2P–16P matches (per-team summary cards for >4P teams,
+/// 2-row compact grid for 9–16P FFA, and rich single-row cards for 2–8P FFA / <=4P teams).
 fn draw_multi_tank_score_strip(
     scene: &mut Pixmap,
     font: &mut SpectatorFont,
@@ -1107,12 +1117,10 @@ fn draw_multi_tank_score_strip(
 ) {
     let tanks = snapshot.tanks();
     let count = tanks.len();
-    if count < 2 || count == 6 {
+    if count < 2 || is_classic_3v3_snapshot(snapshot) {
         return;
     }
-    let is_2v2 = snapshot.is_team_2v2();
-    let red_team_score = tanks.first().map_or(0, |t| t.score);
-    let blue_team_score = tanks.get(2).map_or(0, |t| t.score);
+    let has_teams = snapshot.team_of(0).is_some();
 
     let has_replay_bar = overlay.replay_bar.is_some();
     let strip_h = if has_replay_bar {
@@ -1129,6 +1137,332 @@ fn draw_multi_tank_score_strip(
         scene.fill_rect(sep, &paint(0xC0C0C0, 255), stage_transform, None);
     }
 
+    let phase_label = match snapshot.phase() {
+        RoundPhase::Playing => "对战中",
+        RoundPhase::Aftermath { .. } => "余震",
+        RoundPhase::Frozen { .. } => "本局结算",
+        RoundPhase::Reset { .. } => "准备下一局",
+    };
+    let label_hint = format!("L悬标:{}", overlay.label_mode.short_label());
+
+    if has_teams && count > 4 {
+        // Per-team scoreboard cards (supports 4v4, 8v8, 2v2v2, 4v4v4v4, 2v3, etc.)
+        let mut team_ids: Vec<u8> = tanks
+            .iter()
+            .filter_map(|t| snapshot.team_of(t.id))
+            .collect();
+        team_ids.sort_unstable();
+        team_ids.dedup();
+        let team_count = team_ids.len().max(1);
+        let margin_x = 10.0_f32;
+        let gap = 8.0_f32;
+        let card_w = (STAGE_W - margin_x * 2.0 - gap * (team_count - 1) as f32) / team_count as f32;
+        let card_y = ARENA_H + if has_replay_bar { 3.0 } else { 4.0 };
+        let card_h = if has_replay_bar { 46.0 } else { 52.0 };
+
+        let mut team_counts_str: Vec<String> = Vec::with_capacity(team_count);
+        let mut footer_segments: Vec<(String, u32)> = Vec::with_capacity(team_count);
+
+        for (idx, &tid) in team_ids.iter().enumerate() {
+            let cx = margin_x + idx as f32 * (card_w + gap);
+            let (team_name, _, accent, dark_accent) = team_badge_meta(tid);
+            let members: Vec<_> = tanks
+                .iter()
+                .filter(|t| snapshot.team_of(t.id) == Some(tid))
+                .collect();
+            let total = members.len();
+            let alive = members.iter().filter(|t| t.alive).count();
+            let team_score = members.iter().map(|t| t.score).max().unwrap_or(0);
+            let live_bullets: usize = members.iter().map(|t| t.live_bullets).sum();
+            let shields = members
+                .iter()
+                .filter(|t| {
+                    snapshot.equipment().iter().any(|eq| {
+                        matches!(eq, EquipmentSnapshot::Shield { owner, .. } if *owner == t.id)
+                    })
+                })
+                .count();
+            team_counts_str.push(total.to_string());
+            footer_segments.push((format!("{team_name} {team_score}"), dark_accent));
+
+            let bg_rgb = if alive > 0 { 0xF4F6F9 } else { 0xEAECEF };
+            let border_rgb = if alive > 0 { 0xD2D8E2 } else { 0xDCDEE3 };
+            fill_rounded_rect(scene, stage_transform, cx, card_y, card_w, card_h, 4.0, bg_rgb, 255);
+            stroke_rounded_rect(
+                scene,
+                stage_transform,
+                cx,
+                card_y,
+                card_w,
+                card_h,
+                4.0,
+                border_rgb,
+                240,
+                0.85,
+            );
+            if let Some(stripe) = Rect::from_xywh(cx, card_y + 1.5, 4.0, card_h - 3.0) {
+                scene.fill_rect(
+                    stripe,
+                    &paint(accent, if alive > 0 { 255 } else { 130 }),
+                    stage_transform,
+                    None,
+                );
+            }
+
+            // Top row: Team Name + alive pill (left) + crisp team score (right)
+            let name_size = if team_count >= 4 { 10.5 } else { 12.0 };
+            font.draw_text(
+                scene,
+                stage_transform,
+                (cx + 9.0, card_y + 16.5),
+                name_size,
+                team_name,
+                if alive > 0 { dark_accent } else { 0x7A8290 },
+                255,
+            );
+
+            let alive_text = if alive == 0 {
+                "全灭".to_string()
+            } else {
+                format!("{alive}/{total}活")
+            };
+            let alive_size = if team_count >= 4 { 8.2 } else { 9.0 };
+            let alive_x = cx + 9.0 + font.measure(team_name, name_size) + 6.0;
+            let alive_w = font.measure(&alive_text, alive_size) + 8.0;
+            fill_rounded_rect(
+                scene,
+                stage_transform,
+                alive_x,
+                card_y + 6.5,
+                alive_w,
+                13.0,
+                3.0,
+                if alive > 0 { 0xE8EEF6 } else { 0xFCE8E6 },
+                255,
+            );
+            font.draw_text(
+                scene,
+                stage_transform,
+                (alive_x + 4.0, card_y + 16.0),
+                alive_size,
+                &alive_text,
+                if alive > 0 { 0x2F3B4D } else { 0xB83227 },
+                255,
+            );
+
+            let score_str = team_score.to_string();
+            let score_size = if team_count >= 4 { 16.5 } else { 19.5 };
+            let score_w = font.measure(&score_str, score_size);
+            font.draw_text(
+                scene,
+                stage_transform,
+                (cx + card_w - 8.0 - score_w, card_y + 21.5),
+                score_size,
+                &score_str,
+                if alive > 0 { dark_accent } else { 0x6B7280 },
+                255,
+            );
+
+            // Bottom row: per-member alive/dead status dots + live bullet/shield summary
+            let dot_r = if total > 8 { 2.0_f32 } else { 2.5_f32 };
+            let dot_step = if total > 8 { 5.4_f32 } else { 7.0_f32 };
+            let dot_y = card_y + card_h - 11.5;
+            for (m_idx, member) in members.iter().enumerate() {
+                let dx = cx + 11.0 + m_idx as f32 * dot_step;
+                if dx + dot_r > cx + card_w - 46.0 {
+                    break;
+                }
+                if member.alive {
+                    if let Some(c) = PathBuilder::from_circle(dx, dot_y, dot_r) {
+                        scene.fill_path(&c, &paint(accent, 255), FillRule::Winding, stage_transform, None);
+                    }
+                } else {
+                    if let Some(c) = PathBuilder::from_circle(dx, dot_y, dot_r) {
+                        scene.fill_path(&c, &paint(0xE2E6EC, 230), FillRule::Winding, stage_transform, None);
+                        scene.stroke_path(
+                            &c,
+                            &paint(0x9AA3B0, 210),
+                            &Stroke { width: 0.9, ..Stroke::default() },
+                            stage_transform,
+                            None,
+                        );
+                    }
+                }
+            }
+            let stat_str = if shields > 0 {
+                format!("弹{live_bullets} · 盾{shields}")
+            } else {
+                format!("活弹 {live_bullets}")
+            };
+            let stat_size = 8.0_f32;
+            let stat_w = font.measure(&stat_str, stat_size);
+            font.draw_text(
+                scene,
+                stage_transform,
+                (cx + card_w - 8.0 - stat_w, dot_y + 3.0),
+                stat_size,
+                &stat_str,
+                0x5A6474,
+                240,
+            );
+        }
+
+        if !has_replay_bar {
+            if let Some(line) = Rect::from_xywh(10.0, ARENA_H + 59.0, STAGE_W - 20.0, 1.0) {
+                scene.fill_rect(line, &paint(0xE1E4EA, 255), stage_transform, None);
+            }
+            let footer_size = 9.0_f32;
+            let baseline = STAGE_H - 6.3;
+            let mode_tag = team_counts_str.join("v");
+            let sep_str = " : ";
+            let sep_w = font.measure(sep_str, footer_size);
+            let mut badge_inner_w = 0.0_f32;
+            for (i, (seg, _)) in footer_segments.iter().enumerate() {
+                if i > 0 {
+                    badge_inner_w += sep_w;
+                }
+                badge_inner_w += font.measure(seg, footer_size);
+            }
+            let badge_w = badge_inner_w + 10.0;
+            let meta_seg = format!(
+                " · {mode_tag} 团队战 · 第{}局 {phase_label}   |   {label_hint}   X轨迹   B乱斗",
+                snapshot.round_number()
+            );
+            let w_meta = font.measure(&meta_seg, footer_size);
+            let start_x = ((STAGE_W - (badge_w + w_meta)) / 2.0).max(10.0);
+
+            fill_rounded_rect(
+                scene,
+                stage_transform,
+                start_x,
+                ARENA_H + 62.0,
+                badge_w,
+                14.5,
+                3.0,
+                0xEEF1F6,
+                255,
+            );
+            stroke_rounded_rect(
+                scene,
+                stage_transform,
+                start_x,
+                ARENA_H + 62.0,
+                badge_w,
+                14.5,
+                3.0,
+                0xCFD6E2,
+                255,
+                0.75,
+            );
+            let mut x = start_x + 5.0;
+            for (i, (seg, rgb)) in footer_segments.iter().enumerate() {
+                if i > 0 {
+                    font.draw_text(scene, stage_transform, (x, baseline), footer_size, sep_str, 0x344054, 255);
+                    x += sep_w;
+                }
+                font.draw_text(scene, stage_transform, (x, baseline), footer_size, seg, *rgb, 255);
+                x += font.measure(seg, footer_size);
+            }
+            font.draw_text(
+                scene,
+                stage_transform,
+                (start_x + badge_w, baseline),
+                footer_size,
+                &meta_seg,
+                0x5A6474,
+                245,
+            );
+        }
+        return;
+    }
+
+    if !has_teams && count > 8 {
+        // 9..=16 FFA: neat 2-row compact scoreboard strip (up to 8 per row)
+        let cols = 8usize;
+        let margin_x = 8.0_f32;
+        let gap_x = 4.0_f32;
+        let gap_y = 3.0_f32;
+        let card_w = (STAGE_W - margin_x * 2.0 - gap_x * (cols - 1) as f32) / cols as f32;
+        let card_h = if has_replay_bar { 21.5_f32 } else { 25.0_f32 };
+        let start_y = ARENA_H + 3.0;
+
+        for (idx, tank) in tanks.iter().enumerate() {
+            let row = idx / cols;
+            let col = idx % cols;
+            let cx = margin_x + col as f32 * (card_w + gap_x);
+            let cy = start_y + row as f32 * (card_h + gap_y);
+            let accent = team_accent_color_for_snapshot(tank.id, snapshot, laika);
+            let bg_rgb = if tank.alive { 0xF4F6F9 } else { 0xEAECEF };
+            let border_rgb = if tank.alive { 0xD2D8E2 } else { 0xDCDEE3 };
+
+            fill_rounded_rect(scene, stage_transform, cx, cy, card_w, card_h, 2.5, bg_rgb, 255);
+            stroke_rounded_rect(scene, stage_transform, cx, cy, card_w, card_h, 2.5, border_rgb, 235, 0.7);
+            if let Some(stripe) = Rect::from_xywh(cx, cy + 1.0, 2.8, card_h - 2.0) {
+                scene.fill_rect(
+                    stripe,
+                    &paint(accent, if tank.alive { 255 } else { 120 }),
+                    stage_transform,
+                    None,
+                );
+            }
+
+            let score_text = tank.score.to_string();
+            let score_size = if has_replay_bar { 9.5 } else { 10.5 };
+            let score_w = font.measure(&score_text, score_size);
+            let score_x = cx + card_w - 4.0 - score_w;
+            let baseline = cy + card_h * 0.65;
+            font.draw_text(
+                scene,
+                stage_transform,
+                (score_x, baseline),
+                score_size,
+                &score_text,
+                if tank.alive { darken_for_light_bg(accent) } else { 0x7A8290 },
+                255,
+            );
+
+            let name_size = if has_replay_bar { 7.4 } else { 8.0 };
+            let max_name_w = (score_x - (cx + 6.0) - 3.0).max(14.0);
+            let display_name = fit_text_width(font, &overlay.tank_name(tank.id), name_size, max_name_w);
+            font.draw_text(
+                scene,
+                stage_transform,
+                (cx + 6.0, baseline),
+                name_size,
+                &display_name,
+                if tank.alive { 0x1E232B } else { 0x8A93A2 },
+                255,
+            );
+        }
+
+        if !has_replay_bar {
+            if let Some(line) = Rect::from_xywh(10.0, ARENA_H + 59.0, STAGE_W - 20.0, 1.0) {
+                scene.fill_rect(line, &paint(0xE1E4EA, 255), stage_transform, None);
+            }
+            let alive_total = tanks.iter().filter(|t| t.alive).count();
+            let footer = format!(
+                "第 {} 局 · {count}P 自由混战 ({alive_total}/{count}活) · {phase_label}   |   {label_hint}   X轨迹   B乱斗",
+                snapshot.round_number()
+            );
+            let footer_size = 9.0_f32;
+            let fw = font.measure(&footer, footer_size);
+            font.draw_text(
+                scene,
+                stage_transform,
+                (((STAGE_W - fw) / 2.0).max(10.0), STAGE_H - 6.3),
+                footer_size,
+                &footer,
+                0x5A6474,
+                240,
+            );
+        }
+        return;
+    }
+
+    let is_2v2 = snapshot.is_team_2v2();
+    let red_team_score = tanks.first().map_or(0, |t| t.score);
+    let blue_team_score = tanks.get(2).map_or(0, |t| t.score);
+
     let margin_x = if count <= 3 { 10.0_f32 } else { 8.0_f32 };
     let gap = if count <= 3 {
         8.0_f32
@@ -1144,7 +1478,7 @@ fn draw_multi_tank_score_strip(
 
     for (idx, tank) in tanks.iter().enumerate() {
         let cx = margin_x + idx as f32 * (card_w + gap);
-        let accent = team_accent_color(tank.id, count, is_2v2, laika);
+        let accent = team_accent_color_for_snapshot(tank.id, snapshot, laika);
         let bg_rgb = if tank.alive { 0xF4F6F9 } else { 0xEAECEF };
         let border_rgb = if tank.alive { 0xD2D8E2 } else { 0xDCDEE3 };
 
@@ -1170,7 +1504,7 @@ fn draw_multi_tank_score_strip(
             );
         }
 
-        // Row 1: optional 2v2 [红]/[蓝] badge + real bot name (left) + score (right)
+        // Row 1: optional team [红]/[蓝]/[绿]/[黄] badge + real bot name (left) + score (right)
         let shown_score = if is_2v2 {
             if tank.id < 2 {
                 red_team_score
@@ -1201,12 +1535,8 @@ fn draw_multi_tank_score_strip(
         let name_size = if compact { 8.3 } else { 9.6 };
         let name_baseline = card_y + if compact { 12.8 } else { 14.5 };
         let mut name_x = cx + 7.0;
-        if is_2v2 {
-            let (badge, badge_rgb) = if tank.id < 2 {
-                ("[红]", 0xC81616)
-            } else {
-                ("[蓝]", 0x1445D6)
-            };
+        if let Some(tid) = snapshot.team_of(tank.id) {
+            let (_, badge, _, badge_rgb) = team_badge_meta(tid);
             font.draw_text(
                 scene,
                 stage_transform,
@@ -1358,29 +1688,48 @@ fn draw_multi_tank_score_strip(
         if let Some(line) = Rect::from_xywh(10.0, ARENA_H + 59.0, STAGE_W - 20.0, 1.0) {
             scene.fill_rect(line, &paint(0xE1E4EA, 255), stage_transform, None);
         }
-        let phase_label = match snapshot.phase() {
-            RoundPhase::Playing => "对战中",
-            RoundPhase::Aftermath { .. } => "余震",
-            RoundPhase::Frozen { .. } => "本局结算",
-            RoundPhase::Reset { .. } => "准备下一局",
-        };
-        let label_hint = format!("L悬标:{}", overlay.label_mode.short_label());
         let footer_size = 9.0_f32;
         let baseline = STAGE_H - 6.3;
 
-        if is_2v2 {
-            let red_seg = format!("红队 {red_team_score}");
-            let vs_seg = " : ";
-            let blue_seg = format!("{blue_team_score} 蓝队");
+        if has_teams {
+            let mut team_ids: Vec<u8> = tanks
+                .iter()
+                .filter_map(|t| snapshot.team_of(t.id))
+                .collect();
+            team_ids.sort_unstable();
+            team_ids.dedup();
+            let mut counts_s = Vec::with_capacity(team_ids.len());
+            let mut segs = Vec::with_capacity(team_ids.len());
+            for &tid in &team_ids {
+                let (tname, _, _, dark_rgb) = team_badge_meta(tid);
+                let members: Vec<_> = tanks
+                    .iter()
+                    .filter(|t| snapshot.team_of(t.id) == Some(tid))
+                    .collect();
+                let sc = members.iter().map(|t| t.score).max().unwrap_or(0);
+                counts_s.push(members.len().to_string());
+                segs.push((format!("{tname} {sc}"), dark_rgb));
+            }
+            let sep_str = " : ";
+            let sep_w = font.measure(sep_str, footer_size);
+            let mut badge_inner = 0.0_f32;
+            for (i, (seg, _)) in segs.iter().enumerate() {
+                if i > 0 {
+                    badge_inner += sep_w;
+                }
+                badge_inner += font.measure(seg, footer_size);
+            }
+            let badge_w = badge_inner + 10.0;
+            let mode_tag = if is_2v2 {
+                "2v2".to_string()
+            } else {
+                counts_s.join("v")
+            };
             let meta_seg = format!(
-                " · 2v2 团队战 · 第{}局 {phase_label}   |   {label_hint}   X轨迹   B乱斗",
+                " · {mode_tag} 团队战 · 第{}局 {phase_label}   |   {label_hint}   X轨迹   B乱斗",
                 snapshot.round_number()
             );
-            let w_red = font.measure(&red_seg, footer_size);
-            let w_vs = font.measure(vs_seg, footer_size);
-            let w_blue = font.measure(&blue_seg, footer_size);
             let w_meta = font.measure(&meta_seg, footer_size);
-            let badge_w = w_red + w_vs + w_blue + 10.0;
             let total_w = badge_w + w_meta;
             let start_x = ((STAGE_W - total_w) / 2.0).max(10.0);
 
@@ -1408,11 +1757,14 @@ fn draw_multi_tank_score_strip(
                 0.75,
             );
             let mut x = start_x + 5.0;
-            font.draw_text(scene, stage_transform, (x, baseline), footer_size, &red_seg, 0xC81616, 255);
-            x += w_red;
-            font.draw_text(scene, stage_transform, (x, baseline), footer_size, vs_seg, 0x344054, 255);
-            x += w_vs;
-            font.draw_text(scene, stage_transform, (x, baseline), footer_size, &blue_seg, 0x1445D6, 255);
+            for (i, (seg, rgb)) in segs.iter().enumerate() {
+                if i > 0 {
+                    font.draw_text(scene, stage_transform, (x, baseline), footer_size, sep_str, 0x344054, 255);
+                    x += sep_w;
+                }
+                font.draw_text(scene, stage_transform, (x, baseline), footer_size, seg, *rgb, 255);
+                x += font.measure(seg, footer_size);
+            }
             font.draw_text(
                 scene,
                 stage_transform,
@@ -1446,8 +1798,7 @@ fn draw_kill_feed(
     font: &mut SpectatorFont,
     stage_transform: Transform,
     overlay: &SpectatorOverlay,
-    tank_count: usize,
-    is_2v2: bool,
+    snapshot: &RenderSnapshot,
     laika: bool,
 ) {
     let mut y = 10.0_f32;
@@ -1465,8 +1816,8 @@ fn draw_kill_feed(
         let border_alpha = (210.0 * fade) as u8;
         let text_alpha = (248.0 * fade) as u8;
 
-        let killer_accent = team_accent_color(entry.killer_id, tank_count, is_2v2, laika);
-        let victim_accent = team_accent_color(entry.victim_id, tank_count, is_2v2, laika);
+        let killer_accent = team_accent_color_for_snapshot(entry.killer_id, snapshot, laika);
+        let victim_accent = team_accent_color_for_snapshot(entry.victim_id, snapshot, laika);
 
         let badge = format!("[{}]", entry.weapon_label);
         let (card_w, layout) = if entry.is_self {
@@ -1849,6 +2200,40 @@ fn infer_weapon_tag(hit: Hit, before: &RenderSnapshot, after: &RenderSnapshot) -
         })
 }
 
+fn is_classic_3v3_snapshot(snapshot: &RenderSnapshot) -> bool {
+    snapshot.tanks().len() == 6
+        && (0..3).all(|i| snapshot.team_of(i) == Some(0))
+        && (3..6).all(|i| snapshot.team_of(i) == Some(1))
+}
+
+fn team_badge_meta(team_id: u8) -> (&'static str, &'static str, u32, u32) {
+    match team_id % 4 {
+        0 => ("红队", "[红]", 0xE61919, 0xC81616),
+        1 => ("蓝队", "[蓝]", 0x1A53FF, 0x1445D6),
+        2 => ("绿队", "[绿]", 0x19B819, 0x15803D),
+        _ => ("黄队", "[黄]", 0xE68A00, 0xB45309),
+    }
+}
+
+fn team_accent_color_for_snapshot(id: usize, snapshot: &RenderSnapshot, laika: bool) -> u32 {
+    let count = snapshot.tanks().len();
+    if snapshot.is_team_2v2()
+        && snapshot.team_of(0) == Some(0)
+        && snapshot.team_of(1) == Some(0)
+        && snapshot.team_of(2) == Some(1)
+        && snapshot.team_of(3) == Some(1)
+    {
+        return team_accent_color(id, count, true, laika);
+    }
+    if is_classic_3v3_snapshot(snapshot) {
+        return team_accent_color(id, count, false, laika);
+    }
+    if let Some(team_id) = snapshot.team_of(id) {
+        return team_badge_meta(team_id).2;
+    }
+    team_accent_color(id, count, false, laika)
+}
+
 fn team_accent_color(id: usize, tank_count: usize, is_2v2: bool, laika: bool) -> u32 {
     if is_2v2 {
         return match id {
@@ -1861,7 +2246,7 @@ fn team_accent_color(id: usize, tank_count: usize, is_2v2: bool, laika: bool) ->
     if tank_count == 6 {
         return if id < 3 { 0xE61919 } else { 0x1A53FF };
     }
-    match (id, laika) {
+    match (id % 16, laika) {
         (0, _) => 0xE61919,
         (1, true) => 0x454C59,
         (1, false) => 0x16B816,
@@ -1870,7 +2255,15 @@ fn team_accent_color(id: usize, tank_count: usize, is_2v2: bool, laika: bool) ->
         (4, _) => 0x9B30FF,
         (5, _) => 0x00B8CC,
         (6, _) => 0xE62E8A,
-        _ => 0xC89B00,
+        (7, _) => 0xC89B00,
+        (8, _) => 0x14B896,
+        (9, _) => 0xFF5E52,
+        (10, _) => 0x4F46E5,
+        (11, _) => 0x84CC16,
+        (12, _) => 0x0EA5E9,
+        (13, _) => 0xE11D48,
+        (14, _) => 0xD97706,
+        _ => 0xC026D3,
     }
 }
 

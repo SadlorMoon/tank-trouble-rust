@@ -1624,8 +1624,7 @@ impl Vfx {
         canvas: &mut Canvas<'_>,
         origin: Point,
         ground: bool,
-        tank_count: usize,
-        is_2v2: bool,
+        snapshot: &RenderSnapshot,
         laika: bool,
     ) {
         let clouds = &self.clouds;
@@ -1641,7 +1640,7 @@ impl Vfx {
             }
             let center = translated(cloud.position, origin);
             let rgb = cloud.team_target.map_or(cloud.rgb, |id| {
-                TankColors::player_for_mode(id, tank_count, is_2v2, laika).turret
+                TankColors::player_for_snapshot(id, snapshot, laika).turret
             });
             if axis_aligned_uniform {
                 let screen_r = (cloud.radius as f32) * tf.sx;
@@ -1710,17 +1709,16 @@ impl Vfx {
         origin: Point,
         unit: f64,
         laika: bool,
-        tank_count: usize,
-        is_2v2: bool,
+        snapshot: &RenderSnapshot,
     ) {
-        self.draw_clouds(canvas, origin, false, tank_count, is_2v2, laika);
+        self.draw_clouds(canvas, origin, false, snapshot, laika);
         for spark in &self.sparks {
             let center = translated(spark.position, origin);
             let life = 1.0 - f64::from(spark.age) / f64::from(spark.lifetime);
             let radius = spark.radius * (0.45 + life * 0.55);
             let (rgb, alpha) = match spark.color {
                 SparkColor::Team(owner) => (
-                    TankColors::player_for_mode(owner, tank_count, is_2v2, laika).turret,
+                    TankColors::player_for_snapshot(owner, snapshot, laika).turret,
                     118.0,
                 ),
                 SparkColor::Charcoal => (0x19181B, 118.0),
@@ -1755,7 +1753,7 @@ impl Vfx {
             let points = fragment
                 .corners
                 .map(|p| local(center, fragment.angle, unit, p.x, p.y));
-            let rgb = TankColors::player_for_mode(fragment.owner, tank_count, is_2v2, laika)
+            let rgb = TankColors::player_for_snapshot(fragment.owner, snapshot, laika)
                 .debris(fragment.track);
             if let Some(path) = polyline(&points, true) {
                 let alpha = opacity(fragment.alpha);

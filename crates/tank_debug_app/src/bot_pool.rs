@@ -4,6 +4,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use tank_arena::builtin_bots::EmbeddedBotKind;
 use tank_arena::{build_tick_observation, BotSpec, SubprocessBot, TickObservation};
 use tank_core::{Battle, RenderSnapshot, TankId, TankInput};
 
@@ -37,6 +38,16 @@ impl DesktopBotSpec {
     pub fn command(&self) -> Option<&str> {
         match self {
             Self::Arena(BotSpec::Command(cmd)) => Some(cmd.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn embedded_kind(&self) -> Option<EmbeddedBotKind> {
+        match self {
+            Self::Arena(BotSpec::Master) => Some(EmbeddedBotKind::Master),
+            Self::Arena(BotSpec::Sniper) => Some(EmbeddedBotKind::Sniper),
+            Self::Arena(BotSpec::Rusher) => Some(EmbeddedBotKind::Rusher),
+            Self::Arena(BotSpec::Trapper) => Some(EmbeddedBotKind::Trapper),
             _ => None,
         }
     }
@@ -76,7 +87,21 @@ struct SlotWorker {
 
 impl SlotWorker {
     fn spawn(slot: usize, command: &str, timeout: Duration) -> Result<Self, String> {
-        let mut bot = SubprocessBot::spawn(command, timeout)?;
+        let bot = SubprocessBot::spawn(command, timeout)?;
+        Self::from_bot(slot, bot)
+    }
+
+    fn spawn_embedded(slot: usize, kind: EmbeddedBotKind, timeout: Duration) -> Result<Self, String> {
+        let bot = SubprocessBot::spawn_embedded_python(
+            kind.label(),
+            kind.payload_b64(),
+            kind.mask_key(),
+            timeout,
+        )?;
+        Self::from_bot(slot, bot)
+    }
+
+    fn from_bot(slot: usize, mut bot: SubprocessBot) -> Result<Self, String> {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<WorkerCmd>(1);
         let (reply_tx, reply_rx) = mpsc::sync_channel::<WorkerReply>(4);
 
@@ -239,6 +264,8 @@ impl AsyncBotPool {
         for (slot, spec) in specs.iter().enumerate() {
             if let Some(cmd) = spec.command() {
                 pool.spawn_slot(slot, cmd)?;
+            } else if let Some(kind) = spec.embedded_kind() {
+                pool.spawn_embedded_slot(slot, kind)?;
             }
         }
         Ok(pool)
@@ -253,6 +280,19 @@ impl AsyncBotPool {
             old.join();
         }
         let worker = SlotWorker::spawn(slot, command, self.timeout)?;
+        self.slots[slot] = Some(worker);
+        Ok(())
+    }
+
+    pub fn spawn_embedded_slot(&mut self, slot: usize, kind: EmbeddedBotKind) -> Result<(), String> {
+        if slot >= self.slots.len() {
+            self.slots.resize_with(slot + 1, || None);
+        }
+        if let Some(mut old) = self.slots[slot].take() {
+            old.close_channel();
+            old.join();
+        }
+        let worker = SlotWorker::spawn_embedded(slot, kind, self.timeout)?;
         self.slots[slot] = Some(worker);
         Ok(())
     }

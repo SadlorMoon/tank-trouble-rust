@@ -760,8 +760,7 @@ impl Canvas<'_> {
             self,
             origin,
             true,
-            snapshot.tanks().len(),
-            snapshot.is_team_2v2(),
+            snapshot,
             laika,
         );
         if let (Some(t0), Some(st)) = (t0, bench.as_deref_mut()) {
@@ -896,18 +895,16 @@ impl Canvas<'_> {
             origin,
             unit,
             laika,
-            snapshot.tanks().len(),
-            snapshot.is_team_2v2(),
+            snapshot,
         );
         if let (Some(t0), Some(st)) = (t_pt, bench.as_deref_mut()) {
             st.particles_other_ns += t0.elapsed().as_nanos() as u64;
         }
         let t_pr = bench.as_ref().map(|_| std::time::Instant::now());
-        let tank_count = snapshot.tanks().len();
-        let is_2v2 = snapshot.is_team_2v2();
         for (index, bullet) in snapshot.bullets().iter().enumerate() {
             let p = translated(frame.bullet_position(index, bullet.position), origin);
-            let is_laika_owner = laika && tank_count != 6 && !is_2v2 && bullet.owner == 1;
+            let is_laika_owner =
+                laika && snapshot.team_of(bullet.owner).is_none() && bullet.owner == 1;
             let core_rgb = if is_laika_owner {
                 0x3D4552
             } else {
@@ -928,7 +925,10 @@ impl Canvas<'_> {
             let center = translated(projectile.position, origin);
             let t = |(x, y)| local(center, projectile.angle_deg, unit, x, y);
             let team = TankColors::player_for_snapshot(projectile.owner, snapshot, laika).turret;
-            let gatling_core = if laika && tank_count != 6 && !is_2v2 && projectile.owner == 1 {
+            let gatling_core = if laika
+                && snapshot.team_of(projectile.owner).is_none()
+                && projectile.owner == 1
+            {
                 0x4E5766
             } else {
                 team

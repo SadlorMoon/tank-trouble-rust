@@ -68,6 +68,16 @@ impl BotKind {
         }
     }
 
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::Laika => "Laika",
+            Self::Master4399 => "Master",
+            Self::Sniper => "Sniper",
+            Self::Rusher => "Rusher",
+            Self::Trapper => "Trapper",
+        }
+    }
+
     pub const fn title(self) -> &'static str {
         match self {
             Self::Laika => "原版 4399 AI",
@@ -132,6 +142,15 @@ impl SlotController {
     }
 }
 
+/// Tab 2 多人/乱斗的 3 态编队模式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MultiMode {
+    #[default]
+    Ffa,
+    Team2v2,
+    CustomTeams,
+}
+
 /// 从菜单发出的自定义对局配置。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MatchConfig {
@@ -141,7 +160,11 @@ pub struct MatchConfig {
     pub large_maze: bool,
     pub team_2v2: bool,
     pub team_3v3: bool,
+    pub custom_teams: Option<Vec<u8>>,
 }
+
+#[allow(dead_code)]
+pub type InteractiveMatchConfig = MatchConfig;
 
 impl MatchConfig {
     pub fn from_game_mode(mode: GameMode) -> Self {
@@ -164,6 +187,7 @@ impl MatchConfig {
             large_maze: mode == GameMode::TeamThree,
             team_2v2: false,
             team_3v3: mode == GameMode::TeamThree,
+            custom_teams: None,
         }
     }
 }
@@ -447,9 +471,25 @@ const LAIKA_THREE: Participant = Participant {
     is_ai: true,
 };
 
-const SLOT_COLORS: [u32; 8] = [
-    0xE61919, 0x19A819, 0x1A53FF, 0xE66A00, 0x8B2FC9, 0x0D9488, 0xDB2777, 0x4B5563,
+const SLOT_COLORS: [u32; 16] = [
+    0xE61919, 0x19A819, 0x1A53FF, 0xE67E22, 0x9B30FF, 0x00B8CC, 0xE62E8A, 0xC89B00,
+    0x14B896, 0xFF5E52, 0x4F46E5, 0x84CC16, 0x0EA5E9, 0xE11D48, 0xD97706, 0xC026D3,
 ];
+
+const TEAM_META: [(&str, &str, u32, u32, u32, u32); 4] = [
+    ("红队", "红", 0xE61919, 0xFFF4F3, 0xF5B5B2, 0xFFE4E2),
+    ("蓝队", "蓝", 0x1A53FF, 0xF2F6FF, 0xA8C2FF, 0xE2ECFF),
+    ("绿队", "绿", 0x19A832, 0xEFFDF2, 0x86EFAC, 0xDCFCE7),
+    ("黄队", "黄", 0xE68A00, 0xFFF8EB, 0xFCD34D, 0xFEF3C7),
+];
+
+pub const fn team_color_rgb(team_id: u8) -> u32 {
+    TEAM_META[(team_id % 4) as usize].2
+}
+
+pub const fn team_name_cn(team_id: u8) -> &'static str {
+    TEAM_META[(team_id % 4) as usize].0
+}
 
 impl GameMode {
     pub const CHOICES: [Self; 4] = [
@@ -610,16 +650,22 @@ enum HitTarget {
     // Tab 2: Multi / Brawl
     MultiModeFfa,
     MultiMode2v2,
+    MultiModeCustom,
     MultiAddBot,
     MultiRemoveBot,
+    MultiAddFour,
     MultiBrawl,
     MultiLargeMaze,
     MultiSlotCycle(usize),
+    MultiSlotTeamCycle(usize),
     MultiPreset2pLocal,
-    MultiPreset3Laika,
     MultiPreset4pAllstar,
     MultiPreset2v2Elite,
     MultiPreset3v3Large,
+    MultiPreset1v3Boss,
+    MultiPreset4v4Legion,
+    MultiPreset8v8Epic,
+    MultiPreset16pFfa,
     SandboxWeapon(WeaponKind),
     SandboxEquip(EquipmentKind),
     SandboxCrate,
@@ -653,13 +699,15 @@ pub struct MenuOverlayState {
     active_names: Vec<String>,
     active_colors: Vec<u32>,
     active_team_2v2: bool,
+    active_custom_teams: Option<Vec<u8>>,
     // Tab 1: 1v1 state
     duel_bot: BotKind,
     duel_brawl: bool,
     duel_large_maze: bool,
     // Tab 2: Multi / Brawl roster state
-    multi_team_2v2: bool,
+    multi_mode: MultiMode,
     multi_bot_slots: Vec<BotKind>,
+    multi_slot_teams: [u8; tank_core::MAX_TANKS],
     multi_brawl: bool,
     multi_large_maze: bool,
     sandbox_feedback: Option<String>,
@@ -681,11 +729,13 @@ impl Default for MenuOverlayState {
             active_names: vec!["玩家 1".to_string(), "Laika".to_string()],
             active_colors: vec![0xE61919, 0x262626],
             active_team_2v2: false,
+            active_custom_teams: None,
             duel_bot: BotKind::Laika,
             duel_brawl: false,
             duel_large_maze: false,
-            multi_team_2v2: false,
+            multi_mode: MultiMode::Ffa,
             multi_bot_slots: vec![BotKind::Master4399, BotKind::Sniper, BotKind::Rusher],
+            multi_slot_teams: [0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1],
             multi_brawl: false,
             multi_large_maze: true,
             sandbox_feedback: None,
@@ -766,7 +816,7 @@ impl MenuOverlayState {
         let participants = mode.participants();
         let names = participants.iter().map(|p| p.name.to_string()).collect();
         let colors = participants.iter().map(|p| p.rgb).collect();
-        self.start_custom_match(names, colors, false, snapshot);
+        self.start_custom_match(names, colors, false, None, snapshot);
     }
 
     pub fn start_custom_match(
@@ -774,15 +824,117 @@ impl MenuOverlayState {
         names: Vec<String>,
         colors: Vec<u32>,
         team_2v2: bool,
+        custom_teams: Option<Vec<u8>>,
         snapshot: &RenderSnapshot,
     ) {
         self.active_names = names;
         self.active_colors = colors;
         self.active_team_2v2 = team_2v2;
+        self.active_custom_teams = custom_teams;
         self.menu_open = false;
         self.round_start = None;
         self.sandbox_feedback = None;
         self.observe_snapshot(snapshot);
+    }
+
+    #[allow(dead_code)]
+    pub fn apply_preset_8v8(&mut self) {
+        self.multi_mode = MultiMode::CustomTeams;
+        self.multi_bot_slots = vec![
+            BotKind::Master4399,
+            BotKind::Sniper,
+            BotKind::Laika,
+            BotKind::Laika,
+            BotKind::Laika,
+            BotKind::Laika,
+            BotKind::Laika,
+            BotKind::Rusher,
+            BotKind::Trapper,
+            BotKind::Laika,
+            BotKind::Laika,
+            BotKind::Laika,
+            BotKind::Laika,
+            BotKind::Laika,
+            BotKind::Laika,
+        ];
+        for i in 0..8 {
+            self.multi_slot_teams[i] = 0;
+        }
+        for i in 8..16 {
+            self.multi_slot_teams[i] = 1;
+        }
+        self.multi_large_maze = true;
+        self.sandbox_feedback = Some("已填充 8v8史诗 (16P · 14×9超大迷宫)，点击下方开始！".to_string());
+    }
+
+    #[allow(dead_code)]
+    pub fn apply_preset_16p_ffa(&mut self) {
+        self.multi_mode = MultiMode::Ffa;
+        self.multi_bot_slots = vec![
+            BotKind::Master4399,
+            BotKind::Sniper,
+            BotKind::Rusher,
+            BotKind::Trapper,
+            BotKind::Laika,
+            BotKind::Laika,
+            BotKind::Laika,
+            BotKind::Laika,
+            BotKind::Laika,
+            BotKind::Laika,
+            BotKind::Laika,
+            BotKind::Laika,
+            BotKind::Laika,
+            BotKind::Laika,
+            BotKind::Laika,
+        ];
+        self.multi_large_maze = true;
+        self.sandbox_feedback = Some("已填充 16人自由混战 (14×9超大迷宫)，点击下方开始！".to_string());
+    }
+
+    fn multi_total_players(&self) -> usize {
+        match self.multi_mode {
+            MultiMode::Team2v2 => 4,
+            MultiMode::Ffa | MultiMode::CustomTeams => {
+                self.multi_bot_slots.len().clamp(1, tank_core::MAX_TANKS - 1) + 1
+            }
+        }
+    }
+
+    fn custom_teams_for_count(&self, total: usize) -> (Vec<u8>, bool) {
+        let mut teams: Vec<u8> = self.multi_slot_teams.iter().take(total).copied().collect();
+        let first = teams.first().copied().unwrap_or(0);
+        let has_two = teams.iter().any(|&t| t != first);
+        if !has_two && teams.len() >= 2 {
+            if let Some(last) = teams.last_mut() {
+                *last = (first + 1) % 4;
+            }
+        }
+        (teams, has_two)
+    }
+
+    fn custom_teams_ratio_tag(teams: &[u8]) -> String {
+        let mut counts = [0usize; 4];
+        for &t in teams {
+            counts[(t % 4) as usize] += 1;
+        }
+        counts
+            .iter()
+            .filter(|&&c| c > 0)
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join("v")
+    }
+
+    fn next_balanced_team(&self, count_before: usize) -> u8 {
+        let red = self.multi_slot_teams[..count_before]
+            .iter()
+            .filter(|&&t| t == 0)
+            .count();
+        let blue = self.multi_slot_teams[..count_before]
+            .iter()
+            .filter(|&&t| t == 1)
+            .count();
+        if blue < red { 1 } else { 0 }
     }
 
     pub fn observe_snapshot(&mut self, snapshot: &RenderSnapshot) {
@@ -801,48 +953,77 @@ impl MenuOverlayState {
             large_maze: self.duel_large_maze,
             team_2v2: false,
             team_3v3: false,
+            custom_teams: None,
         }
     }
 
     pub fn build_multi_config(&self) -> MatchConfig {
         let mut slots = Vec::with_capacity(self.multi_bot_slots.len() + 1);
         slots.push(SlotController::Human(0));
-        if self.multi_team_2v2 {
-            for i in 0..3 {
-                let bot = self.multi_bot_slots.get(i).copied().unwrap_or(BotKind::Laika);
-                slots.push(SlotController::Bot(bot));
+        match self.multi_mode {
+            MultiMode::Team2v2 => {
+                for i in 0..3 {
+                    let bot = self.multi_bot_slots.get(i).copied().unwrap_or(BotKind::Laika);
+                    slots.push(SlotController::Bot(bot));
+                }
+                let label = if self.multi_brawl {
+                    "2v2 乱斗团队战".to_string()
+                } else {
+                    "2v2 团队战".to_string()
+                };
+                MatchConfig {
+                    label,
+                    slots,
+                    brawl: self.multi_brawl,
+                    large_maze: self.multi_large_maze,
+                    team_2v2: true,
+                    team_3v3: false,
+                    custom_teams: None,
+                }
             }
-            let label = if self.multi_brawl {
-                "2v2 乱斗团队战".to_string()
-            } else {
-                "2v2 团队战".to_string()
-            };
-            MatchConfig {
-                label,
-                slots,
-                brawl: self.multi_brawl,
-                large_maze: self.multi_large_maze,
-                team_2v2: true,
-                team_3v3: false,
+            MultiMode::CustomTeams => {
+                let bot_count = self.multi_bot_slots.len().clamp(1, tank_core::MAX_TANKS - 1);
+                for &bot in self.multi_bot_slots.iter().take(bot_count) {
+                    slots.push(SlotController::Bot(bot));
+                }
+                let total = slots.len();
+                let (teams, _) = self.custom_teams_for_count(total);
+                let ratio = Self::custom_teams_ratio_tag(&teams);
+                let label = if self.multi_brawl {
+                    format!("{ratio} 自定义乱斗")
+                } else {
+                    format!("{ratio} 自定义分队")
+                };
+                MatchConfig {
+                    label,
+                    slots,
+                    brawl: self.multi_brawl,
+                    large_maze: self.multi_large_maze || total >= 4,
+                    team_2v2: false,
+                    team_3v3: false,
+                    custom_teams: Some(teams),
+                }
             }
-        } else {
-            let count = self.multi_bot_slots.len().clamp(1, 5);
-            for &bot in self.multi_bot_slots.iter().take(count) {
-                slots.push(SlotController::Bot(bot));
-            }
-            let total = slots.len();
-            let label = if self.multi_brawl {
-                format!("{total}P 护盾乱斗")
-            } else {
-                format!("{total}P 自由混战")
-            };
-            MatchConfig {
-                label,
-                slots,
-                brawl: self.multi_brawl,
-                large_maze: self.multi_large_maze,
-                team_2v2: false,
-                team_3v3: false,
+            MultiMode::Ffa => {
+                let bot_count = self.multi_bot_slots.len().clamp(1, tank_core::MAX_TANKS - 1);
+                for &bot in self.multi_bot_slots.iter().take(bot_count) {
+                    slots.push(SlotController::Bot(bot));
+                }
+                let total = slots.len();
+                let label = if self.multi_brawl {
+                    format!("{total}P 护盾乱斗")
+                } else {
+                    format!("{total}P 自由混战")
+                };
+                MatchConfig {
+                    label,
+                    slots,
+                    brawl: self.multi_brawl,
+                    large_maze: self.multi_large_maze,
+                    team_2v2: false,
+                    team_3v3: false,
+                    custom_teams: None,
+                }
             }
         }
     }
@@ -976,12 +1157,18 @@ impl MenuOverlayState {
                 if MULTI_MODE_2V2.contains(x, y) {
                     return Some(HitTarget::MultiMode2v2);
                 }
-                if !self.multi_team_2v2 {
+                if MULTI_MODE_CUSTOM.contains(x, y) {
+                    return Some(HitTarget::MultiModeCustom);
+                }
+                if self.multi_mode != MultiMode::Team2v2 {
                     if MULTI_ADD_BTN.contains(x, y) {
                         return Some(HitTarget::MultiAddBot);
                     }
                     if MULTI_DEL_BTN.contains(x, y) {
                         return Some(HitTarget::MultiRemoveBot);
+                    }
+                    if MULTI_ADD4_BTN.contains(x, y) {
+                        return Some(HitTarget::MultiAddFour);
                     }
                 }
                 if MULTI_BRAWL_CHK.contains(x, y) {
@@ -990,13 +1177,16 @@ impl MenuOverlayState {
                 if MULTI_MAZE_CHK.contains(x, y) {
                     return Some(HitTarget::MultiLargeMaze);
                 }
-                let bot_count = if self.multi_team_2v2 {
-                    3
-                } else {
-                    self.multi_bot_slots.len().clamp(1, 5)
-                };
-                for bot_idx in 0..bot_count {
-                    if multi_slot_card(bot_idx + 1).contains(x, y) {
+                let total = self.multi_total_players();
+                if self.multi_mode == MultiMode::CustomTeams {
+                    for slot_idx in 0..total {
+                        if multi_slot_team_pill(slot_idx, total).contains(x, y) {
+                            return Some(HitTarget::MultiSlotTeamCycle(slot_idx));
+                        }
+                    }
+                }
+                for bot_idx in 0..(total - 1) {
+                    if multi_slot_card(bot_idx + 1, total).contains(x, y) {
                         return Some(HitTarget::MultiSlotCycle(bot_idx));
                     }
                 }
@@ -1150,25 +1340,65 @@ impl MenuOverlayState {
                 MenuEvent::StartMatch(self.build_duel_config())
             }
             HitTarget::MultiModeFfa => {
-                self.multi_team_2v2 = false;
+                self.multi_mode = MultiMode::Ffa;
                 if self.multi_bot_slots.is_empty() {
                     self.multi_bot_slots.push(BotKind::Laika);
                 }
                 MenuEvent::Consumed
             }
             HitTarget::MultiMode2v2 => {
-                self.multi_team_2v2 = true;
+                self.multi_mode = MultiMode::Team2v2;
                 while self.multi_bot_slots.len() < 3 {
                     self.multi_bot_slots.push(BotKind::Laika);
                 }
                 self.multi_large_maze = true;
                 MenuEvent::Consumed
             }
-            HitTarget::MultiAddBot => {
-                if self.multi_bot_slots.len() < 5 {
-                    let next = BotKind::ALL[(self.multi_bot_slots.len() + 1) % BotKind::ALL.len()];
-                    self.multi_bot_slots.push(next);
+            HitTarget::MultiModeCustom => {
+                self.multi_mode = MultiMode::CustomTeams;
+                if self.multi_bot_slots.is_empty() {
+                    self.multi_bot_slots.push(BotKind::Laika);
                 }
+                let total = self.multi_total_players();
+                let first = self.multi_slot_teams[0];
+                if self.multi_slot_teams[..total].iter().all(|&t| t == first) {
+                    let half = total / 2;
+                    for i in 0..total {
+                        self.multi_slot_teams[i] = u8::from(i >= half);
+                    }
+                }
+                self.multi_large_maze = true;
+                MenuEvent::Consumed
+            }
+            HitTarget::MultiAddBot => {
+                let max_bots = tank_core::MAX_TANKS - 1;
+                if self.multi_bot_slots.len() < max_bots {
+                    let cur_total = self.multi_bot_slots.len() + 1;
+                    let next = if self.multi_bot_slots.len() < 4 {
+                        BotKind::ALL[(self.multi_bot_slots.len() + 1) % BotKind::ALL.len()]
+                    } else {
+                        BotKind::Laika
+                    };
+                    self.multi_bot_slots.push(next);
+                    if cur_total < tank_core::MAX_TANKS {
+                        self.multi_slot_teams[cur_total] = self.next_balanced_team(cur_total);
+                    }
+                }
+                MenuEvent::Consumed
+            }
+            HitTarget::MultiAddFour => {
+                let max_bots = tank_core::MAX_TANKS - 1;
+                for _ in 0..4 {
+                    if self.multi_bot_slots.len() >= max_bots {
+                        break;
+                    }
+                    let cur_total = self.multi_bot_slots.len() + 1;
+                    self.multi_bot_slots.push(BotKind::Laika);
+                    if cur_total < tank_core::MAX_TANKS {
+                        self.multi_slot_teams[cur_total] = self.next_balanced_team(cur_total);
+                    }
+                }
+                self.multi_large_maze = true;
                 MenuEvent::Consumed
             }
             HitTarget::MultiRemoveBot => {
@@ -1191,6 +1421,12 @@ impl MenuOverlayState {
                 }
                 MenuEvent::Consumed
             }
+            HitTarget::MultiSlotTeamCycle(slot_idx) => {
+                if slot_idx < self.multi_slot_teams.len() {
+                    self.multi_slot_teams[slot_idx] = (self.multi_slot_teams[slot_idx] + 1) % 4;
+                }
+                MenuEvent::Consumed
+            }
             HitTarget::MultiPreset2pLocal => {
                 self.menu_open = false;
                 MenuEvent::StartMatch(MatchConfig {
@@ -1200,28 +1436,18 @@ impl MenuOverlayState {
                     large_maze: false,
                     team_2v2: false,
                     team_3v3: false,
-                })
-            }
-            HitTarget::MultiPreset3Laika => {
-                self.menu_open = false;
-                MenuEvent::StartMatch(MatchConfig {
-                    label: "三Laika观战".to_string(),
-                    slots: vec![SlotController::Bot(BotKind::Laika); 3],
-                    brawl: self.multi_brawl,
-                    large_maze: self.multi_large_maze,
-                    team_2v2: false,
-                    team_3v3: false,
+                    custom_teams: None,
                 })
             }
             HitTarget::MultiPreset4pAllstar => {
-                self.multi_team_2v2 = false;
+                self.multi_mode = MultiMode::Ffa;
                 self.multi_bot_slots = vec![BotKind::Master4399, BotKind::Sniper, BotKind::Rusher];
                 self.multi_large_maze = true;
                 self.sandbox_feedback = Some("已填充 4P全明星 阵容，点击下方开始！".to_string());
                 MenuEvent::Consumed
             }
             HitTarget::MultiPreset2v2Elite => {
-                self.multi_team_2v2 = true;
+                self.multi_mode = MultiMode::Team2v2;
                 self.multi_bot_slots = vec![BotKind::Master4399, BotKind::Sniper, BotKind::Rusher];
                 self.multi_large_maze = true;
                 self.sandbox_feedback = Some("已填充 2v2巅峰 阵容，点击下方开始！".to_string());
@@ -1243,7 +1469,48 @@ impl MenuOverlayState {
                     large_maze: true,
                     team_2v2: false,
                     team_3v3: true,
+                    custom_teams: None,
                 })
+            }
+            HitTarget::MultiPreset1v3Boss => {
+                self.multi_mode = MultiMode::CustomTeams;
+                self.multi_bot_slots = vec![BotKind::Master4399, BotKind::Sniper, BotKind::Rusher];
+                self.multi_slot_teams[0] = 0;
+                self.multi_slot_teams[1] = 1;
+                self.multi_slot_teams[2] = 1;
+                self.multi_slot_teams[3] = 1;
+                self.multi_large_maze = true;
+                self.sandbox_feedback = Some("已填充 1v3首领 (红1 vs 蓝3)，点击下方开始！".to_string());
+                MenuEvent::Consumed
+            }
+            HitTarget::MultiPreset4v4Legion => {
+                self.multi_mode = MultiMode::CustomTeams;
+                self.multi_bot_slots = vec![
+                    BotKind::Master4399,
+                    BotKind::Laika,
+                    BotKind::Laika,
+                    BotKind::Sniper,
+                    BotKind::Rusher,
+                    BotKind::Laika,
+                    BotKind::Laika,
+                ];
+                for i in 0..4 {
+                    self.multi_slot_teams[i] = 0;
+                }
+                for i in 4..8 {
+                    self.multi_slot_teams[i] = 1;
+                }
+                self.multi_large_maze = true;
+                self.sandbox_feedback = Some("已填充 4v4军团 (8P 团队战)，点击下方开始！".to_string());
+                MenuEvent::Consumed
+            }
+            HitTarget::MultiPreset8v8Epic => {
+                self.apply_preset_8v8();
+                MenuEvent::Consumed
+            }
+            HitTarget::MultiPreset16pFfa => {
+                self.apply_preset_16p_ffa();
+                MenuEvent::Consumed
             }
             HitTarget::SandboxWeapon(weapon) => {
                 self.sandbox_feedback = Some(format!("已赋予 P1: {}", weapon.name()));
@@ -1364,12 +1631,22 @@ impl MenuOverlayState {
         if self.round_start?.0 != snapshot.round_number() || !snapshot.phase().frozen() {
             return None;
         }
-        let mut survivors = snapshot.tanks().iter().filter(|tank| tank.alive);
-        match (survivors.next(), survivors.next()) {
-            (Some(tank), None) => Some(RoundSummary::Winner(tank.id)),
-            (None, _) => Some(RoundSummary::Draw),
-            _ => None,
+        let alive: Vec<_> = snapshot.tanks().iter().filter(|tank| tank.alive).collect();
+        if alive.is_empty() {
+            return Some(RoundSummary::Draw);
         }
+        if alive.len() == 1 {
+            return Some(RoundSummary::Winner(alive[0].id));
+        }
+        if let Some(first_team) = snapshot.team_of(alive[0].id) {
+            if alive
+                .iter()
+                .all(|t| snapshot.team_of(t.id) == Some(first_team))
+            {
+                return Some(RoundSummary::Winner(alive[0].id));
+            }
+        }
+        None
     }
 
     fn tag_opacity(&self, snapshot: &RenderSnapshot) -> u8 {
@@ -1386,6 +1663,11 @@ impl MenuOverlayState {
     }
 
     fn winner_label(&self, id: TankId) -> String {
+        if let Some(ref teams) = self.active_custom_teams {
+            if let Some(&tid) = teams.get(id) {
+                return format!("{}获胜", team_name_cn(tid));
+            }
+        }
         if self.active_team_2v2 {
             if id < 2 {
                 "红队获胜".to_string()
@@ -1727,41 +2009,73 @@ const DUEL_LARGE_MAZE: Area = Area::new(588.0, 372.0, 140.0, 30.0);
 const DUEL_START_BTN: Area = Area::new(20.0, 438.0, 186.0, 44.0);
 const RESUME_BTN: Area = Area::new(218.0, 438.0, 134.0, 44.0);
 
-// Tab 2: Multi / Brawl
-const MULTI_MODE_FFA: Area = Area::new(20.0, 68.0, 122.0, 28.0);
-const MULTI_MODE_2V2: Area = Area::new(148.0, 68.0, 100.0, 28.0);
-const MULTI_ADD_BTN: Area = Area::new(260.0, 68.0, 78.0, 28.0);
-const MULTI_DEL_BTN: Area = Area::new(344.0, 68.0, 78.0, 28.0);
-const MULTI_BRAWL_CHK: Area = Area::new(452.0, 68.0, 106.0, 28.0);
-const MULTI_MAZE_CHK: Area = Area::new(566.0, 68.0, 116.0, 28.0);
+// Tab 2: Multi / Brawl (2..=16 players + 3-way FFA / 2v2 / Custom Teams)
+const MULTI_MODE_FFA: Area = Area::new(20.0, 62.0, 88.0, 26.0);
+const MULTI_MODE_2V2: Area = Area::new(113.0, 62.0, 74.0, 26.0);
+const MULTI_MODE_CUSTOM: Area = Area::new(192.0, 62.0, 86.0, 26.0);
+const MULTI_ADD_BTN: Area = Area::new(286.0, 62.0, 64.0, 26.0);
+const MULTI_DEL_BTN: Area = Area::new(355.0, 62.0, 64.0, 26.0);
+const MULTI_ADD4_BTN: Area = Area::new(424.0, 62.0, 34.0, 26.0);
+const MULTI_BRAWL_CHK: Area = Area::new(466.0, 62.0, 92.0, 26.0);
+const MULTI_MAZE_CHK: Area = Area::new(563.0, 62.0, 114.0, 26.0);
+const MULTI_COUNT_PILL: Area = Area::new(682.0, 62.0, 58.0, 26.0);
 
-fn multi_slot_card(slot_idx: usize) -> Area {
-    let col = (slot_idx % 3) as f32;
-    let row = (slot_idx / 3) as f32;
-    Area::new(20.0 + col * 244.0, 108.0 + row * 74.0, 232.0, 64.0)
+fn multi_slot_card(slot_idx: usize, total_players: usize) -> Area {
+    if total_players <= 6 {
+        // 3 columns × 2 rows (spacious)
+        let col = (slot_idx % 3) as f32;
+        let row = (slot_idx / 3) as f32;
+        Area::new(20.0 + col * 244.0, 96.0 + row * 82.0, 232.0, 72.0)
+    } else if total_players <= 12 {
+        // 4 columns × 3 rows (compact)
+        let col = (slot_idx % 4) as f32;
+        let row = (slot_idx / 4) as f32;
+        Area::new(20.0 + col * 182.0, 96.0 + row * 54.0, 174.0, 48.0)
+    } else {
+        // 4 columns × 4 rows (ultra-crisp 13..=16)
+        let col = (slot_idx % 4) as f32;
+        let row = (slot_idx / 4) as f32;
+        Area::new(20.0 + col * 182.0, 96.0 + row * 41.0, 174.0, 36.0)
+    }
 }
 
-const MULTI_PRESET_BAR: Area = Area::new(20.0, 260.0, 720.0, 44.0);
-const MULTI_PRESETS: [(HitTarget, Area); 5] = [
-    (HitTarget::MultiPreset2pLocal, Area::new(98.0, 269.0, 180.0, 26.0)),
-    (HitTarget::MultiPreset3Laika, Area::new(286.0, 269.0, 104.0, 26.0)),
-    (HitTarget::MultiPreset4pAllstar, Area::new(398.0, 269.0, 104.0, 26.0)),
-    (HitTarget::MultiPreset2v2Elite, Area::new(510.0, 269.0, 100.0, 26.0)),
-    (HitTarget::MultiPreset3v3Large, Area::new(618.0, 269.0, 112.0, 26.0)),
+fn multi_slot_team_pill(slot_idx: usize, total_players: usize) -> Area {
+    let card = multi_slot_card(slot_idx, total_players);
+    if total_players <= 6 {
+        Area::new(card.x + card.w - 64.0, card.y + 10.0, 54.0, 22.0)
+    } else if total_players <= 12 {
+        Area::new(card.x + card.w - 50.0, card.y + 6.0, 44.0, 20.0)
+    } else {
+        Area::new(card.x + card.w - 48.0, card.y + 6.0, 42.0, 24.0)
+    }
+}
+
+const MULTI_PRESET_BAR: Area = Area::new(20.0, 262.0, 720.0, 64.0);
+const MULTI_PRESETS: [(HitTarget, Area); 8] = [
+    // Row 1: Classic & Team favorites
+    (HitTarget::MultiPreset2pLocal, Area::new(108.0, 268.0, 150.0, 24.0)),
+    (HitTarget::MultiPreset4pAllstar, Area::new(265.0, 268.0, 150.0, 24.0)),
+    (HitTarget::MultiPreset2v2Elite, Area::new(422.0, 268.0, 150.0, 24.0)),
+    (HitTarget::MultiPreset3v3Large, Area::new(579.0, 268.0, 150.0, 24.0)),
+    // Row 2: Custom Teams & 16-Player Epic presets
+    (HitTarget::MultiPreset1v3Boss, Area::new(108.0, 296.0, 150.0, 24.0)),
+    (HitTarget::MultiPreset4v4Legion, Area::new(265.0, 296.0, 150.0, 24.0)),
+    (HitTarget::MultiPreset8v8Epic, Area::new(422.0, 296.0, 150.0, 24.0)),
+    (HitTarget::MultiPreset16pFfa, Area::new(579.0, 296.0, 150.0, 24.0)),
 ];
 
-const SANDBOX_BAR: Area = Area::new(20.0, 314.0, 720.0, 108.0);
+const SANDBOX_BAR: Area = Area::new(20.0, 332.0, 720.0, 96.0);
 const SANDBOX_PILLS: [(HitTarget, Area); 10] = [
-    (HitTarget::SandboxWeapon(WeaponKind::DeathRay), Area::new(32.0, 348.0, 132.0, 28.0)),
-    (HitTarget::SandboxWeapon(WeaponKind::Laser), Area::new(173.0, 348.0, 132.0, 28.0)),
-    (HitTarget::SandboxWeapon(WeaponKind::Frag), Area::new(314.0, 348.0, 132.0, 28.0)),
-    (HitTarget::SandboxWeapon(WeaponKind::Gatling), Area::new(455.0, 348.0, 132.0, 28.0)),
-    (HitTarget::SandboxWeapon(WeaponKind::Homing), Area::new(596.0, 348.0, 132.0, 28.0)),
-    (HitTarget::SandboxWeapon(WeaponKind::RcMissile), Area::new(32.0, 384.0, 132.0, 28.0)),
-    (HitTarget::SandboxWeapon(WeaponKind::Mine), Area::new(173.0, 384.0, 132.0, 28.0)),
-    (HitTarget::SandboxEquip(EquipmentKind::Shield), Area::new(314.0, 384.0, 132.0, 28.0)),
-    (HitTarget::SandboxEquip(EquipmentKind::ElToro), Area::new(455.0, 384.0, 132.0, 28.0)),
-    (HitTarget::SandboxCrate, Area::new(596.0, 384.0, 132.0, 28.0)),
+    (HitTarget::SandboxWeapon(WeaponKind::DeathRay), Area::new(32.0, 360.0, 132.0, 26.0)),
+    (HitTarget::SandboxWeapon(WeaponKind::Laser), Area::new(173.0, 360.0, 132.0, 26.0)),
+    (HitTarget::SandboxWeapon(WeaponKind::Frag), Area::new(314.0, 360.0, 132.0, 26.0)),
+    (HitTarget::SandboxWeapon(WeaponKind::Gatling), Area::new(455.0, 360.0, 132.0, 26.0)),
+    (HitTarget::SandboxWeapon(WeaponKind::Homing), Area::new(596.0, 360.0, 132.0, 26.0)),
+    (HitTarget::SandboxWeapon(WeaponKind::RcMissile), Area::new(32.0, 392.0, 132.0, 26.0)),
+    (HitTarget::SandboxWeapon(WeaponKind::Mine), Area::new(173.0, 392.0, 132.0, 26.0)),
+    (HitTarget::SandboxEquip(EquipmentKind::Shield), Area::new(314.0, 392.0, 132.0, 26.0)),
+    (HitTarget::SandboxEquip(EquipmentKind::ElToro), Area::new(455.0, 392.0, 132.0, 26.0)),
+    (HitTarget::SandboxCrate, Area::new(596.0, 392.0, 132.0, 26.0)),
 ];
 
 // Tab 3: Settings
@@ -2329,26 +2643,34 @@ impl<'a> MenuPainter<'a> {
     }
 
     // ------------------------------------------------------------------------
-    // Tab 2: 多人/乱斗
+    // Tab 2: 多人/乱斗 (2..=16人 + 自由混战 / 2v2 / 自定义分队)
     // ------------------------------------------------------------------------
     fn draw_tab_multi(&mut self, state: &MenuOverlayState) {
         self.draw_toggle_pill(
             MULTI_MODE_FFA,
-            "自由混战 (FFA)",
-            !state.multi_team_2v2,
+            "自由混战",
+            state.multi_mode == MultiMode::Ffa,
             RED_4399,
             state.hovered == Some(HitTarget::MultiModeFfa),
         );
         self.draw_toggle_pill(
             MULTI_MODE_2V2,
-            "2v2 团队战",
-            state.multi_team_2v2,
+            "2v2团队",
+            state.multi_mode == MultiMode::Team2v2,
             BLUE_4399,
             state.hovered == Some(HitTarget::MultiMode2v2),
         );
+        self.draw_toggle_pill(
+            MULTI_MODE_CUSTOM,
+            "自定义分队",
+            state.multi_mode == MultiMode::CustomTeams,
+            0x19A832,
+            state.hovered == Some(HitTarget::MultiModeCustom),
+        );
 
-        if !state.multi_team_2v2 {
-            let can_add = state.multi_bot_slots.len() < 5;
+        let max_bots = tank_core::MAX_TANKS - 1;
+        if state.multi_mode != MultiMode::Team2v2 {
+            let can_add = state.multi_bot_slots.len() < max_bots;
             let can_del = state.multi_bot_slots.len() > 1;
             self.draw_small_btn(
                 MULTI_ADD_BTN,
@@ -2362,163 +2684,249 @@ impl<'a> MenuPainter<'a> {
                 can_del,
                 state.hovered == Some(HitTarget::MultiRemoveBot),
             );
+            self.draw_small_btn(
+                MULTI_ADD4_BTN,
+                "+4",
+                can_add,
+                state.hovered == Some(HitTarget::MultiAddFour),
+            );
         }
 
+        let total_players = state.multi_total_players();
         self.draw_checkbox_pill(
             MULTI_BRAWL_CHK,
             "护盾乱斗",
             state.multi_brawl,
             state.hovered == Some(HitTarget::MultiBrawl),
         );
+        let maze_label = if total_players >= 13 {
+            "14×9超大"
+        } else if total_players >= 9 {
+            "12×8大迷宫"
+        } else {
+            "10×7大迷宫"
+        };
         self.draw_checkbox_pill(
             MULTI_MAZE_CHK,
-            "10×7大迷宫",
-            state.multi_large_maze,
+            maze_label,
+            state.multi_large_maze || total_players >= 9,
             state.hovered == Some(HitTarget::MultiLargeMaze),
         );
 
-        let total_players = if state.multi_team_2v2 {
-            4
+        let count_text = if state.multi_mode == MultiMode::CustomTeams {
+            let (teams, _) = state.custom_teams_for_count(total_players);
+            let ratio = MenuOverlayState::custom_teams_ratio_tag(&teams);
+            if ratio.len() <= 5 {
+                ratio
+            } else {
+                format!("{total_players}人")
+            }
         } else {
-            state.multi_bot_slots.len().clamp(1, 5) + 1
+            format!("{total_players}人")
         };
-        let count_pill = Area::new(690.0, 68.0, 50.0, 28.0);
-        self.rounded_box(count_pill, 6.0, DARK_PILL, 255, DARK_PILL, 1.0);
-        self.text_centered(count_pill.center(), 11.5, true, &format!("{total_players}人"), CARD_WHITE);
+        self.rounded_box(MULTI_COUNT_PILL, 6.0, DARK_PILL, 255, DARK_PILL, 1.0);
+        self.text_centered(MULTI_COUNT_PILL.center(), 11.0, true, &count_text, CARD_WHITE);
 
-        // Slot 0: Human P1
-        let p1_card = multi_slot_card(0);
-        self.rounded_box(p1_card, 8.0, RED_TINT, 255, RED_SOFT_BORDER, 1.4);
-        self.circle((p1_card.x + 16.0, p1_card.y + 20.0), 5.0, RED_4399);
-        self.text_left((p1_card.x + 27.0, p1_card.y + 20.0), 12.5, true, "P1 · 玩家 1", TEXT_PRIMARY);
-        let p1_tag = if state.multi_team_2v2 { "红队 主控" } else { "人类主控" };
-        self.draw_inline_badge(
-            p1_card.x + p1_card.w - 66.0,
-            p1_card.y + 11.0,
-            56.0,
-            18.0,
-            p1_tag,
-            0xFFE4E2,
-            RED_4399,
-        );
-        self.text_left(
-            (p1_card.x + 12.0, p1_card.y + 46.0),
-            11.0,
-            false,
-            "WASD 移动 · 空格 / Q 开火",
-            RED_DARK,
-        );
+        // Responsive Roster Grid (<=6: 3x2 spacious, 7..=12: 4x3 compact, 13..=16: 4x4 ultra-crisp)
+        for slot_idx in 0..total_players {
+            let card = multi_slot_card(slot_idx, total_players);
+            let is_p1 = slot_idx == 0;
+            let bot = (!is_p1).then(|| {
+                state
+                    .multi_bot_slots
+                    .get(slot_idx - 1)
+                    .copied()
+                    .unwrap_or(BotKind::Laika)
+            });
+            let card_hovered = !is_p1 && state.hovered == Some(HitTarget::MultiSlotCycle(slot_idx - 1));
+            let team_hovered = state.multi_mode == MultiMode::CustomTeams
+                && state.hovered == Some(HitTarget::MultiSlotTeamCycle(slot_idx));
 
-        // Bot Slots (1..total)
-        let bot_count = total_players - 1;
-        for bot_idx in 0..bot_count {
-            let slot_idx = bot_idx + 1;
-            let bot = state
-                .multi_bot_slots
-                .get(bot_idx)
-                .copied()
-                .unwrap_or(BotKind::Laika);
-            let card = multi_slot_card(slot_idx);
-            let hovered = state.hovered == Some(HitTarget::MultiSlotCycle(bot_idx));
-            let (bg, border, role_text, role_bg, role_fg, dot_color) = if state.multi_team_2v2 {
-                if slot_idx == 1 {
+            let (bg, border, dot_color, role_text, role_bg, role_fg) = match state.multi_mode {
+                MultiMode::CustomTeams => {
+                    let tid = (state.multi_slot_teams[slot_idx] % 4) as usize;
+                    let (t_name, _, t_rgb, t_tint, t_soft, _) = TEAM_META[tid];
                     (
-                        if hovered { 0xFFECEB } else { RED_TINT },
-                        if hovered { RED_4399 } else { RED_SOFT_BORDER },
-                        "红队 队友",
-                        0xFFE4E2,
-                        RED_4399,
-                        RED_4399,
-                    )
-                } else {
-                    (
-                        if hovered { 0xE6EFFF } else { BLUE_TINT },
-                        if hovered { BLUE_4399 } else { BLUE_SOFT_BORDER },
-                        "蓝队 敌方",
-                        0xE2ECFF,
-                        BLUE_4399,
-                        BLUE_4399,
+                        if card_hovered { SURFACE_HOVER } else { t_tint },
+                        if card_hovered || team_hovered { t_rgb } else { t_soft },
+                        t_rgb,
+                        t_name,
+                        t_rgb,
+                        CARD_WHITE,
                     )
                 }
-            } else {
-                (
-                    if hovered { SURFACE_HOVER } else { SURFACE_GRAY },
-                    if hovered { RED_4399 } else { BORDER_MED },
-                    "AI 对手",
-                    0xE9ECEF,
-                    TEXT_SECONDARY,
-                    SLOT_COLORS[slot_idx % SLOT_COLORS.len()],
-                )
+                MultiMode::Team2v2 => {
+                    if slot_idx < 2 {
+                        (
+                            if card_hovered { 0xFFECEB } else { RED_TINT },
+                            if card_hovered { RED_4399 } else { RED_SOFT_BORDER },
+                            RED_4399,
+                            if is_p1 { "红队 主控" } else { "红队 队友" },
+                            0xFFE4E2,
+                            RED_4399,
+                        )
+                    } else {
+                        (
+                            if card_hovered { 0xE6EFFF } else { BLUE_TINT },
+                            if card_hovered { BLUE_4399 } else { BLUE_SOFT_BORDER },
+                            BLUE_4399,
+                            "蓝队 敌方",
+                            0xE2ECFF,
+                            BLUE_4399,
+                        )
+                    }
+                }
+                MultiMode::Ffa => {
+                    if is_p1 {
+                        (RED_TINT, RED_SOFT_BORDER, RED_4399, "人类主控", 0xFFE4E2, RED_4399)
+                    } else {
+                        (
+                            if card_hovered { SURFACE_HOVER } else { SURFACE_GRAY },
+                            if card_hovered { RED_4399 } else { BORDER_MED },
+                            SLOT_COLORS[slot_idx % SLOT_COLORS.len()],
+                            "AI 对手",
+                            0xE9ECEF,
+                            TEXT_SECONDARY,
+                        )
+                    }
+                }
             };
-            self.rounded_box(card, 8.0, bg, 255, border, if hovered { 1.6 } else { 1.2 });
-            self.circle((card.x + 16.0, card.y + 20.0), 5.0, dot_color);
-            self.text_left(
-                (card.x + 27.0, card.y + 20.0),
-                12.5,
-                true,
-                &format!("P{} · {}", slot_idx + 1, bot.name()),
-                TEXT_PRIMARY,
-            );
-            self.draw_inline_badge(
-                card.x + card.w - 66.0,
-                card.y + 11.0,
-                56.0,
-                18.0,
-                role_text,
-                role_bg,
-                role_fg,
-            );
-            self.text_left(
-                (card.x + 12.0, card.y + 46.0),
-                11.0,
-                false,
-                &format!("{} · 点击切换对手", bot.title()),
-                TEXT_SECONDARY,
-            );
+
+            let radius = if total_players <= 6 { 8.0 } else { 6.0 };
+            self.rounded_box(card, radius, bg, 255, border, if card_hovered || team_hovered { 1.6 } else { 1.15 });
+
+            if total_players <= 6 {
+                self.circle((card.x + 16.0, card.y + 21.0), 5.0, dot_color);
+                let title = if let Some(b) = bot {
+                    format!("P{} · {}", slot_idx + 1, b.name())
+                } else {
+                    "P1 · 玩家 1".to_string()
+                };
+                self.text_left((card.x + 27.0, card.y + 21.0), 12.5, true, &title, TEXT_PRIMARY);
+
+                if state.multi_mode == MultiMode::CustomTeams {
+                    let pill = multi_slot_team_pill(slot_idx, total_players);
+                    self.rounded_box(pill, 5.0, role_bg, 255, if team_hovered { DARK_PILL } else { role_bg }, if team_hovered { 1.5 } else { 0.6 });
+                    self.text_centered(pill.center(), 10.5, true, role_text, role_fg);
+                } else {
+                    self.draw_inline_badge(card.x + card.w - 66.0, card.y + 12.0, 56.0, 18.0, role_text, role_bg, role_fg);
+                }
+
+                let sub = if let Some(b) = bot {
+                    if state.multi_mode == MultiMode::CustomTeams {
+                        format!("{} · 点卡片切AI · 点队标换队", b.short_name())
+                    } else {
+                        format!("{} · 点击切换对手", b.title())
+                    }
+                } else if state.multi_mode == MultiMode::CustomTeams {
+                    "WASD 移动 · 点击右上队标切换阵营".to_string()
+                } else {
+                    "WASD 移动 · 空格 / Q 开火".to_string()
+                };
+                self.text_left(
+                    (card.x + 12.0, card.y + 50.0),
+                    10.5,
+                    false,
+                    &sub,
+                    if is_p1 { RED_DARK } else { TEXT_SECONDARY },
+                );
+            } else if total_players <= 12 {
+                self.circle((card.x + 11.0, card.y + 16.0), 4.2, dot_color);
+                let title = if let Some(b) = bot {
+                    format!("B{}:{}", slot_idx + 1, b.short_name())
+                } else {
+                    "P1·玩家1".to_string()
+                };
+                self.text_left((card.x + 20.0, card.y + 16.0), 11.0, true, &title, TEXT_PRIMARY);
+
+                if state.multi_mode == MultiMode::CustomTeams {
+                    let pill = multi_slot_team_pill(slot_idx, total_players);
+                    self.rounded_box(pill, 4.5, role_bg, 255, if team_hovered { DARK_PILL } else { role_bg }, if team_hovered { 1.4 } else { 0.5 });
+                    self.text_centered(pill.center(), 10.0, true, role_text, role_fg);
+                } else {
+                    self.draw_inline_badge(card.x + card.w - 44.0, card.y + 7.0, 38.0, 16.0, if is_p1 { "主控" } else { "切AI" }, role_bg, role_fg);
+                }
+                let sub = if is_p1 {
+                    "WASD + 空格主控"
+                } else if state.multi_mode == MultiMode::CustomTeams {
+                    "点卡切AI · 点标换队"
+                } else {
+                    "点击循环切换 AI"
+                };
+                self.text_left((card.x + 10.0, card.y + 36.0), 9.5, false, sub, TEXT_SECONDARY);
+            } else {
+                // 13..=16 ultra-crisp 1-row cards
+                let cy = card.center().1;
+                self.circle((card.x + 11.0, cy), 4.0, dot_color);
+                let title = if let Some(b) = bot {
+                    format!("B{}:{}", slot_idx + 1, b.short_name())
+                } else {
+                    "P1 玩家1".to_string()
+                };
+                self.text_left((card.x + 19.0, cy), 10.8, true, &title, TEXT_PRIMARY);
+
+                if state.multi_mode == MultiMode::CustomTeams {
+                    let pill = multi_slot_team_pill(slot_idx, total_players);
+                    self.rounded_box(pill, 4.5, role_bg, 255, if team_hovered { DARK_PILL } else { role_bg }, if team_hovered { 1.5 } else { 0.5 });
+                    self.text_centered(pill.center(), 10.0, true, role_text, role_fg);
+                } else {
+                    self.draw_inline_badge(
+                        card.x + card.w - 42.0,
+                        card.y + 9.0,
+                        36.0,
+                        18.0,
+                        if is_p1 { "主控" } else { "切AI" },
+                        role_bg,
+                        role_fg,
+                    );
+                }
+            }
         }
 
-        // Quick Presets Bar
+        // Quick Presets Bar (2 clean rows of 4 buttons)
         self.rounded_box(MULTI_PRESET_BAR, 8.0, SURFACE_GRAY, 255, BORDER_LIGHT, 1.1);
-        self.text_left((30.0, 282.0), 11.5, true, "快捷阵容:", TEXT_PRIMARY);
+        self.text_left((30.0, 280.0), 11.0, true, "经典快捷:", TEXT_PRIMARY);
+        self.text_left((30.0, 308.0), 11.0, true, "分队/乱斗:", BLUE_4399);
         let preset_labels = [
-            "双人同屏 (WASD+方向键)",
-            "三Laika观战",
+            "双人同屏 (2P本地)",
             "4P全明星",
             "2v2巅峰",
             "3v3大地图",
+            "1v3首领 (红1蓝3)",
+            "4v4军团 (8P)",
+            "8v8史诗 (16P)",
+            "16人混战 (FFA)",
         ];
         for ((target, area), label) in MULTI_PRESETS.into_iter().zip(preset_labels) {
             let hovered = state.hovered == Some(target);
-            self.rounded_box(
-                area,
-                6.0,
-                if hovered { DARK_PILL } else { CARD_WHITE },
-                255,
-                if hovered { DARK_PILL } else { BORDER_MED },
-                1.0,
+            let is_epic = matches!(
+                target,
+                HitTarget::MultiPreset8v8Epic | HitTarget::MultiPreset16pFfa
             );
-            self.text_centered(
-                area.center(),
-                11.0,
-                true,
-                label,
-                if hovered { CARD_WHITE } else { TEXT_PRIMARY },
-            );
+            let (bg, border, fg) = if hovered {
+                (DARK_PILL, DARK_PILL, CARD_WHITE)
+            } else if is_epic {
+                (RED_TINT, RED_SOFT_BORDER, RED_DARK)
+            } else {
+                (CARD_WHITE, BORDER_MED, TEXT_PRIMARY)
+            };
+            self.rounded_box(area, 5.5, bg, 255, border, 1.0);
+            self.text_centered(area.center(), 10.5, true, label, fg);
         }
 
         // Sandbox Weapon / Equipment Test Strip
         self.rounded_box(SANDBOX_BAR, 8.0, SURFACE_GRAY, 255, BORDER_LIGHT, 1.1);
         self.text_left(
-            (32.0, 330.0),
-            12.0,
+            (32.0, 346.0),
+            11.5,
             true,
             "武器 / 装备实时测试 (立即赋予 P1)",
             TEXT_PRIMARY,
         );
         if let Some(ref fb) = state.sandbox_feedback {
-            self.text_right((726.0, 330.0), 11.5, true, fb, GREEN_OK);
+            self.text_right((726.0, 346.0), 11.0, true, fb, GREEN_OK);
         } else {
-            self.text_right((726.0, 330.0), 11.0, false, "点击任意按钮立即在当前战局生效", TEXT_SUBTLE);
+            self.text_right((726.0, 346.0), 10.5, false, "点击任意按钮立即在当前战局生效", TEXT_SUBTLE);
         }
 
         let sandbox_labels = [
@@ -2547,7 +2955,7 @@ impl<'a> MenuPainter<'a> {
             );
             self.text_centered(
                 area.center(),
-                12.0,
+                11.5,
                 true,
                 label,
                 if hovered { CARD_WHITE } else { base_fg },
@@ -2566,19 +2974,71 @@ impl<'a> MenuPainter<'a> {
             state.hovered == Some(HitTarget::ResumeMatch),
         );
 
-        let bot_names: Vec<&str> = state
-            .multi_bot_slots
-            .iter()
-            .take(bot_count)
-            .map(|b| b.name())
-            .collect();
-        let mode_s = if state.multi_team_2v2 {
-            "2v2 团队"
-        } else {
-            "自由混战"
+        let (summary, summary_color) = match state.multi_mode {
+            MultiMode::CustomTeams => {
+                let (teams, has_two) = state.custom_teams_for_count(total_players);
+                if !has_two {
+                    (
+                        "⚠ 当前仅1个阵营，开始时将自动分队（点击队标可改队）".to_string(),
+                        ORANGE_BRAWL,
+                    )
+                } else {
+                    let mut counts = [0usize; 4];
+                    for &t in &teams {
+                        counts[(t % 4) as usize] += 1;
+                    }
+                    let parts: Vec<String> = counts
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, &c)| c > 0)
+                        .map(|(tid, &c)| format!("{}{c}", TEAM_META[tid].1))
+                        .collect();
+                    let maze_tag = if total_players >= 13 {
+                        "14×9超大迷宫"
+                    } else if total_players >= 9 {
+                        "12×8大迷宫"
+                    } else {
+                        "10×7大迷宫"
+                    };
+                    (
+                        format!("{total_players}P 自定义分队 · {} · {maze_tag}", parts.join(" vs ")),
+                        TEXT_SECONDARY,
+                    )
+                }
+            }
+            MultiMode::Team2v2 => (
+                "4P 2v2 团队战 · 红2 vs 蓝2 · 10×7大迷宫".to_string(),
+                TEXT_SECONDARY,
+            ),
+            MultiMode::Ffa => {
+                let bot_count = total_players - 1;
+                if total_players <= 5 {
+                    let bot_names: Vec<&str> = state
+                        .multi_bot_slots
+                        .iter()
+                        .take(bot_count)
+                        .map(|b| b.name())
+                        .collect();
+                    (
+                        format!("{total_players}P 自由混战 · P1 + {}", bot_names.join(" / ")),
+                        TEXT_SECONDARY,
+                    )
+                } else {
+                    let maze_tag = if total_players >= 13 {
+                        "14×9超大迷宫"
+                    } else if total_players >= 9 {
+                        "12×8大迷宫"
+                    } else {
+                        "10×7大迷宫"
+                    };
+                    (
+                        format!("{total_players}P 自由混战 · P1 + {bot_count} AI · {maze_tag}"),
+                        TEXT_SECONDARY,
+                    )
+                }
+            }
         };
-        let summary = format!("{total_players}P {mode_s} · P1 + {}", bot_names.join(" / "));
-        self.text_left((368.0, 460.0), 12.0, true, &summary, TEXT_SECONDARY);
+        self.text_left((366.0, 460.0), 11.5, true, &summary, summary_color);
     }
 
     // ------------------------------------------------------------------------
@@ -3389,12 +3849,46 @@ mod tests {
         // Switch to Tab 2 (Multi), cycle slot 1 bot, test weapon sandbox button
         menu.open_tab(MenuTab::Multi);
         let initial_bot = menu.multi_bot_slots[0];
-        let (x, y) = to_win(multi_slot_card(1));
+        let total_now = menu.multi_total_players();
+        let (x, y) = to_win(multi_slot_card(1, total_now));
         assert_eq!(menu.click_window(x, y, win), MenuEvent::Consumed);
         assert_eq!(menu.multi_bot_slots[0], initial_bot.next());
 
         let (x, y) = to_win(SANDBOX_PILLS[0].1);
         assert_eq!(menu.click_window(x, y, win), MenuEvent::GrantWeapon(WeaponKind::DeathRay));
+
+        // Switch to CustomTeams mode, click 8v8 preset, cycle P1's team pill, and start match!
+        let (x, y) = to_win(MULTI_MODE_CUSTOM);
+        assert_eq!(menu.click_window(x, y, win), MenuEvent::Consumed);
+        assert_eq!(menu.multi_mode, MultiMode::CustomTeams);
+
+        let (_, area_8v8) = MULTI_PRESETS
+            .iter()
+            .find(|(t, _)| *t == HitTarget::MultiPreset8v8Epic)
+            .unwrap();
+        let (x, y) = to_win(*area_8v8);
+        assert_eq!(menu.click_window(x, y, win), MenuEvent::Consumed);
+        assert_eq!(menu.multi_total_players(), 16);
+        assert_eq!(menu.multi_slot_teams[0], 0);
+        assert_eq!(menu.multi_slot_teams[8], 1);
+
+        // Clicking P1's team pill cycles 0 -> 1 -> 2 -> 3 -> 0
+        let (px, py) = to_win(multi_slot_team_pill(0, 16));
+        assert_eq!(menu.click_window(px, py, win), MenuEvent::Consumed);
+        assert_eq!(menu.multi_slot_teams[0], 1);
+        assert_eq!(menu.click_window(px, py, win), MenuEvent::Consumed);
+        assert_eq!(menu.multi_slot_teams[0], 2);
+        assert_eq!(menu.click_window(px, py, win), MenuEvent::Consumed);
+        assert_eq!(menu.multi_slot_teams[0], 3);
+        assert_eq!(menu.click_window(px, py, win), MenuEvent::Consumed);
+        assert_eq!(menu.multi_slot_teams[0], 0);
+
+        // Auto-balance guard if all slots are on the same team
+        menu.multi_slot_teams = [2; 16];
+        let balanced = menu.build_multi_config();
+        let teams = balanced.custom_teams.expect("custom_teams must be set");
+        assert_eq!(teams.len(), 16);
+        assert!(teams.iter().any(|&t| t != teams[0]));
 
         // Clicking Rail Brawl when modal is closed emits ToggleBrawl
         menu.close();

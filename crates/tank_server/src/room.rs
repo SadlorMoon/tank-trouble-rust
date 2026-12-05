@@ -28,6 +28,8 @@ use crate::telemetry::{
 
 const CHECKSUM_INTERVAL_TICKS: u64 = 25;
 const CHECKSUM_RING_CAPACITY: usize = 64;
+/// Web & online server rooms remain capped at 8 tanks for low-bandwidth browser play.
+const MAX_SERVER_ROOM_TANKS: usize = 8;
 /// Keep an active match alive with zero connected humans for 120 seconds before reaping.
 const EMPTY_MATCH_IDLE_SECS: u64 = 120;
 const SUBPROCESS_BOT_TIMEOUT: Duration = Duration::from_millis(60);
@@ -391,7 +393,7 @@ impl Room {
     /// Headless helper: configure a room with 1 local human seat + `(total_tanks - 1)` ServerLaika
     /// bots and immediately start a pure-4399 match with `seed`.
     pub fn new_headless_benchmark(total_tanks: u8, seed: u64) -> Result<Self, String> {
-        let total_tanks = total_tanks.clamp(2, MAX_TANKS as u8);
+        let total_tanks = total_tanks.clamp(2, MAX_SERVER_ROOM_TANKS as u8);
         let mut room = Self::new(format!("bench-{total_tanks}p"), 25);
         room.config.max_tanks = total_tanks;
         room.seats = (0..total_tanks).map(SeatState::empty).collect();
@@ -888,7 +890,7 @@ impl Room {
                 } else {
                     raw_cfg.max_tanks
                 }
-                .clamp(2, MAX_TANKS as u8);
+                .clamp(2, MAX_SERVER_ROOM_TANKS as u8);
 
                 // Never evict an occupied external human/bot-bridge client seat when shrinking max_tanks.
                 let min_required = self
@@ -1217,9 +1219,9 @@ impl Room {
 
     fn start_match_inner(&mut self, seed: Option<u64>) -> Result<(), String> {
         let tank_count = self.seats.iter().filter(|s| s.occupied).count();
-        if !(2..=MAX_TANKS).contains(&tank_count) {
+        if !(2..=MAX_SERVER_ROOM_TANKS).contains(&tank_count) {
             return Err(format!(
-                "match requires 2..={MAX_TANKS} occupied seats, got {tank_count}"
+                "match requires 2..={MAX_SERVER_ROOM_TANKS} occupied seats, got {tank_count}"
             ));
         }
 

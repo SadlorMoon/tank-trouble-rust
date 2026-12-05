@@ -61,24 +61,33 @@ impl Sprite {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Team(usize);
 
-// Red, green, blue, Laika, orange, purple, cyan, magenta, gold, coral-red (2v2 Red #2).
+// 0..9 preserve exact classic + 8P + 2v2 indices; 10..17 extend to 16P FFA; 18 = Team Gold/Orange.
 // Each pair is the chassis and turret Color.setRGB value.
-const COLORS: [(u32, u32); 10] = [
-    (0xFF0000, 0xFF0000),
-    (0x00FF00, 0x00FF00),
-    (0x0000FF, 0x0000FF),
-    (0x262626, 0x666666),
-    (0xE67E22, 0xE67E22),
-    (0x9B30FF, 0x9B30FF),
-    (0x00B8CC, 0x00B8CC),
-    (0xE62E8A, 0xE62E8A),
-    (0xC89B00, 0xC89B00),
-    (0xFF5A2E, 0xFF5A2E),
+const COLORS: [(u32, u32); 19] = [
+    (0xFF0000, 0xFF0000), // 0: Red (P1 / Team 0)
+    (0x00FF00, 0x00FF00), // 1: Green (P2 / Team 2)
+    (0x0000FF, 0x0000FF), // 2: Blue (P3 / Team 1)
+    (0x262626, 0x666666), // 3: Laika
+    (0xE67E22, 0xE67E22), // 4: Orange (FFA slot 3)
+    (0x9B30FF, 0x9B30FF), // 5: Purple (FFA slot 4)
+    (0x00B8CC, 0x00B8CC), // 6: Cyan (FFA slot 5 / 2v2 Blue #2)
+    (0xE62E8A, 0xE62E8A), // 7: Magenta (FFA slot 6)
+    (0xC89B00, 0xC89B00), // 8: Gold (FFA slot 7)
+    (0xFF5A2E, 0xFF5A2E), // 9: Coral-Red (2v2 Red #2)
+    (0x14B896, 0x14B896), // 10: Teal (FFA slot 8)
+    (0xFF5E52, 0xFF5E52), // 11: Coral (FFA slot 9)
+    (0x4F46E5, 0x4F46E5), // 12: Indigo (FFA slot 10)
+    (0x84CC16, 0x84CC16), // 13: Lime (FFA slot 11)
+    (0x0EA5E9, 0x0EA5E9), // 14: Sky (FFA slot 12)
+    (0xE11D48, 0xE11D48), // 15: Rose (FFA slot 13)
+    (0xD97706, 0xD97706), // 16: Amber (FFA slot 14)
+    (0xC026D3, 0xC026D3), // 17: Orchid (FFA slot 15)
+    (0xE68A00, 0xE68A00), // 18: Team Gold/Orange (Team 3)
 ];
 
 impl Team {
     pub fn player(id: usize, laika: bool) -> Self {
-        Self(match (id, laika) {
+        Self(match (id % 16, laika) {
             (1, true) => 3,
             (0, _) => 0,
             (1, false) => 1,
@@ -87,8 +96,25 @@ impl Team {
             (4, _) => 5,
             (5, _) => 6,
             (6, _) => 7,
-            _ => 8,
+            (7, _) => 8,
+            (8, _) => 10,
+            (9, _) => 11,
+            (10, _) => 12,
+            (11, _) => 13,
+            (12, _) => 14,
+            (13, _) => 15,
+            (14, _) => 16,
+            _ => 17,
         })
+    }
+
+    pub fn for_team(team_id: u8) -> Self {
+        match team_id % 4 {
+            0 => Self(0),  // Red
+            1 => Self(2),  // Blue
+            2 => Self(1),  // Green
+            _ => Self(18), // Gold/Orange
+        }
     }
 
     pub fn player_for(id: usize, tank_count: usize, laika: bool) -> Self {
@@ -100,16 +126,30 @@ impl Team {
     }
 
     pub fn player_for_snapshot(id: usize, snapshot: &RenderSnapshot, laika: bool) -> Self {
-        if snapshot.is_team_2v2() {
-            match id {
+        let count = snapshot.tanks().len();
+        if snapshot.is_team_2v2()
+            && snapshot.team_of(0) == Some(0)
+            && snapshot.team_of(1) == Some(0)
+            && snapshot.team_of(2) == Some(1)
+            && snapshot.team_of(3) == Some(1)
+        {
+            return match id {
                 0 => Self(0),
                 1 => Self(9),
                 2 => Self(2),
                 _ => Self(6),
-            }
-        } else {
-            Self::player_for(id, snapshot.tanks().len(), laika)
+            };
         }
+        if count == 6
+            && (0..3).all(|i| snapshot.team_of(i) == Some(0))
+            && (3..6).all(|i| snapshot.team_of(i) == Some(1))
+        {
+            return Self::player_for(id, count, laika);
+        }
+        if let Some(team_id) = snapshot.team_of(id) {
+            return Self::for_team(team_id);
+        }
+        Self::player(id, laika)
     }
 }
 
@@ -1676,5 +1716,28 @@ mod tests {
         assert_eq!(Team::player_for_snapshot(1, &snap, true), Team(9));
         assert_eq!(Team::player_for_snapshot(2, &snap, true), Team(2));
         assert_eq!(Team::player_for_snapshot(3, &snap, true), Team(6));
+
+        // 16-player FFA palette gives 16 distinct team sprite indices
+        let teams_16p: Vec<Team> = (0..16).map(|id| Team::player(id, false)).collect();
+        for (i, a) in teams_16p.iter().enumerate() {
+            for b in &teams_16p[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+
+        // Custom 4-team battle (0=Red, 1=Blue, 2=Green, 3=Gold) maps via snapshot.team_of
+        let mut custom = tank_core::Battle::new_random_round(
+            4,
+            tank_core::BattleSettings::default(),
+            None,
+            0x4399,
+        )
+        .unwrap();
+        custom.set_custom_teams(&[0, 1, 2, 3]).unwrap();
+        let csnap = custom.snapshot();
+        assert_eq!(Team::player_for_snapshot(0, &csnap, true), Team(0));
+        assert_eq!(Team::player_for_snapshot(1, &csnap, true), Team(2));
+        assert_eq!(Team::player_for_snapshot(2, &csnap, true), Team(1));
+        assert_eq!(Team::player_for_snapshot(3, &csnap, true), Team(18));
     }
 }

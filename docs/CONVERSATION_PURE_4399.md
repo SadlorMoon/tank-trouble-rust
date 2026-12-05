@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 3072 条步骤事件）
-> 完整无截断渲染：70 轮用户输入，593 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 3122 条步骤事件）
+> 完整无截断渲染：71 轮用户输入，603 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -4912,3 +4912,66 @@ git clone --branch sdk-blackbox --single-branch https://github.com/SadlorMoon/ta
 ### Assistant #593 (2026-12-05T12:45:25Z)
 
 `tank_core`（100 项）与 `tank_arena`（6 项）测试全部通过，`--teams 0,1,1` 实测 1v2 团队战正常结算！我现在把升级后的纯黑盒引擎重新打包推送到 `sdk-blackbox` 分支并同步 `main`，随后直接拉取到你电脑的 `Desktop\tanktest\tank-sdk-blackbox`。
+
+### Assistant #594 (2026-12-05T12:45:57Z)
+
+正在完成 `sdk-blackbox`（`4c39b7c`）和 `main` 的远端推送，推送完毕马上拉到你电脑的 `Desktop\tanktest\tank-sdk-blackbox`。
+
+### Assistant #595 (2026-12-05T12:46:10Z)
+
+`sdk-blackbox`（`4c39b7c`）与 `main`（`f3282ed`）已推送完毕。我现在通过 SSH 在你电脑的 `Desktop\tanktest\tank-sdk-blackbox` 拉取单分支纯黑盒环境并做一次 `1v2 (--teams 0,1,1)` 冒烟验收。
+
+### Assistant #596 (2026-12-05T12:48:34Z)
+
+已经全部搞定并实测验证完毕！
+
+### 1. 多人对战任意编队已补齐并更新到黑盒引擎
+- 在底层 [battle.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/battle.rs)、[snapshot.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/snapshot.rs) 及 [main.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_arena/src/main.rs)、[runner.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_arena/src/runner.rs) 加入了 `--teams <T0,T1,...>` 任意自定义多人编队支持（已同步推送 `sdk-blackbox` 分支 `4c39b7c` 与 `main` 分支 `f3282ed`，`tank_core` 100 项 + `tank_arena` 6 项测试全绿）：
+  - 支持任意人数（2~8 人）任意分队，例如：
+    - **1v2**：`--teams 0,1,1`
+    - **1v3**：`--teams 0,1,1,1`
+    - **2v3**：`--teams 0,0,1,1,1`
+    - **2v2v2**：`--teams 0,0,1,1,2,2`
+    - **4v4**：`--teams 0,0,0,0,1,1,1,1`
+  - 每帧观测 `me.team` 与 `tanks[].team` 自动透出阵营 ID，内置的 `laika / master / sniper / rusher / trapper` 都会自动识别队友与敌方并按阵营结算胜负。
+
+### 2. 已拉取纯黑盒分支到你电脑的 `Desktop\tanktest\tank-sdk-blackbox`
+- 已保留你 `Desktop\tanktest` 里原有的 `tank-trouble-rust` 与 `dlltool-lld.cmd` 不动，单独用 `--branch sdk-blackbox --single-branch` 拉取到：
+  - **`%USERPROFILE%\Desktop\tanktest\tank-sdk-blackbox`**
+- 已在你电脑上实测验证通过：
+  - `git rev-list --all --count` = **`1`**（零 `main` 历史、零引擎源码、零对手源码，仅含 `.gitignore`、`README.md`、`bin/`、`docs/`、`templates/`、`tools/`）；
+  - 直接运行 `bin\tank_arena.exe --bot master --bot laika --bot sniper --teams 0,1,1 --spread-spawns --rounds 1 --seed 4399 --json` 正常打出 1v2 团队战并返回 `scores: [0, 1, 1]`。
+
+你现在可以直接把你电脑上的 `Desktop\tanktest\tank-sdk-blackbox` 文件夹打开给另一个 AI，并附上刚才那段极简提示词就能让它自由开练了！
+
+## User #71 (2026-12-05T12:50:50Z)
+
+现在也给桌面端main分支补齐16人任意人数组队，网页端8人就行
+
+### Assistant #597 (2026-12-05T12:50:54Z)
+
+我先全局排查仓库里所有依赖 `MAX_TANKS`（目前为 8）的数组、位掩码、渲染配色、迷宫尺寸以及协议边界，制定一套「核心/桌面端支持 2~16 人任意编队，网页端与联机上限稳稳保持 8 人、经典 4399 零污染」的方案。
+
+### Assistant #598 (2026-12-05T12:51:50Z)
+
+全局排查完成，整个核心架构非常干净——所有内部定长数组都统一收敛在 `tank_core::MAX_TANKS` 一个常量上。我现在先把核心 `MAX_TANKS` 提升到 **16**、把服务端/网页端房间上限稳稳锁在 **8**，接着把桌面端 16 人任意编队 UI、16 色/阵营渲染与自动大迷宫尺寸全部接通。
+
+### Assistant #599 (2026-12-05T12:52:10Z)
+
+核心 `MAX_TANKS = 16` 与服务端 8 人上限已就位，我现在同步跑核心/AI/竞技场/服务端全量测试，并推进桌面端 16 人任意编队 UI（自由混战 / 2v2 / 自定义 4 阵营分队）、16 色及阵营涂装渲染、自适应超大迷宫（最高 `14×9`）与 16 人紧凑计分条改造。
+
+### Assistant #600 (2026-12-05T12:53:03Z)
+
+核心/AI/竞技场/网络/服务端 5 个 crate 正在后台执行 `MAX_TANKS = 16` 回归测试，桌面端 16 人任意编队 UI 与 16 车渲染也已同步推进，完成后我会立刻查看 16 人菜单与 `8v8` 战场预览图并推送。
+
+### Assistant #601 (2026-12-05T12:54:25Z)
+
+`tank_core`、`tank_ai`（含全部原版 4399 黄金哈希）、`tank_arena`、`tank_net`、`tank_server` 共 **145 项测试**在 `MAX_TANKS = 16` 下已 100% 通过！正在等待桌面端 16 人任意编队 UI/渲染编译与预览图生成完成。
+
+### Assistant #602 (2026-12-05T13:09:49Z)
+
+桌面端 16 人任意编队 UI、16 色/4 阵营涂装、自适应 `14×9` 超大迷宫和 16 人计分条已全部编完并通过全部 131 项桌面端测试（零警告）！我现在查看生成的两张 `1280×720` 视觉预览图（16 人 `8v8` 菜单与实战画面），并顺手把 `tank_arena.exe` Release 也更新到 16 人版本。
+
+### Assistant #603 (2026-12-05T13:10:18Z)
+
+两张 16 人 `8v8` 预览图视觉验收非常惊艳：4×4 共 16 张编队卡片与红/蓝/绿/黄点击切队标签整齐无溢出，`14×9` 超大迷宫里 16 辆车、半透明阵营护盾与底部阵营存活/得分 HUD 清爽利落。等 `tank_arena.exe` 编译完立刻同步对话记录并推送到 `main`。

@@ -34,8 +34,8 @@ use crate::bot_pool::{AsyncBotPool, DesktopBotSpec};
 use crate::input::{KeyEvents, Keyboard};
 use crate::interpolate::Snapshots;
 use crate::menus::{
-    resolve_bot_script, BotKind, GameMode, MatchConfig, MenuEvent, MenuKey, MenuOverlayState,
-    RuntimeUiState, SlotController,
+    resolve_bot_script, team_color_rgb, BotKind, GameMode, MatchConfig, MenuEvent, MenuKey,
+    MenuOverlayState, RuntimeUiState, SlotController,
 };
 use crate::net_client::{merge_p1_online_input, NetConfig, NetEvent, NetSession, NetTransport};
 use crate::render::{Frame, HEIGHT, WIDTH};
@@ -225,8 +225,9 @@ fn find_python_interpreter() -> Option<&'static str> {
     })
 }
 
-const INTERACTIVE_SLOT_COLORS: [u32; 8] = [
-    0xE61919, 0x19A819, 0x1A53FF, 0xE66A00, 0x8B2FC9, 0x0D9488, 0xDB2777, 0x4B5563,
+const INTERACTIVE_SLOT_COLORS: [u32; 16] = [
+    0xE61919, 0x19A819, 0x1A53FF, 0xE67E22, 0x9B30FF, 0x00B8CC, 0xE62E8A, 0xC89B00,
+    0x14B896, 0xFF5E52, 0x4F46E5, 0x84CC16, 0x0EA5E9, 0xE11D48, 0xD97706, 0xC026D3,
 ];
 
 /// 桌面端交互主循环的统一阵容调度器：支持本地人类、内置 Rust Laika 与后台异步 Python Bot。
@@ -252,7 +253,9 @@ impl InteractiveRoster {
         let mut bot_pool = AsyncBotPool::new(count, timeout);
 
         for (slot, &ctrl) in config.slots.iter().enumerate() {
-            let color = if config.team_2v2 {
+            let color = if let Some(tid) = config.custom_teams.as_ref().and_then(|t| t.get(slot)).copied() {
+                team_color_rgb(tid)
+            } else if config.team_2v2 {
                 if slot < 2 { 0xE61919 } else { 0x1A53FF }
             } else if config.team_3v3 {
                 if slot < 3 { 0xE61919 } else { 0x1A53FF }
@@ -395,24 +398,39 @@ fn build_battle_for_match(
     let tank_count = cfg.slots.len().clamp(2, MAX_TANKS);
     let crates = prefs.crate_settings(cfg.brawl);
     let options = prefs.battle_settings().with_crates(crates);
+    let has_custom = cfg.custom_teams.is_some();
     let maze = fixed_maze_override.or_else(|| {
-        if cfg.team_3v3 {
+        if tank_count >= 13 {
+            Some(mega_maze_14x9())
+        } else if tank_count >= 9 {
+            Some(big_maze_12x8())
+        } else if cfg.team_3v3 {
             Some(large_maze_options(seed))
-        } else if cfg.large_maze || cfg.team_2v2 || tank_count >= 4 {
+        } else if cfg.large_maze || cfg.team_2v2 || has_custom || tank_count >= 4 {
             Some(brawl_large_maze())
         } else {
             None
         }
     });
-    let spread = cfg.large_maze || cfg.team_2v2 || cfg.team_3v3 || cfg.brawl || tank_count >= 4;
+    let spread = cfg.large_maze
+        || cfg.team_2v2
+        || cfg.team_3v3
+        || has_custom
+        || cfg.brawl
+        || tank_count >= 4;
     let mut battle = Battle::new_configured_round(
         tank_count,
         options,
         maze,
         seed,
         spread,
-        cfg.team_2v2,
+        cfg.team_2v2 && !has_custom,
     )?;
+    if let Some(ref teams) = cfg.custom_teams {
+        if teams.len() == tank_count {
+            let _ = battle.set_custom_teams(teams);
+        }
+    }
     prefs.configure_new_round(&mut battle, seed);
     Ok(battle)
 }
@@ -434,11 +452,27 @@ fn brawl_large_maze() -> MazeOptions {
     }
 }
 
+fn big_maze_12x8() -> MazeOptions {
+    MazeOptions {
+        width: 12,
+        height: 8,
+        open_dead_ends: true,
+    }
+}
+
+fn mega_maze_14x9() -> MazeOptions {
+    MazeOptions {
+        width: 14,
+        height: 9,
+        open_dead_ends: true,
+    }
+}
+
 fn parse_maze_dimensions(spec: &str) -> Option<MazeOptions> {
     let (w_str, h_str) = spec.split_once('x').or_else(|| spec.split_once('X'))?;
     let width = w_str.trim().parse::<u32>().ok()?;
     let height = h_str.trim().parse::<u32>().ok()?;
-    if (4..=12).contains(&width) && (4..=9).contains(&height) {
+    if (4..=16).contains(&width) && (4..=12).contains(&height) {
         Some(MazeOptions {
             width,
             height,
@@ -447,6 +481,24 @@ fn parse_maze_dimensions(spec: &str) -> Option<MazeOptions> {
     } else {
         None
     }
+}
+
+fn parse_custom_teams(spec: &str) -> Option<Vec<u8>> {
+    let teams: Vec<u8> = spec
+        .split(',')
+        .map(|part| part.trim().parse::<u8>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if !(2..=MAX_TANKS).contains(&teams.len()) {
+        return None;
+    }
+    if teams.iter().any(|&t| t > 3) {
+        return None;
+    }
+    let first = teams[0];
+    if teams.iter().all(|&t| t == first) {
+        return None;
+    }
+    Some(teams)
 }
 
 struct RoundRules {
@@ -548,6 +600,7 @@ struct LaunchConfig {
     classic_ai_pool: bool,
     is_3v3: bool,
     team_2v2: bool,
+    custom_teams: Option<Vec<u8>>,
     fixed_maze: Option<MazeOptions>,
     spread_spawns: bool,
     brawl: bool,
@@ -615,6 +668,7 @@ where
         classic_ai_pool: false,
         is_3v3: false,
         team_2v2: false,
+        custom_teams: None,
         fixed_maze: None,
         spread_spawns: false,
         brawl: false,
@@ -641,6 +695,16 @@ where
             cfg.is_3v3 = true;
         } else if s == "--2v2" || s == "--team-2v2" {
             cfg.team_2v2 = true;
+        } else if s == "--teams" {
+            if let Some(val) = iter.next() {
+                if let Some(teams) = parse_custom_teams(val.as_ref()) {
+                    cfg.custom_teams = Some(teams);
+                }
+            }
+        } else if let Some(val) = s.strip_prefix("--teams=") {
+            if let Some(teams) = parse_custom_teams(val) {
+                cfg.custom_teams = Some(teams);
+            }
         } else if s == "--spread-spawns" {
             cfg.spread_spawns = true;
         } else if s == "--maze" {
@@ -894,6 +958,14 @@ impl OnlineBotDriver {
             DesktopBotSpec::Arena(BotSpec::Command(cmd)) => {
                 let mut pool = AsyncBotPool::new(1, timeout);
                 pool.spawn_slot(0, cmd)?;
+                Ok(Self::Subprocess(pool))
+            }
+            DesktopBotSpec::Arena(
+                BotSpec::Master | BotSpec::Sniper | BotSpec::Rusher | BotSpec::Trapper,
+            ) => {
+                let kind = spec.embedded_kind().expect("embedded bot kind");
+                let mut pool = AsyncBotPool::new(1, timeout);
+                pool.spawn_embedded_slot(0, kind)?;
                 Ok(Self::Subprocess(pool))
             }
             DesktopBotSpec::Arena(BotSpec::Laika) => Ok(Self::Laika(None)),
@@ -1663,7 +1735,11 @@ fn save_recorded_replay(
 }
 
 fn prepare_cricket_launch(mut launch: LaunchConfig) -> LaunchConfig {
-    if launch.team_2v2 && launch.bots.len() < 4 {
+    if let Some(ref teams) = launch.custom_teams {
+        while launch.bots.len() < teams.len() {
+            launch.bots.push(DesktopBotSpec::Arena(BotSpec::Laika));
+        }
+    } else if launch.team_2v2 && launch.bots.len() < 4 {
         while launch.bots.len() < 4 {
             launch.bots.push(DesktopBotSpec::Arena(BotSpec::Laika));
         }
@@ -1675,11 +1751,20 @@ fn cricket_round_policy(
     launch: &LaunchConfig,
     tank_count: usize,
 ) -> (Option<MazeOptions>, bool, bool) {
-    let team_2v2 = launch.team_2v2 && tank_count == 4;
-    let auto_large = launch.brawl || team_2v2 || tank_count >= 4;
-    let fixed_maze = launch
-        .fixed_maze
-        .or_else(|| auto_large.then(brawl_large_maze));
+    let has_custom = launch.custom_teams.is_some();
+    let team_2v2 = launch.team_2v2 && !has_custom && tank_count == 4;
+    let auto_large = launch.brawl || team_2v2 || has_custom || tank_count >= 4;
+    let fixed_maze = launch.fixed_maze.or_else(|| {
+        if tank_count >= 13 {
+            Some(mega_maze_14x9())
+        } else if tank_count >= 9 {
+            Some(big_maze_12x8())
+        } else if auto_large {
+            Some(brawl_large_maze())
+        } else {
+            None
+        }
+    });
     let spread_spawns = launch.spread_spawns || auto_large;
     (fixed_maze, spread_spawns, team_2v2)
 }
@@ -1711,6 +1796,11 @@ fn run_cricket(launch: LaunchConfig, default_seed: u64) -> Result<(), Box<dyn Er
         spread_spawns,
         team_2v2,
     )?;
+    if let Some(ref teams) = launch.custom_teams {
+        if teams.len() == tank_count {
+            let _ = battle.set_custom_teams(teams);
+        }
+    }
     let mut rules = RoundRules::new(round_seed.rotate_left(1));
     rules.randomized = launch.brawl;
     rules.start_round(&mut battle);
@@ -1878,6 +1968,11 @@ fn run_cricket(launch: LaunchConfig, default_seed: u64) -> Result<(), Box<dyn Er
                 spread_spawns,
                 team_2v2,
             )?;
+            if let Some(ref teams) = launch.custom_teams {
+                if teams.len() == tank_count {
+                    let _ = battle.set_custom_teams(teams);
+                }
+            }
             rules.start_round(&mut battle);
             for (slot, bot_opt) in laika_bots.iter_mut().enumerate() {
                 if bot_opt.is_some() {
@@ -1960,7 +2055,13 @@ fn run_cricket(launch: LaunchConfig, default_seed: u64) -> Result<(), Box<dyn Er
                             DesktopBotSpec::Arena(BotSpec::Dummy) => {
                                 inputs[slot] = TankInput::default();
                             }
-                            DesktopBotSpec::Arena(BotSpec::Command(_)) => {
+                            DesktopBotSpec::Arena(
+                                BotSpec::Command(_)
+                                | BotSpec::Master
+                                | BotSpec::Sniper
+                                | BotSpec::Rusher
+                                | BotSpec::Trapper,
+                            ) => {
                                 // Strictly non-blocking 0ms poll so 60/90/120Hz never stalls!
                                 let (inp, thought) = bot_pool.poll_action(slot);
                                 inputs[slot] = inp;
@@ -2120,7 +2221,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             bot_timeout,
         );
     }
-    if !launch.bots.is_empty() || launch.team_2v2 {
+    if !launch.bots.is_empty() || launch.team_2v2 || launch.custom_teams.is_some() {
         return run_cricket(prepare_cricket_launch(launch), default_seed);
     }
     let mut match_seed = launch.seed.unwrap_or(default_seed);
@@ -2187,6 +2288,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         roster.names.clone(),
         roster.colors.clone(),
         roster.config.team_2v2,
+        roster.config.custom_teams.clone(),
         snapshots.current(),
     );
     let mut overlay = SpectatorOverlay::new(
@@ -2557,6 +2659,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                         }
                     } else {
                         battle.restart_round()?;
+                        if let Some(ref teams) = roster.config.custom_teams {
+                            if teams.len() == battle.tanks().len() {
+                                let _ = battle.set_custom_teams(teams);
+                            }
+                        }
                         menu.preferences()
                             .configure_new_round(&mut battle, match_seed);
                         rules.start_round(&mut battle);
@@ -2609,6 +2716,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         roster.names.clone(),
                         roster.colors.clone(),
                         roster.config.team_2v2,
+                        roster.config.custom_teams.clone(),
                         snapshots.current(),
                     );
                     overlay.set_names(roster.names.clone());
@@ -3841,5 +3949,168 @@ mod tests {
         let out_tab2 = scratch_dir.join("desktop_menu_tab2_preview.png");
         frame.save_png(&out_tab2).unwrap();
         assert!(out_tab2.is_file());
+    }
+
+    #[test]
+    fn sixteen_player_custom_teams_cli_maze_policy_and_preview_pngs() {
+        use crate::interpolate::RenderFrame;
+        use crate::menus::MenuTab;
+
+        // 1. CLI --teams parsing & auto mega-maze policy (9..=12 -> 12x8, 13..=16 -> 14x9)
+        let teams_8v8_str = "0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1";
+        let cli = parse_launch_config(["tank_debug_app", "--teams", teams_8v8_str, "--brawl"]);
+        assert_eq!(
+            cli.custom_teams,
+            Some(vec![0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1])
+        );
+        let prepared = prepare_cricket_launch(cli);
+        assert_eq!(prepared.bots.len(), 16);
+        let (maze16, spread16, is2v2_16) = cricket_round_policy(&prepared, 16);
+        assert_eq!(maze16, Some(mega_maze_14x9()));
+        assert!(spread16);
+        assert!(!is2v2_16);
+
+        let cli10 = parse_launch_config(["tank_debug_app", "--teams=0,0,0,0,0,1,1,1,1,1"]);
+        let (maze10, spread10, _) = cricket_round_policy(&cli10, 10);
+        assert_eq!(maze10, Some(big_maze_12x8()));
+        assert!(spread10);
+
+        // Invalid single-team spec is cleanly rejected
+        let single_team = parse_launch_config(["tank_debug_app", "--teams=0,0,0,0"]);
+        assert_eq!(single_team.custom_teams, None);
+
+        // 2. Build 16-player 8v8 Custom Team battle via Menu preset
+        let mut menu = MenuOverlayState::default();
+        menu.open_tab(MenuTab::Multi);
+        menu.apply_preset_8v8();
+        let cfg = menu.build_multi_config();
+        assert_eq!(cfg.slots.len(), 16);
+        assert_eq!(
+            cfg.custom_teams.as_deref(),
+            Some(&[0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1][..])
+        );
+
+        let mut battle = build_battle_for_match(menu.preferences(), &cfg, None, 0x1688).unwrap();
+        assert_eq!(battle.tanks().len(), 16);
+        assert_eq!(battle.maze().dimensions(), (14, 9));
+        let snap0 = battle.snapshot();
+        for i in 0..8 {
+            assert_eq!(snap0.team_of(i), Some(0));
+        }
+        for i in 8..16 {
+            assert_eq!(snap0.team_of(i), Some(1));
+        }
+
+        // Advance a few ticks with Laika bots so tanks move & fire on the live 14x9 battlefield
+        let mut bots: Vec<LaikaBot> = (0..16)
+            .map(|id| LaikaBot::new(id, BattleSettings::default()).with_round_start_seed(0x1688))
+            .collect();
+        battle.set_brawl_shield(true);
+        for id in [0usize, 2, 8, 10] {
+            battle.set_equipment(id, Some(EquipmentKind::Shield));
+        }
+        battle.debug_set_weapon(0, WeaponKind::Laser);
+        battle.debug_set_weapon(8, WeaponKind::Frag);
+        battle.debug_spawn_crate();
+        battle.debug_spawn_crate();
+
+        for _ in 0..18 {
+            let cur = battle.snapshot();
+            let vis = cur.visible_for(None);
+            let threats = WorldThreats::from_snapshot(battle.maze(), &vis);
+            let inputs: Vec<TankInput> = bots
+                .iter_mut()
+                .map(|b| b.decide_snapshot_with_threats(battle.maze(), &vis, &threats))
+                .collect();
+            battle.step(&inputs).unwrap();
+        }
+        let live_snap = battle.snapshot();
+
+        let names: Vec<String> = (0..16)
+            .map(|i| match i {
+                0 => "玩家 1".to_string(),
+                1 => "Master4399".to_string(),
+                2 => "Sniper".to_string(),
+                8 => "Rusher".to_string(),
+                9 => "Trapper".to_string(),
+                _ => format!("Laika {}", i + 1),
+            })
+            .collect();
+        let mut overlay = SpectatorOverlay::new(names.clone(), true);
+        overlay.label_mode = LabelMode::FloatingTranslucent;
+        overlay.set_thought(1, Some("激光预判封路".to_string()));
+        overlay.set_thought(8, Some("强攻破防!".to_string()));
+
+        let scratch_dir = PathBuf::from(
+            r"C:\Users\Administrator\.gemini\antigravity\brain\229e06ff-3ead-4a17-8d0b-a38d4bb696aa\scratch",
+        );
+        let _ = std::fs::create_dir_all(&scratch_dir);
+        let win = (1280, 720);
+        let mut frame = Frame::new().unwrap();
+
+        // Preview 1: Live 16-tank 8v8 (14x9 maze) battlefield with team-colored tanks, translucent tags & team HUD
+        frame
+            .render_with_spectator(
+                RenderFrame::still(&live_snap),
+                false,
+                None,
+                None,
+                Some(&overlay),
+                win,
+            )
+            .unwrap();
+        let arena_png = scratch_dir.join("desktop_16p_arena_preview.png");
+        frame.save_png(&arena_png).unwrap();
+        assert!(arena_png.is_file());
+
+        // Preview 2: Tab 2 showing 16-player 8v8 Custom Team Roster with clickable team pills
+        menu.sync_runtime(RuntimeUiState {
+            brawl_active: true,
+            audio_muted: false,
+            pacing_index: 1,
+            pacing_short: "120Hz",
+            trails_enabled: false,
+            label_mode_short: "透标",
+            in_replay: false,
+            active_replay_name: None,
+        });
+        menu.open_tab(MenuTab::Multi);
+        menu.apply_preset_8v8();
+        frame
+            .render_with_spectator(
+                RenderFrame::still(&live_snap),
+                false,
+                None,
+                Some(&menu),
+                Some(&overlay),
+                win,
+            )
+            .unwrap();
+        let menu_png = scratch_dir.join("desktop_16p_menu_preview.png");
+        frame.save_png(&menu_png).unwrap();
+        assert!(menu_png.is_file());
+
+        // 3. Also verify 16-player FFA (2-row compact scoreboard) renders cleanly without panic!
+        let ffa16 = Battle::new_configured_round(
+            16,
+            BattleSettings::default().with_crates(CrateSettings::default()),
+            Some(mega_maze_14x9()),
+            0x9916,
+            true,
+            false,
+        )
+        .unwrap();
+        let ffa_snap = ffa16.snapshot();
+        let ffa_overlay = SpectatorOverlay::new((1..=16).map(|i| format!("P{i}")).collect(), true);
+        frame
+            .render_with_spectator(
+                RenderFrame::still(&ffa_snap),
+                false,
+                None,
+                None,
+                Some(&ffa_overlay),
+                win,
+            )
+            .unwrap();
     }
 }

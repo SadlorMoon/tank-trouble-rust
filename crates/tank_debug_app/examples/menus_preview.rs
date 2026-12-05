@@ -3,8 +3,9 @@ mod menus;
 
 // 让 Cargo 以独立目标检查菜单提供给主程序的公开接口。
 pub use menus::{
-    BotKind, CrateSpawnSpeed, GameMode, GamePreferences, MatchConfig, MenuEvent, MenuFont, MenuKey,
-    MenuOverlayState, MenuPainter, MenuTab, NameTag, Participant, RoundSummary, RuntimeUiState,
+    team_color_rgb, team_name_cn, BotKind, CrateSpawnSpeed, GameMode, GamePreferences,
+    InteractiveMatchConfig, MatchConfig, MenuEvent, MenuFont, MenuKey, MenuOverlayState,
+    MenuPainter, MenuTab, MultiMode, NameTag, Participant, RoundSummary, RuntimeUiState,
     SlotController,
 };
 
