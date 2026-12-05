@@ -51,14 +51,36 @@ body {
 }
 
 /* ============================================================================
+   Root App Viewport & One-Tap Soft-Landscape Rotation (WeChat / iOS Safari)
+   ============================================================================ */
+.app-viewport {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-page);
+}
+
+body.force-landscape .app-viewport {
+  position: fixed;
+  top: 0;
+  left: 100vw;
+  width: 100vh;
+  width: 100dvh;
+  height: 100vw;
+  transform: rotate(90deg);
+  transform-origin: top left;
+}
+
+/* ============================================================================
    Always-Fullscreen Centered Battlefield Stage (ZERO Compression!)
    ============================================================================ */
 .stage-wrap {
   position: fixed;
   inset: 0;
-  width: 100vw;
-  height: 100vh;
-  height: 100dvh;
+  width: 100%;
+  height: 100%;
   z-index: 1;
   background: #ffffff;
   overflow: hidden;
@@ -111,7 +133,7 @@ body {
   pointer-events: none;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
   white-space: nowrap;
-  max-width: 88vw;
+  max-width: 88%;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -138,7 +160,7 @@ body {
   z-index: 42;
   pointer-events: none;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
-  max-width: 80vw;
+  max-width: 80%;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -172,7 +194,7 @@ body {
   align-items: flex-start;
   gap: 6px;
   width: 152px;
-  max-height: calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  max-height: calc(100% - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
   pointer-events: none;
 }
 
@@ -256,7 +278,7 @@ body {
   flex-direction: column;
   gap: 5px;
   width: 100%;
-  max-height: calc(100dvh - 150px);
+  max-height: calc(100% - 150px);
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-width: thin;
@@ -634,7 +656,7 @@ body {
   left: 50%;
   transform: translateX(-50%);
   z-index: 24;
-  width: min(760px, 92vw);
+  width: min(760px, 92%);
   padding: 6px 10px;
   background: rgba(255, 255, 255, 0.92);
   backdrop-filter: blur(10px);
@@ -675,8 +697,8 @@ body {
 .menu-card {
   position: relative;
   z-index: 1;
-  width: min(760px, 94vw);
-  max-height: 88dvh;
+  width: min(760px, 94%);
+  max-height: 88%;
   display: flex;
   flex-direction: column;
   background: rgba(255, 255, 255, 0.97);
@@ -1408,7 +1430,7 @@ body {
   flex-wrap: wrap;
   justify-content: center;
   padding: 7px 12px;
-  max-width: 94vw;
+  max-width: 94%;
   background: rgba(255, 255, 255, 0.96);
   border: 2px solid var(--blue-4399);
   border-radius: 10px;
@@ -1654,7 +1676,7 @@ body {
     gap: 4px;
   }
   .left-rail .score-cards {
-    max-height: calc(100dvh - 196px);
+    max-height: calc(100% - 196px);
     overflow-y: auto;
     scrollbar-width: none;
   }
@@ -1684,12 +1706,19 @@ body {
   .right-rail {
     width: 66px;
     gap: 3px;
+    max-height: calc(100% - 12px);
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+  .right-rail::-webkit-scrollbar {
+    display: none;
   }
   .rail-btn {
-    height: 23px;
+    height: 22px;
     font-size: 10.5px;
     padding: 0 4px;
     border-radius: 6px;
+    flex-shrink: 0;
   }
   .telemetry-pill {
     font-size: 8.5px;
@@ -1718,16 +1747,96 @@ body {
   }
 }
 
+/* Soft-Landscape Compact Side Rails & Touch Sizing (WeChat / iOS Safari portrait lock) */
+body.force-landscape .left-rail {
+  left: max(8px, env(safe-area-inset-bottom));
+  top: max(8px, env(safe-area-inset-right));
+  width: 126px;
+  gap: 4px;
+  max-height: calc(100% - 16px - env(safe-area-inset-left) - env(safe-area-inset-right));
+}
+body.force-landscape .left-rail .score-cards {
+  max-height: calc(100% - 196px);
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+body.force-landscape .left-rail .score-cards::-webkit-scrollbar {
+  display: none;
+}
+body.force-landscape .score-card {
+  padding: 3px 5px;
+  gap: 4px;
+}
+body.force-landscape .score-swatch {
+  width: 7px;
+  height: 22px;
+}
+body.force-landscape .score-name {
+  font-size: 10.5px;
+}
+body.force-landscape .score-weapon {
+  font-size: 9px;
+}
+body.force-landscape .score-val {
+  font-size: 14px;
+}
+body.force-landscape .laika-box {
+  display: none;
+}
+body.force-landscape .right-rail {
+  right: max(8px, env(safe-area-inset-top));
+  top: max(8px, env(safe-area-inset-right));
+  width: 66px;
+  gap: 3px;
+  max-height: calc(100% - 12px);
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+body.force-landscape .right-rail::-webkit-scrollbar {
+  display: none;
+}
+body.force-landscape .rail-btn {
+  height: 22px;
+  font-size: 10.5px;
+  padding: 0 4px;
+  border-radius: 6px;
+  flex-shrink: 0;
+}
+body.force-landscape .telemetry-pill {
+  display: none;
+}
+body.force-landscape .joystick-zone {
+  width: 98px;
+  height: 98px;
+}
+body.force-landscape .joystick-base {
+  width: 90px;
+  height: 90px;
+}
+body.force-landscape .joystick-knob {
+  width: 38px;
+  height: 38px;
+}
+body.force-landscape .fire-btn {
+  width: 72px;
+  height: 72px;
+  font-size: 14px;
+}
+body.force-landscape .rev-btn {
+  width: 56px;
+  height: 56px;
+}
+
 @media (max-width: 700px) and (orientation: portrait) {
-  .left-rail {
-    width: calc(100vw - 16px - env(safe-area-inset-left) - env(safe-area-inset-right));
+  body:not(.force-landscape) .left-rail {
+    width: calc(100% - 16px - env(safe-area-inset-left) - env(safe-area-inset-right));
     max-width: none;
     flex-direction: row;
     flex-wrap: wrap;
     align-items: center;
     gap: 5px;
   }
-  .score-cards {
+  body:not(.force-landscape) .score-cards {
     flex-direction: row;
     flex-wrap: nowrap;
     overflow-x: auto;
@@ -1736,35 +1845,34 @@ body {
     width: 100%;
     scrollbar-width: none;
   }
-  .score-cards::-webkit-scrollbar {
+  body:not(.force-landscape) .score-cards::-webkit-scrollbar {
     display: none;
   }
-  .score-card {
+  body:not(.force-landscape) .score-card {
     width: auto;
     min-width: 112px;
     flex: 0 0 auto;
   }
-  .team-score-pill {
+  body:not(.force-landscape) .team-score-pill {
     width: auto;
     padding: 2px 8px;
   }
-  .laika-box {
+  body:not(.force-landscape) .laika-box {
     display: none;
   }
-  .right-rail {
-    top: auto;
+  body:not(.force-landscape) .right-rail {
+    top: max(96px, calc(96px + env(safe-area-inset-top)));
     right: max(6px, env(safe-area-inset-right));
     bottom: auto;
-    top: max(96px, calc(96px + env(safe-area-inset-top)));
     width: 64px;
     gap: 4px;
   }
-  .rail-btn {
+  body:not(.force-landscape) .rail-btn {
     height: 24px;
     font-size: 10.5px;
     padding: 0 4px;
   }
-  .telemetry-pill {
+  body:not(.force-landscape) .telemetry-pill {
     display: none;
   }
 }

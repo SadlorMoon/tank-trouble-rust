@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 2506 条步骤事件）
-> 完整无截断渲染：59 轮用户输入，521 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 2580 条步骤事件）
+> 完整无截断渲染：60 轮用户输入，531 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -4248,3 +4248,83 @@ ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEd0QO7lTTXYvgGriaSdo0ndxcYB3wZun8wtNBSO6eHr
 ### Assistant #521 (2026-12-05T07:57:26Z)
 
 全工作区测试与 JS 语法检查已 100% 通过！现在按持久化规则同步脱敏后的完整对话记录、提交并推送到 `origin/main`，同时确认 `11111` 服务端监听在线。
+
+### Assistant #522 (2026-12-05T07:58:08Z)
+
+四项全面升级已全部完成并上线到本服务器 **`0.0.0.0:11111`**（PID `3748`，直接刷新浏览器即可生效），同步脱敏对话记录并推送至 `origin/main`（提交 `4c5850c`）：
+
+### 1. 严格对齐桌面端原版 4399 特效与质感（并非语言问题）
+- **原因与根治**：此前网页版与桌面端差距并非 JS vs Rust 导致，而是网页版自己加了多余的护盾描边/旋转六边形且没锁浅色模式（你截图里手机浏览器还把顶栏和底栏强制反色成了黑底）。
+- **1:1 移植桌面端 `render/vfx.rs` 核心视觉**（[vfx4399.js](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/vfx4399.js)、[sprites4399.js](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/sprites4399.js)）：
+  - **原版 4399 护盾**：去掉多余硬外框、虚线和旋转六边形，1:1 还原桌面端柔和队色透明光盾（`0..0.88: 0.51`）+ 内部白色能量波（裁剪在 `0.62r`）+ **仅受击时动态显现的震动六边形网格与三层定向冲击波**；
+  - **原版 Flash 爆炸烟云与碎片**：采用桌面端同款硬边高对比 Flash 烟云梯度（`0.0: 1.0 → 0.68: 0.875 → 0.92: 0.60 → 1.0: 0`），炭黑坦克爆炸大烟、8 块撞墙停住并冒尾烟的四顶点旋转车体碎片、子弹/加特林到期烟、导弹发射喷烟、道具箱落地灰尘；
+  - **高质贴图 + 地面投影 + 锁死浅色模式**：开启 `light only` 色彩方案防止手机强制暗黑反色，并为坦克与道具箱补上原版地面柔影。
+
+### 2. 全屏居中画布 + 左右侧边栏 + 悬浮浮层菜单（绝不压缩战场）
+- 重构了 [index.html](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/index.html)、[style.css](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/style.css) 与 [app.js](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/app.js)：
+  - **战场画布永久 `100vw × 100dvh` 全屏居中**：点开 `菜单` 或 `1v1选敌` 时以半透明悬浮浮层弹出，实测桌面 `1280×800` 与手机横屏 `844×390` 在菜单打开前后画布尺寸丝毫不变（**0 压缩**）；
+  - **底栏 HUD 全部移至左侧边栏**：左侧悬浮显示队色比分卡、活弹圆点、武器与 `盾×2`（横屏 4 人局自动限高滚动，绝不压住左下摇杆）；
+  - **所有快捷按键移至右侧边栏**：`菜单`、`1v1选敌`、`重开`、`乱斗`、`名牌`、`手柄`、`调键位`、`音效`、`全屏` 一列排布在右侧空白区。
+
+### 3. 手机触控自由拖拽调键位 + 彻底解决“倒车难受”
+- **独立 `倒车 REV` 拇指键**：放在 `FIRE` 旁边，按住即稳定输出纯 `BACK`，此时左手摇杆只负责顺滑左右微调转向，**再也不会倒车倒一半突然掉头往前冲**；
+- **3 种摇杆/方向模式随时切换**（记住选择）：
+  - **智能摇杆**（扩大倒车滞回区至 `125° / 88°`，大幅消除临界抽搐 + 搭配独立 `倒车` 键）
+  - **坦克摇杆**（纯上进/下退/左转/右转，1:1 复刻 WASD 手感，绝不自动翻向）
+  - **经典十字键**
+- **`调键位` 自由排版**：点击右侧 **`调键位`** 后，直接拖着 **摇杆 / 倒车 / 开火** 放到屏幕任意位置，支持实时调 **大小（0.75×～1.35×）** 与 **透明度（35%～95%）**，竖屏与横屏各自独立记忆到 `localStorage`，一键恢复默认。
+
+### 4. 原版 1v1 自由选对手模式（全部 5 个 Bot 可选，上传 Bot 暂未加）
+- **服务端接入全部 5 个 Bot**（[bots.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_server/src/bots.rs)、[room.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_server/src/room.rs)、[http.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_server/src/http.rs)、[lib.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_net/src/lib.rs)）：
+  - 新增 `GET /api/bots` 与 `HostAction::AddBot`，通过 `tank_arena::SubprocessBot` 在服务端原生托管 **`Laika`**、**`Master4399`（全武器大师 S 级）**、**`Sniper`（折射狙击手）**、**`Rusher`（狂暴突击手）**、**`Trapper`（诡雷控场师）**；
+  - 点右侧 **`1v1选敌`** 任选对手 + 勾选经典或护盾乱斗，一键开打（选 `Laika` 本地秒开，选其他 4 位 Python Bot 自动建私密 1v1 房秒连开打，实测召唤 `Master4399` 仅 `1ms` 延迟、**0 不同步**；同时联机大厅也可自由往房间里添加任意 Bot）。
+
+### 5. 验证汇总
+- **真浏览器三端实测（`1280×800`、`844×390`、`390×844`）**：**0 控制台报错、0 网络失败、0 不同步**，拖拽 `调键位` 与 1v1 `Master4399` 实战全部实测通过；
+- **全工作区 Rust 测试（`-D warnings`）**：含新增集成测试 `api_bots_and_live_1v1_master4399_subprocess_bot_zero_desync` 在内全部通过。
+
+现在你可以直接用手机和电脑刷新 `http://<服务器IP>:11111/`（或本机 http://127.0.0.1:11111/ ）体验新画面、全屏侧栏、自定义键位和 1v1 挑战 `Master4399` 啦！
+
+## User #60 (2026-12-05T08:05:43Z)
+
+非常好哇太厉害了猫猫，还有个小小的问题，就是能不能加一个按键按了就横屏，因为有的浏览器没法自己横屏，比如微信里面
+
+### Assistant #523 (2026-12-05T08:05:46Z)
+
+这个需求太实用了！微信内置浏览器和 iOS Safari 确实不让网页调用原生横屏锁，所以我给右侧栏直接加一个一键 **`横屏`** 按钮，采用**双层兼容方案**：
+1. 支持原生全屏横屏锁的浏览器优先走原生横屏；
+2. 微信 / iOS 等锁死竖屏的浏览器，点击瞬间无缝切入 **CSS 90° 软横屏全屏模式**，并同步做画布本地坐标系与摇杆/拖拽调键位的 90° 触控坐标映射（往哪推摇杆坦克就往哪走、调键位拖拽方向完全顺手，再点一下随时切回竖屏）。
+
+我先快速核对 `web/index.html`、`web/style.css` 和 `web/app.js` 里的摇杆与布局坐标代码，马上改动并用真实 `390×844` 竖屏浏览器点击 `横屏` 实测验收。
+
+### Assistant #524 (2026-12-05T08:09:07Z)
+
+先读取网页前端的布局、样式与触控代码，准备加上一键强制横屏按钮并做完整的 90° 旋转坐标映射。
+
+### Assistant #525 (2026-12-05T08:09:32Z)
+
+已看完布局与触控逻辑，开始修改 [index.html](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/index.html)、[style.css](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/style.css) 与 [app.js](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/app.js)，加入「横屏」按钮、CSS 90° 软横屏容器及摇杆/拖拽旋转坐标映射。
+
+### Assistant #526 (2026-12-05T08:11:16Z)
+
+一键横屏按钮、CSS 90° 软横屏与旋转坐标映射已写入完成，先做语法与服务器状态检查，再在 `390×844` 竖屏浏览器里真机模拟实测。
+
+### Assistant #527 (2026-12-05T08:11:42Z)
+
+已拉起 `390×844` 竖屏浏览器测试代理，正在实测一键横屏切换、旋转后摇杆与调键位坐标映射、浮层菜单及切回竖屏流程。
+
+### Assistant #528 (2026-12-05T08:15:25Z)
+
+真机模拟测试抓到一个关键坑：在部分内置浏览器 / WebView 中，`requestFullscreen()` 或 `screen.orientation.lock()` 返回的 Promise 既不成功也不报错（永久挂起），导致软横屏兜底未触发。现在立刻给 [app.js](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/app.js) 加上 `fullscreenEnabled` 检测与 `260ms` 超时自动兜底，然后重新实测。
+
+### Assistant #529 (2026-12-05T08:16:02Z)
+
+超时兜底和内置浏览器即时切换已生效，已通知测试代理刷新页面重跑竖屏横屏全流程实测。
+
+### Assistant #530 (2026-12-05T08:17:17Z)
+
+竖屏 390×844 全流程 7 项测试全部通过（0 报错、摇杆与调键位旋转坐标精准对齐），我看一眼横屏截图确认排版细节后就同步对话记录并推送代码。
+
+### Assistant #531 (2026-12-05T08:17:30Z)
+
+横屏截图整体效果非常干净清晰，顺手在 [style.css](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/style.css) 里微调一下：横屏手机模式下隐藏右侧栏最底部的 `FPS/TPS` 小标签（与竖屏一致），避免与 `FIRE` 键轻微挨边；接着同步完整对话记录并推送到远端。

@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
+  <div id="appViewport" class="app-viewport">
   <!-- Always-Fullscreen Centered 4399 Battlefield (NEVER compressed by menus!) -->
   <main id="stageWrap" class="stage-wrap">
     <canvas id="gameCanvas" class="game-canvas" aria-label="坦克动荡 4399 战场"></canvas>
@@ -48,6 +49,7 @@
     <button id="btnTouchToggle" type="button" class="rail-btn" title="显示/隐藏虚拟触控手柄">手柄</button>
     <button id="btnEditTouch" type="button" class="rail-btn" title="拖拽与缩放触控键位">调键位</button>
     <button id="btnMute" type="button" class="rail-btn" title="静音切换 (U)">音效:开</button>
+    <button id="btnRotateLandscape" type="button" class="rail-btn" aria-pressed="false" title="一键切换横屏（适配微信/内置浏览器）">横屏</button>
     <button id="btnFullscreen" type="button" class="rail-btn" title="全屏切换">全屏</button>
     <div id="telemetryPill" class="telemetry-pill" title="实时渲染 FPS / 逻辑 TPS / 网络延迟">
       <span id="fpsReadout">-- FPS</span>
@@ -335,6 +337,7 @@
       <div class="touch-drag-badge">开火 · 拖动</div>
       <button id="btnTouchFire" type="button" class="fire-btn" aria-label="开火">FIRE</button>
     </div>
+  </div>
   </div>
 
   <script type="module" src="./app.js"></script>

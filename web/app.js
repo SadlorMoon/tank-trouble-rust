@@ -49,6 +49,39 @@ function clamp(v, lo, hi) {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
+function isForceLandscapeActive() {
+  return Boolean(document.body && document.body.classList.contains('force-landscape'));
+}
+
+function getAppViewportSize() {
+  const el = document.getElementById('appViewport');
+  if (el && el.clientWidth > 0 && el.clientHeight > 0) {
+    return { w: el.clientWidth, h: el.clientHeight };
+  }
+  return {
+    w: Math.max(1, window.innerWidth),
+    h: Math.max(1, window.innerHeight),
+  };
+}
+
+function viewportToAppPoint(clientX, clientY) {
+  if (isForceLandscapeActive()) {
+    const el = document.getElementById('appViewport');
+    if (el) {
+      const rect = el.getBoundingClientRect();
+      return {
+        x: clientY - rect.top,
+        y: rect.right - clientX,
+      };
+    }
+    return {
+      x: clientY,
+      y: window.innerWidth - clientX,
+    };
+  }
+  return { x: clientX, y: clientY };
+}
+
 function lerp(a, b, t) {
   return a + (b - a) * t;
 }
@@ -1281,13 +1314,20 @@ class Renderer4399 {
   }
 
   resize() {
-    const rect = this.canvas.getBoundingClientRect();
     const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
-    const w = Math.max(240, Math.round(rect.width));
-    const h = Math.max(180, Math.round(rect.height));
+    const rawW = this.canvas.clientWidth || getAppViewportSize().w;
+    const rawH = this.canvas.clientHeight || getAppViewportSize().h;
+    const w = Math.max(240, Math.round(rawW));
+    const h = Math.max(180, Math.round(rawH));
     const bw = Math.round(w * dpr);
     const bh = Math.round(h * dpr);
-    if (this.canvas.width !== bw || this.canvas.height !== bh) {
+    if (
+      this.canvas.width !== bw ||
+      this.canvas.height !== bh ||
+      this.cssWidth !== w ||
+      this.cssHeight !== h ||
+      this.dpr !== dpr
+    ) {
       this.canvas.width = bw;
       this.canvas.height = bh;
       this.cssWidth = w;
@@ -1705,7 +1745,7 @@ class InputController {
   }
 
   _isLandscape() {
-    return window.innerWidth >= window.innerHeight;
+    return isForceLandscapeActive() || window.innerWidth >= window.innerHeight;
   }
 
   _layoutStorageKey() {
@@ -1906,11 +1946,11 @@ class InputController {
     const joyZone = this.dom.joystickZone;
     const updateJoy = (clientX, clientY) => {
       const rect = joyZone.getBoundingClientRect();
-      const maxRadius = Math.max(24, rect.width * 0.30);
-      const cx = rect.left + rect.width * 0.5;
-      const cy = rect.top + rect.height * 0.5;
-      let dx = clientX - cx;
-      let dy = clientY - cy;
+      const maxRadius = Math.max(24, Math.min(rect.width, rect.height) * 0.30);
+      const center = viewportToAppPoint(rect.left + rect.width * 0.5, rect.top + rect.height * 0.5);
+      const pt = viewportToAppPoint(clientX, clientY);
+      let dx = pt.x - center.x;
+      let dy = pt.y - center.y;
       const dist = Math.hypot(dx, dy);
       if (dist > maxRadius) {
         dx = (dx / dist) * maxRadius;
@@ -2067,8 +2107,9 @@ class InputController {
         (e) => {
           if (!this.editMode) return;
           dragPid = e.pointerId;
-          startX = e.clientX;
-          startY = e.clientY;
+          const pt = viewportToAppPoint(e.clientX, e.clientY);
+          startX = pt.x;
+          startY = pt.y;
           origXPct = this.layout[key].xPct;
           origYPct = this.layout[key].yPct;
           el.classList.add('dragging');
@@ -2083,10 +2124,10 @@ class InputController {
         'pointermove',
         (e) => {
           if (!this.editMode || e.pointerId !== dragPid) return;
-          const vw = Math.max(1, window.innerWidth);
-          const vh = Math.max(1, window.innerHeight);
-          const dxPct = ((e.clientX - startX) / vw) * 100;
-          const dyPct = ((e.clientY - startY) / vh) * 100;
+          const { w: vw, h: vh } = getAppViewportSize();
+          const pt = viewportToAppPoint(e.clientX, e.clientY);
+          const dxPct = ((pt.x - startX) / Math.max(1, vw)) * 100;
+          const dyPct = ((pt.y - startY) / Math.max(1, vh)) * 100;
           this.layout[key].xPct = clamp(origXPct + dxPct, 6, 94);
           this.layout[key].yPct = clamp(origYPct + dyPct, 10, 92);
           el.style.left = `${this.layout[key].xPct.toFixed(2)}%`;
@@ -2337,6 +2378,8 @@ class Tank4399App {
     this.pendingDuel = null;
     this.activeDuelBotName = null;
     this.toastTimer = null;
+    this._landscapeEnteredFullscreen = false;
+    this._nativeLandscapeLocked = false;
 
     // Cyber Cricket Spectator Overlays (L Labels: translucent -> compact -> hidden, X Trails)
     this.labelMode = 'hidden';
@@ -2398,11 +2441,13 @@ class Tank4399App {
     this._syncBrawlButton();
     this._syncOnlineRuleUi();
     this._syncReplayDockVisibility();
+    this._syncRotateButton();
   }
 
   _collectDom() {
     const byId = (id) => document.getElementById(id);
     return {
+      appViewport: byId('appViewport'),
       // Side Rails
       leftRail: byId('leftRail'),
       railModePill: byId('railModePill'),
@@ -2420,6 +2465,7 @@ class Tank4399App {
       btnTouchToggle: byId('btnTouchToggle'),
       btnEditTouch: byId('btnEditTouch'),
       btnMute: byId('btnMute'),
+      btnRotateLandscape: byId('btnRotateLandscape'),
       btnFullscreen: byId('btnFullscreen'),
       telemetryPill: byId('telemetryPill'),
       fpsReadout: byId('fpsReadout'),
@@ -2947,6 +2993,13 @@ class Tank4399App {
       this.dom.btnMute.classList.toggle('active', muted);
     });
 
+    // One-tap Landscape toggle (native orientation lock + CSS 90° soft-landscape fallback for WeChat/iOS)
+    this.dom.btnRotateLandscape?.addEventListener('click', () => {
+      this.audio.unlock();
+      this.audio.playUiClick();
+      this.toggleForceLandscape();
+    });
+
     // Fullscreen toggle
     this.dom.btnFullscreen?.addEventListener('click', () => {
       this.audio.unlock();
@@ -2958,11 +3011,27 @@ class Tank4399App {
     });
 
     const handleViewportResize = () => {
+      if (isForceLandscapeActive() && window.innerWidth > window.innerHeight) {
+        document.body.classList.remove('force-landscape');
+        this._syncRotateButton();
+        this.showToast('已切换为设备自然横屏', '', 1600);
+      }
       this.input.reloadLayoutForOrientation();
+      this.renderer.arenaKey = '';
       requestAnimationFrame(() => this.renderer.resize());
     };
     window.addEventListener('resize', handleViewportResize, { passive: true });
     window.addEventListener('orientationchange', handleViewportResize, { passive: true });
+    document.addEventListener('fullscreenchange', () => {
+      if (!document.fullscreenElement && this._nativeLandscapeLocked) {
+        this._nativeLandscapeLocked = false;
+        this._landscapeEnteredFullscreen = false;
+        try {
+          screen.orientation?.unlock?.();
+        } catch (_) {}
+        this._syncRotateButton();
+      }
+    });
 
     // Local presets
     for (const btn of this.dom.presetBtns) {
@@ -3349,6 +3418,131 @@ class Tank4399App {
     if (this.dom.btnToggleTrails) {
       this.dom.btnToggleTrails.textContent = this.showTrails ? '轨迹: 开' : '轨迹: 关';
       this.dom.btnToggleTrails.classList.toggle('active', this.showTrails);
+    }
+  }
+
+  _syncRotateButton() {
+    const btn = this.dom.btnRotateLandscape;
+    if (!btn) return;
+    const active = isForceLandscapeActive() || this._nativeLandscapeLocked;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+    btn.textContent = active ? '竖屏' : '横屏';
+    btn.title = active
+      ? '退出横屏，恢复竖屏视图'
+      : '一键切换横屏（适配微信/内置浏览器）';
+  }
+
+  _activateSoftLandscape() {
+    document.body.classList.add('force-landscape');
+    const coarse = Boolean(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+    if (!this.input.touchEnabled && (coarse || window.innerWidth <= 700)) {
+      this.input.setTouchVisible(true);
+    }
+    this.input._clearTouchActiveInputs();
+    this.input.reloadLayoutForOrientation();
+    this.renderer.arenaKey = '';
+    this.renderer.resize();
+    requestAnimationFrame(() => {
+      this.renderer.arenaKey = '';
+      this.renderer.resize();
+    });
+    this._syncRotateButton();
+    this.showToast('已切换横屏模式（适配微信/内置浏览器，再点切回）', 'ok', 2400);
+  }
+
+  async toggleForceLandscape() {
+    if (this._rotatingLandscape) return;
+
+    // 1. Turning OFF soft-landscape or native landscape lock
+    if (isForceLandscapeActive() || this._nativeLandscapeLocked) {
+      document.body.classList.remove('force-landscape');
+      this._nativeLandscapeLocked = false;
+      try {
+        screen.orientation?.unlock?.();
+      } catch (_) {}
+      if (this._landscapeEnteredFullscreen && document.fullscreenElement) {
+        this._landscapeEnteredFullscreen = false;
+        try {
+          await document.exitFullscreen?.();
+        } catch (_) {}
+      } else {
+        this._landscapeEnteredFullscreen = false;
+      }
+      this.input._clearTouchActiveInputs();
+      this.input.reloadLayoutForOrientation();
+      this.renderer.arenaKey = '';
+      this.renderer.resize();
+      requestAnimationFrame(() => {
+        this.renderer.arenaKey = '';
+        this.renderer.resize();
+      });
+      this._syncRotateButton();
+      this.showToast('已恢复竖屏模式', '', 1600);
+      return;
+    }
+
+    // 2. Already physically landscape (desktop / rotated tablet)
+    if (window.innerWidth > window.innerHeight) {
+      this.showToast('当前已是横屏视图', '', 1600);
+      return;
+    }
+
+    // 3. Portrait screen: WeChat/in-app/iOS/no-fullscreen browsers go straight to instant CSS 90° soft-landscape
+    const ua = navigator.userAgent || '';
+    const isRestrictedBrowser = /MicroMessenger|QQ\/|Weibo|Alipay|DingTalk|iPhone|iPad|iPod|Electron/i.test(ua);
+    const hasOrientationLock = Boolean(screen.orientation && typeof screen.orientation.lock === 'function');
+    const canFullscreen = Boolean(
+      document.fullscreenEnabled !== false && document.documentElement.requestFullscreen
+    );
+    const isAndroidMobile = /Android/i.test(ua);
+
+    if (isRestrictedBrowser || !hasOrientationLock || !canFullscreen || !isAndroidMobile) {
+      this._activateSoftLandscape();
+      return;
+    }
+
+    // 4. On Android Chrome/Edge: try native fullscreen + screen.orientation.lock('landscape') with strict 280ms timeout
+    const raceTimeout = (promise, ms = 280) =>
+      Promise.race([
+        Promise.resolve(promise),
+        new Promise((_, reject) => window.setTimeout(() => reject(new Error('timeout')), ms)),
+      ]);
+
+    this._rotatingLandscape = true;
+    let nativeRotated = false;
+    try {
+      if (!document.fullscreenElement) {
+        await raceTimeout(document.documentElement.requestFullscreen(), 280);
+        if (document.fullscreenElement) {
+          this._landscapeEnteredFullscreen = true;
+        }
+      }
+      await raceTimeout(screen.orientation.lock('landscape'), 280);
+      await new Promise((resolve) => window.setTimeout(resolve, 120));
+      if (window.innerWidth > window.innerHeight) {
+        nativeRotated = true;
+        this._nativeLandscapeLocked = true;
+        this.input.reloadLayoutForOrientation();
+        this.renderer.arenaKey = '';
+        this.renderer.resize();
+        this._syncRotateButton();
+        this.showToast('已锁定系统横屏（再点可切回）', 'ok', 2000);
+      }
+    } catch (_) {
+      nativeRotated = false;
+    } finally {
+      this._rotatingLandscape = false;
+    }
+
+    if (!nativeRotated) {
+      if (this._landscapeEnteredFullscreen && document.fullscreenElement) {
+        this._landscapeEnteredFullscreen = false;
+        try {
+          await raceTimeout(document.exitFullscreen?.(), 200);
+        } catch (_) {}
+      }
+      this._activateSoftLandscape();
     }
   }
 
