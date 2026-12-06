@@ -1,6 +1,7 @@
 //! 道具箱刷新、落地动画与四角拾取判定。
 
-use crate::{Cell, CrateSettings, GameRng, Maze, Point, Tank, WeaponKind};
+use crate::equipment::Equipment;
+use crate::{Cell, CrateSettings, EquipmentKind, GameRng, Maze, Point, Tank, WeaponKind};
 
 pub const CRATESPAWNTIMEBASE: u32 = 350;
 pub const CRATESPAWNTIMERANDOM: u32 = 200;
@@ -8,6 +9,64 @@ pub const CRATESPAWNMAZESIZESCALE: f64 = 2000.0;
 pub const MAX_CRATES: usize = 3;
 pub const CRATE_HALF_SIZE: f64 = 10.0;
 pub const CRATE_TARGET_SCALE: f64 = 1.5;
+
+/// 默认局内宝箱可刷新的主动/被动装备列表（护盾 + 蛮牛）。
+pub const DEFAULT_CRATE_EQUIPMENT: [EquipmentKind; 2] =
+    [EquipmentKind::Shield, EquipmentKind::ElToro];
+
+/// 道具箱内包含的奖励类型（武器或装备）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrateReward {
+    Weapon(WeaponKind),
+    Equipment(EquipmentKind),
+}
+
+impl CrateReward {
+    pub const fn weapon(self) -> Option<WeaponKind> {
+        match self {
+            Self::Weapon(w) => Some(w),
+            Self::Equipment(_) => None,
+        }
+    }
+
+    pub const fn equipment(self) -> Option<EquipmentKind> {
+        match self {
+            Self::Weapon(_) => None,
+            Self::Equipment(e) => Some(e),
+        }
+    }
+
+    pub(crate) fn encode_tag(self) -> u8 {
+        match self {
+            Self::Weapon(WeaponKind::Bullet) => 0,
+            Self::Weapon(WeaponKind::Laser) => 1,
+            Self::Weapon(WeaponKind::Frag) => 2,
+            Self::Weapon(WeaponKind::Gatling) => 3,
+            Self::Weapon(WeaponKind::Homing) => 4,
+            Self::Weapon(WeaponKind::RcMissile) => 5,
+            Self::Weapon(WeaponKind::DeathRay) => 6,
+            Self::Weapon(WeaponKind::Mine) => 7,
+            Self::Equipment(EquipmentKind::Shield) => 101,
+            Self::Equipment(EquipmentKind::ElToro) => 102,
+        }
+    }
+
+    pub(crate) fn decode_tag(tag: u8) -> Result<Self, String> {
+        match tag {
+            0 => Ok(Self::Weapon(WeaponKind::Bullet)),
+            1 => Ok(Self::Weapon(WeaponKind::Laser)),
+            2 => Ok(Self::Weapon(WeaponKind::Frag)),
+            3 => Ok(Self::Weapon(WeaponKind::Gatling)),
+            4 => Ok(Self::Weapon(WeaponKind::Homing)),
+            5 => Ok(Self::Weapon(WeaponKind::RcMissile)),
+            6 => Ok(Self::Weapon(WeaponKind::DeathRay)),
+            7 => Ok(Self::Weapon(WeaponKind::Mine)),
+            101 => Ok(Self::Equipment(EquipmentKind::Shield)),
+            102 => Ok(Self::Equipment(EquipmentKind::ElToro)),
+            v => Err(format!("未知宝箱奖励编号: {v}")),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CrateSnapshot {
@@ -22,12 +81,12 @@ pub struct CrateSnapshot {
 struct CratePickup {
     cell: Cell,
     view: CrateSnapshot,
-    weapon: WeaponKind,
+    reward: CrateReward,
     scale_speed: f64,
 }
 
 impl CratePickup {
-    fn new(cell: Cell, maze: &Maze, angle_deg: f64, weapon: WeaponKind) -> Self {
+    fn new(cell: Cell, maze: &Maze, angle_deg: f64, reward: CrateReward) -> Self {
         Self {
             cell,
             view: CrateSnapshot {
@@ -36,7 +95,7 @@ impl CratePickup {
                 scale: 0.0,
                 landed: false,
             },
-            weapon,
+            reward,
             scale_speed: maze.scale() / 5.0,
         }
     }
@@ -79,6 +138,7 @@ pub(crate) struct CrateSystem {
     reachable: Vec<Cell>,
     boxes: Vec<CratePickup>,
     enabled: Vec<WeaponKind>,
+    enabled_equipment: Vec<EquipmentKind>,
 }
 
 impl CrateSystem {
@@ -89,6 +149,7 @@ impl CrateSystem {
             reachable,
             boxes,
             enabled,
+            enabled_equipment,
         } = self;
         w.write_crate_settings(*settings);
         w.write_f64(*timer);
@@ -101,7 +162,7 @@ impl CrateSystem {
             let CratePickup {
                 cell,
                 view,
-                weapon,
+                reward,
                 scale_speed,
             } = b;
             w.write_cell(*cell);
@@ -109,12 +170,15 @@ impl CrateSystem {
             w.write_f64(view.angle_deg);
             w.write_f64(view.scale);
             w.write_bool(view.landed);
-            w.write_weapon(*weapon);
+            w.write_u8(reward.encode_tag());
             w.write_f64(*scale_speed);
         }
-        w.write_u32(enabled.len() as u32);
+        w.write_u32((enabled.len() + enabled_equipment.len()) as u32);
         for &weapon in enabled {
-            w.write_weapon(weapon);
+            w.write_u8(CrateReward::Weapon(weapon).encode_tag());
+        }
+        for &equip in enabled_equipment {
+            w.write_u8(CrateReward::Equipment(equip).encode_tag());
         }
     }
 
@@ -136,19 +200,23 @@ impl CrateSystem {
                 scale: r.read_f64()?,
                 landed: r.read_bool()?,
             };
-            let weapon = r.read_weapon()?;
+            let reward = CrateReward::decode_tag(r.read_u8()?)?;
             let scale_speed = r.read_f64()?;
             boxes.push(CratePickup {
                 cell,
                 view,
-                weapon,
+                reward,
                 scale_speed,
             });
         }
         let e_len = r.read_len(16)?;
         let mut enabled = Vec::with_capacity(e_len);
+        let mut enabled_equipment = Vec::new();
         for _ in 0..e_len {
-            enabled.push(r.read_weapon()?);
+            match CrateReward::decode_tag(r.read_u8()?)? {
+                CrateReward::Weapon(w) => enabled.push(w),
+                CrateReward::Equipment(e) => enabled_equipment.push(e),
+            }
         }
         Ok(Self {
             settings,
@@ -156,6 +224,7 @@ impl CrateSystem {
             reachable,
             boxes,
             enabled,
+            enabled_equipment,
         })
     }
 
@@ -171,6 +240,7 @@ impl CrateSystem {
             reachable: Vec::new(),
             boxes: Vec::new(),
             enabled: WeaponKind::IMPLEMENTED_SPECIALS.to_vec(),
+            enabled_equipment: DEFAULT_CRATE_EQUIPMENT.to_vec(),
         };
         system.reset_round(maze, tanks);
         system
@@ -201,25 +271,54 @@ impl CrateSystem {
             .into_iter()
             .filter(|weapon| weapons.contains(weapon))
             .collect();
+        // 开启全部 7 种武器（标准全道具池）时同时开启护盾与蛮牛；
+        // 指定子集（专项训练/单武器测试）或空列表时关闭装备刷新，确保定向测试精确可控。
+        if self.enabled.len() == WeaponKind::IMPLEMENTED_SPECIALS.len() {
+            self.enabled_equipment = DEFAULT_CRATE_EQUIPMENT.to_vec();
+        } else {
+            self.enabled_equipment.clear();
+        }
+    }
+
+    pub(crate) fn set_enabled_equipment(&mut self, equipment: &[EquipmentKind]) {
+        self.enabled_equipment = DEFAULT_CRATE_EQUIPMENT
+            .into_iter()
+            .filter(|equip| equipment.contains(equip))
+            .collect();
     }
 
     pub(crate) fn enabled(&self) -> &[WeaponKind] {
         &self.enabled
     }
 
-    pub(crate) fn views(&self) -> impl Iterator<Item = (CrateSnapshot, WeaponKind)> + '_ {
-        self.boxes.iter().map(|item| (item.view, item.weapon))
+    pub(crate) fn enabled_equipment(&self) -> &[EquipmentKind] {
+        &self.enabled_equipment
+    }
+
+    pub(crate) fn views(&self) -> impl Iterator<Item = (CrateSnapshot, CrateReward)> + '_ {
+        self.boxes.iter().map(|item| (item.view, item.reward))
     }
 
     pub(crate) fn advance(&mut self, maze: &Maze, tanks: &mut [Tank]) {
         self.boxes.retain_mut(|item| {
             if let Some(tank) = tanks.iter_mut().find(|tank| {
                 tank.is_alive()
-                    && tank.weapon() == WeaponKind::Bullet
-                    && tank.equipment() != Some(crate::EquipmentKind::ElToro)
                     && item.touches(tank)
+                    && match item.reward {
+                        CrateReward::Weapon(_) => {
+                            tank.weapon() == WeaponKind::Bullet
+                                && tank.equipment() != Some(EquipmentKind::ElToro)
+                        }
+                        CrateReward::Equipment(EquipmentKind::Shield) => tank.equipment().is_none(),
+                        CrateReward::Equipment(EquipmentKind::ElToro) => {
+                            tank.weapon() == WeaponKind::Bullet && tank.equipment().is_none()
+                        }
+                    }
             }) {
-                tank.set_weapon(item.weapon);
+                match item.reward {
+                    CrateReward::Weapon(weapon) => tank.set_weapon(weapon),
+                    CrateReward::Equipment(kind) => tank.equipment = Equipment::new(Some(kind)),
+                }
                 return false;
             }
             item.animate(maze.scale());
@@ -269,13 +368,19 @@ impl CrateSystem {
             {
                 continue;
             }
-            if self.enabled.is_empty() {
+            let pool_len = self.enabled.len() + self.enabled_equipment.len();
+            if pool_len == 0 {
                 return false;
             }
             let angle_deg = rng.rand_01() * 90.0 - 45.0;
-            let weapon = self.enabled[rng.rand_int(self.enabled.len() as u32) as usize];
+            let pick = rng.rand_int(pool_len as u32) as usize;
+            let reward = if let Some(&weapon) = self.enabled.get(pick) {
+                CrateReward::Weapon(weapon)
+            } else {
+                CrateReward::Equipment(self.enabled_equipment[pick - self.enabled.len()])
+            };
             self.boxes
-                .push(CratePickup::new(cell, maze, angle_deg, weapon));
+                .push(CratePickup::new(cell, maze, angle_deg, reward));
             return true;
         }
         false
@@ -375,15 +480,15 @@ mod tests {
             Cell::new(0, 0),
             &maze,
             0.0,
-            WeaponKind::Homing,
+            CrateReward::Weapon(WeaponKind::Homing),
         ));
         let mut overshot = false;
         for _ in 0..50 {
             system.advance(&maze, &mut tanks);
             overshot |= system.boxes[0].view.scale > scale * 1.5 / 100.0;
         }
-        let (item, weapon) = system.views().next().unwrap();
-        assert_eq!(weapon, WeaponKind::Homing);
+        let (item, reward) = system.views().next().unwrap();
+        assert_eq!(reward, CrateReward::Weapon(WeaponKind::Homing));
         assert!(overshot && item.landed);
         assert_eq!(item.scale, scale * 1.5 / 100.0);
         assert_eq!(CRATE_HALF_SIZE, 10.0);
@@ -393,5 +498,95 @@ mod tests {
         system.advance(&maze, &mut tanks);
         assert!(system.boxes.is_empty());
         assert_eq!(tanks[0].weapon(), WeaponKind::Homing);
+    }
+
+    #[test]
+    fn default_pool_spawns_shield_and_el_toro_with_authentic_pickup_rules() {
+        let (maze, tank) = corridor();
+        let mut rng = SplitMix64::new(4399);
+        let mut tanks = [tank];
+        let mut system = CrateSystem::new(&maze, &tanks, CrateSettings::new(64, 1.0), &mut rng);
+        assert_eq!(system.enabled(), &WeaponKind::IMPLEMENTED_SPECIALS);
+        assert_eq!(system.enabled_equipment(), &DEFAULT_CRATE_EQUIPMENT);
+
+        // Verify both Shield and ElToro naturally appear in default crate drops.
+        let mut seen_shield = false;
+        let mut seen_toro = false;
+        let mut seen_weapons = 0usize;
+        for _ in 0..80 {
+            system.boxes.clear();
+            if system.try_spawn(&maze, &tanks, &mut rng) {
+                match system.boxes[0].reward {
+                    CrateReward::Equipment(EquipmentKind::Shield) => seen_shield = true,
+                    CrateReward::Equipment(EquipmentKind::ElToro) => seen_toro = true,
+                    CrateReward::Weapon(_) => seen_weapons += 1,
+                }
+            }
+        }
+        assert!(seen_shield, "Shield must spawn in default crate pool");
+        assert!(seen_toro, "ElToro must spawn in default crate pool");
+        assert!(seen_weapons > 0, "Weapons must still spawn in default crate pool");
+
+        // Tank with Laser CAN pick up Shield, CANNOT pick up a second Shield or ElToro.
+        system.boxes.clear();
+        tanks[0].set_weapon(WeaponKind::Laser);
+        system.boxes.push(CratePickup::new(
+            Cell::new(0, 0),
+            &maze,
+            0.0,
+            CrateReward::Equipment(EquipmentKind::ElToro),
+        ));
+        system.advance(&maze, &mut tanks);
+        assert_eq!(system.boxes.len(), 1, "Laser tank must not pick up ElToro");
+        assert_eq!(tanks[0].equipment(), None);
+
+        system.boxes.clear();
+        system.boxes.push(CratePickup::new(
+            Cell::new(0, 0),
+            &maze,
+            0.0,
+            CrateReward::Equipment(EquipmentKind::Shield),
+        ));
+        system.advance(&maze, &mut tanks);
+        assert!(system.boxes.is_empty(), "Laser tank must pick up Shield");
+        assert_eq!(tanks[0].equipment(), Some(EquipmentKind::Shield));
+        assert_eq!(tanks[0].weapon(), WeaponKind::Laser);
+
+        // Tank already holding Shield CANNOT consume a second Shield crate.
+        system.boxes.push(CratePickup::new(
+            Cell::new(0, 0),
+            &maze,
+            0.0,
+            CrateReward::Equipment(EquipmentKind::Shield),
+        ));
+        system.advance(&maze, &mut tanks);
+        assert_eq!(
+            system.boxes.len(),
+            1,
+            "Tank with active Shield must not consume a second Shield crate"
+        );
+
+        // Unarmed tank with no equipment CAN pick up ElToro, and then cannot pick up Weapon or Shield.
+        system.boxes.clear();
+        tanks[0].set_weapon(WeaponKind::Bullet);
+        tanks[0].equipment = Equipment::None;
+        system.boxes.push(CratePickup::new(
+            Cell::new(0, 0),
+            &maze,
+            0.0,
+            CrateReward::Equipment(EquipmentKind::ElToro),
+        ));
+        system.advance(&maze, &mut tanks);
+        assert!(system.boxes.is_empty(), "Unarmed tank must pick up ElToro");
+        assert_eq!(tanks[0].equipment(), Some(EquipmentKind::ElToro));
+
+        system.boxes.push(CratePickup::new(
+            Cell::new(0, 0),
+            &maze,
+            0.0,
+            CrateReward::Equipment(EquipmentKind::Shield),
+        ));
+        system.advance(&maze, &mut tanks);
+        assert_eq!(system.boxes.len(), 1, "ElToro tank must not pick up Shield");
     }
 }

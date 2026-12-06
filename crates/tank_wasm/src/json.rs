@@ -4,7 +4,8 @@ use std::fmt::Write as _;
 
 use tank_core::special::{DEATHRAYLIFETIME, DEATHRAYWARMUPTIME};
 use tank_core::{
-    Battle, EquipmentSnapshot, ProjectileKind, RoundPhase, TankId, ToroPhase, WeaponKind,
+    Battle, EquipmentKind, EquipmentSnapshot, ProjectileKind, RoundPhase, TankId, ToroPhase,
+    WeaponKind,
 };
 use tank_net::{LobbySeat, RoomConfig, SeatRole};
 
@@ -403,6 +404,10 @@ pub fn write_render_snapshot_json(
             out.push(',');
         }
         let weapon = snap.crate_weapon(i).map(weapon_key);
+        let equip = snap.crate_equipment(i).map(|e| match e {
+            EquipmentKind::Shield => "shield",
+            EquipmentKind::ElToro => "el_toro",
+        });
         let pscale = tracker.prev_crate_scale(item);
         out.push_str("{\"x\":");
         push_f64(out, item.position.x);
@@ -412,7 +417,9 @@ pub fn write_render_snapshot_json(
         push_f64(out, item.angle_deg);
         out.push_str(",\"weapon\":");
         push_opt_str(out, weapon);
-        let _ = write!(out, ",\"equip\":null,\"landed\":{},\"scale\":", item.landed);
+        out.push_str(",\"equip\":");
+        push_opt_str(out, equip);
+        let _ = write!(out, ",\"landed\":{},\"scale\":", item.landed);
         push_f64(out, item.scale);
         out.push_str(",\"pscale\":");
         push_f64(out, pscale);

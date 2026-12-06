@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 3754 条步骤事件）
-> 完整无截断渲染：104 轮用户输入，717 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 3921 条步骤事件）
+> 完整无截断渲染：105 轮用户输入，746 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -6212,3 +6212,158 @@ if trimmed.contains("\"end\"") && trimmed.contains("type") {
 ### Assistant #717 (2026-12-06T13:20:19Z)
 
 Release 二进制和 WASM 全部编译成功！正在重启本地 `tank_server` 服务、同步完整对话记录并准备提交推送到远端。
+
+### Assistant #718 (2026-12-06T13:20:37Z)
+
+对话记录已同步，正在提交并推送 `main` 分支，同时准备同步更新 `sdk-blackbox` 分支。
+
+### Assistant #719 (2026-12-06T13:21:09Z)
+
+`main`（`78c65c3`）已推送成功，正在同步组装并推送 `sdk-blackbox` 分支，随后拉取到你电脑的 `Desktop\tanktest\tank-sdk-blackbox`。
+
+### Assistant #720 (2026-12-06T13:21:32Z)
+
+正在等待 `sdk-blackbox` 分支推送完成。
+
+### Assistant #721 (2026-12-06T13:21:40Z)
+
+`sdk-blackbox`（`11b690f`）已推送成功，正在同步拉取到你电脑的 `Desktop\tanktest\tank-sdk-blackbox`。
+
+### Assistant #722 (2026-12-06T13:22:04Z)
+
+等待远端电脑拉取同步完成。
+
+### Assistant #723 (2026-12-06T13:22:13Z)
+
+护盾去无敌帧对齐原版、护盾特效与文案清理、以及任意团队模式下的 `Laika` 适配均已完成，全部测试通过并同步推送到远端和你电脑的 `Desktop\tanktest\tank-sdk-blackbox`。
+
+---
+
+### 1. 护盾：100% 对齐原版 4399（移除全伤抵挡与无敌帧）
+- **物理与判定归零回归原版**：
+  - 在 [battle.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/battle.rs) 和 [special.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/special.rs) 中彻底删掉了 `brawl_shield` 全伤吸收、`brawl_shield_grace` 无敌帧与 `absorb_brawl_shield_hits()`。
+  - 现在无论是否开启乱斗，护盾都是纯正原版 4399 `eq_shield.as` 规则：**从 0 以 `2.0/tick` 展开至 `0.70×scale`（35 tick 满圈），最多弹开 2 次普通子弹或遥控导弹，0 无敌帧；激光、死光、追踪、破片、地雷、加特林按原版机制直接穿透**。
+  - 保留了兼容空壳接口与旧快照字节跳读，不破坏回放和协议兼容性。
+- **护盾特效 & 文案核查**：
+  - 逐行核对桌面端 [vfx.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/render/vfx.rs#L2098-L2261) 和网页端 [vfx4399.js](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/vfx4399.js#L1808-L1958)：护盾视觉本身已是原版 `eq_shield.as` / `eq_shield_graphic.as` 规范（两层 30% 队色半透明圆盘 + 内部白色扩散环形波 + 仅受击 12 帧内的六边形震动涟漪与冲击弧 + 破盾 50 颗队色菱形火花），没有任何乱斗无敌帧闪烁或青色外框残留。
+  - 已清理桌面端 [main.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/main.rs#L578-L583) 和网页端 [app.js](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/app.js#L4074-L4084) 里“护盾道具乱斗·全伤2次 / 抵挡2次任意致命伤害”的旧提示，并修复了 [json.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_wasm/src/json.rs#L264-L270) 里把快照 `brawl_mode` 误绑到 `brawl_shield()` 的问题。
+
+---
+
+### 2. 团队战与原版强度 `Laika` 修复
+- **统一友伤免疫真源**：在 [snapshot.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/snapshot.rs) 新增 `is_friendly_fire_immune(owner, victim)`，统一复用 `tank_core::battle::same_team`。
+- **修复 `Laika` 多队伍打队友 / 错认敌人**：
+  - [opening.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/opening.rs)：开局/主脑的 `opponents()`、随机追击和弹道 `probe()` 全部接入 `team_of()`，不再把队友当敌人瞄准。
+  - [evasion.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/evasion.rs)：移除了两处写死 `len() == 6` 且 `owner < 3` 的旧 3v3 激光预警过滤，改为调用 `is_friendly_fire_immune()`。
+  - **强度保持原版 4399 不变**：未做任何超人化加强，只是让原版 `Laika` 在 `2v2`、`2v2v2`、`3v3`、`4v4` 等任意自定义组队下正常工作。
+- **多队伍渲染配色**：在 [tank.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/render/tank.rs#L50-L60) 将 `TankColors::for_team` 从 4 色扩展为 8 色，支持 5~8 队混战不撞色。
+
+---
+
+### 3. 验证与部署状态
+- **全工作区测试 100% 通过（0 警告）**：`cargo test --workspace` 全部绿灯，包括新增回归测试：
+  - `tank_core`: `shield_matches_original_4399_without_grace_frames`（验证激光直接穿盾 + 普通子弹弹开 2 次无无敌帧）
+  - `tank_ai`: `laika_respects_custom_teams_2v2v2_and_never_shoots_teammate`（验证 6P `2v2v2` `[0,0,1,1,2,2]` 下 Slot 0 绝不朝队友 Slot 1 开火，且正常击杀敌队 Slot 2）
+- **产物已重编并同步**：
+  - 本地已重编 `tank_arena.exe`、`tank_debug_app.exe`、`tank_server.exe` 与 `web/tank_wasm.wasm`，并已重启本机 `11111` 端口服务。
+  - 已同步对话记录并推送：`main` (`78c65c3`)、`sdk-blackbox` (`11b690f`)，同时已拉取更新到你电脑的 `%USERPROFILE%\Desktop\tanktest\tank-sdk-blackbox`。
+
+---
+
+接下来你想先在你电脑开一局**团队战 / 乱斗**直接验一下手感和护盾表现，还是直接进入下一步：**把黑盒 SDK 精简为只保留纯 Rust `Laika`（去掉 4 个慢速 Python 对手）+ 支持任意人数组队训练**？
+
+### Assistant #724 (2026-12-06T16:25:55Z)
+
+检测到服务端重启导致后台的本地 `tank_server` 服务被终止，正在重新拉起 `11111` 端口服务。
+
+### Assistant #725 (2026-12-06T16:26:05Z)
+
+本地 `tank_server`（`0.0.0.0:11111`）已重新启动。随时告诉我下一步是先开一把团队战/乱斗实测，还是开始精简黑盒 SDK。
+
+## User #105 (2026-12-06T16:29:40Z)
+
+护盾作为一个普通道具为什么我从来没有在局内拿到过，还有蛮牛，能不能给这两个加入道具刷新
+
+### Assistant #726 (2026-12-06T16:29:41Z)
+
+正在检查 `tank_core` 的宝箱生成与道具权重代码，确认护盾和蛮牛未在局内刷新的具体原因。
+
+### Assistant #727 (2026-12-06T16:29:58Z)
+
+找到了根本原因：`tank_core/src/crate_pickup.rs` 里的宝箱结构体目前只支持 `WeaponKind`（7 种武器），压根没有把 `EquipmentKind::Shield` 和 `EquipmentKind::ElToro` 放进宝箱刷新池！而且网页端贴图里居然已经预留了 `crates/el_toro.png` 和护盾箱子渲染。正在核查桌面端箱子贴图、快照结构、AI 拾取与协议，准备把护盾和蛮牛完整接入局内刷新。
+
+### Assistant #728 (2026-12-06T16:30:16Z)
+
+连桌面端的 `assets.rs` 里也已经预置了 `CrateItem::Shield` (`crates/shield.png`) 和 `CrateItem::ElToro` (`crates/el_toro.png`)！正在读取桌面渲染、WASM JSON 和 Arena 协议里的箱子序列化代码，以便一次性完整打通。
+
+### Assistant #729 (2026-12-06T16:30:28Z)
+
+正在检查皮肤目录中的箱子贴图、`tank_core` 装备互斥规则以及 `tank_ai` 对箱子的读取逻辑，确保刷新、拾取、渲染、存档回放与 AI 行为全链路对齐。
+
+### Assistant #730 (2026-12-06T16:31:24Z)
+
+方案已明确：将在 `tank_core` 引入 `CrateReward::{Weapon, Equipment}`，默认把 **护盾（Shield）** 和 **蛮牛（ElToro）** 加入局内宝箱刷新池（与 7 种武器共同构成 9 种均匀掉落），并同步打通桌面端箱子贴图（蛮牛用现成 `el_toro.png`，护盾按网页端同款绘制蓝盾箱图标）、WASM/Web JSON、Arena 协议以及 `Laika` 的可拾取判断。先快速核对 `state_codec.rs` 和 `assets.rs` 细节。
+
+### Assistant #731 (2026-12-06T16:32:40Z)
+
+开始修改 `tank_core`：将 `Shield` 和 `ElToro` 接入宝箱奖池、原版拾取判定、状态编解码和 `RenderSnapshot`。
+
+### Assistant #732 (2026-12-06T16:33:49Z)
+
+`tank_core` 核心改动完成，正在同步接入 `tank_ai`（可拾取判断）、桌面端箱子贴图（蛮牛现成贴图 + 蓝盾箱绘制）、WASM 快照 JSON 以及 Arena Bot 协议。
+
+### Assistant #733 (2026-12-06T16:34:34Z)
+
+正在补全桌面端蓝盾箱图标合成函数和护盾/蛮牛宝箱掉落与拾取规则的单元测试，然后跑全工作区测试验证。
+
+### Assistant #734 (2026-12-06T16:35:44Z)
+
+全工作区测试已在后台运行，等待测试结果返回。
+
+### Assistant #735 (2026-12-06T16:36:26Z)
+
+其余所有 crate 已零警告通过编译，补上 `render.rs` 中的 `tank_core::EquipmentKind` 路径后重跑全工作区测试。
+
+### Assistant #736 (2026-12-06T16:36:52Z)
+
+正在等待全工作区测试运行完成。
+
+### Assistant #737 (2026-12-06T16:38:54Z)
+
+3000 tick 对战压力测试暴露了一个极有价值的边界 bug：`seed 17, tick 1364` 时 Laika 出现原地停滞（大概率是首次在局内真实拾取到护盾或蛮牛箱后触发的状态机边界）。正在排查 `tank_ai/src/lib.rs` 的装备处理分支。
+
+### Assistant #738 (2026-12-06T16:40:27Z)
+
+等待诊断输出。
+
+### Assistant #739 (2026-12-06T16:40:33Z)
+
+找到了关键线索：第 7 回合开局后双方坦克停在初始出生格中心，状态一直处于 `Idle`。正在检查 `tank_ai/src/lib.rs` 的回合切换与开局逻辑。
+
+### Assistant #740 (2026-12-06T16:41:23Z)
+
+怀疑是 `open_dead_ends: false` 在第 7 回合随机出了不连通的迷宫区域，导致两辆坦克分别出生在隔离的连通块里，正在核查 `battle.rs` 的重生出生点选取逻辑。
+
+### Assistant #741 (2026-12-06T16:42:05Z)
+
+不是迷宫不连通（`reachable=Some(true)` 且 `phase=Playing`），正在定位 `tank_ai/src/lib.rs` 与 `opening.rs` 中为何持续返回 `Idle`。
+
+### Assistant #742 (2026-12-06T16:43:24Z)
+
+查明原因！这是 `tank_ai/tests/battle.rs` 压力测试自身的跨回合计数漏洞：回合重置时会经过 1 帧空坦克的 `Reset` 阶段，测试里的 `if snapshot.tanks().is_empty() || next.tanks().is_empty() { continue; }` 直接跳过了 `stationary` 清零，把第 5、6、7 三个回合的开局停顿与瞄准时间累加到一起误报了 300 tick。正在修复测试清零逻辑并重跑全工作区测试。
+
+### Assistant #743 (2026-12-06T16:44:18Z)
+
+测试已通过 `tank_ai` 与 `tank_debug_app`，等待其余测试收尾。
+
+### Assistant #744 (2026-12-06T16:44:26Z)
+
+全工作区测试 100% 通过（101 项 `tank_core`、31 项 `tank_ai` 及桌面/WASM/服务端测试全部绿灯）！正在重编 Release 可执行文件与 `tank_wasm.wasm`。
+
+### Assistant #745 (2026-12-06T16:44:52Z)
+
+正在后台编译 Release 可执行文件与 WASM 模块，等待编译完成。
+
+### Assistant #746 (2026-12-06T16:46:23Z)
+
+Release 二进制和 WASM 全部编译成功！正在重启本地 `tank_server`、同步对话记录并推送 `main`。

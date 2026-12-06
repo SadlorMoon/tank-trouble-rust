@@ -119,11 +119,18 @@ impl Tactics {
                 best = Some((goal, period));
             }
         };
-        if tank.weapon == WeaponKind::Bullet && max_bullets > 0 && opponents().next().is_some() {
-            let ammo = max_bullets.saturating_sub(tank.live_bullets) as f64 / max_bullets as f64;
+        if max_bullets > 0 && opponents().next().is_some() {
+            let ammo = if tank.weapon == WeaponKind::Bullet {
+                max_bullets.saturating_sub(tank.live_bullets) as f64 / max_bullets as f64
+            } else {
+                0.75
+            };
             let mut closest = CRATE_RANGE;
             let mut crate_cell = None;
-            for item in snapshot.crates().iter().rev() {
+            for (idx, item) in snapshot.crates().iter().enumerate().rev() {
+                if !snapshot.can_collect_crate(tank.id, idx) {
+                    continue;
+                }
                 let Some(cell) = maze.cell_at(item.position) else {
                     continue;
                 };

@@ -7,7 +7,10 @@ use std::{
 
 use tank_core::tank::{HULL_HALF_HEIGHT, HULL_HALF_WIDTH};
 use tank_core::{ProjectileKind, RenderSnapshot, WeaponKind};
-use tiny_skia::{ColorU8, FilterQuality, IntRect, Pixmap, PixmapPaint, Transform};
+use tiny_skia::{
+    Color, ColorU8, FillRule, FilterQuality, IntRect, Paint, PathBuilder, Pixmap, PixmapPaint,
+    Rect, Stroke, Transform,
+};
 
 const PIXELS_PER_UNIT: f32 = 4.0;
 const WEAPONS: [&str; 9] = [
@@ -395,6 +398,14 @@ impl Skin {
                 _ => {}
             }
         }
+        if !skin.extra_sprites.contains_key("crates/shield.png") {
+            if let Some(base) = skin.crate_pickup.as_ref() {
+                if let Some(synth) = synthesize_shield_crate(base) {
+                    skin.extra_sprites
+                        .insert("crates/shield.png".to_owned(), synth);
+                }
+            }
+        }
         skin.into_usable()
     }
 
@@ -409,7 +420,7 @@ impl Skin {
             Some(team_sprites(&complete, &background, (2, 2), offset, true))
         })();
         let projectile = |symbol| png(&main, symbol, 1).map(Sprite::centered);
-        let skin = Self {
+        let mut skin = Self {
             hull,
             turrets: LEGACY_TURRETS.map(|frame| load_turret(&tank, frame)),
             crate_pickup: png(&crates, "DefineSprite_13_crate", 1).map(Sprite::centered),
@@ -424,6 +435,14 @@ impl Skin {
             mines: [1, 2].map(|frame| load_mine(&main, frame)),
             ..Self::default()
         };
+        if !skin.extra_sprites.contains_key("crates/shield.png") {
+            if let Some(base) = skin.crate_pickup.as_ref() {
+                if let Some(synth) = synthesize_shield_crate(base) {
+                    skin.extra_sprites
+                        .insert("crates/shield.png".to_owned(), synth);
+                }
+            }
+        }
         skin.into_usable()
     }
 
@@ -1023,6 +1042,56 @@ fn load_turret(dir: &Path, frame: LegacyTurretFrame) -> Option<TeamSprites> {
         offset,
         false,
     ))
+}
+
+fn synthesize_shield_crate(base: &Sprite) -> Option<Sprite> {
+    let mut pix = base.image.clone();
+    let w = pix.width() as f32;
+    let h = pix.height() as f32;
+    if w <= 4.0 || h <= 4.0 {
+        return None;
+    }
+    // Clear interior crate face and draw a crisp 4399-styled shield emblem (matching web/sprites4399.js)
+    if let Some(rect) = Rect::from_xywh(w * 0.16, h * 0.16, w * 0.68, h * 0.68) {
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(0xE6, 0xE6, 0xE6, 0xFF));
+        pix.fill_rect(rect, &paint, Transform::identity(), None);
+    }
+    if let Some(outer) = PathBuilder::from_circle(w * 0.5, h * 0.5, w * 0.25) {
+        let mut fill = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        fill.set_color(Color::from_rgba8(0x1A, 0x82, 0xFF, 0x4D));
+        pix.fill_path(&outer, &fill, FillRule::Winding, Transform::identity(), None);
+
+        let mut rim = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        rim.set_color(Color::from_rgba8(0x1A, 0x53, 0xFF, 0xFF));
+        let stroke = Stroke {
+            width: (w * 0.04).max(2.0),
+            ..Stroke::default()
+        };
+        pix.stroke_path(&outer, &rim, &stroke, Transform::identity(), None);
+    }
+    if let Some(inner) = PathBuilder::from_circle(w * 0.5, h * 0.5, w * 0.14) {
+        let mut wave = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        wave.set_color(Color::from_rgba8(0xFF, 0xFF, 0xFF, 0xFF));
+        let stroke = Stroke {
+            width: (w * 0.03).max(1.5),
+            ..Stroke::default()
+        };
+        pix.stroke_path(&inner, &wave, &stroke, Transform::identity(), None);
+    }
+    Some(Sprite {
+        image: pix,
+        offset: base.offset,
+    })
 }
 
 fn load_missile(dir: &Path, symbol: &str, mask: &str) -> Option<TeamSprites> {

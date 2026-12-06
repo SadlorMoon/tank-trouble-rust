@@ -8,8 +8,8 @@ use crate::math::Point;
 use crate::maze::{Maze, WallSegment};
 use crate::tank::{first_hit_with_outline, CollisionPoints, TankId, TankPose};
 use crate::{
-    AimerSnapshot, CrateSnapshot, DeathRaySnapshot, EquipmentSnapshot, LaserSnapshot, MineSnapshot,
-    ProjectileSnapshot, RemoteSignalSnapshot, ToroTrail, WeaponKind,
+    AimerSnapshot, CrateReward, CrateSnapshot, DeathRaySnapshot, EquipmentKind, EquipmentSnapshot,
+    LaserSnapshot, MineSnapshot, ProjectileSnapshot, RemoteSignalSnapshot, ToroTrail, WeaponKind,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -64,6 +64,7 @@ pub struct RenderSnapshot {
     tanks: Vec<TankSnapshot>,
     bullets: Vec<BulletSnapshot>,
     crates: Vec<CrateSnapshot>,
+    crate_rewards: Vec<CrateReward>,
     crate_weapons: Vec<WeaponKind>,
     projectiles: Vec<ProjectileSnapshot>,
     lasers: Vec<LaserSnapshot>,
@@ -91,6 +92,7 @@ impl RenderSnapshot {
             tanks: Vec::new(),
             bullets: Vec::new(),
             crates: Vec::new(),
+            crate_rewards: Vec::new(),
             crate_weapons: Vec::new(),
             projectiles: Vec::new(),
             lasers: Vec::new(),
@@ -126,6 +128,7 @@ impl RenderSnapshot {
         self.tanks.clear();
         self.bullets.clear();
         self.crates.clear();
+        self.crate_rewards.clear();
         self.crate_weapons.clear();
         self.projectiles.clear();
         self.lasers.clear();
@@ -166,9 +169,12 @@ impl RenderSnapshot {
         for bullet in &self.bullets {
             self.tanks[bullet.owner].live_bullets += 1;
         }
-        for (crate_view, weapon) in battle.crates.views() {
+        for (crate_view, reward) in battle.crates.views() {
             self.crates.push(crate_view);
-            self.crate_weapons.push(weapon);
+            self.crate_rewards.push(reward);
+            if let CrateReward::Weapon(weapon) = reward {
+                self.crate_weapons.push(weapon);
+            }
         }
         self.projectiles.extend(battle.special.projectiles());
         self.lasers.extend(battle.special.lasers());
@@ -269,14 +275,64 @@ impl RenderSnapshot {
         &self.crates
     }
 
-    /// 返回与 `crates()[index]` 对应的武器，越界时返回 `None`。
-    pub fn crate_weapon(&self, index: usize) -> Option<WeaponKind> {
-        self.crate_weapons.get(index).copied()
+    /// 返回与 `crates()[index]` 对应的奖励（武器或装备），越界时返回 `None`。
+    pub fn crate_reward(&self, index: usize) -> Option<CrateReward> {
+        self.crate_rewards.get(index).copied()
     }
 
-    /// 武器与 `crates()` 按同一顺序排列。
+    /// 奖励与 `crates()` 按同一顺序排列。
+    pub fn crate_rewards(&self) -> &[CrateReward] {
+        &self.crate_rewards
+    }
+
+    /// 返回与 `crates()[index]` 对应的武器，若是装备箱或越界则返回 `None`。
+    pub fn crate_weapon(&self, index: usize) -> Option<WeaponKind> {
+        self.crate_rewards
+            .get(index)
+            .and_then(|reward| reward.weapon())
+    }
+
+    /// 返回与 `crates()[index]` 对应的装备，若是武器箱或越界则返回 `None`。
+    pub fn crate_equipment(&self, index: usize) -> Option<EquipmentKind> {
+        self.crate_rewards
+            .get(index)
+            .and_then(|reward| reward.equipment())
+    }
+
+    /// 返回当前场上所有武器箱对应的武器列表（按出现顺序，不含护盾/蛮牛装备箱）。
     pub fn crate_weapons(&self) -> &[WeaponKind] {
         &self.crate_weapons
+    }
+
+    /// 判断 `tank_id` 当前是否有资格拾取 `crates()[crate_index]`（与 `CrateSystem::advance` 完全同源）。
+    pub fn can_collect_crate(&self, tank_id: TankId, crate_index: usize) -> bool {
+        let Some(tank) = self.tanks.iter().find(|t| t.id == tank_id) else {
+            return false;
+        };
+        if !tank.alive {
+            return false;
+        }
+        let Some(reward) = self.crate_reward(crate_index) else {
+            return false;
+        };
+        let own_equip = self.equipment.iter().find_map(|eq| match *eq {
+            EquipmentSnapshot::Shield { owner, .. } if owner == tank_id => {
+                Some(EquipmentKind::Shield)
+            }
+            EquipmentSnapshot::ElToro { owner, .. } if owner == tank_id => {
+                Some(EquipmentKind::ElToro)
+            }
+            _ => None,
+        });
+        match reward {
+            CrateReward::Weapon(_) => {
+                tank.weapon == WeaponKind::Bullet && own_equip != Some(EquipmentKind::ElToro)
+            }
+            CrateReward::Equipment(EquipmentKind::Shield) => own_equip.is_none(),
+            CrateReward::Equipment(EquipmentKind::ElToro) => {
+                tank.weapon == WeaponKind::Bullet && own_equip.is_none()
+            }
+        }
     }
     pub fn projectiles(&self) -> &[ProjectileSnapshot] {
         &self.projectiles
@@ -356,7 +412,7 @@ impl RenderSnapshot {
 
         fnv_mix(&mut h, self.crates.len() as u64);
         for (i, c) in self.crates.iter().enumerate() {
-            fnv_mix_crate(&mut h, c, self.crate_weapons.get(i).copied());
+            fnv_mix_crate(&mut h, c, self.crate_rewards.get(i).copied());
         }
 
         fnv_mix(&mut h, self.mines.len() as u64);
@@ -471,9 +527,9 @@ fn fnv_mix_projectile(h: &mut u64, p: &ProjectileSnapshot) {
 }
 
 #[inline]
-fn fnv_mix_crate(h: &mut u64, c: &CrateSnapshot, weapon: Option<WeaponKind>) {
+fn fnv_mix_crate(h: &mut u64, c: &CrateSnapshot, reward: Option<CrateReward>) {
     fnv_mix(h, u64::from(c.landed));
-    fnv_mix(h, weapon.map_or(255u64, |w| w as u64));
+    fnv_mix(h, reward.map_or(255u64, |r| u64::from(r.encode_tag())));
     fnv_mix_f64(h, c.position.x);
     fnv_mix_f64(h, c.position.y);
 }

@@ -767,6 +767,15 @@ impl Battle {
         self.crates.enabled()
     }
 
+    /// 设置之后生成的箱子装备奖池（护盾 / 蛮牛），按固定顺序均匀参与抽取。
+    pub fn set_enabled_equipment(&mut self, equipment: &[EquipmentKind]) {
+        self.crates.set_enabled_equipment(equipment);
+    }
+
+    pub fn enabled_equipment(&self) -> &[EquipmentKind] {
+        self.crates.enabled_equipment()
+    }
+
     /// Immediately equips a living tank in the debug sandbox.
     pub fn debug_set_weapon(&mut self, id: TankId, weapon: WeaponKind) -> bool {
         let Some(tank) = self.tanks.get_mut(id).filter(|tank| tank.is_alive()) else {

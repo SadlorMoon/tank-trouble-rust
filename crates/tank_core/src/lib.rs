@@ -28,7 +28,7 @@ pub use rng::{GameRng, SplitMix64};
 pub use snapshot::{BulletSnapshot, RenderSnapshot, TankSnapshot};
 pub use tank::{CollisionPoints, Tank, TankId, TankInput, TankPose, MAX_COLLISION_POINTS};
 
-pub use crate_pickup::CrateSnapshot;
+pub use crate_pickup::{CrateReward, CrateSnapshot, DEFAULT_CRATE_EQUIPMENT};
 pub use equipment::{EquipmentKind, EquipmentSnapshot, ShieldImpact, ToroPhase, ToroTrail};
 pub use special::{
     AimerSnapshot, DeathRaySnapshot, LaserSnapshot, MineSnapshot, ProjectileKind,

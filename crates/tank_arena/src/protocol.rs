@@ -614,7 +614,10 @@ pub fn build_tick_observation(
             weapon: visible
                 .crate_weapon(idx)
                 .map(|w| weapon_to_str(w).to_string()),
-            equip: None,
+            equip: visible.crate_equipment(idx).map(|e| match e {
+                EquipmentKind::Shield => "shield".to_string(),
+                EquipmentKind::ElToro => "el_toro".to_string(),
+            }),
             landed: c.landed,
         })
         .collect();

@@ -513,11 +513,15 @@ impl RoundMemory {
                 (tank.pose, false)
             };
             // A crate can replace the weapon before this tick's pull is handled.
-            let near_crate = tank.weapon == WeaponKind::Bullet
-                && snapshot
-                    .crates()
-                    .iter()
-                    .any(|item| distance(item.position, pose.position) <= maze.scale() * 0.65);
+            let near_crate = snapshot
+                .crates()
+                .iter()
+                .enumerate()
+                .any(|(idx, item)| {
+                    snapshot.can_collect_crate(tank.id, idx)
+                        && snapshot.crate_equipment(idx) != Some(tank_core::EquipmentKind::Shield)
+                        && distance(item.position, pose.position) <= maze.scale() * 0.65
+                });
             if !blocked && !near_crate {
                 if let Some(fire) =
                     FireControl::new(maze, &walls, tank, &targets, self.gatling_held)
@@ -728,25 +732,32 @@ impl RoundMemory {
         let Some((id, cell, range)) = nearest else {
             return Goal::Idle;
         };
-        if tank.weapon == WeaponKind::Bullet && !toro {
-            let best_crate = snapshot
-                .crates()
-                .iter()
-                .filter_map(|item| {
-                    let cell = maze.cell_at(item.position)?;
-                    Some((cell, self.navigation.distance(start, cell)?))
-                })
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((cell, distance)) = best_crate {
-                let cutoff = if ammo_used >= max_bullets {
+        let best_crate = snapshot
+            .crates()
+            .iter()
+            .enumerate()
+            .filter(|&(idx, _)| snapshot.can_collect_crate(tank.id, idx))
+            .filter_map(|(_, item)| {
+                let cell = maze.cell_at(item.position)?;
+                Some((cell, self.navigation.distance(start, cell)?))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((cell, distance)) = best_crate {
+            let cutoff = if tank.weapon == WeaponKind::Bullet && !toro {
+                if ammo_used >= max_bullets {
                     10.0
                 } else {
                     (range + 2.0).min(10.0)
-                };
-                if distance <= cutoff {
-                    return Goal::Collect(cell);
                 }
+            } else {
+                // Holding a special weapon: only detour briefly for a nearby Shield crate.
+                range.min(4.0)
+            };
+            if distance <= cutoff {
+                return Goal::Collect(cell);
             }
+        }
+        if tank.weapon == WeaponKind::Bullet && !toro {
             if max_bullets > 0
                 && ammo_used >= max_bullets
                 && range < 10.0

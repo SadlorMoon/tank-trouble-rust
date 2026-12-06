@@ -758,6 +758,10 @@ fn p0_and_p1_duel_for_three_thousand_ticks_with_all_crate_weapons() {
             let mut next = battle.snapshot();
             let restarted = next.round_number() != snapshot.round_number();
             restarts += usize::from(restarted);
+            if restarted {
+                stalled = [0; 2];
+                stationary = [0; 2];
+            }
             if (restarted || next.tick() % 90 == 0) && !next.frozen() && battle.debug_spawn_crate()
             {
                 next = battle.snapshot();
@@ -783,21 +787,18 @@ fn p0_and_p1_duel_for_three_thousand_ticks_with_all_crate_weapons() {
                     && !before.control_locked
                     && advance < next.scale() * 0.018;
                 if diagnose && seed == 119 && id == 1 && (2500..=2815).contains(&next.tick()) {
-                    let foe = &snapshot.tanks()[0];
-                    let cell = battle.maze().cell_at(before.pose.position);
-                    let passages = cell.map(|cell| {
-                        battle
-                            .maze()
-                            .reachable_from(cell)
-                            .into_iter()
-                            .filter(|to| battle.maze().has_passage(cell, *to))
-                            .collect::<Vec<_>>()
-                    });
                     eprintln!(
-                        "tick {} round {} P2 {:?} -> {:?} {:?} input={:?} {:?}=>{:?} lock={} {advance:.3}; P1 {:?} {:?}=>{:?}; cell {cell:?} passages {passages:?} ammo P1/P2={}/{} projectiles={:?} crates={:?}",
-                        next.tick(), snapshot.round_number(), before.pose, after.pose, bots[id].status(),
-                        input[id], before.weapon, after.weapon, before.control_locked, foe.pose, foe.weapon, next.tanks()[0].weapon,
-                        foe.live_bullets, before.live_bullets, snapshot.projectiles(), snapshot.crates()
+                        "tick {} r={} status={:?} input={:?} pos={:?} foe_pos={:?} eq={:?} crates={:?} w={:?} fw={:?}",
+                        next.tick(),
+                        snapshot.round_number(),
+                        bots[id].status(),
+                        input[id],
+                        before.pose,
+                        snapshot.tanks()[0].pose,
+                        snapshot.equipment(),
+                        snapshot.crate_rewards(),
+                        before.weapon,
+                        snapshot.tanks()[0].weapon
                     );
                 }
                 if no_progress && (input[id].forward || input[id].backward) {
@@ -815,8 +816,21 @@ fn p0_and_p1_duel_for_three_thousand_ticks_with_all_crate_weapons() {
                 longest_stationary[id] = longest_stationary[id].max(stationary[id]);
                 assert!(
                     stationary[id] < 300,
-                    "slot {id} made no progress at seed {seed}, tick {}",
-                    next.tick()
+                    "slot {id} made no progress at seed {seed}, tick {}: round={} frozen={} phase={:?} status={:?} weapon={:?} pose={:?} cell={:?} foe_alive={} foe_cell={:?} reachable={:?} input={:?} eq={:?} crates={:?}",
+                    next.tick(),
+                    snapshot.round_number(),
+                    snapshot.frozen(),
+                    snapshot.phase(),
+                    bots[id].status(),
+                    before.weapon,
+                    before.pose,
+                    battle.maze().cell_at(before.pose.position),
+                    snapshot.tanks()[1 - id].alive,
+                    battle.maze().cell_at(snapshot.tanks()[1 - id].pose.position),
+                    battle.maze().cell_at(before.pose.position).zip(battle.maze().cell_at(snapshot.tanks()[1 - id].pose.position)).map(|(a, b)| battle.maze().reachable_from(a).contains(&b)),
+                    input[id],
+                    snapshot.equipment(),
+                    snapshot.crate_rewards()
                 );
             }
             snapshot = next;

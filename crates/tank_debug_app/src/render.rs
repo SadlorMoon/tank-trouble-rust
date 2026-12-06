@@ -778,8 +778,19 @@ impl Canvas<'_> {
             let center = translated(item.position, origin);
             if let Some(sprite) = skin.and_then(|skin| {
                 snapshot
-                    .crate_weapon(index)
-                    .and_then(|weapon| skin.crate_face(CrateItem::Weapon(weapon)))
+                    .crate_reward(index)
+                    .and_then(|reward| {
+                        let item = match reward {
+                            tank_core::CrateReward::Weapon(weapon) => CrateItem::Weapon(weapon),
+                            tank_core::CrateReward::Equipment(tank_core::EquipmentKind::Shield) => {
+                                CrateItem::Shield
+                            }
+                            tank_core::CrateReward::Equipment(tank_core::EquipmentKind::ElToro) => {
+                                CrateItem::ElToro
+                            }
+                        };
+                        skin.crate_face(item)
+                    })
                     .or_else(|| {
                         [
                             "crates/generic_dots.png",
