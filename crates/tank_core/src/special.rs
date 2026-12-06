@@ -215,9 +215,10 @@ impl Flight {
     #[cfg(test)]
     fn advance(&mut self, maze: &Maze, tanks: &mut [Tank], hits: &mut Vec<Hit>) -> bool {
         let mut grace = [0u8; MAX_TANKS];
-        self.advance_with_brawl(maze, tanks, hits, false, &mut grace)
+        self.advance_with_brawl(maze, tanks, hits, false, &mut grace, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn advance_with_brawl(
         &mut self,
         maze: &Maze,
@@ -225,9 +226,10 @@ impl Flight {
         hits: &mut Vec<Hit>,
         brawl_shield: bool,
         brawl_grace: &mut [u8; MAX_TANKS],
+        custom_teams: Option<&[u8; MAX_TANKS]>,
     ) -> bool {
         if matches!(self.mode, FlightMode::Fragment { .. }) {
-            return self.advance_fragment(maze, tanks, hits);
+            return self.advance_fragment(maze, tanks, hits, custom_teams);
         }
         if let FlightMode::Frag { detonated } = self.mode {
             if detonated || !tanks[self.owner].is_alive() {
@@ -235,13 +237,13 @@ impl Flight {
             }
         }
         if matches!(self.mode, FlightMode::Remote { .. }) {
-            return self.advance_remote(maze, tanks, hits, brawl_shield, brawl_grace);
+            return self.advance_remote(maze, tanks, hits, brawl_shield, brawl_grace, custom_teams);
         }
         if brawl_shield && matches!(self.mode, FlightMode::Gatling) {
             let hit_enemy_or_any = self.deadly == 0;
             for _ in 0..self.mode.substeps() {
                 bounce_step(maze, &mut self.position, &mut self.step);
-                if hit_tanks_at(tanks, hits, self.owner, self.position, |tank| {
+                if hit_tanks_at(tanks, hits, self.owner, self.position, custom_teams, |tank| {
                     hit_enemy_or_any || tank.id() != self.owner
                 }) {
                     return false;
@@ -257,11 +259,18 @@ impl Flight {
                 tanks,
                 self.owner,
                 self.position,
+                custom_teams,
                 &mut self.homing_cache,
             ) {
                 self.mode = FlightMode::Homing(HomingPhase::Seeking(Some(target_id)));
                 if brawl_shield {
-                    if self.advance_homing_brawl(maze, tanks, Some(target), brawl_grace) {
+                    if self.advance_homing_brawl(
+                        maze,
+                        tanks,
+                        Some(target),
+                        brawl_grace,
+                        custom_teams,
+                    ) {
                         return false;
                     }
                 } else {
@@ -272,13 +281,15 @@ impl Flight {
                 self.mode = FlightMode::Homing(HomingPhase::Ballistic);
             }
         } else if brawl_shield && matches!(self.mode, FlightMode::Homing(_)) {
-            if self.advance_homing_brawl(maze, tanks, None, brawl_grace) {
+            if self.advance_homing_brawl(maze, tanks, None, brawl_grace, custom_teams) {
                 return false;
             }
         } else {
             self.advance_wall_steps(maze, None);
         }
-        if self.deadly == 0 && hit_tanks_at(tanks, hits, self.owner, self.position, |_| true) {
+        if self.deadly == 0
+            && hit_tanks_at(tanks, hits, self.owner, self.position, custom_teams, |_| true)
+        {
             return false;
         }
         if let FlightMode::Homing(HomingPhase::Blind(left)) = self.mode {
@@ -300,6 +311,7 @@ impl Flight {
         tanks: &mut [Tank],
         target: Option<Point>,
         brawl_grace: &mut [u8; MAX_TANKS],
+        custom_teams: Option<&[u8; MAX_TANKS]>,
     ) -> bool {
         let scale = maze.scale();
         let is_blind = matches!(self.mode, FlightMode::Homing(HomingPhase::Blind(_)));
@@ -313,7 +325,7 @@ impl Flight {
             for tank in tanks.iter() {
                 if !tank.is_alive()
                     || tank.equipment() != Some(EquipmentKind::Shield)
-                    || crate::battle::same_team(tank_count, self.owner, tank.id())
+                    || crate::battle::same_team(custom_teams, tank_count, self.owner, tank.id())
                     || (is_blind && tank.id() == self.owner)
                 {
                     continue;
@@ -366,6 +378,7 @@ impl Flight {
         *angle_deg = angle_deg.rem_euclid(360.0);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn advance_remote(
         &mut self,
         maze: &Maze,
@@ -373,6 +386,7 @@ impl Flight {
         hits: &mut Vec<Hit>,
         brawl_shield: bool,
         brawl_grace: &mut [u8; MAX_TANKS],
+        custom_teams: Option<&[u8; MAX_TANKS]>,
     ) -> bool {
         let FlightMode::Remote {
             angle_deg,
@@ -437,7 +451,7 @@ impl Flight {
         let tank_count = tanks.len();
         if let Some(victim) = tanks.iter().find(|tank| {
             tank.is_alive()
-                && !crate::battle::same_team(tank_count, self.owner, tank.id())
+                && !crate::battle::same_team(custom_teams, tank_count, self.owner, tank.id())
                 && tank.contains(self.position)
                 && !(tank.id() == self.owner && tank.equipment.protects_owner())
         }) {
@@ -471,7 +485,13 @@ impl Flight {
         }
     }
 
-    fn advance_fragment(&mut self, maze: &Maze, tanks: &mut [Tank], hits: &mut Vec<Hit>) -> bool {
+    fn advance_fragment(
+        &mut self,
+        maze: &Maze,
+        tanks: &mut [Tank],
+        hits: &mut Vec<Hit>,
+        custom_teams: Option<&[u8; MAX_TANKS]>,
+    ) -> bool {
         let FlightMode::Fragment {
             fade,
             rotation,
@@ -497,7 +517,7 @@ impl Flight {
             }
         }
         *rotation = (*rotation + *spin).rem_euclid(360.0);
-        !hit_tanks_at(tanks, hits, self.owner, self.position, |_| true)
+        !hit_tanks_at(tanks, hits, self.owner, self.position, custom_teams, |_| true)
     }
 
     fn fragments<'a>(
@@ -542,6 +562,7 @@ fn homing_target_cached(
     tanks: &[Tank],
     owner: TankId,
     position: Point,
+    custom_teams: Option<&[u8; MAX_TANKS]>,
     cache: &mut Option<(Cell, DistanceField)>,
 ) -> Option<(TankId, Point)> {
     let cell = maze.cell_at(position)?;
@@ -555,7 +576,9 @@ fn homing_target_cached(
     let (_, distances) = cache.as_ref()?;
     let (_, _, tank_id, target) = tanks
         .iter()
-        .filter(|tank| tank.is_alive() && !crate::battle::same_team(tanks.len(), owner, tank.id()))
+        .filter(|tank| {
+            tank.is_alive() && !crate::battle::same_team(custom_teams, tanks.len(), owner, tank.id())
+        })
         .filter_map(|tank| {
             let target = maze.cell_at(tank.pose().position)?;
             let distance = distances.distance_to(target)?;
@@ -581,7 +604,7 @@ fn homing_target(
     position: Point,
 ) -> Option<(TankId, Point)> {
     let mut cache = None;
-    homing_target_cached(maze, tanks, owner, position, &mut cache)
+    homing_target_cached(maze, tanks, owner, position, None, &mut cache)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -613,7 +636,13 @@ impl Laser {
         }
     }
 
-    fn advance(&mut self, maze: &Maze, tanks: &mut [Tank], hits: &mut Vec<Hit>) -> bool {
+    fn advance(
+        &mut self,
+        maze: &Maze,
+        tanks: &mut [Tank],
+        hits: &mut Vec<Hit>,
+        custom_teams: Option<&[u8; MAX_TANKS]>,
+    ) -> bool {
         if self.active_ticks == 0 {
             self.points
                 .drain(..LASERHITCHECKINTERVALS.min(self.points.len()));
@@ -624,7 +653,9 @@ impl Laser {
             self.deadly = self.deadly.saturating_sub(1);
             bounce_step(maze, &mut self.position, &mut self.step);
             self.points.push(self.position);
-            if self.deadly == 0 && hit_tanks_at(tanks, hits, self.owner, self.position, |_| true) {
+            if self.deadly == 0
+                && hit_tanks_at(tanks, hits, self.owner, self.position, custom_teams, |_| true)
+            {
                 self.active_ticks = 0;
                 break;
             }
@@ -1410,7 +1441,17 @@ impl SpecialWeapons {
     ) {
         let was_alive = [true; MAX_TANKS];
         let mut grace = [0u8; MAX_TANKS];
-        self.advance_with_brawl(maze, tanks, rng, hits, frame, false, &was_alive, &mut grace);
+        self.advance_with_brawl(
+            maze,
+            tanks,
+            rng,
+            hits,
+            frame,
+            false,
+            &was_alive,
+            &mut grace,
+            None,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1424,18 +1465,19 @@ impl SpecialWeapons {
         brawl_shield: bool,
         was_alive: &[bool; MAX_TANKS],
         brawl_grace: &mut [u8; MAX_TANKS],
+        custom_teams: Option<&[u8; MAX_TANKS]>,
     ) {
         let scale = maze.scale();
         let laser_hits_start = hits.len();
         retain_existing(&mut self.lasers, frame.lasers, |laser| {
-            laser.advance(maze, tanks, hits)
+            laser.advance(maze, tanks, hits, custom_teams)
         });
         if brawl_shield && hits.len() > laser_hits_start {
             absorb_brawl_shield_hits(tanks, was_alive, brawl_grace, hits, laser_hits_start, scale, 10);
         }
         let ray_hits_start = hits.len();
         retain_existing(&mut self.death_rays, frame.death_rays, |ray| {
-            if ray.advance(maze, tanks, hits) {
+            if ray.advance(maze, tanks, hits, custom_teams) {
                 return true;
             }
             tanks[ray.view().owner].set_weapon(WeaponKind::Bullet);
@@ -1447,7 +1489,14 @@ impl SpecialWeapons {
         let mut fragments = Vec::new();
         retain_existing(&mut self.flights, frame.flights, |flight| {
             let flight_hits_start = hits.len();
-            let keep = flight.advance_with_brawl(maze, tanks, hits, brawl_shield, brawl_grace);
+            let keep = flight.advance_with_brawl(
+                maze,
+                tanks,
+                hits,
+                brawl_shield,
+                brawl_grace,
+                custom_teams,
+            );
             if brawl_shield && hits.len() > flight_hits_start {
                 let grace_ticks = match flight.mode {
                     FlightMode::Gatling => 2,
@@ -1613,7 +1662,7 @@ mod tests {
         let start = beam.position;
         let mut hits = Vec::new();
         for tick in 1..=8 {
-            assert!(beam.advance(&maze, &mut tanks, &mut hits));
+            assert!(beam.advance(&maze, &mut tanks, &mut hits, None));
             assert_eq!(beam.points.len(), 70 * tick);
             close(
                 beam.position.x - start.x,
@@ -1624,7 +1673,7 @@ mod tests {
         assert!(hits.is_empty());
         assert_eq!(tanks[0].weapon(), WeaponKind::Bullet);
         for tick in 1..=8 {
-            assert_eq!(beam.advance(&maze, &mut tanks, &mut hits), tick < 8);
+            assert_eq!(beam.advance(&maze, &mut tanks, &mut hits, None), tick < 8);
         }
     }
 
@@ -1639,7 +1688,7 @@ mod tests {
         let target = Tank::new(1, TankPose::new(target_position, 0.0), scale);
         let mut tanks = [owner, target];
         let mut hits = Vec::new();
-        assert!(beam.advance(&maze, &mut tanks, &mut hits));
+        assert!(beam.advance(&maze, &mut tanks, &mut hits, None));
         assert_eq!(
             hits,
             [Hit {
@@ -1650,7 +1699,7 @@ mod tests {
         assert_eq!(beam.active_ticks, 0);
         assert_eq!(beam.points.len(), 7);
         assert!(!tanks[1].is_alive());
-        assert!(!beam.advance(&maze, &mut tanks, &mut hits));
+        assert!(!beam.advance(&maze, &mut tanks, &mut hits, None));
     }
 
     #[test]
@@ -2121,7 +2170,7 @@ mod tests {
             let center = maze.cell_center(Cell::new(col, 0)).unwrap();
             for dx in [-2.0, 0.0, 2.0] {
                 let pos = Point::new(center.x + dx, center.y);
-                let cached = homing_target_cached(&maze, &tanks, 0, pos, &mut cache);
+                let cached = homing_target_cached(&maze, &tanks, 0, pos, None, &mut cache);
                 let fresh = homing_target(&maze, &tanks, 0, pos);
                 assert_eq!(cached, fresh);
             }

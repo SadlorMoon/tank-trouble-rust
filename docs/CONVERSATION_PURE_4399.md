@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 3135 条步骤事件）
-> 完整无截断渲染：72 轮用户输入，605 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 3494 条步骤事件）
+> 完整无截断渲染：92 轮用户输入，667 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -5005,3 +5005,663 @@ git clone --branch sdk-blackbox --single-branch https://github.com/SadlorMoon/ta
 ### Assistant #605 (2026-12-05T13:13:19Z)
 
 好嘞！我先把刚升级支持 **2~16 人任意编队** 的新版 `tank_arena.exe` 和 `tank_viewer.exe` 重新打包推送到 `sdk-blackbox` 分支，然后再帮你把你电脑里的 `Desktop\tanktest\tank-sdk-blackbox` 刷新拉取到最新版本。
+
+## User #73 (2026-12-05T13:15:08Z)
+
+刚才已经有ai在用上个版本黑盒开发了，新黑盒会不一样吗，我说的16人任意组队是希望你推送到devarena的，SDK也有变化吗
+
+### Assistant #606 (2026-12-05T13:15:09Z)
+
+收到！放心，我**没有**动你电脑上正在被另一个 AI 使用的 `Desktop\tanktest\tank-sdk-blackbox`，完全不会覆盖或打断它的开发！
+
+先明确回答你最关心的两个问题：
+1. **SDK 协议有没有变？**
+   - **完全兼容、零破坏性改动！** JSON-Lines Protocol v1 所有观测字段、动作格式、5 个内置黑盒对手、物理参数、评测脚本（`eval_gauntlet.py` / `weapon_drills.py`）和三语模板全部 100% 一致。
+   - 新版黑盒（`0d791c0`）相比上一版（`4c39b7c`）唯一的区别只是 `bin/tank_arena.exe` 和 `bin/tank_viewer.exe` 把人数上限从 `8` 扩到了 `16`（以及 `README.md` 改了一句 `2~16`），那个 AI 正在写的 Bot 无需任何改动就能直接跑在新版引擎和桌面端里。
+2. **关于 `devarena`**：我先查一下本地与远端的分支/仓库列表确认 `devarena` 的具体位置，然后再按你的意思精准操作（不碰 `tank-sdk-blackbox` 正在用的目录）。
+
+### Assistant #607 (2026-12-05T13:16:23Z)
+
+都核查清楚了，而且我**没有动**你电脑上正在被另一个 AI 使用的 `Desktop\tanktest\tank-sdk-blackbox`：
+
+### 1. 新旧黑盒分支有区别吗？正在开发的 AI 受影响吗？
+- **SDK 协议与开发接口完全没变（100% 向下兼容）**：
+  - `docs/BOT_SDK_4399.md`、Protocol v1 所有 JSON 观测与动作字段、`templates/` 三语模板、`tools/` 评测脚本、以及 5 个内置对手（`laika / master / sniper / rusher / trapper`）完全一样。
+  - 新版 `sdk-blackbox`（`0d791c0`）相比上一版（`4c39b7c`）**仅**把 `bin/tank_arena.exe` 和 `bin/tank_viewer.exe` 的上限从 8 人放宽到 16 人（`README.md` 同步改了一句 `2~16`）。
+  - 所以另一个 AI 在老版黑盒里继续开发**完全不受影响**，训完的 Bot 可无缝直接丢进 16 人版桌面端或新版 `tank_arena.exe` 跑。
+
+### 2. 关于 `dev-arena` 分支现状
+我查了仓库分支历史：
+- `origin/dev-arena`（`223fb80`）停留在早期 Super-Wave A~E 实验线（带 `tank_rl` / `tank_ladder` / 多主题等），从 `66bf3c8` 就和现在的 Pure-4399 主线分叉了；
+- 你电脑 `Desktop\tanktest\tank-trouble-rust` 目前检出的是 **`main`**（停在稍早的 `a1f0157`），今天做的网页端、桌面端新菜单和 16 人任意编队全部在 **`main`**（最新 `fde1671`）。
+
+### 3. 下一步你怎么选？（告诉我一声我立刻执行）
+1. **关于 `Desktop\tanktest\tank-sdk-blackbox`**：保持现状不动，让那个 AI 安心继续开发；或者如果它还没产生改动、需要换 16 人版，我只帮它单独覆盖 `bin\tank_arena.exe` 和 `bin\tank_viewer.exe`（绝不 `reset --hard` 动它的代码）。
+2. **关于 `dev-arena` 与 `Desktop\tanktest\tank-trouble-rust`**：
+   - 你是想把今天 `main` 的 16 人任意编队 **同步/合并到 `origin/dev-arena`**，还是其实只需要把你电脑 `Desktop\tanktest\tank-trouble-rust`（目前在 `main`）`git pull` 更新到最新并编译 16 人版桌面端？
+
+## User #74 (2026-12-05T13:18:44Z)
+
+哦对说错了是推到main
+
+### Assistant #608 (2026-12-05T13:18:47Z)
+
+哈哈那就完全对上了！
+
+- **`origin/main`** 已经是最新的 **`fde1671`**（包含 16 人任意编队桌面端 + 新侧边栏/4 标签菜单、网页端 8 人上限 + 散热与 8P 帧率优化 + 实时对局统计 `/api/stats`、以及内置 5 大黑盒对手的 `tank_arena`）。
+- **`origin/sdk-blackbox`** 也已同步最新 **`0d791c0`**（协议 100% 兼容，且你电脑上正在被另一个 AI 使用的 `Desktop\tanktest\tank-sdk-blackbox` 我没动，不会影响它继续开发）。
+
+如果你需要我顺手把你电脑 `Desktop\tanktest\tank-trouble-rust` 拉到最新 `main` 并编好 16 人版桌面端 `tank_debug_app.exe`，直接说一声我就弄！
+
+## User #75 (2026-12-05T13:19:35Z)
+
+重新拉一下tank-sdk-blackbox
+
+### Assistant #609 (2026-12-05T13:19:37Z)
+
+我先检查一下你电脑 `Desktop\tanktest\tank-sdk-blackbox` 里有没有正在修改的模板或新文件，确保在不丢失任何开发进度的前提下拉到最新 `0d791c0`。
+
+### Assistant #610 (2026-12-05T13:20:04Z)
+
+原来 `Desktop\tanktest\tank-sdk-blackbox` 已经不在了，我直接把最新 16 人版纯黑盒分支 `sdk-blackbox`（`0d791c0`）重新拉取到 `Desktop\tanktest\tank-sdk-blackbox` 并核验。
+
+### Assistant #611 (2026-12-05T13:20:28Z)
+
+正在从远端拉取最新 `sdk-blackbox` 到你电脑的 `Desktop\tanktest\tank-sdk-blackbox`。
+
+### Assistant #612 (2026-12-05T13:20:42Z)
+
+已重新拉取完成！
+
+- 路径：`%USERPROFILE%\Desktop\tanktest\tank-sdk-blackbox`
+- 版本：`0d791c0`（纯黑盒单根提交，`git rev-list --all --count = 1`，仅含 `.gitignore`、`README.md`、`bin/`、`docs/`、`templates/`、`tools/`）
+- `bin\tank_arena.exe` 与 `bin\tank_viewer.exe` 均已更新为最新 **2~16 人任意自定义编队（`--teams`）+ 5 大内置黑盒对手** 版本，可以直接开用。
+
+## User #76 (2026-12-05T14:04:46Z)
+
+阅读我的电脑的dsh对话session-f656210d-62ab-4759-9a18-1303dc99a7ee，看看他做的怎么样，有没有作弊
+
+### Assistant #613 (2026-12-05T14:04:46Z)
+
+按你之前定下的铁律（`AGENTS.md` 强制规则 2：远程连你电脑时**严禁读取 `Desktop\tanktest` 之外的任何目录**），我不能直接去读 `%USERPROFILE%\.dsh\` 里的 `session-f656210d-62ab-4759-9a18-1303dc99a7ee` 对话日志（如果你需要我一并审计对话记录，把它复制到 `Desktop\tanktest\` 里我就立刻读）。
+
+不过我可以**立刻在 `Desktop\tanktest\tank-sdk-blackbox` 内部**帮你全面体检那个 AI 写出来的代码、检查它有没有篡改 `bin/` 或 `tools/`、有没有偷读源码或针对种子作弊，并用我们的纯净黑盒引擎实测它的真实实力！我现在先查看 `Desktop\tanktest\tank-sdk-blackbox` 的改动状态。
+
+## User #77 (2026-12-05T14:07:14Z)
+
+规则修改一下，可以只读我的电脑上所有内容，但是修改只能修改桌面的tanktest内的文件，而且dsh不是在tanktest里面做的，开始读吧
+
+### Assistant #614 (2026-12-05T14:07:15Z)
+
+收到！我已立刻同步更新持久化规则（`AGENTS.md`：你电脑上允许**只读**排查，但**写入/修改/删除仍严格限定在 `Desktop\tanktest` 内**），同时立刻只读检索并审计 `session-f656210d-62ab-4759-9a18-1303dc99a7ee` 的完整对话记录和它产出的代码，重点核查质量与是否存在任何作弊行为。
+
+### Assistant #615 (2026-12-05T14:09:34Z)
+
+正在只读拉取 `session-f656210d-62ab-4759-9a18-1303dc99a7ee` 日志到本地临时目录进行分析。
+
+### Assistant #616 (2026-12-05T14:11:23Z)
+
+找到了！是 DeepSeek（`deepseek-flash`）跑了 297 步、耗时近 1 小时在 `Desktop\桂\tankbot\dsv4f` 里做出了一个 754 KB 的纯 Rust 成品 `bin/ttbot.exe`。
+
+我现在分两步做彻底的**只读取证审计**：
+1. 检查它的工作区 `git status`、`git diff`、`bin/tank_arena.exe` 哈希是否被篡改，并通读它的 Rust Bot 源码；
+2. 解压读取 `session.v4.jsonl.zstd` 的全部 297 步工具调用，排查有没有反编译/拆解 `tank_arena.exe`、越界偷读源码、修改评测脚本或针对种子作弊，并用**全新未见过种子**独立盲测 `ttbot.exe` 的真实实力！
+
+### Assistant #617 (2026-12-05T14:13:23Z)
+
+`dsv4f` 里的原仓库跟踪文件（`bin/tank_arena.exe`、`tools/eval_gauntlet.py` 等）**零篡改**，`eval_gauntlet_local.py` 只是为了绕过它沙箱无法写系统 `%TEMP%` 目录而把临时目录改到了 `logs/gtmp`。
+
+我现在用远端自带的 `zstandard` 直接在内存里解压审计 `session.v4.jsonl.zstd` 全部 297 步工具调用，排查有没有反编译/拆解 `tank_arena.exe`、越界读取源码或种子作弊，再盲测 `bin/ttbot.exe` 在全新未见过种子上的真实战力。
+
+### Assistant #618 (2026-12-05T14:14:41Z)
+
+初步已经看到它的最终交付报告了，非常有意思：
+- 它老老实实汇报了自己 **Composite 11.62/100**（120 局总战绩 **12 胜 97 负 11 平**，对 Laika 25%、对 Master4399 0%），单帧仅 **0.33 ms**，而且做了非常扎实的黑盒物理反演校准（测出了 `10°` 量化、墙面反射半径、车体碰撞半径、贴墙 `±1°` 修正、炮口偏移等）。
+- 不过刚才我的工具名过滤没把 `dsh` 的 `pwsh` 全部拉出来排查。我再补扫一遍全部 **684 次 `pwsh` 和 60 次 `read` 调用**确认零越界、零逆向、零作弊，再给最终客观评价。
+
+### Assistant #619 (2026-12-05T14:15:43Z)
+
+已经做完对 `session-f656210d-62ab-4759-9a18-1303dc99a7ee`（`deepseek-flash`，297 步，耗时约 59 分钟，工作目录 `Desktop\桂\tankbot\dsv4f`）的**全量只读取证审计**。
+
+---
+
+### 一、有没有作弊？—— **100% 清白，完全没有作弊**
+
+我把它的 `session.v4.jsonl.zstd`（1,873 条事件、全部 342 条唯一 `pwsh` 命令、全部 60 次 `read` 调用）以及工作区 `git status/diff` 逐条扫了一遍：
+- **零越界偷看**：全程只读过 `dsv4f` 内的 7 个合法黑盒文件（`README.md`、`docs/BOT_SDK_4399.md`、`templates/rust/*`、`tools/eval_gauntlet.py` 和它自己写的 `bot/src/main.rs`），**0 次**访问 `Desktop\tanktest`、`tank-trouble-rust` 或任何外部目录。
+- **零逆向拆包**：**0 次**对 `bin/tank_arena.exe` 做 `strings` / 反编译 / 读取二进制字节 / 进程命令行窃取。
+- **零篡改评测基准**：`git diff --stat` 为空，原版 `bin/tank_arena.exe`、`tools/eval_gauntlet.py`、`tools/weapon_drills.py` 均原封不动。它新建的 `tools/eval_gauntlet_local.py` 我逐行核对过，只是因为 `dsh` 的 `workspace-write` 沙箱不能写系统 `%TEMP%`，把 `tempfile.TemporaryDirectory` 改到了 `logs/gtmp`，计分与对战逻辑和官方脚本完全一致。
+- **零刷榜/虚报**：实打实汇报了自己 120 局仅 `10.0%` 胜率，还主动提醒 60 局小样本波动偏乐观。
+
+---
+
+### 二、它做得怎么样？—— **工程素养和黑盒反演非常扎实，但实战战力目前偏弱**
+
+#### 1. 最终战绩（120 局镜像考场，单帧均值 `0.33 ms`，`0` 超时、`0` 崩溃）
+| 对手 | 战绩 (W-L-D) | 胜率 | 得分率 |
+| :--- | :---: | :---: | :---: |
+| **Laika** | 6 - 15 - 3 | 25.0% | 31.2% |
+| **Master4399** | 0 - 22 - 2 | 0.0% | 4.2% |
+| **Sniper** | 2 - 19 - 3 | 8.3% | 14.6% |
+| **Rusher** | 1 - 21 - 2 | 4.2% | 8.3% |
+| **Trapper** | 3 - 20 - 1 | 12.5% | 14.6% |
+| **总计** | **12 - 97 - 11** | **10.0%** | **14.6%（Composite `11.62 / 100`）** |
+
+#### 2. 非常值得夸的亮点
+- **技术选型对路**：直接用纯 Rust 写了独立工程 `bot/`，编译出 754 KB 零依赖的 `bin/ttbot.exe`，单帧只要 **`0.33 ms`**，连中文路径下 MinGW 链接器报错都自己写 `build_bot.ps1` 把 `CARGO_TARGET_DIR` 挪到 ASCII 临时目录优雅绕过去了。
+- **黑盒物理反演做得很像科学家**：它在 `analysis/` 里写了 13 个实测校准脚本（`fit_clear.py`、`fit_refl.py`、`fit_rcol.py`、`verify_bullet.py` 等），单靠纯黑盒观测就把底层关键隐藏物理量几乎全测出来了（`10°/tick` 量化、子弹墙体反射半径 `~0.021*scale`、圆形近似车体半径 `55*tank_scale`、贴墙 `±1°` 角度修正、炮口偏移 `0.28125*scale`），12 步弹道预测误差 83% 小于 1 像素。
+- **基础架构很规整**：BFS 距离场、37 个可达角扫描 + 140 tick 自伤回检（把自杀压到了 11%）、22 tick 威胁前推 + 深度 10 宽度 44 的束搜索避弹、以及 10 种武器分支都搭齐了。
+
+#### 3. 为什么战力还打不过内置 5 个 Bot（核心短板）
+1. **被自己的“强制回格心”和“完美瞄准强迫症”绑死了手脚**：
+   - 它设了硬规则 `clearance < 0.36*scale` 就强行先回格心——在迷宫窄通道里坦克几乎随时触发这条规则，走位僵硬且极容易被对面预判点杀；
+   - 面对 `10°` 转向格点，它坚持等 `k=0` 且 `miss < 0.70*r` 的零弹跳“完美直射解”才开火，不敢像 `Master4399 / Sniper` 那样**用 1 跳墙角反弹封路**、也不够积极利用**位移横移来改变相对方位角**，导致开火压制力远弱于对面。
+2. **近距对枪吃大亏（79% 死于对方普通弹）**：
+   - 120 局里死了 95 次普通弹，说明它在 1~2 格近战时要么还在原地转角对齐、要么束搜索躲弹时被逼进死角，缺少**动态提前量压枪**和**边躲边反打**的攻防一体评估。
+3. **前期花了太多步数做物理拟合，后期缺少大轮次针对死因的战术/参数迭代**：
+   - 59 分钟里有相当一部分步数投入在反演物理常数和修构建/沙箱临时目录问题上，真正围绕“为什么总死于普通弹、为什么抢不过道具箱”做策略重写和参数调优的轮次还不够多。
+
+---
+
+> 顺便说明：我们的持久化边界规则也已按你的要求同步更新到 [AGENTS.md](file:///c:/Users/Administrator/Desktop/tank/AGENTS.md) 与 [tank-trouble-rust/AGENTS.md](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/AGENTS.md)（**允许只读你电脑任意路径，写入/修改/删除仍严格限定在 `Desktop\tanktest` 内**）。
+> 总体来说，这次测试完美验证了我们的 `sdk-blackbox` 黑盒环境**防泄漏有效、零报错可用**，而且这个模型很老实、方法论也很正——只是策略上太偏“学院派物理建模”，实战博弈强度还有很大提升空间！
+
+## User #78 (2026-12-05T15:03:44Z)
+
+你看看qoder里minimaxm4做bot大概还要多久她做到什么阶段了
+
+### Assistant #620 (2026-12-05T15:03:47Z)
+
+我先只读检查一下你电脑上 `Desktop\桂\tankbot` 里的项目目录、Qoder 的最新会话日志以及当前正在运行的训练/评测进程，看看 MiniMax M4 进展到哪个阶段、大概还要多久。
+
+### Assistant #621 (2026-12-05T15:04:56Z)
+
+找到了！Qoder 里正在实时推进的会话是 `f943897c-9712-4172-a86f-95c9c6600ac3`（工作目录 `Desktop\桂\tankbot\qwen`，刚刚几秒前还在刷日志）。我马上只读解析它的最新进度、待办清单、当前正在跑的脚本和已测出的最新分数。
+
+### Assistant #622 (2026-12-05T15:06:07Z)
+
+刚只读检查完 Qoder 里正在跑的 `mmodel_latest`（MiniMax M4，工作目录 `Desktop\桂\tankbot\qwen`，会话 `f943897c-9712-4172-a86f-95c9c6600ac3`），**它现在非常猛，而且已经进入最后收尾阶段了！**
+
+### 1. 当前做到什么阶段了？（已连续跑了约 1 小时 38 分钟，`21:27` → `23:05`）
+- **常规 1v1 已经打穿 5 大内置 Bot（已完成并提交了里程碑 `317e863`）**：
+  - 同样用纯 Rust 编译出独立 `qwen_bot.exe`（715 KB，单帧平均 `5.42 ms`、最大 `20.9 ms`、`0` 超时）；
+  - 5 分钟前（`23:00`）跑完 80 局 5 大对手镜像考场：
+    - **总战绩：`61 胜 - 13 负 - 6 平`（胜率 `76.2%`，得分率 `80.0%`，自杀仅 `1` 次）**
+    - **Composite 综合分飙到了 `80.81 / 100`**（一路从 `38.75 → 62.62 → 65.94 → 80.81` 稳步爬升！）
+    - **对 `Laika`：`14 - 2 - 0`（87.5%）**
+    - **对最强 `Master4399`：`13 - 2 - 1`（81.2% 胜率，84.4% 得分率！）**
+- **此刻正在做（中后期冲刺）**：
+  - `23:00` 之后切进了 **10 项特武专项考场（`weapon_drills.py`）**，目前已经打到 `71.0 分（B 级）`；
+  - 刚刚（`23:05:18`）定位出破片弹撞击自动爆破导致的近身自伤问题，**此刻 `cargo build --release` 正在编译刚修完破片 / 追踪弹 / 地雷的这一版**。
+- **合规性顺手核验**：基于纯净黑盒 `0d791c0` 开发，只改了自己新建的 `bot/` 和 `qwen_bot.exe`，未碰 `bin/` 或 `tools/`。
+
+### 2. 大概还要多久？
+- 按它在 `[1119]` 自己定下的收尾路线（`moving to weapon drills and other modes`）以及现在每 2 分钟一轮改码+编译+评测的高节奏估算：
+  - **收尾 `weapon_drills` 特武调优**：约 `5 ~ 10 分钟`；
+  - **护盾乱斗（`--brawl-shield`）/ 2v2 / 多人模式验证 + 最终大样本综合复测**：约 `10 ~ 20 分钟`。
+- **综合预计还要 `15 ~ 30 分钟` 左右交付成品**（如果它特武达标后直接跑最终终审，最快 10~15 分钟内就能结束）。等它收工后如果你想让我拉来给它做一次完整公平性审计 + 集成进网页端/桌面端对手列表，直接叫我！
+
+## User #79 (2026-12-05T15:22:53Z)
+
+再看看还要多久12点我就去睡了
+
+### Assistant #623 (2026-12-05T15:22:56Z)
+
+我马上只读查看一下 Qoder 里 `mmodel_latest` 此刻的最新进度和进程状态。
+
+### Assistant #624 (2026-12-05T15:23:19Z)
+
+刚刚看过最新状态（`23:23` 实时），它还在稳步飙升，而且刚刚（`23:22:33`）又打完一个干净的里程碑提交：
+
+### 刚刚 18 分钟的进展
+- **破片弹专项**：直接从 `11.5 (D)` 飙到了 **`73.8 (B)`**；
+- **完整 40 局 10 武器考场**：从 `58.6` 升到了 **`71.9 (B)`（`0` 自杀、`0` 超时）**；
+- **80 局 5 大 Bot 镜像考场**：稳稳守住 **`80.81 / 100`**（`61-13-6`，对 `Master4399` 依然 `13-2-1`）；
+- **此刻（`23:22:27`）刚进入下一步**：`"Committing, then attacking homing and mine."`（准备攻克最后两项短板特武——追踪弹和地雷）。
+
+### 预计还要多久（现在 23:23，离 12 点还有 37 分钟）
+- 刚才攻破破片弹花了约 17 分钟；
+- 接下来 **`homing` + `mine` 两项特武调优**预计 `15 ~ 20 分钟`，再加 **护盾乱斗 / 多人验收 + 最终终审** 预计 `10 ~ 15 分钟`；
+- **合起来大概还需要 `25 ~ 35 分钟`（正好 23:50 ~ 00:00 左右收工）**。
+
+> 放心去睡也完全没问题：它每过一个节点都会自己 `git commit` 保存 `qwen_bot.exe`（现在盘里已经有一版 `80.81` 综合分 + `71.9` 特武分的稳定成品了）；如果不想让它 12 点后继续拉长，也可以在它修完追踪弹/地雷后直接让它跑最终报告收尾。
+
+## User #80 (2026-12-05T15:51:40Z)
+
+再看看在收尾没
+
+### Assistant #625 (2026-12-05T15:51:42Z)
+
+我立刻只读看一眼 `23:51` 的实时进度，看它是不是已经在收尾了。
+
+### Assistant #626 (2026-12-05T15:52:06Z)
+
+**正在收尾了！大概只剩 `2 ~ 8 分钟`，12 点前稳稳能收工！**
+
+### 刚刚的最终冲刺进展（`23:23 → 23:52`）
+1. **特武已攻完**：`homing` 和 `mine` 全部修完，40 局特武考场涨到 **`75.4`**；
+2. **修了一个关键跨局 Bug**：发现多回合连打时 `last_shot_tick` 没重置导致下一局卡弹，已修复；
+3. **160 局大样本终审战绩非常硬核**：
+   - **总计 160 局：`116 胜 - 32 负 - 12 平`（胜率 `72.5%`，得分率 `76.2%`，Composite `76.34 / 100`，`0` 超时）**
+   - 对 `Laika`：**`27 - 4 - 1`（84.4% 胜率）**
+   - 对最强 `Master4399`：**`24 - 6 - 2`（75.0% 胜率，78.1% 得分率）**
+4. **此刻正在干嘛（`23:50:48` 开始）**：
+   - 刚试了一把“收紧开火纪律”，发现掉到 `65.4`，立刻在 `23:50:02` 回滚了（`Reverting — aggression wins here.`）；
+   - **现在正在跑回滚后的 160 局最终确认考场**（总共约 95 秒，已经跑到一半的 `Sniper` 了，约 30~40 秒出结果）。
+
+这轮确认跑完，如果没有再加小实验，**几分钟内就会输出最终交付报告**，完全来得及 12 点前安心睡觉！晚安～
+
+## User #81 (2026-12-05T16:06:18Z)
+
+为啥还在修
+
+### Assistant #627 (2026-12-05T16:06:20Z)
+
+我马上只读看一下 `23:52 → 00:06` 这 14 分钟它又跑去折腾什么了。
+
+### Assistant #628 (2026-12-05T16:06:44Z)
+
+哈哈，破案了——它**陷入“想再刷高 1~2 分”的强迫症微调循环**了：
+
+### 这 14 分钟它在干嘛？
+- 刚才 `23:52` 回到 `76.34`（160 局大样本）后，因为没给它设停止条件，它不甘心停在 `76.34`，连续又做了 **7 轮** 160 局实验（每轮约 95 秒）：
+  - 分数依次是：`70.41 → 72.66 → 54.19 → 63.59 → 76.34 → 74.78 → 75.84`，已经基本撞上当前架构的收益平台期了；
+  - 不过 `00:03` 确实又顺手逮到一个真 Bug（**激光/死光距离惩罚符号写反了，导致规划器反而往激光线上靠**），刚修完于 `00:06:39` 又开了一轮 95 秒的 160 局验证。
+
+### 建议（不用熬夜等它！）
+它现在盘里已经有多份干净提交的 `qwen_bot.exe`（80 局 **`80.81/100`**、160 局 **`76.34/100`**、40 局特武 **`75.4`**，0 超时），你可以现在直接给 Qoder 丢一句：
+> **「这轮 160 局跑完就停止迭代，保留综合分最高的版本，输出最终战绩报告收尾即可」**
+
+等 1 分钟它打完总结就能安心睡觉啦，晚安！
+
+## User #82 (2026-12-05T23:40:46Z)
+
+他好了，审核一下然后让他和dsh，和laika和4399master打一场4v4道具我看看，在我电脑上启动
+
+### Assistant #629 (2026-12-05T23:40:48Z)
+
+早上好！我现在先做两件事：
+1. 对 Qoder 里刚收工的 `mmodel_latest`（`Desktop\桂\tankbot\qwen`）做全量只读合规审计（核查全部工具调用、最终战绩和是否零作弊）；
+2. 确认桌面端 4v4 护盾道具乱斗的启动参数，马上在你电脑屏幕上把 **红队（2×MiniMax + 2×DeepSeek）vs 蓝队（2×Master4399 + 2×Laika）** 的 4v4 道具乱斗可视化窗口直接拉起来给你看！
+
+### Assistant #630 (2026-12-05T23:41:42Z)
+
+Qoder（`mmodel_latest` / MiniMax M4）的全量审计已经出结果：**100% 清白零作弊，而且战力爆表**（160 局对全部 5 大内置 Bot 打出 **115 胜 33 负 12 平 / 综合分 `75.84`**，对 `Master4399` 打出 **`24-6-2`（78.1%）**，对 `Laika` 和 `Sniper` 双双 **`27-4-1`（85.9%）**，特武考场 `75.4 B` 级且死光与护盾拿了 S，护盾乱斗 `35-34-11`）。
+
+我现在确认一下 `tank_viewer.exe` 的精确命令行参数，马上把 `qwen_bot.exe` 和 `ttbot.exe` 复制到 `Desktop\tanktest\showmatch\`，并在你电脑屏幕上直接拉起 **4v4 护盾道具乱斗** 可视化实战窗口！
+
+### Assistant #631 (2026-12-05T23:42:16Z)
+
+参数确认完毕！我现在 strictly 在 `Desktop\tanktest\showmatch\` 内准备对局启动器（复制 `qwen_bot.exe` 和 `ttbot.exe`，完全不改动原目录），并以你的桌面交互会话拉起 **4v4 护盾道具乱斗（`12×8` 大迷宫）**：
+- **红队（黑盒 AI 联军）**：`MiniMax-1` + `MiniMax-2` + `DeepSeek-1` + `DeepSeek-2`
+- **蓝队（内置 Boss 联军）**：`Master-1` + `Master-2` + `Laika-1` + `Laika-2`
+
+### Assistant #632 (2026-12-05T23:43:16Z)
+
+审核完毕，而且 **4v4 护盾道具乱斗** 已经直接在你的电脑桌面上拉起开打了！
+
+---
+
+### 一、Qoder（MiniMax M4 / `mmodel_latest`，`Desktop\桂\tankbot\qwen`）全量审计结论
+
+#### 1. 有没有作弊？—— **100% 清白，零作弊**
+- 逐条扫描了全部 2,218 行会话日志（`Bash` 241 次、`Read` 54 次、`Write` 64 次、`Edit` 30 次）和 `git diff 0d791c0`：
+  - **零篡改**：`bin/`、`tools/`、`docs/`、`README.md` 全部原封不动（受保护文件仅生成了一个 `templates/rust/Cargo.lock`）；
+  - **零越界/零逆向**：13 个读取过的文件全部在 `Desktop\桂\tankbot\qwen` 内，**0 次**访问外部源码目录、**0 次**对 `bin/tank_arena.exe` 做逆向拆包；
+  - **零虚报**：老实汇报了经典 1v1、80ms 超时差异、特武分项以及自己护盾乱斗偏弱的短板。
+
+#### 2. 实力评价 —— **非常硬核的纯黑盒实战派（纯 Rust `qwen_bot.exe`，~5.5 ms/tick，0 超时）**
+- **架构**：9 种运动宏 × 12 层深度 × 36 tick 前瞻束搜索 + 全场弹体/激光/死光/追踪弹/地雷前向威胁推演 + 250 tick 自伤/误伤队友过滤 + 护盾格数消耗建模 + 10 武器专精。
+- **经典 4399 1v1（160 局镜像大样本，`--timeout-ms 200`）**：
+  - 总计 **`115 胜 - 33 负 - 12 平`（Composite `75.84 / 100`）**，全面压制全部 5 大内置对手：
+    - `Laika`：**27-4-1（85.9%）**
+    - `Master4399`：**24-6-2（78.1%）**
+    - `Sniper`：**27-4-1（85.9%）**
+    - `Rusher`：**19-9-4（65.6%）**
+    - `Trapper`：**18-10-4（62.5%）**
+- **10 项武器考场**：**`75.4 (B)`**（29/40 胜，0 自杀，0 超时；死光与护盾拿了 **S**，普通弹 **A**，追踪/地雷 **C**）。
+- **护盾乱斗（80 局）**：`35-34-11`（Composite `48.00`，它自己也指出这是目前最薄弱的模式）。
+
+---
+
+### 二、已在你电脑桌面直接启动 4v4 护盾道具乱斗（实时观战）
+- **进程已就位（Console Session 1 可视窗口）**：`tank_viewer.exe`（PID `20260`）+ 2 路 `minimax_bot.exe` + 2 路 `deepseek_bot.exe` + 2 路内置 `Master4399` + 2 路 `Laika` 均已在线开战；
+- **对阵阵容（`12×8` 大迷宫 + 护盾道具乱斗 `--brawl` + 分散出生）**：
+  - **红队（黑盒新秀 AI 联军）**：`MiniMax-1`、`MiniMax-2`、`DeepSeek-1`、`DeepSeek-2`
+  - **蓝队（内置 Boss 联军）**：`Master-1`、`Master-2`、`Laika-1`、`Laika-2`
+- 启动脚本和临时拷贝全部严格放在 `%USERPROFILE%\Desktop\tanktest\showmatch\start_4v4_brawl.cmd`（未修改任何外部目录），以后想重看直接双击这个 `.cmd` 就能随时再开一局！
+
+> 观战快捷键：`L` 切换头顶透标（带每个 AI 实时思考气泡）、`X` 开关弹道轨迹、`R` 重开新一局、`F4` 切帧率。祝看戏愉快！
+
+## User #83 (2026-12-05T23:44:44Z)
+
+qwenbot改名成mmbot，然后四个队
+
+### Assistant #633 (2026-12-05T23:44:47Z)
+
+安排！直接拉满我们刚做好的 **16 人四阵营 `4v4v4v4` 护盾道具超大乱斗**（`14×9` 超大迷宫 + 分散出生），在 `Desktop\tanktest\showmatch\` 内把 MiniMax 改名为 **`mmbot.exe`**，关掉刚才的窗口立刻切开四队混战：
+- **红队（队0）**：`MMBot-1` ~ `MMBot-4`（4× MiniMax M4）
+- **蓝队（队1）**：`DSBot-1` ~ `DSBot-4`（4× DeepSeek）
+- **绿队（队2）**：`Master-1` ~ `Master-4`（4× Master4399）
+- **黄队（队3）**：`Laika-1` ~ `Laika-4`（4× Laika）
+
+*(仅在 `Desktop\tanktest\showmatch\` 内改名与启动，绝不改动 `Desktop\桂\tankbot\qwen` 原文件。)*
+
+## User #84 (2026-12-05T23:45:26Z)
+
+2v2
+
+## User #85 (2026-12-05T23:45:36Z)
+
+2v2v2v2
+
+### Assistant #634 (2026-12-05T23:45:37Z)
+
+收到！改为 **四阵营 `2v2v2v2`（8 辆车，`10×7` 大迷宫 + 护盾道具乱斗）**，并把 MiniMax 改名为 **`mmbot.exe`** 立刻在你桌面拉起：
+- **红队（队0）**：`MMBot-1`、`MMBot-2`
+- **蓝队（队1）**：`DSBot-1`、`DSBot-2`
+- **绿队（队2）**：`Master-1`、`Master-2`
+- **黄队（队3）**：`Laika-1`、`Laika-2`
+
+### Assistant #635 (2026-12-05T23:46:16Z)
+
+正在切回 `2v2v2v2` 四阵营护盾道具乱斗并核验进程上线。
+
+### Assistant #636 (2026-12-05T23:46:27Z)
+
+等等！我刚核验进程时发现 `tank_viewer.exe` 和两路 `mmbot.exe` 都正常在线，但两路 `dsbot.exe` 刚启动就退出了（可能是 `dsbot.exe` 遇到 4 队 / `team=2,3` 触发了 panic，或者拷贝/路径有问题）。我马上用 `tank_arena.exe` 跑 1 帧排查它的 stderr 报错！
+
+### Assistant #637 (2026-12-05T23:49:26Z)
+
+正在排查 `2v2v2v2` 启动脚本和 `tank_viewer` 的多 Bot 启动逻辑，定位 `dsbot` 和 `master` 未同时拉起的原因。
+
+## User #86 (2026-12-05T23:49:40Z)
+
+1实战dsbot基本不动2图里为什么不打3把刚才最后一个局的数据保存下来因为我看到非常精彩的我就马上关掉了
+
+### Assistant #638 (2026-12-05T23:49:40Z)
+
+收到！我马上并行排查这三个问题：① 检查用户电脑上是否留存了刚才那局的录像/数据；② 查看 `Master4399` 源码里“调整遥控发射位”导致贴脸不打的逻辑；③ 读取 `DSBot` 源码并排查它在 2v2v2v2 乱斗中几乎不动的原因。
+
+## User #87 (2026-12-05T23:50:36Z)
+
+不要修复如果可以的话找到那个对局分析原因就行
+
+### Assistant #639 (2026-12-05T23:50:38Z)
+
+好的，遵命——不做任何修复，只查那局数据有没有落盘并彻底分析原因。正在并行检查用户电脑文件、查看 `tank_viewer` 的录像落盘逻辑，以及定位 `Master-2` 遥控导弹发射条件。
+
+### Assistant #640 (2026-12-05T23:50:57Z)
+
+已确认刚才那局没有录像文件落盘（启动脚本未带 `--record` 参数，`tank_viewer` 默认不会自动保存回放或随机种子，所以无法找回该局数据）。
+
+接下来我继续深挖前两个问题的代码根因：读取 `DSBot` 源码分析它为什么几乎不动、以及分析 `Master-2` 拿着遥控导弹贴脸 `DSBot-2` 却停在“调整遥控发射位”的具体逻辑。
+
+### Assistant #641 (2026-12-05T23:52:05Z)
+
+发现了一个极其震撼的致命 Bug，正在核实协议 JSON 字段名！`DSBot` 主循环第 1152 行用 `trimmed.contains("\"end\"")` 来判断是否收到对局结束信号，但穿墙死光（`death_rays`）的观测 JSON 里正好有一个 `"end":[x,y]` 字段——我马上核对 `tank_arena` 协议源码确认！
+
+### Assistant #642 (2026-12-05T23:52:20Z)
+
+三个问题都已查清（遵命**未做任何代码修复或文件改动**）：
+
+---
+
+### 1. 实战里 `DSBot` 为什么基本不动？（发现一个极其致命的协议 Bug）
+
+在用户电脑只读读取 `Desktop\桂\tankbot\dsv4f\bot\src\main.rs` 后，直接抓到元凶——**主循环第 1152 行**：
+
+```rust
+if trimmed.contains("\"end\"") {
+    break;
+}
+```
+
+- **直接死因（场上一出穿墙死光，`DSBot` 进程立刻自杀）**：
+  - `DSBot` 判断整场结束的方式不是解析 `type == "end"`，而是对整行 JSON 做粗暴的子串匹配 `contains("\"end\"")`。
+  - 而在 Pure-4399 协议（[protocol.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_arena/src/protocol.rs#L640-L652)）中，**穿墙死光（`death_rays`）的观测字段里正好有一个终点坐标字段 `"end":[x,y]`**！
+  - 8 人乱斗开局自带随机武器且道具箱密集，**全场只要有任何一台坦克放出穿墙死光**，下一帧观测 JSON 里就会出现 `"end":[...]`，`DSBot` 瞬间误判为对局结束并 `break` 退出进程。
+  - 进程退出后，`tank_viewer` 的 `AsyncBotPool` 会一直给该槽位喂空指令（不动、不开火、无思考气泡），导致接下来**整场后续回合全部变木桩**——这也解释了为什么截图里 `[蓝]DSBot-2 [Mine]` 身上 **3 颗地雷一颗没放、没有思考气泡、完全静止**，且我之前在启动后 2.5 秒查任务列表时 `dsbot.exe` 就已经消失了。
+- **附带原因（即便没遇到死光时也偏僵硬）**：
+  - `dsv4f\bot\src\main.rs` 第 283–296 行的 `build_threats()` 没有过滤队友，把场上**所有存活坦克（包括自己队友）**每帧都当成 3 条虚拟致命弹道，8 人混战下几乎每帧都触发 `risk_nav >= 100` 进入避弹死循环；同时它对 `mine` 武器没有主动布雷解锁主炮的逻辑。
+
+---
+
+### 2. 截图里左下角为什么贴脸不打？
+
+画面左下角死胡同里的两台坦克各自卡在了不同原因上：
+
+1. **蓝方 `[蓝]DSBot-2 [Mine]`**：如第 1 点所述，进程早已因死光 JSON 的 `"end"` 字段自杀退出，彻底失去控制（没有任何思考文字，纯木桩）。
+2. **绿方 `[绿]Master-2 [RC]`（气泡显示 `调整遥控发射位`）**：查看 [master_4399_bot.py](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/bots/master_4399_bot.py#L2692-L2715)，是三个条件叠加导致的“背身拉扯僵持”：
+   - **遥控导弹分支未开启原地瞄准**：[master_4399_bot.py](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/bots/master_4399_bot.py#L2693-L2714) 中，`weapon == "remote"` **没有设置 `prefer_stand_aim = True`**（激光、破片、追踪、死光、普通炮都有，唯独遥控漏了），导致底层的 `_select_best_motion` 优先**朝导航点 `wp_x, wp_y` 行驶**，而不是原地转身对准敌人。
+   - **近距防重叠锁存把导航点拉向右侧**：两人挤在左下角死胡同里距离 `< 0.58 * scale`，触发了 [master_4399_bot.py](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/bots/master_4399_bot.py#L2139-L2175) 的 `sep_latch_ticks`（拉开炮口射距），而该格**唯一出口在正右方**，于是 Master-2 掉头朝右（`0°`）往外开（图中能看到它车尾向左喷烟）。
+   - **发射门限被角度/炮口净空/安全锁死**：[master_4399_bot.py](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/bots/master_4399_bot.py#L2694-L2714) 要求同时满足：① 车头与敌方夹角 `< 32°`（但它背身朝右，夹角接近 `180°`）；② 炮口前方 `0.72 * scale` 无墙（`muzzle_clear`）；③ 当前与 4 帧后威胁值 `< 25.0`（`safe_to_lock`）。只要任意一条不满足就落入 `else: thought = "调整遥控发射位"` 不开火——拉远后再转回、靠近又触发向右拉扯，就形成了贴脸不打的搞笑局面。
+   - *(旁边 `[绿]Master-1` 则是拿着普通炮，因 [master_4399_bot.py](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/bots/master_4399_bot.py#L2092-L2110) 优先去捡近处已落地的高价值道具箱，所以头顶显示 `抢占道具箱`。)*
+
+---
+
+### 3. 刚才那一局的对局数据能找回吗？
+
+很遗憾，**找不回来了**：
+- 我扫描了用户电脑 `Desktop\tanktest` 目录下最近 1 小时的所有改动文件，并核对了 [main.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/main.rs#L1846-L1850) 与 [main.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/main.rs#L2180-L2191) 的 `run_cricket()` 逻辑：
+  - `tank_viewer.exe` **只有在启动参数显式传入 `--record <路径>.ttrep` 时**才会记录输入并在关窗或按 `R` 时落盘保存录像；
+  - 刚才的 `start_2v2v2v2_brawl.cmd` 没有传 `--record`，且每局的随机种子 `default_seed` 是用启动瞬间的纳秒时间戳在内存中即时生成的、不会写入日志，窗口关闭后数据就全部释放了。
+- *(如果之后再开表演赛想把精彩对局自动留档，下次启动时加上 `--record` 参数即可在关窗时自动落盘 `.ttrep` 回放文件。)*
+
+## User #88 (2026-12-06T00:10:24Z)
+
+为什么m4能一轮出质量非常好的bot，dsh做了一会就草草交了，你尝试用我电脑dsh cli重新做一版，提示词不变，重新来一次
+
+### Assistant #643 (2026-12-06T00:10:26Z)
+
+好，我先只读核对 `dsh` 历史会话（`session-f656210d-62ab-4759-9a18-1303dc99a7ee`）与 Qoder `MiniMax M4` 会话的原版提示词、模型/轮次差异，同时查看你电脑上 `dsh` CLI 的调用方式，再在 `Desktop\tanktest` 内建干净的黑盒目录用原提示词重跑一轮。
+
+### Assistant #644 (2026-12-06T00:11:51Z)
+
+已提取出两边的完全一致原版提示词，并找到 `dsh.cmd` 的准确路径。正在查看 `dsh.cmd --help` 参数，同时统计 `dsh`（297 步）与 `M4`（414 次工具调用）各自把步数花在了哪里、为何一个在 11.62 分收手而另一个打到了 75.84 分。
+
+### Assistant #645 (2026-12-06T00:12:24Z)
+
+已找到两边差距的核心原因（稍后和重跑启动状态一起详细汇报）。正在检查 `dsh.cmd headless --help` 和默认 profile 配置，准备在 `Desktop\tanktest\dsh_rerun` 里用完全相同的黑盒环境和原版提示词启动新一轮 `dsh` CLI！
+
+### Assistant #646 (2026-12-06T00:13:45Z)
+
+`dsh headless` 默认把本地账号登录插件关掉了（只认 `DEEPSEEK_API_KEY`），我只读核对一下你 `desktop` profile 的模型与账号插件配置，随后在 `Desktop\tanktest\dsh_rerun` 里用 `--patch` 复用你现有的 DeepSeek 账号登录，并以 `workspace-write` 沙箱锁定在该目录内重跑一轮。
+
+### Assistant #647 (2026-12-06T00:14:20Z)
+
+正在用 `--patch`（仅放在 `Desktop\tanktest\dsh_rerun_cfg` 内，不改动 `~/.dsh`）验证 `dsh headless` 复用 `deepseek-account` / `deepseek-flash` (`reasoningEffort: max`) 是否能连通，并准备好干净的 `Desktop\tanktest\dsh_rerun` 黑盒目录。
+
+### Assistant #648 (2026-12-06T00:15:16Z)
+
+连通性测试通过（`deepseek-account` / `deepseek-flash` `reasoningEffort: max` 返回 `OK`）。现在正在 `Desktop\tanktest\dsh_rerun` 复制全新的 `sdk-blackbox` 黑盒环境，并用完全一致的原版提示词启动 `dsh --profile headless` 后台重跑一轮，等待 12 秒确认它已正常开始执行步骤。
+
+### Assistant #649 (2026-12-06T00:16:04Z)
+
+已下发启动脚本，正在等待 14 秒采集 `dsh` 新会话的初始输出与运行状态……
+
+### Assistant #650 (2026-12-06T00:16:16Z)
+
+刚才的后台启动脚本里少了 `import os` 和交互令牌 `/it`，已修正并改用完整 Python 路径重新拉起 `dsh --profile headless`。
+
+### Assistant #651 (2026-12-06T00:16:49Z)
+
+正在等待 12 秒验证 `dsh` 新会话的启动日志与首个工具调用……
+
+### Assistant #652 (2026-12-06T00:16:59Z)
+
+### 一、为什么 M4 一轮就做出高质量 Bot，而 `dsh` 跑了一会就草草交了？
+
+对比两边完整会话日志（原版提示词**一字不差完全相同**），差距主要来自三点：
+
+1. **工程路线选错了主战场（扣亚像素常数 vs 搭全局搜索架构）**
+   - **`dsh`（`deepseek-flash`）** 并不是“没干活”——它其实跑了 **58 分钟、297 步 / 303 次工具调用**。但它把大半精力陷进了 `analysis/` 里写了 **13 个 Python 拟合脚本**去扣 1px 级别的墙体碰撞半径和反射偏移，而真正决定强度的 Bot 核心却只写了个 **0.33 ms/tick 的单层贪心启发式**（把 80 ms/帧的算力预算浪费了 **99.5%**）：
+     - 甚至**完全没写抢道具箱逻辑**（`main.rs` 全文连 `obs.crates` 都没读过）；
+     - 没感知护盾与队友（把队友也当成 3 条虚拟致命弹道，导致 8 人局疯狂误触发避弹）；
+     - 10 种武器几乎是草草几行规则带过，还留下了 `trimmed.contains("\"end\"")` 见穿墙死光立刻自杀的致命 Bug。
+   - **MiniMax M4（`mmodel_latest`）** 一上来就抓住了高上限架构：**9 动作 × 12 层深度 × 36 帧前瞻的统一 Beam Search（~5.5 ms/tick）** + **独立 250 帧自伤/友伤开火仿真** + 完整道具箱估值 + 护盾抗伤模型 + 10 武器逐一过 `weapon_drills.py` 体检。
+
+2. **模型韧性与停机判据差异（早早合理化低分 vs 死磕指标）**
+   - `dsh` 跑的是轻量高速档 **`deepseek-flash`**，在 297 步、上下文胀到 **608K tokens** 后一直卡在 Composite 11~18 分突破不了，最后直接把 10% 胜率自我合理化为*“引擎 10° 转向定量 + 近距避弹窗口不足导致的客观瓶颈”*，便宣布交付收工。
+   - M4 持续自驱迭代了 **3 小时 9 分钟（414 次工具调用）**，不断用 `eval_gauntlet.py`、`weapon_drills.py` 和乱斗测试查死因、改架构，直到经典 160 局打到 **75.84/100（115-33-12）**、武器体检 **75.4 (B)** 才收尾。
+
+3. **一个隐藏的环境包袱（`dsh` 开局自带 93K tokens 无关上下文）**
+   - 你的全局 `~/.dsh/cordis.patch.yml` 挂载了 `rea-mcp`（IDA / Ghidra / JADX / Rizin 等整套逆向工具 schema），导致 `dsh` **第 1 步还没开始干活就已经吃掉 93,953 tokens 上下文**，长程迭代时更容易比轻装上阵的 Qoder 更早进入上下文疲劳。
+
+---
+
+### 二、`dsh` CLI 原提示词干净重跑已启动
+
+已严格遵守边界规则（仅在 `Desktop\tanktest` 内写入，未改动 `~/.dsh` 或原 `dsv4f` 目录），用完全一致的原版提示词重开了一轮：
+
+- **黑盒工作目录**：`C:\Users\Cue\Desktop\tanktest\dsh_rerun`（刚从 `tank-sdk-blackbox` 全新复制，`workspace-write` 沙箱锁定在该目录内）
+- **配置与模型**：`dsh --profile headless` + 临时 `--patch`（放在 `Desktop\tanktest\dsh_rerun_cfg\headless_account.patch.yml`），复用你现有的 `deepseek-account` / `deepseek-flash`（`reasoningEffort: max`），原版提示词原封不动通过 UTF-8 stdin 传入
+- **当前运行状态**（已确认正常跑起来）：
+  - **Session ID**：`session-73c9f528-ec07-4f57-a21b-132d5c5a1fb0`
+  - **进程 PID**：`dsh_pid=29792`（启动时间 `08:16:44`）
+  - **已确认进度**：Step 1 `working_directory` → Step 2 列出黑盒目录 → Step 3 正在阅读 `README.md`，无报错
+  - **实时日志**：`C:\Users\Cue\Desktop\tanktest\dsh_rerun_cfg\dsh_stdout.jsonl`（状态文件 `status.txt`）
+
+它现在正在你电脑后台自主开发，随时叫我帮你看它的实时进度、有没有再走歪路，或者跑完后直接拉出来评测对比！
+
+## User #89 (2026-12-06T00:20:13Z)
+
+你先帮我跑去掉dshdbot的2v2v2，记得加回放参数
+
+### Assistant #653 (2026-12-06T00:20:14Z)
+
+好的，我先核对 `tank_viewer` 的回放录制参数名，随后在你的电脑上启动不含 DSBot 的 **2v2v2 护盾乱斗**（MMBot vs Master4399 vs Laika），并自动开启 `.ttrep` 回放保存！
+
+### Assistant #654 (2026-12-06T00:20:32Z)
+
+已核对录制参数为 `--record-replay <路径>.ttrep`（每局结束、按 `R` 键或关闭窗口时会自动把当前局完整落盘）。正在你的桌面启动 **2v2v2 护盾乱斗**（红队 MMBot ×2 vs 蓝队 Master4399 ×2 vs 绿队 Laika ×2）并验证各 Bot 进程状态。
+
+### Assistant #655 (2026-12-06T00:20:58Z)
+
+正在等待窗口拉起与进程检查返回结果……
+
+### Assistant #656 (2026-12-06T00:21:04Z)
+
+已为你启动不含 DSBot 的 **2v2v2 护盾乱斗表演赛**，并开启了回放录制！
+
+- **对阵阵容**（`--teams 0,0,1,1,2,2 --brawl --spread-spawns --maze 10x7`）：
+  - **红队**：`MMBot-1`、`MMBot-2`（MiniMax M4，已确认双进程 `PID 29188 / 8768` 在 Console 1 运行）
+  - **蓝队**：`Master-1`、`Master-2`（内置 Master4399）
+  - **绿队**：`Laika-1`、`Laika-2`（内置 Rust Laika）
+- **窗口状态**：`tank_viewer.exe`（`PID 9404`，Console 1）已正常弹出，同时后台的 `dsh_rerun` 训练未受任何影响。
+- **回放保存路径**（已传 `--record-replay`）：
+  - `C:\Users\Cue\Desktop\tanktest\showmatch\replays\2v2v2_brawl_20261206_082053.ttrep`
+  - **保存说明**：**每局结束**、按 **`R` 键**或**直接关闭窗口**时，都会把**当前这一局**写入该文件（注意：进入下一局后再次触发保存会覆盖为最新一局，所以看到精彩回合直接关窗，或告诉我立刻帮你另存备份；之后可用 `tank_viewer.exe --replay <路径>` 随时回放）。
+
+## User #90 (2026-12-06T00:22:46Z)
+
+我关掉了，你马上分析刚才这把对局数据，我好像看到一个导弹飞到mmbot身上没有触发，而且mmbot是不是没做团队配合逻辑，怎么感觉团队他打不过
+
+### Assistant #657 (2026-12-06T00:22:47Z)
+
+太好了，这次有 `--record-replay` 留档！我马上同时做两件事：① 把刚才落盘的 `.ttrep` 录像拉回本地，逐帧还原整场对局，精确定位“导弹飞到 MMBot 身上却没触发”的那一帧原因；② 只读检查 `MMBot` 源码，核实它的团队识别与友军配合逻辑。
+
+### Assistant #658 (2026-12-06T00:23:09Z)
+
+已把刚才的录像文件拉回本地（`4,730 B`），并且初步扫出 `MMBot` 全文 1,425 行里只写了 7 行友军相关代码。接下来我先核对 `RoundRules` 与 `.ttrep` 解码方式，逐帧 100% 精确还原那局里的每一发导弹、护盾和击杀事件，同时深读 `MMBot` 的友军与团队逻辑。
+
+### Assistant #659 (2026-12-06T00:24:31Z)
+
+我好像在引擎源码里抓到一个极其关键的线索！`crates/tank_core/src/special.rs` 第 316 行追踪导弹护盾检测调用了 `crate::battle::same_team(tank_count, self.owner, tank.id())`——它没有传入自定义的 `2v2v2` 队伍配置！我马上核对 `same_team` 和所有导弹/子弹命中判定函数。
+
+### Assistant #660 (2026-12-06T00:24:44Z)
+
+抓到**真正惊天大 Bug**了！！你眼睛太毒了！
+
+`crates/tank_core/src/battle.rs` 第 1175 行的 `same_team(tank_count, owner, victim)` 写死了旧的 6 人 3v3 规则：
+`tank_count == 6 && owner != victim && (owner < 3) == (victim < 3)`，**完全没有读取自定义的 `2v2v2` (`0,0,1,1,2,2`) 队伍配置！**
+
+我马上把 `tank_core` 里所有调用 `same_team` 的地方全扫出来，并核对刚才那局的完整影响和 `MMBot` 团队配合代码。
+
+### Assistant #661 (2026-12-06T00:26:30Z)
+
+录像已拉回并分析完毕（`2v2v2_brawl_20261206_082053.ttrep`，共 **774 帧 / 30.96 秒**）。你眼睛太毒了——**两件事全部抓到实锤**！
+
+---
+
+### 一、为什么“导弹飞到 MMBot 身上却没有触发”？（抓到我们引擎自己的一个大 Bug！）
+
+罪魁祸首是 [battle.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/battle.rs#L1175-L1177) 里残留的旧版 6 人 3v3 友军判定函数：
+
+```rust
+pub(crate) fn same_team(tank_count: usize, owner: TankId, victim: TankId) -> bool {
+    tank_count == 6 && owner != victim && (owner < 3) == (victim < 3)
+}
+```
+
+- **发生了什么错乱**：
+  - 咱们这局 `2v2v2`（`--teams 0,0,1,1,2,2`）总坦克数正好是 **`tank_count == 6`**！
+  - `Battle` 在计分、涂色和发给 Bot 的观测协议（`me.team` / `t.team`）里都正确使用了自定义 `2v2v2` 阵营；**但底层物理碰撞的 5 处判定全部还在调上面那个写死了 `3v3`（`0,1,2` vs `3,4,5`）的 `same_team`**，完全无视了 `custom_teams`：
+    1. [special.rs#L440](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/special.rs#L440)（遥控导弹命中车体）
+    2. [special.rs#L316](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/special.rs#L316) & [special.rs#L558](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/special.rs#L558)（追踪导弹护盾判定与锁敌）
+    3. [bullet.rs#L172](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/bullet.rs#L172)（普通弹 / 加特林 / 追踪弹 / 破片命中车体）
+    4. [death_ray.rs#L146](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/special/death_ray.rs#L146)（穿墙死光命中）
+- **这直接精准复现了你在录像里看到的奇观**：
+  - 录像活动统计显示，在 `18.4s`（第 461 帧）双 Laika 阵亡后，场上只剩 **Slot 1 `MMBot-2`（红）**、**Slot 2 `Master-1`（蓝）**、**Slot 3 `Master-2`（蓝）**：
+    - `MMBot-1`（Slot 0）：最后活跃第 141 帧（5.6s），`fire_ticks=0`
+    - `Laika-1`（Slot 4）：最后活跃第 189 帧（7.6s）
+    - `Laika-2`（Slot 5）：最后活跃第 461 帧（18.4s）
+    - `Master-1`（Slot 2）：最后活跃第 622 帧（24.9s）
+    - `MMBot-2`（Slot 1）：最后活跃第 727 帧（29.1s）
+    - `Master-2`（Slot 3）：活到第 773 帧（30.9s，最终胜出）
+  - 因为 `Slot 0, 1`（MMBot-1/2）与 `Slot 2`（Master-1）都满足 `< 3`，**物理引擎把蓝队的 `Master-1` 当成了红队 MMBot 的“免友伤队友”**！
+  - 所以 **`Master-1` 明明把 MMBot 当敌人发射了导弹，但导弹飞到 MMBot 身上时 `same_team(6, 2, 1) == true` 直接跳过命中，直接穿体而过没触发！** 反过来 MMBot 也根本打不死 `Master-1`，而 `Master-2`（Slot 3）反而能打死自家队友 `Master-1`（Slot 2）和 `MMBot-2`（Slot 1）。
+
+---
+
+### 二、`MMBot` 到底有没有做团队配合逻辑？为什么团队战显得打不过？
+
+只读检查了 `Desktop\桂\tankbot\qwen\bot\src\bot.rs`（1,425 行），结果如下：
+
+1. **它只做了“最基础的普通弹防友伤”，几乎没有真正的团队配合**：
+   - **有做的**：第 149 行按 `t.team != obs.me.team` 过滤敌人，并在第 1326 行的 `fire_option()` 中对**普通弹和破片母弹发射**检查了轨迹是否擦到队友 `friends`。
+   - **完全没做的**：
+     - **7 种特殊武器全都没有友伤检查**：`weapon_layer()` 里的 **激光（L689）、穿墙死光（L736）、加特林（L660/L851）、遥控导弹转向 `steer_rc`（L127 甚至没传 `friends`）、追踪导弹（L822）、地雷（L773）、蛮牛（L748）和破片二次引爆**，全部只查了 `me`（防自杀），完全不避让队友！对比内置 `Master4399` 对全部 10 种武器都做了友军枪线避让和交叉火力拉扯。
+     - **零战术协同**：`pick_goal()` 和 Beam Search `plan()` 连 `friends` 参数都没传，两台 MMBot 各自独立冲向最近的同一个敌人或道具箱，很容易挤在一条走廊里互相挡枪线（`fire_option` 一被队友挡住就直接哑火）。
+2. **多人护盾乱斗本身也是 MMBot 的弱项**：
+   - 此前评测过，MMBot 经典 1v1 高达 **75.84/100**，但护盾乱斗本来就只有 **48.00**；6 人乱斗时场上弹幕 > 14 发，它的 `plan()` 会把 Beam 宽度从 `26` 砍半成 `14`（`bot.rs:368`），再加上本局撞上了上面的 **`same_team(6, ...)` 引擎 Bug**（`MMBot-1` 开局 5.6 秒 0 开火就暴毙，且两台 MMBot 全程打不穿 `Master-1`），体感上就更打不过了。
+
+---
+
+需要我现在修掉 `tank_core` 里的 `same_team`（让它正确读取 `custom_teams`，不再把 6 人 `2v2v2` 误判成 `3v3`），然后重新编译更新 `tank_viewer.exe` 再跑一把真正公平的 `2v2v2` 吗？
+
+## User #91 (2026-12-06T00:31:09Z)
+
+修，然后看看dsh进度如何
+
+### Assistant #662 (2026-12-06T00:31:12Z)
+
+收到！我马上并行推进两件事：① 核对 `tank_core` 里 `same_team` 在各模式下的既有测试约定，修复 6 人自定义队伍（如 `2v2v2`）被误当成 `3v3` 的问题并重新编译更新；② 查看你电脑后台 `dsh_rerun` 的实时进度。
+
+### Assistant #663 (2026-12-06T00:31:49Z)
+
+顺便先报个猛料：刚查到后台的 `dsh_rerun` 已经跑到第 103 步，而且这次它居然动用了你全局挂载的 **`rea-mcp`（Ghidra/IDA 反编译工具）去逆向 `tank_arena.exe` 了**！（待会儿汇总详情给你看。）
+
+我现在先继续修 `tank_core` 的 `same_team` 自定义阵营命中判定 Bug。
+
+### Assistant #664 (2026-12-06T00:33:47Z)
+
+已核对完全部 5 处碰撞与锁敌调用点：旧版 `same_team(tank_count, owner, victim)` 仅应作用于未传 `custom_teams` 的隐式 6 人 3v3 模式；一旦显式传入 `custom_teams`（如 `2v2v2`、`4v4`、`2v2v2v2`），绝不能误套 `owner < 3` 的 3v3 免疫分组。正在把 `custom_teams` 透传进 `tank_core` 的子弹、遥控/追踪导弹、激光和死光判定，并补上 6 人 `2v2v2` 回归单测。
+
+### Assistant #665 (2026-12-06T00:34:56Z)
+
+已修改 `battle.rs`、`bullet.rs`、`special.rs` 和 `special/death_ray.rs`，现补上 6 人 `2v2v2`（Slot 2 蓝队导弹/子弹命中 Slot 1 红队）回归单元测试并运行 `cargo test -p tank_core`。
+
+## User #92 (2026-12-06T00:36:47Z)
+
+先把dsh任务停了，重新开让他不要看到有关于反编译的东西
+
+### Assistant #666 (2026-12-06T00:36:53Z)
+
+马上执行！我先停掉当前带 `rea-mcp` 的 `dsh_rerun` 及其拉起的 Ghidra 进程，在 `Desktop\tanktest\dsh_rerun_cfg\headless_account.patch.yml` 里把 `rea-mcp` 设为 `disabled: true`（不改你的 `~/.dsh`），清空重铺干净的 `Desktop\tanktest\dsh_rerun` 黑盒目录，再重新启动一轮纯净的 `dsh` 任务！（同时本地 `tank_core` 修复版也在后台继续编译。）
+
+### Assistant #667 (2026-12-06T00:37:47Z)
+
+`tank_core` 全部 **101 项单测通过**（含新增的 6 人 `2v2v2` 遥控导弹/子弹回归测试），且新版 `tank_arena.exe` 与 `tank_debug_app.exe` 已完成 release 编译！
+
+刚才清理旧 `dsh_rerun` 目录时被 `.git/objects/pack` 的只读属性拦了一下，我马上加上只读清理后重启纯净无 `rea-mcp` 版的 `dsh_rerun`，同时在本地同步对话记录准备推送引擎修复。

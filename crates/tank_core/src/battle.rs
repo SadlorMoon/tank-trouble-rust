@@ -1076,8 +1076,9 @@ impl Battle {
             }
         }
         let bullet_hits_start = hits.len();
+        let custom_teams = self.custom_teams;
         retain_existing(&mut self.bullets, existing_bullets, |bullet| {
-            bullet.advance(&self.maze, tanks, hits)
+            bullet.advance(&self.maze, tanks, hits, custom_teams.as_ref())
         });
         if self.brawl_shield {
             for (i, tank) in tanks.iter().enumerate() {
@@ -1106,6 +1107,7 @@ impl Battle {
             self.brawl_shield,
             &was_alive,
             &mut self.brawl_shield_grace,
+            custom_teams.as_ref(),
         );
         retain_existing(&mut self.skid_particles, existing_particles, |particle| {
             particle.advance(&self.maze.drawn_walls(), &mut self.rng)
@@ -1172,8 +1174,20 @@ pub(crate) fn absorb_brawl_shield_hits(
     });
 }
 
-pub(crate) fn same_team(tank_count: usize, owner: TankId, victim: TankId) -> bool {
-    tank_count == 6 && owner != victim && (owner < 3) == (victim < 3)
+pub(crate) fn same_team(
+    custom_teams: Option<&[u8; MAX_TANKS]>,
+    tank_count: usize,
+    owner: TankId,
+    victim: TankId,
+) -> bool {
+    if owner == victim {
+        return false;
+    }
+    if custom_teams.is_some() {
+        // 自定义队伍（如 2v2v2 / 4v4 / 2v2v2v2）与 2v2 保持一致，不误套旧版 6 人 3v3 (<3) 免友伤。
+        return false;
+    }
+    tank_count == 6 && (owner < 3) == (victim < 3)
 }
 
 pub(crate) fn retain_existing<T>(
@@ -2066,5 +2080,71 @@ mod tests {
         }
         let kt = kill_tick.expect("Gatling volley must break 2-layer Brawl Shield and kill");
         assert!(kt < 45, "Gatling should break 2 shield layers and kill briskly, got tick {kt}");
+    }
+
+    #[test]
+    fn custom_teams_6p_2v2v2_rc_missile_and_bullet_hit_slot2_vs_slot1() {
+        // 回归测试：6 人自定义 2v2v2 (0,0,1,1,2,2) 下，Slot 2 (蓝) 发射的遥控导弹与普通弹
+        // 必须正常命中 Slot 1 (红)，绝不可误套旧版 6 人 3v3 (<3) 友军免疫！
+        let maze = Maze::from_passages(
+            6,
+            2,
+            &[
+                (Cell::new(0, 0), Cell::new(1, 0)),
+                (Cell::new(1, 0), Cell::new(2, 0)),
+                (Cell::new(2, 0), Cell::new(3, 0)),
+                (Cell::new(3, 0), Cell::new(4, 0)),
+                (Cell::new(4, 0), Cell::new(5, 0)),
+                (Cell::new(0, 1), Cell::new(1, 1)),
+                (Cell::new(1, 1), Cell::new(2, 1)),
+                (Cell::new(2, 1), Cell::new(3, 1)),
+                (Cell::new(3, 1), Cell::new(4, 1)),
+                (Cell::new(4, 1), Cell::new(5, 1)),
+            ],
+        )
+        .unwrap();
+        let spawns = [
+            TankPose::new(maze.cell_center(Cell::new(0, 1)).unwrap(), 90.0), // Slot 0: Red
+            TankPose::new(maze.cell_center(Cell::new(3, 0)).unwrap(), 270.0), // Slot 1: Red (target!)
+            TankPose::new(maze.cell_center(Cell::new(1, 0)).unwrap(), 90.0), // Slot 2: Blue (shooter!)
+            TankPose::new(maze.cell_center(Cell::new(2, 1)).unwrap(), 90.0), // Slot 3: Blue
+            TankPose::new(maze.cell_center(Cell::new(4, 1)).unwrap(), 90.0), // Slot 4: Green
+            TankPose::new(maze.cell_center(Cell::new(5, 1)).unwrap(), 90.0), // Slot 5: Green
+        ];
+
+        // 1) 显式 2v2v2 下：Slot 2 遥控导弹必须直接命中并击杀 Slot 1
+        let mut b = Battle::new(maze.clone(), BattleSettings::default(), &spawns).unwrap();
+        b.set_custom_teams(&[0, 0, 1, 1, 2, 2]).unwrap();
+        assert!(!same_team(b.custom_teams.as_ref(), 6, 2, 1));
+        assert!(same_team(None, 6, 2, 1), "Legacy implicit 6p 3v3 immunity remains intact");
+
+        assert!(b.debug_set_weapon(2, WeaponKind::RcMissile));
+        let mut inputs = [TankInput::default(); 6];
+        inputs[2].fire = true;
+        let mut killed = false;
+        for _ in 0..80 {
+            let rep = b.step(&inputs).unwrap();
+            inputs[2].fire = false;
+            if rep.hits.iter().any(|h| h.owner == 2 && h.victim == 1) {
+                killed = true;
+                break;
+            }
+        }
+        assert!(killed, "In 6p 2v2v2 custom teams, Slot 2 RcMissile must kill Slot 1");
+
+        // 2) 显式 2v2v2 下：Slot 2 普通子弹同样必须击杀 Slot 1
+        let mut b2 = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+        b2.set_custom_teams(&[0, 0, 1, 1, 2, 2]).unwrap();
+        inputs[2].fire = true;
+        let mut bullet_killed = false;
+        for _ in 0..60 {
+            let rep = b2.step(&inputs).unwrap();
+            inputs[2].fire = false;
+            if rep.hits.iter().any(|h| h.owner == 2 && h.victim == 1) {
+                bullet_killed = true;
+                break;
+            }
+        }
+        assert!(bullet_killed, "In 6p 2v2v2 custom teams, Slot 2 Bullet must kill Slot 1");
     }
 }

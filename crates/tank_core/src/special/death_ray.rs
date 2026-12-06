@@ -1,4 +1,5 @@
 use crate::bullet::muzzle;
+use crate::config::MAX_TANKS;
 use crate::math::{direction_from_angle_deg, squared_distance_to_line, Aabb};
 use crate::{Hit, Maze, Point, Tank, TankId};
 
@@ -108,7 +109,13 @@ impl DeathRay {
         &self.view
     }
 
-    pub(super) fn advance(&mut self, maze: &Maze, tanks: &mut [Tank], hits: &mut Vec<Hit>) -> bool {
+    pub(super) fn advance(
+        &mut self,
+        maze: &Maze,
+        tanks: &mut [Tank],
+        hits: &mut Vec<Hit>,
+        custom_teams: Option<&[u8; MAX_TANKS]>,
+    ) -> bool {
         let ray = &mut self.view;
         if !tanks[ray.owner].is_alive() {
             return false;
@@ -143,7 +150,7 @@ impl DeathRay {
         };
         for victim in 0..tanks.len() {
             if victim != ray.owner
-                && !crate::battle::same_team(tanks.len(), ray.owner, victim)
+                && !crate::battle::same_team(custom_teams, tanks.len(), ray.owner, victim)
                 && tanks[victim].is_alive()
             {
                 let tank = &tanks[victim];

@@ -1,5 +1,6 @@
 //! 普通弹和各类飞行物共用的炮口、命中与反弹几何。
 
+use crate::config::MAX_TANKS;
 use crate::equipment::{record_repulsion, repulsion};
 use crate::math::Point;
 use crate::maze::{Maze, WallHitQuery};
@@ -164,12 +165,13 @@ pub(crate) fn hit_tanks_at(
     hits: &mut Vec<Hit>,
     owner: TankId,
     position: Point,
+    custom_teams: Option<&[u8; MAX_TANKS]>,
     can_hit: impl Fn(&Tank) -> bool,
 ) -> bool {
     let before = hits.len();
     let tank_count = tanks.len();
     for tank in tanks.iter_mut().filter(|tank| tank.is_alive()) {
-        if !crate::battle::same_team(tank_count, owner, tank.id())
+        if !crate::battle::same_team(custom_teams, tank_count, owner, tank.id())
             && can_hit(tank)
             && tank.contains(position)
         {
@@ -238,7 +240,13 @@ impl Bullet {
         }
     }
 
-    pub(crate) fn advance(&mut self, maze: &Maze, tanks: &mut [Tank], hits: &mut Vec<Hit>) -> bool {
+    pub(crate) fn advance(
+        &mut self,
+        maze: &Maze,
+        tanks: &mut [Tank],
+        hits: &mut Vec<Hit>,
+        custom_teams: Option<&[u8; MAX_TANKS]>,
+    ) -> bool {
         let mut leaving_muzzle = self.ticks_left == BULLET_LIFETIME;
         for _ in 0..BULLET_SUBSTEPS {
             leaving_muzzle &= bounce_step(maze, &mut self.position, &mut self.step).is_none();
@@ -255,7 +263,7 @@ impl Bullet {
         }
         // 最后一个子步可同时命中重叠的坦克，弹体只移除一次。
         let hit = self.deadly_delay == 0
-            && hit_tanks_at(tanks, hits, self.owner, self.position, |tank| {
+            && hit_tanks_at(tanks, hits, self.owner, self.position, custom_teams, |tank| {
                 tank.id() != self.owner || !(leaving_muzzle || tank.equipment.protects_owner())
             });
         self.deadly_delay = self.deadly_delay.saturating_sub(1);
@@ -290,12 +298,12 @@ mod tests {
         assert!((start.x - center.x - scale * 4.5 / 16.0).abs() < 1e-10);
         assert!((bullet.velocity().x - 4.5 * (scale / 50.0)).abs() < 1e-10);
         assert_eq!(bullet.ticks_left(), 250);
-        assert!(bullet.advance(&maze, &mut [tank], &mut hits));
+        assert!(bullet.advance(&maze, &mut [tank], &mut hits, None));
         assert!((bullet.position().x - start.x - 4.5 * (scale / 50.0)).abs() < 1e-10);
         for _ in 1..249 {
-            assert!(bullet.advance(&maze, &mut [], &mut hits));
+            assert!(bullet.advance(&maze, &mut [], &mut hits, None));
         }
-        assert!(!bullet.advance(&maze, &mut [], &mut hits));
+        assert!(!bullet.advance(&maze, &mut [], &mut hits, None));
         assert!(hits.is_empty());
         assert_eq!(bullet.ticks_left(), 0);
     }
@@ -373,10 +381,10 @@ mod tests {
         assert!(!tanks[0].contains(shot.position));
         assert!(tanks[0].contains(Point::new(center.x, y)));
         let mut hits = Vec::new();
-        assert!(shot.advance(&maze, &mut tanks, &mut hits));
+        assert!(shot.advance(&maze, &mut tanks, &mut hits, None));
         assert!(hits.is_empty());
         assert!(!tanks[0].contains(shot.position));
-        assert!(!direct_hit.advance(&maze, &mut tanks, &mut hits));
+        assert!(!direct_hit.advance(&maze, &mut tanks, &mut hits, None));
         assert_eq!(
             hits,
             [Hit {
