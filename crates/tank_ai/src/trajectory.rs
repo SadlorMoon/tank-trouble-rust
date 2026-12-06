@@ -178,6 +178,7 @@ pub(crate) struct FireControl<'a> {
     shooter: &'a TankSnapshot,
     shooter_radius: f64,
     targets: Vec<TargetTrack<'a>>,
+    allies: Vec<TargetTrack<'a>>,
     spec: LaunchSpec,
     delay: u32,
 }
@@ -188,6 +189,7 @@ impl<'a> FireControl<'a> {
         walls: &ProbeWalls,
         shooter: &'a TankSnapshot,
         targets: &[Target<'a>],
+        allies: &[Target<'a>],
         gatling_held: u32,
     ) -> Option<Self> {
         let spec = LaunchSpec::for_weapon(shooter.weapon)?;
@@ -208,6 +210,14 @@ impl<'a> FireControl<'a> {
                     tank: target.tank,
                     positions: target.positions(maze, walls),
                     radius: target.tank.tank_scale * 75.0,
+                })
+                .collect(),
+            allies: allies
+                .iter()
+                .map(|ally| TargetTrack {
+                    tank: ally.tank,
+                    positions: ally.positions(maze, walls),
+                    radius: ally.tank.tank_scale * 75.0,
                 })
                 .collect(),
         })
@@ -294,7 +304,7 @@ impl<'a> FireControl<'a> {
             if !clear(
                 self.maze,
                 flight.position,
-                offset(flight.position, dir, scale * 0.80),
+                offset(flight.position, dir, scale * 0.85),
             ) {
                 return Shot::Miss;
             }
@@ -338,7 +348,23 @@ impl<'a> FireControl<'a> {
             }
             let tick = self.delay as usize + step / self.spec.substeps + 1;
             let lead_idx = tick.min(LEAD_TICKS);
-            let mut first = own_hit.map(|time| (time, self.shooter.id));
+            let mut first = own_hit.map(|time| (time, self.shooter.id, true));
+            for ally in &self.allies {
+                let apos = ally.positions[lead_idx];
+                if apos.x + ally.radius < seg_min_x
+                    || apos.x - ally.radius > seg_max_x
+                    || apos.y + ally.radius < seg_min_y
+                    || apos.y - ally.radius > seg_max_y
+                {
+                    continue;
+                }
+                let apose = TankPose::new(apos, ally.tank.pose.angle_deg);
+                if let Some(time) = hit_fraction(ally.tank, apose, from, to) {
+                    if first.map_or(true, |hit| (time, ally.tank.id) < (hit.0, hit.1)) {
+                        first = Some((time, ally.tank.id, true));
+                    }
+                }
+            }
             for track in &self.targets {
                 let tpos = track.positions[lead_idx];
                 if tpos.x + track.radius < seg_min_x
@@ -350,18 +376,23 @@ impl<'a> FireControl<'a> {
                 }
                 let target = TankPose::new(tpos, track.tank.pose.angle_deg);
                 if let Some(time) = hit_fraction(track.tank, target, from, to) {
-                    if first.map_or(true, |hit| (time, track.tank.id) < hit) {
-                        first = Some((time, track.tank.id));
+                    if first.map_or(true, |hit| (time, track.tank.id) < (hit.0, hit.1)) {
+                        first = Some((time, track.tank.id, false));
                     }
                 }
             }
-            if let Some((time, victim)) = first {
-                if victim == self.shooter.id {
+            if let Some((time, _victim, is_friendly)) = first {
+                if is_friendly {
                     return Shot::SelfHit;
                 }
                 let contact = offset(from, delta(to, from), time);
                 if self.shooter.weapon == WeaponKind::Frag {
-                    return if !frag_owner_safe(self.maze, contact, self.shooter, pose) {
+                    let ally_safe = self
+                        .allies
+                        .iter()
+                        .all(|a| !blast_reaches(self.maze, contact, a.positions[lead_idx]));
+                    return if !frag_owner_safe(self.maze, contact, self.shooter, pose) || !ally_safe
+                    {
                         Shot::SelfHit
                     } else {
                         Shot::Enemy(tick as f64)
@@ -377,13 +408,27 @@ impl<'a> FireControl<'a> {
         }
         if self.shooter.weapon == WeaponKind::Homing && enemy.is_none() {
             let at_startup = flight.position;
-            let own_range = distance(at_startup, pose.position);
-            if self.targets.iter().any(|track| {
-                let target = track.positions[LEAD_TICKS];
-                distance(at_startup, target) + scale * 0.5 < own_range
-                    && clear(self.maze, at_startup, target)
-            }) {
-                enemy = Some(f64::from(HOMINGSTARTUPTIME));
+            // Verify maze-path lock-on after startup so Homing NEVER locks back onto the shooter!
+            if let (Some(startup_cell), Some(own_cell)) = (
+                self.maze.cell_at(at_startup),
+                self.maze.cell_at(pose.position),
+            ) {
+                if let Some(field) = self.maze.distances_from(startup_cell) {
+                    let own_maze = field.distance_to(own_cell).unwrap_or(f64::INFINITY);
+                    let best_enemy_maze = self
+                        .targets
+                        .iter()
+                        .filter_map(|track| {
+                            let tcell = self.maze.cell_at(track.positions[LEAD_TICKS])?;
+                            field.distance_to(tcell)
+                        })
+                        .fold(f64::INFINITY, f64::min);
+                    if best_enemy_maze + 1.5 < own_maze && own_maze >= 2.0 && best_enemy_maze < 8.0 {
+                        enemy = Some(f64::from(HOMINGSTARTUPTIME));
+                    } else if own_maze <= best_enemy_maze + 1.5 {
+                        return Shot::SelfHit;
+                    }
+                }
             }
         }
         enemy.map_or(Shot::Miss, Shot::Enemy)
@@ -428,6 +473,8 @@ pub(crate) struct FlightLine {
     pub to: Point,
     pub start: f64,
     pub end: f64,
+    /// Pure 4399 Shield only reflects ordinary Bullets (`None`) and `RcMissile`.
+    pub shield_blockable: bool,
 }
 
 pub(crate) fn trace_threat(
@@ -437,6 +484,7 @@ pub(crate) fn trace_threat(
     kind: Option<ProjectileKind>,
     lines: &mut Vec<FlightLine>,
 ) {
+    let shield_blockable = matches!(kind, None | Some(ProjectileKind::RcMissile));
     let substeps = match kind {
         None => BULLET_SUBSTEPS,
         Some(ProjectileKind::FragBomb | ProjectileKind::Fragment) => FRAGHITCHECKINTERVALS,
@@ -464,6 +512,7 @@ pub(crate) fn trace_threat(
                     to: before,
                     start: time_start,
                     end: time,
+                    shield_blockable,
                 });
             }
             if bounced || !reflects {
@@ -479,6 +528,7 @@ pub(crate) fn trace_threat(
         to: flight.position,
         start: time_start,
         end: DODGE_TICKS as f64,
+        shield_blockable,
     });
 }
 
@@ -487,12 +537,16 @@ pub(crate) fn ready_to_detonate(
     tank: &TankSnapshot,
     pose: TankPose,
     targets: &[Target<'_>],
+    vulnerable_allies: &[Target<'_>],
     projectiles: &[ProjectileSnapshot],
 ) -> bool {
     projectiles.iter().any(|flight| {
         flight.owner == tank.id
             && flight.kind == ProjectileKind::FragBomb
             && frag_owner_safe(maze, flight.position, tank, pose)
+            && vulnerable_allies
+                .iter()
+                .all(|ally| !blast_reaches(maze, flight.position, ally.tank.pose.position))
             && targets
                 .iter()
                 .any(|target| blast_reaches(maze, flight.position, target.tank.pose.position))

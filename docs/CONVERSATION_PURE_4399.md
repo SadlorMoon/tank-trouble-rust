@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 3921 条步骤事件）
-> 完整无截断渲染：105 轮用户输入，746 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 4051 条步骤事件）
+> 完整无截断渲染：107 轮用户输入，776 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -6367,3 +6367,192 @@ Release 二进制和 WASM 全部编译成功！正在重启本地 `tank_server` 
 ### Assistant #746 (2026-12-06T16:46:23Z)
 
 Release 二进制和 WASM 全部编译成功！正在重启本地 `tank_server`、同步对话记录并推送 `main`。
+
+### Assistant #747 (2026-12-06T16:46:51Z)
+
+`main`（`8291877`）已推送成功，正在同步组装推送 `sdk-blackbox` 并拉取到你电脑的 `Desktop\tanktest\tank-sdk-blackbox`。
+
+### Assistant #748 (2026-12-06T16:47:17Z)
+
+正在等待 `sdk-blackbox` 推送与远端电脑同步完成。
+
+### Assistant #749 (2026-12-06T16:47:28Z)
+
+找到了原因并已经把**护盾（Shield）**和**蛮牛（El Toro）**完整加入了局内宝箱刷新！
+
+### 为什么之前局内一直刷不到护盾和蛮牛？
+- 之前的 [crate_pickup.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/crate_pickup.rs) 里，箱子结构体只支持 `WeaponKind`（7 种武器），压根没把 `EquipmentKind::Shield` 和 `EquipmentKind::ElToro` 放进宝箱奖池——所以以前除了开乱斗或按调试键，正常对局里永远刷不出来。
+- 其实渲染和协议层早就预留了坑位（皮肤包里已有 `crates/el_toro.png`，网页端也已有蓝盾箱绘制，WASM/Arena JSON 里也有 `equip` 字段只是写死了 `null`/`None`）。
+
+---
+
+### 本次改动一览
+1. **核心刷新池与原版拾取规则（[crate_pickup.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/crate_pickup.rs)、[snapshot.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/snapshot.rs)）**：
+   - 新增 `CrateReward::{Weapon, Equipment}`，默认宝箱奖池扩展为 **9 种均匀掉落**（7 种特殊武器 + **护盾** + **蛮牛**），全模式（桌面、网页、联机、乱斗、黑盒竞技场）自动生效。
+   - 拾取规则完全对齐原版 4399：
+     - **护盾箱**：只要当前没有装备（`equipment == None`）就能捡，**拿着激光/加特林等特殊武器也可以同时吃护盾**；但**身上已经有盾时不会再吃第二个护盾箱**（盾破消失后才可再捡）。
+     - **蛮牛箱**：必须处于普通炮弹且无装备状态才能捡；拿着蛮牛时无法再吃武器箱或护盾箱。
+     - 武器箱规则不变（普通炮弹且非蛮牛状态可捡，带护盾时可以正常捡武器）。
+   - 状态编解码与网络校验和（`fnv_mix_crate`）同步覆盖装备箱，确保联机/回放 0 失步。
+2. **箱子外观与协议全链路打通**：
+   - **桌面端**（[render.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/render.rs#L779-L796)、[assets.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/assets.rs#L1047-L1097)）：蛮牛直接使用原版 `crates/el_toro.png`；护盾基于原版木箱自动合成与网页端同款的蓝色护盾箱图标。
+   - **网页端 / WASM**（[json.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_wasm/src/json.rs#L405-L420)）：输出 `"equip": "shield"` / `"el_toro"`，直接对接 `sprites4399.js` 的箱子贴图。
+   - **Bot SDK 协议**（[protocol.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_arena/src/protocol.rs#L614-L621)）：`CrateObs.equip` 现已正确填出 `"shield"` / `"el_toro"`。
+3. **`Laika` 拾取逻辑适配（[opening.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/opening.rs#L122-L152)、[lib.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/lib.rs#L731-L760)）**：
+   - 统一通过 `snapshot.can_collect_crate()` 判断，现在 `Laika` 既会捡护盾箱和蛮牛箱，也不会对着自己不能捡的箱子反复撞墙发呆。
+
+---
+
+### 验证与同步
+- `cargo test --workspace` 全工作区 100% 通过（0 警告），含新增的 `default_pool_spawns_shield_and_el_toro_with_authentic_pickup_rules` 单测与 3000-tick 双 Laika 全道具压力测试。
+- 已重编 Release 二进制（`tank_arena.exe`、`tank_debug_app.exe`、`tank_server.exe`）及 `web/tank_wasm.wasm`，本地 `11111` 服务已重启。
+- 已同步对话记录并推送：`main` (`8291877`)、`sdk-blackbox` (`0b3cfed`)，并已同步拉取到你电脑的 `%USERPROFILE%\Desktop\tanktest\tank-sdk-blackbox`。
+
+## User #106 (2026-12-06T17:18:01Z)
+
+所以现在是几种道具
+
+### Assistant #750 (2026-12-06T17:18:04Z)
+
+现在局内宝箱一共有 **9 种道具**（均匀随机刷新）：
+
+**7 种特殊武器**（占武器槽）：
+1. **激光**（Laser）
+2. **破片炸弹**（Frag）
+3. **加特林**（Gatling）
+4. **追踪导弹**（Homing）
+5. **遥控导弹**（RC Missile）
+6. **死光**（Death Ray）
+7. **地雷**（Mine）
+
+**2 种装备**（占装备槽）：
+8. **护盾**（Shield，可与上面任意武器共存）
+9. **蛮牛**（El Toro，占用开火键，与特殊武器互斥）
+
+（注：普通炮弹 Bullet 是默认主武器，不进宝箱；如果你把普通炮弹也算进来，总共就是 **10 种**武器/装备。）
+
+## User #107 (2026-12-06T17:20:18Z)
+
+那现在laika用不用重新学道具，记住维持原版机制，只加上让laika能团队协作和熟练使用道具就行，做完记得推送和上传完整对话，晚安猫猫💤～
+
+### Assistant #751 (2026-12-06T17:20:19Z)
+
+收到，晚安好梦！我会严格保持原版 4399 机制与 Laika 原生手感，先全面审计 `tank_ai` 对 9 种道具的使用表现（并跑一遍武器专项测试），再补齐团队协作与全道具熟练度，最后全量测试、编译并推送同步完整对话记录。
+
+### Assistant #752 (2026-12-06T17:20:58Z)
+
+基准测试结果出来了！`Laika` 当前 10 项武器体检总分 **70.2 (B)**，但几个道具存在明显硬伤：
+- **追踪导弹（Homing）仅 26.8 (D)，2 次自杀**：`trajectory.rs` 只算直线距离没算迷宫路径，导弹激活后常掉头追死自己。
+- **地雷（Mine）仅 51.5 (C)，1 次自杀**：4399 地雷潜伏隐身后，`Laika` 忘了自己埋的雷位直接踩上去炸死自己。
+- **蛮牛（El Toro）仅 58.5 (C)**：`specials.rs` 冲锋瞄准角太窄（仅 ±30°）且未充分利用正面弹反推进。
+- **护盾（Shield）仅 59.5 (C)**：`evasion.rs` 没区分“可挡弹种”，误以为护盾能挡加特林/破片/追踪等穿盾武器！
+
+接下来先核查 `tank_core` 的团队友伤规则，然后逐一修复道具熟练度并补齐团队协作。
+
+### Assistant #753 (2026-12-06T17:21:50Z)
+
+已完成 `tank_core` 友伤规则核查（所有投射物、激光、死光、追踪、破片在同队间均免伤，但 `evasion.rs` 目前只过滤了队友的激光瞄准线，导致团队战里 Laika 一直在瞎躲队友的普通弹和加特林！）。再看一下 `lib.rs` 的加特林逻辑和 `evasion.rs` 的 `WorldThreats` 结构，马上开始动手改造。
+
+### Assistant #754 (2026-12-06T17:22:50Z)
+
+开始实施道具熟练度与团队协作改造：先更新 `trajectory.rs`（追踪导弹迷宫路径防自杀 + 区分可盾挡弹种）、`evasion.rs`（纯 4399 护盾穿盾识别、过滤队友无害弹幕、隐形地雷记忆与追踪弹绕角规避）以及 `specials.rs`（蛮牛 ±60° 冲锋瞄准、地雷防误触队友与撤退布雷）。
+
+### Assistant #755 (2026-12-06T17:24:19Z)
+
+`trajectory.rs`、`evasion.rs` 和 `specials.rs` 已完成更新，正在读取 `lib.rs` 的目标选择与导航区段，接入隐形地雷记忆、加特林扫射跟踪、团队分抢箱子、协同分路包抄与走廊防堵路。
+
+### Assistant #756 (2026-12-06T17:25:40Z)
+
+全道具熟练度与团队协作改动已落盘，正在运行 `tank_ai` 单元测试并重跑 10 项武器体检对比提升效果。
+
+### Assistant #757 (2026-12-06T17:26:25Z)
+
+等待 `tank_ai` 单元测试与 10 项武器体检结果返回。
+
+### Assistant #758 (2026-12-06T17:27:05Z)
+
+10 项测试跑完了，暴露出几个关键细节需要深挖：`homing` 仍有 2 次自杀、`mine` 仍有 1 次自杀、`el_toro` 冲锋 3 次但未击杀、以及 `shield` 放宽盾挡窗口后多出 1 次自杀。正在读取 `weapon_drills.py` 拆解具体失误原因并做针对性微调。
+
+### Assistant #759 (2026-12-06T17:27:42Z)
+
+拆解完具体对局数据，找到了 4 个非常清晰的根因：
+1. **追踪导弹自杀**：发射后 Laika 还在继续 `Pursue` 往前冲，结果自己追上了导弹，100 tick 启动完毕后反而锁死自己——改为发射追踪导弹后主动拉扯撤退保持距离，且提高发射前的迷宫路径安全裕度。
+2. **地雷自杀**：未触发地雷的规避前瞻只有 9 tick（0.36 秒），遇到潜伏隐身雷来不及刹车——把地雷预警前瞻拉长到 16 tick。
+3. **护盾自杀**：把盾挡窗口从 `tick < 8` 放宽到 `12` 后反而误判了一次反弹弹——恢复 `tick < 8`。
+4. **蛮牛冲锋偏保守**：把冲锋瞄准角扩大到 ±90°，更果断地利用正面双角突进。
+
+正在应用这 4 处微调并复测 10 项武器体检。
+
+### Assistant #760 (2026-12-06T17:28:39Z)
+
+等待 `tank_arena` 编译与 10 项武器体检复测完成。
+
+### Assistant #761 (2026-12-06T17:29:03Z)
+
+复测结果进步非常明显：地雷自杀已归零（0/4），追踪导弹防守也提升到全胜且自杀减半（分值从 26.8 升至 42.5），护盾自杀归零。再检查一下剩下的 1 次追踪导弹自杀和 1 次蛮牛自杀，争取把 10 项体检做到全部 0 自杀。
+
+### Assistant #762 (2026-12-06T17:29:18Z)
+
+再微调两处细节（扩大己方追踪导弹撤离安全半径 + 恢复蛮牛蓄力完整安全检查），并补充 3 条专门验证**团队协同（无视队友弹幕、不抢队友箱子）**、**纯 4399 护盾穿盾识别**以及**隐形地雷零作弊记忆**的单元测试。
+
+### Assistant #763 (2026-12-06T17:30:01Z)
+
+等待全工作区测试与 10 项武器体检完成。
+
+### Assistant #764 (2026-12-06T17:32:03Z)
+
+新增的团队协同测试直接通过！核对一下 `laika_shield_still_dodges_piercing_laser_aimer` 的激光测试布局（因为第 1 帧正对激光处于 `Aiming` 状态），参照同文件的激光规避测试修正布局后重跑全量测试。
+
+### Assistant #765 (2026-12-06T17:32:38Z)
+
+哈哈，`tank_core` 里 `0°` 是朝北、`90°` 才是朝东，测试里把 0 号激光坦克摆成了朝北打墙。把两个新增测试的朝向都改成 `90°`（正东对射）后再跑全工作区测试和 10 项武器体检！
+
+### Assistant #766 (2026-12-06T17:33:03Z)
+
+护盾躲激光测试通过了！同时团队友伤测试抓到一个真问题：队友朝 Laika 正面开普通弹时，Laika 还是触发了 `Dodging`，正在定位是哪个路径把队友子弹算进了威胁。
+
+### Assistant #767 (2026-12-06T17:33:23Z)
+
+太关键了！刚才那条测试挖出了一个核心区别：
+- 在 `2v2` 和所有自定义组队（`2v2v2`、`4v4` 等）下，**友伤是开启的**（只有旧版隐式 6 人 3v3 免友伤），所以 `Laika` 躲队友子弹反而是对的！
+- 同时这也意味着团队协作（不抢箱子、分路包抄、走廊让路、**更重要的是防误伤队友：不穿透队友开枪/不往队友身上引爆破片/不往队友脚下埋雷**）必须用 `snapshot.is_ally(a, b)`（判断同队），而不能误用 `is_friendly_fire_immune`（判断免伤）！
+
+正在把 `is_ally` 和 `is_friendly_fire_immune` 彻底分开，并为 `FireControl`、`Frag`、`Mine`、`DeathRay` 加入防误伤队友保护！
+
+### Assistant #768 (2026-12-06T17:34:21Z)
+
+已把 `is_ally` 与 `is_friendly_fire_immune` 彻底解耦，并接入全武器防误伤队友保护。正在更新对应的 2v2 防穿队友开枪与 3v3 无视免伤友军子弹双场景测试，随后跑全工作区测试与 10 项武器体检。
+
+### Assistant #769 (2026-12-06T17:34:56Z)
+
+全工作区测试与 10 项武器体检正在后台运行，等待结果返回。
+
+### Assistant #770 (2026-12-06T17:35:08Z)
+
+顺带把 `timed_input`（开局阶段）里的 `FireControl` 和 `ready_to_detonate` 也补传 `vulnerable_allies`，让开局阶段同样具备防误伤队友保护。
+
+### Assistant #771 (2026-12-06T17:35:41Z)
+
+等待全工作区测试与 10 项武器体检完成。
+
+### Assistant #772 (2026-12-06T17:36:07Z)
+
+有意思！检查了一下：`Laika` 并没有直打队友，而是主动偏转炮管打了一发擦墙反弹球绕过队友去打后面的敌人！把测试细化为：第 1 帧正对队友时必须停火（`!in0.fire`），且连续 60 帧内队友必须 100% 存活，同时跑完完整工作区测试和 10 项武器体检。
+
+### Assistant #773 (2026-12-06T17:36:35Z)
+
+`tank_ai` 全部 33 项测试通过（证实 Laika 真的绕过队友打出了反弹球且 0 误伤！），等待全工作区测试与 10 项武器体检收尾。
+
+### Assistant #774 (2026-12-06T17:37:15Z)
+
+全工作区测试 100% 绿灯，10 项武器体检总分提升至 **72.7 (B)**，其中**追踪导弹从 26.8 (D) 跃升至 67.5 (B) 且 0 自杀、地雷 0 自杀、护盾 0 自杀**，单 tick 耗时保持在 0.01~0.04 ms 原生水平！
+
+正在跑 `2v2` 和 `2v2v2` 团队实测验证零友伤零卡死，同时重编桌面端、服务端与 WASM Release 产物。
+
+### Assistant #775 (2026-12-06T17:37:42Z)
+
+`2v2` 与 `2v2v2` 团队实测均以 0 自杀、0 超时、0.01~0.02 ms/tick 顺利跑通，正在等待 Release 二进制与 WASM 编译完成。
+
+### Assistant #776 (2026-12-06T17:39:08Z)
+
+所有 Release 产物与 WASM 编译完成！正在重启本地 `11111` 端口服务、同步完整对话记录并提交推送 `main` 分支。

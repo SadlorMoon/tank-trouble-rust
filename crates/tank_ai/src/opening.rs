@@ -135,6 +135,20 @@ impl Tactics {
                     continue;
                 };
                 if let Some(range) = navigation.distance(start, cell).filter(|&d| d <= closest) {
+                    // Coordinated crate claiming: yield to a closer eligible teammate.
+                    let claimed_by_ally = snapshot.tanks().iter().any(|ally| {
+                        ally.id != tank.id
+                            && ally.alive
+                            && is_ally(snapshot, tank.id, ally.id)
+                            && snapshot.can_collect_crate(ally.id, idx)
+                            && maze
+                                .cell_at(ally.pose.position)
+                                .and_then(|ac| navigation.distance(ac, cell))
+                                .is_some_and(|ad| ad + 0.55 < range || ((ad - range).abs() <= 0.55 && ally.id < tank.id))
+                    });
+                    if claimed_by_ally {
+                        continue;
+                    }
                     closest = range;
                     crate_cell = Some(cell);
                 }

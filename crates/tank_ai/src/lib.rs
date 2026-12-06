@@ -20,8 +20,8 @@ use tank_core::{
 };
 
 pub use evasion::WorldThreats;
-use evasion::{recover, Threats};
-use motion::{angle_error, delta, distance, drive_to, offset, turn_to, Motion, ProbeWalls};
+use evasion::{recover, RememberedMine, Threats};
+use motion::{angle_error, clear, delta, distance, dot, drive_to, heading, offset, turn_to, Motion, ProbeWalls};
 use navigation::Navigation;
 use opening::Tactics;
 use trajectory::{ready_to_detonate, FireControl, Target, GATLING_FIRST_SHOT};
@@ -252,6 +252,7 @@ struct RoundMemory {
     shot_hold: u8,
     gatling_held: u32,
     gatling_stopped: bool,
+    known_mines: Vec<RememberedMine>,
 }
 
 impl RoundMemory {
@@ -282,6 +283,41 @@ impl RoundMemory {
             shot_hold: 0,
             gatling_held: 0,
             gatling_stopped: false,
+            known_mines: Vec::new(),
+        }
+    }
+
+    /// Fair zero-cheat memory of mines observed on-screen before they cloak.
+    fn update_known_mines(&mut self, snapshot: &RenderSnapshot, scale: f64) {
+        let tick = snapshot.tick();
+        // Prune mines that visibly detonated into fragments nearby or expired.
+        self.known_mines.retain(|mem| {
+            let detonated = snapshot.projectiles().iter().any(|p| {
+                p.kind == ProjectileKind::Fragment
+                    && distance(p.position, mem.position) < scale * 0.85
+            });
+            !detonated && tick.saturating_sub(mem.last_seen_tick) < 2500
+        });
+        for mine in snapshot.mines() {
+            if let Some(existing) = self
+                .known_mines
+                .iter_mut()
+                .find(|m| distance(m.position, mine.position) < scale * 0.35)
+            {
+                existing.position = mine.position;
+                existing.trigger_radius = mine.trigger_radius;
+                existing.last_seen_tick = tick;
+            } else {
+                if self.known_mines.len() >= 16 {
+                    self.known_mines.remove(0);
+                }
+                self.known_mines.push(RememberedMine {
+                    owner: mine.owner,
+                    position: mine.position,
+                    trigger_radius: mine.trigger_radius,
+                    last_seen_tick: tick,
+                });
+            }
         }
     }
 
@@ -300,6 +336,7 @@ impl RoundMemory {
             return TankInput::default();
         };
         let tick = snapshot.tick();
+        self.update_known_mines(snapshot, maze.scale());
         let loadout_reset = std::mem::take(&mut self.loadout_reset);
         if self.weapon != tank.weapon || !consecutive || loadout_reset {
             self.weapon = tank.weapon;
@@ -316,6 +353,7 @@ impl RoundMemory {
             }
         }
         let targets = self.targets(maze, snapshot, tank.id, consecutive);
+        let vulnerable_allies = self.vulnerable_allies(maze, snapshot, tank.id, consecutive);
         // A stored aimer can be absent because its muzzle is obstructed.
         // Only a launched beam should keep the laser carrier still.
         let laser_ready = tank.weapon == WeaponKind::Laser
@@ -331,7 +369,8 @@ impl RoundMemory {
             self.status = LaikaStatus::Idle;
             if tank.weapon == WeaponKind::RcMissile {
                 self.status = LaikaStatus::Aiming;
-                let threats = Threats::observe_opt_world(maze, snapshot, tank, world);
+                let threats =
+                    Threats::observe_opt_world(maze, snapshot, tank, world, &self.known_mines);
                 return specials::steer_remote(
                     maze,
                     snapshot,
@@ -375,6 +414,7 @@ impl RoundMemory {
                 tank,
                 &motion,
                 &targets,
+                &vulnerable_allies,
                 start,
                 max_bullets,
                 loadout_reset,
@@ -384,8 +424,9 @@ impl RoundMemory {
                 return input;
             }
         }
-        let threats = observed_threats
-            .unwrap_or_else(|| Threats::observe_opt_world(maze, snapshot, tank, world));
+        let threats = observed_threats.unwrap_or_else(|| {
+            Threats::observe_opt_world(maze, snapshot, tank, world, &self.known_mines)
+        });
         let clear_mines =
             tank.weapon == WeaponKind::Mine && tick.saturating_sub(self.weapon_since) >= 72;
         let ammo_used = snapshot
@@ -406,7 +447,7 @@ impl RoundMemory {
         if clear_mines && matches!(goal, Goal::Pursue(..)) && tick / 32 % 2 == tank.id as u64 % 2 {
             goal = Goal::Retreat;
         }
-        let planned = self.navigate(maze, tank, &motion, &targets, start, goal, tick);
+        let planned = self.navigate(maze, snapshot, tank, &motion, &targets, start, goal, tick);
         let recovering = matches!(self.actions.last(), Some(Action::EscapeWall { .. }));
         let previous_dodge =
             (consecutive && self.status == LaikaStatus::Dodging).then_some(TankInput {
@@ -463,13 +504,18 @@ impl RoundMemory {
             }
             self.shot_hold = 0;
         }
+        let shot_nodes = if tank.weapon == WeaponKind::Homing {
+            SHOOT_PATH_NODES + 3
+        } else {
+            SHOOT_PATH_NODES
+        };
         let close_enough = targets
             .iter()
             .filter_map(|target| maze.cell_at(target.tank.pose.position))
             .any(|cell| {
                 self.navigation.distance(start, cell).map_or(false, |d| {
-                    d <= (SHOOT_PATH_NODES - 1) as f64 * std::f64::consts::SQRT_2
-                }) && self.navigation.path_to(maze, start, cell).len() <= SHOOT_PATH_NODES
+                    d <= (shot_nodes - 1) as f64 * std::f64::consts::SQRT_2
+                }) && self.navigation.path_to(maze, start, cell).len() <= shot_nodes
             });
         let holding = self.gatling_held > 0;
         let weapon_ready = match tank.weapon {
@@ -488,18 +534,65 @@ impl RoundMemory {
         };
         if can_press && tank.weapon == WeaponKind::Frag && !weapon_ready {
             let (pose, blocked) = motion.step(tank.pose, input);
-            if !blocked && ready_to_detonate(maze, tank, pose, &targets, snapshot.projectiles()) {
+            if !blocked
+                && ready_to_detonate(
+                    maze,
+                    tank,
+                    pose,
+                    &targets,
+                    &vulnerable_allies,
+                    snapshot.projectiles(),
+                )
+            {
                 input.fire = true;
             }
         } else if holding && self.gatling_held < GATLING_TRIGGER_TICKS {
-            let movement = if dodging { input } else { TankInput::default() };
+            let mut movement = if dodging { input } else { TankInput::default() };
+            // While firing Gatling, track the nearest visible target with turret turns when safe.
+            if !dodging {
+                if let Some(target_pos) = targets
+                    .iter()
+                    .filter(|t| clear(maze, tank.pose.position, t.tank.pose.position))
+                    .min_by(|a, b| {
+                        distance(tank.pose.position, a.tank.pose.position)
+                            .total_cmp(&distance(tank.pose.position, b.tank.pose.position))
+                    })
+                    .map(|t| offset(t.tank.pose.position, t.velocity, 3.0))
+                {
+                    let desired = heading(delta(target_pos, tank.pose.position));
+                    let turn = turn_to(desired, tank.pose);
+                    if turn != TankInput::default() {
+                        let (next_pose, blocked_turn) = motion.step(tank.pose, turn);
+                        if !blocked_turn
+                            && FireControl::new(
+                                maze,
+                                &walls,
+                                tank,
+                                &targets,
+                                &vulnerable_allies,
+                                self.gatling_held,
+                            )
+                            .map_or(false, |fire| fire.safe_gatling_heading(next_pose))
+                        {
+                            movement = turn;
+                        }
+                    }
+                }
+            }
             let (pose, blocked) = motion.step(tank.pose, movement);
             let held = self.gatling_held + 1;
             let due = gatling_shot_due(held);
             if !blocked
                 && (!due
-                    || FireControl::new(maze, &walls, tank, &targets, self.gatling_held)
-                        .map_or(false, |fire| fire.safe_gatling_heading(pose)))
+                    || FireControl::new(
+                        maze,
+                        &walls,
+                        tank,
+                        &targets,
+                        &vulnerable_allies,
+                        self.gatling_held,
+                    )
+                    .map_or(false, |fire| fire.safe_gatling_heading(pose)))
             {
                 input = TankInput {
                     fire: true,
@@ -523,9 +616,14 @@ impl RoundMemory {
                         && distance(item.position, pose.position) <= maze.scale() * 0.65
                 });
             if !blocked && !near_crate {
-                if let Some(fire) =
-                    FireControl::new(maze, &walls, tank, &targets, self.gatling_held)
-                {
+                if let Some(fire) = FireControl::new(
+                    maze,
+                    &walls,
+                    tank,
+                    &targets,
+                    &vulnerable_allies,
+                    self.gatling_held,
+                ) {
                     let safe_shot = if tank.weapon == WeaponKind::Laser {
                         !dodging && fire.check_bullet_path(pose).is_some()
                     } else if dodging {
@@ -571,6 +669,7 @@ impl RoundMemory {
         tank: &TankSnapshot,
         motion: &Motion<'_>,
         targets: &[Target<'_>],
+        vulnerable_allies: &[Target<'_>],
         start: Cell,
         max_bullets: usize,
         loadout_reset: bool,
@@ -601,8 +700,9 @@ impl RoundMemory {
             fire: false,
             ..self.last_input
         });
-        if Threats::extended_hazards(snapshot) {
-            let threats = Threats::observe_opt_world(maze, snapshot, tank, world);
+        if Threats::extended_hazards(snapshot) || !self.known_mines.is_empty() {
+            let threats =
+                Threats::observe_opt_world(maze, snapshot, tank, world, &self.known_mines);
             if threats
                 .dodge_trajectories(maze, tank, motion, input, previous)
                 .is_some()
@@ -642,10 +742,24 @@ impl RoundMemory {
                     .any(|p| p.owner == tank.id && p.kind == ProjectileKind::FragBomb);
             let safe = !blocked
                 && if detonate {
-                    ready_to_detonate(maze, tank, pose, targets, snapshot.projectiles())
+                    ready_to_detonate(
+                        maze,
+                        tank,
+                        pose,
+                        targets,
+                        vulnerable_allies,
+                        snapshot.projectiles(),
+                    )
                 } else {
-                    FireControl::new(maze, &self.walls, tank, targets, self.gatling_held)
-                        .map_or(false, |fire| fire.safe_to_launch(pose))
+                    FireControl::new(
+                        maze,
+                        &self.walls,
+                        tank,
+                        targets,
+                        vulnerable_allies,
+                        self.gatling_held,
+                    )
+                    .map_or(false, |fire| fire.safe_to_launch(pose))
                 };
             if !safe {
                 tactics.clear();
@@ -680,31 +794,53 @@ impl RoundMemory {
         snapshot
             .tanks()
             .iter()
+            .filter(|tank| tank.alive && tank.id != id && !snapshot.is_ally(id, tank.id))
+            .map(|tank| self.make_target(maze, tank, consecutive))
+            .collect()
+    }
+
+    /// Alive teammates who can be hurt by our fire (friendly-fire enabled team modes like 2v2 / 2v2v2).
+    fn vulnerable_allies<'a>(
+        &self,
+        maze: &Maze,
+        snapshot: &'a RenderSnapshot,
+        id: TankId,
+        consecutive: bool,
+    ) -> Vec<Target<'a>> {
+        snapshot
+            .tanks()
+            .iter()
             .filter(|tank| {
                 tank.alive
-                    && tank.id != id
-                    && !(snapshot.team_of(tank.id).is_some()
-                        && snapshot.team_of(tank.id) == snapshot.team_of(id))
+                    && snapshot.is_ally(id, tank.id)
+                    && !snapshot.is_friendly_fire_immune(id, tank.id)
             })
-            .map(|tank| {
-                let velocity = self
-                    .observed
-                    .iter()
-                    .find(|(id, _)| *id == tank.id)
-                    .filter(|_| consecutive)
-                    .map_or(Point::new(0.0, 0.0), |(_, previous)| {
-                        let displacement = delta(tank.pose.position, previous.position);
-                        if tank_core::det_math::hypot(displacement.x, displacement.y)
-                            <= 1.05 * FORWARD_SPEED * maze.scale() / 50.0
-                        {
-                            displacement
-                        } else {
-                            Point::new(0.0, 0.0)
-                        }
-                    });
-                Target { tank, velocity }
-            })
+            .map(|tank| self.make_target(maze, tank, consecutive))
             .collect()
+    }
+
+    fn make_target<'a>(
+        &self,
+        maze: &Maze,
+        tank: &'a TankSnapshot,
+        consecutive: bool,
+    ) -> Target<'a> {
+        let velocity = self
+            .observed
+            .iter()
+            .find(|(id, _)| *id == tank.id)
+            .filter(|_| consecutive)
+            .map_or(Point::new(0.0, 0.0), |(_, previous)| {
+                let displacement = delta(tank.pose.position, previous.position);
+                if tank_core::det_math::hypot(displacement.x, displacement.y)
+                    <= 1.05 * FORWARD_SPEED * maze.scale() / 50.0
+                {
+                    displacement
+                } else {
+                    Point::new(0.0, 0.0)
+                }
+            });
+        Target { tank, velocity }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -722,14 +858,53 @@ impl RoundMemory {
         if let Some(source) = threats.nearby_blast(maze, tank.pose.position) {
             return Goal::EscapeBlast(source);
         }
+        // After launching a Homing missile, pull back behind cover instead of driving
+        // forward into our own missile's activation lock-on zone.
+        if let Some((own_homing_cell, chasing_me)) = snapshot.projectiles().iter().find_map(|p| {
+            (p.owner == tank.id && p.kind == ProjectileKind::Homing)
+                .then(|| {
+                    maze.cell_at(p.position)
+                        .map(|c| (c, p.homing_target == Some(tank.id)))
+                })
+                .flatten()
+        }) {
+            let safe_gap = if chasing_me { 6.0 } else { 4.5 };
+            if self
+                .navigation
+                .distance(start, own_homing_cell)
+                .is_some_and(|d| d < safe_gap)
+            {
+                return Goal::EscapeBlast(own_homing_cell);
+            }
+        }
+        let allies: Vec<Cell> = snapshot
+            .tanks()
+            .iter()
+            .filter(|other| other.alive && snapshot.is_ally(tank.id, other.id))
+            .filter_map(|other| maze.cell_at(other.pose.position))
+            .collect();
+        let multi_target_team = !allies.is_empty() && targets.len() >= 2;
         let nearest = targets
             .iter()
             .filter_map(|target| {
                 let cell = maze.cell_at(target.tank.pose.position)?;
-                Some((target.tank.id, cell, self.navigation.distance(start, cell)?))
+                let my_dist = self.navigation.distance(start, cell)?;
+                let mut eff_dist = my_dist;
+                if multi_target_team {
+                    // Gently split targets across teammates to flank instead of jamming one corridor.
+                    let ally_engaged = allies.iter().any(|&ally_cell| {
+                        self.navigation
+                            .distance(ally_cell, cell)
+                            .is_some_and(|ad| ad + 0.5 < my_dist && ad < 4.5)
+                    });
+                    if ally_engaged {
+                        eff_dist += 2.2;
+                    }
+                }
+                Some((target.tank.id, cell, my_dist, eff_dist))
             })
-            .min_by(|a, b| a.2.total_cmp(&b.2));
-        let Some((id, cell, range)) = nearest else {
+            .min_by(|a, b| a.3.total_cmp(&b.3));
+        let Some((id, cell, range, _)) = nearest else {
             return Goal::Idle;
         };
         let best_crate = snapshot
@@ -737,9 +912,26 @@ impl RoundMemory {
             .iter()
             .enumerate()
             .filter(|&(idx, _)| snapshot.can_collect_crate(tank.id, idx))
-            .filter_map(|(_, item)| {
+            .filter_map(|(idx, item)| {
                 let cell = maze.cell_at(item.position)?;
-                Some((cell, self.navigation.distance(start, cell)?))
+                let my_dist = self.navigation.distance(start, cell)?;
+                // Coordinated crate claiming: yield to a closer eligible teammate.
+                let claimed_by_ally = snapshot.tanks().iter().any(|ally| {
+                    ally.alive
+                        && snapshot.is_ally(tank.id, ally.id)
+                        && snapshot.can_collect_crate(ally.id, idx)
+                        && maze
+                            .cell_at(ally.pose.position)
+                            .and_then(|ac| self.navigation.distance(ac, cell))
+                            .is_some_and(|ad| {
+                                ad + 0.55 < my_dist
+                                    || ((ad - my_dist).abs() <= 0.55 && ally.id < tank.id)
+                            })
+                });
+                if claimed_by_ally {
+                    return None;
+                }
+                Some((cell, my_dist))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((cell, distance)) = best_crate {
@@ -877,7 +1069,7 @@ impl RoundMemory {
             center
         };
         let planned = drive_to(point, tank.pose, true);
-        let threats = Threats::observe_opt_world(maze, snapshot, tank, world);
+        let threats = Threats::observe_opt_world(maze, snapshot, tank, world, &self.known_mines);
         let dodge = threats.dodge_trajectories(maze, tank, motion, planned, Some(self.last_input));
         self.status = if dodge.is_some() {
             LaikaStatus::Dodging
@@ -893,6 +1085,7 @@ impl RoundMemory {
     fn navigate(
         &mut self,
         maze: &Maze,
+        snapshot: &RenderSnapshot,
         tank: &TankSnapshot,
         motion: &Motion<'_>,
         targets: &[Target<'_>],
@@ -969,7 +1162,27 @@ impl RoundMemory {
                     }));
             }
         }
-        self.set_input_to_do_actions(tank.pose)
+        let mut planned = self.set_input_to_do_actions(tank.pose);
+        // Anti-bodyblock lane yield: if a lower-ID teammate is directly in front of our bumper
+        // while we push forward, briefly yield so teammates do not lock nose-to-nose in hallways.
+        if planned.forward && !planned.backward {
+            let scale = maze.scale();
+            let fwd = tank_core::math::direction_from_angle_deg(tank.pose.angle_deg);
+            let blocked_by_ally = snapshot.tanks().iter().any(|ally| {
+                ally.id < tank.id
+                    && ally.alive
+                    && snapshot.is_ally(tank.id, ally.id)
+                    && {
+                        let rel = delta(ally.pose.position, tank.pose.position);
+                        let d = distance(ally.pose.position, tank.pose.position);
+                        d > 0.01 && d < scale * 0.78 && dot(fwd, rel) / d > 0.65
+                    }
+            });
+            if blocked_by_ally {
+                planned.forward = false;
+            }
+        }
+        planned
     }
 
     fn set_input_to_do_actions(&mut self, pose: TankPose) -> TankInput {

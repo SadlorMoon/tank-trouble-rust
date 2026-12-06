@@ -1019,3 +1019,148 @@ fn laika_respects_custom_teams_2v2v2_and_never_shoots_teammate() {
         "Laika (Slot 0, Team 0) must target and eliminate Slot 2 (Team 1) in 6P 2v2v2"
     );
 }
+
+#[test]
+fn laika_team_holds_fire_through_ally_in_2v2_and_ignores_immune_ally_fire_in_3v3() {
+    // Part 1 (2v2 friendly-fire ON): Slot 0 (Laika, Team 0) aims East straight through
+    // teammate Slot 1 (Team 0) toward enemy Slot 2 (Team 1) in a straight corridor.
+    // Laika MUST hold fire instead of shooting through its own teammate!
+    let corridor_maze = Maze::from_passages(
+        5,
+        2,
+        &[
+            (Cell::new(0, 0), Cell::new(1, 0)),
+            (Cell::new(1, 0), Cell::new(2, 0)),
+            (Cell::new(2, 0), Cell::new(3, 0)),
+            (Cell::new(3, 0), Cell::new(4, 0)),
+            (Cell::new(0, 1), Cell::new(1, 1)),
+            (Cell::new(1, 1), Cell::new(2, 1)),
+            (Cell::new(2, 1), Cell::new(3, 1)),
+            (Cell::new(3, 1), Cell::new(4, 1)),
+        ],
+    )
+    .unwrap();
+    let settings = BattleSettings::default();
+    let mut b2v2 = with_spawns(
+        corridor_maze,
+        settings,
+        &[
+            (0.5, 0.5, 90.0),  // Slot 0: Team 0 Laika facing East
+            (1.5, 0.5, 90.0),  // Slot 1: Team 0 teammate right in front of Slot 0
+            (3.5, 0.5, 270.0), // Slot 2: Team 1 enemy behind teammate Slot 1
+            (3.5, 1.5, 270.0), // Slot 3: Team 1 enemy in sealed row 1
+        ],
+    );
+    b2v2.set_custom_teams(&[0, 0, 1, 1]).unwrap();
+    let mut laika0 = LaikaBot::new(0, settings);
+    for tick in 0..60 {
+        let snap = b2v2.snapshot();
+        let in0 = laika0.input(b2v2.maze(), &snap);
+        if tick == 0 {
+            assert!(
+                !in0.fire,
+                "Laika must hold fire on tick 0 when aiming straight through its teammate"
+            );
+        }
+        b2v2.step(&[in0, NEUTRAL, NEUTRAL, NEUTRAL]).unwrap();
+        assert!(
+            b2v2.tanks()[1].is_alive(),
+            "Laika must never team-kill teammate Slot 1 in 2v2 (died at tick {tick})"
+        );
+    }
+
+    // Part 2 (classic 6P 3v3 friendly-fire IMMUNE): Slot 0 (Team 0) fires straight East
+    // at teammate Slot 1 (Laika, Team 0). Because classic 6P 3v3 is friendly-fire immune,
+    // Slot 1 must NOT panic-dodge harmless teammate bullets.
+    let maze3v3 = Maze::from_passages(
+        5,
+        2,
+        &[
+            (Cell::new(0, 0), Cell::new(1, 0)),
+            (Cell::new(1, 0), Cell::new(2, 0)),
+            (Cell::new(2, 0), Cell::new(3, 0)),
+            (Cell::new(3, 0), Cell::new(4, 0)),
+            (Cell::new(4, 0), Cell::new(4, 1)),
+            (Cell::new(3, 1), Cell::new(4, 1)),
+            (Cell::new(2, 1), Cell::new(3, 1)),
+            (Cell::new(1, 1), Cell::new(2, 1)),
+            (Cell::new(0, 1), Cell::new(1, 1)),
+        ],
+    )
+    .unwrap();
+    let mut b3v3 = with_spawns(
+        maze3v3,
+        settings,
+        &[
+            (0.5, 0.5, 90.0),  // Slot 0: Team 0 shooter facing East
+            (2.5, 0.5, 270.0), // Slot 1: Team 0 Laika
+            (3.5, 0.5, 90.0),  // Slot 2: Team 0 ally
+            (0.5, 1.5, 90.0),  // Slot 3: Team 1 enemy
+            (1.5, 1.5, 90.0),  // Slot 4: Team 1 enemy
+            (2.5, 1.5, 90.0),  // Slot 5: Team 1 enemy
+        ],
+    );
+    b3v3.step(&[
+        TankInput {
+            fire: true,
+            ..NEUTRAL
+        },
+        NEUTRAL,
+        NEUTRAL,
+        NEUTRAL,
+        NEUTRAL,
+        NEUTRAL,
+    ])
+    .unwrap();
+    let mut laika1 = LaikaBot::new(1, settings);
+    for _ in 0..10 {
+        let snap = b3v3.snapshot();
+        let in1 = laika1.input(b3v3.maze(), &snap);
+        assert_ne!(
+            laika1.status(),
+            LaikaStatus::Dodging,
+            "Laika must not panic-dodge friendly-fire-immune teammate bullets in classic 6P 3v3"
+        );
+        b3v3.step(&[NEUTRAL, in1, NEUTRAL, NEUTRAL, NEUTRAL, NEUTRAL])
+            .unwrap();
+    }
+}
+
+#[test]
+fn laika_shield_still_dodges_piercing_laser_aimer() {
+    // Pure 4399 Shield only reflects Bullets & RC Missiles — Laser pierces Shield!
+    // Verify Laika carrying a full 2-hit Shield STILL dodges an enemy Laser aimer.
+    let maze = Maze::from_passages(
+        4,
+        2,
+        &[
+            (Cell::new(0, 0), Cell::new(1, 0)),
+            (Cell::new(1, 0), Cell::new(2, 0)),
+            (Cell::new(2, 0), Cell::new(3, 0)),
+            (Cell::new(2, 0), Cell::new(2, 1)),
+            (Cell::new(1, 1), Cell::new(2, 1)),
+        ],
+    )
+    .unwrap();
+    let settings = BattleSettings::default();
+    let mut battle = with_spawns(maze, settings, &[(0.5, 0.5, 90.0), (2.5, 0.5, 180.0)]);
+    assert!(battle.debug_set_weapon(0, WeaponKind::Laser));
+    assert!(battle.set_equipment(1, Some(EquipmentKind::Shield)));
+    // Expand shield fully (35 ticks).
+    for _ in 0..36 {
+        battle.step(&[NEUTRAL, NEUTRAL]).unwrap();
+    }
+    let mut laika1 = LaikaBot::new(1, settings);
+    let snap = battle.snapshot();
+    assert!(!snap.aimers().is_empty(), "Laser aimer should be visible");
+    let input1 = laika1.input(battle.maze(), &snap);
+    assert_eq!(
+        laika1.status(),
+        LaikaStatus::Dodging,
+        "Shielded Laika must dodge shield-piercing Laser aimer (input={input1:?})"
+    );
+    assert!(
+        input1.forward || input1.backward,
+        "Shielded Laika should move off the Laser aimer line"
+    );
+}

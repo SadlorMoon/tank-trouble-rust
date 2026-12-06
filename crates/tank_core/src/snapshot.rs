@@ -243,6 +243,11 @@ impl RenderSnapshot {
         }
     }
 
+    /// 判断 `a` 与 `b` 是否属于同一支队伍（用于团队协作、不抢箱子、防误伤队友等）。
+    pub fn is_ally(&self, a: TankId, b: TankId) -> bool {
+        a != b && self.team_of(a).is_some() && self.team_of(a) == self.team_of(b)
+    }
+
     /// 唯一真源：判定 `owner` 对 `victim` 是否处于免友伤状态（与 `tank_core::battle::same_team` 完全一致）。
     pub fn is_friendly_fire_immune(&self, owner: TankId, victim: TankId) -> bool {
         crate::battle::same_team(self.custom_teams.as_ref(), self.tanks.len(), owner, victim)

@@ -43,6 +43,7 @@ pub(crate) fn laika_dodge(
         .bullets()
         .iter()
         .rev()
+        .filter(|p| !snapshot.is_friendly_fire_immune(p.owner, tank.id))
         .map(|p| (p.position, p.velocity));
     if let Some(dodge) = dodge_flights(
         maze,
@@ -64,7 +65,9 @@ pub(crate) fn laika_dodge(
         .iter()
         .rev()
         .filter_map(|p| {
-            if p.kind != ProjectileKind::FragBomb {
+            if p.kind != ProjectileKind::FragBomb
+                || snapshot.is_friendly_fire_immune(p.owner, tank.id)
+            {
                 return None;
             }
             let cell = maze.cell_at(p.position)?;
@@ -79,7 +82,11 @@ pub(crate) fn laika_dodge(
         .projectiles()
         .iter()
         .rev()
-        .filter(|p| p.kind == ProjectileKind::Fragment && p.opacity == 1.0)
+        .filter(|p| {
+            p.kind == ProjectileKind::Fragment
+                && p.opacity == 1.0
+                && !snapshot.is_friendly_fire_immune(p.owner, tank.id)
+        })
         .map(|p| (p.position, p.velocity));
     if let Some(dodge) = dodge_flights(
         maze,
@@ -100,7 +107,11 @@ pub(crate) fn laika_dodge(
         .projectiles()
         .iter()
         .rev()
-        .filter(|p| p.kind == ProjectileKind::Gatling && p.opacity == 1.0)
+        .filter(|p| {
+            p.kind == ProjectileKind::Gatling
+                && p.opacity == 1.0
+                && !snapshot.is_friendly_fire_immune(p.owner, tank.id)
+        })
         .map(|p| (p.position, p.velocity));
     if let Some(dodge) = dodge_flights(
         maze,
@@ -397,9 +408,18 @@ struct RiskState {
 struct TracedSource {
     origin: Point,
     speed: f64,
+    owner: TankId,
     skip_owner: Option<TankId>,
     start: usize,
     end: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RememberedMine {
+    pub owner: TankId,
+    pub position: Point,
+    pub trigger_radius: f64,
+    pub last_seen_tick: u64,
 }
 
 /// Shared per-tick trajectory cache for all live projectiles.
@@ -450,6 +470,7 @@ impl WorldThreats {
                 self.sources.push(TracedSource {
                     origin: bullet.position,
                     speed,
+                    owner: bullet.owner,
                     skip_owner: None,
                     start,
                     end,
@@ -479,6 +500,7 @@ impl WorldThreats {
                 self.sources.push(TracedSource {
                     origin: projectile.position,
                     speed,
+                    owner: projectile.owner,
                     skip_owner,
                     start,
                     end,
@@ -557,6 +579,7 @@ impl Threats {
         snapshot: &RenderSnapshot,
         tank: &TankSnapshot,
         world: Option<&WorldThreats>,
+        remembered_mines: &[RememberedMine],
     ) -> Self {
         let mut threats = Self::default();
         let center = tank.pose.position;
@@ -564,7 +587,9 @@ impl Threats {
         let reach_sq = reach * reach;
         if let Some(world) = world {
             for src in &world.sources {
-                if src.skip_owner == Some(tank.id) {
+                if src.skip_owner == Some(tank.id)
+                    || snapshot.is_friendly_fire_immune(src.owner, tank.id)
+                {
                     continue;
                 }
                 if distance(center, src.origin) <= reach + src.speed * DODGE_TICKS as f64 {
@@ -576,12 +601,23 @@ impl Threats {
                 }
             }
             for projectile in snapshot.projectiles() {
+                if snapshot.is_friendly_fire_immune(projectile.owner, tank.id) {
+                    continue;
+                }
                 if projectile.kind == ProjectileKind::FragBomb
                     && distance(center, projectile.position) < (FRAG_RANGE + 0.5) * maze.scale()
                 {
                     threats
                         .blasts
                         .push((projectile.position, FRAG_RANGE * maze.scale()));
+                }
+                if projectile.kind == ProjectileKind::Homing
+                    && (projectile.homing_target == Some(tank.id) || projectile.homing_active)
+                    && distance(center, projectile.position) < 3.2 * maze.scale()
+                {
+                    threats
+                        .blasts
+                        .push((projectile.position, 2.6 * maze.scale()));
                 }
             }
         } else {
@@ -592,6 +628,9 @@ impl Threats {
                 }
             };
             for bullet in snapshot.bullets() {
+                if snapshot.is_friendly_fire_immune(bullet.owner, tank.id) {
+                    continue;
+                }
                 trace(bullet.position, bullet.velocity, None);
             }
             for projectile in snapshot.projectiles() {
@@ -601,12 +640,23 @@ impl Threats {
                 if projectile.kind == ProjectileKind::RcMissile && projectile.owner == tank.id {
                     continue;
                 }
+                if snapshot.is_friendly_fire_immune(projectile.owner, tank.id) {
+                    continue;
+                }
                 if projectile.kind == ProjectileKind::FragBomb
                     && distance(center, projectile.position) < (FRAG_RANGE + 0.5) * maze.scale()
                 {
                     threats
                         .blasts
                         .push((projectile.position, FRAG_RANGE * maze.scale()));
+                }
+                if projectile.kind == ProjectileKind::Homing
+                    && (projectile.homing_target == Some(tank.id) || projectile.homing_active)
+                    && distance(center, projectile.position) < 3.2 * maze.scale()
+                {
+                    threats
+                        .blasts
+                        .push((projectile.position, 2.6 * maze.scale()));
                 }
                 trace(
                     projectile.position,
@@ -640,19 +690,48 @@ impl Threats {
             }
         }
         for mine in snapshot.mines() {
+            let friendly_mine = snapshot.is_friendly_fire_immune(mine.owner, tank.id);
+            // Avoid stepping onto unarmed teammate mines (would trigger & waste them),
+            // but once armed, teammate mine fragments are friendly-fire immune.
+            if friendly_mine && mine.armed {
+                continue;
+            }
             if distance(center, mine.position) <= reach + FRAG_RANGE * maze.scale() {
                 threats.mines.push(*mine);
             }
-            if mine.armed && distance(center, mine.position) < FRAG_RANGE * maze.scale() {
+            if mine.armed && !friendly_mine && distance(center, mine.position) < FRAG_RANGE * maze.scale() {
                 threats
                     .blasts
                     .push((mine.position, FRAG_RANGE * maze.scale()));
             }
         }
+        // Fair zero-cheat memory of previously observed mines that have since cloaked.
+        for mem in remembered_mines {
+            let already_visible = snapshot
+                .mines()
+                .iter()
+                .any(|m| distance(m.position, mem.position) < maze.scale() * 0.25);
+            if already_visible {
+                continue;
+            }
+            if distance(center, mem.position) <= reach + FRAG_RANGE * maze.scale() {
+                threats.mines.push(MineSnapshot {
+                    owner: mem.owner,
+                    position: mem.position,
+                    angle_deg: 0.0,
+                    opacity: 0.0,
+                    armed: false,
+                    settled: true,
+                    deadly_delay: 0,
+                    detonation_left: None,
+                    trigger_radius: mem.trigger_radius,
+                });
+            }
+        }
         for ray in snapshot
             .death_rays()
             .iter()
-            .filter(|ray| ray.owner != tank.id)
+            .filter(|ray| ray.owner != tank.id && !snapshot.is_friendly_fire_immune(ray.owner, tank.id))
         {
             if let Some(shooter) = snapshot.tanks().iter().find(|other| other.id == ray.owner) {
                 let angle = direction_from_angle_deg(shooter.pose.angle_deg);
@@ -692,7 +771,10 @@ impl Threats {
             let EquipmentSnapshot::ElToro { owner, phase, .. } = *equipment else {
                 continue;
             };
-            if owner == tank.id || phase == ToroPhase::Ready {
+            if owner == tank.id
+                || phase == ToroPhase::Ready
+                || snapshot.is_friendly_fire_immune(owner, tank.id)
+            {
                 continue;
             }
             if let Some(other) = snapshot.tanks().iter().find(|other| other.id == owner) {
@@ -1056,18 +1138,20 @@ impl Threats {
                 let incoming = relative(from);
                 let outgoing = relative(to);
                 let closest = squared_distance_to_line(incoming, outgoing, Point::new(0.0, 0.0));
-                if let Some((remaining, blocked)) = &mut state.covered {
-                    if blocked.is_blocked(index) {
-                        continue;
-                    }
-                    if *remaining > 0
-                        && tick < 8
-                        && closest < shield_radius_sq
-                        && dot(incoming, delta(outgoing, incoming)) < 0.0
-                    {
-                        *remaining -= 1;
-                        blocked.mark_blocked(index);
-                        continue;
+                if entry.line.shield_blockable {
+                    if let Some((remaining, blocked)) = &mut state.covered {
+                        if blocked.is_blocked(index) {
+                            continue;
+                        }
+                        if *remaining > 0
+                            && tick < 8
+                            && closest < shield_radius_sq
+                            && dot(incoming, delta(outgoing, incoming)) < 0.0
+                        {
+                            *remaining -= 1;
+                            blocked.mark_blocked(index);
+                            continue;
+                        }
                     }
                 }
                 if closest < radius_sq {
@@ -1075,7 +1159,7 @@ impl Threats {
                 }
             }
             for mine in &self.mines {
-                if mine.deadly_delay as usize > tick + 1 || (!mine.armed && tick >= 9) {
+                if mine.deadly_delay as usize > tick + 1 || (!mine.armed && tick >= 16) {
                     continue;
                 }
                 let mine_radius = if mine.armed {

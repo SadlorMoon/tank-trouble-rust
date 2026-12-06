@@ -33,7 +33,7 @@ pub(crate) fn attack(
             lay_mine(maze, snapshot, tank, targets, motion, planned, clear_mines)
         }
         (None, WeaponKind::RcMissile | WeaponKind::DeathRay) => {
-            aimed_launch(maze, tank, targets, motion, threats)
+            aimed_launch(maze, snapshot, tank, targets, motion, threats)
         }
         _ => None,
     }
@@ -48,7 +48,7 @@ fn lay_mine(
     planned: TankInput,
     clear_mines: bool,
 ) -> Option<TankInput> {
-    if tank.mines_left == 0 || !planned.forward || planned.backward {
+    if tank.mines_left == 0 || planned.backward {
         return None;
     }
     let scale = maze.scale();
@@ -56,11 +56,18 @@ fn lay_mine(
         forward: true,
         ..TankInput::default()
     };
-    let (pose, blocked) = motion.step(tank.pose, planned);
+    let drive_plan = if planned.forward { planned } else { run };
+    let (pose, blocked) = motion.step(tank.pose, drive_plan);
     let forward = direction_from_angle_deg(pose.angle_deg);
     // The ejection speed decays by 0.75, so a clear rear line bounds the landing area.
     let landing = offset(pose.position, forward, -scale * MINESPEED / (50.0 * 0.25));
+    let ally_near_landing = snapshot.tanks().iter().any(|other| {
+        snapshot.is_ally(tank.id, other.id)
+            && other.alive
+            && distance(landing, other.pose.position) < scale * 1.25
+    });
     if blocked
+        || ally_near_landing
         || !clear(maze, pose.position, landing)
         || snapshot
             .mines()
@@ -77,17 +84,17 @@ fn lay_mine(
         }
         escape = next;
     }
-    (clear_mines
-        || targets.iter().any(|target| {
-            let enemy = target.tank.pose.position;
-            let forecast = predict(maze, target, 12.0);
-            distance(landing, forecast) < scale * 2.85
-                && (clear(maze, landing, forecast) || clear(maze, pose.position, enemy))
-                && distance(pose.position, enemy) > scale * 0.45
-        }))
-    .then_some(TankInput {
+    let enemy_in_trap_zone = targets.iter().any(|target| {
+        let enemy = target.tank.pose.position;
+        let forecast = predict(maze, target, 12.0);
+        let dist = distance(landing, forecast);
+        dist < scale * 3.1
+            && (clear(maze, landing, forecast) || clear(maze, pose.position, enemy))
+            && distance(pose.position, enemy) > scale * 0.45
+    });
+    (clear_mines || enemy_in_trap_zone).then_some(TankInput {
         fire: true,
-        ..planned
+        ..drive_plan
     })
 }
 
@@ -102,6 +109,7 @@ fn predict(maze: &Maze, target: &Target<'_>, lead: f64) -> Point {
 
 fn aimed_launch(
     maze: &Maze,
+    snapshot: &RenderSnapshot,
     tank: &TankSnapshot,
     targets: &[Target<'_>],
     motion: &Motion<'_>,
@@ -138,7 +146,19 @@ fn aimed_launch(
         let across = cross(dir, travel).abs();
         if ray {
             let radius = DEATHRAY_MIN_RADIUS * scale / 50.0;
-            along > 0.0 && across <= dot(travel, travel) / (2.0 * radius) + scale * 0.16
+            // Never fire Death Ray straight through a vulnerable teammate!
+            let hits_ally = snapshot.tanks().iter().any(|other| {
+                other.alive
+                    && snapshot.is_ally(tank.id, other.id)
+                    && !snapshot.is_friendly_fire_immune(tank.id, other.id)
+                    && {
+                        let at = delta(other.pose.position, muzzle);
+                        let aa = dot(dir, at);
+                        let ac = cross(dir, at).abs();
+                        aa > 0.0 && aa < along + scale * 0.5 && ac < scale * 0.45
+                    }
+            });
+            !hits_ally && along > 0.0 && across <= dot(travel, travel) / (2.0 * radius) + scale * 0.16
         } else {
             along > 0.0
                 && angle_error(bearing, angle).abs() <= TURN_SPEED_DEG / 2.0
@@ -179,7 +199,9 @@ fn ram(
     let stride = scale * ELTOROSPEED / 50.0;
     let center = tank.pose.position;
     let mut best = None;
-    for steps in [0_i32, 1, -1, 2, -2, 3, -3] {
+    for steps in [
+        0_i32, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8, -8, 9, -9,
+    ] {
         let angle = tank.pose.angle_deg + f64::from(steps) * TURN_SPEED_DEG;
         let direction = direction_from_angle_deg(angle);
         let mut pose = TankPose::new(center, angle);
@@ -192,12 +214,12 @@ fn ram(
                 let point = predict(maze, target, f64::from(ELTOROCHARGETIME + advance));
                 let relative = delta(point, next.position);
                 let along = dot(direction, relative);
-                (-scale * 0.12..=scale * 0.50).contains(&along)
-                    && cross(direction, relative).abs() < scale * 0.33
+                (-scale * 0.14..=scale * 0.55).contains(&along)
+                    && cross(direction, relative).abs() < scale * 0.36
                     && clear(maze, next.position, point)
             });
             if intercept {
-                let cost = advance + steps.unsigned_abs() * 3;
+                let cost = advance + steps.unsigned_abs() * 2;
                 if best.map_or(true, |(_, previous)| cost < previous) {
                     best = Some((angle, cost));
                 }
@@ -280,7 +302,7 @@ pub(crate) fn steer_remote(
         fire: !trigger_held
             && ((toward_owner && distance(missile.position, own_position) < maze.scale() * 0.61)
                 || (owner_under_fire
-                    && distance(missile.position, position) > maze.scale() * 0.55)),
+                    && distance(missile.position, position) > maze.scale() * 0.90)),
         ..TankInput::default()
     }
 }
