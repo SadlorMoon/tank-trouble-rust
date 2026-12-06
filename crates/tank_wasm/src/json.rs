@@ -224,6 +224,7 @@ pub fn write_render_snapshot_json(
     names: &[String],
     ai_mask: u32,
     max_bullets: usize,
+    brawl_mode: bool,
 ) {
     out.clear();
     let snap = &tracker.curr;
@@ -266,7 +267,7 @@ pub fn write_render_snapshot_json(
         "],\"ai_mask\":{},\"team_2v2\":{},\"brawl_mode\":{},\"walls\":[",
         ai_mask,
         battle.is_team_2v2(),
-        battle.brawl_shield()
+        brawl_mode
     );
 
     for (i, wall) in snap.wall_segments().iter().enumerate() {

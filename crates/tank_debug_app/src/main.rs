@@ -576,7 +576,7 @@ fn window_title_text(
     muted: bool,
 ) -> String {
     let round = if randomized {
-        "护盾道具乱斗·全伤2次"
+        "护盾道具乱斗"
     } else {
         "标准开局"
     };
@@ -1400,7 +1400,7 @@ fn cricket_window_title(
         format!("{tank_count}P")
     };
     let rules = if brawl {
-        "护盾道具乱斗·全伤2次"
+        "护盾道具乱斗"
     } else {
         "标准斗蛐蛐"
     };
@@ -3262,7 +3262,7 @@ mod tests {
         assert_eq!(pacing.alpha(Duration::ZERO), 1.0);
         assert_eq!(pacing.alpha(TICK_DURATION / 2), 1.0);
         assert!(window_title(Mode::LaikaDuel, pacing, true, false)
-            .contains("[双Laika] [25Hz原生] [护盾道具乱斗·全伤2次]"));
+            .contains("[双Laika] [25Hz原生] [护盾道具乱斗]"));
 
         pacing.toggle();
         assert_eq!(pacing, RenderPacing::Smooth60);
@@ -3311,7 +3311,7 @@ mod tests {
         for _ in 0..64 {
             battle.restart_round().unwrap();
             rules.start_round(&mut battle);
-            assert!(battle.brawl_shield());
+            assert!(!battle.brawl_shield());
             let tanks = battle.tanks();
             mixed |= tanks[0].weapon() != tanks[1].weapon();
             for tank in tanks {
@@ -3380,7 +3380,7 @@ mod tests {
 
         let brawl_title =
             cricket_window_title(4, false, false, false, true, RenderPacing::Smooth120, false);
-        assert!(brawl_title.contains("[护盾道具乱斗·全伤2次]"));
+        assert!(brawl_title.contains("[护盾道具乱斗]"));
         assert!(brawl_title.contains("B乱斗 C刷箱"));
 
         let normal_title =
@@ -3408,7 +3408,7 @@ mod tests {
                 battle.restart_round().unwrap();
             }
             rules.start_round(&mut battle);
-            assert!(battle.brawl_shield());
+            assert!(!battle.brawl_shield());
             assert_eq!(battle.tanks().len(), 4);
             for tank in battle.tanks() {
                 assert_eq!(

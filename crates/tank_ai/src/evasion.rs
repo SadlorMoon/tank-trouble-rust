@@ -119,11 +119,10 @@ pub(crate) fn laika_dodge(
     }
     let mut closest = 2.0;
     let mut dodge = None;
-    let team_mode = snapshot.tanks().len() == 6;
     for aimer in snapshot
         .aimers()
         .iter()
-        .filter(|a| a.owner != tank.id && !(team_mode && (a.owner < 3) == (tank.id < 3)))
+        .filter(|a| a.owner != tank.id && !snapshot.is_friendly_fire_immune(a.owner, tank.id))
     {
         let Some(owner) = snapshot
             .tanks()
@@ -619,9 +618,8 @@ impl Threats {
                 .flights
                 .retain(|line| squared_distance_to_line(line.from, line.to, center) <= reach_sq);
         }
-        let team_mode = snapshot.tanks().len() == 6;
         for aimer in snapshot.aimers().iter().filter(|aimer| {
-            aimer.owner != tank.id && !(team_mode && (aimer.owner < 3) == (tank.id < 3))
+            aimer.owner != tank.id && !snapshot.is_friendly_fire_immune(aimer.owner, tank.id)
         }) {
             let (Some(&start), Some(&end)) = (aimer.points.first(), aimer.points.last()) else {
                 continue;

@@ -48,11 +48,15 @@ impl TankColors {
     }
 
     pub(super) fn for_team(team_id: u8) -> Self {
-        let (body, turret, light, shade, energy) = match team_id % 4 {
+        let (body, turret, light, shade, energy) = match team_id % 8 {
             0 => (0xAB1616, 0xE61919, 0xFF5353, 0xB01515, 0xEF4141), // Red
             1 => (0x173CB6, 0x1A53FF, 0x729BFF, 0x183CC5, 0x4E80EC), // Blue
             2 => (0x137A13, 0x19B819, 0x76EB58, 0x149714, 0x31BA5B), // Green
-            _ => (0xB36800, 0xE68A00, 0xFFC04D, 0x945200, 0xF59E0B), // Gold/Orange
+            3 => (0xB36800, 0xE68A00, 0xFFC04D, 0x945200, 0xF59E0B), // Gold/Orange
+            4 => (0x6D1AB8, 0x9B30FF, 0xC688FF, 0x5E14A3, 0xB05CFF), // Purple
+            5 => (0x008291, 0x00B8CC, 0x5EE6F5, 0x006E7A, 0x26D0E3), // Cyan
+            6 => (0xA81D62, 0xE62E8A, 0xFF78BC, 0x941655, 0xF052A1), // Magenta
+            _ => (0x0E745E, 0x14B896, 0x6EE7CE, 0x0A5C4A, 0x2DD4B0), // Teal
         };
         Self {
             body,

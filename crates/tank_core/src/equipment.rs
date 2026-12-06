@@ -282,6 +282,7 @@ impl Equipment {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn shield_impacts_left(self) -> usize {
         match self {
             Self::Shield(shield) => shield.impacts_left(),

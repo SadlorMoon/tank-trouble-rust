@@ -1070,7 +1070,8 @@ async fn unified_single_port_serves_http_and_ws_with_online_modes() {
         other => panic!("expected initial brawl StateSnapshot, got {other:?}"),
     };
     let battle = Battle::from_state_bytes(&snap_bytes).expect("decode initial brawl snapshot");
-    assert!(battle.brawl_shield());
+    // Pure 4399 Shield rules: brawl_shield override & grace frames are removed.
+    assert!(!battle.brawl_shield());
     assert!(battle.is_team_2v2());
     assert_eq!(battle.maze().dimensions(), (10, 7));
     let render_snap = battle.snapshot();

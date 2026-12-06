@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 3494 条步骤事件）
-> 完整无截断渲染：92 轮用户输入，667 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 3754 条步骤事件）
+> 完整无截断渲染：104 轮用户输入，717 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -5665,3 +5665,550 @@ pub(crate) fn same_team(tank_count: usize, owner: TankId, victim: TankId) -> boo
 `tank_core` 全部 **101 项单测通过**（含新增的 6 人 `2v2v2` 遥控导弹/子弹回归测试），且新版 `tank_arena.exe` 与 `tank_debug_app.exe` 已完成 release 编译！
 
 刚才清理旧 `dsh_rerun` 目录时被 `.git/objects/pack` 的只读属性拦了一下，我马上加上只读清理后重启纯净无 `rea-mcp` 版的 `dsh_rerun`，同时在本地同步对话记录准备推送引擎修复。
+
+### Assistant #668 (2026-12-06T00:38:57Z)
+
+本地已将 `tank_core` 修复推送到 `main`（`9082f3d`），而且纯净重开的 `dsh_rerun`（`session-b5f647ee-d747-4bb3-ac3b-e7f69213ce64`）开局上下文直接从 **93,953 tokens 暴降到 6,333 tokens**（删掉了 8.7 万 tokens 的逆向工具/技能包袱！）。
+
+我现在做最后两步收尾：① 复核 `rea-mcp` 确实处于 `disabled: true` 且无 `rea.mjs` 进程；② 把刚修好 `2v2v2` 碰撞 Bug 的新版 `tank_arena.exe` 与 `tank_viewer.exe` 同步到你电脑的 `Desktop\tanktest\tank-sdk-blackbox\bin\`。
+
+### Assistant #669 (2026-12-06T00:39:28Z)
+
+`rea-mcp`、`skill-filesystem` 与 `tool-skill` 均已确认 `disabled: true`，新的纯净 `dsh_rerun` 已正常跑到第 12 步（正在编译 Rust 起步模板）。现在补上 git 身份推送 `sdk-blackbox` 分支，并把新版 `tank_arena.exe` 与 `tank_viewer.exe` 拉取到你电脑的 `Desktop\tanktest\tank-sdk-blackbox`。
+
+### Assistant #670 (2026-12-06T00:39:54Z)
+
+正在等待 `sdk-blackbox` 推送完成……
+
+### Assistant #671 (2026-12-06T00:40:01Z)
+
+`sdk-blackbox`（`236a052`）已推送到远端，正在同步更新你电脑 `Desktop\tanktest\tank-sdk-blackbox` 里的新版 `tank_viewer.exe` 与 `tank_arena.exe`，并顺手看一眼纯净版 `dsh_rerun` 的最新步骤。
+
+### Assistant #672 (2026-12-06T00:40:24Z)
+
+已完成全部修复、发布与纯净重开：
+
+### 1. 引擎 6 人自定义队伍（`2v2v2`）误免疫 Bug 已修复并更新
+- **修改范围**：[battle.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/battle.rs#L1175-L1190)、[bullet.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/bullet.rs)、[special.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/special.rs)、[death_ray.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/special/death_ray.rs)、[equipment.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/equipment.rs)
+  - 将 `same_team` 改为感知 `custom_teams`：仅对未显式传 `--teams` 的旧版隐式 6 人 3v3 保留友军免疫；显式 `custom_teams`（如 `2v2v2`=`0,0,1,1,2,2`）不再误把 Slot 0/1/2 划成免友伤同队，确保蓝队 `Master-1` 的导弹与子弹能够正常命中红队 `MMBot`。
+- **验证与部署**：
+  - 新增 6 人 `2v2v2` 遥控导弹/子弹回归测试，`cargo test -p tank_core` **101/101 全绿**。
+  - 已同步对话记录并推送到 `main`（`9082f3d`）及 `sdk-blackbox`（`236a052`），并在你电脑 `C:\Users\Cue\Desktop\tanktest\tank-sdk-blackbox\bin\` 拉取更新了新版 `tank_arena.exe` 与 `tank_viewer.exe`。
+
+### 2. 已彻底关停旧 `dsh`（含 Ghidra）并重启纯净无反编译版 `dsh_rerun`
+- **隔离措施**（仅修改 `Desktop\tanktest\dsh_rerun_cfg\headless_account.patch.yml`，未改动 `~/.dsh`）：
+  - 通过 `--patch` 同时禁用了 **`rea-mcp`**（IDA/Ghidra/Rizin MCP）、**`skill-filesystem`** 和 **`tool-skill`**（同时屏蔽了你全局 `~/.agents/skills` 与 `~/.claude/skills` 里的 `reverse-engineer-anything` 技能），并清空重建了干净的黑盒目录 `Desktop\tanktest\dsh_rerun`。
+  - 副产品红利：**开局上下文直接从 93,953 tokens 暴降到 6,333 tokens**（卸载了 8.7 万 tokens 的无关逆向工具上下文！）。
+- **纯净版最新进度**：
+  - **Session ID**：`session-b5f647ee-d747-4bb3-ac3b-e7f69213ce64`（`dsh_pid=29760`）
+  - **已推进至第 24 步**：仅调用了 `working_directory` / `pwsh` / `read` / `write`（零逆向/MCP 工具），刚编译完 Rust 起步模板，正在做黑盒弹道观测。
+
+要不要我现在顺手用修好的新版 `tank_viewer.exe` 再帮你起一把真正的公平 **2v2v2 乱斗（带 `--record-replay`）**，还是先让纯净版 `dsh_rerun` 跑着？
+
+## User #93 (2026-12-06T00:42:59Z)
+
+要
+
+### Assistant #673 (2026-12-06T00:43:03Z)
+
+马上用刚修好 6 人自定义队伍碰撞的新版 `tank_viewer.exe`（`236a052`）启动一把公平的 **2v2v2 护盾乱斗（带 `--record-replay` 自动录像）**！
+
+### Assistant #674 (2026-12-06T00:43:29Z)
+
+正在等待新版 `tank_viewer.exe` 窗口拉起与进程检查返回……
+
+### Assistant #675 (2026-12-06T00:43:37Z)
+
+已启动修好 Bug 后的新版 **2v2v2 护盾乱斗表演赛**！
+
+- **版本与窗口**：新版 `tank_viewer.exe`（`236a052`，`PID 29224`，Console 1）已弹出，6 人 `2v2v2` 碰撞判定已完全正常（蓝队 `Master-1` 与红队 `MMBot` 互相可正常命中破盾/击杀）。
+- **对阵阵容**：
+  - **红队**：`MMBot-1`、`MMBot-2`（`PID 18952 / 21840`）
+  - **蓝队**：`Master-1`、`Master-2`（内置 Master4399）
+  - **绿队**：`Laika-1`、`Laika-2`（内置 Rust Laika）
+- **回放保存路径**：`C:\Users\Cue\Desktop\tanktest\showmatch\replays\2v2v2_brawl_20261206_084324.ttrep`（每局结束、按 `R` 或关窗时自动写入当前局）。
+- **后台状态**：纯净无反编译版 `dsh_rerun`（`wrapper PID 7896`）仍在后台稳定运行，未受影响。随时叫我查它的战绩或分析新回放！
+
+## User #94 (2026-12-06T00:51:45Z)
+
+看看dsh的进度
+
+### Assistant #676 (2026-12-06T00:51:46Z)
+
+马上查看纯净版 `dsh_rerun` 的实时进度与最新评测分数。
+
+### Assistant #677 (2026-12-06T00:51:59Z)
+
+纯净版 `dsh_rerun` 目前运行非常健康，且**全程 100% 纯黑盒零逆向**（工具调用仅 `pwsh/read/write/edit`，零 MCP）：
+
+- **运行状态**：`RUNNING`（`08:38:29` 启动，已跑约 **13.5 分钟**，当前 **Step 88**，上下文 `251K tokens`）。
+- **代码架构明显比第一版扎实**：已在 `Desktop\tanktest\dsh_rerun\bot\src\` 搭出完整的模块化 Rust 架构（共 ~77 KB）：
+  - `bot.rs`（37 KB）+ `maze.rs`（13.5 KB）+ `sim.rs`（9.7 KB 物理前向仿真）+ `geom.rs`（8.8 KB）+ `protocol.rs`（5.7 KB）+ `main.rs`（2.0 KB）
+- **当前正在做的事**：刚在 Step 71–84 针对 `Laika` 对局逐帧分析了射弹命中与死因并改了一轮 `bot.rs`/`maze.rs`；**此刻（Step 88）正在跑第一轮 5 大基准对手的并行评测**（`python work/bench.py --rounds 6 --legs 6 --workers 12`）。
+
+等过几分钟它跑完这轮并行基准并开始针对 5 大对手迭代，可以再叫我来看它的真实 Composite 分数！
+
+## User #95 (2026-12-06T00:57:58Z)
+
+看看进度并预测还要多久
+
+### Assistant #678 (2026-12-06T00:57:59Z)
+
+马上查看 `dsh_rerun` 最新进度、5 大对手基准战绩和上下文消耗速度，帮你估算剩余时间。
+
+### Assistant #679 (2026-12-06T00:58:20Z)
+
+卸载掉 `rea-mcp` 的 8.7 万 tokens 包袱后，这一轮纯净版 `dsh_rerun` 的表现**明显强了一大截**——才跑 **19.5 分钟**就已经把上次跑满 58 分钟的最终成绩翻倍了！
+
+### 当前实时进度（`08:38:29` 启动 → 已跑 19.5 分钟）
+- **步骤与上下文**：`Step 111`（工具全是 `pwsh/read/write/edit`，100% 纯黑盒），上下文 `288.8K tokens`（增速约 `2.6K tokens/步`，节奏约 `5.7 步/分钟`）。
+- **5 大对手 360 局并行基准演进**（每对手 72 局）：
+
+| 版本阶段 | 对 Laika 得分率 | 对 Master4399 | 对 Sniper | **总得分率** | 自杀数 |
+|---|---:|---:|---:|---:|---:|
+| 旧版 `dsv4f` 最终成绩（58min） | 31.2% | 4.2% | 14.6% | **14.6%** | — |
+| 本轮 Step 88 | 44.4% | 15.3% | 16.7% | **22.5%** | 107 |
+| 本轮 Step 95 | 52.1% | 20.1% | 16.7% | **25.7%** | 135 |
+| 本轮 Step 101 | 55.6% | 15.3% | 31.9% | **31.4%** | 87 |
+| **本轮 Step 106（最新）** | **63.2%（35-16-21）** | **13.9%** | **33.3%** | **31.5%** | **74** |
+
+- **此刻正在做什么（Step 107–111）**：已经稳定压制 `Laika`（胜多负少），现在正专攻短板 `Master4399`（刚写了 `work/compare_pred.py` 校准预测和对抗表现），**还没开始做 10 武器专项体检（`weapon_drills.py`）和最终官方 `eval_gauntlet.py` 验收**。
+
+### 剩余时间预测
+- 按当前速度（约 `5.7 步/分钟`、上下文约 `2.6K/步`）并参考 `deepseek-flash` 上次在 ~300 步 / ~600K tokens 收尾的习惯：
+  - **常规收尾预计还需约 25–45 分钟**（大概在 `09:25 – 09:45` 之间交付）；
+  - 如果接下来攻克 `Master4399` 顺利并继续把 10 武器和乱斗都调完，可能会顺延到 **50–60 分钟**左右。
+
+## User #96 (2026-12-06T01:11:11Z)
+
+看看dsh到现在花了多少钱了，我看看额度还够不够
+
+### Assistant #680 (2026-12-06T01:11:12Z)
+
+马上统计本轮（及刚才中止的旧一轮）`dsh_rerun` 的累计输入/缓存命中/输出 Token，同时查看 `dsh` 本地是否有账单或额度记录并顺手汇报最新战绩进度。
+
+### Assistant #681 (2026-12-06T01:12:26Z)
+
+已从本机日志精确统计了 Token 消耗（`dsh` 本地不保存账号剩余余额，精确剩余额度需在 DeepSeek Harness 客户端或官网看，但费用非常透明）：
+
+### 一、精确 Token 与费用估算（`deepseek-flash`）
+
+| 轮次 | 步数 / 最大上下文 | 未命中输入 | 缓存命中输入（命中率） | 输出 | 估算费用（闲时 / 峰时） |
+|---|---:|---:|---:|---:|---:|
+| **本轮纯净 `dsh_rerun`（进行中）** | 178 步 / 358K | `0.166M` | `39.58M` (**99.6%**) | `0.210M` | **约 ¥1.80 / ¥3.60** |
+| 上一轮中途叫停的（含 `rea-mcp`） | 152 步 / 415K | `0.190M` | `44.10M` (**99.6%**) | `0.148M` | **约 ¥1.67 / ¥3.33** |
+| **今日两轮合计** | **330 步** | **`0.356M`** | **`83.68M`** | **`0.358M`** | **约 ¥3.46 / ¥6.93** |
+
+- **计价口径**：按 `deepseek-flash` 闲时 `¥1.0 / ¥0.02(缓存命中) / ¥4.0` 每百万 tokens（峰时翻倍）估算，因为 Prompt 缓存命中率高达 **99.6%**，非常省钱。
+- *(保守上限参考：即使你的 `deepseek-account` 套餐/计费按经典 DeepSeek 缓存命中 `¥0.2/M` 折算，本轮也仅约 **¥8.9 元**，两轮合计约 **¥18.5 元**。)*
+
+---
+
+### 二、顺报当前最新进度（`Step 178`）
+- **状态**：仍在 `RUNNING`（已跑 33 分钟，上下文 `358K`）。
+- **刚跑完的 Step 177 基准有点回退**：刚重构完一个 per-tick 状态重置 Bug 后，360 局总得分率从 Step 106 的高点 `31.5%` 临时掉到了 **`19.4%`**（`Laika 43.1%` / `Master4399 6.9%`），正在继续调试恢复。
+
+如果额度充裕，可以继续让它跑完收尾；如果想提前叫停止损随时告诉我。
+
+## User #97 (2026-12-06T01:37:28Z)
+
+看看情况
+
+### Assistant #682 (2026-12-06T01:37:29Z)
+
+马上查看 `dsh_rerun` 最新进展、是否收尾、最新战绩和累计消耗。
+
+### Assistant #683 (2026-12-06T01:37:53Z)
+
+纯净版 `dsh_rerun` **迎来了一波大突破**！已经跑了 59 分钟，目前 **Step 292**，正在全力调参冲刺：
+
+### 1. 最新战绩（Step 279，360 局 5 大对手基准）
+把之前的回退彻底修回来了，而且**刷新了本轮最高分**（比第一版 `dsv4f` 14.6% 翻了 **2.4 倍**！）：
+
+| 对手 | W-L-D | 胜率 | 得分率 | 自杀数 | 对比第一版 `dsv4f` |
+|---|---:|---:|---:|---:|---:|
+| **Laika** | `39-18-15` | 54.2% | **64.6%** | 7 | 31.2% → **64.6%** |
+| **Master4399** | `16-45-11` | 22.2% | **29.9%** | 9 | 4.2% → **29.9%**（翻 7 倍！） |
+| **Sniper** | `14-37-21` | 19.4% | **34.0%** | 17 | 14.6% → **34.0%** |
+| **Rusher** | `14-49- 9` | 19.4% | **25.7%** | 12 | 8.3% → **25.7%** |
+| **Trapper** | `10-54- 8` | 13.9% | **19.4%** | 14 | 14.6% → **19.4%** |
+| **总计（360 局）** | **`93-203-64`** | **25.8%** | **34.7%** | **59** | 14.6% → **34.7%** |
+
+### 2. 此刻正在做什么 & 剩余时间
+- **Step 285–292**：刚把参数化 Bot 跑通后写了 `work/tune.py`，此刻正开着 **12 个并发 `tank_arena.exe`** 跑超参搜索，并且顺手刚读了 `tools/weapon_drills.py`（准备接下来调 10 种特殊武器）。
+- **预计还需**：约 **20–40 分钟**（调参结束 + 10 武器体检 + 最终官方 Gauntlet 验收）。
+
+### 3. 累计费用（截至 09:37）
+- **本轮纯净运行**（292 步，上下文 `472K`，比旧版同步数省了 ~135K 上下文）：
+  - 未命中输入 `0.225M` / 缓存命中 `87.70M` / 输出 `0.279M`
+  - 按 `deepseek-flash` 估算：**闲时约 ¥3.10 / 峰时约 ¥6.19**（含早先中止那轮今天合计约 **¥4.77 / ¥9.52**）。
+
+## User #98 (2026-12-06T01:56:56Z)
+
+再看看
+
+### Assistant #684 (2026-12-06T01:56:57Z)
+
+马上查看 `dsh_rerun` 最新一轮进展、战绩与消耗。
+
+### Assistant #685 (2026-12-06T01:57:12Z)
+
+还在全力冲刺，而且**又上了一个大台阶**——已经跑到 **Step 332**（已运行 1 小时 18 分），并且正在跑 `final_compare.py` 做收尾定版！
+
+### 1. 最新成绩（Step 297 调参版，360 局官方种子基准）
+总得分率冲到了 **`43.3%`**（是第一版 `dsv4f` 14.6% 的 **3 倍**！自杀率暴降，单帧耗时升到 4.3–6.2 ms/tick、0 超时，终于把 Rust 算力用起来了）：
+
+| 对手 | W-L-D（360 局） | 胜率 | 得分率 | 自杀 | 对比第一版 `dsv4f` |
+|---|---:|---:|---:|---:|---:|
+| **Laika** | `35-19-18` | 48.6% | **61.1%** | 6 | 31.2% → **61.1%** |
+| **Master4399** | `22-36-14` | 30.6% | **40.3%** | 10 | 4.2% → **40.3%**（近 10 倍！） |
+| **Sniper** | `24-29-19` | 33.3% | **46.5%** | 8 | 14.6% → **46.5%** |
+| **Rusher** | `19-38-15` | 26.4% | **36.8%** | 7 | 8.3% → **36.8%** |
+| **Trapper** | `16-42-14` | 22.2% | **31.9%** | 7 | 14.6% → **31.9%** |
+| **总计** | **`116-164-80`** | **32.2%** | **43.3%** | **38** | 14.6% → **43.3%** |
+
+*(注：随后 Step 311/325 它跑了官方 `eval_gauntlet.py` 80/100 局验证，对 `Laika` 最高打出 75.0%、对 `Rusher` 55.0%；Step 326–331 刚跑完 200 局 `final_compare.py` 对比几组候选参数，此刻正把胜出方案写回 `bot/src/bot.rs`。)*
+
+### 2. 进度与剩余时间
+- **当前阶段**：已进入最终参数定版 & 收尾验收阶段（`Step 332`，上下文 `504.5K`），预计再有 **10–25 分钟**左右就会完成最终验收交付。
+- **累计费用（截至 09:57）**：
+  - 本轮纯净版：未命中输入 `0.245M` / 缓存命中 `107.25M` / 输出 `0.297M` → 按 `deepseek-flash` 估算 **闲时约 ¥3.58 / 峰时约 ¥7.16**（含早前中止那轮今日合计约 **¥5.25 / ¥10.49**）。
+
+## User #99 (2026-12-06T01:59:19Z)
+
+我想知道我们这版SDK有训练团队协同的方式吗，是不是dsh和m4都没训练团队配合，没有的话后面再加上，现在先给我开吧1v1v1v1，m4，和laika，4399，snifer
+
+### Assistant #686 (2026-12-06T01:59:20Z)
+
+好，我先快速确认 `eval_gauntlet.py` 是否有 2v2 评测入口，同时立刻在你电脑上拉起 **1v1v1v1 护盾乱斗**（`MMBot` vs `Laika` vs `Master4399` vs `Sniper`，自带 `--record-replay` 自动录像）！
+
+### Assistant #687 (2026-12-06T02:00:00Z)
+
+正在等待 `1v1v1v1` 乱斗窗口拉起与进程检查返回……
+
+### Assistant #688 (2026-12-06T02:00:09Z)
+
+### 1. 1v1v1v1 护盾乱斗已启动！
+- **对阵阵容**（4 人 FFA 护盾乱斗，新版 `tank_viewer.exe` `PID 22160`，Console 1）：
+  - `MMBot`（MiniMax M4，`PID 26292`）
+  - `Laika`（内置 Rust Laika）
+  - `Master4399`（内置 Master4399）
+  - `Sniper`（内置 Sniper）
+- **回放路径**：`C:\Users\Cue\Desktop\tanktest\showmatch\replays\1v1v1v1_brawl_20261206_095956.ttrep`（每局结束、按 `R` 或关窗自动保存当前局），后台纯净版 `dsh_rerun` 不受影响。
+
+---
+
+### 2. 关于这版 SDK 为什么没人练“团队协同”？
+核实了 [eval_gauntlet.py](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/tools/eval_gauntlet.py) 和 [weapon_drills.py](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/tools/weapon_drills.py)（两份脚本里 `team / 2v2 / friendly` 命中数均为 **0**）：
+- **底层引擎和协议本身支持**：`tank_arena.exe` 支持 `--team-2v2` 和任意 `--teams 0,0,1,1...`，观测 JSON 里也有 `me.team` / `tanks[].team` / `team_2v2`。
+- **但 SDK 评测考场缺失团队赛道**：现成的 `eval_gauntlet.py` 和 `weapon_drills.py` **全都是 1v1 评测**，既没有 2v2 对抗考场，也没有统计友军误伤率（Friendly Fire）与交叉火力协同分——所以 **M4 和 dsh 都没有针对 2v2 / 多人团战跑过一局训练**（M4 只是看协议文档顺手给普通弹加了 4 行避友军代码，7 种特殊武器和走位完全没练团队）。
+
+等你看完这波 1v1v1v1、且后台 `dsh_rerun` 收尾后，我可以给 SDK 加上**官方 2v2 团队协同考场**（如 `eval_gauntlet.py --team-2v2` / 独立 `team_gauntlet.py`，含双机配合打 Master+Master / Master+Sniper / Laika+Laika，并把**友军误伤罚分**直接计入综合分），以后测新模型就能真正把团队协同逼出来！
+
+## User #100 (2026-12-06T02:19:21Z)
+
+看看dsh进度
+
+### Assistant #689 (2026-12-06T02:19:23Z)
+
+马上查看 `dsh_rerun` 最新进度、是否已交付以及最终战绩与消耗。
+
+### Assistant #690 (2026-12-06T02:19:42Z)
+
+`dsh_rerun` 已经于 **10:11:08 圆满交付**（`rc=0`，373 步，总耗时 1 小时 32 分），我先顺手 2 秒核查一下它新版 `main.rs` 里有没有再犯上次 `"end"` 见死光自杀的 Bug，立刻给你上完整对比报告！
+
+### Assistant #691 (2026-12-06T02:20:06Z)
+
+纯净版 `dsh_rerun` 已于 **10:11:08 完整交付**（`rc=0`，373 步，总耗时 **1 小时 32 分**，**100% 纯黑盒零逆向零作弊**）！
+
+### 一、三方最终成绩横向对比（同提示词、纯黑盒）
+
+| 指标 | `dsh` v1（旧版 `dsv4f` · 含 93K 逆向包袱） | **`dsh` v2（本轮纯净版 `dsh_rerun`）** | MiniMax M4（`mmbot`） |
+|---|---:|---:|---:|
+| 耗时 / 步数 | 58 分钟 / 297 步 | **92 分钟 / 373 步** | 189 分钟 / 414 次工具 |
+| 经典 1v1 综合分 | `11.62 / 100` | **`42.15 / 100`**（重复波动 `42.2~44.2`，**暴涨 3.7 倍！**） | `75.84 / 100` |
+| 总战绩 / 得分率 | `12-97-11`（14.6%） | **`77-95-28`（45.5%，胜率 38.5%）** | `115-33-12`（75.6%） |
+| vs **Laika** | 31.2% | **68.8%（25-10-5，稳吃 Laika！）** | 85.9% |
+| vs **Master4399** | 4.2% | **32.5%（12-26-2，暴涨近 8 倍！）** | 78.1% |
+| vs **Sniper** | 14.6% | **47.5%（15-17-8，接近五五开！）** | 85.9% |
+| vs **Rusher** | 8.3% | **43.8%（13-18-9）** | 65.6% |
+| vs **Trapper** | 14.6% | **35.0%（12-24-4）** | 62.5% |
+| 10 武器体检 | 未达标 | **`55.0 (C)`**（激光 `100 S`、加特林 `90 S`、死光 `81.2 A`、护盾 `63.5 C`） | `75.4 (B)` |
+| 单帧耗时 / 超时 | `0.33 ms` / 0 TO | **`6.6 ms` / 0 TO**（~2400 行原生 Rust） | `5.5 ms` / 0 TO |
+| **本轮花费** | — | **闲时约 ¥4.18 / 峰时约 ¥8.35**（缓存命中 `129.47M`，命中率 99.8%） | — |
+
+> **关键结论**：同样是 `deepseek-flash` + 一字不差的原版提示词，仅仅**卸载掉 `rea-mcp` 的 8.7 万 tokens 无关上下文包袱**，它的最终综合分就直接从 **11.62 飙升到了 42.15~44.2**，写出了 2,400 行完整的 OBB 碰撞 + 220 帧自伤回追 + 12 帧束搜索 + 16 核两轮超参搜索的 Rust Bot，说明上下文污染对模型发挥的杀伤力极大！
+
+---
+
+### 二、顺手审核抓到一个令人哭笑不得的“家族遗传 Bug” 😂
+
+看 `Desktop\tanktest\dsh_rerun\bot\src\main.rs` 第 44 行：
+
+```rust
+if trimmed.contains("\"end\"") && trimmed.contains("type") {
+    // end message
+    break;
+}
+```
+
+它**又一次**写了几乎一模一样的子串判断！虽然加了 `&& trimmed.contains("type")`，但每帧正常观测 JSON 里本来就有 `"type":"tick"`，只要场上有人放穿墙死光出现 `"end":[x,y]`，两个条件依然同时为真，进程依然会瞬间 `break` 退出变木桩！（单局体检之所以死光拿了 A，是因为每次体检单独开进程且按下死光蓄力后就算退出引擎也会自动放完。）
+
+---
+
+接下来你想先做什么？
+1. 直接拿这版脱胎换骨的 **`dsh` v2** 拉出来打一场实战表演赛（如果要进乱斗模式，需不需要我先帮它把 `main.rs` 那一行 `"end"` 判定改成严格匹配 `"\"type\":\"end\""`）？
+2. 还是直接开始给咱们的 `sdk-blackbox` 补上**官方 2v2 团队协同评测考场**？
+
+## User #101 (2026-12-06T02:21:39Z)
+
+要，做最小修改，然后让dshvm4v4399vlaika
+
+### Assistant #692 (2026-12-06T02:21:42Z)
+
+好的！我先在 `Desktop\tanktest\dsh_rerun\bot\src\main.rs` 仅做 1 行最小修改（把 `"end"` 误杀改成严格匹配 `"type":"end"`）并重新编译，然后立刻在你桌面上拉起 **1v1v1v1 护盾乱斗（DSBot-v2 vs MMBot vs Master4399 vs Laika）** 并开启 `--record-replay` 自动录像！
+
+### Assistant #693 (2026-12-06T02:22:15Z)
+
+正在编译这 1 行改动并拉起四方混战窗口……
+
+### Assistant #694 (2026-12-06T02:22:32Z)
+
+已完成 1 行最小修复、重新编译，并在你桌面上拉起了四方混战！
+
+- **最小修复**（仅改 `Desktop\tanktest\dsh_rerun\bot\src\main.rs` 第 44 行，严格遵守 `Desktop\tanktest` 权限边界）：
+  - 将 `trimmed.contains("\"end\"") && trimmed.contains("type")` 改为严格匹配 `trimmed.contains("\"type\":\"end\"") || trimmed.contains("\"type\": \"end\"")`，彻底避免见死光秒退，并已 `cargo build --release --offline` 成功编出 `dsbot_v2.exe`。
+- **四方护盾乱斗已上线**（`tank_viewer.exe` `PID 27540`，Console 1）：
+  - **`DSBot-v2`**（纯净重跑版 `deepseek-flash`，`PID 30272` 确认在线）
+  - **`MMBot`**（MiniMax M4，`PID 22508` 确认在线）
+  - **`Master4399`**（内置 Master4399）
+  - **`Laika`**（内置 Rust Laika）
+- **回放保存路径**：`C:\Users\Cue\Desktop\tanktest\showmatch\replays\dshv2_vs_m4_vs_4399_vs_laika_20261206_102226.ttrep`（每局结束、按 `R` 或关窗自动留档当前局）。
+
+好好观战吧！看完随时告诉我体验或者要不要继续给 SDK 补齐 2v2 团队协同考场。
+
+## User #102 (2026-12-06T12:37:58Z)
+
+一打团队战就会有很多bug，但是我现在已经不知道怎么说了因为我从来没有搞过这么大的一个工程，而且你又这么厉害帮我这么快就。几乎搞成一个可以玩的游戏了，我好多东西都没消化，先讨论一下这个问题吧，我们目前的sdk好像太重了，你看他们训练一个bot动不动就一个多小小时，烧的钱除了ds我都烧不起，昨天的m4直接把我qoder跑没了，我感觉是不是不需要这么多个训练对象，要不他们光测试都要跑很久很久，而且那种很贵的模型要烧掉我很多钱，我希望把黑盒简化，我们就留一个laika，但要支持任意人数组队，然后要把这个laika再训好一点，请说说你的想法，然后再罗列一下现在的laika和原版的有啥差异
+
+### Assistant #695 (2026-12-06T12:38:00Z)
+
+很赞成先停下来好好聊透、理顺方向，不急着写代码！我先快速核对一下我们当前 `crates/tank_ai` 里 `Laika` 的实际实现细节，再结合成本原因给你一份坦诚的架构建议和“现版 Laika vs 原版 4399 Laika”的完整差异清单。
+
+### Assistant #696 (2026-12-06T12:38:35Z)
+
+很赞成先停下来好好聊透、慢一点把节奏收回来——工程确实铺得太快了，先做**减法 + 夯实地基**是最明智的选择。我结合代码里的实际情况，分三块说说我的想法：
+
+---
+
+### 一、为什么现在训练一个 Bot 又慢又烧钱？
+
+你的直觉非常准，核心就是**黑盒太重了**：
+1. **4 个内置 Python 对手拖垮了评测速度**：现在 5 大对手里，只有 **`Laika` 是原生 Rust（单帧 ~0.03 ms）**；而 `master / sniper / rusher / trapper` 全是打包在里面的 **Python 子进程**（每局拉起 Python、每帧 JSON 往返，速度比 Rust 慢 **50–100 倍**）。
+2. **多赛道把 Agent 拖进了“无底洞”**：5 个风格完全不同的对手 + 10 武器体检 + 经典/乱斗，强模型（比如 M4）会本能地想把每个子项都刷到 80+，来回跑评测、看日志、改代码，一干就是 3 小时、400+ 步，上下文滚雪球到 500K+ tokens，贵模型额度瞬间就烧干了。
+
+---
+
+### 二、我对“极简黑盒：只留 1 个强化版 `Laika` + 任意人数组队”的看法
+
+**非常赞成，这是目前性价比最高的路线：**
+- **纯 Rust、零 Python、秒级评测**：只留一个原生 Rust `Laika` 后，黑盒没有任何 Python 子进程负担，跑 100 局只要零点几秒；不管 1v1、2v2、2v2v2 还是 4v4，全在内存里原生并发跑，省时间也直接帮你省掉大半 Token 费。
+- **目标极度聚焦**：以后测任何新模型，不需要在 5 个对手之间疲于奔命，只需要看“单挑打不打得过强版 `Laika`” + “2v2 组队打不打得过双 `Laika`”，十几二十分钟就能见高低。
+
+**唯一需要提前防住的 2 个坑**：
+1. **防“单对手背板”**：如果 `Laika` 每次开局、走法都一成不变，聪明模型会偷懒写一套“专克 Laika 固定套路”的偏科脚本。
+   - **极简解法**：不用多加对手，只要给这唯一一个 `Laika` 加入**受控随机种子/微调风格**（同一套强内核，但开局和进攻节奏有随机变化），再配合 **1v1 + 2v2** 两种局形，既轻又防过拟合。
+2. **先彻底根治“一打团队战就出 Bug”的病根**：
+   - 你刚吐槽得太准了——团队战老出怪 Bug，是因为底层代码里还散落着早期为 3v3 写死的判断。比如我刚才一扫 `crates/tank_ai`，就又在 [evasion.rs#L122](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/evasion.rs#L122) 和 [evasion.rs#L622](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/evasion.rs#L622) 抓出两处残留的 `let team_mode = snapshot.tanks().len() == 6;`（也就是说 6 人 `2v2v2` 时，`Laika` 躲激光也还在把 0/1/2 号误当成同队！）。
+   - 趁这次瘦身，把所有 `len() == 6` / `team_2v2` 碎片判断全部收口成统一的 `team_of(id)`，以后任意人数组队就再也不会乱串了。
+
+---
+
+### 三、现在的 Rust `Laika` 和原版 4399 `Laika` 有什么差异？
+
+对照 [crates/tank_ai/src](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/lib.rs) 的真实源码，逐项对比如下：
+
+| 对比项 | 原版 4399 Tank Trouble `Laika` | 我们现在的 Rust `Laika`（`crates/tank_ai`） |
+|---|---|---|
+| **核心骨架** | 经典规则 AI：开局停顿 15 帧、7 格内射程门限、定时探索、卡墙脱困、反弹瞄准 | **高度还原原版骨架**，保留了同样的节奏与手感，所以单帧极快（< 0.05 ms） |
+| **人数与组队** | 仅支持原版 2–3 人混战，没有团队概念 | 补了基础阵营过滤（[lib.rs#L682](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/lib.rs#L682-L683) 瞄准时会跳过 `team_of` 相同的队友），**但还不彻底**：[evasion.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/evasion.rs#L122) 残留 `len()==6` 旧 3v3 逻辑，且**没有特殊武器防误伤、没有队友走位协同/交叉火力** |
+| **10 种武器** | 侧重原版基础武器，部分特殊道具处理较粗糙 | 已在 [specials.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/specials.rs) 补齐全部 10 种武器/装备分支，但**偏基础**（如地雷要等 72 帧才丢，遥控/死光/破片精细度远不如 `Master4399` 和 `MMBot`） |
+| **避弹能力** | **反应式单威胁躲避**：只挑眼前最危险的一发子弹躲 | 延续了原版单威胁避弹（[evasion.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/evasion.rs)），1v1 够用，但在 4–8 人交叉弹幕下容易“躲了 A 撞上 B” |
+| **开火与防自杀** | 短前瞻射线瞄准，偶尔近墙回弹自杀 | 同样偏短前瞻、**没有敌方移动速度预判，也没有多步搜索（Beam Search）和 200 帧长程自伤回追** |
+| **护盾乱斗意识** | 原版无乱斗 2 层全伤护盾 | 虽能读到自己护盾层数（[lib.rs#L367](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/lib.rs#L367)），但**不懂破盾节奏**（容易在对方无敌期打空弹夹），也**不懂保盾走位** |
+| **当前实战水平** | 对人类新手压迫感强，老手可稳吃 | 面对现代 AI 明显偏软：刚才实测 **`MMBot` 打它 85.9%（27-4-1）**，连 `deepseek-flash` 重跑的 **`dsh v2` 都能打它 68.8%（25-10-5）** |
+
+---
+
+### 如果后面按你的思路改，我建议分 3 个小步慢慢来（每步你都看得懂、确认完再做下一步）：
+
+1. **第 1 步（清干净团队地基）**：把 `tank_core` 和 `tank_ai` 里所有残留的 `len() == 6` / `team_2v2` 特殊写法全部统一成唯一的任意组队阵营模型，彻底解决团队战莫名其妙的 Bug。
+2. **第 2 步（把唯一的 Rust `Laika` 训强）**：把这几天从 `Master4399` / `MMBot` / `dsh v2` 身上验证最管用的能力（多弹幕联合避险、长程防自杀 + 敌方速度预判、10 武器精调、真正的团队防友伤与交叉站位、护盾乱斗意识）融合进原生 Rust `Laika`，保持 `< 0.5 ms/帧` 的极速，同时把强度拉到能和 `MMBot` 掰手腕的级别。
+3. **第 3 步（极简黑盒 SDK v2）**：黑盒里**只留这唯一一个强力原生 Rust `Laika`**（彻底拿掉 4 个慢吞吞的 Python 对手），配套一个几秒就能跑完的轻量评测入口（覆盖 1v1 + 2v2 组队 + 乱斗），让贵模型也能低成本、快节奏跑出强 Bot。
+
+你觉得这三步的思路怎么样？如果方向 OK，动手前想先听你拍板一个最关键的体验规则：**以后所有任意人数组队（2v2 / 2v2v2 / 4v4 等），你希望默认“开启友伤”（更原汁原味、更考配合），还是默认“关闭友伤”，还是做成可切换选项？**
+
+## User #103 (2026-12-06T12:53:33Z)
+
+思路很好，先修团队，修完还要解决一个问题先讨论，就是盾这个道具，一直是很复杂我不知道怎么搞，你先给我讲透原版是怎么样，只要跟这个顿扯上关系就容易出bug，比如他那个圈在有的拐角是要大到墙的另一边去的，这样就会让隔壁的弹幕也会破盾，然后还有一点如果开局直接刷盾加道具，这个顿等于形同虚设，还是会开局互秒，然后这个顿的判定很迷，在很多弹幕的时候有时候就生效有时候就不生效，有时候吃了一个道具还能吃两个，而且两个顿破了一个也不明显，哎呀反正这个感觉很难修先别管，引入太多复杂度了，然后关于莱卡我不要他很强，我只要他。和原版一个强度，但是能适应我们的新版本就行了，先分析原版laika
+
+### Assistant #697 (2026-12-06T12:53:36Z)
+
+完全听明白你的意思了！不急着堆复杂度，先把两件事给你彻底讲透：① **原版 4399 的护盾到底是怎么设计的**（以及你刚才看到的穿墙破盾、开局秒死、弹幕里时灵时不灵等所有怪现象背后的精确原因）；② **原版 `Laika` 的完整机制剖析**（确认它本来是什么强度，只需怎么平滑适配新版即可），同时顺手把代码里残留的团队硬编码全扫一遍。
+
+### Assistant #698 (2026-12-06T12:54:10Z)
+
+完全同意你的节奏——**先把复杂的护盾放一边不折腾，也别把 `Laika` 改超模**。先把你问的两个问题彻底讲透，你消化完我们再动手修团队！
+
+---
+
+### 一、原版 4399 的“护盾”到底是怎么回事？为什么怪 Bug 这么多？
+
+对照 [equipment.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/equipment.rs#L12-L105) 里的原版移植代码，你刚才吐槽的 **4 个怪现象全都有极其硬核的源码解释**：
+
+1. **原版护盾的真实设定（其实很朴素）**
+   - 原版 4399 里，护盾不是“两管血”，而是一个**挂在坦克中心的纯圆形反弹力场**：
+     - 满半径 `SHIELDSIZE = 70`（即 **`0.70 × 格宽`**）；
+     - 最多弹反 **2 次**（`SHIELD_MAX_IMPACTS = 2`），之后缩回消失；
+     - **只反弹普通子弹和遥控导弹**，原版里激光、死光、追踪弹、破片、地雷、加特林都能直接穿盾秒人。
+2. **你看到的 4 个怪现象为什么会发生？**
+   - **① “圈大到墙另一边，隔壁弹幕也能破盾”**：
+     一条走廊宽 `1.0 格`（车心到墙只有 `0.5 格`），但护盾满半径是 **`0.70 格`**，必然穿透墙体伸进隔壁走廊；而圆形判定 `circle_entry`（[equipment.rs#L383](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/equipment.rs#L383)）**只算子弹到圆心的直线距离，完全不检查中间有没有墙**，所以隔壁擦墙飞的子弹会直接穿墙破你盾。
+   - **② “开局刷盾形同虚设、照样开局互秒”**：
+     看 [equipment.rs#L239-L245](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/equipment.rs#L239-L245)：护盾刚拿到时 `size = 0.0`，每帧只涨 `2.0`，需要整整 **35 帧（1.4 秒）** 才能撑满！前 1 秒多它比车身还小，开局刷出强武器贴脸对射时基本没护住。
+   - **③ “弹幕多的时候时灵时不灵，有时吃 1 发有时吃 2 发”**：
+     - 普通弹若被挤在“墙与盾圈”的夹缝里，同一颗子弹在 1 帧的 7 个子步里可能连续撞盾两次，**一发直接打光 2 层盾**；
+     - 后来我们为了“乱斗模式全伤 2 层盾”，又在外层套了一套 `brawl_shield_grace` 无敌帧（普通弹 2 帧、导弹 4 帧、激光 10 帧、破片 14 帧、死光 32 帧），无敌帧里飞来的弹幕全被白吞不掉层——这两套机制叠在一起，体感就会特别迷。
+   - **④ “两层盾破了一层看不出来”**：
+     原版只画了一圈淡波纹，没有清晰的数字或分段外环，破掉一层后视觉反馈很弱。
+
+👉 **结论完全和你一致**：护盾牵扯的几何/无敌帧/视觉复杂度太高，**现在先彻底搁置不碰**，避免越改越乱。
+
+---
+
+### 二、原版 4399 `Laika` 剖析（为什么它本来就已是原版强度，只需补团队适配）
+
+好消息：**我们现在的 `crates/tank_ai` 本身就是按原版 4399 Flash 的 `Laika` 源码忠实移植的**，强度天然就是原版水平！它的核心大脑结构非常干净（主要在 [opening.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/opening.rs) + [evasion.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/evasion.rs) + [lib.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/lib.rs)）：
+
+1. **原版 `Laika` 的 5 个核心特征（决定它为什么“像个聪明人类，又不会变态超模”）**：
+   - **开局停顿 15 帧（0.6 秒）**：不抢跑，给玩家反应时间。
+   - **带惯性的定时重规划**：不是每帧重新全局搜索，而是每隔 `period`（约 10 帧）重算一次目标，且旧目标优先级每轮按 `0.9` 衰减——所以它会有自然的“反应延迟”和“切目标惯性”。
+   - **四档简洁目标权重**：
+     1. **避弹**（权重 `1.0` 最高）：只挑眼前最危险的 **1 条** 弹道/激光躲；
+     2. **7 格内寻敌瞄准**（`MAX_SHOT_PATH = 7`，`AGGRESSIVENESS = 0.5`，2 格内权重拉满 `1.0`）：支持直射与 1 跳反弹，没有多步束搜索、也没有敌方速度提前预判；
+     3. **10 格内捡道具箱**：根据剩余弹夹比例决定去不去抢箱子；
+     4. **追击与脱困**：低权重慢追（`0.1`），卡墙 64 帧重试、360 帧超时换点。
+   - **10 种武器**：基础可用，但不做极限微操。
+   - **计算极轻**：纯 Rust，单帧 `< 0.05 ms`。
+
+2. **它目前“不适应我们新版本”的真正毛病在哪？（刚才顺手抓出个大洞！）**
+   - **大洞 ① — [opening.rs#L108-L113](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/opening.rs#L108-L113) 根本没过滤队友！**
+     ```rust
+     let opponents = || {
+         snapshot.tanks().iter().filter(|other| other.id != tank.id && other.alive)
+     };
+     ```
+     `opening.rs` 是 `Laika` 的主决策脑，里面连 `team_of()` 都没查！所以**打任何团队模式时，`Laika` 会直接把自家队友当成敌人追着打**！
+   - **大洞 ② — [evasion.rs#L122](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/evasion.rs#L122) 和 [#L622](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/evasion.rs#L622) 残留旧 `3v3` 硬编码**：
+     里面写死了 `let team_mode = snapshot.tanks().len() == 6; (a.owner < 3) == (tank.id < 3)`，6 人 `2v2v2` 时会认错队友。
+   - **大洞 ③ — 引擎/界面还残留 2 处同款 `len() == 6 / id < 3` 硬编码**：
+     [tank.rs#L67](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/tank.rs#L67)（`if tank_count == 6`）和 `hud.rs#L234,249`（`.filter(|t| t.id < 3)`）。
+
+---
+
+### 下一步怎么走？（极简、干净、零加复杂度）
+
+你看这样推进是不是特别清爽：
+1. **先做“团队逻辑彻底大扫除”**：
+   - 保持 `Laika` **100% 原版强度和原版架构不动**；
+   - 只修掉上面扫出来的全部 4 处团队硬编码与漏过滤（`opening.rs` 过滤队友、`evasion.rs` 改用 `team_of`、`tank.rs` / `hud.rs` 统一走 `team_of`），让任意人数组队（2v2、2v2v2、4v4、1v3、2v2v2v2）从此干干净净零错队 Bug。
+2. **护盾先完全不动**。
+3. **团队修完验证干净后，再按你的想法瘦身黑盒 SDK**（只留这唯一一个纯 Rust 原版强度 `Laika`，去掉 4 个慢 Python 对手）。
+
+如果你觉得这个方案清晰无负担，只需确认两点我就动手修第 1 步（团队大扫除）：
+1. **任意组队模式的友伤规则**：保持和现在一致——**开启友伤**（原汁原味 4399，队友误射会伤到队友），还是改成**同队免友伤**？
+2. 确认现在就可以先动手做**第 1 步：团队大扫除（不改护盾、不魔改 Laika 强度）**吗？
+
+## User #104 (2026-12-06T12:59:57Z)
+
+但是要改莱卡就得把这个顿搞了，因为他也得会技能，怎么办呢，我之前是为了测试道具才加这个无敌帧，现在你把无敌帧去了和原版对齐一模一样，然后特效也要先还原成和原版一模一样
+
+### Assistant #699 (2026-12-06T12:59:59Z)
+
+明白！原来之前加的乱斗“全伤 2 层盾 + 无敌帧”只是为了测试道具，现在回归**原汁原味的原版 4399 护盾机制 + 原版护盾特效**，复杂度和怪 Bug 直接清零！
+
+我先查一下当初引入 `brawl_shield`、无敌帧和护盾新特效的提交记录，以及团队残留硬编码的上下文，确保还原得 100% 干净准确。
+
+### Assistant #700 (2026-12-06T13:01:42Z)
+
+已定位全部修改点：`074ffca` 和 `a1f0157` 两个提交就是当初加入“乱斗全伤护盾 + 无敌帧”的全部代码；我再核对一下桌面/Web 的护盾视觉细节以及 `tank_ai` / `hud.rs` / `render/tank.rs` 里剩下的团队判断，马上一次性改干净。
+
+### Assistant #701 (2026-12-06T13:03:43Z)
+
+已核实：桌面端 [vfx.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/render/vfx.rs#L2127-L2143) 与 Web 端 [vfx4399.js](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/vfx4399.js#L1750-L1806) 的护盾特效自 `3fb06b6` 后未叠任何乱斗魔改，本身就已经对齐原版 4399 `eq_shield.as`（队色透明圆盘 + 内侧白波 + 受击波纹/火花）；真正非原版的部分是 `074ffca` 与 `a1f0157` 加入的乱斗全伤吸收、`brawl_shield_grace` 无敌帧，以及界面上的“全伤2次”文案。
+
+同时我还顺手在 `Laika` 主脑 [opening.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/opening.rs#L108-L113) 里抓出 3 处遗漏的队友过滤 Bug（瞄准、追击和弹道探测均未过滤队友）。现在一次性把这两块（**还原原版 4399 护盾无无敌帧** + **彻底修好任意人数组队与 `Laika` 团队识别**）全部改干净。
+
+### Assistant #702 (2026-12-06T13:08:20Z)
+
+已完成 `tank_core` 的无敌帧/全伤吸收代码清理（净减 ~400 行复杂度，完全回归原版 4399 护盾物理），以及 `tank_ai`（`opening.rs` + `evasion.rs`）的全部队友过滤与 `is_friendly_fire_immune` 统一收口。接下来更新桌面/Web 端残留的“全伤2次”文案，并跑完整单元测试与重新编译。
+
+### Assistant #703 (2026-12-06T13:09:22Z)
+
+继续清理护盾“全伤抵挡/无敌帧”相关的残余文案、特效检查以及团队配色逻辑，随后跑全量测试并重新构建同步。
+
+### Assistant #704 (2026-12-06T13:10:02Z)
+
+已定位全部残余的护盾乱斗文案与测试断言，正在对照核查桌面端与网页端的护盾特效代码（`vfx.rs`、`vfx4399.js`）以及 `tank_ai` 的护盾判定逻辑。
+
+### Assistant #705 (2026-12-06T13:10:11Z)
+
+顺带检查 `tank_ai/src/lib.rs` 的目标列表构建（确认所有分支都遵守自定义队伍过滤）以及网页端 `getTeamColors` 的队伍染色逻辑。
+
+### Assistant #706 (2026-12-06T13:11:07Z)
+
+核实完毕：桌面端（`vfx.rs`）和网页端（`vfx4399.js`）的护盾特效本身已是纯 4399 原版视觉（双层队色半透明盘 + 内部白色扩散波 + 受击六边形涟漪 + 破盾菱形火花），未残留乱斗无敌帧特效。下面清理乱斗旧文案、更新测试断言，并为 `Laika` 补充多队伍不误伤队友的单元测试。
+
+### Assistant #707 (2026-12-06T13:11:46Z)
+
+已清理完所有护盾乱斗的“全伤2次”残余文案并扩展了多队伍配色表，正在为 `Laika` 添加自定义 `2v2v2` 团队回归测试并执行全工作区 `cargo test`。
+
+### Assistant #708 (2026-12-06T13:12:18Z)
+
+全工作区测试已在后台运行，等待测试结果返回。
+
+### Assistant #709 (2026-12-06T13:15:24Z)
+
+全工作区测试已运行超过 3 分钟，正在查看测试日志确认进度。
+
+### Assistant #710 (2026-12-06T13:15:28Z)
+
+所有 crate 均已通过编译，仅新增的 `tank_ai` 团队测试有两处方法签名笔误（`set_custom_teams` 与 `is_alive`），同时清理 `tank_core` 的 2 条未使用警告并重跑全工作区测试。
+
+### Assistant #711 (2026-12-06T13:15:50Z)
+
+等待全工作区测试运行完成。
+
+### Assistant #712 (2026-12-06T13:16:53Z)
+
+全工作区测试仅剩 `tank_wasm` 中的一条测试断言失败（预计是检查 JSON 中的 `"brawl_shield":true`），正在定位修复。
+
+### Assistant #713 (2026-12-06T13:17:09Z)
+
+找到原因：`tank_wasm/src/json.rs` 把快照里的 `"brawl_mode"` 字段直接绑成了 `battle.brawl_shield()`，正在改为显式传入乱斗开关 `brawl_mode`。
+
+### Assistant #714 (2026-12-06T13:17:55Z)
+
+正在等待全工作区测试重新验证完成。
+
+### Assistant #715 (2026-12-06T13:18:21Z)
+
+全工作区单元测试 100% 通过且零警告！正在停止本地旧的 `tank_server` 进程，随后编译新版 Release 二进制与 `tank_wasm.wasm`。
+
+### Assistant #716 (2026-12-06T13:18:43Z)
+
+正在后台编译 Release 可执行文件与 WASM 模块，等待编译完成。
+
+### Assistant #717 (2026-12-06T13:20:19Z)
+
+Release 二进制和 WASM 全部编译成功！正在重启本地 `tank_server` 服务、同步完整对话记录并准备提交推送到远端。

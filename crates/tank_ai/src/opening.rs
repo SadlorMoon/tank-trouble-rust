@@ -109,7 +109,7 @@ impl Tactics {
             snapshot
                 .tanks()
                 .iter()
-                .filter(|other| other.id != tank.id && other.alive)
+                .filter(|other| other.id != tank.id && other.alive && !is_ally(snapshot, tank.id, other.id))
         };
         let mut best = None;
         let mut priority = self.priority * 0.9;
@@ -206,7 +206,7 @@ impl Tactics {
         if opponents().next().is_some() {
             let opponent = loop {
                 let other = &tanks[self.rng.rand_int(tanks.len() as u32) as usize];
-                if other.id != tank.id && other.alive {
+                if other.id != tank.id && other.alive && !is_ally(snapshot, tank.id, other.id) {
                     break other;
                 }
             };
@@ -231,7 +231,7 @@ impl Tactics {
                         maze,
                         &self.walls,
                         navigation,
-                        tanks,
+                        snapshot,
                         tank,
                         target,
                         &mut self.rng,
@@ -379,7 +379,7 @@ impl Tactics {
             maze,
             &self.walls,
             navigation,
-            snapshot.tanks(),
+            snapshot,
             tank,
             normalize(tank.pose.angle_deg),
         );
@@ -510,11 +510,15 @@ fn turn(angle: f64, current: f64) -> TankInput {
     }
 }
 
+fn is_ally(snapshot: &RenderSnapshot, a: usize, b: usize) -> bool {
+    a != b && snapshot.team_of(a).is_some() && snapshot.team_of(a) == snapshot.team_of(b)
+}
+
 fn shot_angle(
     maze: &Maze,
     walls: &ProbeWalls,
     navigation: &mut Navigation,
-    tanks: &[TankSnapshot],
+    snapshot: &RenderSnapshot,
     tank: &TankSnapshot,
     target: &TankSnapshot,
     rng: &mut SplitMix64,
@@ -529,7 +533,7 @@ fn shot_angle(
     let mut earliest_hit = u32::MAX;
     let mut closest = f64::INFINITY;
     for step in 1..=3 {
-        match probe(maze, walls, navigation, tanks, tank, angle) {
+        match probe(maze, walls, navigation, snapshot, tank, angle) {
             Probe::Hit(tick) if tick < earliest_hit => {
                 earliest_hit = tick;
                 closest = 0.0;
@@ -567,10 +571,11 @@ fn probe(
     maze: &Maze,
     walls: &ProbeWalls,
     navigation: &mut Navigation,
-    tanks: &[TankSnapshot],
+    snapshot: &RenderSnapshot,
     shooter: &TankSnapshot,
     angle: f64,
 ) -> Probe {
+    let tanks = snapshot.tanks();
     // The opening heuristic uses one normal-bullet sample per tick for every
     // weapon. FireControl still tests the actual weapon before a shot.
     #[allow(clippy::approx_constant)]
@@ -592,14 +597,17 @@ fn probe(
             if tank_core::det_math::hypot(displacement.x, displacement.y) <= tank.tank_scale * 100.0
                 && tank.hit_fraction_at(tank.pose, point, point).is_some()
             {
-                return if tank.id == shooter.id {
+                return if tank.id == shooter.id || is_ally(snapshot, shooter.id, tank.id) {
                     Probe::SelfHit
                 } else {
                     Probe::Hit(tick)
                 };
             }
             let gap = displacement.x.abs() + displacement.y.abs();
-            if tank.id != shooter.id && gap < closest.min(NEAR_MISS_CELLS * scale) {
+            if tank.id != shooter.id
+                && !is_ally(snapshot, shooter.id, tank.id)
+                && gap < closest.min(NEAR_MISS_CELLS * scale)
+            {
                 if let (Some(from), Some(to)) =
                     (maze.cell_at(tank.pose.position), maze.cell_at(point))
                 {

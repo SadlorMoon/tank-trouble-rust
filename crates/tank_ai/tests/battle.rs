@@ -889,3 +889,119 @@ fn laser_laikas_do_not_freeze_dodging_through_a_wall() {
         "laser Laikas stalled across a wall: moved0={moved0:.1}, moved1={moved1:.1}, scale={scale:.1}"
     );
 }
+
+#[test]
+fn laika_respects_custom_teams_2v2v2_and_never_shoots_teammate() {
+    // Part 1: 6P 2v2v2 [0,0,1,1,2,2], Slot 0 (Laika, team 0) directly faces Slot 1 (teammate, team 0)
+    // in a sealed corridor while enemies (teams 1 & 2) are in a separate sealed row.
+    // Laika must NEVER fire at its own teammate Slot 1.
+    let sealed_maze = Maze::from_passages(
+        4,
+        2,
+        &[
+            (Cell::new(0, 0), Cell::new(1, 0)),
+            (Cell::new(1, 0), Cell::new(2, 0)),
+            (Cell::new(2, 0), Cell::new(3, 0)),
+            (Cell::new(0, 1), Cell::new(1, 1)),
+            (Cell::new(1, 1), Cell::new(2, 1)),
+            (Cell::new(2, 1), Cell::new(3, 1)),
+        ],
+    )
+    .unwrap();
+    let settings = BattleSettings::default();
+    let mut battle = with_spawns(
+        sealed_maze,
+        settings,
+        &[
+            (0.5, 0.5, 0.0),
+            (1.5, 0.5, 180.0),
+            (0.5, 1.5, 0.0),
+            (1.5, 1.5, 0.0),
+            (2.5, 1.5, 0.0),
+            (3.5, 1.5, 0.0),
+        ],
+    );
+    battle.set_custom_teams(&[0, 0, 1, 1, 2, 2]).unwrap();
+    let mut laika = LaikaBot::new(0, settings);
+    let mut fired_at_teammate = false;
+    for _ in 0..80 {
+        let snap = battle.snapshot();
+        let input0 = laika.input(battle.maze(), &snap);
+        if input0.fire {
+            fired_at_teammate = true;
+            break;
+        }
+        battle
+            .step(&[
+                input0,
+                TankInput::default(),
+                TankInput::default(),
+                TankInput::default(),
+                TankInput::default(),
+                TankInput::default(),
+            ])
+            .unwrap();
+    }
+    assert!(
+        !fired_at_teammate,
+        "Laika must never shoot its teammate in custom 2v2v2"
+    );
+    assert!(battle.tanks()[1].is_alive(), "teammate Slot 1 must stay alive");
+
+    // Part 2: In 6P 2v2v2 [0,0,1,1,2,2], Slot 2 is Team 1 (enemy of Slot 0, NOT legacy 3v3 teammate).
+    // Laika on Slot 0 directly facing Slot 2 must fire and eliminate Slot 2.
+    let open_maze = Maze::from_passages(
+        6,
+        2,
+        &[
+            (Cell::new(0, 0), Cell::new(1, 0)),
+            (Cell::new(1, 0), Cell::new(2, 0)),
+            (Cell::new(2, 0), Cell::new(3, 0)),
+            (Cell::new(3, 0), Cell::new(4, 0)),
+            (Cell::new(4, 0), Cell::new(5, 0)),
+            (Cell::new(0, 1), Cell::new(1, 1)),
+            (Cell::new(1, 1), Cell::new(2, 1)),
+            (Cell::new(2, 1), Cell::new(3, 1)),
+            (Cell::new(3, 1), Cell::new(4, 1)),
+            (Cell::new(4, 1), Cell::new(5, 1)),
+        ],
+    )
+    .unwrap();
+    let mut battle2 = with_spawns(
+        open_maze,
+        settings,
+        &[
+            (0.5, 0.5, 0.0),   // Slot 0: Laika (Team 0)
+            (0.5, 1.5, 0.0),   // Slot 1: Teammate (Team 0)
+            (2.5, 0.5, 180.0), // Slot 2: Enemy (Team 1) right in front of Slot 0
+            (2.5, 1.5, 0.0),   // Slot 3: Enemy (Team 1)
+            (4.5, 1.5, 0.0),   // Slot 4: Enemy (Team 2)
+            (5.5, 1.5, 0.0),   // Slot 5: Enemy (Team 2)
+        ],
+    );
+    battle2.set_custom_teams(&[0, 0, 1, 1, 2, 2]).unwrap();
+    let mut laika2 = LaikaBot::new(0, settings);
+    let mut killed_slot2 = false;
+    for _ in 0..100 {
+        let snap = battle2.snapshot();
+        let input0 = laika2.input(battle2.maze(), &snap);
+        battle2
+            .step(&[
+                input0,
+                TankInput::default(),
+                TankInput::default(),
+                TankInput::default(),
+                TankInput::default(),
+                TankInput::default(),
+            ])
+            .unwrap();
+        if !battle2.tanks()[2].is_alive() {
+            killed_slot2 = true;
+            break;
+        }
+    }
+    assert!(
+        killed_slot2,
+        "Laika (Slot 0, Team 0) must target and eliminate Slot 2 (Team 1) in 6P 2v2v2"
+    );
+}

@@ -237,6 +237,11 @@ impl RenderSnapshot {
         }
     }
 
+    /// 唯一真源：判定 `owner` 对 `victim` 是否处于免友伤状态（与 `tank_core::battle::same_team` 完全一致）。
+    pub fn is_friendly_fire_immune(&self, owner: TankId, victim: TankId) -> bool {
+        crate::battle::same_team(self.custom_teams.as_ref(), self.tanks.len(), owner, victim)
+    }
+
     pub const fn dimensions(&self) -> (u32, u32) {
         self.dimensions
     }

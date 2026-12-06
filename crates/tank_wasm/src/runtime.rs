@@ -245,6 +245,11 @@ impl Engine {
         self.local.as_ref().map(|s| s.battle.brawl_shield())
     }
 
+    #[cfg(test)]
+    pub fn local_brawl_mode_enabled(&self) -> Option<bool> {
+        self.local.as_ref().map(|s| s.brawl_mode)
+    }
+
     pub fn local_spawn_crate(&mut self) -> u32 {
         let Some(local) = self.local.as_mut() else {
             return 0;
@@ -467,6 +472,7 @@ impl Engine {
                 ) {
                     Ok(mut battle) => {
                         battle.set_brawl_shield(info.brawl_mode);
+                        self.net.config.brawl_mode = info.brawl_mode;
                         self.net.your_slot = info.your_slot;
                         let count = usize::from(info.tank_count);
                         let mut names = info.seat_names;
@@ -854,6 +860,7 @@ impl Engine {
                         &local.names,
                         local.ai_mask,
                         local.settings.max_bullets.min(10),
+                        local.brawl_mode,
                     );
                 } else {
                     write_invalid_snapshot_json(&mut self.json_buf);
@@ -869,6 +876,7 @@ impl Engine {
                         &self.net.match_names,
                         self.net.ai_mask,
                         self.net.match_max_bullets,
+                        self.net.config.brawl_mode,
                     );
                 } else {
                     write_invalid_snapshot_json(&mut self.json_buf);
@@ -896,6 +904,7 @@ impl Engine {
                         &replay.names,
                         ai_mask,
                         replay.battle_options().battle.max_bullets.min(10),
+                        false,
                     );
                 } else {
                     write_invalid_snapshot_json(&mut self.json_buf);

@@ -3,12 +3,12 @@
 mod death_ray;
 mod mine;
 
-use crate::battle::{absorb_brawl_shield_hits, retain_existing};
+use crate::battle::retain_existing;
 use crate::bullet::{
     bounce_step, clear_muzzle, first_contact, hit_tanks_at, Shot, BULLET_MUZZLE_OFFSET,
 };
 use crate::config::MAX_TANKS;
-use crate::equipment::{advance_toros, record_repulsion, repulsion, EquipmentKind, ToroTrail};
+use crate::equipment::{advance_toros, ToroTrail};
 use crate::math::{as1_weapon_direction, direction_from_angle_deg};
 use crate::maze::{Cell, DistanceField};
 use crate::tank::SkidEffects;
@@ -214,18 +214,14 @@ impl Flight {
 
     #[cfg(test)]
     fn advance(&mut self, maze: &Maze, tanks: &mut [Tank], hits: &mut Vec<Hit>) -> bool {
-        let mut grace = [0u8; MAX_TANKS];
-        self.advance_with_brawl(maze, tanks, hits, false, &mut grace, None)
+        self.advance_with_teams(maze, tanks, hits, None)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn advance_with_brawl(
+    fn advance_with_teams(
         &mut self,
         maze: &Maze,
         tanks: &mut [Tank],
         hits: &mut Vec<Hit>,
-        brawl_shield: bool,
-        brawl_grace: &mut [u8; MAX_TANKS],
         custom_teams: Option<&[u8; MAX_TANKS]>,
     ) -> bool {
         if matches!(self.mode, FlightMode::Fragment { .. }) {
@@ -237,21 +233,7 @@ impl Flight {
             }
         }
         if matches!(self.mode, FlightMode::Remote { .. }) {
-            return self.advance_remote(maze, tanks, hits, brawl_shield, brawl_grace, custom_teams);
-        }
-        if brawl_shield && matches!(self.mode, FlightMode::Gatling) {
-            let hit_enemy_or_any = self.deadly == 0;
-            for _ in 0..self.mode.substeps() {
-                bounce_step(maze, &mut self.position, &mut self.step);
-                if hit_tanks_at(tanks, hits, self.owner, self.position, custom_teams, |tank| {
-                    hit_enemy_or_any || tank.id() != self.owner
-                }) {
-                    return false;
-                }
-            }
-            self.deadly = self.deadly.saturating_sub(1);
-            self.ticks_left -= 1;
-            return self.ticks_left != 0;
+            return self.advance_remote(maze, tanks, hits, custom_teams);
         }
         if matches!(self.mode, FlightMode::Homing(HomingPhase::Seeking(_))) {
             if let Some((target_id, target)) = homing_target_cached(
@@ -263,26 +245,10 @@ impl Flight {
                 &mut self.homing_cache,
             ) {
                 self.mode = FlightMode::Homing(HomingPhase::Seeking(Some(target_id)));
-                if brawl_shield {
-                    if self.advance_homing_brawl(
-                        maze,
-                        tanks,
-                        Some(target),
-                        brawl_grace,
-                        custom_teams,
-                    ) {
-                        return false;
-                    }
-                } else {
-                    self.advance_wall_steps(maze, Some(target));
-                }
+                self.advance_wall_steps(maze, Some(target));
             } else {
                 // 失去目标的这一帧跳过移动，之后按原速度弹道飞行。
                 self.mode = FlightMode::Homing(HomingPhase::Ballistic);
-            }
-        } else if brawl_shield && matches!(self.mode, FlightMode::Homing(_)) {
-            if self.advance_homing_brawl(maze, tanks, None, brawl_grace, custom_teams) {
-                return false;
             }
         } else {
             self.advance_wall_steps(maze, None);
@@ -302,54 +268,6 @@ impl Flight {
         self.deadly = self.deadly.saturating_sub(1);
         self.ticks_left -= 1;
         self.ticks_left != 0
-    }
-
-    /// 乱斗护盾模式下追踪弹每子步检测护盾接触：一旦撞盾扣 1 层盾并立即销毁导弹，绝不穿盾或反复撞盾。
-    fn advance_homing_brawl(
-        &mut self,
-        maze: &Maze,
-        tanks: &mut [Tank],
-        target: Option<Point>,
-        brawl_grace: &mut [u8; MAX_TANKS],
-        custom_teams: Option<&[u8; MAX_TANKS]>,
-    ) -> bool {
-        let scale = maze.scale();
-        let is_blind = matches!(self.mode, FlightMode::Homing(HomingPhase::Blind(_)));
-        let tank_count = tanks.len();
-        for _ in 0..self.mode.substeps() {
-            let start = self.position;
-            bounce_step(maze, &mut self.position, &mut self.step);
-            let delta = self.position.offset(start, -1.0);
-            let mut hit_shield: Option<(TankId, Point)> = None;
-            let mut best_time = f64::INFINITY;
-            for tank in tanks.iter() {
-                if !tank.is_alive()
-                    || tank.equipment() != Some(EquipmentKind::Shield)
-                    || crate::battle::same_team(custom_teams, tank_count, self.owner, tank.id())
-                    || (is_blind && tank.id() == self.owner)
-                {
-                    continue;
-                }
-                if let Some((time, _normal)) = repulsion(tank, start, delta, scale) {
-                    if time < best_time {
-                        best_time = time;
-                        hit_shield = Some((tank.id(), start.offset(delta, time)));
-                    }
-                }
-            }
-            if let Some((victim, impact_pt)) = hit_shield {
-                self.position = impact_pt;
-                if brawl_grace[victim] == 0 && tanks[victim].equipment.shield_impacts_left() > 0 {
-                    record_repulsion(&mut tanks[victim], impact_pt);
-                    brawl_grace[victim] = brawl_grace[victim].max(4);
-                }
-                return true;
-            }
-            if let Some(target) = target {
-                self.steer(target, scale);
-            }
-        }
-        false
     }
 
     fn advance_wall_steps(&mut self, maze: &Maze, target: Option<Point>) {
@@ -378,14 +296,11 @@ impl Flight {
         *angle_deg = angle_deg.rem_euclid(360.0);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn advance_remote(
         &mut self,
         maze: &Maze,
         tanks: &mut [Tank],
         hits: &mut Vec<Hit>,
-        brawl_shield: bool,
-        brawl_grace: &mut [u8; MAX_TANKS],
         custom_teams: Option<&[u8; MAX_TANKS]>,
     ) -> bool {
         let FlightMode::Remote {
@@ -425,20 +340,6 @@ impl Flight {
             let delta = self.position.offset(start, -1.0);
             if let Some(contact) = first_contact(tanks, start, delta, maze.scale(), shot) {
                 self.position = start.offset(delta, contact.time);
-                let victim = contact.victim;
-                if brawl_shield
-                    && contact.normal.is_some()
-                    && tanks[victim].equipment() == Some(EquipmentKind::Shield)
-                {
-                    if brawl_grace[victim] == 0
-                        && tanks[victim].equipment.shield_impacts_left() > 0
-                    {
-                        record_repulsion(&mut tanks[victim], self.position);
-                        brawl_grace[victim] = brawl_grace[victim].max(4);
-                    }
-                    // 乱斗模式：遥控导弹撞盾消耗 1 层盾后立即引爆销毁，避免反复掉头连破多层盾。
-                    return false;
-                }
                 let incoming =
                     crate::det_math::atan2(self.step.y, self.step.x).to_degrees() + 90.0;
                 contact.resolve(tanks, self.position, &mut self.step);
@@ -1439,43 +1340,21 @@ impl SpecialWeapons {
         hits: &mut Vec<Hit>,
         frame: SpecialFrame,
     ) {
-        let was_alive = [true; MAX_TANKS];
-        let mut grace = [0u8; MAX_TANKS];
-        self.advance_with_brawl(
-            maze,
-            tanks,
-            rng,
-            hits,
-            frame,
-            false,
-            &was_alive,
-            &mut grace,
-            None,
-        );
+        self.advance_with_teams(maze, tanks, rng, hits, frame, None);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn advance_with_brawl(
+    pub(crate) fn advance_with_teams(
         &mut self,
         maze: &Maze,
         tanks: &mut [Tank],
         rng: &mut impl GameRng,
         hits: &mut Vec<Hit>,
         frame: SpecialFrame,
-        brawl_shield: bool,
-        was_alive: &[bool; MAX_TANKS],
-        brawl_grace: &mut [u8; MAX_TANKS],
         custom_teams: Option<&[u8; MAX_TANKS]>,
     ) {
-        let scale = maze.scale();
-        let laser_hits_start = hits.len();
         retain_existing(&mut self.lasers, frame.lasers, |laser| {
             laser.advance(maze, tanks, hits, custom_teams)
         });
-        if brawl_shield && hits.len() > laser_hits_start {
-            absorb_brawl_shield_hits(tanks, was_alive, brawl_grace, hits, laser_hits_start, scale, 10);
-        }
-        let ray_hits_start = hits.len();
         retain_existing(&mut self.death_rays, frame.death_rays, |ray| {
             if ray.advance(maze, tanks, hits, custom_teams) {
                 return true;
@@ -1483,37 +1362,9 @@ impl SpecialWeapons {
             tanks[ray.view().owner].set_weapon(WeaponKind::Bullet);
             false
         });
-        if brawl_shield && hits.len() > ray_hits_start {
-            absorb_brawl_shield_hits(tanks, was_alive, brawl_grace, hits, ray_hits_start, scale, 32);
-        }
         let mut fragments = Vec::new();
         retain_existing(&mut self.flights, frame.flights, |flight| {
-            let flight_hits_start = hits.len();
-            let keep = flight.advance_with_brawl(
-                maze,
-                tanks,
-                hits,
-                brawl_shield,
-                brawl_grace,
-                custom_teams,
-            );
-            if brawl_shield && hits.len() > flight_hits_start {
-                let grace_ticks = match flight.mode {
-                    FlightMode::Gatling => 2,
-                    FlightMode::Homing(_) | FlightMode::Remote { .. } => 4,
-                    FlightMode::Frag { .. } | FlightMode::Fragment { .. } => 14,
-                };
-                absorb_brawl_shield_hits(
-                    tanks,
-                    was_alive,
-                    brawl_grace,
-                    hits,
-                    flight_hits_start,
-                    scale,
-                    grace_ticks,
-                );
-            }
-            if keep {
+            if flight.advance_with_teams(maze, tanks, hits, custom_teams) {
                 return true;
             }
             match flight.mode {
