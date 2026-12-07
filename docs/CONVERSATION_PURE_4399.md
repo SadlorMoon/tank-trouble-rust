@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 4226 条步骤事件）
-> 完整无截断渲染：111 轮用户输入，815 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 4322 条步骤事件）
+> 完整无截断渲染：113 轮用户输入，833 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -6803,3 +6803,98 @@ Release 与 WASM 编译成功！正在重启本地服务、同步对话记录并
 ### Assistant #815 (2026-12-07T03:19:45Z)
 
 本地编译与全量测试已全部通过，接下来我将重启本地服务、同步完整对话并推送代码与 `sdk-blackbox`，随后更新并重启你电脑上的原版贴图 2v3 观战窗口。
+
+### Assistant #816 (2026-12-07T03:20:00Z)
+
+对话记录已同步，正在提交并推送 `main` 分支。
+
+### Assistant #817 (2026-12-07T03:20:21Z)
+
+`main` 分支（`7950273`）与完整对话记录已推送，正在打包并推送 `sdk-blackbox` 二进制分支。
+
+### Assistant #818 (2026-12-07T03:20:39Z)
+
+`sdk-blackbox`（`44eb0ee`）已推送，正在同步你电脑 `Desktop\tanktest` 内的客户端并重启原版贴图 2v3 观战窗口。
+
+### Assistant #819 (2026-12-07T03:21:08Z)
+
+已通过 SSH 连接你的电脑拉取最新二进制并重启观战窗口，等待远端启动结果返回。
+
+### Assistant #820 (2026-12-07T03:21:17Z)
+
+远端二进制已更新至 `44eb0ee`，刚才计划任务预清理因 `$ErrorActionPreference = 'Stop'` 中断了启动，正在重新拉起桌面观战窗口。
+
+### Assistant #821 (2026-12-07T03:21:39Z)
+
+全部部署与验证已完成。
+
+### Assistant #822 (2026-12-07T03:21:48Z)
+
+已全部改好、测通、推送并重启你电脑上的原版贴图 **2v3 Laika** 观战窗口（`tank_viewer.exe`，`SessionId: 1`，PID `35516`）：
+
+### 1. 第一波公平等距刷箱（原版 4399 时机 + 动态按存活人数）
+- **严格等待原版第一波计时**：移除了 Desktop / 联机服 / Web WASM 乱斗模式开局第 0 tick 刷箱与提前触发，每局开始都会按原版 4399 的 `CRATESPAWNTIMEBASE + rand(CRATESPAWNTIMERANDOM)`（`350..550` tick，即 **14–22 秒**）重新计时后再刷第一波，杜绝开局抢箱互秒。
+- **第一波按场上剩余人数等距刷新**：在 [crate_pickup.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/crate_pickup.rs) 与 [battle.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/battle.rs) 中新增 `try_spawn_fair_first_wave`：
+  - 触发瞬间统计当前场上所有**存活坦克**，按 `ceil(存活人数 / 2)`（受 `max_crates` 上限约束，例如 2 人→1 个、3–4 人→2 个、5–6 人→3 个）决定刷箱数量。
+  - 计算每个可达空地格到所有存活坦克的精确迷宫步数，优先选择 `max_dist - min_dist` 最小（即到场上每个幸存者距离最接近）且彼此不紧挨的格子刷新；抢不抢完全交由 Bot 自主决策。
+- **后续回归原版刷新逻辑**：第一波完成后 `first_crate_wave_done()` 置位，之后所有刷箱均走原版 4399 随机刷新逻辑；乱斗模式的额外补箱也在 [menus.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/menus.rs)、[main.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/main.rs)、[room.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_server/src/room.rs) 与 [runtime.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_wasm/src/runtime.rs) 中严格推迟到第一波完成之后再按间隔触发。
+
+### 2. Laika 思考显示与“没弹幕却显示闪避弹幕”同步生效
+- 已连同前一次的修复（`b0d5ec6`，清理 `opening.rs` 过期 `Dodging` 优先级、增加逐 tick 精确 `LaikaBot::thought()`，以及在 `spectator_hud.rs` 将隐藏地雷与可见飞行弹幕分开统计）一并打包更新到了你的远端观战程序。
+
+### 3. 验证、推送与服务状态
+- `cargo test --workspace` 全量通过（0 警告），Release 客户端/服务端与 `web/tank_wasm.wasm` 均已重新构建。
+- 已同步完整对话记录并推送 `main`（`7950273`）与 `sdk-blackbox`（`44eb0ee`），本地 `11111` 联机与网页服务已重启。
+- 你电脑 `Desktop\tanktest\tank-sdk-blackbox` 已更新至 `44eb0ee`，并使用原版 4399 贴图与音效重新拉起了 **红队 2 Laika vs 蓝队 3 Laika** 乱斗窗口。
+
+## User #112 (2026-12-07T05:22:20Z)
+
+我电脑tanktest里也全部更新到main，好让我看看别的模式怎么样，你做的bot能适应最新版本了吗，如果不能就改好再一起。此外我想知道你的bot是根据黑盒SDK来的还是用laika的方式开卷考，我知道你模型能力本来就强但为啥你用Python写的bot都能吊打他们用rust的
+
+### Assistant #823 (2026-12-07T05:22:24Z)
+
+我先检查本地仓库里所有内置 Bot 与 Python Bot 的实现现状（是否已适配最新道具、纯原版护盾与自定义团队机制），同时只读查看你电脑 `Desktop\tanktest` 里的目录与分支状态。
+
+### Assistant #824 (2026-12-07T05:22:58Z)
+
+已经查到仓库里由我编写的 5 个 Python 外部 Bot（`master_4399_bot.py` 等），并且确认你电脑的 `Desktop\tanktest\tank-trouble-rust` 还停在早期的 `a1f0157`；接下来我先审查这些 Bot 和黑盒协议，排查它们对最新护盾、蛮牛道具和团队机制的适配情况。
+
+## User #113 (2026-12-07T05:24:17Z)
+
+对了还要把我电脑这个文件夹整理一下不然太乱我不知道是放什么的
+
+### Assistant #825 (2026-12-07T05:24:27Z)
+
+收到！我顺手先核对核心引擎里纯原版护盾的精确判定和内置 Bot 打包脚本，然后把 4 个 Python Bot 全部升级适配到最新规则，最后同步更新并帮你把 `Desktop\tanktest` 文件夹整理干净、配上中文说明和一键启动脚本。
+
+### Assistant #826 (2026-12-07T05:26:09Z)
+
+排查完成：全部 5 个 Python Bot 确实还留有旧版“乱斗全伤护盾 + 32 帧无敌期”以及旧版道具拾取的假设（例如持盾时仍会去追捡不了的护盾/蛮牛箱、持特武时不顺手捡护盾箱、破片弹以为护盾能替队友挡伤害等）。我现在一次性将它们全部升级到最新纯原版规则。
+
+### Assistant #827 (2026-12-07T05:27:37Z)
+
+5 个 Python Bot 已全部升级适配纯原版护盾、9 种道具箱拾取规则及团队防误伤；现在重新打包内置 `.b64` 资产、编译 Release 程序并跑实战验证。
+
+### Assistant #828 (2026-12-07T05:28:02Z)
+
+`pack_builtin_bots.py` 已把 4 个升级后的 Python Bot 重新打包为 `.b64`，刚才新会话里 PATH 未包含 `.cargo\bin`，现在补齐环境变量并执行 `cargo test`、Release 编译与实战验证。
+
+### Assistant #829 (2026-12-07T05:28:40Z)
+
+在本地编译测试的同时，我先只读检查你电脑的 Rust 工具链及 `Desktop\tanktest` 各子目录内容，确保后续更新和整理文件夹时零误删。
+
+### Assistant #830 (2026-12-07T05:29:06Z)
+
+本地新 shell 的 PATH 缺少 MinGW/LLVM 工具路径（导致找不到 `dlltool.exe`），我正在补齐系统 PATH 并继续测试和编译。
+
+### Assistant #831 (2026-12-07T05:29:31Z)
+
+本地正在完成 `tank_arena` 测试、Release 编译与升级后 Bot 的实战冒烟对局，等待返回结果。
+
+### Assistant #832 (2026-12-07T05:30:49Z)
+
+`tank_arena` 测试与 Release 编译全部通过，1v1 冒烟测试 `Master4399` 3:1 击败 `Laika`（单帧均值 1.40 ms）；接下来跑一轮 4 Bot（`master`/`sniper`/`rusher`/`trapper`）与 `starter` 的护盾/蛮牛/团队冒烟对局确认零报错。
+
+### Assistant #833 (2026-12-07T05:31:26Z)
+
+冒烟对局全部零报错通过（4 个 Bot 单帧均值 1.0–1.3 ms，持盾状态下能正常抢武器箱并跳过不可拾取的装备箱）。正在同步完整对话记录并推送 `main` 与 `sdk-blackbox`。

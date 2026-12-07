@@ -889,9 +889,9 @@ class Master4399Bot:
         static_lines: list[tuple[float, float, float, float, float, float]] = []
         static_circles: list[tuple[float, float, float, float]] = []
 
-        # 持盾仍主动避弹保盾！高权重避开本体直击，并叠加外圈护盾边缘保盾斥力，绝不白白撞弹破盾。
+        # 持盾仍主动避弹保盾！纯 4399 护盾仅反弹普通弹（不挡遥控/追踪/加特林/破片/激光/死光/地雷）。
         bullet_w_scale = 0.80 if shield_impacts >= 2 else (0.92 if shield_impacts == 1 else 1.0)
-        remote_w_scale = 0.86 if shield_impacts >= 2 else (0.94 if shield_impacts == 1 else 1.0)
+        remote_w_scale = 1.0
         use_shield_rim = shield_impacts > 0
         eff_shield_r = (shield_r if shield_r > hull_r + 0.04 * scale else 0.68 * scale) if use_shield_rim else 0.0
         rim_rad = eff_shield_r + 2.0 * unit
@@ -982,7 +982,7 @@ class Master4399Bot:
                 195.0 if kind in ("homing", "remote")
                 else (170.0 if kind == "frag" else (165.0 if kind == "gatling" else 145.0))
             )
-            rim_eligible = use_shield_rim and kind in ("homing", "remote", "gatling")
+            rim_eligible = False  # 纯 4399 护盾不反弹特殊弹药，仅普通弹触发外圈护盾碰撞
             dx_me, dy_me = mx - px0, my - py0
             leaving_me = (
                 owner == my_id
@@ -2089,14 +2089,28 @@ class Master4399Bot:
         max_b_now = int(me.get("max_bullets", 5))
         mag_empty = (weapon == "bullet") and (live_b_now >= max_b_now) and (toro_phase is None)
 
-        if weapon == "bullet" and toro_phase is None and chasing_homing is None and (not aggressive_hunt or mag_empty):
+        can_pick_any_crate = (weapon == "bullet" and toro_phase is None) or (not has_shield and toro_phase is None)
+        if can_pick_any_crate and chasing_homing is None and (not aggressive_hunt or mag_empty):
             landed_crates = [c for c in (obs.get("crates") or []) if c.get("landed")]
             if landed_crates:
                 best_c_score = -1e9
                 best_c = None
                 for c in landed_crates:
+                    c_weap = c.get("weapon")
+                    c_equip = c.get("equip")
+                    if c_weap:
+                        if weapon != "bullet" or toro_phase is not None:
+                            continue
+                    elif c_equip == "shield":
+                        if has_shield or toro_phase is not None:
+                            continue
+                    elif c_equip == "el_toro":
+                        if weapon != "bullet" or has_shield or toro_phase is not None:
+                            continue
+                    else:
+                        continue
                     cx, cy = float(c["x"]), float(c["y"])
-                    cw = c.get("weapon") or c.get("equip") or ""
+                    cw = c_weap or c_equip or ""
                     val = CRATE_VALUE.get(str(cw), 70.0)
                     cd = math.hypot(cx - mx, cy - my)
                     sc = val - (cd / scale) * 12.0
@@ -2375,10 +2389,10 @@ class Master4399Bot:
                 los_fm = maze.has_los(fx, fy, mx, my, pad=0.0)
                 # 严铁律：护盾不挡破片！必须隔墙（not los_fm）或超远（>3.6*scale）才可二次引爆！
                 self_safe = (not los_fm) or d_fm > 3.6 * scale
-                # 2v2 防误伤：引爆前确认所有无盾存活队友均在破片安全区外（隔墙或 > 2.2*scale）
+                # 团队防误伤：纯 4399 护盾不挡破片！引爆前确认所有存活队友均在破片安全区外（隔墙或 > 2.2*scale）
                 allies_safe = True
-                if unshielded_allies:
-                    for a in unshielded_allies:
+                if allies:
+                    for a in allies:
                         ax, ay = float(a["x"]), float(a["y"])
                         if math.hypot(fx - ax, fy - ay) <= 2.2 * scale and maze.has_los(fx, fy, ax, ay, pad=0.0):
                             allies_safe = False
@@ -2795,23 +2809,24 @@ class Master4399Bot:
             live_b = int(me.get("live_bullets", 0))
             max_b = int(me.get("max_bullets", 5))
             enemy_has_sh = self._tank_has_shield(best_enemy, obs)
-            # 对持盾目标采用破盾节拍点射，避免在 32 帧护盾无敌期内打空全部 5 发弹夹！
-            min_gap = 12 if (enemy_has_sh and live_b >= 2) else 5
+            # 纯 4399 护盾无无敌帧，2 发即破盾、第 3 发击杀，无需拖慢射速
+            min_gap = 5
             cadence_ok = (
                 live_b == 0
                 or tick - self.last_bullet_tick >= min_gap
-                or (not enemy_has_sh and (dist_enemy < 1.65 * scale or (shield_blocks_bullet and dist_enemy < 2.6 * scale)))
+                or dist_enemy < 1.65 * scale
+                or (shield_blocks_bullet and dist_enemy < 2.6 * scale)
             )
             if live_b < max_b and cadence_ok:
                 cur_hit, _ = self._check_ray_hits_target_safely(
                     maze, mx, my, mang, ex, ey, enemy_hit_r * 1.05, self_hit_r,
                     7.5 * scale, 2, False, after_enemy_self_dist=1.85,
-                    allies=unshielded_allies, ally_r=ally_hit_r,
+                    allies=allies, ally_r=ally_hit_r,
                 )
                 if cur_hit and self._is_angle_safe_from_self_ricochet(
                     maze, mx, my, mang, ex, ey, enemy_hit_r, self_hit_r,
                     6.0 * scale, 3, False, min_perp_wall=0.55, after_enemy_self_dist=1.85,
-                    allies=unshielded_allies, ally_r=ally_hit_r,
+                    allies=allies, ally_r=ally_hit_r,
                 ):
                     want_fire = True
                     thought = (
@@ -2822,7 +2837,7 @@ class Master4399Bot:
                     shot_ang, _ = self._find_best_shot_angle(
                         maze, mx, my, mang, ex, ey, evx, evy,
                         enemy_hit_r, self_hit_r, 4.5 * unit, 7.2 * scale, 2, False,
-                        allies=unshielded_allies, ally_r=ally_hit_r,
+                        allies=allies, ally_r=ally_hit_r,
                     )
                     if shot_ang is not None:
                         if not chasing_crate or dist_enemy < 2.6 * scale:
@@ -2830,7 +2845,7 @@ class Master4399Bot:
                             if abs(angle_diff(mang, shot_ang)) < 6.5 and self._is_angle_safe_from_self_ricochet(
                                 maze, mx, my, mang, ex, ey, enemy_hit_r, self_hit_r,
                                 6.0 * scale, 3, False, min_perp_wall=0.55, after_enemy_self_dist=1.85,
-                                allies=unshielded_allies, ally_r=ally_hit_r,
+                                allies=allies, ally_r=ally_hit_r,
                             ):
                                 want_fire = True
                                 thought = "反弹弹道狙击!" if not direct_los else "普通炮直瞄开火"
@@ -2843,9 +2858,8 @@ class Master4399Bot:
         # 2v2 最终友军火力安全兜底（FFA 时 allies 为空零开销）
         if want_fire and allies and toro_phase is None and weapon not in ("mine", "death_ray"):
             if not (weapon == "frag" and self._get_my_frag(me, obs, my_id) is not None):
-                chk_allies = unshielded_allies if weapon == "bullet" else allies
-                if chk_allies and self._angle_hits_ally_first(
-                    maze, mx, my, mang, enemies, enemy_hit_r, chk_allies, ally_hit_r, 7.5 * scale, 2
+                if allies and self._angle_hits_ally_first(
+                    maze, mx, my, mang, enemies, enemy_hit_r, allies, ally_hit_r, 7.5 * scale, 2
                 ):
                     want_fire = False
                     hold_fire = False

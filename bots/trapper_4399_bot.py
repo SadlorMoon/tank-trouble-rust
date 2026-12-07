@@ -813,10 +813,10 @@ class Trapper4399Bot:
         static_lines: list[tuple[float, float, float, float, float, float]] = []
         static_circles: list[tuple[float, float, float, float]] = []
 
-        # 陷阱师持盾保盾控场：高权重躲避敌弹并叠加护盾外圈保盾斥力，稳守雷区与死角！
+        # 陷阱师持盾保盾控场：纯 4399 护盾仅反弹普通弹，特殊武器均直穿护盾！
         enemy_bullet_scale = (0.80 if shield_hits_left >= 2 else 0.92) if has_shield else 1.08
-        remote_w_scale = (0.86 if shield_hits_left >= 2 else 0.94) if has_shield else 1.08
-        enemy_lethal_scale = 1.02 if has_shield else 1.08
+        remote_w_scale = 1.08
+        enemy_lethal_scale = 1.08
         use_shield_rim = has_shield and shield_hits_left > 0
         eff_shield_r = (shield_r if shield_r > hull_r + 0.04 * scale else 0.68 * scale) if use_shield_rim else 0.0
         rim_rad = eff_shield_r + 2.0 * unit
@@ -895,7 +895,7 @@ class Trapper4399Bot:
             rad = hull_r + extra_r
             base_w = 235.0 if kind in ("homing", "remote") else (155.0 if kind == "frag" else 132.0)
             p_weight_scale = 1.15 if owner == my_id else (remote_w_scale if kind == "remote" else enemy_lethal_scale)
-            rim_eligible = use_shield_rim and kind in ("homing", "remote", "gatling")
+            rim_eligible = False  # 纯 4399 护盾不反弹特殊弹药
             dx_me, dy_me = mx - px0, my - py0
             leaving_me = (
                 owner == my_id
@@ -1874,12 +1874,20 @@ class Trapper4399Bot:
             best_c_score = -1e9
             best_c = None
             for c in landed_crates:
-                cw = str(c.get("weapon") or c.get("equip") or "")
-                is_equip = bool(c.get("equip"))
-                if weapon != "bullet" and not (is_equip and cw == "shield" and not has_shield):
+                c_weap = c.get("weapon")
+                c_equip = c.get("equip")
+                if c_weap:
+                    if weapon != "bullet" or toro_phase is not None:
+                        continue
+                elif c_equip == "shield":
+                    if has_shield or toro_phase is not None:
+                        continue
+                elif c_equip == "el_toro":
+                    if weapon != "bullet" or has_shield or toro_phase is not None:
+                        continue
+                else:
                     continue
-                if toro_phase is not None and not is_equip:
-                    continue
+                cw = str(c_weap or c_equip or "")
                 val = TRAPPER_CRATE_VALUE.get(cw, 62.0)
                 cx, cy = float(c["x"]), float(c["y"])
                 cd = math.hypot(cx - mx, cy - my)
@@ -2094,8 +2102,8 @@ class Trapper4399Bot:
                 # 40 枚破片直线极致命：即使有护盾也绝不贴脸引爆自伤！必须隔墙或远距再起爆！
                 self_safe = (not los_fm) or d_fm > 3.2 * scale
                 allies_safe = True
-                if unshielded_allies:
-                    for a in unshielded_allies:
+                if allies:
+                    for a in allies:
                         ax, ay = float(a["x"]), float(a["y"])
                         if math.hypot(fx - ax, fy - ay) <= 2.2 * scale and maze.has_los(fx, fy, ax, ay, pad=0.0):
                             allies_safe = False
@@ -2348,16 +2356,15 @@ class Trapper4399Bot:
                 thought = "掩护队友走位"
 
         else:
-            # 普通弹：边风筝/诱敌入雷区，边抓拐角反弹伏击窗口（对持盾目标节奏破盾控弹）！
+            # 普通弹：边风筝/诱敌入雷区，边抓拐角反弹伏击窗口（纯 4399 护盾无无敌帧，可连续破盾）！
             live_b = int(me.get("live_bullets", 0))
             max_b = int(me.get("max_bullets", 5))
-            enemy_has_sh = self._tank_has_shield(best_enemy, obs)
-            min_gap = 12 if (enemy_has_sh and live_b >= 2) else 4
-            cadence_ok = live_b == 0 or tick - self.last_bullet_tick >= min_gap or (not enemy_has_sh and dist_enemy < 1.5 * scale)
+            min_gap = 4
+            cadence_ok = live_b == 0 or tick - self.last_bullet_tick >= min_gap or dist_enemy < 1.5 * scale
             if live_b < max_b and cadence_ok:
                 cur_hit, _ = self._check_ray_hits_enemies_safely(
                     maze, mx, my, mang, enemies, enemy_hit_r * 1.05, self_hit_r, 7.4 * scale, 2, False,
-                    allies=unshielded_allies, ally_r=ally_hit_r,
+                    allies=allies, ally_r=ally_hit_r,
                 )
                 if cur_hit:
                     want_fire = True
@@ -2367,7 +2374,7 @@ class Trapper4399Bot:
                     shot_ang, _ = self._find_best_shot_angle(
                         maze, mx, my, mang, best_enemy, enemies, evx, evy,
                         enemy_hit_r, self_hit_r, 4.5 * unit, 7.2 * scale, 2, False,
-                        allies=unshielded_allies, ally_r=ally_hit_r,
+                        allies=allies, ally_r=ally_hit_r,
                     )
                     if shot_ang is not None and (not chasing_crate or dist_enemy < 2.8 * scale):
                         aim_angle = shot_ang
@@ -2383,9 +2390,8 @@ class Trapper4399Bot:
         # 2v2 最终友军火力安全兜底
         if want_fire and allies and toro_phase is None and weapon not in ("mine", "death_ray"):
             if not (weapon == "frag" and self._get_my_frag(me, obs, my_id) is not None):
-                chk_allies = unshielded_allies if weapon == "bullet" else allies
-                if chk_allies and self._angle_hits_ally_first(
-                    maze, mx, my, mang, enemies, enemy_hit_r, chk_allies, ally_hit_r, 7.4 * scale, 2
+                if self._angle_hits_ally_first(
+                    maze, mx, my, mang, enemies, enemy_hit_r, allies, ally_hit_r, 7.4 * scale, 2
                 ):
                     want_fire = False
                     hold_fire = False
