@@ -654,6 +654,8 @@ enum HitTarget {
     MultiAddFour,
     MultiBrawl,
     MultiLargeMaze,
+    MultiP1Cycle,
+    MultiP1Remove,
     MultiSlotCycle(usize),
     MultiSlotTeamCycle(usize),
     MultiPreset2pLocal,
@@ -704,6 +706,7 @@ pub struct MenuOverlayState {
     duel_large_maze: bool,
     // Tab 2: Multi / Brawl roster state
     multi_mode: MultiMode,
+    multi_p1: SlotController,
     multi_bot_slots: Vec<BotKind>,
     multi_slot_teams: [u8; tank_core::MAX_TANKS],
     multi_brawl: bool,
@@ -732,6 +735,7 @@ impl Default for MenuOverlayState {
             duel_brawl: false,
             duel_large_maze: false,
             multi_mode: MultiMode::Ffa,
+            multi_p1: SlotController::Human(0),
             multi_bot_slots: vec![BotKind::Master4399, BotKind::Sniper, BotKind::Rusher],
             multi_slot_teams: [0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1],
             multi_brawl: false,
@@ -955,9 +959,24 @@ impl MenuOverlayState {
         }
     }
 
+    fn can_remove_p1(&self, total_players: usize) -> bool {
+        self.multi_p1.is_human()
+            && self.multi_mode != MultiMode::Team2v2
+            && total_players >= 3
+            && self.multi_bot_slots.len() >= 2
+    }
+
+    fn next_p1_controller(cur: SlotController) -> SlotController {
+        match cur {
+            SlotController::Human(_) => SlotController::Bot(BotKind::Laika),
+            SlotController::Bot(BotKind::Trapper) => SlotController::Human(0),
+            SlotController::Bot(bot) => SlotController::Bot(bot.next()),
+        }
+    }
+
     pub fn build_multi_config(&self) -> MatchConfig {
         let mut slots = Vec::with_capacity(self.multi_bot_slots.len() + 1);
-        slots.push(SlotController::Human(0));
+        slots.push(self.multi_p1);
         match self.multi_mode {
             MultiMode::Team2v2 => {
                 for i in 0..3 {
@@ -1182,6 +1201,12 @@ impl MenuOverlayState {
                             return Some(HitTarget::MultiSlotTeamCycle(slot_idx));
                         }
                     }
+                }
+                if self.can_remove_p1(total) && multi_p1_remove_pill(total).contains(x, y) {
+                    return Some(HitTarget::MultiP1Remove);
+                }
+                if multi_slot_card(0, total).contains(x, y) {
+                    return Some(HitTarget::MultiP1Cycle);
                 }
                 for bot_idx in 0..(total - 1) {
                     if multi_slot_card(bot_idx + 1, total).contains(x, y) {
@@ -1411,6 +1436,29 @@ impl MenuOverlayState {
             }
             HitTarget::MultiLargeMaze => {
                 self.multi_large_maze = !self.multi_large_maze;
+                MenuEvent::Consumed
+            }
+            HitTarget::MultiP1Cycle => {
+                self.multi_p1 = Self::next_p1_controller(self.multi_p1);
+                if self.multi_p1.is_human() {
+                    self.sandbox_feedback = Some("1 号位已切回 玩家 1 (WASD 控制)".to_string());
+                } else if let SlotController::Bot(b) = self.multi_p1 {
+                    self.sandbox_feedback =
+                        Some(format!("1 号位已切换为 {}（纯 AI 观战，点卡片可切回 1P）", b.name()));
+                }
+                MenuEvent::Consumed
+            }
+            HitTarget::MultiP1Remove => {
+                let total = self.multi_total_players();
+                if self.can_remove_p1(total) {
+                    let first_bot = self.multi_bot_slots.remove(0);
+                    self.multi_p1 = SlotController::Bot(first_bot);
+                    for i in 0..(tank_core::MAX_TANKS - 1) {
+                        self.multi_slot_teams[i] = self.multi_slot_teams[i + 1];
+                    }
+                    self.sandbox_feedback =
+                        Some("已移出 1P（纯 AI 观战），点 1 号位卡片可随时切回玩家 1".to_string());
+                }
                 MenuEvent::Consumed
             }
             HitTarget::MultiSlotCycle(idx) => {
@@ -2045,6 +2093,17 @@ fn multi_slot_team_pill(slot_idx: usize, total_players: usize) -> Area {
         Area::new(card.x + card.w - 50.0, card.y + 6.0, 44.0, 20.0)
     } else {
         Area::new(card.x + card.w - 48.0, card.y + 6.0, 42.0, 24.0)
+    }
+}
+
+fn multi_p1_remove_pill(total_players: usize) -> Area {
+    let card = multi_slot_card(0, total_players);
+    if total_players <= 6 {
+        Area::new(card.x + card.w - 52.0, card.y + 42.0, 44.0, 20.0)
+    } else if total_players <= 12 {
+        Area::new(card.x + card.w - 46.0, card.y + 26.0, 40.0, 17.0)
+    } else {
+        Area::new(card.x + card.w - 76.0, card.y + 7.0, 24.0, 22.0)
     }
 }
 
@@ -2727,19 +2786,33 @@ impl<'a> MenuPainter<'a> {
         self.text_centered(MULTI_COUNT_PILL.center(), 12.5, true, &count_text, CARD_WHITE);
 
         // Responsive Roster Grid (<=6: 3x2 spacious, 7..=12: 4x3 compact, 13..=16: 4x4 ultra-crisp)
+        let can_rm_p1 = state.can_remove_p1(total_players);
         for slot_idx in 0..total_players {
             let card = multi_slot_card(slot_idx, total_players);
-            let is_p1 = slot_idx == 0;
-            let bot = (!is_p1).then(|| {
-                state
-                    .multi_bot_slots
-                    .get(slot_idx - 1)
-                    .copied()
-                    .unwrap_or(BotKind::Laika)
-            });
-            let card_hovered = !is_p1 && state.hovered == Some(HitTarget::MultiSlotCycle(slot_idx - 1));
+            let is_slot0 = slot_idx == 0;
+            let is_p1_human = is_slot0 && state.multi_p1.is_human();
+            let bot = if is_slot0 {
+                match state.multi_p1 {
+                    SlotController::Human(_) => None,
+                    SlotController::Bot(b) => Some(b),
+                }
+            } else {
+                Some(
+                    state
+                        .multi_bot_slots
+                        .get(slot_idx - 1)
+                        .copied()
+                        .unwrap_or(BotKind::Laika),
+                )
+            };
+            let card_hovered = if is_slot0 {
+                state.hovered == Some(HitTarget::MultiP1Cycle)
+            } else {
+                state.hovered == Some(HitTarget::MultiSlotCycle(slot_idx - 1))
+            };
             let team_hovered = state.multi_mode == MultiMode::CustomTeams
                 && state.hovered == Some(HitTarget::MultiSlotTeamCycle(slot_idx));
+            let rm_hovered = is_slot0 && can_rm_p1 && state.hovered == Some(HitTarget::MultiP1Remove);
 
             let (bg, border, dot_color, role_text, role_bg, role_fg) = match state.multi_mode {
                 MultiMode::CustomTeams => {
@@ -2760,7 +2833,7 @@ impl<'a> MenuPainter<'a> {
                             if card_hovered { 0xFFECEB } else { RED_TINT },
                             if card_hovered { RED_4399 } else { RED_SOFT_BORDER },
                             RED_4399,
-                            if is_p1 { "红队 主控" } else { "红队 队友" },
+                            if is_p1_human { "红队 主控" } else { "红队 队友" },
                             0xFFE4E2,
                             RED_4399,
                         )
@@ -2776,14 +2849,21 @@ impl<'a> MenuPainter<'a> {
                     }
                 }
                 MultiMode::Ffa => {
-                    if is_p1 {
-                        (RED_TINT, RED_SOFT_BORDER, RED_4399, "人类主控", 0xFFE4E2, RED_4399)
+                    if is_p1_human {
+                        (
+                            if card_hovered { 0xFFECEB } else { RED_TINT },
+                            if card_hovered { RED_4399 } else { RED_SOFT_BORDER },
+                            RED_4399,
+                            "人类主控",
+                            0xFFE4E2,
+                            RED_4399,
+                        )
                     } else {
                         (
                             if card_hovered { SURFACE_HOVER } else { SURFACE_GRAY },
                             if card_hovered { RED_4399 } else { BORDER_MED },
                             SLOT_COLORS[slot_idx % SLOT_COLORS.len()],
-                            "AI 对手",
+                            if is_slot0 { "AI 观战" } else { "AI 对手" },
                             0xE9ECEF,
                             TEXT_SECONDARY,
                         )
@@ -2812,23 +2892,46 @@ impl<'a> MenuPainter<'a> {
                 }
 
                 let sub = if let Some(b) = bot {
-                    if state.multi_mode == MultiMode::CustomTeams {
+                    if is_slot0 {
+                        if state.multi_mode == MultiMode::CustomTeams {
+                            "点卡切AI/1P · 点标换队".to_string()
+                        } else {
+                            format!("{} · 点卡切AI/1P", b.short_name())
+                        }
+                    } else if state.multi_mode == MultiMode::CustomTeams {
                         format!("{} · 点卡切AI · 点标换队", b.short_name())
                     } else {
                         format!("{} · 点击切换", b.title())
                     }
-                } else if state.multi_mode == MultiMode::CustomTeams {
-                    "WASD 移动 · 点右上换队".to_string()
                 } else {
-                    "WASD 移动 · 空格 / Q 开火".to_string()
+                    "WASD · 点卡切AI观战".to_string()
                 };
                 self.text_left(
                     (card.x + 12.0, card.y + 51.0),
                     12.0,
                     false,
                     &sub,
-                    if is_p1 { RED_DARK } else { TEXT_SECONDARY },
+                    if is_p1_human { RED_DARK } else { TEXT_SECONDARY },
                 );
+
+                if is_slot0 && can_rm_p1 {
+                    let rm = multi_p1_remove_pill(total_players);
+                    self.rounded_box(
+                        rm,
+                        4.5,
+                        if rm_hovered { RED_4399 } else { CARD_WHITE },
+                        255,
+                        RED_4399,
+                        1.0,
+                    );
+                    self.text_centered(
+                        rm.center(),
+                        11.0,
+                        true,
+                        "删1P",
+                        if rm_hovered { CARD_WHITE } else { RED_4399 },
+                    );
+                }
             } else if total_players <= 12 {
                 self.circle((card.x + 11.0, card.y + 16.0), 4.2, dot_color);
                 let title = if let Some(b) = bot {
@@ -2843,16 +2946,37 @@ impl<'a> MenuPainter<'a> {
                     self.rounded_box(pill, 4.5, role_bg, 255, if team_hovered { DARK_PILL } else { role_bg }, if team_hovered { 1.4 } else { 0.5 });
                     self.text_centered(pill.center(), 11.5, true, role_text, role_fg);
                 } else {
-                    self.draw_inline_badge(card.x + card.w - 46.0, card.y + 6.0, 40.0, 18.0, if is_p1 { "主控" } else { "切AI" }, role_bg, role_fg);
+                    self.draw_inline_badge(card.x + card.w - 46.0, card.y + 6.0, 40.0, 18.0, if is_p1_human { "主控" } else { "切AI" }, role_bg, role_fg);
                 }
-                let sub = if is_p1 {
-                    "WASD + 空格主控"
+                let sub = if is_p1_human {
+                    "点卡切AI观战"
+                } else if is_slot0 {
+                    "点卡切AI/切回1P"
                 } else if state.multi_mode == MultiMode::CustomTeams {
                     "点卡切AI · 点标换队"
                 } else {
                     "点击循环切换 AI"
                 };
                 self.text_left((card.x + 10.0, card.y + 36.0), 11.0, false, sub, TEXT_SECONDARY);
+
+                if is_slot0 && can_rm_p1 {
+                    let rm = multi_p1_remove_pill(total_players);
+                    self.rounded_box(
+                        rm,
+                        4.0,
+                        if rm_hovered { RED_4399 } else { CARD_WHITE },
+                        255,
+                        RED_4399,
+                        0.9,
+                    );
+                    self.text_centered(
+                        rm.center(),
+                        10.2,
+                        true,
+                        "删1P",
+                        if rm_hovered { CARD_WHITE } else { RED_4399 },
+                    );
+                }
             } else {
                 // 13..=16 ultra-crisp 1-row cards
                 let cy = card.center().1;
@@ -2864,6 +2988,25 @@ impl<'a> MenuPainter<'a> {
                 };
                 self.text_left((card.x + 19.0, cy), 12.2, true, &title, TEXT_PRIMARY);
 
+                if is_slot0 && can_rm_p1 {
+                    let rm = multi_p1_remove_pill(total_players);
+                    self.rounded_box(
+                        rm,
+                        4.0,
+                        if rm_hovered { RED_4399 } else { CARD_WHITE },
+                        255,
+                        RED_4399,
+                        0.9,
+                    );
+                    self.text_centered(
+                        rm.center(),
+                        11.5,
+                        true,
+                        "×",
+                        if rm_hovered { CARD_WHITE } else { RED_4399 },
+                    );
+                }
+
                 if state.multi_mode == MultiMode::CustomTeams {
                     let pill = multi_slot_team_pill(slot_idx, total_players);
                     self.rounded_box(pill, 4.5, role_bg, 255, if team_hovered { DARK_PILL } else { role_bg }, if team_hovered { 1.5 } else { 0.5 });
@@ -2874,7 +3017,7 @@ impl<'a> MenuPainter<'a> {
                         card.y + 8.0,
                         38.0,
                         20.0,
-                        if is_p1 { "主控" } else { "切AI" },
+                        if is_p1_human { "主控" } else { "切AI" },
                         role_bg,
                         role_fg,
                     );
@@ -3011,15 +3154,19 @@ impl<'a> MenuPainter<'a> {
             ),
             MultiMode::Ffa => {
                 let bot_count = total_players - 1;
+                let p1_tag = match state.multi_p1 {
+                    SlotController::Human(_) => "P1",
+                    SlotController::Bot(b) => b.short_name(),
+                };
                 if total_players <= 5 {
                     let bot_names: Vec<&str> = state
                         .multi_bot_slots
                         .iter()
                         .take(bot_count)
-                        .map(|b| b.name())
+                        .map(|b| b.short_name())
                         .collect();
                     (
-                        format!("{total_players}P 自由混战 · P1 + {}", bot_names.join(" / ")),
+                        format!("{total_players}P 自由混战 · {p1_tag} + {}", bot_names.join(" / ")),
                         TEXT_SECONDARY,
                     )
                 } else {
@@ -3030,8 +3177,13 @@ impl<'a> MenuPainter<'a> {
                     } else {
                         "10×7大迷宫"
                     };
+                    let ai_tag = if state.multi_p1.is_human() {
+                        format!("P1 + {bot_count} AI")
+                    } else {
+                        format!("纯 AI {total_players} 机混战")
+                    };
                     (
-                        format!("{total_players}P 自由混战 · P1 + {bot_count} AI · {maze_tag}"),
+                        format!("{total_players}P 自由混战 · {ai_tag} · {maze_tag}"),
                         TEXT_SECONDARY,
                     )
                 }
@@ -3896,5 +4048,48 @@ mod tests {
             menu.click_window(brawl_btn.center().0, brawl_btn.center().1, win),
             MenuEvent::ToggleBrawl
         );
+    }
+
+    #[test]
+    fn multi_tab_allows_switching_and_removing_p1_for_all_ai_matches() {
+        let mut menu = MenuOverlayState::default();
+        let win = (1280, 720);
+        menu.open_tab(MenuTab::Multi);
+        let modal = ModalLayout::for_window(win);
+        let to_win = |a: Area| {
+            let (cx, cy) = a.center();
+            (modal.origin_x + cx * modal.scale, modal.origin_y + cy * modal.scale)
+        };
+
+        // Switch to CustomTeams with 4 players: [P1(Red), Master(Red), Sniper(Blue), Rusher(Blue)]
+        let (x, y) = to_win(MULTI_MODE_CUSTOM);
+        assert_eq!(menu.click_window(x, y, win), MenuEvent::Consumed);
+        menu.multi_slot_teams[0] = 0;
+        menu.multi_slot_teams[1] = 0;
+        menu.multi_slot_teams[2] = 1;
+        menu.multi_slot_teams[3] = 1;
+
+        // 1. Clicking P1 card body cycles Human(0) -> Bot(Laika) -> ... -> Human(0)
+        let card0 = multi_slot_card(0, 4);
+        let (x, y) = to_win(Area::new(card0.x + 20.0, card0.y + 18.0, 20.0, 10.0));
+        assert_eq!(menu.click_window(x, y, win), MenuEvent::Consumed);
+        assert_eq!(menu.multi_p1, SlotController::Bot(BotKind::Laika));
+        assert!(menu.build_multi_config().slots.iter().all(|s| !s.is_human()));
+
+        // Cycle through remaining bots back to Human(0)
+        for _ in 0..5 {
+            assert_eq!(menu.click_window(x, y, win), MenuEvent::Consumed);
+        }
+        assert_eq!(menu.multi_p1, SlotController::Human(0));
+
+        // 2. Clicking "删1P" removes P1, shifts slot 1 (Master, Red) into slot 0, and shrinks total 4 -> 3!
+        let (rx, ry) = to_win(multi_p1_remove_pill(4));
+        assert_eq!(menu.click_window(rx, ry, win), MenuEvent::Consumed);
+        assert_eq!(menu.multi_total_players(), 3);
+        assert_eq!(menu.multi_p1, SlotController::Bot(BotKind::Master4399));
+        let cfg = menu.build_multi_config();
+        assert_eq!(cfg.slots.len(), 3);
+        assert!(cfg.slots.iter().all(|s| !s.is_human()));
+        assert_eq!(cfg.custom_teams, Some(vec![0, 1, 1]));
     }
 }
