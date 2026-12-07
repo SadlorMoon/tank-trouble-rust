@@ -1985,12 +1985,12 @@ const MODAL_W: f32 = 760.0;
 const MODAL_H: f32 = 540.0;
 const MODAL_CARD: Area = Area::new(0.0, 0.0, MODAL_W, MODAL_H);
 const MODAL_HEADER: Area = Area::new(0.0, 0.0, MODAL_W, 54.0);
-const MODAL_CLOSE: Area = Area::new(682.0, 13.0, 64.0, 28.0);
+const MODAL_CLOSE: Area = Area::new(672.0, 12.0, 74.0, 30.0);
 
 fn modal_tab_rect(idx: usize) -> Area {
-    const XS: [f32; 4] = [232.0, 326.0, 426.0, 520.0];
-    const WS: [f32; 4] = [88.0, 94.0, 88.0, 88.0];
-    Area::new(XS[idx], 13.0, WS[idx], 28.0)
+    const XS: [f32; 4] = [224.0, 324.0, 430.0, 530.0];
+    const WS: [f32; 4] = [94.0, 100.0, 94.0, 94.0];
+    Area::new(XS[idx], 12.0, WS[idx], 30.0)
 }
 
 // Tab 1: 1v1 Duel
@@ -2001,22 +2001,22 @@ fn duel_bot_card(idx: usize) -> Area {
 }
 const DUEL_HINT_CARD: Area = Area::new(20.0 + 2.0 * 244.0, 114.0 + 120.0, 232.0, 108.0);
 const DUEL_OPTIONS_BAR: Area = Area::new(20.0, 360.0, 720.0, 54.0);
-const DUEL_RULE_CLASSIC: Area = Area::new(32.0, 372.0, 132.0, 30.0);
-const DUEL_RULE_BRAWL: Area = Area::new(172.0, 372.0, 152.0, 30.0);
-const DUEL_LARGE_MAZE: Area = Area::new(588.0, 372.0, 140.0, 30.0);
-const DUEL_START_BTN: Area = Area::new(20.0, 438.0, 186.0, 44.0);
-const RESUME_BTN: Area = Area::new(218.0, 438.0, 134.0, 44.0);
+const DUEL_RULE_CLASSIC: Area = Area::new(32.0, 371.0, 140.0, 32.0);
+const DUEL_RULE_BRAWL: Area = Area::new(180.0, 371.0, 172.0, 32.0);
+const DUEL_LARGE_MAZE: Area = Area::new(576.0, 371.0, 152.0, 32.0);
+const DUEL_START_BTN: Area = Area::new(20.0, 438.0, 196.0, 44.0);
+const RESUME_BTN: Area = Area::new(226.0, 438.0, 142.0, 44.0);
 
 // Tab 2: Multi / Brawl (2..=16 players + 3-way FFA / 2v2 / Custom Teams)
-const MULTI_MODE_FFA: Area = Area::new(20.0, 62.0, 88.0, 26.0);
-const MULTI_MODE_2V2: Area = Area::new(113.0, 62.0, 74.0, 26.0);
-const MULTI_MODE_CUSTOM: Area = Area::new(192.0, 62.0, 86.0, 26.0);
-const MULTI_ADD_BTN: Area = Area::new(286.0, 62.0, 64.0, 26.0);
-const MULTI_DEL_BTN: Area = Area::new(355.0, 62.0, 64.0, 26.0);
-const MULTI_ADD4_BTN: Area = Area::new(424.0, 62.0, 34.0, 26.0);
-const MULTI_BRAWL_CHK: Area = Area::new(466.0, 62.0, 92.0, 26.0);
-const MULTI_MAZE_CHK: Area = Area::new(563.0, 62.0, 114.0, 26.0);
-const MULTI_COUNT_PILL: Area = Area::new(682.0, 62.0, 58.0, 26.0);
+const MULTI_MODE_FFA: Area = Area::new(20.0, 61.0, 84.0, 28.0);
+const MULTI_MODE_2V2: Area = Area::new(108.0, 61.0, 78.0, 28.0);
+const MULTI_MODE_CUSTOM: Area = Area::new(190.0, 61.0, 94.0, 28.0);
+const MULTI_ADD_BTN: Area = Area::new(290.0, 61.0, 58.0, 28.0);
+const MULTI_DEL_BTN: Area = Area::new(352.0, 61.0, 58.0, 28.0);
+const MULTI_ADD4_BTN: Area = Area::new(414.0, 61.0, 38.0, 28.0);
+const MULTI_BRAWL_CHK: Area = Area::new(458.0, 61.0, 96.0, 28.0);
+const MULTI_MAZE_CHK: Area = Area::new(558.0, 61.0, 118.0, 28.0);
+const MULTI_COUNT_PILL: Area = Area::new(680.0, 61.0, 60.0, 28.0);
 
 fn multi_slot_card(slot_idx: usize, total_players: usize) -> Area {
     if total_players <= 6 {
@@ -2079,7 +2079,7 @@ const SANDBOX_PILLS: [(HitTarget, Area); 10] = [
 // Tab 3: Settings
 const SET_LEFT_CARD: Area = Area::new(20.0, 68.0, 290.0, 358.0);
 const SET_RIGHT_CARD: Area = Area::new(324.0, 68.0, 416.0, 358.0);
-const SET_ALL_WEAPONS: Area = Area::new(214.0, 78.0, 84.0, 24.0);
+const SET_ALL_WEAPONS: Area = Area::new(206.0, 76.0, 92.0, 26.0);
 const SET_BULLETS_Y: f32 = 112.0;
 const SET_CRATES_Y: f32 = 150.0;
 const SET_SMOOTH_SWITCH: Area = Area::new(338.0, 244.0, 190.0, 32.0);
@@ -2125,9 +2125,10 @@ impl ModalLayout {
     fn for_window(size: (usize, usize)) -> Self {
         let w = size.0.max(1) as f32;
         let h = size.1.max(1) as f32;
-        let sx = (w - 32.0) / MODAL_W;
-        let sy = (h - 32.0) / MODAL_H;
-        let scale = sx.min(sy).clamp(0.55, 1.15);
+        let sx = (w - 48.0) / MODAL_W;
+        let sy = (h - 44.0) / MODAL_H;
+        // Per-Monitor V2 DPI 窗口使用物理像素；放开高分屏缩放上限，确保 1080p/2K/4K 菜单字体均清晰舒适。
+        let scale = sx.min(sy).clamp(0.62, 2.60);
         let cw = MODAL_W * scale;
         let ch = MODAL_H * scale;
         let ox = ((w - cw) * 0.5).round();
@@ -2163,9 +2164,9 @@ impl RailLayout {
     fn for_window(size: (usize, usize), in_replay: bool) -> Self {
         let w = size.0.max(1) as f32;
         let h = size.1.max(1) as f32;
-        let scale = (h / 720.0).clamp(0.76, 1.22);
-        let rail_w = (82.0 * scale).round();
-        let btn_h = (30.0 * scale).round();
+        let scale = (h / 660.0).clamp(0.85, 2.40);
+        let rail_w = (96.0 * scale).round();
+        let btn_h = (34.0 * scale).round();
         let gap = (6.0 * scale).round();
         let margin_r = (10.0 * scale).round();
         let top_y = (12.0 * scale).round();
@@ -2312,7 +2313,7 @@ impl<'a> MenuPainter<'a> {
 
     fn draw_right_rail(&mut self, state: &MenuOverlayState, window_size: (usize, usize)) {
         let rail = RailLayout::for_window(window_size, state.runtime.in_replay);
-        let font_sz = (12.0 * rail.scale).round().max(10.0);
+        let font_sz = (14.5 * rail.scale).round().max(12.0);
         let radius = (7.0 * rail.scale).max(4.0);
 
         for (target, area) in rail.buttons() {
@@ -2446,10 +2447,10 @@ impl<'a> MenuPainter<'a> {
         self.fill(Area::new(1.0, 53.5, MODAL_W - 2.0, 1.2), BORDER_LIGHT, 255);
 
         // Brand badge + title
-        let badge = Area::new(14.0, 15.0, 42.0, 24.0);
+        let badge = Area::new(14.0, 14.0, 46.0, 26.0);
         self.rounded_box(badge, 5.0, RED_4399, 255, RED_4399, 0.5);
-        self.text_centered(badge.center(), 12.5, true, "4399", CARD_WHITE);
-        self.text_left((64.0, 27.0), 14.5, true, "坦克动荡 · 桌面端", TEXT_PRIMARY);
+        self.text_centered(badge.center(), 13.5, true, "4399", CARD_WHITE);
+        self.text_left((68.0, 27.0), 16.0, true, "坦克动荡 · 桌面端", TEXT_PRIMARY);
 
         // 4 Tab Pills
         for (idx, &tab) in MenuTab::ALL.iter().enumerate() {
@@ -2464,7 +2465,7 @@ impl<'a> MenuPainter<'a> {
                 (CARD_WHITE, BORDER_MED, TEXT_PRIMARY)
             };
             self.rounded_box(rect, 6.0, bg, 255, border, 1.1);
-            self.text_centered(rect.center(), 12.5, true, tab.label(), fg);
+            self.text_centered(rect.center(), 14.0, true, tab.label(), fg);
         }
 
         // Close × button
@@ -2479,7 +2480,7 @@ impl<'a> MenuPainter<'a> {
         );
         self.text_centered(
             MODAL_CLOSE.center(),
-            12.0,
+            13.5,
             true,
             "× 关闭",
             if close_hover { RED_4399 } else { TEXT_PRIMARY },
@@ -2494,12 +2495,12 @@ impl<'a> MenuPainter<'a> {
         }
 
         // Footer keyboard shortcut strip inside modal bottom
-        self.fill(Area::new(20.0, 504.0, 720.0, 1.0), BORDER_LIGHT, 255);
+        self.fill(Area::new(20.0, 502.0, 720.0, 1.0), BORDER_LIGHT, 255);
         self.text_left(
             (20.0, 521.0),
-            11.0,
+            12.2,
             false,
-            "快捷键：1-4 切页 · Enter 开始 · Esc / M 收起菜单 · R 重开 · B 乱斗 · C 刷箱 · U 静音 · F4 帧率",
+            "快捷键：1-4 切页 · Enter 开始 · Esc/M 收起 · R 重开 · B 乱斗 · C 刷箱 · U 静音 · F4 帧率",
             TEXT_SUBTLE,
         );
     }
@@ -2508,12 +2509,12 @@ impl<'a> MenuPainter<'a> {
     // Tab 1: 原版 1v1
     // ------------------------------------------------------------------------
     fn draw_tab_duel(&mut self, state: &MenuOverlayState) {
-        self.text_left((20.0, 80.0), 16.0, true, "选择你的 1v1 对手", TEXT_PRIMARY);
+        self.text_left((20.0, 78.0), 18.0, true, "选择你的 1v1 对手", TEXT_PRIMARY);
         self.text_left(
             (20.0, 100.0),
-            11.5,
+            13.0,
             false,
-            "Laika 原生 Rust 零延迟秒开；Master4399 / Sniper / Rusher / Trapper 后台异步独立进程对战",
+            "Laika 原生秒开 · Master4399 / Sniper / Rusher / Trapper 后台异步独立进程对战",
             TEXT_SECONDARY,
         );
 
@@ -2532,11 +2533,11 @@ impl<'a> MenuPainter<'a> {
 
             // Color dot + Bot Name
             self.circle((area.x + 18.0, area.y + 22.0), 5.0, bot.accent_color());
-            self.text_left((area.x + 30.0, area.y + 22.0), 14.5, true, bot.name(), TEXT_PRIMARY);
+            self.text_left((area.x + 30.0, area.y + 22.0), 16.0, true, bot.name(), TEXT_PRIMARY);
 
             // Badge pill top-right
-            let badge_w = (self.font.measure(bot.badge(), 10.5, true) + 14.0).max(40.0);
-            let badge = Area::new(area.x + area.w - badge_w - 10.0, area.y + 12.0, badge_w, 20.0);
+            let badge_w = (self.font.measure(bot.badge(), 12.0, true) + 14.0).max(44.0);
+            let badge = Area::new(area.x + area.w - badge_w - 10.0, area.y + 11.0, badge_w, 22.0);
             self.rounded_box(
                 badge,
                 5.0,
@@ -2547,47 +2548,47 @@ impl<'a> MenuPainter<'a> {
             );
             self.text_centered(
                 badge.center(),
-                10.5,
+                12.0,
                 true,
                 bot.badge(),
                 if selected { CARD_WHITE } else { TEXT_PRIMARY },
             );
 
             // Subtitle + 2-line desc
-            self.text_left((area.x + 13.0, area.y + 48.0), 12.0, true, bot.title(), 0x334155);
+            self.text_left((area.x + 13.0, area.y + 49.0), 13.5, true, bot.title(), 0x334155);
             let (l1, l2) = bot.desc_lines();
-            self.text_left((area.x + 13.0, area.y + 70.0), 11.0, false, l1, TEXT_SECONDARY);
-            self.text_left((area.x + 13.0, area.y + 88.0), 11.0, false, l2, TEXT_SECONDARY);
+            self.text_left((area.x + 13.0, area.y + 72.0), 12.5, false, l1, TEXT_SECONDARY);
+            self.text_left((area.x + 13.0, area.y + 91.0), 12.5, false, l2, TEXT_SECONDARY);
         }
 
         // 6th slot info card: Controls & Pure 4399 tips
         self.rounded_box(DUEL_HINT_CARD, 9.0, CARD_WHITE, 255, BORDER_LIGHT, 1.2);
         self.text_left(
             (DUEL_HINT_CARD.x + 14.0, DUEL_HINT_CARD.y + 22.0),
-            12.5,
+            14.0,
             true,
             "桌面端操作指南",
             TEXT_PRIMARY,
         );
         self.text_left(
-            (DUEL_HINT_CARD.x + 14.0, DUEL_HINT_CARD.y + 46.0),
-            11.0,
+            (DUEL_HINT_CARD.x + 14.0, DUEL_HINT_CARD.y + 48.0),
+            12.5,
             false,
-            "1P 移动：W A S D · 开火：空格 / Q",
+            "1P: WASD 移动 · 空格/Q 开火",
             TEXT_SECONDARY,
         );
         self.text_left(
-            (DUEL_HINT_CARD.x + 14.0, DUEL_HINT_CARD.y + 66.0),
-            11.0,
+            (DUEL_HINT_CARD.x + 14.0, DUEL_HINT_CARD.y + 70.0),
+            12.5,
             false,
-            "2P 移动：方向键 · 开火：M",
+            "2P: 方向键移动 · M 开火",
             TEXT_SECONDARY,
         );
         self.text_left(
-            (DUEL_HINT_CARD.x + 14.0, DUEL_HINT_CARD.y + 88.0),
-            11.0,
+            (DUEL_HINT_CARD.x + 14.0, DUEL_HINT_CARD.y + 92.0),
+            12.2,
             true,
-            "提示：右侧快捷栏随时一键重开/乱斗",
+            "右侧栏随时一键重开 / 乱斗",
             BLUE_4399,
         );
 
@@ -2637,7 +2638,7 @@ impl<'a> MenuPainter<'a> {
             ""
         };
         let status = format!("已选：{} · {rule_s}{maze_s}", state.duel_bot.name());
-        self.text_left((368.0, 460.0), 12.5, true, &status, TEXT_SECONDARY);
+        self.text_left((380.0, 460.0), 13.8, true, &status, TEXT_SECONDARY);
     }
 
     // ------------------------------------------------------------------------
@@ -2672,13 +2673,13 @@ impl<'a> MenuPainter<'a> {
             let can_del = state.multi_bot_slots.len() > 1;
             self.draw_small_btn(
                 MULTI_ADD_BTN,
-                "+ 加对手",
+                "+ 加人",
                 can_add,
                 state.hovered == Some(HitTarget::MultiAddBot),
             );
             self.draw_small_btn(
                 MULTI_DEL_BTN,
-                "- 删对手",
+                "- 删人",
                 can_del,
                 state.hovered == Some(HitTarget::MultiRemoveBot),
             );
@@ -2723,7 +2724,7 @@ impl<'a> MenuPainter<'a> {
             format!("{total_players}人")
         };
         self.rounded_box(MULTI_COUNT_PILL, 6.0, DARK_PILL, 255, DARK_PILL, 1.0);
-        self.text_centered(MULTI_COUNT_PILL.center(), 11.0, true, &count_text, CARD_WHITE);
+        self.text_centered(MULTI_COUNT_PILL.center(), 12.5, true, &count_text, CARD_WHITE);
 
         // Responsive Roster Grid (<=6: 3x2 spacious, 7..=12: 4x3 compact, 13..=16: 4x4 ultra-crisp)
         for slot_idx in 0..total_players {
@@ -2800,30 +2801,30 @@ impl<'a> MenuPainter<'a> {
                 } else {
                     "P1 · 玩家 1".to_string()
                 };
-                self.text_left((card.x + 27.0, card.y + 21.0), 12.5, true, &title, TEXT_PRIMARY);
+                self.text_left((card.x + 27.0, card.y + 21.0), 14.0, true, &title, TEXT_PRIMARY);
 
                 if state.multi_mode == MultiMode::CustomTeams {
                     let pill = multi_slot_team_pill(slot_idx, total_players);
                     self.rounded_box(pill, 5.0, role_bg, 255, if team_hovered { DARK_PILL } else { role_bg }, if team_hovered { 1.5 } else { 0.6 });
-                    self.text_centered(pill.center(), 10.5, true, role_text, role_fg);
+                    self.text_centered(pill.center(), 12.0, true, role_text, role_fg);
                 } else {
-                    self.draw_inline_badge(card.x + card.w - 66.0, card.y + 12.0, 56.0, 18.0, role_text, role_bg, role_fg);
+                    self.draw_inline_badge(card.x + card.w - 68.0, card.y + 11.0, 58.0, 20.0, role_text, role_bg, role_fg);
                 }
 
                 let sub = if let Some(b) = bot {
                     if state.multi_mode == MultiMode::CustomTeams {
-                        format!("{} · 点卡片切AI · 点队标换队", b.short_name())
+                        format!("{} · 点卡切AI · 点标换队", b.short_name())
                     } else {
-                        format!("{} · 点击切换对手", b.title())
+                        format!("{} · 点击切换", b.title())
                     }
                 } else if state.multi_mode == MultiMode::CustomTeams {
-                    "WASD 移动 · 点击右上队标切换阵营".to_string()
+                    "WASD 移动 · 点右上换队".to_string()
                 } else {
                     "WASD 移动 · 空格 / Q 开火".to_string()
                 };
                 self.text_left(
-                    (card.x + 12.0, card.y + 50.0),
-                    10.5,
+                    (card.x + 12.0, card.y + 51.0),
+                    12.0,
                     false,
                     &sub,
                     if is_p1 { RED_DARK } else { TEXT_SECONDARY },
@@ -2835,14 +2836,14 @@ impl<'a> MenuPainter<'a> {
                 } else {
                     "P1·玩家1".to_string()
                 };
-                self.text_left((card.x + 20.0, card.y + 16.0), 11.0, true, &title, TEXT_PRIMARY);
+                self.text_left((card.x + 20.0, card.y + 16.0), 12.5, true, &title, TEXT_PRIMARY);
 
                 if state.multi_mode == MultiMode::CustomTeams {
                     let pill = multi_slot_team_pill(slot_idx, total_players);
                     self.rounded_box(pill, 4.5, role_bg, 255, if team_hovered { DARK_PILL } else { role_bg }, if team_hovered { 1.4 } else { 0.5 });
-                    self.text_centered(pill.center(), 10.0, true, role_text, role_fg);
+                    self.text_centered(pill.center(), 11.5, true, role_text, role_fg);
                 } else {
-                    self.draw_inline_badge(card.x + card.w - 44.0, card.y + 7.0, 38.0, 16.0, if is_p1 { "主控" } else { "切AI" }, role_bg, role_fg);
+                    self.draw_inline_badge(card.x + card.w - 46.0, card.y + 6.0, 40.0, 18.0, if is_p1 { "主控" } else { "切AI" }, role_bg, role_fg);
                 }
                 let sub = if is_p1 {
                     "WASD + 空格主控"
@@ -2851,7 +2852,7 @@ impl<'a> MenuPainter<'a> {
                 } else {
                     "点击循环切换 AI"
                 };
-                self.text_left((card.x + 10.0, card.y + 36.0), 9.5, false, sub, TEXT_SECONDARY);
+                self.text_left((card.x + 10.0, card.y + 36.0), 11.0, false, sub, TEXT_SECONDARY);
             } else {
                 // 13..=16 ultra-crisp 1-row cards
                 let cy = card.center().1;
@@ -2861,18 +2862,18 @@ impl<'a> MenuPainter<'a> {
                 } else {
                     "P1 玩家1".to_string()
                 };
-                self.text_left((card.x + 19.0, cy), 10.8, true, &title, TEXT_PRIMARY);
+                self.text_left((card.x + 19.0, cy), 12.2, true, &title, TEXT_PRIMARY);
 
                 if state.multi_mode == MultiMode::CustomTeams {
                     let pill = multi_slot_team_pill(slot_idx, total_players);
                     self.rounded_box(pill, 4.5, role_bg, 255, if team_hovered { DARK_PILL } else { role_bg }, if team_hovered { 1.5 } else { 0.5 });
-                    self.text_centered(pill.center(), 10.0, true, role_text, role_fg);
+                    self.text_centered(pill.center(), 11.5, true, role_text, role_fg);
                 } else {
                     self.draw_inline_badge(
-                        card.x + card.w - 42.0,
-                        card.y + 9.0,
-                        36.0,
-                        18.0,
+                        card.x + card.w - 44.0,
+                        card.y + 8.0,
+                        38.0,
+                        20.0,
                         if is_p1 { "主控" } else { "切AI" },
                         role_bg,
                         role_fg,
@@ -2883,10 +2884,10 @@ impl<'a> MenuPainter<'a> {
 
         // Quick Presets Bar (2 clean rows of 4 buttons)
         self.rounded_box(MULTI_PRESET_BAR, 8.0, SURFACE_GRAY, 255, BORDER_LIGHT, 1.1);
-        self.text_left((30.0, 280.0), 11.0, true, "经典快捷:", TEXT_PRIMARY);
-        self.text_left((30.0, 308.0), 11.0, true, "分队/乱斗:", BLUE_4399);
+        self.text_left((28.0, 280.0), 12.5, true, "经典快捷:", TEXT_PRIMARY);
+        self.text_left((28.0, 308.0), 12.5, true, "分队/乱斗:", BLUE_4399);
         let preset_labels = [
-            "双人同屏 (2P本地)",
+            "双人同屏 (2P)",
             "4P全明星",
             "2v2巅峰",
             "3v3大地图",
@@ -2909,22 +2910,22 @@ impl<'a> MenuPainter<'a> {
                 (CARD_WHITE, BORDER_MED, TEXT_PRIMARY)
             };
             self.rounded_box(area, 5.5, bg, 255, border, 1.0);
-            self.text_centered(area.center(), 10.5, true, label, fg);
+            self.text_centered(area.center(), 12.0, true, label, fg);
         }
 
         // Sandbox Weapon / Equipment Test Strip
         self.rounded_box(SANDBOX_BAR, 8.0, SURFACE_GRAY, 255, BORDER_LIGHT, 1.1);
         self.text_left(
             (32.0, 346.0),
-            11.5,
+            13.0,
             true,
             "武器 / 装备实时测试 (立即赋予 P1)",
             TEXT_PRIMARY,
         );
         if let Some(ref fb) = state.sandbox_feedback {
-            self.text_right((726.0, 346.0), 11.0, true, fb, GREEN_OK);
+            self.text_right((726.0, 346.0), 12.5, true, fb, GREEN_OK);
         } else {
-            self.text_right((726.0, 346.0), 10.5, false, "点击任意按钮立即在当前战局生效", TEXT_SUBTLE);
+            self.text_right((726.0, 346.0), 12.0, false, "点击按钮立即在当前战局生效", TEXT_SUBTLE);
         }
 
         let sandbox_labels = [
@@ -2953,7 +2954,7 @@ impl<'a> MenuPainter<'a> {
             );
             self.text_centered(
                 area.center(),
-                11.5,
+                13.0,
                 true,
                 label,
                 if hovered { CARD_WHITE } else { base_fg },
@@ -3036,7 +3037,7 @@ impl<'a> MenuPainter<'a> {
                 }
             }
         };
-        self.text_left((366.0, 460.0), 11.5, true, &summary, summary_color);
+        self.text_left((378.0, 460.0), 13.0, true, &summary, summary_color);
     }
 
     // ------------------------------------------------------------------------
@@ -3047,7 +3048,7 @@ impl<'a> MenuPainter<'a> {
 
         // Left Card: Weapon Pool
         self.rounded_box(SET_LEFT_CARD, 9.0, SURFACE_GRAY, 255, BORDER_LIGHT, 1.1);
-        self.text_left((34.0, 90.0), 14.0, true, "特殊武器池", TEXT_PRIMARY);
+        self.text_left((34.0, 89.0), 16.0, true, "特殊武器池", TEXT_PRIMARY);
 
         let all_on = prefs.weapons.iter().all(|&e| e);
         let all_hover = state.hovered == Some(HitTarget::SettingAllWeapons);
@@ -3061,7 +3062,7 @@ impl<'a> MenuPainter<'a> {
         );
         self.text_centered(
             SET_ALL_WEAPONS.center(),
-            11.0,
+            12.5,
             true,
             if all_on { "全部关闭" } else { "全部开启" },
             if all_hover { CARD_WHITE } else { TEXT_PRIMARY },
@@ -3093,7 +3094,7 @@ impl<'a> MenuPainter<'a> {
             );
             self.text_left(
                 (area.x + 38.0, y),
-                12.5,
+                14.0,
                 enabled,
                 weapon.name(),
                 if enabled { TEXT_PRIMARY } else { TEXT_SUBTLE },
@@ -3106,7 +3107,7 @@ impl<'a> MenuPainter<'a> {
 
         // Right Card: Rules, Pacing & Display
         self.rounded_box(SET_RIGHT_CARD, 9.0, SURFACE_GRAY, 255, BORDER_LIGHT, 1.1);
-        self.text_left((338.0, 90.0), 14.0, true, "回合规则 · 帧率与音频", TEXT_PRIMARY);
+        self.text_left((338.0, 89.0), 16.0, true, "回合规则 · 帧率与音频", TEXT_PRIMARY);
 
         self.draw_stepper_row(
             SET_BULLETS_Y,
@@ -3123,7 +3124,7 @@ impl<'a> MenuPainter<'a> {
             state.hovered == Some(HitTarget::SettingCrates(1)),
         );
 
-        self.text_left((338.0, 192.0), 12.0, true, "箱子刷新间隔", TEXT_SECONDARY);
+        self.text_left((338.0, 191.0), 13.5, true, "箱子刷新间隔", TEXT_SECONDARY);
         for (idx, speed) in CrateSpawnSpeed::CHOICES.into_iter().enumerate() {
             let area = setting_crate_speed_pill(idx);
             let active = prefs.crate_spawn_speed == speed;
@@ -3149,7 +3150,7 @@ impl<'a> MenuPainter<'a> {
             state.hovered == Some(HitTarget::SettingRandomOpening),
         );
 
-        self.text_left((338.0, 292.0), 12.0, true, "渲染帧率 (Pacing)", TEXT_SECONDARY);
+        self.text_left((338.0, 291.0), 13.5, true, "渲染帧率 (Pacing)", TEXT_SECONDARY);
         let pacing_labels = ["Auto", "120Hz", "90Hz", "60Hz", "25Hz"];
         for (idx, label) in pacing_labels.into_iter().enumerate() {
             let area = setting_pacing_pill(idx);
@@ -3200,10 +3201,10 @@ impl<'a> MenuPainter<'a> {
             state.hovered == Some(HitTarget::SettingDefaults),
         );
         self.text_left(
-            (150.0, 463.0),
-            11.5,
+            (148.0, 463.0),
+            12.8,
             false,
-            "武器池、帧率与显示开关即时生效 · 弹数/箱子数下回合生效",
+            "武器池、帧率与开关即时生效 · 弹数/箱子数下回合生效",
             TEXT_SECONDARY,
         );
         self.draw_primary_cta(
@@ -3217,12 +3218,12 @@ impl<'a> MenuPainter<'a> {
     // Tab 4: 回放工坊
     // ------------------------------------------------------------------------
     fn draw_tab_replay(&mut self, state: &MenuOverlayState) {
-        self.text_left((20.0, 80.0), 16.0, true, "回放工坊 · 精选 .ttrep 录像", TEXT_PRIMARY);
+        self.text_left((20.0, 78.0), 18.0, true, "回放工坊 · 精选 .ttrep 录像", TEXT_PRIMARY);
         self.text_left(
             (20.0, 100.0),
-            11.5,
+            12.8,
             false,
-            "点击录像卡片立即播放 · 回放中支持 Space 暂停 / [ ] 倍速 / G 残局接管 / 点击进度条跳转",
+            "点击录像立即播放 · Space 暂停 · [ ] 倍速 · G 残局接管 · 点击进度条跳转",
             TEXT_SECONDARY,
         );
 
@@ -3244,7 +3245,7 @@ impl<'a> MenuPainter<'a> {
             );
             self.text_centered(
                 REPLAY_EXIT_BTN.center(),
-                11.5,
+                13.0,
                 true,
                 "退出回放",
                 if hover { CARD_WHITE } else { RED_4399 },
@@ -3255,15 +3256,15 @@ impl<'a> MenuPainter<'a> {
             let empty = Area::new(20.0, 124.0, 720.0, 180.0);
             self.rounded_box(empty, 9.0, SURFACE_GRAY, 255, BORDER_LIGHT, 1.2);
             self.text_centered(
-                (empty.center().0, empty.center().1 - 12.0),
-                14.5,
+                (empty.center().0, empty.center().1 - 14.0),
+                16.0,
                 true,
                 "未在 sample_replays/ 目录找到 .ttrep 回放文件",
                 TEXT_PRIMARY,
             );
             self.text_centered(
-                (empty.center().0, empty.center().1 + 14.0),
-                12.0,
+                (empty.center().0, empty.center().1 + 16.0),
+                13.5,
                 false,
                 "可将录像文件放入 sample_replays/ 后点击右上角「刷新列表」",
                 TEXT_SECONDARY,
@@ -3287,7 +3288,7 @@ impl<'a> MenuPainter<'a> {
                 self.rounded_box(area, 8.0, bg, 255, border, sw);
 
                 // Left REC badge
-                let rec = Area::new(area.x + 12.0, area.y + 15.0, 40.0, 22.0);
+                let rec = Area::new(area.x + 12.0, area.y + 14.0, 44.0, 24.0);
                 self.rounded_box(
                     rec,
                     5.0,
@@ -3296,24 +3297,24 @@ impl<'a> MenuPainter<'a> {
                     if is_playing { BLUE_4399 } else { RED_4399 },
                     0.8,
                 );
-                self.text_centered(rec.center(), 10.5, true, "REC", CARD_WHITE);
+                self.text_centered(rec.center(), 12.0, true, "REC", CARD_WHITE);
 
                 self.text_left(
-                    (area.x + 64.0, area.y + 20.0),
-                    13.5,
+                    (area.x + 68.0, area.y + 19.0),
+                    15.0,
                     true,
                     &entry.display_title,
                     TEXT_PRIMARY,
                 );
                 self.text_left(
-                    (area.x + 64.0, area.y + 38.0),
-                    11.0,
+                    (area.x + 68.0, area.y + 39.0),
+                    12.5,
                     false,
                     &format!("{}  ·  {}", entry.filename, entry.size_label()),
                     TEXT_SECONDARY,
                 );
 
-                let play_pill = Area::new(area.x + area.w - 92.0, area.y + 12.0, 80.0, 28.0);
+                let play_pill = Area::new(area.x + area.w - 94.0, area.y + 11.0, 82.0, 30.0);
                 self.rounded_box(
                     play_pill,
                     6.0,
@@ -3330,7 +3331,7 @@ impl<'a> MenuPainter<'a> {
                 );
                 self.text_centered(
                     play_pill.center(),
-                    12.0,
+                    13.5,
                     true,
                     if is_playing { "播放中" } else { "播放" },
                     CARD_WHITE,
@@ -3352,8 +3353,8 @@ impl<'a> MenuPainter<'a> {
             );
             if let Some(ref active) = state.runtime.active_replay_name {
                 self.text_left(
-                    (368.0, 460.0),
-                    12.0,
+                    (380.0, 460.0),
+                    13.5,
                     true,
                     &format!("当前正在播放：{active}"),
                     BLUE_4399,
@@ -3366,8 +3367,8 @@ impl<'a> MenuPainter<'a> {
                 state.hovered == Some(HitTarget::ResumeMatch),
             );
             self.text_left(
-                (224.0, 460.0),
-                12.0,
+                (232.0, 460.0),
+                13.5,
                 false,
                 &format!("共扫描到 {} 个 .ttrep 精选录像文件", state.replays.len()),
                 TEXT_SECONDARY,
@@ -3389,7 +3390,7 @@ impl<'a> MenuPainter<'a> {
             RED_DARK,
             1.2,
         );
-        self.text_centered(area.center(), 14.5, true, label, CARD_WHITE);
+        self.text_centered(area.center(), 16.0, true, label, CARD_WHITE);
     }
 
     fn draw_secondary_btn(&mut self, area: Area, label: &str, hovered: bool) {
@@ -3401,7 +3402,7 @@ impl<'a> MenuPainter<'a> {
             if hovered { BORDER_HOVER } else { BORDER_MED },
             1.2,
         );
-        self.text_centered(area.center(), 13.0, true, label, TEXT_PRIMARY);
+        self.text_centered(area.center(), 14.5, true, label, TEXT_PRIMARY);
     }
 
     fn draw_small_btn(&mut self, area: Area, label: &str, enabled: bool, hovered: bool) {
@@ -3413,7 +3414,7 @@ impl<'a> MenuPainter<'a> {
             (CARD_WHITE, BORDER_MED, TEXT_PRIMARY)
         };
         self.rounded_box(area, 6.0, bg, 255, border, 1.0);
-        self.text_centered(area.center(), 11.5, true, label, fg);
+        self.text_centered(area.center(), 13.0, true, label, fg);
     }
 
     fn draw_toggle_pill(
@@ -3432,7 +3433,7 @@ impl<'a> MenuPainter<'a> {
             (CARD_WHITE, BORDER_MED, TEXT_PRIMARY)
         };
         self.rounded_box(area, 6.0, bg, 255, border, 1.1);
-        self.text_centered(area.center(), 12.0, true, label, fg);
+        self.text_centered(area.center(), 13.2, true, label, fg);
     }
 
     fn draw_checkbox_pill(&mut self, area: Area, label: &str, checked: bool, hovered: bool) {
@@ -3446,7 +3447,7 @@ impl<'a> MenuPainter<'a> {
         self.rounded_box(area, 6.0, bg, 255, border, 1.1);
         let box_area = Area::new(area.x + 8.0, area.center().1 - 7.5, 15.0, 15.0);
         self.draw_checkbox(box_area, checked);
-        self.text_left((area.x + 29.0, area.center().1), 12.0, true, label, TEXT_PRIMARY);
+        self.text_left((area.x + 28.0, area.center().1), 13.2, true, label, TEXT_PRIMARY);
     }
 
     fn draw_inline_badge(
@@ -3461,7 +3462,7 @@ impl<'a> MenuPainter<'a> {
     ) {
         let area = Area::new(x, y, w, h);
         self.rounded_box(area, 4.0, bg, 255, bg, 0.5);
-        self.text_centered(area.center(), 10.0, true, label, fg);
+        self.text_centered(area.center(), 11.2, true, label, fg);
     }
 
     fn draw_stepper_row(
@@ -3472,11 +3473,11 @@ impl<'a> MenuPainter<'a> {
         hover_minus: bool,
         hover_plus: bool,
     ) {
-        self.text_left((338.0, y + 14.0), 12.5, true, label, TEXT_PRIMARY);
+        self.text_left((338.0, y + 14.0), 14.0, true, label, TEXT_PRIMARY);
         let minus = setting_stepper_btn(y, -1);
         let plus = setting_stepper_btn(y, 1);
         self.draw_small_btn(minus, "−", true, hover_minus);
-        self.text_centered((671.0, y + 14.0), 14.5, true, &value.to_string(), TEXT_PRIMARY);
+        self.text_centered((671.0, y + 14.0), 16.5, true, &value.to_string(), TEXT_PRIMARY);
         self.draw_small_btn(plus, "+", true, hover_plus);
     }
 
@@ -3489,7 +3490,7 @@ impl<'a> MenuPainter<'a> {
             if enabled { RED_SOFT_BORDER } else { BORDER_MED },
             1.0,
         );
-        self.text_left((area.x + 12.0, area.center().1), 12.0, true, label, TEXT_PRIMARY);
+        self.text_left((area.x + 12.0, area.center().1), 13.5, true, label, TEXT_PRIMARY);
         let sw = Area::new(area.x + area.w - 46.0, area.center().1 - 9.0, 36.0, 18.0);
         self.rounded_box(
             sw,

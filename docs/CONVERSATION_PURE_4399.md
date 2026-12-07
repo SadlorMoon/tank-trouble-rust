@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 4322 条步骤事件）
-> 完整无截断渲染：113 轮用户输入，833 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 4387 条步骤事件）
+> 完整无截断渲染：115 轮用户输入，854 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -6898,3 +6898,182 @@ Release 与 WASM 编译成功！正在重启本地服务、同步对话记录并
 ### Assistant #833 (2026-12-07T05:31:26Z)
 
 冒烟对局全部零报错通过（4 个 Bot 单帧均值 1.0–1.3 ms，持盾状态下能正常抢武器箱并跳过不可拾取的装备箱）。正在同步完整对话记录并推送 `main` 与 `sdk-blackbox`。
+
+### Assistant #834 (2026-12-07T05:31:55Z)
+
+`main`（`67e6b4f`）已推送完成，正在等待 `sdk-blackbox` 打包推送结束。
+
+### Assistant #835 (2026-12-07T05:32:04Z)
+
+`main`（`67e6b4f`）与 `sdk-blackbox`（`3ddf592`）均已推送；现在开始更新你电脑 `Desktop\tanktest` 里的完整源码仓库到最新 `main` 并重新编译本地全套程序，同时同步 `tank-sdk-blackbox`。
+
+### Assistant #836 (2026-12-07T05:32:45Z)
+
+正在你电脑 `Desktop\tanktest` 内拉取最新 `main` 与 `sdk-blackbox` 并编译 `tank_debug_app` / `tank_arena` / `tank_server`，等待远端编译完成。
+
+### Assistant #837 (2026-12-07T05:33:04Z)
+
+源码 `tank-trouble-rust`（`67e6b4f`）与 `tank-sdk-blackbox`（`3ddf592`）均已更新完成且原版贴图/音效完好无损；刚才 `rustc` 需要通过 `RUSTFLAGS="-C dlltool=..."` 指定 `dlltool-lld.cmd`，现在立即完成 Release 编译。
+
+### Assistant #838 (2026-12-07T05:33:31Z)
+
+远端正在用 `dlltool-lld.cmd` 编译最新版 `tank_debug_app` / `tank_arena` / `tank_server`，等待编译完成。
+
+### Assistant #839 (2026-12-07T05:34:16Z)
+
+远端全套 Release 程序（`tank_debug_app.exe`、`tank_arena.exe`、`tank_server.exe`）已在 49 秒内编译完成；接下来整理 `Desktop\tanktest` 目录（把历史评测文件归档到 `archive\`、生成中文目录说明和 4 个一键启动脚本），并为你打开最新版游戏主菜单窗口。
+
+### Assistant #840 (2026-12-07T05:35:00Z)
+
+刚才单次 PowerShell 编码命令超出了 Windows 命令行长度限制，改用 SFTP 直接写入说明文件和启动脚本，再完成归档与拉起主菜单。
+
+### Assistant #841 (2026-12-07T05:35:37Z)
+
+正在写入说明文件与启动脚本并拉起最新版游戏主菜单，等待远端结果返回。
+
+### Assistant #842 (2026-12-07T05:35:47Z)
+
+目录已整理完毕，刚才启动脚本文件名里的括号导致计划任务未能直接拉起程序；我顺手把括号改成下划线（避免 Windows 批处理路径踩坑）并立即为你打开新版游戏主菜单。
+
+### Assistant #843 (2026-12-07T05:36:15Z)
+
+正在拉起新版游戏主菜单窗口，等待启动确认。
+
+### Assistant #844 (2026-12-07T05:36:25Z)
+
+改用 PowerShell 原生 `New-ScheduledTaskAction -WorkingDirectory` 拉起新版游戏主菜单窗口。
+
+### Assistant #845 (2026-12-07T05:36:52Z)
+
+全部更新、整理与验证均已完成。
+
+### Assistant #846 (2026-12-07T05:37:03Z)
+
+全部搞定！你的电脑已经更新到最新 `main`、本地编译好了全套程序、`Desktop\tanktest` 也整理干净并打开了新版游戏主菜单窗口（`tank_debug_app.exe`，PID `40624`，自动加载 4399 原版贴图与音效）。
+
+---
+
+### 一、我写的 5 个 Python Bot 已全部适配最新规则
+排查后确实发现了几处旧版“乱斗全伤护盾 + 32 帧无敌期”和旧版刷箱的遗留问题，已全部在 [master_4399_bot.py](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/bots/master_4399_bot.py)、[rusher_4399_bot.py](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/bots/rusher_4399_bot.py)、[sniper_4399_bot.py](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/bots/sniper_4399_bot.py)、[trapper_4399_bot.py](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/bots/trapper_4399_bot.py) 和 [starter_4399_bot.py](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/bots/starter_4399_bot.py) 中修复并重新打包：
+- **精确适配 9 种道具箱拾取规则**：严格对齐 [crate_pickup.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/crate_pickup.rs#L319-L328)——持特武无装备时会顺手捡**护盾箱**；已经带护盾或蛮牛时不再傻追捡不起来的护盾/蛮牛箱，同时带护盾仍正常捡武器箱。
+- **纯原版护盾机制**：修正了“以为护盾能挡遥控/追踪/加特林/破片”的威胁权重和外圈避让逻辑；去掉了旧版针对“32 帧护盾无敌期”刻意拖慢射速的节拍限制（纯原版 2 发即破盾、第 3 发直接击杀）。
+- **团队防误伤修复**：破片弹二次引爆与普通弹射线校验改回保护**全部存活队友**（不再跳过持盾队友，避免破片直接炸死持盾队友或普通弹把队友护盾打碎）；`starter_4399_bot.py` 也补齐了 `team` 队友识别。
+- 已完成 `pack_builtin_bots.py` 打包、`tank_arena` 单测、实战冒烟（1v1、2v2 团队+护盾+刷箱全绿，单帧均值 `1.0–1.4 ms`），并同步完整对话推送至 `main`（`67e6b4f`）与 `sdk-blackbox`（`3ddf592`）。
+
+---
+
+### 二、你电脑 `Desktop\tanktest` 已全部更新并整理干净
+未删除你任何历史 Bot、回放或报告，整理后的结构如下（根目录附带了中文 `说明_README.txt`）：
+- **4 个一键启动脚本**（全部使用刚编译好的最新版 `tank-trouble-rust\target\release\tank_debug_app.exe` + 4399 原版贴图/音效）：
+  - `01_打开游戏主菜单_全模式.cmd` — 打开主菜单自由体验 1v1 / 2v2 / 乱斗 / 自定义团队 / 联机 / 回放（**已帮你打开在桌面上**）
+  - `02_2v3_Laika乱斗观战.cmd` — 红 2 Laika vs 蓝 3 Laika 乱斗
+  - `03_Master对决Laika_2v2乱斗.cmd` — 红（Master4399 + Sniper）vs 蓝（Laika × 2）2v2 乱斗
+  - `04_全明星4人混战_showmatch.cmd` — DSBot-v2 vs MMBot vs Master4399 vs Laika 4 人乱斗
+- **4 个清晰的文件夹**：
+  - `tank-trouble-rust\` — 完整源码仓库（已更新到最新 `main@67e6b4f` 并本地编译好 `tank_debug_app.exe` / `tank_arena.exe` / `tank_server.exe`，原版贴图/音效 `local_assets\` 完好保留）
+  - `tank-sdk-blackbox\` — 黑盒 SDK（已更新到 `3ddf592`）
+  - `showmatch\` — 第三方 Bot 表演赛专区（`dsbot.exe`、`dsbot_v2.exe`、`mmbot.exe`、表演赛脚本与 `replays\`）
+  - `archive\` — 历史评测归档（原散落在根目录的 `dsh_rerun\`、`dsh_rerun_cfg\`、`dlltool-lld.cmd` 全部完整归入此处）
+
+---
+
+### 三、如实回答：我的 Bot 算黑盒还是开卷？为什么 Python 能吊打 Rust？
+
+先说**最坦诚的结论**：**运行时 100% 是黑盒 SDK，但开发时确实带着“白盒引擎知识”的先天红利。**
+
+1. **运行时完全是黑盒 SDK，没有任何像 Laika 那样的“引擎特权”**：
+   - `Laika`（[crates/tank_ai](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/lib.rs)）是直接编译进 Rust 引擎内部的，拿的是 Rust 内存里的 `RenderSnapshot` 结构。
+   - 而我写的 `Master4399` / `Sniper` / `Rusher` / `Trapper`（打包进 `tank_arena` 后会在运行时拉起独立 Python 子进程）跟 DeepSeek / MiniMax 编译出来的 `dsbot.exe` / `mmbot.exe` **走的是完全一模一样的黑盒 JSON-Lines stdio 协议**（[protocol.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_arena/src/protocol.rs#L440-L447)）：每帧都要经由 `visible_for(Some(my_id))` 严格过滤（同样看不到敌方隐形地雷）、同样受每帧超时限制、完全接触不到任何 Rust 引擎代码或内部状态。
+2. **但开发阶段确实有“开卷知识”优势（白盒知识写黑盒 Bot）**：
+   - 因为整套 4399 Rust 物理引擎是我一点点复刻出来的，我从写第一行 Python 起就知道所有“反直觉的引擎暗坑”——比如 **坦克移动 `advance` 发生在子弹生成 `Bullet::fire` 之前**（开火帧按前进会把炮口撞进自己刚射出的子弹里自杀）、**追踪导弹精确盲飞 50 帧后按迷宫步数锁最近坦克**、**墙厚/车体碰撞半径/破片 40 发不反弹**等精确数值。
+   - 而在 `archive\dsh_rerun\BOT_REPORT.md` 里也能清楚看到，纯闭卷的其他模型光是为了试出“开火帧不能乱动会自杀”“墙端平头反射”“aftermath 还要继续躲弹”这几个物理坑，就花掉了大量迭代轮次。
+3. **为什么纯 Python 反而比别人写的 Rust 更快、更强？**
+   - **在这个游戏规模下，语言性能根本不是瓶颈，算法结构才是**：迷宫最大也就 `10x7` ~ `16x16`（不到 256 个格子），单帧超时预算有 50–120 ms。我的 Python Bot 用了**网格拓扑缓存 + O(1) 格内墙距判定 + 回合内 BFS 缓存 + 弹道 AABB 预剔除 + 破片 O(1) 方向剪枝**，在纯 Python 里单帧只要 **1.0–1.4 ms**；而我看 `BOT_REPORT.md` 里那个 Rust Bot 单帧反而要 **6.6 ms**（因为每帧做大量线段遍历和长步回追），用 Rust 反而慢了 4–5 倍。
+   - **战术维度差了整整一档**：
+     - **反弹狙击**：我的 Python Bot 用墙壁镜像虚像法（`2*wx - ex`）直接解析求出 1 跳 / 2 跳反弹精准射击角，隔墙就能狙杀；而很多参赛 Rust Bot 几乎只打直线 LOS。
+     - **10 种武器专项解法**：例如追踪弹精确推演 50 帧盲飞唤醒格确保 `我方步数 > 敌方步数`（几乎 0 自杀）、破片弹强制找隔墙掩体再引爆、地雷靠本地记忆 + 破片爆发消除记忆来防踩隐形雷、遥控导弹用 BFS 穿迷宫绕墙追踪并随时检测本体危险取消控弹——`BOT_REPORT.md` 里对手 10 武器体检仅 55 分，这就是拉开胜率的最大差距。
+     - **控制细节**：9 动作 20 帧前瞻避险 + 用“转向后 1 帧朝向 `ang1`”打分（消除 10°/tick 量化带来的来回抽搐）+ 专门的贴墙滑脱与卡角脱困状态机。
+
+所以总结起来就是：**同样走黑盒通道，但因为“懂 4399 全部物理细节 + 网格 O(1) 算法结构 + 完整 10 武器专项战术”，才出现了 1.3 ms 纯 Python 压着 6.6 ms Rust 打的效果。** 如果把我的这套思路原样翻成 Rust，差距只会更大（单帧能压到 `< 0.1 ms`）。
+
+## User #114 (2026-12-07T05:40:53Z)
+
+1桌面端菜单字太小2那这些物理细节要不要加入SDK呢，不加模型浪费一大堆额度，加了我怕智力太强的模型会作弊，影响公平，讨论下
+
+### Assistant #847 (2026-12-07T05:40:56Z)
+
+我先查看桌面端菜单的字体与排版字号设置（定位字太小的原因），同时核对当前黑盒 SDK 文档已经公开了哪些信息，方便接下来和你准确讨论。
+
+### Assistant #848 (2026-12-07T05:41:29Z)
+
+### 1. 桌面端菜单字太小：已定位原因，随时可改
+查了 [menus.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/menus.rs#L2125-L2136) 和文字渲染区，字小是两个原因叠加导致的：
+- **弹窗整体缩放上限锁死太低**：弹窗基准尺寸 `760×540`，但自适应缩放被 `clamp(0.55, 1.15)` 封顶在 `1.15×`（右侧栏也封顶在 `1.22×`），在 1080p/2K 或放大窗口里菜单只占中间很小一块。
+- **正文基础字号偏小**：卡片说明、按钮、提示语大量使用 `10.5–12.0 px`（[menus.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/menus.rs#L2482-L2588)），对中文字体（尤其是矢量轮廓渲染）来说明显偏小偏挤。
+
+**建议改法**：
+1. 放开弹窗缩放上限 `1.15 → 1.75`、右侧快捷栏 `1.22 → 1.65`（同时加大默认窗口尺寸或按屏幕比例撑满更舒服的区域）。
+2. 把菜单内部基础字号整体抬高一档（正文/说明 `11 → 13.5`、标签/副标题 `12 → 14.5`、主标题 `16 → 19`、右侧栏 `12 → 14.5`），同步微调卡片与行高防截断。
+
+---
+
+### 2. 物理细节要不要写进黑盒 SDK？我的观点与建议
+
+我觉得核心在于**把「客观游戏规则（物理规格书）」和「高阶解题思路（算法剧透）」彻底分开**：
+
+#### ① 客观物理规则：应该写清楚、且必须修掉过时误导（不算作弊，反而是公平前提）
+- **当前 SDK 文档其实已经写了大部分参数**（[BOT_SDK_4399_指南.md](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/docs/BOT_SDK_4399_指南.md#L81-L144) 里已经公开了 25Hz、速度、角速度、上升沿开火、地雷隐身、10 种武器基础参数）。
+- **但现在有两个很伤公平的问题**：
+  1. **文档里残留了已经作废的旧规则**：比如第 243、300、307 行还写着 `brawl_shield` 全伤护盾、“有护盾就能近身引爆破片/顶加特林”——新版本早就改成纯 4399 护盾（只弹普通弹、无无敌帧）了，不改会直接把老实读文档的模型坑死。
+  2. **漏掉了几个“不写就要花大把 token 盲测踩坑”的纯客观规则**：
+     - 帧内执行顺序：先坦克移动 `advance`，再处理 `fire` 生成炮弹（开火帧按前进容易炮口撞进自己子弹）。
+     - 墙体碰撞形状：薄矩形平头墙段，不是圆角端帽。
+     - `aftermath` 阶段规则：击杀最后一名敌人后的 4 秒结算期里，残余弹幕/地雷依然致命。
+     - 9 种道具箱拾取互斥规则（护盾可与特武叠加、蛮牛需空手普通弹且无装备）与第一波公平等距刷箱。
+- **为什么补齐这些不会让强模型“作弊”？**
+  - 就像棋类比赛发官方规则书：不写规则书，真正强且额度足的模型也能写脚本花钱逆向试出来，只是白烧一大堆额度；反而写清楚客观物理规格后，所有模型都在**同一条起跑线**上比拼真正的算法设计、搜索能力和工程质量。
+
+#### ② 高阶算法思路：反而应该从 SDK 里“删减/克制”（这才是真正会拉平智商差距的东西）
+- 现在的 [BOT_SDK_4399_指南.md](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/docs/BOT_SDK_4399_指南.md#L294-L343) 第 4 节“正确决策逻辑”和第 5 节“常见优化方向”其实写得有点太保姆级了（直接告诉选手用 `my_aimer`、用网格 BFS、用 20 帧前瞻评估 9 动作、用滞回死区、用本地内存记地雷）。
+- 如果你希望比赛真正**测出不同模型的智商上限和自主架构能力**，建议反过来做：
+  - **客观规则写全、写准**：坐标系、帧序、墙体几何、协议字段、10 武器与 9 道具箱的纯客观机制表（零误导、零暗坑）。
+  - **策略剧透全部拿掉（或只留极简协议防踩坑提示，如上升沿与加特林长按）**：不教它怎么做反弹狙击、不教它怎么做 9 动作 20 帧推演、不教它怎么算追踪弹 50 帧唤醒格、不教它怎么记忆地雷——这些全留给模型自己思考和进化。
+
+#### ③ 真正的防作弊靠“评测隔离”，不是靠“藏物理规则”
+只要坚持现有的黑盒防线——**不暴露引擎源码、`visible_for` 严控隐形雷、stdio 超时裁决、最终排位赛使用模型没见过的隐藏随机种子 + 正反换边镜像对局**——哪怕给再强的模型看完整的客观物理规格书，它能打多高完全靠真本事，既省额度又绝对公平。
+
+---
+
+你怎么看？如果你同意这套方向，我可以一次性把：
+1. **桌面端菜单字体放大 + 排版调优**（并同步重新编译更新你电脑 `Desktop\tanktest`）；
+2. **SDK 文档重构**（按你选的档位：**A. 纯客观物理规格书 + 去掉算法剧透**，或 **B. 补全并修正客观物理规则 + 保留现有入门提示**）
+
+一起做完推送并部署到你电脑。
+
+## User #115 (2026-12-07T05:45:48Z)
+
+你先做1，2慢慢调，我还是觉得你给的太多了，而且后面我要更新游戏肯定还要重写sdk的慢慢来吧
+
+### Assistant #849 (2026-12-07T05:45:51Z)
+
+明白，那我先专心把桌面端菜单和右侧快捷栏的字号与排版放大调清晰，SDK 文档先不动。我先完整核对 `menus.rs` 里的弹窗布局与各标签页字号参数，避免放大后文字溢出或按钮错位。
+
+### Assistant #850 (2026-12-07T05:46:17Z)
+
+已定位到根本原因：桌面端启用了 Per-Monitor V2 物理像素渲染（在 2K/4K 屏上分辨率很高），但弹窗缩放被 `clamp(0.55, 1.15)` 封死（右侧栏也封死在 `1.22`），再加上内部正文基础字号只有 `10.5–12.0 px`，导致中文字体显得非常小。我现在同步放开高分屏自适应缩放上限，并整体抬高 4 个标签页与右侧快捷栏的基础字号与按钮间距。
+
+### Assistant #851 (2026-12-07T05:49:32Z)
+
+`menus.rs` 缩放上限和全标签页基础字号已调整完毕，现在执行 `tank_debug_app` 单元测试与本地 Release 编译。
+
+### Assistant #852 (2026-12-07T05:50:02Z)
+
+本地正在运行 `tank_debug_app` 单元测试与 Release 编译，等待返回结果。
+
+### Assistant #853 (2026-12-07T05:52:22Z)
+
+测试（95 + 27 项全部通过）与 Release 编译均已成功！我顺手先确认菜单渲染预览图，无溢出无遮挡后立即同步对话、推送代码并更新你电脑上的程序。
+
+### Assistant #854 (2026-12-07T05:53:09Z)
+
+两张渲染预览图已视觉核验完毕：弹窗与右侧快捷栏字号放大清晰、各按钮和卡片零溢出零重叠！现在同步完整对话并推送 `main` 与 `sdk-blackbox`。
