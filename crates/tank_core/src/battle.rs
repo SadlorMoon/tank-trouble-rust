@@ -644,7 +644,7 @@ impl Battle {
         )?;
         let tanks = Self::spawn_tanks(&maze, &spawns)?;
         self.special = SpecialWeapons::new(tanks.len());
-        self.crates.reset_round(&maze, &tanks);
+        self.crates.reset_round(&maze, &tanks, &mut self.rng);
         self.maze = maze;
         self.tanks = tanks;
         self.bullets.clear();
@@ -755,6 +755,11 @@ impl Battle {
 
     pub fn crate_settings(&self) -> CrateSettings {
         self.crates.settings()
+    }
+
+    /// 当前回合是否已经触发过第一波公平等距刷箱。
+    pub fn first_crate_wave_done(&self) -> bool {
+        self.crates.first_wave_done()
     }
 
     /// 设置之后生成的箱子奖池。过滤普通弹，合并重复项，按固定列表顺序均匀抽取。

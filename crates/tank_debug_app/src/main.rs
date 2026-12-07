@@ -504,6 +504,7 @@ fn parse_custom_teams(spec: &str) -> Option<Vec<u8>> {
 
 struct RoundRules {
     randomized: bool,
+    wave1_seen: bool,
     next_crate_tick: u64,
 }
 
@@ -511,44 +512,40 @@ impl RoundRules {
     fn new(_seed: u64) -> Self {
         Self {
             randomized: false,
+            wave1_seen: false,
             next_crate_tick: 0,
-        }
-    }
-
-    fn spawn_initial_crates(battle: &mut Battle) {
-        let target = battle.crate_settings().max_crates().min(2);
-        let mut spawned = 0usize;
-        for _ in 0..8 {
-            if spawned >= target {
-                break;
-            }
-            if battle.debug_spawn_crate() {
-                spawned += 1;
-            }
         }
     }
 
     fn start_round(&mut self, battle: &mut Battle) {
         battle.set_brawl_shield(self.randomized);
-        self.next_crate_tick = battle.tick();
-        if !self.randomized {
-            return;
-        }
-        // 高频刷箱乱斗：普通开局（不发初始特殊武器/护盾，避免开局互秒），改为开局刷箱 + 高频补箱。
-        Self::spawn_initial_crates(battle);
+        self.wave1_seen = battle.first_crate_wave_done();
         self.next_crate_tick = battle.tick() + EXTRA_CRATE_INTERVAL;
     }
 
     fn activate_mid_round(&mut self, battle: &mut Battle) {
         battle.set_brawl_shield(true);
-        if !battle.phase().frozen() {
-            Self::spawn_initial_crates(battle);
+        self.wave1_seen = battle.first_crate_wave_done();
+        if !battle.phase().frozen() && self.wave1_seen {
+            let _ = battle.debug_spawn_crate();
         }
         self.next_crate_tick = battle.tick() + EXTRA_CRATE_INTERVAL;
     }
 
     fn spawn_crate_if_due(&mut self, battle: &mut Battle) {
-        if self.randomized && !battle.phase().frozen() && battle.tick() >= self.next_crate_tick {
+        if !self.randomized || battle.phase().frozen() {
+            return;
+        }
+        if !battle.first_crate_wave_done() {
+            self.wave1_seen = false;
+            return;
+        }
+        if !self.wave1_seen {
+            self.wave1_seen = true;
+            self.next_crate_tick = battle.tick() + EXTRA_CRATE_INTERVAL;
+            return;
+        }
+        if battle.tick() >= self.next_crate_tick {
             battle.debug_spawn_crate();
             self.next_crate_tick = battle.tick() + EXTRA_CRATE_INTERVAL;
         }
@@ -1766,10 +1763,7 @@ fn run_cricket(launch: LaunchConfig, default_seed: u64) -> Result<(), Box<dyn Er
 
     let names = launch.cricket_names();
     let settings = BattleSettings::default();
-    let crate_settings = CrateSettings::new(
-        if launch.brawl { 5 } else { 4 },
-        if launch.brawl { 0.45 } else { 0.75 },
-    );
+    let crate_settings = CrateSettings::new(if launch.brawl { 5 } else { 4 }, 1.0);
     let options = settings.with_crates(crate_settings);
     let mut round_seed = launch.seed.unwrap_or(default_seed);
     let (mut active_fixed_maze, mut spread_spawns, team_2v2) =
@@ -3302,15 +3296,14 @@ mod tests {
                 assert_eq!(tank.weapon(), WeaponKind::Bullet);
             }
         }
-        assert_eq!(battle.snapshot().crates().len(), 2);
-        for tick in 1..=EXTRA_CRATE_INTERVAL {
+        assert!(battle.snapshot().crates().is_empty());
+        // 第一波前不提前补箱，严格等待原版刷箱时间
+        for _ in 1..=EXTRA_CRATE_INTERVAL {
             battle.step(&[Default::default(); 2]).unwrap();
             rules.spawn_crate_if_due(&mut battle);
-            assert_eq!(
-                battle.snapshot().crates().len(),
-                2 + usize::from(tick == EXTRA_CRATE_INTERVAL)
-            );
         }
+        assert!(!battle.first_crate_wave_done());
+        assert!(battle.snapshot().crates().is_empty());
         rules.randomized = false;
         battle.restart_round().unwrap();
         rules.start_round(&mut battle);
@@ -3379,7 +3372,6 @@ mod tests {
             Battle::new_random_round_with_options(4, options, None, 0x4399).unwrap();
         let mut rules = RoundRules::new(0x4399_u64.rotate_left(1));
         rules.randomized = true;
-        let mut rounds_with_two_crates = 0usize;
         for round in 0..24 {
             if round > 0 {
                 battle.restart_round().unwrap();
@@ -3399,30 +3391,42 @@ mod tests {
                     "Brawl mode uses normal Bullet start with high-rate crates"
                 );
             }
-            if battle.snapshot().crates().len() == 2 {
-                rounds_with_two_crates += 1;
-            }
+            assert!(
+                battle.snapshot().crates().is_empty(),
+                "Brawl mode waits for original first-wave timer instead of tick-0 spawn-kill crates"
+            );
         }
-        assert!(rounds_with_two_crates >= 16);
 
-        // On a standard 11x7 arena, Brawl always drops 2 initial crates and continues every 50 ticks.
+        // On a standard 11x7 arena, wave 1 triggers naturally on original 4399 timing (350..550 ticks)
+        // with fair equidistant crates scaled by alive count, then Brawl continues extra drops.
         let mut standard = Battle::new_random_round_with_options(
             4,
-            options,
+            BattleSettings::default().with_crates(CrateSettings::new(5, 1.0)),
             Some(MazeOptions::default()),
             0x4399,
         )
         .unwrap();
         rules.start_round(&mut standard);
-        assert_eq!(standard.snapshot().crates().len(), 2);
-        for tick in 1..=EXTRA_CRATE_INTERVAL {
+        assert!(standard.snapshot().crates().is_empty());
+        let mut wave1_tick = None;
+        for tick in 1..=600 {
             standard.step(&[TankInput::default(); 4]).unwrap();
             rules.spawn_crate_if_due(&mut standard);
-            assert_eq!(
-                standard.snapshot().crates().len(),
-                2 + usize::from(tick == EXTRA_CRATE_INTERVAL)
-            );
+            if standard.first_crate_wave_done() && wave1_tick.is_none() {
+                wave1_tick = Some(tick);
+                assert!(
+                    (350..=550).contains(&tick),
+                    "first wave must trigger within original 4399 timing window, got tick {tick}"
+                );
+                assert_eq!(
+                    standard.snapshot().crates().len(),
+                    2,
+                    "4 alive tanks must spawn 2 fair equidistant crates on wave 1"
+                );
+                break;
+            }
         }
+        assert!(wave1_tick.is_some(), "first wave must trigger within 600 ticks");
     }
 
     #[test]

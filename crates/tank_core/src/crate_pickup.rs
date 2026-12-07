@@ -135,6 +135,7 @@ impl CratePickup {
 pub(crate) struct CrateSystem {
     settings: CrateSettings,
     timer: f64,
+    first_wave_done: bool,
     reachable: Vec<Cell>,
     boxes: Vec<CratePickup>,
     enabled: Vec<WeaponKind>,
@@ -146,6 +147,7 @@ impl CrateSystem {
         let Self {
             settings,
             timer,
+            first_wave_done,
             reachable,
             boxes,
             enabled,
@@ -153,6 +155,7 @@ impl CrateSystem {
         } = self;
         w.write_crate_settings(*settings);
         w.write_f64(*timer);
+        w.write_bool(*first_wave_done);
         w.write_u32(reachable.len() as u32);
         for &cell in reachable {
             w.write_cell(cell);
@@ -185,6 +188,7 @@ impl CrateSystem {
     pub(crate) fn decode_state(r: &mut crate::state_codec::BinReader<'_>) -> Result<Self, String> {
         let settings = r.read_crate_settings()?;
         let timer = r.read_f64()?;
+        let first_wave_done = r.read_bool()?;
         let r_len = r.read_len(4096)?;
         let mut reachable = Vec::with_capacity(r_len);
         for _ in 0..r_len {
@@ -221,6 +225,7 @@ impl CrateSystem {
         Ok(Self {
             settings,
             timer,
+            first_wave_done,
             reachable,
             boxes,
             enabled,
@@ -236,13 +241,14 @@ impl CrateSystem {
     ) -> Self {
         let mut system = Self {
             settings,
-            timer: Self::base_delay(rng) * settings.spawn_interval_multiplier(),
+            timer: 0.0,
+            first_wave_done: false,
             reachable: Vec::new(),
             boxes: Vec::new(),
             enabled: WeaponKind::IMPLEMENTED_SPECIALS.to_vec(),
             enabled_equipment: DEFAULT_CRATE_EQUIPMENT.to_vec(),
         };
-        system.reset_round(maze, tanks);
+        system.reset_round(maze, tanks, rng);
         system
     }
 
@@ -250,8 +256,14 @@ impl CrateSystem {
         self.settings
     }
 
-    pub(crate) fn reset_round(&mut self, maze: &Maze, tanks: &[Tank]) {
+    pub(crate) fn first_wave_done(&self) -> bool {
+        self.first_wave_done
+    }
+
+    pub(crate) fn reset_round(&mut self, maze: &Maze, tanks: &[Tank], rng: &mut impl GameRng) {
         self.clear();
+        self.first_wave_done = false;
+        self.timer = Self::base_delay(rng) * self.settings.spawn_interval_multiplier();
         self.reachable = tanks
             .first()
             .and_then(|tank| maze.cell_at(tank.pose().position))
@@ -337,8 +349,135 @@ impl CrateSystem {
             self.timer = (Self::base_delay(rng)
                 + CRATESPAWNMAZESIZESCALE / self.reachable.len().max(1) as f64)
                 * self.settings.spawn_interval_multiplier();
-            self.try_spawn(maze, tanks, rng);
+            if !self.first_wave_done {
+                self.first_wave_done = true;
+                self.try_spawn_fair_first_wave(maze, tanks, rng);
+            } else {
+                self.try_spawn(maze, tanks, rng);
+            }
         }
+    }
+
+    fn roll_reward(&self, rng: &mut impl GameRng) -> Option<CrateReward> {
+        let pool_len = self.enabled.len() + self.enabled_equipment.len();
+        if pool_len == 0 {
+            return None;
+        }
+        let pick = rng.rand_int(pool_len as u32) as usize;
+        Some(if let Some(&weapon) = self.enabled.get(pick) {
+            CrateReward::Weapon(weapon)
+        } else {
+            CrateReward::Equipment(self.enabled_equipment[pick - self.enabled.len()])
+        })
+    }
+
+    /// 第一波公平等距刷箱：按场上当前剩余存活人数刷出 `ceil(存活数 / 2)` 个箱子（受上限约束），
+    /// 每个箱子选在到场上所有存活坦克迷宫最短路径距离最相等的格子；之后所有波次恢复原版随机刷箱。
+    fn try_spawn_fair_first_wave(
+        &mut self,
+        maze: &Maze,
+        tanks: &[Tank],
+        rng: &mut impl GameRng,
+    ) -> bool {
+        let cap = self.settings.max_crates();
+        if self.boxes.len() >= cap || self.reachable.is_empty() {
+            return false;
+        }
+        let alive_cells: Vec<Cell> = tanks
+            .iter()
+            .filter(|tank| tank.is_alive())
+            .filter_map(|tank| maze.cell_at(tank.pose().position))
+            .collect();
+        if alive_cells.len() <= 1 {
+            return self.try_spawn(maze, tanks, rng);
+        }
+        let desired = ((alive_cells.len() + 1) / 2).min(cap.saturating_sub(self.boxes.len()));
+        if desired == 0 {
+            return false;
+        }
+        let fields: Vec<_> = alive_cells
+            .iter()
+            .filter_map(|&c| maze.distances_from(c))
+            .collect();
+        if fields.is_empty() {
+            return self.try_spawn(maze, tanks, rng);
+        }
+
+        // 为每个可达候选格计算到全部存活坦克的迷宫距离极差（越小越等距）与均方差
+        let mut candidates: Vec<(bool, f64, f64, f64, Cell)> = Vec::new();
+        for &cell in &self.reachable {
+            if self.boxes.iter().any(|item| item.cell == cell)
+                || alive_cells.iter().any(|&tc| tc == cell)
+            {
+                continue;
+            }
+            let mut min_d = f64::INFINITY;
+            let mut max_d = 0.0_f64;
+            let mut sum_d = 0.0_f64;
+            let mut valid = true;
+            let mut dists = [0.0_f64; crate::MAX_TANKS];
+            let count = fields.len().min(crate::MAX_TANKS);
+            for (idx, field) in fields.iter().take(count).enumerate() {
+                let Some(d) = field.distance_to(cell) else {
+                    valid = false;
+                    break;
+                };
+                dists[idx] = d;
+                min_d = min_d.min(d);
+                max_d = max_d.max(d);
+                sum_d += d;
+            }
+            if !valid {
+                continue;
+            }
+            let mean_d = sum_d / count as f64;
+            let abs_dev: f64 = dists[..count].iter().map(|d| (d - mean_d).abs()).sum::<f64>()
+                / count as f64;
+            let spread = max_d - min_d;
+            let too_close = alive_cells
+                .iter()
+                .any(|&tc| cell.x.abs_diff(tc.x) + cell.y.abs_diff(tc.y) <= 1);
+            candidates.push((too_close, spread, abs_dev, mean_d, cell));
+        }
+
+        candidates.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then_with(|| a.2.total_cmp(&b.2))
+                .then_with(|| a.3.total_cmp(&b.3))
+                .then_with(|| a.4.x.cmp(&b.4.x))
+                .then_with(|| a.4.y.cmp(&b.4.y))
+        });
+
+        let mut spawned = 0usize;
+        let mut chosen: Vec<Cell> = Vec::with_capacity(desired);
+        // 优先挑选彼此不相邻的等距格，若格子紧张再放宽相邻限制
+        for allow_adjacent in [false, true] {
+            for &(_, _, _, _, cell) in &candidates {
+                if spawned >= desired {
+                    break;
+                }
+                if chosen.contains(&cell) {
+                    continue;
+                }
+                if !allow_adjacent
+                    && chosen
+                        .iter()
+                        .any(|&c| cell.x.abs_diff(c.x) + cell.y.abs_diff(c.y) <= 1)
+                {
+                    continue;
+                }
+                let Some(reward) = self.roll_reward(rng) else {
+                    return spawned > 0;
+                };
+                let angle_deg = rng.rand_01() * 90.0 - 45.0;
+                self.boxes
+                    .push(CratePickup::new(cell, maze, angle_deg, reward));
+                chosen.push(cell);
+                spawned += 1;
+            }
+        }
+        spawned > 0
     }
 
     pub(crate) fn try_spawn(
@@ -588,5 +727,62 @@ mod tests {
         ));
         system.advance(&maze, &mut tanks);
         assert_eq!(system.boxes.len(), 1, "ElToro tank must not pick up Shield");
+    }
+
+    #[test]
+    fn first_wave_spawns_equidistant_crates_scaled_by_alive_count_then_falls_back_to_original() {
+        // 7x1 straight corridor: Tank 0 at (0,0), Tank 1 at (6,0) -> exact equidistant cell is (3,0)!
+        let edges: Vec<_> = (1..7)
+            .map(|x| (Cell::new(x - 1, 0), Cell::new(x, 0)))
+            .collect();
+        let maze = Maze::from_passages(7, 1, &edges).unwrap();
+        let t0 = Tank::new(0, TankPose::new(maze.cell_center(Cell::new(0, 0)).unwrap(), 0.0), maze.scale());
+        let t1 = Tank::new(1, TankPose::new(maze.cell_center(Cell::new(6, 0)).unwrap(), 0.0), maze.scale());
+        let tanks = [t0, t1];
+        let mut rng = SplitMix64::new(4399);
+        let mut system = CrateSystem::new(&maze, &tanks, CrateSettings::new(5, 1.0), &mut rng);
+        assert!(!system.first_wave_done());
+        system.timer = 1.0;
+        system.advance_spawn_timer(&maze, &tanks, &mut rng);
+        assert!(system.first_wave_done());
+        assert_eq!(system.boxes.len(), 1, "2 alive tanks -> 1 equidistant crate on wave 1");
+        assert_eq!(
+            system.boxes[0].cell,
+            Cell::new(3, 0),
+            "first wave crate must land on the exact equidistant midpoint (3,0)"
+        );
+
+        // 5 alive tanks on an open 7x3 grid -> ceil(5/2) = 3 crates on wave 1!
+        let mut grid_edges = Vec::new();
+        for y in 0..3 {
+            for x in 0..7 {
+                if x + 1 < 7 {
+                    grid_edges.push((Cell::new(x, y), Cell::new(x + 1, y)));
+                }
+                if y + 1 < 3 {
+                    grid_edges.push((Cell::new(x, y), Cell::new(x, y + 1)));
+                }
+            }
+        }
+        let maze5 = Maze::from_passages(7, 3, &grid_edges).unwrap();
+        let pos = |x, y| maze5.cell_center(Cell::new(x, y)).unwrap();
+        let tanks5 = [
+            Tank::new(0, TankPose::new(pos(0, 0), 0.0), maze5.scale()),
+            Tank::new(1, TankPose::new(pos(0, 2), 0.0), maze5.scale()),
+            Tank::new(2, TankPose::new(pos(6, 0), 0.0), maze5.scale()),
+            Tank::new(3, TankPose::new(pos(6, 2), 0.0), maze5.scale()),
+            Tank::new(4, TankPose::new(pos(6, 1), 0.0), maze5.scale()),
+        ];
+        let mut system5 = CrateSystem::new(&maze5, &tanks5, CrateSettings::new(5, 1.0), &mut rng);
+        system5.timer = 1.0;
+        system5.advance_spawn_timer(&maze5, &tanks5, &mut rng);
+        assert_eq!(system5.boxes.len(), 3, "5 alive tanks -> 3 equidistant crates on wave 1");
+        for item in &system5.boxes {
+            assert!(
+                (2..=4).contains(&item.cell.x),
+                "equidistant crates for left vs right 2v3 should cluster near the middle columns, got {:?}",
+                item.cell
+            );
+        }
     }
 }

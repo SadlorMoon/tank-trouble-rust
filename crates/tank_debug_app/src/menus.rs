@@ -358,10 +358,8 @@ impl GamePreferences {
 
     pub fn crate_settings(&self, brawl_override: bool) -> CrateSettings {
         if brawl_override {
-            CrateSettings::new(
-                usize::from(self.max_crates.max(5)),
-                self.crate_spawn_speed.delay_multiplier().min(0.45),
-            )
+            // 第一波严格保持原版 1.0x 时间触发（避免开局抢箱互秒），第一波后再按更高上限补箱。
+            CrateSettings::new(usize::from(self.max_crates.max(5)), 1.0)
         } else {
             CrateSettings::new(
                 usize::from(self.max_crates),

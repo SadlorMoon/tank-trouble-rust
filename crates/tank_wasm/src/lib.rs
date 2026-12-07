@@ -1009,8 +1009,8 @@ mod tests {
         let brawl_snap = read_out_str();
         assert_all_tanks_brawl_equipped(&brawl_snap, 3);
         assert!(
-            !brawl_snap.contains("\"crates\":[]"),
-            "brawl enable should spawn an initial crate: {brawl_snap}"
+            brawl_snap.contains("\"crates\":[]"),
+            "brawl enable waits for original first-wave timer instead of tick-0 crates: {brawl_snap}"
         );
 
         // Manual crate spawn export works and updates snapshot
@@ -1032,7 +1032,7 @@ mod tests {
         let restarted = read_out_str();
         assert!(restarted.contains("\"round\":2"));
         assert_all_tanks_brawl_equipped(&restarted, 3);
-        assert!(!restarted.contains("\"crates\":[]"));
+        assert!(restarted.contains("\"crates\":[]"));
 
         // Preserves brawl mode across preset switch (e.g. 3-Laika spectator)
         assert_eq!(local_new(0x4399_31A1, 3, 0b111), 1);

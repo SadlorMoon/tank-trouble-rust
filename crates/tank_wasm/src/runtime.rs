@@ -178,6 +178,7 @@ impl Engine {
             }
         } else if local.brawl_mode
             && local.battle.phase() == RoundPhase::Playing
+            && local.battle.first_crate_wave_done()
             && local.battle.tick() >= local.next_brawl_crate_tick
         {
             let _ = local.battle.debug_spawn_crate();
@@ -919,17 +920,7 @@ struct LocalSession {
 
 impl LocalSession {
     fn apply_brawl_loadout(&mut self) {
-        // 高频刷箱乱斗：普通开局（不发初始特殊武器/护盾），改为开局直接刷 2 个箱子 + 定时高频补箱。
-        let target = self.battle.crate_settings().max_crates().min(2);
-        let mut spawned = 0usize;
-        for _ in 0..8 {
-            if spawned >= target {
-                break;
-            }
-            if self.battle.debug_spawn_crate() {
-                spawned += 1;
-            }
-        }
+        // 第一波严格等待原版 4399 计时器触发公平等距刷箱，开局不提前刷箱。
         self.next_brawl_crate_tick = self
             .battle
             .tick()

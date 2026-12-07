@@ -1093,8 +1093,8 @@ async fn unified_single_port_serves_http_and_ws_with_online_modes() {
         "online brawl mode does not grant starting shields (crates drop shields naturally)"
     );
     assert!(
-        !render_snap.crates().is_empty(),
-        "online brawl mode must spawn initial crates at round start"
+        render_snap.crates().is_empty(),
+        "online brawl mode waits for original first-wave timer instead of tick-0 spawn-kill crates"
     );
 
     client.close().await;

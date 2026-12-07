@@ -1451,6 +1451,7 @@ impl Room {
                 active.apply_brawl_loadout();
                 broadcast_snapshot = true;
             } else if active.battle.phase() == RoundPhase::Playing
+                && active.battle.first_crate_wave_done()
                 && new_tick >= active.next_brawl_crate_tick
             {
                 if active.battle.debug_spawn_crate() {
@@ -1585,18 +1586,8 @@ fn spawn_server_bot(
     }
 }
 
-fn apply_brawl_round_loadout(battle: &mut Battle) {
-    // 高频刷箱乱斗：普通开局（不发初始特殊武器/护盾），改为开局直接刷 2 个道具箱 + 定时高频补箱。
-    let target = battle.crate_settings().max_crates().min(2);
-    let mut spawned = 0usize;
-    for _ in 0..8 {
-        if spawned >= target {
-            break;
-        }
-        if battle.debug_spawn_crate() {
-            spawned += 1;
-        }
-    }
+fn apply_brawl_round_loadout(_battle: &mut Battle) {
+    // 第一波严格等待原版 4399 计时器触发公平等距刷箱，开局不提前发道具或刷箱。
 }
 
 fn mix64(mut value: u64) -> u64 {
