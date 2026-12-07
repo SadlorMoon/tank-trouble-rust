@@ -108,9 +108,15 @@ class Starter4399Bot:
         equip_kind = equip.get("kind") if isinstance(equip, dict) else None
         has_shield = equip_kind == "shield"
 
-        # 寻找最近的存活敌人
+        # 寻找最近的存活敌人（支持自定义团队模式，不把队友当敌人）
         my_id = int(obs.get("my_id", me.get("id", 0)))
-        enemies = [t for t in (obs.get("tanks") or []) if t.get("alive") and int(t.get("id", -1)) != my_id]
+        my_team = me.get("team")
+        enemies = [
+            t for t in (obs.get("tanks") or [])
+            if t.get("alive")
+            and int(t.get("id", -1)) != my_id
+            and (my_team is None or t.get("team") != my_team)
+        ]
         if not enemies:
             # 4 秒胜利倒计时（aftermath / ending）：保持躲避残余弹幕，绝不原地发呆！
             dodge_angle = self._find_dodge_angle(obs, mx, my, scale, False)
@@ -208,15 +214,26 @@ class Starter4399Bot:
                     want_fire = True
                     thought = "普通炮直瞄射击"
 
-        # -------------------- 3. 移动与抢箱逻辑 --------------------
+        # -------------------- 3. 移动与抢箱逻辑（严格按纯 4399 拾取规则过滤） --------------------
         target_x, target_y = ex, ey
-        if weapon == "bullet" and not has_shield:
-            landed_crates = [c for c in (obs.get("crates") or []) if c.get("landed")]
-            if landed_crates:
-                nearest_crate = min(landed_crates, key=lambda c: math.hypot(c["x"] - mx, c["y"] - my))
-                if math.hypot(nearest_crate["x"] - mx, nearest_crate["y"] - my) < dist_enemy:
-                    target_x, target_y = float(nearest_crate["x"]), float(nearest_crate["y"])
-                    thought = "前往拾取道具箱"
+        landed_crates = []
+        for c in (obs.get("crates") or []):
+            if not c.get("landed"):
+                continue
+            if c.get("weapon"):
+                if weapon == "bullet" and equip_kind != "el_toro":
+                    landed_crates.append(c)
+            elif c.get("equip") == "shield":
+                if equip_kind is None:
+                    landed_crates.append(c)
+            elif c.get("equip") == "el_toro":
+                if weapon == "bullet" and equip_kind is None:
+                    landed_crates.append(c)
+        if landed_crates:
+            nearest_crate = min(landed_crates, key=lambda c: math.hypot(c["x"] - mx, c["y"] - my))
+            if math.hypot(nearest_crate["x"] - mx, nearest_crate["y"] - my) < dist_enemy:
+                target_x, target_y = float(nearest_crate["x"]), float(nearest_crate["y"])
+                thought = "前往拾取道具箱"
 
         move_angle = aim_angle if (weapon == "death_ray" or clear_los) else vec_to_angle(target_x - mx, target_y - my)
         fwd, bwd, left, right = self._steer_toward(mx, my, mang, move_angle, walls, scale)
@@ -228,9 +245,11 @@ class Starter4399Bot:
     def _find_dodge_angle(
         self, obs: dict[str, Any], mx: float, my: float, scale: float, has_shield: bool
     ) -> float | None:
-        if has_shield:
-            return None
-        for b in list(obs.get("bullets") or []) + list(obs.get("projectiles") or []):
+        # 纯 4399 护盾只反弹普通弹，特殊弹药（加特林/破片/追踪/遥控等）直穿护盾，仍需闪避！
+        threats = list(obs.get("projectiles") or [])
+        if not has_shield:
+            threats = list(obs.get("bullets") or []) + threats
+        for b in threats:
             bx, by = float(b["x"]), float(b["y"])
             vx, vy = float(b.get("vx", 0.0)), float(b.get("vy", 0.0))
             spd = math.hypot(vx, vy)
