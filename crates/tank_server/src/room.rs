@@ -10,8 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tank_ai::{LaikaBot, WorldThreats};
 use tank_arena::{build_tick_observation, SubprocessBot, TickObservation};
 use tank_core::{
-    Battle, CrateSettings, EquipmentKind, GameRng, Hit, MazeOptions, RenderSnapshot, RoundPhase,
-    SplitMix64, TankInput, WeaponKind, MAX_TANKS,
+    Battle, CrateSettings, Hit, MazeOptions, RenderSnapshot, RoundPhase, TankInput, MAX_TANKS,
 };
 use tank_net::{
     decode_input_byte, encode_input_byte, ClientMsg, HostAction, LobbySeat, MatchStartInfo,
@@ -36,15 +35,6 @@ const SUBPROCESS_BOT_TIMEOUT: Duration = Duration::from_millis(60);
 /// Shared per-tick deadline across all parallel Python subprocess bots (keeps 25Hz = 40ms rock-solid).
 const PARALLEL_BOT_TICK_DEADLINE: Duration = Duration::from_millis(28);
 const BRAWL_CRATE_INTERVAL_TICKS: u64 = 50;
-const BRAWL_SPECIAL_WEAPONS: [WeaponKind; 7] = [
-    WeaponKind::Laser,
-    WeaponKind::Frag,
-    WeaponKind::Gatling,
-    WeaponKind::Homing,
-    WeaponKind::DeathRay,
-    WeaponKind::Mine,
-    WeaponKind::RcMissile,
-];
 
 #[derive(Clone, Debug)]
 pub(crate) enum OutboundFrame {
@@ -308,7 +298,7 @@ impl ActiveMatch {
     }
 
     fn apply_brawl_loadout(&mut self) {
-        apply_brawl_round_loadout(&mut self.battle, self.seed, &mut self.server_bots);
+        apply_brawl_round_loadout(&mut self.battle);
         self.next_brawl_crate_tick = self
             .battle
             .tick()
@@ -1274,7 +1264,7 @@ impl Room {
         }
 
         if brawl_mode {
-            apply_brawl_round_loadout(&mut battle, actual_seed, &mut server_bots);
+            apply_brawl_round_loadout(&mut battle);
         }
 
         let snapshot = battle.snapshot();
@@ -1595,27 +1585,18 @@ fn spawn_server_bot(
     }
 }
 
-fn apply_brawl_round_loadout(battle: &mut Battle, seed: u64, bots: &mut [Option<ServerBot>]) {
-    battle.set_brawl_shield(true);
-    let round_seed = seed
-        ^ battle
-            .round_number()
-            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        ^ 0x4399_B4A1_5EED_CAFE;
-    let mut rng = SplitMix64::new(round_seed);
-    let count = battle.tanks().len();
-    for id in 0..count {
-        if !battle.tanks().get(id).is_some_and(|t| t.is_alive()) {
-            continue;
+fn apply_brawl_round_loadout(battle: &mut Battle) {
+    // 高频刷箱乱斗：普通开局（不发初始特殊武器/护盾），改为开局直接刷 2 个道具箱 + 定时高频补箱。
+    let target = battle.crate_settings().max_crates().min(2);
+    let mut spawned = 0usize;
+    for _ in 0..8 {
+        if spawned >= target {
+            break;
         }
-        let idx = rng.rand_int(BRAWL_SPECIAL_WEAPONS.len() as u32) as usize;
-        battle.debug_set_weapon(id, BRAWL_SPECIAL_WEAPONS[idx]);
-        battle.set_equipment(id, Some(EquipmentKind::Shield));
-        if let Some(Some(ServerBot::Laika(bot))) = bots.get_mut(id) {
-            bot.reset_loadout();
+        if battle.debug_spawn_crate() {
+            spawned += 1;
         }
     }
-    let _ = battle.debug_spawn_crate();
 }
 
 fn mix64(mut value: u64) -> u64 {

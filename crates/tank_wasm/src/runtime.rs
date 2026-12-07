@@ -2,8 +2,8 @@
 
 use tank_ai::{LaikaBot, WorldThreats};
 use tank_core::{
-    Battle, BattleSettings, CrateSettings, EquipmentKind, GameRng, Hit, MazeOptions, RoundPhase,
-    SplitMix64, TankInput, WeaponKind,
+    Battle, BattleSettings, CrateSettings, EquipmentKind, Hit, MazeOptions, RoundPhase, TankInput,
+    WeaponKind,
 };
 use tank_net::{
     decode_input_byte, ClientMsg, HostAction, LobbySeat, RoomConfig, SeatRole, ServerMsg,
@@ -18,15 +18,6 @@ use crate::ttrep::TtrepReplay;
 
 const REPLAY_KEYFRAME_INTERVAL: u32 = 100;
 const BRAWL_CRATE_INTERVAL_TICKS: u64 = 50; // 2.0s at 25Hz
-const BRAWL_SPECIAL_WEAPONS: [WeaponKind; 7] = [
-    WeaponKind::Laser,
-    WeaponKind::Frag,
-    WeaponKind::Gatling,
-    WeaponKind::Homing,
-    WeaponKind::DeathRay,
-    WeaponKind::Mine,
-    WeaponKind::RcMissile,
-];
 
 pub struct Engine {
     pub out_buf: Vec<u8>,
@@ -133,7 +124,6 @@ impl Engine {
             names,
             tracker,
             brawl_mode,
-            brawl_rng: SplitMix64::new(seed ^ 0x4399_B4A1_5EED_CAFE),
             next_brawl_crate_tick: BRAWL_CRATE_INTERVAL_TICKS,
         };
         if session.brawl_mode {
@@ -924,27 +914,22 @@ struct LocalSession {
     names: Vec<String>,
     tracker: FrameTracker,
     brawl_mode: bool,
-    brawl_rng: SplitMix64,
     next_brawl_crate_tick: u64,
 }
 
 impl LocalSession {
     fn apply_brawl_loadout(&mut self) {
-        self.battle.set_brawl_shield(true);
-        let count = self.battle.tanks().len();
-        for id in 0..count {
-            if !self.battle.tanks().get(id).is_some_and(|t| t.is_alive()) {
-                continue;
+        // 高频刷箱乱斗：普通开局（不发初始特殊武器/护盾），改为开局直接刷 2 个箱子 + 定时高频补箱。
+        let target = self.battle.crate_settings().max_crates().min(2);
+        let mut spawned = 0usize;
+        for _ in 0..8 {
+            if spawned >= target {
+                break;
             }
-            let idx = self.brawl_rng.rand_int(BRAWL_SPECIAL_WEAPONS.len() as u32) as usize;
-            let weapon = BRAWL_SPECIAL_WEAPONS[idx];
-            self.battle.debug_set_weapon(id, weapon);
-            self.battle.set_equipment(id, Some(EquipmentKind::Shield));
-            if let Some(Some(bot)) = self.bots.get_mut(id) {
-                bot.reset_loadout();
+            if self.battle.debug_spawn_crate() {
+                spawned += 1;
             }
         }
-        let _ = self.battle.debug_spawn_crate();
         self.next_brawl_crate_tick = self
             .battle
             .tick()

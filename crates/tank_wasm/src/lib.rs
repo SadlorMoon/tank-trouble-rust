@@ -984,22 +984,16 @@ mod tests {
         fn assert_all_tanks_brawl_equipped(snap: &str, expected_tanks: usize) {
             assert_valid_json(snap);
             assert!(snap.contains("\"valid\":true"), "invalid snap: {snap}");
-            assert!(
-                !snap.contains("\"weapon\":\"bullet\""),
-                "all tanks must hold a non-Bullet 4399 special weapon in brawl mode: {snap}"
-            );
-            let shield_count = snap.matches("\"kind\":\"shield\"").count();
             assert_eq!(
-                shield_count, expected_tanks,
-                "expected {expected_tanks} active shields in brawl mode: {snap}"
+                snap.matches("\"weapon\":\"bullet\"").count(),
+                expected_tanks,
+                "brawl mode uses normal Bullet start (no spawn-kill loadouts): {snap}"
             );
-            for slot in 0..expected_tanks {
-                let needle = format!("\"kind\":\"shield\",\"owner\":{slot}");
-                assert!(
-                    snap.contains(&needle),
-                    "expected shield for tank slot {slot}: {snap}"
-                );
-            }
+            assert_eq!(
+                snap.matches("\"kind\":\"shield\"").count(),
+                0,
+                "brawl mode does not grant starting shields (crates drop shields naturally): {snap}"
+            );
         }
 
         // Start standard 3-tank session (P1 + 2 Laikas)

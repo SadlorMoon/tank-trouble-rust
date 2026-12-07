@@ -1077,10 +1077,10 @@ async fn unified_single_port_serves_http_and_ws_with_online_modes() {
     let render_snap = battle.snapshot();
     assert_eq!(render_snap.tanks().len(), 4);
     for t in render_snap.tanks() {
-        assert_ne!(
+        assert_eq!(
             t.weapon,
             WeaponKind::Bullet,
-            "every tank must start with a special weapon in online brawl mode"
+            "online brawl mode now uses normal Bullet start with high-rate crates"
         );
     }
     let shield_count = render_snap
@@ -1088,7 +1088,14 @@ async fn unified_single_port_serves_http_and_ws_with_online_modes() {
         .iter()
         .filter(|eq| matches!(eq, EquipmentSnapshot::Shield { .. }))
         .count();
-    assert_eq!(shield_count, 4, "every tank must start with Shield in online brawl mode");
+    assert_eq!(
+        shield_count, 0,
+        "online brawl mode does not grant starting shields (crates drop shields naturally)"
+    );
+    assert!(
+        !render_snap.crates().is_empty(),
+        "online brawl mode must spawn initial crates at round start"
+    );
 
     client.close().await;
     server.shutdown().await;

@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 4051 条步骤事件）
-> 完整无截断渲染：107 轮用户输入，776 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 4132 条步骤事件）
+> 完整无截断渲染：109 轮用户输入，794 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -6556,3 +6556,128 @@ Release 二进制和 WASM 全部编译成功！正在重启本地 `tank_server`�
 ### Assistant #776 (2026-12-06T17:39:08Z)
 
 所有 Release 产物与 WASM 编译完成！正在重启本地 `11111` 端口服务、同步完整对话记录并提交推送 `main` 分支。
+
+### Assistant #777 (2026-12-06T17:39:41Z)
+
+`main`（`d50c5b2`）已推送完成，正在同步组装推送 `sdk-blackbox` 分支并拉取更新到你电脑的 `Desktop\tanktest\tank-sdk-blackbox`。
+
+### Assistant #778 (2026-12-06T17:40:08Z)
+
+正在等待你电脑的 `tank-sdk-blackbox` 拉取完成。
+
+### Assistant #779 (2026-12-06T17:40:40Z)
+
+早安！已经全部做完、测试通过、重编并推送上传完整对话记录，也同步拉取到你电脑的 `Desktop\tanktest\tank-sdk-blackbox` 了。
+
+---
+
+### 1. 原版机制不变，补齐 `Laika` 全 9 种道具熟练度
+在保持原版 4399 `Laika` 节奏（15 tick 开局停顿、原版 `opening.rs` 决策、`0.01~0.04 ms/tick` 纯 Rust 零作弊视野）的前提下，补齐了全部道具的实战短板：
+- **追踪导弹（Homing，26.8 D → 67.5 B，自杀 2 → 0）**：
+  - [trajectory.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/trajectory.rs#L378-L410)：发射前按**迷宫最短路径**核算 100 tick 启动点离敌我双方的真实格距，杜绝导弹启动后掉头锁死自己。
+  - [lib.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/lib.rs#L790-L810)：发射追踪导弹后主动拉撤退掩体，不再追着自己刚发出去的导弹往前冲；放宽追踪导弹走廊发射距离。
+  - [evasion.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/evasion.rs#L605-L660)：被敌方追踪导弹锁定时主动绕角甩尾规避。
+- **地雷（Mine，自杀 1 → 0）**：
+  - [lib.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/lib.rs#L300-L335) & [evasion.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/evasion.rs#L700-L735)：加入**纯人类等价的零作弊地雷记忆**——只记住自己亲眼在视野里见过的雷位（布雷后潜伏隐身也不会遗忘，见到碎片引爆后清除），并将未触发地雷的规避前瞻拉长至 16 tick，彻底消除踩自己隐身雷自杀。
+  - [specials.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/specials.rs#L42-L95)：撤退/拉扯时也能顺手丢雷设伏，且绝不往队友脚下布雷。
+- **护盾（Shield，纯 4399 规则对齐，自杀 0）**：
+  - [trajectory.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/trajectory.rs#L440-L460) & [evasion.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/evasion.rs#L1120-L1140)：为弹道预测增加 `shield_blockable` 标记（仅普通弹与遥控导弹可被护盾弹开），带盾时遇到激光、死光、加特林、破片、追踪弹会立刻规避，不再误以为护盾能硬抗穿盾武器。
+- **加特林（Gatling）**：
+  - [lib.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/lib.rs#L540-L575)：按住连发扫射期间，在不碰墙且不反弹自伤的前提下，支持边扫射边转动炮塔跟踪移动目标。
+- **蛮牛（El Toro） & 遥控导弹（RC Missile）**：
+  - [specials.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/specials.rs#L170-L240)：蛮牛冲锋瞄准角从 ±30° 扩大到 ±90°；遥控导弹接近击杀目标（`< 0.9×scale`）时不再过早中断遥控。
+
+---
+
+### 2. 团队协作（适配 `2v2` / `2v2v2` / `3v3` / `4v4` 等任意组队）
+在 [snapshot.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/snapshot.rs#L245-L256) 明确区分 `is_ally(a, b)`（同队）与 `is_friendly_fire_immune(owner, victim)`（免友伤），为 `Laika` 加上 5 项自然团队配合：
+1. **防误伤队友开火（`2v2` / 自定义组队友伤开启时）**：[trajectory.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/trajectory.rs)、[specials.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/specials.rs) 检查友军弹道与爆破范围——绝不穿透队友直打普通弹/激光/死光/加特林，绝不往队友身上引爆破片或埋雷（会主动绕墙打反弹球避开队友）。
+2. **免伤模式下无视队友弹幕**：在经典免友伤 3v3 中，[evasion.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/evasion.rs) 过滤友军无害子弹、激光、破片、死光与蛮牛，不再瞎躲队友的火力。
+3. **协同分抢道具箱**：[opening.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/opening.rs#L130-L155) & [lib.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/lib.rs#L845-L868) 若某队友同样能捡该箱且距离明显更近，主动让给队友去吃，自己转去拿别的箱或绕后支援。
+4. **分路包抄不扎堆**：[lib.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/lib.rs#L815-L840) 多敌多友对局里，若队友已在近距离缠斗某敌人，其他队友会对该目标加轻微拥挤惩罚，自然分路侧翼包抄。
+5. **走廊防顶牛让路**：[lib.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/src/lib.rs#L1055-L1072) 狭路前进遇到前方紧贴队友时，高编号队友短暂让速，避免两辆己方坦克顶死在巷子里。
+
+---
+
+### 3. 验证、构建与同步
+- **全工作区测试 100% 通过（0 警告）**：含新增单元测试 `laika_team_holds_fire_through_ally_in_2v2_and_ignores_immune_ally_fire_in_3v3` 与 `laika_shield_still_dodges_piercing_laser_aimer`（[battle.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_ai/tests/battle.rs#L1023-L1140)）。
+- **10 项武器体检**：总分 `70.2 → 72.7 (B)`，追踪导弹 `26.8 → 67.5 (B)`，地雷/追踪/护盾均 **0 自杀**；`2v2` 与 `2v2v2` 团队实测全程 0 超时、单 tick `0.01~0.02 ms`。
+- **编译与推送完成**：
+  - 本地已重编 `tank_arena.exe`、`tank_debug_app.exe`、`tank_server.exe` 与 `web/tank_wasm.wasm`，并已重启本机 `11111` 端口服务。
+  - 已运行 `sync_conversation_log.py` 同步完整对话记录，并推送 `main`（`d50c5b2`）与 `sdk-blackbox`（`1c072d2`）。
+  - 已同步拉取最新 `sdk-blackbox`（`1c072d2`）到你电脑的 `%USERPROFILE%\Desktop\tanktest\tank-sdk-blackbox`。
+
+## User #108 (2026-12-07T01:59:33Z)
+
+那如果人数不等的时候能正常吗，在我电脑拉个2laika打3laika乱斗看看
+
+### Assistant #780 (2026-12-07T01:59:36Z)
+
+先核对一下 `tank_core` 和 `tank_viewer.exe` 对不等人数编队（`--teams 0,0,1,1,1`，即 2v3）的胜负判定、HUD 显示与命令行参数，确认无误后直接在你电脑桌面拉起 2 Laika vs 3 Laika 乱斗。
+
+### Assistant #781 (2026-12-07T02:00:08Z)
+
+`tank_core` 的自定义组队胜负判定完全支持任意不等人数编队（`1v4`、`2v3`、`2v3v1` 等都按“场上只剩 ≤1 支存活队伍”结算并给胜队全员记分）。正在先跑一轮无头 `2v3` 校验，同时准备在你电脑桌面拉起 **2 Laika（红队）vs 3 Laika（蓝队）护盾道具乱斗**窗口。
+
+### Assistant #782 (2026-12-07T02:00:39Z)
+
+无头 2v3 校验完美通过（5 局红队 2 胜、蓝队 3 胜，全员 0 自杀、0 超时）。正在你电脑桌面启动 `tank_viewer.exe`（红队 2 Laika vs 蓝队 3 Laika 护盾道具乱斗，120Hz）。
+
+### Assistant #783 (2026-12-07T02:02:23Z)
+
+人数不等完全正常！核心胜负结算（[battle.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_core/src/battle.rs#L886-L930)）按“场上存活队伍数 ≤ 1”结算并给胜队全员记分，任何不等人数编队（`1v4`、`2v3`、`2v3v1`、`3v5` 等）都原生支持。
+
+刚才先跑了一轮 5 局无头 `2v3` 校验（红队 2 胜、蓝队 3 胜，全员 0 自杀、0 超时、`0.01~0.02 ms/tick`），现在已经直接在你电脑桌面拉起了 **2 Laika（红队：`Red-1`、`Red-2`）vs 3 Laika（蓝队：`Blue-1`、`Blue-2`、`Blue-3`）护盾道具乱斗（120Hz）**（`tank_viewer.exe`，PID `36912`）：
+
+- 窗口内快捷键：`Space` 暂停、`B` 开关乱斗、`C` 手动刷箱（含护盾/蛮牛等全 9 种道具）、`L` 切名牌、`R` 下一局。
+- 启动脚本保留在 `Desktop\tanktest\run_2v3_laika.cmd`，随时可以双击重开。
+
+你可以直接看观战效果，有任何观感问题（比如团队站位、护盾/蛮牛/追踪弹表现等）随时告诉我！
+
+## User #109 (2026-12-07T02:04:19Z)
+
+现在又开局互秒了，把开局就出道具去掉，乱斗变成普通模式加箱子出现概率高点就行，然后用原版贴图启动
+
+### Assistant #784 (2026-12-07T02:04:25Z)
+
+完全明白！现在护盾已经回归纯原版 4399（无无敌帧、激光/死光穿盾），开局直接发武器确实容易开局互秒。正在把乱斗模式统一改为**普通开局（全员默认普通炮弹、无初始装备）+ 高频多箱刷新（开局刷箱 + 更高刷箱频率与上限，9 种道具全进箱子）**，并核对原版贴图目录以便用原版 4399 皮肤重新启动 2v3 观战。
+
+### Assistant #785 (2026-12-07T02:04:57Z)
+
+已定位全部 3 处开局发道具逻辑（桌面端 `main.rs`、网页 WASM `runtime.rs`、联机服务端 `room.rs`），正在读取具体实现以便统一改为“普通开局 + 高频刷箱”，同时检查你电脑 `Desktop\tanktest` 下的原版贴图目录。
+
+### Assistant #786 (2026-12-07T02:05:17Z)
+
+好消息：你电脑 `Desktop\tanktest\tank-trouble-rust\local_assets\skins\4399_original` 里本身就有完整的原版 4399 皮肤和音效，启动 `tank_viewer.exe` 时把工作目录切过去就能直接用原版贴图！正在核对 `room.rs` 和 `main.rs` 里的乱斗刷箱频率与对应测试，准备一次性改完。
+
+### Assistant #787 (2026-12-07T02:06:15Z)
+
+开始统一修改桌面端、联机服务端与网页 WASM 的乱斗逻辑：移除开局发武器和开局发盾，改为普通开局 + 高频多箱刷新（开局刷 2 箱 + 每 2 秒补箱 + 更高上限与刷箱速度），并同步更新测试与文案。
+
+### Assistant #788 (2026-12-07T02:07:00Z)
+
+代码修改完毕，正在验证桌面端、服务端和 WASM 的测试，同时复核 `--brawl` 下的刷箱上限与间隔参数。
+
+### Assistant #789 (2026-12-07T02:07:34Z)
+
+已确认 `--brawl` 参数（开局 2 箱 + 每 2 秒补箱 + 上限 5 箱 + 自然刷箱速度翻倍），等待测试结果返回。
+
+### Assistant #790 (2026-12-07T02:07:45Z)
+
+顺手补改 `room.rs:1268` 的一处调用签名并清理未用导入，重新跑测试。
+
+### Assistant #791 (2026-12-07T02:08:09Z)
+
+等待测试通过。
+
+### Assistant #792 (2026-12-07T02:09:21Z)
+
+全部测试零警告通过！正在重编桌面端、服务端 Release 可执行文件与 `tank_wasm.wasm`。
+
+### Assistant #793 (2026-12-07T02:09:54Z)
+
+正在后台编译 Release 可执行文件与 WASM，等待编译完成。
+
+### Assistant #794 (2026-12-07T02:11:00Z)
+
+Release 与 WASM 编译成功！正在重启本地服务、同步对话记录并推送 `main` 与 `sdk-blackbox`，随后在你电脑用**原版 4399 贴图**重开 2v3 高频刷箱乱斗。

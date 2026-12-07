@@ -503,28 +503,14 @@ fn parse_custom_teams(spec: &str) -> Option<Vec<u8>> {
 
 struct RoundRules {
     randomized: bool,
-    rng: SplitMix64,
     next_crate_tick: u64,
 }
 
 impl RoundRules {
-    fn new(seed: u64) -> Self {
+    fn new(_seed: u64) -> Self {
         Self {
             randomized: false,
-            rng: SplitMix64::new(seed),
             next_crate_tick: 0,
-        }
-    }
-
-    fn grant_brawl_loadouts(&mut self, battle: &mut Battle) {
-        let specials = WeaponKind::IMPLEMENTED_SPECIALS;
-        for id in 0..battle.tanks().len() {
-            if !battle.tanks()[id].is_alive() {
-                continue;
-            }
-            let choice = self.rng.rand_int(specials.len() as u32) as usize;
-            battle.debug_set_weapon(id, specials[choice]);
-            battle.set_equipment(id, Some(EquipmentKind::Shield));
         }
     }
 
@@ -547,7 +533,7 @@ impl RoundRules {
         if !self.randomized {
             return;
         }
-        self.grant_brawl_loadouts(battle);
+        // 高频刷箱乱斗：普通开局（不发初始特殊武器/护盾，避免开局互秒），改为开局刷箱 + 高频补箱。
         Self::spawn_initial_crates(battle);
         self.next_crate_tick = battle.tick() + EXTRA_CRATE_INTERVAL;
     }
@@ -555,8 +541,7 @@ impl RoundRules {
     fn activate_mid_round(&mut self, battle: &mut Battle) {
         battle.set_brawl_shield(true);
         if !battle.phase().frozen() {
-            self.grant_brawl_loadouts(battle);
-            battle.debug_spawn_crate();
+            Self::spawn_initial_crates(battle);
         }
         self.next_crate_tick = battle.tick() + EXTRA_CRATE_INTERVAL;
     }
@@ -576,7 +561,7 @@ fn window_title_text(
     muted: bool,
 ) -> String {
     let round = if randomized {
-        "护盾道具乱斗"
+        "道具乱斗"
     } else {
         "标准开局"
     };
@@ -1400,7 +1385,7 @@ fn cricket_window_title(
         format!("{tank_count}P")
     };
     let rules = if brawl {
-        "护盾道具乱斗"
+        "道具乱斗"
     } else {
         "标准斗蛐蛐"
     };
@@ -3262,7 +3247,7 @@ mod tests {
         assert_eq!(pacing.alpha(Duration::ZERO), 1.0);
         assert_eq!(pacing.alpha(TICK_DURATION / 2), 1.0);
         assert!(window_title(Mode::LaikaDuel, pacing, true, false)
-            .contains("[双Laika] [25Hz原生] [护盾道具乱斗]"));
+            .contains("[双Laika] [25Hz原生] [道具乱斗]"));
 
         pacing.toggle();
         assert_eq!(pacing, RenderPacing::Smooth60);
@@ -3306,24 +3291,16 @@ mod tests {
         assert!(battle.snapshot().crates().is_empty());
 
         rules.randomized = true;
-        let mut weapons = Vec::new();
-        let mut mixed = false;
-        for _ in 0..64 {
+        for _ in 0..8 {
             battle.restart_round().unwrap();
             rules.start_round(&mut battle);
             assert!(!battle.brawl_shield());
-            let tanks = battle.tanks();
-            mixed |= tanks[0].weapon() != tanks[1].weapon();
-            for tank in tanks {
-                assert_eq!(tank.equipment(), Some(EquipmentKind::Shield));
-                assert_ne!(tank.weapon(), WeaponKind::Bullet);
-                weapons.push(tank.weapon());
+            // 乱斗改为普通开局 + 高频刷箱（不发初始特殊武器/护盾，避免开局互秒）
+            for tank in battle.tanks() {
+                assert_eq!(tank.equipment(), None);
+                assert_eq!(tank.weapon(), WeaponKind::Bullet);
             }
         }
-        assert!(mixed);
-        assert!(WeaponKind::IMPLEMENTED_SPECIALS
-            .iter()
-            .all(|weapon| weapons.contains(weapon)));
         assert_eq!(battle.snapshot().crates().len(), 2);
         for tick in 1..=EXTRA_CRATE_INTERVAL {
             battle.step(&[Default::default(); 2]).unwrap();
@@ -3380,7 +3357,7 @@ mod tests {
 
         let brawl_title =
             cricket_window_title(4, false, false, false, true, RenderPacing::Smooth120, false);
-        assert!(brawl_title.contains("[护盾道具乱斗]"));
+        assert!(brawl_title.contains("[道具乱斗]"));
         assert!(brawl_title.contains("B乱斗 C刷箱"));
 
         let normal_title =
@@ -3401,7 +3378,6 @@ mod tests {
             Battle::new_random_round_with_options(4, options, None, 0x4399).unwrap();
         let mut rules = RoundRules::new(0x4399_u64.rotate_left(1));
         rules.randomized = true;
-        let mut seen_weapons = Vec::new();
         let mut rounds_with_two_crates = 0usize;
         for round in 0..24 {
             if round > 0 {
@@ -3413,25 +3389,20 @@ mod tests {
             for tank in battle.tanks() {
                 assert_eq!(
                     tank.equipment(),
-                    Some(EquipmentKind::Shield),
-                    "every tank must start with Shield in Brawl mode"
+                    None,
+                    "Brawl mode uses normal start with no starting equipment"
                 );
-                assert_ne!(
+                assert_eq!(
                     tank.weapon(),
                     WeaponKind::Bullet,
-                    "every tank must start with a 4399 special weapon in Brawl mode"
+                    "Brawl mode uses normal Bullet start with high-rate crates"
                 );
-                assert!(WeaponKind::IMPLEMENTED_SPECIALS.contains(&tank.weapon()));
-                seen_weapons.push(tank.weapon());
             }
             if battle.snapshot().crates().len() == 2 {
                 rounds_with_two_crates += 1;
             }
         }
         assert!(rounds_with_two_crates >= 16);
-        assert!(WeaponKind::IMPLEMENTED_SPECIALS
-            .iter()
-            .all(|weapon| seen_weapons.contains(weapon)));
 
         // On a standard 11x7 arena, Brawl always drops 2 initial crates and continues every 50 ticks.
         let mut standard = Battle::new_random_round_with_options(

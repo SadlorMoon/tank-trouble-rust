@@ -4072,15 +4072,15 @@ class Tank4399App {
       this.dom.btnLocalBrawl.setAttribute('aria-pressed', String(on));
       this.dom.btnLocalBrawl.textContent = on ? '乱斗:开' : '乱斗';
       this.dom.btnLocalBrawl.title = on
-        ? '护盾道具乱斗已开启：全员原版4399护盾 + 随机道具 + 定时刷箱 (B 关闭)'
-        : '开局全员护盾 + 随机原版4399道具 + 定时刷箱 (B)';
+        ? '道具乱斗已开启：普通开局 + 高频多箱刷新 (B 关闭)'
+        : '普通开局 + 高频刷箱（含护盾/蛮牛等全9种道具）(B)';
     }
     if (this.dom.btnLocalModalBrawl) {
       const localOn = Boolean(this.localBrawlMode);
       this.dom.btnLocalModalBrawl.classList.toggle('brawl-active', localOn);
       this.dom.btnLocalModalBrawl.classList.toggle('active', localOn);
       this.dom.btnLocalModalBrawl.setAttribute('aria-pressed', String(localOn));
-      this.dom.btnLocalModalBrawl.textContent = localOn ? '护盾道具乱斗 · 开 (B)' : '护盾道具乱斗 (B)';
+      this.dom.btnLocalModalBrawl.textContent = localOn ? '道具乱斗 · 开 (B)' : '道具乱斗 (B)';
     }
   }
 
