@@ -1173,7 +1173,21 @@ fn draw_multi_tank_score_strip(
             let total = members.len();
             let alive = members.iter().filter(|t| t.alive).count();
             let team_score = members.iter().map(|t| t.score).max().unwrap_or(0);
-            let live_bullets: usize = members.iter().map(|t| t.live_bullets).sum();
+            let live_bullets: usize = snapshot
+                .bullets()
+                .iter()
+                .filter(|b| snapshot.team_of(b.owner) == Some(tid))
+                .count()
+                + snapshot
+                    .projectiles()
+                    .iter()
+                    .filter(|p| snapshot.team_of(p.owner) == Some(tid))
+                    .count();
+            let live_mines: usize = snapshot
+                .mines()
+                .iter()
+                .filter(|m| snapshot.team_of(m.owner) == Some(tid))
+                .count();
             let shields = members
                 .iter()
                 .filter(|t| {
@@ -1289,10 +1303,11 @@ fn draw_multi_tank_score_strip(
                     }
                 }
             }
-            let stat_str = if shields > 0 {
-                format!("弹{live_bullets} · 盾{shields}")
-            } else {
-                format!("活弹 {live_bullets}")
+            let stat_str = match (shields > 0, live_mines > 0) {
+                (true, true) => format!("弹{live_bullets} · 雷{live_mines} · 盾{shields}"),
+                (true, false) => format!("弹{live_bullets} · 盾{shields}"),
+                (false, true) => format!("弹{live_bullets} · 雷{live_mines}"),
+                (false, false) => format!("活弹 {live_bullets}"),
             };
             let stat_size = 8.0_f32;
             let stat_w = font.measure(&stat_str, stat_size);

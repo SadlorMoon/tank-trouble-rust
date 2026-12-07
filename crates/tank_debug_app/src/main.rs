@@ -47,6 +47,7 @@ const DEFAULT_BOT_TIMEOUT_MS: u64 = 100;
 const MAX_ACCUMULATED: Duration = Duration::from_millis(5 * tank_core::config::TICK_MILLIS);
 const EXTRA_CRATE_INTERVAL: u64 = (TICK_HZ as u64) * 2;
 
+#[cfg(test)]
 fn laika_status_label(status: LaikaStatus) -> &'static str {
     match status {
         LaikaStatus::Idle => "待命观察",
@@ -995,7 +996,7 @@ impl OnlineBotDriver {
                 let bot = bot_slot.get_or_insert_with(|| LaikaBot::new(slot, settings));
                 let visible = full_snapshot.visible_for(None);
                 let input = bot.input(battle.maze(), &visible);
-                (input, Some(laika_status_label(bot.status()).to_string()))
+                (input, Some(bot.thought().to_string()))
             }
             Self::Dummy => (TankInput::default(), None),
         }
@@ -2033,7 +2034,7 @@ fn run_cricket(launch: LaunchConfig, default_seed: u64) -> Result<(), Box<dyn Er
                                         bot.decide_snapshot_with_threats(battle.maze(), vis, th);
                                     overlay.set_thought(
                                         slot,
-                                        Some(laika_status_label(bot.status()).to_string()),
+                                        Some(bot.thought().to_string()),
                                     );
                                 }
                             }
@@ -2865,7 +2866,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                                     };
                                     overlay.set_thought(
                                         slot,
-                                        Some(laika_status_label(bot.status()).to_string()),
+                                        Some(bot.thought().to_string()),
                                     );
                                 }
                             }

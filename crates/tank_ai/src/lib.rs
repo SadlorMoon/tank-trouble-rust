@@ -91,6 +91,13 @@ impl LaikaBot {
             .map_or(LaikaStatus::Idle, |round| round.status)
     }
 
+    /// Context-accurate live Chinese thought describing the exact branch executed this tick.
+    pub fn thought(&self) -> &'static str {
+        self.round
+            .as_ref()
+            .map_or("待命观察", |round| round.thought)
+    }
+
     /// Repeated calls with the same frame return the same input. A new round
     /// clears route, motion history, and trigger state automatically.
     pub fn input(&mut self, maze: &Maze, snapshot: &RenderSnapshot) -> TankInput {
@@ -173,6 +180,13 @@ impl LaikaBot {
             Some(tank) => round.decide(maze, snapshot, tank, self.max_bullets, consecutive, world),
             None => {
                 round.status = LaikaStatus::Idle;
+                round.thought = if snapshot.frozen() {
+                    "回合结算中"
+                } else if snapshot.tick() < round.start_at {
+                    "开局观察"
+                } else {
+                    "待命观察"
+                };
                 TankInput::default()
             }
         };
@@ -236,6 +250,7 @@ struct RoundMemory {
     last_input: TankInput,
     observed: Vec<(TankId, TankPose)>,
     status: LaikaStatus,
+    thought: &'static str,
     goal: Goal,
     actions: Vec<Action>,
     route_until: u64,
@@ -267,6 +282,7 @@ impl RoundMemory {
             last_input: TankInput::default(),
             observed: Vec::new(),
             status: LaikaStatus::Idle,
+            thought: "待命观察",
             goal: Goal::Idle,
             actions: Vec::new(),
             route_until: 0,
@@ -333,6 +349,7 @@ impl RoundMemory {
     ) -> TankInput {
         let Some(start) = maze.cell_at(tank.pose.position) else {
             self.status = LaikaStatus::Idle;
+            self.thought = "待命观察";
             return TankInput::default();
         };
         let tick = snapshot.tick();
@@ -369,6 +386,7 @@ impl RoundMemory {
             self.status = LaikaStatus::Idle;
             if tank.weapon == WeaponKind::RcMissile {
                 self.status = LaikaStatus::Aiming;
+                self.thought = "操控遥控导弹";
                 let threats =
                     Threats::observe_opt_world(maze, snapshot, tank, world, &self.known_mines);
                 return specials::steer_remote(
@@ -381,6 +399,21 @@ impl RoundMemory {
                     !threats.safe_while_still(maze, tank, 9),
                 );
             }
+            self.thought = if laser_active {
+                "激光发射中!"
+            } else if tank.weapon == WeaponKind::DeathRay {
+                "死光蓄力扫射!"
+            } else if snapshot.equipment().iter().any(|eq| {
+                matches!(
+                    eq,
+                    EquipmentSnapshot::ElToro { owner, phase, .. }
+                        if *owner == tank.id && *phase != tank_core::ToroPhase::Ready
+                )
+            }) {
+                "蛮牛冲锋中!"
+            } else {
+                "待命观察"
+            };
             return TankInput::default();
         }
         let toro = snapshot
@@ -434,7 +467,7 @@ impl RoundMemory {
             .iter()
             .filter(|shot| shot.owner == tank.id)
             .count();
-        let mut goal = self.choose_goal(
+        let (mut goal, goal_thought) = self.choose_goal(
             maze,
             snapshot,
             tank,
@@ -443,11 +476,13 @@ impl RoundMemory {
             start,
             (ammo_used, max_bullets),
             toro.is_some(),
+            own_shield,
         );
         if clear_mines && matches!(goal, Goal::Pursue(..)) && tick / 32 % 2 == tank.id as u64 % 2 {
             goal = Goal::Retreat;
         }
-        let planned = self.navigate(maze, snapshot, tank, &motion, &targets, start, goal, tick);
+        let (planned, yielded_ally) =
+            self.navigate(maze, snapshot, tank, &motion, &targets, start, goal, tick);
         let recovering = matches!(self.actions.last(), Some(Action::EscapeWall { .. }));
         let previous_dodge =
             (consecutive && self.status == LaikaStatus::Dodging).then_some(TankInput {
@@ -461,6 +496,17 @@ impl RoundMemory {
             LaikaStatus::Recovering
         } else {
             goal.status()
+        };
+        self.thought = if evasive.is_some() {
+            threats
+                .primary_dodge_reason(tank.pose.position, maze.scale())
+                .thought()
+        } else if recovering {
+            "调整车位脱困"
+        } else if yielded_ally {
+            "礼让队友先行"
+        } else {
+            goal_thought
         };
         let mut input = evasive.unwrap_or(planned);
         let dodging = self.status == LaikaStatus::Dodging;
@@ -488,6 +534,17 @@ impl RoundMemory {
                     } else {
                         LaikaStatus::Aiming
                     };
+                    self.thought = match (toro.is_some(), tank.weapon, action.fire) {
+                        (true, _, true) => "蛮牛蓄力冲锋!",
+                        (true, _, false) => "蛮牛瞄准冲锋",
+                        (false, WeaponKind::Mine, _) => "布设地雷陷阱",
+                        (false, WeaponKind::DeathRay, true) => "死光发射蓄力!",
+                        (false, WeaponKind::DeathRay, false) => "死光瞄准目标",
+                        (false, WeaponKind::RcMissile, true) => "发射遥控导弹!",
+                        (false, WeaponKind::RcMissile, false) => "准备发射遥控弹",
+                        (_, _, true) => "锁定开火!",
+                        (_, _, false) => "瞄准锁敌",
+                    };
                     return action;
                 }
             }
@@ -497,6 +554,7 @@ impl RoundMemory {
             self.shot_hold -= 1;
             if !dodging && self.status != LaikaStatus::Recovering {
                 self.status = LaikaStatus::Firing;
+                self.thought = fire_thought(tank.weapon);
                 return TankInput {
                     fire: true,
                     ..TankInput::default()
@@ -545,6 +603,7 @@ impl RoundMemory {
                 )
             {
                 input.fire = true;
+                self.thought = "引爆破片炸弹!";
             }
         } else if holding && self.gatling_held < GATLING_TRIGGER_TICKS {
             let mut movement = if dodging { input } else { TankInput::default() };
@@ -649,6 +708,7 @@ impl RoundMemory {
                         if let Some(turn) = self.aim_at_shot(&fire, &motion, tank, tick) {
                             input = turn;
                             self.status = LaikaStatus::Aiming;
+                            self.thought = aim_thought(tank.weapon);
                         }
                     }
                 }
@@ -657,6 +717,11 @@ impl RoundMemory {
         self.track_gatling(tank.weapon, input);
         if input.fire && !dodging {
             self.status = LaikaStatus::Firing;
+            if tank.weapon == WeaponKind::Gatling {
+                self.thought = "加特林扫射跟踪!";
+            } else if self.thought != "引爆破片炸弹!" {
+                self.thought = fire_thought(tank.weapon);
+            }
         }
         input
     }
@@ -767,6 +832,28 @@ impl RoundMemory {
             }
         }
         self.status = status;
+        self.thought = match status {
+            LaikaStatus::Idle => "待命观察",
+            LaikaStatus::Pursuing => "追击敌方",
+            LaikaStatus::Collecting => "抢夺道具箱",
+            LaikaStatus::Retreating => "弹尽战术撤退",
+            LaikaStatus::Dodging => {
+                if !snapshot.aimers().is_empty() {
+                    "闪避激光瞄准"
+                } else if snapshot
+                    .projectiles()
+                    .iter()
+                    .any(|p| p.kind == ProjectileKind::FragBomb)
+                {
+                    "远离破片爆区"
+                } else {
+                    "闪避来袭弹幕"
+                }
+            }
+            LaikaStatus::Recovering => "调整车位脱困",
+            LaikaStatus::Aiming => aim_thought(tank.weapon),
+            LaikaStatus::Firing => fire_thought(tank.weapon),
+        };
         self.track_gatling(tank.weapon, input);
         Some(input)
     }
@@ -854,9 +941,10 @@ impl RoundMemory {
         start: Cell,
         (ammo_used, max_bullets): (usize, usize),
         toro: bool,
-    ) -> Goal {
-        if let Some(source) = threats.nearby_blast(maze, tank.pose.position) {
-            return Goal::EscapeBlast(source);
+        own_shield: bool,
+    ) -> (Goal, &'static str) {
+        if let Some((source, reason)) = threats.nearby_blast(maze, tank.pose.position) {
+            return (Goal::EscapeBlast(source), reason.thought());
         }
         // After launching a Homing missile, pull back behind cover instead of driving
         // forward into our own missile's activation lock-on zone.
@@ -874,7 +962,14 @@ impl RoundMemory {
                 .distance(start, own_homing_cell)
                 .is_some_and(|d| d < safe_gap)
             {
-                return Goal::EscapeBlast(own_homing_cell);
+                return (
+                    Goal::EscapeBlast(own_homing_cell),
+                    if chasing_me {
+                        "绕角甩开追踪弹"
+                    } else {
+                        "追踪已发·拉扯掩体"
+                    },
+                );
             }
         }
         let allies: Vec<Cell> = snapshot
@@ -884,12 +979,14 @@ impl RoundMemory {
             .filter_map(|other| maze.cell_at(other.pose.position))
             .collect();
         let multi_target_team = !allies.is_empty() && targets.len() >= 2;
+        let mut flank_split = false;
         let nearest = targets
             .iter()
             .filter_map(|target| {
                 let cell = maze.cell_at(target.tank.pose.position)?;
                 let my_dist = self.navigation.distance(start, cell)?;
                 let mut eff_dist = my_dist;
+                let mut split = false;
                 if multi_target_team {
                     // Gently split targets across teammates to flank instead of jamming one corridor.
                     let ally_engaged = allies.iter().any(|&ally_cell| {
@@ -899,14 +996,19 @@ impl RoundMemory {
                     });
                     if ally_engaged {
                         eff_dist += 2.2;
+                        split = true;
                     }
                 }
-                Some((target.tank.id, cell, my_dist, eff_dist))
+                Some((target.tank.id, cell, my_dist, eff_dist, split))
             })
             .min_by(|a, b| a.3.total_cmp(&b.3));
-        let Some((id, cell, range, _)) = nearest else {
-            return Goal::Idle;
+        let Some((id, cell, range, _, chosen_was_engaged)) = nearest else {
+            return (Goal::Idle, "待命观察");
         };
+        if multi_target_team && !chosen_was_engaged {
+            flank_split = true;
+        }
+        let mut yielded_crate = false;
         let best_crate = snapshot
             .crates()
             .iter()
@@ -929,12 +1031,13 @@ impl RoundMemory {
                             })
                 });
                 if claimed_by_ally {
+                    yielded_crate = true;
                     return None;
                 }
-                Some((cell, my_dist))
+                Some((cell, my_dist, snapshot.crate_reward(idx)))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((cell, distance)) = best_crate {
+        if let Some((cell, distance, reward)) = best_crate {
             let cutoff = if tank.weapon == WeaponKind::Bullet && !toro {
                 if ammo_used >= max_bullets {
                     10.0
@@ -946,7 +1049,7 @@ impl RoundMemory {
                 range.min(4.0)
             };
             if distance <= cutoff {
-                return Goal::Collect(cell);
+                return (Goal::Collect(cell), crate_thought(reward));
             }
         }
         if tank.weapon == WeaponKind::Bullet && !toro {
@@ -955,7 +1058,7 @@ impl RoundMemory {
                 && range < 10.0
                 && snapshot.tick() >= self.retry_retreat_at
             {
-                return Goal::Retreat;
+                return (Goal::Retreat, "弹尽战术撤退");
             }
         }
         if tank.weapon == WeaponKind::Frag
@@ -967,9 +1070,20 @@ impl RoundMemory {
                 trajectory::blast_reaches(maze, target.tank.pose.position, tank.pose.position)
             })
         {
-            return Goal::Retreat;
+            return (Goal::Retreat, "拉距防破片误伤");
         }
-        Goal::Pursue(id, cell)
+        let pursue_thought = if yielded_crate {
+            "让箱队友·转攻敌方"
+        } else if toro {
+            "蛮牛近身找机会"
+        } else if own_shield {
+            "持盾推进压制"
+        } else if flank_split {
+            "分路包抄侧翼"
+        } else {
+            "追击敌方"
+        };
+        (Goal::Pursue(id, cell), pursue_thought)
     }
 
     fn check_progress(&mut self, tank: &TankSnapshot, scale: f64, consecutive: bool) {
@@ -1076,6 +1190,13 @@ impl RoundMemory {
         } else {
             LaikaStatus::Recovering
         };
+        self.thought = if dodge.is_some() {
+            threats
+                .primary_dodge_reason(tank.pose.position, maze.scale())
+                .thought()
+        } else {
+            "脱困绕路调整"
+        };
         let input = dodge.unwrap_or(planned);
         self.track_gatling(tank.weapon, input);
         Some(input)
@@ -1092,7 +1213,7 @@ impl RoundMemory {
         start: Cell,
         goal: Goal,
         tick: u64,
-    ) -> TankInput {
+    ) -> (TankInput, bool) {
         let recovering = matches!(self.actions.last(), Some(Action::EscapeWall { .. }));
         if self.stuck_ticks >= 7 {
             self.stuck_ticks = 0;
@@ -1165,6 +1286,7 @@ impl RoundMemory {
         let mut planned = self.set_input_to_do_actions(tank.pose);
         // Anti-bodyblock lane yield: if a lower-ID teammate is directly in front of our bumper
         // while we push forward, briefly yield so teammates do not lock nose-to-nose in hallways.
+        let mut yielded_ally = false;
         if planned.forward && !planned.backward {
             let scale = maze.scale();
             let fwd = tank_core::math::direction_from_angle_deg(tank.pose.angle_deg);
@@ -1180,9 +1302,10 @@ impl RoundMemory {
             });
             if blocked_by_ally {
                 planned.forward = false;
+                yielded_ally = true;
             }
         }
-        planned
+        (planned, yielded_ally)
     }
 
     fn set_input_to_do_actions(&mut self, pose: TankPose) -> TankInput {
@@ -1264,4 +1387,46 @@ fn gatling_shot_due(held: u32) -> bool {
 fn try_to_retaliate(fire: &FireControl<'_>, pose: TankPose) -> bool {
     fire.check_bullet_path(pose)
         .map_or(false, |eta| eta <= 28.0)
+}
+
+const fn crate_thought(reward: Option<tank_core::CrateReward>) -> &'static str {
+    use tank_core::{CrateReward, EquipmentKind};
+    match reward {
+        Some(CrateReward::Equipment(EquipmentKind::Shield)) => "去捡护盾箱",
+        Some(CrateReward::Equipment(EquipmentKind::ElToro)) => "去捡蛮牛箱",
+        Some(CrateReward::Weapon(WeaponKind::Laser)) => "去捡激光箱",
+        Some(CrateReward::Weapon(WeaponKind::Frag)) => "去捡破片箱",
+        Some(CrateReward::Weapon(WeaponKind::Gatling)) => "去捡加特林",
+        Some(CrateReward::Weapon(WeaponKind::Homing)) => "去捡追踪弹",
+        Some(CrateReward::Weapon(WeaponKind::RcMissile)) => "去捡遥控弹",
+        Some(CrateReward::Weapon(WeaponKind::DeathRay)) => "去捡死光箱",
+        Some(CrateReward::Weapon(WeaponKind::Mine)) => "去捡地雷箱",
+        _ => "抢夺道具箱",
+    }
+}
+
+const fn aim_thought(weapon: WeaponKind) -> &'static str {
+    match weapon {
+        WeaponKind::Laser => "激光精准瞄准",
+        WeaponKind::Frag => "破片预判瞄准",
+        WeaponKind::Gatling => "加特林预热瞄准",
+        WeaponKind::Homing => "寻找追踪弹道",
+        WeaponKind::RcMissile => "准备发射遥控弹",
+        WeaponKind::DeathRay => "死光瞄准蓄力",
+        WeaponKind::Mine => "寻找布雷点",
+        WeaponKind::Bullet => "瞄准反弹弹道",
+    }
+}
+
+const fn fire_thought(weapon: WeaponKind) -> &'static str {
+    match weapon {
+        WeaponKind::Laser => "发射反射激光!",
+        WeaponKind::Frag => "发射破片炸弹!",
+        WeaponKind::Gatling => "加特林扫射跟踪!",
+        WeaponKind::Homing => "发射追踪导弹!",
+        WeaponKind::RcMissile => "发射遥控导弹!",
+        WeaponKind::DeathRay => "发射穿墙死光!",
+        WeaponKind::Mine => "布设地雷陷阱",
+        WeaponKind::Bullet => "锁定开火!",
+    }
 }

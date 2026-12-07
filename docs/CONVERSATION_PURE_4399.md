@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 4132 条步骤事件）
-> 完整无截断渲染：109 轮用户输入，794 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 4185 条步骤事件）
+> 完整无截断渲染：110 轮用户输入，807 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -6681,3 +6681,85 @@ Release 二进制和 WASM 全部编译成功！正在重启本地 `tank_server`�
 ### Assistant #794 (2026-12-07T02:11:00Z)
 
 Release 与 WASM 编译成功！正在重启本地服务、同步对话记录并推送 `main` 与 `sdk-blackbox`，随后在你电脑用**原版 4399 贴图**重开 2v3 高频刷箱乱斗。
+
+### Assistant #795 (2026-12-07T02:11:34Z)
+
+正在等待 `main` 与 `sdk-blackbox` 推送完成。
+
+### Assistant #796 (2026-12-07T02:11:55Z)
+
+`main`（`8e4d6b1`）与 `sdk-blackbox`（`bccee19`）均已推送完成！正在你电脑拉取新版 `tank_viewer.exe`，并切换到含原版 4399 贴图/音效的 `Desktop\tanktest\tank-trouble-rust` 目录重新拉起 2v3 乱斗窗口。
+
+### Assistant #797 (2026-12-07T02:12:26Z)
+
+正在等待你电脑拉取并启动原版贴图版 2v3 乱斗窗口。
+
+### Assistant #798 (2026-12-07T02:12:37Z)
+
+已经改好、推送并重新在你电脑用**原版 4399 贴图与原版音效**启动了 **2 Laika（红队）vs 3 Laika（蓝队）高频刷箱乱斗（120Hz）**（`tank_viewer.exe`，PID `37764`）！
+
+### 本次改动
+1. **去掉开局发道具/发护盾（杜绝开局互秒）**：
+   - 桌面端 [main.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_debug_app/src/main.rs#L504-L553)、联机服务端 [room.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_server/src/room.rs#L1589-L1600)、网页 WASM [runtime.rs](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/crates/tank_wasm/src/runtime.rs#L918-L936) 全部统一为：**普通开局（全员默认普通炮弹、无初始护盾）+ 高频多箱刷新**（开局地图上直接刷 2 个箱子，之后每 2 秒定时补箱 + 更高刷箱上限与速度，9 种原版道具含护盾/蛮牛全部从箱子产出）。
+   - 同步清理了桌面标题栏与 [app.js](file:///c:/Users/Administrator/Desktop/tank/tank-trouble-rust/web/app.js#L4074-L4084) 的旧文案（`道具乱斗`）。
+2. **原版 4399 贴图启动**：
+   - 已将你电脑 `Desktop\tanktest\tank-sdk-blackbox` 拉取到最新 `bccee19`，并将启动脚本 `Desktop\tanktest\run_2v3_laika.cmd` 的工作目录指向 `Desktop\tanktest\tank-trouble-rust`，自动加载 `local_assets\skins\4399_original` 原版贴图与原版音效（窗口内按 `V` 也可随时切换皮肤）。
+3. **测试与同步**：
+   - 桌面端、服务端、WASM 测试全部零警告通过，已同步完整对话记录并推送 `main`（`8e4d6b1`）与 `sdk-blackbox`（`bccee19`），本机 `11111` 端口服务也已重启更新。
+
+现在看观战节奏应该舒服多了，开局不会互秒，大家靠走位抢箱子打配合～看看效果怎么样！
+
+## User #110 (2026-12-07T02:58:39Z)
+
+这咋回事没弹幕一直显示躲避弹幕，感觉好多时候思考显示的内容和实际不符，只有你自己做的bot效果好一点
+
+### Assistant #799 (2026-12-07T02:58:52Z)
+
+好眼力！截图里场上明显没有可见子弹，但红蓝两辆车头顶同时显示“闪避弹幕”。正在排查 `bot_pool.rs` 的思考文案映射与 `tank_ai` 中 `LaikaStatus::Dodging` 的触发/清除条件（重点看是否是开局状态滞留、隐形地雷，或状态翻译过粗）。
+
+### Assistant #800 (2026-12-07T02:59:10Z)
+
+破案了！！找到**两个核心原因**导致场上明明没弹幕却一直显示“闪避弹幕”：
+1. **原版 `opening.rs` 的优先级衰减机制导致 `self.goal` 长期滞留**：触发一次 `Dodge` 后 `priority = 1.0`，之后每 10 tick 才乘 `0.9` 衰减；哪怕子弹早就没了、动作栈也早已执行完，要从 `1.0` 衰到 `< 0.1`（追击权重）得花 **220 tick（近 9 秒）**，这 9 秒里 `self.goal` 一直卡在 `LaikaStatus::Dodging`，头顶就一直挂着“闪避弹幕”！
+2. **状态文案过粗**：`LaikaStatus::Dodging` 既代表躲子弹，又代表躲隐形地雷/破片/追踪弹，且不知道动作是否已经做完。
+
+顺便再查一下 `spectator_hud.rs` 里有没有对 `thought` 文案做额外缓存，然后一起彻底修好！
+
+### Assistant #801 (2026-12-07T02:59:33Z)
+
+查明原因了！`spectator_hud.rs` 没有缓存，真正原因是 `opening.rs` 触发一次闪避后把 `priority` 设为 `1.0`，动作栈早空了、弹幕早没了，它还是得花 **220 tick（近 9 秒）** 衰减完，期间一直返回旧的 `LaikaStatus::Dodging` -> 映射成“闪避弹幕”！另外 `Laika` 目前只有 8 个死板的枚举文案，躲地雷、撤离破片、开局停顿全糊成“闪避弹幕”或“待命观察”。
+
+顺便也查一下你截图底部 HUD 为什么场上没子弹却显示“活弹 2 / 活弹 5”，一起修干净！
+
+### Assistant #802 (2026-12-07T03:00:46Z)
+
+顺手查一下 `snapshot.rs` 里 `live_bullets` 统计的是不是包含隐形地雷。
+
+### Assistant #803 (2026-12-07T03:01:01Z)
+
+彻底查清了！你截图底部显示的 `活弹 2 / 活弹 5`，其实是 `snapshot.rs` 把场上**7 颗已经潜伏隐身的地雷**算进了 `live_bullets`！所以出现两个问题叠在一起：
+1. 场上真的埋了 7 颗隐形地雷，`Laika` 凭记忆绕开地雷时，被粗暴的 `LaikaStatus::Dodging` 统一翻译成了“闪避弹幕”。
+2. `opening.rs` 闪避动作完成后如果没重置优先级，也会滞留旧的 `Dodging` 状态。
+
+现在直接做三处根治：
+- **修复 `opening.rs` 闪避状态滞留**：动作栈空了立刻切回真实状态，不再挂着旧的“闪避弹幕”发呆。
+- **给 `LaikaBot` 加上实时精准思考文案（`bot.thought()`）**：按当帧实际执行的分支精确显示——如`绕开潜伏地雷`、`去捡护盾箱`、`去捡蛮牛箱`、`远离破片爆区`、`追踪已发·拉扯掩体`、`加特林扫射跟踪!`、`蛮牛蓄力冲锋!`、`分路包抄侧翼`、`礼让队友先行`等，做到所显即所做。
+- **底部队伍卡片细化显示**：把在飞子弹与场上地雷分开统计（有雷时显示 `雷N`），观战一眼就能看懂场上有没有隐形地雷。
+
+正在修改代码并重新构建推送！
+
+### Assistant #804 (2026-12-07T03:03:55Z)
+
+代码修改已就位，正在清理 `laika_status_label` 的条件编译标注，并运行 `tank_ai` 与 `tank_debug_app` 测试及重编。
+
+### Assistant #805 (2026-12-07T03:04:25Z)
+
+正在后台跑测试并编译 Release，等待完成。
+
+### Assistant #806 (2026-12-07T03:07:43Z)
+
+测试全部通过！清理掉 `lib.rs` 里 1 条未用导入后同步推送 `main` 与 `sdk-blackbox`，并马上用新版在你电脑上重新拉起原版贴图 2v3 观战窗口。
+
+### Assistant #807 (2026-12-07T03:08:17Z)
+
+等待零警告编译及双分支推送完成。

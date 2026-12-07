@@ -88,6 +88,8 @@ impl Tactics {
         let input = self.apply_action(maze, tank.pose);
         let status = if input.fire && self.goal == LaikaStatus::Aiming {
             LaikaStatus::Firing
+        } else if self.actions.is_empty() && input == TankInput::default() {
+            LaikaStatus::Idle
         } else {
             self.goal
         };
@@ -112,6 +114,9 @@ impl Tactics {
                 .filter(|other| other.id != tank.id && other.alive && !is_ally(snapshot, tank.id, other.id))
         };
         let mut best = None;
+        if self.actions.is_empty() && self.goal == LaikaStatus::Dodging {
+            self.priority = 0.0;
+        }
         let mut priority = self.priority * 0.9;
         let mut offer = |weight, goal, period| {
             if weight > priority {

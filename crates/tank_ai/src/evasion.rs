@@ -510,13 +510,38 @@ impl WorldThreats {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DodgeReason {
+    Bullets,
+    Laser,
+    Beam,
+    Mine,
+    Homing,
+    Blast,
+}
+
+impl DodgeReason {
+    pub(crate) const fn thought(self) -> &'static str {
+        match self {
+            Self::Bullets => "闪避来袭弹幕",
+            Self::Laser => "闪避激光瞄准",
+            Self::Beam => "躲避死光/冲锋",
+            Self::Mine => "绕开潜伏地雷",
+            Self::Homing => "绕角甩开追踪弹",
+            Self::Blast => "远离破片爆区",
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Threats {
     flights: Vec<FlightLine>,
     flight_entries: Vec<FlightEntry>,
     beams: Vec<BeamEntry>,
-    blasts: Vec<(Point, f64)>,
+    blasts: Vec<(Point, f64, DodgeReason)>,
     mines: Vec<MineSnapshot>,
+    has_laser_beam: bool,
+    has_heavy_beam: bool,
     shield: Option<(f64, usize)>,
     max_threat_tick: usize,
 }
@@ -607,17 +632,21 @@ impl Threats {
                 if projectile.kind == ProjectileKind::FragBomb
                     && distance(center, projectile.position) < (FRAG_RANGE + 0.5) * maze.scale()
                 {
-                    threats
-                        .blasts
-                        .push((projectile.position, FRAG_RANGE * maze.scale()));
+                    threats.blasts.push((
+                        projectile.position,
+                        FRAG_RANGE * maze.scale(),
+                        DodgeReason::Blast,
+                    ));
                 }
                 if projectile.kind == ProjectileKind::Homing
                     && (projectile.homing_target == Some(tank.id) || projectile.homing_active)
                     && distance(center, projectile.position) < 3.2 * maze.scale()
                 {
-                    threats
-                        .blasts
-                        .push((projectile.position, 2.6 * maze.scale()));
+                    threats.blasts.push((
+                        projectile.position,
+                        2.6 * maze.scale(),
+                        DodgeReason::Homing,
+                    ));
                 }
             }
         } else {
@@ -646,17 +675,21 @@ impl Threats {
                 if projectile.kind == ProjectileKind::FragBomb
                     && distance(center, projectile.position) < (FRAG_RANGE + 0.5) * maze.scale()
                 {
-                    threats
-                        .blasts
-                        .push((projectile.position, FRAG_RANGE * maze.scale()));
+                    threats.blasts.push((
+                        projectile.position,
+                        FRAG_RANGE * maze.scale(),
+                        DodgeReason::Blast,
+                    ));
                 }
                 if projectile.kind == ProjectileKind::Homing
                     && (projectile.homing_target == Some(tank.id) || projectile.homing_active)
                     && distance(center, projectile.position) < 3.2 * maze.scale()
                 {
-                    threats
-                        .blasts
-                        .push((projectile.position, 2.6 * maze.scale()));
+                    threats.blasts.push((
+                        projectile.position,
+                        2.6 * maze.scale(),
+                        DodgeReason::Homing,
+                    ));
                 }
                 trace(
                     projectile.position,
@@ -685,6 +718,7 @@ impl Threats {
                     // 隔着实墙的激光瞄准线打不到本车，不能触发无意义规避导致双方隔墙互锁。
                     if clear(maze, nearest, center) {
                         threats.push_beam(from, to);
+                        threats.has_laser_beam = true;
                     }
                 }
             }
@@ -699,10 +733,15 @@ impl Threats {
             if distance(center, mine.position) <= reach + FRAG_RANGE * maze.scale() {
                 threats.mines.push(*mine);
             }
-            if mine.armed && !friendly_mine && distance(center, mine.position) < FRAG_RANGE * maze.scale() {
-                threats
-                    .blasts
-                    .push((mine.position, FRAG_RANGE * maze.scale()));
+            if mine.armed
+                && !friendly_mine
+                && distance(center, mine.position) < FRAG_RANGE * maze.scale()
+            {
+                threats.blasts.push((
+                    mine.position,
+                    FRAG_RANGE * maze.scale(),
+                    DodgeReason::Mine,
+                ));
             }
         }
         // Fair zero-cheat memory of previously observed mines that have since cloaked.
@@ -738,10 +777,12 @@ impl Threats {
                 if ray.points.is_empty() {
                     let end = offset(ray.origin, angle, maze.scale() * 10.0);
                     threats.push_beam(ray.origin, end);
+                    threats.has_heavy_beam = true;
                 } else {
                     for pair in ray.points.windows(2) {
                         if squared_distance_to_line(pair[0], pair[1], center) <= reach_sq {
                             threats.push_beam(pair[0], pair[1]);
+                            threats.has_heavy_beam = true;
                         }
                     }
                 }
@@ -788,6 +829,7 @@ impl Threats {
                     && clear(maze, from, center)
                 {
                     threats.push_beam(from, end);
+                    threats.has_heavy_beam = true;
                 }
             }
         }
@@ -868,14 +910,39 @@ impl Threats {
         threats.dodge_trajectories_with_lut(maze, tank, motion, &mut lut, intended, previous)
     }
 
-    pub(crate) fn nearby_blast(&self, maze: &Maze, center: Point) -> Option<Cell> {
+    pub(crate) fn nearby_blast(&self, maze: &Maze, center: Point) -> Option<(Cell, DodgeReason)> {
         self.blasts
             .iter()
-            .filter_map(|&(p, radius)| {
-                (distance(p, center) < radius && clear(maze, p, center)).then_some(p)
+            .filter_map(|&(p, radius, reason)| {
+                (distance(p, center) < radius && clear(maze, p, center)).then_some((p, reason))
             })
-            .min_by(|&a, &b| distance(a, center).total_cmp(&distance(b, center)))
-            .and_then(|p| maze.cell_at(p))
+            .min_by(|&(a, _), &(b, _)| distance(a, center).total_cmp(&distance(b, center)))
+            .and_then(|(p, reason)| maze.cell_at(p).map(|c| (c, reason)))
+    }
+
+    pub(crate) fn primary_dodge_reason(&self, position: Point, scale: f64) -> DodgeReason {
+        if self.has_heavy_beam {
+            return DodgeReason::Beam;
+        }
+        if self.has_laser_beam {
+            return DodgeReason::Laser;
+        }
+        let near_mine = self
+            .mines
+            .iter()
+            .any(|m| distance(m.position, position) < (m.trigger_radius + scale * 1.1));
+        if near_mine && self.flight_entries.is_empty() {
+            return DodgeReason::Mine;
+        }
+        if self.flight_entries.is_empty() {
+            if let Some(&(_, _, reason)) = self.blasts.first() {
+                return reason;
+            }
+            if !self.mines.is_empty() {
+                return DodgeReason::Mine;
+            }
+        }
+        DodgeReason::Bullets
     }
 
     /// Compare the planned motion and several short steering and drive sequences.
