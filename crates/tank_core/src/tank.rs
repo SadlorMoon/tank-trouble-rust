@@ -743,6 +743,8 @@ impl Tank {
         forward_speed: f64,
         effects: &mut SkidEffects<'_>,
     ) -> bool {
+        // 每 tick 刷新本步起点，避免冲锋中途碰墙时闪现回弹回冲锋起点。
+        self.movement_origin = self.pose;
         self.advance_motion(
             maze,
             TankInput {

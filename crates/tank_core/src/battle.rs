@@ -1354,6 +1354,7 @@ impl Battle {
         let tanks = &mut self.tanks;
         let events = &mut self.last_events.0;
         self.special.steer_remotes(inputs, existing_specials);
+        let custom_teams = self.custom_teams;
         let hits_before_toro = hits.len();
         self.special.advance_equipment(
             &self.maze,
@@ -1364,6 +1365,7 @@ impl Battle {
                 rng: &mut self.rng,
                 particles: &mut self.skid_particles,
             },
+            custom_teams.as_ref(),
         );
         for &hit in &hits[hits_before_toro..] {
             events.push(SimEvent::Kill {
@@ -1376,7 +1378,6 @@ impl Battle {
             let alive = tank.is_alive();
             tank.equipment.advance_shield(alive);
         }
-        let custom_teams = self.custom_teams;
         let hits_before_bullets = hits.len();
         retain_existing(&mut self.bullets, existing_bullets, |bullet| {
             bullet.advance(&self.maze, tanks, hits, events, custom_teams.as_ref())

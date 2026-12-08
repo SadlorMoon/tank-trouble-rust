@@ -518,9 +518,11 @@ fn toro_uses_ten_charge_ticks_then_fifteen_forced_ticks_with_fading_trail() {
     let frame = battle.snapshot();
     let [a, b, c, d] = frame.toro_trails()[0].corners;
     assert_eq!([a, d], [b, c]);
+    let expected_horn_x = battle.tanks[0].pose().position.x + battle.maze.scale() * 4.5 / 16.0;
+    let expected_radius = (battle.maze.scale() * 0.14).max(5.0);
     assert!(matches!(frame.equipment()[0], EquipmentSnapshot::ElToro {
         horns, radius, ..
-    } if horns[0].x == start.position.x + battle.maze.scale() * 4.5 / 16.0 && radius == 5.0));
+    } if (horns[0].x - expected_horn_x).abs() < 1e-9 && (radius - expected_radius).abs() < 1e-9));
     for _ in 1..ELTORORUNTIME {
         battle.step(&[throttle, IDLE]).unwrap();
     }
@@ -540,18 +542,20 @@ fn toro_uses_ten_charge_ticks_then_fifteen_forced_ticks_with_fading_trail() {
 }
 
 #[test]
-fn toro_charge_matches_as1_without_non_original_ram_kill_and_stops_at_a_wall() {
+fn toro_charge_rams_enemy_and_stops_cleanly_at_a_wall() {
     let maze = corridor();
     let mut battle = line_battle(at(&maze, 10, 90.0), at(&maze, 11, 270.0), maze);
     let start_x = battle.tanks[0].pose().position.x;
     assert!(battle.set_equipment(0, Some(EquipmentKind::ElToro)));
     battle.step(&[FIRE, IDLE]).unwrap();
-    // 4399 原版 eq_el_toro.as 仅冲锋并反弹子弹，不包含撞毁敌车逻辑。
+    // 升级版蛮牛冲锋可撞毁路径上的敌方坦克，且撞墙后稳稳停在墙边不闪现回起点。
+    let mut ram_hits = Vec::new();
     for _ in 0..15 {
-        assert!(battle.step(&[IDLE, IDLE]).unwrap().hits.is_empty());
+        ram_hits.extend(battle.step(&[IDLE, IDLE]).unwrap().hits);
     }
     assert!(battle.tanks[0].pose().position.x > start_x);
-    assert!(battle.tanks[1].is_alive());
+    assert_eq!(ram_hits, vec![Hit { owner: 0, victim: 1 }]);
+    assert!(!battle.tanks[1].is_alive());
 
     let maze = Maze::from_passages(4, 1, &[]).unwrap();
     let mut wall = line_battle(at(&maze, 1, 90.0), at(&maze, 2, 270.0), maze);

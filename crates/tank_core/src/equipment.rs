@@ -2,12 +2,20 @@
 
 use crate::math::{as1_weapon_direction, Aabb};
 use crate::tank::SkidEffects;
-use crate::{Hit, Maze, Point, Tank, TankId};
+use crate::{Hit, Maze, Point, Tank, TankId, MAX_TANKS};
 
 pub const ELTOROCHARGETIME: u32 = 10;
 pub const ELTORORUNTIME: u32 = 15;
 pub const ELTOROSPEED: f64 = 8.0;
 pub const ELTOROSIZE: f64 = 5.0;
+/// 蛮牛车头反弹护盾半宽比例（覆盖整个车头与两侧前履带角）。
+const ELTORO_FRONT_HALF_WIDTH_RATIO: f64 = 4.4 / 16.0;
+/// 蛮牛车头反弹护盾中心前伸比例。
+const ELTORO_FRONT_OFFSET_RATIO: f64 = 4.0 / 16.0;
+/// 蛮牛车头反弹护盾厚度半径比例（按迷宫 scale 等比缩放）。
+const ELTORO_SHIELD_RADIUS_RATIO: f64 = 0.14;
+/// 蛮牛冲锋撞击敌方坦克的扫掠命中半径比例（约两车半宽之和）。
+const ELTORO_RAM_RADIUS_RATIO: f64 = 0.38;
 pub const ELTORO_MAX_IMPACTS: u32 = 5;
 pub const SHIELDSIZE: f64 = 70.0;
 pub const SHIELD_MAX_IMPACTS: usize = 2;
@@ -300,7 +308,7 @@ impl Equipment {
                 owner,
                 phase: toro.phase,
                 horns: toro.horns.unwrap_or_else(|| horns(tank, scale)),
-                radius: ELTOROSIZE,
+                radius: toro_shield_radius(scale),
                 impacts_left: ELTORO_MAX_IMPACTS.saturating_sub(toro.impacts),
             }),
             Self::Shield(shield) => Some(EquipmentSnapshot::Shield {
@@ -315,11 +323,37 @@ impl Equipment {
     }
 }
 
+#[inline]
+fn toro_shield_radius(scale: f64) -> f64 {
+    (scale * ELTORO_SHIELD_RADIUS_RATIO).max(ELTOROSIZE)
+}
+
 fn horns(tank: &Tank, scale: f64) -> [Point; 2] {
     let forward = as1_weapon_direction(tank.weapon_rotation());
     let side = Point::new(-forward.y, forward.x);
     let front = tank.pose().position.offset(forward, scale * 4.5 / 16.0);
     [-1.0, 1.0].map(|sign| front.offset(side, sign * scale * 3.0 / 16.0))
+}
+
+fn toro_front_bar(tank: &Tank, scale: f64) -> (Point, Point, Point, f64) {
+    let forward = as1_weapon_direction(tank.weapon_rotation());
+    let side = Point::new(-forward.y, forward.x);
+    let front = tank
+        .pose()
+        .position
+        .offset(forward, scale * ELTORO_FRONT_OFFSET_RATIO);
+    let half_width = scale * ELTORO_FRONT_HALF_WIDTH_RATIO;
+    (front, forward, side, half_width)
+}
+
+fn closest_point_on_segment(a: Point, b: Point, p: Point) -> Point {
+    let ab = b.offset(a, -1.0);
+    let len_sq = ab.dot(ab);
+    if len_sq <= f64::EPSILON {
+        return a;
+    }
+    let t = (p.offset(a, -1.0).dot(ab) / len_sq).clamp(0.0, 1.0);
+    a.offset(ab, t)
 }
 
 pub(crate) fn advance_toros(
@@ -329,21 +363,26 @@ pub(crate) fn advance_toros(
     trails: &mut Vec<ToroTrail>,
     hits: &mut Vec<Hit>,
     effects: &mut SkidEffects<'_>,
+    custom_teams: Option<&[u8; MAX_TANKS]>,
 ) {
     trails.retain_mut(|trail| {
         trail.age += 1;
         trail.age < 4
     });
-    for (owner, tank) in tanks.iter_mut().enumerate() {
-        let Equipment::ElToro(mut toro) = tank.equipment else {
+    let tank_count = tanks.len();
+    let scale = maze.scale();
+    let ram_radius_sq = (scale * ELTORO_RAM_RADIUS_RATIO).powi(2);
+    let walls = maze.drawn_walls();
+
+    for owner in 0..tank_count {
+        let Equipment::ElToro(mut toro) = tanks[owner].equipment else {
             continue;
         };
-        if !tank.is_alive() || toro.impacts >= ELTORO_MAX_IMPACTS {
-            tank.equipment = Equipment::None;
+        if !tanks[owner].is_alive() || toro.impacts >= ELTORO_MAX_IMPACTS {
+            tanks[owner].equipment = Equipment::None;
             continue;
         }
-        let scale = maze.scale();
-        let start = horns(tank, scale);
+        let start = horns(&tanks[owner], scale);
         toro.horns = Some(start);
         let run_left = match toro.phase {
             ToroPhase::Charging { ticks_left: 1 } => ELTORORUNTIME,
@@ -357,19 +396,44 @@ pub(crate) fn advance_toros(
             ToroPhase::Ready => 0,
         };
         if run_left == 0 {
-            tank.equipment = Equipment::ElToro(toro);
+            tanks[owner].equipment = Equipment::ElToro(toro);
             continue;
         }
-        let forward = as1_weapon_direction(tank.weapon_rotation());
-        let clear = tank.advance_charge(maze, smooth, ELTOROSPEED, effects);
+        let prev_pos = tanks[owner].pose().position;
+        let forward = as1_weapon_direction(tanks[owner].weapon_rotation());
+        let clear = tanks[owner].advance_charge(maze, smooth, ELTOROSPEED, effects);
+        let new_pos = tanks[owner].pose().position;
+        let ram_tip_end = new_pos.offset(forward, scale * 4.5 / 16.0);
+
+        // 蛮牛冲锋扫掠撞击：撞毁路径上的非己方/非同队敌车，并做墙体遮挡校验防隔墙杀。
+        for victim in 0..tank_count {
+            if victim == owner || !tanks[victim].is_alive() {
+                continue;
+            }
+            if crate::battle::same_team(custom_teams, tank_count, owner, victim)
+                || custom_teams.is_some_and(|teams| teams[owner] == teams[victim])
+            {
+                continue;
+            }
+            let vpos = tanks[victim].pose().position;
+            let closest = closest_point_on_segment(prev_pos, ram_tip_end, vpos);
+            let diff = vpos.offset(closest, -1.0);
+            if diff.dot(diff) <= ram_radius_sq && walls.first_entry(closest, diff).is_none() {
+                tanks[victim].alive = false;
+                hits.push(Hit { owner, victim });
+            }
+        }
+
         toro.phase = ToroPhase::Running {
             ticks_left: run_left - 1,
         };
+        let end_horns = horns(&tanks[owner], scale);
+        toro.horns = Some(end_horns);
         let trail_edge = start.map(|p| p.offset(forward, -scale * 5.5 / 16.0));
         let [start_left, start_right] = toro.trail_edge.unwrap_or(trail_edge);
         let [end_left, end_right] = trail_edge;
         toro.trail_edge = Some(trail_edge);
-        tank.equipment = if clear && run_left > 1 {
+        tanks[owner].equipment = if clear && run_left > 1 {
             Equipment::ElToro(toro)
         } else {
             Equipment::None
@@ -379,7 +443,6 @@ pub(crate) fn advance_toros(
             corners: [start_left, end_left, end_right, start_right],
             age: 0,
         });
-        let _ = hits;
     }
 }
 
@@ -431,21 +494,17 @@ pub(crate) fn repulsion(
             let normal = offset.offset(delta, time);
             (normal.dot(delta) < 0.0).then_some((time, normal))
         }
-        Equipment::ElToro(toro) => {
-            let [a, b] = toro.horns.unwrap_or_else(|| horns(tank, scale));
-            let side = b.offset(a, -1.0);
-            let half_width = crate::det_math::hypot(side.x, side.y) / 2.0;
-            let side = Point::new(side.x / (2.0 * half_width), side.y / (2.0 * half_width));
-            let forward = Point::new(side.y, -side.x);
-            let front = a.offset(b.offset(a, -1.0), 0.5);
+        Equipment::ElToro(_) => {
+            let (front, forward, side, half_width) = toro_front_bar(tank, scale);
+            let shield_radius = toro_shield_radius(scale);
             let offset = from.offset(front, -1.0);
             let local = Point::new(offset.dot(side), offset.dot(forward));
             let travel = Point::new(delta.dot(side), delta.dot(forward));
-            let time = capsule_entry(local, travel, half_width, ELTOROSIZE)?;
-            let point = from.offset(delta, time);
-            let inside = crate::math::squared_distance_to_line(a, b, from) < ELTOROSIZE.powi(2);
-            (front.offset(point, -1.0).dot(delta) > 0.0 && (time > 0.0 || inside))
-                .then_some((time, forward))
+            let time = capsule_entry(local, travel, half_width, shield_radius)?;
+            let a = front.offset(side, -half_width);
+            let b = front.offset(side, half_width);
+            let inside = crate::math::squared_distance_to_line(a, b, from) < shield_radius.powi(2);
+            (forward.dot(delta) < 0.0 && (time > 0.0 || inside)).then_some((time, forward))
         }
         _ => None,
     }
@@ -624,5 +683,200 @@ mod tests {
                 Some(EquipmentSnapshot::ElToro { impacts_left, .. }) if impacts_left == left));
         }
         assert_eq!(tanks[0].equipment(), Some(EquipmentKind::ElToro));
+    }
+
+    #[test]
+    fn toro_charge_stops_at_wall_without_snapping_back_to_start() {
+        use crate::{Battle, BattleSettings, TankInput};
+        let maze = Maze::from_passages(
+            4,
+            1,
+            &[
+                (Cell::new(0, 0), Cell::new(1, 0)),
+                (Cell::new(1, 0), Cell::new(2, 0)),
+                (Cell::new(2, 0), Cell::new(3, 0)),
+            ],
+        )
+        .unwrap();
+        let scale = maze.scale();
+        let start = maze.cell_center(Cell::new(0, 0)).unwrap();
+        let far_enemy = maze.cell_center(Cell::new(3, 0)).unwrap();
+        let mut battle = Battle::new(
+            maze,
+            BattleSettings::default(),
+            &[TankPose::new(start, 90.0), TankPose::new(far_enemy, 270.0)],
+        )
+        .unwrap();
+        assert!(battle.set_equipment(0, Some(EquipmentKind::ElToro)));
+        let fire = TankInput {
+            fire: true,
+            ..TankInput::default()
+        };
+        let idle = TankInput::default();
+        // Trigger charge (10 ticks) + run into the right wall (15 ticks)
+        battle.step(&[fire, idle]).unwrap();
+        let mut max_x = start.x;
+        for _ in 0..25 {
+            battle.step(&[idle, idle]).unwrap();
+            let x = battle.tanks()[0].pose().position.x;
+            assert!(
+                x + 1e-6 >= max_x - scale * 0.35,
+                "El Toro snapped back during charge: x={x}, prev_max_x={max_x}, start_x={}",
+                start.x
+            );
+            if x > max_x {
+                max_x = x;
+            }
+        }
+        let final_x = battle.tanks()[0].pose().position.x;
+        assert!(
+            final_x > start.x + scale * 1.5,
+            "El Toro must remain forward near the wall, got final_x={final_x} vs start_x={}",
+            start.x
+        );
+    }
+
+    #[test]
+    fn toro_charge_rams_enemy_and_respects_teams_and_walls() {
+        use crate::{Battle, BattleSettings, KillWeapon, SimEvent, TankInput};
+        // 1. Open corridor: P0 rams and destroys P1
+        let maze = Maze::from_passages(
+            4,
+            1,
+            &[
+                (Cell::new(0, 0), Cell::new(1, 0)),
+                (Cell::new(1, 0), Cell::new(2, 0)),
+                (Cell::new(2, 0), Cell::new(3, 0)),
+            ],
+        )
+        .unwrap();
+        let p0 = maze.cell_center(Cell::new(0, 0)).unwrap();
+        let p1 = maze.cell_center(Cell::new(1, 0)).unwrap();
+        let mut battle = Battle::new(
+            maze.clone(),
+            BattleSettings::default(),
+            &[TankPose::new(p0, 90.0), TankPose::new(p1, 270.0)],
+        )
+        .unwrap();
+        assert!(battle.set_equipment(0, Some(EquipmentKind::ElToro)));
+        let fire = TankInput {
+            fire: true,
+            ..TankInput::default()
+        };
+        let idle = TankInput::default();
+        battle.step(&[fire, idle]).unwrap();
+        let mut toro_killed = false;
+        for _ in 0..25 {
+            battle.step(&[idle, idle]).unwrap();
+            if battle.last_events().iter().any(|ev| {
+                matches!(
+                    ev,
+                    SimEvent::Kill {
+                        owner: 0,
+                        victim: 1,
+                        weapon: KillWeapon::ElToro
+                    }
+                )
+            }) {
+                toro_killed = true;
+                break;
+            }
+        }
+        assert!(toro_killed, "El Toro charge must ram and kill enemy tank");
+        assert!(!battle.tanks()[1].is_alive());
+        assert!(battle.tanks()[0].is_alive());
+
+        // 2. Teammates are immune to friendly ram
+        let p2 = maze.cell_center(Cell::new(3, 0)).unwrap();
+        let mut team_battle = Battle::new(
+            maze,
+            BattleSettings::default(),
+            &[
+                TankPose::new(p0, 90.0),
+                TankPose::new(p1, 270.0),
+                TankPose::new(p2, 270.0),
+            ],
+        )
+        .unwrap();
+        team_battle.set_custom_teams(&[0, 0, 1]).unwrap();
+        assert!(team_battle.set_equipment(0, Some(EquipmentKind::ElToro)));
+        team_battle.step(&[fire, idle, idle]).unwrap();
+        for _ in 0..25 {
+            team_battle.step(&[idle, idle, idle]).unwrap();
+        }
+        assert!(
+            team_battle.tanks()[1].is_alive(),
+            "El Toro must not ram-kill a teammate"
+        );
+
+        // 3. Wall between cells blocks ram kill
+        let walled = Maze::from_passages(2, 1, &[]).unwrap();
+        let wa = walled.cell_center(Cell::new(0, 0)).unwrap();
+        let wb = walled.cell_center(Cell::new(1, 0)).unwrap();
+        let mut wall_battle = Battle::new(
+            walled,
+            BattleSettings::default(),
+            &[TankPose::new(wa, 90.0), TankPose::new(wb, 270.0)],
+        )
+        .unwrap();
+        assert!(wall_battle.set_equipment(0, Some(EquipmentKind::ElToro)));
+        wall_battle.step(&[fire, idle]).unwrap();
+        for _ in 0..25 {
+            wall_battle.step(&[idle, idle]).unwrap();
+        }
+        assert!(
+            wall_battle.tanks()[1].is_alive(),
+            "El Toro must not ram-kill through a maze wall"
+        );
+    }
+
+    #[test]
+    fn toro_wide_front_shield_deflects_corner_bullets_across_entire_front_hull() {
+        let maze = Maze::from_passages(
+            4,
+            4,
+            &[
+                (Cell::new(1, 1), Cell::new(2, 1)),
+                (Cell::new(2, 1), Cell::new(3, 1)),
+                (Cell::new(1, 1), Cell::new(1, 2)),
+                (Cell::new(2, 1), Cell::new(2, 2)),
+            ],
+        )
+        .unwrap();
+        let scale = maze.scale();
+        let center = maze.cell_center(Cell::new(1, 1)).unwrap();
+        // Tank faces right (90 deg); test bullets aimed straight at upper and lower front hull corners!
+        let corner_y = scale * 0.20; // beyond hull half-width 0.168*scale
+        for sign in [-1.0, 0.0, 1.0] {
+            let mut tanks = [
+                Tank::new(0, TankPose::new(center, 90.0), scale),
+                Tank::new(
+                    1,
+                    TankPose::new(
+                        Point::new(center.x + scale * 0.9, center.y + sign * corner_y),
+                        270.0,
+                    ),
+                    scale,
+                ),
+            ];
+            tanks[0].equipment = Equipment::new(Some(EquipmentKind::ElToro));
+            let mut shot = Bullet::fire(&tanks[1], &maze);
+            let mut hits = Vec::new();
+            let mut events = Vec::new();
+            let mut deflected = false;
+            for _ in 0..12 {
+                let alive = shot.advance(&maze, &mut tanks, &mut hits, &mut events, None);
+                assert!(alive, "corner bullet (sign={sign}) should be deflected, not kill");
+                assert!(hits.is_empty());
+                if shot.velocity().x > 0.0 {
+                    deflected = true;
+                    break;
+                }
+            }
+            assert!(
+                deflected,
+                "wide front horn shield must deflect corner bullet (sign={sign})"
+            );
+        }
     }
 }

@@ -1210,8 +1210,17 @@ impl SpecialWeapons {
         smooth: bool,
         hits: &mut Vec<Hit>,
         effects: &mut SkidEffects<'_>,
+        custom_teams: Option<&[u8; MAX_TANKS]>,
     ) {
-        advance_toros(maze, tanks, smooth, &mut self.toro_trails, hits, effects);
+        advance_toros(
+            maze,
+            tanks,
+            smooth,
+            &mut self.toro_trails,
+            hits,
+            effects,
+            custom_teams,
+        );
     }
 
     fn aimer_ready(&self, tank: &Tank) -> bool {

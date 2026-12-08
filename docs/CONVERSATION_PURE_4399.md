@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 5194 条步骤事件）
-> 完整无截断渲染：129 轮用户输入，934 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 5337 条步骤事件）
+> 完整无截断渲染：132 轮用户输入，951 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -3825,7 +3825,7 @@ WebSocket 握手直接返回了 `101 Switching Protocols`，确认 `[SSH_TUNNEL_
 
 ### Assistant #461 (2026-12-05T05:53:04Z)
 
-你电脑的 OpenSSH 服务端配置目前仅开启了 `password` 认证（为了不擅动你系统层的 `sshd_config` 配置，我不改系统服务），改用本机私有[REDACTED]ACTED]（存在本机 `<USER_HOME>\.gemini\tools\` 下，绝不进入代码仓库）让 `tanktest_ssh.py` 免命令行传密自动登录；接下来立刻进入第二步：在 `Desktop\tanktest\tank-trouble-rust` 拉取最新代码并用 16 线程编译全套 Release 二进制。
+你电脑的 OpenSSH 服务端配置目前仅开启了 `password` 认证（为了不擅动你系统层的 `sshd_config` 配置，我不改系统服务），改用本机私有[REDACTED]（存在本机 `<USER_HOME>\.gemini\tools\` 下，绝不进入代码仓库）让 `tanktest_ssh.py` 免命令行传密自动登录；接下来立刻进入第二步：在 `Desktop\tanktest\tank-trouble-rust` 拉取最新代码并用 16 线程编译全套 Release 二进制。
 
 ### Assistant #462 (2026-12-05T05:54:16Z)
 
@@ -3848,7 +3848,7 @@ WebSocket 握手直接返回了 `101 Switching Protocols`，确认 `[SSH_TUNNEL_
 三步已经全部跑通并验证完成！
 
 1. **免命令行传密直连通道就绪**：
-   - 检测到你电脑 OpenSSH 服务端目前仅允许 `password` 认证（为了不擅动你的系统 `sshd_config`，我没有改系统服务），已将连接封装到本机专用脚本 [tanktest_ssh.py](file:///<USER_HOME>/.gemini/tools/tanktest_ssh.py) + 仅限本机可读的私有[REDACTED]ACTED]（完全在 Git 仓库之外），后续所有子代理调用零密码[REDACTED]ACTED] SFTP 传输。
+   - 检测到你电脑 OpenSSH 服务端目前仅允许 `password` 认证（为了不擅动你的系统 `sshd_config`，我没有改系统服务），已将连接封装到本机专用脚本 [tanktest_ssh.py](file:///<USER_HOME>/.gemini/tools/tanktest_ssh.py) + 仅限本机可读的私有[REDACTED]（完全在 Git 仓库之外），后续所有子代理调用零密码[REDACTED]ACTED] SFTP 传输。
 2. **`Desktop\tanktest\tank-trouble-rust` 全套 16 线程 Release 编译完成**：
    - 已 `git pull` 至最新 `5267292`，并在 `Desktop\tanktest\` 内放置了便携 `dlltool-lld.cmd` 包装脚本；
    - 仅耗时 **1 分 03 秒**全部编好 3 个 Release 程序：
@@ -3898,7 +3898,7 @@ ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEd0QO7lTTXYvgGriaSdo0ndxcYB3wZun8wtNBSO6eHr
 
 ### Assistant #469 (2026-12-05T06:03:44Z)
 
-收到，我立刻用纯 ED25519 公私钥（完全不传密码[REDACTED]ACTED]，通过后顺手删掉本机临时密码[REDACTED]ACTED]。
+收到，我立刻用纯 ED25519 公私钥（完全不传密码[REDACTED]ACTED]，通过后顺手删掉本机临时密码[REDACTED]。
 
 ### Assistant #470 (2026-12-05T06:04:06Z)
 
@@ -7548,7 +7548,7 @@ JS 我只做了函数引用扫描，没发现死函数，但那个扫描不完�
 | **明文密码[REDACTED]ACTED] | **0 泄漏** | 跨全部历史 blob 精确匹配结果为 **0**；此前入库的对话日志里原本就已脱敏为 `[REDACTED]ACTED]`。 |
 | **GitHub / 云厂商 / AI API Token**（`ghp_`、`github_pat_`、`AIza`、`AKIA`、`sk-` 等） | **0 泄漏** | 全部历史提交均为 **0**。 |
 | **服务器公网 IP / 局域网 IP**（`[SERVER_IP]`、`[LAN_IP]`） | **0 泄漏** | **从未**出现在任何已推送的历史提交中。 |
-| **旧隧道域名**（`[SSH_TUNNEL_HOST]`）与本机路径 | **仅在历史对话记录中出现过** | 出现在旧提交的 `docs/CONVERSATION_PURE_4399.md` 与 `transcript_pure_4399.jsonl` 里（无密码[REDACTED]，只是纯域名与路径文本）；刚才更新的脱敏脚本已经把最新工作区里的这些域名、IP 和路径全部替换干净了。 |
+| **旧隧道域名**（`[SSH_TUNNEL_HOST]`）与本机路径 | **仅在历史对话记录中出现过** | 出现在旧提交的 `docs/CONVERSATION_PURE_4399.md` 与 `transcript_pure_4399.jsonl` 里（无密码[REDACTED]ACTED]，只是纯域名与路径文本）；刚才更新的脱敏脚本已经把最新工作区里的这些域名、IP 和路径全部替换干净了。 |
 
 ### 小结
 - **账号密码[REDACTED] 私钥、Token 全部安全，不需要换密码[REDACTED]ACTED]。**
@@ -8001,3 +8001,256 @@ Release 版 `tank_server` 与 `tank_desktop` 均已零警告编出，本地服�
 ### Assistant #934 (2026-12-08T13:59:35Z)
 
 全工作区 `-D warnings` 测试 **100% 通过**，Release 版 `tank_desktop.exe`、`tank_server.exe`、`tank_arena.exe` 全部零警告编出！现在执行推送前强制规则（同步主会话日志 + 敏感泄露校验）并提交推送至 `origin/main`。
+
+### Assistant #935 (2026-12-08T14:00:26Z)
+
+全部 5 个阶段已落地完成、经全量测试与内置浏览器实机视觉验收通过，并已同步对话日志推送至 `origin/main`（提交 `17b42e7`，纯代码在新增整套 Mod 生态、地图编辑器与原生桌面壳的同时，**仍净精简 16,011 行**：`+14,606 / -30,617`）。
+
+---
+
+### 一、架构收口与去冗余（告别双前端重复维护）
+- **原生 Windows WebView2 桌面壳 [`crates/tank_desktop`](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_desktop/src/main.rs)**：基于 `tao` + `wry`，进程内直接嵌入 `tank_server::spawn_server`（默认随机本地回环端口，零防火墙弹窗、关窗即退出零残留进程；支持 `F11` 原生全屏、`--lan` 局域网开房、WebView2 独立数据目录持久化偏好），Release 体积仅 **2.69 MB**。
+- **正式退役重复桌面端**：在确认 Web 端画质/特效通过浏览器实机截图验收后，删除了 26.9k 行的 `crates/tank_debug_app` 及 4 个过期脚本；双击 [Start_4399_Classic.cmd](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/launchers/Start_4399_Classic.cmd)（或直接运行 `target\release\tank_desktop.exe`）即开原生桌面窗口，[Start_4399_Online.cmd](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/launchers/Start_4399_Online.cmd) 一键局域网开房。
+- **统一事件总线与工具整理**：
+  - [tank_core/src/battle.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/battle.rs) 补全 10 类只读 `SimEvent`（开火、弹墙、子弹到期、箱子生成/落地/拾取、地雷落地/激活/引爆、护盾受击、斗牛蓄力、击杀），零影响 `GameRng` 与 `golden_4399` 哈希；`tank_wasm` 直接输出 `events[]` 并大幅瘦身 [tracker.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_wasm/src/tracker.rs)。
+  - 4 个离线 Bot 评测脚本归档至 [tools/benchmarks/](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/tools/benchmarks/_common.py) 并抽取公共 `_common.py`。
+
+---
+
+### 二、Web 前端模块化 + 全量对齐桌面端与原版 4399 画质/特效
+从巨石 `web/app.js` 拆出 4 个职责清晰的独立模块：[audio.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/js/audio.js)、[mods.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/js/mods.js)、[hud_renderer.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/js/hud_renderer.js)、[map_editor.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/js/map_editor.js)，并逐项补齐双端对拍找出的全部 20+ 处画质与特效差距：
+- **贴图与清晰度（[sprites4399.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/sprites4399.js) / [hud_renderer.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/js/hud_renderer.js)）**：
+  - 旋转贴图多级 **Mipmap 金字塔**（消除小缩放边缘抖动发虚）、解除 1.5×/2.0× DPR 上限、地板/墙壁/1px 外黑框整数对齐与动态左右边栏避让（宽迷宫零遮挡）。
+  - 预加载全部 `death_ray_fire_01..11` 帧、修复地雷 1-tick 提前闪烁门控、补齐 16P 与自定义队伍配色并修复非莱卡 Bot 误染莱卡灰、矢量回退模式补齐炮塔高光/遥控天线球/金属渐变牛角。
+- **特效全量对齐（[vfx4399.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/vfx4399.js)）**：
+  - 接入 WASM `frozen` & `effect_tick`，回合冻结期与回放暂停时粒子、残骸、震屏、瞄准线、死光闪电、炮塔后坐力与地雷闪烁全部定格。
+  - 改回 **25Hz 确定性物理像素震屏**；移除 5–8 人多人特效降级；补齐追踪/遥控弹到期 20 团消散烟；修复斗牛角光在冲锋阶段误亮、软云随机缩小误伤牛气/尾烟、爆炸残骸子步防穿墙、护盾六边形网格锚定世界空间不随震屏滑移。
+- **HUD 与观战体验**：权威 `SimEvent::Kill` 击杀播报与武器彩色标签、回合结算居中获胜/平局横幅 + 余震倒计时 + 实时莱卡 AI 状态、12-tick 经典加分冒烟、HiDPI 莱卡头像、按 `unit` 缩放且置于地面云层之下的轨迹点（阵亡即清）、`V` 切换贴图/矢量与 `P` 切换碰撞探针。
+
+---
+
+### 三、MC 式文件夹社区 Mod 体系（不含自定义武器，纯正 4399 物理）
+- **统一目录与热扫描**：服务端 [mods.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/src/mods.rs) 动态扫描 [mods/](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/mods/README.md)（防路径穿越、禁止外网读取 Bot 源码），提供 `/api/mods`、`/api/mods/maps/<id>`、`/mods/<kind>/<id>/...` 接口，拖入新包后点游戏内 **「模组 Mod」** 页的 **「刷新扫描」** 即可热切换，无需重启：
+  - `mods/skins/<id>/` — 皮肤包（支持缺图自动回退 4399 原版）
+  - `mods/sounds/<id>/` — 音效包（支持缺音自动回退 4399 原版）
+  - `mods/bots/<id>/` — 社区 Bot（自动并入选人列表）
+  - `mods/maps/<id>/map.json` — 自定义迷宫地图（[maze.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/maze.rs) 新增 `CustomMapSpec`，仅墙体/出生点/禁箱格，**联机由房主通过 `CustomMapWire` 自动下发，队友不装图也能玩**；内置示例 [crossroads/map.json](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/mods/maps/crossroads/map.json) + 菜单内自带 **可视化迷宫地图编辑器**）
+  - `mods/vfx/<id>/vfx.json` — 基于 `SimEvent` 的声明式特效包（内置示例 [neon_arcade/vfx.json](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/mods/vfx/neon_arcade/vfx.json)）
+  - 模板目录 [mods/_templates/](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/mods/_templates) 与中文说明书 [mods/README.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/mods/README.md) 已就绪。
+
+---
+
+### 四、验证汇总
+- `RUSTFLAGS='-D warnings' cargo test --workspace --all-targets`：**0 警告、100% 通过**（含 `tank_core` 104 项、`tank_ai` 28 项 + `golden_4399` 5 项、`tank_net` 2 项、`tank_wasm` 9 项、`tank_server` 22 项含自定义地图 0 不同步联机同步测试、`tank_desktop` 3 项、`tank_arena` 6 项）。
+- Release 产物全部更新并零警告编出：`tank_desktop.exe`（2.69 MB）、`tank_server.exe`（2.09 MB）、`tank_arena.exe`（1.00 MB）、[web/tank_wasm.wasm](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/tank_wasm.wasm)（589 KB）。
+- 内置浏览器实机验收：主界面、1v1 莱卡、「模组 Mod」热切换（`classic`/`neon_arcade`）、`crossroads` 7×5 地图居中避让、可视化地图编辑器画墙 + 本地试玩、4P 混战权威武器击杀标签与结算横幅 **全部 0 控制台报错、0 4xx/5xx 失败请求通过**。
+- 已运行 [sync_conversation_log.py](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/tools/sync_conversation_log.py) 同步主会话日志（0 敏感泄露，5,194 行合法 JSONL）随 `17b42e7` 推送。
+
+现在你可以直接双击 [Start_4399_Classic.cmd](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/launchers/Start_4399_Classic.cmd) 或运行 `target\release\tank_desktop.exe` 体验全新的原生桌面壳、对齐后的 4399 画质/特效、Mod 热切换和地图编辑器！
+
+## User #130 (2026-12-08T14:16:14Z)
+
+"<USER_HOME>\Desktop\hajimi\CentBrowser_4.3_Flash_Portable\start_4399_ai_debug.bat"我在里面重新打开了两个原版游戏，请重新抓下来分析，我之前抓的不知道有没有问题，这次抓完整
+
+### Assistant #936 (2026-12-08T14:16:40Z)
+
+已连上 CentBrowser 调试端口 `9223`，定位到你打开的两个原版游戏标签页：
+1. **`TankTrouble Classic`**：`https://classic.tanktrouble.com/`
+2. **`坦克动荡2（4399）`**：`https://www.4399.com/flash/137953_4.htm`
+
+我现在通过 CDP 枚举这两个页面的全部 iframe、`<object>`/`<embed>` 与已加载资源，把两个原版游戏的完整 SWF（以及可能存在的子 SWF / 外部资源）全量抓取到临时目录中，随后展开深度解析与比对。
+
+### Assistant #937 (2026-12-08T14:18:04Z)
+
+初步已抓到两个入口文件，发现关键线索：
+1. **`TankTrouble Classic`**：已完整抓到主程序 **`TankTrouble_v4.03.swf`**（347 KB，Flash 8，712×490，25 FPS，30 条音效，81 导出符号，78 KB ActionScript）。
+2. **`4399 坦克动荡2`**：`main.swf` 是 4399 的 AS3 外壳加载器，真正游戏路径藏在它内嵌的 XML（`cid=2`）和内嵌子 SWF（`cid=13` `L4399Main_gamefile`）里。
+
+我现在把 4399 外壳里的内嵌 XML 与子 SWF 全部解开，顺藤摸瓜把 **4399 真正的游戏主体 SWF** 也完整抓下来，再和 `TankTrouble_v4.03.swf` 做逐字节/逐标签/逐脚本对比！
+
+### Assistant #938 (2026-12-08T14:18:18Z)
+
+顺藤摸瓜成功！从 4399 内嵌壳 `cid=13` 里解出了真正的主体游戏文件名：**`TankTroublev40.swf`**！
+也就是说你打开的两个原版游戏分别是：
+1. **官方原版 Classic**：`TankTrouble_v4.03.swf`
+2. **4399 坦克动荡2**：`TankTroublev40.swf`
+
+我现在把 `TankTroublev40.swf` 完整抓下来，并对两个 SWF 做完整的二进制结构、导出符号、音效、贴图和 ActionScript 字节码反编译比对！
+
+### Assistant #939 (2026-12-08T14:19:16Z)
+
+两个原版主体 SWF 已**100% 完整抓齐**，初步比对立刻发现了非常关键的版本差异：
+
+| 指标 | **4399 版 (`TankTroublev40.swf`)** | **官方 Classic 版 (`TankTrouble_v4.03.swf`)** |
+| :--- | ---: | ---: |
+| 压缩 / 解压体积 | 382,713 B / 721,359 B | 347,219 B / 660,031 B |
+| Flash 版本 / 舞台 / 帧率 | SWF v8 · `712×490` · **25 FPS** | SWF v8 · `712×490` · **25 FPS** |
+| 总帧数 / 导出符号 / 音效 | 58 帧 · 84 符号 · 30 条音效 | 41 帧 · 81 符号 · 30 条音效 |
+| 关键玩法脚本差异 | 保留旧联机帧与 `MazeDataLoader` | 精简联机帧，且 **`rCMissile` (+507 B)、`homingbullet` (+28 B)、`tankTroubleAI` (+40 B)、`bullet`/`fragbomb`/`gatlingBullet`/`mine`** 均有字节码改动 |
+
+我现在深度反汇编两个 SWF 的全部 ActionScript 字节码（含 `DoAction` 与所有武器/AI/特效 Sprite 内嵌脚本），并逐项核对：
+1. **v4.0 vs v4.03 具体改了哪些逻辑、数值与 Bug 修复**（尤其是 `rCMissile` 多出的 507 字节和 24 条哈希不同的音效到底差在哪）；
+2. **你之前抓的版本和这次完整抓的有没有缺漏**，以及和我们现在 `tank_core`、`local_assets/skins/4399_original/`、`local_assets/sounds/4399_original/` 是否完全一致！
+
+### Assistant #940 (2026-12-08T14:20:03Z)
+
+深入反汇编已经有了第一批硬核发现：
+1. **30 条音效**：v4.0 与 v4.03 的 **30/30 采样点数与采样率完全一致**，哈希不同只是因为当年两次编译 SWF 时 MP3 重新压制（部分 44.1 kHz 音效在 v4.03 压成了双声道），实质内容完全相同。
+2. **编译精度差异**：4399 v4.0 里 `Math.PI` 编译成了 32 位近似值 `3.141593`，而官方 v4.03 用新版 Flash 编译成了完整双精度 `3.141592653589793`。
+
+接下来我跑一遍精准语义比对脚本：过滤掉无意义的寄存器编号与跳转偏移差异，重点查清：
+- **v4.0 vs v4.03 的真实逻辑差异**（特别是 `rCMissile` 多出的 507 字节、`tankTroubleAI` 和主帧 `frame 53` vs `frame 41`）；
+- **两个原版 SWF 的全部物理常数、武器参数、30 条音效和所有导出素材**，逐条核对我们现在 `tank_core`、`local_assets/skins/4399_original` 和 `local_assets/sounds/4399_original` 有没有之前漏抓或对不上的地方！
+
+### Assistant #941 (2026-12-08T14:20:55Z)
+
+重大发现：刚才从 4399 抓下来的 `TankTroublev40.swf` 哈希是 `beb18e247944...`，和你之前抓的版本 **100% 比特级完全一致**！
+
+而且我们在 SWF 里还看到了 4 个外部共享资产子包（`Assets/GameTank.swf`、`Assets/Crate.swf`、`Assets/Laika.swf`、`Assets/Tank.swf`）。我现在把**官方 Classic v4.03** 与 **4399 v4.0** 两侧的全部 4 个外部 `Assets/*.swf` 也一并完整抓下来，做全量哈希核验 + 深度代码/常量差异报告！
+
+### Assistant #942 (2026-12-08T14:21:20Z)
+
+太稳了！先给你吃第一颗定心丸：**你之前抓的那套 4399 原版核心包完全没有缺损，4 个主力 SWF 与这次实抓 100% 比特级一致（SHA-256 一字不差）**：
+- `TankTroublev40.swf`（382 KB）— 完全一致
+- `Assets/GameTank.swf`（10 KB）— 完全一致
+- `Assets/Crate.swf`（2.3 KB）— 完全一致
+- `Assets/Laika.swf`（18 KB）— 完全一致
+
+同时这次还**多抓到了 1 个你之前没入清单的 137 KB 文件：`Assets/Tank.swf`**！我现在立刻把官方 `classic.tanktrouble.com/Assets/*.swf`（换根路径试试）以及 `Assets/Tank.swf` 的内容也一并拆开看清楚，顺便精确列出 v4.0 和 v4.03 的全部代码与功能差异！
+
+### Assistant #943 (2026-12-08T14:21:52Z)
+
+已把**双端全部 10 个核心 SWF 文件**（两侧各 1 个主程序 + 全部 4 个 `ImportAssets` 外部资产子包：`GameTank.swf`、`Crate.swf`、`Laika.swf`、`Tank.swf`）全部完整抓齐！
+
+再做最后一次 3 秒精查：检查 `GameTank.swf` 在 v4.0 与 v4.03 之间多出的 225 字节差异，并扫一遍两个主 SWF 里有没有任何 `loadMovie`/`loadClip` 动态加载的漏网文件，然后给你出完整分析总报告。
+
+### Assistant #944 (2026-12-08T14:22:33Z)
+
+两个原版游戏的**全部完整 SWF 文件（两侧各 1 个主程序 + 全部 4 个 `ImportAssets` 外部资产子包，共 10 个 SWF + 4399 外壳 `main.swf`）**已通过 CentBrowser 调试端口 `9223` 全部抓齐并保存在临时目录 [swf_capture](file:///<USER_HOME>/.gemini/antigravity/brain/229e06ff-3ead-4a17-8d0b-a38d4bb696aa/scratch/swf_capture)，并已做完二进制结构、30 条音效、ActionScript 字节码与现有仓库的全量比对。
+
+---
+
+### 一、最重要结论：你之前抓的版本有没有问题？
+**完全没问题，100% 比特级一致，没有任何缺损！**
+
+| 文件 | 本次实抓（4399 v4.0） | 本次实抓（官方 Classic v4.03） | 你之前入库提取的哈希 | 结论 |
+| :--- | ---: | ---: | :--- | :--- |
+| **主游戏 SWF** | `TankTroublev40.swf` (382,713 B)<br>`beb18e24...75df1c50` | `TankTrouble_v4.03.swf` (347,219 B)<br>`338f1868...9325f43c` | `beb18e24...75df1c50` | **4399 主文件一字不差** |
+| **`Assets/GameTank.swf`** | 10,126 B (`d1e004d4...`) | 10,351 B (`2a0d9276...`) | `d1e004d4...` | **完全一致**（v4.03 仅把按键轮询改事件监听，画面 0 改动） |
+| **`Assets/Crate.swf`** | 2,357 B (`19c320ea...`) | 2,357 B (`19c320ea...`) | `19c320ea...` | **三方 100% 一致** |
+| **`Assets/Laika.swf`** | 18,335 B (`c5bafd71...`) | 18,335 B (`c5bafd71...`) | `c5bafd71...` | **三方 100% 一致** |
+| **`Assets/Tank.swf`** | 137,672 B (`51d440c0...`) | 188,223 B (`cc116db1...`) | *(此前未入清单)* | 仅用于老网页端车库/计分板侧面坦克和帽子配饰（Classic 多了 57 张配饰位图），**战场内不用它** |
+
+- 两个主 SWF 的 `ImportAssets` 和全部外部引用字符串都扫描完毕，**确认不存在第 5 个外部资产文件**，本次抓取已经 100% 完整。
+- 核对仓库 [local_assets/sounds/4399_original/manifest.json](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/local_assets/sounds/4399_original/manifest.json) 与 [local_assets/skins/4399_original/manifest.json](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/local_assets/skins/4399_original/manifest.json)：
+  - **30/30 条原版音效**全部齐全、0 缺失 WAV；
+  - **99/99 个原版贴图条目**全部齐全、0 缺失 PNG。
+
+---
+
+### 二、4399 v4.0 vs 官方 Classic v4.03：深度反汇编逐项差异
+
+我们对两个主 SWF 做了完整的 AS1/AS2 字节码反汇编（结果保存在 [disasm/](file:///<USER_HOME>/.gemini/antigravity/brain/229e06ff-3ead-4a17-8d0b-a38d4bb696aa/scratch/swf_capture/disasm)），结论非常干净——**物理、数值、武器、AI、音效全部 100% 一致**：
+
+1. **物理与武器常量：100% 一致（0 处数值差异）**
+   - 全部 50+ 个核心常量（`MOVIEWIDTH=692`、`MOVIEHEIGHT=480`、`HEIGHTTOBOTTOM=80`、`BULLETSPEED=4.5`、`LASERSPEED=70`、`FRAGFRAGMENTS=40`、`GATLINGBULLETS=20`、`HOMINGSTARTUPTIME=50`、`MINEDETONATETIME=6`、`DEATHRAYWARMUPTIME=15`、`ELTOROCHARGETIME=10`、`ELTORORUNTIME=15`、`SHIELDSIZE=70`、`CRATESPAWNTIMEBASE=350` 等）在 **4399 v4.0**、**Classic v4.03** 和我们当前的 **`tank_core`** 三者之间 **100% 完全一致**。
+2. **玩法脚本语义比对**：
+   - `bullet`、`laser`、`aimer`、`fragbomb`、`fragbombfragment`、`gatling`、`gatlingBullet`、`shield`、`elToro`、`homingbullet`、`mine`、`rCSignal`、`deathRay`、`tankTroubleAI` 的游戏逻辑完全一致（v4.03 只是用新版 Flash 重新编译，`Math.PI` 从 32 位近似 `3.141593` 变成标准双精度 `3.141592653589793`，以及 `shieldGraphic` 顺手修了一个 `0 - HEXSIZE * 0.85` 括号运算顺序）。
+   - **唯一真正的行为改动（仅针对 Flash 键盘/鼠标兼容性）**：
+     - Classic v4.03 在 `GameTank.swf` 和 `rCMissile` 里把旧 `Key.isDown()` 轮询换成了 `Key.addListener(keyListener)`（`onKeyDown`/`onKeyUp`），并把鼠标坐标从 `_xmouse/_ymouse` 改为 `globalToLocal`——这是为了修复当年 Flash Player 新版里按键卡死和缩放后遥控导弹鼠标偏移，不影响我们 Rust/Web 的输入模型。
+     - 4399 v4.0 保留了旧版联机大厅与自定义地图上传/成就统计的废弃代码（58 帧，含 `MazeDataLoader`/`Base64`/`setupCustomMaze`）；Classic v4.03 删掉了这些已停服的联机帧（精简为 41 帧，保留纯本地游玩）。
+3. **30 条音效**：
+   - v4.0 与 v4.03 的 **30/30 条音效采样点数与采样率完全相同**，只是当年重新导出 SWF 时 MP3 编码参数略异（如 `soundHomingFire`、`soundMine*` 在 v4.03 压成了双声道），声音本体完全一致。
+4. **彩蛋发现**：
+   - 两个 SWF 里其实都藏着当年作者写到一半没上线的未启用符号：`electricbullet`（电球原型）和 `fluid` / `fluidDiffuse` / `fluidLBM`（流体烟雾实验代码），主游戏流程里都不会刷出它们。
+
+---
+
+### 三、如果你需要保留这两份原版 SWF 备份
+目前抓到的完整 10 个 SWF + 4399 外壳文件都放在临时目录 [swf_capture](file:///<USER_HOME>/.gemini/antigravity/brain/229e06ff-3ead-4a17-8d0b-a38d4bb696aa/scratch/swf_capture)（不污染 Git 仓库）。如果你还想顺便从 `Assets/Tank.swf` 里提取原版侧面坦克/配饰贴图做成皮肤或计分板素材，随时说一声就行！
+
+## User #131 (2026-12-08T14:26:49Z)
+
+保留备份但不上传，然后告诉我原版蛮牛和护盾是怎么处理的，4.03和4399的一样吗，蛮牛到现在还是位移到一半如果撞到墙或者别的车就会回弹闪现，我从来没见过ai拿蛮牛能击败别人，更别说反弹子弹了
+
+### Assistant #945 (2026-12-08T14:26:49Z)
+
+好，备份保留在本地临时目录不入 Git 仓库。我现在直接逐行反编译原版 SWF 里的 **`elToro`（蛮牛）**、**`shield`（护盾）**、**`bullet`/各武器碰撞** 以及 **`tankTroubleAI`** 里所有与蛮牛/护盾相关的源码逻辑，并拿来和我们现在的 `tank_core`、`tank_ai` 和前端插值逐行对照，彻底查清：
+1. 原版 4.03 和 4399 的蛮牛 & 护盾机制是否完全一样、真实机制到底是什么（含撞墙、撞车、挡/反弹子弹）；
+2. 为什么我们现在蛮牛撞墙或撞车会“回弹闪现”、AI 拿蛮牛从来打不到人！
+
+### Assistant #946 (2026-12-08T14:42:23Z)
+
+备份已保留在本地临时目录 [swf_capture](file:///<USER_HOME>/.gemini/antigravity/brain/229e06ff-3ead-4a17-8d0b-a38d4bb696aa/scratch/swf_capture)，绝不入库上传。
+
+刚把两个原版 SWF 里的 `elToro`、`shield`、`bullet` 与 `GameTank.swf` 逐行反汇编核对完了，结果非常震撼——**你观察到的三个现象全部找到了 100% 字节码实锤**：
+
+---
+
+### 1. 4.03 和 4399 的蛮牛、护盾机制一样吗？
+**完全一模一样。**
+- 两个版本里的 `elToro`（1,356 条指令）与 `shield`（680 条指令）战斗逻辑 **100% 语义一致**；唯一差别只是 `shieldGraphic` 渲染层修了一处六边形边界括号笔误，物理与判定零区别。
+
+---
+
+### 2. 原版「蛮牛（El Toro）」到底怎么处理的？（解释你看到的 3 个怪现象）
+
+#### ① 为什么“从来没见过 AI 拿蛮牛击败别人”？
+- **字节码实锤：原版 4399 v4.0 和官方 4.03 的蛮牛根本没有“撞死敌方坦克”的逻辑！**
+- 翻遍整个原版 SWF 的所有 `destroyTank` 调用：`elToro` 和 `GameTank.swf` 中调用次数都是 **0**，原版甚至根本没有“坦克撞坦克”碰撞检测（只检测 `mazemc` 墙体）。
+- 原版蛮牛的真实功能只有两件事：**蓄力 10 tick 喷鼻息 → 8 倍速直线冲锋 15 tick（撞墙即停 + 播爆炸音 + 震屏，结束就卸掉变回普通弹）+ 车头牛角反弹普通炮弹**。我们 [equipment.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/equipment.rs#L377-L384) 里 `let _ = hits;` 也是按原版还原的，所以**天生撞不死人**。
+
+#### ② 为什么“蛮牛位移到一半撞墙就会回弹闪现”？
+- **字节码实锤：这居然是原版 Flash（4399 v4.0 和 Classic v4.03 都有）自己带的老 Bug！**
+- 看原版 `GameTank.swf` `onEnterFrame`（[v40_GameTank.txt](file:///<USER_HOME>/.gemini/antigravity/brain/229e06ff-3ead-4a17-8d0b-a38d4bb696aa/scratch/swf_capture/disasm/v40_GameTank.txt) 第 2719–2734 行）：
+  - 只有 `!lockedControl(this, currentWeapon)` 时，脚本才会每帧更新 `oldX = x; oldY = y; oldRot = _rotation;`。
+  - 蛮牛一旦开冲（`elToroReady = false`），`lockedControl()` 返回 **`true`**，导致**整个冲锋过程 `oldX/oldY` 永远停留在冲锋起点！**
+  - 冲锋中 `elToro` 调用 `owner.attemptToMove(true, false, false, false)`，一旦某帧撞到墙，`attemptToMove` 第一行就把位置重置成 `x = oldX; y = oldY;`——**坦克直接从半路瞬间闪现回冲锋起点！**
+- 我们项目的 [tank.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/tank.rs#L739-L787) 当初为了 1:1 复刻原版，连这个 `advance_charge` 不更新 `movement_origin` 的原版 Bug 也原封不动复刻进来了。
+- *(至于感觉“撞别的车也回弹”，是因为原版没有车碰车，实际是对方贴墙、你的车头探针碰到了墙。)*
+
+#### ③ 原版蛮牛怎么反弹子弹？为什么极少见到？
+- 原版里**只有普通炮弹（`bullet`）**会检测蛮牛与护盾（激光、破片、加特林、追踪弹、遥控弹、死光、地雷全都会直接无视蛮牛）。
+- 只要戴着蛮牛（哪怕还没冲锋，处于 `Ready` 就有效），车头前方 `4.5 * SCALE / 16` 处有一条宽 `6 * SCALE / 16`、厚度 `ELTOROSIZE = 5` 的正面线段，只反弹**迎面飞来**的普通炮弹（按车头法线镜面弹回），最多弹 **5 发**（第 5 发后下帧卸掉）。
+- 因为判定区极窄、只挡普通弹，且冲锋一次就会直接消耗卸掉，实战里很难看到 AI 用牛角正面弹子弹。
+
+---
+
+### 3. 原版「护盾（Shield）」怎么处理的？
+- **展开与持续**：初始 `size = 0`，每 tick `+2` 膨胀到 `SHIELDSIZE = 70`（世界半径 `70 * SCALE / 100`，35 tick ≈ 1.4 秒完全展开），**不会随时间自动消失**，活着且没被打碎就一直带着。
+- **防御范围**：与蛮牛一样，**只反弹普通炮弹（`bullet`）**，所有特殊武器（激光/加特林/破片/追踪/遥控/死光/地雷）都会**直接穿透护盾击杀**，且没有任何无敌帧。
+- **耐久与破碎**：最多挡 **2 发普通炮弹**（每挡 1 发按圆心径向法线镜面弹回、`targetSize -= 10` 并触发六边形受击波纹；同 1 帧飞来的多发普通弹都能挡，但下 1 帧检测到 `hitCount >= 2` 时 `targetSize = 0`，以每 tick `-4` 迅速缩回消失）。
+
+---
+
+### 接下来你想怎么处理蛮牛？
+现在原版真相全查清了，看你倾向哪一种：
+1. **严格保留原版**：连同原版 Flash 的撞墙闪现回起点 Bug 与撞不死人一并保留；
+2. **修复原版撞墙闪现 Bug**：在 [tank.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/tank.rs#L739-L756) 里让 `advance_charge` 每帧正常刷新 `movement_origin`，冲锋撞墙就稳稳停在墙边、绝不闪现回弹起点（其余仍忠实原版，同步更新黄金哈希即可）；
+3. **顺便让蛮牛真能撞死敌方坦克**：如果你更喜欢现代版/直观直觉的“蛮牛撞人击毁”（或只在非经典/乱斗里开启），也可以按你的想法改。
+
+你想选哪种？
+
+## User #132 (2026-12-08T14:49:27Z)
+
+2加3加牛角反弹子弹的面积大一点，就整个车头部分吧，不然这个道具太弱了
+
+### Assistant #947 (2026-12-08T14:49:28Z)
+
+好，**修闪现 + 蛮牛真能撞死敌车（防误伤队友、防隔墙杀）+ 加大牛角反弹面积覆盖整个车头**，三条一起做！我先看一眼坦克本体几何尺寸和现有测试边界，确保碰撞包络跟视觉车头严丝合缝。
+
+### Assistant #948 (2026-12-08T14:51:37Z)
+
+三项蛮牛升级（消除冲锋撞墙回弹闪现、扫掠撞击击毁敌车含防友伤防隔墙杀、全车头宽度牛角反弹护盾）和 3 组专项单元测试都已写完，现在跑一遍全工作区测试检验结果。
+
+### Assistant #949 (2026-12-08T14:52:16Z)
+
+测试正在编译运行，等待结果回传。
+
+### Assistant #950 (2026-12-08T14:54:16Z)
+
+已补全自定义队伍防蛮牛误撞队友保护，正在执行全工作区测试、重编 `web/tank_wasm.wasm` 及 Release 产物（`tank_desktop.exe`、`tank_server.exe`、`tank_arena.exe`）。
+
+### Assistant #951 (2026-12-08T14:55:29Z)
+
+全工作区测试（含 3 组蛮牛新单测与全部 `golden_4399` 确定性测试）**0 警告 100% 通过**，`web/tank_wasm.wasm` 与 Release 产物均已更新。现在同步主会话日志并推送至 `origin/main`。
