@@ -1,6 +1,6 @@
 @echo off
 setlocal
-cd /d "%~dp0"
+cd /d "%~dp0.."
 title TankTrouble 4399 v4.0 - Unified Web + Online Server (:11111)
 
 echo.

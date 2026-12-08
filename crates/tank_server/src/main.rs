@@ -15,12 +15,13 @@ fn print_help() {
          USAGE:\n\
          \ttank_server [OPTIONS]\n\n\
          OPTIONS:\n\
-         \t--bind <addr>       HTTP & WebSocket listen address (default: {})\n\
-         \t--max-rooms <N>     Maximum concurrent rooms (default: {})\n\
-         \t--tick-hz <N>       Authoritative simulation tick rate in Hz (default: {})\n\
-         \t--web-dir <path>    Serve web/mobile client files from directory (auto: ./web if index.html exists)\n\
-         \t-h, --help          Print this help message",
-        defaults.bind_addr, defaults.max_rooms, defaults.tick_hz
+         \t--bind <addr>          HTTP & WebSocket listen address (default: {})\n\
+         \t--max-rooms <N>        Maximum concurrent rooms (default: {})\n\
+         \t--max-ws-clients <N>   Maximum concurrent WebSocket clients (default: {})\n\
+         \t--tick-hz <N>          Authoritative simulation tick rate in Hz (default: {})\n\
+         \t--web-dir <path>       Serve web/mobile client files from directory (auto: ./web if index.html exists)\n\
+         \t-h, --help             Print this help message",
+        defaults.bind_addr, defaults.max_rooms, defaults.max_ws_clients, defaults.tick_hz
     );
 }
 
@@ -47,6 +48,18 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<ServerCo
                     return Err("--max-rooms must be >= 1".to_string());
                 }
                 cfg.max_rooms = parsed;
+            }
+            "--max-ws-clients" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--max-ws-clients requires a positive integer".to_string())?;
+                let parsed: usize = val
+                    .parse()
+                    .map_err(|_| format!("invalid --max-ws-clients value: {val}"))?;
+                if parsed == 0 {
+                    return Err("--max-ws-clients must be >= 1".to_string());
+                }
+                cfg.max_ws_clients = parsed;
             }
             "--tick-hz" => {
                 let val = iter
@@ -109,6 +122,7 @@ mod tests {
             Some(ServerConfig {
                 bind_addr: "0.0.0.0:18080".to_string(),
                 max_rooms: 64,
+                max_ws_clients: 256,
                 tick_hz: 25,
                 web_dir: None,
             })
@@ -120,6 +134,8 @@ mod tests {
                     "127.0.0.1:9999",
                     "--max-rooms",
                     "16",
+                    "--max-ws-clients",
+                    "128",
                     "--tick-hz",
                     "50",
                     "--web-dir",
@@ -132,6 +148,7 @@ mod tests {
             Some(ServerConfig {
                 bind_addr: "127.0.0.1:9999".to_string(),
                 max_rooms: 16,
+                max_ws_clients: 128,
                 tick_hz: 50,
                 web_dir: Some(PathBuf::from("web")),
             })

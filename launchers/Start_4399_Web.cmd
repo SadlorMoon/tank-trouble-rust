@@ -1,6 +1,6 @@
 @echo off
 setlocal
-cd /d "%~dp0"
+cd /d "%~dp0.."
 title TankTrouble Rust - Pure 4399 Web & Mobile Client
 
 if not exist "web\tank_wasm.wasm" (

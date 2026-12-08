@@ -23,6 +23,21 @@ SECRET_CAPTURE_PATTERNS = [
     re.compile(r"password\s*=\s*\\?['\"]([^'\"\\]+)\\?['\"]", re.IGNORECASE),
 ]
 
+HOST_PRIVACY_REPLACEMENTS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"(?<![0-9])175\.178\.241\.22(?![0-9])"), "[SERVER_IP]"),
+    (re.compile(r"(?<![0-9])192\.168\.10\.57(?![0-9])"), "[LAN_IP]"),
+    (re.compile(r"(?<![0-9])198\.18\.0\.26(?![0-9])"), "[PROXY_IP]"),
+    (re.compile(r"ssh\.102918\.xyz", re.IGNORECASE), "[SSH_TUNNEL_HOST]"),
+    (re.compile(r"DESKTOP-(?:0ROU19T|CGQ9GB1)", re.IGNORECASE), "[LOCAL_HOST]"),
+    (
+        re.compile(
+            r"c(?:%3a|:)(?:\\\\|\\|/)users(?:\\\\|\\|/)(?:cue|administrator)(?=(?:\\\\|\\|/|\b|[^A-Za-z0-9_]))",
+            re.IGNORECASE,
+        ),
+        "<USER_HOME>",
+    ),
+]
+
 
 def extract_secrets(text: str) -> set[str]:
     found: set[str] = set()
@@ -40,6 +55,8 @@ def redact_secrets(text: str, extra_secrets: set[str] | None = None) -> str:
         secrets |= extra_secrets
     for secret in sorted(secrets, key=len, reverse=True):
         text = text.replace(secret, "[REDACTED]")
+    for pattern, replacement in HOST_PRIVACY_REPLACEMENTS:
+        text = pattern.sub(replacement, text)
     return text
 
 

@@ -80,6 +80,7 @@ async fn two_clients_plus_laika_deterministic_checksum_sync() {
         max_rooms: 8,
         tick_hz: 25,
         web_dir: None,
+        ..ServerConfig::default()
     })
     .await
     .expect("spawn server");
@@ -329,6 +330,7 @@ async fn disconnect_and_reconnect_reclaims_exact_original_seat_and_syncs_state()
         max_rooms: 8,
         tick_hz: 25,
         web_dir: None,
+        ..ServerConfig::default()
     })
     .await
     .expect("spawn server");
@@ -607,6 +609,7 @@ async fn desync_self_healing_and_late_join_spectator_snapshot() {
         max_rooms: 8,
         tick_hz: 25,
         web_dir: None,
+        ..ServerConfig::default()
     })
     .await
     .expect("spawn server");
@@ -911,6 +914,7 @@ async fn unified_single_port_serves_http_and_ws_with_online_modes() {
         max_rooms: 8,
         tick_hz: 25,
         web_dir: Some(web_dir),
+        ..ServerConfig::default()
     })
     .await
     .expect("spawn unified server");
@@ -1109,6 +1113,7 @@ async fn api_bots_and_live_1v1_master4399_subprocess_bot_zero_desync() {
         max_rooms: 8,
         tick_hz: 25,
         web_dir: Some(web_dir),
+        ..ServerConfig::default()
     })
     .await
     .expect("spawn server with bots");
@@ -1284,5 +1289,71 @@ async fn api_bots_and_live_1v1_master4399_subprocess_bot_zero_desync() {
     assert!(verified_tick25, "must verify tick-25 checksum");
 
     host.close().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn websocket_enforces_connection_cap_message_size_and_rate_limit() {
+    let server = spawn_server(ServerConfig {
+        bind_addr: "127.0.0.1:0".to_string(),
+        max_rooms: 4,
+        max_ws_clients: 2,
+        tick_hz: 25,
+        web_dir: None,
+    })
+    .await
+    .expect("spawn limited server");
+    let url = server.ws_url();
+
+    // 1. Connection cap: 2 WS clients succeed, 3rd is rejected with HTTP 503.
+    let c1 = TestClient::connect(&url).await;
+    let mut c2 = TestClient::connect(&url).await;
+    let c3_res = tokio_tungstenite::connect_async(&url).await;
+    assert!(
+        c3_res.is_err(),
+        "3rd WebSocket client must be rejected when max_ws_clients == 2"
+    );
+
+    // 2. Oversized binary frame (> 16 KiB) causes server to terminate that connection cleanly.
+    let mut oversized = vec![0u8; 20 * 1024];
+    oversized[0] = 1;
+    c2.send_raw_binary(oversized).await;
+    let closed_or_err = tokio::time::timeout(Duration::from_secs(2), c2.ws.next()).await;
+    match closed_or_err {
+        Ok(None) | Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) => {}
+        other => panic!("expected oversized WS message to close connection, got {other:?}"),
+    }
+
+    // Wait briefly for slot release, then verify a new client can connect again.
+    let mut c3 = None;
+    for _ in 0..20 {
+        if let Ok((ws, _)) = tokio_tungstenite::connect_async(&url).await {
+            c3 = Some(TestClient { ws });
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let mut c3 = c3.expect("WS slot must be released after oversized client disconnects");
+
+    // 3. Per-connection rate limit: bursting > 150 pings/s triggers Error(429).
+    for i in 0..170u64 {
+        c3.send(&ClientMsg::Ping { client_time_ms: i }).await;
+    }
+    let mut saw_429 = false;
+    for _ in 0..175 {
+        match tokio::time::timeout(Duration::from_millis(300), c3.ws.next()).await {
+            Ok(Some(Ok(Message::Binary(bytes)))) => {
+                if let Ok(ServerMsg::Error { code: 429, .. }) = ServerMsg::decode(&bytes) {
+                    saw_429 = true;
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    assert!(saw_429, "bursting >150 msgs/s must trigger Error(429)");
+
+    c1.close().await;
+    c3.close().await;
     server.shutdown().await;
 }

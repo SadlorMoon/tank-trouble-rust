@@ -3909,10 +3909,10 @@ mod tests {
             .draw_with_menu(RenderFrame::still(&snap), false, None, Some(&menu), win)
             .unwrap();
 
-        let scratch_dir = PathBuf::from(
-            r"C:\Users\Administrator\.gemini\antigravity\brain\229e06ff-3ead-4a17-8d0b-a38d4bb696aa\scratch",
-        );
-        let _ = std::fs::create_dir_all(&scratch_dir);
+        let scratch_dir = std::env::var_os("TANK_PREVIEW_OUT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("tank_debug_app_previews"));
+        std::fs::create_dir_all(&scratch_dir).unwrap();
         let out_tab1 = scratch_dir.join("desktop_menu_preview.png");
         frame.save_png(&out_tab1).unwrap();
         assert!(out_tab1.is_file());
@@ -4017,10 +4017,10 @@ mod tests {
         overlay.set_thought(1, Some("激光预判封路".to_string()));
         overlay.set_thought(8, Some("强攻破防!".to_string()));
 
-        let scratch_dir = PathBuf::from(
-            r"C:\Users\Administrator\.gemini\antigravity\brain\229e06ff-3ead-4a17-8d0b-a38d4bb696aa\scratch",
-        );
-        let _ = std::fs::create_dir_all(&scratch_dir);
+        let scratch_dir = std::env::var_os("TANK_PREVIEW_OUT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("tank_debug_app_previews"));
+        std::fs::create_dir_all(&scratch_dir).unwrap();
         let win = (1280, 720);
         let mut frame = Frame::new().unwrap();
 

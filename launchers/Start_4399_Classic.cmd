@@ -1,6 +1,6 @@
 @echo off
 setlocal
-cd /d "%~dp0"
+cd /d "%~dp0.."
 title TankTrouble Rust - 4399 v4.0 Classic
 REM Use a pure-ASCII target dir so MinGW ld works even inside Chinese folder paths.
 if not defined CARGO_TARGET_DIR set "CARGO_TARGET_DIR=%LOCALAPPDATA%\tank-trouble-4399-target"

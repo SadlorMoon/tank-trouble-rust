@@ -1,6 +1,6 @@
 @echo off
 setlocal
-cd /d "%~dp0"
+cd /d "%~dp0.."
 title TankTrouble Rust - 4399 Replay & Endgame Takeover
 
 set "REPLAY_FILE=%~1"
