@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 5435 条步骤事件）
-> 完整无截断渲染：133 轮用户输入，963 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 5614 条步骤事件）
+> 完整无截断渲染：134 轮用户输入，968 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -7548,10 +7548,10 @@ JS 我只做了函数引用扫描，没发现死函数，但那个扫描不完�
 | **明文密码[REDACTED]ACTED] | **0 泄漏** | 跨全部历史 blob 精确匹配结果为 **0**；此前入库的对话日志里原本就已脱敏为 `[REDACTED]ACTED]`。 |
 | **GitHub / 云厂商 / AI API Token**（`ghp_`、`github_pat_`、`AIza`、`AKIA`、`sk-` 等） | **0 泄漏** | 全部历史提交均为 **0**。 |
 | **服务器公网 IP / 局域网 IP**（`[SERVER_IP]`、`[LAN_IP]`） | **0 泄漏** | **从未**出现在任何已推送的历史提交中。 |
-| **旧隧道域名**（`[SSH_TUNNEL_HOST]`）与本机路径 | **仅在历史对话记录中出现过** | 出现在旧提交的 `docs/CONVERSATION_PURE_4399.md` 与 `transcript_pure_4399.jsonl` 里（无密码[REDACTED]，只是纯域名与路径文本）；刚才更新的脱敏脚本已经把最新工作区里的这些域名、IP 和路径全部替换干净了。 |
+| **旧隧道域名**（`[SSH_TUNNEL_HOST]`）与本机路径 | **仅在历史对话记录中出现过** | 出现在旧提交的 `docs/CONVERSATION_PURE_4399.md` 与 `transcript_pure_4399.jsonl` 里（无密码[REDACTED]ACTED]，只是纯域名与路径文本）；刚才更新的脱敏脚本已经把最新工作区里的这些域名、IP 和路径全部替换干净了。 |
 
 ### 小结
-- **账号密码[REDACTED] 私钥、Token 全部安全，不需要换密码[REDACTED]ACTED]。**
+- **账号密码[REDACTED]ACTED] 私钥、Token 全部安全，不需要换密码[REDACTED]ACTED]。**
 - 如果你不介意历史提交里留过旧的 `[SSH_TUNNEL_HOST]` 纯域名，直接正常推送本次修复即可；如果想把历史 commit 里的旧域名记录也彻底抹掉，才需要做 `git filter-repo` + 强推（一般没必要，因为没有凭证）。
 
 现在要不要直接把第一批修复 + 最新脱敏后的对话日志一起 `commit` 并 `push` 到 `origin/main`？
@@ -8340,3 +8340,54 @@ JS 语法检查与 `tank_wasm` 单测全部通过，正在完成 `web/tank_wasm.
 ### Assistant #963 (2026-12-08T15:39:47Z)
 
 最终截图验收完美通过！原版 `scope_cross.png` 细十字准星精准落在光标处，原版红圈 `scope_circle_active.png` 精准拴在坦克前 `60px` 处，转向/驱动/左键开火及三人同屏 `鼠标:P3` 均 0 报错通过。现在同步主会话日志并推送至 `origin/main`。
+
+### Assistant #964 (2026-12-08T15:40:23Z)
+
+原版 4399 鼠标操控已按 `GameTank.swf` 与 `rCMissile` 反汇编源码 **1:1 复刻落地**、经浏览器实拍验收通过，并已推送至 `origin/main`（提交 `77ab043`）：
+
+### 一、原版 4399 鼠标操作机制（精确对照 `GameTank.swf`）
+已在独立模块 [web/js/mouse_control.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/js/mouse_control.js) 中原样还原：
+1. **三段距离分区（世界坐标与原版 Flash 1:1 对齐）**：
+   - **`≤ 60px` 原地瞄准死区**：只原地旋转炮口对准光标，不前进也不后退；
+   - **`60–120px` 智能倒车区**：光标在车尾方向（`90° < |夹角| < 270°`）时自动平滑倒车，不强行原地掉头 180°；
+   - **`> 120px` 前进追随区**：掉头正向全速开向光标。
+2. **精确转向与油门**：目标角按 `turnSpeed = 10°` 量化、转向阈值 `9°`、前进/倒车油门锥角 `45°`、鼠标左键开火。
+3. **遥控导弹鼠标引导**：发射遥控导弹后，移动鼠标直接引导导弹朝光标转向（`REMOTETURNSPEED = 15°`），左键照常取消/触发。
+4. **原版双准星贴图与光标隐藏**：
+   - 直接调用皮肤包原版 `effects/scope_cross.png`（光标处十字准星）与 `effects/scope_circle.png` / `scope_circle_active.png`（拴在坦克 `60px` 处、超 `120px` 切换红圈前进态，矢量模式自动兜底），并在进入战场画布且未开菜单时隐藏系统鼠标光标。
+
+### 二、两个玩法入口
+- **任意模式一键开关**：右侧栏新增 **「鼠标:关 / 鼠标:开」** 按钮（[index.html](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/index.html#L49)），在 1v1、联机房间、大乱斗、回放残局接管里随时一键启用（偏好自动保存到 `localStorage`）。
+- **经典三人同屏（含鼠标 P3）**：`tank_wasm` 新增 `local_step_3p(p0, p1, p2)` 并已重编 [web/tank_wasm.wasm](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/tank_wasm.wasm)；菜单 **「多人/乱斗」** 下新增 **「三人同屏 (WASD+方向键+鼠标)」**（P1 `WASD` + P2 `方向键` + P3 自动鼠标操控，右侧栏显示 `鼠标:P3`）。
+
+### 三、验证与同步
+- `node --check` 全部 JS 零语法错误，`cargo test -p tank_wasm` 9/9 通过。
+- 内置浏览器实拍验收：1v1 开启鼠标操控（原版 `scope_cross` + 60px 红圈 `scope_circle_active` 精准显示，P1 正常转向驱动与左键开火）以及 `三人同屏(含鼠标)`（3 辆坦克同屏、P3 独立鼠标转向与开火）均 **0 控制台报错、0 网络错误**。
+- 已同步主会话日志（0 敏感泄露）并随 `77ab043` 推送。
+
+## User #134 (2026-12-08T15:43:01Z)
+
+和原来的手感不是很像，要仔细对比原版
+
+### Assistant #965 (2026-12-08T15:43:01Z)
+
+马上查！我怀疑有两个决定手感的关键差异：一是原版 `deltaLength` 用的到底是世界像素还是经过 `globalToLocal` 缩放后的坦克局部坐标（如果差一个 `tankScale`，`60/120` 死区会大 3 倍多！），二是 4399 默认开启的到底是**旧版瞬转鼠标模式**还是**新版限速转向鼠标模式**。我现在直接翻原版 `GameTank.swf` 和 `frame53` 字节码逐行核对！
+
+### Assistant #966 (2026-12-08T15:43:50Z)
+
+找到核心原因了——你的手感直觉 **100% 精准**！
+刚才翻原版字节码实锤：**无论 4399 v4.0 还是官方 Classic v4.03，默认都是 `settingsUseNewMouseControl = false`（经典瞬转鼠标模式）**，而不是每帧 10° 慢转的新版模式！
+
+差别天差地别：
+- **原版默认经典鼠标模式（`false`）**：炮口/车身**瞬间 360° 指向鼠标光标**（无 10°/帧转向延迟、无 45° 油门等待、无 120px 倒车犹豫），鼠标离车 `> 60px` 就立刻顺着光标全速直冲，`≤ 60px` 原地瞬间跟随鼠标 360° 甩头瞄准，且没有虚线、准星圆环保持原版素圈！
+- **我刚才实现的**其实是原版设置里默认关闭的“新版鼠标模式（`true`，被键盘 10° 限速拖慢了手感）”。
+
+我立刻看完原版 `attemptToMove` 里瞬转碰墙防卡死和遥控导弹鼠标转向的最后几十行字节码，直接在 `tank_core` + `tank_wasm` + `web` 里把**原版默认 360° 瞬转鼠标操控**原汁原味做出来！
+
+### Assistant #967 (2026-12-08T15:54:45Z)
+
+已完成 `tank_core`、`tank_net`、`tank_server`、`tank_wasm` 与网页端的原版 4399 经典鼠标控制（`settingsUseNewMouseControl = false` 默认 360° 瞬转）接入，正在运行全量工作区测试并重建 WASM 与 Release 二进制。
+
+### Assistant #968 (2026-12-08T15:57:15Z)
+
+全量工作区测试与 WASM / Release 构建均零警告通过，已启动本地测试服并派浏览器实测验证 4399 原版经典瞬转鼠标手感和准星表现。

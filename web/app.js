@@ -216,6 +216,11 @@ class WasmBridge {
     return this.localStep(p0Byte, p1Byte);
   }
 
+  localSetMouseAim(slot, mode, x, y) {
+    if (!this.has('local_set_mouse_aim')) return 0;
+    return this.exports.local_set_mouse_aim(slot >>> 0, mode >>> 0, Number(x) || 0, Number(y) || 0);
+  }
+
   localRestartRound() {
     if (!this.has('local_restart_round')) return 0;
     return this.exports.local_restart_round();
@@ -324,6 +329,15 @@ class WasmBridge {
     return this._readOutBytes(this.exports.net_encode_input(inputByte & 0xff));
   }
 
+  netEncodeInputMouse(inputByte, mode, x, y) {
+    if (this.has('net_encode_input_mouse')) {
+      return this._readOutBytes(
+        this.exports.net_encode_input_mouse(inputByte & 0xff, mode >>> 0, Number(x) || 0, Number(y) || 0)
+      );
+    }
+    return this.netEncodeInput(inputByte);
+  }
+
   netEncodeRequestSnapshot() {
     if (!this.has('net_encode_request_snapshot')) return new Uint8Array(0);
     return this._readOutBytes(this.exports.net_encode_request_snapshot());
@@ -378,6 +392,11 @@ class WasmBridge {
   replayStep(takeoverInputByte) {
     if (!this.has('replay_step')) return 0;
     return this.exports.replay_step(takeoverInputByte & 0xff);
+  }
+
+  replaySetMouseAim(mode, x, y) {
+    if (!this.has('replay_set_mouse_aim')) return 0;
+    return this.exports.replay_set_mouse_aim(mode >>> 0, Number(x) || 0, Number(y) || 0);
   }
 
   replayTakeover(slot) {
@@ -2320,20 +2339,35 @@ class Tank4399App {
       this.toggleLabels();
     });
 
-    // Authentic 4399 Mouse Control toggle (P1 / local player; P3 auto-enabled in 3p_local)
+    // Authentic 4399 Mouse Control toggle:
+    // Normal modes cycle off -> classic (4399 default instant 360°) -> new (120px smart reverse) -> off.
+    // 3p_local toggles P3 between classic and new.
     this._syncMouseToggleButton();
     this.dom.btnMouseToggle?.addEventListener('click', () => {
       this.audio.unlock();
       this.audio.playUiClick();
-      const enabled = this.mouse.toggleP1Enabled();
-      this._syncMouseToggleButton();
-      this.showToast(
-        enabled
-          ? '4399 原版鼠标操控已开启（60px死区 · 120px智能倒车 · 左键开火）'
-          : '已关闭鼠标操控',
-        enabled ? 'ok' : '',
-        2200
-      );
+      const is3p = this.activeTab === 'local' && this.localPreset === '3p_local';
+      if (is3p) {
+        const style = this.mouse.toggleControlStyle();
+        this._syncMouseToggleButton();
+        this.showToast(
+          style === 'classic'
+            ? 'P3 已切换为 4399 原版经典鼠标（360°瞬转 · >60px直行）'
+            : 'P3 已切换为新版鼠标模式（10°/tick · 120px智能倒车）',
+          'ok',
+          2200
+        );
+      } else {
+        const state = this.mouse.cycleP1Mode();
+        this._syncMouseToggleButton();
+        if (state === 'classic') {
+          this.showToast('4399 原版经典鼠标已开启（360°瞬转瞄准 · >60px直行 · 左键开火）', 'ok', 2200);
+        } else if (state === 'new') {
+          this.showToast('4399 新版鼠标已开启（10°/tick · 120px智能倒车 · 再次点击关闭）', 'ok', 2200);
+        } else {
+          this.showToast('已关闭鼠标操控', '', 1800);
+        }
+      }
     });
 
     this.dom.btnToggleTrails?.addEventListener('click', () => {
@@ -2873,13 +2907,14 @@ class Tank4399App {
     const btn = this.dom.btnMouseToggle;
     if (!btn || !this.mouse) return;
     const is3p = this.activeTab === 'local' && this.localPreset === '3p_local';
+    const isNew = this.mouse.controlStyle === 'new';
     if (is3p) {
-      btn.textContent = '鼠标:P3';
+      btn.textContent = isNew ? 'P3:新版鼠' : 'P3:经典鼠';
       btn.classList.add('active');
       btn.setAttribute('aria-pressed', 'true');
     } else {
       const on = Boolean(this.mouse.p1Enabled);
-      btn.textContent = on ? '鼠标:开' : '鼠标:关';
+      btn.textContent = on ? (isNew ? '鼠标:新版' : '鼠标:经典') : '鼠标:关';
       btn.classList.toggle('active', on);
       btn.setAttribute('aria-pressed', on ? 'true' : 'false');
     }
@@ -3974,9 +4009,18 @@ class Tank4399App {
           const p1 = is2p || is3p ? this.input.sampleP2() : 0;
           let p2 = 0;
           if (is3p) {
-            p2 = this.mouse.sampleSlot(this.latestSnap, 2, this.renderer.lastLayout);
+            const m = this.mouse.sampleSlotDetailed(this.latestSnap, 2, this.renderer.lastLayout);
+            p2 = m.bits;
+            this.wasm.localSetMouseAim(0, 0, 0, 0);
+            this.wasm.localSetMouseAim(2, m.mouseMode, m.worldX, m.worldY);
           } else if (this.localPreset !== '3laika' && this.mouse.p1Enabled) {
-            p0 |= this.mouse.sampleSlot(this.latestSnap, 0, this.renderer.lastLayout);
+            const m = this.mouse.sampleSlotDetailed(this.latestSnap, 0, this.renderer.lastLayout);
+            p0 |= m.bits;
+            this.wasm.localSetMouseAim(0, m.mouseMode, m.worldX, m.worldY);
+            this.wasm.localSetMouseAim(2, 0, 0, 0);
+          } else {
+            this.wasm.localSetMouseAim(0, 0, 0, 0);
+            this.wasm.localSetMouseAim(2, 0, 0, 0);
           }
           this.wasm.localStep3p(p0, p1, p2);
           this.tickTimestamps.push(now);
@@ -3988,16 +4032,31 @@ class Tank4399App {
         }
         alpha = this.pacingMode === '25' ? 1.0 : clamp(this.logicAccumMs / STEP_MS, 0, 1);
       } else if (this.activeTab === 'online') {
-        // Send local player's 5-key input at 25Hz (or immediately on change) while connected
+        // Send local player's 5-key input + optional 4399 mouse aim at 25Hz (or immediately on change)
         if (this.netConnected && this.netJoined && this.netYourSlot !== null) {
           let inp = this.input.sampleP1(true, this.latestSnap, this.netYourSlot);
+          let mMode = 0;
+          let mX = 0;
+          let mY = 0;
           if (this.mouse.p1Enabled) {
-            inp |= this.mouse.sampleSlot(this.latestSnap, this.netYourSlot, this.renderer.lastLayout);
+            const m = this.mouse.sampleSlotDetailed(this.latestSnap, this.netYourSlot, this.renderer.lastLayout, false);
+            inp |= m.bits;
+            mMode = m.mouseMode;
+            mX = m.worldX;
+            mY = m.worldY;
           }
-          if (inp !== this.netLastInputByte || now - this.netLastInputSentAt >= STEP_MS) {
+          const mouseChanged =
+            mMode !== (this.netLastMouseMode || 0) ||
+            (mMode !== 0 &&
+              (Math.abs(mX - (this.netLastMouseX || 0)) > 1.0 ||
+                Math.abs(mY - (this.netLastMouseY || 0)) > 1.0));
+          if (inp !== this.netLastInputByte || mouseChanged || now - this.netLastInputSentAt >= STEP_MS) {
             this.netLastInputByte = inp;
+            this.netLastMouseMode = mMode;
+            this.netLastMouseX = mX;
+            this.netLastMouseY = mY;
             this.netLastInputSentAt = now;
-            this._sendWsBytes(this.wasm.netEncodeInput(inp));
+            this._sendWsBytes(this.wasm.netEncodeInputMouse(inp, mMode, mX, mY));
           }
         }
         alpha =
@@ -4017,7 +4076,11 @@ class Tank4399App {
               const takeoverSlot = Number(this.replayInfo.takeover_slot) || 0;
               let inp = isTakeover ? this.input.sampleP1(true, this.latestSnap, takeoverSlot) : 0;
               if (isTakeover && this.mouse.p1Enabled) {
-                inp |= this.mouse.sampleSlot(this.latestSnap, takeoverSlot, this.renderer.lastLayout);
+                const m = this.mouse.sampleSlotDetailed(this.latestSnap, takeoverSlot, this.renderer.lastLayout);
+                inp |= m.bits;
+                this.wasm.replaySetMouseAim(m.mouseMode, m.worldX, m.worldY);
+              } else if (isTakeover) {
+                this.wasm.replaySetMouseAim(0, 0, 0);
               }
               const res = this.wasm.replayStep(inp);
               this.tickTimestamps.push(now);

@@ -11,6 +11,7 @@ pub const STEPS: usize = 5;
 pub const FORWARD_SPEED: f64 = 4.0;
 pub const REVERSE_SPEED: f64 = 2.5;
 pub const TURN_SPEED_DEG: f64 = 10.0;
+pub const CLASSIC_MOUSE_DEADZONE: f64 = 60.0;
 pub const SMOOTH_ROUNDS: usize = 2;
 pub const HULL_HALF_WIDTH: f64 = 30.5;
 pub const HULL_HALF_HEIGHT: f64 = 40.5;
@@ -724,6 +725,40 @@ impl Tank {
         self.advance_at_speed(maze, input, smooth, FORWARD_SPEED, effects);
     }
 
+    /// 原版 4399 经典鼠标控制（`settingsUseNewMouseControl == false`，`GameTank.swf` 默认模式）：
+    /// 每帧直接瞬转车体对准鼠标世界坐标 `target`，距离 > 60 像素即前进，撞墙时仅执行前后与拐角平滑纠偏，
+    /// 且不做 10° 角度量化吸附。
+    pub(crate) fn advance_classic_mouse(
+        &mut self,
+        maze: &Maze,
+        input: TankInput,
+        target: Point,
+        smooth: bool,
+        effects: &mut SkidEffects<'_>,
+    ) -> bool {
+        self.movement_origin = self.pose;
+        let dx = target.x - self.pose.position.x;
+        let dy = target.y - self.pose.position.y;
+        let delta_len = crate::det_math::hypot(dx, dy);
+        let aim_deg = if delta_len > 1e-6 {
+            crate::det_math::atan2(dy, dx).to_degrees() + 90.0
+        } else {
+            self.pose.angle_deg
+        };
+        let mut mouse_input = input;
+        mouse_input.left = false;
+        mouse_input.right = false;
+        mouse_input.forward = delta_len > CLASSIC_MOUSE_DEADZONE || input.forward;
+        self.advance_motion_inner(
+            maze,
+            mouse_input,
+            smooth,
+            FORWARD_SPEED,
+            effects,
+            Some(aim_deg),
+        )
+    }
+
     pub(crate) fn advance_at_speed(
         &mut self,
         maze: &Maze,
@@ -733,7 +768,7 @@ impl Tank {
         effects: &mut SkidEffects<'_>,
     ) -> bool {
         self.movement_origin = self.pose;
-        self.advance_motion(maze, input, smooth, forward_speed, effects)
+        self.advance_motion_inner(maze, input, smooth, forward_speed, effects, None)
     }
 
     pub(crate) fn advance_charge(
@@ -745,7 +780,7 @@ impl Tank {
     ) -> bool {
         // 每 tick 刷新本步起点，避免冲锋中途碰墙时闪现回弹回冲锋起点。
         self.movement_origin = self.pose;
-        self.advance_motion(
+        self.advance_motion_inner(
             maze,
             TankInput {
                 forward: true,
@@ -754,16 +789,18 @@ impl Tank {
             smooth,
             forward_speed,
             effects,
+            None,
         )
     }
 
-    fn advance_motion(
+    fn advance_motion_inner(
         &mut self,
         maze: &Maze,
         input: TankInput,
         smooth: bool,
         forward_speed: f64,
         effects: &mut SkidEffects<'_>,
+        classic_mouse_deg: Option<f64>,
     ) -> bool {
         let walls = maze.drawn_walls();
         let unit = self.scale / 50.0;
@@ -771,8 +808,17 @@ impl Tank {
         let reverse = REVERSE_SPEED * unit / STEPS as f64;
         let move_step = f64::from(u8::from(input.forward)) * forward
             - f64::from(u8::from(input.backward)) * reverse;
-        let turn_step = f64::from(i8::from(input.right) - i8::from(input.left)) * TURN_STEP;
-        self.pose.angle_deg = flash_rotation(self.pose.angle_deg);
+        let classic_mouse = classic_mouse_deg.is_some();
+        let turn_step = if classic_mouse {
+            0.0
+        } else {
+            f64::from(i8::from(input.right) - i8::from(input.left)) * TURN_STEP
+        };
+        if let Some(aim_deg) = classic_mouse_deg {
+            self.pose.angle_deg = flash_rotation(aim_deg);
+        } else {
+            self.pose.angle_deg = flash_rotation(self.pose.angle_deg);
+        }
         self.sync_right();
         for _ in 0..STEPS {
             self.turn(turn_step);
@@ -783,10 +829,14 @@ impl Tank {
 
         let mut bumped = false;
         if self.samples_hit_wall(&walls) {
-            // 冲锋直接调用移动函数，碰墙时沿用脚本记录的 oldX/oldY/oldRot。
-            self.pose = self.movement_origin;
-            self.pose.angle_deg = flash_rotation(self.pose.angle_deg);
-            self.sync_right();
+            // 还原位置；原版经典鼠标模式在初次碰墙时不回滚角度（GameTank.swf L313-325）。
+            self.pose.position = self.movement_origin.position;
+            let orig_rot = flash_rotation(self.movement_origin.angle_deg);
+            let orig_right = right_from_angle_deg(orig_rot);
+            if !classic_mouse {
+                self.pose.angle_deg = orig_rot;
+                self.cached_right = orig_right;
+            }
             let (front, count) = self.front_samples();
             let leading: &[Point] = if move_step > 0.0 {
                 &front[..count]
@@ -796,15 +846,23 @@ impl Tank {
                 &[]
             };
             let mut old_position = self.pose.position;
-            let mut old_rotation = self.pose.angle_deg;
-            let mut old_right = self.cached_right;
+            let mut old_rotation = orig_rot;
+            let mut old_right = orig_right;
             for _ in 0..STEPS {
-                old_rotation = self.pose.angle_deg;
-                old_right = self.cached_right;
-                self.turn(turn_step);
-                if self.samples_hit_wall(&walls) {
-                    self.pose.angle_deg = old_rotation;
-                    self.cached_right = old_right;
+                if !classic_mouse {
+                    old_rotation = self.pose.angle_deg;
+                    old_right = self.cached_right;
+                    self.turn(turn_step);
+                    if self.samples_hit_wall(&walls) {
+                        self.pose.angle_deg = old_rotation;
+                        self.cached_right = old_right;
+                        bumped = true;
+                    }
+                } else if self.samples_hit_wall(&walls) {
+                    if !smooth {
+                        self.pose.angle_deg = old_rotation;
+                        self.cached_right = old_right;
+                    }
                     bumped = true;
                 }
 
@@ -821,7 +879,9 @@ impl Tank {
 
             if smooth && bumped {
                 for _ in 0..SMOOTH_ROUNDS {
-                    if self.pose.angle_deg == old_rotation {
+                    if classic_mouse {
+                        self.clear_ends(&walls, forward, reverse);
+                    } else if self.pose.angle_deg == old_rotation {
                         self.clear_sides(&walls, move_step, reverse, effects.rng);
                         self.clear_ends(&walls, forward, reverse);
                         if self.samples_hit_wall(&walls) {
@@ -838,7 +898,7 @@ impl Tank {
             }
         }
 
-        if !bumped {
+        if !bumped && !classic_mouse {
             let offset = (360.0 + self.pose.angle_deg) % TURN_SPEED_DEG;
             if offset != 0.0 {
                 let correction = if offset < TURN_SPEED_DEG / 2.0 {
@@ -1262,5 +1322,72 @@ mod tests {
         assert!(tank.group_blocked(&maze, &RIGHT, END_PROBE_EXPANSION));
         tank.prevent_corner_stick(&maze, reverse);
         assert_eq!(tank.pose(), start);
+    }
+
+    #[test]
+    fn classic_mouse_aims_360_instantly_and_drives_only_beyond_60px() {
+        let maze = Maze::from_passages(
+            3,
+            3,
+            &[
+                (crate::maze::Cell::new(0, 1), crate::maze::Cell::new(1, 1)),
+                (crate::maze::Cell::new(1, 1), crate::maze::Cell::new(2, 1)),
+                (crate::maze::Cell::new(1, 0), crate::maze::Cell::new(1, 1)),
+                (crate::maze::Cell::new(1, 1), crate::maze::Cell::new(1, 2)),
+            ],
+        )
+        .unwrap();
+        let scale = maze.scale();
+        let center = maze.cell_center(crate::maze::Cell::new(1, 1)).unwrap();
+        let mut tank = Tank::new(0, TankPose::new(center, 0.0), scale);
+        let mut rng = crate::rng::SplitMix64::new(0);
+        let mut particles = Vec::new();
+        let mut effects = SkidEffects {
+            rng: &mut rng,
+            particles: &mut particles,
+        };
+
+        // 1. Inside 60px deadzone: instant continuous aim (e.g. ~127 deg) without translating!
+        let close_target = Point::new(center.x + 24.0, center.y + 18.0);
+        tank.advance_classic_mouse(&maze, TankInput::default(), close_target, true, &mut effects);
+        let expected_deg = (18.0_f64.atan2(24.0).to_degrees() + 90.0).rem_euclid(360.0);
+        close(tank.pose().angle_deg, expected_deg);
+        close(tank.pose().position.x, center.x);
+        close(tank.pose().position.y, center.y);
+
+        // 2. Beyond 60px: instant 180-deg flip + immediate forward motion on the very same tick!
+        let far_target = Point::new(center.x - 100.0, center.y);
+        tank.advance_classic_mouse(&maze, TankInput::default(), far_target, true, &mut effects);
+        close(tank.pose().angle_deg, 270.0);
+        assert!(
+            tank.pose().position.x < center.x - 1.0,
+            "expected immediate forward motion toward cursor: {:?}",
+            tank.pose().position
+        );
+    }
+
+    #[test]
+    fn classic_mouse_smooth_wall_spin_clears_wall_without_tunneling() {
+        let maze = Maze::from_passages(1, 1, &[]).unwrap();
+        let scale = maze.scale();
+        let edge = maze.wall_thickness() / 2.0;
+        let start = Point::new(scale - edge - 0.24 * scale, scale / 2.0);
+        let mut tank = Tank::new(0, TankPose::new(start, 0.0), scale);
+        let mut rng = crate::rng::SplitMix64::new(0);
+        let mut particles = Vec::new();
+
+        // Point barrel directly into the right wall; smooth collision should keep aim and push left
+        let wall_target = Point::new(start.x + 40.0, start.y);
+        for _ in 0..8 {
+            let mut effects = SkidEffects {
+                rng: &mut rng,
+                particles: &mut particles,
+            };
+            tank.advance_classic_mouse(&maze, TankInput::default(), wall_target, true, &mut effects);
+        }
+        close(tank.pose().angle_deg, 90.0);
+        assert!(tank.pose().position.x < start.x);
+        assert!(tank.pose().position.x > 0.0 && tank.pose().position.x < scale);
+        assert!(!tank.samples_hit_wall(&maze));
     }
 }

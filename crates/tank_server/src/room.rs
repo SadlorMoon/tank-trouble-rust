@@ -10,13 +10,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tank_ai::{LaikaBot, WorldThreats};
 use tank_arena::{build_tick_observation, SubprocessBot, TickObservation};
 use tank_core::{
-    Battle, CrateSettings, CustomMapSpec, Hit, MazeOptions, RenderSnapshot, RoundPhase, TankInput,
-    MAX_TANKS,
+    Battle, CrateSettings, CustomMapSpec, Hit, MazeOptions, Point, RenderSnapshot, RoundPhase,
+    TankInput, MAX_TANKS,
 };
 use tank_net::{
-    decode_input_byte, encode_input_byte, encode_match_start_with_custom_map, ClientMsg,
-    CustomMapWire, HostAction, LobbySeat, MatchStartInfo, RoomConfig, SeatRole, ServerMsg,
-    TickFrame,
+    decode_input_byte, encode_input_byte, encode_match_start_with_custom_map,
+    encode_tick_broadcast_with_mouse, ClientMsg, CustomMapWire, HostAction, LobbySeat,
+    MatchStartInfo, MouseAimInput, RoomConfig, SeatRole, ServerMsg, TickFrame,
 };
 use tokio::sync::mpsc;
 use tokio::time::{self, Instant, MissedTickBehavior};
@@ -66,6 +66,7 @@ pub(crate) enum RoomCommand {
     ClientMessage {
         client_id: u32,
         msg: ClientMsg,
+        mouse_aim: Option<MouseAimInput>,
     },
     SetCustomMap {
         client_id: u32,
@@ -87,6 +88,7 @@ struct SeatState {
     client_id: Option<u32>,
     reconnect_token: Option<u64>,
     latest_input: u8,
+    latest_mouse_aim: Option<MouseAimInput>,
     bot_kind: Option<u8>,
 }
 
@@ -102,6 +104,7 @@ impl SeatState {
             client_id: None,
             reconnect_token: None,
             latest_input: 0,
+            latest_mouse_aim: None,
             bot_kind: None,
         }
     }
@@ -115,6 +118,7 @@ impl SeatState {
         self.client_id = None;
         self.reconnect_token = None;
         self.latest_input = 0;
+        self.latest_mouse_aim = None;
         self.bot_kind = None;
     }
 
@@ -273,6 +277,7 @@ struct ActiveMatch {
     hits_buf: Vec<Hit>,
     inputs_buf: Vec<TankInput>,
     input_bytes_buf: Vec<u8>,
+    mouse_aims_buf: Vec<Option<MouseAimInput>>,
     checksum_ring: VecDeque<(u64, u64)>,
 }
 
@@ -405,6 +410,7 @@ impl Room {
             client_id: Some(1),
             reconnect_token: Some(1),
             latest_input: 0,
+            latest_mouse_aim: None,
             bot_kind: None,
         };
         for slot in 1..total_tanks {
@@ -418,6 +424,7 @@ impl Room {
                 client_id: None,
                 reconnect_token: None,
                 latest_input: 0,
+                latest_mouse_aim: None,
                 bot_kind: Some(0),
             };
         }
@@ -464,6 +471,7 @@ impl Room {
                         seat.connected = false;
                         seat.client_id = None;
                         seat.latest_input = 0;
+                        seat.latest_mouse_aim = None;
                     } else {
                         seat.clear();
                     }
@@ -858,7 +866,17 @@ impl Room {
         false
     }
 
+    #[cfg(test)]
     fn handle_client_message(&mut self, client_id: u32, msg: ClientMsg) {
+        self.handle_client_message_with_mouse(client_id, msg, None);
+    }
+
+    fn handle_client_message_with_mouse(
+        &mut self,
+        client_id: u32,
+        msg: ClientMsg,
+        mouse_aim: Option<MouseAimInput>,
+    ) {
         if !self.clients.contains_key(&client_id) {
             return;
         }
@@ -905,6 +923,7 @@ impl Room {
                 if let Some(slot) = self.clients.get(&client_id).and_then(|c| c.slot) {
                     if let Some(seat) = self.seats.get_mut(slot as usize) {
                         seat.latest_input = input_byte & 0x1F;
+                        seat.latest_mouse_aim = mouse_aim;
                     }
                 }
                 if let (Some(client_sum), Some(active)) = (client_checksum, &self.active_match) {
@@ -1404,6 +1423,7 @@ impl Room {
         for slot in 0..tank_count {
             let seat = &mut self.seats[slot];
             seat.latest_input = 0;
+            seat.latest_mouse_aim = None;
             seat_names.push(seat.name.clone());
             if let Some(bot_kind) = seat.bot_kind {
                 has_server_bots = true;
@@ -1456,6 +1476,7 @@ impl Room {
             hits_buf: Vec::with_capacity(tank_count),
             inputs_buf: vec![TankInput::default(); tank_count],
             input_bytes_buf: vec![0u8; tank_count],
+            mouse_aims_buf: vec![None; tank_count],
             checksum_ring,
         });
         self.idle_match_ticks = 0;
@@ -1518,16 +1539,21 @@ impl Room {
                     };
                     active.inputs_buf[slot] = inp;
                     active.input_bytes_buf[slot] = encode_input_byte(inp);
+                    active.mouse_aims_buf[slot] = None;
                 }
-                Some(ServerBot::Subprocess(_)) => {}
+                Some(ServerBot::Subprocess(_)) => {
+                    active.mouse_aims_buf[slot] = None;
+                }
                 None if seat.connected => {
                     let byte = seat.latest_input & 0x1F;
                     active.inputs_buf[slot] = decode_input_byte(byte);
                     active.input_bytes_buf[slot] = byte;
+                    active.mouse_aims_buf[slot] = seat.latest_mouse_aim;
                 }
                 None => {
                     active.inputs_buf[slot] = TankInput::default();
                     active.input_bytes_buf[slot] = 0u8;
+                    active.mouse_aims_buf[slot] = None;
                 }
             }
         }
@@ -1586,6 +1612,24 @@ impl Room {
     fn finish_tick_step(&mut self) -> Option<(TickFrame, bool)> {
         let active = self.active_match.as_mut()?;
         let tank_count = active.tank_count;
+        for slot in 0..tank_count {
+            match active.mouse_aims_buf[slot] {
+                Some(m) if m.mode == 1 => {
+                    let p = Point::new(f64::from(m.x), f64::from(m.y));
+                    active.battle.set_mouse_aim(slot, Some(p));
+                    active.battle.set_remote_aim(slot, Some(p));
+                }
+                Some(m) if m.mode == 2 => {
+                    let p = Point::new(f64::from(m.x), f64::from(m.y));
+                    active.battle.set_mouse_aim(slot, None);
+                    active.battle.set_remote_aim(slot, Some(p));
+                }
+                _ => {
+                    active.battle.set_mouse_aim(slot, None);
+                    active.battle.set_remote_aim(slot, None);
+                }
+            }
+        }
         let prev_round = active.battle.round_number();
         let new_tick = active
             .battle
@@ -1702,7 +1746,13 @@ impl Room {
 
         if let Some((frame, broadcast_snapshot)) = self.compute_next_tick_frame_async().await {
             let snap_tick = frame.tick;
-            self.broadcast_msg(&ServerMsg::TickBroadcast(frame));
+            if !self.clients.is_empty() {
+                let bytes = self.active_match.as_ref().map_or_else(
+                    || ServerMsg::TickBroadcast(frame.clone()).encode(),
+                    |active| encode_tick_broadcast_with_mouse(&frame, &active.mouse_aims_buf),
+                );
+                self.broadcast_frame(OutboundFrame::from_raw(bytes));
+            }
             if broadcast_snapshot {
                 let snap = self.active_match.as_ref().map(|active| ServerMsg::StateSnapshot {
                     tick: snap_tick,
@@ -1736,8 +1786,12 @@ impl Room {
                 );
                 self.should_keep_alive()
             }
-            RoomCommand::ClientMessage { client_id, msg } => {
-                self.handle_client_message(client_id, msg);
+            RoomCommand::ClientMessage {
+                client_id,
+                msg,
+                mouse_aim,
+            } => {
+                self.handle_client_message_with_mouse(client_id, msg, mouse_aim);
                 self.should_keep_alive()
             }
             RoomCommand::SetCustomMap {

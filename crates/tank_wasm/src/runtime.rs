@@ -2,12 +2,12 @@
 
 use tank_ai::{LaikaBot, LaikaStatus, WorldThreats};
 use tank_core::{
-    Battle, BattleSettings, CrateSettings, CustomMapSpec, EquipmentKind, Hit, MazeOptions,
+    Battle, BattleSettings, CrateSettings, CustomMapSpec, EquipmentKind, Hit, MazeOptions, Point,
     RoundPhase, TankInput, WeaponKind,
 };
 use tank_net::{
-    decode_input_byte, decode_server_msg_with_custom_map, ClientMsg, CustomMapWire, HostAction,
-    LobbySeat, RoomConfig, SeatRole, ServerMsg,
+    decode_input_byte, decode_server_msg_with_extras, encode_client_input_with_mouse, ClientMsg,
+    CustomMapWire, HostAction, LobbySeat, MouseAimInput, RoomConfig, SeatRole, ServerMsg,
 };
 
 use crate::json::{
@@ -150,6 +150,13 @@ impl Engine {
 
     pub fn local_step(&mut self, p0_input: u8, p1_input: u8) -> u32 {
         self.local_step_3p(p0_input, p1_input, 0)
+    }
+
+    pub fn local_set_mouse_aim(&mut self, slot: u32, mode: u32, x: f64, y: f64) -> u32 {
+        let Some(local) = self.local.as_mut() else {
+            return 0;
+        };
+        apply_mouse_aim_to_battle(&mut local.battle, slot as usize, mode as u8, x, y)
     }
 
     pub fn local_step_3p(&mut self, p0_input: u8, p1_input: u8, p2_input: u8) -> u32 {
@@ -445,6 +452,10 @@ impl Engine {
     }
 
     pub fn net_encode_input(&mut self, input_byte: u8) -> u32 {
+        self.net_encode_input_mouse(input_byte, 0, 0.0, 0.0)
+    }
+
+    pub fn net_encode_input_mouse(&mut self, input_byte: u8, mode: u32, x: f64, y: f64) -> u32 {
         let (tick, client_checksum) = match &self.net.battle {
             Some(b) => {
                 let next_tick = b.tick() + 1;
@@ -453,12 +464,8 @@ impl Engine {
             }
             None => (1, None),
         };
-        let bytes = ClientMsg::InputTick {
-            tick,
-            input_byte: input_byte & 0x1F,
-            client_checksum,
-        }
-        .encode();
+        let mouse = MouseAimInput::new(mode as u8, x, y);
+        let bytes = encode_client_input_with_mouse(tick, input_byte & 0x1F, client_checksum, mouse);
         self.write_out_bytes(&bytes)
     }
 
@@ -512,7 +519,7 @@ impl Engine {
             return self.commit_json_buf();
         }
 
-        let (msg, inline_custom_map) = match decode_server_msg_with_custom_map(raw) {
+        let (msg, inline_custom_map, tick_mouse_aims) = match decode_server_msg_with_extras(raw) {
             Ok(m) => m,
             Err(err) => {
                 self.net.last_code = 400;
@@ -634,6 +641,20 @@ impl Engine {
                         for idx in 0..count {
                             let byte = frame.inputs.get(idx).copied().unwrap_or(0);
                             self.inputs_scratch.push(decode_input_byte(byte));
+                            match tick_mouse_aims.get(idx).copied().flatten() {
+                                Some(m) => {
+                                    apply_mouse_aim_to_battle(
+                                        battle,
+                                        idx,
+                                        m.mode,
+                                        f64::from(m.x),
+                                        f64::from(m.y),
+                                    );
+                                }
+                                None => {
+                                    apply_mouse_aim_to_battle(battle, idx, 0, 0.0, 0.0);
+                                }
+                            }
                         }
                         match battle.step_into(&self.inputs_scratch, &mut self.hits_scratch) {
                             Ok(_) => {
@@ -936,6 +957,17 @@ impl Engine {
         }
     }
 
+    pub fn replay_set_mouse_aim(&mut self, mode: u32, x: f64, y: f64) -> u32 {
+        if !self.replay.takeover {
+            return 0;
+        }
+        let (Some(slot), Some(battle)) = (self.replay.takeover_slot, self.replay.battle.as_mut())
+        else {
+            return 0;
+        };
+        apply_mouse_aim_to_battle(battle, slot, mode as u8, x, y)
+    }
+
     pub fn replay_takeover(&mut self, slot: u32) -> u32 {
         let Some(replay) = self.replay.replay.as_ref() else {
             return 0;
@@ -1212,5 +1244,31 @@ fn map_weapon_id(id: u32) -> Option<WeaponKind> {
         6 => Some(WeaponKind::DeathRay),
         7 => Some(WeaponKind::Mine),
         _ => None,
+    }
+}
+
+fn apply_mouse_aim_to_battle(battle: &mut Battle, slot: usize, mode: u8, x: f64, y: f64) -> u32 {
+    if slot >= battle.tanks().len() {
+        return 0;
+    }
+    let valid_pt = x.is_finite() && y.is_finite();
+    match mode {
+        1 if valid_pt => {
+            let p = Point::new(x, y);
+            battle.set_mouse_aim(slot, Some(p));
+            battle.set_remote_aim(slot, Some(p));
+            1
+        }
+        2 if valid_pt => {
+            let p = Point::new(x, y);
+            battle.set_mouse_aim(slot, None);
+            battle.set_remote_aim(slot, Some(p));
+            1
+        }
+        _ => {
+            battle.set_mouse_aim(slot, None);
+            battle.set_remote_aim(slot, None);
+            1
+        }
     }
 }

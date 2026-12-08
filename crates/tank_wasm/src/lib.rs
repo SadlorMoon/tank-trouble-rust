@@ -104,6 +104,11 @@ pub extern "C" fn local_step_3p(p0_input: u8, p1_input: u8, p2_input: u8) -> u32
 }
 
 #[no_mangle]
+pub extern "C" fn local_set_mouse_aim(slot: u32, mode: u32, x: f64, y: f64) -> u32 {
+    with_engine(|e| e.local_set_mouse_aim(slot, mode, x, y))
+}
+
+#[no_mangle]
 pub extern "C" fn local_restart_round() -> u32 {
     with_engine(|e| e.local_restart_round())
 }
@@ -209,6 +214,11 @@ pub extern "C" fn net_encode_input(input_byte: u8) -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn net_encode_input_mouse(input_byte: u8, mode: u32, x: f64, y: f64) -> u32 {
+    with_engine(|e| e.net_encode_input_mouse(input_byte, mode, x, y))
+}
+
+#[no_mangle]
 pub extern "C" fn net_encode_request_snapshot() -> u32 {
     with_engine(|e| e.net_encode_request_snapshot())
 }
@@ -258,6 +268,11 @@ pub extern "C" fn replay_seek(target_tick: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn replay_step(takeover_input: u8) -> u32 {
     with_engine(|e| e.replay_step(takeover_input))
+}
+
+#[no_mangle]
+pub extern "C" fn replay_set_mouse_aim(mode: u32, x: f64, y: f64) -> u32 {
+    with_engine(|e| e.replay_set_mouse_aim(mode, x, y))
 }
 
 #[no_mangle]
@@ -1363,5 +1378,37 @@ mod tests {
         assert!(render_snapshot_json(1) > 0);
         let net_snap: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
         assert_eq!(net_snap["dimensions"], serde_json::json!([4, 2]));
+    }
+
+    #[test]
+    fn classic_mouse_aim_exports_work_in_local_and_net_modes() {
+        assert_eq!(local_set_brawl(0), 1);
+        assert_eq!(local_new(0x4399_A001, 2, 0b10), 1);
+        assert!(render_snapshot_json(0) > 0);
+        let init: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
+        let tx = init["tanks"][0]["x"].as_f64().unwrap();
+        let ty = init["tanks"][0]["y"].as_f64().unwrap();
+
+        // Classic mode (mode=1) within 60px -> snaps directly to ~90 deg without translating
+        assert_eq!(local_set_mouse_aim(0, 1, tx + 30.0, ty), 1);
+        assert_eq!(local_step_3p(0, 0, 0), 1);
+        assert!(render_snapshot_json(0) > 0);
+        let s1: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
+        let a1 = s1["tanks"][0]["angle"].as_f64().unwrap();
+        assert!((a1 - 90.0).abs() < 1e-3, "expected instant 90 deg aim, got {a1}");
+
+        // Clear mouse aim cleanly
+        assert_eq!(local_set_mouse_aim(0, 0, 0.0, 0.0), 1);
+
+        // Net mouse input encode round-trips cleanly
+        net_reset();
+        let n = net_encode_input_mouse(0x10, 1, 123.5, 456.25);
+        assert!(n > 0);
+        let (msg, mouse) = tank_net::decode_client_msg_with_mouse(&read_out_bytes()).unwrap();
+        assert!(matches!(msg, ClientMsg::InputTick { input_byte: 0x10, .. }));
+        let m = mouse.expect("expected mouse aim payload");
+        assert_eq!(m.mode, 1);
+        assert!((m.x - 123.5).abs() < 1e-4);
+        assert!((m.y - 456.25).abs() < 1e-4);
     }
 }

@@ -342,6 +342,16 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(a))
     }
 
+    fn f32(&mut self) -> Result<f32, NetError> {
+        let mut a = [0u8; 4];
+        a.copy_from_slice(self.slice(4)?);
+        Ok(f32::from_le_bytes(a))
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
     fn f64(&mut self) -> Result<f64, NetError> {
         let mut a = [0u8; 8];
         a.copy_from_slice(self.slice(8)?);
@@ -880,6 +890,166 @@ pub fn decode_server_msg_with_custom_map(
     ))
 }
 
+/// 原版 4399 鼠标控制的可选联机同步载荷：
+/// - `mode == 1`: 经典鼠标控制（`settingsUseNewMouseControl == false`），瞬转车体 + 遥控导弹瞬转瞄准；
+/// - `mode == 2`: 新版鼠标控制（`settingsUseNewMouseControl == true`），车体走 5-bit 键位，仅遥控导弹瞬转瞄准。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MouseAimInput {
+    pub mode: u8,
+    pub x: f32,
+    pub y: f32,
+}
+
+impl MouseAimInput {
+    pub fn new(mode: u8, x: f64, y: f64) -> Option<Self> {
+        if mode == 0 || mode > 2 || !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let xf = x as f32;
+        let yf = y as f32;
+        if !xf.is_finite() || !yf.is_finite() {
+            return None;
+        }
+        Some(Self {
+            mode,
+            x: xf,
+            y: yf,
+        })
+    }
+}
+
+/// 线缆兼容地编码 `ClientMsg::InputTick`：当 `mouse` 为 `None` 时与原版逐字节一致；
+/// 启用鼠标时于帧尾附加 9 字节 `(mode: u8, x: f32, y: f32)`。
+pub fn encode_client_input_with_mouse(
+    tick: u64,
+    input_byte: u8,
+    client_checksum: Option<u64>,
+    mouse: Option<MouseAimInput>,
+) -> Vec<u8> {
+    let mut bytes = ClientMsg::InputTick {
+        tick,
+        input_byte: input_byte & 0x1F,
+        client_checksum,
+    }
+    .encode();
+    if let Some(m) = mouse {
+        if (m.mode == 1 || m.mode == 2) && m.x.is_finite() && m.y.is_finite() {
+            bytes.push(m.mode);
+            bytes.extend_from_slice(&m.x.to_le_bytes());
+            bytes.extend_from_slice(&m.y.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+/// 解码 `ClientMsg`，并提取 `InputTick` 帧尾附带的可选鼠标目标坐标。
+pub fn decode_client_msg_with_mouse(
+    bytes: &[u8],
+) -> Result<(ClientMsg, Option<MouseAimInput>), NetError> {
+    let (tag, mut r) = Reader::open(bytes)?;
+    if tag != 4 {
+        return Ok((ClientMsg::decode(bytes)?, None));
+    }
+    let tick = r.u64()?;
+    let input_byte = r.u8()? & 0x1F;
+    let client_checksum = if r.bool()? { Some(r.u64()?) } else { None };
+    let mouse = if r.remaining() >= 9 {
+        let mode = r.u8()?;
+        let x = r.f32()?;
+        let y = r.f32()?;
+        if (mode == 1 || mode == 2) && x.is_finite() && y.is_finite() {
+            Some(MouseAimInput { mode, x, y })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok((
+        ClientMsg::InputTick {
+            tick,
+            input_byte,
+            client_checksum,
+        },
+        mouse,
+    ))
+}
+
+/// 线缆兼容地编码 `ServerMsg::TickBroadcast`：当全员均无鼠标瞄准时与原版逐字节一致；
+/// 否则于帧尾附带 `mask: u16` 及每个置位槽位的 `(mode: u8, x: f32, y: f32)`。
+pub fn encode_tick_broadcast_with_mouse(
+    frame: &TickFrame,
+    mouse_aims: &[Option<MouseAimInput>],
+) -> Vec<u8> {
+    let mut bytes = ServerMsg::TickBroadcast(frame.clone()).encode();
+    let n = frame.inputs.len().min(MAX_TANKS).min(mouse_aims.len());
+    let mut mask: u16 = 0;
+    for (idx, item) in mouse_aims.iter().take(n).enumerate() {
+        if let Some(m) = item {
+            if (m.mode == 1 || m.mode == 2) && m.x.is_finite() && m.y.is_finite() {
+                mask |= 1u16 << idx;
+            }
+        }
+    }
+    if mask != 0 {
+        bytes.extend_from_slice(&mask.to_le_bytes());
+        for (idx, item) in mouse_aims.iter().take(n).enumerate() {
+            if (mask & (1u16 << idx)) != 0 {
+                if let Some(m) = item {
+                    bytes.push(m.mode);
+                    bytes.extend_from_slice(&m.x.to_le_bytes());
+                    bytes.extend_from_slice(&m.y.to_le_bytes());
+                }
+            }
+        }
+    }
+    bytes
+}
+
+/// 解码 `ServerMsg`，并同时提取 `MatchStart` 的自定义地图 JSON 与 `TickBroadcast` 的鼠标瞄准载荷。
+pub fn decode_server_msg_with_extras(
+    bytes: &[u8],
+) -> Result<(ServerMsg, Option<String>, Vec<Option<MouseAimInput>>), NetError> {
+    let (tag, mut r) = Reader::open(bytes)?;
+    if tag != 4 {
+        let (msg, map) = decode_server_msg_with_custom_map(bytes)?;
+        return Ok((msg, map, Vec::new()));
+    }
+    let tick = r.u64()?;
+    let n = usize::from(r.u8()?);
+    if n > MAX_TANKS {
+        return Err(NetError::LimitExceeded("inputs"));
+    }
+    let inputs = r.slice(n)?.to_vec();
+    let server_checksum = if r.bool()? { Some(r.u64()?) } else { None };
+    let mut mouse_aims = Vec::new();
+    if r.remaining() >= 2 {
+        let mask = r.u16()?;
+        if mask != 0 {
+            mouse_aims = vec![None; n];
+            for (idx, slot) in mouse_aims.iter_mut().enumerate().take(n) {
+                if (mask & (1u16 << idx)) != 0 {
+                    let mode = r.u8()?;
+                    let x = r.f32()?;
+                    let y = r.f32()?;
+                    if (mode == 1 || mode == 2) && x.is_finite() && y.is_finite() {
+                        *slot = Some(MouseAimInput { mode, x, y });
+                    }
+                }
+            }
+        }
+    }
+    Ok((
+        ServerMsg::TickBroadcast(TickFrame {
+            tick,
+            inputs,
+            server_checksum,
+        }),
+        None,
+        mouse_aims,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1054,5 +1224,56 @@ mod tests {
             decode_server_msg_with_custom_map(&plain_bytes).unwrap();
         assert_eq!(decoded_plain, ServerMsg::MatchStart(info));
         assert_eq!(decoded_none, None);
+    }
+
+    #[test]
+    fn mouse_aim_wire_round_trips_and_stays_zero_overhead_when_absent() {
+        let plain_in = encode_client_input_with_mouse(12, 0x11, Some(99), None);
+        assert_eq!(
+            plain_in,
+            ClientMsg::InputTick {
+                tick: 12,
+                input_byte: 0x11,
+                client_checksum: Some(99),
+            }
+            .encode()
+        );
+        let (msg_plain, mouse_plain) = decode_client_msg_with_mouse(&plain_in).unwrap();
+        assert_eq!(mouse_plain, None);
+        assert!(matches!(msg_plain, ClientMsg::InputTick { tick: 12, .. }));
+
+        let aim = MouseAimInput::new(1, 321.5, 198.25).unwrap();
+        let ext_in = encode_client_input_with_mouse(13, 0x10, None, Some(aim));
+        // Backward-compatible with legacy ClientMsg::decode
+        assert_eq!(
+            ClientMsg::decode(&ext_in).unwrap(),
+            ClientMsg::InputTick {
+                tick: 13,
+                input_byte: 0x10,
+                client_checksum: None,
+            }
+        );
+        let (msg_ext, mouse_ext) = decode_client_msg_with_mouse(&ext_in).unwrap();
+        assert_eq!(mouse_ext, Some(aim));
+        assert!(matches!(msg_ext, ClientMsg::InputTick { tick: 13, .. }));
+
+        let frame = TickFrame {
+            tick: 77,
+            inputs: vec![0x10, 0x01, 0x00],
+            server_checksum: Some(0xABCD),
+        };
+        let plain_tb = encode_tick_broadcast_with_mouse(&frame, &[None, None, None]);
+        assert_eq!(plain_tb, ServerMsg::TickBroadcast(frame.clone()).encode());
+
+        let aims = vec![Some(aim), None, MouseAimInput::new(2, 100.0, 200.0)];
+        let ext_tb = encode_tick_broadcast_with_mouse(&frame, &aims);
+        assert_eq!(
+            ServerMsg::decode(&ext_tb).unwrap(),
+            ServerMsg::TickBroadcast(frame.clone())
+        );
+        let (s_msg, s_map, s_aims) = decode_server_msg_with_extras(&ext_tb).unwrap();
+        assert_eq!(s_msg, ServerMsg::TickBroadcast(frame));
+        assert_eq!(s_map, None);
+        assert_eq!(s_aims, aims);
     }
 }

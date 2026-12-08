@@ -1,7 +1,12 @@
 // Pure 4399 v4.0 / Classic v4.03 Authentic Mouse Control (`mouseTank`) + Scope Reticle
-// Ported 1:1 from original `Assets/GameTank.swf` (`settingsUseNewMouseControl = true`)
-// and `rCMissile` mouse guidance. Outputs standard 5-bit TankInput so it works
-// deterministically across Local 1P/3P, Online Rooms, Brawl, and Replay Endgame Takeover.
+// Default mode (`classic`): 1:1 port of original `Assets/GameTank.swf` default
+// (`settingsUseNewMouseControl = false`):
+//   - Instant 360° continuous tank aiming straight toward the cursor (`tank_core::set_mouse_aim`)
+//   - Immediate forward drive whenever cursor is > 60px from tank (no 45° wait, no auto-reverse)
+//   - Smooth front/back wall clearance so barrel swings cleanly near walls
+//   - Instant Remote Control Missile cursor guidance (`tank_core::set_remote_aim`)
+//   - Clean `scopeCross` + 60px-tethered `scopeCircle` (frame 1 only, no dashed line)
+// Optional mode (`new`): original `settingsUseNewMouseControl = true` (10°/tick + 120px smart reverse).
 
 const BIT_FWD = 1 << 0;
 const BIT_BACK = 1 << 1;
@@ -9,7 +14,8 @@ const BIT_LEFT = 1 << 2;
 const BIT_RIGHT = 1 << 3;
 const BIT_FIRE = 1 << 4;
 
-const STORAGE_KEY = 'tt4399_mouse_ctrl_v1';
+const STORAGE_KEY_ENABLED = 'tt4399_mouse_ctrl_v1';
+const STORAGE_KEY_STYLE = 'tt4399_mouse_style_v2';
 
 // Exact constants from original GameTank.swf (Flash stage coords == tank_core world coords)
 const DEADZONE_RADIUS = 60.0;
@@ -17,7 +23,6 @@ const REVERSE_ZONE_RADIUS = 120.0;
 const TURN_SPEED_DEG = 10.0;
 const TURN_DEADZONE_DEG = TURN_SPEED_DEG - 1.0; // 9 deg
 const THROTTLE_CONE_DEG = 45.0;
-const REMOTE_TURN_SPEED_DEG = 15.0;
 
 function normalizeSigned180(deg) {
   let a = ((Number(deg) || 0) % 360 + 540) % 360 - 180;
@@ -32,11 +37,14 @@ export class MouseControl4399 {
     this.getLayout = opts.getLayout || (() => null);
 
     this.p1Enabled = this._loadSavedEnabled();
+    // Default matches original 4399 v4.0 & Classic v4.03 (`settingsUseNewMouseControl = false`)
+    this.controlStyle = this._loadSavedStyle();
     this.pointerActive = false;
     this.cssX = 0;
     this.cssY = 0;
     this.mouseDown = false;
     this.clickFirePending = false;
+    this.clickFireUntilMs = 0;
     this.cursorHidden = false;
 
     this._bindEvents();
@@ -44,21 +52,63 @@ export class MouseControl4399 {
 
   _loadSavedEnabled() {
     try {
-      return localStorage.getItem(STORAGE_KEY) === '1';
+      return localStorage.getItem(STORAGE_KEY_ENABLED) === '1';
     } catch (_) {
       return false;
+    }
+  }
+
+  _loadSavedStyle() {
+    try {
+      return localStorage.getItem(STORAGE_KEY_STYLE) === 'new' ? 'new' : 'classic';
+    } catch (_) {
+      return 'classic';
     }
   }
 
   setP1Enabled(enabled) {
     this.p1Enabled = Boolean(enabled);
     try {
-      localStorage.setItem(STORAGE_KEY, this.p1Enabled ? '1' : '0');
+      localStorage.setItem(STORAGE_KEY_ENABLED, this.p1Enabled ? '1' : '0');
     } catch (_) {}
     if (!this.p1Enabled) {
       this.mouseDown = false;
       this.clickFirePending = false;
+      this.clickFireUntilMs = 0;
     }
+  }
+
+  setControlStyle(style) {
+    this.controlStyle = style === 'new' ? 'new' : 'classic';
+    try {
+      localStorage.setItem(STORAGE_KEY_STYLE, this.controlStyle);
+    } catch (_) {}
+  }
+
+  /**
+   * Cycle P1 mouse control: off -> classic (4399 default instant 360°) -> new (120px reverse) -> off.
+   */
+  cycleP1Mode() {
+    if (!this.p1Enabled) {
+      this.setControlStyle('classic');
+      this.setP1Enabled(true);
+      return 'classic';
+    }
+    if (this.controlStyle === 'classic') {
+      this.setControlStyle('new');
+      return 'new';
+    }
+    this.setP1Enabled(false);
+    this.setControlStyle('classic');
+    return 'off';
+  }
+
+  /**
+   * Toggle between original 4399 classic (default) and new mouse style (used in 3p_local).
+   */
+  toggleControlStyle() {
+    this.setControlStyle(this.controlStyle === 'classic' ? 'new' : 'classic');
+    return this.controlStyle;
   }
 
   toggleP1Enabled() {
@@ -91,6 +141,7 @@ export class MouseControl4399 {
       this._updateCoordsFromEvent(e);
       this.mouseDown = true;
       this.clickFirePending = true;
+      this.clickFireUntilMs = performance.now() + 48;
     });
 
     window.addEventListener('mouseup', (e) => {
@@ -106,6 +157,7 @@ export class MouseControl4399 {
     window.addEventListener('blur', () => {
       this.mouseDown = false;
       this.clickFirePending = false;
+      this.clickFireUntilMs = 0;
       this.pointerActive = false;
     });
   }
@@ -134,48 +186,66 @@ export class MouseControl4399 {
   }
 
   /**
-   * Sample exact 4399 v4.0 / Classic v4.03 New Mouse Control input bitmask for `slot`.
-   * Matches GameTank.swf lines 2743-3085 and rCMissile mouse guidance.
+   * Sample both the 5-bit input mask and the engine-side mouse aim payload for `slot`.
+   * Returns `{ bits, mouseMode, worldX, worldY }`:
+   *   - `mouseMode = 0`: disabled / cursor outside arena / tank dead
+   *   - `mouseMode = 1`: Classic 4399 default (`settingsUseNewMouseControl = false`):
+   *       tank_core snaps 360° directly to (worldX, worldY), drives when dist > 60px,
+   *       and guides RcMissile directly to (worldX, worldY).
+   *   - `mouseMode = 2`: New 4399 option (`settingsUseNewMouseControl = true`):
+   *       5-bit 10°/tick + 120px smart-reverse + 45° throttle cone, plus instant RcMissile guidance.
    */
-  sampleSlot(snap, slot, layout) {
-    if (!snap || !snap.valid || !layout || this.isModalOpen()) return 0;
+  sampleSlotDetailed(snap, slot, layout, consumeClick = true) {
+    const empty = { bits: 0, mouseMode: 0, worldX: 0, worldY: 0 };
+    if (!snap || !snap.valid || !layout || this.isModalOpen()) return empty;
     const world = this.getWorldMouse(layout);
-    if (!world) return 0;
+    if (!world) return empty;
 
     const tanks = Array.isArray(snap.tanks) ? snap.tanks : [];
     const tank = tanks.find((t) => t.id === slot);
     if (!tank || !tank.alive) {
       this.clickFirePending = false;
-      return 0;
+      this.clickFireUntilMs = 0;
+      return empty;
     }
 
     let bits = 0;
-    if (this.mouseDown || this.clickFirePending) {
+    const now = performance.now();
+    if (this.mouseDown || this.clickFirePending || (!consumeClick && now < this.clickFireUntilMs)) {
       bits |= BIT_FIRE;
-      this.clickFirePending = false;
+      if (consumeClick) {
+        this.clickFirePending = false;
+      } else if (now >= this.clickFireUntilMs) {
+        this.clickFirePending = false;
+      }
     }
 
-    // Check if the mouseTank is currently steering an active Remote Control Missile!
+    // Classic 4399 default (`settingsUseNewMouseControl == false`):
+    // Instant 360° rotation, >60px immediate forward, smooth front/back wall clearance,
+    // and instant RcMissile mouse aiming are executed natively inside `tank_core`!
+    if (this.controlStyle !== 'new') {
+      return {
+        bits,
+        mouseMode: 1,
+        worldX: world.x,
+        worldY: world.y,
+      };
+    }
+
+    // Optional New Mouse Control (`settingsUseNewMouseControl == true`, GameTank.swf L2743-3085):
+    // RcMissile still receives instant mouse guidance (`mouseMode = 2`).
     const remoteMissile = Array.isArray(snap.projectiles)
       ? snap.projectiles.find((p) => p.owner === slot && String(p.kind || '').toLowerCase() === 'remote')
       : null;
-
     if (remoteMissile) {
-      const dx = world.x - Number(remoteMissile.x);
-      const dy = world.y - Number(remoteMissile.y);
-      if (Math.hypot(dx, dy) > 2.0) {
-        const curRot = normalizeSigned180(remoteMissile.angle);
-        const rawDeg = normalizeSigned180((Math.atan2(dy, dx) * 180) / Math.PI + 90);
-        let delta = rawDeg - curRot;
-        if (delta > 180) delta -= 360;
-        if (delta < -180) delta += 360;
-        if (delta > REMOTE_TURN_SPEED_DEG * 0.5) bits |= BIT_RIGHT;
-        else if (delta < -REMOTE_TURN_SPEED_DEG * 0.5) bits |= BIT_LEFT;
-      }
-      return bits;
+      return {
+        bits,
+        mouseMode: 2,
+        worldX: world.x,
+        worldY: world.y,
+      };
     }
 
-    // Exact GameTank.swf `settingsUseNewMouseControl == true` algorithm:
     const dx = world.x - Number(tank.x);
     const dy = world.y - Number(tank.y);
     const deltaLength = Math.hypot(dx, dy);
@@ -224,14 +294,23 @@ export class MouseControl4399 {
       bits |= reverseMode ? BIT_BACK : BIT_FWD;
     }
 
-    return bits;
+    return {
+      bits,
+      mouseMode: 2,
+      worldX: world.x,
+      worldY: world.y,
+    };
+  }
+
+  sampleSlot(snap, slot, layout) {
+    return this.sampleSlotDetailed(snap, slot, layout).bits;
   }
 
   /**
-   * Draw authentic 4399 `scopeCross` (cursor crosshair) + `scopeCircle` (60px tethered circle,
-   * frame 1 <= 120px smart-reverse, frame 2 > 120px forward-chase).
-   * Uses original 4399 PNG sprites (`effects/scope_cross.png`, `effects/scope_circle.png`,
-   * `effects/scope_circle_active.png`) when loaded, with crisp vector fallback.
+   * Draw authentic 4399 `scopeCross` (cursor crosshair) + `scopeCircle` (60px tethered circle).
+   * Matches GameTank.swf L2611-2706 verbatim:
+   *   - Classic mode: always frame 1 (`effects/scope_circle.png`), NO dashed line.
+   *   - New mode: frame 2 (`effects/scope_circle_active.png`) when alive & dist > 120px.
    */
   drawScope(ctx, snap, layout, tankPoses, controlledSlot, teamColorHex = '#111111', sprites = null) {
     if (!snap || !snap.valid || !layout || this.isModalOpen()) return;
@@ -262,21 +341,10 @@ export class MouseControl4399 {
     const crossSy = oy + world.y * viewScale;
     const circSx = ox + circleWorldX * viewScale;
     const circSy = oy + circleWorldY * viewScale;
-    const isOuterForwardMode = alive && deltaLength > REVERSE_ZONE_RADIUS;
+    // GameTank.swf L2680-2706: frame 2 ONLY when settingsUseNewMouseControl == true && deltaLength > 120
+    const isOuterForwardMode = this.controlStyle === 'new' && alive && deltaLength > REVERSE_ZONE_RADIUS;
 
     ctx.save();
-
-    // Subtle tether line between clamped scopeCircle and scopeCross when stretched past 60px
-    if (alive && deltaLength > DEADZONE_RADIUS) {
-      ctx.strokeStyle = 'rgba(30, 35, 43, 0.22)';
-      ctx.lineWidth = Math.max(1, 1.1 * viewScale);
-      ctx.setLineDash([4 * viewScale, 4 * viewScale]);
-      ctx.beginPath();
-      ctx.moveTo(circSx, circSy);
-      ctx.lineTo(crossSx, crossSy);
-      ctx.stroke();
-      ctx.setLineDash([]);
-    }
 
     // Prefer original 4399 PNG scope sprites when available & sprites enabled
     let drewCircleSprite = false;
@@ -328,10 +396,6 @@ export class MouseControl4399 {
         ctx.globalAlpha = 0.18;
         ctx.beginPath();
         ctx.arc(circSx, circSy, circR, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.globalAlpha = 0.9;
-        ctx.beginPath();
-        ctx.arc(circSx, circSy, Math.max(2, 2.2 * viewScale), 0, Math.PI * 2);
         ctx.fill();
       }
     }

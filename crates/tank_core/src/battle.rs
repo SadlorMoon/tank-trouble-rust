@@ -218,6 +218,21 @@ impl PartialEq for TransientEvents {
     }
 }
 
+#[derive(Clone, Debug)]
+struct TransientMouseAim([Option<Point>; MAX_TANKS]);
+
+impl Default for TransientMouseAim {
+    fn default() -> Self {
+        Self([None; MAX_TANKS])
+    }
+}
+
+impl PartialEq for TransientMouseAim {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TickReport {
     pub tick: u64,
@@ -245,6 +260,7 @@ pub struct Battle {
     pub(crate) crates: CrateSystem,
     pub(crate) special: SpecialWeapons,
     last_events: TransientEvents,
+    mouse_aim: TransientMouseAim,
 }
 
 impl Battle {
@@ -271,6 +287,7 @@ impl Battle {
             crates,
             special,
             last_events: _,
+            mouse_aim: _,
         } = self;
 
         let mut w = BinWriter::with_capacity(2048);
@@ -431,6 +448,7 @@ impl Battle {
             crates,
             special,
             last_events: TransientEvents::default(),
+            mouse_aim: TransientMouseAim::default(),
         })
     }
 
@@ -562,6 +580,7 @@ impl Battle {
             crates,
             special,
             last_events: TransientEvents::default(),
+            mouse_aim: TransientMouseAim::default(),
         })
     }
 
@@ -1137,6 +1156,16 @@ impl Battle {
         self.special.set_remote_aim(id, aim)
     }
 
+    /// 设置或清除原版 4399 经典鼠标控制目标点（迷宫局部世界坐标，`settingsUseNewMouseControl == false`）。
+    /// 启用后坦克每帧瞬转对准该点、距离 > 60 像素即前进；传入 `None` 恢复键盘/新版鼠标控制。
+    pub fn set_mouse_aim(&mut self, id: TankId, aim: Option<Point>) -> bool {
+        if id >= self.tanks.len() || aim.is_some_and(|p| !p.x.is_finite() || !p.y.is_finite()) {
+            return false;
+        }
+        self.mouse_aim.0[id] = aim;
+        true
+    }
+
     /// 查询指定坦克的加特林活动状态，返回 `(warmup_left, fire_ticks_left)`。
     /// 若该坦克当前未处于加特林发射/预热/收枪流程中则返回 `None`。
     pub fn gatling_state(&self, id: TankId) -> Option<(u32, u32)> {
@@ -1306,12 +1335,22 @@ impl Battle {
                 && !self.special.locks_control(tank)
                 && !tank.equipment_locks_control()
             {
-                tank.advance(
-                    &self.maze,
-                    input,
-                    self.settings.use_smooth_collision,
-                    &mut skid_effects,
-                );
+                if let Some(target) = self.mouse_aim.0[tank.id()] {
+                    tank.advance_classic_mouse(
+                        &self.maze,
+                        input,
+                        target,
+                        self.settings.use_smooth_collision,
+                        &mut skid_effects,
+                    );
+                } else {
+                    tank.advance(
+                        &self.maze,
+                        input,
+                        self.settings.use_smooth_collision,
+                        &mut skid_effects,
+                    );
+                }
             }
         }
         self.special.sample_aimers(&self.maze, &self.tanks);

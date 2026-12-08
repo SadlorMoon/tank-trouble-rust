@@ -17,7 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use tank_net::{ClientMsg, CustomMapWire, ServerMsg, DEFAULT_SERVER_PORT};
+use tank_net::{
+    decode_client_msg_with_mouse, ClientMsg, CustomMapWire, ServerMsg, DEFAULT_SERVER_PORT,
+};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
@@ -462,19 +464,22 @@ async fn serve_connection(mut stream: TcpStream, state: Arc<ServerState>) {
                     }
                     continue;
                 }
-                match ClientMsg::decode(&payload) {
+                match decode_client_msg_with_mouse(&payload) {
                     Err(err) => {
                         let _ = out_tx.try_send(OutboundFrame::from_msg(&ServerMsg::Error {
                             code: 400,
                             message: format!("invalid binary frame: {err}"),
                         }));
                     }
-                    Ok(ClientMsg::JoinRoom {
-                        room_id,
-                        player_name,
-                        role,
-                        reconnect_token,
-                    }) => {
+                    Ok((
+                        ClientMsg::JoinRoom {
+                            room_id,
+                            player_name,
+                            role,
+                            reconnect_token,
+                        },
+                        _,
+                    )) => {
                         let room_id = room_id.trim().to_string();
                         if room_id.is_empty() {
                             let _ = out_tx.try_send(OutboundFrame::from_msg(&ServerMsg::Error {
@@ -543,11 +548,12 @@ async fn serve_connection(mut stream: TcpStream, state: Arc<ServerState>) {
                             }
                         }
                     }
-                    Ok(ClientMsg::Ping { client_time_ms }) => {
+                    Ok((ClientMsg::Ping { client_time_ms }, _)) => {
                         if let Some((_, room_tx)) = &joined_room {
                             match room_tx.try_send(RoomCommand::ClientMessage {
                                 client_id,
                                 msg: ClientMsg::Ping { client_time_ms },
+                                mouse_aim: None,
                             }) {
                                 Ok(()) => {}
                                 Err(mpsc::error::TrySendError::Full(_)) => {
@@ -575,10 +581,14 @@ async fn serve_connection(mut stream: TcpStream, state: Arc<ServerState>) {
                             }));
                         }
                     }
-                    Ok(msg) => {
+                    Ok((msg, mouse_aim)) => {
                         let is_input = matches!(msg, ClientMsg::InputTick { .. });
                         if let Some((_, room_tx)) = &joined_room {
-                            match room_tx.try_send(RoomCommand::ClientMessage { client_id, msg }) {
+                            match room_tx.try_send(RoomCommand::ClientMessage {
+                                client_id,
+                                msg,
+                                mouse_aim,
+                            }) {
                                 Ok(()) => {}
                                 Err(mpsc::error::TrySendError::Full(_)) => {
                                     if !is_input {
