@@ -6,7 +6,7 @@
 mod json;
 mod runtime;
 mod tracker;
-pub mod ttrep;
+pub use tank_core::replay as ttrep;
 
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
@@ -283,171 +283,10 @@ mod tests {
         String::from_utf8(read_out_bytes()).expect("output must be valid UTF-8")
     }
 
-    // Minimal strict RFC-8259 JSON syntax validator (zero external dependencies)
     fn assert_valid_json(input: &str) {
-        struct Parser<'a> {
-            b: &'a [u8],
-            i: usize,
-        }
-        impl<'a> Parser<'a> {
-            fn skip_ws(&mut self) {
-                while self.i < self.b.len()
-                    && matches!(self.b[self.i], b' ' | b'\n' | b'\r' | b'\t')
-                {
-                    self.i += 1;
-                }
-            }
-            fn peek(&self) -> Option<u8> {
-                self.b.get(self.i).copied()
-            }
-            fn parse_value(&mut self) -> Result<(), String> {
-                self.skip_ws();
-                match self.peek() {
-                    Some(b'{') => self.parse_obj(),
-                    Some(b'[') => self.parse_arr(),
-                    Some(b'"') => self.parse_str(),
-                    Some(b't') => self.expect(b"true"),
-                    Some(b'f') => self.expect(b"false"),
-                    Some(b'n') => self.expect(b"null"),
-                    Some(b'-' | b'0'..=b'9') => self.parse_num(),
-                    other => Err(format!("unexpected byte {:?} at {}", other, self.i)),
-                }
-            }
-            fn expect(&mut self, lit: &[u8]) -> Result<(), String> {
-                if self.b[self.i..].starts_with(lit) {
-                    self.i += lit.len();
-                    Ok(())
-                } else {
-                    Err(format!("expected {:?} at {}", lit, self.i))
-                }
-            }
-            fn parse_str(&mut self) -> Result<(), String> {
-                self.i += 1; // opening "
-                while self.i < self.b.len() {
-                    let c = self.b[self.i];
-                    self.i += 1;
-                    if c == b'"' {
-                        return Ok(());
-                    }
-                    if c == b'\\' {
-                        if self.i >= self.b.len() {
-                            return Err("unterminated escape".into());
-                        }
-                        let esc = self.b[self.i];
-                        self.i += 1;
-                        if esc == b'u' {
-                            if self.i + 4 > self.b.len() {
-                                return Err("short unicode escape".into());
-                            }
-                            self.i += 4;
-                        }
-                    } else if c < 0x20 {
-                        return Err(format!("unescaped control char {c}"));
-                    }
-                }
-                Err("unterminated string".into())
-            }
-            fn parse_num(&mut self) -> Result<(), String> {
-                if self.peek() == Some(b'-') {
-                    self.i += 1;
-                }
-                let start = self.i;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.i += 1;
-                }
-                if self.i == start {
-                    return Err(format!("missing digits at {}", self.i));
-                }
-                if self.peek() == Some(b'.') {
-                    self.i += 1;
-                    let frac = self.i;
-                    while matches!(self.peek(), Some(b'0'..=b'9')) {
-                        self.i += 1;
-                    }
-                    if self.i == frac {
-                        return Err(format!("missing frac digits at {}", self.i));
-                    }
-                }
-                if matches!(self.peek(), Some(b'e' | b'E')) {
-                    self.i += 1;
-                    if matches!(self.peek(), Some(b'+' | b'-')) {
-                        self.i += 1;
-                    }
-                    let exp = self.i;
-                    while matches!(self.peek(), Some(b'0'..=b'9')) {
-                        self.i += 1;
-                    }
-                    if self.i == exp {
-                        return Err(format!("missing exp digits at {}", self.i));
-                    }
-                }
-                Ok(())
-            }
-            fn parse_arr(&mut self) -> Result<(), String> {
-                self.i += 1;
-                self.skip_ws();
-                if self.peek() == Some(b']') {
-                    self.i += 1;
-                    return Ok(());
-                }
-                loop {
-                    self.parse_value()?;
-                    self.skip_ws();
-                    match self.peek() {
-                        Some(b',') => self.i += 1,
-                        Some(b']') => {
-                            self.i += 1;
-                            return Ok(());
-                        }
-                        other => return Err(format!("expected , or ] got {:?} at {}", other, self.i)),
-                    }
-                }
-            }
-            fn parse_obj(&mut self) -> Result<(), String> {
-                self.i += 1;
-                self.skip_ws();
-                if self.peek() == Some(b'}') {
-                    self.i += 1;
-                    return Ok(());
-                }
-                loop {
-                    self.skip_ws();
-                    if self.peek() != Some(b'"') {
-                        return Err(format!("expected key string at {}", self.i));
-                    }
-                    self.parse_str()?;
-                    self.skip_ws();
-                    if self.peek() != Some(b':') {
-                        return Err(format!("expected : at {}", self.i));
-                    }
-                    self.i += 1;
-                    self.parse_value()?;
-                    self.skip_ws();
-                    match self.peek() {
-                        Some(b',') => self.i += 1,
-                        Some(b'}') => {
-                            self.i += 1;
-                            return Ok(());
-                        }
-                        other => return Err(format!("expected , or }} got {:?} at {}", other, self.i)),
-                    }
-                }
-            }
-        }
-        let mut p = Parser {
-            b: input.as_bytes(),
-            i: 0,
-        };
-        if let Err(err) = p.parse_value() {
+        if let Err(err) = serde_json::from_str::<serde_json::Value>(input) {
             panic!("invalid JSON: {err}\ninput: {input}");
         }
-        p.skip_ws();
-        assert_eq!(
-            p.i,
-            p.b.len(),
-            "trailing JSON bytes at {}: {input}",
-            p.i
-        );
     }
 
     fn extract_json_str<'a>(json: &'a str, key: &str) -> &'a str {

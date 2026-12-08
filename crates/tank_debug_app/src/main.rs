@@ -12,6 +12,7 @@ mod net_client;
 mod render;
 mod replay_player;
 mod spectator_hud;
+mod ui_font;
 
 use std::cell::RefCell;
 use std::error::Error;
@@ -518,13 +519,11 @@ impl RoundRules {
     }
 
     fn start_round(&mut self, battle: &mut Battle) {
-        battle.set_brawl_shield(self.randomized);
         self.wave1_seen = battle.first_crate_wave_done();
         self.next_crate_tick = battle.tick() + EXTRA_CRATE_INTERVAL;
     }
 
     fn activate_mid_round(&mut self, battle: &mut Battle) {
-        battle.set_brawl_shield(true);
         self.wave1_seen = battle.first_crate_wave_done();
         if !battle.phase().frozen() && self.wave1_seen {
             let _ = battle.debug_spawn_crate();
@@ -1893,7 +1892,6 @@ fn run_cricket(launch: LaunchConfig, default_seed: u64) -> Result<(), Box<dyn Er
         }
         if window.is_key_pressed(Key::B, KeyRepeat::No) {
             rules.randomized = !rules.randomized;
-            battle.set_brawl_shield(rules.randomized);
             audio.play(audio::SoundEvent::UiClick);
             if rules.randomized {
                 if active_fixed_maze.is_none() {
@@ -2095,7 +2093,12 @@ fn run_cricket(launch: LaunchConfig, default_seed: u64) -> Result<(), Box<dyn Er
                 snapshots.advance(&battle);
                 overlay.record_trails(snapshots.current());
                 if !hits_scratch.is_empty() {
-                    overlay.record_hits(&before, snapshots.current(), &hits_scratch);
+                    overlay.record_hits_with_events(
+                        &before,
+                        snapshots.current(),
+                        &hits_scratch,
+                        battle.last_events(),
+                    );
                 }
                 if audio.status() != audio::QueueStatus::Disabled && !audio.is_muted() {
                     audio::observe_battle_audio(&mut audio, &before, snapshots.current(), &inputs);
@@ -2589,7 +2592,6 @@ fn main() -> Result<(), Box<dyn Error>> {
                 MenuEvent::ToggleBrawl => {
                     if active_replay.is_none() {
                         rules.randomized = !rules.randomized;
-                        battle.set_brawl_shield(rules.randomized);
                         if rules.randomized {
                             rules.activate_mid_round(&mut battle);
                             roster.reset_laika_loadouts();
@@ -2889,7 +2891,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                 menu.observe_snapshot(snapshots.current());
                 overlay.record_trails(snapshots.current());
                 if !hits_scratch.is_empty() {
-                    overlay.record_hits(&before, snapshots.current(), &hits_scratch);
+                    overlay.record_hits_with_events(
+                        &before,
+                        snapshots.current(),
+                        &hits_scratch,
+                        battle.last_events(),
+                    );
                 }
                 if audio.status() != audio::QueueStatus::Disabled && !audio.is_muted() {
                     audio::observe_battle_audio(&mut audio, &before, snapshots.current(), &inputs);
@@ -3278,7 +3285,6 @@ mod tests {
         let mut rules = RoundRules::new(42);
         let mut battle = Battle::new_random_round(2, BattleSettings::default(), None, 52).unwrap();
         rules.start_round(&mut battle);
-        assert!(!battle.brawl_shield());
         assert!(battle
             .tanks()
             .iter()
@@ -3289,7 +3295,6 @@ mod tests {
         for _ in 0..8 {
             battle.restart_round().unwrap();
             rules.start_round(&mut battle);
-            assert!(!battle.brawl_shield());
             // 乱斗改为普通开局 + 高频刷箱（不发初始特殊武器/护盾，避免开局互秒）
             for tank in battle.tanks() {
                 assert_eq!(tank.equipment(), None);
@@ -3307,7 +3312,6 @@ mod tests {
         rules.randomized = false;
         battle.restart_round().unwrap();
         rules.start_round(&mut battle);
-        assert!(!battle.brawl_shield());
         assert!(battle.snapshot().crates().is_empty());
         assert!(battle
             .tanks()
@@ -3377,7 +3381,6 @@ mod tests {
                 battle.restart_round().unwrap();
             }
             rules.start_round(&mut battle);
-            assert!(!battle.brawl_shield());
             assert_eq!(battle.tanks().len(), 4);
             for tank in battle.tanks() {
                 assert_eq!(
@@ -3981,7 +3984,6 @@ mod tests {
         let mut bots: Vec<LaikaBot> = (0..16)
             .map(|id| LaikaBot::new(id, BattleSettings::default()).with_round_start_seed(0x1688))
             .collect();
-        battle.set_brawl_shield(true);
         for id in [0usize, 2, 8, 10] {
             battle.set_equipment(id, Some(EquipmentKind::Shield));
         }

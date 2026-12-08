@@ -110,6 +110,74 @@ pub struct Hit {
     pub victim: TankId,
 }
 
+/// 击毁来源武器/装备（纯只读观测类型，不参与物理与状态哈希）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KillWeapon {
+    Bullet,
+    Laser,
+    Frag,
+    Gatling,
+    Homing,
+    RcMissile,
+    DeathRay,
+    Mine,
+    ElToro,
+}
+
+impl KillWeapon {
+    pub const fn as_sdk_str(self) -> &'static str {
+        match self {
+            Self::Bullet => "bullet",
+            Self::Laser => "laser",
+            Self::Frag => "frag",
+            Self::Gatling => "gatling",
+            Self::Homing => "homing",
+            Self::RcMissile => "remote",
+            Self::DeathRay => "death_ray",
+            Self::Mine => "mine",
+            Self::ElToro => "el_toro",
+        }
+    }
+
+    pub const fn display_tag(self) -> &'static str {
+        match self {
+            Self::Bullet => "Bullet",
+            Self::Laser => "Laser",
+            Self::Frag => "Frag",
+            Self::Gatling => "Gatling",
+            Self::Homing => "Homing",
+            Self::RcMissile => "Remote",
+            Self::DeathRay => "DeathRay",
+            Self::Mine => "Mine",
+            Self::ElToro => "ElToro",
+        }
+    }
+}
+
+/// 单 tick 只读模拟事件流（不影响 `GameRng`、`state_checksum` 与 `to_state_bytes`）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SimEvent {
+    Kill {
+        owner: TankId,
+        victim: TankId,
+        weapon: KillWeapon,
+    },
+    Detonated {
+        owner: TankId,
+        weapon: KillWeapon,
+        position: Point,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+struct TransientEvents(Vec<SimEvent>);
+
+impl PartialEq for TransientEvents {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TickReport {
     pub tick: u64,
@@ -135,6 +203,7 @@ pub struct Battle {
     skid_particles: Vec<SkidParticle>,
     pub(crate) crates: CrateSystem,
     pub(crate) special: SpecialWeapons,
+    last_events: TransientEvents,
 }
 
 impl Battle {
@@ -159,6 +228,7 @@ impl Battle {
             skid_particles,
             crates,
             special,
+            last_events: _,
         } = self;
 
         let mut w = BinWriter::with_capacity(2048);
@@ -306,6 +376,7 @@ impl Battle {
             skid_particles,
             crates,
             special,
+            last_events: TransientEvents::default(),
         })
     }
 
@@ -404,6 +475,7 @@ impl Battle {
             skid_particles: Vec::new(),
             crates,
             special,
+            last_events: TransientEvents::default(),
         })
     }
 
@@ -676,12 +748,6 @@ impl Battle {
     }
 
     /// 原版 4399 护盾规则（已移除无敌帧与全伤吸收，始终为 `false`；保留接口以兼容既有协议与调用方）。
-    pub const fn brawl_shield(&self) -> bool {
-        false
-    }
-
-    pub fn set_brawl_shield(&mut self, _enabled: bool) {}
-
     /// 自定义任意多人编队（例如 1v2: `[0,1,1]`、2v3: `[0,0,1,1,1]`、2v2v2: `[0,0,1,1,2,2]`、4v4: `[0,0,0,0,1,1,1,1]`）。
     /// 不调用时保持默认 FFA / 2v2 / 3v3 规则，经典 4399 零影响。
     pub fn set_custom_teams(&mut self, teams: &[u8]) -> Result<(), String> {
@@ -843,6 +909,11 @@ impl Battle {
         crate::snapshot::checksum_battle(self)
     }
 
+    /// 返回上一 tick 产生的只读模拟事件（击杀武器来源、破片/地雷引爆等），不影响确定性状态与校验和。
+    pub fn last_events(&self) -> &[SimEvent] {
+        &self.last_events.0
+    }
+
     /// 复用调用方 `hits` 缓冲步进一个 tick，消除稳态 `Vec<Hit>` 分配。返回步进后的逻辑 tick。
     pub fn step_into(
         &mut self,
@@ -857,6 +928,7 @@ impl Battle {
         }
 
         hits.clear();
+        self.last_events.0.clear();
         if !self.phase.frozen() {
             self.step_simulation_into(inputs, hits);
         }
@@ -1018,7 +1090,9 @@ impl Battle {
         self.crates.advance(&self.maze, &mut self.tanks);
 
         let tanks = &mut self.tanks;
+        let events = &mut self.last_events.0;
         self.special.steer_remotes(inputs, existing_specials);
+        let hits_before_toro = hits.len();
         self.special.advance_equipment(
             &self.maze,
             tanks,
@@ -1029,19 +1103,35 @@ impl Battle {
                 particles: &mut self.skid_particles,
             },
         );
+        for &hit in &hits[hits_before_toro..] {
+            events.push(SimEvent::Kill {
+                owner: hit.owner,
+                victim: hit.victim,
+                weapon: KillWeapon::ElToro,
+            });
+        }
         for tank in &mut *tanks {
             let alive = tank.is_alive();
             tank.equipment.advance_shield(alive);
         }
         let custom_teams = self.custom_teams;
+        let hits_before_bullets = hits.len();
         retain_existing(&mut self.bullets, existing_bullets, |bullet| {
             bullet.advance(&self.maze, tanks, hits, custom_teams.as_ref())
         });
+        for &hit in &hits[hits_before_bullets..] {
+            events.push(SimEvent::Kill {
+                owner: hit.owner,
+                victim: hit.victim,
+                weapon: KillWeapon::Bullet,
+            });
+        }
         self.special.advance_with_teams(
             &self.maze,
             tanks,
             &mut self.rng,
             hits,
+            events,
             existing_specials,
             custom_teams.as_ref(),
         );
@@ -1798,8 +1888,7 @@ mod tests {
 
         // 1) Pure 4399 Shield has NO all-damage absorption or grace frames: Laser pierces Shield immediately.
         let mut b = Battle::new(maze.clone(), BattleSettings::default(), &spawns).unwrap();
-        b.set_brawl_shield(true);
-        assert!(!b.brawl_shield());
+        // Pure 4399 Shield rules: shields deflect normal bullets up to 2 hits without grace frames.
         assert!(b.set_equipment(1, Some(EquipmentKind::Shield)));
         assert!(b.debug_set_weapon(0, WeaponKind::Laser));
         for _ in 0..35 {

@@ -554,7 +554,8 @@
         "swf": "tank",
         "symbol": 68,
         "frame": 11
-      }
+      },
+      "file": "tank/turrets/frag_overlay.png"
     },
     "tank/turrets/gatling_base.png": {
       "anchor": [
@@ -629,7 +630,8 @@
           -450,
           -1149
         ]
-      }
+      },
+      "file": "tank/turrets/gatling_base.png"
     },
     "tank/turrets/gatling_spin_2_overlay.png": {
       "anchor": [
@@ -676,7 +678,8 @@
           -450,
           -1149
         ]
-      }
+      },
+      "file": "tank/turrets/gatling_base.png"
     },
     "tank/turrets/gatling_spin_3_overlay.png": {
       "anchor": [
@@ -864,7 +867,8 @@
           0,
           -327
         ]
-      }
+      },
+      "file": "tank/turrets/death_ray_base.png"
     },
     "tank/turrets/death_ray_fire_01_overlay.png": {
       "anchor": [
@@ -911,7 +915,8 @@
           0,
           -327
         ]
-      }
+      },
+      "file": "tank/turrets/death_ray_base.png"
     },
     "tank/turrets/death_ray_fire_02_overlay.png": {
       "anchor": [
@@ -930,7 +935,8 @@
         "swf": "tank",
         "symbol": 68,
         "frame": 22
-      }
+      },
+      "file": "tank/turrets/death_ray_fire_01_overlay.png"
     },
     "tank/turrets/death_ray_fire_03_base.png": {
       "anchor": [
@@ -958,7 +964,8 @@
           0,
           -327
         ]
-      }
+      },
+      "file": "tank/turrets/death_ray_base.png"
     },
     "tank/turrets/death_ray_fire_03_overlay.png": {
       "anchor": [
@@ -977,7 +984,8 @@
         "swf": "tank",
         "symbol": 68,
         "frame": 23
-      }
+      },
+      "file": "tank/turrets/death_ray_fire_01_overlay.png"
     },
     "tank/turrets/death_ray_fire_04_base.png": {
       "anchor": [
@@ -1005,7 +1013,8 @@
           0,
           -327
         ]
-      }
+      },
+      "file": "tank/turrets/death_ray_base.png"
     },
     "tank/turrets/death_ray_fire_04_overlay.png": {
       "anchor": [
@@ -1024,7 +1033,8 @@
         "swf": "tank",
         "symbol": 68,
         "frame": 24
-      }
+      },
+      "file": "tank/turrets/death_ray_fire_01_overlay.png"
     },
     "tank/turrets/death_ray_fire_05_base.png": {
       "anchor": [
@@ -1052,7 +1062,8 @@
           0,
           -327
         ]
-      }
+      },
+      "file": "tank/turrets/death_ray_base.png"
     },
     "tank/turrets/death_ray_fire_05_overlay.png": {
       "anchor": [
@@ -1071,7 +1082,8 @@
         "swf": "tank",
         "symbol": 68,
         "frame": 25
-      }
+      },
+      "file": "tank/turrets/death_ray_fire_01_overlay.png"
     },
     "tank/turrets/death_ray_fire_06_base.png": {
       "anchor": [
@@ -1099,7 +1111,8 @@
           0,
           -327
         ]
-      }
+      },
+      "file": "tank/turrets/death_ray_base.png"
     },
     "tank/turrets/death_ray_fire_06_overlay.png": {
       "anchor": [
@@ -1146,7 +1159,8 @@
           0,
           -327
         ]
-      }
+      },
+      "file": "tank/turrets/death_ray_base.png"
     },
     "tank/turrets/death_ray_fire_07_overlay.png": {
       "anchor": [
@@ -1165,7 +1179,8 @@
         "swf": "tank",
         "symbol": 68,
         "frame": 27
-      }
+      },
+      "file": "tank/turrets/death_ray_fire_06_overlay.png"
     },
     "tank/turrets/death_ray_fire_08_base.png": {
       "anchor": [
@@ -1193,7 +1208,8 @@
           0,
           -327
         ]
-      }
+      },
+      "file": "tank/turrets/death_ray_base.png"
     },
     "tank/turrets/death_ray_fire_08_overlay.png": {
       "anchor": [
@@ -1212,7 +1228,8 @@
         "swf": "tank",
         "symbol": 68,
         "frame": 28
-      }
+      },
+      "file": "tank/turrets/death_ray_fire_06_overlay.png"
     },
     "tank/turrets/death_ray_fire_09_base.png": {
       "anchor": [
@@ -1240,7 +1257,8 @@
           0,
           -327
         ]
-      }
+      },
+      "file": "tank/turrets/death_ray_base.png"
     },
     "tank/turrets/death_ray_fire_09_overlay.png": {
       "anchor": [
@@ -1259,7 +1277,8 @@
         "swf": "tank",
         "symbol": 68,
         "frame": 29
-      }
+      },
+      "file": "tank/turrets/death_ray_fire_06_overlay.png"
     },
     "tank/turrets/death_ray_fire_10_base.png": {
       "anchor": [
@@ -1287,7 +1306,8 @@
           0,
           -327
         ]
-      }
+      },
+      "file": "tank/turrets/death_ray_base.png"
     },
     "tank/turrets/death_ray_fire_10_overlay.png": {
       "anchor": [
@@ -1306,7 +1326,8 @@
         "swf": "tank",
         "symbol": 68,
         "frame": 30
-      }
+      },
+      "file": "tank/turrets/death_ray_fire_06_overlay.png"
     },
     "tank/turrets/death_ray_fire_11_base.png": {
       "anchor": [
@@ -1334,7 +1355,8 @@
           0,
           -327
         ]
-      }
+      },
+      "file": "tank/turrets/death_ray_base.png"
     },
     "tank/turrets/death_ray_fire_11_overlay.png": {
       "anchor": [
@@ -2052,7 +2074,8 @@
           0,
           61
         ]
-      }
+      },
+      "file": "projectiles/mine_armed_base.png"
     },
     "projectiles/mine_idle_overlay.png": {
       "anchor": [
@@ -2149,7 +2172,8 @@
           61
         ],
         "blinker_frame": 11
-      }
+      },
+      "file": "projectiles/mine_armed_base.png"
     },
     "projectiles/mine_armed_off_overlay.png": {
       "anchor": [

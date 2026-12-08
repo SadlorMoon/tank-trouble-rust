@@ -4,6 +4,8 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::telemetry::push_json_escaped;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BotCatalogEntry {
     pub kind: u8,
@@ -91,6 +93,9 @@ pub(crate) fn script_path(repo_root: &Path, entry: &BotCatalogEntry) -> Option<P
 }
 
 pub(crate) fn is_available(repo_root: &Path, entry: &BotCatalogEntry) -> bool {
+    if tank_arena::builtin_bots::EmbeddedBotKind::from_server_kind(entry.kind).is_some() {
+        return true;
+    }
     match script_path(repo_root, entry) {
         None => true,
         Some(path) => path.is_file(),
@@ -126,22 +131,4 @@ pub(crate) fn bots_catalog_json(repo_root: &Path) -> String {
     }
     out.push_str("]}");
     out
-}
-
-fn push_json_escaped(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
 }

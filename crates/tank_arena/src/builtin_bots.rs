@@ -1,5 +1,9 @@
 //! Embedded black-box benchmark bots compiled directly into `tank_arena`.
-//! No external `.py` bot files are required at runtime.
+//! All 4 built-in personas share one compact compressed engine payload (`engine.b64`)
+//! and require no external `.py` files on disk at runtime.
+
+const SHARED_ENGINE_B64: &str = include_str!("../assets/bots/engine.b64");
+const SHARED_ENGINE_MASK_KEY: u8 = 0x5A;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmbeddedBotKind {
@@ -10,6 +14,16 @@ pub enum EmbeddedBotKind {
 }
 
 impl EmbeddedBotKind {
+    pub fn from_server_kind(kind: u8) -> Option<Self> {
+        match kind {
+            1 => Some(Self::Master),
+            2 => Some(Self::Sniper),
+            3 => Some(Self::Rusher),
+            4 => Some(Self::Trapper),
+            _ => None,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Master => "master",
@@ -29,20 +43,10 @@ impl EmbeddedBotKind {
     }
 
     pub fn mask_key(self) -> u8 {
-        match self {
-            Self::Master => 0x5A,
-            Self::Sniper => 0xA3,
-            Self::Rusher => 0x3C,
-            Self::Trapper => 0xC9,
-        }
+        SHARED_ENGINE_MASK_KEY
     }
 
     pub fn payload_b64(self) -> &'static str {
-        match self {
-            Self::Master => include_str!("../assets/bots/master.b64"),
-            Self::Sniper => include_str!("../assets/bots/sniper.b64"),
-            Self::Rusher => include_str!("../assets/bots/rusher.b64"),
-            Self::Trapper => include_str!("../assets/bots/trapper.b64"),
-        }
+        SHARED_ENGINE_B64
     }
 }

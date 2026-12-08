@@ -147,6 +147,14 @@ impl SubprocessBot {
         })
     }
 
+    /// Convenience wrapper to spawn a built-in `EmbeddedBotKind` persona directly from memory.
+    pub fn spawn_embedded(
+        kind: crate::builtin_bots::EmbeddedBotKind,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        Self::spawn_embedded_python(kind.label(), kind.payload_b64(), kind.mask_key(), timeout)
+    }
+
     /// Spawns a built-in embedded black-box Python bot via an isolated in-memory pipe
     /// (`python -I -B`) without writing any source files to disk or exposing source on argv.
     pub fn spawn_embedded_python(
@@ -162,7 +170,7 @@ impl SubprocessBot {
         let mut spawned: Option<Child> = None;
         for prog in ["python", "python3"] {
             match Command::new(prog)
-                .args(["-I", "-B", "-c", BOOTSTRAP, &key_arg])
+                .args(["-I", "-B", "-c", BOOTSTRAP, &key_arg, label])
                 .env("PYTHONUTF8", "1")
                 .env("PYTHONIOENCODING", "utf-8")
                 .stdin(Stdio::piped())

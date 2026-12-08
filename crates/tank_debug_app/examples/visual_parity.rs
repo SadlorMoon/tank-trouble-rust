@@ -19,6 +19,9 @@ mod interpolate;
 #[path = "../src/menus.rs"]
 mod menus;
 #[allow(dead_code)]
+#[path = "../src/ui_font.rs"]
+mod ui_font;
+#[allow(dead_code)]
 #[path = "../src/spectator_hud.rs"]
 mod spectator_hud;
 #[allow(dead_code)]

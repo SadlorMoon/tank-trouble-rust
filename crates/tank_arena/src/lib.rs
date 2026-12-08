@@ -5,7 +5,7 @@ pub mod builtin_bots;
 pub mod protocol;
 pub mod runner;
 pub mod subprocess_bot;
-pub mod ttrep;
+pub use tank_core::replay as ttrep;
 
 pub use protocol::{
     build_tick_observation, parse_equipment, parse_weapon, phase_to_str, weapon_to_str, BotAction,

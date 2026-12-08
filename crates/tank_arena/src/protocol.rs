@@ -714,7 +714,7 @@ pub fn build_tick_observation(
         round: round_override.unwrap_or_else(|| visible.round_number()),
         phase: phase_to_str(visible.phase()).to_string(),
         my_id,
-        brawl_shield: battle.brawl_shield(),
+        brawl_shield: false,
         team_2v2: battle.is_team_2v2(),
         maze,
         me,

@@ -1,4 +1,4 @@
-use std::{collections::HashMap, env, fs, io, path::PathBuf};
+use std::{collections::HashMap, io};
 
 use tank_ai::LaikaStatus;
 use tank_core::config::{HEIGHTTOBOTTOM, TICK_HZ};
@@ -7,7 +7,7 @@ use tiny_skia::{
     FillRule, GradientStop, Paint, Path, PathBuilder, Pixmap, Point as SkPoint, RadialGradient,
     SpreadMode, Transform,
 };
-use ttf_parser::{Face, OutlineBuilder};
+use ttf_parser::Face;
 
 use super::{color, paint, pixmap, Canvas, TankColors, ARENA, MUTED, PAGE, TRACK, WIDTH};
 use crate::assets::Skin;
@@ -49,21 +49,8 @@ pub(super) struct HudCache {
 
 impl HudCache {
     pub(super) fn new() -> io::Result<Self> {
-        let mut paths = Vec::new();
-        if let Some(windows) = env::var_os("WINDIR") {
-            let fonts = PathBuf::from(windows).join("Fonts");
-            paths.extend(
-                ["msyh.ttc", "msyh.ttf", "simhei.ttf", "simsun.ttc"].map(|file| fonts.join(file)),
-            );
-        }
-        paths.extend([
-            PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
-            PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
-        ]);
-        let glyphs = paths
-            .into_iter()
-            .find_map(|path| {
-                let data = fs::read(path).ok()?;
+        let glyphs = crate::ui_font::regular_font_bytes()
+            .and_then(|data| {
                 let face = Face::parse(&data, 0).ok()?;
                 load_glyphs(&face)
             })
@@ -1053,43 +1040,13 @@ fn load_glyphs(face: &Face<'_>) -> Option<HashMap<char, Glyph>> {
     for ch in strings.flat_map(str::chars) {
         if let std::collections::hash_map::Entry::Vacant(entry) = glyphs.entry(ch) {
             let glyph = face.glyph_index(ch)?;
-            let mut builder = GlyphOutline {
-                path: PathBuilder::new(),
-                factor,
-            };
-            face.outline_glyph(glyph, &mut builder);
             entry.insert(Glyph {
-                outline: builder.path.finish(),
+                outline: crate::ui_font::outline_glyph(face, glyph, factor, false),
                 advance: f32::from(face.glyph_hor_advance(glyph).unwrap_or(0)) * factor,
             });
         }
     }
     Some(glyphs)
-}
-
-struct GlyphOutline {
-    path: PathBuilder,
-    factor: f32,
-}
-
-impl OutlineBuilder for GlyphOutline {
-    fn move_to(&mut self, x: f32, y: f32) {
-        self.path.move_to(x * self.factor, y * self.factor);
-    }
-    fn line_to(&mut self, x: f32, y: f32) {
-        self.path.line_to(x * self.factor, y * self.factor);
-    }
-    fn quad_to(&mut self, a: f32, b: f32, x: f32, y: f32) {
-        let f = self.factor;
-        self.path.quad_to(a * f, b * f, x * f, y * f);
-    }
-    fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) {
-        let f = self.factor;
-        self.path.cubic_to(a * f, b * f, c * f, d * f, x * f, y * f);
-    }
-    fn close(&mut self) {
-        self.path.close();
-    }
 }
 
 #[cfg(test)]

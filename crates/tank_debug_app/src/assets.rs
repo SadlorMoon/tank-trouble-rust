@@ -2,14 +2,13 @@ use std::{
     borrow::Cow,
     collections::BTreeMap,
     env, fs,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
-use tank_core::tank::{HULL_HALF_HEIGHT, HULL_HALF_WIDTH};
 use tank_core::{ProjectileKind, RenderSnapshot, WeaponKind};
 use tiny_skia::{
-    Color, ColorU8, FillRule, FilterQuality, IntRect, Paint, PathBuilder, Pixmap, PixmapPaint,
-    Rect, Stroke, Transform,
+    Color, ColorU8, FillRule, FilterQuality, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke,
+    Transform,
 };
 
 const PIXELS_PER_UNIT: f32 = 4.0;
@@ -50,14 +49,6 @@ impl Sprite {
             .post_translate(dx * scale, dy * scale)
             .post_rotate(angle)
             .post_translate(x, y)
-    }
-
-    fn centered(image: Pixmap) -> Self {
-        let offset = (
-            image.width() as f32 / (-2.0 * PIXELS_PER_UNIT),
-            image.height() as f32 / (-2.0 * PIXELS_PER_UNIT),
-        );
-        Self { image, offset }
     }
 }
 
@@ -249,37 +240,6 @@ impl LaikaPose {
     }
 }
 
-#[derive(Clone, Copy)]
-struct LegacyTurretFrame {
-    frame: u8,
-    background: u32,
-    background_at: (i32, i32),
-}
-
-impl LegacyTurretFrame {
-    const fn new(frame: u8, background: u32, x: i32, y: i32) -> Self {
-        Self {
-            frame,
-            background,
-            background_at: (x, y),
-        }
-    }
-}
-
-// Each exported frame has the same canvas. The one-frame background symbols
-// are cropped individually, so their offsets are relative to that shared canvas.
-const LEGACY_TURRETS: [LegacyTurretFrame; WEAPONS.len()] = [
-    LegacyTurretFrame::new(1, 6, 60, 84),
-    LegacyTurretFrame::new(5, 15, 55, 44),
-    LegacyTurretFrame::new(7, 18, 60, 74),
-    LegacyTurretFrame::new(13, 32, 60, 75),
-    LegacyTurretFrame::new(17, 37, 60, 42),
-    LegacyTurretFrame::new(20, 43, 60, 84),
-    LegacyTurretFrame::new(33, 50, 60, 214),
-    LegacyTurretFrame::new(35, 53, 35, 193),
-    LegacyTurretFrame::new(37, 56, 60, 42),
-];
-
 #[derive(Default)]
 pub struct Skin {
     hull: Option<TeamSprites>,
@@ -323,17 +283,10 @@ impl Skin {
             .or_else(|| {
                 roots().find_map(|dir| Self::load(&dir.join("local_assets/skins/4399_original")))
             })
-            .or_else(|| roots().find_map(|dir| Self::load_legacy(&dir.join("local_assets"))))
-            .or_else(|| {
-                // A linked worktree can keep its ignored assets in the main checkout.
-                roots().find_map(linked_worktree_skin)
-            })
     }
 
     pub fn load(root: &Path) -> Option<Self> {
-        Pack::load(root)
-            .and_then(|pack| Self::from_pack(&pack))
-            .or_else(|| Self::load_legacy(root))
+        Pack::load(root).and_then(|pack| Self::from_pack(&pack))
     }
 
     fn from_pack(pack: &Pack<'_>) -> Option<Self> {
@@ -398,43 +351,6 @@ impl Skin {
                 _ => {}
             }
         }
-        if !skin.extra_sprites.contains_key("crates/shield.png") {
-            if let Some(base) = skin.crate_pickup.as_ref() {
-                if let Some(synth) = synthesize_shield_crate(base) {
-                    skin.extra_sprites
-                        .insert("crates/shield.png".to_owned(), synth);
-                }
-            }
-        }
-        skin.into_usable()
-    }
-
-    fn load_legacy(root: &Path) -> Option<Self> {
-        let tank = root.join("gametank_sprites");
-        let main = root.join("main_sprites");
-        let crates = root.join("crate_sprites");
-        let hull = (|| {
-            let complete = png(&tank, "DefineSprite_4", 1)?;
-            let background = png(&tank, "DefineSprite_2", 1)?;
-            let offset = (-HULL_HALF_WIDTH as f32, -HULL_HALF_HEIGHT as f32);
-            Some(team_sprites(&complete, &background, (2, 2), offset, true))
-        })();
-        let projectile = |symbol| png(&main, symbol, 1).map(Sprite::centered);
-        let mut skin = Self {
-            hull,
-            turrets: LEGACY_TURRETS.map(|frame| load_turret(&tank, frame)),
-            crate_pickup: png(&crates, "DefineSprite_13_crate", 1).map(Sprite::centered),
-            crates: [0, 1, 2, 3, 4, 6, 5, 7, 8]
-                .map(|frame| png(&crates, "DefineSprite_13_crate", frame).map(Sprite::centered)),
-            bullet: projectile("DefineSprite_212_bullet"),
-            frag: projectile("DefineSprite_217_fragbomb"),
-            fragment: projectile("DefineSprite_219_fragbombfragment"),
-            gatling: projectile("DefineSprite_221_gatlingBullet"),
-            homing: load_missile(&main, "DefineSprite_225_homingbullet", "DefineSprite_223"),
-            remote: load_missile(&main, "DefineSprite_237_rCMissile", "DefineSprite_235"),
-            mines: [1, 2].map(|frame| load_mine(&main, frame)),
-            ..Self::default()
-        };
         if !skin.extra_sprites.contains_key("crates/shield.png") {
             if let Some(base) = skin.crate_pickup.as_ref() {
                 if let Some(synth) = synthesize_shield_crate(base) {
@@ -652,21 +568,45 @@ fn layer_file(name: &str) -> bool {
 struct Pack<'a> {
     root: &'a Path,
     pixels_per_unit: f32,
-    sprites: BTreeMap<String, Json>,
+    sprites: serde_json::Map<String, serde_json::Value>,
+}
+
+fn json_f32(value: &serde_json::Value) -> Option<f32> {
+    let n = value.as_f64()? as f32;
+    n.is_finite().then_some(n)
+}
+
+fn json_pair(value: &serde_json::Value) -> Option<(f32, f32)> {
+    let arr = value.as_array()?;
+    let [x, y] = arr.as_slice() else {
+        return None;
+    };
+    Some((json_f32(x)?, json_f32(y)?))
+}
+
+fn is_safe_png_path(path: &str) -> bool {
+    path.ends_with(".png")
+        && !path.split('/').any(|component| {
+            component.is_empty()
+                || matches!(component, "." | "..")
+                || !component
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+        })
 }
 
 impl<'a> Pack<'a> {
     fn load(root: &'a Path) -> Option<Self> {
         let source = fs::read_to_string(root.join("manifest.json")).ok()?;
-        let mut rest = source.strip_prefix('\u{feff}').unwrap_or(&source);
-        let Json::Object(mut fields) = Json::read(&mut rest, 0)? else {
+        let rest = source.strip_prefix('\u{feff}').unwrap_or(&source);
+        let serde_json::Value::Object(mut fields) = serde_json::from_str(rest).ok()? else {
             return None;
         };
-        if !rest.trim().is_empty() || fields.remove("version")?.number()? != 1.0 {
+        if json_f32(&fields.remove("version")?)? != 1.0 {
             return None;
         }
-        let pixels_per_unit = fields.remove("pixels_per_unit")?.number()?;
-        let Json::Object(sprites) = fields.remove("sprites")? else {
+        let pixels_per_unit = json_f32(&fields.remove("pixels_per_unit")?)?;
+        let serde_json::Value::Object(sprites) = fields.remove("sprites")? else {
             return None;
         };
         (pixels_per_unit > 0.0).then_some(Self {
@@ -677,22 +617,19 @@ impl<'a> Pack<'a> {
     }
 
     fn part(&self, path: &str) -> Option<Part> {
-        if !path.ends_with(".png")
-            || path.split('/').any(|component| {
-                component.is_empty()
-                    || matches!(component, "." | "..")
-                    || !component
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
-            })
-        {
+        if !is_safe_png_path(path) {
             return None;
         }
-        let Json::Object(fields) = self.sprites.get(path)? else {
+        let serde_json::Value::Object(fields) = self.sprites.get(path)? else {
             return None;
         };
+        let file_path = match fields.get("file").and_then(serde_json::Value::as_str) {
+            Some(alias) if is_safe_png_path(alias) => alias,
+            Some(_) => return None,
+            None => path,
+        };
         let density = match fields.get("pixels_per_unit") {
-            Some(value) => value.number()?,
+            Some(value) => json_f32(value)?,
             None => self.pixels_per_unit,
         };
         if density <= 0.0 {
@@ -700,10 +637,10 @@ impl<'a> Pack<'a> {
         }
         let (x, y) = match fields.get("anchor") {
             Some(anchor) => {
-                let (x, y) = anchor.pair()?;
+                let (x, y) = json_pair(anchor)?;
                 (-x / density, -y / density)
             }
-            None => fields.get("offset")?.pair()?,
+            None => json_pair(fields.get("offset")?)?,
         };
         let origin = (x * PIXELS_PER_UNIT, y * PIXELS_PER_UNIT);
         let scale = PIXELS_PER_UNIT / density;
@@ -711,7 +648,7 @@ impl<'a> Pack<'a> {
             return None;
         }
         Some(Part {
-            image: Pixmap::load_png(self.root.join(path)).ok()?,
+            image: Pixmap::load_png(self.root.join(file_path)).ok()?,
             origin,
             scale,
         })
@@ -821,227 +758,8 @@ fn set_rgb(image: &mut Pixmap, rgb: u32) {
     }
 }
 
-// The manifest needs a small JSON reader because this crate's dependency list is fixed.
-enum Json {
-    Object(BTreeMap<String, Self>),
-    Array(Vec<Self>),
-    Number(f32),
-    Other,
-}
-
-impl Json {
-    fn read(input: &mut &str, depth: u8) -> Option<Self> {
-        if depth == 32 {
-            return None;
-        }
-        *input = input.trim_start();
-        match input.as_bytes().first()? {
-            b'{' => {
-                *input = &input[1..];
-                let mut members = BTreeMap::new();
-                if !take(input, "}") {
-                    loop {
-                        let key = json_string(input)?;
-                        if !take(input, ":") {
-                            return None;
-                        }
-                        if members.insert(key, Self::read(input, depth + 1)?).is_some() {
-                            return None;
-                        }
-                        if take(input, "}") {
-                            break;
-                        }
-                        if !take(input, ",") {
-                            return None;
-                        }
-                    }
-                }
-                Some(Self::Object(members))
-            }
-            b'[' => {
-                *input = &input[1..];
-                let mut values = Vec::new();
-                if !take(input, "]") {
-                    loop {
-                        values.push(Self::read(input, depth + 1)?);
-                        if take(input, "]") {
-                            break;
-                        }
-                        if !take(input, ",") {
-                            return None;
-                        }
-                    }
-                }
-                Some(Self::Array(values))
-            }
-            b'"' => json_string(input).map(|_| Self::Other),
-            b't' | b'f' | b'n' => {
-                (take(input, "true") || take(input, "false") || take(input, "null"))
-                    .then_some(Self::Other)
-            }
-            _ => json_number(input).map(Self::Number),
-        }
-    }
-
-    fn number(&self) -> Option<f32> {
-        match self {
-            Self::Number(value) if value.is_finite() => Some(*value),
-            _ => None,
-        }
-    }
-
-    fn pair(&self) -> Option<(f32, f32)> {
-        let Self::Array(values) = self else {
-            return None;
-        };
-        let [x, y] = values.as_slice() else {
-            return None;
-        };
-        Some((x.number()?, y.number()?))
-    }
-}
-
-fn take(input: &mut &str, prefix: &str) -> bool {
-    if let Some(rest) = input.trim_start().strip_prefix(prefix) {
-        *input = rest;
-        true
-    } else {
-        false
-    }
-}
-
-fn json_number(input: &mut &str) -> Option<f32> {
-    let original = *input;
-    let mut rest = input.strip_prefix('-').unwrap_or(input);
-    rest = match rest.strip_prefix('0') {
-        Some(rest) => rest,
-        None => after_digits(rest)?,
-    };
-    if let Some(fraction) = rest.strip_prefix('.') {
-        rest = after_digits(fraction)?;
-    }
-    if let Some(exponent) = rest.strip_prefix(['e', 'E']) {
-        rest = after_digits(exponent.strip_prefix(['+', '-']).unwrap_or(exponent))?;
-    }
-    *input = rest;
-    original[..original.len() - rest.len()].parse().ok()
-}
-
-fn after_digits(input: &str) -> Option<&str> {
-    let rest = input.trim_start_matches(|ch: char| ch.is_ascii_digit());
-    (rest.len() < input.len()).then_some(rest)
-}
-
-fn json_string(input: &mut &str) -> Option<String> {
-    if !take(input, "\"") {
-        return None;
-    }
-    let mut output = String::new();
-    let mut chars = input.chars();
-    loop {
-        let ch = match chars.next()? {
-            '"' => {
-                *input = chars.as_str();
-                return Some(output);
-            }
-            '\\' => match chars.next()? {
-                ch @ ('"' | '\\' | '/') => ch,
-                'b' => '\x08',
-                'f' => '\x0C',
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                'u' => {
-                    let first = hex_quad(&mut chars)?;
-                    if (0xD800..=0xDBFF).contains(&first) {
-                        if chars.next()? != '\\' || chars.next()? != 'u' {
-                            return None;
-                        }
-                        char::decode_utf16([first, hex_quad(&mut chars)?])
-                            .next()?
-                            .ok()?
-                    } else {
-                        char::from_u32(u32::from(first))?
-                    }
-                }
-                _ => return None,
-            },
-            ch if ch < ' ' => return None,
-            ch => ch,
-        };
-        output.push(ch);
-    }
-}
-
-fn hex_quad(chars: &mut std::str::Chars<'_>) -> Option<u16> {
-    (0..4).try_fold(0, |value, _| {
-        Some((value << 4) | chars.next()?.to_digit(16)? as u16)
-    })
-}
-
-fn linked_worktree_skin(dir: &Path) -> Option<Skin> {
-    let pointer = fs::read_to_string(dir.join(".git")).ok()?;
-    let git_dir = dir.join(pointer.trim().strip_prefix("gitdir: ")?);
-    let common = fs::read_to_string(git_dir.join("commondir")).ok()?;
-    let common = git_dir.join(common.trim()).canonicalize().ok()?;
-    Skin::load(&common.parent()?.join("local_assets"))
-}
-
-fn visible_png(path: PathBuf) -> Option<Pixmap> {
-    let image = Pixmap::load_png(path).ok()?;
-    has_coverage(&image).then_some(image)
-}
-
 fn has_coverage(image: &Pixmap) -> bool {
     image.pixels().iter().any(|p| p.alpha() > 0)
-}
-
-fn png(dir: &Path, symbol: &str, frame: u8) -> Option<Pixmap> {
-    visible_png(dir.join(symbol).join(format!("{frame}.png")))
-}
-
-fn load_turret(dir: &Path, frame: LegacyTurretFrame) -> Option<TeamSprites> {
-    let complete = png(dir, "DefineSprite_68", frame.frame)?;
-    let background = png(dir, &format!("DefineSprite_{}", frame.background), 1)?;
-    // The normal turret's y = -55 muzzle begins at exported row 84 and the
-    // 61 x 81 chassis in the assembly export starts at (28, 142).
-    let canvas_origin = (150, 304);
-    let (mut left, mut top) = (complete.width(), complete.height());
-    let (mut right, mut bottom) = (0, 0);
-    for (y, row) in complete
-        .pixels()
-        .chunks_exact(complete.width() as usize)
-        .enumerate()
-    {
-        for (x, _) in row
-            .iter()
-            .enumerate()
-            .filter(|(_, pixel)| pixel.alpha() != 0)
-        {
-            left = left.min(x as u32);
-            right = right.max(x as u32 + 1);
-            top = top.min(y as u32);
-            bottom = bottom.max(y as u32 + 1);
-        }
-    }
-    let cropped = complete.clone_rect(IntRect::from_ltrb(
-        left as i32,
-        top as i32,
-        right as i32,
-        bottom as i32,
-    )?)?;
-    let offset = (
-        (left as i32 - canvas_origin.0) as f32 / PIXELS_PER_UNIT,
-        (top as i32 - canvas_origin.1) as f32 / PIXELS_PER_UNIT,
-    );
-    let (x, y) = frame.background_at;
-    Some(team_sprites(
-        &cropped,
-        &background,
-        (x - left as i32, y - top as i32),
-        offset,
-        false,
-    ))
 }
 
 fn synthesize_shield_crate(base: &Sprite) -> Option<Sprite> {
@@ -1094,92 +812,9 @@ fn synthesize_shield_crate(base: &Sprite) -> Option<Sprite> {
     })
 }
 
-fn load_missile(dir: &Path, symbol: &str, mask: &str) -> Option<TeamSprites> {
-    let complete = png(dir, symbol, 1)?;
-    let white = png(dir, mask, 1)?;
-    let mut background = Pixmap::new(complete.width(), complete.height())?;
-    background.draw_pixmap(
-        0,
-        0,
-        white.as_ref(),
-        &PixmapPaint {
-            quality: FilterQuality::Bilinear,
-            ..PixmapPaint::default()
-        },
-        Transform::from_scale(
-            complete.width() as f32 / white.width() as f32,
-            complete.height() as f32 / white.height() as f32,
-        ),
-        None,
-    );
-    let offset = (-3.85, -5.25);
-    Some(team_sprites(&complete, &background, (0, 0), offset, false))
-}
-
-fn load_mine(dir: &Path, frame: u8) -> Option<TeamSprites> {
-    let complete = png(dir, "DefineSprite_234_mine", frame)?;
-    let background = png(dir, "DefineSprite_228", 1)?;
-    let offset = (-30.75, -26.65);
-    Some(team_sprites(&complete, &background, (0, 0), offset, false))
-}
-
-fn team_sprites(
-    complete: &Pixmap,
-    background: &Pixmap,
-    background_at: (i32, i32),
-    offset: (f32, f32),
-    chassis: bool,
-) -> TeamSprites {
-    // The flattened PNG is white background under the original overlay. Pull
-    // out the transmitted white (bounded by the exported mask's alpha) and
-    // replace it with the team RGB. Dark strokes and colored details stay in
-    // the overlay, and the premultiplied alpha stays byte-for-byte unchanged.
-    let tintable: Vec<_> = complete
-        .pixels()
-        .iter()
-        .enumerate()
-        .map(|(index, pixel)| {
-            let x = (index % complete.width() as usize) as i32 - background_at.0;
-            let y = (index / complete.width() as usize) as i32 - background_at.1;
-            let base = background
-                .pixel(x as u32, y as u32)
-                .map_or(0, |p| p.alpha());
-            let transmitted = if base == 255 {
-                u16::from(base)
-            } else {
-                u16::from(base) * u16::from(255 - pixel.alpha()) / u16::from(255 - base)
-            };
-            let transmitted = transmitted.min(u16::from(base)) as u8;
-            pixel
-                .red()
-                .min(pixel.green())
-                .min(pixel.blue())
-                .min(transmitted)
-        })
-        .collect();
-
-    COLORS.map(|(body, turret)| {
-        let rgb = if chassis { body } else { turret };
-        let [_, r, g, b] = rgb.to_be_bytes();
-        let mut image = complete.clone();
-        for (rgba, &white) in image
-            .data_mut()
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(&tintable)
-        {
-            for (channel, target) in rgba.iter_mut().zip([r, g, b]) {
-                let removed = u16::from(white) * u16::from(255 - target);
-                *channel -= ((removed + 127) / 255) as u8;
-            }
-        }
-        Sprite { image, offset }
-    })
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use tiny_skia::{Color, Point};
@@ -1257,16 +892,16 @@ mod tests {
             let part = pack
                 .part(path)
                 .unwrap_or_else(|| panic!("could not read {path}"));
-            let Json::Object(fields) = &pack.sprites[path] else {
+            let serde_json::Value::Object(fields) = &pack.sprites[path] else {
                 panic!("invalid sprite entry for {path}");
             };
             assert_eq!(
-                fields["size"].pair(),
+                json_pair(&fields["size"]),
                 Some((part.image.width() as f32, part.image.height() as f32)),
                 "{path}"
             );
             assert_eq!(
-                fields["offset"].pair(),
+                json_pair(&fields["offset"]),
                 Some(logical_offset(part.origin)),
                 "{path}"
             );
@@ -1546,55 +1181,20 @@ mod tests {
     }
 
     #[test]
-    fn uses_ready_art_or_none_with_legacy_and_empty_skins() {
-        let temp = TempDir::new();
-        solid(
-            &temp.0,
-            "gametank_sprites/DefineSprite_68/1.png",
-            80,
-            100,
-            0x112233,
-        );
-        solid(
-            &temp.0,
-            "gametank_sprites/DefineSprite_6/1.png",
-            1,
-            1,
-            0x101010,
-        );
-        solid(
-            &temp.0,
-            "crate_sprites/DefineSprite_13_crate/1.png",
-            2,
-            2,
-            0x223344,
-        );
-        let legacy = Skin::load(&temp.0).unwrap();
+    fn uses_ready_art_or_none_with_empty_skins() {
         let team = Team::player(0, false);
-        let ready = legacy
-            .turret_frame(WeaponKind::Bullet, false, TurretPose::Ready, team)
-            .unwrap();
-        let recoil = legacy
-            .turret_frame(WeaponKind::Bullet, false, TurretPose::Recoil(0), team)
-            .unwrap();
-        assert!(std::ptr::eq(ready, recoil));
-        assert!(std::ptr::eq(
-            legacy.crate_face(CrateItem::Shield).unwrap(),
-            legacy.crate_pickup.as_ref().unwrap()
-        ));
-        for skin in [legacy, Skin::default()] {
-            assert!(skin
-                .tank_frame(WeaponKind::Bullet, false, TurretPose::Recoil(99), team)
-                .is_none());
-            assert!(skin.mine_frame(MineFrame::ArmedDark, team).is_none());
-            assert!(skin.crate_icon(CrateItem::Shield).is_none());
-            assert!(skin.hud_tank(HudTank::Red).is_none());
-            assert!(skin.laika(LaikaPose::Idle).is_none());
-            assert!(skin.laika_portrait(LaikaPose::Idle).is_none());
-            assert!(skin.laika_body().is_none());
-            assert!(skin.hud_score_smoke(0).is_none());
-            assert!(skin.hud_score_digit(0).is_none());
-        }
+        let skin = Skin::default();
+        assert!(skin
+            .tank_frame(WeaponKind::Bullet, false, TurretPose::Recoil(99), team)
+            .is_none());
+        assert!(skin.mine_frame(MineFrame::ArmedDark, team).is_none());
+        assert!(skin.crate_icon(CrateItem::Shield).is_none());
+        assert!(skin.hud_tank(HudTank::Red).is_none());
+        assert!(skin.laika(LaikaPose::Idle).is_none());
+        assert!(skin.laika_portrait(LaikaPose::Idle).is_none());
+        assert!(skin.laika_body().is_none());
+        assert!(skin.hud_score_smoke(0).is_none());
+        assert!(skin.hud_score_digit(0).is_none());
     }
 
     #[test]
@@ -1606,17 +1206,8 @@ mod tests {
         let cwd_custom = cwd.join("assets/skins/custom");
         let exe_custom = exe.join("assets/skins/custom");
         let original = cwd.join("local_assets/skins/4399_original");
-        let legacy = cwd.join("local_assets");
         let load =
             |explicit: Option<&Path>| Skin::search(explicit, Some(&cwd), Some(&exe)).unwrap();
-        solid(
-            &legacy,
-            "main_sprites/DefineSprite_212_bullet/1.png",
-            1,
-            1,
-            0x010101,
-        );
-        assert_eq!(load(None).bullet.unwrap().image.width(), 1);
         let config = r#"{"version":1,"pixels_per_unit":4,"sprites":{
             "projectiles/bullet.png":{"anchor":[1,1]},
             "projectiles/frag.png":{"anchor":[1,1]},

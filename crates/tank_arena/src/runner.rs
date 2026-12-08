@@ -10,7 +10,7 @@ use tank_ai::{LaikaBot, WorldThreats};
 use tank_core::special::GATLING_FIRE_INTERVAL;
 use tank_core::{
     encode_input, Battle, BattleSettings, CrateSettings, EquipmentKind, EquipmentSnapshot, Hit,
-    MazeOptions, Point, ProjectileKind, RenderSnapshot, RoundPhase, TankId, TankInput, ToroPhase,
+    MazeOptions, ProjectileKind, RenderSnapshot, RoundPhase, TankId, TankInput, ToroPhase,
     WeaponKind, MAX_TANKS,
 };
 
@@ -404,116 +404,23 @@ fn summarize_tanks(snapshot: &RenderSnapshot) -> Vec<TankBrief> {
         .collect()
 }
 
-fn dist_sq(a: Point, b: Point) -> f64 {
-    let dx = a.x - b.x;
-    let dy = a.y - b.y;
-    dx * dx + dy * dy
-}
-
-fn infer_kill_weapon(
-    hit: Hit,
-    before: &RenderSnapshot,
-    after: &RenderSnapshot,
-    tick: u64,
-    last_mine_det_tick: &[Option<u64>],
-    last_frag_det_tick: &[Option<u64>],
-) -> &'static str {
-    let owner = hit.owner;
-    let victim_pos = after
-        .tanks()
-        .get(hit.victim)
-        .or_else(|| before.tanks().get(hit.victim))
-        .map_or(Point::new(0.0, 0.0), |t| t.pose.position);
-
-    // 1. Active Death Ray firing on this tick
-    if after
-        .death_rays()
+fn resolve_kill_weapon(hit: Hit, events: &[tank_core::SimEvent], before: &RenderSnapshot) -> &'static str {
+    events
         .iter()
-        .any(|r| r.owner == owner && r.warmup_left == 0 && r.active_left > 0)
-    {
-        return "death_ray";
-    }
-
-    // 2. Active Laser beam whose polyline reaches near victim
-    let scale = before.scale();
-    let laser_hit = after.lasers().iter().any(|l| {
-        l.owner == owner
-            && l.points
-                .last()
-                .map_or(false, |&p| dist_sq(p, victim_pos) <= (scale * 1.1).powi(2))
-    });
-    if laser_hit {
-        return "laser";
-    }
-
-    // 3. Check vanished bullets or special projectiles belonging to owner
-    let before_bullets = before.bullets().iter().filter(|b| b.owner == owner).count();
-    let after_bullets = after.bullets().iter().filter(|b| b.owner == owner).count();
-
-    let mut best_kind: Option<(&'static str, f64)> = None;
-    let consider = |best: &mut Option<(&'static str, f64)>, kind: &'static str, d2: f64| {
-        if best.map_or(true, |(_, cur)| d2 < cur) {
-            *best = Some((kind, d2));
-        }
-    };
-
-    if before_bullets > after_bullets {
-        for b in before.bullets().iter().filter(|b| b.owner == owner) {
-            consider(&mut best_kind, "bullet", dist_sq(b.position, victim_pos));
-        }
-    }
-
-    for kind in [
-        ProjectileKind::RcMissile,
-        ProjectileKind::Homing,
-        ProjectileKind::Gatling,
-        ProjectileKind::FragBomb,
-        ProjectileKind::Fragment,
-    ] {
-        let before_count = before
-            .projectiles()
-            .iter()
-            .filter(|p| p.owner == owner && p.kind == kind)
-            .count();
-        let after_count = after
-            .projectiles()
-            .iter()
-            .filter(|p| p.owner == owner && p.kind == kind)
-            .count();
-        if before_count > after_count {
-            let label = match kind {
-                ProjectileKind::RcMissile => "remote",
-                ProjectileKind::Homing => "homing",
-                ProjectileKind::Gatling => "gatling",
-                ProjectileKind::FragBomb => "frag",
-                ProjectileKind::Fragment => {
-                    let mine_t = last_mine_det_tick.get(owner).copied().flatten();
-                    let frag_t = last_frag_det_tick.get(owner).copied().flatten();
-                    match (mine_t, frag_t) {
-                        (Some(mt), Some(ft)) if mt >= ft && tick.saturating_sub(mt) <= 80 => "mine",
-                        (Some(mt), None) if tick.saturating_sub(mt) <= 80 => "mine",
-                        _ => "frag",
-                    }
-                }
-            };
-            for p in before
-                .projectiles()
-                .iter()
-                .filter(|p| p.owner == owner && p.kind == kind)
-            {
-                consider(&mut best_kind, label, dist_sq(p.position, victim_pos));
-            }
-        }
-    }
-
-    if let Some((kind, _)) = best_kind {
-        return kind;
-    }
-
-    before
-        .tanks()
-        .get(owner)
-        .map_or("bullet", |t| weapon_to_str(t.weapon))
+        .find_map(|ev| match *ev {
+            tank_core::SimEvent::Kill {
+                owner,
+                victim,
+                weapon,
+            } if owner == hit.owner && victim == hit.victim => Some(weapon.as_sdk_str()),
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            before
+                .tanks()
+                .get(hit.owner)
+                .map_or("bullet", |t| weapon_to_str(t.weapon))
+        })
 }
 
 fn write_json_file(path: &Path, report: &TelemetryReport) -> Result<(), String> {
@@ -624,9 +531,8 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
             )
         }
         .map_err(|e| format!("failed to build round {round_number}: {e}"))?;
-        if config.brawl_shield {
-            battle.set_brawl_shield(true);
-        }
+        // Pure 4399 Brawl mode uses original shield physics (no grace override).
+        let _ = config.brawl_shield;
         if let Some(teams) = &config.teams {
             battle.set_custom_teams(teams)?;
         }
@@ -650,8 +556,6 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
         }
 
         let mut prev_fire = vec![false; tank_count];
-        let mut last_mine_det_tick: Vec<Option<u64>> = vec![None; tank_count];
-        let mut last_frag_det_tick: Vec<Option<u64>> = vec![None; tank_count];
         let mut ring: VecDeque<PreDeathKeyframe> = VecDeque::with_capacity(PRE_DEATH_WINDOW_TICKS);
 
         let mut round_inputs: Vec<u8> = Vec::new();
@@ -745,9 +649,6 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
                         .count()
                 })
                 .collect();
-            let prev_mine_counts: Vec<usize> = (0..tank_count)
-                .map(|s| full_snap.mines().iter().filter(|m| m.owner == s).count())
-                .collect();
 
             for &inp in &inputs {
                 round_inputs.push(encode_input(inp));
@@ -760,22 +661,6 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
             total_ticks = total_ticks.saturating_add(1);
 
             let after_snap = battle.snapshot();
-
-            // Detect mine/frag detonations for accurate fragment kill attribution.
-            for slot in 0..tank_count {
-                let after_mines = after_snap.mines().iter().filter(|m| m.owner == slot).count();
-                if after_mines < prev_mine_counts[slot] {
-                    last_mine_det_tick[slot] = Some(new_tick);
-                }
-                let after_frags = after_snap
-                    .projectiles()
-                    .iter()
-                    .filter(|p| p.owner == slot && p.kind == ProjectileKind::FragBomb)
-                    .count();
-                if after_frags < prev_frag_counts[slot] {
-                    last_frag_det_tick[slot] = Some(new_tick);
-                }
-            }
 
             // Track crate pickups and weapon shots.
             for slot in 0..tank_count {
@@ -895,14 +780,7 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
                 }
 
                 for &hit in &hits {
-                    let weapon = infer_kill_weapon(
-                        hit,
-                        &full_snap,
-                        &after_snap,
-                        new_tick,
-                        &last_mine_det_tick,
-                        &last_frag_det_tick,
-                    );
+                    let weapon = resolve_kill_weapon(hit, battle.last_events(), &full_snap);
                     per_slot[hit.victim].deaths += 1;
                     if hit.owner == hit.victim {
                         per_slot[hit.owner].suicides += 1;

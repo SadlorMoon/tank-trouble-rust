@@ -306,8 +306,7 @@ impl NetSession {
                     info.spread_spawns,
                     info.team_2v2,
                 ) {
-                    Ok(mut battle) => {
-                        battle.set_brawl_shield(info.brawl_mode);
+                    Ok(battle) => {
                         self.your_slot = info.your_slot;
                         self.battle = Some(battle);
                         self.state = ConnectionState::InMatch;

@@ -5,19 +5,9 @@
 mod audio;
 
 use std::path::Path;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 fn check_original(directory: &Path) -> Result<(), String> {
-    let verifier = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/export_sound_pack.mjs");
-    let status = Command::new("node")
-        .arg(verifier)
-        .arg("--check")
-        .arg(directory)
-        .status()
-        .map_err(|error| format!("无法启动 Node.js 清单校验：{error}"))?;
-    if !status.success() {
-        return Err(format!("音效包清单校验失败（{status}）"));
-    }
     audio::check_original_wavs(directory)
 }
 

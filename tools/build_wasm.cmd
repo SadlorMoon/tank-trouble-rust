@@ -1,6 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0.."
+set "RUSTFLAGS="
 
 echo [TankTrouble 4399 WASM] Building tank_wasm for wasm32-unknown-unknown (release)...
 cargo build -p tank_wasm --target wasm32-unknown-unknown --release

@@ -368,7 +368,13 @@ pub fn write_render_snapshot_json(
             None => (proj.position.x, proj.position.y, proj.angle_deg),
         };
         let locked = proj.homing_active && proj.homing_target.is_some();
-        let armed = proj.homing_active;
+        let armed = match proj.kind {
+            ProjectileKind::Homing => proj.homing_active,
+            ProjectileKind::FragBomb
+            | ProjectileKind::Fragment
+            | ProjectileKind::Gatling
+            | ProjectileKind::RcMissile => true,
+        };
         let _ = write!(
             out,
             "{{\"kind\":\"{}\",\"owner\":{},\"x\":",
@@ -578,7 +584,11 @@ pub fn write_render_snapshot_json(
         push_f64(out, mine.angle_deg);
         out.push_str(",\"opacity\":");
         push_f64(out, mine.opacity);
-        let _ = write!(out, ",\"armed\":{},\"countdown\":", mine.armed);
+        let _ = write!(
+            out,
+            ",\"settled\":{},\"armed\":{},\"countdown\":",
+            mine.settled, mine.armed
+        );
         push_opt_u32(out, mine.detonation_left);
         let _ = write!(
             out,

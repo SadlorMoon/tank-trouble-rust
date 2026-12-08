@@ -194,6 +194,7 @@ export class Sprites4399 {
     this.manifest = null;
     this.ppu = PIXELS_PER_UNIT;
     this.rawImages = new Map(); // path -> { img, offset, size, loaded, failed }
+    this._imageCache = new Map(); // srcPath -> Promise<HTMLImageElement | null>
     this.tintedCache = new Map(); // key -> { canvas, offset }
     this.shieldCrateCanvas = null;
     this.ready = false;
@@ -232,8 +233,24 @@ export class Sprites4399 {
     }
   }
 
+  _loadImage(srcPath) {
+    let promise = this._imageCache.get(srcPath);
+    if (!promise) {
+      promise = new Promise((resolve) => {
+        const img = new Image();
+        img.decoding = 'async';
+        img.onload = () => resolve(img);
+        img.onerror = () => resolve(null);
+        img.src = `${this.baseUrl}/${srcPath}`;
+      });
+      this._imageCache.set(srcPath, promise);
+    }
+    return promise;
+  }
+
   _loadOne(path, meta) {
     if (this.rawImages.has(path)) return Promise.resolve();
+    const srcPath = typeof meta?.file === 'string' && meta.file ? meta.file : path;
     const entry = {
       img: null,
       offset: Array.isArray(meta?.offset)
@@ -247,20 +264,14 @@ export class Sprites4399 {
     };
     this.rawImages.set(path, entry);
 
-    return new Promise((resolve) => {
-      const img = new Image();
-      img.decoding = 'async';
-      img.onload = () => {
+    return this._loadImage(srcPath).then((img) => {
+      if (img) {
         entry.img = img;
         entry.loaded = true;
         this.loadedCount += 1;
-        resolve();
-      };
-      img.onerror = () => {
+      } else {
         entry.failed = true;
-        resolve();
-      };
-      img.src = `${this.baseUrl}/${path}`;
+      }
     });
   }
 

@@ -687,6 +687,7 @@ name = "tank_debug_app"
 version = "0.1.0"
 dependencies = [
  "minifb",
+ "serde_json",
  "tank_ai",
  "tank_arena",
  "tank_core",
@@ -717,6 +718,7 @@ name = "tank_server"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "serde_json",
  "tank_ai",
  "tank_arena",
  "tank_core",
@@ -729,6 +731,7 @@ dependencies = [
 name = "tank_wasm"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "tank_ai",
  "tank_core",
  "tank_net",

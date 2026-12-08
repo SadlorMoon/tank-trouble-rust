@@ -18,12 +18,12 @@ mod state_codec;
 pub mod tank;
 pub mod weapon;
 
-pub use battle::{Battle, BattleError, Hit, RoundPhase, TickReport};
+pub use battle::{Battle, BattleError, Hit, KillWeapon, RoundPhase, SimEvent, TickReport};
 pub use bullet::Bullet;
 pub use config::{BattleOptions, BattleSettings, CrateSettings, MazeOptions, MAX_TANKS};
 pub use math::Point;
 pub use maze::{Cell, DeadEndPenalties, DistanceField, Maze, MazeError, WallHitQuery, WallSegment};
-pub use replay::{decode_input, encode_input, RemoteAimEvent, Replay};
+pub use replay::{decode_input, encode_input, TtrepError, TtrepReplay, TTREP_MAGIC, TTREP_VERSION};
 pub use rng::{GameRng, SplitMix64};
 pub use snapshot::{BulletSnapshot, RenderSnapshot, TankSnapshot};
 pub use tank::{CollisionPoints, Tank, TankId, TankInput, TankPose, MAX_COLLISION_POINTS};

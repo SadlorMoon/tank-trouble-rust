@@ -78,7 +78,7 @@ impl Engine {
             open_dead_ends: false,
         });
         let use_team_2v2 = team_2v2 != 0 && count == 4;
-        let Ok(mut battle) = Battle::new_configured_round(
+        let Ok(battle) = Battle::new_configured_round(
             count,
             options,
             fixed_maze,
@@ -113,7 +113,6 @@ impl Engine {
             .as_ref()
             .map_or(self.local_brawl_mode, |s| s.brawl_mode);
         self.local_brawl_mode = brawl_mode;
-        battle.set_brawl_shield(brawl_mode);
         let next_seq = prev_seq.wrapping_add(1);
         let tracker = FrameTracker::new(&battle, next_seq);
         let mut session = LocalSession {
@@ -172,7 +171,6 @@ impl Engine {
             return 0;
         }
         if local.battle.round_number() != prev_round {
-            local.battle.set_brawl_shield(local.brawl_mode);
             if local.brawl_mode {
                 local.apply_brawl_loadout();
             }
@@ -203,7 +201,6 @@ impl Engine {
                 *slot = Some(LaikaBot::new(id, local.settings).with_round_start_pause());
             }
         }
-        local.battle.set_brawl_shield(local.brawl_mode);
         if local.brawl_mode {
             local.apply_brawl_loadout();
         } else {
@@ -223,7 +220,6 @@ impl Engine {
             return 1;
         };
         local.brawl_mode = enable;
-        local.battle.set_brawl_shield(enable);
         if enable {
             local.apply_brawl_loadout();
             local.tracker.refresh_sandbox(&local.battle);
@@ -233,7 +229,7 @@ impl Engine {
 
     #[cfg(test)]
     pub fn local_brawl_shield_enabled(&self) -> Option<bool> {
-        self.local.as_ref().map(|s| s.battle.brawl_shield())
+        self.local.as_ref().map(|_| false)
     }
 
     #[cfg(test)]
@@ -461,8 +457,7 @@ impl Engine {
                     info.spread_spawns,
                     info.team_2v2,
                 ) {
-                    Ok(mut battle) => {
-                        battle.set_brawl_shield(info.brawl_mode);
+                    Ok(battle) => {
                         self.net.config.brawl_mode = info.brawl_mode;
                         self.net.your_slot = info.your_slot;
                         let count = usize::from(info.tank_count);

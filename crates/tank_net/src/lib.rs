@@ -5,32 +5,14 @@
 use std::fmt;
 
 use tank_core::{
-    BattleOptions, BattleSettings, CrateSettings, MazeOptions, TankInput, MAX_TANKS,
+    BattleOptions, BattleSettings, CrateSettings, MazeOptions, MAX_TANKS,
 };
 
 pub const PROTOCOL_MAGIC: [u8; 2] = *b"TT";
 pub const NET_PROTOCOL_VERSION: u8 = 1;
 pub const DEFAULT_SERVER_PORT: u16 = 18080;
 
-#[inline]
-pub const fn encode_input_byte(input: TankInput) -> u8 {
-    (input.forward as u8)
-        | ((input.backward as u8) << 1)
-        | ((input.left as u8) << 2)
-        | ((input.right as u8) << 3)
-        | ((input.fire as u8) << 4)
-}
-
-#[inline]
-pub const fn decode_input_byte(byte: u8) -> TankInput {
-    TankInput {
-        forward: (byte & 1) != 0,
-        backward: (byte & 2) != 0,
-        left: (byte & 4) != 0,
-        right: (byte & 8) != 0,
-        fire: (byte & 16) != 0,
-    }
-}
+pub use tank_core::{decode_input as decode_input_byte, encode_input as encode_input_byte};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NetError {
@@ -719,6 +701,7 @@ impl ServerMsg {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tank_core::TankInput;
 
     #[test]
     fn pure_4399_net_messages_round_trip_and_stay_compact() {

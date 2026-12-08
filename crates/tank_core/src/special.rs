@@ -3,7 +3,7 @@
 mod death_ray;
 mod mine;
 
-use crate::battle::retain_existing;
+use crate::battle::{retain_existing, KillWeapon, SimEvent};
 use crate::bullet::{
     bounce_step, clear_muzzle, first_contact, hit_tanks_at, Shot, BULLET_MUZZLE_OFFSET,
 };
@@ -130,6 +130,15 @@ enum HomingPhase {
     Ballistic,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct TransientFlag(bool);
+
+impl PartialEq for TransientFlag {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Flight {
     owner: TankId,
@@ -139,6 +148,25 @@ struct Flight {
     deadly: u32,
     mode: FlightMode,
     homing_cache: Option<(Cell, DistanceField)>,
+    from_mine: TransientFlag,
+}
+
+impl Flight {
+    fn kill_weapon(&self) -> KillWeapon {
+        match self.mode {
+            FlightMode::Frag { .. } => KillWeapon::Frag,
+            FlightMode::Fragment { .. } => {
+                if self.from_mine.0 {
+                    KillWeapon::Mine
+                } else {
+                    KillWeapon::Frag
+                }
+            }
+            FlightMode::Gatling => KillWeapon::Gatling,
+            FlightMode::Homing(_) => KillWeapon::Homing,
+            FlightMode::Remote { .. } => KillWeapon::RcMissile,
+        }
+    }
 }
 
 impl FlightMode {
@@ -181,6 +209,7 @@ impl Flight {
             deadly,
             mode,
             homing_cache: None,
+            from_mine: TransientFlag(false),
         })
     }
 
@@ -426,6 +455,7 @@ impl Flight {
         position: Point,
         scale: f64,
         count: usize,
+        from_mine: bool,
         rng: &'a mut impl GameRng,
     ) -> impl Iterator<Item = Self> + 'a {
         let unit = (scale / 50.0) / FRAGHITCHECKINTERVALS as f64;
@@ -443,6 +473,7 @@ impl Flight {
                 ticks_left: 0,
                 deadly: 0,
                 homing_cache: None,
+                from_mine: TransientFlag(from_mine),
                 mode: FlightMode::Fragment {
                     fade: None,
                     rotation,
@@ -725,6 +756,7 @@ impl SpecialWeapons {
                 deadly,
                 mode,
                 homing_cache: _,
+                from_mine: _,
             } = f;
             w.write_u8(*owner as u8);
             w.write_point(*position);
@@ -924,6 +956,7 @@ impl SpecialWeapons {
                 deadly,
                 mode,
                 homing_cache: None,
+                from_mine: TransientFlag(false),
             });
         }
         let l_len = r.read_len(64)?;
@@ -1258,6 +1291,7 @@ impl SpecialWeapons {
                             origin,
                             maze.scale(),
                             FRAGFRAGMENTS,
+                            false,
                             rng,
                         ));
                         tank.set_weapon(WeaponKind::Bullet);
@@ -1340,7 +1374,8 @@ impl SpecialWeapons {
         hits: &mut Vec<Hit>,
         frame: SpecialFrame,
     ) {
-        self.advance_with_teams(maze, tanks, rng, hits, frame, None);
+        let mut events = Vec::new();
+        self.advance_with_teams(maze, tanks, rng, hits, &mut events, frame, None);
     }
 
     pub(crate) fn advance_with_teams(
@@ -1349,12 +1384,22 @@ impl SpecialWeapons {
         tanks: &mut [Tank],
         rng: &mut impl GameRng,
         hits: &mut Vec<Hit>,
+        events: &mut Vec<SimEvent>,
         frame: SpecialFrame,
         custom_teams: Option<&[u8; MAX_TANKS]>,
     ) {
+        let before_lasers = hits.len();
         retain_existing(&mut self.lasers, frame.lasers, |laser| {
             laser.advance(maze, tanks, hits, custom_teams)
         });
+        for &hit in &hits[before_lasers..] {
+            events.push(SimEvent::Kill {
+                owner: hit.owner,
+                victim: hit.victim,
+                weapon: KillWeapon::Laser,
+            });
+        }
+        let before_rays = hits.len();
         retain_existing(&mut self.death_rays, frame.death_rays, |ray| {
             if ray.advance(maze, tanks, hits, custom_teams) {
                 return true;
@@ -1362,18 +1407,41 @@ impl SpecialWeapons {
             tanks[ray.view().owner].set_weapon(WeaponKind::Bullet);
             false
         });
+        for &hit in &hits[before_rays..] {
+            events.push(SimEvent::Kill {
+                owner: hit.owner,
+                victim: hit.victim,
+                weapon: KillWeapon::DeathRay,
+            });
+        }
         let mut fragments = Vec::new();
         retain_existing(&mut self.flights, frame.flights, |flight| {
-            if flight.advance_with_teams(maze, tanks, hits, custom_teams) {
+            let before_flight = hits.len();
+            let weapon = flight.kill_weapon();
+            let keep = flight.advance_with_teams(maze, tanks, hits, custom_teams);
+            for &hit in &hits[before_flight..] {
+                events.push(SimEvent::Kill {
+                    owner: hit.owner,
+                    victim: hit.victim,
+                    weapon,
+                });
+            }
+            if keep {
                 return true;
             }
             match flight.mode {
                 FlightMode::Frag { detonated: false } => {
+                    events.push(SimEvent::Detonated {
+                        owner: flight.owner,
+                        weapon: KillWeapon::Frag,
+                        position: flight.position,
+                    });
                     fragments.extend(Flight::fragments(
                         flight.owner,
                         flight.position,
                         maze.scale(),
                         FRAGFRAGMENTS,
+                        false,
                         rng,
                     ));
                     tanks[flight.owner].set_weapon(WeaponKind::Bullet);
@@ -1390,11 +1458,17 @@ impl SpecialWeapons {
                 return true;
             }
             let view = mine.view();
+            events.push(SimEvent::Detonated {
+                owner: view.owner,
+                weapon: KillWeapon::Mine,
+                position: view.position,
+            });
             fragments.extend(Flight::fragments(
                 view.owner,
                 view.position,
                 maze.scale(),
                 MINEFRAGMENTS,
+                true,
                 rng,
             ));
             false
@@ -1461,6 +1535,7 @@ mod tests {
                 deadly: 0,
                 mode,
                 homing_cache: None,
+                from_mine: TransientFlag(false),
             };
             assert!(flight.advance(&maze, &mut tanks, &mut hits));
             assert!(flight.step.x < 0.0);
@@ -1665,6 +1740,7 @@ mod tests {
             deadly: 0,
             mode,
             homing_cache: None,
+            from_mine: TransientFlag(false),
         };
         let mut hits = Vec::new();
         assert!(fragment.advance(&maze, &mut [], &mut hits));
@@ -1932,6 +2008,7 @@ mod tests {
             deadly: 0,
             mode: FlightMode::Homing(HomingPhase::Seeking(None)),
             homing_cache: None,
+            from_mine: TransientFlag(false),
         };
         tanks.iter_mut().for_each(|tank| tank.alive = false);
         let mut hits = Vec::new();

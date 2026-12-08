@@ -16,7 +16,7 @@ use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path as SkiaPath, PathBuilder, Pixmap, Rect, Stroke,
     Transform,
 };
-use ttf_parser::{Face, OutlineBuilder};
+use ttf_parser::Face;
 
 const SPECIALS: [WeaponKind; 7] = [
     WeaponKind::Laser,
@@ -1797,52 +1797,20 @@ struct Glyph {
     advance: f32,
 }
 
-/// 动态按需矢量字形缓存：保留原始字体字节，首次遇到任意中/英文/符号自动解析并缓存。
+/// 动态按需矢量字形缓存：共享进程级只读字体字节，首次遇到任意中/英文/符号自动解析并缓存。
 pub struct MenuFont {
-    regular_data: Vec<u8>,
-    bold_data: Option<Vec<u8>>,
+    regular_data: std::sync::Arc<[u8]>,
+    bold_data: Option<std::sync::Arc<[u8]>>,
     glyphs: HashMap<(char, bool), Glyph>,
 }
 
 impl MenuFont {
     pub fn load() -> Option<Self> {
-        let mut regular_candidates = Vec::new();
-        let mut bold_candidates = Vec::new();
-        if let Some(windows) = env::var_os("WINDIR") {
-            let fonts = PathBuf::from(windows).join("Fonts");
-            regular_candidates.extend(["msyh.ttc", "msyhbd.ttc", "simhei.ttf", "simsun.ttc"].map(|f| fonts.join(f)));
-            bold_candidates.extend(["msyhbd.ttc", "simhei.ttf", "msyh.ttc"].map(|f| fonts.join(f)));
-        }
-        regular_candidates.extend([
-            PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
-            PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
-            PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
-        ]);
-        bold_candidates.extend([
-            PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
-            PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
-            PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
-        ]);
-
-        let load_valid = |paths: Vec<PathBuf>| -> Option<Vec<u8>> {
-            paths.into_iter().find_map(|path| {
-                let data = fs::read(path).ok()?;
-                Face::parse(&data, 0).ok()?;
-                Some(data)
-            })
-        };
-
-        let regular = load_valid(regular_candidates)?;
-        let bold = load_valid(bold_candidates);
-        Self::from_bytes(regular, bold)
-    }
-
-    pub fn from_bytes(regular_data: Vec<u8>, bold_data: Option<Vec<u8>>) -> Option<Self> {
-        Face::parse(&regular_data, 0).ok()?;
-        let valid_bold = bold_data.filter(|d| Face::parse(d, 0).is_ok());
+        let regular = crate::ui_font::regular_font_bytes()?;
+        let bold = crate::ui_font::bold_font_bytes();
         Some(Self {
-            regular_data,
-            bold_data: valid_bold,
+            regular_data: regular,
+            bold_data: bold,
             glyphs: HashMap::with_capacity(256),
         })
     }
@@ -1852,7 +1820,7 @@ impl MenuFont {
         if text.chars().all(|ch| self.glyphs.contains_key(&(ch, effective_bold))) {
             return;
         }
-        let data = if effective_bold {
+        let data: &[u8] = if effective_bold {
             self.bold_data.as_deref().unwrap_or(&self.regular_data)
         } else {
             &self.regular_data
@@ -1866,12 +1834,7 @@ impl MenuFont {
                 continue;
             }
             let glyph = if let Some(gid) = face.glyph_index(ch) {
-                let mut outline = GlyphOutline(PathBuilder::new());
-                face.outline_glyph(gid, &mut outline);
-                let path = outline
-                    .0
-                    .finish()
-                    .and_then(|p| p.transform(Transform::from_scale(unit, -unit)));
+                let path = crate::ui_font::outline_glyph(&face, gid, unit, true);
                 let advance = f32::from(face.glyph_hor_advance(gid).unwrap_or(0)) * unit;
                 Glyph { path, advance }
             } else {
@@ -1940,26 +1903,6 @@ impl MenuFont {
             }
         }
         path.finish()
-    }
-}
-
-struct GlyphOutline(PathBuilder);
-
-impl OutlineBuilder for GlyphOutline {
-    fn move_to(&mut self, x: f32, y: f32) {
-        self.0.move_to(x, y);
-    }
-    fn line_to(&mut self, x: f32, y: f32) {
-        self.0.line_to(x, y);
-    }
-    fn quad_to(&mut self, a: f32, b: f32, x: f32, y: f32) {
-        self.0.quad_to(a, b, x, y);
-    }
-    fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) {
-        self.0.cubic_to(a, b, c, d, x, y);
-    }
-    fn close(&mut self) {
-        self.0.close();
     }
 }
 

@@ -1,18 +1,15 @@
 //! Sleek 4399-aesthetic Spectator & Replay HUD overlay (Kill Feed, overhead labels, trails, replay bar).
 
 use std::collections::{HashMap, VecDeque};
-use std::env;
-use std::fs;
-use std::path::PathBuf;
 
 use tank_core::config::{HEIGHTTOBOTTOM, MOVIEHEIGHT, MOVIEWIDTH};
 use tank_core::{
-    EquipmentSnapshot, Hit, Point, ProjectileKind, RenderSnapshot, RoundPhase, TankId, WeaponKind,
+    EquipmentSnapshot, Hit, Point, RenderSnapshot, RoundPhase, TankId, WeaponKind,
 };
 use tiny_skia::{
     Color, FillRule, LineCap, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, Transform,
 };
-use ttf_parser::{Face, OutlineBuilder};
+use ttf_parser::Face;
 
 use crate::interpolate::RenderFrame;
 
@@ -208,6 +205,17 @@ impl SpectatorOverlay {
 
     /// Records kill feed cards from deterministic `Hit` events on a tick transition.
     pub fn record_hits(&mut self, before: &RenderSnapshot, after: &RenderSnapshot, hits: &[Hit]) {
+        self.record_hits_with_events(before, after, hits, &[]);
+    }
+
+    /// Records kill feed cards using authoritative `SimEvent::Kill` weapons when available.
+    pub fn record_hits_with_events(
+        &mut self,
+        before: &RenderSnapshot,
+        after: &RenderSnapshot,
+        hits: &[Hit],
+        events: &[tank_core::SimEvent],
+    ) {
         for &hit in hits {
             let is_self = hit.owner == hit.victim;
             let killer_name = self.tank_name(hit.owner);
@@ -215,7 +223,7 @@ impl SpectatorOverlay {
             let weapon_label = if is_self {
                 "Self".to_string()
             } else {
-                infer_weapon_tag(hit, before, after).to_string()
+                resolve_weapon_tag(hit, events, before, after).to_string()
             };
             if self.kill_feed.len() >= MAX_KILL_FEED {
                 self.kill_feed.pop_front();
@@ -261,7 +269,7 @@ struct CachedGlyph {
 
 /// On-demand vector glyph cache supporting arbitrary ASCII & CJK bot names and thought strings.
 pub struct SpectatorFont {
-    font_data: Option<Vec<u8>>,
+    font_data: Option<std::sync::Arc<[u8]>>,
     glyphs: HashMap<char, CachedGlyph>,
 }
 
@@ -273,26 +281,8 @@ impl Default for SpectatorFont {
 
 impl SpectatorFont {
     pub fn load() -> Self {
-        let mut paths = Vec::new();
-        if let Some(windows) = env::var_os("WINDIR") {
-            let fonts = PathBuf::from(windows).join("Fonts");
-            paths.extend(
-                ["msyhbd.ttc", "msyh.ttc", "simhei.ttf", "simsun.ttc"]
-                    .map(|file| fonts.join(file)),
-            );
-        }
-        paths.extend([
-            PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
-            PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
-            PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
-        ]);
-        let font_data = paths.into_iter().find_map(|path| {
-            let data = fs::read(path).ok()?;
-            Face::parse(&data, 0).ok()?;
-            Some(data)
-        });
         Self {
-            font_data,
+            font_data: crate::ui_font::bold_font_bytes(),
             glyphs: HashMap::new(),
         }
     }
@@ -313,13 +303,8 @@ impl SpectatorFont {
                 continue;
             }
             let glyph = if let Some(gid) = face.glyph_index(ch) {
-                let mut builder = GlyphBuilder {
-                    path: PathBuilder::new(),
-                    factor,
-                };
-                face.outline_glyph(gid, &mut builder);
                 CachedGlyph {
-                    outline: builder.path.finish(),
+                    outline: crate::ui_font::outline_glyph(&face, gid, factor, false),
                     advance: f32::from(face.glyph_hor_advance(gid).unwrap_or(0)) * factor,
                 }
             } else {
@@ -411,32 +396,6 @@ impl SpectatorFont {
             }
         }
         self.draw_text(scene, transform, (x, baseline_y), size, text, rgb, opacity);
-    }
-}
-
-struct GlyphBuilder {
-    path: PathBuilder,
-    factor: f32,
-}
-
-impl OutlineBuilder for GlyphBuilder {
-    fn move_to(&mut self, x: f32, y: f32) {
-        self.path.move_to(x * self.factor, y * self.factor);
-    }
-    fn line_to(&mut self, x: f32, y: f32) {
-        self.path.line_to(x * self.factor, y * self.factor);
-    }
-    fn quad_to(&mut self, a: f32, b: f32, x: f32, y: f32) {
-        let f = self.factor;
-        self.path.quad_to(a * f, b * f, x * f, y * f);
-    }
-    fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) {
-        let f = self.factor;
-        self.path
-            .cubic_to(a * f, b * f, c * f, d * f, x * f, y * f);
-    }
-    fn close(&mut self) {
-        self.path.close();
     }
 }
 
@@ -2115,7 +2074,22 @@ fn short_weapon_tag(weapon: WeaponKind) -> &'static str {
     }
 }
 
-fn infer_weapon_tag(hit: Hit, before: &RenderSnapshot, after: &RenderSnapshot) -> &'static str {
+fn resolve_weapon_tag(
+    hit: Hit,
+    events: &[tank_core::SimEvent],
+    before: &RenderSnapshot,
+    after: &RenderSnapshot,
+) -> &'static str {
+    if let Some(tag) = events.iter().find_map(|ev| match *ev {
+        tank_core::SimEvent::Kill {
+            owner,
+            victim,
+            weapon,
+        } if owner == hit.owner && victim == hit.victim => Some(weapon.display_tag()),
+        _ => None,
+    }) {
+        return tag;
+    }
     let owner = hit.owner;
     if after
         .death_rays()
@@ -2127,79 +2101,6 @@ fn infer_weapon_tag(hit: Hit, before: &RenderSnapshot, after: &RenderSnapshot) -
     if after.lasers().iter().any(|l| l.owner == owner) {
         return "Laser";
     }
-    let victim_pos = after
-        .tanks()
-        .get(hit.victim)
-        .or_else(|| before.tanks().get(hit.victim))
-        .map_or(Point::new(0.0, 0.0), |t| t.pose.position);
-    let dist_sq = |a: Point, b: Point| {
-        let dx = a.x - b.x;
-        let dy = a.y - b.y;
-        dx * dx + dy * dy
-    };
-
-    let mut best: Option<(&'static str, f64)> = None;
-    let mut consider = |tag: &'static str, d2: f64| {
-        if best.map_or(true, |(_, cur)| d2 < cur) {
-            best = Some((tag, d2));
-        }
-    };
-
-    let before_b = before.bullets().iter().filter(|b| b.owner == owner).count();
-    let after_b = after.bullets().iter().filter(|b| b.owner == owner).count();
-    if before_b > after_b {
-        for b in before.bullets().iter().filter(|b| b.owner == owner) {
-            consider("Bullet", dist_sq(b.position, victim_pos));
-        }
-    }
-
-    for kind in [
-        ProjectileKind::RcMissile,
-        ProjectileKind::Homing,
-        ProjectileKind::Gatling,
-        ProjectileKind::FragBomb,
-        ProjectileKind::Fragment,
-    ] {
-        let bc = before
-            .projectiles()
-            .iter()
-            .filter(|p| p.owner == owner && p.kind == kind)
-            .count();
-        let ac = after
-            .projectiles()
-            .iter()
-            .filter(|p| p.owner == owner && p.kind == kind)
-            .count();
-        if bc > ac {
-            let tag = match kind {
-                ProjectileKind::RcMissile => "Remote",
-                ProjectileKind::Homing => "Homing",
-                ProjectileKind::Gatling => "Gatling",
-                ProjectileKind::FragBomb => "Frag",
-                ProjectileKind::Fragment => {
-                    let mine_gone = before.mines().iter().filter(|m| m.owner == owner).count()
-                        > after.mines().iter().filter(|m| m.owner == owner).count();
-                    if mine_gone {
-                        "Mine"
-                    } else {
-                        "Frag"
-                    }
-                }
-            };
-            for p in before
-                .projectiles()
-                .iter()
-                .filter(|p| p.owner == owner && p.kind == kind)
-            {
-                consider(tag, dist_sq(p.position, victim_pos));
-            }
-        }
-    }
-
-    if let Some((tag, _)) = best {
-        return tag;
-    }
-
     before
         .tanks()
         .get(owner)
@@ -2769,7 +2670,6 @@ mod tests {
         };
         let mut battle_2v2 =
             Battle::new_configured_round(4, options, Some(maze_opts), 0x4399, true, true).unwrap();
-        battle_2v2.set_brawl_shield(true);
         for slot in 0..4 {
             battle_2v2.set_equipment(slot, Some(tank_core::EquipmentKind::Shield));
         }

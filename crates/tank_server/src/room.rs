@@ -293,7 +293,6 @@ impl ActiveMatch {
     }
 
     fn apply_brawl_loadout(&mut self) {
-        apply_brawl_round_loadout(&mut self.battle);
         self.next_brawl_crate_tick = self
             .battle
             .tick()
@@ -1283,7 +1282,7 @@ impl Room {
         let spread_spawns = use_large_maze;
         let team_2v2 = self.config.team_2v2 && tank_count == 4;
         let brawl_mode = self.config.brawl_mode;
-        let mut battle = Battle::new_configured_round(
+        let battle = Battle::new_configured_round(
             tank_count,
             options,
             fixed_maze,
@@ -1321,7 +1320,7 @@ impl Room {
         }
 
         if brawl_mode {
-            apply_brawl_round_loadout(&mut battle);
+            // 第一波严格等待原版 4399 计时器触发公平等距刷箱，开局不提前发道具或刷箱。
         }
 
         let snapshot = battle.snapshot();
@@ -1658,42 +1657,31 @@ fn spawn_server_bot(
         );
         return ServerBot::Laika(LaikaBot::new(slot, settings).with_round_start_seed(actual_seed));
     };
-    let Some(script_path) = bots::script_path(repo_root, entry) else {
-        return ServerBot::Laika(LaikaBot::new(slot, settings).with_round_start_seed(actual_seed));
-    };
-    if !script_path.is_file() {
-        eprintln!(
-            "[tank_server] bot script missing for {} ({}), falling back to LaikaBot",
-            entry.name,
-            script_path.display()
-        );
-        return ServerBot::Laika(LaikaBot::new(slot, settings).with_round_start_seed(actual_seed));
+    // Prefer on-disk script when running inside the repo (supports live iteration),
+    // and seamlessly fall back to the compiled-in embedded bot when deployed standalone.
+    if let Some(script_path) = bots::script_path(repo_root, entry).filter(|p| p.is_file()) {
+        let clean_path = bots::clean_path_for_command(&script_path);
+        let cmd = format!("python \"{clean_path}\"");
+        if let Ok(sub) = SubprocessBot::spawn(&cmd, SUBPROCESS_BOT_TIMEOUT) {
+            return ServerBot::Subprocess(AsyncServerBot::new(slot, sub));
+        }
+        let cmd3 = format!("python3 \"{clean_path}\"");
+        if let Ok(sub) = SubprocessBot::spawn(&cmd3, SUBPROCESS_BOT_TIMEOUT) {
+            return ServerBot::Subprocess(AsyncServerBot::new(slot, sub));
+        }
     }
-
-    let clean_path = bots::clean_path_for_command(&script_path);
-    let cmd = format!("python \"{clean_path}\"");
-    match SubprocessBot::spawn(&cmd, SUBPROCESS_BOT_TIMEOUT) {
-        Ok(sub) => ServerBot::Subprocess(AsyncServerBot::new(slot, sub)),
-        Err(err) => {
-            let cmd3 = format!("python3 \"{clean_path}\"");
-            match SubprocessBot::spawn(&cmd3, SUBPROCESS_BOT_TIMEOUT) {
-                Ok(sub) => ServerBot::Subprocess(AsyncServerBot::new(slot, sub)),
-                Err(err3) => {
-                    eprintln!(
-                        "[tank_server] failed to spawn {} ({}): {err}; python3 fallback: {err3}; falling back to LaikaBot",
-                        entry.name, clean_path
-                    );
-                    ServerBot::Laika(
-                        LaikaBot::new(slot, settings).with_round_start_seed(actual_seed),
-                    )
-                }
+    if let Some(embedded) = tank_arena::builtin_bots::EmbeddedBotKind::from_server_kind(bot_kind) {
+        match SubprocessBot::spawn_embedded(embedded, SUBPROCESS_BOT_TIMEOUT) {
+            Ok(sub) => return ServerBot::Subprocess(AsyncServerBot::new(slot, sub)),
+            Err(err) => {
+                eprintln!(
+                    "[tank_server] failed to spawn embedded bot {} (slot {slot}): {err}; falling back to LaikaBot",
+                    entry.name
+                );
             }
         }
     }
-}
-
-fn apply_brawl_round_loadout(_battle: &mut Battle) {
-    // 第一波严格等待原版 4399 计时器触发公平等距刷箱，开局不提前发道具或刷箱。
+    ServerBot::Laika(LaikaBot::new(slot, settings).with_round_start_seed(actual_seed))
 }
 
 fn mix64(mut value: u64) -> u64 {

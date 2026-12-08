@@ -599,26 +599,10 @@ fn percent_encode_path_segment(s: &str) -> String {
     out
 }
 
-fn push_json_escaped(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
+use crate::telemetry::push_json_escaped;
 
 // ============================================================================
-// /api/replays catalog (parity with web/serve.py)
+// /api/replays catalog
 // ============================================================================
 
 #[derive(Default)]
@@ -724,14 +708,14 @@ fn load_replay_manifest(base_dir: &Path) -> (HashMap<String, ReplayMeta>, Vec<St
     let Ok(raw) = fs::read_to_string(manifest_path) else {
         return (HashMap::new(), Vec::new());
     };
-    let Ok(value) = parse_json(&raw) else {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return (HashMap::new(), Vec::new());
     };
 
     let mut meta_by_file = HashMap::new();
     let mut order = Vec::new();
 
-    let mut register = |fname: &str, entry: &JsonValue| {
+    let mut register = |fname: &str, entry: &serde_json::Value| {
         let trimmed = fname.trim();
         if trimmed.is_empty() {
             return;
@@ -745,7 +729,7 @@ fn load_replay_manifest(base_dir: &Path) -> (HashMap<String, ReplayMeta>, Vec<St
         let mut title = String::new();
         let mut subtitle = String::new();
         match entry {
-            JsonValue::Object(map) => {
+            serde_json::Value::Object(map) => {
                 if let Some(t) = json_str_any(map, &["title", "name"]) {
                     title = t.trim().to_string();
                 }
@@ -753,7 +737,7 @@ fn load_replay_manifest(base_dir: &Path) -> (HashMap<String, ReplayMeta>, Vec<St
                     subtitle = s.trim().to_string();
                 }
             }
-            JsonValue::String(s) => {
+            serde_json::Value::String(s) => {
                 title = s.trim().to_string();
             }
             _ => {}
@@ -766,26 +750,22 @@ fn load_replay_manifest(base_dir: &Path) -> (HashMap<String, ReplayMeta>, Vec<St
     };
 
     match &value {
-        JsonValue::Array(items) => {
+        serde_json::Value::Array(items) => {
             for item in items {
-                if let JsonValue::Object(map) = item {
+                if let serde_json::Value::Object(map) = item {
                     if let Some(fname) = json_str_any(map, &["file", "filename"]) {
                         register(fname, item);
                     }
                 }
             }
         }
-        JsonValue::Object(map) => {
-            let list = map
-                .iter()
-                .find(|(k, _)| matches!(k.as_str(), "replays" | "entries" | "items"))
-                .and_then(|(_, v)| match v {
-                    JsonValue::Array(arr) => Some(arr),
-                    _ => None,
-                });
+        serde_json::Value::Object(map) => {
+            let list = ["replays", "entries", "items"]
+                .into_iter()
+                .find_map(|k| map.get(k).and_then(serde_json::Value::as_array));
             if let Some(items) = list {
                 for item in items {
-                    if let JsonValue::Object(obj) = item {
+                    if let serde_json::Value::Object(obj) = item {
                         if let Some(fname) = json_str_any(obj, &["file", "filename"]) {
                             register(fname, item);
                         }
@@ -803,245 +783,11 @@ fn load_replay_manifest(base_dir: &Path) -> (HashMap<String, ReplayMeta>, Vec<St
     (meta_by_file, order)
 }
 
-fn json_str_any<'a>(map: &'a [(String, JsonValue)], keys: &[&str]) -> Option<&'a str> {
-    for &wanted in keys {
-        if let Some((_, JsonValue::String(s))) = map.iter().find(|(k, _)| k == wanted) {
-            if !s.is_empty() {
-                return Some(s.as_str());
-            }
-        }
-    }
-    None
-}
-
-// Minimal RFC-8259 JSON parser (zero external dependencies) for reading sample_replays/manifest.json.
-enum JsonValue {
-    Null,
-    Bool,
-    Number,
-    String(String),
-    Array(Vec<JsonValue>),
-    Object(Vec<(String, JsonValue)>),
-}
-
-fn parse_json(input: &str) -> Result<JsonValue, ()> {
-    let mut p = JsonParser {
-        bytes: input.as_bytes(),
-        pos: 0,
-    };
-    let val = p.parse_value()?;
-    p.skip_ws();
-    if p.pos == p.bytes.len() {
-        Ok(val)
-    } else {
-        Err(())
-    }
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len()
-            && matches!(self.bytes[self.pos], b' ' | b'\n' | b'\r' | b'\t')
-        {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn parse_value(&mut self) -> Result<JsonValue, ()> {
-        self.skip_ws();
-        match self.peek() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
-            Some(b'"') => self.parse_string().map(JsonValue::String),
-            Some(b't') => self.expect(b"true").map(|()| JsonValue::Bool),
-            Some(b'f') => self.expect(b"false").map(|()| JsonValue::Bool),
-            Some(b'n') => self.expect(b"null").map(|()| JsonValue::Null),
-            Some(b'-' | b'0'..=b'9') => self.parse_number().map(|()| JsonValue::Number),
-            _ => Err(()),
-        }
-    }
-
-    fn expect(&mut self, lit: &[u8]) -> Result<(), ()> {
-        if self.bytes[self.pos..].starts_with(lit) {
-            self.pos += lit.len();
-            Ok(())
-        } else {
-            Err(())
-        }
-    }
-
-    fn parse_number(&mut self) -> Result<(), ()> {
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        let start = self.pos;
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.pos += 1;
-        }
-        if self.pos == start {
-            return Err(());
-        }
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            let frac = self.pos;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-            if self.pos == frac {
-                return Err(());
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            let exp = self.pos;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-            if self.pos == exp {
-                return Err(());
-            }
-        }
-        Ok(())
-    }
-
-    fn parse_string(&mut self) -> Result<String, ()> {
-        if self.peek() != Some(b'"') {
-            return Err(());
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == b'"' {
-                self.pos += 1;
-                return Ok(out);
-            }
-            if b == b'\\' {
-                self.pos += 1;
-                if self.pos >= self.bytes.len() {
-                    return Err(());
-                }
-                let esc = self.bytes[self.pos];
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000c}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let cp = self.parse_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&cp) {
-                            if self.bytes[self.pos..].starts_with(b"\\u") {
-                                self.pos += 2;
-                                let lo = self.parse_hex4()?;
-                                if !(0xDC00..=0xDFFF).contains(&lo) {
-                                    return Err(());
-                                }
-                                let combined = 0x10000
-                                    + (((u32::from(cp) - 0xD800) << 10)
-                                        | (u32::from(lo) - 0xDC00));
-                                let ch = char::from_u32(combined).ok_or(())?;
-                                out.push(ch);
-                            } else {
-                                return Err(());
-                            }
-                        } else {
-                            let ch = char::from_u32(u32::from(cp)).ok_or(())?;
-                            out.push(ch);
-                        }
-                    }
-                    _ => return Err(()),
-                }
-            } else if b < 0x20 {
-                return Err(());
-            } else {
-                let rest = std::str::from_utf8(&self.bytes[self.pos..]).map_err(|_| ())?;
-                let ch = rest.chars().next().ok_or(())?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
-            }
-        }
-        Err(())
-    }
-
-    fn parse_hex4(&mut self) -> Result<u16, ()> {
-        if self.pos + 4 > self.bytes.len() {
-            return Err(());
-        }
-        let mut val = 0u16;
-        for _ in 0..4 {
-            let d = hex_val(self.bytes[self.pos]).ok_or(())?;
-            val = (val << 4) | u16::from(d);
-            self.pos += 1;
-        }
-        Ok(val)
-    }
-
-    fn parse_array(&mut self) -> Result<JsonValue, ()> {
-        self.pos += 1;
-        self.skip_ws();
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonValue::Array(items));
-        }
-        loop {
-            items.push(self.parse_value()?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Array(items));
-                }
-                _ => return Err(()),
-            }
-        }
-    }
-
-    fn parse_object(&mut self) -> Result<JsonValue, ()> {
-        self.pos += 1;
-        self.skip_ws();
-        let mut entries = Vec::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonValue::Object(entries));
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(());
-            }
-            self.pos += 1;
-            let val = self.parse_value()?;
-            entries.push((key, val));
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Object(entries));
-                }
-                _ => return Err(()),
-            }
-        }
-    }
+fn json_str_any<'a>(
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|&wanted| map.get(wanted).and_then(serde_json::Value::as_str))
+        .filter(|s| !s.is_empty())
 }

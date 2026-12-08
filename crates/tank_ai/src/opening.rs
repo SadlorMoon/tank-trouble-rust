@@ -512,7 +512,7 @@ fn round_turn(angle: f64) -> f64 {
 fn bearing(direction: Point, current: f64) -> f64 {
     if direction.x != 0.0 {
         #[allow(clippy::approx_constant)]
-        let slope = (direction.y / direction.x).atan() * 180.0 / 3.141593;
+        let slope = tank_core::det_math::atan(direction.y / direction.x) * 180.0 / 3.141593;
         slope + 90.0_f64.copysign(direction.x)
     } else if direction.y > 0.0 {
         180.0

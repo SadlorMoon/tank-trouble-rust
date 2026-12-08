@@ -1,3 +1,5 @@
+#[path = "../src/ui_font.rs"]
+mod ui_font;
 #[path = "../src/menus.rs"]
 mod menus;
 

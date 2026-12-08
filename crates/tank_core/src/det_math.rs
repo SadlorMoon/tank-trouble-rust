@@ -22,6 +22,11 @@ pub fn sin_cos(x: f64) -> (f64, f64) {
 }
 
 #[inline]
+pub fn atan(x: f64) -> f64 {
+    libm::atan(x)
+}
+
+#[inline]
 pub fn atan2(y: f64, x: f64) -> f64 {
     libm::atan2(y, x)
 }
@@ -48,6 +53,7 @@ mod tests {
         assert_eq!(c, cos(0.75));
         assert!((hypot(3.0, 4.0) - 5.0).abs() < 1e-12);
         assert_eq!(sqrt(9.0), 3.0);
+        assert!((atan(1.0) - std::f64::consts::FRAC_PI_4).abs() < 1e-12);
         assert!((atan2(1.0, 1.0) - std::f64::consts::FRAC_PI_4).abs() < 1e-12);
     }
 }

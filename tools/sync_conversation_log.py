@@ -25,9 +25,9 @@ SECRET_CAPTURE_PATTERNS = [
 
 HOST_PRIVACY_REPLACEMENTS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(?<![0-9])175\.178\.241\.22(?![0-9])"), "[SERVER_IP]"),
-    (re.compile(r"(?<![0-9])192\.168\.10\.57(?![0-9])"), "[LAN_IP]"),
+    (re.compile(r"(?<![0-9])192\.168\.10\.\d+(?![0-9])"), "[LAN_IP]"),
     (re.compile(r"(?<![0-9])198\.18\.0\.26(?![0-9])"), "[PROXY_IP]"),
-    (re.compile(r"ssh\.102918\.xyz", re.IGNORECASE), "[SSH_TUNNEL_HOST]"),
+    (re.compile(r"(?:ssh\.)?102918\.xyz", re.IGNORECASE), "[SSH_TUNNEL_HOST]"),
     (re.compile(r"DESKTOP-(?:0ROU19T|CGQ9GB1)", re.IGNORECASE), "[LOCAL_HOST]"),
     (
         re.compile(
