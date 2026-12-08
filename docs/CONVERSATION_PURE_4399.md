@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 5614 条步骤事件）
-> 完整无截断渲染：134 轮用户输入，968 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 5670 条步骤事件）
+> 完整无截断渲染：136 轮用户输入，970 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -3751,7 +3751,7 @@ WebSocket 握手直接返回了 `101 Switching Protocols`，确认 `[SSH_TUNNEL_
 
 ### Assistant #455 (2026-12-05T05:47:52Z)
 
-`paramiko` 原生 socket 桥接 + SFTP 直连验证全部一次通过！不过在同步对话记录推上 GitHub 前，我注意到一个安全细节：刚才聊天里包含你的 SSH 明文密码，我先给 `tools/sync_conversation_log.py` 加上自动脱敏（把密码替换为 `[REDACTED]ACTED]`）再提交推送 `AGENTS.md` 和最新对话记录，防止密码[REDACTED]。
+`paramiko` 原生 socket 桥接 + SFTP 直连验证全部一次通过！不过在同步对话记录推上 GitHub 前，我注意到一个安全细节：刚才聊天里包含你的 SSH 明文密码，我先给 `tools/sync_conversation_log.py` 加上自动脱敏（把密码替换为 `[REDACTED]ACTED]`）再提交推送 `AGENTS.md` 和最新对话记录，防止密码[REDACTED]ACTED]。
 
 ### Assistant #456 (2026-12-05T05:48:35Z)
 
@@ -3825,7 +3825,7 @@ WebSocket 握手直接返回了 `101 Switching Protocols`，确认 `[SSH_TUNNEL_
 
 ### Assistant #461 (2026-12-05T05:53:04Z)
 
-你电脑的 OpenSSH 服务端配置目前仅开启了 `password` 认证（为了不擅动你系统层的 `sshd_config` 配置，我不改系统服务），改用本机私有[REDACTED]（存在本机 `<USER_HOME>\.gemini\tools\` 下，绝不进入代码仓库）让 `tanktest_ssh.py` 免命令行传密自动登录；接下来立刻进入第二步：在 `Desktop\tanktest\tank-trouble-rust` 拉取最新代码并用 16 线程编译全套 Release 二进制。
+你电脑的 OpenSSH 服务端配置目前仅开启了 `password` 认证（为了不擅动你系统层的 `sshd_config` 配置，我不改系统服务），改用本机私有[REDACTED]ACTED]（存在本机 `<USER_HOME>\.gemini\tools\` 下，绝不进入代码仓库）让 `tanktest_ssh.py` 免命令行传密自动登录；接下来立刻进入第二步：在 `Desktop\tanktest\tank-trouble-rust` 拉取最新代码并用 16 线程编译全套 Release 二进制。
 
 ### Assistant #462 (2026-12-05T05:54:16Z)
 
@@ -3848,7 +3848,7 @@ WebSocket 握手直接返回了 `101 Switching Protocols`，确认 `[SSH_TUNNEL_
 三步已经全部跑通并验证完成！
 
 1. **免命令行传密直连通道就绪**：
-   - 检测到你电脑 OpenSSH 服务端目前仅允许 `password` 认证（为了不擅动你的系统 `sshd_config`，我没有改系统服务），已将连接封装到本机专用脚本 [tanktest_ssh.py](file:///<USER_HOME>/.gemini/tools/tanktest_ssh.py) + 仅限本机可读的私有[REDACTED]（完全在 Git 仓库之外），后续所有子代理调用零密码[REDACTED]ACTED] SFTP 传输。
+   - 检测到你电脑 OpenSSH 服务端目前仅允许 `password` 认证（为了不擅动你的系统 `sshd_config`，我没有改系统服务），已将连接封装到本机专用脚本 [tanktest_ssh.py](file:///<USER_HOME>/.gemini/tools/tanktest_ssh.py) + 仅限本机可读的私有[REDACTED]ACTED]（完全在 Git 仓库之外），后续所有子代理调用零密码[REDACTED]ACTED] SFTP 传输。
 2. **`Desktop\tanktest\tank-trouble-rust` 全套 16 线程 Release 编译完成**：
    - 已 `git pull` 至最新 `5267292`，并在 `Desktop\tanktest\` 内放置了便携 `dlltool-lld.cmd` 包装脚本；
    - 仅耗时 **1 分 03 秒**全部编好 3 个 Release 程序：
@@ -3898,7 +3898,7 @@ ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEd0QO7lTTXYvgGriaSdo0ndxcYB3wZun8wtNBSO6eHr
 
 ### Assistant #469 (2026-12-05T06:03:44Z)
 
-收到，我立刻用纯 ED25519 公私钥（完全不传密码[REDACTED]ACTED]，通过后顺手删掉本机临时密码[REDACTED]。
+收到，我立刻用纯 ED25519 公私钥（完全不传密码[REDACTED]ACTED]，通过后顺手删掉本机临时密码[REDACTED]ACTED]。
 
 ### Assistant #470 (2026-12-05T06:04:06Z)
 
@@ -8391,3 +8391,70 @@ JS 语法检查与 `tank_wasm` 单测全部通过，正在完成 `web/tank_wasm.
 ### Assistant #968 (2026-12-08T15:57:15Z)
 
 全量工作区测试与 WASM / Release 构建均零警告通过，已启动本地测试服并派浏览器实测验证 4399 原版经典瞬转鼠标手感和准星表现。
+
+### Assistant #969 (2026-12-08T16:07:44Z)
+
+已对照原版 4399 v4.0（`TankTroublev40.swf`）与经典 v4.03（`TankTrouble_v4.03.swf`）反编译字节码定位到手感差异的根本原因，并按原版默认逻辑完成了 **1:1 重写与全端同步**（已推送 `af1dc9c`）。
+
+### 一、为什么上一版手感不像原版？（原版 SWF 字节码实锤）
+原版 4399 v4.0 与 v4.03 的**默认设置**其实是 `settingsUseNewMouseControl = false`（**经典瞬转模式**），而上一版实现的是原版设置面板里默认关闭的 `settingsUseNewMouseControl = true`（新版倒车模式），二者手感差距巨大：
+
+| 对比项 | 原版默认（`settingsUseNewMouseControl = false`） | 上一版（`true`） |
+|---|---|---|
+| **转向速度** | **每帧 360° 连续瞬转直指鼠标**，0 延迟、无 10° 量化 | 限速 10°/tick + 10° 量化，180° 掉头要 720ms |
+| **前进触发** | 鼠标距离车体 **`> 60px` 立即直行**，不等对准角度 | 必须等车头转进 ±45° 扇区才肯走 |
+| **自动倒车** | **无**（60px 内原地 360° 瞄准，>60px 直接转头冲向光标） | 60~120px 范围内光标在车后会自动倒车 |
+| **贴墙转向** | 碰墙不锁死转向，平滑纠偏只做前后清障 + 拐角防卡，炮管贴墙也能丝滑甩开 | 撞墙直接回滚角度并做 10° 吸附 |
+| **遥控导弹** | 鼠标每帧直接瞬指光标（`set_remote_aim`） | 15°/tick 按键慢转 |
+| **准星视觉** | 仅 `scopeCross` + 60px 黑色 `scopeCircle`（无虚线、无红圈） | 多了非原版虚线和 >120px 红圈 |
+
+---
+
+### 二、本次改动（已完整打通本地 / 三人同屏 / 联机 / 回放接管）
+1. **核心物理 1:1 还原**（[tank.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/tank.rs)、[battle.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/battle.rs)）
+   - 新增 `Tank::advance_classic_mouse` 与 `Battle::set_mouse_aim`：完全按 `GameTank.swf` 字节码实现每帧 360° 连续瞬转、`>60px` 立即前进、贴墙仅保留 `clear_ends + prevent_corner_stick` 平滑清障、跳过 10° 角度吸附，并联动已有的 `Battle::set_remote_aim` 实现遥控导弹瞬时鼠标引导。
+   - 新增单元测试验证 60px 死区内 360° 原地瞬转、>60px 当帧直行、以及贴墙旋转平滑推离且不穿墙。
+2. **WASM + 联机协议 + 服务端同步**（[tank_net/src/lib.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_net/src/lib.rs)、[tank_server/src/room.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/src/room.rs)、[tank_wasm/src/runtime.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_wasm/src/runtime.rs)）
+   - 为 `InputTick` 与 `TickBroadcast` 增加向后兼容的可选鼠标坐标尾帧（未开鼠标时 0 额外字节），联机房与本地/回放一样具备 **360° 瞬转手感与零失步校验**。
+3. **网页端默认切回经典瞬转 + 保留新版可切换**（[mouse_control.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/js/mouse_control.js)、[app.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/app.js)、[index.html](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/index.html)）
+   - 右侧 `鼠标` 按钮点击循环：**`鼠标:关` → `鼠标:经典`（默认原版 360° 瞬转） → `鼠标:新版`（10°/tick + 120px 倒车） → `鼠标:关`**；三人同屏模式可在 `P3:经典鼠` / `P3:新版鼠` 间切换。
+   - 移除了非原版虚线，经典模式下 `scopeCircle` 始终显示原版 1 帧黑圈；并补上联机短点击 48ms 锁存，防止快速单击丢弹。
+
+---
+
+### 三、验证结果
+- `RUSTFLAGS="-D warnings" cargo test --workspace --all-targets` 全量通过（零警告，`tank_core` 109/109、`golden_4399` 5/5、`tank_server` 22/22、`tank_wasm` 10/10）。
+- 已重新构建 [tank_wasm.wasm](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/tank_wasm.wasm) 与 Release 版 `tank_desktop.exe` / `tank_server.exe` / `tank_arena.exe`。
+- 浏览器实测 `http://127.0.0.1:18193/?v=classicmouse`：0 控制台报错、0 请求失败；60px 死区内左右甩鼠标在 ~120ms 内完成 ~181° 瞬转且原地零位移；拉出 150px 立即直行并左键开火；准星干净无虚线无红圈。
+- 已按规则同步主会话对话记录至 [CONVERSATION_PURE_4399.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/CONVERSATION_PURE_4399.md) 并推送 `origin/main`（`af1dc9c`）。
+
+你可以直接双击 `target/release/tank_desktop.exe` 或刷新网页点一下 **`鼠标:经典`** 试一试现在的甩枪和贴墙手感！
+
+## User #135 (2026-12-08T16:13:57Z)
+
+这新版和经典有啥不一样，哪个是4399默认的
+
+### Assistant #970 (2026-12-08T16:14:04Z)
+
+**「经典」才是 4399（以及原版 v4.03）的默认模式。**
+
+原版设置面板里其实藏了一个「新版鼠标控制（`settingsUseNewMouseControl`）」开关，默认是**关闭（`false`）**的，两个模式都是原版自带的，区别非常直观：
+
+### 1. 经典模式（4399 默认，`settingsUseNewMouseControl = false`）
+- **指哪打哪、360° 瞬转**：车头直接瞬间对准你的鼠标，没有转速上限，也没有 10° 顿挫感，甩枪和躲弹极快。
+- **不会倒车**：鼠标在坦克 **60px 内**原地 360° 瞄准不动；拉到 **60px 外**立刻转头往前开。
+- **贴墙不卡炮管**：贴着墙转鼠标时，车体会顺着前后平滑推离墙面，不会卡死转不动。
+- **准星**：一直只有黑色小圆圈 + 十字准星。
+
+### 2. 新版模式（原版设置里可选，`settingsUseNewMouseControl = true`）
+- **按键盘转速慢慢转**：把鼠标“翻译”成按左右键，最高 **10°/帧**（转 180° 大约要 0.7 秒），且角度按 10° 一格对齐；**更公平**（不会像经典鼠标那样比键盘玩家转得快一大截）。
+- **必须先转过头才走**：车头和光标夹角转进 **±45° 以内**才给油门。
+- **60~120px 智能倒车**：鼠标在车尾 **60~120px** 之间时会直接倒车，避免原地掉头；拉到 **120px 外**小圆圈变红，才强制掉头往前追。
+
+**一句话总结**：
+- 想找回 **4399 一进去就能 360° 瞬转甩枪**的原生手感 → 用 **「经典」**（默认）。
+- 想和键盘玩家保持**同样 10°/帧 转向速度**、还要近距离自动倒车 → 用 **「新版」**。
+
+## User #136 (2026-12-08T16:16:21Z)
+
+我要用别的ai帮你审计一下代码，主要是为了看看哪里还没有对齐原版4399的代码，以及有没有问题，把原版反编译出来的明文代码也上传，然后给出最简单的提示词给我
