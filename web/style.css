@@ -120,6 +120,10 @@ body.force-landscape .app-viewport {
   pointer-events: auto;
 }
 
+.game-canvas.mouse-reticle-active {
+  cursor: none;
+}
+
 .toast-banner {
   position: fixed;
   top: max(12px, env(safe-area-inset-top));

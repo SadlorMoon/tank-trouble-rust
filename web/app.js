@@ -20,6 +20,7 @@ import {
 } from './js/hud_renderer.js';
 import { ModManager } from './js/mods.js';
 import { MapEditor } from './js/map_editor.js';
+import { MouseControl4399 } from './js/mouse_control.js';
 
 const STEP_MS = 40.0; // Authentic 4399 25Hz fixed simulation tick
 const PACING_ORDER = ['auto', '120', '90', '60', '25'];
@@ -206,6 +207,13 @@ class WasmBridge {
   localStep(p0Byte, p1Byte) {
     if (!this.has('local_step')) return 0;
     return this.exports.local_step(p0Byte & 0xff, p1Byte & 0xff);
+  }
+
+  localStep3p(p0Byte, p1Byte, p2Byte) {
+    if (this.has('local_step_3p')) {
+      return this.exports.local_step_3p(p0Byte & 0xff, p1Byte & 0xff, p2Byte & 0xff);
+    }
+    return this.localStep(p0Byte, p1Byte);
   }
 
   localRestartRound() {
@@ -1149,6 +1157,10 @@ class Tank4399App {
       (msg, style, ms) => this.showToast(msg, style, ms),
       () => this.closeMenu()
     );
+    this.mouse = new MouseControl4399(this.dom.canvas, {
+      isModalOpen: () => this.menuOpen || Boolean(this.mapEditor && this.mapEditor.isOpen),
+      getLayout: () => this.renderer.lastLayout || null,
+    });
 
     // Active gameplay engine mode: 'local' (0), 'online' (1), 'replay' (2)
     this.activeTab = 'local';
@@ -1261,6 +1273,7 @@ class Tank4399App {
       btnLocalRestart: byId('btnLocalRestart'),
       btnLocalBrawl: byId('btnLocalBrawl'),
       btnToggleLabels: byId('btnToggleLabels'),
+      btnMouseToggle: byId('btnMouseToggle'),
       btnTouchToggle: byId('btnTouchToggle'),
       btnEditTouch: byId('btnEditTouch'),
       btnMute: byId('btnMute'),
@@ -2307,6 +2320,22 @@ class Tank4399App {
       this.toggleLabels();
     });
 
+    // Authentic 4399 Mouse Control toggle (P1 / local player; P3 auto-enabled in 3p_local)
+    this._syncMouseToggleButton();
+    this.dom.btnMouseToggle?.addEventListener('click', () => {
+      this.audio.unlock();
+      this.audio.playUiClick();
+      const enabled = this.mouse.toggleP1Enabled();
+      this._syncMouseToggleButton();
+      this.showToast(
+        enabled
+          ? '4399 原版鼠标操控已开启（60px死区 · 120px智能倒车 · 左键开火）'
+          : '已关闭鼠标操控',
+        enabled ? 'ok' : '',
+        2200
+      );
+    });
+
     this.dom.btnToggleTrails?.addEventListener('click', () => {
       this.audio.unlock();
       this.audio.playUiClick();
@@ -2818,6 +2847,44 @@ class Tank4399App {
     return Number(this.dom.netRole.value) === 3 || (this.netJoined && this.netYourSlot === null);
   }
 
+  _activeMouseSlot() {
+    if (!this.mouse) return null;
+    if (this.activeTab === 'local') {
+      if (this.localPreset === '3p_local') return 2;
+      if (this.localPreset !== '3laika' && this.mouse.p1Enabled) return 0;
+      return null;
+    }
+    if (this.activeTab === 'online') {
+      if (this.netConnected && this.netJoined && this.netYourSlot !== null && this.mouse.p1Enabled) {
+        return this.netYourSlot;
+      }
+      return null;
+    }
+    if (this.activeTab === 'replay') {
+      if (this.replayInfo?.loaded && this.replayInfo.takeover && this.mouse.p1Enabled) {
+        return Number(this.replayInfo.takeover_slot) || 0;
+      }
+      return null;
+    }
+    return null;
+  }
+
+  _syncMouseToggleButton() {
+    const btn = this.dom.btnMouseToggle;
+    if (!btn || !this.mouse) return;
+    const is3p = this.activeTab === 'local' && this.localPreset === '3p_local';
+    if (is3p) {
+      btn.textContent = '鼠标:P3';
+      btn.classList.add('active');
+      btn.setAttribute('aria-pressed', 'true');
+    } else {
+      const on = Boolean(this.mouse.p1Enabled);
+      btn.textContent = on ? '鼠标:开' : '鼠标:关';
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+  }
+
   _defaultLabelModeForContext() {
     if (this.activeTab === 'replay') return 'translucent';
     if (this.activeTab === 'online') return 'translucent';
@@ -3080,6 +3147,9 @@ class Tank4399App {
     let team2v2 = 0;
     if (preset === '2p_local') {
       tankCount = 2;
+      aiMask = 0;
+    } else if (preset === '3p_local') {
+      tankCount = 3;
       aiMask = 0;
     } else if (preset === '1p_2laika') {
       tankCount = 3;
@@ -3894,12 +3964,21 @@ class Tank4399App {
         this.logicAccumMs += dtMs;
         let stepped = false;
         let guard = 0;
+        this._syncMouseToggleButton();
         while (this.logicAccumMs >= STEP_MS && guard < 4) {
           this.logicAccumMs -= STEP_MS;
-          const allowArrowsForP1 = this.localPreset !== '2p_local';
-          const p0 = this.localPreset === '3laika' ? 0 : this.input.sampleP1(allowArrowsForP1, this.latestSnap, 0);
-          const p1 = this.localPreset === '2p_local' ? this.input.sampleP2() : 0;
-          this.wasm.localStep(p0, p1);
+          const is2p = this.localPreset === '2p_local';
+          const is3p = this.localPreset === '3p_local';
+          const allowArrowsForP1 = !is2p && !is3p;
+          let p0 = this.localPreset === '3laika' ? 0 : this.input.sampleP1(allowArrowsForP1, this.latestSnap, 0);
+          const p1 = is2p || is3p ? this.input.sampleP2() : 0;
+          let p2 = 0;
+          if (is3p) {
+            p2 = this.mouse.sampleSlot(this.latestSnap, 2, this.renderer.lastLayout);
+          } else if (this.localPreset !== '3laika' && this.mouse.p1Enabled) {
+            p0 |= this.mouse.sampleSlot(this.latestSnap, 0, this.renderer.lastLayout);
+          }
+          this.wasm.localStep3p(p0, p1, p2);
           this.tickTimestamps.push(now);
           stepped = true;
           guard++;
@@ -3911,7 +3990,10 @@ class Tank4399App {
       } else if (this.activeTab === 'online') {
         // Send local player's 5-key input at 25Hz (or immediately on change) while connected
         if (this.netConnected && this.netJoined && this.netYourSlot !== null) {
-          const inp = this.input.sampleP1(true, this.latestSnap, this.netYourSlot);
+          let inp = this.input.sampleP1(true, this.latestSnap, this.netYourSlot);
+          if (this.mouse.p1Enabled) {
+            inp |= this.mouse.sampleSlot(this.latestSnap, this.netYourSlot, this.renderer.lastLayout);
+          }
           if (inp !== this.netLastInputByte || now - this.netLastInputSentAt >= STEP_MS) {
             this.netLastInputByte = inp;
             this.netLastInputSentAt = now;
@@ -3933,7 +4015,10 @@ class Tank4399App {
             while (this.logicAccumMs >= STEP_MS && guard < 6) {
               this.logicAccumMs -= STEP_MS;
               const takeoverSlot = Number(this.replayInfo.takeover_slot) || 0;
-              const inp = isTakeover ? this.input.sampleP1(true, this.latestSnap, takeoverSlot) : 0;
+              let inp = isTakeover ? this.input.sampleP1(true, this.latestSnap, takeoverSlot) : 0;
+              if (isTakeover && this.mouse.p1Enabled) {
+                inp |= this.mouse.sampleSlot(this.latestSnap, takeoverSlot, this.renderer.lastLayout);
+              }
               const res = this.wasm.replayStep(inp);
               this.tickTimestamps.push(now);
               stepped = true;
@@ -3992,10 +4077,14 @@ class Tank4399App {
             ? '点击右侧“菜单”选择精选斗蛐蛐录像，或直接拖入 .ttrep 文件'
             : '正在初始化 Pure 4399 战场...';
 
+      const activeMouseSlot = this._activeMouseSlot();
+      this.mouse.syncCanvasCursor(activeMouseSlot !== null);
       this._updateHudStrip(this.latestSnap, now);
       this.renderer.render(this.latestSnap, alpha, modeLabel, emptyMsg, {
         overlay: this.spectator,
         hudController: this.hud,
+        mouseControl: this.mouse,
+        mouseSlot: activeMouseSlot,
         labelMode: this.labelMode,
         showTrails: this.showTrails,
         replayDockVisible: this.activeTab === 'replay',

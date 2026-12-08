@@ -1478,6 +1478,7 @@ export class Renderer4399 {
 
     const replayDockVisible = Boolean(spectatorCtx && spectatorCtx.replayDockVisible);
     const layout = this._computeLayout(snap, replayDockVisible);
+    this.lastLayout = layout;
     this._ensureArenaCache(snap, layout);
 
     // Physical-pixel snapped shake matching Desktop vfx.rs:850-856 (zero sub-pixel drift!)
@@ -1708,6 +1709,28 @@ export class Renderer4399 {
     // 15.2. Optional Collision Probe dots (P hotkey, matching Desktop render.rs:1048-1054)
     if (this.showProbes) {
       this._drawTankProbes(ctx, tanks, tankPoses, toroByOwner, ox, oy, unit, viewScale);
+    }
+
+    // 15.3. Authentic 4399 Mouse Control Reticle (scopeCross + 60px tethered scopeCircle)
+    if (
+      spectatorCtx &&
+      spectatorCtx.mouseControl &&
+      spectatorCtx.mouseSlot !== null &&
+      spectatorCtx.mouseSlot !== undefined
+    ) {
+      const mSlot = spectatorCtx.mouseSlot;
+      const mTeam = resolveEffectiveTeamId(snap, mSlot);
+      const mName = getSlotName(snap, mSlot);
+      const mColor = getTeamColors(mSlot, aiMask, isTeam2v2, mTeam, mName).badge;
+      spectatorCtx.mouseControl.drawScope(
+        ctx,
+        snap,
+        layout,
+        tankPoses,
+        mSlot,
+        mColor,
+        this.sprites
+      );
     }
 
     // 15.5. World-scaled overhead tank labels (L cycles 透标 -> 精简 -> 关)
@@ -2019,6 +2042,8 @@ export class HudController {
         modeTag = '在线联机';
       } else if (ctxState.localPreset === '2p_local') {
         modeTag = '双人同屏';
+      } else if (ctxState.localPreset === '3p_local') {
+        modeTag = '3人同屏(含鼠标)';
       } else if (ctxState.localPreset === '4p_large') {
         modeTag = '4P大迷宫';
       } else {

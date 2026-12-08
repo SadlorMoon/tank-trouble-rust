@@ -99,6 +99,11 @@ pub extern "C" fn local_step(p0_input: u8, p1_input: u8) -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn local_step_3p(p0_input: u8, p1_input: u8, p2_input: u8) -> u32 {
+    with_engine(|e| e.local_step_3p(p0_input, p1_input, p2_input))
+}
+
+#[no_mangle]
 pub extern "C" fn local_restart_round() -> u32 {
     with_engine(|e| e.local_restart_round())
 }

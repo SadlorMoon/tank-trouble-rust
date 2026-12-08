@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 5337 条步骤事件）
-> 完整无截断渲染：132 轮用户输入，951 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 5435 条步骤事件）
+> 完整无截断渲染：133 轮用户输入，963 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -7548,7 +7548,7 @@ JS 我只做了函数引用扫描，没发现死函数，但那个扫描不完�
 | **明文密码[REDACTED]ACTED] | **0 泄漏** | 跨全部历史 blob 精确匹配结果为 **0**；此前入库的对话日志里原本就已脱敏为 `[REDACTED]ACTED]`。 |
 | **GitHub / 云厂商 / AI API Token**（`ghp_`、`github_pat_`、`AIza`、`AKIA`、`sk-` 等） | **0 泄漏** | 全部历史提交均为 **0**。 |
 | **服务器公网 IP / 局域网 IP**（`[SERVER_IP]`、`[LAN_IP]`） | **0 泄漏** | **从未**出现在任何已推送的历史提交中。 |
-| **旧隧道域名**（`[SSH_TUNNEL_HOST]`）与本机路径 | **仅在历史对话记录中出现过** | 出现在旧提交的 `docs/CONVERSATION_PURE_4399.md` 与 `transcript_pure_4399.jsonl` 里（无密码[REDACTED]ACTED]，只是纯域名与路径文本）；刚才更新的脱敏脚本已经把最新工作区里的这些域名、IP 和路径全部替换干净了。 |
+| **旧隧道域名**（`[SSH_TUNNEL_HOST]`）与本机路径 | **仅在历史对话记录中出现过** | 出现在旧提交的 `docs/CONVERSATION_PURE_4399.md` 与 `transcript_pure_4399.jsonl` 里（无密码[REDACTED]，只是纯域名与路径文本）；刚才更新的脱敏脚本已经把最新工作区里的这些域名、IP 和路径全部替换干净了。 |
 
 ### 小结
 - **账号密码[REDACTED] 私钥、Token 全部安全，不需要换密码[REDACTED]ACTED]。**
@@ -8254,3 +8254,89 @@ Release 版 `tank_server` 与 `tank_desktop` 均已零警告编出，本地服�
 ### Assistant #951 (2026-12-08T14:55:29Z)
 
 全工作区测试（含 3 组蛮牛新单测与全部 `golden_4399` 确定性测试）**0 警告 100% 通过**，`web/tank_wasm.wasm` 与 Release 产物均已更新。现在同步主会话日志并推送至 `origin/main`。
+
+### Assistant #952 (2026-12-08T14:56:04Z)
+
+蛮牛三项升级已全部完成、全工作区测试通过、WASM 与 Release 产物重编完毕，并已推送至 `origin/main`（提交 `feae265`）：
+
+### 具体改动
+1. **彻底修复冲锋撞墙回弹闪现**（[tank.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/tank.rs#L739-L756)）
+   - `Tank::advance_charge` 每 tick 刷新 `self.movement_origin = self.pose`，冲锋中途撞墙后只回退本步并贴墙稳停，不再瞬移回冲锋起点。
+2. **蛮牛冲锋扫掠撞击击毁敌车**（[equipment.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/equipment.rs#L353-L441)、[special.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/special.rs#L1206-L1225)、[battle.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/battle.rs#L1357-L1376)）
+   - 冲锋期间沿本 tick 位移到车头牛角的扫掠路径检测敌方坦克（命中半径 `0.38 * scale`），直接撞毁敌人并触发 `SimEvent::Kill { weapon: KillWeapon::ElToro }`（击杀播报显示 `蛮牛`、正常记分与爆炸特效）。
+   - 同时具备**队伍防误伤保护**（不撞死同队队友）与**墙体遮挡校验**（绝不隔墙穿杀）。
+3. **加大牛角反弹子弹面积覆盖整个车头**（[equipment.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/equipment.rs#L11-L18) & [L507-L518](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/equipment.rs#L507-L518)）
+   - 车头防弹胶囊半宽扩展至 `4.4/16 * scale`（完整覆盖车体半宽 `0.168 * scale` 及左右前履带角），厚度按迷宫尺寸等比缩放至 `(0.14 * scale).max(5.0)`，正面迎来的普通弹（含打向左右前角的斜射）全部按车头法线干脆弹回（上限仍为 5 发）。
+
+### 验证与同步
+- `cargo test --workspace --all-targets`：**0 警告、100% 通过**（新增 3 组蛮牛专项单测：`toro_charge_stops_at_wall_without_snapping_back_to_start`、`toro_charge_rams_enemy_and_respects_teams_and_walls`、`toro_wide_front_shield_deflects_corner_bullets_across_entire_front_hull`，以及全部 `golden_4399` 确定性测试通过）。
+- 已重编更新 [web/tank_wasm.wasm](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/tank_wasm.wasm) 以及 Release 版 `tank_desktop.exe`、`tank_server.exe`、`tank_arena.exe`。
+- 已同步主会话日志（0 敏感泄露）并随 `feae265` 推送。
+
+现在直接开一局试一下蛮牛，冲锋贴墙不瞬移、正面覆盖整个车头弹炮弹、直接撞穿敌车触发击杀播报，手感会爽很多！
+
+## User #133 (2026-12-08T15:20:33Z)
+
+还有原版的鼠标操作是怎么实现的，现在也加入，和原版一样
+
+### Assistant #953 (2026-12-08T15:20:33Z)
+
+好！原版 4399 鼠标操控的完整源码就在刚才抓下来的 `GameTank.swf` 和 `rCMissile` 里（包含原版“经典鼠标模式”与“新版鼠标模式”、`scopeCross` / `scopeCircle` 准星显示，以及鼠标操控遥控导弹）。我现在逐行拆出原版公式，并核对当前网页端与键鼠输入层的接入位置，直接 1:1 复刻进来！
+
+### Assistant #954 (2026-12-08T15:22:06Z)
+
+原版 `GameTank.swf` 与 `rCMissile` 的鼠标算法已完整拆出（100% 复刻原版 4399 规则）：
+- **60 像素原地瞄准死区**：鼠标距坦克 `≤ 60` 时只原地转向、不前进；
+- **60–120 智能倒车区间**：鼠标在车尾 `90°–270°` 方向且距离 `< 120` 时自动倒车贴近，不强行原地掉头 180°；
+- **`> 120` 前进追随区**：距离超过 `120` 时自动掉头全速正向开向光标；
+- **精确 10° 量化转向 + 45° 油门锥角 + 左键开火 + 遥控导弹鼠标引导**；
+- **原版双准星**：`scopeCross`（光标十字准星）+ `scopeCircle`（60 像素拴绳准星圆环，超 120 像素切换外圈前进态，游戏内自动隐藏系统鼠标光标）。
+
+我同时接入**两种玩法入口**：
+1. 右侧栏一键 **「鼠标:关 / 鼠标:开」**：单人 1v1 / 联机 / 乱斗 / 残局接管随时可用原版鼠标操控己方坦克；
+2. 菜单新增 **「三人同屏 (WASD + 方向键 + 鼠标)」**（`3p_local`），完美还原原版 4399 P3 鼠标同屏三人对战！
+
+现在开始落代码并重编 `web/tank_wasm.wasm`。
+
+### Assistant #955 (2026-12-08T15:24:28Z)
+
+JS 语法检查与 `tank_wasm` 单测全部通过，正在完成 `web/tank_wasm.wasm` 打包，随后做一次实机浏览器鼠标操控验证并推送。
+
+### Assistant #956 (2026-12-08T15:24:35Z)
+
+`web/tank_wasm.wasm` 已零警告重编完成。现启动本地服务并在内置浏览器里实测 **P1 鼠标操控（双准星 + 转向/移动/左键开火）** 与 **三人同屏 P3 鼠标操控**。
+
+### Assistant #957 (2026-12-08T15:24:57Z)
+
+浏览器正在实测 4399 原版鼠标操控与三人同屏 P3 模式，等待结果回传。
+
+### Assistant #958 (2026-12-08T15:35:39Z)
+
+浏览器实测抓出了一个非常痛快的真 Bug：`this.mouse` 构造时传了 `this.dom.canvas`（实际字段名大概率是 `gameCanvas`），导致鼠标事件没绑上，顺带还发现 `3p_local` 顶部模式胶囊没配文案，以及原版皮肤包里竟然本来就有 `scope_cross.png`、`scope_circle.png`、`scope_circle_active.png` 三张原版准星贴图！
+
+我现在立刻核对并一次性修好：修准 canvas 引用、直接优先用原版 4399 准星贴图（矢量兜底）、补齐 `3p_local` 标题胶囊，再让浏览器复核一遍！
+
+### Assistant #959 (2026-12-08T15:36:02Z)
+
+找到罪魁祸首了——非常经典的一字之差：
+`MapEditor` 的布尔属性叫 `isOpen`，而 `open()` 是打开弹窗的**方法**！所以 `Boolean(this.mapEditor.open)` 永远为 `true`，导致 `isModalOpen()` 一直以为弹窗开着，把鼠标输入和准星绘制全拦截了！
+
+我现在把这处改成 `this.mapEditor.isOpen`，同时顺手补齐：
+1. `3p_local` 左上角模式标签显示为 `3人同屏(含鼠标)`；
+2. `scopeCross` / `scopeCircle` 优先渲染皮肤包里原版的 `effects/scope_cross.png`、`effects/scope_circle.png`、`effects/scope_circle_active.png` 贴图（矢量模式自动兜底）。
+
+### Assistant #960 (2026-12-08T15:36:53Z)
+
+修复已就位并通过 `node --check`，已让浏览器重载复核 P1 鼠标操控、原版双准星贴图与三人同屏 P3 鼠标操控，等待回传。
+
+### Assistant #961 (2026-12-08T15:38:38Z)
+
+鼠标操控、转向、移动、左键开火和三人同屏 P3 功能已全部实测通过！浏览器顺手抓到最后一处贴图坐标小问题：`sprites.drawSprite` 需要先 `ctx.translate` 到准星坐标再绘制，所以准星贴图画在了 `(0, 0)`。我立刻核对 `drawSprite` 签名修正，再复核截图确认完美！
+
+### Assistant #962 (2026-12-08T15:39:05Z)
+
+已修正 `drawSprite(ctx, sprite, ox, oy, x, y, 0, 1.0, viewScale, 1.0)` 参数顺序，正在让浏览器截一张最终确认图。
+
+### Assistant #963 (2026-12-08T15:39:47Z)
+
+最终截图验收完美通过！原版 `scope_cross.png` 细十字准星精准落在光标处，原版红圈 `scope_circle_active.png` 精准拴在坦克前 `60px` 处，转向/驱动/左键开火及三人同屏 `鼠标:P3` 均 0 报错通过。现在同步主会话日志并推送至 `origin/main`。

@@ -149,6 +149,10 @@ impl Engine {
     }
 
     pub fn local_step(&mut self, p0_input: u8, p1_input: u8) -> u32 {
+        self.local_step_3p(p0_input, p1_input, 0)
+    }
+
+    pub fn local_step_3p(&mut self, p0_input: u8, p1_input: u8, p2_input: u8) -> u32 {
         let Some(local) = self.local.as_mut() else {
             return 0;
         };
@@ -171,6 +175,8 @@ impl Engine {
                 decode_input_byte(p0_input)
             } else if id == 1 {
                 decode_input_byte(p1_input)
+            } else if id == 2 {
+                decode_input_byte(p2_input)
             } else {
                 TankInput::default()
             };
