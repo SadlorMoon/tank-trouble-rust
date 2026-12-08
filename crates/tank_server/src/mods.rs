@@ -3,7 +3,6 @@
 //! Supported layout under `<repo_or_exe_root>/mods/`:
 //! - `mods/skins/<id>/pack.json` (+ `manifest.json` + PNG/WebP sprites)
 //! - `mods/sounds/<id>/pack.json` (+ `manifest.json` + WAV/OGG/MP3 clips)
-//! - `mods/maps/<id>/map.json` (custom maze passages, spawns, and no-crate cells)
 //! - `mods/vfx/<id>/vfx.json` (declarative VFX color/scale overrides)
 //! - `mods/bots/<id>/bot.json` (host-private subprocess bots; NEVER served over HTTP)
 
@@ -19,9 +18,7 @@ use crate::telemetry::push_json_escaped;
 pub const BUILTIN_PACK_ID: &str = "4399_original";
 pub const BUILTIN_VFX_ID: &str = "classic";
 pub const MAX_MOD_ID_LEN: usize = 64;
-pub const MIN_MAP_DIM: u32 = 2;
-pub const MAX_MAP_DIM: u32 = 32;
-pub const MAX_MOD_JSON_BYTES: u64 = 1024 * 1024; // 1 MiB safety limit for metadata/map JSON
+pub const MAX_MOD_JSON_BYTES: u64 = 1024 * 1024; // 1 MiB safety limit for metadata JSON
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModPackEntry {
@@ -32,20 +29,6 @@ pub struct ModPackEntry {
     pub description: String,
     pub builtin: bool,
     pub base_url: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MapModEntry {
-    pub id: String,
-    pub name: String,
-    pub author: String,
-    pub version: String,
-    pub description: String,
-    pub builtin: bool,
-    pub base_url: String,
-    pub width: u32,
-    pub height: u32,
-    pub url: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,16 +72,8 @@ pub struct BotModEntry {
 pub struct ModsCatalog {
     pub skins: Vec<ModPackEntry>,
     pub sounds: Vec<ModPackEntry>,
-    pub maps: Vec<MapModEntry>,
     pub vfx: Vec<VfxModEntry>,
     pub bots: Vec<BotModEntry>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MapLoadError {
-    Forbidden,
-    NotFound,
-    Invalid(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,13 +129,10 @@ pub fn scan_mods(repo_root: &Path) -> ModsCatalog {
         url: String::new(),
     }];
 
-    let mut maps = Vec::new();
-
     if let Ok(mods_root) = fs::canonicalize(repo_root.join("mods")) {
         if mods_root.is_dir() {
             skins.extend(scan_pack_kind(&mods_root, "skins"));
             sounds.extend(scan_pack_kind(&mods_root, "sounds"));
-            maps.extend(scan_maps(&mods_root));
             vfx.extend(scan_vfx(&mods_root));
         }
     }
@@ -184,7 +156,6 @@ pub fn scan_mods(repo_root: &Path) -> ModsCatalog {
     ModsCatalog {
         skins,
         sounds,
-        maps,
         vfx,
         bots,
     }
@@ -207,27 +178,6 @@ pub fn mods_catalog_json(repo_root: &Path) -> String {
             out.push(',');
         }
         push_pack_entry_json(&mut out, item);
-    }
-    out.push_str("],\"maps\":[");
-    for (idx, item) in catalog.maps.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"id\":");
-        push_json_escaped(&mut out, &item.id);
-        out.push_str(",\"name\":");
-        push_json_escaped(&mut out, &item.name);
-        out.push_str(",\"author\":");
-        push_json_escaped(&mut out, &item.author);
-        out.push_str(",\"version\":");
-        push_json_escaped(&mut out, &item.version);
-        out.push_str(",\"description\":");
-        push_json_escaped(&mut out, &item.description);
-        let _ = write!(out, ",\"builtin\":{},\"base_url\":", item.builtin);
-        push_json_escaped(&mut out, &item.base_url);
-        let _ = write!(out, ",\"width\":{},\"height\":{},\"url\":", item.width, item.height);
-        push_json_escaped(&mut out, &item.url);
-        out.push('}');
     }
     out.push_str("],\"vfx\":[");
     for (idx, item) in catalog.vfx.iter().enumerate() {
@@ -355,49 +305,6 @@ pub fn discover_community_bots(repo_root: &Path) -> Vec<CommunityBotMod> {
     out
 }
 
-/// Loads and validates `mods/maps/<id>/map.json` for `GET /api/mods/maps/<id>`.
-pub fn load_validated_map_json(repo_root: &Path, id: &str) -> Result<String, MapLoadError> {
-    if !is_valid_mod_id(id) {
-        return Err(MapLoadError::Forbidden);
-    }
-    let Ok(mods_root) = fs::canonicalize(repo_root.join("mods")) else {
-        return Err(MapLoadError::NotFound);
-    };
-    let maps_root = mods_root.join("maps");
-    let Ok(maps_root_canon) = fs::canonicalize(&maps_root) else {
-        return Err(MapLoadError::NotFound);
-    };
-    if !maps_root_canon.starts_with(&mods_root) || !maps_root_canon.is_dir() {
-        return Err(MapLoadError::Forbidden);
-    }
-    let mod_dir = maps_root_canon.join(id);
-    let Ok(mod_dir_canon) = fs::canonicalize(&mod_dir) else {
-        return Err(MapLoadError::NotFound);
-    };
-    if !mod_dir_canon.starts_with(&maps_root_canon) || !mod_dir_canon.is_dir() {
-        return Err(MapLoadError::Forbidden);
-    }
-
-    let map_path = mod_dir_canon.join("map.json");
-    let Ok(map_canon) = fs::canonicalize(&map_path) else {
-        return Err(MapLoadError::NotFound);
-    };
-    if !map_canon.starts_with(&mod_dir_canon) || !map_canon.is_file() {
-        return Err(MapLoadError::Forbidden);
-    }
-    let Ok(meta) = fs::metadata(&map_canon) else {
-        return Err(MapLoadError::NotFound);
-    };
-    if meta.len() > MAX_MOD_JSON_BYTES {
-        return Err(MapLoadError::Invalid("map.json exceeds size limit".to_string()));
-    }
-    let raw = fs::read_to_string(&map_canon).map_err(|_| MapLoadError::NotFound)?;
-    let val: Value =
-        serde_json::from_str(&raw).map_err(|e| MapLoadError::Invalid(format!("invalid JSON: {e}")))?;
-    validate_map_value(&val).map_err(MapLoadError::Invalid)?;
-    Ok(raw)
-}
-
 /// Resolves an HTTP path `/mods/<kind>/<id>/<relpath>` to a verified regular file
 /// strictly inside the canonicalized `<repo_root>/mods/<kind>/<id>/` directory.
 ///
@@ -430,7 +337,7 @@ pub fn resolve_mod_asset_path(
     if kind == "bots" || kind.starts_with('_') || kind.starts_with('.') {
         return Err(ModAssetError::Forbidden);
     }
-    if !matches!(kind, "skins" | "sounds" | "vfx" | "maps") {
+    if !matches!(kind, "skins" | "sounds" | "vfx") {
         return Err(ModAssetError::NotFound);
     }
     if !is_valid_mod_id(id) {
@@ -478,96 +385,6 @@ pub fn resolve_mod_asset_path(
     Ok(resolved)
 }
 
-/// Validates a custom map JSON object (`width`, `height`, `passages`, optional `spawns` & `no_crate_cells`).
-pub fn validate_map_value(val: &Value) -> Result<(u32, u32), String> {
-    let Some(obj) = val.as_object() else {
-        return Err("map.json root must be a JSON object".to_string());
-    };
-    let width = obj
-        .get("width")
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .ok_or_else(|| "missing or invalid integer 'width'".to_string())?;
-    let height = obj
-        .get("height")
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .ok_or_else(|| "missing or invalid integer 'height'".to_string())?;
-    if !(MIN_MAP_DIM..=MAX_MAP_DIM).contains(&width) || !(MIN_MAP_DIM..=MAX_MAP_DIM).contains(&height) {
-        return Err(format!(
-            "map dimensions {width}x{height} out of supported range {MIN_MAP_DIM}..={MAX_MAP_DIM}"
-        ));
-    }
-
-    let passages = obj
-        .get("passages")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "missing 'passages' array".to_string())?;
-    if passages.is_empty() {
-        return Err("'passages' must contain at least one passage".to_string());
-    }
-    let max_passages = (width as usize) * (height as usize) * 4;
-    if passages.len() > max_passages {
-        return Err("too many passages".to_string());
-    }
-    for (idx, item) in passages.iter().enumerate() {
-        let Some(arr) = item.as_array() else {
-            return Err(format!("passage[{idx}] must be a 4-element array"));
-        };
-        if arr.len() != 4 {
-            return Err(format!("passage[{idx}] must have exactly 4 coordinates"));
-        }
-        let coords: Option<[u32; 4]> = (0..4)
-            .map(|i| arr[i].as_u64().and_then(|v| u32::try_from(v).ok()))
-            .collect::<Option<Vec<u32>>>()
-            .and_then(|v| v.try_into().ok());
-        let Some([x1, y1, x2, y2]) = coords else {
-            return Err(format!("passage[{idx}] coordinates must be non-negative integers"));
-        };
-        if x1 >= width || x2 >= width || y1 >= height || y2 >= height {
-            return Err(format!(
-                "passage[{idx}] ([{x1},{y1},{x2},{y2}]) is out of bounds for {width}x{height}"
-            ));
-        }
-        if x1.abs_diff(x2) + y1.abs_diff(y2) != 1 {
-            return Err(format!(
-                "passage[{idx}] ([{x1},{y1}] -> [{x2},{y2}]) must connect orthogonally adjacent cells"
-            ));
-        }
-    }
-
-    for field in ["spawns", "no_crate_cells"] {
-        if let Some(cell_val) = obj.get(field) {
-            if cell_val.is_null() {
-                continue;
-            }
-            let Some(cells) = cell_val.as_array() else {
-                return Err(format!("'{field}' must be an array of [x, y] pairs"));
-            };
-            for (idx, cell) in cells.iter().enumerate() {
-                let Some(pair) = cell.as_array() else {
-                    return Err(format!("{field}[{idx}] must be an [x, y] pair"));
-                };
-                if pair.len() != 2 {
-                    return Err(format!("{field}[{idx}] must have 2 elements"));
-                }
-                let x = pair[0].as_u64().and_then(|v| u32::try_from(v).ok());
-                let y = pair[1].as_u64().and_then(|v| u32::try_from(v).ok());
-                match (x, y) {
-                    (Some(cx), Some(cy)) if cx < width && cy < height => {}
-                    _ => {
-                        return Err(format!(
-                            "{field}[{idx}] out of bounds for {width}x{height}"
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    Ok((width, height))
-}
-
 fn scan_pack_kind(mods_root: &Path, kind: &str) -> Vec<ModPackEntry> {
     let kind_dir = mods_root.join(kind);
     let Ok(kind_canon) = fs::canonicalize(&kind_dir) else {
@@ -598,46 +415,6 @@ fn scan_pack_kind(mods_root: &Path, kind: &str) -> Vec<ModPackEntry> {
             description,
             builtin: false,
             base_url,
-        });
-    }
-    out.sort_by(|a, b| a.id.cmp(&b.id));
-    out
-}
-
-fn scan_maps(mods_root: &Path) -> Vec<MapModEntry> {
-    let kind_dir = mods_root.join("maps");
-    let Ok(kind_canon) = fs::canonicalize(&kind_dir) else {
-        return Vec::new();
-    };
-    if !kind_canon.starts_with(mods_root) || !kind_canon.is_dir() {
-        return Vec::new();
-    }
-
-    let mut out = Vec::new();
-    for (id, mod_dir) in list_valid_mod_subdirs(mods_root, &kind_canon) {
-        let Some(val) = read_mod_json(&mod_dir, "map.json") else {
-            continue;
-        };
-        let Ok((width, height)) = validate_map_value(&val) else {
-            continue;
-        };
-        let Some(obj) = val.as_object() else {
-            continue;
-        };
-        let (name, author, version, description) = extract_common_meta(obj, &id);
-        let base_url = format!("/mods/maps/{id}");
-        let url = format!("/api/mods/maps/{id}");
-        out.push(MapModEntry {
-            id,
-            name,
-            author,
-            version,
-            description,
-            builtin: false,
-            base_url,
-            width,
-            height,
-            url,
         });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -837,7 +614,6 @@ fn looks_like_script_or_relpath(arg: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::VecDeque;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn make_temp_root(tag: &str) -> PathBuf {
@@ -882,7 +658,6 @@ mod tests {
         assert_eq!(catalog.vfx.len(), 1);
         assert_eq!(catalog.vfx[0].id, "classic");
         assert!(catalog.vfx[0].builtin);
-        assert!(catalog.maps.is_empty());
         assert_eq!(catalog.bots.len(), 5);
         let _ = fs::remove_dir_all(&root);
     }
@@ -893,18 +668,12 @@ mod tests {
         let catalog = scan_mods(&repo_root);
 
         assert!(
-            catalog.maps.iter().any(|m| m.id == "crossroads" && m.width == 7 && m.height == 5),
-            "expected crossroads 7x5 map in {:?}",
-            catalog.maps
-        );
-        assert!(
             catalog.vfx.iter().any(|v| v.id == "neon_arcade" && !v.builtin),
             "expected neon_arcade VFX in {:?}",
             catalog.vfx
         );
         assert!(!catalog.skins.iter().any(|s| s.id.starts_with('_')));
         assert!(!catalog.sounds.iter().any(|s| s.id.starts_with('_')));
-        assert!(!catalog.maps.iter().any(|m| m.id.starts_with('_')));
         assert!(!catalog.vfx.iter().any(|v| v.id.starts_with('_')));
         assert!(!catalog.bots.iter().any(|b| b.id.starts_with('_')));
 
@@ -913,47 +682,8 @@ mod tests {
         let parsed: Value = serde_json::from_str(&json_str).expect("valid /api/mods JSON");
         assert!(parsed.get("skins").and_then(Value::as_array).is_some());
         assert!(parsed.get("sounds").and_then(Value::as_array).is_some());
-        assert!(parsed.get("maps").and_then(Value::as_array).is_some());
         assert!(parsed.get("vfx").and_then(Value::as_array).is_some());
         assert!(parsed.get("bots").and_then(Value::as_array).is_some());
-    }
-
-    #[test]
-    fn crossroads_map_is_valid_and_fully_connected() {
-        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let raw = load_validated_map_json(&repo_root, "crossroads").expect("load crossroads map");
-        let val: Value = serde_json::from_str(&raw).expect("parse crossroads json");
-        let (w, h) = validate_map_value(&val).expect("validate crossroads map");
-        assert_eq!((w, h), (7, 5));
-
-        // BFS check that all 35 cells are connected.
-        let mut adj = vec![Vec::<usize>::new(); (w * h) as usize];
-        for p in val["passages"].as_array().unwrap() {
-            let x1 = p[0].as_u64().unwrap() as usize;
-            let y1 = p[1].as_u64().unwrap() as usize;
-            let x2 = p[2].as_u64().unwrap() as usize;
-            let y2 = p[3].as_u64().unwrap() as usize;
-            let a = y1 * w as usize + x1;
-            let b = y2 * w as usize + x2;
-            adj[a].push(b);
-            adj[b].push(a);
-        }
-        let mut seen = vec![false; (w * h) as usize];
-        let mut q = VecDeque::new();
-        seen[0] = true;
-        q.push_back(0usize);
-        while let Some(u) = q.pop_front() {
-            for &v in &adj[u] {
-                if !seen[v] {
-                    seen[v] = true;
-                    q.push_back(v);
-                }
-            }
-        }
-        assert!(
-            seen.iter().all(|&v| v),
-            "every cell in 7x5 crossroads arena must be reachable"
-        );
     }
 
     #[test]
@@ -977,7 +707,7 @@ mod tests {
             Err(ModAssetError::Forbidden)
         );
         assert_eq!(
-            resolve_mod_asset_path(&repo_root, "/mods/vfx/neon_arcade/../crossroads/map.json"),
+            resolve_mod_asset_path(&repo_root, "/mods/vfx/neon_arcade/../other/vfx.json"),
             Err(ModAssetError::Forbidden)
         );
         assert!(

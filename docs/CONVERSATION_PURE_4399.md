@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 5670 条步骤事件）
-> 完整无截断渲染：136 轮用户输入，970 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 5787 条步骤事件）
+> 完整无截断渲染：137 轮用户输入，973 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -7548,7 +7548,7 @@ JS 我只做了函数引用扫描，没发现死函数，但那个扫描不完�
 | **明文密码[REDACTED]ACTED] | **0 泄漏** | 跨全部历史 blob 精确匹配结果为 **0**；此前入库的对话日志里原本就已脱敏为 `[REDACTED]ACTED]`。 |
 | **GitHub / 云厂商 / AI API Token**（`ghp_`、`github_pat_`、`AIza`、`AKIA`、`sk-` 等） | **0 泄漏** | 全部历史提交均为 **0**。 |
 | **服务器公网 IP / 局域网 IP**（`[SERVER_IP]`、`[LAN_IP]`） | **0 泄漏** | **从未**出现在任何已推送的历史提交中。 |
-| **旧隧道域名**（`[SSH_TUNNEL_HOST]`）与本机路径 | **仅在历史对话记录中出现过** | 出现在旧提交的 `docs/CONVERSATION_PURE_4399.md` 与 `transcript_pure_4399.jsonl` 里（无密码[REDACTED]ACTED]，只是纯域名与路径文本）；刚才更新的脱敏脚本已经把最新工作区里的这些域名、IP 和路径全部替换干净了。 |
+| **旧隧道域名**（`[SSH_TUNNEL_HOST]`）与本机路径 | **仅在历史对话记录中出现过** | 出现在旧提交的 `docs/CONVERSATION_PURE_4399.md` 与 `transcript_pure_4399.jsonl` 里（无密码[REDACTED]，只是纯域名与路径文本）；刚才更新的脱敏脚本已经把最新工作区里的这些域名、IP 和路径全部替换干净了。 |
 
 ### 小结
 - **账号密码[REDACTED]ACTED] 私钥、Token 全部安全，不需要换密码[REDACTED]ACTED]。**
@@ -8458,3 +8458,34 @@ JS 语法检查与 `tank_wasm` 单测全部通过，正在完成 `web/tank_wasm.
 ## User #136 (2026-12-08T16:16:21Z)
 
 我要用别的ai帮你审计一下代码，主要是为了看看哪里还没有对齐原版4399的代码，以及有没有问题，把原版反编译出来的明文代码也上传，然后给出最简单的提示词给我
+
+### Assistant #971 (2026-12-08T16:20:26Z)
+
+已完成 4399 原版全部 5 个 SWF 的完整明文 ActionScript 反编译（共 69 个 `.as` 文件 + 对照索引 `README.md`，0 未处理指令），正在推送到 GitHub `origin/main`。
+
+### Assistant #972 (2026-12-08T16:20:36Z)
+
+已将 4399 原版全部 5 个 SWF 的完整反编译明文 ActionScript（共 **69 个 `.as` 文件**，含全部主时间轴、坦克移动/鼠标控制、7 种武器、护盾/蛮牛、Laika AI 与模块对照索引）上传至仓库 [docs/reference_4399_v40_as/README.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/README.md)，已推送 `origin/main`（commit `41318ef`，仅含明文 `.as`，不含二进制 `.swf`）。
+
+---
+
+### 给其他 AI 审计的最简提示词（直接复制即可）
+
+```text
+请逐项审计本仓库代码（`crates/` 与 `web/`），并以 `docs/reference_4399_v40_as/` 下的原版 4399 Tank Trouble v4.0 反编译 ActionScript 源码为基准（先看 `docs/reference_4399_v40_as/README.md` 的模块对照表），重点排查：
+
+1. 物理、碰撞、武器/装备、刷箱、状态机、计分、鼠标操控、Laika AI 及前端渲染/音效/特效中，所有尚未对齐原版 4399 的地方。
+2. 现有代码中的潜在 Bug、边界条件漏洞、联机失步风险、内存/性能问题或冗余死代码。
+
+注意：蛮牛（El Toro）修复原版撞墙回弹 Bug、新增冲锋撞杀、扩大车头反弹面积，以及自定义地图/Mod/联机/多人模式均为有意增强，请单独标出，不要与非预期偏差混为一谈。
+
+请按严重程度（P0 严重 Bug / P1 明显偏差 / P2 细节优化）输出审计报告，每一条都给出「原版 `.as` 文件与行号」+「本仓库文件与行号」+「具体差异及修复建议」。
+```
+
+## User #137 (2026-12-08T16:46:49Z)
+
+这是审计结果，对了把自己编辑地图的功能直接全删了，不准备做自定义地图了，看看审计有没有确实存在的问题，然后跟我说这个审计ai智力怎么样
+
+### Assistant #973 (2026-12-08T16:53:26Z)
+
+已彻底清除所有自定义地图与地图编辑器代码（涵盖 `tank_core`、`tank_net`、`tank_server`、`tank_wasm`、`web/` 与 `mods/maps/`，保留皮肤/音效/特效/Bot Mod 完整不变），正在运行全量测试并重建 WASM 与 Release 二进制。

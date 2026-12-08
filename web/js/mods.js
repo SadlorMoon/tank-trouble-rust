@@ -1,4 +1,4 @@
-// Pure 4399 v4.0 Mod Manager (Skins, Sounds, VFX, Custom Maps, Community Bots)
+// Pure 4399 v4.0 Mod Manager (Skins, Sounds, VFX, Community Bots)
 // Discovers installed mods via GET /api/mods, persists user selection in localStorage,
 // gracefully falls back to built-in packs when offline/static-only, and hot-swaps assets live.
 
@@ -39,7 +39,6 @@ const FALLBACK_CATALOG = {
       url: '',
     },
   ],
-  maps: [],
   bots: [],
 };
 
@@ -48,7 +47,6 @@ function cloneFallbackCatalog() {
     skins: FALLBACK_CATALOG.skins.map((x) => ({ ...x })),
     sounds: FALLBACK_CATALOG.sounds.map((x) => ({ ...x })),
     vfx: FALLBACK_CATALOG.vfx.map((x) => ({ ...x })),
-    maps: [],
     bots: [],
   };
 }
@@ -58,14 +56,12 @@ export class ModManager {
     this.sprites = opts.sprites || null;
     this.audio = opts.audio || null;
     this.vfx = opts.vfx || null;
-    this.onApplyCustomMap = opts.onApplyCustomMap || null; // (jsonStringOrEmpty, mapMeta) => Promise|boolean
     this.onBotsUpdated = opts.onBotsUpdated || null; // (communityBots, allModBots) => void
     this.onCatalogUpdated = opts.onCatalogUpdated || null; // (catalog, active) => void
     this.onToast = opts.onToast || null;
 
     this.catalog = cloneFallbackCatalog();
     this.serverAvailable = false;
-    this.activeCustomMapJson = null;
     this.active = this._loadSavedState();
   }
 
@@ -74,7 +70,6 @@ export class ModManager {
       skinId: '4399_original',
       soundId: '4399_original',
       vfxId: 'classic',
-      mapId: '',
     };
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
@@ -84,7 +79,6 @@ export class ModManager {
         skinId: typeof parsed?.skinId === 'string' && parsed.skinId ? parsed.skinId : def.skinId,
         soundId: typeof parsed?.soundId === 'string' && parsed.soundId ? parsed.soundId : def.soundId,
         vfxId: typeof parsed?.vfxId === 'string' && parsed.vfxId ? parsed.vfxId : def.vfxId,
-        mapId: typeof parsed?.mapId === 'string' ? parsed.mapId : def.mapId,
       };
     } catch (_) {
       return def;
@@ -108,7 +102,6 @@ export class ModManager {
         skins: Array.isArray(data?.skins) && data.skins.length > 0 ? data.skins : fb.skins,
         sounds: Array.isArray(data?.sounds) && data.sounds.length > 0 ? data.sounds : fb.sounds,
         vfx: Array.isArray(data?.vfx) && data.vfx.length > 0 ? data.vfx : fb.vfx,
-        maps: Array.isArray(data?.maps) ? data.maps : [],
         bots: Array.isArray(data?.bots) ? data.bots : [],
       };
       this.serverAvailable = true;
@@ -130,9 +123,6 @@ export class ModManager {
       const defVfx = this.catalog.vfx.find((v) => v.builtin) || this.catalog.vfx[0];
       this.active.vfxId = defVfx ? defVfx.id : 'classic';
     }
-    if (this.active.mapId && this.active.mapId !== '__editor__' && !this.catalog.maps.some((m) => m.id === this.active.mapId)) {
-      this.active.mapId = '';
-    }
     this._saveState();
 
     if (this.onBotsUpdated) {
@@ -147,7 +137,6 @@ export class ModManager {
           this.catalog.skins.filter((x) => !x.builtin).length +
           this.catalog.sounds.filter((x) => !x.builtin).length +
           this.catalog.vfx.filter((x) => !x.builtin).length +
-          this.catalog.maps.length +
           this.getCommunityBots().length;
         this.onToast(`模组扫描完成：发现 ${commCount} 个扩展模组`, 'ok', 1800);
       } else {
@@ -157,7 +146,7 @@ export class ModManager {
     return { ok, catalog: this.catalog };
   }
 
-  async restoreSavedSelections({ applyMap = true } = {}) {
+  async restoreSavedSelections() {
     if (this.active.skinId && this.active.skinId !== '4399_original') {
       await this.applySkinPack(this.active.skinId, { silent: true });
     }
@@ -166,9 +155,6 @@ export class ModManager {
     }
     if (this.active.vfxId && this.active.vfxId !== 'classic' && this.active.vfxId !== 'classic_4399') {
       await this.applyVfxPack(this.active.vfxId, { silent: true });
-    }
-    if (applyMap && this.active.mapId && this.active.mapId !== '__editor__') {
-      await this.applyMapMod(this.active.mapId, { silent: true });
     }
   }
 
@@ -251,72 +237,6 @@ export class ModManager {
       this.onToast(ok ? `已切换特效包：${label}` : `特效包加载失败`, ok ? 'ok' : 'warn', 2000);
     }
     return ok;
-  }
-
-  async applyMapMod(id, { silent = false } = {}) {
-    const cleanId = id ? String(id).trim() : '';
-    if (!cleanId || cleanId === 'random' || cleanId === 'none') {
-      this.active.mapId = '';
-      this.activeCustomMapJson = null;
-      this._saveState();
-      let ok = true;
-      if (this.onApplyCustomMap) {
-        ok = (await this.onApplyCustomMap('', null)) !== false;
-      }
-      if (this.onCatalogUpdated) this.onCatalogUpdated(this.catalog, this.active);
-      if (!silent && this.onToast) {
-        this.onToast('已恢复经典随机迷宫', 'ok', 1800);
-      }
-      return ok;
-    }
-
-    const entry = this.catalog.maps.find((m) => m.id === cleanId);
-    const url = entry?.url || `/api/mods/maps/${encodeURIComponent(cleanId)}`;
-    try {
-      const resp = await fetch(url, { cache: 'no-cache' });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const jsonStr = await resp.text();
-      // Sanity check JSON parse before passing to WASM/server
-      const parsed = JSON.parse(jsonStr);
-      if (!parsed || typeof parsed !== 'object') throw new Error('invalid map json');
-
-      let applied = true;
-      if (this.onApplyCustomMap) {
-        applied = (await this.onApplyCustomMap(jsonStr, entry || parsed)) !== false;
-      }
-      if (applied) {
-        this.active.mapId = cleanId;
-        this.activeCustomMapJson = jsonStr;
-        this._saveState();
-      }
-      if (this.onCatalogUpdated) this.onCatalogUpdated(this.catalog, this.active);
-      if (!silent && this.onToast) {
-        const name = entry?.name || parsed.name || cleanId;
-        this.onToast(applied ? `已加载自定义地图：${name}` : `地图加载被拒绝：${name}`, applied ? 'ok' : 'warn', 2200);
-      }
-      return applied;
-    } catch (err) {
-      console.warn('[ModManager] Failed to load map mod:', cleanId, err);
-      if (!silent && this.onToast) {
-        this.onToast(`自定义地图加载失败 (${cleanId})`, 'warn', 2400);
-      }
-      return false;
-    }
-  }
-
-  /**
-   * Applies an ad-hoc map JSON produced by the interactive Map Editor.
-   */
-  async applyInlineMapJson(jsonStr, meta = null) {
-    this.active.mapId = '__editor__';
-    this.activeCustomMapJson = jsonStr;
-    // Do not persist ephemeral editor map id across page reloads
-    let applied = true;
-    if (this.onApplyCustomMap) {
-      applied = (await this.onApplyCustomMap(jsonStr, meta)) !== false;
-    }
-    if (this.onCatalogUpdated) this.onCatalogUpdated(this.catalog, this.active);
-    return applied;
   }
 }
 

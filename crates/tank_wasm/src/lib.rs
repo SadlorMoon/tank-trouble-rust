@@ -133,12 +133,6 @@ pub extern "C" fn local_spawn_crate() -> u32 {
     with_engine(|e| e.local_spawn_crate())
 }
 
-#[no_mangle]
-pub extern "C" fn tank_set_custom_map(ptr: *const u8, len: usize) -> i32 {
-    let raw = unsafe { read_slice(ptr, len) };
-    with_engine(|e| e.tank_set_custom_map(raw))
-}
-
 // ============================================================================
 // 3. Mode 1 — Online 4399 Multiplayer (`tank_net` v1)
 // ============================================================================
@@ -226,12 +220,6 @@ pub extern "C" fn net_encode_request_snapshot() -> u32 {
 #[no_mangle]
 pub extern "C" fn net_encode_ping(client_time_ms: u64) -> u32 {
     with_engine(|e| e.net_encode_ping(client_time_ms))
-}
-
-#[no_mangle]
-pub extern "C" fn net_encode_host_set_custom_map(ptr: *const u8, len: usize) -> u32 {
-    let raw = unsafe { read_slice(ptr, len) };
-    with_engine(|e| e.net_encode_host_set_custom_map(raw))
 }
 
 #[no_mangle]
@@ -1112,7 +1100,6 @@ mod tests {
         use tank_core::{Cell, Maze, TankPose, WeaponKind};
 
         // 1. Live local match with Laika exposes laika_action, team, frozen=false, effect_tick==tick, winner_slot=null
-        assert_eq!(tank_set_custom_map(std::ptr::null(), 0), 1);
         assert_eq!(local_set_brawl(0), 1);
         assert_eq!(local_new_configured(0x4399_F001, 4, 0b1110, 1, 1), 1);
         for _ in 0..20 {
@@ -1307,77 +1294,6 @@ mod tests {
         }
         assert!(saw_winner_0, "expected winner_slot == 0 during settlement/frozen");
         assert!(frozen_blink.is_some(), "expected armed mine during Frozen frames");
-    }
-
-    #[test]
-    fn tank_set_custom_map_and_net_custom_map_sync_work_end_to_end() {
-        let map_json = br#"{
-            "name": "Twin Corridor",
-            "width": 4,
-            "height": 2,
-            "passages": [
-                [0,0,1,0],[1,0,2,0],[2,0,3,0],
-                [0,1,1,1],[1,1,2,1],[2,1,3,1],
-                [0,0,0,1],[3,0,3,1]
-            ],
-            "spawns": [[0,0],[3,1]],
-            "no_crate_cells": [[1,0],[2,0]]
-        }"#;
-
-        // Start local session then apply custom map
-        assert_eq!(local_set_brawl(0), 1);
-        assert_eq!(local_new(0x4399_C001, 2, 0b10), 1);
-        assert_eq!(tank_set_custom_map(map_json.as_ptr(), map_json.len()), 1);
-        assert!(render_snapshot_json(0) > 0);
-        let snap: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
-        assert_eq!(snap["dimensions"], serde_json::json!([4, 2]));
-        assert_eq!(snap["round"], 2);
-
-        // Invalid JSON returns negative error code and does not destroy session
-        let bad = b"{\"width\":1,\"height\":1}";
-        assert!(tank_set_custom_map(bad.as_ptr(), bad.len()) < 0);
-        assert!(render_snapshot_json(0) > 0);
-        let still_valid: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
-        assert_eq!(still_valid["dimensions"], serde_json::json!([4, 2]));
-
-        // Clear custom map with len == 0 -> restores random maze cleanly
-        assert_eq!(tank_set_custom_map(std::ptr::null(), 0), 1);
-        assert!(render_snapshot_json(0) > 0);
-        let cleared: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
-        assert_eq!(cleared["round"], 3);
-        let dims = cleared["dimensions"].as_array().unwrap();
-        assert!((4..=12).contains(&dims[0].as_u64().unwrap()));
-        assert!((4..=10).contains(&dims[1].as_u64().unwrap()));
-
-        // Net mode: encode host set custom map + receive server custom_map sync + MatchStart
-        net_reset();
-        let n = net_encode_host_set_custom_map(map_json.as_ptr(), map_json.len());
-        assert!(n > 0);
-        let wire = tank_net::CustomMapWire::decode_client_set(&read_out_bytes()).unwrap();
-        assert!(wire.custom_map_json.is_some());
-
-        let sync_bytes = wire.encode_server_sync().unwrap();
-        assert!(net_on_server_msg(sync_bytes.as_ptr(), sync_bytes.len()) > 0);
-        let sync_ev: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
-        assert_eq!(sync_ev["type"], "custom_map");
-        assert!(sync_ev["custom_map_json"].is_string());
-
-        let start_info = MatchStartInfo {
-            seed: 4399,
-            tank_count: 2,
-            fixed_maze: None,
-            options: RoomConfig::default().to_battle_options(),
-            seat_names: vec!["P1".into(), "P2".into()],
-            your_slot: Some(0),
-            brawl_mode: false,
-            spread_spawns: false,
-            team_2v2: false,
-        };
-        let ms_bytes = ServerMsg::MatchStart(start_info).encode();
-        assert!(net_on_server_msg(ms_bytes.as_ptr(), ms_bytes.len()) > 0);
-        assert!(render_snapshot_json(1) > 0);
-        let net_snap: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
-        assert_eq!(net_snap["dimensions"], serde_json::json!([4, 2]));
     }
 
     #[test]

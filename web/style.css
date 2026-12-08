@@ -2063,7 +2063,7 @@ body.force-landscape .menu-backdrop {
 }
 
 /* ============================================================================
-   Mods Tab & Interactive Custom Map Editor Modal (Pure 4399 Light Arcade)
+   Mods Tab (Pure 4399 Light Arcade)
    ============================================================================ */
 .mods-grid {
   display: grid;
@@ -2105,16 +2105,6 @@ body.force-landscape .menu-backdrop {
 .mod-select {
   width: 100%;
   min-width: 0;
-}
-
-.mod-map-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.mod-map-row .mod-select {
-  flex: 1;
 }
 
 .mod-card-desc {
@@ -2196,62 +2186,4 @@ body.force-landscape .menu-backdrop {
   padding: 1px 4px;
   border-radius: 3px;
   color: #222222;
-}
-
-/* Interactive Map Editor Modal */
-.map-editor-modal {
-  z-index: 65;
-}
-
-.map-editor-card {
-  width: min(820px, 95%);
-  max-height: 92%;
-}
-
-.map-editor-body {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.map-editor-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  padding: 8px 10px;
-  background: #f7f8fa;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-}
-
-.map-dim-input {
-  width: 56px;
-  text-align: center;
-}
-
-.map-editor-canvas-wrap {
-  width: 100%;
-  height: min(380px, 50vh);
-  min-height: 220px;
-  background: #ffffff;
-  border: 1.5px solid var(--border-strong);
-  border-radius: 8px;
-  overflow: hidden;
-}
-
-.map-editor-canvas {
-  display: block;
-  width: 100%;
-  height: 100%;
-  cursor: pointer;
-  touch-action: none;
-}
-
-.map-editor-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
 }

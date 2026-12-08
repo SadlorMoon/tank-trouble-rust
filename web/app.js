@@ -19,7 +19,6 @@ import {
   truncateLabel,
 } from './js/hud_renderer.js';
 import { ModManager } from './js/mods.js';
-import { MapEditor } from './js/map_editor.js';
 import { MouseControl4399 } from './js/mouse_control.js';
 
 const STEP_MS = 40.0; // Authentic 4399 25Hz fixed simulation tick
@@ -246,13 +245,6 @@ class WasmBridge {
     return this.exports.local_spawn_crate();
   }
 
-  setCustomMap(jsonStr = '') {
-    if (!this.has('tank_set_custom_map')) return 0;
-    const text = jsonStr ? String(jsonStr) : '';
-    const bytes = text ? TEXT_ENCODER.encode(text) : new Uint8Array(0);
-    return this._withBytes(bytes, (ptr, len) => this.exports.tank_set_custom_map(ptr, len));
-  }
-
   // Mode 1: Online Multiplayer
   netReset() {
     if (this.has('net_reset')) this.exports.net_reset();
@@ -346,16 +338,6 @@ class WasmBridge {
   netEncodePing(clientTimeMsBigInt) {
     if (!this.has('net_encode_ping')) return new Uint8Array(0);
     return this._readOutBytes(this.exports.net_encode_ping(toU64BigInt(clientTimeMsBigInt)));
-  }
-
-  netEncodeHostSetCustomMap(jsonStr = '') {
-    if (!this.has('net_encode_host_set_custom_map')) return new Uint8Array(0);
-    const text = jsonStr ? String(jsonStr) : '';
-    const bytes = text ? TEXT_ENCODER.encode(text) : new Uint8Array(0);
-    return this._withBytes(bytes, (ptr, len) => {
-      const outLen = this.exports.net_encode_host_set_custom_map(ptr, len);
-      return this._readOutBytes(outLen);
-    });
   }
 
   netOnServerMsg(uint8) {
@@ -1146,29 +1128,9 @@ class Tank4399App {
       sprites: this.sprites,
       audio: this.audio,
       vfx: this.vfx,
-      onApplyCustomMap: (jsonStr, meta) => this._applyCustomMap(jsonStr, meta),
       onBotsUpdated: (communityBots) => this._mergeCommunityBots(communityBots),
       onCatalogUpdated: (catalog, active) => this._renderModsUi(catalog, active),
       onToast: (msg, style, ms) => this.showToast(msg, style, ms),
-    });
-    this.mapEditor = new MapEditor({
-      audio: this.audio,
-      onToast: (msg, style, ms) => this.showToast(msg, style, ms),
-      onPlayLocal: async (jsonStr, mapObj) => {
-        if (!this.wasm.ready) {
-          this.showToast('WASM 核心尚未加载完成', 'warn');
-          return false;
-        }
-        this._clearPendingDuel();
-        if (this.netConnected) this.disconnectOnline();
-        this.switchTab('local');
-        const ok = await this.mods.applyInlineMapJson(jsonStr, mapObj);
-        if (ok) {
-          this.closeMenu();
-          this.showToast(`本地试玩自定义地图：${mapObj?.name || '自定义竞技场'}`, 'ok', 2200);
-        }
-        return ok;
-      },
     });
     this.input = new InputController(
       this.dom,
@@ -1177,7 +1139,7 @@ class Tank4399App {
       () => this.closeMenu()
     );
     this.mouse = new MouseControl4399(this.dom.canvas, {
-      isModalOpen: () => this.menuOpen || Boolean(this.mapEditor && this.mapEditor.isOpen),
+      isModalOpen: () => this.menuOpen,
       getLayout: () => this.renderer.lastLayout || null,
     });
 
@@ -1322,9 +1284,6 @@ class Tank4399App {
       modSoundDesc: byId('modSoundDesc'),
       modVfxSelect: byId('modVfxSelect'),
       modVfxDesc: byId('modVfxDesc'),
-      modMapSelect: byId('modMapSelect'),
-      modMapDesc: byId('modMapDesc'),
-      btnOpenMapEditor: byId('btnOpenMapEditor'),
       modBotList: byId('modBotList'),
       // Mobile Touch Settings Tab
       btnStickModeSmart: byId('btnStickModeSmart'),
@@ -1593,44 +1552,26 @@ class Tank4399App {
   _renderModsUi(catalog, active) {
     if (!catalog) return;
 
-    const fillSelect = (sel, items, selectedId, descEl, extraFirstOpt = null) => {
+    const fillSelect = (sel, items, selectedId, descEl) => {
       if (!sel) return;
       const frag = document.createDocumentFragment();
-      if (extraFirstOpt) {
-        const opt = document.createElement('option');
-        opt.value = extraFirstOpt.value;
-        opt.textContent = extraFirstOpt.label;
-        frag.appendChild(opt);
-      }
       for (const item of items) {
         const opt = document.createElement('option');
         opt.value = item.id;
-        const suffix = item.width && item.height ? ` (${item.width}×${item.height})` : item.builtin ? ' (内置)' : '';
+        const suffix = item.builtin ? ' (内置)' : '';
         opt.textContent = `${item.name || item.id}${suffix}`;
         frag.appendChild(opt);
       }
-      if (selectedId === '__editor__' && extraFirstOpt) {
-        const opt = document.createElement('option');
-        opt.value = '__editor__';
-        opt.textContent = '地图编辑器自定义地图 (当前试玩)';
-        frag.appendChild(opt);
-      }
       sel.replaceChildren(frag);
-      sel.value = selectedId || (extraFirstOpt ? extraFirstOpt.value : items[0]?.id || '');
+      sel.value = selectedId || items[0]?.id || '';
 
       if (descEl) {
-        if (selectedId === '__editor__') {
-          descEl.textContent = '当前正在运行地图编辑器生成的自定义地图（切换选项可恢复随机迷宫）';
-        } else {
-          const found = items.find((x) => x.id === sel.value);
-          if (found) {
-            const meta = [found.description, found.author ? `作者: ${found.author}` : '', found.version ? `v${found.version}` : '']
-              .filter(Boolean)
-              .join(' · ');
-            descEl.textContent = meta || found.name;
-          } else if (extraFirstOpt) {
-            descEl.textContent = '经典 4399 随机迷宫生成器（每次重开自动换图）';
-          }
+        const found = items.find((x) => x.id === sel.value);
+        if (found) {
+          const meta = [found.description, found.author ? `作者: ${found.author}` : '', found.version ? `v${found.version}` : '']
+            .filter(Boolean)
+            .join(' · ');
+          descEl.textContent = meta || found.name;
         }
       }
     };
@@ -1638,13 +1579,6 @@ class Tank4399App {
     fillSelect(this.dom.modSkinSelect, catalog.skins || [], active?.skinId, this.dom.modSkinDesc);
     fillSelect(this.dom.modSoundSelect, catalog.sounds || [], active?.soundId, this.dom.modSoundDesc);
     fillSelect(this.dom.modVfxSelect, catalog.vfx || [], active?.vfxId, this.dom.modVfxDesc);
-    fillSelect(
-      this.dom.modMapSelect,
-      catalog.maps || [],
-      active?.mapId || '',
-      this.dom.modMapDesc,
-      { value: '', label: '随机经典迷宫 (默认)' }
-    );
 
     if (this.dom.modBotList) {
       const bots = Array.isArray(catalog.bots) ? catalog.bots : [];
@@ -1685,37 +1619,6 @@ class Tank4399App {
         this.dom.modBotList.replaceChildren(frag);
       }
     }
-  }
-
-  async _applyCustomMap(jsonStr, meta = null) {
-    if (!this.wasm.ready) return false;
-    if (this.activeTab === 'online' && this.netConnected) {
-      if (!this.netIsHost) {
-        this.showToast('联机模式下仅房主可切换自定义地图', 'warn', 2000);
-        return false;
-      }
-      const frame = this.wasm.netEncodeHostSetCustomMap(jsonStr || '');
-      if (frame && frame.length > 0) {
-        this._sendWsBytes(frame);
-        this.renderer.arenaKey = '';
-        return true;
-      }
-      return false;
-    }
-
-    const res = this.wasm.setCustomMap(jsonStr || '');
-    if (res < 0) {
-      this.showToast('地图格式校验未通过，未能应用', 'warn', 2200);
-      return false;
-    }
-    this.logicAccumMs = 0;
-    this.vfx.reset();
-    this.spectator.clearAll();
-    this.audio.resetSequence();
-    this.hud.reset();
-    this.renderer.arenaKey = '';
-    this._refreshSnapshot(0);
-    return true;
   }
 
   _renderBotCatalog() {
@@ -2192,8 +2095,8 @@ class Tank4399App {
         this.wasm.localSetBrawl(1);
       }
       this.startLocalPreset('1p_laika');
-      // Restore saved community skins/sounds/vfx/custom map from localStorage after core boot
-      this.mods.restoreSavedSelections({ applyMap: true }).catch(() => {});
+      // Restore saved community skins/sounds/vfx from localStorage after core boot
+      this.mods.restoreSavedSelections().catch(() => {});
       if (this.initialUrlTab === 'online') {
         this.switchTab('online');
         this.openMenu('online');
@@ -2707,7 +2610,7 @@ class Tank4399App {
       }
     });
 
-    // Mods Tab & Map Editor bindings
+    // Mods Tab bindings
     this.dom.btnRefreshMods?.addEventListener('click', async () => {
       this.audio.unlock();
       this.audio.playUiClick();
@@ -2747,22 +2650,6 @@ class Tank4399App {
       this.dom.modVfxSelect.blur();
     });
 
-    this.dom.modMapSelect?.addEventListener('change', () => {
-      this.audio.unlock();
-      this.audio.playUiClick();
-      const val = this.dom.modMapSelect.value;
-      if (val !== '__editor__') {
-        this.mods.applyMapMod(val);
-      }
-      this.dom.modMapSelect.blur();
-    });
-
-    this.dom.btnOpenMapEditor?.addEventListener('click', () => {
-      this.audio.unlock();
-      this.audio.playUiClick();
-      this.mapEditor.open();
-    });
-
     // Global hotkeys (R, F4, U, L, X, V, P, G, Backspace, Space in replay)
     document.addEventListener('click', (e) => {
       const btn = e.target && e.target.closest ? e.target.closest('button') : null;
@@ -2770,11 +2657,6 @@ class Tank4399App {
     });
     window.addEventListener('keydown', (e) => {
       if (e.code === 'Escape') {
-        if (this.mapEditor?.isOpen) {
-          this.mapEditor.close();
-          e.preventDefault();
-          return;
-        }
         if (this.input.editMode) {
           this.input.setEditMode(false);
           e.preventDefault();
@@ -3492,23 +3374,8 @@ class Tank4399App {
       this.netRttMs = rtt;
       this.dom.rttReadout.textContent = `${rtt}ms`;
       if (this.activeTab === 'online') this.dom.rttWrap.classList.remove('hidden');
-    } else if (type === 'custom_map') {
-      this.renderer.arenaKey = '';
-      if (evt.custom_map_json) {
-        try {
-          const parsed = JSON.parse(evt.custom_map_json);
-          this.showToast(`房主已切换自定义地图：${parsed?.name || parsed?.id || '自定义迷宫'}`, 'ok', 2000);
-        } catch (_) {
-          this.showToast('房主已切换自定义地图', 'ok', 1800);
-        }
-      } else {
-        this.showToast('房主已恢复随机经典迷宫', '', 1800);
-      }
     } else if (type === 'match_start') {
       this.renderer.arenaKey = '';
-      if (evt.custom_map_json) {
-        this.mods.activeCustomMapJson = evt.custom_map_json;
-      }
     } else if (type === 'error') {
       this._setNetStatus(`错误: ${evt.message || evt.code || 'unknown'}`, 'warn');
       if (this.pendingDuel) {

@@ -357,35 +357,6 @@ async fn build_http_response(raw_req: &[u8], state: &ServerState) -> HttpRespons
         };
     }
 
-    if let Some(map_id) = decoded_path.strip_prefix("/api/mods/maps/") {
-        if map_id.is_empty() || map_id.contains('/') || has_forbidden_path_chars(map_id) {
-            return HttpResponse::text(403, "Forbidden", "403 Forbidden\n", head_only);
-        }
-        let repo_root = state.repo_root.clone();
-        let id_owned = map_id.to_string();
-        let task = tokio::task::spawn_blocking(move || {
-            crate::mods::load_validated_map_json(&repo_root, &id_owned)
-        });
-        return match task.await {
-            Ok(Ok(body)) => HttpResponse::json(body, head_only),
-            Ok(Err(crate::mods::MapLoadError::Forbidden)) => {
-                HttpResponse::text(403, "Forbidden", "403 Forbidden\n", head_only)
-            }
-            Ok(Err(crate::mods::MapLoadError::NotFound)) => {
-                HttpResponse::text(404, "Not Found", "404 Not Found\n", head_only)
-            }
-            Ok(Err(crate::mods::MapLoadError::Invalid(_))) => {
-                HttpResponse::text(400, "Bad Request", "400 Invalid Map JSON\n", head_only)
-            }
-            Err(_) => HttpResponse::text(
-                500,
-                "Internal Server Error",
-                "500 Internal Server Error\n",
-                head_only,
-            ),
-        };
-    }
-
     if decoded_path == "/mods" || decoded_path.starts_with("/mods/") {
         let repo_root = state.repo_root.clone();
         let path_owned = decoded_path.clone();

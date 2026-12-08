@@ -2,10 +2,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
-use tank_core::{Battle, CustomMapSpec, EquipmentSnapshot, TankInput, WeaponKind};
+use tank_core::{Battle, EquipmentSnapshot, TankInput, WeaponKind};
 use tank_net::{
-    decode_input_byte, decode_server_msg_with_custom_map, encode_input_byte, ClientMsg,
-    CustomMapWire, HostAction, MatchStartInfo, RoomConfig, SeatRole, ServerMsg,
+    decode_input_byte, encode_input_byte, ClientMsg, HostAction, MatchStartInfo, RoomConfig,
+    SeatRole, ServerMsg,
 };
 use tank_server::{spawn_server, Room, ServerConfig};
 use tokio::net::TcpStream;
@@ -1374,7 +1374,7 @@ async fn api_mods_discovers_examples_serves_maps_vfx_and_blocks_traversal_and_bo
     .expect("spawn server for mods test");
     let addr = server.local_addr();
 
-    // 1. GET /api/mods discovers built-ins + crossroads + neon_arcade while skipping _templates.
+    // 1. GET /api/mods discovers built-ins + neon_arcade while skipping _templates.
     let (hdr_mods, body_mods) = raw_http_request(
         addr,
         "GET /api/mods HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
@@ -1401,16 +1401,6 @@ async fn api_mods_discovers_examples_serves_maps_vfx_and_blocks_traversal_and_bo
         .iter()
         .any(|s| s["id"] == "4399_original" && s["builtin"] == true));
 
-    let maps = mods_val["maps"].as_array().expect("maps array");
-    let crossroads = maps
-        .iter()
-        .find(|m| m["id"] == "crossroads")
-        .expect("crossroads map must be discovered");
-    assert_eq!(crossroads["width"], 7);
-    assert_eq!(crossroads["height"], 5);
-    assert_eq!(crossroads["url"], "/api/mods/maps/crossroads");
-    assert_eq!(crossroads["builtin"], false);
-
     let vfx = mods_val["vfx"].as_array().expect("vfx array");
     assert!(vfx
         .iter()
@@ -1428,22 +1418,7 @@ async fn api_mods_discovers_examples_serves_maps_vfx_and_blocks_traversal_and_bo
         .iter()
         .any(|b| b["id"].as_str().unwrap_or("").starts_with('_')));
 
-    // 2. GET /api/mods/maps/crossroads returns valid 7x5 map JSON.
-    let (hdr_map, body_map) = raw_http_request(
-        addr,
-        "GET /api/mods/maps/crossroads HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
-    assert!(hdr_map.starts_with("HTTP/1.1 200 OK"), "got: {hdr_map}");
-    assert!(hdr_map.to_ascii_lowercase().contains("application/json"));
-    let map_val: serde_json::Value =
-        serde_json::from_slice(&body_map).expect("valid crossroads map json");
-    assert_eq!(map_val["id"], "crossroads");
-    assert_eq!(map_val["width"], 7);
-    assert_eq!(map_val["height"], 5);
-    assert!(!map_val["passages"].as_array().unwrap().is_empty());
-
-    // 3. GET /mods/vfx/neon_arcade/vfx.json serves declarative VFX preset with application/json.
+    // 2. GET /mods/vfx/neon_arcade/vfx.json serves declarative VFX preset with application/json.
     let (hdr_vfx, body_vfx) = raw_http_request(
         addr,
         "GET /mods/vfx/neon_arcade/vfx.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
@@ -1455,15 +1430,13 @@ async fn api_mods_discovers_examples_serves_maps_vfx_and_blocks_traversal_and_bo
         serde_json::from_slice(&body_vfx).expect("valid neon_arcade vfx json");
     assert!(vfx_val["overrides"].is_object());
 
-    // 4. Security: path traversal, _templates, and mods/bots are strictly rejected (403/404).
+    // 3. Security: path traversal, _templates, and mods/bots are strictly rejected (403/404).
     for forbidden_path in [
         "/mods/skins/../../Cargo.toml",
         "/mods/skins/%2e%2e/%2e%2e/Cargo.toml",
         "/mods/bots/my_bot/bot.py",
         "/mods/_templates/bot_template/bot.py",
         "/mods/_templates/skin_template/pack.json",
-        "/api/mods/maps/_templates",
-        "/api/mods/maps/..%2f..%2fCargo.toml",
     ] {
         let req = format!("GET {forbidden_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         let (hdr, _) = raw_http_request(addr, &req).await;
@@ -1472,16 +1445,6 @@ async fn api_mods_discovers_examples_serves_maps_vfx_and_blocks_traversal_and_bo
             "expected 403/404 for {forbidden_path}, got: {hdr}"
         );
     }
-
-    let (hdr_missing_map, _) = raw_http_request(
-        addr,
-        "GET /api/mods/maps/does_not_exist HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
-    assert!(
-        hdr_missing_map.starts_with("HTTP/1.1 404 Not Found"),
-        "expected 404 for unknown map, got: {hdr_missing_map}"
-    );
 
     server.shutdown().await;
 }
@@ -1591,312 +1554,4 @@ async fn mods_hot_reload_discovers_new_skin_and_community_bot_without_restart() 
 
     server.shutdown().await;
     let _ = std::fs::remove_dir_all(&temp_root);
-}
-
-#[tokio::test]
-async fn custom_map_crossroads_wire_sync_and_zero_desync() {
-    let map_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../mods/maps/crossroads/map.json");
-    let crossroads_json =
-        std::fs::read_to_string(&map_path).expect("read mods/maps/crossroads/map.json");
-
-    let server = spawn_server(ServerConfig {
-        bind_addr: "127.0.0.1:0".to_string(),
-        max_rooms: 8,
-        tick_hz: 25,
-        web_dir: None,
-        ..ServerConfig::default()
-    })
-    .await
-    .expect("spawn server");
-    let url = server.ws_url();
-
-    let mut host = TestClient::connect(&url).await;
-    let mut guest = TestClient::connect(&url).await;
-
-    // 1. Host joins room -> slot 0, host.
-    host.send(&ClientMsg::JoinRoom {
-        room_id: "crossroads-room".to_string(),
-        player_name: "MapHost".to_string(),
-        role: SeatRole::Human,
-        reconnect_token: None,
-    })
-    .await;
-    match host.recv().await {
-        ServerMsg::Welcome {
-            your_slot, is_host, ..
-        } => {
-            assert_eq!(your_slot, Some(0));
-            assert!(is_host);
-        }
-        other => panic!("expected Welcome for host, got {other:?}"),
-    }
-
-    // 2. Guest joins same room -> slot 1, non-host.
-    guest
-        .send(&ClientMsg::JoinRoom {
-            room_id: "crossroads-room".to_string(),
-            player_name: "MapGuest".to_string(),
-            role: SeatRole::Human,
-            reconnect_token: None,
-        })
-        .await;
-    match guest.recv().await {
-        ServerMsg::Welcome {
-            your_slot, is_host, ..
-        } => {
-            assert_eq!(your_slot, Some(1));
-            assert!(!is_host);
-        }
-        other => panic!("expected Welcome for guest, got {other:?}"),
-    }
-    // Drain host's LobbyUpdate from guest joining.
-    match host.recv().await {
-        ServerMsg::LobbyUpdate { .. } => {}
-        other => panic!("expected LobbyUpdate for host, got {other:?}"),
-    }
-
-    // 3. Invalid custom map JSON from host is rejected with Error(400).
-    let invalid_wire = CustomMapWire::new(Some("{not valid json".to_string()))
-        .encode_client_set()
-        .expect("encode invalid map wire");
-    host.send_raw_binary(invalid_wire).await;
-    match host.recv().await {
-        ServerMsg::Error { code, .. } => assert_eq!(code, 400),
-        other => panic!("expected Error(400) for invalid custom map, got {other:?}"),
-    }
-
-    // 4. Non-host guest sending SetCustomMap is ignored; then host sets crossroads map.
-    let guest_attempt = CustomMapWire::new(Some(crossroads_json.clone()))
-        .encode_client_set()
-        .expect("encode guest wire");
-    guest.send_raw_binary(guest_attempt).await;
-
-    let set_wire = CustomMapWire::new(Some(crossroads_json.clone()))
-        .encode_client_set()
-        .expect("encode crossroads wire");
-    host.send_raw_binary(set_wire).await;
-
-    // Both host and guest receive CustomMapWire tag 8 with exact crossroads JSON.
-    let host_sync_raw = host.recv_raw_binary().await;
-    assert!(
-        CustomMapWire::is_server_frame(&host_sync_raw),
-        "host must receive CustomMapWire tag 8"
-    );
-    let host_sync =
-        CustomMapWire::decode_server_sync(&host_sync_raw).expect("decode host CustomMapWire");
-    assert_eq!(host_sync.custom_map_json.as_deref(), Some(crossroads_json.as_str()));
-
-    let guest_sync_raw = guest.recv_raw_binary().await;
-    assert!(
-        CustomMapWire::is_server_frame(&guest_sync_raw),
-        "guest must receive CustomMapWire tag 8"
-    );
-    let guest_sync =
-        CustomMapWire::decode_server_sync(&guest_sync_raw).expect("decode guest CustomMapWire");
-    assert_eq!(
-        guest_sync.custom_map_json.as_deref(),
-        Some(crossroads_json.as_str())
-    );
-
-    // 5. A new client joining a room with an active custom map receives Welcome then CustomMapWire tag 8 immediately.
-    let mut lobby_spec = TestClient::connect(&url).await;
-    lobby_spec
-        .send(&ClientMsg::JoinRoom {
-            room_id: "crossroads-room".to_string(),
-            player_name: "LateJoiner".to_string(),
-            role: SeatRole::Spectator,
-            reconnect_token: None,
-        })
-        .await;
-    match lobby_spec.recv().await {
-        ServerMsg::Welcome { your_slot, .. } => assert_eq!(your_slot, None),
-        other => panic!("expected Welcome for late lobby spectator, got {other:?}"),
-    }
-    let spec_sync_raw = lobby_spec.recv_raw_binary().await;
-    assert!(
-        CustomMapWire::is_server_frame(&spec_sync_raw),
-        "new joiner must receive CustomMapWire tag 8 right after Welcome"
-    );
-    let spec_sync =
-        CustomMapWire::decode_server_sync(&spec_sync_raw).expect("decode joiner CustomMapWire");
-    assert_eq!(
-        spec_sync.custom_map_json.as_deref(),
-        Some(crossroads_json.as_str())
-    );
-    lobby_spec.close().await;
-
-    // 6. Host starts match; both host and guest receive MatchStart carrying inline custom_map_json.
-    host.send(&ClientMsg::HostCommand(HostAction::StartMatch {
-        seed: Some(439975),
-    }))
-    .await;
-
-    let (info_host, map_host) = loop {
-        let raw = host.recv_raw_binary().await;
-        match decode_server_msg_with_custom_map(&raw).expect("decode host MatchStart") {
-            (ServerMsg::MatchStart(info), custom_map) => break (info, custom_map),
-            (ServerMsg::LobbyUpdate { .. }, _) => continue,
-            other => panic!("unexpected msg for host before MatchStart: {other:?}"),
-        }
-    };
-    let (info_guest, map_guest) = loop {
-        let raw = guest.recv_raw_binary().await;
-        match decode_server_msg_with_custom_map(&raw).expect("decode guest MatchStart") {
-            (ServerMsg::MatchStart(info), custom_map) => break (info, custom_map),
-            (ServerMsg::LobbyUpdate { .. }, _) => continue,
-            other => panic!("unexpected msg for guest before MatchStart: {other:?}"),
-        }
-    };
-
-    assert_eq!(info_host.seed, 439975);
-    assert_eq!(info_host.tank_count, 2);
-    assert_eq!(info_host.your_slot, Some(0));
-    assert_eq!(info_guest.your_slot, Some(1));
-    assert_eq!(map_host.as_deref(), Some(crossroads_json.as_str()));
-    assert_eq!(map_guest.as_deref(), Some(crossroads_json.as_str()));
-
-    let spec_host =
-        CustomMapSpec::from_json_str(map_host.as_deref().unwrap()).expect("parse host map spec");
-    let spec_guest =
-        CustomMapSpec::from_json_str(map_guest.as_deref().unwrap()).expect("parse guest map spec");
-
-    let mut battle_host = Battle::new_configured_with_custom_map(
-        usize::from(info_host.tank_count),
-        info_host.options,
-        spec_host,
-        info_host.seed,
-        info_host.spread_spawns,
-        info_host.team_2v2,
-    )
-    .expect("init host custom map battle");
-    let mut battle_guest = Battle::new_configured_with_custom_map(
-        usize::from(info_guest.tank_count),
-        info_guest.options,
-        spec_guest,
-        info_guest.seed,
-        info_guest.spread_spawns,
-        info_guest.team_2v2,
-    )
-    .expect("init guest custom map battle");
-
-    assert_eq!(battle_host.maze().dimensions(), (7, 5));
-    assert_eq!(battle_guest.maze().dimensions(), (7, 5));
-
-    // 7. Simulate 30 ticks with 0 checksum desync on the custom 7x5 crossroads maze!
-    let mut verified_tick25_host = false;
-    let mut verified_tick25_guest = false;
-    let mut tick_host = 0u64;
-    let mut tick_guest = 0u64;
-
-    while tick_host < 30 || tick_guest < 30 {
-        if tick_host <= tick_guest && tick_host < 30 {
-            let inp = encode_input_byte(TankInput {
-                forward: tick_host % 2 == 0,
-                backward: false,
-                left: tick_host % 4 == 0,
-                right: false,
-                fire: tick_host == 6 || tick_host == 18,
-            });
-            host.send(&ClientMsg::InputTick {
-                tick: tick_host,
-                input_byte: inp,
-                client_checksum: None,
-            })
-            .await;
-
-            match host.recv().await {
-                ServerMsg::TickBroadcast(frame) => {
-                    assert_eq!(frame.inputs.len(), 2);
-                    assert_eq!(step_local(&mut battle_host, &frame.inputs), frame.tick);
-                    tick_host = frame.tick;
-                    if frame.tick == 25 {
-                        assert_eq!(
-                            frame.server_checksum,
-                            Some(battle_host.state_checksum()),
-                            "host tick-25 checksum must match server bit-exact on crossroads"
-                        );
-                        verified_tick25_host = true;
-                    }
-                }
-                ServerMsg::LobbyUpdate { .. } => {}
-                other => panic!("unexpected msg for host during match: {other:?}"),
-            }
-        } else {
-            let inp = encode_input_byte(TankInput {
-                forward: tick_guest % 3 != 0,
-                backward: false,
-                left: false,
-                right: tick_guest % 5 == 0,
-                fire: tick_guest == 10,
-            });
-            guest
-                .send(&ClientMsg::InputTick {
-                    tick: tick_guest,
-                    input_byte: inp,
-                    client_checksum: None,
-                })
-                .await;
-
-            match guest.recv().await {
-                ServerMsg::TickBroadcast(frame) => {
-                    assert_eq!(frame.inputs.len(), 2);
-                    assert_eq!(step_local(&mut battle_guest, &frame.inputs), frame.tick);
-                    tick_guest = frame.tick;
-                    if frame.tick == 25 {
-                        assert_eq!(
-                            frame.server_checksum,
-                            Some(battle_guest.state_checksum()),
-                            "guest tick-25 checksum must match server bit-exact on crossroads"
-                        );
-                        verified_tick25_guest = true;
-                    }
-                }
-                ServerMsg::LobbyUpdate { .. } => {}
-                other => panic!("unexpected msg for guest during match: {other:?}"),
-            }
-        }
-    }
-
-    assert!(verified_tick25_host, "host must verify tick-25 checksum");
-    assert!(verified_tick25_guest, "guest must verify tick-25 checksum");
-    assert_eq!(
-        battle_host.state_checksum(),
-        battle_guest.state_checksum(),
-        "host and guest must remain bit-exact after 30 ticks on crossroads"
-    );
-
-    // 8. Host clears custom map -> both receive CustomMapWire { custom_map_json: None }.
-    let clear_wire = CustomMapWire::new(None)
-        .encode_client_set()
-        .expect("encode clear custom map");
-    host.send_raw_binary(clear_wire).await;
-
-    let mut host_cleared = false;
-    for _ in 0..32 {
-        let raw = host.recv_raw_binary().await;
-        if CustomMapWire::is_server_frame(&raw) {
-            let wire = CustomMapWire::decode_server_sync(&raw).expect("decode host clear wire");
-            assert_eq!(wire.custom_map_json, None);
-            host_cleared = true;
-            break;
-        }
-    }
-    assert!(host_cleared, "host must receive CustomMapWire(None) clear broadcast");
-
-    let mut guest_cleared = false;
-    for _ in 0..32 {
-        let raw = guest.recv_raw_binary().await;
-        if CustomMapWire::is_server_frame(&raw) {
-            let wire = CustomMapWire::decode_server_sync(&raw).expect("decode guest clear wire");
-            assert_eq!(wire.custom_map_json, None);
-            guest_cleared = true;
-            break;
-        }
-    }
-    assert!(guest_cleared, "guest must receive CustomMapWire(None) clear broadcast");
-
-    host.close().await;
-    guest.close().await;
-    server.shutdown().await;
 }

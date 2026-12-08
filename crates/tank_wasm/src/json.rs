@@ -111,7 +111,6 @@ pub struct NetEventView<'a> {
     pub message: &'a str,
     pub config: RoomConfig,
     pub seats: &'a [LobbySeat],
-    pub custom_map_json: Option<&'a str>,
 }
 
 pub fn write_net_event_json(out: &mut String, ev: &NetEventView<'_>) {
@@ -155,9 +154,7 @@ pub fn write_net_event_json(out: &mut String, ev: &NetEventView<'_>) {
         push_escaped_str(out, &seat.name);
         out.push('}');
     }
-    out.push_str("],\"custom_map_json\":");
-    push_opt_str(out, ev.custom_map_json);
-    out.push('}');
+    out.push_str("]}");
 }
 
 pub struct ReplayInfoView<'a> {

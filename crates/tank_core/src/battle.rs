@@ -6,7 +6,7 @@ use crate::bullet::Bullet;
 use crate::config::{BattleOptions, BattleSettings, CrateSettings, MazeOptions, MAX_TANKS};
 use crate::crate_pickup::CrateSystem;
 use crate::equipment::{Equipment, EquipmentKind};
-use crate::maze::{Cell, CustomMapSpec, Maze, MazeError};
+use crate::maze::{Cell, Maze, MazeError};
 use crate::rng::{GameRng, SplitMix64};
 use crate::snapshot::RenderSnapshot;
 use crate::special::SpecialWeapons;
@@ -249,7 +249,6 @@ pub struct Battle {
     phase: RoundPhase,
     scores: [u64; MAX_TANKS],
     fixed_maze: Option<MazeOptions>,
-    custom_map: Option<CustomMapSpec>,
     spread_spawns: bool,
     team_2v2: bool,
     custom_teams: Option<[u8; MAX_TANKS]>,
@@ -276,7 +275,6 @@ impl Battle {
             phase,
             scores,
             fixed_maze,
-            custom_map,
             spread_spawns,
             team_2v2,
             custom_teams,
@@ -322,17 +320,13 @@ impl Battle {
         special.encode_state(&mut w);
         let flags = u8::from(*spread_spawns)
             | (u8::from(*team_2v2) << 1)
-            | (u8::from(custom_teams.is_some()) << 4)
-            | (u8::from(custom_map.is_some()) << 5);
+            | (u8::from(custom_teams.is_some()) << 4);
         if flags != 0 {
             w.write_u8(flags);
             if let Some(teams) = custom_teams {
                 for &t in teams.iter().take(tanks.len()) {
                     w.write_u8(t);
                 }
-            }
-            if let Some(spec) = custom_map {
-                spec.encode_state(&mut w);
             }
         }
         w.into_bytes()
@@ -395,10 +389,9 @@ impl Battle {
         for _ in 0..s_len {
             skid_particles.push(SkidParticle::decode_state(&mut r)?);
         }
-        let mut crates = CrateSystem::decode_state(&mut r)?;
+        let crates = CrateSystem::decode_state(&mut r)?;
         let special = SpecialWeapons::decode_state(&mut r, tank_count)?;
         let mut custom_teams: Option<[u8; MAX_TANKS]> = None;
-        let mut custom_map: Option<CustomMapSpec> = None;
         let (spread_spawns, team_2v2) = if r.remaining() >= 1 {
             let flags = r.read_u8()?;
             let spread = (flags & 1) != 0;
@@ -416,16 +409,10 @@ impl Battle {
                 }
                 custom_teams = Some(arr);
             }
-            if (flags & 32) != 0 {
-                custom_map = Some(CustomMapSpec::decode_state(&mut r)?);
-            }
             (spread, team)
         } else {
             (false, false)
         };
-        if let Some(ref spec) = custom_map {
-            crates.set_no_crate_cells(&spec.no_crate_cells);
-        }
         if r.remaining() != 0 {
             return Err(format!("状态快照末尾存在 {} 字节多余数据", r.remaining()));
         }
@@ -437,7 +424,6 @@ impl Battle {
             phase,
             scores,
             fixed_maze,
-            custom_map,
             spread_spawns,
             team_2v2,
             custom_teams,
@@ -520,37 +506,6 @@ impl Battle {
         Ok(battle)
     }
 
-    /// 使用纯 4399 自定义迷宫规格构造初局，重开回合时自动沿用该自定义迷宫与禁箱规则。
-    pub fn new_with_custom_map(
-        tank_count: usize,
-        options: BattleOptions,
-        map: CustomMapSpec,
-        seed: u64,
-    ) -> Result<Self, BattleError> {
-        Self::new_configured_with_custom_map(tank_count, options, map, seed, false, false)
-    }
-
-    /// 带可选分散出生与 2v2 团队模式的自定义迷宫构造。
-    pub fn new_configured_with_custom_map(
-        tank_count: usize,
-        options: BattleOptions,
-        map: CustomMapSpec,
-        seed: u64,
-        spread_spawns: bool,
-        team_2v2: bool,
-    ) -> Result<Self, BattleError> {
-        let team_2v2 = team_2v2 && tank_count == 4;
-        let mut rng = SplitMix64::new(seed);
-        let (maze, spawns) =
-            Self::generate_custom_round(tank_count, &map, spread_spawns, team_2v2, &mut rng)?;
-        let mut battle = Self::from_round(maze, options, &spawns, None, rng)?;
-        battle.spread_spawns = spread_spawns;
-        battle.team_2v2 = team_2v2;
-        battle.crates.set_no_crate_cells(&map.no_crate_cells);
-        battle.custom_map = Some(map);
-        Ok(battle)
-    }
-
     fn from_round(
         maze: Maze,
         options: BattleOptions,
@@ -569,7 +524,6 @@ impl Battle {
             phase: Self::initial_phase(tanks.len()),
             scores: [0; MAX_TANKS],
             fixed_maze,
-            custom_map: None,
             spread_spawns: false,
             team_2v2: false,
             custom_teams: None,
@@ -682,138 +636,6 @@ impl Battle {
             }
         }
         Err(BattleError::SpawnAreaTooSmall)
-    }
-
-    fn generate_custom_round(
-        tank_count: usize,
-        spec: &CustomMapSpec,
-        spread_spawns: bool,
-        team_2v2: bool,
-        rng: &mut SplitMix64,
-    ) -> Result<(Maze, Vec<TankPose>), BattleError> {
-        Self::validate_tank_count(tank_count)?;
-        let maze = spec.build_maze()?;
-        let (width, height) = maze.dimensions();
-        let total_cells = (width as usize) * (height as usize);
-        if total_cells < tank_count {
-            return Err(BattleError::SpawnAreaTooSmall);
-        }
-
-        let mut fixed_cells: Vec<Cell> = Vec::new();
-        for &cell in &spec.spawns {
-            if !fixed_cells.contains(&cell) {
-                fixed_cells.push(cell);
-            }
-        }
-
-        if fixed_cells.len() >= tank_count {
-            let spawns = fixed_cells
-                .into_iter()
-                .take(tank_count)
-                .map(|cell| {
-                    let position = maze.cell_center(cell).expect("自定义出生格已校验有效");
-                    TankPose::new(position, rng.rand_01() * 360.0)
-                })
-                .collect();
-            return Ok((maze, spawns));
-        }
-
-        if fixed_cells.is_empty() {
-            let available = Self::pick_custom_spawn_component(&maze, tank_count, rng)?;
-            if team_2v2 && tank_count == 4 {
-                let spawns = Self::pick_team_2v2_spawns(&maze, &available, rng);
-                return Ok((maze, spawns));
-            }
-            if spread_spawns && tank_count >= 2 {
-                let spawns = Self::pick_spread_spawns(&maze, &available, tank_count, rng);
-                return Ok((maze, spawns));
-            }
-            let mut pool = available;
-            let mut spawns = Vec::with_capacity(tank_count);
-            for _ in 0..tank_count {
-                let index = rng.rand_int(pool.len() as u32) as usize;
-                let cell = pool.swap_remove(index);
-                let position = maze.cell_center(cell).expect("连通分量中的格子必然有效");
-                spawns.push(TankPose::new(position, rng.rand_01() * 360.0));
-            }
-            return Ok((maze, spawns));
-        }
-
-        // 部分固定出生点：先落固定格，其余坦克从同一连通区（不足时从全图剩余格）随机补齐。
-        let mut spawns = Vec::with_capacity(tank_count);
-        for &cell in &fixed_cells {
-            let position = maze.cell_center(cell).expect("自定义出生格已校验有效");
-            spawns.push(TankPose::new(position, rng.rand_01() * 360.0));
-        }
-        let needed = tank_count - spawns.len();
-        let mut remaining: Vec<Cell> = maze
-            .reachable_from(fixed_cells[0])
-            .into_iter()
-            .filter(|c| !fixed_cells.contains(c))
-            .collect();
-        if remaining.len() < needed {
-            for y in 0..height {
-                for x in 0..width {
-                    let c = Cell::new(x, y);
-                    if !fixed_cells.contains(&c) && !remaining.contains(&c) {
-                        remaining.push(c);
-                    }
-                }
-            }
-        }
-        if remaining.len() < needed {
-            return Err(BattleError::SpawnAreaTooSmall);
-        }
-        for _ in 0..needed {
-            let index = rng.rand_int(remaining.len() as u32) as usize;
-            let cell = remaining.swap_remove(index);
-            let position = maze.cell_center(cell).expect("网格内格子必然有效");
-            spawns.push(TankPose::new(position, rng.rand_01() * 360.0));
-        }
-        Ok((maze, spawns))
-    }
-
-    fn pick_custom_spawn_component(
-        maze: &Maze,
-        tank_count: usize,
-        rng: &mut SplitMix64,
-    ) -> Result<Vec<Cell>, BattleError> {
-        let (width, height) = maze.dimensions();
-        let w = width as usize;
-        let cell_count = w * (height as usize);
-        let first = rng.rand_int(cell_count as u32) as usize;
-        let mut visited = vec![false; cell_count];
-        let mut largest: Vec<Cell> = Vec::new();
-        for index in (first..cell_count).chain(0..first) {
-            if visited[index] {
-                continue;
-            }
-            let cell = Cell::new((index % w) as u32, (index / w) as u32);
-            let comp = maze.reachable_from(cell);
-            for &c in &comp {
-                visited[c.x as usize + c.y as usize * w] = true;
-            }
-            if comp.len() >= 2 * tank_count {
-                return Ok(comp);
-            }
-            if comp.len() > largest.len() {
-                largest = comp;
-            }
-        }
-        if largest.len() >= tank_count {
-            return Ok(largest);
-        }
-        let mut all = Vec::with_capacity(cell_count);
-        for y in 0..height {
-            for x in 0..width {
-                all.push(Cell::new(x, y));
-            }
-        }
-        if all.len() >= tank_count {
-            Ok(all)
-        } else {
-            Err(BattleError::SpawnAreaTooSmall)
-        }
     }
 
     /// 贪心最远 BFS 距离分散采样，彻底避免 4~8 人出生贴脸。
@@ -941,31 +763,18 @@ impl Battle {
         ]
     }
 
-    /// 重开一个回合并保留比分。若设置了自定义迷宫则按自定义迷宫重建，否则按原版逻辑随机生成。
-    /// 调用成功后仍处于当前逻辑 tick。
+    /// 重开一个回合并保留比分。调用成功后仍处于当前逻辑 tick。
     pub fn restart_round(&mut self) -> Result<(), BattleError> {
         let mut rng = self.rng.clone();
-        let (maze, spawns) = if let Some(spec) = &self.custom_map {
-            Self::generate_custom_round(
-                self.tanks.len(),
-                spec,
-                self.spread_spawns,
-                self.team_2v2,
-                &mut rng,
-            )?
-        } else {
-            Self::generate_round_with_policy(
-                self.tanks.len(),
-                self.fixed_maze,
-                self.spread_spawns,
-                self.team_2v2,
-                &mut rng,
-            )?
-        };
+        let (maze, spawns) = Self::generate_round_with_policy(
+            self.tanks.len(),
+            self.fixed_maze,
+            self.spread_spawns,
+            self.team_2v2,
+            &mut rng,
+        )?;
         let tanks = Self::spawn_tanks(&maze, &spawns)?;
         self.special = SpecialWeapons::new(tanks.len());
-        self.crates
-            .set_no_crate_cells(self.custom_map.as_ref().map_or(&[], |m| &m.no_crate_cells));
         self.crates.reset_round(&maze, &tanks, &mut self.rng);
         self.maze = maze;
         self.tanks = tanks;
@@ -996,18 +805,6 @@ impl Battle {
 
     pub fn set_fixed_maze(&mut self, fixed_maze: Option<MazeOptions>) {
         self.fixed_maze = fixed_maze;
-    }
-
-    /// 设置或清除纯 4399 自定义迷宫规格。传入 `None` 时恢复原版随机迷宫生成；
-    /// 立即同步禁箱格规则，并在下次 `restart_round()` 时重建自定义迷宫与出生点。
-    pub fn set_custom_map(&mut self, map: Option<CustomMapSpec>) {
-        self.crates
-            .set_no_crate_cells(map.as_ref().map_or(&[], |m| &m.no_crate_cells));
-        self.custom_map = map;
-    }
-
-    pub fn custom_map(&self) -> Option<&CustomMapSpec> {
-        self.custom_map.as_ref()
     }
 
     /// 原版 4399 护盾规则（已移除无敌帧与全伤吸收，始终为 `false`；保留接口以兼容既有协议与调用方）。
@@ -2572,97 +2369,5 @@ mod tests {
             .any(|ev| matches!(ev, SimEvent::ToroChargeStart { owner: 0, .. })));
         let bs_bytes = bs.to_state_bytes();
         assert_eq!(Battle::from_state_bytes(&bs_bytes).unwrap(), bs);
-    }
-
-    #[test]
-    fn custom_map_round_spawns_no_crate_cells_and_state_roundtrip() {
-        // 4x2 fully open arena with fixed spawns at opposite corners and excluded crate cells
-        let mut passages = Vec::new();
-        for y in 0..2 {
-            for x in 0..4 {
-                if x + 1 < 4 {
-                    passages.push((Cell::new(x, y), Cell::new(x + 1, y)));
-                }
-                if y + 1 < 2 {
-                    passages.push((Cell::new(x, y), Cell::new(x, y + 1)));
-                }
-            }
-        }
-        let spec = CustomMapSpec {
-            width: 4,
-            height: 2,
-            passages,
-            spawns: vec![Cell::new(0, 0), Cell::new(3, 1)],
-            no_crate_cells: vec![Cell::new(1, 0), Cell::new(2, 0), Cell::new(1, 1)],
-        };
-        let options = BattleSettings::default().with_crates(CrateSettings::new(3, 0.05));
-        let mut battle = Battle::new_with_custom_map(2, options, spec.clone(), 4399).unwrap();
-        assert_eq!(battle.custom_map(), Some(&spec));
-        assert_eq!(battle.maze().dimensions(), (4, 2));
-        assert_eq!(
-            battle.maze().cell_at(battle.tanks()[0].pose().position),
-            Some(Cell::new(0, 0))
-        );
-        assert_eq!(
-            battle.maze().cell_at(battle.tanks()[1].pose().position),
-            Some(Cell::new(3, 1))
-        );
-
-        // State bytes must preserve custom_map & no_crate_cells across roundtrip
-        let state = battle.to_state_bytes();
-        let mut restored = Battle::from_state_bytes(&state).unwrap();
-        assert_eq!(restored, battle);
-        assert_eq!(restored.custom_map(), Some(&spec));
-
-        // Crate spawns must skip no_crate_cells
-        for _ in 0..30 {
-            let _ = restored.debug_spawn_crate();
-        }
-        for crate_item in restored.snapshot().crates() {
-            let cell = restored.maze().cell_at(crate_item.position).unwrap();
-            assert!(
-                !spec.no_crate_cells.contains(&cell),
-                "crate spawned in excluded cell {cell:?}"
-            );
-        }
-
-        // Restart round keeps the exact custom map walls and fixed spawns
-        restored.restart_round().unwrap();
-        assert_eq!(restored.maze().dimensions(), (4, 2));
-        assert_eq!(restored.maze().wall_segments(), battle.maze().wall_segments());
-        assert_eq!(
-            restored.maze().cell_at(restored.tanks()[0].pose().position),
-            Some(Cell::new(0, 0))
-        );
-        assert_eq!(
-            restored.maze().cell_at(restored.tanks()[1].pose().position),
-            Some(Cell::new(3, 1))
-        );
-
-        // Partial spawns (1 fixed spawn for 3 tanks) -> slot 0 uses fixed spawn, others fall back cleanly
-        let partial = CustomMapSpec {
-            spawns: vec![Cell::new(0, 0)],
-            ..spec.clone()
-        };
-        let b3 = Battle::new_with_custom_map(3, options, partial, 4399).unwrap();
-        assert_eq!(
-            b3.maze().cell_at(b3.tanks()[0].pose().position),
-            Some(Cell::new(0, 0))
-        );
-        assert_ne!(
-            b3.maze().cell_at(b3.tanks()[1].pose().position),
-            Some(Cell::new(0, 0))
-        );
-        assert_ne!(
-            b3.maze().cell_at(b3.tanks()[2].pose().position),
-            Some(Cell::new(0, 0))
-        );
-
-        // Clearing custom map restores standard random maze generation
-        battle.set_custom_map(None);
-        assert!(battle.custom_map().is_none());
-        battle.restart_round().unwrap();
-        let (w, h) = battle.maze().dimensions();
-        assert!((4..=12).contains(&w) && (4..=10).contains(&h));
     }
 }

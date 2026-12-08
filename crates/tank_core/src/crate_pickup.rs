@@ -138,7 +138,6 @@ pub(crate) struct CrateSystem {
     timer: f64,
     first_wave_done: bool,
     reachable: Vec<Cell>,
-    no_crate_cells: Vec<Cell>,
     boxes: Vec<CratePickup>,
     enabled: Vec<WeaponKind>,
     enabled_equipment: Vec<EquipmentKind>,
@@ -151,7 +150,6 @@ impl CrateSystem {
             timer,
             first_wave_done,
             reachable,
-            no_crate_cells: _,
             boxes,
             enabled,
             enabled_equipment,
@@ -230,7 +228,6 @@ impl CrateSystem {
             timer,
             first_wave_done,
             reachable,
-            no_crate_cells: Vec::new(),
             boxes,
             enabled,
             enabled_equipment,
@@ -248,18 +245,12 @@ impl CrateSystem {
             timer: 0.0,
             first_wave_done: false,
             reachable: Vec::new(),
-            no_crate_cells: Vec::new(),
             boxes: Vec::new(),
             enabled: WeaponKind::IMPLEMENTED_SPECIALS.to_vec(),
             enabled_equipment: DEFAULT_CRATE_EQUIPMENT.to_vec(),
         };
         system.reset_round(maze, tanks, rng);
         system
-    }
-
-    pub(crate) fn set_no_crate_cells(&mut self, cells: &[Cell]) {
-        self.no_crate_cells.clear();
-        self.no_crate_cells.extend_from_slice(cells);
     }
 
     pub(crate) fn settings(&self) -> CrateSettings {
@@ -431,17 +422,10 @@ impl CrateSystem {
         }
 
         // 为每个可达候选格计算到全部存活坦克的迷宫距离极差（越小越等距）与均方差
-        let enforce_no_crate = !self.no_crate_cells.is_empty()
-            && self.reachable.iter().any(|cell| {
-                !self.no_crate_cells.contains(cell)
-                    && !self.boxes.iter().any(|item| item.cell == *cell)
-                    && !alive_cells.contains(cell)
-            });
         let mut candidates: Vec<(bool, f64, f64, f64, Cell)> = Vec::new();
         for &cell in &self.reachable {
             if self.boxes.iter().any(|item| item.cell == cell)
                 || alive_cells.iter().any(|&tc| tc == cell)
-                || (enforce_no_crate && self.no_crate_cells.contains(&cell))
             {
                 continue;
             }
@@ -532,22 +516,7 @@ impl CrateSystem {
             .filter(|tank| tank.is_alive())
             .filter_map(|tank| maze.cell_at(tank.pose().position))
             .collect();
-        let filtered: Vec<Cell>;
-        let pool: &[Cell] = if self.no_crate_cells.is_empty() {
-            &self.reachable
-        } else {
-            filtered = self
-                .reachable
-                .iter()
-                .copied()
-                .filter(|c| !self.no_crate_cells.contains(c))
-                .collect();
-            if filtered.is_empty() {
-                &self.reachable
-            } else {
-                &filtered
-            }
-        };
+        let pool = &self.reachable;
         for attempt in 0..6 {
             let cell = pool[rng.rand_int(pool.len() as u32) as usize];
             // AS1 draws a sixth candidate but its spawn condition rejects that attempt.
@@ -857,53 +826,5 @@ mod tests {
                 item.cell
             );
         }
-    }
-
-    #[test]
-    fn no_crate_cells_are_skipped_when_other_cells_exist() {
-        let edges: Vec<_> = (1..7)
-            .map(|x| (Cell::new(x - 1, 0), Cell::new(x, 0)))
-            .collect();
-        let maze = Maze::from_passages(7, 1, &edges).unwrap();
-        let t0 = Tank::new(
-            0,
-            TankPose::new(maze.cell_center(Cell::new(0, 0)).unwrap(), 0.0),
-            maze.scale(),
-        );
-        let t1 = Tank::new(
-            1,
-            TankPose::new(maze.cell_center(Cell::new(6, 0)).unwrap(), 0.0),
-            maze.scale(),
-        );
-        let tanks = [t0, t1];
-        let mut rng = SplitMix64::new(4399);
-        let mut system = CrateSystem::new(&maze, &tanks, CrateSettings::new(5, 1.0), &mut rng);
-        // Exclude the exact midpoint (3,0) and (4,0): wave 1 must avoid them!
-        let excluded = [Cell::new(3, 0), Cell::new(4, 0)];
-        system.set_no_crate_cells(&excluded);
-        let mut events = Vec::new();
-        system.timer = 1.0;
-        system.advance_spawn_timer(&maze, &tanks, &mut rng, &mut events);
-        assert_eq!(system.boxes.len(), 1);
-        assert!(!excluded.contains(&system.boxes[0].cell));
-
-        // Later random spawns must also avoid excluded cells whenever other cells exist.
-        for _ in 0..40 {
-            system.boxes.clear();
-            if system.try_spawn(&maze, &tanks, &mut rng, &mut events) {
-                assert!(
-                    !excluded.contains(&system.boxes[0].cell),
-                    "crate spawned on excluded cell {:?}",
-                    system.boxes[0].cell
-                );
-            }
-        }
-
-        // If every cell is excluded, fallback still permits spawning cleanly.
-        let all: Vec<Cell> = (0..7).map(|x| Cell::new(x, 0)).collect();
-        system.set_no_crate_cells(&all);
-        system.boxes.clear();
-        let spawned = (0..20).any(|_| system.try_spawn(&maze, &tanks, &mut rng, &mut events));
-        assert!(spawned, "should fall back cleanly if every cell is excluded");
     }
 }

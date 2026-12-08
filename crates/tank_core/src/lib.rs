@@ -23,8 +23,7 @@ pub use bullet::Bullet;
 pub use config::{BattleOptions, BattleSettings, CrateSettings, MazeOptions, MAX_TANKS};
 pub use math::Point;
 pub use maze::{
-    Cell, CustomMapSpec, DeadEndPenalties, DistanceField, Maze, MazeError, WallHitQuery,
-    WallSegment, CUSTOM_MAP_MAX_DIM, CUSTOM_MAP_MIN_DIM,
+    Cell, DeadEndPenalties, DistanceField, Maze, MazeError, WallHitQuery, WallSegment,
 };
 pub use replay::{decode_input, encode_input, TtrepError, TtrepReplay, TTREP_MAGIC, TTREP_VERSION};
 pub use rng::{GameRng, SplitMix64};

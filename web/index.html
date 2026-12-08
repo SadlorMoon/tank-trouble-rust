@@ -331,7 +331,7 @@
           </div>
         </section>
 
-        <!-- Tab 5: Community Mods & Custom Map Workshop -->
+        <!-- Tab 5: Community Mods Workshop -->
         <section id="panelMods" class="tab-panel">
           <div class="section-head">
             <div>
@@ -373,20 +373,6 @@
                 <option value="classic_4399">4399 原版特效</option>
               </select>
               <span id="modVfxDesc" class="mod-card-desc">原版 4399 像素粒子、激光、护盾与爆炸特效</span>
-            </div>
-
-            <div class="mod-card">
-              <div class="mod-card-head">
-                <span class="mod-card-title">自定义地图 (Maps)</span>
-                <span class="mod-card-path">mods/maps/</span>
-              </div>
-              <div class="mod-map-row">
-                <select id="modMapSelect" class="arcade-select mod-select" aria-label="选择自定义地图">
-                  <option value="">随机经典迷宫 (默认)</option>
-                </select>
-                <button id="btnOpenMapEditor" type="button" class="arcade-btn primary small">地图编辑器</button>
-              </div>
-              <span id="modMapDesc" class="mod-card-desc">选择社区地图或使用内置网格编辑器现场制作并试玩</span>
             </div>
           </div>
 
@@ -465,60 +451,6 @@
             <button id="btnTouchModalReset" type="button" class="arcade-btn">全部恢复默认</button>
           </div>
         </section>
-      </div>
-    </div>
-  </div>
-
-  <!-- Interactive Custom Map Editor Modal (Opened from Mods Tab) -->
-  <div id="mapEditorModal" class="menu-modal map-editor-modal hidden" role="dialog" aria-modal="true" aria-label="自定义地图编辑器">
-    <div id="mapEditorBackdrop" class="menu-backdrop"></div>
-    <div class="menu-card map-editor-card">
-      <header class="menu-header">
-        <div class="menu-brand">
-          <span class="brand-badge">MAP</span>
-          <span class="brand-title">4399 自定义地图编辑器</span>
-        </div>
-        <span id="mapEditorBfsBadge" class="status-badge ok">✓ 全图连通</span>
-        <button id="btnCloseMapEditor" type="button" class="close-menu-btn" title="关闭编辑器 (Esc)">× 关闭</button>
-      </header>
-
-      <div class="menu-body map-editor-body">
-        <div class="map-editor-toolbar">
-          <label class="field">
-            <span>名称</span>
-            <input id="mapEditorName" type="text" class="arcade-input short-input" value="自定义竞技场" maxlength="32" />
-          </label>
-          <label class="field">
-            <span>宽 (3-15)</span>
-            <input id="mapEditorWidth" type="number" class="arcade-input map-dim-input" min="3" max="15" value="7" />
-          </label>
-          <label class="field">
-            <span>高 (3-12)</span>
-            <input id="mapEditorHeight" type="number" class="arcade-input map-dim-input" min="3" max="12" value="5" />
-          </label>
-          <div class="rule-switch-group" role="group" aria-label="编辑模式">
-            <button type="button" class="arcade-btn small selected-preset" data-editor-mode="wall" aria-pressed="true">墙壁</button>
-            <button type="button" class="arcade-btn small" data-editor-mode="spawn" aria-pressed="false">出生点</button>
-            <button type="button" class="arcade-btn small" data-editor-mode="no_crate" aria-pressed="false">禁箱格</button>
-          </div>
-          <div class="btn-group">
-            <button id="btnMapOpenAll" type="button" class="chip-btn">全通</button>
-            <button id="btnMapWallAll" type="button" class="chip-btn">全墙</button>
-            <button id="btnMapSymmetric" type="button" class="chip-btn">对称生成</button>
-          </div>
-        </div>
-
-        <div class="map-editor-canvas-wrap">
-          <canvas id="mapEditorCanvas" class="map-editor-canvas" aria-label="地图网格画布"></canvas>
-        </div>
-
-        <div class="map-editor-footer">
-          <span id="mapEditorStats" class="meta-readout">点击内部格边切换墙壁；红色格代表未连通隔离区</span>
-          <div class="btn-group">
-            <button id="btnMapExport" type="button" class="arcade-btn">导出 map.json</button>
-            <button id="btnMapPlayLocal" type="button" class="arcade-btn primary">本地试玩</button>
-          </div>
-        </div>
       </div>
     </div>
   </div>
