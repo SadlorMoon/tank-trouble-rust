@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 5787 条步骤事件）
-> 完整无截断渲染：137 轮用户输入，973 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 5987 条步骤事件）
+> 完整无截断渲染：138 轮用户输入，980 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -3825,7 +3825,7 @@ WebSocket 握手直接返回了 `101 Switching Protocols`，确认 `[SSH_TUNNEL_
 
 ### Assistant #461 (2026-12-05T05:53:04Z)
 
-你电脑的 OpenSSH 服务端配置目前仅开启了 `password` 认证（为了不擅动你系统层的 `sshd_config` 配置，我不改系统服务），改用本机私有[REDACTED]ACTED]（存在本机 `<USER_HOME>\.gemini\tools\` 下，绝不进入代码仓库）让 `tanktest_ssh.py` 免命令行传密自动登录；接下来立刻进入第二步：在 `Desktop\tanktest\tank-trouble-rust` 拉取最新代码并用 16 线程编译全套 Release 二进制。
+你电脑的 OpenSSH 服务端配置目前仅开启了 `password` 认证（为了不擅动你系统层的 `sshd_config` 配置，我不改系统服务），改用本机私有[REDACTED]（存在本机 `<USER_HOME>\.gemini\tools\` 下，绝不进入代码仓库）让 `tanktest_ssh.py` 免命令行传密自动登录；接下来立刻进入第二步：在 `Desktop\tanktest\tank-trouble-rust` 拉取最新代码并用 16 线程编译全套 Release 二进制。
 
 ### Assistant #462 (2026-12-05T05:54:16Z)
 
@@ -3848,7 +3848,7 @@ WebSocket 握手直接返回了 `101 Switching Protocols`，确认 `[SSH_TUNNEL_
 三步已经全部跑通并验证完成！
 
 1. **免命令行传密直连通道就绪**：
-   - 检测到你电脑 OpenSSH 服务端目前仅允许 `password` 认证（为了不擅动你的系统 `sshd_config`，我没有改系统服务），已将连接封装到本机专用脚本 [tanktest_ssh.py](file:///<USER_HOME>/.gemini/tools/tanktest_ssh.py) + 仅限本机可读的私有[REDACTED]ACTED]（完全在 Git 仓库之外），后续所有子代理调用零密码[REDACTED]ACTED] SFTP 传输。
+   - 检测到你电脑 OpenSSH 服务端目前仅允许 `password` 认证（为了不擅动你的系统 `sshd_config`，我没有改系统服务），已将连接封装到本机专用脚本 [tanktest_ssh.py](file:///<USER_HOME>/.gemini/tools/tanktest_ssh.py) + 仅限本机可读的私有[REDACTED]（完全在 Git 仓库之外），后续所有子代理调用零密码[REDACTED]ACTED] SFTP 传输。
 2. **`Desktop\tanktest\tank-trouble-rust` 全套 16 线程 Release 编译完成**：
    - 已 `git pull` 至最新 `5267292`，并在 `Desktop\tanktest\` 内放置了便携 `dlltool-lld.cmd` 包装脚本；
    - 仅耗时 **1 分 03 秒**全部编好 3 个 Release 程序：
@@ -3898,7 +3898,7 @@ ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEd0QO7lTTXYvgGriaSdo0ndxcYB3wZun8wtNBSO6eHr
 
 ### Assistant #469 (2026-12-05T06:03:44Z)
 
-收到，我立刻用纯 ED25519 公私钥（完全不传密码[REDACTED]ACTED]，通过后顺手删掉本机临时密码[REDACTED]ACTED]。
+收到，我立刻用纯 ED25519 公私钥（完全不传密码[REDACTED]ACTED]，通过后顺手删掉本机临时密码[REDACTED]。
 
 ### Assistant #470 (2026-12-05T06:04:06Z)
 
@@ -7548,10 +7548,10 @@ JS 我只做了函数引用扫描，没发现死函数，但那个扫描不完�
 | **明文密码[REDACTED]ACTED] | **0 泄漏** | 跨全部历史 blob 精确匹配结果为 **0**；此前入库的对话日志里原本就已脱敏为 `[REDACTED]ACTED]`。 |
 | **GitHub / 云厂商 / AI API Token**（`ghp_`、`github_pat_`、`AIza`、`AKIA`、`sk-` 等） | **0 泄漏** | 全部历史提交均为 **0**。 |
 | **服务器公网 IP / 局域网 IP**（`[SERVER_IP]`、`[LAN_IP]`） | **0 泄漏** | **从未**出现在任何已推送的历史提交中。 |
-| **旧隧道域名**（`[SSH_TUNNEL_HOST]`）与本机路径 | **仅在历史对话记录中出现过** | 出现在旧提交的 `docs/CONVERSATION_PURE_4399.md` 与 `transcript_pure_4399.jsonl` 里（无密码[REDACTED]，只是纯域名与路径文本）；刚才更新的脱敏脚本已经把最新工作区里的这些域名、IP 和路径全部替换干净了。 |
+| **旧隧道域名**（`[SSH_TUNNEL_HOST]`）与本机路径 | **仅在历史对话记录中出现过** | 出现在旧提交的 `docs/CONVERSATION_PURE_4399.md` 与 `transcript_pure_4399.jsonl` 里（无密码[REDACTED]ACTED]，只是纯域名与路径文本）；刚才更新的脱敏脚本已经把最新工作区里的这些域名、IP 和路径全部替换干净了。 |
 
 ### 小结
-- **账号密码[REDACTED]ACTED] 私钥、Token 全部安全，不需要换密码[REDACTED]ACTED]。**
+- **账号密码[REDACTED] 私钥、Token 全部安全，不需要换密码[REDACTED]ACTED]。**
 - 如果你不介意历史提交里留过旧的 `[SSH_TUNNEL_HOST]` 纯域名，直接正常推送本次修复即可；如果想把历史 commit 里的旧域名记录也彻底抹掉，才需要做 `git filter-repo` + 强推（一般没必要，因为没有凭证）。
 
 现在要不要直接把第一批修复 + 最新脱敏后的对话日志一起 `commit` 并 `push` 到 `origin/main`？
@@ -8489,3 +8489,94 @@ JS 语法检查与 `tank_wasm` 单测全部通过，正在完成 `web/tank_wasm.
 ### Assistant #973 (2026-12-08T16:53:26Z)
 
 已彻底清除所有自定义地图与地图编辑器代码（涵盖 `tank_core`、`tank_net`、`tank_server`、`tank_wasm`、`web/` 与 `mods/maps/`，保留皮肤/音效/特效/Bot Mod 完整不变），正在运行全量测试并重建 WASM 与 Release 二进制。
+
+### Assistant #974 (2026-12-08T16:56:53Z)
+
+全量测试与 WASM / Release 构建均零警告通过，正在同步对话记录并推送移除自定义地图与编辑器的改动到 `origin/main`。
+
+### Assistant #975 (2026-12-08T16:57:07Z)
+
+### 一、自定义地图与编辑器已全部删除（已推送 `1ab4fb5`）
+已彻底清空全栈自定义地图与编辑器代码，**净删 3,210 行**（`+249 / -3,459`），皮肤 / 音效 / 特效 / 社区 Bot Mod 保持 100% 完好：
+- 删除了 [web/js/map_editor.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/js/map_editor.js) 与 `mods/maps/crossroads/map.json`。
+- 移除了 [maze.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/maze.rs) 的 `CustomMapSpec` / JSON 解析器、[crate_pickup.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/crate_pickup.rs) 的 `no_crate_cells`、[battle.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/battle.rs) 的自定义图分支、[tank_net/src/lib.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_net/src/lib.rs) 的 `CustomMapWire`、[tank_server](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/src/mods.rs) 的 `/api/mods/maps/`、以及 [tank_wasm](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_wasm/src/lib.rs) 与 [web/app.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/app.js) / [web/index.html](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/index.html) 的全部对应入口。
+- 全量 `cargo test --workspace --all-targets`（`-D warnings`）、`web/tank_wasm.wasm` 与 Release 版 `tank_desktop.exe` / `tank_server.exe` / `tank_arena.exe` 全部零警告通过，并已同步主会话记录后推送。
+
+---
+
+### 二、核验结果：哪些是真问题，哪些不用改？
+
+我对照当前源码逐条核验了这份报告：**它挖出来的问题几乎全是真的，基本零幻觉！** 整理成 3 组给你决策：
+
+#### A 组：100% 实锤真 Bug（强烈建议全部立刻修）
+1. **P1-19 迷宫墙缓存键碰撞（画错墙 / 幽灵墙）** — [hud_renderer.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/js/hud_renderer.js#L1415-L1422)
+   - `arenaKey` 只拼了回合号、宽高、墙数、首末两面墙，且重开局不清空 `arenaKey`，导致种子 9 和 27 键完全一样，物理用新图、画面画旧墙！改成完整墙坐标哈希 + 新局清空即可根治。
+2. **P1-01 联机校验和错位 1 帧** — [runtime.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_wasm/src/runtime.rs#L458-L468)、[room.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/src/room.rs#L923-L935)
+   - 客户端发 `tick = N+1` 却附带 tick `N` 的 `state_checksum()`，服务端拿 `N+1` 去查历史表，白白触发假失步重同步。
+3. **P1-04 内置 2v2 蛮牛冲锋会撞死队友** — [equipment.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/equipment.rs#L413-L417)
+   - 判友军漏了 `battle.team_2v2`，只查了 `custom_teams` 和隐式 6 人 3v3。
+4. **P1-02 六人混战被隐式当 3v3 提前结束** — [battle.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/battle.rs#L1225-L1264)
+   - 只要人数 == 6 且没传 `custom_teams`，就会自动按 3v3 算分、一边死光就结束。应改成显式 `team_3v3` 或统一走 `custom_teams`。
+5. **P1-09 `restart_round` 的 RNG 错用** — [battle.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/battle.rs#L946-L978)
+   - 刷箱重置消耗了 `self.rng`，结果后面一行 `self.rng = rng` 把它覆盖回滚了。
+6. **P1-06 16 人局随机到偏小尺寸直接报错** — [battle.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/battle.rs#L616-L630)
+   - 随机宽高放在重试循环外面，16 人时有 10/63 概率抽到 `< 32` 格直接报错中止。
+7. **P1-15 单机打开菜单/设置时不暂停战斗** — [app.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/app.js#L3963-L3989)
+   - 离线打 Laika 时点开菜单会被 AI 打死，原版开设置会 `frozen`。
+8. **P1-17 低帧率追赶丢中间帧音效与特效** — [app.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/app.js#L3968-L3988)
+   - 卡顿补跑 2~4 tick 时只在循环结束后读一次快照，中间帧的爆炸/开火声音会丢。
+9. **P2-01 / P2-06 / P2-08 三个顺手能秒修的小 Bug**
+   - `P2-01`：地雷碎片经过联机快照恢复后归因变破片弹（序列化补 `from_mine` 即可）。
+   - `P2-06`：联机对战期间每个 25Hz tick 都在无条件重建大厅席位 DOM（只在 `welcome`/`lobby` 事件时渲染即可）。
+   - `P2-08`：残留未引用的旧文件 [web/audio4399.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/audio4399.js) 直接删掉即可。
+
+#### B 组：原版 4399 玩法/手感对齐项（看你需不需要对齐）
+- **P1-10 按住开火满弹后自动补射**：原版 5 颗弹满时按住开火，只要场上一颗消失就会立刻自动补发，目前必须松手再按。**建议修**，手感更顺。
+- **P1-11 激光瞄准线（`aimer`）**：原版 200 步预算内可多次反弹、碰到第一辆活车就截断；目前最多折 1 次墙且穿透坦克。**建议修**。
+- **P1-12 / P1-13 遥控导弹**：原版发射者死后导弹仍会惯性飞完、不能二次按开火自毁、且普通护盾不会弹飞遥控导弹。*(注意：二次按取消原本是给 Laika 避险用的，如果想完全对齐 4399 可以把这三项一起对齐并调整 Laika 逻辑)*。
+- **P1-05 出生朝向按 10° 整档**：原版出生角是 36 档 10° 倍数，目前是连续浮点，改 1 行就能对齐。
+- **P2-03 追踪弹提示音间隔**：目前按直线距离算，原版按绕墙迷宫距离算，改起来也很干净。
+
+#### C 组：有意增强 / 无需按原版回退（审计 AI 自己也标了不用强改）
+- **P1-07 全武器 + 护盾/蛮牛默认池**（打 Laika 不应该锁死只有激光）。
+- **P1-08 第一波公平等距刷箱**（我们之前专门做的防脸黑机制）。
+- **P1-14 经典鼠标车心不突变 180° + 允许键盘辅助倒车**（比原版 `atan(0/0)` 突然甩尾体验更好）。
+- **P1-16 更聪明的 Laika AI**（强化防自伤/战术，不用改蠢）。
+- **P1-03 / P1-18 / P2-02 / P2-05 / P2-07**：属于录像 v2 升级、深度哈希或长录像异步索引等中长期工程项，不是紧急玩法问题。
+
+---
+
+### 三、客观评价：这个审计 AI 智力怎么样？
+
+**非常高，妥妥的一流（S 级）代码审计水平。** 具体强在 5 个很少见的点：
+1. **真的动手跑代码找反例，而不是纯看代码瞎猜**：环境里没装 Rust，它居然直接用 Node 实例化了仓库里的 `web/tank_wasm.wasm`，跑出**种子 9 vs 27 迷宫缓存键碰撞**、**种子 4399 的 83.70238° 出生角**、**tick 437 双箱**、**遥控弹 tick 3 消失**等可复现正例，执行力极强。
+2. **极高的精准度，几乎零幻觉**：跨了 8 个 crate + 前端 JS + 69 个反编译 AS 文件，能把 `tank_wasm` 发 `N+1` 却带 `N` 的 checksum、`restart_round` 里 `self.rng` 被局部 `rng` 覆盖、`team_2v2` 在蛮牛撞击里漏判、6 人 FFA 撞上隐式 3v3 这些藏得很深的隐蔽 Bug 全揪出来，行号全部对得上。
+3. **逻辑边界极其克制、不装懂、不夸张**：主动写明“0 个 P0”、哪些路径没真跑 Flash/浏览器、哪些只是风险推演而非已测故障，也没把“电击弹（原版未进默认池）”和“4399 账号 XP”胡乱算成缺失 Bug。
+4. **读得懂设计意图**：能准确把蛮牛增强、自定义地图、联机架构与真正的内部自相矛盾分开，没有傻傻地要求“为了对齐原版把所有好功能都删掉”。
+5. **唯一的小毛病**：报告里把“有意增强（比如全道具池、公平刷箱、增强 Laika）”也放进了 P1 列表计数，略微拉高了 P1 数量（实际真正算 Bug 的大约 10 个左右），但它在正文里都诚实注明了“代码明写的意图，适合保留”。
+
+**下一步**：如果你想把 **A 组全部真 Bug**（以及 **B 组** 里你想要的原版手感对齐项，比如满弹按住自动补射、激光多段瞄准线、遥控弹规则）一口气修掉，告诉我“**修 A 组**”或“**A + B 全修**”，我马上安排！
+
+## User #138 (2026-12-08T16:59:12Z)
+
+A + B 全修
+
+### Assistant #976 (2026-12-08T17:09:28Z)
+
+正在运行全工作区 `cargo test --workspace --all-targets`（`-D warnings`），等待测试结果返回。
+
+### Assistant #977 (2026-12-08T17:10:18Z)
+
+已将 `Maze::homing_distances` 设为 `pub`，正在重跑全工作区测试套件（`-D warnings`）。
+
+### Assistant #978 (2026-12-08T17:11:19Z)
+
+所有 crate 已通过零警告编译，正在运行全工作区测试套件（含全部新增回归测试）。
+
+### Assistant #979 (2026-12-08T17:12:10Z)
+
+正在验证 `tank_wasm` 单元测试。
+
+### Assistant #980 (2026-12-08T17:13:00Z)
+
+全工作区单元测试与集成测试已 100% 通过（0 警告），正在编译 `web/tank_wasm.wasm` 与 Release 二进制文件。

@@ -31,6 +31,7 @@ pub(crate) fn muzzle(tank: &Tank, scale: f64) -> Point {
         .offset(tank.forward(), scale * BULLET_MUZZLE_OFFSET)
 }
 
+#[cfg(test)]
 pub(crate) fn clear_muzzle(tank: &Tank, maze: &Maze) -> Option<Point> {
     let center = tank.pose().position;
     let position = muzzle(tank, maze.scale());
@@ -42,6 +43,7 @@ pub(crate) fn clear_muzzle(tank: &Tank, maze: &Maze) -> Option<Point> {
     .then_some(position)
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) struct Shot {
     pub(crate) owner: TankId,
@@ -49,12 +51,14 @@ pub(crate) struct Shot {
     pub(crate) leaving_muzzle: bool,
 }
 
+#[cfg(test)]
 pub(crate) struct TankContact {
     pub(crate) time: f64,
     pub(crate) victim: TankId,
     pub(crate) normal: Option<Point>,
 }
 
+#[cfg(test)]
 impl TankContact {
     pub(crate) fn resolve(
         self,
@@ -82,6 +86,7 @@ pub(crate) fn reflect(vector: Point, normal: Point) -> Point {
     vector.offset(normal, -2.0 * vector.dot(normal) / normal.dot(normal))
 }
 
+#[cfg(test)]
 pub(crate) fn first_contact(
     tanks: &[Tank],
     from: Point,

@@ -473,7 +473,7 @@ pub(crate) struct FlightLine {
     pub to: Point,
     pub start: f64,
     pub end: f64,
-    /// Pure 4399 Shield only reflects ordinary Bullets (`None`) and `RcMissile`.
+    /// Pure 4399 Shield only reflects ordinary Bullets (`None`).
     pub shield_blockable: bool,
 }
 
@@ -484,7 +484,7 @@ pub(crate) fn trace_threat(
     kind: Option<ProjectileKind>,
     lines: &mut Vec<FlightLine>,
 ) {
-    let shield_blockable = matches!(kind, None | Some(ProjectileKind::RcMissile));
+    let shield_blockable = kind.is_none();
     let substeps = match kind {
         None => BULLET_SUBSTEPS,
         Some(ProjectileKind::FragBomb | ProjectileKind::Fragment) => FRAGHITCHECKINTERVALS,

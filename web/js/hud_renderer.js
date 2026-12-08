@@ -1340,8 +1340,12 @@ export class Renderer4399 {
       this.cssWidth = w;
       this.cssHeight = h;
       this.dpr = dpr;
-      this.arenaKey = '';
+      this.resetArenaCache();
     }
+  }
+
+  resetArenaCache() {
+    this.arenaKey = '';
   }
 
   /**
@@ -1415,9 +1419,34 @@ export class Renderer4399 {
   _ensureArenaCache(snap, layout) {
     const walls = Array.isArray(snap.walls) ? snap.walls : [];
     const dims = Array.isArray(snap.dimensions) ? snap.dimensions : [10, 7];
-    const firstWall = walls.length > 0 ? walls[0].join(',') : '';
-    const lastWall = walls.length > 1 ? walls[walls.length - 1].join(',') : '';
-    const key = `${snap.round}|${dims[0]}x${dims[1]}|${walls.length}|${firstWall}|${lastWall}|${this.canvas.width}x${this.canvas.height}|${snap.scale}|${layout.ox},${layout.oy}`;
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    for (let i = 0; i < walls.length; i++) {
+      const w = walls[i];
+      const x0 = Math.round(w[0]) | 0;
+      const y0 = Math.round(w[1]) | 0;
+      const x1 = Math.round(w[2]) | 0;
+      const y1 = Math.round(w[3]) | 0;
+
+      h1 = Math.imul(h1 ^ x0, 0x01000193);
+      h1 = Math.imul(h1 ^ y0, 0x01000193);
+      h1 = Math.imul(h1 ^ x1, 0x01000193);
+      h1 = Math.imul(h1 ^ y1, 0x01000193);
+
+      h2 = Math.imul(h2 ^ (x0 + Math.imul(i + 1, 0x85ebca6b)), 0xc2b2ae35);
+      h2 = ((h2 << 13) | (h2 >>> 19)) ^ y0;
+      h2 = Math.imul(h2 ^ x1, 0x27d4eb2f);
+      h2 = ((h2 << 15) | (h2 >>> 17)) ^ y1;
+      h2 = Math.imul(h2, 0x165667b1);
+    }
+    h1 ^= h1 >>> 16;
+    h1 = Math.imul(h1, 0x85ebca6b);
+    h1 ^= h1 >>> 13;
+    h2 ^= h2 >>> 16;
+    h2 = Math.imul(h2, 0xc2b2ae35);
+    h2 ^= h2 >>> 13;
+    const wallHash = `${(h1 >>> 0).toString(36)}_${(h2 >>> 0).toString(36)}`;
+    const key = `${snap.round}|${dims[0]}x${dims[1]}|${walls.length}|${wallHash}|${this.canvas.width}x${this.canvas.height}|${snap.scale}|${layout.ox},${layout.oy}`;
     if (this.arenaKey === key) return;
     this.arenaKey = key;
 

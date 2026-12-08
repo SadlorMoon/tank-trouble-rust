@@ -181,7 +181,7 @@ fn crate_snapshot_keeps_the_weapon_drawn_at_spawn() {
 }
 
 #[test]
-fn remote_locks_the_chassis_steers_by_keys_or_logic_coordinates_and_releases_on_second_press() {
+fn remote_locks_the_chassis_steers_by_keys_or_logic_coordinates_and_ignores_second_press() {
     assert_eq!(
         (
             REMOTESPEED,
@@ -245,26 +245,36 @@ fn remote_locks_the_chassis_steers_by_keys_or_logic_coordinates_and_releases_on_
         .unwrap();
     close(battle.snapshot().projectiles()[0].angle_deg, 345.0);
 
+    // 原版 4399：再次按开火不会取消飞行中的遥控弹，车身保持锁定且导弹继续飞行。
     battle.step(&[FIRE, IDLE]).unwrap();
-    let released = battle.snapshot();
-    assert!(released.projectiles().is_empty());
-    assert!(released.remote_signals().is_empty());
-    assert_eq!(released.tanks()[0].weapon, WeaponKind::Bullet);
-    assert!(!released.tanks()[0].control_locked);
-    battle.step(&[right, IDLE]).unwrap();
-    close(battle.tanks[0].pose().angle_deg, 100.0);
+    let still_flying = battle.snapshot();
+    assert_eq!(still_flying.projectiles().len(), 1);
+    assert_eq!(still_flying.projectiles()[0].kind, ProjectileKind::RcMissile);
+    assert_eq!(still_flying.tanks()[0].weapon, WeaponKind::RcMissile);
+    assert!(still_flying.tanks()[0].control_locked);
 }
 
 #[test]
-fn remote_expires_after_250_moving_frames_and_cleans_up_on_owner_or_target_death() {
+fn remote_expires_after_250_moving_frames_and_keeps_flying_unsteered_if_owner_dies() {
     let mut battle = arena();
     battle.tanks[0].set_weapon(WeaponKind::RcMissile);
     battle.step(&[FIRE, IDLE]).unwrap();
+
+    // 原版 4399：发射者阵亡后不再接收转向输入，但导弹继续飞行并仍可击杀敌车。
     let mut owner_dies = battle.clone();
     owner_dies.tanks[0].alive = false;
-    owner_dies.step(&[IDLE, IDLE]).unwrap();
-    assert!(owner_dies.snapshot().remote_signals().is_empty());
-    assert_eq!(owner_dies.tanks[0].weapon(), WeaponKind::Bullet);
+    let angle_before = owner_dies.snapshot().projectiles()[0].angle_deg;
+    owner_dies
+        .step(&[TankInput { left: true, ..IDLE }, IDLE])
+        .unwrap();
+    let after = owner_dies.snapshot();
+    assert_eq!(after.projectiles().len(), 1, "missile must survive owner death");
+    close(after.projectiles()[0].angle_deg, angle_before);
+    assert!(
+        after.remote_signals().is_empty(),
+        "dead owner should not emit radio rings"
+    );
+
     for tick in 2..=REMOTELIFETIME + 1 {
         battle.step(&[IDLE, IDLE]).unwrap();
         assert_eq!(
@@ -274,11 +284,17 @@ fn remote_expires_after_250_moving_frames_and_cleans_up_on_owner_or_target_death
     }
     assert_eq!(battle.tanks[0].weapon(), WeaponKind::Bullet);
 
+    // 遥控弹穿过普通护盾（不触发普通盾 repulseBullet）并击杀目标，即便发射者中途阵亡也能命中。
     let maze = corridor();
     let mut head_on = line_battle(at(&maze, 10, 90.0), at(&maze, 11, 270.0), maze);
+    assert!(head_on.set_equipment(1, Some(crate::EquipmentKind::Shield)));
+    for _ in 0..35 {
+        head_on.step(&[IDLE, IDLE]).unwrap();
+    }
     head_on.tanks[0].set_weapon(WeaponKind::RcMissile);
     head_on.step(&[FIRE, IDLE]).unwrap();
-    let hit = (0..10).find_map(|_| head_on.step(&[IDLE, IDLE]).unwrap().hits.first().copied());
+    head_on.tanks[0].alive = false;
+    let hit = (0..15).find_map(|_| head_on.step(&[IDLE, IDLE]).unwrap().hits.first().copied());
     assert_eq!(
         hit,
         Some(Hit {

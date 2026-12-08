@@ -11,7 +11,7 @@ use tank_core::special::{
     HOMINGLIFETIME, HOMINGSPEED, MINEDETONATETIME, MINEFRAGMENTS, REMOTELIFETIME,
 };
 use tank_core::{
-    Battle, CrateSnapshot, EquipmentSnapshot, KillWeapon, Point, ProjectileKind,
+    Battle, CrateSnapshot, EquipmentSnapshot, KillWeapon, Maze, Point, ProjectileKind,
     ProjectileSnapshot, RenderSnapshot, RoundPhase, SimEvent, TankId, TankInput, TankSnapshot,
     ToroPhase, WeaponKind,
 };
@@ -217,7 +217,7 @@ impl FrameTracker {
         self.observe_gatling(&prev_snap, inputs);
 
         // 6. Missiles (homing lock/ping, remote signal, missile kill cue & timeout poof)
-        self.observe_missiles(&prev_snap, any_tank_killed);
+        self.observe_missiles(battle.maze(), &prev_snap, any_tank_killed);
 
         // 7. Mine stealth-activate/countdown sounds & blink timers
         self.observe_mines(&prev_snap);
@@ -615,7 +615,7 @@ impl FrameTracker {
         }
     }
 
-    fn observe_missiles(&mut self, prev: &RenderSnapshot, any_tank_killed: bool) {
+    fn observe_missiles(&mut self, maze: &Maze, prev: &RenderSnapshot, any_tank_killed: bool) {
         let tick = self.curr.tick();
         let mut active = BTreeSet::new();
         for shot in self.curr.projectiles() {
@@ -653,8 +653,17 @@ impl FrameTracker {
                         .tanks()
                         .get(target)
                         .map_or(shot.position, |t| t.pose.position);
-                    let cell_dist =
-                        dist(shot.position, target_pos) / self.curr.scale().max(1.0);
+                    // 原版 4399 homingbullet.as:62：按迷宫最短路格距（而非直线欧氏距离）决定提示音间隔。
+                    let cell_dist = maze
+                        .cell_at(shot.position)
+                        .zip(maze.cell_at(target_pos))
+                        .and_then(|(m_cell, t_cell)| {
+                            maze.homing_distances(m_cell)
+                                .and_then(|df| df.distance_to(t_cell))
+                        })
+                        .unwrap_or_else(|| {
+                            dist(shot.position, target_pos) / self.curr.scale().max(1.0)
+                        });
                     if f64::from(state.ping_ticks) > (cell_dist + 1.0) * 4.0 {
                         state.ping_ticks = 0;
                         self.sounds.push("homing_ping");
@@ -973,4 +982,107 @@ fn match_projectile(
         .into_iter()
         .map(|velocity| squared_length(difference(displacement, velocity)))
         .min_by(f64::total_cmp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tank_core::{BattleSettings, Cell, TankPose};
+
+    #[test]
+    fn homing_ping_uses_maze_path_distance_not_euclidean() {
+        // 相同几何位置：导弹盲飞后位于上排，目标在下排正下方 1 格处。
+        // direct_maze 上下全部直通（迷宫最短路 ~1-2 格），detour_maze 仅最右端 (5,0)-(5,1) 连通（迷宫绕路 8+ 格）。
+        let direct_maze = Maze::from_passages(
+            6,
+            2,
+            &[
+                (Cell::new(0, 0), Cell::new(1, 0)),
+                (Cell::new(1, 0), Cell::new(2, 0)),
+                (Cell::new(2, 0), Cell::new(3, 0)),
+                (Cell::new(3, 0), Cell::new(4, 0)),
+                (Cell::new(4, 0), Cell::new(5, 0)),
+                (Cell::new(0, 1), Cell::new(1, 1)),
+                (Cell::new(1, 1), Cell::new(2, 1)),
+                (Cell::new(2, 1), Cell::new(3, 1)),
+                (Cell::new(3, 1), Cell::new(4, 1)),
+                (Cell::new(4, 1), Cell::new(5, 1)),
+                (Cell::new(0, 0), Cell::new(0, 1)),
+                (Cell::new(1, 0), Cell::new(1, 1)),
+                (Cell::new(2, 0), Cell::new(2, 1)),
+                (Cell::new(3, 0), Cell::new(3, 1)),
+                (Cell::new(4, 0), Cell::new(4, 1)),
+                (Cell::new(5, 0), Cell::new(5, 1)),
+            ],
+        )
+        .unwrap();
+        let detour_maze = Maze::from_passages(
+            6,
+            2,
+            &[
+                (Cell::new(0, 0), Cell::new(1, 0)),
+                (Cell::new(1, 0), Cell::new(2, 0)),
+                (Cell::new(2, 0), Cell::new(3, 0)),
+                (Cell::new(3, 0), Cell::new(4, 0)),
+                (Cell::new(4, 0), Cell::new(5, 0)),
+                // 仅最左端 (0,0)-(0,1) 连通，强制从右侧 (4,0)/(5,0) 绕 9+ 格才能到 (4,1)
+                (Cell::new(0, 0), Cell::new(0, 1)),
+                (Cell::new(0, 1), Cell::new(1, 1)),
+                (Cell::new(1, 1), Cell::new(2, 1)),
+                (Cell::new(2, 1), Cell::new(3, 1)),
+                (Cell::new(3, 1), Cell::new(4, 1)),
+                (Cell::new(4, 1), Cell::new(5, 1)),
+            ],
+        )
+        .unwrap();
+
+        let first_ping_delay = |maze: Maze| -> u64 {
+            // Tank 0 在 (0,0) 朝东发追踪弹，Tank 2 在 (0,0) 上方附近不参与；Tank 1 在 (4,1) 与导弹盲飞落点 (4,0)/(5,0) 同列隔墙。
+            // Tank 0 发弹后立即掉头向西撞墙自爆（普通弹），确保 tick 50 导弹 100% 锁定 (4,1) 的 Tank 1（且 Tank 2 也在 (5,1) 附近保持对局不提前结束）。
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(0, 0)).unwrap(), 90.0),
+                TankPose::new(maze.cell_center(Cell::new(4, 1)).unwrap(), 90.0),
+                TankPose::new(maze.cell_center(Cell::new(5, 1)).unwrap(), 90.0),
+            ];
+            let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+            assert!(battle.debug_set_weapon(0, WeaponKind::Homing));
+            let mut tracker = FrameTracker::new(&battle, 1);
+            let idle = [TankInput::default(); 3];
+            let mut fire0 = idle;
+            fire0[0].fire = true;
+            battle.step(&fire0).unwrap();
+            tracker.advance(&battle, &fire0);
+
+            // 让槽 0 旋转 180° 朝西贴墙开普通弹自爆（tick 50 前必死，保证导弹不锁自己）
+            let mut lock_tick = None;
+            for tick in 1..=140u64 {
+                let mut inp = idle;
+                if battle.tanks()[0].is_alive() {
+                    if tick <= 18 {
+                        inp[0].left = true;
+                    } else if tick == 19 {
+                        inp[0].fire = true;
+                    }
+                }
+                battle.step(&inp).unwrap();
+                tracker.advance(&battle, &inp);
+                if lock_tick.is_none() && tracker.sounds.contains(&"homing_lock") {
+                    lock_tick = Some(tick);
+                }
+                if let Some(lt) = lock_tick {
+                    if tracker.sounds.contains(&"homing_ping") {
+                        return tick - lt;
+                    }
+                }
+            }
+            panic!("homing missile never emitted homing_ping");
+        };
+
+        let direct_delay = first_ping_delay(direct_maze);
+        let detour_delay = first_ping_delay(detour_maze);
+        assert!(
+            direct_delay < detour_delay,
+            "direct corridor first ping delay ({direct_delay} ticks) must be shorter than walled detour ({detour_delay} ticks)"
+        );
+    }
 }

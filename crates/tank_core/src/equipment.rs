@@ -410,9 +410,7 @@ pub(crate) fn advance_toros(
             if victim == owner || !tanks[victim].is_alive() {
                 continue;
             }
-            if crate::battle::same_team(custom_teams, tank_count, owner, victim)
-                || custom_teams.is_some_and(|teams| teams[owner] == teams[victim])
-            {
+            if custom_teams.is_some_and(|teams| teams[owner] == teams[victim]) {
                 continue;
             }
             let vpos = tanks[victim].pose().position;

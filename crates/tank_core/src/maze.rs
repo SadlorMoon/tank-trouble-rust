@@ -846,7 +846,7 @@ impl Maze {
             .then_some(Cell::new(x as u32, y as u32))
     }
 
-    pub(crate) fn homing_distances(&self, start: Cell) -> Option<DistanceField> {
+    pub fn homing_distances(&self, start: Cell) -> Option<DistanceField> {
         let size = self.grid.size;
         let start_index = size.index(start)?;
         let mut distances = vec![f64::INFINITY; size.len];

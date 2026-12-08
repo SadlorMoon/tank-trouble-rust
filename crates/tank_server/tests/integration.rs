@@ -1555,3 +1555,85 @@ async fn mods_hot_reload_discovers_new_skin_and_community_bot_without_restart() 
     server.shutdown().await;
     let _ = std::fs::remove_dir_all(&temp_root);
 }
+
+#[tokio::test]
+async fn synced_client_tick64_checksum_never_triggers_false_snapshot_resync() {
+    let server = spawn_server(ServerConfig {
+        bind_addr: "127.0.0.1:0".to_string(),
+        max_rooms: 4,
+        tick_hz: 120,
+        web_dir: None,
+        ..ServerConfig::default()
+    })
+    .await
+    .expect("spawn server");
+    let mut host = TestClient::connect(&server.ws_url()).await;
+    host.send(&ClientMsg::JoinRoom {
+        room_id: "SYNC64".to_string(),
+        player_name: "Host".to_string(),
+        role: SeatRole::Human,
+        reconnect_token: None,
+    })
+    .await;
+    let _ = host.recv().await; // Welcome
+
+    // Add 1 Laika bot and start match.
+    host.send(&ClientMsg::HostCommand(HostAction::AddLaika))
+        .await;
+    let _ = host.recv().await; // LobbyUpdate
+    host.send(&ClientMsg::HostCommand(HostAction::StartMatch {
+        seed: Some(4399),
+    }))
+    .await;
+
+    let mut local_battle = loop {
+        match host.recv().await {
+            ServerMsg::MatchStart(info) => {
+                break Battle::new_configured_round(
+                    usize::from(info.tank_count),
+                    info.options,
+                    info.fixed_maze,
+                    info.seed,
+                    info.spread_spawns,
+                    info.team_2v2,
+                )
+                .expect("build local match battle");
+            }
+            ServerMsg::LobbyUpdate { .. } => continue,
+            other => panic!("expected MatchStart, got {other:?}"),
+        }
+    };
+
+    // Run through tick 64 sending aligned state_tick checksum at tick 64 (exact WASM runtime contract).
+    let mut sent_tick64_checksum = false;
+    while local_battle.tick() < 75 {
+        match host.recv().await {
+            ServerMsg::TickBroadcast(frame) => {
+                let tick = step_local(&mut local_battle, &frame.inputs);
+                assert_eq!(tick, frame.tick);
+
+                let state_tick = local_battle.tick();
+                let cs = (state_tick > 0 && state_tick % 64 == 0)
+                    .then(|| local_battle.state_checksum());
+                if cs.is_some() {
+                    sent_tick64_checksum = true;
+                }
+                host.send(&ClientMsg::InputTick {
+                    tick: state_tick,
+                    input_byte: 0,
+                    client_checksum: cs,
+                })
+                .await;
+            }
+            ServerMsg::StateSnapshot { tick, .. } => {
+                panic!(
+                    "synced client must NEVER receive false-positive StateSnapshot resync (got snapshot at tick {tick})"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(sent_tick64_checksum, "must send and verify tick-64 checksum");
+    host.close().await;
+    server.shutdown().await;
+}

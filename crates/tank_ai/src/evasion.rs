@@ -163,7 +163,9 @@ pub(crate) fn laika_dodge(
             continue;
         };
         let segment = aimer
-            .reflection
+            .points
+            .len()
+            .checked_sub(2)
             .and_then(|i| aimer.points.get(i).copied())
             .unwrap_or(first);
         let direction = delta(end, segment);
@@ -704,15 +706,8 @@ impl Threats {
         for aimer in snapshot.aimers().iter().filter(|aimer| {
             aimer.owner != tank.id && !snapshot.is_friendly_fire_immune(aimer.owner, tank.id)
         }) {
-            let (Some(&start), Some(&end)) = (aimer.points.first(), aimer.points.last()) else {
-                continue;
-            };
-            let reflection = aimer.reflection.and_then(|i| aimer.points.get(i).copied());
-            for (from, to) in reflection
-                .map(|p| (p, end))
-                .into_iter()
-                .chain(std::iter::once((start, reflection.unwrap_or(end))))
-            {
+            for seg in aimer.points.windows(2) {
+                let (from, to) = (seg[0], seg[1]);
                 if squared_distance_to_line(from, to, center) <= reach_sq {
                     let nearest = closest_point_on_segment(from, to, center);
                     // 隔着实墙的激光瞄准线打不到本车，不能触发无意义规避导致双方隔墙互锁。

@@ -247,8 +247,8 @@ pub(crate) fn steer_remote(
     tank: &TankSnapshot,
     targets: &[Target<'_>],
     navigation: &mut Navigation,
-    trigger_held: bool,
-    owner_under_fire: bool,
+    _trigger_held: bool,
+    _owner_under_fire: bool,
 ) -> TankInput {
     let Some(missile) = snapshot
         .projectiles()
@@ -258,10 +258,7 @@ pub(crate) fn steer_remote(
         return TankInput::default();
     };
     let Some(start) = maze.cell_at(missile.position) else {
-        return TankInput {
-            fire: !trigger_held,
-            ..TankInput::default()
-        };
+        return TankInput::default();
     };
     let target = targets
         .iter()
@@ -272,10 +269,7 @@ pub(crate) fn steer_remote(
         })
         .min_by(|a, b| a.0.total_cmp(&b.0));
     let Some((_, cell, position)) = target else {
-        return TankInput {
-            fire: !trigger_held,
-            ..TankInput::default()
-        };
+        return TankInput::default();
     };
     let waypoint = if clear(maze, missile.position, position) {
         position
@@ -289,20 +283,18 @@ pub(crate) fn steer_remote(
             .or_else(|| maze.cell_center(start))
             .unwrap_or(position)
     };
-    let error = angle_error(
-        heading(delta(waypoint, missile.position)),
-        missile.angle_deg,
-    );
     let own_position = tank.pose.position;
     let to_owner = delta(own_position, missile.position);
     let toward_owner = missile.velocity.x * to_owner.x + missile.velocity.y * to_owner.y > 0.0;
+    let desired_heading = if toward_owner && distance(missile.position, own_position) < maze.scale() * 0.61 {
+        heading(delta(missile.position, own_position))
+    } else {
+        heading(delta(waypoint, missile.position))
+    };
+    let error = angle_error(desired_heading, missile.angle_deg);
     TankInput {
         left: error < -REMOTETURNSPEED / 2.0,
         right: error > REMOTETURNSPEED / 2.0,
-        fire: !trigger_held
-            && ((toward_owner && distance(missile.position, own_position) < maze.scale() * 0.61)
-                || (owner_under_fire
-                    && distance(missile.position, position) > maze.scale() * 0.90)),
         ..TankInput::default()
     }
 }

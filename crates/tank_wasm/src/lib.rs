@@ -646,10 +646,11 @@ mod tests {
 
             assert!(net_encode_input(b0) > 0);
             let input_msg = ClientMsg::decode(&read_out_bytes()).unwrap();
+            let state_tick = tick - 1;
             assert_eq!(
                 input_msg,
                 ClientMsg::InputTick {
-                    tick,
+                    tick: state_tick,
                     input_byte: b0,
                     client_checksum: None,
                 }

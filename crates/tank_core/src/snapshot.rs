@@ -236,8 +236,6 @@ impl RenderSnapshot {
         }
         if self.is_team_2v2() {
             Some(u8::from(id >= 2))
-        } else if self.tanks.len() == 6 {
-            Some(u8::from(id >= 3))
         } else {
             None
         }

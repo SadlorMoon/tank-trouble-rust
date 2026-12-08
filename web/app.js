@@ -1902,6 +1902,7 @@ class Tank4399App {
       this.spectator.clearAll();
       this.audio.resetSequence();
       this.hud.reset();
+      this.renderer.resetArenaCache();
       if (!this.labelsManualOverride) {
         this.labelMode = totalTanks > 2 || brawl ? 'translucent' : 'hidden';
         this._syncOverlayButtons();
@@ -1997,6 +1998,7 @@ class Tank4399App {
       this.spectator.clearAll();
       this.audio.resetSequence();
       this.hud.reset();
+      this.renderer.resetArenaCache();
       this._refreshSnapshot(0);
       this.closeMenu();
       this.showToast(`开始 1v1：vs Laika (${brawl ? '护盾乱斗' : '经典原版'})`, 'ok', 1800);
@@ -2060,6 +2062,7 @@ class Tank4399App {
         this.vfx.reset();
         this.spectator.clearAll();
         this.audio.resetSequence();
+        this.renderer.resetArenaCache();
         this.replayPlaying = true;
         this._syncReplayState();
       }
@@ -2069,6 +2072,7 @@ class Tank4399App {
     this.vfx.reset();
     this.spectator.clearAll();
     this.audio.resetSequence();
+    this.renderer.resetArenaCache();
     this._refreshSnapshot(0);
   }
 
@@ -2311,7 +2315,7 @@ class Tank4399App {
         this.showToast('已切换为设备自然横屏', '', 1600);
       }
       this.input.reloadLayoutForOrientation();
-      this.renderer.arenaKey = '';
+      this.renderer.resetArenaCache();
       requestAnimationFrame(() => this.renderer.resize());
     };
     window.addEventListener('resize', handleViewportResize, { passive: true });
@@ -2851,10 +2855,10 @@ class Tank4399App {
     }
     this.input._clearTouchActiveInputs();
     this.input.reloadLayoutForOrientation();
-    this.renderer.arenaKey = '';
+    this.renderer.resetArenaCache();
     this.renderer.resize();
     requestAnimationFrame(() => {
-      this.renderer.arenaKey = '';
+      this.renderer.resetArenaCache();
       this.renderer.resize();
     });
     this._syncRotateButton();
@@ -2881,10 +2885,10 @@ class Tank4399App {
       }
       this.input._clearTouchActiveInputs();
       this.input.reloadLayoutForOrientation();
-      this.renderer.arenaKey = '';
+      this.renderer.resetArenaCache();
       this.renderer.resize();
       requestAnimationFrame(() => {
-        this.renderer.arenaKey = '';
+        this.renderer.resetArenaCache();
         this.renderer.resize();
       });
       this._syncRotateButton();
@@ -2934,7 +2938,7 @@ class Tank4399App {
         nativeRotated = true;
         this._nativeLandscapeLocked = true;
         this.input.reloadLayoutForOrientation();
-        this.renderer.arenaKey = '';
+        this.renderer.resetArenaCache();
         this.renderer.resize();
         this._syncRotateButton();
         this.showToast('已锁定系统横屏（再点可切回）', 'ok', 2000);
@@ -2991,6 +2995,7 @@ class Tank4399App {
     this.spectator.clearAll();
     this.audio.resetSequence();
     this.hud.reset();
+    this.renderer.resetArenaCache();
 
     this.labelsManualOverride = false;
     this.labelMode = this._defaultLabelModeForContext();
@@ -3092,6 +3097,7 @@ class Tank4399App {
     this.spectator.clearAll();
     this.audio.resetSequence();
     this.hud.reset();
+    this.renderer.resetArenaCache();
     this._refreshSnapshot(0);
   }
 
@@ -3128,6 +3134,7 @@ class Tank4399App {
     this.vfx.reset();
     this.spectator.clearAll();
     this.audio.resetSequence();
+    this.renderer.resetArenaCache();
 
     this._setNetStatus('连接中...', '');
     this.dom.btnNetConnect.textContent = '断开连接';
@@ -3375,7 +3382,9 @@ class Tank4399App {
       this.dom.rttReadout.textContent = `${rtt}ms`;
       if (this.activeTab === 'online') this.dom.rttWrap.classList.remove('hidden');
     } else if (type === 'match_start') {
-      this.renderer.arenaKey = '';
+      this.renderer.resetArenaCache();
+    } else if (type === 'snapshot') {
+      this.renderer.resetArenaCache();
     } else if (type === 'error') {
       this._setNetStatus(`错误: ${evt.message || evt.code || 'unknown'}`, 'warn');
       if (this.pendingDuel) {
@@ -3395,9 +3404,11 @@ class Tank4399App {
       this.dom.netSyncBadge.className = 'status-badge ok';
     }
 
-    // Update lobby UI whenever lobby or seat state arrives
-    const lobby = this.wasm.netLobbyJson();
-    if (lobby) this._renderLobby(lobby);
+    // Only rebuild lobby DOM when lobby/seat/config state changes (never on 25Hz tick/pong/snapshot)
+    if (type === 'welcome' || type === 'lobby' || type === 'match_start' || type.includes('join')) {
+      const lobby = this.wasm.netLobbyJson();
+      if (lobby) this._renderLobby(lobby);
+    }
 
     // Refresh online battle snapshot
     if (this.activeTab === 'online') {
@@ -3640,6 +3651,7 @@ class Tank4399App {
     this.vfx.reset();
     this.spectator.clearAll();
     this.audio.resetSequence();
+    this.renderer.resetArenaCache();
     this._syncReplayState();
     this._populateReplaySlotsAndMarkers(displayTitle, opts.subtitle || '');
     return true;
@@ -3755,6 +3767,7 @@ class Tank4399App {
     this.vfx.reset();
     this.spectator.clearAll();
     this.audio.resetSequence();
+    this.renderer.resetArenaCache();
     this._syncReplayState();
   }
 
@@ -3853,6 +3866,20 @@ class Tank4399App {
     });
   }
 
+  _flushPendingTickEffects(now) {
+    const snap = this.latestSnap;
+    if (!snap || !snap.valid) return;
+    const seq = snap.event_seq;
+    const tick = Number(snap.tick) || 0;
+    const vfxPending =
+      (seq !== undefined && seq !== null ? seq !== this.vfx.lastEventSeq : tick !== this.vfx.lastTick) ||
+      tick !== this.vfx.lastTick;
+    if (vfxPending) {
+      this.vfx.update(0, snap, false);
+    }
+    this.spectator.update(snap, now);
+  }
+
   // ---- Main Decoupled 25Hz Logic + 25/60/90/120Hz/Auto Render Loop ----
   _loop(now) {
     const dtMs = clamp(now - this.lastFramePerfMs, 0, 160);
@@ -3863,41 +3890,52 @@ class Tank4399App {
 
     if (this.wasm.ready) {
       if (this.activeTab === 'local') {
-        this.logicAccumMs += dtMs;
-        let stepped = false;
-        let guard = 0;
         this._syncMouseToggleButton();
-        while (this.logicAccumMs >= STEP_MS && guard < 4) {
-          this.logicAccumMs -= STEP_MS;
-          const is2p = this.localPreset === '2p_local';
-          const is3p = this.localPreset === '3p_local';
-          const allowArrowsForP1 = !is2p && !is3p;
-          let p0 = this.localPreset === '3laika' ? 0 : this.input.sampleP1(allowArrowsForP1, this.latestSnap, 0);
-          const p1 = is2p || is3p ? this.input.sampleP2() : 0;
-          let p2 = 0;
-          if (is3p) {
-            const m = this.mouse.sampleSlotDetailed(this.latestSnap, 2, this.renderer.lastLayout);
-            p2 = m.bits;
-            this.wasm.localSetMouseAim(0, 0, 0, 0);
-            this.wasm.localSetMouseAim(2, m.mouseMode, m.worldX, m.worldY);
-          } else if (this.localPreset !== '3laika' && this.mouse.p1Enabled) {
-            const m = this.mouse.sampleSlotDetailed(this.latestSnap, 0, this.renderer.lastLayout);
-            p0 |= m.bits;
-            this.wasm.localSetMouseAim(0, m.mouseMode, m.worldX, m.worldY);
-            this.wasm.localSetMouseAim(2, 0, 0, 0);
-          } else {
-            this.wasm.localSetMouseAim(0, 0, 0, 0);
-            this.wasm.localSetMouseAim(2, 0, 0, 0);
+        if (this.menuOpen) {
+          this.logicAccumMs = 0;
+          if (!this.latestSnap) {
+            this._refreshSnapshot(0);
           }
-          this.wasm.localStep3p(p0, p1, p2);
-          this.tickTimestamps.push(now);
-          stepped = true;
-          guard++;
+          alpha = 1.0;
+        } else {
+          this.logicAccumMs += dtMs;
+          let stepped = false;
+          let guard = 0;
+          while (this.logicAccumMs >= STEP_MS && guard < 4) {
+            // Flush previous unconsumed tick VFX/kills before stepping the next tick
+            this._flushPendingTickEffects(now);
+            this.logicAccumMs -= STEP_MS;
+            const is2p = this.localPreset === '2p_local';
+            const is3p = this.localPreset === '3p_local';
+            const allowArrowsForP1 = !is2p && !is3p;
+            let p0 = this.localPreset === '3laika' ? 0 : this.input.sampleP1(allowArrowsForP1, this.latestSnap, 0);
+            const p1 = is2p || is3p ? this.input.sampleP2() : 0;
+            let p2 = 0;
+            if (is3p) {
+              const m = this.mouse.sampleSlotDetailed(this.latestSnap, 2, this.renderer.lastLayout);
+              p2 = m.bits;
+              this.wasm.localSetMouseAim(0, 0, 0, 0);
+              this.wasm.localSetMouseAim(2, m.mouseMode, m.worldX, m.worldY);
+            } else if (this.localPreset !== '3laika' && this.mouse.p1Enabled) {
+              const m = this.mouse.sampleSlotDetailed(this.latestSnap, 0, this.renderer.lastLayout);
+              p0 |= m.bits;
+              this.wasm.localSetMouseAim(0, m.mouseMode, m.worldX, m.worldY);
+              this.wasm.localSetMouseAim(2, 0, 0, 0);
+            } else {
+              this.wasm.localSetMouseAim(0, 0, 0, 0);
+              this.wasm.localSetMouseAim(2, 0, 0, 0);
+            }
+            this.wasm.localStep3p(p0, p1, p2);
+            this.tickTimestamps.push(now);
+            this._refreshSnapshot(0);
+            stepped = true;
+            guard++;
+          }
+          if (!stepped && !this.latestSnap) {
+            this._refreshSnapshot(0);
+          }
+          alpha = this.pacingMode === '25' ? 1.0 : clamp(this.logicAccumMs / STEP_MS, 0, 1);
         }
-        if (stepped || !this.latestSnap) {
-          this._refreshSnapshot(0);
-        }
-        alpha = this.pacingMode === '25' ? 1.0 : clamp(this.logicAccumMs / STEP_MS, 0, 1);
       } else if (this.activeTab === 'online') {
         // Send local player's 5-key input + optional 4399 mouse aim at 25Hz (or immediately on change)
         if (this.netConnected && this.netJoined && this.netYourSlot !== null) {
@@ -3936,9 +3974,10 @@ class Tank4399App {
           if (this.replayPlaying || isTakeover) {
             const speed = isTakeover ? 1.0 : this.replaySpeed;
             this.logicAccumMs += dtMs * speed;
-            let stepped = false;
             let guard = 0;
             while (this.logicAccumMs >= STEP_MS && guard < 6) {
+              // Flush previous unconsumed tick VFX/kills before stepping the next tick
+              this._flushPendingTickEffects(now);
               this.logicAccumMs -= STEP_MS;
               const takeoverSlot = Number(this.replayInfo.takeover_slot) || 0;
               let inp = isTakeover ? this.input.sampleP1(true, this.latestSnap, takeoverSlot) : 0;
@@ -3951,16 +3990,14 @@ class Tank4399App {
               }
               const res = this.wasm.replayStep(inp);
               this.tickTimestamps.push(now);
-              stepped = true;
+              this._syncReplayState();
               guard++;
               if (!isTakeover && res === 0) {
+                this._flushPendingTickEffects(now);
                 this.replayPlaying = false;
                 this.logicAccumMs = 0;
                 break;
               }
-            }
-            if (stepped) {
-              this._syncReplayState();
             }
             alpha = this.pacingMode === '25' ? 1.0 : clamp(this.logicAccumMs / STEP_MS, 0, 1);
           } else {
@@ -3985,7 +4022,9 @@ class Tank4399App {
       this.lastRenderPerfMs = now;
       this.frameTimestamps.push(now);
 
-      const paused = this.activeTab === 'replay' && !this.replayPlaying && !this.replayInfo?.takeover;
+      const paused =
+        (this.menuOpen && this.activeTab === 'local') ||
+        (this.activeTab === 'replay' && !this.replayPlaying && !this.replayInfo?.takeover);
       this.vfx.update(renderDtSec, this.latestSnap, paused);
       this.spectator.update(this.latestSnap, now);
 

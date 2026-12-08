@@ -669,6 +669,7 @@ impl Tank {
         outline_contains(self.turret_outline(), p)
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn first_hit(&self, from: Point, delta: Point) -> Option<f64> {
         let bound = self.bound_radius();

@@ -578,6 +578,11 @@ impl Battle {
         Ok(tanks)
     }
 
+    fn random_spawn_angle(rng: &mut SplitMix64) -> f64 {
+        // 原版 4399 frame_53.as:714: Math.floor(Math.random() * 36) * 10
+        f64::from(rng.rand_int(36)) * 10.0
+    }
+
     fn generate_round_with_policy(
         tank_count: usize,
         fixed_maze: Option<MazeOptions>,
@@ -586,21 +591,27 @@ impl Battle {
         rng: &mut SplitMix64,
     ) -> Result<(Maze, Vec<TankPose>), BattleError> {
         Self::validate_tank_count(tank_count)?;
-        let options = fixed_maze.unwrap_or_else(|| MazeOptions {
-            width: 4 + rng.rand_int(9),
-            height: 4 + rng.rand_int(7),
-            ..MazeOptions::default()
-        });
-        let cell_count = u64::from(options.width) * u64::from(options.height);
-        if cell_count < 2 * tank_count as u64 {
-            return Err(BattleError::SpawnAreaTooSmall);
-        }
-        if cell_count > u64::from(u32::MAX) {
-            return Err(BattleError::Maze(MazeError::GridTooLarge));
+        if let Some(options) = fixed_maze {
+            let cell_count = u64::from(options.width) * u64::from(options.height);
+            if cell_count < 2 * tank_count as u64 {
+                return Err(BattleError::SpawnAreaTooSmall);
+            }
+            if cell_count > u64::from(u32::MAX) {
+                return Err(BattleError::Maze(MazeError::GridTooLarge));
+            }
         }
 
-        // 小固定网格可能完全分隔。逐迷宫检查连通区并限制重试次数。
+        // 小固定网格可能完全分隔；未固定尺寸的随机图在循环内重抽宽高与迷宫（对齐原版 frame_53.as:1765-1785）。
         for _ in 0..128 {
+            let options = fixed_maze.unwrap_or_else(|| MazeOptions {
+                width: 4 + rng.rand_int(9),
+                height: 4 + rng.rand_int(7),
+                ..MazeOptions::default()
+            });
+            let cell_count = u64::from(options.width) * u64::from(options.height);
+            if cell_count < 2 * tank_count as u64 {
+                continue;
+            }
             let maze = Maze::generate(options, rng)?;
             let first = rng.rand_int(cell_count as u32) as usize;
             let mut visited = vec![false; cell_count as usize];
@@ -626,11 +637,17 @@ impl Battle {
                     return Ok((maze, spawns));
                 }
                 let mut spawns = Vec::with_capacity(tank_count);
-                for _ in 0..tank_count {
+                // 原版 frame_53.as:1771-1785：首车落于连通区起点，其余无放回随机抽取；朝向为 36 档 10° 整倍数。
+                let first_cell = available.swap_remove(0);
+                let first_pos = maze
+                    .cell_center(first_cell)
+                    .expect("连通分量中的格子必然有效");
+                spawns.push(TankPose::new(first_pos, Self::random_spawn_angle(rng)));
+                for _ in 1..tank_count {
                     let index = rng.rand_int(available.len() as u32) as usize;
                     let cell = available.swap_remove(index);
                     let position = maze.cell_center(cell).expect("连通分量中的格子必然有效");
-                    spawns.push(TankPose::new(position, rng.rand_01() * 360.0));
+                    spawns.push(TankPose::new(position, Self::random_spawn_angle(rng)));
                 }
                 return Ok((maze, spawns));
             }
@@ -701,7 +718,7 @@ impl Battle {
             .into_iter()
             .map(|cell| {
                 let pos = maze.cell_center(cell).expect("连通分量中的格子必然有效");
-                TankPose::new(pos, rng.rand_01() * 360.0)
+                TankPose::new(pos, Self::random_spawn_angle(rng))
             })
             .collect()
     }
@@ -775,7 +792,7 @@ impl Battle {
         )?;
         let tanks = Self::spawn_tanks(&maze, &spawns)?;
         self.special = SpecialWeapons::new(tanks.len());
-        self.crates.reset_round(&maze, &tanks, &mut self.rng);
+        self.crates.reset_round(&maze, &tanks, &mut rng);
         self.maze = maze;
         self.tanks = tanks;
         self.bullets.clear();
@@ -844,11 +861,22 @@ impl Battle {
         }
         if self.is_team_2v2() {
             Some(u8::from(id >= 2))
-        } else if self.tanks.len() == 6 {
-            Some(u8::from(id >= 3))
         } else {
             None
         }
+    }
+
+    fn effective_teams(&self) -> Option<[u8; MAX_TANKS]> {
+        if let Some(teams) = self.custom_teams {
+            return Some(teams);
+        }
+        if self.is_team_2v2() {
+            let mut teams = [0u8; MAX_TANKS];
+            teams[2] = 1;
+            teams[3] = 1;
+            return Some(teams);
+        }
+        None
     }
 
     pub const fn tick(&self) -> u64 {
@@ -1021,17 +1049,15 @@ impl Battle {
     fn advance_phase(&mut self, tank_destroyed: bool) -> Result<(), BattleError> {
         let custom_teams = self.custom_teams;
         let is_2v2 = custom_teams.is_none() && self.is_team_2v2();
-        let is_3v3 = custom_teams.is_none() && self.tanks.len() == 6;
-        let team_split = if is_2v2 { 2 } else { 3 };
         let red_alive = self
             .tanks
             .iter()
-            .filter(|tank| tank.id() < team_split && tank.is_alive())
+            .filter(|tank| tank.id() < 2 && tank.is_alive())
             .count();
         let blue_alive = self
             .tanks
             .iter()
-            .filter(|tank| tank.id() >= team_split && tank.is_alive())
+            .filter(|tank| tank.id() >= 2 && tank.is_alive())
             .count();
 
         let mut custom_sole_team: Option<u8> = None;
@@ -1052,7 +1078,7 @@ impl Battle {
 
         let round_ended = if custom_teams.is_some() {
             !custom_multiple_teams
-        } else if is_2v2 || is_3v3 {
+        } else if is_2v2 {
             red_alive == 0 || blue_alive == 0
         } else {
             self.tanks.iter().filter(|tank| tank.is_alive()).count() <= 1
@@ -1078,11 +1104,11 @@ impl Battle {
                             }
                         }
                     }
-                } else if is_2v2 || is_3v3 {
+                } else if is_2v2 {
                     if red_alive > 0 && blue_alive == 0 {
                         self.scores[0] += 1;
                     } else if blue_alive > 0 && red_alive == 0 {
-                        self.scores[team_split] += 1;
+                        self.scores[2] += 1;
                     }
                 } else {
                     let mut survivors = self.tanks.iter().filter(|tank| tank.is_alive());
@@ -1153,7 +1179,7 @@ impl Battle {
         self.special.sample_aimers(&self.maze, &self.tanks);
         for (tank, &input) in self.tanks.iter_mut().zip(inputs) {
             let pulled = input.fire && !tank.trigger_pressed;
-            tank.trigger_pressed = input.fire;
+            let mut bullet_blocked_by_limit = false;
             if pulled
                 && tank.is_alive()
                 && tank.weapon() == WeaponKind::Bullet
@@ -1173,8 +1199,12 @@ impl Battle {
                         angle_deg: tank.pose().angle_deg,
                     });
                     self.bullets.push(bullet);
+                } else {
+                    // 原版 4399 gameTank.as:553-560：普通弹已满额时不锁存 trigger，空出弹位后按住即自动击发一发。
+                    bullet_blocked_by_limit = true;
                 }
             }
+            tank.trigger_pressed = input.fire && !bullet_blocked_by_limit;
             self.special.handle_trigger(
                 tank,
                 &self.maze,
@@ -1187,10 +1217,11 @@ impl Battle {
         self.crates
             .advance(&self.maze, &mut self.tanks, &mut self.last_events.0);
 
+        let effective_teams = self.effective_teams();
+        let custom_teams = self.custom_teams;
         let tanks = &mut self.tanks;
         let events = &mut self.last_events.0;
-        self.special.steer_remotes(inputs, existing_specials);
-        let custom_teams = self.custom_teams;
+        self.special.steer_remotes(tanks, inputs, existing_specials);
         let hits_before_toro = hits.len();
         self.special.advance_equipment(
             &self.maze,
@@ -1201,7 +1232,7 @@ impl Battle {
                 rng: &mut self.rng,
                 particles: &mut self.skid_particles,
             },
-            custom_teams.as_ref(),
+            effective_teams.as_ref(),
         );
         for &hit in &hits[hits_before_toro..] {
             events.push(SimEvent::Kill {
@@ -1251,19 +1282,14 @@ impl Battle {
 }
 
 pub(crate) fn same_team(
-    custom_teams: Option<&[u8; MAX_TANKS]>,
-    tank_count: usize,
-    owner: TankId,
-    victim: TankId,
+    _custom_teams: Option<&[u8; MAX_TANKS]>,
+    _tank_count: usize,
+    _owner: TankId,
+    _victim: TankId,
 ) -> bool {
-    if owner == victim {
-        return false;
-    }
-    if custom_teams.is_some() {
-        // 自定义队伍（如 2v2v2 / 4v4 / 2v2v2v2）与 2v2 保持一致，不误套旧版 6 人 3v3 (<3) 免友伤。
-        return false;
-    }
-    tank_count == 6 && (owner < 3) == (victim < 3)
+    // 原版 4399 规则与当前所有显式编队模式（FFA / 2v2 / 自定义编队）均开启友军伤害；
+    // 已移除按“人数 == 6”隐式套用 3v3 免友伤的旧分支（蛮牛撞击免友伤由 effective_teams 统一处理）。
+    false
 }
 
 pub(crate) fn retain_existing<T>(
@@ -2060,11 +2086,11 @@ mod tests {
             TankPose::new(maze.cell_center(Cell::new(5, 1)).unwrap(), 90.0), // Slot 5: Green
         ];
 
-        // 1) 显式 2v2v2 下：Slot 2 遥控导弹必须直接命中并击杀 Slot 1
+        // 1) 显式 2v2v2 下：Slot 2 遥控导弹必须直接命中并击杀 Slot 1；普通 6 人局也无隐式 3v3 免友伤。
         let mut b = Battle::new(maze.clone(), BattleSettings::default(), &spawns).unwrap();
         b.set_custom_teams(&[0, 0, 1, 1, 2, 2]).unwrap();
         assert!(!same_team(b.custom_teams.as_ref(), 6, 2, 1));
-        assert!(same_team(None, 6, 2, 1), "Legacy implicit 6p 3v3 immunity remains intact");
+        assert!(!same_team(None, 6, 2, 1));
 
         assert!(b.debug_set_weapon(2, WeaponKind::RcMissile));
         let mut inputs = [TankInput::default(); 6];
@@ -2369,5 +2395,195 @@ mod tests {
             .any(|ev| matches!(ev, SimEvent::ToroChargeStart { owner: 0, .. })));
         let bs_bytes = bs.to_state_bytes();
         assert_eq!(Battle::from_state_bytes(&bs_bytes).unwrap(), bs);
+    }
+
+    #[test]
+    fn six_player_ffa_does_not_end_early_as_implicit_3v3() {
+        let maze = corridor(6);
+        let spawns: Vec<_> = (0..6)
+            .map(|i| TankPose::new(maze.cell_center(Cell::new(i, 0)).unwrap(), 90.0))
+            .collect();
+        let mut ffa = Battle::new(maze.clone(), BattleSettings::default(), &spawns).unwrap();
+        assert_eq!(ffa.team_of(0), None);
+        assert_eq!(ffa.team_of(5), None);
+        assert_eq!(ffa.snapshot().team_of(0), None);
+        // Eliminate slots 3, 4, 5 — in FFA slots 0, 1, 2 are still alive so round MUST continue!
+        for slot in 3..6 {
+            ffa.tanks[slot].alive = false;
+        }
+        ffa.step(&[TankInput::default(); 6]).unwrap();
+        assert_eq!(
+            ffa.phase(),
+            RoundPhase::Playing,
+            "6P FFA must keep playing when 3 tanks remain on slots 0..3"
+        );
+
+        // Explicit 3v3 via set_custom_teams DOES end the round when Team 1 is eliminated.
+        let mut team3v3 = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+        team3v3.set_custom_teams(&[0, 0, 0, 1, 1, 1]).unwrap();
+        for slot in 3..6 {
+            team3v3.tanks[slot].alive = false;
+        }
+        team3v3.step(&[TankInput::default(); 6]).unwrap();
+        assert!(
+            matches!(team3v3.phase(), RoundPhase::Aftermath { .. }),
+            "Explicit 3v3 must enter Aftermath when team 1 is eliminated"
+        );
+    }
+
+    #[test]
+    fn builtin_team_2v2_el_toro_spares_teammate_but_rams_enemy() {
+        let maze = corridor(8);
+        let spawns = [
+            TankPose::new(maze.cell_center(Cell::new(1, 0)).unwrap(), 90.0), // Slot 0 (Red)
+            TankPose::new(maze.cell_center(Cell::new(2, 0)).unwrap(), 90.0), // Slot 1 (Red teammate)
+            TankPose::new(maze.cell_center(Cell::new(3, 0)).unwrap(), 270.0), // Slot 2 (Blue enemy)
+            TankPose::new(maze.cell_center(Cell::new(7, 0)).unwrap(), 270.0), // Slot 3 (Blue enemy)
+        ];
+        let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+        battle.set_team_2v2(true);
+        assert!(battle.custom_teams().is_none());
+        assert!(battle.set_equipment(0, Some(EquipmentKind::ElToro)));
+        let idle = [TankInput::default(); 4];
+        let mut fire0 = idle;
+        fire0[0].fire = true;
+        battle.step(&fire0).unwrap();
+        let mut killed_enemy = false;
+        for _ in 0..40 {
+            let report = battle.step(&idle).unwrap();
+            assert!(
+                battle.tanks()[1].is_alive(),
+                "Built-in 2v2 El Toro must NEVER ram teammate Slot 1"
+            );
+            if report.hits.iter().any(|h| h.owner == 0 && h.victim == 2) {
+                killed_enemy = true;
+                break;
+            }
+        }
+        assert!(killed_enemy, "Built-in 2v2 El Toro must still ram enemy Slot 2");
+    }
+
+    #[test]
+    fn sixteen_player_random_rounds_resample_small_dimensions_and_use_10_deg_spawn_angles() {
+        for seed in 1..=50u64 {
+            let battle =
+                Battle::new_random_round(16, BattleSettings::default(), None, seed).unwrap();
+            let (w, h) = battle.maze().dimensions();
+            assert!(u64::from(w) * u64::from(h) >= 32);
+            for tank in battle.tanks() {
+                let angle = tank.pose().angle_deg;
+                assert!(
+                    (0.0..360.0).contains(&angle) && (angle % 10.0).abs() < 1e-9,
+                    "seed {seed} tank {} angle {angle} is not a 10-deg multiple",
+                    tank.id()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn holding_fire_at_bullet_limit_auto_fires_when_slot_opens() {
+        let maze = corridor(32);
+        let spawns = [
+            TankPose::new(maze.cell_center(Cell::new(1, 0)).unwrap(), 90.0),
+            TankPose::new(maze.cell_center(Cell::new(30, 0)).unwrap(), 270.0),
+        ];
+        let settings = BattleSettings {
+            max_bullets: 1,
+            ..BattleSettings::default()
+        };
+        let mut battle = Battle::new(maze, settings, &spawns).unwrap();
+        let idle = [TankInput::default(); 2];
+        let mut fire0 = idle;
+        fire0[0].fire = true;
+
+        // Press & release to fire bullet #1 (fills limit=1).
+        battle.step(&fire0).unwrap();
+        assert_eq!(battle.bullets().len(), 1);
+        battle.step(&idle).unwrap();
+
+        // Now press and HOLD fire while at 1/1 limit until bullet #1 expires after 250 ticks.
+        let mut refired = false;
+        for _ in 0..255 {
+            battle.step(&fire0).unwrap();
+            if battle
+                .last_events()
+                .iter()
+                .any(|e| matches!(e, SimEvent::WeaponFired { owner: 0, weapon: WeaponKind::Bullet, .. }))
+            {
+                refired = true;
+                break;
+            }
+        }
+        assert!(
+            refired,
+            "holding fire at max_bullets must auto-fire one shot once a bullet slot frees"
+        );
+        // Continuing to hold fire after auto-firing MUST latch and NOT fire again immediately.
+        battle.step(&fire0).unwrap();
+        assert_eq!(battle.bullets().len(), 1);
+    }
+
+    #[test]
+    fn mine_fragment_kill_attribution_survives_state_bytes_roundtrip() {
+        let maze = corridor(8);
+        let spawns = [
+            TankPose::new(maze.cell_center(Cell::new(1, 0)).unwrap(), 90.0),
+            TankPose::new(maze.cell_center(Cell::new(2, 0)).unwrap(), 270.0),
+        ];
+        let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+        assert!(battle.debug_set_weapon(0, WeaponKind::Mine));
+        let idle = [TankInput::default(); 2];
+        let mut fire0 = idle;
+        fire0[0].fire = true;
+        battle.step(&fire0).unwrap();
+
+        // Advance until mine arms, then walk tank 1 right into it until detonation spawns fragments.
+        let mut detonated = false;
+        for tick in 0..200 {
+            let mut inp = idle;
+            if tick >= 75 {
+                inp[1].forward = true;
+            }
+            battle.step(&inp).unwrap();
+            if battle
+                .last_events()
+                .iter()
+                .any(|e| matches!(e, SimEvent::Detonated { weapon: KillWeapon::Mine, .. }))
+            {
+                detonated = true;
+                break;
+            }
+        }
+        assert!(detonated, "mine must detonate and emit fragments");
+        assert!(battle
+            .snapshot()
+            .projectiles()
+            .iter()
+            .any(|p| p.kind == crate::ProjectileKind::Fragment));
+
+        // Round-trip via TTST state bytes while mine fragments are in flight!
+        let bytes = battle.to_state_bytes();
+        let mut restored = Battle::from_state_bytes(&bytes).unwrap();
+        let mut mine_kill = false;
+        for _ in 0..30 {
+            restored.step(&idle).unwrap();
+            if restored.last_events().iter().any(|e| {
+                matches!(
+                    e,
+                    SimEvent::Kill {
+                        weapon: KillWeapon::Mine,
+                        ..
+                    }
+                )
+            }) {
+                mine_kill = true;
+                break;
+            }
+        }
+        assert!(
+            mine_kill,
+            "mine fragment kill after TTST snapshot round-trip must still be attributed to KillWeapon::Mine"
+        );
     }
 }

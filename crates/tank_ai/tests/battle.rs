@@ -642,28 +642,22 @@ fn seeded_laser_stops_steering_for_the_trigger_and_beam() {
 }
 
 #[test]
-fn remote_pilot_cancels_when_the_stationary_carrier_comes_under_fire() {
+fn remote_pilot_keeps_steering_without_second_press_cancel_under_4399_rules() {
     let settings = BattleSettings::default();
     let mut battle = fixture(open_maze(8, 3), (0.7, 1.5, 90.0), (2.5, 1.5, 90.0));
     assert!(battle.debug_set_weapon(BOT, WeaponKind::RcMissile));
-    battle.step(&[fire(), fire()]).unwrap();
+    battle.step(&[NEUTRAL, fire()]).unwrap();
     let mut bot = LaikaBot::new(BOT, settings);
-    let mut cancelled = false;
-    for _ in 0..18 {
+    for _ in 0..10 {
         let before = battle.snapshot();
         assert!(before.tanks()[BOT].control_locked);
         let input = bot.input(battle.maze(), &before);
-        let report = battle.step(&[NEUTRAL, input]).unwrap();
-        assert!(report.hits.is_empty());
-        if input.fire && !battle.snapshot().tanks()[BOT].control_locked {
-            cancelled = true;
-            break;
-        }
+        assert!(
+            !input.fire,
+            "original 4399 RC missile has no second-press cancel; pilot should steer instead"
+        );
+        battle.step(&[NEUTRAL, input]).unwrap();
     }
-    assert!(
-        cancelled,
-        "the pilot must release control while the carrier can still dodge"
-    );
 }
 
 #[test]
@@ -1069,9 +1063,9 @@ fn laika_team_holds_fire_through_ally_in_2v2_and_ignores_immune_ally_fire_in_3v3
         );
     }
 
-    // Part 2 (classic 6P 3v3 friendly-fire IMMUNE): Slot 0 (Team 0) fires straight East
-    // at teammate Slot 1 (Laika, Team 0). Because classic 6P 3v3 is friendly-fire immune,
-    // Slot 1 must NOT panic-dodge harmless teammate bullets.
+    // Part 2 (explicit 6P 3v3 with friendly-fire ON): Slot 0 (Team 0) fires straight East
+    // toward teammate Slot 1 (Laika, Team 0). Because 6P no longer has implicit friendly-fire
+    // immunity, Slot 1 treats incoming lethal friendly bullets as real threats and dodges!
     let maze3v3 = Maze::from_passages(
         5,
         2,
@@ -1100,6 +1094,8 @@ fn laika_team_holds_fire_through_ally_in_2v2_and_ignores_immune_ally_fire_in_3v3
             (2.5, 1.5, 90.0),  // Slot 5: Team 1 enemy
         ],
     );
+    b3v3.set_custom_teams(&[0, 0, 0, 1, 1, 1]).unwrap();
+    assert!(!b3v3.snapshot().is_friendly_fire_immune(0, 1));
     b3v3.step(&[
         TankInput {
             fire: true,
@@ -1113,17 +1109,21 @@ fn laika_team_holds_fire_through_ally_in_2v2_and_ignores_immune_ally_fire_in_3v3
     ])
     .unwrap();
     let mut laika1 = LaikaBot::new(1, settings);
-    for _ in 0..10 {
+    let mut dodged = false;
+    for _ in 0..15 {
         let snap = b3v3.snapshot();
         let in1 = laika1.input(b3v3.maze(), &snap);
-        assert_ne!(
-            laika1.status(),
-            LaikaStatus::Dodging,
-            "Laika must not panic-dodge friendly-fire-immune teammate bullets in classic 6P 3v3"
-        );
+        if laika1.status() == LaikaStatus::Dodging {
+            dodged = true;
+            break;
+        }
         b3v3.step(&[NEUTRAL, in1, NEUTRAL, NEUTRAL, NEUTRAL, NEUTRAL])
             .unwrap();
     }
+    assert!(
+        dodged,
+        "Laika must dodge lethal incoming bullets in explicit 6P 3v3"
+    );
 }
 
 #[test]

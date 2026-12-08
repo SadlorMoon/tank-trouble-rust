@@ -392,11 +392,12 @@ impl Engine {
     pub fn net_encode_input_mouse(&mut self, input_byte: u8, mode: u32, x: f64, y: f64) -> u32 {
         let (tick, client_checksum) = match &self.net.battle {
             Some(b) => {
-                let next_tick = b.tick() + 1;
-                let cs = (next_tick % 64 == 0).then(|| b.state_checksum());
-                (next_tick, cs)
+                // P1-01: 校验和对应当前已推进完成的 b.tick()，与服务端 lookup_checksum(tick) 严格对齐。
+                let state_tick = b.tick();
+                let cs = (state_tick > 0 && state_tick % 64 == 0).then(|| b.state_checksum());
+                (state_tick, cs)
             }
-            None => (1, None),
+            None => (0, None),
         };
         let mouse = MouseAimInput::new(mode as u8, x, y);
         let bytes = encode_client_input_with_mouse(tick, input_byte & 0x1F, client_checksum, mouse);

@@ -4,9 +4,7 @@ mod death_ray;
 mod mine;
 
 use crate::battle::{retain_existing, KillWeapon, SimEvent};
-use crate::bullet::{
-    bounce_step, clear_muzzle, first_contact, hit_tanks_at, Shot, BULLET_MUZZLE_OFFSET,
-};
+use crate::bullet::{bounce_step, hit_tanks_at, BULLET_MUZZLE_OFFSET};
 use crate::config::MAX_TANKS;
 use crate::equipment::{advance_toros, ToroTrail};
 use crate::math::{as1_weapon_direction, direction_from_angle_deg};
@@ -31,6 +29,7 @@ pub const LASERHITCHECKINTERVALS: usize = 70;
 pub const LASERDEADLY: u32 = 7;
 pub const AIMERLENGTH: f64 = 200.0;
 pub const AIMERHITCHECKINTERVALS: usize = 100;
+pub const AIMERACTIVE: u32 = 7;
 pub const FRAGSPEED: f64 = 4.5;
 pub const FRAGLIFETIME: u32 = 250;
 pub const FRAGHITCHECKINTERVALS: usize = 7;
@@ -196,14 +195,10 @@ impl Flight {
         let step = (speed * (maze.scale() / 50.0)) / mode.substeps() as f64;
         Some(Self {
             owner: tank.id(),
-            position: if matches!(mode, FlightMode::Remote { .. }) {
-                clear_muzzle(tank, maze)?
-            } else {
-                tank.pose().position.offset(
-                    as1_weapon_direction(tank.weapon_rotation()),
-                    maze.scale() * BULLET_MUZZLE_OFFSET,
-                )
-            },
+            position: tank.pose().position.offset(
+                as1_weapon_direction(tank.weapon_rotation()),
+                maze.scale() * BULLET_MUZZLE_OFFSET,
+            ),
             step: Point::new(0.0, 0.0).offset(heading, step),
             ticks_left,
             deadly,
@@ -243,8 +238,7 @@ impl Flight {
 
     #[cfg(test)]
     fn advance(&mut self, maze: &Maze, tanks: &mut [Tank], hits: &mut Vec<Hit>) -> bool {
-        let mut events = Vec::new();
-        self.advance_with_teams(maze, tanks, hits, &mut events, None)
+        self.advance_with_teams(maze, tanks, hits, None)
     }
 
     fn advance_with_teams(
@@ -252,7 +246,6 @@ impl Flight {
         maze: &Maze,
         tanks: &mut [Tank],
         hits: &mut Vec<Hit>,
-        events: &mut Vec<SimEvent>,
         custom_teams: Option<&[u8; MAX_TANKS]>,
     ) -> bool {
         if matches!(self.mode, FlightMode::Fragment { .. }) {
@@ -264,7 +257,7 @@ impl Flight {
             }
         }
         if matches!(self.mode, FlightMode::Remote { .. }) {
-            return self.advance_remote(maze, tanks, hits, events, custom_teams);
+            return self.advance_remote(maze, tanks, hits, custom_teams);
         }
         if matches!(self.mode, FlightMode::Homing(HomingPhase::Seeking(_))) {
             if let Some((target_id, target)) = homing_target_cached(
@@ -332,19 +325,14 @@ impl Flight {
         maze: &Maze,
         tanks: &mut [Tank],
         hits: &mut Vec<Hit>,
-        events: &mut Vec<SimEvent>,
         custom_teams: Option<&[u8; MAX_TANKS]>,
     ) -> bool {
-        let FlightMode::Remote {
-            angle_deg,
-            cancelled,
-        } = &mut self.mode
-        else {
+        let FlightMode::Remote { angle_deg, .. } = &mut self.mode else {
             unreachable!();
         };
-        if *cancelled || !tanks[self.owner].is_alive() {
-            return false;
-        }
+        // 原版 4399 rCMissile.as:15-189：
+        // - 发射者阵亡仅停止接收转向输入，导弹继续按惯性/朝向飞行直至撞车或寿终；
+        // - 仅与墙体反弹，不调用普通护盾 repulseBullet。
         let max = REMOTESPEED * maze.scale() / 50.0 / REMOTEHITCHECKINTERVALS as f64;
         self.step = self.step.offset(
             direction_from_angle_deg(*angle_deg),
@@ -354,43 +342,24 @@ impl Flight {
         if length > max {
             self.step = Point::new(0.0, 0.0).offset(self.step, max / length);
         }
-        let shot = Shot {
-            owner: self.owner,
-            deadly: false,
-            leaving_muzzle: false,
-        };
         for _ in 0..REMOTEHITCHECKINTERVALS {
-            let start = self.position;
             if let Some((flip_x, flip_y)) = bounce_step(maze, &mut self.position, &mut self.step) {
-                if flip_x {
+                if flip_x && flip_y {
+                    *angle_deg += 180.0;
+                } else if flip_x {
                     *angle_deg = -*angle_deg;
-                }
-                if flip_y {
+                } else if flip_y {
                     *angle_deg = 180.0 - *angle_deg;
                 }
             }
-            let delta = self.position.offset(start, -1.0);
-            if let Some(contact) = first_contact(tanks, start, delta, maze.scale(), shot) {
-                self.position = start.offset(delta, contact.time);
-                let incoming =
-                    crate::det_math::atan2(self.step.y, self.step.x).to_degrees() + 90.0;
-                contact.resolve(tanks, self.position, &mut self.step, events);
-                let outgoing =
-                    crate::det_math::atan2(self.step.y, self.step.x).to_degrees() + 90.0;
-                *angle_deg = incoming + outgoing - *angle_deg;
-            }
         }
         *angle_deg = angle_deg.rem_euclid(360.0);
-        let tank_count = tanks.len();
-        if let Some(victim) = tanks.iter().find(|tank| {
-            tank.is_alive()
-                && !crate::battle::same_team(custom_teams, tank_count, self.owner, tank.id())
-                && tank.contains(self.position)
-                && !(tank.id() == self.owner && tank.equipment.protects_owner())
-        }) {
-            register_hit(tanks, hits, self.owner, victim.id());
+        if self.deadly == 0
+            && hit_tanks_at(tanks, hits, self.owner, self.position, custom_teams, |_| true)
+        {
             return false;
         }
+        self.deadly = self.deadly.saturating_sub(1);
         self.ticks_left -= 1;
         self.ticks_left != 0
     }
@@ -602,51 +571,69 @@ impl Laser {
     }
 }
 
-pub(crate) fn aimer(tank: &Tank, maze: &Maze) -> Option<AimerSnapshot> {
-    let start = clear_muzzle(tank, maze)?;
-    let length = AIMERLENGTH * (maze.scale() / 50.0);
-    let stride = length / AIMERHITCHECKINTERVALS as f64;
-    let walls = maze.logical_walls();
-    let mut direction = tank.forward();
+#[derive(Clone, Debug, PartialEq)]
+struct CachedAimerPath {
+    start: Point,
+    steps: Vec<(Point, Option<Point>)>,
+}
+
+fn trace_aimer_walls(tank: &Tank, maze: &Maze) -> CachedAimerPath {
+    let scale = maze.scale();
+    let direction = as1_weapon_direction(tank.weapon_rotation());
+    let start = tank
+        .pose()
+        .position
+        .offset(direction, scale * BULLET_MUZZLE_OFFSET);
+    let stride = AIMERLENGTH / AIMERHITCHECKINTERVALS as f64 * (scale / 50.0);
+    let mut step = Point::new(direction.x * stride, direction.y * stride);
     let mut point = start;
-    let mut points = vec![start];
-    let mut reflection = None;
+    let mut steps = Vec::with_capacity(AIMERHITCHECKINTERVALS);
     for _ in 0..AIMERHITCHECKINTERVALS {
-        let delta = Point::new(direction.x * stride, direction.y * stride);
-        if let Some(entry) = walls.first_entry(point, delta) {
-            let contact = point.offset(delta, entry.time);
-            points.push(contact);
-            if reflection.is_some() {
-                point = contact;
-                break;
+        let prev = point;
+        let bounced = bounce_step(maze, &mut point, &mut step).is_some();
+        steps.push((point, bounced.then_some(prev)));
+    }
+    CachedAimerPath { start, steps }
+}
+
+fn build_aimer_snapshot(owner: TankId, path: &CachedAimerPath, tanks: &[Tank]) -> AimerSnapshot {
+    let mut points = Vec::with_capacity(8);
+    points.push(path.start);
+    let mut reflection = None;
+    let mut active = AIMERACTIVE;
+    let mut last_point = path.start;
+    for (j, &(point, bounced_at)) in path.steps.iter().enumerate() {
+        if let Some(corner) = bounced_at {
+            if points.last() != Some(&corner) {
+                points.push(corner);
             }
-            reflection = Some(points.len() - 1);
-            if entry.x {
-                direction.x = -direction.x;
+            if reflection.is_none() {
+                reflection = Some(points.len() - 1);
             }
-            if entry.y {
-                direction.y = -direction.y;
-            }
-            let remaining = (stride * (1.0 - entry.time)).max(1e-9);
-            let after = contact.offset(direction, 1e-9);
-            let travel = Point::new(direction.x * remaining, direction.y * remaining);
-            if let Some(second) = walls.first_entry(after, travel) {
-                point = after.offset(travel, second.time);
-                break;
-            }
-            point = contact.offset(direction, remaining);
-        } else {
-            point = point.offset(delta, 1.0);
+        }
+        last_point = point;
+        if active > 0 {
+            active -= 1;
+        }
+        // 原版 4399 aimer.as:73-89：过 AIMERACTIVE 宽限后隔点检测所有活车，遇第一辆即截断。
+        if active == 0 && j % 2 == 0 && tanks.iter().any(|t| t.is_alive() && t.contains(point)) {
+            break;
         }
     }
-    if points.last() != Some(&point) {
-        points.push(point);
+    if points.last() != Some(&last_point) {
+        points.push(last_point);
     }
-    Some(AimerSnapshot {
-        owner: tank.id(),
+    AimerSnapshot {
+        owner,
         points,
         reflection,
-    })
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn aimer(tank: &Tank, maze: &Maze, tanks: &[Tank]) -> Option<AimerSnapshot> {
+    let path = trace_aimer_walls(tank, maze);
+    Some(build_aimer_snapshot(tank.id(), &path, tanks))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -707,7 +694,7 @@ pub(crate) struct SpecialWeapons {
     mines: Vec<Mine>,
     remote_aim: [Option<Point>; MAX_TANKS],
     aimers: Vec<AimerSnapshot>,
-    aimer_cache: [Option<(TankPose, Option<AimerSnapshot>)>; MAX_TANKS],
+    aimer_cache: [Option<(TankPose, CachedAimerPath)>; MAX_TANKS],
     pub(crate) toro_trails: Vec<ToroTrail>,
 }
 
@@ -759,7 +746,7 @@ impl SpecialWeapons {
                 deadly,
                 mode,
                 homing_cache: _,
-                from_mine: _,
+                from_mine,
             } = f;
             w.write_u8(*owner as u8);
             w.write_point(*position);
@@ -776,7 +763,7 @@ impl SpecialWeapons {
                     rotation,
                     spin,
                 } => {
-                    w.write_u8(1);
+                    w.write_u8(if from_mine.0 { 5 } else { 1 });
                     w.write_bool(fade.is_some());
                     if let Some(v) = fade {
                         w.write_u32(v);
@@ -911,11 +898,14 @@ impl SpecialWeapons {
             let step = r.read_point()?;
             let ticks_left = r.read_u32()?;
             let deadly = r.read_u32()?;
-            let mode = match r.read_u8()? {
-                0 => FlightMode::Frag {
-                    detonated: r.read_bool()?,
-                },
-                1 => {
+            let (mode, from_mine) = match r.read_u8()? {
+                0 => (
+                    FlightMode::Frag {
+                        detonated: r.read_bool()?,
+                    },
+                    false,
+                ),
+                tag @ (1 | 5) => {
                     let fade = if r.read_bool()? {
                         Some(r.read_u32()?)
                     } else {
@@ -923,13 +913,16 @@ impl SpecialWeapons {
                     };
                     let rotation = r.read_f64()?;
                     let spin = r.read_f64()?;
-                    FlightMode::Fragment {
-                        fade,
-                        rotation,
-                        spin,
-                    }
+                    (
+                        FlightMode::Fragment {
+                            fade,
+                            rotation,
+                            spin,
+                        },
+                        tag == 5,
+                    )
                 }
-                2 => FlightMode::Gatling,
+                2 => (FlightMode::Gatling, false),
                 3 => {
                     let hp = match r.read_u8()? {
                         0 => HomingPhase::Blind(r.read_u32()?),
@@ -943,12 +936,15 @@ impl SpecialWeapons {
                         2 => HomingPhase::Ballistic,
                         v => return Err(format!("未知追踪阶段: {v}")),
                     };
-                    FlightMode::Homing(hp)
+                    (FlightMode::Homing(hp), false)
                 }
-                4 => FlightMode::Remote {
-                    angle_deg: r.read_f64()?,
-                    cancelled: r.read_bool()?,
-                },
+                4 => (
+                    FlightMode::Remote {
+                        angle_deg: r.read_f64()?,
+                        cancelled: r.read_bool()?,
+                    },
+                    false,
+                ),
                 v => return Err(format!("未知飞行物类型: {v}")),
             };
             flights.push(Flight {
@@ -959,7 +955,7 @@ impl SpecialWeapons {
                 deadly,
                 mode,
                 homing_cache: None,
-                from_mine: TransientFlag(false),
+                from_mine: TransientFlag(from_mine),
             });
         }
         let l_len = r.read_len(64)?;
@@ -1144,7 +1140,9 @@ impl SpecialWeapons {
     ) -> impl Iterator<Item = RemoteSignalSnapshot> + 'a {
         self.flights
             .iter()
-            .filter(|flight| matches!(flight.mode, FlightMode::Remote { .. }))
+            .filter(|flight| {
+                matches!(flight.mode, FlightMode::Remote { .. }) && tanks[flight.owner].is_alive()
+            })
             .map(move |flight| RemoteSignalSnapshot {
                 owner: flight.owner,
                 source: tanks[flight.owner].pose().position,
@@ -1163,9 +1161,16 @@ impl SpecialWeapons {
         true
     }
 
-    pub(crate) fn steer_remotes(&mut self, inputs: &[TankInput], frame: SpecialFrame) {
+    pub(crate) fn steer_remotes(
+        &mut self,
+        tanks: &[Tank],
+        inputs: &[TankInput],
+        frame: SpecialFrame,
+    ) {
         for flight in &mut self.flights[..frame.flights] {
-            flight.steer_remote(inputs[flight.owner], self.remote_aim[flight.owner]);
+            if tanks[flight.owner].is_alive() {
+                flight.steer_remote(inputs[flight.owner], self.remote_aim[flight.owner]);
+            }
         }
     }
 
@@ -1240,10 +1245,10 @@ impl SpecialWeapons {
                 .as_ref()
                 .map_or(false, |(cached_pose, _)| pose_bits_eq(*cached_pose, pose));
             if !cached_hit {
-                self.aimer_cache[id] = Some((pose, aimer(tank, maze)));
+                self.aimer_cache[id] = Some((pose, trace_aimer_walls(tank, maze)));
             }
-            if let Some((_, Some(snapshot))) = &self.aimer_cache[id] {
-                self.aimers.push(snapshot.clone());
+            if let Some((_, path)) = &self.aimer_cache[id] {
+                self.aimers.push(build_aimer_snapshot(id, path, tanks));
             }
         }
     }
@@ -1363,33 +1368,29 @@ impl SpecialWeapons {
                         self.flights.push(missile);
                     }
                 }
-                WeaponKind::RcMissile => {
-                    if let Some(existing) = self.flights.iter_mut().find(|flight| {
+                WeaponKind::RcMissile
+                    if !self.flights.iter().any(|flight| {
                         flight.owner == id && matches!(flight.mode, FlightMode::Remote { .. })
-                    }) {
-                        if let FlightMode::Remote { cancelled, .. } = &mut existing.mode {
-                            *cancelled = true;
-                        }
-                    } else {
-                        let missile = Flight::fire(
-                            tank,
-                            maze,
-                            tank.forward(),
-                            FlightMode::Remote {
-                                angle_deg: tank.pose().angle_deg,
-                                cancelled: false,
-                            },
-                        );
-                        tank.missile_launched = missile.is_some();
-                        if let Some(missile) = missile {
-                            events.push(SimEvent::WeaponFired {
-                                owner: id,
-                                weapon: WeaponKind::RcMissile,
-                                position: missile.position,
-                                angle_deg: tank.pose().angle_deg,
-                            });
-                            self.flights.push(missile);
-                        }
+                    }) =>
+                {
+                    let missile = Flight::fire(
+                        tank,
+                        maze,
+                        as1_weapon_direction(tank.weapon_rotation()),
+                        FlightMode::Remote {
+                            angle_deg: tank.pose().angle_deg,
+                            cancelled: false,
+                        },
+                    );
+                    tank.missile_launched = missile.is_some();
+                    if let Some(missile) = missile {
+                        events.push(SimEvent::WeaponFired {
+                            owner: id,
+                            weapon: WeaponKind::RcMissile,
+                            position: missile.position,
+                            angle_deg: tank.pose().angle_deg,
+                        });
+                        self.flights.push(missile);
                     }
                 }
                 WeaponKind::DeathRay if !self.locks_control(tank) => {
@@ -1494,7 +1495,7 @@ impl SpecialWeapons {
         retain_existing(&mut self.flights, frame.flights, |flight| {
             let before_flight = hits.len();
             let weapon = flight.kill_weapon();
-            let keep = flight.advance_with_teams(maze, tanks, hits, events, custom_teams);
+            let keep = flight.advance_with_teams(maze, tanks, hits, custom_teams);
             for &hit in &hits[before_flight..] {
                 events.push(SimEvent::Kill {
                     owner: hit.owner,
@@ -1564,14 +1565,6 @@ impl SpecialWeapons {
             false
         });
         self.flights.extend(fragments);
-        self.flights.retain(|flight| {
-            let tank = &mut tanks[flight.owner];
-            if matches!(flight.mode, FlightMode::Remote { .. }) && !tank.is_alive() {
-                tank.set_weapon(WeaponKind::Bullet);
-                return false;
-            }
-            true
-        });
         self.death_rays.retain(|ray| {
             let tank = &mut tanks[ray.view().owner];
             if tank.is_alive() {
@@ -1719,27 +1712,45 @@ mod tests {
     }
 
     #[test]
-    fn aimer_has_a_two_hundred_unit_budget_and_at_most_one_reflection() {
-        assert_eq!((AIMERLENGTH, AIMERHITCHECKINTERVALS), (200.0, 100));
+    fn aimer_supports_multi_wall_reflections_and_stops_at_first_live_tank() {
+        assert_eq!(
+            (AIMERLENGTH, AIMERHITCHECKINTERVALS, AIMERACTIVE),
+            (200.0, 100, 7)
+        );
         let open = corridor(20);
         let long = tank(&open, 0, Cell::new(1, 0), 90.0, WeaponKind::Laser);
-        let straight = aimer(&long, &open).unwrap();
+        let straight = aimer(&long, &open, std::slice::from_ref(&long)).unwrap();
         assert_eq!(straight.reflection, None);
         close(
             straight.points[1].x - straight.points[0].x,
             200.0 * (open.scale() / 50.0),
         );
 
+        // 1x1 封闭格中 200 单位预算应连续反射多面墙（不再停在第二面墙）
         let box_maze = corridor(1);
         let short = tank(&box_maze, 0, Cell::new(0, 0), 90.0, WeaponKind::Laser);
-        let reflected = aimer(&short, &box_maze).unwrap();
+        let reflected = aimer(&short, &box_maze, &[]).unwrap();
         assert_eq!(reflected.reflection, Some(1));
-        assert_eq!(reflected.points.len(), 3);
-        close(
-            reflected.points[1].x,
-            box_maze.scale() - box_maze.wall_thickness() / 2.0,
+        assert!(
+            reflected.points.len() >= 4,
+            "aimer must bounce multiple times within 200-unit budget, got {} points",
+            reflected.points.len()
         );
-        close(reflected.points[2].x, box_maze.wall_thickness() / 2.0);
+
+        // 激光瞄准线在越过 AIMERACTIVE 宽限后，遇到第一辆活车立即截断
+        let shooter = tank(&open, 0, Cell::new(1, 0), 90.0, WeaponKind::Laser);
+        let target = tank(&open, 1, Cell::new(3, 0), 270.0, WeaponKind::Bullet);
+        let clipped = aimer(&shooter, &open, &[shooter.clone(), target.clone()]).unwrap();
+        let end = *clipped.points.last().unwrap();
+        assert!(
+            target.contains(end),
+            "aimer must stop on first live tank, got end={end:?}, target={:?}",
+            target.pose().position
+        );
+        assert!(
+            end.x < straight.points[1].x,
+            "tank-clipped aimer must be shorter than unobstructed straight aimer"
+        );
     }
 
     #[test]
@@ -2141,35 +2152,38 @@ mod tests {
     }
 
     #[test]
-    fn laser_aimer_cache_matches_uncached_across_idle_turn_and_wall_slide() {
-        let maze = corridor(4);
+    fn laser_aimer_cache_matches_uncached_across_idle_turn_and_dynamic_target() {
+        let maze = corridor(6);
         let center = maze.cell_center(Cell::new(1, 0)).unwrap();
-        let mut tank = Tank::new(0, TankPose::new(center, 0.0), maze.scale());
-        tank.set_weapon(WeaponKind::Laser);
-        let mut special = SpecialWeapons::new(1);
+        let mut shooter = Tank::new(0, TankPose::new(center, 90.0), maze.scale());
+        shooter.set_weapon(WeaponKind::Laser);
+        let mut special = SpecialWeapons::new(2);
 
-        // 静止复用
-        special.sample_aimers(&maze, std::slice::from_ref(&tank));
-        let expected_idle = aimer(&tank, &maze);
+        // 静止复用墙体缓存
+        special.sample_aimers(&maze, std::slice::from_ref(&shooter));
+        let expected_idle = aimer(&shooter, &maze, std::slice::from_ref(&shooter));
         assert_eq!(special.aimers.first().cloned(), expected_idle);
-        special.sample_aimers(&maze, std::slice::from_ref(&tank));
+        special.sample_aimers(&maze, std::slice::from_ref(&shooter));
         assert_eq!(special.aimers.first().cloned(), expected_idle);
 
-        // 转向后自动刷新
+        // 持有者静止不动但敌车驶入瞄准线时，实时截断且不返回过时长度
+        let target = tank(&maze, 1, Cell::new(3, 0), 270.0, WeaponKind::Bullet);
+        let pair = [shooter.clone(), target.clone()];
+        special.sample_aimers(&maze, &pair);
+        let expected_clipped = aimer(&shooter, &maze, &pair);
+        assert_eq!(special.aimers.first().cloned(), expected_clipped);
+        assert!(
+            special.aimers[0].points.last().unwrap().x < expected_idle.unwrap().points.last().unwrap().x
+        );
+
+        // 转向后自动刷新墙体缓存
         let mut turned = Tank::new(0, TankPose::new(center, 35.0), maze.scale());
         turned.set_weapon(WeaponKind::Laser);
         special.sample_aimers(&maze, std::slice::from_ref(&turned));
-        assert_eq!(special.aimers.first().cloned(), aimer(&turned, &maze));
-
-        // 贴墙枪口受阻时返回 None 且缓存同步更新
-        let mut walled = Tank::new(
-            0,
-            TankPose::new(Point::new(maze.scale() * 0.05, center.y), 270.0),
-            maze.scale(),
+        assert_eq!(
+            special.aimers.first().cloned(),
+            aimer(&turned, &maze, std::slice::from_ref(&turned))
         );
-        walled.set_weapon(WeaponKind::Laser);
-        special.sample_aimers(&maze, std::slice::from_ref(&walled));
-        assert_eq!(special.aimers.first().cloned(), aimer(&walled, &maze));
     }
 
     #[test]
