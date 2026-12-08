@@ -243,7 +243,8 @@ impl Flight {
 
     #[cfg(test)]
     fn advance(&mut self, maze: &Maze, tanks: &mut [Tank], hits: &mut Vec<Hit>) -> bool {
-        self.advance_with_teams(maze, tanks, hits, None)
+        let mut events = Vec::new();
+        self.advance_with_teams(maze, tanks, hits, &mut events, None)
     }
 
     fn advance_with_teams(
@@ -251,6 +252,7 @@ impl Flight {
         maze: &Maze,
         tanks: &mut [Tank],
         hits: &mut Vec<Hit>,
+        events: &mut Vec<SimEvent>,
         custom_teams: Option<&[u8; MAX_TANKS]>,
     ) -> bool {
         if matches!(self.mode, FlightMode::Fragment { .. }) {
@@ -262,7 +264,7 @@ impl Flight {
             }
         }
         if matches!(self.mode, FlightMode::Remote { .. }) {
-            return self.advance_remote(maze, tanks, hits, custom_teams);
+            return self.advance_remote(maze, tanks, hits, events, custom_teams);
         }
         if matches!(self.mode, FlightMode::Homing(HomingPhase::Seeking(_))) {
             if let Some((target_id, target)) = homing_target_cached(
@@ -330,6 +332,7 @@ impl Flight {
         maze: &Maze,
         tanks: &mut [Tank],
         hits: &mut Vec<Hit>,
+        events: &mut Vec<SimEvent>,
         custom_teams: Option<&[u8; MAX_TANKS]>,
     ) -> bool {
         let FlightMode::Remote {
@@ -371,7 +374,7 @@ impl Flight {
                 self.position = start.offset(delta, contact.time);
                 let incoming =
                     crate::det_math::atan2(self.step.y, self.step.x).to_degrees() + 90.0;
-                contact.resolve(tanks, self.position, &mut self.step);
+                contact.resolve(tanks, self.position, &mut self.step, events);
                 let outgoing =
                     crate::det_math::atan2(self.step.y, self.step.x).to_degrees() + 90.0;
                 *angle_deg = incoming + outgoing - *angle_deg;
@@ -1262,6 +1265,7 @@ impl SpecialWeapons {
         pulled: bool,
         held: bool,
         rng: &mut impl GameRng,
+        events: &mut Vec<SimEvent>,
     ) {
         let id = tank.id();
         let gatling_existed = self.gatling[id].is_some();
@@ -1270,15 +1274,25 @@ impl SpecialWeapons {
             return;
         }
         if tank.equipment() == Some(crate::EquipmentKind::ElToro) {
-            if pulled {
-                tank.equipment.trigger();
+            if pulled && tank.equipment.trigger() {
+                events.push(SimEvent::ToroChargeStart {
+                    owner: id,
+                    position: tank.pose().position,
+                });
             }
             return;
         }
         if pulled {
             match tank.weapon() {
                 WeaponKind::Laser if self.aimer_ready(tank) => {
-                    self.lasers.push(Laser::fire(tank, maze));
+                    let laser = Laser::fire(tank, maze);
+                    events.push(SimEvent::WeaponFired {
+                        owner: id,
+                        weapon: WeaponKind::Laser,
+                        position: laser.position,
+                        angle_deg: tank.pose().angle_deg,
+                    });
+                    self.lasers.push(laser);
                 }
                 WeaponKind::Frag => {
                     if let Some(existing) = self.flights.iter_mut().find(|flight| {
@@ -1286,6 +1300,11 @@ impl SpecialWeapons {
                     }) {
                         existing.mode = FlightMode::Frag { detonated: true };
                         let origin = existing.position;
+                        events.push(SimEvent::Detonated {
+                            owner: id,
+                            weapon: KillWeapon::Frag,
+                            position: origin,
+                        });
                         self.flights.extend(Flight::fragments(
                             id,
                             origin,
@@ -1295,13 +1314,19 @@ impl SpecialWeapons {
                             rng,
                         ));
                         tank.set_weapon(WeaponKind::Bullet);
-                    } else {
-                        self.flights.extend(Flight::fire(
-                            tank,
-                            maze,
-                            as1_weapon_direction(tank.weapon_rotation()),
-                            FlightMode::Frag { detonated: false },
-                        ));
+                    } else if let Some(frag) = Flight::fire(
+                        tank,
+                        maze,
+                        as1_weapon_direction(tank.weapon_rotation()),
+                        FlightMode::Frag { detonated: false },
+                    ) {
+                        events.push(SimEvent::WeaponFired {
+                            owner: id,
+                            weapon: WeaponKind::Frag,
+                            position: frag.position,
+                            angle_deg: tank.pose().angle_deg,
+                        });
+                        self.flights.push(frag);
                     }
                 }
                 WeaponKind::Gatling => {
@@ -1319,7 +1344,15 @@ impl SpecialWeapons {
                         FlightMode::Homing(HomingPhase::Blind(HOMINGSTARTUPTIME)),
                     );
                     tank.missile_launched = missile.is_some();
-                    self.flights.extend(missile);
+                    if let Some(missile) = missile {
+                        events.push(SimEvent::WeaponFired {
+                            owner: id,
+                            weapon: WeaponKind::Homing,
+                            position: missile.position,
+                            angle_deg: tank.pose().angle_deg,
+                        });
+                        self.flights.push(missile);
+                    }
                 }
                 WeaponKind::RcMissile => {
                     if let Some(existing) = self.flights.iter_mut().find(|flight| {
@@ -1339,14 +1372,37 @@ impl SpecialWeapons {
                             },
                         );
                         tank.missile_launched = missile.is_some();
-                        self.flights.extend(missile);
+                        if let Some(missile) = missile {
+                            events.push(SimEvent::WeaponFired {
+                                owner: id,
+                                weapon: WeaponKind::RcMissile,
+                                position: missile.position,
+                                angle_deg: tank.pose().angle_deg,
+                            });
+                            self.flights.push(missile);
+                        }
                     }
                 }
                 WeaponKind::DeathRay if !self.locks_control(tank) => {
-                    self.death_rays.push(DeathRay::new(tank, maze));
+                    let ray = DeathRay::new(tank, maze);
+                    events.push(SimEvent::WeaponFired {
+                        owner: id,
+                        weapon: WeaponKind::DeathRay,
+                        position: ray.view().origin,
+                        angle_deg: tank.pose().angle_deg,
+                    });
+                    self.death_rays.push(ray);
                 }
                 WeaponKind::Mine if tank.mines_left > 0 => {
-                    self.mines.push(Mine::new(tank, maze));
+                    let mine = Mine::new(tank, maze);
+                    let view = mine.view();
+                    events.push(SimEvent::WeaponFired {
+                        owner: id,
+                        weapon: WeaponKind::Mine,
+                        position: view.position,
+                        angle_deg: view.angle_deg,
+                    });
+                    self.mines.push(mine);
                     tank.mines_left -= 1;
                     if tank.mines_left == 0 {
                         tank.set_weapon(WeaponKind::Bullet);
@@ -1357,7 +1413,18 @@ impl SpecialWeapons {
         }
         if let Some(controller) = self.gatling[id].as_mut().filter(|_| gatling_existed) {
             let (active, shot) = controller.advance(tank, maze, held, rng);
-            self.flights.extend(shot);
+            if let Some(flight) = shot {
+                let angle_deg =
+                    (crate::det_math::atan2(flight.step.y, flight.step.x).to_degrees() + 90.0)
+                        .rem_euclid(360.0);
+                events.push(SimEvent::WeaponFired {
+                    owner: id,
+                    weapon: WeaponKind::Gatling,
+                    position: flight.position,
+                    angle_deg,
+                });
+                self.flights.push(flight);
+            }
             if !active {
                 self.gatling[id] = None;
                 tank.set_weapon(WeaponKind::Bullet);
@@ -1418,7 +1485,7 @@ impl SpecialWeapons {
         retain_existing(&mut self.flights, frame.flights, |flight| {
             let before_flight = hits.len();
             let weapon = flight.kill_weapon();
-            let keep = flight.advance_with_teams(maze, tanks, hits, custom_teams);
+            let keep = flight.advance_with_teams(maze, tanks, hits, events, custom_teams);
             for &hit in &hits[before_flight..] {
                 events.push(SimEvent::Kill {
                     owner: hit.owner,
@@ -1454,18 +1521,32 @@ impl SpecialWeapons {
             false
         });
         retain_existing(&mut self.mines, frame.mines, |mine| {
-            if mine.advance(maze, tanks) {
+            let before = mine.view();
+            let keep = mine.advance(maze, tanks);
+            let after = mine.view();
+            if !before.settled && after.settled {
+                events.push(SimEvent::MineSettled {
+                    owner: after.owner,
+                    position: after.position,
+                });
+            }
+            if !before.armed && after.armed {
+                events.push(SimEvent::MineArmed {
+                    owner: after.owner,
+                    position: after.position,
+                });
+            }
+            if keep {
                 return true;
             }
-            let view = mine.view();
             events.push(SimEvent::Detonated {
-                owner: view.owner,
+                owner: after.owner,
                 weapon: KillWeapon::Mine,
-                position: view.position,
+                position: after.position,
             });
             fragments.extend(Flight::fragments(
-                view.owner,
-                view.position,
+                after.owner,
+                after.position,
                 maze.scale(),
                 MINEFRAGMENTS,
                 true,
@@ -1670,7 +1751,8 @@ mod tests {
             let mut weapons = SpecialWeapons::new(1);
             let mut rng = SplitMix64::new(2);
             let mut hits = Vec::new();
-            weapons.handle_trigger(&mut tanks[0], &maze, true, true, &mut rng);
+            let mut events = Vec::new();
+            weapons.handle_trigger(&mut tanks[0], &maze, true, true, &mut rng, &mut events);
             assert_eq!(weapons.flights.len(), 1);
             close(
                 weapons.flights[0].view().velocity.x,
@@ -1683,7 +1765,7 @@ mod tests {
                 &mut hits,
                 weapons.frame_start(),
             );
-            weapons.handle_trigger(&mut tanks[0], &maze, false, true, &mut rng);
+            weapons.handle_trigger(&mut tanks[0], &maze, false, true, &mut rng, &mut events);
             weapons.advance(
                 &maze,
                 &mut tanks,
@@ -1698,8 +1780,8 @@ mod tests {
             let frame = weapons.frame_start();
             let origin = weapons.flights[0].position;
             if manual {
-                weapons.handle_trigger(&mut tanks[0], &maze, false, false, &mut rng);
-                weapons.handle_trigger(&mut tanks[0], &maze, true, true, &mut rng);
+                weapons.handle_trigger(&mut tanks[0], &maze, false, false, &mut rng, &mut events);
+                weapons.handle_trigger(&mut tanks[0], &maze, true, true, &mut rng, &mut events);
             } else {
                 weapons.flights[0].ticks_left = 1;
             }
@@ -1912,7 +1994,8 @@ mod tests {
         let mut controller = SpecialWeapons::new(2);
         let mut rng = SplitMix64::new(9);
         let mut hits = Vec::new();
-        controller.handle_trigger(&mut tanks[0], &maze, true, true, &mut rng);
+        let mut events = Vec::new();
+        controller.handle_trigger(&mut tanks[0], &maze, true, true, &mut rng, &mut events);
         let start = controller.flights[0].position;
         for tick in 1..=50 {
             controller.advance(
@@ -2032,7 +2115,8 @@ mod tests {
         tanks[0].set_weapon(WeaponKind::Homing);
         let mut weapons = SpecialWeapons::new(1);
         let mut rng = SplitMix64::new(0);
-        weapons.handle_trigger(&mut tanks[0], &maze, true, true, &mut rng);
+        let mut events = Vec::new();
+        weapons.handle_trigger(&mut tanks[0], &maze, true, true, &mut rng, &mut events);
         let mut hits = Vec::new();
         let frame = weapons.frame_start();
         weapons.advance(&maze, &mut tanks, &mut rng, &mut hits, frame);

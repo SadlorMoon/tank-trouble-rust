@@ -11,6 +11,14 @@ use tank_core::{
 pub const PROTOCOL_MAGIC: [u8; 2] = *b"TT";
 pub const NET_PROTOCOL_VERSION: u8 = 1;
 pub const DEFAULT_SERVER_PORT: u16 = 18080;
+/// Client -> Server 二进制帧标记：房主设置/清除当前房间的自定义地图 JSON（`CustomMapWire`）。
+pub const CLIENT_TAG_SET_CUSTOM_MAP: u8 = 7;
+/// Server -> Client 二进制帧标记：服务端向房间内客户端广播当前自定义地图 JSON（`CustomMapWire`）。
+pub const SERVER_TAG_CUSTOM_MAP: u8 = 8;
+/// 联机传输的单个自定义地图 JSON 最大字节数（256 KiB）。
+pub const MAX_CUSTOM_MAP_JSON_BYTES: usize = 256 * 1024;
+/// `ServerMsg::MatchStart` 标志字节中用于标识末尾附带可选 `custom_map_json` 的位掩码。
+const MATCH_START_FLAG_CUSTOM_MAP: u8 = 1 << 3;
 
 pub use tank_core::{decode_input as decode_input_byte, encode_input as encode_input_byte};
 
@@ -698,6 +706,180 @@ impl ServerMsg {
     }
 }
 
+/// 线缆兼容的自定义地图载荷（`TT` v1，客户端设置 tag=7 / 服务端广播 tag=8），
+/// 用于房主指定自定义地图并由 `tank_server` 在 Welcome / LobbyUpdate / 回合开始时向全员下发地图 JSON，
+/// 使未在本地安装该地图的客户端也能无障碍联机游玩，同时完全兼容既有 v1 二进制帧。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CustomMapWire {
+    pub custom_map_json: Option<String>,
+}
+
+impl CustomMapWire {
+    pub const fn new(custom_map_json: Option<String>) -> Self {
+        Self { custom_map_json }
+    }
+
+    #[inline]
+    pub fn is_client_frame(bytes: &[u8]) -> bool {
+        bytes.len() >= 4
+            && bytes[0..2] == PROTOCOL_MAGIC
+            && bytes[2] == NET_PROTOCOL_VERSION
+            && bytes[3] == CLIENT_TAG_SET_CUSTOM_MAP
+    }
+
+    #[inline]
+    pub fn is_server_frame(bytes: &[u8]) -> bool {
+        bytes.len() >= 4
+            && bytes[0..2] == PROTOCOL_MAGIC
+            && bytes[2] == NET_PROTOCOL_VERSION
+            && bytes[3] == SERVER_TAG_CUSTOM_MAP
+    }
+
+    /// 编码 Client -> Server 的设置/清除自定义地图帧（tag 7）。
+    pub fn encode_client_set(&self) -> Result<Vec<u8>, NetError> {
+        self.encode_with_tag(CLIENT_TAG_SET_CUSTOM_MAP)
+    }
+
+    /// 解码 Client -> Server 的设置/清除自定义地图帧（tag 7）。
+    pub fn decode_client_set(bytes: &[u8]) -> Result<Self, NetError> {
+        Self::decode_with_tag(bytes, CLIENT_TAG_SET_CUSTOM_MAP)
+    }
+
+    /// 编码 Server -> Client 的广播自定义地图帧（tag 8）。
+    pub fn encode_server_sync(&self) -> Result<Vec<u8>, NetError> {
+        self.encode_with_tag(SERVER_TAG_CUSTOM_MAP)
+    }
+
+    /// 解码 Server -> Client 的广播自定义地图帧（tag 8）。
+    pub fn decode_server_sync(bytes: &[u8]) -> Result<Self, NetError> {
+        Self::decode_with_tag(bytes, SERVER_TAG_CUSTOM_MAP)
+    }
+
+    fn encode_with_tag(&self, tag: u8) -> Result<Vec<u8>, NetError> {
+        let extra = self.custom_map_json.as_deref().map_or(0, str::len);
+        if extra > MAX_CUSTOM_MAP_JSON_BYTES {
+            return Err(NetError::LimitExceeded("custom_map_json"));
+        }
+        let mut w = Writer::new(8 + extra, tag);
+        match &self.custom_map_json {
+            Some(json) => {
+                w.bool(true);
+                w.u32(json.len() as u32);
+                w.buf.extend_from_slice(json.as_bytes());
+            }
+            None => w.bool(false),
+        }
+        Ok(w.finish())
+    }
+
+    fn decode_with_tag(bytes: &[u8], expected_tag: u8) -> Result<Self, NetError> {
+        let (tag, mut r) = Reader::open(bytes)?;
+        if tag != expected_tag {
+            return Err(NetError::InvalidTag(tag));
+        }
+        let custom_map_json = if r.bool()? {
+            let len = r.u32()? as usize;
+            if len > MAX_CUSTOM_MAP_JSON_BYTES {
+                return Err(NetError::LimitExceeded("custom_map_json"));
+            }
+            let raw = r.slice(len)?;
+            let text = std::str::from_utf8(raw)
+                .map(str::to_string)
+                .map_err(|_| NetError::InvalidUtf8)?;
+            Some(text)
+        } else {
+            None
+        };
+        Ok(Self { custom_map_json })
+    }
+}
+
+/// 线缆兼容地编码 `ServerMsg::MatchStart`，并在提供 `custom_map_json` 时于帧尾附带地图 JSON
+/// （置位 `flags` 第 3 位；未支持自定义地图的旧版客户端仍可无损解码基础 `MatchStartInfo`）。
+pub fn encode_match_start_with_custom_map(
+    info: &MatchStartInfo,
+    custom_map_json: Option<&str>,
+) -> Result<Vec<u8>, NetError> {
+    if let Some(json) = custom_map_json {
+        if json.len() > MAX_CUSTOM_MAP_JSON_BYTES {
+            return Err(NetError::LimitExceeded("custom_map_json"));
+        }
+    }
+    let mut bytes = ServerMsg::MatchStart(info.clone()).encode();
+    if let Some(json) = custom_map_json {
+        if let Some(flags) = bytes.last_mut() {
+            *flags |= MATCH_START_FLAG_CUSTOM_MAP;
+        }
+        bytes.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(json.as_bytes());
+    }
+    Ok(bytes)
+}
+
+/// 解码 `ServerMsg`，并自动提取 `MatchStart` 帧尾附带的可选 `custom_map_json`。
+pub fn decode_server_msg_with_custom_map(
+    bytes: &[u8],
+) -> Result<(ServerMsg, Option<String>), NetError> {
+    let (tag, mut r) = Reader::open(bytes)?;
+    if tag != 3 {
+        return Ok((ServerMsg::decode(bytes)?, None));
+    }
+    let seed = r.u64()?;
+    let tank_count = r.u8()?;
+    let fixed_maze = if r.bool()? {
+        Some(MazeOptions {
+            width: r.u32()?,
+            height: r.u32()?,
+            open_dead_ends: r.bool()?,
+        })
+    } else {
+        None
+    };
+    let battle = BattleSettings {
+        max_bullets: r.u32()? as usize,
+        use_smooth_collision: r.bool()?,
+    };
+    let crates = CrateSettings::new(r.u32()? as usize, r.f64()?);
+    let name_cnt = usize::from(r.u8()?);
+    if name_cnt > MAX_TANKS {
+        return Err(NetError::LimitExceeded("seat_names"));
+    }
+    let mut seat_names = Vec::with_capacity(name_cnt);
+    for _ in 0..name_cnt {
+        seat_names.push(r.str(64)?);
+    }
+    let your_slot = r.opt_slot()?;
+    let flags = r.u8()?;
+    let custom_map_json = if (flags & MATCH_START_FLAG_CUSTOM_MAP) != 0 {
+        let len = r.u32()? as usize;
+        if len > MAX_CUSTOM_MAP_JSON_BYTES {
+            return Err(NetError::LimitExceeded("custom_map_json"));
+        }
+        let raw = r.slice(len)?;
+        Some(
+            std::str::from_utf8(raw)
+                .map(str::to_string)
+                .map_err(|_| NetError::InvalidUtf8)?,
+        )
+    } else {
+        None
+    };
+    Ok((
+        ServerMsg::MatchStart(MatchStartInfo {
+            seed,
+            tank_count,
+            fixed_maze,
+            options: battle.with_crates(crates),
+            seat_names,
+            your_slot,
+            brawl_mode: (flags & 1) != 0,
+            spread_spawns: (flags & 2) != 0,
+            team_2v2: (flags & 4) != 0,
+        }),
+        custom_map_json,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -815,5 +997,62 @@ mod tests {
             let enc = m.encode();
             assert_eq!(ServerMsg::decode(&enc).unwrap(), *m);
         }
+    }
+
+    #[test]
+    fn custom_map_wire_and_match_start_extension_round_trip_wire_compatibly() {
+        let sample_json =
+            r#"{"width":4,"height":3,"passages":[[0,0,1,0]],"spawns":[[0,0],[3,2]]}"#.to_string();
+
+        // Client tag 7 & Server tag 8 round-trip (Some & None)
+        for payload in [Some(sample_json.clone()), None] {
+            let wire = CustomMapWire::new(payload.clone());
+            let c_bytes = wire.encode_client_set().unwrap();
+            assert!(CustomMapWire::is_client_frame(&c_bytes));
+            assert!(!CustomMapWire::is_server_frame(&c_bytes));
+            assert_eq!(CustomMapWire::decode_client_set(&c_bytes).unwrap(), wire);
+
+            let s_bytes = wire.encode_server_sync().unwrap();
+            assert!(CustomMapWire::is_server_frame(&s_bytes));
+            assert!(!CustomMapWire::is_client_frame(&s_bytes));
+            assert_eq!(CustomMapWire::decode_server_sync(&s_bytes).unwrap(), wire);
+        }
+
+        // Oversized payload rejected cleanly
+        let huge = CustomMapWire::new(Some("x".repeat(MAX_CUSTOM_MAP_JSON_BYTES + 1)));
+        assert_eq!(
+            huge.encode_server_sync(),
+            Err(NetError::LimitExceeded("custom_map_json"))
+        );
+
+        // MatchStart with inline custom_map_json stays readable by both legacy ServerMsg::decode
+        // and decode_server_msg_with_custom_map!
+        let info = MatchStartInfo {
+            seed: 4399,
+            tank_count: 2,
+            fixed_maze: None,
+            options: RoomConfig::default().to_battle_options(),
+            seat_names: vec!["P1".into(), "P2".into()],
+            your_slot: Some(0),
+            brawl_mode: false,
+            spread_spawns: false,
+            team_2v2: false,
+        };
+        let ext_bytes =
+            encode_match_start_with_custom_map(&info, Some(&sample_json)).unwrap();
+        assert_eq!(
+            ServerMsg::decode(&ext_bytes).unwrap(),
+            ServerMsg::MatchStart(info.clone())
+        );
+        let (decoded_msg, decoded_map) = decode_server_msg_with_custom_map(&ext_bytes).unwrap();
+        assert_eq!(decoded_msg, ServerMsg::MatchStart(info.clone()));
+        assert_eq!(decoded_map, Some(sample_json));
+
+        let plain_bytes = encode_match_start_with_custom_map(&info, None).unwrap();
+        assert_eq!(plain_bytes, ServerMsg::MatchStart(info.clone()).encode());
+        let (decoded_plain, decoded_none) =
+            decode_server_msg_with_custom_map(&plain_bytes).unwrap();
+        assert_eq!(decoded_plain, ServerMsg::MatchStart(info));
+        assert_eq!(decoded_none, None);
     }
 }

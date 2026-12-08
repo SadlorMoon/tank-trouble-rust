@@ -4,8 +4,8 @@ use std::fmt::Write as _;
 
 use tank_core::special::{DEATHRAYLIFETIME, DEATHRAYWARMUPTIME};
 use tank_core::{
-    Battle, EquipmentKind, EquipmentSnapshot, ProjectileKind, RoundPhase, TankId, ToroPhase,
-    WeaponKind,
+    Battle, EquipmentKind, EquipmentSnapshot, ProjectileKind, RoundPhase, SimEvent, TankId,
+    ToroPhase, WeaponKind,
 };
 use tank_net::{LobbySeat, RoomConfig, SeatRole};
 
@@ -111,6 +111,7 @@ pub struct NetEventView<'a> {
     pub message: &'a str,
     pub config: RoomConfig,
     pub seats: &'a [LobbySeat],
+    pub custom_map_json: Option<&'a str>,
 }
 
 pub fn write_net_event_json(out: &mut String, ev: &NetEventView<'_>) {
@@ -154,7 +155,9 @@ pub fn write_net_event_json(out: &mut String, ev: &NetEventView<'_>) {
         push_escaped_str(out, &seat.name);
         out.push('}');
     }
-    out.push_str("]}");
+    out.push_str("],\"custom_map_json\":");
+    push_opt_str(out, ev.custom_map_json);
+    out.push('}');
 }
 
 pub struct ReplayInfoView<'a> {
@@ -217,15 +220,18 @@ pub fn write_invalid_snapshot_json(out: &mut String) {
     out.push_str("{\"valid\":false}");
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn write_render_snapshot_json(
     out: &mut String,
     battle: &Battle,
     tracker: &FrameTracker,
+    events: &[SimEvent],
     your_slot: Option<usize>,
     names: &[String],
     ai_mask: u32,
     max_bullets: usize,
     brawl_mode: bool,
+    laika_action: &str,
 ) {
     out.clear();
     let snap = &tracker.curr;
@@ -234,6 +240,22 @@ pub fn write_render_snapshot_json(
         RoundPhase::Playing => "playing",
         RoundPhase::Aftermath { .. } | RoundPhase::Frozen { .. } => "ending",
         RoundPhase::Reset { .. } => "reset",
+    };
+    let frozen = snap.frozen();
+    let eff_tick = tracker.effect_tick();
+    let aftermath_ticks_left: u32 = match snap.phase() {
+        RoundPhase::Aftermath { ticks_left } => u32::from(ticks_left),
+        _ => 0,
+    };
+    let winner_slot = match snap.phase() {
+        RoundPhase::Aftermath { .. } | RoundPhase::Frozen { .. } => {
+            let mut alive = snap.tanks().iter().filter(|t| t.alive);
+            match (alive.next(), alive.next()) {
+                (Some(sole), None) => Some(sole.id),
+                _ => None,
+            }
+        }
+        RoundPhase::Playing | RoundPhase::Reset { .. } => None,
     };
 
     let _ = write!(
@@ -265,11 +287,18 @@ pub fn write_render_snapshot_json(
     }
     let _ = write!(
         out,
-        "],\"ai_mask\":{},\"team_2v2\":{},\"brawl_mode\":{},\"walls\":[",
+        "],\"ai_mask\":{},\"team_2v2\":{},\"brawl_mode\":{},\"frozen\":{},\"effect_tick\":{},\"aftermath_ticks_left\":{},\"winner_slot\":",
         ai_mask,
         battle.is_team_2v2(),
-        brawl_mode
+        brawl_mode,
+        frozen,
+        eff_tick,
+        aftermath_ticks_left
     );
+    push_opt_usize(out, winner_slot);
+    out.push_str(",\"laika_action\":");
+    push_escaped_str(out, laika_action);
+    out.push_str(",\"walls\":[");
 
     for (i, wall) in snap.wall_segments().iter().enumerate() {
         if i > 0 {
@@ -332,7 +361,8 @@ pub fn write_render_snapshot_json(
         push_f64(out, tank.tank_scale);
         out.push_str(",\"turret_variant\":");
         push_opt_str(out, tracker.turret_variant(tank));
-        out.push('}');
+        let team = battle.team_of(tank.id).unwrap_or(tank.id as u8);
+        let _ = write!(out, ",\"team\":{}}}", team);
     }
 
     // Bullets
@@ -363,9 +393,9 @@ pub fn write_render_snapshot_json(
         if i > 0 {
             out.push(',');
         }
-        let (px, py, pangle) = match tracker.projectile_prev(i) {
-            Some(prev) => (prev.position.x, prev.position.y, prev.angle_deg),
-            None => (proj.position.x, proj.position.y, proj.angle_deg),
+        let (px, py, pangle, popacity) = match tracker.projectile_prev(i) {
+            Some(prev) => (prev.position.x, prev.position.y, prev.angle_deg, prev.opacity),
+            None => (proj.position.x, proj.position.y, proj.angle_deg, proj.opacity),
         };
         let locked = proj.homing_active && proj.homing_target.is_some();
         let armed = match proj.kind {
@@ -400,6 +430,8 @@ pub fn write_render_snapshot_json(
         push_opt_usize(out, proj.homing_target);
         let _ = write!(out, ",\"armed\":{},\"opacity\":", armed);
         push_f64(out, proj.opacity);
+        out.push_str(",\"popacity\":");
+        push_f64(out, popacity);
         out.push('}');
     }
 
@@ -723,6 +755,147 @@ pub fn write_render_snapshot_json(
         out.push_str(",\"y\":");
         push_f64(out, exp.y);
         let _ = write!(out, ",\"owner\":{},\"kind\":\"{}\"}}", exp.owner, exp.kind);
+    }
+
+    // Authoritative simulation events (SimEvent)
+    out.push_str("],\"events\":[");
+    for (i, ev) in events.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match *ev {
+            SimEvent::Kill {
+                owner,
+                victim,
+                weapon,
+            } => {
+                let _ = write!(
+                    out,
+                    "{{\"kind\":\"kill\",\"owner\":{},\"victim\":{},\"weapon\":\"{}\"}}",
+                    owner,
+                    victim,
+                    weapon.as_sdk_str()
+                );
+            }
+            SimEvent::Detonated {
+                owner,
+                weapon,
+                position,
+            } => {
+                let _ = write!(
+                    out,
+                    "{{\"kind\":\"detonated\",\"owner\":{},\"weapon\":\"{}\",\"x\":",
+                    owner,
+                    weapon.as_sdk_str()
+                );
+                push_f64(out, position.x);
+                out.push_str(",\"y\":");
+                push_f64(out, position.y);
+                out.push('}');
+            }
+            SimEvent::WeaponFired {
+                owner,
+                weapon,
+                position,
+                angle_deg,
+            } => {
+                let _ = write!(
+                    out,
+                    "{{\"kind\":\"weapon_fired\",\"owner\":{},\"weapon\":\"{}\",\"x\":",
+                    owner,
+                    weapon_key(weapon)
+                );
+                push_f64(out, position.x);
+                out.push_str(",\"y\":");
+                push_f64(out, position.y);
+                out.push_str(",\"angle\":");
+                push_f64(out, angle_deg);
+                out.push('}');
+            }
+            SimEvent::BulletBounced { owner, position } => {
+                let _ = write!(
+                    out,
+                    "{{\"kind\":\"bullet_bounced\",\"owner\":{},\"x\":",
+                    owner
+                );
+                push_f64(out, position.x);
+                out.push_str(",\"y\":");
+                push_f64(out, position.y);
+                out.push('}');
+            }
+            SimEvent::BulletExpired { owner, position } => {
+                let _ = write!(
+                    out,
+                    "{{\"kind\":\"bullet_expired\",\"owner\":{},\"x\":",
+                    owner
+                );
+                push_f64(out, position.x);
+                out.push_str(",\"y\":");
+                push_f64(out, position.y);
+                out.push('}');
+            }
+            SimEvent::CrateSpawned { position } => {
+                out.push_str("{\"kind\":\"crate_spawned\",\"x\":");
+                push_f64(out, position.x);
+                out.push_str(",\"y\":");
+                push_f64(out, position.y);
+                out.push('}');
+            }
+            SimEvent::CrateLanded { position } => {
+                out.push_str("{\"kind\":\"crate_landed\",\"x\":");
+                push_f64(out, position.x);
+                out.push_str(",\"y\":");
+                push_f64(out, position.y);
+                out.push('}');
+            }
+            SimEvent::CratePicked { picker, position } => {
+                let _ = write!(
+                    out,
+                    "{{\"kind\":\"crate_picked\",\"picker\":{},\"x\":",
+                    picker
+                );
+                push_f64(out, position.x);
+                out.push_str(",\"y\":");
+                push_f64(out, position.y);
+                out.push('}');
+            }
+            SimEvent::MineSettled { owner, position } => {
+                let _ = write!(
+                    out,
+                    "{{\"kind\":\"mine_settled\",\"owner\":{},\"x\":",
+                    owner
+                );
+                push_f64(out, position.x);
+                out.push_str(",\"y\":");
+                push_f64(out, position.y);
+                out.push('}');
+            }
+            SimEvent::MineArmed { owner, position } => {
+                let _ = write!(out, "{{\"kind\":\"mine_armed\",\"owner\":{},\"x\":", owner);
+                push_f64(out, position.x);
+                out.push_str(",\"y\":");
+                push_f64(out, position.y);
+                out.push('}');
+            }
+            SimEvent::ShieldHit { owner, position } => {
+                let _ = write!(out, "{{\"kind\":\"shield_hit\",\"owner\":{},\"x\":", owner);
+                push_f64(out, position.x);
+                out.push_str(",\"y\":");
+                push_f64(out, position.y);
+                out.push('}');
+            }
+            SimEvent::ToroChargeStart { owner, position } => {
+                let _ = write!(
+                    out,
+                    "{{\"kind\":\"toro_charge_start\",\"owner\":{},\"x\":",
+                    owner
+                );
+                push_f64(out, position.x);
+                out.push_str(",\"y\":");
+                push_f64(out, position.y);
+                out.push('}');
+            }
+        }
     }
 
     out.push_str("]}");

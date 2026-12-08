@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 5032 条步骤事件）
-> 完整无截断渲染：126 轮用户输入，904 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 5194 条步骤事件）
+> 完整无截断渲染：129 轮用户输入，934 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -3751,7 +3751,7 @@ WebSocket 握手直接返回了 `101 Switching Protocols`，确认 `[SSH_TUNNEL_
 
 ### Assistant #455 (2026-12-05T05:47:52Z)
 
-`paramiko` 原生 socket 桥接 + SFTP 直连验证全部一次通过！不过在同步对话记录推上 GitHub 前，我注意到一个安全细节：刚才聊天里包含你的 SSH 明文密码，我先给 `tools/sync_conversation_log.py` 加上自动脱敏（把密码替换为 `[REDACTED]ACTED]`）再提交推送 `AGENTS.md` 和最新对话记录，防止密码[REDACTED]ACTED]。
+`paramiko` 原生 socket 桥接 + SFTP 直连验证全部一次通过！不过在同步对话记录推上 GitHub 前，我注意到一个安全细节：刚才聊天里包含你的 SSH 明文密码，我先给 `tools/sync_conversation_log.py` 加上自动脱敏（把密码替换为 `[REDACTED]ACTED]`）再提交推送 `AGENTS.md` 和最新对话记录，防止密码[REDACTED]。
 
 ### Assistant #456 (2026-12-05T05:48:35Z)
 
@@ -7548,10 +7548,10 @@ JS 我只做了函数引用扫描，没发现死函数，但那个扫描不完�
 | **明文密码[REDACTED]ACTED] | **0 泄漏** | 跨全部历史 blob 精确匹配结果为 **0**；此前入库的对话日志里原本就已脱敏为 `[REDACTED]ACTED]`。 |
 | **GitHub / 云厂商 / AI API Token**（`ghp_`、`github_pat_`、`AIza`、`AKIA`、`sk-` 等） | **0 泄漏** | 全部历史提交均为 **0**。 |
 | **服务器公网 IP / 局域网 IP**（`[SERVER_IP]`、`[LAN_IP]`） | **0 泄漏** | **从未**出现在任何已推送的历史提交中。 |
-| **旧隧道域名**（`[SSH_TUNNEL_HOST]`）与本机路径 | **仅在历史对话记录中出现过** | 出现在旧提交的 `docs/CONVERSATION_PURE_4399.md` 与 `transcript_pure_4399.jsonl` 里（无密码[REDACTED]ACTED]，只是纯域名与路径文本）；刚才更新的脱敏脚本已经把最新工作区里的这些域名、IP 和路径全部替换干净了。 |
+| **旧隧道域名**（`[SSH_TUNNEL_HOST]`）与本机路径 | **仅在历史对话记录中出现过** | 出现在旧提交的 `docs/CONVERSATION_PURE_4399.md` 与 `transcript_pure_4399.jsonl` 里（无密码[REDACTED]，只是纯域名与路径文本）；刚才更新的脱敏脚本已经把最新工作区里的这些域名、IP 和路径全部替换干净了。 |
 
 ### 小结
-- **账号密码[REDACTED]ACTED] 私钥、Token 全部安全，不需要换密码[REDACTED]ACTED]。**
+- **账号密码[REDACTED] 私钥、Token 全部安全，不需要换密码[REDACTED]ACTED]。**
 - 如果你不介意历史提交里留过旧的 `[SSH_TUNNEL_HOST]` 纯域名，直接正常推送本次修复即可；如果想把历史 commit 里的旧域名记录也彻底抹掉，才需要做 `git filter-repo` + 强推（一般没必要，因为没有凭证）。
 
 现在要不要直接把第一批修复 + 最新脱敏后的对话日志一起 `commit` 并 `push` 到 `origin/main`？
@@ -7706,3 +7706,298 @@ Rebuilding `tank_wasm` for `wasm32-unknown-unknown` and updating `web/tank_wasm.
 ### Assistant #904 (2026-12-08T11:53:13Z)
 
 `web/tank_wasm.wasm` rebuilt cleanly with zero warnings (551 KB). Next, I'll sync the main conversation log, verify there are no sensitive leaks or leftover temporary files, and commit and push to `origin/main`.
+
+### Assistant #905 (2026-12-08T11:54:52Z)
+
+已按 **“1、2、3 全做，4 不做”** 全部落地并推送至 `origin/main`（提交 `2af1767`，不含对话文档的纯代码净精简 **9,195 行**：`+4,217 / -13,412`）。
+
+### 一、第 1 类：6 处实打实的 Bug 修复
+- **WASM `.ttrep` 中文昵称截断防崩溃**：在 [replay.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/replay.rs) 中统一实现 UTF-8 字符边界安全截断 `truncate_utf8_bytes` 并补齐单测。
+- **Web 地雷落地尘埃 & 特殊弹 `armed` 字段修复**：[json.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_wasm/src/json.rs) 补发地雷 `settled` 字段，并修正非追踪特殊弹 `armed` 恒为 `true`（仅追踪弹按 `homing_active`）。
+- **确定性数学**：[det_math.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/det_math.rs) 新增 `det_math::atan`（`libm::atan`），替换 [opening.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_ai/src/opening.rs) 里的宿主 `.atan()`。
+- **服务端脱离源码目录 Bot 回退**：[bots.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/src/bots.rs) 与 [room.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/src/room.rs) 优先读取磁盘 `bots/*.py`，找不到时自动回退至内嵌 `SubprocessBot::spawn_embedded`。
+- **构建脚本 / 启动器 / 移动端样式**：[build_wasm.cmd](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/tools/build_wasm.cmd) 清空 `RUSTFLAGS`；[launchers](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/launchers) 统一使用默认 `target\release`，并将 `Start_4399_Web.cmd` 指向单口 `tank_server`；[style.css](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/style.css) 为移动端 `.rail-brand` 补上关闭滤镜降功耗规则。
+
+### 二、第 2 类：低风险高收益瘦身与去重
+- **桌面端 3 套 TTF 字体加载合一**：新建 [ui_font.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_debug_app/src/ui_font.rs)（`OnceLock<Option<Arc<[u8]>>>` + 共享轮廓提取），接入 `menus.rs`、`spectator_hud.rs`、`render/hud.rs` 与示例目标，消除 3 份重复磁盘读取与 `OutlineBuilder`。
+- **移除 4 套手写 JSON 解析 / 重复转义器**：[telemetry.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/src/telemetry.rs)、[http.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/src/http.rs)、[bots.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/src/bots.rs)、[assets.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_debug_app/src/assets.rs) 及 `tank_wasm` 单测统一使用 `serde_json`。
+- **`.ttrep` 与输入编解码合并到 `tank_core`**：删除死代码 `Replay`/`RemoteAimEvent` 及 `tank_arena`/`tank_wasm` 两份重复 `ttrep.rs`，[tank_net/src/lib.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_net/src/lib.rs) 直接复用 `tank_core::{encode_input, decode_input}`。
+- **清理失效/废弃残留**：删除失效的 `sound_pack_manifest.test.mjs`、`wall_matching.test.mjs`、废弃 `web/serve.py`、空操作 `brawl_shield`/`apply_brawl_round_loadout`、`assets.rs` 旧版 Flash legacy 加载器；`Cargo.toml` 中将 `tokio-tungstenite` 的 `"connect"` 移至 `[dev-dependencies]`、`minifb` 的 `"x11"` 仅限 Linux。
+- **皮肤素材去重**：在 [manifest.json](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/local_assets/skins/4399_original/manifest.json) 与 [sprites4399.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/sprites4399.js) 中引入 `"file"` 别名复用，删去 24 张 SHA-256 完全相同的重复 PNG。
+
+### 三、第 3 类：架构级升级
+- **`tank_core` 只读事件流 `SimEvent` / `KillWeapon`**：在 [battle.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/battle.rs) 与 [special.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/special.rs) 增加零确定性副作用的 `Battle::last_events()`，完全取代 [runner.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_arena/src/runner.rs) 的 `infer_kill_weapon` 和 [spectator_hud.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_debug_app/src/spectator_hud.rs) 的 `infer_weapon_tag` 启发式反推。
+- **4 个 Python 大师级 Bot 合并为单引擎**：抽离统一引擎 [bots/_engine_4399.py](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/bots/_engine_4399.py)，4 个脚本精简为 12 行薄入口，内嵌包合并为单份 `crates/tank_arena/assets/bots/engine.b64`（31.6 KB，较原 4 份 104 KB 减少约 70%）。
+
+### 四、第 4 类（已按要求完全保留）
+- 保留桌面端 `tank_debug_app`、`tungstenite` / `serde_json`、`crates/tank_parity`、`web/tank_wasm.wasm`（已重编更新）及 `docs/` 对话记录同步规则。
+
+### 验证结果
+- `cargo check --workspace --all-targets`：**0 警告、0 错误**。
+- `cargo test --workspace --all-targets`：**全工作区 100% 通过**（含 `golden_4399` 全部确定性哈希校验、`tank_server` 7 项集成测试、`tank_debug_app` 全部音频与 UI 测试、`tank_wasm` 全部单测）。
+- Release 构建：`tank_arena.exe`、`tank_debug_app.exe`、`tank_server.exe` 及 [web/tank_wasm.wasm](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/tank_wasm.wasm)（551 KB）全部零警告编出。
+- Bot 实测：`tank_arena.exe` 内嵌 4 人混战（`master/sniper/rusher/trapper`，3 局 797 tick）与磁盘薄入口 4 人混战（2 局 551 tick）均 **0 超时、0 崩溃**，均耗时约 0.7–1.2 ms/tick。
+- 隐私与日志同步：已运行 [sync_conversation_log.py](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/tools/sync_conversation_log.py)（顺手补全了局域网 `192.168.10.*` 与换行域名脱敏），校验 `docs/` 敏感泄露为 **0**、JSONL 5,032 行合法，随 `2af1767` 一并推送。
+
+## User #127 (2026-12-08T12:44:47Z)
+
+现在我们整个项目架构是怎么样的，我想将所有东西全部模块化，比如我之前的构想皮肤要可以自由更换，道具要可以自定义，特效也可以自定义，地图也可以自定义，包括接入自己的机器人，来讨论一下我们的项目适不适合这样做，我希望以后什么都可以像别的游戏的mod一样，我们直接提供标准化接口，像mc那样可以把社区做好的地图，道具，皮肤，特效拖进对应文件夹，一启动就可以在游戏里自由更换，讨论一下，而且你自己检查一下整个项目有没有冗余的部分，不止是空代码，还包括架构上的，更少的内容才能帮助我完全理解，更低的复杂度也更容易维护，改点什么才不会全是bug
+
+### Assistant #906 (2026-12-08T12:46:45Z)
+
+我刚扫了一遍当前全仓库的实际体量和模块边界，先给你摊开一张“X 光片”，再聊**哪里架构冗余**以及**MC 式文件夹 Mod 体系适不适合做、怎么做才不翻车**。
+
+---
+
+### 一、当前项目全景（不含 `docs/`，共约 7.7 万行）
+
+| 层级 | 模块 | 体量 | 现状评价 |
+| :--- | :--- | ---: | :--- |
+| **确定性内核** | [tank_core](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/lib.rs) / [tank_ai](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_ai/src/lib.rs) / [tank_net](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_net/src/lib.rs) | ~19.7k 行 | **底子很稳、边界清晰**，也是最不需要大动的部分 |
+| **运行与协议层** | [tank_arena](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_arena/src/lib.rs) / [tank_server](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/src/lib.rs) / [tank_wasm](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_wasm/src/lib.rs) | ~12.2k 行 | 职责明确，单口联机与 Bot 子进程协议已经成型 |
+| **表现层（最重）** | [tank_debug_app](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_debug_app/src/main.rs)（26.9k）+ [web](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/app.js)（11.1k） | **~38.0k 行** | **占全库近一半！这是复杂度和 Bug 的主来源** |
+| **资产与外围** | [bots](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/bots/_engine_4399.py)（3.6k）+ [tools](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/tools)（4.3k）+ [local_assets](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/local_assets)（2.8k） | ~10.7k 行 | `bots/` 已收拢干净；`tools/` 评测脚本较杂 |
+
+---
+
+### 二、架构级冗余体检（为什么“改点东西容易到处出 Bug”？）
+
+不是空代码的问题，而是 **4 个结构性复杂度源头**：
+
+1. **头号冗余：桌面端和网页端把同一套游戏壳子完全写了两遍**
+   - 渲染与特效两份：[render.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_debug_app/src/render.rs) + [vfx.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_debug_app/src/render/vfx.rs)（5.0k 行） vs [app.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/app.js) + [vfx4399.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/vfx4399.js)（7.5k 行）。
+   - 菜单 / 队伍 / HUD / 回放条两份：[menus.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_debug_app/src/menus.rs)（3.8k）+ [spectator_hud.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_debug_app/src/spectator_hud.rs)（2.7k） vs `web/app.js` + `style.css`。
+   - 皮肤解析两份：[assets.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_debug_app/src/assets.rs) vs [sprites4399.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/sprites4399.js)。
+   - **后果**：以后你每加一个新 Mod 类型（比如自定义地图或新道具），都得同时改 Rust 桌面端 + WASM 序列化 + JS 网页端三套地方，漏一处就是 Bug。
+
+2. **四处重复的“快照差分猜事件”机制**
+   - [audio.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_debug_app/src/audio.rs)（2.3k 行）、[tracker.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_wasm/src/tracker.rs)（1.0k 行）、`render/vfx.rs`、`web/vfx4399.js` 四处都在对比“上一帧快照 vs 这一帧快照”来**反推**刚刚是不是开了火、撞了墙、炸了雷。
+   - 我们刚刚在 `tank_core` 里加了只读 `SimEvent`（目前只覆盖击杀和引爆）。如果把它扩充完整（开火、弹墙、捡箱子、激光充能、地雷落地等），这四个模块至少能砍掉 **2,000+ 行**脆弱的猜测逻辑，而且它天然就是**特效 Mod 和音效 Mod 的统一事件总线**。
+
+3. **巨石单文件（God Files）导致理解成本极高**
+   - [web/app.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/app.js)（5,300 行）、[main.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_debug_app/src/main.rs)（3,877 行）、[menus.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_debug_app/src/menus.rs)（3,771 行）、[vfx.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_debug_app/src/render/vfx.rs)（3,217 行）把主循环、输入、网络、弹窗布局、绘制全揉在一起，看和改都很吃力。
+
+4. **外围开发脚本与主项目混放**
+   - [tools/](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/tools) 里 4.3k 行大多是早期训练/评测 Bot 的脚本（`cricket_tournament.py`、`weapon_drills.py`、`eval_*.py`），且内部工具函数互相复制，平时玩游戏和开发功能其实根本用不到。
+
+---
+
+### 三、MC 式“拖进文件夹即生效”的 Mod 化，适不适合我们？
+
+**结论：非常适合，而且项目底子比你想的好得多！**
+但必须遵守一条铁律：**我们的项目是确定性帧同步联机 + 桌面/WASM 双端架构，必须按“是否影响物理同步”分层设计**，不能一股脑全做成任意代码插件。
+
+按可行性和投入产出比，分成 **3 个梯队**：
+
+#### 梯队 1：天生适合，现有底子已完成 70%–85%（最快出成果）
+1. **皮肤包（`mods/skins/<pack_id>/`）**
+   - 已有 [manifest.json](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/local_assets/skins/4399_original/manifest.json) 数据驱动规范，目前只是硬编码加载 `4399_original`。
+   - 加一个 `pack.json` 元信息 + 启动扫描目录 + **缺图自动回退默认包**（和 MC 资源包叠加一模一样），就能自由热切换，而且不影响联机校验和。
+2. **音效包（`mods/sounds/<pack_id>/`）**
+   - 已有完整的 [manifest.json](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/local_assets/sounds/4399_original/manifest.json)，同样加目录扫描 + fallback 即可立刻支持社区换音。
+3. **机器人包（`mods/bots/<bot_id>/`）**
+   - [tank_arena](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_arena/src/protocol.rs) 已经是标准化的 stdio JSON 协议（Python / Rust / Node / C++ 都能写）。
+   - 只需约定一个 `bot.json`（声明名字、作者、启动命令），启动时自动扫 `mods/bots/`，游戏选人列表就会自动多出社区机器人。
+   - *注意*：单机/局域网可直接跑；公网联机服运行第三方 Bot 需白名单或沙箱隔离。
+
+#### 梯队 2：底子已备，补一层标准数据格式即可（联机还能零门槛自动同步）
+4. **自定义地图（`mods/maps/<map_id>/map.json`）**
+   - [maze.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/maze.rs) **已经原生提供了 `Maze::from_passages(...)`**，无需魔改物理！
+   - 定义标准地图 JSON（尺寸、墙体/通道、可选出生点、可选禁刷箱子格）。
+   - **联机优势**：房主选好地图后，服务端把这份几 KB 的地图 JSON 随开局协议下发，**其他玩家本地没装这张图也能直接玩**。
+5. **自定义特效（`mods/vfx/<pack_id>/vfx.json`）**
+   - **关键取舍**：不要让特效 Mod 写任意代码（否则桌面 Rust 和浏览器 JS 没法共用）。
+   - 改成 **声明式 JSON 特效规则**，绑定 `tank_core::SimEvent` 事件名（如 `tank_explode`、`bullet_bounce`、`mine_detonate`），配颜色梯度、粒子数量/速度/寿命、可选帧动画贴图——**一份特效包，桌面和网页两端同时生效**。
+
+#### 梯队 3：自定义道具 / 武器（`mods/weapons/<id>/weapon.json`）——最酷，但要选对路线
+武器直接参与物理、联机同步、回放和 AI，如果在桌面 Rust 和浏览器 WASM 里强行支持任意脚本（Lua / DLL），会导致确定性极易崩塌、跨端维护地狱。
+
+**最稳的方案是“组件化 + 数据驱动（Data-Driven DSL）”**：
+- 在 `tank_core` 保留经典 4399 模式的 100% 比特级一致（完全不动老逻辑），同时把武器抽象为确定性积木组合：
+  - **发射器**：单发 / 扇形散射（霰弹）/ 连发（加特林）/ 延迟引爆 / 激光射线 / 召唤体
+  - **弹道组件**：初速、半径、反弹次数、寿命、追踪角速度、是否遥控、重力/弧线
+  - **触发效果**：穿透、分裂成 N 个子弹体、范围爆炸、击退、护盾/移速 Buff
+  - **外观绑定**：直接引用皮肤/音效/特效里的 ID
+- 这样社区只需拖进一个 `weapon.json`（配几张 PNG/WAV），就能做出“冰冻散弹”“三连反弹激光”“追踪分裂核弹”“定时黑洞雷”等几十上百种道具，而且：
+  - **100% 确定性**，天然支持联机帧同步与 `.ttrep` 回放；
+  - 房主把房间启用的武器定义下发给客户端，**进房即玩，不需要双方手动对齐 Mod 版本**；
+  - 未来真的需要“改变地形”这种 JSON 表达不了的机制时，再把 **WASM 插件沙箱** 作为二期选配即可（同一份 `.wasm` 桌面和浏览器都能确定性跑）。
+
+---
+
+### 四、我的核心建议：先做“减法”，再搭 `mods/` 标准化骨架
+
+在动手模块化之前，有两个最关键的架构方向想先和你拍板，定下来之后整体复杂度能直接降一半：
+
+1. **关于双端冗余（最影响长期维护成本的决定）**：
+   - 现在桌面端（26.9k）和网页端（11.1k）都在完整维护菜单、渲染、特效、音效、HUD，工作量永远是 **×2**。
+   - 你更倾向于哪种定位？
+     - **A. 以 Web 端为主前端**（UI / 菜单 / Mod 管理器 / 地图编辑器只写一套，桌面端做成轻量 WebView 壳或只保留核心观战/调试功能）——**代码量立减约 2 万行，开发新 Mod 速度翻倍**。
+     - **B. 双端继续 100% 对等并行**——那我们在做 Mod 之前，应该先把 `SimEvent` 补全、干掉两份重复音效/特效差分代码，并把 `app.js` / `main.rs` / `menus.rs` 拆成小模块，否则后续会越来越难改。
+2. **Mod 化推进顺序**：
+   - 如果认可上面的统一目录结构：
+     ```text
+     mods/
+       skins/<id>/      # 皮肤资源包（支持 fallback）
+       sounds/<id>/     # 音效资源包（支持 fallback）
+       maps/<id>/       # 自定义迷宫地图 JSON
+       vfx/<id>/        # 基于 SimEvent 的声明式特效包
+       weapons/<id>/    # 数据驱动自定义武器/道具包
+       bots/<id>/       # 标准化 stdio 外部机器人
+     ```
+   - 你想先拿哪一块开刀？（我建议先定完**双端定位 + `SimEvent` 统一**，然后按 **皮肤/音效/Bot 目录热加载 -> 自定义地图 -> 声明式特效 -> 数据驱动武器** 的顺序逐层推进，每一步都很小、很干净、随时可玩。）
+
+你怎么看这两个问题？我们可以先聊透再动手。
+
+## User #128 (2026-12-08T12:56:48Z)
+
+肯定是A，但是从以往测试来看桌面端各种特效和画面明显要比网页端好，要换过去要所有和画面有关的东西都重新和原版对齐，然后二、架构级冗余体检也要全部着手修复。而且当时我根本就不知道网页版和桌面端用的不同语言，因为最开始选语言的时候你就跟我说跨端最方便我不知道你重新写了。三都按你说的来，但自定义道具 / 武器直接不做了因为维护起来太麻烦bug太多，我们维护好原版有的就行
+
+### Assistant #907 (2026-12-08T12:58:07Z)
+
+完全同意你的取舍——**单一主前端 + 先把 Web 画面与特效 100% 追平桌面端和原版 4399 再收口 + 全量清理架构冗余 + MC 式文件夹 Mod（皮肤 / 音效 / Bot / 地图 / 声明式特效，不做自定义武器）**，这是最稳、最容易长期掌控的路线。
+
+我已结合刚才对桌面端与 Web 端渲染/特效差异的实查，整理了一份 5 阶段实施计划：[implementation_plan.md](file:///<USER_HOME>/.gemini/antigravity/brain/229e06ff-3ead-4a17-8d0b-a38d4bb696aa/implementation_plan.md)。
+
+动手前请你确认计划里的 **2 个小细节**（其余若无异议可直接点 **Proceed** 或回复开干，我会按阶段逐步推进、每阶段实测交付）：
+
+1. **阶段 5 桌面端收口后的双击启动体验**：先采用 **`tank_server` + 独立无地址栏 `--app` 窗口模式**（零额外依赖、体积最小、双击即玩），还是你更希望额外封装一个原生 WebView `.exe` 壳？
+2. **自定义地图（`mods/maps/`）一期边界**：先做**自定义迷宫墙体 + 可选固定出生点 + 可选禁箱格**（完全复用原版物理、支持房主联机自动下发），暂不做改物理的特殊地形（如冰面/传送门），是否符合预期？
+
+## User #129 (2026-12-08T13:09:41Z)
+
+额外封装一个原生 WebView .exe 壳，不做不做改物理的特殊地形，后面也不做。可以开适当数量的子代理一起干活，开适合本电脑性能的，性能跟得上开几个都可以
+
+### Assistant #908 (2026-12-08T13:09:55Z)
+
+已收到确认：采用 **原生 WebView `.exe` 桌面壳**，且自定义地图永久坚持纯正 4399 物理（不做改物理的特殊地形）。已检查本机配置（8 核 / 16 GB / 已内置 WebView2 运行时），我将按阶段并行调度 2–3 个文件完全隔离的子代理推进。
+
+现在启动 **Wave 1**（3 个子代理并行）：
+1. **内核与 WASM 事件总线工程师**：在 `tank_core` 补全零确定性副作用的 `SimEvent` 事件流，并导出至 `tank_wasm` JSON 与音效追踪器。
+2. **工具脚本整理工程师**：将 `tools/` 下 4 个离线 Bot 评测脚本收拢至 `tools/benchmarks/` 并抽取公共模块 `_common.py`。
+3. **双端画面/特效逐项对拍调研员**（只读）：逐行比对桌面端与网页端的贴图、动画帧、阴影、DPR 与特效细节，产出精确对齐清单供阶段 2 直接施工。
+
+### Assistant #909 (2026-12-08T13:10:29Z)
+
+Wave 1 的 3 个并行子代理已全部启动，等待各线结果回传后进入下一波。
+
+### Assistant #910 (2026-12-08T13:13:13Z)
+
+`tools/benchmarks/` 整理已完成（4 个离线评测脚本归档并抽取 `_common.py`，全部通过编译和 `--help` 验证）。等待另外两个子代理（`SimEvent` 事件总线 & 桌面/网页画质逐项对拍）返回结果。
+
+### Assistant #911 (2026-12-08T13:15:50Z)
+
+双端画质与特效逐项对拍调研已完成，挖出了桌面端明显更清晰/精致的全部具体原因（共 20 余项精确差异，包括：旋转贴图缺少 2× 降采样/Mipmap 导致边缘发虚、DPR 上限限制、回合 `Frozen` 时粒子/残骸/震屏/炮塔后坐力未冻结、120Hz 随机抖屏替代 25Hz 确定性震屏、追踪/遥控弹到期漏烟、斗牛冲锋误亮蓄力角光、地雷 1-tick 闪烁门控 Bug、`death_ray_fire_01..11` 未预加载、以及缺少结算横幅与权威武器击杀标签等）。
+
+等待 `SimEvent` 事件总线子代理（阶段 1）完成后，即可直接启动阶段 2（Web 模块化重构 + 全量画质对齐）与阶段 3（`mods/` 后端扫描框架）并行施工！
+
+### Assistant #912 (2026-12-08T13:20:57Z)
+
+阶段 1 已全部完成并通过全工作区测试（0 警告，`tank_core` 101 项 + `golden_4399` 5 项 + `tank_wasm` 7 项 + `tank_server` 11 项全部通过）。
+
+现在修复 2 处 `tools/benchmarks/` 路径引用，同时启动 **Wave 2（3 个文件完全隔离的并行子代理）**：
+1. **内核自定义地图 & WASM 画质对齐字段工程师**：在 `tank_core` / `tank_net` 加入标准自定义迷宫地图（`CustomMapDef` + `Battle::new_with_custom_maze`，纯 4399 物理无特殊地形），并在 `tank_wasm` 补齐 `frozen`、`effect_tick`、`winner_slot`、`aftermath_ticks_left`、`laika_action`、`team`、`popacity` 与冻结期动画同步修复。
+2. **服务端 `mods/` 标准化目录与模板工程师**：在 `tank_server` 新增防路径穿越的 `mods/` 扫描器、`/api/mods` 与 `/mods/...` 静态分发接口、自动接入 `mods/bots/` 社区机器人，并建好 `mods/_templates/` 模板与示例地图/特效包。
+3. **Web 贴图与特效 4399 全量对齐工程师**：升级 `web/sprites4399.js`（多级 Mipmap 抗锯齿、22 帧炮塔含死光 11 帧预加载、地雷 1-tick 闪烁修复、皮肤包 fallback 叠加、16P 队伍色盘）与 `web/vfx4399.js`（冻结期暂停、25Hz 确定性震屏、移除多人降级、追踪/遥控到期烟、斗牛角光修复、残骸防穿墙、世界空间护盾网格、声明式 `vfx.json` 覆盖）。
+
+### Assistant #913 (2026-12-08T13:21:48Z)
+
+Wave 2 的 3 个并行子代理已全部启动，等待结果回传。完成后将统一构建 WASM 并进入 Wave 3（Web 前端模块化拆分 + HUD/画质对齐 + Mod 管理 UI + 原生 WebView2 `.exe` 桌面壳）。
+
+### Assistant #914 (2026-12-08T13:28:26Z)
+
+服务端 `mods/` 扫描框架与模板/示例包（Wave 2B）已完成并通过全部 21 项单元测试与集成测试（0 警告，支持拖入热发现无需重启，严格拦截路径穿越与外部访问 Bot 源码）。继续等待内核自定义地图/WASM 字段（Wave 2A）与 Web 贴图特效对齐（Wave 2C）回传。
+
+### Assistant #915 (2026-12-08T13:31:43Z)
+
+Web 贴图与特效 4399 全量对齐（Wave 2C）也已完成并通过 Node 语法与行为验证（涵盖多级 Mipmap 抗锯齿、死光 11 帧预加载、地雷 1-tick 闪烁修复、冻结期暂停、25Hz 确定性震屏、移除多人特效降级、追踪/遥控弹到期烟、斗牛角光与残骸防穿墙、世界空间护盾网格，以及皮肤包 fallback 与声明式 `vfx.json` 引擎）。等待内核自定义地图与 WASM 字段子代理（Wave 2A）完成即可统一编 WASM 并进入 Wave 3。
+
+### Assistant #916 (2026-12-08T13:31:54Z)
+
+Wave 2 全部 3 条并行战线均以 **0 警告、100% 测试通过** 收官（`tank_core` 104 项 + `golden_4399` 5 项 + `tank_net` 2 项 + `tank_wasm` 9 项 + `tank_server` 21 项 + Web 贴图特效 ESM 校验）。
+
+我现在先立刻重编 `web/tank_wasm.wasm` 使所有新事件与对齐字段生效，随后立刻启动 **Wave 3**（Web 主应用模块化拆分 + HUD/画质对齐 + Mod 管理器/地图编辑器 UI，以及服务端联机自定义地图同步 + 原生 WebView2 `.exe` 桌面壳）。
+
+### Assistant #917 (2026-12-08T13:32:14Z)
+
+正在重编 `web/tank_wasm.wasm`，编完立即启动 Wave 3。
+
+### Assistant #918 (2026-12-08T13:32:54Z)
+
+`web/tank_wasm.wasm` 已零警告重编完成（603 KB）。现在启动 **Wave 3（3 个文件完全隔离的并行子代理）**：
+1. **Web 模块化拆分 + 4399 画质/HUD 全量对齐 + Mod UI 工程师**：将 `web/app.js` 拆出独立模块（`web/js/mods.js`、`audio.js`、`hud_renderer.js`、`map_editor.js`），补齐全部桌面级 HUD/DPR/拖尾/击杀武器标签/结算横幅/加分烟雾/莱卡高清头像，并在菜单新增 **「Mod 模组」标签页**与**可视化迷宫地图编辑器**。
+2. **服务端联机自定义地图同步工程师**：在 `tank_server` 接入 `CustomMapWire`（房主选图自动广播并随 `MatchStart` 下发，队友无需装图即可联机零不同步开打），并补全联机集成测试。
+3. **原生 WebView2 桌面壳工程师**：新建轻量原生桌面壳 crate `crates/tank_desktop`（基于 `tao` + `wry` + 进程内嵌入 `tank_server::spawn_server`，双击直接弹出原生无地址栏窗口、关窗即彻底退出无残留后台进程）。
+
+### Assistant #919 (2026-12-08T13:33:39Z)
+
+Wave 3 的 3 个并行子代理已全部启动，等待各线完成回传后进入统一集成构建、浏览器视觉对比验收与原生 WebView2 桌面壳联调。
+
+### Assistant #920 (2026-12-08T13:37:05Z)
+
+服务端联机自定义地图同步（Wave 3B）已完成并通过全部 22 项测试（0 警告，实测房主下发 `crossroads` 自定义地图给队友与中途加入者 30 tick 零不同步）。等待 Web 模块化/Mod UI（Wave 3A）与原生 WebView2 桌面壳（Wave 3C）完成回传。
+
+### Assistant #921 (2026-12-08T13:38:44Z)
+
+原生 WebView2 桌面壳 `crates/tank_desktop`（Wave 3C）已编写完毕。趁 Web 前端模块化（Wave 3A）还在收尾，我先把 `crates/tank_desktop` 接入工作区 `Cargo.toml` 并编译测试它。
+
+### Assistant #922 (2026-12-08T13:39:03Z)
+
+`tank_desktop` 正在拉取 `tao`/`wry`/`webview2-com` 并编译测试，同时等待 Web 模块化与 Mod UI（Wave 3A）完成。
+
+### Assistant #923 (2026-12-08T13:41:46Z)
+
+原生 WebView2 桌面壳 `tank_desktop` 已 **0 警告编过并通过全部 3 项单元测试**！继续等待 Web 前端模块化 + 4399 HUD 对齐 + Mod 管理器/地图编辑器（Wave 3A）完成回传。随后就立刻启动真机/浏览器视觉对比验收！
+
+### Assistant #924 (2026-12-08T13:45:05Z)
+
+Wave 3 全部 3 条战线已圆满完成：
+- **Web 前端模块化 + 全量 13 项 4399 画质/HUD 对齐 + Mod 管理器/地图编辑器**（`web/js/{audio,mods,hud_renderer,map_editor}.js` 全部通过 `node --check` 与 DOM/导入完整性检查）。
+- **服务端联机自定义地图同步**（22/22 测试通过，0 警告）。
+- **原生 WebView2 桌面壳 `tank_desktop`**（3/3 单测通过，0 警告）。
+
+按你的画面红线原则，在退役旧桌面重复前端之前，我们先构建 Release 版 `tank_server` 与 `tank_desktop`，并用内置浏览器对网页端进行**实机渲染、特效、Mod 热切换、自定义地图与地图编辑器**的全面视觉验收！
+
+### Assistant #925 (2026-12-08T13:45:28Z)
+
+Release 版 `tank_server` 与原生 WebView2 桌面壳 `tank_desktop` 正在编译，完成后立即拉起本地服务并用内置浏览器逐项实拍验收画质、特效与 Mod 系统。
+
+### Assistant #926 (2026-12-08T13:46:48Z)
+
+Release 版 `tank_server` 与 `tank_desktop` 均已零警告编出，本地服务已启动在 `http://127.0.0.1:18080/`。现委派内置浏览器对新版网页端进行实机画质、特效、Mod 热切换与自定义地图编辑器全量验收。
+
+### Assistant #927 (2026-12-08T13:46:58Z)
+
+内置浏览器 QA 正在实测新版网页端的画质、特效、Mod 切换与地图编辑器，等待结果回传。
+
+### Assistant #928 (2026-12-08T13:49:17Z)
+
+内置浏览器实拍验收 **6/6 全项通过、0 控制台报错、0 网络 4xx/5xx**！从截图上看：迷宫 1px 外框、爆炸焦黑烟雾 + 撞墙残骸、追踪弹长尾烟、权威武器击杀播报（`Sniper [追踪弹] Master4399`）与居中获胜横幅（`Sniper 获胜`）都已非常锐利精致。
+
+同时 QA 顺手捉出了 4 处细节排版小瑕疵（左边比分卡略压宽迷宫左缘、右上击杀播报紧贴红色菜单按钮、左上状态胶囊略截断、Mod 页特效包下拉框初开未自动选中 `classic`），我现在立刻一并修掉。
+
+### Assistant #929 (2026-12-08T13:50:16Z)
+
+4 处 UI 细节已修完并通过 `node --check`，已让浏览器复核硬刷新后的默认 `classic` 特效下拉状态与 `crossroads` 7×5 宽迷宫防遮挡居中效果。等待结果回传。
+
+### Assistant #930 (2026-12-08T13:53:00Z)
+
+复核截图全部通过！`crossroads` 7×5 宽迷宫完美居中在左右边栏之间（零遮挡），左上 `4399 R1 · vs Laika · Laika:追击` 完整显示，莱卡高清头像与旋转坦克边缘锐利清晰，Mod 特效包默认正确选中 `classic`。
+
+画面红线已正式达标！现在进入 **阶段 5**：检查引用并正式退役重复的旧桌面前端 `crates/tank_debug_app`（~26.9k 行），把启动器、文档与工作区统一收口到 **单一 Web 前端 + 原生 WebView2 桌面壳 `tank_desktop.exe`**。
+
+### Assistant #931 (2026-12-08T13:53:54Z)
+
+旧桌面重复前端 `crates/tank_debug_app` 与 4 个过期启动器已清理完毕，正在执行全工作区测试（含 `-D warnings` 零警告检查）并更新 Release 版 `tank_desktop.exe`、`tank_server.exe`、`tank_arena.exe`。
+
+### Assistant #932 (2026-12-08T13:54:14Z)
+
+正在运行 `-D warnings` 全工作区测试与 Release 产物构建，完成后同步主对话日志并推送至 `origin/main`。
+
+### Assistant #933 (2026-12-08T13:57:21Z)
+
+编译已接近尾声（正在编最后一个依赖 `tao` 及 `tank_desktop`），等待测试与 Release 构建自动完成后同步日志并推送。
+
+### Assistant #934 (2026-12-08T13:59:35Z)
+
+全工作区 `-D warnings` 测试 **100% 通过**，Release 版 `tank_desktop.exe`、`tank_server.exe`、`tank_arena.exe` 全部零警告编出！现在执行推送前强制规则（同步主会话日志 + 敏感泄露校验）并提交推送至 `origin/main`。

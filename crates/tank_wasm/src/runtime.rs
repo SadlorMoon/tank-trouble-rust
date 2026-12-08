@@ -1,12 +1,13 @@
 //! Core stateful WASM runtime managing Mode 0 (Local), Mode 1 (Net), and Mode 2 (Replay + Takeover).
 
-use tank_ai::{LaikaBot, WorldThreats};
+use tank_ai::{LaikaBot, LaikaStatus, WorldThreats};
 use tank_core::{
-    Battle, BattleSettings, CrateSettings, EquipmentKind, Hit, MazeOptions, RoundPhase, TankInput,
-    WeaponKind,
+    Battle, BattleSettings, CrateSettings, CustomMapSpec, EquipmentKind, Hit, MazeOptions,
+    RoundPhase, TankInput, WeaponKind,
 };
 use tank_net::{
-    decode_input_byte, ClientMsg, HostAction, LobbySeat, RoomConfig, SeatRole, ServerMsg,
+    decode_input_byte, decode_server_msg_with_custom_map, ClientMsg, CustomMapWire, HostAction,
+    LobbySeat, RoomConfig, SeatRole, ServerMsg,
 };
 
 use crate::json::{
@@ -26,6 +27,7 @@ pub struct Engine {
     hits_scratch: Vec<Hit>,
     inputs_scratch: Vec<TankInput>,
     local_brawl_mode: bool,
+    local_custom_map: Option<CustomMapSpec>,
     local: Option<LocalSession>,
     net: NetSession,
     replay: ReplaySession,
@@ -40,6 +42,7 @@ impl Engine {
             hits_scratch: Vec::with_capacity(16),
             inputs_scratch: Vec::with_capacity(8),
             local_brawl_mode: false,
+            local_custom_map: None,
             local: None,
             net: NetSession::new(),
             replay: ReplaySession::new(),
@@ -78,14 +81,26 @@ impl Engine {
             open_dead_ends: false,
         });
         let use_team_2v2 = team_2v2 != 0 && count == 4;
-        let Ok(battle) = Battle::new_configured_round(
-            count,
-            options,
-            fixed_maze,
-            seed,
-            use_large_maze,
-            use_team_2v2,
-        ) else {
+        let battle_res = if let Some(spec) = self.local_custom_map.clone() {
+            Battle::new_configured_with_custom_map(
+                count,
+                options,
+                spec,
+                seed,
+                use_large_maze,
+                use_team_2v2,
+            )
+        } else {
+            Battle::new_configured_round(
+                count,
+                options,
+                fixed_maze,
+                seed,
+                use_large_maze,
+                use_team_2v2,
+            )
+        };
+        let Ok(battle) = battle_res else {
             return 0;
         };
         let masked_ai = ai_mask & ((1u32 << count) - 1);
@@ -210,6 +225,58 @@ impl Engine {
                 .saturating_add(BRAWL_CRATE_INTERVAL_TICKS);
         }
         local.tracker.reset_to(&local.battle);
+        1
+    }
+
+    /// 解析标准 `map.json` 并应用到本地对战（空切片或纯空白清除自定义地图并恢复随机迷宫），
+    /// 若已有活跃本地会话则平滑重开当前回合。返回 `1` 表示成功，负值表示失败（同时写入错误文本到 `out_buf`）。
+    pub fn tank_set_custom_map(&mut self, raw: &[u8]) -> i32 {
+        let spec = if raw.is_empty() {
+            None
+        } else {
+            let Ok(text) = std::str::from_utf8(raw) else {
+                self.write_out_bytes(b"invalid utf-8 in custom map json");
+                return -1;
+            };
+            if text.trim().is_empty() {
+                None
+            } else {
+                match CustomMapSpec::from_json_str(text) {
+                    Ok(parsed) => Some(parsed),
+                    Err(err) => {
+                        self.write_out_bytes(err.as_bytes());
+                        return -2;
+                    }
+                }
+            }
+        };
+
+        if let Some(local) = self.local.as_mut() {
+            let prev = local.battle.custom_map().cloned();
+            local.battle.set_custom_map(spec.clone());
+            if let Err(err) = local.battle.restart_round() {
+                local.battle.set_custom_map(prev);
+                let msg = err.to_string();
+                self.write_out_bytes(msg.as_bytes());
+                return -3;
+            }
+            for (id, slot) in local.bots.iter_mut().enumerate() {
+                if slot.is_some() {
+                    *slot = Some(LaikaBot::new(id, local.settings).with_round_start_pause());
+                }
+            }
+            if local.brawl_mode {
+                local.apply_brawl_loadout();
+            } else {
+                local.next_brawl_crate_tick = local
+                    .battle
+                    .tick()
+                    .saturating_add(BRAWL_CRATE_INTERVAL_TICKS);
+            }
+            local.tracker.reset_to(&local.battle);
+        }
+
+        self.local_custom_map = spec;
         1
     }
 
@@ -400,8 +467,46 @@ impl Engine {
         self.write_out_bytes(&bytes)
     }
 
+    pub fn net_encode_host_set_custom_map(&mut self, raw: &[u8]) -> u32 {
+        let payload = if raw.is_empty() {
+            None
+        } else {
+            let Ok(text) = std::str::from_utf8(raw) else {
+                return 0;
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        let Ok(bytes) = CustomMapWire::new(payload).encode_client_set() else {
+            return 0;
+        };
+        self.write_out_bytes(&bytes)
+    }
+
     pub fn net_on_server_msg(&mut self, raw: &[u8]) -> u32 {
-        let msg = match ServerMsg::decode(raw) {
+        if CustomMapWire::is_server_frame(raw) {
+            let event_type = match CustomMapWire::decode_server_sync(raw) {
+                Ok(wire) => {
+                    self.net.custom_map_json = wire.custom_map_json;
+                    self.net.last_code = 0;
+                    self.net.last_message.clear();
+                    "custom_map"
+                }
+                Err(err) => {
+                    self.net.last_code = 400;
+                    self.net.last_message = err.to_string();
+                    "error"
+                }
+            };
+            self.write_net_json(event_type);
+            return self.commit_json_buf();
+        }
+
+        let (msg, inline_custom_map) = match decode_server_msg_with_custom_map(raw) {
             Ok(m) => m,
             Err(err) => {
                 self.net.last_code = 400;
@@ -449,14 +554,41 @@ impl Engine {
                 "lobby"
             }
             ServerMsg::MatchStart(info) => {
-                match Battle::new_configured_round(
-                    usize::from(info.tank_count),
-                    info.options,
-                    info.fixed_maze,
-                    info.seed,
-                    info.spread_spawns,
-                    info.team_2v2,
-                ) {
+                if inline_custom_map.is_some() {
+                    self.net.custom_map_json = inline_custom_map;
+                }
+                let custom_spec = match self.net.custom_map_json.as_deref() {
+                    Some(json) => match CustomMapSpec::from_json_str(json) {
+                        Ok(spec) => Some(spec),
+                        Err(err) => {
+                            self.net.last_code = 422;
+                            self.net.last_message = err;
+                            self.write_net_json("error");
+                            return self.commit_json_buf();
+                        }
+                    },
+                    None => None,
+                };
+                let battle_res = if let Some(spec) = custom_spec {
+                    Battle::new_configured_with_custom_map(
+                        usize::from(info.tank_count),
+                        info.options,
+                        spec,
+                        info.seed,
+                        info.spread_spawns,
+                        info.team_2v2,
+                    )
+                } else {
+                    Battle::new_configured_round(
+                        usize::from(info.tank_count),
+                        info.options,
+                        info.fixed_maze,
+                        info.seed,
+                        info.spread_spawns,
+                        info.team_2v2,
+                    )
+                };
+                match battle_res {
                     Ok(battle) => {
                         self.net.config.brawl_mode = info.brawl_mode;
                         self.net.your_slot = info.your_slot;
@@ -587,6 +719,7 @@ impl Engine {
                 message: &self.net.last_message,
                 config: self.net.config,
                 seats: &self.net.seats,
+                custom_map_json: self.net.custom_map_json.as_deref(),
             },
         );
     }
@@ -816,6 +949,9 @@ impl Engine {
             .map(|id| (id != slot_idx).then(|| LaikaBot::new(id, settings)))
             .collect();
         if let Some(tracker) = self.replay.tracker.as_mut() {
+            tracker.sounds.clear();
+            tracker.explosions.clear();
+            tracker.events.clear();
             tracker.event_seq = tracker.event_seq.wrapping_add(1).max(1);
             self.replay.next_event_seq = tracker.event_seq;
         }
@@ -838,15 +974,18 @@ impl Engine {
                 if let Some(local) = &self.local {
                     let your_slot = (0..local.battle.tanks().len())
                         .find(|&id| (local.ai_mask & (1u32 << id)) == 0);
+                    let laika_action = active_laika_action(&local.bots, &local.battle);
                     write_render_snapshot_json(
                         &mut self.json_buf,
                         &local.battle,
                         &local.tracker,
+                        &local.tracker.events,
                         your_slot,
                         &local.names,
                         local.ai_mask,
                         local.settings.max_bullets.min(10),
                         local.brawl_mode,
+                        laika_action,
                     );
                 } else {
                     write_invalid_snapshot_json(&mut self.json_buf);
@@ -858,11 +997,13 @@ impl Engine {
                         &mut self.json_buf,
                         battle,
                         tracker,
+                        &tracker.events,
                         self.net.your_slot.map(usize::from),
                         &self.net.match_names,
                         self.net.ai_mask,
                         self.net.match_max_bullets,
                         self.net.config.brawl_mode,
+                        "",
                     );
                 } else {
                     write_invalid_snapshot_json(&mut self.json_buf);
@@ -882,15 +1023,22 @@ impl Engine {
                     } else {
                         0
                     };
+                    let laika_action = if self.replay.takeover {
+                        active_laika_action(&self.replay.takeover_bots, battle)
+                    } else {
+                        ""
+                    };
                     write_render_snapshot_json(
                         &mut self.json_buf,
                         battle,
                         tracker,
+                        &tracker.events,
                         self.replay.takeover_slot,
                         &replay.names,
                         ai_mask,
                         replay.battle_options().battle.max_bullets.min(10),
                         false,
+                        laika_action,
                     );
                 } else {
                     write_invalid_snapshot_json(&mut self.json_buf);
@@ -941,6 +1089,7 @@ struct NetSession {
     desync: bool,
     battle: Option<Battle>,
     tracker: Option<FrameTracker>,
+    custom_map_json: Option<String>,
     next_event_seq: u64,
 }
 
@@ -968,6 +1117,7 @@ impl NetSession {
             desync: false,
             battle: None,
             tracker: None,
+            custom_map_json: None,
             next_event_seq: 0,
         }
     }
@@ -1017,6 +1167,32 @@ impl ReplaySession {
             next_event_seq: 0,
         }
     }
+}
+
+fn laika_status_str(status: LaikaStatus) -> &'static str {
+    match status {
+        LaikaStatus::Idle => "Idle",
+        LaikaStatus::Pursuing => "Pursuing",
+        LaikaStatus::Collecting => "Collecting",
+        LaikaStatus::Retreating => "Retreating",
+        LaikaStatus::Dodging => "Dodging",
+        LaikaStatus::Recovering => "Recovering",
+        LaikaStatus::Aiming => "Aiming",
+        LaikaStatus::Firing => "Firing",
+    }
+}
+
+fn active_laika_action(bots: &[Option<LaikaBot>], battle: &Battle) -> &'static str {
+    let tanks = battle.tanks();
+    let bot = bots
+        .iter()
+        .enumerate()
+        .find_map(|(id, slot)| {
+            let b = slot.as_ref()?;
+            tanks.get(id).is_some_and(|t| t.is_alive()).then_some(b)
+        })
+        .or_else(|| bots.iter().find_map(Option::as_ref));
+    bot.map_or("", |b| laika_status_str(b.status()))
 }
 
 fn map_weapon_id(id: u32) -> Option<WeaponKind> {

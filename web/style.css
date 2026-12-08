@@ -210,14 +210,14 @@ body.force-landscape .app-viewport {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 7px 3px 4px;
+  padding: 3px 9px 3px 4px;
   background: var(--bg-frosted);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
   border: 1px solid rgba(0, 0, 0, 0.14);
   border-radius: 999px;
   box-shadow: var(--shadow-sm);
-  max-width: 100%;
+  max-width: 240px;
 }
 
 .brand-badge {
@@ -2056,4 +2056,198 @@ body.force-landscape .replay-dock,
 body.force-landscape .menu-backdrop {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
+}
+
+/* ============================================================================
+   Mods Tab & Interactive Custom Map Editor Modal (Pure 4399 Light Arcade)
+   ============================================================================ */
+.mods-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.mod-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 12px;
+  background: #f7f8fa;
+  border: 1.5px solid var(--border);
+  border-radius: 9px;
+}
+
+.mod-card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.mod-card-title {
+  font-size: 12.5px;
+  font-weight: 900;
+  color: #111111;
+}
+
+.mod-card-path {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 10.5px;
+  color: var(--ink-muted);
+}
+
+.mod-select {
+  width: 100%;
+  min-width: 0;
+}
+
+.mod-map-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mod-map-row .mod-select {
+  flex: 1;
+}
+
+.mod-card-desc {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--ink-muted);
+}
+
+.mod-bots-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background: #fafafa;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  margin-bottom: 10px;
+}
+
+.mod-bot-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mod-bot-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  background: #ffffff;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #1e1e1e;
+}
+
+.mod-bot-chip.community {
+  border-color: #2563eb;
+  background: #eff6ff;
+}
+
+.mod-bot-chip.unavailable {
+  opacity: 0.62;
+  border-style: dashed;
+}
+
+.mod-bot-state {
+  font-size: 10px;
+  font-weight: 800;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #e6f6e6;
+  color: #137a13;
+}
+
+.mod-bot-state.off {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.mod-bot-meta {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.mods-footer-hint {
+  font-size: 11px;
+  color: var(--ink-muted);
+  line-height: 1.45;
+}
+
+.mods-footer-hint code,
+.section-sub code {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  background: #eef0f3;
+  padding: 1px 4px;
+  border-radius: 3px;
+  color: #222222;
+}
+
+/* Interactive Map Editor Modal */
+.map-editor-modal {
+  z-index: 65;
+}
+
+.map-editor-card {
+  width: min(820px, 95%);
+  max-height: 92%;
+}
+
+.map-editor-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.map-editor-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  background: #f7f8fa;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.map-dim-input {
+  width: 56px;
+  text-align: center;
+}
+
+.map-editor-canvas-wrap {
+  width: 100%;
+  height: min(380px, 50vh);
+  min-height: 220px;
+  background: #ffffff;
+  border: 1.5px solid var(--border-strong);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.map-editor-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: pointer;
+  touch-action: none;
+}
+
+.map-editor-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
 }

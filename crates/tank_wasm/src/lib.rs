@@ -123,6 +123,12 @@ pub extern "C" fn local_spawn_crate() -> u32 {
     with_engine(|e| e.local_spawn_crate())
 }
 
+#[no_mangle]
+pub extern "C" fn tank_set_custom_map(ptr: *const u8, len: usize) -> i32 {
+    let raw = unsafe { read_slice(ptr, len) };
+    with_engine(|e| e.tank_set_custom_map(raw))
+}
+
 // ============================================================================
 // 3. Mode 1 — Online 4399 Multiplayer (`tank_net` v1)
 // ============================================================================
@@ -205,6 +211,12 @@ pub extern "C" fn net_encode_request_snapshot() -> u32 {
 #[no_mangle]
 pub extern "C" fn net_encode_ping(client_time_ms: u64) -> u32 {
     with_engine(|e| e.net_encode_ping(client_time_ms))
+}
+
+#[no_mangle]
+pub extern "C" fn net_encode_host_set_custom_map(ptr: *const u8, len: usize) -> u32 {
+    let raw = unsafe { read_slice(ptr, len) };
+    with_engine(|e| e.net_encode_host_set_custom_map(raw))
 }
 
 #[no_mangle]
@@ -930,5 +942,421 @@ mod tests {
         assert!(brawl_snap.contains("\"brawl_mode\":true"), "expected brawl_mode=true: {brawl_snap}");
         assert!(brawl_snap.contains("\"team_2v2\":true"));
         assert_eq!(local_set_brawl(0), 1);
+    }
+
+    #[test]
+    fn render_snapshot_json_exports_events_array_for_all_sim_event_variants() {
+        use tank_core::{KillWeapon, Point, SimEvent, WeaponKind};
+
+        // 1. Live local mode emits weapon_fired and toro_charge_start in "events"
+        assert_eq!(local_set_brawl(0), 1);
+        assert_eq!(local_new(0x4399_E101, 2, 0b10), 1);
+        assert!(render_snapshot_json(0) > 0);
+        let initial_val: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
+        assert_eq!(initial_val["events"].as_array().unwrap().len(), 0);
+
+        // Fire regular bullet on tick 1
+        assert_eq!(local_step(0x10, 0), 1);
+        assert!(render_snapshot_json(0) > 0);
+        let fire_val: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
+        let events = fire_val["events"].as_array().unwrap();
+        assert!(
+            events.iter().any(|ev| {
+                ev["kind"] == "weapon_fired"
+                    && ev["owner"] == 0
+                    && ev["weapon"] == "bullet"
+                    && ev["x"].is_number()
+                    && ev["y"].is_number()
+                    && ev["angle"].is_number()
+            }),
+            "expected weapon_fired bullet event, got {events:?}"
+        );
+
+        // Equip El Toro and trigger charge
+        assert_eq!(local_step(0x00, 0), 1);
+        assert_eq!(local_set_equipment(0, 2), 1);
+        assert_eq!(local_step(0x10, 0), 1);
+        assert!(render_snapshot_json(0) > 0);
+        let toro_val: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
+        assert!(
+            toro_val["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|ev| ev["kind"] == "toro_charge_start" && ev["owner"] == 0),
+            "expected toro_charge_start event, got {:?}",
+            toro_val["events"]
+        );
+
+        // 2. Direct JSON schema check for every single SimEvent variant
+        let battle = Battle::new_random_round(2, BattleSettings::default(), None, 4399).unwrap();
+        let tracker = crate::tracker::FrameTracker::new(&battle, 1);
+        let pt = Point::new(12.5, 34.25);
+        let all_events = [
+            SimEvent::Kill {
+                owner: 0,
+                victim: 1,
+                weapon: KillWeapon::Laser,
+            },
+            SimEvent::Detonated {
+                owner: 1,
+                weapon: KillWeapon::Mine,
+                position: pt,
+            },
+            SimEvent::WeaponFired {
+                owner: 0,
+                weapon: WeaponKind::DeathRay,
+                position: pt,
+                angle_deg: 135.0,
+            },
+            SimEvent::BulletBounced {
+                owner: 0,
+                position: pt,
+            },
+            SimEvent::BulletExpired {
+                owner: 1,
+                position: pt,
+            },
+            SimEvent::CrateSpawned { position: pt },
+            SimEvent::CrateLanded { position: pt },
+            SimEvent::CratePicked {
+                picker: 0,
+                position: pt,
+            },
+            SimEvent::MineSettled {
+                owner: 1,
+                position: pt,
+            },
+            SimEvent::MineArmed {
+                owner: 1,
+                position: pt,
+            },
+            SimEvent::ShieldHit {
+                owner: 0,
+                position: pt,
+            },
+            SimEvent::ToroChargeStart {
+                owner: 0,
+                position: pt,
+            },
+        ];
+        let mut buf = String::new();
+        let names = vec!["P1".to_string(), "P2".to_string()];
+        crate::json::write_render_snapshot_json(
+            &mut buf,
+            &battle,
+            &tracker,
+            &all_events,
+            Some(0),
+            &names,
+            0,
+            5,
+            false,
+            "",
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&buf).unwrap();
+        let arr = parsed["events"].as_array().unwrap();
+        assert_eq!(arr.len(), 12);
+        let kinds: Vec<&str> = arr
+            .iter()
+            .map(|e| e["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "kill",
+                "detonated",
+                "weapon_fired",
+                "bullet_bounced",
+                "bullet_expired",
+                "crate_spawned",
+                "crate_landed",
+                "crate_picked",
+                "mine_settled",
+                "mine_armed",
+                "shield_hit",
+                "toro_charge_start",
+            ]
+        );
+        assert_eq!(arr[0]["owner"], 0);
+        assert_eq!(arr[0]["victim"], 1);
+        assert_eq!(arr[0]["weapon"], "laser");
+        assert_eq!(arr[1]["weapon"], "mine");
+        assert_eq!(arr[2]["weapon"], "death_ray");
+        assert_eq!(arr[2]["angle"], 135.0);
+        assert_eq!(arr[7]["picker"], 0);
+    }
+
+    #[test]
+    fn wasm_visual_parity_fields_and_frozen_animations() {
+        use tank_core::{Cell, Maze, TankPose, WeaponKind};
+
+        // 1. Live local match with Laika exposes laika_action, team, frozen=false, effect_tick==tick, winner_slot=null
+        assert_eq!(tank_set_custom_map(std::ptr::null(), 0), 1);
+        assert_eq!(local_set_brawl(0), 1);
+        assert_eq!(local_new_configured(0x4399_F001, 4, 0b1110, 1, 1), 1);
+        for _ in 0..20 {
+            assert_eq!(local_step(0x01, 0), 1);
+        }
+        assert!(render_snapshot_json(0) > 0);
+        let snap: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
+        assert_eq!(snap["frozen"], false);
+        assert_eq!(snap["effect_tick"], snap["tick"]);
+        assert_eq!(snap["aftermath_ticks_left"], 0);
+        assert!(snap["winner_slot"].is_null());
+        let action = snap["laika_action"].as_str().unwrap();
+        assert!(
+            matches!(
+                action,
+                "Idle"
+                    | "Pursuing"
+                    | "Collecting"
+                    | "Retreating"
+                    | "Dodging"
+                    | "Recovering"
+                    | "Aiming"
+                    | "Firing"
+            ),
+            "unexpected laika_action: {action}"
+        );
+        // 2v2 teams: slots 0,1 => team 0; slots 2,3 => team 1
+        let tanks = snap["tanks"].as_array().unwrap();
+        assert_eq!(tanks[0]["team"], 0);
+        assert_eq!(tanks[1]["team"], 0);
+        assert_eq!(tanks[2]["team"], 1);
+        assert_eq!(tanks[3]["team"], 1);
+
+        // FFA match: team == slot
+        assert_eq!(local_new(0x4399_F002, 3, 0), 1);
+        assert!(render_snapshot_json(0) > 0);
+        let ffa: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
+        assert_eq!(ffa["laika_action"], "");
+        let ffa_tanks = ffa["tanks"].as_array().unwrap();
+        assert_eq!(ffa_tanks[0]["team"], 0);
+        assert_eq!(ffa_tanks[1]["team"], 1);
+        assert_eq!(ffa_tanks[2]["team"], 2);
+
+        // 2. Deterministic settlement + Frozen phase: verify effect_tick, aftermath_ticks_left,
+        //    winner_slot, turret recoil freeze, mine blink freeze, and fragment popacity!
+        let edges: Vec<_> = (1..8)
+            .map(|x| (Cell::new(x - 1, 0), Cell::new(x, 0)))
+            .collect();
+        let maze = Maze::from_passages(8, 1, &edges).unwrap();
+        let spawns = [
+            TankPose::new(maze.cell_center(Cell::new(1, 0)).unwrap(), 90.0),
+            TankPose::new(maze.cell_center(Cell::new(3, 0)).unwrap(), 270.0),
+        ];
+        let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+        let mut tracker = crate::tracker::FrameTracker::new(&battle, 1);
+        let names = vec!["P1".to_string(), "P2".to_string()];
+        let mut buf = String::new();
+
+        // Equip P1 with Frag, fire & detonate to observe shrapnel popacity fade
+        assert!(battle.debug_set_weapon(0, WeaponKind::Frag));
+        let fire0 = [
+            TankInput {
+                fire: true,
+                ..TankInput::default()
+            },
+            TankInput::default(),
+        ];
+        let idle = [TankInput::default(); 2];
+        battle.step(&fire0).unwrap();
+        tracker.advance(&battle, &fire0);
+        battle.step(&idle).unwrap();
+        tracker.advance(&battle, &idle);
+        // Detonate frag mid-flight
+        battle.step(&fire0).unwrap();
+        tracker.advance(&battle, &fire0);
+
+        let mut saw_fading_popacity = false;
+        let mut saw_aftermath = false;
+        let mut frozen_effect_tick: Option<u64> = None;
+        let mut frozen_turret: Option<Option<&'static str>> = None;
+        for step_idx in 0..160 {
+            let inp = if step_idx == 75 { fire0 } else { idle };
+            battle.step(&inp).unwrap();
+            tracker.advance(&battle, &inp);
+            crate::json::write_render_snapshot_json(
+                &mut buf,
+                &battle,
+                &tracker,
+                &tracker.events,
+                Some(0),
+                &names,
+                0,
+                5,
+                false,
+                "",
+            );
+            let val: serde_json::Value = serde_json::from_str(&buf).unwrap();
+            if let Some(projs) = val["projectiles"].as_array() {
+                for p in projs {
+                    let op = p["opacity"].as_f64().unwrap();
+                    let pop = p["popacity"].as_f64().unwrap();
+                    assert!(p["popacity"].is_number());
+                    if op < 1.0 && pop > op {
+                        saw_fading_popacity = true;
+                    }
+                }
+            }
+            if val["aftermath_ticks_left"].as_u64().unwrap() > 0 {
+                saw_aftermath = true;
+                assert_eq!(val["frozen"], false);
+            }
+            if val["frozen"] == true {
+                let et = val["effect_tick"].as_u64().unwrap();
+                match frozen_effect_tick {
+                    None => {
+                        frozen_effect_tick = Some(et);
+                        frozen_turret = battle
+                            .snapshot()
+                            .tanks()
+                            .first()
+                            .map(|t| tracker.turret_variant(t));
+                    }
+                    Some(prev_et) => {
+                        assert_eq!(et, prev_et, "effect_tick must not increment while frozen");
+                        if let Some(t0) = battle.snapshot().tanks().first() {
+                            assert_eq!(
+                                Some(tracker.turret_variant(t0)),
+                                frozen_turret,
+                                "turret_variant must freeze during RoundPhase::Frozen"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(saw_fading_popacity, "expected fragment popacity > opacity while fading");
+        assert!(saw_aftermath, "expected Aftermath phase with aftermath_ticks_left > 0");
+        assert!(frozen_effect_tick.is_some(), "expected Frozen phase with constant effect_tick");
+
+        // 3. Dedicated test for winner_slot + mine blink freeze during Frozen
+        let maze2 = Maze::from_passages(8, 1, &edges).unwrap();
+        let spawns2 = [
+            TankPose::new(maze2.cell_center(Cell::new(0, 0)).unwrap(), 90.0),
+            TankPose::new(maze2.cell_center(Cell::new(6, 0)).unwrap(), 270.0),
+        ];
+        let mut b2 = Battle::new(maze2, BattleSettings::default(), &spawns2).unwrap();
+        let mut tr2 = crate::tracker::FrameTracker::new(&b2, 1);
+        // P1 drops a mine, then shoots P2 cleanly after mine arms
+        assert!(b2.debug_set_weapon(0, WeaponKind::Mine));
+        b2.step(&fire0).unwrap();
+        tr2.advance(&b2, &fire0);
+        // Step until mine is armed
+        for _ in 0..80 {
+            b2.step(&idle).unwrap();
+            tr2.advance(&b2, &idle);
+        }
+        // Switch P1 to Bullet and shoot P2 (or Laser for instant kill)
+        assert!(b2.debug_set_weapon(0, WeaponKind::Laser));
+        tr2.refresh_sandbox(&b2);
+        b2.step(&fire0).unwrap();
+        tr2.advance(&b2, &fire0);
+        let mut saw_winner_0 = false;
+        let mut frozen_blink: Option<bool> = None;
+        for _ in 0..110 {
+            b2.step(&idle).unwrap();
+            tr2.advance(&b2, &idle);
+            crate::json::write_render_snapshot_json(
+                &mut buf,
+                &b2,
+                &tr2,
+                &tr2.events,
+                Some(0),
+                &names,
+                0,
+                5,
+                false,
+                "",
+            );
+            let v: serde_json::Value = serde_json::from_str(&buf).unwrap();
+            if v["winner_slot"] == 0 {
+                saw_winner_0 = true;
+            }
+            if v["frozen"] == true && !b2.snapshot().mines().is_empty() {
+                let lit = tr2.mine_blink_lit(0);
+                match frozen_blink {
+                    None => frozen_blink = Some(lit),
+                    Some(prev_lit) => {
+                        assert_eq!(lit, prev_lit, "mine blink_lit must freeze during Frozen");
+                    }
+                }
+            }
+        }
+        assert!(saw_winner_0, "expected winner_slot == 0 during settlement/frozen");
+        assert!(frozen_blink.is_some(), "expected armed mine during Frozen frames");
+    }
+
+    #[test]
+    fn tank_set_custom_map_and_net_custom_map_sync_work_end_to_end() {
+        let map_json = br#"{
+            "name": "Twin Corridor",
+            "width": 4,
+            "height": 2,
+            "passages": [
+                [0,0,1,0],[1,0,2,0],[2,0,3,0],
+                [0,1,1,1],[1,1,2,1],[2,1,3,1],
+                [0,0,0,1],[3,0,3,1]
+            ],
+            "spawns": [[0,0],[3,1]],
+            "no_crate_cells": [[1,0],[2,0]]
+        }"#;
+
+        // Start local session then apply custom map
+        assert_eq!(local_set_brawl(0), 1);
+        assert_eq!(local_new(0x4399_C001, 2, 0b10), 1);
+        assert_eq!(tank_set_custom_map(map_json.as_ptr(), map_json.len()), 1);
+        assert!(render_snapshot_json(0) > 0);
+        let snap: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
+        assert_eq!(snap["dimensions"], serde_json::json!([4, 2]));
+        assert_eq!(snap["round"], 2);
+
+        // Invalid JSON returns negative error code and does not destroy session
+        let bad = b"{\"width\":1,\"height\":1}";
+        assert!(tank_set_custom_map(bad.as_ptr(), bad.len()) < 0);
+        assert!(render_snapshot_json(0) > 0);
+        let still_valid: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
+        assert_eq!(still_valid["dimensions"], serde_json::json!([4, 2]));
+
+        // Clear custom map with len == 0 -> restores random maze cleanly
+        assert_eq!(tank_set_custom_map(std::ptr::null(), 0), 1);
+        assert!(render_snapshot_json(0) > 0);
+        let cleared: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
+        assert_eq!(cleared["round"], 3);
+        let dims = cleared["dimensions"].as_array().unwrap();
+        assert!((4..=12).contains(&dims[0].as_u64().unwrap()));
+        assert!((4..=10).contains(&dims[1].as_u64().unwrap()));
+
+        // Net mode: encode host set custom map + receive server custom_map sync + MatchStart
+        net_reset();
+        let n = net_encode_host_set_custom_map(map_json.as_ptr(), map_json.len());
+        assert!(n > 0);
+        let wire = tank_net::CustomMapWire::decode_client_set(&read_out_bytes()).unwrap();
+        assert!(wire.custom_map_json.is_some());
+
+        let sync_bytes = wire.encode_server_sync().unwrap();
+        assert!(net_on_server_msg(sync_bytes.as_ptr(), sync_bytes.len()) > 0);
+        let sync_ev: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
+        assert_eq!(sync_ev["type"], "custom_map");
+        assert!(sync_ev["custom_map_json"].is_string());
+
+        let start_info = MatchStartInfo {
+            seed: 4399,
+            tank_count: 2,
+            fixed_maze: None,
+            options: RoomConfig::default().to_battle_options(),
+            seat_names: vec!["P1".into(), "P2".into()],
+            your_slot: Some(0),
+            brawl_mode: false,
+            spread_spawns: false,
+            team_2v2: false,
+        };
+        let ms_bytes = ServerMsg::MatchStart(start_info).encode();
+        assert!(net_on_server_msg(ms_bytes.as_ptr(), ms_bytes.len()) > 0);
+        assert!(render_snapshot_json(1) > 0);
+        let net_snap: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
+        assert_eq!(net_snap["dimensions"], serde_json::json!([4, 2]));
     }
 }

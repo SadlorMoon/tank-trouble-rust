@@ -1,0 +1,8 @@
+{
+  "id": "my_custom_bot",
+  "name": "MyCustomBot",
+  "author": "YourName",
+  "version": "1.0.0",
+  "description": "最小可运行 Python 社区 Bot 模板（复制到 mods/bots/my_custom_bot/ 即可热加载上场）。",
+  "command": ["python", "bot.py"]
+}

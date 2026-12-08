@@ -4,22 +4,25 @@
 
 import {
   Sprites4399,
-  WEAPON_LABELS_ZH,
   getTeamColors,
-  isLaikaSlot,
-  normalizeWeaponKey,
   normalizeProjectileKey,
 } from './sprites4399.js';
-import { Audio4399 } from './audio4399.js';
+import { Audio4399 } from './js/audio.js';
 import { Vfx4399 } from './vfx4399.js';
+import {
+  SpectatorOverlay,
+  Renderer4399,
+  HudController,
+  IS_MOBILE_DEVICE,
+  clamp,
+  getTankDisplayName,
+  truncateLabel,
+} from './js/hud_renderer.js';
+import { ModManager } from './js/mods.js';
+import { MapEditor } from './js/map_editor.js';
 
 const STEP_MS = 40.0; // Authentic 4399 25Hz fixed simulation tick
 const PACING_ORDER = ['auto', '120', '90', '60', '25'];
-const IS_MOBILE_DEVICE = Boolean(
-  (typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
-    (typeof navigator !== 'undefined' &&
-      /Android|iPhone|iPad|iPod|HarmonyOS|Huawei|Mobile/i.test(navigator.userAgent || ''))
-);
 const LABEL_MODE_ORDER = ['translucent', 'compact', 'hidden'];
 const LABEL_MODE_NAMES = {
   translucent: '透标',
@@ -28,20 +31,6 @@ const LABEL_MODE_NAMES = {
 };
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder('utf-8');
-const TRAIL_MAX_TICKS = 28;
-const KILL_FEED_DURATION_MS = 3500;
-const KILL_FEED_MAX_ITEMS = 4;
-
-const SHORT_WEAPON_LABELS_ZH = {
-  bullet: '普通',
-  laser: '激光',
-  frag: '破片',
-  gatling: '加特林',
-  homing: '追踪',
-  remote: '遥控',
-  death_ray: '死光',
-  mine: '地雷',
-};
 
 // TankInput 5-key bitmask (matches tank_core / tank_wasm contract)
 const BIT_FWD = 1;
@@ -49,10 +38,6 @@ const BIT_BACK = 2;
 const BIT_LEFT = 4;
 const BIT_RIGHT = 8;
 const BIT_FIRE = 16;
-
-function clamp(v, lo, hi) {
-  return v < lo ? lo : v > hi ? hi : v;
-}
 
 function isForceLandscapeActive() {
   return Boolean(document.body && document.body.classList.contains('force-landscape'));
@@ -87,78 +72,6 @@ function viewportToAppPoint(clientX, clientY) {
   return { x: clientX, y: clientY };
 }
 
-function lerp(a, b, t) {
-  return a + (b - a) * t;
-}
-
-function lerpAngleDeg(a, b, t) {
-  const diff = ((((b - a) % 360) + 540) % 360) - 180;
-  return a + diff * t;
-}
-
-function hexToRgba(hex, alpha01) {
-  const a = clamp(alpha01, 0, 1);
-  const clean = String(hex || '#333333').replace('#', '');
-  const norm = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean;
-  const n = parseInt(norm, 16) || 0;
-  const r = (n >> 16) & 255;
-  const g = (n >> 8) & 255;
-  const b = n & 255;
-  return `rgba(${r},${g},${b},${a.toFixed(3)})`;
-}
-
-function drawRoundedRect(ctx, x, y, w, h, r) {
-  const rad = Math.min(r, w * 0.5, h * 0.5);
-  ctx.beginPath();
-  ctx.moveTo(x + rad, y);
-  ctx.lineTo(x + w - rad, y);
-  ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
-  ctx.lineTo(x + w, y + h - rad);
-  ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
-  ctx.lineTo(x + rad, y + h);
-  ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
-  ctx.lineTo(x, y + rad);
-  ctx.quadraticCurveTo(x, y, x + rad, y);
-  ctx.closePath();
-}
-
-function distToSegmentSq(px, py, ax, ay, bx, by) {
-  const dx = bx - ax;
-  const dy = by - ay;
-  const lenSq = dx * dx + dy * dy;
-  if (lenSq <= 1e-8) {
-    const ex = px - ax;
-    const ey = py - ay;
-    return ex * ex + ey * ey;
-  }
-  const t = clamp(((px - ax) * dx + (py - ay) * dy) / lenSq, 0, 1);
-  const cx = ax + t * dx;
-  const cy = ay + t * dy;
-  const ex = px - cx;
-  const ey = py - cy;
-  return ex * ex + ey * ey;
-}
-
-function pointDistSqToRect(px, py, x0, y0, x1, y1) {
-  const cx = clamp(px, x0, x1);
-  const cy = clamp(py, y0, y1);
-  const dx = px - cx;
-  const dy = py - cy;
-  return dx * dx + dy * dy;
-}
-
-function drawHaloText(ctx, text, x, y, fillStyle, haloStyle, haloWidth = 2.6) {
-  if (haloStyle && haloWidth > 0) {
-    ctx.lineJoin = 'round';
-    ctx.miterLimit = 2;
-    ctx.lineWidth = haloWidth;
-    ctx.strokeStyle = haloStyle;
-    ctx.strokeText(text, x, y);
-  }
-  ctx.fillStyle = fillStyle;
-  ctx.fillText(text, x, y);
-}
-
 function formatDurationTicks(ticks) {
   const totalSec = Math.max(0, Number(ticks) || 0) / 25.0;
   if (totalSec < 60) {
@@ -167,86 +80,6 @@ function formatDurationTicks(ticks) {
   const mins = Math.floor(totalSec / 60);
   const rem = Math.floor(totalSec % 60);
   return `${mins}:${String(rem).padStart(2, '0')}`;
-}
-
-function getTankDisplayName(snap, tankId) {
-  const names = Array.isArray(snap?.names) ? snap.names : [];
-  const raw = names[tankId];
-  if (typeof raw === 'string' && raw.trim() !== '') {
-    return raw.trim();
-  }
-  const aiMask = Number(snap?.ai_mask) || 0;
-  const isTeam2v2 = Boolean(snap?.team_2v2);
-  if (isTeam2v2) {
-    if (tankId === 0) return 'P1';
-    return (aiMask & (1 << tankId)) !== 0 ? `AI${tankId + 1}` : `P${tankId + 1}`;
-  }
-  return isLaikaSlot(tankId, aiMask, false) ? 'Laika' : `P${tankId + 1}`;
-}
-
-function truncateLabel(text, maxChars = 14) {
-  const s = String(text || '');
-  return s.length > maxChars ? `${s.slice(0, maxChars - 1)}…` : s;
-}
-
-function getTankAmmoState(tank, snap) {
-  const wKey = normalizeWeaponKey(tank.weapon);
-  const maxBullets = clamp(
-    Number.isFinite(Number(tank.max_bullets)) ? Math.trunc(Number(tank.max_bullets)) : 5,
-    0,
-    10
-  );
-  let liveBullets = Number(tank.live_bullets);
-  if (!Number.isFinite(liveBullets)) {
-    liveBullets = 0;
-    if (Array.isArray(snap?.bullets)) {
-      for (const b of snap.bullets) {
-        if (Number(b.owner) === tank.id) liveBullets += 1;
-      }
-    }
-  }
-  liveBullets = Math.max(0, Math.trunc(liveBullets));
-
-  if (wKey === 'bullet') {
-    const liveClamped = Math.min(maxBullets, liveBullets);
-    const remaining = Math.max(0, maxBullets - liveClamped);
-    return {
-      kind: 'bullet',
-      weapon: wKey,
-      max: maxBullets,
-      live: liveClamped,
-      rawLive: liveBullets,
-      remaining,
-      empty: maxBullets > 0 && remaining === 0,
-    };
-  }
-
-  if (wKey === 'mine') {
-    const minesTotal = 3;
-    const minesLeft = clamp(
-      Number.isFinite(Number(tank.mines_left)) ? Math.trunc(Number(tank.mines_left)) : minesTotal,
-      0,
-      minesTotal
-    );
-    return {
-      kind: 'mine',
-      weapon: wKey,
-      max: minesTotal,
-      remaining: minesLeft,
-      live: Math.max(0, minesTotal - minesLeft),
-      rawLive: Math.max(0, minesTotal - minesLeft),
-      empty: minesLeft === 0,
-    };
-  }
-
-  return {
-    kind: 'special',
-    weapon: wKey,
-    inFlight: liveBullets > 0,
-    live: liveBullets,
-    rawLive: liveBullets,
-    empty: false,
-  };
 }
 
 function toU64BigInt(v) {
@@ -400,6 +233,13 @@ class WasmBridge {
     return this.exports.local_spawn_crate();
   }
 
+  setCustomMap(jsonStr = '') {
+    if (!this.has('tank_set_custom_map')) return 0;
+    const text = jsonStr ? String(jsonStr) : '';
+    const bytes = text ? TEXT_ENCODER.encode(text) : new Uint8Array(0);
+    return this._withBytes(bytes, (ptr, len) => this.exports.tank_set_custom_map(ptr, len));
+  }
+
   // Mode 1: Online Multiplayer
   netReset() {
     if (this.has('net_reset')) this.exports.net_reset();
@@ -486,6 +326,16 @@ class WasmBridge {
     return this._readOutBytes(this.exports.net_encode_ping(toU64BigInt(clientTimeMsBigInt)));
   }
 
+  netEncodeHostSetCustomMap(jsonStr = '') {
+    if (!this.has('net_encode_host_set_custom_map')) return new Uint8Array(0);
+    const text = jsonStr ? String(jsonStr) : '';
+    const bytes = text ? TEXT_ENCODER.encode(text) : new Uint8Array(0);
+    return this._withBytes(bytes, (ptr, len) => {
+      const outLen = this.exports.net_encode_host_set_custom_map(ptr, len);
+      return this._readOutBytes(outLen);
+    });
+  }
+
   netOnServerMsg(uint8) {
     if (!this.has('net_on_server_msg')) return null;
     return this._withBytes(uint8, (ptr, len) => {
@@ -537,1183 +387,6 @@ class WasmBridge {
     if (!this.has('render_snapshot_json')) return null;
     const len = this.exports.render_snapshot_json(mode >>> 0);
     return this._readOutJson(len);
-  }
-}
-
-// ============================================================================
-// Pure 4399 Cyber Cricket Spectator Overlay (Labels, 28-Tick Trails, Kill Feed)
-// ============================================================================
-class SpectatorOverlay {
-  constructor() {
-    this.trails = new Map(); // tankId -> { pts: Array(TRAIL_MAX_TICKS), head: 0, count: 0 }
-    this.lastTrailRound = -1;
-    this.lastTrailTick = -1;
-
-    this.killFeed = [];
-    this.nextKillId = 1;
-    this.lastEventSeq = null;
-    this.lastKillRound = -1;
-    this.lastKillTick = -1;
-    this.prevAlive = new Map();
-    this.prevScores = new Map();
-    this.prevHazards = [];
-    this._textWidthCache = new Map();
-  }
-
-  _measureWidth(ctx, font, text) {
-    if (!text) return 0;
-    const key = `${font}|${text}`;
-    let w = this._textWidthCache.get(key);
-    if (w !== undefined) return w;
-    if (this._textWidthCache.size > 256) this._textWidthCache.clear();
-    ctx.font = font;
-    w = ctx.measureText(text).width;
-    this._textWidthCache.set(key, w);
-    return w;
-  }
-
-  clearTrails() {
-    this.trails.clear();
-    this.lastTrailRound = -1;
-    this.lastTrailTick = -1;
-  }
-
-  clearKillFeed() {
-    this.killFeed.length = 0;
-    this.lastEventSeq = null;
-    this.lastKillRound = -1;
-    this.lastKillTick = -1;
-    this.prevAlive.clear();
-    this.prevScores.clear();
-    this.prevHazards = [];
-  }
-
-  clearAll() {
-    this.clearTrails();
-    this.clearKillFeed();
-  }
-
-  _pushTrailPoint(tankId, x, y, teleportLimit) {
-    let ring = this.trails.get(tankId);
-    if (!ring) {
-      ring = { pts: new Array(TRAIL_MAX_TICKS), head: 0, count: 0 };
-      this.trails.set(tankId, ring);
-    }
-    if (ring.count > 0) {
-      const prevIdx = (ring.head - 1 + TRAIL_MAX_TICKS) % TRAIL_MAX_TICKS;
-      const prev = ring.pts[prevIdx];
-      if (prev && Math.hypot(x - prev.x, y - prev.y) > teleportLimit) {
-        ring.head = 0;
-        ring.count = 0;
-      }
-    }
-    ring.pts[ring.head] = { x, y };
-    ring.head = (ring.head + 1) % TRAIL_MAX_TICKS;
-    if (ring.count < TRAIL_MAX_TICKS) ring.count += 1;
-  }
-
-  _collectHazards(snap) {
-    const hazards = [];
-    if (Array.isArray(snap.bullets)) {
-      for (const b of snap.bullets) {
-        hazards.push({ owner: Number(b.owner), x: Number(b.x), y: Number(b.y) });
-      }
-    }
-    if (Array.isArray(snap.projectiles)) {
-      for (const p of snap.projectiles) {
-        hazards.push({ owner: Number(p.owner), x: Number(p.x), y: Number(p.y) });
-      }
-    }
-    if (Array.isArray(snap.mines)) {
-      for (const m of snap.mines) {
-        hazards.push({ owner: Number(m.owner), x: Number(m.x), y: Number(m.y) });
-      }
-    }
-    return hazards;
-  }
-
-  _inferKillerId(snap, victim) {
-    const scale = Number(snap.scale) || 50;
-    const vx = Number(victim.x);
-    const vy = Number(victim.y);
-    const tanks = Array.isArray(snap.tanks) ? snap.tanks : [];
-
-    // 1. Score delta on the same tick
-    const scorers = [];
-    for (const t of tanks) {
-      if (t.id === victim.id) continue;
-      const prevScore = this.prevScores.get(t.id);
-      if (prevScore !== undefined && Number(t.score) > prevScore) {
-        scorers.push(t.id);
-      }
-    }
-    if (scorers.length === 1) return scorers[0];
-
-    // 2. Active laser or death-ray beam passing through victim
-    const beamRadiusSq = (scale * 0.65) * (scale * 0.65);
-    const beams = [];
-    if (Array.isArray(snap.lasers)) beams.push(...snap.lasers);
-    if (Array.isArray(snap.death_rays)) beams.push(...snap.death_rays);
-    for (const beam of beams) {
-      const pts = Array.isArray(beam.points) ? beam.points : [];
-      for (let i = 1; i < pts.length; i++) {
-        const a = pts[i - 1];
-        const b = pts[i];
-        if (!Array.isArray(a) || !Array.isArray(b)) continue;
-        if (distToSegmentSq(vx, vy, Number(a[0]), Number(a[1]), Number(b[0]), Number(b[1])) <= beamRadiusSq) {
-          if (Number.isFinite(Number(beam.owner))) return Number(beam.owner);
-        }
-      }
-    }
-
-    // 3. El Toro charge trail collision
-    if (Array.isArray(snap.toro_trails)) {
-      const toroLim = scale * 0.85;
-      for (const tr of snap.toro_trails) {
-        if (Number(tr.owner) === victim.id) continue;
-        if (Math.hypot(vx - Number(tr.x), vy - Number(tr.y)) <= toroLim) {
-          return Number(tr.owner);
-        }
-      }
-    }
-
-    // 4. Nearest previous-tick bullet / projectile / mine near victim
-    let bestOtherOwner = null;
-    let bestOtherDist = scale * 1.15;
-    let bestSelfDist = scale * 0.9;
-    for (const h of this.prevHazards) {
-      if (!Number.isFinite(h.owner)) continue;
-      const d = Math.hypot(vx - h.x, vy - h.y);
-      if (h.owner !== victim.id) {
-        if (d < bestOtherDist) {
-          bestOtherDist = d;
-          bestOtherOwner = h.owner;
-        }
-      } else if (d < bestSelfDist) {
-        bestSelfDist = d;
-      }
-    }
-    if (bestOtherOwner !== null) return bestOtherOwner;
-    if (bestSelfDist < scale * 0.9) return victim.id;
-
-    // 5. Explosion metadata fallback if owner is present
-    if (Array.isArray(snap.explosions)) {
-      for (const ex of snap.explosions) {
-        if (ex && ex.owner !== undefined && ex.owner !== null) {
-          const d = Math.hypot(vx - Number(ex.x), vy - Number(ex.y));
-          if (d <= scale * 0.8) return Number(ex.owner);
-        }
-      }
-    }
-
-    return null;
-  }
-
-  update(snap, nowMs) {
-    // Expire old kill feed items smoothly
-    while (this.killFeed.length > 0 && nowMs - this.killFeed[this.killFeed.length - 1].createdAt >= KILL_FEED_DURATION_MS) {
-      this.killFeed.pop();
-    }
-
-    if (!snap || !snap.valid) return;
-
-    const round = Number(snap.round) || 0;
-    const tick = Number(snap.tick) || 0;
-    const scale = Number(snap.scale) || 50;
-    const teleportLimit = scale * 1.5;
-    const tanks = Array.isArray(snap.tanks) ? snap.tanks : [];
-    const aiMask = Number(snap.ai_mask) || 0;
-
-    // 1. Update 28-tick ring-buffered trails (reset on round change or backward seek)
-    if (this.lastTrailRound !== -1 && (round !== this.lastTrailRound || tick < this.lastTrailTick)) {
-      this.clearTrails();
-    }
-    if (tick !== this.lastTrailTick) {
-      this.lastTrailRound = round;
-      this.lastTrailTick = tick;
-      for (const t of tanks) {
-        if (t.alive) {
-          this._pushTrailPoint(t.id, Number(t.x), Number(t.y), teleportLimit);
-        }
-      }
-    }
-
-    // 2. Detect alive -> dead transitions on event_seq change
-    const seq = snap.event_seq;
-    const roundOrSeekReset =
-      this.lastKillRound !== -1 && (round !== this.lastKillRound || tick < this.lastKillTick);
-    if (roundOrSeekReset) {
-      this.prevAlive.clear();
-      this.prevScores.clear();
-      for (const t of tanks) {
-        this.prevAlive.set(t.id, Boolean(t.alive));
-        this.prevScores.set(t.id, Number(t.score) || 0);
-      }
-      this.prevHazards = this._collectHazards(snap);
-      this.lastEventSeq = seq ?? null;
-      this.lastKillRound = round;
-      this.lastKillTick = tick;
-      return;
-    }
-
-    const isNewSeq =
-      seq !== undefined && seq !== null ? seq !== this.lastEventSeq : tick !== this.lastKillTick;
-
-    if (isNewSeq) {
-      const isTeam2v2 = Boolean(snap.team_2v2);
-      const hadPrev = this.prevAlive.size > 0;
-      for (const t of tanks) {
-        const wasAlive = hadPrev ? this.prevAlive.get(t.id) === true : t.palive === true;
-        if (wasAlive && !t.alive) {
-          const victimName = truncateLabel(getTankDisplayName(snap, t.id), 14);
-          const victimColor = getTeamColors(t.id, aiMask, isTeam2v2).badge;
-          const killerId = this._inferKillerId(snap, t);
-          let entry;
-          if (killerId !== null && killerId !== t.id) {
-            entry = {
-              id: this.nextKillId++,
-              killerName: truncateLabel(getTankDisplayName(snap, killerId), 14),
-              killerColor: getTeamColors(killerId, aiMask, isTeam2v2).badge,
-              victimName,
-              victimColor,
-              verb: '击毁',
-              createdAt: nowMs,
-            };
-          } else if (killerId === t.id) {
-            entry = {
-              id: this.nextKillId++,
-              killerName: null,
-              killerColor: null,
-              victimName,
-              victimColor,
-              verb: '误伤自爆',
-              createdAt: nowMs,
-            };
-          } else {
-            entry = {
-              id: this.nextKillId++,
-              killerName: null,
-              killerColor: null,
-              victimName,
-              victimColor,
-              verb: '已阵亡',
-              createdAt: nowMs,
-            };
-          }
-          this.killFeed.unshift(entry);
-          if (this.killFeed.length > KILL_FEED_MAX_ITEMS) {
-            this.killFeed.length = KILL_FEED_MAX_ITEMS;
-          }
-        }
-      }
-
-      this.prevAlive.clear();
-      this.prevScores.clear();
-      for (const t of tanks) {
-        this.prevAlive.set(t.id, Boolean(t.alive));
-        this.prevScores.set(t.id, Number(t.score) || 0);
-      }
-      this.prevHazards = this._collectHazards(snap);
-      this.lastEventSeq = seq ?? null;
-      this.lastKillRound = round;
-      this.lastKillTick = tick;
-    }
-  }
-
-  drawTrails(ctx, snap, ox, oy, viewScale, tankPoses) {
-    if (!snap || !snap.valid || this.trails.size === 0) return;
-    const tanks = Array.isArray(snap.tanks) ? snap.tanks : [];
-    const aiMask = Number(snap.ai_mask) || 0;
-    const isTeam2v2 = Boolean(snap.team_2v2);
-    const teleportLimit = (Number(snap.scale) || 50) * 1.5;
-
-    ctx.save();
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-
-    for (const t of tanks) {
-      const ring = this.trails.get(t.id);
-      if (!ring || ring.count === 0) continue;
-
-      const ordered = [];
-      const start = (ring.head - ring.count + TRAIL_MAX_TICKS) % TRAIL_MAX_TICKS;
-      for (let i = 0; i < ring.count; i++) {
-        const pt = ring.pts[(start + i) % TRAIL_MAX_TICKS];
-        if (pt) ordered.push(pt);
-      }
-      const pose = tankPoses.get(t.id);
-      if (t.alive && pose) {
-        const last = ordered[ordered.length - 1];
-        if (!last || Math.hypot(pose.x - last.x, pose.y - last.y) <= teleportLimit) {
-          ordered.push({ x: pose.x, y: pose.y });
-        }
-      }
-      if (ordered.length < 2) continue;
-
-      const colors = getTeamColors(t.id, aiMask, isTeam2v2);
-      const trailHex = colors.badge;
-      const denom = Math.max(1, ordered.length - 1);
-
-      for (let i = 1; i < ordered.length; i++) {
-        const a = ordered[i - 1];
-        const b = ordered[i];
-        if (Math.hypot(b.x - a.x, b.y - a.y) > teleportLimit) continue;
-        const frac = i / denom; // 0 (oldest) -> 1 (newest)
-        const alpha = 0.05 + frac * frac * 0.30;
-        ctx.strokeStyle = hexToRgba(trailHex, alpha);
-        ctx.lineWidth = Math.max(1.2, (1.2 + frac * 2.4) * viewScale);
-        ctx.beginPath();
-        ctx.moveTo(ox + a.x * viewScale, oy + a.y * viewScale);
-        ctx.lineTo(ox + b.x * viewScale, oy + b.y * viewScale);
-        ctx.stroke();
-
-        // Crisp subtle breadcrumb dot every 2 ticks
-        if (i % 2 === 0) {
-          ctx.fillStyle = hexToRgba(trailHex, alpha * 1.15);
-          ctx.beginPath();
-          ctx.arc(
-            ox + b.x * viewScale,
-            oy + b.y * viewScale,
-            Math.max(1.1, (0.9 + frac * 1.35) * viewScale),
-            0,
-            Math.PI * 2
-          );
-          ctx.fill();
-        }
-      }
-    }
-
-    ctx.restore();
-  }
-
-  drawLabels(ctx, snap, ox, oy, unit, viewScale, tankPoses, cssWidth, cssHeight, labelMode = 'translucent') {
-    if (!snap || !snap.valid || labelMode === 'hidden') return;
-    const tanks = Array.isArray(snap.tanks) ? snap.tanks : [];
-    const aiMask = Number(snap.ai_mask) || 0;
-    const isTeam2v2 = Boolean(snap.team_2v2);
-    const scale = Number(snap.scale) || 50;
-    const isCompact = labelMode === 'compact';
-
-    const equipByOwner = new Map();
-    if (Array.isArray(snap.equipment)) {
-      for (const eq of snap.equipment) {
-        if (eq && eq.owner !== undefined && eq.owner !== null) {
-          equipByOwner.set(Number(eq.owner), eq);
-        }
-      }
-    }
-
-    ctx.save();
-    ctx.textBaseline = 'middle';
-
-    const nameFont = '700 10.5px "Microsoft YaHei", "PingFang SC", system-ui, sans-serif';
-    const metaFont = '700 9.5px "Microsoft YaHei", "PingFang SC", system-ui, sans-serif';
-    const padX = 5;
-    const dotR = 2.9;
-    const dotGap = 4.5;
-    const tagGap = 4.5;
-    const pipR = 2.2;
-    const pipStep = 6.0;
-    const pipSepGap = 5;
-    const pillH = isCompact ? 16 : 17.5;
-    const margin = 5;
-    const gapX = 2.5;
-    const gapY = 3;
-    const tankOffsetPx = Math.max(13, 17.0 * unit * viewScale);
-
-    // 1. Collect all alive tank label boxes (with top-edge auto-flip below tank)
-    const labels = [];
-    for (const t of tanks) {
-      if (!t.alive) continue;
-      const pose = tankPoses.get(t.id);
-      if (!pose) continue;
-
-      const colors = getTeamColors(t.id, aiMask, isTeam2v2);
-      const isMine = snap.your_slot !== null && snap.your_slot !== undefined && t.id === snap.your_slot;
-      const teamPrefix = isTeam2v2 ? (t.id < 2 ? '[红]' : '[蓝]') : '';
-      const rawName = truncateLabel(getTankDisplayName(snap, t.id), isCompact ? 8 : 10);
-      const nameStr = isMine ? `★${rawName}` : rawName;
-
-      const wKey = normalizeWeaponKey(t.weapon);
-      const isSpecial = wKey !== 'bullet';
-      const weaponTag = !isCompact && isSpecial ? `[${SHORT_WEAPON_LABELS_ZH[wKey] || '特武'}]` : '';
-
-      const eq = equipByOwner.get(t.id);
-      let equipTag = '';
-      let equipColor = '#1456C4';
-      if (!isCompact && eq) {
-        const k = String(eq.kind || eq.type || '').toLowerCase();
-        if (k === 'shield') {
-          const left = eq.impacts_left !== undefined ? Number(eq.impacts_left) : 2;
-          equipTag = `盾${left}`;
-          equipColor = left <= 1 ? '#C45100' : '#1456C4';
-        } else if (k === 'el_toro' || k === 'eltoro') {
-          equipTag = '蛮牛';
-          equipColor = '#B85200';
-        }
-      }
-
-      const ammo = getTankAmmoState(t, snap);
-      const pipCount =
-        ammo.kind === 'bullet' ? ammo.max : ammo.kind === 'mine' ? ammo.max : 1;
-      const pipsW = pipCount > 0 ? pipSepGap + (pipCount - 1) * pipStep + pipR * 2 : 0;
-
-      const teamW = teamPrefix ? this._measureWidth(ctx, metaFont, teamPrefix) + 2 : 0;
-      const weapW = weaponTag ? this._measureWidth(ctx, metaFont, weaponTag) : 0;
-      const equipW = equipTag ? this._measureWidth(ctx, metaFont, equipTag) : 0;
-      const nameW = this._measureWidth(ctx, nameFont, nameStr);
-
-      let extraW = 0;
-      if (weapW > 0) extraW += tagGap + weapW;
-      if (equipW > 0) extraW += tagGap + equipW;
-      const pillW = Math.ceil(padX + dotR * 2 + dotGap + teamW + nameW + extraW + pipsW + padX);
-
-      const cx = ox + pose.x * viewScale;
-      const tankScreenY = oy + pose.y * viewScale;
-      const maxX = Math.max(margin, cssWidth - pillW - margin);
-      const maxY = Math.max(margin, cssHeight - pillH - margin);
-      const x0 = clamp(Math.round(cx - pillW * 0.5), margin, maxX);
-      // Auto-flip cleanly below tank hull when near top wall
-      const aboveY = tankScreenY - tankOffsetPx - pillH;
-      const rawY = aboveY < margin ? tankScreenY + tankOffsetPx : aboveY;
-      const y0 = clamp(Math.round(rawY), margin, maxY);
-
-      labels.push({
-        id: t.id,
-        pose,
-        colors,
-        teamPrefix,
-        teamW,
-        nameStr,
-        nameW,
-        weaponTag,
-        weapW,
-        equipTag,
-        equipW,
-        equipColor,
-        ammo,
-        pipCount,
-        isMine,
-        pillW,
-        pillH,
-        x0,
-        y0,
-        x1: x0 + pillW,
-        y1: y0 + pillH,
-      });
-    }
-
-    // 2. Deterministic vertical + horizontal anti-overlap nudge (mirrors desktop spectator_hud.rs)
-    labels.sort((a, b) => a.y0 - b.y0 || a.x0 - b.x0 || a.id - b.id);
-    const overlapsAny = (x0, y0, w, h, placed) => {
-      const x1 = x0 + w;
-      const y1 = y0 + h;
-      for (const p of placed) {
-        if (x0 < p.x1 + gapX && x1 + gapX > p.x0 && y0 < p.y1 + gapY && y1 + gapY > p.y0) {
-          return true;
-        }
-      }
-      return false;
-    };
-
-    const placed = [];
-    for (const item of labels) {
-      const minX = margin;
-      const maxX = Math.max(margin, cssWidth - item.pillW - margin);
-      const minY = margin;
-      const maxY = Math.max(margin, cssHeight - item.pillH - margin);
-      if (overlapsAny(item.x0, item.y0, item.pillW, item.pillH, placed)) {
-        const desiredX = item.x0;
-        const desiredY = item.y0;
-        const stepY = item.pillH + gapY;
-        const candidates = [];
-        for (const p of placed) {
-          candidates.push([desiredX, p.y0 - stepY]);
-          candidates.push([desiredX, p.y1 + gapY]);
-          const leftX = p.x0 - item.pillW - gapX;
-          const rightX = p.x1 + gapX;
-          candidates.push([leftX, desiredY]);
-          candidates.push([rightX, desiredY]);
-          candidates.push([leftX, p.y0]);
-          candidates.push([rightX, p.y0]);
-        }
-        for (let k = 1; k <= placed.length + 2; k++) {
-          candidates.push([desiredX, desiredY - k * stepY]);
-          candidates.push([desiredX, desiredY + k * stepY]);
-        }
-        candidates.push([desiredX, minY], [desiredX, maxY]);
-
-        let best = null;
-        let bestScore = Infinity;
-        for (const [rawX, rawY] of candidates) {
-          if (rawX < minX - 0.5 || rawX > maxX + 0.5 || rawY < minY - 0.5 || rawY > maxY + 0.5) continue;
-          const cx = Math.round(clamp(rawX, minX, maxX));
-          const cy = Math.round(clamp(rawY, minY, maxY));
-          if (overlapsAny(cx, cy, item.pillW, item.pillH, placed)) continue;
-          const dx = Math.abs(cx - desiredX);
-          const dy = Math.abs(cy - desiredY);
-          const score = Math.hypot(dx * 0.9, dy) + (cy > desiredY ? 0.25 : 0);
-          if (score < bestScore) {
-            bestScore = score;
-            best = [cx, cy];
-          }
-        }
-
-        if (best) {
-          item.x0 = best[0];
-          item.y0 = best[1];
-          item.x1 = item.x0 + item.pillW;
-          item.y1 = item.y0 + item.pillH;
-        }
-      }
-      placed.push(item);
-    }
-
-    // Precompute screen-space hazard positions once for close-combat/projectile auto-fade
-    const hazardThreshPx = 1.35 * scale * viewScale;
-    const hazardThreshSq = hazardThreshPx * hazardThreshPx;
-    const hazardsScreen = [];
-    if (Array.isArray(snap.bullets)) {
-      for (const b of snap.bullets) {
-        hazardsScreen.push({ x: ox + Number(b.x) * viewScale, y: oy + Number(b.y) * viewScale });
-      }
-    }
-    if (Array.isArray(snap.projectiles)) {
-      for (const p of snap.projectiles) {
-        hazardsScreen.push({ x: ox + Number(p.x) * viewScale, y: oy + Number(p.y) * viewScale });
-      }
-    }
-    if (Array.isArray(snap.mines)) {
-      for (const m of snap.mines) {
-        const op = m.opacity !== undefined ? Number(m.opacity) : 1.0;
-        if (op > 0.01) {
-          hazardsScreen.push({ x: ox + Number(m.x) * viewScale, y: oy + Number(m.y) * viewScale });
-        }
-      }
-    }
-
-    const shouldFadeLabel = (item) => {
-      const myTeam = isTeam2v2 ? (item.id < 2 ? 0 : 1) : -1;
-      let minEnemy = Infinity;
-      let minAlly = Infinity;
-      for (const other of tanks) {
-        if (!other.alive || other.id === item.id) continue;
-        const op = tankPoses.get(other.id);
-        if (!op) continue;
-        const d = Math.hypot(op.x - item.pose.x, op.y - item.pose.y);
-        const isMate = isTeam2v2 && (other.id < 2 ? 0 : 1) === myTeam;
-        if (isMate) minAlly = Math.min(minAlly, d);
-        else minEnemy = Math.min(minEnemy, d);
-      }
-      if (minEnemy < 2.4 * scale || minAlly < 1.1 * scale) {
-        return true;
-      }
-      for (const h of hazardsScreen) {
-        if (pointDistSqToRect(h.x, h.y, item.x0, item.y0, item.x1, item.y1) < hazardThreshSq) {
-          return true;
-        }
-      }
-      return false;
-    };
-
-    // 3. Draw ultra-translucent anti-obstruction overhead pills
-    for (const item of placed) {
-      const px = item.x0;
-      const py = item.y0;
-      const faded = shouldFadeLabel(item);
-
-      const bgAlpha = faded ? 0.08 : 0.28;
-      const borderAlpha = faded ? 0.15 : item.isMine ? 0.56 : 0.42;
-      const textAlpha = faded ? 0.68 : 0.94;
-      const haloAlpha = faded ? 0.52 : 0.78;
-      const pipAlpha = faded ? 0.66 : 0.92;
-      const haloStyle = `rgba(255, 255, 255, ${haloAlpha.toFixed(2)})`;
-
-      // Frosted translucent backing
-      ctx.fillStyle = item.isMine
-        ? `rgba(255, 249, 230, ${bgAlpha.toFixed(2)})`
-        : `rgba(255, 255, 255, ${bgAlpha.toFixed(2)})`;
-      drawRoundedRect(ctx, px, py, item.pillW, item.pillH, 6);
-      ctx.fill();
-
-      ctx.strokeStyle = item.isMine
-        ? `rgba(230, 126, 34, ${borderAlpha.toFixed(2)})`
-        : hexToRgba(item.colors.badge, borderAlpha);
-      ctx.lineWidth = item.isMine ? 1.25 : 0.9;
-      ctx.stroke();
-
-      const midY = py + item.pillH * 0.5 + 0.5;
-      // Team dot
-      const dotX = px + padX + dotR;
-      ctx.fillStyle = hexToRgba(item.colors.badge, pipAlpha);
-      ctx.beginPath();
-      ctx.arc(dotX, midY, dotR, 0, Math.PI * 2);
-      ctx.fill();
-
-      let curX = dotX + dotR + dotGap;
-      ctx.textAlign = 'left';
-
-      // Optional 2v2 [红]/[蓝] prefix
-      if (item.teamPrefix) {
-        ctx.font = metaFont;
-        const teamHex = item.id < 2 ? '#C81616' : '#1445D6';
-        drawHaloText(ctx, item.teamPrefix, curX, midY, hexToRgba(teamHex, textAlpha), haloStyle, 2.4);
-        curX += item.teamW;
-      }
-
-      // Player / Bot name with soft white halo stroke
-      ctx.font = nameFont;
-      drawHaloText(ctx, item.nameStr, curX, midY, `rgba(22, 28, 36, ${textAlpha.toFixed(2)})`, haloStyle, 2.6);
-      curX += item.nameW;
-
-      // Special weapon tag (translucent mode only)
-      if (item.weaponTag) {
-        curX += tagGap;
-        ctx.font = metaFont;
-        drawHaloText(ctx, item.weaponTag, curX, midY, `rgba(198, 26, 26, ${textAlpha.toFixed(2)})`, haloStyle, 2.4);
-        curX += item.weapW;
-      }
-
-      // Compact shield / El Toro indicator (translucent mode only)
-      if (item.equipTag) {
-        curX += tagGap;
-        ctx.font = metaFont;
-        drawHaloText(ctx, item.equipTag, curX, midY, hexToRgba(item.equipColor, textAlpha), haloStyle, 2.4);
-        curX += item.equipW;
-      }
-
-      // Mini ammo pips (filled = ready, hollow = live in flight / laid)
-      if (item.pipCount > 0) {
-        let pipX = curX + pipSepGap + pipR;
-        const pipY = py + item.pillH * 0.5;
-        const teamHex = item.colors.badge;
-        const ringStroke = item.ammo.empty ? '#D9480F' : teamHex;
-        const ringFill = item.ammo.empty ? `rgba(217, 72, 15, ${(0.18 * pipAlpha).toFixed(2)})` : hexToRgba(teamHex, 0.16 * pipAlpha);
-        for (let i = 0; i < item.pipCount; i++) {
-          const isFilled =
-            item.ammo.kind === 'special' ? !item.ammo.inFlight : i < item.ammo.remaining;
-          ctx.beginPath();
-          ctx.arc(pipX, pipY, pipR, 0, Math.PI * 2);
-          if (isFilled) {
-            ctx.fillStyle = hexToRgba(teamHex, pipAlpha);
-            ctx.fill();
-            ctx.strokeStyle = `rgba(255, 255, 255, ${(0.55 * pipAlpha).toFixed(2)})`;
-            ctx.lineWidth = 0.7;
-            ctx.stroke();
-          } else {
-            ctx.fillStyle = ringFill;
-            ctx.fill();
-            ctx.strokeStyle = hexToRgba(ringStroke, pipAlpha);
-            ctx.lineWidth = 1.15;
-            ctx.stroke();
-          }
-          pipX += pipStep;
-        }
-      }
-    }
-
-    ctx.restore();
-  }
-
-  drawKillFeed(ctx, cssWidth, nowMs, rightInset = 92) {
-    if (this.killFeed.length === 0) return;
-
-    ctx.save();
-    ctx.textBaseline = 'middle';
-    const fontBold = '800 11.5px "Microsoft YaHei", "PingFang SC", system-ui, sans-serif';
-    const fontVerb = '700 11px "Microsoft YaHei", "PingFang SC", system-ui, sans-serif';
-    const cardH = 26;
-    const gap = 6;
-    const rightMargin = Math.max(10, rightInset);
-    let y = 10;
-
-    for (const item of this.killFeed) {
-      const ageMs = Math.max(0, nowMs - item.createdAt);
-      if (ageMs >= KILL_FEED_DURATION_MS) continue;
-
-      const enterT = clamp(ageMs / 160, 0, 1);
-      const fadeOutT =
-        ageMs > KILL_FEED_DURATION_MS - 900
-          ? clamp((KILL_FEED_DURATION_MS - ageMs) / 900, 0, 1)
-          : 1.0;
-      const alpha = enterT * fadeOutT;
-      const slideX = (1 - enterT) * 16;
-
-      ctx.font = fontBold;
-      const killerW = item.killerName ? ctx.measureText(item.killerName).width : 0;
-      const victimW = ctx.measureText(item.victimName).width;
-      ctx.font = fontVerb;
-      const verbW = ctx.measureText(item.verb).width;
-
-      const padLeft = 11;
-      const padRight = 10;
-      const gapText = 6;
-      const contentW = item.killerName
-        ? killerW + gapText + verbW + gapText + victimW
-        : victimW + gapText + verbW;
-      const cardW = Math.ceil(padLeft + contentW + padRight);
-      const x = Math.round(cssWidth - rightMargin - cardW + slideX);
-
-      ctx.globalAlpha = alpha;
-
-      // Soft drop shadow + Pure 4399 translucent light card
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.08)';
-      drawRoundedRect(ctx, x, y + 2, cardW, cardH, 6);
-      ctx.fill();
-
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.93)';
-      drawRoundedRect(ctx, x, y, cardW, cardH, 6);
-      ctx.fill();
-
-      ctx.strokeStyle = 'rgba(77, 77, 77, 0.35)';
-      ctx.lineWidth = 1;
-      ctx.stroke();
-
-      // Colored left accent stripe
-      const accentColor = item.killerColor || item.victimColor || '#E61919';
-      ctx.fillStyle = accentColor;
-      drawRoundedRect(ctx, x, y, 4, cardH, 3);
-      ctx.fill();
-
-      const midY = y + cardH * 0.5 + 0.5;
-      let tx = x + padLeft;
-      ctx.textAlign = 'left';
-
-      if (item.killerName) {
-        ctx.font = fontBold;
-        ctx.fillStyle = item.killerColor || '#1E1E1E';
-        ctx.fillText(item.killerName, tx, midY);
-        tx += killerW + gapText;
-
-        ctx.font = fontVerb;
-        ctx.fillStyle = '#555555';
-        ctx.fillText(item.verb, tx, midY);
-        tx += verbW + gapText;
-
-        ctx.font = fontBold;
-        ctx.fillStyle = item.victimColor || '#1E1E1E';
-        ctx.fillText(item.victimName, tx, midY);
-      } else {
-        ctx.font = fontBold;
-        ctx.fillStyle = item.victimColor || '#1E1E1E';
-        ctx.fillText(item.victimName, tx, midY);
-        tx += victimW + gapText;
-
-        ctx.font = fontVerb;
-        ctx.fillStyle = '#555555';
-        ctx.fillText(item.verb, tx, midY);
-      }
-
-      y += cardH + gap;
-    }
-
-    ctx.restore();
-  }
-}
-
-// ============================================================================
-// Pure 4399 Canvas Renderer with Offscreen Maze Cache & Smooth Interpolation
-// ============================================================================
-class Renderer4399 {
-  constructor(canvas, sprites, vfx) {
-    this.canvas = canvas;
-    this.ctx = canvas.getContext('2d', { alpha: false });
-    this.sprites = sprites;
-    this.vfx = vfx;
-
-    this.arenaCache = document.createElement('canvas');
-    this.arenaCacheCtx = this.arenaCache.getContext('2d', { alpha: false });
-    this.arenaKey = '';
-    this.cssWidth = 800;
-    this.cssHeight = 520;
-    this.dpr = 1;
-    this._needsResize = true;
-    const markDirty = () => {
-      this._needsResize = true;
-    };
-    window.addEventListener('resize', markDirty, { passive: true });
-    window.addEventListener('orientationchange', markDirty, { passive: true });
-    if (typeof ResizeObserver !== 'undefined') {
-      this._resizeObserver = new ResizeObserver(markDirty);
-      this._resizeObserver.observe(canvas);
-    }
-  }
-
-  resize() {
-    this._needsResize = false;
-    // Cap DPR at 1.5 on phones/coarse touch devices (2.8x fewer pixels on Mate 60 Pro / 3x screens -> much cooler!)
-    const maxDpr = IS_MOBILE_DEVICE ? 1.5 : 2.0;
-    const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
-    const rawW = this.canvas.clientWidth || getAppViewportSize().w;
-    const rawH = this.canvas.clientHeight || getAppViewportSize().h;
-    const w = Math.max(240, Math.round(rawW));
-    const h = Math.max(180, Math.round(rawH));
-    const bw = Math.round(w * dpr);
-    const bh = Math.round(h * dpr);
-    if (
-      this.canvas.width !== bw ||
-      this.canvas.height !== bh ||
-      this.cssWidth !== w ||
-      this.cssHeight !== h ||
-      this.dpr !== dpr
-    ) {
-      this.canvas.width = bw;
-      this.canvas.height = bh;
-      this.cssWidth = w;
-      this.cssHeight = h;
-      this.dpr = dpr;
-      this.arenaKey = ''; // Force maze cache rebuild
-    }
-  }
-
-  _computeLayout(snap, replayDockVisible = false) {
-    const dims = Array.isArray(snap.dimensions) ? snap.dimensions : [10, 7];
-    const scale = Number(snap.scale) || 50;
-    const worldW = dims[0] * scale;
-    const worldH = dims[1] * scale;
-    const halfWall = Math.floor(scale / 16);
-    const pad = halfWall + 4;
-
-    const isPortrait = this.cssWidth < 700 && this.cssHeight > this.cssWidth;
-    let leftPad;
-    let rightPad;
-    let topPad;
-    let bottomPad;
-    if (isPortrait) {
-      leftPad = 10;
-      rightPad = 76;
-      topPad = 94;
-      bottomPad = replayDockVisible ? 64 : 16;
-    } else if (this.cssWidth >= 1024 && this.cssHeight > 540) {
-      leftPad = 166;
-      rightPad = 92;
-      topPad = 10;
-      bottomPad = replayDockVisible ? 58 : 10;
-    } else {
-      leftPad = 136;
-      rightPad = 78;
-      topPad = 6;
-      bottomPad = replayDockVisible ? 52 : 6;
-    }
-
-    const availW = Math.max(120, this.cssWidth - leftPad - rightPad);
-    const availH = Math.max(120, this.cssHeight - topPad - bottomPad);
-    const viewScale = Math.min(availW / (worldW + pad * 2), availH / (worldH + pad * 2));
-    const drawW = worldW * viewScale;
-    const drawH = worldH * viewScale;
-    const padPx = pad * viewScale;
-
-    // Keep battlefield dead-centered horizontally whenever it fits cleanly between side rails!
-    const idealOx = (this.cssWidth - drawW) * 0.5;
-    const minOx = leftPad + padPx;
-    const maxOx = this.cssWidth - rightPad - drawW - padPx;
-    const ox = minOx <= maxOx ? clamp(idealOx, minOx, maxOx) : leftPad + (availW - drawW) * 0.5;
-    const oy = topPad + (availH - drawH) * 0.5;
-    return { worldW, worldH, scale, halfWall, viewScale, ox, oy, rightPad };
-  }
-
-  _ensureArenaCache(snap, layout) {
-    const walls = Array.isArray(snap.walls) ? snap.walls : [];
-    const dims = Array.isArray(snap.dimensions) ? snap.dimensions : [10, 7];
-    const key = `${snap.round}|${dims[0]}x${dims[1]}|${walls.length}|${this.canvas.width}x${this.canvas.height}|${snap.scale}`;
-    if (this.arenaKey === key) return;
-    this.arenaKey = key;
-
-    this.arenaCache.width = this.canvas.width;
-    this.arenaCache.height = this.canvas.height;
-    const c = this.arenaCacheCtx;
-    c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-
-    // Pure 4399 outer white canvas
-    c.fillStyle = '#FFFFFF';
-    c.fillRect(0, 0, this.cssWidth, this.cssHeight);
-
-    const { ox, oy, worldW, worldH, viewScale, halfWall } = layout;
-    const borderPx = (halfWall + 1) * viewScale;
-    const drawW = worldW * viewScale;
-    const drawH = worldH * viewScale;
-
-    // 1px outer black frame + #E6E6E6 classic 4399 maze floor
-    c.fillStyle = '#000000';
-    c.fillRect(ox - borderPx, oy - borderPx, drawW + 2 * borderPx, drawH + 2 * borderPx);
-    c.fillStyle = '#E6E6E6';
-    c.fillRect(ox, oy, drawW, drawH);
-
-    // #4D4D4D square-cap walls matching Desktop render.rs draw_arena() (2 * floor(scale / 16))
-    if (walls.length > 0) {
-      const wallThick = Math.max(2, halfWall * 2);
-      c.strokeStyle = '#4D4D4D';
-      c.lineWidth = Math.max(1.5, wallThick * viewScale);
-      c.lineCap = 'square';
-      c.beginPath();
-      for (let i = 0; i < walls.length; i++) {
-        const w = walls[i];
-        c.moveTo(ox + Math.floor(w[0]) * viewScale, oy + Math.floor(w[1]) * viewScale);
-        c.lineTo(ox + Math.floor(w[2]) * viewScale, oy + Math.floor(w[3]) * viewScale);
-      }
-      c.stroke();
-    }
-  }
-
-  render(snap, alpha, modeLabel, emptyMessage, spectatorCtx = null) {
-    if (this._needsResize || this.canvas.width === 0) {
-      this.resize();
-    }
-    const ctx = this.ctx;
-
-    if (!snap || !snap.valid) {
-      ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-      ctx.fillStyle = '#F7F7F7';
-      ctx.fillRect(0, 0, this.cssWidth, this.cssHeight);
-      ctx.fillStyle = '#555555';
-      ctx.font = '700 15px "Microsoft YaHei", system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText(emptyMessage || '等待战场状态...', this.cssWidth * 0.5, this.cssHeight * 0.5);
-      return;
-    }
-
-    const replayDockVisible = Boolean(spectatorCtx && spectatorCtx.replayDockVisible);
-    const layout = this._computeLayout(snap, replayDockVisible);
-    this._ensureArenaCache(snap, layout);
-
-    const shake = this.vfx.getShakePixels(layout.viewScale);
-    const ox = layout.ox + shake.x;
-    const oy = layout.oy + shake.y;
-    const viewScale = layout.viewScale;
-    const unit = layout.scale / 50.0;
-    const aiMask = Number(snap.ai_mask) || 0;
-    const isTeam2v2 = Boolean(snap.team_2v2);
-    const teleportLimit = layout.scale * 1.5;
-
-    // 1. Blit cached static arena background with screen shake
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    if (shake.x !== 0 || shake.y !== 0) {
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
-    }
-    ctx.drawImage(this.arenaCache, Math.round(shake.x * this.dpr), Math.round(shake.y * this.dpr));
-
-    // Switch to logical CSS coordinates for vector & sprite layers
-    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-
-    // 2. Ground dust clouds
-    this.vfx.drawGroundClouds(ctx, ox, oy, viewScale);
-
-    // 3. Crates (smoothly interpolated landing bounce scale!)
-    if (Array.isArray(snap.crates)) {
-      for (const crate of snap.crates) {
-        this.sprites.drawCrate(ctx, ox, oy, crate, unit, viewScale, alpha);
-      }
-    }
-
-    // Build El Toro lookup map from equipment
-    const toroByOwner = new Map();
-    if (Array.isArray(snap.equipment)) {
-      for (const eq of snap.equipment) {
-        const k = String(eq.kind || eq.type || '').toLowerCase();
-        if (k === 'el_toro' || k === 'eltoro') {
-          toroByOwner.set(Number(eq.owner) || 0, eq);
-        }
-      }
-    }
-
-    // Compute smoothly interpolated tank poses
-    const tankPoses = new Map();
-    const tanks = Array.isArray(snap.tanks) ? snap.tanks : [];
-    for (const t of tanks) {
-      const px = t.px !== undefined ? Number(t.px) : Number(t.x);
-      const py = t.py !== undefined ? Number(t.py) : Number(t.y);
-      const pa = t.pangle !== undefined ? Number(t.pangle) : Number(t.angle);
-      const x = Number(t.x);
-      const y = Number(t.y);
-      const a = Number(t.angle);
-      const jumped = Math.hypot(x - px, y - py) > teleportLimit || (t.palive === false && t.alive);
-      const ix = jumped ? x : lerp(px, x, alpha);
-      const iy = jumped ? y : lerp(py, y, alpha);
-      const ia = jumped ? a : lerpAngleDeg(pa, a, alpha);
-      tankPoses.set(t.id, { x: ix, y: iy, angle: ia });
-    }
-
-    // 4. Laser aimer dotted reflection (interpolated muzzle!)
-    this.vfx.drawAimers(ctx, snap, ox, oy, viewScale, tankPoses);
-
-    // 4.5. Optional Cyber Cricket breadcrumb trails (X)
-    if (spectatorCtx && spectatorCtx.showTrails && spectatorCtx.overlay) {
-      spectatorCtx.overlay.drawTrails(ctx, snap, ox, oy, viewScale, tankPoses);
-    }
-
-    // 5. El Toro charge trails
-    this.vfx.drawToroTrails(ctx, snap, ox, oy, viewScale);
-
-    // 6. Alive tanks (hull + turret + optional El Toro charging horn highlight)
-    for (const t of tanks) {
-      if (!t.alive) continue;
-      const pose = tankPoses.get(t.id);
-      const toroEq = toroByOwner.get(t.id);
-      const hasToro = Boolean(toroEq);
-      const tankScale = Number(t.tank_scale) || (unit * 0.25);
-
-      this.sprites.drawTank(
-        ctx,
-        ox,
-        oy,
-        pose.x,
-        pose.y,
-        pose.angle,
-        tankScale,
-        t.weapon,
-        t.turret_variant,
-        hasToro,
-        t.id,
-        aiMask,
-        viewScale,
-        isTeam2v2
-      );
-
-      if (hasToro) {
-        const phaseStr = String(toroEq.phase || '').toLowerCase();
-        if (phaseStr.includes('charg') || Number(toroEq.ticks ?? toroEq.ticks_left) > 0) {
-          this.vfx.drawToroHighlight(ctx, ox, oy, pose.x, pose.y, pose.angle, unit, viewScale);
-        }
-      }
-
-      // Subtle indicator arrow above local player's tank in online/multiplayer matches (when labels are off)
-      if (
-        !(spectatorCtx && spectatorCtx.labelMode && spectatorCtx.labelMode !== 'hidden') &&
-        snap.your_slot !== null &&
-        snap.your_slot !== undefined &&
-        t.id === snap.your_slot &&
-        tanks.length > 2
-      ) {
-        const sx = ox + pose.x * viewScale;
-        const sy = oy + (pose.y - 16 * unit) * viewScale;
-        ctx.save();
-        ctx.fillStyle = getTeamColors(t.id, aiMask, isTeam2v2).badge;
-        ctx.strokeStyle = '#FFFFFF';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.moveTo(sx, sy + 5);
-        ctx.lineTo(sx - 5, sy - 3);
-        ctx.lineTo(sx + 5, sy - 3);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-        ctx.restore();
-      }
-    }
-
-    // 7. Remote RC signal waves (antenna-anchored + interpolated missile target!)
-    this.vfx.drawRemoteWaves(ctx, snap, ox, oy, viewScale, tankPoses, alpha);
-
-    // 8. Death rays (exact Desktop dual counter-scrolling plasma waves + wall lightning!)
-    this.vfx.drawDeathRays(ctx, snap, ox, oy, viewScale, alpha);
-
-    // 9. Mines (warning pulse + blinking sprite)
-    if (Array.isArray(snap.mines)) {
-      for (const mine of snap.mines) {
-        this.vfx.drawMineWarning(ctx, mine, ox, oy, unit, aiMask, viewScale, isTeam2v2);
-        this.sprites.drawMine(ctx, ox, oy, mine, unit, aiMask, viewScale, isTeam2v2);
-      }
-    }
-
-    // 10. Shields (translucent team disc + hex impact ripple + wave)
-    this.vfx.drawShields(ctx, snap, ox, oy, viewScale, tankPoses);
-
-    // 11. Air smoke clouds, sparks & hull debris
-    this.vfx.drawAirParticles(ctx, ox, oy, viewScale);
-
-    // 12. Standard bullets (smoothly interpolated, always team-colored for instant 2P-8P attribution)
-    if (Array.isArray(snap.bullets) && snap.bullets.length > 0) {
-      ctx.save();
-      for (const b of snap.bullets) {
-        const px = b.px !== undefined ? Number(b.px) : Number(b.x);
-        const py = b.py !== undefined ? Number(b.py) : Number(b.y);
-        const x = Number(b.x);
-        const y = Number(b.y);
-        const jumped = Math.hypot(x - px, y - py) > teleportLimit;
-        const ix = jumped ? x : lerp(px, x, alpha);
-        const iy = jumped ? y : lerp(py, y, alpha);
-        this._drawTeamBullet(ctx, ox, oy, ix, iy, b.owner, aiMask, unit, viewScale, isTeam2v2);
-      }
-      ctx.restore();
-    }
-
-    // 13. Special projectiles (Frag, Fragment, Gatling, Homing, RC Missile)
-    if (Array.isArray(snap.projectiles)) {
-      for (const p of snap.projectiles) {
-        const px = p.px !== undefined ? Number(p.px) : Number(p.x);
-        const py = p.py !== undefined ? Number(p.py) : Number(p.y);
-        const pa = p.pangle !== undefined ? Number(p.pangle) : Number(p.angle || 0);
-        const x = Number(p.x);
-        const y = Number(p.y);
-        const a = Number(p.angle || 0);
-        const jumped = Math.hypot(x - px, y - py) > teleportLimit;
-        const ix = jumped ? x : lerp(px, x, alpha);
-        const iy = jumped ? y : lerp(py, y, alpha);
-        const ia = jumped ? a : lerpAngleDeg(pa, a, alpha);
-        this.sprites.drawProjectile(ctx, ox, oy, p, ix, iy, ia, unit, aiMask, viewScale, isTeam2v2);
-      }
-    }
-
-    // 14. Blast flashes
-    this.vfx.drawBlastFlashes(ctx, ox, oy, viewScale);
-
-    // 15. Fired laser beams
-    this.vfx.drawLasers(ctx, snap, ox, oy, viewScale);
-
-    // 15.5. Ultra-translucent overhead name & weapon tags (L cycles 透标 -> 精简 -> 关)
-    if (spectatorCtx && spectatorCtx.labelMode && spectatorCtx.labelMode !== 'hidden' && spectatorCtx.overlay) {
-      spectatorCtx.overlay.drawLabels(
-        ctx,
-        snap,
-        ox,
-        oy,
-        unit,
-        viewScale,
-        tankPoses,
-        this.cssWidth,
-        this.cssHeight,
-        spectatorCtx.labelMode
-      );
-    }
-
-    // 16. Auto Kill Feed toast (kept clear of Right Side Rail, 3.5s fade)
-    if (spectatorCtx && spectatorCtx.overlay) {
-      spectatorCtx.overlay.drawKillFeed(
-        ctx,
-        this.cssWidth,
-        spectatorCtx.nowMs || performance.now(),
-        (layout.rightPad || 88) + 8
-      );
-    }
-  }
-
-  _drawTeamBullet(ctx, ox, oy, x, y, owner, aiMask, unit, viewScale, isTeam2v2 = false) {
-    const sx = ox + x * viewScale;
-    const sy = oy + y * viewScale;
-    const s = unit * viewScale;
-    const laika = isLaikaSlot(owner, aiMask, isTeam2v2);
-    const colors = getTeamColors(owner, aiMask, isTeam2v2);
-    const bodyColor = laika ? '#3D4552' : (colors.vecTurret || colors.badge);
-    const specColor = laika ? '#E6EDF5' : 'rgba(255, 255, 255, 0.90)';
-
-    // Crisp dark outer outline
-    ctx.beginPath();
-    ctx.arc(sx, sy, 3.05 * s, 0, Math.PI * 2);
-    ctx.fillStyle = '#1E232B';
-    ctx.fill();
-
-    // Vivid team-colored core
-    ctx.beginPath();
-    ctx.arc(sx, sy, 2.25 * s, 0, Math.PI * 2);
-    ctx.fillStyle = bodyColor;
-    ctx.fill();
-
-    // Upper-left specular highlight
-    ctx.beginPath();
-    ctx.arc(sx - 0.72 * s, sy - 0.72 * s, 0.8 * s, 0, Math.PI * 2);
-    ctx.fillStyle = specColor;
-    ctx.fill();
   }
 }
 
@@ -2441,6 +1114,35 @@ class Tank4399App {
     this.vfx = new Vfx4399();
     this.spectator = new SpectatorOverlay();
     this.renderer = new Renderer4399(this.dom.canvas, this.sprites, this.vfx);
+    this.hud = new HudController(this.dom, this.sprites);
+    this.mods = new ModManager({
+      sprites: this.sprites,
+      audio: this.audio,
+      vfx: this.vfx,
+      onApplyCustomMap: (jsonStr, meta) => this._applyCustomMap(jsonStr, meta),
+      onBotsUpdated: (communityBots) => this._mergeCommunityBots(communityBots),
+      onCatalogUpdated: (catalog, active) => this._renderModsUi(catalog, active),
+      onToast: (msg, style, ms) => this.showToast(msg, style, ms),
+    });
+    this.mapEditor = new MapEditor({
+      audio: this.audio,
+      onToast: (msg, style, ms) => this.showToast(msg, style, ms),
+      onPlayLocal: async (jsonStr, mapObj) => {
+        if (!this.wasm.ready) {
+          this.showToast('WASM 核心尚未加载完成', 'warn');
+          return false;
+        }
+        this._clearPendingDuel();
+        if (this.netConnected) this.disconnectOnline();
+        this.switchTab('local');
+        const ok = await this.mods.applyInlineMapJson(jsonStr, mapObj);
+        if (ok) {
+          this.closeMenu();
+          this.showToast(`本地试玩自定义地图：${mapObj?.name || '自定义竞技场'}`, 'ok', 2200);
+        }
+        return ok;
+      },
+    });
     this.input = new InputController(
       this.dom,
       this.audio,
@@ -2494,10 +1196,8 @@ class Tank4399App {
     this._localTelemetryStartTick = 0;
     this._localTelemetryPrevScores = [];
 
-    // HUD cache to avoid redundant DOM rebuilds at 120Hz
-    this.lastScoreKey = '';
-    this.lastLaikaPose = '';
-    this.lastRailModeText = '';
+    // Community bots discovered from /api/mods
+    this.communityBots = [];
 
     // Online Multiplayer state
     this.ws = null;
@@ -2580,7 +1280,20 @@ class Tank4399App {
       panelLocal: byId('panelLocal'),
       panelOnline: byId('panelOnline'),
       panelReplay: byId('panelReplay'),
+      panelMods: byId('panelMods'),
       panelTouch: byId('panelTouch'),
+      // Mods Tab
+      btnRefreshMods: byId('btnRefreshMods'),
+      modSkinSelect: byId('modSkinSelect'),
+      modSkinDesc: byId('modSkinDesc'),
+      modSoundSelect: byId('modSoundSelect'),
+      modSoundDesc: byId('modSoundDesc'),
+      modVfxSelect: byId('modVfxSelect'),
+      modVfxDesc: byId('modVfxDesc'),
+      modMapSelect: byId('modMapSelect'),
+      modMapDesc: byId('modMapDesc'),
+      btnOpenMapEditor: byId('btnOpenMapEditor'),
+      modBotList: byId('modBotList'),
       // Mobile Touch Settings Tab
       btnStickModeSmart: byId('btnStickModeSmart'),
       btnStickModeHeading: byId('btnStickModeHeading'),
@@ -2723,7 +1436,7 @@ class Tank4399App {
       if (ws && ws.trim()) {
         this.dom.netWsUrl.value = ws.trim();
       }
-      if (tab === 'online' || tab === 'replay' || tab === 'local' || tab === 'duel') {
+      if (tab === 'online' || tab === 'replay' || tab === 'local' || tab === 'duel' || tab === 'mods') {
         this.initialUrlTab = tab;
       } else if (room && room.trim()) {
         this.initialUrlTab = 'online';
@@ -2770,7 +1483,7 @@ class Tank4399App {
   }
 
   setMenuTab(tab) {
-    const valid = ['duel', 'local', 'online', 'replay', 'touch'].includes(tab) ? tab : 'duel';
+    const valid = ['duel', 'local', 'online', 'replay', 'mods', 'touch'].includes(tab) ? tab : 'duel';
     this.menuTab = valid;
     for (const btn of this.dom.tabBtns) {
       const active = btn.dataset.tab === valid;
@@ -2781,6 +1494,7 @@ class Tank4399App {
     this.dom.panelLocal?.classList.toggle('active', valid === 'local');
     this.dom.panelOnline?.classList.toggle('active', valid === 'online');
     this.dom.panelReplay?.classList.toggle('active', valid === 'replay');
+    this.dom.panelMods?.classList.toggle('active', valid === 'mods');
     this.dom.panelTouch?.classList.toggle('active', valid === 'touch');
   }
 
@@ -2811,10 +1525,165 @@ class Tank4399App {
           available: b.available !== false,
         };
       });
-      this._renderBotCatalog();
+      this._mergeCommunityBots(this.communityBots);
     } catch (_) {
       // Keep built-in fallback catalog seamlessly
     }
+  }
+
+  _mergeCommunityBots(communityBots = []) {
+    this.communityBots = Array.isArray(communityBots) ? communityBots : [];
+    const existingKinds = new Set(this.botCatalog.map((b) => Number(b.kind)));
+    const existingIds = new Set(this.botCatalog.map((b) => String(b.id || '').toLowerCase()));
+    const merged = this.botCatalog.slice();
+    for (const cb of this.communityBots) {
+      if (!cb || cb.builtin) continue;
+      const k = Number(cb.kind);
+      const idLow = String(cb.id || '').toLowerCase();
+      if (!Number.isFinite(k) || existingKinds.has(k) || existingIds.has(idLow)) continue;
+      existingKinds.add(k);
+      existingIds.add(idLow);
+      merged.push({
+        kind: k,
+        id: cb.id || `bot_${k}`,
+        name: cb.name || cb.id || `Community Bot ${k}`,
+        title: cb.author ? `社区 Bot · ${cb.author}` : '社区 Bot',
+        desc: cb.description || '来自 mods/bots/ 的社区扩展机器人',
+        badge: cb.available === false ? '未就绪' : '社区 Mod',
+        available: cb.available !== false,
+        community: true,
+      });
+    }
+    this.botCatalog = merged;
+    this._renderBotCatalog();
+  }
+
+  _renderModsUi(catalog, active) {
+    if (!catalog) return;
+
+    const fillSelect = (sel, items, selectedId, descEl, extraFirstOpt = null) => {
+      if (!sel) return;
+      const frag = document.createDocumentFragment();
+      if (extraFirstOpt) {
+        const opt = document.createElement('option');
+        opt.value = extraFirstOpt.value;
+        opt.textContent = extraFirstOpt.label;
+        frag.appendChild(opt);
+      }
+      for (const item of items) {
+        const opt = document.createElement('option');
+        opt.value = item.id;
+        const suffix = item.width && item.height ? ` (${item.width}×${item.height})` : item.builtin ? ' (内置)' : '';
+        opt.textContent = `${item.name || item.id}${suffix}`;
+        frag.appendChild(opt);
+      }
+      if (selectedId === '__editor__' && extraFirstOpt) {
+        const opt = document.createElement('option');
+        opt.value = '__editor__';
+        opt.textContent = '地图编辑器自定义地图 (当前试玩)';
+        frag.appendChild(opt);
+      }
+      sel.replaceChildren(frag);
+      sel.value = selectedId || (extraFirstOpt ? extraFirstOpt.value : items[0]?.id || '');
+
+      if (descEl) {
+        if (selectedId === '__editor__') {
+          descEl.textContent = '当前正在运行地图编辑器生成的自定义地图（切换选项可恢复随机迷宫）';
+        } else {
+          const found = items.find((x) => x.id === sel.value);
+          if (found) {
+            const meta = [found.description, found.author ? `作者: ${found.author}` : '', found.version ? `v${found.version}` : '']
+              .filter(Boolean)
+              .join(' · ');
+            descEl.textContent = meta || found.name;
+          } else if (extraFirstOpt) {
+            descEl.textContent = '经典 4399 随机迷宫生成器（每次重开自动换图）';
+          }
+        }
+      }
+    };
+
+    fillSelect(this.dom.modSkinSelect, catalog.skins || [], active?.skinId, this.dom.modSkinDesc);
+    fillSelect(this.dom.modSoundSelect, catalog.sounds || [], active?.soundId, this.dom.modSoundDesc);
+    fillSelect(this.dom.modVfxSelect, catalog.vfx || [], active?.vfxId, this.dom.modVfxDesc);
+    fillSelect(
+      this.dom.modMapSelect,
+      catalog.maps || [],
+      active?.mapId || '',
+      this.dom.modMapDesc,
+      { value: '', label: '随机经典迷宫 (默认)' }
+    );
+
+    if (this.dom.modBotList) {
+      const bots = Array.isArray(catalog.bots) ? catalog.bots : [];
+      if (bots.length === 0) {
+        const empty = document.createElement('span');
+        empty.className = 'curated-empty';
+        empty.textContent = this.mods.serverAvailable
+          ? '未发现社区 Bot（可将 bot.json + 脚本放入 mods/bots/<id>/ 后点刷新）'
+          : '离线模式：连接 tank_server 后可扫描 mods/bots/ 社区机器人';
+        this.dom.modBotList.replaceChildren(empty);
+      } else {
+        const frag = document.createDocumentFragment();
+        for (const bot of bots) {
+          const chip = document.createElement('div');
+          chip.className =
+            'mod-bot-chip' +
+            (!bot.builtin ? ' community' : '') +
+            (bot.available === false ? ' unavailable' : '');
+          chip.setAttribute('role', 'listitem');
+          chip.title = bot.description || `${bot.name} (kind=${bot.kind})`;
+
+          const nm = document.createElement('span');
+          nm.textContent = bot.name || bot.id;
+
+          const state = document.createElement('span');
+          state.className = 'mod-bot-state' + (bot.available === false ? ' off' : '');
+          state.textContent = bot.available === false ? '未就绪' : bot.builtin ? '内置' : '社区';
+
+          const meta = document.createElement('span');
+          meta.className = 'mod-bot-meta';
+          meta.textContent = `#${bot.kind}${bot.author ? ` · ${bot.author}` : ''}`;
+
+          chip.appendChild(nm);
+          chip.appendChild(state);
+          chip.appendChild(meta);
+          frag.appendChild(chip);
+        }
+        this.dom.modBotList.replaceChildren(frag);
+      }
+    }
+  }
+
+  async _applyCustomMap(jsonStr, meta = null) {
+    if (!this.wasm.ready) return false;
+    if (this.activeTab === 'online' && this.netConnected) {
+      if (!this.netIsHost) {
+        this.showToast('联机模式下仅房主可切换自定义地图', 'warn', 2000);
+        return false;
+      }
+      const frame = this.wasm.netEncodeHostSetCustomMap(jsonStr || '');
+      if (frame && frame.length > 0) {
+        this._sendWsBytes(frame);
+        this.renderer.arenaKey = '';
+        return true;
+      }
+      return false;
+    }
+
+    const res = this.wasm.setCustomMap(jsonStr || '');
+    if (res < 0) {
+      this.showToast('地图格式校验未通过，未能应用', 'warn', 2200);
+      return false;
+    }
+    this.logicAccumMs = 0;
+    this.vfx.reset();
+    this.spectator.clearAll();
+    this.audio.resetSequence();
+    this.hud.reset();
+    this.renderer.arenaKey = '';
+    this._refreshSnapshot(0);
+    return true;
   }
 
   _renderBotCatalog() {
@@ -3097,7 +1966,7 @@ class Tank4399App {
       this.vfx.reset();
       this.spectator.clearAll();
       this.audio.resetSequence();
-      this.lastScoreKey = '';
+      this.hud.reset();
       if (!this.labelsManualOverride) {
         this.labelMode = totalTanks > 2 || brawl ? 'translucent' : 'hidden';
         this._syncOverlayButtons();
@@ -3192,7 +2061,7 @@ class Tank4399App {
       this.vfx.reset();
       this.spectator.clearAll();
       this.audio.resetSequence();
-      this.lastScoreKey = '';
+      this.hud.reset();
       this._refreshSnapshot(0);
       this.closeMenu();
       this.showToast(`开始 1v1：vs Laika (${brawl ? '护盾乱斗' : '经典原版'})`, 'ok', 1800);
@@ -3274,13 +2143,15 @@ class Tank4399App {
     window.addEventListener('pointerdown', unlockOnce, { passive: true });
     window.addEventListener('click', unlockOnce, { passive: true });
 
-    // Load original 4399 sprites + 30 sounds + WASM core + Bot Catalog + Curated Replay Gallery in parallel
+    // Load original 4399 sprites + 30 sounds + WASM core + Bot Catalog + Curated Replays + Mods in parallel
     this.fetchBotCatalog();
     this.fetchCuratedReplays();
+    const modsPromise = this.mods.refreshMods(true);
     const [wasmResult] = await Promise.allSettled([
       this.wasm.load('./tank_wasm.wasm'),
       this.sprites.init(),
       this.audio.init(),
+      modsPromise,
     ]);
 
     if (wasmResult.status === 'fulfilled') {
@@ -3289,6 +2160,8 @@ class Tank4399App {
         this.wasm.localSetBrawl(1);
       }
       this.startLocalPreset('1p_laika');
+      // Restore saved community skins/sounds/vfx/custom map from localStorage after core boot
+      this.mods.restoreSavedSelections({ applyMap: true }).catch(() => {});
       if (this.initialUrlTab === 'online') {
         this.switchTab('online');
         this.openMenu('online');
@@ -3296,6 +2169,8 @@ class Tank4399App {
         this.openMenu('replay');
       } else if (this.initialUrlTab === 'duel') {
         this.openMenu('duel');
+      } else if (this.initialUrlTab === 'mods') {
+        this.openMenu('mods');
       }
     } else {
       this.dom.wasmStatusBanner.textContent =
@@ -3769,13 +2644,74 @@ class Tank4399App {
       }
     });
 
-    // Global hotkeys (R, F4, U, L, X, G, Backspace, Space in replay)
+    // Mods Tab & Map Editor bindings
+    this.dom.btnRefreshMods?.addEventListener('click', async () => {
+      this.audio.unlock();
+      this.audio.playUiClick();
+      const btn = this.dom.btnRefreshMods;
+      btn.disabled = true;
+      btn.textContent = '扫描中...';
+      try {
+        await this.mods.refreshMods(false);
+        await this.fetchBotCatalog();
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '↻ 刷新扫描';
+      }
+    });
+
+    this.dom.modSkinSelect?.addEventListener('change', () => {
+      this.audio.unlock();
+      this.audio.playUiClick();
+      this.mods.applySkinPack(this.dom.modSkinSelect.value).then(() => {
+        this.hud.lastLaikaPose = '';
+      });
+      this.dom.modSkinSelect.blur();
+    });
+
+    this.dom.modSoundSelect?.addEventListener('change', () => {
+      this.audio.unlock();
+      this.mods.applySoundPack(this.dom.modSoundSelect.value).then(() => {
+        this.audio.playUiClick();
+      });
+      this.dom.modSoundSelect.blur();
+    });
+
+    this.dom.modVfxSelect?.addEventListener('change', () => {
+      this.audio.unlock();
+      this.audio.playUiClick();
+      this.mods.applyVfxPack(this.dom.modVfxSelect.value);
+      this.dom.modVfxSelect.blur();
+    });
+
+    this.dom.modMapSelect?.addEventListener('change', () => {
+      this.audio.unlock();
+      this.audio.playUiClick();
+      const val = this.dom.modMapSelect.value;
+      if (val !== '__editor__') {
+        this.mods.applyMapMod(val);
+      }
+      this.dom.modMapSelect.blur();
+    });
+
+    this.dom.btnOpenMapEditor?.addEventListener('click', () => {
+      this.audio.unlock();
+      this.audio.playUiClick();
+      this.mapEditor.open();
+    });
+
+    // Global hotkeys (R, F4, U, L, X, V, P, G, Backspace, Space in replay)
     document.addEventListener('click', (e) => {
       const btn = e.target && e.target.closest ? e.target.closest('button') : null;
       if (btn) btn.blur();
     });
     window.addEventListener('keydown', (e) => {
       if (e.code === 'Escape') {
+        if (this.mapEditor?.isOpen) {
+          this.mapEditor.close();
+          e.preventDefault();
+          return;
+        }
         if (this.input.editMode) {
           this.input.setEditMode(false);
           e.preventDefault();
@@ -3801,6 +2737,27 @@ class Tank4399App {
       } else if (e.code === 'KeyX') {
         e.preventDefault();
         this.toggleTrails();
+      } else if (e.code === 'KeyV') {
+        if (!e.repeat) {
+          e.preventDefault();
+          this.sprites.enabled = !this.sprites.enabled;
+          this.hud.lastLaikaPose = '';
+          this.showToast(
+            this.sprites.enabled ? '渲染模式：4399 原版贴图 (V)' : '渲染模式：纯矢量模式 (V)',
+            '',
+            1600
+          );
+        }
+      } else if (e.code === 'KeyP') {
+        if (!e.repeat) {
+          e.preventDefault();
+          this.renderer.showProbes = !this.renderer.showProbes;
+          this.showToast(
+            this.renderer.showProbes ? '碰撞探针 & 地雷触发圈：显示 (P)' : '碰撞探针 & 地雷触发圈：隐藏 (P)',
+            '',
+            1600
+          );
+        }
       } else if (e.code === 'KeyR' && this.wasm.ready) {
         if (!e.repeat && (this.activeTab === 'local' || (this.activeTab === 'online' && this.netConnected && this.netIsHost))) {
           this.restartActiveMatch();
@@ -4049,7 +3006,7 @@ class Tank4399App {
     this.vfx.reset();
     this.spectator.clearAll();
     this.audio.resetSequence();
-    this.lastScoreKey = '';
+    this.hud.reset();
 
     this.labelsManualOverride = false;
     this.labelMode = this._defaultLabelModeForContext();
@@ -4093,7 +3050,7 @@ class Tank4399App {
     }
     if (this.wasm.ready) {
       this.wasm.localSetBrawl(this.localBrawlMode ? 1 : 0);
-      this.lastScoreKey = '';
+      this.hud.lastScoreKey = '';
       this._refreshSnapshot(0);
     }
   }
@@ -4147,7 +3104,7 @@ class Tank4399App {
     this.vfx.reset();
     this.spectator.clearAll();
     this.audio.resetSequence();
-    this.lastScoreKey = '';
+    this.hud.reset();
     this._refreshSnapshot(0);
   }
 
@@ -4430,6 +3387,23 @@ class Tank4399App {
       this.netRttMs = rtt;
       this.dom.rttReadout.textContent = `${rtt}ms`;
       if (this.activeTab === 'online') this.dom.rttWrap.classList.remove('hidden');
+    } else if (type === 'custom_map') {
+      this.renderer.arenaKey = '';
+      if (evt.custom_map_json) {
+        try {
+          const parsed = JSON.parse(evt.custom_map_json);
+          this.showToast(`房主已切换自定义地图：${parsed?.name || parsed?.id || '自定义迷宫'}`, 'ok', 2000);
+        } catch (_) {
+          this.showToast('房主已切换自定义地图', 'ok', 1800);
+        }
+      } else {
+        this.showToast('房主已恢复随机经典迷宫', '', 1800);
+      }
+    } else if (type === 'match_start') {
+      this.renderer.arenaKey = '';
+      if (evt.custom_map_json) {
+        this.mods.activeCustomMapJson = evt.custom_map_json;
+      }
     } else if (type === 'error') {
       this._setNetStatus(`错误: ${evt.message || evt.code || 'unknown'}`, 'warn');
       if (this.pendingDuel) {
@@ -4897,264 +3871,14 @@ class Tank4399App {
     return snap;
   }
 
-  _updateHudStrip(snap) {
-    if (!snap || !snap.valid) {
-      if (this.lastScoreKey !== '__empty__') {
-        this.lastScoreKey = '__empty__';
-        this.dom.scoreCards.replaceChildren();
-        this.dom.laikaBox.classList.add('hidden');
-        this.dom.teamScorePill?.classList.add('hidden');
-      }
-      return;
-    }
-    const tanks = Array.isArray(snap.tanks) ? snap.tanks : [];
-    const names = Array.isArray(snap.names) ? snap.names : [];
-    const aiMask = Number(snap.ai_mask) || 0;
-    const isTeam2v2 = Boolean(snap.team_2v2);
-    const equipByOwner = new Map();
-    if (Array.isArray(snap.equipment)) {
-      for (const eq of snap.equipment) {
-        if (eq && eq.owner !== undefined && eq.owner !== null) {
-          equipByOwner.set(Number(eq.owner), eq);
-        }
-      }
-    }
-
-    if (this.dom.railModePill) {
-      const roundNum = Number(snap.round) || 1;
-      let modeTag = '经典';
-      if (this.activeTab === 'replay') {
-        modeTag = this.replayInfo?.takeover ? '残局接管' : '回放';
-      } else if (isTeam2v2) {
-        modeTag = '2v2团队';
-      } else if (snap.brawl_mode) {
-        modeTag = '护盾乱斗';
-      } else if (this.activeDuelBotName) {
-        modeTag = `vs ${this.activeDuelBotName}`;
-      } else if (this.activeTab === 'online') {
-        modeTag = '在线联机';
-      } else if (this.localPreset === '2p_local') {
-        modeTag = '双人同屏';
-      } else if (this.localPreset === '4p_large') {
-        modeTag = '4P大迷宫';
-      } else {
-        modeTag = '经典1v1';
-      }
-      const pillText = `R${roundNum} · ${modeTag}`;
-      if (pillText !== this.lastRailModeText) {
-        this.lastRailModeText = pillText;
-        this.dom.railModePill.textContent = pillText;
-      }
-    }
-
-    const redTeamScore = Number(tanks[0]?.score) || 0;
-    const blueTeamScore = Number(tanks[2]?.score) || 0;
-
-    const key =
-      tanks
-        .map((t) => {
-          const eq = equipByOwner.get(t.id);
-          const eqTag = eq ? `${eq.kind}:${eq.impacts_left ?? 0}` : '';
-          return `${t.id}:${t.score}:${t.alive ? 1 : 0}:${t.weapon}:${t.live_bullets ?? 0}:${t.max_bullets ?? 5}:${t.mines_left ?? 0}:${eqTag}:${names[t.id] || ''}`;
-        })
-        .join('|') + `|ai=${aiMask}|me=${snap.your_slot}|2v2=${isTeam2v2 ? 1 : 0}`;
-
-    if (key !== this.lastScoreKey) {
-      this.lastScoreKey = key;
-
-      if (this.dom.teamScorePill) {
-        if (isTeam2v2) {
-          this.dom.teamScorePill.classList.remove('hidden');
-          const redSpan = document.createElement('span');
-          redSpan.className = 'team-score-red';
-          redSpan.textContent = `红队 ${redTeamScore}`;
-          const sepSpan = document.createElement('span');
-          sepSpan.className = 'team-score-sep';
-          sepSpan.textContent = ':';
-          const blueSpan = document.createElement('span');
-          blueSpan.className = 'team-score-blue';
-          blueSpan.textContent = `${blueTeamScore} 蓝队`;
-          this.dom.teamScorePill.replaceChildren(redSpan, sepSpan, blueSpan);
-        } else {
-          this.dom.teamScorePill.classList.add('hidden');
-        }
-      }
-
-      const frag = document.createDocumentFragment();
-      for (const t of tanks) {
-        const colors = getTeamColors(t.id, aiMask, isTeam2v2);
-        const card = document.createElement('div');
-        card.className = 'score-card' + (!t.alive ? ' dead' : '') + (t.id === snap.your_slot ? ' mine' : '');
-
-        const sw = document.createElement('div');
-        sw.className = 'score-swatch';
-        sw.style.background = colors.badge;
-
-        const info = document.createElement('div');
-        info.className = 'score-info';
-
-        const nm = document.createElement('span');
-        nm.className = 'score-name';
-        if (isTeam2v2) {
-          const teamBadge = document.createElement('span');
-          teamBadge.className = 'team-tag ' + (t.id < 2 ? 'red' : 'blue');
-          teamBadge.textContent = t.id < 2 ? '[红]' : '[蓝]';
-          nm.appendChild(teamBadge);
-        }
-        const defaultName = isTeam2v2
-          ? t.id === 0
-            ? 'P1'
-            : (aiMask & (1 << t.id)) !== 0
-              ? `AI${t.id + 1}`
-              : `P${t.id + 1}`
-          : isLaikaSlot(t.id, aiMask, false)
-            ? 'Laika AI'
-            : `P${t.id + 1}`;
-        nm.appendChild(document.createTextNode(names[t.id] || defaultName));
-
-        const wp = document.createElement('span');
-        wp.className = 'score-weapon';
-        const wKey = normalizeWeaponKey(t.weapon);
-        if (!t.alive) {
-          wp.textContent = '已击毁';
-        } else {
-          wp.appendChild(document.createTextNode(WEAPON_LABELS_ZH[wKey] || '普通炮弹'));
-          const eq = equipByOwner.get(t.id);
-          if (eq) {
-            const k = String(eq.kind || eq.type || '').toLowerCase();
-            if (k === 'shield') {
-              const left = eq.impacts_left !== undefined ? Number(eq.impacts_left) : 2;
-              const badge = document.createElement('span');
-              badge.className = 'equip-tag ' + (left <= 1 ? 'shield-low' : 'shield');
-              badge.textContent = `盾×${left}`;
-              wp.appendChild(badge);
-            } else if (k === 'el_toro' || k === 'eltoro') {
-              const badge = document.createElement('span');
-              badge.className = 'equip-tag toro';
-              badge.textContent = '蛮牛';
-              wp.appendChild(badge);
-            }
-          }
-        }
-
-        info.appendChild(nm);
-        info.appendChild(wp);
-
-        if (t.alive) {
-          const ammo = getTankAmmoState(t, snap);
-          const ammoRow = document.createElement('div');
-          ammoRow.className = 'ammo-row' + (ammo.empty ? ' empty' : '');
-          ammoRow.style.setProperty('--team-color', colors.badge);
-          ammoRow.style.setProperty('--team-tint', hexToRgba(colors.badge, 0.16));
-
-          if (ammo.kind === 'bullet') {
-            ammoRow.title = ammo.empty
-              ? `空仓 · 飞${ammo.rawLive}`
-              : `剩余 ${ammo.remaining}/${ammo.max} 发 · 飞${ammo.rawLive}`;
-            const pips = document.createElement('span');
-            pips.className = 'ammo-pips';
-            for (let i = 0; i < ammo.max; i++) {
-              const pip = document.createElement('span');
-              pip.className =
-                i < ammo.remaining
-                  ? 'ammo-pip ready'
-                  : 'ammo-pip live' + (ammo.empty ? ' empty' : '');
-              pips.appendChild(pip);
-            }
-            const readout = document.createElement('span');
-            readout.className = 'ammo-text' + (ammo.empty ? ' empty' : '');
-            readout.textContent = ammo.empty ? '空仓' : `余${ammo.remaining}/${ammo.max}`;
-            ammoRow.appendChild(pips);
-            ammoRow.appendChild(readout);
-          } else if (ammo.kind === 'mine') {
-            ammoRow.title = `剩余地雷 ${ammo.remaining}/${ammo.max} · 已布${ammo.live}`;
-            const pips = document.createElement('span');
-            pips.className = 'ammo-pips';
-            for (let i = 0; i < ammo.max; i++) {
-              const pip = document.createElement('span');
-              pip.className =
-                i < ammo.remaining
-                  ? 'ammo-pip mine ready'
-                  : 'ammo-pip mine live' + (ammo.empty ? ' empty' : '');
-              pips.appendChild(pip);
-            }
-            const readout = document.createElement('span');
-            readout.className = 'ammo-text' + (ammo.empty ? ' empty' : '');
-            readout.textContent = `雷 ${ammo.remaining}/${ammo.max}`;
-            ammoRow.appendChild(pips);
-            ammoRow.appendChild(readout);
-          } else {
-            ammoRow.title = ammo.inFlight ? `特殊武器飞行中 (${ammo.live})` : '特殊武器就绪';
-            const badge = document.createElement('span');
-            badge.className = 'ammo-status ' + (ammo.inFlight ? 'in-flight' : 'ready');
-            const pip = document.createElement('span');
-            pip.className = ammo.inFlight ? 'ammo-pip live pulsing' : 'ammo-pip ready';
-            const lbl = document.createElement('span');
-            lbl.textContent = ammo.inFlight ? '飞行中' : '就绪';
-            badge.appendChild(pip);
-            badge.appendChild(lbl);
-            ammoRow.appendChild(badge);
-          }
-
-          info.appendChild(ammoRow);
-        }
-
-        const val = document.createElement('span');
-        val.className = 'score-val';
-        const shownScore = isTeam2v2 ? (t.id < 2 ? redTeamScore : blueTeamScore) : t.score ?? 0;
-        val.textContent = String(shownScore);
-
-        card.appendChild(sw);
-        card.appendChild(info);
-        card.appendChild(val);
-        frag.appendChild(card);
-      }
-      this.dom.scoreCards.replaceChildren(frag);
-    }
-
-    // Authentic 4399 Laika animated expression portrait only when classic Laika (not Master4399/Sniper/Rusher/Trapper or 2v2) is in slot 1
-    const slot1Name = tanks.length >= 2 ? getTankDisplayName(snap, 1) : '';
-    const hasLaika =
-      !isTeam2v2 &&
-      (aiMask & (1 << 1)) !== 0 &&
-      tanks.length >= 2 &&
-      slot1Name.toLowerCase().startsWith('laika');
-    this.dom.laikaBox.classList.toggle('hidden', !hasLaika);
-    if (hasLaika) {
-      const laikaTank = tanks[1];
-      const oppDead = tanks.some((t) => t.id !== 1 && !t.alive);
-      let pose = 'idle';
-      let mood = '作战中';
-      if (laikaTank && !laikaTank.alive) {
-        pose = 'growl';
-        mood = '恼怒!';
-      } else if (oppDead) {
-        pose = 'scoff';
-        mood = '得意';
-      } else if ((Number(snap.tick) || 0) % 90 < 3) {
-        pose = 'blink';
-        mood = '作战中';
-      }
-
-      if (pose !== this.lastLaikaPose || this.sprites.ready) {
-        const sprite = this.sprites.getLaikaPortrait(pose);
-        if (sprite && (pose !== this.lastLaikaPose || this.lastLaikaPose === '')) {
-          this.lastLaikaPose = pose;
-          this.dom.laikaMood.textContent = mood;
-          const lc = this.dom.laikaPortraitCanvas;
-          const lctx = lc.getContext('2d');
-          lctx.clearRect(0, 0, lc.width, lc.height);
-          // Mirror horizontally to face left like 4399 original (_xscale = -40%)
-          const img = sprite.image;
-          const scale = Math.min(lc.width / img.width, (lc.height * 1.45) / img.height);
-          lctx.save();
-          lctx.translate(lc.width * 0.5, 4);
-          lctx.scale(-scale, scale);
-          lctx.drawImage(img, -img.width * 0.5, 0);
-          lctx.restore();
-        }
-      }
-    }
+  _updateHudStrip(snap, nowMs = performance.now()) {
+    this.hud.update(snap, {
+      activeTab: this.activeTab,
+      replayInfo: this.replayInfo,
+      activeDuelBotName: this.activeDuelBotName,
+      localPreset: this.localPreset,
+      nowMs,
+    });
   }
 
   // ---- Main Decoupled 25Hz Logic + 25/60/90/120Hz/Auto Render Loop ----
@@ -5246,7 +3970,8 @@ class Tank4399App {
       this.lastRenderPerfMs = now;
       this.frameTimestamps.push(now);
 
-      this.vfx.update(renderDtSec, this.latestSnap);
+      const paused = this.activeTab === 'replay' && !this.replayPlaying && !this.replayInfo?.takeover;
+      this.vfx.update(renderDtSec, this.latestSnap, paused);
       this.spectator.update(this.latestSnap, now);
 
       const modeLabel =
@@ -5267,14 +3992,15 @@ class Tank4399App {
             ? '点击右侧“菜单”选择精选斗蛐蛐录像，或直接拖入 .ttrep 文件'
             : '正在初始化 Pure 4399 战场...';
 
+      this._updateHudStrip(this.latestSnap, now);
       this.renderer.render(this.latestSnap, alpha, modeLabel, emptyMsg, {
         overlay: this.spectator,
+        hudController: this.hud,
         labelMode: this.labelMode,
         showTrails: this.showTrails,
         replayDockVisible: this.activeTab === 'replay',
         nowMs: now,
       });
-      this._updateHudStrip(this.latestSnap);
     }
 
     // 3. Telemetry rolling 1-second FPS & TPS readout

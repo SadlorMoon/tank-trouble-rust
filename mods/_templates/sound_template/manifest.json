@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "fallback": "4399_original",
+  "entries": [
+    {
+      "file": "bullet.wav",
+      "silent": false
+    },
+    {
+      "file": "explosion.wav",
+      "silent": false
+    }
+  ]
+}

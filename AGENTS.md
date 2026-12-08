@@ -19,7 +19,7 @@ description: Mandatory project rules and persistent user preferences for tank-tr
 - **桌面端/Web 端构建习惯（Windows PowerShell 5.1，本机 MSVC Rust 工具链）**：
   - 推送前执行 `cargo test --workspace` 并保持 `-D warnings` 零警告（本机使用标准 `x86_64-pc-windows-msvc`，无需旧云端机的 MinGW `dlltool-lld.cmd` 包装器）。
   - 编译 `tank_wasm`（`--target wasm32-unknown-unknown`）前必须先 `Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue`，编译后同步覆盖 `web/tank_wasm.wasm`。
-  - 修改桌面端/Bot 后需保持 `target/release/tank_debug_app.exe` 与 `target/release/tank_arena.exe` 为最新 Release 构建。
+  - 修改桌面壳/服务端/Bot 后需保持 `target/release/tank_desktop.exe`、`target/release/tank_server.exe` 与 `target/release/tank_arena.exe` 为最新 Release 构建。
 
 ## 3. 本地开发与安全边界
 - 已从旧云端机迁移至本地电脑运行，不再使用旧的 `tanktest_ssh.py` 远程 SSH 通道。

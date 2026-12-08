@@ -10,11 +10,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tank_ai::{LaikaBot, WorldThreats};
 use tank_arena::{build_tick_observation, SubprocessBot, TickObservation};
 use tank_core::{
-    Battle, CrateSettings, Hit, MazeOptions, RenderSnapshot, RoundPhase, TankInput, MAX_TANKS,
+    Battle, CrateSettings, CustomMapSpec, Hit, MazeOptions, RenderSnapshot, RoundPhase, TankInput,
+    MAX_TANKS,
 };
 use tank_net::{
-    decode_input_byte, encode_input_byte, ClientMsg, HostAction, LobbySeat, MatchStartInfo,
-    RoomConfig, SeatRole, ServerMsg, TickFrame,
+    decode_input_byte, encode_input_byte, encode_match_start_with_custom_map, ClientMsg,
+    CustomMapWire, HostAction, LobbySeat, MatchStartInfo, RoomConfig, SeatRole, ServerMsg,
+    TickFrame,
 };
 use tokio::sync::mpsc;
 use tokio::time::{self, Instant, MissedTickBehavior};
@@ -46,6 +48,10 @@ impl OutboundFrame {
     pub(crate) fn from_msg(msg: &ServerMsg) -> Self {
         Self::Binary(Arc::new(msg.encode()))
     }
+
+    pub(crate) fn from_raw(bytes: Vec<u8>) -> Self {
+        Self::Binary(Arc::new(bytes))
+    }
 }
 
 pub(crate) enum RoomCommand {
@@ -60,6 +66,10 @@ pub(crate) enum RoomCommand {
     ClientMessage {
         client_id: u32,
         msg: ClientMsg,
+    },
+    SetCustomMap {
+        client_id: u32,
+        custom_map_json: Option<String>,
     },
     Disconnect {
         client_id: u32,
@@ -322,6 +332,8 @@ pub struct Room {
     repo_root: PathBuf,
     telemetry: Option<Arc<TelemetryStore>>,
     config: RoomConfig,
+    custom_map_json: Option<String>,
+    custom_map_spec: Option<CustomMapSpec>,
     seats: Vec<SeatState>,
     clients: HashMap<u32, ConnectedClient>,
     host_client_id: Option<u32>,
@@ -352,6 +364,8 @@ impl Room {
             repo_root,
             telemetry,
             config,
+            custom_map_json: None,
+            custom_map_spec: None,
             seats,
             clients: HashMap::new(),
             host_client_id: None,
@@ -496,15 +510,36 @@ impl Room {
         }
     }
 
-    fn send_to(&mut self, client_id: u32, msg: &ServerMsg) {
+    fn send_frame_to(&mut self, client_id: u32, frame: OutboundFrame) {
         let failed = if let Some(client) = self.clients.get(&client_id) {
-            client.tx.try_send(OutboundFrame::from_msg(msg)).is_err()
+            client.tx.try_send(frame).is_err()
         } else {
             false
         };
         if failed {
             self.evict_failed_clients(vec![client_id]);
         }
+    }
+
+    fn send_to(&mut self, client_id: u32, msg: &ServerMsg) {
+        self.send_frame_to(client_id, OutboundFrame::from_msg(msg));
+    }
+
+    fn send_custom_map_if_set(&mut self, client_id: u32) {
+        if let Some(json) = &self.custom_map_json {
+            if let Ok(bytes) = CustomMapWire::new(Some(json.clone())).encode_server_sync() {
+                self.send_frame_to(client_id, OutboundFrame::from_raw(bytes));
+            }
+        }
+    }
+
+    fn encode_match_start_frame(
+        info: &MatchStartInfo,
+        custom_map_json: Option<&str>,
+    ) -> OutboundFrame {
+        let bytes = encode_match_start_with_custom_map(info, custom_map_json)
+            .unwrap_or_else(|_| ServerMsg::MatchStart(info.clone()).encode());
+        OutboundFrame::from_raw(bytes)
     }
 
     fn broadcast_frame(&mut self, frame: OutboundFrame) {
@@ -705,14 +740,18 @@ impl Room {
                         seats: self.lobby_seats(),
                     };
                     self.send_to(client_id, &welcome);
+                    self.send_custom_map_if_set(client_id);
 
                     if let Some(active) = &self.active_match {
-                        let start_msg = ServerMsg::MatchStart(active.match_start_info(Some(slot)));
+                        let start_frame = Self::encode_match_start_frame(
+                            &active.match_start_info(Some(slot)),
+                            self.custom_map_json.as_deref(),
+                        );
                         let snap_msg = ServerMsg::StateSnapshot {
                             tick: active.battle.tick(),
                             state_bytes: active.battle.to_state_bytes(),
                         };
-                        self.send_to(client_id, &start_msg);
+                        self.send_frame_to(client_id, start_frame);
                         self.send_to(client_id, &snap_msg);
                     }
 
@@ -736,14 +775,18 @@ impl Room {
                 seats: self.lobby_seats(),
             };
             self.send_to(client_id, &welcome);
+            self.send_custom_map_if_set(client_id);
 
             if let Some(active) = &self.active_match {
-                let start_msg = ServerMsg::MatchStart(active.match_start_info(None));
+                let start_frame = Self::encode_match_start_frame(
+                    &active.match_start_info(None),
+                    self.custom_map_json.as_deref(),
+                );
                 let snap_msg = ServerMsg::StateSnapshot {
                     tick: active.battle.tick(),
                     state_bytes: active.battle.to_state_bytes(),
                 };
-                self.send_to(client_id, &start_msg);
+                self.send_frame_to(client_id, start_frame);
                 self.send_to(client_id, &snap_msg);
             }
             return;
@@ -789,6 +832,7 @@ impl Room {
             seats: self.lobby_seats(),
         };
         self.send_to(client_id, &welcome);
+        self.send_custom_map_if_set(client_id);
         if assigned_slot.is_some() {
             self.broadcast_lobby_update(Some(client_id));
         }
@@ -904,6 +948,47 @@ impl Room {
         }
     }
 
+    fn handle_set_custom_map(&mut self, client_id: u32, custom_map_json: Option<String>) {
+        if !self.clients.contains_key(&client_id) || self.host_client_id != Some(client_id) {
+            return;
+        }
+        match custom_map_json {
+            Some(json) => {
+                let spec = match CustomMapSpec::from_json_str(&json) {
+                    Ok(spec) => spec,
+                    Err(err) => {
+                        self.send_to(
+                            client_id,
+                            &ServerMsg::Error {
+                                code: 400,
+                                message: format!("invalid custom map: {err}"),
+                            },
+                        );
+                        return;
+                    }
+                };
+                self.custom_map_spec = Some(spec.clone());
+                self.custom_map_json = Some(json.clone());
+                if let Some(active) = &mut self.active_match {
+                    active.battle.set_custom_map(Some(spec));
+                }
+                if let Ok(bytes) = CustomMapWire::new(Some(json)).encode_server_sync() {
+                    self.broadcast_frame(OutboundFrame::from_raw(bytes));
+                }
+            }
+            None => {
+                self.custom_map_spec = None;
+                self.custom_map_json = None;
+                if let Some(active) = &mut self.active_match {
+                    active.battle.set_custom_map(None);
+                }
+                if let Ok(bytes) = CustomMapWire::new(None).encode_server_sync() {
+                    self.broadcast_frame(OutboundFrame::from_raw(bytes));
+                }
+            }
+        }
+    }
+
     fn handle_host_action(&mut self, host_id: u32, action: HostAction) {
         match action {
             HostAction::SetConfig(raw_cfg) => {
@@ -998,7 +1083,7 @@ impl Room {
                     );
                     return;
                 }
-                let Some(entry) = bots::lookup_bot(bot_kind) else {
+                let Some(spec) = bots::resolve_bot_spec(&self.repo_root, bot_kind) else {
                     self.send_to(
                         host_id,
                         &ServerMsg::Error {
@@ -1008,7 +1093,7 @@ impl Room {
                     );
                     return;
                 };
-                if !self.add_bot_seat(entry) {
+                if !self.add_bot_seat(&spec) {
                     self.send_to(
                         host_id,
                         &ServerMsg::Error {
@@ -1094,9 +1179,13 @@ impl Room {
                 // Send personalized MatchStart (with each client's exact your_slot) to every connected client.
                 let mut failed = Vec::new();
                 let brawl_snap = if let Some(active) = &self.active_match {
+                    let custom_map = self.custom_map_json.as_deref();
                     for (&cid, client) in &self.clients {
-                        let msg = ServerMsg::MatchStart(active.match_start_info(client.slot));
-                        if client.tx.try_send(OutboundFrame::from_msg(&msg)).is_err() {
+                        let frame = Self::encode_match_start_frame(
+                            &active.match_start_info(client.slot),
+                            custom_map,
+                        );
+                        if client.tx.try_send(frame).is_err() {
                             failed.push(cid);
                         }
                     }
@@ -1206,8 +1295,8 @@ impl Room {
         }
     }
 
-    fn add_bot_seat(&mut self, entry: &bots::BotCatalogEntry) -> bool {
-        let name = self.unique_bot_name(entry.name);
+    fn add_bot_seat(&mut self, entry: &bots::ResolvedBotSpec) -> bool {
+        let name = self.unique_bot_name(&entry.name);
         let Some(seat) = self.seats.iter_mut().find(|s| !s.occupied) else {
             return false;
         };
@@ -1274,22 +1363,37 @@ impl Room {
         let actual_seed = seed.unwrap_or_else(|| self.generate_seed());
         let options = self.config.to_battle_options();
         let use_large_maze = self.config.large_maze || self.config.team_2v2;
-        let fixed_maze = use_large_maze.then_some(MazeOptions {
-            width: 10,
-            height: 7,
-            open_dead_ends: false,
-        });
+        let fixed_maze = if self.custom_map_spec.is_some() {
+            None
+        } else {
+            use_large_maze.then_some(MazeOptions {
+                width: 10,
+                height: 7,
+                open_dead_ends: false,
+            })
+        };
         let spread_spawns = use_large_maze;
         let team_2v2 = self.config.team_2v2 && tank_count == 4;
         let brawl_mode = self.config.brawl_mode;
-        let battle = Battle::new_configured_round(
-            tank_count,
-            options,
-            fixed_maze,
-            actual_seed,
-            spread_spawns,
-            team_2v2,
-        )
+        let battle = if let Some(spec) = self.custom_map_spec.clone() {
+            Battle::new_configured_with_custom_map(
+                tank_count,
+                options,
+                spec,
+                actual_seed,
+                spread_spawns,
+                team_2v2,
+            )
+        } else {
+            Battle::new_configured_round(
+                tank_count,
+                options,
+                fixed_maze,
+                actual_seed,
+                spread_spawns,
+                team_2v2,
+            )
+        }
         .map_err(|e| format!("failed to create battle: {e}"))?;
 
         let mut seat_names = Vec::with_capacity(tank_count);
@@ -1636,6 +1740,13 @@ impl Room {
                 self.handle_client_message(client_id, msg);
                 self.should_keep_alive()
             }
+            RoomCommand::SetCustomMap {
+                client_id,
+                custom_map_json,
+            } => {
+                self.handle_set_custom_map(client_id, custom_map_json);
+                self.should_keep_alive()
+            }
             RoomCommand::Disconnect { client_id } => self.handle_disconnect(client_id),
         }
     }
@@ -1651,37 +1762,70 @@ fn spawn_server_bot(
     if bot_kind == 0 {
         return ServerBot::Laika(LaikaBot::new(slot, settings).with_round_start_seed(actual_seed));
     }
-    let Some(entry) = bots::lookup_bot(bot_kind) else {
+    let Some(spec) = bots::resolve_bot_spec(repo_root, bot_kind) else {
         eprintln!(
             "[tank_server] unknown bot_kind={bot_kind} for slot {slot}, falling back to LaikaBot"
         );
         return ServerBot::Laika(LaikaBot::new(slot, settings).with_round_start_seed(actual_seed));
     };
-    // Prefer on-disk script when running inside the repo (supports live iteration),
-    // and seamlessly fall back to the compiled-in embedded bot when deployed standalone.
-    if let Some(script_path) = bots::script_path(repo_root, entry).filter(|p| p.is_file()) {
-        let clean_path = bots::clean_path_for_command(&script_path);
-        let cmd = format!("python \"{clean_path}\"");
-        if let Ok(sub) = SubprocessBot::spawn(&cmd, SUBPROCESS_BOT_TIMEOUT) {
-            return ServerBot::Subprocess(AsyncServerBot::new(slot, sub));
+    match spec.execution {
+        bots::BotExecution::Laika => {
+            ServerBot::Laika(LaikaBot::new(slot, settings).with_round_start_seed(actual_seed))
         }
-        let cmd3 = format!("python3 \"{clean_path}\"");
-        if let Ok(sub) = SubprocessBot::spawn(&cmd3, SUBPROCESS_BOT_TIMEOUT) {
-            return ServerBot::Subprocess(AsyncServerBot::new(slot, sub));
+        bots::BotExecution::BuiltinPython {
+            script_path,
+            embedded_kind,
+        } => {
+            // Prefer on-disk script when running inside the repo (supports live iteration),
+            // and seamlessly fall back to the compiled-in embedded bot when deployed standalone.
+            if let Some(path) = script_path.filter(|p| p.is_file()) {
+                let clean_path = bots::clean_path_for_command(&path);
+                let cmd = format!("python \"{clean_path}\"");
+                if let Ok(sub) = SubprocessBot::spawn(&cmd, SUBPROCESS_BOT_TIMEOUT) {
+                    return ServerBot::Subprocess(AsyncServerBot::new(slot, sub));
+                }
+                let cmd3 = format!("python3 \"{clean_path}\"");
+                if let Ok(sub) = SubprocessBot::spawn(&cmd3, SUBPROCESS_BOT_TIMEOUT) {
+                    return ServerBot::Subprocess(AsyncServerBot::new(slot, sub));
+                }
+            }
+            if let Some(embedded) =
+                tank_arena::builtin_bots::EmbeddedBotKind::from_server_kind(embedded_kind)
+            {
+                match SubprocessBot::spawn_embedded(embedded, SUBPROCESS_BOT_TIMEOUT) {
+                    Ok(sub) => return ServerBot::Subprocess(AsyncServerBot::new(slot, sub)),
+                    Err(err) => {
+                        eprintln!(
+                            "[tank_server] failed to spawn embedded bot {} (slot {slot}): {err}; falling back to LaikaBot",
+                            spec.name
+                        );
+                    }
+                }
+            }
+            ServerBot::Laika(LaikaBot::new(slot, settings).with_round_start_seed(actual_seed))
         }
-    }
-    if let Some(embedded) = tank_arena::builtin_bots::EmbeddedBotKind::from_server_kind(bot_kind) {
-        match SubprocessBot::spawn_embedded(embedded, SUBPROCESS_BOT_TIMEOUT) {
-            Ok(sub) => return ServerBot::Subprocess(AsyncServerBot::new(slot, sub)),
-            Err(err) => {
+        bots::BotExecution::CommunityCommand { command, .. } => {
+            if !command.is_empty() {
+                let cmd = bots::format_command_line(&command);
+                if let Ok(sub) = SubprocessBot::spawn(&cmd, SUBPROCESS_BOT_TIMEOUT) {
+                    return ServerBot::Subprocess(AsyncServerBot::new(slot, sub));
+                }
+                if command[0] == "python" {
+                    let mut alt = command.clone();
+                    alt[0] = "python3".to_string();
+                    let cmd3 = bots::format_command_line(&alt);
+                    if let Ok(sub) = SubprocessBot::spawn(&cmd3, SUBPROCESS_BOT_TIMEOUT) {
+                        return ServerBot::Subprocess(AsyncServerBot::new(slot, sub));
+                    }
+                }
                 eprintln!(
-                    "[tank_server] failed to spawn embedded bot {} (slot {slot}): {err}; falling back to LaikaBot",
-                    entry.name
+                    "[tank_server] failed to spawn community bot {} (slot {slot}); falling back to LaikaBot",
+                    spec.name
                 );
             }
+            ServerBot::Laika(LaikaBot::new(slot, settings).with_round_start_seed(actual_seed))
         }
     }
-    ServerBot::Laika(LaikaBot::new(slot, settings).with_round_start_seed(actual_seed))
 }
 
 fn mix64(mut value: u64) -> u64 {

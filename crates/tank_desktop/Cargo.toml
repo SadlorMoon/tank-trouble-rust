@@ -1,0 +1,11 @@
+[package]
+name = "tank_desktop"
+version = "0.1.0"
+edition = "2021"
+description = "Native Windows WebView2 desktop shell for TankTrouble 4399 with embedded tank_server"
+
+[dependencies]
+tank_server = { path = "../tank_server" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tao = "0.32"
+wry = { version = "0.50", features = ["devtools"] }

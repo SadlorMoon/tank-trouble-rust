@@ -1,0 +1,8 @@
+{
+  "id": "my_custom_sound",
+  "name": "我的自定义音效模板",
+  "author": "YourName",
+  "version": "1.0.0",
+  "description": "部分覆写音效模板：复制到 mods/sounds/<你的ID>/ 并放入你想替换的 WAV/OGG 音频，其余音效自动回退到 4399_original。",
+  "fallback": "4399_original"
+}

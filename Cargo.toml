@@ -4,7 +4,7 @@ members = [
     "crates/tank_ai",
     "crates/tank_net",
     "crates/tank_server",
-    "crates/tank_debug_app",
+    "crates/tank_desktop",
     "crates/tank_parity",
     "crates/tank_wasm",
     "crates/tank_arena",

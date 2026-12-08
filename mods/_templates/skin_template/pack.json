@@ -1,0 +1,9 @@
+{
+  "id": "my_custom_skin",
+  "name": "我的自定义皮肤模板",
+  "author": "YourName",
+  "version": "1.0.0",
+  "description": "部分覆写皮肤模板：复制到 mods/skins/<你的ID>/ 并放入你想替换的 PNG，未列出的贴图自动回退到 4399_original。",
+  "fallback": "4399_original",
+  "pixels_per_unit": 4
+}

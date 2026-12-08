@@ -254,14 +254,16 @@ impl Equipment {
         }
     }
 
-    pub(crate) fn trigger(&mut self) {
+    pub(crate) fn trigger(&mut self) -> bool {
         if let Self::ElToro(toro) = self {
             if toro.phase == ToroPhase::Ready {
                 toro.phase = ToroPhase::Charging {
                     ticks_left: ELTOROCHARGETIME,
                 };
+                return true;
             }
         }
+        false
     }
 
     pub(crate) fn protects_owner(self) -> bool {
@@ -449,7 +451,7 @@ pub(crate) fn repulsion(
     }
 }
 
-pub(crate) fn record_repulsion(tank: &mut Tank, point: Point) {
+pub(crate) fn record_repulsion(tank: &mut Tank, point: Point) -> bool {
     let center = tank.pose().position;
     match &mut tank.equipment {
         Equipment::Shield(shield) => {
@@ -461,9 +463,13 @@ pub(crate) fn record_repulsion(tank: &mut Tank, point: Point) {
                     age: 0,
                 });
             }
+            true
         }
-        Equipment::ElToro(toro) => toro.impacts += 1,
-        Equipment::None => {}
+        Equipment::ElToro(toro) => {
+            toro.impacts += 1;
+            false
+        }
+        Equipment::None => false,
     }
 }
 
@@ -536,9 +542,10 @@ mod tests {
             scale,
         );
         let mut hits = Vec::new();
+        let mut events = Vec::new();
         for left in [1, 0] {
             let mut shot = Bullet::fire(&shooter, &maze);
-            assert!(shot.advance(&maze, &mut tanks, &mut hits, None));
+            assert!(shot.advance(&maze, &mut tanks, &mut hits, &mut events, None));
             assert!(shot.velocity().x > 0.0);
             let shield = tanks[0].equipment.view(&tanks[0], scale).unwrap();
             assert!(
@@ -553,7 +560,7 @@ mod tests {
         assert_eq!(shield.size, 70.0);
         assert_eq!(shield.target_size, 50.0);
         let mut third = Bullet::fire(&shooter, &maze);
-        assert!(third.advance(&maze, &mut tanks, &mut hits, None));
+        assert!(third.advance(&maze, &mut tanks, &mut hits, &mut events, None));
         assert!(hits.is_empty());
         assert!(third.velocity().x > 0.0);
         for elapsed in 1..=17 {
@@ -569,7 +576,7 @@ mod tests {
                 if (radius - (70.0 - 4.0 * f64::from(elapsed)) * scale / 100.0).abs() < 1e-9));
         }
         let mut after_shrink = Bullet::fire(&shooter, &maze);
-        assert!((0..10).any(|_| !after_shrink.advance(&maze, &mut tanks, &mut hits, None)));
+        assert!((0..10).any(|_| !after_shrink.advance(&maze, &mut tanks, &mut hits, &mut events, None)));
         assert_eq!(
             hits,
             [Hit {
@@ -606,11 +613,12 @@ mod tests {
             ..self_shot
         };
         let start = center.offset(Point::new(1.0, 0.0), 25.0);
+        let mut events = Vec::new();
         for left in (0..ELTORO_MAX_IMPACTS).rev() {
             let mut step = Point::new(-20.0, 3.0);
             let contact = first_contact(&tanks, start, step, scale, external).unwrap();
             let point = start.offset(step, contact.time);
-            assert_eq!(contact.resolve(&mut tanks, point, &mut step), None);
+            assert_eq!(contact.resolve(&mut tanks, point, &mut step, &mut events), None);
             assert!((step.x - 20.0).abs() < 1e-9 && (step.y - 3.0).abs() < 1e-9);
             assert!(matches!(tanks[0].equipment.view(&tanks[0], scale),
                 Some(EquipmentSnapshot::ElToro { impacts_left, .. }) if impacts_left == left));

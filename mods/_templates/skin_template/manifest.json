@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "fallback": "4399_original",
+  "pixels_per_unit": 4,
+  "sprites": {
+    "tank/hull_base.png": {
+      "anchor": [120, 160],
+      "offset": [-30, -40],
+      "size": [240, 320]
+    },
+    "crates/crate.png": {
+      "anchor": [40, 40],
+      "offset": [-10, -10],
+      "size": [80, 80]
+    }
+  }
+}

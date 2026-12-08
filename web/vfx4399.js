@@ -1,7 +1,7 @@
-// Pure 4399 v4.0 Visual Effects Engine (60/90/120Hz smooth particles & authentic 4399 shaders)
+// Pure 4399 v4.0 Visual Effects Engine (60/90/120Hz smooth particles, authentic 4399 shaders & declarative VFX mods)
 // Strictly aligned with Desktop crates/tank_debug_app/src/render/vfx.rs.
 
-import { getTeamColors, normalizeProjectileKey } from './sprites4399.js';
+import { getTeamColors, normalizeProjectileKey, normalizeWeaponKey } from './sprites4399.js';
 
 function pt(p) {
   if (!p) return null;
@@ -32,6 +32,22 @@ function rgbIntToHex(rgb) {
   return '#' + v.toString(16).padStart(6, '0');
 }
 
+function isColorString(v) {
+  return typeof v === 'string' && v.trim().length > 0;
+}
+
+function pickColorOverride(opt, fallbackFn) {
+  if (Array.isArray(opt) && opt.length > 0) {
+    const valid = opt.filter(isColorString);
+    if (valid.length > 0) {
+      return valid[Math.floor(Math.random() * valid.length)];
+    }
+  } else if (isColorString(opt)) {
+    return opt.trim();
+  }
+  return fallbackFn();
+}
+
 function localPt(cx, cy, angleDeg, scale, lx, ly) {
   const rad = (angleDeg * Math.PI) / 180;
   const s = Math.sin(rad);
@@ -42,7 +58,7 @@ function localPt(cx, cy, angleDeg, scale, lx, ly) {
   };
 }
 
-// Deterministic fast PRNG for per-tick laser aimer flicker, shield hex jitter & death-ray lightning
+// Deterministic fast PRNG for per-tick laser aimer flicker, shield hex jitter, death-ray lightning & 25Hz shake
 function hashRng(seed) {
   let s = (seed >>> 0) || 0x43991337;
   return () => {
@@ -51,6 +67,15 @@ function hashRng(seed) {
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+}
+
+function getEffectTick(snap) {
+  if (!snap) return 0;
+  if (snap.effect_tick !== undefined && snap.effect_tick !== null) {
+    const et = Number(snap.effect_tick);
+    if (Number.isFinite(et)) return et;
+  }
+  return Number(snap.tick) || 0;
 }
 
 function segmentIntersect(a1, a2, b1, b2) {
@@ -222,11 +247,10 @@ const STYLE_TORO_EXHAUST = {
   wallDamp: false,
 };
 
-const MAX_CLOUDS = 480;
-const MAX_CLOUDS_CROWD = 220;
-const MAX_DEBRIS = 96;
-const MAX_SPARKS = 360;
-const MAX_SPARKS_CROWD = 160;
+const MAX_CLOUDS = 700;
+const SOFT_AMBIENT_CLOUD_LIMIT = 600;
+const MAX_DEBRIS = 160;
+const MAX_SPARKS = 500;
 const CLOUD_SPRITE_SIZE = 64;
 const CLOUD_SPRITE_RADIUS = 30;
 const SHIELD_SPRITE_SIZE = 128;
@@ -247,6 +271,55 @@ function randLaunchSmokeHex() {
   return rgbIntToHex(step * GRAY_STEP); // #666666 .. #999999
 }
 
+function resolveTeamColors(snap, owner, aiMask, isTeam2v2) {
+  let teamId = null;
+  let slotName;
+  if (snap) {
+    if (Array.isArray(snap.tanks)) {
+      for (let i = 0; i < snap.tanks.length; i++) {
+        const t = snap.tanks[i];
+        if (t && Number(t.id) === Number(owner)) {
+          if (t.team !== undefined && t.team !== null) teamId = t.team;
+          if (t.name !== undefined && t.name !== null) slotName = t.name;
+          break;
+        }
+      }
+    }
+    if (slotName === undefined && Array.isArray(snap.names) && snap.names[owner] !== undefined) {
+      slotName = snap.names[owner];
+    }
+  }
+  return getTeamColors(owner, aiMask, isTeam2v2, teamId, slotName);
+}
+
+function normalizeVfxMod(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const groups = {
+    ...(raw.events && typeof raw.events === 'object' ? raw.events : {}),
+    ...(raw.overrides && typeof raw.overrides === 'object' ? raw.overrides : {}),
+  };
+  for (const key of ['explosion', 'laser', 'death_ray', 'shield', 'toro', 'muzzle', 'bullet_poof']) {
+    if (raw[key] && typeof raw[key] === 'object' && !groups[key]) {
+      groups[key] = raw[key];
+    }
+  }
+  const pScale = Number(raw.particle_scale);
+  const sScale = Number(raw.shake_scale);
+  return {
+    id: raw.id || raw.name || 'custom_vfx',
+    particleScale: Number.isFinite(pScale) ? clamp(pScale, 0.1, 4.0) : 1.0,
+    shakeScale: Number.isFinite(sScale) ? clamp(sScale, 0.0, 4.0) : 1.0,
+    explosion: groups.explosion && typeof groups.explosion === 'object' ? groups.explosion : null,
+    laser: groups.laser && typeof groups.laser === 'object' ? groups.laser : null,
+    deathRay: groups.death_ray && typeof groups.death_ray === 'object' ? groups.death_ray : null,
+    shield: groups.shield && typeof groups.shield === 'object' ? groups.shield : null,
+    toro: groups.toro && typeof groups.toro === 'object' ? groups.toro : null,
+    muzzle: groups.muzzle && typeof groups.muzzle === 'object' ? groups.muzzle : null,
+    bulletPoof: groups.bullet_poof && typeof groups.bullet_poof === 'object' ? groups.bullet_poof : null,
+    raw,
+  };
+}
+
 export class Vfx4399 {
   constructor() {
     this.clouds = [];
@@ -257,6 +330,7 @@ export class Vfx4399 {
     this.shakeOffset = { x: 0, y: 0 };
     this.lastEventSeq = -1;
     this.lastTick = -1;
+    this.lastEffectTick = -1;
     this.lastRound = -1;
     this.prevAlive = new Map();
     this.prevTankPos = new Map();
@@ -267,11 +341,63 @@ export class Vfx4399 {
     this.prevCrates = [];
     this.prevMines = [];
     this.timeSec = 0;
-    this.crowdMode = false;
+    this.mod = null;
+    // Cached latest-snapshot El Toro states so drawToroHighlight enforces charging-only
+    // and exact ticks_left pulse even when called by unmodified web/app.js.
+    this._latestToroStates = [];
+    this._hasLatestToroSnap = false;
     this.cloudSpriteCache = new Map(); // `${soft?1:0}|${hex}` -> offscreen canvas
-    this.deathRayTileCache = new Map(); // hex -> 64x2 tileable linear gradient canvas
+    this.deathRayTileCache = new Map(); // `${coreHex}|${waveHex}` -> 64x2 tileable linear gradient canvas
     this.shieldBaseCache = new Map(); // hex -> 128x128 baked shield disc canvas
     this.shieldWaveCache = new Map(); // phaseIdx (0..29) -> 128x128 baked shield wave canvas
+  }
+
+  /**
+   * Apply a declarative VFX Mod Pack (`vfx.json`). Pass `null` to restore exact Classic 4399 defaults.
+   */
+  setVfxMod(modConfig) {
+    this.mod = normalizeVfxMod(modConfig);
+    this.cloudSpriteCache.clear();
+    this.deathRayTileCache.clear();
+    this.shieldBaseCache.clear();
+    this.shieldWaveCache.clear();
+    return Boolean(this.mod);
+  }
+
+  getVfxMod() {
+    return this.mod ? this.mod.raw : null;
+  }
+
+  async loadVfxMod(url) {
+    if (!url) {
+      this.setVfxMod(null);
+      return true;
+    }
+    try {
+      const resp = await fetch(url, { cache: 'no-cache' });
+      if (!resp.ok) {
+        console.warn('[Vfx4399] Failed to fetch VFX mod:', resp.status, url);
+        return false;
+      }
+      const cfg = await resp.json();
+      this.setVfxMod(cfg);
+      return true;
+    } catch (err) {
+      console.warn('[Vfx4399] Failed to load VFX mod:', url, err);
+      return false;
+    }
+  }
+
+  _scaledCount(baseCount, groupScale = 1.0) {
+    const pScale = this.mod ? this.mod.particleScale : 1.0;
+    const gScale = Number.isFinite(Number(groupScale)) && Number(groupScale) > 0 ? Number(groupScale) : 1.0;
+    const total = baseCount * pScale * gScale;
+    if (total <= 0) return 0;
+    return Math.max(1, Math.round(total));
+  }
+
+  _shakeScale() {
+    return this.mod ? this.mod.shakeScale : 1.0;
   }
 
   reset() {
@@ -283,6 +409,7 @@ export class Vfx4399 {
     this.shakeOffset = { x: 0, y: 0 };
     this.lastEventSeq = -1;
     this.lastTick = -1;
+    this.lastEffectTick = -1;
     this.lastRound = -1;
     this.prevAlive.clear();
     this.prevTankPos.clear();
@@ -292,6 +419,8 @@ export class Vfx4399 {
     this.prevProjectiles = [];
     this.prevCrates = [];
     this.prevMines = [];
+    this._latestToroStates = [];
+    this._hasLatestToroSnap = false;
   }
 
   _hitWall(snap, x, y) {
@@ -312,16 +441,10 @@ export class Vfx4399 {
     return false;
   }
 
-  _pushCloud(x, y, vx, vy, unit, colorHex, alpha, style) {
-    const cap = this.crowdMode ? MAX_CLOUDS_CROWD : MAX_CLOUDS;
-    if (this.clouds.length >= cap) return;
-    let radius = (style.diameter * unit) * 0.5;
-    let growth = radius * style.growth;
-    if (style.soft) {
-      const size = 0.48 + Math.random() * 0.73;
-      radius *= size;
-      growth *= size;
-    }
+  _pushCloud(x, y, vx, vy, unit, colorHex, alpha, style, sizeScale = 1.0) {
+    if (this.clouds.length >= MAX_CLOUDS) return;
+    const radius = (style.diameter * unit) * 0.5 * sizeScale;
+    const growth = radius * style.growth;
     this.clouds.push({
       x,
       y,
@@ -333,6 +456,8 @@ export class Vfx4399 {
       alpha,
       fadeBase: style.fadeBase,
       fadeRand: style.fadeRand,
+      curFade: style.fadeBase - Math.random() * style.fadeRand,
+      ageTicks: 0,
       color: colorHex,
       ground: style.ground,
       soft: style.soft,
@@ -340,7 +465,7 @@ export class Vfx4399 {
     });
   }
 
-  _burstClouds(cx, cy, unit, count, style) {
+  _burstClouds(cx, cy, unit, count, style, colorOverride = null) {
     for (let i = 0; i < count; i++) {
       if (this.clouds.length >= MAX_CLOUDS) break;
       const speed = style.ground ? unit : 2.15 * unit;
@@ -354,32 +479,36 @@ export class Vfx4399 {
         const dy = (Math.random() * 2 - 1) * unit;
         px = cx + vx * (1.0 + 3.0 * Math.random()) + dx;
         py = cy + vy * (1.0 + 3.0 * Math.random()) + dy;
-        colorHex = DUST_HEX;
+        colorHex = pickColorOverride(colorOverride, () => DUST_HEX);
       } else {
         const s1 = 1 + Math.floor(Math.random() * 6);
         const s2 = 1 + Math.floor(Math.random() * 6);
         px = cx + vx * s1 + unit * (Math.floor(Math.random() * 2) - 1);
         py = cy + vy * s2 + unit * (Math.floor(Math.random() * 2) - 1);
-        colorHex = randCharcoalHex();
+        colorHex = pickColorOverride(colorOverride, randCharcoalHex);
       }
       const alpha = 48 + Math.floor(Math.random() * 26);
-      this._pushCloud(px, py, vx, vy, unit, colorHex, alpha, style);
+      // Desktop vfx.rs:969-973: soft size jitter ONLY inside burst(), never in snort/toro_exhaust!
+      const sizeScale = style.soft ? 0.48 + Math.random() * 0.73 : 1.0;
+      this._pushCloud(px, py, vx, vy, unit, colorHex, alpha, style, sizeScale);
     }
   }
 
   _poofSmoke(cx, cy, baseVx, baseVy, unit, count, spreadScale, style) {
-    for (let i = 0; i < count; i++) {
+    const poofMod = this.mod?.bulletPoof;
+    const total = this._scaledCount(count, poofMod?.count_scale ?? 1.0);
+    for (let i = 0; i < total; i++) {
       if (this.clouds.length >= MAX_CLOUDS) break;
       const vx = baseVx + spreadScale * (Math.random() * 8.0 - 4.0) * unit;
       const vy = baseVy + spreadScale * (Math.random() * 8.0 - 4.0) * unit;
       const alpha = 10 + Math.floor(Math.random() * 20);
-      this._pushCloud(cx, cy, vx, vy, unit, randCharcoalHex(), alpha, style);
+      const col = pickColorOverride(poofMod?.smoke_color, randCharcoalHex);
+      this._pushCloud(cx, cy, vx, vy, unit, col, alpha, style);
     }
   }
 
   _pushSpark(x, y, vx, vy, radius, colorHex, baseAlpha, lifetime) {
-    const cap = this.crowdMode ? MAX_SPARKS_CROWD : MAX_SPARKS;
-    if (this.sparks.length >= cap) return;
+    if (this.sparks.length >= MAX_SPARKS) return;
     this.sparks.push({
       x,
       y,
@@ -393,12 +522,14 @@ export class Vfx4399 {
     });
   }
 
-  _spawnSparks(cx, cy, owner, unit, count, aiMask, isTeam2v2) {
-    const teamColor = getTeamColors(owner, aiMask, isTeam2v2).vecTurret;
+  _spawnSparks(snap, cx, cy, owner, unit, count, aiMask, isTeam2v2) {
+    const teamColor = resolveTeamColors(snap, owner, aiMask, isTeam2v2).vecTurret;
+    const expMod = this.mod?.explosion;
+    const total = this._scaledCount(count, expMod?.count_scale ?? 1.0);
     const rot = Math.random();
-    for (let i = 0; i < count; i++) {
+    for (let i = 0; i < total; i++) {
       if (this.sparks.length >= MAX_SPARKS) break;
-      const angle = Math.PI * 2 * (rot + (i + Math.random()) / count);
+      const angle = Math.PI * 2 * (rot + (i + Math.random()) / total);
       const hx = Math.cos(angle);
       const hy = Math.sin(angle);
       const spd = (2.1 + Math.random() * 5.8) * unit;
@@ -406,21 +537,47 @@ export class Vfx4399 {
       const rRand = Math.random();
       const isCharcoal = i % 4 === 0;
       const isEmber = !isCharcoal && i % 7 === 0;
+      const defaultCol = isCharcoal ? '#19181B' : isEmber ? '#E7953A' : teamColor;
+      const col = expMod?.spark_color ? pickColorOverride(expMod.spark_color, () => defaultCol) : defaultCol;
       this._pushSpark(
         cx + hx * reach,
         cy + hy * reach,
         hx * spd,
         hy * spd,
         (0.35 + 0.98 * rRand * rRand) * unit,
-        isCharcoal ? '#19181B' : isEmber ? '#E7953A' : teamColor,
+        col,
         isCharcoal ? SPARK_ALPHA_CHARCOAL : isEmber ? SPARK_ALPHA_EMBER : SPARK_ALPHA_TEAM,
         9 + Math.floor(Math.random() * 11)
       );
     }
   }
 
-  _spawnTankDebris(cx, cy, owner, unit, aiMask, isTeam2v2) {
-    const colors = getTeamColors(owner, aiMask, isTeam2v2);
+  _spawnShieldImpactSparks(snap, hitX, hitY, owner, unit, aiMask, isTeam2v2) {
+    const teamCol = resolveTeamColors(snap, owner, aiMask, isTeam2v2).vecTurret;
+    const sparkOverride = this.mod?.shield?.impact_spark_color;
+    const total = this._scaledCount(50);
+    for (let s = 0; s < total; s++) {
+      if (this.sparks.length >= MAX_SPARKS) break;
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 3.0 * (0.5 + 2.0 * Math.random()) * unit;
+      const vx = Math.cos(ang) * spd;
+      const vy = Math.sin(ang) * spd;
+      const col = pickColorOverride(sparkOverride, () => teamCol);
+      this._pushSpark(
+        hitX + vx,
+        hitY + vy,
+        vx,
+        vy,
+        (0.45 + 0.9 * Math.random()) * unit,
+        col,
+        SPARK_ALPHA_TEAM,
+        18
+      );
+    }
+  }
+
+  _spawnTankDebris(snap, cx, cy, owner, unit, aiMask, isTeam2v2) {
+    const colors = resolveTeamColors(snap, owner, aiMask, isTeam2v2);
     for (let i = 0; i < TANK_FRAGMENTS; i++) {
       if (this.debris.length >= MAX_DEBRIS) break;
       const dir = Math.random() * Math.PI * 2;
@@ -461,6 +618,7 @@ export class Vfx4399 {
   }
 
   _spawnMuzzleFlash(cx, cy, angleDeg, unit) {
+    const muzMod = this.mod?.muzzle;
     this.flashes.push({
       x: cx,
       y: cy,
@@ -470,52 +628,181 @@ export class Vfx4399 {
       lifetime: 2.0,
     });
     const dir = localPt(0, 0, angleDeg, unit, 0, -1.5);
-    for (let i = 0; i < 3; i++) {
+    const smokeCount = this._scaledCount(3);
+    for (let i = 0; i < smokeCount; i++) {
       const vx = dir.x + (Math.random() * 2 - 1) * unit;
       const vy = dir.y + (Math.random() * 2 - 1) * unit;
-      this._pushCloud(cx, cy, vx, vy, unit, '#666666', 25, STYLE_MUZZLE_SMOKE);
+      const col = pickColorOverride(muzMod?.smoke_color, () => '#666666');
+      this._pushCloud(cx, cy, vx, vy, unit, col, 25, STYLE_MUZZLE_SMOKE);
     }
   }
 
-  update(dtSec, snap) {
-    const dt = Math.min(0.08, Math.max(0, dtSec));
-    this.timeSec += dt;
-    const dtTicks = dt * 25.0; // Normalized to 25Hz 4399 simulation units
+  _spawnMissileLaunchSmoke(cx, cy, angleDeg, scale, unit) {
+    const launchOrigin = localPt(cx, cy, angleDeg, scale, 0, -2.0 / 16.0);
+    const back = localPt(0, 0, angleDeg, scale, 0, 0.1);
+    const count = this._scaledCount(MISSILE_LAUNCH_CLOUDS);
+    const smokeOverride = this.mod?.muzzle?.smoke_color;
+    for (let i = 0; i < count; i++) {
+      const k = Math.random();
+      const vx = (Math.random() * 2 - 1) * unit + back.x * k;
+      const vy = (Math.random() * 2 - 1) * unit + back.y * k;
+      const col = pickColorOverride(smokeOverride, randLaunchSmokeHex);
+      this._pushCloud(launchOrigin.x, launchOrigin.y, vx, vy, unit, col, 40, STYLE_MISSILE_LAUNCH);
+    }
+  }
 
+  _updateShakeOffset(effectTick) {
+    const scale = this._shakeScale();
+    if (this.shake > 0 && scale > 0) {
+      const shakeRng = hashRng((effectTick ^ 0xb9b3) >>> 0);
+      const amp = this.shake * 0.5 * scale;
+      this.shakeOffset.x = (shakeRng() * 2 - 1) * amp;
+      this.shakeOffset.y = (shakeRng() * 2 - 1) * amp;
+    } else {
+      this.shakeOffset.x = 0;
+      this.shakeOffset.y = 0;
+    }
+  }
+
+  _cacheToroStates(snap) {
+    this._latestToroStates = [];
+    this._hasLatestToroSnap = Boolean(snap && snap.valid);
+    if (!snap || !Array.isArray(snap.equipment)) return;
+    const tanks = Array.isArray(snap.tanks) ? snap.tanks : [];
+    for (const eq of snap.equipment) {
+      const k = String(eq.kind || eq.type || '').toLowerCase();
+      if (k !== 'el_toro' && k !== 'eltoro') continue;
+      const owner = Number(eq.owner) || 0;
+      const t = tanks.find((tk) => Number(tk.id) === owner);
+      this._latestToroStates.push({
+        owner,
+        x: t ? Number(t.x) : NaN,
+        y: t ? Number(t.y) : NaN,
+        phase: String(eq.phase || '').toLowerCase(),
+        ticksLeft: Number(eq.ticks ?? eq.ticks_left ?? 0),
+      });
+    }
+  }
+
+  /**
+   * Consume authoritative SimEvent stream (`snap.events`) once per event_seq.
+   * Returns deduplication sets so snap.explosions and fallback diffing never double-emit.
+   */
+  _consumeSimEvents(snap, unit, aiMask, isTeam2v2) {
+    const handled = {
+      killedVictims: new Set(),
+      detonatedKeys: new Set(),
+      shieldHits: false,
+      weaponFired: false,
+      bulletExpired: false,
+      crates: false,
+      mineSettled: false,
+    };
+    const events = snap?.events;
+    if (!Array.isArray(events)) return handled;
+
+    const scale = Number(snap.scale) || 50;
+    const tanks = Array.isArray(snap.tanks) ? snap.tanks : [];
+
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      if (!ev || !ev.kind) continue;
+      const kind = String(ev.kind).toLowerCase();
+      const x = Number(ev.x) || 0;
+      const y = Number(ev.y) || 0;
+
+      if (kind === 'weapon_fired') {
+        handled.weaponFired = true;
+        const wKey = normalizeWeaponKey(ev.weapon);
+        const angle = Number(ev.angle ?? ev.angle_deg ?? 0);
+        if (wKey === 'homing' || wKey === 'remote') {
+          const ownerTank = tanks.find((t) => Number(t.id) === Number(ev.owner));
+          if (ownerTank) {
+            this._spawnMissileLaunchSmoke(Number(ownerTank.x), Number(ownerTank.y), angle, scale, unit);
+          } else {
+            this._spawnMissileLaunchSmoke(x, y, angle, scale, unit);
+          }
+          this._spawnMuzzleFlash(x, y, angle, unit);
+        } else if (wKey === 'bullet' || wKey === 'frag' || wKey === 'gatling' || wKey === 'laser') {
+          this._spawnMuzzleFlash(x, y, angle, unit);
+        }
+      } else if (kind === 'bullet_expired') {
+        handled.bulletExpired = true;
+        // Inherit previous bullet velocity when available for authentic directional poof drift.
+        let vx = 0;
+        let vy = 0;
+        let bestD = 12.0 * unit;
+        for (let j = 0; j < this.prevBullets.length; j++) {
+          const b = this.prevBullets[j];
+          if (b.owner !== ev.owner) continue;
+          const d = Math.hypot(b.x - x, b.y - y);
+          if (d < bestD) {
+            bestD = d;
+            vx = b.vx;
+            vy = b.vy;
+          }
+        }
+        this._poofSmoke(x, y, vx, vy, unit, BULLET_POOF_CLOUDS, 0.5, STYLE_POOF_SMOKE);
+      } else if (kind === 'crate_spawned') {
+        handled.crates = true;
+        this._burstClouds(x, y, unit, this._scaledCount(CRATE_PUFF_CLOUDS), STYLE_PUFF);
+      } else if (kind === 'crate_landed') {
+        handled.crates = true;
+        this._burstClouds(x, y, unit, this._scaledCount(CRATE_DUST_CLOUDS), STYLE_LANDING);
+      } else if (kind === 'mine_settled') {
+        handled.mineSettled = true;
+        this._burstClouds(x, y, unit, this._scaledCount(CRATE_DUST_CLOUDS / 2), STYLE_LANDING);
+      } else if (kind === 'detonated') {
+        const wKey = normalizeWeaponKey(ev.weapon);
+        const owner = Number(ev.owner) || 0;
+        const detKey = `${owner}|${Math.round(x)}|${Math.round(y)}`;
+        handled.detonatedKeys.add(detKey);
+        this._spawnExplosion(snap, { x, y, owner, kind: wKey || 'frag' }, unit, aiMask, isTeam2v2);
+      } else if (kind === 'shield_hit') {
+        handled.shieldHits = true;
+        this._spawnShieldImpactSparks(snap, x, y, Number(ev.owner) || 0, unit, aiMask, isTeam2v2);
+      } else if (kind === 'kill') {
+        const victim = Number(ev.victim);
+        if (Number.isFinite(victim)) {
+          handled.killedVictims.add(victim);
+          const victimTank = tanks.find((t) => Number(t.id) === victim);
+          const kx = victimTank ? Number(victimTank.x) : x;
+          const ky = victimTank ? Number(victimTank.y) : y;
+          this._spawnExplosion(snap, { x: kx, y: ky, owner: victim, kind: 'tank' }, unit, aiMask, isTeam2v2);
+        }
+      }
+      // Note: `crate_picked` intentionally emits NO extra puff (matches Desktop & original 4399).
+    }
+
+    return handled;
+  }
+
+  update(dtSec, snap, paused = false) {
+    const dt = Math.min(0.08, Math.max(0, Number(dtSec) || 0));
+
+    // Check round/seek resets even while paused or frozen so replay scrubbing stays clean.
     if (snap && snap.valid) {
+      this._cacheToroStates(snap);
       const round = Number(snap.round) || 0;
       const tick = Number(snap.tick) || 0;
       if (this.lastRound !== -1 && (round !== this.lastRound || tick < this.lastTick - 2)) {
         this.reset();
+        this._cacheToroStates(snap);
       }
       this.lastRound = round;
-
-      const unit = (Number(snap.scale) || 50) / 50.0;
-      const aiMask = Number(snap.ai_mask) || 0;
-      const isTeam2v2 = Boolean(snap.team_2v2);
-      this.crowdMode = Array.isArray(snap.tanks) && snap.tanks.length >= 5;
-
-      // Consume discrete explosion events once per event_seq
-      const seq = snap.event_seq;
-      const isNewSeq = seq === undefined || seq === null ? tick !== this.lastTick : seq !== this.lastEventSeq;
-      if (isNewSeq) {
-        if (seq !== undefined && seq !== null) this.lastEventSeq = seq;
-        if (Array.isArray(snap.explosions)) {
-          for (const ex of snap.explosions) {
-            this._spawnExplosion(ex, unit, aiMask, isTeam2v2);
-          }
-        }
-      }
-
-      // Detect per-tick transitions (crate landing/pickup, bullet/gatling poofs, missile launch, exhaust)
-      if (tick !== this.lastTick) {
-        const elapsed = this.lastTick >= 0 ? Math.max(1, tick - this.lastTick) : 0;
-        this.lastTick = tick;
-        this._emitTickTrails(snap, unit, aiMask, isTeam2v2, elapsed);
-      }
     }
 
-    // Advance particles continuously at render refresh rate (60/90/120Hz smooth!)
+    // Strictly freeze all particle physics, animations & camera shake when paused or snap.frozen!
+    const isFrozen = Boolean(paused || snap?.frozen);
+    if (isFrozen) {
+      return;
+    }
+
+    this.timeSec += dt;
+    const dtTicks = dt * 25.0; // Normalized to 25Hz 4399 simulation units
+
+    // 1. Advance existing particles FIRST (matching Desktop vfx.rs:778-793) so newly spawned
+    //    poof clouds (alpha 10..29) and short flashes (lifetime 2) always render their birth frame!
     const damp93 = Math.pow(0.93, dtTicks);
     const damp97 = Math.pow(0.97, dtTicks);
     const damp89 = Math.pow(0.89, dtTicks);
@@ -523,9 +810,15 @@ export class Vfx4399 {
     for (let i = this.clouds.length - 1; i >= 0; i--) {
       const c = this.clouds[i];
       const damp = c.damping === 0.93 ? damp93 : Math.pow(c.damping, dtTicks);
+      const prevIntTick = Math.floor(c.ageTicks);
+      c.ageTicks += dtTicks;
+      const curIntTick = Math.floor(c.ageTicks);
+      // 25Hz tick-paced fade rate re-sampling for identical fade curves at 25/60/120Hz
+      if (curIntTick > prevIntTick) {
+        c.curFade = c.fadeBase - Math.random() * c.fadeRand;
+      }
       c.radius += c.growth * dtTicks;
-      const fadeStep = c.fadeBase - Math.random() * c.fadeRand;
-      c.alpha -= fadeStep * dtTicks;
+      c.alpha -= c.curFade * dtTicks;
       c.x += c.vx * dtTicks;
       c.y += c.vy * dtTicks;
       c.vx *= damp;
@@ -555,17 +848,31 @@ export class Vfx4399 {
           this._pushCloud(d.x, d.y, svx, svy, d.unit, randCharcoalHex(), 30, STYLE_DEBRIS_SMOKE);
         }
 
-        const nx = d.x + d.vx * dtTicks;
-        const ny = d.y + d.vy * dtTicks;
-        const nAngle = d.angle + d.spin * 0.97 * dtTicks;
+        // Swept sub-step corner wall collision (matching Desktop vfx.rs:212-234)
+        const dx = d.vx * dtTicks;
+        const dy = d.vy * dtTicks;
+        const dAngle = d.spin * 0.97 * dtTicks;
+        const nx = d.x + dx;
+        const ny = d.y + dy;
+        const nAngle = d.angle + dAngle;
         let hit = false;
         if (snap && snap.walls && snap.walls.length > 0) {
-          for (let k = 0; k < d.corners.length; k++) {
-            const cp = localPt(nx, ny, nAngle, d.unit, d.corners[k].x, d.corners[k].y);
-            if (this._hitWall(snap, cp.x, cp.y)) {
-              hit = true;
-              break;
+          const travel = Math.hypot(dx, dy) / Math.max(0.01, d.unit);
+          const spinTravel = Math.abs((dAngle * Math.PI) / 180) * 7.0;
+          const steps = Math.max(1, Math.min(32, Math.ceil(2.0 * (travel + spinTravel))));
+          for (let step = 1; step <= steps; step++) {
+            const frac = step / steps;
+            const px = d.x + dx * frac;
+            const py = d.y + dy * frac;
+            const pa = d.angle + dAngle * frac;
+            for (let k = 0; k < d.corners.length; k++) {
+              const cp = localPt(px, py, pa, d.unit, d.corners[k].x, d.corners[k].y);
+              if (this._hitWall(snap, cp.x, cp.y)) {
+                hit = true;
+                break;
+              }
             }
+            if (hit) break;
           }
         }
         if (hit) {
@@ -608,18 +915,98 @@ export class Vfx4399 {
       }
     }
 
-    if (this.shake > 0) {
+    // 2. Consume authoritative SimEvents / explosions & emit new tick trails + update 25Hz shake
+    let activeSimTicks = 0;
+    let shakeChanged = false;
+    let effectTick = this.lastEffectTick >= 0 ? this.lastEffectTick : 0;
+
+    if (snap && snap.valid) {
+      const tick = Number(snap.tick) || 0;
+      effectTick = getEffectTick(snap);
+      const unit = (Number(snap.scale) || 50) / 50.0;
+      const aiMask = Number(snap.ai_mask) || 0;
+      const isTeam2v2 = Boolean(snap.team_2v2);
+
+      const oldShake = this.shake;
+      const hasAuthoritativeEvents = Array.isArray(snap.events);
+      const seq = snap.event_seq;
+      const isNewSeq = seq === undefined || seq === null ? tick !== this.lastTick : seq !== this.lastEventSeq;
+
+      let eventHandled = {
+        killedVictims: new Set(),
+        detonatedKeys: new Set(),
+        shieldHits: false,
+        weaponFired: false,
+        bulletExpired: false,
+        crates: false,
+        mineSettled: false,
+      };
+
+      if (tick !== this.lastTick) {
+        activeSimTicks = this.lastEffectTick >= 0 ? Math.max(0, effectTick - this.lastEffectTick) : 0;
+        if (activeSimTicks === 0 && this.lastTick >= 0 && tick > this.lastTick) {
+          activeSimTicks = tick - this.lastTick;
+        }
+        // Deterministic 25Hz shake decay matching Desktop vfx.rs:789
+        if (activeSimTicks > 0 && this.shake > 0) {
+          this.shake = Math.max(0, this.shake - 0.5 * activeSimTicks);
+        }
+      }
+
+      if (isNewSeq) {
+        if (seq !== undefined && seq !== null) this.lastEventSeq = seq;
+        if (hasAuthoritativeEvents) {
+          eventHandled = this._consumeSimEvents(snap, unit, aiMask, isTeam2v2);
+        }
+        if (Array.isArray(snap.explosions)) {
+          for (const ex of snap.explosions) {
+            const exKind = String(ex.kind || 'tank').toLowerCase();
+            if (exKind.includes('tank') && eventHandled.killedVictims.has(Number(ex.owner))) {
+              continue;
+            }
+            if (exKind.includes('frag') || exKind.includes('mine')) {
+              const detKey = `${Number(ex.owner) || 0}|${Math.round(Number(ex.x) || 0)}|${Math.round(Number(ex.y) || 0)}`;
+              if (eventHandled.detonatedKeys.has(detKey)) continue;
+            }
+            this._spawnExplosion(snap, ex, unit, aiMask, isTeam2v2);
+          }
+        }
+      }
+
+      // Per-tick trails & fallback transitions
+      if (tick !== this.lastTick) {
+        const elapsed = this.lastTick >= 0 ? Math.max(1, tick - this.lastTick) : 0;
+        this.lastTick = tick;
+        this.lastEffectTick = effectTick;
+        this._emitTickTrails(snap, unit, aiMask, isTeam2v2, elapsed, hasAuthoritativeEvents, eventHandled);
+      }
+
+      if (this.shake !== oldShake) {
+        shakeChanged = true;
+      }
+      // Update shake offset ONCE per simulation tick (or new kick) using deterministic hash(effectTick ^ 0xB9B3)
+      if (activeSimTicks > 0 || shakeChanged) {
+        this._updateShakeOffset(effectTick);
+      }
+    } else if (this.shake > 0) {
+      // Fallback decay if no snapshot is active
       this.shake = Math.max(0, this.shake - 0.5 * dtTicks);
-      const amp = this.shake * 0.5;
-      this.shakeOffset.x = (Math.random() * 2 - 1) * amp;
-      this.shakeOffset.y = (Math.random() * 2 - 1) * amp;
-    } else {
-      this.shakeOffset.x = 0;
-      this.shakeOffset.y = 0;
+      if (this.shake <= 0) {
+        this.shakeOffset.x = 0;
+        this.shakeOffset.y = 0;
+      }
     }
   }
 
-  _emitTickTrails(snap, unit, aiMask, isTeam2v2 = false, elapsed = 1) {
+  _emitTickTrails(
+    snap,
+    unit,
+    aiMask,
+    isTeam2v2 = false,
+    elapsed = 1,
+    hasAuthoritativeEvents = false,
+    eventHandled = null
+  ) {
     const scale = Number(snap.scale) || 50;
     const tanks = Array.isArray(snap.tanks) ? snap.tanks : [];
     const killedPositions = [];
@@ -630,19 +1017,21 @@ export class Vfx4399 {
       this.prevAlive.set(t.id, Boolean(t.alive));
       if (wasAlive === true && !t.alive) {
         killedPositions.push({ x: Number(t.x), y: Number(t.y) });
+        const handledByEvent = eventHandled && eventHandled.killedVictims.has(Number(t.id));
         const hasExplicit =
-          Array.isArray(snap.explosions) &&
-          snap.explosions.some((e) => e.owner === t.id && String(e.kind).toLowerCase().includes('tank'));
+          handledByEvent ||
+          (Array.isArray(snap.explosions) &&
+            snap.explosions.some((e) => Number(e.owner) === Number(t.id) && String(e.kind).toLowerCase().includes('tank')));
         if (!hasExplicit) {
-          this._spawnExplosion({ x: t.x, y: t.y, owner: t.id, kind: 'tank' }, unit, aiMask, isTeam2v2);
+          this._spawnExplosion(snap, { x: t.x, y: t.y, owner: t.id, kind: 'tank' }, unit, aiMask, isTeam2v2);
         }
       }
     }
     const nearKill = (x, y) => killedPositions.some((kp) => Math.hypot(x - kp.x, y - kp.y) <= 28.0 * unit);
 
-    // 2. Crate spawn puff, landing dust (20 ground clouds) & pickup puff (10 ground clouds)
+    // 2. Crate spawn puff & landing dust (NO extra pickup puff — matches Desktop & original 4399!)
     const curCrates = Array.isArray(snap.crates) ? snap.crates : [];
-    if (elapsed > 0) {
+    if (elapsed > 0 && !hasAuthoritativeEvents) {
       for (const c of curCrates) {
         const old = this.prevCrates.find(
           (o) => Math.hypot(o.x - c.x, o.y - c.y) < 2.0 * unit && Math.abs((o.angle ?? 0) - (c.angle ?? 0)) < 2
@@ -650,17 +1039,10 @@ export class Vfx4399 {
         const nowLanded = c.landed !== undefined ? Boolean(c.landed) : Number(c.scale) >= 0.96;
         const wasLanded = old ? (old.landed !== undefined ? Boolean(old.landed) : Number(old.scale) >= 0.96) : false;
         if (!old) {
-          this._burstClouds(Number(c.x), Number(c.y), unit, CRATE_PUFF_CLOUDS, STYLE_PUFF);
+          this._burstClouds(Number(c.x), Number(c.y), unit, this._scaledCount(CRATE_PUFF_CLOUDS), STYLE_PUFF);
         }
         if (nowLanded && !wasLanded) {
-          this._burstClouds(Number(c.x), Number(c.y), unit, CRATE_DUST_CLOUDS, STYLE_LANDING);
-        }
-      }
-      // Vanished crates (picked up) -> pickup puff
-      for (const old of this.prevCrates) {
-        const stillThere = curCrates.some((c) => Math.hypot(c.x - old.x, c.y - old.y) < 2.0 * unit);
-        if (!stillThere) {
-          this._burstClouds(Number(old.x), Number(old.y), unit, CRATE_PUFF_CLOUDS, STYLE_PUFF);
+          this._burstClouds(Number(c.x), Number(c.y), unit, this._scaledCount(CRATE_DUST_CLOUDS), STYLE_LANDING);
         }
       }
     }
@@ -672,16 +1054,16 @@ export class Vfx4399 {
       landed: c.landed,
     }));
 
-    // 3. Mine landing dust (10 ground clouds)
+    // 3. Mine landing dust (10 ground clouds) — fallback when snap.events absent
     const curMines = Array.isArray(snap.mines) ? snap.mines : [];
-    if (elapsed > 0) {
+    if (elapsed > 0 && !hasAuthoritativeEvents) {
       for (const m of curMines) {
         if (!m.settled) continue;
         const wasSettled = this.prevMines.some(
           (o) => o.owner === m.owner && Math.hypot(o.x - m.x, o.y - m.y) <= 4.0 * unit && o.settled
         );
         if (!wasSettled) {
-          this._burstClouds(Number(m.x), Number(m.y), unit, CRATE_DUST_CLOUDS / 2, STYLE_LANDING);
+          this._burstClouds(Number(m.x), Number(m.y), unit, this._scaledCount(CRATE_DUST_CLOUDS / 2), STYLE_LANDING);
         }
       }
     }
@@ -692,9 +1074,9 @@ export class Vfx4399 {
       settled: Boolean(m.settled),
     }));
 
-    // 4. Bullet expiry poofs (20 crisp clouds) + newly fired bullet 8-point muzzle flashes
+    // 4. Standard bullet expiry poofs & muzzle flashes (fallback when snap.events absent)
     const curBullets = Array.isArray(snap.bullets) ? snap.bullets : [];
-    if (elapsed > 0) {
+    if (elapsed > 0 && !hasAuthoritativeEvents) {
       const matchedCur = new Array(curBullets.length).fill(false);
       if (this.prevBullets.length > 0) {
         for (const old of this.prevBullets) {
@@ -717,7 +1099,6 @@ export class Vfx4399 {
           }
         }
       }
-      // Newly fired bullets -> 8-point #FFAE39 muzzle star + 3 muzzle smoke clouds (Desktop vfx.rs L1218-1298)
       for (let i = 0; i < curBullets.length; i++) {
         if (matchedCur[i]) continue;
         const b = curBullets[i];
@@ -744,7 +1125,7 @@ export class Vfx4399 {
       };
     });
 
-    // 4.5. Newly fired lasers -> 8-point muzzle flash star + smoke (Desktop vfx.rs L1300-1312)
+    // 4.5. Newly fired lasers -> muzzle flash (fallback when snap.events absent)
     const curLasers = Array.isArray(snap.lasers) ? snap.lasers : [];
     const curLaserOwners = new Set();
     for (const beam of curLasers) {
@@ -752,7 +1133,7 @@ export class Vfx4399 {
       const pts = Array.isArray(beam.points) ? beam.points : [];
       if (pts.length === 0) continue;
       curLaserOwners.add(owner);
-      if (elapsed > 0 && !this.prevLaserOwners.has(owner)) {
+      if (elapsed > 0 && !hasAuthoritativeEvents && !this.prevLaserOwners.has(owner)) {
         const ownerTank = tanks.find((t) => t.id === owner);
         const first = pt(pts[0]);
         if (ownerTank && first) {
@@ -762,52 +1143,81 @@ export class Vfx4399 {
     }
     this.prevLaserOwners = curLaserOwners;
 
-    // 5. Special projectiles: missile launch smoke (15 clouds), frag/gatling muzzle flashes,
-    //    5-cloud missile exhaust with 50% target tint, gatling/homing ember sparks, gatling poofs
+    // 5. Special projectiles:
+    //    - Fallback launch smoke & muzzle flashes when snap.events absent
+    //    - Expired Homing & RC Missile poof smoke (20 POOF_SMOKE clouds, Desktop vfx.rs:1030-1063!)
+    //    - Expired Gatling round poof smoke (10 GATLING_POOF clouds)
+    //    - Continuous Gatling & Homing tail sparks + 5-cloud missile exhaust
     const curProjs = Array.isArray(snap.projectiles) ? snap.projectiles : [];
     if (elapsed > 0) {
-      // Match previous non-fragment projectiles to detect newly fired frag/gatling/missiles
-      const matchedPrevProj = new Array(this.prevProjectiles.length).fill(false);
-      for (const p of curProjs) {
-        const kind = normalizeProjectileKey(p.kind);
-        if (kind === 'fragment') continue;
-        const px = Number(p.x);
-        const py = Number(p.y);
-        const pvx = p.vx !== undefined ? Number(p.vx) : px - (p.px !== undefined ? Number(p.px) : px);
-        const pvy = p.vy !== undefined ? Number(p.vy) : py - (p.py !== undefined ? Number(p.py) : py);
-        const spd = Math.hypot(pvx, pvy) || 4.8 * unit;
-        let foundPrev = -1;
-        let bestErr = Infinity;
-        for (let j = 0; j < this.prevProjectiles.length; j++) {
-          const old = this.prevProjectiles[j];
-          if (matchedPrevProj[j] || old.owner !== p.owner || old.kind !== kind) continue;
-          const reach = Math.max(spd, Math.hypot(old.vx, old.vy)) * elapsed + 2.0 * unit;
-          const d = Math.hypot(px - old.x, py - old.y);
-          if (d <= reach && d < bestErr) {
-            bestErr = d;
-            foundPrev = j;
-          }
-        }
-        if (foundPrev >= 0) {
-          matchedPrevProj[foundPrev] = true;
-          continue;
-        }
-        // Newly fired special projectile!
-        const ownerTank = tanks.find((t) => t.id === p.owner && t.alive);
-        if (!ownerTank) continue;
-        const muzzle = localPt(Number(ownerTank.x), Number(ownerTank.y), Number(ownerTank.angle), scale, 0, -4.5 / 16.0);
-        if (Math.hypot(px - muzzle.x, py - muzzle.y) <= (spd + 2.5 * unit) * elapsed) {
-          if (kind === 'homing' || kind === 'remote') {
-            const launchOrigin = localPt(Number(ownerTank.x), Number(ownerTank.y), Number(ownerTank.angle), scale, 0, -2.0 / 16.0);
-            const back = localPt(0, 0, Number(ownerTank.angle), scale, 0, 0.1);
-            for (let i = 0; i < MISSILE_LAUNCH_CLOUDS; i++) {
-              const k = Math.random();
-              const vx = (Math.random() * 2 - 1) * unit + back.x * k;
-              const vy = (Math.random() * 2 - 1) * unit + back.y * k;
-              this._pushCloud(launchOrigin.x, launchOrigin.y, vx, vy, unit, randLaunchSmokeHex(), 40, STYLE_MISSILE_LAUNCH);
+      if (!hasAuthoritativeEvents) {
+        const matchedPrevProj = new Array(this.prevProjectiles.length).fill(false);
+        for (const p of curProjs) {
+          const kind = normalizeProjectileKey(p.kind);
+          if (kind === 'fragment') continue;
+          const px = Number(p.x);
+          const py = Number(p.y);
+          const pvx = p.vx !== undefined ? Number(p.vx) : px - (p.px !== undefined ? Number(p.px) : px);
+          const pvy = p.vy !== undefined ? Number(p.vy) : py - (p.py !== undefined ? Number(p.py) : py);
+          const spd = Math.hypot(pvx, pvy) || 4.8 * unit;
+          let foundPrev = -1;
+          let bestErr = Infinity;
+          for (let j = 0; j < this.prevProjectiles.length; j++) {
+            const old = this.prevProjectiles[j];
+            if (matchedPrevProj[j] || old.owner !== p.owner || old.kind !== kind) continue;
+            const reach = Math.max(spd, Math.hypot(old.vx, old.vy)) * elapsed + 2.0 * unit;
+            const d = Math.hypot(px - old.x, py - old.y);
+            if (d <= reach && d < bestErr) {
+              bestErr = d;
+              foundPrev = j;
             }
           }
-          this._spawnMuzzleFlash(muzzle.x, muzzle.y, Number(ownerTank.angle), unit);
+          if (foundPrev >= 0) {
+            matchedPrevProj[foundPrev] = true;
+            continue;
+          }
+          const ownerTank = tanks.find((t) => t.id === p.owner && t.alive);
+          if (!ownerTank) continue;
+          const muzzle = localPt(Number(ownerTank.x), Number(ownerTank.y), Number(ownerTank.angle), scale, 0, -4.5 / 16.0);
+          if (Math.hypot(px - muzzle.x, py - muzzle.y) <= (spd + 2.5 * unit) * elapsed) {
+            if (kind === 'homing' || kind === 'remote') {
+              this._spawnMissileLaunchSmoke(Number(ownerTank.x), Number(ownerTank.y), Number(ownerTank.angle), scale, unit);
+            }
+            this._spawnMuzzleFlash(muzzle.x, muzzle.y, Number(ownerTank.angle), unit);
+          }
+        }
+      }
+
+      // Expired Homing & RC Missiles (Desktop vfx.rs:1030-1063):
+      // If vanished without killing a tank -> 20 POOF_SMOKE clouds (spread 0.5, inheriting velocity)!
+      // If vanished with a tank kill -> missile impact explosion (if not already emitted via snap.explosions).
+      for (const old of this.prevProjectiles) {
+        if (old.kind !== 'homing' && old.kind !== 'remote') continue;
+        const stillPresent = curProjs.some(
+          (p) => Number(p.owner) === Number(old.owner) && normalizeProjectileKey(p.kind) === old.kind
+        );
+        if (stillPresent) continue;
+        if (killedPositions.length > 0) {
+          const alreadyExploded =
+            Array.isArray(snap.explosions) &&
+            snap.explosions.some((e) => {
+              const ek = String(e.kind || '').toLowerCase();
+              return (
+                (ek.includes('missile') || ek.includes('homing') || ek.includes('remote')) &&
+                Number(e.owner) === Number(old.owner)
+              );
+            });
+          if (!alreadyExploded) {
+            this._spawnExplosion(
+              snap,
+              { x: old.x, y: old.y, owner: old.owner, kind: old.kind },
+              unit,
+              aiMask,
+              isTeam2v2
+            );
+          }
+        } else {
+          this._poofSmoke(old.x, old.y, old.vx, old.vy, unit, BULLET_POOF_CLOUDS, 0.5, STYLE_POOF_SMOKE);
         }
       }
 
@@ -847,7 +1257,7 @@ export class Vfx4399 {
       const pvy = proj.vy !== undefined ? Number(proj.vy) : py - (proj.py !== undefined ? Number(proj.py) : py);
       const tail = localPt(px, py, Number(proj.angle) || 0, unit, 0, reach);
       const useTeam = isMissile && tickNum % 2 === 0;
-      const col = useTeam ? getTeamColors(proj.owner, aiMask, isTeam2v2).vecTurret : '#E7953A';
+      const col = useTeam ? resolveTeamColors(snap, proj.owner, aiMask, isTeam2v2).vecTurret : '#E7953A';
       const baseAlpha = useTeam ? SPARK_ALPHA_TEAM : SPARK_ALPHA_EMBER;
       this._pushSpark(
         tail.x + (Math.random() * 2 - 1) * 0.75 * unit,
@@ -862,8 +1272,7 @@ export class Vfx4399 {
     }
 
     // Continuous 5-cloud missile exhaust with 50% target color tint (Desktop vfx.rs L1356-1391)
-    const missileSmokeCount = this.crowdMode ? 3 : MISSILE_SMOKE_CLOUDS;
-    const cloudCap = this.crowdMode ? MAX_CLOUDS_CROWD : MAX_CLOUDS;
+    const missileSmokeCount = this._scaledCount(MISSILE_SMOKE_CLOUDS);
     for (const proj of curProjs) {
       const kind = normalizeProjectileKey(proj.kind);
       if (kind !== 'homing' && kind !== 'remote') continue;
@@ -873,7 +1282,7 @@ export class Vfx4399 {
       const pvy = proj.vy !== undefined ? Number(proj.vy) : py - (proj.py !== undefined ? Number(proj.py) : py);
       const backwards = localPt(0, 0, Number(proj.angle) || 0, unit, 0, 8.0);
       for (let m = 0; m < missileSmokeCount; m++) {
-        if (this.clouds.length >= cloudCap) break;
+        if (this.clouds.length >= MAX_CLOUDS) break;
         const targetTint =
           kind === 'homing' &&
           proj.locked &&
@@ -881,7 +1290,7 @@ export class Vfx4399 {
           proj.target !== undefined &&
           Math.random() > 0.5;
         const colorHex = targetTint
-          ? getTeamColors(proj.target, aiMask, isTeam2v2).vecTurret
+          ? resolveTeamColors(snap, proj.target, aiMask, isTeam2v2).vecTurret
           : randLaunchSmokeHex();
         this._pushCloud(
           px + backwards.x + (Math.random() * 2 - 1) * 2.5 * unit,
@@ -911,7 +1320,8 @@ export class Vfx4399 {
       };
     });
 
-    // 6. El Toro snorts (15/tick), dual-layer running exhaust, horn deflection sparks, AND tank tread dust + kicked pebbles
+    // 6. El Toro snorts (15/tick), dual-layer running exhaust, horn deflection sparks,
+    //    fallback shield impact sparks (50 sparks!), AND tank tread dust + kicked pebbles
     const toroByOwner = new Map();
     const curToroImpacts = new Map();
     if (Array.isArray(snap.equipment)) {
@@ -937,8 +1347,9 @@ export class Vfx4399 {
               hitPos = localPt(Number(ownerTank.x), Number(ownerTank.y), Number(ownerTank.angle), unit, 0, -10.5);
             }
             if (hitPos) {
-              const teamCol = getTeamColors(owner, aiMask, isTeam2v2).vecTurret;
-              for (let s = 0; s < 10 * hitsNow; s++) {
+              const teamCol = resolveTeamColors(snap, owner, aiMask, isTeam2v2).vecTurret;
+              const sparkCount = this._scaledCount(10 * hitsNow);
+              for (let s = 0; s < sparkCount; s++) {
                 const ang = Math.random() * Math.PI * 2;
                 const spd = (0.5 + Math.random()) * 2.5 * unit;
                 const vx = Math.cos(ang) * spd;
@@ -956,11 +1367,10 @@ export class Vfx4399 {
               }
             }
           }
-        } else if (k === 'shield' && elapsed > 0) {
-          // Desktop vfx.rs L1475-1503: 50 team-colored diamond sparks on shield impact (age === 0)
+        } else if (k === 'shield' && elapsed > 0 && !hasAuthoritativeEvents) {
+          // Fallback when snap.events absent: full 50 team-colored diamond sparks on shield impact (age === 0)
           const owner = Number(eq.owner) || 0;
           const rawImpacts = Array.isArray(eq.impacts) ? eq.impacts : [];
-          const teamCol = getTeamColors(owner, aiMask, isTeam2v2).vecTurret;
           for (const imp of rawImpacts) {
             if (!imp) continue;
             const age = Array.isArray(imp) ? Number(imp[2]) : Number(imp.age);
@@ -971,28 +1381,22 @@ export class Vfx4399 {
             const hitY = Array.isArray(imp)
               ? Number(imp[1])
               : Number(eq.y ?? 0) + Number(imp.dy ?? imp.offset?.[1] ?? 0);
-            const shieldSparkCount = this.crowdMode ? 20 : 50;
-            for (let s = 0; s < shieldSparkCount; s++) {
-              const ang = Math.random() * Math.PI * 2;
-              const spd = 3.0 * (0.5 + 2.0 * Math.random()) * unit;
-              const vx = Math.cos(ang) * spd;
-              const vy = Math.sin(ang) * spd;
-              this._pushSpark(
-                hitX + vx,
-                hitY + vy,
-                vx,
-                vy,
-                (0.45 + 0.9 * Math.random()) * unit,
-                teamCol,
-                SPARK_ALPHA_TEAM,
-                18
-              );
-            }
+            this._spawnShieldImpactSparks(snap, hitX, hitY, owner, unit, aiMask, isTeam2v2);
           }
         }
       }
     }
     this.prevToroImpacts = curToroImpacts;
+
+    const toroMod = this.mod?.toro;
+    const toroOuterHex = Array.isArray(toroMod?.exhaust_color)
+      ? (isColorString(toroMod.exhaust_color[0]) ? toroMod.exhaust_color[0] : '#7898B5')
+      : isColorString(toroMod?.exhaust_color)
+        ? toroMod.exhaust_color
+        : '#7898B5';
+    const toroInnerHex = Array.isArray(toroMod?.exhaust_color) && isColorString(toroMod.exhaust_color[1])
+      ? toroMod.exhaust_color[1]
+      : '#FFFFFF';
 
     for (const t of tanks) {
       if (!t.alive) {
@@ -1007,7 +1411,7 @@ export class Vfx4399 {
       const ticksLeft = toro ? Number(toro.ticks ?? toro.ticks_left ?? 0) : 0;
 
       if (toro && (phaseStr.includes('run') || phaseStr.includes('rush') || phaseStr.includes('dash') || phaseStr.includes('active'))) {
-        // Desktop vfx.rs L1593-1620: dual-layer steel-blue #7898B5 + white running exhaust
+        // Desktop vfx.rs L1593-1620: dual-layer steel-blue #7898B5 (7.0) + white (3.6) running exhaust
         const strong = ticksLeft % 3 === 0;
         const alpha = strong ? 66 : 30;
         for (const side of [-1, 1]) {
@@ -1015,15 +1419,15 @@ export class Vfx4399 {
           const v0 = localPt(0, 0, ang, unit, side, 4.8);
           const vx = v0.x + (Math.random() * 2 - 1) * 0.7 * unit;
           const vy = v0.y + (Math.random() * 2 - 1) * 0.7 * unit;
-          this._pushCloud(p0.x, p0.y, vx, vy, unit, '#7898B5', alpha, STYLE_TORO_EXHAUST);
-          this._pushCloud(p0.x, p0.y, vx, vy, unit, '#FFFFFF', alpha, { ...STYLE_TORO_EXHAUST, diameter: 3.6 });
+          this._pushCloud(p0.x, p0.y, vx, vy, unit, toroOuterHex, alpha, STYLE_TORO_EXHAUST);
+          this._pushCloud(p0.x, p0.y, vx, vy, unit, toroInnerHex, alpha, { ...STYLE_TORO_EXHAUST, diameter: 3.6 });
         }
         this.prevTankPos.set(t.id, { x: tx, y: ty });
         continue;
       }
 
       if (toro && phaseStr.includes('charg') && ticksLeft > ELTORO_CHARGE_TIME - TORO_SNORT_TICKS) {
-        // Desktop vfx.rs L1410-1420 & L1571-1591: 15 soft snort clouds per tick for first 5 charging ticks
+        // Desktop vfx.rs L1410-1420 & L1571-1591: 15 soft snort clouds (exact diameter 6.0) for first 5 charging ticks
         let snortCenter = localPt(tx, ty, ang, unit, 0, -10.5);
         if (Array.isArray(toro.horns) && toro.horns.length === 2) {
           const h0 = pt(toro.horns[0]);
@@ -1031,7 +1435,8 @@ export class Vfx4399 {
           if (h0 && h1) snortCenter = { x: (h0.x + h1.x) * 0.5, y: (h0.y + h1.y) * 0.5 };
         }
         const snortTurnDeg = (0.9 * 180) / Math.PI;
-        for (let s = 0; s < TORO_SNORTS; s++) {
+        const snortCount = this._scaledCount(TORO_SNORTS);
+        for (let s = 0; s < snortCount; s++) {
           const side = Math.random() > 0.5 ? 1 : -1;
           const pos = localPt(snortCenter.x, snortCenter.y, ang, unit, 3.125 * side, 3.125);
           const dir = localPt(0, 0, ang - snortTurnDeg * side, unit, 5.0 * side, 0);
@@ -1043,6 +1448,7 @@ export class Vfx4399 {
       }
 
       // Desktop vfx.rs L1423-1432 & L1539-1569: moving tank tread dust + 70% kicked-up #4D4D4D stone pebbles
+      // Gentle mobile safety valve ONLY if clouds exceed 600 (never slashes 5-8P matches prematurely).
       const prevPos = this.prevTankPos.get(t.id);
       if (elapsed > 0 && prevPos) {
         const mx = tx - prevPos.x;
@@ -1051,9 +1457,8 @@ export class Vfx4399 {
         if (mLen > 0.05 * unit && mLen < 18 * unit) {
           const bx = (-3.0 * unit * mx) / mLen;
           const by = (-3.0 * unit * my) / mLen;
-          if (!this.crowdMode || ((tickNum + t.id) & 1) === 0) {
-            const sides = this.crowdMode ? [(tickNum + t.id) & 2 ? 1 : -1] : [-1, 1];
-            for (const side of sides) {
+          if (this.clouds.length < SOFT_AMBIENT_CLOUD_LIMIT) {
+            for (const side of [-1, 1]) {
               const p0 = localPt(tx, ty, ang, unit, side * 6.0, 9.0);
               this._pushCloud(
                 p0.x,
@@ -1067,7 +1472,7 @@ export class Vfx4399 {
               );
             }
           }
-          if (Math.random() > (this.crowdMode ? 0.65 : 0.3)) {
+          if (Math.random() > 0.3) {
             const pvx = bx * (5 / 3) + (Math.random() * 2 - 1) * unit;
             const pvy = by * (5 / 3) + (Math.random() * 2 - 1) * unit;
             const sideJitter = (Math.random() - 0.5) * 4.0;
@@ -1119,11 +1524,13 @@ export class Vfx4399 {
     }
   }
 
-  _spawnExplosion(ex, unit, aiMask, isTeam2v2 = false) {
+  _spawnExplosion(snap, ex, unit, aiMask, isTeam2v2 = false) {
     const x = Number(ex.x) || 0;
     const y = Number(ex.y) || 0;
     const owner = Number(ex.owner) || 0;
     const kind = String(ex.kind || 'tank').toLowerCase();
+    const expMod = this.mod?.explosion;
+    const expCountScale = expMod?.count_scale ?? 1.0;
 
     if (kind.includes('gatling')) {
       this._poofSmoke(x, y, 0, 0, unit, GATLING_POOF_CLOUDS, 0.25, STYLE_GATLING_POOF);
@@ -1136,12 +1543,12 @@ export class Vfx4399 {
     }
 
     if (kind.includes('crate_land') || kind.includes('landing')) {
-      this._burstClouds(x, y, unit, CRATE_DUST_CLOUDS, STYLE_LANDING);
+      this._burstClouds(x, y, unit, this._scaledCount(CRATE_DUST_CLOUDS), STYLE_LANDING);
       return;
     }
 
     if (kind.includes('crate')) {
-      this._burstClouds(x, y, unit, CRATE_PUFF_CLOUDS, STYLE_PUFF);
+      this._burstClouds(x, y, unit, this._scaledCount(CRATE_PUFF_CLOUDS), STYLE_PUFF);
       return;
     }
 
@@ -1150,31 +1557,77 @@ export class Vfx4399 {
     const isMissile = kind.includes('missile') || kind.includes('homing') || kind.includes('remote');
 
     if (isTank) {
-      this._burstClouds(x, y, unit, TANK_SMOKE_CLOUDS, STYLE_EXPLOSION);
-      this._spawnTankDebris(x, y, owner, unit, aiMask, isTeam2v2);
+      this._burstClouds(
+        x,
+        y,
+        unit,
+        this._scaledCount(TANK_SMOKE_CLOUDS, expCountScale),
+        STYLE_EXPLOSION,
+        expMod?.smoke_colors
+      );
+      this._spawnTankDebris(snap, x, y, owner, unit, aiMask, isTeam2v2);
       this.shake = Math.min(8.0, this.shake + 7.0);
     } else if (isFragOrMine) {
-      this._burstClouds(x, y, unit, FRAG_SMOKE_CLOUDS, STYLE_FRAG_SMOKE);
-      this._spawnSparks(x, y, owner, unit, 40, aiMask, isTeam2v2);
+      this._burstClouds(
+        x,
+        y,
+        unit,
+        this._scaledCount(FRAG_SMOKE_CLOUDS, expCountScale),
+        STYLE_FRAG_SMOKE,
+        expMod?.smoke_colors
+      );
+      this._spawnSparks(snap, x, y, owner, unit, 40, aiMask, isTeam2v2);
       this.flashes.push({ x, y, muzzleAngle: null, radius: 5.2 * unit, age: 0, lifetime: 3.0 });
       this.shake = Math.min(8.0, this.shake + 7.0);
     } else if (isMissile) {
-      this._burstClouds(x, y, unit, MISSILE_IMPACT_CLOUDS, STYLE_FRAG_SMOKE);
-      this._spawnSparks(x, y, owner, unit, 16, aiMask, isTeam2v2);
+      this._burstClouds(
+        x,
+        y,
+        unit,
+        this._scaledCount(MISSILE_IMPACT_CLOUDS, expCountScale),
+        STYLE_FRAG_SMOKE,
+        expMod?.smoke_colors
+      );
+      this._spawnSparks(snap, x, y, owner, unit, 16, aiMask, isTeam2v2);
       this.flashes.push({ x, y, muzzleAngle: null, radius: 5.2 * unit, age: 0, lifetime: 3.0 });
       this.shake = Math.min(8.0, this.shake + 7.0);
     } else {
-      this._burstClouds(x, y, unit, FRAG_SMOKE_CLOUDS, STYLE_FRAG_SMOKE);
-      this._spawnSparks(x, y, owner, unit, 12, aiMask, isTeam2v2);
+      this._burstClouds(
+        x,
+        y,
+        unit,
+        this._scaledCount(FRAG_SMOKE_CLOUDS, expCountScale),
+        STYLE_FRAG_SMOKE,
+        expMod?.smoke_colors
+      );
+      this._spawnSparks(snap, x, y, owner, unit, 12, aiMask, isTeam2v2);
       this.flashes.push({ x, y, muzzleAngle: null, radius: 5.2 * unit, age: 0, lifetime: 3.0 });
       this.shake = Math.min(8.0, this.shake + 3.0);
     }
   }
 
-  getShakePixels(viewScale) {
+  /**
+   * Deterministic physical-pixel camera shake matching Desktop vfx.rs:850-856.
+   */
+  getShakePhysicalPixels(viewScale, dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1) {
+    const effDpr = Math.max(0.5, Number(dpr) || 1);
+    const physScale = viewScale * effDpr;
     return {
-      x: Math.round(this.shakeOffset.x * viewScale),
-      y: Math.round(this.shakeOffset.y * viewScale),
+      x: Math.round(this.shakeOffset.x * physScale),
+      y: Math.round(this.shakeOffset.y * physScale),
+    };
+  }
+
+  /**
+   * Logical CSS-pixel camera shake derived cleanly from snapped physical pixels (phys / dpr),
+   * eliminating sub-pixel drift between cached arena bitmap and entity draw layers.
+   */
+  getShakePixels(viewScale, dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1) {
+    const effDpr = Math.max(0.5, Number(dpr) || 1);
+    const phys = this.getShakePhysicalPixels(viewScale, effDpr);
+    return {
+      x: phys.x / effDpr,
+      y: phys.y / effDpr,
     };
   }
 
@@ -1186,7 +1639,6 @@ export class Vfx4399 {
     this._drawClouds(ctx, ox, oy, viewScale, false);
 
     // Authentic 4-point velocity-aligned diamond sparks with motion tails (Desktop vfx.rs L1717-1752)
-    // Fast path: zero ctx.save/restore, zero atan2, zero hexToRgba string churn per spark.
     if (this.sparks.length > 0) {
       ctx.save();
       ctx.lineCap = 'butt';
@@ -1259,6 +1711,7 @@ export class Vfx4399 {
     }
 
     // Authentic 8-point #FFAE39 oriented muzzle flash stars + white core (Desktop vfx.rs L1766-1789)
+    const muzzleStarCol = isColorString(this.mod?.muzzle?.flash_color) ? this.mod.muzzle.flash_color : '#FFAE39';
     for (const fl of this.flashes) {
       if (fl.muzzleAngle === null || fl.muzzleAngle === undefined) continue;
       const progress = Math.min(1, fl.age / fl.lifetime);
@@ -1281,7 +1734,7 @@ export class Vfx4399 {
       ctx.lineTo(-0.66 * sr, 0.1 * sr);
       ctx.lineTo(-0.24 * sr, -0.4 * sr);
       ctx.closePath();
-      ctx.fillStyle = '#FFAE39';
+      ctx.fillStyle = muzzleStarCol;
       ctx.fill();
       ctx.beginPath();
       ctx.arc(0, 0, 0.35 * sr, 0, Math.PI * 2);
@@ -1351,6 +1804,12 @@ export class Vfx4399 {
   }
 
   drawBlastFlashes(ctx, ox, oy, viewScale) {
+    const rawCols = this.mod?.explosion?.flash_colors;
+    const f0 = Array.isArray(rawCols) && isColorString(rawCols[0]) ? rawCols[0] : '#FFFFFF';
+    const f1 = Array.isArray(rawCols) && isColorString(rawCols[1]) ? rawCols[1] : '#FFEDCC';
+    const f2 = Array.isArray(rawCols) && isColorString(rawCols[2]) ? rawCols[2] : '#FFBD79';
+    const f3 = Array.isArray(rawCols) && isColorString(rawCols[3]) ? rawCols[3] : '#EE6540';
+
     for (const fl of this.flashes) {
       if (fl.muzzleAngle !== null && fl.muzzleAngle !== undefined) continue;
       const progress = Math.min(1, fl.age / fl.lifetime);
@@ -1361,11 +1820,11 @@ export class Vfx4399 {
       const sr = fl.radius * (1 + progress) * viewScale;
       ctx.save();
       const grad = ctx.createRadialGradient(sx, sy, 0, sx, sy, sr);
-      grad.addColorStop(0.0, `rgba(255,255,255,${alpha.toFixed(3)})`);
-      grad.addColorStop(0.22, `rgba(255,237,204,${alpha.toFixed(3)})`);
-      grad.addColorStop(0.45, `rgba(255,189,121,${(alpha * 0.5).toFixed(3)})`);
-      grad.addColorStop(0.69, `rgba(238,101,64,${(alpha * 0.2).toFixed(3)})`);
-      grad.addColorStop(1.0, 'rgba(238,101,64,0)');
+      grad.addColorStop(0.0, hexToRgba(f0, alpha));
+      grad.addColorStop(0.22, hexToRgba(f1, alpha));
+      grad.addColorStop(0.45, hexToRgba(f2, alpha * 0.5));
+      grad.addColorStop(0.69, hexToRgba(f3, alpha * 0.2));
+      grad.addColorStop(1.0, hexToRgba(f3, 0));
       ctx.fillStyle = grad;
       ctx.beginPath();
       ctx.arc(sx, sy, sr, 0, Math.PI * 2);
@@ -1375,21 +1834,25 @@ export class Vfx4399 {
   }
 
   /**
-   * Dotted laser aimer flicker matching Desktop render/vfx.rs aimers() with smooth muzzle interpolation.
+   * Dotted laser aimer flicker matching Desktop render/vfx.rs aimers() with smooth muzzle interpolation
+   * and effect_tick seeding (cleanly frozen on round-end freeze frames!).
    */
   drawAimers(ctx, snap, ox, oy, viewScale, tankPoses = null) {
     if (!Array.isArray(snap.aimers) || snap.aimers.length === 0) return;
     const unit = (Number(snap.scale) || 50) / 50.0;
     const aiMask = Number(snap.ai_mask) || 0;
     const isTeam2v2 = Boolean(snap.team_2v2);
-    const tick = Number(snap.tick) || 0;
+    const tick = getEffectTick(snap);
     const tanks = Array.isArray(snap.tanks) ? snap.tanks : [];
+    const laserMod = this.mod?.laser;
+    const wScale = Number.isFinite(Number(laserMod?.width_scale)) && Number(laserMod?.width_scale) > 0
+      ? Number(laserMod.width_scale)
+      : 1.0;
 
     for (const aim of snap.aimers) {
       const pts = Array.isArray(aim.points) ? aim.points.map(pt).filter(Boolean) : [];
       if (pts.length < 2) continue;
       const owner = Number(aim.owner) || 0;
-      // Anchor pts[0] to interpolated tank muzzle (Desktop vfx.rs L2041-2055)
       if (tankPoses && tankPoses.has(owner)) {
         const tank = tanks.find((t) => t.id === owner);
         const pose = tankPoses.get(owner);
@@ -1399,7 +1862,12 @@ export class Vfx4399 {
           pts[0] = localPt(pose.x, pose.y, pose.angle - Number(tank.angle), 1.0, offX, offY);
         }
       }
-      const color = getTeamColors(owner, aiMask, isTeam2v2).vecTurret;
+      const coreColor = isColorString(laserMod?.core_color)
+        ? laserMod.core_color
+        : resolveTeamColors(snap, owner, aiMask, isTeam2v2).vecTurret;
+      const glowStroke = isColorString(laserMod?.glow_color)
+        ? hexToRgba(laserMod.glow_color, 0.45)
+        : 'rgba(0,0,0,0.36)';
       const rand = hashRng((tick * 2654435761) ^ (owner * 1013904223));
 
       const stride = 2.0 * unit;
@@ -1449,12 +1917,12 @@ export class Vfx4399 {
         if (segments >= 100) break;
       }
 
-      ctx.strokeStyle = 'rgba(0,0,0,0.36)';
-      ctx.lineWidth = Math.max(2.3, 2.7 * unit) * viewScale;
+      ctx.strokeStyle = glowStroke;
+      ctx.lineWidth = Math.max(2.3, 2.7 * unit) * wScale * viewScale;
       ctx.stroke();
 
-      ctx.strokeStyle = color;
-      ctx.lineWidth = Math.max(1.5, 1.75 * unit) * viewScale;
+      ctx.strokeStyle = coreColor;
+      ctx.lineWidth = Math.max(1.5, 1.75 * unit) * wScale * viewScale;
       ctx.stroke();
       ctx.restore();
     }
@@ -1468,12 +1936,21 @@ export class Vfx4399 {
     const unit = (Number(snap.scale) || 50) / 50.0;
     const aiMask = Number(snap.ai_mask) || 0;
     const isTeam2v2 = Boolean(snap.team_2v2);
+    const laserMod = this.mod?.laser;
+    const wScale = Number.isFinite(Number(laserMod?.width_scale)) && Number(laserMod?.width_scale) > 0
+      ? Number(laserMod.width_scale)
+      : 1.0;
 
     for (const beam of snap.lasers) {
       const pts = Array.isArray(beam.points) ? beam.points.map(pt).filter(Boolean) : [];
       if (pts.length < 2) continue;
       const owner = Number(beam.owner) || 0;
-      const color = getTeamColors(owner, aiMask, isTeam2v2).vecTurret;
+      const coreColor = isColorString(laserMod?.core_color)
+        ? laserMod.core_color
+        : resolveTeamColors(snap, owner, aiMask, isTeam2v2).vecTurret;
+      const glowStroke = isColorString(laserMod?.glow_color)
+        ? hexToRgba(laserMod.glow_color, 0.45)
+        : 'rgba(0,0,0,0.298)'; // 76 / 255
 
       ctx.save();
       ctx.lineCap = 'round';
@@ -1486,19 +1963,20 @@ export class Vfx4399 {
         else ctx.lineTo(sx, sy);
       }
 
-      ctx.strokeStyle = 'rgba(0,0,0,0.298)'; // 76 / 255
-      ctx.lineWidth = Math.max(2.6, 3.2 * unit) * viewScale;
+      ctx.strokeStyle = glowStroke;
+      ctx.lineWidth = Math.max(2.6, 3.2 * unit) * wScale * viewScale;
       ctx.stroke();
 
-      ctx.strokeStyle = color;
-      ctx.lineWidth = Math.max(1.8, 2.2 * unit) * viewScale;
+      ctx.strokeStyle = coreColor;
+      ctx.lineWidth = Math.max(1.8, 2.2 * unit) * wScale * viewScale;
       ctx.stroke();
       ctx.restore();
     }
   }
 
-  _getDeathRayWaveTile(rgbHex) {
-    let tile = this.deathRayTileCache.get(rgbHex);
+  _getDeathRayWaveTile(coreHex, waveHex) {
+    const key = `${coreHex}|${waveHex}`;
+    let tile = this.deathRayTileCache.get(key);
     if (tile) return tile;
     if (this.deathRayTileCache.size > 32) this.deathRayTileCache.clear();
     tile = document.createElement('canvas');
@@ -1506,34 +1984,35 @@ export class Vfx4399 {
     tile.height = 2;
     const tctx = tile.getContext('2d');
     const grad = tctx.createLinearGradient(0, 0, 64, 0);
-    const a = (235 / 255).toFixed(3);
-    grad.addColorStop(0.0, `rgba(255,255,255,${a})`);
-    grad.addColorStop(0.5, hexToRgba(rgbHex, 235 / 255));
-    grad.addColorStop(1.0, `rgba(255,255,255,${a})`);
+    grad.addColorStop(0.0, hexToRgba(coreHex, 235 / 255));
+    grad.addColorStop(0.5, hexToRgba(waveHex, 235 / 255));
+    grad.addColorStop(1.0, hexToRgba(coreHex, 235 / 255));
     tctx.fillStyle = grad;
     tctx.fillRect(0, 0, 64, 2);
-    this.deathRayTileCache.set(rgbHex, tile);
+    this.deathRayTileCache.set(key, tile);
     return tile;
   }
 
   /**
    * 100% Authentic 4399 Flash Death Ray ("死线" — exact port of Desktop render/vfx.rs L2403-2550
-   * & DefineSprite_215_deathRay.as L230-413):
-   *   - Warmup: blazing core orb + pulsing hollow shock ring + 3..7 growing convergence lightning spokes
-   *   - Active: outer glow + #252333 dark contour + team base + DUAL COUNTER-SCROLLING repeating
-   *     WHITE <-> energy linear gradients (width & 0.5*width) + 8-segment jagged wall lightning!
+   * & DefineSprite_215_deathRay.as L230-413), seeded with effect_tick for crisp freeze-frame parity.
    */
   drawDeathRays(ctx, snap, ox, oy, viewScale, alpha = 0) {
     if (!Array.isArray(snap.death_rays) || snap.death_rays.length === 0) return;
     const unit = (Number(snap.scale) || 50) / 50.0;
     const aiMask = Number(snap.ai_mask) || 0;
     const isTeam2v2 = Boolean(snap.team_2v2);
-    const tick = Number(snap.tick) || 0;
+    const tick = getEffectTick(snap);
     const walls = Array.isArray(snap.walls) ? snap.walls : [];
+    const drMod = this.mod?.deathRay;
+    const coreHex = isColorString(drMod?.core_color) ? drMod.core_color : '#FFFFFF';
+    const effAlpha = snap.frozen ? 0 : alpha;
 
     for (const ray of snap.death_rays) {
       const owner = Number(ray.owner) || 0;
-      const rgb = getTeamColors(owner, aiMask, isTeam2v2).energy;
+      const teamRgb = resolveTeamColors(snap, owner, aiMask, isTeam2v2).energy;
+      const rgb = isColorString(drMod?.wave_color) ? drMod.wave_color : teamRgb;
+      const boltRgb = isColorString(drMod?.lightning_color) ? drMod.lightning_color : rgb;
       const originPt = pt(ray.origin) || (Array.isArray(ray.points) && pt(ray.points[0]));
       if (!originPt) continue;
       const sx0 = ox + originPt.x * viewScale;
@@ -1564,10 +2043,9 @@ export class Vfx4399 {
         const outer = baseR * (1.45 + 0.45 * pulse);
 
         ctx.save();
-        // Core blazing orb
         const coreGrad = ctx.createRadialGradient(sx0, sy0, 0, sx0, sy0, outer);
-        coreGrad.addColorStop(0.0, 'rgba(255,255,255,1)');
-        coreGrad.addColorStop(0.38, `rgba(255,255,255,${(245 / 255).toFixed(3)})`);
+        coreGrad.addColorStop(0.0, hexToRgba(coreHex, 1));
+        coreGrad.addColorStop(0.38, hexToRgba(coreHex, 245 / 255));
         coreGrad.addColorStop(0.60, hexToRgba(rgb, 235 / 255));
         coreGrad.addColorStop(0.82, hexToRgba(rgb, 130 / 255));
         coreGrad.addColorStop(1.0, hexToRgba(rgb, 0));
@@ -1576,12 +2054,11 @@ export class Vfx4399 {
         ctx.arc(sx0, sy0, outer, 0, Math.PI * 2);
         ctx.fill();
 
-        // Pulsing hollow charge shock ring (exact Desktop vfx.rs L2433-2443)
         const ringAlpha = clamp(((150 + 95 * chargeProgress) * (1.0 - 0.35 * pulse)) / 100, 0, 1);
         const ringR = baseR * (1.1 + 0.85 * (1.0 - pulse));
         const ringGrad = ctx.createRadialGradient(sx0, sy0, 0, sx0, sy0, ringR);
-        ringGrad.addColorStop(0.0, 'rgba(255,255,255,0)');
-        ringGrad.addColorStop(0.64, `rgba(255,255,255,${ringAlpha.toFixed(3)})`);
+        ringGrad.addColorStop(0.0, hexToRgba(coreHex, 0));
+        ringGrad.addColorStop(0.64, hexToRgba(coreHex, ringAlpha));
         ringGrad.addColorStop(0.80, hexToRgba(rgb, ringAlpha * 0.5));
         ringGrad.addColorStop(1.0, hexToRgba(rgb, 0));
         ctx.fillStyle = ringGrad;
@@ -1589,7 +2066,6 @@ export class Vfx4399 {
         ctx.arc(sx0, sy0, ringR, 0, Math.PI * 2);
         ctx.fill();
 
-        // Growing convergence lightning spokes (3 -> 7 spokes as charge builds)
         if (warmupLeft > 0) {
           const rand = hashRng((tick * 977) ^ (owner * 31337) ^ 0xc4a89e11);
           const spokeCount = 3 + Math.floor(chargeProgress * 4);
@@ -1604,10 +2080,10 @@ export class Vfx4399 {
             ctx.moveTo(sx0 + Math.cos(a) * reach, sy0 + Math.sin(a) * reach);
             ctx.lineTo(sx0 + Math.cos(midA) * midR, sy0 + Math.sin(midA) * midR);
             ctx.lineTo(sx0, sy0);
-            ctx.strokeStyle = hexToRgba(rgb, 175 / 255);
+            ctx.strokeStyle = hexToRgba(boltRgb, 175 / 255);
             ctx.lineWidth = Math.max(1.1, 1.35 * unit) * viewScale;
             ctx.stroke();
-            ctx.strokeStyle = `rgba(255,255,255,${(220 / 255).toFixed(3)})`;
+            ctx.strokeStyle = hexToRgba(coreHex, 220 / 255);
             ctx.lineWidth = Math.max(0.55, 0.65 * unit) * viewScale;
             ctx.stroke();
           }
@@ -1625,7 +2101,7 @@ export class Vfx4399 {
       }
       if (pts.length < 2) continue;
 
-      const smoothActive = Math.max(0, activeLeft - alpha);
+      const smoothActive = Math.max(0, activeLeft - effAlpha);
       const widthWorld = thickness * (1.0 + 0.14 * Math.sin(smoothActive * 1.7));
       const width = widthWorld * viewScale;
 
@@ -1640,7 +2116,6 @@ export class Vfx4399 {
         else ctx.lineTo(px, py);
       }
 
-      // Outer aura + dark #252333 Flash contour + solid team energy base (Desktop vfx.rs L2474-2476)
       ctx.strokeStyle = hexToRgba(rgb, 65 / 255);
       ctx.lineWidth = (widthWorld + 2.8 * unit) * viewScale;
       ctx.stroke();
@@ -1653,12 +2128,11 @@ export class Vfx4399 {
       ctx.lineWidth = width;
       ctx.stroke();
 
-      // Dual Counter-Scrolling WHITE <-> rgb Repeating Linear Gradient Waves (Desktop vfx.rs L2483-2511)
       const dx = pts[1].x - pts[0].x;
       const dy = pts[1].y - pts[0].y;
       const segLen = Math.hypot(dx, dy);
       if (segLen <= 1e-6) {
-        ctx.strokeStyle = '#FFFFFF';
+        ctx.strokeStyle = coreHex;
         ctx.lineWidth = width * 0.5;
         ctx.stroke();
       } else {
@@ -1666,7 +2140,7 @@ export class Vfx4399 {
         const hy = dy / segLen;
         const periodPx = Math.max(8, 55.0 * unit * viewScale);
         const scrollPx = smoothActive * 5.5 * unit * viewScale;
-        const tile = this._getDeathRayWaveTile(rgb);
+        const tile = this._getDeathRayWaveTile(coreHex, rgb);
         const canPatternMatrix = typeof DOMMatrix === 'function';
 
         for (const [dir, strokeW] of [
@@ -1690,7 +2164,6 @@ export class Vfx4399 {
               continue;
             }
           }
-          // Fallback multi-stop linear gradient spanning the beam if DOMMatrix unavailable
           const totalPx = Math.max(periodPx, segLen * viewScale);
           const reps = Math.max(1, Math.min(24, Math.ceil(totalPx / periodPx)));
           const gradLen = reps * periodPx;
@@ -1698,14 +2171,12 @@ export class Vfx4399 {
           const g0x = sx0 - hx * phaseFrac;
           const g0y = sy0 - hy * phaseFrac;
           const g = ctx.createLinearGradient(g0x, g0y, g0x + hx * gradLen, g0y + hy * gradLen);
-          const aStr = (235 / 255).toFixed(3);
           for (let r = 0; r < reps; r++) {
             const t0 = r / reps;
             const tm = (r + 0.5) / reps;
-            const t1 = (r + 1) / reps;
-            g.addColorStop(clamp(t0, 0, 1), `rgba(255,255,255,${aStr})`);
+            g.addColorStop(clamp(t0, 0, 1), hexToRgba(coreHex, 235 / 255));
             g.addColorStop(clamp(tm, 0, 1), hexToRgba(rgb, 235 / 255));
-            if (r === reps - 1) g.addColorStop(1, `rgba(255,255,255,${aStr})`);
+            if (r === reps - 1) g.addColorStop(1, hexToRgba(coreHex, 235 / 255));
           }
           ctx.strokeStyle = g;
           ctx.lineWidth = strokeW;
@@ -1713,7 +2184,7 @@ export class Vfx4399 {
         }
       }
 
-      // 8-Segment Wall-Piercing Jagged Lightning Arcs (Desktop vfx.rs L2513-2548)
+      // 8-Segment Wall-Piercing Jagged Lightning Arcs (seeded with effect_tick!)
       if (activeLeft > 0 && walls.length > 0) {
         const arcRand = hashRng((tick * 1337) ^ (owner * 7919) ^ 0xd3a74a1c);
         for (let i = 0; i < pts.length - 1; i++) {
@@ -1732,10 +2203,10 @@ export class Vfx4399 {
                 cy += (arcRand() * 10 - 5) * unit * viewScale;
                 ctx.lineTo(cx, cy);
               }
-              ctx.strokeStyle = hexToRgba(rgb, 175 / 255);
+              ctx.strokeStyle = hexToRgba(boltRgb, 175 / 255);
               ctx.lineWidth = Math.max(1.2, 1.5 * unit) * viewScale;
               ctx.stroke();
-              ctx.strokeStyle = `rgba(255,255,255,${(215 / 255).toFixed(3)})`;
+              ctx.strokeStyle = hexToRgba(coreHex, 215 / 255);
               ctx.lineWidth = Math.max(0.65, 0.75 * unit) * viewScale;
               ctx.stroke();
             }
@@ -1746,14 +2217,6 @@ export class Vfx4399 {
     }
   }
 
-  /**
-   * 100% Authentic 4399 Flash Shield (strictly aligned with Desktop render/vfx.rs shields(),
-   * bake_shield_base_radius(), bake_shield_wave_radius(), and draw_shield_hex_grid()):
-   *   1. Hit-only jittering hexagonal ripple grid (age < 12)
-   *   2. Translucent team-tinted disc (0.0..0.88: 130/255, 0.98: 115/255, 1.0: 0)
-   *   3. Expanding white internal energy wave cropped at 0.62 * radius (peak 0.08 + 0.34*phase, alpha 148/255)
-   *   4. 3-layer bright directional shockwave arc (#FFF1DE / #FFFFFF / #FFFFFF)
-   */
   _getShieldBaseSprite(tintHex) {
     let canvas = this.shieldBaseCache.get(tintHex);
     if (canvas) return canvas;
@@ -1810,7 +2273,8 @@ export class Vfx4399 {
     const unit = (Number(snap.scale) || 50) / 50.0;
     const aiMask = Number(snap.ai_mask) || 0;
     const isTeam2v2 = Boolean(snap.team_2v2);
-    const tick = Number(snap.tick) || 0;
+    const tick = getEffectTick(snap);
+    const shMod = this.mod?.shield;
 
     for (const eq of snap.equipment) {
       const kind = String(eq.kind || eq.type || '').toLowerCase();
@@ -1826,9 +2290,10 @@ export class Vfx4399 {
       const sr = radius * viewScale;
       if (sr < 1.0) continue;
 
-      const colors = getTeamColors(owner, aiMask, isTeam2v2);
-      // Exact Desktop TankColors.turret (#E61919 / #19D919 / #1A53FF / #666666), NOT neon raw RGB!
-      const tint = colors.vecTurret;
+      const colors = resolveTeamColors(snap, owner, aiMask, isTeam2v2);
+      const tint = isColorString(shMod?.tint_override) ? shMod.tint_override : colors.vecTurret;
+      const hexTint = isColorString(shMod?.hex_color) ? shMod.hex_color : tint;
+      const hexStroke = isColorString(shMod?.hex_color) ? shMod.hex_color : '#FFFFFF';
       const impactsLeft = eq.impacts_left !== undefined ? Number(eq.impacts_left) : 2;
       const strength = impactsLeft === 0 ? 0.62 : 1.0;
       const phaseIdx = Math.floor(Number(eq.wave_phase ?? eq.age) || 0);
@@ -1854,12 +2319,26 @@ export class Vfx4399 {
 
       ctx.save();
 
-      // 1. Hit-only jittering hexagonal ripple grid (drawn before translucent disc like Desktop)
+      // 1. Hit-only jittering hexagonal ripple grid in WORLD SPACE (never slides during camera shake!)
       if (activeImpacts.length > 0) {
-        this._drawShieldHexGrid(ctx, sx, sy, sr, unit * viewScale, tint, strength, tick, activeImpacts, viewScale);
+        this._drawShieldHexGrid(
+          ctx,
+          ox,
+          oy,
+          cx,
+          cy,
+          radius,
+          unit,
+          viewScale,
+          hexTint,
+          hexStroke,
+          strength,
+          tick,
+          activeImpacts
+        );
       }
 
-      // 2 & 3. Baked offscreen shield base disc & expanding internal wave (0 radial gradients/frame!)
+      // 2 & 3. Baked offscreen shield base disc & expanding internal wave
       const drawR = sr * (SHIELD_SPRITE_SIZE * 0.5 / SHIELD_SPRITE_RADIUS);
       const baseSpr = this._getShieldBaseSprite(tint);
       const waveSpr = this._getShieldWaveSprite(phaseIdx);
@@ -1896,20 +2375,24 @@ export class Vfx4399 {
     }
   }
 
-  _drawShieldHexGrid(ctx, sx, sy, sr, pxUnit, tint, strength, tick, activeImpacts, viewScale) {
-    const hexSize = 13.5 * pxUnit;
-    if (hexSize <= 1.2 || sr <= 2.0) return;
+  /**
+   * World-space hex lattice (matching Desktop render/vfx.rs:2264-2343).
+   * Lattice coordinates are anchored to arena world space before ox/oy shake translation.
+   */
+  _drawShieldHexGrid(ctx, ox, oy, cx, cy, radius, unit, viewScale, fillHex, strokeHex, strength, tick, activeImpacts) {
+    const hexSize = 13.5 * unit;
+    if (hexSize <= 1.0 || radius <= 2.0) return;
     const rowStep = hexSize * 0.85;
-    const minRow = Math.floor((sy - sr) / rowStep) - 1;
-    const maxRow = Math.ceil((sy + sr) / rowStep) + 1;
-    const minCol = Math.floor((sx - sr) / hexSize) - 1;
-    const maxCol = Math.ceil((sx + sr) / hexSize) + 1;
+    const minRow = Math.floor((cy - radius) / rowStep) - 1;
+    const maxRow = Math.ceil((cy + radius) / rowStep) + 1;
+    const minCol = Math.floor((cx - radius) / hexSize) - 1;
+    const maxCol = Math.ceil((cx + radius) / hexSize) + 1;
 
     const baseFillAlpha = (34 / 255) * strength;
     const baseStrokeAlpha = (52 / 255) * strength;
     const jitterRng = hashRng((tick * 0x9e3779b1) ^ 0x5e1ed6e0);
 
-    ctx.lineWidth = Math.max(0.75, 0.9 * pxUnit);
+    ctx.lineWidth = Math.max(0.75, 0.9 * unit) * viewScale;
     ctx.lineJoin = 'round';
     for (let row = minRow; row <= maxRow; row++) {
       const odd = ((row % 2) + 2) % 2 === 1;
@@ -1917,17 +2400,17 @@ export class Vfx4399 {
       const hy = row * rowStep;
       for (let col = minCol; col <= maxCol; col++) {
         const hx = col * hexSize + rowOff;
-        const dist = Math.hypot(hx - sx, hy - sy);
-        if (dist >= sr) continue;
-        const edgeScale = clamp((sr - dist) / (hexSize * 0.55), 0, 1);
+        const dist = Math.hypot(hx - cx, hy - cy);
+        if (dist >= radius) continue;
+        const edgeScale = clamp((radius - dist) / (hexSize * 0.55), 0, 1);
         const half = hexSize * 0.5 * edgeScale;
         if (half < 1.0) continue;
 
         let shake = 0;
         for (const imp of activeImpacts) {
           const age = Number(imp.age) || 0;
-          const hitX = sx + imp.dx * viewScale;
-          const hitY = sy + imp.dy * viewScale;
+          const hitX = cx + imp.dx;
+          const hitY = cy + imp.dy;
           const waveDist = Math.hypot(hx - hitX, hy - hitY);
           const waveFront = age * hexSize * 0.65;
           if (Math.abs(waveDist - waveFront) < hexSize * 0.9) {
@@ -1936,22 +2419,24 @@ export class Vfx4399 {
         }
         if (shake <= 0) continue;
 
-        const jx = shake * (jitterRng() - 0.5) * pxUnit;
-        const jy = shake * (jitterRng() - 0.5) * pxUnit;
+        const jx = shake * (jitterRng() - 0.5) * unit;
+        const jy = shake * (jitterRng() - 0.5) * unit;
         const ripple = clamp(shake / 5.0, 0, 1);
 
         ctx.beginPath();
         for (let k = 0; k < 6; k++) {
           const a = (k / 6) * Math.PI * 2;
-          const px = hx + jx + Math.sin(a) * half;
-          const py = hy + jy + Math.cos(a) * half;
+          const wx = hx + jx + Math.sin(a) * half;
+          const wy = hy + jy + Math.cos(a) * half;
+          const px = ox + wx * viewScale;
+          const py = oy + wy * viewScale;
           if (k === 0) ctx.moveTo(px, py);
           else ctx.lineTo(px, py);
         }
         ctx.closePath();
-        ctx.fillStyle = hexToRgba(tint, baseFillAlpha * ripple);
+        ctx.fillStyle = hexToRgba(fillHex, baseFillAlpha * ripple);
         ctx.fill();
-        ctx.strokeStyle = `rgba(255,255,255,${(baseStrokeAlpha * ripple).toFixed(3)})`;
+        ctx.strokeStyle = hexToRgba(strokeHex, baseStrokeAlpha * ripple);
         ctx.stroke();
       }
     }
@@ -1990,13 +2475,14 @@ export class Vfx4399 {
   }
 
   /**
-   * El Toro charging horn highlight + beveled metallic horn ghost trails (Desktop vfx.rs L2371-2401).
+   * El Toro beveled metallic horn ghost trails (Desktop vfx.rs L2369-2399).
    */
   drawToroTrails(ctx, snap, ox, oy, viewScale) {
     if (!Array.isArray(snap.toro_trails) || snap.toro_trails.length === 0) return;
     const unit = (Number(snap.scale) || 50) / 50.0;
     const aiMask = Number(snap.ai_mask) || 0;
     const isTeam2v2 = Boolean(snap.team_2v2);
+    const trailOverride = this.mod?.toro?.trail_color;
 
     for (let i = snap.toro_trails.length - 1; i >= 0; i--) {
       const tr = snap.toro_trails[i];
@@ -2008,7 +2494,9 @@ export class Vfx4399 {
             : 0;
       if (alpha <= 0.01) continue;
       const owner = Number(tr.owner) || 0;
-      const rgb = getTeamColors(owner, aiMask, isTeam2v2).energy;
+      const rgb = isColorString(trailOverride)
+        ? trailOverride
+        : resolveTeamColors(snap, owner, aiMask, isTeam2v2).energy;
 
       const corners = Array.isArray(tr.corners) ? tr.corners.map(pt).filter(Boolean) : [];
       if (corners.length === 4) {
@@ -2055,17 +2543,52 @@ export class Vfx4399 {
     }
   }
 
-  drawToroHighlight(ctx, ox, oy, x, y, angleDeg, unit, viewScale) {
-    const pulse = 0.22 + 0.34 * Math.abs(Math.sin(this.timeSec * 24));
+  /**
+   * El Toro charging horn glow (Desktop vfx.rs:2345-2367):
+   * - ONLY renders during `charging` phase (`phaseStr.includes('charg')`), NEVER during `running` dash!
+   * - Exact `1.6 * unit` radius and `ticks_left`-driven pulse `(48 + |sin(ticksLeft * 1.1)| * 84) / 255`.
+   */
+  drawToroHighlight(ctx, ox, oy, x, y, angleDeg, unit, viewScale, toroEq = null) {
+    let ticksLeft = null;
+    if (toroEq && typeof toroEq === 'object') {
+      const phaseStr = String(toroEq.phase || '').toLowerCase();
+      if (!phaseStr.includes('charg')) return;
+      ticksLeft = Number(toroEq.ticks ?? toroEq.ticks_left ?? 0);
+    } else if (typeof toroEq === 'string') {
+      if (!toroEq.toLowerCase().includes('charg')) return;
+    } else if (this._hasLatestToroSnap) {
+      // Backward-compatible guard for callers (like web/app.js) that don't pass toroEq:
+      // match nearest Toro tank from latest snapshot and block drawing unless phase is charging!
+      let best = null;
+      let bestDist = 24.0 * unit;
+      for (let i = 0; i < this._latestToroStates.length; i++) {
+        const st = this._latestToroStates[i];
+        if (!Number.isFinite(st.x) || !Number.isFinite(st.y)) continue;
+        const d = Math.hypot(st.x - x, st.y - y);
+        if (d < bestDist) {
+          bestDist = d;
+          best = st;
+        }
+      }
+      if (!best || !best.phase.includes('charg')) {
+        return;
+      }
+      ticksLeft = best.ticksLeft;
+    }
+
+    const effectiveTicks = ticksLeft !== null ? ticksLeft : this.timeSec * 25.0;
+    const alpha01 = (48 + Math.floor(Math.abs(Math.sin(effectiveTicks * 1.1)) * 84)) / 255;
+    const glowHex = isColorString(this.mod?.toro?.horn_glow_color) ? this.mod.toro.horn_glow_color : '#FFFFFF';
+    const r = 1.6 * unit * viewScale;
+
     for (const side of [-1, 1]) {
       const tip = localPt(x, y, angleDeg, unit, side * 4.1, -12.2);
       const sx = ox + tip.x * viewScale;
       const sy = oy + tip.y * viewScale;
-      const r = 1.9 * unit * viewScale;
       const grad = ctx.createRadialGradient(sx, sy, 0, sx, sy, r);
-      grad.addColorStop(0, `rgba(255,255,255,${pulse.toFixed(3)})`);
-      grad.addColorStop(0.5, `rgba(255,255,255,${(pulse * 0.5).toFixed(3)})`);
-      grad.addColorStop(1, 'rgba(255,255,255,0)');
+      grad.addColorStop(0.0, hexToRgba(glowHex, alpha01));
+      grad.addColorStop(0.45, hexToRgba(glowHex, alpha01 * 0.5));
+      grad.addColorStop(1.0, hexToRgba(glowHex, 0));
       ctx.fillStyle = grad;
       ctx.beginPath();
       ctx.arc(sx, sy, r, 0, Math.PI * 2);
@@ -2074,7 +2597,7 @@ export class Vfx4399 {
   }
 
   /**
-   * 90-degree 3-band radial radar wave cone for RC Missile (Desktop vfx.rs L2552-2635 & DefineSprite_266_rCSignal.as).
+   * 90-degree 3-band radial radar wave cone for RC Missile (Desktop vfx.rs L2550-2633 & DefineSprite_266_rCSignal.as).
    */
   drawRemoteWaves(ctx, snap, ox, oy, viewScale, tankPoses, alpha = 0) {
     if (!Array.isArray(snap.remote_signals) || snap.remote_signals.length === 0) return;
@@ -2086,7 +2609,7 @@ export class Vfx4399 {
 
     for (const sig of snap.remote_signals) {
       const owner = Number(sig.owner) || 0;
-      const rgb = getTeamColors(owner, aiMask, isTeam2v2).energy;
+      const rgb = resolveTeamColors(snap, owner, aiMask, isTeam2v2).energy;
       const pose = tankPoses.get(owner);
       const ownerTank = tanks.find((t) => t.id === owner);
       let fromX = Number(sig.x ?? sig.source?.[0] ?? 0);
@@ -2163,8 +2686,9 @@ export class Vfx4399 {
 
   /**
    * Pulsing radial warning ring when a mine has triggered its detonation countdown.
+   * Exact Desktop vfx.rs:2643 alpha: `opacity * (45 + 125 * pulse) / 255`.
    */
-  drawMineWarning(ctx, mine, ox, oy, unit, aiMask, viewScale, isTeam2v2 = false) {
+  drawMineWarning(ctx, mine, ox, oy, unit, aiMask, viewScale, isTeam2v2 = false, teamId = null, slotName = undefined) {
     const countdown = mine.countdown ?? mine.detonation_left;
     if (countdown === null || countdown === undefined || countdown < 0) return;
     const opacity = mine.opacity !== undefined ? Number(mine.opacity) : 1.0;
@@ -2172,15 +2696,16 @@ export class Vfx4399 {
 
     const maxTicks = 15;
     const pulse = clamp((maxTicks - Math.min(maxTicks, Number(countdown))) / maxTicks, 0, 1);
-    const rgb = getTeamColors(mine.owner, aiMask, isTeam2v2).energy;
+    const effTeam = teamId !== null && teamId !== undefined ? teamId : (mine.team ?? null);
+    const rgb = getTeamColors(mine.owner, aiMask, isTeam2v2, effTeam, slotName).energy;
     const sx = ox + mine.x * viewScale;
     const sy = oy + mine.y * viewScale;
     const sr = (8 + 4 * pulse) * unit * viewScale;
-    const a = opacity * (0.2 + 0.52 * pulse);
+    const a = opacity * ((45 + 125 * pulse) / 255);
 
     ctx.save();
     const grad = ctx.createRadialGradient(sx, sy, 0, sx, sy, sr);
-    grad.addColorStop(0, hexToRgba(rgb, a * 0.33));
+    grad.addColorStop(0, hexToRgba(rgb, a / 3));
     grad.addColorStop(0.6, hexToRgba(rgb, 0));
     grad.addColorStop(0.84, hexToRgba(rgb, a));
     grad.addColorStop(1, hexToRgba(rgb, 0));
@@ -2190,4 +2715,8 @@ export class Vfx4399 {
     ctx.fill();
     ctx.restore();
   }
+}
+
+if (typeof window !== 'undefined') {
+  window.Vfx4399 = Vfx4399;
 }

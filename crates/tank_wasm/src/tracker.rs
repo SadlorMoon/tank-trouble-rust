@@ -3,19 +3,35 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use tank_core::battle::{FROZEN_TICKS, RESET_TICKS};
 use tank_core::bullet::{BULLET_LIFETIME, BULLET_MUZZLE_OFFSET};
 use tank_core::equipment::ELTOROSPEED;
 use tank_core::special::{
-    DEATHRAYWARMUPTIME, FRAGFRAGMENTS, GATLINGBULLETS, GATLINGSPINSPEED, GATLING_FIRE_INTERVAL,
-    GATLING_SPINDOWN, GATLING_SPREAD_DEG, HOMINGLIFETIME, HOMINGSPEED, MINEDEADLY,
-    MINEDETONATETIME, MINEFRAGMENTS, REMOTELIFETIME,
+    DEATHRAYWARMUPTIME, FRAGFRAGMENTS, GATLINGSPINSPEED, GATLING_SPINDOWN, GATLING_SPREAD_DEG,
+    HOMINGLIFETIME, HOMINGSPEED, MINEDETONATETIME, MINEFRAGMENTS, REMOTELIFETIME,
 };
 use tank_core::{
-    Battle, CrateSnapshot, EquipmentSnapshot, Point, ProjectileKind, ProjectileSnapshot,
-    RenderSnapshot, TankId, TankInput, TankSnapshot, ToroPhase, WeaponKind,
+    Battle, CrateSnapshot, EquipmentSnapshot, KillWeapon, Point, ProjectileKind,
+    ProjectileSnapshot, RenderSnapshot, RoundPhase, SimEvent, TankId, TankInput, TankSnapshot,
+    ToroPhase, WeaponKind,
 };
 
 const POSITION_EPSILON: f64 = 1e-6;
+
+/// Monotonic effect tick matching Desktop `effect_tick(snapshot)` — freezes cleanly
+/// during `RoundPhase::Frozen` and `RoundPhase::Reset`.
+pub fn effect_tick(snapshot: &RenderSnapshot) -> u64 {
+    let frozen_ticks = match snapshot.phase() {
+        RoundPhase::Frozen { ticks_left } => {
+            1u16.saturating_add(FROZEN_TICKS).saturating_sub(ticks_left)
+        }
+        RoundPhase::Reset { ticks_left } => {
+            FROZEN_TICKS.saturating_add(RESET_TICKS).saturating_sub(ticks_left)
+        }
+        _ => 0,
+    };
+    snapshot.tick().saturating_sub(u64::from(frozen_ticks))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExplosionCue {
@@ -43,6 +59,7 @@ pub struct FrameTracker {
     pub event_seq: u64,
     pub sounds: Vec<&'static str>,
     pub explosions: Vec<ExplosionCue>,
+    pub events: Vec<SimEvent>,
     bullet_lifetimes: Vec<u32>,
     bullet_starts: Vec<Point>,
     projectile_starts: Vec<Option<ProjectileSnapshot>>,
@@ -68,6 +85,7 @@ impl FrameTracker {
             event_seq: initial_seq.max(1),
             sounds: Vec::new(),
             explosions: Vec::new(),
+            events: Vec::new(),
             bullet_lifetimes: battle.bullets().iter().map(|b| b.ticks_left()).collect(),
             bullet_starts: Vec::new(),
             projectile_starts: Vec::new(),
@@ -122,12 +140,14 @@ impl FrameTracker {
         }
         self.sounds.clear();
         self.explosions.clear();
+        self.events.clear();
         self.event_seq = self.event_seq.wrapping_add(1).max(1);
     }
 
     pub fn advance(&mut self, battle: &Battle, inputs: &[TankInput]) {
         self.sounds.clear();
         self.explosions.clear();
+        self.events.clear();
 
         if battle.round_number() != self.curr.round_number()
             || self.curr.tick().checked_add(1) != Some(battle.tick())
@@ -158,80 +178,56 @@ impl FrameTracker {
             if !tank.alive || tank.weapon != WeaponKind::Gatling {
                 self.gatling_spin_age[tank.id] = None;
             } else if battle.gatling_state(tank.id).is_some() {
-                let age = self.gatling_spin_age[tank.id].map_or(1, |a| a.saturating_add(1));
-                self.gatling_spin_age[tank.id] = Some(age);
+                if !self.prev.frozen() {
+                    let age = self.gatling_spin_age[tank.id].map_or(1, |a| a.saturating_add(1));
+                    self.gatling_spin_age[tank.id] = Some(age);
+                }
             } else {
                 self.gatling_spin_age[tank.id] = None;
             }
         }
 
         if self.prev.frozen() {
-            self.sync_mine_timers(Some(&self.prev.clone()));
-            self.sync_laser_ages(Some(&self.prev.clone()));
+            let prev_snap = self.prev.clone();
+            self.sync_mine_timers(Some(&prev_snap));
+            self.laser_ages.retain(|&(id, _)| {
+                self.curr.lasers().iter().any(|laser| laser.owner == id)
+            });
             return;
         }
 
-        // 1. Match bullets via lifetime & detect new shots, bounces, expirations
-        let prev_snap = self.prev.clone();
-        self.match_bullets_and_sounds(battle, &prev_snap, &prev_lifetimes);
+        let sim_events = battle.last_events();
+        self.events.extend_from_slice(sim_events);
 
-        // 2. Match projectiles & detect new shots, bounces, detonations, fragments
+        // 1. Apply authoritative SimEvent stream for kills, detonations, weapon fires,
+        //    regular bullet bounces/expirations, shield hits, crates, and mine state transitions.
+        let any_tank_killed = self.apply_sim_events(sim_events);
+
+        // 2. Match bullets via lifetime for smooth client interpolation
+        let prev_snap = self.prev.clone();
+        self.match_bullets(battle, &prev_snap, &prev_lifetimes);
+
+        // 3. Match projectiles for interpolation + special projectile bounces & fragment wall hits
         self.match_projectiles_and_sounds(&prev_snap);
 
-        // 3. Detect tank kills -> explosion cues + sounds
-        let mut any_tank_killed = false;
-        for tank in self.curr.tanks() {
-            if !tank.alive
-                && prev_snap
-                    .tanks()
-                    .iter()
-                    .any(|old| old.id == tank.id && old.alive)
-            {
-                any_tank_killed = true;
-                self.explosions.push(ExplosionCue {
-                    x: tank.pose.position.x,
-                    y: tank.pose.position.y,
-                    owner: tank.id,
-                    kind: "tank",
-                });
-                self.sounds.push("explosion");
-                self.sounds.push("explosion_layer");
-            }
-        }
-
-        // 4. Lasers
-        for laser in self.curr.lasers() {
-            let existed = prev_snap
-                .lasers()
-                .iter()
-                .any(|old| old.owner == laser.owner && old.points.len() == laser.points.len());
-            if laser.points.len() <= 1 && !existed {
-                self.sounds.push("laser");
-            }
-        }
+        // 4. Laser ages
         self.sync_laser_ages(Some(&prev_snap));
 
-        // 5. Gatling sounds
+        // 5. Gatling spinup/motor/spindown sounds
         self.observe_gatling(&prev_snap, inputs);
 
-        // 6. Missiles (homing / remote)
+        // 6. Missiles (homing lock/ping, remote signal, missile kill cue & timeout poof)
         self.observe_missiles(&prev_snap, any_tank_killed);
 
-        // 7. Crates
-        self.observe_crates(&prev_snap);
-
-        // 8. Mines & mine blink timers
+        // 7. Mine stealth-activate/countdown sounds & blink timers
         self.observe_mines(&prev_snap);
         self.sync_mine_timers(Some(&prev_snap));
 
-        // 9. El Toro impacts
+        // 8. El Toro impacts & wall stop
         self.observe_toro(&prev_snap);
 
-        // 10. Death rays
+        // 9. Death ray beam-fire transition
         self.observe_death_rays(&prev_snap);
-
-        // 11. Fragment detonations -> explosion cues
-        self.observe_detonation_explosions(&prev_snap);
 
         // Cap bounces per tick to 2 just like desktop audio.rs
         let mut bounces = 0usize;
@@ -289,11 +285,15 @@ impl FrameTracker {
             .map_or(0, |&(_, age)| age)
     }
 
+    pub fn effect_tick(&self) -> u64 {
+        effect_tick(&self.curr)
+    }
+
     pub fn mine_blink_lit(&self, index: usize) -> bool {
         let Some(Some(started)) = self.mine_blink_started.get(index) else {
             return false;
         };
-        let elapsed = self.curr.tick().saturating_sub(*started) % 20;
+        let elapsed = effect_tick(&self.curr).saturating_sub(*started) % 20;
         elapsed < 10
     }
 
@@ -310,13 +310,14 @@ impl FrameTracker {
                 .iter()
                 .any(|shot| shot.owner == tank.id && shot.kind == kind)
         };
+        let eff_tick = effect_tick(&self.curr);
         let shot_age = self
             .last_shots
             .get(tank.id)
             .copied()
             .flatten()
             .filter(|&(w, _)| w == tank.weapon)
-            .map(|(_, t)| self.curr.tick().saturating_sub(t));
+            .map(|(_, t)| eff_tick.saturating_sub(t));
 
         match tank.weapon {
             WeaponKind::Bullet => match shot_age? {
@@ -382,7 +383,105 @@ impl FrameTracker {
         emit_bounce(&mut self.bounce_variant, &mut self.sounds);
     }
 
-    fn match_bullets_and_sounds(
+    fn apply_sim_events(&mut self, events: &[SimEvent]) -> bool {
+        let tick = effect_tick(&self.curr);
+        let mut any_tank_killed = false;
+        for &ev in events {
+            match ev {
+                SimEvent::Kill { victim, .. } => {
+                    any_tank_killed = true;
+                    if let Some(tank) = self.curr.tanks().get(victim) {
+                        self.explosions.push(ExplosionCue {
+                            x: tank.pose.position.x,
+                            y: tank.pose.position.y,
+                            owner: victim,
+                            kind: "tank",
+                        });
+                    }
+                    self.sounds.push("explosion");
+                    self.sounds.push("explosion_layer");
+                }
+                SimEvent::Detonated {
+                    owner,
+                    weapon,
+                    position,
+                } => {
+                    self.sounds.push("burst");
+                    let kind = match weapon {
+                        KillWeapon::Mine => "mine",
+                        _ => "frag",
+                    };
+                    self.explosions.push(ExplosionCue {
+                        x: position.x,
+                        y: position.y,
+                        owner,
+                        kind,
+                    });
+                }
+                SimEvent::WeaponFired { owner, weapon, .. } => match weapon {
+                    WeaponKind::Bullet => {
+                        self.sounds.push("bullet");
+                        if owner < self.last_shots.len() {
+                            if let Some(t) = self.curr.tanks().get(owner) {
+                                if t.alive && t.weapon == WeaponKind::Bullet {
+                                    self.last_shots[owner] = Some((WeaponKind::Bullet, tick));
+                                }
+                            }
+                        }
+                    }
+                    WeaponKind::Laser => {
+                        self.sounds.push("laser");
+                    }
+                    WeaponKind::Frag => {
+                        self.sounds.push("frag_fire");
+                        if owner < self.last_shots.len() {
+                            self.last_shots[owner] = Some((WeaponKind::Frag, tick));
+                        }
+                    }
+                    WeaponKind::Gatling => {
+                        self.sounds.push("gatling_shot");
+                        if owner < self.last_shots.len() {
+                            self.last_shots[owner] = Some((WeaponKind::Gatling, tick));
+                        }
+                    }
+                    WeaponKind::Homing | WeaponKind::RcMissile => {
+                        self.sounds.push("homing_fire");
+                    }
+                    WeaponKind::DeathRay => {
+                        self.sounds.push("death_ray_charge");
+                    }
+                    WeaponKind::Mine => {
+                        self.sounds.push("bullet");
+                    }
+                },
+                SimEvent::BulletBounced { .. } | SimEvent::ShieldHit { .. } => {
+                    self.emit_bounce_sound();
+                }
+                SimEvent::BulletExpired { .. } => {
+                    self.sounds.push("poof");
+                }
+                SimEvent::CrateSpawned { .. } => {
+                    self.sounds.push("crate_spawn");
+                }
+                SimEvent::CrateLanded { .. } => {
+                    self.sounds.push("crate_land");
+                }
+                SimEvent::CratePicked { .. } => {
+                    self.sounds.push("ui_click");
+                }
+                SimEvent::MineSettled { .. } => {
+                    self.sounds.push("mine_land");
+                }
+                SimEvent::MineArmed { .. } => {
+                    self.sounds.push("mine_arm");
+                }
+                SimEvent::ToroChargeStart { .. } => {}
+            }
+        }
+        any_tank_killed
+    }
+
+    fn match_bullets(
         &mut self,
         battle: &Battle,
         prev: &RenderSnapshot,
@@ -394,7 +493,6 @@ impl FrameTracker {
         for (bullet, view) in battle.bullets().iter().zip(self.curr.bullets()) {
             let lifetime = bullet.ticks_left();
             let mut start = view.position;
-            let mut matched_prev = None;
             if lifetime < BULLET_LIFETIME {
                 let target_prev_life = lifetime + 1;
                 if let Some((idx, old)) = prev
@@ -408,37 +506,13 @@ impl FrameTracker {
                     .map(|((idx, old), _)| (idx, old))
                 {
                     prev_used[idx] = true;
-                    matched_prev = Some(*old);
                     let d = dist(old.position, view.position);
                     if d <= max_step {
                         start = old.position;
                     }
                 }
-            } else {
-                // Brand new bullet fired this tick!
-                self.sounds.push("bullet");
-                if view.owner < self.last_shots.len() {
-                    if let Some(t) = self.curr.tanks().get(view.owner) {
-                        if t.alive && t.weapon == WeaponKind::Bullet {
-                            self.last_shots[view.owner] =
-                                Some((WeaponKind::Bullet, self.curr.tick()));
-                        }
-                    }
-                }
-            }
-            if let Some(old) = matched_prev {
-                if velocity_changed(old.velocity, view.velocity) {
-                    emit_bounce(&mut self.bounce_variant, &mut self.sounds);
-                }
             }
             self.bullet_starts.push(start);
-        }
-
-        // Expired bullets -> poof
-        for (idx, _old) in prev.bullets().iter().enumerate() {
-            if !prev_used[idx] && prev_lifetimes.get(idx).copied() == Some(1) {
-                self.sounds.push("poof");
-            }
         }
     }
 
@@ -485,33 +559,6 @@ impl FrameTracker {
                         });
                     }
                 }
-            } else {
-                // Newly spawned projectile
-                match shot.kind {
-                    ProjectileKind::FragBomb => {
-                        self.sounds.push("frag_fire");
-                        if shot.owner < self.last_shots.len() {
-                            self.last_shots[shot.owner] = Some((WeaponKind::Frag, tick));
-                        }
-                    }
-                    ProjectileKind::Gatling => {
-                        if shot.owner < self.last_shots.len() {
-                            self.last_shots[shot.owner] = Some((WeaponKind::Gatling, tick));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // Frag bomb disappeared -> burst sound
-        for old in prev_proj {
-            if old.kind == ProjectileKind::FragBomb
-                && !curr_proj
-                    .iter()
-                    .any(|s| s.kind == ProjectileKind::FragBomb && s.owner == old.owner)
-            {
-                self.sounds.push("burst");
             }
         }
     }
@@ -545,16 +592,8 @@ impl FrameTracker {
                 } else {
                     let age = tick - ctrl.started;
                     let spin_edge = u64::from(GATLINGSPINSPEED - 1);
-                    let interval = u64::from(GATLING_FIRE_INTERVAL);
                     if age == spin_edge {
                         self.sounds.push("gatling_motor");
-                    } else if age > spin_edge {
-                        let firing_ticks = age - spin_edge;
-                        if firing_ticks <= interval * u64::from(GATLINGBULLETS)
-                            && firing_ticks % interval == 0
-                        {
-                            self.sounds.push("gatling_shot");
-                        }
                     }
                 }
             } else if pulled
@@ -594,7 +633,6 @@ impl FrameTracker {
             let state = self.missiles.entry(key).or_default();
             if old.is_none() {
                 state.start = Some(tick);
-                self.sounds.push("homing_fire");
             }
             if remote {
                 if state
@@ -658,30 +696,6 @@ impl FrameTracker {
         self.missiles.retain(|key, _| active.contains(key));
     }
 
-    fn observe_crates(&mut self, prev: &RenderSnapshot) {
-        for item in self.curr.crates() {
-            match prev
-                .crates()
-                .iter()
-                .find(|old| old.position == item.position && old.angle_deg == item.angle_deg)
-            {
-                None => self.sounds.push("crate_spawn"),
-                Some(old) if !old.landed && item.landed => self.sounds.push("crate_land"),
-                _ => {}
-            }
-        }
-        for old in prev.crates() {
-            if !self
-                .curr
-                .crates()
-                .iter()
-                .any(|item| item.position == old.position && item.angle_deg == old.angle_deg)
-            {
-                self.sounds.push("ui_click");
-            }
-        }
-    }
-
     fn observe_mines(&mut self, prev: &RenderSnapshot) {
         let mut matched = vec![false; self.curr.mines().len()];
         for old in prev.mines() {
@@ -707,25 +721,12 @@ impl FrameTracker {
                 });
             if let Some((i, mine)) = candidate {
                 matched[i] = true;
-                if !old.settled && mine.settled {
-                    self.sounds.push("mine_land");
-                }
                 if old.deadly_delay == 2 && mine.deadly_delay == 1 {
                     self.sounds.push("mine_activate");
-                }
-                if !old.armed && mine.armed {
-                    self.sounds.push("mine_arm");
                 }
                 if old.detonation_left.is_none() && mine.detonation_left.is_some() {
                     self.sounds.push("mine_countdown");
                 }
-            } else if old.detonation_left == Some(1) {
-                self.sounds.push("burst");
-            }
-        }
-        for (i, mine) in self.curr.mines().iter().enumerate() {
-            if !matched[i] && mine.deadly_delay == MINEDEADLY {
-                self.sounds.push("bullet");
             }
         }
     }
@@ -783,46 +784,15 @@ impl FrameTracker {
     fn observe_death_rays(&mut self, prev: &RenderSnapshot) {
         for ray in self.curr.death_rays() {
             let old = prev.death_rays().iter().find(|o| o.owner == ray.owner);
-            if old.is_none() && ray.warmup_left > 0 {
-                self.sounds.push("death_ray_charge");
-            } else if old.is_some_and(|o| o.warmup_left > 0) && ray.warmup_left == 0 {
+            if old.is_some_and(|o| o.warmup_left > 0) && ray.warmup_left == 0 {
                 self.sounds.push("death_ray_fire");
             }
         }
     }
 
-    fn observe_detonation_explosions(&mut self, prev: &RenderSnapshot) {
-        let min_batch = FRAGFRAGMENTS.min(MINEFRAGMENTS);
-        for batch in self.curr.projectiles().chunk_by(|a, b| {
-            a.owner == b.owner && a.kind == b.kind && a.position == b.position
-        }) {
-            let shot = &batch[0];
-            if shot.kind == ProjectileKind::Fragment
-                && batch.len() >= min_batch
-                && !prev.projectiles().iter().any(|old| {
-                    old.kind == shot.kind
-                        && old.owner == shot.owner
-                        && old.position == shot.position
-                })
-            {
-                let from_mine = prev.mines().iter().any(|m| {
-                    m.owner == shot.owner
-                        && m.detonation_left == Some(1)
-                        && dist(m.position, shot.position) <= 2.0
-                });
-                self.explosions.push(ExplosionCue {
-                    x: shot.position.x,
-                    y: shot.position.y,
-                    owner: shot.owner,
-                    kind: if from_mine { "mine" } else { "frag" },
-                });
-            }
-        }
-    }
-
     fn sync_mine_timers(&mut self, previous: Option<&RenderSnapshot>) {
-        let tick = self.curr.tick();
-        let prev_tick = previous.map_or(tick, RenderSnapshot::tick);
+        let tick = effect_tick(&self.curr);
+        let prev_tick = previous.map_or(tick, effect_tick);
         let old_mines = previous.map_or(&[][..], RenderSnapshot::mines);
         let mut old = old_mines
             .iter()

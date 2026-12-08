@@ -506,7 +506,7 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
 
     arena_exe = root / "target" / "release" / "tank_arena.exe"
-    viewer_exe = root / "target" / "release" / "tank_debug_app.exe"
+    viewer_exe = root / "target" / "release" / "tank_desktop.exe"
     if not arena_exe.is_file():
         print(f"error: missing {arena_exe} — build tank_arena release first", file=sys.stderr)
         return 1
@@ -539,8 +539,8 @@ def main() -> int:
 
     # 4. Evaluation tools (all auto-detect bin/tank_arena.exe & built-in bots; sanitize help strings)
     (out / "tools").mkdir(parents=True, exist_ok=True)
-    for tool_name in ("eval_gauntlet.py", "weapon_drills.py", "eval_4399_bot.py", "cricket_tournament.py"):
-        raw_tool = (root / "tools" / tool_name).read_text(encoding="utf-8")
+    for tool_name in ("_common.py", "eval_gauntlet.py", "weapon_drills.py", "eval_4399_bot.py", "cricket_tournament.py"):
+        raw_tool = (root / "tools" / "benchmarks" / tool_name).read_text(encoding="utf-8")
         cleaned_tool = sanitize_blackbox_doc(raw_tool)
         (out / "tools" / tool_name).write_text(cleaned_tool, encoding="utf-8")
 

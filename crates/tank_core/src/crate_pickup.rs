@@ -1,5 +1,6 @@
 //! 道具箱刷新、落地动画与四角拾取判定。
 
+use crate::battle::SimEvent;
 use crate::equipment::Equipment;
 use crate::{Cell, CrateSettings, EquipmentKind, GameRng, Maze, Point, Tank, WeaponKind};
 
@@ -137,6 +138,7 @@ pub(crate) struct CrateSystem {
     timer: f64,
     first_wave_done: bool,
     reachable: Vec<Cell>,
+    no_crate_cells: Vec<Cell>,
     boxes: Vec<CratePickup>,
     enabled: Vec<WeaponKind>,
     enabled_equipment: Vec<EquipmentKind>,
@@ -149,6 +151,7 @@ impl CrateSystem {
             timer,
             first_wave_done,
             reachable,
+            no_crate_cells: _,
             boxes,
             enabled,
             enabled_equipment,
@@ -227,6 +230,7 @@ impl CrateSystem {
             timer,
             first_wave_done,
             reachable,
+            no_crate_cells: Vec::new(),
             boxes,
             enabled,
             enabled_equipment,
@@ -244,12 +248,18 @@ impl CrateSystem {
             timer: 0.0,
             first_wave_done: false,
             reachable: Vec::new(),
+            no_crate_cells: Vec::new(),
             boxes: Vec::new(),
             enabled: WeaponKind::IMPLEMENTED_SPECIALS.to_vec(),
             enabled_equipment: DEFAULT_CRATE_EQUIPMENT.to_vec(),
         };
         system.reset_round(maze, tanks, rng);
         system
+    }
+
+    pub(crate) fn set_no_crate_cells(&mut self, cells: &[Cell]) {
+        self.no_crate_cells.clear();
+        self.no_crate_cells.extend_from_slice(cells);
     }
 
     pub(crate) fn settings(&self) -> CrateSettings {
@@ -311,7 +321,12 @@ impl CrateSystem {
         self.boxes.iter().map(|item| (item.view, item.reward))
     }
 
-    pub(crate) fn advance(&mut self, maze: &Maze, tanks: &mut [Tank]) {
+    pub(crate) fn advance(
+        &mut self,
+        maze: &Maze,
+        tanks: &mut [Tank],
+        events: &mut Vec<SimEvent>,
+    ) {
         self.boxes.retain_mut(|item| {
             if let Some(tank) = tanks.iter_mut().find(|tank| {
                 tank.is_alive()
@@ -331,9 +346,19 @@ impl CrateSystem {
                     CrateReward::Weapon(weapon) => tank.set_weapon(weapon),
                     CrateReward::Equipment(kind) => tank.equipment = Equipment::new(Some(kind)),
                 }
+                events.push(SimEvent::CratePicked {
+                    picker: tank.id(),
+                    position: item.view.position,
+                });
                 return false;
             }
+            let was_landed = item.view.landed;
             item.animate(maze.scale());
+            if !was_landed && item.view.landed {
+                events.push(SimEvent::CrateLanded {
+                    position: item.view.position,
+                });
+            }
             true
         });
     }
@@ -343,6 +368,7 @@ impl CrateSystem {
         maze: &Maze,
         tanks: &[Tank],
         rng: &mut impl GameRng,
+        events: &mut Vec<SimEvent>,
     ) {
         self.timer -= 1.0;
         if self.timer <= 0.0 {
@@ -351,9 +377,9 @@ impl CrateSystem {
                 * self.settings.spawn_interval_multiplier();
             if !self.first_wave_done {
                 self.first_wave_done = true;
-                self.try_spawn_fair_first_wave(maze, tanks, rng);
+                self.try_spawn_fair_first_wave(maze, tanks, rng, events);
             } else {
-                self.try_spawn(maze, tanks, rng);
+                self.try_spawn(maze, tanks, rng, events);
             }
         }
     }
@@ -378,6 +404,7 @@ impl CrateSystem {
         maze: &Maze,
         tanks: &[Tank],
         rng: &mut impl GameRng,
+        events: &mut Vec<SimEvent>,
     ) -> bool {
         let cap = self.settings.max_crates();
         if self.boxes.len() >= cap || self.reachable.is_empty() {
@@ -389,7 +416,7 @@ impl CrateSystem {
             .filter_map(|tank| maze.cell_at(tank.pose().position))
             .collect();
         if alive_cells.len() <= 1 {
-            return self.try_spawn(maze, tanks, rng);
+            return self.try_spawn(maze, tanks, rng, events);
         }
         let desired = ((alive_cells.len() + 1) / 2).min(cap.saturating_sub(self.boxes.len()));
         if desired == 0 {
@@ -400,14 +427,21 @@ impl CrateSystem {
             .filter_map(|&c| maze.distances_from(c))
             .collect();
         if fields.is_empty() {
-            return self.try_spawn(maze, tanks, rng);
+            return self.try_spawn(maze, tanks, rng, events);
         }
 
         // 为每个可达候选格计算到全部存活坦克的迷宫距离极差（越小越等距）与均方差
+        let enforce_no_crate = !self.no_crate_cells.is_empty()
+            && self.reachable.iter().any(|cell| {
+                !self.no_crate_cells.contains(cell)
+                    && !self.boxes.iter().any(|item| item.cell == *cell)
+                    && !alive_cells.contains(cell)
+            });
         let mut candidates: Vec<(bool, f64, f64, f64, Cell)> = Vec::new();
         for &cell in &self.reachable {
             if self.boxes.iter().any(|item| item.cell == cell)
                 || alive_cells.iter().any(|&tc| tc == cell)
+                || (enforce_no_crate && self.no_crate_cells.contains(&cell))
             {
                 continue;
             }
@@ -471,8 +505,11 @@ impl CrateSystem {
                     return spawned > 0;
                 };
                 let angle_deg = rng.rand_01() * 90.0 - 45.0;
-                self.boxes
-                    .push(CratePickup::new(cell, maze, angle_deg, reward));
+                let pickup = CratePickup::new(cell, maze, angle_deg, reward);
+                events.push(SimEvent::CrateSpawned {
+                    position: pickup.view.position,
+                });
+                self.boxes.push(pickup);
                 chosen.push(cell);
                 spawned += 1;
             }
@@ -485,6 +522,7 @@ impl CrateSystem {
         maze: &Maze,
         tanks: &[Tank],
         rng: &mut impl GameRng,
+        events: &mut Vec<SimEvent>,
     ) -> bool {
         if self.boxes.len() >= self.settings.max_crates() || self.reachable.is_empty() {
             return false;
@@ -494,8 +532,24 @@ impl CrateSystem {
             .filter(|tank| tank.is_alive())
             .filter_map(|tank| maze.cell_at(tank.pose().position))
             .collect();
+        let filtered: Vec<Cell>;
+        let pool: &[Cell] = if self.no_crate_cells.is_empty() {
+            &self.reachable
+        } else {
+            filtered = self
+                .reachable
+                .iter()
+                .copied()
+                .filter(|c| !self.no_crate_cells.contains(c))
+                .collect();
+            if filtered.is_empty() {
+                &self.reachable
+            } else {
+                &filtered
+            }
+        };
         for attempt in 0..6 {
-            let cell = self.reachable[rng.rand_int(self.reachable.len() as u32) as usize];
+            let cell = pool[rng.rand_int(pool.len() as u32) as usize];
             // AS1 draws a sixth candidate but its spawn condition rejects that attempt.
             if attempt == 5 {
                 break;
@@ -518,8 +572,11 @@ impl CrateSystem {
             } else {
                 CrateReward::Equipment(self.enabled_equipment[pick - self.enabled.len()])
             };
-            self.boxes
-                .push(CratePickup::new(cell, maze, angle_deg, reward));
+            let pickup = CratePickup::new(cell, maze, angle_deg, reward);
+            events.push(SimEvent::CrateSpawned {
+                position: pickup.view.position,
+            });
+            self.boxes.push(pickup);
             return true;
         }
         false
@@ -557,14 +614,15 @@ mod tests {
         let tanks = [tank];
         let mut system = CrateSystem::new(&maze, &tanks, CrateSettings::default(), &mut rng);
         assert!((350.0..550.0).contains(&system.timer));
+        let mut events = Vec::new();
         system.timer = 2.0;
-        system.advance_spawn_timer(&maze, &tanks, &mut rng);
+        system.advance_spawn_timer(&maze, &tanks, &mut rng, &mut events);
         assert!(system.boxes.is_empty());
-        system.advance_spawn_timer(&maze, &tanks, &mut rng);
+        system.advance_spawn_timer(&maze, &tanks, &mut rng, &mut events);
         assert!((600.0..800.0).contains(&system.timer));
         assert_eq!(system.boxes[0].view.scale, 0.0);
         for _ in 0..8 {
-            system.try_spawn(&maze, &tanks, &mut rng);
+            system.try_spawn(&maze, &tanks, &mut rng, &mut events);
         }
         assert_eq!(system.boxes.len(), 3);
         for (i, item) in system.boxes.iter().enumerate() {
@@ -585,21 +643,22 @@ mod tests {
                 (CrateSystem::base_delay(&mut rng.clone()) * multiplier).ceil() as u32;
             let mut system =
                 CrateSystem::new(&maze, &tanks, CrateSettings::new(10, multiplier), &mut rng);
+            let mut events = Vec::new();
             for _ in 1..first_delay {
-                system.advance_spawn_timer(&maze, &tanks, &mut rng);
+                system.advance_spawn_timer(&maze, &tanks, &mut rng, &mut events);
                 assert!(system.boxes.is_empty());
             }
             let later_delay = (CrateSystem::base_delay(&mut rng.clone())
                 + CRATESPAWNMAZESIZESCALE / 8.0)
                 * multiplier;
-            system.advance_spawn_timer(&maze, &tanks, &mut rng);
+            system.advance_spawn_timer(&maze, &tanks, &mut rng, &mut events);
             assert_eq!(system.boxes.len(), 1);
             assert_eq!(system.timer, later_delay);
             for _ in 1..(later_delay.ceil() as u32) {
-                system.advance_spawn_timer(&maze, &tanks, &mut rng);
+                system.advance_spawn_timer(&maze, &tanks, &mut rng, &mut events);
                 assert_eq!(system.boxes.len(), 1);
             }
-            system.advance_spawn_timer(&maze, &tanks, &mut rng);
+            system.advance_spawn_timer(&maze, &tanks, &mut rng, &mut events);
             assert_eq!(system.boxes.len(), 2);
         }
     }
@@ -621,11 +680,15 @@ mod tests {
             0.0,
             CrateReward::Weapon(WeaponKind::Homing),
         ));
+        let mut events = Vec::new();
         let mut overshot = false;
         for _ in 0..50 {
-            system.advance(&maze, &mut tanks);
+            system.advance(&maze, &mut tanks, &mut events);
             overshot |= system.boxes[0].view.scale > scale * 1.5 / 100.0;
         }
+        assert!(events
+            .iter()
+            .any(|ev| matches!(ev, SimEvent::CrateLanded { .. })));
         let (item, reward) = system.views().next().unwrap();
         assert_eq!(reward, CrateReward::Weapon(WeaponKind::Homing));
         assert!(overshot && item.landed);
@@ -634,9 +697,14 @@ mod tests {
         assert_eq!(tanks[0].weapon(), WeaponKind::Frag);
         system.set_enabled(&[WeaponKind::Mine]);
         tanks[0].set_weapon(WeaponKind::Bullet);
-        system.advance(&maze, &mut tanks);
+        events.clear();
+        system.advance(&maze, &mut tanks, &mut events);
         assert!(system.boxes.is_empty());
         assert_eq!(tanks[0].weapon(), WeaponKind::Homing);
+        assert!(matches!(
+            events.as_slice(),
+            [SimEvent::CratePicked { picker: 0, .. }]
+        ));
     }
 
     #[test]
@@ -652,9 +720,10 @@ mod tests {
         let mut seen_shield = false;
         let mut seen_toro = false;
         let mut seen_weapons = 0usize;
+        let mut events = Vec::new();
         for _ in 0..80 {
             system.boxes.clear();
-            if system.try_spawn(&maze, &tanks, &mut rng) {
+            if system.try_spawn(&maze, &tanks, &mut rng, &mut events) {
                 match system.boxes[0].reward {
                     CrateReward::Equipment(EquipmentKind::Shield) => seen_shield = true,
                     CrateReward::Equipment(EquipmentKind::ElToro) => seen_toro = true,
@@ -675,7 +744,7 @@ mod tests {
             0.0,
             CrateReward::Equipment(EquipmentKind::ElToro),
         ));
-        system.advance(&maze, &mut tanks);
+        system.advance(&maze, &mut tanks, &mut events);
         assert_eq!(system.boxes.len(), 1, "Laser tank must not pick up ElToro");
         assert_eq!(tanks[0].equipment(), None);
 
@@ -686,7 +755,7 @@ mod tests {
             0.0,
             CrateReward::Equipment(EquipmentKind::Shield),
         ));
-        system.advance(&maze, &mut tanks);
+        system.advance(&maze, &mut tanks, &mut events);
         assert!(system.boxes.is_empty(), "Laser tank must pick up Shield");
         assert_eq!(tanks[0].equipment(), Some(EquipmentKind::Shield));
         assert_eq!(tanks[0].weapon(), WeaponKind::Laser);
@@ -698,7 +767,7 @@ mod tests {
             0.0,
             CrateReward::Equipment(EquipmentKind::Shield),
         ));
-        system.advance(&maze, &mut tanks);
+        system.advance(&maze, &mut tanks, &mut events);
         assert_eq!(
             system.boxes.len(),
             1,
@@ -715,7 +784,7 @@ mod tests {
             0.0,
             CrateReward::Equipment(EquipmentKind::ElToro),
         ));
-        system.advance(&maze, &mut tanks);
+        system.advance(&maze, &mut tanks, &mut events);
         assert!(system.boxes.is_empty(), "Unarmed tank must pick up ElToro");
         assert_eq!(tanks[0].equipment(), Some(EquipmentKind::ElToro));
 
@@ -725,7 +794,7 @@ mod tests {
             0.0,
             CrateReward::Equipment(EquipmentKind::Shield),
         ));
-        system.advance(&maze, &mut tanks);
+        system.advance(&maze, &mut tanks, &mut events);
         assert_eq!(system.boxes.len(), 1, "ElToro tank must not pick up Shield");
     }
 
@@ -742,10 +811,12 @@ mod tests {
         let mut rng = SplitMix64::new(4399);
         let mut system = CrateSystem::new(&maze, &tanks, CrateSettings::new(5, 1.0), &mut rng);
         assert!(!system.first_wave_done());
+        let mut events = Vec::new();
         system.timer = 1.0;
-        system.advance_spawn_timer(&maze, &tanks, &mut rng);
+        system.advance_spawn_timer(&maze, &tanks, &mut rng, &mut events);
         assert!(system.first_wave_done());
         assert_eq!(system.boxes.len(), 1, "2 alive tanks -> 1 equidistant crate on wave 1");
+        assert_eq!(events.len(), 1);
         assert_eq!(
             system.boxes[0].cell,
             Cell::new(3, 0),
@@ -774,9 +845,11 @@ mod tests {
             Tank::new(4, TankPose::new(pos(6, 1), 0.0), maze5.scale()),
         ];
         let mut system5 = CrateSystem::new(&maze5, &tanks5, CrateSettings::new(5, 1.0), &mut rng);
+        let mut events5 = Vec::new();
         system5.timer = 1.0;
-        system5.advance_spawn_timer(&maze5, &tanks5, &mut rng);
+        system5.advance_spawn_timer(&maze5, &tanks5, &mut rng, &mut events5);
         assert_eq!(system5.boxes.len(), 3, "5 alive tanks -> 3 equidistant crates on wave 1");
+        assert_eq!(events5.len(), 3);
         for item in &system5.boxes {
             assert!(
                 (2..=4).contains(&item.cell.x),
@@ -784,5 +857,53 @@ mod tests {
                 item.cell
             );
         }
+    }
+
+    #[test]
+    fn no_crate_cells_are_skipped_when_other_cells_exist() {
+        let edges: Vec<_> = (1..7)
+            .map(|x| (Cell::new(x - 1, 0), Cell::new(x, 0)))
+            .collect();
+        let maze = Maze::from_passages(7, 1, &edges).unwrap();
+        let t0 = Tank::new(
+            0,
+            TankPose::new(maze.cell_center(Cell::new(0, 0)).unwrap(), 0.0),
+            maze.scale(),
+        );
+        let t1 = Tank::new(
+            1,
+            TankPose::new(maze.cell_center(Cell::new(6, 0)).unwrap(), 0.0),
+            maze.scale(),
+        );
+        let tanks = [t0, t1];
+        let mut rng = SplitMix64::new(4399);
+        let mut system = CrateSystem::new(&maze, &tanks, CrateSettings::new(5, 1.0), &mut rng);
+        // Exclude the exact midpoint (3,0) and (4,0): wave 1 must avoid them!
+        let excluded = [Cell::new(3, 0), Cell::new(4, 0)];
+        system.set_no_crate_cells(&excluded);
+        let mut events = Vec::new();
+        system.timer = 1.0;
+        system.advance_spawn_timer(&maze, &tanks, &mut rng, &mut events);
+        assert_eq!(system.boxes.len(), 1);
+        assert!(!excluded.contains(&system.boxes[0].cell));
+
+        // Later random spawns must also avoid excluded cells whenever other cells exist.
+        for _ in 0..40 {
+            system.boxes.clear();
+            if system.try_spawn(&maze, &tanks, &mut rng, &mut events) {
+                assert!(
+                    !excluded.contains(&system.boxes[0].cell),
+                    "crate spawned on excluded cell {:?}",
+                    system.boxes[0].cell
+                );
+            }
+        }
+
+        // If every cell is excluded, fallback still permits spawning cleanly.
+        let all: Vec<Cell> = (0..7).map(|x| Cell::new(x, 0)).collect();
+        system.set_no_crate_cells(&all);
+        system.boxes.clear();
+        let spawned = (0..20).any(|_| system.try_spawn(&maze, &tanks, &mut rng, &mut events));
+        assert!(spawned, "should fall back cleanly if every cell is excluded");
     }
 }

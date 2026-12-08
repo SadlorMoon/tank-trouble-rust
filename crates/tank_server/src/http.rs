@@ -343,6 +343,64 @@ async fn build_http_response(raw_req: &[u8], state: &ServerState) -> HttpRespons
         };
     }
 
+    if decoded_path == "/api/mods" {
+        let repo_root = state.repo_root.clone();
+        let task = tokio::task::spawn_blocking(move || crate::mods::mods_catalog_json(&repo_root));
+        return match task.await {
+            Ok(body) => HttpResponse::json(body, head_only),
+            Err(_) => HttpResponse::text(
+                500,
+                "Internal Server Error",
+                "500 Internal Server Error\n",
+                head_only,
+            ),
+        };
+    }
+
+    if let Some(map_id) = decoded_path.strip_prefix("/api/mods/maps/") {
+        if map_id.is_empty() || map_id.contains('/') || has_forbidden_path_chars(map_id) {
+            return HttpResponse::text(403, "Forbidden", "403 Forbidden\n", head_only);
+        }
+        let repo_root = state.repo_root.clone();
+        let id_owned = map_id.to_string();
+        let task = tokio::task::spawn_blocking(move || {
+            crate::mods::load_validated_map_json(&repo_root, &id_owned)
+        });
+        return match task.await {
+            Ok(Ok(body)) => HttpResponse::json(body, head_only),
+            Ok(Err(crate::mods::MapLoadError::Forbidden)) => {
+                HttpResponse::text(403, "Forbidden", "403 Forbidden\n", head_only)
+            }
+            Ok(Err(crate::mods::MapLoadError::NotFound)) => {
+                HttpResponse::text(404, "Not Found", "404 Not Found\n", head_only)
+            }
+            Ok(Err(crate::mods::MapLoadError::Invalid(_))) => {
+                HttpResponse::text(400, "Bad Request", "400 Invalid Map JSON\n", head_only)
+            }
+            Err(_) => HttpResponse::text(
+                500,
+                "Internal Server Error",
+                "500 Internal Server Error\n",
+                head_only,
+            ),
+        };
+    }
+
+    if decoded_path == "/mods" || decoded_path.starts_with("/mods/") {
+        let repo_root = state.repo_root.clone();
+        let path_owned = decoded_path.clone();
+        let task = tokio::task::spawn_blocking(move || serve_mod_asset(&repo_root, &path_owned, head_only));
+        return match task.await {
+            Ok(resp) => resp,
+            Err(_) => HttpResponse::text(
+                500,
+                "Internal Server Error",
+                "500 Internal Server Error\n",
+                head_only,
+            ),
+        };
+    }
+
     let Some(web_dir) = state.config.web_dir.clone() else {
         return HttpResponse::text(404, "Not Found", "404 Not Found\n", head_only);
     };
@@ -410,6 +468,32 @@ fn serve_static_or_api(web_dir: &Path, decoded_path: &str, head_only: bool) -> H
     let rel = decoded_path.trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
     serve_file_under(&web_root, rel, head_only)
+}
+
+fn serve_mod_asset(repo_root: &Path, decoded_path: &str, head_only: bool) -> HttpResponse {
+    match crate::mods::resolve_mod_asset_path(repo_root, decoded_path) {
+        Ok(resolved) => {
+            let (content_type, _) = mime_and_cache(&resolved);
+            match fs::read(&resolved) {
+                Ok(body) => HttpResponse {
+                    status_code: 200,
+                    reason: "OK",
+                    content_type,
+                    cache_control: CACHE_NO_CACHE,
+                    extra_headers: "",
+                    body,
+                    head_only,
+                },
+                Err(_) => HttpResponse::text(404, "Not Found", "404 Not Found\n", head_only),
+            }
+        }
+        Err(crate::mods::ModAssetError::Forbidden) => {
+            HttpResponse::text(403, "Forbidden", "403 Forbidden\n", head_only)
+        }
+        Err(crate::mods::ModAssetError::NotFound) => {
+            HttpResponse::text(404, "Not Found", "404 Not Found\n", head_only)
+        }
+    }
 }
 
 fn serve_sample_replay(replays_dir: &Path, decoded_path: &str, head_only: bool) -> HttpResponse {
@@ -534,6 +618,7 @@ fn mime_and_cache(path: &Path) -> (&'static str, &'static str) {
         Some("wasm") => ("application/wasm", CACHE_NO_STORE),
         Some("json") => ("application/json; charset=utf-8", CACHE_NO_CACHE),
         Some("png") => ("image/png", CACHE_STATIC_1D),
+        Some("webp") => ("image/webp", CACHE_STATIC_1D),
         Some("jpg" | "jpeg") => ("image/jpeg", CACHE_STATIC_1D),
         Some("svg") => ("image/svg+xml", CACHE_STATIC_1D),
         Some("ico") => ("image/x-icon", CACHE_STATIC_1D),

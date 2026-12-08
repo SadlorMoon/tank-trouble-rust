@@ -1,5 +1,6 @@
 //! 普通弹和各类飞行物共用的炮口、命中与反弹几何。
 
+use crate::battle::SimEvent;
 use crate::config::MAX_TANKS;
 use crate::equipment::{record_repulsion, repulsion};
 use crate::math::Point;
@@ -60,10 +61,16 @@ impl TankContact {
         tanks: &mut [Tank],
         point: Point,
         step: &mut Point,
+        events: &mut Vec<SimEvent>,
     ) -> Option<TankId> {
         if let Some(normal) = self.normal {
             *step = reflect(*step, normal);
-            record_repulsion(&mut tanks[self.victim], point);
+            if record_repulsion(&mut tanks[self.victim], point) {
+                events.push(SimEvent::ShieldHit {
+                    owner: self.victim,
+                    position: point,
+                });
+            }
             None
         } else {
             Some(self.victim)
@@ -245,21 +252,38 @@ impl Bullet {
         maze: &Maze,
         tanks: &mut [Tank],
         hits: &mut Vec<Hit>,
+        events: &mut Vec<SimEvent>,
         custom_teams: Option<&[u8; MAX_TANKS]>,
     ) -> bool {
         let mut leaving_muzzle = self.ticks_left == BULLET_LIFETIME;
+        let mut bounce_pos: Option<Point> = None;
         for _ in 0..BULLET_SUBSTEPS {
-            leaving_muzzle &= bounce_step(maze, &mut self.position, &mut self.step).is_none();
+            let bounced = bounce_step(maze, &mut self.position, &mut self.step).is_some();
+            if bounced {
+                bounce_pos.get_or_insert(self.position);
+            }
+            leaving_muzzle &= !bounced;
             for tank in tanks.iter_mut().filter(|tank| tank.is_alive() && tank.equipment().is_some()) {
                 // A time of zero means the current point is already in the equipment's shape.
                 if let Some((_, normal)) = repulsion(tank, self.position, self.step, maze.scale())
                     .filter(|(time, _)| *time == 0.0)
                 {
                     self.step = reflect(self.step, normal);
-                    record_repulsion(tank, self.position);
+                    if record_repulsion(tank, self.position) {
+                        events.push(SimEvent::ShieldHit {
+                            owner: tank.id(),
+                            position: self.position,
+                        });
+                    }
                     leaving_muzzle = false;
                 }
             }
+        }
+        if let Some(position) = bounce_pos {
+            events.push(SimEvent::BulletBounced {
+                owner: self.owner,
+                position,
+            });
         }
         // 最后一个子步可同时命中重叠的坦克，弹体只移除一次。
         let hit = self.deadly_delay == 0
@@ -268,6 +292,12 @@ impl Bullet {
             });
         self.deadly_delay = self.deadly_delay.saturating_sub(1);
         self.ticks_left -= 1;
+        if !hit && self.ticks_left == 0 {
+            events.push(SimEvent::BulletExpired {
+                owner: self.owner,
+                position: self.position,
+            });
+        }
         !hit && self.ticks_left > 0
     }
 }
@@ -294,18 +324,23 @@ mod tests {
         let tank = Tank::new(0, TankPose::new(center, 90.0), scale);
         let mut bullet = Bullet::fire(&tank, &maze);
         let mut hits = Vec::new();
+        let mut events = Vec::new();
         let start = bullet.position();
         assert!((start.x - center.x - scale * 4.5 / 16.0).abs() < 1e-10);
         assert!((bullet.velocity().x - 4.5 * (scale / 50.0)).abs() < 1e-10);
         assert_eq!(bullet.ticks_left(), 250);
-        assert!(bullet.advance(&maze, &mut [tank], &mut hits, None));
+        assert!(bullet.advance(&maze, &mut [tank], &mut hits, &mut events, None));
         assert!((bullet.position().x - start.x - 4.5 * (scale / 50.0)).abs() < 1e-10);
         for _ in 1..249 {
-            assert!(bullet.advance(&maze, &mut [], &mut hits, None));
+            assert!(bullet.advance(&maze, &mut [], &mut hits, &mut events, None));
         }
-        assert!(!bullet.advance(&maze, &mut [], &mut hits, None));
+        assert!(!bullet.advance(&maze, &mut [], &mut hits, &mut events, None));
         assert!(hits.is_empty());
         assert_eq!(bullet.ticks_left(), 0);
+        assert!(matches!(
+            events.last(),
+            Some(SimEvent::BulletExpired { owner: 0, .. })
+        ));
     }
 
     #[test]
@@ -381,10 +416,11 @@ mod tests {
         assert!(!tanks[0].contains(shot.position));
         assert!(tanks[0].contains(Point::new(center.x, y)));
         let mut hits = Vec::new();
-        assert!(shot.advance(&maze, &mut tanks, &mut hits, None));
+        let mut events = Vec::new();
+        assert!(shot.advance(&maze, &mut tanks, &mut hits, &mut events, None));
         assert!(hits.is_empty());
         assert!(!tanks[0].contains(shot.position));
-        assert!(!direct_hit.advance(&maze, &mut tanks, &mut hits, None));
+        assert!(!direct_hit.advance(&maze, &mut tanks, &mut hits, &mut events, None));
         assert_eq!(
             hits,
             [Hit {
