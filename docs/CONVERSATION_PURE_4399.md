@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 6365 条步骤事件）
-> 完整无截断渲染：144 轮用户输入，995 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 6374 条步骤事件）
+> 完整无截断渲染：145 轮用户输入，996 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -3751,7 +3751,7 @@ WebSocket 握手直接返回了 `101 Switching Protocols`，确认 `[SSH_TUNNEL_
 
 ### Assistant #455 (2026-12-05T05:47:52Z)
 
-`paramiko` 原生 socket 桥接 + SFTP 直连验证全部一次通过！不过在同步对话记录推上 GitHub 前，我注意到一个安全细节：刚才聊天里包含你的 SSH 明文密码，我先给 `tools/sync_conversation_log.py` 加上自动脱敏（把密码替换为 `[REDACTED]ACTED]`）再提交推送 `AGENTS.md` 和最新对话记录，防止密码[REDACTED]。
+`paramiko` 原生 socket 桥接 + SFTP 直连验证全部一次通过！不过在同步对话记录推上 GitHub 前，我注意到一个安全细节：刚才聊天里包含你的 SSH 明文密码，我先给 `tools/sync_conversation_log.py` 加上自动脱敏（把密码替换为 `[REDACTED]ACTED]`）再提交推送 `AGENTS.md` 和最新对话记录，防止密码[REDACTED]ACTED]。
 
 ### Assistant #456 (2026-12-05T05:48:35Z)
 
@@ -3825,7 +3825,7 @@ WebSocket 握手直接返回了 `101 Switching Protocols`，确认 `[SSH_TUNNEL_
 
 ### Assistant #461 (2026-12-05T05:53:04Z)
 
-你电脑的 OpenSSH 服务端配置目前仅开启了 `password` 认证（为了不擅动你系统层的 `sshd_config` 配置，我不改系统服务），改用本机私有[REDACTED]（存在本机 `<USER_HOME>\.gemini\tools\` 下，绝不进入代码仓库）让 `tanktest_ssh.py` 免命令行传密自动登录；接下来立刻进入第二步：在 `Desktop\tanktest\tank-trouble-rust` 拉取最新代码并用 16 线程编译全套 Release 二进制。
+你电脑的 OpenSSH 服务端配置目前仅开启了 `password` 认证（为了不擅动你系统层的 `sshd_config` 配置，我不改系统服务），改用本机私有[REDACTED]ACTED]（存在本机 `<USER_HOME>\.gemini\tools\` 下，绝不进入代码仓库）让 `tanktest_ssh.py` 免命令行传密自动登录；接下来立刻进入第二步：在 `Desktop\tanktest\tank-trouble-rust` 拉取最新代码并用 16 线程编译全套 Release 二进制。
 
 ### Assistant #462 (2026-12-05T05:54:16Z)
 
@@ -3848,7 +3848,7 @@ WebSocket 握手直接返回了 `101 Switching Protocols`，确认 `[SSH_TUNNEL_
 三步已经全部跑通并验证完成！
 
 1. **免命令行传密直连通道就绪**：
-   - 检测到你电脑 OpenSSH 服务端目前仅允许 `password` 认证（为了不擅动你的系统 `sshd_config`，我没有改系统服务），已将连接封装到本机专用脚本 [tanktest_ssh.py](file:///<USER_HOME>/.gemini/tools/tanktest_ssh.py) + 仅限本机可读的私有[REDACTED]（完全在 Git 仓库之外），后续所有子代理调用零密码[REDACTED]ACTED] SFTP 传输。
+   - 检测到你电脑 OpenSSH 服务端目前仅允许 `password` 认证（为了不擅动你的系统 `sshd_config`，我没有改系统服务），已将连接封装到本机专用脚本 [tanktest_ssh.py](file:///<USER_HOME>/.gemini/tools/tanktest_ssh.py) + 仅限本机可读的私有[REDACTED]ACTED]（完全在 Git 仓库之外），后续所有子代理调用零密码[REDACTED]ACTED] SFTP 传输。
 2. **`Desktop\tanktest\tank-trouble-rust` 全套 16 线程 Release 编译完成**：
    - 已 `git pull` 至最新 `5267292`，并在 `Desktop\tanktest\` 内放置了便携 `dlltool-lld.cmd` 包装脚本；
    - 仅耗时 **1 分 03 秒**全部编好 3 个 Release 程序：
@@ -3898,7 +3898,7 @@ ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEd0QO7lTTXYvgGriaSdo0ndxcYB3wZun8wtNBSO6eHr
 
 ### Assistant #469 (2026-12-05T06:03:44Z)
 
-收到，我立刻用纯 ED25519 公私钥（完全不传密码[REDACTED]ACTED]，通过后顺手删掉本机临时密码[REDACTED]。
+收到，我立刻用纯 ED25519 公私钥（完全不传密码[REDACTED]ACTED]，通过后顺手删掉本机临时密码[REDACTED]ACTED]。
 
 ### Assistant #470 (2026-12-05T06:04:06Z)
 
@@ -7548,7 +7548,7 @@ JS 我只做了函数引用扫描，没发现死函数，但那个扫描不完�
 | **明文密码[REDACTED]ACTED] | **0 泄漏** | 跨全部历史 blob 精确匹配结果为 **0**；此前入库的对话日志里原本就已脱敏为 `[REDACTED]ACTED]`。 |
 | **GitHub / 云厂商 / AI API Token**（`ghp_`、`github_pat_`、`AIza`、`AKIA`、`sk-` 等） | **0 泄漏** | 全部历史提交均为 **0**。 |
 | **服务器公网 IP / 局域网 IP**（`[SERVER_IP]`、`[LAN_IP]`） | **0 泄漏** | **从未**出现在任何已推送的历史提交中。 |
-| **旧隧道域名**（`[SSH_TUNNEL_HOST]`）与本机路径 | **仅在历史对话记录中出现过** | 出现在旧提交的 `docs/CONVERSATION_PURE_4399.md` 与 `transcript_pure_4399.jsonl` 里（无密码[REDACTED]ACTED]，只是纯域名与路径文本）；刚才更新的脱敏脚本已经把最新工作区里的这些域名、IP 和路径全部替换干净了。 |
+| **旧隧道域名**（`[SSH_TUNNEL_HOST]`）与本机路径 | **仅在历史对话记录中出现过** | 出现在旧提交的 `docs/CONVERSATION_PURE_4399.md` 与 `transcript_pure_4399.jsonl` 里（无密码[REDACTED]，只是纯域名与路径文本）；刚才更新的脱敏脚本已经把最新工作区里的这些域名、IP 和路径全部替换干净了。 |
 
 ### 小结
 - **账号密码[REDACTED] 私钥、Token 全部安全，不需要换密码[REDACTED]ACTED]。**
@@ -8836,3 +8836,34 @@ A + B 全修
 ### Assistant #995 (2026-12-09T03:50:54Z)
 
 全量工作区测试已通过（0 警告），正在编译 Release 版 `tank_wasm.wasm` 与原生可执行文件。
+
+### Assistant #996 (2026-12-09T03:51:57Z)
+
+已经加上**全自动每局比特精确回放录制**，并且同步编译了最新的 Release 版 [tank_desktop.exe](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/target/release/tank_desktop.exe) 和 `web/tank_wasm.wasm`，已推送到 `origin/main`（提交 `7b65d04`）。
+
+### 本次改动内容
+
+1. **`.ttrep` v2 确定性录制器（100% 兼容 v1）** — [replay.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/replay.rs)
+   - 新增 `RoundRecorder` 与 `.ttrep` v2 格式：除 5 键输入外，还会增量记录**开局完整快照、经典/遥控鼠标瞄准、乱斗额外刷箱、沙盒切武器/切装备/手动刷箱**，保证回放逐帧与实战比特一致。
+   - 旧版 `.ttrep` v1 编解码与全部精选录像完全向后兼容。
+
+2. **本地单机 / 同屏局自动录制上传** — [runtime.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_wasm/src/runtime.rs)、[app.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/app.js)
+   - 每打完一局（自然结算、按 `R` 重开、切模式或直接关闭窗口前只要打了 ≥ 1 秒），WASM 自动导出 `.ttrep` v2 并上传到本机 `POST /api/replays/save` 落盘到 `replays/`。
+   - 同步把该局每次击杀的 `tick / killer / victim / weapon` 和对应 `replay_file` 文件名一起写入 `logs/matches.jsonl`。
+
+3. **联机房 / 高阶 Bot 房自动落盘** — [room.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/src/room.rs)、[telemetry.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/src/telemetry.rs)、[http.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/src/http.rs)
+   - `tank_desktop.exe` 与 `tank_server.exe` 启动时默认开启 `auto_record_replays = true`（测试环境默认关闭，不污染本地目录）。
+   - 每局结束 / 重开 / 房间关闭自动把 `.ttrep` 写入 `replays/`（已加入 [.gitignore](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/.gitignore)，自动滚动保留最近 100 份，避免占满硬盘）。
+   - `logs/matches.jsonl` 新增 `replay_file` 与逐次击杀 `kills` 字段，以后随时可以直接定位到具体哪一局、哪一帧、用的什么武器（包括 `el_toro`）。
+
+4. **游戏内直接一键查看最近回放** — [index.html](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/index.html)
+   - 打开「**回放与模组**」标签页时会自动刷新，最新的本机录屏会以 `[本机]` 标签排在最前面，点一下就能进回放逐帧拖动排查 Bug。
+
+### 验证结果
+- `node --check web/app.js` 通过。
+- `RUSTFLAGS="-D warnings" cargo test --workspace --all-targets` 全工作区 100% 通过（0 警告），包含新增的 `ttrep_v2_round_recorder_replays_mouse_brawl_and_equipment_bit_exact`、`local_auto_recorder_exports_bit_exact_ttrep_v2_replay` 和 `auto_replay_http_save_list_download_and_server_recording`。
+- 已重新编译 Release 版 `web/tank_wasm.wasm`、`tank_server.exe`、`tank_arena.exe` 与 `tank_desktop.exe`，你现在直接打开游戏打一把，打完或遇到任何异常直接告诉我，我就能打开 `replays/` 里对应的 `.ttrep` 逐帧核对物理和判定了。
+
+## User #145 (2026-12-09T07:36:28Z)
+
+提交了没有，对话也要提交
