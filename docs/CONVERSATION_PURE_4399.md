@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 6581 条步骤事件）
-> 完整无截断渲染：149 轮用户输入，1003 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 6615 条步骤事件）
+> 完整无截断渲染：152 轮用户输入，1006 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -3825,7 +3825,7 @@ WebSocket 握手直接返回了 `101 Switching Protocols`，确认 `[SSH_TUNNEL_
 
 ### Assistant #461 (2026-12-05T05:53:04Z)
 
-你电脑的 OpenSSH 服务端配置目前仅开启了 `password` 认证（为了不擅动你系统层的 `sshd_config` 配置，我不改系统服务），改用本机私有[REDACTED]（存在本机 `<USER_HOME>\.gemini\tools\` 下，绝不进入代码仓库）让 `tanktest_ssh.py` 免命令行传密自动登录；接下来立刻进入第二步：在 `Desktop\tanktest\tank-trouble-rust` 拉取最新代码并用 16 线程编译全套 Release 二进制。
+你电脑的 OpenSSH 服务端配置目前仅开启了 `password` 认证（为了不擅动你系统层的 `sshd_config` 配置，我不改系统服务），改用本机私有[REDACTED]ACTED]（存在本机 `<USER_HOME>\.gemini\tools\` 下，绝不进入代码仓库）让 `tanktest_ssh.py` 免命令行传密自动登录；接下来立刻进入第二步：在 `Desktop\tanktest\tank-trouble-rust` 拉取最新代码并用 16 线程编译全套 Release 二进制。
 
 ### Assistant #462 (2026-12-05T05:54:16Z)
 
@@ -3848,7 +3848,7 @@ WebSocket 握手直接返回了 `101 Switching Protocols`，确认 `[SSH_TUNNEL_
 三步已经全部跑通并验证完成！
 
 1. **免命令行传密直连通道就绪**：
-   - 检测到你电脑 OpenSSH 服务端目前仅允许 `password` 认证（为了不擅动你的系统 `sshd_config`，我没有改系统服务），已将连接封装到本机专用脚本 [tanktest_ssh.py](file:///<USER_HOME>/.gemini/tools/tanktest_ssh.py) + 仅限本机可读的私有[REDACTED]（完全在 Git 仓库之外），后续所有子代理调用零密码[REDACTED]ACTED] SFTP 传输。
+   - 检测到你电脑 OpenSSH 服务端目前仅允许 `password` 认证（为了不擅动你的系统 `sshd_config`，我没有改系统服务），已将连接封装到本机专用脚本 [tanktest_ssh.py](file:///<USER_HOME>/.gemini/tools/tanktest_ssh.py) + 仅限本机可读的私有[REDACTED]ACTED]（完全在 Git 仓库之外），后续所有子代理调用零密码[REDACTED]ACTED] SFTP 传输。
 2. **`Desktop\tanktest\tank-trouble-rust` 全套 16 线程 Release 编译完成**：
    - 已 `git pull` 至最新 `5267292`，并在 `Desktop\tanktest\` 内放置了便携 `dlltool-lld.cmd` 包装脚本；
    - 仅耗时 **1 分 03 秒**全部编好 3 个 Release 程序：
@@ -3898,7 +3898,7 @@ ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEd0QO7lTTXYvgGriaSdo0ndxcYB3wZun8wtNBSO6eHr
 
 ### Assistant #469 (2026-12-05T06:03:44Z)
 
-收到，我立刻用纯 ED25519 公私钥（完全不传密码[REDACTED]ACTED]，通过后顺手删掉本机临时密码[REDACTED]。
+收到，我立刻用纯 ED25519 公私钥（完全不传密码[REDACTED]ACTED]，通过后顺手删掉本机临时密码[REDACTED]ACTED]。
 
 ### Assistant #470 (2026-12-05T06:04:06Z)
 
@@ -9213,3 +9213,184 @@ I'm on the latest main (`51429bb`). I read every one of your 145 messages in the
 ### Assistant #1003 (2026-12-09T09:10:34Z)
 
 全工作区 10 个 crate 测试 100% 通过（0 警告），正在编译 Release 版 `web/tank_wasm.wasm`、`sdk/sim.wasm` 以及原生可执行文件。
+
+### Assistant #1004 (2026-12-09T09:12:01Z)
+
+拍板的修复与实现已经全部落地、编译、测完并同步对话记录推送到 `origin/main`（提交 `53b2dd8`）：
+
+### 已落盘内容
+
+1. **联机服务端 Laika 公平视野（消除隐身雷透视）** — [room.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/src/room.rs#L1522-L1546)
+   - `tank_server` 现在先做 `active.snapshot.visible_for(None)` 过滤掉 `opacity <= 0.0` 的潜伏雷，再喂给 `WorldThreats` 与 `LaikaBot`，与单机 WASM、Arena 三端完全一致（顺手也补了子进程崩溃回退 Laika 时同步置 `has_laika = true` 的边界情况）。
+   - 新增单测 `server_laika_only_receives_visible_snapshot_and_never_sees_cloaked_mines`。
+
+2. **Arena 子进程帧号对齐 & 迟到包防串帧** — [protocol.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_arena/src/protocol.rs#L300-L315)、[subprocess_bot.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_arena/src/subprocess_bot.rs#L400-L490)
+   - `BotAction` 新增可选 `tick` 回显字段；`SubprocessBot::step` 在截止时间内循环读包，既丢弃 `reply_tick < obs.tick` 的旧帧回复，也通过 `pending_late_replies` 兼容旧版不带 `tick` 的 Bot 防止超时的迟到包串到下一帧。
+   - 同时在 `BulletObs` 补充了 `ticks_left`（剩余寿命），更新了模板 [starter_rust_bot.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_arena/examples/starter_rust_bot.rs) 和 [bot.py](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/mods/_templates/bot_template/bot.py) 回显 `tick`，并新增回归测试 `subprocess_bot_discards_late_replies_with_tick_echo_and_legacy_untagged`。
+
+3. **清理 `brawl_shield` 历史债务 & 统一三端乱斗刷箱 + 权威 `rules --json`** — [rules.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/rules.rs)、[tank_arena/src/main.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_arena/src/main.rs)、[runner.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_arena/src/runner.rs)
+   - `BRAWL_CRATE_INTERVAL_TICKS = 50` 收归 `tank_core` 单点定义，`tank_arena` 新增 `--brawl-crates` 与 `tank_server` / `tank_wasm` 规则完全一致；移除帮助和观测中的 `brawl_shield` 误导残留（旧 `--brawl-shield` 参数仅静默兼容不报错）。
+   - 新增 `tank_arena rules --json`：直接从 `tank_core` 编译期常量导出机器可读 JSON（明确声明 `mouse_allowed_for_bots: false`、`reaction_delay_ticks: 0`、全部武器/装备常数、结算顺序与 4399 特性）。
+
+4. **零作弊物理推演模拟器 `sdk/sim.wasm`** — [sim.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/sim.rs)、[tank_sim_wasm/src/lib.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_sim_wasm/src/lib.rs)、[sdk/sim.wasm](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/sdk/sim.wasm)、[sdk/sim_client.py](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/sdk/sim_client.py)
+   - 只接受公开可见的 `TickObservation` JSON（固定中性沙盘种子、关闭随机刷箱、绝不包含隐身雷），直接复用 `tank_core::Battle::step_into` 与 `bullet::bounce_step`。
+   - 导出 `sim_rules_json`、`sim_load_obs`、`sim_save_slot/sim_restore_slot`（16 个 O(1) 快照槽位，方便 MCTS/分支搜索）、`sim_step`、`sim_step_n`、`sim_trace_bullet`，编译产物 `sdk/sim.wasm`（411 KB）已通过 Node WebAssembly 实跑冒烟验证。
+
+5. **重写并精简 SDK 文档** — [BOT_SDK_4399_指南.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/BOT_SDK_4399_指南.md)
+   - 修正全部 5 处过时规则（遥控不可取消、激光瞄准线多次反射、普通弹按住自动补射、纯原版护盾、`--brawl-crates`），删掉所有“教 AI 怎么打”的策略剧透，对接 `rules --json` 与 `sdk/sim.wasm`。
+
+### 验证与产物
+- `RUSTFLAGS="-D warnings" cargo test --workspace --all-targets` 全工作区 10 个 crate 全部通过（0 警告、0 失败）。
+- Release 产物已全部更新：`web/tank_wasm.wasm`、`sdk/sim.wasm`、`target/release/tank_desktop.exe`、`target/release/tank_server.exe`、`target/release/tank_arena.exe`。
+- 对话记录 [CONVERSATION_PURE_4399.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/CONVERSATION_PURE_4399.md) 与 [transcript_pure_4399.jsonl](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/raw_transcript/transcript_pure_4399.jsonl) 已随代码同步推送。
+
+## User #150 (2026-12-09T09:17:15Z)
+
+这都是我一直想对你说的，但是没做过产品不知道怎么表达，现在她帮我说出来了，你看看可以怎么吸收：我的结论是：大方向上，当时的 AI 没走错。Rust 确定性内核、跨平台一致的数学、黄金哈希护栏、后来统一成一个网页前端，这些我也会这么做，而且它做得不错。差别主要在做事的流程，不在写代码的能力。整个项目最大的浪费是"先建后删"，git 里记得很清楚（以下删除行数不含 docs/ 目录）：
+17b42e7 删了 30,617 行，主要是整个原生桌面端，因为同一套画面在网页端又用 JS 写了一遍；
+2af1767 删了 13,412 行重复代码；
+1ab4fb5 删了 3,452 行地图编辑器，它是同一天建、当晚删的；
+dev-arena 上一夜做完的天梯、强化学习、大模型桥接、缩圈、空投，第二天整体放弃；
+乱斗护盾加无敌帧，做了，你以为是原版，最后又删掉。
+如果从第一天交给我，我会在这几处做得不一样
+1. 第一天就把原版源码当规格书放进仓库。
+反编译源码实际是 12-08 才上传的，第一次审计就查出十几处偏差：鼠标操作、激光瞄准线、遥控导弹、满弹自动补射、出生角度。我会先用你的 Flash 调试环境录下原版的逐帧轨迹，让引擎逐帧对照。所有"有意的改动"都登记在一张偏差清单里。乱斗护盾的无敌帧就是一个测试用的临时手段混进了正式规则，连你都以为原版就是这样。有了这张清单，这种事不会发生。
+2. 架构上的重大分岔，先用大白话问你。
+你后来说"根本不知道网页版和桌面端用的是不同语言"。像"桌面一套、网页一套，以后所有画面要做两遍"这种决定，我会在写第一行之前讲清楚代价，让你来选。
+3. 不替你写"一夜推进 5 个波次"的提示词。
+那些 /goal 提示词是 AI 起草、你粘贴的，范围其实是它自己给自己定的。我会把每次无人值守的任务限定为一个能验证的目标。结束时交付"一个你能玩的版本，加上需要你亲自看的 3 件事"，而不是 5 个波次全做完。
+4. 验证以"游戏真能玩"为准，而不是"单元测试全绿"。
+记录里多次报告"全绿、零回归、S 级"，可你实际碰到的是：大改之后全是 bug、剩两个人时卡死、bot 不动、弹出 Python 黑框、菜单按钮点了没反应。我会这样做：
+第一天就加上每局自动录回放。实际上直到最后一天，你提出"本机每一把都要有回放"之后才加上。
+加一个端到端冒烟测试：启动真实的 exe 和服务端，开 4 个 bot 打 2 局，检查每个 bot 都在移动和开火，回合能正常结束。这个测试要在你的 Windows 环境上跑。
+汇报里写清楚测了什么、没测什么。
+5. 只用一条主干，不"复制覆盖"。
+来回切过 5 个分支，还有一次"把纯净部分复制过去覆盖 main"。结果反应延迟、帧号回显、队内信号全丢了，你到现在还以为延迟机制还在。我会只保留 main 加短期分支，要做减法就在 main 上直接删，历史都能追溯。
+6. 用一页"决定记录"，而不是靠 80 万字的对话记录。
+你做过的决定散落在 145 轮对话里，比如：不做自定义武器、Laika 保持原版强度、有 delay 就够了、不要私有通信通道。后来的 AI 读不全，就会丢。我会维护一个 DECISIONS.md，每条一行。代码改动一旦违反某条决定，就当场提醒你。对话记录可以保留，但它不该是 AI 读来干活的规格书。
+7. SDK 先定"公平契约"，再写代码。
+第一版 SDK 直接把源码路径给了别的 AI，你看到后才提出要做成黑盒。这次评审里查出的问题——没有反应延迟、Laika 能看到隐身雷、人类鼠标和 bot 的操作方式不一样——根源都在于从来没有写下"看到的一样、能按的一样、时机一样"这三条。
+8. 汇报方式换成你能消化的。
+你说过"好多东西都没消化"。我每一步只给三样东西：改了什么（三行以内）、你怎么验证（一条命令或一个操作）、需要你拍板的事（最多一件）。少用"100%、完美、S 级"这类词。
+如果从头来，我的顺序是
+放入原版源码，写一页愿景和"明确不做"的清单，定下单一前端的架构。
+内核与原版逐帧对拍，统一输入类型（鼠标也算输入），加黄金哈希护栏。
+先做一个能玩的网页端，用原版贴图和音效，从第一天起自动录回放。然后你来玩，按你的反馈改。
+移植 Laika，再做简单的联机服务端。arena、服务端、网页共用同一个对局主循环。
+按公平契约设计 SDK，文档从代码自动生成，发布带版本号的黑盒。
+最后才考虑 Mod、斗蛐蛐观战这些锦上添花的东西。
+实话实说，有些地方不会更好
+很多问题只有玩过才知道，比如护盾手感、手机操作、开局互秒。这类返工避免不了，这是你作为产品负责人的正常迭代，不算浪费。
+我和当时的 AI 是同一类模型，长时间无人值守时一样会出错。上面这些是事后看清楚的，我不能保证第一次就全部做到。我最有把握的是第 4 条和第 5 条，因为它们靠流程保证，不靠聪明。
+其中三件现在就能做，而且成本很低：DECISIONS.md（把你在对话里做过的决定整理出来）、偏差清单、端到端冒烟测试。要我在当前分支 claude/sdk-ai-battle-review-arm5rv 上先把这三个做出来吗？先说结论：对你的目标，"一个网页渲染器加一个桌面壳"是对的方向，不建议再换。 "两端画面不一样"这个问题，现在已经从结构上解决了，原因在下面。
+当初为什么两端画面不一样
+"多端移植很方便"这句话只对了一半：
+游戏逻辑这一层是真的方便。 同一份 Rust 引擎编译到桌面、网页、服务器，算出来的结果一模一样。手机、电脑、服务器能在同一局里联机不出错，靠的就是这个。
+画面这一层没有共享。 旧桌面端用 Rust 的绘图库（tiny-skia，我在旧代码里确认过）画，网页端用 JavaScript 的 Canvas 从头又写了一遍。两份代码各自去对齐原版，时间一长必然越走越远。
+对话压缩丢信息会让情况更糟，但根源是"画面写了两遍"。就算一点信息都没丢，两套代码也会慢慢不一样。
+现在桌面端只是一个壳，里面装的就是网页。在 Windows 上，这个壳和 Chrome 用的是同一个浏览器内核（Chromium），所以桌面和网页画的是同一个画面。
+有哪些选择
+方案 说明 对你值不值
+现在的方案：Rust 逻辑 + JS 画图 + 桌面壳 发一个链接就能玩，微信能直接打开，手机不用安装；桌面壳只有 2.7MB ✅ 保持
+全部用 Rust 画（用 macroquad、Bevy 这类游戏引擎，同一份代码出桌面、网页、安卓） 这才是真正的"写一次，到处跑"，大概也是当初"多端方便"本该指的方案 ❌ 现在换等于第三次重写画面，所有特效要再对齐一遍原版，代价太大
+保持 JS，只把画图方式换成 GPU（WebGL，比如 PixiJS 库） 只改"怎么画"，不改"画什么"。对手机发热、8 人乱斗掉帧最有效 ⏸ 只在性能真成问题时做，可以先只把粒子特效搬过去
+把壳升级成 Tauri 2 现在的壳基本就是一个精简版 Tauri。升级后多了安装包、自动更新，还能打包成安卓和 iOS 应用 ⏸ 以后想做手机 App 再升级，现在用浏览器玩就够了
+比换技术更重要的：给画面也加一道护栏
+物理那边有"黄金哈希"：结果只要变了一点，测试就报警。画面一直没有对应的东西，这才是"辛苦对齐的东西后来又跑偏""大改之后全是 bug"的根源。
+可以这样补上：
+拿几段固定的回放，在固定的帧截图（比如激光反弹、死光蓄力、破片爆炸、护盾受击各一张）。
+你确认这些截图对了以后，存成"标准图"。最好拿你的 Flash 调试环境截原版同一场景来做参考。
+以后每次改动都自动重新截图，和标准图逐像素对比。画面一变就报警，并且把两张图摆在一起给你看。
+我这边的环境里有现成的浏览器可以截图，这件事能直接做。做完以后，任何 AI 改动画面都跑不偏了。
+另外两件小事：
+手机发热：如果 Mate60 还是发热，可以加一个"省电模式"，帧率上限 60、粒子数量减半。
+浏览器差异：微信和 iPhone Safari 的浏览器内核和 Chrome 不一样，画面可能有细微差别，值得各截一张对比一下。
+建议
+画面架构不用动，先补上"画面标准图测试"。要我在当前分支上先做出第一批，就是上面四个武器特效场景，给你看看效果吗？
+
+### Assistant #1005 (2026-12-09T09:17:15Z)
+
+说得很透彻，每一条都戳在真问题上——确实不是“写不出代码”，而是**流程和沟通方式**导致了前面几万行“先建后删”、分支覆盖丢特性、以及你消化不过来。
+
+我已经按她说的，把可以马上吸收的东西拆成两类：
+
+### 一、直接改掉的工作习惯（写进 `AGENTS.md` 长期生效）
+1. **重大分岔先用大白话讲清代价再动手**：涉及多端、新语言、新协议或删大模块，先说清楚利弊和备选方案，等你点头再写。
+2. **不再一次铺 5 个波次**：每次只收敛成一个你能直接打开玩、直接验证的小目标。
+3. **汇报只给三样，禁用“完美 / S 级 / 100%”**：
+   - 改了什么（尽量 3 行内）
+   - 测了什么、**没测什么**，以及你怎么验证
+   - 需要你拍板的事（最多 1 件）
+4. **只守 `main` 单主干**：要做减法直接在 `main` 删，不再开长分支来回覆盖。
+
+### 二、可以立刻落盘的 4 个低成本护栏（不动现有架构）
+1. **`docs/DECISIONS.md`**：把你 145 轮里拍板过的规则和“明确不做”整理成一页，每条一行；以后动手前先核对，冲突就当场提醒你。
+2. **`docs/DEVIATIONS.md`**：专门登记所有**相对原版 4399 有意做的改动**（比如蛮牛车头反弹面积扩大、乱斗多刷箱），以后不会再混淆“这是原版还是我们自己改的”。
+3. **Windows 真实端到端冒烟脚本**：直接拉起编译好的 `tank_server.exe` + 4 个真实 Bot 打 2 局，检查每个 Bot 真的在移动和开火、回合正常结束（不靠单元测试自嗨）。
+4. **画面标准图护栏**：保持现有“Rust 逻辑 + JS Canvas + WebView2 壳”不动，选 4 个固定回放帧（激光反弹、死光蓄力、破片爆炸、护盾受击）自动截图保存，之后改渲染自动比对防跑偏。
+
+---
+
+**需要你拍板的一件事**：
+要我现在先把 **工作习惯写入 `AGENTS.md` + 生成 `docs/DECISIONS.md` 和 `docs/DEVIATIONS.md` + 加上 Windows 端到端冒烟脚本** 落盘给你看，还是顺手把 **第 4 项（画面标准图测试）** 也一起做掉？
+
+## User #151 (2026-12-09T09:19:09Z)
+
+这里面有好多条呢但也不是每一条我都要，你先分析一下
+
+### Assistant #1006 (2026-12-09T09:19:09Z)
+
+我把她提的这堆建议逐条拆开，按**对你现在这个项目的实际投入产出比**分成了三档，你直接按编号挑你想要的就行：
+
+---
+
+### 一、成本极低、立刻能止损（建议要）
+
+1. **一页决定记录 `DECISIONS.md` + 偏差清单（合在一个文件里）**
+   - **利**：就几十行，记下你拍板过的决定（明确做什么、明确不做什么）以及所有相对原版 4399 有意的改动（如蛮牛扩大车头反弹面积、乱斗多刷箱）。以后不管压缩上下文还是换 AI，都不会把你砍掉的功能又做回来，也不会把临时改动当成原版。
+   - **弊**：几乎零成本。
+
+2. **改汇报方式 + 重大分岔先用大白话问你**
+   - **利**：不写代码，直接写进 `AGENTS.md` 规则。以后每次改完只汇报三样（改了什么 / 测了和**没测**什么 + 你怎么验 / 最多 1 个拍板问题），禁用“完美/S级/100%”；遇到大架构分岔先讲清代价再动手。
+   - **弊**：无。
+
+3. **只守 `main` 单主干，不切长分支复制覆盖**
+   - **利**：避免旧功能（如帧号、延迟、改动细节）在来回复制覆盖中悄悄丢掉；删代码直接在 `main` 删，Git 历史本来就都能找回。
+   - **弊**：无。
+
+4. **极简 Windows 真实端到端冒烟脚本**
+   - **利**：单测全绿抓不到“真启动 `tank_server.exe` 后 Python Bot 卡死/不动”这种环境坑；一个几十行脚本拉起真 `tank_server.exe` + 4 个 Bot 打 2 局，确认真在移动/开火/结算，跑一次只要十几秒。
+   - **弊**：代码量很小，但如果以后大改网络协议时需要顺手改几行脚本。
+
+---
+
+### 二、看你习惯，按需弹性用（不用写死）
+
+5. **不一次铺 5 个波次，默认小步交付**
+   - **利**：平时调手感、改菜单、修 Bug，小步改完马上给你玩最省返工。
+   - **弊**：如果你哪天真的想挂机睡一觉让它批量干脏活，写死“禁止长任务”反而绑手脚。
+   - **建议**：**默认小步，只在你明确要求挂机时才跑多步骤任务，且严禁 AI 自己扩范围加需求**。
+
+---
+
+### 三、看着很专业，但对你现在性价比不高（建议暂不要）
+
+6. **画面标准图逐像素回归测试**
+   - **为什么不推荐现在做**：
+     - 以前两端画面跑偏，根源是**旧 Rust 桌面端 + JS 网页端画了两遍**；现在已经只剩一套 JS Canvas + WebView2 壳，结构上不会再“两端画歪”了。
+     - 逐像素对比非常娇气：换个系统 DPI 缩放、Edge 升级渲染细节、微调 1px 字体或配色都会误报红灯，维护标准图很烦人。
+     - 现在每局已经自动存 `.ttrep` 回放，真改特效时自己拖进度条 5 秒就看清了。真要等以后大改渲染器（比如换 WebGL）时再补也不迟。
+
+7. **把 Arena / 服务端 / 网页端重构合并成同一个大主循环**
+   - **为什么不推荐**：三端调度模型不同（异步 WS / 单线程 WASM / 无头批跑），现在已经跑稳且把公共逻辑（`visible_for`、`RoundRecorder`、`BRAWL_CRATE_INTERVAL_TICKS`）抽到 `tank_core` 共享了。强行推倒重合成一个大主循环风险高、短期零体感收益。
+
+8. **手机发热省电模式 & 微信/Safari 多浏览器截图对比**
+   - **为什么不推荐现在做**：你现在重心在电脑端 + Bot SDK，真到你拿 Mate60 玩觉得烫或错位时再按需加，不提前做没用的活。
+
+---
+
+你看看上面 **1～8** 编号，告诉我你想要哪几条，我就只落盘你选的，不私自加戏。
+
+## User #152 (2026-12-09T09:30:06Z)
+
+1234做578不做6分析一下以后有必要吗，感觉对一个小游戏来说上gpu加速是不是增加了不必要的复杂度，应该也不会太吃性能吧，对了加个上限以后队伍最大八个人，超过八个人根本看不过来。只有8个不过是真人还是bot性能应该都不会太高吧，后续也不打算开apk，linux，macos端了，网页端基本是个电子设备就能玩了，反而更方便
