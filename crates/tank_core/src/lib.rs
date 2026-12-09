@@ -30,8 +30,9 @@ pub use maze::{
     Cell, DeadEndPenalties, DistanceField, Maze, MazeError, WallHitQuery, WallSegment,
 };
 pub use replay::{
-    decode_input, encode_input, ReplayActionKind, ReplayTickAction, RoundRecorder, TtrepError,
-    TtrepReplay, TTREP_MAGIC, TTREP_VERSION, TTREP_VERSION_V2,
+    decode_input, encode_input, sanitize_team_msg, ReplayActionKind, ReplayTickAction,
+    RoundRecorder, TtrepError, TtrepReplay, MAX_TEAM_MSG_BYTES, MAX_TEAM_MSG_CHARS,
+    TEAM_MSG_COOLDOWN_TICKS, TTREP_MAGIC, TTREP_VERSION, TTREP_VERSION_V2,
 };
 pub use rng::{GameRng, SplitMix64};
 pub use snapshot::{BulletSnapshot, RenderSnapshot, TankSnapshot};

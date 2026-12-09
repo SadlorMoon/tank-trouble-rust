@@ -6,7 +6,7 @@ description: Mandatory project rules and persistent user preferences for tank-tr
 
 ## 1. 推送前同步当前活跃主会话的完整对话记录（严禁覆盖历史归档）
 - **Part 1 历史归档（只读封存）**：会话 `229e06ff-3ead-4a17-8d0b-a38d4bb696aa`（`TANK`）已完整封存在 `docs/CONVERSATION_PURE_4399.md` 与 `docs/raw_transcript/transcript_pure_4399.jsonl`，**严禁用任何新会话 ID 覆盖**（`tools/sync_conversation_log.py` 已内置防覆盖保护）。
-- **Part 2 当前活跃主会话**：`<待新会话填入 Part 2 对话 ID>`（新会话首次接手时立刻把自己的 Conversation ID 登记到此行及上层 `../AGENTS.md`）。
+- **Part 2 当前活跃主会话**：`6cb9daeb-737e-4690-8066-ec796cfd7be8`（新会话首次接手时立刻把自己的 Conversation ID 登记到此行及上层 `../AGENTS.md`）。
 - **每次 `git push` 到 `origin/main` 之前**，针对当前活跃主会话执行：
   ```powershell
   py -3 tools/sync_conversation_log.py <ACTIVE_CONV_ID> --suffix p2
@@ -19,6 +19,7 @@ description: Mandatory project rules and persistent user preferences for tank-tr
 - **先读 `docs/DECISIONS.md`**：所有已拍板的产品边界、明确不做的事与原版 4399 有意偏差集中记录在 `docs/DECISIONS.md`；改动如与其冲突，必须先提醒用户确认。
 - **单主干与协作沟通**：
   - 只维护 `main` 单主干，做减法直接在 `main` 上删，禁止多分支“复制覆盖 `main`”。
+  - **并行子代理常态化（适配本机 `i5-10210U 4C/8T + 16GB RAM`）**：后续所有多模块任务默认并行启动 **2～3 个 `Carbon High`（`Model: "inherit"`）子代理** 按无交集文件分工执行；子代理不并发跑全量 `cargo` 构建（局部检查限 `CARGO_BUILD_JOBS=2`），由主代理统一收口测试与构建。
   - 重大架构分岔动手前先用大白话讲清代价让用户拍板；每次汇报只写：改了什么（尽量 3 行内）、测了什么与**没测什么**、需要拍板的事（最多 1 件），不用“完美 / S 级 / 100%”等词汇。
 - **经典 4399 模式零污染**：经典规则下的核心物理与黄金哈希必须保持比特一致。
 - **桌面端/Web 端构建习惯（Windows PowerShell 5.1，本机 MSVC Rust 工具链）**：

@@ -310,6 +310,68 @@ def run_server_checks() -> None:
         finally:
             ws.close()
 
+        # 4. External `tank_arena.exe connect` joins a live room with unmodified starter bot!
+        starter_py = REPO_ROOT / "mods" / "_templates" / "bot_template" / "bot.py"
+        ws_host = MiniWsClient("127.0.0.1", port, "/ws", timeout=5.0)
+        try:
+            ws_host.send_binary(encode_join("e2e_connect", "ConnectHost", role=0))
+            _ = ws_host.recv_binary()  # Welcome
+
+            connect_proc = subprocess.Popen(
+                [
+                    str(ARENA_EXE),
+                    "connect",
+                    "--server", f"127.0.0.1:{port}",
+                    "--room", "e2e_connect",
+                    "--bot", f'cmd:python "{starter_py}"',
+                    "--name", "E2EBridgeBot",
+                    "--timeout-ms", "35",
+                    "--json",
+                ],
+                cwd=str(REPO_ROOT),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                creationflags=creationflags,
+            )
+            try:
+                # Wait for BotBridge join + SetReady LobbyUpdates, then start match
+                _ = ws_host.recv_binary()  # LobbyUpdate (join)
+                ws_host.send_binary(encode_start_match(439902))
+
+                bridge_ticks = 0
+                bridge_nonzero = 0
+                t0_bridge = time.monotonic()
+                while bridge_ticks < 35 and time.monotonic() - t0_bridge < 8.0:
+                    raw = ws_host.recv_binary()
+                    parsed = decode_tick_broadcast(raw)
+                    if parsed is None:
+                        continue
+                    _tick, inputs = parsed
+                    bridge_ticks += 1
+                    if len(inputs) >= 2 and inputs[1] != 0:
+                        bridge_nonzero += 1
+                if bridge_ticks < 35:
+                    err_out = ""
+                    if connect_proc.poll() is not None and connect_proc.stderr:
+                        err_out = connect_proc.stderr.read()
+                    fail(f"e2e_connect only stepped {bridge_ticks} ticks (err={err_out})")
+                if bridge_nonzero == 0:
+                    fail("external `tank_arena.exe connect` starter bot emitted 0 non-zero inputs in 35 live ticks")
+                print(
+                    f"[E2E OK] tank_arena connect live BotBridge vs Human (ticks={bridge_ticks}, "
+                    f"bot_active_ticks={bridge_nonzero})"
+                )
+            finally:
+                if connect_proc.poll() is None:
+                    connect_proc.terminate()
+                    try:
+                        connect_proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        connect_proc.kill()
+        finally:
+            ws_host.close()
+
         # Give room brief moment to flush partial replay on disconnect/shutdown
         proc.terminate()
         try:

@@ -1829,3 +1829,336 @@ async fn server_host_set_teams_applies_arbitrary_1v2_teams_and_syncs_snapshot() 
     host.close().await;
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn live_online_bot_bridge_connect_plays_full_2v2_round_with_human_mouse_and_team_say() {
+    use tank_arena::{run_connect, BotSpec, ConnectConfig};
+    use tank_core::TtrepReplay;
+    use tank_net::{decode_server_msg_ext, encode_client_input_ext, MouseAimInput};
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp_root = std::env::temp_dir().join(format!("tank_t3_t4_live_{nanos}"));
+    let temp_web = temp_root.join("web");
+    std::fs::create_dir_all(&temp_web).unwrap();
+    std::fs::write(temp_web.join("index.html"), "<html></html>").unwrap();
+
+    // Unmodified official starter bot template (0 lines changed!)
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let starter_bot = repo_root
+        .join("mods")
+        .join("_templates")
+        .join("bot_template")
+        .join("bot.py");
+    assert!(starter_bot.is_file(), "missing starter bot template");
+
+    // Team-1 sender & receiver Python bots to verify online T4 `say` -> `team_msgs` + T2.1 `events`
+    let team1_sender_py = temp_root.join("team1_sender.py");
+    let team1_receiver_py = temp_root.join("team1_receiver.py");
+    let receiver_log = temp_root.join("receiver_log.json");
+
+    std::fs::write(
+        &team1_sender_py,
+        concat!(
+            "import json, sys\n",
+            "sent_plan = False\n",
+            "for line in sys.stdin:\n",
+            "    if not line.strip(): continue\n",
+            "    obs = json.loads(line)\n",
+            "    if obs.get('type') == 'end': break\n",
+            "    t = int(obs.get('tick', 0))\n",
+            "    act = {'round': obs.get('round'), 'tick': t, 'forward': True, 'fire': (t % 4 == 0)}\n",
+            "    if (not sent_plan) and t >= 1:\n",
+            "        act['say'] = 'online_team1_plan'\n",
+            "        sent_plan = True\n",
+            "    print(json.dumps(act), flush=True)\n",
+        ),
+    )
+    .unwrap();
+
+    let log_path_escaped = receiver_log.to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        &team1_receiver_py,
+        format!(
+            concat!(
+                "import json, sys\n",
+                "team_msgs = []\n",
+                "event_kinds = set()\n",
+                "for line in sys.stdin:\n",
+                "    if not line.strip(): continue\n",
+                "    obs = json.loads(line)\n",
+                "    if obs.get('type') == 'end':\n",
+                "        with open('{log_path_escaped}', 'w', encoding='utf-8') as f:\n",
+                "            json.dump({{'team_msgs': team_msgs, 'events': sorted(event_kinds)}}, f)\n",
+                "        break\n",
+                "    for m in (obs.get('team_msgs') or []):\n",
+                "        team_msgs.append(m)\n",
+                "    for ev in (obs.get('events') or []):\n",
+                "        if isinstance(ev, dict) and 'kind' in ev:\n",
+                "            event_kinds.add(ev['kind'])\n",
+                "    t = int(obs.get('tick', 0))\n",
+                "    print(json.dumps({{'round': obs.get('round'), 'tick': t, 'forward': True, 'left': True, 'fire': (t % 3 == 0)}}), flush=True)\n",
+            ),
+            log_path_escaped = log_path_escaped,
+        ),
+    )
+    .unwrap();
+
+    let server = spawn_server(ServerConfig {
+        bind_addr: "127.0.0.1:0".to_string(),
+        max_rooms: 4,
+        tick_hz: 100, // Fast 100Hz server clock so a full round finishes in ~1-2s
+        web_dir: Some(temp_web),
+        auto_record_replays: true,
+        ..ServerConfig::default()
+    })
+    .await
+    .expect("spawn live server");
+    let ws_url = server.ws_url();
+
+    // Slot 0: Human host in browser (Team 0)
+    let mut host = TestClient::connect(&ws_url).await;
+    host.send(&ClientMsg::JoinRoom {
+        room_id: "LIVE-BRIDGE-2V2".to_string(),
+        player_name: "WebHuman".to_string(),
+        role: SeatRole::Human,
+        reconnect_token: None,
+    })
+    .await;
+    let _ = host.recv().await; // Welcome
+
+    // Spawn 3 external `tank_arena::run_connect` bot bridges:
+    // Slot 1: Unmodified starter_bot.py (Team 0, ally of WebHuman)
+    // Slot 2: team1_sender.py (Team 1)
+    // Slot 3: team1_receiver.py (Team 1)
+    let ws1 = ws_url.clone();
+    let starter_cmd = format!("cmd:python -u \"{}\"", starter_bot.display());
+    let h_starter = tokio::task::spawn_blocking(move || {
+        run_connect(&ConnectConfig {
+            server: ws1,
+            room: "LIVE-BRIDGE-2V2".to_string(),
+            bot: BotSpec::parse(&starter_cmd).unwrap(),
+            name: Some("StarterTemplate".to_string()),
+            timeout_ms: 40,
+            auto_ready: true,
+            max_rounds: Some(1),
+        })
+    });
+
+    // Wait for Slot 1 to join so seat order is deterministic (1, then 2, then 3)
+    loop {
+        if let ServerMsg::LobbyUpdate { seats, .. } = host.recv().await {
+            if seats.iter().filter(|s| s.occupied).count() == 2 {
+                break;
+            }
+        }
+    }
+
+    let ws2 = ws_url.clone();
+    let sender_cmd = format!("cmd:python -u \"{}\"", team1_sender_py.display());
+    let h_sender = tokio::task::spawn_blocking(move || {
+        run_connect(&ConnectConfig {
+            server: ws2,
+            room: "LIVE-BRIDGE-2V2".to_string(),
+            bot: BotSpec::parse(&sender_cmd).unwrap(),
+            name: Some("Team1Sender".to_string()),
+            timeout_ms: 40,
+            auto_ready: true,
+            max_rounds: Some(1),
+        })
+    });
+
+    loop {
+        if let ServerMsg::LobbyUpdate { seats, .. } = host.recv().await {
+            if seats.iter().filter(|s| s.occupied).count() == 3 {
+                break;
+            }
+        }
+    }
+
+    let ws3 = ws_url.clone();
+    let recv_cmd = format!("cmd:python -u \"{}\"", team1_receiver_py.display());
+    let h_receiver = tokio::task::spawn_blocking(move || {
+        run_connect(&ConnectConfig {
+            server: ws3,
+            room: "LIVE-BRIDGE-2V2".to_string(),
+            bot: BotSpec::parse(&recv_cmd).unwrap(),
+            name: Some("Team1Receiver".to_string()),
+            timeout_ms: 40,
+            auto_ready: true,
+            max_rounds: Some(1),
+        })
+    });
+
+    loop {
+        if let ServerMsg::LobbyUpdate { seats, .. } = host.recv().await {
+            if seats.iter().filter(|s| s.occupied).count() == 4
+                && seats.iter().skip(1).take(3).all(|s| s.ready)
+            {
+                break;
+            }
+        }
+    }
+
+    // Configure 2v2 teams [0, 0, 1, 1] and small open 4x3 maze / default config for fast round completion
+    let mut teams = [0u8; 8];
+    teams[0] = 0;
+    teams[1] = 0;
+    teams[2] = 1;
+    teams[3] = 1;
+    host.send(&ClientMsg::HostCommand(HostAction::SetTeams {
+        len: 4,
+        teams,
+    }))
+    .await;
+    let _ = host.recv().await;
+
+    host.send(&ClientMsg::HostCommand(HostAction::StartMatch {
+        seed: Some(439909),
+    }))
+    .await;
+
+    // Human host plays actively with Classic Mouse (mode = 1) and checks that Team 0 NEVER receives Team 1's `say`!
+    let mut host_battle: Option<Battle> = None;
+    let mut hits = Vec::new();
+    let mut host_leaked_enemy_msg = false;
+
+    loop {
+        let Some(Ok(Message::Binary(raw))) =
+            tokio::time::timeout(Duration::from_secs(15), host.ws.next())
+                .await
+                .expect("timed out waiting for round completion")
+        else {
+            break;
+        };
+        let (msg, mouse_aims, net_team_msgs) = decode_server_msg_ext(&raw).expect("decode ext");
+        for m in &net_team_msgs {
+            if m.text.contains("online_team1_plan") {
+                host_leaked_enemy_msg = true;
+            }
+        }
+        match msg {
+            ServerMsg::LobbyUpdate { .. } => {}
+            ServerMsg::MatchStart(info) => {
+                host_battle = Some(
+                    Battle::new_configured_round(
+                        usize::from(info.tank_count),
+                        info.options,
+                        info.fixed_maze,
+                        info.seed,
+                        info.spread_spawns,
+                        info.team_2v2,
+                    )
+                    .unwrap(),
+                );
+            }
+            ServerMsg::StateSnapshot { state_bytes, .. } => {
+                host_battle = Some(Battle::from_state_bytes(&state_bytes).unwrap());
+            }
+            ServerMsg::TickBroadcast(frame) => {
+                let b = host_battle.as_mut().expect("host battle initialized");
+                let prev_round = b.round_number();
+                let mut inps = Vec::with_capacity(frame.inputs.len());
+                for (idx, &byte) in frame.inputs.iter().enumerate() {
+                    inps.push(tank_net::decode_input_byte(byte));
+                    match mouse_aims.get(idx).copied().flatten() {
+                        Some(m) if m.mode == 1 => {
+                            let p = tank_core::Point::new(f64::from(m.x), f64::from(m.y));
+                            b.set_mouse_aim(idx, Some(p));
+                            b.set_remote_aim(idx, Some(p));
+                        }
+                        Some(m) if m.mode == 2 => {
+                            let p = tank_core::Point::new(f64::from(m.x), f64::from(m.y));
+                            b.set_mouse_aim(idx, None);
+                            b.set_remote_aim(idx, Some(p));
+                        }
+                        _ => {
+                            b.set_mouse_aim(idx, None);
+                            b.set_remote_aim(idx, None);
+                        }
+                    }
+                }
+                b.step_into(&inps, &mut hits).unwrap();
+                if let Some(cs) = frame.server_checksum {
+                    assert_eq!(b.state_checksum(), cs, "human host must stay bit-exact");
+                }
+                // Drive WebHuman forward + fire with Classic Mouse aim!
+                let fire_bit = if frame.tick % 3 == 0 { 0x11u8 } else { 0x01u8 };
+                let aim = MouseAimInput::new(
+                    1,
+                    160.0 + ((frame.tick % 40) as f64) * 3.0,
+                    140.0 + ((frame.tick % 30) as f64) * 2.0,
+                );
+                let out = encode_client_input_ext(b.tick(), fire_bit, None, aim, None);
+                host.send_raw_binary(out).await;
+
+                if b.round_number() != prev_round {
+                    break;
+                }
+            }
+            other => panic!("unexpected server msg: {other:?}"),
+        }
+    }
+
+    assert!(
+        !host_leaked_enemy_msg,
+        "Team 0 human host must NEVER receive Team 1's `say` over WebSocket"
+    );
+
+    let rep_starter = h_starter.await.unwrap().expect("starter bot connect ok");
+    let rep_sender = h_sender.await.unwrap().expect("team1 sender connect ok");
+    let rep_receiver = h_receiver.await.unwrap().expect("team1 receiver connect ok");
+    assert_eq!(rep_starter.rounds_completed, 1);
+    assert_eq!(rep_sender.rounds_completed, 1);
+    assert_eq!(rep_receiver.rounds_completed, 1);
+    assert!(rep_starter.ticks_simulated > 20);
+
+    // Verify Team 1 receiver got Team 1 sender's `say` AND T2.1 `events`!
+    let log_raw = std::fs::read_to_string(&receiver_log).expect("read receiver_log.json");
+    let log_json: serde_json::Value = serde_json::from_str(&log_raw).unwrap();
+    let got_msgs = log_json["team_msgs"].as_array().unwrap();
+    assert!(
+        got_msgs
+            .iter()
+            .any(|m| m["from"] == 2 && m["text"] == "online_team1_plan"),
+        "Team 1 receiver must receive Team 1 sender's `online_team1_plan`, got: {got_msgs:?}"
+    );
+    let got_events = log_json["events"].as_array().unwrap();
+    assert!(
+        got_events.iter().any(|e| e == "weapon_fired"),
+        "online bot must receive T2.1 `weapon_fired` events, got: {got_events:?}"
+    );
+    assert!(
+        got_events.iter().any(|e| e == "kill"),
+        "online bot must receive T2.1 `kill` events in full round, got: {got_events:?}"
+    );
+
+    // Verify server auto-recorded `.ttrep` v2 replay contains the team message!
+    host.close().await;
+    server.shutdown().await;
+
+    let replays_dir = temp_root.join("replays");
+    let mut found_team_msg_in_replay = false;
+    if let Ok(entries) = std::fs::read_dir(&replays_dir) {
+        for entry in entries.flatten() {
+            if entry.path().extension().and_then(|s| s.to_str()) == Some("ttrep") {
+                let rep = TtrepReplay::load_from_file(entry.path()).expect("decode server ttrep");
+                if rep
+                    .team_messages()
+                    .iter()
+                    .any(|&(_, slot, txt)| slot == 2 && txt == "online_team1_plan")
+                {
+                    found_team_msg_in_replay = true;
+                }
+            }
+        }
+    }
+    assert!(
+        found_team_msg_in_replay,
+        "server `.ttrep` v2 replay must persist `online_team1_plan` team message"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_root);
+}

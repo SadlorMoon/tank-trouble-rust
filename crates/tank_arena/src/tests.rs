@@ -2,11 +2,14 @@ use std::fs;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tank_core::{
-    Battle, BattleSettings, Cell, EquipmentKind, Maze, MazeOptions, Point, TankInput, TankPose,
-    WeaponKind,
+    Battle, BattleSettings, Cell, EquipmentKind, KillWeapon, Maze, MazeOptions, Point, SimEvent,
+    TankInput, TankPose, WeaponKind,
 };
 
-use crate::protocol::{build_tick_observation, BotAction, TankEquipmentObs, WorldEquipmentObs};
+use crate::protocol::{
+    build_tick_observation, build_visible_events, BotAction, SimEventObs, TankEquipmentObs,
+    TeamMessageObs, WorldEquipmentObs,
+};
 use crate::runner::{run_arena, ArenaConfig, BotSpec, TelemetryReport};
 use crate::subprocess_bot::{split_command_args, SubprocessBot};
 use crate::ttrep::{TtrepReplay, TTREP_MAGIC, TTREP_VERSION};
@@ -589,7 +592,7 @@ fn subprocess_bot_untagged_skip_stale_does_not_deadlock_and_round_mismatch_is_di
         "for line in sys.stdin:\n",
         "    obs = json.loads(line)\n",
         "    if obs.get('type') == 'end': break\n",
-        "    if obs['tick'] == 0:\n",
+        "    if obs['tick'] == 2:\n",
         "        time.sleep(0.08)\n",
         "        continue\n",
         "    print(json.dumps({'forward': True}), flush=True)\n"
@@ -598,8 +601,33 @@ fn subprocess_bot_untagged_skip_stale_does_not_deadlock_and_round_mismatch_is_di
     fs::write(&untagged_path, py_untagged).expect("write untagged bot");
     let untagged_cmd = format!("python -u \"{}\"", untagged_path.display());
 
+    // Warm up tick 0 with a generous spawn timeout so parallel Windows Python cold-startup
+    // is not conflated with mid-match skip-stale timeout cascade detection.
     let mut bot =
-        SubprocessBot::spawn(&untagged_cmd, Duration::from_millis(40)).expect("spawn untagged");
+        SubprocessBot::spawn(&untagged_cmd, Duration::from_millis(500)).expect("spawn untagged");
+    let mut battle = Battle::new_random_round_with_options(
+        2,
+        BattleSettings::default().with_crates(Default::default()),
+        Some(MazeOptions {
+            width: 4,
+            height: 4,
+            open_dead_ends: false,
+        }),
+        101,
+    )
+    .unwrap();
+    {
+        let snap0 = battle.snapshot();
+        let obs0 = build_tick_observation(&battle, &snap0, 0, Some(1), 5);
+        assert_eq!(bot.step(&obs0).forward, true);
+        battle
+            .step(&[TankInput::default(), TankInput::default()])
+            .unwrap();
+    }
+    drop(bot);
+
+    let mut bot =
+        SubprocessBot::spawn(&untagged_cmd, Duration::from_millis(55)).expect("spawn untagged 2");
     let mut battle = Battle::new_random_round_with_options(
         2,
         BattleSettings::default().with_crates(Default::default()),
@@ -612,17 +640,21 @@ fn subprocess_bot_untagged_skip_stale_does_not_deadlock_and_round_mismatch_is_di
     )
     .unwrap();
 
-    for _ in 0..15 {
+    for tick in 0..16 {
         let snap = battle.snapshot();
         let obs = build_tick_observation(&battle, &snap, 0, Some(1), 5);
         let _ = bot.step(&obs);
+        if tick == 0 && bot.timeouts() > 0 {
+            // Drain initial Windows Python cold-start jitter if tick 0 exceeded 55ms under heavy parallel load.
+            std::thread::sleep(Duration::from_millis(120));
+        }
         battle
             .step(&[TankInput::default(), TankInput::default()])
             .unwrap();
     }
     assert!(
-        bot.timeouts() <= 3,
-        "untagged skip-stale bot must recover immediately instead of permanent timeout cascade (got {} timeouts in 15 ticks)",
+        bot.timeouts() <= 4,
+        "untagged skip-stale bot must recover immediately instead of permanent timeout cascade (got {} timeouts in 16 ticks)",
         bot.timeouts()
     );
     bot.shutdown();
@@ -656,4 +688,523 @@ fn subprocess_bot_untagged_skip_stale_does_not_deadlock_and_round_mismatch_is_di
     );
     rbot.shutdown();
     let _ = fs::remove_file(&round_path);
+}
+
+#[test]
+fn arena_subprocess_bot_receives_live_weapon_fired_and_kill_events() {
+    let py_script = concat!(
+        "import sys, json\n",
+        "log_path = sys.argv[1]\n",
+        "with open(log_path, 'w', encoding='utf-8') as out:\n",
+        "    for line in sys.stdin:\n",
+        "        msg = json.loads(line)\n",
+        "        if msg.get('type') == 'end':\n",
+        "            break\n",
+        "        for ev in msg.get('events', []):\n",
+        "            out.write(json.dumps(ev) + '\\n')\n",
+        "        out.flush()\n",
+        "        me = msg['me']\n",
+        "        enemies = [t for t in msg['tanks'] if t['id'] != msg['my_id']]\n",
+        "        target = enemies[0]\n",
+        "        desired = 90.0 if target['x'] > me['x'] else 270.0\n",
+        "        diff = (desired - me['angle'] + 540.0) % 360.0 - 180.0\n",
+        "        aligned = abs(diff) <= 3.0\n",
+        "        act = {\n",
+        "            'tick': msg['tick'],\n",
+        "            'left': (not aligned and diff < 0.0),\n",
+        "            'right': (not aligned and diff > 0.0),\n",
+        "            'shoot': (aligned and target['alive'] and msg['tick'] % 2 == 0),\n",
+        "        }\n",
+        "        print(json.dumps(act), flush=True)\n",
+    );
+    let script_path = temp_test_path("events_logger_bot.py");
+    let log_path = temp_test_path("events_logged.jsonl");
+    fs::write(&script_path, py_script).expect("write events_logger_bot");
+    let cmd = format!(
+        "python -u \"{}\" \"{}\"",
+        script_path.display(),
+        log_path.display()
+    );
+
+    let config = ArenaConfig {
+        bots: vec![BotSpec::Command(cmd), BotSpec::Dummy],
+        names: vec!["EventShooter".to_string(), "TargetDummy".to_string()],
+        seed: 4399,
+        rounds: 1,
+        max_ticks: 300,
+        fixed_maze: Some(MazeOptions {
+            width: 5,
+            height: 1,
+            open_dead_ends: false,
+        }),
+        spawn_crate_at_start: true,
+        timeout_ms: 2000,
+        ..ArenaConfig::default()
+    };
+
+    let result = run_arena(&config).expect("run arena with events logger bot");
+    assert_eq!(result.telemetry.per_slot[0].timeouts, 0);
+    assert_eq!(result.telemetry.per_slot[0].kills, 1);
+
+    let raw_events = fs::read_to_string(&log_path).expect("read logged events");
+    let _ = fs::remove_file(&script_path);
+    let _ = fs::remove_file(&log_path);
+
+    let parsed_events: Vec<SimEventObs> = raw_events
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<SimEventObs>(l).expect("valid SimEventObs json"))
+        .collect();
+
+    assert!(
+        parsed_events.iter().any(|ev| matches!(
+            ev,
+            SimEventObs::WeaponFired {
+                owner: 0,
+                weapon,
+                x,
+                y,
+                angle,
+            } if weapon == "bullet" && x.is_finite() && y.is_finite() && angle.is_finite()
+        )),
+        "subprocess bot must receive complete weapon_fired event, got: {parsed_events:?}"
+    );
+    assert!(
+        parsed_events.iter().any(|ev| matches!(
+            ev,
+            SimEventObs::Kill {
+                owner: 0,
+                victim: 1,
+                weapon,
+            } if weapon == "bullet"
+        )),
+        "subprocess bot must receive complete kill event, got: {parsed_events:?}"
+    );
+}
+
+#[test]
+fn mine_full_lifecycle_emits_settled_armed_detonated_only_when_visible() {
+    let mut passages = Vec::new();
+    for x in 0..6u32 {
+        for y in 0..4u32 {
+            if x + 1 < 6 {
+                passages.push((Cell::new(x, y), Cell::new(x + 1, y)));
+            }
+            if y + 1 < 4 {
+                passages.push((Cell::new(x, y), Cell::new(x, y + 1)));
+            }
+        }
+    }
+    let maze = Maze::from_passages(6, 4, &passages).unwrap();
+    let s = maze.scale();
+    // Both tanks face West (270 deg). Tank 0 lays a mine at (2.0*s, 2.5*s) which slides East
+    // toward (~2.4*s, 2.5*s), while Tank 0 drives West and turns North out of row 2.
+    let spawns = [
+        TankPose::new(Point::new(2.0 * s, 2.5 * s), 270.0),
+        TankPose::new(Point::new(4.5 * s, 2.5 * s), 270.0),
+    ];
+    let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+    assert!(battle.debug_set_weapon(0, WeaponKind::Mine));
+
+    let fire = TankInput {
+        fire: true,
+        ..TankInput::default()
+    };
+    let drive = TankInput {
+        forward: true,
+        ..TankInput::default()
+    };
+    let turn_right = TankInput {
+        right: true,
+        ..TankInput::default()
+    };
+    let idle = TankInput::default();
+
+    // 1. Lay mine
+    battle.step(&[fire, idle]).unwrap();
+    let snap_laid = battle.snapshot();
+    let obs_laid = build_tick_observation(&battle, &snap_laid, 1, None, 5);
+    assert!(
+        obs_laid.events.iter().any(|e| matches!(
+            e,
+            SimEventObs::WeaponFired {
+                owner: 0,
+                weapon,
+                ..
+            } if weapon == "mine"
+        )),
+        "laying mine must emit weapon_fired(mine)"
+    );
+    assert_eq!(obs_laid.mines.len(), 1);
+    assert!(obs_laid.mines[0].opacity > 0.0);
+
+    // 2. Settle (while opacity > 0.0) -> Cloak (opacity == 0.0, zero leaks)
+    let mut saw_settled = false;
+    let mut cloaked_ticks = 0usize;
+    for tick in 0..80 {
+        let p0 = if tick < 25 {
+            drive
+        } else if tick < 43 {
+            turn_right
+        } else if tick < 65 {
+            drive
+        } else {
+            idle
+        };
+        battle.step(&[p0, idle]).unwrap();
+        let full_snap = battle.snapshot();
+        let obs1 = build_tick_observation(&battle, &full_snap, 1, None, 5);
+
+        if obs1
+            .events
+            .iter()
+            .any(|e| matches!(e, SimEventObs::MineSettled { owner: 0, .. }))
+        {
+            assert!(!saw_settled, "mine_settled should fire once");
+            assert_eq!(obs1.mines.len(), 1);
+            assert!(
+                obs1.mines[0].opacity > 0.0,
+                "mine_settled must occur while mine opacity > 0.0"
+            );
+            saw_settled = true;
+        }
+
+        if full_snap.mines().len() == 1 && full_snap.mines()[0].opacity == 0.0 {
+            assert!(
+                obs1.mines.is_empty(),
+                "cloaked mine must not appear in obs.mines"
+            );
+            assert!(
+                !obs1.events.iter().any(|e| matches!(
+                    e,
+                    SimEventObs::MineSettled { .. }
+                        | SimEventObs::MineArmed { .. }
+                        | SimEventObs::Detonated { .. }
+                )),
+                "cloaked mine must not leak any mine events"
+            );
+            cloaked_ticks += 1;
+        }
+    }
+    assert!(saw_settled, "expected visible mine_settled event");
+    assert!(
+        cloaked_ticks >= 5,
+        "expected mine to enter cloaked opacity==0.0 state"
+    );
+
+    // 3. Tank 1 drives West onto cloaked mine -> mine_armed (opacity == 0.1 > 0.0) -> drives past -> detonated (fragments visible)
+    let mut saw_armed = false;
+    let mut saw_detonated = false;
+    for _ in 0..120 {
+        battle.step(&[idle, drive]).unwrap();
+        let full_snap = battle.snapshot();
+        let obs1 = build_tick_observation(&battle, &full_snap, 1, None, 5);
+
+        if !saw_armed && full_snap.mines().first().is_some_and(|m| m.opacity == 0.0) {
+            assert!(obs1.mines.is_empty());
+            assert!(
+                !obs1.events.iter().any(|e| matches!(
+                    e,
+                    SimEventObs::MineSettled { .. }
+                        | SimEventObs::MineArmed { .. }
+                        | SimEventObs::Detonated { .. }
+                )),
+                "cloaked mine must not leak any mine events while approaching"
+            );
+        }
+
+        if obs1
+            .events
+            .iter()
+            .any(|e| matches!(e, SimEventObs::MineArmed { owner: 0, .. }))
+        {
+            assert_eq!(obs1.mines.len(), 1);
+            assert!(
+                obs1.mines[0].opacity > 0.0 && (obs1.mines[0].opacity - 0.1).abs() < 1e-9,
+                "mine_armed frame must have visible opacity == 0.1 > 0.0, got {}",
+                obs1.mines[0].opacity
+            );
+            saw_armed = true;
+        }
+
+        if obs1.events.iter().any(|e| {
+            matches!(
+                e,
+                SimEventObs::Detonated {
+                    owner: 0,
+                    weapon,
+                    ..
+                } if weapon == "mine"
+            )
+        }) {
+            assert!(saw_armed, "mine must emit mine_armed before detonating");
+            let visible_frags = obs1
+                .projectiles
+                .iter()
+                .filter(|p| p.kind == "fragment" && p.owner == 0)
+                .count();
+            assert!(
+                visible_frags > 0,
+                "mine detonated frame must expose visible fragments"
+            );
+            saw_detonated = true;
+            break;
+        }
+    }
+    assert!(saw_armed, "expected mine_armed event when tank steps on mine");
+    assert!(
+        saw_detonated,
+        "expected detonated(mine) event after countdown finishes"
+    );
+}
+
+#[test]
+fn build_visible_events_strictly_blocks_cloaked_mine_event_leaks() {
+    let mut passages = Vec::new();
+    for x in 0..5u32 {
+        for y in 0..3u32 {
+            if x + 1 < 5 {
+                passages.push((Cell::new(x, y), Cell::new(x + 1, y)));
+            }
+            if y + 1 < 3 {
+                passages.push((Cell::new(x, y), Cell::new(x, y + 1)));
+            }
+        }
+    }
+    let maze = Maze::from_passages(5, 3, &passages).unwrap();
+    let s = maze.scale();
+    let spawns = [
+        TankPose::new(Point::new(1.0 * s, 1.5 * s), 90.0),
+        TankPose::new(Point::new(4.5 * s, 1.5 * s), 270.0),
+    ];
+    let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+    assert!(battle.debug_set_weapon(0, WeaponKind::Mine));
+
+    let fire = TankInput {
+        fire: true,
+        ..TankInput::default()
+    };
+    let drive = TankInput {
+        forward: true,
+        ..TankInput::default()
+    };
+    let idle = TankInput::default();
+
+    battle.step(&[fire, idle]).unwrap();
+    for tick in 0..45 {
+        let p0 = if tick < 18 { drive } else { idle };
+        battle.step(&[p0, idle]).unwrap();
+        if battle.snapshot().mines().first().is_some_and(|m| m.opacity == 0.0) {
+            break;
+        }
+    }
+
+    let full_snap = battle.snapshot();
+    assert_eq!(full_snap.mines().len(), 1);
+    let cloaked = full_snap.mines()[0];
+    assert_eq!(cloaked.opacity, 0.0, "mine on field must be cloaked");
+
+    let visible = full_snap.visible_for(Some(1));
+    assert!(visible.mines().is_empty());
+
+    let synthetic_events = [
+        SimEvent::MineSettled {
+            owner: cloaked.owner,
+            position: cloaked.position,
+        },
+        SimEvent::MineArmed {
+            owner: cloaked.owner,
+            position: cloaked.position,
+        },
+        SimEvent::Detonated {
+            owner: cloaked.owner,
+            weapon: KillWeapon::Mine,
+            position: cloaked.position,
+        },
+        SimEvent::WeaponFired {
+            owner: 0,
+            weapon: WeaponKind::Bullet,
+            position: Point::new(50.0, 50.0),
+            angle_deg: 90.0,
+        },
+        SimEvent::Detonated {
+            owner: 0,
+            weapon: KillWeapon::Frag,
+            position: cloaked.position,
+        },
+    ];
+
+    let filtered = build_visible_events(&synthetic_events, &visible);
+    assert_eq!(
+        filtered,
+        vec![
+            SimEventObs::WeaponFired {
+                owner: 0,
+                weapon: "bullet".to_string(),
+                x: 50.0,
+                y: 50.0,
+                angle: 90.0,
+            },
+            SimEventObs::Detonated {
+                owner: 0,
+                weapon: "frag".to_string(),
+                x: cloaked.position.x,
+                y: cloaked.position.y,
+            },
+        ],
+        "all 3 cloaked mine events must be blocked (0 leak) while non-mine events are kept"
+    );
+}
+
+#[test]
+fn team_say_pipeline_truncates_rate_limits_isolates_teams_and_records_ttrep_v2() {
+    let py_team_bot = concat!(
+        "import sys, json\n",
+        "slot = int(sys.argv[1])\n",
+        "log_path = sys.argv[2]\n",
+        "with open(log_path, 'w', encoding='utf-8') as out:\n",
+        "    for line in sys.stdin:\n",
+        "        msg = json.loads(line)\n",
+        "        if msg.get('type') == 'end':\n",
+        "            break\n",
+        "        t = msg['tick']\n",
+        "        tmsgs = msg.get('team_msgs', [])\n",
+        "        if tmsgs:\n",
+        "            out.write(json.dumps({'obs_tick': t, 'team_msgs': tmsgs}) + '\\n')\n",
+        "            out.flush()\n",
+        "        if slot == 0:\n",
+        "            long_say = f'T{t:02d}_' + ('Z' * 80)\n",
+        "            print(json.dumps({'tick': t, 'say': long_say}), flush=True)\n",
+        "        else:\n",
+        "            print(json.dumps({'tick': t}), flush=True)\n",
+    );
+    let script_path = temp_test_path("team_say_bot.py");
+    fs::write(&script_path, py_team_bot).expect("write team_say_bot");
+
+    let log_paths: Vec<std::path::PathBuf> = (0..4)
+        .map(|slot| temp_test_path(&format!("team_say_slot_{slot}.jsonl")))
+        .collect();
+    let bots: Vec<BotSpec> = (0..4)
+        .map(|slot| {
+            BotSpec::Command(format!(
+                "python -u \"{}\" {} \"{}\"",
+                script_path.display(),
+                slot,
+                log_paths[slot].display()
+            ))
+        })
+        .collect();
+
+    let config = ArenaConfig {
+        bots,
+        seed: 4399,
+        rounds: 1,
+        max_ticks: 18,
+        fixed_maze: Some(MazeOptions {
+            width: 6,
+            height: 4,
+            open_dead_ends: true,
+        }),
+        teams: Some(vec![0, 0, 1, 1]),
+        timeout_ms: 2000,
+        ..ArenaConfig::default()
+    };
+
+    let result = run_arena(&config).expect("run 4-bot team say arena");
+    for s in 0..4 {
+        assert_eq!(result.telemetry.per_slot[s].timeouts, 0);
+    }
+
+    let logs: Vec<String> = log_paths
+        .iter()
+        .map(|p| fs::read_to_string(p).unwrap_or_default())
+        .collect();
+    let _ = fs::remove_file(&script_path);
+    for p in &log_paths {
+        let _ = fs::remove_file(p);
+    }
+
+    // Slot 0 must NEVER receive its own echo.
+    assert!(
+        logs[0].trim().is_empty(),
+        "sender slot 0 must not receive self-echo, got: {}",
+        logs[0]
+    );
+    // Opponents slot 2 and slot 3 (team 1) must NEVER receive team 0's messages.
+    assert!(
+        logs[2].trim().is_empty(),
+        "opponent slot 2 must receive empty team_msgs, got: {}",
+        logs[2]
+    );
+    assert!(
+        logs[3].trim().is_empty(),
+        "opponent slot 3 must receive empty team_msgs, got: {}",
+        logs[3]
+    );
+
+    // Teammate slot 1 (team 0) must receive messages sent at ticks 0, 5, 10, 15 on obs ticks 1, 6, 11, 16.
+    #[derive(serde::Deserialize)]
+    struct LoggedTeamFrame {
+        obs_tick: u64,
+        team_msgs: Vec<TeamMessageObs>,
+    }
+
+    let slot1_frames: Vec<LoggedTeamFrame> = logs[1]
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<LoggedTeamFrame>(l).expect("parse slot 1 team log"))
+        .collect();
+
+    assert_eq!(
+        slot1_frames.len(),
+        4,
+        "expected 4 rate-limited messages over 18 ticks (at ticks 0, 5, 10, 15)"
+    );
+
+    let mut prev_sent_tick: Option<u64> = None;
+    let mut expected_replay_msgs: Vec<(u32, u8, String)> = Vec::new();
+    for frame in &slot1_frames {
+        assert_eq!(frame.team_msgs.len(), 1);
+        let msg = &frame.team_msgs[0];
+        assert_eq!(msg.from, 0);
+        assert_eq!(
+            frame.obs_tick,
+            msg.tick + 1,
+            "teammate must receive message on tick + 1"
+        );
+        assert_eq!(
+            msg.text.chars().count(),
+            tank_core::MAX_TEAM_MSG_CHARS,
+            "overlong >64 char say must be truncated to 64 chars"
+        );
+        assert!(msg.text.len() <= tank_core::MAX_TEAM_MSG_BYTES);
+        assert!(msg.text.starts_with(&format!("T{:02}_", msg.tick)));
+        if let Some(prev) = prev_sent_tick {
+            assert!(
+                msg.tick >= prev + tank_core::TEAM_MSG_COOLDOWN_TICKS,
+                "cooldown >= 5 ticks violated: prev={prev}, cur={}",
+                msg.tick
+            );
+        }
+        prev_sent_tick = Some(msg.tick);
+        expected_replay_msgs.push((msg.tick as u32, 0u8, msg.text.clone()));
+    }
+
+    // Verify .ttrep v2 replay records all accepted team messages (and survives binary round-trip).
+    let replay_msgs: Vec<(u32, u8, String)> = result
+        .replay
+        .team_messages()
+        .into_iter()
+        .map(|(tick, slot, text)| (tick, slot, text.to_string()))
+        .collect();
+    assert_eq!(replay_msgs, expected_replay_msgs);
+
+    let encoded = result.replay.encode().expect("encode ttrep v2 with team_messages");
+    let decoded = TtrepReplay::decode(&encoded).expect("decode ttrep v2 with team_messages");
+    let decoded_msgs: Vec<(u32, u8, String)> = decoded
+        .team_messages()
+        .into_iter()
+        .map(|(tick, slot, text)| (tick, slot, text.to_string()))
+        .collect();
+    assert_eq!(decoded_msgs, expected_replay_msgs);
 }

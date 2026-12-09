@@ -15,7 +15,7 @@ use tank_core::{
 };
 
 use crate::builtin_bots::EmbeddedBotKind;
-use crate::protocol::{build_tick_observation, weapon_to_str};
+use crate::protocol::{build_tick_observation_with_team_msgs, weapon_to_str, TeamMessageObs};
 use crate::subprocess_bot::SubprocessBot;
 use crate::ttrep::TtrepReplay;
 
@@ -282,6 +282,7 @@ impl SlotRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn decide(
         &mut self,
         slot: usize,
@@ -291,7 +292,8 @@ impl SlotRuntime {
         full_snapshot: &RenderSnapshot,
         visible_snapshot: &RenderSnapshot,
         threats: Option<&WorldThreats>,
-    ) -> TankInput {
+        team_msgs: Vec<TeamMessageObs>,
+    ) -> (TankInput, Option<String>) {
         match &mut self.controller {
             SlotController::Laika(bot) => {
                 let start = Instant::now();
@@ -305,21 +307,23 @@ impl SlotRuntime {
                 self.total_ticks = self.total_ticks.saturating_add(1);
                 self.total_latency_us = self.total_latency_us.saturating_add(elapsed_us);
                 self.max_latency_us = self.max_latency_us.max(elapsed_us);
-                input
+                (input, None)
             }
             SlotController::Dummy => {
                 self.total_ticks = self.total_ticks.saturating_add(1);
-                TankInput::default()
+                (TankInput::default(), None)
             }
             SlotController::Subprocess(bot) => {
-                let obs = build_tick_observation(
+                let obs = build_tick_observation_with_team_msgs(
                     battle,
                     full_snapshot,
                     slot,
                     Some(round_number),
                     max_bullets,
+                    team_msgs,
                 );
-                bot.step(&obs)
+                let outcome = bot.step_outcome(&obs);
+                (outcome.input, outcome.say)
             }
         }
     }
@@ -558,6 +562,8 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
         }
 
         let mut prev_fire = vec![false; tank_count];
+        let mut last_say_tick: Vec<Option<u64>> = vec![None; tank_count];
+        let mut prev_tick_team_msgs: Vec<(u8, TeamMessageObs)> = Vec::new();
         let mut ring: VecDeque<PreDeathKeyframe> = VecDeque::with_capacity(PRE_DEATH_WINDOW_TICKS);
 
         let mut recorder =
@@ -577,13 +583,21 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
                 break;
             }
 
+            let cur_tick = full_snap.tick();
             let visible_snap = full_snap.visible_for(None);
             let threats =
                 has_laika.then(|| WorldThreats::from_snapshot(battle.maze(), &visible_snap));
 
             let mut inputs = Vec::with_capacity(tank_count);
+            let mut next_team_msgs: Vec<(u8, TeamMessageObs)> = Vec::new();
             for (slot, runtime) in runtimes.iter_mut().enumerate() {
-                let input = runtime.decide(
+                let slot_team = full_snap.team_of(slot);
+                let slot_team_msgs: Vec<TeamMessageObs> = prev_tick_team_msgs
+                    .iter()
+                    .filter(|(msg_team, msg)| Some(*msg_team) == slot_team && msg.from != slot)
+                    .map(|(_, msg)| msg.clone())
+                    .collect();
+                let (input, maybe_say) = runtime.decide(
                     slot,
                     round_number,
                     max_bullets,
@@ -591,8 +605,26 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
                     &full_snap,
                     &visible_snap,
                     threats.as_ref(),
+                    slot_team_msgs,
                 );
                 inputs.push(input);
+
+                if let (Some(text), Some(team_id)) = (maybe_say, slot_team) {
+                    let allowed = last_say_tick[slot].map_or(true, |prev| {
+                        cur_tick >= prev.saturating_add(tank_core::TEAM_MSG_COOLDOWN_TICKS)
+                    });
+                    if allowed {
+                        last_say_tick[slot] = Some(cur_tick);
+                        next_team_msgs.push((
+                            team_id,
+                            TeamMessageObs {
+                                from: slot,
+                                tick: cur_tick,
+                                text,
+                            },
+                        ));
+                    }
+                }
             }
 
             let current_thoughts: Vec<Option<String>> =
@@ -654,11 +686,15 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
                 })
                 .collect();
 
+            for (_, msg) in &next_team_msgs {
+                recorder.record_team_say(msg.from, &msg.text);
+            }
             tick_input_bytes.clear();
             for &inp in &inputs {
                 tick_input_bytes.push(encode_input(inp));
             }
             recorder.record_tick_inputs(&tick_input_bytes);
+            prev_tick_team_msgs = next_team_msgs;
 
             let new_tick = battle
                 .step_into(&inputs, &mut hits)

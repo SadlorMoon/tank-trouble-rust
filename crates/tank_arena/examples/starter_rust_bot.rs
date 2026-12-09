@@ -366,6 +366,7 @@ impl StarterRustBot {
             right,
             fire,
             thought: Some(if fire { "Rust开火" } else { "Rust巡航" }.to_string()),
+            say: None,
         }
     }
 }

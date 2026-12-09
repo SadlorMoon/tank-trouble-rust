@@ -14,8 +14,9 @@ use tank_core::{
     SimEvent, TankInput, BRAWL_CRATE_INTERVAL_TICKS, MAX_TANKS,
 };
 use tank_net::{
-    decode_input_byte, encode_input_byte, encode_tick_broadcast_with_mouse, ClientMsg, HostAction,
-    LobbySeat, MatchStartInfo, MouseAimInput, RoomConfig, SeatRole, ServerMsg, TickFrame,
+    decode_input_byte, encode_input_byte, encode_tick_broadcast_ext,
+    encode_tick_broadcast_with_mouse, ClientMsg, HostAction, LobbySeat, MatchStartInfo,
+    MouseAimInput, NetTeamMsg, RoomConfig, SeatRole, ServerMsg, TickFrame,
 };
 use tokio::sync::mpsc;
 use tokio::time::{self, Instant, MissedTickBehavior};
@@ -65,6 +66,7 @@ pub(crate) enum RoomCommand {
         client_id: u32,
         msg: ClientMsg,
         mouse_aim: Option<MouseAimInput>,
+        say: Option<String>,
     },
     Disconnect {
         client_id: u32,
@@ -83,6 +85,7 @@ struct SeatState {
     reconnect_token: Option<u64>,
     latest_input: u8,
     latest_mouse_aim: Option<MouseAimInput>,
+    pending_say: Option<String>,
     bot_kind: Option<u8>,
     team: Option<u8>,
 }
@@ -100,6 +103,7 @@ impl SeatState {
             reconnect_token: None,
             latest_input: 0,
             latest_mouse_aim: None,
+            pending_say: None,
             bot_kind: None,
             team: None,
         }
@@ -115,6 +119,7 @@ impl SeatState {
         self.reconnect_token = None;
         self.latest_input = 0;
         self.latest_mouse_aim = None;
+        self.pending_say = None;
         self.bot_kind = None;
         self.team = None;
     }
@@ -309,6 +314,8 @@ struct ActiveMatch {
     inputs_buf: Vec<TankInput>,
     input_bytes_buf: Vec<u8>,
     mouse_aims_buf: Vec<Option<MouseAimInput>>,
+    last_say_tick: [Option<u64>; MAX_TANKS],
+    last_step_team_msgs: Vec<(u8, NetTeamMsg)>,
     checksum_ring: VecDeque<(u64, u64)>,
 }
 
@@ -464,6 +471,7 @@ impl Room {
             reconnect_token: Some(1),
             latest_input: 0,
             latest_mouse_aim: None,
+            pending_say: None,
             bot_kind: None,
             team: None,
         };
@@ -479,6 +487,7 @@ impl Room {
                 reconnect_token: None,
                 latest_input: 0,
                 latest_mouse_aim: None,
+                pending_say: None,
                 bot_kind: Some(0),
                 team: None,
             };
@@ -527,6 +536,7 @@ impl Room {
                         seat.client_id = None;
                         seat.latest_input = 0;
                         seat.latest_mouse_aim = None;
+                        seat.pending_say = None;
                     } else {
                         seat.clear();
                     }
@@ -843,6 +853,8 @@ impl Room {
                 seat.client_id = Some(client_id);
                 seat.reconnect_token = Some(fallback_token);
                 seat.latest_input = 0;
+                seat.latest_mouse_aim = None;
+                seat.pending_say = None;
                 seat.bot_kind = None;
                 assigned_slot = Some(seat.slot);
             }
@@ -897,14 +909,15 @@ impl Room {
 
     #[cfg(test)]
     fn handle_client_message(&mut self, client_id: u32, msg: ClientMsg) {
-        self.handle_client_message_with_mouse(client_id, msg, None);
+        self.handle_client_message_ext(client_id, msg, None, None);
     }
 
-    fn handle_client_message_with_mouse(
+    fn handle_client_message_ext(
         &mut self,
         client_id: u32,
         msg: ClientMsg,
         mouse_aim: Option<MouseAimInput>,
+        say: Option<String>,
     ) {
         if !self.clients.contains_key(&client_id) {
             return;
@@ -953,6 +966,9 @@ impl Room {
                     if let Some(seat) = self.seats.get_mut(slot as usize) {
                         seat.latest_input = input_byte & 0x1F;
                         seat.latest_mouse_aim = mouse_aim;
+                        if let Some(clean) = say.as_deref().and_then(tank_core::sanitize_team_msg) {
+                            seat.pending_say = Some(clean);
+                        }
                     }
                 }
                 if let (Some(client_sum), Some(active)) = (client_checksum, &self.active_match) {
@@ -1248,6 +1264,8 @@ impl Room {
                     active.fixed_maze,
                     active.seat_names.clone(),
                 );
+                active.last_say_tick = [None; MAX_TANKS];
+                active.last_step_team_msgs.clear();
                 active.round_kills.clear();
                 let tick = active.battle.tick();
                 active.round_start_tick = tick;
@@ -1477,6 +1495,7 @@ impl Room {
             let seat = &mut self.seats[slot];
             seat.latest_input = 0;
             seat.latest_mouse_aim = None;
+            seat.pending_say = None;
             seat_names.push(seat.name.clone());
             if let Some(bot_kind) = seat.bot_kind {
                 has_server_bots = true;
@@ -1537,6 +1556,8 @@ impl Room {
             inputs_buf: vec![TankInput::default(); tank_count],
             input_bytes_buf: vec![0u8; tank_count],
             mouse_aims_buf: vec![None; tank_count],
+            last_say_tick: [None; MAX_TANKS],
+            last_step_team_msgs: Vec::new(),
             checksum_ring,
         });
         self.idle_match_ticks = 0;
@@ -1694,6 +1715,30 @@ impl Room {
     fn finish_tick_step(&mut self) -> Option<(TickFrame, bool)> {
         let active = self.active_match.as_mut()?;
         let tank_count = active.tank_count;
+        let pre_tick = active.battle.tick();
+        active.last_step_team_msgs.clear();
+        for slot in 0..tank_count {
+            let maybe_say = self.seats[slot].pending_say.take();
+            if self.seats[slot].connected {
+                if let (Some(text), Some(team_id)) = (maybe_say, active.battle.team_of(slot)) {
+                    let cooldown_ok = active.last_say_tick[slot].map_or(true, |prev| {
+                        pre_tick >= prev.saturating_add(tank_core::TEAM_MSG_COOLDOWN_TICKS)
+                    });
+                    if cooldown_ok {
+                        active.last_say_tick[slot] = Some(pre_tick);
+                        active.recorder.record_team_say(slot, &text);
+                        active.last_step_team_msgs.push((
+                            team_id,
+                            NetTeamMsg {
+                                from: slot as u8,
+                                tick: pre_tick,
+                                text,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
         for slot in 0..tank_count {
             match active.mouse_aims_buf[slot] {
                 Some(m) if m.mode == 1 => {
@@ -1829,6 +1874,8 @@ impl Room {
         }
 
         if round_changed {
+            active.last_say_tick = [None; MAX_TANKS];
+            active.last_step_team_msgs.clear();
             active.recorder = RoundRecorder::start(
                 &active.battle,
                 active.seed,
@@ -1882,11 +1929,44 @@ impl Room {
         if let Some((frame, broadcast_snapshot)) = self.compute_next_tick_frame_async().await {
             let snap_tick = frame.tick;
             if !self.clients.is_empty() {
-                let bytes = self.active_match.as_ref().map_or_else(
-                    || ServerMsg::TickBroadcast(frame.clone()).encode(),
-                    |active| encode_tick_broadcast_with_mouse(&frame, &active.mouse_aims_buf),
-                );
-                self.broadcast_frame(OutboundFrame::from_raw(bytes));
+                let has_team_msgs = self
+                    .active_match
+                    .as_ref()
+                    .is_some_and(|active| !active.last_step_team_msgs.is_empty());
+                if !has_team_msgs {
+                    let bytes = self.active_match.as_ref().map_or_else(
+                        || ServerMsg::TickBroadcast(frame.clone()).encode(),
+                        |active| encode_tick_broadcast_with_mouse(&frame, &active.mouse_aims_buf),
+                    );
+                    self.broadcast_frame(OutboundFrame::from_raw(bytes));
+                } else {
+                    let mut failed = Vec::new();
+                    if let Some(active) = self.active_match.as_ref() {
+                        let mut filtered = Vec::new();
+                        for (&cid, client) in &self.clients {
+                            let client_team = client
+                                .slot
+                                .and_then(|s| active.battle.team_of(usize::from(s)));
+                            filtered.clear();
+                            for (msg_team, msg) in &active.last_step_team_msgs {
+                                if Some(*msg_team) == client_team && Some(msg.from) != client.slot {
+                                    filtered.push(msg.clone());
+                                }
+                            }
+                            let bytes = encode_tick_broadcast_ext(
+                                &frame,
+                                &active.mouse_aims_buf,
+                                &filtered,
+                            );
+                            if client.tx.try_send(OutboundFrame::from_raw(bytes)).is_err() {
+                                failed.push(cid);
+                            }
+                        }
+                    }
+                    if !failed.is_empty() {
+                        self.evict_failed_clients(failed);
+                    }
+                }
             }
             if broadcast_snapshot {
                 let snap = self.active_match.as_ref().map(|active| ServerMsg::StateSnapshot {
@@ -1925,8 +2005,9 @@ impl Room {
                 client_id,
                 msg,
                 mouse_aim,
+                say,
             } => {
-                self.handle_client_message_with_mouse(client_id, msg, mouse_aim);
+                self.handle_client_message_ext(client_id, msg, mouse_aim, say);
                 self.should_keep_alive()
             }
             RoomCommand::Disconnect { client_id } => self.handle_disconnect(client_id),
@@ -2297,5 +2378,150 @@ mod tests {
         assert_eq!(battle.team_of(0), Some(0));
         assert_eq!(battle.team_of(1), Some(0));
         assert_eq!(battle.team_of(2), Some(1));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn team_2v2_say_routes_only_to_teammates_enforces_cooldown_and_records_replay() {
+        let mut room = Room::new("team-say-2v2".to_string(), 25);
+        let (tx0, mut rx0) = mpsc::channel(32);
+        let (tx1, mut rx1) = mpsc::channel(32);
+        let (tx2, mut rx2) = mpsc::channel(32);
+        let (tx3, mut rx3) = mpsc::channel(32);
+        let (tx_spec, mut rx_spec) = mpsc::channel(32);
+
+        room.handle_join(10, "A0".into(), SeatRole::BotBridge, None, 100, tx0);
+        room.handle_join(11, "A1".into(), SeatRole::BotBridge, None, 101, tx1);
+        room.handle_join(12, "B2".into(), SeatRole::BotBridge, None, 102, tx2);
+        room.handle_join(13, "B3".into(), SeatRole::BotBridge, None, 103, tx3);
+        room.handle_join(14, "Spec".into(), SeatRole::Spectator, None, 104, tx_spec);
+
+        room.handle_client_message(
+            10,
+            ClientMsg::HostCommand(HostAction::SetConfig(RoomConfig {
+                max_tanks: 4,
+                team_2v2: true,
+                ..RoomConfig::default()
+            })),
+        );
+        room.handle_client_message(
+            10,
+            ClientMsg::HostCommand(HostAction::StartMatch { seed: Some(4399) }),
+        );
+        assert!(room.has_active_match());
+        for rx in [&mut rx0, &mut rx1, &mut rx2, &mut rx3, &mut rx_spec] {
+            while rx.try_recv().is_ok() {}
+        }
+
+        let decode_next_tick = |rx: &mut mpsc::Receiver<OutboundFrame>| -> Vec<NetTeamMsg> {
+            match rx.try_recv().expect("expected TickBroadcast frame") {
+                OutboundFrame::Binary(b) => {
+                    let (msg, _, team_msgs) =
+                        tank_net::decode_server_msg_ext(&b).expect("decode TickBroadcast ext");
+                    assert!(matches!(msg, ServerMsg::TickBroadcast(_)));
+                    team_msgs
+                }
+                OutboundFrame::Pong(_) => panic!("unexpected Pong"),
+            }
+        };
+
+        // Slot 0 sends an overlong (>64 chars) message at pre_tick == 0, followed by an InputTick
+        // without `say` before the server tick runs (must NOT overwrite pending_say).
+        let overlong = "集火右上角敌方坦克".repeat(12); // 108 chars > 64
+        let expected_64 = tank_core::sanitize_team_msg(&overlong).unwrap();
+        assert_eq!(expected_64.chars().count(), tank_core::MAX_TEAM_MSG_CHARS);
+
+        room.handle_command(RoomCommand::ClientMessage {
+            client_id: 10,
+            msg: ClientMsg::InputTick {
+                tick: 0,
+                input_byte: 0x01,
+                client_checksum: None,
+            },
+            mouse_aim: None,
+            say: Some(overlong),
+        });
+        room.handle_command(RoomCommand::ClientMessage {
+            client_id: 10,
+            msg: ClientMsg::InputTick {
+                tick: 0,
+                input_byte: 0x03,
+                client_checksum: None,
+            },
+            mouse_aim: None,
+            say: None,
+        });
+
+        assert!(room.step_tick().await);
+        // Teammate slot 1 receives the 64-char truncated message; sender, opponents, spectator get [].
+        assert_eq!(
+            decode_next_tick(&mut rx1),
+            vec![NetTeamMsg {
+                from: 0,
+                tick: 0,
+                text: expected_64.clone(),
+            }]
+        );
+        assert!(decode_next_tick(&mut rx0).is_empty());
+        assert!(decode_next_tick(&mut rx2).is_empty());
+        assert!(decode_next_tick(&mut rx3).is_empty());
+        assert!(decode_next_tick(&mut rx_spec).is_empty());
+
+        // Within 5 ticks (pre_tick == 1..=4), slot 0 sends another message -> dropped by rate limit.
+        for pre_t in 1..5u64 {
+            if pre_t == 1 || pre_t == 4 {
+                room.handle_command(RoomCommand::ClientMessage {
+                    client_id: 10,
+                    msg: ClientMsg::InputTick {
+                        tick: pre_t,
+                        input_byte: 0,
+                        client_checksum: None,
+                    },
+                    mouse_aim: None,
+                    say: Some("spam within 5-tick cooldown".to_string()),
+                });
+            }
+            assert!(room.step_tick().await);
+            for rx in [&mut rx0, &mut rx1, &mut rx2, &mut rx3, &mut rx_spec] {
+                assert!(decode_next_tick(rx).is_empty());
+            }
+        }
+
+        // At pre_tick == 5 (cooldown satisfied: 5 >= 0 + 5), slot 0's message goes through again.
+        room.handle_command(RoomCommand::ClientMessage {
+            client_id: 10,
+            msg: ClientMsg::InputTick {
+                tick: 5,
+                input_byte: 0,
+                client_checksum: None,
+            },
+            mouse_aim: None,
+            say: Some("  ready\r\nflank  ".to_string()),
+        });
+        assert!(room.step_tick().await);
+        assert_eq!(
+            decode_next_tick(&mut rx1),
+            vec![NetTeamMsg {
+                from: 0,
+                tick: 5,
+                text: "ready  flank".to_string(),
+            }]
+        );
+        assert!(decode_next_tick(&mut rx0).is_empty());
+        assert!(decode_next_tick(&mut rx2).is_empty());
+        assert!(decode_next_tick(&mut rx3).is_empty());
+        assert!(decode_next_tick(&mut rx_spec).is_empty());
+
+        // Replay recorder captured only the accepted (non-rate-limited) team messages at exact 0-based ticks.
+        let replay = room
+            .active_match
+            .as_ref()
+            .unwrap()
+            .recorder
+            .build_replay(1)
+            .expect("build recorded replay");
+        assert_eq!(
+            replay.team_messages(),
+            vec![(0, 0, expected_64.as_str()), (5, 0, "ready  flank")]
+        );
     }
 }

@@ -56,13 +56,38 @@ pub const fn decode_input(mask: u8) -> TankInput {
 pub const TTREP_MAGIC: [u8; 4] = *b"TTRP";
 pub const TTREP_VERSION: u8 = 1;
 pub const TTREP_VERSION_V2: u8 = 2;
+pub const MAX_TEAM_MSG_CHARS: usize = 64;
+pub const MAX_TEAM_MSG_BYTES: usize = 256;
+pub const TEAM_MSG_COOLDOWN_TICKS: u64 = 5;
 const MAX_NAME_BYTES: usize = 128;
 const MAX_REPLAY_TICKS: u32 = 1_000_000;
 const MAX_INITIAL_STATE_BYTES: usize = 256 * 1024;
 const MAX_TICK_ACTIONS: usize = 200_000;
 
-/// 非 5 键的确定性每帧附加动作（用于 `.ttrep` v2 100% 比特精确还原鼠标瞄准、乱斗额外刷箱与沙盒测试）。
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// 规范化队内短消息：替换 `\r` / `\n` / `\0` 为空格并首尾裁剪；按字符数 `<= 64` 与 UTF-8 字节数 `<= 256` 截断。
+pub fn sanitize_team_msg(raw: &str) -> Option<String> {
+    let trimmed_raw = raw.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    if trimmed_raw.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(trimmed_raw.len().min(MAX_TEAM_MSG_BYTES));
+    for raw_ch in trimmed_raw.chars().take(MAX_TEAM_MSG_CHARS) {
+        let ch = match raw_ch {
+            '\r' | '\n' | '\0' => ' ',
+            other => other,
+        };
+        if out.len() + ch.len_utf8() > MAX_TEAM_MSG_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    let end_len = out.trim_end().len();
+    out.truncate(end_len);
+    (!out.is_empty()).then_some(out)
+}
+
+/// 非 5 键的确定性每帧附加动作（用于 `.ttrep` v2 100% 比特精确还原鼠标瞄准、乱斗额外刷箱、沙盒测试与队内通信记录）。
+#[derive(Clone, Debug, PartialEq)]
 pub enum ReplayActionKind {
     /// 清除槽位的经典鼠标与遥控瞄准（mode 0）
     ClearAim { slot: u8 },
@@ -78,9 +103,11 @@ pub enum ReplayActionKind {
     SetEquipment { slot: u8, equip_id: u8 },
     /// 步进后乱斗额外刷箱（对应 `brawl_mode` 每 50 tick 额外刷箱）
     BrawlSpawnCrate,
+    /// 队内自由文本消息记录（仅元数据，不影响物理步进与 RNG）
+    TeamSay { slot: u8, text: String },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ReplayTickAction {
     pub tick: u32,
     pub kind: ReplayActionKind,
@@ -167,21 +194,21 @@ impl TtrepReplay {
     /// 将 `tick_index` 步进前需要生效的附加动作（鼠标瞄准、沙盒调试等）应用到 `battle`。
     pub fn apply_pre_step_actions(&self, battle: &mut Battle, tick_index: u32) {
         for act in self.tick_actions.iter().filter(|a| a.tick == tick_index) {
-            match act.kind {
+            match &act.kind {
                 ReplayActionKind::ClearAim { slot } => {
-                    let s = usize::from(slot);
+                    let s = usize::from(*slot);
                     battle.set_mouse_aim(s, None);
                     battle.set_remote_aim(s, None);
                 }
                 ReplayActionKind::MouseAim { slot, x, y } => {
-                    let s = usize::from(slot);
-                    let p = Point::new(f64::from(x), f64::from(y));
+                    let s = usize::from(*slot);
+                    let p = Point::new(f64::from(*x), f64::from(*y));
                     battle.set_mouse_aim(s, Some(p));
                     battle.set_remote_aim(s, Some(p));
                 }
                 ReplayActionKind::RemoteAim { slot, x, y } => {
-                    let s = usize::from(slot);
-                    let p = Point::new(f64::from(x), f64::from(y));
+                    let s = usize::from(*slot);
+                    let p = Point::new(f64::from(*x), f64::from(*y));
                     battle.set_mouse_aim(s, None);
                     battle.set_remote_aim(s, Some(p));
                 }
@@ -189,13 +216,13 @@ impl TtrepReplay {
                     let _ = battle.debug_spawn_crate();
                 }
                 ReplayActionKind::SetWeapon { slot, weapon_id } => {
-                    if let Some(w) = weapon_from_id(weapon_id) {
-                        let _ = battle.debug_set_weapon(usize::from(slot), w);
+                    if let Some(w) = weapon_from_id(*weapon_id) {
+                        let _ = battle.debug_set_weapon(usize::from(*slot), w);
                     }
                 }
                 ReplayActionKind::SetEquipment { slot, equip_id } => {
-                    let s = usize::from(slot);
-                    let eq = match equip_id {
+                    let s = usize::from(*slot);
+                    let eq = match *equip_id {
                         0 => None,
                         1 => Some(EquipmentKind::Shield),
                         2 => Some(EquipmentKind::ElToro),
@@ -209,7 +236,7 @@ impl TtrepReplay {
                     }
                     let _ = battle.set_equipment(s, eq);
                 }
-                ReplayActionKind::BrawlSpawnCrate => {}
+                ReplayActionKind::BrawlSpawnCrate | ReplayActionKind::TeamSay { .. } => {}
             }
         }
     }
@@ -217,10 +244,25 @@ impl TtrepReplay {
     /// 将 `tick_index` 步进后需要生效的附加动作（乱斗定时刷箱）应用到 `battle`。
     pub fn apply_post_step_actions(&self, battle: &mut Battle, tick_index: u32) {
         for act in self.tick_actions.iter().filter(|a| a.tick == tick_index) {
-            if matches!(act.kind, ReplayActionKind::BrawlSpawnCrate) {
-                let _ = battle.debug_spawn_crate();
+            match &act.kind {
+                ReplayActionKind::BrawlSpawnCrate => {
+                    let _ = battle.debug_spawn_crate();
+                }
+                ReplayActionKind::TeamSay { .. } => {}
+                _ => {}
             }
         }
+    }
+
+    /// 提取回放中记录的所有队内通信消息 `(tick, slot, text)`。
+    pub fn team_messages(&self) -> Vec<(u32, u8, &str)> {
+        self.tick_actions
+            .iter()
+            .filter_map(|act| match &act.kind {
+                ReplayActionKind::TeamSay { slot, text } => Some((act.tick, *slot, text.as_str())),
+                _ => None,
+            })
+            .collect()
     }
 
     /// 完整推进回放的第 `tick_index` 帧（前动作 -> `step_into` -> 后动作）。
@@ -326,20 +368,20 @@ impl TtrepReplay {
             buf.extend_from_slice(&(self.tick_actions.len() as u32).to_le_bytes());
             for act in &self.tick_actions {
                 buf.extend_from_slice(&act.tick.to_le_bytes());
-                match act.kind {
+                match &act.kind {
                     ReplayActionKind::ClearAim { slot } => {
                         buf.push(0);
-                        buf.push(slot);
+                        buf.push(*slot);
                     }
                     ReplayActionKind::MouseAim { slot, x, y } => {
                         buf.push(1);
-                        buf.push(slot);
+                        buf.push(*slot);
                         buf.extend_from_slice(&x.to_le_bytes());
                         buf.extend_from_slice(&y.to_le_bytes());
                     }
                     ReplayActionKind::RemoteAim { slot, x, y } => {
                         buf.push(2);
-                        buf.push(slot);
+                        buf.push(*slot);
                         buf.extend_from_slice(&x.to_le_bytes());
                         buf.extend_from_slice(&y.to_le_bytes());
                     }
@@ -348,16 +390,24 @@ impl TtrepReplay {
                     }
                     ReplayActionKind::SetWeapon { slot, weapon_id } => {
                         buf.push(4);
-                        buf.push(slot);
-                        buf.push(weapon_id);
+                        buf.push(*slot);
+                        buf.push(*weapon_id);
                     }
                     ReplayActionKind::SetEquipment { slot, equip_id } => {
                         buf.push(5);
-                        buf.push(slot);
-                        buf.push(equip_id);
+                        buf.push(*slot);
+                        buf.push(*equip_id);
                     }
                     ReplayActionKind::BrawlSpawnCrate => {
                         buf.push(6);
+                    }
+                    ReplayActionKind::TeamSay { slot, text } => {
+                        let truncated = truncate_utf8_bytes(text, MAX_TEAM_MSG_BYTES);
+                        let raw = truncated.as_bytes();
+                        buf.push(7);
+                        buf.push(*slot);
+                        buf.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+                        buf.extend_from_slice(raw);
                     }
                 }
             }
@@ -460,6 +510,18 @@ impl TtrepReplay {
                         equip_id: r.u8()?,
                     },
                     6 => ReplayActionKind::BrawlSpawnCrate,
+                    7 => {
+                        let slot = r.u8()?;
+                        let len = usize::from(r.u16()?);
+                        if len > MAX_TEAM_MSG_BYTES {
+                            return Err(TtrepError::LimitExceeded("team_say"));
+                        }
+                        let raw = r.slice(len)?;
+                        let text = std::str::from_utf8(raw)
+                            .map_err(|_| TtrepError::InvalidUtf8)?
+                            .to_string();
+                        ReplayActionKind::TeamSay { slot, text }
+                    }
                     other => return Err(TtrepError::InvalidFlag("tick_action_tag", other)),
                 };
                 tick_actions.push(ReplayTickAction { tick, kind });
@@ -618,6 +680,21 @@ impl RoundRecorder {
             tick: self.total_ticks,
             kind,
         });
+    }
+
+    /// 记录队内自由文本短消息（必须在 `record_tick_inputs` 之前调用，使 `tick` 对应本局 0-based 帧索引）。
+    pub fn record_team_say(&mut self, slot: usize, text: &str) {
+        if slot < usize::from(self.tank_count) {
+            if let Some(clean) = sanitize_team_msg(text) {
+                self.tick_actions.push(ReplayTickAction {
+                    tick: self.total_ticks,
+                    kind: ReplayActionKind::TeamSay {
+                        slot: slot as u8,
+                        text: clean,
+                    },
+                });
+            }
+        }
     }
 
     /// 记录当前帧的压缩 5 键输入并递增已录帧数。
@@ -834,5 +911,102 @@ mod tests {
             assert!(decoded.step_replay_tick(&mut pb, t, &mut inp_buf, &mut hit_buf));
         }
         assert_eq!(pb.state_checksum(), expected_sum);
+    }
+
+    #[test]
+    fn sanitize_team_msg_trims_replaces_controls_and_truncates_utf8_cleanly() {
+        assert_eq!(sanitize_team_msg(""), None);
+        assert_eq!(sanitize_team_msg("   \t\r\n\0  "), None);
+        assert_eq!(
+            sanitize_team_msg("  flank\r\nleft\0now  "),
+            Some("flank  left now".to_string())
+        );
+
+        // > 64 Chinese characters (> 256 UTF-8 bytes) must truncate to 64 chars and <= 256 bytes.
+        let long_zh = "集火右下角敌方坦克".repeat(12); // 108 chars, 324 bytes
+        let clean_zh = sanitize_team_msg(&long_zh).expect("non-empty sanitized Chinese");
+        assert_eq!(clean_zh.chars().count(), MAX_TEAM_MSG_CHARS);
+        assert!(clean_zh.len() <= MAX_TEAM_MSG_BYTES);
+
+        // Trailing whitespace exposed by 64-char truncation must be trimmed off the end.
+        let space_at_boundary = format!("{}   extra", "a".repeat(62));
+        assert_eq!(
+            sanitize_team_msg(&space_at_boundary),
+            Some("a".repeat(62))
+        );
+    }
+
+    #[test]
+    fn ttrep_v2_team_say_round_trips_and_never_alters_physics_checksum() {
+        let mut live = Battle::new_configured_round(
+            4,
+            BattleOptions::default(),
+            None,
+            2026,
+            true,
+            true,
+        )
+        .unwrap();
+        let names = vec!["P1".into(), "P2".into(), "P3".into(), "P4".into()];
+        let mut rec_with_say = RoundRecorder::start(&live, 2026, None, names.clone());
+        let mut rec_plain = RoundRecorder::start(&live, 2026, None, names);
+        let mut hits = Vec::new();
+        let long_msg = "包夹中路抢道具".repeat(15);
+
+        for t in 0..20u32 {
+            if t == 0 {
+                rec_with_say.record_team_say(0, "  rush\nmid  ");
+                rec_with_say.record_team_say(0, "   \r\n\0 "); // blank ignored
+                rec_with_say.record_team_say(9, "out of range"); // invalid slot ignored
+            }
+            if t == 7 {
+                rec_with_say.record_team_say(1, &long_msg);
+            }
+            let row = [BIT_FORWARD, BIT_RIGHT, BIT_LEFT, BIT_FIRE];
+            rec_with_say.record_tick_inputs(&row);
+            rec_plain.record_tick_inputs(&row);
+            let inputs = row.map(decode_input);
+            live.step_into(&inputs, &mut hits).unwrap();
+        }
+
+        let expected_sum = live.state_checksum();
+        let replay = rec_with_say.build_replay(1).expect("build replay with say");
+        let bytes = replay.encode().expect("encode v2 with team_say");
+        let decoded = TtrepReplay::decode(&bytes).expect("decode v2 with team_say");
+        assert_eq!(decoded, replay);
+
+        let expected_long = sanitize_team_msg(&long_msg).unwrap();
+        assert_eq!(
+            decoded.team_messages(),
+            vec![(0, 0, "rush mid"), (7, 1, expected_long.as_str())]
+        );
+
+        let mut pb_say = decoded.build_battle().unwrap();
+        let plain_replay = rec_plain.build_replay(1).unwrap();
+        let mut pb_plain = plain_replay.build_battle().unwrap();
+        let mut inp_buf = Vec::new();
+        let mut hit_buf = Vec::new();
+        for t in 0..decoded.total_ticks {
+            assert!(decoded.step_replay_tick(&mut pb_say, t, &mut inp_buf, &mut hit_buf));
+            assert!(plain_replay.step_replay_tick(&mut pb_plain, t, &mut inp_buf, &mut hit_buf));
+            assert_eq!(pb_say.state_checksum(), pb_plain.state_checksum());
+        }
+        assert_eq!(pb_say.state_checksum(), expected_sum);
+
+        // Verify decoder rejects oversized team_say payload (> MAX_TEAM_MSG_BYTES).
+        let mut bad_bytes = plain_replay.encode().unwrap();
+        // Replace act_len == 0 at end of v2 payload with 1 oversized tag=7 action.
+        let act_len_offset = bad_bytes.len() - 4;
+        bad_bytes[act_len_offset..].copy_from_slice(&1u32.to_le_bytes());
+        bad_bytes.extend_from_slice(&0u32.to_le_bytes()); // tick = 0
+        bad_bytes.push(7); // tag = TeamSay
+        bad_bytes.push(0); // slot = 0
+        let over_len = (MAX_TEAM_MSG_BYTES + 1) as u16;
+        bad_bytes.extend_from_slice(&over_len.to_le_bytes());
+        bad_bytes.resize(bad_bytes.len() + usize::from(over_len), b'x');
+        assert_eq!(
+            TtrepReplay::decode(&bad_bytes),
+            Err(TtrepError::LimitExceeded("team_say"))
+        );
     }
 }

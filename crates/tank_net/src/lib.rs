@@ -889,6 +889,219 @@ pub fn decode_server_msg_with_mouse(
     ))
 }
 
+/// 组队模式下的队内短消息同步条目（服务端仅向同队非发送者席位下发）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetTeamMsg {
+    pub from: u8,
+    pub tick: u64,
+    pub text: String,
+}
+
+const TEAM_COMMS_EXT_TAG: u8 = 0x53; // 'S'
+
+/// 线缆向后兼容地编码 `ClientMsg::InputTick`（支持可选鼠标坐标与可选队内发言 `say`）：
+/// - 当 `say` 经 `tank_core::sanitize_team_msg` 规范化为空时，逐字节等价于 `encode_client_input_with_mouse`（0 额外开销）；
+/// - 当 `say` 非空时，先写入基础 `InputTick` 与固定 9 字节鼠标块（无鼠标时写 `[0u8, 0.0f32, 0.0f32]`，确保旧版
+///   `decode_client_msg_with_mouse` 仍解析为 `mouse == None`），随后写入 `0x53u8` + `u16` LE 长度 + UTF-8 字节。
+pub fn encode_client_input_ext(
+    tick: u64,
+    input_byte: u8,
+    client_checksum: Option<u64>,
+    mouse: Option<MouseAimInput>,
+    say: Option<&str>,
+) -> Vec<u8> {
+    let Some(clean) = say.and_then(tank_core::sanitize_team_msg) else {
+        return encode_client_input_with_mouse(tick, input_byte, client_checksum, mouse);
+    };
+    let mut bytes = ClientMsg::InputTick {
+        tick,
+        input_byte: input_byte & 0x1F,
+        client_checksum,
+    }
+    .encode();
+    match mouse {
+        Some(m) if (m.mode == 1 || m.mode == 2) && m.x.is_finite() && m.y.is_finite() => {
+            bytes.push(m.mode);
+            bytes.extend_from_slice(&m.x.to_le_bytes());
+            bytes.extend_from_slice(&m.y.to_le_bytes());
+        }
+        _ => {
+            bytes.push(0u8);
+            bytes.extend_from_slice(&0.0f32.to_le_bytes());
+            bytes.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+    }
+    let raw = clean.as_bytes();
+    bytes.push(TEAM_COMMS_EXT_TAG);
+    bytes.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+    bytes.extend_from_slice(raw);
+    bytes
+}
+
+/// 解码 `ClientMsg`，并提取 `InputTick` 帧尾附带的可选鼠标坐标与可选队内发言 `say`。
+pub fn decode_client_msg_ext(
+    bytes: &[u8],
+) -> Result<(ClientMsg, Option<MouseAimInput>, Option<String>), NetError> {
+    let (tag, mut r) = Reader::open(bytes)?;
+    if tag != 4 {
+        return Ok((ClientMsg::decode(bytes)?, None, None));
+    }
+    let tick = r.u64()?;
+    let input_byte = r.u8()? & 0x1F;
+    let client_checksum = if r.bool()? { Some(r.u64()?) } else { None };
+    let mouse = if r.remaining() > 0 {
+        let mode = r.u8()?;
+        let x = r.f32()?;
+        let y = r.f32()?;
+        if (mode == 1 || mode == 2) && x.is_finite() && y.is_finite() {
+            Some(MouseAimInput { mode, x, y })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let say = if r.remaining() > 0 {
+        let ext_tag = r.u8()?;
+        if ext_tag != TEAM_COMMS_EXT_TAG {
+            return Err(NetError::InvalidTag(ext_tag));
+        }
+        let raw = r.str(tank_core::MAX_TEAM_MSG_BYTES)?;
+        tank_core::sanitize_team_msg(&raw)
+    } else {
+        None
+    };
+    Ok((
+        ClientMsg::InputTick {
+            tick,
+            input_byte,
+            client_checksum,
+        },
+        mouse,
+        say,
+    ))
+}
+
+/// 线缆向后兼容地编码 `ServerMsg::TickBroadcast`（支持可选鼠标段与队内消息段）：
+/// - 当 `team_msgs` 经规范化过滤后为空时，逐字节等价于 `encode_tick_broadcast_with_mouse`（0 额外开销）；
+/// - 当非空时，写入基础 `TickBroadcast` + `mouse_mask: u16`（全员无鼠标时写 `0u16`，使旧版
+///   `decode_server_msg_with_mouse` 读完 `mask` 即平滑结束）+ 置位鼠标数据 + `0x53u8` + `count: u8` + 消息列表。
+pub fn encode_tick_broadcast_ext(
+    frame: &TickFrame,
+    mouse_aims: &[Option<MouseAimInput>],
+    team_msgs: &[NetTeamMsg],
+) -> Vec<u8> {
+    let cleaned: Vec<(u8, u64, String)> = team_msgs
+        .iter()
+        .filter_map(|m| {
+            tank_core::sanitize_team_msg(&m.text).map(|clean| (m.from, m.tick, clean))
+        })
+        .take(MAX_TANKS)
+        .collect();
+    if cleaned.is_empty() {
+        return encode_tick_broadcast_with_mouse(frame, mouse_aims);
+    }
+    let mut bytes = ServerMsg::TickBroadcast(frame.clone()).encode();
+    let n = frame.inputs.len().min(MAX_TANKS).min(mouse_aims.len());
+    let mut mask: u16 = 0;
+    for (idx, item) in mouse_aims.iter().take(n).enumerate() {
+        if let Some(m) = item {
+            if (m.mode == 1 || m.mode == 2) && m.x.is_finite() && m.y.is_finite() {
+                mask |= 1u16 << idx;
+            }
+        }
+    }
+    bytes.extend_from_slice(&mask.to_le_bytes());
+    if mask != 0 {
+        for (idx, item) in mouse_aims.iter().take(n).enumerate() {
+            if (mask & (1u16 << idx)) != 0 {
+                if let Some(m) = item {
+                    bytes.push(m.mode);
+                    bytes.extend_from_slice(&m.x.to_le_bytes());
+                    bytes.extend_from_slice(&m.y.to_le_bytes());
+                }
+            }
+        }
+    }
+    bytes.push(TEAM_COMMS_EXT_TAG);
+    bytes.push(cleaned.len() as u8);
+    for (from, tick, clean) in &cleaned {
+        let raw = clean.as_bytes();
+        bytes.push(*from);
+        bytes.extend_from_slice(&tick.to_le_bytes());
+        bytes.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(raw);
+    }
+    bytes
+}
+
+/// 解码 `ServerMsg`，并提取 `TickBroadcast` 的鼠标瞄准载荷与队内短消息列表。
+pub fn decode_server_msg_ext(
+    bytes: &[u8],
+) -> Result<(ServerMsg, Vec<Option<MouseAimInput>>, Vec<NetTeamMsg>), NetError> {
+    let (tag, mut r) = Reader::open(bytes)?;
+    if tag != 4 {
+        return Ok((ServerMsg::decode(bytes)?, Vec::new(), Vec::new()));
+    }
+    let tick = r.u64()?;
+    let n = usize::from(r.u8()?);
+    if n > MAX_TANKS {
+        return Err(NetError::LimitExceeded("inputs"));
+    }
+    let inputs = r.slice(n)?.to_vec();
+    let server_checksum = if r.bool()? { Some(r.u64()?) } else { None };
+    let mut mouse_aims = Vec::new();
+    if r.remaining() > 0 {
+        let mask = r.u16()?;
+        if mask != 0 {
+            mouse_aims = vec![None; n];
+            for (idx, slot) in mouse_aims.iter_mut().enumerate().take(n) {
+                if (mask & (1u16 << idx)) != 0 {
+                    let mode = r.u8()?;
+                    let x = r.f32()?;
+                    let y = r.f32()?;
+                    if (mode == 1 || mode == 2) && x.is_finite() && y.is_finite() {
+                        *slot = Some(MouseAimInput { mode, x, y });
+                    }
+                }
+            }
+        }
+    }
+    let mut team_msgs = Vec::new();
+    if r.remaining() > 0 {
+        let ext_tag = r.u8()?;
+        if ext_tag != TEAM_COMMS_EXT_TAG {
+            return Err(NetError::InvalidTag(ext_tag));
+        }
+        let count = usize::from(r.u8()?);
+        if count > MAX_TANKS {
+            return Err(NetError::LimitExceeded("team_msgs"));
+        }
+        team_msgs.reserve(count);
+        for _ in 0..count {
+            let from = r.u8()?;
+            let msg_tick = r.u64()?;
+            let raw = r.str(tank_core::MAX_TEAM_MSG_BYTES)?;
+            if let Some(clean) = tank_core::sanitize_team_msg(&raw) {
+                team_msgs.push(NetTeamMsg {
+                    from,
+                    tick: msg_tick,
+                    text: clean,
+                });
+            }
+        }
+    }
+    Ok((
+        ServerMsg::TickBroadcast(TickFrame {
+            tick,
+            inputs,
+            server_checksum,
+        }),
+        mouse_aims,
+        team_msgs,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1057,5 +1270,114 @@ mod tests {
         let (s_msg, s_aims) = decode_server_msg_with_mouse(&ext_tb).unwrap();
         assert_eq!(s_msg, ServerMsg::TickBroadcast(frame));
         assert_eq!(s_aims, aims);
+    }
+
+    #[test]
+    fn team_comms_ext_wire_is_zero_overhead_when_absent_and_cross_compatible_with_legacy_decoders() {
+        // 1. Client InputTick: absent or whitespace-only `say` adds 0 extra bytes.
+        let base_in = ClientMsg::InputTick {
+            tick: 42,
+            input_byte: 0x15,
+            client_checksum: Some(0x1234),
+        };
+        let enc_none = encode_client_input_ext(42, 0x15, Some(0x1234), None, None);
+        let enc_blank = encode_client_input_ext(42, 0x15, Some(0x1234), None, Some("  \r\n\0 "));
+        assert_eq!(enc_none, base_in.encode());
+        assert_eq!(enc_blank, base_in.encode());
+        assert_eq!(
+            decode_client_msg_ext(&enc_none).unwrap(),
+            (base_in.clone(), None, None)
+        );
+
+        // 2. Client InputTick with `say` (both without mouse and with mouse) works across ALL decoders.
+        let enc_say_no_mouse =
+            encode_client_input_ext(42, 0x15, Some(0x1234), None, Some("  集火左路\n冲!  "));
+        assert_eq!(ClientMsg::decode(&enc_say_no_mouse).unwrap(), base_in);
+        assert_eq!(
+            decode_client_msg_with_mouse(&enc_say_no_mouse).unwrap(),
+            (base_in.clone(), None)
+        );
+        assert_eq!(
+            decode_client_msg_ext(&enc_say_no_mouse).unwrap(),
+            (base_in.clone(), None, Some("集火左路 冲!".to_string()))
+        );
+
+        let aim = MouseAimInput::new(1, 250.0, 180.5).unwrap();
+        let enc_say_with_mouse =
+            encode_client_input_ext(42, 0x15, Some(0x1234), Some(aim), Some("cover me"));
+        assert_eq!(ClientMsg::decode(&enc_say_with_mouse).unwrap(), base_in);
+        assert_eq!(
+            decode_client_msg_with_mouse(&enc_say_with_mouse).unwrap(),
+            (base_in.clone(), Some(aim))
+        );
+        assert_eq!(
+            decode_client_msg_ext(&enc_say_with_mouse).unwrap(),
+            (base_in, Some(aim), Some("cover me".to_string()))
+        );
+
+        // Non-InputTick messages pass smoothly through decode_client_msg_ext.
+        let ping = ClientMsg::Ping {
+            client_time_ms: 777,
+        };
+        assert_eq!(
+            decode_client_msg_ext(&ping.encode()).unwrap(),
+            (ping, None, None)
+        );
+
+        // 3. Server TickBroadcast: empty/blank `team_msgs` adds 0 extra bytes.
+        let frame = TickFrame {
+            tick: 99,
+            inputs: vec![0x01, 0x02, 0x10, 0x00],
+            server_checksum: Some(0xCAFE),
+        };
+        let tb_expected = ServerMsg::TickBroadcast(frame.clone());
+        let tb_plain = encode_tick_broadcast_ext(&frame, &[None, None, None, None], &[]);
+        assert_eq!(tb_plain, tb_expected.encode());
+        assert_eq!(
+            decode_server_msg_ext(&tb_plain).unwrap(),
+            (tb_expected.clone(), Vec::new(), Vec::new())
+        );
+
+        // 4. Server TickBroadcast with `team_msgs` (no mouse & with mouse) cross-decodes in WASM/legacy decoders.
+        let msgs = vec![
+            NetTeamMsg {
+                from: 0,
+                tick: 98,
+                text: "  take crate\r\ntop ".to_string(),
+            },
+            NetTeamMsg {
+                from: 1,
+                tick: 98,
+                text: "   ".to_string(), // filtered out
+            },
+        ];
+        let expected_msgs = vec![NetTeamMsg {
+            from: 0,
+            tick: 98,
+            text: "take crate  top".to_string(),
+        }];
+
+        let tb_no_mouse = encode_tick_broadcast_ext(&frame, &[None, None, None, None], &msgs);
+        assert_eq!(ServerMsg::decode(&tb_no_mouse).unwrap(), tb_expected);
+        assert_eq!(
+            decode_server_msg_with_mouse(&tb_no_mouse).unwrap(),
+            (tb_expected.clone(), Vec::new())
+        );
+        assert_eq!(
+            decode_server_msg_ext(&tb_no_mouse).unwrap(),
+            (tb_expected.clone(), Vec::new(), expected_msgs.clone())
+        );
+
+        let aims4 = vec![None, Some(aim), None, MouseAimInput::new(2, 88.0, 66.0)];
+        let tb_with_mouse = encode_tick_broadcast_ext(&frame, &aims4, &msgs);
+        assert_eq!(ServerMsg::decode(&tb_with_mouse).unwrap(), tb_expected);
+        assert_eq!(
+            decode_server_msg_with_mouse(&tb_with_mouse).unwrap(),
+            (tb_expected.clone(), aims4.clone())
+        );
+        assert_eq!(
+            decode_server_msg_ext(&tb_with_mouse).unwrap(),
+            (tb_expected, aims4, expected_msgs)
+        );
     }
 }

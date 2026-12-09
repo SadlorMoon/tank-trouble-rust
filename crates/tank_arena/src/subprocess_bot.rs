@@ -223,6 +223,13 @@ pub fn split_command_args(cmd: &str) -> Vec<String> {
     args
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubprocessStepOutcome {
+    pub input: TankInput,
+    pub say: Option<String>,
+    pub timed_out: bool,
+}
+
 /// Non-blocking JSON-Lines subprocess bot wrapper with timeout enforcement and telemetry stats.
 pub struct SubprocessBot {
     command: String,
@@ -396,15 +403,21 @@ impl SubprocessBot {
     }
 
     /// Sends one `TickObservation` JSON line and waits up to `timeout` for a `BotAction` reply.
+    pub fn step(&mut self, obs: &TickObservation) -> TankInput {
+        self.step_outcome(obs).input
+    }
+
+    /// Sends one `TickObservation` JSON line and waits up to `timeout` for a `BotAction` reply,
+    /// returning the 5-key `input`, sanitized optional `say` text, and whether the tick timed out.
     ///
     /// - Bots that echo `tick` (and optionally `round`) get exact frame alignment: replies from an
     ///   earlier `round` or an earlier `tick < obs.tick` are discarded while continuing to wait
     ///   until the tick deadline.
     /// - Legacy untagged bots (`tick == None`) are accepted directly after draining pre-buffered
     ///   lines, so bots that skip stale queued ticks never fall into a permanent timeout cascade.
-    pub fn step(&mut self, obs: &TickObservation) -> TankInput {
+    pub fn step_outcome(&mut self, obs: &TickObservation) -> SubprocessStepOutcome {
         if !self.alive {
-            return TankInput::default();
+            return SubprocessStepOutcome::default();
         }
 
         // Drain any late responses that already arrived from previously timed-out ticks.
@@ -412,12 +425,12 @@ impl SubprocessBot {
 
         let payload = match serde_json::to_string(obs) {
             Ok(s) => s,
-            Err(_) => return TankInput::default(),
+            Err(_) => return SubprocessStepOutcome::default(),
         };
 
         let Some(stdin) = self.stdin.as_mut() else {
             self.alive = false;
-            return TankInput::default();
+            return SubprocessStepOutcome::default();
         };
 
         if stdin.write_all(payload.as_bytes()).is_err()
@@ -425,7 +438,7 @@ impl SubprocessBot {
             || stdin.flush().is_err()
         {
             self.alive = false;
-            return TankInput::default();
+            return SubprocessStepOutcome::default();
         }
 
         let start = Instant::now();
@@ -460,13 +473,17 @@ impl SubprocessBot {
                                     self.last_thought = Some(thought);
                                 }
                             }
-                            return action.to_tank_input();
+                            return SubprocessStepOutcome {
+                                input: action.to_tank_input(),
+                                say: action.sanitized_say(),
+                                timed_out: false,
+                            };
                         }
                         Err(_) => {
                             let elapsed_us = start.elapsed().as_micros() as u64;
                             self.total_latency_us = self.total_latency_us.saturating_add(elapsed_us);
                             self.max_latency_us = self.max_latency_us.max(elapsed_us);
-                            return TankInput::default();
+                            return SubprocessStepOutcome::default();
                         }
                     }
                 }
@@ -475,11 +492,15 @@ impl SubprocessBot {
                     let elapsed_us = self.timeout.as_micros() as u64;
                     self.total_latency_us = self.total_latency_us.saturating_add(elapsed_us);
                     self.max_latency_us = self.max_latency_us.max(elapsed_us);
-                    return TankInput::default();
+                    return SubprocessStepOutcome {
+                        input: TankInput::default(),
+                        say: None,
+                        timed_out: true,
+                    };
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     self.alive = false;
-                    return TankInput::default();
+                    return SubprocessStepOutcome::default();
                 }
             }
         }

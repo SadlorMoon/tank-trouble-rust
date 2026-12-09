@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::process;
 
 use tank_arena::{
-    parse_equipment, parse_weapon, run_arena, ArenaConfig, BotSpec, SDK_PROTOCOL_VERSION,
+    parse_equipment, parse_weapon, run_arena, run_connect, ArenaConfig, BotSpec, ConnectConfig,
+    SDK_PROTOCOL_VERSION,
 };
 use tank_core::{EquipmentKind, MazeOptions, WeaponKind};
 
@@ -17,11 +18,13 @@ fn print_help() {
 USAGE:
   tank_arena [OPTIONS]
   tank_arena rules [--json]
+  tank_arena connect --server <ADDR> --room <ROOM> --bot <SPEC> [CONNECT_OPTIONS]
 
 SUBCOMMANDS:
   rules [--json]              Print authoritative machine-readable 4399 physics & weapon rules JSON
+  connect [CONNECT_OPTIONS]   Connect an SDK Bot to a live online tank_server room (SeatRole::BotBridge)
 
-OPTIONS:
+ARENA OPTIONS:
   --bot <SPEC>                Repeatable (2..=8): `laika` | `master` | `sniper` | `rusher` | `trapper` | `dummy` | `cmd:<COMMAND>`
   --name <NAME>               Repeatable display name per slot (defaults to Laika1/Bot1/etc.)
   --seed <u64>                Initial RNG seed (default: 4399; round r uses seed + r)
@@ -42,7 +45,17 @@ OPTIONS:
   --replay <PATH>             Save .ttrep v2 replay (round 1 if --rounds 1, else most action-packed round)
   --telemetry <PATH>          Write full JSON TelemetryReport to file
   --json                      Print concise JSON telemetry summary to stdout
-  -h, --help                  Show this help message"
+  -h, --help                  Show this help message
+
+CONNECT OPTIONS:
+  --server <ADDR>             WebSocket server address (e.g. ws://127.0.0.1:18080 or 127.0.0.1:18080)
+  --room <ROOM>               Target online room ID
+  --bot <SPEC>                Bot specification (`laika` | `master` | `sniper` | `rusher` | `trapper` | `dummy` | `cmd:<COMMAND>`)
+  --name <NAME>               Optional player display name in room lobby
+  --timeout-ms <u64>          Per-tick bot reply budget in ms before reusing previous keys (default: 25)
+  --rounds <usize>            Disconnect cleanly after completing N rounds (default: unlimited)
+  --no-ready                  Do not automatically send SetReady(true) upon joining lobby
+  --json                      Print ConnectReport JSON to stdout on completion"
     );
 }
 
@@ -93,28 +106,119 @@ fn parse_slot_equip(raw: &str) -> Result<(usize, Option<EquipmentKind>), String>
     Ok((slot, equip))
 }
 
-struct CliArgs {
-    config: ArenaConfig,
-    json_stdout: bool,
-    show_help: bool,
-    print_rules: bool,
+enum CliCommand {
+    Help,
+    Rules { json_stdout: bool },
+    Connect {
+        config: ConnectConfig,
+        json_stdout: bool,
+    },
+    Arena {
+        config: ArenaConfig,
+        json_stdout: bool,
+    },
 }
 
-fn parse_args() -> Result<CliArgs, String> {
-    let raw_args: Vec<String> = env::args().skip(1).collect();
+fn parse_connect_args<I: IntoIterator<Item = String>>(raw_args: I) -> Result<CliCommand, String> {
+    let mut args = raw_args.into_iter();
+    let mut server: Option<String> = None;
+    let mut room: Option<String> = None;
+    let mut bot: Option<BotSpec> = None;
+    let mut name: Option<String> = None;
+    let mut timeout_ms: u64 = 25;
+    let mut auto_ready = true;
+    let mut max_rounds: Option<usize> = None;
+    let mut json_stdout = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "--server" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--server requires an address value".to_string())?;
+                server = Some(val);
+            }
+            "--room" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--room requires a room ID value".to_string())?;
+                room = Some(val);
+            }
+            "--bot" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--bot requires a bot specification".to_string())?;
+                bot = Some(BotSpec::parse(&val)?);
+            }
+            "--name" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--name requires a value".to_string())?;
+                name = Some(val);
+            }
+            "--timeout-ms" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--timeout-ms requires a u64 value".to_string())?;
+                timeout_ms = val
+                    .parse()
+                    .map_err(|_| format!("invalid --timeout-ms `{val}`"))?;
+            }
+            "--rounds" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--rounds requires a usize value".to_string())?;
+                let parsed: usize = val
+                    .parse()
+                    .map_err(|_| format!("invalid --rounds `{val}`"))?;
+                if parsed == 0 {
+                    return Err("--rounds must be at least 1".to_string());
+                }
+                max_rounds = Some(parsed);
+            }
+            "--no-ready" => {
+                auto_ready = false;
+            }
+            "--auto-ready" => {
+                auto_ready = true;
+            }
+            "--json" => {
+                json_stdout = true;
+            }
+            other => {
+                return Err(format!(
+                    "unknown argument `{other}` for `connect` (use --help for usage)"
+                ));
+            }
+        }
+    }
+
+    let server = server.ok_or_else(|| "`connect` requires --server <ADDR>".to_string())?;
+    let room = room.ok_or_else(|| "`connect` requires --room <ROOM>".to_string())?;
+    let bot = bot.ok_or_else(|| "`connect` requires --bot <SPEC>".to_string())?;
+
+    Ok(CliCommand::Connect {
+        config: ConnectConfig {
+            server,
+            room,
+            bot,
+            name,
+            timeout_ms,
+            auto_ready,
+            max_rounds,
+        },
+        json_stdout,
+    })
+}
+
+fn parse_args_from(raw_args: Vec<String>) -> Result<CliCommand, String> {
     if raw_args.first().map(String::as_str) == Some("rules") {
-        let mut pretty_or_compact = false;
+        let mut json_stdout = false;
         for arg in raw_args.iter().skip(1) {
             match arg.as_str() {
-                "--json" => pretty_or_compact = true,
-                "-h" | "--help" => {
-                    return Ok(CliArgs {
-                        config: ArenaConfig::default(),
-                        json_stdout: false,
-                        show_help: true,
-                        print_rules: false,
-                    });
-                }
+                "--json" => json_stdout = true,
+                "-h" | "--help" => return Ok(CliCommand::Help),
                 other => {
                     return Err(format!(
                         "unknown argument `{other}` for `rules` (expected optional `--json`)"
@@ -122,12 +226,11 @@ fn parse_args() -> Result<CliArgs, String> {
                 }
             }
         }
-        return Ok(CliArgs {
-            config: ArenaConfig::default(),
-            json_stdout: pretty_or_compact,
-            show_help: false,
-            print_rules: true,
-        });
+        return Ok(CliCommand::Rules { json_stdout });
+    }
+
+    if raw_args.first().map(String::as_str) == Some("connect") {
+        return parse_connect_args(raw_args.into_iter().skip(1));
     }
 
     let mut args = raw_args.into_iter();
@@ -141,14 +244,7 @@ fn parse_args() -> Result<CliArgs, String> {
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "-h" | "--help" => {
-                return Ok(CliArgs {
-                    config,
-                    json_stdout,
-                    show_help: true,
-                    print_rules: false,
-                });
-            }
+            "-h" | "--help" => return Ok(CliCommand::Help),
             "--bot" => {
                 let val = args
                     .next()
@@ -244,9 +340,9 @@ fn parse_args() -> Result<CliArgs, String> {
                 config.team_2v2 = true;
             }
             "--teams" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "--teams requires comma-separated team IDs, e.g. 0,1,1".to_string())?;
+                let val = args.next().ok_or_else(|| {
+                    "--teams requires comma-separated team IDs, e.g. 0,1,1".to_string()
+                })?;
                 let parsed: Result<Vec<u8>, String> = val
                     .split(',')
                     .map(|s| {
@@ -298,16 +394,14 @@ fn parse_args() -> Result<CliArgs, String> {
         });
     }
 
-    Ok(CliArgs {
+    Ok(CliCommand::Arena {
         config,
         json_stdout,
-        show_help: false,
-        print_rules: false,
     })
 }
 
 fn main() {
-    let cli = match parse_args() {
+    let cmd = match parse_args_from(env::args().skip(1).collect()) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("error: {err}");
@@ -315,75 +409,197 @@ fn main() {
         }
     };
 
-    if cli.show_help {
-        print_help();
-        return;
-    }
-
-    if cli.print_rules {
-        let compact = tank_core::rules::rules_json();
-        if cli.json_stdout {
-            println!("{compact}");
-        } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(&compact) {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&val).unwrap_or(compact)
-            );
-        } else {
-            println!("{compact}");
+    match cmd {
+        CliCommand::Help => {
+            print_help();
         }
-        return;
-    }
-
-    let result = match run_arena(&cli.config) {
-        Ok(r) => r,
-        Err(err) => {
-            eprintln!("error: {err}");
-            process::exit(1);
-        }
-    };
-
-    if cli.json_stdout {
-        match serde_json::to_string(&result.telemetry) {
-            Ok(line) => println!("{line}"),
-            Err(err) => {
-                eprintln!("error: failed to serialize telemetry json: {err}");
-                process::exit(1);
+        CliCommand::Rules { json_stdout } => {
+            let compact = tank_core::rules::rules_json();
+            if json_stdout {
+                println!("{compact}");
+            } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(&compact) {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).unwrap_or(compact)
+                );
+            } else {
+                println!("{compact}");
             }
         }
-    } else {
-        let t = &result.telemetry;
-        println!(
-            "tank_arena pure-4399 | seed={} rounds={} ticks={} (avg {:.1}/round) draws={}",
-            t.seed, t.rounds, t.total_ticks, t.avg_round_ticks, t.draws
-        );
-        for s in &t.per_slot {
-            println!(
-                "  [{}] {:<12} ({}) | wins={} kills={} deaths={} suicides={} shots={} crates={} timeouts={} lat={:.2}ms (max {:.2}ms)",
-                s.slot,
-                s.name,
-                s.kind,
-                s.wins,
-                s.kills,
-                s.deaths,
-                s.suicides,
-                s.shots_fired,
-                s.crates_picked,
-                s.timeouts,
-                s.avg_latency_ms,
-                s.max_latency_ms
-            );
+        CliCommand::Connect {
+            config,
+            json_stdout,
+        } => {
+            let report = match run_connect(&config) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    process::exit(1);
+                }
+            };
+            if json_stdout {
+                match serde_json::to_string(&report) {
+                    Ok(line) => println!("{line}"),
+                    Err(err) => {
+                        eprintln!("error: failed to serialize connect report json: {err}");
+                        process::exit(1);
+                    }
+                }
+            } else {
+                println!(
+                    "tank_arena connect | url={} room={} slot={} rounds={} ticks={} timeouts={} scores={:?}",
+                    report.ws_url,
+                    report.room,
+                    report.slot,
+                    report.rounds_completed,
+                    report.ticks_simulated,
+                    report.bot_timeouts,
+                    report.scores
+                );
+            }
         }
-        if let Some(ref p) = cli.config.replay_path {
-            println!(
-                "  replay saved: {} (round {}, {} ticks)",
-                p.display(),
-                result.replay_round,
-                result.replay.total_ticks
-            );
+        CliCommand::Arena {
+            config,
+            json_stdout,
+        } => {
+            let result = match run_arena(&config) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    process::exit(1);
+                }
+            };
+
+            if json_stdout {
+                match serde_json::to_string(&result.telemetry) {
+                    Ok(line) => println!("{line}"),
+                    Err(err) => {
+                        eprintln!("error: failed to serialize telemetry json: {err}");
+                        process::exit(1);
+                    }
+                }
+            } else {
+                let t = &result.telemetry;
+                println!(
+                    "tank_arena pure-4399 | seed={} rounds={} ticks={} (avg {:.1}/round) draws={}",
+                    t.seed, t.rounds, t.total_ticks, t.avg_round_ticks, t.draws
+                );
+                for s in &t.per_slot {
+                    println!(
+                        "  [{}] {:<12} ({}) | wins={} kills={} deaths={} suicides={} shots={} crates={} timeouts={} lat={:.2}ms (max {:.2}ms)",
+                        s.slot,
+                        s.name,
+                        s.kind,
+                        s.wins,
+                        s.kills,
+                        s.deaths,
+                        s.suicides,
+                        s.shots_fired,
+                        s.crates_picked,
+                        s.timeouts,
+                        s.avg_latency_ms,
+                        s.max_latency_ms
+                    );
+                }
+                if let Some(ref p) = config.replay_path {
+                    println!(
+                        "  replay saved: {} (round {}, {} ticks)",
+                        p.display(),
+                        result.replay_round,
+                        result.replay.total_ticks
+                    );
+                }
+                if let Some(ref p) = config.telemetry_path {
+                    println!("  telemetry saved: {}", p.display());
+                }
+            }
         }
-        if let Some(ref p) = cli.config.telemetry_path {
-            println!("  telemetry saved: {}", p.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_connect_parses_defaults_and_flags() {
+        let cmd = parse_args_from(
+            [
+                "connect",
+                "--server",
+                "127.0.0.1:18080",
+                "--room",
+                "room1",
+                "--bot",
+                "cmd:python my_bot.py",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        )
+        .unwrap();
+
+        match cmd {
+            CliCommand::Connect {
+                config,
+                json_stdout,
+            } => {
+                assert_eq!(config.server, "127.0.0.1:18080");
+                assert_eq!(config.room, "room1");
+                assert_eq!(config.bot, BotSpec::Command("python my_bot.py".to_string()));
+                assert_eq!(config.name, None);
+                assert_eq!(config.timeout_ms, 25);
+                assert!(config.auto_ready);
+                assert_eq!(config.max_rounds, None);
+                assert!(!json_stdout);
+            }
+            _ => panic!("expected Connect command"),
         }
+
+        let custom = parse_args_from(
+            [
+                "connect",
+                "--server",
+                "ws://localhost:18080/ws",
+                "--room",
+                "r2",
+                "--bot",
+                "laika",
+                "--name",
+                "MyLaika",
+                "--timeout-ms",
+                "15",
+                "--rounds",
+                "3",
+                "--no-ready",
+                "--json",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        )
+        .unwrap();
+
+        match custom {
+            CliCommand::Connect {
+                config,
+                json_stdout,
+            } => {
+                assert_eq!(config.name.as_deref(), Some("MyLaika"));
+                assert_eq!(config.timeout_ms, 15);
+                assert!(!config.auto_ready);
+                assert_eq!(config.max_rounds, Some(3));
+                assert!(json_stdout);
+            }
+            _ => panic!("expected Connect command"),
+        }
+
+        assert!(parse_args_from(
+            ["connect", "--server", "127.0.0.1:18080", "--room", "r1"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        )
+        .is_err());
     }
 }

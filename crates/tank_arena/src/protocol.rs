@@ -6,8 +6,8 @@ use tank_core::special::{
     DEATHRAYLIFETIME, DEATHRAYWARMUPTIME, GATLINGBULLETS, GATLING_FIRE_INTERVAL,
 };
 use tank_core::{
-    Battle, DeathRaySnapshot, EquipmentKind, EquipmentSnapshot, ProjectileKind, RenderSnapshot,
-    RoundPhase, TankId, TankInput, ToroPhase, WeaponKind,
+    Battle, DeathRaySnapshot, EquipmentKind, EquipmentSnapshot, KillWeapon, ProjectileKind,
+    RenderSnapshot, RoundPhase, SimEvent, TankId, TankInput, ToroPhase, WeaponKind,
 };
 
 pub const SDK_PROTOCOL_VERSION: u32 = 1;
@@ -269,6 +269,174 @@ fn default_true_mine() -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum SimEventObs {
+    #[serde(rename = "weapon_fired")]
+    WeaponFired {
+        owner: TankId,
+        weapon: String,
+        x: f64,
+        y: f64,
+        angle: f64,
+    },
+    #[serde(rename = "bullet_bounced")]
+    BulletBounced { owner: TankId, x: f64, y: f64 },
+    #[serde(rename = "bullet_expired")]
+    BulletExpired { owner: TankId, x: f64, y: f64 },
+    #[serde(rename = "kill")]
+    Kill {
+        owner: TankId,
+        victim: TankId,
+        weapon: String,
+    },
+    #[serde(rename = "detonated")]
+    Detonated {
+        owner: TankId,
+        weapon: String,
+        x: f64,
+        y: f64,
+    },
+    #[serde(rename = "crate_spawned")]
+    CrateSpawned { x: f64, y: f64 },
+    #[serde(rename = "crate_landed")]
+    CrateLanded { x: f64, y: f64 },
+    #[serde(rename = "crate_picked")]
+    CratePicked { picker: TankId, x: f64, y: f64 },
+    #[serde(rename = "mine_settled")]
+    MineSettled { owner: TankId, x: f64, y: f64 },
+    #[serde(rename = "mine_armed")]
+    MineArmed { owner: TankId, x: f64, y: f64 },
+    #[serde(rename = "shield_hit")]
+    ShieldHit { owner: TankId, x: f64, y: f64 },
+    #[serde(rename = "toro_charge_start")]
+    ToroChargeStart { owner: TankId, x: f64, y: f64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamMessageObs {
+    pub from: TankId,
+    pub tick: u64,
+    pub text: String,
+}
+
+/// Converts raw simulation events into visible SDK event observations.
+///
+/// Strictly filters mine lifecycle events (`MineSettled`, `MineArmed`, and mine `Detonated`)
+/// against `visible_snapshot` (`opacity > 0.0`) so cloaked mines never leak coordinates.
+pub fn build_visible_events(
+    raw_events: &[SimEvent],
+    visible_snapshot: &RenderSnapshot,
+) -> Vec<SimEventObs> {
+    let is_mine_visible = |owner: TankId, position: tank_core::Point| -> bool {
+        visible_snapshot
+            .mines()
+            .iter()
+            .any(|m| m.opacity > 0.0 && m.owner == owner && m.position == position)
+    };
+    let is_mine_fragment_visible = |owner: TankId, position: tank_core::Point| -> bool {
+        visible_snapshot.projectiles().iter().any(|p| {
+            p.kind == ProjectileKind::Fragment
+                && p.opacity > 0.0
+                && p.owner == owner
+                && p.position == position
+        })
+    };
+
+    raw_events
+        .iter()
+        .filter_map(|ev| match *ev {
+            SimEvent::WeaponFired {
+                owner,
+                weapon,
+                position,
+                angle_deg,
+            } => Some(SimEventObs::WeaponFired {
+                owner,
+                weapon: weapon_to_str(weapon).to_string(),
+                x: position.x,
+                y: position.y,
+                angle: angle_deg,
+            }),
+            SimEvent::BulletBounced { owner, position } => Some(SimEventObs::BulletBounced {
+                owner,
+                x: position.x,
+                y: position.y,
+            }),
+            SimEvent::BulletExpired { owner, position } => Some(SimEventObs::BulletExpired {
+                owner,
+                x: position.x,
+                y: position.y,
+            }),
+            SimEvent::Kill {
+                owner,
+                victim,
+                weapon,
+            } => Some(SimEventObs::Kill {
+                owner,
+                victim,
+                weapon: weapon.as_sdk_str().to_string(),
+            }),
+            SimEvent::Detonated {
+                owner,
+                weapon,
+                position,
+            } => {
+                if weapon == KillWeapon::Mine
+                    && !is_mine_visible(owner, position)
+                    && !is_mine_fragment_visible(owner, position)
+                {
+                    None
+                } else {
+                    Some(SimEventObs::Detonated {
+                        owner,
+                        weapon: weapon.as_sdk_str().to_string(),
+                        x: position.x,
+                        y: position.y,
+                    })
+                }
+            }
+            SimEvent::CrateSpawned { position } => Some(SimEventObs::CrateSpawned {
+                x: position.x,
+                y: position.y,
+            }),
+            SimEvent::CrateLanded { position } => Some(SimEventObs::CrateLanded {
+                x: position.x,
+                y: position.y,
+            }),
+            SimEvent::CratePicked { picker, position } => Some(SimEventObs::CratePicked {
+                picker,
+                x: position.x,
+                y: position.y,
+            }),
+            SimEvent::MineSettled { owner, position } => {
+                is_mine_visible(owner, position).then_some(SimEventObs::MineSettled {
+                    owner,
+                    x: position.x,
+                    y: position.y,
+                })
+            }
+            SimEvent::MineArmed { owner, position } => {
+                is_mine_visible(owner, position).then_some(SimEventObs::MineArmed {
+                    owner,
+                    x: position.x,
+                    y: position.y,
+                })
+            }
+            SimEvent::ShieldHit { owner, position } => Some(SimEventObs::ShieldHit {
+                owner,
+                x: position.x,
+                y: position.y,
+            }),
+            SimEvent::ToroChargeStart { owner, position } => Some(SimEventObs::ToroChargeStart {
+                owner,
+                x: position.x,
+                y: position.y,
+            }),
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TickObservation {
     pub protocol: u32,
     #[serde(rename = "type")]
@@ -292,6 +460,10 @@ pub struct TickObservation {
     pub death_rays: Vec<DeathRayObs>,
     pub mines: Vec<MineObs>,
     pub equipment: Vec<WorldEquipmentObs>,
+    #[serde(default)]
+    pub events: Vec<SimEventObs>,
+    #[serde(default)]
+    pub team_msgs: Vec<TeamMessageObs>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,6 +502,8 @@ pub struct BotAction {
     pub fire: bool,
     #[serde(default)]
     pub thought: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub say: Option<String>,
 }
 
 impl BotAction {
@@ -352,6 +526,10 @@ impl BotAction {
                 trimmed.chars().take(MAX_THOUGHT_CHARS).collect()
             }
         })
+    }
+
+    pub fn sanitized_say(&self) -> Option<String> {
+        self.say.as_deref().and_then(tank_core::sanitize_team_msg)
     }
 }
 
@@ -466,7 +644,28 @@ pub fn build_tick_observation(
     round_override: Option<u64>,
     max_bullets: usize,
 ) -> TickObservation {
+    build_tick_observation_with_team_msgs(
+        battle,
+        full_snapshot,
+        my_id,
+        round_override,
+        max_bullets,
+        Vec::new(),
+    )
+}
+
+/// Builds a Pure-4399 v4.0 JSON-Lines `TickObservation` for `my_id` with visible events
+/// and delivered teammate messages (`team_msgs`).
+pub fn build_tick_observation_with_team_msgs(
+    battle: &Battle,
+    full_snapshot: &RenderSnapshot,
+    my_id: TankId,
+    round_override: Option<u64>,
+    max_bullets: usize,
+    team_msgs: Vec<TeamMessageObs>,
+) -> TickObservation {
     let visible = full_snapshot.visible_for(Some(my_id));
+    let events = build_visible_events(battle.last_events(), &visible);
     let (width, height) = visible.dimensions();
     let walls = visible
         .wall_segments()
@@ -764,5 +963,7 @@ pub fn build_tick_observation(
         death_rays,
         mines,
         equipment,
+        events,
+        team_msgs,
     }
 }
