@@ -291,6 +291,16 @@ impl Engine {
             _ => return 0,
         };
         let id = slot as usize;
+        if equip == Some(EquipmentKind::ElToro) {
+            // 蛮牛冲锋占用主开火键：调试切换时自动切回普通弹，避免手持特殊武器时点击“公牛冲锋”静默失效。
+            if !local.battle.debug_set_weapon(id, WeaponKind::Bullet) {
+                return 0;
+            }
+        }
+        if equip.is_some() {
+            // 先清空再重装，确保重复点击“能量护盾/公牛冲锋”也能刷新满耐久装备。
+            let _ = local.battle.set_equipment(id, None);
+        }
         if !local.battle.set_equipment(id, equip) {
             return 0;
         }

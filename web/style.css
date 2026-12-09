@@ -1097,6 +1097,48 @@ body.force-landscape .app-viewport {
   border-top: 1px dashed var(--border);
 }
 
+.room-submode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px dashed var(--border);
+}
+
+.workshop-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mouse-control-card {
+  margin-bottom: 10px;
+}
+
+.sandbox-note {
+  width: 100%;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #b85200;
+  background: #fff4e8;
+  border: 1px solid #f0c28c;
+  border-radius: var(--radius);
+  padding: 4px 8px;
+}
+
+.weapon-drawer.sandbox-disabled .chip-btn {
+  opacity: 0.55;
+}
+
+.chip-btn.active {
+  background: var(--red-4399);
+  border-color: #b81111;
+  color: #ffffff;
+}
+
 /* Shared Arcade Inputs & Buttons inside Modal & Replay Dock */
 .arcade-select,
 .arcade-input {

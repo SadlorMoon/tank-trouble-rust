@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 5987 条步骤事件）
-> 完整无截断渲染：138 轮用户输入，980 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 6075 条步骤事件）
+> 完整无截断渲染：140 轮用户输入，983 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -3825,7 +3825,7 @@ WebSocket 握手直接返回了 `101 Switching Protocols`，确认 `[SSH_TUNNEL_
 
 ### Assistant #461 (2026-12-05T05:53:04Z)
 
-你电脑的 OpenSSH 服务端配置目前仅开启了 `password` 认证（为了不擅动你系统层的 `sshd_config` 配置，我不改系统服务），改用本机私有[REDACTED]（存在本机 `<USER_HOME>\.gemini\tools\` 下，绝不进入代码仓库）让 `tanktest_ssh.py` 免命令行传密自动登录；接下来立刻进入第二步：在 `Desktop\tanktest\tank-trouble-rust` 拉取最新代码并用 16 线程编译全套 Release 二进制。
+你电脑的 OpenSSH 服务端配置目前仅开启了 `password` 认证（为了不擅动你系统层的 `sshd_config` 配置，我不改系统服务），改用本机私有[REDACTED]ACTED]（存在本机 `<USER_HOME>\.gemini\tools\` 下，绝不进入代码仓库）让 `tanktest_ssh.py` 免命令行传密自动登录；接下来立刻进入第二步：在 `Desktop\tanktest\tank-trouble-rust` 拉取最新代码并用 16 线程编译全套 Release 二进制。
 
 ### Assistant #462 (2026-12-05T05:54:16Z)
 
@@ -3848,7 +3848,7 @@ WebSocket 握手直接返回了 `101 Switching Protocols`，确认 `[SSH_TUNNEL_
 三步已经全部跑通并验证完成！
 
 1. **免命令行传密直连通道就绪**：
-   - 检测到你电脑 OpenSSH 服务端目前仅允许 `password` 认证（为了不擅动你的系统 `sshd_config`，我没有改系统服务），已将连接封装到本机专用脚本 [tanktest_ssh.py](file:///<USER_HOME>/.gemini/tools/tanktest_ssh.py) + 仅限本机可读的私有[REDACTED]（完全在 Git 仓库之外），后续所有子代理调用零密码[REDACTED]ACTED] SFTP 传输。
+   - 检测到你电脑 OpenSSH 服务端目前仅允许 `password` 认证（为了不擅动你的系统 `sshd_config`，我没有改系统服务），已将连接封装到本机专用脚本 [tanktest_ssh.py](file:///<USER_HOME>/.gemini/tools/tanktest_ssh.py) + 仅限本机可读的私有[REDACTED]ACTED]（完全在 Git 仓库之外），后续所有子代理调用零密码[REDACTED]ACTED] SFTP 传输。
 2. **`Desktop\tanktest\tank-trouble-rust` 全套 16 线程 Release 编译完成**：
    - 已 `git pull` 至最新 `5267292`，并在 `Desktop\tanktest\` 内放置了便携 `dlltool-lld.cmd` 包装脚本；
    - 仅耗时 **1 分 03 秒**全部编好 3 个 Release 程序：
@@ -3898,7 +3898,7 @@ ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEd0QO7lTTXYvgGriaSdo0ndxcYB3wZun8wtNBSO6eHr
 
 ### Assistant #469 (2026-12-05T06:03:44Z)
 
-收到，我立刻用纯 ED25519 公私钥（完全不传密码[REDACTED]ACTED]，通过后顺手删掉本机临时密码[REDACTED]。
+收到，我立刻用纯 ED25519 公私钥（完全不传密码[REDACTED]ACTED]，通过后顺手删掉本机临时密码[REDACTED]ACTED]。
 
 ### Assistant #470 (2026-12-05T06:04:06Z)
 
@@ -7551,7 +7551,7 @@ JS 我只做了函数引用扫描，没发现死函数，但那个扫描不完�
 | **旧隧道域名**（`[SSH_TUNNEL_HOST]`）与本机路径 | **仅在历史对话记录中出现过** | 出现在旧提交的 `docs/CONVERSATION_PURE_4399.md` 与 `transcript_pure_4399.jsonl` 里（无密码[REDACTED]ACTED]，只是纯域名与路径文本）；刚才更新的脱敏脚本已经把最新工作区里的这些域名、IP 和路径全部替换干净了。 |
 
 ### 小结
-- **账号密码[REDACTED] 私钥、Token 全部安全，不需要换密码[REDACTED]ACTED]。**
+- **账号密码[REDACTED]ACTED] 私钥、Token 全部安全，不需要换密码[REDACTED]ACTED]。**
 - 如果你不介意历史提交里留过旧的 `[SSH_TUNNEL_HOST]` 纯域名，直接正常推送本次修复即可；如果想把历史 commit 里的旧域名记录也彻底抹掉，才需要做 `git filter-repo` + 强推（一般没必要，因为没有凭证）。
 
 现在要不要直接把第一批修复 + 最新脱敏后的对话日志一起 `commit` 并 `push` 到 `origin/main`？
@@ -8580,3 +8580,132 @@ A + B 全修
 ### Assistant #980 (2026-12-08T17:13:00Z)
 
 全工作区单元测试与集成测试已 100% 通过（0 警告），正在编译 `web/tank_wasm.wasm` 与 Release 二进制文件。
+
+### Assistant #981 (2026-12-08T17:15:37Z)
+
+**A + B 全部 16 项已修复、验证并推送至 `origin/main`（commit `223d527`）**，同时完整保留了组 C 的有意增强（全道具池、公平首波刷箱、更强 Laika、经典鼠标零距保向、蛮牛三项增强）。
+
+### A 组：确认存在的 Bug（全部修复）
+- **P1-19（墙图缓存碰撞，种子 9 vs 27 幽灵墙）**：[hud_renderer.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/js/hud_renderer.js) 改为对全部墙段 4 个坐标做双 32 位哈希并新增 `resetArenaCache()`；[app.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/app.js) 在开新局、切模式、载入回放/快照时统一失效缓存（实测 WASM 种子 9 哈希 `1n5ej85_zazs3p` vs 种子 27 `aqke2h_1ouly9b`）。
+- **P1-01（联机每 64 tick 校验和错帧 1 帧）**：[runtime.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_wasm/src/runtime.rs#L392-L405) 改为携带当前已推进完成的 `state_tick = b.tick()` 与对应校验和，并新增服务端联机回归 [integration.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/tests/integration.rs#L1560-L1636) 验证同步客户端在 tick 64 零误触发 `StateSnapshot`。
+- **P1-02（6 人 FFA 被隐式当 3v3 提前结算）**：[battle.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/battle.rs) 与 [snapshot.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/snapshot.rs) 移除按“人数 == 6”隐式套用 3v3 与免友伤的旧逻辑；6 人未设自定义队伍即为纯 FFA，显式 `set_custom_teams(&[0,0,0,1,1,1])` 才按 3v3 结算。
+- **P1-04（内置 2v2 蛮牛会撞死队友）**：[battle.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/battle.rs) 统一通过 `effective_teams()` 把内置 `team_2v2` 与 `custom_teams` 一并传入 [equipment.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/equipment.rs#L409-L420)，内置 2v2 蛮牛冲锋不再撞死队友。
+- **P1-06（16 人随机图抽到偏小尺寸直接报错）**：[battle.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/battle.rs#L588-L652) 将未固定尺寸时的宽高抽样放进 128 次重试循环内（固定过小尺寸仍立即报错），50 个连续种子 16 人局全通过。
+- **P1-09（`restart_round` 覆盖刷箱 RNG 游标）**：[battle.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/battle.rs#L780) 改为向 `crates.reset_round` 传入正在提交的 `&mut rng`。
+- **P1-17（低帧率追赶丢中间帧音效/特效）**：[app.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/app.js) 在本地/回放追赶循环内逐 tick 刷新快照并调用 `_flushPendingTickEffects()`，仍保持每动画帧只渲染一次。
+- **P2-01（地雷破片跨 `TTST` 快照后归因为破片弹）**：[special.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/special.rs) 对地雷破片序列化为 tag `5`（兼容旧 tag `1`），恢复后击杀事件仍准确归因为 `KillWeapon::Mine`。
+- **P2-06（联机 25Hz 重复重建大厅席位 DOM）**：[app.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/app.js) 仅在 `welcome` / `lobby` / `match_start` 等大厅状态消息时重建席位 DOM。
+- **P2-08（冗余死代码 `web/audio4399.js`）**：确认全仓无引用后已删除。
+
+### B 组：原版 4399 手感与玩法对齐（全部完成）
+- **P1-05（出生角 36 档 10° 整倍数与首车落点）**：[battle.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/battle.rs) 改为 `rng.rand_int(36) * 10.0` 并保留首车在连通区起点（对齐 `frame_53.as:714, 1771-1785`）。
+- **P1-10（弹满按住开火，空位即自动补发一发）**：[battle.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/battle.rs) 普通弹因满额未发出时不锁存 `trigger_pressed`，空出弹位后按住即自动打出 1 发并随即锁存（不影响加特林/破片/地雷等武器）。
+- **P1-11（激光瞄准线支持连续多次墙体反射 & 遇首辆活车截断）**：[special.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/special.rs) 按 `aimer.as` 实现 100 步全预算连续墙反射 + `AIMERACTIVE = 7` 宽限后隔点检测活车并截断（纯墙路径缓存、每帧按动态车辆实时截断）；[evasion.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_ai/src/evasion.rs) 同步支持多段折线规避。
+- **P1-12 & P1-13（原版遥控弹机制）**：[special.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/special.rs) 取消 `clear_muzzle` 拒发、取消二次按开火自毁、车主阵亡后仅停止转向输入而导弹继续飞行至命中或寿终、移除普通护盾对遥控弹的反弹；同步更新 [specials.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_ai/src/specials.rs) 与 [trajectory.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_ai/src/trajectory.rs)。
+- **P1-15（单机打开设置弹窗冻结本地模拟）**：[app.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/app.js) 在本地标签打开菜单时暂停模拟与 VFX 并清空 `logicAccumMs`（联机仍保持权威时钟）。
+- **P2-03（追踪弹提示音改用迷宫最短路距离）**：[maze.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/maze.rs#L849) 公开 `homing_distances`，[tracker.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_wasm/src/tracker.rs#L655-L668) 改按原版迷宫最短路格距计算提示音间隔，并补充直廊 vs 绕路音频回归测试。
+
+### 验证结果
+- `RUSTFLAGS="-D warnings" cargo test --workspace --all-targets`：**0 警告、全部通过**（`tank_core` 111、`tank_ai` 33、`tank_arena` 6、`tank_server` 21、`tank_wasm` 10 等全绿）。
+- 已重新编译 `web/tank_wasm.wasm` 及 `--release` 版 `tank_desktop` / `tank_server` / `tank_arena`，并通过 Node.js 实测 WASM 冒烟验证与 `node --check` 语法校验。
+- 已同步主会话记录并推送至 `origin/main`（`223d527`）。
+
+## User #139 (2026-12-08T17:28:27Z)
+
+列出目前菜单所有功能，有一些我不需要，要删的，给出编号
+
+### Assistant #982 (2026-12-08T17:28:40Z)
+
+以下是当前 [index.html](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/index.html)（Web 版与 `.exe` 桌面壳共用）的全部菜单与快捷栏功能，你可以直接报编号让我删：
+
+---
+
+### 一、右侧常驻快捷栏
+1. **菜单**（Esc 打开主菜单）
+2. **1v1选敌**（快捷跳转到 1v1 选敌标签）
+3. **重开**（R 键重新开局/下一局）
+4. **乱斗**（B 键切换护盾道具乱斗）
+5. **名牌:透标 / 精简 / 关**（L 键循环切换头顶名牌）
+6. **鼠标:关 / 经典 / 新版**（循环切换原版 4399 经典鼠标与新版鼠标）
+7. **手柄**（显示/隐藏手机虚拟触控手柄）
+8. **调键位**（进入画面拖拽/缩放虚拟摇杆与按钮）
+9. **音效:开/关**（U 键静音切换）
+10. **横屏**（一键软横屏，适配手机/微信内置浏览器）
+11. **全屏**（切换全屏）
+12. **性能指示条**（`FPS | TPS | ms` 实时显示）
+
+---
+
+### 二、主菜单弹窗 · 标签 1「原版 1v1」
+13. **1v1 对手选择卡片**（Laika / Master4399 / Sniper / Rusher / Trapper / 社区 Bot）
+14. **1v1 规则切换**（经典原版 1v1 / 护盾道具乱斗 1v1）
+15. **10×7 大迷宫勾选框**
+16. **开始 1v1 对决**按钮
+
+---
+
+### 三、主菜单弹窗 · 标签 2「多人/乱斗」
+17. **多人赛制切换**（多人混战 FFA / 2v2 团队战）
+18. **快捷阵容模板**（`1v2双强` / `4P全明星` / `2v2巅峰` / `4P全Laika`）
+19. **多人槽位列表 + 添加对手按钮**（2–8 人自由选每个槽位的 Bot）
+20. **护盾道具乱斗勾选框**
+21. **10×7 大迷宫勾选框**
+22. **开始多人对战**按钮
+23. **双人同屏**（WASD + 方向键）
+24. **三人同屏**（WASD + 方向键 + 鼠标）
+25. **三Laika观战**
+26. **菜单内「重新开局 (R)」按钮**（与右侧栏「重开」重复）
+27. **菜单内「乱斗 (B)」按钮**（与右侧栏「乱斗」重复）
+28. **刷道具箱 (C)**（沙盒立即刷箱）
+29. **武器/装备测试抽屉**（直接给 1P 切 8 种武器 + 无装备/护盾/公牛冲锋）
+30. **刷新率选择**（自动高刷 / 120Hz / 90Hz / 60Hz / 25Hz 原生）
+31. **轨迹: 关/开**（X 键切换坦克移动轨迹线）
+
+---
+
+### 四、主菜单弹窗 · 标签 3「在线联机」
+32. **服务器地址 / 房间号 / 昵称 / 身份（参战/观战）表单**
+33. **连接房间**按钮
+34. **复制邀请链接**按钮
+35. **同步状态徽标 + 请求同步按钮**（`0 不同步` / 手动向服务器拉快照）
+36. **房主规则设置**（最大人数 2–8 人 / 护盾乱斗 / 10×7大迷宫 / 2v2团队）
+37. **大厅席位列表 + 准备按钮**
+38. **房主加 AI 下拉选择 +「+ 加 Bot」按钮**
+39. **房主快捷加 AI 按钮排**（`+ Laika` / `+ Master` / `+ Sniper` / `+ Rusher` / `+ Trapper` / `- 删 AI`）
+40. **开始对战 / 下一局**按钮
+
+---
+
+### 五、主菜单弹窗 · 标签 4「回放工坊」（整页）
+41. **打开本地 `.ttrep` 录像**（含拖放录像到画布）
+42. **精选斗蛐蛐录像列表 + 刷新精选**
+43. **底部回放控制条**（播放、-1t/+1t 单帧步进、0.25x–4x 倍速、进度条与击杀红线）
+44. **残局接管 (G)**（暂停录像并接管任意坦克实时对战 Laika）
+
+---
+
+### 六、主菜单弹窗 · 标签 5「模组 Mod」（整页）
+45. **皮肤包切换 (`mods/skins/`)**
+46. **音效包切换 (`mods/sounds/`)**
+47. **特效包切换 (`mods/vfx/`)**
+48. **社区机器人状态列表 (`mods/bots/`) + 刷新扫描**
+
+---
+
+### 七、主菜单弹窗 · 标签 6「搓屏设置」（整页）
+49. **单摇杆手感切换**（灵动单摇杆 / 纯车头跟手）
+50. **触控开关**（显示虚拟摇杆与开火键 / 左半屏随手浮动摇杆）
+51. **四项大小与透明度滑条**（摇杆大小 / 开火键大小 / 侧栏按钮大小 / 手柄透明度）
+52. **去画面拖动位置 / 全部恢复默认**按钮
+
+---
+
+直接回复想删的编号（也可以说比如“删整页回放工坊 41-44”或“合并 XX”），我帮你整理干净。
+
+## User #140 (2026-12-09T02:07:10Z)
+
+4实际上已经去掉了，现在乱斗就只刷新更多道具5还得重新做后面再说12给我讲除了fps另外两个什么意思。二，三和四就得合并，然后优化逻辑，只保留开个房间就行，所有列出的这些都可以自己在房间里设置，五和六合并，七和678合并。先这样做然后我再看看有什么可以删的，此外31这个功能我从来没要求过，要轨迹也是子弹的轨迹。29经常点了没用
+
+### Assistant #983 (2026-12-09T02:13:59Z)
+
+`tank_wasm` 测试已全部通过，正在重新编译 `web/tank_wasm.wasm` 与 Release 版桌面/服务端二进制文件。

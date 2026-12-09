@@ -6,8 +6,7 @@
 //  4. Smooth shrapnel fragment opacity interpolation (p.popacity -> p.opacity)
 //  5. Exact 4399 standard bullet glint & outline (#1E232B @ 245/255, glint @ -0.65u, r=0.85u)
 //  6. Custom team & slotName propagation into sprites & VFX
-//  7. Tank movement trails cleared on death & drawn underneath dust/crates/aimers/tanks
-//  8. Authoritative SimEvent kill feed with color-coded weapon badges
+//  7. Authoritative SimEvent kill feed with color-coded weapon badges
 //  9. Round-end winner/draw summary banner + aftermath countdown + live Laika AI state
 // 10. Classic 12-tick 6-puff rising score-increment smoke burst
 // 11. HiDPI Laika portrait (shown only in 2P matches, matching Desktop)
@@ -23,7 +22,6 @@ import {
   normalizeProjectileKey,
 } from '../sprites4399.js';
 
-export const TRAIL_MAX_TICKS = 30;
 export const KILL_FEED_DURATION_MS = 3500;
 export const KILL_FEED_MAX_ITEMS = 4;
 const SCORE_SMOKE_TICKS = 12;
@@ -375,14 +373,10 @@ function getTankLocalProbes(weaponKey, hasToro, missileLaunched = false) {
 }
 
 // ============================================================================
-// Pure 4399 Spectator Overlay (30-Tick Trails, Authoritative Kill Feed, World-Scaled Labels)
+// Pure 4399 Spectator Overlay (Authoritative Kill Feed, World-Scaled Labels)
 // ============================================================================
 export class SpectatorOverlay {
   constructor() {
-    this.trails = new Map(); // tankId -> { pts: Array(TRAIL_MAX_TICKS), head: 0, count: 0 }
-    this.lastTrailRound = -1;
-    this.lastTrailTick = -1;
-
     this.killFeed = [];
     this.nextKillId = 1;
     this.lastEventSeq = null;
@@ -406,12 +400,6 @@ export class SpectatorOverlay {
     return w;
   }
 
-  clearTrails() {
-    this.trails.clear();
-    this.lastTrailRound = -1;
-    this.lastTrailTick = -1;
-  }
-
   clearKillFeed() {
     this.killFeed.length = 0;
     this.lastEventSeq = null;
@@ -423,33 +411,7 @@ export class SpectatorOverlay {
   }
 
   clearAll() {
-    this.clearTrails();
     this.clearKillFeed();
-  }
-
-  _pushTrailPoint(tankId, x, y, teleportLimit) {
-    let ring = this.trails.get(tankId);
-    if (!ring) {
-      ring = { pts: new Array(TRAIL_MAX_TICKS), head: 0, count: 0 };
-      this.trails.set(tankId, ring);
-    }
-    if (ring.count > 0) {
-      const prevIdx = (ring.head - 1 + TRAIL_MAX_TICKS) % TRAIL_MAX_TICKS;
-      const prev = ring.pts[prevIdx];
-      if (prev) {
-        const d = Math.hypot(x - prev.x, y - prev.y);
-        if (d > teleportLimit) {
-          ring.head = 0;
-          ring.count = 0;
-        } else if (d < 0.2) {
-          // Match Desktop spectator_hud.rs:192-196 moved_enough threshold (>= 0.04 sq)
-          return;
-        }
-      }
-    }
-    ring.pts[ring.head] = { x, y };
-    ring.head = (ring.head + 1) % TRAIL_MAX_TICKS;
-    if (ring.count < TRAIL_MAX_TICKS) ring.count += 1;
   }
 
   _collectHazards(snap) {
@@ -616,27 +578,9 @@ export class SpectatorOverlay {
 
     const round = Number(snap.round) || 0;
     const tick = Number(snap.tick) || 0;
-    const scale = Number(snap.scale) || 50;
-    const teleportLimit = scale * 1.5;
     const tanks = Array.isArray(snap.tanks) ? snap.tanks : [];
 
-    // 1. Update 30-tick ring-buffered trails; IMMEDIATELY clear dead tanks' trails upon death (Desktop parity!)
-    if (this.lastTrailRound !== -1 && (round !== this.lastTrailRound || tick < this.lastTrailTick)) {
-      this.clearTrails();
-    }
-    if (tick !== this.lastTrailTick) {
-      this.lastTrailRound = round;
-      this.lastTrailTick = tick;
-      for (const t of tanks) {
-        if (t.alive) {
-          this._pushTrailPoint(t.id, Number(t.x), Number(t.y), teleportLimit);
-        } else {
-          this.trails.delete(t.id);
-        }
-      }
-    }
-
-    // 2. Process authoritative SimEvent kills (or fallback to heuristic if snap.events absent)
+    // Process authoritative SimEvent kills (or fallback to heuristic if snap.events absent)
     const seq = snap.event_seq;
     const roundOrSeekReset =
       this.lastKillRound !== -1 && (round !== this.lastKillRound || tick < this.lastKillTick);
@@ -696,44 +640,6 @@ export class SpectatorOverlay {
       this.lastKillRound = round;
       this.lastKillTick = tick;
     }
-  }
-
-  /**
-   * Draws Desktop-parity breadcrumb movement dots scaled by `unit`:
-   * radius = (1.1 + 1.65 * t) * unit, alpha = (18 + 96 * t^2) / 255.
-   * Rendered UNDERNEATH ground dust clouds, crates, aimers, and tanks!
-   */
-  drawTrails(ctx, snap, ox, oy, unit, viewScale) {
-    if (!snap || !snap.valid || this.trails.size === 0) return;
-    const tanks = Array.isArray(snap.tanks) ? snap.tanks : [];
-    const aiMask = Number(snap.ai_mask) || 0;
-    const isTeam2v2 = Boolean(snap.team_2v2);
-
-    ctx.save();
-    for (const t of tanks) {
-      if (!t.alive) continue;
-      const ring = this.trails.get(t.id);
-      if (!ring || ring.count === 0) continue;
-
-      const teamId = resolveEffectiveTeamId(snap, t.id);
-      const colors = getTeamColors(t.id, aiMask, isTeam2v2, teamId, getSlotName(snap, t.id));
-      const trailHex = colors.badge;
-      const start = (ring.head - ring.count + TRAIL_MAX_TICKS) % TRAIL_MAX_TICKS;
-      const len = ring.count;
-
-      for (let i = 0; i < len; i++) {
-        const pt = ring.pts[(start + i) % TRAIL_MAX_TICKS];
-        if (!pt) continue;
-        const frac = (i + 1) / len; // oldest -> newest
-        const alpha = clamp((18 + 96 * frac * frac) / 255, 12 / 255, 125 / 255);
-        const radius = (1.1 + 1.65 * frac) * unit * viewScale;
-        ctx.fillStyle = hexToRgba(trailHex, alpha);
-        ctx.beginPath();
-        ctx.arc(ox + pt.x * viewScale, oy + pt.y * viewScale, Math.max(0.8, radius), 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-    ctx.restore();
   }
 
   /**
@@ -1534,11 +1440,6 @@ export class Renderer4399 {
     // Switch to logical CSS coordinates for vector & sprite layers
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
 
-    // 1.5. Tank movement trails UNDERNEATH ground dust clouds, crates, aimers, and tanks (Desktop parity!)
-    if (spectatorCtx && spectatorCtx.showTrails && spectatorCtx.overlay) {
-      spectatorCtx.overlay.drawTrails(ctx, snap, ox, oy, unit, viewScale);
-    }
-
     // 2. Ground dust clouds
     this.vfx.drawGroundClouds(ctx, ox, oy, viewScale);
 
@@ -2064,7 +1965,7 @@ export class HudController {
       } else if (hasTeams) {
         modeTag = '团队战';
       } else if (snap.brawl_mode) {
-        modeTag = '护盾乱斗';
+        modeTag = '多刷道具';
       } else if (ctxState.activeDuelBotName) {
         modeTag = `vs ${ctxState.activeDuelBotName}`;
       } else if (ctxState.activeTab === 'online') {

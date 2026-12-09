@@ -1147,31 +1147,27 @@ class Tank4399App {
     this.activeTab = 'local';
     // Floating modal state (independent of activeTab so opening/browsing menu never squishes or resets canvas!)
     this.menuOpen = false;
-    this.menuTab = 'duel';
+    this.menuTab = 'room';
+    this.roomSubMode = 'local'; // 'local' (单机/AI开房) | 'online' (好友联机房)
 
     this.localPreset = '1p_laika';
     this.localBrawlMode = false;
     this.latestSnap = null;
 
-    // 1v1 Bot Opponent Selector state
+    // Unified Room Builder (2-8P FFA / 2v2 Team / 1v1) state
     this.botCatalog = DEFAULT_BOT_CATALOG.map((b) => ({ ...b }));
-    this.selectedDuelBotKind = 0;
-    this.duelBrawlMode = false;
-    this.duelLargeMaze = false;
-    // Custom Multiplayer (FFA 2-8P / 2v2 Team) Roster Builder state
     this.multiTeam2v2 = false;
-    this.multiBotSlots = [1, 2, 3]; // Default 4P All-Star: Master4399 + Sniper + Rusher
+    this.multiBotSlots = [0]; // Default 1v1: P1 vs Laika
     this.multiBrawlMode = false;
-    this.multiLargeMaze = true;
+    this.multiLargeMaze = false;
     this.pendingDuel = null;
     this.activeDuelBotName = null;
     this.toastTimer = null;
     this._landscapeEnteredFullscreen = false;
     this._nativeLandscapeLocked = false;
 
-    // Cyber Cricket Spectator Overlays (L Labels: translucent -> compact -> hidden, X Trails)
+    // Spectator Overlay (L Labels: translucent -> compact -> hidden)
     this.labelMode = 'hidden';
-    this.showTrails = false;
     this.labelsManualOverride = false;
 
     // Pacing & Telemetry (default 60Hz on mobile for thermal comfort; 90/120/Auto always selectable!)
@@ -1250,13 +1246,8 @@ class Tank4399App {
       laikaMood: byId('laikaMood'),
       rightRail: byId('rightRail'),
       btnOpenMenu: byId('btnOpenMenu'),
-      btnQuickDuel: byId('btnQuickDuel'),
       btnLocalRestart: byId('btnLocalRestart'),
-      btnLocalBrawl: byId('btnLocalBrawl'),
       btnToggleLabels: byId('btnToggleLabels'),
-      btnMouseToggle: byId('btnMouseToggle'),
-      btnTouchToggle: byId('btnTouchToggle'),
-      btnEditTouch: byId('btnEditTouch'),
       btnMute: byId('btnMute'),
       btnRotateLandscape: byId('btnRotateLandscape'),
       btnFullscreen: byId('btnFullscreen'),
@@ -1265,18 +1256,20 @@ class Tank4399App {
       tpsReadout: byId('tpsReadout'),
       rttWrap: byId('rttWrap'),
       rttReadout: byId('rttReadout'),
-      // Floating Menu Modal
+      // Floating Menu Modal (3 unified tabs: room / workshop / controls)
       menuModal: byId('menuModal'),
       menuBackdrop: byId('menuBackdrop'),
       btnCloseMenu: byId('btnCloseMenu'),
       tabBtns: Array.from(document.querySelectorAll('.tab-btn')),
-      panelDuel: byId('panelDuel'),
-      panelLocal: byId('panelLocal'),
-      panelOnline: byId('panelOnline'),
-      panelReplay: byId('panelReplay'),
-      panelMods: byId('panelMods'),
-      panelTouch: byId('panelTouch'),
-      // Mods Tab
+      panelRoom: byId('panelRoom'),
+      panelWorkshop: byId('panelWorkshop'),
+      panelControls: byId('panelControls'),
+      // Room sub-mode switcher
+      btnRoomSubLocal: byId('btnRoomSubLocal'),
+      btnRoomSubOnline: byId('btnRoomSubOnline'),
+      roomLocalPane: byId('roomLocalPane'),
+      roomOnlinePane: byId('roomOnlinePane'),
+      // Workshop -> Mods controls
       btnRefreshMods: byId('btnRefreshMods'),
       modSkinSelect: byId('modSkinSelect'),
       modSkinDesc: byId('modSkinDesc'),
@@ -1285,7 +1278,11 @@ class Tank4399App {
       modVfxSelect: byId('modVfxSelect'),
       modVfxDesc: byId('modVfxDesc'),
       modBotList: byId('modBotList'),
-      // Mobile Touch Settings Tab
+      // Controls Tab (Mouse + Mobile Touch)
+      btnMouseModeOff: byId('btnMouseModeOff'),
+      btnMouseModeClassic: byId('btnMouseModeClassic'),
+      btnMouseModeNew: byId('btnMouseModeNew'),
+      mouseModeHint: byId('mouseModeHint'),
       btnStickModeSmart: byId('btnStickModeSmart'),
       btnStickModeHeading: byId('btnStickModeHeading'),
       chkTouchEnabled: byId('chkTouchEnabled'),
@@ -1300,14 +1297,7 @@ class Tank4399App {
       modalTouchOpacityVal: byId('modalTouchOpacityVal'),
       btnTouchEnterDrag: byId('btnTouchEnterDrag'),
       btnTouchModalReset: byId('btnTouchModalReset'),
-      // Duel 1v1 Tab
-      duelBotGrid: byId('duelBotGrid'),
-      duelRuleClassic: byId('duelRuleClassic'),
-      duelRuleBrawl: byId('duelRuleBrawl'),
-      duelLargeMaze: byId('duelLargeMaze'),
-      btnStartDuel: byId('btnStartDuel'),
-      duelStatusText: byId('duelStatusText'),
-      // Local & Custom Multiplayer Tab
+      // Unified Room Builder & Local Sandbox
       multiModeFfa: byId('multiModeFfa'),
       multiMode2v2: byId('multiMode2v2'),
       multiTemplateBtns: Array.from(document.querySelectorAll('[data-multi-template]')),
@@ -1318,13 +1308,11 @@ class Tank4399App {
       btnStartMulti: byId('btnStartMulti'),
       multiStatusText: byId('multiStatusText'),
       presetBtns: Array.from(document.querySelectorAll('[data-preset]')),
-      btnLocalModalRestart: byId('btnLocalModalRestart'),
-      btnLocalModalBrawl: byId('btnLocalModalBrawl'),
       btnLocalSpawnCrate: byId('btnLocalSpawnCrate'),
       btnWeaponDrawer: byId('btnWeaponDrawer'),
       weaponDrawer: byId('weaponDrawer'),
+      sandboxDrawerNote: byId('sandboxDrawerNote'),
       pacingSelect: byId('pacingSelect'),
-      btnToggleTrails: byId('btnToggleTrails'),
       // Online Tab
       netWsUrl: byId('netWsUrl'),
       netRoomId: byId('netRoomId'),
@@ -1427,7 +1415,7 @@ class Tank4399App {
       if (ws && ws.trim()) {
         this.dom.netWsUrl.value = ws.trim();
       }
-      if (tab === 'online' || tab === 'replay' || tab === 'local' || tab === 'duel' || tab === 'mods') {
+      if (['room', 'online', 'replay', 'local', 'duel', 'mods', 'workshop', 'controls', 'touch'].includes(tab)) {
         this.initialUrlTab = tab;
       } else if (room && room.trim()) {
         this.initialUrlTab = 'online';
@@ -1464,6 +1452,8 @@ class Tank4399App {
     } else {
       this.setMenuTab(this.menuTab);
     }
+    this._syncSandboxDrawerUi();
+    this._syncMouseToggleButton();
     const body = this.dom.menuModal?.querySelector('.menu-body');
     if (body) body.scrollTop = 0;
   }
@@ -1473,20 +1463,52 @@ class Tank4399App {
     this.dom.menuModal?.classList.add('hidden');
   }
 
+  setRoomSubMode(sub) {
+    const mode = sub === 'online' ? 'online' : 'local';
+    this.roomSubMode = mode;
+    if (this.dom.btnRoomSubLocal) {
+      this.dom.btnRoomSubLocal.classList.toggle('selected-preset', mode === 'local');
+      this.dom.btnRoomSubLocal.setAttribute('aria-pressed', String(mode === 'local'));
+    }
+    if (this.dom.btnRoomSubOnline) {
+      this.dom.btnRoomSubOnline.classList.toggle('selected-preset', mode === 'online');
+      this.dom.btnRoomSubOnline.setAttribute('aria-pressed', String(mode === 'online'));
+    }
+    this.dom.roomLocalPane?.classList.toggle('hidden', mode !== 'local');
+    this.dom.roomOnlinePane?.classList.toggle('hidden', mode !== 'online');
+  }
+
   setMenuTab(tab) {
-    const valid = ['duel', 'local', 'online', 'replay', 'mods', 'touch'].includes(tab) ? tab : 'duel';
+    let valid = tab;
+    if (tab === 'duel' || tab === 'local') {
+      valid = 'room';
+      this.setRoomSubMode('local');
+    } else if (tab === 'online') {
+      valid = 'room';
+      this.setRoomSubMode('online');
+    } else if (tab === 'replay' || tab === 'mods') {
+      valid = 'workshop';
+    } else if (tab === 'touch') {
+      valid = 'controls';
+    }
+    if (!['room', 'workshop', 'controls'].includes(valid)) {
+      valid = 'room';
+    }
     this.menuTab = valid;
     for (const btn of this.dom.tabBtns) {
       const active = btn.dataset.tab === valid;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-selected', String(active));
     }
-    this.dom.panelDuel?.classList.toggle('active', valid === 'duel');
-    this.dom.panelLocal?.classList.toggle('active', valid === 'local');
-    this.dom.panelOnline?.classList.toggle('active', valid === 'online');
-    this.dom.panelReplay?.classList.toggle('active', valid === 'replay');
-    this.dom.panelMods?.classList.toggle('active', valid === 'mods');
-    this.dom.panelTouch?.classList.toggle('active', valid === 'touch');
+    this.dom.panelRoom?.classList.toggle('active', valid === 'room');
+    this.dom.panelWorkshop?.classList.toggle('active', valid === 'workshop');
+    this.dom.panelControls?.classList.toggle('active', valid === 'controls');
+    if (valid === 'room') {
+      this.setRoomSubMode(this.roomSubMode);
+      this._syncSandboxDrawerUi();
+    } else if (valid === 'controls') {
+      this._syncMouseToggleButton();
+    }
   }
 
   _syncReplayDockVisibility() {
@@ -1622,53 +1644,7 @@ class Tank4399App {
   }
 
   _renderBotCatalog() {
-    const grid = this.dom.duelBotGrid;
-    if (grid) {
-      const frag = document.createDocumentFragment();
-      for (const bot of this.botCatalog) {
-        const card = document.createElement('button');
-        card.type = 'button';
-        card.className = 'bot-card' + (bot.kind === this.selectedDuelBotKind ? ' selected' : '');
-        card.dataset.botKind = String(bot.kind);
-        card.setAttribute('role', 'radio');
-        card.setAttribute('aria-checked', String(bot.kind === this.selectedDuelBotKind));
-
-        const top = document.createElement('div');
-        top.className = 'bot-card-top';
-        const nm = document.createElement('span');
-        nm.className = 'bot-name';
-        nm.textContent = bot.name;
-        const badge = document.createElement('span');
-        badge.className = 'bot-badge';
-        badge.textContent = bot.badge || (bot.kind === 0 ? '本地秒开' : '联机 AI');
-        top.appendChild(nm);
-        top.appendChild(badge);
-
-        const title = document.createElement('span');
-        title.className = 'bot-title';
-        title.textContent = bot.title || '';
-
-        const desc = document.createElement('span');
-        desc.className = 'bot-desc';
-        desc.textContent = bot.desc || '';
-
-        card.appendChild(top);
-        if (bot.title) card.appendChild(title);
-        if (bot.desc) card.appendChild(desc);
-
-        card.addEventListener('click', () => {
-          this.audio.unlock();
-          this.audio.playUiClick();
-          this.selectedDuelBotKind = bot.kind;
-          this._renderBotCatalog();
-          this._syncDuelStatusText();
-        });
-        frag.appendChild(card);
-      }
-      grid.replaceChildren(frag);
-    }
-
-    // Also populate Online Lobby Bot selector
+    // Populate Online Lobby Bot selector
     if (this.dom.netBotSelect) {
       const prev = this.dom.netBotSelect.value;
       const frag = document.createDocumentFragment();
@@ -1682,7 +1658,6 @@ class Tank4399App {
       if (prev) this.dom.netBotSelect.value = prev;
     }
 
-    this._syncDuelStatusText();
     this._renderMultiRoster();
   }
 
@@ -1821,7 +1796,7 @@ class Tank4399App {
       this.dom.btnMultiAddSlot.classList.toggle('hidden', is2v2);
       this.dom.btnMultiAddSlot.disabled = !canAdd;
       this.dom.btnMultiAddSlot.textContent = canAdd
-        ? `+ 添加对手 (${1 + this.multiBotSlots.length}/8)`
+        ? `+ 添加席位 (${1 + this.multiBotSlots.length}/8)`
         : '已达最大 8 人';
     }
     if (this.dom.multiBrawlMode) {
@@ -1832,12 +1807,15 @@ class Tank4399App {
     }
     if (this.dom.multiStatusText) {
       const botNames = this.multiBotSlots.map((k) => this._botEntryByKind(k).name);
-      const allLaikaLocal = this.multiBotSlots.every((k) => k === 0) && 1 + this.multiBotSlots.length <= 4;
+      const total = 1 + this.multiBotSlots.length;
+      const allLaikaLocal = this.multiBotSlots.every((k) => k === 0) && total <= 4;
       const modeDesc = is2v2
         ? `2v2 团队 · 红(P1+${botNames[0] || 'Laika'}) vs 蓝(${botNames[1] || 'Laika'}+${botNames[2] || 'Laika'})`
-        : `${1 + this.multiBotSlots.length}人混战 · P1 vs ${botNames.join(' + ')}`;
+        : total === 2
+          ? `1v1 · P1 vs ${botNames[0] || 'Laika'}`
+          : `${total}人混战 · P1 vs ${botNames.join(' + ')}`;
       const extras = [];
-      if (this.multiBrawlMode) extras.push('护盾乱斗');
+      if (this.multiBrawlMode) extras.push('多刷道具');
       if (this.multiLargeMaze) extras.push('10×7大迷宫');
       extras.push(allLaikaLocal ? '本地秒开' : '联机AI房');
       this.dom.multiStatusText.textContent = `${modeDesc} · ${extras.join(' · ')}`;
@@ -1845,7 +1823,11 @@ class Tank4399App {
   }
 
   applyMultiTemplate(tpl) {
-    if (tpl === 'ffa3_elite') {
+    if (tpl === 'duel_laika') {
+      this.multiTeam2v2 = false;
+      this.multiBotSlots = [0]; // 1v1 P1 vs Laika
+      this.multiLargeMaze = false;
+    } else if (tpl === 'ffa3_elite') {
       this.multiTeam2v2 = false;
       this.multiBotSlots = [1, 2]; // Master4399 + Sniper
       this.multiLargeMaze = false;
@@ -1909,11 +1891,12 @@ class Tank4399App {
       }
       this._refreshSnapshot(0);
       this.closeMenu();
-      this.showToast(
-        is2v2 ? '开始本地 2v2 团队战 (全 Laika)' : `开始本地 ${totalTanks}人混战 (全 Laika)`,
-        'ok',
-        1800
-      );
+      const label = is2v2
+        ? '开始本地 2v2 团队战 (全 Laika)'
+        : totalTanks === 2
+          ? `开始本地 1v1：vs Laika${brawl ? ' (多刷道具)' : ''}`
+          : `开始本地 ${totalTanks}人混战 (全 Laika)${brawl ? ' · 多刷道具' : ''}`;
+      this.showToast(label, 'ok', 1800);
       return;
     }
 
@@ -1921,11 +1904,13 @@ class Tank4399App {
     const botNames = botKinds.map((k) => this._botEntryByKind(k).name);
     const summaryName = is2v2
       ? `2v2 (${botNames[0]} vs ${botNames[1]}+${botNames[2]})`
-      : `${totalTanks}P (${botNames.join('+')})`;
+      : totalTanks === 2
+        ? botNames[0]
+        : `${totalTanks}P (${botNames.join('+')})`;
     const randHex = Math.floor(Math.random() * 0xffff)
       .toString(16)
       .padStart(4, '0');
-    const roomId = `${is2v2 ? 't2v2' : `ffa${totalTanks}`}_${randHex}`;
+    const roomId = `${is2v2 ? 't2v2' : totalTanks === 2 ? 'duel' : `ffa${totalTanks}`}_${randHex}`;
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     const wsUrl =
       (this.dom.netWsUrl?.value || '').trim() ||
@@ -1949,91 +1934,7 @@ class Tank4399App {
 
     this.switchTab('online');
     this.closeMenu();
-    this.showToast(`正在组建 ${summaryName}...`, '', 4000);
-    this.connectOnline();
-  }
-
-  _syncDuelStatusText() {
-    const bot = this.botCatalog.find((b) => b.kind === this.selectedDuelBotKind) || this.botCatalog[0];
-    if (this.dom.duelRuleClassic) {
-      this.dom.duelRuleClassic.classList.toggle('selected-preset', !this.duelBrawlMode);
-      this.dom.duelRuleClassic.setAttribute('aria-pressed', String(!this.duelBrawlMode));
-    }
-    if (this.dom.duelRuleBrawl) {
-      this.dom.duelRuleBrawl.classList.toggle('selected-preset', this.duelBrawlMode);
-      this.dom.duelRuleBrawl.setAttribute('aria-pressed', String(this.duelBrawlMode));
-    }
-    if (this.dom.duelStatusText && bot) {
-      const ruleName = this.duelBrawlMode ? '护盾道具乱斗 1v1' : '经典原版 1v1';
-      const mazeStr = this.duelLargeMaze ? ' · 10×7大迷宫' : '';
-      this.dom.duelStatusText.textContent = `已选：${bot.name} · ${ruleName}${mazeStr}`;
-    }
-  }
-
-  startDuel1v1() {
-    if (!this.wasm.ready) {
-      this.showToast('WASM 核心尚未加载完成', 'warn');
-      return;
-    }
-    const bot = this.botCatalog.find((b) => b.kind === this.selectedDuelBotKind) || this.botCatalog[0];
-    const brawl = Boolean(this.duelBrawlMode);
-    const largeMaze = Boolean(this.duelLargeMaze);
-
-    if (bot.kind === 0) {
-      // Instant zero-latency local WASM 1v1 vs Laika
-      this._clearPendingDuel();
-      if (this.netConnected) this.disconnectOnline();
-      this.activeDuelBotName = 'Laika';
-      this.localBrawlMode = brawl;
-      this._syncBrawlButton();
-      this.wasm.localSetBrawl(brawl ? 1 : 0);
-      this.switchTab('local');
-      this.localPreset = '1p_laika';
-      for (const btn of this.dom.presetBtns) {
-        btn.classList.toggle('selected-preset', btn.dataset.preset === '1p_laika');
-      }
-      this.wasm.localNewConfigured(randomSeedBigInt(), 2, 0b10, largeMaze ? 1 : 0, 0);
-      this.logicAccumMs = 0;
-      this.vfx.reset();
-      this.spectator.clearAll();
-      this.audio.resetSequence();
-      this.hud.reset();
-      this.renderer.resetArenaCache();
-      this._refreshSnapshot(0);
-      this.closeMenu();
-      this.showToast(`开始 1v1：vs Laika (${brawl ? '护盾乱斗' : '经典原版'})`, 'ok', 1800);
-      return;
-    }
-
-    // Server-powered 1v1 Bot duel (Master4399 / Sniper / Rusher / Trapper)
-    const randHex = Math.floor(Math.random() * 0xffff)
-      .toString(16)
-      .padStart(4, '0');
-    const roomId = `duel_${bot.id}_${randHex}`;
-    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    const wsUrl = (this.dom.netWsUrl?.value || '').trim() || (location.host ? `${proto}://${location.host}/ws` : 'ws://127.0.0.1:11111/ws');
-
-    this._clearPendingDuel();
-    this.dom.netWsUrl.value = wsUrl;
-    this.dom.netRoomId.value = roomId;
-    this.dom.netRole.value = '0';
-    this.activeDuelBotName = bot.name;
-    this.pendingDuel = {
-      kind: bot.kind,
-      botKinds: [bot.kind],
-      maxTanks: 2,
-      team2v2: false,
-      id: bot.id,
-      name: bot.name,
-      brawl,
-      largeMaze,
-      stage: 'connecting',
-      startTimer: null,
-    };
-
-    this.switchTab('online');
-    this.closeMenu();
-    this.showToast(`正在召唤 ${bot.name}...`, '', 4000);
+    this.showToast(totalTanks === 2 ? `正在召唤 ${summaryName}...` : `正在组建 ${summaryName}...`, '', 4000);
     this.connectOnline();
   }
 
@@ -2104,12 +2005,8 @@ class Tank4399App {
       if (this.initialUrlTab === 'online') {
         this.switchTab('online');
         this.openMenu('online');
-      } else if (this.initialUrlTab === 'replay') {
-        this.openMenu('replay');
-      } else if (this.initialUrlTab === 'duel') {
-        this.openMenu('duel');
-      } else if (this.initialUrlTab === 'mods') {
-        this.openMenu('mods');
+      } else if (this.initialUrlTab) {
+        this.openMenu(this.initialUrlTab);
       }
     } else {
       this.dom.wasmStatusBanner.textContent =
@@ -2131,12 +2028,6 @@ class Tank4399App {
       else this.openMenu();
     });
 
-    this.dom.btnQuickDuel?.addEventListener('click', () => {
-      this.audio.unlock();
-      this.audio.playUiClick();
-      this.openMenu('duel');
-    });
-
     this.dom.btnCloseMenu?.addEventListener('click', () => {
       this.audio.playUiClick();
       this.closeMenu();
@@ -2155,31 +2046,18 @@ class Tank4399App {
       });
     }
 
-    // 1v1 Duel Tab controls
-    this.dom.duelRuleClassic?.addEventListener('click', () => {
+    // Room sub-mode switcher (Local/AI Room vs Online Lobby)
+    this.dom.btnRoomSubLocal?.addEventListener('click', () => {
       this.audio.playUiClick();
-      this.duelBrawlMode = false;
-      this._syncDuelStatusText();
+      this.setRoomSubMode('local');
     });
 
-    this.dom.duelRuleBrawl?.addEventListener('click', () => {
+    this.dom.btnRoomSubOnline?.addEventListener('click', () => {
       this.audio.playUiClick();
-      this.duelBrawlMode = true;
-      this._syncDuelStatusText();
+      this.setRoomSubMode('online');
     });
 
-    this.dom.duelLargeMaze?.addEventListener('change', () => {
-      this.duelLargeMaze = Boolean(this.dom.duelLargeMaze.checked);
-      this._syncDuelStatusText();
-    });
-
-    this.dom.btnStartDuel?.addEventListener('click', () => {
-      this.audio.unlock();
-      this.audio.playUiClick();
-      this.startDuel1v1();
-    });
-
-    // Custom Multiplayer Roster Builder controls
+    // Unified Room Builder controls
     this.dom.multiModeFfa?.addEventListener('click', () => {
       this.audio.playUiClick();
       this.multiTeam2v2 = false;
@@ -2246,41 +2124,30 @@ class Tank4399App {
       this.toggleLabels();
     });
 
-    // Authentic 4399 Mouse Control toggle:
-    // Normal modes cycle off -> classic (4399 default instant 360°) -> new (120px smart reverse) -> off.
-    // 3p_local toggles P3 between classic and new.
+    // Authentic 4399 Mouse Control selector inside Controls Tab
     this._syncMouseToggleButton();
-    this.dom.btnMouseToggle?.addEventListener('click', () => {
+    this.dom.btnMouseModeOff?.addEventListener('click', () => {
       this.audio.unlock();
       this.audio.playUiClick();
-      const is3p = this.activeTab === 'local' && this.localPreset === '3p_local';
-      if (is3p) {
-        const style = this.mouse.toggleControlStyle();
-        this._syncMouseToggleButton();
-        this.showToast(
-          style === 'classic'
-            ? 'P3 已切换为 4399 原版经典鼠标（360°瞬转 · >60px直行）'
-            : 'P3 已切换为新版鼠标模式（10°/tick · 120px智能倒车）',
-          'ok',
-          2200
-        );
-      } else {
-        const state = this.mouse.cycleP1Mode();
-        this._syncMouseToggleButton();
-        if (state === 'classic') {
-          this.showToast('4399 原版经典鼠标已开启（360°瞬转瞄准 · >60px直行 · 左键开火）', 'ok', 2200);
-        } else if (state === 'new') {
-          this.showToast('4399 新版鼠标已开启（10°/tick · 120px智能倒车 · 再次点击关闭）', 'ok', 2200);
-        } else {
-          this.showToast('已关闭鼠标操控', '', 1800);
-        }
-      }
+      this.mouse.setP1Enabled(false);
+      this._syncMouseToggleButton();
+      this.showToast('已关闭鼠标操控', '', 1600);
     });
-
-    this.dom.btnToggleTrails?.addEventListener('click', () => {
+    this.dom.btnMouseModeClassic?.addEventListener('click', () => {
       this.audio.unlock();
       this.audio.playUiClick();
-      this.toggleTrails();
+      this.mouse.setControlStyle('classic');
+      this.mouse.setP1Enabled(true);
+      this._syncMouseToggleButton();
+      this.showToast('4399 原版经典鼠标已开启（360°瞬转 · >60px直行 · 左键开火）', 'ok', 2200);
+    });
+    this.dom.btnMouseModeNew?.addEventListener('click', () => {
+      this.audio.unlock();
+      this.audio.playUiClick();
+      this.mouse.setControlStyle('new');
+      this.mouse.setP1Enabled(true);
+      this._syncMouseToggleButton();
+      this.showToast('4399 新版鼠标已开启（10°/tick · 120px智能倒车）', 'ok', 2200);
     });
 
     // Mute toggle
@@ -2351,27 +2218,6 @@ class Tank4399App {
       this.restartActiveMatch();
     });
 
-    this.dom.btnLocalModalRestart?.addEventListener('click', () => {
-      this.audio.unlock();
-      this.audio.playUiClick();
-      this.switchTab('local');
-      this.restartActiveMatch();
-      this.closeMenu();
-    });
-
-    const handleBrawlClick = () => {
-      this.audio.unlock();
-      this.audio.playUiClick();
-      if (this.activeTab === 'online' && this.netConnected && this.netIsHost) {
-        this._sendOnlineRuleToggle({ brawl_mode: !this.netConfig.brawl_mode });
-        this.showToast(this.netConfig.brawl_mode ? '联机房已开启护盾乱斗' : '联机房已切回经典模式', '', 1600);
-      } else {
-        this.toggleLocalBrawl();
-      }
-    };
-    this.dom.btnLocalBrawl?.addEventListener('click', handleBrawlClick);
-    this.dom.btnLocalModalBrawl?.addEventListener('click', handleBrawlClick);
-
     this.dom.btnLocalSpawnCrate?.addEventListener('click', () => {
       this.audio.unlock();
       this.audio.playUiClick();
@@ -2382,6 +2228,7 @@ class Tank4399App {
       this.audio.unlock();
       const hidden = this.dom.weaponDrawer.classList.toggle('hidden');
       this.dom.btnWeaponDrawer.textContent = hidden ? '武器/装备测试 ▾' : '武器/装备测试 ▴';
+      if (!hidden) this._syncSandboxDrawerUi();
     });
 
     this.dom.weaponDrawer?.addEventListener('click', (e) => {
@@ -2389,12 +2236,34 @@ class Tank4399App {
       if (!btn || !this.wasm.ready) return;
       this.audio.unlock();
       this.audio.playUiClick();
+      if (this.activeTab !== 'local') {
+        this.showToast('武器/装备测试仅支持本地单机局（当前为联机/高阶AI房或回放）', 'warn', 2400);
+        return;
+      }
       if (btn.dataset.weapon !== undefined) {
-        this.wasm.localSetWeapon(0, Number(btn.dataset.weapon));
-        this._refreshSnapshot(0);
+        const wid = Number(btn.dataset.weapon);
+        const ok = this.wasm.localSetWeapon(0, wid);
+        if (ok) {
+          this._refreshSnapshot(0);
+          this._syncSandboxDrawerUi();
+          this.showToast(`1P 已切换武器：${btn.textContent.trim()}`, 'ok', 1400);
+        } else {
+          this.showToast('当前 1P 未存活或正在换局，待复活后再试', 'warn', 1800);
+        }
       } else if (btn.dataset.equip !== undefined) {
-        this.wasm.localSetEquipment(0, Number(btn.dataset.equip));
-        this._refreshSnapshot(0);
+        const eid = Number(btn.dataset.equip);
+        if (eid === 2) {
+          // 蛮牛冲锋需普通弹槽位，切换前先切回普通弹确保点击 100% 生效
+          this.wasm.localSetWeapon(0, 0);
+        }
+        const ok = this.wasm.localSetEquipment(0, eid);
+        if (ok) {
+          this._refreshSnapshot(0);
+          this._syncSandboxDrawerUi();
+          this.showToast(`1P 已切换装备：${btn.textContent.trim()}`, 'ok', 1400);
+        } else {
+          this.showToast('当前 1P 未存活或正在换局，待复活后再试', 'warn', 1800);
+        }
       }
     });
 
@@ -2683,9 +2552,6 @@ class Tank4399App {
       } else if (e.code === 'KeyL') {
         e.preventDefault();
         this.toggleLabels();
-      } else if (e.code === 'KeyX') {
-        e.preventDefault();
-        this.toggleTrails();
       } else if (e.code === 'KeyV') {
         if (!e.repeat) {
           e.preventDefault();
@@ -2790,19 +2656,61 @@ class Tank4399App {
   }
 
   _syncMouseToggleButton() {
-    const btn = this.dom.btnMouseToggle;
-    if (!btn || !this.mouse) return;
+    if (!this.mouse) return;
     const is3p = this.activeTab === 'local' && this.localPreset === '3p_local';
+    const on = is3p ? true : Boolean(this.mouse.p1Enabled);
     const isNew = this.mouse.controlStyle === 'new';
-    if (is3p) {
-      btn.textContent = isNew ? 'P3:新版鼠' : 'P3:经典鼠';
-      btn.classList.add('active');
-      btn.setAttribute('aria-pressed', 'true');
-    } else {
-      const on = Boolean(this.mouse.p1Enabled);
-      btn.textContent = on ? (isNew ? '鼠标:新版' : '鼠标:经典') : '鼠标:关';
-      btn.classList.toggle('active', on);
-      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    const mode = !on ? 'off' : isNew ? 'new' : 'classic';
+    if (this.dom.btnMouseModeOff) {
+      this.dom.btnMouseModeOff.disabled = is3p;
+      this.dom.btnMouseModeOff.classList.toggle('selected-preset', mode === 'off');
+      this.dom.btnMouseModeOff.setAttribute('aria-pressed', String(mode === 'off'));
+    }
+    if (this.dom.btnMouseModeClassic) {
+      this.dom.btnMouseModeClassic.classList.toggle('selected-preset', mode === 'classic');
+      this.dom.btnMouseModeClassic.setAttribute('aria-pressed', String(mode === 'classic'));
+    }
+    if (this.dom.btnMouseModeNew) {
+      this.dom.btnMouseModeNew.classList.toggle('selected-preset', mode === 'new');
+      this.dom.btnMouseModeNew.setAttribute('aria-pressed', String(mode === 'new'));
+    }
+    if (this.dom.mouseModeHint) {
+      this.dom.mouseModeHint.textContent = is3p
+        ? '当前为三人同屏，鼠标固定操控 P3（可切换 4399 经典瞬转 / 新版智能倒车）'
+        : '经典瞬转：360°瞬间对准光标、距离 >60px 前进、左键开火、遥控导弹瞬转；新版：10°/tick 转向 + 120px 内智能倒车';
+    }
+  }
+
+  _syncSandboxDrawerUi() {
+    const drawer = this.dom.weaponDrawer;
+    if (!drawer) return;
+    const isLocal = this.activeTab === 'local';
+    drawer.classList.toggle('sandbox-disabled', !isLocal);
+    this.dom.sandboxDrawerNote?.classList.toggle('hidden', isLocal);
+    const p1 = isLocal ? this.latestSnap?.tanks?.[0] : null;
+    const p1Eq = isLocal
+      ? (Array.isArray(this.latestSnap?.equipment)
+          ? this.latestSnap.equipment.find((eq) => Number(eq.owner) === 0)
+          : null)
+      : null;
+    const curWeapon = String(p1?.weapon || 'bullet').toLowerCase();
+    const curEquip = String(p1Eq?.kind || '').toLowerCase();
+    const weaponMap = {
+      0: 'bullet',
+      1: 'laser',
+      2: 'frag',
+      3: 'gatling',
+      4: 'homing',
+      5: 'remote',
+      6: 'death_ray',
+      7: 'mine',
+    };
+    const equipMap = { 0: '', 1: 'shield', 2: 'el_toro' };
+    for (const btn of drawer.querySelectorAll('[data-weapon]')) {
+      btn.classList.toggle('active', Boolean(isLocal && p1?.alive && weaponMap[btn.dataset.weapon] === curWeapon));
+    }
+    for (const btn of drawer.querySelectorAll('[data-equip]')) {
+      btn.classList.toggle('active', Boolean(isLocal && p1?.alive && equipMap[btn.dataset.equip] === curEquip));
     }
   }
 
@@ -2828,10 +2736,6 @@ class Tank4399App {
       const labelName = LABEL_MODE_NAMES[this.labelMode] || '透标';
       this.dom.btnToggleLabels.textContent = `名牌:${labelName}`;
       this.dom.btnToggleLabels.classList.toggle('active', this.labelMode !== 'hidden');
-    }
-    if (this.dom.btnToggleTrails) {
-      this.dom.btnToggleTrails.textContent = this.showTrails ? '轨迹: 开' : '轨迹: 关';
-      this.dom.btnToggleTrails.classList.toggle('active', this.showTrails);
     }
   }
 
@@ -2967,11 +2871,6 @@ class Tank4399App {
     this._syncOverlayButtons();
   }
 
-  toggleTrails() {
-    this.showTrails = !this.showTrails;
-    this._syncOverlayButtons();
-  }
-
   cyclePacingMode() {
     const idx = PACING_ORDER.indexOf(this.pacingMode);
     this.pacingMode = PACING_ORDER[(idx + 1) % PACING_ORDER.length];
@@ -3009,30 +2908,16 @@ class Tank4399App {
 
   // ---- Tab 1: Local 4399 Play ----
   _syncBrawlButton() {
-    const on =
-      this.activeTab === 'online'
-        ? Boolean(this.netConfig?.brawl_mode)
-        : Boolean(this.localBrawlMode);
-    if (this.dom.btnLocalBrawl) {
-      this.dom.btnLocalBrawl.classList.toggle('brawl-active', on);
-      this.dom.btnLocalBrawl.setAttribute('aria-pressed', String(on));
-      this.dom.btnLocalBrawl.textContent = on ? '乱斗:开' : '乱斗';
-      this.dom.btnLocalBrawl.title = on
-        ? '道具乱斗已开启：普通开局 + 高频多箱刷新 (B 关闭)'
-        : '普通开局 + 高频刷箱（含护盾/蛮牛等全9种道具）(B)';
-    }
-    if (this.dom.btnLocalModalBrawl) {
-      const localOn = Boolean(this.localBrawlMode);
-      this.dom.btnLocalModalBrawl.classList.toggle('brawl-active', localOn);
-      this.dom.btnLocalModalBrawl.classList.toggle('active', localOn);
-      this.dom.btnLocalModalBrawl.setAttribute('aria-pressed', String(localOn));
-      this.dom.btnLocalModalBrawl.textContent = localOn ? '道具乱斗 · 开 (B)' : '道具乱斗 (B)';
+    if (this.dom.multiBrawlMode) {
+      this.dom.multiBrawlMode.checked = Boolean(this.multiBrawlMode);
     }
   }
 
   toggleLocalBrawl() {
     this.localBrawlMode = !this.localBrawlMode;
+    this.multiBrawlMode = this.localBrawlMode;
     this._syncBrawlButton();
+    this._syncMultiStatusText();
     if (!this.labelsManualOverride) {
       this.labelMode = this._defaultLabelModeForContext();
       this._syncOverlayButtons();
@@ -3042,12 +2927,24 @@ class Tank4399App {
       this.hud.lastScoreKey = '';
       this._refreshSnapshot(0);
     }
+    this.showToast(
+      this.localBrawlMode ? '已开启多刷道具（乱斗）' : '已切回普通道具刷新',
+      this.localBrawlMode ? 'ok' : '',
+      1500
+    );
   }
 
   spawnLocalCrate() {
     if (!this.wasm.ready) return;
+    if (this.activeTab !== 'local') {
+      this.showToast('手动刷道具箱仅支持本地单机局', 'warn', 1800);
+      return;
+    }
     if (this.wasm.localSpawnCrate()) {
       this._refreshSnapshot(0);
+      this.showToast('已刷新一个道具箱', 'ok', 1200);
+    } else {
+      this.showToast('当前场地道具箱已满或无可用空位', 'warn', 1600);
     }
   }
 
@@ -3313,7 +3210,7 @@ class Tank4399App {
     }
     if (this.dom.netRuleBadge) {
       const parts = [`${Number(cfg.max_tanks) || 4}人上限`];
-      if (brawl) parts.push('护盾乱斗');
+      if (brawl) parts.push('多刷道具');
       if (large) parts.push('10×7大迷宫');
       if (t2v2) parts.push('2v2');
       this.dom.netRuleBadge.textContent = `模式: ${parts.join(' · ')}`;
@@ -4041,9 +3938,9 @@ class Tank4399App {
             ? `正在召唤 ${this.pendingDuel.name}...`
             : this.netConnected
               ? '已进入联机大厅 — 点击右侧“菜单”或等待房主开始对战'
-              : '点击右侧“菜单”进入在线联机大厅，或点击“1v1选敌”开战'
+              : '点击右侧“菜单”进入对局房间开战或连接联机大厅'
           : this.activeTab === 'replay'
-            ? '点击右侧“菜单”选择精选斗蛐蛐录像，或直接拖入 .ttrep 文件'
+            ? '点击右侧“菜单”→「回放与模组」选择录像，或直接拖入 .ttrep 文件'
             : '正在初始化 Pure 4399 战场...';
 
       const activeMouseSlot = this._activeMouseSlot();
@@ -4055,7 +3952,6 @@ class Tank4399App {
         mouseControl: this.mouse,
         mouseSlot: activeMouseSlot,
         labelMode: this.labelMode,
-        showTrails: this.showTrails,
         replayDockVisible: this.activeTab === 'replay',
         nowMs: now,
       });
