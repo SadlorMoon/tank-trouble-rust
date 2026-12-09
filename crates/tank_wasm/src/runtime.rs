@@ -175,7 +175,7 @@ impl Engine {
             names,
             tracker,
             brawl_mode,
-            next_brawl_crate_tick: BRAWL_CRATE_INTERVAL_TICKS,
+            next_brawl_crate_tick: None,
             recorder,
         };
         if session.brawl_mode {
@@ -263,15 +263,23 @@ impl Engine {
         } else if local.brawl_mode
             && local.battle.phase() == RoundPhase::Playing
             && local.battle.first_crate_wave_done()
-            && local.battle.tick() >= local.next_brawl_crate_tick
         {
-            if local.battle.debug_spawn_crate() {
-                local.recorder.record_post_brawl_crate();
+            let cur_tick = local.battle.tick();
+            match local.next_brawl_crate_tick {
+                None => {
+                    // 第一波自然刷箱完成后才开始计时，避免第一波当帧瞬间叠加成 2 个箱子。
+                    local.next_brawl_crate_tick =
+                        Some(cur_tick.saturating_add(BRAWL_CRATE_INTERVAL_TICKS));
+                }
+                Some(due) if cur_tick >= due => {
+                    // 即使 debug_spawn_crate() 找格失败返回 false，也可能推进了 RNG，必须无条件录像。
+                    let _ = local.battle.debug_spawn_crate();
+                    local.recorder.record_post_brawl_crate();
+                    local.next_brawl_crate_tick =
+                        Some(cur_tick.saturating_add(BRAWL_CRATE_INTERVAL_TICKS));
+                }
+                Some(_) => {}
             }
-            local.next_brawl_crate_tick = local
-                .battle
-                .tick()
-                .saturating_add(BRAWL_CRATE_INTERVAL_TICKS);
         }
         local.tracker.advance(&local.battle, &self.inputs_scratch);
         if let Some(bytes) = finished_replay {
@@ -296,10 +304,7 @@ impl Engine {
         if local.brawl_mode {
             local.apply_brawl_loadout();
         } else {
-            local.next_brawl_crate_tick = local
-                .battle
-                .tick()
-                .saturating_add(BRAWL_CRATE_INTERVAL_TICKS);
+            local.next_brawl_crate_tick = None;
         }
         local.recorder = RoundRecorder::start(
             &local.battle,
@@ -381,10 +386,12 @@ impl Engine {
         let Some(local) = self.local.as_mut() else {
             return 0;
         };
-        if !local.battle.debug_spawn_crate() {
+        let spawned = local.battle.debug_spawn_crate();
+        // debug_spawn_crate() 尝试找格时即使返回 false 也可能消耗 RNG，必须无条件记录以防回放失步。
+        local.recorder.record_pre_action(ReplayActionKind::SpawnCrate);
+        if !spawned {
             return 0;
         }
-        local.recorder.record_pre_action(ReplayActionKind::SpawnCrate);
         local.tracker.refresh_sandbox(&local.battle);
         1
     }
@@ -1109,17 +1116,14 @@ struct LocalSession {
     names: Vec<String>,
     tracker: FrameTracker,
     brawl_mode: bool,
-    next_brawl_crate_tick: u64,
+    next_brawl_crate_tick: Option<u64>,
     recorder: RoundRecorder,
 }
 
 impl LocalSession {
     fn apply_brawl_loadout(&mut self) {
-        // 第一波严格等待原版 4399 计时器触发公平等距刷箱，开局不提前刷箱。
-        self.next_brawl_crate_tick = self
-            .battle
-            .tick()
-            .saturating_add(BRAWL_CRATE_INTERVAL_TICKS);
+        // 第一波严格等待原版 4399 计时器触发公平等距刷箱，之后间隔 50 tick 再刷额外箱。
+        self.next_brawl_crate_tick = None;
     }
 }
 

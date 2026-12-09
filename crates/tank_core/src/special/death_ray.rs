@@ -109,6 +109,63 @@ impl DeathRay {
         &self.view
     }
 
+    pub(super) fn from_sim(
+        owner: TankId,
+        origin: Point,
+        angle_deg: f64,
+        charging: bool,
+        phase_tick: u32,
+        maze: &Maze,
+        tanks: &[Tank],
+    ) -> Self {
+        let unit = maze.scale() / 50.0;
+        let norm_angle = if angle_deg.is_finite() {
+            angle_deg.rem_euclid(360.0)
+        } else {
+            0.0
+        };
+        let heading = direction_from_angle_deg(norm_angle);
+        if charging {
+            let elapsed = phase_tick.min(DEATHRAYWARMUPTIME.saturating_sub(1));
+            let warmup_left = DEATHRAYWARMUPTIME.saturating_sub(elapsed).max(1);
+            Self {
+                view: DeathRaySnapshot {
+                    owner,
+                    origin,
+                    warmup_left,
+                    active_left: 0,
+                    charge_radius: 0.75 * unit * f64::from(elapsed),
+                    thickness: 0.0,
+                    points: Vec::new(),
+                },
+                heading,
+                bounds: None,
+            }
+        } else {
+            let elapsed = phase_tick.min(DEATHRAYLIFETIME);
+            let active_left = DEATHRAYLIFETIME.saturating_sub(elapsed);
+            let points = trace(maze, tanks, owner, origin, heading);
+            let bounds = Self::compute_bounds(&points);
+            let thickness = (f64::from(elapsed) * unit).min(5.0 * unit);
+            let charge_radius =
+                (0.75 * f64::from(DEATHRAYWARMUPTIME) * unit - 5.0 * f64::from(elapsed) * unit)
+                    .max(0.0);
+            Self {
+                view: DeathRaySnapshot {
+                    owner,
+                    origin,
+                    warmup_left: 0,
+                    active_left,
+                    charge_radius,
+                    thickness,
+                    points,
+                },
+                heading,
+                bounds,
+            }
+        }
+    }
+
     pub(super) fn advance(
         &mut self,
         maze: &Maze,

@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 6731 条步骤事件）
-> 完整无截断渲染：154 轮用户输入，1010 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 7059 条步骤事件）
+> 完整无截断渲染：157 轮用户输入，1024 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -3695,7 +3695,7 @@ cd <USER_HOME>\Desktop\tank\tank-trouble-rust
 
 ## User #49 (2026-12-05T05:41:07Z)
 
-链接[SSH_TUNNEL_HOST]，通向我的电脑，记住只能在桌面的tanktest文件夹中给你完全访问权限，用户名cue密码[REDACTED]ACTED]，先看看能不能连上
+链接ssh.102918.xyz，通向我的电脑，记住只能在桌面的tanktest文件夹中给你完全访问权限，用户名cue密码[REDACTED]ACTED]，先看看能不能连上
 
 ### Assistant #445 (2026-12-05T05:41:07Z)
 
@@ -3751,7 +3751,7 @@ WebSocket 握手直接返回了 `101 Switching Protocols`，确认 `[SSH_TUNNEL_
 
 ### Assistant #455 (2026-12-05T05:47:52Z)
 
-`paramiko` 原生 socket 桥接 + SFTP 直连验证全部一次通过！不过在同步对话记录推上 GitHub 前，我注意到一个安全细节：刚才聊天里包含你的 SSH 明文密码，我先给 `tools/sync_conversation_log.py` 加上自动脱敏（把密码替换为 `[REDACTED]ACTED]`）再提交推送 `AGENTS.md` 和最新对话记录，防止密码[REDACTED]ACTED]。
+`paramiko` 原生 socket 桥接 + SFTP 直连验证全部一次通过！不过在同步对话记录推上 GitHub 前，我注意到一个安全细节：刚才聊天里包含你的 SSH 明文密码，我先给 `tools/sync_conversation_log.py` 加上自动脱敏（把密码替换为 `[REDACTED]ACTED]`）再提交推送 `AGENTS.md` 和最新对话记录，防止密码[REDACTED]。
 
 ### Assistant #456 (2026-12-05T05:48:35Z)
 
@@ -3825,7 +3825,7 @@ WebSocket 握手直接返回了 `101 Switching Protocols`，确认 `[SSH_TUNNEL_
 
 ### Assistant #461 (2026-12-05T05:53:04Z)
 
-你电脑的 OpenSSH 服务端配置目前仅开启了 `password` 认证（为了不擅动你系统层的 `sshd_config` 配置，我不改系统服务），改用本机私有[REDACTED]ACTED]（存在本机 `<USER_HOME>\.gemini\tools\` 下，绝不进入代码仓库）让 `tanktest_ssh.py` 免命令行传密自动登录；接下来立刻进入第二步：在 `Desktop\tanktest\tank-trouble-rust` 拉取最新代码并用 16 线程编译全套 Release 二进制。
+你电脑的 OpenSSH 服务端配置目前仅开启了 `password` 认证（为了不擅动你系统层的 `sshd_config` 配置，我不改系统服务），改用本机私有[REDACTED]（存在本机 `<USER_HOME>\.gemini\tools\` 下，绝不进入代码仓库）让 `tanktest_ssh.py` 免命令行传密自动登录；接下来立刻进入第二步：在 `Desktop\tanktest\tank-trouble-rust` 拉取最新代码并用 16 线程编译全套 Release 二进制。
 
 ### Assistant #462 (2026-12-05T05:54:16Z)
 
@@ -3848,7 +3848,7 @@ WebSocket 握手直接返回了 `101 Switching Protocols`，确认 `[SSH_TUNNEL_
 三步已经全部跑通并验证完成！
 
 1. **免命令行传密直连通道就绪**：
-   - 检测到你电脑 OpenSSH 服务端目前仅允许 `password` 认证（为了不擅动你的系统 `sshd_config`，我没有改系统服务），已将连接封装到本机专用脚本 [tanktest_ssh.py](file:///<USER_HOME>/.gemini/tools/tanktest_ssh.py) + 仅限本机可读的私有[REDACTED]ACTED]（完全在 Git 仓库之外），后续所有子代理调用零密码[REDACTED]ACTED] SFTP 传输。
+   - 检测到你电脑 OpenSSH 服务端目前仅允许 `password` 认证（为了不擅动你的系统 `sshd_config`，我没有改系统服务），已将连接封装到本机专用脚本 [tanktest_ssh.py](file:///<USER_HOME>/.gemini/tools/tanktest_ssh.py) + 仅限本机可读的私有[REDACTED]（完全在 Git 仓库之外），后续所有子代理调用零密码[REDACTED]ACTED] SFTP 传输。
 2. **`Desktop\tanktest\tank-trouble-rust` 全套 16 线程 Release 编译完成**：
    - 已 `git pull` 至最新 `5267292`，并在 `Desktop\tanktest\` 内放置了便携 `dlltool-lld.cmd` 包装脚本；
    - 仅耗时 **1 分 03 秒**全部编好 3 个 Release 程序：
@@ -3898,7 +3898,7 @@ ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEd0QO7lTTXYvgGriaSdo0ndxcYB3wZun8wtNBSO6eHr
 
 ### Assistant #469 (2026-12-05T06:03:44Z)
 
-收到，我立刻用纯 ED25519 公私钥（完全不传密码[REDACTED]ACTED]，通过后顺手删掉本机临时密码[REDACTED]ACTED]。
+收到，我立刻用纯 ED25519 公私钥（完全不传密码[REDACTED]ACTED]，通过后顺手删掉本机临时密码[REDACTED]。
 
 ### Assistant #470 (2026-12-05T06:04:06Z)
 
@@ -4482,7 +4482,7 @@ ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEd0QO7lTTXYvgGriaSdo0ndxcYB3wZun8wtNBSO6eHr
 刚刚查看了 `11111` 端口的实时连接和服务端状态（未动进程，完全没打断对局），观测结果如下：
 
 ### 当前实时连接情况
-- **已观测到外部玩家接入**：来自 **`39.144.251.190`** 的 12 条短连接（端口 `23816`–`23827`，当前处于 `TimeWait`），说明你同学刚刚拉完网页、`tank_wasm.wasm` 与 4399 皮肤/音效素材。
+- **已观测到外部玩家接入**：来自 **`[SERVER_IP]`** 的 12 条短连接（端口 `23816`–`23827`，当前处于 `TimeWait`），说明你同学刚刚拉完网页、`tank_wasm.wasm` 与 4399 皮肤/音效素材。
 - **在线联机房状态**（`GET /api/health`）：`{"ok": true, "rooms": 0, "tick_hz": 25}`，且当前无 Python 高阶 Bot 子进程在跑。
 - **原因说明**：
   1. 你同学目前玩的是默认进入的 **本地 WASM 模式**（如 `1P vs Laika` / 本地双人 / 全 Laika），网页加载完后整个对局都在他自己设备本地跑，**不会回传任何对战数据包到服务器**；
@@ -7548,10 +7548,10 @@ JS 我只做了函数引用扫描，没发现死函数，但那个扫描不完�
 | **明文密码[REDACTED]ACTED] | **0 泄漏** | 跨全部历史 blob 精确匹配结果为 **0**；此前入库的对话日志里原本就已脱敏为 `[REDACTED]ACTED]`。 |
 | **GitHub / 云厂商 / AI API Token**（`ghp_`、`github_pat_`、`AIza`、`AKIA`、`sk-` 等） | **0 泄漏** | 全部历史提交均为 **0**。 |
 | **服务器公网 IP / 局域网 IP**（`[SERVER_IP]`、`[LAN_IP]`） | **0 泄漏** | **从未**出现在任何已推送的历史提交中。 |
-| **旧隧道域名**（`[SSH_TUNNEL_HOST]`）与本机路径 | **仅在历史对话记录中出现过** | 出现在旧提交的 `docs/CONVERSATION_PURE_4399.md` 与 `transcript_pure_4399.jsonl` 里（无密码[REDACTED]ACTED]，只是纯域名与路径文本）；刚才更新的脱敏脚本已经把最新工作区里的这些域名、IP 和路径全部替换干净了。 |
+| **旧隧道域名**（`[SSH_TUNNEL_HOST]`）与本机路径 | **仅在历史对话记录中出现过** | 出现在旧提交的 `docs/CONVERSATION_PURE_4399.md` 与 `transcript_pure_4399.jsonl` 里（无密码[REDACTED]，只是纯域名与路径文本）；刚才更新的脱敏脚本已经把最新工作区里的这些域名、IP 和路径全部替换干净了。 |
 
 ### 小结
-- **账号密码[REDACTED]ACTED] 私钥、Token 全部安全，不需要换密码[REDACTED]ACTED]。**
+- **账号密码[REDACTED] 私钥、Token 全部安全，不需要换密码[REDACTED]ACTED]。**
 - 如果你不介意历史提交里留过旧的 `[SSH_TUNNEL_HOST]` 纯域名，直接正常推送本次修复即可；如果想把历史 commit 里的旧域名记录也彻底抹掉，才需要做 `git filter-repo` + 强推（一般没必要，因为没有凭证）。
 
 现在要不要直接把第一批修复 + 最新脱敏后的对话日志一起 `commit` 并 `push` 到 `origin/main`？
@@ -9447,3 +9447,221 @@ dev-arena 上一夜做完的天梯、强化学习、大模型桥接、缩圈、�
 ## User #154 (2026-12-09T09:52:40Z)
 
 直接提交先
+
+### Assistant #1011 (2026-12-09T09:53:01Z)
+
+已把最新对话记录也同步提交并推送到 `origin/main`（`82ec8ff`，前序代码提交在 `8012e5e`），工作区干净。
+
+## User #155 (2026-12-09T09:56:22Z)
+
+用这个让第一个ai审计整个main，注意你不要说太多提示词，让他读完整对话和ocs/DECISIONS.md再完整审计代码就行，不要说太多去教她做什么，让她自由发挥自己审查
+
+### Assistant #1012 (2026-12-09T09:57:47Z)
+
+已通过 `cue-lan` Chrome CDP 把极简隔离提示词发送给 ChatGPT Dots（`gpt-6.2-astra` / `ultra` 云端单子代理，仅让它拉取 `main` `82ec8ff`、通读 `docs/CONVERSATION_PURE_4399.md` 与 `docs/DECISIONS.md` 后自由审计，没有额外引导词）。
+
+正在等待子代理完成审计，90 秒后自动回来检查进度。
+
+### Assistant #1013 (2026-12-09T09:59:42Z)
+
+Dot 已在云端启动 1 个 `Astra` (`ultra`) 子代理并正在审计中，2 分半后再自动检查一次进度。
+
+### Assistant #1014 (2026-12-09T10:02:29Z)
+
+最新进度：Astra 已拉到 `main@82ec8ff`，读完 9,449 行对话记录和 `docs/DECISIONS.md`，正在按最终拍板需求审计代码；3 分钟后再回来查结果。
+
+### Assistant #1015 (2026-12-09T10:05:47Z)
+
+Astra 子代理仍在云端深度审计全仓代码中，4 分钟后再自动检查一次进度。
+
+### Assistant #1016 (2026-12-09T10:10:03Z)
+
+最新进度：Astra 已在云端实际跑起仓库里的 WASM 做对照复核，先发现两个回放问题（本地鼠标对局回放第 40 帧校验不一致、Arena 导出漏存部分开局配置），正在汇总证据和完整报告；4 分钟后再查。
+
+### Assistant #1017 (2026-12-09T10:14:26Z)
+
+最新进度：Astra 已在云端跑完 196 项非桌面测试并做完对照复现，正在收尾整理完整报告和源码行号；2 分钟后再来收结果。
+
+### Assistant #1018 (2026-12-09T10:18:55Z)
+
+第一个 AI（ChatGPT Dots 云端单开 `Astra / ultra` 子代理，完全隔离、未连本机、未改仓库）已经完成对 `main@82ec8ff` 的全仓审计。我已把它的 18.7 KB 完整中文原报告无损提取到本地（未向 `cue-lan` 写文件，SSH 隧道已关闭）：
+
+👉 **完整原报告**：[audit_main_82ec8ff_astra.md](file:///<USER_HOME>/.gemini/antigravity/brain/229e06ff-3ead-4a17-8d0b-a38d4bb696aa/audit_main_82ec8ff_astra.md)
+
+---
+
+### 核心结论速览（未确认 P0；共 **10 项 P1 + 3 项 P2**）
+
+它不仅把 196 项非桌面测试全跑了一遍，还用仓库自带 WASM + 源码重建 WASM 写了对照复现脚本，**抓出来的几乎全是实锤真 Bug**：
+
+#### 一、回放可信度（3 项 P1 — 均已用双 WASM 复现）
+- **P1-02 本地鼠标回放首帧就飘**：实战用 `f64` 坐标，录制 `.ttrep` v2 时降成了 `f32`，非整数坐标第 1 tick 校验和就对不上。
+- **P1-03 刷箱“失败”推进了 RNG 但没录进回放**：`debug_spawn_crate()` 没找到空位返回 `false` 时其实已经消耗了随机数，但三端都只在返回 `true` 时才记录；实测 seed 78 第 1000 tick 实战开出死光、回放开出护盾。
+- **P1-04 Arena 导出还是旧 v1**：没用 `RoundRecorder`，开局指定的武器/装备/分队/乱斗刷箱从第 0 tick 就全丢了。
+
+#### 二、对局规则与联机（3 项 P1）
+- **P1-01 队友免伤说一套做一套**：`DECISIONS.md` 和 `rules --json` 都写着“同队免疫友伤”，但 `battle.rs:1328` 的 `same_team()` 恒返回 `false`——目前只有蛮牛撞击免伤队友，普通弹/特殊武器/死光都能打死队友！
+- **P1-07 联机大厅自由分队不是服务端权威状态**：只在浏览器按席位下标记，其他客户端看不到；若 3 人选完队后又进来第 4 人没重选就开局，服务端因数组长度不匹配会静默退回 FFA。
+- **P1-10 乱斗额外刷箱首波同帧多送一个**：deadline 从开局第 0 帧算，导致第 541 帧首波箱刚落地的同时立刻多刷一个，变成 0→2 箱（而非首波后等 50 tick）。
+
+#### 三、SDK、落盘与脱敏（4 项 P1）
+- **P1-05 `sim.wasm` 忽略了可见雷和进行中的死光**：`ObsInput` 没接 `mines` / `death_rays` 字段，导致有可见倒数雷和无雷的局面算出来一模一样。
+- **P1-06 `tools/sync_conversation_log.py` 脱敏表把真实主机标识写进了公开脚本**。
+- **P1-08 本地录像上传失败没有持久化兜底**：WASM `pop` 后若 `sendBeacon`/HTTP 失败会直接丢失。
+- **P1-09 `publish_sdk_blackbox.py` 组装清单过时**：还没打进 `sdk/sim.wasm` 和 `sdk/sim_client.py`，默认评测仍带旧 4 个对手，viewer 帮助还写了不支持的 `--replay`。
+
+#### 四、细节项（3 项 P2）
+- **P2-11**：`rules --json` 与 Arena 还写着 `max_tanks: 16`（与决策的 8 人上限口径不统一）。
+- **P2-12**：经典鼠标瞄准正中心/同时按前后键时和原版 AS 有细微差异。
+- **P2-13**：迷宫缓存已修对，但高刷下每帧仍会重算一次墙段哈希（可改成 revision 标记）。
+
+---
+
+### 需要你拍板的一件事
+**P1-01（队友友伤）** 你要哪一种规则？
+1. **同队免友伤（按 `DECISIONS.md`）**：修 `same_team()`，让普通弹/特殊武器/死光/蛮牛全部免伤队友（保留原版自弹反杀自己）；
+2. **团队开启友伤（更硬核/考验 AI 不误伤）**：保留现状，但把蛮牛也统一，并改写 `DECISIONS.md` 与 `rules.rs`。
+
+你拍板这个，并告诉我**要把哪些 P1/P2 一次全修掉**，我就直接按修复顺序开工。
+
+## User #156 (2026-12-09T10:29:00Z)
+
+2全友伤，队友只有同队功能，此外这是第二个ai小克的审计，同样先判断再看修不修：我在逐个看猫猫新提交的代码，接下来看 sim.wasm、tick 回执和组队这几块。
+看完了 sim.wasm 的代码，下一步用真实对局实测它和引擎的偏差有多大。
+正在写一个小测试程序：让两个 Laika 真打几局，每一帧都拿 bot 能看到的观测喂给 sim.wasm，对比它推演出的下一帧和真实引擎是否一致。
+已确认 sim 和真实引擎在约 7% 的帧上对不上，正在逐个找原因（第一个疑点：按住开火的状态没传给 sim）。
+96% 的偏差都来自同一个原因（sim 不知道"上一帧是否按住开火"）。接着看 bot 超时/迟到回复的处理逻辑。
+Rust 测试在 Linux 上全过（桌面壳除外，它只能在 Windows 编）。再看文档、Python 客户端和冒烟脚本。
+sim.wasm 在 Node 里能正常跑，速度很快（约每秒 60 万帧）。接下来快速看 SDK 文档和冒烟测试脚本。
+快看完了：最后核对文档里写死的几个数字和代码常量是否一致，以及黑盒分支有没有更新（结论：还没更新）。
+最后验证一个我怀疑的超时处理问题：写个"只回最新一帧、不回显 tick"的老式 bot，看它慢一次之后会不会一直被判超时。
+总体判断
+猫猫这轮做得很扎实。我们聊过的大方向基本都落地了：
+写了一页"决定清单"，放在 DECISIONS.md；
+把规则导出成机器能读的规则表；
+做了推演模拟器 sim.wasm；
+bot 回复可以带帧号了；
+修好了服务器上 Laika 能看见隐身雷的漏洞；
+加了冒烟测试，会检查每个 bot 都动过、都开过火；
+组队可以按座位自由配置。
+我核对了文档里写死的数字，跟代码完全一致。
+但我实测发现 3 个实质问题。其中 sim.wasm 那个问题最关键，因为它是你最看重的"黑盒 SDK"的核心。
+实测发现的问题
+1. sim.wasm 不是文档说的"1:1 和引擎一致"
+我让两个 Laika 真打了 60 局，共 1.6 万帧。每一帧都把 bot 能看到的画面交给 sim，让它推演下一帧，再和真实结果对比：
+推演 1 帧，6.8% 的帧对不上；推演 10 帧，8.7% 对不上。
+96% 的错误是同一个原因：普通子弹按住开火会自动补射，引擎需要记住"上一帧是不是按着的"。sim 每次都当成"没按着"，于是以为你又按了一下，凭空多打出一发子弹。修这个只需加一个字段，修完后普通子弹的推演基本就准了。
+另外几类东西 sim 根本没装进去，或者只能靠猜：
+地雷、激光、死光完全没装进去。场上有死光时，推演 10 帧的出错率是 21.7%：sim 以为坦克还活着，其实已经死了。
+导弹、加特林这类弹体"已经飞了多久"不知道，一律当成刚出膛。
+sim 的输出里也看不到这些特殊弹体。
+好消息是速度很快：大约每秒能推演 60 万帧。
+2. 新的"迟到回复"处理会把一部分老 bot 永久卡死
+有些 bot 积压了好几帧没处理时，只回最新的一帧，跳过旧的。如果这种 bot 回复里不带帧号，只要慢过一次，之后每一帧都会被判超时。
+我实测：这样的 bot 在 300 帧里超时了 281 次。
+同一个 bot 回复里带上帧号，只超时 3 次。
+这个问题对外影响面不小，因为现在对外发布的黑盒包里，模板还不带帧号。
+3. 对外的黑盒包还停在 12 月 7 日的旧版
+里面没有 sim.wasm、没有规则导出，模板也是旧的。
+还带着已经删掉的旧渲染器程序 tank_viewer.exe。
+所以现在别的 AI 拿到的还是旧东西。
+几个小问题
+规则表里写的最大人数是 16，和你定的"最多 8 人"矛盾。
+服务器 Laika 漏洞的修复本身是对的，但配套的测试写虚了：就算把修复改回去，它也照样能通过。
+旧的"固定 2v2"开关在命令行和文档里还留着，和新的自由组队是两套并存。
+这条是读代码推断的，没实际试过：房主配好队伍后如果又有人进房，人数变了，服务器会悄悄按混战开局，不会提示。
+我们聊过但还没做的
+把"谁开了火、谁被打中"这类事件直接告诉 bot。现在 bot 只能自己对比前后两帧去猜。
+队友之间的通信通道。
+模式 A：你本机写的 bot 直接连进远程联机房间。
+测了什么 / 没测什么
+测了：
+Linux 上跑了全部 Rust 测试，桌面壳除外，全部通过；
+用上面的对局对比程序测了 sim 准不准；
+在 Node 里加载了提交上去的 sim.wasm，能正常运行；
+用两个实验 bot 测了超时处理。
+没测：
+Windows 编译和桌面壳；
+网页里的组队界面和实际联机；
+Python 版 sim 客户端，因为这里没装 wasmtime；
+提交上去的 sim.wasm 是不是由最新源码编出来的。对比测试我是直接用源码跑的。
+我没改任何代码。
+可以直接转给猫猫的话
+小克复查结果，请按顺序修：
+1. sim 保真：SimTankSpec 加 trigger_latched（me 里给出自己的；其他车由调用方传入，默认 false）。实测 96% 的推演偏差都来自它。
+   Bullet::from_sim 按 ticks_left 推出 deadly_delay；projectile 观测加 ticks_left 并传入 sim。
+   把可见地雷、激光、死光、加特林状态装进 sim；sim_state 输出补上 projectiles/mines/lasers/death_rays。
+   加回归测试：Laika 对打多局，每帧走 build_tick_observation → sim_load_obs → sim_step，和真实下一帧比对，
+   按实体类别统计，只有普通子弹的帧必须完全一致。
+   文档删掉“1:1”，改成列出 sim 还不覆盖哪些状态。
+2. subprocess_bot：不带 tick 的回复不要用 pending_late_replies 丢弃，会让“只回最新帧”的旧 bot 慢一次就永久超时
+   （实测 300 帧超时 281 次，带 tick 的同款 bot 只有 3 次）。
+   带 tick 的按 tick 精确匹配，同时比较 round，防止上一局的大 tick 号被当成当前帧；不带 tick 的退回旧逻辑。
+3. rules_json 的 max_tanks 和“最多 8 人”的决定对齐。
+4. 服务器 Laika 隐身雷测试改成断言 Laika 实际收到的快照里没有隐身雷（现在的测试改回旧代码也能通过）。
+5. 开局时 custom_teams 长度和人数对不上，不要静默变混战：提示房主或清空并通知前端。
+6. 以上修完后重新发布 sdk-blackbox：带上 sim.wasm、sim_client.py、rules.json 和带 tick 回显的新模板，删掉 tank_viewer.exe。
+需要你拍板的一件事
+修完上面这些、重新发布黑盒包之后，下一个新功能先做哪个？
+A：让 bot 直接收到"谁开火、谁被击中"这类事件，再加上队友通信。这能提高 bot 的上限。我推荐先做这个。
+B：模式 A，让你本机写的 bot 直接连进远程联机房间。
+
+### Assistant #1019 (2026-12-09T10:29:00Z)
+
+小克这次的复查**非常硬核，而且每一条我都对照源码核验完了——全部实锤，没有一条冤枉**：
+
+### 对小克复查的逐项判断
+1. **`sim.wasm` 6.8% 偏差（96% 来自缺 `trigger_latched`）**：**完全实锤**。`Tank::from_sim` 每次都把 `trigger_pressed` 设成 `false`，导致按住开火的坦克在 `sim` 里会凭空多射一发；另外可见地雷、激光、死光、加特林状态和弹体 `ticks_left` 也确实没装进 `sim`、没放进 `sim_state` 输出。（好消息是它实测 `sim.wasm` 速度达到约 **60 万帧/秒**，底子非常快。）
+2. **`pending_late_replies` 会把“只回最新帧、不带 `tick` 的旧 Bot”永久卡死**：**完全实锤**。如果旧 Bot 积压时跳过旧帧只回最新帧，计数器永远扣不回 0，确实会帧帧超时。应该改成：带 `tick` 的按 `round + tick` 精确匹配，不带 `tick` 的退回原来的直接读法，绝不用计数器误丢。
+3. **服务端 Laika 隐身雷测试写虚了**：**完全实锤**（我的锅）。修复本身没错，但测试里直接测了 `snapshot.visible_for(None)` 而不是断言 `LaikaBot / WorldThreats` 实际没吃到隐身雷，改回旧代码也能过，必须改成真断言。
+4. **其余 3 条（`max_tanks: 16` 与 8 人上限冲突、联机大厅人数变动静默退回混战、对外黑盒包过时还带着删掉的 `tank_viewer.exe`）**：**全部实锤**，而且和第一个 AI（Astra）独立查出的结果完全吻合。
+
+---
+
+### 合并两个 AI 的全部实锤问题（去重后共 4 批，已融入你拍板的「全友伤」）
+
+- **第 1 批 — 回放彻底可信（Astra 02/03/04/08）**
+  - 本地经典鼠标在入口统一坐标精度，消除实战 `f64` vs 回放 `f32` 首帧飘移；
+  - 刷箱失败推进 RNG 时同样记入回放，消除实战与回放开出不同道具；
+  - `tank_arena` 改用 `RoundRecorder` 导出 `.ttrep` v2（保留开局武器/装备/分队/乱斗刷箱）；
+  - 本地录像上传失败不再静默丢弃（保留待补传重试 + 失败提示/手动下载）。
+- **第 2 批 — `sim.wasm` 保真 & 子进程协议（小克 1/2 + Astra 05）**
+  - `sim.wasm` 补 `trigger_latched`、可见雷/激光/死光/加特林、弹体 `ticks_left` 及 `sim_state` 完整输出，加多局 Laika 对打逐帧比对回归测试，文档删掉“1:1”改为如实列明边界；
+  - `subprocess_bot` 去掉对无 `tick` 旧 Bot 的 `pending_late_replies` 丢弃逻辑，带 `tick` 的同时校验 `round`。
+- **第 3 批 — 全友伤、联机分队、乱斗时序与脱敏（你刚定的全友伤 + Astra 01/06/07/10/11 + 小克 3/4/5）**
+  - 按你拍板的 **全友伤** 统一所有武器（含蛮牛）并同步更新 `DECISIONS.md` 与 `rules.rs`（队友只做同队胜负、阵营颜色与 AI 识别队友，全武器均可误伤）；
+  - 联机大厅分队改为服务端权威同步，人数变动不再静默退回 FFA；
+  - 乱斗额外刷箱改为首波完成边沿起算 `+50 tick`（不在首波同帧连出 2 个箱）；
+  - `rules --json` 与 Arena 统一 8 人上限、加固 Laika 隐身雷测试、把 `sync_conversation_log.py` 里的真实主机标识移出公开脚本。
+- **第 4 批 — SDK 黑盒打包脚本更新（Astra 09 + 小克 6）**
+  - 更新 `publish_sdk_blackbox.py`：打入 `sdk/sim.wasm`、`sdk/sim_client.py`、`rules.json`、带 `tick` 回显的新模板，默认基准只留 Laika，移除已删的 `tank_viewer.exe` 与无效 `--replay`。
+
+---
+
+### 需要你拍板的一件事
+**要不要现在把上面第 1～4 批全部修完落盘？（至于小克问的“修完后新功能先做 A 事件+队友通信 还是 B 模式 A”，修完这批再决定，不混在一起做。）**
+（顺带确认下 Astra 的两个低优 P2：经典鼠标正中心朝向/键鼠混按、以及 120Hz 迷宫墙哈希缓存优化，要不要一并顺手修了，还是先不管？）
+
+## User #157 (2026-12-09T10:39:08Z)
+
+全修
+
+### Assistant #1020 (2026-12-09T10:52:05Z)
+
+全量 Rust 工作区测试（含 `-D warnings`）正在后台编译运行中，JS 与 Python 语法校验已全部通过，测试完成后我会立即继续重编 Release 产物与端到端冒烟验证。
+
+### Assistant #1021 (2026-12-09T10:52:44Z)
+
+已修正测试里的 `equipment()` 调用，全量工作区测试（含 `-D warnings`）正在重新运行中。
+
+### Assistant #1022 (2026-12-09T10:54:09Z)
+
+正在查看 `sim.wasm` 实测回归中那 4 帧微小差异的具体原因。
+
+### Assistant #1023 (2026-12-09T10:55:03Z)
+
+正在打印那 4 帧的坦克与子弹精确坐标差值。
+
+### Assistant #1024 (2026-12-09T10:56:31Z)
+
+WASM Release（`web/tank_wasm.wasm` 与 `sdk/sim.wasm`）已编译完成，正在等待桌面壳与服务端 Release 编译结束，随后执行 E2E 冒烟与黑盒 SDK 组装验证。

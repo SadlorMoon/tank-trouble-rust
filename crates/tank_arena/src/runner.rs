@@ -10,8 +10,8 @@ use tank_ai::{LaikaBot, WorldThreats};
 use tank_core::special::GATLING_FIRE_INTERVAL;
 use tank_core::{
     encode_input, Battle, BattleSettings, CrateSettings, EquipmentKind, EquipmentSnapshot, Hit,
-    MazeOptions, ProjectileKind, RenderSnapshot, RoundPhase, TankId, TankInput, ToroPhase,
-    WeaponKind, MAX_TANKS,
+    MazeOptions, ProjectileKind, RenderSnapshot, RoundPhase, RoundRecorder, TankId, TankInput,
+    ToroPhase, WeaponKind, MAX_PLAYABLE_TANKS,
 };
 
 use crate::builtin_bots::EmbeddedBotKind;
@@ -209,8 +209,8 @@ pub struct TelemetryReport {
 #[derive(Clone, Debug)]
 pub struct ArenaResult {
     pub telemetry: TelemetryReport,
-    /// Recorded `.ttrep` v1 replay of round 1 (when `rounds == 1`) or the most action-packed round
-    /// (when `rounds > 1`).
+    /// Recorded `.ttrep` v2 replay of round 1 (when `rounds == 1`) or the most action-packed round
+    /// (when `rounds > 1`), preserving initial loadout/teams and post-wave brawl crate actions.
     pub replay: TtrepReplay,
     /// 1-based round number saved in `replay`.
     pub replay_round: usize,
@@ -442,9 +442,9 @@ fn write_json_file(path: &Path, report: &TelemetryReport) -> Result<(), String> 
 /// collects telemetry + 2s pre-death captures, and optionally saves `.ttrep` and JSON telemetry.
 pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
     let tank_count = config.bots.len();
-    if !(2..=MAX_TANKS).contains(&tank_count) {
+    if !(2..=MAX_PLAYABLE_TANKS).contains(&tank_count) {
         return Err(format!(
-            "arena requires between 2 and {MAX_TANKS} bots, got {tank_count}"
+            "arena requires between 2 and {MAX_PLAYABLE_TANKS} bots, got {tank_count}"
         ));
     }
     if config.rounds == 0 {
@@ -560,13 +560,12 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
         let mut prev_fire = vec![false; tank_count];
         let mut ring: VecDeque<PreDeathKeyframe> = VecDeque::with_capacity(PRE_DEATH_WINDOW_TICKS);
 
-        let mut round_inputs: Vec<u8> = Vec::new();
-        let mut round_ticks = 0u32;
+        let mut recorder =
+            RoundRecorder::start(&battle, round_seed, config.fixed_maze, names.clone());
+        let mut tick_input_bytes: Vec<u8> = Vec::with_capacity(tank_count);
         let mut round_action_score = 0u64;
         let mut hits = Vec::new();
-        let mut next_brawl_crate_tick = battle
-            .tick()
-            .saturating_add(tank_core::BRAWL_CRATE_INTERVAL_TICKS);
+        let mut next_brawl_crate_tick: Option<u64> = None;
 
         let mut full_snap = battle.snapshot();
 
@@ -655,9 +654,11 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
                 })
                 .collect();
 
+            tick_input_bytes.clear();
             for &inp in &inputs {
-                round_inputs.push(encode_input(inp));
+                tick_input_bytes.push(encode_input(inp));
             }
+            recorder.record_tick_inputs(&tick_input_bytes);
 
             let new_tick = battle
                 .step_into(&inputs, &mut hits)
@@ -665,13 +666,21 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
             if config.brawl_crates
                 && battle.phase() == RoundPhase::Playing
                 && battle.first_crate_wave_done()
-                && new_tick >= next_brawl_crate_tick
             {
-                let _ = battle.debug_spawn_crate();
-                next_brawl_crate_tick =
-                    new_tick.saturating_add(tank_core::BRAWL_CRATE_INTERVAL_TICKS);
+                match next_brawl_crate_tick {
+                    None => {
+                        next_brawl_crate_tick =
+                            Some(new_tick.saturating_add(tank_core::BRAWL_CRATE_INTERVAL_TICKS));
+                    }
+                    Some(due) if new_tick >= due => {
+                        let _ = battle.debug_spawn_crate();
+                        recorder.record_post_brawl_crate();
+                        next_brawl_crate_tick =
+                            Some(new_tick.saturating_add(tank_core::BRAWL_CRATE_INTERVAL_TICKS));
+                    }
+                    Some(_) => {}
+                }
             }
-            round_ticks = round_ticks.saturating_add(1);
             total_ticks = total_ticks.saturating_add(1);
 
             let after_snap = battle.snapshot();
@@ -837,20 +846,9 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
             draws += 1;
         }
 
-        let replay = TtrepReplay {
-            seed: round_seed,
-            tank_count: tank_count as u8,
-            fixed_maze: config.fixed_maze,
-            max_bullets: max_bullets as u8,
-            use_smooth_collision: config.use_smooth_collision,
-            crate_max: crate_settings.max_crates() as u8,
-            crate_interval_mult: crate_settings.spawn_interval_multiplier(),
-            names: names.clone(),
-            total_ticks: round_ticks,
-            inputs: round_inputs,
-            initial_state: None,
-            tick_actions: Vec::new(),
-        };
+        let replay = recorder
+            .build_replay(0)
+            .ok_or_else(|| format!("failed to build v2 replay for round {round_number}"))?;
 
         let should_replace = match &best_replay {
             None => true,

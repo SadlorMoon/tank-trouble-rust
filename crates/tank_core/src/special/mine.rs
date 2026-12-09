@@ -126,6 +126,63 @@ impl Mine {
         self.view
     }
 
+    /// Reconstructs a visible mine for `SimWorld`. Strictly rejects cloaked mines (`opacity <= 0.0`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_sim(
+        owner: TankId,
+        position: Point,
+        angle_deg: f64,
+        settled: bool,
+        opacity: f64,
+        deadly_delay: u32,
+        armed: bool,
+        detonation_left: Option<u32>,
+        trigger_radius: f64,
+        maze: &Maze,
+    ) -> Option<Self> {
+        if !opacity.is_finite() || opacity <= 0.0 {
+            return None;
+        }
+        let unit = maze.scale() / 50.0;
+        let radius = if trigger_radius.is_finite() && trigger_radius > 0.0 {
+            trigger_radius
+        } else {
+            MINE_PROBE_RADIUS * unit
+        };
+        let norm_angle = if angle_deg.is_finite() {
+            angle_deg.rem_euclid(360.0)
+        } else {
+            0.0
+        };
+        let probe_offsets = std::array::from_fn(|probe| {
+            let direction =
+                direction_from_angle_deg(norm_angle + 90.0 + (0.5 * (probe as f64)).to_degrees());
+            Point::new(direction.x * radius, direction.y * radius)
+        });
+        let alpha = (opacity.clamp(0.0, 1.0) * 100.0).round().clamp(1.0, 100.0) as u8;
+        let resolved_delay = if armed || detonation_left.is_some() {
+            0
+        } else {
+            deadly_delay
+        };
+        Some(Self {
+            view: MineSnapshot {
+                owner,
+                position,
+                angle_deg: norm_angle,
+                settled,
+                opacity: f64::from(alpha) / 100.0,
+                deadly_delay: resolved_delay,
+                armed: armed || detonation_left.is_some(),
+                detonation_left,
+                trigger_radius: radius,
+            },
+            step: Point::new(0.0, 0.0),
+            alpha,
+            probe_offsets,
+        })
+    }
+
     /// Returns false when the mine must be replaced with fragments.
     pub(super) fn advance(&mut self, maze: &Maze, tanks: &[Tank]) -> bool {
         let mine = &mut self.view;

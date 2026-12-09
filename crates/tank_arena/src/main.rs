@@ -22,7 +22,7 @@ SUBCOMMANDS:
   rules [--json]              Print authoritative machine-readable 4399 physics & weapon rules JSON
 
 OPTIONS:
-  --bot <SPEC>                Repeatable (2..=16): `laika` | `master` | `sniper` | `rusher` | `trapper` | `dummy` | `cmd:<COMMAND>`
+  --bot <SPEC>                Repeatable (2..=8): `laika` | `master` | `sniper` | `rusher` | `trapper` | `dummy` | `cmd:<COMMAND>`
   --name <NAME>               Repeatable display name per slot (defaults to Laika1/Bot1/etc.)
   --seed <u64>                Initial RNG seed (default: 4399; round r uses seed + r)
   --rounds <usize>            Number of rounds to run (default: 1)
@@ -39,7 +39,7 @@ OPTIONS:
   --team-2v2                  Enable 2v2 team mode (requires 4 bots: slots 0&1 Red vs slots 2&3 Blue)
   --teams <T0,T1,...>         Arbitrary custom team IDs per slot (e.g. 0,1,1 for 1v2; 0,0,1,1,1 for 2v3; 0,0,1,1,2,2 for 2v2v2)
   --spawn-crate-at-start      Attempt to spawn one crate at tick 0 of each round
-  --replay <PATH>             Save .ttrep v1 replay (round 1 if --rounds 1, else most action-packed round)
+  --replay <PATH>             Save .ttrep v2 replay (round 1 if --rounds 1, else most action-packed round)
   --telemetry <PATH>          Write full JSON TelemetryReport to file
   --json                      Print concise JSON telemetry summary to stdout
   -h, --help                  Show this help message"

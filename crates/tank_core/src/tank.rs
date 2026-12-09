@@ -427,6 +427,7 @@ impl Tank {
         mines_left: u32,
         equipment: Equipment,
         missile_launched: bool,
+        trigger_latched: bool,
     ) -> Self {
         let mut tank = Self::new(id, pose, scale);
         tank.alive = alive;
@@ -434,6 +435,7 @@ impl Tank {
         tank.mines_left = mines_left;
         tank.equipment = equipment;
         tank.missile_launched = missile_launched;
+        tank.trigger_pressed = trigger_latched;
         tank
     }
 
@@ -513,6 +515,10 @@ impl Tank {
 
     pub const fn weapon(&self) -> WeaponKind {
         self.weapon
+    }
+
+    pub const fn trigger_pressed(&self) -> bool {
+        self.trigger_pressed
     }
 
     pub(crate) fn set_weapon(&mut self, weapon: WeaponKind) {
@@ -760,15 +766,18 @@ impl Tank {
         let dx = target.x - self.pose.position.x;
         let dy = target.y - self.pose.position.y;
         let delta_len = crate::det_math::hypot(dx, dy);
-        let aim_deg = if delta_len > 1e-6 {
-            crate::det_math::atan2(dy, dx).to_degrees() + 90.0
+        // 原版 gameTank.as:477-494：dx==0 && dy==0 时 aimAngle = +pi/2 => _rotation = 180.0°。
+        let aim_deg = if dx == 0.0 && dy == 0.0 {
+            180.0
         } else {
-            self.pose.angle_deg
+            crate::det_math::atan2(dy, dx).to_degrees() + 90.0
         };
+        // 原版 gameTank.as:505-511：经典鼠标模式下仅由距离 > 60 决定前进，不叠加键盘前后键。
         let mut mouse_input = input;
         mouse_input.left = false;
         mouse_input.right = false;
-        mouse_input.forward = delta_len > CLASSIC_MOUSE_DEADZONE || input.forward;
+        mouse_input.forward = delta_len > CLASSIC_MOUSE_DEADZONE;
+        mouse_input.backward = false;
         self.advance_motion_inner(
             maze,
             mouse_input,

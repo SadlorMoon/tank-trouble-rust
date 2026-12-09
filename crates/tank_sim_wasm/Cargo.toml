@@ -11,3 +11,7 @@ crate-type = ["cdylib", "rlib"]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tank_core = { path = "../tank_core" }
+
+[dev-dependencies]
+tank_ai = { path = "../tank_ai" }
+tank_arena = { path = "../tank_arena" }

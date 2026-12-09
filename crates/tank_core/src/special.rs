@@ -722,6 +722,7 @@ impl SpecialWeapons {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn add_sim_projectile(
         &mut self,
         kind: ProjectileKind,
@@ -731,32 +732,72 @@ impl SpecialWeapons {
         angle_deg: f64,
         homing_active: bool,
         homing_target: Option<TankId>,
+        ticks_left_opt: Option<u32>,
+        opacity: f64,
     ) {
-        let (mode, ticks_left) = match kind {
-            ProjectileKind::FragBomb => (FlightMode::Frag { detonated: false }, FRAGLIFETIME),
-            ProjectileKind::Fragment => (
-                FlightMode::Fragment {
-                    fade: None,
-                    rotation: angle_deg,
-                    spin: 0.0,
-                },
-                FRAGLIFETIME,
+        let (mode, ticks_left, deadly) = match kind {
+            ProjectileKind::FragBomb => (
+                FlightMode::Frag { detonated: false },
+                ticks_left_opt.unwrap_or(FRAGLIFETIME).clamp(1, FRAGLIFETIME),
+                FRAGDEADLY,
             ),
-            ProjectileKind::Gatling => (FlightMode::Gatling, GATLINGLIFETIME),
+            ProjectileKind::Fragment => {
+                let fade = if opacity.is_finite() && opacity < 1.0 {
+                    Some(
+                        (opacity.clamp(0.0, 1.0) * f64::from(FRAGMENT_FADE_TICKS))
+                            .round()
+                            .clamp(1.0, f64::from(FRAGMENT_FADE_TICKS)) as u32,
+                    )
+                } else {
+                    None
+                };
+                (
+                    FlightMode::Fragment {
+                        fade,
+                        rotation: angle_deg,
+                        spin: 0.0,
+                    },
+                    ticks_left_opt.unwrap_or(0),
+                    0,
+                )
+            }
+            ProjectileKind::Gatling => {
+                let rem = ticks_left_opt
+                    .unwrap_or(GATLINGLIFETIME)
+                    .clamp(1, GATLINGLIFETIME);
+                let elapsed = GATLINGLIFETIME.saturating_sub(rem);
+                (
+                    FlightMode::Gatling,
+                    rem,
+                    GATLINGDEADLY.saturating_sub(elapsed),
+                )
+            }
             ProjectileKind::Homing => {
+                let rem = ticks_left_opt
+                    .unwrap_or(HOMINGLIFETIME)
+                    .clamp(1, HOMINGLIFETIME);
                 let phase = if homing_active {
                     HomingPhase::Seeking(homing_target)
                 } else {
-                    HomingPhase::Blind(HOMINGSTARTUPTIME / 2)
+                    let elapsed = HOMINGLIFETIME.saturating_sub(rem);
+                    let blind_left = if ticks_left_opt.is_some() {
+                        HOMINGSTARTUPTIME.saturating_sub(elapsed).max(1)
+                    } else {
+                        HOMINGSTARTUPTIME / 2
+                    };
+                    HomingPhase::Blind(blind_left)
                 };
-                (FlightMode::Homing(phase), HOMINGLIFETIME)
+                (FlightMode::Homing(phase), rem, HOMINGDEADLY)
             }
             ProjectileKind::RcMissile => (
                 FlightMode::Remote {
                     angle_deg,
                     cancelled: false,
                 },
-                REMOTELIFETIME,
+                ticks_left_opt
+                    .unwrap_or(REMOTELIFETIME)
+                    .clamp(1, REMOTELIFETIME),
+                REMOTEDEADLY,
             ),
         };
         let substeps = mode.substeps() as f64;
@@ -765,11 +806,125 @@ impl SpecialWeapons {
             position,
             step: Point::new(velocity.x / substeps, velocity.y / substeps),
             ticks_left,
-            deadly: 0,
+            deadly,
             mode,
             homing_cache: None,
             from_mine: TransientFlag(false),
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_sim_mine(
+        &mut self,
+        owner: TankId,
+        position: Point,
+        angle_deg: f64,
+        settled: bool,
+        opacity: f64,
+        deadly_delay: u32,
+        armed: bool,
+        detonation_left: Option<u32>,
+        trigger_radius: f64,
+        maze: &Maze,
+    ) {
+        if owner >= self.tank_count {
+            return;
+        }
+        if let Some(mine) = Mine::from_sim(
+            owner,
+            position,
+            angle_deg,
+            settled,
+            opacity,
+            deadly_delay,
+            armed,
+            detonation_left,
+            trigger_radius,
+            maze,
+        ) {
+            self.mines.push(mine);
+        }
+    }
+
+    pub(crate) fn add_sim_laser(&mut self, owner: TankId, points: Vec<Point>, scale: f64) {
+        if owner >= self.tank_count || points.len() < 2 {
+            return;
+        }
+        let tip = points[points.len() - 1];
+        let prev = points[points.len() - 2];
+        let dx = tip.x - prev.x;
+        let dy = tip.y - prev.y;
+        let len = crate::det_math::hypot(dx, dy);
+        if !len.is_finite() || len <= 1e-12 {
+            return;
+        }
+        let step_len = LASERSPEED * (scale / 50.0) / LASERHITCHECKINTERVALS as f64;
+        let step = Point::new(dx / len * step_len, dy / len * step_len);
+        let ticks_drawn = (points.len() / LASERHITCHECKINTERVALS) as u32;
+        let active_ticks = LASERLIFETIME.saturating_sub(ticks_drawn);
+        self.lasers.push(Laser {
+            owner,
+            position: tip,
+            step,
+            active_ticks,
+            deadly: 0,
+            points,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_sim_death_ray(
+        &mut self,
+        owner: TankId,
+        origin: Point,
+        angle_deg: f64,
+        charging: bool,
+        phase_tick: u32,
+        maze: &Maze,
+        tanks: &[Tank],
+    ) {
+        if owner >= self.tank_count {
+            return;
+        }
+        self.death_rays.push(DeathRay::from_sim(
+            owner, origin, angle_deg, charging, phase_tick, maze, tanks,
+        ));
+    }
+
+    pub(crate) fn set_sim_gatling(
+        &mut self,
+        owner: TankId,
+        active: bool,
+        spinning: bool,
+        warmup_left: u32,
+        shots_left: u32,
+    ) {
+        if owner >= self.tank_count || !active {
+            return;
+        }
+        if !spinning {
+            self.gatling[owner] = Some(Gatling {
+                warmup: GATLINGSPINSPEED,
+                counter: 0,
+                remaining: 0,
+                cooldown: Some(GATLING_SPINDOWN / 2),
+            });
+        } else {
+            self.gatling[owner] = Some(Gatling {
+                warmup: GATLINGSPINSPEED.saturating_sub(warmup_left),
+                counter: 0,
+                remaining: shots_left.min(GATLINGBULLETS),
+                cooldown: None,
+            });
+        }
+    }
+
+    pub(crate) fn projectile_ticks_left(&self) -> Vec<u32> {
+        self.flights
+            .iter()
+            .filter(|flight| !matches!(flight.mode, FlightMode::Frag { detonated: true }))
+            .map(|flight| flight.ticks_left)
+            .collect()
     }
 
     pub(crate) fn refresh_aimers_for_sim(&mut self, maze: &Maze, tanks: &[Tank]) {

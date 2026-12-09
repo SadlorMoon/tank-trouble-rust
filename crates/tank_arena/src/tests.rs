@@ -515,7 +515,9 @@ fn rules_json_is_valid_and_matches_tank_core_constants() {
     let raw = tank_core::rules::rules_json();
     let val: serde_json::Value = serde_json::from_str(&raw).expect("rules_json must be valid JSON");
     assert_eq!(val["tick_hz"], 25);
-    assert_eq!(val["max_tanks"], tank_core::MAX_TANKS);
+    assert_eq!(val["max_tanks"], tank_core::MAX_PLAYABLE_TANKS);
+    assert_eq!(val["round"]["friendly_fire_enabled"], true);
+    assert_eq!(val["round"]["friendly_fire_immune_in_team_mode"], false);
     assert_eq!(
         val["tank"]["forward_speed_units"],
         tank_core::tank::FORWARD_SPEED
@@ -536,4 +538,122 @@ fn rules_json_is_valid_and_matches_tank_core_constants() {
     assert_eq!(val["weapons"]["laser"]["aimer_multi_bounce"], true);
     assert_eq!(val["input_model"]["mouse_allowed_for_bots"], false);
     assert_eq!(val["input_model"]["reaction_delay_ticks"], 0);
+}
+
+#[test]
+fn arena_exports_ttrep_v2_preserving_start_loadouts_and_enforces_8p_cap() {
+    // 1. Reject > 8 bots
+    let too_many = ArenaConfig {
+        bots: vec![BotSpec::Dummy; 9],
+        rounds: 1,
+        max_ticks: 5,
+        ..ArenaConfig::default()
+    };
+    assert!(
+        run_arena(&too_many).is_err(),
+        "arena must enforce 8-player cap"
+    );
+
+    // 2. Preserve start_equips, start_weapons, custom teams in .ttrep v2 initial_state
+    let cfg = ArenaConfig {
+        bots: vec![BotSpec::Dummy, BotSpec::Dummy, BotSpec::Dummy],
+        seed: 4399,
+        rounds: 1,
+        max_ticks: 10,
+        start_equips: vec![(0, Some(EquipmentKind::Shield))],
+        start_weapons: vec![(1, WeaponKind::Laser)],
+        teams: Some(vec![0, 1, 1]),
+        ..ArenaConfig::default()
+    };
+    let res = run_arena(&cfg).expect("arena v2 run");
+    assert!(
+        res.replay.initial_state.is_some(),
+        "arena replay must export v2 initial_state"
+    );
+    let encoded = res.replay.encode().expect("encode arena v2 replay");
+    let decoded = TtrepReplay::decode(&encoded).expect("decode arena v2 replay");
+    let rebuilt = decoded.build_battle().expect("rebuild battle from arena v2");
+    assert_eq!(rebuilt.tanks()[1].weapon(), WeaponKind::Laser);
+    assert_eq!(rebuilt.tanks()[0].equipment(), Some(EquipmentKind::Shield));
+    assert_eq!(rebuilt.team_of(0), Some(0));
+    assert_eq!(rebuilt.team_of(1), Some(1));
+    assert_eq!(rebuilt.team_of(2), Some(1));
+}
+
+#[test]
+fn subprocess_bot_untagged_skip_stale_does_not_deadlock_and_round_mismatch_is_discarded() {
+    // 1. Legacy untagged bot that stalls once on tick 0, then drops queued frames and only answers latest.
+    // Previously `pending_late_replies` caused a permanent timeout cascade (281/300 timeouts).
+    let py_untagged = concat!(
+        "import sys, json, time\n",
+        "for line in sys.stdin:\n",
+        "    obs = json.loads(line)\n",
+        "    if obs.get('type') == 'end': break\n",
+        "    if obs['tick'] == 0:\n",
+        "        time.sleep(0.08)\n",
+        "        continue\n",
+        "    print(json.dumps({'forward': True}), flush=True)\n"
+    );
+    let untagged_path = temp_test_path("untagged_skip_stale.py");
+    fs::write(&untagged_path, py_untagged).expect("write untagged bot");
+    let untagged_cmd = format!("python -u \"{}\"", untagged_path.display());
+
+    let mut bot =
+        SubprocessBot::spawn(&untagged_cmd, Duration::from_millis(40)).expect("spawn untagged");
+    let mut battle = Battle::new_random_round_with_options(
+        2,
+        BattleSettings::default().with_crates(Default::default()),
+        Some(MazeOptions {
+            width: 4,
+            height: 4,
+            open_dead_ends: false,
+        }),
+        101,
+    )
+    .unwrap();
+
+    for _ in 0..15 {
+        let snap = battle.snapshot();
+        let obs = build_tick_observation(&battle, &snap, 0, Some(1), 5);
+        let _ = bot.step(&obs);
+        battle
+            .step(&[TankInput::default(), TankInput::default()])
+            .unwrap();
+    }
+    assert!(
+        bot.timeouts() <= 3,
+        "untagged skip-stale bot must recover immediately instead of permanent timeout cascade (got {} timeouts in 15 ticks)",
+        bot.timeouts()
+    );
+    bot.shutdown();
+    let _ = fs::remove_file(&untagged_path);
+
+    // 2. Cross-round reply filtering: bot echoes a stale round=1 tick=999 reply before round=2 tick=0 reply.
+    let py_cross_round = concat!(
+        "import sys, json\n",
+        "for line in sys.stdin:\n",
+        "    obs = json.loads(line)\n",
+        "    if obs.get('type') == 'end': break\n",
+        "    if obs['round'] == 2 and obs['tick'] == 0:\n",
+        "        print(json.dumps({'round': 1, 'tick': 999, 'forward': True}), flush=True)\n",
+        "        print(json.dumps({'round': 2, 'tick': 0, 'right': True}), flush=True)\n",
+        "    else:\n",
+        "        print(json.dumps({'round': obs['round'], 'tick': obs['tick']}), flush=True)\n"
+    );
+    let round_path = temp_test_path("cross_round_echo.py");
+    fs::write(&round_path, py_cross_round).expect("write cross round bot");
+    let round_cmd = format!("python -u \"{}\"", round_path.display());
+
+    let mut rbot =
+        SubprocessBot::spawn(&round_cmd, Duration::from_millis(500)).expect("spawn round bot");
+    let snap = battle.snapshot();
+    let mut obs_r2 = build_tick_observation(&battle, &snap, 0, Some(2), 5);
+    obs_r2.tick = 0;
+    let inp = rbot.step(&obs_r2);
+    assert!(
+        inp.right && !inp.forward,
+        "stale round=1 tick=999 reply must be discarded in favor of round=2 tick=0 (got {inp:?})"
+    );
+    rbot.shutdown();
+    let _ = fs::remove_file(&round_path);
 }

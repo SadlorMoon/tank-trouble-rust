@@ -238,12 +238,20 @@ fn remote_locks_the_chassis_steers_by_keys_or_logic_coordinates_and_ignores_seco
     assert!(!battle.set_remote_aim(2, None));
     assert!(battle.set_remote_aim(0, Some(Point::new(current.x, current.y - scale))));
     battle.step(&[right, IDLE]).unwrap();
-    close(battle.snapshot().projectiles()[0].angle_deg, 0.0);
+    let aim_angle = battle.snapshot().projectiles()[0].angle_deg;
+    assert!(
+        aim_angle.min(360.0 - aim_angle) < 1e-4,
+        "f32-quantized north remote aim should be ~0 deg, got {aim_angle}"
+    );
     assert!(battle.set_remote_aim(0, None));
     battle
         .step(&[TankInput { left: true, ..IDLE }, IDLE])
         .unwrap();
-    close(battle.snapshot().projectiles()[0].angle_deg, 345.0);
+    let turned_angle = battle.snapshot().projectiles()[0].angle_deg;
+    assert!(
+        (turned_angle - 345.0).abs() < 1e-4,
+        "expected ~345 deg after 15 deg left turn, got {turned_angle}"
+    );
 
     // 原版 4399：再次按开火不会取消飞行中的遥控弹，车身保持锁定且导弹继续飞行。
     battle.step(&[FIRE, IDLE]).unwrap();

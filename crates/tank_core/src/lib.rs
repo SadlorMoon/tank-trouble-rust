@@ -22,7 +22,9 @@ pub mod weapon;
 
 pub use battle::{Battle, BattleError, Hit, KillWeapon, RoundPhase, SimEvent, TickReport};
 pub use bullet::Bullet;
-pub use config::{BattleOptions, BattleSettings, CrateSettings, MazeOptions, MAX_TANKS};
+pub use config::{
+    BattleOptions, BattleSettings, CrateSettings, MazeOptions, MAX_PLAYABLE_TANKS, MAX_TANKS,
+};
 pub use math::Point;
 pub use maze::{
     Cell, DeadEndPenalties, DistanceField, Maze, MazeError, WallHitQuery, WallSegment,

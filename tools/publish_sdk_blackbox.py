@@ -5,19 +5,22 @@ orphan `sdk-blackbox` branch (for external players and independent AI agents).
 Contents exported:
   - README.md
   - .gitignore
-  - bin/tank_arena.exe         (black-box 25Hz engine + 5 built-in opponents: laika/master/sniper/rusher/trapper)
-  - bin/tank_viewer.exe        (optional GUI .ttrep replay viewer)
+  - bin/tank_arena.exe         (black-box 25Hz engine + built-in Laika & Dummy benchmark opponents)
+  - sdk/sim.wasm               (zero-cheat lookahead physics simulator compiled from tank_core)
+  - sdk/sim_client.py          (optional Python wasmtime wrapper for sdk/sim.wasm)
   - docs/BOT_SDK_4399.md       (pure black-box Protocol v1 + 4399 physics manual)
+  - docs/rules.json            (machine-readable authoritative 4399 physics & weapon rules)
   - templates/python/starter_bot.py
   - templates/rust/{Cargo.toml, src/protocol.rs, src/main.rs}  (100% standalone crate)
   - templates/cpp/starter_bot.cpp
-  - tools/{eval_gauntlet.py, weapon_drills.py, eval_4399_bot.py, cricket_tournament.py}
+  - tools/{_common.py, eval_4399_bot.py, weapon_drills.py, cricket_tournament.py}
 """
 
 from __future__ import annotations
 
 import argparse
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -26,7 +29,7 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
 
 欢迎来到 **Tank Trouble（坦克动荡 · 纯正 4399 v4.0）官方黑盒 Bot 开发与训练环境**。
 
-本分支仅提供**黑盒无头对战引擎、5 大内置黑盒对手、三语起步模板与自动化评测工具**，任何语言（Rust / C++ / Go / Python / RL 等）只要能读写标准输入/输出（UTF-8 JSON-Lines）即可接入对战。
+本分支仅提供**黑盒无头对战引擎、零作弊物理推演模拟器（`sdk/sim.wasm`）、机器可读规则表（`docs/rules.json`）、内置原版 Laika 基准对手与三语起步模板**，任何语言（Rust / C++ / Go / Python / RL 等）只要能读写标准输入/输出（UTF-8 JSON-Lines）即可接入对战。
 
 ---
 
@@ -35,61 +38,58 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
 ```text
 .
 ├── bin/
-│   ├── tank_arena.exe          # 25Hz 黑盒无头竞技场（内置 5 大黑盒对手）
-│   └── tank_viewer.exe         # .ttrep 录像可视化播放器（--replay <path>）
+│   └── tank_arena.exe          # 25Hz 黑盒无头竞技场（导出 .ttrep v2 回放，内置 Laika 基准）
+├── sdk/
+│   ├── sim.wasm                # 零作弊前瞻物理推演模拟器（C-ABI WASM）
+│   └── sim_client.py           # 可选 Python wasmtime 封装
 ├── docs/
-│   └── BOT_SDK_4399.md         # 完整 Protocol v1 协议字典与 4399 物理手册
+│   ├── BOT_SDK_4399.md         # Protocol v1 协议字典与 4399 物理手册
+│   └── rules.json              # 权威物理与武器常数（由 tank_arena rules --json 自动导出）
 ├── templates/
-│   ├── rust/                   # 独立 Rust 模板工程（< 0.1 ms/tick，最高性能推荐）
-│   ├── python/starter_bot.py   # 零依赖 Python 3 起步模板
+│   ├── rust/                   # 独立 Rust 模板工程（< 0.1 ms/tick，回显 round/tick）
+│   ├── python/starter_bot.py   # 零依赖 Python 3 起步模板（回显 round/tick）
 │   └── cpp/starter_bot.cpp     # 零依赖 C++17 起步模板
 └── tools/
-    ├── eval_gauntlet.py        # 5 大对手多核并行镜像考场 + 死因剖析 + 最惨败局导出
-    ├── weapon_drills.py        # 10 种原版武器/装备专项体检
-    ├── eval_4399_bot.py        # 单对手镜像批量评测
+    ├── eval_4399_bot.py        # 单对手镜像批量评测（默认对战 laika）
+    ├── weapon_drills.py        # 原版武器/装备专项体检
     └── cricket_tournament.py   # 多 Bot 循环赛与混战锦标赛
 ```
 
 ---
 
-## 内置 5 大黑盒对手（直接作为 `--bot` 参数使用）
+## 内置基准对手（直接作为 `--bot` 参数使用）
 
-| 参数名 | 对手风格 | 说明 |
-| :--- | :--- | :--- |
-| `laika` | 原版 4399 AI | 经典原生闪电反应与寻路 AI |
-| `master` | 全武器大师（S 级） | 10 武器全精通，控距与保盾博弈全面 |
-| `sniper` | 折射狙击手 | 擅长墙面二次反弹与远程几何狙击 |
-| `rusher` | 狂暴突击手 | 高压贴脸逼近与近战爆发压制 |
-| `trapper` | 诡雷控场师 | 擅长路口布雷、诱杀与卡位拉扯 |
-| `dummy` | 静止靶机 | 调试开火与武器机制专用 |
+| 参数名 | 说明 |
+| :--- | :--- |
+| `laika` | 原版 4399 基准 AI（公平视野，无透视） |
+| `dummy` | 静止靶机（调试开火、反弹与武器机制专用） |
+
+> 注：本 SDK 对局人数上限为 **8 人**，所有武器均遵循**全友伤**规则，Bot 使用 5 键输入且 0 帧延迟。
 
 ---
 
 ## 30 秒快速开始
 
-### 1. 直接让模板 Bot 与内置对手开打
+### 1. 导出权威规则表 & 让模板 Bot 与 Laika 开打
 ```bash
-# 查看完整引擎 CLI 参数（支持 2~16 人混战、2v2、--teams 任意编队、--brawl-shield 护盾乱斗、--maze、--replay 等）
+# 查看完整引擎 CLI 参数（支持 2~8 人混战、--teams 任意编队、--brawl-crates 多刷道具、--maze、--replay 等）
 ./bin/tank_arena.exe --help
 
-# Python 模板 vs Laika（5 局）
-./bin/tank_arena.exe --bot "cmd:python templates/python/starter_bot.py" --bot laika --rounds 5
+# 查看机器可读权威规则 JSON（与 docs/rules.json 一致）
+./bin/tank_arena.exe rules --json
 
-# 4 人自由混战示例（自定义 Bot vs Master + Sniper + Rusher）
+# Python 模板 vs Laika（5 局，导出 .ttrep v2 回放）
+./bin/tank_arena.exe --bot "cmd:python templates/python/starter_bot.py" --bot laika --rounds 5 --replay logs/match.ttrep
+
+# 4 人多刷道具混战示例
 ./bin/tank_arena.exe \\
   --bot "cmd:python templates/python/starter_bot.py" \\
-  --bot master --bot sniper --bot rusher \\
-  --spread-spawns --maze 10x7 --rounds 3 --replay logs/ffa.ttrep
+  --bot laika --bot laika --bot laika \\
+  --brawl-crates --spread-spawns --maze 10x7 --rounds 3 --replay logs/brawl.ttrep
 
-# 2v2 团队战示例（0&1 红队 vs 2&3 蓝队）
+# 任意自定义多人编队示例（支持 1v2 / 2v2 / 2v3 / 2v2v2 / 4v4 等，每槽指定队伍号，全友伤！）
 ./bin/tank_arena.exe \\
-  --bot "cmd:python templates/python/starter_bot.py" --bot laika \\
-  --bot master --bot sniper \\
-  --team-2v2 --spread-spawns --maze 10x7 --rounds 3
-
-# 任意自定义多人编队示例（支持 1v2 / 1v3 / 2v3 / 2v2v2 / 4v4 等，每槽指定队伍号！）
-./bin/tank_arena.exe \\
-  --bot "cmd:python templates/python/starter_bot.py" --bot master --bot sniper \\
+  --bot "cmd:python templates/python/starter_bot.py" --bot laika --bot laika \\
   --teams 0,1,1 --spread-spawns --maze 10x7 --rounds 3
 ```
 
@@ -98,25 +98,20 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
 cd templates/rust
 cargo build --release
 cd ../..
-./bin/tank_arena.exe --bot "cmd:templates/rust/target/release/my_4399_bot.exe" --bot master --rounds 5
+./bin/tank_arena.exe --bot "cmd:templates/rust/target/release/my_4399_bot.exe" --bot laika --rounds 5
 ```
 
-### 3. 运行 10 项武器体检 & 5 大对手并行考场
+### 3. 运行武器体检与镜像评测
 ```bash
-# 10 种武器专项体检
+# 原版武器专项体检
 python tools/weapon_drills.py --bot "python templates/python/starter_bot.py"
 
-# 并行挑战全部 5 大内置黑盒对手（自动换边镜像 + 死因剖析 + 导出最惨败局回放）
-python tools/eval_gauntlet.py --bot "python templates/python/starter_bot.py" --seeds 6 --workers 4 --json-out logs/gauntlet.json --save-worst-replay logs/worst.ttrep
-
-# 护盾道具乱斗考场（全向 2 次护盾）
-python tools/eval_gauntlet.py --bot "python templates/python/starter_bot.py" --seeds 6 --brawl-shield
-
-# 用可视化播放器回放任意 .ttrep 录像
-./bin/tank_viewer.exe --replay logs/worst.ttrep
+# 对战 Laika 自动换边镜像批量评测
+python tools/eval_4399_bot.py --bot "python templates/python/starter_bot.py" --opponent laika --seeds 6
 ```
 
-详细通信协议、坐标系、上升沿开火铁律与 10 武器参数请阅读：`docs/BOT_SDK_4399.md`。
+导出的 `.ttrep` v2 回放可直接拖入网页版或桌面版「回放」界面播放与逐帧检视。
+详细通信协议、坐标系、全友伤规则与 `sdk/sim.wasm` 推演边界请阅读：`docs/BOT_SDK_4399.md`。
 """
 
 SDK_GITIGNORE = """target/
@@ -251,6 +246,8 @@ pub struct MeObs {
     pub live_bullets: usize,
     pub max_bullets: usize,
     pub control_locked: bool,
+    #[serde(default)]
+    pub trigger_latched: bool,
     pub tank_scale: f64,
     pub gatling: GatlingObs,
     pub equipment: Option<TankEquipmentObs>,
@@ -284,6 +281,8 @@ pub struct BulletObs {
     pub y: f64,
     pub vx: f64,
     pub vy: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticks_left: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -298,6 +297,8 @@ pub struct ProjectileObs {
     pub locked: bool,
     pub target: Option<TankId>,
     pub armed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticks_left: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -330,10 +331,22 @@ pub struct MineObs {
     pub owner: TankId,
     pub x: f64,
     pub y: f64,
+    #[serde(default)]
+    pub angle: f64,
+    #[serde(default = "default_true_mine")]
+    pub settled: bool,
     pub opacity: f64,
+    #[serde(default)]
+    pub deadly_delay: u32,
     pub armed: bool,
     pub countdown: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detonation_left: Option<u32>,
     pub trigger_radius: f64,
+}
+
+fn default_true_mine() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -364,6 +377,10 @@ pub struct TickObservation {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotAction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick: Option<u64>,
     #[serde(default)]
     pub forward: bool,
     #[serde(default)]
@@ -488,7 +505,7 @@ def audit_no_source_leakage(out_dir: Path) -> None:
         "BEGIN OPENSSH " + "PRIVATE KEY",
     ]
     for f in out_dir.rglob("*"):
-        if not f.is_file() or f.suffix.lower() in (".exe", ".bin", ".png", ".ttrep"):
+        if not f.is_file() or f.suffix.lower() in (".exe", ".wasm", ".bin", ".png", ".ttrep"):
             continue
         txt = f.read_text(encoding="utf-8", errors="ignore")
         for tok in forbidden_tokens:
@@ -506,27 +523,45 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
 
     arena_exe = root / "target" / "release" / "tank_arena.exe"
-    viewer_exe = root / "target" / "release" / "tank_desktop.exe"
+    sim_wasm = root / "sdk" / "sim.wasm"
+    sim_client = root / "sdk" / "sim_client.py"
     if not arena_exe.is_file():
         print(f"error: missing {arena_exe} — build tank_arena release first", file=sys.stderr)
         return 1
+    if not sim_wasm.is_file():
+        print(f"error: missing {sim_wasm} — build tank_sim_wasm release first", file=sys.stderr)
+        return 1
 
-    # 1. Binaries
+    # 1. Binaries & zero-cheat physics simulator (no obsolete tank_viewer.exe)
     (out / "bin").mkdir(parents=True, exist_ok=True)
     shutil.copy2(arena_exe, out / "bin" / "tank_arena.exe")
-    if viewer_exe.is_file():
-        shutil.copy2(viewer_exe, out / "bin" / "tank_viewer.exe")
+    old_viewer = out / "bin" / "tank_viewer.exe"
+    if old_viewer.exists():
+        old_viewer.unlink()
 
-    # 2. Docs & README
+    (out / "sdk").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(sim_wasm, out / "sdk" / "sim.wasm")
+    if sim_client.is_file():
+        shutil.copy2(sim_client, out / "sdk" / "sim_client.py")
+
+    # 2. Docs, authoritative rules.json & README
     (out / "README.md").write_text(SDK_README.strip() + "\n", encoding="utf-8")
     (out / ".gitignore").write_text(SDK_GITIGNORE, encoding="utf-8")
     (out / "docs").mkdir(parents=True, exist_ok=True)
     raw_doc = (root / "docs" / "BOT_SDK_4399_指南.md").read_text(encoding="utf-8")
     (out / "docs" / "BOT_SDK_4399.md").write_text(sanitize_blackbox_doc(raw_doc), encoding="utf-8")
+    rules_proc = subprocess.run(
+        [str(arena_exe), "rules", "--json"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    (out / "docs" / "rules.json").write_text(rules_proc.stdout.strip() + "\n", encoding="utf-8")
 
-    # 3. Standalone templates (Python, Rust, C++)
+    # 3. Standalone templates (Python, Rust, C++ — echoing round & tick)
     (out / "templates" / "python").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(root / "bots" / "starter_4399_bot.py", out / "templates" / "python" / "starter_bot.py")
+    py_template = root / "mods" / "_templates" / "bot_template" / "bot.py"
+    shutil.copy2(py_template, out / "templates" / "python" / "starter_bot.py")
 
     (out / "templates" / "rust" / "src").mkdir(parents=True, exist_ok=True)
     (out / "templates" / "rust" / "Cargo.toml").write_text(RUST_CARGO_TOML, encoding="utf-8")
@@ -537,9 +572,9 @@ def main() -> int:
     (out / "templates" / "cpp").mkdir(parents=True, exist_ok=True)
     (out / "templates" / "cpp" / "starter_bot.cpp").write_text(CPP_STARTER, encoding="utf-8")
 
-    # 4. Evaluation tools (all auto-detect bin/tank_arena.exe & built-in bots; sanitize help strings)
+    # 4. Evaluation tools (single-Laika benchmark baseline)
     (out / "tools").mkdir(parents=True, exist_ok=True)
-    for tool_name in ("_common.py", "eval_gauntlet.py", "weapon_drills.py", "eval_4399_bot.py", "cricket_tournament.py"):
+    for tool_name in ("_common.py", "weapon_drills.py", "eval_4399_bot.py", "cricket_tournament.py"):
         raw_tool = (root / "tools" / "benchmarks" / tool_name).read_text(encoding="utf-8")
         cleaned_tool = sanitize_blackbox_doc(raw_tool)
         (out / "tools" / tool_name).write_text(cleaned_tool, encoding="utf-8")

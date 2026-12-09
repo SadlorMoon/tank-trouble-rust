@@ -165,6 +165,8 @@ pub struct MeObs {
     pub live_bullets: usize,
     pub max_bullets: usize,
     pub control_locked: bool,
+    #[serde(default)]
+    pub trigger_latched: bool,
     pub tank_scale: f64,
     pub gatling: GatlingObs,
     pub equipment: Option<TankEquipmentObs>,
@@ -214,6 +216,8 @@ pub struct ProjectileObs {
     pub locked: bool,
     pub target: Option<TankId>,
     pub armed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticks_left: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -246,10 +250,22 @@ pub struct MineObs {
     pub owner: TankId,
     pub x: f64,
     pub y: f64,
+    #[serde(default)]
+    pub angle: f64,
+    #[serde(default = "default_true_mine")]
+    pub settled: bool,
     pub opacity: f64,
+    #[serde(default)]
+    pub deadly_delay: u32,
     pub armed: bool,
     pub countdown: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detonation_left: Option<u32>,
     pub trigger_radius: f64,
+}
+
+fn default_true_mine() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -298,6 +314,8 @@ impl EndMessage {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotAction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tick: Option<u64>,
     #[serde(default, alias = "f")]
@@ -538,6 +556,10 @@ pub fn build_tick_observation(
             live_bullets: t.live_bullets,
             max_bullets,
             control_locked: t.control_locked,
+            trigger_latched: battle
+                .tanks()
+                .get(my_id)
+                .map_or(false, |tank| tank.trigger_pressed()),
             tank_scale: t.tank_scale,
             gatling: build_gatling_obs(battle, my_id, t.weapon),
             equipment: equipment_for_tank(&visible, my_id),
@@ -560,6 +582,7 @@ pub fn build_tick_observation(
             live_bullets: 0,
             max_bullets,
             control_locked: false,
+            trigger_latched: false,
             tank_scale: 0.0,
             gatling: GatlingObs::default(),
             equipment: None,
@@ -585,10 +608,12 @@ pub fn build_tick_observation(
         })
         .collect();
 
+    let raw_proj_ticks = battle.projectile_ticks_left();
     let projectiles = visible
         .projectiles()
         .iter()
-        .map(|p| {
+        .enumerate()
+        .map(|(idx, p)| {
             let (kind, armed) = match p.kind {
                 ProjectileKind::FragBomb => ("frag", true),
                 ProjectileKind::Fragment => ("fragment", p.opacity >= 1.0),
@@ -607,6 +632,7 @@ pub fn build_tick_observation(
                 locked: p.homing_active,
                 target: p.homing_target,
                 armed,
+                ticks_left: raw_proj_ticks.get(idx).copied(),
             }
         })
         .collect();
@@ -670,9 +696,13 @@ pub fn build_tick_observation(
             owner: m.owner,
             x: m.position.x,
             y: m.position.y,
+            angle: m.angle_deg,
+            settled: m.settled,
             opacity: m.opacity,
+            deadly_delay: m.deadly_delay,
             armed: m.armed,
             countdown: m.detonation_left.is_some(),
+            detonation_left: m.detonation_left,
             trigger_radius: m.trigger_radius,
         })
         .collect();

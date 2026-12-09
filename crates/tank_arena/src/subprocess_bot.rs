@@ -235,7 +235,6 @@ pub struct SubprocessBot {
     total_latency_us: u64,
     max_latency_us: u64,
     last_thought: Option<String>,
-    pending_late_replies: u32,
     alive: bool,
 }
 
@@ -306,7 +305,6 @@ impl SubprocessBot {
             total_latency_us: 0,
             max_latency_us: 0,
             last_thought: None,
-            pending_late_replies: 0,
             alive: true,
         })
     }
@@ -393,23 +391,24 @@ impl SubprocessBot {
             total_latency_us: 0,
             max_latency_us: 0,
             last_thought: None,
-            pending_late_replies: 0,
             alive: true,
         })
     }
 
     /// Sends one `TickObservation` JSON line and waits up to `timeout` for a `BotAction` reply.
-    /// Discards stale late replies (both via echoed `tick` and in-flight late-reply accounting)
-    /// and never deadlocks even if the child stalls or exits early.
+    ///
+    /// - Bots that echo `tick` (and optionally `round`) get exact frame alignment: replies from an
+    ///   earlier `round` or an earlier `tick < obs.tick` are discarded while continuing to wait
+    ///   until the tick deadline.
+    /// - Legacy untagged bots (`tick == None`) are accepted directly after draining pre-buffered
+    ///   lines, so bots that skip stale queued ticks never fall into a permanent timeout cascade.
     pub fn step(&mut self, obs: &TickObservation) -> TankInput {
         if !self.alive {
             return TankInput::default();
         }
 
         // Drain any late responses that already arrived from previously timed-out ticks.
-        while self.rx.try_recv().is_ok() {
-            self.pending_late_replies = self.pending_late_replies.saturating_sub(1);
-        }
+        while self.rx.try_recv().is_ok() {}
 
         let payload = match serde_json::to_string(obs) {
             Ok(s) => s,
@@ -440,18 +439,17 @@ impl SubprocessBot {
                     let parsed = serde_json::from_str::<BotAction>(&line);
                     match parsed {
                         Ok(action) => {
+                            if let Some(reply_round) = action.round {
+                                if reply_round != obs.round {
+                                    // Stale reply from a previous round (whose tick number may exceed obs.tick).
+                                    continue;
+                                }
+                            }
                             if let Some(reply_tick) = action.tick {
                                 if reply_tick < obs.tick {
                                     // Explicit stale tick echo from an earlier timed-out frame: discard and keep waiting.
-                                    self.pending_late_replies =
-                                        self.pending_late_replies.saturating_sub(1);
                                     continue;
                                 }
-                                self.pending_late_replies = 0;
-                            } else if self.pending_late_replies > 0 {
-                                // Legacy untagged bot: this first arriving line belongs to an earlier timed-out tick.
-                                self.pending_late_replies -= 1;
-                                continue;
                             }
 
                             let elapsed_us = start.elapsed().as_micros() as u64;
@@ -465,10 +463,6 @@ impl SubprocessBot {
                             return action.to_tank_input();
                         }
                         Err(_) => {
-                            if self.pending_late_replies > 0 {
-                                self.pending_late_replies -= 1;
-                                continue;
-                            }
                             let elapsed_us = start.elapsed().as_micros() as u64;
                             self.total_latency_us = self.total_latency_us.saturating_add(elapsed_us);
                             self.max_latency_us = self.max_latency_us.max(elapsed_us);
@@ -478,7 +472,6 @@ impl SubprocessBot {
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     self.timeouts = self.timeouts.saturating_add(1);
-                    self.pending_late_replies = self.pending_late_replies.saturating_add(1);
                     let elapsed_us = self.timeout.as_micros() as u64;
                     self.total_latency_us = self.total_latency_us.saturating_add(elapsed_us);
                     self.max_latency_us = self.max_latency_us.max(elapsed_us);

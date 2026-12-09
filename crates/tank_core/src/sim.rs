@@ -40,6 +40,7 @@ pub struct SimTankSpec {
     pub team: Option<u8>,
     pub equipment: Option<SimEquipmentSpec>,
     pub missile_launched: bool,
+    pub trigger_latched: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,6 +60,45 @@ pub struct SimProjectileSpec {
     pub angle_deg: f64,
     pub homing_active: bool,
     pub homing_target: Option<TankId>,
+    pub ticks_left: Option<u32>,
+    pub opacity: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SimMineSpec {
+    pub owner: TankId,
+    pub position: Point,
+    pub angle_deg: f64,
+    pub settled: bool,
+    pub opacity: f64,
+    pub deadly_delay: u32,
+    pub armed: bool,
+    pub detonation_left: Option<u32>,
+    pub trigger_radius: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimLaserSpec {
+    pub owner: TankId,
+    pub points: Vec<Point>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SimDeathRaySpec {
+    pub owner: TankId,
+    pub origin: Point,
+    pub angle_deg: f64,
+    pub charging: bool,
+    pub phase_tick: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SimGatlingSpec {
+    pub owner: TankId,
+    pub active: bool,
+    pub spinning: bool,
+    pub warmup_left: u32,
+    pub shots_left: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,6 +120,10 @@ pub struct SimWorldSpec {
     pub tanks: Vec<SimTankSpec>,
     pub bullets: Vec<SimBulletSpec>,
     pub projectiles: Vec<SimProjectileSpec>,
+    pub mines: Vec<SimMineSpec>,
+    pub lasers: Vec<SimLaserSpec>,
+    pub death_rays: Vec<SimDeathRaySpec>,
+    pub gatlings: Vec<SimGatlingSpec>,
     pub crates: Vec<SimCrateSpec>,
 }
 
@@ -145,6 +189,7 @@ impl SimWorld {
                 t.mines_left,
                 equip,
                 t.missile_launched,
+                t.trigger_latched,
             ));
         }
 
@@ -184,7 +229,48 @@ impl SimWorld {
                     p.angle_deg,
                     p.homing_active,
                     p.homing_target,
+                    p.ticks_left,
+                    p.opacity,
                 );
+            }
+        }
+        for m in &spec.mines {
+            if m.owner < tanks.len() && m.opacity > 0.0 {
+                special.add_sim_mine(
+                    m.owner,
+                    m.position,
+                    m.angle_deg,
+                    m.settled,
+                    m.opacity,
+                    m.deadly_delay,
+                    m.armed,
+                    m.detonation_left,
+                    m.trigger_radius,
+                    &maze,
+                );
+            }
+        }
+        for l in &spec.lasers {
+            if l.owner < tanks.len() {
+                special.add_sim_laser(l.owner, l.points.clone(), scale);
+            }
+        }
+        for r in &spec.death_rays {
+            if r.owner < tanks.len() {
+                special.add_sim_death_ray(
+                    r.owner,
+                    r.origin,
+                    r.angle_deg,
+                    r.charging,
+                    r.phase_tick,
+                    &maze,
+                    &tanks,
+                );
+            }
+        }
+        for g in &spec.gatlings {
+            if g.owner < tanks.len() {
+                special.set_sim_gatling(g.owner, g.active, g.spinning, g.warmup_left, g.shots_left);
             }
         }
         special.refresh_aimers_for_sim(&maze, &tanks);
@@ -406,10 +492,15 @@ mod tests {
                     team: None,
                     equipment: None,
                     missile_launched: false,
+                    trigger_latched: false,
                 })
                 .collect(),
             bullets: Vec::new(),
             projectiles: Vec::new(),
+            mines: Vec::new(),
+            lasers: Vec::new(),
+            death_rays: Vec::new(),
+            gatlings: Vec::new(),
             crates: Vec::new(),
         };
         let mut sim = SimWorld::from_spec(&spec).unwrap();

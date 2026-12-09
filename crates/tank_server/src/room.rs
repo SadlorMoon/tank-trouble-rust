@@ -84,6 +84,7 @@ struct SeatState {
     latest_input: u8,
     latest_mouse_aim: Option<MouseAimInput>,
     bot_kind: Option<u8>,
+    team: Option<u8>,
 }
 
 impl SeatState {
@@ -100,6 +101,7 @@ impl SeatState {
             latest_input: 0,
             latest_mouse_aim: None,
             bot_kind: None,
+            team: None,
         }
     }
 
@@ -114,6 +116,7 @@ impl SeatState {
         self.latest_input = 0;
         self.latest_mouse_aim = None;
         self.bot_kind = None;
+        self.team = None;
     }
 
     fn is_server_bot(&self) -> bool {
@@ -128,6 +131,7 @@ impl SeatState {
             role: self.role,
             ready: self.ready,
             name: self.name.clone(),
+            team: self.team,
         }
     }
 }
@@ -290,7 +294,7 @@ struct ActiveMatch {
     brawl_mode: bool,
     spread_spawns: bool,
     team_2v2: bool,
-    next_brawl_crate_tick: u64,
+    next_brawl_crate_tick: Option<u64>,
     round_start_tick: u64,
     prev_scores: Vec<u64>,
     battle: Battle,
@@ -357,10 +361,7 @@ impl ActiveMatch {
     }
 
     fn apply_brawl_loadout(&mut self) {
-        self.next_brawl_crate_tick = self
-            .battle
-            .tick()
-            .saturating_add(BRAWL_CRATE_INTERVAL_TICKS);
+        self.next_brawl_crate_tick = None;
     }
 
     fn match_start_info(&self, your_slot: Option<u8>) -> MatchStartInfo {
@@ -387,7 +388,6 @@ pub struct Room {
     telemetry: Option<Arc<TelemetryStore>>,
     auto_record: bool,
     config: RoomConfig,
-    custom_teams: Option<Vec<u8>>,
     seats: Vec<SeatState>,
     clients: HashMap<u32, ConnectedClient>,
     host_client_id: Option<u32>,
@@ -419,7 +419,6 @@ impl Room {
             telemetry,
             auto_record: false,
             config,
-            custom_teams: None,
             seats,
             clients: HashMap::new(),
             host_client_id: None,
@@ -466,6 +465,7 @@ impl Room {
             latest_input: 0,
             latest_mouse_aim: None,
             bot_kind: None,
+            team: None,
         };
         for slot in 1..total_tanks {
             room.seats[slot as usize] = SeatState {
@@ -480,6 +480,7 @@ impl Room {
                 latest_input: 0,
                 latest_mouse_aim: None,
                 bot_kind: Some(0),
+                team: None,
             };
         }
         room.start_match_inner(Some(seed))?;
@@ -1155,7 +1156,8 @@ impl Room {
                 // Auto-fill ServerLaika seats when solo (to 2) or 2v2 mode (to 4) so play starts immediately.
                 let occupied_count = self.seats.iter().filter(|s| s.occupied).count();
                 let mut lobby_dirty = false;
-                if self.config.team_2v2 && self.custom_teams.is_none() {
+                let has_explicit_teams = self.seats.iter().any(|s| s.occupied && s.team.is_some());
+                if self.config.team_2v2 && !has_explicit_teams {
                     while self.seats.iter().filter(|s| s.occupied).count() < 4
                         && self.add_laika_seat()
                     {
@@ -1274,9 +1276,23 @@ impl Room {
                 }
                 let n = usize::from(len).min(MAX_SERVER_ROOM_TANKS);
                 if n == 0 {
-                    self.custom_teams = None;
+                    for seat in &mut self.seats {
+                        seat.team = None;
+                    }
                 } else {
-                    self.custom_teams = Some(teams[..n].to_vec());
+                    let mut occupied_idx = 0usize;
+                    for seat in &mut self.seats {
+                        if seat.occupied {
+                            seat.team = if occupied_idx < n && teams[occupied_idx] != 255 {
+                                Some(teams[occupied_idx])
+                            } else {
+                                None
+                            };
+                            occupied_idx += 1;
+                        } else {
+                            seat.team = None;
+                        }
+                    }
                 }
                 self.broadcast_lobby_update(None);
             }
@@ -1399,7 +1415,45 @@ impl Room {
             open_dead_ends: false,
         });
         let spread_spawns = use_large_maze;
-        let team_2v2 = self.config.team_2v2 && tank_count == 4 && self.custom_teams.is_none();
+        let has_explicit_teams = self.seats[..tank_count].iter().any(|s| s.team.is_some());
+        let resolved_custom_teams: Option<Vec<u8>> = if has_explicit_teams {
+            let mut used = [false; 256];
+            for seat in &self.seats[..tank_count] {
+                if let Some(t) = seat.team {
+                    used[usize::from(t)] = true;
+                }
+            }
+            let mut next_solo = 0u8;
+            let mut teams_vec = Vec::with_capacity(tank_count);
+            for seat in &self.seats[..tank_count] {
+                if let Some(t) = seat.team {
+                    teams_vec.push(t);
+                } else {
+                    while used[usize::from(next_solo)] && next_solo < 254 {
+                        next_solo += 1;
+                    }
+                    used[usize::from(next_solo)] = true;
+                    teams_vec.push(next_solo);
+                }
+            }
+            let mut distinct = teams_vec.clone();
+            distinct.sort_unstable();
+            distinct.dedup();
+            if distinct.len() < 2 {
+                return Err(
+                    "至少需要 2 个不同阵营才能开局（请调整座位队伍或清空队伍）".to_string()
+                );
+            }
+            if distinct.len() == tank_count {
+                None
+            } else {
+                Some(teams_vec)
+            }
+        } else {
+            None
+        };
+
+        let team_2v2 = self.config.team_2v2 && tank_count == 4 && !has_explicit_teams;
         let brawl_mode = self.config.brawl_mode;
         let mut battle = Battle::new_configured_round(
             tank_count,
@@ -1410,15 +1464,8 @@ impl Room {
             team_2v2,
         )
         .map_err(|e| format!("failed to create battle: {e}"))?;
-        if let Some(ref teams) = self.custom_teams {
-            if teams.len() == tank_count {
-                let mut distinct: Vec<u8> = teams.clone();
-                distinct.sort_unstable();
-                distinct.dedup();
-                if distinct.len() >= 2 && distinct.len() < tank_count {
-                    battle.set_custom_teams(teams)?;
-                }
-            }
+        if let Some(ref teams) = resolved_custom_teams {
+            battle.set_custom_teams(teams)?;
         }
 
         let mut seat_names = Vec::with_capacity(tank_count);
@@ -1475,7 +1522,7 @@ impl Room {
             brawl_mode,
             spread_spawns,
             team_2v2,
-            next_brawl_crate_tick: start_tick.saturating_add(BRAWL_CRATE_INTERVAL_TICKS),
+            next_brawl_crate_tick: None,
             round_start_tick: start_tick,
             prev_scores: initial_scores,
             battle,
@@ -1762,13 +1809,22 @@ impl Room {
                 broadcast_snapshot = true;
             } else if active.battle.phase() == RoundPhase::Playing
                 && active.battle.first_crate_wave_done()
-                && new_tick >= active.next_brawl_crate_tick
             {
-                if active.battle.debug_spawn_crate() {
-                    active.recorder.record_post_brawl_crate();
-                    broadcast_snapshot = true;
+                match active.next_brawl_crate_tick {
+                    None => {
+                        active.next_brawl_crate_tick =
+                            Some(new_tick.saturating_add(BRAWL_CRATE_INTERVAL_TICKS));
+                    }
+                    Some(due) if new_tick >= due => {
+                        // 即使未成功刷出箱子，debug_spawn_crate() 也可能消耗 RNG，必须记录并同步快照。
+                        let _ = active.battle.debug_spawn_crate();
+                        active.recorder.record_post_brawl_crate();
+                        broadcast_snapshot = true;
+                        active.next_brawl_crate_tick =
+                            Some(new_tick.saturating_add(BRAWL_CRATE_INTERVAL_TICKS));
+                    }
+                    Some(_) => {}
                 }
-                active.next_brawl_crate_tick = new_tick.saturating_add(BRAWL_CRATE_INTERVAL_TICKS);
             }
         }
 
@@ -2167,17 +2223,79 @@ mod tests {
         active.server_bots[1] = Some(ServerBot::Laika(fresh_laika));
 
         // Run one authoritative tick through prepare_tick_and_dispatch:
-        // full snapshot contains the cloaked mine, while visible_for(None) hides it.
+        // full snapshot contains the cloaked mine, while Laika receives ONLY visible_for(None).
         let _ = room.prepare_tick_and_dispatch().expect("prepare tick");
         let active = room.active_match.as_ref().expect("active match");
         assert!(
             active.snapshot.mines().iter().any(|m| m.opacity <= 0.0),
             "raw authoritative snapshot still holds the cloaked mine"
         );
-        let vis = active.snapshot.visible_for(None);
-        assert!(
-            vis.mines().is_empty(),
-            "visible_for(None) fed to server Laika must strip all cloaked mines"
+        let Some(Some(ServerBot::Laika(laika))) = active.server_bots.get(1) else {
+            panic!("slot 1 must hold ServerBot::Laika");
+        };
+        assert_eq!(
+            laika.known_mines_count(),
+            0,
+            "server Laika must never learn of cloaked mines via prepare_tick_and_dispatch"
         );
+    }
+
+    #[test]
+    fn online_lobby_teams_are_authoritative_per_seat_and_reject_single_faction_start() {
+        let mut room = Room::new("team-sync-test".to_string(), 25);
+        let (tx1, mut rx1) = mpsc::channel(16);
+        let (tx2, mut rx2) = mpsc::channel(16);
+        room.handle_join(1, "Host".into(), SeatRole::Human, None, 101, tx1);
+        room.handle_join(2, "Guest".into(), SeatRole::Human, None, 202, tx2);
+        while rx1.try_recv().is_ok() {}
+        while rx2.try_recv().is_ok() {}
+
+        // 1. Host sets both seats to Red (team 0) -> Guest MUST receive LobbyUpdate with team=Some(0)
+        let mut same = [255u8; 8];
+        same[0] = 0;
+        same[1] = 0;
+        room.handle_client_message(
+            1,
+            ClientMsg::HostCommand(HostAction::SetTeams { len: 2, teams: same }),
+        );
+        let guest_msg = match rx2.try_recv().expect("guest receives lobby update") {
+            OutboundFrame::Binary(b) => ServerMsg::decode(&b).expect("decode lobby update"),
+            OutboundFrame::Pong(_) => panic!("unexpected pong"),
+        };
+        match guest_msg {
+            ServerMsg::LobbyUpdate { seats, .. } => {
+                assert_eq!(seats[0].team, Some(0));
+                assert_eq!(seats[1].team, Some(0));
+            }
+            other => panic!("expected LobbyUpdate, got {other:?}"),
+        }
+
+        // 2. Starting with all seats on the same team MUST fail with Error 400 (no silent FFA fallback)
+        while rx1.try_recv().is_ok() {}
+        room.handle_client_message(
+            1,
+            ClientMsg::HostCommand(HostAction::StartMatch { seed: Some(4399) }),
+        );
+        assert!(
+            !room.has_active_match(),
+            "all-same-team lobby must not silently start as FFA"
+        );
+        let err_msg = match rx1.try_recv().expect("host receives error") {
+            OutboundFrame::Binary(b) => ServerMsg::decode(&b).expect("decode error"),
+            OutboundFrame::Pong(_) => panic!("unexpected pong"),
+        };
+        assert!(matches!(err_msg, ServerMsg::Error { code: 400, .. }));
+
+        // 3. A 3rd seat (Laika) joins with team=None (independent solo) -> 2 Red vs 1 Solo succeeds!
+        room.handle_client_message(1, ClientMsg::HostCommand(HostAction::AddLaika));
+        room.handle_client_message(
+            1,
+            ClientMsg::HostCommand(HostAction::StartMatch { seed: Some(4399) }),
+        );
+        assert!(room.has_active_match(), "2 Red vs 1 Solo must start cleanly");
+        let battle = &room.active_match.as_ref().unwrap().battle;
+        assert_eq!(battle.team_of(0), Some(0));
+        assert_eq!(battle.team_of(1), Some(0));
+        assert_eq!(battle.team_of(2), Some(1));
     }
 }

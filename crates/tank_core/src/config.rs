@@ -12,8 +12,10 @@ pub const TICK_DURATION: Duration = Duration::from_millis(TICK_MILLIS);
 pub const MOVIEWIDTH: u32 = 692;
 pub const MOVIEHEIGHT: u32 = 480;
 pub const HEIGHTTOBOTTOM: u32 = 80;
-/// 纯 4399 核心引擎支持的坦克数量上限（兼容 1P/2P/3P/3v3、网页端 8 人及桌面端/竞技场最多 16 人任意分队对局）。
+/// 内部数组与旧录像解码容量上限（保持 16 兼容历史测试与旧回放）。
 pub const MAX_TANKS: usize = 16;
+/// 正式玩法与联机/SDK 公开房间最大人数上限（与 `docs/DECISIONS.md` 一致）。
+pub const MAX_PLAYABLE_TANKS: usize = 8;
 
 /// 每格的画布单位数。任一维为零时返回 `None`。
 pub fn scale_for_grid(width: u32, height: u32) -> Option<f64> {

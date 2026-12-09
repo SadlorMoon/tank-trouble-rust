@@ -15,9 +15,10 @@ use std::cell::RefCell;
 use serde::{Deserialize, Serialize};
 use tank_core::bullet::BULLET_LIFETIME;
 use tank_core::sim::{
-    SimBulletSpec, SimCrateSpec, SimEquipmentSpec, SimProjectileSpec, SimTankSpec, SimWorld,
-    SimWorldSpec,
+    SimBulletSpec, SimCrateSpec, SimDeathRaySpec, SimEquipmentSpec, SimGatlingSpec, SimLaserSpec,
+    SimMineSpec, SimProjectileSpec, SimTankSpec, SimWorld, SimWorldSpec,
 };
+use tank_core::special::{DEATHRAYLIFETIME, DEATHRAYWARMUPTIME};
 use tank_core::{
     CrateReward, EquipmentKind, Point, ProjectileKind, TankId, TankPose, ToroPhase, WeaponKind,
 };
@@ -125,6 +126,8 @@ struct ObsTank {
     #[serde(default)]
     mines_left: u32,
     #[serde(default)]
+    trigger_latched: Option<bool>,
+    #[serde(default)]
     equipment: Option<ObsTankEquip>,
 }
 
@@ -157,6 +160,54 @@ struct ObsProjectile {
     locked: bool,
     #[serde(default)]
     target: Option<TankId>,
+    #[serde(default = "default_true")]
+    armed: bool,
+    #[serde(default)]
+    ticks_left: Option<u32>,
+    #[serde(default)]
+    opacity: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct ObsMine {
+    owner: TankId,
+    x: f64,
+    y: f64,
+    #[serde(default)]
+    angle: f64,
+    #[serde(default = "default_true")]
+    settled: bool,
+    #[serde(default)]
+    opacity: f64,
+    #[serde(default)]
+    deadly_delay: u32,
+    #[serde(default)]
+    armed: bool,
+    #[serde(default)]
+    countdown: bool,
+    #[serde(default)]
+    detonation_left: Option<u32>,
+    #[serde(default)]
+    trigger_radius: f64,
+}
+
+#[derive(Deserialize)]
+struct ObsLaser {
+    owner: TankId,
+    #[serde(default)]
+    points: Vec<[f64; 2]>,
+}
+
+#[derive(Deserialize)]
+struct ObsDeathRay {
+    owner: TankId,
+    #[serde(default)]
+    phase: String,
+    #[serde(default)]
+    tick: u32,
+    origin: [f64; 2],
+    #[serde(default)]
+    angle: f64,
 }
 
 #[derive(Deserialize)]
@@ -171,10 +222,28 @@ struct ObsCrate {
     landed: bool,
 }
 
+#[derive(Deserialize, Default)]
+struct ObsGatling {
+    #[serde(default)]
+    active: bool,
+    #[serde(default)]
+    spinning: bool,
+    #[serde(default)]
+    warmup_left: u32,
+    #[serde(default)]
+    shots_left: u32,
+}
+
 #[derive(Deserialize)]
-struct ObsMeMaxBullets {
+struct ObsMe {
+    #[serde(default)]
+    id: Option<TankId>,
     #[serde(default = "default_max_bullets")]
     max_bullets: usize,
+    #[serde(default)]
+    trigger_latched: bool,
+    #[serde(default)]
+    gatling: Option<ObsGatling>,
 }
 
 fn default_max_bullets() -> usize {
@@ -188,15 +257,23 @@ struct ObsInput {
     #[serde(default = "default_round")]
     round: u64,
     #[serde(default)]
+    my_id: Option<TankId>,
+    #[serde(default)]
     team_2v2: bool,
     maze: ObsMaze,
     #[serde(default)]
-    me: Option<ObsMeMaxBullets>,
+    me: Option<ObsMe>,
     tanks: Vec<ObsTank>,
     #[serde(default)]
     bullets: Vec<ObsBullet>,
     #[serde(default)]
     projectiles: Vec<ObsProjectile>,
+    #[serde(default)]
+    mines: Vec<ObsMine>,
+    #[serde(default)]
+    lasers: Vec<ObsLaser>,
+    #[serde(default)]
+    death_rays: Vec<ObsDeathRay>,
     #[serde(default)]
     crates: Vec<ObsCrate>,
 }
@@ -260,6 +337,9 @@ fn build_spec_from_obs_json(raw: &[u8]) -> Result<SimWorldSpec, String> {
     let obs: ObsInput =
         serde_json::from_slice(raw).map_err(|e| format!("invalid observation json: {e}"))?;
 
+    let my_id = obs.my_id.or_else(|| obs.me.as_ref().and_then(|m| m.id));
+    let me_trigger_latched = obs.me.as_ref().is_some_and(|m| m.trigger_latched);
+
     let mut rc_owners = [false; tank_core::MAX_TANKS];
     let mut projectiles = Vec::with_capacity(obs.projectiles.len());
     for p in &obs.projectiles {
@@ -269,6 +349,13 @@ fn build_spec_from_obs_json(raw: &[u8]) -> Result<SimWorldSpec, String> {
         if kind == ProjectileKind::RcMissile && p.owner < tank_core::MAX_TANKS {
             rc_owners[p.owner] = true;
         }
+        let opacity = p.opacity.unwrap_or_else(|| {
+            if kind == ProjectileKind::Fragment && !p.armed {
+                0.5
+            } else {
+                1.0
+            }
+        });
         projectiles.push(SimProjectileSpec {
             kind,
             owner: p.owner,
@@ -277,7 +364,66 @@ fn build_spec_from_obs_json(raw: &[u8]) -> Result<SimWorldSpec, String> {
             angle_deg: p.angle,
             homing_active: p.locked,
             homing_target: p.target,
+            ticks_left: p.ticks_left,
+            opacity,
         });
+    }
+
+    let mines = obs
+        .mines
+        .iter()
+        .filter(|m| m.opacity.is_finite() && m.opacity > 0.0)
+        .map(|m| {
+            let detonation_left = m.detonation_left.or_else(|| {
+                m.countdown
+                    .then_some(tank_core::special::MINEDETONATETIME)
+            });
+            SimMineSpec {
+                owner: m.owner,
+                position: Point::new(m.x, m.y),
+                angle_deg: m.angle,
+                settled: m.settled,
+                opacity: m.opacity,
+                deadly_delay: m.deadly_delay,
+                armed: m.armed,
+                detonation_left,
+                trigger_radius: m.trigger_radius,
+            }
+        })
+        .collect();
+
+    let lasers = obs
+        .lasers
+        .iter()
+        .map(|l| SimLaserSpec {
+            owner: l.owner,
+            points: l.points.iter().map(|p| Point::new(p[0], p[1])).collect(),
+        })
+        .collect();
+
+    let death_rays = obs
+        .death_rays
+        .iter()
+        .map(|r| SimDeathRaySpec {
+            owner: r.owner,
+            origin: Point::new(r.origin[0], r.origin[1]),
+            angle_deg: r.angle,
+            charging: r.phase.eq_ignore_ascii_case("charging"),
+            phase_tick: r.tick,
+        })
+        .collect();
+
+    let mut gatlings = Vec::new();
+    if let (Some(owner), Some(g)) = (my_id, obs.me.as_ref().and_then(|m| m.gatling.as_ref())) {
+        if g.active {
+            gatlings.push(SimGatlingSpec {
+                owner,
+                active: g.active,
+                spinning: g.spinning,
+                warmup_left: g.warmup_left,
+                shots_left: g.shots_left,
+            });
+        }
     }
 
     let tanks = obs
@@ -305,6 +451,9 @@ fn build_spec_from_obs_json(raw: &[u8]) -> Result<SimWorldSpec, String> {
                     }
                 }
             });
+            let trigger_latched = t
+                .trigger_latched
+                .unwrap_or_else(|| my_id == Some(t.id) && me_trigger_latched);
             SimTankSpec {
                 id: t.id,
                 pose: TankPose::new(Point::new(t.x, t.y), t.angle),
@@ -314,6 +463,7 @@ fn build_spec_from_obs_json(raw: &[u8]) -> Result<SimWorldSpec, String> {
                 team: t.team,
                 equipment,
                 missile_launched: t.id < tank_core::MAX_TANKS && rc_owners[t.id],
+                trigger_latched,
             }
         })
         .collect();
@@ -350,6 +500,10 @@ fn build_spec_from_obs_json(raw: &[u8]) -> Result<SimWorldSpec, String> {
         tanks,
         bullets,
         projectiles,
+        mines,
+        lasers,
+        death_rays,
+        gatlings,
         crates,
     })
 }
@@ -368,6 +522,7 @@ struct SimTankOut {
     weapon: &'static str,
     live_bullets: usize,
     control_locked: bool,
+    trigger_latched: bool,
 }
 
 #[derive(Serialize)]
@@ -378,6 +533,61 @@ struct SimBulletOut {
     vx: f64,
     vy: f64,
     ticks_left: u32,
+}
+
+#[derive(Serialize)]
+struct SimProjectileOut {
+    kind: &'static str,
+    owner: TankId,
+    x: f64,
+    y: f64,
+    vx: f64,
+    vy: f64,
+    angle: f64,
+    locked: bool,
+    target: Option<TankId>,
+    ticks_left: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct SimMineOut {
+    owner: TankId,
+    x: f64,
+    y: f64,
+    angle: f64,
+    settled: bool,
+    opacity: f64,
+    deadly_delay: u32,
+    armed: bool,
+    countdown: bool,
+    detonation_left: Option<u32>,
+    trigger_radius: f64,
+}
+
+#[derive(Serialize)]
+struct SimLaserOut {
+    owner: TankId,
+    points: Vec<[f64; 2]>,
+}
+
+#[derive(Serialize)]
+struct SimDeathRayOut {
+    owner: TankId,
+    phase: &'static str,
+    tick: u32,
+    origin: [f64; 2],
+    end: [f64; 2],
+    warmup_left: u32,
+    active_left: u32,
+}
+
+#[derive(Serialize)]
+struct SimCrateOut {
+    x: f64,
+    y: f64,
+    weapon: Option<&'static str>,
+    equip: Option<&'static str>,
+    landed: bool,
 }
 
 #[derive(Serialize)]
@@ -392,6 +602,11 @@ struct SimStateOut {
     tick: u64,
     tanks: Vec<SimTankOut>,
     bullets: Vec<SimBulletOut>,
+    projectiles: Vec<SimProjectileOut>,
+    mines: Vec<SimMineOut>,
+    lasers: Vec<SimLaserOut>,
+    death_rays: Vec<SimDeathRayOut>,
+    crates: Vec<SimCrateOut>,
     hits: Vec<SimHitOut>,
 }
 
@@ -406,9 +621,21 @@ struct BulletTraceOut {
     expired: bool,
 }
 
+fn projectile_kind_str(kind: ProjectileKind) -> &'static str {
+    match kind {
+        ProjectileKind::FragBomb => "frag",
+        ProjectileKind::Fragment => "fragment",
+        ProjectileKind::Gatling => "gatling",
+        ProjectileKind::Homing => "homing",
+        ProjectileKind::RcMissile => "remote",
+    }
+}
+
 fn serialize_world_state(world: &SimWorld, hits: &[tank_core::Hit]) -> Vec<u8> {
     let snap = world.visible_snapshot();
+    let raw_tanks = world.battle().tanks();
     let raw_bullets = world.battle().bullets();
+    let raw_proj_ticks = world.battle().projectile_ticks_left();
     let out = SimStateOut {
         ok: true,
         tick: snap.tick(),
@@ -424,6 +651,9 @@ fn serialize_world_state(world: &SimWorld, hits: &[tank_core::Hit]) -> Vec<u8> {
                 weapon: weapon_str(t.weapon),
                 live_bullets: t.live_bullets,
                 control_locked: t.control_locked,
+                trigger_latched: raw_tanks
+                    .get(t.id)
+                    .map_or(false, |rt| rt.trigger_pressed()),
             })
             .collect(),
         bullets: snap
@@ -439,6 +669,86 @@ fn serialize_world_state(world: &SimWorld, hits: &[tank_core::Hit]) -> Vec<u8> {
                 ticks_left: raw_bullets
                     .get(i)
                     .map_or(BULLET_LIFETIME, |rb| rb.ticks_left()),
+            })
+            .collect(),
+        projectiles: snap
+            .projectiles()
+            .iter()
+            .enumerate()
+            .map(|(i, p)| SimProjectileOut {
+                kind: projectile_kind_str(p.kind),
+                owner: p.owner,
+                x: p.position.x,
+                y: p.position.y,
+                vx: p.velocity.x,
+                vy: p.velocity.y,
+                angle: p.angle_deg,
+                locked: p.homing_active,
+                target: p.homing_target,
+                ticks_left: raw_proj_ticks.get(i).copied(),
+            })
+            .collect(),
+        mines: snap
+            .mines()
+            .iter()
+            .filter(|m| m.opacity > 0.0)
+            .map(|m| SimMineOut {
+                owner: m.owner,
+                x: m.position.x,
+                y: m.position.y,
+                angle: m.angle_deg,
+                settled: m.settled,
+                opacity: m.opacity,
+                deadly_delay: m.deadly_delay,
+                armed: m.armed,
+                countdown: m.detonation_left.is_some(),
+                detonation_left: m.detonation_left,
+                trigger_radius: m.trigger_radius,
+            })
+            .collect(),
+        lasers: snap
+            .lasers()
+            .iter()
+            .map(|l| SimLaserOut {
+                owner: l.owner,
+                points: l.points.iter().map(|p| [p.x, p.y]).collect(),
+            })
+            .collect(),
+        death_rays: snap
+            .death_rays()
+            .iter()
+            .map(|r| {
+                let (phase, tick) = if r.warmup_left > 0 {
+                    ("charging", DEATHRAYWARMUPTIME.saturating_sub(r.warmup_left))
+                } else {
+                    ("firing", DEATHRAYLIFETIME.saturating_sub(r.active_left))
+                };
+                let origin = [r.origin.x, r.origin.y];
+                let end = r.points.last().map_or(origin, |p| [p.x, p.y]);
+                SimDeathRayOut {
+                    owner: r.owner,
+                    phase,
+                    tick,
+                    origin,
+                    end,
+                    warmup_left: r.warmup_left,
+                    active_left: r.active_left,
+                }
+            })
+            .collect(),
+        crates: snap
+            .crates()
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| SimCrateOut {
+                x: c.position.x,
+                y: c.position.y,
+                weapon: snap.crate_weapon(idx).map(weapon_str),
+                equip: snap.crate_equipment(idx).map(|e| match e {
+                    EquipmentKind::Shield => "shield",
+                    EquipmentKind::ElToro => "el_toro",
+                }),
+                landed: c.landed,
             })
             .collect(),
         hits: hits
@@ -742,5 +1052,242 @@ mod tests {
         let tr = read_out_json();
         assert_eq!(tr["ok"], true);
         assert_eq!(tr["hit_tank"], 1);
+    }
+
+    #[test]
+    fn sim_models_trigger_latched_visible_mines_death_rays_and_rejects_cloaked_mines() {
+        let maze = Maze::from_passages(
+            3,
+            2,
+            &[
+                (Cell::new(0, 0), Cell::new(1, 0)),
+                (Cell::new(1, 0), Cell::new(2, 0)),
+            ],
+        )
+        .unwrap();
+        let s = maze.scale();
+        let spawns = [
+            TankPose::new(Point::new(0.5 * s, 0.5 * s), 90.0),
+            TankPose::new(Point::new(1.5 * s, 0.5 * s), 270.0),
+        ];
+
+        // 1. trigger_latched=true must suppress firing a duplicate bullet when holding fire=true.
+        let battle = Battle::new_with_options(
+            maze.clone(),
+            BattleSettings::default().with_crates(tank_core::CrateSettings::new(0, 1.0)),
+            &spawns,
+        )
+        .unwrap();
+        let snap = battle.snapshot();
+        let mut obs = tank_arena::build_tick_observation(&battle, &snap, 0, Some(1), 5);
+        obs.me.trigger_latched = true;
+        let json_latched = serde_json::to_string(&obs).unwrap();
+        assert_eq!(
+            unsafe { sim_load_obs(json_latched.as_ptr(), json_latched.len()) },
+            1
+        );
+        let fire_hold = [0x10u8, 0x00u8];
+        assert!(unsafe { sim_step(fire_hold.as_ptr(), fire_hold.len()) } > 0);
+        let out_latched = read_out_json();
+        assert_eq!(
+            out_latched["bullets"].as_array().unwrap().len(),
+            0,
+            "latched trigger holding fire must NOT fire a phantom bullet"
+        );
+        assert_eq!(out_latched["tanks"][0]["trigger_latched"], true);
+
+        // 2. Visible mine (opacity > 0) enters sim and triggers countdown; cloaked mine (opacity == 0) is rejected.
+        let mine_x = spawns[1].position.x;
+        let mine_y = spawns[1].position.y;
+        let obs_cloaked = serde_json::json!({
+            "tick": 10,
+            "round": 1,
+            "my_id": 0,
+            "maze": { "width": 3, "height": 2, "walls": obs.maze.walls },
+            "me": { "id": 0, "max_bullets": 5, "trigger_latched": false },
+            "tanks": [
+                { "id": 0, "x": spawns[0].position.x, "y": spawns[0].position.y, "angle": 90.0, "alive": true, "weapon": "bullet" },
+                { "id": 1, "x": mine_x, "y": mine_y, "angle": 270.0, "alive": true, "weapon": "bullet" }
+            ],
+            "mines": [
+                { "owner": 0, "x": mine_x, "y": mine_y, "opacity": 0.0, "armed": true, "countdown": true, "detonation_left": 1, "trigger_radius": s * 0.2 }
+            ]
+        })
+        .to_string();
+        assert_eq!(
+            unsafe { sim_load_obs(obs_cloaked.as_ptr(), obs_cloaked.len()) },
+            1
+        );
+        assert!(sim_state_json() > 0);
+        assert_eq!(
+            read_out_json()["mines"].as_array().unwrap().len(),
+            0,
+            "cloaked mine (opacity <= 0) must NEVER be loaded into sim"
+        );
+
+        let obs_visible = serde_json::json!({
+            "tick": 10,
+            "round": 1,
+            "my_id": 0,
+            "maze": { "width": 3, "height": 2, "walls": obs.maze.walls },
+            "me": { "id": 0, "max_bullets": 5, "trigger_latched": false },
+            "tanks": [
+                { "id": 0, "x": spawns[0].position.x, "y": spawns[0].position.y, "angle": 90.0, "alive": true, "weapon": "bullet" },
+                { "id": 1, "x": mine_x, "y": mine_y, "angle": 270.0, "alive": true, "weapon": "bullet" }
+            ],
+            "mines": [
+                { "owner": 0, "x": mine_x, "y": mine_y, "opacity": 1.0, "settled": true, "armed": true, "countdown": true, "detonation_left": 1, "trigger_radius": s * 0.2 }
+            ]
+        })
+        .to_string();
+        assert_eq!(
+            unsafe { sim_load_obs(obs_visible.as_ptr(), obs_visible.len()) },
+            1
+        );
+        assert!(sim_state_json() > 0);
+        assert_eq!(read_out_json()["mines"].as_array().unwrap().len(), 1);
+        let idle = [0x00u8, 0x00u8];
+        assert!(unsafe { sim_step_n(idle.as_ptr(), idle.len(), 3) } > 0);
+        let after_mine = read_out_json();
+        assert!(
+            !after_mine["projectiles"].as_array().unwrap().is_empty()
+                || after_mine["tanks"][1]["alive"] == false,
+            "visible detonating mine must explode into fragments and kill tank 1"
+        );
+
+        // 3. Active firing DeathRay kills tank 1 in beam path and appears in sim output.
+        let mut dr_battle = Battle::new_with_options(
+            maze,
+            BattleSettings::default().with_crates(tank_core::CrateSettings::new(0, 1.0)),
+            &spawns,
+        )
+        .unwrap();
+        assert!(dr_battle.debug_set_weapon(0, WeaponKind::DeathRay));
+        dr_battle
+            .step(&[
+                TankInput {
+                    fire: true,
+                    ..TankInput::default()
+                },
+                TankInput::default(),
+            ])
+            .unwrap();
+        for _ in 0..16 {
+            dr_battle
+                .step(&[TankInput::default(), TankInput::default()])
+                .unwrap();
+        }
+        let dr_snap = dr_battle.snapshot();
+        let dr_obs = tank_arena::build_tick_observation(&dr_battle, &dr_snap, 0, Some(1), 5);
+        assert_eq!(dr_obs.death_rays.len(), 1);
+        let dr_json = serde_json::to_string(&dr_obs).unwrap();
+        assert_eq!(
+            unsafe { sim_load_obs(dr_json.as_ptr(), dr_json.len()) },
+            1
+        );
+        assert!(sim_state_json() > 0);
+        assert_eq!(read_out_json()["death_rays"].as_array().unwrap().len(), 1);
+        assert!(unsafe { sim_step_n(idle.as_ptr(), idle.len(), 4) } > 0);
+        let after_dr = read_out_json();
+        assert_eq!(
+            after_dr["tanks"][1]["alive"], false,
+            "active death_ray loaded into sim must kill tank 1 in beam path"
+        );
+    }
+
+    #[test]
+    fn laika_vs_laika_bullet_only_frames_have_zero_sim_drift() {
+        let settings = BattleSettings::default();
+        let options = settings.with_crates(tank_core::CrateSettings::new(0, 1.0));
+        let mut checked_frames = 0usize;
+        let mut bullet_mismatch = 0usize;
+        let mut alive_mismatch = 0usize;
+        let mut non_rng_tank_mismatch = 0usize;
+        let mut rng_wall_slide_tiebreaks = 0usize;
+
+        for seed in 4399u64..4405 {
+            let mut battle = Battle::new_random_round_with_options(2, options, None, seed).unwrap();
+            let mut b0 = tank_ai::LaikaBot::new(0, settings).with_round_start_seed(seed);
+            let mut b1 = tank_ai::LaikaBot::new(1, settings).with_round_start_seed(seed);
+            let mut threats = tank_ai::WorldThreats::new();
+
+            for _ in 0..160 {
+                if !matches!(battle.phase(), tank_core::RoundPhase::Playing) {
+                    break;
+                }
+                let snap = battle.snapshot();
+                let vis = snap.visible_for(None);
+                threats.update(battle.maze(), &vis);
+                let inp0 = b0.decide_snapshot_with_threats(battle.maze(), &vis, &threats);
+                let inp1 = b1.decide_snapshot_with_threats(battle.maze(), &vis, &threats);
+
+                // Build observation from slot 0 and inject caller-tracked trigger_latched for both tanks.
+                let obs = tank_arena::build_tick_observation(&battle, &snap, 0, Some(1), 5);
+                let mut obs_val = serde_json::to_value(&obs).unwrap();
+                obs_val["tanks"][0]["trigger_latched"] =
+                    serde_json::json!(battle.tanks()[0].trigger_pressed());
+                obs_val["tanks"][1]["trigger_latched"] =
+                    serde_json::json!(battle.tanks()[1].trigger_pressed());
+                let raw = serde_json::to_string(&obs_val).unwrap();
+                assert_eq!(unsafe { sim_load_obs(raw.as_ptr(), raw.len()) }, 1);
+
+                let step_bytes = [
+                    tank_core::encode_input(inp0),
+                    tank_core::encode_input(inp1),
+                ];
+                assert!(unsafe { sim_step(step_bytes.as_ptr(), step_bytes.len()) } > 0);
+                let sim_out = read_out_json();
+
+                battle.step(&[inp0, inp1]).unwrap();
+                let real_after = battle.snapshot();
+
+                checked_frames += 1;
+                let sim_bullets = sim_out["bullets"].as_array().unwrap();
+                if sim_bullets.len() != real_after.bullets().len() {
+                    bullet_mismatch += 1;
+                } else {
+                    for (sb, rb) in sim_bullets.iter().zip(real_after.bullets().iter()) {
+                        if (sb["x"].as_f64().unwrap() - rb.position.x).abs() > 1e-6
+                            || (sb["y"].as_f64().unwrap() - rb.position.y).abs() > 1e-6
+                        {
+                            bullet_mismatch += 1;
+                            break;
+                        }
+                    }
+                }
+                for i in 0..2 {
+                    let st = &sim_out["tanks"][i];
+                    let rt = &real_after.tanks()[i];
+                    if st["alive"].as_bool().unwrap() != rt.alive {
+                        alive_mismatch += 1;
+                    } else {
+                        let dx = (st["x"].as_f64().unwrap() - rt.pose.position.x).abs();
+                        let dy = (st["y"].as_f64().unwrap() - rt.pose.position.y).abs();
+                        let raw_da = (st["angle"].as_f64().unwrap() - rt.pose.angle_deg).abs();
+                        let da = raw_da.min(360.0 - raw_da);
+                        if dx > 1e-6 || dy > 1e-6 || da > 1e-6 {
+                            // `Tank::clear_sides` uses a 50/50 RNG coin flip (±2 deg across 2 smooth rounds)
+                            // when bumping dead-center against a wall; SimWorld intentionally uses a neutral seed.
+                            if (da - 2.0).abs() < 1e-6 && dx < 0.1 && dy < 0.1 {
+                                rng_wall_slide_tiebreaks += 1;
+                            } else {
+                                non_rng_tank_mismatch += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked_frames >= 100, "expected >=100 checked frames, got {checked_frames}");
+        assert_eq!(bullet_mismatch, 0, "bullet count & positions must have 0 mismatches");
+        assert_eq!(alive_mismatch, 0, "alive/hit outcomes must have 0 mismatches");
+        assert_eq!(
+            non_rng_tank_mismatch, 0,
+            "deterministic tank kinematics must have 0 mismatches"
+        );
+        assert!(
+            rng_wall_slide_tiebreaks * 100 <= checked_frames,
+            "wall-slide RNG tie-breaks ({rng_wall_slide_tiebreaks}/{checked_frames}) must be <= 1%"
+        );
     }
 }

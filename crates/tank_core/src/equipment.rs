@@ -814,7 +814,7 @@ mod tests {
         assert!(!battle.tanks()[1].is_alive());
         assert!(battle.tanks()[0].is_alive());
 
-        // 2. Teammates are immune to friendly ram
+        // 2. Full friendly fire: El Toro charge also rams teammates (team mode only governs win/round settlement)
         let p2 = maze.cell_center(Cell::new(3, 0)).unwrap();
         let mut team_battle = Battle::new(
             maze,
@@ -833,8 +833,8 @@ mod tests {
             team_battle.step(&[idle, idle, idle]).unwrap();
         }
         assert!(
-            team_battle.tanks()[1].is_alive(),
-            "El Toro must not ram-kill a teammate"
+            !team_battle.tanks()[1].is_alive(),
+            "Full friendly fire: El Toro ram must also destroy a teammate in its path"
         );
 
         // 3. Wall between cells blocks ram kill

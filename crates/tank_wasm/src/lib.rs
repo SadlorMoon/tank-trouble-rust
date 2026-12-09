@@ -561,6 +561,7 @@ mod tests {
                 role: SeatRole::Human,
                 ready: true,
                 name: "Alice".into(),
+                team: Some(0),
             },
             LobbySeat {
                 slot: 1,
@@ -569,6 +570,7 @@ mod tests {
                 role: SeatRole::ServerLaika,
                 ready: true,
                 name: "Laika".into(),
+                team: Some(1),
             },
         ];
         let welcome = ServerMsg::Welcome {
@@ -1423,5 +1425,66 @@ mod tests {
             ClientMsg::HostCommand(tank_net::HostAction::SetTeams { len: 3, teams })
             if &teams[..3] == &[0, 1, 1]
         ));
+    }
+
+    #[test]
+    fn failed_spawn_crate_and_fractional_mouse_aim_replay_match_live_bit_exact() {
+        // 1. Failed local_spawn_crate() must still record SpawnCrate so RNG consumption stays synced.
+        assert_eq!(local_set_brawl(0), 1);
+        assert_eq!(local_new_configured(78, 2, 0, 0, 0), 1);
+        let _ = local_spawn_crate(); // may return 0 on cramped cells while advancing RNG
+        // 2. Non-integer f64 mouse aim coordinates must quantize to f32 in live so replay matches bit-exact.
+        assert_eq!(local_set_mouse_aim(0, 1, 137.123456789123, 211.987654321987), 1);
+        for _ in 0..80 {
+            assert_eq!(local_step_3p(0, 0, 0), 1);
+        }
+        assert!(render_snapshot_json(0) > 0);
+        let live: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
+        let live_checksum = live["checksum"].as_str().unwrap().to_string();
+
+        let len = local_flush_replay();
+        assert!(len > 0);
+        let bytes = read_out_bytes();
+        assert_eq!(replay_load(bytes.as_ptr(), bytes.len()), 1);
+        assert_eq!(replay_seek(80), 1);
+        assert!(render_snapshot_json(2) > 0);
+        let rep: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
+        assert_eq!(
+            rep["checksum"].as_str().unwrap(),
+            live_checksum,
+            "failed spawn_crate + fractional mouse aim must replay bit-exact"
+        );
+    }
+
+    #[test]
+    fn brawl_extra_crate_waits_50_ticks_after_first_wave_instead_of_double_spawning() {
+        assert_eq!(local_set_brawl(1), 1);
+        assert_eq!(local_new_configured(4399, 2, 0, 0, 0), 1);
+        let mut first_wave_tick: Option<u32> = None;
+        let mut first_wave_crates = 0usize;
+        let mut second_wave_tick: Option<u32> = None;
+        for t in 1..=800u32 {
+            assert_eq!(local_step_3p(0, 0, 0), 1);
+            assert!(render_snapshot_json(0) > 0);
+            let snap: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
+            let count = snap["crates"].as_array().map_or(0, Vec::len);
+            if first_wave_tick.is_none() && count > 0 {
+                first_wave_tick = Some(t);
+                first_wave_crates = count;
+            } else if first_wave_tick.is_some() && second_wave_tick.is_none() && count >= 2 {
+                second_wave_tick = Some(t);
+                break;
+            }
+        }
+        let t1 = first_wave_tick.expect("first fair crate wave should spawn");
+        assert_eq!(
+            first_wave_crates, 1,
+            "first wave tick {t1} must spawn only 1 fair crate, not double-spawn with brawl timer"
+        );
+        let t2 = second_wave_tick.expect("brawl extra crate should spawn 50 ticks later");
+        assert!(
+            t2 >= t1 + 50,
+            "extra brawl crate at tick {t2} must wait at least 50 ticks after first wave tick {t1}"
+        );
     }
 }

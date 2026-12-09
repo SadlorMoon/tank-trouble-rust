@@ -9,7 +9,8 @@
 1. **输入通道**：Bot 统一使用 **5 键输入**（前进 / 后退 / 左转 / 右转 / 开火）。经典鼠标仅向人类玩家开放，Bot 协议不包含鼠标瞄准。
 2. **反应延迟**：**0 帧延迟**（不人为削弱 AI，直接以 25 Hz 帧步进硬碰硬）。
 3. **视野公平**：所有 AI（包括内置 Laika 与外部子进程 Bot）仅接收 `visible_for` 过滤后的公开观测；潜伏隐身的地雷（`opacity <= 0.0`）不会出现在观测中，随机种子与对手思考文本不会暴露给其他槽位。
-4. **单源规则真值**：运行以下命令即可从 `tank_core` 实时导出全部物理与武器常数（JSON）：
+4. **人数与组队规则**：支持 `2..=8` 人对局（自由混战或通过 `--teams` 自由编队）。**全友伤生效**——所有武器（含普通弹、特殊武器、死光、蛮牛冲锋）均会击毁队友；同队仅决定胜负结算、颜色标识与 AI 友军识别。
+5. **单源规则真值**：运行以下命令即可从 `tank_core` 实时导出全部物理与武器常数（JSON）：
    ```bash
    ./target/release/tank_arena rules --json
    ```
@@ -83,6 +84,7 @@ cargo build --release -p tank_arena --example starter_rust_bot
     "live_bullets": 1,
     "max_bullets": 5,
     "control_locked": false,
+    "trigger_latched": false,
     "gatling": { "active": false, "spinning": false, "warmup_left": 0, "shots_left": 0 },
     "equipment": null,
     "my_frag": null,
@@ -111,10 +113,10 @@ cargo build --release -p tank_arena --example starter_rust_bot
 
 ### 3.2 Bot 回复给引擎的每帧动作（`BotAction`）
 
-**强烈建议在回复中回显当前观测的 `tick` 字段**，引擎会据此严格丢弃超时的迟到旧帧，防止跨帧错位：
+**强烈建议在回复中同时回显当前观测的 `round` 与 `tick` 字段**，引擎会据此严格丢弃上一局或上一帧超时的迟到旧回复，防止跨局/跨帧错位（未携带 `tick` 的旧模板按兼容模式直接接收最新输出）：
 
 ```json
-{"tick": 42, "forward": true, "backward": false, "left": false, "right": true, "fire": false, "thought": "可选短注"}
+{"round": 1, "tick": 42, "forward": true, "backward": false, "left": false, "right": true, "fire": false, "thought": "可选短注"}
 ```
 
 兼容简写别名：`f` / `b` / `l` / `r` / `shoot`。`thought` 最多保留 120 字符，仅用于回放/排错，不会发给其他 Bot。
@@ -141,10 +143,20 @@ cargo build --release -p tank_arena --example starter_rust_bot
 
 ## 5. 零作弊物理推演模拟器（`sdk/sim.wasm`）
 
-为避免参赛 Bot 把算力和开发额度浪费在手抄碰撞几何上，仓库直接提供由 `tank_core` 编译的 **`sdk/sim.wasm`**（外加可选 Python 封装 [sdk/sim_client.py](../sdk/sim_client.py)）：
+为避免参赛 Bot 把算力和开发额度浪费在手抄碰撞几何上，仓库直接提供由核心引擎编译的 **`sdk/sim.wasm`**（外加可选 Python 封装 [sdk/sim_client.py](../sdk/sim_client.py)）：
 
-- **严格零作弊**：只能通过 `sim_load_obs` 加载公开可见的 `TickObservation` JSON（固定中性沙盘种子、关闭随机刷箱、不包含任何隐身雷），绝不泄露实局隐藏信息。
-- **1:1 同源物理**：底层直接运行 `tank_core::Battle::step_into` 与 `bullet::bounce_step`。
+- **严格零作弊**：只能通过 `sim_load_obs` 加载公开可见的 `TickObservation` JSON（固定中性沙盘种子、关闭随机刷箱、严格拒绝 `opacity <= 0.0` 的隐身雷），绝不泄露实局隐藏信息。
+- **同源物理引擎**：底层直接运行 `tank_core::Battle::step_into` 与 `bullet::bounce_step`。
+- **已建模的状态（可准确推演）**：
+  - 迷宫墙体、坦克运动与平滑贴墙滑动、全友伤判定、护盾与蛮牛冲锋；
+  - 己方 `me.trigger_latched`（其余坦克可通过 `tanks[i].trigger_latched` 由调用方传入，默认 `false`）；
+  - 普通弹（含 `ticks_left` 剩余寿命）、特殊弹体（破片弹/破片/加特林/追踪弹/遥控弹及其 `ticks_left`）、可见地雷（`opacity > 0.0`）、活动激光、蓄力/发射中的死光、己方加特林状态与已落地道具箱；
+  - `sim_step` / `sim_step_n` / `sim_state_json` 输出同步返回 `tanks`（含 `trigger_latched`）、`bullets`、`projectiles`、`mines`（仅可见）、`lasers`、`death_rays`、`crates` 与 `hits`。
+- **刻意不建模的状态（与实局存在差异边界）**：
+  - 潜伏隐身的地雷（`opacity <= 0.0`）；
+  - 未来随机刷新的新道具箱（沙盘内关闭随机刷箱）；
+  - 未显式传入的对手 `trigger_latched` 状态、对手加特林内部计数器；
+  - 依赖实局 RNG 的随机分支（加特林连射散角、破片/地雷引爆后的随机破片方向、坦克正撞墙面平滑侧滑 `clear_sides` 的 ±2° 方向随机决胜）。
 - **导出 C-ABI 接口**：
   - `sim_abi_version() -> u32`
   - `sim_alloc(len)` / `sim_dealloc(ptr, len)` / `sim_out_ptr()` / `sim_out_len()`

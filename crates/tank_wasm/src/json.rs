@@ -152,6 +152,8 @@ pub fn write_net_event_json(out: &mut String, ev: &NetEventView<'_>) {
         push_escaped_str(out, seat_role_key(seat.role));
         let _ = write!(out, ",\"ready\":{},\"name\":", seat.ready);
         push_escaped_str(out, &seat.name);
+        out.push_str(",\"team\":");
+        push_opt_usize(out, seat.team.map(usize::from));
         out.push('}');
     }
     out.push_str("]}");

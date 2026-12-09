@@ -358,6 +358,7 @@ impl StarterRustBot {
         self.prev_fire = fire;
 
         BotAction {
+            round: None,
             tick: None,
             forward,
             backward,
@@ -395,6 +396,7 @@ fn main() {
         let action = match serde_json::from_str::<TickObservation>(trimmed) {
             Ok(obs) => {
                 let mut act = bot.decide(&obs);
+                act.round = Some(obs.round);
                 act.tick = Some(obs.tick);
                 act
             }

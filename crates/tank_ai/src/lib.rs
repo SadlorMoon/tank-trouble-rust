@@ -98,6 +98,11 @@ impl LaikaBot {
             .map_or("待命观察", |round| round.thought)
     }
 
+    /// Returns how many previously observed mines this bot currently remembers in round memory.
+    pub fn known_mines_count(&self) -> usize {
+        self.round.as_ref().map_or(0, |r| r.known_mines.len())
+    }
+
     /// Repeated calls with the same frame return the same input. A new round
     /// clears route, motion history, and trigger state automatically.
     pub fn input(&mut self, maze: &Maze, snapshot: &RenderSnapshot) -> TankInput {

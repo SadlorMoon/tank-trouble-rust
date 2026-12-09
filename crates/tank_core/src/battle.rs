@@ -906,19 +906,6 @@ impl Battle {
         }
     }
 
-    fn effective_teams(&self) -> Option<[u8; MAX_TANKS]> {
-        if let Some(teams) = self.custom_teams {
-            return Some(teams);
-        }
-        if self.is_team_2v2() {
-            let mut teams = [0u8; MAX_TANKS];
-            teams[2] = 1;
-            teams[3] = 1;
-            return Some(teams);
-        }
-        None
-    }
-
     pub const fn tick(&self) -> u64 {
         self.tick
     }
@@ -1020,18 +1007,20 @@ impl Battle {
     }
 
     /// Sets the persistent remote missile aim in maze-local logical coordinates.
+    /// Quantizes to f32 once at entry so live simulation, net wire, and `.ttrep` v2 replay are bit-identical.
     /// Passing None restores keyboard steering for this tank.
     pub fn set_remote_aim(&mut self, id: TankId, aim: Option<Point>) -> bool {
-        self.special.set_remote_aim(id, aim)
+        let q = aim.map(|p| Point::new(f64::from(p.x as f32), f64::from(p.y as f32)));
+        self.special.set_remote_aim(id, q)
     }
 
     /// 设置或清除原版 4399 经典鼠标控制目标点（迷宫局部世界坐标，`settingsUseNewMouseControl == false`）。
-    /// 启用后坦克每帧瞬转对准该点、距离 > 60 像素即前进；传入 `None` 恢复键盘/新版鼠标控制。
+    /// 入口统一量化到 f32 精度，保证实战、联机协议与 `.ttrep` v2 回放逐位一致；传入 `None` 恢复键盘/新版鼠标控制。
     pub fn set_mouse_aim(&mut self, id: TankId, aim: Option<Point>) -> bool {
         if id >= self.tanks.len() || aim.is_some_and(|p| !p.x.is_finite() || !p.y.is_finite()) {
             return false;
         }
-        self.mouse_aim.0[id] = aim;
+        self.mouse_aim.0[id] = aim.map(|p| Point::new(f64::from(p.x as f32), f64::from(p.y as f32)));
         true
     }
 
@@ -1039,6 +1028,11 @@ impl Battle {
     /// 若该坦克当前未处于加特林发射/预热/收枪流程中则返回 `None`。
     pub fn gatling_state(&self, id: TankId) -> Option<(u32, u32)> {
         self.special.gatling_state(id)
+    }
+
+    /// 返回当前可见特殊飞行物的剩余寿命 tick 列表（与 `snapshot().projectiles()` 顺序一一对应）。
+    pub fn projectile_ticks_left(&self) -> Vec<u32> {
+        self.special.projectile_ticks_left()
     }
 
     pub fn snapshot(&self) -> RenderSnapshot {
@@ -1261,12 +1255,12 @@ impl Battle {
         self.crates
             .advance(&self.maze, &mut self.tanks, &mut self.last_events.0);
 
-        let effective_teams = self.effective_teams();
         let custom_teams = self.custom_teams;
         let tanks = &mut self.tanks;
         let events = &mut self.last_events.0;
         self.special.steer_remotes(tanks, inputs, existing_specials);
         let hits_before_toro = hits.len();
+        // 全友伤统一规则（docs/DECISIONS.md）：所有武器含蛮牛均开启友军伤害，队友仅用于同队胜负、颜色与 AI 识别。
         self.special.advance_equipment(
             &self.maze,
             tanks,
@@ -1276,7 +1270,7 @@ impl Battle {
                 rng: &mut self.rng,
                 particles: &mut self.skid_particles,
             },
-            effective_teams.as_ref(),
+            None,
         );
         for &hit in &hits[hits_before_toro..] {
             events.push(SimEvent::Kill {
@@ -1332,7 +1326,7 @@ pub(crate) fn same_team(
     _victim: TankId,
 ) -> bool {
     // 原版 4399 规则与当前所有显式编队模式（FFA / 2v2 / 自定义编队）均开启友军伤害；
-    // 已移除按“人数 == 6”隐式套用 3v3 免友伤的旧分支（蛮牛撞击免友伤由 effective_teams 统一处理）。
+    // 全友伤规则：所有武器与蛮牛冲锋均对队友生效；组队仅决定同队胜负结算、颜色与 AI 友军识别。
     false
 }
 
@@ -2476,7 +2470,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_team_2v2_el_toro_spares_teammate_but_rams_enemy() {
+    fn team_mode_uses_full_friendly_fire_for_bullets_and_el_toro() {
         let maze = corridor(8);
         let spawns = [
             TankPose::new(maze.cell_center(Cell::new(1, 0)).unwrap(), 90.0), // Slot 0 (Red)
@@ -2485,26 +2479,24 @@ mod tests {
             TankPose::new(maze.cell_center(Cell::new(7, 0)).unwrap(), 270.0), // Slot 3 (Blue enemy)
         ];
         let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
-        battle.set_team_2v2(true);
-        assert!(battle.custom_teams().is_none());
+        battle.set_custom_teams(&[0, 0, 1, 1]).unwrap();
         assert!(battle.set_equipment(0, Some(EquipmentKind::ElToro)));
         let idle = [TankInput::default(); 4];
         let mut fire0 = idle;
         fire0[0].fire = true;
         battle.step(&fire0).unwrap();
-        let mut killed_enemy = false;
+        let mut hit_teammate = false;
         for _ in 0..40 {
             let report = battle.step(&idle).unwrap();
-            assert!(
-                battle.tanks()[1].is_alive(),
-                "Built-in 2v2 El Toro must NEVER ram teammate Slot 1"
-            );
-            if report.hits.iter().any(|h| h.owner == 0 && h.victim == 2) {
-                killed_enemy = true;
+            if report.hits.iter().any(|h| h.owner == 0 && h.victim == 1) {
+                hit_teammate = true;
                 break;
             }
         }
-        assert!(killed_enemy, "Built-in 2v2 El Toro must still ram enemy Slot 2");
+        assert!(
+            hit_teammate,
+            "Under full friendly-fire rules, El Toro ramming also hits teammate Slot 1"
+        );
     }
 
     #[test]

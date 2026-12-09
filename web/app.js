@@ -2110,6 +2110,7 @@ class Tank4399App {
     // Load original 4399 sprites + 30 sounds + WASM core + Bot Catalog + Curated Replays + Mods in parallel
     this.fetchBotCatalog();
     this.fetchCuratedReplays();
+    this._retryPendingLocalReplays();
     const modsPromise = this.mods.refreshMods(true);
     const [wasmResult] = await Promise.allSettled([
       this.wasm.load('./tank_wasm.wasm'),
@@ -3490,9 +3491,10 @@ class Tank4399App {
     );
 
     const frag = document.createDocumentFragment();
-    if (!Array.isArray(this.netSeatTeams)) this.netSeatTeams = [];
-    while (this.netSeatTeams.length < seats.length) this.netSeatTeams.push(-1);
-    if (this.netSeatTeams.length > seats.length) this.netSeatTeams = this.netSeatTeams.slice(0, seats.length);
+    // 权威座位队伍由服务端 LobbyUpdate / Welcome 下发，所有客户端（含非房主）直接同步展示。
+    this.netSeatTeams = seats.map((s) =>
+      typeof s.team === 'number' && s.team >= 0 && s.team < 255 ? s.team : -1
+    );
 
     seats.forEach((seat, seatIdx) => {
       const slot = seat.slot ?? seat.id ?? 0;
@@ -3510,6 +3512,7 @@ class Tank4399App {
       if (seat.is_ai || String(seat.role || '').toLowerCase().includes('laika')) tags.push('AI');
       if (seat.ready) tags.push('已准备');
       if (seat.connected === false) tags.push('断线');
+      if (!this.netIsHost && teamChoice >= 0) tags.push(tMeta.label);
       const name = seat.name || `P${slot + 1}`;
       label.textContent = tags.length ? `${name} (${tags.join('/')})` : name;
 
@@ -3518,11 +3521,13 @@ class Tank4399App {
       if (this.netIsHost && !this.pendingDuel) {
         const teamSel = this._createTeamSelect(teamChoice, `${name}队伍`, (val) => {
           this.netSeatTeams[seatIdx] = val;
+          // 按座位下发原始队号（255 表示独立/未选队），由服务端权威保存并广播给全房。
+          const rawTeams = this.netSeatTeams.map((t) => (t >= 0 && t < 255 ? t : 255));
+          const hasAnyExplicit = rawTeams.some((t) => t !== 255);
+          this._sendWsBytes(this.wasm.netEncodeHostSetTeams(hasAnyExplicit ? rawTeams : []));
           const res = this._resolveTeamAssignment(this.netSeatTeams);
           if (!res.valid) {
-            this.showToast('至少需要 2 个不同阵营才能开局', 'warn', 2200);
-          } else {
-            this._sendWsBytes(this.wasm.netEncodeHostSetTeams(res.teamsPayload));
+            this.showToast('当前全部座位处于同一阵营，开局前请至少划分 2 个阵营', 'warn', 2400);
           }
           dot.style.background = getTeamColors(slot, aiMask, false, this._teamChoiceMeta(val).teamId, seat.name).badge;
         });
@@ -3833,14 +3838,102 @@ class Tank4399App {
     return IS_MOBILE_DEVICE ? '60' : 'auto';
   }
 
-  _uploadLocalReplayBytes(bytes, tagHint = 'local', useBeacon = false) {
+  _replayHashKey(bytes) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < bytes.length; i++) {
+      h = Math.imul(h ^ bytes[i], 0x01000193);
+    }
+    return `${bytes.length}_${(h >>> 0).toString(36)}`;
+  }
+
+  _bytesToBase64(bytes) {
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+
+  _base64ToBytes(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  _readPendingReplayQueue() {
+    try {
+      const raw = localStorage.getItem('tt4399_pending_replays_v1');
+      if (!raw) return [];
+      const arr = JSON.parse(raw);
+      return Array.isArray(arr) ? arr : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  _writePendingReplayQueue(queue) {
+    try {
+      if (!queue || queue.length === 0) {
+        localStorage.removeItem('tt4399_pending_replays_v1');
+      } else {
+        localStorage.setItem('tt4399_pending_replays_v1', JSON.stringify(queue.slice(-4)));
+      }
+    } catch (_) {}
+  }
+
+  _enqueuePendingReplay(key, tagHint, bytes) {
+    // 跳过超大单条以防撑爆 localStorage（正常 4399 单局回放通常仅 2KB~30KB）
+    if (!bytes || bytes.length === 0 || bytes.length > 512 * 1024) return;
+    const queue = this._readPendingReplayQueue().filter((item) => item && item.key !== key);
+    queue.push({ key, tag: tagHint || 'local', b64: this._bytesToBase64(bytes), ts: Date.now() });
+    this._writePendingReplayQueue(queue);
+  }
+
+  _removePendingReplay(key) {
+    const queue = this._readPendingReplayQueue();
+    const next = queue.filter((item) => item && item.key !== key);
+    if (next.length !== queue.length) {
+      this._writePendingReplayQueue(next);
+    }
+  }
+
+  async _retryPendingLocalReplays() {
+    if (location.protocol !== 'http:' && location.protocol !== 'https:') return;
+    const queue = this._readPendingReplayQueue();
+    if (queue.length === 0) return;
+    let uploadedAny = false;
+    for (const item of queue) {
+      if (!item || !item.b64 || !item.key) continue;
+      try {
+        const bytes = this._base64ToBytes(item.b64);
+        const file = await this._uploadLocalReplayBytes(bytes, item.tag || 'local_retry', false, item.key);
+        if (file) uploadedAny = true;
+      } catch (_) {}
+    }
+    if (uploadedAny) {
+      this.fetchCuratedReplays(false);
+    }
+  }
+
+  _uploadLocalReplayBytes(bytes, tagHint = 'local', useBeacon = false, existingKey = null) {
     if (!bytes || bytes.length === 0) return Promise.resolve(null);
     if (location.protocol !== 'http:' && location.protocol !== 'https:') return Promise.resolve(null);
+    const key = existingKey || this._replayHashKey(bytes);
     const url = `/api/replays/save?tag=${encodeURIComponent(tagHint || 'local')}`;
+    // 先落本地待传队列，确保上传失败、关闭页面或超过 sendBeacon 64KB 上限时下次启动可补传。
+    this._enqueuePendingReplay(key, tagHint, bytes);
     if (useBeacon && navigator.sendBeacon) {
+      let queued = false;
       try {
-        navigator.sendBeacon(url, new Blob([bytes], { type: 'application/octet-stream' }));
-      } catch (_) {}
+        queued = navigator.sendBeacon(url, new Blob([bytes], { type: 'application/octet-stream' }));
+      } catch (_) {
+        queued = false;
+      }
+      if (queued) {
+        this._removePendingReplay(key);
+      }
       return Promise.resolve(null);
     }
     if (typeof fetch !== 'function') return Promise.resolve(null);
@@ -3853,6 +3946,7 @@ class Tank4399App {
       .then((resp) => (resp.ok ? resp.json() : null))
       .then((data) => {
         if (data?.ok && data?.file) {
+          this._removePendingReplay(key);
           this.fetchCuratedReplays(false);
           return data.file;
         }

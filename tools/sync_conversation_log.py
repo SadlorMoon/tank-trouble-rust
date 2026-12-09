@@ -24,19 +24,57 @@ SECRET_CAPTURE_PATTERNS = [
 ]
 
 HOST_PRIVACY_REPLACEMENTS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"(?<![0-9])175\.178\.241\.22(?![0-9])"), "[SERVER_IP]"),
-    (re.compile(r"(?<![0-9])192\.168\.10\.\d+(?![0-9])"), "[LAN_IP]"),
-    (re.compile(r"(?<![0-9])198\.18\.0\.26(?![0-9])"), "[PROXY_IP]"),
-    (re.compile(r"(?:ssh\.)?102918\.xyz", re.IGNORECASE), "[SSH_TUNNEL_HOST]"),
-    (re.compile(r"DESKTOP-(?:0ROU19T|CGQ9GB1)", re.IGNORECASE), "[LOCAL_HOST]"),
+    # Private LAN RFC1918 IPv4 addresses
     (
         re.compile(
-            r"c(?:%3a|:)(?:\\\\|\\|/)users(?:\\\\|\\|/)(?:cue|administrator)(?=(?:\\\\|\\|/|\b|[^A-Za-z0-9_]))",
+            r"(?<![0-9.])(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?![0-9.])"
+        ),
+        "[LAN_IP]",
+    ),
+    # Local proxy TUN IPv4 range (198.18.0.0/15)
+    (
+        re.compile(r"(?<![0-9.])198\.1[89]\.\d{1,3}\.\d{1,3}(?![0-9.])"),
+        "[PROXY_IP]",
+    ),
+    # Non-loopback public IPv4 addresses
+    (
+        re.compile(
+            r"(?<![0-9.])(?!127\.0\.0\.1|0\.0\.0\.0|255\.255\.255\.255)(?:(?:[1-9]\d?|1\d\d|2[0-4]\d|25[0-5])\.){3}(?:[0-9]|[1-9]\d|1\d\d|2[0-4]\d|25[0-5])(?![0-9.])"
+        ),
+        "[SERVER_IP]",
+    ),
+    # Generic SSH tunnel hostnames (e.g. ssh.<domain>.xyz)
+    (
+        re.compile(r"\bssh\.[A-Za-z0-9-]+\.[A-Za-z]{2,}\b", re.IGNORECASE),
+        "[SSH_TUNNEL_HOST]",
+    ),
+    # Generic Windows default machine names
+    (re.compile(r"\bDESKTOP-[A-Z0-9]{4,12}\b", re.IGNORECASE), "[LOCAL_HOST]"),
+    # Generic Windows user home paths (C:\Users\<name>, c:/Users/<name>, file:///c%3a/Users/<name>)
+    (
+        re.compile(
+            r"c(?:%3a|:)(?:\\\\|\\|/)users(?:\\\\|\\|/)[A-Za-z0-9._-]+(?=(?:\\\\|\\|/|\b|[^A-Za-z0-9_]))",
             re.IGNORECASE,
         ),
         "<USER_HOME>",
     ),
 ]
+
+
+def load_local_redact_rules() -> list[tuple[str, str]]:
+    """Optionally load user-local literal redaction pairs from ~/.tank_redact.json (outside repo)."""
+    cfg_path = Path.home() / ".tank_redact.json"
+    if not cfg_path.is_file():
+        return []
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        pairs = data.get("literal_replacements", [])
+        return [(str(a), str(b)) for a, b in pairs if a]
+    except Exception:
+        return []
+
+
+LOCAL_LITERAL_REPLACEMENTS = load_local_redact_rules()
 
 
 def extract_secrets(text: str) -> set[str]:
@@ -55,6 +93,8 @@ def redact_secrets(text: str, extra_secrets: set[str] | None = None) -> str:
         secrets |= extra_secrets
     for secret in sorted(secrets, key=len, reverse=True):
         text = text.replace(secret, "[REDACTED]")
+    for literal, replacement in LOCAL_LITERAL_REPLACEMENTS:
+        text = text.replace(literal, replacement)
     for pattern, replacement in HOST_PRIVACY_REPLACEMENTS:
         text = pattern.sub(replacement, text)
     return text

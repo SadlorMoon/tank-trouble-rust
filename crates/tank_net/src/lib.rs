@@ -109,6 +109,7 @@ pub struct LobbySeat {
     pub role: SeatRole,
     pub ready: bool,
     pub name: String,
+    pub team: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -273,6 +274,7 @@ impl Writer {
             self.u8(s.role as u8);
             self.bool(s.ready);
             self.str(&s.name);
+            self.opt_slot(s.team);
         }
     }
 }
@@ -400,6 +402,7 @@ impl<'a> Reader<'a> {
                 role: SeatRole::from_u8(self.u8()?)?,
                 ready: self.bool()?,
                 name: self.str(64)?,
+                team: self.opt_slot()?,
             });
         }
         Ok(out)
@@ -968,6 +971,7 @@ mod tests {
                     role: SeatRole::Human,
                     ready: true,
                     name: "P1".into(),
+                    team: Some(0),
                 }],
             },
             ServerMsg::LobbyUpdate {

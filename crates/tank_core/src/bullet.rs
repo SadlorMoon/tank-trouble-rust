@@ -241,6 +241,8 @@ impl Bullet {
     }
 
     pub(crate) fn from_sim(owner: TankId, position: Point, velocity: Point, ticks_left: u32) -> Self {
+        let clamped_ticks = ticks_left.clamp(1, BULLET_LIFETIME);
+        let elapsed = BULLET_LIFETIME.saturating_sub(clamped_ticks);
         Self {
             owner,
             position,
@@ -248,8 +250,8 @@ impl Bullet {
                 velocity.x / BULLET_SUBSTEPS as f64,
                 velocity.y / BULLET_SUBSTEPS as f64,
             ),
-            ticks_left: ticks_left.clamp(1, BULLET_LIFETIME),
-            deadly_delay: 0,
+            ticks_left: clamped_ticks,
+            deadly_delay: BULLET_DEADLY_DELAY.saturating_sub(elapsed),
         }
     }
 

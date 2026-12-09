@@ -7,7 +7,7 @@ use crate::bullet::{
     BULLET_DEADLY_DELAY, BULLET_LIFETIME, BULLET_MUZZLE_OFFSET, BULLET_SPEED, BULLET_SUBSTEPS,
     DEFAULT_LIVE_BULLETS, MAX_LIVE_BULLETS,
 };
-use crate::config::MAX_TANKS;
+use crate::config::MAX_PLAYABLE_TANKS;
 use crate::crate_pickup::{
     BRAWL_CRATE_INTERVAL_TICKS, CRATESPAWNMAZESIZESCALE, CRATESPAWNTIMEBASE, CRATESPAWNTIMERANDOM,
     CRATE_HALF_SIZE, CRATE_TARGET_SCALE, MAX_CRATES,
@@ -132,7 +132,8 @@ pub fn rules_json() -> String {
             "\"round\":{{",
             "\"aftermath_ticks\":{aftermath},\"frozen_ticks\":{frozen},",
             "\"reset_ticks\":{reset},\"end_countdown_ticks\":{end_cd},",
-            "\"friendly_fire_immune_in_team_mode\":true",
+            "\"friendly_fire_enabled\":true,",
+            "\"friendly_fire_immune_in_team_mode\":false",
             "}},",
             "\"tick_resolution_order\":[",
             "\"inputs_and_aim\",",
@@ -154,7 +155,7 @@ pub fn rules_json() -> String {
         ),
         rules_version = RULES_VERSION,
         tick_hz = TICK_HZ,
-        max_tanks = MAX_TANKS,
+        max_tanks = MAX_PLAYABLE_TANKS,
         tank_scale_factor = TANK_SCALE_FACTOR,
         hull_hw = HULL_HALF_WIDTH,
         hull_hh = HULL_HALF_HEIGHT,
