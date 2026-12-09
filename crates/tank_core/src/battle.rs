@@ -438,6 +438,42 @@ impl Battle {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_sim_parts(
+        maze: Maze,
+        settings: BattleSettings,
+        tick: u64,
+        round_number: u64,
+        team_2v2: bool,
+        custom_teams: Option<[u8; MAX_TANKS]>,
+        tanks: Vec<Tank>,
+        bullets: Vec<Bullet>,
+        crates: CrateSystem,
+        special: SpecialWeapons,
+    ) -> Self {
+        let phase = Self::initial_phase(tanks.len());
+        Self {
+            maze,
+            settings,
+            tick,
+            round_number,
+            phase,
+            scores: [0; MAX_TANKS],
+            fixed_maze: None,
+            spread_spawns: false,
+            team_2v2: team_2v2 && tanks.len() == 4,
+            custom_teams,
+            rng: SplitMix64::new(0x51A0_0000_0000_0001),
+            tanks,
+            bullets,
+            skid_particles: Vec::new(),
+            crates,
+            special,
+            last_events: TransientEvents::default(),
+            mouse_aim: TransientMouseAim::default(),
+        }
+    }
+
     /// 出生位置必须在迷宫内，位姿为有限数值，并且坦克轮廓不与墙相交。
     pub fn new(
         maze: Maze,

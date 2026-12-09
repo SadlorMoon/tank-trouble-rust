@@ -240,6 +240,19 @@ impl Bullet {
         self.ticks_left
     }
 
+    pub(crate) fn from_sim(owner: TankId, position: Point, velocity: Point, ticks_left: u32) -> Self {
+        Self {
+            owner,
+            position,
+            step: Point::new(
+                velocity.x / BULLET_SUBSTEPS as f64,
+                velocity.y / BULLET_SUBSTEPS as f64,
+            ),
+            ticks_left: ticks_left.clamp(1, BULLET_LIFETIME),
+            deadly_delay: 0,
+        }
+    }
+
     pub(crate) fn fire(tank: &Tank, maze: &Maze) -> Self {
         let scale = maze.scale();
         let step_size = BULLET_SPEED / BULLET_SUBSTEPS as f64 * (scale / 50.0);

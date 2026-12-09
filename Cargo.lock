@@ -2055,6 +2055,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tank_sim_wasm"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tank_core",
+]
+
+[[package]]
 name = "tank_wasm"
 version = "0.1.0"
 dependencies = [

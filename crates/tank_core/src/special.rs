@@ -722,6 +722,64 @@ impl SpecialWeapons {
         }
     }
 
+    pub(crate) fn add_sim_projectile(
+        &mut self,
+        kind: ProjectileKind,
+        owner: TankId,
+        position: Point,
+        velocity: Point,
+        angle_deg: f64,
+        homing_active: bool,
+        homing_target: Option<TankId>,
+    ) {
+        let (mode, ticks_left) = match kind {
+            ProjectileKind::FragBomb => (FlightMode::Frag { detonated: false }, FRAGLIFETIME),
+            ProjectileKind::Fragment => (
+                FlightMode::Fragment {
+                    fade: None,
+                    rotation: angle_deg,
+                    spin: 0.0,
+                },
+                FRAGLIFETIME,
+            ),
+            ProjectileKind::Gatling => (FlightMode::Gatling, GATLINGLIFETIME),
+            ProjectileKind::Homing => {
+                let phase = if homing_active {
+                    HomingPhase::Seeking(homing_target)
+                } else {
+                    HomingPhase::Blind(HOMINGSTARTUPTIME / 2)
+                };
+                (FlightMode::Homing(phase), HOMINGLIFETIME)
+            }
+            ProjectileKind::RcMissile => (
+                FlightMode::Remote {
+                    angle_deg,
+                    cancelled: false,
+                },
+                REMOTELIFETIME,
+            ),
+        };
+        let substeps = mode.substeps() as f64;
+        self.flights.push(Flight {
+            owner,
+            position,
+            step: Point::new(velocity.x / substeps, velocity.y / substeps),
+            ticks_left,
+            deadly: 0,
+            mode,
+            homing_cache: None,
+            from_mine: TransientFlag(false),
+        });
+    }
+
+    pub(crate) fn refresh_aimers_for_sim(&mut self, maze: &Maze, tanks: &[Tank]) {
+        self.aimers.clear();
+        for tank in tanks.iter().filter(|t| t.is_alive() && t.weapon() == WeaponKind::Laser) {
+            let path = trace_aimer_walls(tank, maze);
+            self.aimers.push(build_aimer_snapshot(tank.id(), &path, tanks));
+        }
+    }
+
     pub(crate) fn encode_state(&self, w: &mut crate::state_codec::BinWriter) {
         let Self {
             tank_count,

@@ -561,6 +561,68 @@ impl Maze {
         Ok(Self::from_grid(grid))
     }
 
+    /// 根据公开观测中的墙段列表 `[x1, y1, x2, y2]` 还原与原局比特一致的 `Maze`。
+    pub fn from_wall_segments(
+        width: u32,
+        height: u32,
+        walls: &[[f64; 4]],
+    ) -> Result<Self, MazeError> {
+        let mut grid = Grid::closed(width, height)?;
+        let scale = scale_for_grid(width, height).ok_or(MazeError::GridTooLarge)?;
+        let eps = 0.05 * scale;
+
+        // 默认所有内部边打通，再按墙段关闭被阻挡的边。
+        let w = width as usize;
+        let h = height as usize;
+        let mut east_blocked = vec![false; w * h];
+        let mut south_blocked = vec![false; w * h];
+
+        for &[x1, y1, x2, y2] in walls {
+            if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
+                continue;
+            }
+            if (y1 - y2).abs() < eps {
+                let row = (y1 / scale).round() as isize;
+                let c0 = (x1.min(x2) / scale).round() as isize;
+                let c1 = (x1.max(x2) / scale).round() as isize;
+                if row > 0 && (row as usize) < h {
+                    let y = (row - 1) as usize;
+                    for c in c0..c1 {
+                        if c >= 0 && (c as usize) < w {
+                            south_blocked[y * w + c as usize] = true;
+                        }
+                    }
+                }
+            } else if (x1 - x2).abs() < eps {
+                let col = (x1 / scale).round() as isize;
+                let r0 = (y1.min(y2) / scale).round() as isize;
+                let r1 = (y1.max(y2) / scale).round() as isize;
+                if col > 0 && (col as usize) < w {
+                    let x = (col - 1) as usize;
+                    for r in r0..r1 {
+                        if r >= 0 && (r as usize) < h {
+                            east_blocked[r as usize * w + x] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        for y in 0..height {
+            for x in 0..width {
+                let idx = y as usize * w + x as usize;
+                let cell = Cell::new(x, y);
+                if x + 1 < width && !east_blocked[idx] {
+                    grid.open(cell, Cell::new(x + 1, y))?;
+                }
+                if y + 1 < height && !south_blocked[idx] {
+                    grid.open(cell, Cell::new(x, y + 1))?;
+                }
+            }
+        }
+        Ok(Self::from_grid(grid))
+    }
+
     pub(crate) fn encode_state(&self, w: &mut crate::state_codec::BinWriter) {
         w.write_u32(self.grid.size.width);
         w.write_u32(self.grid.size.height);

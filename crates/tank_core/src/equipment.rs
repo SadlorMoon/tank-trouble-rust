@@ -121,6 +121,36 @@ pub(crate) enum Equipment {
 }
 
 impl Equipment {
+    pub(crate) fn from_sim_shield(impacts_left: usize, phase: u32) -> Self {
+        let left = impacts_left.min(SHIELD_MAX_IMPACTS);
+        let used = SHIELD_MAX_IMPACTS.saturating_sub(left);
+        let mut impacts = [None; SHIELD_MAX_IMPACTS];
+        for slot in impacts.iter_mut().take(used) {
+            *slot = Some(ShieldImpact {
+                offset: Point::new(0.0, 0.0),
+                age: 20,
+            });
+        }
+        let target_size = if left == 0 { 0.0 } else { SHIELDSIZE };
+        Self::Shield(Shield {
+            size: SHIELDSIZE,
+            drawn_size: SHIELDSIZE,
+            target_size,
+            phase: phase % 42,
+            impacts,
+        })
+    }
+
+    pub(crate) fn from_sim_toro(phase: ToroPhase, impacts_left: u32) -> Self {
+        let impacts = ELTORO_MAX_IMPACTS.saturating_sub(impacts_left.min(ELTORO_MAX_IMPACTS));
+        Self::ElToro(ElToro {
+            phase,
+            impacts,
+            horns: None,
+            trail_edge: None,
+        })
+    }
+
     pub(crate) fn encode_state(&self, w: &mut crate::state_codec::BinWriter) {
         match *self {
             Self::None => w.write_u8(0),

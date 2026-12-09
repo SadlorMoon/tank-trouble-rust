@@ -235,6 +235,7 @@ pub struct SubprocessBot {
     total_latency_us: u64,
     max_latency_us: u64,
     last_thought: Option<String>,
+    pending_late_replies: u32,
     alive: bool,
 }
 
@@ -305,6 +306,7 @@ impl SubprocessBot {
             total_latency_us: 0,
             max_latency_us: 0,
             last_thought: None,
+            pending_late_replies: 0,
             alive: true,
         })
     }
@@ -391,19 +393,23 @@ impl SubprocessBot {
             total_latency_us: 0,
             max_latency_us: 0,
             last_thought: None,
+            pending_late_replies: 0,
             alive: true,
         })
     }
 
     /// Sends one `TickObservation` JSON line and waits up to `timeout` for a `BotAction` reply.
-    /// Never deadlocks even if the child stalls or exits early.
+    /// Discards stale late replies (both via echoed `tick` and in-flight late-reply accounting)
+    /// and never deadlocks even if the child stalls or exits early.
     pub fn step(&mut self, obs: &TickObservation) -> TankInput {
         if !self.alive {
             return TankInput::default();
         }
 
-        // Discard any late responses from previously timed-out ticks.
-        while self.rx.try_recv().is_ok() {}
+        // Drain any late responses that already arrived from previously timed-out ticks.
+        while self.rx.try_recv().is_ok() {
+            self.pending_late_replies = self.pending_late_replies.saturating_sub(1);
+        }
 
         let payload = match serde_json::to_string(obs) {
             Ok(s) => s,
@@ -424,36 +430,64 @@ impl SubprocessBot {
         }
 
         let start = Instant::now();
+        let deadline = start + self.timeout;
         self.total_ticks = self.total_ticks.saturating_add(1);
 
-        match self.rx.recv_timeout(self.timeout) {
-            Ok(line) => {
-                let elapsed_us = start.elapsed().as_micros() as u64;
-                self.total_latency_us = self.total_latency_us.saturating_add(elapsed_us);
-                self.max_latency_us = self.max_latency_us.max(elapsed_us);
-
-                match serde_json::from_str::<BotAction>(&line) {
-                    Ok(action) => {
-                        if let Some(thought) = action.truncated_thought() {
-                            if !thought.is_empty() {
-                                self.last_thought = Some(thought);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(remaining) {
+                Ok(line) => {
+                    let parsed = serde_json::from_str::<BotAction>(&line);
+                    match parsed {
+                        Ok(action) => {
+                            if let Some(reply_tick) = action.tick {
+                                if reply_tick < obs.tick {
+                                    // Explicit stale tick echo from an earlier timed-out frame: discard and keep waiting.
+                                    self.pending_late_replies =
+                                        self.pending_late_replies.saturating_sub(1);
+                                    continue;
+                                }
+                                self.pending_late_replies = 0;
+                            } else if self.pending_late_replies > 0 {
+                                // Legacy untagged bot: this first arriving line belongs to an earlier timed-out tick.
+                                self.pending_late_replies -= 1;
+                                continue;
                             }
+
+                            let elapsed_us = start.elapsed().as_micros() as u64;
+                            self.total_latency_us = self.total_latency_us.saturating_add(elapsed_us);
+                            self.max_latency_us = self.max_latency_us.max(elapsed_us);
+                            if let Some(thought) = action.truncated_thought() {
+                                if !thought.is_empty() {
+                                    self.last_thought = Some(thought);
+                                }
+                            }
+                            return action.to_tank_input();
                         }
-                        action.to_tank_input()
+                        Err(_) => {
+                            if self.pending_late_replies > 0 {
+                                self.pending_late_replies -= 1;
+                                continue;
+                            }
+                            let elapsed_us = start.elapsed().as_micros() as u64;
+                            self.total_latency_us = self.total_latency_us.saturating_add(elapsed_us);
+                            self.max_latency_us = self.max_latency_us.max(elapsed_us);
+                            return TankInput::default();
+                        }
                     }
-                    Err(_) => TankInput::default(),
                 }
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                self.timeouts = self.timeouts.saturating_add(1);
-                let elapsed_us = self.timeout.as_micros() as u64;
-                self.total_latency_us = self.total_latency_us.saturating_add(elapsed_us);
-                self.max_latency_us = self.max_latency_us.max(elapsed_us);
-                TankInput::default()
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                self.alive = false;
-                TankInput::default()
+                Err(RecvTimeoutError::Timeout) => {
+                    self.timeouts = self.timeouts.saturating_add(1);
+                    self.pending_late_replies = self.pending_late_replies.saturating_add(1);
+                    let elapsed_us = self.timeout.as_micros() as u64;
+                    self.total_latency_us = self.total_latency_us.saturating_add(elapsed_us);
+                    self.max_latency_us = self.max_latency_us.max(elapsed_us);
+                    return TankInput::default();
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.alive = false;
+                    return TankInput::default();
+                }
             }
         }
     }

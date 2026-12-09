@@ -6,6 +6,7 @@ use tank_ai::{LaikaBot, LaikaStatus, WorldThreats};
 use tank_core::{
     Battle, BattleSettings, CrateSettings, EquipmentKind, Hit, MazeOptions, Point,
     ReplayActionKind, RoundPhase, RoundRecorder, TankInput, WeaponKind,
+    BRAWL_CRATE_INTERVAL_TICKS,
 };
 use tank_net::{
     decode_input_byte, decode_server_msg_with_mouse, encode_client_input_with_mouse,
@@ -21,7 +22,6 @@ use crate::tracker::FrameTracker;
 use crate::ttrep::TtrepReplay;
 
 const REPLAY_KEYFRAME_INTERVAL: u32 = 100;
-const BRAWL_CRATE_INTERVAL_TICKS: u64 = 50; // 2.0s at 25Hz
 const MIN_AUTO_REPLAY_TICKS: u32 = 25; // >= 1.0s
 const MAX_PENDING_LOCAL_REPLAYS: usize = 8;
 

@@ -107,6 +107,7 @@ pub struct ArenaConfig {
     pub timeout_ms: u64,
     pub start_weapons: Vec<(TankId, WeaponKind)>,
     pub start_equips: Vec<(TankId, Option<EquipmentKind>)>,
+    pub brawl_crates: bool,
     pub brawl_shield: bool,
     pub spread_spawns: bool,
     pub team_2v2: bool,
@@ -132,6 +133,7 @@ impl Default for ArenaConfig {
             timeout_ms: 100,
             start_weapons: Vec::new(),
             start_equips: Vec::new(),
+            brawl_crates: false,
             brawl_shield: false,
             spread_spawns: false,
             team_2v2: false,
@@ -562,6 +564,9 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
         let mut round_ticks = 0u32;
         let mut round_action_score = 0u64;
         let mut hits = Vec::new();
+        let mut next_brawl_crate_tick = battle
+            .tick()
+            .saturating_add(tank_core::BRAWL_CRATE_INTERVAL_TICKS);
 
         let mut full_snap = battle.snapshot();
 
@@ -657,6 +662,15 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
             let new_tick = battle
                 .step_into(&inputs, &mut hits)
                 .map_err(|e| format!("battle step failed on round {round_number}: {e}"))?;
+            if config.brawl_crates
+                && battle.phase() == RoundPhase::Playing
+                && battle.first_crate_wave_done()
+                && new_tick >= next_brawl_crate_tick
+            {
+                let _ = battle.debug_spawn_crate();
+                next_brawl_crate_tick =
+                    new_tick.saturating_add(tank_core::BRAWL_CRATE_INTERVAL_TICKS);
+            }
             round_ticks = round_ticks.saturating_add(1);
             total_ticks = total_ticks.saturating_add(1);
 

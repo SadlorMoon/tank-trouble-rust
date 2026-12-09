@@ -418,6 +418,25 @@ impl Tank {
         }
     }
 
+    pub(crate) fn from_sim(
+        id: TankId,
+        pose: TankPose,
+        scale: f64,
+        alive: bool,
+        weapon: WeaponKind,
+        mines_left: u32,
+        equipment: Equipment,
+        missile_launched: bool,
+    ) -> Self {
+        let mut tank = Self::new(id, pose, scale);
+        tank.alive = alive;
+        tank.weapon = weapon;
+        tank.mines_left = mines_left;
+        tank.equipment = equipment;
+        tank.missile_launched = missile_launched;
+        tank
+    }
+
     pub(crate) fn encode_state(&self, w: &mut crate::state_codec::BinWriter) {
         let Self {
             id,

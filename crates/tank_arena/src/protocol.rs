@@ -198,6 +198,8 @@ pub struct BulletObs {
     pub y: f64,
     pub vx: f64,
     pub vy: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticks_left: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -259,7 +261,7 @@ pub struct TickObservation {
     pub round: u64,
     pub phase: String,
     pub my_id: TankId,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub brawl_shield: bool,
     #[serde(default)]
     pub team_2v2: bool,
@@ -296,6 +298,8 @@ impl EndMessage {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotAction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick: Option<u64>,
     #[serde(default, alias = "f")]
     pub forward: bool,
     #[serde(default, alias = "b")]
@@ -566,15 +570,18 @@ pub fn build_tick_observation(
         }
     };
 
+    let raw_bullets = battle.bullets();
     let bullets = visible
         .bullets()
         .iter()
-        .map(|b| BulletObs {
+        .enumerate()
+        .map(|(idx, b)| BulletObs {
             owner: b.owner,
             x: b.position.x,
             y: b.position.y,
             vx: b.velocity.x,
             vy: b.velocity.y,
+            ticks_left: raw_bullets.get(idx).map(|rb| rb.ticks_left()),
         })
         .collect();
 

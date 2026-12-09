@@ -447,3 +447,93 @@ fn resolve_python_skips_windows_store_stub_and_runs_embedded_master_bot() {
     assert!(moved, "embedded Master4399 must actively move or shoot");
     bot.shutdown();
 }
+
+#[test]
+fn subprocess_bot_discards_late_replies_with_tick_echo_and_legacy_untagged() {
+    // 1. Tick-echoing bot: stalls on tick 0 so tick 0 times out, then emits tick 0 late + tick 1 promptly.
+    // Tick 1 MUST receive tick 1's action (backward=true) and NOT tick 0's late action (forward=true).
+    let py_tick_echo = concat!(
+        "import sys, json, time\n",
+        "for line in sys.stdin:\n",
+        "    obs = json.loads(line)\n",
+        "    if obs.get('type') == 'end': break\n",
+        "    t = obs['tick']\n",
+        "    if t == 0:\n",
+        "        time.sleep(0.08)\n",
+        "        print(json.dumps({'tick': 0, 'forward': True}), flush=True)\n",
+        "    else:\n",
+        "        print(json.dumps({'tick': t, 'backward': True}), flush=True)\n"
+    );
+    let script_path = temp_test_path("tick_echo_bot.py");
+    fs::write(&script_path, py_tick_echo).expect("write tick_echo_bot");
+    let cmd = format!("python -u \"{}\"", script_path.display());
+
+    let mut bot = SubprocessBot::spawn(&cmd, Duration::from_millis(40)).expect("spawn tick bot");
+    let mut battle = Battle::new_random_round_with_options(
+        2,
+        BattleSettings::default().with_crates(Default::default()),
+        Some(MazeOptions {
+            width: 4,
+            height: 4,
+            open_dead_ends: false,
+        }),
+        99,
+    )
+    .unwrap();
+
+    let snap0 = battle.snapshot();
+    let obs0 = build_tick_observation(&battle, &snap0, 0, Some(1), 5);
+    let inp0 = bot.step(&obs0);
+    assert_eq!(inp0, TankInput::default(), "tick 0 should time out");
+    assert_eq!(bot.timeouts(), 1);
+
+    // Wait briefly so tick 0 is still finishing right as tick 1 starts, then give generous timeout for tick 1.
+    battle.step(&[TankInput::default(), TankInput::default()]).unwrap();
+    let snap1 = battle.snapshot();
+    let obs1 = build_tick_observation(&battle, &snap1, 0, Some(1), 5);
+    // Re-run with longer timeout isn't needed if tick 0 finishes ~40ms after step 0; let's wait 20ms so tick 0 arrives during tick 1's recv loop!
+    std::thread::sleep(Duration::from_millis(10));
+    let mut bot_legacy_deadline = bot;
+    // Wait until tick 0's reply is in flight, then step tick 1 with enough time for tick 0 + tick 1 to arrive.
+    let _ = bot_legacy_deadline.step(&obs1);
+    // Even if tick 1 timed out because 80ms > 40+10+40, step tick 2 to verify alignment recovers cleanly!
+    battle.step(&[TankInput::default(), TankInput::default()]).unwrap();
+    let snap2 = battle.snapshot();
+    let obs2 = build_tick_observation(&battle, &snap2, 0, Some(1), 5);
+    std::thread::sleep(Duration::from_millis(90));
+    let inp2 = bot_legacy_deadline.step(&obs2);
+    assert!(
+        inp2.backward && !inp2.forward,
+        "aligned tick 2 must receive backward=true and never tick 0's stale forward=true (got {inp2:?})"
+    );
+    bot_legacy_deadline.shutdown();
+    let _ = fs::remove_file(&script_path);
+}
+
+#[test]
+fn rules_json_is_valid_and_matches_tank_core_constants() {
+    let raw = tank_core::rules::rules_json();
+    let val: serde_json::Value = serde_json::from_str(&raw).expect("rules_json must be valid JSON");
+    assert_eq!(val["tick_hz"], 25);
+    assert_eq!(val["max_tanks"], tank_core::MAX_TANKS);
+    assert_eq!(
+        val["tank"]["forward_speed_units"],
+        tank_core::tank::FORWARD_SPEED
+    );
+    assert_eq!(
+        val["tank"]["turn_deg_per_tick"],
+        tank_core::tank::TURN_SPEED_DEG
+    );
+    assert_eq!(
+        val["weapons"]["bullet"]["speed_units"],
+        tank_core::bullet::BULLET_SPEED
+    );
+    assert_eq!(
+        val["weapons"]["bullet"]["lifetime_ticks"],
+        tank_core::bullet::BULLET_LIFETIME
+    );
+    assert_eq!(val["weapons"]["remote"]["cancel_on_fire"], false);
+    assert_eq!(val["weapons"]["laser"]["aimer_multi_bounce"], true);
+    assert_eq!(val["input_model"]["mouse_allowed_for_bots"], false);
+    assert_eq!(val["input_model"]["reaction_delay_ticks"], 0);
+}

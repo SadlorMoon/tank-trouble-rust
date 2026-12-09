@@ -8,6 +8,7 @@ pub const CRATESPAWNTIMEBASE: u32 = 350;
 pub const CRATESPAWNTIMERANDOM: u32 = 200;
 pub const CRATESPAWNMAZESIZESCALE: f64 = 2000.0;
 pub const MAX_CRATES: usize = 3;
+pub const BRAWL_CRATE_INTERVAL_TICKS: u64 = 50;
 pub const CRATE_HALF_SIZE: f64 = 10.0;
 pub const CRATE_TARGET_SCALE: f64 = 1.5;
 
@@ -251,6 +252,34 @@ impl CrateSystem {
         };
         system.reset_round(maze, tanks, rng);
         system
+    }
+
+    pub(crate) fn from_sim(maze: &Maze, items: &[(Point, CrateReward, bool)]) -> Self {
+        let scale = maze.scale();
+        let target_scale = (scale * CRATE_TARGET_SCALE) / 100.0;
+        let boxes = items
+            .iter()
+            .map(|&(position, reward, landed)| CratePickup {
+                cell: maze.cell_at(position).unwrap_or(Cell::new(0, 0)),
+                view: CrateSnapshot {
+                    position,
+                    angle_deg: 0.0,
+                    scale: if landed { target_scale } else { target_scale * 0.5 },
+                    landed,
+                },
+                reward,
+                scale_speed: if landed { 0.0 } else { scale / 5.0 },
+            })
+            .collect();
+        Self {
+            settings: CrateSettings::new(0, 1.0),
+            timer: f64::INFINITY,
+            first_wave_done: true,
+            reachable: Vec::new(),
+            boxes,
+            enabled: Vec::new(),
+            enabled_equipment: Vec::new(),
+        }
     }
 
     pub(crate) fn settings(&self) -> CrateSettings {

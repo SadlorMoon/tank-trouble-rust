@@ -11,7 +11,7 @@ use tank_ai::{LaikaBot, WorldThreats};
 use tank_arena::{build_tick_observation, SubprocessBot, TickObservation};
 use tank_core::{
     Battle, CrateSettings, Hit, MazeOptions, Point, RenderSnapshot, RoundPhase, RoundRecorder,
-    SimEvent, TankInput, MAX_TANKS,
+    SimEvent, TankInput, BRAWL_CRATE_INTERVAL_TICKS, MAX_TANKS,
 };
 use tank_net::{
     decode_input_byte, encode_input_byte, encode_tick_broadcast_with_mouse, ClientMsg, HostAction,
@@ -35,7 +35,6 @@ const EMPTY_MATCH_IDLE_SECS: u64 = 120;
 const SUBPROCESS_BOT_TIMEOUT: Duration = Duration::from_millis(60);
 /// Shared per-tick deadline across all parallel Python subprocess bots (keeps 25Hz = 40ms rock-solid).
 const PARALLEL_BOT_TICK_DEADLINE: Duration = Duration::from_millis(28);
-const BRAWL_CRATE_INTERVAL_TICKS: u64 = 50;
 
 #[derive(Clone, Debug)]
 pub(crate) enum OutboundFrame {
@@ -1474,11 +1473,6 @@ impl Room {
         if active.has_server_bots {
             active.battle.snapshot_into(&mut active.snapshot);
         }
-        if active.has_laika {
-            active
-                .world_threats
-                .update(active.battle.maze(), &active.snapshot);
-        }
 
         let current_tick = active.battle.tick();
         let round_num = active.battle.round_number();
@@ -1500,6 +1494,7 @@ impl Room {
                 active.server_bots[slot] = Some(ServerBot::Laika(
                     LaikaBot::new(slot, active.options.battle).with_round_start_seed(seed),
                 ));
+                active.has_laika = true;
                 continue;
             }
             if let Some(ServerBot::Subprocess(sub)) = active.server_bots[slot].as_mut() {
@@ -1519,16 +1514,28 @@ impl Room {
             }
         }
 
+        // Fair zero-cheat visibility for server-side Laika bots (filters cloaked mines with opacity <= 0).
+        let visible_snapshot = if active.has_laika {
+            let vis = active.snapshot.visible_for(None);
+            active.world_threats.update(active.battle.maze(), &vis);
+            Some(vis)
+        } else {
+            None
+        };
+
         // Phase 2: Compute Rust Laika bots & human inputs while Python worker threads are running.
         for slot in 0..tank_count {
             let seat = &self.seats[slot];
             match active.server_bots[slot].as_mut() {
                 Some(ServerBot::Laika(bot)) => {
-                    let is_alive = active.snapshot.tanks().get(slot).is_some_and(|t| t.alive);
+                    let vis = visible_snapshot
+                        .as_ref()
+                        .expect("visible snapshot created when has_laika is true");
+                    let is_alive = vis.tanks().get(slot).is_some_and(|t| t.alive);
                     let inp = if is_alive {
                         bot.decide_snapshot_with_threats(
                             active.battle.maze(),
-                            &active.snapshot,
+                            vis,
                             &active.world_threats,
                         )
                     } else {
@@ -2095,5 +2102,51 @@ mod tests {
             "concurrent Tokio task must run while awaiting subprocess bot reply"
         );
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn server_laika_only_receives_visible_snapshot_and_never_sees_cloaked_mines() {
+        let mut room = Room::new_headless_benchmark(2, 4399).expect("headless benchmark room");
+        let active = room.active_match.as_mut().expect("active match");
+        // Equip human slot 0 with Mine and drop a mine, then advance until it cloaks (opacity <= 0).
+        assert!(active.battle.debug_set_weapon(0, tank_core::WeaponKind::Mine));
+        let fire0 = [
+            TankInput {
+                fire: true,
+                ..TankInput::default()
+            },
+            TankInput::default(),
+        ];
+        let idle = [TankInput::default(), TankInput::default()];
+        let mut hits = Vec::new();
+        active.battle.step_into(&fire0, &mut hits).unwrap();
+        let mut cloaked = false;
+        for _ in 0..80 {
+            active.battle.step_into(&idle, &mut hits).unwrap();
+            let full = active.battle.snapshot();
+            if full.mines().iter().any(|m| m.opacity <= 0.0) {
+                cloaked = true;
+                break;
+            }
+        }
+        assert!(cloaked, "mine should cloak within 80 ticks");
+
+        // Replace slot 1's Laika with a brand-new Laika that has NEVER observed the mine before cloaking.
+        let fresh_laika = LaikaBot::new(1, active.options.battle).with_round_start_seed(4399);
+        active.server_bots[1] = Some(ServerBot::Laika(fresh_laika));
+
+        // Run one authoritative tick through prepare_tick_and_dispatch:
+        // full snapshot contains the cloaked mine, while visible_for(None) hides it.
+        let _ = room.prepare_tick_and_dispatch().expect("prepare tick");
+        let active = room.active_match.as_ref().expect("active match");
+        assert!(
+            active.snapshot.mines().iter().any(|m| m.opacity <= 0.0),
+            "raw authoritative snapshot still holds the cloaked mine"
+        );
+        let vis = active.snapshot.visible_for(None);
+        assert!(
+            vis.mines().is_empty(),
+            "visible_for(None) fed to server Laika must strip all cloaked mines"
+        );
     }
 }
