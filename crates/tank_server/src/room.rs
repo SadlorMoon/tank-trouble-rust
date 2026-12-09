@@ -153,6 +153,7 @@ struct AsyncServerBot {
     resp_rx: mpsc::UnboundedReceiver<(u64, TankInput)>,
     last_input: TankInput,
     in_flight_tick: Option<u64>,
+    dead: bool,
 }
 
 impl AsyncServerBot {
@@ -166,6 +167,9 @@ impl AsyncServerBot {
                     match msg {
                         BotWorkerMsg::Step { tick, obs } => {
                             let inp = sub.step(&obs);
+                            if !sub.is_alive() {
+                                break;
+                            }
                             if resp_tx.send((tick, inp)).is_err() {
                                 break;
                             }
@@ -182,24 +186,40 @@ impl AsyncServerBot {
             resp_rx,
             last_input: TankInput::default(),
             in_flight_tick: None,
+            dead: false,
         }
     }
 
+    fn is_dead(&self) -> bool {
+        self.dead
+    }
+
     fn drain_late_replies(&mut self) {
-        while let Ok((tick, inp)) = self.resp_rx.try_recv() {
-            self.last_input = inp;
-            if self.in_flight_tick == Some(tick) {
-                self.in_flight_tick = None;
+        loop {
+            match self.resp_rx.try_recv() {
+                Ok((tick, inp)) => {
+                    self.last_input = inp;
+                    if self.in_flight_tick == Some(tick) {
+                        self.in_flight_tick = None;
+                    }
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.dead = true;
+                    self.in_flight_tick = None;
+                    break;
+                }
             }
         }
     }
 
     fn dispatch(&mut self, tick: u64, obs: TickObservation) -> bool {
         self.drain_late_replies();
-        if self.in_flight_tick.is_some() {
+        if self.dead || self.in_flight_tick.is_some() {
             return false;
         }
         let Some(tx) = &self.req_tx else {
+            self.dead = true;
             return false;
         };
         match tx.try_send(BotWorkerMsg::Step {
@@ -210,12 +230,19 @@ impl AsyncServerBot {
                 self.in_flight_tick = Some(tick);
                 true
             }
-            Err(_) => false,
+            Err(std_mpsc::TrySendError::Disconnected(_)) => {
+                self.dead = true;
+                false
+            }
+            Err(std_mpsc::TrySendError::Full(_)) => false,
         }
     }
 
     async fn collect_until(&mut self, target_tick: u64, deadline: Instant) -> TankInput {
         self.drain_late_replies();
+        if self.dead {
+            return TankInput::default();
+        }
         if self.in_flight_tick != Some(target_tick) {
             return self.last_input;
         }
@@ -229,6 +256,7 @@ impl AsyncServerBot {
                     }
                 }
                 Ok(None) => {
+                    self.dead = true;
                     self.in_flight_tick = None;
                     return TankInput::default();
                 }
@@ -1410,6 +1438,20 @@ impl Room {
         // Phase 1: Dispatch all alive subprocess bots concurrently so 7 Python bots in 8P Brawl
         // overlap in parallel instead of stacking sequentially on the room task.
         for slot in 0..tank_count {
+            let needs_fallback = matches!(
+                active.server_bots[slot].as_ref(),
+                Some(ServerBot::Subprocess(sub)) if sub.is_dead()
+            );
+            if needs_fallback {
+                eprintln!(
+                    "[tank_server] subprocess bot on slot {slot} exited unexpectedly; falling back to LaikaBot"
+                );
+                let seed = mix64(active.seed ^ ((slot as u64 + 1) * 0x9e37_79b9));
+                active.server_bots[slot] = Some(ServerBot::Laika(
+                    LaikaBot::new(slot, active.options.battle).with_round_start_seed(seed),
+                ));
+                continue;
+            }
             if let Some(ServerBot::Subprocess(sub)) = active.server_bots[slot].as_mut() {
                 let is_alive = active.snapshot.tanks().get(slot).is_some_and(|t| t.alive);
                 if is_alive {
@@ -1930,6 +1972,7 @@ mod tests {
             resp_rx,
             last_input: TankInput::default(),
             in_flight_tick: Some(7),
+            dead: false,
         };
 
         let other_task_ran = Arc::new(AtomicBool::new(false));

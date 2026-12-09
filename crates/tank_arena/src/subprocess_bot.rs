@@ -1,14 +1,165 @@
 //! Windows-safe non-blocking JSON-Lines subprocess bot runner.
 
 use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use tank_core::TankInput;
 
 use crate::protocol::{BotAction, EndMessage, TickObservation};
+
+#[cfg(windows)]
+fn configure_hidden_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn configure_hidden_window(_cmd: &mut Command) {}
+
+fn probe_python3(program: &str) -> bool {
+    let mut cmd = Command::new(program);
+    cmd.args([
+        "-I",
+        "-c",
+        "import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    configure_hidden_window(&mut cmd);
+    cmd.status().is_ok_and(|s| s.success())
+}
+
+fn is_windows_store_stub(path: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        let lower = path.to_string_lossy().to_ascii_lowercase();
+        lower.contains(r"\microsoft\windowsapps\")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Resolves a verified, runnable Python 3 interpreter path once per process.
+///
+/// On Windows 11, `%LOCALAPPDATA%\Microsoft\WindowsApps\python.exe` often precedes the real
+/// Python installation on `%PATH%` and exits immediately with code 9009 (Microsoft Store stub),
+/// which would otherwise fool `Command::new("python").spawn()` into succeeding while every bot
+/// stalls forever. This resolver skips Store stubs, probes every candidate with `CREATE_NO_WINDOW`,
+/// and checks `py -3` as well as standard Python 3 install directories.
+pub fn resolve_python_executable() -> Option<String> {
+    static RESOLVED: OnceLock<Option<String>> = OnceLock::new();
+    RESOLVED
+        .get_or_init(|| {
+            if let Ok(explicit) = std::env::var("TANK_PYTHON") {
+                let trimmed = explicit.trim();
+                if !trimmed.is_empty() && probe_python3(trimmed) {
+                    return Some(trimmed.to_string());
+                }
+            }
+
+            let mut candidates: Vec<String> = Vec::new();
+            let mut push_unique = |cand: String| {
+                if !cand.is_empty() && !candidates.iter().any(|c| c.eq_ignore_ascii_case(&cand)) {
+                    candidates.push(cand);
+                }
+            };
+
+            if let Some(path_os) = std::env::var_os("PATH") {
+                #[cfg(windows)]
+                let names = ["python.exe", "python3.exe"];
+                #[cfg(not(windows))]
+                let names = ["python3", "python"];
+                for dir in std::env::split_paths(&path_os) {
+                    for name in names {
+                        let full = dir.join(name);
+                        if full.is_file() && !is_windows_store_stub(&full) {
+                            push_unique(full.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            }
+
+            #[cfg(windows)]
+            {
+                // Query the official Windows Python Launcher (`py -3`) for the real executable path.
+                let mut py_cmd = Command::new("py");
+                py_cmd
+                    .args(["-3", "-c", "import sys; print(sys.executable)"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+                configure_hidden_window(&mut py_cmd);
+                if let Ok(out) = py_cmd.output() {
+                    if out.status.success() {
+                        let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        if !line.is_empty() && !is_windows_store_stub(std::path::Path::new(&line)) {
+                            push_unique(line);
+                        }
+                    }
+                }
+
+                // Fallback scan of common Windows Python 3 installation folders.
+                let mut roots: Vec<PathBuf> = Vec::new();
+                if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+                    roots.push(PathBuf::from(local_app).join("Programs").join("Python"));
+                }
+                if let Ok(prog_files) = std::env::var("ProgramFiles") {
+                    roots.push(PathBuf::from(prog_files));
+                }
+                roots.push(PathBuf::from(r"C:\"));
+                for root in roots {
+                    if let Ok(entries) = std::fs::read_dir(&root) {
+                        let mut dirs: Vec<PathBuf> = entries
+                            .flatten()
+                            .map(|e| e.path())
+                            .filter(|p| {
+                                p.is_dir()
+                                    && p.file_name()
+                                        .and_then(|n| n.to_str())
+                                        .is_some_and(|n| {
+                                            n.to_ascii_lowercase().starts_with("python3")
+                                        })
+                            })
+                            .collect();
+                        dirs.sort();
+                        dirs.reverse(); // Prefer newest Python 3.x
+                        for d in dirs {
+                            let exe = d.join("python.exe");
+                            if exe.is_file() {
+                                push_unique(exe.to_string_lossy().into_owned());
+                            }
+                        }
+                    }
+                }
+            }
+
+            #[cfg(not(windows))]
+            {
+                push_unique("python3".to_string());
+                push_unique("python".to_string());
+            }
+
+            candidates.into_iter().find(|cand| probe_python3(cand))
+        })
+        .clone()
+}
+
+fn is_generic_python_command(program: &str) -> bool {
+    matches!(
+        program.to_ascii_lowercase().as_str(),
+        "python" | "python3" | "python.exe" | "python3.exe"
+    )
+}
 
 /// Splits a command line using Windows `CommandLineToArgvW`-compatible double-quote rules.
 ///
@@ -94,15 +245,26 @@ impl SubprocessBot {
             return Err("bot command is empty".to_string());
         };
 
-        let mut child = Command::new(program)
-            .args(rest)
+        let resolved_program: String = if is_generic_python_command(program) {
+            resolve_python_executable().ok_or_else(|| {
+                format!("failed to spawn `{command}`: no working Python 3 executable found on system")
+            })?
+        } else {
+            program.clone()
+        };
+
+        let mut cmd = Command::new(&resolved_program);
+        cmd.args(rest)
             .env("PYTHONUTF8", "1")
             .env("PYTHONIOENCODING", "utf-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::null());
+        configure_hidden_window(&mut cmd);
+
+        let mut child = cmd
             .spawn()
-            .map_err(|e| format!("failed to spawn `{command}`: {e}"))?;
+            .map_err(|e| format!("failed to spawn `{command}` (via `{resolved_program}`): {e}"))?;
 
         let stdin = child
             .stdin
@@ -166,30 +328,21 @@ impl SubprocessBot {
         const BOOTSTRAP: &str = "import base64,sys,zlib;k=int(sys.argv[1]);r=base64.b64decode(sys.stdin.readline().strip());s=zlib.decompress(bytes((b^((k+i*37)&255))for i,b in enumerate(r))).decode('utf-8');exec(compile(s,'<bot>','exec'),{'__name__':'__main__'})";
         let key_arg = mask_key.to_string();
 
-        let mut last_err = String::new();
-        let mut spawned: Option<Child> = None;
-        for prog in ["python", "python3"] {
-            match Command::new(prog)
-                .args(["-I", "-B", "-c", BOOTSTRAP, &key_arg, label])
-                .env("PYTHONUTF8", "1")
-                .env("PYTHONIOENCODING", "utf-8")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit())
-                .spawn()
-            {
-                Ok(child) => {
-                    spawned = Some(child);
-                    break;
-                }
-                Err(e) => {
-                    last_err = format!("{prog}: {e}");
-                }
-            }
-        }
+        let python = resolve_python_executable().ok_or_else(|| {
+            format!("failed to spawn built-in bot `{label}`: no working Python 3 executable found")
+        })?;
 
-        let mut child = spawned.ok_or_else(|| {
-            format!("failed to spawn built-in bot `{label}` (requires Python 3 on PATH): {last_err}")
+        let mut cmd = Command::new(&python);
+        cmd.args(["-I", "-B", "-c", BOOTSTRAP, &key_arg, label])
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        configure_hidden_window(&mut cmd);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            format!("failed to spawn built-in bot `{label}` (via `{python}`): {e}")
         })?;
 
         let stdin_raw = child

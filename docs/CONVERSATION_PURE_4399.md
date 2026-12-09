@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 6075 条步骤事件）
-> 完整无截断渲染：140 轮用户输入，983 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 6143 条步骤事件）
+> 完整无截断渲染：141 轮用户输入，987 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -3825,7 +3825,7 @@ WebSocket 握手直接返回了 `101 Switching Protocols`，确认 `[SSH_TUNNEL_
 
 ### Assistant #461 (2026-12-05T05:53:04Z)
 
-你电脑的 OpenSSH 服务端配置目前仅开启了 `password` 认证（为了不擅动你系统层的 `sshd_config` 配置，我不改系统服务），改用本机私有[REDACTED]ACTED]（存在本机 `<USER_HOME>\.gemini\tools\` 下，绝不进入代码仓库）让 `tanktest_ssh.py` 免命令行传密自动登录；接下来立刻进入第二步：在 `Desktop\tanktest\tank-trouble-rust` 拉取最新代码并用 16 线程编译全套 Release 二进制。
+你电脑的 OpenSSH 服务端配置目前仅开启了 `password` 认证（为了不擅动你系统层的 `sshd_config` 配置，我不改系统服务），改用本机私有[REDACTED]（存在本机 `<USER_HOME>\.gemini\tools\` 下，绝不进入代码仓库）让 `tanktest_ssh.py` 免命令行传密自动登录；接下来立刻进入第二步：在 `Desktop\tanktest\tank-trouble-rust` 拉取最新代码并用 16 线程编译全套 Release 二进制。
 
 ### Assistant #462 (2026-12-05T05:54:16Z)
 
@@ -3848,7 +3848,7 @@ WebSocket 握手直接返回了 `101 Switching Protocols`，确认 `[SSH_TUNNEL_
 三步已经全部跑通并验证完成！
 
 1. **免命令行传密直连通道就绪**：
-   - 检测到你电脑 OpenSSH 服务端目前仅允许 `password` 认证（为了不擅动你的系统 `sshd_config`，我没有改系统服务），已将连接封装到本机专用脚本 [tanktest_ssh.py](file:///<USER_HOME>/.gemini/tools/tanktest_ssh.py) + 仅限本机可读的私有[REDACTED]ACTED]（完全在 Git 仓库之外），后续所有子代理调用零密码[REDACTED]ACTED] SFTP 传输。
+   - 检测到你电脑 OpenSSH 服务端目前仅允许 `password` 认证（为了不擅动你的系统 `sshd_config`，我没有改系统服务），已将连接封装到本机专用脚本 [tanktest_ssh.py](file:///<USER_HOME>/.gemini/tools/tanktest_ssh.py) + 仅限本机可读的私有[REDACTED]（完全在 Git 仓库之外），后续所有子代理调用零密码[REDACTED]ACTED] SFTP 传输。
 2. **`Desktop\tanktest\tank-trouble-rust` 全套 16 线程 Release 编译完成**：
    - 已 `git pull` 至最新 `5267292`，并在 `Desktop\tanktest\` 内放置了便携 `dlltool-lld.cmd` 包装脚本；
    - 仅耗时 **1 分 03 秒**全部编好 3 个 Release 程序：
@@ -3898,7 +3898,7 @@ ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEd0QO7lTTXYvgGriaSdo0ndxcYB3wZun8wtNBSO6eHr
 
 ### Assistant #469 (2026-12-05T06:03:44Z)
 
-收到，我立刻用纯 ED25519 公私钥（完全不传密码[REDACTED]ACTED]，通过后顺手删掉本机临时密码[REDACTED]ACTED]。
+收到，我立刻用纯 ED25519 公私钥（完全不传密码[REDACTED]ACTED]，通过后顺手删掉本机临时密码[REDACTED]。
 
 ### Assistant #470 (2026-12-05T06:04:06Z)
 
@@ -7551,7 +7551,7 @@ JS 我只做了函数引用扫描，没发现死函数，但那个扫描不完�
 | **旧隧道域名**（`[SSH_TUNNEL_HOST]`）与本机路径 | **仅在历史对话记录中出现过** | 出现在旧提交的 `docs/CONVERSATION_PURE_4399.md` 与 `transcript_pure_4399.jsonl` 里（无密码[REDACTED]ACTED]，只是纯域名与路径文本）；刚才更新的脱敏脚本已经把最新工作区里的这些域名、IP 和路径全部替换干净了。 |
 
 ### 小结
-- **账号密码[REDACTED]ACTED] 私钥、Token 全部安全，不需要换密码[REDACTED]ACTED]。**
+- **账号密码[REDACTED] 私钥、Token 全部安全，不需要换密码[REDACTED]ACTED]。**
 - 如果你不介意历史提交里留过旧的 `[SSH_TUNNEL_HOST]` 纯域名，直接正常推送本次修复即可；如果想把历史 commit 里的旧域名记录也彻底抹掉，才需要做 `git filter-repo` + 强推（一般没必要，因为没有凭证）。
 
 现在要不要直接把第一批修复 + 最新脱敏后的对话日志一起 `commit` 并 `push` 到 `origin/main`？
@@ -8709,3 +8709,53 @@ A + B 全修
 ### Assistant #983 (2026-12-09T02:13:59Z)
 
 `tank_wasm` 测试已全部通过，正在重新编译 `web/tank_wasm.wasm` 与 Release 版桌面/服务端二进制文件。
+
+### Assistant #984 (2026-12-09T02:14:54Z)
+
+已按你的要求全部重构、验证并推送至 `origin/main`（commit `baf0094`）。
+
+### 先回答 #12（性能指示条 `FPS | TPS | ms`）
+- **`TPS`（Ticks Per Second，物理逻辑帧率）**：原版 4399 的核心物理与弹道模拟固定为 **25 TPS**（每 40ms 推进一帧逻辑）。不管你的显示器是 60Hz 还是 144Hz（高 `FPS` 靠画面插值变丝滑），逻辑速度都严格锁在 `25 TPS`，确保移动、射速、反弹和原版一致。
+- **`ms`（网络往返延迟 / Ping）**：只在**联机模式**才显示，代表数据包发到服务器再回来的毫秒数（单机自动隐藏）。
+
+---
+
+### 本次改动总览
+
+1. **右侧常驻快捷栏瘦身（12 项 → 7 项）**（[index.html](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/index.html#L42-L56)）
+   - 已移除：`#2 1v1选敌`、`#4 乱斗`、`#6 鼠标`、`#7 手柄`、`#8 调键位`。
+   - 保留：`菜单`、`重开`、`名牌`（#5 暂留待后续重做）、`音效`、`横屏`、`全屏`、`性能指示条`。
+
+2. **主菜单 6 个标签页合并为 3 个标签页**（[index.html](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/index.html#L94-L390)、[app.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/app.js)）
+   - **标签 1「对局房间」**（原 二 1v1 + 三 多人/乱斗 + 四 在线联机 合并）：
+     - 顶部一键切换「创建房间（单机 / AI）」与「联机房间（好友 / 观战）」。
+     - 房间内默认就是 2 槽（`P1 vs Laika`，经典 1v1），支持 `+ 添加席位` 最多 8 人、2v2 团队、快捷阵容（`1v1 经典` / `1v2双强` / `4P全明星` / `2v2巅峰` / `4P全Laika`）、双人/三人同屏、刷道具箱与武器/装备测试。
+     - 去掉了右侧栏 `#4 乱斗` 和旧的“护盾道具乱斗”误导文案，房间规则统一改为 **「多刷道具（乱斗）」**（每隔 2 秒额外刷箱）。
+   - **标签 2「回放与模组」**（原 五 回放工坊 + 六 模组 Mod 合并）。
+   - **标签 3「操作与触控」**（原 七 搓屏设置 + 右侧栏 `#6 鼠标` + `#7 手柄` + `#8 调键位` 合并）：
+     - 顶部直接提供三选一鼠标模式按钮：`关闭鼠标` / `经典瞬转（4399 原版默认）` / `新版智能倒车`，下方紧接单摇杆手感、触控开关、滑条和「去画面拖动调键位」。
+
+3. **彻底删除 #31（坦克移动轨迹）**
+   - 已从 [index.html](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/index.html)、[app.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/app.js)、[hud_renderer.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/js/hud_renderer.js) 彻底移除 `轨迹` 按钮、`X` 快捷键和坦克移动轨迹采集/绘制代码（保留蛮牛冲锋残影）。
+
+4. **修复 #29（武器/装备测试经常点了没用）**（[runtime.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_wasm/src/runtime.rs#L283-L312)、[app.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/app.js#L2295-L2340)）
+   - 根因有三个：① 手持任意特殊武器时点「公牛冲锋」会被核心静默拒绝；② 选了高阶 Bot（Master4399 等）后实际处于联机房，点本地调试按钮静默失效；③ 重复点护盾不刷新且无任何成功/失败提示。
+   - 现已全部修好：点「公牛冲锋」自动先切回普通弹；重复点护盾/蛮牛会刷新满耐久；当前持有武器/装备会高亮显示并弹 Toast；若处于联机/高阶 Bot 房或 1P 已阵亡会直接明确提示原因。
+
+已通过 `tank_wasm` 全部 10 项测试、Node.js WASM 冒烟验证、全部 JS 语法校验，并重新编译了 `web/tank_wasm.wasm` 与 Release 版 `.exe`。你可以打开看看现在的 3 标签布局，告诉我还有哪些想继续删或调整。
+
+## User #141 (2026-12-09T03:12:29Z)
+
+我现在开着游戏没有关，你看看为什么bot都不动，而且现在加bot开局还会出现python黑框
+
+### Assistant #985 (2026-12-09T03:15:45Z)
+
+已定位到两大根因并完成修复代码，正在运行 `tank_arena` 与 `tank_server` 测试（含新增的 Windows Store 假 stub 跳过 + 内嵌 `Master4399` 实测移动验证）。
+
+### Assistant #986 (2026-12-09T03:17:53Z)
+
+正在运行 `tank_arena` 与 `tank_server` 全部测试。
+
+### Assistant #987 (2026-12-09T03:18:53Z)
+
+正在编译 Release 版二进制文件并同步会话记录。

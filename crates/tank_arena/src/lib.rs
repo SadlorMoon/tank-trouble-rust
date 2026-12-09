@@ -17,7 +17,7 @@ pub use runner::{
     run_arena, ArenaConfig, ArenaResult, BotSpec, DeathCapture, PreDeathKeyframe, SlotTelemetry,
     TankBrief, TelemetryReport, PRE_DEATH_SAMPLE_STRIDE, PRE_DEATH_WINDOW_TICKS,
 };
-pub use subprocess_bot::{split_command_args, SubprocessBot};
+pub use subprocess_bot::{resolve_python_executable, split_command_args, SubprocessBot};
 pub use ttrep::{TtrepError, TtrepReplay, TTREP_MAGIC, TTREP_VERSION};
 
 pub fn sdk_protocol_version() -> u32 {

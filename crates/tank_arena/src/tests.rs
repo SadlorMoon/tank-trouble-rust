@@ -404,3 +404,44 @@ fn live_subprocess_python_bot_json_lines_round_trip_and_timeout() {
     assert_eq!(slow.timeouts(), 1);
     slow.shutdown();
 }
+
+#[test]
+fn resolve_python_skips_windows_store_stub_and_runs_embedded_master_bot() {
+    let py = crate::resolve_python_executable().expect("working Python 3 must be resolved");
+    #[cfg(windows)]
+    assert!(
+        !py.to_ascii_lowercase().contains(r"\microsoft\windowsapps\"),
+        "must not resolve to Microsoft Store stub: {py}"
+    );
+
+    let mut bot = SubprocessBot::spawn_embedded(
+        crate::builtin_bots::EmbeddedBotKind::from_server_kind(1).unwrap(),
+        Duration::from_millis(800),
+    )
+    .expect("spawn embedded Master4399");
+    let mut battle = Battle::new_random_round_with_options(
+        2,
+        BattleSettings::default().with_crates(Default::default()),
+        Some(MazeOptions {
+            width: 5,
+            height: 4,
+            open_dead_ends: false,
+        }),
+        4399,
+    )
+    .unwrap();
+    let mut moved = false;
+    for _ in 0..30 {
+        let snap = battle.snapshot();
+        let obs = build_tick_observation(&battle, &snap, 1, Some(1), 5);
+        let inp = bot.step(&obs);
+        assert!(bot.is_alive(), "embedded Master4399 must stay alive");
+        if inp.forward || inp.backward || inp.left || inp.right || inp.fire {
+            moved = true;
+            break;
+        }
+        battle.step(&[TankInput::default(), inp]).unwrap();
+    }
+    assert!(moved, "embedded Master4399 must actively move or shoot");
+    bot.shutdown();
+}
