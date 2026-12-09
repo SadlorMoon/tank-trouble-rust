@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 6725 条步骤事件）
-> 完整无截断渲染：153 轮用户输入，1009 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 6731 条步骤事件）
+> 完整无截断渲染：154 轮用户输入，1010 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -3751,7 +3751,7 @@ WebSocket 握手直接返回了 `101 Switching Protocols`，确认 `[SSH_TUNNEL_
 
 ### Assistant #455 (2026-12-05T05:47:52Z)
 
-`paramiko` 原生 socket 桥接 + SFTP 直连验证全部一次通过！不过在同步对话记录推上 GitHub 前，我注意到一个安全细节：刚才聊天里包含你的 SSH 明文密码，我先给 `tools/sync_conversation_log.py` 加上自动脱敏（把密码替换为 `[REDACTED]ACTED]`）再提交推送 `AGENTS.md` 和最新对话记录，防止密码[REDACTED]。
+`paramiko` 原生 socket 桥接 + SFTP 直连验证全部一次通过！不过在同步对话记录推上 GitHub 前，我注意到一个安全细节：刚才聊天里包含你的 SSH 明文密码，我先给 `tools/sync_conversation_log.py` 加上自动脱敏（把密码替换为 `[REDACTED]ACTED]`）再提交推送 `AGENTS.md` 和最新对话记录，防止密码[REDACTED]ACTED]。
 
 ### Assistant #456 (2026-12-05T05:48:35Z)
 
@@ -7551,7 +7551,7 @@ JS 我只做了函数引用扫描，没发现死函数，但那个扫描不完�
 | **旧隧道域名**（`[SSH_TUNNEL_HOST]`）与本机路径 | **仅在历史对话记录中出现过** | 出现在旧提交的 `docs/CONVERSATION_PURE_4399.md` 与 `transcript_pure_4399.jsonl` 里（无密码[REDACTED]ACTED]，只是纯域名与路径文本）；刚才更新的脱敏脚本已经把最新工作区里的这些域名、IP 和路径全部替换干净了。 |
 
 ### 小结
-- **账号密码[REDACTED] 私钥、Token 全部安全，不需要换密码[REDACTED]ACTED]。**
+- **账号密码[REDACTED]ACTED] 私钥、Token 全部安全，不需要换密码[REDACTED]ACTED]。**
 - 如果你不介意历史提交里留过旧的 `[SSH_TUNNEL_HOST]` 纯域名，直接正常推送本次修复即可；如果想把历史 commit 里的旧域名记录也彻底抹掉，才需要做 `git filter-repo` + 强推（一般没必要，因为没有凭证）。
 
 现在要不要直接把第一批修复 + 最新脱敏后的对话日志一起 `commit` 并 `push` 到 `origin/main`？
@@ -9428,3 +9428,22 @@ dev-arena 上一夜做完的天梯、强化学习、大模型桥接、缩圈、�
 ### Assistant #1009 (2026-12-09T09:44:27Z)
 
 全工作区测试已通过（0 警告），正在编译最新 Release 产物并跑 `tools/e2e_smoke.py` 实机冒烟测试。
+
+### Assistant #1010 (2026-12-09T09:45:49Z)
+
+### 改了什么（已推送 `8012e5e`，含完整对话记录同步）
+1. 去掉「创建房间」和「联机房间」里写死的 `2v2 团队` 切换限制，改成 **2～8 人每席位独立选队**（`独立(混战)` / `红/蓝/绿/金/紫/青/粉/碧` 共 8 队），想配 `1v2`、`1v3`、`2v3`、`2v2v2`、`3v3`、`4v4` 或混战都自由组合（[index.html](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/index.html)、[app.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/app.js)、[hud_renderer.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/js/hud_renderer.js)）。
+2. 全链路打通自由编队：WASM 新增 `local_set_teams`（全 Laika 本地秒开也放宽到 8 人）、网络协议新增 `HostAction::SetTeams`、服务端开局通过权威快照下发 `custom_teams`（[battle.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/battle.rs)、[tank_net/src/lib.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_net/src/lib.rs)、[room.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/src/room.rs)、[runtime.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_wasm/src/runtime.rs)）。
+3. 同步更新 [docs/DECISIONS.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/DECISIONS.md)，并重编 Release 版 `web/tank_wasm.wasm`、`sdk/sim.wasm`、`tank_desktop.exe`、`tank_server.exe`、`tank_arena.exe`。
+
+### 测了什么 & 没测什么
+- **已测**：`node --check web/app.js web/js/hud_renderer.js` 通过；`RUSTFLAGS="-D warnings" cargo test --workspace --all-targets` 全 10 个 crate 通过（含新增的 `1v2`/`2v2v2` WASM 单测与服务端 WebSocket `SetTeams` 集成测试）；实机跑通 `py -3 tools/e2e_smoke.py`（真实 `tank_arena.exe` 与 `tank_server.exe`）。
+- **未测**：未打开 `tank_desktop.exe` 窗口肉眼点击检查下拉框排版宽度与配色效果。
+- **你怎么验**：直接双击 [tank_desktop.exe](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/target/release/tank_desktop.exe)，点「菜单 → 对局房间」，试着添到 5～6 个席位并任意选红/蓝/绿队开一局，看颜色、同队免伤和排版是否顺眼。
+
+### 需要你确认的事
+暂无必须拍板项；你进游戏点一下房间分队下拉框，如果觉得卡片宽度偏挤或想再加某个快捷模板，直接告诉我调。
+
+## User #154 (2026-12-09T09:52:40Z)
+
+直接提交先
