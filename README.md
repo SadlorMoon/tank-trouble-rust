@@ -2,7 +2,16 @@
 
 欢迎来到 **Tank Trouble（坦克动荡 · 纯正 4399 v4.0）官方黑盒 Bot 开发与训练环境**。
 
-本分支仅提供**黑盒无头对战引擎、零作弊物理推演模拟器（`sdk/sim.wasm`）、机器可读规则表（`docs/rules.json`）、内置原版 Laika 基准对手与三语起步模板**，任何语言（Rust / C++ / Go / Python / RL 等）只要能读写标准输入/输出（UTF-8 JSON-Lines）即可接入对战。
+本分支仅提供**黑盒无头对战引擎与联机桥接器（`bin/tank_arena.exe`）、零作弊物理推演模拟器（`sdk/sim.wasm`）、机器可读规则表（`docs/rules.json`）、内置原版 Laika 基准对手与三语起步模板**，任何语言（Rust / C++ / Go / Python / RL 等）只要能读写标准输入/输出（UTF-8 JSON-Lines）即可接入本地评测或联机房间对战。
+
+---
+
+## 给 AI 的快速上手
+
+1. **读权威规则与协议字典**：先读 `docs/rules.json`（或运行 `./bin/tank_arena.exe rules --json`）获取精确物理/武器常数，再读 `docs/BOT_SDK_4399.md` 了解 `TickObservation`（含每帧 12 类 `events` 可见事件流与组队 `team_msgs`）、`BotAction`（5 键输入、回显 `round`/`tick`、可选 `say` 队内传话）与 `sdk/sim.wasm` 推演边界。
+2. **选起步模板**：直接复制 `templates/rust/`（独立 Cargo 工程，`< 0.1 ms/tick`）、`templates/python/starter_bot.py` 或 `templates/cpp/starter_bot.cpp`。
+3. **跑换边与多版本评测**：用 `tools/weapon_drills.py` 验证全武器开关，用 `tools/eval_4399_bot.py` 对战 `laika` 换边批量评测；也可在 `./bin/tank_arena.exe` 中多次传入 `--bot` 让新旧版本同场换种子对打。
+4. **查遥测与回放**：通过 `--telemetry logs/report.json` 与 `--replay logs/match.ttrep`（或 Bot 自行记录每帧 `events`）定位死因与超时。
 
 ---
 
@@ -11,12 +20,12 @@
 ```text
 .
 ├── bin/
-│   └── tank_arena.exe          # 25Hz 黑盒无头竞技场（导出 .ttrep v2 回放，内置 Laika 基准）
+│   └── tank_arena.exe          # 25Hz 黑盒无头竞技场 + `connect` 联机房间接入桥接器（内置 Laika 基准）
 ├── sdk/
 │   ├── sim.wasm                # 零作弊前瞻物理推演模拟器（C-ABI WASM）
 │   └── sim_client.py           # 可选 Python wasmtime 封装
 ├── docs/
-│   ├── BOT_SDK_4399.md         # Protocol v1 协议字典与 4399 物理手册
+│   ├── BOT_SDK_4399.md         # Protocol v1 协议字典（含 events / team_msgs / connect）与 4399 物理手册
 │   └── rules.json              # 权威物理与武器常数（由 tank_arena rules --json 自动导出）
 ├── templates/
 │   ├── rust/                   # 独立 Rust 模板工程（< 0.1 ms/tick，回显 round/tick）
@@ -45,7 +54,7 @@
 
 ### 1. 导出权威规则表 & 让模板 Bot 与 Laika 开打
 ```bash
-# 查看完整引擎 CLI 参数（支持 2~8 人混战、--teams 任意编队、--brawl-crates 多刷道具、--maze、--replay 等）
+# 查看完整引擎 CLI 参数（支持 2~8 人混战、--teams 任意编队、--brawl-crates 多刷道具、connect 联机接入等）
 ./bin/tank_arena.exe --help
 
 # 查看机器可读权威规则 JSON（与 docs/rules.json 一致）
@@ -60,7 +69,7 @@
   --bot laika --bot laika --bot laika \
   --brawl-crates --spread-spawns --maze 10x7 --rounds 3 --replay logs/brawl.ttrep
 
-# 任意自定义多人编队示例（支持 1v2 / 2v2 / 2v3 / 2v2v2 / 4v4 等，每槽指定队伍号，全友伤！）
+# 任意自定义多人编队示例（支持 1v2 / 2v2 / 2v3 / 2v2v2 / 4v4 等，每槽指定队伍号，全友伤 + 队内 say/team_msgs 传话！）
 ./bin/tank_arena.exe \
   --bot "cmd:python templates/python/starter_bot.py" --bot laika --bot laika \
   --teams 0,1,1 --spread-spawns --maze 10x7 --rounds 3
@@ -83,5 +92,16 @@ python tools/weapon_drills.py --bot "python templates/python/starter_bot.py"
 python tools/eval_4399_bot.py --bot "python templates/python/starter_bot.py" --opponent laika --seeds 6
 ```
 
+### 4. 接入联机房间实时对战（`tank_arena connect`）
+```bash
+# 一行代码不改，将本地 Bot 坐进联机房间与网页端玩家对战（超时沿用上一帧按键，失步校验退出）
+./bin/tank_arena.exe connect \
+  --server ws://127.0.0.1:18080 \
+  --room room1 \
+  --bot "cmd:templates/rust/target/release/my_4399_bot.exe" \
+  --name "MyBot"
+```
+> 注：联机接入由客户端本机计算整局状态，仅用于娱乐对战，不防本机内存/改包作弊，不计入正式排名。
+
 导出的 `.ttrep` v2 回放可直接拖入网页版或桌面版「回放」界面播放与逐帧检视。
-详细通信协议、坐标系、全友伤规则与 `sdk/sim.wasm` 推演边界请阅读：`docs/BOT_SDK_4399.md`。
+详细通信协议、12 种事件字典、队内通信规则与 `sdk/sim.wasm` 推演边界请阅读：`docs/BOT_SDK_4399.md`。

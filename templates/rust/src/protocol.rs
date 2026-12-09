@@ -211,6 +211,57 @@ fn default_true_mine() -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum SimEventObs {
+    #[serde(rename = "weapon_fired")]
+    WeaponFired {
+        owner: TankId,
+        weapon: String,
+        x: f64,
+        y: f64,
+        angle: f64,
+    },
+    #[serde(rename = "bullet_bounced")]
+    BulletBounced { owner: TankId, x: f64, y: f64 },
+    #[serde(rename = "bullet_expired")]
+    BulletExpired { owner: TankId, x: f64, y: f64 },
+    #[serde(rename = "kill")]
+    Kill {
+        owner: TankId,
+        victim: TankId,
+        weapon: String,
+    },
+    #[serde(rename = "detonated")]
+    Detonated {
+        owner: TankId,
+        weapon: String,
+        x: f64,
+        y: f64,
+    },
+    #[serde(rename = "crate_spawned")]
+    CrateSpawned { x: f64, y: f64 },
+    #[serde(rename = "crate_landed")]
+    CrateLanded { x: f64, y: f64 },
+    #[serde(rename = "crate_picked")]
+    CratePicked { picker: TankId, x: f64, y: f64 },
+    #[serde(rename = "mine_settled")]
+    MineSettled { owner: TankId, x: f64, y: f64 },
+    #[serde(rename = "mine_armed")]
+    MineArmed { owner: TankId, x: f64, y: f64 },
+    #[serde(rename = "shield_hit")]
+    ShieldHit { owner: TankId, x: f64, y: f64 },
+    #[serde(rename = "toro_charge_start")]
+    ToroChargeStart { owner: TankId, x: f64, y: f64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamMessageObs {
+    pub from: TankId,
+    pub tick: u64,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TickObservation {
     pub protocol: u32,
     #[serde(rename = "type")]
@@ -234,6 +285,10 @@ pub struct TickObservation {
     pub death_rays: Vec<DeathRayObs>,
     pub mines: Vec<MineObs>,
     pub equipment: Vec<WorldEquipmentObs>,
+    #[serde(default)]
+    pub events: Vec<SimEventObs>,
+    #[serde(default)]
+    pub team_msgs: Vec<TeamMessageObs>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,16 +297,18 @@ pub struct BotAction {
     pub round: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tick: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "f")]
     pub forward: bool,
-    #[serde(default)]
+    #[serde(default, alias = "b")]
     pub backward: bool,
-    #[serde(default)]
+    #[serde(default, alias = "l")]
     pub left: bool,
-    #[serde(default)]
+    #[serde(default, alias = "r")]
     pub right: bool,
-    #[serde(default)]
+    #[serde(default, alias = "shoot")]
     pub fire: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thought: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub say: Option<String>,
 }
