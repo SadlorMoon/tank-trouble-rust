@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 6143 条步骤事件）
-> 完整无截断渲染：141 轮用户输入，987 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 6365 条步骤事件）
+> 完整无截断渲染：144 轮用户输入，995 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -3751,7 +3751,7 @@ WebSocket 握手直接返回了 `101 Switching Protocols`，确认 `[SSH_TUNNEL_
 
 ### Assistant #455 (2026-12-05T05:47:52Z)
 
-`paramiko` 原生 socket 桥接 + SFTP 直连验证全部一次通过！不过在同步对话记录推上 GitHub 前，我注意到一个安全细节：刚才聊天里包含你的 SSH 明文密码，我先给 `tools/sync_conversation_log.py` 加上自动脱敏（把密码替换为 `[REDACTED]ACTED]`）再提交推送 `AGENTS.md` 和最新对话记录，防止密码[REDACTED]ACTED]。
+`paramiko` 原生 socket 桥接 + SFTP 直连验证全部一次通过！不过在同步对话记录推上 GitHub 前，我注意到一个安全细节：刚才聊天里包含你的 SSH 明文密码，我先给 `tools/sync_conversation_log.py` 加上自动脱敏（把密码替换为 `[REDACTED]ACTED]`）再提交推送 `AGENTS.md` 和最新对话记录，防止密码[REDACTED]。
 
 ### Assistant #456 (2026-12-05T05:48:35Z)
 
@@ -8759,3 +8759,80 @@ A + B 全修
 ### Assistant #987 (2026-12-09T03:18:53Z)
 
 正在编译 Release 版二进制文件并同步会话记录。
+
+### Assistant #988 (2026-12-09T03:20:10Z)
+
+正在推送修复提交（`71a841b`）至远端仓库。
+
+### Assistant #989 (2026-12-09T03:20:23Z)
+
+两个问题的根因完全查清，而且已经全部修复并推送到 `origin/main`（commit `71a841b`）：
+
+### 为什么 Bot 都不动 + 弹 Python 黑框？
+1. **Bot 全部一动不动的根因**：你这台 Windows 11 的 `%PATH%` 排在第一的是微软商店的**假占位符** `<USER_HOME>\AppData\Local\Microsoft\WindowsApps\python.exe`，真正的 Python 排在后面（`<USER_HOME>\AppData\Local\Programs\Python\Python312\python.exe`）。
+   - 游戏启动高阶 Bot（Master4399 / Sniper / Rusher / Trapper）时直接执行 `python`，系统命中了那个假占位符：`spawn()` 返回成功，但进程立刻以退出码 `9009` 秒退。
+   - 服务端以为 Bot 已启动，没走回退逻辑，第 1 帧写管道断开后把 Bot 标成失效，整局永远返回空按键，所以所有 Bot 全在原地发呆。
+2. **弹 Python 黑框的根因**：`tank_desktop.exe` 是无控制台的 GUI 程序（`windows_subsystem = "windows"`），之前启动 `python` 子进程时没带 Windows 的 `CREATE_NO_WINDOW (0x0800_0000)` 标志，导致每拉起一个 Bot 就会弹一个黑色终端框。
+
+### 本次修复内容
+- [subprocess_bot.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_arena/src/subprocess_bot.rs)：
+  - 新增 `resolve_python_executable()`（进程内缓存一次）：自动跳过 `\Microsoft\WindowsApps\` 假占位符，通过隐藏探测验证真正的 Python 3（依次排查 `TANK_PYTHON`、真实 `PATH`、`py -3` 和标准 Python3 安装目录）。
+  - 所有子进程与探测命令在 Windows 下统一加上 `CREATE_NO_WINDOW (0x0800_0000)`，**彻底消灭 Python 黑框**。
+- [room.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/src/room.rs)：
+  - 给 `AsyncServerBot` 增加子进程异常退出检测：即使以后第三方社区 Bot 写崩了，服务端也会自动无缝热切换到内置 `LaikaBot`，绝不会再出现原地不动的木桩坦克。
+- [tests.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_arena/src/tests.rs#L408-L445)：新增回归测试验证跳过 WindowsApps 占位符并实测内嵌 `Master4399` 正常移动，`tank_arena` + `tank_server` 全部 28 项测试 0 警告通过；`tank_server.exe` 与 `tank_arena.exe` 的 Release 版已重编。
+
+### 下一步
+因为你现在还开着旧版 `tank_desktop.exe`（PID `15060`），Windows 锁住了目标文件没法覆盖写入；**你把游戏窗口关掉后告诉我一声**，我立刻帮你重新编译新版 `tank_desktop.exe` 并直接测试生效。
+
+## User #142 (2026-12-09T03:22:19Z)
+
+关掉了
+
+### Assistant #990 (2026-12-09T03:22:36Z)
+
+正在编译新版 Release `tank_desktop.exe`。
+
+### Assistant #991 (2026-12-09T03:22:57Z)
+
+新版 Release [tank_desktop.exe](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/target/release/tank_desktop.exe) 已编译完成（0 警告，2.79 MB，`11:22:56`）。
+
+现在可以直接打开试一下：
+- 加 Master4399 / Sniper / Rusher / Trapper 开局不再弹 Python 黑框，且都会正常走位开火；
+- 同时里面已经是精简后的 3 标签新菜单和修好的 `#29` 武器/装备测试。
+
+试完看看菜单里还有哪些想继续删或改的，直接跟我说。
+
+## User #143 (2026-12-09T03:26:03Z)
+
+我刚才用蛮牛打出了一次击杀，你看看回放数据符不符合设计效果
+
+### Assistant #992 (2026-12-09T03:26:40Z)
+
+我查了本地所有日志和目录，**刚才这局并没有保存逐帧 `.ttrep` 回放文件，也没记录每次击杀的详细坐标/武器事件**，所以目前看不到那一次蛮牛击杀的逐帧轨迹数据。
+
+我只看到了 [matches.jsonl](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/logs/matches.jsonl) 里记录的回合汇总（`11:25:28`，房间 `ffa4_4658`，4 人局 `WebP1` vs `Master4399 + Sniper + Rusher`，开启多刷道具，打了 4 局，3 个高阶 Bot 均已正常运行并拿分）。目前仓库里只有命令行竞技场 `tank_arena --replay` 会生成 `.ttrep`，桌面端/网页端实时游玩还没有自动录回放。
+
+### 顺便给你核对一下当前蛮牛的设计参数（[equipment.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/equipment.rs#L7-L19)）
+你可以对照一下刚才击杀时的体感：
+- **蓄力 / 冲锋**：蓄力 `10 tick`（0.4s）→ 冲锋 `15 tick`（0.6s），速度 `8.0`（撞墙平滑贴停、不再回弹闪现）。
+- **冲锋撞杀判定**：沿本帧位移线段（起点 `prev_pos` 到车头前端 `4.5/16 × scale`）做连续扫掠，半径 `0.38 × scale`（约两车半宽之和），且做了防隔墙杀校验与队友免撞。
+- **整个车头反弹子弹**：车头胶囊反弹面半宽 `4.4/16 × scale`、前伸 `4.0/16 × scale`、厚度半径 `0.14 × scale`，最多反弹 5 发普通弹。
+
+如果你希望以后打完直接就能在「回放与模组」里逐帧看刚才那局（包括每次击杀的武器、位置和反弹），我可以马上给桌面端/服务端加上**自动录制最近几局 `.ttrep` 回放**（外加击杀明细日志）的功能，要加吗？
+
+## User #144 (2026-12-09T03:38:06Z)
+
+要加，本机运行的每一把都要有回放，才能修bug
+
+### Assistant #993 (2026-12-09T03:49:44Z)
+
+正在编译并运行整个工作区的测试套件（`-D warnings`），等待测试结果返回。
+
+### Assistant #994 (2026-12-09T03:50:33Z)
+
+测试已编译通过且新的自动回放集成测试已通过，等待其余工作区测试全部跑完。
+
+### Assistant #995 (2026-12-09T03:50:54Z)
+
+全量工作区测试已通过（0 警告），正在编译 Release 版 `tank_wasm.wasm` 与原生可执行文件。

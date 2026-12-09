@@ -15,6 +15,7 @@ use crate::ServerState;
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_POST_BODY_BYTES: usize = 8 * 1024;
+const MAX_REPLAY_UPLOAD_BYTES: usize = 512 * 1024;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -127,9 +128,9 @@ impl HttpResponse {
 }
 
 async fn read_http_request(stream: &TcpStream) -> io::Result<Vec<u8>> {
-    let max_total = MAX_HTTP_HEADER_BYTES + MAX_POST_BODY_BYTES;
+    let max_total = MAX_HTTP_HEADER_BYTES + MAX_REPLAY_UPLOAD_BYTES;
     let mut req = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 2048];
+    let mut chunk = [0u8; 4096];
     let mut expected_total: Option<usize> = None;
 
     loop {
@@ -150,9 +151,9 @@ async fn read_http_request(stream: &TcpStream) -> io::Result<Vec<u8>> {
                     if let Some(hdr_end) = find_header_terminator(&req) {
                         let body_start = hdr_end + 4;
                         let content_len = parse_content_length(&req[..hdr_end]);
-                        if content_len > MAX_POST_BODY_BYTES {
+                        if content_len > MAX_REPLAY_UPLOAD_BYTES {
                             // Truncate safely; handler will reject 413.
-                            expected_total = Some(body_start + MAX_POST_BODY_BYTES + 1);
+                            expected_total = Some(body_start + MAX_REPLAY_UPLOAD_BYTES + 1);
                         } else {
                             expected_total = Some(body_start + content_len);
                         }
@@ -260,7 +261,9 @@ async fn build_http_response(raw_req: &[u8], state: &ServerState) -> HttpRespons
         _ => return HttpResponse::method_not_allowed(),
     };
 
-    let raw_path = target.split('?').next().unwrap_or("/");
+    let (raw_path, raw_query) = target
+        .split_once('?')
+        .map_or((target, ""), |(p, q)| (p, q));
     let Ok(decoded_path) = percent_decode(raw_path) else {
         return HttpResponse::text(403, "Forbidden", "403 Forbidden\n", head_only);
     };
@@ -269,18 +272,7 @@ async fn build_http_response(raw_req: &[u8], state: &ServerState) -> HttpRespons
     }
 
     if is_post {
-        if decoded_path != "/api/telemetry" {
-            return HttpResponse::method_not_allowed();
-        }
         let declared_len = parse_content_length(&raw_req[..header_end]);
-        if declared_len > MAX_POST_BODY_BYTES {
-            return HttpResponse::text(
-                413,
-                "Payload Too Large",
-                "413 Payload Too Large\n",
-                false,
-            );
-        }
         let body_start = header_end.saturating_add(4);
         let body_bytes = if body_start < raw_req.len() {
             let slice = &raw_req[body_start..];
@@ -292,6 +284,55 @@ async fn build_http_response(raw_req: &[u8], state: &ServerState) -> HttpRespons
         } else {
             b""
         };
+
+        if decoded_path == "/api/replays/save" {
+            if declared_len > MAX_REPLAY_UPLOAD_BYTES || body_bytes.len() > MAX_REPLAY_UPLOAD_BYTES
+            {
+                return HttpResponse::text(
+                    413,
+                    "Payload Too Large",
+                    "413 Payload Too Large\n",
+                    false,
+                );
+            }
+            let tag = parse_query_param(raw_query, "tag").unwrap_or_else(|| "local".to_string());
+            let repo_root = state.repo_root.clone();
+            let body_owned = body_bytes.to_vec();
+            return match tokio::task::spawn_blocking(move || {
+                crate::telemetry::save_recorded_replay(&repo_root, &tag, &body_owned)
+            })
+            .await
+            {
+                Ok(Ok(fname)) => {
+                    let url = format!("/replays/{}", percent_encode_path_segment(&fname));
+                    let mut out = String::from("{\"ok\":true,\"file\":");
+                    push_json_escaped(&mut out, &fname);
+                    out.push_str(",\"url\":");
+                    push_json_escaped(&mut out, &url);
+                    out.push('}');
+                    HttpResponse::json(out, false)
+                }
+                Ok(Err(reason)) => HttpResponse::text(400, "Bad Request", &reason, false),
+                Err(_) => HttpResponse::text(
+                    500,
+                    "Internal Server Error",
+                    "500 Internal Server Error\n",
+                    false,
+                ),
+            };
+        }
+
+        if decoded_path != "/api/telemetry" {
+            return HttpResponse::method_not_allowed();
+        }
+        if declared_len > MAX_POST_BODY_BYTES {
+            return HttpResponse::text(
+                413,
+                "Payload Too Large",
+                "413 Payload Too Large\n",
+                false,
+            );
+        }
         let Ok(body_str) = std::str::from_utf8(body_bytes) else {
             return HttpResponse::text(400, "Bad Request", "invalid utf-8 body\n", false);
         };
@@ -402,14 +443,20 @@ fn serve_static_or_api(web_dir: &Path, decoded_path: &str, head_only: bool) -> H
         .unwrap_or_else(|| web_root.clone());
 
     if decoded_path == "/api/replays" {
-        let replays_dir = repo_root.join("sample_replays");
-        let body = list_sample_replays_json(&replays_dir);
+        let recorded_dir = repo_root.join("replays");
+        let sample_dir = repo_root.join("sample_replays");
+        let body = list_all_replays_json(&recorded_dir, &sample_dir);
         return HttpResponse::json(body, head_only);
+    }
+
+    if decoded_path == "/replays" || decoded_path.starts_with("/replays/") {
+        let replays_dir = repo_root.join("replays");
+        return serve_replay_from(&replays_dir, "/replays/", decoded_path, head_only);
     }
 
     if decoded_path == "/sample_replays" || decoded_path.starts_with("/sample_replays/") {
         let replays_dir = repo_root.join("sample_replays");
-        return serve_sample_replay(&replays_dir, decoded_path, head_only);
+        return serve_replay_from(&replays_dir, "/sample_replays/", decoded_path, head_only);
     }
 
     if decoded_path == "/assets/skins" || decoded_path.starts_with("/assets/skins/") {
@@ -467,8 +514,24 @@ fn serve_mod_asset(repo_root: &Path, decoded_path: &str, head_only: bool) -> Htt
     }
 }
 
-fn serve_sample_replay(replays_dir: &Path, decoded_path: &str, head_only: bool) -> HttpResponse {
-    let Some(sub) = decoded_path.strip_prefix("/sample_replays/") else {
+fn parse_query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return percent_decode(v).ok();
+            }
+        }
+    }
+    None
+}
+
+fn serve_replay_from(
+    replays_dir: &Path,
+    prefix: &str,
+    decoded_path: &str,
+    head_only: bool,
+) -> HttpResponse {
+    let Some(sub) = decoded_path.strip_prefix(prefix) else {
         return HttpResponse::text(403, "Forbidden", "403 Forbidden\n", head_only);
     };
     if sub.is_empty()
@@ -683,78 +746,139 @@ fn fallback_replay_title(filename: &str) -> String {
     }
 }
 
-fn list_sample_replays_json(replays_dir: &Path) -> String {
-    let Ok(base_canon) = fs::canonicalize(replays_dir) else {
-        return "{\"replays\":[]}".to_string();
-    };
-    if !base_canon.is_dir() {
-        return "{\"replays\":[]}".to_string();
+fn format_recorded_title(filename: &str) -> (String, String) {
+    let stem = Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filename);
+    // Expected format: <13-digit ts_ms>_<3-digit seq>_<tag...>
+    let parts: Vec<&str> = stem.splitn(3, '_').collect();
+    if parts.len() == 3 && parts[0].len() >= 10 && parts[0].chars().all(|c| c.is_ascii_digit()) {
+        let tag_pretty = parts[2].replace('_', " ");
+        (format!("[本机] {tag_pretty}"), "自动录制".to_string())
+    } else {
+        (format!("[本机] {}", fallback_replay_title(filename)), "自动录制".to_string())
     }
+}
 
-    let (meta_by_file, manifest_order) = load_replay_manifest(&base_canon);
-    let mut found: HashMap<String, u64> = HashMap::new();
-    let Ok(entries) = fs::read_dir(&base_canon) else {
-        return "{\"replays\":[]}".to_string();
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.is_empty()
-            || name.starts_with('.')
-            || !name.to_ascii_lowercase().ends_with(".ttrep")
-        {
-            continue;
-        }
-        let Ok(resolved) = fs::canonicalize(entry.path()) else {
-            continue;
-        };
-        if !resolved.starts_with(&base_canon) || !resolved.is_file() {
-            continue;
-        }
-        if let Ok(md) = fs::metadata(&resolved) {
-            found.insert(name, md.len());
-        }
-    }
-
-    let mut ordered_names: Vec<String> = Vec::with_capacity(found.len());
-    let mut seen: HashSet<String> = HashSet::new();
-    for fname in manifest_order {
-        if found.contains_key(&fname) && seen.insert(fname.clone()) {
-            ordered_names.push(fname);
-        }
-    }
-    let mut remaining: Vec<String> = found
-        .keys()
-        .filter(|k| !seen.contains(*k))
-        .cloned()
-        .collect();
-    remaining.sort();
-    ordered_names.extend(remaining);
-
+fn list_all_replays_json(recorded_dir: &Path, sample_dir: &Path) -> String {
     let mut out = String::from("{\"replays\":[");
-    for (idx, fname) in ordered_names.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        let meta = meta_by_file.get(fname);
-        let title = meta
-            .map(|m| m.title.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| fallback_replay_title(fname));
-        let subtitle = meta.map(|m| m.subtitle.as_str()).unwrap_or("");
-        let size_bytes = found.get(fname).copied().unwrap_or(0);
-        let url = format!("/sample_replays/{}", percent_encode_path_segment(fname));
+    let mut count = 0usize;
 
-        out.push_str("{\"file\":");
-        push_json_escaped(&mut out, fname);
-        out.push_str(",\"title\":");
-        push_json_escaped(&mut out, &title);
-        out.push_str(",\"subtitle\":");
-        push_json_escaped(&mut out, subtitle);
-        let _ = write!(out, ",\"size_bytes\":{size_bytes},\"url\":");
-        push_json_escaped(&mut out, &url);
-        out.push('}');
+    // 1. Recently auto-recorded local/server replays (newest first, up to 30 displayed)
+    if let Ok(rec_canon) = fs::canonicalize(recorded_dir) {
+        if rec_canon.is_dir() {
+            if let Ok(entries) = fs::read_dir(&rec_canon) {
+                let mut rec_files: Vec<(String, u64)> = entries
+                    .flatten()
+                    .filter_map(|e| {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        if name.is_empty()
+                            || name.starts_with('.')
+                            || !name.to_ascii_lowercase().ends_with(".ttrep")
+                        {
+                            return None;
+                        }
+                        let resolved = fs::canonicalize(e.path()).ok()?;
+                        if !resolved.starts_with(&rec_canon) || !resolved.is_file() {
+                            return None;
+                        }
+                        let len = fs::metadata(&resolved).ok()?.len();
+                        Some((name, len))
+                    })
+                    .collect();
+                // Sort descending by timestamp-prefixed filename (newest first)
+                rec_files.sort_by(|a, b| b.0.cmp(&a.0));
+                for (fname, size_bytes) in rec_files.into_iter().take(30) {
+                    if count > 0 {
+                        out.push(',');
+                    }
+                    count += 1;
+                    let (title, subtitle) = format_recorded_title(&fname);
+                    let url = format!("/replays/{}", percent_encode_path_segment(&fname));
+                    out.push_str("{\"file\":");
+                    push_json_escaped(&mut out, &fname);
+                    out.push_str(",\"title\":");
+                    push_json_escaped(&mut out, &title);
+                    out.push_str(",\"subtitle\":");
+                    push_json_escaped(&mut out, &subtitle);
+                    let _ = write!(out, ",\"size_bytes\":{size_bytes},\"url\":");
+                    push_json_escaped(&mut out, &url);
+                    out.push_str(",\"recorded\":true}");
+                }
+            }
+        }
     }
+
+    // 2. Built-in curated sample replays
+    if let Ok(base_canon) = fs::canonicalize(sample_dir) {
+        if base_canon.is_dir() {
+            let (meta_by_file, manifest_order) = load_replay_manifest(&base_canon);
+            let mut found: HashMap<String, u64> = HashMap::new();
+            if let Ok(entries) = fs::read_dir(&base_canon) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.is_empty()
+                        || name.starts_with('.')
+                        || !name.to_ascii_lowercase().ends_with(".ttrep")
+                    {
+                        continue;
+                    }
+                    let Ok(resolved) = fs::canonicalize(entry.path()) else {
+                        continue;
+                    };
+                    if !resolved.starts_with(&base_canon) || !resolved.is_file() {
+                        continue;
+                    }
+                    if let Ok(md) = fs::metadata(&resolved) {
+                        found.insert(name, md.len());
+                    }
+                }
+            }
+
+            let mut ordered_names: Vec<String> = Vec::with_capacity(found.len());
+            let mut seen: HashSet<String> = HashSet::new();
+            for fname in manifest_order {
+                if found.contains_key(&fname) && seen.insert(fname.clone()) {
+                    ordered_names.push(fname);
+                }
+            }
+            let mut remaining: Vec<String> = found
+                .keys()
+                .filter(|k| !seen.contains(*k))
+                .cloned()
+                .collect();
+            remaining.sort();
+            ordered_names.extend(remaining);
+
+            for fname in ordered_names {
+                if count > 0 {
+                    out.push(',');
+                }
+                count += 1;
+                let meta = meta_by_file.get(&fname);
+                let title = meta
+                    .map(|m| m.title.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| fallback_replay_title(&fname));
+                let subtitle = meta.map(|m| m.subtitle.as_str()).unwrap_or("");
+                let size_bytes = found.get(&fname).copied().unwrap_or(0);
+                let url = format!("/sample_replays/{}", percent_encode_path_segment(&fname));
+
+                out.push_str("{\"file\":");
+                push_json_escaped(&mut out, &fname);
+                out.push_str(",\"title\":");
+                push_json_escaped(&mut out, &title);
+                out.push_str(",\"subtitle\":");
+                push_json_escaped(&mut out, subtitle);
+                let _ = write!(out, ",\"size_bytes\":{size_bytes},\"url\":");
+                push_json_escaped(&mut out, &url);
+                out.push_str(",\"recorded\":false}");
+            }
+        }
+    }
+
     out.push_str("]}");
     out
 }

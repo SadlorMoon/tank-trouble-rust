@@ -834,6 +834,8 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
             names: names.clone(),
             total_ticks: round_ticks,
             inputs: round_inputs,
+            initial_state: None,
+            tick_actions: Vec::new(),
         };
 
         let should_replace = match &best_replay {

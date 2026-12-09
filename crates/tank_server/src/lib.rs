@@ -44,6 +44,7 @@ pub struct ServerConfig {
     pub max_ws_clients: usize,
     pub tick_hz: u32,
     pub web_dir: Option<PathBuf>,
+    pub auto_record_replays: bool,
 }
 
 impl Default for ServerConfig {
@@ -54,6 +55,7 @@ impl Default for ServerConfig {
             max_ws_clients: DEFAULT_MAX_WS_CLIENTS,
             tick_hz: 25,
             web_dir: None,
+            auto_record_replays: false,
         }
     }
 }
@@ -145,6 +147,7 @@ impl ServerState {
             self.config.tick_hz,
             self.repo_root.clone(),
             Arc::clone(&self.telemetry),
+            self.config.auto_record_replays,
             rx,
         ));
         rooms.insert(room_id.to_string(), tx.clone());

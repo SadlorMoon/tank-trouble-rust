@@ -1,13 +1,16 @@
 //! Core stateful WASM runtime managing Mode 0 (Local), Mode 1 (Net), and Mode 2 (Replay + Takeover).
 
+use std::collections::VecDeque;
+
 use tank_ai::{LaikaBot, LaikaStatus, WorldThreats};
 use tank_core::{
-    Battle, BattleSettings, CrateSettings, EquipmentKind, Hit, MazeOptions, Point, RoundPhase,
-    TankInput, WeaponKind,
+    Battle, BattleSettings, CrateSettings, EquipmentKind, Hit, MazeOptions, Point,
+    ReplayActionKind, RoundPhase, RoundRecorder, TankInput, WeaponKind,
 };
 use tank_net::{
-    decode_input_byte, decode_server_msg_with_mouse, encode_client_input_with_mouse, ClientMsg,
-    HostAction, LobbySeat, MouseAimInput, RoomConfig, SeatRole, ServerMsg,
+    decode_input_byte, decode_server_msg_with_mouse, encode_client_input_with_mouse,
+    encode_input_byte, ClientMsg, HostAction, LobbySeat, MouseAimInput, RoomConfig, SeatRole,
+    ServerMsg,
 };
 
 use crate::json::{
@@ -19,6 +22,8 @@ use crate::ttrep::TtrepReplay;
 
 const REPLAY_KEYFRAME_INTERVAL: u32 = 100;
 const BRAWL_CRATE_INTERVAL_TICKS: u64 = 50; // 2.0s at 25Hz
+const MIN_AUTO_REPLAY_TICKS: u32 = 25; // >= 1.0s
+const MAX_PENDING_LOCAL_REPLAYS: usize = 8;
 
 pub struct Engine {
     pub out_buf: Vec<u8>,
@@ -26,7 +31,9 @@ pub struct Engine {
     threats_scratch: WorldThreats,
     hits_scratch: Vec<Hit>,
     inputs_scratch: Vec<TankInput>,
+    input_bytes_scratch: Vec<u8>,
     local_brawl_mode: bool,
+    pending_local_replays: VecDeque<Vec<u8>>,
     local: Option<LocalSession>,
     net: NetSession,
     replay: ReplaySession,
@@ -40,11 +47,51 @@ impl Engine {
             threats_scratch: WorldThreats::new(),
             hits_scratch: Vec::with_capacity(16),
             inputs_scratch: Vec::with_capacity(8),
+            input_bytes_scratch: Vec::with_capacity(8),
             local_brawl_mode: false,
+            pending_local_replays: VecDeque::new(),
             local: None,
             net: NetSession::new(),
             replay: ReplaySession::new(),
         }
+    }
+
+    fn enqueue_local_replay(&mut self, bytes: Vec<u8>) {
+        if self.pending_local_replays.len() >= MAX_PENDING_LOCAL_REPLAYS {
+            self.pending_local_replays.pop_front();
+        }
+        self.pending_local_replays.push_back(bytes);
+    }
+
+    fn flush_active_local_recorder(&mut self, min_ticks: u32) {
+        let encoded = self
+            .local
+            .as_ref()
+            .and_then(|s| s.recorder.build_replay(min_ticks))
+            .and_then(|rep| rep.encode().ok());
+        if let Some(bytes) = encoded {
+            self.enqueue_local_replay(bytes);
+        }
+    }
+
+    pub fn local_take_finished_replay(&mut self) -> u32 {
+        let Some(bytes) = self.pending_local_replays.pop_front() else {
+            return 0;
+        };
+        self.write_out_bytes(&bytes)
+    }
+
+    pub fn local_flush_replay(&mut self) -> u32 {
+        self.flush_active_local_recorder(MIN_AUTO_REPLAY_TICKS);
+        if let Some(local) = self.local.as_mut() {
+            local.recorder = RoundRecorder::start(
+                &local.battle,
+                local.seed,
+                local.fixed_maze,
+                local.names.clone(),
+            );
+        }
+        self.local_take_finished_replay()
     }
 
     pub fn write_out_bytes(&mut self, bytes: &[u8]) -> u32 {
@@ -108,6 +155,7 @@ impl Engine {
                 names.push(format!("P{}", id + 1));
             }
         }
+        self.flush_active_local_recorder(MIN_AUTO_REPLAY_TICKS);
         let prev_seq = self.local.as_ref().map_or(0, |s| s.tracker.event_seq);
         let brawl_mode = self
             .local
@@ -116,15 +164,19 @@ impl Engine {
         self.local_brawl_mode = brawl_mode;
         let next_seq = prev_seq.wrapping_add(1);
         let tracker = FrameTracker::new(&battle, next_seq);
+        let recorder = RoundRecorder::start(&battle, seed, fixed_maze, names.clone());
         let mut session = LocalSession {
             battle,
             settings,
+            seed,
+            fixed_maze,
             ai_mask: masked_ai,
             bots,
             names,
             tracker,
             brawl_mode,
             next_brawl_crate_tick: BRAWL_CRATE_INTERVAL_TICKS,
+            recorder,
         };
         if session.brawl_mode {
             session.apply_brawl_loadout();
@@ -142,7 +194,13 @@ impl Engine {
         let Some(local) = self.local.as_mut() else {
             return 0;
         };
-        apply_mouse_aim_to_battle(&mut local.battle, slot as usize, mode as u8, x, y)
+        let ok = apply_mouse_aim_to_battle(&mut local.battle, slot as usize, mode as u8, x, y);
+        if ok != 0 {
+            local
+                .recorder
+                .record_mouse_aim(slot as usize, mode as u8, x as f32, y as f32);
+        }
+        ok
     }
 
     pub fn local_step_3p(&mut self, p0_input: u8, p1_input: u8, p2_input: u8) -> u32 {
@@ -160,6 +218,7 @@ impl Engine {
         };
 
         self.inputs_scratch.clear();
+        self.input_bytes_scratch.clear();
         for id in 0..count {
             let input = if let Some(bot) = local.bots.get_mut(id).and_then(Option::as_mut) {
                 let vis = visible.as_ref().expect("visible snapshot created for AI");
@@ -173,10 +232,12 @@ impl Engine {
             } else {
                 TankInput::default()
             };
+            self.input_bytes_scratch.push(encode_input_byte(input));
             self.inputs_scratch.push(input);
         }
 
         let prev_round = local.battle.round_number();
+        local.recorder.record_tick_inputs(&self.input_bytes_scratch);
         if local
             .battle
             .step_into(&self.inputs_scratch, &mut self.hits_scratch)
@@ -184,7 +245,18 @@ impl Engine {
         {
             return 0;
         }
+        let mut finished_replay: Option<Vec<u8>> = None;
         if local.battle.round_number() != prev_round {
+            finished_replay = local
+                .recorder
+                .build_replay(1)
+                .and_then(|rep| rep.encode().ok());
+            local.recorder = RoundRecorder::start(
+                &local.battle,
+                local.seed,
+                local.fixed_maze,
+                local.names.clone(),
+            );
             if local.brawl_mode {
                 local.apply_brawl_loadout();
             }
@@ -193,17 +265,23 @@ impl Engine {
             && local.battle.first_crate_wave_done()
             && local.battle.tick() >= local.next_brawl_crate_tick
         {
-            let _ = local.battle.debug_spawn_crate();
+            if local.battle.debug_spawn_crate() {
+                local.recorder.record_post_brawl_crate();
+            }
             local.next_brawl_crate_tick = local
                 .battle
                 .tick()
                 .saturating_add(BRAWL_CRATE_INTERVAL_TICKS);
         }
         local.tracker.advance(&local.battle, &self.inputs_scratch);
+        if let Some(bytes) = finished_replay {
+            self.enqueue_local_replay(bytes);
+        }
         1
     }
 
     pub fn local_restart_round(&mut self) -> u32 {
+        self.flush_active_local_recorder(MIN_AUTO_REPLAY_TICKS);
         let Some(local) = self.local.as_mut() else {
             return 0;
         };
@@ -223,6 +301,12 @@ impl Engine {
                 .tick()
                 .saturating_add(BRAWL_CRATE_INTERVAL_TICKS);
         }
+        local.recorder = RoundRecorder::start(
+            &local.battle,
+            local.seed,
+            local.fixed_maze,
+            local.names.clone(),
+        );
         local.tracker.reset_to(&local.battle);
         1
     }
@@ -258,6 +342,7 @@ impl Engine {
         if !local.battle.debug_spawn_crate() {
             return 0;
         }
+        local.recorder.record_pre_action(ReplayActionKind::SpawnCrate);
         local.tracker.refresh_sandbox(&local.battle);
         1
     }
@@ -273,6 +358,10 @@ impl Engine {
         if !local.battle.debug_set_weapon(id, weapon) {
             return 0;
         }
+        local.recorder.record_pre_action(ReplayActionKind::SetWeapon {
+            slot: id as u8,
+            weapon_id: weapon_id as u8,
+        });
         if let Some(Some(bot)) = local.bots.get_mut(id) {
             bot.reset_loadout();
         }
@@ -304,6 +393,12 @@ impl Engine {
         if !local.battle.set_equipment(id, equip) {
             return 0;
         }
+        local
+            .recorder
+            .record_pre_action(ReplayActionKind::SetEquipment {
+                slot: id as u8,
+                equip_id: equip_id as u8,
+            });
         if let Some(Some(bot)) = local.bots.get_mut(id) {
             bot.reset_loadout();
         }
@@ -644,19 +739,13 @@ impl Engine {
         keyframes.push((0u32, scan_battle.to_state_bytes()));
 
         let mut kill_ticks = Vec::new();
-        let count = usize::from(replay.tank_count);
         for t in 0..replay.total_ticks {
-            let Some(row) = replay.tick_inputs(t) else {
-                return 0;
-            };
-            self.inputs_scratch.clear();
-            for &b in &row[..count] {
-                self.inputs_scratch.push(decode_input_byte(b));
-            }
-            if scan_battle
-                .step_into(&self.inputs_scratch, &mut self.hits_scratch)
-                .is_err()
-            {
+            if !replay.step_replay_tick(
+                &mut scan_battle,
+                t,
+                &mut self.inputs_scratch,
+                &mut self.hits_scratch,
+            ) {
                 return 0;
             }
             let next_t = t + 1;
@@ -742,19 +831,13 @@ impl Engine {
         let Ok(mut battle) = Battle::from_state_bytes(kf_bytes) else {
             return 0;
         };
-        let count = usize::from(replay.tank_count);
         for t in kf_tick..target {
-            let Some(row) = replay.tick_inputs(t) else {
-                return 0;
-            };
-            self.inputs_scratch.clear();
-            for &b in &row[..count] {
-                self.inputs_scratch.push(decode_input_byte(b));
-            }
-            if battle
-                .step_into(&self.inputs_scratch, &mut self.hits_scratch)
-                .is_err()
-            {
+            if !replay.step_replay_tick(
+                &mut battle,
+                t,
+                &mut self.inputs_scratch,
+                &mut self.hits_scratch,
+            ) {
                 return 0;
             }
         }
@@ -816,17 +899,12 @@ impl Engine {
             if self.replay.current_tick >= replay.total_ticks {
                 return 0;
             }
-            let Some(row) = replay.tick_inputs(self.replay.current_tick) else {
-                return 0;
-            };
-            self.inputs_scratch.clear();
-            for &b in &row[..count] {
-                self.inputs_scratch.push(decode_input_byte(b));
-            }
-            if battle
-                .step_into(&self.inputs_scratch, &mut self.hits_scratch)
-                .is_err()
-            {
+            if !replay.step_replay_tick(
+                battle,
+                self.replay.current_tick,
+                &mut self.inputs_scratch,
+                &mut self.hits_scratch,
+            ) {
                 return 0;
             }
             self.replay.current_tick += 1;
@@ -970,12 +1048,15 @@ impl Engine {
 struct LocalSession {
     battle: Battle,
     settings: BattleSettings,
+    seed: u64,
+    fixed_maze: Option<MazeOptions>,
     ai_mask: u32,
     bots: Vec<Option<LaikaBot>>,
     names: Vec<String>,
     tracker: FrameTracker,
     brawl_mode: bool,
     next_brawl_crate_tick: u64,
+    recorder: RoundRecorder,
 }
 
 impl LocalSession {

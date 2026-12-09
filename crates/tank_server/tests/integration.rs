@@ -1302,6 +1302,7 @@ async fn websocket_enforces_connection_cap_message_size_and_rate_limit() {
         max_ws_clients: 2,
         tick_hz: 25,
         web_dir: None,
+        ..ServerConfig::default()
     })
     .await
     .expect("spawn limited server");
@@ -1636,4 +1637,127 @@ async fn synced_client_tick64_checksum_never_triggers_false_snapshot_resync() {
     assert!(sent_tick64_checksum, "must send and verify tick-64 checksum");
     host.close().await;
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn auto_replay_http_save_list_download_and_server_recording() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let temp_root = std::env::temp_dir().join(format!(
+        "tank_server_auto_replays_{}_{}",
+        std::process::id(),
+        nanos
+    ));
+    let web_dir = temp_root.join("web");
+    std::fs::create_dir_all(&web_dir).expect("create temp web dir");
+
+    let server = spawn_server(ServerConfig {
+        bind_addr: "127.0.0.1:0".to_string(),
+        max_rooms: 4,
+        tick_hz: 25,
+        web_dir: Some(web_dir),
+        auto_record_replays: true,
+        ..ServerConfig::default()
+    })
+    .await
+    .expect("spawn server with auto_record_replays");
+    let addr = server.local_addr();
+
+    // 1. Build a valid .ttrep v2 replay and POST it to /api/replays/save?tag=local_1v1_r1
+    let mut battle = Battle::new_random_round(
+        2,
+        tank_core::BattleSettings::default(),
+        None,
+        0x4399_1234,
+    )
+    .expect("create battle");
+    let mut rec = tank_core::RoundRecorder::start(
+        &battle,
+        0x4399_1234,
+        None,
+        vec!["P1".to_string(), "Laika".to_string()],
+    );
+    let mut hits = Vec::new();
+    for _ in 0..10 {
+        let inputs = [TankInput::default(), TankInput::default()];
+        battle.step_into(&inputs, &mut hits).unwrap();
+        rec.record_tick_inputs(&[0, 0]);
+    }
+    let bytes = rec.build_replay(1).unwrap().encode().unwrap();
+
+    // Send raw binary POST /api/replays/save
+    let stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect tcp");
+    let header = format!(
+        "POST /api/replays/save?tag=local_1v1_r1 HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    let mut req_buf = header.into_bytes();
+    req_buf.extend_from_slice(&bytes);
+    let mut pending = req_buf.as_slice();
+    while !pending.is_empty() {
+        stream.writable().await.unwrap();
+        match stream.try_write(pending) {
+            Ok(n) => pending = &pending[n..],
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => panic!("write error: {e}"),
+        }
+    }
+    let mut resp_raw = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        stream.readable().await.unwrap();
+        match stream.try_read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => resp_raw.extend_from_slice(&tmp[..n]),
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => panic!("read error: {e}"),
+        }
+    }
+    let split = resp_raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let hdr_save = String::from_utf8_lossy(&resp_raw[..split]).into_owned();
+    assert!(hdr_save.starts_with("HTTP/1.1 200 OK"), "got: {hdr_save}");
+    let save_json: serde_json::Value =
+        serde_json::from_slice(&resp_raw[split + 4..]).expect("parse save json");
+    assert_eq!(save_json["ok"], true);
+    let saved_file = save_json["file"].as_str().unwrap().to_string();
+    assert!(saved_file.ends_with(".ttrep"));
+
+    // 2. GET /api/replays lists the newly recorded replay first with recorded: true
+    let (hdr_list, body_list) = raw_http_request(
+        addr,
+        "GET /api/replays HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(hdr_list.starts_with("HTTP/1.1 200 OK"), "got: {hdr_list}");
+    let list_json: serde_json::Value = serde_json::from_slice(&body_list).unwrap();
+    let replays = list_json["replays"].as_array().unwrap();
+    assert!(!replays.is_empty());
+    assert_eq!(replays[0]["file"], saved_file);
+    assert_eq!(replays[0]["recorded"], true);
+
+    // 3. GET /replays/<saved_file> returns the exact .ttrep bytes
+    let (hdr_dl, body_dl) = raw_http_request(
+        addr,
+        &format!("GET /replays/{saved_file} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert!(hdr_dl.starts_with("HTTP/1.1 200 OK"), "got: {hdr_dl}");
+    assert_eq!(body_dl, bytes);
+
+    // 4. Security: path traversal on /replays/ is rejected
+    let (hdr_bad, _) = raw_http_request(
+        addr,
+        "GET /replays/../Cargo.toml HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        hdr_bad.starts_with("HTTP/1.1 403 Forbidden") || hdr_bad.starts_with("HTTP/1.1 404 Not Found"),
+        "got: {hdr_bad}"
+    );
+
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&temp_root);
 }

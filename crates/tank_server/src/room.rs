@@ -10,8 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tank_ai::{LaikaBot, WorldThreats};
 use tank_arena::{build_tick_observation, SubprocessBot, TickObservation};
 use tank_core::{
-    Battle, CrateSettings, Hit, MazeOptions, Point, RenderSnapshot, RoundPhase, TankInput,
-    MAX_TANKS,
+    Battle, CrateSettings, Hit, MazeOptions, Point, RenderSnapshot, RoundPhase, RoundRecorder,
+    SimEvent, TankInput, MAX_TANKS,
 };
 use tank_net::{
     decode_input_byte, encode_input_byte, encode_tick_broadcast_with_mouse, ClientMsg, HostAction,
@@ -22,8 +22,8 @@ use tokio::time::{self, Instant, MissedTickBehavior};
 
 use crate::bots;
 use crate::telemetry::{
-    now_unix_ms, LiveRoomStats, LiveSeatStats, RoundPlayerSummary, ServerRoundRecord,
-    TelemetryStore,
+    now_unix_ms, save_recorded_replay, LiveRoomStats, LiveSeatStats, RoundKillSummary,
+    RoundPlayerSummary, ServerRoundRecord, TelemetryStore,
 };
 
 const CHECKSUM_INTERVAL_TICKS: u64 = 25;
@@ -280,6 +280,9 @@ enum ServerBot {
 }
 
 struct ActiveMatch {
+    room_id: String,
+    repo_root: PathBuf,
+    auto_record: bool,
     seed: u64,
     tank_count: usize,
     fixed_maze: Option<MazeOptions>,
@@ -292,6 +295,8 @@ struct ActiveMatch {
     round_start_tick: u64,
     prev_scores: Vec<u64>,
     battle: Battle,
+    recorder: RoundRecorder,
+    round_kills: Vec<RoundKillSummary>,
     snapshot: RenderSnapshot,
     world_threats: WorldThreats,
     server_bots: Vec<Option<ServerBot>>,
@@ -306,6 +311,7 @@ struct ActiveMatch {
 
 impl Drop for ActiveMatch {
     fn drop(&mut self) {
+        let _ = self.flush_replay_to_disk(25, "_partial");
         let scores = self.battle.scores();
         for bot in self.server_bots.iter_mut().flatten() {
             if let ServerBot::Subprocess(sub) = bot {
@@ -316,6 +322,27 @@ impl Drop for ActiveMatch {
 }
 
 impl ActiveMatch {
+    fn flush_replay_to_disk(&self, min_ticks: u32, tag_suffix: &str) -> Option<String> {
+        if !self.auto_record {
+            return None;
+        }
+        let replay = self.recorder.build_replay(min_ticks)?;
+        let bytes = replay.encode().ok()?;
+        let tag = format!(
+            "srv_{}_r{}{}",
+            self.room_id,
+            self.recorder.round_number(),
+            tag_suffix
+        );
+        match save_recorded_replay(&self.repo_root, &tag, &bytes) {
+            Ok(filename) => Some(filename),
+            Err(err) => {
+                eprintln!("[tank_server] failed to save replay ({tag}): {err}");
+                None
+            }
+        }
+    }
+
     fn record_checksum(&mut self, tick: u64, checksum: u64) {
         if self.checksum_ring.len() >= CHECKSUM_RING_CAPACITY {
             self.checksum_ring.pop_front();
@@ -359,6 +386,7 @@ pub struct Room {
     tick_hz: u32,
     repo_root: PathBuf,
     telemetry: Option<Arc<TelemetryStore>>,
+    auto_record: bool,
     config: RoomConfig,
     seats: Vec<SeatState>,
     clients: HashMap<u32, ConnectedClient>,
@@ -389,6 +417,7 @@ impl Room {
             tick_hz: tick_hz.max(1),
             repo_root,
             telemetry,
+            auto_record: false,
             config,
             seats,
             clients: HashMap::new(),
@@ -396,6 +425,11 @@ impl Room {
             active_match: None,
             idle_match_ticks: 0,
         }
+    }
+
+    pub(crate) fn with_auto_record(mut self, enabled: bool) -> Self {
+        self.auto_record = enabled;
+        self
     }
 
     pub fn has_active_match(&self) -> bool {
@@ -1185,6 +1219,7 @@ impl Room {
                     );
                     return;
                 };
+                let _ = active.flush_replay_to_disk(25, "_restart");
                 if let Err(err) = active.battle.restart_round() {
                     self.send_to(
                         host_id,
@@ -1204,7 +1239,15 @@ impl Room {
                 if active.brawl_mode {
                     active.apply_brawl_loadout();
                 }
+                active.recorder = RoundRecorder::start(
+                    &active.battle,
+                    active.seed,
+                    active.fixed_maze,
+                    active.seat_names.clone(),
+                );
+                active.round_kills.clear();
                 let tick = active.battle.tick();
+                active.round_start_tick = tick;
                 let checksum = active.battle.state_checksum();
                 active.checksum_ring.clear();
                 active.record_checksum(tick, checksum);
@@ -1387,8 +1430,13 @@ impl Room {
 
         let initial_scores = battle.scores().to_vec();
         let start_tick = battle.tick();
+        let recorder =
+            RoundRecorder::start(&battle, actual_seed, fixed_maze, seat_names.clone());
 
         self.active_match = Some(ActiveMatch {
+            room_id: self.room_id.clone(),
+            repo_root: self.repo_root.clone(),
+            auto_record: self.auto_record,
             seed: actual_seed,
             tank_count,
             fixed_maze,
@@ -1401,6 +1449,8 @@ impl Room {
             round_start_tick: start_tick,
             prev_scores: initial_scores,
             battle,
+            recorder,
+            round_kills: Vec::new(),
             snapshot,
             world_threats: WorldThreats::new(),
             server_bots,
@@ -1565,15 +1615,18 @@ impl Room {
                     let p = Point::new(f64::from(m.x), f64::from(m.y));
                     active.battle.set_mouse_aim(slot, Some(p));
                     active.battle.set_remote_aim(slot, Some(p));
+                    active.recorder.record_mouse_aim(slot, 1, m.x, m.y);
                 }
                 Some(m) if m.mode == 2 => {
                     let p = Point::new(f64::from(m.x), f64::from(m.y));
                     active.battle.set_mouse_aim(slot, None);
                     active.battle.set_remote_aim(slot, Some(p));
+                    active.recorder.record_mouse_aim(slot, 2, m.x, m.y);
                 }
                 _ => {
                     active.battle.set_mouse_aim(slot, None);
                     active.battle.set_remote_aim(slot, None);
+                    active.recorder.record_mouse_aim(slot, 0, 0.0, 0.0);
                 }
             }
         }
@@ -1582,12 +1635,41 @@ impl Room {
             .battle
             .step_into(&active.inputs_buf, &mut active.hits_buf)
             .ok()?;
+        active.recorder.record_tick_inputs(&active.input_bytes_buf);
+
+        for ev in active.battle.last_events() {
+            if let SimEvent::Kill {
+                owner,
+                victim,
+                weapon,
+            } = *ev
+            {
+                let killer = active
+                    .seat_names
+                    .get(owner)
+                    .cloned()
+                    .unwrap_or_else(|| format!("P{}", owner + 1));
+                let victim_name = active
+                    .seat_names
+                    .get(victim)
+                    .cloned()
+                    .unwrap_or_else(|| format!("P{}", victim + 1));
+                active.round_kills.push(RoundKillSummary {
+                    tick: new_tick.saturating_sub(active.round_start_tick),
+                    killer,
+                    victim: victim_name,
+                    weapon: weapon.as_sdk_str(),
+                });
+            }
+        }
 
         let mut broadcast_snapshot = false;
         let round_changed = active.battle.round_number() != prev_round;
         let mut round_record: Option<ServerRoundRecord> = None;
 
         if round_changed {
+            let replay_file = active.flush_replay_to_disk(1, "");
+            let kills = std::mem::take(&mut active.round_kills);
             let new_scores = active.battle.scores().to_vec();
             let mut winner: Option<String> = None;
             for (idx, &sc) in new_scores.iter().enumerate() {
@@ -1629,6 +1711,8 @@ impl Room {
                 tank_count,
                 winner,
                 players,
+                replay_file,
+                kills,
             });
             active.prev_scores = new_scores;
             active.round_start_tick = new_tick;
@@ -1643,10 +1727,20 @@ impl Room {
                 && new_tick >= active.next_brawl_crate_tick
             {
                 if active.battle.debug_spawn_crate() {
+                    active.recorder.record_post_brawl_crate();
                     broadcast_snapshot = true;
                 }
                 active.next_brawl_crate_tick = new_tick.saturating_add(BRAWL_CRATE_INTERVAL_TICKS);
             }
+        }
+
+        if round_changed {
+            active.recorder = RoundRecorder::start(
+                &active.battle,
+                active.seed,
+                active.fixed_maze,
+                active.seat_names.clone(),
+            );
         }
 
         let checksum = active.battle.state_checksum();
@@ -1843,6 +1937,7 @@ pub(crate) async fn run_room(
     tick_hz: u32,
     repo_root: PathBuf,
     telemetry: Arc<TelemetryStore>,
+    auto_record: bool,
     mut rx: mpsc::Receiver<RoomCommand>,
 ) {
     let mut room = Room::with_repo_root_and_telemetry(
@@ -1850,7 +1945,8 @@ pub(crate) async fn run_room(
         tick_hz,
         repo_root,
         Some(Arc::clone(&telemetry)),
-    );
+    )
+    .with_auto_record(auto_record);
     let mut ticker = time::interval(tick_interval_duration(tick_hz));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 

@@ -11,6 +11,80 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_RECENT_MATCHES: usize = 80;
 const MAX_CLIENT_PAYLOAD_BYTES: usize = 8 * 1024;
+const MAX_AUTO_REPLAY_FILES: usize = 100;
+const MAX_REPLAY_BYTES: usize = 512 * 1024;
+
+static REPLAY_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug)]
+pub(crate) struct RoundKillSummary {
+    pub tick: u64,
+    pub killer: String,
+    pub victim: String,
+    pub weapon: &'static str,
+}
+
+pub(crate) fn save_recorded_replay(
+    repo_root: &Path,
+    tag: &str,
+    bytes: &[u8],
+) -> Result<String, String> {
+    if bytes.is_empty() || bytes.len() > MAX_REPLAY_BYTES {
+        return Err("replay size out of bounds".to_string());
+    }
+    tank_core::TtrepReplay::decode(bytes).map_err(|e| format!("invalid ttrep payload: {e}"))?;
+
+    let replays_dir = repo_root.join("replays");
+    fs::create_dir_all(&replays_dir).map_err(|e| format!("create replays dir failed: {e}"))?;
+
+    let safe_tag: String = tag
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    let safe_tag = safe_tag.trim_matches('_');
+    let safe_tag = if safe_tag.is_empty() {
+        "round"
+    } else {
+        safe_tag
+    };
+
+    let ts_ms = now_unix_ms();
+    let seq = REPLAY_FILE_SEQ.fetch_add(1, Ordering::Relaxed) % 1000;
+    let filename = format!("{ts_ms:013}_{seq:03}_{safe_tag}.ttrep");
+    let target = replays_dir.join(&filename);
+    fs::write(&target, bytes).map_err(|e| format!("write replay failed: {e}"))?;
+
+    // Prune oldest recordings beyond MAX_AUTO_REPLAY_FILES.
+    if let Ok(entries) = fs::read_dir(&replays_dir) {
+        let mut files: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.to_ascii_lowercase().ends_with(".ttrep") && e.path().is_file() {
+                    Some((name, e.path()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if files.len() > MAX_AUTO_REPLAY_FILES {
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            let excess = files.len() - MAX_AUTO_REPLAY_FILES;
+            for (_, old_path) in files.into_iter().take(excess) {
+                let _ = fs::remove_file(old_path);
+            }
+        }
+    }
+
+    Ok(filename)
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct LiveSeatStats {
@@ -52,6 +126,8 @@ pub(crate) struct ServerRoundRecord {
     pub tank_count: usize,
     pub winner: Option<String>,
     pub players: Vec<RoundPlayerSummary>,
+    pub replay_file: Option<String>,
+    pub kills: Vec<RoundKillSummary>,
 }
 
 pub(crate) struct TelemetryStore {
@@ -133,7 +209,28 @@ impl TelemetryStore {
             push_json_escaped(&mut line, &p.name);
             let _ = write!(line, ",\"score\":{},\"is_bot\":{}}}", p.score, p.is_bot);
         }
-        line.push_str("]}");
+        line.push(']');
+        if let Some(rf) = &rec.replay_file {
+            line.push_str(",\"replay_file\":");
+            push_json_escaped(&mut line, rf);
+        }
+        if !rec.kills.is_empty() {
+            line.push_str(",\"kills\":[");
+            for (i, k) in rec.kills.iter().enumerate() {
+                if i > 0 {
+                    line.push(',');
+                }
+                let _ = write!(line, "{{\"tick\":{},\"killer\":", k.tick);
+                push_json_escaped(&mut line, &k.killer);
+                line.push_str(",\"victim\":");
+                push_json_escaped(&mut line, &k.victim);
+                line.push_str(",\"weapon\":");
+                push_json_escaped(&mut line, k.weapon);
+                line.push('}');
+            }
+            line.push(']');
+        }
+        line.push('}');
 
         self.push_and_persist(line);
     }

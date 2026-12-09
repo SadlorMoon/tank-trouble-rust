@@ -68,6 +68,8 @@ fn ttrep_round_trip_matches_wasm_v1_binary_layout() {
         names: vec!["Alpha".to_string(), "Beta".to_string()],
         total_ticks: 3,
         inputs: vec![0x01, 0x10, 0x05, 0x0A, 0x1F, 0x00],
+        initial_state: None,
+        tick_actions: Vec::new(),
     };
 
     let bytes = replay.encode().expect("encode ttrep");

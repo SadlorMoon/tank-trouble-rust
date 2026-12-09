@@ -245,6 +245,18 @@ class WasmBridge {
     return this.exports.local_spawn_crate();
   }
 
+  localTakeFinishedReplay() {
+    if (!this.has('local_take_finished_replay')) return null;
+    const len = this.exports.local_take_finished_replay();
+    return len > 0 ? this._readOutBytes(len) : null;
+  }
+
+  localFlushReplay() {
+    if (!this.has('local_flush_replay')) return null;
+    const len = this.exports.local_flush_replay();
+    return len > 0 ? this._readOutBytes(len) : null;
+  }
+
   // Mode 1: Online Multiplayer
   netReset() {
     if (this.has('net_reset')) this.exports.net_reset();
@@ -1503,6 +1515,9 @@ class Tank4399App {
     this.dom.panelRoom?.classList.toggle('active', valid === 'room');
     this.dom.panelWorkshop?.classList.toggle('active', valid === 'workshop');
     this.dom.panelControls?.classList.toggle('active', valid === 'controls');
+    if (valid === 'workshop') {
+      this.fetchCuratedReplays(false);
+    }
     if (valid === 'room') {
       this.setRoomSubMode(this.roomSubMode);
       this._syncSandboxDrawerUi();
@@ -1879,6 +1894,7 @@ class Tank4399App {
       this.localPreset = is2v2 ? 'team_2v2' : totalTanks >= 4 ? '4p_large' : totalTanks === 3 ? '1p_2laika' : '1p_laika';
       const aiMask = ((1 << totalTanks) - 1) & ~1;
       this.wasm.localNewConfigured(randomSeedBigInt(), totalTanks, aiMask, largeMaze ? 1 : 0, is2v2 ? 1 : 0);
+      this._drainLocalReplays(`local_${this.localPreset || 'custom'}_prev`);
       this.logicAccumMs = 0;
       this.vfx.reset();
       this.spectator.clearAll();
@@ -1970,6 +1986,8 @@ class Tank4399App {
       return;
     }
     this.wasm.localRestartRound();
+    this._drainLocalReplays(`local_${this.localPreset || 'round'}_restart`);
+    this._localRoundKills = [];
     this.vfx.reset();
     this.spectator.clearAll();
     this.audio.resetSequence();
@@ -1982,6 +2000,9 @@ class Tank4399App {
     const unlockOnce = () => this.audio.unlock();
     window.addEventListener('pointerdown', unlockOnce, { passive: true });
     window.addEventListener('click', unlockOnce, { passive: true });
+    window.addEventListener('beforeunload', () => {
+      this._flushLocalReplaysOnUnload();
+    });
 
     // Load original 4399 sprites + 30 sounds + WASM core + Bot Catalog + Curated Replays + Mods in parallel
     this.fetchBotCatalog();
@@ -2989,6 +3010,8 @@ class Tank4399App {
     }
 
     this.wasm.localNewConfigured(randomSeedBigInt(), tankCount, aiMask, largeMaze, team2v2);
+    this._drainLocalReplays(`local_${preset || 'round'}_prev`);
+    this._localRoundKills = [];
     this.logicAccumMs = 0;
     this.vfx.reset();
     this.spectator.clearAll();
@@ -3322,6 +3345,11 @@ class Tank4399App {
           this.netLastTickPerfMs = performance.now();
           this.tickTimestamps.push(this.netLastTickPerfMs);
         }
+        const netRound = Number(snap.round) || 0;
+        if (this._onlineLastRound > 0 && netRound > this._onlineLastRound) {
+          window.setTimeout(() => this.fetchCuratedReplays(false), 180);
+        }
+        this._onlineLastRound = netRound;
         this.latestSnap = snap;
         this.audio.playSnapshotSounds(snap);
       }
@@ -3443,7 +3471,7 @@ class Tank4399App {
     } finally {
       if (isManualRefresh) {
         this.dom.btnRefreshReplays.disabled = false;
-        this.dom.btnRefreshReplays.textContent = '↻ 刷新';
+        this.dom.btnRefreshReplays.textContent = '↻ 刷新列表';
       }
     }
   }
@@ -3676,6 +3704,67 @@ class Tank4399App {
     return IS_MOBILE_DEVICE ? '60' : 'auto';
   }
 
+  _uploadLocalReplayBytes(bytes, tagHint = 'local', useBeacon = false) {
+    if (!bytes || bytes.length === 0) return Promise.resolve(null);
+    if (location.protocol !== 'http:' && location.protocol !== 'https:') return Promise.resolve(null);
+    const url = `/api/replays/save?tag=${encodeURIComponent(tagHint || 'local')}`;
+    if (useBeacon && navigator.sendBeacon) {
+      try {
+        navigator.sendBeacon(url, new Blob([bytes], { type: 'application/octet-stream' }));
+      } catch (_) {}
+      return Promise.resolve(null);
+    }
+    if (typeof fetch !== 'function') return Promise.resolve(null);
+    return fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: bytes,
+      keepalive: true,
+    })
+      .then((resp) => (resp.ok ? resp.json() : null))
+      .then((data) => {
+        if (data?.ok && data?.file) {
+          this.fetchCuratedReplays(false);
+          return data.file;
+        }
+        return null;
+      })
+      .catch(() => null);
+  }
+
+  _drainLocalReplays(tagHint = 'local') {
+    if (!this.wasm.ready) return Promise.resolve(null);
+    const blobs = [];
+    for (let i = 0; i < 8; i++) {
+      const b = this.wasm.localTakeFinishedReplay();
+      if (!b || b.length === 0) break;
+      blobs.push(b);
+    }
+    if (blobs.length === 0) return Promise.resolve(null);
+    let lastPromise = Promise.resolve(null);
+    for (let i = 0; i < blobs.length; i++) {
+      const suffix = blobs.length > 1 ? `_${i + 1}` : '';
+      lastPromise = this._uploadLocalReplayBytes(blobs[i], `${tagHint}${suffix}`, false);
+    }
+    return lastPromise;
+  }
+
+  _flushLocalReplaysOnUnload() {
+    if (!this.wasm.ready) return;
+    const tagBase = `local_${this.localPreset || 'round'}`;
+    for (let i = 0; i < 4; i++) {
+      const b = this.wasm.localTakeFinishedReplay();
+      if (!b || b.length === 0) break;
+      this._uploadLocalReplayBytes(b, `${tagBase}_done`, true);
+    }
+    if (this.activeTab === 'local') {
+      const partial = this.wasm.localFlushReplay();
+      if (partial && partial.length > 0) {
+        this._uploadLocalReplayBytes(partial, `${tagBase}_partial`, true);
+      }
+    }
+  }
+
   _trackLocalRoundTelemetry(snap) {
     if (this.activeTab !== 'local' || !snap || !snap.valid) return;
     const round = Number(snap.round) || 0;
@@ -3683,14 +3772,37 @@ class Tank4399App {
     const tanks = Array.isArray(snap.tanks) ? snap.tanks : [];
     const curScores = tanks.map((t) => Number(t.score) || 0);
 
+    if (!Array.isArray(this._localRoundKills)) {
+      this._localRoundKills = [];
+    }
+
     if (this._localTelemetryRound < 0 || round < this._localTelemetryRound || tick < this._localTelemetryStartTick) {
       this._localTelemetryRound = round;
       this._localTelemetryStartTick = tick;
       this._localTelemetryPrevScores = curScores;
+      this._localRoundKills = [];
+      this._localLastKillSeq = Number(snap.event_seq ?? -1);
       return;
     }
 
+    const evSeq = Number(snap.event_seq ?? -1);
+    if (evSeq !== this._localLastKillSeq) {
+      this._localLastKillSeq = evSeq;
+      const events = Array.isArray(snap.events) ? snap.events : [];
+      for (const ev of events) {
+        if (ev && ev.kind === 'kill') {
+          this._localRoundKills.push({
+            tick: Math.max(0, tick - this._localTelemetryStartTick),
+            killer: getTankDisplayName(snap, Number(ev.owner)),
+            victim: getTankDisplayName(snap, Number(ev.victim)),
+            weapon: String(ev.weapon || 'bullet'),
+          });
+        }
+      }
+    }
+
     if (round > this._localTelemetryRound) {
+      const finishedRound = this._localTelemetryRound;
       const aiMask = Number(snap.ai_mask) || 0;
       const isTeam2v2 = Boolean(snap.team_2v2);
       const winners = [];
@@ -3700,25 +3812,35 @@ class Tank4399App {
           winners.push(getTankDisplayName(snap, tanks[i].id));
         }
       }
+      const modeName = isTeam2v2 ? '2v2' : this.localPreset || 'local';
+      const kills = this._localRoundKills.splice(0);
       const payload = {
-        mode: isTeam2v2 ? '2v2' : this.localPreset || 'local',
+        mode: modeName,
         brawl_mode: Boolean(snap.brawl_mode),
         team_2v2: isTeam2v2,
-        round: this._localTelemetryRound,
+        round: finishedRound,
         duration_ticks: Math.max(0, tick - this._localTelemetryStartTick),
         tank_count: tanks.length,
         winner: winners.length > 0 ? winners.join(' & ') : null,
         device: IS_MOBILE_DEVICE ? 'mobile' : 'desktop',
+        kills,
         players: tanks.map((t, idx) => ({
           name: getTankDisplayName(snap, t.id),
           score: curScores[idx] || 0,
           is_bot: (aiMask & (1 << t.id)) !== 0,
         })),
       };
-      this._sendClientTelemetry(payload);
       this._localTelemetryRound = round;
       this._localTelemetryStartTick = tick;
       this._localTelemetryPrevScores = curScores;
+
+      const tag = `local_${modeName}_r${finishedRound}`;
+      this._drainLocalReplays(tag).then((replayFile) => {
+        if (replayFile) {
+          payload.replay_file = replayFile;
+        }
+        this._sendClientTelemetry(payload);
+      });
     }
   }
 

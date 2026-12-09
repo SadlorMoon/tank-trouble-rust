@@ -25,7 +25,10 @@ pub use math::Point;
 pub use maze::{
     Cell, DeadEndPenalties, DistanceField, Maze, MazeError, WallHitQuery, WallSegment,
 };
-pub use replay::{decode_input, encode_input, TtrepError, TtrepReplay, TTREP_MAGIC, TTREP_VERSION};
+pub use replay::{
+    decode_input, encode_input, ReplayActionKind, ReplayTickAction, RoundRecorder, TtrepError,
+    TtrepReplay, TTREP_MAGIC, TTREP_VERSION, TTREP_VERSION_V2,
+};
 pub use rng::{GameRng, SplitMix64};
 pub use snapshot::{BulletSnapshot, RenderSnapshot, TankSnapshot};
 pub use tank::{CollisionPoints, Tank, TankId, TankInput, TankPose, MAX_COLLISION_POINTS};

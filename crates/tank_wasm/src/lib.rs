@@ -124,6 +124,16 @@ pub extern "C" fn local_set_equipment(slot: u32, equip_id: u32) -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn local_take_finished_replay() -> u32 {
+    with_engine(|e| e.local_take_finished_replay())
+}
+
+#[no_mangle]
+pub extern "C" fn local_flush_replay() -> u32 {
+    with_engine(|e| e.local_flush_replay())
+}
+
+#[no_mangle]
 pub extern "C" fn local_set_brawl(enabled: u32) -> u32 {
     with_engine(|e| e.local_set_brawl(enabled))
 }
@@ -766,6 +776,8 @@ mod tests {
             names: vec!["Red".into(), "Laika".into()],
             total_ticks,
             inputs: recorded_inputs,
+            initial_state: None,
+            tick_actions: Vec::new(),
         };
         let encoded = ttrep.encode().unwrap();
         assert_eq!(TtrepReplay::decode(&encoded).unwrap(), ttrep);
@@ -1327,5 +1339,39 @@ mod tests {
         assert_eq!(m.mode, 1);
         assert!((m.x - 123.5).abs() < 1e-4);
         assert!((m.y - 456.25).abs() < 1e-4);
+    }
+
+    #[test]
+    fn local_auto_recorder_exports_bit_exact_ttrep_v2_replay() {
+        assert_eq!(local_set_brawl(1), 1);
+        assert_eq!(local_new_configured(0x4399_BEEF, 2, 0b10, 0, 0), 1);
+        assert_eq!(local_set_equipment(0, 2), 1); // Equip El Toro
+        assert_eq!(local_spawn_crate(), 1);
+        assert_eq!(local_set_mouse_aim(0, 1, 210.0, 160.0), 1);
+        for t in 0..45u32 {
+            let p0 = if t % 12 == 0 { 0x11 } else { 0x01 };
+            assert_eq!(local_step_3p(p0, 0, 0), 1);
+        }
+        assert!(render_snapshot_json(0) > 0);
+        let live_snap: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
+        let live_checksum = live_snap["checksum"].as_str().unwrap().to_string();
+
+        let len = local_flush_replay();
+        assert!(len > 0, "expected flushed .ttrep v2 bytes after 45 ticks");
+        let bytes = read_out_bytes();
+        let parsed = ttrep::TtrepReplay::decode(&bytes).expect("decode flushed ttrep v2");
+        assert_eq!(parsed.total_ticks, 45);
+        assert!(parsed.initial_state.is_some());
+        assert!(!parsed.tick_actions.is_empty());
+
+        assert_eq!(replay_load(bytes.as_ptr(), bytes.len()), 1);
+        assert_eq!(replay_seek(45), 1);
+        assert!(render_snapshot_json(2) > 0);
+        let rep_snap: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
+        assert_eq!(
+            rep_snap["checksum"].as_str().unwrap(),
+            live_checksum,
+            "replayed v2 checksum must match live local match bit-exact"
+        );
     }
 }

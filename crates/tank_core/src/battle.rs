@@ -907,6 +907,10 @@ impl Battle {
         &self.bullets
     }
 
+    pub const fn settings(&self) -> BattleSettings {
+        self.settings
+    }
+
     pub fn crate_settings(&self) -> CrateSettings {
         self.crates.settings()
     }

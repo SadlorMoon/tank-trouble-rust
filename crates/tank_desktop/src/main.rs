@@ -434,6 +434,7 @@ fn main() {
     let server_config = ServerConfig {
         bind_addr: args.bind_addr.clone(),
         web_dir: Some(web_dir.clone()),
+        auto_record_replays: true,
         ..Default::default()
     };
 

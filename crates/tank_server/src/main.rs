@@ -104,6 +104,7 @@ async fn main() {
     if config.web_dir.is_none() && Path::new("web").join("index.html").is_file() {
         config.web_dir = Some(PathBuf::from("web"));
     }
+    config.auto_record_replays = true;
 
     if let Err(err) = run_server(config).await {
         eprintln!("server error: {err}");
@@ -125,6 +126,7 @@ mod tests {
                 max_ws_clients: 256,
                 tick_hz: 25,
                 web_dir: None,
+                auto_record_replays: false,
             })
         );
         assert_eq!(
@@ -151,6 +153,7 @@ mod tests {
                 max_ws_clients: 128,
                 tick_hz: 50,
                 web_dir: Some(PathBuf::from("web")),
+                auto_record_replays: false,
             })
         );
         assert_eq!(parse_args(["--help".to_string()]).unwrap(), None);
