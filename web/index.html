@@ -113,17 +113,17 @@
           <!-- Sub-pane A: Unified Room Setup (1v1 / Multi / Team 2v2 / Same-Screen / Sandbox) -->
           <div id="roomLocalPane">
             <div class="multi-toolbar">
-              <div class="rule-switch-group" role="group" aria-label="房间赛制">
-                <button id="multiModeFfa" type="button" class="arcade-btn small selected-preset" aria-pressed="true">自由混战 (FFA)</button>
-                <button id="multiMode2v2" type="button" class="arcade-btn small" aria-pressed="false">2v2 团队战</button>
+              <div class="rule-switch-group" role="group" aria-label="快捷分队">
+                <button id="multiModeFfa" type="button" class="arcade-btn small selected-preset" title="每个席位各自独立混战">全员独立(混战)</button>
+                <button id="multiModeSplit2" type="button" class="arcade-btn small" title="按当前人数平分红蓝两队（也可下方每个席位自由选队）">平分两队</button>
               </div>
               <div class="multi-quick-templates">
                 <span class="drawer-label">快捷阵容:</span>
                 <button type="button" class="chip-btn" data-multi-template="duel_laika">1v1 经典</button>
-                <button type="button" class="chip-btn" data-multi-template="ffa3_elite">1v2双强</button>
-                <button type="button" class="chip-btn" data-multi-template="ffa4_allstar">4P全明星</button>
-                <button type="button" class="chip-btn" data-multi-template="team2v2_elite">2v2巅峰</button>
-                <button type="button" class="chip-btn" data-multi-template="ffa4_laika">4P全Laika</button>
+                <button type="button" class="chip-btn" data-multi-template="team1v2_elite">1v2 挑战</button>
+                <button type="button" class="chip-btn" data-multi-template="team2v2_elite">2v2 巅峰</button>
+                <button type="button" class="chip-btn" data-multi-template="team3v3_laika">3v3 团队</button>
+                <button type="button" class="chip-btn" data-multi-template="ffa4_allstar">4P 全明星</button>
               </div>
             </div>
 
@@ -227,7 +227,6 @@
                   </label>
                   <button id="btnNetRuleBrawl" type="button" class="arcade-btn small rule-toggle" aria-pressed="false" title="每隔 2 秒额外刷新道具箱">多刷道具</button>
                   <button id="btnNetRuleLargeMaze" type="button" class="arcade-btn small rule-toggle" aria-pressed="false">10×7大迷宫</button>
-                  <button id="btnNetRuleTeam2v2" type="button" class="arcade-btn small rule-toggle" aria-pressed="false">2v2团队</button>
                 </div>
                 <span id="netRuleBadge" class="status-badge rule-badge">模式: 标准经典</span>
               </div>

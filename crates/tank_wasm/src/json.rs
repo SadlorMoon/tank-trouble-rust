@@ -284,9 +284,10 @@ pub fn write_render_snapshot_json(
     }
     let _ = write!(
         out,
-        "],\"ai_mask\":{},\"team_2v2\":{},\"brawl_mode\":{},\"frozen\":{},\"effect_tick\":{},\"aftermath_ticks_left\":{},\"winner_slot\":",
+        "],\"ai_mask\":{},\"team_2v2\":{},\"has_custom_teams\":{},\"brawl_mode\":{},\"frozen\":{},\"effect_tick\":{},\"aftermath_ticks_left\":{},\"winner_slot\":",
         ai_mask,
         battle.is_team_2v2(),
+        battle.custom_teams().is_some(),
         brawl_mode,
         frozen,
         eff_tick,

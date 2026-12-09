@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 6615 条步骤事件）
-> 完整无截断渲染：152 轮用户输入，1006 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 6725 条步骤事件）
+> 完整无截断渲染：153 轮用户输入，1009 条助手回复
 > 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
 
 ---
@@ -7548,7 +7548,7 @@ JS 我只做了函数引用扫描，没发现死函数，但那个扫描不完�
 | **明文密码[REDACTED]ACTED] | **0 泄漏** | 跨全部历史 blob 精确匹配结果为 **0**；此前入库的对话日志里原本就已脱敏为 `[REDACTED]ACTED]`。 |
 | **GitHub / 云厂商 / AI API Token**（`ghp_`、`github_pat_`、`AIza`、`AKIA`、`sk-` 等） | **0 泄漏** | 全部历史提交均为 **0**。 |
 | **服务器公网 IP / 局域网 IP**（`[SERVER_IP]`、`[LAN_IP]`） | **0 泄漏** | **从未**出现在任何已推送的历史提交中。 |
-| **旧隧道域名**（`[SSH_TUNNEL_HOST]`）与本机路径 | **仅在历史对话记录中出现过** | 出现在旧提交的 `docs/CONVERSATION_PURE_4399.md` 与 `transcript_pure_4399.jsonl` 里（无密码[REDACTED]，只是纯域名与路径文本）；刚才更新的脱敏脚本已经把最新工作区里的这些域名、IP 和路径全部替换干净了。 |
+| **旧隧道域名**（`[SSH_TUNNEL_HOST]`）与本机路径 | **仅在历史对话记录中出现过** | 出现在旧提交的 `docs/CONVERSATION_PURE_4399.md` 与 `transcript_pure_4399.jsonl` 里（无密码[REDACTED]ACTED]，只是纯域名与路径文本）；刚才更新的脱敏脚本已经把最新工作区里的这些域名、IP 和路径全部替换干净了。 |
 
 ### 小结
 - **账号密码[REDACTED] 私钥、Token 全部安全，不需要换密码[REDACTED]ACTED]。**
@@ -9394,3 +9394,37 @@ dev-arena 上一夜做完的天梯、强化学习、大模型桥接、缩圈、�
 ## User #152 (2026-12-09T09:30:06Z)
 
 1234做578不做6分析一下以后有必要吗，感觉对一个小游戏来说上gpu加速是不是增加了不必要的复杂度，应该也不会太吃性能吧，对了加个上限以后队伍最大八个人，超过八个人根本看不过来。只有8个不过是真人还是bot性能应该都不会太高吧，后续也不打算开apk，linux，macos端了，网页端基本是个电子设备就能玩了，反而更方便
+
+### Assistant #1007 (2026-12-09T09:32:05Z)
+
+先回答你的两个判断：
+
+- **关于 #6（画面标准图逐像素测试）以后有没有必要**：大概率一直都不需要。它只适合“几十人同时改渲染器”或“整套重写换 WebGL”的场景；现在你们只有一套 JS Canvas + 每局自动 `.ttrep` 回放，改完特效直接拖回放肉眼看 5 秒，比天天修抗锯齿/DPI 误报划算得多。
+- **关于 8 人上限 + 不上 GPU（WebGL）**：你的判断非常准。8 辆车同时打满子弹再炸两颗破片，同屏也就 100～200 个简单贴图/线段，现代浏览器的 2D Canvas 底层本来就有 Skia/Direct2D 硬件合成，1～2 ms 就画完了；硬上 WebGL 只会平白加一堆复杂度，没必要。
+
+---
+
+### 这次改了什么（已推送 `4d9ba4a`）
+1. 新增单页决定与偏差清单 [docs/DECISIONS.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/DECISIONS.md)（已写入你刚定的：最大 8 人上限、只做网页 + Win WebView2 壳、JS Canvas 不上 WebGL、不做 6/7/8 等）。
+2. 把协作纪律与单主干规则写入 [工作区 AGENTS.md](file:///<USER_HOME>/Desktop/hajimi/AGENTS.md) 和 [仓库 AGENTS.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/AGENTS.md)。
+3. 新增零依赖 Windows 真实端到端冒烟脚本 [tools/e2e_smoke.py](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/tools/e2e_smoke.py)，并同步推送了对话记录。
+
+### 测了什么 & 没测什么
+- **已测**：实机运行 `py -3 tools/e2e_smoke.py` 通过——真实拉起 `tank_arena.exe`（`rules --json` + 4 Bot 打 2 局，2.0 秒跑完、累计 37 发开火）以及真实 `tank_server.exe`（HTTP `/api/health` `/api/bots` + 真实 WebSocket 4P 房间 45 帧，Laika/Master4399/Sniper 全部在活跃移动，无僵死）。
+- **未测**：本次未改动 Rust 逻辑代码与前端界面，因此未重跑 `cargo test` 也未打开浏览器画面目视检查。
+- **你怎么验**：随时在仓库目录跑 `py -3 tools/e2e_smoke.py`（约 4 秒出结果）。
+
+### 需要你扫一眼确认的一件事
+打开 [docs/DECISIONS.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/DECISIONS.md) 看一眼，里面有没有哪条和你心里想的不太一样、需要增删改的？
+
+## User #153 (2026-12-09T09:37:18Z)
+
+多人与 2v2 团队扩展：支持 2～8 人自由混战与 2v2 团队（同队免疫友伤），原版 1v1 / 2P / 3P 经典模式默认关闭团队规则。你不用专门出个2v2，你做好房间我想几个对就几个，想一个对多少人数就多少，不用专门做限制，我需要自由配置，改完提交并上传对话
+
+### Assistant #1008 (2026-12-09T09:43:33Z)
+
+已完成自由编队全链路改动（支持 2～8 人每席位独立选队/混战，无固定 2v2 限制）并同步更新了 `docs/DECISIONS.md`，正在跑 JS 语法检查与全工作区测试（`-D warnings`）。
+
+### Assistant #1009 (2026-12-09T09:44:27Z)
+
+全工作区测试已通过（0 警告），正在编译最新 Release 产物并跑 `tools/e2e_smoke.py` 实机冒烟测试。

@@ -134,6 +134,12 @@ pub extern "C" fn local_flush_replay() -> u32 {
 }
 
 #[no_mangle]
+pub extern "C" fn local_set_teams(ptr: *const u8, len: usize) -> u32 {
+    let raw = unsafe { read_slice(ptr, len) };
+    with_engine(|e| e.local_set_teams(raw))
+}
+
+#[no_mangle]
 pub extern "C" fn local_set_brawl(enabled: u32) -> u32 {
     with_engine(|e| e.local_set_brawl(enabled))
 }
@@ -210,6 +216,12 @@ pub extern "C" fn net_encode_host_config(
     with_engine(|e| {
         e.net_encode_host_config(max_tanks, max_bullets, brawl_mode, large_maze, team_2v2)
     })
+}
+
+#[no_mangle]
+pub extern "C" fn net_encode_host_set_teams(ptr: *const u8, len: usize) -> u32 {
+    let raw = unsafe { read_slice(ptr, len) };
+    with_engine(|e| e.net_encode_host_set_teams(raw))
 }
 
 #[no_mangle]
@@ -1373,5 +1385,43 @@ mod tests {
             live_checksum,
             "replayed v2 checksum must match live local match bit-exact"
         );
+    }
+
+    #[test]
+    fn local_and_net_free_custom_teams_support_arbitrary_splits() {
+        // 3P 1v2: slot 0 Red(0) vs slots 1&2 Blue(1)
+        assert_eq!(local_new_configured(0x4399_1122, 3, 0b110, 0, 0), 1);
+        let teams_1v2 = [0u8, 1u8, 1u8];
+        assert_eq!(local_set_teams(teams_1v2.as_ptr(), teams_1v2.len()), 1);
+        assert!(render_snapshot_json(0) > 0);
+        let s1: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
+        assert_eq!(s1["has_custom_teams"], true);
+        assert_eq!(s1["tanks"][0]["team"], 0);
+        assert_eq!(s1["tanks"][1]["team"], 1);
+        assert_eq!(s1["tanks"][2]["team"], 1);
+
+        // Reject all-same-team configuration
+        let all_same = [0u8, 0u8, 0u8];
+        assert_eq!(local_set_teams(all_same.as_ptr(), all_same.len()), 0);
+
+        // 6P 2v2v2 custom teams
+        assert_eq!(local_new_configured(0x4399_3344, 6, 0b111110, 1, 0), 1);
+        let teams_2v2v2 = [0u8, 0u8, 1u8, 1u8, 2u8, 2u8];
+        assert_eq!(local_set_teams(teams_2v2v2.as_ptr(), teams_2v2v2.len()), 1);
+        assert!(render_snapshot_json(0) > 0);
+        let s6: serde_json::Value = serde_json::from_str(&read_out_str()).unwrap();
+        assert_eq!(s6["has_custom_teams"], true);
+        assert_eq!(s6["tanks"][4]["team"], 2);
+        assert_eq!(s6["tanks"][5]["team"], 2);
+
+        // Net HostAction::SetTeams wire round-trip
+        let n = net_encode_host_set_teams(teams_1v2.as_ptr(), teams_1v2.len());
+        assert!(n > 0);
+        let msg = ClientMsg::decode(&read_out_bytes()).expect("decode SetTeams");
+        assert!(matches!(
+            msg,
+            ClientMsg::HostCommand(tank_net::HostAction::SetTeams { len: 3, teams })
+            if &teams[..3] == &[0, 1, 1]
+        ));
     }
 }

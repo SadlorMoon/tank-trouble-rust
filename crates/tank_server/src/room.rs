@@ -387,6 +387,7 @@ pub struct Room {
     telemetry: Option<Arc<TelemetryStore>>,
     auto_record: bool,
     config: RoomConfig,
+    custom_teams: Option<Vec<u8>>,
     seats: Vec<SeatState>,
     clients: HashMap<u32, ConnectedClient>,
     host_client_id: Option<u32>,
@@ -418,6 +419,7 @@ impl Room {
             telemetry,
             auto_record: false,
             config,
+            custom_teams: None,
             seats,
             clients: HashMap::new(),
             host_client_id: None,
@@ -1153,7 +1155,7 @@ impl Room {
                 // Auto-fill ServerLaika seats when solo (to 2) or 2v2 mode (to 4) so play starts immediately.
                 let occupied_count = self.seats.iter().filter(|s| s.occupied).count();
                 let mut lobby_dirty = false;
-                if self.config.team_2v2 {
+                if self.config.team_2v2 && self.custom_teams.is_none() {
                     while self.seats.iter().filter(|s| s.occupied).count() < 4
                         && self.add_laika_seat()
                     {
@@ -1189,7 +1191,7 @@ impl Room {
                             failed.push(cid);
                         }
                     }
-                    if active.brawl_mode {
+                    if active.brawl_mode || active.battle.custom_teams().is_some() {
                         Some(ServerMsg::StateSnapshot {
                             tick: active.battle.tick(),
                             state_bytes: active.battle.to_state_bytes(),
@@ -1258,6 +1260,25 @@ impl Room {
                     state_bytes: active.battle.to_state_bytes(),
                 };
                 self.broadcast_msg(&snap_msg);
+            }
+            HostAction::SetTeams { len, teams } => {
+                if self.active_match.is_some() {
+                    self.send_to(
+                        host_id,
+                        &ServerMsg::Error {
+                            code: 409,
+                            message: "cannot change teams while match is active".to_string(),
+                        },
+                    );
+                    return;
+                }
+                let n = usize::from(len).min(MAX_SERVER_ROOM_TANKS);
+                if n == 0 {
+                    self.custom_teams = None;
+                } else {
+                    self.custom_teams = Some(teams[..n].to_vec());
+                }
+                self.broadcast_lobby_update(None);
             }
         }
     }
@@ -1378,9 +1399,9 @@ impl Room {
             open_dead_ends: false,
         });
         let spread_spawns = use_large_maze;
-        let team_2v2 = self.config.team_2v2 && tank_count == 4;
+        let team_2v2 = self.config.team_2v2 && tank_count == 4 && self.custom_teams.is_none();
         let brawl_mode = self.config.brawl_mode;
-        let battle = Battle::new_configured_round(
+        let mut battle = Battle::new_configured_round(
             tank_count,
             options,
             fixed_maze,
@@ -1389,6 +1410,16 @@ impl Room {
             team_2v2,
         )
         .map_err(|e| format!("failed to create battle: {e}"))?;
+        if let Some(ref teams) = self.custom_teams {
+            if teams.len() == tank_count {
+                let mut distinct: Vec<u8> = teams.clone();
+                distinct.sort_unstable();
+                distinct.dedup();
+                if distinct.len() >= 2 && distinct.len() < tank_count {
+                    battle.set_custom_teams(teams)?;
+                }
+            }
+        }
 
         let mut seat_names = Vec::with_capacity(tank_count);
         let mut server_bots = Vec::with_capacity(tank_count);

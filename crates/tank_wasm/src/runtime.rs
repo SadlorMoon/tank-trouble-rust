@@ -311,6 +311,48 @@ impl Engine {
         1
     }
 
+    pub fn local_set_teams(&mut self, teams: &[u8]) -> u32 {
+        let Some(local) = self.local.as_mut() else {
+            return 0;
+        };
+        let count = local.battle.tanks().len();
+        if teams.is_empty() {
+            local.battle.clear_custom_teams();
+            local.tracker.refresh_sandbox(&local.battle);
+            local.recorder = RoundRecorder::start(
+                &local.battle,
+                local.seed,
+                local.fixed_maze,
+                local.names.clone(),
+            );
+            return 1;
+        }
+        if teams.len() != count {
+            return 0;
+        }
+        let mut distinct: Vec<u8> = teams.to_vec();
+        distinct.sort_unstable();
+        distinct.dedup();
+        if distinct.len() == count {
+            // Every tank on its own team = pure FFA.
+            local.battle.clear_custom_teams();
+        } else if distinct.len() >= 2 {
+            if local.battle.set_custom_teams(teams).is_err() {
+                return 0;
+            }
+        } else {
+            return 0;
+        }
+        local.tracker.refresh_sandbox(&local.battle);
+        local.recorder = RoundRecorder::start(
+            &local.battle,
+            local.seed,
+            local.fixed_maze,
+            local.names.clone(),
+        );
+        1
+    }
+
     pub fn local_set_brawl(&mut self, enabled: u32) -> u32 {
         let enable = enabled != 0;
         self.local_brawl_mode = enable;
@@ -487,6 +529,18 @@ impl Engine {
         cfg.large_maze = large_maze != 0;
         cfg.team_2v2 = team_2v2 != 0;
         let bytes = ClientMsg::HostCommand(HostAction::SetConfig(cfg)).encode();
+        self.write_out_bytes(&bytes)
+    }
+
+    pub fn net_encode_host_set_teams(&mut self, raw: &[u8]) -> u32 {
+        let n = raw.len().min(8);
+        let mut teams = [0u8; 8];
+        teams[..n].copy_from_slice(&raw[..n]);
+        let bytes = ClientMsg::HostCommand(HostAction::SetTeams {
+            len: n as u8,
+            teams,
+        })
+        .encode();
         self.write_out_bytes(&bytes)
     }
 

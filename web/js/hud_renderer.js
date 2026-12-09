@@ -213,7 +213,7 @@ export function getSlotName(snap, tankId) {
  */
 export function hasExplicitTeams(snap) {
   if (!snap) return false;
-  if (snap.team_2v2) return true;
+  if (snap.team_2v2 || snap.has_custom_teams) return true;
   const tanks = Array.isArray(snap.tanks) ? snap.tanks : [];
   if (tanks.length < 2) return false;
   for (let i = 0; i < tanks.length; i++) {

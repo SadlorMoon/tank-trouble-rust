@@ -883,6 +883,10 @@ impl Battle {
         Ok(())
     }
 
+    pub fn clear_custom_teams(&mut self) {
+        self.custom_teams = None;
+    }
+
     pub fn custom_teams(&self) -> Option<[u8; MAX_TANKS]> {
         self.custom_teams
     }

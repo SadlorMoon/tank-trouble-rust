@@ -1761,3 +1761,71 @@ async fn auto_replay_http_save_list_download_and_server_recording() {
     server.shutdown().await;
     let _ = std::fs::remove_dir_all(&temp_root);
 }
+
+#[tokio::test]
+async fn server_host_set_teams_applies_arbitrary_1v2_teams_and_syncs_snapshot() {
+    let server = spawn_server(ServerConfig {
+        bind_addr: "127.0.0.1:0".to_string(),
+        max_rooms: 4,
+        tick_hz: 25,
+        web_dir: None,
+        ..ServerConfig::default()
+    })
+    .await
+    .expect("spawn server");
+    let mut host = TestClient::connect(&server.ws_url()).await;
+    host.send(&ClientMsg::JoinRoom {
+        room_id: "FREE-TEAM-1V2".to_string(),
+        player_name: "Host".to_string(),
+        role: SeatRole::Human,
+        reconnect_token: None,
+    })
+    .await;
+    let _ = host.recv().await; // Welcome
+
+    // Add 2 Laikas (total 3 tanks: 1v2 custom team!)
+    host.send(&ClientMsg::HostCommand(HostAction::AddLaika))
+        .await;
+    let _ = host.recv().await;
+    host.send(&ClientMsg::HostCommand(HostAction::AddLaika))
+        .await;
+    let _ = host.recv().await;
+
+    // Assign arbitrary 1v2 teams: [0, 1, 1]
+    let mut teams = [0u8; 8];
+    teams[0] = 0;
+    teams[1] = 1;
+    teams[2] = 1;
+    host.send(&ClientMsg::HostCommand(HostAction::SetTeams {
+        len: 3,
+        teams,
+    }))
+    .await;
+    let _ = host.recv().await; // LobbyUpdate
+
+    host.send(&ClientMsg::HostCommand(HostAction::StartMatch {
+        seed: Some(439977),
+    }))
+    .await;
+    let start_info = loop {
+        match host.recv().await {
+            ServerMsg::LobbyUpdate { .. } => continue,
+            ServerMsg::MatchStart(info) => break info,
+            other => panic!("expected MatchStart, got {other:?}"),
+        }
+    };
+    assert_eq!(start_info.tank_count, 3);
+
+    // Server broadcasts StateSnapshot immediately carrying custom_teams [0, 1, 1]!
+    let snap_bytes = match host.recv().await {
+        ServerMsg::StateSnapshot { state_bytes, .. } => state_bytes,
+        other => panic!("expected initial custom-team StateSnapshot, got {other:?}"),
+    };
+    let battle = Battle::from_state_bytes(&snap_bytes).expect("decode custom-team snapshot");
+    assert_eq!(battle.team_of(0), Some(0));
+    assert_eq!(battle.team_of(1), Some(1));
+    assert_eq!(battle.team_of(2), Some(1));
+
+    host.close().await;
+    server.shutdown().await;
+}

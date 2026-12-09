@@ -139,6 +139,7 @@ pub enum HostAction {
     RestartRound,
     SetConfig(RoomConfig),
     AddBot { bot_kind: u8 },
+    SetTeams { len: u8, teams: [u8; 8] },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -450,6 +451,14 @@ impl ClientMsg {
                         w.u8(5);
                         w.u8(bot_kind);
                     }
+                    HostAction::SetTeams { len, teams } => {
+                        let n = usize::from(len).min(8);
+                        w.u8(6);
+                        w.u8(n as u8);
+                        for &t in &teams[..n] {
+                            w.u8(t);
+                        }
+                    }
                 }
                 w.finish()
             }
@@ -500,6 +509,17 @@ impl ClientMsg {
                     3 => HostAction::RestartRound,
                     4 => HostAction::SetConfig(r.room_config()?),
                     5 => HostAction::AddBot { bot_kind: r.u8()? },
+                    6 => {
+                        let len = r.u8()?;
+                        if usize::from(len) > 8 {
+                            return Err(NetError::LimitExceeded("teams"));
+                        }
+                        let mut teams = [0u8; 8];
+                        for slot in teams.iter_mut().take(usize::from(len)) {
+                            *slot = r.u8()?;
+                        }
+                        HostAction::SetTeams { len, teams }
+                    }
                     v => return Err(NetError::InvalidTag(v)),
                 };
                 Ok(Self::HostCommand(act))
