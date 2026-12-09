@@ -4,15 +4,16 @@ description: Mandatory project rules and persistent user preferences for tank-tr
 
 # Tank Trouble Rust — 持久化开发规则与记忆
 
-## 1. 推送前仅同步主会话 `229e06ff` 的完整对话记录（强制规则）
-- **每次 `git push` 到 `origin/main` 之前，同步主开发会话 `229e06ff`（`TANK`）的完整对话记录并一并提交推送**；**其他对话无需同步推送**，严禁用其他对话 ID 覆盖 `docs/CONVERSATION_PURE_4399.md`。
-- 标准执行步骤（每次推送前运行）：
+## 1. 推送前同步当前活跃主会话的完整对话记录（严禁覆盖历史归档）
+- **Part 1 历史归档（只读封存）**：会话 `229e06ff-3ead-4a17-8d0b-a38d4bb696aa`（`TANK`）已完整封存在 `docs/CONVERSATION_PURE_4399.md` 与 `docs/raw_transcript/transcript_pure_4399.jsonl`，**严禁用任何新会话 ID 覆盖**（`tools/sync_conversation_log.py` 已内置防覆盖保护）。
+- **Part 2 当前活跃主会话**：`<待新会话填入 Part 2 对话 ID>`（新会话首次接手时立刻把自己的 Conversation ID 登记到此行及上层 `../AGENTS.md`）。
+- **每次 `git push` 到 `origin/main` 之前**，针对当前活跃主会话执行：
   ```powershell
-  python tools/sync_conversation_log.py 229e06ff-3ead-4a17-8d0b-a38d4bb696aa
+  py -3 tools/sync_conversation_log.py <ACTIVE_CONV_ID> --suffix p2
   ```
-- 同步产出文件：
-  - `docs/CONVERSATION_PURE_4399.md`（从 `transcript_full.jsonl` 渲染的完整无截断用户/助手对话）
-  - `docs/raw_transcript/transcript_pure_4399.jsonl`（原始步骤事件存档）
+- 同步产出文件（独立于 Part 1 归档）：
+  - `docs/CONVERSATION_PURE_4399_p2.md`（完整无截断渲染）
+  - `docs/raw_transcript/transcript_pure_4399_p2.jsonl`（原始步骤事件存档）
 
 ## 2. 纯净 4399 v4.0 血统、决定清单与构建约束
 - **先读 `docs/DECISIONS.md`**：所有已拍板的产品边界、明确不做的事与原版 4399 有意偏差集中记录在 `docs/DECISIONS.md`；改动如与其冲突，必须先提醒用户确认。

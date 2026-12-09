@@ -1,9 +1,9 @@
 # 纯净 4399 v4.0 完整开发对话记录
 
 > 对话 ID：`229e06ff-3ead-4a17-8d0b-a38d4bb696aa`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 7059 条步骤事件）
-> 完整无截断渲染：157 轮用户输入，1024 条助手回复
-> 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 7083 条步骤事件）
+> 完整无截断渲染：159 轮用户输入，1026 条助手回复
+> 历史 Part 1 归档：`docs/CONVERSATION_PURE_4399.md`（`229e06ff`，只读封存）
 
 ---
 
@@ -3825,7 +3825,7 @@ WebSocket 握手直接返回了 `101 Switching Protocols`，确认 `[SSH_TUNNEL_
 
 ### Assistant #461 (2026-12-05T05:53:04Z)
 
-你电脑的 OpenSSH 服务端配置目前仅开启了 `password` 认证（为了不擅动你系统层的 `sshd_config` 配置，我不改系统服务），改用本机私有[REDACTED]（存在本机 `<USER_HOME>\.gemini\tools\` 下，绝不进入代码仓库）让 `tanktest_ssh.py` 免命令行传密自动登录；接下来立刻进入第二步：在 `Desktop\tanktest\tank-trouble-rust` 拉取最新代码并用 16 线程编译全套 Release 二进制。
+你电脑的 OpenSSH 服务端配置目前仅开启了 `password` 认证（为了不擅动你系统层的 `sshd_config` 配置，我不改系统服务），改用本机私有[REDACTED]ACTED]（存在本机 `<USER_HOME>\.gemini\tools\` 下，绝不进入代码仓库）让 `tanktest_ssh.py` 免命令行传密自动登录；接下来立刻进入第二步：在 `Desktop\tanktest\tank-trouble-rust` 拉取最新代码并用 16 线程编译全套 Release 二进制。
 
 ### Assistant #462 (2026-12-05T05:54:16Z)
 
@@ -3848,7 +3848,7 @@ WebSocket 握手直接返回了 `101 Switching Protocols`，确认 `[SSH_TUNNEL_
 三步已经全部跑通并验证完成！
 
 1. **免命令行传密直连通道就绪**：
-   - 检测到你电脑 OpenSSH 服务端目前仅允许 `password` 认证（为了不擅动你的系统 `sshd_config`，我没有改系统服务），已将连接封装到本机专用脚本 [tanktest_ssh.py](file:///<USER_HOME>/.gemini/tools/tanktest_ssh.py) + 仅限本机可读的私有[REDACTED]（完全在 Git 仓库之外），后续所有子代理调用零密码[REDACTED]ACTED] SFTP 传输。
+   - 检测到你电脑 OpenSSH 服务端目前仅允许 `password` 认证（为了不擅动你的系统 `sshd_config`，我没有改系统服务），已将连接封装到本机专用脚本 [tanktest_ssh.py](file:///<USER_HOME>/.gemini/tools/tanktest_ssh.py) + 仅限本机可读的私有[REDACTED]ACTED]（完全在 Git 仓库之外），后续所有子代理调用零密码[REDACTED]ACTED] SFTP 传输。
 2. **`Desktop\tanktest\tank-trouble-rust` 全套 16 线程 Release 编译完成**：
    - 已 `git pull` 至最新 `5267292`，并在 `Desktop\tanktest\` 内放置了便携 `dlltool-lld.cmd` 包装脚本；
    - 仅耗时 **1 分 03 秒**全部编好 3 个 Release 程序：
@@ -3898,7 +3898,7 @@ ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEd0QO7lTTXYvgGriaSdo0ndxcYB3wZun8wtNBSO6eHr
 
 ### Assistant #469 (2026-12-05T06:03:44Z)
 
-收到，我立刻用纯 ED25519 公私钥（完全不传密码[REDACTED]ACTED]，通过后顺手删掉本机临时密码[REDACTED]。
+收到，我立刻用纯 ED25519 公私钥（完全不传密码[REDACTED]ACTED]，通过后顺手删掉本机临时密码[REDACTED]ACTED]。
 
 ### Assistant #470 (2026-12-05T06:04:06Z)
 
@@ -7551,7 +7551,7 @@ JS 我只做了函数引用扫描，没发现死函数，但那个扫描不完�
 | **旧隧道域名**（`[SSH_TUNNEL_HOST]`）与本机路径 | **仅在历史对话记录中出现过** | 出现在旧提交的 `docs/CONVERSATION_PURE_4399.md` 与 `transcript_pure_4399.jsonl` 里（无密码[REDACTED]，只是纯域名与路径文本）；刚才更新的脱敏脚本已经把最新工作区里的这些域名、IP 和路径全部替换干净了。 |
 
 ### 小结
-- **账号密码[REDACTED] 私钥、Token 全部安全，不需要换密码[REDACTED]ACTED]。**
+- **账号密码[REDACTED]ACTED] 私钥、Token 全部安全，不需要换密码[REDACTED]ACTED]。**
 - 如果你不介意历史提交里留过旧的 `[SSH_TUNNEL_HOST]` 纯域名，直接正常推送本次修复即可；如果想把历史 commit 里的旧域名记录也彻底抹掉，才需要做 `git filter-repo` + 强推（一般没必要，因为没有凭证）。
 
 现在要不要直接把第一批修复 + 最新脱敏后的对话日志一起 `commit` 并 `push` 到 `origin/main`？
@@ -9665,3 +9665,64 @@ B：模式 A，让你本机写的 bot 直接连进远程联机房间。
 ### Assistant #1024 (2026-12-09T10:56:31Z)
 
 WASM Release（`web/tank_wasm.wasm` 与 `sdk/sim.wasm`）已编译完成，正在等待桌面壳与服务端 Release 编译结束，随后执行 E2E 冒烟与黑盒 SDK 组装验证。
+
+### Assistant #1025 (2026-12-09T10:58:22Z)
+
+两份审计（Astra Ultra + 小克）中所有已确认问题已全部修完、重编并推送到远端（`main@3fe799f`，黑盒发布分支 `sdk-blackbox@c9fc19a`，对话日志已同步）：
+
+### 1. 改了什么
+- **核心规则、回放保真与 8 人上限**：统一全友伤（含蛮牛冲锋）与 `MAX_PLAYABLE_TANKS = 8`（[battle.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/battle.rs)、[rules.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/rules.rs)、[DECISIONS.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/DECISIONS.md)）；经典鼠标入口量化到 `f32` 并修齐原点 180°/不混键盘前后（[tank.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/tank.rs)）；三端乱斗额外刷箱改为第一波完成后等待 50 tick 再刷且失败尝试同样录像防 RNG 失步，`tank_arena` 改导出 `.ttrep` v2（[runtime.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_wasm/src/runtime.rs)、[room.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/src/room.rs)、[runner.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_arena/src/runner.rs)）。
+- **`sim.wasm` 保真与 Bot 帧号同步**：补齐 `trigger_latched`、弹体 `ticks_left`、可见地雷（严格拒绝 `opacity <= 0`）、激光、死光、加特林状态及全实体输出，文档删去“1:1”表述并列清未建模边界（[sim.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/sim.rs)、[tank_sim_wasm/src/lib.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_sim_wasm/src/lib.rs)、[BOT_SDK_4399_指南.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/BOT_SDK_4399_指南.md)）；移除 `pending_late_replies` 避免不带 `tick` 的旧 Bot 永久超时，带 `tick`/`round` 时跨局跨帧精确丢弃旧回复（[subprocess_bot.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_arena/src/subprocess_bot.rs)）。
+- **联机权威队伍、回放补传、测试与黑盒发布**：`LobbySeat` 携带权威 `team` 下发全房，全员同队开局明确报 400 不再静默切混战；网页端加入本地 `localStorage` 待传回放补传队列与迷宫墙哈希缓存，服务端 Laika 测试改为直接断言 `known_mines_count() == 0`，脱敏脚本移除所有硬编码真实 IP/域名/主机名（[tank_net/src/lib.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_net/src/lib.rs)、[app.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/app.js)、[hud_renderer.js](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/js/hud_renderer.js)、[sync_conversation_log.py](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/tools/sync_conversation_log.py)）；已用更新后的 [publish_sdk_blackbox.py](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/tools/publish_sdk_blackbox.py) 重新发布 `sdk-blackbox`（含 `sdk/sim.wasm`、`sdk/sim_client.py`、`docs/rules.json` 与 `round`/`tick` 新模板，删除 `bin/tank_viewer.exe`）。
+
+### 2. 测了什么 & 没测什么
+- **已测**：
+  - `RUSTFLAGS="-D warnings" cargo test --workspace --all-targets`：全部 10 个 crate 0 警告全过（含 883 帧 Laika 对打 `sim.wasm` 实测回归：子弹与存活 0 误差，仅 4 帧为 `clear_sides` 贴墙 RNG 决胜 ±2°；以及失败刷箱+小数鼠标回放、乱斗首波间隔、旧无 `tick` Bot 不卡死、服务端 Laika `known_mines_count == 0`、联机权威组队拒开测试）。
+  - `node --check web/app.js web/js/hud_renderer.js` 与 `py -3 -m py_compile ...` 语法校验通过。
+  - 重新编译 `web/tank_wasm.wasm`、`sdk/sim.wasm` 及 Release 版 `tank_arena.exe`、`tank_server.exe`、`tank_desktop.exe`。
+  - `py -3 tools/e2e_smoke.py`（真实 `tank_arena.exe` 4 Bot × 2 局 + 真实 `tank_server.exe` 4P WebSocket）通过；Node 实测加载重编后的 `sdk/sim.wasm` 通过；黑盒包零泄露审计通过。
+- **没测**：
+  - 浏览器/桌面壳里手工点选联机房间组队下拉框与刷新页面后的本地回放补传（仅静态语法校验与服务端协议单测覆盖）。
+  - Python `wasmtime` 客户端 [sim_client.py](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/sdk/sim_client.py) 实跑（本机未装 `wasmtime` 包，仅做了语法校验及 Node 端实测 `sim.wasm`）。
+
+### 3. 需要拍板的一件事
+接下来要开始做新功能时，优先做哪一个？
+- **A**：给 Bot 协议加上可见事件流（开火/击杀/反弹/箱子落地等）和同队通信通道，拉高 Bot 上限。
+- **B**：做“模式 A”，让你和朋友各自电脑本地跑的 Bot 直接接入同一个远程联机房。
+
+## User #158 (2026-12-09T13:23:54Z)
+
+我需要新开一个对话继续当前对话的任务，该怎么做才能保留所有该记住的上下文不丢失，约定的不忘记
+
+### Assistant #1026 (2026-12-09T13:24:08Z)
+
+你现在的工作区已经把**长期约定和产品拍板**写进了持久文件，新开对话时不用靠“背聊天记录”，按下面 3 步交接最稳、最省上下文：
+
+### 1. 哪些内容新对话已经不会丢
+- **工作区强制规则**（每次开新对话自动注入）：[AGENTS.md](file:///<USER_HOME>/Desktop/hajimi/AGENTS.md) —— 包含协作纪律、单主干、三段式汇报格式、`tank-server` / `cue-lan` SSH 备忘与写入边界。
+- **仓库构建与测试规范**：[tank-trouble-rust/AGENTS.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/AGENTS.md) —— 包含 PowerShell 5.1 / `py -3` / `RUSTFLAGS` / WASM 重编和 `e2e_smoke.py` 习惯。
+- **一页纸产品决定清单**：[DECISIONS.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/DECISIONS.md) —— 包含 8 人上限、全友伤、经典鼠标只给人类、0 延迟、只做网页+WebView2、不上 GPU、`sim.wasm` 策略、明确不做的事和全部原版偏差。
+
+### 2. 新对话唯一容易丢的 2 件事
+1. **当前精确进度**：刚推完 `main@3fe799f` 和 `sdk-blackbox@c9fc19a`（两轮审计全修落地），目前停在待拍板下一步做 **A（Bot 事件流+队友通信）** 还是 **B（模式 A：本机 Bot 接入远程房）**。
+2. **对话日志规则衔接**：[AGENTS.md](file:///<USER_HOME>/Desktop/hajimi/AGENTS.md) 里强制规则 1 目前写死的是本会话 ID `229e06ff`（其他对话禁止覆盖 `docs/CONVERSATION_PURE_4399.md`）。新对话会有新的会话 ID，需要决定要不要继续同步新对话日志，还是把 `229e06ff` 封存为历史归档、以后只维护 `DECISIONS.md`。
+
+> 不建议用分叉复制旧会话（本会话已 150+ 轮、压缩多次）；**直接新开一个干净对话** + 读持久文档，记住得更牢、推理更清醒。
+
+### 3. 新开对话时的开场白（直接复制）
+```text
+继续 tank-trouble-rust 开发。动代码前先读完 tank-trouble-rust/AGENTS.md、tank-trouble-rust/docs/DECISIONS.md 和 tank-trouble-rust/docs/HANDOFF.md，核对 git log -n 3 后直接接手：接下来我要做 <写你要做的事，比如 A 或 B>。
+```
+
+---
+
+### 需要你拍板的一件事
+要不要我现在在结束本对话前，帮你补两件事并推送：
+1. 新建一页精简交接单 `tank-trouble-rust/docs/HANDOFF.md`（写清当前 commit、刚修完的内容、未手测项与待做列表）；
+2. 对话日志同步规则怎么切：
+   - **选项 1（推荐）**：封存 `229e06ff` 为归档不再每次推送重跑，以后靠 `DECISIONS.md` + `HANDOFF.md` 承接记忆；
+   - **选项 2**：保持现规则，等你开了新对话后把新对话的 ID 填进 `AGENTS.md` 继续单独存一份日志。
+
+## User #159 (2026-12-09T13:25:52Z)
+
+2，还是要保持完整上传新对话，已有的本对话的归档不能覆盖

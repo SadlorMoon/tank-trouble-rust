@@ -3,17 +3,21 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
-import shutil
 import sys
 from pathlib import Path
 
-DEFAULT_CONV_ID = "229e06ff-3ead-4a17-8d0b-a38d4bb696aa"
+ARCHIVE_CONV_ID = "229e06ff-3ead-4a17-8d0b-a38d4bb696aa"
+DEFAULT_CONV_ID = ARCHIVE_CONV_ID
 REPO_ROOT = Path(__file__).resolve().parent.parent
-MD_OUT = REPO_ROOT / "docs" / "CONVERSATION_PURE_4399.md"
-RAW_OUT = REPO_ROOT / "docs" / "raw_transcript" / "transcript_pure_4399.jsonl"
+DOCS_DIR = REPO_ROOT / "docs"
+RAW_DIR = DOCS_DIR / "raw_transcript"
+MD_OUT = DOCS_DIR / "CONVERSATION_PURE_4399.md"
+RAW_OUT = RAW_DIR / "transcript_pure_4399.jsonl"
+SAFE_SUFFIX_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 META_RE = re.compile(r"\s*<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>\s*", re.DOTALL)
@@ -113,13 +117,39 @@ def find_logs_dir(conv_id: str) -> Path:
     return base
 
 
-def sync_conversation(conv_id: str) -> tuple[int, int, int]:
+def resolve_output_paths(conv_id: str, suffix: str | None = None) -> tuple[Path, Path]:
+    """Resolve output paths while physically preventing non-archive conversations from overwriting 229e06ff."""
+    if suffix:
+        clean = suffix.strip()
+        if not SAFE_SUFFIX_RE.match(clean):
+            raise ValueError(f"Invalid --suffix `{suffix}` (only [A-Za-z0-9_-] allowed, max 32 chars)")
+        return (
+            DOCS_DIR / f"CONVERSATION_PURE_4399_{clean}.md",
+            RAW_DIR / f"transcript_pure_4399_{clean}.jsonl",
+        )
+    if conv_id == ARCHIVE_CONV_ID:
+        return MD_OUT, RAW_OUT
+    # Safety guard: any conversation other than 229e06ff MUST NEVER overwrite the archived files.
+    short = re.sub(r"[^A-Za-z0-9]", "", conv_id)[:8] or "new"
+    return (
+        DOCS_DIR / f"CONVERSATION_PURE_4399_conv_{short}.md",
+        RAW_DIR / f"transcript_pure_4399_conv_{short}.jsonl",
+    )
+
+
+def sync_conversation(conv_id: str, suffix: str | None = None) -> tuple[int, int, int, Path]:
+    md_out, raw_out = resolve_output_paths(conv_id, suffix)
+    if conv_id != ARCHIVE_CONV_ID and (md_out == MD_OUT or raw_out == RAW_OUT):
+        raise RuntimeError(
+            f"Refusing to overwrite archived 229e06ff transcript with conversation {conv_id}"
+        )
+
     logs_dir = find_logs_dir(conv_id)
     compact_src = logs_dir / "transcript.jsonl"
     full_src = logs_dir / "transcript_full.jsonl"
     src_for_md = full_src if full_src.exists() else compact_src
 
-    RAW_OUT.parent.mkdir(parents=True, exist_ok=True)
+    raw_out.parent.mkdir(parents=True, exist_ok=True)
     known_secrets: set[str] = set()
     if compact_src.exists():
         raw_text = compact_src.read_text(encoding="utf-8", errors="replace")
@@ -128,7 +158,7 @@ def sync_conversation(conv_id: str) -> tuple[int, int, int]:
     known_secrets |= extract_secrets(full_text)
 
     if compact_src.exists():
-        RAW_OUT.write_text(redact_secrets(raw_text, known_secrets), encoding="utf-8", newline="\n")
+        raw_out.write_text(redact_secrets(raw_text, known_secrets), encoding="utf-8", newline="\n")
 
     total_events = 0
     user_count = 0
@@ -160,24 +190,40 @@ def sync_conversation(conv_id: str) -> tuple[int, int, int]:
             assistant_count += 1
             sections.append(f"### Assistant #{assistant_count} ({ts})\n\n{cleaned}\n")
 
+    raw_rel = raw_out.relative_to(REPO_ROOT).as_posix()
+    title_suffix = f"（{suffix}）" if suffix else ""
     header = (
-        "# 纯净 4399 v4.0 完整开发对话记录\n\n"
+        f"# 纯净 4399 v4.0 完整开发对话记录{title_suffix}\n\n"
         f"> 对话 ID：`{conv_id}`\n"
-        f"> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399.jsonl`（共 {total_events} 条步骤事件）\n"
+        f"> 原始 JSONL 存档：`{raw_rel}`（共 {total_events} 条步骤事件）\n"
         f"> 完整无截断渲染：{user_count} 轮用户输入，{assistant_count} 条助手回复\n"
-        "> 终极验收总报告：`docs/OVERNIGHT_PURE_4399_REPORT.md`\n\n"
+        "> 历史 Part 1 归档：`docs/CONVERSATION_PURE_4399.md`（`229e06ff`，只读封存）\n\n"
         "---\n\n"
     )
-    MD_OUT.write_text(header + "\n".join(sections), encoding="utf-8", newline="\n")
-    return total_events, user_count, assistant_count
+    md_out.write_text(header + "\n".join(sections), encoding="utf-8", newline="\n")
+    return total_events, user_count, assistant_count, md_out
 
 
 def main() -> int:
-    conv_id = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("AGY_CONVERSATION_ID", DEFAULT_CONV_ID)
-    total_events, user_count, assistant_count = sync_conversation(conv_id)
+    parser = argparse.ArgumentParser(
+        description="Sync Antigravity conversation transcript without overwriting archived 229e06ff logs."
+    )
+    parser.add_argument(
+        "conv_id",
+        nargs="?",
+        default=os.environ.get("AGY_CONVERSATION_ID", DEFAULT_CONV_ID),
+        help="Conversation UUID to sync",
+    )
+    parser.add_argument(
+        "--suffix",
+        default=None,
+        help="Output filename suffix (e.g. `p2` -> CONVERSATION_PURE_4399_p2.md). Required for clean Part 2+ logs.",
+    )
+    args = parser.parse_args()
+    total_events, user_count, assistant_count, md_out = sync_conversation(args.conv_id, args.suffix)
     print(
-        f"Synced conversation {conv_id}: {total_events} events, "
-        f"{user_count} user turns, {assistant_count} assistant turns -> {MD_OUT}"
+        f"Synced conversation {args.conv_id}: {total_events} events, "
+        f"{user_count} user turns, {assistant_count} assistant turns -> {md_out}"
     )
     return 0
 
