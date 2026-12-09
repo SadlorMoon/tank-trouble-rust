@@ -107,6 +107,8 @@ pub struct MeObs {
     pub live_bullets: usize,
     pub max_bullets: usize,
     pub control_locked: bool,
+    #[serde(default)]
+    pub trigger_latched: bool,
     pub tank_scale: f64,
     pub gatling: GatlingObs,
     pub equipment: Option<TankEquipmentObs>,
@@ -140,6 +142,8 @@ pub struct BulletObs {
     pub y: f64,
     pub vx: f64,
     pub vy: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticks_left: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -154,6 +158,8 @@ pub struct ProjectileObs {
     pub locked: bool,
     pub target: Option<TankId>,
     pub armed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticks_left: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -186,10 +192,22 @@ pub struct MineObs {
     pub owner: TankId,
     pub x: f64,
     pub y: f64,
+    #[serde(default)]
+    pub angle: f64,
+    #[serde(default = "default_true_mine")]
+    pub settled: bool,
     pub opacity: f64,
+    #[serde(default)]
+    pub deadly_delay: u32,
     pub armed: bool,
     pub countdown: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detonation_left: Option<u32>,
     pub trigger_radius: f64,
+}
+
+fn default_true_mine() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -220,6 +238,10 @@ pub struct TickObservation {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotAction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick: Option<u64>,
     #[serde(default)]
     pub forward: bool,
     #[serde(default)]

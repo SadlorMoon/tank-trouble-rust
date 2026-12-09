@@ -1,0 +1,179 @@
+"""Shared helpers for offline Tank Trouble (Pure-4399) benchmark scripts.
+
+Zero external dependencies (Python 3.9+ stdlib only).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+
+def configure_utf8_stdio() -> None:
+    """Ensure clean UTF-8 output on Windows PowerShell / cmd consoles."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def repo_root() -> Path:
+    """Return the repository root, two levels above `tools/benchmarks/`."""
+    return Path(__file__).resolve().parents[2]
+
+
+def resolve_arena_cmd(arena_override: Optional[str], root: Path) -> List[str]:
+    """Auto-detect `tank_arena` binary or fall back to `cargo run`."""
+    if arena_override:
+        p = Path(arena_override)
+        if not p.is_absolute():
+            cwd_candidate = (Path.cwd() / p).resolve()
+            root_candidate = (root / p).resolve()
+            p = cwd_candidate if cwd_candidate.exists() else root_candidate
+        if not p.exists():
+            raise FileNotFoundError(f"Specified --arena path does not exist: {p}")
+        return [str(p)]
+
+    exe_names = ("tank_arena.exe", "tank_arena") if os.name == "nt" else ("tank_arena", "tank_arena.exe")
+    for exe_name in exe_names:
+        candidate = root / "bin" / exe_name
+        if candidate.is_file():
+            return [str(candidate)]
+
+    search_bases: List[Path] = [root / "target"]
+    env_target = os.environ.get("CARGO_TARGET_DIR")
+    if env_target:
+        search_bases.append(Path(env_target))
+
+    for base in search_bases:
+        for profile in ("release", "debug"):
+            for exe_name in exe_names:
+                candidate = base / profile / exe_name
+                if candidate.is_file():
+                    return [str(candidate)]
+
+    return ["cargo", "run", "--release", "-p", "tank_arena", "--"]
+
+
+def derive_bot_name(bot_spec: str, fallback: str = "Candidate") -> str:
+    """Derive a clean display name from a `--bot` spec string."""
+    if bot_spec.startswith("cmd:"):
+        tokens = bot_spec[4:].strip().split()
+        for tok in reversed(tokens):
+            if not tok.startswith("-"):
+                stem = Path(tok.strip("\"'")).stem
+                if stem:
+                    return stem
+        return fallback
+    return bot_spec.capitalize()
+
+
+def extract_last_json_object(text: str) -> Optional[Dict[str, Any]]:
+    """Best-effort extraction of a JSON object from stdout (handles cargo logs)."""
+    text = text.strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    end = text.rfind("}")
+    while end != -1:
+        start = text.rfind("{", 0, end)
+        while start != -1:
+            snippet = text[start : end + 1]
+            try:
+                parsed = json.loads(snippet)
+                if isinstance(parsed, dict) and ("per_slot" in parsed or "scores" in parsed):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+            start = text.rfind("{", 0, start)
+        end = text.rfind("}", 0, end)
+    return None
+
+
+def find_slot_telemetry(telemetry: Dict[str, Any], slot: int) -> Dict[str, Any]:
+    """Look up per-slot telemetry entry by `slot` id (falling back to list index)."""
+    per_slot = telemetry.get("per_slot")
+    if isinstance(per_slot, list):
+        for entry in per_slot:
+            if isinstance(entry, dict) and entry.get("slot") == slot:
+                return entry
+        if 0 <= slot < len(per_slot) and isinstance(per_slot[slot], dict):
+            return per_slot[slot]
+    return {}
+
+
+def parse_int_map(raw: Any) -> Dict[str, int]:
+    """Convert a JSON weapon-count mapping into `{str: int}` safely."""
+    if isinstance(raw, dict):
+        return {str(k): int(v) for k, v in raw.items()}
+    return {}
+
+
+def compute_proc_timeout(
+    arena_cmd: Sequence[str],
+    max_ticks: int,
+    timeout_ms: int,
+    min_timeout_s: int = 60,
+    pad_s: int = 30,
+) -> int:
+    """Compute a generous subprocess timeout for a single `tank_arena` run."""
+    is_cargo = bool(arena_cmd and Path(arena_cmd[0]).stem.lower() == "cargo")
+    if is_cargo:
+        return 300
+    return max(min_timeout_s, int(max_ticks * max(timeout_ms, 50) / 1000.0) + pad_s)
+
+
+def run_arena_telemetry(
+    cmd: Sequence[str],
+    cwd: Path,
+    telemetry_path: Path,
+    proc_timeout_s: int,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Run a `tank_arena` command and load its telemetry JSON (file or stdout fallback).
+
+    Returns `(telemetry_dict, None)` on success, or `(None, error_message)` on failure.
+    """
+    try:
+        proc = subprocess.run(
+            list(cmd),
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=proc_timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"tank_arena timed out after {proc_timeout_s}s"
+    except OSError as exc:
+        return None, f"failed to launch tank_arena: {exc}"
+
+    if proc.returncode != 0:
+        err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        short_err = err_tail[-1] if err_tail else f"exit code {proc.returncode}"
+        return None, f"tank_arena exited {proc.returncode}: {short_err}"
+
+    telemetry: Optional[Dict[str, Any]] = None
+    if telemetry_path.is_file() and telemetry_path.stat().st_size > 0:
+        try:
+            telemetry = json.loads(telemetry_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            return None, f"invalid telemetry JSON: {exc}"
+    if telemetry is None:
+        telemetry = extract_last_json_object(proc.stdout)
+    if telemetry is None:
+        return None, "tank_arena produced neither telemetry file nor JSON stdout"
+
+    return telemetry, None

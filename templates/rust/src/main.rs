@@ -360,6 +360,8 @@ impl StarterRustBot {
         self.prev_fire = fire;
 
         BotAction {
+            round: None,
+            tick: None,
             forward,
             backward,
             left,
@@ -394,7 +396,12 @@ fn main() {
             break;
         }
         let action = match serde_json::from_str::<TickObservation>(trimmed) {
-            Ok(obs) => bot.decide(&obs),
+            Ok(obs) => {
+                let mut act = bot.decide(&obs);
+                act.round = Some(obs.round);
+                act.tick = Some(obs.tick);
+                act
+            }
             Err(_) => BotAction::default(),
         };
         if serde_json::to_writer(&mut writer, &action).is_err() {

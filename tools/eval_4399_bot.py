@@ -12,9 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -22,15 +20,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-
-def configure_utf8_stdio() -> None:
-    """Ensure clean UTF-8 output on Windows PowerShell / cmd consoles."""
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            try:
-                stream.reconfigure(encoding="utf-8", errors="replace")
-            except Exception:
-                pass
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _common import (
+    compute_proc_timeout,
+    configure_utf8_stdio,
+    derive_bot_name,
+    find_slot_telemetry,
+    parse_int_map,
+    repo_root,
+    resolve_arena_cmd,
+    run_arena_telemetry,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -63,89 +64,8 @@ class LegResult:
 
 
 # ---------------------------------------------------------------------------
-# Arena resolution & execution helpers
+# Arena execution & scoring helpers
 # ---------------------------------------------------------------------------
-
-def repo_root() -> Path:
-    return Path(__file__).resolve().parent.parent
-
-
-def resolve_arena_cmd(arena_override: Optional[str], root: Path) -> List[str]:
-    """Auto-detect `tank_arena` binary or fall back to `cargo run`."""
-    if arena_override:
-        p = Path(arena_override)
-        if not p.is_absolute():
-            cwd_candidate = (Path.cwd() / p).resolve()
-            root_candidate = (root / p).resolve()
-            p = cwd_candidate if cwd_candidate.exists() else root_candidate
-        if not p.exists():
-            raise FileNotFoundError(f"Specified --arena path does not exist: {p}")
-        return [str(p)]
-
-    exe_names = ("tank_arena.exe", "tank_arena") if os.name == "nt" else ("tank_arena", "tank_arena.exe")
-    for exe_name in exe_names:
-        candidate = root / "bin" / exe_name
-        if candidate.is_file():
-            return [str(candidate)]
-    for profile in ("release", "debug"):
-        for exe_name in exe_names:
-            candidate = root / "target" / profile / exe_name
-            if candidate.is_file():
-                return [str(candidate)]
-
-    return ["cargo", "run", "--release", "-p", "tank_arena", "--"]
-
-
-def derive_bot_name(bot_spec: str, fallback: str) -> str:
-    if bot_spec.startswith("cmd:"):
-        tokens = bot_spec[4:].strip().split()
-        for tok in reversed(tokens):
-            if not tok.startswith("-"):
-                stem = Path(tok.strip("\"'")).stem
-                if stem:
-                    return stem
-        return fallback
-    return bot_spec.capitalize()
-
-
-def extract_last_json_object(text: str) -> Optional[Dict[str, Any]]:
-    """Best-effort extraction of a JSON object from stdout (handles cargo logs)."""
-    text = text.strip()
-    if not text:
-        return None
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
-
-    end = text.rfind("}")
-    while end != -1:
-        start = text.rfind("{", 0, end)
-        while start != -1:
-            snippet = text[start : end + 1]
-            try:
-                parsed = json.loads(snippet)
-                if isinstance(parsed, dict) and ("per_slot" in parsed or "scores" in parsed):
-                    return parsed
-            except json.JSONDecodeError:
-                pass
-            start = text.rfind("{", 0, start)
-        end = text.rfind("}", 0, end)
-    return None
-
-
-def find_slot_telemetry(telemetry: Dict[str, Any], slot: int) -> Dict[str, Any]:
-    per_slot = telemetry.get("per_slot")
-    if isinstance(per_slot, list):
-        for entry in per_slot:
-            if isinstance(entry, dict) and entry.get("slot") == slot:
-                return entry
-        if 0 <= slot < len(per_slot) and isinstance(per_slot[slot], dict):
-            return per_slot[slot]
-    return {}
-
 
 def compute_excitement_score(res: LegResult) -> float:
     """Rank winning rounds to pick the most exciting replay."""
@@ -226,68 +146,15 @@ def run_mirrored_leg(
         if replay_out is not None:
             cmd.extend(["--replay", str(replay_out)])
 
-        is_cargo = bool(arena_cmd and Path(arena_cmd[0]).stem.lower() == "cargo")
-        proc_timeout_s = 300 if is_cargo else max(45, int(max_ticks * max(timeout_ms, 50) / 1000.0) + 30)
-
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(root),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=proc_timeout_s,
-            )
-        except subprocess.TimeoutExpired:
-            return LegResult(
-                seed=seed,
-                candidate_slot=candidate_slot,
-                ok=False,
-                error=f"tank_arena process timed out after {proc_timeout_s}s",
-                elapsed_s=time.perf_counter() - t0,
-            )
-        except OSError as exc:
-            return LegResult(
-                seed=seed,
-                candidate_slot=candidate_slot,
-                ok=False,
-                error=f"failed to launch tank_arena: {exc}",
-                elapsed_s=time.perf_counter() - t0,
-            )
-
+        proc_timeout_s = compute_proc_timeout(arena_cmd, max_ticks, timeout_ms, min_timeout_s=45, pad_s=30)
+        telemetry, err = run_arena_telemetry(cmd, root, telemetry_path, proc_timeout_s)
         elapsed_s = time.perf_counter() - t0
-        if proc.returncode != 0:
-            err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()
-            short_err = err_tail[-1] if err_tail else f"exit code {proc.returncode}"
+        if err is not None or telemetry is None:
             return LegResult(
                 seed=seed,
                 candidate_slot=candidate_slot,
                 ok=False,
-                error=f"tank_arena exited {proc.returncode}: {short_err}",
-                elapsed_s=elapsed_s,
-            )
-
-        telemetry: Optional[Dict[str, Any]] = None
-        if telemetry_path.is_file() and telemetry_path.stat().st_size > 0:
-            try:
-                telemetry = json.loads(telemetry_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError as exc:
-                return LegResult(
-                    seed=seed,
-                    candidate_slot=candidate_slot,
-                    ok=False,
-                    error=f"invalid telemetry JSON: {exc}",
-                    elapsed_s=elapsed_s,
-                )
-        if telemetry is None:
-            telemetry = extract_last_json_object(proc.stdout)
-        if telemetry is None:
-            return LegResult(
-                seed=seed,
-                candidate_slot=candidate_slot,
-                ok=False,
-                error="tank_arena produced neither telemetry file nor JSON stdout",
+                error=err or "unknown error",
                 elapsed_s=elapsed_s,
             )
 
@@ -303,10 +170,8 @@ def run_mirrored_leg(
         lost = opp_score > cand_score and opp_score > 0
         draw = (not won and not lost) or (draws > 0 and cand_score == opp_score)
 
-        raw_wshots = cand_slot_data.get("weapon_shots") or {}
-        raw_wkills = cand_slot_data.get("weapon_kills") or {}
-        wshots = {str(k): int(v) for k, v in raw_wshots.items()} if isinstance(raw_wshots, dict) else {}
-        wkills = {str(k): int(v) for k, v in raw_wkills.items()} if isinstance(raw_wkills, dict) else {}
+        wshots = parse_int_map(cand_slot_data.get("weapon_shots"))
+        wkills = parse_int_map(cand_slot_data.get("weapon_kills"))
 
         res = LegResult(
             seed=seed,

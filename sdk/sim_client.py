@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Optional lightweight Python wrapper for sdk/sim.wasm (requires `pip install wasmtime`).
+
+Usage inside a Python Bot:
+    from sdk.sim_client import SimClient
+
+    sim = SimClient("sdk/sim.wasm")
+    rules = sim.rules()
+    sim.load_obs(obs)
+    sim.save_slot(0)
+    state = sim.step([0x11, 0x00])      # 5-key bitmask per tank (F=1, B=2, L=4, R=8, Fire=16)
+    sim.restore_slot(0)
+    trace = sim.trace_bullet(x, y, vx, vy, owner=0, max_ticks=120)
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Sequence
+
+
+class SimClient:
+    def __init__(self, wasm_path: str | Path = "sdk/sim.wasm") -> None:
+        try:
+            import wasmtime  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError(
+                "wasmtime is required to run sim.wasm from Python: pip install wasmtime"
+            ) from exc
+
+        self._store = wasmtime.Store()
+        module = wasmtime.Module.from_file(self._store.engine, str(wasm_path))
+        self._instance = wasmtime.Instance(self._store, module, [])
+        exports = self._instance.exports(self._store)
+        self._mem = exports["memory"]
+        self._alloc = exports["sim_alloc"]
+        self._dealloc = exports["sim_dealloc"]
+        self._out_ptr = exports["sim_out_ptr"]
+        self._out_len = exports["sim_out_len"]
+        self._rules_json = exports["sim_rules_json"]
+        self._load_obs = exports["sim_load_obs"]
+        self._save_slot = exports["sim_save_slot"]
+        self._restore_slot = exports["sim_restore_slot"]
+        self._step = exports["sim_step"]
+        self._step_n = exports["sim_step_n"]
+        self._state_json = exports["sim_state_json"]
+        self._trace_bullet = exports["sim_trace_bullet"]
+
+    def _read_out_json(self) -> dict[str, Any]:
+        length = int(self._out_len(self._store))
+        if length <= 0:
+            return {}
+        ptr = int(self._out_ptr(self._store))
+        raw = self._mem.read(self._store, ptr, ptr + length)
+        return json.loads(raw.decode("utf-8"))
+
+    def _with_bytes(self, data: bytes, fn) -> int:
+        n = len(data)
+        ptr = int(self._alloc(self._store, n)) if n > 0 else 0
+        try:
+            if n > 0:
+                self._mem.write(self._store, data, ptr)
+            return int(fn(ptr, n))
+        finally:
+            if n > 0:
+                self._dealloc(self._store, ptr, n)
+
+    def rules(self) -> dict[str, Any]:
+        self._rules_json(self._store)
+        return self._read_out_json()
+
+    def load_obs(self, obs: dict[str, Any] | str | bytes) -> dict[str, Any]:
+        raw = (
+            obs
+            if isinstance(obs, (bytes, bytearray))
+            else obs.encode("utf-8")
+            if isinstance(obs, str)
+            else json.dumps(obs).encode("utf-8")
+        )
+        ok = self._with_bytes(raw, lambda p, n: self._load_obs(self._store, p, n))
+        res = self._read_out_json()
+        if ok != 1:
+            raise ValueError(f"sim_load_obs failed: {res}")
+        return res
+
+    def save_slot(self, slot: int) -> bool:
+        return int(self._save_slot(self._store, int(slot))) == 1
+
+    def restore_slot(self, slot: int) -> bool:
+        return int(self._restore_slot(self._store, int(slot))) == 1
+
+    def step(self, input_bytes: Sequence[int]) -> dict[str, Any]:
+        raw = bytes(int(b) & 0x1F for b in input_bytes)
+        self._with_bytes(raw, lambda p, n: self._step(self._store, p, n))
+        return self._read_out_json()
+
+    def step_n(self, input_bytes: Sequence[int], ticks: int) -> dict[str, Any]:
+        raw = bytes(int(b) & 0x1F for b in input_bytes)
+        self._with_bytes(raw, lambda p, n: self._step_n(self._store, p, n, int(ticks)))
+        return self._read_out_json()
+
+    def state(self) -> dict[str, Any]:
+        self._state_json(self._store)
+        return self._read_out_json()
+
+    def trace_bullet(
+        self,
+        x: float,
+        y: float,
+        vx: float,
+        vy: float,
+        owner: int = -1,
+        max_ticks: int = 120,
+    ) -> dict[str, Any]:
+        self._trace_bullet(
+            self._store,
+            float(x),
+            float(y),
+            float(vx),
+            float(vy),
+            int(owner),
+            int(max_ticks),
+        )
+        return self._read_out_json()
