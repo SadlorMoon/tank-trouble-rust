@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录（p2）
 
 > 对话 ID：`6cb9daeb-737e-4690-8066-ec796cfd7be8`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399_p2.jsonl`（共 582 条步骤事件）
-> 完整无截断渲染：11 轮用户输入，36 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399_p2.jsonl`（共 738 条步骤事件）
+> 完整无截断渲染：15 轮用户输入，53 条助手回复
 > 历史 Part 1 归档：`docs/CONVERSATION_PURE_4399.md`（`229e06ff`，只读封存）
 
 ---
@@ -481,3 +481,108 @@ Dots 云端 `gpt-6.2-astra`（`ultra`）子代理已完成对 `main@2af1767` 与
 ### Assistant #36 (2026-12-10T02:35:46Z)
 
 全工作区 **254 / 254 项单测已全部通过（`-D warnings` 零警告）**，新版自查 PNG（同屏稳定 8 车 + 38 弹 + 360 烟云）也已重新导出；本机编译进程现已完全清空，正在让 `Neon High` 浏览器测试子代理在空载 CPU 下复测 `T6.0` 真实帧耗时。
+
+### Assistant #37 (2026-12-10T02:40:06Z)
+
+### 1. 改了什么（已推送 `main@dcb9c52`，含 `_p2` 对话同步）
+1. **T6.0 纯 Rust 客户端底座与网页画布压测**：新建公共客户端内核 `crates/tank_client`（[painter.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/painter.rs)、9 连点输入队列、帧间插值、19 色贴图合成、预烘烟云/护盾精灵、全墙 FNV-1a 迷宫缓存、8 车全重武器持续激战压测器 [busy_scene.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/busy_scene.rs) 及离线截图工具 [render_png.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/examples/render_png.rs)）与 `web-sys` Canvas 2D 薄壳 [canvas2d_painter.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_web/src/canvas2d_painter.rs) + [bench.html](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/bench.html)。
+2. **T6.1 全量盘点与决定同步**：产出 339 行双向验收勾单 [frontend_inventory.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/frontend_inventory.md)（对照 `main@2af1767` 与 `main@6a10d01`），并将第五次规划决定及实测数字同步入 [DECISIONS.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/DECISIONS.md) 与 [ROADMAP.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/ROADMAP.md)。
+
+### 2. 测了什么 & 没测什么（均由 `Neon High` 执行取证、`Carbon High` 复核）
+- **已测**：
+  - **单测与回归**：`RUSTFLAGS="-D warnings" cargo test --workspace --all-targets` 全 12 个 crate **254 项全过（0 警告）**，含 9 连点 18 tick 不丢键单测与 7500-tick（5 分钟）连续激战单测；`py -3 tools/e2e_smoke.py` 通过；旧首页 `/` 并存 0 报错。
+  - **本机 `i5-10210U` 核显最忙场面实测**（8 车 + 35～39 飞弹 + 360 烟云 + 145～167 火花 + 激光/死光/4 护盾/蛮牛/地雷 + 中文名牌）：
+    - `1920×1079` 真实像素（`1.5x` DPR）：**`60.05 FPS`**，绘制均值 **`2.54 ms`**（中位数 `2.20 ms`，稳态实测截图 [final_step_75.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/browser_evidence/df986fb3-5570-47d5-9740-09ed061228d1/final_step_75.png) 均值 `2.11 ms` / `P95 2.70 ms`），远低于电脑 `<= 4.0 ms` 门槛；
+    - `2880×1620` 2.8K 压测（467 万像素）：**`59.07 FPS`**，绘制均值 **`2.53 ms`**，`P95 = 3.40 ms`，`P99 = 4.00 ms`；
+    - **产物体积**：`tank_web_bg.wasm` 原始 `784.0 KB` / `gzip -9` **`299.7 KB`**；前端三件套（`wasm + js + html`）gzip 合计 **`307.5 KB`（`0.30 MB`）**；离线 CLI 无头自查出图 [t6_0_busy_1384x960.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/t6_0_busy_1384x960.png) 核对通过。
+- **没测（及验证方法）**：
+  - 未在 Android Chrome 真机、iOS Safari 真机、macOS Safari 真机上跑满连续 5 分钟发热掉帧测试，也未手开 `tank_desktop.exe` 独立窗口抄读数。
+  - **你怎么验**：本地测试服已保持运行在 `0.0.0.0:18080`——电脑浏览器直接打开 http://127.0.0.1:18080/bench.html ；手机连同一 Wi-Fi 打开 http://[LAN_IP]:18080/bench.html （若本机防火墙拦局域网，告诉我一声我同步部署到公网服 `[SERVER_IP]` 让你直接用手机流量测），挂 5 分钟后点左上角 **`[C] 复制JSON报告`** 发给我就行。
+
+### 3. 需要你拍板的事
+你在电脑/手机上看一眼压测画面和帧率（如需我部署到 `[SERVER_IP]` 方便手机直接访问请告诉我）；确认 `T6.0` 过关的话，我就按三路 `Carbon High` 并行直接推进 **`T6.2`（单机对 Laika 可玩骨架，让你亲手试按键手感）**。
+
+## User #12 (2026-12-10T02:42:22Z)
+
+直接去控制我局域网的真机做测试，[LAN_IP] 5555,我的理想情况下是全设备120hz8玩家多道具正常玩不掉帧
+
+### Assistant #38 (2026-12-10T02:44:17Z)
+
+已给压测页补上浏览器常亮锁（`navigator.wakeLock`，不改动手机系统设置），并派出 **`Neon High`（`Model: "pro"`）** 真机测试子代理直连 **`[LAN_IP]:5555`**：
+
+1. 通过 `adb reverse` 将本地 `18080` 测试服零延迟映射进手机浏览器，采集手机芯片型号、分辨率与系统 `dumpsys display` 实际给浏览器的刷新率（确认是否跑在原生 **120Hz**）；
+2. 先对比测试**原生满 DPR** 与 **`2.0x` DPR** 下的单帧 `draw_ms`（avg / P95 / P99）与实际帧率，再连续实跑 **5 分钟（300 秒）** 8 车多道具激战，全程记录每分钟帧率与温度变化并截回真机画面。
+
+（如果手机当前处于密码[REDACTED]，你顺手划开一下锁屏即可；跑完拿到真实数据后，若离 **120Hz 稳帧**有任何差距，我再用 `Carbon High` 针对性压低单帧耗时。）
+
+## User #13 (2026-12-10T02:49:27Z)
+
+手机有个scene控制帧率，先把所有浏览器锁到120hz再重新跑
+
+### Assistant #39 (2026-12-10T02:50:34Z)
+
+真机子代理刚才刚好也从 `dumpsys display` 抓到了系统把浏览器锁死在 `[60.00fps 60.00fps]`（`1440×3200` 2K 分辨率）；已立即通知它在手机的 **Scene** 里把所有已安装的浏览器全部切到 **120Hz**，核实浏览器前台 `dumpsys display` 真正变成 `120.00 fps` 后，从 `00:00` 重新跑满原生 DPR 对比与 **5 分钟 120Hz 连续激战压测**。跑完我第一时间把原始数据汇报给你。
+
+## User #14 (2026-12-10T02:55:25Z)
+
+算了不用改了你直接让他把整个系统全锁120hz就行了不用通过scene改了
+
+### Assistant #40 (2026-12-10T02:55:53Z)
+
+已通知真机测试子代理不再点 Scene 界面，直接走 ADB / 系统层把整机全局锁死在 **120Hz**，核实 Chrome 前台 `dumpsys display` 稳定在 `120.00 fps` 后立即重跑 20 秒满倍率对比与 5 分钟连续压测。
+
+### Assistant #41 (2026-12-10T03:08:15Z)
+
+已完成画布热点排查：真机 120Hz 下 `draw_avg ≈ 5.5ms` 与分辨率无关，瓶颈来自每帧数百次独立多边形/圆弧提交、逐烟云切换透明度，以及每帧重绘头顶中文名牌与压测面板文字。接下来并行派两个 `Carbon High` 子代理分别对 `tank_client` 与 `tank_web` 做同色合批、子弹贴图预烘焙与名牌/面板分层缓存。
+
+### Assistant #42 (2026-12-10T03:10:55Z)
+
+已并行派出两个 `Carbon High` 编码子代理，分别推进 `tank_client`（胎印/烟云/火花/破片合批、普通子弹预烘焙贴图、头顶中文名牌分层缓存）与 `tank_web`（精灵表 O(1) 直查、缓存层零状态栈切换、遥测面板 15 帧节流缓存与 120Hz 判定指标），等待两者完成后统一做 `git diff` 审核与编译重测。
+
+### Assistant #43 (2026-12-10T03:15:58Z)
+
+已审核完 `tank_web` 子代理的 `git diff`（双段稠密精灵表 O(1) 直查、缓存层零状态栈拷贝、遥测面板 `slot: 200` 局部离屏节流缓存与 120Hz 预算判定均核对无误），继续等待 `tank_client` 子代理完成合批修改。
+
+### Assistant #44 (2026-12-10T03:20:11Z)
+
+已完成 `tank_client` 与 `tank_web` 两路并行合批与分层缓存编码，接下来对 `tank_client` 的 `git diff` 做代码审核，随后执行全工作区测试并重新打包 WASM。
+
+### Assistant #45 (2026-12-10T03:21:00Z)
+
+已完成全部 `git diff` 代码级审核，正在以零警告标准编译并打包新版 WASM 包，待编译完成后立即交由 `Neon High` 测试子代理跑全量测试与真机 120Hz 复测。
+
+### Assistant #46 (2026-12-10T03:21:34Z)
+
+新版 WASM 已以零警告打包完成（原始 `802,194` B），已派 `Neon High` 命令行测试子代理跑全工作区单测、离线 PNG 画面自查与 `gzip -9` 体积核验，完成后即上真机 `[LAN_IP]:5555` 跑 120Hz 复测。
+
+### Assistant #47 (2026-12-10T03:23:52Z)
+
+离线 PNG 自查图 [t6_0_busy_120hz_batch_1384x960.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/t6_0_busy_120hz_batch_1384x960.png) 已肉眼核验通过（预烘焙子弹、合批特效与分层名牌均无裁边缺失），同时修正了 `tank_web` 新单测中一处 P95 边界样本占比，等待单测复跑完成后立即上 Redmi K50 真机跑 120Hz 复测。
+
+### Assistant #48 (2026-12-10T03:25:03Z)
+
+全工作区 **258 项单测全部通过（0 失败、0 警告）**，离线 PNG 自查也已确认画面无误。现在并行派两个 `Neon High` 测试子代理分别在局域网 Redmi K50 真机（`[LAN_IP]:5555`，全局 120Hz）与本机 PC 浏览器上复测 8 玩家多道具压测帧率与每帧绘制耗时。
+
+### Assistant #49 (2026-12-10T03:25:40Z)
+
+已向局域网 Redmi K50 真机（`[LAN_IP]:5555`）与本机 PC 浏览器的两个 `Neon High` 测试子代理派发无缓存复测指令（强制校验 `wasm_bytes === 802194`），等待实测数据返回。
+
+### Assistant #50 (2026-12-10T03:27:41Z)
+
+Redmi K50 真机（`[LAN_IP]:5555`）因编译期间闲置超过系统息屏超时已进入[REDACTED]，测试子代理无法直接绕过锁屏；麻烦手动亮屏解锁一下手机，同时本机 PC 浏览器正在跑完最后 15 秒合批复测，你解锁后知会我一声即可立即在真机上跑完 120Hz 复测。
+
+### Assistant #51 (2026-12-10T03:28:17Z)
+
+本机 PC 浏览器 `Neon High` 测试子代理仍在采样中，待其完成与你手动解锁 Redmi K50 后即继续真机 120Hz 复测。
+
+## User #15 (2026-12-10T03:31:39Z)
+
+继续
+
+### Assistant #52 (2026-12-10T03:31:59Z)
+
+已通知 `Neon High` 真机测试子代理立即在解锁后的 Redmi K50（`[LAN_IP]:5555`）上加载新版 WASM（`802,194` B）执行 120Hz 复测（另外刚才本机 PC `2880×1620` 压测 `draw_avg` 已确认在 `2.97ms`，无报错），等待真机实测结果返回。
+
+### Assistant #53 (2026-12-10T03:44:22Z)
+
+真机 120Hz 8 玩家多道具压测已验证通过：在 Redmi K50 横屏 120Hz 下（Via / 系统 WebView），`2.0x` DPR 连续跑满 5 分 42 秒保持 `120.1 FPS`（滚动 `121.2 FPS`，`Draw avg 4.47ms / P95 5.80ms / max 7.20ms`），原生 2K `3.50x` DPR（`3098×1113`）同样稳定 `119.6～120.1 FPS`（`Draw avg 4.70ms / P95 6.20ms / max 7.30ms`，全程 0 掉帧）。接下来将实测数据写入 [ROADMAP.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/ROADMAP.md)、同步 Part 2 对话记录并推送。

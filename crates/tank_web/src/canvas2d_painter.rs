@@ -26,6 +26,8 @@ pub const SYSTEM_FONT_STACK: &str =
 
 const MAX_TEXT_CACHE_ENTRIES: usize = 2048;
 const MAX_FONT_CSS_CACHE_ENTRIES: usize = 128;
+const DENSE_SPRITE_CAP: usize = 4096;
+const VFX_SPRITE_BASE: u32 = 0x8000_0000;
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +92,18 @@ impl AffineBits {
             f: xf.f.to_bits(),
         }
     }
+
+    #[inline]
+    fn to_affine(self) -> Affine2d {
+        Affine2d {
+            a: f32::from_bits(self.a),
+            b: f32::from_bits(self.b),
+            c: f32::from_bits(self.c),
+            d: f32::from_bits(self.d),
+            e: f32::from_bits(self.e),
+            f: f32::from_bits(self.f),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -128,6 +142,68 @@ struct CachedLayerSurface {
     key: Option<LayerKey>,
     canvas: HtmlCanvasElement,
     ctx: CanvasRenderingContext2d,
+}
+
+/// Two-segment O(1) dense lookup table for skin sprites (`0..4096`) and procedural VFX/bullet
+/// sprites (`0x8000_0000..0x8000_1000`), with a `HashMap` fallback for any out-of-range IDs.
+struct DenseSpriteTable<T> {
+    skin_sprites: Vec<Option<T>>,
+    vfx_sprites: Vec<Option<T>>,
+    overflow_sprites: HashMap<SpriteId, T>,
+}
+
+impl<T> DenseSpriteTable<T> {
+    fn new() -> Self {
+        Self {
+            skin_sprites: Vec::with_capacity(256),
+            vfx_sprites: Vec::with_capacity(128),
+            overflow_sprites: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: SpriteId) -> Option<&T> {
+        let raw = id.0;
+        if (raw as usize) < DENSE_SPRITE_CAP {
+            return self.skin_sprites.get(raw as usize).and_then(Option::as_ref);
+        }
+        if raw >= VFX_SPRITE_BASE {
+            let vfx_idx = (raw - VFX_SPRITE_BASE) as usize;
+            if vfx_idx < DENSE_SPRITE_CAP {
+                return self.vfx_sprites.get(vfx_idx).and_then(Option::as_ref);
+            }
+        }
+        self.overflow_sprites.get(&id)
+    }
+
+    fn insert(&mut self, id: SpriteId, value: T) {
+        let raw = id.0;
+        if (raw as usize) < DENSE_SPRITE_CAP {
+            let idx = raw as usize;
+            if self.skin_sprites.len() <= idx {
+                self.skin_sprites.resize_with(idx + 1, || None);
+            }
+            self.skin_sprites[idx] = Some(value);
+            return;
+        }
+        if raw >= VFX_SPRITE_BASE {
+            let idx = (raw - VFX_SPRITE_BASE) as usize;
+            if idx < DENSE_SPRITE_CAP {
+                if self.vfx_sprites.len() <= idx {
+                    self.vfx_sprites.resize_with(idx + 1, || None);
+                }
+                self.vfx_sprites[idx] = Some(value);
+                return;
+            }
+        }
+        self.overflow_sprites.insert(id, value);
+    }
+
+    fn clear(&mut self) {
+        self.skin_sprites.clear();
+        self.vfx_sprites.clear();
+        self.overflow_sprites.clear();
+    }
 }
 
 /// Stack-allocated CSS color formatter (`#rrggbb` for opaque colors, `rgba(...)` for translucent).
@@ -191,7 +267,7 @@ pub struct WebCanvas2dPainter {
     backing_height: u32,
     state: TrackedState,
     state_stack: Vec<TrackedState>,
-    sprites: HashMap<SpriteId, HtmlCanvasElement>,
+    sprites: DenseSpriteTable<HtmlCanvasElement>,
     layers: HashMap<u8, CachedLayerSurface>,
     measure_ctx: CanvasRenderingContext2d,
     measure_font_key: Option<FontKey>,
@@ -221,8 +297,8 @@ impl WebCanvas2dPainter {
             backing_height,
             state: TrackedState::unknown(),
             state_stack: Vec::with_capacity(16),
-            sprites: HashMap::with_capacity(128),
-            layers: HashMap::with_capacity(4),
+            sprites: DenseSpriteTable::new(),
+            layers: HashMap::with_capacity(16),
             measure_ctx,
             measure_font_key: None,
             font_css_cache: HashMap::with_capacity(32),
@@ -252,6 +328,36 @@ impl WebCanvas2dPainter {
     /// Clears cached sprite surfaces so newly applied skin packs re-upload cleanly.
     pub fn clear_sprites(&mut self) {
         self.sprites.clear();
+    }
+
+    #[inline]
+    fn get_sprite(&self, id: SpriteId) -> Option<&HtmlCanvasElement> {
+        self.sprites.get(id)
+    }
+
+    #[inline]
+    fn insert_sprite(&mut self, id: SpriteId, canvas: HtmlCanvasElement) {
+        self.sprites.insert(id, canvas);
+    }
+
+    /// Blits a cached offscreen layer in device-pixel identity space without `ctx.save()` /
+    /// `ctx.restore()`, avoiding redundant WASM→JS state stack calls across multiple layers.
+    #[inline]
+    fn blit_layer_in_identity(&mut self, layer_canvas: &HtmlCanvasElement, dst_x: f32, dst_y: f32) {
+        let prev_xf = self.state.transform;
+        self.set_transform(Affine2d::IDENTITY);
+        Self::apply_global_alpha(&self.ctx, &mut self.state, 1.0);
+        let _ = self.ctx.draw_image_with_html_canvas_element(
+            layer_canvas,
+            f64::from(dst_x),
+            f64::from(dst_y),
+        );
+        let id_bits = AffineBits::from_affine(Affine2d::IDENTITY);
+        if let Some(bits) = prev_xf {
+            if bits != id_bits {
+                self.set_transform(bits.to_affine());
+            }
+        }
     }
 
     /// Clears cached offscreen static layers.
@@ -749,7 +855,7 @@ impl Painter for WebCanvas2dPainter {
             return;
         };
 
-        if let Some(existing_canvas) = self.sprites.get(&id) {
+        if let Some(existing_canvas) = self.get_sprite(id) {
             if existing_canvas.width() != bitmap.width {
                 existing_canvas.set_width(bitmap.width);
             }
@@ -774,12 +880,12 @@ impl Painter for WebCanvas2dPainter {
             return;
         };
         let _ = sprite_ctx.put_image_data(&image_data, 0.0, 0.0);
-        self.sprites.insert(id, sprite_canvas);
+        self.insert_sprite(id, sprite_canvas);
     }
 
     #[inline]
     fn has_sprite(&self, id: SpriteId) -> bool {
-        self.sprites.contains_key(&id)
+        self.get_sprite(id).is_some()
     }
 
     fn draw_sprite(
@@ -799,7 +905,7 @@ impl Painter for WebCanvas2dPainter {
         if clamped_alpha <= 0.0 || dst_w <= 0.0 || dst_h <= 0.0 {
             return;
         }
-        let Some(sprite_canvas) = self.sprites.get(&id) else {
+        let Some(sprite_canvas) = self.sprites.get(id) else {
             return;
         };
         let quantized_alpha = if clamped_alpha >= 0.996 {
@@ -831,20 +937,17 @@ impl Painter for WebCanvas2dPainter {
             return;
         }
 
-        // Fast path: layer cache hit (1 GPU blit, 0 map mutations).
-        if let Some(surface) = self.layers.get(&key.slot) {
+        // Fast path: layer cache hit (0 ctx.save/restore, 0 redundant setTransform/globalAlpha).
+        let cached_canvas = self.layers.get(&key.slot).and_then(|surface| {
             if surface.key == Some(key) {
-                self.ctx.save();
-                let _ = self.ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
-                self.ctx.set_global_alpha(1.0);
-                let _ = self.ctx.draw_image_with_html_canvas_element(
-                    &surface.canvas,
-                    f64::from(dst_x),
-                    f64::from(dst_y),
-                );
-                self.ctx.restore();
-                return;
+                Some(surface.canvas.clone())
+            } else {
+                None
             }
+        });
+        if let Some(layer_canvas) = cached_canvas {
+            self.blit_layer_in_identity(&layer_canvas, dst_x, dst_y);
+            return;
         }
 
         // Cache miss: allocate or resize the slot's detached canvas and rebuild once.
@@ -898,16 +1001,7 @@ impl Painter for WebCanvas2dPainter {
         self.state_stack = main_stack;
         surface.key = Some(key);
 
-        self.ctx.save();
-        let _ = self.ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
-        self.ctx.set_global_alpha(1.0);
-        let _ = self.ctx.draw_image_with_html_canvas_element(
-            &surface.canvas,
-            f64::from(dst_x),
-            f64::from(dst_y),
-        );
-        self.ctx.restore();
-
+        self.blit_layer_in_identity(&surface.canvas, dst_x, dst_y);
         self.layers.insert(key.slot, surface);
     }
 
@@ -991,5 +1085,33 @@ mod tests {
         assert!(k1.to_css_font_string().starts_with("700 14px system-ui"));
         let k2 = FontKey::new(13.5, false);
         assert!(k2.to_css_font_string().starts_with("400 13.5px system-ui"));
+    }
+
+    #[test]
+    fn dense_sprite_table_routes_skin_vfx_and_overflow_ids() {
+        let mut table = DenseSpriteTable::new();
+        table.insert(SpriteId(1), 101_u32);
+        table.insert(SpriteId(4095), 102_u32);
+        table.insert(SpriteId(VFX_SPRITE_BASE), 201_u32);
+        table.insert(SpriteId(VFX_SPRITE_BASE + 512), 202_u32);
+        table.insert(SpriteId(99_999), 301_u32);
+        table.insert(SpriteId(VFX_SPRITE_BASE + 5000), 302_u32);
+
+        assert_eq!(table.get(SpriteId(1)), Some(&101));
+        assert_eq!(table.get(SpriteId(4095)), Some(&102));
+        assert_eq!(table.get(SpriteId(VFX_SPRITE_BASE)), Some(&201));
+        assert_eq!(table.get(SpriteId(VFX_SPRITE_BASE + 512)), Some(&202));
+        assert_eq!(table.get(SpriteId(99_999)), Some(&301));
+        assert_eq!(table.get(SpriteId(VFX_SPRITE_BASE + 5000)), Some(&302));
+        assert_eq!(table.get(SpriteId(2)), None);
+        assert_eq!(table.overflow_sprites.len(), 2);
+
+        let xf = Affine2d::from_row(1.5, -0.25, 0.25, 1.5, 42.0, -18.5);
+        assert_eq!(AffineBits::from_affine(xf).to_affine(), xf);
+
+        table.clear();
+        assert_eq!(table.get(SpriteId(1)), None);
+        assert_eq!(table.get(SpriteId(VFX_SPRITE_BASE)), None);
+        assert_eq!(table.get(SpriteId(99_999)), None);
     }
 }

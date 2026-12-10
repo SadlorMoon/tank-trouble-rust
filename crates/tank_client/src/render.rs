@@ -5,6 +5,9 @@
 pub mod hud;
 pub mod tank;
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
 use tank_ai::LaikaStatus;
 use tank_core::{
     CrateReward, EquipmentKind, EquipmentSnapshot, Point, ProjectileKind, RenderSnapshot,
@@ -14,10 +17,10 @@ use tank_core::{
 use crate::assets::{CrateItem, LaikaPose, Skin, Sprite, Team, PIXELS_PER_UNIT};
 use crate::interpolate::RenderFrame;
 use crate::painter::{
-    Affine2d, LayerKey, Painter, PathCmd, Rgba, StrokeStyle, TextAlign, TextBaseline, TextStyle,
-    Viewport, ARENA_HEIGHT, STAGE_WIDTH,
+    Affine2d, BitmapRgba, LayerKey, Painter, PathCmd, Rgba, SpriteId, StrokeStyle, TextAlign,
+    TextBaseline, TextStyle, Viewport, ARENA_HEIGHT, STAGE_WIDTH,
 };
-use crate::vfx::Vfx;
+use crate::vfx::{next_vfx_sprite_id, Vfx};
 use crate::{BusyFrameCounts, RawAssetPack};
 
 pub use hud::HudTracker;
@@ -31,6 +34,102 @@ pub const WHITE: u32 = 0xFFFFFF;
 pub const MUTED: u32 = 0x555555;
 pub const PROBE: u32 = 0xAE4717;
 const ARENA_MARGIN: f32 = 10.0;
+
+const BULLET_TEX_SIZE: u32 = 48;
+const BULLET_TEX_CENTER: f32 = 24.0;
+const BULLET_PIXELS_PER_UNIT: f32 = 7.0;
+
+struct CachedBulletSprite {
+    id: SpriteId,
+    bitmap: BitmapRgba,
+}
+
+/// Pre-bakes an anti-aliased `48x48` straight-RGBA ordinary bullet sprite using 4×4 supersampling
+/// (`1.0 * unit = 7.0` px, center `(24.0, 24.0)`, >2.6px transparent border on all sides).
+fn bake_bullet_sprite(core_rgb: u32, highlight_alpha: u8) -> CachedBulletSprite {
+    let outer_r = 3.05 * BULLET_PIXELS_PER_UNIT;
+    let outer_r2 = outer_r * outer_r;
+    let core_r = 2.25 * BULLET_PIXELS_PER_UNIT;
+    let core_r2 = core_r * core_r;
+    let hi_cx = BULLET_TEX_CENTER - 0.65 * BULLET_PIXELS_PER_UNIT;
+    let hi_cy = BULLET_TEX_CENTER - 0.65 * BULLET_PIXELS_PER_UNIT;
+    let hi_r = 0.85 * BULLET_PIXELS_PER_UNIT;
+    let hi_r2 = hi_r * hi_r;
+
+    let blend_over = |dst: (f32, f32, f32, f32), rgb: u32, alpha_u8: u8| -> (f32, f32, f32, f32) {
+        let sa = f32::from(alpha_u8) / 255.0;
+        let sr = (f32::from(((rgb >> 16) & 0xFF) as u8) / 255.0) * sa;
+        let sg = (f32::from(((rgb >> 8) & 0xFF) as u8) / 255.0) * sa;
+        let sb = (f32::from((rgb & 0xFF) as u8) / 255.0) * sa;
+        let inv = 1.0 - sa;
+        (
+            sr + dst.0 * inv,
+            sg + dst.1 * inv,
+            sb + dst.2 * inv,
+            sa + dst.3 * inv,
+        )
+    };
+
+    let mut data = vec![0u8; (BULLET_TEX_SIZE as usize) * (BULLET_TEX_SIZE as usize) * 4];
+    for py in 0..BULLET_TEX_SIZE {
+        for px in 0..BULLET_TEX_SIZE {
+            // Fast bounding-box reject before 4×4 subsampling.
+            let dx_near = (px as f32 + 0.5 - BULLET_TEX_CENTER).abs() - 0.75;
+            let dy_near = (py as f32 + 0.5 - BULLET_TEX_CENTER).abs() - 0.75;
+            if dx_near > outer_r || dy_near > outer_r {
+                continue;
+            }
+            let mut acc = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+            for sy in 0..4u32 {
+                let sample_y = py as f32 + (sy as f32 + 0.5) * 0.25;
+                let dy0 = sample_y - BULLET_TEX_CENTER;
+                let dyh = sample_y - hi_cy;
+                for sx in 0..4u32 {
+                    let sample_x = px as f32 + (sx as f32 + 0.5) * 0.25;
+                    let dx0 = sample_x - BULLET_TEX_CENTER;
+                    let d2 = dx0 * dx0 + dy0 * dy0;
+                    if d2 > outer_r2 {
+                        continue;
+                    }
+                    let mut p = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+                    p = blend_over(p, 0x1E232B, 245);
+                    if d2 <= core_r2 {
+                        p = blend_over(p, core_rgb, 255);
+                    }
+                    let dxh = sample_x - hi_cx;
+                    if dxh * dxh + dyh * dyh <= hi_r2 {
+                        p = blend_over(p, WHITE, highlight_alpha);
+                    }
+                    acc.0 += p.0;
+                    acc.1 += p.1;
+                    acc.2 += p.2;
+                    acc.3 += p.3;
+                }
+            }
+            let avg_a = acc.3 * (1.0 / 16.0);
+            if avg_a > 1.0 / 512.0 {
+                let inv_a = 1.0 / avg_a;
+                let idx = ((py * BULLET_TEX_SIZE + px) as usize) * 4;
+                data[idx] = ((acc.0 * (1.0 / 16.0) * inv_a) * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                data[idx + 1] = ((acc.1 * (1.0 / 16.0) * inv_a) * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                data[idx + 2] = ((acc.2 * (1.0 / 16.0) * inv_a) * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                data[idx + 3] = (avg_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    CachedBulletSprite {
+        id: next_vfx_sprite_id(),
+        bitmap: BitmapRgba::new(BULLET_TEX_SIZE, BULLET_TEX_SIZE, data)
+            .expect("valid 48x48 bullet bitmap"),
+    }
+}
 
 pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 pub(crate) const FNV_PRIME: u64 = 0x0100_0000_01b3;
@@ -111,18 +210,36 @@ impl Default for RenderOptions<'static> {
 }
 
 impl RenderOptions<'_> {
-    pub fn resolve_name(&self, id: usize, tank_count: usize) -> String {
+    /// Zero-allocation name lookup for steady-state rendering (`id < 8`, `Laika AI`, or custom `&str`).
+    pub fn resolve_name_cow(&self, id: usize, tank_count: usize) -> Cow<'_, str> {
         if let Some(&custom) = self.player_names.get(id).filter(|&&s| !s.trim().is_empty()) {
-            return custom.to_owned();
+            return Cow::Borrowed(custom);
+        }
+        if id == 1 && self.laika_status.is_some() && tank_count == 2 {
+            return Cow::Borrowed("Laika AI");
         }
         if tank_count <= 3 {
-            if id == 1 && self.laika_status.is_some() && tank_count == 2 {
-                return "Laika AI".to_owned();
-            }
             const CLASSIC: [&str; 3] = ["玩家 1", "玩家 2", "玩家 3"];
-            return CLASSIC.get(id).copied().unwrap_or("玩家 1").to_owned();
+            return Cow::Borrowed(CLASSIC.get(id).copied().unwrap_or("玩家 1"));
         }
-        format!("玩家 {}", id + 1)
+        const PRESETS: [&str; 8] = [
+            "玩家 1",
+            "玩家 2",
+            "玩家 3",
+            "玩家 4",
+            "玩家 5",
+            "玩家 6",
+            "玩家 7",
+            "玩家 8",
+        ];
+        if let Some(&preset) = PRESETS.get(id) {
+            return Cow::Borrowed(preset);
+        }
+        Cow::Owned(format!("玩家 {}", id + 1))
+    }
+
+    pub fn resolve_name(&self, id: usize, tank_count: usize) -> String {
+        self.resolve_name_cow(id, tank_count).into_owned()
     }
 }
 
@@ -130,6 +247,7 @@ pub struct SceneRenderer {
     skin: Option<Skin>,
     vfx: Vfx,
     hud: HudTracker,
+    bullet_sprites: BTreeMap<(u32, u8), CachedBulletSprite>,
 }
 
 impl Default for SceneRenderer {
@@ -144,6 +262,7 @@ impl SceneRenderer {
             skin: pack.and_then(Skin::from_raw_pack),
             vfx: Vfx::new(),
             hud: HudTracker::new(),
+            bullet_sprites: BTreeMap::new(),
         }
     }
 
@@ -217,6 +336,7 @@ impl SceneRenderer {
                 painter,
                 world_xf,
                 &mut self.vfx,
+                &mut self.bullet_sprites,
                 frame,
                 origin,
                 options,
@@ -387,6 +507,7 @@ fn draw_dynamic_arena(
     painter: &mut dyn Painter,
     world_xf: Affine2d,
     vfx: &mut Vfx,
+    bullet_sprites: &mut BTreeMap<(u32, u8), CachedBulletSprite>,
     frame: RenderFrame<'_>,
     origin: Point,
     options: &RenderOptions<'_>,
@@ -488,6 +609,7 @@ fn draw_dynamic_arena(
     vfx.draw_toro_trails(painter, world_xf, snapshot, origin, laika);
 
     // Alive Tanks
+    let mut at_world_xf = true;
     for tank in snapshot.tanks().iter().filter(|tank| tank.alive) {
         let pose = frame.tank_pose(tank.id, tank.pose);
         let center = translated(pose.position, origin);
@@ -519,6 +641,7 @@ fn draw_dynamic_arena(
             let tank_xf = Affine2d::rotate_deg(pose.angle_deg as f32)
                 .post_translate(center.x as f32, center.y as f32);
             painter.set_transform(world_xf.pre_concat(tank_xf));
+            at_world_xf = false;
             for sp in [hull, turret] {
                 painter.draw_sprite(
                     sp.id,
@@ -529,7 +652,6 @@ fn draw_dynamic_arena(
                     1.0,
                 );
             }
-            painter.set_transform(world_xf);
         } else {
             draw_vector_tank(
                 painter,
@@ -543,10 +665,18 @@ fn draw_dynamic_arena(
             if toro {
                 draw_toro_horns_painter(painter, world_xf, center, pose.angle_deg, unit, 255);
             }
+            at_world_xf = true;
         }
         if let Some(phase) = toro_phase {
+            if !at_world_xf {
+                painter.set_transform(world_xf);
+                at_world_xf = true;
+            }
             vfx.draw_toro_highlight(painter, center, pose.angle_deg, unit, phase);
         }
+    }
+    if !at_world_xf {
+        painter.set_transform(world_xf);
     }
 
     vfx.draw_remote_waves(painter, frame, origin, laika);
@@ -564,34 +694,45 @@ fn draw_dynamic_arena(
     vfx.draw_shields(painter, frame, origin, laika);
     vfx.draw_particles(painter, origin, unit, laika, snapshot);
 
-    // Ordinary Bullets
-    for (index, bullet) in snapshot.bullets().iter().enumerate() {
-        let p = translated(frame.bullet_position(index, bullet.position), origin);
-        let is_laika_owner = laika && snapshot.team_of(bullet.owner).is_none() && bullet.owner == 1;
-        let core_rgb = if is_laika_owner {
-            0x3D4552
-        } else {
-            TankColors::player_for_snapshot(bullet.owner, snapshot, laika).turret
-        };
-        let highlight_alpha = if is_laika_owner { 215 } else { 165 };
-        painter.fill_circle(
-            p.x as f32,
-            p.y as f32,
-            (3.05 * unit) as f32,
-            Rgba::rgba(0x1E232B, 245),
-        );
-        painter.fill_circle(
-            p.x as f32,
-            p.y as f32,
-            (2.25 * unit) as f32,
-            Rgba::rgb(core_rgb),
-        );
-        painter.fill_circle(
-            (p.x - 0.65 * unit) as f32,
-            (p.y - 0.65 * unit) as f32,
-            (0.85 * unit) as f32,
-            Rgba::rgba(WHITE, highlight_alpha),
-        );
+    // Ordinary Bullets (pre-baked 4×4-supersampled 48x48 sprites drawn directly in `world_xf`)
+    if !snapshot.bullets().is_empty() {
+        let half = (BULLET_TEX_CENTER / BULLET_PIXELS_PER_UNIT) * (unit as f32);
+        let size = half * 2.0;
+        let mut checked_ids = [SpriteId(0); 16];
+        let mut checked_len = 0usize;
+
+        for (index, bullet) in snapshot.bullets().iter().enumerate() {
+            let p = translated(frame.bullet_position(index, bullet.position), origin);
+            let is_laika_owner =
+                laika && snapshot.team_of(bullet.owner).is_none() && bullet.owner == 1;
+            let core_rgb = if is_laika_owner {
+                0x3D4552
+            } else {
+                TankColors::player_for_snapshot(bullet.owner, snapshot, laika).turret
+            };
+            let highlight_alpha = if is_laika_owner { 215 } else { 165 };
+            let key = (core_rgb, highlight_alpha);
+            let sprite = bullet_sprites
+                .entry(key)
+                .or_insert_with(|| bake_bullet_sprite(core_rgb, highlight_alpha));
+            if !checked_ids[..checked_len].contains(&sprite.id) {
+                if checked_len < checked_ids.len() {
+                    checked_ids[checked_len] = sprite.id;
+                    checked_len += 1;
+                }
+                if !painter.has_sprite(sprite.id) {
+                    painter.register_sprite(sprite.id, &sprite.bitmap);
+                }
+            }
+            painter.draw_sprite(
+                sprite.id,
+                (p.x as f32) - half,
+                (p.y as f32) - half,
+                size,
+                size,
+                1.0,
+            );
+        }
     }
 
     // Special Projectiles
@@ -865,16 +1006,17 @@ fn draw_overhead_nameplates(
     if count == 0 {
         return;
     }
-    let inv_scale = 1.0 / stage_scale.max(1e-4);
+    let safe_scale = stage_scale.max(1e-4);
+    let inv_scale = 1.0 / safe_scale;
     let shake_sx = shake_backing.0 * inv_scale;
     let shake_sy = shake_backing.1 * inv_scale;
 
-    painter.set_transform(stage_xf);
     let font_size = if count >= 6 { 9.2_f32 } else { 10.0_f32 };
     let pill_h = font_size + 4.4;
     let dot_r = 2.2_f32;
     let pad_x = 4.6_f32;
     let gap = 3.2_f32;
+    let pad = 2.0_f32;
 
     for tank in snapshot.tanks().iter().filter(|t| t.alive) {
         let pose = frame.tank_pose(tank.id, tank.pose);
@@ -883,8 +1025,9 @@ fn draw_overhead_nameplates(
         let tx = sx + shake_sx;
         let ty = sy + shake_sy;
 
-        let name = options.resolve_name(tank.id, count);
-        let tw = painter.measure_text(&name, font_size, true).max(16.0);
+        let name_cow = options.resolve_name_cow(tank.id, count);
+        let name = name_cow.as_ref();
+        let tw = painter.measure_text(name, font_size, true).max(16.0);
         let pill_w = pad_x * 2.0 + dot_r * 2.0 + gap + tw;
         let offset_up = (tank.tank_scale as f32 * 44.0 * arena_xf.a).max(11.0) + pill_h * 0.5 + 3.0;
 
@@ -894,30 +1037,82 @@ fn draw_overhead_nameplates(
         let py = cy - pill_h * 0.5;
 
         let accent = TankColors::player_for_snapshot(tank.id, snapshot, laika).turret;
-        painter.fill_rounded_rect(px, py, pill_w, pill_h, 4.2, Rgba::rgba(0xFFFFFF, 214));
-        painter.stroke_rounded_rect(
-            px,
-            py,
-            pill_w,
-            pill_h,
-            4.2,
-            Rgba::rgba(accent, 172),
-            StrokeStyle::solid(0.95),
-        );
-        painter.fill_circle(px + pad_x + dot_r, cy, dot_r, Rgba::rgb(accent));
-        painter.draw_text(
-            &name,
-            px + pad_x + dot_r * 2.0 + gap,
-            cy,
-            TextStyle {
-                size_px: font_size,
-                weight_bold: true,
-                color: Rgba::rgb(0x181C24),
-                align: TextAlign::Left,
-                baseline: TextBaseline::Middle,
-            },
-        );
+
+        if tank.id < 32 {
+            let layer_w = ((pill_w + pad * 2.0) * safe_scale).ceil().max(1.0) as u32;
+            let layer_h = ((pill_h + pad * 2.0) * safe_scale).ceil().max(1.0) as u32;
+            let mut content_hash = FNV_OFFSET;
+            fnv_mix_bytes(&mut content_hash, name.as_bytes());
+            fnv_mix(&mut content_hash, u64::from(accent));
+            fnv_mix(&mut content_hash, u64::from(font_size.to_bits()));
+            fnv_mix(&mut content_hash, u64::from(safe_scale.to_bits()));
+            fnv_mix(&mut content_hash, u64::from(layer_w));
+            fnv_mix(&mut content_hash, u64::from(layer_h));
+
+            let key = LayerKey {
+                slot: 16 + (tank.id as u8),
+                content_hash,
+                width: layer_w,
+                height: layer_h,
+            };
+            let (dst_bx, dst_by) = stage_xf.apply(px - pad, py - pad);
+            let local_cy = pad + pill_h * 0.5;
+
+            painter.draw_cached_layer(key, dst_bx.round(), dst_by.round(), &mut |layer| {
+                layer.set_transform(Affine2d::scale(safe_scale, safe_scale));
+                layer.fill_rounded_rect(pad, pad, pill_w, pill_h, 4.2, Rgba::rgba(0xFFFFFF, 214));
+                layer.stroke_rounded_rect(
+                    pad,
+                    pad,
+                    pill_w,
+                    pill_h,
+                    4.2,
+                    Rgba::rgba(accent, 172),
+                    StrokeStyle::solid(0.95),
+                );
+                layer.fill_circle(pad + pad_x + dot_r, local_cy, dot_r, Rgba::rgb(accent));
+                layer.draw_text(
+                    name,
+                    pad + pad_x + dot_r * 2.0 + gap,
+                    local_cy,
+                    TextStyle {
+                        size_px: font_size,
+                        weight_bold: true,
+                        color: Rgba::rgb(0x181C24),
+                        align: TextAlign::Left,
+                        baseline: TextBaseline::Middle,
+                    },
+                );
+                layer.set_transform(Affine2d::IDENTITY);
+            });
+        } else {
+            painter.set_transform(stage_xf);
+            painter.fill_rounded_rect(px, py, pill_w, pill_h, 4.2, Rgba::rgba(0xFFFFFF, 214));
+            painter.stroke_rounded_rect(
+                px,
+                py,
+                pill_w,
+                pill_h,
+                4.2,
+                Rgba::rgba(accent, 172),
+                StrokeStyle::solid(0.95),
+            );
+            painter.fill_circle(px + pad_x + dot_r, cy, dot_r, Rgba::rgb(accent));
+            painter.draw_text(
+                name,
+                px + pad_x + dot_r * 2.0 + gap,
+                cy,
+                TextStyle {
+                    size_px: font_size,
+                    weight_bold: true,
+                    color: Rgba::rgb(0x181C24),
+                    align: TextAlign::Left,
+                    baseline: TextBaseline::Middle,
+                },
+            );
+        }
     }
+    painter.set_transform(stage_xf);
 }
 
 fn draw_laika_portrait(
@@ -969,8 +1164,8 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::painter::{BitmapRgba, GradientStop, SpriteId};
-    use tank_core::{Battle, BattleSettings, Cell, Maze, TankPose};
+    use crate::painter::GradientStop;
+    use tank_core::{Battle, BattleSettings, Cell, Maze, MazeOptions, TankInput, TankPose};
 
     #[derive(Default)]
     struct MockPainter {
@@ -978,7 +1173,7 @@ mod tests {
         sprites: HashMap<SpriteId, (u32, u32)>,
         layer_keys: HashMap<u8, LayerKey>,
         layer_rebuilds: HashMap<u8, usize>,
-        sprite_draws: usize,
+        sprite_draw_ids: Vec<SpriteId>,
         text_draws: Vec<String>,
     }
 
@@ -1083,14 +1278,14 @@ mod tests {
         }
         fn draw_sprite(
             &mut self,
-            _id: SpriteId,
+            id: SpriteId,
             _dst_x: f32,
             _dst_y: f32,
             _dst_w: f32,
             _dst_h: f32,
             _alpha: f32,
         ) {
-            self.sprite_draws += 1;
+            self.sprite_draw_ids.push(id);
         }
         fn draw_cached_layer(
             &mut self,
@@ -1155,5 +1350,114 @@ mod tests {
         // Switching to maze_b immediately invalidates slot 0 even though round & wall count match.
         renderer.render(&mut painter, vp, RenderFrame::still(&snap_b), &opts);
         assert_eq!(painter.layer_rebuilds.get(&0).copied(), Some(2));
+        // Meanwhile the 2 overhead nameplate layers (slots 16 and 17) built once and stayed cached!
+        assert_eq!(painter.layer_rebuilds.get(&16).copied(), Some(1));
+        assert_eq!(painter.layer_rebuilds.get(&17).copied(), Some(1));
+    }
+
+    #[test]
+    fn eight_player_nameplates_cache_once_and_ordinary_bullets_render_via_48x48_sprites() {
+        let vp = Viewport::from_backing_pixels(1384, 960);
+        let options = BattleSettings::default().with_crates(Default::default());
+        let maze_opts = MazeOptions {
+            width: 8,
+            height: 5,
+            open_dead_ends: true,
+        };
+        let mut battle =
+            Battle::new_configured_round(8, options, Some(maze_opts), 0x4399_8888, true, false)
+                .unwrap();
+
+        // Fire ordinary bullets from all 8 tanks on tick 1.
+        let fire_all = [TankInput {
+            forward: true,
+            fire: true,
+            ..TankInput::default()
+        }; 8];
+        battle.step(&fire_all).unwrap();
+        let snap1 = battle.snapshot();
+        let bullet_count_1 = snap1.bullets().len();
+        assert!(bullet_count_1 >= 4, "expected ordinary bullets in flight");
+
+        let mut painter = MockPainter::new(1384, 960);
+        let mut renderer = SceneRenderer::new(None);
+        let names = [
+            "红队先锋",
+            "莱卡猎犬",
+            "雷霆加特林",
+            "死光狙击",
+            "护盾重装",
+            "追踪导弹",
+            "破片风暴",
+            "蛮牛冲锋",
+        ];
+        let render_opts = RenderOptions {
+            player_names: &names,
+            ..RenderOptions::default()
+        };
+        // Verify zero-alloc borrowed path for both custom names and 8P default names.
+        assert!(matches!(
+            render_opts.resolve_name_cow(0, 8),
+            Cow::Borrowed("红队先锋")
+        ));
+        assert!(matches!(
+            RenderOptions::default().resolve_name_cow(7, 8),
+            Cow::Borrowed("玩家 8")
+        ));
+
+        renderer.render(&mut painter, vp, RenderFrame::still(&snap1), &render_opts);
+        for id in 0..8u8 {
+            assert_eq!(
+                painter.layer_rebuilds.get(&(16 + id)).copied(),
+                Some(1),
+                "slot {} should build once on frame 1",
+                16 + id
+            );
+        }
+
+        // Verify pre-baked 48x48 bullet sprites were registered and drawn via `draw_sprite`.
+        let bullet_sprite_ids: Vec<SpriteId> = painter
+            .sprites
+            .iter()
+            .filter_map(|(&id, &dims)| (dims == (48, 48)).then_some(id))
+            .collect();
+        assert!(
+            !bullet_sprite_ids.is_empty(),
+            "ordinary bullets must register 48x48 pre-baked sprites"
+        );
+        let bullet_sprite_draws_f1 = painter
+            .sprite_draw_ids
+            .iter()
+            .filter(|id| bullet_sprite_ids.contains(id))
+            .count();
+        assert_eq!(bullet_sprite_draws_f1, bullet_count_1);
+
+        // Render a second interpolated frame on the same snapshot AND a stepped snapshot where tanks moved:
+        // overhead nameplate slots 16..=23 must NOT rebuild!
+        renderer.render(&mut painter, vp, RenderFrame::still(&snap1), &render_opts);
+        let move_only = [TankInput {
+            forward: true,
+            ..TankInput::default()
+        }; 8];
+        battle.step(&move_only).unwrap();
+        let snap2 = battle.snapshot();
+        renderer.render(&mut painter, vp, RenderFrame::still(&snap2), &render_opts);
+        for id in 0..8u8 {
+            if snap2.tanks()[usize::from(id)].alive {
+                assert_eq!(
+                    painter.layer_rebuilds.get(&(16 + id)).copied(),
+                    Some(1),
+                    "slot {} must stay cached at 1 rebuild across tank movement",
+                    16 + id
+                );
+            }
+        }
+
+        // Sanity-check straight-RGBA transparent border and opaque core on `bake_bullet_sprite`.
+        let sample = bake_bullet_sprite(0xE61919, 165);
+        assert_eq!((sample.bitmap.width, sample.bitmap.height), (48, 48));
+        assert_eq!(&sample.bitmap.data[0..4], &[0, 0, 0, 0]);
+        let center_px = ((24 * 48 + 24) * 4) as usize;
+        assert_eq!(sample.bitmap.data[center_px + 3], 255);
     }
 }

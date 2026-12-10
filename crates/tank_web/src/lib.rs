@@ -7,7 +7,7 @@ pub use canvas2d_painter::WebCanvas2dPainter;
 use std::sync::Once;
 
 use tank_client::painter::{
-    Affine2d, Painter, Rgba, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
+    Affine2d, LayerKey, Painter, Rgba, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
 };
 use tank_client::{default_4399_skin_paths, BusyBenchHarness, BusyFrameCounts, RawAssetPack};
 use wasm_bindgen::prelude::*;
@@ -21,6 +21,9 @@ const FIVE_MIN_TARGET_SEC: f64 = 300.0;
 const DPR_CAP_MOBILE_DEFAULT: f32 = 2.0;
 const DPR_CAP_NATIVE_UNCAPPED: f32 = 4.0;
 const PANIC_BANNER_ID: &str = "__tank_rust_panic_banner__";
+const TELEMETRY_LAYER_SLOT: u8 = 200;
+const TELEMETRY_REFRESH_INTERVAL_FRAMES: u64 = 15;
+const HUD_LAYER_PAD: f32 = 2.0;
 
 // Logical HUD card geometry (scaled by `viewport.dpr * ui_css_scale`).
 const HUD_REF_WIDTH_CSS: f32 = 496.0;
@@ -239,7 +242,10 @@ impl BenchStats {
             }
         }
 
-        if self.total_frames <= 5 || self.total_frames % 6 == 0 {
+        if self.total_frames <= 5
+            || self.total_frames % 6 == 0
+            || self.total_frames % TELEMETRY_REFRESH_INTERVAL_FRAMES == 1
+        {
             self.cached_summary = self.compute_rolling_summary();
         }
     }
@@ -323,6 +329,48 @@ impl BenchStats {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BenchVerdict {
+    fps_60_pass: bool,
+    desktop_draw_le_4ms_pass: bool,
+    desktop_p95_le_4ms_pass: bool,
+    mobile_draw_le_8ms_pass: bool,
+    mobile_p95_le_8ms_pass: bool,
+    five_min_no_drop_pass: bool,
+    fps_120_pass: bool,
+    full_120hz_budget_pass: bool,
+}
+
+fn evaluate_verdict(rolling: &RollingSummary, five_min_no_drop_pass: bool) -> BenchVerdict {
+    let has_samples = rolling.sample_count > 0;
+    let fps_60_pass = rolling.fps >= 56.0;
+    let desktop_draw_le_4ms_pass = has_samples && rolling.draw_avg_ms <= 4.0;
+    let desktop_p95_le_4ms_pass = has_samples && rolling.draw_p95_ms <= 4.0;
+    let mobile_draw_le_8ms_pass = has_samples && rolling.draw_avg_ms <= 8.0;
+    let mobile_p95_le_8ms_pass = has_samples && rolling.draw_p95_ms <= 8.0;
+    let fps_120_pass = has_samples && rolling.fps >= 110.0;
+    let full_120hz_budget_pass =
+        fps_120_pass && rolling.draw_avg_ms <= 4.0 && rolling.draw_p95_ms <= 6.5;
+
+    BenchVerdict {
+        fps_60_pass,
+        desktop_draw_le_4ms_pass,
+        desktop_p95_le_4ms_pass,
+        mobile_draw_le_8ms_pass,
+        mobile_p95_le_8ms_pass,
+        five_min_no_drop_pass,
+        fps_120_pass,
+        full_120hz_budget_pass,
+    }
+}
+
+#[inline]
+fn hash_mix_u64(mut h: u64, val: u64) -> u64 {
+    h ^= val;
+    h = h.wrapping_mul(0x517c_c1b7_2722_0a95);
+    h ^ (h >> 32)
+}
+
 #[inline]
 fn percentile_sorted(sorted: &[f64], q: f64) -> f64 {
     if sorted.is_empty() {
@@ -400,6 +448,8 @@ pub struct BenchApp {
     accum_ms: f64,
     stats: BenchStats,
     copy_flash_frames: u32,
+    telemetry_cache_epoch: u64,
+    telemetry_last_refresh_frame: u64,
 }
 
 #[wasm_bindgen]
@@ -443,6 +493,8 @@ impl BenchApp {
             accum_ms: 0.0,
             stats: BenchStats::new(),
             copy_flash_frames: 0,
+            telemetry_cache_epoch: 0,
+            telemetry_last_refresh_frame: 0,
         })
     }
 
@@ -507,6 +559,8 @@ impl BenchApp {
         self.stats.reset();
         self.last_raf_ms = None;
         self.accum_ms = 0.0;
+        self.telemetry_cache_epoch = self.telemetry_cache_epoch.wrapping_add(1);
+        self.telemetry_last_refresh_frame = 0;
     }
 
     pub fn on_visibility_hidden(&mut self) {
@@ -631,12 +685,7 @@ impl BenchApp {
         let m5_fps = self.stats.minute_buckets[4].avg_fps();
         let retention_pct = self.stats.five_min_retention_pct();
 
-        let fps_60_pass = rolling.fps >= 56.0;
-        let desktop_draw_pass = rolling.sample_count > 0 && rolling.draw_avg_ms <= 4.0;
-        let desktop_p95_pass = rolling.sample_count > 0 && rolling.draw_p95_ms <= 4.0;
-        let mobile_draw_pass = rolling.sample_count > 0 && rolling.draw_avg_ms <= 8.0;
-        let mobile_p95_pass = rolling.sample_count > 0 && rolling.draw_p95_ms <= 8.0;
-        let five_min_pass = self.stats.five_min_no_drop_pass();
+        let verdict = evaluate_verdict(&rolling, self.stats.five_min_no_drop_pass());
 
         let b = &self.stats.minute_buckets;
         format!(
@@ -708,7 +757,9 @@ impl BenchApp {
     \"desktop_p95_le_4ms_pass\": {desktop_p95_pass},\n\
     \"mobile_draw_le_8ms_pass\": {mobile_draw_pass},\n\
     \"mobile_p95_le_8ms_pass\": {mobile_p95_pass},\n\
-    \"five_min_no_drop_pass\": {five_min_pass}\n\
+    \"five_min_no_drop_pass\": {five_min_pass},\n\
+    \"fps_120_pass\": {fps_120_pass},\n\
+    \"full_120hz_budget_pass\": {full_120hz_pass}\n\
   }}\n\
 }}",
             tick = self.harness.tick(),
@@ -766,12 +817,14 @@ impl BenchApp {
             mines = counts.mines,
             lasers = counts.lasers,
             rays = counts.death_rays,
-            fps_60_pass = fps_60_pass,
-            desktop_draw_pass = desktop_draw_pass,
-            desktop_p95_pass = desktop_p95_pass,
-            mobile_draw_pass = mobile_draw_pass,
-            mobile_p95_pass = mobile_p95_pass,
-            five_min_pass = five_min_pass,
+            fps_60_pass = verdict.fps_60_pass,
+            desktop_draw_pass = verdict.desktop_draw_le_4ms_pass,
+            desktop_p95_pass = verdict.desktop_p95_le_4ms_pass,
+            mobile_draw_pass = verdict.mobile_draw_le_8ms_pass,
+            mobile_p95_pass = verdict.mobile_p95_le_8ms_pass,
+            five_min_pass = verdict.five_min_no_drop_pass,
+            fps_120_pass = verdict.fps_120_pass,
+            full_120hz_pass = verdict.full_120hz_budget_pass,
         )
     }
 }
@@ -780,317 +833,362 @@ impl BenchApp {
     fn draw_telemetry_panel(&mut self, viewport: Viewport) {
         let ui_css_scale = (viewport.css_width / HUD_REF_WIDTH_CSS).clamp(0.68, 1.0);
         let hud_scale = viewport.dpr * ui_css_scale;
-        let s = self.stats.cached_summary;
-        let c = self.last_counts;
 
-        let pc_ok = s.sample_count > 0 && s.draw_avg_ms <= 4.0;
-        let mob_ok = s.sample_count > 0 && s.draw_avg_ms <= 8.0;
-        let fps_ok = s.fps >= 56.0;
-
-        let badge_color = if pc_ok && fps_ok {
-            Rgba::rgb(0x4ADE80)
-        } else if mob_ok && fps_ok {
-            Rgba::rgb(0xFACC15)
-        } else {
-            Rgba::rgb(0xF87171)
-        };
-
-        let elapsed_sec = self.stats.elapsed_sec();
-        let total_secs = elapsed_sec.floor() as u64;
-        let mm = total_secs / 60;
-        let ss = total_secs % 60;
-        let progress = ((elapsed_sec / FIVE_MIN_TARGET_SEC).clamp(0.0, 1.0)) as f32;
-        let m1_fps = self.stats.minute_buckets[0].avg_fps();
-        let m5_fps = self.stats.minute_buckets[4].avg_fps();
-
-        let m1_label = if m1_fps > 0.0 {
-            format!("{m1_fps:.1}")
-        } else {
-            String::from("--")
-        };
-        let m5_label = if m5_fps > 0.0 {
-            format!("{m5_fps:.1}")
-        } else {
-            String::from("--")
-        };
-        let (stab_text, stab_color) = if elapsed_sec < FIVE_MIN_TARGET_SEC {
-            (
-                format!("进行中 {:.0}%", progress * 100.0),
-                Rgba::rgb(0x38BDF8),
-            )
-        } else if self.stats.five_min_no_drop_pass() {
-            (String::from("5m合格 PASS"), Rgba::rgb(0x4ADE80))
-        } else {
-            (String::from("5m掉帧 FAIL"), Rgba::rgb(0xF87171))
-        };
-
-        let cap_mode = if (self.max_dpr - DPR_CAP_MOBILE_DEFAULT).abs() < 0.05 {
-            "2.0x省电"
-        } else {
-            "4.0x原生"
-        };
-
-        let wasm_kb = f64::from(self.wasm_bytes) / 1024.0;
-        let skin_kb = f64::from(self.skin_bytes) / 1024.0;
-
-        self.painter.save();
-        self.painter
-            .set_transform(Affine2d::scale(hud_scale, hud_scale));
-
-        // Frosted dark high-contrast panel backdrop
-        self.painter.fill_rounded_rect(
-            HUD_CARD_X,
-            HUD_CARD_Y,
-            HUD_CARD_W,
-            HUD_CARD_H,
-            10.0,
-            Rgba::rgba(0x0B111E, 220),
-        );
-        self.painter.stroke_rounded_rect(
-            HUD_CARD_X,
-            HUD_CARD_Y,
-            HUD_CARD_W,
-            HUD_CARD_H,
-            10.0,
-            Rgba::rgba(0x94A3B8, 115),
-            StrokeStyle::solid(1.0),
-        );
-
-        // Row 1: Title & Desktop/Mobile threshold verdict
-        self.painter.draw_text(
-            "T6.0 Rust WebCanvas2D 压测",
-            20.0,
-            20.0,
-            TextStyle {
-                size_px: 13.0,
-                weight_bold: true,
-                color: Rgba::rgb(0xF8FAFC),
-                align: TextAlign::Left,
-                baseline: TextBaseline::Top,
-            },
-        );
-        let verdict_str = format!(
-            "电脑≤4ms:{} · 手机≤8ms:{}",
-            if pc_ok { "合格" } else { "超标" },
-            if mob_ok { "合格" } else { "超标" }
-        );
-        self.painter.draw_text(
-            &verdict_str,
-            HUD_CARD_X + HUD_CARD_W - 10.0,
-            21.0,
-            TextStyle {
-                size_px: 11.5,
-                weight_bold: true,
-                color: badge_color,
-                align: TextAlign::Right,
-                baseline: TextBaseline::Top,
-            },
-        );
-
-        // Row 2: Backing resolution, CSS size, effective vs raw DPR
-        let line_res = format!(
-            "分辨率: {}×{} px (CSS {:.0}×{:.0}) · DPR {:.2}x / 原生{:.2}x ({})",
-            viewport.backing_width,
-            viewport.backing_height,
-            viewport.css_width,
-            viewport.css_height,
-            viewport.dpr,
-            self.raw_dpr,
-            cap_mode,
-        );
-        self.painter.draw_text(
-            &line_res,
-            20.0,
-            41.0,
-            TextStyle {
-                size_px: 11.2,
-                weight_bold: false,
-                color: Rgba::rgb(0xCBD5E1),
-                align: TextAlign::Left,
-                baseline: TextBaseline::Top,
-            },
-        );
-
-        // Row 3: FPS & Draw ms rolling 300-frame distribution
-        let fps_draw_color = if fps_ok && mob_ok {
-            Rgba::rgb(0x38BDF8)
-        } else {
-            Rgba::rgb(0xFCA5A5)
-        };
-        let line_perf = format!(
-            "FPS {:5.1} | Draw avg {:.2} · P50 {:.2} · P95 {:.2} · P99 {:.2} · max {:.2} ms",
-            s.fps, s.draw_avg_ms, s.draw_p50_ms, s.draw_p95_ms, s.draw_p99_ms, s.draw_max_ms,
-        );
-        self.painter.draw_text(
-            &line_perf,
-            20.0,
-            59.0,
-            TextStyle {
-                size_px: 11.6,
-                weight_bold: true,
-                color: fps_draw_color,
-                align: TextAlign::Left,
-                baseline: TextBaseline::Top,
-            },
-        );
-
-        // Row 4: Busy scene entity counts
-        let line_entities = format!(
-            "同屏: 坦克{} · 子弹{} · 烟云{} · 火花{} · 雷{}/激{}/死光{} (tick {})",
-            c.tanks,
-            c.projectiles,
-            c.clouds,
-            c.sparks,
-            c.mines,
-            c.lasers,
-            c.death_rays,
-            self.harness.tick(),
-        );
-        self.painter.draw_text(
-            &line_entities,
-            20.0,
-            78.0,
-            TextStyle {
-                size_px: 11.2,
-                weight_bold: false,
-                color: Rgba::rgb(0xE2E8F0),
-                align: TextAlign::Left,
-                baseline: TextBaseline::Top,
-            },
-        );
-
-        // Row 5: WASM/Skin payload size & over-budget frame counts
-        let line_payload = format!(
-            "体积: WASM {:.0}KB + 贴图 {:.0}KB({}张) | 掉帧: draw>16.7ms {} · dt>25ms {}",
-            wasm_kb,
-            skin_kb,
-            self.skin_files_loaded,
-            self.stats.draw_over_16_7ms,
-            self.stats.raf_over_25ms,
-        );
-        self.painter.draw_text(
-            &line_payload,
-            20.0,
-            96.0,
-            TextStyle {
-                size_px: 11.0,
-                weight_bold: false,
-                color: Rgba::rgb(0xCBD5E1),
-                align: TextAlign::Left,
-                baseline: TextBaseline::Top,
-            },
-        );
-
-        // Row 6: 5-minute continuous stability tracker + progress bar
-        let line_5m = format!(
-            "5分钟稳定性: {:02}:{:02}/05:00 | 1m {} → 5m {} FPS | {}",
-            mm, ss, m1_label, m5_label, stab_text
-        );
-        self.painter.draw_text(
-            &line_5m,
-            20.0,
-            115.0,
-            TextStyle {
-                size_px: 11.2,
-                weight_bold: true,
-                color: stab_color,
-                align: TextAlign::Left,
-                baseline: TextBaseline::Top,
-            },
-        );
-
-        let bar_w = HUD_CARD_W - 20.0;
-        self.painter.fill_rounded_rect(
-            20.0,
-            136.0,
-            bar_w,
-            6.0,
-            3.0,
-            Rgba::rgba(0x334155, 210),
-        );
-        if progress > 0.0 {
-            self.painter.fill_rounded_rect(
-                20.0,
-                136.0,
-                (bar_w * progress).max(6.0),
-                6.0,
-                3.0,
-                stab_color,
-            );
+        let total_frames = self.stats.total_frames;
+        if total_frames <= 1
+            || total_frames.saturating_sub(self.telemetry_last_refresh_frame)
+                >= TELEMETRY_REFRESH_INTERVAL_FRAMES
+        {
+            self.telemetry_cache_epoch = self.telemetry_cache_epoch.wrapping_add(1);
+            self.telemetry_last_refresh_frame = total_frames;
         }
 
-        // Row 7: Touch/keyboard interactive action pills
-        let dpr_btn_label = format!("[D] 切换DPR({:.0}x)", self.max_dpr);
-        self.draw_action_pill(
-            BTN_DPR_X,
-            BTN_Y,
-            BTN_DPR_W,
-            BTN_H,
-            &dpr_btn_label,
-            Rgba::rgba(0x1E293B, 235),
-            Rgba::rgba(0x38BDF8, 175),
-            Rgba::rgb(0xE0F2FE),
-        );
-        self.draw_action_pill(
-            BTN_RST_X,
-            BTN_Y,
-            BTN_RST_W,
-            BTN_H,
-            "[R] 重置计时",
-            Rgba::rgba(0x1E293B, 235),
-            Rgba::rgba(0x94A3B8, 150),
-            Rgba::rgb(0xF1F5F9),
-        );
-        let (cpy_label, cpy_bg, cpy_border, cpy_fg) = if self.copy_flash_frames > 0 {
-            (
-                "✓ 已复制 JSON",
-                Rgba::rgba(0x14532D, 240),
-                Rgba::rgba(0x4ADE80, 220),
-                Rgba::rgb(0xDCFCE7),
-            )
-        } else {
-            (
-                "[C] 复制JSON报告",
-                Rgba::rgba(0x1E293B, 235),
-                Rgba::rgba(0xA78BFA, 175),
-                Rgba::rgb(0xEDE9FE),
-            )
+        let elapsed_sec = self.stats.elapsed_sec();
+        let completed_5m = elapsed_sec >= FIVE_MIN_TARGET_SEC;
+        let copy_flashing = self.copy_flash_frames > 0;
+
+        let mut content_hash = 0xcbf2_9ce4_8422_2325_u64;
+        content_hash = hash_mix_u64(content_hash, self.telemetry_cache_epoch);
+        content_hash = hash_mix_u64(content_hash, u64::from(viewport.backing_width));
+        content_hash = hash_mix_u64(content_hash, u64::from(viewport.backing_height));
+        content_hash = hash_mix_u64(content_hash, u64::from(viewport.dpr.to_bits()));
+        content_hash = hash_mix_u64(content_hash, u64::from(hud_scale.to_bits()));
+        content_hash = hash_mix_u64(content_hash, u64::from(self.raw_dpr.to_bits()));
+        content_hash = hash_mix_u64(content_hash, u64::from(self.max_dpr.to_bits()));
+        content_hash = hash_mix_u64(content_hash, u64::from(copy_flashing));
+        content_hash = hash_mix_u64(content_hash, u64::from(self.skin_files_loaded));
+        content_hash = hash_mix_u64(content_hash, u64::from(self.skin_bytes));
+        content_hash = hash_mix_u64(content_hash, u64::from(self.wasm_bytes));
+        content_hash = hash_mix_u64(content_hash, u64::from(completed_5m));
+
+        let pad = HUD_LAYER_PAD;
+        let local_w = HUD_CARD_W + pad * 2.0;
+        let local_h = HUD_CARD_H + pad * 2.0;
+        let layer_w = (local_w * hud_scale).ceil().max(1.0) as u32;
+        let layer_h = (local_h * hud_scale).ceil().max(1.0) as u32;
+        let dst_x = ((HUD_CARD_X - pad) * hud_scale).round();
+        let dst_y = ((HUD_CARD_Y - pad) * hud_scale).round();
+
+        let s = self.stats.cached_summary;
+        let c = self.last_counts;
+        let tick = self.harness.tick();
+        let max_dpr = self.max_dpr;
+        let raw_dpr = self.raw_dpr;
+        let wasm_bytes = self.wasm_bytes;
+        let skin_bytes = self.skin_bytes;
+        let skin_files_loaded = self.skin_files_loaded;
+        let draw_over_16_7ms = self.stats.draw_over_16_7ms;
+        let raf_over_25ms = self.stats.raf_over_25ms;
+        let m1_fps = self.stats.minute_buckets[0].avg_fps();
+        let m5_fps = self.stats.minute_buckets[4].avg_fps();
+        let five_min_ok = self.stats.five_min_no_drop_pass();
+
+        let key = LayerKey {
+            slot: TELEMETRY_LAYER_SLOT,
+            content_hash,
+            width: layer_w,
+            height: layer_h,
         };
-        self.draw_action_pill(
-            BTN_CPY_X, BTN_Y, BTN_CPY_W, BTN_H, cpy_label, cpy_bg, cpy_border, cpy_fg,
-        );
 
-        self.painter.restore();
-    }
+        self.painter.draw_cached_layer(key, dst_x, dst_y, &mut |layer| {
+            let verdict = evaluate_verdict(&s, five_min_ok);
+            let pc_ok = verdict.desktop_draw_le_4ms_pass;
+            let mob_ok = verdict.mobile_draw_le_8ms_pass;
+            let fps_ok = verdict.fps_60_pass;
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_action_pill(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        label: &str,
-        bg: Rgba,
-        border: Rgba,
-        fg: Rgba,
-    ) {
-        self.painter.fill_rounded_rect(x, y, w, h, 6.0, bg);
-        self.painter
-            .stroke_rounded_rect(x, y, w, h, 6.0, border, StrokeStyle::solid(1.0));
-        self.painter.draw_text(
-            label,
-            x + 0.5 * w,
-            y + 0.5 * h,
-            TextStyle {
-                size_px: 11.2,
-                weight_bold: true,
-                color: fg,
-                align: TextAlign::Center,
-                baseline: TextBaseline::Middle,
-            },
-        );
+            let badge_color = if (verdict.fps_120_pass && pc_ok) || (pc_ok && fps_ok) {
+                Rgba::rgb(0x4ADE80)
+            } else if mob_ok && fps_ok {
+                Rgba::rgb(0xFACC15)
+            } else {
+                Rgba::rgb(0xF87171)
+            };
+
+            let total_secs = elapsed_sec.floor() as u64;
+            let mm = total_secs / 60;
+            let ss = total_secs % 60;
+            let progress = ((elapsed_sec / FIVE_MIN_TARGET_SEC).clamp(0.0, 1.0)) as f32;
+
+            let m1_label = if m1_fps > 0.0 {
+                format!("{m1_fps:.1}")
+            } else {
+                String::from("--")
+            };
+            let m5_label = if m5_fps > 0.0 {
+                format!("{m5_fps:.1}")
+            } else {
+                String::from("--")
+            };
+            let (stab_text, stab_color) = if !completed_5m {
+                (
+                    format!("进行中 {:.0}%", progress * 100.0),
+                    Rgba::rgb(0x38BDF8),
+                )
+            } else if five_min_ok {
+                (String::from("5m合格 PASS"), Rgba::rgb(0x4ADE80))
+            } else {
+                (String::from("5m掉帧 FAIL"), Rgba::rgb(0xF87171))
+            };
+
+            let cap_mode = if (max_dpr - DPR_CAP_MOBILE_DEFAULT).abs() < 0.05 {
+                "2.0x省电"
+            } else {
+                "4.0x原生"
+            };
+
+            let wasm_kb = f64::from(wasm_bytes) / 1024.0;
+            let skin_kb = f64::from(skin_bytes) / 1024.0;
+
+            layer.set_transform(
+                Affine2d::scale(hud_scale, hud_scale)
+                    .pre_concat(Affine2d::translate(pad - HUD_CARD_X, pad - HUD_CARD_Y)),
+            );
+
+            // Frosted dark high-contrast panel backdrop
+            layer.fill_rounded_rect(
+                HUD_CARD_X,
+                HUD_CARD_Y,
+                HUD_CARD_W,
+                HUD_CARD_H,
+                10.0,
+                Rgba::rgba(0x0B111E, 220),
+            );
+            layer.stroke_rounded_rect(
+                HUD_CARD_X,
+                HUD_CARD_Y,
+                HUD_CARD_W,
+                HUD_CARD_H,
+                10.0,
+                Rgba::rgba(0x94A3B8, 115),
+                StrokeStyle::solid(1.0),
+            );
+
+            // Row 1: Title & 120Hz / Desktop / Mobile threshold verdict
+            layer.draw_text(
+                "T6.0 Rust WebCanvas2D 压测",
+                20.0,
+                20.0,
+                TextStyle {
+                    size_px: 13.0,
+                    weight_bold: true,
+                    color: Rgba::rgb(0xF8FAFC),
+                    align: TextAlign::Left,
+                    baseline: TextBaseline::Top,
+                },
+            );
+            let hz_tag = if verdict.full_120hz_budget_pass {
+                "120Hz达标"
+            } else if verdict.fps_120_pass {
+                "120Hz"
+            } else if verdict.fps_60_pass {
+                "60Hz"
+            } else {
+                "低帧"
+            };
+            let verdict_str = format!(
+                "{hz_tag} · 电脑≤4ms:{} · 手机≤8ms:{}",
+                if pc_ok { "合格" } else { "超标" },
+                if mob_ok { "合格" } else { "超标" }
+            );
+            layer.draw_text(
+                &verdict_str,
+                HUD_CARD_X + HUD_CARD_W - 10.0,
+                21.0,
+                TextStyle {
+                    size_px: 11.5,
+                    weight_bold: true,
+                    color: badge_color,
+                    align: TextAlign::Right,
+                    baseline: TextBaseline::Top,
+                },
+            );
+
+            // Row 2: Backing resolution, CSS size, effective vs raw DPR
+            let line_res = format!(
+                "分辨率: {}×{} px (CSS {:.0}×{:.0}) · DPR {:.2}x / 原生{:.2}x ({})",
+                viewport.backing_width,
+                viewport.backing_height,
+                viewport.css_width,
+                viewport.css_height,
+                viewport.dpr,
+                raw_dpr,
+                cap_mode,
+            );
+            layer.draw_text(
+                &line_res,
+                20.0,
+                41.0,
+                TextStyle {
+                    size_px: 11.2,
+                    weight_bold: false,
+                    color: Rgba::rgb(0xCBD5E1),
+                    align: TextAlign::Left,
+                    baseline: TextBaseline::Top,
+                },
+            );
+
+            // Row 3: FPS & Draw ms rolling 300-frame distribution
+            let fps_draw_color = if fps_ok && mob_ok {
+                Rgba::rgb(0x38BDF8)
+            } else {
+                Rgba::rgb(0xFCA5A5)
+            };
+            let line_perf = format!(
+                "FPS {:5.1} | Draw avg {:.2} · P50 {:.2} · P95 {:.2} · P99 {:.2} · max {:.2} ms",
+                s.fps, s.draw_avg_ms, s.draw_p50_ms, s.draw_p95_ms, s.draw_p99_ms, s.draw_max_ms,
+            );
+            layer.draw_text(
+                &line_perf,
+                20.0,
+                59.0,
+                TextStyle {
+                    size_px: 11.6,
+                    weight_bold: true,
+                    color: fps_draw_color,
+                    align: TextAlign::Left,
+                    baseline: TextBaseline::Top,
+                },
+            );
+
+            // Row 4: Busy scene entity counts
+            let line_entities = format!(
+                "同屏: 坦克{} · 子弹{} · 烟云{} · 火花{} · 雷{}/激{}/死光{} (tick {})",
+                c.tanks, c.projectiles, c.clouds, c.sparks, c.mines, c.lasers, c.death_rays, tick,
+            );
+            layer.draw_text(
+                &line_entities,
+                20.0,
+                78.0,
+                TextStyle {
+                    size_px: 11.2,
+                    weight_bold: false,
+                    color: Rgba::rgb(0xE2E8F0),
+                    align: TextAlign::Left,
+                    baseline: TextBaseline::Top,
+                },
+            );
+
+            // Row 5: WASM/Skin payload size & over-budget frame counts
+            let line_payload = format!(
+                "体积: WASM {:.0}KB + 贴图 {:.0}KB({}张) | 掉帧: draw>16.7ms {} · dt>25ms {}",
+                wasm_kb, skin_kb, skin_files_loaded, draw_over_16_7ms, raf_over_25ms,
+            );
+            layer.draw_text(
+                &line_payload,
+                20.0,
+                96.0,
+                TextStyle {
+                    size_px: 11.0,
+                    weight_bold: false,
+                    color: Rgba::rgb(0xCBD5E1),
+                    align: TextAlign::Left,
+                    baseline: TextBaseline::Top,
+                },
+            );
+
+            // Row 6: 5-minute continuous stability tracker + progress bar
+            let line_5m = format!(
+                "5分钟稳定性: {:02}:{:02}/05:00 | 1m {} → 5m {} FPS | {}",
+                mm, ss, m1_label, m5_label, stab_text
+            );
+            layer.draw_text(
+                &line_5m,
+                20.0,
+                115.0,
+                TextStyle {
+                    size_px: 11.2,
+                    weight_bold: true,
+                    color: stab_color,
+                    align: TextAlign::Left,
+                    baseline: TextBaseline::Top,
+                },
+            );
+
+            let bar_w = HUD_CARD_W - 20.0;
+            layer.fill_rounded_rect(20.0, 136.0, bar_w, 6.0, 3.0, Rgba::rgba(0x334155, 210));
+            if progress > 0.0 {
+                layer.fill_rounded_rect(
+                    20.0,
+                    136.0,
+                    (bar_w * progress).max(6.0),
+                    6.0,
+                    3.0,
+                    stab_color,
+                );
+            }
+
+            // Row 7: Touch/keyboard interactive action pills
+            let dpr_btn_label = format!("[D] 切换DPR({:.0}x)", max_dpr);
+            draw_action_pill(
+                layer,
+                BTN_DPR_X,
+                BTN_Y,
+                BTN_DPR_W,
+                BTN_H,
+                &dpr_btn_label,
+                Rgba::rgba(0x1E293B, 235),
+                Rgba::rgba(0x38BDF8, 175),
+                Rgba::rgb(0xE0F2FE),
+            );
+            draw_action_pill(
+                layer,
+                BTN_RST_X,
+                BTN_Y,
+                BTN_RST_W,
+                BTN_H,
+                "[R] 重置计时",
+                Rgba::rgba(0x1E293B, 235),
+                Rgba::rgba(0x94A3B8, 150),
+                Rgba::rgb(0xF1F5F9),
+            );
+            let (cpy_label, cpy_bg, cpy_border, cpy_fg) = if copy_flashing {
+                (
+                    "✓ 已复制 JSON",
+                    Rgba::rgba(0x14532D, 240),
+                    Rgba::rgba(0x4ADE80, 220),
+                    Rgba::rgb(0xDCFCE7),
+                )
+            } else {
+                (
+                    "[C] 复制JSON报告",
+                    Rgba::rgba(0x1E293B, 235),
+                    Rgba::rgba(0xA78BFA, 175),
+                    Rgba::rgb(0xEDE9FE),
+                )
+            };
+            draw_action_pill(
+                layer, BTN_CPY_X, BTN_Y, BTN_CPY_W, BTN_H, cpy_label, cpy_bg, cpy_border, cpy_fg,
+            );
+        });
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_action_pill(
+    layer: &mut dyn Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: &str,
+    bg: Rgba,
+    border: Rgba,
+    fg: Rgba,
+) {
+    layer.fill_rounded_rect(x, y, w, h, 6.0, bg);
+    layer.stroke_rounded_rect(x, y, w, h, 6.0, border, StrokeStyle::solid(1.0));
+    layer.draw_text(
+        label,
+        x + 0.5 * w,
+        y + 0.5 * h,
+        TextStyle {
+            size_px: 11.2,
+            weight_bold: true,
+            color: fg,
+            align: TextAlign::Center,
+            baseline: TextBaseline::Middle,
+        },
+    );
 }
 
 #[cfg(test)]
@@ -1124,5 +1222,40 @@ mod tests {
     fn paths_json_escapes_valid_array() {
         let json = build_paths_json(&["tank/hull.png", "effects/spark\"1.png"]);
         assert_eq!(json, "[\"tank/hull.png\",\"effects/spark\\\"1.png\"]");
+    }
+
+    #[test]
+    fn evaluate_verdict_checks_60hz_and_120hz_budgets() {
+        let mut stats = BenchStats::new();
+        stats.record_frame(2.4, None);
+        for i in 0..300 {
+            let draw = if i % 15 == 0 { 5.8 } else { 2.4 };
+            stats.record_frame(draw, Some(1000.0 / 120.0));
+        }
+        let rolling = stats.compute_rolling_summary();
+        let v120 = evaluate_verdict(&rolling, false);
+        assert!(v120.fps_60_pass);
+        assert!(v120.fps_120_pass);
+        assert!(v120.desktop_draw_le_4ms_pass);
+        assert!(!v120.desktop_p95_le_4ms_pass);
+        assert!(v120.mobile_draw_le_8ms_pass);
+        assert!(v120.mobile_p95_le_8ms_pass);
+        assert!(v120.full_120hz_budget_pass);
+        assert!(!v120.five_min_no_drop_pass);
+
+        let over_p95 = RollingSummary {
+            sample_count: 300,
+            fps: 118.5,
+            raf_avg_ms: 8.44,
+            draw_avg_ms: 3.5,
+            draw_p50_ms: 3.1,
+            draw_p95_ms: 6.9,
+            draw_p99_ms: 7.4,
+            draw_max_ms: 8.1,
+        };
+        let v_over = evaluate_verdict(&over_p95, true);
+        assert!(v_over.fps_120_pass);
+        assert!(!v_over.full_120hz_budget_pass);
+        assert!(v_over.five_min_no_drop_pass);
     }
 }

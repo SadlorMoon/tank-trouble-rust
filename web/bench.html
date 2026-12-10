@@ -193,10 +193,22 @@
           }
           app.on_visibility_hidden();
         } else if (rafId === 0) {
+          requestScreenWakeLock();
           app.on_visibility_hidden();
           rafId = window.requestAnimationFrame(tickFrame);
         }
       });
+
+      let wakeLockSentinel = null;
+      async function requestScreenWakeLock() {
+        try {
+          if ('wakeLock' in navigator && !document.hidden) {
+            wakeLockSentinel = await navigator.wakeLock.request('screen');
+          }
+        } catch (_) {}
+      }
+      requestScreenWakeLock();
+      window.addEventListener('pointerdown', requestScreenWakeLock, { passive: true });
 
       rafId = window.requestAnimationFrame(tickFrame);
     }

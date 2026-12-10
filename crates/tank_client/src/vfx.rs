@@ -58,7 +58,7 @@ const SHIELD_TEX_RADIUS: f32 = 46.0;
 
 /// Allocates unique procedural VFX `SpriteId`s in `0x8000_0000..=0xFFFF_FFFE`
 /// (disjoint from `assets::Skin` which uses `1..0x7FFF_FFFF`).
-fn next_vfx_sprite_id() -> SpriteId {
+pub(crate) fn next_vfx_sprite_id() -> SpriteId {
     static NEXT: AtomicU32 = AtomicU32::new(0x8000_0000);
     loop {
         let cur = NEXT.load(Ordering::Relaxed);
@@ -750,13 +750,79 @@ impl Spark {
     }
 }
 
+const TRACK_ALPHA_BUCKETS: [u8; 6] = [8, 15, 23, 31, 39, 46];
+const CLOUD_ALPHA_BUCKET_COUNT: usize = 20;
+const SPARK_TAIL_ALPHAS: [u8; 3] = [18, 36, 56];
+const SPARK_BODY_ALPHAS: [u8; 4] = [64, 128, 192, 242];
+const DEBRIS_ALPHAS: [u8; 4] = [64, 128, 192, 255];
+
+struct PathBatchEntry<K> {
+    key: K,
+    cmds: Vec<PathCmd>,
+}
+
+struct PathBatchPool<K> {
+    entries: Vec<PathBatchEntry<K>>,
+    active_len: usize,
+}
+
+impl<K: Copy + Eq> PathBatchPool<K> {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            active_len: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        for entry in &mut self.entries[..self.active_len] {
+            entry.cmds.clear();
+        }
+        self.active_len = 0;
+    }
+
+    fn bucket_mut(&mut self, key: K) -> &mut Vec<PathCmd> {
+        if let Some(pos) = self.entries[..self.active_len]
+            .iter()
+            .position(|entry| entry.key == key)
+        {
+            return &mut self.entries[pos].cmds;
+        }
+        let idx = self.active_len;
+        if idx < self.entries.len() {
+            self.entries[idx].key = key;
+            self.entries[idx].cmds.clear();
+        } else {
+            self.entries.push(PathBatchEntry {
+                key,
+                cmds: Vec::with_capacity(64),
+            });
+        }
+        self.active_len += 1;
+        &mut self.entries[idx].cmds
+    }
+
+    fn active_entries(&self) -> &[PathBatchEntry<K>] {
+        &self.entries[..self.active_len]
+    }
+}
+
 pub struct Vfx {
     previous: Option<RenderSnapshot>,
+    vfx_step_serial: u64,
     track_marks: Vec<TrackMark>,
+    track_cache_key: Option<(u64, u64, u64)>,
+    track_path_buckets: [Vec<PathCmd>; 6],
     clouds: Vec<Cloud>,
+    cloud_buckets: [Vec<(SpriteId, f32, f32, f32)>; CLOUD_ALPHA_BUCKET_COUNT],
+    checked_cloud_ids: Vec<SpriteId>,
     debris: Vec<Debris>,
     flashes: Vec<Flash>,
     sparks: Vec<Spark>,
+    spark_tail_batches: PathBatchPool<(u32, u8)>,
+    spark_body_batches: PathBatchPool<(u32, u8)>,
+    debris_fill_batches: PathBatchPool<(u32, u8)>,
+    debris_stroke_buckets: [Vec<PathCmd>; 4],
     mine_blink_started: Vec<Option<u64>>,
     last_shots: Vec<Option<(WeaponKind, u64)>>,
     rng: SplitMix64,
@@ -781,11 +847,20 @@ impl Vfx {
     pub fn new() -> Self {
         Self {
             previous: None,
+            vfx_step_serial: 1,
             track_marks: Vec::new(),
+            track_cache_key: None,
+            track_path_buckets: std::array::from_fn(|_| Vec::new()),
             clouds: Vec::new(),
+            cloud_buckets: std::array::from_fn(|_| Vec::new()),
+            checked_cloud_ids: Vec::with_capacity(16),
             debris: Vec::new(),
             flashes: Vec::new(),
             sparks: Vec::new(),
+            spark_tail_batches: PathBatchPool::new(),
+            spark_body_batches: PathBatchPool::new(),
+            debris_fill_batches: PathBatchPool::new(),
+            debris_stroke_buckets: std::array::from_fn(|_| Vec::new()),
             mine_blink_started: Vec::new(),
             last_shots: Vec::new(),
             rng: SplitMix64::new(0x4399),
@@ -859,10 +934,15 @@ impl Vfx {
             return;
         }
         let previous = self.previous.take();
+        self.vfx_step_serial = self.vfx_step_serial.wrapping_add(1);
         let Some(previous) = previous.filter(|old| {
             old.round_number() == snapshot.round_number() && old.tick() <= snapshot.tick()
         }) else {
             self.track_marks.clear();
+            self.track_cache_key = None;
+            for bucket in &mut self.track_path_buckets {
+                bucket.clear();
+            }
             self.clouds.clear();
             self.debris.clear();
             self.flashes.clear();
@@ -1756,25 +1836,48 @@ impl Vfx {
 
     // --- Drawing routines over `Painter` (caller sets `world_xf` on `painter` beforehand) ---
 
-    pub fn draw_track_marks(&self, painter: &mut dyn Painter, origin: Point) {
-        for mark in &self.track_marks {
-            let life = 1.0 - f32::from(mark.age) / f32::from(mark.lifetime.max(1));
-            let alpha = (46.0 * life * life).round() as u8;
-            if alpha <= 2 {
-                continue;
+    pub fn draw_track_marks(&mut self, painter: &mut dyn Painter, origin: Point) {
+        if self.track_marks.is_empty() {
+            return;
+        }
+        let cache_key = (self.vfx_step_serial, origin.x.to_bits(), origin.y.to_bits());
+        if self.track_cache_key != Some(cache_key) {
+            for bucket in &mut self.track_path_buckets {
+                bucket.clear();
             }
-            let center = translated(mark.position, origin);
-            let corners = [
-                (-1.25, -0.85),
-                (1.25, -0.85),
-                (1.25, 0.85),
-                (-1.25, 0.85),
-            ]
-            .map(|(x, y)| {
-                let p = local(center, mark.angle_deg, mark.unit, x, y);
-                (p.x as f32, p.y as f32)
-            });
-            painter.fill_polygon(&corners, Rgba::rgba(0x888888, alpha));
+            for mark in &self.track_marks {
+                let life = 1.0 - f32::from(mark.age) / f32::from(mark.lifetime.max(1));
+                let alpha = (46.0 * life * life).round() as u8;
+                if alpha <= 3 {
+                    continue;
+                }
+                let tier = ((usize::from(alpha).saturating_sub(4)) * 6 / 43).min(5);
+                let cx = mark.position.x + origin.x;
+                let cy = mark.position.y + origin.y;
+                let (sin, cos) = mark.angle_deg.to_radians().sin_cos();
+                let u = mark.unit;
+                let dx_x = cos * 1.25 * u;
+                let dx_y = sin * 1.25 * u;
+                let dy_x = -sin * 0.85 * u;
+                let dy_y = cos * 0.85 * u;
+                let p0 = ((cx - dx_x - dy_x) as f32, (cy - dx_y - dy_y) as f32);
+                let p1 = ((cx + dx_x - dy_x) as f32, (cy + dx_y - dy_y) as f32);
+                let p2 = ((cx + dx_x + dy_x) as f32, (cy + dx_y + dy_y) as f32);
+                let p3 = ((cx - dx_x + dy_x) as f32, (cy - dx_y + dy_y) as f32);
+                let cmds = &mut self.track_path_buckets[tier];
+                cmds.push(PathCmd::MoveTo(p0.0, p0.1));
+                cmds.push(PathCmd::LineTo(p1.0, p1.1));
+                cmds.push(PathCmd::LineTo(p2.0, p2.1));
+                cmds.push(PathCmd::LineTo(p3.0, p3.1));
+                cmds.push(PathCmd::Close);
+            }
+            self.track_cache_key = Some(cache_key);
+        }
+
+        for (bucket, &alpha) in self.track_path_buckets.iter().zip(&TRACK_ALPHA_BUCKETS) {
+            if !bucket.is_empty() {
+                painter.fill_path(bucket, Rgba::rgba(0x888888, alpha));
+            }
         }
     }
 
@@ -1786,12 +1889,16 @@ impl Vfx {
         snapshot: &RenderSnapshot,
         laika: bool,
     ) {
+        self.checked_cloud_ids.clear();
+        for bucket in &mut self.cloud_buckets {
+            bucket.clear();
+        }
         for c in &self.clouds {
             if c.style.ground != ground {
                 continue;
             }
             let alpha_u8 = opacity(c.alpha);
-            if alpha_u8 <= 1 || c.radius <= 0.0 {
+            if alpha_u8 < 4 || c.radius <= 0.0 {
                 continue;
             }
             let center = translated(c.position, origin);
@@ -1803,13 +1910,33 @@ impl Vfx {
                 .cloud_sprites
                 .entry(key)
                 .or_insert_with(|| bake_cloud_sprite(key.0, key.1));
-            sprite.draw(
-                painter,
-                center.x as f32,
-                center.y as f32,
-                c.radius as f32,
-                f32::from(alpha_u8) / 255.0,
-            );
+            if !self.checked_cloud_ids.contains(&sprite.id) {
+                self.checked_cloud_ids.push(sprite.id);
+                if !painter.has_sprite(sprite.id) {
+                    painter.register_sprite(sprite.id, &sprite.bitmap);
+                }
+            }
+            let half = c.radius as f32 * sprite.pad_ratio;
+            let size = half * 2.0;
+            let bucket_idx = ((usize::from(alpha_u8) * CLOUD_ALPHA_BUCKET_COUNT) / 256)
+                .min(CLOUD_ALPHA_BUCKET_COUNT - 1);
+            self.cloud_buckets[bucket_idx].push((
+                sprite.id,
+                center.x as f32 - half,
+                center.y as f32 - half,
+                size,
+            ));
+        }
+
+        for (bucket_idx, bucket) in self.cloud_buckets.iter_mut().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            let bucket_alpha = (bucket_idx + 1) as f32 / (CLOUD_ALPHA_BUCKET_COUNT as f32);
+            for &(id, dst_x, dst_y, size) in bucket.iter() {
+                painter.draw_sprite(id, dst_x, dst_y, size, size, bucket_alpha);
+            }
+            bucket.clear();
         }
     }
 
@@ -1823,62 +1950,166 @@ impl Vfx {
     ) {
         self.draw_clouds(painter, origin, false, snapshot, laika);
 
-        for spark in &self.sparks {
-            let center = translated(spark.position, origin);
-            let life = 1.0 - f64::from(spark.age) / f64::from(spark.lifetime.max(1));
-            let radius = spark.radius * (0.45 + life * 0.55);
-            let (rgb, alpha) = match spark.color {
-                SparkColor::Team(owner) => (
-                    TankColors::player_for_snapshot(owner, snapshot, laika).turret,
-                    118.0,
-                ),
-                SparkColor::Charcoal => (0x19181B, 118.0),
-                SparkColor::WallChip => (0x4D4D4D, 235.0),
-                SparkColor::Ember => (0xE7953A, 192.0),
-            };
-            let angle = spark.velocity.y.atan2(spark.velocity.x).to_degrees();
-            let points = [(1.27, 0.0), (0.0, 0.85), (-1.04, 0.0), (0.0, -0.72)].map(|(x, y)| {
-                let p = local(center, angle, radius, x, y);
-                (p.x as f32, p.y as f32)
-            });
-            let tail_alpha = (alpha * life * 0.22) as u8;
-            if tail_alpha >= 4 {
-                let tail = translated(center, scaled(spark.velocity, -0.56));
-                painter.stroke_line(
-                    tail.x as f32,
-                    tail.y as f32,
-                    center.x as f32,
-                    center.y as f32,
-                    Rgba::rgba(rgb, tail_alpha),
-                    StrokeStyle {
-                        width: radius as f32,
-                        cap: LineCapStyle::Butt,
-                        join: LineJoinStyle::Miter,
-                    },
-                );
+        if !self.sparks.is_empty() {
+            self.spark_tail_batches.reset();
+            self.spark_body_batches.reset();
+
+            for spark in &self.sparks {
+                let cx = spark.position.x + origin.x;
+                let cy = spark.position.y + origin.y;
+                let life = 1.0 - f64::from(spark.age) / f64::from(spark.lifetime.max(1));
+                let radius = spark.radius * (0.45 + life * 0.55);
+                if radius <= 0.0 {
+                    continue;
+                }
+                let (rgb, alpha) = match spark.color {
+                    SparkColor::Team(owner) => (
+                        TankColors::player_for_snapshot(owner, snapshot, laika).turret,
+                        118.0,
+                    ),
+                    SparkColor::Charcoal => (0x19181B, 118.0),
+                    SparkColor::WallChip => (0x4D4D4D, 235.0),
+                    SparkColor::Ember => (0xE7953A, 192.0),
+                };
+
+                let tail_alpha = (alpha * life * 0.22) as u8;
+                if tail_alpha >= 6 {
+                    let tx = cx - spark.velocity.x * 0.56;
+                    let ty = cy - spark.velocity.y * 0.56;
+                    if (tx - cx).abs() > 1e-4 || (ty - cy).abs() > 1e-4 {
+                        let q_tail = if tail_alpha <= 24 {
+                            SPARK_TAIL_ALPHAS[0]
+                        } else if tail_alpha <= 44 {
+                            SPARK_TAIL_ALPHAS[1]
+                        } else {
+                            SPARK_TAIL_ALPHAS[2]
+                        };
+                        let cmds = self.spark_tail_batches.bucket_mut((rgb, q_tail));
+                        cmds.push(PathCmd::MoveTo(tx as f32, ty as f32));
+                        cmds.push(PathCmd::LineTo(cx as f32, cy as f32));
+                    }
+                }
+
+                let body_alpha = (alpha * life.sqrt()) as u8;
+                if body_alpha >= 4 {
+                    let q_body = if body_alpha <= 95 {
+                        SPARK_BODY_ALPHAS[0]
+                    } else if body_alpha <= 159 {
+                        SPARK_BODY_ALPHAS[1]
+                    } else if body_alpha <= 217 {
+                        SPARK_BODY_ALPHAS[2]
+                    } else {
+                        SPARK_BODY_ALPHAS[3]
+                    };
+                    let v_len = spark.velocity.x.hypot(spark.velocity.y);
+                    let (sin, cos) = if v_len > 1e-9 {
+                        (spark.velocity.y / v_len, spark.velocity.x / v_len)
+                    } else {
+                        (0.0, 1.0)
+                    };
+                    let p0 = (
+                        (cx + radius * cos * 1.27) as f32,
+                        (cy + radius * sin * 1.27) as f32,
+                    );
+                    let p1 = (
+                        (cx - radius * sin * 0.85) as f32,
+                        (cy + radius * cos * 0.85) as f32,
+                    );
+                    let p2 = (
+                        (cx - radius * cos * 1.04) as f32,
+                        (cy - radius * sin * 1.04) as f32,
+                    );
+                    let p3 = (
+                        (cx + radius * sin * 0.72) as f32,
+                        (cy - radius * cos * 0.72) as f32,
+                    );
+                    let cmds = self.spark_body_batches.bucket_mut((rgb, q_body));
+                    cmds.push(PathCmd::MoveTo(p0.0, p0.1));
+                    cmds.push(PathCmd::LineTo(p1.0, p1.1));
+                    cmds.push(PathCmd::LineTo(p2.0, p2.1));
+                    cmds.push(PathCmd::LineTo(p3.0, p3.1));
+                    cmds.push(PathCmd::Close);
+                }
             }
-            painter.fill_polygon(&points, Rgba::rgba(rgb, (alpha * life.sqrt()) as u8));
+
+            let tail_stroke = StrokeStyle {
+                width: (0.95 * unit).max(0.75) as f32,
+                cap: LineCapStyle::Butt,
+                join: LineJoinStyle::Miter,
+            };
+            for entry in self.spark_tail_batches.active_entries() {
+                if !entry.cmds.is_empty() {
+                    let (rgb, a) = entry.key;
+                    painter.stroke_path(&entry.cmds, Rgba::rgba(rgb, a), tail_stroke);
+                }
+            }
+            for entry in self.spark_body_batches.active_entries() {
+                if !entry.cmds.is_empty() {
+                    let (rgb, a) = entry.key;
+                    painter.fill_path(&entry.cmds, Rgba::rgba(rgb, a));
+                }
+            }
         }
 
-        for fragment in &self.debris {
-            let center = translated(fragment.position, origin);
-            let points = fragment.corners.map(|p| {
-                let pt = local(center, fragment.angle, unit, p.x, p.y);
-                (pt.x as f32, pt.y as f32)
-            });
-            let rgb = TankColors::player_for_snapshot(fragment.owner, snapshot, laika)
-                .debris(fragment.track);
-            let alpha = opacity(fragment.alpha);
-            if alpha == 0 {
-                continue;
+        if !self.debris.is_empty() {
+            self.debris_fill_batches.reset();
+            for bucket in &mut self.debris_stroke_buckets {
+                bucket.clear();
             }
-            painter.fill_polygon(&points, Rgba::rgba(rgb, alpha));
-            painter.stroke_polyline(
-                &points,
-                true,
-                Rgba::rgba(BLACK, alpha),
-                StrokeStyle::round((0.95 * unit).max(0.8) as f32),
-            );
+            for fragment in &self.debris {
+                let alpha = opacity(fragment.alpha);
+                if alpha == 0 {
+                    continue;
+                }
+                let tier = if alpha <= 95 {
+                    0
+                } else if alpha <= 159 {
+                    1
+                } else if alpha <= 223 {
+                    2
+                } else {
+                    3
+                };
+                let q_alpha = DEBRIS_ALPHAS[tier];
+                let cx = fragment.position.x + origin.x;
+                let cy = fragment.position.y + origin.y;
+                let (sin, cos) = fragment.angle.to_radians().sin_cos();
+                let pts = fragment.corners.map(|p| {
+                    (
+                        (cx + unit * (cos * p.x - sin * p.y)) as f32,
+                        (cy + unit * (sin * p.x + cos * p.y)) as f32,
+                    )
+                });
+                let rgb = TankColors::player_for_snapshot(fragment.owner, snapshot, laika)
+                    .debris(fragment.track);
+
+                let fill_cmds = self.debris_fill_batches.bucket_mut((rgb, q_alpha));
+                fill_cmds.push(PathCmd::MoveTo(pts[0].0, pts[0].1));
+                fill_cmds.push(PathCmd::LineTo(pts[1].0, pts[1].1));
+                fill_cmds.push(PathCmd::LineTo(pts[2].0, pts[2].1));
+                fill_cmds.push(PathCmd::LineTo(pts[3].0, pts[3].1));
+                fill_cmds.push(PathCmd::Close);
+
+                let stroke_cmds = &mut self.debris_stroke_buckets[tier];
+                stroke_cmds.push(PathCmd::MoveTo(pts[0].0, pts[0].1));
+                stroke_cmds.push(PathCmd::LineTo(pts[1].0, pts[1].1));
+                stroke_cmds.push(PathCmd::LineTo(pts[2].0, pts[2].1));
+                stroke_cmds.push(PathCmd::LineTo(pts[3].0, pts[3].1));
+                stroke_cmds.push(PathCmd::Close);
+            }
+
+            for entry in self.debris_fill_batches.active_entries() {
+                if !entry.cmds.is_empty() {
+                    let (rgb, a) = entry.key;
+                    painter.fill_path(&entry.cmds, Rgba::rgba(rgb, a));
+                }
+            }
+            let debris_stroke = StrokeStyle::round((0.95 * unit).max(0.8) as f32);
+            for (cmds, &a) in self.debris_stroke_buckets.iter().zip(&DEBRIS_ALPHAS) {
+                if !cmds.is_empty() {
+                    painter.stroke_path(cmds, Rgba::rgba(BLACK, a), debris_stroke);
+                }
+            }
         }
 
         for flash in &self.flashes {
@@ -2796,5 +3027,213 @@ mod tests {
         assert_eq!(vfx.cloud_count(), 0);
         assert_eq!(vfx.debris_count(), 0);
         assert_eq!(vfx.screen_offset(2.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn batched_track_marks_clouds_and_particles_cap_draw_calls_and_alpha_switches() {
+        use std::collections::HashSet;
+        use crate::painter::{Affine2d, GradientStop, LayerKey, TextStyle};
+
+        #[derive(Default)]
+        struct BatchSpyPainter {
+            sprites: HashSet<SpriteId>,
+            fill_path_calls: usize,
+            stroke_path_calls: usize,
+            fill_polygon_calls: usize,
+            stroke_line_calls: usize,
+            alpha_switches: usize,
+            last_alpha: Option<u32>,
+        }
+
+        impl BatchSpyPainter {
+            fn clear_counters(&mut self) {
+                self.fill_path_calls = 0;
+                self.stroke_path_calls = 0;
+                self.fill_polygon_calls = 0;
+                self.stroke_line_calls = 0;
+                self.alpha_switches = 0;
+                self.last_alpha = None;
+            }
+        }
+
+        impl Painter for BatchSpyPainter {
+            fn size_px(&self) -> (u32, u32) {
+                (1384, 960)
+            }
+            fn clear(&mut self, _color: Rgba) {}
+            fn save(&mut self) {}
+            fn restore(&mut self) {}
+            fn set_transform(&mut self, _xf: Affine2d) {}
+            fn clip_rect(&mut self, _x: f32, _y: f32, _w: f32, _h: f32) {}
+            fn fill_rect(&mut self, _x: f32, _y: f32, _w: f32, _h: f32, _color: Rgba) {}
+            fn stroke_rect(
+                &mut self,
+                _x: f32,
+                _y: f32,
+                _w: f32,
+                _h: f32,
+                _color: Rgba,
+                _stroke: StrokeStyle,
+            ) {
+            }
+            fn fill_rounded_rect(
+                &mut self,
+                _x: f32,
+                _y: f32,
+                _w: f32,
+                _h: f32,
+                _radius: f32,
+                _color: Rgba,
+            ) {
+            }
+            fn stroke_rounded_rect(
+                &mut self,
+                _x: f32,
+                _y: f32,
+                _w: f32,
+                _h: f32,
+                _radius: f32,
+                _color: Rgba,
+                _stroke: StrokeStyle,
+            ) {
+            }
+            fn fill_circle(&mut self, _cx: f32, _cy: f32, _r: f32, _color: Rgba) {}
+            fn fill_circle_linear_gradient(
+                &mut self,
+                _cx: f32,
+                _cy: f32,
+                _r: f32,
+                _x0: f32,
+                _y0: f32,
+                _x1: f32,
+                _y1: f32,
+                _stops: &[GradientStop],
+            ) {
+            }
+            fn stroke_circle(
+                &mut self,
+                _cx: f32,
+                _cy: f32,
+                _r: f32,
+                _color: Rgba,
+                _stroke: StrokeStyle,
+            ) {
+            }
+            fn stroke_line(
+                &mut self,
+                _x0: f32,
+                _y0: f32,
+                _x1: f32,
+                _y1: f32,
+                _color: Rgba,
+                _stroke: StrokeStyle,
+            ) {
+                self.stroke_line_calls += 1;
+            }
+            fn stroke_polyline(
+                &mut self,
+                _points: &[(f32, f32)],
+                _closed: bool,
+                _color: Rgba,
+                _stroke: StrokeStyle,
+            ) {
+            }
+            fn fill_polygon(&mut self, _points: &[(f32, f32)], _color: Rgba) {
+                self.fill_polygon_calls += 1;
+            }
+            fn fill_path(&mut self, _cmds: &[PathCmd], _color: Rgba) {
+                self.fill_path_calls += 1;
+            }
+            fn stroke_path(&mut self, _cmds: &[PathCmd], _color: Rgba, _stroke: StrokeStyle) {
+                self.stroke_path_calls += 1;
+            }
+            fn register_sprite(&mut self, id: SpriteId, _bitmap: &BitmapRgba) {
+                self.sprites.insert(id);
+            }
+            fn has_sprite(&self, id: SpriteId) -> bool {
+                self.sprites.contains(&id)
+            }
+            fn draw_sprite(
+                &mut self,
+                _id: SpriteId,
+                _dst_x: f32,
+                _dst_y: f32,
+                _dst_w: f32,
+                _dst_h: f32,
+                alpha: f32,
+            ) {
+                let bits = alpha.to_bits();
+                if self.last_alpha != Some(bits) {
+                    self.last_alpha = Some(bits);
+                    self.alpha_switches += 1;
+                }
+            }
+            fn draw_cached_layer(
+                &mut self,
+                _key: LayerKey,
+                _dst_x: f32,
+                _dst_y: f32,
+                _build: &mut dyn FnMut(&mut dyn Painter),
+            ) {
+            }
+            fn measure_text(&mut self, text: &str, size_px: f32, _weight_bold: bool) -> f32 {
+                text.len() as f32 * size_px
+            }
+            fn draw_text(&mut self, _text: &str, _x: f32, _y: f32, _style: TextStyle) {}
+        }
+
+        let passages: Vec<_> = (1..6)
+            .map(|x| (Cell::new(x - 1, 0), Cell::new(x, 0)))
+            .collect();
+        let maze = Maze::from_passages(6, 1, &passages).unwrap();
+        let spawns = [0u32, 5u32]
+            .map(|x| TankPose::new(maze.cell_center(Cell::new(x, 0)).unwrap(), 90.0));
+        let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+        let mut vfx = Vfx::new();
+        vfx.update(&battle.snapshot());
+
+        let drive = TankInput {
+            forward: true,
+            ..TankInput::default()
+        };
+        for _ in 0..24 {
+            battle.step(&[drive, drive]).unwrap();
+            vfx.update(&battle.snapshot());
+        }
+        let snap = battle.snapshot();
+        let unit = snap.scale() / 50.0;
+        vfx.notify_tank_destroyed(0, snap.tanks()[0].pose.position, unit);
+        vfx.scatter(snap.tanks()[0].pose.position, 0, unit, 80);
+        assert!(vfx.track_mark_count() >= 16);
+        assert!(vfx.cloud_count() >= 20);
+        assert!(vfx.spark_count() >= 80);
+        assert!(vfx.debris_count() >= 8);
+
+        let mut spy = BatchSpyPainter::default();
+        let origin = Point::new(12.0, 18.0);
+        vfx.draw_track_marks(&mut spy, origin);
+        assert_eq!(spy.fill_polygon_calls, 0);
+        assert!((1..=6).contains(&spy.fill_path_calls));
+        let cached_key = vfx.track_cache_key;
+        assert!(cached_key.is_some());
+
+        // Second 120Hz interpolated frame with same snapshot & origin reuses cached track paths.
+        spy.clear_counters();
+        vfx.draw_track_marks(&mut spy, origin);
+        assert_eq!(vfx.track_cache_key, cached_key);
+        assert!((1..=6).contains(&spy.fill_path_calls));
+
+        // Cloud layer batches all clouds into at most 20 opacity transitions.
+        spy.clear_counters();
+        vfx.draw_clouds(&mut spy, origin, false, &snap, false);
+        assert!((1..=20).contains(&spy.alpha_switches));
+
+        // Particles batch spark tails, spark diamonds, and debris without per-particle polygons/lines.
+        spy.clear_counters();
+        vfx.draw_particles(&mut spy, origin, unit, false, &snap);
+        assert_eq!(spy.fill_polygon_calls, 0);
+        assert_eq!(spy.stroke_line_calls, 0);
+        assert!((1..=24).contains(&spy.fill_path_calls));
+        assert!((1..=16).contains(&spy.stroke_path_calls));
     }
 }
