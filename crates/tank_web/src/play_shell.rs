@@ -58,6 +58,7 @@ thread_local! {
 
 #[derive(Clone, Debug)]
 struct PlayBootConfig {
+    bench: bool,
     seed: u64,
     brawl: bool,
     large_maze: bool,
@@ -79,6 +80,7 @@ impl PlayBootConfig {
             default_seed
         };
         let mut cfg = Self {
+            bench: false,
             seed: fallback_seed,
             brawl: false,
             large_maze: false,
@@ -109,7 +111,9 @@ impl PlayBootConfig {
             let val = percent_decode_query(raw_v);
             let v_trim = val.trim();
 
-            if key.eq_ignore_ascii_case("seed") {
+            if key.eq_ignore_ascii_case("bench") {
+                cfg.bench = parse_bool_param(v_trim);
+            } else if key.eq_ignore_ascii_case("seed") {
                 if let Some(parsed) = parse_u64_param(v_trim) {
                     cfg.seed = if parsed == 0 { 1 } else { parsed };
                 }
@@ -1834,6 +1838,9 @@ pub fn boot_play_shell(canvas_id: &str) -> Result<(), JsValue> {
     let is_loopback_origin = is_loopback_hostname(&hostname);
     let default_ws = derive_default_ws_url(&protocol, &host);
     let cfg = PlayBootConfig::from_search(&search, default_seed);
+    if cfg.bench {
+        return crate::boot_bench_shell(canvas_id, &search);
+    }
 
     let mut app = ClientApp::new(cfg.seed, None);
     app.set_default_ws_url(&default_ws);

@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录（p2）
 
 > 对话 ID：`6cb9daeb-737e-4690-8066-ec796cfd7be8`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399_p2.jsonl`（共 2593 条步骤事件）
-> 完整无截断渲染：31 轮用户输入，147 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399_p2.jsonl`（共 2655 条步骤事件）
+> 完整无截断渲染：32 轮用户输入，149 条助手回复
 > 历史 Part 1 归档：`docs/CONVERSATION_PURE_4399.md`（`229e06ff`，只读封存）
 
 ---
@@ -1322,3 +1322,33 @@ Dots（`gpt-6.2-astra` `ultra`）已完成独立拆解（全程用仓库历史 `
 ### Assistant #147 (2026-12-10T13:49:46Z)
 
 全工作区 `-D warnings` 测试已全部通过，5 组特效条带与对战/结算 PNG 已逐张对照真机 Flash 32 画面复查完毕。接下来正在重新构建 `web/pkg` WASM 与 Release 可执行文件并跑端到端冒烟验证，完成后同步对话记录并推送 `main`。
+
+### Assistant #148 (2026-12-10T13:54:13Z)
+
+**先实话实说回答你的问题：**
+是的，上一版（`d4f13f4`）我**只读了反编译出来的 `.as` 文本源码、再看自己渲染出的 Rust PNG**，没有像 Dots 那样先把原版 5 个 `.swf` 放进真实 Adobe Flash Player 32 跑起来抓原版真机图做基准。只看反编译代码不看原版实拍图直接导致了两类失真：一是把从头到尾没人调用的死代码（[shieldGraphic.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/sprites/shieldGraphic.as) 里的 `init()` 六边形网格）当成真特效写了出来；二是漏掉了 Flash 运行时的叠加细节（例如把画笔 `lineStyle` 透明度与 `MovieClip._alpha = 100` 混成一个衰减量导致所有烟雾寿命短了 2～5 倍、特效车色用了偏暗红绿而不是原版 `#FF0000 / #00FF00 / #0000FF`、外墙死光穿墙电弧被 `clip_rect` 裁掉、护盾箱子自己画了白底蓝圈而没用原版 `Crate.swf#13` 第 10 帧暗金属同心圆贴图）。这次把生成图和 [dots_B_controlled_effects.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/dots_B_controlled_effects.png) 逐张同屏比对后，这些问题一眼就全暴露并修掉了（代码净删减 421 行，已推送 `main@81fb4c3`）。
+
+---
+
+### 1. 改了什么
+- **特效与粒子按 Flash 32 实拍图逐项对齐**（[vfx.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/vfx.rs)、[render.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/render.rs)）：彻底删除护盾地面六边形死代码，对齐 `B9` 纯圆泡（双层 `30%` 叠加实测像素 `RGB(242,112,112)` 与 Flash 32 一致）+ 弹击缺口 + 50 颗 `20%` 微粒；修正 `Cloud` 为 `画笔透明度 × 实例 _alpha(100→0)` 相乘衰减，恢复导弹尾烟/喷射烟（`B6/B7`）、蛮牛喷鼻（`B8`）、毁车与破片黑烟（`B4/B5/B10/B11`）及子弹超时 `poof` 的原版寿命与膨胀尺寸；去掉 `mazebg` 裁剪并补齐死光终点外墙穿墙电弧与碎石（对齐 `B3`）；区分破片弹/蛮牛撞墙无上限震屏与毁车/地雷上限 8 震屏。
+- **原版纯色、护盾箱贴图与无皮肤兜底修正**（[tank.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/render/tank.rs)、[assets.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/assets.rs)）：`TankColors` 对齐原版 `#FF0000 / #00FF00 / #0000FF` 与 Laika `#262626 / #666666`；护盾道具箱改为原版 `crates/crate.png` 暗金属底箱合成 `crates/unlabeled_target.png`（`Crate.swf#13` 第 10 帧 `#333333` 同心圆）；修正 `--no-skin` 矢量蛮牛角缩放比例与纯黑弹丸/地雷指示灯兜底。
+- **冻结结算画面去遮挡**（[ui.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/ui.rs)）：移除回合 `Frozen` 期间盖在迷宫顶部的白底胜利卡片，仅保留迷宫内定格半透明残烟、幸存坦克与底部计分板 `+1` 冒烟动画。
+
+### 2. 测了什么和没测什么
+- **已测**：
+  - 全工作区 `RUSTFLAGS="-D warnings" cargo test --workspace --all-targets` 零警告通过；重新构建 [tank_web_bg.wasm](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/pkg/tank_web_bg.wasm)、`tank_server.exe`、`tank_arena.exe`、`tank_desktop.exe`，并跑通 [e2e_smoke.py](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/tools/e2e_smoke.py)。
+  - 重新渲染并逐张对照 Flash 32 实拍图核验了 5 张特效分镜条带（[vfx_strip_death_ray.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/scratch/vfx_flash32_aligned/vfx_strip_death_ray.png)、[vfx_strip_shield.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/scratch/vfx_flash32_aligned/vfx_strip_shield.png)、[vfx_strip_toro.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/scratch/vfx_flash32_aligned/vfx_strip_toro.png)、[vfx_strip_rc_laser.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/scratch/vfx_flash32_aligned/vfx_strip_rc_laser.png)、[vfx_strip_explosions.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/scratch/vfx_flash32_aligned/vfx_strip_explosions.png)）及对战/结算场景（[scene_busy.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/scratch/vfx_flash32_aligned/scene_busy.png)、[scene_busy_noskin.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/scratch/vfx_flash32_aligned/scene_busy_noskin.png)、[scene_victory.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/scratch/vfx_flash32_aligned/scene_victory.png)）。
+- **没测（附验证方法）**：
+  - 未在你的真机浏览器或高刷手机上做肉眼实玩动态观感把关（之前按你指示已停掉后台临时进程）。验证方法：在 `tank-trouble-rust` 目录运行 `.\target\release\tank_server.exe --port 18080 --web-root .\web`，浏览器打开 `http://127.0.0.1:18080/?brawl=1`（或 `http://127.0.0.1:18080/?bench=1` 看全道具持续同屏压测），也可直接双击 `.\target\release\tank_desktop.exe` 试玩。
+
+### 3. 需要拍板的事
+- 无（等你闲下来实机看一圈动态手感与特效观感，哪里看着还不顺眼随时点出来我继续调）。
+
+## User #32 (2026-12-10T14:05:39Z)
+
+帮我在本机chrome打开bench=1
+
+### Assistant #149 (2026-12-10T14:11:37Z)
+
+正在编译带纯 Rust `?bench=1` 全道具同屏模式的 WASM 包，编好立刻启动本地服务并在你的 Chrome 打开。

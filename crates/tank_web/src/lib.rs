@@ -452,6 +452,7 @@ pub struct BenchApp {
     accum_ms: f64,
     stats: BenchStats,
     copy_flash_frames: u32,
+    hide_hud: bool,
     telemetry_cache_epoch: u64,
     telemetry_last_refresh_frame: u64,
 }
@@ -497,6 +498,7 @@ impl BenchApp {
             accum_ms: 0.0,
             stats: BenchStats::new(),
             copy_flash_frames: 0,
+            hide_hud: false,
             telemetry_cache_epoch: 0,
             telemetry_last_refresh_frame: 0,
         })
@@ -577,10 +579,22 @@ impl BenchApp {
         self.copy_flash_frames = 90;
     }
 
+    pub fn set_hide_hud(&mut self, hide: bool) {
+        self.hide_hud = hide;
+    }
+
+    pub fn toggle_hud(&mut self) -> bool {
+        self.hide_hud = !self.hide_hud;
+        self.hide_hud
+    }
+
     /// Hit-tests a pointer tap/click (in CSS pixels relative to canvas top-left) against the
     /// Rust-drawn telemetry panel buttons for touch-only mobile operation.
     /// Returns `"dpr"`, `"reset"`, `"copy"`, or `""`.
     pub fn handle_canvas_tap(&mut self, css_x: f32, css_y: f32) -> String {
+        if self.hide_hud {
+            return String::new();
+        }
         let ui_css_scale = (self.last_viewport.css_width / HUD_REF_WIDTH_CSS).clamp(0.68, 1.0);
         let hx = css_x / ui_css_scale;
         let hy = css_y / ui_css_scale;
@@ -674,7 +688,9 @@ impl BenchApp {
             self.copy_flash_frames -= 1;
         }
 
-        self.draw_telemetry_panel(viewport);
+        if !self.hide_hud {
+            self.draw_telemetry_panel(viewport);
+        }
         Ok(())
     }
 
@@ -1193,6 +1209,356 @@ fn draw_action_pill(
             baseline: TextBaseline::Middle,
         },
     );
+}
+
+pub(crate) fn boot_bench_shell(canvas_id: &str, search: &str) -> Result<(), JsValue> {
+    use std::cell::{OnceCell, RefCell};
+    use std::rc::Rc;
+    use wasm_bindgen::closure::Closure;
+    use web_sys::{Event, EventTarget, KeyboardEvent, MouseEvent, Response, Window};
+
+    install_panic_hook();
+    let window = web_sys::window().ok_or_else(|| JsValue::from_str("Missing global Window"))?;
+    let document = window
+        .document()
+        .ok_or_else(|| JsValue::from_str("Missing window.document"))?;
+    let element = document
+        .get_element_by_id(canvas_id)
+        .ok_or_else(|| JsValue::from_str(&format!("Canvas #{canvas_id} not found")))?;
+    let canvas = element
+        .dyn_into::<HtmlCanvasElement>()
+        .map_err(|_| JsValue::from_str(&format!("#{canvas_id} is not an HtmlCanvasElement")))?;
+
+    let mut app = BenchApp::new(canvas_id)?;
+    let is_coarse = window
+        .match_media("(pointer: coarse) and (hover: none)")
+        .ok()
+        .flatten()
+        .map(|mql| mql.matches())
+        .unwrap_or(false);
+    if !is_coarse {
+        app.set_max_dpr(DPR_CAP_NATIVE_UNCAPPED);
+    }
+
+    let mut no_skins = false;
+    let query = search.trim().strip_prefix('?').unwrap_or(search.trim());
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, "1"));
+        let k = k.trim();
+        let v = v.trim();
+        if k.eq_ignore_ascii_case("dpr") {
+            if let Ok(d) = v.parse::<f32>() {
+                if d.is_finite() && d >= 1.0 {
+                    app.set_max_dpr(d);
+                }
+            }
+        } else if k.eq_ignore_ascii_case("nohud") {
+            app.set_hide_hud(matches!(v, "1" | "true" | "yes" | "on"));
+        } else if k.eq_ignore_ascii_case("noskins") {
+            no_skins = matches!(v, "1" | "true" | "yes" | "on");
+        }
+    }
+
+    let app_rc = Rc::new(RefCell::new(app));
+
+    if !no_skins {
+        fn fetch_bench_skins(win: Window, base: &'static str, app_rc: Rc<RefCell<BenchApp>>) {
+            let paths = default_4399_skin_paths();
+            let total = paths.len();
+            let done_rc = Rc::new(RefCell::new(0usize));
+            for &rel_path in paths {
+                let url = format!("{base}/{rel_path}");
+                let p = win.fetch_with_str(&url);
+                let app_ok = app_rc.clone();
+                let done_ok = done_rc.clone();
+                let on_resp =
+                    Closure::<dyn FnMut(JsValue)>::own_assert_unwind_safe(move |val: JsValue| {
+                        let finish = |app_f: &Rc<RefCell<BenchApp>>, done_f: &Rc<RefCell<usize>>| {
+                            if let Ok(mut d) = done_f.try_borrow_mut() {
+                                *d += 1;
+                                if *d >= total {
+                                    if let Ok(mut a) = app_f.try_borrow_mut() {
+                                        a.apply_skin_pack();
+                                    }
+                                }
+                            }
+                        };
+                        let Ok(resp) = val.dyn_into::<Response>() else {
+                            finish(&app_ok, &done_ok);
+                            return;
+                        };
+                        if !resp.ok() {
+                            finish(&app_ok, &done_ok);
+                            return;
+                        }
+                        let Ok(buf_p) = resp.array_buffer() else {
+                            finish(&app_ok, &done_ok);
+                            return;
+                        };
+                        let app_buf = app_ok.clone();
+                        let done_buf = done_ok.clone();
+                        let on_buf = Closure::<dyn FnMut(JsValue)>::own_assert_unwind_safe(
+                            move |bval: JsValue| {
+                                let bytes = js_sys::Uint8Array::new(&bval).to_vec();
+                                if let Ok(mut a) = app_buf.try_borrow_mut() {
+                                    a.add_skin_asset(rel_path, &bytes);
+                                }
+                                if let Ok(mut d) = done_buf.try_borrow_mut() {
+                                    *d += 1;
+                                    if *d >= total {
+                                        if let Ok(mut a) = app_buf.try_borrow_mut() {
+                                            a.apply_skin_pack();
+                                        }
+                                    }
+                                }
+                            },
+                        );
+                        let app_berr = app_ok.clone();
+                        let done_berr = done_ok.clone();
+                        let on_berr = Closure::<dyn FnMut(JsValue)>::own_assert_unwind_safe(
+                            move |_: JsValue| {
+                                if let Ok(mut d) = done_berr.try_borrow_mut() {
+                                    *d += 1;
+                                    if *d >= total {
+                                        if let Ok(mut a) = app_berr.try_borrow_mut() {
+                                            a.apply_skin_pack();
+                                        }
+                                    }
+                                }
+                            },
+                        );
+                        let _ = buf_p.then2(&on_buf, &on_berr);
+                        on_buf.forget();
+                        on_berr.forget();
+                    });
+                let app_err = app_rc.clone();
+                let done_err = done_rc.clone();
+                let on_err =
+                    Closure::<dyn FnMut(JsValue)>::own_assert_unwind_safe(move |_: JsValue| {
+                        if let Ok(mut d) = done_err.try_borrow_mut() {
+                            *d += 1;
+                            if *d >= total {
+                                if let Ok(mut a) = app_err.try_borrow_mut() {
+                                    a.apply_skin_pack();
+                                }
+                            }
+                        }
+                    });
+                let _ = p.then2(&on_resp, &on_err);
+                on_resp.forget();
+                on_err.forget();
+            }
+        }
+
+        let paths = default_4399_skin_paths();
+        if let Some(&first) = paths.first() {
+            let probe = window.fetch_with_str(&format!("/assets/skins/{first}"));
+            let win_ok = window.clone();
+            let app_ok = app_rc.clone();
+            let on_ok =
+                Closure::<dyn FnMut(JsValue)>::own_assert_unwind_safe(move |val: JsValue| {
+                    let ok = val
+                        .dyn_into::<Response>()
+                        .map(|r| r.ok())
+                        .unwrap_or(false);
+                    let base = if ok {
+                        "/assets/skins"
+                    } else {
+                        "/assets/skins/4399_original"
+                    };
+                    fetch_bench_skins(win_ok.clone(), base, app_ok.clone());
+                });
+            let win_err = window.clone();
+            let app_err = app_rc.clone();
+            let on_err =
+                Closure::<dyn FnMut(JsValue)>::own_assert_unwind_safe(move |_: JsValue| {
+                    fetch_bench_skins(
+                        win_err.clone(),
+                        "/assets/skins/4399_original",
+                        app_err.clone(),
+                    );
+                });
+            let _ = probe.then2(&on_ok, &on_err);
+            on_ok.forget();
+            on_err.forget();
+        }
+    }
+
+    let copy_report = |win: &Window, json: &str| {
+        let clip = win.navigator().clipboard();
+        let _ = clip.write_text(json);
+        web_sys::console::info_1(&JsValue::from_str(&format!("[T6.0 report_json]\n{json}")));
+    };
+
+    {
+        let app_kd = app_rc.clone();
+        let win_kd = window.clone();
+        let on_keydown =
+            Closure::<dyn FnMut(KeyboardEvent)>::own_assert_unwind_safe(move |ev: KeyboardEvent| {
+                if ev.repeat() || ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
+                    return;
+                }
+                let k = ev.key();
+                if k.eq_ignore_ascii_case("d") {
+                    if let Ok(mut a) = app_kd.try_borrow_mut() {
+                        a.toggle_dpr_cap();
+                    }
+                } else if k.eq_ignore_ascii_case("r") {
+                    if let Ok(mut a) = app_kd.try_borrow_mut() {
+                        a.reset_stats();
+                    }
+                } else if k.eq_ignore_ascii_case("h") {
+                    if let Ok(mut a) = app_kd.try_borrow_mut() {
+                        a.toggle_hud();
+                    }
+                } else if k.eq_ignore_ascii_case("c") {
+                    let json_opt = app_kd.try_borrow_mut().ok().map(|mut a| {
+                        a.mark_copied();
+                        a.report_json()
+                    });
+                    if let Some(json) = json_opt {
+                        copy_report(&win_kd, &json);
+                    }
+                }
+            });
+        let win_et: &EventTarget = window.as_ref();
+        win_et.add_event_listener_with_callback("keydown", on_keydown.as_ref().unchecked_ref())?;
+        on_keydown.forget();
+    }
+
+    {
+        let app_ck = app_rc.clone();
+        let win_ck = window.clone();
+        let canvas_ck = canvas.clone();
+        let on_click =
+            Closure::<dyn FnMut(MouseEvent)>::own_assert_unwind_safe(move |ev: MouseEvent| {
+                let rect = canvas_ck.get_bounding_client_rect();
+                let cx = (f64::from(ev.client_x()) - rect.left()) as f32;
+                let cy = (f64::from(ev.client_y()) - rect.top()) as f32;
+                let json_opt = app_ck.try_borrow_mut().ok().and_then(|mut a| {
+                    let action = a.handle_canvas_tap(cx, cy);
+                    if action == "copy" {
+                        Some(a.report_json())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(json) = json_opt {
+                    copy_report(&win_ck, &json);
+                }
+            });
+        let canvas_et: &EventTarget = canvas.as_ref();
+        canvas_et.add_event_listener_with_callback("click", on_click.as_ref().unchecked_ref())?;
+        on_click.forget();
+    }
+
+    let raf_fn: Rc<OnceCell<js_sys::Function>> = Rc::new(OnceCell::new());
+    let raf_active = Rc::new(RefCell::new(false));
+    {
+        let app_raf = app_rc.clone();
+        let win_raf = window.clone();
+        let doc_raf = document.clone();
+        let canvas_raf = canvas.clone();
+        let raf_fn_self = raf_fn.clone();
+        let raf_active_self = raf_active.clone();
+        let closure = Closure::<dyn FnMut(f64)>::own_assert_unwind_safe(move |now_ms: f64| {
+            if doc_raf.hidden() {
+                if let Ok(mut act) = raf_active_self.try_borrow_mut() {
+                    *act = false;
+                }
+                if let Ok(mut a) = app_raf.try_borrow_mut() {
+                    a.on_visibility_hidden();
+                }
+                return;
+            }
+            let css_w = {
+                let cw = canvas_raf.client_width();
+                if cw > 0 {
+                    cw as f32
+                } else {
+                    win_raf
+                        .inner_width()
+                        .ok()
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(960.0) as f32
+                }
+            };
+            let css_h = {
+                let ch = canvas_raf.client_height();
+                if ch > 0 {
+                    ch as f32
+                } else {
+                    win_raf
+                        .inner_height()
+                        .ok()
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(640.0) as f32
+                }
+            };
+            let raw_dpr = win_raf.device_pixel_ratio() as f32;
+            if let Ok(mut a) = app_raf.try_borrow_mut() {
+                let _ = a.frame(now_ms, css_w, css_h, raw_dpr);
+            }
+            if let Some(f) = raf_fn_self.get() {
+                let _ = win_raf.request_animation_frame(f);
+            }
+        });
+        let js_func: js_sys::Function = closure
+            .as_js_value()
+            .unchecked_ref::<js_sys::Function>()
+            .clone();
+        let _ = raf_fn.set(js_func);
+        closure.forget();
+    }
+
+    {
+        let app_vis = app_rc.clone();
+        let win_vis = window.clone();
+        let doc_vis = document.clone();
+        let raf_fn_vis = raf_fn.clone();
+        let raf_active_vis = raf_active.clone();
+        let on_vis = Closure::<dyn FnMut(Event)>::own_assert_unwind_safe(move |_: Event| {
+            if doc_vis.hidden() {
+                if let Ok(mut a) = app_vis.try_borrow_mut() {
+                    a.on_visibility_hidden();
+                }
+            } else {
+                let need_start = raf_active_vis
+                    .try_borrow_mut()
+                    .map(|mut act| {
+                        if !*act {
+                            *act = true;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if need_start {
+                    if let Ok(mut a) = app_vis.try_borrow_mut() {
+                        a.on_visibility_hidden();
+                    }
+                    if let Some(f) = raf_fn_vis.get() {
+                        let _ = win_vis.request_animation_frame(f);
+                    }
+                }
+            }
+        });
+        let doc_et: &EventTarget = document.as_ref();
+        doc_et.add_event_listener_with_callback(
+            "visibilitychange",
+            on_vis.as_ref().unchecked_ref(),
+        )?;
+        on_vis.forget();
+    }
+
+    if let Some(f) = raf_fn.get() {
+        if let Ok(mut act) = raf_active.try_borrow_mut() {
+            *act = true;
+        }
+        window.request_animation_frame(f)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
