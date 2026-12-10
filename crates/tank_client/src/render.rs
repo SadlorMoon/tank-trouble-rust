@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use tank_ai::LaikaStatus;
 use tank_core::{
     CrateReward, EquipmentKind, EquipmentSnapshot, Point, ProjectileKind, RenderSnapshot,
-    RoundPhase, TankPose,
+    RoundPhase, TankPose, WallSegment,
 };
 
 use crate::assets::{CrateItem, LaikaPose, Skin, Sprite, Team, PIXELS_PER_UNIT};
@@ -155,10 +155,26 @@ pub(crate) fn fnv_mix_bytes(h: &mut u64, bytes: &[u8]) {
     }
 }
 
-/// Computes a 64-bit FNV-1a hash of the maze dimensions, scale, wall thickness, viewport
-/// backing transform, and **all wall segment `(start, end)` coordinates**, guaranteeing zero
-/// stale wall ghosting across arbitrary map/round transitions.
-pub fn compute_maze_content_hash(snapshot: &RenderSnapshot, viewport: Viewport) -> u64 {
+/// Computes a 64-bit FNV-1a hash over all wall segment `(start, end)` coordinates.
+pub fn hash_wall_segments(walls: &[WallSegment]) -> u64 {
+    let mut h = FNV_OFFSET;
+    fnv_mix(&mut h, walls.len() as u64);
+    for wall in walls {
+        let s = wall.start();
+        let e = wall.end();
+        fnv_mix_f64(&mut h, s.x);
+        fnv_mix_f64(&mut h, s.y);
+        fnv_mix_f64(&mut h, e.x);
+        fnv_mix_f64(&mut h, e.y);
+    }
+    h
+}
+
+fn combine_maze_header_and_wall_hash(
+    snapshot: &RenderSnapshot,
+    viewport: Viewport,
+    wall_hash: u64,
+) -> u64 {
     let mut h = FNV_OFFSET;
     let is_reset = matches!(snapshot.phase(), RoundPhase::Reset { .. });
     fnv_mix(&mut h, u64::from(is_reset));
@@ -172,18 +188,46 @@ pub fn compute_maze_content_hash(snapshot: &RenderSnapshot, viewport: Viewport) 
     fnv_mix(&mut h, u64::from(viewport.stage_scale.to_bits()));
     fnv_mix(&mut h, u64::from(viewport.stage_offset_x.to_bits()));
     fnv_mix(&mut h, u64::from(viewport.stage_offset_y.to_bits()));
-
-    let walls = snapshot.wall_segments();
-    fnv_mix(&mut h, walls.len() as u64);
-    for wall in walls {
-        let s = wall.start();
-        let e = wall.end();
-        fnv_mix_f64(&mut h, s.x);
-        fnv_mix_f64(&mut h, s.y);
-        fnv_mix_f64(&mut h, e.x);
-        fnv_mix_f64(&mut h, e.y);
-    }
+    fnv_mix(&mut h, wall_hash);
     h
+}
+
+/// Computes a 64-bit FNV-1a hash of the maze dimensions, scale, wall thickness, viewport
+/// backing transform, and **all wall segment `(start, end)` coordinates**, guaranteeing zero
+/// stale wall ghosting across arbitrary map/round transitions.
+pub fn compute_maze_content_hash(snapshot: &RenderSnapshot, viewport: Viewport) -> u64 {
+    let wall_hash = hash_wall_segments(snapshot.wall_segments());
+    combine_maze_header_and_wall_hash(snapshot, viewport, wall_hash)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WallHashCacheSig {
+    round_number: u64,
+    tick: u64,
+    maze_w: u32,
+    maze_h: u32,
+    wall_len: usize,
+    walls_ptr: usize,
+    first_wall: Option<WallSegment>,
+    last_wall: Option<WallSegment>,
+}
+
+impl WallHashCacheSig {
+    #[inline]
+    fn from_snapshot(snapshot: &RenderSnapshot) -> Self {
+        let (maze_w, maze_h) = snapshot.dimensions();
+        let walls = snapshot.wall_segments();
+        Self {
+            round_number: snapshot.round_number(),
+            tick: snapshot.tick(),
+            maze_w,
+            maze_h,
+            wall_len: walls.len(),
+            walls_ptr: walls.as_ptr() as usize,
+            first_wall: walls.first().copied(),
+            last_wall: walls.last().copied(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -192,6 +236,7 @@ pub struct RenderOptions<'a> {
     pub show_nameplates: bool,
     pub show_probes: bool,
     pub laika_status: Option<LaikaStatus>,
+    pub laika_1v1_appearance: bool,
     pub use_skin: bool,
     pub max_bullets: usize,
 }
@@ -203,6 +248,7 @@ impl Default for RenderOptions<'static> {
             show_nameplates: true,
             show_probes: false,
             laika_status: None,
+            laika_1v1_appearance: false,
             use_skin: true,
             max_bullets: 5,
         }
@@ -215,7 +261,8 @@ impl RenderOptions<'_> {
         if let Some(&custom) = self.player_names.get(id).filter(|&&s| !s.trim().is_empty()) {
             return Cow::Borrowed(custom);
         }
-        if id == 1 && self.laika_status.is_some() && tank_count == 2 {
+        if id == 1 && (self.laika_1v1_appearance || self.laika_status.is_some()) && tank_count == 2
+        {
             return Cow::Borrowed("Laika AI");
         }
         if tank_count <= 3 {
@@ -248,6 +295,10 @@ pub struct SceneRenderer {
     vfx: Vfx,
     hud: HudTracker,
     bullet_sprites: BTreeMap<(u32, u8), CachedBulletSprite>,
+    last_wall_sig: Option<WallHashCacheSig>,
+    cached_wall_hash: u64,
+    #[cfg(test)]
+    wall_hash_recomputes: usize,
 }
 
 impl Default for SceneRenderer {
@@ -263,7 +314,28 @@ impl SceneRenderer {
             vfx: Vfx::new(),
             hud: HudTracker::new(),
             bullet_sprites: BTreeMap::new(),
+            last_wall_sig: None,
+            cached_wall_hash: 0,
+            #[cfg(test)]
+            wall_hash_recomputes: 0,
         }
+    }
+
+    fn cached_maze_content_hash(&mut self, snapshot: &RenderSnapshot, viewport: Viewport) -> u64 {
+        let sig = WallHashCacheSig::from_snapshot(snapshot);
+        let wall_hash = if self.last_wall_sig == Some(sig) {
+            self.cached_wall_hash
+        } else {
+            let computed = hash_wall_segments(snapshot.wall_segments());
+            self.last_wall_sig = Some(sig);
+            self.cached_wall_hash = computed;
+            #[cfg(test)]
+            {
+                self.wall_hash_recomputes += 1;
+            }
+            computed
+        };
+        combine_maze_header_and_wall_hash(snapshot, viewport, wall_hash)
     }
 
     pub fn set_skin_pack(&mut self, pack: Option<&RawAssetPack>) {
@@ -313,7 +385,7 @@ impl SceneRenderer {
 
         let maze_key = LayerKey {
             slot: 0,
-            content_hash: compute_maze_content_hash(snapshot, viewport),
+            content_hash: self.cached_maze_content_hash(snapshot, viewport),
             width: viewport.backing_width.max(1),
             height: viewport.backing_height.max(1),
         };
@@ -328,7 +400,7 @@ impl SceneRenderer {
 
         let world_xf = arena_backing_xf.post_translate(shake_dx, shake_dy);
         let active_skin = self.skin.as_ref().filter(|_| options.use_skin);
-        let laika = options.laika_status.is_some();
+        let is_laika_1v1 = options.laika_1v1_appearance || options.laika_status.is_some();
 
         if !matches!(snapshot.phase(), RoundPhase::Reset { .. }) {
             painter.set_transform(world_xf);
@@ -340,7 +412,7 @@ impl SceneRenderer {
                 frame,
                 origin,
                 options,
-                laika,
+                is_laika_1v1,
                 active_skin,
             );
 
@@ -354,7 +426,7 @@ impl SceneRenderer {
                     frame,
                     origin,
                     options,
-                    laika,
+                    is_laika_1v1,
                 );
             }
         }
@@ -363,7 +435,7 @@ impl SceneRenderer {
         self.hud
             .draw_cached(painter, viewport, snapshot, options, self.skin.is_some());
 
-        if laika && snapshot.tanks().len() == 2 {
+        if is_laika_1v1 && snapshot.tanks().len() == 2 {
             if let Some(skin) = active_skin {
                 draw_laika_portrait(painter, stage_xf, snapshot, skin);
             }
@@ -1459,5 +1531,60 @@ mod tests {
         assert_eq!(&sample.bitmap.data[0..4], &[0, 0, 0, 0]);
         let center_px = ((24 * 48 + 24) * 4) as usize;
         assert_eq!(sample.bitmap.data[center_px + 3], 255);
+    }
+
+    #[test]
+    fn wall_hash_caches_across_120hz_interpolated_frames_and_online_laika_1v1_styles_dark_gray() {
+        let vp = Viewport::from_backing_pixels(1384, 960);
+        let mut battle = Battle::new_configured_round(
+            2,
+            BattleSettings::default().with_crates(Default::default()),
+            None,
+            0x4399_1234,
+            false,
+            false,
+        )
+        .unwrap();
+        let fire_both = [
+            TankInput {
+                fire: true,
+                ..TankInput::default()
+            },
+            TankInput {
+                fire: true,
+                ..TankInput::default()
+            },
+        ];
+        battle.step(&fire_both).unwrap();
+
+        let interp = crate::interpolate::Interpolator::new(&battle);
+        let mut painter = MockPainter::new(1384, 960);
+        let mut renderer = SceneRenderer::new(None);
+        let online_laika_opts = RenderOptions {
+            laika_status: None,
+            laika_1v1_appearance: true,
+            ..RenderOptions::default()
+        };
+
+        // 5 interpolated 120Hz sub-frames within tick 1 must compute `hash_wall_segments` ONLY ONCE!
+        for alpha in [0.2_f32, 0.4, 0.6, 0.8, 1.0] {
+            renderer.render(&mut painter, vp, interp.frame_f32(alpha), &online_laika_opts);
+        }
+        assert_eq!(renderer.wall_hash_recomputes, 1);
+        assert_eq!(painter.layer_rebuilds.get(&0).copied(), Some(1));
+        assert!(
+            renderer.bullet_sprites.contains_key(&(0x3D4552, 215)),
+            "online 1v1 ServerLaika (laika_status=None, laika_1v1_appearance=true) must use dark-gray bullet palette"
+        );
+
+        // Advancing to tick 2 updates `last_wall_sig` (tick 1 -> 2) and recomputes wall hash once while keeping maze layer cached.
+        battle.step(&[TankInput::default(); 2]).unwrap();
+        let mut interp2 = interp;
+        interp2.advance(&battle);
+        for alpha in [0.25_f32, 0.5, 0.75, 1.0] {
+            renderer.render(&mut painter, vp, interp2.frame_f32(alpha), &online_laika_opts);
+        }
+        assert_eq!(renderer.wall_hash_recomputes, 2);
+        assert_eq!(painter.layer_rebuilds.get(&0).copied(), Some(1));
     }
 }

@@ -12,7 +12,7 @@
 //!   offline retry queue / `sendBeacon` unload flush / file picker / drag-drop / Blob download.
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
 use tank_client::audio::SoundCue;
@@ -37,10 +37,18 @@ const PRIMARY_SKIN_BASE: &str = "/assets/skins";
 const FALLBACK_SKIN_BASE: &str = "/assets/skins/4399_original";
 const IME_INPUT_ID: &str = "tank-ime-input";
 const REPLAY_FILE_INPUT_ID: &str = "tank-replay-file";
-const STORAGE_PREFS_KEY: &str = "tt4399_rust_prefs";
-const STORAGE_PENDING_REPLAYS_KEY: &str = "tt4399_pending_replays";
-const MAX_PENDING_REPLAY_QUEUE: usize = 5;
-const MAX_PENDING_REPLAY_ITEM_BYTES: usize = 192 * 1024;
+const STORAGE_PREFS_KEY: &str = "tank_play_preferences_v1";
+const STORAGE_REPLAY_OUTBOX_V2_KEY: &str = "tank_replay_outbox_v2";
+const LEGACY_PENDING_REPLAYS_V1_KEY: &str = "tank_pending_replays_v1";
+const LEGACY_TT4399_PENDING_REPLAYS_KEY: &str = "tt4399_pending_replays";
+const STORAGE_LOCAL_REPLAYS_V1_KEY: &str = "tank_local_replays_v1";
+const SESSION_RECONNECT_V1_KEY: &str = "tank_reconnect_session_v1";
+const LOCAL_REPLAY_URL_PREFIX: &str = "local-replay://";
+const MAX_REPLAY_OUTBOX_ENTRIES: usize = 8;
+const MAX_MEMORY_LOCAL_REPLAYS: usize = 12;
+const MAX_PERSISTED_LOCAL_REPLAYS: usize = 8;
+const MAX_REPLAY_STORAGE_ITEM_BYTES: usize = 512 * 1024;
+const QUOTA_TOAST_MSG: &str = "浏览器存储空间已满，回放仅暂存在当前页，请及时导出 .ttrep";
 const TOUCH_SYNTHETIC_MOUSE_GUARD_MS: f64 = 450.0;
 const MAX_SIDE_EFFECT_ROUNDS: usize = 4;
 
@@ -311,16 +319,6 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn encode_hex_bytes(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
 fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
     let clean = hex.trim().as_bytes();
     if clean.is_empty() || clean.len() % 2 != 0 {
@@ -337,20 +335,6 @@ fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn serialize_pending_replays(items: &[(String, Vec<u8>)]) -> String {
-    let mut lines = Vec::with_capacity(items.len());
-    for (tag, bytes) in items {
-        if !bytes.is_empty() && bytes.len() <= MAX_PENDING_REPLAY_ITEM_BYTES {
-            lines.push(format!(
-                "{}\t{}",
-                percent_encode_component(tag),
-                encode_hex_bytes(bytes)
-            ));
-        }
-    }
-    lines.join("\n")
-}
-
 fn deserialize_pending_replays(blob: &str) -> Vec<(String, Vec<u8>)> {
     let mut items = Vec::new();
     for line in blob.lines() {
@@ -362,16 +346,915 @@ fn deserialize_pending_replays(blob: &str) -> Vec<(String, Vec<u8>)> {
             continue;
         };
         if let Some(bytes) = decode_hex_bytes(hex_body) {
-            if !bytes.is_empty() && bytes.len() <= MAX_PENDING_REPLAY_ITEM_BYTES {
+            if !bytes.is_empty() && bytes.len() <= MAX_REPLAY_STORAGE_ITEM_BYTES {
                 items.push((percent_decode_query(enc_tag), bytes));
             }
         }
     }
-    if items.len() > MAX_PENDING_REPLAY_QUEUE {
-        let drop_n = items.len() - MAX_PENDING_REPLAY_QUEUE;
+    if items.len() > MAX_REPLAY_OUTBOX_ENTRIES {
+        let drop_n = items.len() - MAX_REPLAY_OUTBOX_ENTRIES;
         items.drain(0..drop_n);
     }
     items
+}
+
+pub(crate) fn is_loopback_hostname(hostname: &str) -> bool {
+    let h = hostname.trim();
+    h.eq_ignore_ascii_case("127.0.0.1")
+        || h.eq_ignore_ascii_case("localhost")
+        || h == "[::1]"
+        || h == "::1"
+}
+
+pub(crate) fn fnv1a64_hex(bytes: &[u8]) -> String {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    format!("{hash:016x}")
+}
+
+#[inline]
+fn is_valid_digest_hex(s: &str) -> bool {
+    s.len() == 16
+        && s.bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F'))
+}
+
+const B64_ENCODE_TABLE: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+#[inline]
+fn b64_sextet(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    }
+}
+
+pub(crate) fn encode_base64(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut chunks = bytes.chunks_exact(3);
+    for c in &mut chunks {
+        let n = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
+        out.push(B64_ENCODE_TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(B64_ENCODE_TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(B64_ENCODE_TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(B64_ENCODE_TABLE[(n & 0x3f) as usize] as char);
+    }
+    let rem = chunks.remainder();
+    if rem.len() == 1 {
+        let n = u32::from(rem[0]) << 16;
+        out.push(B64_ENCODE_TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(B64_ENCODE_TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem.len() == 2 {
+        let n = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
+        out.push(B64_ENCODE_TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(B64_ENCODE_TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(B64_ENCODE_TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+pub(crate) fn decode_base64(raw: &str) -> Option<Vec<u8>> {
+    let mut clean = Vec::with_capacity(raw.len());
+    let mut pad_count = 0usize;
+    for &b in raw.as_bytes() {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            continue;
+        }
+        if b == b'=' {
+            pad_count += 1;
+            if pad_count > 2 {
+                return None;
+            }
+        } else {
+            if pad_count > 0 {
+                return None;
+            }
+            clean.push(b64_sextet(b)?);
+        }
+    }
+    if clean.is_empty() {
+        return if pad_count == 0 {
+            Some(Vec::new())
+        } else {
+            None
+        };
+    }
+    if clean.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((clean.len() * 3) / 4);
+    let mut chunks = clean.chunks_exact(4);
+    for s in &mut chunks {
+        let n = (u32::from(s[0]) << 18)
+            | (u32::from(s[1]) << 12)
+            | (u32::from(s[2]) << 6)
+            | u32::from(s[3]);
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
+    }
+    let rem = chunks.remainder();
+    if rem.len() == 2 {
+        out.push((rem[0] << 2) | (rem[1] >> 4));
+    } else if rem.len() == 3 {
+        out.push((rem[0] << 2) | (rem[1] >> 4));
+        out.push(((rem[1] & 0x0f) << 4) | (rem[2] >> 2));
+    }
+    Some(out)
+}
+
+struct MiniJsonCur<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> MiniJsonCur<'a> {
+    #[inline]
+    fn new(src: &'a str) -> Self {
+        Self { src, pos: 0 }
+    }
+
+    #[inline]
+    fn skip_ws(&mut self) {
+        let bytes = self.src.as_bytes();
+        while self.pos < bytes.len()
+            && matches!(bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        self.src.as_bytes().get(self.pos).copied()
+    }
+
+    #[inline]
+    fn consume_byte(&mut self, expected: u8) -> bool {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn next_char(&mut self) -> Option<char> {
+        let ch = self.src.get(self.pos..)?.chars().next()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
+    }
+
+    fn read_hex4(&mut self) -> Option<u16> {
+        let bytes = self.src.as_bytes();
+        if self.pos + 4 > bytes.len() {
+            return None;
+        }
+        let mut val = 0u16;
+        for i in 0..4 {
+            let nib = u16::from(hex_nibble(bytes[self.pos + i])?);
+            val = (val << 4) | nib;
+        }
+        self.pos += 4;
+        Some(val)
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        self.skip_ws();
+        if !self.consume_byte(b'"') {
+            return None;
+        }
+        let mut out = String::new();
+        while let Some(ch) = self.next_char() {
+            match ch {
+                '"' => return Some(out),
+                '\\' => {
+                    let esc = self.next_char()?;
+                    match esc {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'b' => out.push('\u{0008}'),
+                        'f' => out.push('\u{000c}'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'u' => {
+                            let hi = self.read_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&hi) {
+                                if self.src.get(self.pos..)?.starts_with("\\u") {
+                                    self.pos += 2;
+                                    let lo = self.read_hex4()?;
+                                    if (0xDC00..=0xDFFF).contains(&lo) {
+                                        let cp = 0x1_0000
+                                            + (((u32::from(hi) - 0xD800) << 10)
+                                                | (u32::from(lo) - 0xDC00));
+                                        out.push(
+                                            char::from_u32(cp)
+                                                .unwrap_or(char::REPLACEMENT_CHARACTER),
+                                        );
+                                    } else {
+                                        out.push(char::REPLACEMENT_CHARACTER);
+                                    }
+                                } else {
+                                    out.push(char::REPLACEMENT_CHARACTER);
+                                }
+                            } else {
+                                out.push(
+                                    char::from_u32(u32::from(hi))
+                                        .unwrap_or(char::REPLACEMENT_CHARACTER),
+                                );
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                c if (c as u32) < 0x20 => return None,
+                c => out.push(c),
+            }
+        }
+        None
+    }
+
+    fn parse_u64(&mut self) -> Option<u64> {
+        self.skip_ws();
+        if self.peek() == Some(b'"') {
+            let s = self.parse_string()?;
+            return s.trim().parse::<u64>().ok();
+        }
+        let start = self.pos;
+        let bytes = self.src.as_bytes();
+        while self.pos < bytes.len() && bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            None
+        } else {
+            self.src.get(start..self.pos)?.parse::<u64>().ok()
+        }
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Option<()> {
+        if depth > 32 {
+            return None;
+        }
+        self.skip_ws();
+        match self.peek()? {
+            b'"' => {
+                let _ = self.parse_string()?;
+                Some(())
+            }
+            b'{' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.consume_byte(b'}') {
+                    return Some(());
+                }
+                loop {
+                    let _ = self.parse_string()?;
+                    self.skip_ws();
+                    if !self.consume_byte(b':') {
+                        return None;
+                    }
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    if self.consume_byte(b',') {
+                        continue;
+                    }
+                    if self.consume_byte(b'}') {
+                        return Some(());
+                    }
+                    return None;
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.consume_byte(b']') {
+                    return Some(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    if self.consume_byte(b',') {
+                        continue;
+                    }
+                    if self.consume_byte(b']') {
+                        return Some(());
+                    }
+                    return None;
+                }
+            }
+            b't' => {
+                if self.src.get(self.pos..)?.starts_with("true") {
+                    self.pos += 4;
+                    Some(())
+                } else {
+                    None
+                }
+            }
+            b'f' => {
+                if self.src.get(self.pos..)?.starts_with("false") {
+                    self.pos += 5;
+                    Some(())
+                } else {
+                    None
+                }
+            }
+            b'n' => {
+                if self.src.get(self.pos..)?.starts_with("null") {
+                    self.pos += 4;
+                    Some(())
+                } else {
+                    None
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = self.pos;
+                let bytes = self.src.as_bytes();
+                let mut has_digit = false;
+                while self.pos < bytes.len()
+                    && matches!(
+                        bytes[self.pos],
+                        b'0'..=b'9' | b'.' | b'+' | b'-' | b'e' | b'E'
+                    )
+                {
+                    if bytes[self.pos].is_ascii_digit() {
+                        has_digit = true;
+                    }
+                    self.pos += 1;
+                }
+                if self.pos > start && has_digit {
+                    Some(())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn read_array_inner_slice(&mut self) -> Option<&'a str> {
+        self.skip_ws();
+        if !self.consume_byte(b'[') {
+            return None;
+        }
+        let inner_start = self.pos;
+        self.skip_ws();
+        if self.consume_byte(b']') {
+            return Some("");
+        }
+        loop {
+            self.skip_value(1)?;
+            self.skip_ws();
+            if self.consume_byte(b',') {
+                continue;
+            }
+            let inner_end = self.pos;
+            if self.consume_byte(b']') {
+                return Some(self.src.get(inner_start..inner_end)?.trim());
+            }
+            return None;
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReplayOutboxEntry {
+    pub digest: String,
+    pub tag: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BrowserLocalReplay {
+    pub digest: String,
+    pub tag: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReconnectSessionRecord {
+    pub ws_url: String,
+    pub room_id: String,
+    pub player_name: String,
+    pub role: String,
+    pub token: u64,
+}
+
+pub(crate) fn serialize_replay_outbox_json(entries: &[ReplayOutboxEntry]) -> String {
+    let mut out = String::from("[");
+    let mut emitted = 0usize;
+    for entry in entries {
+        if entry.bytes.is_empty() || entry.bytes.len() > MAX_REPLAY_STORAGE_ITEM_BYTES {
+            continue;
+        }
+        if emitted > 0 {
+            out.push(',');
+        }
+        emitted += 1;
+        let digest = if is_valid_digest_hex(&entry.digest) {
+            entry.digest.to_ascii_lowercase()
+        } else {
+            fnv1a64_hex(&entry.bytes)
+        };
+        let b64 = encode_base64(&entry.bytes);
+        out.push_str("{\"digest\":");
+        out.push_str(&escape_json_string(&digest));
+        out.push_str(",\"tag\":");
+        out.push_str(&escape_json_string(&entry.tag));
+        out.push_str(",\"b64\":");
+        out.push_str(&escape_json_string(&b64));
+        out.push('}');
+    }
+    out.push(']');
+    out
+}
+
+pub(crate) fn parse_replay_outbox_json(json: &str) -> Vec<ReplayOutboxEntry> {
+    let mut cur = MiniJsonCur::new(json);
+    cur.skip_ws();
+    if !cur.consume_byte(b'[') {
+        return Vec::new();
+    }
+    let mut out: Vec<ReplayOutboxEntry> = Vec::new();
+    cur.skip_ws();
+    if cur.consume_byte(b']') {
+        return out;
+    }
+    loop {
+        cur.skip_ws();
+        if !cur.consume_byte(b'{') {
+            break;
+        }
+        let mut tag = String::new();
+        let mut b64_opt: Option<String> = None;
+        cur.skip_ws();
+        let mut ok_obj = true;
+        if !cur.consume_byte(b'}') {
+            loop {
+                let Some(k) = cur.parse_string() else {
+                    ok_obj = false;
+                    break;
+                };
+                cur.skip_ws();
+                if !cur.consume_byte(b':') {
+                    ok_obj = false;
+                    break;
+                }
+                match k.as_str() {
+                    "tag" => match cur.parse_string() {
+                        Some(v) => tag = v,
+                        None => {
+                            ok_obj = false;
+                            break;
+                        }
+                    },
+                    "b64" => match cur.parse_string() {
+                        Some(v) => b64_opt = Some(v),
+                        None => {
+                            ok_obj = false;
+                            break;
+                        }
+                    },
+                    _ => {
+                        if cur.skip_value(1).is_none() {
+                            ok_obj = false;
+                            break;
+                        }
+                    }
+                }
+                cur.skip_ws();
+                if cur.consume_byte(b',') {
+                    continue;
+                }
+                if cur.consume_byte(b'}') {
+                    break;
+                }
+                ok_obj = false;
+                break;
+            }
+        }
+        if !ok_obj {
+            break;
+        }
+        if let Some(b64) = b64_opt {
+            if let Some(bytes) = decode_base64(&b64) {
+                if !bytes.is_empty() && bytes.len() <= MAX_REPLAY_STORAGE_ITEM_BYTES {
+                    let digest = fnv1a64_hex(&bytes);
+                    if !out.iter().any(|e| e.digest == digest) {
+                        out.push(ReplayOutboxEntry { digest, tag, bytes });
+                    }
+                }
+            }
+        }
+        cur.skip_ws();
+        if cur.consume_byte(b',') {
+            continue;
+        }
+        if cur.consume_byte(b']') {
+            break;
+        }
+        break;
+    }
+    out
+}
+
+pub(crate) fn serialize_local_replay_ring_json(entries: &[BrowserLocalReplay]) -> String {
+    let mut out = String::from("[");
+    let mut emitted = 0usize;
+    for entry in entries {
+        if entry.bytes.is_empty() || entry.bytes.len() > MAX_REPLAY_STORAGE_ITEM_BYTES {
+            continue;
+        }
+        if emitted > 0 {
+            out.push(',');
+        }
+        emitted += 1;
+        let digest = if is_valid_digest_hex(&entry.digest) {
+            entry.digest.to_ascii_lowercase()
+        } else {
+            fnv1a64_hex(&entry.bytes)
+        };
+        let b64 = encode_base64(&entry.bytes);
+        out.push_str("{\"digest\":");
+        out.push_str(&escape_json_string(&digest));
+        out.push_str(",\"tag\":");
+        out.push_str(&escape_json_string(&entry.tag));
+        out.push_str(",\"size\":");
+        out.push_str(&entry.bytes.len().to_string());
+        out.push_str(",\"b64\":");
+        out.push_str(&escape_json_string(&b64));
+        out.push('}');
+    }
+    out.push(']');
+    out
+}
+
+pub(crate) fn parse_local_replay_ring_json(json: &str) -> Vec<BrowserLocalReplay> {
+    let mut cur = MiniJsonCur::new(json);
+    cur.skip_ws();
+    if !cur.consume_byte(b'[') {
+        return Vec::new();
+    }
+    let mut out: Vec<BrowserLocalReplay> = Vec::new();
+    cur.skip_ws();
+    if cur.consume_byte(b']') {
+        return out;
+    }
+    loop {
+        cur.skip_ws();
+        if !cur.consume_byte(b'{') {
+            break;
+        }
+        let mut tag = String::new();
+        let mut b64_opt: Option<String> = None;
+        cur.skip_ws();
+        let mut ok_obj = true;
+        if !cur.consume_byte(b'}') {
+            loop {
+                let Some(k) = cur.parse_string() else {
+                    ok_obj = false;
+                    break;
+                };
+                cur.skip_ws();
+                if !cur.consume_byte(b':') {
+                    ok_obj = false;
+                    break;
+                }
+                match k.as_str() {
+                    "tag" => match cur.parse_string() {
+                        Some(v) => tag = v,
+                        None => {
+                            ok_obj = false;
+                            break;
+                        }
+                    },
+                    "b64" => match cur.parse_string() {
+                        Some(v) => b64_opt = Some(v),
+                        None => {
+                            ok_obj = false;
+                            break;
+                        }
+                    },
+                    _ => {
+                        if cur.skip_value(1).is_none() {
+                            ok_obj = false;
+                            break;
+                        }
+                    }
+                }
+                cur.skip_ws();
+                if cur.consume_byte(b',') {
+                    continue;
+                }
+                if cur.consume_byte(b'}') {
+                    break;
+                }
+                ok_obj = false;
+                break;
+            }
+        }
+        if !ok_obj {
+            break;
+        }
+        if let Some(b64) = b64_opt {
+            if let Some(bytes) = decode_base64(&b64) {
+                if !bytes.is_empty() && bytes.len() <= MAX_REPLAY_STORAGE_ITEM_BYTES {
+                    let digest = fnv1a64_hex(&bytes);
+                    if !out.iter().any(|e| e.digest == digest) && out.len() < MAX_MEMORY_LOCAL_REPLAYS
+                    {
+                        out.push(BrowserLocalReplay { digest, tag, bytes });
+                    }
+                }
+            }
+        }
+        cur.skip_ws();
+        if cur.consume_byte(b',') {
+            continue;
+        }
+        if cur.consume_byte(b']') {
+            break;
+        }
+        break;
+    }
+    out
+}
+
+pub(crate) fn upsert_local_replay_ring(
+    ring: &mut Vec<BrowserLocalReplay>,
+    mut entry: BrowserLocalReplay,
+) {
+    if entry.bytes.is_empty() || entry.bytes.len() > MAX_REPLAY_STORAGE_ITEM_BYTES {
+        return;
+    }
+    if !is_valid_digest_hex(&entry.digest) {
+        entry.digest = fnv1a64_hex(&entry.bytes);
+    } else {
+        entry.digest.make_ascii_lowercase();
+    }
+    ring.retain(|existing| !existing.digest.eq_ignore_ascii_case(&entry.digest));
+    ring.insert(0, entry);
+    if ring.len() > MAX_MEMORY_LOCAL_REPLAYS {
+        ring.truncate(MAX_MEMORY_LOCAL_REPLAYS);
+    }
+}
+
+pub(crate) fn sanitize_replay_tag(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stem = trimmed
+        .strip_suffix(".ttrep")
+        .or_else(|| trimmed.strip_suffix(".TTREP"))
+        .unwrap_or(trimmed)
+        .trim();
+    let mut out = String::with_capacity(stem.len());
+    let mut prev_underscore = false;
+    let mut char_count = 0usize;
+    for ch in stem.chars() {
+        if char_count >= 32 {
+            break;
+        }
+        if ch.is_alphanumeric() || ch == '-' {
+            out.push(ch);
+            prev_underscore = false;
+            char_count += 1;
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+            char_count += 1;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() {
+        String::from("local")
+    } else {
+        out
+    }
+}
+
+fn extract_replays_inner_items_slice(server_json: &str) -> &str {
+    let mut cur = MiniJsonCur::new(server_json);
+    cur.skip_ws();
+    if cur.peek() == Some(b'[') {
+        return cur.read_array_inner_slice().unwrap_or("");
+    }
+    if !cur.consume_byte(b'{') {
+        return "";
+    }
+    cur.skip_ws();
+    if cur.consume_byte(b'}') {
+        return "";
+    }
+    loop {
+        let Some(key) = cur.parse_string() else {
+            return "";
+        };
+        cur.skip_ws();
+        if !cur.consume_byte(b':') {
+            return "";
+        }
+        if matches!(key.as_str(), "replays" | "items" | "entries") {
+            return cur.read_array_inner_slice().unwrap_or("");
+        }
+        if cur.skip_value(1).is_none() {
+            return "";
+        }
+        cur.skip_ws();
+        if cur.consume_byte(b',') {
+            continue;
+        }
+        return "";
+    }
+}
+
+pub(crate) fn build_merged_replay_catalog_json(
+    local_ring: &[BrowserLocalReplay],
+    server_replays_json: &str,
+) -> String {
+    let server_inner = extract_replays_inner_items_slice(server_replays_json);
+    let mut out = String::with_capacity(local_ring.len() * 140 + server_inner.len() + 4);
+    out.push('[');
+    let mut emitted = 0usize;
+    for item in local_ring {
+        if emitted > 0 {
+            out.push(',');
+        }
+        emitted += 1;
+        let sanitized = sanitize_replay_tag(&item.tag);
+        let digest = if is_valid_digest_hex(&item.digest) {
+            item.digest.to_ascii_lowercase()
+        } else {
+            fnv1a64_hex(&item.bytes)
+        };
+        let digest8: String = digest.chars().take(8).collect();
+        let file_label = format!("[本机浏览器] {sanitized}_{digest8}.ttrep");
+        let url = format!("{LOCAL_REPLAY_URL_PREFIX}{digest}");
+        out.push_str("{\"file\":");
+        out.push_str(&escape_json_string(&file_label));
+        out.push_str(",\"url\":");
+        out.push_str(&escape_json_string(&url));
+        out.push_str(",\"size_bytes\":");
+        out.push_str(&item.bytes.len().to_string());
+        out.push('}');
+    }
+    if !server_inner.is_empty() {
+        if emitted > 0 {
+            out.push(',');
+        }
+        out.push_str(server_inner);
+    }
+    out.push(']');
+    out
+}
+
+pub(crate) fn normalize_ws_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let (scheme_norm, rest) = if bytes.len() >= 5 && bytes[..5].eq_ignore_ascii_case(b"ws://") {
+        ("ws://", &trimmed[5..])
+    } else if bytes.len() >= 6 && bytes[..6].eq_ignore_ascii_case(b"wss://") {
+        ("wss://", &trimmed[6..])
+    } else {
+        return trimmed.trim_end_matches('/').to_string();
+    };
+    let split_idx = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host_port = rest[..split_idx].trim().to_ascii_lowercase();
+    if host_port.is_empty() {
+        return String::new();
+    }
+    let tail = rest[split_idx..].trim_end_matches('/');
+    format!("{scheme_norm}{host_port}{tail}")
+}
+
+#[inline]
+pub(crate) fn normalize_room_id(raw: &str) -> String {
+    raw.trim().to_string()
+}
+
+pub(crate) fn seat_role_tag<T: std::fmt::Debug>(role: &T) -> &'static str {
+    let dbg = format!("{role:?}");
+    if dbg.eq_ignore_ascii_case("Spectator") {
+        "spectator"
+    } else if dbg.eq_ignore_ascii_case("BotBridge") {
+        "bot_bridge"
+    } else if dbg.eq_ignore_ascii_case("ServerLaika") {
+        "server_laika"
+    } else {
+        "human"
+    }
+}
+
+pub(crate) fn encode_reconnect_session_json(rec: &ReconnectSessionRecord) -> String {
+    let ws = normalize_ws_url(&rec.ws_url);
+    let room = normalize_room_id(&rec.room_id);
+    let name = rec.player_name.trim();
+    let role = rec.role.trim().to_ascii_lowercase();
+    format!(
+        "{{\"ws_url\":{},\"room_id\":{},\"player_name\":{},\"role\":{},\"token\":\"{}\"}}",
+        escape_json_string(&ws),
+        escape_json_string(&room),
+        escape_json_string(name),
+        escape_json_string(&role),
+        rec.token,
+    )
+}
+
+pub(crate) fn decode_reconnect_session_json(json: &str) -> Option<ReconnectSessionRecord> {
+    let mut cur = MiniJsonCur::new(json);
+    cur.skip_ws();
+    if !cur.consume_byte(b'{') {
+        return None;
+    }
+    cur.skip_ws();
+    if cur.consume_byte(b'}') {
+        return None;
+    }
+    let mut ws_url = String::new();
+    let mut room_id = String::new();
+    let mut player_name = String::new();
+    let mut role = String::new();
+    let mut token_opt: Option<u64> = None;
+
+    loop {
+        let key = cur.parse_string()?;
+        cur.skip_ws();
+        if !cur.consume_byte(b':') {
+            return None;
+        }
+        match key.as_str() {
+            "ws_url" => ws_url = cur.parse_string()?,
+            "room_id" => room_id = cur.parse_string()?,
+            "player_name" => player_name = cur.parse_string()?,
+            "role" => role = cur.parse_string()?,
+            "token" => token_opt = cur.parse_u64(),
+            _ => cur.skip_value(1)?,
+        }
+        cur.skip_ws();
+        if cur.consume_byte(b',') {
+            continue;
+        }
+        if cur.consume_byte(b'}') {
+            break;
+        }
+        return None;
+    }
+
+    let clean_ws = normalize_ws_url(&ws_url);
+    let clean_room = normalize_room_id(&room_id);
+    let clean_role = role.trim().to_ascii_lowercase();
+    let token = token_opt?;
+    if clean_ws.is_empty()
+        || clean_room.is_empty()
+        || token == 0
+        || !matches!(clean_role.as_str(), "human" | "spectator")
+    {
+        return None;
+    }
+    Some(ReconnectSessionRecord {
+        ws_url: clean_ws,
+        room_id: clean_room,
+        player_name: player_name.trim().to_string(),
+        role: clean_role,
+        token,
+    })
+}
+
+pub(crate) fn map_physical_safe_area_to_logical(
+    top: f32,
+    right: f32,
+    bottom: f32,
+    left: f32,
+    soft_landscape_cw90: bool,
+) -> (f32, f32, f32, f32) {
+    if soft_landscape_cw90 {
+        // +90 deg CW rotation: (app_x, app_y) = (phys_y, W - phys_x)
+        // app top (app_y=0 -> phys_x=W) = physical right
+        // app right (app_x=H -> phys_y=H) = physical bottom
+        // app bottom (app_y=W -> phys_x=0) = physical left
+        // app left (app_x=0 -> phys_y=0, notch) = physical top
+        (right, bottom, left, top)
+    } else {
+        (top, right, bottom, left)
+    }
 }
 
 fn looks_like_nonempty_json_object(raw: &str) -> bool {
@@ -561,6 +1444,13 @@ struct PlayShellState {
     mixer: Rc<RefCell<crate::WebAudioMixer>>,
     boot_cfg: PlayBootConfig,
     app: ClientApp,
+    is_loopback_origin: bool,
+    server_loopback_storage_denied: bool,
+    local_prefs_mutated_since_boot: bool,
+    local_replay_ring: Vec<BrowserLocalReplay>,
+    latest_server_replays_json: String,
+    in_flight_replay_digests: HashSet<String>,
+    last_saved_reconnect_session: Option<ReconnectSessionRecord>,
     last_viewport: Viewport,
     last_render_ms: Option<f64>,
     raf_handle: Option<i32>,
@@ -700,18 +1590,24 @@ impl PlayShellState {
             .ok()
             .map(|s| parse_css_px(&s))
             .unwrap_or(0.0);
-        if self.is_soft_landscape_rotated_now() {
-            // Canvas is rotated +90deg clockwise: logical top=physical left, right=top, bottom=right, left=bottom.
-            self.app.set_safe_area_insets(left, top, right, bottom);
-        } else {
-            self.app.set_safe_area_insets(top, right, bottom, left);
-        }
+        let (raw_w, raw_h) = self.raw_window_css_size();
+        let (l_top, l_right, l_bottom, l_left) = map_physical_safe_area_to_logical(
+            top,
+            right,
+            bottom,
+            left,
+            self.force_landscape && raw_h > raw_w,
+        );
+        self.app
+            .set_safe_area_insets(l_top, l_right, l_bottom, l_left);
     }
 
-    #[inline]
-    fn is_soft_landscape_rotated_now(&self) -> bool {
-        let (raw_w, raw_h) = self.raw_window_css_size();
-        self.is_soft_landscape_rotated(raw_w, raw_h)
+    fn refresh_merged_replay_catalog(&mut self) {
+        let combined = build_merged_replay_catalog_json(
+            &self.local_replay_ring,
+            &self.latest_server_replays_json,
+        );
+        self.app.set_replays_catalog_json(&combined);
     }
 
     fn map_client_point(&self, client_x: f32, client_y: f32) -> (f32, f32, bool) {
@@ -905,6 +1801,9 @@ impl PlayShellState {
 #[wasm_bindgen]
 pub fn boot_play_shell(canvas_id: &str) -> Result<(), JsValue> {
     crate::install_panic_hook();
+    if ACTIVE_PLAY_SHELL.with(|slot| slot.borrow().upgrade().is_some()) {
+        return Ok(());
+    }
 
     let window = web_sys::window().ok_or_else(|| JsValue::from_str("Missing global Window"))?;
     let document = window
@@ -931,6 +1830,8 @@ pub fn boot_play_shell(canvas_id: &str) -> Result<(), JsValue> {
     let search = loc.search().unwrap_or_default();
     let protocol = loc.protocol().unwrap_or_default();
     let host = loc.host().unwrap_or_default();
+    let hostname = loc.hostname().unwrap_or_default();
+    let is_loopback_origin = is_loopback_hostname(&hostname);
     let default_ws = derive_default_ws_url(&protocol, &host);
     let cfg = PlayBootConfig::from_search(&search, default_seed);
 
@@ -947,18 +1848,57 @@ pub fn boot_play_shell(canvas_id: &str) -> Result<(), JsValue> {
         app.set_coarse_pointer_device(true);
     }
 
-    // Restore localStorage preferences first so explicit URL query parameters always take priority.
+    // Restore browser-authoritative localStorage preferences first, then tab-scoped session
+    // lobby defaults, so explicit URL query parameters always take top priority.
     let mut restored_local_prefs = false;
+    let mut initial_local_replays: Vec<BrowserLocalReplay> = Vec::new();
     if let Ok(Some(storage)) = window.local_storage() {
-        if let Ok(Some(saved_json)) = storage.get_item(STORAGE_PREFS_KEY) {
-            if looks_like_nonempty_json_object(&saved_json) {
-                app.apply_preferences_json(&saved_json);
-                restored_local_prefs = true;
+        let saved_prefs_opt = storage
+            .get_item(STORAGE_PREFS_KEY)
+            .ok()
+            .flatten()
+            .filter(|s| looks_like_nonempty_json_object(s))
+            .or_else(|| {
+                let legacy = storage
+                    .get_item("tt4399_rust_prefs")
+                    .ok()
+                    .flatten()
+                    .filter(|s| looks_like_nonempty_json_object(s))?;
+                let _ = storage.set_item(STORAGE_PREFS_KEY, &legacy);
+                let _ = storage.remove_item("tt4399_rust_prefs");
+                Some(legacy)
+            });
+        if let Some(saved_json) = saved_prefs_opt {
+            app.apply_preferences_json(&saved_json);
+            restored_local_prefs = true;
+        }
+        if let Ok(Some(saved_ring_json)) = storage.get_item(STORAGE_LOCAL_REPLAYS_V1_KEY) {
+            initial_local_replays = parse_local_replay_ring_json(&saved_ring_json);
+        }
+    }
+
+    let mut initial_saved_reconnect: Option<ReconnectSessionRecord> = None;
+    if let Ok(Some(ss)) = window.session_storage() {
+        if let Ok(Some(raw_session)) = ss.get_item(SESSION_RECONNECT_V1_KEY) {
+            if let Some(saved) = decode_reconnect_session_json(&raw_session) {
+                app.apply_saved_session_lobby_defaults(
+                    &saved.ws_url,
+                    &saved.room_id,
+                    &saved.player_name,
+                );
+                initial_saved_reconnect = Some(saved);
+            } else {
+                let _ = ss.remove_item(SESSION_RECONNECT_V1_KEY);
             }
         }
     }
 
     cfg.apply_to_app(&mut app, true);
+
+    if !initial_local_replays.is_empty() {
+        let initial_catalog = build_merged_replay_catalog_json(&initial_local_replays, "[]");
+        app.set_replays_catalog_json(&initial_catalog);
+    }
 
     let painter = crate::WebCanvas2dPainter::new(document.clone(), canvas.clone())?;
     let mixer = crate::WebAudioMixer::new(window.clone());
@@ -977,6 +1917,13 @@ pub fn boot_play_shell(canvas_id: &str) -> Result<(), JsValue> {
         mixer,
         boot_cfg: cfg,
         app,
+        is_loopback_origin,
+        server_loopback_storage_denied: false,
+        local_prefs_mutated_since_boot: false,
+        local_replay_ring: initial_local_replays,
+        latest_server_replays_json: String::from("[]"),
+        in_flight_replay_digests: HashSet::new(),
+        last_saved_reconnect_session: initial_saved_reconnect,
         last_viewport: initial_vp,
         last_render_ms: None,
         raf_handle: None,
@@ -1343,6 +2290,10 @@ fn execute_host_command(state_rc: &Rc<RefCell<PlayShellState>>, cmd: HostCommand
         HostCommand::WsDisconnect => {
             if let Ok(mut st) = state_rc.try_borrow_mut() {
                 st.teardown_active_ws();
+                st.last_saved_reconnect_session = None;
+                if let Ok(Some(ss)) = st.window.session_storage() {
+                    let _ = ss.remove_item(SESSION_RECONNECT_V1_KEY);
+                }
             }
         }
         HostCommand::CopyText(text) => {
@@ -1363,7 +2314,7 @@ fn execute_host_command(state_rc: &Rc<RefCell<PlayShellState>>, cmd: HostCommand
             download_replay_blob(state_rc, &filename, &bytes);
         }
         HostCommand::UploadAutoReplay { tag, bytes } => {
-            upload_auto_replay(state_rc, tag, bytes, true);
+            upload_auto_replay(state_rc, tag, bytes);
         }
         HostCommand::FetchReplayUrl { url, title } => {
             fetch_replay_from_url(state_rc, &url, title);
@@ -1479,6 +2430,46 @@ fn connect_websocket(state_rc: &Rc<RefCell<PlayShellState>>, ws_url: &str) {
         let Ok(mut st) = state_rc.try_borrow_mut() else {
             return;
         };
+        // Before opening the WebSocket (so it executes before `on_ws_open()` builds `JoinRoom`),
+        // seed tab-scoped reconnect token from `sessionStorage` if normalized `(ws_url, room_id)`
+        // and `role` match, or purge stale sessionStorage if target `(ws_url, room_id)` changed.
+        let (target_ws, target_room, target_role) = st.app.online_connection_target();
+        let target_ws_owned = target_ws.to_string();
+        let target_room_owned = target_room.to_string();
+        let target_role_str = seat_role_tag(&target_role);
+        let norm_ws = normalize_ws_url(&target_ws_owned);
+        let norm_room = normalize_room_id(&target_room_owned);
+
+        let mut clear_cached_reconnect = false;
+        if let Ok(Some(ss)) = st.window.session_storage() {
+            if let Ok(Some(raw_saved)) = ss.get_item(SESSION_RECONNECT_V1_KEY) {
+                match decode_reconnect_session_json(&raw_saved) {
+                    Some(saved) => {
+                        if saved.ws_url == norm_ws && saved.room_id == norm_room {
+                            if saved.role == target_role_str {
+                                let _ = st.app.seed_reconnect_token_if_matching(
+                                    &target_ws_owned,
+                                    &target_room_owned,
+                                    target_role,
+                                    saved.token,
+                                );
+                            }
+                        } else {
+                            let _ = ss.remove_item(SESSION_RECONNECT_V1_KEY);
+                            clear_cached_reconnect = true;
+                        }
+                    }
+                    None => {
+                        let _ = ss.remove_item(SESSION_RECONNECT_V1_KEY);
+                        clear_cached_reconnect = true;
+                    }
+                }
+            }
+        }
+        if clear_cached_reconnect {
+            st.last_saved_reconnect_session = None;
+        }
+
         st.teardown_active_ws();
         st.ws_generation = st.ws_generation.wrapping_add(1);
         st.ws_generation
@@ -1537,6 +2528,41 @@ fn connect_websocket(state_rc: &Rc<RefCell<PlayShellState>>, ws_url: &str) {
                 } else {
                     let now_ms = st.now_ms();
                     st.app.on_ws_binary(&bytes, now_ms);
+                    let active_rec =
+                        st.app
+                            .active_reconnect_session()
+                            .and_then(|(ws, room, name, role, token)| {
+                                let clean_ws = normalize_ws_url(ws);
+                                let clean_room = normalize_room_id(room);
+                                if token == 0 || clean_ws.is_empty() || clean_room.is_empty() {
+                                    None
+                                } else {
+                                    Some(ReconnectSessionRecord {
+                                        ws_url: clean_ws,
+                                        room_id: clean_room,
+                                        player_name: name.trim().to_string(),
+                                        role: seat_role_tag(&role).to_string(),
+                                        token,
+                                    })
+                                }
+                            });
+                    match active_rec {
+                        Some(rec) => {
+                            if st.last_saved_reconnect_session.as_ref() != Some(&rec) {
+                                let encoded = encode_reconnect_session_json(&rec);
+                                if let Ok(Some(ss)) = st.window.session_storage() {
+                                    let _ = ss.set_item(SESSION_RECONNECT_V1_KEY, &encoded);
+                                }
+                                st.last_saved_reconnect_session = Some(rec);
+                            }
+                        }
+                        None => {
+                            st.last_saved_reconnect_session = None;
+                            if let Ok(Some(ss)) = st.window.session_storage() {
+                                let _ = ss.remove_item(SESSION_RECONNECT_V1_KEY);
+                            }
+                        }
+                    }
                     true
                 }
             };
@@ -1772,6 +2798,9 @@ fn fetch_initial_server_preferences(
         let Ok(st) = state_rc.try_borrow() else {
             return;
         };
+        if st.server_loopback_storage_denied {
+            return;
+        }
         st.window.clone()
     };
 
@@ -1783,6 +2812,11 @@ fn fetch_initial_server_preferences(
             let Ok(resp) = resp_val.dyn_into::<Response>() else {
                 return;
             };
+            if resp.status() == 403 {
+                promote_replay_and_outbox_to_browser_local_ring(&rc, None, true);
+                pump_after_app_mutation(&rc);
+                return;
+            }
             if !resp.ok() {
                 return;
             }
@@ -1801,28 +2835,62 @@ fn fetch_initial_server_preferences(
                             let Ok(mut st) = rc2.try_borrow_mut() else {
                                 return;
                             };
-                            st.app.apply_preferences_json(&text);
-                            // Preserve explicit URL params (without restarting an autostarted match).
-                            let boot_cfg = st.boot_cfg.clone();
-                            if !boot_cfg.autostart {
-                                boot_cfg.apply_to_app(&mut st.app, false);
-                            } else if let Some(mode) = boot_cfg.mouse_mode {
-                                st.app.session_mut().mouse_mut().set_mode(mode);
+                            let local_prefs_empty = st
+                                .window
+                                .local_storage()
+                                .ok()
+                                .flatten()
+                                .and_then(|s| s.get_item(STORAGE_PREFS_KEY).ok().flatten())
+                                .map(|v| !looks_like_nonempty_json_object(&v))
+                                .unwrap_or(!restored_local_prefs);
+                            let allow_overwrite = !st.local_prefs_mutated_since_boot
+                                && (st.is_loopback_origin || local_prefs_empty);
+                            if !allow_overwrite {
+                                None
+                            } else {
+                                st.app.apply_preferences_json(&text);
+                                if st.active_ws.is_none() {
+                                    if let Ok(Some(ss)) = st.window.session_storage() {
+                                        if let Ok(Some(raw_ss)) =
+                                            ss.get_item(SESSION_RECONNECT_V1_KEY)
+                                        {
+                                            if let Some(saved) =
+                                                decode_reconnect_session_json(&raw_ss)
+                                            {
+                                                st.app.apply_saved_session_lobby_defaults(
+                                                    &saved.ws_url,
+                                                    &saved.room_id,
+                                                    &saved.player_name,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                // Preserve explicit URL params (without restarting an autostarted match).
+                                let boot_cfg = st.boot_cfg.clone();
+                                if !boot_cfg.autostart {
+                                    boot_cfg.apply_to_app(&mut st.app, false);
+                                } else if let Some(mode) = boot_cfg.mouse_mode {
+                                    st.app.session_mut().mouse_mut().set_mode(mode);
+                                }
+                                Some(st.window.clone())
                             }
-                            Some(st.window.clone())
                         };
                         if let Some(win) = win_opt {
                             if let Ok(Some(storage)) = win.local_storage() {
                                 let _ = storage.set_item(STORAGE_PREFS_KEY, text.trim());
                             }
+                            pump_after_app_mutation(&rc2);
                         }
-                        pump_after_app_mutation(&rc2);
                     } else if restored_local_prefs {
-                        // Disk `logs/preferences.json` was empty `{}`; backfill it from local prefs.
-                        let exported = rc2
-                            .try_borrow()
-                            .ok()
-                            .map(|st| st.app.export_preferences_json());
+                        // Disk `logs/preferences.json` was empty `{}`; backfill it on loopback only.
+                        let exported = rc2.try_borrow().ok().and_then(|st| {
+                            if !st.server_loopback_storage_denied && st.is_loopback_origin {
+                                Some(st.app.export_preferences_json())
+                            } else {
+                                None
+                            }
+                        });
                         if let Some(json) = exported {
                             if looks_like_nonempty_json_object(&json) {
                                 post_preferences_to_server(&rc2, &json);
@@ -1838,12 +2906,18 @@ fn fetch_initial_server_preferences(
 }
 
 fn save_preferences_dual(state_rc: &Rc<RefCell<PlayShellState>>, json: &str) {
-    if let Ok(st) = state_rc.try_borrow() {
+    let should_post = if let Ok(mut st) = state_rc.try_borrow_mut() {
+        st.local_prefs_mutated_since_boot = true;
         if let Ok(Some(storage)) = st.window.local_storage() {
             let _ = storage.set_item(STORAGE_PREFS_KEY, json);
         }
+        !st.server_loopback_storage_denied
+    } else {
+        false
+    };
+    if should_post {
+        post_preferences_to_server(state_rc, json);
     }
-    post_preferences_to_server(state_rc, json);
 }
 
 fn post_preferences_to_server(state_rc: &Rc<RefCell<PlayShellState>>, json: &str) {
@@ -1851,6 +2925,9 @@ fn post_preferences_to_server(state_rc: &Rc<RefCell<PlayShellState>>, json: &str
         let Ok(st) = state_rc.try_borrow() else {
             return;
         };
+        if st.server_loopback_storage_denied {
+            return;
+        }
         st.window.clone()
     };
     let init = RequestInit::new();
@@ -1860,9 +2937,12 @@ fn post_preferences_to_server(state_rc: &Rc<RefCell<PlayShellState>>, json: &str
     spawn_promise_pair(
         state_rc,
         &promise,
-        |_rc, resp_val| {
+        |rc, resp_val| {
             if let Ok(resp) = resp_val.dyn_into::<Response>() {
-                let _confirmed = resp.ok();
+                if resp.status() == 403 {
+                    promote_replay_and_outbox_to_browser_local_ring(&rc, None, true);
+                    pump_after_app_mutation(&rc);
+                }
             }
         },
         |_rc, _err| {},
@@ -1911,7 +2991,10 @@ fn fetch_single_catalog(
                         match kind {
                             CatalogKind::Bots => st.app.set_bot_catalog_json(&json),
                             CatalogKind::Mods => st.app.set_mods_catalog_json(&json),
-                            CatalogKind::Replays => st.app.set_replays_catalog_json(&json),
+                            CatalogKind::Replays => {
+                                st.latest_server_replays_json = json;
+                                st.refresh_merged_replay_catalog();
+                            }
                         }
                     }
                     pump_after_app_mutation(&rc2);
@@ -1923,117 +3006,369 @@ fn fetch_single_catalog(
     );
 }
 
-fn enqueue_pending_replay_in_storage(window: &Window, tag: String, bytes: Vec<u8>) {
-    if bytes.is_empty() || bytes.len() > MAX_PENDING_REPLAY_ITEM_BYTES {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalRingPersistOutcome {
+    Saved,
+    StorageUnavailable,
+    QuotaFullSessionOnly,
+}
+
+fn persist_local_replay_ring_to_storage(
+    window: &Window,
+    ring: &[BrowserLocalReplay],
+) -> LocalRingPersistOutcome {
+    let Ok(Some(storage)) = window.local_storage() else {
+        return LocalRingPersistOutcome::StorageUnavailable;
+    };
+    if ring.is_empty() {
+        let _ = storage.remove_item(STORAGE_LOCAL_REPLAYS_V1_KEY);
+        return LocalRingPersistOutcome::Saved;
+    }
+    let mut count = ring.len().min(MAX_PERSISTED_LOCAL_REPLAYS);
+    while count >= 1 {
+        let encoded = serialize_local_replay_ring_json(&ring[..count]);
+        if storage
+            .set_item(STORAGE_LOCAL_REPLAYS_V1_KEY, &encoded)
+            .is_ok()
+        {
+            return LocalRingPersistOutcome::Saved;
+        }
+        count -= 1;
+    }
+    LocalRingPersistOutcome::QuotaFullSessionOnly
+}
+
+fn persist_outbox_to_storage(storage: &web_sys::Storage, outbox: &[ReplayOutboxEntry]) {
+    if outbox.is_empty() {
+        let _ = storage.remove_item(STORAGE_REPLAY_OUTBOX_V2_KEY);
+        return;
+    }
+    let mut start = outbox.len().saturating_sub(MAX_REPLAY_OUTBOX_ENTRIES);
+    while start < outbox.len() {
+        let encoded = serialize_replay_outbox_json(&outbox[start..]);
+        if storage
+            .set_item(STORAGE_REPLAY_OUTBOX_V2_KEY, &encoded)
+            .is_ok()
+        {
+            return;
+        }
+        start += 1;
+    }
+}
+
+fn load_and_migrate_outbox_from_storage(window: &Window) -> Vec<ReplayOutboxEntry> {
+    let Ok(Some(storage)) = window.local_storage() else {
+        return Vec::new();
+    };
+    let mut outbox = storage
+        .get_item(STORAGE_REPLAY_OUTBOX_V2_KEY)
+        .ok()
+        .flatten()
+        .map(|raw| parse_replay_outbox_json(&raw))
+        .unwrap_or_default();
+
+    let mut migrated = false;
+    for legacy_key in [
+        LEGACY_PENDING_REPLAYS_V1_KEY,
+        LEGACY_TT4399_PENDING_REPLAYS_KEY,
+    ] {
+        if let Ok(Some(raw_legacy)) = storage.get_item(legacy_key) {
+            let parsed_json = parse_replay_outbox_json(&raw_legacy);
+            if !parsed_json.is_empty() {
+                for entry in parsed_json {
+                    if !outbox
+                        .iter()
+                        .any(|e| e.digest.eq_ignore_ascii_case(&entry.digest))
+                    {
+                        outbox.push(entry);
+                    }
+                }
+            } else {
+                for (tag, bytes) in deserialize_pending_replays(&raw_legacy) {
+                    let digest = fnv1a64_hex(&bytes);
+                    if !outbox
+                        .iter()
+                        .any(|e| e.digest.eq_ignore_ascii_case(&digest))
+                    {
+                        outbox.push(ReplayOutboxEntry { digest, tag, bytes });
+                    }
+                }
+            }
+            let _ = storage.remove_item(legacy_key);
+            migrated = true;
+        }
+    }
+
+    if outbox.len() > MAX_REPLAY_OUTBOX_ENTRIES {
+        let drop_n = outbox.len() - MAX_REPLAY_OUTBOX_ENTRIES;
+        outbox.drain(0..drop_n);
+        migrated = true;
+    }
+    if migrated {
+        persist_outbox_to_storage(&storage, &outbox);
+    }
+    outbox
+}
+
+fn upsert_replay_in_outbox_storage(window: &Window, entry: &ReplayOutboxEntry) {
+    if entry.bytes.is_empty() || entry.bytes.len() > MAX_REPLAY_STORAGE_ITEM_BYTES {
         return;
     }
     let Ok(Some(storage)) = window.local_storage() else {
         return;
     };
-    let mut queue = storage
-        .get_item(STORAGE_PENDING_REPLAYS_KEY)
+    let mut outbox = storage
+        .get_item(STORAGE_REPLAY_OUTBOX_V2_KEY)
         .ok()
         .flatten()
-        .map(|s| deserialize_pending_replays(&s))
+        .map(|raw| parse_replay_outbox_json(&raw))
         .unwrap_or_default();
-    queue.push((tag, bytes));
-    if queue.len() > MAX_PENDING_REPLAY_QUEUE {
-        let drop_n = queue.len() - MAX_PENDING_REPLAY_QUEUE;
-        queue.drain(0..drop_n);
+    outbox.retain(|e| !e.digest.eq_ignore_ascii_case(&entry.digest));
+    outbox.push(entry.clone());
+    persist_outbox_to_storage(&storage, &outbox);
+}
+
+fn remove_replay_digest_from_outbox_storage(window: &Window, digest: &str) {
+    let Ok(Some(storage)) = window.local_storage() else {
+        return;
+    };
+    let Some(raw) = storage
+        .get_item(STORAGE_REPLAY_OUTBOX_V2_KEY)
+        .ok()
+        .flatten()
+    else {
+        return;
+    };
+    let mut outbox = parse_replay_outbox_json(&raw);
+    let before_len = outbox.len();
+    outbox.retain(|e| !e.digest.eq_ignore_ascii_case(digest));
+    if outbox.len() != before_len {
+        persist_outbox_to_storage(&storage, &outbox);
     }
-    let encoded = serialize_pending_replays(&queue);
-    let _ = storage.set_item(STORAGE_PENDING_REPLAYS_KEY, &encoded);
+}
+
+fn promote_replay_and_outbox_to_browser_local_ring(
+    state_rc: &Rc<RefCell<PlayShellState>>,
+    extra_entry: Option<BrowserLocalReplay>,
+    notify_ui: bool,
+) {
+    if let Ok(mut st) = state_rc.try_borrow_mut() {
+        st.server_loopback_storage_denied = true;
+        let drained_outbox = if let Ok(Some(storage)) = st.window.local_storage() {
+            let items = storage
+                .get_item(STORAGE_REPLAY_OUTBOX_V2_KEY)
+                .ok()
+                .flatten()
+                .map(|raw| parse_replay_outbox_json(&raw))
+                .unwrap_or_default();
+            if !items.is_empty() {
+                let _ = storage.remove_item(STORAGE_REPLAY_OUTBOX_V2_KEY);
+            }
+            items
+        } else {
+            Vec::new()
+        };
+
+        let mut touched = false;
+        for item in drained_outbox {
+            upsert_local_replay_ring(
+                &mut st.local_replay_ring,
+                BrowserLocalReplay {
+                    digest: item.digest,
+                    tag: item.tag,
+                    bytes: item.bytes,
+                },
+            );
+            touched = true;
+        }
+        if let Some(extra) = extra_entry {
+            let already_present = st
+                .local_replay_ring
+                .iter()
+                .any(|r| r.digest.eq_ignore_ascii_case(&extra.digest));
+            if !already_present {
+                upsert_local_replay_ring(&mut st.local_replay_ring, extra);
+                touched = true;
+            }
+        }
+
+        if touched {
+            let outcome = persist_local_replay_ring_to_storage(&st.window, &st.local_replay_ring);
+            if notify_ui {
+                st.refresh_merged_replay_catalog();
+                if outcome == LocalRingPersistOutcome::QuotaFullSessionOnly {
+                    st.app.show_toast(QUOTA_TOAST_MSG);
+                }
+            }
+        }
+    }
 }
 
 fn flush_pending_replays_from_storage(state_rc: &Rc<RefCell<PlayShellState>>) {
-    let pending = {
+    let (denied, pending) = {
         let Ok(st) = state_rc.try_borrow() else {
             return;
         };
-        let Ok(Some(storage)) = st.window.local_storage() else {
-            return;
-        };
-        let raw = storage.get_item(STORAGE_PENDING_REPLAYS_KEY).ok().flatten();
-        let _ = storage.remove_item(STORAGE_PENDING_REPLAYS_KEY);
-        raw.map(|s| deserialize_pending_replays(&s))
-            .unwrap_or_default()
+        (
+            st.server_loopback_storage_denied,
+            load_and_migrate_outbox_from_storage(&st.window),
+        )
     };
-
-    for (tag, bytes) in pending {
-        upload_auto_replay(state_rc, tag, bytes, true);
+    if pending.is_empty() {
+        return;
+    }
+    if denied {
+        promote_replay_and_outbox_to_browser_local_ring(state_rc, None, true);
+        pump_after_app_mutation(state_rc);
+        return;
+    }
+    for entry in pending {
+        post_outbox_replay_entry(state_rc, entry);
     }
 }
 
-fn upload_auto_replay(
-    state_rc: &Rc<RefCell<PlayShellState>>,
-    tag: String,
-    bytes: Vec<u8>,
-    requeue_on_fail: bool,
-) {
-    if bytes.is_empty() {
+fn upload_auto_replay(state_rc: &Rc<RefCell<PlayShellState>>, tag: String, bytes: Vec<u8>) {
+    if bytes.is_empty() || bytes.len() > MAX_REPLAY_STORAGE_ITEM_BYTES {
         return;
     }
+    let clean_tag = if tag.trim().is_empty() {
+        String::from("local")
+    } else {
+        tag.trim().to_string()
+    };
+    let digest = fnv1a64_hex(&bytes);
+
+    let denied = state_rc
+        .try_borrow()
+        .map(|st| st.server_loopback_storage_denied)
+        .unwrap_or(false);
+    if denied {
+        promote_replay_and_outbox_to_browser_local_ring(
+            state_rc,
+            Some(BrowserLocalReplay {
+                digest,
+                tag: clean_tag,
+                bytes,
+            }),
+            true,
+        );
+        return;
+    }
+
+    let entry = ReplayOutboxEntry {
+        digest,
+        tag: clean_tag,
+        bytes,
+    };
+    if let Ok(st) = state_rc.try_borrow() {
+        upsert_replay_in_outbox_storage(&st.window, &entry);
+    }
+    post_outbox_replay_entry(state_rc, entry);
+}
+
+fn post_outbox_replay_entry(state_rc: &Rc<RefCell<PlayShellState>>, entry: ReplayOutboxEntry) {
     let window = {
-        let Ok(st) = state_rc.try_borrow() else {
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
             return;
         };
+        if st.server_loopback_storage_denied {
+            drop(st);
+            promote_replay_and_outbox_to_browser_local_ring(
+                state_rc,
+                Some(BrowserLocalReplay {
+                    digest: entry.digest,
+                    tag: entry.tag,
+                    bytes: entry.bytes,
+                }),
+                true,
+            );
+            return;
+        }
+        if !st.in_flight_replay_digests.insert(entry.digest.clone()) {
+            return;
+        }
         st.window.clone()
     };
 
-    let clean_tag = if tag.trim().is_empty() {
+    let clean_tag = if entry.tag.trim().is_empty() {
         "local"
     } else {
-        tag.trim()
+        entry.tag.trim()
     };
     let url = format!(
         "/api/replays/save?tag={}",
         percent_encode_component(clean_tag)
     );
-    let u8_arr = js_sys::Uint8Array::from(bytes.as_slice());
+    let u8_arr = js_sys::Uint8Array::from(entry.bytes.as_slice());
     let init = RequestInit::new();
     init.set_method("POST");
     init.set_body(u8_arr.as_ref());
 
     let promise = window.fetch_with_str_and_init(&url, &init);
-    let tag_err = tag.clone();
-    let bytes_err = bytes.clone();
+    let digest_ok = entry.digest.clone();
+    let tag_ok = entry.tag;
+    let bytes_ok = entry.bytes;
+    let digest_err = entry.digest;
+
     spawn_promise_pair(
         state_rc,
         &promise,
         move |rc, resp_val| {
-            let ok = resp_val
-                .dyn_into::<Response>()
-                .map(|r| r.ok())
-                .unwrap_or(false);
-            if ok {
-                fetch_single_catalog(&rc, "/api/replays", CatalogKind::Replays);
-            } else if requeue_on_fail {
-                if let Ok(st) = rc.try_borrow() {
-                    enqueue_pending_replay_in_storage(&st.window, tag.clone(), bytes.clone());
-                }
+            if let Ok(mut st) = rc.try_borrow_mut() {
+                st.in_flight_replay_digests.remove(&digest_ok);
             }
+            let Ok(resp) = resp_val.dyn_into::<Response>() else {
+                return;
+            };
+            let status = resp.status();
+            if resp.ok() {
+                if let Ok(st) = rc.try_borrow() {
+                    remove_replay_digest_from_outbox_storage(&st.window, &digest_ok);
+                }
+                fetch_single_catalog(&rc, "/api/replays", CatalogKind::Replays);
+            } else if status == 400 {
+                // Corrupt/invalid replay payload: remove only this digest so it never retries forever.
+                if let Ok(st) = rc.try_borrow() {
+                    remove_replay_digest_from_outbox_storage(&st.window, &digest_ok);
+                }
+            } else if status == 403 {
+                promote_replay_and_outbox_to_browser_local_ring(
+                    &rc,
+                    Some(BrowserLocalReplay {
+                        digest: digest_ok.clone(),
+                        tag: tag_ok.clone(),
+                        bytes: bytes_ok.clone(),
+                    }),
+                    true,
+                );
+                pump_after_app_mutation(&rc);
+            }
+            // Other transient HTTP errors (5xx) stay in `tank_replay_outbox_v2` for future retry.
         },
         move |rc, _err| {
-            if requeue_on_fail {
-                if let Ok(st) = rc.try_borrow() {
-                    enqueue_pending_replay_in_storage(&st.window, tag_err.clone(), bytes_err.clone());
-                }
+            if let Ok(mut st) = rc.try_borrow_mut() {
+                st.in_flight_replay_digests.remove(&digest_err);
             }
+            // Network errors stay in `tank_replay_outbox_v2` for next boot retry.
         },
     );
 }
 
 fn flush_partial_replay_on_page_unload(state_rc: &Rc<RefCell<PlayShellState>>) {
-    let (window, partial) = {
+    let (window, denied, partial) = {
         let Ok(mut st) = state_rc.try_borrow_mut() else {
             return;
         };
-        (st.window.clone(), st.app.flush_partial_replay_on_unload())
+        (
+            st.window.clone(),
+            st.server_loopback_storage_denied,
+            st.app.flush_partial_replay_on_unload(),
+        )
     };
     let Some((tag, bytes)) = partial else {
         return;
     };
-    if bytes.is_empty() {
+    if bytes.is_empty() || bytes.len() > MAX_REPLAY_STORAGE_ITEM_BYTES {
         return;
     }
 
@@ -2042,6 +3377,32 @@ fn flush_partial_replay_on_page_unload(state_rc: &Rc<RefCell<PlayShellState>>) {
     } else {
         tag.trim()
     };
+    let digest = fnv1a64_hex(&bytes);
+
+    if denied {
+        promote_replay_and_outbox_to_browser_local_ring(
+            state_rc,
+            Some(BrowserLocalReplay {
+                digest,
+                tag: clean_tag.to_string(),
+                bytes,
+            }),
+            false,
+        );
+        return;
+    }
+
+    // ALWAYS persist to `tank_replay_outbox_v2` BEFORE calling `navigator.sendBeacon`:
+    // `sendBeacon` returning `true` only means queued by browser (NOT HTTP 200). If `sendBeacon`
+    // succeeds on loopback, server deduplicates by digest; if it fails or hits 403 on non-loopback,
+    // next boot rescues the replay from `tank_replay_outbox_v2` with zero data loss.
+    let outbox_entry = ReplayOutboxEntry {
+        digest,
+        tag: clean_tag.to_string(),
+        bytes: bytes.clone(),
+    };
+    upsert_replay_in_outbox_storage(&window, &outbox_entry);
+
     let url = format!(
         "/api/replays/save?tag={}",
         percent_encode_component(clean_tag)
@@ -2068,13 +3429,42 @@ fn flush_partial_replay_on_page_unload(state_rc: &Rc<RefCell<PlayShellState>>) {
             &JsValue::TRUE,
         );
         let _ = window.fetch_with_str_and_init(&url, &init);
-        enqueue_pending_replay_in_storage(&window, tag, bytes);
     }
 }
 
 fn fetch_replay_from_url(state_rc: &Rc<RefCell<PlayShellState>>, url: &str, title: String) {
     let clean_url = url.trim();
     if clean_url.is_empty() {
+        return;
+    }
+    if let Some(raw_digest) = clean_url.strip_prefix(LOCAL_REPLAY_URL_PREFIX) {
+        let digest = raw_digest.trim();
+        let found_bytes = state_rc.try_borrow().ok().and_then(|st| {
+            st.local_replay_ring
+                .iter()
+                .find(|r| r.digest.eq_ignore_ascii_case(digest))
+                .map(|r| r.bytes.clone())
+                .or_else(|| {
+                    let storage = st.window.local_storage().ok().flatten()?;
+                    let raw_ring = storage.get_item(STORAGE_LOCAL_REPLAYS_V1_KEY).ok().flatten()?;
+                    parse_local_replay_ring_json(&raw_ring)
+                        .into_iter()
+                        .find(|r| r.digest.eq_ignore_ascii_case(digest))
+                        .map(|r| r.bytes)
+                })
+        });
+        if let Ok(mut st) = state_rc.try_borrow_mut() {
+            match found_bytes {
+                Some(bytes) => {
+                    if let Err(err) = st.app.load_replay_bytes(&title, &bytes) {
+                        st.app.show_toast(format!("回放加载失败：{err}"));
+                    }
+                }
+                None => {
+                    st.app.show_toast("本地浏览器回放不存在或已被清理");
+                }
+            }
+        }
         return;
     }
     let window = {
@@ -3271,14 +4661,13 @@ mod tests {
             map_client_to_logical_canvas(195.0, 422.0, 390.0, 844.0, 0.0, 0.0, 390.0, 844.0, true);
         assert!((lx_mid - 422.0).abs() < 1e-4 && (ly_mid - 195.0).abs() < 1e-4 && in_mid);
 
-        // Pending replay storage ring serialization round-trip.
-        let sample = vec![
+        // Legacy TSV pending replay migration decoder.
+        let legacy_tsv = "duel_%E8%8E%B1%E5%8D%A1\t5454525001\nonline_8p\tdeadbeef";
+        let expected = vec![
             (String::from("duel_莱卡"), vec![0x54, 0x54, 0x52, 0x50, 0x01]),
             (String::from("online_8p"), vec![0xde, 0xad, 0xbe, 0xef]),
         ];
-        let encoded = serialize_pending_replays(&sample);
-        let decoded = deserialize_pending_replays(&encoded);
-        assert_eq!(decoded, sample);
+        assert_eq!(deserialize_pending_replays(legacy_tsv), expected);
 
         #[derive(Debug)]
         enum MockConn {
@@ -3291,6 +4680,227 @@ mod tests {
         assert_eq!(online_state_label(&MockConn::Connecting), "connecting");
         assert_eq!(online_state_label(&MockConn::Lobby), "lobby");
         assert_eq!(online_state_label(&MockConn::InMatch), "match");
+    }
+
+    #[test]
+    fn soft_landscape_cw90_safe_area_mapping_matches_physical_edges() {
+        assert_eq!(
+            map_physical_safe_area_to_logical(47.0, 2.0, 34.0, 0.0, true),
+            (2.0, 34.0, 0.0, 47.0)
+        );
+        assert_eq!(
+            map_physical_safe_area_to_logical(47.0, 2.0, 34.0, 0.0, false),
+            (47.0, 2.0, 34.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn fnv1a64_digest_and_base64_roundtrip_deterministically() {
+        assert_eq!(fnv1a64_hex(b""), "cbf29ce484222325");
+        assert_eq!(fnv1a64_hex(b"foobar"), "85944171f73967e8");
+
+        let payload = b"TTRP\x02\x00\x43\x99\xff\x01hello_tank";
+        let d1 = fnv1a64_hex(payload);
+        let d2 = fnv1a64_hex(payload);
+        assert_eq!(d1, d2);
+        assert_eq!(d1.len(), 16);
+        assert!(d1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+
+        let all_bytes: Vec<u8> = (0u8..=255).collect();
+        assert_eq!(
+            decode_base64(&encode_base64(&all_bytes)).as_deref(),
+            Some(all_bytes.as_slice())
+        );
+        for len in 0..=67 {
+            let sample: Vec<u8> = (0..len).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+            let b64 = encode_base64(&sample);
+            assert_eq!(decode_base64(&b64).as_deref(), Some(sample.as_slice()));
+        }
+        assert!(decode_base64("abcde").is_none());
+        assert!(decode_base64("a=bc").is_none());
+    }
+
+    #[test]
+    fn replay_outbox_v2_and_browser_local_ring_json_roundtrip_and_dedup() {
+        let bytes_a = vec![0x54, 0x54, 0x52, 0x50, 0x02, 0x10, 0x20];
+        let bytes_b = vec![0x54, 0x54, 0x52, 0x50, 0x02, 0xaa, 0xbb, 0xcc];
+        let digest_a = fnv1a64_hex(&bytes_a);
+        let digest_b = fnv1a64_hex(&bytes_b);
+
+        let outbox = vec![
+            ReplayOutboxEntry {
+                digest: digest_a.clone(),
+                tag: String::from("duel_\"莱卡\"\\v2"),
+                bytes: bytes_a.clone(),
+            },
+            ReplayOutboxEntry {
+                digest: digest_b.clone(),
+                tag: String::from("online_room_8p"),
+                bytes: bytes_b.clone(),
+            },
+        ];
+        let outbox_json = serialize_replay_outbox_json(&outbox);
+        let mut parsed_outbox = parse_replay_outbox_json(&outbox_json);
+        assert_eq!(parsed_outbox, outbox);
+
+        // Removing only one confirmed digest preserves remaining sibling outbox entries.
+        parsed_outbox.retain(|e| e.digest != digest_a);
+        assert_eq!(parsed_outbox.len(), 1);
+        assert_eq!(parsed_outbox[0].digest, digest_b);
+
+        // Browser-local replay ring: newest-first ordering, digest deduplication, 12-cap & 8-persist slice.
+        let mut ring: Vec<BrowserLocalReplay> = Vec::new();
+        for idx in 0u8..15 {
+            let b = vec![0x54, 0x54, 0x52, 0x50, idx];
+            upsert_local_replay_ring(
+                &mut ring,
+                BrowserLocalReplay {
+                    digest: fnv1a64_hex(&b),
+                    tag: format!("match_{idx}"),
+                    bytes: b,
+                },
+            );
+        }
+        assert_eq!(ring.len(), MAX_MEMORY_LOCAL_REPLAYS);
+        assert_eq!(ring[0].tag, "match_14");
+        assert_eq!(ring[11].tag, "match_3");
+
+        // Re-inserting an existing digest moves it to index 0 without growing length.
+        let dup_bytes = vec![0x54, 0x54, 0x52, 0x50, 5];
+        upsert_local_replay_ring(
+            &mut ring,
+            BrowserLocalReplay {
+                digest: fnv1a64_hex(&dup_bytes),
+                tag: String::from("match_5_updated"),
+                bytes: dup_bytes,
+            },
+        );
+        assert_eq!(ring.len(), MAX_MEMORY_LOCAL_REPLAYS);
+        assert_eq!(ring[0].tag, "match_5_updated");
+
+        let persisted_slice = &ring[..MAX_PERSISTED_LOCAL_REPLAYS];
+        let ring_json = serialize_local_replay_ring_json(persisted_slice);
+        assert!(ring_json.contains("\"size\":5"));
+        let decoded_ring = parse_local_replay_ring_json(&ring_json);
+        assert_eq!(decoded_ring, persisted_slice);
+    }
+
+    #[test]
+    fn merged_replay_catalog_json_prepends_browser_local_entries_ahead_of_server_catalog() {
+        let b_old = vec![0x54, 0x54, 0x52, 0x50, 0x01, 0x01];
+        let b_new = vec![0x54, 0x54, 0x52, 0x50, 0x02, 0x02, 0x03];
+        let d_old = fnv1a64_hex(&b_old);
+        let d_new = fnv1a64_hex(&b_new);
+
+        let mut ring = Vec::new();
+        upsert_local_replay_ring(
+            &mut ring,
+            BrowserLocalReplay {
+                digest: d_old.clone(),
+                tag: String::from("duel 莱卡.ttrep"),
+                bytes: b_old,
+            },
+        );
+        upsert_local_replay_ring(
+            &mut ring,
+            BrowserLocalReplay {
+                digest: d_new.clone(),
+                tag: String::from("online/8p#1"),
+                bytes: b_new,
+            },
+        );
+
+        let server_obj_json = r#"{"replays":[{"file":"1700000000_001_duel.ttrep","title":"[本机] duel","subtitle":"自动录制","size_bytes":256,"url":"/replays/1700000000_001_duel.ttrep"}]}"#;
+        let merged = build_merged_replay_catalog_json(&ring, server_obj_json);
+        let expected_new_file = format!("[本机浏览器] online_8p_1_{}.ttrep", &d_new[..8]);
+        let expected_old_file = format!("[本机浏览器] duel_莱卡_{}.ttrep", &d_old[..8]);
+        let expected_new_url = format!("local-replay://{d_new}");
+
+        let pos_new = merged.find(&expected_new_file).expect("newest local entry");
+        let pos_old = merged.find(&expected_old_file).expect("older local entry");
+        let pos_srv = merged
+            .find("1700000000_001_duel.ttrep")
+            .expect("server replay entry");
+        assert!(pos_new < pos_old && pos_old < pos_srv);
+        assert!(merged.contains(&expected_new_url));
+        assert!(merged.contains("\"size_bytes\":7"));
+
+        let merged_from_array = build_merged_replay_catalog_json(
+            &ring,
+            r#"[{"file":"sample.ttrep","url":"/sample_replays/sample.ttrep"}]"#,
+        );
+        assert!(merged_from_array.contains("sample.ttrep"));
+        assert!(merged_from_array.contains(&expected_new_file));
+
+        let merged_empty_srv = build_merged_replay_catalog_json(&ring, "");
+        assert!(merged_empty_srv.starts_with('[') && merged_empty_srv.ends_with(']'));
+
+        let mut app = ClientApp::new(0x4399, None);
+        app.set_replays_catalog_json(&merged);
+    }
+
+    #[test]
+    fn reconnect_session_json_roundtrip_and_ws_url_normalization() {
+        assert!(is_loopback_hostname("127.0.0.1"));
+        assert!(is_loopback_hostname(" localhost "));
+        assert!(is_loopback_hostname("LOCALHOST"));
+        assert!(is_loopback_hostname("[::1]"));
+        assert!(is_loopback_hostname("::1"));
+        assert!(!is_loopback_hostname("192.168.10.57"));
+        assert!(!is_loopback_hostname("175.178.241.22"));
+        assert!(!is_loopback_hostname(""));
+
+        assert_eq!(
+            normalize_ws_url("  WS://LocalHost:18080/ws/  "),
+            "ws://localhost:18080/ws"
+        );
+        assert_eq!(
+            normalize_ws_url("WSS://Example.COM:8443/ws"),
+            "wss://example.com:8443/ws"
+        );
+        assert_eq!(normalize_ws_url("ｗｓ://non-ascii"), "ｗｓ://non-ascii");
+
+        let rec = ReconnectSessionRecord {
+            ws_url: String::from("  WSS://175.178.241.22:8443/ws/ "),
+            room_id: String::from("  arena_4399 "),
+            player_name: String::from(" 四三九九高手 "),
+            role: String::from("Human"),
+            token: u64::MAX,
+        };
+        let json = encode_reconnect_session_json(&rec);
+        assert!(json.contains("\"token\":\"18446744073709551615\""));
+        let decoded = decode_reconnect_session_json(&json).expect("decode valid reconnect record");
+        assert_eq!(decoded.ws_url, "wss://175.178.241.22:8443/ws");
+        assert_eq!(decoded.room_id, "arena_4399");
+        assert_eq!(decoded.player_name, "四三九九高手");
+        assert_eq!(decoded.role, "human");
+        assert_eq!(decoded.token, u64::MAX);
+
+        let spec_json = r#"{"ws_url":"ws://127.0.0.1:18080/ws","room_id":"r1","player_name":"观战者","role":"spectator","token":"987654321","extra":true}"#;
+        let spec_dec = decode_reconnect_session_json(spec_json).expect("decode spectator record");
+        assert_eq!(spec_dec.role, "spectator");
+        assert_eq!(spec_dec.token, 987_654_321);
+
+        assert!(decode_reconnect_session_json(
+            r#"{"ws_url":"ws://127.0.0.1:18080/ws","room_id":"r1","player_name":"p","role":"human","token":"0"}"#
+        )
+        .is_none());
+        assert!(decode_reconnect_session_json(
+            r#"{"ws_url":"ws://127.0.0.1:18080/ws","room_id":"r1","player_name":"p","role":"bot_bridge","token":"42"}"#
+        )
+        .is_none());
+
+        #[derive(Debug)]
+        enum MockRole {
+            Human,
+            Spectator,
+            BotBridge,
+            ServerLaika,
+        }
+        assert_eq!(seat_role_tag(&MockRole::Human), "human");
+        assert_eq!(seat_role_tag(&MockRole::Spectator), "spectator");
+        assert_eq!(seat_role_tag(&MockRole::BotBridge), "bot_bridge");
+        assert_eq!(seat_role_tag(&MockRole::ServerLaika), "server_laika");
     }
 
     #[test]

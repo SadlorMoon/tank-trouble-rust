@@ -155,6 +155,7 @@ impl BusyBenchHarness {
             show_nameplates: true,
             show_probes: false,
             laika_status: None,
+            laika_1v1_appearance: false,
             use_skin: true,
             max_bullets: 8,
         };

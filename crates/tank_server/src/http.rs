@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -70,14 +71,36 @@ pub(crate) fn is_websocket_upgrade(header_bytes: &[u8]) -> bool {
     false
 }
 
-/// Serve a single non-WebSocket HTTP/1.1 connection (`GET` / `HEAD`) and close cleanly.
-pub(crate) async fn handle_http_connection(stream: TcpStream, state: Arc<ServerState>) {
+/// Returns `true` if `ip` is IPv4/IPv6 loopback (`127.0.0.0/8`, `::1`, or `::ffff:127.0.0.0/104`).
+pub(crate) fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return true;
+            }
+            match v6.octets() {
+                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, a, b, c, d] => {
+                    Ipv4Addr::new(a, b, c, d).is_loopback()
+                }
+                _ => false,
+            }
+        }
+    }
+}
+
+/// Serve a single non-WebSocket HTTP/1.1 connection (`GET` / `HEAD` / `POST`) and close cleanly.
+pub(crate) async fn handle_http_connection(
+    stream: TcpStream,
+    state: Arc<ServerState>,
+    peer_ip: IpAddr,
+) {
     let raw_req = match timeout(HTTP_READ_TIMEOUT, read_http_request(&stream)).await {
         Ok(Ok(bytes)) if !bytes.is_empty() => bytes,
         _ => return,
     };
 
-    let response = build_http_response(&raw_req, &state).await;
+    let response = build_http_response(&raw_req, &state, peer_ip).await;
     let _ = timeout(HTTP_WRITE_TIMEOUT, write_response(&stream, &response)).await;
 }
 
@@ -234,7 +257,12 @@ async fn write_all(stream: &TcpStream, mut data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-async fn build_http_response(raw_req: &[u8], state: &ServerState) -> HttpResponse {
+async fn build_http_response(
+    raw_req: &[u8],
+    state: &ServerState,
+    peer_ip: IpAddr,
+) -> HttpResponse {
+    let is_loopback = is_loopback_ip(peer_ip);
     let header_end = find_header_terminator(raw_req).unwrap_or(raw_req.len());
     let Ok(header_str) = std::str::from_utf8(&raw_req[..header_end]) else {
         return HttpResponse::text(400, "Bad Request", "400 Bad Request\n", false);
@@ -288,6 +316,14 @@ async fn build_http_response(raw_req: &[u8], state: &ServerState) -> HttpRespons
         };
 
         if decoded_path == "/api/replays/save" {
+            if !is_loopback {
+                return HttpResponse::text(
+                    403,
+                    "Forbidden",
+                    "403 Forbidden: loopback only\n",
+                    head_only,
+                );
+            }
             if declared_len > MAX_REPLAY_UPLOAD_BYTES || body_bytes.len() > MAX_REPLAY_UPLOAD_BYTES
             {
                 return HttpResponse::text(
@@ -325,6 +361,14 @@ async fn build_http_response(raw_req: &[u8], state: &ServerState) -> HttpRespons
         }
 
         if decoded_path == "/api/preferences" {
+            if !is_loopback {
+                return HttpResponse::text(
+                    403,
+                    "Forbidden",
+                    "403 Forbidden: loopback only\n",
+                    head_only,
+                );
+            }
             if declared_len > MAX_POST_BODY_BYTES || body_bytes.len() > MAX_POST_BODY_BYTES {
                 return HttpResponse::text(
                     413,
@@ -411,6 +455,14 @@ async fn build_http_response(raw_req: &[u8], state: &ServerState) -> HttpRespons
     }
 
     if decoded_path == "/api/preferences" {
+        if !is_loopback {
+            return HttpResponse::text(
+                403,
+                "Forbidden",
+                "403 Forbidden: loopback only\n",
+                head_only,
+            );
+        }
         let repo_root = state.repo_root.clone();
         let task = tokio::task::spawn_blocking(move || load_preferences_json(&repo_root));
         return match task.await {
@@ -800,6 +852,15 @@ fn fallback_replay_title(filename: &str) -> String {
     }
 }
 
+fn strip_digest12_suffix(tag: &str) -> &str {
+    if let Some((prefix, tail)) = tag.rsplit_once('_') {
+        if !prefix.is_empty() && tail.len() == 12 && tail.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return prefix;
+        }
+    }
+    tag
+}
+
 fn format_recorded_title(filename: &str) -> (String, String) {
     let stem = Path::new(filename)
         .file_stem()
@@ -808,7 +869,7 @@ fn format_recorded_title(filename: &str) -> (String, String) {
     // Expected format: <13-digit ts_ms>_<3-digit seq>_<tag...>
     let parts: Vec<&str> = stem.splitn(3, '_').collect();
     if parts.len() == 3 && parts[0].len() >= 10 && parts[0].chars().all(|c| c.is_ascii_digit()) {
-        let tag_pretty = parts[2].replace('_', " ");
+        let tag_pretty = strip_digest12_suffix(parts[2]).replace('_', " ");
         (format!("[本机] {tag_pretty}"), "自动录制".to_string())
     } else {
         (format!("[本机] {}", fallback_replay_title(filename)), "自动录制".to_string())
@@ -1200,6 +1261,278 @@ mod tests {
         .await;
         assert_eq!(get3_code, 200);
         assert_eq!(get3_body, saved_payload);
+
+        srv.shutdown().await;
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    fn make_sample_ttrep_bytes(seed: u64) -> Vec<u8> {
+        let mut battle = tank_core::Battle::new_random_round(
+            2,
+            tank_core::BattleSettings::default(),
+            None,
+            seed,
+        )
+        .expect("new_random_round");
+        let mut rec = tank_core::RoundRecorder::start(
+            &battle,
+            seed,
+            None,
+            vec!["P1".to_string(), "Laika".to_string()],
+        );
+        let mut hits = Vec::new();
+        for _ in 0..8 {
+            battle
+                .step_into(
+                    &[
+                        tank_core::TankInput {
+                            forward: true,
+                            ..tank_core::TankInput::default()
+                        },
+                        tank_core::TankInput::default(),
+                    ],
+                    &mut hits,
+                )
+                .expect("step battle");
+            rec.record_tick_inputs(&[0x01, 0x00]);
+        }
+        rec.build_replay(1)
+            .expect("build replay")
+            .encode()
+            .expect("encode replay")
+    }
+
+    #[tokio::test]
+    async fn loopback_guard_blocks_remote_preferences_and_replay_save_while_keeping_public_routes_open() {
+        let unique_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp_root = std::env::temp_dir().join(format!(
+            "tank_loopback_guard_test_{}_{}",
+            std::process::id(),
+            unique_nanos
+        ));
+        let temp_web = temp_root.join("web");
+        fs::create_dir_all(&temp_web).expect("create temp web dir");
+        fs::write(temp_web.join("index.html"), b"<!doctype html><title>ok</title>")
+            .expect("write temp index.html");
+
+        let state = ServerState::new(ServerConfig {
+            bind_addr: "0.0.0.0:0".to_string(),
+            web_dir: Some(temp_web),
+            ..ServerConfig::default()
+        });
+
+        let lan_peer: IpAddr = "192.168.10.57".parse().unwrap();
+        let mapped_lan_peer: IpAddr = "::ffff:192.168.10.57".parse().unwrap();
+        let v4_loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let v6_loopback: IpAddr = "::1".parse().unwrap();
+        let mapped_loopback: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+
+        assert!(!is_loopback_ip(lan_peer));
+        assert!(!is_loopback_ip(mapped_lan_peer));
+        assert!(is_loopback_ip(v4_loopback));
+        assert!(is_loopback_ip(v6_loopback));
+        assert!(is_loopback_ip(mapped_loopback));
+
+        let ttrep = make_sample_ttrep_bytes(0x4399_7777);
+        let prefs_body = r#"{"nickname":"RemoteIntruder","volume":1.0}"#;
+
+        for remote_ip in [lan_peer, mapped_lan_peer] {
+            // 1) GET /api/preferences -> 403
+            let r_get = build_http_response(
+                b"GET /api/preferences HTTP/1.1\r\nHost: 192.168.10.57\r\n\r\n",
+                &state,
+                remote_ip,
+            )
+            .await;
+            assert_eq!(r_get.status_code, 403);
+
+            // 2) HEAD /api/preferences -> 403 (head_only = true)
+            let r_head = build_http_response(
+                b"HEAD /api/preferences HTTP/1.1\r\nHost: 192.168.10.57\r\n\r\n",
+                &state,
+                remote_ip,
+            )
+            .await;
+            assert_eq!(r_head.status_code, 403);
+            assert!(r_head.head_only);
+
+            // 3) POST /api/preferences -> 403 and does NOT write preferences.json
+            let post_prefs = format!(
+                "POST /api/preferences HTTP/1.1\r\nHost: 192.168.10.57\r\nContent-Length: {}\r\n\r\n{}",
+                prefs_body.len(),
+                prefs_body
+            );
+            let r_post_prefs =
+                build_http_response(post_prefs.as_bytes(), &state, remote_ip).await;
+            assert_eq!(r_post_prefs.status_code, 403);
+
+            // 4) POST /api/replays/save -> 403 and does NOT write replays/*.ttrep
+            let mut post_rep = format!(
+                "POST /api/replays/save?tag=remote_pwn HTTP/1.1\r\nHost: 192.168.10.57\r\nContent-Length: {}\r\n\r\n",
+                ttrep.len()
+            )
+            .into_bytes();
+            post_rep.extend_from_slice(&ttrep);
+            let r_post_rep = build_http_response(&post_rep, &state, remote_ip).await;
+            assert_eq!(r_post_rep.status_code, 403);
+        }
+
+        assert!(
+            !temp_root.join("logs").join("preferences.json").exists(),
+            "non-loopback requests must never create or modify preferences.json"
+        );
+        assert!(
+            !temp_root.join("replays").exists(),
+            "non-loopback requests must never create replays directory or .ttrep files"
+        );
+
+        // Public endpoints remain accessible from non-loopback peers (192.168.10.57).
+        for pub_get in [
+            "GET / HTTP/1.1\r\nHost: 192.168.10.57\r\n\r\n",
+            "GET /api/health HTTP/1.1\r\nHost: 192.168.10.57\r\n\r\n",
+            "GET /api/stats HTTP/1.1\r\nHost: 192.168.10.57\r\n\r\n",
+            "GET /api/bots HTTP/1.1\r\nHost: 192.168.10.57\r\n\r\n",
+            "GET /api/mods HTTP/1.1\r\nHost: 192.168.10.57\r\n\r\n",
+            "GET /api/replays HTTP/1.1\r\nHost: 192.168.10.57\r\n\r\n",
+        ] {
+            let resp = build_http_response(pub_get.as_bytes(), &state, lan_peer).await;
+            assert_eq!(resp.status_code, 200, "public route failed: {pub_get}");
+        }
+        let tel_payload = r#"{"event":"ping"}"#;
+        let tel_req = format!(
+            "POST /api/telemetry HTTP/1.1\r\nHost: 192.168.10.57\r\nContent-Length: {}\r\n\r\n{}",
+            tel_payload.len(),
+            tel_payload
+        );
+        let tel_resp = build_http_response(tel_req.as_bytes(), &state, lan_peer).await;
+        assert_eq!(tel_resp.status_code, 200);
+
+        // Loopback IPv6 (`::1`) and IPv4 (`127.0.0.1`) succeed with 200 on both endpoints,
+        // and even after loopback persists preferences.json, remote `192.168.10.57` still cannot read or overwrite it!
+        let local_prefs = r#"{"nickname":"LocalOwner","volume":0.5}"#;
+        let local_post = format!(
+            "POST /api/preferences HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            local_prefs.len(),
+            local_prefs
+        );
+        let ok_post = build_http_response(local_post.as_bytes(), &state, v6_loopback).await;
+        assert_eq!(ok_post.status_code, 200);
+
+        let deny_overwrite = format!(
+            "POST /api/preferences HTTP/1.1\r\nHost: 192.168.10.57\r\nContent-Length: {}\r\n\r\n{}",
+            prefs_body.len(),
+            prefs_body
+        );
+        assert_eq!(
+            build_http_response(deny_overwrite.as_bytes(), &state, lan_peer)
+                .await
+                .status_code,
+            403
+        );
+        assert_eq!(
+            build_http_response(
+                b"GET /api/preferences HTTP/1.1\r\nHost: 192.168.10.57\r\n\r\n",
+                &state,
+                lan_peer
+            )
+            .await
+            .status_code,
+            403
+        );
+        let ok_get = build_http_response(
+            b"GET /api/preferences HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            &state,
+            v4_loopback,
+        )
+        .await;
+        assert_eq!(ok_get.status_code, 200);
+        assert_eq!(String::from_utf8(ok_get.body).unwrap(), local_prefs);
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn loopback_replay_save_deduplicates_identical_ttrep_bytes_idempotently() {
+        let unique_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp_root = std::env::temp_dir().join(format!(
+            "tank_replay_dedup_test_{}_{}",
+            std::process::id(),
+            unique_nanos
+        ));
+        let temp_web = temp_root.join("web");
+        fs::create_dir_all(&temp_web).expect("create temp web dir");
+
+        let srv = spawn_server(ServerConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            web_dir: Some(temp_web),
+            ..ServerConfig::default()
+        })
+        .await
+        .expect("spawn loopback server");
+        let addr = srv.local_addr();
+
+        let ttrep_a = make_sample_ttrep_bytes(0x4399_0001);
+        let mut req1 = format!(
+            "POST /api/replays/save?tag=local_1v1_r1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+            ttrep_a.len()
+        )
+        .into_bytes();
+        req1.extend_from_slice(&ttrep_a);
+
+        let (code1, _, body1) = send_raw_http(addr, &req1).await;
+        assert_eq!(code1, 200);
+        let json1: serde_json::Value = serde_json::from_str(&body1).unwrap();
+        let file1 = json1["file"].as_str().unwrap().to_string();
+        assert!(file1.ends_with(".ttrep"));
+
+        // Retry uploading the exact same .ttrep bytes (even with a different tag query from outbox retry):
+        // must return 200 with the exact same deduplicated filename and NOT create a second file!
+        let mut req2 = format!(
+            "POST /api/replays/save?tag=outbox_retry HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+            ttrep_a.len()
+        )
+        .into_bytes();
+        req2.extend_from_slice(&ttrep_a);
+        let (code2, _, body2) = send_raw_http(addr, &req2).await;
+        assert_eq!(code2, 200);
+        let json2: serde_json::Value = serde_json::from_str(&body2).unwrap();
+        let file2 = json2["file"].as_str().unwrap().to_string();
+        assert_eq!(file2, file1, "duplicate upload must return identical filename");
+
+        let count_ttrep = || -> usize {
+            fs::read_dir(temp_root.join("replays"))
+                .expect("read replays dir")
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .ends_with(".ttrep")
+                })
+                .count()
+        };
+        assert_eq!(count_ttrep(), 1, "replays/ must contain strictly 1 file after duplicate upload");
+
+        // Uploading a distinct replay creates a second file as expected.
+        let ttrep_b = make_sample_ttrep_bytes(0x4399_0002);
+        let mut req3 = format!(
+            "POST /api/replays/save?tag=local_1v1_r2 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+            ttrep_b.len()
+        )
+        .into_bytes();
+        req3.extend_from_slice(&ttrep_b);
+        let (code3, _, body3) = send_raw_http(addr, &req3).await;
+        assert_eq!(code3, 200);
+        let json3: serde_json::Value = serde_json::from_str(&body3).unwrap();
+        let file3 = json3["file"].as_str().unwrap().to_string();
+        assert_ne!(file3, file1);
+        assert_eq!(count_ttrep(), 2);
 
         srv.shutdown().await;
         let _ = fs::remove_dir_all(&temp_root);

@@ -14,9 +14,10 @@ use tank_core::{
     SimEvent, TankInput, BRAWL_CRATE_INTERVAL_TICKS, MAX_TANKS,
 };
 use tank_net::{
-    decode_input_byte, encode_input_byte, encode_tick_broadcast_ext,
-    encode_tick_broadcast_with_mouse, ClientMsg, HostAction, LobbySeat, MatchStartInfo,
-    MouseAimInput, NetTeamMsg, RoomConfig, SeatRole, ServerMsg, TickFrame,
+    decode_input_byte, encode_input_byte, encode_state_snapshot_ext, encode_tick_broadcast_ext,
+    encode_tick_broadcast_with_mouse, ClientMsg, ExpectedSeatSpec, HostAction, LobbySeat,
+    MatchStartInfo, MouseAimInput, NetTeamMsg, RoomConfig, SeatRole, ServerMsg, TickFrame,
+    MAX_PLAYERS,
 };
 use tokio::sync::mpsc;
 use tokio::time::{self, Instant, MissedTickBehavior};
@@ -384,6 +385,14 @@ impl ActiveMatch {
             team_2v2: self.team_2v2,
         }
     }
+
+    fn encode_snapshot_frame(&self) -> OutboundFrame {
+        OutboundFrame::from_raw(encode_state_snapshot_ext(
+            self.battle.tick(),
+            self.battle.to_state_bytes(),
+            self.next_brawl_crate_tick,
+        ))
+    }
 }
 
 /// Core pure-4399 room state machine (usable both by the async WebSocket room actor
@@ -610,6 +619,7 @@ impl Room {
         }
     }
 
+    #[cfg(test)]
     fn broadcast_msg(&mut self, msg: &ServerMsg) {
         if self.clients.is_empty() {
             return;
@@ -799,12 +809,9 @@ impl Room {
 
                     if let Some(active) = &self.active_match {
                         let start_msg = ServerMsg::MatchStart(active.match_start_info(Some(slot)));
-                        let snap_msg = ServerMsg::StateSnapshot {
-                            tick: active.battle.tick(),
-                            state_bytes: active.battle.to_state_bytes(),
-                        };
+                        let snap_frame = active.encode_snapshot_frame();
                         self.send_to(client_id, &start_msg);
-                        self.send_to(client_id, &snap_msg);
+                        self.send_frame_to(client_id, snap_frame);
                     }
 
                     self.broadcast_lobby_update(Some(client_id));
@@ -830,12 +837,9 @@ impl Room {
 
             if let Some(active) = &self.active_match {
                 let start_msg = ServerMsg::MatchStart(active.match_start_info(None));
-                let snap_msg = ServerMsg::StateSnapshot {
-                    tick: active.battle.tick(),
-                    state_bytes: active.battle.to_state_bytes(),
-                };
+                let snap_frame = active.encode_snapshot_frame();
                 self.send_to(client_id, &start_msg);
-                self.send_to(client_id, &snap_msg);
+                self.send_frame_to(client_id, snap_frame);
             }
             return;
         }
@@ -974,22 +978,16 @@ impl Room {
                 if let (Some(client_sum), Some(active)) = (client_checksum, &self.active_match) {
                     if let Some(server_sum) = active.lookup_checksum(tick) {
                         if server_sum != client_sum {
-                            let snap = ServerMsg::StateSnapshot {
-                                tick: active.battle.tick(),
-                                state_bytes: active.battle.to_state_bytes(),
-                            };
-                            self.send_to(client_id, &snap);
+                            let snap_frame = active.encode_snapshot_frame();
+                            self.send_frame_to(client_id, snap_frame);
                         }
                     }
                 }
             }
             ClientMsg::RequestSnapshot { from_tick: _ } => {
                 if let Some(active) = &self.active_match {
-                    let snap = ServerMsg::StateSnapshot {
-                        tick: active.battle.tick(),
-                        state_bytes: active.battle.to_state_bytes(),
-                    };
-                    self.send_to(client_id, &snap);
+                    let snap_frame = active.encode_snapshot_frame();
+                    self.send_frame_to(client_id, snap_frame);
                 } else {
                     self.send_to(
                         client_id,
@@ -1168,64 +1166,39 @@ impl Room {
                     );
                     return;
                 }
-
-                // Auto-fill ServerLaika seats when solo (to 2) or 2v2 mode (to 4) so play starts immediately.
-                let occupied_count = self.seats.iter().filter(|s| s.occupied).count();
-                let mut lobby_dirty = false;
-                let has_explicit_teams = self.seats.iter().any(|s| s.occupied && s.team.is_some());
-                if self.config.team_2v2 && !has_explicit_teams {
-                    while self.seats.iter().filter(|s| s.occupied).count() < 4
-                        && self.add_laika_seat()
-                    {
-                        lobby_dirty = true;
-                    }
-                } else if occupied_count == 1 && self.add_laika_seat() {
-                    lobby_dirty = true;
-                }
-                if self.compact_occupied_seats() {
-                    lobby_dirty = true;
-                }
-                if lobby_dirty {
-                    self.broadcast_lobby_update(None);
-                }
-
-                if let Err(err) = self.start_match_inner(seed) {
+                self.execute_start_match(host_id, seed);
+            }
+            HostAction::StartMatchChecked {
+                seed,
+                expected_len,
+                expected_seats,
+            } => {
+                if self.active_match.is_some() {
                     self.send_to(
                         host_id,
                         &ServerMsg::Error {
-                            code: 400,
-                            message: err,
+                            code: 409,
+                            message: "match already active".to_string(),
                         },
                     );
                     return;
                 }
-
-                // Send personalized MatchStart (with each client's exact your_slot) to every connected client.
-                let mut failed = Vec::new();
-                let brawl_snap = if let Some(active) = &self.active_match {
-                    for (&cid, client) in &self.clients {
-                        let msg = ServerMsg::MatchStart(active.match_start_info(client.slot));
-                        if client.tx.try_send(OutboundFrame::from_msg(&msg)).is_err() {
-                            failed.push(cid);
-                        }
-                    }
-                    if active.brawl_mode || active.battle.custom_teams().is_some() {
-                        Some(ServerMsg::StateSnapshot {
-                            tick: active.battle.tick(),
-                            state_bytes: active.battle.to_state_bytes(),
-                        })
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                if !failed.is_empty() {
-                    self.evict_failed_clients(failed);
+                let expected_n = usize::from(expected_len);
+                let actual = self.collect_expected_seats();
+                if expected_n > MAX_PLAYERS
+                    || actual.len() != expected_n
+                    || actual.as_slice() != &expected_seats[..expected_n]
+                {
+                    self.send_to(
+                        host_id,
+                        &ServerMsg::Error {
+                            code: 409,
+                            message: "房间座位或队伍已变化，已取消开局，请确认后重试".to_string(),
+                        },
+                    );
+                    return;
                 }
-                if let Some(snap) = brawl_snap {
-                    self.broadcast_msg(&snap);
-                }
+                self.execute_start_match(host_id, seed);
             }
             HostAction::RestartRound => {
                 let Some(active) = &mut self.active_match else {
@@ -1275,11 +1248,8 @@ impl Room {
                 if active.has_server_bots {
                     active.battle.snapshot_into(&mut active.snapshot);
                 }
-                let snap_msg = ServerMsg::StateSnapshot {
-                    tick,
-                    state_bytes: active.battle.to_state_bytes(),
-                };
-                self.broadcast_msg(&snap_msg);
+                let snap_frame = active.encode_snapshot_frame();
+                self.broadcast_frame(snap_frame);
             }
             HostAction::SetTeams { len, teams } => {
                 if self.active_match.is_some() {
@@ -1314,6 +1284,80 @@ impl Room {
                 }
                 self.broadcast_lobby_update(None);
             }
+        }
+    }
+
+    fn collect_expected_seats(&self) -> Vec<ExpectedSeatSpec> {
+        let mut actual: Vec<ExpectedSeatSpec> = self
+            .seats
+            .iter()
+            .filter(|seat| {
+                seat.occupied
+                    && seat.role != SeatRole::Spectator
+                    && usize::from(seat.slot) < MAX_PLAYERS
+            })
+            .map(|seat| ExpectedSeatSpec {
+                slot: seat.slot,
+                role: seat.role,
+                team: seat.team,
+            })
+            .collect();
+        actual.sort_by_key(|s| s.slot);
+        actual
+    }
+
+    fn execute_start_match(&mut self, host_id: u32, seed: Option<u64>) {
+        // Auto-fill ServerLaika seats when solo (to 2) or 2v2 mode (to 4) so play starts immediately.
+        let occupied_count = self.seats.iter().filter(|s| s.occupied).count();
+        let mut lobby_dirty = false;
+        let has_explicit_teams = self.seats.iter().any(|s| s.occupied && s.team.is_some());
+        if self.config.team_2v2 && !has_explicit_teams {
+            while self.seats.iter().filter(|s| s.occupied).count() < 4 && self.add_laika_seat() {
+                lobby_dirty = true;
+            }
+        } else if occupied_count == 1 && self.add_laika_seat() {
+            lobby_dirty = true;
+        }
+        if self.compact_occupied_seats() {
+            lobby_dirty = true;
+        }
+        if lobby_dirty {
+            self.broadcast_lobby_update(None);
+        }
+
+        if let Err(err) = self.start_match_inner(seed) {
+            self.send_to(
+                host_id,
+                &ServerMsg::Error {
+                    code: 400,
+                    message: err,
+                },
+            );
+            return;
+        }
+
+        // Send personalized MatchStart (with each client's exact your_slot) to every connected client.
+        let mut failed = Vec::new();
+        let brawl_snap = if let Some(active) = &self.active_match {
+            for (&cid, client) in &self.clients {
+                let msg = ServerMsg::MatchStart(active.match_start_info(client.slot));
+                if client.tx.try_send(OutboundFrame::from_msg(&msg)).is_err() {
+                    failed.push(cid);
+                }
+            }
+            if active.brawl_mode || active.battle.custom_teams().is_some() {
+                Some(active.encode_snapshot_frame())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if !failed.is_empty() {
+            self.evict_failed_clients(failed);
+        }
+        if let Some(snap) = brawl_snap {
+            self.broadcast_frame(snap);
         }
     }
 
@@ -1927,7 +1971,6 @@ impl Room {
         }
 
         if let Some((frame, broadcast_snapshot)) = self.compute_next_tick_frame_async().await {
-            let snap_tick = frame.tick;
             if !self.clients.is_empty() {
                 let has_team_msgs = self
                     .active_match
@@ -1969,12 +2012,12 @@ impl Room {
                 }
             }
             if broadcast_snapshot {
-                let snap = self.active_match.as_ref().map(|active| ServerMsg::StateSnapshot {
-                    tick: snap_tick,
-                    state_bytes: active.battle.to_state_bytes(),
-                });
-                if let Some(snap) = snap {
-                    self.broadcast_msg(&snap);
+                let snap_frame = self
+                    .active_match
+                    .as_ref()
+                    .map(ActiveMatch::encode_snapshot_frame);
+                if let Some(snap_frame) = snap_frame {
+                    self.broadcast_frame(snap_frame);
                 }
             }
         }
@@ -2613,5 +2656,237 @@ mod tests {
             [Some(0), Some(0), Some(1), Some(1)],
             "initial RenderSnapshot must also preserve [0, 0, 1, 1] teams"
         );
+    }
+
+    #[test]
+    fn start_match_checked_rejects_join_leave_role_swap_and_team_change_with_409_and_starts_when_matched() {
+        let mut room = Room::new("start-match-checked-race".to_string(), 25);
+        let (tx_host, mut rx_host) = mpsc::channel(32);
+        let (tx_p2, _rx_p2) = mpsc::channel(32);
+        room.handle_join(1, "Host".into(), SeatRole::Human, None, 101, tx_host);
+        room.handle_client_message(1, ClientMsg::HostCommand(HostAction::AddLaika));
+        room.handle_join(2, "Guest".into(), SeatRole::Human, None, 202, tx_p2);
+
+        let mut teams = [255u8; 8];
+        teams[0] = 0;
+        teams[1] = 0;
+        teams[2] = 1;
+        room.handle_client_message(
+            1,
+            ClientMsg::HostCommand(HostAction::SetTeams { len: 3, teams }),
+        );
+        while rx_host.try_recv().is_ok() {}
+
+        let make_checked = |specs: &[ExpectedSeatSpec]| -> ClientMsg {
+            let mut arr = [ExpectedSeatSpec::default(); MAX_PLAYERS];
+            for (i, s) in specs.iter().enumerate() {
+                arr[i] = *s;
+            }
+            ClientMsg::HostCommand(HostAction::StartMatchChecked {
+                seed: Some(4399),
+                expected_len: specs.len() as u8,
+                expected_seats: arr,
+            })
+        };
+        let assert_409 = |rx: &mut mpsc::Receiver<OutboundFrame>, ctx: &str| {
+            let frame = rx.try_recv().unwrap_or_else(|_| panic!("expected 409 Error ({ctx})"));
+            match frame {
+                OutboundFrame::Binary(b) => match ServerMsg::decode(&b).unwrap() {
+                    ServerMsg::Error { code, message } => {
+                        assert_eq!(code, 409, "expected code 409 ({ctx})");
+                        assert_eq!(message, "房间座位或队伍已变化，已取消开局，请确认后重试");
+                    }
+                    other => panic!("expected Error(409) ({ctx}), got {other:?}"),
+                },
+                OutboundFrame::Pong(_) => panic!("unexpected Pong ({ctx})"),
+            }
+        };
+
+        let expected_3 = [
+            ExpectedSeatSpec {
+                slot: 0,
+                role: SeatRole::Human,
+                team: Some(0),
+            },
+            ExpectedSeatSpec {
+                slot: 1,
+                role: SeatRole::ServerLaika,
+                team: Some(0),
+            },
+            ExpectedSeatSpec {
+                slot: 2,
+                role: SeatRole::Human,
+                team: Some(1),
+            },
+        ];
+
+        // 1. Extra player joined before StartMatchChecked arrived -> 409, stays in Lobby!
+        let (tx_extra, _rx_extra) = mpsc::channel(32);
+        room.handle_join(3, "LateJoiner".into(), SeatRole::Human, None, 303, tx_extra);
+        while rx_host.try_recv().is_ok() {}
+        room.handle_client_message(1, make_checked(&expected_3));
+        assert!(!room.has_active_match());
+        assert_409(&mut rx_host, "extra player joined");
+
+        // 2. Extra player leaves AND Guest leaves -> 409, stays in Lobby!
+        room.handle_disconnect(3);
+        room.handle_disconnect(2);
+        while rx_host.try_recv().is_ok() {}
+        room.handle_client_message(1, make_checked(&expected_3));
+        assert!(!room.has_active_match());
+        assert_409(&mut rx_host, "player left");
+
+        // 3. Role swap on slot 1 (ServerLaika -> Human) with identical slot & team -> 409!
+        room.handle_client_message(1, ClientMsg::HostCommand(HostAction::RemoveLaika));
+        let (tx_h1, _rx_h1) = mpsc::channel(32);
+        room.handle_join(4, "SwappedHuman".into(), SeatRole::Human, None, 404, tx_h1);
+        let mut two_teams = [255u8; 8];
+        two_teams[0] = 0;
+        two_teams[1] = 1;
+        room.handle_client_message(
+            1,
+            ClientMsg::HostCommand(HostAction::SetTeams {
+                len: 2,
+                teams: two_teams,
+            }),
+        );
+        while rx_host.try_recv().is_ok() {}
+        let stale_bot_expectation = [
+            ExpectedSeatSpec {
+                slot: 0,
+                role: SeatRole::Human,
+                team: Some(0),
+            },
+            ExpectedSeatSpec {
+                slot: 1,
+                role: SeatRole::ServerLaika,
+                team: Some(1),
+            },
+        ];
+        room.handle_client_message(1, make_checked(&stale_bot_expectation));
+        assert!(!room.has_active_match());
+        assert_409(&mut rx_host, "role swapped Bot -> Human");
+
+        // 4. Team changed on slot 1 (Some(1) -> Some(2)) -> 409!
+        two_teams[1] = 2;
+        room.handle_client_message(
+            1,
+            ClientMsg::HostCommand(HostAction::SetTeams {
+                len: 2,
+                teams: two_teams,
+            }),
+        );
+        while rx_host.try_recv().is_ok() {}
+        let stale_team_expectation = [
+            ExpectedSeatSpec {
+                slot: 0,
+                role: SeatRole::Human,
+                team: Some(0),
+            },
+            ExpectedSeatSpec {
+                slot: 1,
+                role: SeatRole::Human,
+                team: Some(1),
+            },
+        ];
+        room.handle_client_message(1, make_checked(&stale_team_expectation));
+        assert!(!room.has_active_match());
+        assert_409(&mut rx_host, "team changed");
+
+        // 5. Non-seat Spectator joining does NOT block StartMatchChecked, and matching spec starts cleanly!
+        let (tx_spec, _rx_spec) = mpsc::channel(32);
+        room.handle_join(5, "Observer".into(), SeatRole::Spectator, None, 505, tx_spec);
+        while rx_host.try_recv().is_ok() {}
+        let exact_expectation = [
+            ExpectedSeatSpec {
+                slot: 0,
+                role: SeatRole::Human,
+                team: Some(0),
+            },
+            ExpectedSeatSpec {
+                slot: 1,
+                role: SeatRole::Human,
+                team: Some(2),
+            },
+        ];
+        room.handle_client_message(1, make_checked(&exact_expectation));
+        assert!(room.has_active_match(), "matching StartMatchChecked must start match");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn brawl_active_match_snapshots_carry_next_brawl_crate_tick_trailer() {
+        let mut room = Room::new("brawl-snap-due".to_string(), 25);
+        let (tx_host, mut rx_host) = mpsc::channel(256);
+        room.handle_join(1, "Host".into(), SeatRole::Human, None, 101, tx_host);
+        room.handle_client_message(
+            1,
+            ClientMsg::HostCommand(HostAction::SetConfig(RoomConfig {
+                brawl_mode: true,
+                crate_interval_mult: 0.05,
+                ..RoomConfig::default()
+            })),
+        );
+        room.handle_client_message(
+            1,
+            ClientMsg::HostCommand(HostAction::StartMatch { seed: Some(4399) }),
+        );
+        assert!(room.has_active_match());
+
+        // Step ticks until first crate wave finishes and server schedules `next_brawl_crate_tick`.
+        let mut scheduled_due = None;
+        for _ in 0..200 {
+            assert!(room.step_tick().await);
+            while rx_host.try_recv().is_ok() {}
+            if let Some(due) = room
+                .active_match
+                .as_ref()
+                .and_then(|a| a.next_brawl_crate_tick)
+            {
+                scheduled_due = Some(due);
+                break;
+            }
+        }
+        let due = scheduled_due.expect("brawl match must schedule next_brawl_crate_tick");
+
+        // 1) RequestSnapshot carries exact `due` decodable via `decode_state_snapshot_brawl_due`.
+        room.handle_client_message(1, ClientMsg::RequestSnapshot { from_tick: 0 });
+        let req_raw = match rx_host.try_recv().expect("RequestSnapshot reply") {
+            OutboundFrame::Binary(b) => (*b).clone(),
+            OutboundFrame::Pong(_) => panic!("unexpected Pong"),
+        };
+        assert_eq!(tank_net::decode_state_snapshot_brawl_due(&req_raw), Some(due));
+        assert!(matches!(
+            tank_net::decode_server_msg_ext(&req_raw).unwrap().0,
+            ServerMsg::StateSnapshot { .. }
+        ));
+
+        // 2) Mid-match reconnect & mid-match spectator join snapshots also carry `due`.
+        room.handle_disconnect(1);
+        let (tx_re, mut rx_re) = mpsc::channel(32);
+        room.handle_join(2, "Host".into(), SeatRole::Human, Some(101), 999, tx_re);
+        let mut saw_reconnect_due = false;
+        while let Ok(OutboundFrame::Binary(b)) = rx_re.try_recv() {
+            if matches!(ServerMsg::decode(&b), Ok(ServerMsg::StateSnapshot { .. })) {
+                assert_eq!(tank_net::decode_state_snapshot_brawl_due(&b), Some(due));
+                saw_reconnect_due = true;
+            }
+        }
+        assert!(saw_reconnect_due, "reconnect StateSnapshot must carry brawl due tick");
+
+        // 3) Stepping up to `due` triggers periodic brawl crate broadcast snapshot carrying `due + BRAWL_CRATE_INTERVAL_TICKS`.
+        let mut saw_periodic_due = false;
+        while room.current_tick() < due {
+            assert!(room.step_tick().await);
+            while let Ok(OutboundFrame::Binary(b)) = rx_re.try_recv() {
+                if matches!(ServerMsg::decode(&b), Ok(ServerMsg::StateSnapshot { .. })) {
+                    assert_eq!(
+                        tank_net::decode_state_snapshot_brawl_due(&b),
+                        Some(due + BRAWL_CRATE_INTERVAL_TICKS)
+                    );
+                    saw_periodic_due = true;
+                }
+            }
+        }
+        assert!(saw_periodic_due, "brawl crate spawn snapshot must carry next due tick");
     }
 }

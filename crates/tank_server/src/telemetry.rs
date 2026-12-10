@@ -15,6 +15,16 @@ const MAX_AUTO_REPLAY_FILES: usize = 100;
 const MAX_REPLAY_BYTES: usize = 512 * 1024;
 
 static REPLAY_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+static REPLAY_SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+fn fnv1a64_hex12(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{:012x}", hash & 0xffff_ffff_ffff)
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct RoundKillSummary {
@@ -34,8 +44,39 @@ pub(crate) fn save_recorded_replay(
     }
     tank_core::TtrepReplay::decode(bytes).map_err(|e| format!("invalid ttrep payload: {e}"))?;
 
+    let digest12 = fnv1a64_hex12(bytes);
+    let suffix = format!("_{digest12}.ttrep");
+    let _guard = REPLAY_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     let replays_dir = repo_root.join("replays");
     fs::create_dir_all(&replays_dir).map_err(|e| format!("create replays dir failed: {e}"))?;
+
+    if let Ok(entries) = fs::read_dir(&replays_dir) {
+        let mut existing: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let path = e.path();
+                if name.to_ascii_lowercase().ends_with(".ttrep") && path.is_file() {
+                    Some((name, path))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        existing.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in existing {
+            if name.to_ascii_lowercase().ends_with(&suffix) {
+                if fs::read(&path).map_or(false, |old| old == bytes) {
+                    return Ok(name);
+                }
+            } else if fs::metadata(&path).map_or(false, |m| m.len() == bytes.len() as u64)
+                && fs::read(&path).map_or(false, |old| old == bytes)
+            {
+                return Ok(name);
+            }
+        }
+    }
 
     let safe_tag: String = tag
         .chars()
@@ -57,7 +98,7 @@ pub(crate) fn save_recorded_replay(
 
     let ts_ms = now_unix_ms();
     let seq = REPLAY_FILE_SEQ.fetch_add(1, Ordering::Relaxed) % 1000;
-    let filename = format!("{ts_ms:013}_{seq:03}_{safe_tag}.ttrep");
+    let filename = format!("{ts_ms:013}_{seq:03}_{safe_tag}_{digest12}.ttrep");
     let target = replays_dir.join(&filename);
     fs::write(&target, bytes).map_err(|e| format!("write replay failed: {e}"))?;
 

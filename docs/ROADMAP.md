@@ -404,7 +404,11 @@
 - 二进制指令流和 JS 播放器；
 - 恢复原生桌面窗口。
 
-### T6.8 审计返工（待执行）
+### T6.8 审计返工（已完成，待小克复查）
+
+**猫猫执行结果（2026-12-10，综合小克 4 项返工 + Dots 独立审计 9 P1 / 4 P2 合并修复）**：
+- **已改**：① 服务端 `GET/HEAD/POST /api/preferences` 与 `POST /api/replays/save` 仅放行本机回环（`127.0.0.0/8` / `::1` / `::ffff:127.0.0.0/104`），非回环一律返回 `403` 且服务端回放按 FNV-1a 摘要幂等去重，网页端在 `403` 下自动退回浏览器 `localStorage` 独立设置与 `[本机浏览器]` 本地回放环（可直接播放/接管/下载 `.ttrep`，发送箱逐条确认 `200` 后删除并支持空间已满提示）；② `web/bench.html` 已迁至非公开目录 `tools/dev_bench/bench.html`，公开 `web/` 仅剩 `index.html`、`play.html`、`pkg/tank_web.js`、`pkg/tank_web_bg.wasm`（手写 JS = 0 行），`docs/DECISIONS.md` 已如实写明两个隐藏原生 `<input>`；③ 新增 `HostAction::StartMatchChecked`（席位/角色/队伍原子校验，不符返 `409` 取消开局）与大乱斗快照 `next_brawl_crate_tick` 扩展尾帧（`room.rs` / `net_client.rs` / `tank_arena connect` 同步），并一并修复联机菜单/失焦零输入释放、残局接管 40ms 步进对齐采样、权威快照纠偏回放重锚定、`sessionStorage` 重连令牌、软横屏 `+90°` 安全区逆映射、联机 1v1 Laika 深灰外观、`SceneRenderer` 120Hz 墙哈希帧间缓存、`boot_play_shell` 幂等防重入及 `tank_sim_wasm` 8 武器阈值断言（同步重编 `sdk/sim.wasm`）。
+- **已测 / 没测**：已测 `RUSTFLAGS="-D warnings" cargo test --workspace --all-targets` **10 个 crate 共 312 项测试全过（0 警告）**、`py -3 tools/e2e_smoke.py` 全过、真实局域网网卡 IP `192.168.10.190:18080` 请求 `/api/preferences` 与 `/api/replays/save` 实测返回 `403`（`127.0.0.1:18080` 返回 `200`）、桌面浏览器访问 `http://localhost:18080/?autostart=1` 渲染与 4-Tab 弹窗切换零报错零 404；**没测**：用户亲自手机触屏试玩（`T6.4`）、iOS/macOS Safari 真机与 `tank_desktop.exe` 全流程人工试玩（`T6.7`）。
 
 **小克审计 main@9ffb0b8（2026-12-10，Linux）**
 
@@ -546,6 +550,21 @@
      3. **`T0.5` 与联机边界竞态审计**：重点挑刺 `crates/tank_client/src/net_client.rs` 的 `AutoRoomPlan` 状态机（席位中途离开、服务端回 `ServerMsg::Error`、房主变更、`MatchStart` 后紧跟 `StateSnapshot` 覆盖自定义队伍与乱斗状态、断线重连令牌与 64-tick 校验和失步自愈）是否存在死锁或静默退化混战漏洞；
      4. **`DECISIONS.md` 红线与 `wasm32` 平台陷阱审计**：核查 `crates/tank_client` 与 `crates/tank_web` 是否混入任何 `std::time::Instant`、OS 线程、手写业务 JS、运行期帧内 JSON 序列化、AI 席位鼠标坐标泄露、潜伏地雷 `opacity <= 0` 信息泄露或旧版 `tank_count == 6` 隐式 3v3 残留；
      5. **客户端交互、IME、音频与持久化边界挑刺**：核查窗口失焦/切后台再切回的按键锁存与 `AudioContext` 恢复、透明 `#tank-ime-input` 拼音组词（`isComposing` / `keyCode == 229`）期间快捷键隔离、CSS `90°` 软横屏触控与鼠标坐标逆变换、回放 `G` 残局接管后 `Backspace` 状态还原、Mod 皮肤/音效局部缺项回退，以及 `tank_desktop.exe` `127.0.0.1:0` 随机端口重启后的配置/回放恢复是否有边界 bug。
+10. **T6.8 双方独立审计（小克 `main@df56d61` + Dots `gpt-6.2-astra` `ultra`）合并返工结项（2026-12-10）**：
+    - **小克 4 项返工逐条落实**：
+      1. **回环专用接口 + 浏览器本地回退（#1 + Dots A8/A4）**：`tank_server` 从 TCP `accept()` 取 `peer_addr.ip()`，通过 `is_loopback_ip`（覆盖 `127.0.0.0/8`、`::1`、`::ffff:127.0.0.0/104`）拦截非本机访问 `GET/HEAD/POST /api/preferences` 与 `POST /api/replays/save` 并返回 `403 Forbidden`，本机回环保存 `.ttrep` 增加 48 位 FNV-1a `_{digest12}.ttrep` 幂等去重；`play_shell.rs` 遇 `403` 静默切至纯浏览器模式——设置仅写 `localStorage["tank_play_preferences_v1"]`（兼容迁移旧键 `tt4399_rust_prefs`），回放转入 `[本机浏览器]` 本地回放环（内存保留最近 12 份、`localStorage["tank_local_replays_v1"]` 持久化最近 8 份，超出配额自动淘汰最旧项并在单条超限时弹中文 Toast 提醒及时导出，Tab 4 点击 `local-replay://<digest>` 零网络直读播放并可导出 `.ttrep`）；本机回环模式下发送箱 `tank_replay_outbox_v2` 先落盘再 `sendBeacon`/`POST`，仅在单条 `digest` 收到 HTTP `200`（或 `400` 坏包）后删除，且页面卸载同时支持单机与联机进行中（`>= 25` tick）残局刷盘。
+      2. **移出公开 `web/bench.html`（#2）**：已迁至 `tools/dev_bench/bench.html` 并删除 `web/bench.html`，公开 `web/` 下仅余 `index.html`、`play.html`、`pkg/tank_web.js`、`pkg/tank_web_bg.wasm`，手写 JS 严格清零。
+      3. **开局席位/角色/队伍原子锁（#3 + Dots A7）**：`tank_net` 新增 `HostAction::StartMatchChecked`（sub-tag `7`，保留 sub-tag `0` 兼容 `e2e_smoke.py`），`room.rs` 开局前按 `slot` 严格比对当前在座非观战席位的 `(slot, role, team)`，任一变动即返回 `ServerMsg::Error { code: 409, .. }` 拒绝开局；客户端 `AutoRoomPlan` 同时锁死预期 `RoomConfig`、房主座位及 `ServerLaika`/`BotBridge` 数量，中途有人顶替 Bot 或改规则立即报错取消自动开局。
+      4. **`DECISIONS.md` 措辞修正（#4）**：已在第 8 行如实写明页面除 `<canvas>` 外仅保留两个不可见原生 `<input>`（`#tank-ime-input` 与 `#tank-replay-file`）并更新 `T6.7` 状态描述。
+    - **Dots 其余 9 项 P1/P2 确定性与跨平台修复**：
+      - **A1 联机零输入释放**：`InMatch` 真人打开 `Esc` 菜单、打开触屏编辑器、聚焦输入框或触发 `blur`/`visibilitychange` 时立即发 `PlayerInput(0, None)`，防止服务端沿用上一帧按键幽灵移动/连射。
+      - **A2 残局接管 40ms 步进对齐采样**：`ReplayPlayer::advance_playback_ms` 改为仅在 `accum_ms >= 40.0` 跨步时回调采样键鼠/触屏边沿，`1×40ms`、`16+16+8ms`、`5×8ms`（120Hz）与 `1×80ms`（双步）测试 `state_checksum` 完全一致。
+      - **A3 权威 `StateSnapshot` 纠偏回放重锚定**：`net_client` 收到快照时对比 `(round, tick, state_checksum)`；零失步周期快照不打断整局录制，发生真实纠偏/跳帧时先封存 `>= 25` tick 的 `online_pre_sync` 段再以纠偏后权威 `Battle` 重开 `RoundRecorder`，保证导出的 `.ttrep` 回放校验和与权威局面一致。
+      - **A5 标签页级断线重连令牌**：`play_shell.rs` 将 `(ws_url, room_id, player_name, role, token)` 存于 `sessionStorage["tank_reconnect_session_v1"]`（不进 URL、不进 `/api/preferences`），刷新后重连同一 `(ws_url, room_id)` 自动恢复席位，主动断开/换房/令牌被拒立即清除。
+      - **A6 大乱斗额外空投时钟快照同步**：`tank_net` 新增向后兼容尾帧 `encode_state_snapshot_ext` / `decode_state_snapshot_brawl_due`（tag `0x42`），`room.rs` 全部 7 处对局快照写入 `active.next_brawl_crate_tick`，`net_client.rs` 与 `tank_arena/src/connect.rs` 同步恢复，消除乱斗中途重连在刷箱帧的 `checksum` 失步。
+      - **A9 软横屏 `+90°` 安全区逆映射**：`map_physical_safe_area_to_logical` 修正为物理 `(top, right, bottom, left)` → 逻辑 `(right, bottom, left, top)`（竖屏顶部刘海映射到软横屏逻辑左侧）。
+      - **B1–B4**：`RenderOptions.laika_1v1_appearance` 解耦恢复联机 1v1 `ServerLaika` 深灰涂装与底栏头像；`SceneRenderer` 按 `(round, tick, dims, len, ptr, endpoints)` 缓存墙体 FNV-1a 哈希消除 120Hz 插值帧重复扫墙；`boot_play_shell` 增加 `ACTIVE_PLAY_SHELL` 存活守卫防重复挂载；`tank_sim_wasm` 补齐 8 武器逐类阈值断言并同步重编 `sdk/sim.wasm`（SHA256 `7510b8ac2976fbc6da4ebe33f6d2e81749f6073c13f4e91b467f7444cd4099a7`）。
+    - **验证证据**：`RUSTFLAGS="-D warnings" cargo test --workspace --all-targets -- --test-threads=2` **312 passed / 0 failed / 0 warnings**；`py -3 tools/e2e_smoke.py` 退出码 `0`；真实局域网 IP `192.168.10.190:18080` 请求 `/api/preferences` 与 `/api/replays/save` 均返回 `403`（`127.0.0.1` 返回 `200`）；内置浏览器访问 `http://localhost:18080/?autostart=1` 渲染与 4-Tab 交互 0 报错 0 404。
 
 ## 更新记录
 

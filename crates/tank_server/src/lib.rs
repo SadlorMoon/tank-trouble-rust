@@ -10,7 +10,7 @@ mod telemetry;
 
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -71,7 +71,7 @@ pub(crate) struct ServerState {
 }
 
 impl ServerState {
-    fn new(config: ServerConfig) -> Self {
+    pub(crate) fn new(config: ServerConfig) -> Self {
         let repo_root = bots::resolve_repo_root(config.web_dir.as_deref());
         let telemetry = Arc::new(telemetry::TelemetryStore::new(&repo_root));
         Self {
@@ -260,16 +260,17 @@ async fn serve_listener(
                 break;
             }
             accepted = listener.accept() => {
-                let (stream, _peer) = match accepted {
+                let (stream, peer_addr) = match accepted {
                     Ok(pair) => pair,
                     Err(err) => {
                         eprintln!("accept error: {err}");
                         continue;
                     }
                 };
+                let peer_ip = peer_addr.ip();
                 let conn_state = Arc::clone(&state);
                 tokio::spawn(async move {
-                    serve_connection(stream, conn_state).await;
+                    serve_connection(stream, peer_ip, conn_state).await;
                 });
             }
         }
@@ -333,7 +334,7 @@ async fn send_disconnect(room_tx: &mpsc::Sender<RoomCommand>, client_id: u32) {
     }
 }
 
-async fn serve_connection(mut stream: TcpStream, state: Arc<ServerState>) {
+async fn serve_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<ServerState>) {
     let _ = stream.set_nodelay(true);
     let mut peek_buf = [0u8; 4096];
     let peeked = match tokio::time::timeout(
@@ -347,7 +348,7 @@ async fn serve_connection(mut stream: TcpStream, state: Arc<ServerState>) {
     };
 
     if !http::is_websocket_upgrade(&peek_buf[..peeked]) {
-        http::handle_http_connection(stream, state).await;
+        http::handle_http_connection(stream, state, peer_ip).await;
         return;
     }
 

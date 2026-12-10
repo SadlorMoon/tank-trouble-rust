@@ -1003,6 +1003,7 @@ impl GameSession {
             show_nameplates: false,
             show_probes: self.show_probes,
             laika_status: if laika_1v1 { self.laika_status() } else { None },
+            laika_1v1_appearance: laika_1v1,
             use_skin: self.use_skin,
             max_bullets: self.setup.max_bullets,
         };

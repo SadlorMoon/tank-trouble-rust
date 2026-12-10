@@ -103,7 +103,8 @@ impl HudTracker {
         }
         let hud_w = viewport.backing_width;
         let hud_h = y1 - y0;
-        let smoke_age = self.advance_score_smoke(snapshot, options.laika_status.is_some());
+        let is_laika_1v1 = options.laika_1v1_appearance || options.laika_status.is_some();
+        let smoke_age = self.advance_score_smoke(snapshot, is_laika_1v1);
         let content_hash = compute_hud_hash(
             snapshot,
             options,
@@ -167,6 +168,7 @@ fn compute_hud_hash(
         Some(st) => 1 + st as u64,
     };
     fnv_mix(&mut h, laika_tag);
+    fnv_mix(&mut h, u64::from(options.laika_1v1_appearance));
     match snapshot.phase() {
         RoundPhase::Playing => fnv_mix(&mut h, 0),
         RoundPhase::Aftermath { ticks_left } => {
@@ -268,7 +270,7 @@ fn draw_classic_hud(
     } else {
         [15.0, STAGE_WIDTH - 15.0 - card_width, 0.0]
     };
-    let laika = options.laika_status.is_some();
+    let laika = options.laika_1v1_appearance || options.laika_status.is_some();
     let max_bullets = options.max_bullets.max(1).min(10);
 
     for tank in tanks.iter().take(3) {
@@ -393,6 +395,8 @@ fn draw_classic_hud(
             LaikaStatus::Firing => AI_ACTIONS[7],
         };
         format!("1P 对战 AI · {action}")
+    } else if options.laika_1v1_appearance && !three_players {
+        "1P 对战 AI".to_owned()
     } else if three_players {
         "3P 本地对战".to_owned()
     } else {

@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<!-- Offline T6.0 WebCanvas2D dev benchmark archived outside public web/ after T6.0 validation. -->
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
@@ -77,7 +78,8 @@
       const candidates = [
         '/assets/skins/4399_original',
         '/assets/skins',
-        '../local_assets/skins/4399_original',
+        '../../web/assets/skins/4399_original',
+        '../../local_assets/skins/4399_original',
       ];
       if (!samplePath) return candidates[0];
       for (const base of candidates) {
@@ -90,11 +92,11 @@
     }
 
     async function boot() {
-      const mod = await import('./pkg/tank_web.js');
+      const mod = await import('../../web/pkg/tank_web.js');
       const init = mod.default;
       const { BenchApp } = mod;
 
-      const wasmUrl = new URL('./pkg/tank_web_bg.wasm', import.meta.url);
+      const wasmUrl = new URL('../../web/pkg/tank_web_bg.wasm', import.meta.url);
       const wasmRes = await fetch(wasmUrl);
       if (!wasmRes.ok) {
         throw new Error(`加载 WASM 失败 (${wasmUrl.pathname}): HTTP ${wasmRes.status}`);

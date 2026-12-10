@@ -5,7 +5,7 @@
 ## 一、已拍板的产品与技术决定
 
 - **核心定位**：纯正 4399 v4.0 坦克动荡复刻 + 公平可验证的 Bot SDK 竞技场。
-- **唯一前端**：纯 Rust 网页端（Rust 经 `web-sys` 直接调用浏览器 2D Canvas 绘制战斗画面、菜单、按钮与文字，仅保留一个透明锚定输入框接收中文输入法与粘贴；手写业务 JS 目标为零，过渡期新旧入口在 `main` 上并存直至 `T6.7` 验收切换）作为唯一渲染端，Windows 桌面端仅做轻量 WebView2 壳（`tank_desktop.exe`）。
+- **唯一前端**：纯 Rust 网页端（Rust 经 `web-sys` 直接调用浏览器 2D Canvas 绘制战斗画面、菜单、按钮与文字；除 `<canvas>` 外页面仅保留两个不可见原生 `<input>` 元素——一个透明锚定文本 `<input>`（`#tank-ime-input`）承接中文输入法合成与剪贴板粘贴，以及一个浏览器唤起本地 `.ttrep` 文件选择器所必需的隐藏 `<input type="file">`（`#tank-replay-file`）；公开 `web/` 手写业务 JS 为零，`T6.7` 默认入口切换至 `web/index.html` 及旧版手写 JS / `tank_wasm` 清理已完成，全设备真机试玩留由用户把关）作为唯一渲染端，Windows 桌面端仅做轻量 WebView2 壳（`tank_desktop.exe`）。
 - **平台范围**：目标为**全设备现代浏览器流畅清晰运行**（Windows / macOS / Linux 电脑浏览器、iOS Safari、Android Chrome）+ Windows WebView2 桌面壳（`tank_desktop.exe`）；**不做** Android APK、Linux、macOS 原生客户端，**不做** PWA“装到主屏 / 离线应用”。
 - **渲染路线**：采用「精简 A+」——照搬 `main@2af1767` 客户端手感与画面逻辑，由 Rust 直接调用浏览器硬件加速 2D Canvas 按屏幕真实像素（`DPR`）绘制并使用系统字体；**不用** CPU 整帧软光栅贴图，**不上** WebGL / PixiJS 等 GPU 游戏引擎，**不做**自定义二进制画图指令流与手写 JS 播放器（`tiny-skia` 仅留作开发期命令行出 PNG 自查工具）。
 - **最大人数上限**：单局最多 **8 人**（含真人与 Bot，超过 8 人屏幕看不过来，后续不再为更大规模优化）。

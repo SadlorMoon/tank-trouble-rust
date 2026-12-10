@@ -885,6 +885,9 @@ impl ClientApp {
         }
         self.menu_open = open;
         self.session.set_menu_paused(open);
+        if open {
+            self.flush_neutral_online_human_input();
+        }
         self.refresh_hover();
     }
 
@@ -943,6 +946,9 @@ impl ClientApp {
         self.set_menu_open(false);
         self.touch.set_pinned_visible(true);
         self.touch.set_editor_open(true);
+        self.session.keyboard_mut().reset();
+        self.session.mouse_mut().clear_trigger_state();
+        self.flush_neutral_online_human_input();
     }
 
     /// Configures an 8-player multi-faction builder showcase on Tab 2A (used by `render_png --scene multi_8p`).
@@ -1002,10 +1008,85 @@ impl ClientApp {
     }
 
     pub fn flush_partial_replay_on_unload(&mut self) -> Option<(String, Vec<u8>)> {
-        if self.replay_player.is_none() && self.net_client.state() == NetConnState::Disconnected {
+        if self.replay_player.is_some() {
+            return None;
+        }
+        if self.net_client.state() == NetConnState::Disconnected {
             self.session.flush_partial_replay()
         } else {
-            None
+            self.net_client.flush_partial_replay_for_unload()
+        }
+    }
+
+    pub fn online_connection_target(&self) -> (&str, &str, tank_net::SeatRole) {
+        (
+            self.net_client.ws_url(),
+            self.net_client.room_id(),
+            self.net_client.role(),
+        )
+    }
+
+    pub fn active_reconnect_session(&self) -> Option<(&str, &str, &str, tank_net::SeatRole, u64)> {
+        self.net_client
+            .reconnect_token()
+            .filter(|&tok| {
+                tok != 0
+                    && !self.net_client.ws_url().is_empty()
+                    && !self.net_client.room_id().is_empty()
+            })
+            .map(|tok| {
+                (
+                    self.net_client.ws_url(),
+                    self.net_client.room_id(),
+                    self.net_client.player_name(),
+                    self.net_client.role(),
+                    tok,
+                )
+            })
+    }
+
+    pub fn seed_reconnect_token_if_matching(
+        &mut self,
+        ws_url: &str,
+        room_id: &str,
+        role: tank_net::SeatRole,
+        token: u64,
+    ) -> bool {
+        let clean_ws = ws_url.trim();
+        let clean_room = room_id.trim();
+        if token != 0
+            && self.net_client.reconnect_token().is_none()
+            && !self.net_client.has_auto_plan()
+            && !clean_ws.is_empty()
+            && !clean_room.is_empty()
+            && self.net_client.ws_url() == clean_ws
+            && self.net_client.room_id() == clean_room
+            && self.net_client.role() == role
+        {
+            self.net_client.set_reconnect_token(Some(token));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn apply_saved_session_lobby_defaults(
+        &mut self,
+        ws_url: &str,
+        room_id: &str,
+        player_name: &str,
+    ) {
+        let clean_ws = sanitize_single_line(ws_url);
+        if !clean_ws.trim().is_empty() {
+            self.online_ws_url = truncate_chars(clean_ws.trim(), 128);
+        }
+        let clean_room = sanitize_single_line(room_id);
+        if !clean_room.trim().is_empty() {
+            self.online_room_id = truncate_chars(clean_room.trim(), 32);
+        }
+        let clean_name = sanitize_single_line(player_name);
+        if !clean_name.trim().is_empty() {
+            self.online_player_name = truncate_chars(clean_name.trim(), 20);
         }
     }
 
@@ -2134,6 +2215,7 @@ impl ClientApp {
         self.extra_key_down = 0;
         self.touch.on_blur_or_hidden();
         self.session.on_blur_or_hidden();
+        self.flush_neutral_online_human_input();
     }
 
     pub fn desired_cursor(&self) -> PointerCursor {
@@ -2927,8 +3009,29 @@ impl ClientApp {
         }
     }
 
+    fn flush_neutral_online_human_input(&mut self) {
+        if self.replay_player.is_none()
+            && self.net_client.state() == NetConnState::InMatch
+            && self.net_client.role() == SeatRole::Human
+        {
+            self.net_client.send_human_input(0, None);
+            self.online_input_accum_ms = 0.0;
+            self.pump_net_client_queues();
+        }
+    }
+
+    fn focus_ime_field(&mut self, field_id: u8) {
+        self.focused_field = Some(field_id);
+        self.ime_composing = false;
+        self.flush_neutral_online_human_input();
+    }
+
     fn sample_and_send_online_input(&mut self, viewport: Viewport) {
-        if self.menu_open || self.net_client.role() != SeatRole::Human {
+        if self.menu_open
+            || self.touch.editor_open()
+            || self.has_active_text_field()
+            || self.net_client.role() != SeatRole::Human
+        {
             return;
         }
         let Some(my_slot_u8) = self.net_client.your_slot() else {
@@ -2981,6 +3084,7 @@ impl ClientApp {
             show_nameplates: false,
             show_probes: self.session.show_probes(),
             laika_status: None,
+            laika_1v1_appearance: laika_1v1,
             use_skin: self.session.use_skin(),
             max_bullets,
         };
@@ -3031,41 +3135,41 @@ impl ClientApp {
 
     fn advance_replay_mode(&mut self, dt_ms: f64, viewport: Viewport) {
         self.replay_hud.advance_time_ms(dt_ms);
-        let takeover_info = self
-            .replay_player
-            .as_ref()
-            .and_then(|rp| rp.is_takeover_active().then(|| (rp.takeover_slot(), rp.snapshot().clone())));
-
-        let (human_in, mouse_sample) = if let Some((tk_slot, ref snap)) = takeover_info {
-            let kb = self.session.keyboard_mut().next_tick_3p();
-            let kb_merged = or_inputs(kb[0], kb[1]);
-            let touch_in = self.touch.sample_tick_input(Some(snap), tk_slot);
-            let merged = or_inputs(kb_merged, touch_in);
-            let m_out = if self.session.mouse().mode() != MouseMode::Off {
-                let origin = arena_origin(snap);
-                Some(self.session.mouse_mut().sample_human_tick(
-                    tk_slot,
-                    viewport,
-                    snap,
-                    origin,
-                ))
-            } else {
-                None
-            };
-            (Some(merged), m_out)
-        } else {
-            (None, None)
-        };
+        let controls_blocked =
+            self.menu_open || self.touch.editor_open() || self.has_active_text_field();
 
         let mut prev_snap = self
             .replay_prev_snapshot
             .take()
             .or_else(|| self.replay_player.as_ref().map(|rp| rp.snapshot().clone()));
 
-        let mut committed = Vec::new();
-        if let Some(ref mut rp) = self.replay_player {
-            committed = rp.advance_playback_ms(dt_ms, human_in, mouse_sample);
-        }
+        let session = &mut self.session;
+        let touch = &mut self.touch;
+        let committed = if let Some(ref mut rp) = self.replay_player {
+            rp.advance_playback_ms(dt_ms, |tk_slot, snap| {
+                if controls_blocked {
+                    return (tank_core::TankInput::default(), None);
+                }
+                let kb = session.keyboard_mut().next_tick_3p();
+                let kb_merged = or_inputs(kb[0], kb[1]);
+                let touch_in = touch.sample_tick_input(Some(snap), tk_slot);
+                let merged = or_inputs(kb_merged, touch_in);
+                let m_out = if session.mouse().mode() != MouseMode::Off {
+                    let origin = arena_origin(snap);
+                    Some(session.mouse_mut().sample_human_tick(
+                        tk_slot,
+                        viewport,
+                        snap,
+                        origin,
+                    ))
+                } else {
+                    None
+                };
+                (merged, m_out)
+            })
+        } else {
+            Vec::new()
+        };
 
         if let Some(ref rp) = self.replay_player {
             let names = rp.player_names();
@@ -3131,11 +3235,18 @@ impl ClientApp {
         let names = rp.player_names();
         let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let max_bullets = usize::from(rp.replay().max_bullets.clamp(1, 10));
+        let replay_laika_1v1 = rp.snapshot().tanks().len() == 2
+            && rp.snapshot().team_of(0).is_none()
+            && rp.snapshot().team_of(1).is_none()
+            && names
+                .get(1)
+                .is_some_and(|n| n.trim().get(..5).is_some_and(|p| p.eq_ignore_ascii_case("laika")));
         let opts = RenderOptions {
             player_names: &name_refs,
             show_nameplates: false,
             show_probes: self.session.show_probes(),
             laika_status: None,
+            laika_1v1_appearance: replay_laika_1v1,
             use_skin: self.session.use_skin(),
             max_bullets,
         };
@@ -3666,8 +3777,7 @@ impl ClientApp {
             // Tab 2B: Online Lobby
             UiHit::LobbyFocusField(fid) => {
                 if self.net_client.state() == NetConnState::Disconnected {
-                    self.focused_field = Some(fid);
-                    self.ime_composing = false;
+                    self.focus_ime_field(fid);
                 }
             }
             UiHit::LobbyToggleRole => {
@@ -8450,5 +8560,128 @@ mod tests {
             moved_dist > 1.0 || turned > 1.0,
             "P1 tank must respond to KeyW/KeyD after window blur, got dist={moved_dist}, turned={turned}"
         );
+    }
+
+    #[test]
+    fn online_in_match_flushes_neutral_zero_input_on_escape_menu_blur_touch_editor_and_ime_focus() {
+        use tank_net::MatchStartInfo;
+
+        let vp = Viewport::compute(1280.0, 720.0, 1.0, 1.0);
+        let mut painter = TestPainter::new(1280, 720);
+        let mut app = ClientApp::new(0x4399_A1A1, None);
+
+        // Exercise saved-session lobby defaults & token seeding (`A5`).
+        app.apply_saved_session_lobby_defaults(
+            "  ws://127.0.0.1:18080/ws  ",
+            "  arena_a1  ",
+            "  车长A1  ",
+        );
+        assert!(app.menu_open());
+        app.connect_manual_lobby();
+        assert_eq!(
+            app.online_connection_target(),
+            ("ws://127.0.0.1:18080/ws", "arena_a1", SeatRole::Human)
+        );
+        assert!(app.seed_reconnect_token_if_matching(
+            "ws://127.0.0.1:18080/ws",
+            "arena_a1",
+            SeatRole::Human,
+            0xCAFE_1234,
+        ));
+        assert_eq!(
+            app.active_reconnect_session(),
+            Some((
+                "ws://127.0.0.1:18080/ws",
+                "arena_a1",
+                "车长A1",
+                SeatRole::Human,
+                0xCAFE_1234,
+            ))
+        );
+        let _ = app.drain_host_commands();
+
+        // Enter `InMatch` as slot 0 human.
+        let cfg = RoomConfig::default();
+        let start = ServerMsg::MatchStart(MatchStartInfo {
+            seed: 0x4399,
+            tank_count: 2,
+            fixed_maze: None,
+            options: cfg.to_battle_options(),
+            seat_names: vec!["车长A1".to_owned(), "Laika".to_owned()],
+            your_slot: Some(0),
+            brawl_mode: false,
+            spread_spawns: false,
+            team_2v2: false,
+        });
+        app.on_ws_binary(&start.encode(), 1000.0);
+        assert!(!app.menu_open());
+        assert_eq!(app.active_mode_name(), "online_match");
+        let _ = app.drain_host_commands();
+
+        let extract_input_bytes = |cmds: &[HostCommand]| -> Vec<u8> {
+            cmds.iter()
+                .filter_map(|cmd| match cmd {
+                    HostCommand::WsSendBinary(raw) => match ClientMsg::decode(raw).ok()? {
+                        ClientMsg::InputTick { input_byte, .. } => Some(input_byte),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1. Hold KeyW + Space and step one 40ms frame -> emits non-zero movement + fire packet.
+        assert!(app.on_key_event("KeyW", true));
+        assert!(app.on_key_event("Space", true));
+        let _ = app.render_frame(&mut painter, vp, Some(40.0));
+        let non_zero_inputs = extract_input_bytes(&app.drain_host_commands());
+        assert!(
+            non_zero_inputs.iter().any(|&b| b != 0),
+            "expected non-zero PlayerInput/InputTick before suspending controls, got {non_zero_inputs:?}"
+        );
+
+        // 2. Press Escape (`set_menu_open(true)`) -> immediately queues neutral `input_byte == 0`!
+        assert!(app.on_key_event("Escape", true));
+        assert!(app.on_key_event("Escape", false));
+        assert!(app.menu_open());
+        let esc_inputs = extract_input_bytes(&app.drain_host_commands());
+        assert_eq!(
+            esc_inputs,
+            vec![0],
+            "Escape menu open must immediately flush InputTick {{ input_byte: 0 }}"
+        );
+
+        // Close menu, re-press KeyD, step 40ms -> non-zero input again.
+        app.set_menu_open(false);
+        let _ = app.drain_host_commands();
+        assert!(app.on_key_event("KeyW", false));
+        assert!(app.on_key_event("Space", false));
+        assert!(app.on_key_event("KeyD", true));
+        let _ = app.render_frame(&mut painter, vp, Some(40.0));
+        assert!(extract_input_bytes(&app.drain_host_commands())
+            .iter()
+            .any(|&b| b != 0));
+
+        // 3. Window blur / visibility hidden (`on_blur_or_hidden()`) -> immediately queues `input_byte == 0`!
+        app.on_blur_or_hidden();
+        let blur_inputs = extract_input_bytes(&app.drain_host_commands());
+        assert_eq!(
+            blur_inputs,
+            vec![0],
+            "on_blur_or_hidden must immediately flush InputTick {{ input_byte: 0 }}"
+        );
+
+        // 4. Opening touch layout editor AND focusing an IME field while InMatch also flush `input_byte == 0`!
+        assert!(app.on_key_event("KeyA", true));
+        let _ = app.render_frame(&mut painter, vp, Some(40.0));
+        assert!(extract_input_bytes(&app.drain_host_commands())
+            .iter()
+            .any(|&b| b != 0));
+        app.open_touch_editor_preview();
+        assert_eq!(extract_input_bytes(&app.drain_host_commands()), vec![0]);
+
+        app.touch.set_editor_open(false);
+        app.focus_ime_field(FIELD_ID_NICKNAME);
+        assert_eq!(extract_input_bytes(&app.drain_host_commands()), vec![0]);
     }
 }

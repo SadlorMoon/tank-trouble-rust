@@ -18,6 +18,8 @@ use crate::painter::{
 };
 use crate::render::TankColors;
 
+/// Committed 25 Hz replay or takeover step output: `(snapshot, authoritative_events, applied_inputs)`.
+pub type ReplayStepInfo = (RenderSnapshot, Vec<SimEvent>, Vec<TankInput>);
 /// Keyframe snapshot interval in 25 Hz simulation ticks (`100` ticks = 4.0 seconds).
 pub const KEYFRAME_INTERVAL: u32 = 100;
 
@@ -647,12 +649,18 @@ impl ReplayPlayer {
     /// Advances either normal replay playback (`40.0 / speed.multiplier()` ms per tick) or
     /// active Endgame Takeover (`40.0` ms per tick), returning every committed tick's
     /// `(snapshot, authoritative_events, applied_inputs)` for VFX, audio, and kill-feed consumers.
-    pub fn advance_playback_ms(
+    ///
+    /// `sample_takeover_step` is invoked **exclusively** on 40 ms takeover step boundaries
+    /// (`0` times during sub-tick `< 40 ms` frames or normal replay playback; `N` times on a
+    /// multi-step catch-up frame), preserving sub-tick keyboard/mouse/touch tap latches.
+    pub fn advance_playback_ms<F>(
         &mut self,
         dt_ms: f64,
-        human_input: Option<TankInput>,
-        mouse_sample: Option<MouseTickOutput>,
-    ) -> Vec<(RenderSnapshot, Vec<SimEvent>, Vec<TankInput>)> {
+        mut sample_takeover_step: F,
+    ) -> Vec<ReplayStepInfo>
+    where
+        F: FnMut(usize, &RenderSnapshot) -> (TankInput, Option<MouseTickOutput>),
+    {
         if self.paused || !dt_ms.is_finite() || dt_ms <= 0.0 {
             return Vec::new();
         }
@@ -660,10 +668,12 @@ impl ReplayPlayer {
         if self.takeover.is_some() {
             self.accum_ms = (self.accum_ms + dt_ms).min(MAX_TAKEOVER_ACCUM_MS);
             let mut committed = Vec::new();
-            let human = human_input.unwrap_or_default();
             while self.accum_ms >= BASE_TICK_MS {
                 self.accum_ms -= BASE_TICK_MS;
-                committed.push(self.step_one_takeover_internal(human, mouse_sample));
+                let slot = self.takeover_slot();
+                let (human_input, mouse_sample) =
+                    sample_takeover_step(slot, self.interpolator.current());
+                committed.push(self.step_one_takeover_internal(human_input, mouse_sample));
             }
             return committed;
         }
@@ -1594,7 +1604,7 @@ mod tests {
         // Drive 20 full 25 Hz takeover ticks (`20 * 40.0 ms`).
         let mut stepped_ticks = 0usize;
         for _ in 0..20 {
-            let events = player.advance_playback_ms(40.0, Some(aggressive_human), None);
+            let events = player.advance_playback_ms(40.0, |_, _| (aggressive_human, None));
             stepped_ticks += events.len();
         }
         assert_eq!(stepped_ticks, 20);
@@ -1657,5 +1667,175 @@ mod tests {
             player.on_bar_pointer_down(ex_css, ey_css, vp),
             Some(ReplayBarAction::ExitReplay)
         );
+    }
+
+    #[test]
+    fn takeover_step_aligned_sampling_preserves_sub_tick_taps_across_40ms_60hz_120hz_and_80ms() {
+        use crate::input::Keyboard;
+        use crate::mouse::{MouseController, MouseMode};
+        use crate::render::arena_origin;
+
+        let (raw, _) = record_v2_replay_with_kill_mouse_and_teamsay();
+        let vp = Viewport::compute(1280.0, 720.0, 1.0, 1.0);
+        let takeover_tick = 80u32;
+
+        let make_takeover_player = || {
+            let mut p = ReplayPlayer::from_ttrep_bytes(&raw).expect("decode replay");
+            p.seek_to_tick(takeover_tick);
+            assert!(p.enter_takeover(0));
+            p
+        };
+
+        // Idle baseline (no keyboard/mouse tap) to prove the sub-tick tap genuinely moves & fires.
+        let (idle_cs1, idle_cs2) = {
+            let mut p = make_takeover_player();
+            assert_eq!(
+                p.advance_playback_ms(40.0, |_, _| (TankInput::default(), None))
+                    .len(),
+                1
+            );
+            let cs1 = p.battle().state_checksum();
+            assert_eq!(
+                p.advance_playback_ms(40.0, |_, _| (TankInput::default(), None))
+                    .len(),
+                1
+            );
+            let cs2 = p.battle().state_checksum();
+            (cs1, cs2)
+        };
+
+        let make_controllers = || {
+            let kb = Keyboard::new();
+            let mut mouse = MouseController::new();
+            mouse.set_mode(MouseMode::Classic);
+            mouse.on_pointer_move(520.0, 220.0, true);
+            (kb, mouse)
+        };
+
+        let sample_step = |kb: &mut Keyboard,
+                           mouse: &mut MouseController,
+                           calls: &mut usize,
+                           slot: usize,
+                           snap: &RenderSnapshot| {
+            *calls += 1;
+            let kb_ticks = kb.next_tick_3p();
+            let human = or_inputs(kb_ticks[0], kb_ticks[1]);
+            let origin = arena_origin(snap);
+            let m_out = mouse.sample_human_tick(slot, vp, snap, origin);
+            (human, Some(m_out))
+        };
+
+        // Schedule 1: Exact 25 Hz (`1 × 40.0ms`, then `1 × 40.0ms`) with sub-tick press+release before step 1.
+        let (cs1_40, cs2_40) = {
+            let mut p = make_takeover_player();
+            let (mut kb, mut mouse) = make_controllers();
+            let mut calls = 0usize;
+            kb.set_dom_key("KeyW", true);
+            kb.set_dom_key("KeyW", false);
+            mouse.on_mouse_down(520.0, 220.0);
+            mouse.on_mouse_up();
+
+            p.advance_playback_ms(40.0, |slot, snap| {
+                sample_step(&mut kb, &mut mouse, &mut calls, slot, snap)
+            });
+            assert_eq!(calls, 1);
+            let cs1 = p.battle().state_checksum();
+
+            p.advance_playback_ms(40.0, |slot, snap| {
+                sample_step(&mut kb, &mut mouse, &mut calls, slot, snap)
+            });
+            assert_eq!(calls, 2);
+            let cs2 = p.battle().state_checksum();
+            (cs1, cs2)
+        };
+        assert_ne!(cs1_40, idle_cs1, "sub-tick KeyW + mouse tap must take effect at tick 1");
+        assert_ne!(cs2_40, idle_cs2);
+
+        // Schedule 2: `16.0 + 16.0 + 8.0ms` (tap occurs between 16ms and 32ms!).
+        {
+            let mut p = make_takeover_player();
+            let (mut kb, mut mouse) = make_controllers();
+            let mut calls = 0usize;
+
+            p.advance_playback_ms(16.0, |slot, snap| {
+                sample_step(&mut kb, &mut mouse, &mut calls, slot, snap)
+            });
+            assert_eq!(calls, 0, "sub-tick 16ms frame must NOT drain tap latches");
+
+            kb.set_dom_key("KeyW", true);
+            mouse.on_mouse_down(520.0, 220.0);
+            p.advance_playback_ms(16.0, |slot, snap| {
+                sample_step(&mut kb, &mut mouse, &mut calls, slot, snap)
+            });
+            assert_eq!(calls, 0, "sub-tick 32ms frame must NOT drain tap latches");
+
+            kb.set_dom_key("KeyW", false);
+            mouse.on_mouse_up();
+            p.advance_playback_ms(8.0, |slot, snap| {
+                sample_step(&mut kb, &mut mouse, &mut calls, slot, snap)
+            });
+            assert_eq!(calls, 1);
+            assert_eq!(p.battle().state_checksum(), cs1_40);
+
+            for dt in [16.0, 16.0, 8.0] {
+                p.advance_playback_ms(dt, |slot, snap| {
+                    sample_step(&mut kb, &mut mouse, &mut calls, slot, snap)
+                });
+            }
+            assert_eq!(calls, 2);
+            assert_eq!(p.battle().state_checksum(), cs2_40);
+        }
+
+        // Schedule 3: `5 × 8.0ms` (120 Hz, press after frame 1, release after frame 2).
+        {
+            let mut p = make_takeover_player();
+            let (mut kb, mut mouse) = make_controllers();
+            let mut calls = 0usize;
+
+            for i in 0..5 {
+                if i == 1 {
+                    kb.set_dom_key("KeyW", true);
+                    mouse.on_mouse_down(520.0, 220.0);
+                }
+                if i == 2 {
+                    kb.set_dom_key("KeyW", false);
+                    mouse.on_mouse_up();
+                }
+                p.advance_playback_ms(8.0, |slot, snap| {
+                    sample_step(&mut kb, &mut mouse, &mut calls, slot, snap)
+                });
+                if i < 4 {
+                    assert_eq!(calls, 0);
+                }
+            }
+            assert_eq!(calls, 1);
+            assert_eq!(p.battle().state_checksum(), cs1_40);
+
+            for _ in 0..5 {
+                p.advance_playback_ms(8.0, |slot, snap| {
+                    sample_step(&mut kb, &mut mouse, &mut calls, slot, snap)
+                });
+            }
+            assert_eq!(calls, 2);
+            assert_eq!(p.battle().state_checksum(), cs2_40);
+        }
+
+        // Schedule 4: `1 × 80.0ms` slow catch-up frame (steps 2 ticks and invokes closure twice).
+        {
+            let mut p = make_takeover_player();
+            let (mut kb, mut mouse) = make_controllers();
+            let mut calls = 0usize;
+            kb.set_dom_key("KeyW", true);
+            kb.set_dom_key("KeyW", false);
+            mouse.on_mouse_down(520.0, 220.0);
+            mouse.on_mouse_up();
+
+            let steps = p.advance_playback_ms(80.0, |slot, snap| {
+                sample_step(&mut kb, &mut mouse, &mut calls, slot, snap)
+            });
+            assert_eq!(steps.len(), 2);
+            assert_eq!(calls, 2);
+            assert_eq!(p.battle().state_checksum(), cs2_40);
+        }
     }
 }

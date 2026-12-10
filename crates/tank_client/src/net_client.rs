@@ -22,8 +22,9 @@ use tank_core::{
     BRAWL_CRATE_INTERVAL_TICKS,
 };
 use tank_net::{
-    decode_server_msg_ext, encode_client_input_ext, ClientMsg, HostAction, LobbySeat,
-    MatchStartInfo, MouseAimInput, NetTeamMsg, RoomConfig, SeatRole, ServerMsg, TickFrame,
+    decode_server_msg_ext, decode_state_snapshot_brawl_due, encode_client_input_ext, ClientMsg,
+    ExpectedSeatSpec, HostAction, LobbySeat, MatchStartInfo, MouseAimInput, NetTeamMsg,
+    RoomConfig, SeatRole, ServerMsg, TickFrame, MAX_PLAYERS,
 };
 
 use crate::interpolate::{Interpolator, RenderFrame};
@@ -79,15 +80,25 @@ pub struct OnlineStepOutput {
     pub team_msgs: Vec<NetTeamMsg>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AutoPlanExpectation {
+    expected_config: RoomConfig,
+    config_confirmed: bool,
+    expected_host_slot: u8,
+    expected_occupied: usize,
+    expected_laika_count: usize,
+    expected_bridge_count: usize,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum AutoPlanStage {
     AwaitWelcome(AutoRoomPlan),
     AwaitBotsSeated {
-        expected_occupied: usize,
+        expect: AutoPlanExpectation,
         target_teams: Option<Vec<Option<u8>>>,
     },
     AwaitTeamsEchoed {
-        expected_occupied: usize,
+        expect: AutoPlanExpectation,
         expected_teams: Vec<Option<u8>>,
     },
 }
@@ -203,6 +214,10 @@ impl NetClient {
 
     pub fn set_reconnect_token(&mut self, token: Option<u64>) {
         self.reconnect_token = token;
+    }
+
+    pub fn has_auto_plan(&self) -> bool {
+        self.auto_stage.is_some()
     }
 
     pub fn room_config(&self) -> RoomConfig {
@@ -325,10 +340,10 @@ impl NetClient {
             }
         };
 
-        if !self.room_id.is_empty() && self.room_id != clean_room {
-            self.reconnect_token = None;
-        }
-        if auto_plan.is_some() {
+        if (!self.ws_url.is_empty() && self.ws_url != clean_url)
+            || (!self.room_id.is_empty() && self.room_id != clean_room)
+            || auto_plan.is_some()
+        {
             self.reconnect_token = None;
         }
 
@@ -366,6 +381,7 @@ impl NetClient {
             self.outbound.push(NetOutbound::Disconnect);
         }
         self.state = NetConnState::Disconnected;
+        self.reconnect_token = None;
         self.your_slot = None;
         self.is_host = false;
         self.seats.clear();
@@ -398,6 +414,7 @@ impl NetClient {
         bytes: &[u8],
         now_ms: f64,
     ) -> Result<Vec<OnlineStepOutput>, String> {
+        let snap_brawl_due = decode_state_snapshot_brawl_due(bytes);
         let (msg, mouse_aims, team_msgs) =
             decode_server_msg_ext(bytes).map_err(|e| format!("网络消息解码失败: {e}"))?;
 
@@ -451,7 +468,7 @@ impl NetClient {
                 }
             }
             ServerMsg::StateSnapshot { tick, state_bytes } => {
-                self.handle_state_snapshot(tick, &state_bytes)?;
+                self.handle_state_snapshot(tick, &state_bytes, snap_brawl_due)?;
             }
             ServerMsg::Pong {
                 client_time_ms,
@@ -465,6 +482,9 @@ impl NetClient {
                 }
             }
             ServerMsg::Error { code, message } => {
+                if self.state == NetConnState::Connecting {
+                    self.reconnect_token = None;
+                }
                 self.auto_stage = None;
                 self.last_error = Some(format!("[{code}] {message}"));
             }
@@ -492,6 +512,10 @@ impl NetClient {
         if !trimmed.is_empty() {
             self.last_error = Some(trimmed.to_string());
         }
+    }
+
+    pub fn send_human_input(&mut self, input_byte: u8, mouse: Option<MouseAimInput>) {
+        self.send_local_input(decode_input_byte(input_byte), mouse);
     }
 
     pub fn send_local_input(&mut self, input: TankInput, mouse: Option<MouseAimInput>) {
@@ -647,6 +671,31 @@ impl NetClient {
         Ok(())
     }
 
+    pub fn build_expected_seats(&self) -> (u8, [ExpectedSeatSpec; MAX_PLAYERS]) {
+        let mut specs: Vec<ExpectedSeatSpec> = self
+            .seats
+            .iter()
+            .filter(|s| s.occupied && s.role != SeatRole::Spectator)
+            .map(|s| ExpectedSeatSpec {
+                slot: s.slot,
+                role: s.role,
+                team: s.team,
+            })
+            .collect();
+        specs.sort_by_key(|s| s.slot);
+        specs.truncate(MAX_PLAYERS);
+        let expected_len = specs.len() as u8;
+        let mut expected_seats = [ExpectedSeatSpec::default(); MAX_PLAYERS];
+        for (dst, src) in expected_seats.iter_mut().zip(specs) {
+            *dst = src;
+        }
+        (expected_len, expected_seats)
+    }
+
+    pub fn host_start_match(&mut self) -> Result<(), String> {
+        self.host_request_start_match(None)
+    }
+
     pub fn host_request_start_match(
         &mut self,
         expected_occupied_teams: Option<&[Option<u8>]>,
@@ -656,10 +705,14 @@ impl NetClient {
             self.last_error = Some(err.clone());
             return Err(err);
         }
-        let occ_seats: Vec<&LobbySeat> = self.seats.iter().filter(|s| s.occupied).collect();
+        let occ_seats: Vec<&LobbySeat> = self
+            .seats
+            .iter()
+            .filter(|s| s.occupied && s.role != SeatRole::Spectator)
+            .collect();
 
         if let Some(expected) = expected_occupied_teams {
-            if !(2..=8).contains(&expected.len()) {
+            if !(2..=MAX_PLAYERS).contains(&expected.len()) {
                 let err = String::from("参战人数必须在 2..=8 人之间");
                 self.last_error = Some(err.clone());
                 return Err(err);
@@ -704,7 +757,7 @@ impl NetClient {
             }
         }
 
-        self.enqueue_host_action(HostAction::StartMatch { seed: None });
+        self.enqueue_checked_start_match(None);
         Ok(())
     }
 
@@ -749,6 +802,32 @@ impl NetClient {
         std::mem::take(&mut self.completed_replays)
     }
 
+    /// Seals an in-progress online `.ttrep` v2 replay when `recorded_ticks >= 25` for browser
+    /// `pagehide` / `beforeunload` / `visibilitychange` persistence, re-arming `self.recorder`
+    /// at the current battle state so repeated unload hooks never duplicate uploads.
+    pub fn flush_partial_replay_for_unload(&mut self) -> Option<(String, Vec<u8>)> {
+        let has_enough = self
+            .recorder
+            .as_ref()
+            .is_some_and(|rec| rec.total_ticks() >= 25);
+        if !has_enough {
+            return None;
+        }
+        let rec = self.recorder.take()?;
+        let replay = rec.build_replay(25)?;
+        let bytes = replay.encode().ok()?;
+        if let Some(ref b) = self.battle {
+            let names = self.recorder_names_for_battle(b);
+            self.recorder = Some(RoundRecorder::start(
+                b,
+                self.match_seed,
+                self.match_fixed_maze,
+                names,
+            ));
+        }
+        Some(("online_partial".to_string(), bytes))
+    }
+
     fn enqueue_msg(&mut self, msg: &ClientMsg) {
         self.outbound.push(NetOutbound::SendBinary(msg.encode()));
     }
@@ -757,8 +836,20 @@ impl NetClient {
         self.enqueue_msg(&ClientMsg::HostCommand(action));
     }
 
+    fn enqueue_checked_start_match(&mut self, seed: Option<u64>) {
+        let (expected_len, expected_seats) = self.build_expected_seats();
+        self.enqueue_host_action(HostAction::StartMatchChecked {
+            seed,
+            expected_len,
+            expected_seats,
+        });
+    }
+
     fn occupied_count(&self) -> usize {
-        self.seats.iter().filter(|s| s.occupied).count()
+        self.seats
+            .iter()
+            .filter(|s| s.occupied && s.role != SeatRole::Spectator)
+            .count()
     }
 
     fn sync_seats(&mut self, seats: Vec<LobbySeat>) {
@@ -782,29 +873,125 @@ impl NetClient {
             ));
             return;
         }
+        let Some(host_slot) = self.your_slot.filter(|_| self.role == SeatRole::Human) else {
+            self.last_error = Some(String::from("房主座位异常，已取消自动开局"));
+            return;
+        };
 
-        let initial_occupied = self.occupied_count();
-        let expected_occupied = initial_occupied + plan.bot_kinds.len();
-        if expected_occupied > 8 {
+        let playable_occ: Vec<&LobbySeat> = self
+            .seats
+            .iter()
+            .filter(|s| s.occupied && s.role != SeatRole::Spectator)
+            .collect();
+        if playable_occ.len() != 1
+            || playable_occ[0].slot != host_slot
+            || playable_occ[0].role != SeatRole::Human
+        {
+            self.last_error = Some(String::from(
+                "房间座位变化（有其他玩家加入或替换 Bot），已取消自动开局",
+            ));
+            return;
+        }
+
+        let expected_occupied = 1 + plan.bot_kinds.len();
+        if expected_occupied > MAX_PLAYERS {
             self.last_error = Some(String::from(
                 "自动建房总席位数超过 8 人上限，已阻止开局",
             ));
             return;
         }
 
+        let expected_laika_count = plan.bot_kinds.iter().filter(|&&k| k == 0).count();
+        let expected_bridge_count = plan.bot_kinds.iter().filter(|&&k| k != 0).count();
+        let expect = AutoPlanExpectation {
+            expected_config: plan.config,
+            config_confirmed: self.room_config == plan.config,
+            expected_host_slot: host_slot,
+            expected_occupied,
+            expected_laika_count,
+            expected_bridge_count,
+        };
+
         self.enqueue_host_action(HostAction::SetConfig(plan.config));
         for &bot_kind in &plan.bot_kinds {
             self.enqueue_host_action(HostAction::AddBot { bot_kind });
         }
 
-        if plan.bot_kinds.is_empty() {
-            self.advance_auto_plan_after_bots_seated(expected_occupied, plan.target_teams);
+        if plan.bot_kinds.is_empty() && expect.config_confirmed {
+            self.advance_auto_plan_after_bots_seated(expect, plan.target_teams);
         } else {
             self.auto_stage = Some(AutoPlanStage::AwaitBotsSeated {
-                expected_occupied,
+                expect,
                 target_teams: plan.target_teams,
             });
         }
+    }
+
+    fn verify_auto_plan_lobby(
+        &mut self,
+        expect: &mut AutoPlanExpectation,
+        require_all_seated: bool,
+    ) -> bool {
+        if self.room_config == expect.expected_config {
+            expect.config_confirmed = true;
+        } else if expect.config_confirmed {
+            self.last_error = Some(String::from("房间规则已被改动，已取消自动开局"));
+            return false;
+        }
+
+        let playable_occ: Vec<&LobbySeat> = self
+            .seats
+            .iter()
+            .filter(|s| s.occupied && s.role != SeatRole::Spectator)
+            .collect();
+        let mut human_count = 0usize;
+        let mut host_human_present = false;
+        let mut laika_count = 0usize;
+        let mut bridge_count = 0usize;
+        for seat in &playable_occ {
+            match seat.role {
+                SeatRole::Human => {
+                    human_count += 1;
+                    if seat.slot == expect.expected_host_slot {
+                        host_human_present = true;
+                    }
+                }
+                SeatRole::ServerLaika => laika_count += 1,
+                SeatRole::BotBridge => bridge_count += 1,
+                SeatRole::Spectator => {}
+            }
+        }
+
+        if human_count != 1
+            || !host_human_present
+            || laika_count > expect.expected_laika_count
+            || bridge_count > expect.expected_bridge_count
+            || playable_occ.len() > expect.expected_occupied
+        {
+            self.last_error = Some(String::from(
+                "房间座位变化（有其他玩家加入或替换 Bot），已取消自动开局",
+            ));
+            return false;
+        }
+
+        if require_all_seated {
+            if playable_occ.len() != expect.expected_occupied
+                || laika_count != expect.expected_laika_count
+                || bridge_count != expect.expected_bridge_count
+            {
+                self.last_error = Some(String::from(
+                    "房间座位变化（有其他玩家加入或替换 Bot），已取消自动开局",
+                ));
+                return false;
+            }
+            if self.room_config != expect.expected_config {
+                self.last_error = Some(String::from("房间规则已被改动，已取消自动开局"));
+                return false;
+            }
+            expect.config_confirmed = true;
+        }
+
+        true
     }
 
     fn handle_auto_plan_on_lobby_update(&mut self) {
@@ -821,29 +1008,43 @@ impl NetClient {
                 self.auto_stage = Some(AutoPlanStage::AwaitWelcome(plan));
             }
             AutoPlanStage::AwaitBotsSeated {
-                expected_occupied,
+                mut expect,
                 target_teams,
             } => {
+                if !self.verify_auto_plan_lobby(&mut expect, false) {
+                    return;
+                }
                 let occ = self.occupied_count();
-                if occ < expected_occupied {
-                    // Still waiting for remaining `AddBot` echoes from server.
+                if occ < expect.expected_occupied
+                    || (expect.expected_occupied == 1 && !expect.config_confirmed)
+                {
+                    // Still waiting for remaining `AddBot` (or initial `SetConfig`) echoes from server.
                     self.auto_stage = Some(AutoPlanStage::AwaitBotsSeated {
-                        expected_occupied,
+                        expect,
                         target_teams,
                     });
                 } else {
-                    self.advance_auto_plan_after_bots_seated(expected_occupied, target_teams);
+                    if !self.verify_auto_plan_lobby(&mut expect, true) {
+                        return;
+                    }
+                    self.advance_auto_plan_after_bots_seated(expect, target_teams);
                 }
             }
             AutoPlanStage::AwaitTeamsEchoed {
-                expected_occupied,
+                mut expect,
                 expected_teams,
             } => {
-                let occ_seats: Vec<&LobbySeat> =
-                    self.seats.iter().filter(|s| s.occupied).collect();
-                if occ_seats.len() != expected_occupied {
+                if !self.verify_auto_plan_lobby(&mut expect, true) {
+                    return;
+                }
+                let occ_seats: Vec<&LobbySeat> = self
+                    .seats
+                    .iter()
+                    .filter(|s| s.occupied && s.role != SeatRole::Spectator)
+                    .collect();
+                if occ_seats.len() != expect.expected_occupied {
                     self.last_error = Some(String::from(
-                        "队伍表人数与在座人数不一致，已阻止开局以免退化为混战",
+                        "房间座位变化（有其他玩家加入或替换 Bot），已取消自动开局",
                     ));
                     return;
                 }
@@ -852,11 +1053,11 @@ impl NetClient {
                     .zip(expected_teams.iter())
                     .all(|(seat, &exp)| seat.team == exp);
                 if all_matched {
-                    self.enqueue_host_action(HostAction::StartMatch { seed: None });
+                    self.enqueue_checked_start_match(None);
                 } else {
                     // Wait for the server's `SetTeams` LobbyUpdate echo.
                     self.auto_stage = Some(AutoPlanStage::AwaitTeamsEchoed {
-                        expected_occupied,
+                        expect,
                         expected_teams,
                     });
                 }
@@ -866,10 +1067,15 @@ impl NetClient {
 
     fn advance_auto_plan_after_bots_seated(
         &mut self,
-        expected_occupied: usize,
+        expect: AutoPlanExpectation,
         target_teams: Option<Vec<Option<u8>>>,
     ) {
-        let occ_seats: Vec<&LobbySeat> = self.seats.iter().filter(|s| s.occupied).collect();
+        let expected_occupied = expect.expected_occupied;
+        let occ_seats: Vec<&LobbySeat> = self
+            .seats
+            .iter()
+            .filter(|s| s.occupied && s.role != SeatRole::Spectator)
+            .collect();
         match target_teams {
             Some(per_seat) => {
                 if per_seat.len() != expected_occupied || occ_seats.len() != expected_occupied {
@@ -896,7 +1102,7 @@ impl NetClient {
                     teams: wire,
                 });
                 self.auto_stage = Some(AutoPlanStage::AwaitTeamsEchoed {
-                    expected_occupied,
+                    expect,
                     expected_teams: per_seat,
                 });
             }
@@ -913,11 +1119,11 @@ impl NetClient {
                         teams: [0u8; 8],
                     });
                     self.auto_stage = Some(AutoPlanStage::AwaitTeamsEchoed {
-                        expected_occupied,
+                        expect,
                         expected_teams: vec![None; expected_occupied],
                     });
                 } else {
-                    self.enqueue_host_action(HostAction::StartMatch { seed: None });
+                    self.enqueue_checked_start_match(None);
                 }
             }
         }
@@ -1141,55 +1347,124 @@ impl NetClient {
         }))
     }
 
-    fn handle_state_snapshot(&mut self, _tick: u64, state_bytes: &[u8]) -> Result<(), String> {
-        let restored = Battle::from_state_bytes(state_bytes)
+    fn handle_state_snapshot(
+        &mut self,
+        _tick: u64,
+        state_bytes: &[u8],
+        snap_brawl_due: Option<u64>,
+    ) -> Result<(), String> {
+        let prev_sig = self
+            .battle
+            .as_ref()
+            .map(|b| (b.round_number(), b.tick(), b.state_checksum()));
+        let corrected_battle = Battle::from_state_bytes(state_bytes)
             .map_err(|e| format!("权威状态快照解码失败: {e}"))?;
+        let new_sig = (
+            corrected_battle.round_number(),
+            corrected_battle.tick(),
+            corrected_battle.state_checksum(),
+        );
 
         self.state = NetConnState::InMatch;
         self.desync_detected = false;
         self.last_snapshot_req_tick = None;
 
-        let prev_meta = self.battle.as_ref().map(|b| (b.round_number(), b.tick()));
-        let same_tick_and_round =
-            prev_meta == Some((restored.round_number(), restored.tick()));
+        if prev_sig.is_some_and(|(prev_r, _, _)| prev_r != new_sig.0) {
+            self.next_brawl_crate_tick = None;
+            self.last_say_sent_tick = None;
+        }
 
-        if same_tick_and_round && self.interpolator.is_some() {
-            if let Some(interp) = self.interpolator.as_mut() {
-                interp.refresh_sandbox(&restored);
-            }
-            if self
-                .recorder
-                .as_ref()
-                .is_some_and(|rec| rec.total_ticks() == 0)
+        if self.brawl_mode {
+            if let Some(due) = snap_brawl_due {
+                self.next_brawl_crate_tick = Some(due);
+            } else if !corrected_battle.first_crate_wave_done() {
+                self.next_brawl_crate_tick = None;
+            } else if self.next_brawl_crate_tick.is_none()
+                && corrected_battle.phase() == RoundPhase::Playing
             {
+                self.next_brawl_crate_tick = Some(
+                    corrected_battle
+                        .tick()
+                        .saturating_add(BRAWL_CRATE_INTERVAL_TICKS),
+                );
+            }
+        } else {
+            self.next_brawl_crate_tick = None;
+        }
+
+        let names = self.recorder_names_for_battle(&corrected_battle);
+        match prev_sig {
+            None => {
+                self.interpolator = Some(Interpolator::new(&corrected_battle));
+                self.interp_elapsed_ms = 0.0;
+                if self.recorder.is_none() {
+                    self.recorder = Some(RoundRecorder::start(
+                        &corrected_battle,
+                        self.match_seed,
+                        self.match_fixed_maze,
+                        names,
+                    ));
+                }
+                self.battle = Some(corrected_battle);
+            }
+            Some(sig) if sig == new_sig => {
+                // Local simulation matched authoritative server state 100% — preserve continuous `.ttrep` recorder!
+                if let Some(interp) = self.interpolator.as_mut() {
+                    interp.refresh_sandbox(&corrected_battle);
+                } else {
+                    self.interpolator = Some(Interpolator::new(&corrected_battle));
+                }
+                if self.recorder.is_none() {
+                    self.recorder = Some(RoundRecorder::start(
+                        &corrected_battle,
+                        self.match_seed,
+                        self.match_fixed_maze,
+                        names,
+                    ));
+                }
+                self.battle = Some(corrected_battle);
+            }
+            Some(_) => {
+                // Actual state resync or tick jump: seal pre-sync segment (`>= 25` ticks) and re-anchor recorder!
+                self.flush_active_recorder_with_tag(25, Some("online_pre_sync"));
+                self.interpolator = Some(Interpolator::new(&corrected_battle));
+                self.interp_elapsed_ms = 0.0;
                 self.recorder = Some(RoundRecorder::start(
-                    &restored,
+                    &corrected_battle,
                     self.match_seed,
                     self.match_fixed_maze,
-                    self.seat_names.clone(),
+                    names,
                 ));
+                self.battle = Some(corrected_battle);
             }
-            self.battle = Some(restored);
-        } else {
-            if prev_meta.is_some_and(|(prev_r, _)| prev_r != restored.round_number()) {
-                self.flush_active_recorder(1);
-                self.next_brawl_crate_tick = None;
-                self.last_say_sent_tick = None;
-            }
-            self.interpolator = Some(Interpolator::new(&restored));
-            self.recorder = Some(RoundRecorder::start(
-                &restored,
-                self.match_seed,
-                self.match_fixed_maze,
-                self.seat_names.clone(),
-            ));
-            self.interp_elapsed_ms = 0.0;
-            self.battle = Some(restored);
         }
         Ok(())
     }
 
+    fn recorder_names_for_battle(&self, battle: &Battle) -> Vec<String> {
+        let count = battle.tanks().len();
+        if self.seat_names.len() == count {
+            return self.seat_names.clone();
+        }
+        let mut out: Vec<String> = self
+            .seats
+            .iter()
+            .filter(|s| s.occupied && s.role != SeatRole::Spectator)
+            .take(count)
+            .map(|s| s.name.clone())
+            .collect();
+        while out.len() < count {
+            let idx = out.len() + 1;
+            out.push(format!("玩家 {idx}"));
+        }
+        out
+    }
+
     fn flush_active_recorder(&mut self, min_ticks: u32) {
+        self.flush_active_recorder_with_tag(min_ticks, None);
+    }
+
+    fn flush_active_recorder_with_tag(&mut self, min_ticks: u32, custom_tag: Option<&str>) {
         let Some(rec) = self.recorder.take() else {
             return;
         };
@@ -1199,15 +1474,21 @@ impl NetClient {
         let Ok(bytes) = replay.encode() else {
             return;
         };
-        let room_tag = if self.room_id.is_empty() {
-            "room"
-        } else {
-            self.room_id.as_str()
+        let tag = match custom_tag {
+            Some(t) => t.to_string(),
+            None => {
+                let room_tag = if self.room_id.is_empty() {
+                    "room"
+                } else {
+                    self.room_id.as_str()
+                };
+                format!("online_{room_tag}")
+            }
         };
         self.completed_replays.push(CompletedOnlineReplay {
             replay,
             bytes,
-            tag: format!("online_{room_tag}"),
+            tag,
         });
         if self.completed_replays.len() > MAX_COMPLETED_ONLINE_REPLAYS {
             let excess = self.completed_replays.len() - MAX_COMPLETED_ONLINE_REPLAYS;
@@ -1408,7 +1689,7 @@ mod tests {
             })]
         );
 
-        // 4. Final LobbyUpdate echoing matching `seat.team` on all 4 seats -> NOW sends StartMatch!
+        // 4. Final LobbyUpdate echoing matching `seat.team` on all 4 seats -> NOW sends StartMatchChecked!
         let teams_echoed_lobby = ServerMsg::LobbyUpdate {
             host_slot: Some(0),
             config: cfg,
@@ -1423,9 +1704,34 @@ mod tests {
             .on_ws_binary(&teams_echoed_lobby.encode(), 160.0)
             .unwrap();
         let step4_msgs = decode_sent_client_msgs(&client.drain_outbound());
+        let mut expected_seats = [ExpectedSeatSpec::default(); MAX_PLAYERS];
+        expected_seats[0] = ExpectedSeatSpec {
+            slot: 0,
+            role: SeatRole::Human,
+            team: Some(0),
+        };
+        expected_seats[1] = ExpectedSeatSpec {
+            slot: 1,
+            role: SeatRole::BotBridge,
+            team: Some(0),
+        };
+        expected_seats[2] = ExpectedSeatSpec {
+            slot: 2,
+            role: SeatRole::BotBridge,
+            team: Some(1),
+        };
+        expected_seats[3] = ExpectedSeatSpec {
+            slot: 3,
+            role: SeatRole::ServerLaika,
+            team: Some(1),
+        };
         assert_eq!(
             step4_msgs,
-            vec![ClientMsg::HostCommand(HostAction::StartMatch { seed: None })]
+            vec![ClientMsg::HostCommand(HostAction::StartMatchChecked {
+                seed: None,
+                expected_len: 4,
+                expected_seats,
+            })]
         );
         assert!(client.last_error().is_none());
     }
@@ -1466,8 +1772,13 @@ mod tests {
 
         let sent = decode_sent_client_msgs(&client.drain_outbound());
         assert!(
-            !sent.iter().any(|m| matches!(m, ClientMsg::HostCommand(HostAction::StartMatch { .. }))),
-            "must send 0 StartMatch when target_teams count mismatches occupied seats"
+            !sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::HostCommand(
+                    HostAction::StartMatch { .. } | HostAction::StartMatchChecked { .. }
+                )
+            )),
+            "must send 0 StartMatch/StartMatchChecked when target_teams count mismatches occupied seats"
         );
         assert!(
             client
@@ -1751,5 +2062,459 @@ mod tests {
         let alpha = client.advance_interpolation_ms(20.0);
         assert!((alpha - 0.5).abs() < 1e-4);
         assert!(client.render_frame(alpha).is_some());
+    }
+
+    fn replay_ttrep_checksum(raw_ttrep: &[u8]) -> (u32, u64) {
+        let rep = TtrepReplay::decode(raw_ttrep).expect("decode .ttrep");
+        let mut battle = rep.build_battle().expect("build replay battle");
+        let mut inputs_buf = Vec::new();
+        let mut hits_buf = Vec::new();
+        for tick_idx in 0..rep.total_ticks {
+            assert!(
+                rep.step_replay_tick(&mut battle, tick_idx, &mut inputs_buf, &mut hits_buf),
+                "step_replay_tick({tick_idx}) failed"
+            );
+        }
+        (rep.total_ticks, battle.state_checksum())
+    }
+
+    #[test]
+    fn state_snapshot_resync_reanchors_ttrep_to_authoritative_checksum_while_zero_desync_stays_unbroken() {
+        let cfg = RoomConfig::default();
+        let start_info = MatchStartInfo {
+            seed: 0x4399_2026,
+            tank_count: 2,
+            fixed_maze: Some(MazeOptions {
+                width: 8,
+                height: 5,
+                open_dead_ends: true,
+            }),
+            options: cfg.to_battle_options(),
+            seat_names: vec!["P1".into(), "Laika".into()],
+            your_slot: Some(0),
+            brawl_mode: false,
+            spread_spawns: true,
+            team_2v2: false,
+        };
+
+        // --- Part 1: Forced desync at tick 26 -> seals `online_pre_sync`, re-anchors post-sync `.ttrep` ---
+        let mut server_battle = Battle::new_configured_round(
+            2,
+            start_info.options,
+            start_info.fixed_maze,
+            start_info.seed,
+            start_info.spread_spawns,
+            start_info.team_2v2,
+        )
+        .unwrap();
+        let mut client = NetClient::new();
+        client.connect("ws://127.0.0.1:18080/ws", "resync-ttrep", "P1", SeatRole::Human, None);
+        let _ = client.drain_outbound();
+        client
+            .on_ws_binary(&ServerMsg::MatchStart(start_info.clone()).encode(), 0.0)
+            .unwrap();
+
+        let drive_p0 = TankInput {
+            forward: true,
+            left: true,
+            ..TankInput::default()
+        };
+        let drive_byte = encode_input_byte(drive_p0);
+
+        // Ticks 1..=25: identical inputs on server and client.
+        for tick in 1..=25u64 {
+            server_battle
+                .step(&[drive_p0, TankInput::default()])
+                .unwrap();
+            let tb = ServerMsg::TickBroadcast(TickFrame {
+                tick,
+                inputs: vec![drive_byte, 0],
+                server_checksum: None,
+            });
+            client.on_ws_binary(&tb.encode(), tick as f64 * 40.0).unwrap();
+        }
+
+        // Tick 26: force desync (server fires + turns right, client receives `[0, 0]`).
+        let desync_inp = TankInput {
+            forward: true,
+            right: true,
+            fire: true,
+            ..TankInput::default()
+        };
+        server_battle
+            .step(&[desync_inp, TankInput::default()])
+            .unwrap();
+        let bad_tb = ServerMsg::TickBroadcast(TickFrame {
+            tick: 26,
+            inputs: vec![0, 0],
+            server_checksum: Some(server_battle.state_checksum()),
+        });
+        client.on_ws_binary(&bad_tb.encode(), 1040.0).unwrap();
+        assert!(client.desync_detected());
+
+        // Authoritative StateSnapshot at tick 26 heals state AND seals 26-tick `online_pre_sync`.
+        let snap26 = ServerMsg::StateSnapshot {
+            tick: server_battle.tick(),
+            state_bytes: server_battle.to_state_bytes(),
+        };
+        client.on_ws_binary(&snap26.encode(), 1050.0).unwrap();
+        assert!(!client.desync_detected());
+
+        let pre_sync_replays = client.drain_completed_replays();
+        assert_eq!(pre_sync_replays.len(), 1);
+        assert_eq!(pre_sync_replays[0].tag, "online_pre_sync");
+        assert_eq!(pre_sync_replays[0].replay.total_ticks, 26);
+
+        // Ticks 27..=56 (30 post-resync ticks) on both server and client.
+        for tick in 27..=56u64 {
+            let p1_in = TankInput {
+                forward: tick % 2 == 0,
+                left: tick % 3 == 0,
+                ..TankInput::default()
+            };
+            let b0 = drive_byte;
+            let b1 = encode_input_byte(p1_in);
+            server_battle.step(&[drive_p0, p1_in]).unwrap();
+            let tb = ServerMsg::TickBroadcast(TickFrame {
+                tick,
+                inputs: vec![b0, b1],
+                server_checksum: Some(server_battle.state_checksum()),
+            });
+            client.on_ws_binary(&tb.encode(), tick as f64 * 40.0).unwrap();
+            assert!(!client.desync_detected());
+        }
+
+        let auth_final_cs = server_battle.state_checksum();
+        assert_eq!(client.battle().unwrap().state_checksum(), auth_final_cs);
+
+        // Flush partial replay on unload (`A4`): must return `online_partial` whose replayed checksum == authoritative!
+        let (partial_tag, partial_bytes) = client
+            .flush_partial_replay_for_unload()
+            .expect("30 post-resync ticks >= 25 must flush partial replay");
+        assert_eq!(partial_tag, "online_partial");
+        assert!(
+            client.flush_partial_replay_for_unload().is_none(),
+            "immediate second unload call must not duplicate upload"
+        );
+        let (replayed_ticks, replayed_cs) = replay_ttrep_checksum(&partial_bytes);
+        assert_eq!(replayed_ticks, 30);
+        assert_eq!(
+            replayed_cs, auth_final_cs,
+            "post-resync .ttrep must replay to exact authoritative server Battle::state_checksum()"
+        );
+
+        // --- Part 2: Zero-desync `StateSnapshot` keeps a single unbroken `.ttrep` ---
+        let mut clean_server = Battle::new_configured_round(
+            2,
+            start_info.options,
+            start_info.fixed_maze,
+            start_info.seed,
+            start_info.spread_spawns,
+            start_info.team_2v2,
+        )
+        .unwrap();
+        let mut clean_client = NetClient::new();
+        clean_client.connect("ws://127.0.0.1:18080/ws", "clean-ttrep", "P1", SeatRole::Human, None);
+        let _ = clean_client.drain_outbound();
+        clean_client
+            .on_ws_binary(&ServerMsg::MatchStart(start_info).encode(), 0.0)
+            .unwrap();
+
+        for tick in 1..=60u64 {
+            clean_server
+                .step(&[drive_p0, TankInput::default()])
+                .unwrap();
+            let tb = ServerMsg::TickBroadcast(TickFrame {
+                tick,
+                inputs: vec![drive_byte, 0],
+                server_checksum: Some(clean_server.state_checksum()),
+            });
+            clean_client
+                .on_ws_binary(&tb.encode(), tick as f64 * 40.0)
+                .unwrap();
+            if tick == 30 {
+                // Mid-round matching StateSnapshot (`prev_sig == Some(new_sig)`) must NOT split recorder!
+                let same_snap = ServerMsg::StateSnapshot {
+                    tick: clean_server.tick(),
+                    state_bytes: clean_server.to_state_bytes(),
+                };
+                clean_client
+                    .on_ws_binary(&same_snap.encode(), 1205.0)
+                    .unwrap();
+                assert!(
+                    clean_client.drain_completed_replays().is_empty(),
+                    "zero-desync StateSnapshot must not seal/split pre-sync replay"
+                );
+            }
+        }
+
+        clean_client.disconnect();
+        let unbroken = clean_client.drain_completed_replays();
+        assert_eq!(unbroken.len(), 1);
+        assert_eq!(unbroken[0].replay.total_ticks, 60);
+        let (unbroken_ticks, unbroken_cs) = replay_ttrep_checksum(&unbroken[0].bytes);
+        assert_eq!(unbroken_ticks, 60);
+        assert_eq!(unbroken_cs, clean_server.state_checksum());
+    }
+
+    #[test]
+    fn mid_brawl_state_snapshot_ext_preserves_extra_crate_spawn_tick_alignment() {
+        let cfg = RoomConfig {
+            brawl_mode: true,
+            crate_interval_mult: 0.05,
+            ..RoomConfig::default()
+        };
+        let start_info = MatchStartInfo {
+            seed: 0x4399_B2A1,
+            tank_count: 2,
+            fixed_maze: Some(MazeOptions {
+                width: 8,
+                height: 5,
+                open_dead_ends: true,
+            }),
+            options: cfg.to_battle_options(),
+            seat_names: vec!["P1".into(), "Laika".into()],
+            your_slot: Some(0),
+            brawl_mode: true,
+            spread_spawns: true,
+            team_2v2: false,
+        };
+
+        let mut server_battle = Battle::new_configured_round(
+            2,
+            start_info.options,
+            start_info.fixed_maze,
+            start_info.seed,
+            start_info.spread_spawns,
+            start_info.team_2v2,
+        )
+        .unwrap();
+        let mut server_next_brawl_due: Option<u64> = None;
+
+        let step_server_brawl = |battle: &mut Battle, due_opt: &mut Option<u64>| {
+            let prev_round = battle.round_number();
+            let _ = battle
+                .step(&[TankInput::default(), TankInput::default()])
+                .unwrap();
+            let new_tick = battle.tick();
+            if battle.round_number() == prev_round
+                && battle.phase() == RoundPhase::Playing
+                && battle.first_crate_wave_done()
+            {
+                match *due_opt {
+                    None => *due_opt = Some(new_tick.saturating_add(BRAWL_CRATE_INTERVAL_TICKS)),
+                    Some(due) if new_tick >= due => {
+                        let _ = battle.debug_spawn_crate();
+                        *due_opt = Some(new_tick.saturating_add(BRAWL_CRATE_INTERVAL_TICKS));
+                    }
+                    Some(_) => {}
+                }
+            }
+            new_tick
+        };
+
+        // Advance server until first crate wave finishes and schedules `due = t0 + 50`, then step 17 more ticks
+        // so `due` is 33 ticks away (mid-interval!).
+        while server_next_brawl_due.is_none() {
+            step_server_brawl(&mut server_battle, &mut server_next_brawl_due);
+            assert!(server_battle.tick() < 500, "first crate wave must complete");
+        }
+        let scheduled_due = server_next_brawl_due.unwrap();
+        for _ in 0..17 {
+            step_server_brawl(&mut server_battle, &mut server_next_brawl_due);
+        }
+        assert_eq!(server_next_brawl_due, Some(scheduled_due));
+        assert!(server_battle.tick() < scheduled_due);
+
+        // Client joins/resyncs mid-brawl via `encode_state_snapshot_ext(..., Some(scheduled_due))`.
+        let mut client = NetClient::new();
+        client.connect("ws://127.0.0.1:18080/ws", "brawl-due", "P1", SeatRole::Human, None);
+        let _ = client.drain_outbound();
+        client
+            .on_ws_binary(&ServerMsg::MatchStart(start_info).encode(), 0.0)
+            .unwrap();
+
+        let snap_ext = tank_net::encode_state_snapshot_ext(
+            server_battle.tick(),
+            server_battle.to_state_bytes(),
+            server_next_brawl_due,
+        );
+        client.on_ws_binary(&snap_ext, 100.0).unwrap();
+
+        // Drive past `scheduled_due` (+10 ticks) and verify checksum remains 100% aligned across the extra crate spawn!
+        let end_tick = scheduled_due + 10;
+        while server_battle.tick() < end_tick {
+            let tick = step_server_brawl(&mut server_battle, &mut server_next_brawl_due);
+            let tb = ServerMsg::TickBroadcast(TickFrame {
+                tick,
+                inputs: vec![0, 0],
+                server_checksum: Some(server_battle.state_checksum()),
+            });
+            client.on_ws_binary(&tb.encode(), tick as f64 * 40.0).unwrap();
+            assert!(
+                !client.desync_detected(),
+                "client desynced at brawl tick {tick} (scheduled_due={scheduled_due})"
+            );
+            assert_eq!(
+                client.battle().unwrap().state_checksum(),
+                server_battle.state_checksum()
+            );
+        }
+    }
+
+    #[test]
+    fn auto_room_plan_aborts_when_human_replaces_bot_on_same_team_and_reconnect_token_hygiene() {
+        let cfg = RoomConfig {
+            max_tanks: 4,
+            brawl_mode: false,
+            large_maze: true,
+            team_2v2: false,
+            ..RoomConfig::default()
+        };
+        let plan = AutoRoomPlan {
+            config: cfg,
+            bot_kinds: vec![1, 0, 2],
+            target_teams: Some(vec![Some(0), Some(0), Some(1), Some(1)]),
+        };
+
+        let mut client = NetClient::new();
+        client.connect(
+            "ws://127.0.0.1:18080/ws",
+            "race-room",
+            "HostP1",
+            SeatRole::Human,
+            Some(plan.clone()),
+        );
+        let _ = client.drain_outbound();
+
+        let welcome = ServerMsg::Welcome {
+            client_id: 1,
+            reconnect_token: 0x7788,
+            your_slot: Some(0),
+            is_host: true,
+            room_id: "race-room".to_string(),
+            config: RoomConfig::default(),
+            seats: vec![make_seat(0, true, SeatRole::Human, "HostP1", None)],
+        };
+        client.on_ws_binary(&welcome.encode(), 10.0).unwrap();
+        let _ = client.drain_outbound();
+
+        // All 4 seats initially filled with expected roles -> sends SetTeams.
+        let all_bots_seated = ServerMsg::LobbyUpdate {
+            host_slot: Some(0),
+            config: cfg,
+            seats: vec![
+                make_seat(0, true, SeatRole::Human, "HostP1", None),
+                make_seat(1, true, SeatRole::BotBridge, "Master4399", None),
+                make_seat(2, true, SeatRole::ServerLaika, "Laika", None),
+                make_seat(3, true, SeatRole::BotBridge, "Sniper", None),
+            ],
+        };
+        client.on_ws_binary(&all_bots_seated.encode(), 30.0).unwrap();
+        let set_teams_msgs = decode_sent_client_msgs(&client.drain_outbound());
+        assert_eq!(set_teams_msgs.len(), 1);
+        assert!(matches!(
+            set_teams_msgs[0],
+            ClientMsg::HostCommand(HostAction::SetTeams { len: 4, .. })
+        ));
+        assert!(client.has_auto_plan());
+
+        // Race: `Master4399` leaves slot 1 and a second human `P2` joins slot 1 on the SAME team `Some(0)`!
+        let human_replaced_bot = ServerMsg::LobbyUpdate {
+            host_slot: Some(0),
+            config: cfg,
+            seats: vec![
+                make_seat(0, true, SeatRole::Human, "HostP1", Some(0)),
+                make_seat(1, true, SeatRole::Human, "P2", Some(0)),
+                make_seat(2, true, SeatRole::ServerLaika, "Laika", Some(1)),
+                make_seat(3, true, SeatRole::BotBridge, "Sniper", Some(1)),
+            ],
+        };
+        client
+            .on_ws_binary(&human_replaced_bot.encode(), 50.0)
+            .unwrap();
+
+        let after_race_msgs = decode_sent_client_msgs(&client.drain_outbound());
+        assert!(
+            after_race_msgs.is_empty(),
+            "must send ZERO StartMatch/StartMatchChecked when P2 replaces Master4399, got {after_race_msgs:?}"
+        );
+        assert!(!client.has_auto_plan());
+        assert_eq!(
+            client.last_error(),
+            Some("房间座位变化（有其他玩家加入或替换 Bot），已取消自动开局")
+        );
+
+        // Also verify config alteration aborts AutoRoomPlan cleanly.
+        let mut cfg_client = NetClient::new();
+        cfg_client.connect(
+            "ws://127.0.0.1:18080/ws",
+            "cfg-race",
+            "HostP1",
+            SeatRole::Human,
+            Some(plan),
+        );
+        let _ = cfg_client.drain_outbound();
+        cfg_client.on_ws_binary(&welcome.encode(), 10.0).unwrap();
+        let _ = cfg_client.drain_outbound();
+        let mut altered_cfg = cfg;
+        altered_cfg.brawl_mode = true;
+        let mutated_lobby = ServerMsg::LobbyUpdate {
+            host_slot: Some(0),
+            config: altered_cfg,
+            seats: vec![
+                make_seat(0, true, SeatRole::Human, "HostP1", None),
+                make_seat(1, true, SeatRole::BotBridge, "Master4399", None),
+                make_seat(2, true, SeatRole::ServerLaika, "Laika", None),
+                make_seat(3, true, SeatRole::BotBridge, "Sniper", None),
+            ],
+        };
+        cfg_client.on_ws_binary(&mutated_lobby.encode(), 25.0).unwrap();
+        assert!(cfg_client.drain_outbound().is_empty());
+        assert!(!cfg_client.has_auto_plan());
+        assert_eq!(
+            cfg_client.last_error(),
+            Some("房间规则已被改动，已取消自动开局")
+        );
+
+        // Reconnect token hygiene (`A5`): unexpected drop keeps token; Connecting Error, URL/room switch, or explicit disconnect clears it.
+        assert_eq!(client.reconnect_token(), Some(0x7788));
+        client.on_ws_closed("network drop");
+        assert_eq!(client.reconnect_token(), Some(0x7788));
+
+        // Reconnecting to same (ws_url, room_id) without auto_plan preserves token, then Error while Connecting clears it.
+        client.connect(
+            "ws://127.0.0.1:18080/ws",
+            "race-room",
+            "HostP1",
+            SeatRole::Human,
+            None,
+        );
+        assert_eq!(client.reconnect_token(), Some(0x7788));
+        client
+            .on_ws_binary(
+                &ServerMsg::Error {
+                    code: 404,
+                    message: "token expired".into(),
+                }
+                .encode(),
+                60.0,
+            )
+            .unwrap();
+        assert_eq!(client.reconnect_token(), None);
+
+        // Explicit user `disconnect()` and `ws_url` change also clear token.
+        client.set_reconnect_token(Some(0x9999));
+        client.connect(
+            "ws://10.0.0.9:18080/ws",
+            "race-room",
+            "HostP1",
+            SeatRole::Human,
+            None,
+        );
+        assert_eq!(client.reconnect_token(), None);
+        client.set_reconnect_token(Some(0xAAAA));
+        client.disconnect();
+        assert_eq!(client.reconnect_token(), None);
     }
 }

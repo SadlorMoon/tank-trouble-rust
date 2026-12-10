@@ -18,8 +18,9 @@ use tank_core::{
     Battle, BattleSettings, Hit, Point, RoundPhase, SimEvent, TankInput, BRAWL_CRATE_INTERVAL_TICKS,
 };
 use tank_net::{
-    decode_input_byte, decode_server_msg_ext, encode_client_input_ext, encode_input_byte,
-    ClientMsg, LobbySeat, SeatRole, ServerMsg, DEFAULT_SERVER_PORT,
+    decode_input_byte, decode_server_msg_ext, decode_state_snapshot_brawl_due,
+    encode_client_input_ext, encode_input_byte, ClientMsg, LobbySeat, SeatRole, ServerMsg,
+    DEFAULT_SERVER_PORT,
 };
 use tungstenite::{Message, WebSocket};
 
@@ -679,6 +680,8 @@ fn try_absorb_immediate_snapshot(
     conn: &mut WsConnection,
     battle: &mut Battle,
     expected_tick: u64,
+    brawl_mode: bool,
+    next_brawl_crate_tick: &mut Option<u64>,
 ) -> Result<bool, WsReadError> {
     loop {
         let Some(msg) = conn.next_message(Some(SNAPSHOT_PEEK_TIMEOUT))? else {
@@ -696,6 +699,11 @@ fn try_absorb_immediate_snapshot(
                     let updated = Battle::from_state_bytes(&state_bytes)
                         .map_err(|e| WsReadError::Fatal(format!("invalid StateSnapshot: {e}")))?;
                     *battle = updated;
+                    if brawl_mode {
+                        if let Some(due) = decode_state_snapshot_brawl_due(&raw) {
+                            *next_brawl_crate_tick = Some(due);
+                        }
+                    }
                     return Ok(true);
                 }
                 _ => {
@@ -965,6 +973,8 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectReport, String> {
                                 &mut conn,
                                 &mut new_battle,
                                 initial_tick,
+                                brawl_mode,
+                                &mut next_brawl_crate_tick,
                             ) {
                                 Ok(_) => {}
                                 Err(WsReadError::Closed) => {
@@ -1016,6 +1026,11 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectReport, String> {
                             next_brawl_crate_tick = None;
                             sent_frozen_zero = false;
                             bot_driver.on_round_reset(usize::from(slot), updated.round_number());
+                        }
+                        if brawl_mode {
+                            if let Some(due) = decode_state_snapshot_brawl_due(&raw) {
+                                next_brawl_crate_tick = Some(due);
+                            }
                         }
                         let frame_key = (updated.round_number(), updated.tick());
                         let already_queried = last_queried_frame == Some(frame_key);
@@ -1156,7 +1171,13 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectReport, String> {
                         saved_raw_events.clear();
                         if expect_brawl_snapshot && frame.server_checksum.is_none() {
                             saved_raw_events.extend_from_slice(b.last_events());
-                            match try_absorb_immediate_snapshot(&mut conn, b, new_tick) {
+                            match try_absorb_immediate_snapshot(
+                                &mut conn,
+                                b,
+                                new_tick,
+                                brawl_mode,
+                                &mut next_brawl_crate_tick,
+                            ) {
                                 Ok(_) => {}
                                 Err(WsReadError::Closed) => {
                                     let scores = b.scores().to_vec();
@@ -1696,6 +1717,180 @@ for line in sys.stdin:
             "expected at least 1 timeout from slow tick 1, got {}",
             report.bot_timeouts
         );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn connect_syncs_next_brawl_crate_tick_from_state_snapshot_trailer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let _ = ws.read().unwrap(); // JoinRoom
+
+            let seats = vec![
+                LobbySeat {
+                    slot: 0,
+                    occupied: true,
+                    connected: true,
+                    role: SeatRole::Human,
+                    ready: true,
+                    name: "Host".to_string(),
+                    team: None,
+                },
+                LobbySeat {
+                    slot: 1,
+                    occupied: true,
+                    connected: true,
+                    role: SeatRole::BotBridge,
+                    ready: false,
+                    name: "Bridge".to_string(),
+                    team: None,
+                },
+            ];
+            ws.send(Message::Binary(
+                ServerMsg::Welcome {
+                    client_id: 2,
+                    reconnect_token: 99,
+                    your_slot: Some(1),
+                    is_host: false,
+                    room_id: "brawl_due_room".to_string(),
+                    config: RoomConfig {
+                        brawl_mode: true,
+                        ..RoomConfig::default()
+                    },
+                    seats,
+                }
+                .encode(),
+            ))
+            .unwrap();
+            let _ = ws.read().unwrap(); // SetReady
+
+            let options =
+                BattleSettings::default().with_crates(CrateSettings::new(3, 0.05));
+            let mut server_battle = Battle::new_configured_round(
+                2,
+                options,
+                Some(MazeOptions {
+                    width: 5,
+                    height: 4,
+                    open_dead_ends: true,
+                }),
+                4399,
+                false,
+                false,
+            )
+            .unwrap();
+            let mut hits = Vec::new();
+            while !server_battle.first_crate_wave_done() {
+                server_battle
+                    .step_into(&[TankInput::default(), TankInput::default()], &mut hits)
+                    .unwrap();
+            }
+            let snap_tick = server_battle.tick();
+            // Schedule brawl crate 3 ticks after `snap_tick` (NOT `snap_tick + 1 + 50`):
+            // without decoding the snapshot trailer, client would guess `snap_tick + 51`,
+            // fail to absorb the brawl crate snapshot on `due_tick`, and desync on `due_tick + 1`!
+            let due_tick = snap_tick + 3;
+
+            ws.send(Message::Binary(
+                ServerMsg::MatchStart(MatchStartInfo {
+                    seed: 4399,
+                    tank_count: 2,
+                    fixed_maze: Some(MazeOptions {
+                        width: 5,
+                        height: 4,
+                        open_dead_ends: true,
+                    }),
+                    options,
+                    seat_names: vec!["Host".to_string(), "Bridge".to_string()],
+                    your_slot: Some(1),
+                    brawl_mode: true,
+                    spread_spawns: false,
+                    team_2v2: false,
+                })
+                .encode(),
+            ))
+            .unwrap();
+            // Send mid-round StateSnapshot with trailer carrying `Some(due_tick)`.
+            ws.send(Message::Binary(tank_net::encode_state_snapshot_ext(
+                snap_tick,
+                server_battle.to_state_bytes(),
+                Some(due_tick),
+            )))
+            .unwrap();
+            // Drain initial InputTick(0) (if MatchStart fired before StateSnapshot was popped)
+            // and InputTick(snap_tick) so tick-by-tick lockstep reads below are 1:1.
+            loop {
+                match ws.read().unwrap() {
+                    Message::Binary(raw) => {
+                        let (msg, _, _) = decode_client_msg_ext(&raw).unwrap();
+                        if let ClientMsg::InputTick { tick, .. } = msg {
+                            if tick == snap_tick {
+                                break;
+                            }
+                        }
+                    }
+                    other => panic!("expected binary InputTick, got {other:?}"),
+                }
+            }
+
+            for t in (snap_tick + 1)..=(due_tick + 2) {
+                server_battle
+                    .step_into(&[TankInput::default(), TankInput::default()], &mut hits)
+                    .unwrap();
+                let broadcast_snap = t == due_tick;
+                if broadcast_snap {
+                    let _ = server_battle.debug_spawn_crate();
+                }
+                let server_checksum = (!broadcast_snap).then(|| server_battle.state_checksum());
+                ws.send(Message::Binary(
+                    ServerMsg::TickBroadcast(TickFrame {
+                        tick: t,
+                        inputs: vec![0, 0],
+                        server_checksum,
+                    })
+                    .encode(),
+                ))
+                .unwrap();
+                if broadcast_snap {
+                    ws.send(Message::Binary(tank_net::encode_state_snapshot_ext(
+                        t,
+                        server_battle.to_state_bytes(),
+                        Some(t + BRAWL_CRATE_INTERVAL_TICKS),
+                    )))
+                    .unwrap();
+                }
+                match ws.read().unwrap() {
+                    Message::Binary(raw) => {
+                        let (msg, _, _) = decode_client_msg_ext(&raw).unwrap();
+                        match msg {
+                            ClientMsg::InputTick { tick, .. } => assert_eq!(tick, t),
+                            other => panic!("expected InputTick({t}), got {other:?}"),
+                        }
+                    }
+                    other => panic!("expected binary InputTick({t}), got {other:?}"),
+                }
+            }
+
+            let _ = ws.close(None);
+            let _ = ws.flush();
+            let _ = ws.read();
+        });
+
+        let cfg = ConnectConfig {
+            server: format!("ws://{addr}"),
+            room: "brawl_due_room".to_string(),
+            bot: BotSpec::Dummy,
+            name: Some("Bridge".to_string()),
+            timeout_ms: 25,
+            auto_ready: true,
+            max_rounds: None,
+        };
+        let report = run_connect(&cfg).expect("brawl due trailer must prevent snapshot desync");
+        assert_eq!(report.ticks_simulated, 5);
         server.join().unwrap();
     }
 }

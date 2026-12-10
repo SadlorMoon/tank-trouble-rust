@@ -5,12 +5,14 @@
 use std::fmt;
 
 use tank_core::{
-    BattleOptions, BattleSettings, CrateSettings, MazeOptions, MAX_TANKS,
+    BattleOptions, BattleSettings, CrateSettings, MazeOptions, MAX_PLAYABLE_TANKS, MAX_TANKS,
 };
 
 pub const PROTOCOL_MAGIC: [u8; 2] = *b"TT";
 pub const NET_PROTOCOL_VERSION: u8 = 1;
 pub const DEFAULT_SERVER_PORT: u16 = 18080;
+pub const MAX_PLAYERS: usize = MAX_PLAYABLE_TANKS;
+pub const SNAPSHOT_BRAWL_EXT_TAG: u8 = 0x42;
 
 pub use tank_core::{decode_input as decode_input_byte, encode_input as encode_input_byte};
 
@@ -39,13 +41,21 @@ impl fmt::Display for NetError {
 
 impl std::error::Error for NetError {}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SeatRole {
+    #[default]
     Human = 0,
     BotBridge = 1,
     ServerLaika = 2,
     Spectator = 3,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExpectedSeatSpec {
+    pub slot: u8,
+    pub role: SeatRole,
+    pub team: Option<u8>,
 }
 
 impl SeatRole {
@@ -141,6 +151,11 @@ pub enum HostAction {
     SetConfig(RoomConfig),
     AddBot { bot_kind: u8 },
     SetTeams { len: u8, teams: [u8; 8] },
+    StartMatchChecked {
+        seed: Option<u64>,
+        expected_len: u8,
+        expected_seats: [ExpectedSeatSpec; MAX_PLAYERS],
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -462,6 +477,24 @@ impl ClientMsg {
                             w.u8(t);
                         }
                     }
+                    HostAction::StartMatchChecked {
+                        seed,
+                        expected_len,
+                        expected_seats,
+                    } => {
+                        let n = usize::from(expected_len).min(MAX_PLAYERS);
+                        w.u8(7);
+                        w.bool(seed.is_some());
+                        if let Some(s) = seed {
+                            w.u64(s);
+                        }
+                        w.u8(n as u8);
+                        for spec in &expected_seats[..n] {
+                            w.u8(spec.slot);
+                            w.u8(spec.role as u8);
+                            w.opt_slot(spec.team);
+                        }
+                    }
                 }
                 w.finish()
             }
@@ -522,6 +555,35 @@ impl ClientMsg {
                             *slot = r.u8()?;
                         }
                         HostAction::SetTeams { len, teams }
+                    }
+                    7 => {
+                        let seed = if r.bool()? { Some(r.u64()?) } else { None };
+                        let expected_len = r.u8()?;
+                        if usize::from(expected_len) > MAX_PLAYERS {
+                            return Err(NetError::LimitExceeded("expected_seats"));
+                        }
+                        let mut expected_seats = [ExpectedSeatSpec::default(); MAX_PLAYERS];
+                        for entry in expected_seats.iter_mut().take(usize::from(expected_len)) {
+                            let slot = r.u8()?;
+                            if usize::from(slot) >= MAX_PLAYERS {
+                                return Err(NetError::LimitExceeded("slot"));
+                            }
+                            let role = SeatRole::from_u8(r.u8()?)?;
+                            let team_byte = r.u8()?;
+                            let team = if team_byte == 0xFF {
+                                None
+                            } else if usize::from(team_byte) < MAX_PLAYERS {
+                                Some(team_byte)
+                            } else {
+                                return Err(NetError::InvalidTag(team_byte));
+                            };
+                            *entry = ExpectedSeatSpec { slot, role, team };
+                        }
+                        HostAction::StartMatchChecked {
+                            seed,
+                            expected_len,
+                            expected_seats,
+                        }
                     }
                     v => return Err(NetError::InvalidTag(v)),
                 };
@@ -1070,24 +1132,23 @@ pub fn decode_server_msg_ext(
     let mut team_msgs = Vec::new();
     if r.remaining() > 0 {
         let ext_tag = r.u8()?;
-        if ext_tag != TEAM_COMMS_EXT_TAG {
-            return Err(NetError::InvalidTag(ext_tag));
-        }
-        let count = usize::from(r.u8()?);
-        if count > MAX_TANKS {
-            return Err(NetError::LimitExceeded("team_msgs"));
-        }
-        team_msgs.reserve(count);
-        for _ in 0..count {
-            let from = r.u8()?;
-            let msg_tick = r.u64()?;
-            let raw = r.str(tank_core::MAX_TEAM_MSG_BYTES)?;
-            if let Some(clean) = tank_core::sanitize_team_msg(&raw) {
-                team_msgs.push(NetTeamMsg {
-                    from,
-                    tick: msg_tick,
-                    text: clean,
-                });
+        if ext_tag == TEAM_COMMS_EXT_TAG {
+            let count = usize::from(r.u8()?);
+            if count > MAX_TANKS {
+                return Err(NetError::LimitExceeded("team_msgs"));
+            }
+            team_msgs.reserve(count);
+            for _ in 0..count {
+                let from = r.u8()?;
+                let msg_tick = r.u64()?;
+                let raw = r.str(tank_core::MAX_TEAM_MSG_BYTES)?;
+                if let Some(clean) = tank_core::sanitize_team_msg(&raw) {
+                    team_msgs.push(NetTeamMsg {
+                        from,
+                        tick: msg_tick,
+                        text: clean,
+                    });
+                }
             }
         }
     }
@@ -1100,6 +1161,40 @@ pub fn decode_server_msg_ext(
         mouse_aims,
         team_msgs,
     ))
+}
+
+/// 线缆向后兼容地编码 `ServerMsg::StateSnapshot`：当 `next_brawl_crate_tick` 为 `None` 时
+/// 与基础 `StateSnapshot` 逐字节一致；为 `Some(due)` 时于帧尾附加 `SNAPSHOT_BRAWL_EXT_TAG` (`0x42`, 1 B) + `due` (8 B LE)。
+pub fn encode_state_snapshot_ext(
+    tick: u64,
+    state_bytes: Vec<u8>,
+    next_brawl_crate_tick: Option<u64>,
+) -> Vec<u8> {
+    let mut bytes = ServerMsg::StateSnapshot { tick, state_bytes }.encode();
+    if let Some(due) = next_brawl_crate_tick {
+        bytes.push(SNAPSHOT_BRAWL_EXT_TAG);
+        bytes.extend_from_slice(&due.to_le_bytes());
+    }
+    bytes
+}
+
+/// 从 `ServerMsg::StateSnapshot` 原始网络帧尾部提取可选的乱斗下次刷箱 tick（不存在或非快照帧返回 `None`）。
+pub fn decode_state_snapshot_brawl_due(raw: &[u8]) -> Option<u64> {
+    let (tag, mut r) = Reader::open(raw).ok()?;
+    if tag != 5 {
+        return None;
+    }
+    let _tick = r.u64().ok()?;
+    let len = r.u32().ok()? as usize;
+    if len > 2 * 1024 * 1024 {
+        return None;
+    }
+    let _ = r.slice(len).ok()?;
+    if r.remaining() >= 9 && r.u8().ok()? == SNAPSHOT_BRAWL_EXT_TAG {
+        r.u64().ok()
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1379,5 +1474,161 @@ mod tests {
             decode_server_msg_ext(&tb_with_mouse).unwrap(),
             (tb_expected, aims4, expected_msgs)
         );
+    }
+
+    #[test]
+    fn state_snapshot_brawl_due_trailer_is_backward_compatible_and_zero_overhead_when_absent() {
+        let base_msg = ServerMsg::StateSnapshot {
+            tick: 425,
+            state_bytes: vec![0xDE, 0xAD, 0xBE, 0xEF, 0x42],
+        };
+        let plain = encode_state_snapshot_ext(425, vec![0xDE, 0xAD, 0xBE, 0xEF, 0x42], None);
+        assert_eq!(plain, base_msg.encode());
+        assert_eq!(decode_state_snapshot_brawl_due(&plain), None);
+        assert_eq!(ServerMsg::decode(&plain).unwrap(), base_msg);
+        assert_eq!(
+            decode_server_msg_ext(&plain).unwrap(),
+            (base_msg.clone(), Vec::new(), Vec::new())
+        );
+
+        let with_due =
+            encode_state_snapshot_ext(425, vec![0xDE, 0xAD, 0xBE, 0xEF, 0x42], Some(475));
+        assert_eq!(with_due.len(), plain.len() + 9);
+        assert_eq!(decode_state_snapshot_brawl_due(&with_due), Some(475));
+        assert_eq!(ServerMsg::decode(&with_due).unwrap(), base_msg);
+        assert_eq!(
+            decode_server_msg_with_mouse(&with_due).unwrap(),
+            (base_msg.clone(), Vec::new())
+        );
+        assert_eq!(
+            decode_server_msg_ext(&with_due).unwrap(),
+            (base_msg, Vec::new(), Vec::new())
+        );
+
+        // Non-snapshot frames and unknown extension tags return None / do not break decode_server_msg_ext.
+        let pong_raw = ServerMsg::Pong {
+            client_time_ms: 10,
+            server_tick: 20,
+        }
+        .encode();
+        assert_eq!(decode_state_snapshot_brawl_due(&pong_raw), None);
+
+        let mut unknown_snap_ext = plain;
+        unknown_snap_ext.push(0x99);
+        unknown_snap_ext.extend_from_slice(&123u64.to_le_bytes());
+        assert_eq!(decode_state_snapshot_brawl_due(&unknown_snap_ext), None);
+
+        let tb = ServerMsg::TickBroadcast(TickFrame {
+            tick: 10,
+            inputs: vec![1, 2],
+            server_checksum: None,
+        });
+        let mut tb_unknown_ext = tb.encode();
+        tb_unknown_ext.extend_from_slice(&0u16.to_le_bytes()); // mouse mask = 0
+        tb_unknown_ext.push(SNAPSHOT_BRAWL_EXT_TAG);
+        tb_unknown_ext.extend_from_slice(&500u64.to_le_bytes());
+        assert_eq!(
+            decode_server_msg_ext(&tb_unknown_ext).unwrap(),
+            (tb, Vec::new(), Vec::new())
+        );
+    }
+
+    #[test]
+    fn host_action_start_match_checked_roundtrips_and_rejects_out_of_bounds_wire_fields() {
+        let mut expected_seats = [ExpectedSeatSpec::default(); MAX_PLAYERS];
+        expected_seats[0] = ExpectedSeatSpec {
+            slot: 0,
+            role: SeatRole::Human,
+            team: Some(0),
+        };
+        expected_seats[1] = ExpectedSeatSpec {
+            slot: 1,
+            role: SeatRole::BotBridge,
+            team: Some(0),
+        };
+        expected_seats[2] = ExpectedSeatSpec {
+            slot: 2,
+            role: SeatRole::ServerLaika,
+            team: Some(1),
+        };
+        expected_seats[3] = ExpectedSeatSpec {
+            slot: 3,
+            role: SeatRole::Human,
+            team: None,
+        };
+
+        for seed in [None, Some(0x4399_2026_u64)] {
+            let msg = ClientMsg::HostCommand(HostAction::StartMatchChecked {
+                seed,
+                expected_len: 4,
+                expected_seats,
+            });
+            let wire = msg.encode();
+            assert_eq!(ClientMsg::decode(&wire).unwrap(), msg);
+            assert_eq!(
+                decode_client_msg_ext(&wire).unwrap(),
+                (msg, None, None)
+            );
+        }
+
+        // Legacy sub-tag 0 `StartMatch` remains byte-identical.
+        let legacy = ClientMsg::HostCommand(HostAction::StartMatch { seed: Some(77) });
+        let legacy_wire = legacy.encode();
+        assert_eq!(legacy_wire[4], 0);
+        assert_eq!(ClientMsg::decode(&legacy_wire).unwrap(), legacy);
+
+        // Bounds validation on sub-tag 7:
+        // Base layout without seed: [b'T', b'T', 1, 3, 7, 0(has_seed), expected_len, (slot, role, team)...]
+        let valid_1 = ClientMsg::HostCommand(HostAction::StartMatchChecked {
+            seed: None,
+            expected_len: 1,
+            expected_seats: {
+                let mut arr = [ExpectedSeatSpec::default(); MAX_PLAYERS];
+                arr[0] = ExpectedSeatSpec {
+                    slot: 7,
+                    role: SeatRole::Human,
+                    team: Some(7),
+                };
+                arr
+            },
+        })
+        .encode();
+        assert!(ClientMsg::decode(&valid_1).is_ok());
+
+        // 1) expected_len > MAX_PLAYERS (9 > 8) -> rejected
+        let mut bad_len = vec![b'T', b'T', NET_PROTOCOL_VERSION, 3, 7, 0, (MAX_PLAYERS as u8) + 1];
+        for i in 0..9u8 {
+            bad_len.extend_from_slice(&[i % 8, 0, 0xFF]);
+        }
+        assert!(matches!(
+            ClientMsg::decode(&bad_len),
+            Err(NetError::LimitExceeded("expected_seats"))
+        ));
+
+        // 2) slot >= MAX_PLAYERS (8) -> rejected
+        let mut bad_slot = valid_1.clone();
+        bad_slot[7] = MAX_PLAYERS as u8;
+        assert!(matches!(
+            ClientMsg::decode(&bad_slot),
+            Err(NetError::LimitExceeded("slot"))
+        ));
+
+        // 3) invalid role byte (4) -> rejected
+        let mut bad_role = valid_1.clone();
+        bad_role[8] = 4;
+        assert!(matches!(
+            ClientMsg::decode(&bad_role),
+            Err(NetError::InvalidTag(4))
+        ));
+
+        // 4) invalid team_byte (8 and 0xFE; only 0..8 or 0xFF allowed) -> rejected
+        for invalid_team in [8u8, 0xFE] {
+            let mut bad_team = valid_1.clone();
+            bad_team[9] = invalid_team;
+            assert!(matches!(
+                ClientMsg::decode(&bad_team),
+                Err(NetError::InvalidTag(t)) if t == invalid_team
+            ));
+        }
     }
 }

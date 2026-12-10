@@ -1779,26 +1779,123 @@ mod tests {
                 pct(other_cnt)
             );
 
-            if weapon == WeaponKind::Bullet {
-                assert_eq!(
-                    tank_pose_non_rng_cnt, 0,
-                    "Bullet start-weapon non-coinflip tank pose drift must be 0"
-                );
-                assert_eq!(
-                    bullets_non_opp_trig_cnt, 0,
-                    "Bullet start-weapon unexpected bullet drift (excluding opponent hidden trigger) must be 0"
-                );
-                assert_eq!(
-                    projectiles_cnt + mines_cnt + lasers_cnt + death_rays_cnt,
-                    0,
-                    "Bullet start-weapon special entity drift must be 0"
-                );
-            }
-            if weapon == WeaponKind::Homing {
-                assert_eq!(
-                    tank_pose_non_rng_cnt, 0,
-                    "Homing start-weapon non-coinflip tank pose drift must be 0 after missile_launched fix"
-                );
+            assert!(
+                frames > 0,
+                "{} start-weapon test must exercise > 0 frames",
+                weapon_str(weapon)
+            );
+            match weapon {
+                WeaponKind::Bullet => {
+                    assert_eq!(
+                        tank_pose_non_rng_cnt, 0,
+                        "Bullet start-weapon non-coinflip tank pose drift must be 0"
+                    );
+                    assert_eq!(
+                        bullets_non_opp_trig_cnt, 0,
+                        "Bullet start-weapon unexpected bullet drift (excluding opponent hidden trigger) must be 0"
+                    );
+                    assert_eq!(
+                        projectiles_cnt + mines_cnt + lasers_cnt + death_rays_cnt,
+                        0,
+                        "Bullet start-weapon special entity drift must be 0"
+                    );
+                }
+                WeaponKind::RcMissile => {
+                    assert_eq!(
+                        any_diff_cnt, 0,
+                        "RcMissile start-weapon must have 0 total 1-tick sim mismatches"
+                    );
+                    assert_eq!(
+                        tank_pose_non_rng_cnt, 0,
+                        "RcMissile start-weapon non-coinflip tank pose drift must be 0"
+                    );
+                }
+                WeaponKind::Homing => {
+                    assert_eq!(
+                        tank_pose_non_rng_cnt, 0,
+                        "Homing start-weapon non-coinflip tank pose drift must be 0 after missile_launched fix"
+                    );
+                    assert_eq!(
+                        bullets_cnt + projectiles_cnt + mines_cnt + lasers_cnt + death_rays_cnt,
+                        0,
+                        "Homing start-weapon projectile/bullet/special drift must be 0"
+                    );
+                }
+                WeaponKind::Frag => {
+                    assert_eq!(
+                        tank_pose_non_rng_cnt, 0,
+                        "Frag start-weapon non-coinflip tank pose drift (pose_no_rng) must be 0"
+                    );
+                    assert_eq!(
+                        mines_cnt + lasers_cnt + death_rays_cnt,
+                        0,
+                        "Frag start-weapon non-projectile special drift must be 0"
+                    );
+                    assert!(
+                        bullets_cnt <= 90 && any_diff_cnt <= 800,
+                        "Frag start-weapon mismatch counts (bullets={bullets_cnt}, any={any_diff_cnt}/{frames}) exceeded deterministic ceiling"
+                    );
+                }
+                WeaponKind::Gatling => {
+                    assert_eq!(
+                        tank_pose_non_rng_cnt, 0,
+                        "Gatling start-weapon non-coinflip tank pose drift (pose_no_rng) must be 0"
+                    );
+                    assert_eq!(
+                        mines_cnt + lasers_cnt + death_rays_cnt,
+                        0,
+                        "Gatling start-weapon non-projectile special drift must be 0"
+                    );
+                    assert!(
+                        bullets_cnt <= 115 && projectiles_cnt <= 64 && any_diff_cnt <= 200,
+                        "Gatling start-weapon mismatch counts (bullets={bullets_cnt}, proj={projectiles_cnt}, any={any_diff_cnt}/{frames}) exceeded deterministic ceiling"
+                    );
+                }
+                WeaponKind::Mine => {
+                    assert_eq!(
+                        tank_pose_non_rng_cnt, 0,
+                        "Mine start-weapon non-coinflip tank pose drift (pose_no_rng) must be 0"
+                    );
+                    assert_eq!(
+                        lasers_cnt + death_rays_cnt,
+                        0,
+                        "Mine start-weapon beam drift must be 0"
+                    );
+                    assert!(
+                        bullets_cnt <= 110 && any_diff_cnt <= 650,
+                        "Mine start-weapon mismatch counts (bullets={bullets_cnt}, any={any_diff_cnt}/{frames}) exceeded deterministic ceiling"
+                    );
+                }
+                WeaponKind::Laser => {
+                    assert!(
+                        tank_pose_non_rng_cnt <= 3,
+                        "Laser start-weapon non-coinflip tank pose drift ({tank_pose_non_rng_cnt}/{frames}) exceeded deterministic ceiling"
+                    );
+                    assert_eq!(
+                        projectiles_cnt + mines_cnt + death_rays_cnt,
+                        0,
+                        "Laser start-weapon non-laser special drift must be 0"
+                    );
+                    assert!(
+                        lasers_cnt <= 120 && any_diff_cnt <= 200,
+                        "Laser start-weapon mismatch counts (lasers={lasers_cnt}, any={any_diff_cnt}/{frames}) exceeded deterministic ceiling"
+                    );
+                }
+                WeaponKind::DeathRay => {
+                    assert!(
+                        tank_pose_non_rng_cnt <= 5,
+                        "DeathRay start-weapon non-coinflip tank pose drift ({tank_pose_non_rng_cnt}/{frames}) exceeded deterministic ceiling"
+                    );
+                    assert_eq!(
+                        bullets_cnt + projectiles_cnt + mines_cnt + lasers_cnt,
+                        0,
+                        "DeathRay start-weapon non-ray entity drift must be 0"
+                    );
+                    assert!(
+                        death_rays_cnt <= 380 && any_diff_cnt <= 380,
+                        "DeathRay start-weapon mismatch counts (rays={death_rays_cnt}, any={any_diff_cnt}/{frames}) exceeded deterministic ceiling"
+                    );
+                }
             }
         }
     }
