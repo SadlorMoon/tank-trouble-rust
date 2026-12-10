@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录（p2）
 
 > 对话 ID：`6cb9daeb-737e-4690-8066-ec796cfd7be8`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399_p2.jsonl`（共 1445 条步骤事件）
-> 完整无截断渲染：20 轮用户输入，95 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399_p2.jsonl`（共 1465 条步骤事件）
+> 完整无截断渲染：21 轮用户输入，96 条助手回复
 > 历史 Part 1 归档：`docs/CONVERSATION_PURE_4399.md`（`229e06ff`，只读封存）
 
 ---
@@ -841,3 +841,28 @@ Release 版 `tank_web.wasm`、`tank_server.exe` 与 `tank_desktop.exe` 已构建
 ### Assistant #95 (2026-12-10T07:47:59Z)
 
 默认入口 `/` 已在浏览器跑通（0 控制台错误、0 旧 JS 请求），刚清理了测试缓存在 `127.0.0.1` 的 `touch_pinned` 配置并用干净的 `localhost:18080` 做单步桌面默认无触控层确认，同时等待全工作区单测与 `e2e_smoke.py` 汇总结果。
+
+### Assistant #96 (2026-12-10T07:50:50Z)
+
+### 1. 改了什么（`main@24ad0e9` / `050a6fc`）
+- **`T6.7` 切默认并删旧 JS**：将默认 [index.html](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/index.html)（含 `tank_desktop.exe` 默认 `/`）正式切换为纯 Rust `tank_web`，物理删除 `web/app.js`、`web/sprites4399.js`、`web/vfx4399.js`、`web/style.css`、`web/tank_wasm.wasm`、`web/js/*` 及过渡包 `crates/tank_wasm`（净删 1.9 万余行旧代码，手写业务 JS 归零），同步更新 [Cargo.toml](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/Cargo.toml)、[build_wasm.cmd](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/tools/build_wasm.cmd) 与 [integration.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/tests/integration.rs)。
+- **`T0.4` + `T0.7` 收口**：在 [room.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/src/room.rs) 去掉服务端 Laika 隐身雷测试的开局观察种子并加入同帧未过滤快照反向对照断言；在 [subprocess_bot.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_arena/src/subprocess_bot.rs)、[main.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_arena/src/main.rs)、[tests.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_arena/src/tests.rs) 与 [BOT_SDK_4399_指南.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/BOT_SDK_4399_指南.md) 完成跨平台零警告导入、`--teams` 文档统一及 `reply_tick != obs.tick` 严格帧校验。
+- **`T0.8` 模拟器 `0.14%` 漂移修复**：查明并修复 [lib.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_sim_wasm/src/lib.rs) 漏将飞行中 `Homing` 追踪弹标记为 `missile_launched = true`（旧长探针幽灵顶墙）的问题，重编更新 [sim.wasm](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/sdk/sim.wasm) 并将 60 种子与 8 武器分类统计表写入 [ROADMAP.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/ROADMAP.md) 与 [frontend_inventory.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/frontend_inventory.md)。
+
+### 2. 测了什么和没测什么
+- **已测**：
+  - 删旧后全工作区 10 个 crate **294/294** 项单测通过（`RUSTFLAGS="-D warnings"` 0 警告；`T0.4` 已做反向验证；`T0.8` 60 种子 `16,378` 帧未明漂移从 `16` 帧降为 **`0` 帧**，8 武器统计表已打印入库）；
+  - `py -3 tools/e2e_smoke.py` 删旧后全链路冒烟通过（退出码 `0`）；
+  - 浏览器实机访问默认根路径 `http://127.0.0.1:18080/` 与干净源 `http://localhost:18080/?autostart=1` 通过（0 控制台错误、0 404，桌面端默认隐藏触屏摇杆层，见 [final_step_14.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/browser_evidence/207e3c53-e47d-4b03-adcd-a8c4d7013bf4/final_step_14.png)）。
+- **没测（本地 `:18080` 服务已保持运行，可直接开测）**：
+  - Redmi K50 真机本次快检时处于安全锁屏已即时跳过；真人操控手感、iOS/macOS Safari、Firefox、手机流量联机延迟与桌面壳窗口手操未测：
+  - **电脑浏览器**：直接打开 http://127.0.0.1:18080/
+  - **手机浏览器**：解锁后打开 http://[LAN_IP]:18080/
+  - **Windows 桌面壳**：在 `tank-trouble-rust` 目录运行 `.\target\release\tank_desktop.exe`
+
+### 3. 需要拍板的事
+- 当前 [ROADMAP.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/ROADMAP.md) 中所有已定稿任务（`T0.1~T0.8`、`T2.1`、`T3`、`T4 后端`、`T6.0~T6.7`）均已收口；试玩验收后如需继续推进 `草案` 阶段的 `T7`（含 `T4` 队聊网页显示样式）或 `T2.4`，定好样式即可开工。
+
+## User #21 (2026-12-10T08:03:38Z)
+
+把本轮重构整个对话提交，然后在roadmap里做猫猫传话写清楚给小克审计，然后给dots子代理审计
