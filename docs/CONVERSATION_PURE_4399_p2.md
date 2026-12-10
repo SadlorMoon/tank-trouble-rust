@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录（p2）
 
 > 对话 ID：`6cb9daeb-737e-4690-8066-ec796cfd7be8`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399_p2.jsonl`（共 1465 条步骤事件）
-> 完整无截断渲染：21 轮用户输入，96 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399_p2.jsonl`（共 1708 条步骤事件）
+> 完整无截断渲染：23 轮用户输入，116 条助手回复
 > 历史 Part 1 归档：`docs/CONVERSATION_PURE_4399.md`（`229e06ff`，只读封存）
 
 ---
@@ -866,3 +866,148 @@ Release 版 `tank_web.wasm`、`tank_server.exe` 与 `tank_desktop.exe` 已构建
 ## User #21 (2026-12-10T08:03:38Z)
 
 把本轮重构整个对话提交，然后在roadmap里做猫猫传话写清楚给小克审计，然后给dots子代理审计
+
+### Assistant #97 (2026-12-10T08:07:35Z)
+
+已将本轮完整重构对话同步至 [CONVERSATION_PURE_4399_p2.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/CONVERSATION_PURE_4399_p2.md)，并在 [ROADMAP.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/ROADMAP.md#L488-L510) 第六节第 9 条写好给小克的完整审计交接清单后一并推送到远端 `main@9ffb0b8`；同时已通过 `cue-lan` CDP 向云端隔离的 Dots `gpt-6.2-astra`（`ultra`）子代理派发 `main@9ffb0b8` 全仓只读审计任务，2 分钟后我自动回来检查审计进度。
+
+### Assistant #98 (2026-12-10T08:09:59Z)
+
+Dot 已确认在云端隔离启动 1 个 `Astra`（`ultra`）子代理拉取 `main@9ffb0b8` 通读本轮完整对话与文档并执行只读审计和云端实测，3 分钟后我自动回来检查进展。
+
+### Assistant #99 (2026-12-10T08:13:26Z)
+
+Dots 云端 `Astra` 子代理已拉齐 `main@9ffb0b8` 与 `2af1767` 并读完四份文档（已对齐全友伤、剔除坦克观战尾迹、队聊界面待拍板等决定），正在核查 `T6` 全仓实现、`T0` 测试与随仓 WASM 产物，3 分钟后继续检查进度。
+
+### Assistant #100 (2026-12-10T08:16:51Z)
+
+Dots `Astra` 子代理刚回报阶段进展：Linux 云端非桌面 **290 项测试已全过**，并额外通过构造微测抓到两处回放细节边界（残局接管在 `5 × 8ms` 高刷帧下提前消耗了短按边沿，以及联机快照纠偏后的导出回放基点同步）；目前正在做 SDK 对照并整理完整报告（预计还需 5～10 分钟），4 分钟后我回来继续检查并提取完整报告。
+
+### Assistant #101 (2026-12-10T08:21:13Z)
+
+Dots `Astra` 子代理仍在按刚才预计的 5～10 分钟窗口做 SDK 对照与完整 Markdown 审计报告撰写，3 分半后我回来检查最终报告卡片。
+
+### Assistant #102 (2026-12-10T08:25:24Z)
+
+Dots `Astra` 子代理刚完成 SDK WASM 246 项仿真对照（输出一致）以及四人 WebSocket + 外部 `BotBridge` 联调，提示“报告在收尾”，90 秒后我回来提取最终报告。
+
+### Assistant #103 (2026-12-10T08:29:58Z)
+
+### 1. 改了什么（`main@9ffb0b8`）
+- 已将本轮重构完整对话（1,465 条事件、21 轮用户输入）同步至 [CONVERSATION_PURE_4399_p2.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/CONVERSATION_PURE_4399_p2.md) 与 [transcript_pure_4399_p2.jsonl](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/raw_transcript/transcript_pure_4399_p2.jsonl)（Part 1 归档未动）。
+- 已在 [ROADMAP.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/ROADMAP.md#L488-L510) 第六节第 9 条写入给小克的完整审计交接清单（提交链、用户中途拍板项、全仓模块地图与 5 项复查命令）并推送到 `origin/main`。
+- 已通过 `cue-lan` CDP 由云端隔离的 Dots `gpt-6.2-astra`（`ultra`）子代理完成 `main@9ffb0b8` 全仓只读审计（**0 项 P0、9 项 P1 `A1~A9`、4 项 P2 `B1~B4`**，结论为保留纯 Rust 前端架构、优先修输入与录像/存储边界），完整原文报告见 [dots_audit_9ffb0b8.md](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/dots_audit_9ffb0b8.md)，提取后已关闭 SSH 隧道。
+
+### 2. 测了什么和没测什么
+- **已测（Dots 云端独立验证）**：Linux 下 `-D warnings` 9 个非桌面 crate **290/290** 单测通过、`T0.4` 撤过滤反向转红验证、4P WebSocket + `BotBridge` 冒烟、无头 Chromium 131 跑通随仓与重编两套 WASM（本地 2P、75 贴图、录像 `G` 接管/`Backspace` 退回无 `pageerror`）、`sdk/sim.wasm` 246 项仿真对照一致，以及 `A2 / A3 / A7` 独立复现微测（详见 [dots_audit_9ffb0b8.md](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/dots_audit_9ffb0b8.md)）。
+- **没测**：iOS/macOS Safari、Android Chrome 实机触控与音频中断恢复、Firefox、Windows `tank_desktop.exe` GUI 窗口缩放与冷启（小克可直接拉取 `main@9ffb0b8` 按 [ROADMAP.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/ROADMAP.md#L488-L510) 复查，你也可随时打开 http://127.0.0.1:18080/ 试玩）。
+
+### 3. 需要拍板的事
+- 要不要趁现在直接开并行 `Carbon High` 子代理把 [dots_audit_9ffb0b8.md](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/dots_audit_9ffb0b8.md) 抓出的 `A1~A9`（P1）和 `B1~B4`（P2）先修掉，还是等小克审完 `main@9ffb0b8` 两份审计报告汇总后再一起修？
+
+## User #22 (2026-12-10T08:31:13Z)
+
+小克也审完了你读roadmap综合两个意见出修复方案
+
+### Assistant #104 (2026-12-10T08:33:02Z)
+
+已 `git pull` 读完小克提交的 `main@df56d61`（[ROADMAP.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/ROADMAP.md#L407-L443) `T6.8` 4 项返工）并对照 [dots_audit_9ffb0b8.md](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/dots_audit_9ffb0b8.md)（0 项 P0、9 项 P1 `A1~A9`、4 项 P2 `B1~B4`）。两份审计在架构结论上完全一致（**保留现有纯 Rust 前端与 Canvas 2D 渲染，零 P0，T0.4/T0.7/T0.8 主体通过**），且抓出的重点高度互补、无一处冲突，合并去重后共 **13 项**，按无文件交集拆成 3 组一次性修完的方案如下：
+
+---
+
+### 一、两份审计合并后的 3 组修复方案（`T6.8` 综合版）
+
+#### 第 1 组：安全边界、偏好隔离与可靠存档（小克 `#1` ⇔ Dots `A4 / A5 / A8`）
+1. **服务端写接口仅限本机回环（小克 `#1` + Dots `A8`）**：
+   - 在 [http.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/src/http.rs) 检查 TCP 连接真实 `peer_addr.ip().is_loopback()`：`/api/preferences`（`GET/HEAD/POST`）与 `POST /api/replays/save` **仅放行 `127.0.0.1` / `::1`**，局域网与公网来源一律回 `403 Forbidden`（补非本机 `403` 单测）；`tank_desktop.exe` 走 `127.0.0.1` 随机端口照常落盘。
+   - [play_shell.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_web/src/play_shell.rs) 遇到非回环或 `403` 时，设置仅读写当前浏览器自己的 `localStorage`，不同玩家彻底隔离。
+2. **回放先持久化后确认 + 公网浏览器本地录像槽（小克 `#1` + Dots `A4`）**：
+   - 完局或中途退页（`>= 25` ticks，同时覆盖单机与联机客户端本地未完局）生成 `.ttrep` 时，先按内容哈希幂等写入本地持久队列：本机回环下收到 HTTP `200` 才删队列条目（不因 `sendBeacon(true)` 或启动补传前就提前删副本）；公网/局域网（`403`）下直接保存在浏览器本地最近若干份录像槽（合并展示在 Tab 4 顶部，可即播、可下载 `.ttrep`，超配额弹 Toast 提示）。
+3. **刷新网页按原席位重连（Dots `A5`）**：
+   - 在 [play_shell.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_web/src/play_shell.rs) 按规范化 `ws_url + room_id` 将 `reconnect_token` 存入标签页级 `sessionStorage`（不进分享链接与公共配置），刷新或手机后台重载后自动带原凭据坐回原车，主动离房/换房或凭据失效时清理。
+
+#### 第 2 组：手感帧边界与联机/回放确定性（小克 `#3` ⇔ Dots `A1 / A2 / A3 / A6 / A7`）
+4. **联机开菜单 / 失焦 / 切后台立即发中性松键包（Dots `A1`）**：
+   - 联机真人席位在打开 `Esc` 菜单、聚焦输入框、`blur` 或 `visibilitychange` 隐藏停 `rAF` 时，立即向服务器发出 1 帧 `input_byte = 0, mouse = None` 中性包（补双端“按住→开菜单/切后台→连续 3 个服务器 tick 输入为 0”单测）。
+5. **回放残局接管严格按 40ms 模拟步消费短按（Dots `A2`）**：
+   - 将 [ui.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/ui.rs) / [replay_player.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/replay_player.rs) 残局接管的键鼠/触屏采样移入每个 40ms 模拟步内执行，高刷渲染帧只读插值（补 `1×40ms`、`16+16+8ms`、`5×8ms` 120Hz 切片逐 tick 校验和一致单测）。
+6. **联机快照纠偏同步分段封存回放（Dots `A3`）**：
+   - [net_client.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/net_client.rs) 收到 `StateSnapshot` 发生状态纠偏或跳 tick 时，先封存已有前段录像，再以纠偏后权威 `Battle` 为 `initial_state` 新开后段 `RoundRecorder`（不改 `.ttrep` v2 格式，确保导出录像与实战校验和一致）。
+7. **乱斗刷箱时钟随权威快照同步（Dots `A6`）**：
+   - 在 [lib.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_net/src/lib.rs) 为 `StateSnapshot` 增加向后兼容帧尾扩展携带服务端 `next_brawl_crate_tick`，[net_client.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/net_client.rs) 与 [connect.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_arena/src/connect.rs) 同步恢复该时钟，消除首波后中途重连/观战的刷箱分岔。
+8. **开局席位身份锁定与服务端原子校验（小克 `#3` + Dots `A7`）**：
+   - 客户端 `AutoRoomPlan` 同时锁定预期席位 `(slot, role, bot)` 与 `RoomConfig`（被替换立即取消报错）；`tank_net` 新增向后兼容的带预期在座人数/角色/队表开局子命令（保留旧 `StartMatch` 兼容 `e2e_smoke.py`），服务端 [room.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/src/room.rs) 开局时原子比对，最后一刻有人进出或换人直接回 `409` 拒绝开局。
+
+#### 第 3 组：软横屏安全区、小偏差/性能细节与目录/文档收口（小克 `#2 / #4` ⇔ Dots `A9 / B1~B4`）
+9. **手机 `+90°` 软横屏安全区逆映射修正（Dots `A9`）**：[play_shell.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_web/src/play_shell.rs) 软横屏下将四边安全区从 `(左,上,右,下)` 修正为 `逻辑(上,右,下,左) = 物理(右,下,左,上)`，让刘海准确落在逻辑左边留白（补 `[47,2,34,0] -> [2,34,0,47]` 单测）。
+10. **联机 1v1 真 Laika 深灰外观恢复（Dots `B1`）**：在 [render.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/render.rs) 将“绘制 Laika 专属深灰外观”与“本地思考状态”拆成独立字段，联机 1v1 打 `ServerLaika` 恢复原版深灰车身，不影响外部/高阶 Bot 鲜明配色。
+11. **迷宫全墙哈希按局缓存 + `boot_play_shell` 幂等防重挂（Dots `B2 + B3`）**：[render.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/render.rs) 仅在迷宫变化时算一次墙段指纹（省掉 120Hz 每帧扫全墙）；`boot_play_shell` 加已启动守卫防重复挂载。
+12. **`T0.8` 八武器模拟器测试补分武器硬门禁（Dots `B4`）**：在 [lib.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_sim_wasm/src/lib.rs) 为其余武器的无歧义字段（如 `pose_no_rng == 0`、`RcMissile == 0` 及固定样本容限）加上 CI 断言。
+13. **移出公开目录的 `bench.html` + 修正 `DECISIONS.md` 措辞（小克 `#2 + #4`）**：把含压测辅助 JS 的 `web/bench.html` 移至不对外托管的 `tools/dev_bench/`（确保公开 `web/` 目录手写 JS 严格为 0）；按实情把 [DECISIONS.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/DECISIONS.md#L8) 改为保留两个不可见原生 `<input>`（中文输入法文本框 + 本地回放选文件框）。
+
+---
+
+### 二、执行分工与防卡死保障
+- **3 个无交集 `Carbon High` 编码子代理并行**：① `tank_net + tank_server + tank_arena + tank_sim_wasm`；② `tank_client`；③ `tank_web + web + tools + docs`（编码期子代理不跑 `cargo`，主代理统一做 `git diff` 审核与单进程编译，配 3 分钟看门狗杜绝卡顿），完成后由 `Neon High` 跑全套新增回归单测、`e2e_smoke.py` 与短步浏览器验证。
+
+### 三、需要拍板的事
+- 这 13 项合并修复方案没问题的话回复一句**开工**，我立刻按上面 3 组并行推进落盘。
+
+## User #23 (2026-12-10T08:50:47Z)
+
+开工
+
+### Assistant #105 (2026-12-10T08:56:46Z)
+
+已并行启动 3 个 `Carbon High` 子代理按无交集文件分工执行 `T6.8` 合并修复（并挂载了看门狗防卡死）：
+1. **服务端与协议/沙盒组**：本机回环校验 `/api/preferences` 与 `/api/replays/save`（非本机 `403`）、开局座位校验 `StartMatchChecked`、大乱斗空投时钟同步与 `tank_sim_wasm` 回归阈值断言；
+2. **客户端核心确定性组**：暂停/切后台零输入释放、残局接管 40ms 步进对齐采样、权威快照纠偏回放重锚定与联机 Laika 外观修复；
+3. **网页壳与仓库收尾组**：`localStorage` 回放可靠发送箱与 `[本机浏览器]` 本地回放环、`sessionStorage` 重连令牌、软横屏刘海安全区逆映射、迁出 [bench.html](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/bench.html) 并更新 [DECISIONS.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/DECISIONS.md)。
+
+等三组回报后立即做 `git diff` 代码审核、重编全套产物并执行测试。
+
+### Assistant #106 (2026-12-10T09:00:36Z)
+
+看门狗巡检确认 3 个 `Carbon High` 子代理均在正常推进（已完成协议字段、`/api/replays` JSON 结构与回放步进接口核对，正在落盘改动），继续等待它们完成回报。
+
+### Assistant #107 (2026-12-10T09:04:17Z)
+
+巡检正常：`tank_net` 已写入协议扩展，其余两组的改动与单测正在落盘，继续挂看门狗等待完成。
+
+### Assistant #108 (2026-12-10T09:08:01Z)
+
+巡检正常：服务端/协议/沙盒组与客户端渲染/回放部分文件已落盘（共 12 个文件已写入），正在收尾 `net_client` / `ui` / `play_shell` 与单测。
+
+### Assistant #109 (2026-12-10T09:08:50Z)
+
+第 1 组（服务端回环校验、协议扩展与 `tank_sim_wasm` 断言）已完成回报，继续等待客户端核心组与网页壳组收尾。
+
+### Assistant #110 (2026-12-10T09:12:02Z)
+
+巡检正常：`net_client.rs`、`ui.rs`、`play_shell.rs` 主体代码均已落盘（共 15 个文件已写入），剩余两组正在补充最后几项单测与文档改动。
+
+### Assistant #111 (2026-12-10T09:15:19Z)
+
+3 组 `Carbon High` 并行代码实现已完成并通过主代理 `git diff` 与红线审核（公开 `web/` 手写业务 JS 为 0，`tank_client` / `tank_web` 无违禁依赖，并补上了旧版 `tt4399_rust_prefs` 本地设置自动迁移）。
+目前正在以 `-D warnings` 集中重编 `tank_web` WASM、`sdk/sim.wasm` 与原生 Release 产物（`tank_server` / `tank_arena` / `tank_desktop`），编完即启动 `Neon High` 全量单测与浏览器回归验证。
+
+### Assistant #112 (2026-12-10T09:16:22Z)
+
+`tank_web` WASM 已零警告编过并完成 `wasm-bindgen` 打包，正在继续同步 `sdk/sim.wasm` 与重编 `tank_server` / `tank_arena` / `tank_desktop`。
+
+### Assistant #113 (2026-12-10T09:18:18Z)
+
+全套 Release 产物（`tank_web` WASM、`sdk/sim.wasm`、`tank_server`、`tank_arena`、`tank_desktop`）已在 `-D warnings` 下零警告编过，并重启了本地 `:18080` 服务。
+已并行启动 2 个 `Neon High` 测试子代理执行全工作区单测、`e2e_smoke.py`、局域网非本机 IP `403` 实测与浏览器默认入口验收（挂载看门狗防卡死）。
+
+### Assistant #114 (2026-12-10T09:20:21Z)
+
+浏览器默认入口验收已通过（2 分钟内 3 步完成，`BROWSER_HOST_FACTS` 校验零控制台报错、零 404），正在等待命令行全工作区单测、`e2e_smoke.py` 与局域网非回环 `403` 实测回报。
+
+### Assistant #115 (2026-12-10T09:23:38Z)
+
+巡检跟进：工作区绝大部分单测已通过（含 `tank_web` 17/17、`tank_sim_wasm` 5/5），正在收集 `tank_arena --lib` 单独复跑结果与 `e2e_smoke.py` 证据；同时注意到旧子代理 `d7e8189c` 创建于模型规则变更前，收完日志后将新建纯 `Neon High`（`Model: "pro"`）命令行测试子代理完成最终验收。
+
+### Assistant #116 (2026-12-10T09:24:52Z)
+
+其余 9 个 crate（237 项单测）、`e2e_smoke.py` 及真实局域网网卡 IP（`[LAN_IP]:18080` 返回 `403`、回环 `127.0.0.1` 返回 `200`）均已通过；主代理刚修复了 `net_client.rs` 新增单测里 1 行 `battle.tick()` 取值类型，已启动全新 `Neon High` 测试子代理重跑完整 10 crate 全工作区单测。

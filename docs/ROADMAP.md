@@ -404,7 +404,7 @@
 - 二进制指令流和 JS 播放器；
 - 恢复原生桌面窗口。
 
-### T6.8 审计返工（已完成，待小克复查）
+### T6.8 审计返工（已完成 @ 5e39105，待小克复查）
 
 **猫猫执行结果（2026-12-10，综合小克 4 项返工 + Dots 独立审计 9 P1 / 4 P2 合并修复）**：
 - **已改**：① 服务端 `GET/HEAD/POST /api/preferences` 与 `POST /api/replays/save` 仅放行本机回环（`127.0.0.0/8` / `::1` / `::ffff:127.0.0.0/104`），非回环一律返回 `403` 且服务端回放按 FNV-1a 摘要幂等去重，网页端在 `403` 下自动退回浏览器 `localStorage` 独立设置与 `[本机浏览器]` 本地回放环（可直接播放/接管/下载 `.ttrep`，发送箱逐条确认 `200` 后删除并支持空间已满提示）；② `web/bench.html` 已迁至非公开目录 `tools/dev_bench/bench.html`，公开 `web/` 仅剩 `index.html`、`play.html`、`pkg/tank_web.js`、`pkg/tank_web_bg.wasm`（手写 JS = 0 行），`docs/DECISIONS.md` 已如实写明两个隐藏原生 `<input>`；③ 新增 `HostAction::StartMatchChecked`（席位/角色/队伍原子校验，不符返 `409` 取消开局）与大乱斗快照 `next_brawl_crate_tick` 扩展尾帧（`room.rs` / `net_client.rs` / `tank_arena connect` 同步），并一并修复联机菜单/失焦零输入释放、残局接管 40ms 步进对齐采样、权威快照纠偏回放重锚定、`sessionStorage` 重连令牌、软横屏 `+90°` 安全区逆映射、联机 1v1 Laika 深灰外观、`SceneRenderer` 120Hz 墙哈希帧间缓存、`boot_play_shell` 幂等防重入及 `tank_sim_wasm` 8 武器阈值断言（同步重编 `sdk/sim.wasm`）。
@@ -550,7 +550,7 @@
      3. **`T0.5` 与联机边界竞态审计**：重点挑刺 `crates/tank_client/src/net_client.rs` 的 `AutoRoomPlan` 状态机（席位中途离开、服务端回 `ServerMsg::Error`、房主变更、`MatchStart` 后紧跟 `StateSnapshot` 覆盖自定义队伍与乱斗状态、断线重连令牌与 64-tick 校验和失步自愈）是否存在死锁或静默退化混战漏洞；
      4. **`DECISIONS.md` 红线与 `wasm32` 平台陷阱审计**：核查 `crates/tank_client` 与 `crates/tank_web` 是否混入任何 `std::time::Instant`、OS 线程、手写业务 JS、运行期帧内 JSON 序列化、AI 席位鼠标坐标泄露、潜伏地雷 `opacity <= 0` 信息泄露或旧版 `tank_count == 6` 隐式 3v3 残留；
      5. **客户端交互、IME、音频与持久化边界挑刺**：核查窗口失焦/切后台再切回的按键锁存与 `AudioContext` 恢复、透明 `#tank-ime-input` 拼音组词（`isComposing` / `keyCode == 229`）期间快捷键隔离、CSS `90°` 软横屏触控与鼠标坐标逆变换、回放 `G` 残局接管后 `Backspace` 状态还原、Mod 皮肤/音效局部缺项回退，以及 `tank_desktop.exe` `127.0.0.1:0` 随机端口重启后的配置/回放恢复是否有边界 bug。
-10. **T6.8 双方独立审计（小克 `main@df56d61` + Dots `gpt-6.2-astra` `ultra`）合并返工结项（2026-12-10）**：
+10. **T6.8 双方独立审计（小克 `main@df56d61` + Dots `gpt-6.2-astra` `ultra`）合并返工结项（2026-12-10，`main@5e39105`）**：
     - **小克 4 项返工逐条落实**：
       1. **回环专用接口 + 浏览器本地回退（#1 + Dots A8/A4）**：`tank_server` 从 TCP `accept()` 取 `peer_addr.ip()`，通过 `is_loopback_ip`（覆盖 `127.0.0.0/8`、`::1`、`::ffff:127.0.0.0/104`）拦截非本机访问 `GET/HEAD/POST /api/preferences` 与 `POST /api/replays/save` 并返回 `403 Forbidden`，本机回环保存 `.ttrep` 增加 48 位 FNV-1a `_{digest12}.ttrep` 幂等去重；`play_shell.rs` 遇 `403` 静默切至纯浏览器模式——设置仅写 `localStorage["tank_play_preferences_v1"]`（兼容迁移旧键 `tt4399_rust_prefs`），回放转入 `[本机浏览器]` 本地回放环（内存保留最近 12 份、`localStorage["tank_local_replays_v1"]` 持久化最近 8 份，超出配额自动淘汰最旧项并在单条超限时弹中文 Toast 提醒及时导出，Tab 4 点击 `local-replay://<digest>` 零网络直读播放并可导出 `.ttrep`）；本机回环模式下发送箱 `tank_replay_outbox_v2` 先落盘再 `sendBeacon`/`POST`，仅在单条 `digest` 收到 HTTP `200`（或 `400` 坏包）后删除，且页面卸载同时支持单机与联机进行中（`>= 25` tick）残局刷盘。
       2. **移出公开 `web/bench.html`（#2）**：已迁至 `tools/dev_bench/bench.html` 并删除 `web/bench.html`，公开 `web/` 下仅余 `index.html`、`play.html`、`pkg/tank_web.js`、`pkg/tank_web_bg.wasm`，手写 JS 严格清零。
