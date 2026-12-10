@@ -1988,11 +1988,11 @@ fn render_vfx_strip(
             let maze = Maze::from_passages(4, 2, &passages).expect("shield strip maze");
             let s = maze.scale();
             let spawns = [
-                TankPose::new(CorePoint::new(0.90 * s, 0.56 * s), 90.0),
-                // Angle P1 slightly (258°) so its 1st reflected bullet bounces past P1 instead of killing P1,
-                // letting P1 fire a 2nd bullet on tick 28 to peel Layer 1 and collapse the shield!
+                TankPose::new(CorePoint::new(1.25 * s, 0.56 * s), 90.0),
+                // Green P2 hits P1's right shield hemisphere first; Blue P3 hits P1's left hemisphere second
+                // on tick 29 so the 2nd hit triggers `targetSize = 0` and full collapse by tick 48!
                 TankPose::new(CorePoint::new(3.18 * s, 0.44 * s), 258.0),
-                TankPose::new(CorePoint::new(0.60 * s, 1.50 * s), 90.0),
+                TankPose::new(CorePoint::new(0.42 * s, 0.44 * s), 102.0),
             ];
             let mut battle = Battle::new_with_options(
                 maze,
@@ -2003,22 +2003,23 @@ fn render_vfx_strip(
             battle.set_equipment(0, Some(EquipmentKind::Shield));
 
             let panels = [
-                StripPanelSpec { target_tick: 12, alpha: 0.0, label: "1. 护盾展开+墙下六边形网格 (t=12)" },
-                StripPanelSpec { target_tick: 20, alpha: 0.5, label: "2. 移动滚动六边形尾迹 (t=20 a=0.5)" },
-                StripPanelSpec { target_tick: 24, alpha: 0.0, label: "3. 第1击波纹剥离+50微粒 (t=24)" },
-                StripPanelSpec { target_tick: 25, alpha: 0.5, label: "4. 120Hz 冲击波扫掠剥离 (t=25 a=0.5)" },
-                StripPanelSpec { target_tick: 28, alpha: 0.0, label: "5. 外层剥离+六边形震颤扩散 (t=28)" },
-                StripPanelSpec { target_tick: 35, alpha: 0.0, label: "6. 第2击内层剥离 (t=35)" },
-                StripPanelSpec { target_tick: 38, alpha: 0.5, label: "7. 双层剥离+护盾球收缩 (t=38 a=0.5)" },
-                StripPanelSpec { target_tick: 48, alpha: 0.0, label: "8. 球罩消散+残留六边形渐缩 (t=48)" },
+                StripPanelSpec { target_tick: 12, alpha: 0.0, label: "1. 护盾展开单圆泡+零六边形 (t=12)" },
+                StripPanelSpec { target_tick: 19, alpha: 0.5, label: "2. 满径35u纯红半透泡+白波 (t=19 a=0.5)" },
+                StripPanelSpec { target_tick: 22, alpha: 0.0, label: "3. 第1击撞击点缺口+50红微粒 (t=22)" },
+                StripPanelSpec { target_tick: 23, alpha: 0.5, label: "4. 120Hz 撞击缺口向内扩开 (t=23 a=0.5)" },
+                StripPanelSpec { target_tick: 28, alpha: 0.0, label: "5. 第1层退去剩单层30%红泡 (t=28)" },
+                StripPanelSpec { target_tick: 34, alpha: 0.0, label: "6. 第2击撞击缺口+开始收缩 (t=34)" },
+                StripPanelSpec { target_tick: 38, alpha: 0.5, label: "7. 护盾泡收缩+白波淡出 (t=38 a=0.5)" },
+                StripPanelSpec { target_tick: 48, alpha: 0.0, label: "8. 护盾泡完全消散零残留 (t=48)" },
             ];
             compose_vfx_contact_sheet(pack, master, battle, &panels, |t, _| {
                 let p0 = TankInput {
-                    forward: (6..=22).contains(&t),
+                    forward: (6..=18).contains(&t),
                     ..idle
                 };
-                let p1 = if t == 16 || t == 28 { fire } else { idle };
-                vec![p0, p1, idle]
+                let p1 = if t == 15 { fire } else { idle };
+                let p2 = if t == 28 { fire } else { idle };
+                vec![p0, p1, p2]
             })
         }
         VfxStripKind::Toro => {

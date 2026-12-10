@@ -1,19 +1,21 @@
-//! Pure-Rust 4399 v4.0 visual effects system over [`Painter`], aligned frame-by-frame
-//! against the decompiled Flash ActionScript sources (`docs/reference_4399_v40_as/**`).
+//! Pure-Rust 4399 v4.0 visual effects system over [`Painter`], aligned directly against
+//! native Adobe Flash Player 32 runtime captures and SWF timelines/scripts.
 //!
 //! Covers:
 //! - 4-layer stage depth split (`mazebg` below maze walls vs `game` above maze walls, plus
 //!   `BelowTanks` vs `AboveTanks` `swapDepths` ordering).
-//! - Crisp `4x4`-supersampled flat-color circular disc clouds (`lineStyle(d, rgb, alpha); moveTo(0,0); lineTo(0,1)`),
+//! - Crisp `4x4`-supersampled flat-color circular disc clouds (`lineStyle(d, rgb, lineAlpha); moveTo(0,0); lineTo(0,1)`)
+//!   with multiplicative `lineAlpha * (mc._alpha / 100)` decay (`mc._alpha: 100 -> 0`),
 //!   batched into 64 opacity tiers with 120 Hz sub-tick `(prev, curr)` interpolation.
 //! - Wall-contact-only tank skid smoke & `0x4D4D4D` stone-chip rubble (`gameTank.as:241-330`).
 //! - Authentic `deathRay.as` dual counter-flowing 10-stop linear-gradient plasma beam (`owner_rot ± 90°`),
-//!   1-tick 8-segment solid `turretColor` wall-pierce electric arcs, and `0x4D4D4D` stone chips on `mazebg`.
-//! - Authentic 3-part Shield (`shieldGraphic.as` persistent scrolling `8x8` `mazebg` hex grid with
-//!   neighbor-propagating impact shake, `shield.as` dual off-center impact-peeling radial-gradient
-//!   sphere + concentric white wave ring, and 50 `baseColor` round impact dots).
+//!   1-tick 8-segment solid `turretColor` wall-pierce electric arcs (including outer termination wall),
+//!   and `0x4D4D4D` stone chips on unclipped `mazebg`.
+//! - Authentic Flash 32 `B9` Shield (`shield.as` `35 * unit` radius bubble with impact-point radial
+//!   cutout + central white pulse wave + 50 `baseColor` round impact dots; uncalled dead-code
+//!   `shieldGraphic.init()` hex grid omitted).
 //! - Authentic El Toro (`elToro.as` 5-tick grey charging snort, solid `baseColor` ribbon quad trails
-//!   with 120 Hz fade interpolation, and 10 `baseColor` bullet-deflection round dots).
+//!   with 120 Hz fade interpolation, wall-crash uncapped screen shake, and 10 `baseColor` deflection dots).
 //! - Authentic Homing & RC missile launch/flight smoke (`target.baseColor` lock smoke), rear-antenna
 //!   `90°` 11-stop radial-gradient `rCSignal` radar cone with 10-tick collapse fade-out, stochastic
 //!   30%-lit `Aimer`, and 120 Hz arc-length-interpolated bouncing `Laser` beams.
@@ -43,7 +45,6 @@ const BLACK: u32 = 0x000000;
 const WHITE: u32 = 0xFFFFFF;
 const DUST: u32 = 0xAAAAAA;
 const WALL_CHIP_RGB: u32 = 0x4D4D4D;
-const HEX_STROKE_RGB: u32 = 0x555555;
 const GRAY_STEP: u32 = 0x111111;
 
 const TANK_SMOKE_CLOUDS: usize = 10;
@@ -57,7 +58,7 @@ const TORO_SNORTS: usize = 15;
 const TORO_SNORT_TICKS: u32 = 5;
 const AIMER_SEGMENTS: usize = 100;
 
-const MAX_CLOUDS: usize = 420;
+const MAX_CLOUDS: usize = 960;
 const MAX_DEBRIS: usize = 64;
 const MAX_DOTS: usize = 320;
 
@@ -66,8 +67,6 @@ const DISC_TEX_HALF: f32 = 32.0;
 const DISC_TEX_RADIUS: f32 = 30.0;
 const CLOUD_ALPHA_BUCKET_COUNT: usize = 64;
 const DEBRIS_ALPHA_BUCKET_COUNT: usize = 16;
-
-const SHIELD_GRID_SIZE: usize = 8;
 
 /// Explicit Flash stage depth bucket for circular disc clouds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,12 +215,12 @@ const LANDING_DUST: CloudStyle = CloudStyle {
     wall_damp: false,
 };
 
-// `frame_53.as:906-933`: debris smoke trail on `_root.game`, 3*u, alpha 30, +2%/tick, damping 0.93, fade 3 - rand*2
+// `frame_53.as:911-933`: debris smoke trail on `_root.game`, 3*u, lineAlpha 30, +2%/tick, damping 0.90, fade 3 - rand*3
 const DEBRIS_SMOKE: CloudStyle = CloudStyle {
     diameter: 3.0,
     growth: 0.02,
-    damping: 0.93,
-    fade: (3.0, 2.0),
+    damping: 0.90,
+    fade: (3.0, 3.0),
     layer: CloudLayer::AboveTanks,
     wall_damp: false,
 };
@@ -264,8 +263,11 @@ struct Cloud {
     rgb: u32,
     /// When `Some(tank_id)`, resolves to locked target's `baseColor` (`TankColors.body`) per `homingbullet.as:35`.
     target_body_owner: Option<usize>,
-    prev_alpha: f64,
-    alpha: f64,
+    /// Flash `lineStyle(..., alpha)` stroke opacity (`0..=100`), multiplied with `mc_alpha / 100.0`.
+    stroke_alpha: f64,
+    /// Flash `MovieClip._alpha` (`100.0 -> 0.0`), decremented each tick by `style.fade`.
+    prev_mc_alpha: f64,
+    mc_alpha: f64,
     prev_radius: f64,
     radius: f64,
     growth: f64,
@@ -279,21 +281,22 @@ impl Cloud {
         grid: &VfxWallGrid,
         rng: &mut SplitMix64,
     ) -> bool {
-        if self.alpha <= 0.0 {
+        if self.mc_alpha <= 0.0 {
             return false;
         }
         self.prev_position = self.position;
         self.prev_radius = self.radius;
-        self.prev_alpha = self.alpha;
+        self.prev_mc_alpha = self.mc_alpha;
 
         self.radius += self.growth;
-        self.alpha = (self.alpha - (self.style.fade.0 - rng.rand_01() * self.style.fade.1)).max(0.0);
+        self.mc_alpha =
+            (self.mc_alpha - (self.style.fade.0 - rng.rand_01() * self.style.fade.1)).max(0.0);
         self.velocity = scaled(self.velocity, self.style.damping);
         self.position = translated(self.position, self.velocity);
         if self.style.wall_damp && grid.hit_wall(snapshot, self.position) {
             self.velocity = scaled(self.velocity, 0.25);
         }
-        self.alpha > 0.0 || self.prev_alpha > 0.0
+        self.mc_alpha > 0.0 || self.prev_mc_alpha > 0.0
     }
 }
 
@@ -529,216 +532,6 @@ impl DeathRayVisualState {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct HexCell {
-    x: f64,
-    y: f64,
-    prev_size: f64,
-    size: f64,
-    shake: i32,
-    impact_num: u32,
-}
-
-/// Persistent scrolling `8x8` world hex lattice on `mazebg` (`shieldGraphic.as`).
-#[derive(Clone, Debug)]
-struct ShieldHexGridState {
-    owner: usize,
-    center: Point,
-    first_row_even: bool,
-    hex_size: f64,
-    next_impact_num: u32,
-    seen_impacts: usize,
-    hexagons: [[HexCell; SHIELD_GRID_SIZE]; SHIELD_GRID_SIZE],
-}
-
-impl ShieldHexGridState {
-    fn new(owner: usize, owner_pos: Point, unit: f64) -> Self {
-        let hex_size = 20.0 * unit;
-        let row_step = hex_size * 0.85;
-        let half_span = (SHIELD_GRID_SIZE as f64 - 1.0) * 0.5;
-        let mut hexagons = [[HexCell::default(); SHIELD_GRID_SIZE]; SHIELD_GRID_SIZE];
-        for (col, col_cells) in hexagons.iter_mut().enumerate() {
-            for (row, cell) in col_cells.iter_mut().enumerate() {
-                let row_shift = if row % 2 != 1 {
-                    -0.25 * hex_size
-                } else {
-                    0.25 * hex_size
-                };
-                cell.x = owner_pos.x - half_span * hex_size + (col as f64) * hex_size + row_shift;
-                cell.y = owner_pos.y - half_span * row_step + (row as f64) * row_step;
-            }
-        }
-        Self {
-            owner,
-            center: owner_pos,
-            first_row_even: true,
-            hex_size,
-            next_impact_num: 0,
-            seen_impacts: 0,
-            hexagons,
-        }
-    }
-
-    fn trigger_impact(&mut self, world_hit: Point) {
-        self.next_impact_num += 1;
-        let mut best_d2 = f64::INFINITY;
-        let mut best_idx = (0usize, 0usize);
-        for (c, col_cells) in self.hexagons.iter().enumerate() {
-            for (r, cell) in col_cells.iter().enumerate() {
-                let dx = cell.x - world_hit.x;
-                let dy = cell.y - world_hit.y;
-                let d2 = dx * dx + dy * dy;
-                if d2 < best_d2 {
-                    best_d2 = d2;
-                    best_idx = (c, r);
-                }
-            }
-        }
-        let target = &mut self.hexagons[best_idx.0][best_idx.1];
-        target.shake = 5;
-        target.impact_num = self.next_impact_num;
-    }
-
-    fn step(&mut self, owner_pos: Option<Point>, shield_center: Point, shield_radius: f64) -> bool {
-        let hex_size = self.hex_size;
-        let row_step = hex_size * 0.85;
-        let r2 = if shield_radius > 0.0 {
-            shield_radius * shield_radius
-        } else {
-            -1.0
-        };
-
-        for col in 0..SHIELD_GRID_SIZE {
-            for row in 0..SHIELD_GRID_SIZE {
-                let cell = &mut self.hexagons[col][row];
-                cell.prev_size = cell.size;
-                let dx = cell.x - shield_center.x;
-                let dy = cell.y - shield_center.y;
-                if r2 > 0.0 && dx * dx + dy * dy <= r2 {
-                    cell.size = (cell.size + 0.2 * hex_size).min(hex_size);
-                } else {
-                    cell.size = (cell.size - 0.1 * hex_size).max(0.0);
-                }
-                cell.shake = (cell.shake - 1).max(0);
-                let cur_shake = cell.shake;
-                let cur_impact = cell.impact_num;
-                if cur_shake > 0 && cur_shake < 3 {
-                    let target_rem = usize::from(self.first_row_even);
-                    let x_off: isize = if (row % 2) != target_rem { -1 } else { 0 };
-                    let neighbors = [
-                        (col as isize - 1, row as isize),
-                        (col as isize + 1, row as isize),
-                        (col as isize + x_off, row as isize - 1),
-                        (col as isize + 1 + x_off, row as isize - 1),
-                        (col as isize + x_off, row as isize + 1),
-                        (col as isize + 1 + x_off, row as isize + 1),
-                    ];
-                    for (nc, nr) in neighbors {
-                        if (0..SHIELD_GRID_SIZE as isize).contains(&nc)
-                            && (0..SHIELD_GRID_SIZE as isize).contains(&nr)
-                        {
-                            let nb = &mut self.hexagons[nc as usize][nr as usize];
-                            if nb.impact_num < cur_impact {
-                                nb.shake = 5;
-                                nb.impact_num = cur_impact;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(pos) = owner_pos {
-            if pos.x - self.center.x >= hex_size {
-                for c in 0..(SHIELD_GRID_SIZE - 1) {
-                    self.hexagons[c] = self.hexagons[c + 1];
-                }
-                for r in 0..SHIELD_GRID_SIZE {
-                    let prev = self.hexagons[SHIELD_GRID_SIZE - 2][r];
-                    self.hexagons[SHIELD_GRID_SIZE - 1][r] = HexCell {
-                        x: prev.x + hex_size,
-                        y: prev.y,
-                        prev_size: 0.0,
-                        size: 0.0,
-                        shake: 0,
-                        impact_num: 0,
-                    };
-                }
-                self.center.x += hex_size;
-            } else if pos.x - self.center.x <= -hex_size {
-                for c in (1..SHIELD_GRID_SIZE).rev() {
-                    self.hexagons[c] = self.hexagons[c - 1];
-                }
-                for r in 0..SHIELD_GRID_SIZE {
-                    let next = self.hexagons[1][r];
-                    self.hexagons[0][r] = HexCell {
-                        x: next.x - hex_size,
-                        y: next.y,
-                        prev_size: 0.0,
-                        size: 0.0,
-                        shake: 0,
-                        impact_num: 0,
-                    };
-                }
-                self.center.x -= hex_size;
-            }
-
-            if pos.y - self.center.y >= row_step {
-                let x_delta = if self.first_row_even {
-                    -0.5 * hex_size
-                } else {
-                    0.5 * hex_size
-                };
-                for col_cells in &mut self.hexagons {
-                    for r in 0..(SHIELD_GRID_SIZE - 1) {
-                        col_cells[r] = col_cells[r + 1];
-                    }
-                    let prev = col_cells[SHIELD_GRID_SIZE - 2];
-                    col_cells[SHIELD_GRID_SIZE - 1] = HexCell {
-                        x: prev.x + x_delta,
-                        y: prev.y + row_step,
-                        prev_size: 0.0,
-                        size: 0.0,
-                        shake: 0,
-                        impact_num: 0,
-                    };
-                }
-                self.center.y += row_step;
-                self.first_row_even = !self.first_row_even;
-            } else if pos.y - self.center.y <= -row_step {
-                let x_delta = if !self.first_row_even {
-                    -0.5 * hex_size
-                } else {
-                    0.5 * hex_size
-                };
-                for col_cells in &mut self.hexagons {
-                    for r in (1..SHIELD_GRID_SIZE).rev() {
-                        col_cells[r] = col_cells[r - 1];
-                    }
-                    let next = col_cells[1];
-                    col_cells[0] = HexCell {
-                        x: next.x + x_delta,
-                        y: next.y - row_step,
-                        prev_size: 0.0,
-                        size: 0.0,
-                        shake: 0,
-                        impact_num: 0,
-                    };
-                }
-                self.center.y -= row_step;
-                self.first_row_even = !self.first_row_even;
-            }
-        }
-
-        shield_radius > 0.0
-            || self
-                .hexagons
-                .iter()
-                .flatten()
-                .any(|c| c.size > 0.05 || c.prev_size > 0.05)
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 struct ShieldPeelLayer {
     impact_offset: Option<Point>,
@@ -757,7 +550,8 @@ impl Default for ShieldPeelLayer {
     }
 }
 
-/// Dual impact-peeling radial-gradient sphere + central white pulse ring (`shield.as:30-98`).
+/// Authentic Flash 32 `B9` Shield (`shield.as:30-98`): `35 * unit` radius bubble with
+/// impact-point radial cutout + central white pulse ring (no dead-code hex grid).
 #[derive(Clone, Debug)]
 struct ShieldDomeState {
     owner: usize,
@@ -765,6 +559,7 @@ struct ShieldDomeState {
     prev_radius: f64,
     curr_radius: f64,
     dying_fade_out: bool,
+    seen_impacts: usize,
     layers: [ShieldPeelLayer; 2],
     prev_wave_fractions: [f32; 5],
     wave_fractions: [f32; 5],
@@ -781,6 +576,7 @@ impl ShieldDomeState {
             prev_radius: 0.0,
             curr_radius: radius,
             dying_fade_out: false,
+            seen_impacts: 0,
             layers: [ShieldPeelLayer::default(), ShieldPeelLayer::default()],
             prev_wave_fractions: init,
             wave_fractions: init,
@@ -1242,7 +1038,6 @@ pub struct Vfx {
     debris_fill_batches: PathBatchPool<(u32, u8)>,
     debris_stroke_buckets: [Vec<PathCmd>; DEBRIS_ALPHA_BUCKET_COUNT],
     death_rays: Vec<DeathRayVisualState>,
-    shield_hex_grids: Vec<ShieldHexGridState>,
     shield_domes: Vec<ShieldDomeState>,
     rc_signals: Vec<RcSignalVisualState>,
     mine_blink_started: Vec<Option<u64>>,
@@ -1273,7 +1068,6 @@ impl Vfx {
             debris_fill_batches: PathBatchPool::new(),
             debris_stroke_buckets: std::array::from_fn(|_| Vec::new()),
             death_rays: Vec::new(),
-            shield_hex_grids: Vec::new(),
             shield_domes: Vec::new(),
             rc_signals: Vec::new(),
             mine_blink_started: Vec::new(),
@@ -1349,7 +1143,6 @@ impl Vfx {
             self.dots.clear();
             self.debris.clear();
             self.death_rays.clear();
-            self.shield_hex_grids.clear();
             self.shield_domes.clear();
             self.rc_signals.clear();
             self.mine_blink_started.clear();
@@ -1446,7 +1239,9 @@ impl Vfx {
             };
 
             if step_tick && ray.active_left > 0 && ray.points.len() >= 2 {
-                // Collect `collisionPoints` along `ray.points` where `mazemc` walls are pierced (`deathRay.as:153-169`).
+                // Collect `collisionPoints` along `ray.points` where `mazemc` walls are pierced (`deathRay.as:153-169`),
+                // plus 2 forward `scale/16` probe steps past `ray.points.last()` so the outer termination wall
+                // (popped by `tank_core::death_ray::trace`) also emits arcs & `#4D4D4D` chips (`Flash 32 B3`).
                 let mut collision_pts: Vec<Point> = Vec::new();
                 let mut prev_hit = false;
                 for (i, &pt) in ray.points.iter().enumerate() {
@@ -1462,6 +1257,26 @@ impl Vfx {
                         }
                     }
                     prev_hit = hit;
+                }
+                let n = ray.points.len();
+                let tail_delta = delta(ray.points[n - 1], ray.points[n - 2]);
+                let tail_len = magnitude(tail_delta);
+                if tail_len > 1e-6 {
+                    let stride = snapshot.scale() / 16.0;
+                    let step_vec = Point::new(
+                        tail_delta.x / tail_len * stride,
+                        tail_delta.y / tail_len * stride,
+                    );
+                    let last = ray.points[n - 1];
+                    for k in 1..=2 {
+                        let probe = Point::new(
+                            last.x + step_vec.x * f64::from(k),
+                            last.y + step_vec.y * f64::from(k),
+                        );
+                        if self.wall_grid.hit_wall(snapshot, probe) {
+                            collision_pts.push(probe);
+                        }
+                    }
                 }
 
                 // Loop 1 (`deathRay.as:190-230`): 50% chance per collisionPoint -> 1-tick 8-segment random-walk electric arc.
@@ -1532,7 +1347,7 @@ impl Vfx {
         self.death_rays
             .retain(|s| !s.dying_fade_out || s.prev_thickness > 0.0);
 
-        // 2. Shields (`shieldGraphic.as` persistent `8x8` `mazebg` hex lattice + `shield.as` dual peeling radial dome).
+        // 2. Shields (Flash 32 `B9`: `shield.as` radial bubble + impact-point cutout + 50 `baseColor` dots; zero hex grid).
         self.shield_domes.retain(|d| !d.dying_fade_out);
         for &eq in snapshot.equipment() {
             let EquipmentSnapshot::Shield {
@@ -1548,29 +1363,35 @@ impl Vfx {
             };
             let hit_count = impacts.iter().flatten().count();
 
-            // Hex grid on `mazebg`:
-            let grid_idx = if let Some(pos) =
-                self.shield_hex_grids.iter().position(|g| g.owner == owner)
+            let dome_idx = if let Some(pos) =
+                self.shield_domes.iter().position(|d| d.owner == owner)
             {
+                if hit_count == 0 && self.shield_domes[pos].seen_impacts > 0 {
+                    self.shield_domes[pos] = ShieldDomeState::new(owner, center, radius);
+                } else if step_tick {
+                    self.shield_domes[pos].step(center, radius, impacts_left, &impacts);
+                } else {
+                    self.shield_domes[pos].center = center;
+                    self.shield_domes[pos].curr_radius = radius;
+                }
                 pos
             } else {
-                self.shield_hex_grids
-                    .push(ShieldHexGridState::new(owner, center, unit));
-                self.shield_hex_grids.len() - 1
+                let mut dome = ShieldDomeState::new(owner, center, radius);
+                if hit_count > 0 {
+                    dome.step(center, radius, impacts_left, &impacts);
+                }
+                self.shield_domes.push(dome);
+                self.shield_domes.len() - 1
             };
-            if hit_count < self.shield_hex_grids[grid_idx].seen_impacts {
-                // Fresh shield picked up after an older one expired.
-                self.shield_hex_grids[grid_idx].seen_impacts = 0;
-            }
-            while self.shield_hex_grids[grid_idx].seen_impacts < hit_count {
-                let k = self.shield_hex_grids[grid_idx].seen_impacts;
-                self.shield_hex_grids[grid_idx].seen_impacts += 1;
-                if let Some(hit) = impacts[k] {
-                    let hit_pos = translated(center, hit.offset);
-                    self.shield_hex_grids[grid_idx].trigger_impact(hit_pos);
-                    if step_tick {
-                        // `shieldGraphic.as:56-93`: 50 round `baseColor` dots at 20% initial alpha,
-                        // holding 12 ticks then fading -2%/tick (`hit.age` is 1 after `Battle::step`).
+
+            while self.shield_domes[dome_idx].seen_impacts < hit_count {
+                let k = self.shield_domes[dome_idx].seen_impacts;
+                self.shield_domes[dome_idx].seen_impacts += 1;
+                if step_tick {
+                    if let Some(hit) = impacts[k] {
+                        let hit_pos = translated(center, hit.offset);
+                        // `shieldGraphic.as:56-93` (live portion of `impact()`, seen in Flash 32 `B9`):
+                        // 50 round `baseColor` dots at 20% initial alpha, holding 12 ticks then fading -2%/tick.
                         for _ in 0..50 {
                             let ang = self.rng.rand_01() * 360.0;
                             let speed = 3.0 * (0.5 + 2.0 * self.rng.rand_01()) * unit;
@@ -1596,47 +1417,6 @@ impl Vfx {
                     }
                 }
             }
-
-            // Radial dome on `game`:
-            if let Some(dome) = self.shield_domes.iter_mut().find(|d| d.owner == owner) {
-                if hit_count == 0 && dome.layers[0].impact_offset.is_some() {
-                    *dome = ShieldDomeState::new(owner, center, radius);
-                } else if step_tick {
-                    dome.step(center, radius, impacts_left, &impacts);
-                } else {
-                    dome.center = center;
-                    dome.curr_radius = radius;
-                }
-            } else {
-                let mut dome = ShieldDomeState::new(owner, center, radius);
-                if hit_count > 0 {
-                    dome.step(center, radius, impacts_left, &impacts);
-                }
-                self.shield_domes.push(dome);
-            }
-        }
-
-        if step_tick {
-            self.shield_hex_grids.retain_mut(|grid| {
-                let owner_tank = snapshot.tanks().get(grid.owner).filter(|t| t.alive);
-                let Some(owner_tank) = owner_tank else {
-                    return false;
-                };
-                let active_shield = snapshot.equipment().iter().find_map(|eq| match *eq {
-                    EquipmentSnapshot::Shield {
-                        owner,
-                        center,
-                        radius,
-                        ..
-                    } if owner == grid.owner => Some((center, radius)),
-                    _ => None,
-                });
-                let (sc, sr) = active_shield.unwrap_or((owner_tank.pose.position, 0.0));
-                grid.step(Some(owner_tank.pose.position), sc, sr)
-            });
-        } else {
-            self.shield_hex_grids
-                .retain(|g| snapshot.tanks().get(g.owner).is_some_and(|t| t.alive));
         }
 
         for dome in &mut self.shield_domes {
@@ -1835,8 +1615,14 @@ impl Vfx {
         self.track_fired_shots(previous, snapshot, unit);
     }
 
+    /// `destroyTank` & `mine.detonate`: `_root.shake = Math.min(_root.MAXSHAKE, _root.shake + 7)` (cap 8).
     fn kick(&mut self) {
         self.shake = (self.shake + 7.0).min(8.0);
+    }
+
+    /// `fragbomb.detonate` & `elToro` wall crash: `_root.shake = Math.max(_root.MAXSHAKE, _root.shake + 7)` (uncapped).
+    fn kick_uncapped(&mut self) {
+        self.shake = (self.shake + 7.0).max(8.0);
     }
 
     fn burst(&mut self, center: Point, unit: f64, count: usize, style: CloudStyle) {
@@ -1904,9 +1690,16 @@ impl Vfx {
                 })
             {
                 burst_points.push((first.owner, first.position));
-                // Authentic `fragbomb.as` / `mine.as` detonation: 10 dark smoke discs + `+7` screen shake (NO orange flash, NO colored diamond sparks).
+                let from_mine = previous.mines().iter().any(|m| {
+                    m.owner == first.owner && distance(m.position, first.position) <= 4.0 * unit
+                });
+                // Authentic `fragbomb.as` (`max(8, shake+7)`) / `mine.as` (`min(8, shake+7)`): 10 dark smoke discs.
                 self.burst(first.position, unit, FRAG_SMOKE_CLOUDS, FRAG_SMOKE);
-                self.kick();
+                if from_mine {
+                    self.kick();
+                } else {
+                    self.kick_uncapped();
+                }
             }
             start = end;
         }
@@ -1957,7 +1750,7 @@ impl Vfx {
                 };
                 if fragments(snapshot) > fragments(previous) {
                     self.burst(old.position, unit, FRAG_SMOKE_CLOUDS, FRAG_SMOKE);
-                    self.kick();
+                    self.kick_uncapped();
                 }
             }
         }
@@ -2296,6 +2089,12 @@ impl Vfx {
                     if owner_alive && prev_left == 1 && !expired_run && has_nearby_reflected_bullet {
                         1
                     } else {
+                        if owner_alive
+                            && matches!(prev_phase, ToroPhase::Running { ticks_left } if ticks_left > 1)
+                        {
+                            // `elToro.as:188-194`: charging bull crashed into a wall early -> uncapped shake!
+                            self.kick_uncapped();
+                        }
                         0
                     }
                 }
@@ -2456,8 +2255,8 @@ impl Vfx {
             if c.style.layer != layer {
                 continue;
             }
-            let interp_alpha = c.prev_alpha + (c.alpha - c.prev_alpha) * sub;
-            let alpha_u8 = opacity(interp_alpha);
+            let interp_mc_alpha = c.prev_mc_alpha + (c.mc_alpha - c.prev_mc_alpha) * sub;
+            let alpha_u8 = opacity(c.stroke_alpha * interp_mc_alpha / 100.0);
             let interp_radius = c.prev_radius + (c.radius - c.prev_radius) * sub;
             if alpha_u8 < 2 || interp_radius <= 0.0 {
                 continue;
@@ -2740,71 +2539,8 @@ impl Vfx {
         }
     }
 
-    /// Persistent `8x8` scrolling hex lattice on `mazebg` (`shieldGraphic.as:227-250`).
-    pub fn draw_shield_hex_grids(
-        &mut self,
-        painter: &mut dyn Painter,
-        frame: RenderFrame<'_>,
-        origin: Point,
-        laika: bool,
-    ) {
-        if self.shield_hex_grids.is_empty() {
-            return;
-        }
-        let snapshot = frame.snapshot;
-        let unit = snapshot.scale() / 50.0;
-        let sub = frame.alpha();
-        let mut fill_cmds = Vec::with_capacity(SHIELD_GRID_SIZE * SHIELD_GRID_SIZE * 8);
-
-        for grid in &self.shield_hex_grids {
-            fill_cmds.clear();
-            let base_rgb = TankColors::player_for_snapshot(grid.owner, snapshot, laika).body;
-            let mut jitter_rng = SplitMix64::new(
-                effect_tick(snapshot) ^ ((grid.owner as u64).wrapping_mul(0x9E37_79B9)) ^ 0x5E1E_D6,
-            );
-            for col_cells in &grid.hexagons {
-                for cell in col_cells {
-                    let sz = cell.prev_size + (cell.size - cell.prev_size) * sub;
-                    if sz <= 0.4 {
-                        continue;
-                    }
-                    let (jx, jy) = if cell.shake > 0 {
-                        (
-                            f64::from(cell.shake) * (jitter_rng.rand_01() - 0.5) * unit,
-                            f64::from(cell.shake) * (jitter_rng.rand_01() - 0.5) * unit,
-                        )
-                    } else {
-                        (0.0, 0.0)
-                    };
-                    let cx = cell.x + origin.x + jx;
-                    let cy = cell.y + origin.y + jy;
-                    let half = 0.5 * sz;
-                    for k in 0..6u32 {
-                        let a = (f64::from(k) / 6.0) * std::f64::consts::TAU;
-                        let px = (cx + a.sin() * half) as f32;
-                        let py = (cy + a.cos() * half) as f32;
-                        if k == 0 {
-                            fill_cmds.push(PathCmd::MoveTo(px, py));
-                        } else {
-                            fill_cmds.push(PathCmd::LineTo(px, py));
-                        }
-                    }
-                    fill_cmds.push(PathCmd::Close);
-                }
-            }
-            if !fill_cmds.is_empty() {
-                // `shieldGraphic.as:233-234`: `beginFill(shieldColor, 50); lineStyle(1, 0x555555, 50);`
-                painter.fill_path(&fill_cmds, Rgba::rgba(base_rgb, 128));
-                painter.stroke_path(
-                    &fill_cmds,
-                    Rgba::rgba(HEX_STROKE_RGB, 128),
-                    StrokeStyle::round(1.0),
-                );
-            }
-        }
-    }
-
-    /// Dual impact-peeling radial-gradient sphere + central white wave on `game` (`shield.as:30-98`).
+    /// Authentic Flash 32 `B9` Shield (`shield.as:30-98`): `35 * unit` radius bubble with
+    /// two `baseColor` radial-cutout layers + central white pulse ring on `game`.
     pub fn draw_shields(
         &mut self,
         painter: &mut dyn Painter,
@@ -3350,7 +3086,7 @@ fn new_cloud(
     velocity: Point,
     unit: f64,
     rgb: u32,
-    alpha: f64,
+    stroke_alpha: f64,
     style: CloudStyle,
 ) -> Cloud {
     let radius = style.diameter * unit / 2.0;
@@ -3360,8 +3096,9 @@ fn new_cloud(
         velocity,
         rgb,
         target_body_owner: None,
-        prev_alpha: alpha,
-        alpha,
+        stroke_alpha,
+        prev_mc_alpha: 100.0,
+        mc_alpha: 100.0,
         prev_radius: radius,
         radius,
         growth: radius * style.growth,
@@ -3805,12 +3542,36 @@ mod tests {
         assert!((1..=16).contains(&spy.stroke_path_calls));
 
         spy.clear_counters();
-        vfx.draw_shield_hex_grids(&mut spy, frame, origin, false);
-        assert_eq!(spy.fill_path_calls, 1);
-        assert_eq!(spy.stroke_path_calls, 1);
-
-        spy.clear_counters();
         vfx.draw_shields(&mut spy, frame, origin, false);
         assert!(spy.radial_circle_calls >= 2);
+    }
+
+    #[test]
+    fn cloud_multiplicative_mc_alpha_preserves_full_flash_50_tick_plume_lifetime() {
+        let passages = [(Cell::new(0, 0), Cell::new(1, 0))];
+        let maze = Maze::from_passages(2, 1, &passages).unwrap();
+        let spawns = [0u32, 1u32]
+            .map(|x| TankPose::new(maze.cell_center(Cell::new(x, 0)).unwrap(), 90.0));
+        let battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+        let snap = battle.snapshot();
+        let mut grid = VfxWallGrid::default();
+        grid.sync(&snap);
+        let mut rng = SplitMix64::new(0x4399);
+        let mut puff = new_cloud(
+            Point::new(25.0, 25.0),
+            Point::new(0.0, 0.0),
+            1.0,
+            0x777777,
+            20.0,
+            MISSILE_FLIGHT_SMOKE,
+        );
+        let mut ticks_alive = 0usize;
+        while puff.tick(&snap, &grid, &mut rng) {
+            ticks_alive += 1;
+        }
+        assert!(
+            ticks_alive >= 26,
+            "20% stroke_alpha missile flight puff must decay mc_alpha from 100->0 over >=26 ticks (got {ticks_alive})"
+        );
     }
 }

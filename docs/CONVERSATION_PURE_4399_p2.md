@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录（p2）
 
 > 对话 ID：`6cb9daeb-737e-4690-8066-ec796cfd7be8`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399_p2.jsonl`（共 2053 条步骤事件）
-> 完整无截断渲染：27 轮用户输入，130 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399_p2.jsonl`（共 2593 条步骤事件）
+> 完整无截断渲染：31 轮用户输入，147 条助手回复
 > 历史 Part 1 归档：`docs/CONVERSATION_PURE_4399.md`（`229e06ff`，只读封存）
 
 ---
@@ -1186,3 +1186,139 @@ Dots `Astra` 子代理刚完成 SDK WASM 246 项仿真对照（输出一致）�
 ### Assistant #130 (2026-12-10T11:31:34Z)
 
 正在等待 `tank_web` Release WebAssembly 构建与 `wasm-bindgen` 打包任务（`task-2043`）完成。
+
+### Assistant #131 (2026-12-10T11:33:15Z)
+
+### 1. 改了什么（`main@d4f13f4`）
+- **画图接口与四层舞台遮挡**：在 [painter.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/painter.rs)、[canvas2d_painter.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_web/src/canvas2d_painter.rs) 与 [render_png.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/examples/render_png.rs) 扩展原生线性渐变折线描边与径向渐变圆/路径填充；在 [render.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/render.rs) 按原版 `frame_53.as` 拆出 `mazebg` 地板层（`slot: 0`）、墙下动态层（落尘/碎石/护盾六边形/地雷/木箱/黑边残骸/死光）、透明 `mazemc` 墙体层（`slot: 2`）与墙上动态层，弹体改在存活坦克之前绘制（从炮管下方出膛）并恢复普通弹/加特林无染色原版贴图。
+- **全武器/装备动态特效对齐反编译源码**：在 [vfx.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/vfx.rs) 将羽化雾团换成 `4×4` 超采样抗锯齿纯色实心圆盘（64 档透明度合批 + 120Hz 帧间插值），删掉凭空行驶灰尘/胎印（仅蹭墙喷灰烟与 `0x4D4D4D` 碎石）、枪口橙星、空爆橙光球、彩色菱形火花、地雷彩色预警圈、刷箱彩雾、死光蓄力伪造光球与公牛号牛角光球/蓝烟；逐帧还原死光 `owner_rot ± 90°` 10 停靠点双向对流线性渐变 + 穿墙单帧纯色折线电弧与碎石、护盾三层体系（墙下滚动震颤 `8×8` 六边形 + 双层受击点偏移径向剥离球罩/中心白波纹 + 50 颗 `20%` 底盘色圆点）、公牛号 5 帧喷鼻灰烟 + 底盘色四边带 + 10 颗反弹圆点、车尾天线 `90°` 三波遥控扇形 + 10 帧收拢淡出、追踪弹锁定后 `20%` 目标底盘色烟，以及激光 120Hz 弧长首尾平滑推进。
+- **持久化规则与产物同步**：更新 [AGENTS.md](file:///<USER_HOME>/Desktop/hajimi/AGENTS.md)、[tank-trouble-rust/AGENTS.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/AGENTS.md)（默认主代理单人直做、不开子代理）与 [ROADMAP.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/ROADMAP.md)，重编 Release [tank_web_bg.wasm](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/pkg/tank_web_bg.wasm) 并同步 Part 2 对话日志推送 `origin/main`（`crates/tank_core` 零改动）。
+
+### 2. 测了什么和没测什么
+- **已测**：
+  - 全套 5 组八格动态序列帧（`death_ray` / `shield` / `toro` / `rc_laser` / `explosions`）及 `busy`、`duel`、`victory`、`replay_bar` 高分 PNG 逐格自查（其间抓出并修复了死光首帧电弧早于光束、外框碎石越界、公牛号冲锋收尾误喷微粒及护盾 `age == 1` 受击微粒漏触发 4 处细节）；
+  - 全工作区零警告测试：`RUSTFLAGS="-D warnings" cargo test --workspace --all-targets -- --test-threads=2`（**313 passed / 0 failed / 0 warnings**，含 7500 帧五分钟 8 人混战测试）；
+  - 端到端联机/Arena 冒烟：`py -3 tools/e2e_smoke.py` 全部通过；本机 `:18080` 已校验返回最新 `tank_web_bg.wasm`（`1,709,086 B`，`HTTP 200`）。
+- **没测（附验证方法）**：
+  - 尚未在你的真机浏览器 / 120Hz 屏幕上肉眼试玩最新动态手感与特效节奏：可直接硬刷新打开 `http://localhost:18080/`（按 `Ctrl+F5` 清缓存加载新 WASM，单机对局中按数字键 `1`～`8` / `9` / `0` 可直接切换各武器、蛮牛与护盾逐个试放），或运行 `.\target\release\tank_desktop.exe` 验证桌面壳表现。
+
+### 3. 需要拍板的事
+- 无新增待拍板架构项；你直接打开 `http://localhost:18080/` 试玩看下死光、护盾、蛮牛、导弹和爆炸烟尘的动态观感，觉得哪一项快慢、粗细或深浅还想微调随时告诉我。
+
+## User #28 (2026-12-10T11:43:40Z)
+
+开把临时的一直用道具的，就像之前压测一样我看道具效果
+
+### Assistant #132 (2026-12-10T11:45:38Z)
+
+已起好临时 8 车全道具循环演武场（与仓库外隔离，不污染代码树，已关闭缓存直读最新 `d4f13f4` WASM）：
+
+- **本机浏览器直开**：http://localhost:18081/
+- **同局域网手机/其他设备**：http://[LAN_IP]:18081/
+- **正常游玩服仍保持在线**：http://localhost:18080/
+
+场内 8 辆车会不间断循环放全部武器与装备（**死光**穿墙对流与电弧碎石、**护盾**墙下六边形网格与双层剥离球罩、**蛮牛**喷鼻蓄力与底盘色带冲锋、**遥控导弹**车尾 `90°` 三波扇形、**追踪导弹**锁定后目标底盘色尾烟、**破片弹** 40 片空爆、**地雷**落尘与潜伏、**加特林**、**激光 + 闪烁瞄准线**、**木箱落地灰尘**及**黑边残骸碎烟**）；看完告诉我停掉 `:18081` 或哪项特效要继续调即可。
+
+## User #29 (2026-12-10T11:47:36Z)
+
+先全停了我等会看
+
+### Assistant #133 (2026-12-10T11:48:51Z)
+
+已全部停掉（`:18080` 游戏服与 `:18081` 临时演武场均已退出，后台零残留监听进程）。等你要看时随时叫我一声就起。
+
+## User #30 (2026-12-10T12:18:25Z)
+
+护盾墙下六边形网格与双层剥离球罩你从哪里得出的结论，这原版里面根本就没有啊，现在让dots独立拆解原版每一个特效，还有和画面有关的所有，不要限定方法极简提示词让他自己发挥
+
+### Assistant #134 (2026-12-10T12:22:03Z)
+
+### 1. 我之前「墙下六边形网格 + 双层剥离球罩」的错误结论是怎么来的
+
+是我只静态硬读反编译文件 [shieldGraphic.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/sprites/shieldGraphic.as) 和 [shield.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/sprites/shield.as)，既没查死代码调用链，也误读了 Flash `lineStyle + lineGradientStyle` 的实际几何语义：
+
+1. **「墙下 `8×8` 六边形网格」完全是原版从未执行过的废弃死代码**：
+   - [shieldGraphic.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/sprites/shieldGraphic.as#L97-L111) 默认 `var inited = false;`，`onEnterFrame` 开头直接 `if (!(inited)) { return; }`；
+   - [shield.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/sprites/shield.as#L26-L28) 虽然 `attachMovie("shieldGraphic", ...)` 挂到了 `mazebg` 上，但**全片从头到尾根本没有调用过 `shieldGraphic.init()`**，`inited` 永远是 `false`。原版实际运行时连一个六边形都不会画，我却把原作者留下的未启用废稿当成真特效写进去了。
+2. **「双层同心剥离球罩」是对 Flash 画笔粗细 + 偏移渐变盒的误读**：
+   - [shield.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/sprites/shield.as#L50-L68) 写的是 `lineStyle(size * unit)` 配 `moveTo(0, 0); lineTo(1, 0);`——在 Flash 圆头笔触下，这画的是**直径**为 `size * unit`（半径 `35 * unit`）的一个圆点，而不是半径 `70 * unit` 的大球；里面的两层 `layers` 在未受击时把渐变中心推到 `outside`（整圆只落在 `30%` 平涂区），受击时把渐变盒中心移到**子弹撞击点**，从撞击点往外扩出一个透明缺口，根本不是同心双层大球罩。
+
+同样的问题（未调用的废脚本如 `deathRay_temp.as` / `deathRay_dfgkdhg.as` / `electricbullet.as` / `fluid*.as`、以及 SWF 矢量元件时间轴 vs AS 代码绘图）很可能在其他特效上也存在，所以我现在绝不再凭主观猜测改代码。
+
+---
+
+### 2. 已按极简无预设提示词启动 Dots（`gpt-6.2-astra` `ultra`）独立拆解
+
+已连接 `cue-lan` 上的 Dots 页面，未附加任何方法限制或我的先入为主结论，发送的完整提示词如下：
+
+> 这次全程在云端隔离环境执行：绝对不要连接我的电脑，不要使用本地 Codex 或任何本地 MCP/插件，也不要新建独立 Work/Codex 任务。请只启动 1 个 Dots 原生子代理（模型 gpt-6.2-astra，思考等级 ultra，如支持则开启 priority）。
+>
+> 任务：独立、彻底地拆解原版 4399《坦克动荡》（TankTroublev40.swf 及其外部素材 SWF）里的每一个特效，以及与画面、渲染、视觉表现有关的所有内容。仓库 https://github.com/SadlorMoon/tank-trouble-rust 仅供获取相关线索或对照（不要相信我们已写的 Rust/JS 画面实现与文档结论，一切以原版真实运行与实际渲染表现为准）。不限定任何方法与工具，请完全自由发挥，输出完整详尽的中文报告（附 Markdown 文件）。
+
+我已设好后台定时检查，等 Dots 独立拆解完成并产出完整 Markdown 报告后第一时间提取给你。
+
+### Assistant #135 (2026-12-10T12:24:31Z)
+
+Dot 已接单并在云端开始拆解（最新回执：「只用云端，不连你的电脑。原版 SWF 和实际画面才算证据；仓库只用来找线索。跑不到或没覆盖到的特效，会在报告里单独标出来。」），我 3 分钟后再自动检查一次进度。
+
+### Assistant #136 (2026-12-10T12:29:02Z)
+
+Dot 最新进展：已在云端拿到并校验通过全部 5 份原版 SWF 二进制归档原件（主 `TankTroublev40.swf` + `Tank` / `GameTank` / `Crate` / `Laika`，并排除了现 CDN 不符的文件），正在直接离线运行原版 SWF 逐项比对实际画面与时间轴；3 分钟后我再检查进度。
+
+### Assistant #137 (2026-12-10T12:32:57Z)
+
+Dot 已从仓库历史提交 `99a7664` 的 `gui_tank_original/swf/` 直接取出主片和 4 份外部素材 SWF（并确认与前面解析字节级一致），正在继续离线实测与拆解；我 3 分钟后再检查进度。
+
+### Assistant #138 (2026-12-10T12:36:10Z)
+
+Dot 的 `Astra`（`ultra`）子代理还在云端对 5 份原版 SWF 做离线运行与全特效拆解（已跑约 15 分钟），我 3 分钟后再检查一次。
+
+### Assistant #139 (2026-12-10T12:39:34Z)
+
+Dot 最新进展：已在云端直接用**原生 Adobe Flash Player 32**（非 Ruffle 模拟）跑起了仓库原版中文 SWF（舞台 `712×490`、`25 fps`），正在实机抓对局与各特效真实画面帧并区分正常游玩可见表现与未启用废素材；3 分钟后我再检查进度。
+
+### Assistant #140 (2026-12-10T12:42:47Z)
+
+Dot 最新进展：已在原生 Adobe Flash Player 32 里分别实抓未改原片（菜单、迷宫、记分、普通开火，并核实 `712×490` SWF 舞台与 `692×480` 战斗布局的关系）和特效诊断抓帧，预计还需约 12～18 分钟完成逐项核对与完整报告整理；我改为每 5 分钟自动检查一次。
+
+### Assistant #141 (2026-12-10T12:48:00Z)
+
+Dot 仍在按计划用原生 Flash Player 32 逐项抓帧核对与整理报告中（距它预估的 12～18 分钟刚过 5 分钟），5 分钟后我再自动检查。
+
+### Assistant #142 (2026-12-10T13:00:24Z)
+
+Dots（`gpt-6.2-astra` `ultra`）已完成独立拆解（全程用仓库历史 `99a7664` 的 5 份原版 SWF 在**原生 Adobe Flash Player 32.0.0.465** 实机运行抓帧，外加 `828` 个 SWF 字典角色与 `1,121` 条时间轴样式索引），完整原文报告与 4 张 Flash 32 实机抓帧图版已整理到右侧文档：
+
+- 完整拆解报告与 Flash 32 实机图证：[dots_4399_visual_vfx_dissection.md](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/dots_4399_visual_vfx_dissection.md)
+- 随附逐角色/时间轴/图形样式 TSV 原表目录：[dots_4399_visual_evidence](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/scratch/dots_4399_visual_evidence)（SSH 隧道已关闭，后台无残留任务）
+
+### 动手改代码前需要你拍板确认的一件事
+
+报告里的 **Flash Player 32 实机截图（图 `A` / `B` / `D`）** 把之前最容易搞错的两处争议直接拍死了（注意：Dot 在 `5.10` 文字里顺手摘录了 `#271` 的六边形脚本逻辑，但它自己用原生 Flash 32 实机跑出来的**图 `B9 Shield on red tank`** 里**地板上确实连一个六边形都没有**，印证了 `init()` 从未被调用）：
+
+1. **护盾（保留玩法、按 `B9` 真机画面重画）**：原版默认本地抽箱池只有 7 种武器（无护盾/蛮牛箱，见图 `B12`、`D`），我们按 [DECISIONS.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/DECISIONS.md) 保留护盾与蛮牛道具，但护盾画面是否严格按 **图 `B9` Flash 32 实机画面** 画（彻底删掉六边形网格和双层剥离球，只画 `35u` 半径紧包车身的半透明圆泡 + 中心白波纹 + 子弹撞击点向内扩开的亮边缺口与散点）？
+2. **迷宫地板与其余全特效（按 `A3` + `B1~B11` 真机画面逐项对齐）**：图 `A3` 实机像素统计证实原版迷宫内底色是 **100% 纯净 `#E6E6E6`**（零预撒碎石噪点，只有坦克顶墙摩擦时才掉擦墙烟与 `#4D4D4D` 碎石），图 `B3` 死光是墙下极细锐的 `5u + 2.5u` 红白反向滚动条纹束 + 穿内墙灰屑，图 `B4~B11` 烟雾全部是高重叠深灰圆团（无橙黄火球/发光滤镜）。确认全部按这套 Flash 32 实机真画面一并重对齐吗？
+
+## User #31 (2026-12-10T13:06:15Z)
+
+都按真机画面对齐，此外我想知道你当时对齐特效没有按dots这样先看实际图再做吗，你是只看了代码去做的吗
+
+### Assistant #143 (2026-12-10T13:27:26Z)
+
+已启动全工作区编译与 `-D warnings` 单测，等完成后立即重新生成全部特效与场景 PNG 并对照真机 Flash 32 截图核验。
+
+### Assistant #144 (2026-12-10T13:28:18Z)
+
+全工作区 `-D warnings` 单测已通过，正在渲染 5 组特效序列图与对战场景 PNG 用于逐张对照真机 Flash 32 画面。
+
+### Assistant #145 (2026-12-10T13:42:36Z)
+
+排查真机对照图后补修了无皮肤兜底蛮牛角缩放比例与护盾 2 次受击消散演示序列，正在重新生成 PNG 复查。
+
+### Assistant #146 (2026-12-10T13:48:12Z)
+
+已顺手移除回合冻结期盖在迷宫上方的非原版胜利卡片，正在跑完 `-D warnings` 全工作区测试并重新生成结算画面 PNG。
+
+### Assistant #147 (2026-12-10T13:49:46Z)
+
+全工作区 `-D warnings` 测试已全部通过，5 组特效条带与对战/结算 PNG 已逐张对照真机 Flash 32 画面复查完毕。接下来正在重新构建 `web/pkg` WASM 与 Release 可执行文件并跑端到端冒烟验证，完成后同步对话记录并推送 `main`。

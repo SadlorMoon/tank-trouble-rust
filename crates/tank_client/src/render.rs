@@ -408,17 +408,10 @@ impl SceneRenderer {
         let is_laika_1v1 = options.laika_1v1_appearance || options.laika_status.is_some();
 
         // Layer 2 (`mazebg` dynamic entities — BELOW `mazemc` walls, matching `frame_53.as:514`).
-        // Clip to the interior floor rectangle `[origin, origin + maze_size]` so wall-pierce chips,
-        // floor dust, and the Death Ray tip never bleed past the outer perimeter walls onto the white page.
+        // Original Flash `mazebg` is unclipped so outer-wall Death Ray pierce arcs, stone chips,
+        // floor dust, and destroyed tank shards protrude naturally past outer walls (`Flash 32 B3`).
         if !is_reset {
-            let (gw, gh) = snapshot.dimensions();
-            let floor_w = (f64::from(gw) * snapshot.scale()).floor() as f32;
-            let floor_h = (f64::from(gh) * snapshot.scale()).floor() as f32;
-            painter.save();
             painter.set_transform(world_xf);
-            if floor_w > 0.0 && floor_h > 0.0 {
-                painter.clip_rect(origin.x as f32, origin.y as f32, floor_w, floor_h);
-            }
             draw_mazebg_arena(
                 painter,
                 world_xf,
@@ -429,7 +422,6 @@ impl SceneRenderer {
                 is_laika_1v1,
                 active_skin,
             );
-            painter.restore();
         }
 
         // Layer 3 (`slot: 2`): static `mazemc` `0x4D4D4D` walls on transparent surface ABOVE `mazebg`.
@@ -646,10 +638,7 @@ fn draw_mazebg_arena(
     vfx.draw_clouds(painter, frame, origin, CloudLayer::MazeBg, laika);
     vfx.draw_dots(painter, frame, origin, true, laika);
 
-    // 2. Shield `8x8` world hex lattice (`shield.as:26` attached to `mazebg`)
-    vfx.draw_shield_hex_grids(painter, frame, origin, laika);
-
-    // 3. Mines (`frame_53.as:1366` attached to `mazebg`, zero fake colored warning rings)
+    // 2. Mines (`frame_53.as:1366` attached to `mazebg`, zero fake colored warning rings)
     draw_mines(
         painter,
         world_xf,
@@ -797,7 +786,7 @@ fn draw_game_arena(
             let half = (BULLET_TEX_CENTER / BULLET_PIXELS_PER_UNIT) * (unit as f32);
             let size = half * 2.0;
             let sprite = fallback_bullet_sprite
-                .get_or_insert_with(|| bake_bullet_sprite(0x2D3138, 195));
+                .get_or_insert_with(|| bake_bullet_sprite(0x000000, 0));
             if !painter.has_sprite(sprite.id) {
                 painter.register_sprite(sprite.id, &sprite.bitmap);
             }
@@ -848,23 +837,17 @@ fn draw_game_arena(
         };
         match projectile.kind {
             ProjectileKind::FragBomb => {
+                // `TankTroublev40 #217`: solid `#000000` shape `#211` at `2.82x` scale (no glossy white dot).
                 painter.fill_circle(
                     center.x as f32,
                     center.y as f32,
-                    (3.4 * unit) as f32,
-                    Rgba::rgb(TRACK),
+                    (3.5 * unit) as f32,
+                    Rgba::BLACK,
                 );
-                painter.fill_circle(
-                    center.x as f32,
-                    center.y as f32,
-                    (2.4 * unit) as f32,
-                    Rgba::rgb(0x4A4E57),
-                );
-                let (hx, hy) = t((0.0, -1.1));
-                painter.fill_circle(hx, hy, (0.7 * unit) as f32, Rgba::WHITE);
             }
             ProjectileKind::Fragment => {
-                let alpha = (240.0 * projectile.opacity).round().clamp(0.0, 255.0) as u8;
+                // `TankTroublev40 #219`: solid `#000000` shape `#218` at `170u%` scale.
+                let alpha = (255.0 * projectile.opacity).round().clamp(0.0, 255.0) as u8;
                 if alpha > 0 {
                     draw_silhouette(
                         painter,
@@ -874,18 +857,19 @@ fn draw_game_arena(
                             t((0.5, 2.65)),
                             t((-1.45, 0.95)),
                         ],
-                        0x2D3138,
+                        0x000000,
                         alpha,
                         0.0,
                     );
                 }
             }
             ProjectileKind::Gatling => {
+                // `TankTroublev40 #221`: solid `#000000` shape `#211` at `1.0x` scale.
                 painter.fill_circle(
                     center.x as f32,
                     center.y as f32,
                     (1.25 * unit) as f32,
-                    Rgba::rgb(0x23272E),
+                    Rgba::BLACK,
                 );
             }
             ProjectileKind::RcMissile => {
@@ -977,7 +961,14 @@ fn draw_game_arena(
                 TankColors::player_for_snapshot(tank.id, snapshot, laika),
             );
             if toro {
-                draw_toro_horns_painter(painter, world_xf, center, pose.angle_deg, unit, 255);
+                draw_toro_horns_painter(
+                    painter,
+                    world_xf,
+                    center,
+                    pose.angle_deg,
+                    2.0 * tank.tank_scale,
+                    255,
+                );
             }
             at_world_xf = true;
         }
@@ -1059,7 +1050,8 @@ fn draw_mines(
             continue;
         }
 
-        let body_rgb = if lit { team_color } else { 0x343339 };
+        // `TankTroublev40 #234`: `background` stays `owner.turretColor`; frame 1 center LED is
+        // `#0000FF`, frame 2 (`deadly <= 1`) `#233 blinker` alternates `#02FD02` / `#E60000` every 10 ticks.
         let alpha = (255.0 * mine.opacity).round().clamp(0.0, 255.0) as u8;
         let t = |(x, y)| {
             let p = local(center, mine.angle_deg, unit, x, y);
@@ -1077,11 +1069,15 @@ fn draw_mines(
                 t((-5.0, 3.5)),
                 t((-6.0, -1.0)),
             ],
-            body_rgb,
+            team_color,
             alpha,
             unit as f32,
         );
-        let light = if lit { team_color } else { 0x898991 };
+        let light = match active_ticks {
+            None => 0x0000FF,
+            Some(_) if lit => 0x02FD02,
+            Some(_) => 0xE60000,
+        };
         painter.fill_circle(
             center.x as f32,
             center.y as f32,

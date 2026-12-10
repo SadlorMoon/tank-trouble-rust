@@ -26,8 +26,8 @@ use crate::painter::{
 use crate::render::{arena_origin, arena_view, RenderOptions, SceneRenderer, TankColors};
 use crate::replay_player::{ReplayBarAction, ReplayPlayer};
 use crate::session::{
-    count_distinct_factions, or_inputs, team_cn_name, team_short_label, DuelPreset, FramePacing,
-    GameSession, MatchSetup, RoundOutcome, SlotRole,
+    count_distinct_factions, or_inputs, team_short_label, DuelPreset, FramePacing, GameSession,
+    MatchSetup, SlotRole,
 };
 use crate::spectator_hud::{LabelMode, SpectatorHud};
 use crate::touch::{
@@ -58,7 +58,6 @@ const COL_TEXT_SUB: u32 = 0x475569;
 const COL_TEXT_MUTED: u32 = 0x64748B;
 const COL_BORDER: u32 = 0xCBD5E1;
 const COL_BORDER_SOFT: u32 = 0xE2E8F0;
-const COL_DRAW_GRAY: u32 = 0x595959;
 const COL_WARM_BG: u32 = 0xFFFBEB;
 const COL_WARM_BORDER: u32 = 0xFDE68A;
 const COL_WARM_TITLE: u32 = 0x92400E;
@@ -2292,7 +2291,6 @@ impl ClientApp {
 
         if !self.menu_open {
             if self.replay_player.is_some() {
-                self.draw_active_round_summary(painter, viewport);
                 self.replay_hud
                     .draw_kill_feed(painter, viewport, rail.panel_css.x);
                 if let Some(ref rp) = self.replay_player {
@@ -2300,13 +2298,11 @@ impl ClientApp {
                 }
             } else if self.net_client.state() == NetConnState::InMatch {
                 self.draw_online_spawn_locator_tags(painter, viewport);
-                self.draw_active_round_summary(painter, viewport);
                 self.online_hud
                     .draw_kill_feed(painter, viewport, rail.panel_css.x);
                 self.draw_online_top_status_bar(painter, viewport);
             } else {
                 self.draw_spawn_locator_tags(painter, viewport);
-                self.draw_active_round_summary(painter, viewport);
                 self.session
                     .draw_kill_feed(painter, viewport, rail.panel_css.x);
                 if matches!(
@@ -4057,119 +4053,6 @@ impl ClientApp {
             opacity,
             shake_backing,
         );
-    }
-
-    // --- Layer 3: Round-End Victory / Draw Summary Banner ---
-
-    fn active_round_outcome(&self) -> Option<RoundOutcome> {
-        if let Some(ref rp) = self.replay_player {
-            snapshot_round_outcome(rp.snapshot(), rp.player_names(), false)
-        } else if self.net_client.state() == NetConnState::InMatch {
-            let snap = self.net_client.snapshot()?;
-            snapshot_round_outcome(
-                snap,
-                self.net_client.seat_names(),
-                self.net_client.is_laika_1v1(),
-            )
-        } else {
-            self.session.round_outcome()
-        }
-    }
-
-    fn draw_active_round_summary(&self, painter: &mut dyn Painter, viewport: Viewport) {
-        let Some(outcome) = self.active_round_outcome() else {
-            return;
-        };
-        let (label, highlight_rgb, is_draw): (Cow<'_, str>, u32, bool) = match outcome {
-            RoundOutcome::Winner { label, color_rgb } => {
-                if label.ends_with("获胜") {
-                    (Cow::Owned(label), color_rgb, false)
-                } else {
-                    (Cow::Owned(format!("{label} 获胜")), color_rgb, false)
-                }
-            }
-            RoundOutcome::Draw => (Cow::Borrowed("平局"), COL_DRAW_GRAY, true),
-        };
-
-        painter.set_transform(viewport.stage_to_backing());
-        let font_px = 17.0_f32;
-        let badge_size = 28.0_f32;
-        let banner_h = 44.0_f32;
-        let text_w = painter.measure_text(&label, font_px, true);
-        let banner_w = (text_w + badge_size + 46.0)
-            .ceil()
-            .clamp(240.0, STAGE_WIDTH - 28.0);
-        let bx = 0.5 * (STAGE_WIDTH - banner_w);
-        let by = 44.0_f32;
-
-        painter.fill_rounded_rect(
-            bx,
-            by + 3.0,
-            banner_w,
-            banner_h,
-            9.0,
-            Rgba::rgba(0x0F172A, 38),
-        );
-        painter.fill_rounded_rect(
-            bx,
-            by,
-            banner_w,
-            banner_h,
-            9.0,
-            Rgba::rgba(COL_CARD_BG, 248),
-        );
-        painter.stroke_rounded_rect(
-            bx,
-            by,
-            banner_w,
-            banner_h,
-            9.0,
-            Rgba::rgb(highlight_rgb),
-            StrokeStyle::solid(2.0),
-        );
-
-        let badge_x = bx + 10.0;
-        let badge_y = by + 0.5 * (banner_h - badge_size);
-        painter.fill_rounded_rect(
-            badge_x,
-            badge_y,
-            badge_size,
-            badge_size,
-            6.0,
-            Rgba::rgb(highlight_rgb),
-        );
-        let cx = badge_x + badge_size * 0.5;
-        let cy = badge_y + badge_size * 0.5;
-        let mark_stroke = StrokeStyle::round(2.5);
-        if is_draw {
-            painter.stroke_line(cx - 5.5, cy - 2.8, cx + 5.5, cy - 2.8, Rgba::WHITE, mark_stroke);
-            painter.stroke_line(cx - 5.5, cy + 2.8, cx + 5.5, cy + 2.8, Rgba::WHITE, mark_stroke);
-        } else {
-            painter.stroke_polyline(
-                &[(cx - 5.8, cy + 0.2), (cx - 1.5, cy + 4.5), (cx + 6.2, cy - 4.8)],
-                false,
-                Rgba::WHITE,
-                mark_stroke,
-            );
-        }
-
-        let text_area_x = badge_x + badge_size + 6.0;
-        let text_area_w = (bx + banner_w - 8.0 - text_area_x).max(40.0);
-        draw_fitted_text(
-            painter,
-            &label,
-            text_area_x + text_area_w * 0.5,
-            by + banner_h * 0.5,
-            text_area_w,
-            TextStyle {
-                size_px: font_px,
-                weight_bold: true,
-                color: Rgba::rgb(COL_TEXT_MAIN),
-                align: TextAlign::Center,
-                baseline: TextBaseline::Middle,
-            },
-        );
-        painter.set_transform(Affine2d::IDENTITY);
     }
 
     fn draw_online_top_status_bar(&self, painter: &mut dyn Painter, viewport: Viewport) {
@@ -6868,59 +6751,6 @@ fn draw_spawn_locator_pills(
         );
     }
     painter.set_transform(Affine2d::IDENTITY);
-}
-
-fn snapshot_round_outcome(
-    snap: &RenderSnapshot,
-    names: &[String],
-    is_laika_1v1: bool,
-) -> Option<RoundOutcome> {
-    if !matches!(
-        snap.phase(),
-        RoundPhase::Frozen { .. } | RoundPhase::Reset { .. }
-    ) || snap.tanks().is_empty()
-    {
-        return None;
-    }
-
-    let has_teams =
-        snap.is_team_2v2() || snap.tanks().iter().any(|t| snap.team_of(t.id).is_some());
-    if has_teams {
-        let mut surviving_teams: Vec<u8> = snap
-            .tanks()
-            .iter()
-            .filter(|t| t.alive)
-            .filter_map(|t| snap.team_of(t.id))
-            .collect();
-        surviving_teams.sort_unstable();
-        surviving_teams.dedup();
-        if surviving_teams.len() == 1 {
-            let win_team = surviving_teams[0];
-            return Some(RoundOutcome::Winner {
-                label: format!("{} 获胜", team_cn_name(win_team)),
-                color_rgb: TankColors::for_team(win_team).turret,
-            });
-        }
-        return Some(RoundOutcome::Draw);
-    }
-
-    let mut alive = snap.tanks().iter().filter(|t| t.alive);
-    let Some(winner) = alive.next() else {
-        return Some(RoundOutcome::Draw);
-    };
-    if alive.next().is_some() {
-        return Some(RoundOutcome::Draw);
-    }
-    let name = names
-        .get(winner.id)
-        .filter(|s| !s.trim().is_empty())
-        .cloned()
-        .unwrap_or_else(|| format!("玩家 {}", winner.id + 1));
-    let color_rgb = TankColors::player_for_snapshot(winner.id, snap, is_laika_1v1).turret;
-    Some(RoundOutcome::Winner {
-        label: format!("{name} 获胜"),
-        color_rgb,
-    })
 }
 
 fn draw_primary_red_button(

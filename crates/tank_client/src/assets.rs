@@ -548,7 +548,8 @@ impl Skin {
         }
         if !skin.extra_sprites.contains_key("crates/shield.png") {
             if let Some(base) = skin.crate_pickup.as_ref() {
-                if let Some(synth) = synthesize_shield_crate(base) {
+                let target_stencil = skin.extra_sprites.get("crates/unlabeled_target.png");
+                if let Some(synth) = synthesize_shield_crate(base, target_stencil) {
                     skin.extra_sprites
                         .insert("crates/shield.png".to_owned(), synth);
                 }
@@ -1166,65 +1167,49 @@ fn blit_straight_scaled(dst: &mut BitmapRgba, src: &BitmapRgba, tx: f32, ty: f32
     }
 }
 
-fn synthesize_shield_crate(base: &Sprite) -> Option<Sprite> {
+fn synthesize_shield_crate(base: &Sprite, target_stencil: Option<&Sprite>) -> Option<Sprite> {
     let mut bmp = base.image.clone();
-    let w = bmp.width as f32;
-    let h = bmp.height as f32;
-    if w <= 4.0 || h <= 4.0 {
+    if bmp.width <= 4 || bmp.height <= 4 {
         return None;
     }
-    let rx0 = (w * 0.16).round() as u32;
-    let ry0 = (h * 0.16).round() as u32;
-    let rx1 = ((w * 0.84).round() as u32).min(bmp.width);
-    let ry1 = ((h * 0.84).round() as u32).min(bmp.height);
-    for y in ry0..ry1 {
-        for x in rx0..rx1 {
-            let idx = (y as usize * bmp.width as usize + x as usize) * 4;
-            bmp.data[idx..idx + 4].copy_from_slice(&[0xE6, 0xE6, 0xE6, 0xFF]);
-        }
+    // Composite `Crate.swf#13` frame 10 (`crates/unlabeled_target.png`, 50x50 charcoal concentric
+    // rings) directly centered over `crates/crate.png`'s dark beveled metal crate background so
+    // Shield crates match the exact dark-metal aesthetic of all 8 original `Crate.swf` frames.
+    if let Some(stencil) = target_stencil {
+        let ox = ((bmp.width as i32) - (stencil.image.width as i32)) / 2;
+        let oy = ((bmp.height as i32) - (stencil.image.height as i32)) / 2;
+        blit_straight_nearest(&mut bmp, &stencil.image, ox, oy);
+        return Some(Sprite::new(bmp, base.offset));
     }
 
+    // Fallback when a custom skin pack omits `unlabeled_target.png`: draw `#333333` concentric
+    // stencil rings directly onto `crate.png` without overwriting its dark-metal gradient.
+    let w = bmp.width as f32;
+    let h = bmp.height as f32;
     let cx = w * 0.5;
     let cy = h * 0.5;
-    let outer_r = w * 0.25;
-    let outer_half_w = (w * 0.04).max(2.0) * 0.5;
-    let inner_r = w * 0.14;
-    let inner_half_w = (w * 0.03).max(1.5) * 0.5;
-
-    let fill_col = Rgba {
-        r: 0x1A,
-        g: 0x82,
-        b: 0xFF,
-        a: 0x4D,
-    };
-    let rim_col = Rgba {
-        r: 0x1A,
-        g: 0x53,
-        b: 0xFF,
+    let outer_r = w * 0.24;
+    let ring_half_w = (w * 0.038).max(1.4) * 0.5;
+    let mid_r = w * 0.145;
+    let dot_r = w * 0.058;
+    let stencil_col = Rgba {
+        r: 0x33,
+        g: 0x33,
+        b: 0x33,
         a: 0xFF,
     };
-    let wave_col = Rgba::WHITE;
 
     for y in 0..bmp.height {
         for x in 0..bmp.width {
             let dist = (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy);
-            let idx = (y as usize * bmp.width as usize + x as usize) * 4;
-            let px = &mut bmp.data[idx..idx + 4];
-
-            let fill_cov = (outer_r + 0.5 - dist).clamp(0.0, 1.0);
-            if fill_cov > 0.0 {
-                let c = fill_col.scale_alpha(fill_cov);
-                blend_straight_pixel(px, c.r, c.g, c.b, c.a);
-            }
-            let rim_cov = (outer_half_w + 0.5 - (dist - outer_r).abs()).clamp(0.0, 1.0);
-            if rim_cov > 0.0 {
-                let c = rim_col.scale_alpha(rim_cov);
-                blend_straight_pixel(px, c.r, c.g, c.b, c.a);
-            }
-            let inner_cov = (inner_half_w + 0.5 - (dist - inner_r).abs()).clamp(0.0, 1.0);
-            if inner_cov > 0.0 {
-                let c = wave_col.scale_alpha(inner_cov);
-                blend_straight_pixel(px, c.r, c.g, c.b, c.a);
+            let cov = (ring_half_w + 0.5 - (dist - outer_r).abs())
+                .max(ring_half_w + 0.5 - (dist - mid_r).abs())
+                .max(dot_r + 0.5 - dist)
+                .clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let idx = (y as usize * bmp.width as usize + x as usize) * 4;
+                let c = stencil_col.scale_alpha(cov);
+                blend_straight_pixel(&mut bmp.data[idx..idx + 4], c.r, c.g, c.b, c.a);
             }
         }
     }

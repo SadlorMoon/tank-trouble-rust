@@ -1,3 +1,5 @@
+/* @ts-self-types="./tank_web.d.ts" */
+
 export class BenchApp {
     __destroy_into_raw() {
         const ptr = this.__wbg_ptr;
