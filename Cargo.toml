@@ -9,6 +9,8 @@ members = [
     "crates/tank_wasm",
     "crates/tank_sim_wasm",
     "crates/tank_arena",
+    "crates/tank_client",
+    "crates/tank_web",
 ]
 resolver = "2"
 

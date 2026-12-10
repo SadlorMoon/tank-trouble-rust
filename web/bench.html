@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="color-scheme" content="light only" />
+  <title>T6.0 Rust WebCanvas2D 最忙场面压测</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #e6ebf2;
+      touch-action: manipulation;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+    }
+    #stage {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      width: 100dvw;
+      height: 100dvh;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" aria-label="T6.0 Rust WebCanvas2D Benchmark Stage"></canvas>
+
+  <script type="module">
+    function showBootError(err) {
+      console.error('[T6.0 bench boot error]', err);
+      let banner = document.getElementById('__tank_rust_panic_banner__');
+      if (!banner) {
+        banner = document.createElement('div');
+        banner.id = '__tank_rust_panic_banner__';
+        document.body.appendChild(banner);
+      }
+      banner.style.cssText =
+        'position:fixed;top:0;left:0;right:0;z-index:2147483647;' +
+        'background:rgba(185,28,28,0.96);color:#fff;padding:12px 16px;' +
+        'font:600 13px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace;' +
+        'white-space:pre-wrap;word-break:break-word;border-bottom:2px solid #fca5a5;';
+      banner.textContent = 'T6.0 压测启动出错（详情见控制台）：\n' + String(err?.stack || err);
+    }
+
+    window.addEventListener('error', (e) => showBootError(e.error || e.message));
+    window.addEventListener('unhandledrejection', (e) => showBootError(e.reason));
+
+    async function copyTextWithFallback(text) {
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(text);
+          return true;
+        }
+      } catch (_) {}
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      let ok = false;
+      try {
+        ok = document.execCommand('copy');
+      } catch (_) {}
+      document.body.removeChild(ta);
+      return ok;
+    }
+
+    async function resolveSkinBase(samplePath) {
+      const candidates = [
+        '/assets/skins/4399_original',
+        '/assets/skins',
+        '../local_assets/skins/4399_original',
+      ];
+      if (!samplePath) return candidates[0];
+      for (const base of candidates) {
+        try {
+          const res = await fetch(`${base}/${samplePath}`, { cache: 'no-cache' });
+          if (res.ok) return base;
+        } catch (_) {}
+      }
+      return candidates[0];
+    }
+
+    async function boot() {
+      const mod = await import('./pkg/tank_web.js');
+      const init = mod.default;
+      const { BenchApp } = mod;
+
+      const wasmUrl = new URL('./pkg/tank_web_bg.wasm', import.meta.url);
+      const wasmRes = await fetch(wasmUrl);
+      if (!wasmRes.ok) {
+        throw new Error(`加载 WASM 失败 (${wasmUrl.pathname}): HTTP ${wasmRes.status}`);
+      }
+      const wasmBuf = await wasmRes.arrayBuffer();
+      const wasmBytes = wasmBuf.byteLength >>> 0;
+
+      try {
+        await init({ module_or_path: wasmBuf });
+      } catch (_) {
+        await init(wasmBuf);
+      }
+
+      const canvas = document.getElementById('stage');
+      const app = new BenchApp('stage');
+
+      const params = new URLSearchParams(window.location.search);
+      const qDpr = Number(params.get('dpr'));
+      if (Number.isFinite(qDpr) && qDpr >= 1.0) {
+        app.set_max_dpr(qDpr);
+      }
+
+      let paths = [];
+      try {
+        paths = JSON.parse(app.skin_asset_paths_json());
+      } catch (_) {}
+
+      let skinBytes = 0;
+      if (Array.isArray(paths) && paths.length > 0 && params.get('noskins') !== '1') {
+        const base = await resolveSkinBase(paths[0]);
+        await Promise.allSettled(
+          paths.map(async (relPath) => {
+            const res = await fetch(`${base}/${relPath}`);
+            if (!res.ok) return;
+            const buf = await res.arrayBuffer();
+            const u8 = new Uint8Array(buf);
+            skinBytes += u8.byteLength;
+            app.add_skin_asset(relPath, u8);
+          })
+        );
+        app.apply_skin_pack();
+      }
+      app.set_wasm_bytes(wasmBytes, skinBytes >>> 0);
+
+      window.__T6_BENCH__ = () => JSON.parse(app.report_json());
+      window.__T6_BENCH_APP__ = app;
+
+      async function copyBenchReport() {
+        const json = app.report_json();
+        await copyTextWithFallback(json);
+        app.mark_copied();
+        console.info('[T6.0 report_json]\n' + json);
+      }
+
+      window.addEventListener('keydown', (e) => {
+        if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+        const k = (e.key || '').toLowerCase();
+        if (k === 'd') {
+          app.toggle_dpr_cap();
+        } else if (k === 'r') {
+          app.reset_stats();
+        } else if (k === 'c') {
+          copyBenchReport();
+        }
+      });
+
+      canvas.addEventListener('click', (e) => {
+        const rect = canvas.getBoundingClientRect();
+        const cssX = e.clientX - rect.left;
+        const cssY = e.clientY - rect.top;
+        const action = app.handle_canvas_tap(cssX, cssY);
+        if (action === 'copy') {
+          copyBenchReport();
+        }
+      });
+
+      let rafId = 0;
+      function tickFrame(nowMs) {
+        if (document.hidden) {
+          rafId = 0;
+          app.on_visibility_hidden();
+          return;
+        }
+        const cssW = canvas.clientWidth || window.innerWidth || 960;
+        const cssH = canvas.clientHeight || window.innerHeight || 640;
+        const rawDpr = window.devicePixelRatio || 1;
+        app.frame(nowMs, cssW, cssH, rawDpr);
+        rafId = window.requestAnimationFrame(tickFrame);
+      }
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+          if (rafId !== 0) {
+            window.cancelAnimationFrame(rafId);
+            rafId = 0;
+          }
+          app.on_visibility_hidden();
+        } else if (rafId === 0) {
+          app.on_visibility_hidden();
+          rafId = window.requestAnimationFrame(tickFrame);
+        }
+      });
+
+      rafId = window.requestAnimationFrame(tickFrame);
+    }
+
+    boot().catch(showBootError);
+  </script>
+</body>
+</html>
