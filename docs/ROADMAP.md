@@ -57,9 +57,9 @@
 | T3 | 联机接入：给联机开放和 SDK 一样的接口 | 猫猫 | **已完成**（main@4808e66，sdk-blackbox@f8a86c1） |
 | T4 | 队友通信 + 人机混队信号 | 猫猫 | **已完成（后端/SDK/回放）**（main@4808e66；网页显示与人类发送待拍板，见“五”） |
 | T5 | 天梯 / 正式比赛 | — | 远期 |
-| T6.0 | 性能试验（电脑 + 手机；不合格就停下等用户） | 猫猫 + **用户手机实测** | **已完成**（本机 `i5-10210U` 2.8K `2.53～2.97ms` + Redmi K50 真机横屏 120Hz 连续 5m42s `120.1 FPS / 4.47ms`、原生 2K `3098×1113` `119.6 FPS / 4.70ms` 达标；iOS/macOS Safari 没测） |
+| T6.0 | 性能试验（电脑 + 手机；不合格就停下等用户） | 猫猫 + **用户手机实测** | **已完成**（main@2a7afb3，本机 `i5-10210U` 2.8K `2.53～2.97ms` + Redmi K50 真机横屏 120Hz 连续 5m42s `120.1 FPS / 4.47ms`、原生 2K `3098×1113` `119.6 FPS / 4.70ms` 达标；iOS/macOS Safari 没测） |
 | T6.1 | 盘点（= 验收清单）+ 同步 DECISIONS | 猫猫 | **已完成**（main@dcb9c52，`docs/frontend_inventory.md` + `DECISIONS.md` 已同步） |
-| T6.2 | 画图接口 + 网页壳骨架：能打完一局单机，用户试手感 | 猫猫 | **待执行** |
+| T6.2 | 画图接口 + 网页壳骨架：能打完一局单机，用户试手感 | 猫猫 + **用户试手感** | **已完成（待用户电脑试手感）**（`/play.html` 零手写业务 JS 独立入口已跑通浅色 4399 主菜单 → 单机对 Laika / 本地 2P/3P → 打完一局自动进第 2 局 + 多场景 `render_png`） |
 | T6.3 | 补齐战斗画面与菜单（含 main 上后加的功能） | 猫猫 | **待执行** |
 | T6.4 | 触屏操作与手机界面适配，用户在手机上试玩 | 猫猫 | **待执行** |
 | T6.5 | 联机界面（含 T0.5、T4 消息收发） | 猫猫 | **待执行** |
@@ -448,6 +448,10 @@
        - **Android Chrome 158 补充诊断**：未合批基线在 120Hz VSync 下 5 分钟均值 `89.69 FPS`（`draw_avg = 5.61 ms`），原生 2K 为 `95.53 FPS`（`draw_avg = 5.40 ms`）；二次复测时 MIUI `mTpidleApps` 将 `com.android.chrome` 的 `requestAnimationFrame`（含 `about:blank` 空白页）限频在 60Hz VSync（`59.6～59.9 FPS`，`draw_avg = 7.54～7.81 ms <= 8.0 ms`）。
      - **前端产物体积**：`web/pkg/tank_web_bg.wasm` 原始 **`802.2 KB`（`802,194 B`）** / `gzip -9` **`305.5 KB`（`305,460 B`）**；`tank_web.js` **`23.7 KB`**（gzip **`5.3 KB`**）；`bench.html` **`7.1 KB`**（gzip **`2.7 KB`**）——三件套合计 gzip 仅 **`313.4 KB`（`0.30 MB`）**（另 75 张 4399 原版贴图共 `982.6 KB`）。
      - **已测 / 没测**：已测全工作区 12 个 crate **258 项单测全过（`-D warnings` 0 警告）**、`render_png` 离线 `1384×960` PNG 自查通过、`tools/e2e_smoke.py` 冒烟通过、Windows PC 浏览器 + Redmi K50 真机 120Hz 连续 5 分 42 秒与原生 2K 压测通过；**没测**：iOS Safari 真机、macOS Safari 真机，以及 `tank_desktop.exe` 独立窗口打开 `/bench.html` 读数。T6.0 达标结项，下一步按顺序进入 **T6.2**。
+6. **T6.2 网页壳骨架与单机对局手感交付（2026-12-10，请用户在电脑浏览器打开 `/play.html` 试手感）**：
+   - **落地内容**：在 `crates/tank_client` 新增 `mouse.rs`（原版 4399 经典 360° 瞬转与新版 120px 智能倒车双鼠标模式 + 60px 拴绳准星，严格仅绑本地真人槽）、`session.rs`（严格 40ms 定步长消费 `Keyboard`/`MouseController` 输入队列、单人 `WASD+Space/Q` 与 `方向键+M` 双键区 9 连点合并、Laika `visible_for(None)` 公平视野决策、沙盒试枪 `1~8/9/0/C` 与乱斗刷箱、`Frozen` 结算期 `RenderSnapshot` 胜负推导、跨局自动封存 `.ttrep` v2 `RoundRecorder`）与 `ui.rs`（`2af1767` 浅色 4399 右侧 9 钮快捷栏、居中 `760×540` 4-Tab 悬浮主菜单、开局 59-tick 出生定位名牌、顶部胜负/平局横幅）；扩充 `examples/render_png.rs` 支持 `--scene <busy|menu|duel|victory>` 四场景自查出图；在 `crates/tank_web/src/play_shell.rs` + `web/play.html` 提供零手写业务 JS（仅 2 行 ES 模块加载）的新前端并存入口 `/play.html`（纯 Rust 绑定键鼠/`blur`/`visibilitychange` 停帧与异步加载 75 张原版贴图，预置透明锚定 `#tank-ime-input`）。
+   - **当前产物体积**：`web/pkg/tank_web_bg.wasm` 原始 **`1,040.8 KB`（`1,040,810 B`）** / `gzip -9` **`395.9 KB`（`395,892 B`）**；`tank_web.js` **`36.5 KB`**（gzip **`7.3 KB`**）；`play.html` **`1.35 KB`**（gzip **`0.67 KB`**）——三件套合计 gzip **`403.9 KB`（`0.39 MB`）**。
+   - **已测 / 没测**：已测全工作区 **268 项单测全过（`-D warnings` 0 警告，含单人双键区 9 连点、Esc 开关菜单防幽灵移动、完整打完第 1 局进第 2 局及 `.ttrep` v2 逐帧无损复盘单测）**、`render_png` 导出 `menu / duel / victory` 三张 `1384×960` PNG 自查通过、`tools/e2e_smoke.py` 通过、本机浏览器实机访问 `http://127.0.0.1:18080/play.html` 跑通「主菜单 → 单机挑战 Laika → 双键区与经典鼠标开火 → 第 1 局胜负横幅 → 自动进第 2 局比分累加 → Esc 暂停恢复」（0 控制台错误、0 Panic）；**没测**：真人玩家主观手感体验（待用户在电脑上亲自试玩反馈）、`T6.3~T6.6` 尚未接入的 2～8 人自由组队 UI / 联机大厅 UI / Web Audio 发声 / 回放播放器 UI / 手机触屏摇杆。
 
 ## 更新记录
 

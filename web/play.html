@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="color-scheme" content="light only" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>4399 坦克动荡 · 纯 Rust 版</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #ffffff;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+    }
+    #tank-play-canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      width: 100dvw;
+      height: 100dvh;
+    }
+    #tank-ime-input {
+      position: fixed;
+      left: -9999px;
+      top: 0;
+      width: 1px;
+      height: 1px;
+      opacity: 0;
+      pointer-events: none;
+      border: 0;
+      padding: 0;
+      margin: 0;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="tank-play-canvas" aria-label="4399 坦克动荡纯 Rust 舞台"></canvas>
+  <input id="tank-ime-input" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-hidden="true" />
+  <script type="module">
+    import init, { boot_play_shell } from "./pkg/tank_web.js";
+    init().then(() => boot_play_shell("tank-play-canvas"));
+  </script>
+</body>
+</html>

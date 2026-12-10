@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录（p2）
 
 > 对话 ID：`6cb9daeb-737e-4690-8066-ec796cfd7be8`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399_p2.jsonl`（共 738 条步骤事件）
-> 完整无截断渲染：15 轮用户输入，53 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399_p2.jsonl`（共 851 条步骤事件）
+> 完整无截断渲染：16 轮用户输入，65 条助手回复
 > 历史 Part 1 归档：`docs/CONVERSATION_PURE_4399.md`（`229e06ff`，只读封存）
 
 ---
@@ -586,3 +586,71 @@ Redmi K50 真机（`[LAN_IP]:5555`）因编译期间闲置超过系统息屏超�
 ### Assistant #53 (2026-12-10T03:44:22Z)
 
 真机 120Hz 8 玩家多道具压测已验证通过：在 Redmi K50 横屏 120Hz 下（Via / 系统 WebView），`2.0x` DPR 连续跑满 5 分 42 秒保持 `120.1 FPS`（滚动 `121.2 FPS`，`Draw avg 4.47ms / P95 5.80ms / max 7.20ms`），原生 2K `3.50x` DPR（`3098×1113`）同样稳定 `119.6～120.1 FPS`（`Draw avg 4.70ms / P95 6.20ms / max 7.30ms`，全程 0 掉帧）。接下来将实测数据写入 [ROADMAP.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/ROADMAP.md)、同步 Part 2 对话记录并推送。
+
+### Assistant #54 (2026-12-10T03:46:01Z)
+
+### 1. 改了什么（`main@2a7afb3`）
+- 在 [vfx.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/vfx.rs) 与 [render.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/render.rs) 完成胎印 6 档合批与跨插值帧复用、烟云 20 档透明度分桶、火花/破片同色合批、普通子弹 4×4 超采样 `48×48` 精灵预烘焙，以及 8 辆车头顶中文名牌各自独立离屏层缓存（`slot 16..=23`）。
+- 在 [canvas2d_painter.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_web/src/canvas2d_painter.rs)、[lib.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_web/src/lib.rs) 与 [bench.html](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/bench.html) 改为精灵表 O(1) 数组直查、离屏层贴回免 `save/restore`、遥测面板 15 帧节流缓存（`slot 200`）与网页常亮锁，重新打包 [tank_web_bg.wasm](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/pkg/tank_web_bg.wasm)（原始 `802.2 KB`，`gzip -9` **`305.5 KB`**）。
+- 将 T6.0 电脑 + 真机 120Hz 实测数据写入 [ROADMAP.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/ROADMAP.md) 并标记 **T6.0 已完成**，同步 Part 2 对话归档后推送到 `origin/main`。
+
+### 2. 测了什么和没测什么
+- **已测**：
+  - **Redmi K50 真机横屏 120Hz（`[LAN_IP]:5555`，天玑 8100，日常均衡频点限制下锁系统全局 120Hz，8 车 + ~40 弹体 + 360 烟云 + 火花/雷/激光/死光/护盾/蛮牛）**：
+    - Via / 系统 WebView `2.0x` DPR（`1770×636`）连续跑满 **5 分 42 秒**：`1m 114.3 → 5m 120.1 FPS`（滚动 **`121.2 FPS`**），`Draw avg 4.47 ms / P50 4.30 ms / P95 5.80 ms / P99 6.60 ms / max 7.20 ms`，温度 `29.8°C → 33.2°C` 无热降频（实拍图：[t6_0_android_120hz_via_5min.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/t6_0_android_120hz_via_5min.png)）。
+    - Via / 系统 WebView **原生 2K 满倍率 `3.50x` DPR（`3098×1113`）** 26 秒：**`119.6 FPS`**（1m 均值 `120.1 FPS`），`Draw avg 4.70 ms / P50 4.50 ms / P95 6.20 ms / max 7.30 ms`，`draw>16.7ms` 与 `dt>25ms` 均为 `0`（实拍图：[t6_0_android_120hz_via_3.5x.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/t6_0_android_120hz_via_3.5x.png)）。
+    - Android Chrome 158 诊断：未合批旧包在 120Hz 下为 `89.7～95.5 FPS`（`5.4～5.6 ms`）；二次复测时 MIUI `mTpidleApps` 将 Chrome（含 `about:blank` 空页）`rAF` 锁在 60Hz VSync（`59.6～59.9 FPS`，`draw_avg 7.54～7.81 ms <= 8.0 ms`，截图：[t6_0_android_120hz_optimized.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/t6_0_android_120hz_optimized.png)）。
+  - **本机 PC 与单测**：`RUSTFLAGS="-D warnings" cargo test --workspace --all-targets` **258 项全过（0 警告）**；离线 PNG 自查图 [t6_0_busy_120hz_batch_1384x960.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/t6_0_busy_120hz_batch_1384x960.png) 与 PC 浏览器 `2880×1620`（`draw_avg 2.97 ms`，宿主校验图 [final_step_108.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/browser_evidence/df986fb3-5570-47d5-9740-09ed061228d1/final_step_108.png)）核验通过。
+  - **复现方法**：本机 `18080` 服务仍在后台运行，电脑访问 `http://127.0.0.1:18080/bench.html` 或局域网设备访问 `http://[LAN_IP]:18080/bench.html` 即可查看。
+- **没测**：iOS Safari 真机、macOS Safari 真机，以及独立打开 `tank_desktop.exe` 窗口跑 `/bench.html` 的读数。
+
+### 3. 需要拍板的事
+- T6.0 与 T6.1 均已达标落盘，是否直接按 [ROADMAP.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/ROADMAP.md) 顺序用多个 `Carbon High` 子代理并行开工 **T6.2（网页壳骨架：主菜单 → 单机对 Laika → 打完一局，供你试手感）**？
+
+## User #16 (2026-12-10T03:47:49Z)
+
+开工
+
+### Assistant #55 (2026-12-10T03:51:10Z)
+
+已完成 `DECISIONS.md`、`frontend_inventory.md` 与 `main@2af1767` 原版菜单/手感基线核对。现在并行启动三个 `Carbon High` 编码子代理，按无交集文件分工同步推进 **T6.2**：① 单机对局循环、40ms 定步长输入队列消费与 4399 经典鼠标控制；② 浅色 4399 右侧 9 钮快捷栏、4-Tab 悬浮主菜单、胜负横幅与多场景 PNG 自查工具；③ 零手写业务 JS 的 `/play.html` 纯 Rust 网页壳。
+
+### Assistant #56 (2026-12-10T03:53:35Z)
+
+三个 `Carbon High` 子代理已并行开工推进 **T6.2**（分别负责 `mouse.rs + session.rs`、`ui.rs + render_png.rs`、`play_shell.rs + web/play.html`），等待三路完成后统一做代码审核、测试编译与浏览器实机试玩验收。
+
+### Assistant #57 (2026-12-10T04:03:40Z)
+
+已完成对 `play_shell.rs` 与 `web/play.html` 的代码审核（`web/play.html` 仅含 2 行 WASM 模块加载调用、手写业务 JS 为 0 行，贴图加载完成即释放临时回调无内存滞留），继续等待其余两路 `tank_client` 编码子代理完成。
+
+### Assistant #58 (2026-12-10T04:04:46Z)
+
+已审核完 `mouse.rs` 与 `session.rs`（40ms 定步长输入消费、1P 双键区合并 + 9 连点不丢枪、Laika `visible_for(None)` 公平视野与 `.ttrep` v2 逐帧复盘一致性均核对无误），等待第 3 路 `ui.rs` 菜单与 PNG 自查工具子代理完成。
+
+### Assistant #59 (2026-12-10T04:12:43Z)
+
+三路 `Carbon High` 编码子代理已全部完成各自无交集文件。接下来对 `ui.rs` 与 `render_png.rs` 做代码级审核，随后运行全工作区零警告测试并重新打包 `tank_web` WASM。
+
+### Assistant #60 (2026-12-10T04:13:41Z)
+
+三路新增代码已全部完成代码审核（并将 `Frozen` 结算期胜负推导优先绑定至 `RenderSnapshot` 以对齐防返工约束 ③），正在以 `-D warnings` 零警告标准编译并打包 T6.2 WASM 包，待完成后即交由 `Neon High` 测试子代理跑全量单测、多场景 PNG 自查与浏览器实机试玩验收。
+
+### Assistant #61 (2026-12-10T04:13:50Z)
+
+T6.2 三路代码一次性零警告编译打包通过（[tank_web_bg.wasm](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/pkg/tank_web_bg.wasm) 原始 `1,040,810` B，[play.html](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/play.html) `1,351` B）。现在并行派两个 `Neon High` 测试子代理分别跑全工作区单测 + 3 张 PNG 多场景自查 + `e2e_smoke.py`，以及在浏览器实机跑通 `/play.html`「主菜单 → 单机对 Laika → 打完一局进入第 2 局」。
+
+### Assistant #62 (2026-12-10T04:14:27Z)
+
+两路 `Neon High` 测试子代理正在并行执行（一路跑全量工作区单测、三场景 PNG 自查与 `e2e_smoke.py`，另一路在浏览器实机跑通 `/play.html` 主菜单 → 对战 Laika → 结算进入第 2 局），等待测试结果返回。
+
+### Assistant #63 (2026-12-10T04:18:02Z)
+
+三张离线自查 PNG（主菜单 [t6_2_menu_1384x960.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/t6_2_menu_1384x960.png)、1v1 激战准星 [t6_2_duel_1384x960.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/t6_2_duel_1384x960.png)、胜负横幅与得分庆祝烟雾 [t6_2_victory_1384x960.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/t6_2_victory_1384x960.png)）及 `e2e_smoke.py` 均已通过；同时修复了单测中近墙直行自爆截断连发计数的问题，等待单测复跑与浏览器实机测试子代理返回。
+
+### Assistant #64 (2026-12-10T04:18:50Z)
+
+全工作区 **268 项单测全部通过（0 失败、0 警告）**，等待浏览器实机测试子代理返回 `/play.html` 完整对局实测结果与宿主校验截图。
+
+### Assistant #65 (2026-12-10T04:24:29Z)
+
+浏览器实机验收已通过（宿主校验截图 [final_step_104.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/browser_evidence/94fbf83a-5ea5-47c4-a22f-798dfbed5339/final_step_104.png)：0 控制台错误、0 Panic，跑通浅色主菜单 → 单机挑战 Laika → 双键区与经典鼠标开火 → 第 1 局胜负横幅 → 自动进第 2 局比分累加 `0 : 1` → `Esc` 呼出/收起菜单）。接下来顺手把贴图首选路径对齐到 `/assets/skins` 免去一次探测往返，更新 [ROADMAP.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/ROADMAP.md)、同步 Part 2 对话归档并推送。

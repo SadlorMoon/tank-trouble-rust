@@ -1,17 +1,21 @@
 //! Offline CLI headless PNG self-inspection tool (`TinySkiaPainter: Painter`).
 //!
-//! Renders `BusyBenchHarness` (8 tanks, 4 teams, full 4399 skin compositing + pre-baked VFX +
-//! bottom score HUD + overhead Chinese nameplates) to a high-DPI PNG image using `tiny-skia`
-//! and `ttf-parser`.
+//! Renders four deterministic Pure-4399 inspection scenes to high-DPI PNG images using
+//! `tiny-skia` and `ttf-parser`:
+//! - `busy` (default): T6.0 8-tank 4-team full VFX + HUD + overhead Chinese nameplates benchmark.
+//! - `menu`: Light-4399 4-Tab floating modal (`Tab 1: 原版 1v1`) + right 9-button quick rail + 1v1 stage.
+//! - `duel`: `1P vs Laika` mid-combat with Classic 4399 mouse crosshair & 60px-tethered scope circle.
+//! - `victory`: `1P vs Laika` `RoundPhase::Frozen` centered victory banner + bottom HUD score smoke.
 //!
 //! Usage:
 //!   cargo run -p tank_client --example render_png -- [options]
 //!
 //! Options:
-//!   --out <path>       Output PNG path (default: target/busy_scene_4399.png)
+//!   --scene <kind>     Scene to render: busy | menu | duel | victory (default: busy)
+//!   --out <path>       Output PNG path (default: target/<scene>_scene_4399.png)
 //!   --width <u32>      Backing image width in pixels (default: 1384)
 //!   --height <u32>     Backing image height in pixels (default: 960)
-//!   --ticks <u32>      Additional 25 Hz ticks to advance after warmup (default: 60)
+//!   --ticks <u32>      Additional 25 Hz ticks to advance (default: 60)
 //!   --alpha <f32>      Sub-tick interpolation alpha in 0.0..=1.0 (default: 0.5)
 //!   --skin-dir <path>  Override skin directory (default: auto-detect local_assets/skins/4399_original)
 //!   --no-skin          Disable PNG skin pack to inspect pure vector fallback rendering
@@ -28,14 +32,60 @@ use tank_client::painter::{
     Affine2d, BitmapRgba, GradientStop, LayerKey, LineCapStyle, LineJoinStyle, Painter, PathCmd,
     Rgba, SpriteId, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
 };
-use tank_client::{BusyBenchHarness, RawAssetPack};
+use tank_client::render::{arena_origin, arena_view};
+use tank_client::{
+    BusyBenchHarness, BusyFrameCounts, ClientApp, MouseMode, RawAssetPack,
+};
+use tank_core::{RenderSnapshot, RoundPhase};
 use tiny_skia::{
     BlendMode, Color, ColorU8, FillRule, FilterQuality, LineCap, LineJoin, LinearGradient, Mask,
     Paint, Path as SkiaPath, PathBuilder, Pixmap, PixmapPaint, Point, Rect, SpreadMode, Stroke,
     Transform,
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SceneKind {
+    #[default]
+    Busy,
+    Menu,
+    Duel,
+    Victory,
+}
+
+impl SceneKind {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "busy" => Ok(Self::Busy),
+            "menu" => Ok(Self::Menu),
+            "duel" => Ok(Self::Duel),
+            "victory" => Ok(Self::Victory),
+            other => Err(format!(
+                "invalid --scene '{other}' (expected: busy | menu | duel | victory)"
+            )),
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Busy => "busy",
+            Self::Menu => "menu",
+            Self::Duel => "duel",
+            Self::Victory => "victory",
+        }
+    }
+
+    const fn default_out_path(self) -> &'static str {
+        match self {
+            Self::Busy => "target/busy_scene_4399.png",
+            Self::Menu => "target/menu_scene_4399.png",
+            Self::Duel => "target/duel_scene_4399.png",
+            Self::Victory => "target/victory_scene_4399.png",
+        }
+    }
+}
+
 struct CliArgs {
+    scene: SceneKind,
     out_path: PathBuf,
     width: u32,
     height: u32,
@@ -47,12 +97,13 @@ struct CliArgs {
 
 fn print_usage() {
     eprintln!(
-        "Usage: render_png [--out <path>] [--width <u32>] [--height <u32>] [--ticks <u32>] [--alpha <f32>] [--skin-dir <path>] [--no-skin]"
+        "Usage: render_png [--scene <busy|menu|duel|victory>] [--out <path>] [--width <u32>] [--height <u32>] [--ticks <u32>] [--alpha <f32>] [--skin-dir <path>] [--no-skin]"
     );
 }
 
 fn parse_cli_args() -> Result<CliArgs, String> {
-    let mut out_path = PathBuf::from("target/busy_scene_4399.png");
+    let mut scene = SceneKind::Busy;
+    let mut explicit_out: Option<PathBuf> = None;
     let mut width = 1384u32;
     let mut height = 960u32;
     let mut ticks = 60u32;
@@ -62,14 +113,24 @@ fn parse_cli_args() -> Result<CliArgs, String> {
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
+        if let Some(val) = arg.strip_prefix("--scene=") {
+            scene = SceneKind::parse(val)?;
+            continue;
+        }
         match arg.as_str() {
             "-h" | "--help" => {
                 print_usage();
                 std::process::exit(0);
             }
+            "--scene" => {
+                let val = args
+                    .next()
+                    .ok_or("--scene requires one of: busy | menu | duel | victory")?;
+                scene = SceneKind::parse(&val)?;
+            }
             "--out" => {
                 let val = args.next().ok_or("--out requires a path value")?;
-                out_path = PathBuf::from(val);
+                explicit_out = Some(PathBuf::from(val));
             }
             "--width" => {
                 let val = args.next().ok_or("--width requires a u32 value")?;
@@ -111,7 +172,10 @@ fn parse_cli_args() -> Result<CliArgs, String> {
         }
     }
 
+    let out_path = explicit_out.unwrap_or_else(|| PathBuf::from(scene.default_out_path()));
+
     Ok(CliArgs {
+        scene,
         out_path,
         width,
         height,
@@ -1116,11 +1180,196 @@ fn ascii_5x7_bitmap(ch: char) -> Option<[u8; 7]> {
         'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
         'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
         '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
         ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
         '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
         '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+        '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
+        ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+        '~' => [0b00000, 0b00000, 0b01101, 0b10010, 0b00000, 0b00000, 0b00000],
+        '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
         _ => return None,
     })
+}
+
+fn world_to_css(viewport: Viewport, snapshot: &RenderSnapshot, wx: f64, wy: f64) -> (f32, f32) {
+    let origin = arena_origin(snapshot);
+    let arena_xf = arena_view(snapshot, origin);
+    let (stage_x, stage_y) = arena_xf.apply((wx + origin.x) as f32, (wy + origin.y) as f32);
+    let (bx, by) = viewport.stage_to_backing().apply(stage_x, stage_y);
+    let inv_dpr = 1.0 / viewport.dpr.max(1e-4);
+    (bx * inv_dpr, by * inv_dpr)
+}
+
+fn compute_duel_aim_css(viewport: Viewport, snapshot: &RenderSnapshot, tick: u32) -> (f32, f32) {
+    let (gw, gh) = snapshot.dimensions();
+    let scale = snapshot.scale().max(1.0);
+    let maze_w = f64::from(gw) * scale;
+    let maze_h = f64::from(gh) * scale;
+    let center_x = 0.5 * maze_w;
+    let center_y = 0.5 * maze_h;
+
+    let tanks = snapshot.tanks();
+    let Some(p0) = tanks.first() else {
+        return world_to_css(viewport, snapshot, center_x, center_y);
+    };
+    let p0_pos = p0.pose.position;
+    let target_pos = tanks
+        .get(1)
+        .filter(|t| t.alive)
+        .map_or_else(|| (center_x, center_y), |t| (t.pose.position.x, t.pose.position.y));
+
+    let raw_dx = target_pos.0 - p0_pos.x;
+    let raw_dy = target_pos.1 - p0_pos.y;
+    let raw_len = raw_dx.hypot(raw_dy);
+    let (ux, uy) = if raw_len > 1e-3 {
+        (raw_dx / raw_len, raw_dy / raw_len)
+    } else {
+        (1.0, 0.0)
+    };
+
+    // Weave angle keeps P1 maneuvering smoothly while holding cursor >60px out to showcase
+    // both the classic 4399 crosshair and the 60px-tethered scope circle inside the maze.
+    let weave = 0.38 * (f64::from(tick) * 0.14).sin();
+    let (sw, cw) = weave.sin_cos();
+    let dir_x = ux * cw - uy * sw;
+    let dir_y = ux * sw + uy * cw;
+
+    let margin = 22.0_f64;
+    let max_x = (maze_w - margin).max(margin);
+    let max_y = (maze_h - margin).max(margin);
+    let mut aim_x = (p0_pos.x + dir_x * 138.0).clamp(margin, max_x);
+    let mut aim_y = (p0_pos.y + dir_y * 138.0).clamp(margin, max_y);
+
+    // If clamping near a border pulled the cursor inside the 60px tether, aim toward maze center.
+    if (aim_x - p0_pos.x).hypot(aim_y - p0_pos.y) < 92.0 {
+        let cdx = center_x - p0_pos.x;
+        let cdy = center_y - p0_pos.y;
+        let clen = cdx.hypot(cdy).max(1e-3);
+        aim_x = (p0_pos.x + (cdx / clen) * 132.0).clamp(margin, max_x);
+        aim_y = (p0_pos.y + (cdy / clen) * 132.0).clamp(margin, max_y);
+    }
+
+    world_to_css(viewport, snapshot, aim_x, aim_y)
+}
+
+fn render_busy_scene(
+    pack: Option<&RawAssetPack>,
+    painter: &mut TinySkiaPainter,
+    viewport: Viewport,
+    ticks: u32,
+    alpha: f32,
+) -> (u64, BusyFrameCounts) {
+    let mut harness = BusyBenchHarness::new(pack);
+    for _ in 0..ticks {
+        harness.step_25hz();
+    }
+    // Render one warm frame to populate cached layers (maze slot 0 & HUD slot 1), then render final frame.
+    let _ = harness.render_frame(painter, viewport, alpha);
+    let counts = harness.render_frame(painter, viewport, alpha);
+    (harness.tick(), counts)
+}
+
+fn render_menu_scene(
+    pack: Option<&RawAssetPack>,
+    painter: &mut TinySkiaPainter,
+    viewport: Viewport,
+) -> (u64, BusyFrameCounts) {
+    let mut app = ClientApp::new(0x4399, pack);
+    let _ = app.render_frame(painter, viewport, None);
+    let counts = app.render_frame(painter, viewport, None);
+    (app.session().snapshot().tick(), counts)
+}
+
+fn render_duel_scene(
+    pack: Option<&RawAssetPack>,
+    painter: &mut TinySkiaPainter,
+    viewport: Viewport,
+    ticks: u32,
+    alpha: f32,
+) -> (u64, BusyFrameCounts) {
+    let mut app = ClientApp::new(0x4399, pack);
+    app.start_selected_duel();
+    app.session_mut().mouse_mut().set_mode(MouseMode::Classic);
+
+    // Warm cached maze & HUD layers at tick 0.
+    let (init_cx, init_cy) = compute_duel_aim_css(viewport, app.session().snapshot(), 0);
+    app.on_pointer_move(init_cx, init_cy, true, viewport);
+    let _ = app.render_frame(painter, viewport, None);
+
+    for t in 0..ticks {
+        if t + 6 < ticks && !app.session().snapshot().tanks().iter().all(|tk| tk.alive) {
+            app.session_mut().restart_round();
+        }
+        let (cx, cy) = compute_duel_aim_css(viewport, app.session().snapshot(), t);
+        app.on_pointer_move(cx, cy, true, viewport);
+
+        if t % 14 == 6 || t + 3 == ticks {
+            app.on_pointer_down(cx, cy, 0, viewport);
+            app.on_pointer_up(0);
+        }
+        app.session_mut().step_ticks_exact(1, viewport);
+    }
+
+    let sub_ms = f64::from(alpha.clamp(0.0, 0.99)) * 40.0;
+    if sub_ms > 0.0 {
+        let _ = app.session_mut().step_frame_ms(sub_ms, viewport);
+    }
+
+    let (final_cx, final_cy) = compute_duel_aim_css(viewport, app.session().snapshot(), ticks);
+    app.on_pointer_move(final_cx, final_cy, true, viewport);
+    let _ = app.render_frame(painter, viewport, None);
+    let counts = app.render_frame(painter, viewport, None);
+    (app.session().snapshot().tick(), counts)
+}
+
+fn render_victory_scene(
+    pack: Option<&RawAssetPack>,
+    painter: &mut TinySkiaPainter,
+    viewport: Viewport,
+) -> (u64, BusyFrameCounts) {
+    let mut app = ClientApp::new(0x4399, pack);
+    app.start_selected_duel();
+    app.session_mut().mouse_mut().set_mode(MouseMode::Classic);
+
+    // Warm frame at tick 0 latches initial [0, 0] scores in `HudTracker` so the `0 -> 1`
+    // score increment upon entering `RoundPhase::Frozen` triggers the 6-puff score smoke!
+    let _ = app.render_frame(painter, viewport, None);
+
+    for step in 0..1500u32 {
+        let phase = app.session().snapshot().phase();
+        if matches!(phase, RoundPhase::Frozen { .. }) {
+            break;
+        }
+        if matches!(phase, RoundPhase::Playing) {
+            if let Some(laika) = app.session().snapshot().tanks().get(1).filter(|t| t.alive) {
+                let (cx, cy) = world_to_css(
+                    viewport,
+                    app.session().snapshot(),
+                    laika.pose.position.x,
+                    laika.pose.position.y,
+                );
+                app.on_pointer_move(cx, cy, true, viewport);
+            }
+            if step < 600 && step % 36 == 0 {
+                // Equip P1 with Shield (0) + BFS Homing Missile (5) and fire (Space) for deterministic kill.
+                for code in ["Digit0", "Digit5", "Space"] {
+                    let _ = app.on_key_event(code, true);
+                    let _ = app.on_key_event(code, false);
+                }
+            }
+        }
+        app.session_mut().step_ticks_exact(1, viewport);
+    }
+
+    // Latch `HudTracker::smoke_start` on the first Frozen tick (`age = 0`), then advance 4 ticks
+    // (`age = 4`) so the 6 rising score-increment smoke puffs expand visibly over the new score!
+    let _ = app.render_frame(painter, viewport, None);
+    if matches!(app.session().snapshot().phase(), RoundPhase::Frozen { .. }) {
+        app.session_mut().step_ticks_exact(4, viewport);
+    }
+    let counts = app.render_frame(painter, viewport, None);
+    (app.session().snapshot().tick(), counts)
 }
 
 fn main() -> Result<(), String> {
@@ -1161,24 +1410,27 @@ fn main() -> Result<(), String> {
         None
     };
 
-    let mut harness = BusyBenchHarness::new(pack.as_ref());
-    for _ in 0..args.ticks {
-        harness.step_25hz();
-    }
-
     let viewport = Viewport::from_backing_pixels(args.width, args.height);
     let mut painter = TinySkiaPainter::new(args.width, args.height);
 
-    // Render one warm frame to populate cached layers (maze slot 0 & HUD slot 1), then render final frame.
-    let _ = harness.render_frame(&mut painter, viewport, args.alpha);
-    let counts = harness.render_frame(&mut painter, viewport, args.alpha);
+    let (final_tick, counts) = match args.scene {
+        SceneKind::Busy => {
+            render_busy_scene(pack.as_ref(), &mut painter, viewport, args.ticks, args.alpha)
+        }
+        SceneKind::Menu => render_menu_scene(pack.as_ref(), &mut painter, viewport),
+        SceneKind::Duel => {
+            render_duel_scene(pack.as_ref(), &mut painter, viewport, args.ticks, args.alpha)
+        }
+        SceneKind::Victory => render_victory_scene(pack.as_ref(), &mut painter, viewport),
+    };
 
     painter.save_png(&args.out_path)?;
     println!(
-        "[render_png] saved {}x{} PNG (tick={}, font={}) -> {}",
+        "[render_png] saved {}x{} PNG (scene={}, tick={}, font={}) -> {}",
         args.width,
         args.height,
-        harness.tick(),
+        args.scene.name(),
+        final_tick,
         painter.font_label(),
         args.out_path.display()
     );

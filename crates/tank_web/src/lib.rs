@@ -1,8 +1,10 @@
 //! Thin `wasm-bindgen` + `web-sys` Canvas 2D shell for `tank_client` and T6.0 benchmark entry.
 
 pub mod canvas2d_painter;
+pub mod play_shell;
 
 pub use canvas2d_painter::WebCanvas2dPainter;
+pub use play_shell::boot_play_shell;
 
 use std::sync::Once;
 

@@ -8,8 +8,11 @@ pub mod assets;
 pub mod busy_scene;
 pub mod input;
 pub mod interpolate;
+pub mod mouse;
 pub mod painter;
 pub mod render;
+pub mod session;
+pub mod ui;
 pub mod vfx;
 
 use std::collections::BTreeMap;
@@ -106,3 +109,6 @@ pub fn default_4399_skin_paths() -> &'static [&'static str] {
 }
 
 pub use busy_scene::BusyBenchHarness;
+pub use mouse::{MouseController, MouseMode, MouseTickOutput};
+pub use session::{DuelPreset, FramePacing, GameSession, MatchSetup, RoundOutcome, SlotRole};
+pub use ui::{ClientApp, MenuTab, PointerCursor};
