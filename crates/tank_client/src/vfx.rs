@@ -1,34 +1,49 @@
-//! Pure-Rust 4399 visual effects system (`2af1767` port over [`Painter`]).
+//! Pure-Rust 4399 v4.0 visual effects system over [`Painter`], aligned frame-by-frame
+//! against the decompiled Flash ActionScript sources (`docs/reference_4399_v40_as/**`).
 //!
-//! Includes track marks, track dust, wall-chip rubble, sparks, rotating polygon tank debris,
-//! muzzle/blast flashes, 100-segment flickering laser aimers, laser beams, death-ray charge
-//! orbs & wall-piercing electric beams, RC 90° 3-band radar waves, El Toro snort/exhaust &
-//! horn afterimages, multi-phase shields with hex-grid impact ripples, and screen shake.
-//!
-//! **Performance invariant**: All radial smoke clouds (`soft` / `hard` per color), shield base
-//! domes, 30 shield wave phases, blast flashes, and charge orbs are pre-baked in pure Rust
-//! into fixed-size (`64x64` / `96x96`) straight-RGBA [`BitmapRgba`] textures, registered once
-//! via `Painter::register_sprite`, and drawn via scaled `Painter::draw_sprite` calls — never
-//! building dynamic per-particle radial gradients.
+//! Covers:
+//! - 4-layer stage depth split (`mazebg` below maze walls vs `game` above maze walls, plus
+//!   `BelowTanks` vs `AboveTanks` `swapDepths` ordering).
+//! - Crisp `4x4`-supersampled flat-color circular disc clouds (`lineStyle(d, rgb, alpha); moveTo(0,0); lineTo(0,1)`),
+//!   batched into 64 opacity tiers with 120 Hz sub-tick `(prev, curr)` interpolation.
+//! - Wall-contact-only tank skid smoke & `0x4D4D4D` stone-chip rubble (`gameTank.as:241-330`).
+//! - Authentic `deathRay.as` dual counter-flowing 10-stop linear-gradient plasma beam (`owner_rot ± 90°`),
+//!   1-tick 8-segment solid `turretColor` wall-pierce electric arcs, and `0x4D4D4D` stone chips on `mazebg`.
+//! - Authentic 3-part Shield (`shieldGraphic.as` persistent scrolling `8x8` `mazebg` hex grid with
+//!   neighbor-propagating impact shake, `shield.as` dual off-center impact-peeling radial-gradient
+//!   sphere + concentric white wave ring, and 50 `baseColor` round impact dots).
+//! - Authentic El Toro (`elToro.as` 5-tick grey charging snort, solid `baseColor` ribbon quad trails
+//!   with 120 Hz fade interpolation, and 10 `baseColor` bullet-deflection round dots).
+//! - Authentic Homing & RC missile launch/flight smoke (`target.baseColor` lock smoke), rear-antenna
+//!   `90°` 11-stop radial-gradient `rCSignal` radar cone with 10-tick collapse fade-out, stochastic
+//!   30%-lit `Aimer`, and 120 Hz arc-length-interpolated bouncing `Laser` beams.
+//! - Authentic `destroyTank` (`10` dark smoke discs + `8` `1px`-outlined `mazebg` polygon fragments
+//!   trailing `3 * unit` top-layer smoke), Frag/Mine detonation smoke, Crate/Mine landing floor dust,
+//!   and Bullet/Gatling/Missile timeout `poof` smoke.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use tank_core::battle::{FROZEN_TICKS, RESET_TICKS};
 use tank_core::equipment::ELTOROCHARGETIME;
-use tank_core::special::{DEATHRAYWARMUPTIME, FRAGFRAGMENTS, MINEDETONATETIME, MINEFRAGMENTS};
+use tank_core::special::{FRAGFRAGMENTS, MINEFRAGMENTS};
 use tank_core::{
-    EquipmentSnapshot, GameRng, MineSnapshot, Point, ProjectileKind, RenderSnapshot, RoundPhase,
-    SplitMix64, TankPose, ToroPhase, WallSegment, WeaponKind,
+    DeathRaySnapshot, EquipmentSnapshot, GameRng, LaserSnapshot, Point, ProjectileKind,
+    RenderSnapshot, RoundPhase, ShieldImpact, SplitMix64, TankPose, ToroPhase, WallSegment,
+    WeaponKind,
 };
 
 use crate::interpolate::RenderFrame;
-use crate::painter::{BitmapRgba, LineCapStyle, LineJoinStyle, Painter, PathCmd, Rgba, SpriteId, StrokeStyle};
-use crate::render::{draw_toro_horns_painter, TankColors};
+use crate::painter::{
+    BitmapRgba, GradientStop, Painter, PathCmd, Rgba, SpriteId, StrokeStyle,
+};
+use crate::render::TankColors;
 
 const BLACK: u32 = 0x000000;
 const WHITE: u32 = 0xFFFFFF;
 const DUST: u32 = 0xAAAAAA;
+const WALL_CHIP_RGB: u32 = 0x4D4D4D;
+const HEX_STROKE_RGB: u32 = 0x555555;
 const GRAY_STEP: u32 = 0x111111;
 
 const TANK_SMOKE_CLOUDS: usize = 10;
@@ -36,25 +51,34 @@ const TANK_FRAGMENTS: usize = 8;
 const FRAG_SMOKE_CLOUDS: usize = 10;
 const BULLET_POOF_CLOUDS: usize = 20;
 const GATLING_POOF_CLOUDS: usize = 10;
-const MISSILE_IMPACT_CLOUDS: usize = 20;
 const CRATE_DUST_CLOUDS: usize = 20;
-const CRATE_PUFF_CLOUDS: usize = 10;
 const MISSILE_SMOKE_CLOUDS: usize = 5;
 const TORO_SNORTS: usize = 15;
 const TORO_SNORT_TICKS: u32 = 5;
 const AIMER_SEGMENTS: usize = 100;
-const MAX_TRACK_MARKS: usize = 320;
-const MAX_CLOUDS: usize = 360;
-const MAX_DEBRIS: usize = 48;
-const MAX_SPARKS: usize = 240;
 
-const CLOUD_TEX_SIZE: u32 = 64;
-const CLOUD_TEX_HALF: f32 = 32.0;
-const CLOUD_TEX_RADIUS: f32 = 30.0;
+const MAX_CLOUDS: usize = 420;
+const MAX_DEBRIS: usize = 64;
+const MAX_DOTS: usize = 320;
 
-const SHIELD_TEX_SIZE: u32 = 96;
-const SHIELD_TEX_HALF: f32 = 48.0;
-const SHIELD_TEX_RADIUS: f32 = 46.0;
+const DISC_TEX_SIZE: u32 = 64;
+const DISC_TEX_HALF: f32 = 32.0;
+const DISC_TEX_RADIUS: f32 = 30.0;
+const CLOUD_ALPHA_BUCKET_COUNT: usize = 64;
+const DEBRIS_ALPHA_BUCKET_COUNT: usize = 16;
+
+const SHIELD_GRID_SIZE: usize = 8;
+
+/// Explicit Flash stage depth bucket for circular disc clouds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloudLayer {
+    /// `_root.game.mazebg` — below `0x4D4D4D` maze walls (crate/mine landing dust, wall-skid dust).
+    MazeBg,
+    /// `_root.game` with `owner.swapDepths(s)` — above maze walls, below alive tanks (`elToro` snort).
+    BelowTanks,
+    /// `_root.game` top depth — above maze walls and alive tanks (explosion, debris, missile, poof smoke).
+    AboveTanks,
+}
 
 /// Allocates unique procedural VFX `SpriteId`s in `0x8000_0000..=0xFFFF_FFFE`
 /// (disjoint from `assets::Skin` which uses `1..0x7FFF_FFFF`).
@@ -77,186 +101,63 @@ pub(crate) fn next_vfx_sprite_id() -> SpriteId {
 }
 
 #[derive(Clone, Debug)]
-struct CachedRadialSprite {
+struct CachedDiscSprite {
     id: SpriteId,
     bitmap: BitmapRgba,
     pad_ratio: f32,
 }
 
-impl CachedRadialSprite {
-    fn draw(&self, painter: &mut dyn Painter, cx: f32, cy: f32, world_radius: f32, alpha: f32) {
-        if world_radius <= 0.0 || alpha <= 0.002 {
-            return;
-        }
-        if !painter.has_sprite(self.id) {
-            painter.register_sprite(self.id, &self.bitmap);
-        }
-        let half = world_radius * self.pad_ratio;
-        painter.draw_sprite(
-            self.id,
-            cx - half,
-            cy - half,
-            half * 2.0,
-            half * 2.0,
-            alpha.clamp(0.0, 1.0),
-        );
-    }
-}
+/// Pre-bakes a `4x4`-supersampled crisp flat-color circular disc (`64x64` straight RGBA8),
+/// matching Flash `lineStyle(diameter, rgb, alpha); moveTo(0, 0); lineTo(0, 1);`.
+fn bake_disc_sprite(rgb: u32) -> CachedDiscSprite {
+    let r_u8 = ((rgb >> 16) & 0xFF) as u8;
+    let g_u8 = ((rgb >> 8) & 0xFF) as u8;
+    let b_u8 = (rgb & 0xFF) as u8;
+    let r2 = DISC_TEX_RADIUS * DISC_TEX_RADIUS;
+    let inner_safe = (DISC_TEX_RADIUS - 0.85) * (DISC_TEX_RADIUS - 0.85);
+    let outer_safe = (DISC_TEX_RADIUS + 0.85) * (DISC_TEX_RADIUS + 0.85);
 
-/// Pure-Rust analytical radial gradient baker outputting straight (unpremultiplied) RGBA8.
-fn bake_radial_bitmap(
-    size: u32,
-    center: f32,
-    disc_radius: f32,
-    stops: &[(f32, u32, u8)],
-) -> CachedRadialSprite {
-    let mut data = vec![0u8; (size as usize) * (size as usize) * 4];
-    for py in 0..size {
-        let dy = py as f32 + 0.5 - center;
-        for px in 0..size {
-            let dx = px as f32 + 0.5 - center;
-            let t = dx.hypot(dy) / disc_radius;
-            if t >= 1.0 {
+    let mut data = vec![0u8; (DISC_TEX_SIZE as usize) * (DISC_TEX_SIZE as usize) * 4];
+    for py in 0..DISC_TEX_SIZE {
+        let cy = py as f32 + 0.5 - DISC_TEX_HALF;
+        for px in 0..DISC_TEX_SIZE {
+            let cx = px as f32 + 0.5 - DISC_TEX_HALF;
+            let center_d2 = cx * cx + cy * cy;
+            if center_d2 >= outer_safe {
                 continue;
             }
-            let rgba = sample_radial_stops(t, stops);
-            if rgba.a > 0 {
-                let idx = (py as usize * size as usize + px as usize) * 4;
-                data[idx] = rgba.r;
-                data[idx + 1] = rgba.g;
-                data[idx + 2] = rgba.b;
-                data[idx + 3] = rgba.a;
+            let alpha = if center_d2 <= inner_safe {
+                255u8
+            } else {
+                let mut inside = 0u32;
+                for sy in 0..4u32 {
+                    let dy = py as f32 + (sy as f32 + 0.5) * 0.25 - DISC_TEX_HALF;
+                    let dy2 = dy * dy;
+                    for sx in 0..4u32 {
+                        let dx = px as f32 + (sx as f32 + 0.5) * 0.25 - DISC_TEX_HALF;
+                        if dx * dx + dy2 <= r2 {
+                            inside += 1;
+                        }
+                    }
+                }
+                ((inside * 255 + 8) / 16) as u8
+            };
+            if alpha > 0 {
+                let idx = ((py * DISC_TEX_SIZE + px) as usize) * 4;
+                data[idx] = r_u8;
+                data[idx + 1] = g_u8;
+                data[idx + 2] = b_u8;
+                data[idx + 3] = alpha;
             }
         }
     }
-    let bitmap = BitmapRgba::new(size, size, data).expect("non-empty baked radial bitmap");
-    CachedRadialSprite {
+    let bitmap = BitmapRgba::new(DISC_TEX_SIZE, DISC_TEX_SIZE, data)
+        .expect("non-empty baked crisp disc bitmap");
+    CachedDiscSprite {
         id: next_vfx_sprite_id(),
         bitmap,
-        pad_ratio: center / disc_radius,
+        pad_ratio: DISC_TEX_HALF / DISC_TEX_RADIUS,
     }
-}
-
-fn sample_radial_stops(t: f32, stops: &[(f32, u32, u8)]) -> Rgba {
-    if stops.is_empty() {
-        return Rgba::TRANSPARENT;
-    }
-    if t <= stops[0].0 {
-        return Rgba::rgba(stops[0].1, stops[0].2);
-    }
-    for pair in stops.windows(2) {
-        let (t0, rgb0, a0) = pair[0];
-        let (t1, rgb1, a1) = pair[1];
-        if t <= t1 {
-            let span = (t1 - t0).max(1e-6);
-            let f = ((t - t0) / span).clamp(0.0, 1.0);
-            let c0 = Rgba::rgba(rgb0, a0);
-            let c1 = Rgba::rgba(rgb1, a1);
-            if rgb0 == rgb1 {
-                let a = (f32::from(a0) + (f32::from(a1) - f32::from(a0)) * f)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                return Rgba::rgba(rgb0, a);
-            }
-            // Interpolate multi-color stops in premultiplied space and unpremultiply to straight RGBA.
-            let a0_f = f32::from(c0.a) / 255.0;
-            let a1_f = f32::from(c1.a) / 255.0;
-            let out_a = a0_f + (a1_f - a0_f) * f;
-            if out_a <= 1.0 / 512.0 {
-                return Rgba::TRANSPARENT;
-            }
-            let lerp_ch = |u0: u8, u1: u8| -> u8 {
-                let p0 = f32::from(u0) * a0_f;
-                let p1 = f32::from(u1) * a1_f;
-                ((p0 + (p1 - p0) * f) / out_a).round().clamp(0.0, 255.0) as u8
-            };
-            return Rgba {
-                r: lerp_ch(c0.r, c1.r),
-                g: lerp_ch(c0.g, c1.g),
-                b: lerp_ch(c0.b, c1.b),
-                a: (out_a * 255.0).round().clamp(0.0, 255.0) as u8,
-            };
-        }
-    }
-    let &(_, rgb, a) = stops.last().unwrap();
-    Rgba::rgba(rgb, a)
-}
-
-fn bake_cloud_sprite(soft: bool, rgb: u32) -> CachedRadialSprite {
-    let stops: [(f32, u32, u8); 4] = if soft {
-        [(0.0, rgb, 255), (0.26, rgb, 191), (0.71, rgb, 42), (1.0, rgb, 0)]
-    } else {
-        [(0.0, rgb, 255), (0.68, rgb, 223), (0.92, rgb, 153), (1.0, rgb, 0)]
-    };
-    bake_radial_bitmap(CLOUD_TEX_SIZE, CLOUD_TEX_HALF, CLOUD_TEX_RADIUS, &stops)
-}
-
-fn bake_shield_base_sprite(tint: u32) -> CachedRadialSprite {
-    let stops = [
-        (0.0, tint, 130),
-        (0.88, tint, 130),
-        (0.98, tint, 115),
-        (1.0, tint, 0),
-    ];
-    bake_radial_bitmap(SHIELD_TEX_SIZE, SHIELD_TEX_HALF, SHIELD_TEX_RADIUS, &stops)
-}
-
-fn bake_shield_wave_sprite(phase_idx: u8) -> CachedRadialSprite {
-    let phase = f32::from(phase_idx) / 30.0;
-    let peak = 0.08 + 0.34 * phase;
-    let inner = (peak - 0.14).max(0.0);
-    let outer = (peak + 0.18).min(0.85);
-    let stops = [
-        (0.0, WHITE, 18),
-        (inner, WHITE, 24),
-        (peak, WHITE, 148),
-        (outer, WHITE, 0),
-        (1.0, WHITE, 0),
-    ];
-    bake_radial_bitmap(SHIELD_TEX_SIZE, SHIELD_TEX_HALF, SHIELD_TEX_RADIUS, &stops)
-}
-
-fn bake_blast_flash_sprite() -> CachedRadialSprite {
-    let stops = [
-        (0.0, WHITE, 255),
-        (0.22, 0xFFEDCC, 255),
-        (0.45, 0xFFBD79, 128),
-        (0.69, 0xEE6540, 51),
-        (1.0, 0xEE6540, 0),
-    ];
-    bake_radial_bitmap(CLOUD_TEX_SIZE, CLOUD_TEX_HALF, CLOUD_TEX_RADIUS, &stops)
-}
-
-fn bake_white_glow_sprite() -> CachedRadialSprite {
-    let stops = [(0.0, WHITE, 255), (0.45, WHITE, 128), (1.0, WHITE, 0)];
-    bake_radial_bitmap(48, 24.0, 22.0, &stops)
-}
-
-fn bake_death_ray_orbs(rgb: u32) -> (CachedRadialSprite, CachedRadialSprite) {
-    let core = bake_radial_bitmap(
-        CLOUD_TEX_SIZE,
-        CLOUD_TEX_HALF,
-        CLOUD_TEX_RADIUS,
-        &[
-            (0.0, WHITE, 255),
-            (0.38, WHITE, 245),
-            (0.60, rgb, 235),
-            (0.82, rgb, 130),
-            (1.0, rgb, 0),
-        ],
-    );
-    let ring = bake_radial_bitmap(
-        CLOUD_TEX_SIZE,
-        CLOUD_TEX_HALF,
-        CLOUD_TEX_RADIUS,
-        &[
-            (0.0, WHITE, 0),
-            (0.64, WHITE, 240),
-            (0.80, rgb, 120),
-            (1.0, rgb, 0),
-        ],
-    );
-    (core, ring)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -265,127 +166,107 @@ struct CloudStyle {
     growth: f64,
     damping: f64,
     fade: (f64, f64),
-    ground: bool,
-    soft: bool,
+    layer: CloudLayer,
     wall_damp: bool,
 }
 
-const EXPLOSION: CloudStyle = CloudStyle {
-    diameter: 16.0,
-    growth: 0.032,
+// `frame_53.as:826-858` `destroyTank`: 15*u, +2%/tick, damping 0.93, fade 3 - rand*2
+const TANK_EXPLOSION_SMOKE: CloudStyle = CloudStyle {
+    diameter: 15.0,
+    growth: 0.02,
     damping: 0.93,
     fade: (3.0, 2.0),
-    ground: false,
-    soft: false,
+    layer: CloudLayer::AboveTanks,
     wall_damp: false,
 };
 
+// `fragbomb.as:44-70` & `mine.as:44-70`: 15*u, +2%/tick, damping 0.93, fade 3 - rand*2
 const FRAG_SMOKE: CloudStyle = CloudStyle {
     diameter: 15.0,
-    growth: 0.03,
+    growth: 0.02,
     damping: 0.93,
     fade: (3.0, 2.0),
-    ground: false,
-    soft: false,
+    layer: CloudLayer::AboveTanks,
     wall_damp: false,
 };
 
+// `bullet.as:136-175`, `homingbullet.as:287-325`, `rCMissile.as:194-232`: 5*u, +2%/tick, damping 0.93, fade 15 - rand*2, wall x0.25
 const POOF_SMOKE: CloudStyle = CloudStyle {
     diameter: 5.0,
     growth: 0.02,
     damping: 0.93,
     fade: (15.0, 2.0),
-    ground: false,
-    soft: false,
+    layer: CloudLayer::AboveTanks,
     wall_damp: true,
 };
 
+// `gatlingBullet.as:126-165`: 2*u, +2%/tick, damping 0.93, fade 15 - rand*2, wall x0.25
 const GATLING_POOF_SMOKE: CloudStyle = CloudStyle {
-    diameter: 2.2,
+    diameter: 2.0,
     ..POOF_SMOKE
 };
 
-const LANDING: CloudStyle = CloudStyle {
+// `crate.as:49-78`, `mine.as:149-177`, `gameTank.as:292-326`: 10*u, 0xAAAAAA, +2%/tick, damping 0.85, fade 4 - rand*2 on `mazebg`
+const LANDING_DUST: CloudStyle = CloudStyle {
     diameter: 10.0,
     growth: 0.02,
     damping: 0.85,
     fade: (4.0, 2.0),
-    ground: true,
-    soft: false,
+    layer: CloudLayer::MazeBg,
     wall_damp: false,
 };
 
-const PUFF: CloudStyle = CloudStyle {
-    diameter: 15.0,
-    fade: (8.0, 5.0),
-    ..LANDING
-};
-
+// `frame_53.as:906-933`: debris smoke trail on `_root.game`, 3*u, alpha 30, +2%/tick, damping 0.93, fade 3 - rand*2
 const DEBRIS_SMOKE: CloudStyle = CloudStyle {
-    diameter: 3.5,
-    damping: 0.9,
-    fade: (3.4, 1.4),
-    soft: false,
-    ..EXPLOSION
-};
-
-const EXHAUST: CloudStyle = CloudStyle {
-    diameter: 5.2,
-    growth: 0.036,
-    damping: 0.96,
-    fade: (2.1, 2.5),
-    soft: false,
-    ..EXPLOSION
-};
-
-const SNORT: CloudStyle = CloudStyle {
-    diameter: 6.0,
-    growth: 0.065,
-    damping: 0.85,
-    fade: (10.0, 10.0),
-    ground: true,
-    soft: true,
+    diameter: 3.0,
+    growth: 0.02,
+    damping: 0.93,
+    fade: (3.0, 2.0),
+    layer: CloudLayer::AboveTanks,
     wall_damp: false,
 };
 
-const TORO_EXHAUST: CloudStyle = CloudStyle {
-    diameter: 7.0,
-    damping: 0.83,
-    fade: (8.2, 1.4),
-    ..SNORT
+// `homingbullet.as:213-250` & `rCMissile.as:126-163`: 4*u, alpha 20, +2%/tick, damping 0.95, fade 4 - rand*4
+const MISSILE_FLIGHT_SMOKE: CloudStyle = CloudStyle {
+    diameter: 4.0,
+    growth: 0.02,
+    damping: 0.95,
+    fade: (4.0, 4.0),
+    layer: CloudLayer::AboveTanks,
+    wall_damp: false,
 };
 
-const MUZZLE_SMOKE: CloudStyle = CloudStyle {
-    fade: (9.0, 4.0),
-    ..EXHAUST
-};
-
+// `frame_53.as:1326-1355` & `1436-1465`: 8*u, alpha 40, +2%/tick, damping 0.90, fade 4 - rand*3
 const MISSILE_LAUNCH_SMOKE: CloudStyle = CloudStyle {
     diameter: 8.0,
     growth: 0.02,
     damping: 0.90,
     fade: (4.0, 3.0),
-    ground: false,
-    soft: false,
+    layer: CloudLayer::AboveTanks,
+    wall_damp: false,
+};
+
+// `elToro.as:33-77`: 4*u, alpha 20, +5%/tick, damping 0.85, fade 10 - rand*10, below owner tank (`swapDepths`)
+const TORO_SNORT_SMOKE: CloudStyle = CloudStyle {
+    diameter: 4.0,
+    growth: 0.05,
+    damping: 0.85,
+    fade: (10.0, 10.0),
+    layer: CloudLayer::BelowTanks,
     wall_damp: false,
 };
 
 #[derive(Clone, Debug)]
-struct TrackMark {
-    position: Point,
-    angle_deg: f64,
-    unit: f64,
-    age: u8,
-    lifetime: u8,
-}
-
-#[derive(Clone, Debug)]
 struct Cloud {
+    prev_position: Point,
     position: Point,
     velocity: Point,
     rgb: u32,
-    team_target: Option<usize>,
+    /// When `Some(tank_id)`, resolves to locked target's `baseColor` (`TankColors.body`) per `homingbullet.as:35`.
+    target_body_owner: Option<usize>,
+    prev_alpha: f64,
     alpha: f64,
+    prev_radius: f64,
     radius: f64,
     growth: f64,
     style: CloudStyle,
@@ -398,27 +279,111 @@ impl Cloud {
         grid: &VfxWallGrid,
         rng: &mut SplitMix64,
     ) -> bool {
+        if self.alpha <= 0.0 {
+            return false;
+        }
+        self.prev_position = self.position;
+        self.prev_radius = self.radius;
+        self.prev_alpha = self.alpha;
+
         self.radius += self.growth;
-        self.alpha -= self.style.fade.0 - rng.rand_01() * self.style.fade.1;
+        self.alpha = (self.alpha - (self.style.fade.0 - rng.rand_01() * self.style.fade.1)).max(0.0);
         self.velocity = scaled(self.velocity, self.style.damping);
         self.position = translated(self.position, self.velocity);
         if self.style.wall_damp && grid.hit_wall(snapshot, self.position) {
             self.velocity = scaled(self.velocity, 0.25);
         }
-        self.alpha > 0.0
+        self.alpha > 0.0 || self.prev_alpha > 0.0
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum DotColor {
+    Fixed(u32),
+    OwnerBody(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DotFadeRule {
+    /// Holds initial alpha for `hold_ticks`, then subtracts `fade_per_tick` each tick (`deathRay.as`, `shieldGraphic.as`, `elToro.as`).
+    HoldThenLinear {
+        hold_left: i32,
+        fade_per_tick: f64,
+    },
+    /// Fades by `15 - rand * 10` once `|vx| < 0.5*u && |vy| < 0.5*u`, stopping on wall hit (`gameTank.as:266-280`).
+    WallSkidRubble,
+}
+
+/// Crisp round Flash dot particle (`p.lineStyle(d, color); p.moveTo(0,0); p.lineTo(1,0);`).
+#[derive(Clone, Debug)]
+struct DotParticle {
+    prev_position: Point,
+    position: Point,
+    velocity: Point,
+    radius: f64,
+    damping: f64,
+    color: DotColor,
+    ground: bool,
+    prev_alpha: f64,
+    alpha: f64,
+    rule: DotFadeRule,
+}
+
+impl DotParticle {
+    fn tick(
+        &mut self,
+        snapshot: &RenderSnapshot,
+        grid: &VfxWallGrid,
+        unit: f64,
+        rng: &mut SplitMix64,
+    ) -> bool {
+        if self.alpha <= 0.0 {
+            return false;
+        }
+        self.prev_position = self.position;
+        self.prev_alpha = self.alpha;
+
+        match &mut self.rule {
+            DotFadeRule::HoldThenLinear {
+                hold_left,
+                fade_per_tick,
+            } => {
+                self.position = translated(self.position, self.velocity);
+                self.velocity = scaled(self.velocity, self.damping);
+                *hold_left -= 1;
+                if *hold_left <= 0 {
+                    self.alpha = (self.alpha - *fade_per_tick).max(0.0);
+                }
+            }
+            DotFadeRule::WallSkidRubble => {
+                if self.velocity.x.abs() < 0.5 * unit && self.velocity.y.abs() < 0.5 * unit {
+                    self.alpha = (self.alpha - (15.0 - rng.rand_01() * 10.0)).max(0.0);
+                }
+                self.velocity = scaled(self.velocity, self.damping);
+                self.position = translated(self.position, self.velocity);
+                if grid.hit_wall(snapshot, self.position) {
+                    self.velocity = Point::new(0.0, 0.0);
+                }
+            }
+        }
+        self.alpha > 0.0 || self.prev_alpha > 0.0
+    }
+}
+
+/// Rotating 4-corner tank fragment on `mazebg` (`frame_53.as:860-965`).
 #[derive(Clone, Debug)]
 struct Debris {
     owner: usize,
     track: bool,
     corners: [Point; 4],
+    prev_position: Point,
     position: Point,
     velocity: Point,
+    prev_angle: f64,
     angle: f64,
     spin: f64,
-    age: u32,
+    spawn_counter: u32,
+    prev_alpha: f64,
     alpha: f64,
     active: bool,
 }
@@ -437,25 +402,37 @@ impl Debris {
         let cx = (raw[0].x + raw[1].x + raw[2].x + raw[3].x) / 4.0;
         let cy = (raw[0].y + raw[1].y + raw[2].y + raw[3].y) / 4.0;
         let corners = raw.map(|p| Point::new(p.x - cx, p.y - cy));
+        let position = Point::new(
+            center.x + velocity.x * f64::from(2 + rng.rand_int(5)),
+            center.y + velocity.y * f64::from(2 + rng.rand_int(5)),
+        );
+        let angle = f64::from(rng.rand_int(360));
         Self {
             owner,
             track: rng.rand_01() > 0.4,
             corners,
-            position: Point::new(
-                center.x + velocity.x * f64::from(2 + rng.rand_int(5)),
-                center.y + velocity.y * f64::from(2 + rng.rand_int(5)),
-            ),
+            prev_position: between(center, position, 0.5),
+            position,
             velocity,
-            angle: f64::from(rng.rand_int(360)),
+            prev_angle: angle,
+            angle,
             spin: signed(rng) * 60.0,
-            age: 0,
+            spawn_counter: 0,
+            prev_alpha: 100.0,
             alpha: 100.0,
             active: true,
         }
     }
 
-    fn tick(&mut self, snapshot: &RenderSnapshot, grid: &VfxWallGrid, unit: f64) {
-        self.age += 1;
+    fn tick(&mut self, snapshot: &RenderSnapshot, grid: &VfxWallGrid, unit: f64) -> bool {
+        if self.alpha <= 0.0 {
+            return false;
+        }
+        self.prev_position = self.position;
+        self.prev_angle = self.angle;
+        self.prev_alpha = self.alpha;
+        self.spawn_counter = self.spawn_counter.wrapping_add(1);
+
         if self.active {
             let next = translated(self.position, self.velocity);
             let next_angle = self.angle + self.spin * 0.97;
@@ -464,10 +441,10 @@ impl Debris {
             let steps = (2.0 * (travel + spin_travel)).ceil().max(1.0) as u32;
             for step in 1..=steps {
                 let fraction = f64::from(step) / f64::from(steps);
-                let position = between(self.position, next, fraction);
-                let angle = self.angle + (next_angle - self.angle) * fraction;
+                let pos = between(self.position, next, fraction);
+                let ang = self.angle + (next_angle - self.angle) * fraction;
                 if self.corners.iter().any(|point| {
-                    grid.hit_wall(snapshot, local(position, angle, unit, point.x, point.y))
+                    grid.hit_wall(snapshot, local(pos, ang, unit, point.x, point.y))
                 }) {
                     self.active = false;
                     break;
@@ -480,13 +457,489 @@ impl Debris {
             self.velocity = scaled(self.velocity, 0.97);
             self.spin *= 0.97;
         }
-        if !self.active || self.age >= 100 || magnitude(self.velocity) < 0.6 * unit {
-            self.alpha -= 5.0;
+        // `frame_53.as:951`: fades -5/tick once stopped on wall or `|vx| < 0.5*u && |vy| < 0.5*u`.
+        if !self.active
+            || (self.velocity.x.abs() < 0.5 * unit && self.velocity.y.abs() < 0.5 * unit)
+        {
+            self.alpha = (self.alpha - 5.0).max(0.0);
+        }
+        self.alpha > 0.0 || self.prev_alpha > 0.0
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DeathRayArc {
+    points: [Point; 9],
+    width: f64,
+}
+
+#[derive(Clone, Debug)]
+struct DeathRayVisualState {
+    owner: usize,
+    origin: Point,
+    owner_angle_deg: f64,
+    points: Vec<Point>,
+    /// Monotonic tick counter tracking the exact `-5` fraction scroll of `deathRay.as:329-346`.
+    scroll_ticks: u32,
+    prev_thickness: f64,
+    curr_thickness: f64,
+    dying_fade_out: bool,
+    arcs: Vec<DeathRayArc>,
+}
+
+impl DeathRayVisualState {
+    fn new(ray: &DeathRaySnapshot, owner_angle_deg: f64) -> Self {
+        Self {
+            owner: ray.owner,
+            origin: ray.origin,
+            owner_angle_deg,
+            points: ray.points.clone(),
+            scroll_ticks: 1,
+            prev_thickness: ray.thickness,
+            curr_thickness: ray.thickness,
+            dying_fade_out: false,
+            arcs: Vec::new(),
+        }
+    }
+
+    /// Evaluates the exact 10-stop alternating `White <-> ownerColor` fractions at continuous
+    /// sub-tick time (`scroll_ticks - 1 + sub_alpha`), matching `deathRay.as:88-91, 329-346`.
+    fn build_stops(&self, sub_alpha: f32, owner_rgb: u32, out: &mut [GradientStop; 10]) {
+        // After `k >= 1` ticks in `deathRay.as`:
+        // Tick 1 shifts `0` out, pushes `250`, and subtracts `5` -> `[20, 45, ..., 245]` starting with `ownerColor`.
+        // Every 5 ticks (`k = 1..5`, `6..10`, ...), `fractions[0]` runs `20 -> 15 -> 10 -> 5 -> 0` and toggles lead color!
+        let continuous = (self.scroll_ticks.saturating_sub(1) as f32) + sub_alpha.clamp(0.0, 1.0);
+        let cycle = (continuous / 5.0).floor() as u32;
+        let rem_ticks = continuous - (cycle as f32) * 5.0; // in [0.0, 5.0]
+        let base_first = 20.0 - 5.0 * rem_ticks; // 20.0 -> -5.0 (clamped in [0, 255]; visible arena sits inside 35..220!)
+        let lead_is_owner = cycle.is_multiple_of(2);
+        let owner_c = Rgba::rgb(owner_rgb);
+        for (i, slot) in out.iter_mut().enumerate() {
+            let frac = (base_first + (i as f32) * 25.0).clamp(0.0, 255.0) / 255.0;
+            let is_owner = if i.is_multiple_of(2) {
+                lead_is_owner
+            } else {
+                !lead_is_owner
+            };
+            *slot = GradientStop {
+                offset: frac,
+                color: if is_owner { owner_c } else { Rgba::WHITE },
+            };
         }
     }
 }
 
-/// Spatial wall lookup grid accelerating particle/debris wall tests and death-ray wall sparks.
+#[derive(Clone, Copy, Debug, Default)]
+struct HexCell {
+    x: f64,
+    y: f64,
+    prev_size: f64,
+    size: f64,
+    shake: i32,
+    impact_num: u32,
+}
+
+/// Persistent scrolling `8x8` world hex lattice on `mazebg` (`shieldGraphic.as`).
+#[derive(Clone, Debug)]
+struct ShieldHexGridState {
+    owner: usize,
+    center: Point,
+    first_row_even: bool,
+    hex_size: f64,
+    next_impact_num: u32,
+    seen_impacts: usize,
+    hexagons: [[HexCell; SHIELD_GRID_SIZE]; SHIELD_GRID_SIZE],
+}
+
+impl ShieldHexGridState {
+    fn new(owner: usize, owner_pos: Point, unit: f64) -> Self {
+        let hex_size = 20.0 * unit;
+        let row_step = hex_size * 0.85;
+        let half_span = (SHIELD_GRID_SIZE as f64 - 1.0) * 0.5;
+        let mut hexagons = [[HexCell::default(); SHIELD_GRID_SIZE]; SHIELD_GRID_SIZE];
+        for (col, col_cells) in hexagons.iter_mut().enumerate() {
+            for (row, cell) in col_cells.iter_mut().enumerate() {
+                let row_shift = if row % 2 != 1 {
+                    -0.25 * hex_size
+                } else {
+                    0.25 * hex_size
+                };
+                cell.x = owner_pos.x - half_span * hex_size + (col as f64) * hex_size + row_shift;
+                cell.y = owner_pos.y - half_span * row_step + (row as f64) * row_step;
+            }
+        }
+        Self {
+            owner,
+            center: owner_pos,
+            first_row_even: true,
+            hex_size,
+            next_impact_num: 0,
+            seen_impacts: 0,
+            hexagons,
+        }
+    }
+
+    fn trigger_impact(&mut self, world_hit: Point) {
+        self.next_impact_num += 1;
+        let mut best_d2 = f64::INFINITY;
+        let mut best_idx = (0usize, 0usize);
+        for (c, col_cells) in self.hexagons.iter().enumerate() {
+            for (r, cell) in col_cells.iter().enumerate() {
+                let dx = cell.x - world_hit.x;
+                let dy = cell.y - world_hit.y;
+                let d2 = dx * dx + dy * dy;
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_idx = (c, r);
+                }
+            }
+        }
+        let target = &mut self.hexagons[best_idx.0][best_idx.1];
+        target.shake = 5;
+        target.impact_num = self.next_impact_num;
+    }
+
+    fn step(&mut self, owner_pos: Option<Point>, shield_center: Point, shield_radius: f64) -> bool {
+        let hex_size = self.hex_size;
+        let row_step = hex_size * 0.85;
+        let r2 = if shield_radius > 0.0 {
+            shield_radius * shield_radius
+        } else {
+            -1.0
+        };
+
+        for col in 0..SHIELD_GRID_SIZE {
+            for row in 0..SHIELD_GRID_SIZE {
+                let cell = &mut self.hexagons[col][row];
+                cell.prev_size = cell.size;
+                let dx = cell.x - shield_center.x;
+                let dy = cell.y - shield_center.y;
+                if r2 > 0.0 && dx * dx + dy * dy <= r2 {
+                    cell.size = (cell.size + 0.2 * hex_size).min(hex_size);
+                } else {
+                    cell.size = (cell.size - 0.1 * hex_size).max(0.0);
+                }
+                cell.shake = (cell.shake - 1).max(0);
+                let cur_shake = cell.shake;
+                let cur_impact = cell.impact_num;
+                if cur_shake > 0 && cur_shake < 3 {
+                    let target_rem = usize::from(self.first_row_even);
+                    let x_off: isize = if (row % 2) != target_rem { -1 } else { 0 };
+                    let neighbors = [
+                        (col as isize - 1, row as isize),
+                        (col as isize + 1, row as isize),
+                        (col as isize + x_off, row as isize - 1),
+                        (col as isize + 1 + x_off, row as isize - 1),
+                        (col as isize + x_off, row as isize + 1),
+                        (col as isize + 1 + x_off, row as isize + 1),
+                    ];
+                    for (nc, nr) in neighbors {
+                        if (0..SHIELD_GRID_SIZE as isize).contains(&nc)
+                            && (0..SHIELD_GRID_SIZE as isize).contains(&nr)
+                        {
+                            let nb = &mut self.hexagons[nc as usize][nr as usize];
+                            if nb.impact_num < cur_impact {
+                                nb.shake = 5;
+                                nb.impact_num = cur_impact;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(pos) = owner_pos {
+            if pos.x - self.center.x >= hex_size {
+                for c in 0..(SHIELD_GRID_SIZE - 1) {
+                    self.hexagons[c] = self.hexagons[c + 1];
+                }
+                for r in 0..SHIELD_GRID_SIZE {
+                    let prev = self.hexagons[SHIELD_GRID_SIZE - 2][r];
+                    self.hexagons[SHIELD_GRID_SIZE - 1][r] = HexCell {
+                        x: prev.x + hex_size,
+                        y: prev.y,
+                        prev_size: 0.0,
+                        size: 0.0,
+                        shake: 0,
+                        impact_num: 0,
+                    };
+                }
+                self.center.x += hex_size;
+            } else if pos.x - self.center.x <= -hex_size {
+                for c in (1..SHIELD_GRID_SIZE).rev() {
+                    self.hexagons[c] = self.hexagons[c - 1];
+                }
+                for r in 0..SHIELD_GRID_SIZE {
+                    let next = self.hexagons[1][r];
+                    self.hexagons[0][r] = HexCell {
+                        x: next.x - hex_size,
+                        y: next.y,
+                        prev_size: 0.0,
+                        size: 0.0,
+                        shake: 0,
+                        impact_num: 0,
+                    };
+                }
+                self.center.x -= hex_size;
+            }
+
+            if pos.y - self.center.y >= row_step {
+                let x_delta = if self.first_row_even {
+                    -0.5 * hex_size
+                } else {
+                    0.5 * hex_size
+                };
+                for col_cells in &mut self.hexagons {
+                    for r in 0..(SHIELD_GRID_SIZE - 1) {
+                        col_cells[r] = col_cells[r + 1];
+                    }
+                    let prev = col_cells[SHIELD_GRID_SIZE - 2];
+                    col_cells[SHIELD_GRID_SIZE - 1] = HexCell {
+                        x: prev.x + x_delta,
+                        y: prev.y + row_step,
+                        prev_size: 0.0,
+                        size: 0.0,
+                        shake: 0,
+                        impact_num: 0,
+                    };
+                }
+                self.center.y += row_step;
+                self.first_row_even = !self.first_row_even;
+            } else if pos.y - self.center.y <= -row_step {
+                let x_delta = if !self.first_row_even {
+                    -0.5 * hex_size
+                } else {
+                    0.5 * hex_size
+                };
+                for col_cells in &mut self.hexagons {
+                    for r in (1..SHIELD_GRID_SIZE).rev() {
+                        col_cells[r] = col_cells[r - 1];
+                    }
+                    let next = col_cells[1];
+                    col_cells[0] = HexCell {
+                        x: next.x + x_delta,
+                        y: next.y - row_step,
+                        prev_size: 0.0,
+                        size: 0.0,
+                        shake: 0,
+                        impact_num: 0,
+                    };
+                }
+                self.center.y -= row_step;
+                self.first_row_even = !self.first_row_even;
+            }
+        }
+
+        shield_radius > 0.0
+            || self
+                .hexagons
+                .iter()
+                .flatten()
+                .any(|c| c.size > 0.05 || c.prev_size > 0.05)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ShieldPeelLayer {
+    impact_offset: Option<Point>,
+    prev_fractions: [f32; 5],
+    fractions: [f32; 5],
+}
+
+impl Default for ShieldPeelLayer {
+    fn default() -> Self {
+        let init = [0.0, 1.0, 2.0, 3.0, 250.0];
+        Self {
+            impact_offset: None,
+            prev_fractions: init,
+            fractions: init,
+        }
+    }
+}
+
+/// Dual impact-peeling radial-gradient sphere + central white pulse ring (`shield.as:30-98`).
+#[derive(Clone, Debug)]
+struct ShieldDomeState {
+    owner: usize,
+    center: Point,
+    prev_radius: f64,
+    curr_radius: f64,
+    dying_fade_out: bool,
+    layers: [ShieldPeelLayer; 2],
+    prev_wave_fractions: [f32; 5],
+    wave_fractions: [f32; 5],
+    prev_wave_alpha: f32,
+    wave_alpha: f32,
+}
+
+impl ShieldDomeState {
+    fn new(owner: usize, center: Point, radius: f64) -> Self {
+        let init = [0.0, 1.0, 2.0, 3.0, 250.0];
+        Self {
+            owner,
+            center,
+            prev_radius: 0.0,
+            curr_radius: radius,
+            dying_fade_out: false,
+            layers: [ShieldPeelLayer::default(), ShieldPeelLayer::default()],
+            prev_wave_fractions: init,
+            wave_fractions: init,
+            prev_wave_alpha: 80.0,
+            wave_alpha: 80.0,
+        }
+    }
+
+    fn step(
+        &mut self,
+        center: Point,
+        radius: f64,
+        impacts_left: usize,
+        impacts: &[Option<ShieldImpact>; 2],
+    ) {
+        self.center = center;
+        self.prev_radius = self.curr_radius;
+        self.curr_radius = radius;
+
+        for (k, slot) in self.layers.iter_mut().enumerate() {
+            slot.prev_fractions = slot.fractions;
+            if slot.impact_offset.is_none() {
+                if let Some(hit) = impacts[k] {
+                    slot.impact_offset = Some(hit.offset);
+                }
+            }
+            if slot.impact_offset.is_some() && slot.fractions[1] <= 140.0 {
+                slot.fractions[3] += 15.0;
+                if slot.fractions[3] > 18.0 {
+                    slot.fractions[2] += 15.0;
+                }
+                if slot.fractions[2] > 17.0 {
+                    slot.fractions[1] += 15.0;
+                }
+            }
+        }
+
+        self.prev_wave_fractions = self.wave_fractions;
+        self.prev_wave_alpha = self.wave_alpha;
+        self.wave_fractions[3] += 2.0;
+        if self.wave_fractions[3] > 15.0 {
+            self.wave_fractions[2] += 2.0;
+        }
+        if self.wave_fractions[2] > 15.0 {
+            self.wave_fractions[1] += 2.0;
+        }
+        if self.wave_fractions[1] > 60.0 {
+            self.wave_fractions = [0.0, 1.0, 2.0, 3.0, 250.0];
+            self.prev_wave_fractions = self.wave_fractions;
+        }
+        if impacts_left == 0 {
+            self.wave_alpha = (self.wave_alpha - 10.0).max(0.0);
+        }
+    }
+}
+
+/// Rear-antenna `90°` 11-stop radial-gradient radar cone (`rCSignal.as:35-162`).
+#[derive(Clone, Debug)]
+struct RcSignalVisualState {
+    owner: usize,
+    last_tank_center: Point,
+    last_antenna_pos: Point,
+    last_target_pos: Point,
+    active_this_tick: bool,
+    prev_angle_size: f64,
+    angle_size: f64,
+    prev_master_alpha: f32,
+    master_alpha: f32,
+    prev_fractions: [f32; 11],
+    fractions: [f32; 11],
+    prev_alphas: [f32; 11],
+    alphas: [f32; 11],
+}
+
+impl RcSignalVisualState {
+    fn new(owner: usize, tank_center: Point, antenna_pos: Point, target_pos: Point) -> Self {
+        let init_f = [0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 250.0];
+        let init_a = [0.0, 0.0, 80.0, 0.0, 0.0, 80.0, 0.0, 0.0, 80.0, 0.0, 0.0];
+        let mut s = Self {
+            owner,
+            last_tank_center: tank_center,
+            last_antenna_pos: antenna_pos,
+            last_target_pos: target_pos,
+            active_this_tick: true,
+            prev_angle_size: std::f64::consts::FRAC_PI_2,
+            angle_size: std::f64::consts::FRAC_PI_2,
+            prev_master_alpha: 100.0,
+            master_alpha: 100.0,
+            prev_fractions: init_f,
+            fractions: init_f,
+            prev_alphas: init_a,
+            alphas: init_a,
+        };
+        s.step_wave(true);
+        s.prev_fractions = s.fractions;
+        s.prev_alphas = s.alphas;
+        s
+    }
+
+    fn step_wave(&mut self, active: bool) -> bool {
+        if self.master_alpha <= 0.0 {
+            return false;
+        }
+        self.active_this_tick = active;
+        self.prev_angle_size = self.angle_size;
+        self.prev_master_alpha = self.master_alpha;
+        self.prev_fractions = self.fractions;
+        self.prev_alphas = self.alphas;
+
+        if !active {
+            self.angle_size = (self.angle_size - 0.1).max(0.05);
+            self.master_alpha = (self.master_alpha - 10.0).max(0.0);
+        }
+
+        // Exact `rCSignal.as:64-105` `outgoing = true` 3-band wave propagation:
+        self.fractions[9] += 5.0;
+        if self.fractions[9] > 10.0 {
+            self.fractions[8] += 5.0;
+        }
+        if self.fractions[8] > 10.0 {
+            self.fractions[7] += 5.0;
+            self.alphas[8] = (self.alphas[8] - 3.0).max(0.0);
+        }
+        if self.fractions[7] > 20.0 {
+            self.fractions[6] += 5.0;
+        }
+        if self.fractions[6] > 10.0 {
+            self.fractions[5] += 5.0;
+        }
+        if self.fractions[5] > 10.0 {
+            self.fractions[4] += 5.0;
+            self.alphas[5] = (self.alphas[5] - 3.0).max(0.0);
+        }
+        if self.fractions[4] > 20.0 {
+            self.fractions[3] += 5.0;
+        }
+        if self.fractions[3] > 10.0 {
+            self.fractions[2] += 5.0;
+        }
+        if self.fractions[2] > 10.0 {
+            self.fractions[1] += 5.0;
+            self.alphas[2] = (self.alphas[2] - 3.0).max(0.0);
+        }
+        if self.fractions[1] > 130.0 {
+            for idx in 1..=9 {
+                self.fractions[idx] = 1.0;
+            }
+            self.alphas[2] = 80.0;
+            self.alphas[5] = 80.0;
+            self.alphas[8] = 80.0;
+            self.prev_fractions = self.fractions;
+            self.prev_alphas = self.alphas;
+        }
+        self.master_alpha > 0.0 || self.prev_master_alpha > 0.0
+    }
+}
+
+/// Spatial wall lookup grid accelerating particle/debris wall tests, tank wall-skid detection,
+/// and Death Ray wall-pierce collision points.
 #[derive(Clone, Debug, Default)]
 pub struct VfxWallGrid {
     key: Option<(usize, usize, u64, u32, u32, u64)>,
@@ -597,30 +1050,43 @@ impl VfxWallGrid {
         }
     }
 
+    #[inline]
     pub fn hit_wall(&self, snapshot: &RenderSnapshot, point: Point) -> bool {
-        if point.x < self.min_x
-            || point.x > self.max_x
-            || point.y < self.min_y
-            || point.y > self.max_y
+        self.hit_wall_padded(snapshot, point, 0.0)
+    }
+
+    pub fn hit_wall_padded(&self, snapshot: &RenderSnapshot, point: Point, pad: f64) -> bool {
+        let p = pad.max(0.0);
+        if point.x < self.min_x - p
+            || point.x > self.max_x + p
+            || point.y < self.min_y - p
+            || point.y > self.max_y + p
         {
             return false;
         }
-        let cx =
-            ((point.x * self.inv_scale).floor() as isize).clamp(0, self.width as isize - 1) as usize;
-        let cy = ((point.y * self.inv_scale).floor() as isize).clamp(0, self.height as isize - 1)
-            as usize;
-        let cell = cy * self.width + cx;
-        let start = self.offsets[cell] as usize;
-        let end = self.offsets[cell + 1] as usize;
+        let max_cx = self.width as isize - 1;
+        let max_cy = self.height as isize - 1;
+        let cx0 = (((point.x - p) * self.inv_scale).floor() as isize).clamp(0, max_cx) as usize;
+        let cx1 = (((point.x + p) * self.inv_scale).floor() as isize).clamp(0, max_cx) as usize;
+        let cy0 = (((point.y - p) * self.inv_scale).floor() as isize).clamp(0, max_cy) as usize;
+        let cy1 = (((point.y + p) * self.inv_scale).floor() as isize).clamp(0, max_cy) as usize;
         let walls = snapshot.wall_segments();
-        let half = self.half;
-        for &idx in &self.indices[start..end] {
-            let wall = walls[idx as usize];
-            let (s, e) = (wall.start(), wall.end());
-            if (s.x - half..=e.x + half).contains(&point.x)
-                && (s.y - half..=e.y + half).contains(&point.y)
-            {
-                return true;
+        let half = self.half + p;
+        for cy in cy0..=cy1 {
+            let row = cy * self.width;
+            for cx in cx0..=cx1 {
+                let cell = row + cx;
+                let start = self.offsets[cell] as usize;
+                let end = self.offsets[cell + 1] as usize;
+                for &idx in &self.indices[start..end] {
+                    let wall = walls[idx as usize];
+                    let (s, e) = (wall.start(), wall.end());
+                    if (s.x - half..=e.x + half).contains(&point.x)
+                        && (s.y - half..=e.y + half).contains(&point.y)
+                    {
+                        return true;
+                    }
+                }
             }
         }
         false
@@ -714,48 +1180,6 @@ fn same_vfx_snapshot(a: &RenderSnapshot, b: &RenderSnapshot) -> bool {
         && a.equipment() == b.equipment()
 }
 
-#[derive(Clone, Debug)]
-struct Flash {
-    position: Point,
-    muzzle_angle: Option<f64>,
-    radius: f64,
-    age: u8,
-    lifetime: u8,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum SparkColor {
-    Team(usize),
-    Charcoal,
-    WallChip,
-    Ember,
-}
-
-#[derive(Clone, Debug)]
-struct Spark {
-    position: Point,
-    velocity: Point,
-    radius: f64,
-    color: SparkColor,
-    age: u8,
-    lifetime: u8,
-}
-
-impl Spark {
-    fn tick(&mut self) -> bool {
-        self.age += 1;
-        self.position = translated(self.position, self.velocity);
-        self.velocity = scaled(self.velocity, 0.89);
-        self.age < self.lifetime
-    }
-}
-
-const TRACK_ALPHA_BUCKETS: [u8; 6] = [8, 15, 23, 31, 39, 46];
-const CLOUD_ALPHA_BUCKET_COUNT: usize = 20;
-const SPARK_TAIL_ALPHAS: [u8; 3] = [18, 36, 56];
-const SPARK_BODY_ALPHAS: [u8; 4] = [64, 128, 192, 242];
-const DEBRIS_ALPHAS: [u8; 4] = [64, 128, 192, 255];
-
 struct PathBatchEntry<K> {
     key: K,
     cmds: Vec<PathCmd>,
@@ -809,32 +1233,25 @@ impl<K: Copy + Eq> PathBatchPool<K> {
 
 pub struct Vfx {
     previous: Option<RenderSnapshot>,
-    vfx_step_serial: u64,
-    track_marks: Vec<TrackMark>,
-    track_cache_key: Option<(u64, u64, u64)>,
-    track_path_buckets: [Vec<PathCmd>; 6],
+    prev_lasers: Vec<LaserSnapshot>,
     clouds: Vec<Cloud>,
-    cloud_buckets: [Vec<(SpriteId, f32, f32, f32)>; CLOUD_ALPHA_BUCKET_COUNT],
-    checked_cloud_ids: Vec<SpriteId>,
+    disc_buckets: [Vec<(SpriteId, f32, f32, f32)>; CLOUD_ALPHA_BUCKET_COUNT],
+    checked_disc_ids: Vec<SpriteId>,
+    dots: Vec<DotParticle>,
     debris: Vec<Debris>,
-    flashes: Vec<Flash>,
-    sparks: Vec<Spark>,
-    spark_tail_batches: PathBatchPool<(u32, u8)>,
-    spark_body_batches: PathBatchPool<(u32, u8)>,
     debris_fill_batches: PathBatchPool<(u32, u8)>,
-    debris_stroke_buckets: [Vec<PathCmd>; 4],
+    debris_stroke_buckets: [Vec<PathCmd>; DEBRIS_ALPHA_BUCKET_COUNT],
+    death_rays: Vec<DeathRayVisualState>,
+    shield_hex_grids: Vec<ShieldHexGridState>,
+    shield_domes: Vec<ShieldDomeState>,
+    rc_signals: Vec<RcSignalVisualState>,
     mine_blink_started: Vec<Option<u64>>,
     last_shots: Vec<Option<(WeaponKind, u64)>>,
     rng: SplitMix64,
     shake: f64,
     offset: Point,
     wall_grid: VfxWallGrid,
-    cloud_sprites: BTreeMap<(bool, u32), CachedRadialSprite>,
-    shield_base_sprites: BTreeMap<u32, CachedRadialSprite>,
-    shield_wave_sprites: [Option<CachedRadialSprite>; 30],
-    blast_flash_sprite: Option<CachedRadialSprite>,
-    white_glow_sprite: Option<CachedRadialSprite>,
-    death_ray_orb_sprites: BTreeMap<u32, (CachedRadialSprite, CachedRadialSprite)>,
+    disc_sprites: BTreeMap<u32, CachedDiscSprite>,
 }
 
 impl Default for Vfx {
@@ -847,32 +1264,25 @@ impl Vfx {
     pub fn new() -> Self {
         Self {
             previous: None,
-            vfx_step_serial: 1,
-            track_marks: Vec::new(),
-            track_cache_key: None,
-            track_path_buckets: std::array::from_fn(|_| Vec::new()),
+            prev_lasers: Vec::new(),
             clouds: Vec::new(),
-            cloud_buckets: std::array::from_fn(|_| Vec::new()),
-            checked_cloud_ids: Vec::with_capacity(16),
+            disc_buckets: std::array::from_fn(|_| Vec::new()),
+            checked_disc_ids: Vec::with_capacity(16),
+            dots: Vec::new(),
             debris: Vec::new(),
-            flashes: Vec::new(),
-            sparks: Vec::new(),
-            spark_tail_batches: PathBatchPool::new(),
-            spark_body_batches: PathBatchPool::new(),
             debris_fill_batches: PathBatchPool::new(),
             debris_stroke_buckets: std::array::from_fn(|_| Vec::new()),
+            death_rays: Vec::new(),
+            shield_hex_grids: Vec::new(),
+            shield_domes: Vec::new(),
+            rc_signals: Vec::new(),
             mine_blink_started: Vec::new(),
             last_shots: Vec::new(),
             rng: SplitMix64::new(0x4399),
             shake: 0.0,
             offset: Point::new(0.0, 0.0),
             wall_grid: VfxWallGrid::default(),
-            cloud_sprites: BTreeMap::new(),
-            shield_base_sprites: BTreeMap::new(),
-            shield_wave_sprites: std::array::from_fn(|_| None),
-            blast_flash_sprite: None,
-            white_glow_sprite: None,
-            death_ray_orb_sprites: BTreeMap::new(),
+            disc_sprites: BTreeMap::new(),
         }
     }
 
@@ -885,25 +1295,22 @@ impl Vfx {
     }
 
     pub fn spark_count(&self) -> usize {
-        self.sparks.len()
+        let arc_count: usize = self.death_rays.iter().map(|r| r.arcs.len()).sum();
+        self.dots.len() + arc_count
     }
 
     pub fn debris_count(&self) -> usize {
         self.debris.len()
     }
 
-    pub fn track_mark_count(&self) -> usize {
-        self.track_marks.len()
-    }
-
     pub fn cached_cloud_sprite_count(&self) -> usize {
-        self.cloud_sprites.len()
+        self.disc_sprites.len()
     }
 
-    /// Explicitly emits tank destruction smoke, 8 rotating polygon debris fragments, and screen shake
-    /// (used when `BusyBenchHarness` revives a killed tank on the very same tick).
+    /// Explicitly emits `destroyTank` (`frame_53.as:816-975`): 10 dark smoke discs on `game`,
+    /// 8 rotating `1px`-outlined polygon fragments on `mazebg`, and `+7` screen shake (cap `8`).
     pub fn notify_tank_destroyed(&mut self, tank_id: usize, position: Point, unit: f64) {
-        self.burst(position, unit, TANK_SMOKE_CLOUDS, EXPLOSION);
+        self.burst(position, unit, TANK_SMOKE_CLOUDS, TANK_EXPLOSION_SMOKE);
         for _ in 0..TANK_FRAGMENTS {
             self.debris
                 .push(Debris::new(tank_id, position, unit, &mut self.rng));
@@ -919,8 +1326,8 @@ impl Vfx {
         if self.debris.len() > MAX_DEBRIS {
             self.debris.drain(0..(self.debris.len() - MAX_DEBRIS));
         }
-        if self.sparks.len() > MAX_SPARKS {
-            self.sparks.drain(0..(self.sparks.len() - MAX_SPARKS));
+        if self.dots.len() > MAX_DOTS {
+            self.dots.drain(0..(self.dots.len() - MAX_DOTS));
         }
     }
 
@@ -934,19 +1341,17 @@ impl Vfx {
             return;
         }
         let previous = self.previous.take();
-        self.vfx_step_serial = self.vfx_step_serial.wrapping_add(1);
         let Some(previous) = previous.filter(|old| {
             old.round_number() == snapshot.round_number() && old.tick() <= snapshot.tick()
         }) else {
-            self.track_marks.clear();
-            self.track_cache_key = None;
-            for bucket in &mut self.track_path_buckets {
-                bucket.clear();
-            }
+            self.prev_lasers.clear();
             self.clouds.clear();
+            self.dots.clear();
             self.debris.clear();
-            self.flashes.clear();
-            self.sparks.clear();
+            self.death_rays.clear();
+            self.shield_hex_grids.clear();
+            self.shield_domes.clear();
+            self.rc_signals.clear();
             self.mine_blink_started.clear();
             self.last_shots.clear();
             self.last_shots.resize(snapshot.tanks().len(), None);
@@ -954,6 +1359,9 @@ impl Vfx {
             self.shake = 0.0;
             self.offset = Point::new(0.0, 0.0);
             self.rng = SplitMix64::new(0x4399);
+            let unit = snapshot.scale() / 50.0;
+            self.sync_stateful_effects(snapshot, unit, false);
+            self.prev_lasers.extend_from_slice(snapshot.lasers());
             self.previous = Some(snapshot.clone());
             return;
         };
@@ -970,12 +1378,7 @@ impl Vfx {
         }
         if !previous.frozen() {
             for _ in 0..active_ticks {
-                if self.track_marks.is_empty()
-                    && self.clouds.is_empty()
-                    && self.debris.is_empty()
-                    && self.flashes.is_empty()
-                    && self.sparks.is_empty()
-                {
+                if self.clouds.is_empty() && self.debris.is_empty() && self.dots.is_empty() {
                     break;
                 }
                 self.advance_particles(snapshot, unit);
@@ -985,6 +1388,9 @@ impl Vfx {
             self.transitions(&previous, snapshot, unit);
             if active_ticks > 0 && !snapshot.frozen() {
                 self.emit_continuous(&previous, snapshot, unit);
+                self.sync_stateful_effects(snapshot, unit, true);
+            } else {
+                self.sync_stateful_effects(snapshot, unit, false);
             }
             self.enforce_particle_caps();
             if active_ticks > 0 || self.shake != old_shake {
@@ -992,7 +1398,321 @@ impl Vfx {
                 self.offset = scaled(jitter(&mut shake_rng), self.shake / 2.0);
             }
         }
+        self.prev_lasers.clear();
+        self.prev_lasers.extend_from_slice(previous.lasers());
         self.previous = Some(snapshot.clone());
+    }
+
+    fn sync_stateful_effects(&mut self, snapshot: &RenderSnapshot, unit: f64, step_tick: bool) {
+        // 1. Death Rays (`deathRay.as`): scroll gradient bands, update thickness, emit 1-tick wall-pierce arcs & 16-tick stone chips.
+        for state in &mut self.death_rays {
+            state.arcs.clear();
+        }
+        self.death_rays.retain(|s| !s.dying_fade_out);
+
+        for ray in snapshot.death_rays() {
+            let owner_angle = snapshot
+                .tanks()
+                .get(ray.owner)
+                .map_or(0.0, |t| t.pose.angle_deg);
+            let idx = if let Some(pos) = self
+                .death_rays
+                .iter()
+                .position(|s| s.owner == ray.owner && !s.dying_fade_out)
+            {
+                let s = &mut self.death_rays[pos];
+                s.origin = ray.origin;
+                s.owner_angle_deg = owner_angle;
+                if !ray.points.is_empty() {
+                    s.points.clear();
+                    s.points.extend_from_slice(&ray.points);
+                }
+                if step_tick {
+                    s.scroll_ticks = s.scroll_ticks.wrapping_add(1);
+                    // On the exact tick `warmup` reaches 0 (`curr_thickness: 0 -> 1*unit`), Flash immediately
+                    // draws at `1 * unit` alongside its first wall-pierce electric arc (`deathRay.as:187, 348`).
+                    s.prev_thickness = if s.curr_thickness <= 0.0 && ray.thickness > 0.0 {
+                        ray.thickness
+                    } else {
+                        s.curr_thickness
+                    };
+                }
+                s.curr_thickness = ray.thickness;
+                pos
+            } else {
+                self.death_rays
+                    .push(DeathRayVisualState::new(ray, owner_angle));
+                self.death_rays.len() - 1
+            };
+
+            if step_tick && ray.active_left > 0 && ray.points.len() >= 2 {
+                // Collect `collisionPoints` along `ray.points` where `mazemc` walls are pierced (`deathRay.as:153-169`).
+                let mut collision_pts: Vec<Point> = Vec::new();
+                let mut prev_hit = false;
+                for (i, &pt) in ray.points.iter().enumerate() {
+                    let hit = self.wall_grid.hit_wall(snapshot, pt);
+                    if i > 0 {
+                        if hit {
+                            collision_pts.push(pt);
+                        } else if !prev_hit {
+                            let mid = between(ray.points[i - 1], pt, 0.5);
+                            if self.wall_grid.hit_wall(snapshot, mid) {
+                                collision_pts.push(mid);
+                            }
+                        }
+                    }
+                    prev_hit = hit;
+                }
+
+                // Loop 1 (`deathRay.as:190-230`): 50% chance per collisionPoint -> 1-tick 8-segment random-walk electric arc.
+                let mut new_arcs = Vec::new();
+                for &cp in &collision_pts {
+                    if self.rng.rand_01() <= 0.5 {
+                        let width = (1.0 + self.rng.rand_01()) * unit;
+                        let mut pts = [cp; 9];
+                        let mut dx = 0.0;
+                        let mut dy = 0.0;
+                        for slot in pts.iter_mut().skip(1) {
+                            dx += (self.rng.rand_01() * 10.0 - 5.0) * unit;
+                            dy += (self.rng.rand_01() * 10.0 - 5.0) * unit;
+                            *slot = Point::new(cp.x + dx, cp.y + dy);
+                        }
+                        new_arcs.push(DeathRayArc { points: pts, width });
+                    }
+                }
+                self.death_rays[idx].arcs = new_arcs;
+
+                // Loop 2 (`deathRay.as:233-274`): 50% chance per collisionPoint -> `0x4D4D4D` round stone chip on `mazebg`.
+                for &cp in &collision_pts {
+                    if self.rng.rand_01() <= 0.5 {
+                        let ang = self.rng.rand_01() * 360.0;
+                        let speed = (0.5 + 2.0 * self.rng.rand_01()) * unit;
+                        let vel = Point::new(ang.cos() * speed, ang.sin() * speed);
+                        let radius = 0.5 * (1.0 + 2.0 * self.rng.rand_01()) * unit;
+                        self.dots.push(DotParticle {
+                            prev_position: cp,
+                            position: cp,
+                            velocity: vel,
+                            radius,
+                            damping: 0.95,
+                            color: DotColor::Fixed(WALL_CHIP_RGB),
+                            ground: true,
+                            prev_alpha: 100.0,
+                            alpha: 100.0,
+                            rule: DotFadeRule::HoldThenLinear {
+                                hold_left: 12,
+                                fade_per_tick: 25.0,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+
+        // Any Death Ray that just vanished on this tick transitions smoothly `prev_thickness -> 0.0` across 120Hz sub-frames.
+        for state in &mut self.death_rays {
+            let still_present = snapshot.death_rays().iter().any(|r| r.owner == state.owner);
+            if !still_present {
+                let owner_alive = snapshot
+                    .tanks()
+                    .get(state.owner)
+                    .is_some_and(|t| t.alive);
+                if step_tick && owner_alive && state.curr_thickness > 0.0 {
+                    state.scroll_ticks = state.scroll_ticks.wrapping_add(1);
+                    state.prev_thickness = state.curr_thickness;
+                    state.curr_thickness = 0.0;
+                    state.dying_fade_out = true;
+                } else {
+                    state.curr_thickness = 0.0;
+                    state.prev_thickness = 0.0;
+                    state.dying_fade_out = true;
+                }
+            }
+        }
+        self.death_rays
+            .retain(|s| !s.dying_fade_out || s.prev_thickness > 0.0);
+
+        // 2. Shields (`shieldGraphic.as` persistent `8x8` `mazebg` hex lattice + `shield.as` dual peeling radial dome).
+        self.shield_domes.retain(|d| !d.dying_fade_out);
+        for &eq in snapshot.equipment() {
+            let EquipmentSnapshot::Shield {
+                owner,
+                center,
+                radius,
+                impacts_left,
+                impacts,
+                ..
+            } = eq
+            else {
+                continue;
+            };
+            let hit_count = impacts.iter().flatten().count();
+
+            // Hex grid on `mazebg`:
+            let grid_idx = if let Some(pos) =
+                self.shield_hex_grids.iter().position(|g| g.owner == owner)
+            {
+                pos
+            } else {
+                self.shield_hex_grids
+                    .push(ShieldHexGridState::new(owner, center, unit));
+                self.shield_hex_grids.len() - 1
+            };
+            if hit_count < self.shield_hex_grids[grid_idx].seen_impacts {
+                // Fresh shield picked up after an older one expired.
+                self.shield_hex_grids[grid_idx].seen_impacts = 0;
+            }
+            while self.shield_hex_grids[grid_idx].seen_impacts < hit_count {
+                let k = self.shield_hex_grids[grid_idx].seen_impacts;
+                self.shield_hex_grids[grid_idx].seen_impacts += 1;
+                if let Some(hit) = impacts[k] {
+                    let hit_pos = translated(center, hit.offset);
+                    self.shield_hex_grids[grid_idx].trigger_impact(hit_pos);
+                    if step_tick {
+                        // `shieldGraphic.as:56-93`: 50 round `baseColor` dots at 20% initial alpha,
+                        // holding 12 ticks then fading -2%/tick (`hit.age` is 1 after `Battle::step`).
+                        for _ in 0..50 {
+                            let ang = self.rng.rand_01() * 360.0;
+                            let speed = 3.0 * (0.5 + 2.0 * self.rng.rand_01()) * unit;
+                            let vel = Point::new(ang.cos() * speed, ang.sin() * speed);
+                            let start = translated(hit_pos, vel);
+                            let radius = 0.5 * (1.0 + 2.0 * self.rng.rand_01()) * unit;
+                            self.dots.push(DotParticle {
+                                prev_position: hit_pos,
+                                position: start,
+                                velocity: vel,
+                                radius,
+                                damping: 0.90,
+                                color: DotColor::OwnerBody(owner),
+                                ground: false,
+                                prev_alpha: 20.0,
+                                alpha: 20.0,
+                                rule: DotFadeRule::HoldThenLinear {
+                                    hold_left: 12,
+                                    fade_per_tick: 2.0,
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Radial dome on `game`:
+            if let Some(dome) = self.shield_domes.iter_mut().find(|d| d.owner == owner) {
+                if hit_count == 0 && dome.layers[0].impact_offset.is_some() {
+                    *dome = ShieldDomeState::new(owner, center, radius);
+                } else if step_tick {
+                    dome.step(center, radius, impacts_left, &impacts);
+                } else {
+                    dome.center = center;
+                    dome.curr_radius = radius;
+                }
+            } else {
+                let mut dome = ShieldDomeState::new(owner, center, radius);
+                if hit_count > 0 {
+                    dome.step(center, radius, impacts_left, &impacts);
+                }
+                self.shield_domes.push(dome);
+            }
+        }
+
+        if step_tick {
+            self.shield_hex_grids.retain_mut(|grid| {
+                let owner_tank = snapshot.tanks().get(grid.owner).filter(|t| t.alive);
+                let Some(owner_tank) = owner_tank else {
+                    return false;
+                };
+                let active_shield = snapshot.equipment().iter().find_map(|eq| match *eq {
+                    EquipmentSnapshot::Shield {
+                        owner,
+                        center,
+                        radius,
+                        ..
+                    } if owner == grid.owner => Some((center, radius)),
+                    _ => None,
+                });
+                let (sc, sr) = active_shield.unwrap_or((owner_tank.pose.position, 0.0));
+                grid.step(Some(owner_tank.pose.position), sc, sr)
+            });
+        } else {
+            self.shield_hex_grids
+                .retain(|g| snapshot.tanks().get(g.owner).is_some_and(|t| t.alive));
+        }
+
+        for dome in &mut self.shield_domes {
+            let has_shield = snapshot.equipment().iter().any(|eq| {
+                matches!(eq, EquipmentSnapshot::Shield { owner, .. } if *owner == dome.owner)
+            });
+            if !has_shield {
+                let owner_alive = snapshot
+                    .tanks()
+                    .get(dome.owner)
+                    .is_some_and(|t| t.alive);
+                if step_tick && owner_alive && dome.curr_radius > 0.0 {
+                    dome.prev_radius = dome.curr_radius;
+                    dome.curr_radius = 0.0;
+                    dome.dying_fade_out = true;
+                } else {
+                    dome.prev_radius = 0.0;
+                    dome.curr_radius = 0.0;
+                    dome.dying_fade_out = true;
+                }
+            }
+        }
+        self.shield_domes
+            .retain(|d| !d.dying_fade_out || d.prev_radius > 0.0);
+
+        // 3. RC Signals (`rCSignal.as`: rear-antenna `90°` 3-band cone + 10-tick collapse fade-out).
+        for sig in snapshot.remote_signals() {
+            let (tank_center, antenna_pos) = snapshot
+                .tanks()
+                .get(sig.owner)
+                .map_or((sig.source, sig.source), |tank| {
+                    (
+                        tank.pose.position,
+                        local(tank.pose.position, tank.pose.angle_deg, unit, 0.0, 10.0),
+                    )
+                });
+            if let Some(existing) = self.rc_signals.iter_mut().find(|s| s.owner == sig.owner) {
+                if !existing.active_this_tick {
+                    // Brand-new RC missile fired while old cone was fading out -> reset cone fresh!
+                    *existing =
+                        RcSignalVisualState::new(sig.owner, tank_center, antenna_pos, sig.target);
+                } else {
+                    existing.last_tank_center = tank_center;
+                    existing.last_antenna_pos = antenna_pos;
+                    existing.last_target_pos = sig.target;
+                    if step_tick {
+                        existing.step_wave(true);
+                    }
+                }
+            } else {
+                self.rc_signals.push(RcSignalVisualState::new(
+                    sig.owner,
+                    tank_center,
+                    antenna_pos,
+                    sig.target,
+                ));
+            }
+        }
+        if step_tick {
+            self.rc_signals.retain_mut(|state| {
+                let still_active = snapshot
+                    .remote_signals()
+                    .iter()
+                    .any(|s| s.owner == state.owner);
+                if still_active {
+                    true
+                } else {
+                    if let Some(tank) = snapshot.tanks().get(state.owner).filter(|t| t.alive) {
+                        state.last_tank_center = tank.pose.position;
+                        state.last_antenna_pos =
+                            local(tank.pose.position, tank.pose.angle_deg, unit, 0.0, 10.0);
+                    }
+                    state.step_wave(false)
+                }
+            });
+        }
     }
 
     fn update_mine_timers(&mut self, previous: Option<&RenderSnapshot>, snapshot: &RenderSnapshot) {
@@ -1052,24 +1772,20 @@ impl Vfx {
     }
 
     fn advance_particles(&mut self, snapshot: &RenderSnapshot, unit: f64) {
-        self.track_marks.retain_mut(|mark| {
-            mark.age = mark.age.saturating_add(1);
-            mark.age < mark.lifetime
-        });
         let grid = &self.wall_grid;
         let rng = &mut self.rng;
         self.clouds
             .retain_mut(|cloud| cloud.tick(snapshot, grid, rng));
-        self.sparks.retain_mut(Spark::tick);
-        self.flashes.retain_mut(|flash| {
-            flash.age += 1;
-            flash.age < flash.lifetime
-        });
-        for fragment in &mut self.debris {
-            if fragment.active && !(fragment.age + 1).is_multiple_of(3) {
+        self.dots
+            .retain_mut(|dot| dot.tick(snapshot, grid, unit, rng));
+
+        let mut new_debris_smoke = Vec::new();
+        self.debris.retain_mut(|fragment| {
+            // `frame_53.as:902-934`: emits 3*u alpha=30 dark smoke on `game` top layer whenever `spawnCounter % 3 != 0` while moving!
+            if fragment.active && !(fragment.spawn_counter + 1).is_multiple_of(3) {
                 let velocity = scaled(jitter(rng), 0.5 * unit);
                 let rgb = rng.rand_int(4) * GRAY_STEP;
-                self.clouds.push(cloud(
+                new_debris_smoke.push(new_cloud(
                     fragment.position,
                     velocity,
                     unit,
@@ -1078,9 +1794,9 @@ impl Vfx {
                     DEBRIS_SMOKE,
                 ));
             }
-            fragment.tick(snapshot, grid, unit);
-        }
-        self.debris.retain(|fragment| fragment.alpha > 0.0);
+            fragment.tick(snapshot, grid, unit)
+        });
+        self.clouds.extend(new_debris_smoke);
     }
 
     fn transitions(&mut self, previous: &RenderSnapshot, snapshot: &RenderSnapshot, unit: f64) {
@@ -1093,18 +1809,17 @@ impl Vfx {
                 self.notify_tank_destroyed(tank.id, tank.pose.position, unit);
             }
         }
+        // Crates (`frame_53.as:2132`: `NUMBEROFPUFFCLOUDS = 0`, `crate.as:49`: 20 floor dust discs upon landing).
         for item in snapshot.crates() {
             let old = previous
                 .crates()
                 .iter()
                 .find(|old| old.position == item.position && old.angle_deg == item.angle_deg);
-            if old.is_none() {
-                self.burst(item.position, unit, CRATE_PUFF_CLOUDS, PUFF);
-            }
             if item.landed && old.is_none_or(|old| !old.landed) {
-                self.burst(item.position, unit, CRATE_DUST_CLOUDS, LANDING);
+                self.burst(item.position, unit, CRATE_DUST_CLOUDS, LANDING_DUST);
             }
         }
+        // Mines (`mine.as:149`: 10 floor dust discs upon settling).
         for mine in snapshot.mines().iter().filter(|mine| mine.settled) {
             let was_settled = previous.mines().iter().any(|old| {
                 old.owner == mine.owner
@@ -1113,11 +1828,11 @@ impl Vfx {
                     && old.settled
             });
             if !was_settled {
-                self.burst(mine.position, unit, CRATE_DUST_CLOUDS / 2, LANDING);
+                self.burst(mine.position, unit, CRATE_DUST_CLOUDS / 2, LANDING_DUST);
             }
         }
         self.detonations(previous, snapshot, unit);
-        self.muzzle_flashes(previous, snapshot, unit);
+        self.track_fired_shots(previous, snapshot, unit);
     }
 
     fn kick(&mut self) {
@@ -1125,17 +1840,23 @@ impl Vfx {
     }
 
     fn burst(&mut self, center: Point, unit: f64, count: usize, style: CloudStyle) {
+        let is_floor_dust = style.layer == CloudLayer::MazeBg;
         for _ in 0..count {
-            let speed = if style.ground { unit } else { 2.15 * unit };
-            let velocity = scaled(jitter(&mut self.rng), speed);
-            let (position, rgb) = if style.ground {
+            let velocity = scaled(jitter(&mut self.rng), unit);
+            let (position, rgb) = if is_floor_dust {
+                // `crate.as:56-59` & `mine.as:155-158`: `x + vel * (1..4) + (-1..1)*u`
                 let drift = scaled(jitter(&mut self.rng), unit);
-                let spread = Point::new(
-                    velocity.x * (1.0 + 3.0 * self.rng.rand_01()),
-                    velocity.y * (1.0 + 3.0 * self.rng.rand_01()),
-                );
-                (translated(translated(center, spread), drift), DUST)
+                let mult = 1.0 + 3.0 * self.rng.rand_01();
+                (
+                    Point::new(
+                        center.x + velocity.x * mult + drift.x,
+                        center.y + velocity.y * mult + drift.y,
+                    ),
+                    DUST,
+                )
             } else {
+                // `frame_53.as:828-834`, `fragbomb.as:48-51`, `mine.as:48-51`:
+                // `vel = [-1..1]*u`, `pos = center + vel * (random(6)+1) + (random(2)-1)*u`
                 let offset = Point::new(
                     velocity.x * f64::from(1 + self.rng.rand_int(6))
                         + unit * (f64::from(self.rng.rand_int(2)) - 1.0),
@@ -1147,45 +1868,11 @@ impl Vfx {
                     self.rng.rand_int(4) * GRAY_STEP,
                 )
             };
-            let mut c = cloud(
-                position,
-                velocity,
-                unit,
-                rgb,
-                f64::from(48 + self.rng.rand_int(26)),
-                style,
-            );
-            if style.soft {
-                let size = 0.48 + self.rng.rand_01() * 0.73;
-                c.radius *= size;
-                c.growth *= size;
-            }
+            // `40 + random(20)` in Flash (`40..59`)
+            let alpha = f64::from(40 + self.rng.rand_int(20));
+            let mut c = new_cloud(position, velocity, unit, rgb, alpha, style);
+            c.prev_position = between(center, position, 0.65);
             self.clouds.push(c);
-        }
-    }
-
-    fn scatter(&mut self, center: Point, owner: usize, unit: f64, count: u8) {
-        let rotation = self.rng.rand_01();
-        for index in 0..count {
-            let angle = std::f64::consts::TAU
-                * (rotation + (f64::from(index) + self.rng.rand_01()) / f64::from(count));
-            let heading = Point::new(angle.cos(), angle.sin());
-            let speed = (2.1 + self.rng.rand_01() * 5.8) * unit;
-            let reach = (2.0 + self.rng.rand_01() * 15.0) * unit;
-            self.sparks.push(Spark {
-                position: translated(center, scaled(heading, reach)),
-                velocity: scaled(heading, speed),
-                radius: (0.35 + 0.98 * self.rng.rand_01().powi(2)) * unit,
-                color: if index.is_multiple_of(4) {
-                    SparkColor::Charcoal
-                } else if index.is_multiple_of(7) {
-                    SparkColor::Ember
-                } else {
-                    SparkColor::Team(owner)
-                },
-                age: 0,
-                lifetime: 9 + self.rng.rand_int(11) as u8,
-            });
         }
     }
 
@@ -1217,7 +1904,9 @@ impl Vfx {
                 })
             {
                 burst_points.push((first.owner, first.position));
-                self.explosion_flash(first.position, first.owner, unit, FRAG_SMOKE_CLOUDS, 40);
+                // Authentic `fragbomb.as` / `mine.as` detonation: 10 dark smoke discs + `+7` screen shake (NO orange flash, NO colored diamond sparks).
+                self.burst(first.position, unit, FRAG_SMOKE_CLOUDS, FRAG_SMOKE);
+                self.kick();
             }
             start = end;
         }
@@ -1236,6 +1925,9 @@ impl Vfx {
                 continue;
             }
             if old.kind != ProjectileKind::FragBomb {
+                // `homingbullet.as:258-264` & `rCMissile.as:171-177`:
+                // On tank hit, ONLY `destroyTank` runs (no extra missile explosion!).
+                // On lifetime timeout (`!killed_any`), emits 20 `poof` smoke discs.
                 let killed_any = snapshot.tanks().iter().any(|tank| {
                     !tank.alive
                         && previous
@@ -1243,9 +1935,7 @@ impl Vfx {
                             .iter()
                             .any(|prev| prev.id == tank.id && prev.alive)
                 });
-                if killed_any {
-                    self.explosion_flash(old.position, old.owner, unit, MISSILE_IMPACT_CLOUDS, 16);
-                } else {
+                if !killed_any {
                     self.poof_smoke(
                         old.position,
                         old.velocity,
@@ -1266,7 +1956,8 @@ impl Vfx {
                         .count()
                 };
                 if fragments(snapshot) > fragments(previous) {
-                    self.explosion_flash(old.position, old.owner, unit, FRAG_SMOKE_CLOUDS, 40);
+                    self.burst(old.position, unit, FRAG_SMOKE_CLOUDS, FRAG_SMOKE);
+                    self.kick();
                 }
             }
         }
@@ -1276,7 +1967,8 @@ impl Vfx {
                     .is_some_and(|left| u64::from(left) <= elapsed)
                     && !burst_points.contains(&(mine.owner, mine.position))
             }) {
-                self.explosion_flash(mine.position, mine.owner, unit, FRAG_SMOKE_CLOUDS, 40);
+                self.burst(mine.position, unit, FRAG_SMOKE_CLOUDS, FRAG_SMOKE);
+                self.kick();
             }
         }
         self.expired_bullet_poofs(previous, snapshot, unit);
@@ -1299,7 +1991,7 @@ impl Vfx {
             let rgb = self.rng.rand_int(4) * GRAY_STEP;
             let alpha = f64::from(10 + self.rng.rand_int(20));
             self.clouds
-                .push(cloud(center, velocity, unit, rgb, alpha, style));
+                .push(new_cloud(center, velocity, unit, rgb, alpha, style));
         }
     }
 
@@ -1383,27 +2075,15 @@ impl Vfx {
         }
     }
 
-    fn explosion_flash(
+    /// Tracks newly fired shots for barrel recoil sprite selection (`last_shots`) and emits
+    /// `15` grey launch smoke discs ONLY for Homing & Remote missiles (`frame_53.as:1326, 1436`).
+    /// Ordinary bullets, Gatling, Frag, and Laser have ZERO muzzle flash stars or muzzle smoke in 4399!
+    fn track_fired_shots(
         &mut self,
-        center: Point,
-        owner: usize,
+        previous: &RenderSnapshot,
+        snapshot: &RenderSnapshot,
         unit: f64,
-        clouds: usize,
-        sparks: u8,
     ) {
-        self.burst(center, unit, clouds, FRAG_SMOKE);
-        self.scatter(center, owner, unit, sparks);
-        self.flashes.push(Flash {
-            position: center,
-            muzzle_angle: None,
-            radius: 5.2 * unit,
-            age: 0,
-            lifetime: 3,
-        });
-        self.kick();
-    }
-
-    fn muzzle_flashes(&mut self, previous: &RenderSnapshot, snapshot: &RenderSnapshot, unit: f64) {
         if previous.tick() == snapshot.tick() {
             return;
         }
@@ -1453,7 +2133,8 @@ impl Vfx {
                     Some(ProjectileKind::Gatling) => Some(WeaponKind::Gatling),
                     _ => None,
                 };
-                if let Some(weapon) = weapon.filter(|&weapon| owner.weapon == weapon && owner.alive)
+                if let Some(weapon) =
+                    weapon.filter(|&weapon| owner.weapon == weapon && owner.alive)
                 {
                     self.last_shots[owner.id] = Some((weapon, effect_tick(snapshot)));
                 }
@@ -1461,8 +2142,13 @@ impl Vfx {
                     shot.kind,
                     Some(ProjectileKind::Homing | ProjectileKind::RcMissile)
                 ) {
-                    let launch_origin =
-                        local(pose.position, pose.angle_deg, snapshot.scale(), 0.0, -2.0 / 16.0);
+                    let launch_origin = local(
+                        pose.position,
+                        pose.angle_deg,
+                        snapshot.scale(),
+                        0.0,
+                        -2.0 / 16.0,
+                    );
                     let back = local(
                         Point::new(0.0, 0.0),
                         pose.angle_deg,
@@ -1477,7 +2163,7 @@ impl Vfx {
                             (2.0 * self.rng.rand_01() - 1.0) * unit + back.y * k,
                         );
                         let rgb = (6 + self.rng.rand_int(4)) * GRAY_STEP;
-                        self.clouds.push(cloud(
+                        self.clouds.push(new_cloud(
                             launch_origin,
                             velocity,
                             unit,
@@ -1487,79 +2173,35 @@ impl Vfx {
                         ));
                     }
                 }
-                self.muzzle(muzzle, pose.angle_deg, unit);
             }
-        }
-        for laser in snapshot.lasers() {
-            if previous
-                .lasers()
-                .iter()
-                .all(|old| old.owner != laser.owner || old.points.is_empty())
-            {
-                if let Some(tank) = snapshot.tanks().iter().find(|tank| tank.id == laser.owner) {
-                    if let Some(&muzzle) = laser.points.first() {
-                        self.muzzle(muzzle, tank.pose.angle_deg, unit);
-                    }
-                }
-            }
-        }
-    }
-
-    fn muzzle(&mut self, center: Point, angle: f64, unit: f64) {
-        self.flashes.push(Flash {
-            position: center,
-            muzzle_angle: Some(angle),
-            radius: 3.8 * unit,
-            age: 0,
-            lifetime: 2,
-        });
-        let direction = local(Point::new(0.0, 0.0), angle, unit, 0.0, -1.5);
-        for _ in 0..3 {
-            let velocity = translated(direction, scaled(jitter(&mut self.rng), unit));
-            self.clouds
-                .push(cloud(center, velocity, unit, 0x666666, 25.0, MUZZLE_SMOKE));
         }
     }
 
     fn emit_continuous(&mut self, previous: &RenderSnapshot, snapshot: &RenderSnapshot, unit: f64) {
-        for shot in snapshot
-            .projectiles()
-            .iter()
-            .filter(|shot| matches!(shot.kind, ProjectileKind::Gatling | ProjectileKind::Homing))
-        {
-            let is_missile = shot.kind == ProjectileKind::Homing;
-            let reach = if is_missile { 5.0 } else { 2.0 };
-            let tail = local(shot.position, shot.angle_deg, unit, 0.0, reach);
-            self.sparks.push(Spark {
-                position: translated(tail, scaled(jitter(&mut self.rng), 0.75 * unit)),
-                velocity: translated(
-                    scaled(shot.velocity, -0.24),
-                    scaled(jitter(&mut self.rng), 0.48 * unit),
-                ),
-                radius: if is_missile { 1.55 * unit } else { 0.9 * unit },
-                color: if is_missile && snapshot.tick().is_multiple_of(2) {
-                    SparkColor::Team(shot.owner)
-                } else {
-                    SparkColor::Ember
-                },
-                age: 0,
-                lifetime: if is_missile { 7 } else { 4 },
-            });
-        }
+        // 1. Homing & RC Missile flight exhaust (`homingbullet.as:213-250`, `rCMissile.as:126-163`):
+        // 5 discs/tick, 4*u diameter, 20% alpha, -0.2 * shot_vel + (-0.5..0.5)*u, target.baseColor when Homing locked!
         for shot in snapshot.projectiles().iter().filter(|shot| {
             matches!(
                 shot.kind,
                 ProjectileKind::Homing | ProjectileKind::RcMissile
             )
         }) {
-            let backwards = local(Point::new(0.0, 0.0), shot.angle_deg, unit, 0.0, 8.0);
+            let v_mag = magnitude(shot.velocity);
+            let dir = if v_mag > 1e-6 {
+                Point::new(shot.velocity.x / v_mag, shot.velocity.y / v_mag)
+            } else {
+                local(Point::new(0.0, 0.0), shot.angle_deg, 1.0, 0.0, -1.0)
+            };
             for _ in 0..MISSILE_SMOKE_CLOUDS {
-                let velocity = translated(
-                    scaled(shot.velocity, -0.2),
-                    scaled(jitter(&mut self.rng), 0.5 * unit),
+                let velocity = Point::new(
+                    -0.2 * shot.velocity.x + (self.rng.rand_01() - 0.5) * unit,
+                    -0.2 * shot.velocity.y + (self.rng.rand_01() - 0.5) * unit,
                 );
-                let offset = translated(backwards, scaled(jitter(&mut self.rng), 2.5 * unit));
-                let target_tint = if shot.kind == ProjectileKind::Homing
+                let spawn_pos = Point::new(
+                    shot.position.x + (-8.0 * dir.x + (5.0 * self.rng.rand_01() - 2.5)) * unit,
+                    shot.position.y + (-8.0 * dir.y + (5.0 * self.rng.rand_01() - 2.5)) * unit,
+                );
+                let target_body_owner = if shot.kind == ProjectileKind::Homing
                     && shot.homing_active
                     && self.rng.rand_01() > 0.5
                 {
@@ -1568,66 +2210,60 @@ impl Vfx {
                     None
                 };
                 let rgb = (6 + self.rng.rand_int(4)) * GRAY_STEP;
-                let mut puff = cloud(
-                    translated(shot.position, offset),
+                let mut puff = new_cloud(
+                    spawn_pos,
                     velocity,
                     unit,
                     rgb,
-                    if target_tint.is_some() { 58.0 } else { 38.0 },
-                    EXHAUST,
+                    20.0,
+                    MISSILE_FLIGHT_SMOKE,
                 );
-                puff.team_target = target_tint;
+                puff.target_body_owner = target_body_owner;
                 self.clouds.push(puff);
             }
         }
+
+        // 2. Alive Tanks: El Toro 5-tick charging snort (`elToro.as:30-81`) & wall-contact-only skid marks (`gameTank.as:241-330`).
         for tank in snapshot.tanks().iter().filter(|tank| tank.alive) {
             let toro = snapshot
                 .equipment()
                 .iter()
                 .find_map(|equipment| match *equipment {
-                    EquipmentSnapshot::ElToro {
-                        owner,
-                        phase,
-                        horns,
-                        ..
-                    } if owner == tank.id => Some((phase, horns)),
+                    EquipmentSnapshot::ElToro { owner, phase, .. } if owner == tank.id => {
+                        Some(phase)
+                    }
                     _ => None,
                 });
-            match toro {
-                Some((ToroPhase::Running { ticks_left }, _)) => {
-                    self.toro_exhaust(tank.pose, unit, ticks_left);
-                    self.emit_track_marks(tank.pose, unit, snapshot.tick());
-                    continue;
+            if let Some(ToroPhase::Charging { ticks_left }) = toro {
+                if ticks_left > ELTOROCHARGETIME - TORO_SNORT_TICKS {
+                    self.emit_toro_snort(tank.pose, snapshot.scale(), unit, TORO_SNORTS);
                 }
-                Some((ToroPhase::Charging { ticks_left }, horns))
-                    if ticks_left > ELTOROCHARGETIME - TORO_SNORT_TICKS =>
-                {
-                    self.snort(
-                        between(horns[0], horns[1], 0.5),
-                        tank.pose.angle_deg,
-                        unit,
-                        TORO_SNORTS,
-                    );
-                }
-                _ => {}
             }
+
             if let Some(old) = previous
                 .tanks()
                 .iter()
                 .find(|old| old.alive && old.id == tank.id)
             {
                 let motion = delta(tank.pose.position, old.pose.position);
-                let moved = magnitude(motion) > 0.05 * unit;
-                if moved {
-                    self.track_dust(tank.pose, motion, unit);
-                    self.emit_track_marks(tank.pose, unit, snapshot.tick());
+                let move_dist = magnitude(motion);
+                let angle_diff = shortest_angle_delta(old.pose.angle_deg, tank.pose.angle_deg).abs();
+                if (move_dist > 0.02 * unit || angle_diff > 0.2)
+                    && tank
+                        .collision_points
+                        .iter()
+                        .any(|&pt| self.wall_grid.hit_wall_padded(snapshot, pt, 1.8 * unit))
+                {
+                    self.emit_wall_skid_marks(tank.pose, motion, unit);
                 }
             }
         }
-        // El Toro horn bullet deflection sparks (`eq_el_toro.as`).
+
+        // 3. El Toro horn bullet deflection 10 round dots (`elToro.as:82-125`).
         for &prev_eq in previous.equipment() {
             let EquipmentSnapshot::ElToro {
                 owner,
+                phase: prev_phase,
                 horns,
                 impacts_left: prev_left,
                 ..
@@ -1635,7 +2271,7 @@ impl Vfx {
             else {
                 continue;
             };
-            let curr_left = snapshot
+            let curr_eq_left = snapshot
                 .equipment()
                 .iter()
                 .find_map(|eq| match *eq {
@@ -1645,282 +2281,207 @@ impl Vfx {
                         ..
                     } if id == owner => Some(impacts_left),
                     _ => None,
-                })
-                .unwrap_or(0);
-            let hits_now = prev_left.saturating_sub(curr_left);
+                });
+            let owner_alive = snapshot.tanks().get(owner).is_some_and(|t| t.alive);
+            let hits_now = match curr_eq_left {
+                Some(curr_left) => prev_left.saturating_sub(curr_left),
+                // If `ElToro` disappeared from `snapshot.equipment()`, only count a final 5th bullet
+                // deflection when `prev_left == 1` and the charge did NOT simply expire or hit a wall.
+                None => {
+                    let expired_run = matches!(prev_phase, ToroPhase::Running { ticks_left: 1 });
+                    let has_nearby_reflected_bullet = snapshot
+                        .bullets()
+                        .iter()
+                        .any(|b| b.owner != owner && distance(b.position, between(horns[0], horns[1], 0.5)) <= 36.0 * unit);
+                    if owner_alive && prev_left == 1 && !expired_run && has_nearby_reflected_bullet {
+                        1
+                    } else {
+                        0
+                    }
+                }
+            };
             if hits_now > 0 {
                 let hit_pos = between(horns[0], horns[1], 0.5);
+                // Estimate reflected bullet substep velocity (`2 * speedX/Y` where `speed = vel / 5`).
+                let reflected_bias = snapshot
+                    .bullets()
+                    .iter()
+                    .map(|b| (distance(b.position, hit_pos), b.velocity))
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .filter(|(d, _)| *d <= 36.0 * unit)
+                    .map_or(Point::new(0.0, 0.0), |(_, v)| scaled(v, 0.4));
+
                 for _ in 0..(10 * hits_now) {
-                    let angle = self.rng.rand_01() * std::f64::consts::TAU;
-                    let speed = (0.5 + self.rng.rand_01()) * 2.5 * unit;
-                    let velocity = Point::new(angle.cos() * speed, angle.sin() * speed);
-                    self.sparks.push(Spark {
-                        position: translated(hit_pos, velocity),
-                        velocity,
-                        radius: (0.4 + 0.8 * self.rng.rand_01()) * unit,
-                        color: SparkColor::Team(owner),
-                        age: 0,
-                        lifetime: 16,
+                    let ang = self.rng.rand_01() * 360.0;
+                    let spd = (0.5 + self.rng.rand_01()) * unit;
+                    let vel = Point::new(
+                        ang.cos() * spd + reflected_bias.x,
+                        ang.sin() * spd + reflected_bias.y,
+                    );
+                    let start = translated(hit_pos, vel);
+                    let radius = 0.5 * (0.4 + 1.6 * self.rng.rand_01()) * unit;
+                    self.dots.push(DotParticle {
+                        prev_position: hit_pos,
+                        position: start,
+                        velocity: vel,
+                        radius,
+                        damping: 0.95,
+                        color: DotColor::OwnerBody(owner),
+                        ground: false,
+                        prev_alpha: 100.0,
+                        alpha: 100.0,
+                        rule: DotFadeRule::HoldThenLinear {
+                            hold_left: 12,
+                            fade_per_tick: 5.0,
+                        },
                     });
                 }
             }
         }
-        // Shield hit 50-spark burst (`DefineSprite_271_shieldGraphic.as`).
-        for &equipment in snapshot.equipment() {
-            let EquipmentSnapshot::Shield {
-                owner,
-                center,
-                impacts,
-                ..
-            } = equipment
-            else {
-                continue;
-            };
-            for impact in impacts.into_iter().flatten().filter(|hit| hit.age == 0) {
-                let hit_pos = translated(center, impact.offset);
-                for _ in 0..50 {
-                    let angle = self.rng.rand_01() * std::f64::consts::TAU;
-                    let speed = 3.0 * (0.5 + 2.0 * self.rng.rand_01()) * unit;
-                    let velocity = Point::new(angle.cos() * speed, angle.sin() * speed);
-                    self.sparks.push(Spark {
-                        position: translated(hit_pos, velocity),
-                        velocity,
-                        radius: (0.45 + 0.9 * self.rng.rand_01()) * unit,
-                        color: SparkColor::Team(owner),
-                        age: 0,
-                        lifetime: 18,
-                    });
-                }
-            }
-        }
-        // Death Ray wall-pierce rubble chips (`death_ray.as`).
-        let mut wall_scratch = Vec::new();
-        for ray in snapshot
-            .death_rays()
-            .iter()
-            .filter(|ray| ray.active_left > 0 && ray.points.len() >= 2)
-        {
-            for pair in ray.points.windows(2) {
-                let rng = &mut self.rng;
-                let sparks = &mut self.sparks;
-                self.wall_grid.for_each_wall_in_segment(
-                    snapshot,
-                    pair[0],
-                    pair[1],
-                    &mut wall_scratch,
-                    |wall| {
-                        if let Some(hit) =
-                            segment_intersection(pair[0], pair[1], wall.start(), wall.end())
-                        {
-                            if rng.rand_01() <= 0.5 {
-                                let angle = rng.rand_01() * std::f64::consts::TAU;
-                                let speed = (0.5 + 2.0 * rng.rand_01()) * unit;
-                                let velocity = Point::new(angle.cos() * speed, angle.sin() * speed);
-                                sparks.push(Spark {
-                                    position: hit,
-                                    velocity,
-                                    radius: (0.45 + 0.85 * rng.rand_01()) * unit,
-                                    color: SparkColor::WallChip,
-                                    age: 0,
-                                    lifetime: 14,
-                                });
-                            }
-                        }
-                    },
-                );
-            }
-        }
     }
 
-    fn emit_track_marks(&mut self, pose: TankPose, unit: f64, tick: u64) {
-        if !tick.is_multiple_of(2) {
-            return;
-        }
-        if self.track_marks.len() + 2 > MAX_TRACK_MARKS {
-            let drain = (self.track_marks.len() + 2) - MAX_TRACK_MARKS;
-            self.track_marks.drain(0..drain);
-        }
-        for side in [-1.0, 1.0] {
-            let pos = local(pose.position, pose.angle_deg, unit, side * 5.6, 7.6);
-            self.track_marks.push(TrackMark {
-                position: pos,
-                angle_deg: pose.angle_deg,
-                unit,
-                age: 0,
-                lifetime: 40,
-            });
-        }
-    }
-
-    fn track_dust(&mut self, pose: TankPose, motion: Point, unit: f64) {
-        let backward = scaled(motion, -3.0 * unit / magnitude(motion));
-        for side in [-1.0, 1.0] {
-            let position = local(pose.position, pose.angle_deg, unit, side * 6.0, 9.0);
-            let velocity = translated(backward, scaled(jitter(&mut self.rng), unit));
-            self.clouds
-                .push(cloud(position, velocity, unit, DUST, 45.0, LANDING));
-        }
-        if self.rng.rand_01() > 0.3 {
-            let velocity = translated(
-                scaled(backward, 5.0 / 3.0),
-                scaled(jitter(&mut self.rng), unit),
-            );
-            let side_jitter = (self.rng.rand_01() - 0.5) * 4.0;
-            let position = Point::new(
-                pose.position.x + velocity.x * (1.0 + 3.0 * self.rng.rand_01())
-                    - velocity.y * side_jitter,
-                pose.position.y + velocity.y * (1.0 + 3.0 * self.rng.rand_01())
-                    + velocity.x * side_jitter,
-            );
-            self.sparks.push(Spark {
-                position,
-                velocity,
-                radius: (0.5 + self.rng.rand_01()) * unit,
-                color: SparkColor::WallChip,
-                age: 0,
-                lifetime: 10,
-            });
-        }
-    }
-
-    fn snort(&mut self, center: Point, angle: f64, unit: f64, count: usize) {
-        for _ in 0..count {
-            let side = if self.rng.rand_01() > 0.5 { 1.0 } else { -1.0 };
-            let position = local(center, angle, unit, 3.125 * side, 3.125);
-            let direction = local(
-                Point::new(0.0, 0.0),
-                angle - 0.9_f64.to_degrees() * side,
-                unit,
-                5.0 * side,
-                0.0,
-            );
-            let velocity = translated(direction, scaled(jitter(&mut self.rng), unit));
-            let rgb = if self.rng.rand_01() > 0.35 {
-                WHITE
+    /// Emits `spawnSmokeSkidMarks` (`2` `0xAAAAAA` `10*u` floor discs) + `70%` `spawnRubbleSkidMarks`
+    /// (`1` `0x4D4D4D` stone chip dot) ONLY when scraping a maze wall (`gameTank.as:241-330`).
+    fn emit_wall_skid_marks(&mut self, pose: TankPose, motion: Point, unit: f64) {
+        let forward = local(Point::new(0.0, 0.0), pose.angle_deg, 1.0, 0.0, -1.0);
+        let proj = motion.x * forward.x + motion.y * forward.y;
+        // `gameTank.as:250, 298`: per-substep `moveSize` is ~`0.8 * unit` (`proj / 5.0`), or `±0.5 * unit` when turning in place.
+        let neg_move = if proj.abs() < 0.05 * unit {
+            if self.rng.rand_01() <= 0.5 {
+                0.5 * unit
             } else {
-                0xC5CED7
-            };
-            self.clouds
-                .push(cloud(position, velocity, unit, rgb, 58.0, SNORT));
+                -0.5 * unit
+            }
+        } else {
+            (-proj / 5.0).clamp(-1.6 * unit, 1.6 * unit)
+        };
+
+        for _ in 0..2 {
+            let vx = neg_move * forward.x * 3.0 + signed(&mut self.rng) * unit;
+            let vy = neg_move * forward.y * 3.0 + signed(&mut self.rng) * unit;
+            let vel = Point::new(vx, vy);
+            let mult = 1.0 + 3.0 * self.rng.rand_01();
+            let pos = Point::new(
+                pose.position.x + vx * mult + signed(&mut self.rng) * unit,
+                pose.position.y + vy * mult + signed(&mut self.rng) * unit,
+            );
+            let alpha = f64::from(40 + self.rng.rand_int(20));
+            let mut c = new_cloud(pos, vel, unit, DUST, alpha, LANDING_DUST);
+            c.prev_position = between(pose.position, pos, 0.7);
+            self.clouds.push(c);
+        }
+
+        if self.rng.rand_01() <= 0.7 {
+            let vx = neg_move * forward.x * 5.0 + signed(&mut self.rng) * unit;
+            let vy = neg_move * forward.y * 5.0 + signed(&mut self.rng) * unit;
+            let vel = Point::new(vx, vy);
+            let mult = 1.0 + 3.0 * self.rng.rand_01();
+            let side_j = (self.rng.rand_01() - 0.5) * 4.0;
+            let pos = Point::new(
+                pose.position.x + vx * mult + signed(&mut self.rng) * unit - vy * side_j,
+                pose.position.y + vy * mult + signed(&mut self.rng) * unit + vx * side_j,
+            );
+            let radius = 0.5 * (1.0 + 2.0 * self.rng.rand_01()) * unit;
+            self.dots.push(DotParticle {
+                prev_position: between(pose.position, pos, 0.75),
+                position: pos,
+                velocity: vel,
+                radius,
+                damping: 0.85,
+                color: DotColor::Fixed(WALL_CHIP_RGB),
+                ground: true,
+                prev_alpha: 100.0,
+                alpha: 100.0,
+                rule: DotFadeRule::WallSkidRubble,
+            });
         }
     }
 
-    fn toro_exhaust(&mut self, pose: TankPose, unit: f64, ticks_left: u32) {
-        let strong = ticks_left.is_multiple_of(3);
-        let alpha = if strong { 66.0 } else { 30.0 };
-        for side in [-1.0, 1.0] {
-            let position = local(pose.position, pose.angle_deg, unit, 5.9 * side, 10.4);
-            let velocity = local(Point::new(0.0, 0.0), pose.angle_deg, unit, side, 4.8);
-            let velocity = translated(velocity, scaled(jitter(&mut self.rng), 0.7 * unit));
-            self.clouds.push(cloud(
-                position,
-                velocity,
+    /// Exact `elToro.as:30-81` `snort(angle)`: 15 grey `4*u` discs at `20%` alpha, `+5%/tick`, below tank.
+    fn emit_toro_snort(&mut self, pose: TankPose, scale: f64, unit: f64, count: usize) {
+        let angle = (pose.angle_deg - 90.0).to_radians();
+        let (sin_a, cos_a) = angle.sin_cos();
+        let el_toro_pos = Point::new(
+            pose.position.x + cos_a * scale * 4.5 / 16.0,
+            pose.position.y + sin_a * scale * 4.5 / 16.0,
+        );
+        for _ in 0..count {
+            let right_nostril = self.rng.rand_01() > 0.5;
+            let (vx, vy, sx, sy) = if right_nostril {
+                let a = angle + 0.9;
+                (
+                    (a.sin() * 5.0 + 2.0 * (self.rng.rand_01() - 0.5)) * unit,
+                    (-a.cos() * 5.0 + 2.0 * (self.rng.rand_01() - 0.5)) * unit,
+                    el_toro_pos.x + (-cos_a + sin_a) * scale / 16.0,
+                    el_toro_pos.y + (-sin_a - cos_a) * scale / 16.0,
+                )
+            } else {
+                let a = angle - 0.9;
+                (
+                    (-a.sin() * 5.0 + 2.0 * (self.rng.rand_01() - 0.5)) * unit,
+                    (a.cos() * 5.0 + 2.0 * (self.rng.rand_01() - 0.5)) * unit,
+                    el_toro_pos.x + (-cos_a - sin_a) * scale / 16.0,
+                    el_toro_pos.y + (-sin_a + cos_a) * scale / 16.0,
+                )
+            };
+            let rgb = (6 + self.rng.rand_int(4)) * GRAY_STEP;
+            self.clouds.push(new_cloud(
+                Point::new(sx, sy),
+                Point::new(vx, vy),
                 unit,
-                0x7898B5,
-                alpha,
-                TORO_EXHAUST,
-            ));
-            self.clouds.push(cloud(
-                position,
-                velocity,
-                unit,
-                WHITE,
-                alpha,
-                CloudStyle {
-                    diameter: 3.6,
-                    ..TORO_EXHAUST
-                },
+                rgb,
+                20.0,
+                TORO_SNORT_SMOKE,
             ));
         }
     }
 
     // --- Drawing routines over `Painter` (caller sets `world_xf` on `painter` beforehand) ---
 
-    pub fn draw_track_marks(&mut self, painter: &mut dyn Painter, origin: Point) {
-        if self.track_marks.is_empty() {
-            return;
-        }
-        let cache_key = (self.vfx_step_serial, origin.x.to_bits(), origin.y.to_bits());
-        if self.track_cache_key != Some(cache_key) {
-            for bucket in &mut self.track_path_buckets {
-                bucket.clear();
-            }
-            for mark in &self.track_marks {
-                let life = 1.0 - f32::from(mark.age) / f32::from(mark.lifetime.max(1));
-                let alpha = (46.0 * life * life).round() as u8;
-                if alpha <= 3 {
-                    continue;
-                }
-                let tier = ((usize::from(alpha).saturating_sub(4)) * 6 / 43).min(5);
-                let cx = mark.position.x + origin.x;
-                let cy = mark.position.y + origin.y;
-                let (sin, cos) = mark.angle_deg.to_radians().sin_cos();
-                let u = mark.unit;
-                let dx_x = cos * 1.25 * u;
-                let dx_y = sin * 1.25 * u;
-                let dy_x = -sin * 0.85 * u;
-                let dy_y = cos * 0.85 * u;
-                let p0 = ((cx - dx_x - dy_x) as f32, (cy - dx_y - dy_y) as f32);
-                let p1 = ((cx + dx_x - dy_x) as f32, (cy + dx_y - dy_y) as f32);
-                let p2 = ((cx + dx_x + dy_x) as f32, (cy + dx_y + dy_y) as f32);
-                let p3 = ((cx - dx_x + dy_x) as f32, (cy - dx_y + dy_y) as f32);
-                let cmds = &mut self.track_path_buckets[tier];
-                cmds.push(PathCmd::MoveTo(p0.0, p0.1));
-                cmds.push(PathCmd::LineTo(p1.0, p1.1));
-                cmds.push(PathCmd::LineTo(p2.0, p2.1));
-                cmds.push(PathCmd::LineTo(p3.0, p3.1));
-                cmds.push(PathCmd::Close);
-            }
-            self.track_cache_key = Some(cache_key);
-        }
-
-        for (bucket, &alpha) in self.track_path_buckets.iter().zip(&TRACK_ALPHA_BUCKETS) {
-            if !bucket.is_empty() {
-                painter.fill_path(bucket, Rgba::rgba(0x888888, alpha));
-            }
-        }
-    }
-
     pub fn draw_clouds(
         &mut self,
         painter: &mut dyn Painter,
+        frame: RenderFrame<'_>,
         origin: Point,
-        ground: bool,
-        snapshot: &RenderSnapshot,
+        layer: CloudLayer,
         laika: bool,
     ) {
-        self.checked_cloud_ids.clear();
-        for bucket in &mut self.cloud_buckets {
+        let snapshot = frame.snapshot;
+        let sub = frame.alpha();
+        self.checked_disc_ids.clear();
+        for bucket in &mut self.disc_buckets {
             bucket.clear();
         }
         for c in &self.clouds {
-            if c.style.ground != ground {
+            if c.style.layer != layer {
                 continue;
             }
-            let alpha_u8 = opacity(c.alpha);
-            if alpha_u8 < 4 || c.radius <= 0.0 {
+            let interp_alpha = c.prev_alpha + (c.alpha - c.prev_alpha) * sub;
+            let alpha_u8 = opacity(interp_alpha);
+            let interp_radius = c.prev_radius + (c.radius - c.prev_radius) * sub;
+            if alpha_u8 < 2 || interp_radius <= 0.0 {
                 continue;
             }
-            let center = translated(c.position, origin);
-            let rgb = c.team_target.map_or(c.rgb, |id| {
-                TankColors::player_for_snapshot(id, snapshot, laika).turret
+            let pos = between(c.prev_position, c.position, sub);
+            let center = translated(pos, origin);
+            let rgb = c.target_body_owner.map_or(c.rgb, |id| {
+                TankColors::player_for_snapshot(id, snapshot, laika).body
             });
-            let key = (c.style.soft, rgb);
             let sprite = self
-                .cloud_sprites
-                .entry(key)
-                .or_insert_with(|| bake_cloud_sprite(key.0, key.1));
-            if !self.checked_cloud_ids.contains(&sprite.id) {
-                self.checked_cloud_ids.push(sprite.id);
+                .disc_sprites
+                .entry(rgb)
+                .or_insert_with(|| bake_disc_sprite(rgb));
+            if !self.checked_disc_ids.contains(&sprite.id) {
+                self.checked_disc_ids.push(sprite.id);
                 if !painter.has_sprite(sprite.id) {
                     painter.register_sprite(sprite.id, &sprite.bitmap);
                 }
             }
-            let half = c.radius as f32 * sprite.pad_ratio;
+            let half = interp_radius as f32 * sprite.pad_ratio;
             let size = half * 2.0;
             let bucket_idx = ((usize::from(alpha_u8) * CLOUD_ALPHA_BUCKET_COUNT) / 256)
                 .min(CLOUD_ALPHA_BUCKET_COUNT - 1);
-            self.cloud_buckets[bucket_idx].push((
+            self.disc_buckets[bucket_idx].push((
                 sprite.id,
                 center.x as f32 - half,
                 center.y as f32 - half,
@@ -1928,7 +2489,7 @@ impl Vfx {
             ));
         }
 
-        for (bucket_idx, bucket) in self.cloud_buckets.iter_mut().enumerate() {
+        for (bucket_idx, bucket) in self.disc_buckets.iter_mut().enumerate() {
             if bucket.is_empty() {
                 continue;
             }
@@ -1940,230 +2501,556 @@ impl Vfx {
         }
     }
 
-    pub fn draw_particles(
+    pub fn draw_dots(
         &mut self,
         painter: &mut dyn Painter,
+        frame: RenderFrame<'_>,
         origin: Point,
-        unit: f64,
+        ground: bool,
         laika: bool,
-        snapshot: &RenderSnapshot,
     ) {
-        self.draw_clouds(painter, origin, false, snapshot, laika);
-
-        if !self.sparks.is_empty() {
-            self.spark_tail_batches.reset();
-            self.spark_body_batches.reset();
-
-            for spark in &self.sparks {
-                let cx = spark.position.x + origin.x;
-                let cy = spark.position.y + origin.y;
-                let life = 1.0 - f64::from(spark.age) / f64::from(spark.lifetime.max(1));
-                let radius = spark.radius * (0.45 + life * 0.55);
-                if radius <= 0.0 {
-                    continue;
-                }
-                let (rgb, alpha) = match spark.color {
-                    SparkColor::Team(owner) => (
-                        TankColors::player_for_snapshot(owner, snapshot, laika).turret,
-                        118.0,
-                    ),
-                    SparkColor::Charcoal => (0x19181B, 118.0),
-                    SparkColor::WallChip => (0x4D4D4D, 235.0),
-                    SparkColor::Ember => (0xE7953A, 192.0),
-                };
-
-                let tail_alpha = (alpha * life * 0.22) as u8;
-                if tail_alpha >= 6 {
-                    let tx = cx - spark.velocity.x * 0.56;
-                    let ty = cy - spark.velocity.y * 0.56;
-                    if (tx - cx).abs() > 1e-4 || (ty - cy).abs() > 1e-4 {
-                        let q_tail = if tail_alpha <= 24 {
-                            SPARK_TAIL_ALPHAS[0]
-                        } else if tail_alpha <= 44 {
-                            SPARK_TAIL_ALPHAS[1]
-                        } else {
-                            SPARK_TAIL_ALPHAS[2]
-                        };
-                        let cmds = self.spark_tail_batches.bucket_mut((rgb, q_tail));
-                        cmds.push(PathCmd::MoveTo(tx as f32, ty as f32));
-                        cmds.push(PathCmd::LineTo(cx as f32, cy as f32));
-                    }
-                }
-
-                let body_alpha = (alpha * life.sqrt()) as u8;
-                if body_alpha >= 4 {
-                    let q_body = if body_alpha <= 95 {
-                        SPARK_BODY_ALPHAS[0]
-                    } else if body_alpha <= 159 {
-                        SPARK_BODY_ALPHAS[1]
-                    } else if body_alpha <= 217 {
-                        SPARK_BODY_ALPHAS[2]
-                    } else {
-                        SPARK_BODY_ALPHAS[3]
-                    };
-                    let v_len = spark.velocity.x.hypot(spark.velocity.y);
-                    let (sin, cos) = if v_len > 1e-9 {
-                        (spark.velocity.y / v_len, spark.velocity.x / v_len)
-                    } else {
-                        (0.0, 1.0)
-                    };
-                    let p0 = (
-                        (cx + radius * cos * 1.27) as f32,
-                        (cy + radius * sin * 1.27) as f32,
-                    );
-                    let p1 = (
-                        (cx - radius * sin * 0.85) as f32,
-                        (cy + radius * cos * 0.85) as f32,
-                    );
-                    let p2 = (
-                        (cx - radius * cos * 1.04) as f32,
-                        (cy - radius * sin * 1.04) as f32,
-                    );
-                    let p3 = (
-                        (cx + radius * sin * 0.72) as f32,
-                        (cy - radius * cos * 0.72) as f32,
-                    );
-                    let cmds = self.spark_body_batches.bucket_mut((rgb, q_body));
-                    cmds.push(PathCmd::MoveTo(p0.0, p0.1));
-                    cmds.push(PathCmd::LineTo(p1.0, p1.1));
-                    cmds.push(PathCmd::LineTo(p2.0, p2.1));
-                    cmds.push(PathCmd::LineTo(p3.0, p3.1));
-                    cmds.push(PathCmd::Close);
-                }
-            }
-
-            let tail_stroke = StrokeStyle {
-                width: (0.95 * unit).max(0.75) as f32,
-                cap: LineCapStyle::Butt,
-                join: LineJoinStyle::Miter,
-            };
-            for entry in self.spark_tail_batches.active_entries() {
-                if !entry.cmds.is_empty() {
-                    let (rgb, a) = entry.key;
-                    painter.stroke_path(&entry.cmds, Rgba::rgba(rgb, a), tail_stroke);
-                }
-            }
-            for entry in self.spark_body_batches.active_entries() {
-                if !entry.cmds.is_empty() {
-                    let (rgb, a) = entry.key;
-                    painter.fill_path(&entry.cmds, Rgba::rgba(rgb, a));
-                }
-            }
+        if self.dots.is_empty() {
+            return;
         }
-
-        if !self.debris.is_empty() {
-            self.debris_fill_batches.reset();
-            for bucket in &mut self.debris_stroke_buckets {
-                bucket.clear();
-            }
-            for fragment in &self.debris {
-                let alpha = opacity(fragment.alpha);
-                if alpha == 0 {
-                    continue;
-                }
-                let tier = if alpha <= 95 {
-                    0
-                } else if alpha <= 159 {
-                    1
-                } else if alpha <= 223 {
-                    2
-                } else {
-                    3
-                };
-                let q_alpha = DEBRIS_ALPHAS[tier];
-                let cx = fragment.position.x + origin.x;
-                let cy = fragment.position.y + origin.y;
-                let (sin, cos) = fragment.angle.to_radians().sin_cos();
-                let pts = fragment.corners.map(|p| {
-                    (
-                        (cx + unit * (cos * p.x - sin * p.y)) as f32,
-                        (cy + unit * (sin * p.x + cos * p.y)) as f32,
-                    )
-                });
-                let rgb = TankColors::player_for_snapshot(fragment.owner, snapshot, laika)
-                    .debris(fragment.track);
-
-                let fill_cmds = self.debris_fill_batches.bucket_mut((rgb, q_alpha));
-                fill_cmds.push(PathCmd::MoveTo(pts[0].0, pts[0].1));
-                fill_cmds.push(PathCmd::LineTo(pts[1].0, pts[1].1));
-                fill_cmds.push(PathCmd::LineTo(pts[2].0, pts[2].1));
-                fill_cmds.push(PathCmd::LineTo(pts[3].0, pts[3].1));
-                fill_cmds.push(PathCmd::Close);
-
-                let stroke_cmds = &mut self.debris_stroke_buckets[tier];
-                stroke_cmds.push(PathCmd::MoveTo(pts[0].0, pts[0].1));
-                stroke_cmds.push(PathCmd::LineTo(pts[1].0, pts[1].1));
-                stroke_cmds.push(PathCmd::LineTo(pts[2].0, pts[2].1));
-                stroke_cmds.push(PathCmd::LineTo(pts[3].0, pts[3].1));
-                stroke_cmds.push(PathCmd::Close);
-            }
-
-            for entry in self.debris_fill_batches.active_entries() {
-                if !entry.cmds.is_empty() {
-                    let (rgb, a) = entry.key;
-                    painter.fill_path(&entry.cmds, Rgba::rgba(rgb, a));
-                }
-            }
-            let debris_stroke = StrokeStyle::round((0.95 * unit).max(0.8) as f32);
-            for (cmds, &a) in self.debris_stroke_buckets.iter().zip(&DEBRIS_ALPHAS) {
-                if !cmds.is_empty() {
-                    painter.stroke_path(cmds, Rgba::rgba(BLACK, a), debris_stroke);
-                }
-            }
+        let snapshot = frame.snapshot;
+        let sub = frame.alpha();
+        self.checked_disc_ids.clear();
+        for bucket in &mut self.disc_buckets {
+            bucket.clear();
         }
-
-        for flash in &self.flashes {
-            let Some(angle) = flash.muzzle_angle else {
+        for dot in &self.dots {
+            if dot.ground != ground {
                 continue;
+            }
+            let interp_alpha = dot.prev_alpha + (dot.alpha - dot.prev_alpha) * sub;
+            let alpha_u8 = opacity(interp_alpha);
+            if alpha_u8 < 2 || dot.radius <= 0.0 {
+                continue;
+            }
+            let pos = between(dot.prev_position, dot.position, sub);
+            let center = translated(pos, origin);
+            let rgb = match dot.color {
+                DotColor::Fixed(c) => c,
+                DotColor::OwnerBody(owner) => {
+                    TankColors::player_for_snapshot(owner, snapshot, laika).body
+                }
             };
-            let progress = f64::from(flash.age) / f64::from(flash.lifetime.max(1));
-            let radius = flash.radius * (1.0 + progress);
-            let center = translated(flash.position, origin);
-            let alpha = (255.0 * (1.0 - progress)) as u8;
+            let sprite = self
+                .disc_sprites
+                .entry(rgb)
+                .or_insert_with(|| bake_disc_sprite(rgb));
+            if !self.checked_disc_ids.contains(&sprite.id) {
+                self.checked_disc_ids.push(sprite.id);
+                if !painter.has_sprite(sprite.id) {
+                    painter.register_sprite(sprite.id, &sprite.bitmap);
+                }
+            }
+            let half = (dot.radius as f32).max(0.45) * sprite.pad_ratio;
+            let size = half * 2.0;
+            let bucket_idx = ((usize::from(alpha_u8) * CLOUD_ALPHA_BUCKET_COUNT) / 256)
+                .min(CLOUD_ALPHA_BUCKET_COUNT - 1);
+            self.disc_buckets[bucket_idx].push((
+                sprite.id,
+                center.x as f32 - half,
+                center.y as f32 - half,
+                size,
+            ));
+        }
+
+        for (bucket_idx, bucket) in self.disc_buckets.iter_mut().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            let bucket_alpha = (bucket_idx + 1) as f32 / (CLOUD_ALPHA_BUCKET_COUNT as f32);
+            for &(id, dst_x, dst_y, size) in bucket.iter() {
+                painter.draw_sprite(id, dst_x, dst_y, size, size, bucket_alpha);
+            }
+            bucket.clear();
+        }
+    }
+
+    pub fn draw_debris(
+        &mut self,
+        painter: &mut dyn Painter,
+        frame: RenderFrame<'_>,
+        origin: Point,
+        laika: bool,
+    ) {
+        if self.debris.is_empty() {
+            return;
+        }
+        let snapshot = frame.snapshot;
+        let unit = snapshot.scale() / 50.0;
+        let sub = frame.alpha();
+
+        self.debris_fill_batches.reset();
+        for bucket in &mut self.debris_stroke_buckets {
+            bucket.clear();
+        }
+        for fragment in &self.debris {
+            let interp_alpha = fragment.prev_alpha + (fragment.alpha - fragment.prev_alpha) * sub;
+            let alpha = opacity(interp_alpha);
             if alpha == 0 {
                 continue;
             }
-            let points = [
-                (0.0, -1.6),
-                (0.24, -0.4),
-                (0.66, 0.1),
-                (0.19, 0.22),
-                (0.0, 0.65),
-                (-0.19, 0.22),
-                (-0.66, 0.1),
-                (-0.24, -0.4),
-            ]
-            .map(|(x, y)| {
-                let pt = local(center, angle, radius, x, y);
-                (pt.x as f32, pt.y as f32)
+            let tier = ((usize::from(alpha) * DEBRIS_ALPHA_BUCKET_COUNT) / 256)
+                .min(DEBRIS_ALPHA_BUCKET_COUNT - 1);
+            let q_alpha = (((tier + 1) * 255) / DEBRIS_ALPHA_BUCKET_COUNT) as u8;
+
+            let pos = between(fragment.prev_position, fragment.position, sub);
+            let ang = fragment.prev_angle + (fragment.angle - fragment.prev_angle) * sub;
+            let cx = pos.x + origin.x;
+            let cy = pos.y + origin.y;
+            let (sin, cos) = ang.to_radians().sin_cos();
+            let pts = fragment.corners.map(|p| {
+                (
+                    (cx + unit * (cos * p.x - sin * p.y)) as f32,
+                    (cy + unit * (sin * p.x + cos * p.y)) as f32,
+                )
             });
-            painter.fill_polygon(&points, Rgba::rgba(0xFFAE39, alpha));
-            painter.fill_circle(
-                center.x as f32,
-                center.y as f32,
-                (0.35 * radius) as f32,
-                Rgba::rgba(WHITE, alpha),
+            let rgb = TankColors::player_for_snapshot(fragment.owner, snapshot, laika)
+                .debris(fragment.track);
+
+            let fill_cmds = self.debris_fill_batches.bucket_mut((rgb, q_alpha));
+            fill_cmds.push(PathCmd::MoveTo(pts[0].0, pts[0].1));
+            fill_cmds.push(PathCmd::LineTo(pts[1].0, pts[1].1));
+            fill_cmds.push(PathCmd::LineTo(pts[2].0, pts[2].1));
+            fill_cmds.push(PathCmd::LineTo(pts[3].0, pts[3].1));
+            fill_cmds.push(PathCmd::Close);
+
+            let stroke_cmds = &mut self.debris_stroke_buckets[tier];
+            stroke_cmds.push(PathCmd::MoveTo(pts[0].0, pts[0].1));
+            stroke_cmds.push(PathCmd::LineTo(pts[1].0, pts[1].1));
+            stroke_cmds.push(PathCmd::LineTo(pts[2].0, pts[2].1));
+            stroke_cmds.push(PathCmd::LineTo(pts[3].0, pts[3].1));
+            stroke_cmds.push(PathCmd::Close);
+        }
+
+        for entry in self.debris_fill_batches.active_entries() {
+            if !entry.cmds.is_empty() {
+                let (rgb, a) = entry.key;
+                painter.fill_path(&entry.cmds, Rgba::rgba(rgb, a));
+            }
+        }
+        // `frame_53.as:870`: `f.lineStyle(1, 0, 100)` crisp 1px black outline!
+        let debris_stroke = StrokeStyle::round(1.0);
+        for (tier, cmds) in self.debris_stroke_buckets.iter().enumerate() {
+            if !cmds.is_empty() {
+                let q_alpha = (((tier + 1) * 255) / DEBRIS_ALPHA_BUCKET_COUNT) as u8;
+                painter.stroke_path(cmds, Rgba::rgba(BLACK, q_alpha), debris_stroke);
+            }
+        }
+    }
+
+    /// Authentic `deathRay.as` on `mazebg` (below `mazemc` walls):
+    /// - Zero muzzle charge orb or radial spokes during `warmup_left > 0`.
+    /// - Dual counter-scrolling 10-stop linear gradient (`owner_rot + 90°` full width + `owner_rot - 90°` half width).
+    /// - 1-tick 8-segment solid `owner.turretColor` jagged electric arcs at wall-pierce `collisionPoints`.
+    pub fn draw_death_rays(
+        &mut self,
+        painter: &mut dyn Painter,
+        frame: RenderFrame<'_>,
+        origin: Point,
+        laika: bool,
+    ) {
+        if self.death_rays.is_empty() {
+            return;
+        }
+        let snapshot = frame.snapshot;
+        let unit = snapshot.scale() / 50.0;
+        let sub = frame.alpha();
+        let sub_f32 = sub as f32;
+        let half_box = (750.0 * unit) as f32;
+
+        let mut pts_buf: Vec<(f32, f32)> = Vec::new();
+        let mut stops = [GradientStop {
+            offset: 0.0,
+            color: Rgba::WHITE,
+        }; 10];
+
+        for state in &self.death_rays {
+            let owner_rgb = TankColors::player_for_snapshot(state.owner, snapshot, laika).turret;
+
+            // Draw 1-tick solid `ownerColor` wall-pierce jagged electric arcs (`deathRay.as:196-223`).
+            for arc in &state.arcs {
+                let mut arc_pts = [(0.0f32, 0.0f32); 9];
+                for (dst, &src) in arc_pts.iter_mut().zip(&arc.points) {
+                    let tp = translated(src, origin);
+                    *dst = (tp.x as f32, tp.y as f32);
+                }
+                painter.stroke_polyline(
+                    &arc_pts,
+                    false,
+                    Rgba::rgb(owner_rgb),
+                    StrokeStyle::round((arc.width as f32).max(0.8)),
+                );
+            }
+
+            let thickness =
+                state.prev_thickness + (state.curr_thickness - state.prev_thickness) * sub;
+            if thickness <= 0.02 || state.points.len() < 2 {
+                continue;
+            }
+
+            pts_buf.clear();
+            pts_buf.extend(state.points.iter().map(|&p| {
+                let tp = translated(p, origin);
+                (tp.x as f32, tp.y as f32)
+            }));
+
+            state.build_stops(sub_f32, owner_rgb, &mut stops);
+
+            let orig = translated(state.origin, origin);
+            let ox = orig.x as f32;
+            let oy = orig.y as f32;
+            let r1 = (state.owner_angle_deg + 90.0).to_radians();
+            let (sin_r1, cos_r1) = (r1.sin() as f32, r1.cos() as f32);
+            let x0 = ox - half_box * cos_r1;
+            let y0 = oy - half_box * sin_r1;
+            let x1 = ox + half_box * cos_r1;
+            let y1 = oy + half_box * sin_r1;
+
+            let outer_w = thickness as f32;
+            let inner_w = (0.5 * thickness) as f32;
+
+            // Pass 1 (`deathRay.as:348-357`): full width along `owner_rot + 90°`.
+            painter.stroke_polyline_linear_gradient(
+                &pts_buf,
+                false,
+                x0,
+                y0,
+                x1,
+                y1,
+                &stops,
+                StrokeStyle::round(outer_w),
+            );
+            // Pass 2 (`deathRay.as:358-367`): half width along `owner_rot - 90°` (exact opposite gradient axis!).
+            if inner_w > 0.05 {
+                painter.stroke_polyline_linear_gradient(
+                    &pts_buf,
+                    false,
+                    x1,
+                    y1,
+                    x0,
+                    y0,
+                    &stops,
+                    StrokeStyle::round(inner_w),
+                );
+            }
+        }
+    }
+
+    /// Persistent `8x8` scrolling hex lattice on `mazebg` (`shieldGraphic.as:227-250`).
+    pub fn draw_shield_hex_grids(
+        &mut self,
+        painter: &mut dyn Painter,
+        frame: RenderFrame<'_>,
+        origin: Point,
+        laika: bool,
+    ) {
+        if self.shield_hex_grids.is_empty() {
+            return;
+        }
+        let snapshot = frame.snapshot;
+        let unit = snapshot.scale() / 50.0;
+        let sub = frame.alpha();
+        let mut fill_cmds = Vec::with_capacity(SHIELD_GRID_SIZE * SHIELD_GRID_SIZE * 8);
+
+        for grid in &self.shield_hex_grids {
+            fill_cmds.clear();
+            let base_rgb = TankColors::player_for_snapshot(grid.owner, snapshot, laika).body;
+            let mut jitter_rng = SplitMix64::new(
+                effect_tick(snapshot) ^ ((grid.owner as u64).wrapping_mul(0x9E37_79B9)) ^ 0x5E1E_D6,
+            );
+            for col_cells in &grid.hexagons {
+                for cell in col_cells {
+                    let sz = cell.prev_size + (cell.size - cell.prev_size) * sub;
+                    if sz <= 0.4 {
+                        continue;
+                    }
+                    let (jx, jy) = if cell.shake > 0 {
+                        (
+                            f64::from(cell.shake) * (jitter_rng.rand_01() - 0.5) * unit,
+                            f64::from(cell.shake) * (jitter_rng.rand_01() - 0.5) * unit,
+                        )
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let cx = cell.x + origin.x + jx;
+                    let cy = cell.y + origin.y + jy;
+                    let half = 0.5 * sz;
+                    for k in 0..6u32 {
+                        let a = (f64::from(k) / 6.0) * std::f64::consts::TAU;
+                        let px = (cx + a.sin() * half) as f32;
+                        let py = (cy + a.cos() * half) as f32;
+                        if k == 0 {
+                            fill_cmds.push(PathCmd::MoveTo(px, py));
+                        } else {
+                            fill_cmds.push(PathCmd::LineTo(px, py));
+                        }
+                    }
+                    fill_cmds.push(PathCmd::Close);
+                }
+            }
+            if !fill_cmds.is_empty() {
+                // `shieldGraphic.as:233-234`: `beginFill(shieldColor, 50); lineStyle(1, 0x555555, 50);`
+                painter.fill_path(&fill_cmds, Rgba::rgba(base_rgb, 128));
+                painter.stroke_path(
+                    &fill_cmds,
+                    Rgba::rgba(HEX_STROKE_RGB, 128),
+                    StrokeStyle::round(1.0),
+                );
+            }
+        }
+    }
+
+    /// Dual impact-peeling radial-gradient sphere + central white wave on `game` (`shield.as:30-98`).
+    pub fn draw_shields(
+        &mut self,
+        painter: &mut dyn Painter,
+        frame: RenderFrame<'_>,
+        origin: Point,
+        laika: bool,
+    ) {
+        if self.shield_domes.is_empty() {
+            return;
+        }
+        let snapshot = frame.snapshot;
+        let unit = snapshot.scale() / 50.0;
+        let sub = frame.alpha();
+        let sub_f32 = sub as f32;
+        let grad_outer_r = (140.0 * unit) as f32; // `w = 4 * SHIELDSIZE * unit => outer_r = w/2 = 140 * unit`
+
+        for dome in &self.shield_domes {
+            let radius = dome.prev_radius + (dome.curr_radius - dome.prev_radius) * sub;
+            if radius <= 0.2 {
+                continue;
+            }
+            let world_center = snapshot
+                .tanks()
+                .get(dome.owner)
+                .filter(|t| t.alive)
+                .map_or(dome.center, |tank| frame.tank_pose(dome.owner, tank.pose).position);
+            let center = translated(world_center, origin);
+            let cx = center.x as f32;
+            let cy = center.y as f32;
+            let r = radius as f32;
+            let base_rgb = TankColors::player_for_snapshot(dome.owner, snapshot, laika).body;
+
+            // Draw the 2 shield layers (`layerAlphas = [0, 0, 70%, 30%, 30%]`).
+            for layer in &dome.layers {
+                if let Some(hit_off) = layer.impact_offset {
+                    let f1 = layer.prev_fractions[1]
+                        + (layer.fractions[1] - layer.prev_fractions[1]) * sub_f32;
+                    if f1 >= 140.0 {
+                        // Layer has finished peeling off the opposite rim.
+                        continue;
+                    }
+                    let f2 = layer.prev_fractions[2]
+                        + (layer.fractions[2] - layer.prev_fractions[2]) * sub_f32;
+                    let f3 = layer.prev_fractions[3]
+                        + (layer.fractions[3] - layer.prev_fractions[3]) * sub_f32;
+                    let stops = [
+                        GradientStop {
+                            offset: 0.0,
+                            color: Rgba::rgba(base_rgb, 0),
+                        },
+                        GradientStop {
+                            offset: (f1 / 255.0).clamp(0.0, 1.0),
+                            color: Rgba::rgba(base_rgb, 0),
+                        },
+                        GradientStop {
+                            offset: (f2 / 255.0).clamp(0.0, 1.0),
+                            color: Rgba::rgba(base_rgb, 179),
+                        },
+                        GradientStop {
+                            offset: (f3 / 255.0).clamp(0.0, 1.0),
+                            color: Rgba::rgba(base_rgb, 77),
+                        },
+                        GradientStop {
+                            offset: (250.0 / 255.0),
+                            color: Rgba::rgba(base_rgb, 77),
+                        },
+                    ];
+                    painter.fill_circle_radial_gradient(
+                        cx,
+                        cy,
+                        r,
+                        cx + hit_off.x as f32,
+                        cy + hit_off.y as f32,
+                        grad_outer_r,
+                        &stops,
+                    );
+                } else {
+                    // Unhit layer sits inside the uniform 30% pad region (`77 / 255`).
+                    painter.fill_circle(cx, cy, r, Rgba::rgba(base_rgb, 77));
+                }
+            }
+
+            // Central white wave (`waveAlphas = [0, 0, wave_alpha, 0, 0]`, `waveFractions = [0, f1, f2, f3, 250]`).
+            let peak_a =
+                dome.prev_wave_alpha + (dome.wave_alpha - dome.prev_wave_alpha) * sub_f32;
+            let peak_u8 = opacity(f64::from(peak_a));
+            if peak_u8 > 1 {
+                let wf1 = dome.prev_wave_fractions[1]
+                    + (dome.wave_fractions[1] - dome.prev_wave_fractions[1]) * sub_f32;
+                let wf2 = dome.prev_wave_fractions[2]
+                    + (dome.wave_fractions[2] - dome.prev_wave_fractions[2]) * sub_f32;
+                let wf3 = dome.prev_wave_fractions[3]
+                    + (dome.wave_fractions[3] - dome.prev_wave_fractions[3]) * sub_f32;
+                let wave_stops = [
+                    GradientStop {
+                        offset: 0.0,
+                        color: Rgba::rgba(WHITE, 0),
+                    },
+                    GradientStop {
+                        offset: (wf1 / 255.0).clamp(0.0, 1.0),
+                        color: Rgba::rgba(WHITE, 0),
+                    },
+                    GradientStop {
+                        offset: (wf2 / 255.0).clamp(0.0, 1.0),
+                        color: Rgba::rgba(WHITE, peak_u8),
+                    },
+                    GradientStop {
+                        offset: (wf3 / 255.0).clamp(0.0, 1.0),
+                        color: Rgba::rgba(WHITE, 0),
+                    },
+                    GradientStop {
+                        offset: 250.0 / 255.0,
+                        color: Rgba::rgba(WHITE, 0),
+                    },
+                ];
+                painter.fill_circle_radial_gradient(cx, cy, r, cx, cy, grad_outer_r, &wave_stops);
+            }
+        }
+    }
+
+    /// Authentic `elToro.as:4-28` `trail`: solid `owner.baseColor` quads `[a, b, c, d]` below tank,
+    /// fading `80% -> 60% -> 40% -> 20% -> 0%` smoothly across 120 Hz sub-ticks!
+    pub fn draw_toro_trails(
+        &self,
+        painter: &mut dyn Painter,
+        frame: RenderFrame<'_>,
+        origin: Point,
+        laika: bool,
+    ) {
+        let snapshot = frame.snapshot;
+        let sub = frame.alpha();
+        for trail in snapshot.toro_trails().iter().rev() {
+            // At integer tick (`sub == 1.0`), `age = 0..3` -> `80%, 60%, 40%, 20%`; across sub-ticks `0..1`, interpolates smoothly!
+            let age_interp = (f64::from(trail.age) + (sub - 1.0)).max(0.0);
+            let alpha_pct = (80.0 - age_interp * 20.0).clamp(0.0, 80.0);
+            let alpha = opacity(alpha_pct);
+            if alpha == 0 {
+                continue;
+            }
+            let rgb = TankColors::player_for_snapshot(trail.owner, snapshot, laika).body;
+            let quad = trail.corners.map(|pt| {
+                let tp = translated(pt, origin);
+                (tp.x as f32, tp.y as f32)
+            });
+            painter.fill_polygon(&quad, Rgba::rgba(rgb, alpha));
+        }
+    }
+
+    /// Authentic `rCSignal.as` rear-antenna `90°` 11-stop radial-gradient cone + 10-tick collapse fade-out.
+    pub fn draw_remote_waves(
+        &self,
+        painter: &mut dyn Painter,
+        frame: RenderFrame<'_>,
+        origin: Point,
+        laika: bool,
+    ) {
+        if self.rc_signals.is_empty() {
+            return;
+        }
+        let snapshot = frame.snapshot;
+        let unit = snapshot.scale() / 50.0;
+        let sub = frame.alpha();
+        let sub_f32 = sub as f32;
+        let mut cmds = Vec::with_capacity(18);
+        let mut stops = [GradientStop {
+            offset: 0.0,
+            color: Rgba::TRANSPARENT,
+        }; 11];
+
+        for state in &self.rc_signals {
+            let master_a = (state.prev_master_alpha
+                + (state.master_alpha - state.prev_master_alpha) * sub_f32)
+                / 100.0;
+            if master_a <= 0.005 {
+                continue;
+            }
+            let angle_size =
+                state.prev_angle_size + (state.angle_size - state.prev_angle_size) * sub;
+
+            let (tank_center, antenna_world) = snapshot
+                .tanks()
+                .get(state.owner)
+                .filter(|t| t.alive)
+                .map_or((state.last_tank_center, state.last_antenna_pos), |tank| {
+                    let pose = frame.tank_pose(tank.id, tank.pose);
+                    (
+                        pose.position,
+                        local(pose.position, pose.angle_deg, unit, 0.0, 10.0),
+                    )
+                });
+            let target_world = if state.active_this_tick {
+                snapshot
+                    .projectiles()
+                    .iter()
+                    .enumerate()
+                    .find(|(_, shot)| {
+                        shot.kind == ProjectileKind::RcMissile && shot.owner == state.owner
+                    })
+                    .map_or(state.last_target_pos, |(index, &shot)| {
+                        frame.projectile(index, shot).position
+                    })
+            } else {
+                state.last_target_pos
+            };
+
+            let from = translated(antenna_world, origin);
+            let aim_delta = delta(target_world, tank_center);
+            let angle = aim_delta.y.atan2(aim_delta.x);
+            let sector_r = magnitude(aim_delta).min(70.0 * unit).max(4.0 * unit);
+
+            let rgb = TankColors::player_for_snapshot(state.owner, snapshot, laika).turret;
+            for i in 0..11 {
+                let f = state.prev_fractions[i]
+                    + (state.fractions[i] - state.prev_fractions[i]) * sub_f32;
+                let a =
+                    state.prev_alphas[i] + (state.alphas[i] - state.prev_alphas[i]) * sub_f32;
+                stops[i] = GradientStop {
+                    offset: (f / 255.0).clamp(0.0, 1.0),
+                    color: Rgba::rgba(rgb, opacity(f64::from(a * master_a))),
+                };
+            }
+
+            cmds.clear();
+            cmds.push(PathCmd::MoveTo(from.x as f32, from.y as f32));
+            let steps = 12usize;
+            let half = 0.5 * angle_size;
+            for k in 0..=steps {
+                let a = angle + half - (k as f64 / steps as f64) * angle_size;
+                let px = (from.x + a.cos() * sector_r) as f32;
+                let py = (from.y + a.sin() * sector_r) as f32;
+                cmds.push(PathCmd::LineTo(px, py));
+            }
+            cmds.push(PathCmd::Close);
+
+            painter.fill_path_radial_gradient(
+                &cmds,
+                from.x as f32,
+                from.y as f32,
+                (2.0 * sector_r) as f32,
+                &stops,
             );
         }
     }
 
-    pub fn draw_blast_flashes(&mut self, painter: &mut dyn Painter, origin: Point) {
-        for i in 0..self.flashes.len() {
-            if self.flashes[i].muzzle_angle.is_some() {
-                continue;
-            }
-            let progress =
-                f64::from(self.flashes[i].age) / f64::from(self.flashes[i].lifetime.max(1));
-            let radius = (self.flashes[i].radius * (1.0 + progress)) as f32;
-            let center = translated(self.flashes[i].position, origin);
-            let alpha = (1.0 - progress as f32).clamp(0.0, 1.0);
-            let sprite = self
-                .blast_flash_sprite
-                .get_or_insert_with(bake_blast_flash_sprite);
-            sprite.draw(painter, center.x as f32, center.y as f32, radius, alpha);
-        }
-    }
-
+    /// Authentic `aimer.as:90-98`: 100 steps (`2 * unit` each), each independently `30%` lit (`rand > 0.7`),
+    /// drawn with `3 * unit` `rgba(0,0,0,76)` round under-stroke + `2 * unit` `owner.turretColor` round core.
     pub fn draw_aimers(
         &self,
         painter: &mut dyn Painter,
@@ -2197,564 +3084,223 @@ impl Vfx {
             if !cmds.is_empty() {
                 painter.stroke_path(
                     &cmds,
-                    Rgba::rgba(BLACK, 92),
-                    StrokeStyle {
-                        width: (2.7 * unit).max(2.3) as f32,
-                        cap: LineCapStyle::Butt,
-                        join: LineJoinStyle::Round,
-                    },
+                    Rgba::rgba(BLACK, 76),
+                    StrokeStyle::round((3.0 * unit) as f32),
                 );
                 let turret = TankColors::player_for_snapshot(mark.owner, snapshot, laika).turret;
                 painter.stroke_path(
                     &cmds,
                     Rgba::rgb(turret),
-                    StrokeStyle {
-                        width: (1.75 * unit).max(1.5) as f32,
-                        cap: LineCapStyle::Butt,
-                        join: LineJoinStyle::Round,
-                    },
+                    StrokeStyle::round((2.0 * unit) as f32),
                 );
             }
         }
     }
 
+    /// Authentic `laser.as:103-120` (`3 * unit` `30%` black under-stroke + `2 * unit` `100%` `turretColor` core)
+    /// with 120 Hz arc-length sub-tick head/tail glide around wall bounce vertices!
     pub fn draw_lasers(
         &self,
         painter: &mut dyn Painter,
-        snapshot: &RenderSnapshot,
+        frame: RenderFrame<'_>,
         origin: Point,
         laika: bool,
     ) {
+        let snapshot = frame.snapshot;
         let unit = snapshot.scale() / 50.0;
-        let mut pts = Vec::new();
+        let sub = frame.alpha();
+        let mut pts: Vec<(f32, f32)> = Vec::new();
+        let mut matched_prev = [false; 16];
+
         for beam in snapshot.lasers() {
             if beam.points.len() < 2 {
                 continue;
             }
             pts.clear();
-            pts.extend(beam.points.iter().map(|&p| {
-                let tp = translated(p, origin);
-                (tp.x as f32, tp.y as f32)
-            }));
-            let turret = TankColors::player_for_snapshot(beam.owner, snapshot, laika).turret;
-            painter.stroke_polyline(
-                &pts,
-                false,
-                Rgba::rgba(BLACK, 76),
-                StrokeStyle::round((3.2 * unit).max(2.6) as f32),
-            );
-            painter.stroke_polyline(
-                &pts,
-                false,
-                Rgba::rgb(turret),
-                StrokeStyle::round((2.2 * unit).max(1.8) as f32),
-            );
-        }
-    }
-
-    pub fn draw_shields(
-        &mut self,
-        painter: &mut dyn Painter,
-        frame: RenderFrame<'_>,
-        origin: Point,
-        laika: bool,
-    ) {
-        let snapshot = frame.snapshot;
-        let unit = snapshot.scale() / 50.0;
-        for &equipment in snapshot.equipment() {
-            let EquipmentSnapshot::Shield {
-                owner,
-                center,
-                radius,
-                impacts_left,
-                wave_phase,
-                impacts,
-            } = equipment
-            else {
-                continue;
-            };
-            if radius <= 0.0 {
-                continue;
-            }
-            let center = snapshot
-                .tanks()
-                .iter()
-                .find(|tank| tank.id == owner)
-                .map_or(center, |tank| frame.tank_pose(owner, tank.pose).position);
-            let center = translated(center, origin);
-            let tint = TankColors::player_for_snapshot(owner, snapshot, laika).turret;
-            let strength = if impacts_left == 0 { 0.62_f32 } else { 1.0_f32 };
-            let scale_a = |v: u8| (f32::from(v) * strength).round() as u8;
-
-            draw_shield_hex_grid(
-                painter,
-                center,
-                radius,
-                unit,
-                tint,
-                scale_a(34),
-                scale_a(52),
-                snapshot.tick(),
-                &impacts,
-            );
-
-            let base_sprite = self
-                .shield_base_sprites
-                .entry(tint)
-                .or_insert_with(|| bake_shield_base_sprite(tint));
-            base_sprite.draw(
-                painter,
-                center.x as f32,
-                center.y as f32,
-                radius as f32,
-                strength,
-            );
-
-            let phase_idx = (wave_phase % 30) as usize;
-            let wave_sprite = self.shield_wave_sprites[phase_idx]
-                .get_or_insert_with(|| bake_shield_wave_sprite(phase_idx as u8));
-            wave_sprite.draw(
-                painter,
-                center.x as f32,
-                center.y as f32,
-                radius as f32,
-                strength,
-            );
-
-            for impact in impacts
-                .into_iter()
-                .flatten()
-                .filter(|impact| impact.age < 12)
-            {
-                let t = f64::from(impact.age) / 12.0;
-                let angle = impact.offset.y.atan2(impact.offset.x);
-                let wave_radius = radius * (0.80 - 0.26 * t);
-                let light = (212.0 * (1.0 - t).powi(2)) as u8;
-                if light == 0 {
-                    continue;
+            if sub < 0.999 {
+                let prev_match = self
+                    .prev_lasers
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, old)| {
+                        *idx < matched_prev.len()
+                            && !matched_prev[*idx]
+                            && old.owner == beam.owner
+                            && old.points.len() >= 2
+                    });
+                if let Some((idx, old)) = prev_match {
+                    matched_prev[idx] = true;
+                    interpolate_laser_polyline(&old.points, &beam.points, sub, origin, &mut pts);
+                } else {
+                    // Birth tick (`0 -> L_curr` head emergence from muzzle):
+                    slice_polyline_prefix(&beam.points, sub, origin, &mut pts);
                 }
-                let arc = arc_points(center, wave_radius, angle, 0.38 + 0.87 * t);
-                painter.stroke_polyline(
-                    &arc,
-                    false,
-                    Rgba::rgba(0xFFF1DE, light / 4),
-                    StrokeStyle::round((radius * 0.12) as f32),
-                );
-                painter.stroke_polyline(
-                    &arc,
-                    false,
-                    Rgba::rgba(WHITE, light / 2),
-                    StrokeStyle::round((radius * 0.064) as f32),
-                );
-                painter.stroke_polyline(
-                    &arc,
-                    false,
-                    Rgba::rgba(WHITE, light),
-                    StrokeStyle::round((radius * 0.028) as f32),
-                );
-            }
-        }
-    }
-
-    pub fn draw_toro_highlight(
-        &mut self,
-        painter: &mut dyn Painter,
-        center: Point,
-        angle_deg: f64,
-        unit: f64,
-        phase: ToroPhase,
-    ) {
-        let ToroPhase::Charging { ticks_left } = phase else {
-            return;
-        };
-        let alpha = (48.0 + (f64::from(ticks_left) * 1.1).sin().abs() * 84.0) as f32 / 255.0;
-        let glow = self
-            .white_glow_sprite
-            .get_or_insert_with(bake_white_glow_sprite);
-        for side in [-1.0, 1.0] {
-            let p = local(center, angle_deg, unit, side * 4.1, -12.2);
-            glow.draw(painter, p.x as f32, p.y as f32, (1.6 * unit) as f32, alpha);
-        }
-    }
-
-    pub fn draw_toro_trails(
-        &self,
-        painter: &mut dyn Painter,
-        world_xf: crate::painter::Affine2d,
-        snapshot: &RenderSnapshot,
-        origin: Point,
-        laika: bool,
-    ) {
-        let unit = snapshot.scale() / 50.0;
-        for trail in snapshot.toro_trails().iter().rev() {
-            let [a, b, c, d] = trail.corners;
-            let side = delta(d, a);
-            let angle = side.y.atan2(side.x).to_degrees();
-            let center =
-                translated(between(between(a, d, 0.5), between(b, c, 0.5), 0.5), origin);
-            let center = local(center, angle, unit, 0.0, -3.125);
-            let alpha = (108.0 - f64::from(trail.age) * 23.0).max(0.0) as u8;
-            if alpha == 0 {
-                continue;
-            }
-            let rgb = TankColors::player_for_snapshot(trail.owner, snapshot, laika).energy;
-            for (back, front, side_sign) in [(a, b, -1.0), (d, c, 1.0)] {
-                let back = translated(back, origin);
-                let front = translated(front, origin);
-                let p1 = local(front, angle, unit, 2.8 * side_sign, 0.0);
-                let p2 = local(front, angle, unit, 0.0, -2.4);
-                let shoulders = [
-                    (back.x as f32, back.y as f32),
-                    (p1.x as f32, p1.y as f32),
-                    (p2.x as f32, p2.y as f32),
-                ];
-                painter.fill_polygon(&shoulders, Rgba::rgba(rgb, alpha));
-                painter.stroke_line(
-                    back.x as f32,
-                    back.y as f32,
-                    front.x as f32,
-                    front.y as f32,
-                    Rgba::rgba(WHITE, alpha),
-                    StrokeStyle::round((0.82 * unit) as f32),
-                );
-            }
-            draw_toro_horns_painter(painter, world_xf, center, angle, unit, alpha / 2);
-        }
-    }
-
-    pub fn draw_death_rays(
-        &mut self,
-        painter: &mut dyn Painter,
-        snapshot: &RenderSnapshot,
-        origin: Point,
-        laika: bool,
-    ) {
-        let unit = snapshot.scale() / 50.0;
-        for ray in snapshot.death_rays() {
-            let rgb = TankColors::player_for_snapshot(ray.owner, snapshot, laika).energy;
-            let center = translated(ray.origin, origin);
-            if ray.charge_radius > 0.0 {
-                let charge_progress = (1.0
-                    - f64::from(ray.warmup_left) / f64::from(DEATHRAYWARMUPTIME))
-                .clamp(0.15, 1.0);
-                let pulse = 1.0 - f64::from(ray.warmup_left % 4) / 4.0;
-                let base_r = ray.charge_radius.max(3.5 * unit);
-                let outer = (base_r * (1.45 + 0.45 * pulse)) as f32;
-                let ring_r = (base_r * (1.1 + 0.85 * (1.0 - pulse))) as f32;
-                let ring_alpha =
-                    (((150.0 + 95.0 * charge_progress) * (1.0 - 0.35 * pulse)) / 255.0) as f32;
-                let (core_orb, ring_orb) = self
-                    .death_ray_orb_sprites
-                    .entry(rgb)
-                    .or_insert_with(|| bake_death_ray_orbs(rgb));
-                core_orb.draw(painter, center.x as f32, center.y as f32, outer, 1.0);
-                ring_orb.draw(
-                    painter,
-                    center.x as f32,
-                    center.y as f32,
-                    ring_r,
-                    ring_alpha.clamp(0.0, 1.0),
-                );
-
-                if ray.warmup_left > 0 {
-                    let mut charge_rng = SplitMix64::new(
-                        effect_tick(snapshot) ^ (ray.owner as u64).rotate_left(16) ^ 0xC4A8_9E11,
-                    );
-                    let spoke_count = 3 + (charge_progress * 4.0) as usize;
-                    for _ in 0..spoke_count {
-                        let a = charge_rng.rand_01() * std::f64::consts::TAU;
-                        let reach = f64::from(outer) * (1.15 + 0.75 * charge_rng.rand_01());
-                        let mid_a = a + (charge_rng.rand_01() - 0.5) * 0.55;
-                        let mid_r = reach * 0.55;
-                        let pts = [
-                            (
-                                (center.x + a.cos() * reach) as f32,
-                                (center.y + a.sin() * reach) as f32,
-                            ),
-                            (
-                                (center.x + mid_a.cos() * mid_r) as f32,
-                                (center.y + mid_a.sin() * mid_r) as f32,
-                            ),
-                            (center.x as f32, center.y as f32),
-                        ];
-                        painter.stroke_polyline(
-                            &pts,
-                            false,
-                            Rgba::rgba(rgb, 175),
-                            StrokeStyle::round((1.35 * unit).max(1.1) as f32),
-                        );
-                        painter.stroke_polyline(
-                            &pts,
-                            false,
-                            Rgba::rgba(WHITE, 220),
-                            StrokeStyle::round((0.65 * unit).max(0.55) as f32),
-                        );
-                    }
-                }
-            }
-            if ray.thickness <= 0.0 || ray.points.len() < 2 {
-                continue;
-            }
-            let pts: Vec<(f32, f32)> = ray
-                .points
-                .iter()
-                .map(|&p| {
+            } else {
+                pts.extend(beam.points.iter().map(|&p| {
                     let tp = translated(p, origin);
                     (tp.x as f32, tp.y as f32)
-                })
-                .collect();
-            let width = ray.thickness * (1.0 + 0.14 * (f64::from(ray.active_left) * 1.7).sin());
-            painter.stroke_polyline(
-                &pts,
-                false,
-                Rgba::rgba(rgb, 65),
-                StrokeStyle::round((width + 2.8 * unit) as f32),
-            );
-            painter.stroke_polyline(
-                &pts,
-                false,
-                Rgba::rgba(0x252333, 222),
-                StrokeStyle::round((width + 0.75 * unit) as f32),
-            );
-            painter.stroke_polyline(
-                &pts,
-                false,
-                Rgba::rgba(rgb, 235),
-                StrokeStyle::round(width as f32),
-            );
-            // Pulsing bright inner plasma core + scrolling white energy pulses along the beam.
-            let pulse_alpha = (185.0 + 60.0 * (f64::from(ray.active_left) * 0.9).cos().abs()) as u8;
-            painter.stroke_polyline(
-                &pts,
-                false,
-                Rgba::rgba(WHITE, pulse_alpha),
-                StrokeStyle::round((width * 0.5) as f32),
-            );
+                }));
+            }
 
-            if ray.active_left > 0 {
-                let mut arc_rng = SplitMix64::new(
-                    effect_tick(snapshot) ^ (ray.owner as u64).rotate_left(24) ^ 0xD3A7_4A1C,
+            if pts.len() >= 2 {
+                let turret = TankColors::player_for_snapshot(beam.owner, snapshot, laika).turret;
+                painter.stroke_polyline(
+                    &pts,
+                    false,
+                    Rgba::rgba(BLACK, 76),
+                    StrokeStyle::round((3.0 * unit) as f32),
                 );
-                let mut wall_scratch = Vec::new();
-                for pair in ray.points.windows(2) {
-                    self.wall_grid.for_each_wall_in_segment(
-                        snapshot,
-                        pair[0],
-                        pair[1],
-                        &mut wall_scratch,
-                        |wall| {
-                            if let Some(hit) =
-                                segment_intersection(pair[0], pair[1], wall.start(), wall.end())
-                            {
-                                if arc_rng.rand_01() <= 0.5 {
-                                    let mut jagged = [(0.0f32, 0.0f32); 9];
-                                    let mut cur = translated(hit, origin);
-                                    jagged[0] = (cur.x as f32, cur.y as f32);
-                                    for slot in jagged.iter_mut().skip(1) {
-                                        cur = Point::new(
-                                            cur.x + (arc_rng.rand_01() * 10.0 - 5.0) * unit,
-                                            cur.y + (arc_rng.rand_01() * 10.0 - 5.0) * unit,
-                                        );
-                                        *slot = (cur.x as f32, cur.y as f32);
-                                    }
-                                    painter.stroke_polyline(
-                                        &jagged,
-                                        false,
-                                        Rgba::rgba(rgb, 175),
-                                        StrokeStyle::round((1.5 * unit).max(1.2) as f32),
-                                    );
-                                    painter.stroke_polyline(
-                                        &jagged,
-                                        false,
-                                        Rgba::rgba(WHITE, 215),
-                                        StrokeStyle::round((0.75 * unit).max(0.65) as f32),
-                                    );
-                                }
-                            }
-                        },
+                painter.stroke_polyline(
+                    &pts,
+                    false,
+                    Rgba::rgb(turret),
+                    StrokeStyle::round((2.0 * unit) as f32),
+                );
+            }
+        }
+
+        // Retracting tail on the final tick when a laser disappears from `snapshot.lasers()` (`L_prev -> 0`).
+        if sub < 0.999 && !snapshot.frozen() {
+            for (idx, old) in self.prev_lasers.iter().enumerate() {
+                let already_matched = idx < matched_prev.len() && matched_prev[idx];
+                if already_matched || old.points.len() < 2 {
+                    continue;
+                }
+                if snapshot.lasers().iter().any(|b| b.owner == old.owner) {
+                    continue;
+                }
+                // Skip if the laser stopped immediately because it just killed a tank on this tick.
+                let tank_killed_at_tip = old.points.last().is_some_and(|&tip| {
+                    snapshot
+                        .tanks()
+                        .iter()
+                        .any(|t| !t.alive && distance(t.pose.position, tip) <= 32.0 * unit)
+                });
+                if tank_killed_at_tip {
+                    continue;
+                }
+                pts.clear();
+                slice_polyline_suffix(&old.points, 1.0 - sub, origin, &mut pts);
+                if pts.len() >= 2 {
+                    let turret = TankColors::player_for_snapshot(old.owner, snapshot, laika).turret;
+                    painter.stroke_polyline(
+                        &pts,
+                        false,
+                        Rgba::rgba(BLACK, 76),
+                        StrokeStyle::round((3.0 * unit) as f32),
+                    );
+                    painter.stroke_polyline(
+                        &pts,
+                        false,
+                        Rgba::rgb(turret),
+                        StrokeStyle::round((2.0 * unit) as f32),
                     );
                 }
             }
         }
-    }
-
-    pub fn draw_remote_waves(
-        &self,
-        painter: &mut dyn Painter,
-        frame: RenderFrame<'_>,
-        origin: Point,
-        laika: bool,
-    ) {
-        let snapshot = frame.snapshot;
-        let unit = snapshot.scale() / 50.0;
-        for signal in snapshot.remote_signals() {
-            let source = snapshot
-                .tanks()
-                .iter()
-                .find(|tank| tank.id == signal.owner)
-                .map_or(signal.source, |tank| {
-                    let pose = frame.tank_pose(tank.id, tank.pose);
-                    local(pose.position, pose.angle_deg, tank.tank_scale, -10.0, 0.0)
-                });
-            let target = snapshot
-                .projectiles()
-                .iter()
-                .enumerate()
-                .find(|(_, shot)| {
-                    shot.kind == ProjectileKind::RcMissile && shot.owner == signal.owner
-                })
-                .map_or(signal.target, |(index, &shot)| {
-                    frame.projectile(index, shot).position
-                });
-            let from = translated(source, origin);
-            let to = translated(target, origin);
-            let rgb = TankColors::player_for_snapshot(signal.owner, snapshot, laika).energy;
-            let heading = delta(to, from);
-            let angle = heading.y.atan2(heading.x);
-            let cone_radius = magnitude(heading)
-                .min(signal.diameter * 0.55)
-                .max(12.0 * unit);
-            let half_angle = std::f64::consts::FRAC_PI_4;
-
-            for off in [0.0, 1.0 / 3.0, 2.0 / 3.0] {
-                let p = (signal.phase + off) % 1.0;
-                let band_r = cone_radius * (0.08 + 0.84 * p);
-                let peak_alpha = (204.0 * (1.0 - p * 0.72)).round() as u8;
-                if peak_alpha <= 4 {
-                    continue;
-                }
-                let arc = arc_points(from, band_r, angle, half_angle);
-                let band_w = (cone_radius * 0.085).max(1.8 * unit) as f32;
-                painter.stroke_polyline(
-                    &arc,
-                    false,
-                    Rgba::rgba(rgb, peak_alpha / 3),
-                    StrokeStyle::round(band_w * 1.65),
-                );
-                painter.stroke_polyline(
-                    &arc,
-                    false,
-                    Rgba::rgba(rgb, peak_alpha),
-                    StrokeStyle::round(band_w * 0.72),
-                );
-            }
-        }
-    }
-
-    pub fn draw_mine_warning(
-        &self,
-        painter: &mut dyn Painter,
-        mine: &MineSnapshot,
-        center: Point,
-        unit: f64,
-        rgb: u32,
-    ) {
-        let Some(left) = mine.detonation_left else {
-            return;
-        };
-        let pulse = f64::from(MINEDETONATETIME - left.min(MINEDETONATETIME))
-            / f64::from(MINEDETONATETIME);
-        let alpha = (mine.opacity * (45.0 + 125.0 * pulse)).round() as u8;
-        if alpha == 0 {
-            return;
-        }
-        let outer_r = ((8.0 + 4.0 * pulse) * unit) as f32;
-        painter.fill_circle(
-            center.x as f32,
-            center.y as f32,
-            outer_r * 0.55,
-            Rgba::rgba(rgb, alpha / 3),
-        );
-        painter.stroke_circle(
-            center.x as f32,
-            center.y as f32,
-            outer_r * 0.84,
-            Rgba::rgba(rgb, alpha),
-            StrokeStyle::round((2.1 * unit).max(1.4) as f32),
-        );
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_shield_hex_grid(
-    painter: &mut dyn Painter,
-    center: Point,
-    radius: f64,
-    unit: f64,
-    tint: u32,
-    fill_alpha: u8,
-    stroke_alpha: u8,
-    tick: u64,
-    impacts: &[Option<tank_core::ShieldImpact>; 2],
-) {
-    if !impacts.iter().flatten().any(|hit| hit.age < 12) {
-        return;
-    }
-    let hex_size = 13.5 * unit;
-    let row_step = hex_size * 0.85;
-    if hex_size <= 1.0 || radius <= 2.0 {
-        return;
-    }
-    let min_row = ((center.y - radius) / row_step).floor() as i64 - 1;
-    let max_row = ((center.y + radius) / row_step).ceil() as i64 + 1;
-    let min_col = ((center.x - radius) / hex_size).floor() as i64 - 1;
-    let max_col = ((center.x + radius) / hex_size).ceil() as i64 + 1;
-    let stroke = StrokeStyle::round((0.9 * unit).max(0.75) as f32);
-    let mut jitter_rng = SplitMix64::new(tick ^ 0x5E1E_D6E0);
+fn polyline_length(points: &[Point]) -> f64 {
+    points.windows(2).map(|w| distance(w[0], w[1])).sum()
+}
 
-    for row in min_row..=max_row {
-        let row_offset = if row.rem_euclid(2) == 1 {
-            hex_size * 0.25
-        } else {
-            -hex_size * 0.25
-        };
-        let hy = row as f64 * row_step;
-        for col in min_col..=max_col {
-            let hx = col as f64 * hex_size + row_offset;
-            let dist = (hx - center.x).hypot(hy - center.y);
-            if dist >= radius {
-                continue;
-            }
-            let edge_scale = ((radius - dist) / (hex_size * 0.55)).clamp(0.0, 1.0);
-            let half = hex_size * 0.5 * edge_scale;
-            if half < 1.0 {
-                continue;
-            }
-            let mut shake = 0.0_f64;
-            for impact in impacts.iter().flatten().filter(|hit| hit.age < 12) {
-                let hit_pt = translated(center, impact.offset);
-                let wave_dist = (hx - hit_pt.x).hypot(hy - hit_pt.y);
-                let wave_front = f64::from(impact.age) * hex_size * 0.65;
-                if (wave_dist - wave_front).abs() < hex_size * 0.9 {
-                    shake = shake.max(5.0 * (1.0 - f64::from(impact.age) / 12.0));
-                }
-            }
-            let jx = if shake > 0.0 {
-                shake * (jitter_rng.rand_01() - 0.5) * unit
-            } else {
-                0.0
-            };
-            let jy = if shake > 0.0 {
-                shake * (jitter_rng.rand_01() - 0.5) * unit
-            } else {
-                0.0
-            };
-            if shake <= 0.0 {
-                continue;
-            }
-            let pts: [(f32, f32); 6] = std::array::from_fn(|k| {
-                let a = f64::from(k as u32) / 6.0 * std::f64::consts::TAU;
-                (
-                    (hx + jx + a.sin() * half) as f32,
-                    (hy + jy + a.cos() * half) as f32,
-                )
-            });
-            let ripple = (shake / 5.0).clamp(0.0, 1.0);
-            let fa = (f64::from(fill_alpha) * ripple).round() as u8;
-            let sa = (f64::from(stroke_alpha) * ripple).round() as u8;
-            painter.fill_polygon(&pts, Rgba::rgba(tint, fa));
-            painter.stroke_polyline(&pts, true, Rgba::rgba(WHITE, sa), stroke);
+fn slice_polyline_prefix(
+    points: &[Point],
+    fraction: f64,
+    origin: Point,
+    out: &mut Vec<(f32, f32)>,
+) {
+    let total = polyline_length(points);
+    let target = (total * fraction.clamp(0.02, 1.0)).max(1e-3);
+    let start = translated(points[0], origin);
+    out.push((start.x as f32, start.y as f32));
+    let mut acc = 0.0;
+    for pair in points.windows(2) {
+        let seg = distance(pair[0], pair[1]);
+        if seg <= 1e-9 {
+            continue;
         }
+        if acc + seg >= target {
+            let t = ((target - acc) / seg).clamp(0.0, 1.0);
+            let p = translated(between(pair[0], pair[1], t), origin);
+            out.push((p.x as f32, p.y as f32));
+            return;
+        }
+        acc += seg;
+        let p = translated(pair[1], origin);
+        out.push((p.x as f32, p.y as f32));
+    }
+}
+
+fn slice_polyline_suffix(
+    points: &[Point],
+    keep_fraction: f64,
+    origin: Point,
+    out: &mut Vec<(f32, f32)>,
+) {
+    let total = polyline_length(points);
+    let skip = total * (1.0 - keep_fraction.clamp(0.02, 1.0));
+    let mut acc = 0.0;
+    let mut started = false;
+    for pair in points.windows(2) {
+        let seg = distance(pair[0], pair[1]);
+        if seg <= 1e-9 {
+            continue;
+        }
+        if !started {
+            if acc + seg >= skip {
+                let t = ((skip - acc) / seg).clamp(0.0, 1.0);
+                let p0 = translated(between(pair[0], pair[1], t), origin);
+                let p1 = translated(pair[1], origin);
+                out.push((p0.x as f32, p0.y as f32));
+                if t < 0.9999 {
+                    out.push((p1.x as f32, p1.y as f32));
+                }
+                started = true;
+            }
+            acc += seg;
+        } else {
+            let p1 = translated(pair[1], origin);
+            out.push((p1.x as f32, p1.y as f32));
+        }
+    }
+}
+
+fn interpolate_laser_polyline(
+    prev_pts: &[Point],
+    curr_pts: &[Point],
+    sub: f64,
+    origin: Point,
+    out: &mut Vec<(f32, f32)>,
+) {
+    let prev_len = polyline_length(prev_pts);
+    let curr_len = polyline_length(curr_pts);
+    let same_tail = distance(prev_pts[0], curr_pts[0]) <= 1e-3;
+    let same_head = distance(*prev_pts.last().unwrap(), *curr_pts.last().unwrap()) <= 1e-3;
+
+    if same_tail && curr_len >= prev_len {
+        let target_len = prev_len + (curr_len - prev_len) * sub;
+        let frac = if curr_len > 1e-6 {
+            target_len / curr_len
+        } else {
+            1.0
+        };
+        slice_polyline_prefix(curr_pts, frac, origin, out);
+    } else if same_head && prev_len >= curr_len {
+        let target_len = prev_len + (curr_len - prev_len) * sub;
+        let keep_frac = if prev_len > 1e-6 {
+            target_len / prev_len
+        } else {
+            1.0
+        };
+        slice_polyline_suffix(prev_pts, keep_frac, origin, out);
+    } else {
+        // Simultaneous head advance & tail shift (if ever present): slice suffix+prefix on combined path.
+        out.extend(curr_pts.iter().map(|&p| {
+            let tp = translated(p, origin);
+            (tp.x as f32, tp.y as f32)
+        }));
     }
 }
 
@@ -2799,7 +3345,7 @@ fn shots(snapshot: &RenderSnapshot) -> impl Iterator<Item = Shot> + '_ {
         )
 }
 
-fn cloud(
+fn new_cloud(
     position: Point,
     velocity: Point,
     unit: f64,
@@ -2809,11 +3355,14 @@ fn cloud(
 ) -> Cloud {
     let radius = style.diameter * unit / 2.0;
     Cloud {
+        prev_position: position,
         position,
         velocity,
         rgb,
-        team_target: None,
+        target_body_owner: None,
+        prev_alpha: alpha,
         alpha,
+        prev_radius: radius,
         radius,
         growth: radius * style.growth,
         style,
@@ -2826,23 +3375,6 @@ fn opacity(percent: f64) -> u8 {
 
 fn magnitude(point: Point) -> f64 {
     point.x.hypot(point.y)
-}
-
-fn segment_intersection(a1: Point, a2: Point, b1: Point, b2: Point) -> Option<Point> {
-    let r = delta(a2, a1);
-    let s = delta(b2, b1);
-    let denom = r.x * s.y - r.y * s.x;
-    if denom.abs() <= 1e-9 {
-        return None;
-    }
-    let qp = delta(b1, a1);
-    let t = (qp.x * s.y - qp.y * s.x) / denom;
-    let u = (qp.x * r.y - qp.y * r.x) / denom;
-    if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
-        Some(translated(a1, scaled(r, t)))
-    } else {
-        None
-    }
 }
 
 fn distance(a: Point, b: Point) -> f64 {
@@ -2873,6 +3405,10 @@ fn between(from: Point, to: Point, fraction: f64) -> Point {
     translated(from, scaled(delta(to, from), fraction))
 }
 
+fn shortest_angle_delta(from_deg: f64, to_deg: f64) -> f64 {
+    (to_deg - from_deg + 180.0).rem_euclid(360.0) - 180.0
+}
+
 fn signed(rng: &mut SplitMix64) -> f64 {
     2.0 * rng.rand_01() - 1.0
 }
@@ -2881,16 +3417,8 @@ fn jitter(rng: &mut SplitMix64) -> Point {
     Point::new(signed(rng), signed(rng))
 }
 
-fn arc_points(center: Point, radius: f64, direction: f64, half_sweep: f64) -> [(f32, f32); 13] {
-    std::array::from_fn(|index| {
-        let angle = direction + half_sweep * (index as f64 / 6.0 - 1.0);
-        (
-            (center.x + radius * angle.cos()) as f32,
-            (center.y + radius * angle.sin()) as f32,
-        )
-    })
-}
-
+/// Exact `aimer.as:34-99` segment builder: 100 substeps of `2 * unit`, each step independently
+/// `rng.rand_01() > 0.7` (`30%` lit), with full `2 * unit` sub-segment coverage when lit.
 pub fn build_aimer_cmds(
     first_override: Option<Point>,
     points: &[Point],
@@ -2905,7 +3433,6 @@ pub fn build_aimer_cmds(
     let stride = 2.0 * unit;
     let mut remaining = 0.0;
     let mut lit = false;
-    let mut run = 0;
     let mut segments = 0;
     for idx in 0..points.len() - 1 {
         let p0 = if idx == 0 {
@@ -2923,8 +3450,7 @@ pub fn build_aimer_cmds(
                 }
                 segments += 1;
                 remaining = stride;
-                lit = rng.rand_01() > 0.69 && run < 2;
-                run = if lit { run + 1 } else { 0 };
+                lit = rng.rand_01() > 0.7;
                 if lit {
                     let start = translated(between(p0, p1, covered / length), origin);
                     out.push(PathCmd::MoveTo(start.x as f32, start.y as f32));
@@ -2933,12 +3459,8 @@ pub fn build_aimer_cmds(
             let step = remaining.min(length - covered);
             covered += step;
             remaining -= step;
-            let visible = (remaining + step - 0.48 * unit).clamp(0.0, step);
-            if lit && visible > 1e-9 {
-                let end = translated(
-                    between(p0, p1, (covered - step + visible) / length),
-                    origin,
-                );
+            if lit && step > 1e-9 {
+                let end = translated(between(p0, p1, covered / length), origin);
                 out.push(PathCmd::LineTo(end.x as f32, end.y as f32));
             }
         }
@@ -2948,32 +3470,26 @@ pub fn build_aimer_cmds(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tank_core::{Battle, BattleSettings, Cell, Maze, TankInput};
+    use tank_core::{Battle, BattleSettings, Cell, EquipmentKind, Maze, TankInput};
 
     #[test]
-    fn radial_cloud_and_shield_bakers_produce_straight_rgba_with_clean_transparent_borders() {
-        let soft = bake_cloud_sprite(true, 0xFF5533);
-        let hard = bake_cloud_sprite(false, 0x333333);
-        assert_eq!((soft.bitmap.width, soft.bitmap.height), (64, 64));
-        assert_eq!((hard.bitmap.width, hard.bitmap.height), (64, 64));
+    fn crisp_disc_baker_produces_flat_opaque_interior_and_clean_transparent_border() {
+        let disc = bake_disc_sprite(0xFF5533);
+        assert_eq!((disc.bitmap.width, disc.bitmap.height), (64, 64));
         // Corner pixel (0, 0) must be completely transparent.
-        assert_eq!(&soft.bitmap.data[0..4], &[0, 0, 0, 0]);
-        // Center pixel (32, 32) must have full straight RGB color and high alpha.
-        let center_idx = (32 * 64 + 32) * 4;
-        assert_eq!(soft.bitmap.data[center_idx], 0xFF);
-        assert_eq!(soft.bitmap.data[center_idx + 1], 0x55);
-        assert_eq!(soft.bitmap.data[center_idx + 2], 0x33);
-        assert!(soft.bitmap.data[center_idx + 3] > 230);
-
-        let shield = bake_shield_base_sprite(0x1A53FF);
-        let wave = bake_shield_wave_sprite(15);
-        assert_eq!((shield.bitmap.width, shield.bitmap.height), (96, 96));
-        assert_eq!((wave.bitmap.width, wave.bitmap.height), (96, 96));
-        assert_eq!(&shield.bitmap.data[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&disc.bitmap.data[0..4], &[0, 0, 0, 0]);
+        // Both center (32, 32) and 85%-radius interior (32 + 25, 32) must be flat full-alpha 255!
+        for px in [32usize, 32 + 25] {
+            let idx = (32 * 64 + px) * 4;
+            assert_eq!(disc.bitmap.data[idx], 0xFF);
+            assert_eq!(disc.bitmap.data[idx + 1], 0x55);
+            assert_eq!(disc.bitmap.data[idx + 2], 0x33);
+            assert_eq!(disc.bitmap.data[idx + 3], 255);
+        }
     }
 
     #[test]
-    fn aimer_samples_one_hundred_segments_across_a_reflection() {
+    fn aimer_samples_one_hundred_independent_segments_across_a_reflection() {
         struct AllLit(usize);
         impl GameRng for AllLit {
             fn rand_01(&mut self) -> f64 {
@@ -2994,6 +3510,58 @@ mod tests {
         build_aimer_cmds(None, &points, Point::new(0.0, 0.0), 1.0, &mut rng, &mut cmds);
         assert_eq!(rng.0, 100);
         assert!(!cmds.is_empty());
+    }
+
+    #[test]
+    fn open_space_driving_emits_zero_dust_while_wall_scraping_emits_skid_smoke_and_rubble() {
+        let passages: Vec<_> = (1..6)
+            .map(|x| (Cell::new(x - 1, 0), Cell::new(x, 0)))
+            .collect();
+        let maze = Maze::from_passages(6, 1, &passages).unwrap();
+        let s = maze.scale();
+        // P0 centered in corridor (open air), P1 angled into bottom wall (`y = s`).
+        let spawns = [
+            TankPose::new(Point::new(0.6 * s, 0.50 * s), 90.0),
+            TankPose::new(Point::new(3.0 * s, 0.50 * s), 90.0),
+        ];
+        let mut battle = Battle::new(maze.clone(), BattleSettings::default(), &spawns).unwrap();
+        let mut vfx = Vfx::new();
+        vfx.update(&battle.snapshot());
+
+        let fwd = TankInput {
+            forward: true,
+            ..TankInput::default()
+        };
+        let idle = TankInput::default();
+        for _ in 0..8 {
+            battle.step(&[fwd, idle]).unwrap();
+            vfx.update(&battle.snapshot());
+        }
+        assert_eq!(
+            vfx.cloud_count(),
+            0,
+            "open-space tank movement must NOT emit fake dust clouds"
+        );
+        assert_eq!(
+            vfx.spark_count(),
+            0,
+            "open-space tank movement must NOT emit rubble sparks"
+        );
+
+        // Now drive P0 diagonally into the bottom wall until scraping!
+        let steer_into_wall = TankInput {
+            forward: true,
+            right: true,
+            ..idle
+        };
+        for _ in 0..18 {
+            battle.step(&[steer_into_wall, idle]).unwrap();
+            vfx.update(&battle.snapshot());
+        }
+        assert!(
+            vfx.cloud_count() > 0,
+            "scraping a maze wall must emit mazebg skid smoke discs"
+        );
     }
 
     #[test]
@@ -3030,9 +3598,9 @@ mod tests {
     }
 
     #[test]
-    fn batched_track_marks_clouds_and_particles_cap_draw_calls_and_alpha_switches() {
+    fn batched_clouds_dots_debris_and_shield_hexes_cap_draw_calls_and_alpha_switches() {
         use std::collections::HashSet;
-        use crate::painter::{Affine2d, GradientStop, LayerKey, TextStyle};
+        use crate::painter::{Affine2d, LayerKey, TextStyle};
 
         #[derive(Default)]
         struct BatchSpyPainter {
@@ -3040,7 +3608,7 @@ mod tests {
             fill_path_calls: usize,
             stroke_path_calls: usize,
             fill_polygon_calls: usize,
-            stroke_line_calls: usize,
+            radial_circle_calls: usize,
             alpha_switches: usize,
             last_alpha: Option<u32>,
         }
@@ -3050,7 +3618,7 @@ mod tests {
                 self.fill_path_calls = 0;
                 self.stroke_path_calls = 0;
                 self.fill_polygon_calls = 0;
-                self.stroke_line_calls = 0;
+                self.radial_circle_calls = 0;
                 self.alpha_switches = 0;
                 self.last_alpha = None;
             }
@@ -3110,6 +3678,18 @@ mod tests {
                 _stops: &[GradientStop],
             ) {
             }
+            fn fill_circle_radial_gradient(
+                &mut self,
+                _cx: f32,
+                _cy: f32,
+                _r: f32,
+                _grad_cx: f32,
+                _grad_cy: f32,
+                _grad_r: f32,
+                _stops: &[GradientStop],
+            ) {
+                self.radial_circle_calls += 1;
+            }
             fn stroke_circle(
                 &mut self,
                 _cx: f32,
@@ -3128,7 +3708,6 @@ mod tests {
                 _color: Rgba,
                 _stroke: StrokeStyle,
             ) {
-                self.stroke_line_calls += 1;
             }
             fn stroke_polyline(
                 &mut self,
@@ -3186,54 +3765,52 @@ mod tests {
             .map(|x| (Cell::new(x - 1, 0), Cell::new(x, 0)))
             .collect();
         let maze = Maze::from_passages(6, 1, &passages).unwrap();
-        let spawns = [0u32, 5u32]
+        let spawns = [1u32, 2u32]
             .map(|x| TankPose::new(maze.cell_center(Cell::new(x, 0)).unwrap(), 90.0));
         let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+        assert!(battle.set_equipment(1, Some(EquipmentKind::Shield)));
         let mut vfx = Vfx::new();
         vfx.update(&battle.snapshot());
 
-        let drive = TankInput {
-            forward: true,
-            ..TankInput::default()
-        };
-        for _ in 0..24 {
-            battle.step(&[drive, drive]).unwrap();
+        let idle = TankInput::default();
+        let fire = TankInput { fire: true, ..idle };
+        for t in 0..18 {
+            battle
+                .step(&[if t == 10 { fire } else { idle }, idle])
+                .unwrap();
             vfx.update(&battle.snapshot());
         }
         let snap = battle.snapshot();
         let unit = snap.scale() / 50.0;
         vfx.notify_tank_destroyed(0, snap.tanks()[0].pose.position, unit);
-        vfx.scatter(snap.tanks()[0].pose.position, 0, unit, 80);
-        assert!(vfx.track_mark_count() >= 16);
-        assert!(vfx.cloud_count() >= 20);
-        assert!(vfx.spark_count() >= 80);
+        assert!(vfx.cloud_count() >= 10);
+        assert!(vfx.spark_count() >= 50);
         assert!(vfx.debris_count() >= 8);
 
         let mut spy = BatchSpyPainter::default();
         let origin = Point::new(12.0, 18.0);
-        vfx.draw_track_marks(&mut spy, origin);
+        let frame = RenderFrame::still(&snap);
+
+        vfx.draw_clouds(&mut spy, frame, origin, CloudLayer::AboveTanks, false);
+        assert!((1..=CLOUD_ALPHA_BUCKET_COUNT).contains(&spy.alpha_switches));
+
+        spy.clear_counters();
+        vfx.draw_dots(&mut spy, frame, origin, false, false);
+        assert!((1..=CLOUD_ALPHA_BUCKET_COUNT).contains(&spy.alpha_switches));
+
+        spy.clear_counters();
+        vfx.draw_debris(&mut spy, frame, origin, false);
         assert_eq!(spy.fill_polygon_calls, 0);
-        assert!((1..=6).contains(&spy.fill_path_calls));
-        let cached_key = vfx.track_cache_key;
-        assert!(cached_key.is_some());
-
-        // Second 120Hz interpolated frame with same snapshot & origin reuses cached track paths.
-        spy.clear_counters();
-        vfx.draw_track_marks(&mut spy, origin);
-        assert_eq!(vfx.track_cache_key, cached_key);
-        assert!((1..=6).contains(&spy.fill_path_calls));
-
-        // Cloud layer batches all clouds into at most 20 opacity transitions.
-        spy.clear_counters();
-        vfx.draw_clouds(&mut spy, origin, false, &snap, false);
-        assert!((1..=20).contains(&spy.alpha_switches));
-
-        // Particles batch spark tails, spark diamonds, and debris without per-particle polygons/lines.
-        spy.clear_counters();
-        vfx.draw_particles(&mut spy, origin, unit, false, &snap);
-        assert_eq!(spy.fill_polygon_calls, 0);
-        assert_eq!(spy.stroke_line_calls, 0);
-        assert!((1..=24).contains(&spy.fill_path_calls));
+        assert!((1..=16).contains(&spy.fill_path_calls));
         assert!((1..=16).contains(&spy.stroke_path_calls));
+
+        spy.clear_counters();
+        vfx.draw_shield_hex_grids(&mut spy, frame, origin, false);
+        assert_eq!(spy.fill_path_calls, 1);
+        assert_eq!(spy.stroke_path_calls, 1);
+
+        spy.clear_counters();
+        vfx.draw_shields(&mut spy, frame, origin, false);
+        assert!(spy.radial_circle_calls >= 2);
     }
 }

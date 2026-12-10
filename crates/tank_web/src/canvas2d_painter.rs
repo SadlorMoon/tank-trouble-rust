@@ -419,13 +419,7 @@ impl WebCanvas2dPainter {
     }
 
     #[inline]
-    fn prepare_stroke(&mut self, color: Rgba, stroke: StrokeStyle) {
-        Self::apply_global_alpha(&self.ctx, &mut self.state, 1.0);
-        if self.state.stroke_rgba != Some(color) {
-            let mut buf = ColorStrBuf::new();
-            self.ctx.set_stroke_style_str(buf.format_rgba(color));
-            self.state.stroke_rgba = Some(color);
-        }
+    fn prepare_stroke_geometry(&mut self, stroke: StrokeStyle) {
         let width = if stroke.width.is_finite() {
             stroke.width.max(0.0)
         } else {
@@ -453,6 +447,32 @@ impl WebCanvas2dPainter {
             };
             self.ctx.set_line_join(join_str);
             self.state.line_join = Some(stroke.join);
+        }
+    }
+
+    #[inline]
+    fn prepare_stroke(&mut self, color: Rgba, stroke: StrokeStyle) {
+        Self::apply_global_alpha(&self.ctx, &mut self.state, 1.0);
+        if self.state.stroke_rgba != Some(color) {
+            let mut buf = ColorStrBuf::new();
+            self.ctx.set_stroke_style_str(buf.format_rgba(color));
+            self.state.stroke_rgba = Some(color);
+        }
+        self.prepare_stroke_geometry(stroke);
+    }
+
+    fn populate_canvas_gradient(gradient: &web_sys::CanvasGradient, stops: &[GradientStop]) {
+        let mut buf = ColorStrBuf::new();
+        let mut prev = 0.0_f32;
+        for stop in stops {
+            let raw = if stop.offset.is_finite() {
+                stop.offset.clamp(0.0, 1.0)
+            } else {
+                prev
+            };
+            let offset = raw.max(prev);
+            prev = offset;
+            let _ = gradient.add_color_stop(offset, buf.format_rgba(stop.color));
         }
     }
 
@@ -728,15 +748,50 @@ impl Painter for WebCanvas2dPainter {
             f64::from(x1),
             f64::from(y1),
         );
-        let mut buf = ColorStrBuf::new();
-        for stop in stops {
-            let offset = if stop.offset.is_finite() {
-                stop.offset.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let _ = gradient.add_color_stop(offset, buf.format_rgba(stop.color));
+        Self::populate_canvas_gradient(&gradient, stops);
+        self.ctx.set_fill_style_canvas_gradient(&gradient);
+        self.state.fill_paint = FillPaintState::Gradient;
+        self.ctx.begin_path();
+        let _ = self
+            .ctx
+            .arc(f64::from(cx), f64::from(cy), f64::from(r), 0.0, TAU);
+        self.ctx.fill();
+    }
+
+    fn fill_circle_radial_gradient(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        grad_cx: f32,
+        grad_cy: f32,
+        grad_r: f32,
+        stops: &[GradientStop],
+    ) {
+        if r <= 0.0 || stops.is_empty() {
+            return;
         }
+        if stops.len() == 1 || !grad_r.is_finite() || grad_r <= 1e-4 {
+            if let Some(stop) = stops.last() {
+                self.fill_circle(cx, cy, r, stop.color);
+            }
+            return;
+        }
+        if stops.iter().all(|s| s.color.a == 0) {
+            return;
+        }
+        let Ok(gradient) = self.ctx.create_radial_gradient(
+            f64::from(grad_cx),
+            f64::from(grad_cy),
+            0.0,
+            f64::from(grad_cx),
+            f64::from(grad_cy),
+            f64::from(grad_r),
+        ) else {
+            return;
+        };
+        Self::apply_global_alpha(&self.ctx, &mut self.state, 1.0);
+        Self::populate_canvas_gradient(&gradient, stops);
         self.ctx.set_fill_style_canvas_gradient(&gradient);
         self.state.fill_paint = FillPaintState::Gradient;
         self.ctx.begin_path();
@@ -800,6 +855,50 @@ impl Painter for WebCanvas2dPainter {
         self.ctx.stroke();
     }
 
+    fn stroke_polyline_linear_gradient(
+        &mut self,
+        points: &[(f32, f32)],
+        closed: bool,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        stops: &[GradientStop],
+        stroke: StrokeStyle,
+    ) {
+        if stroke.width <= 0.0 || points.len() < 2 || stops.is_empty() {
+            return;
+        }
+        if stops.len() == 1 || ((x1 - x0).abs() <= 1e-4 && (y1 - y0).abs() <= 1e-4) {
+            self.stroke_polyline(points, closed, stops[0].color, stroke);
+            return;
+        }
+        if stops.iter().all(|s| s.color.a == 0) {
+            return;
+        }
+        Self::apply_global_alpha(&self.ctx, &mut self.state, 1.0);
+        self.prepare_stroke_geometry(stroke);
+        let gradient = self.ctx.create_linear_gradient(
+            f64::from(x0),
+            f64::from(y0),
+            f64::from(x1),
+            f64::from(y1),
+        );
+        Self::populate_canvas_gradient(&gradient, stops);
+        self.ctx.set_stroke_style_canvas_gradient(&gradient);
+        self.state.stroke_rgba = None;
+        self.ctx.begin_path();
+        self.ctx
+            .move_to(f64::from(points[0].0), f64::from(points[0].1));
+        for &(px, py) in &points[1..] {
+            self.ctx.line_to(f64::from(px), f64::from(py));
+        }
+        if closed {
+            self.ctx.close_path();
+        }
+        self.ctx.stroke();
+    }
+
     fn fill_polygon(&mut self, points: &[(f32, f32)], color: Rgba) {
         if color.a == 0 || points.len() < 3 {
             return;
@@ -820,6 +919,44 @@ impl Painter for WebCanvas2dPainter {
             return;
         }
         self.prepare_solid_fill(color);
+        self.trace_path_cmds(cmds);
+        self.ctx.fill();
+    }
+
+    fn fill_path_radial_gradient(
+        &mut self,
+        cmds: &[PathCmd],
+        grad_cx: f32,
+        grad_cy: f32,
+        grad_r: f32,
+        stops: &[GradientStop],
+    ) {
+        if cmds.is_empty() || stops.is_empty() {
+            return;
+        }
+        if stops.len() == 1 || !grad_r.is_finite() || grad_r <= 1e-4 {
+            if let Some(stop) = stops.last() {
+                self.fill_path(cmds, stop.color);
+            }
+            return;
+        }
+        if stops.iter().all(|s| s.color.a == 0) {
+            return;
+        }
+        let Ok(gradient) = self.ctx.create_radial_gradient(
+            f64::from(grad_cx),
+            f64::from(grad_cy),
+            0.0,
+            f64::from(grad_cx),
+            f64::from(grad_cy),
+            f64::from(grad_r),
+        ) else {
+            return;
+        };
+        Self::apply_global_alpha(&self.ctx, &mut self.state, 1.0);
+        Self::populate_canvas_gradient(&gradient, stops);
+        self.ctx.set_fill_style_canvas_gradient(&gradient);
+        self.state.fill_paint = FillPaintState::Gradient;
         self.trace_path_cmds(cmds);
         self.ctx.fill();
     }

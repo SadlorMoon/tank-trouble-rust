@@ -384,6 +384,21 @@ pub trait Painter {
         y1: f32,
         stops: &[GradientStop],
     );
+    fn fill_circle_radial_gradient(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        grad_cx: f32,
+        grad_cy: f32,
+        grad_r: f32,
+        stops: &[GradientStop],
+    ) {
+        let _ = (grad_cx, grad_cy, grad_r);
+        if let Some(stop) = stops.last().or_else(|| stops.first()) {
+            self.fill_circle(cx, cy, r, stop.color);
+        }
+    }
     fn stroke_circle(&mut self, cx: f32, cy: f32, r: f32, color: Rgba, stroke: StrokeStyle);
 
     fn stroke_line(
@@ -402,8 +417,37 @@ pub trait Painter {
         color: Rgba,
         stroke: StrokeStyle,
     );
+    fn stroke_polyline_linear_gradient(
+        &mut self,
+        points: &[(f32, f32)],
+        closed: bool,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        stops: &[GradientStop],
+        stroke: StrokeStyle,
+    ) {
+        let _ = (x0, y0, x1, y1);
+        if let Some(first) = stops.first() {
+            self.stroke_polyline(points, closed, first.color, stroke);
+        }
+    }
     fn fill_polygon(&mut self, points: &[(f32, f32)], color: Rgba);
     fn fill_path(&mut self, cmds: &[PathCmd], color: Rgba);
+    fn fill_path_radial_gradient(
+        &mut self,
+        cmds: &[PathCmd],
+        grad_cx: f32,
+        grad_cy: f32,
+        grad_r: f32,
+        stops: &[GradientStop],
+    ) {
+        let _ = (grad_cx, grad_cy, grad_r);
+        if let Some(first) = stops.iter().find(|s| s.color.a > 0).or_else(|| stops.first()) {
+            self.fill_path(cmds, first.color);
+        }
+    }
     fn stroke_path(&mut self, cmds: &[PathCmd], color: Rgba, stroke: StrokeStyle);
 
     fn register_sprite(&mut self, id: SpriteId, bitmap: &BitmapRgba);

@@ -19,10 +19,9 @@ description: Mandatory project rules and persistent user preferences for tank-tr
 - **先读 `docs/DECISIONS.md`**：所有已拍板的产品边界、明确不做的事与原版 4399 有意偏差集中记录在 `docs/DECISIONS.md`；改动如与其冲突，必须先提醒用户确认。
 - **单主干与协作沟通**：
   - 只维护 `main` 单主干，做减法直接在 `main` 上删，禁止多分支“复制覆盖 `main`”。
-  - **并行子代理常态化与模型分级铁律（适配本机 `i5-10210U 4C/8T + 16GB RAM`）**：
-    - **编码、重构、盘点与审核**：主代理与所有编写代码/审核子代理**强制全部使用 `Carbon High`（`Model: "inherit"`）**，多模块任务默认并行启动 **2～3 个 `Carbon High` 子代理** 按无交集文件分工执行；主代理对所有子代理产出做 `git diff` 代码级审核。
-    - **测试执行**：**严禁使用 `Hy High`（`Model: "flash"`）或 `flash_lite`**，所有测试子代理（含命令行测试与 `browser` 浏览器测试子代理）**强制全部使用 `Neon High`（`Model: "pro"`）**；测试子代理只准跑测取证（返回退出码、原始日志、压测 JSON、PNG 与宿主校验截图）、严禁改源码，最终由主代理 `Carbon High` 调度核验把关（发现问题仍派 `Carbon High` 修）。
-    - **编译锁与内存保护**：子代理不并发跑全量 `cargo` 构建（同一时刻最多 1 个 `cargo` 任务，局部检查限 `CARGO_BUILD_JOBS=2`）。
+  - **主代理单人精做纪律（默认零子代理，适配本机 `i5-10210U 4C/8T + 16GB RAM`）**：
+    - **默认不开启任何子代理**：编码、重构、逐帧 PNG 序列帧核验、审核与回归测试默认全部由主代理 `Carbon High` 亲自逐项完成，保障细节质量并节约额度；未经用户当次明确指示，不派发子代理。
+    - **仅当用户明确要求开启子代理时**：编码/审核子代理强制使用 `Carbon High`（`Model: "inherit"`）并由主代理做 `git diff` 审核；测试子代理强制使用 `Neon High`（`Model: "pro"`，严禁 `Hy High` / `flash` / `flash_lite`）且只准取证不准改源码；同一时刻最多 1 个 `cargo` 任务（局部检查限 `CARGO_BUILD_JOBS=2`）。
   - 重大架构分岔动手前先用大白话讲清代价让用户拍板；每次汇报只写：改了什么（尽量 3 行内）、测了什么与**没测什么**、需要拍板的事（最多 1 件），不用“完美 / S 级 / 100%”等词汇。
 - **经典 4399 模式零污染**：经典规则下的核心物理与黄金哈希必须保持比特一致。
 - **桌面端/Web 端构建习惯（Windows PowerShell 5.1，本机 MSVC Rust 工具链）**：

@@ -32,20 +32,24 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use tank_client::interpolate::Interpolator;
 use tank_client::painter::{
     Affine2d, BitmapRgba, GradientStop, LayerKey, LineCapStyle, LineJoinStyle, Painter, PathCmd,
     Rgba, SpriteId, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
 };
-use tank_client::render::{arena_origin, arena_view};
+use tank_client::render::{arena_origin, arena_view, RenderOptions, SceneRenderer};
 use tank_client::{
     BusyBenchHarness, BusyFrameCounts, ClientApp, DuelPreset, MatchSetup, MenuTab, MouseMode,
     RawAssetPack, SlotRole,
 };
-use tank_core::{MazeOptions, RenderSnapshot, RoundPhase, TtrepReplay};
+use tank_core::{
+    Battle, BattleSettings, Cell, CrateSettings, EquipmentKind, Maze, MazeOptions, Point as CorePoint,
+    RenderSnapshot, RoundPhase, TankInput, TankPose, TtrepReplay, WeaponKind,
+};
 use tiny_skia::{
     BlendMode, Color, ColorU8, FillRule, FilterQuality, LineCap, LineJoin, LinearGradient, Mask,
-    Paint, Path as SkiaPath, PathBuilder, Pixmap, PixmapPaint, Point, Rect, SpreadMode, Stroke,
-    Transform,
+    Paint, Path as SkiaPath, PathBuilder, Pixmap, PixmapPaint, Point, RadialGradient, Rect,
+    SpreadMode, Stroke, Transform,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -105,8 +109,53 @@ impl SceneKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VfxStripKind {
+    DeathRay,
+    Shield,
+    Toro,
+    RcLaser,
+    Explosions,
+}
+
+impl VfxStripKind {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "death_ray" | "deathray" => Ok(Self::DeathRay),
+            "shield" => Ok(Self::Shield),
+            "toro" | "el_toro" => Ok(Self::Toro),
+            "rc_laser" | "rclaser" => Ok(Self::RcLaser),
+            "explosions" | "explosion" => Ok(Self::Explosions),
+            other => Err(format!(
+                "invalid --vfx-strip '{other}' (expected: death_ray | shield | toro | rc_laser | explosions)"
+            )),
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::DeathRay => "death_ray",
+            Self::Shield => "shield",
+            Self::Toro => "toro",
+            Self::RcLaser => "rc_laser",
+            Self::Explosions => "explosions",
+        }
+    }
+
+    const fn default_out_path(self) -> &'static str {
+        match self {
+            Self::DeathRay => "target/vfx_strip_death_ray.png",
+            Self::Shield => "target/vfx_strip_shield.png",
+            Self::Toro => "target/vfx_strip_toro.png",
+            Self::RcLaser => "target/vfx_strip_rc_laser.png",
+            Self::Explosions => "target/vfx_strip_explosions.png",
+        }
+    }
+}
+
 struct CliArgs {
     scene: SceneKind,
+    vfx_strip: Option<VfxStripKind>,
     out_path: PathBuf,
     width: u32,
     height: u32,
@@ -118,13 +167,15 @@ struct CliArgs {
 
 fn print_usage() {
     eprintln!(
-        "Usage: render_png [--scene <busy|menu|multi_8p|settings|replay_bar|touch_mobile|duel|victory>] [--out <path>] [--width <u32>] [--height <u32>] [--ticks <u32>] [--alpha <f32>] [--skin-dir <path>] [--no-skin]"
+        "Usage: render_png [--scene <busy|menu|multi_8p|settings|replay_bar|touch_mobile|duel|victory>] [--vfx-strip <death_ray|shield|toro|rc_laser|explosions>] [--out <path>] [--width <u32>] [--height <u32>] [--ticks <u32>] [--alpha <f32>] [--skin-dir <path>] [--no-skin]"
     );
 }
 
 fn parse_cli_args() -> Result<CliArgs, String> {
     let mut scene = SceneKind::Busy;
+    let mut vfx_strip: Option<VfxStripKind> = None;
     let mut explicit_out: Option<PathBuf> = None;
+    let mut explicit_size = false;
     let mut width = 1384u32;
     let mut height = 960u32;
     let mut ticks = 60u32;
@@ -138,6 +189,10 @@ fn parse_cli_args() -> Result<CliArgs, String> {
             scene = SceneKind::parse(val)?;
             continue;
         }
+        if let Some(val) = arg.strip_prefix("--vfx-strip=") {
+            vfx_strip = Some(VfxStripKind::parse(val)?);
+            continue;
+        }
         match arg.as_str() {
             "-h" | "--help" => {
                 print_usage();
@@ -149,6 +204,12 @@ fn parse_cli_args() -> Result<CliArgs, String> {
                 )?;
                 scene = SceneKind::parse(&val)?;
             }
+            "--vfx-strip" => {
+                let val = args.next().ok_or(
+                    "--vfx-strip requires one of: death_ray | shield | toro | rc_laser | explosions",
+                )?;
+                vfx_strip = Some(VfxStripKind::parse(&val)?);
+            }
             "--out" => {
                 let val = args.next().ok_or("--out requires a path value")?;
                 explicit_out = Some(PathBuf::from(val));
@@ -159,6 +220,7 @@ fn parse_cli_args() -> Result<CliArgs, String> {
                     .parse::<u32>()
                     .map_err(|_| format!("invalid --width: {val}"))?
                     .max(64);
+                explicit_size = true;
             }
             "--height" => {
                 let val = args.next().ok_or("--height requires a u32 value")?;
@@ -166,6 +228,7 @@ fn parse_cli_args() -> Result<CliArgs, String> {
                     .parse::<u32>()
                     .map_err(|_| format!("invalid --height: {val}"))?
                     .max(64);
+                explicit_size = true;
             }
             "--ticks" => {
                 let val = args.next().ok_or("--ticks requires a u32 value")?;
@@ -193,10 +256,22 @@ fn parse_cli_args() -> Result<CliArgs, String> {
         }
     }
 
-    let out_path = explicit_out.unwrap_or_else(|| PathBuf::from(scene.default_out_path()));
+    if vfx_strip.is_some() && !explicit_size {
+        width = 2400;
+        height = 1080;
+    }
+
+    let out_path = explicit_out.unwrap_or_else(|| {
+        if let Some(strip) = vfx_strip {
+            PathBuf::from(strip.default_out_path())
+        } else {
+            PathBuf::from(scene.default_out_path())
+        }
+    });
 
     Ok(CliArgs {
         scene,
+        vfx_strip,
         out_path,
         width,
         height,
@@ -780,10 +855,7 @@ impl Painter for TinySkiaPainter {
         let Some(path) = PathBuilder::from_circle(cx, cy, r) else {
             return;
         };
-        let skia_stops: Vec<tiny_skia::GradientStop> = stops
-            .iter()
-            .map(|s| tiny_skia::GradientStop::new(s.offset.clamp(0.0, 1.0), to_skia_color(s.color)))
-            .collect();
+        let skia_stops = build_skia_stops(stops);
         let shader = LinearGradient::new(
             Point::from_xy(x0, y0),
             Point::from_xy(x1, y1),
@@ -807,6 +879,60 @@ impl Painter for TinySkiaPainter {
             );
         } else {
             self.fill_skia_path(&path, stops[0].color);
+        }
+    }
+
+    fn fill_circle_radial_gradient(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        grad_cx: f32,
+        grad_cy: f32,
+        grad_r: f32,
+        stops: &[GradientStop],
+    ) {
+        if r <= 0.0 || stops.is_empty() {
+            return;
+        }
+        if stops.iter().all(|s| s.color.a == 0) {
+            return;
+        }
+        let Some(path) = PathBuilder::from_circle(cx, cy, r) else {
+            return;
+        };
+        if stops.len() == 1 || !grad_r.is_finite() || grad_r <= 1e-4 {
+            if let Some(last) = stops.last() {
+                self.fill_skia_path(&path, last.color);
+            }
+            return;
+        }
+        let skia_stops = build_skia_stops(stops);
+        let center = Point::from_xy(grad_cx, grad_cy);
+        let shader = RadialGradient::new(
+            center,
+            center,
+            grad_r,
+            skia_stops,
+            SpreadMode::Pad,
+            Transform::identity(),
+        );
+        if let Some(shader) = shader {
+            let paint = Paint {
+                shader,
+                blend_mode: BlendMode::SourceOver,
+                anti_alias: true,
+                force_hq_pipeline: false,
+            };
+            self.pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                self.current_transform,
+                self.current_mask.as_ref(),
+            );
+        } else if let Some(last) = stops.last() {
+            self.fill_skia_path(&path, last.color);
         }
     }
 
@@ -871,6 +997,66 @@ impl Painter for TinySkiaPainter {
         }
     }
 
+    fn stroke_polyline_linear_gradient(
+        &mut self,
+        points: &[(f32, f32)],
+        closed: bool,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        stops: &[GradientStop],
+        stroke: StrokeStyle,
+    ) {
+        if points.len() < 2 || stroke.width <= 0.0 || stops.is_empty() {
+            return;
+        }
+        if stops.iter().all(|s| s.color.a == 0) {
+            return;
+        }
+        if stops.len() == 1 || ((x1 - x0).abs() <= 1e-4 && (y1 - y0).abs() <= 1e-4) {
+            self.stroke_polyline(points, closed, stops[0].color, stroke);
+            return;
+        }
+        let mut pb = PathBuilder::with_capacity(points.len() + 1, points.len());
+        pb.move_to(points[0].0, points[0].1);
+        for &(x, y) in &points[1..] {
+            pb.line_to(x, y);
+        }
+        if closed {
+            pb.close();
+        }
+        let Some(path) = pb.finish() else {
+            return;
+        };
+        let skia_stops = build_skia_stops(stops);
+        let shader = LinearGradient::new(
+            Point::from_xy(x0, y0),
+            Point::from_xy(x1, y1),
+            skia_stops,
+            SpreadMode::Pad,
+            Transform::identity(),
+        );
+        if let Some(shader) = shader {
+            let paint = Paint {
+                shader,
+                blend_mode: BlendMode::SourceOver,
+                anti_alias: true,
+                force_hq_pipeline: false,
+            };
+            let skia_stroke = to_skia_stroke(stroke);
+            self.pixmap.stroke_path(
+                &path,
+                &paint,
+                &skia_stroke,
+                self.current_transform,
+                self.current_mask.as_ref(),
+            );
+        } else {
+            self.stroke_skia_path(&path, stops[0].color, stroke);
+        }
+    }
+
     fn fill_polygon(&mut self, points: &[(f32, f32)], color: Rgba) {
         if points.len() < 3 || color.a == 0 {
             return;
@@ -892,6 +1078,58 @@ impl Painter for TinySkiaPainter {
         }
         if let Some(path) = build_skia_path(cmds) {
             self.fill_skia_path(&path, color);
+        }
+    }
+
+    fn fill_path_radial_gradient(
+        &mut self,
+        cmds: &[PathCmd],
+        grad_cx: f32,
+        grad_cy: f32,
+        grad_r: f32,
+        stops: &[GradientStop],
+    ) {
+        if cmds.is_empty() || stops.is_empty() {
+            return;
+        }
+        if stops.iter().all(|s| s.color.a == 0) {
+            return;
+        }
+        let Some(path) = build_skia_path(cmds) else {
+            return;
+        };
+        if stops.len() == 1 || !grad_r.is_finite() || grad_r <= 1e-4 {
+            if let Some(last) = stops.last() {
+                self.fill_skia_path(&path, last.color);
+            }
+            return;
+        }
+        let skia_stops = build_skia_stops(stops);
+        let center = Point::from_xy(grad_cx, grad_cy);
+        let shader = RadialGradient::new(
+            center,
+            center,
+            grad_r,
+            skia_stops,
+            SpreadMode::Pad,
+            Transform::identity(),
+        );
+        if let Some(shader) = shader {
+            let paint = Paint {
+                shader,
+                blend_mode: BlendMode::SourceOver,
+                anti_alias: true,
+                force_hq_pipeline: false,
+            };
+            self.pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                self.current_transform,
+                self.current_mask.as_ref(),
+            );
+        } else if let Some(last) = stops.last() {
+            self.fill_skia_path(&path, last.color);
         }
     }
 
@@ -1055,6 +1293,22 @@ impl Painter for TinySkiaPainter {
 #[inline]
 fn to_skia_color(c: Rgba) -> Color {
     Color::from_rgba8(c.r, c.g, c.b, c.a)
+}
+
+fn build_skia_stops(stops: &[GradientStop]) -> Vec<tiny_skia::GradientStop> {
+    let mut out = Vec::with_capacity(stops.len());
+    let mut prev = 0.0_f32;
+    for stop in stops {
+        let raw = if stop.offset.is_finite() {
+            stop.offset.clamp(0.0, 1.0)
+        } else {
+            prev
+        };
+        let pos = raw.max(prev);
+        prev = pos;
+        out.push(tiny_skia::GradientStop::new(pos, to_skia_color(stop.color)));
+    }
+    out
 }
 
 #[inline]
@@ -1545,6 +1799,388 @@ fn render_victory_scene(
     (app.session().snapshot().tick(), counts)
 }
 
+struct StripPanelSpec {
+    target_tick: u32,
+    alpha: f32,
+    label: &'static str,
+}
+
+fn compose_vfx_contact_sheet<F>(
+    pack: Option<&RawAssetPack>,
+    master: &mut TinySkiaPainter,
+    mut battle: Battle,
+    panels: &[StripPanelSpec; 8],
+    mut step_driver: F,
+) -> (u64, BusyFrameCounts)
+where
+    F: FnMut(u32, &mut Battle) -> Vec<TankInput>,
+{
+    let total_w = master.pixmap.width();
+    let total_h = master.pixmap.height();
+    master.clear(Rgba::rgb(0x1E222A));
+
+    let cols = 4u32;
+    let rows = 2u32;
+    let cell_w = (total_w / cols).max(120);
+    let cell_h = (total_h / rows).max(120);
+    let header_h = 28u32;
+    let body_h = cell_h.saturating_sub(header_h).max(64);
+    let panel_vp = Viewport::from_backing_pixels(cell_w, body_h);
+
+    let mut interpolator = Interpolator::new(&battle);
+    let mut renderer = SceneRenderer::new(pack);
+    renderer.update_vfx(interpolator.current());
+
+    let names = ["红车P1", "绿车P2", "蓝车P3", "金车P4"];
+    let opts = RenderOptions {
+        player_names: &names,
+        show_nameplates: false,
+        show_probes: false,
+        laika_status: None,
+        laika_1v1_appearance: false,
+        use_skin: pack.is_some(),
+        max_bullets: 8,
+    };
+
+    let mut cur_tick = 0u32;
+    let mut last_counts = BusyFrameCounts::default();
+
+    for (idx, spec) in panels.iter().enumerate() {
+        while cur_tick < spec.target_tick {
+            let next_t = cur_tick + 1;
+            let inputs = step_driver(next_t, &mut battle);
+            battle.step(&inputs).expect("valid strip battle step");
+            interpolator.advance(&battle);
+            renderer.update_vfx(interpolator.current());
+            cur_tick = next_t;
+        }
+
+        let mut panel_painter = TinySkiaPainter::new_offscreen(
+            cell_w,
+            body_h,
+            Rc::clone(&master.sprites),
+            Rc::clone(&master.fonts),
+        );
+        // Warm cached static layers then render target frame.
+        let frame_a = interpolator.frame_f32(spec.alpha);
+        let _ = renderer.render(&mut panel_painter, panel_vp, frame_a, &opts);
+        last_counts = renderer.render(&mut panel_painter, panel_vp, frame_a, &opts);
+
+        let col = (idx as u32) % cols;
+        let row = (idx as u32) / cols;
+        let ox = (col * cell_w) as f32;
+        let oy = (row * cell_h) as f32;
+
+        master.fill_rect(ox, oy, cell_w as f32, header_h as f32, Rgba::rgb(0x161920));
+        master.draw_text(
+            spec.label,
+            ox + 10.0,
+            oy + 14.0,
+            TextStyle {
+                size_px: 14.0,
+                weight_bold: true,
+                color: Rgba::rgb(0xF3F4F6),
+                align: TextAlign::Left,
+                baseline: TextBaseline::Middle,
+            },
+        );
+        let paint = PixmapPaint {
+            opacity: 1.0,
+            blend_mode: BlendMode::SourceOver,
+            quality: FilterQuality::Nearest,
+        };
+        master.pixmap.draw_pixmap(
+            0,
+            0,
+            panel_painter.pixmap.as_ref(),
+            &paint,
+            Transform::from_translate(ox, oy + header_h as f32),
+            None,
+        );
+        master.stroke_rect(
+            ox + 0.5,
+            oy + 0.5,
+            cell_w as f32 - 1.0,
+            cell_h as f32 - 1.0,
+            Rgba::rgb(0x374151),
+            StrokeStyle::solid(1.0),
+        );
+    }
+
+    (battle.tick(), last_counts)
+}
+
+fn render_vfx_strip(
+    kind: VfxStripKind,
+    pack: Option<&RawAssetPack>,
+    master: &mut TinySkiaPainter,
+) -> (u64, BusyFrameCounts) {
+    let settings = BattleSettings {
+        max_bullets: 8,
+        use_smooth_collision: true,
+    };
+    let idle = TankInput::default();
+    let fire = TankInput {
+        fire: true,
+        ..idle
+    };
+
+    match kind {
+        VfxStripKind::DeathRay => {
+            // Classic 8x4 scale maze with two solid vertical walls at x=2 and x=5 so the Death Ray
+            // pierces multiple walls while showing 3+ alternating counter-flowing plasma stripes!
+            let mut passages = Vec::new();
+            for x in 0..7u32 {
+                if x != 1 && x != 4 {
+                    passages.push((Cell::new(x, 1), Cell::new(x + 1, 1)));
+                    passages.push((Cell::new(x, 2), Cell::new(x + 1, 2)));
+                }
+                passages.push((Cell::new(x, 3), Cell::new(x + 1, 3)));
+                passages.push((Cell::new(x, 0), Cell::new(x + 1, 0)));
+            }
+            for y in 0..3u32 {
+                passages.push((Cell::new(0, y), Cell::new(0, y + 1)));
+                passages.push((Cell::new(5, y), Cell::new(5, y + 1)));
+                passages.push((Cell::new(6, y), Cell::new(6, y + 1)));
+                passages.push((Cell::new(7, y), Cell::new(7, y + 1)));
+            }
+            let maze = Maze::from_passages(8, 4, &passages).expect("death_ray strip maze");
+            let spawns = [
+                TankPose::new(maze.cell_center(Cell::new(1, 1)).unwrap(), 90.0),
+                TankPose::new(maze.cell_center(Cell::new(6, 2)).unwrap(), 270.0),
+                TankPose::new(maze.cell_center(Cell::new(1, 3)).unwrap(), 90.0),
+            ];
+            let mut battle = Battle::new_with_options(
+                maze,
+                settings.with_crates(CrateSettings::new(0, 1.0)),
+                &spawns,
+            )
+            .expect("death_ray battle");
+            battle.debug_set_weapon(0, WeaponKind::DeathRay);
+
+            let panels = [
+                StripPanelSpec { target_tick: 8, alpha: 0.5, label: "1. 死光蓄力仅炮管伸缩 (t=8 a=0.5)" },
+                StripPanelSpec { target_tick: 16, alpha: 0.0, label: "2. 出束首帧穿墙在墙下 (t=16 a=0.0)" },
+                StripPanelSpec { target_tick: 20, alpha: 0.0, label: "3. 满宽双向渐变+穿墙电弧碎石 (t=20)" },
+                StripPanelSpec { target_tick: 20, alpha: 0.5, label: "4. 120Hz 帧间流转 (t=20 a=0.5)" },
+                StripPanelSpec { target_tick: 21, alpha: 0.0, label: "5. 击毁敌车圆烟+墙下黑边碎片 (t=21)" },
+                StripPanelSpec { target_tick: 33, alpha: 0.25, label: "6. 持续穿墙电弧碎石 (t=33 a=0.25)" },
+                StripPanelSpec { target_tick: 46, alpha: 0.0, label: "7. 收束首帧 (t=46 a=0.0)" },
+                StripPanelSpec { target_tick: 46, alpha: 0.6, label: "8. 120Hz 平滑收束 (t=46 a=0.6)" },
+            ];
+            compose_vfx_contact_sheet(pack, master, battle, &panels, |t, _| {
+                vec![if t == 1 { fire } else { idle }, idle, idle]
+            })
+        }
+        VfxStripKind::Shield => {
+            // Horizontal wall between (1,0)-(1,1) and (2,0)-(2,1) so P0's 8x8 shield hex grid
+            // visibly extends UNDER the dark gray wall while P1 hits the shield twice!
+            let passages = [
+                (Cell::new(0, 0), Cell::new(1, 0)),
+                (Cell::new(1, 0), Cell::new(2, 0)),
+                (Cell::new(2, 0), Cell::new(3, 0)),
+                (Cell::new(0, 1), Cell::new(1, 1)),
+                (Cell::new(1, 1), Cell::new(2, 1)),
+                (Cell::new(2, 1), Cell::new(3, 1)),
+                (Cell::new(0, 0), Cell::new(0, 1)),
+                (Cell::new(3, 0), Cell::new(3, 1)),
+            ];
+            let maze = Maze::from_passages(4, 2, &passages).expect("shield strip maze");
+            let s = maze.scale();
+            let spawns = [
+                TankPose::new(CorePoint::new(0.90 * s, 0.56 * s), 90.0),
+                // Angle P1 slightly (258°) so its 1st reflected bullet bounces past P1 instead of killing P1,
+                // letting P1 fire a 2nd bullet on tick 28 to peel Layer 1 and collapse the shield!
+                TankPose::new(CorePoint::new(3.18 * s, 0.44 * s), 258.0),
+                TankPose::new(CorePoint::new(0.60 * s, 1.50 * s), 90.0),
+            ];
+            let mut battle = Battle::new_with_options(
+                maze,
+                settings.with_crates(CrateSettings::new(0, 1.0)),
+                &spawns,
+            )
+            .expect("shield battle");
+            battle.set_equipment(0, Some(EquipmentKind::Shield));
+
+            let panels = [
+                StripPanelSpec { target_tick: 12, alpha: 0.0, label: "1. 护盾展开+墙下六边形网格 (t=12)" },
+                StripPanelSpec { target_tick: 20, alpha: 0.5, label: "2. 移动滚动六边形尾迹 (t=20 a=0.5)" },
+                StripPanelSpec { target_tick: 24, alpha: 0.0, label: "3. 第1击波纹剥离+50微粒 (t=24)" },
+                StripPanelSpec { target_tick: 25, alpha: 0.5, label: "4. 120Hz 冲击波扫掠剥离 (t=25 a=0.5)" },
+                StripPanelSpec { target_tick: 28, alpha: 0.0, label: "5. 外层剥离+六边形震颤扩散 (t=28)" },
+                StripPanelSpec { target_tick: 35, alpha: 0.0, label: "6. 第2击内层剥离 (t=35)" },
+                StripPanelSpec { target_tick: 38, alpha: 0.5, label: "7. 双层剥离+护盾球收缩 (t=38 a=0.5)" },
+                StripPanelSpec { target_tick: 48, alpha: 0.0, label: "8. 球罩消散+残留六边形渐缩 (t=48)" },
+            ];
+            compose_vfx_contact_sheet(pack, master, battle, &panels, |t, _| {
+                let p0 = TankInput {
+                    forward: (6..=22).contains(&t),
+                    ..idle
+                };
+                let p1 = if t == 16 || t == 28 { fire } else { idle };
+                vec![p0, p1, idle]
+            })
+        }
+        VfxStripKind::Toro => {
+            let passages = [
+                (Cell::new(0, 0), Cell::new(1, 0)),
+                (Cell::new(1, 0), Cell::new(2, 0)),
+                (Cell::new(2, 0), Cell::new(3, 0)),
+                (Cell::new(0, 1), Cell::new(1, 1)),
+                (Cell::new(1, 1), Cell::new(2, 1)),
+                (Cell::new(2, 1), Cell::new(3, 1)),
+                (Cell::new(0, 0), Cell::new(0, 1)),
+                (Cell::new(3, 0), Cell::new(3, 1)),
+            ];
+            let maze = Maze::from_passages(4, 2, &passages).expect("toro strip maze");
+            let s = maze.scale();
+            let spawns = [
+                TankPose::new(CorePoint::new(0.55 * s, 0.50 * s), 90.0),
+                TankPose::new(CorePoint::new(2.90 * s, 0.50 * s), 270.0),
+                // P2 angled toward bottom wall so it scrapes into the wall by tick 3..4!
+                TankPose::new(CorePoint::new(1.00 * s, 1.52 * s), 135.0),
+            ];
+            let mut battle = Battle::new_with_options(
+                maze,
+                settings.with_crates(CrateSettings::new(0, 1.0)),
+                &spawns,
+            )
+            .expect("toro battle");
+            battle.set_equipment(0, Some(EquipmentKind::ElToro));
+
+            let panels = [
+                StripPanelSpec { target_tick: 4, alpha: 0.5, label: "1. 平地零灰尘 vs 下排蹭墙擦烟碎石 (t=4)" },
+                StripPanelSpec { target_tick: 8, alpha: 0.0, label: "2. 蛮牛蓄力喷鼻灰烟 (t=8)" },
+                StripPanelSpec { target_tick: 13, alpha: 0.5, label: "3. 蓄力末帧无牛角发光球 (t=13 a=0.5)" },
+                StripPanelSpec { target_tick: 16, alpha: 0.0, label: "4. 冲锋履带纯色四边带 (t=16)" },
+                StripPanelSpec { target_tick: 18, alpha: 0.25, label: "5. 车头反弹子弹10微粒 (t=18 a=0.25)" },
+                StripPanelSpec { target_tick: 20, alpha: 0.5, label: "6. 120Hz 色带渐隐无蓝烟 (t=20 a=0.5)" },
+                StripPanelSpec { target_tick: 23, alpha: 0.0, label: "7. 冲锋撞毁敌车爆炸 (t=23)" },
+                StripPanelSpec { target_tick: 29, alpha: 0.0, label: "8. 冲锋结束碎片滑停渐隐 (t=29)" },
+            ];
+            compose_vfx_contact_sheet(pack, master, battle, &panels, |t, _| {
+                let p0 = if t <= 4 {
+                    TankInput { forward: true, ..idle }
+                } else if t == 5 {
+                    fire
+                } else {
+                    idle
+                };
+                let p1 = if t == 11 { fire } else { idle };
+                let p2 = TankInput {
+                    forward: t <= 16,
+                    ..idle
+                };
+                vec![p0, p1, p2]
+            })
+        }
+        VfxStripKind::RcLaser => {
+            let passages = [
+                (Cell::new(0, 0), Cell::new(1, 0)),
+                (Cell::new(1, 0), Cell::new(2, 0)),
+                (Cell::new(2, 0), Cell::new(3, 0)),
+                (Cell::new(0, 1), Cell::new(1, 1)),
+                (Cell::new(1, 1), Cell::new(2, 1)),
+                (Cell::new(2, 1), Cell::new(3, 1)),
+                (Cell::new(0, 0), Cell::new(0, 1)),
+                (Cell::new(3, 0), Cell::new(3, 1)),
+            ];
+            let maze = Maze::from_passages(4, 2, &passages).expect("rc_laser strip maze");
+            let s = maze.scale();
+            let spawns = [
+                TankPose::new(CorePoint::new(0.65 * s, 0.52 * s), 90.0),
+                TankPose::new(CorePoint::new(0.65 * s, 1.50 * s), 90.0),
+                TankPose::new(CorePoint::new(2.45 * s, 0.52 * s), 270.0),
+                // P3 fires Homing angled (`215°`) so the missile bounces around the corridor and stays alive past tick 50 (`homing_active = true`)!
+                TankPose::new(CorePoint::new(3.35 * s, 1.50 * s), 215.0),
+            ];
+            let mut battle = Battle::new_with_options(
+                maze,
+                settings.with_crates(CrateSettings::new(0, 1.0)),
+                &spawns,
+            )
+            .expect("rc_laser battle");
+            battle.debug_set_weapon(0, WeaponKind::RcMissile);
+            battle.debug_set_weapon(1, WeaponKind::Laser);
+            battle.debug_set_weapon(3, WeaponKind::Homing);
+
+            let panels = [
+                StripPanelSpec { target_tick: 2, alpha: 0.0, label: "1. 导弹发射15灰烟+瞄准线止于坦克 (t=2)" },
+                StripPanelSpec { target_tick: 10, alpha: 0.5, label: "2. 车尾90度三波遥控扇形+薄尾烟 (t=10)" },
+                StripPanelSpec { target_tick: 14, alpha: 0.0, label: "3. 激光出膛首帧 (t=14 a=0.0)" },
+                StripPanelSpec { target_tick: 14, alpha: 0.35, label: "4. 激光 120Hz 平滑推进 (t=14 a=0.35)" },
+                StripPanelSpec { target_tick: 14, alpha: 0.70, label: "5. 激光 120Hz 平滑推进 (t=14 a=0.70)" },
+                StripPanelSpec { target_tick: 23, alpha: 0.0, label: "6. 遥控弹命中+扇形渐缩收拢 (t=23)" },
+                StripPanelSpec { target_tick: 27, alpha: 0.5, label: "7. 遥控扇形10帧残影淡出 (t=27 a=0.5)" },
+                StripPanelSpec { target_tick: 56, alpha: 0.0, label: "8. 追踪弹锁定后喷目标底盘色烟 (t=56)" },
+            ];
+            compose_vfx_contact_sheet(pack, master, battle, &panels, |t, _| {
+                let p0 = if t == 1 {
+                    fire
+                } else if (8..=13).contains(&t) {
+                    TankInput { right: t <= 10, left: t > 10, ..idle }
+                } else {
+                    idle
+                };
+                // P1 holds Aimer until tick 13, fires Laser on tick 13; P3 fires angled Homing on tick 3!
+                let p1 = if t == 13 { fire } else { idle };
+                let p3 = if t == 3 { fire } else { idle };
+                vec![p0, p1, idle, p3]
+            })
+        }
+        VfxStripKind::Explosions => {
+            let passages = [
+                (Cell::new(0, 0), Cell::new(1, 0)),
+                (Cell::new(1, 0), Cell::new(2, 0)),
+                (Cell::new(2, 0), Cell::new(3, 0)),
+                (Cell::new(0, 1), Cell::new(1, 1)),
+                (Cell::new(1, 1), Cell::new(2, 1)),
+                (Cell::new(2, 1), Cell::new(3, 1)),
+                (Cell::new(0, 0), Cell::new(0, 1)),
+                (Cell::new(3, 0), Cell::new(3, 1)),
+            ];
+            let maze = Maze::from_passages(4, 2, &passages).expect("explosions strip maze");
+            let s = maze.scale();
+            let spawns = [
+                TankPose::new(CorePoint::new(0.60 * s, 0.52 * s), 90.0),
+                TankPose::new(CorePoint::new(1.60 * s, 1.50 * s), 90.0),
+                TankPose::new(CorePoint::new(0.60 * s, 1.50 * s), 90.0),
+                TankPose::new(CorePoint::new(3.25 * s, 0.52 * s), 270.0),
+            ];
+            let mut battle = Battle::new_with_options(
+                maze,
+                settings.with_crates(CrateSettings::new(3, 0.05)),
+                &spawns,
+            )
+            .expect("explosions battle");
+            battle.debug_set_weapon(1, WeaponKind::Gatling);
+            battle.debug_set_weapon(2, WeaponKind::Mine);
+            battle.debug_set_weapon(3, WeaponKind::Frag);
+
+            let panels = [
+                StripPanelSpec { target_tick: 2, alpha: 0.0, label: "1. 原色子弹/加特林出膛无枪口橙星 (t=2)" },
+                StripPanelSpec { target_tick: 8, alpha: 0.5, label: "2. 地雷落定灰尘+无彩色预警圈 (t=8)" },
+                StripPanelSpec { target_tick: 15, alpha: 0.0, label: "3. 破片弹空爆10圆烟+40破片无橙闪 (t=15)" },
+                StripPanelSpec { target_tick: 19, alpha: 0.5, label: "4. 破片碰墙减速渐隐+箱子落地灰尘 (t=19)" },
+                StripPanelSpec { target_tick: 25, alpha: 0.0, label: "5. 坦克击毁10黑圆烟+8黑边碎片 (t=25)" },
+                StripPanelSpec { target_tick: 29, alpha: 0.5, label: "6. 碎片墙下旋转+顶层3px细黑烟 (t=29)" },
+                StripPanelSpec { target_tick: 90, alpha: 0.0, label: "7. 加特林超时10小烟团poof (t=90)" },
+                StripPanelSpec { target_tick: 253, alpha: 0.0, label: "8. 普通子弹超时20黑烟团poof (t=253)" },
+            ];
+            compose_vfx_contact_sheet(pack, master, battle, &panels, |t, b| {
+                if t == 24 {
+                    b.debug_set_weapon(0, WeaponKind::Laser);
+                }
+                let p0 = if t == 1 || t == 3 || t == 25 { fire } else { idle };
+                let p1 = if (1..=6).contains(&t) { fire } else { idle };
+                let p2 = if t == 1 { fire } else { idle };
+                let p3 = if t == 2 || t == 14 { fire } else { idle };
+                vec![p0, p1, p2, p3]
+            })
+        }
+    }
+}
+
 fn main() -> Result<(), String> {
     let args = parse_cli_args()?;
 
@@ -1586,33 +2222,39 @@ fn main() -> Result<(), String> {
     let viewport = Viewport::from_backing_pixels(args.width, args.height);
     let mut painter = TinySkiaPainter::new(args.width, args.height);
 
-    let (final_tick, counts) = match args.scene {
-        SceneKind::Busy => {
-            render_busy_scene(pack.as_ref(), &mut painter, viewport, args.ticks, args.alpha)
-        }
-        SceneKind::Menu => render_menu_scene(pack.as_ref(), &mut painter, viewport),
-        SceneKind::Multi8p => {
-            render_multi_8p_scene(pack.as_ref(), &mut painter, viewport, args.ticks)
-        }
-        SceneKind::Settings => render_settings_scene(pack.as_ref(), &mut painter, viewport),
-        SceneKind::ReplayBar => {
-            render_replay_bar_scene(pack.as_ref(), &mut painter, viewport, args.ticks)
-        }
-        SceneKind::TouchMobile => {
-            render_touch_mobile_scene(pack.as_ref(), &mut painter, viewport, args.ticks)
-        }
-        SceneKind::Duel => {
-            render_duel_scene(pack.as_ref(), &mut painter, viewport, args.ticks, args.alpha)
-        }
-        SceneKind::Victory => render_victory_scene(pack.as_ref(), &mut painter, viewport),
+    let (label_name, final_tick, counts) = if let Some(strip) = args.vfx_strip {
+        let (t, c) = render_vfx_strip(strip, pack.as_ref(), &mut painter);
+        (strip.name(), t, c)
+    } else {
+        let (t, c) = match args.scene {
+            SceneKind::Busy => {
+                render_busy_scene(pack.as_ref(), &mut painter, viewport, args.ticks, args.alpha)
+            }
+            SceneKind::Menu => render_menu_scene(pack.as_ref(), &mut painter, viewport),
+            SceneKind::Multi8p => {
+                render_multi_8p_scene(pack.as_ref(), &mut painter, viewport, args.ticks)
+            }
+            SceneKind::Settings => render_settings_scene(pack.as_ref(), &mut painter, viewport),
+            SceneKind::ReplayBar => {
+                render_replay_bar_scene(pack.as_ref(), &mut painter, viewport, args.ticks)
+            }
+            SceneKind::TouchMobile => {
+                render_touch_mobile_scene(pack.as_ref(), &mut painter, viewport, args.ticks)
+            }
+            SceneKind::Duel => {
+                render_duel_scene(pack.as_ref(), &mut painter, viewport, args.ticks, args.alpha)
+            }
+            SceneKind::Victory => render_victory_scene(pack.as_ref(), &mut painter, viewport),
+        };
+        (args.scene.name(), t, c)
     };
 
     painter.save_png(&args.out_path)?;
     println!(
-        "[render_png] saved {}x{} PNG (scene={}, tick={}, font={}) -> {}",
+        "[render_png] saved {}x{} PNG (mode={}, tick={}, font={}) -> {}",
         args.width,
         args.height,
-        args.scene.name(),
+        label_name,
         final_tick,
         painter.font_label(),
         args.out_path.display()

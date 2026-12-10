@@ -6,7 +6,6 @@ pub mod hud;
 pub mod tank;
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 
 use tank_ai::LaikaStatus;
 use tank_core::{
@@ -20,7 +19,7 @@ use crate::painter::{
     Affine2d, BitmapRgba, LayerKey, Painter, PathCmd, Rgba, SpriteId, StrokeStyle, TextAlign,
     TextBaseline, TextStyle, Viewport, ARENA_HEIGHT, STAGE_WIDTH,
 };
-use crate::vfx::{next_vfx_sprite_id, Vfx};
+use crate::vfx::{next_vfx_sprite_id, CloudLayer, Vfx};
 use crate::{BusyFrameCounts, RawAssetPack};
 
 pub use hud::HudTracker;
@@ -294,7 +293,7 @@ pub struct SceneRenderer {
     skin: Option<Skin>,
     vfx: Vfx,
     hud: HudTracker,
-    bullet_sprites: BTreeMap<(u32, u8), CachedBulletSprite>,
+    fallback_bullet_sprite: Option<CachedBulletSprite>,
     last_wall_sig: Option<WallHashCacheSig>,
     cached_wall_hash: u64,
     #[cfg(test)]
@@ -313,7 +312,7 @@ impl SceneRenderer {
             skin: pack.and_then(Skin::from_raw_pack),
             vfx: Vfx::new(),
             hud: HudTracker::new(),
-            bullet_sprites: BTreeMap::new(),
+            fallback_bullet_sprite: None,
             last_wall_sig: None,
             cached_wall_hash: 0,
             #[cfg(test)]
@@ -383,17 +382,23 @@ impl SceneRenderer {
             painter.clear(Rgba::rgb(PAGE));
         }
 
-        let maze_key = LayerKey {
+        let maze_hash = self.cached_maze_content_hash(snapshot, viewport);
+        let backing_w = viewport.backing_width.max(1);
+        let backing_h = viewport.backing_height.max(1);
+        let is_reset = matches!(snapshot.phase(), RoundPhase::Reset { .. });
+
+        // Layer 1 (`slot: 0`): static `mazebg` floor + black border.
+        let floor_key = LayerKey {
             slot: 0,
-            content_hash: self.cached_maze_content_hash(snapshot, viewport),
-            width: viewport.backing_width.max(1),
-            height: viewport.backing_height.max(1),
+            content_hash: maze_hash,
+            width: backing_w,
+            height: backing_h,
         };
-        painter.draw_cached_layer(maze_key, shake_dx, shake_dy, &mut |layer| {
+        painter.draw_cached_layer(floor_key, shake_dx, shake_dy, &mut |layer| {
             layer.clear(Rgba::rgb(PAGE));
-            if !matches!(snapshot.phase(), RoundPhase::Reset { .. }) {
+            if !is_reset {
                 layer.set_transform(arena_backing_xf);
-                draw_static_arena(layer, snapshot, origin);
+                draw_static_arena_floor(layer, snapshot, origin);
                 layer.set_transform(Affine2d::IDENTITY);
             }
         });
@@ -402,13 +407,55 @@ impl SceneRenderer {
         let active_skin = self.skin.as_ref().filter(|_| options.use_skin);
         let is_laika_1v1 = options.laika_1v1_appearance || options.laika_status.is_some();
 
-        if !matches!(snapshot.phase(), RoundPhase::Reset { .. }) {
+        // Layer 2 (`mazebg` dynamic entities — BELOW `mazemc` walls, matching `frame_53.as:514`).
+        // Clip to the interior floor rectangle `[origin, origin + maze_size]` so wall-pierce chips,
+        // floor dust, and the Death Ray tip never bleed past the outer perimeter walls onto the white page.
+        if !is_reset {
+            let (gw, gh) = snapshot.dimensions();
+            let floor_w = (f64::from(gw) * snapshot.scale()).floor() as f32;
+            let floor_h = (f64::from(gh) * snapshot.scale()).floor() as f32;
+            painter.save();
             painter.set_transform(world_xf);
-            draw_dynamic_arena(
+            if floor_w > 0.0 && floor_h > 0.0 {
+                painter.clip_rect(origin.x as f32, origin.y as f32, floor_w, floor_h);
+            }
+            draw_mazebg_arena(
                 painter,
                 world_xf,
                 &mut self.vfx,
-                &mut self.bullet_sprites,
+                frame,
+                origin,
+                options,
+                is_laika_1v1,
+                active_skin,
+            );
+            painter.restore();
+        }
+
+        // Layer 3 (`slot: 2`): static `mazemc` `0x4D4D4D` walls on transparent surface ABOVE `mazebg`.
+        let walls_key = LayerKey {
+            slot: 2,
+            content_hash: maze_hash,
+            width: backing_w,
+            height: backing_h,
+        };
+        painter.draw_cached_layer(walls_key, shake_dx, shake_dy, &mut |layer| {
+            layer.clear(Rgba::TRANSPARENT);
+            if !is_reset {
+                layer.set_transform(arena_backing_xf);
+                draw_static_arena_walls(layer, snapshot, origin);
+                layer.set_transform(Affine2d::IDENTITY);
+            }
+        });
+
+        // Layer 4 (`game` dynamic entities — ABOVE `mazemc` walls).
+        if !is_reset {
+            painter.set_transform(world_xf);
+            draw_game_arena(
+                painter,
+                world_xf,
+                &mut self.vfx,
+                &mut self.fallback_bullet_sprite,
                 frame,
                 origin,
                 options,
@@ -493,7 +540,7 @@ fn local(center: Point, angle_deg: f64, scale: f64, x: f64, y: f64) -> Point {
     )
 }
 
-fn draw_static_arena(painter: &mut dyn Painter, snapshot: &RenderSnapshot, origin: Point) {
+fn draw_static_arena_floor(painter: &mut dyn Painter, snapshot: &RenderSnapshot, origin: Point) {
     let (gw, gh) = snapshot.dimensions();
     let scale = snapshot.scale();
     if gw == 0 || gh == 0 || scale <= 0.0 {
@@ -513,7 +560,15 @@ fn draw_static_arena(painter: &mut dyn Painter, snapshot: &RenderSnapshot, origi
         Rgba::BLACK,
     );
     painter.fill_rect(x, y, width, height, Rgba::rgb(FLOOR));
+}
 
+fn draw_static_arena_walls(painter: &mut dyn Painter, snapshot: &RenderSnapshot, origin: Point) {
+    let (gw, gh) = snapshot.dimensions();
+    let scale = snapshot.scale();
+    if gw == 0 || gh == 0 || scale <= 0.0 {
+        return;
+    }
+    let half_wall = (scale / 16.0).floor() as f32;
     let walls = snapshot.wall_segments();
     if !walls.is_empty() {
         let mut cmds = Vec::with_capacity(walls.len() * 2);
@@ -575,11 +630,10 @@ fn draw_silhouette(painter: &mut dyn Painter, points: &[(f32, f32)], rgb: u32, a
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_dynamic_arena(
+fn draw_mazebg_arena(
     painter: &mut dyn Painter,
     world_xf: Affine2d,
     vfx: &mut Vfx,
-    bullet_sprites: &mut BTreeMap<(u32, u8), CachedBulletSprite>,
     frame: RenderFrame<'_>,
     origin: Point,
     options: &RenderOptions<'_>,
@@ -587,12 +641,27 @@ fn draw_dynamic_arena(
     skin: Option<&Skin>,
 ) {
     let snapshot = frame.snapshot;
-    let unit = snapshot.scale() / 50.0;
 
-    vfx.draw_track_marks(painter, origin);
-    vfx.draw_clouds(painter, origin, true, snapshot, laika);
+    // 1. Floor dust clouds & wall-chip rubble dots (`mazebg` below walls)
+    vfx.draw_clouds(painter, frame, origin, CloudLayer::MazeBg, laika);
+    vfx.draw_dots(painter, frame, origin, true, laika);
 
-    // Crates
+    // 2. Shield `8x8` world hex lattice (`shield.as:26` attached to `mazebg`)
+    vfx.draw_shield_hex_grids(painter, frame, origin, laika);
+
+    // 3. Mines (`frame_53.as:1366` attached to `mazebg`, zero fake colored warning rings)
+    draw_mines(
+        painter,
+        world_xf,
+        vfx,
+        snapshot,
+        origin,
+        options.show_probes,
+        laika,
+        skin,
+    );
+
+    // 4. Crates (`frame_53.as:1535` attached to `mazebg`)
     for (index, item) in snapshot.crates().iter().enumerate() {
         let scale = frame.crate_scale(item);
         if scale <= 0.0 {
@@ -677,22 +746,195 @@ fn draw_dynamic_arena(
         }
     }
 
-    vfx.draw_aimers(painter, frame, origin, laika);
-    vfx.draw_toro_trails(painter, world_xf, snapshot, origin, laika);
+    // 5. Destroyed tank rotating polygon debris (`frame_53.as:863` attached to `mazebg`)
+    vfx.draw_debris(painter, frame, origin, laika);
 
-    // Alive Tanks
+    // 6. Death Ray beam & wall-pierce jagged electric arcs (`frame_53.as:1277` attached to `mazebg`)
+    vfx.draw_death_rays(painter, frame, origin, laika);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_game_arena(
+    painter: &mut dyn Painter,
+    world_xf: Affine2d,
+    vfx: &mut Vfx,
+    fallback_bullet_sprite: &mut Option<CachedBulletSprite>,
+    frame: RenderFrame<'_>,
+    origin: Point,
+    options: &RenderOptions<'_>,
+    laika: bool,
+    skin: Option<&Skin>,
+) {
+    let snapshot = frame.snapshot;
+    let unit = snapshot.scale() / 50.0;
+
+    // 1. Laser aimer & El Toro charging snort + solid chassis ribbon trails (below tanks via `swapDepths`)
+    vfx.draw_aimers(painter, frame, origin, laika);
+    vfx.draw_clouds(painter, frame, origin, CloudLayer::BelowTanks, laika);
+    vfx.draw_toro_trails(painter, frame, origin, laika);
+
+    // 2. Ordinary Bullets & Special Projectiles (below owner tank barrel via `owner.swapDepths`)
+    if !snapshot.bullets().is_empty() {
+        if let Some(bullet_sp) = skin.and_then(|s| s.bullet.as_ref()) {
+            bullet_sp.ensure_registered(painter);
+            let u = unit as f32;
+            let off_x = bullet_sp.offset.0 * u;
+            let off_y = bullet_sp.offset.1 * u;
+            let dst_w = (bullet_sp.image.width as f32 / PIXELS_PER_UNIT) * u;
+            let dst_h = (bullet_sp.image.height as f32 / PIXELS_PER_UNIT) * u;
+            for (index, bullet) in snapshot.bullets().iter().enumerate() {
+                let p = translated(frame.bullet_position(index, bullet.position), origin);
+                painter.draw_sprite(
+                    bullet_sp.id,
+                    (p.x as f32) + off_x,
+                    (p.y as f32) + off_y,
+                    dst_w,
+                    dst_h,
+                    1.0,
+                );
+            }
+        } else {
+            let half = (BULLET_TEX_CENTER / BULLET_PIXELS_PER_UNIT) * (unit as f32);
+            let size = half * 2.0;
+            let sprite = fallback_bullet_sprite
+                .get_or_insert_with(|| bake_bullet_sprite(0x2D3138, 195));
+            if !painter.has_sprite(sprite.id) {
+                painter.register_sprite(sprite.id, &sprite.bitmap);
+            }
+            for (index, bullet) in snapshot.bullets().iter().enumerate() {
+                let p = translated(frame.bullet_position(index, bullet.position), origin);
+                painter.draw_sprite(
+                    sprite.id,
+                    (p.x as f32) - half,
+                    (p.y as f32) - half,
+                    size,
+                    size,
+                    1.0,
+                );
+            }
+        }
+    }
+
+    for (index, &raw_proj) in snapshot.projectiles().iter().enumerate() {
+        let projectile = frame.projectile(index, raw_proj);
+        let center = translated(projectile.position, origin);
+        let team_rgb = TankColors::player_for_snapshot(projectile.owner, snapshot, laika).turret;
+
+        if let Some(sprite) = skin.and_then(|skin| {
+            skin.projectile(
+                projectile.kind,
+                Team::player_for_snapshot(projectile.owner, snapshot, laika),
+            )
+        }) {
+            let sprite_scale = if projectile.kind == ProjectileKind::Fragment {
+                1.7 * unit
+            } else {
+                unit
+            };
+            draw_rotated_sprite(
+                painter,
+                world_xf,
+                sprite,
+                TankPose::new(center, projectile.angle_deg),
+                sprite_scale,
+                projectile.opacity,
+            );
+            continue;
+        }
+
+        let t = |(x, y)| {
+            let p = local(center, projectile.angle_deg, unit, x, y);
+            (p.x as f32, p.y as f32)
+        };
+        match projectile.kind {
+            ProjectileKind::FragBomb => {
+                painter.fill_circle(
+                    center.x as f32,
+                    center.y as f32,
+                    (3.4 * unit) as f32,
+                    Rgba::rgb(TRACK),
+                );
+                painter.fill_circle(
+                    center.x as f32,
+                    center.y as f32,
+                    (2.4 * unit) as f32,
+                    Rgba::rgb(0x4A4E57),
+                );
+                let (hx, hy) = t((0.0, -1.1));
+                painter.fill_circle(hx, hy, (0.7 * unit) as f32, Rgba::WHITE);
+            }
+            ProjectileKind::Fragment => {
+                let alpha = (240.0 * projectile.opacity).round().clamp(0.0, 255.0) as u8;
+                if alpha > 0 {
+                    draw_silhouette(
+                        painter,
+                        &[
+                            t((-0.7, -3.3)),
+                            t((1.6, -0.85)),
+                            t((0.5, 2.65)),
+                            t((-1.45, 0.95)),
+                        ],
+                        0x2D3138,
+                        alpha,
+                        0.0,
+                    );
+                }
+            }
+            ProjectileKind::Gatling => {
+                painter.fill_circle(
+                    center.x as f32,
+                    center.y as f32,
+                    (1.25 * unit) as f32,
+                    Rgba::rgb(0x23272E),
+                );
+            }
+            ProjectileKind::RcMissile => {
+                draw_silhouette(
+                    painter,
+                    &[
+                        t((0.0, -5.25)),
+                        t((2.45, -1.8)),
+                        t((2.45, 1.1)),
+                        t((3.85, 4.5)),
+                        t((0.0, 3.5)),
+                        t((-3.85, 4.5)),
+                        t((-2.45, 1.1)),
+                        t((-2.45, -1.8)),
+                    ],
+                    team_rgb,
+                    255,
+                    unit as f32,
+                );
+                let (cx, cy) = t((0.0, -0.8));
+                painter.fill_circle(cx, cy, (1.2 * unit) as f32, Rgba::WHITE);
+            }
+            ProjectileKind::Homing => {
+                draw_silhouette(
+                    painter,
+                    &[
+                        t((0.0, -5.25)),
+                        t((2.2, -1.8)),
+                        t((3.85, 4.0)),
+                        t((0.0, 2.6)),
+                        t((-3.85, 4.0)),
+                        t((-2.2, -1.8)),
+                    ],
+                    team_rgb,
+                    255,
+                    1.0,
+                );
+            }
+        }
+    }
+
+    // 3. Alive Tanks
     let mut at_world_xf = true;
     for tank in snapshot.tanks().iter().filter(|tank| tank.alive) {
         let pose = frame.tank_pose(tank.id, tank.pose);
         let center = translated(pose.position, origin);
-        let toro_phase = snapshot
-            .equipment()
-            .iter()
-            .find_map(|equipment| match *equipment {
-                EquipmentSnapshot::ElToro { owner, phase, .. } if owner == tank.id => Some(phase),
-                _ => None,
-            });
-        let toro = toro_phase.is_some();
+        let toro = snapshot.equipment().iter().any(|equipment| {
+            matches!(equipment, EquipmentSnapshot::ElToro { owner, .. } if *owner == tank.id)
+        });
         let team = Team::player_for_snapshot(tank.id, snapshot, laika);
 
         if let Some([hull, turret]) = skin.and_then(|skin| {
@@ -739,228 +981,17 @@ fn draw_dynamic_arena(
             }
             at_world_xf = true;
         }
-        if let Some(phase) = toro_phase {
-            if !at_world_xf {
-                painter.set_transform(world_xf);
-                at_world_xf = true;
-            }
-            vfx.draw_toro_highlight(painter, center, pose.angle_deg, unit, phase);
-        }
     }
     if !at_world_xf {
         painter.set_transform(world_xf);
     }
 
+    // 4. RC Signal 90° radar cone, Laser beam, top-layer smoke & impact dots, and Shield radial dome
     vfx.draw_remote_waves(painter, frame, origin, laika);
-    vfx.draw_death_rays(painter, snapshot, origin, laika);
-    draw_mines(
-        painter,
-        world_xf,
-        vfx,
-        snapshot,
-        origin,
-        options.show_probes,
-        laika,
-        skin,
-    );
+    vfx.draw_lasers(painter, frame, origin, laika);
+    vfx.draw_clouds(painter, frame, origin, CloudLayer::AboveTanks, laika);
+    vfx.draw_dots(painter, frame, origin, false, laika);
     vfx.draw_shields(painter, frame, origin, laika);
-    vfx.draw_particles(painter, origin, unit, laika, snapshot);
-
-    // Ordinary Bullets (pre-baked 4×4-supersampled 48x48 sprites drawn directly in `world_xf`)
-    if !snapshot.bullets().is_empty() {
-        let half = (BULLET_TEX_CENTER / BULLET_PIXELS_PER_UNIT) * (unit as f32);
-        let size = half * 2.0;
-        let mut checked_ids = [SpriteId(0); 16];
-        let mut checked_len = 0usize;
-
-        for (index, bullet) in snapshot.bullets().iter().enumerate() {
-            let p = translated(frame.bullet_position(index, bullet.position), origin);
-            let is_laika_owner =
-                laika && snapshot.team_of(bullet.owner).is_none() && bullet.owner == 1;
-            let core_rgb = if is_laika_owner {
-                0x3D4552
-            } else {
-                TankColors::player_for_snapshot(bullet.owner, snapshot, laika).turret
-            };
-            let highlight_alpha = if is_laika_owner { 215 } else { 165 };
-            let key = (core_rgb, highlight_alpha);
-            let sprite = bullet_sprites
-                .entry(key)
-                .or_insert_with(|| bake_bullet_sprite(core_rgb, highlight_alpha));
-            if !checked_ids[..checked_len].contains(&sprite.id) {
-                if checked_len < checked_ids.len() {
-                    checked_ids[checked_len] = sprite.id;
-                    checked_len += 1;
-                }
-                if !painter.has_sprite(sprite.id) {
-                    painter.register_sprite(sprite.id, &sprite.bitmap);
-                }
-            }
-            painter.draw_sprite(
-                sprite.id,
-                (p.x as f32) - half,
-                (p.y as f32) - half,
-                size,
-                size,
-                1.0,
-            );
-        }
-    }
-
-    // Special Projectiles
-    for (index, &raw_proj) in snapshot.projectiles().iter().enumerate() {
-        let projectile = frame.projectile(index, raw_proj);
-        let center = translated(projectile.position, origin);
-        let team_rgb = TankColors::player_for_snapshot(projectile.owner, snapshot, laika).turret;
-        let gatling_core =
-            if laika && snapshot.team_of(projectile.owner).is_none() && projectile.owner == 1 {
-                0x4E5766
-            } else {
-                team_rgb
-            };
-
-        if let Some(sprite) = skin.and_then(|skin| {
-            skin.projectile(
-                projectile.kind,
-                Team::player_for_snapshot(projectile.owner, snapshot, laika),
-            )
-        }) {
-            let sprite_scale = if projectile.kind == ProjectileKind::Fragment {
-                1.7 * unit
-            } else {
-                unit
-            };
-            draw_rotated_sprite(
-                painter,
-                world_xf,
-                sprite,
-                TankPose::new(center, projectile.angle_deg),
-                sprite_scale,
-                projectile.opacity,
-            );
-            if projectile.kind == ProjectileKind::Gatling {
-                painter.fill_circle(
-                    center.x as f32,
-                    center.y as f32,
-                    (1.05 * unit) as f32,
-                    Rgba::rgba(gatling_core, 235),
-                );
-            }
-            continue;
-        }
-
-        let t = |(x, y)| {
-            let p = local(center, projectile.angle_deg, unit, x, y);
-            (p.x as f32, p.y as f32)
-        };
-        match projectile.kind {
-            ProjectileKind::FragBomb => {
-                painter.fill_circle(
-                    center.x as f32,
-                    center.y as f32,
-                    (3.6 * unit) as f32,
-                    Rgba::rgb(TRACK),
-                );
-                painter.fill_circle(
-                    center.x as f32,
-                    center.y as f32,
-                    (2.6 * unit) as f32,
-                    Rgba::rgb(team_rgb),
-                );
-                let (hx, hy) = t((0.0, -1.3));
-                painter.fill_circle(hx, hy, (0.75 * unit) as f32, Rgba::WHITE);
-            }
-            ProjectileKind::Fragment => {
-                let alpha = (240.0 * projectile.opacity).round().clamp(0.0, 255.0) as u8;
-                if alpha > 0 {
-                    draw_silhouette(
-                        painter,
-                        &[
-                            t((-0.7, -3.3)),
-                            t((1.6, -0.85)),
-                            t((0.5, 2.65)),
-                            t((-1.45, 0.95)),
-                        ],
-                        0x222026,
-                        alpha,
-                        0.0,
-                    );
-                    draw_silhouette(
-                        painter,
-                        &[t((-0.7, -3.3)), t((1.6, -0.85)), t((-0.4, 0.75))],
-                        team_rgb,
-                        alpha,
-                        0.0,
-                    );
-                }
-            }
-            ProjectileKind::Gatling => {
-                draw_silhouette(
-                    painter,
-                    &[
-                        t((-1.2, -2.0)),
-                        t((1.2, -2.0)),
-                        t((1.2, 1.7)),
-                        t((-1.2, 1.7)),
-                    ],
-                    TRACK,
-                    255,
-                    0.0,
-                );
-                draw_silhouette(
-                    painter,
-                    &[
-                        t((-0.75, -1.35)),
-                        t((0.75, -1.35)),
-                        t((0.75, 1.05)),
-                        t((-0.75, 1.05)),
-                    ],
-                    gatling_core,
-                    255,
-                    0.0,
-                );
-            }
-            ProjectileKind::RcMissile => {
-                draw_silhouette(
-                    painter,
-                    &[
-                        t((0.0, -5.25)),
-                        t((2.45, -1.8)),
-                        t((2.45, 1.1)),
-                        t((3.85, 4.5)),
-                        t((0.0, 3.5)),
-                        t((-3.85, 4.5)),
-                        t((-2.45, 1.1)),
-                        t((-2.45, -1.8)),
-                    ],
-                    team_rgb,
-                    255,
-                    unit as f32,
-                );
-                let (cx, cy) = t((0.0, -0.8));
-                painter.fill_circle(cx, cy, (1.2 * unit) as f32, Rgba::WHITE);
-            }
-            ProjectileKind::Homing => {
-                draw_silhouette(
-                    painter,
-                    &[
-                        t((0.0, -5.25)),
-                        t((2.2, -1.8)),
-                        t((3.85, 4.0)),
-                        t((0.0, 2.6)),
-                        t((-3.85, 4.0)),
-                        t((-2.2, -1.8)),
-                    ],
-                    team_rgb,
-                    255,
-                    1.0,
-                );
-            }
-        }
-    }
-
-    vfx.draw_blast_flashes(painter, origin);
-    vfx.draw_lasers(painter, snapshot, origin, laika);
 
     if options.show_probes {
         for tank in snapshot.tanks().iter().filter(|tank| tank.alive) {
@@ -1009,7 +1040,6 @@ fn draw_mines(
         let active_ticks = vfx.mine_active_ticks(index, snapshot);
         let lit = active_ticks.is_some_and(|ticks| ticks % 20 < 10);
         let team_color = TankColors::player_for_snapshot(mine.owner, snapshot, laika).energy;
-        vfx.draw_mine_warning(painter, mine, center, unit, team_color);
 
         if let Some(sprite) = skin.and_then(|skin| {
             let team = Team::player_for_snapshot(mine.owner, snapshot, laika);
@@ -1572,12 +1602,15 @@ mod tests {
         }
         assert_eq!(renderer.wall_hash_recomputes, 1);
         assert_eq!(painter.layer_rebuilds.get(&0).copied(), Some(1));
-        assert!(
-            renderer.bullet_sprites.contains_key(&(0x3D4552, 215)),
-            "online 1v1 ServerLaika (laika_status=None, laika_1v1_appearance=true) must use dark-gray bullet palette"
+        assert_eq!(painter.layer_rebuilds.get(&2).copied(), Some(1));
+        assert_eq!(
+            TankColors::player_for_snapshot(1, interp.current(), true).body,
+            0x262626,
+            "online 1v1 ServerLaika (laika_status=None, laika_1v1_appearance=true) must use dark-gray chassis palette"
         );
+        assert!(renderer.fallback_bullet_sprite.is_some());
 
-        // Advancing to tick 2 updates `last_wall_sig` (tick 1 -> 2) and recomputes wall hash once while keeping maze layer cached.
+        // Advancing to tick 2 updates `last_wall_sig` (tick 1 -> 2) and recomputes wall hash once while keeping floor & wall layers cached.
         battle.step(&[TankInput::default(); 2]).unwrap();
         let mut interp2 = interp;
         interp2.advance(&battle);
@@ -1586,5 +1619,6 @@ mod tests {
         }
         assert_eq!(renderer.wall_hash_recomputes, 2);
         assert_eq!(painter.layer_rebuilds.get(&0).copied(), Some(1));
+        assert_eq!(painter.layer_rebuilds.get(&2).copied(), Some(1));
     }
 }

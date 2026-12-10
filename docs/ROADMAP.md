@@ -565,6 +565,10 @@
       - **A9 软横屏 `+90°` 安全区逆映射**：`map_physical_safe_area_to_logical` 修正为物理 `(top, right, bottom, left)` → 逻辑 `(right, bottom, left, top)`（竖屏顶部刘海映射到软横屏逻辑左侧）。
       - **B1–B4**：`RenderOptions.laika_1v1_appearance` 解耦恢复联机 1v1 `ServerLaika` 深灰涂装与底栏头像；`SceneRenderer` 按 `(round, tick, dims, len, ptr, endpoints)` 缓存墙体 FNV-1a 哈希消除 120Hz 插值帧重复扫墙；`boot_play_shell` 增加 `ACTIVE_PLAY_SHELL` 存活守卫防重复挂载；`tank_sim_wasm` 补齐 8 武器逐类阈值断言并同步重编 `sdk/sim.wasm`（SHA256 `7510b8ac2976fbc6da4ebe33f6d2e81749f6073c13f4e91b467f7444cd4099a7`）。
     - **验证证据**：`RUSTFLAGS="-D warnings" cargo test --workspace --all-targets -- --test-threads=2` **312 passed / 0 failed / 0 warnings**；`py -3 tools/e2e_smoke.py` 退出码 `0`；真实局域网 IP `192.168.10.190:18080` 请求 `/api/preferences` 与 `/api/replays/save` 均返回 `403`（`127.0.0.1` 返回 `200`）；内置浏览器访问 `http://localhost:18080/?autostart=1` 渲染与 4-Tab 交互 0 报错 0 404。
+11. **T6.9 原版 4399 v4.0 反编译源码级全武器/装备动态特效与四层舞台遮挡对齐（2026-12-10，零 `tank_core` 物理/黄金哈希改动）**：
+    - **画图契约扩展**：`Painter` 新增原生线性渐变折线描边 `stroke_polyline_linear_gradient` 与径向渐变圆/路径填充 `fill_circle_radial_gradient` / `fill_path_radial_gradient`，在 `WebCanvas2dPainter`（硬件加速 Canvas 2D `CanvasGradient`）与离线 `TinySkiaPainter`（`examples/render_png.rs --vfx-strip` 八格序列帧对照板）双端同步实现。
+    - **四层舞台遮挡与实心圆烟对齐（`frame_53.as:513-615`）**：静态场拆为 `slot: 0`（`mazebg` 地板与黑框）与 `slot: 2`（透明背景 `mazemc` `0x4D4D4D` 墙体），使落尘、蹭墙碎石、护盾 `8×8` 六边形网格、地雷、木箱、黑边坦克残骸与死光光束/穿墙电弧严格处于迷宫墙下方，弹体先于存活坦克绘制使出膛位于炮管下方；废除羽化雾团与凭空行驶灰尘/胎印，改为 `4×4` 超采样边缘抗锯齿纯色实心圆盘（64 档透明度合批）并仅在蹭墙接触时触发灰烟与 `0x4D4D4D` 碎石。
+    - **全武器与装备逐帧对齐（`docs/reference_4399_v40_as/**`）**：死光删掉伪造蓄力光球与星芒，还原 `owner_rot ± 90°` 10 停靠点双向对流线性渐变、穿墙点单帧 8 段纯色折线电弧与 `0x4D4D4D` 碎石及 2 帧收束；护盾还原 `mazebg` 滚动绽放/震颤扩散 `8×8` 六边形网格、`game` 双层受击点偏移径向剥离球罩 + 中心白波纹与 50 颗 `20%` 底盘色圆点；公牛号删掉伪造牛角光球与蓝色尾烟，还原 5 帧灰色喷鼻烟、底盘色四边色带残影与 10 颗车头反弹圆点；遥控导弹还原车尾天线 `90°` 11 停靠点三波径向扇形与 10 帧收拢淡出，追踪弹锁定后喷 `20%` 目标底盘色烟；激光补充 120Hz 弧长帧间平滑首尾推进，瞄准线还原 100 段独立 `30%` 亮暗采样；普通弹与加特林恢复无染色原版贴图，彻底移除枪口橙星、空爆橙光球、彩色菱形火花、地雷彩色预警圈与刷箱彩雾，全粒子/残骸/光束补齐 `(prev, curr)` 120Hz 帧间平滑插值。
 
 ## 更新记录
 

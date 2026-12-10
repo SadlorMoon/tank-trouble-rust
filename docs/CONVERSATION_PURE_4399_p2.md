@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录（p2）
 
 > 对话 ID：`6cb9daeb-737e-4690-8066-ec796cfd7be8`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399_p2.jsonl`（共 1708 条步骤事件）
-> 完整无截断渲染：23 轮用户输入，116 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399_p2.jsonl`（共 2053 条步骤事件）
+> 完整无截断渲染：27 轮用户输入，130 条助手回复
 > 历史 Part 1 归档：`docs/CONVERSATION_PURE_4399.md`（`229e06ff`，只读封存）
 
 ---
@@ -1011,3 +1011,178 @@ Dots `Astra` 子代理刚完成 SDK WASM 246 项仿真对照（输出一致）�
 ### Assistant #116 (2026-12-10T09:24:52Z)
 
 其余 9 个 crate（237 项单测）、`e2e_smoke.py` 及真实局域网网卡 IP（`[LAN_IP]:18080` 返回 `403`、回环 `127.0.0.1` 返回 `200`）均已通过；主代理刚修复了 `net_client.rs` 新增单测里 1 行 `battle.tick()` 取值类型，已启动全新 `Neon High` 测试子代理重跑完整 10 crate 全工作区单测。
+
+### Assistant #117 (2026-12-10T09:29:52Z)
+
+已完成 `T6.8` 合并修复（小克 4 项返工 + Dots 独立审计 9 P1 / 4 P2）并推送到 `origin/main`（代码提交 `5e39105`，对话与文档同步提交 `dad3b9e`）。
+
+### 1. 改了什么
+- **服务端回环隔离与开局/乱斗协议（[http.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/src/http.rs)、[room.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/src/room.rs)、[lib.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_net/src/lib.rs)）**：`GET/HEAD/POST /api/preferences` 与 `POST /api/replays/save` 仅放行本机回环（非本机一律返回 `403`，本机回放按 FNV-1a 摘要幂等去重）；新增 `HostAction::StartMatchChecked` 原子校验开局前 `(slot, role, team)`（变动返 `409` 取消开局）与大乱斗快照 `next_brawl_crate_tick` 扩展尾帧（服务端、[net_client.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/net_client.rs)、[connect.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_arena/src/connect.rs) 同步恢复）。
+- **客户端确定性与渲染细节（[ui.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/ui.rs)、[replay_player.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/replay_player.rs)、[render.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/render.rs)、[lib.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_sim_wasm/src/lib.rs)）**：补齐联机开菜单/失焦/编辑/输入法时立即发送零输入包、残局接管严格按 40ms 模拟步采样键鼠触屏、权威 `StateSnapshot` 纠偏时重锚定 `RoundRecorder`、联机 1v1 `ServerLaika` 深灰外观与 120Hz 插值帧墙体哈希缓存，并在 `tank_sim_wasm` 固化 8 武器回归断言（同步重编 [sim.wasm](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/sdk/sim.wasm)）。
+- **网页壳本地回退与仓库清理（[play_shell.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_web/src/play_shell.rs)、[bench.html](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/tools/dev_bench/bench.html)、[DECISIONS.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/DECISIONS.md)、[ROADMAP.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/ROADMAP.md)）**：遇 `403` 自动退回浏览器 `localStorage` 设置与 `[本机浏览器]` 本地回放环（可直接播放/接管/下载 `.ttrep`，回环模式发送箱逐条按 HTTP `200` 确认删除，超配额弹中文 Toast）、`sessionStorage` 保存标签页级重连令牌、修正软横屏 `+90°` 安全区逆映射与 `boot_play_shell` 防重入；`web/bench.html` 已迁入 `tools/dev_bench/`，公开 `web/` 手写 JS 为 0 行。
+
+### 2. 测了什么与没测什么
+- **已测**：
+  - 全工作区 10 个 crate 单测与集成测试（`RUSTFLAGS="-D warnings" cargo test --workspace --all-targets -- --test-threads=2`）：**312 项全过，0 警告**；
+  - 端到端冒烟（`py -3 tools/e2e_smoke.py`）：退出码 `0` 全过；
+  - 真实网卡非回环 `403` 隔离实测：本机后台 `:18080` 服务下，`127.0.0.1:18080/api/preferences` 返回 `200`，经局域网网卡 `[LAN_IP]:18080` 请求 `/api/preferences` 与 `POST /api/replays/save` 均返回 `403`（`/api/health` 与 `/` 返回 `200`）；
+  - 桌面浏览器默认入口实测（`http://localhost:18080/?autostart=1`，截图 [final_step_6.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/browser_evidence/ccd20ebf-9f66-4e3d-8c41-ac6bb6899108/final_step_6.png)）：对局画面与 4-Tab 弹窗切换正常，0 控制台报错、0 个 404；全套 Release 产物（[tank_web_bg.wasm](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/pkg/tank_web_bg.wasm) `gzip -9` `605.93 KiB`、`tank_server.exe`、`tank_arena.exe`、`tank_desktop.exe`）均已重编更新。
+- **没测（附验证方法）**：
+  - 手机触屏真机手感（`T6.4`）与跨设备/桌面壳人工全流程试玩（`T6.7`）：本地测试服已保持运行在 `0.0.0.0:18080`，电脑可直接打开 http://127.0.0.1:18080/ 或运行 `.\target\release\tank_desktop.exe`，同一 Wi-Fi 手机浏览器可直接打开 http://[LAN_IP]:18080/ 试玩（手机走局域网 IP 时设置与回放会自动存于手机浏览器本地互不串号）。
+
+### 3. 需要拍板的事
+- 无代码阻塞项；你可以直接开始全设备试玩（或让小克复查 `main@dad3b9e`），试玩通过后再决定是否启动 `T1` 黑盒盲测或讨论 `T7` 界面与队聊显示方案。
+
+## User #24 (2026-12-10T09:39:30Z)
+
+特效还是感觉都不如重构之前的了，特别是死光，别的也都是，现在不对齐任何我们写的代码了，重新规划逐个特效逐个场景，逐帧动态对齐原版特效，规划一下
+
+## User #25 (2026-12-10T09:40:07Z)
+
+除了画面别的做得不错，特效还是感觉都不如重构之前的了，特别是死光，别的也都是，现在不对齐任何我们写的代码了，重新规划逐个特效逐个场景，逐帧动态对齐原版特效，规划一下
+
+## User #26 (2026-12-10T09:40:59Z)
+
+除了画面别的做得不错，特效还是感觉都不如重构之前的了，特别是死光，别的也都是，现在不对齐任何我们写的代码了，重新规划逐个特效逐个场景，逐帧动态对齐原版特效，规划一下，别开子代理了感觉效果不好还耗费额度，请你自己慢慢来
+
+### Assistant #118 (2026-12-10T09:47:45Z)
+
+全程没开任何子代理，我自己把反编译出来的 4399 原版 Flash 源码（[docs/reference_4399_v40_as/](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/README.md) 下的全部武器与主循环 `.as`）和当前 [vfx.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/vfx.rs)、[render.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/render.rs) 逐行对照了一遍。你的感觉非常准——现在特效“不对味”不是一两处参数小偏差，而是当初 `2af1767` 为迁就 CPU 软光栅做了大量妥协和臆造。
+
+> **规则对齐提醒**：[AGENTS.md](file:///<USER_HOME>/Desktop/hajimi/AGENTS.md) 里之前写过“默认并行开 2～3 个子代理”，后续这轮特效重做严格按你刚定的指令——**不开任何编码或测试子代理，全程由我自己逐个特效对照原版 `.as` 源码亲手写、亲手出逐帧序列图核验**（你拍板开工时我顺手把 `AGENTS.md` 里的强制多子代理条款改成按需单主代理精做）。
+
+---
+
+### 一、直查原版 Flash 源码找出的 3 个总病根
+
+1. **砍掉了原版核心动态渐变，反塞进一堆原版没有的“山寨加戏”**
+   - 当初 `2af1767` 跑在 CPU `tiny-skia` 上不好做动态渐变，把原版 Flash 的 **`lineGradientStyle` / `beginGradientFill` 动态渐变**全砍成了死板的单色线或静态圆贴图（最典型的就是**死光**、**护盾**、**遥控雷达波**）；现在网页端已经是硬件加速 Canvas 2D（原生支持 GPU `createLinearGradient` / `createRadialGradient`），完全可以直接还原原版渐变。
+   - 同时 `vfx.rs` 里塞进了大量原版根本不存在的东西：死光蓄力大发光球与放射火柴棍、开炮橙色八角星枪口焰、爆炸大橙光球与 40 颗彩色菱形火花、地雷外圈双层警告环、蛮牛蓝白尾气与假牛角残影、平地开车常驻灰方格胎印与常驻扬尘、把原版黑铁普通弹染成红蓝绿彩球。
+2. **烟尘气泡质感画成了“糊雾”，且舞台上下图层反了**
+   - 原版 Flash 所有烟、尘、尾气都是 `lineStyle(直径, 颜色, alpha); moveTo(0,0); lineTo(0,1)` 画出的**边缘干净利落的扁平纯色半透明圆盘**（叠在一起是经典 Flash 矢量气泡感），现在却烘成了边缘发虚的径向雾团 + 20 档粗暴透明度分桶。
+   - 原版严格分 **`mazebg`（地板之上、迷宫墙壁与坦克之下）** 和 **`game`（墙壁与坦克之上）** 两层：死光光束、穿墙电弧/碎石、护盾 `8×8` 六边形地板网格、坦克爆炸残骸片、木箱/地雷落地尘、蹭墙尘全在**墙壁下方**（墙壁 `0x4D4D4D` 压在它们上面），现在死光和残骸全画到了墙壁和坦克头顶上。
+3. **高刷屏下只有坦克和子弹做了 120Hz 插值，所有特效卡在 25Hz 跳帧**
+   - 坦克以 120Hz 丝滑移动，但死光能量流动、激光光蛇游走、烟云扩散、残骸旋转、护盾冲击波、雷达波全停在 25Hz（每 40ms 跳一下），动态观感割裂。
+
+---
+
+### 二、逐个特效、逐个场景对齐原版 `.as` 的逐帧规划（不再参考任何旧代码）
+
+#### 1. 舞台 4 层深度重排与震屏（对照 [frame_53.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/frame_53.as#L513-L615)）
+- 严格拆为原版 4 层顺序：
+  1. **地板底框层**：黑外框 + `0xE6E6E6` 迷宫灰底；
+  2. **`mazebg` 墙下特效层**：蹭墙打滑尘与墙屑、木箱/地雷落地尘、护盾 `8×8` 世界六边形地板网格、地雷、木箱、坦克残骸四边形、**死光光束 + 死光穿墙电弧与碎石**；
+  3. **`mazemc` 迷宫墙壁层（`0x4D4D4D`）**：压住穿墙死光、地面尘与残骸边缘；
+  4. **`game` 主战顶层**：激光瞄准线、蛮牛冲锋缎带、存活坦克、普通弹与特殊弹体、遥控雷达扇形、激光束、爆炸黑灰烟/碎片尾烟/导弹尾烟/消散烟、护盾双层剥离球与中心白波环、护盾/蛮牛弹反粒子。
+- **震屏**（[frame_53.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/frame_53.as#L2374-L2378)）：坦克阵亡/破片引爆/地雷引爆/蛮牛撞墙 `shake = min(8, shake + 7)`，每 tick `-0.5` 线性衰减。
+
+#### 2. 死光全生命周期（对照 [deathRay.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/sprites/deathRay.as) + [frame_53.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/frame_53.as#L1270-L1287)）
+- **砍掉假特效**：删掉枪口蓄力发光大球、外圈光环、7 根放射折线，以及单色黑紫粗边实线。
+- **逐帧时间轴**：
+  - **蓄力期 `t = 0..14`（`warmup: 15 → 1`）**：`rayThickness = 0` 不画光束，纯靠坦克炮塔原版 11 帧蓄力贴图（`frame 21 → 31`）+ 蓄力音效（原版 `deathRay.as` 里 `ballSize` 变量从未参与任何绘制）。
+  - **发射与激活期 `t = 15..44`（`lifetime: 30 → 1`）**：线宽 `rayThickness` 在前 5 帧从 `1 → 2 → 3 → 4 → 5 * unit` 线性长满并保持稳定（去掉假正弦抖粗细）；在 `mazebg` 墙下层对 `curvePoints` 用原生线性渐变**叠画两遍**（渐变盒 `1500×1500 * unit` 居中在发射点，10 个交替色标 `[0xFFFFFF, turretColor, ...]`，`fractions` 初始 `[0,25,50..225]/255`，每 tick 整体 `-5` 并在 `<=0` 时轮转补入 `250`，120Hz 子帧按 `-5 * alpha` 连续流动）：
+    - **第 1 遍（底束，宽 `rayThickness * unit`）**：渐变角 `owner_rot + 90°`；
+    - **第 2 遍（内芯，宽 `0.5 * rayThickness * unit`）**：渐变角 `owner_rot - 90°`（正反 180° 高速对冲流动，精确还原原版高频交错电浆驻波质感）。
+  - **穿墙边界粒子（`collisionPoints` 进出墙交点，位于 `mazebg` 墙下层）**：
+    - 每点每 tick 50% 概率生成 1 条 **8 段 `[-5..5]*unit` 随机游走纯炮塔色折线电弧**（线宽 `(1..2)*unit`，`100%` 不透明，寿命严格 **1 tick**，形成高频电火花闪烁）；
+    - 每点每 tick 50% 概率生成 1 颗 **`0x4D4D4D` 墙壁碎石圆点**（直径 `(1..3)*unit`，初速 `(0.5..2.5)*unit`，阻尼 `0.95`，前 12 帧 `alpha = 100%`，之后 4 帧每帧 `-25%` 淡出）。
+  - **收束消散期 `t = 45..46`（`active = false`）**：`rayThickness` 每 tick `-3`（`5 → 2 → 消失`，120Hz 子帧连续收细，不再一帧硬切消失）。
+
+#### 3. 烟尘粒子统一画法 + 坦克蹭墙尘屑（对照 [gameTank.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/Assets_GameTank/sprites/gameTank.as#L125-L155)）
+- **统一扁平锐利圆盘烟尘**：把所有烟/尘从发虚径向雾团改为 4×4 超采样**边缘锐利的扁平纯色圆盘**，提高透明度阶数消除断层。
+- **删掉平地常驻灰胎印 `TrackMark` 与平地扬尘**：原版平地行驶地面干干净净，**仅在坦克贴墙刮擦/顶墙打滑时**（`hitSomething == true`）才在 `mazebg` 墙下层每 tick 冒出 `2` 团 `10 * unit` `0xAAAAAA` 浅灰尘（`alpha = 40..59%`, `damping = 0.85`, `+2%/tick`, `-2..4%/tick`）+ 70% 概率 `1` 颗 `0x4D4D4D` 墙屑圆点（碰墙停住，低速 `<0.5` 后淡出）。
+
+#### 4. 普通弹、加特林、破片弹开火与超时消散（对照 [bullet.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/sprites/bullet.as)、[gatling.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/sprites/gatling.as)、[gatlingBullet.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/sprites/gatlingBullet.as)）
+- **砍掉假特效**：删掉开火时的橙色八角星枪口焰和 3 团假枪口烟；删掉红蓝绿染色假子弹球和加特林贴图上叠画的彩色圆点。
+- **对齐原版**：普通弹直接绘制原版未染色黑铁贴图 [bullet.png](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/local_assets/skins/4399_original/projectiles/bullet.png)，加特林直接绘制原版 [gatling.png](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/local_assets/skins/4399_original/projectiles/gatling.png)；开火反馈完全还原原版炮塔后坐力帧（普通弹 `1→2→3→1`，破片弹 `7→8→9→10→11→7`，加特林 `13→14→15→13`）；超时消散（`poof`）普通弹喷 `20` 团 `5 * unit` 薄灰烟（`alpha = 10..29%`, `-13..15%/tick`, `damping = 0.93`, 碰墙减速 `×0.25`），加特林喷 `10` 团 `2 * unit` 微烟。
+
+#### 5. 坦克阵亡爆炸、破片弹与地雷（对照 [frame_53.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/frame_53.as#L816-L975)、[fragbomb.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/sprites/fragbomb.as)、[fragbombfragment.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/sprites/fragbombfragment.as)、[mine.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/sprites/mine.as)）
+- **砍掉假特效**：删掉所有爆炸处的橙色闪光球 `blast_flash`、40 颗假彩色菱形火花、地雷引爆倒计时的外圈大圆环 `draw_mine_warning`。
+- **坦克爆炸**：`10` 团 `15 * unit` 黑灰圆烟（`0x000000..0x333333`, `alpha = 40..59%`, `+2%/tick`, `-1..3%/tick`, `damping = 0.93`）+ `mazebg` 墙下层 `8` 块旋转四边形残骸（60% 履带色 / 40% 炮塔色 + **固定 1px 纯黑实线描边**，飞行中每 3 帧有 2 帧在顶层拉出 `3 * unit` `alpha = 30%` 细黑灰尾烟，撞墙即停转停移、低速后 `-5%/tick` 20 帧平滑淡出）。
+- **破片弹 & 地雷引爆**：`10` 团 `15 * unit` 黑灰圆烟 + `40` 枚 `1.7x` 原版 [fragment.png](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/local_assets/skins/4399_original/projectiles/fragment.png) 自旋破片（撞墙定住后 `-5%/tick` 淡出）；地雷落地扬 `10` 团 `10 * unit` `0xAAAAAA` 地面尘，踩中仅按原版 `+10%/tick` 显形并闪红灯贴图。
+
+#### 6. 追踪导弹、遥控导弹与 `90°` 雷达扇形（对照 [homingbullet.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/sprites/homingbullet.as)、[rCMissile.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/sprites/rCMissile.as)、[rCSignal.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/sprites/rCSignal.as)）
+- **砍掉假特效**：删掉飞行尾部的假橙色菱形火花，删掉导弹撞死坦克时的重复二次爆炸。
+- **发射烟与飞行薄尾烟**：发射瞬间在炮口 `2/16 * SCALE` 处喷 `15` 团 `8 * unit` 亮灰烟（`0x666666..0x999999`, `alpha = 40%`）；飞行中每 tick 在弹尾 `-8 * unit` 处喷 `5` 团 `4 * unit` 轻薄尾烟（**`alpha = 20%`**，不再浓成 `58%`；初速 `-子步速度 + 随机扰动`，`damping = 0.95`，追踪弹锁定后 50% 概率用**被锁定目标的履带色 `target.baseColor`**）。
+- **遥控雷达波**：发射源点修正到坦克中心**正后方 `-10 * unit` 天线处**（修复现在偏到坦克左侧的坐标 bug），半径 `min(70 * unit, 坦克到导弹距离)`，用原生径向渐变填充整个 **`90°` 扇形锥面**（严格跑原版 `signalFractions[1..9]` 三波段推进与 `alpha 80 → -3` 衰减状态机；导弹爆掉或坦克阵亡后扇形张角每 tick `-0.1 rad`、透明度 `-10%` 持续 **10 帧收拢淡出**）。
+
+#### 7. 激光与激光瞄准线（对照 [laser.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/sprites/laser.as)、[aimer.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/sprites/aimer.as)）
+- **瞄准线**：100 子步（每步 `2 * unit`，碰到存活坦克即停），每步独立 `30%` 概率亮起（去掉人为 `run < 2` 限长与人为缺口），先画 `3 * unit` `30%` 黑底线、再画 `2 * unit` `100%` 炮塔色亮芯。
+- **激光束**：`3 * unit` `30%` 圆头黑底折线 + `2 * unit` `100%` 炮塔色折线，**补齐 120Hz 子帧首尾弧长连续插值**，让 `70` 子步/tick 的激光光蛇在高刷屏上连续游走与收尾。
+
+#### 8. 护盾三层特效全还原（对照 [shield.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/sprites/shield.as) + [shieldGraphic.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/sprites/shieldGraphic.as)）
+- **颜色修正为原版 `owner.baseColor`（履带深色）**；
+- **第 1 层（`mazebg` 墙下层 — 常驻滚动绽放 `8×8` 六边形地板网格）**：修复现在“只有挨打 12 帧才显示网格”的 bug！原版网格在护盾存续期间**全程显示**，锚定世界坐标随坦克移动滚动（`HEXSIZE = 20 * unit`，行距 `0.85 * HEXSIZE`），进入圆内的格子每 tick `+0.2 * HEXSIZE` 绽放展开、离开圆外的格子 `-0.1 * HEXSIZE` 收缩拖尾，`50%` `baseColor` 填充 + `1px` `0x555555` `50%` 灰边；受击点最近格 `shake = 5` 抖动并向六邻格波浪扩散！
+- **第 2 层（`game` 顶层 — 双层受击点径向剥离球 + 中心白波环）**：删掉假的三重圆弧线；精确还原 `shield.as` 的双层 `30%` 径向渐变叠加——每次受击从**真实撞击点 `(hx, hy)`** 以 `+15/255` 每 tick 扫过一道峰值 `70%`、波后归 `0%` 的径向冲击波，把被击破的那一层护盾色从撞击点向对侧真实“剥掉”；同时坦克中心持续向外循环扩散峰值 `80%` 的纯白脉冲环。
+- **第 3 层（受击 50 粒子）**：每次受击在撞击点喷 `50` 颗 `baseColor` 圆点（直径 `(1..3)*unit`，阻尼 `0.9`，`alpha = 20%` 维持 12 帧后 `-2%/tick` 淡出）。
+
+#### 9. 蛮牛冲锋与木箱落地（对照 [elToro.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/TankTroublev40/sprites/elToro.as)、[crate.as](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/reference_4399_v40_as/Assets_Crate/sprites/crate.as)）
+- **蛮牛**：删掉牛角尖假白光球、冲锋蓝白尾气、三角形+假牛角残影；蓄力前 5 帧在坦克下方喷 `15` 团 `4 * unit` `0x666666..0x999999` `alpha = 20%` 浅灰鼻息蒸汽；冲锋期直接画 `tank_core` 已算好的原版 `owner.baseColor` **实心扫掠四边形缎带**（`alpha: 80% → 60% → 40% → 20% → 0`，120Hz 子帧连续衔接牛角根部）；弹反普通弹喷 `10` 颗 `baseColor` 圆点。
+- **木箱**：删掉刷箱瞬间臆造的 `10` 团灰烟（原版 `NUMBEROFPUFFCLOUDS = 0`），只保留 `0 → 过冲 → 1.0x` 弹性弹出动画 + 触地当帧在 `mazebg` 墙下层扬起 `20` 团 `10 * unit` `0xAAAAAA` 落地灰尘。
+
+#### 10. 全特效 120Hz 子帧动态插值（保持 25Hz 逻辑 100% 确定性）
+- 所有粒子、残骸、护盾网格/波纹、死光渐变相位与收束厚度、激光首尾进度、遥控雷达波相位仍在 25Hz 逻辑 tick 上推进（完全不碰 `tank_core` 物理、随机数与 `.ttrep` 回放一致性），但各自记录 `(prev, curr)` 状态，渲染时按 `frame.alpha ∈ [0, 1)` 做连续插值：在每个 25Hz 整帧点与原版 Flash 逐帧对齐，在 120Hz 屏幕上全程丝滑无跳帧。
+
+---
+
+### 三、我单人实施与逐帧自查的 4 步节奏
+
+1. **底座与逐帧胶片自查工具**：给 [painter.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/painter.rs)（含 Web Canvas 2D 与离线 PNG `TinySkiaPainter`）加上原生线性/径向渐变描边与填充接口，并给 `render_png` 增加**逐帧动态序列长图导出模式**（每个特效导出一张 `t = +0, +1, +3, +8, +15, +16, +30, +45, +46` 连续分镜图，我自己逐张读图核对）。
+2. **第 1 批（死光 + 舞台 4 层重排 + 扁平圆盘烟尘底座）**：先把你最在意的死光全生命周期、穿墙电弧/碎石和舞台上下层关系彻底对齐并出序列图自查。
+3. **第 2 批（护盾三层特效 + 蛮牛冲锋 + 遥控雷达扇形 + 激光 120Hz 游走）**：对齐全部带动态渐变与几何状态机的特殊装备/武器并出序列图自查。
+4. **第 3 批（坦克爆炸残骸、破片/地雷、普通弹/加特林原版贴图、蹭墙尘屑、木箱落地尘 + 全粒子 120Hz 插值 + 8P 120Hz 性能复测）**：全特效收口、跑通全量单测并重编本地 `:18080` 供你实机验收。
+
+### 需要你拍板的一件事
+这套**“砍掉全部非原版加戏特效、100% 按原版 Flash `.as` 逐帧还原 + 120Hz 子帧平滑插值”**的方案可以吗？点头我就按这个顺序自己一步步慢工细活开做。
+
+## User #27 (2026-12-10T10:50:36Z)
+
+可以，开始
+
+### Assistant #119 (2026-12-10T11:01:52Z)
+
+已完成规则更新、双后端原生线性/径向渐变接口扩展，以及 `render_png --vfx-strip` 八格序列帧对照工具构建。接下来进入第二步，拆分 `mazebg / mazemc / game` 原版四层遮挡层级，并将羽化雾团与死光全周期对齐原版 4399 反编译规格。
+
+### Assistant #120 (2026-12-10T11:16:41Z)
+
+正在编译并生成死光（Death Ray）八格动态序列帧对照图，待命令完成后立即逐格核验画面。
+
+### Assistant #121 (2026-12-10T11:18:31Z)
+
+已完成 `mazebg / mazemc / game` 四层遮挡拆分、实心抗锯齿圆烟和死光全周期对齐，并通过首轮死光序列帧修复了出束首帧与外边框裁剪问题。接下来进入第三步，批量生成死光、护盾、公牛号、遥控波与激光的八格动态序列帧并逐项核验细节。
+
+### Assistant #122 (2026-12-10T11:19:21Z)
+
+正在编译并一次性渲染全部五套武器与装备的八格动态序列帧对照图（`death_ray` / `shield` / `toro` / `rc_laser` / `explosions`），完成后逐套核验画面。
+
+### Assistant #123 (2026-12-10T11:21:29Z)
+
+已完成护盾三层体系、公牛号、遥控信号扇形与激光 120Hz 折线插值的序列帧核验，并揪出修复了公牛号冲锋自然结束时误喷反弹微粒的问题。接下来进入第四步，复验双次受击破盾、追踪弹锁定变色尾烟，并生成全套标准游戏场景 PNG 逐张自查。
+
+### Assistant #124 (2026-12-10T11:23:06Z)
+
+正在重新渲染修复后的 `shield`、`toro`、`rc_laser` 序列帧以及 `busy`、`duel`、`victory`、`replay_bar` 四大实机战斗场景图，待生成完成后逐张核验。
+
+### Assistant #125 (2026-12-10T11:24:27Z)
+
+已完成原色弹体、爆炸黑烟碎片、箱雷落尘及八大实机场景 PNG 的逐帧核验。接下来进入最后一步，运行全工作区零警告单测与端到端冒烟验证、构建最新 WebAssembly 前端产物、更新文档并同步对话记录推送至 `origin/main`。
+
+### Assistant #126 (2026-12-10T11:25:28Z)
+
+正在等待全工作区零警告单测套件（`task-2005`）执行完成。
+
+### Assistant #127 (2026-12-10T11:26:51Z)
+
+已修复护盾受击 `age == 1` 的 50 微粒触发判定，正在重跑 `tank_client` 单测与 7500 帧五分钟混战稳定性测试。
+
+### Assistant #128 (2026-12-10T11:28:53Z)
+
+已同步更新 `docs/ROADMAP.md` 中的 `T6.9` 全特效与层级对齐记录，正在等待全工作区单测与 `e2e_smoke.py`（`task-2028`）完成。
+
+### Assistant #129 (2026-12-10T11:30:23Z)
+
+`tank_client` 全部 76 项单测（含 7500 帧五分钟压测）已通过，正在等待 `tank_server` 与 `e2e_smoke.py` 收尾。
+
+### Assistant #130 (2026-12-10T11:31:34Z)
+
+正在等待 `tank_web` Release WebAssembly 构建与 `wasm-bindgen` 打包任务（`task-2043`）完成。
