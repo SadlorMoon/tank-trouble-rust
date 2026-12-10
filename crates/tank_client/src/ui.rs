@@ -1,22 +1,37 @@
-//! Light-4399 arcade UI shell (`2af1767` aesthetic baseline):
-//! - Right-side 9-button quick rail (`RailGeometry`)
-//! - Centered `760x540` floating 4-tab modal menu (`ModalGeometry`, zero arena squish)
-//! - Opening 59-tick spawn locator pills & round-end victory/draw summary banner
-//! - Top-level `ClientApp` input/pointer/render coordinator
+//! Light-4399 arcade UI shell and multi-mode client coordinator (`ClientApp`):
+//! - Three seamless runtime modes: `"local"` (`GameSession`), `"online_lobby"` / `"online_match"`
+//!   (`NetClient` + `T0.5` `AutoRoomPlan` for elite/community server bots), and `"replay"`
+//!   (`ReplayPlayer` with 100-tick keyframes, `G` Endgame Takeover, and `Backspace` bit-exact restore)
+//! - Right-side 9-button quick rail (`RailGeometry`, safe-area & `rail_scale` aware)
+//! - Centered `760x540` floating 4-tab modal (`Tab 1` 原版 1v1 + AI selector, `Tab 2` 2-8P Free Team
+//!   Builder & Online WebSocket Lobby with 3 IME-anchored fields, `Tab 3` 2-column Battle/Audio/Touch
+//!   Settings with zero-`serde` JSON persistence, `Tab 4` Replay & Skin/Sound Mod Workshop)
+//! - Mobile touch virtual joystick, 9-tap fire latch, visual layout editor, and haptic/landscape hooks.
+//! - Strictly NO tank spectator trails (`LabelMode` 3-state nameplates + top-right Kill Feed only).
 
 use std::borrow::Cow;
 
-use tank_core::{Point, RoundPhase};
+use tank_core::{Point, RenderSnapshot, RoundPhase};
+use tank_net::{MouseAimInput, RoomConfig, SeatRole};
 
+use crate::audio::{SoundCue, SoundTracker};
 use crate::input::KeyCode;
+use crate::interpolate::RenderFrame;
 use crate::mouse::MouseMode;
+use crate::net_client::{AutoRoomPlan, NetClient, NetConnState, NetOutbound};
 use crate::painter::{
     Affine2d, Painter, Rgba, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
     ARENA_HEIGHT, STAGE_WIDTH,
 };
-use crate::render::{arena_origin, arena_view, TankColors};
+use crate::render::{arena_origin, arena_view, RenderOptions, SceneRenderer, TankColors};
+use crate::replay_player::{ReplayBarAction, ReplayPlayer};
 use crate::session::{
-    DuelPreset, FramePacing, GameSession, MatchSetup, RoundOutcome, SlotRole,
+    count_distinct_factions, or_inputs, team_cn_name, team_short_label, DuelPreset, FramePacing,
+    GameSession, MatchSetup, RoundOutcome, SlotRole,
+};
+use crate::spectator_hud::{LabelMode, SpectatorHud};
+use crate::touch::{
+    map_client_to_app_css, SafeAreaInsets, TouchConfig, TouchController, TouchUiAction,
 };
 use crate::{BusyFrameCounts, RawAssetPack};
 
@@ -34,6 +49,8 @@ const COL_BLUE_TINT: u32 = 0xEFF6FF;
 const COL_ORANGE_BRAWL: u32 = 0xEA580C;
 const COL_ORANGE_HOVER: u32 = 0xC2410C;
 const COL_ORANGE_TINT: u32 = 0xFFF7ED;
+const COL_GREEN_OK: u32 = 0x15803D;
+const COL_GREEN_TINT: u32 = 0xF0FDF4;
 const COL_INK_DARK: u32 = 0x1E2430;
 const COL_INK_HOVER: u32 = 0x2D3648;
 const COL_TEXT_MAIN: u32 = 0x181C24;
@@ -50,6 +67,52 @@ const COL_WARM_TEXT: u32 = 0x78350F;
 const MODAL_LOGICAL_W: f32 = 760.0;
 const MODAL_LOGICAL_H: f32 = 540.0;
 const SEED_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+const DEFAULT_WS_URL: &str = "ws://127.0.0.1:18080";
+const BUILTIN_PACK_ID: &str = "4399_original";
+const ONLINE_INPUT_TICK_MS: f64 = 40.0;
+const TOAST_DURATION_MS: f64 = 2800.0;
+const MAX_ONLINE_MEMORY_REPLAYS: usize = 12;
+
+const FIELD_ID_WS_URL: u8 = 1;
+const FIELD_ID_ROOM_ID: u8 = 2;
+const FIELD_ID_NICKNAME: u8 = 3;
+
+const EXTRA_BIT_BACKSPACE: u8 = 1 << 0;
+const EXTRA_BIT_KEY_Z: u8 = 1 << 1;
+const EXTRA_BIT_F11: u8 = 1 << 2;
+const EXTRA_BIT_BRACKET_L: u8 = 1 << 3;
+const EXTRA_BIT_BRACKET_R: u8 = 1 << 4;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImeFocusSpec {
+    pub field_id: u8,
+    pub css_x: f32,
+    pub css_y: f32,
+    pub css_w: f32,
+    pub css_h: f32,
+    pub value: String,
+    pub max_chars: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostCommand {
+    WsConnect { ws_url: String },
+    WsSendBinary(Vec<u8>),
+    WsDisconnect,
+    CopyText(String),
+    OpenReplayFilePicker,
+    DownloadReplay { filename: String, bytes: Vec<u8> },
+    UploadAutoReplay { tag: String, bytes: Vec<u8> },
+    FetchReplayUrl { url: String, title: String },
+    RefreshServerCatalogs,
+    SelectSkinPack { id: String, base_url: String },
+    SelectSoundPack { id: String, base_url: String },
+    SavePreferencesJson(String),
+    SetAudioVolume { muted: bool, volume: f32 },
+    ToggleFullscreen,
+    RequestForceLandscape(bool),
+    TriggerHapticMs(u32),
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MenuTab {
@@ -78,6 +141,68 @@ pub enum PointerCursor {
     Default,
     Pointer,
     Hidden,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MultiSubTab {
+    #[default]
+    FreeBuilder,
+    OnlineLobby,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BuilderTemplate {
+    RedBlue2v2,
+    RedBlue3v3,
+    RedBlue4v4,
+    Challenge1v3,
+    AllFfa,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BuilderControl {
+    Human(u8), // 0 = 1P, 1 = 2P, 2 = 3P
+    Bot(u8),   // 0 = Laika, 1..=4 = Builtin Elite, 10.. = Community Bot
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BuilderSeat {
+    control: BuilderControl,
+    team: Option<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BotCatalogItem {
+    kind: u8,
+    id: String,
+    name: String,
+    title: String,
+    available: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ModPackItem {
+    id: String,
+    name: String,
+    author: String,
+    base_url: String,
+    builtin: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ServerReplayItem {
+    file: String,
+    title: String,
+    subtitle: String,
+    url: String,
+}
+
+#[derive(Clone, Debug)]
+struct MemoryReplayEntry {
+    title: String,
+    subtitle: String,
+    filename: String,
+    bytes: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -132,22 +257,74 @@ const RAIL_BUTTONS: [RailButton; 9] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UiHit {
     Rail(RailButton),
+    OnlineSyncSnapshot,
     ModalClose,
     ModalTab(MenuTab),
+    // Tab 1: Duel
     DuelPresetCard(DuelPreset),
+    DuelCycleAiKind,
     DuelToggleBrawl,
     DuelToggleLargeMaze,
     DuelCycleMouse,
     DuelStartMatch,
     DuelResumeMatch,
+    // Tab 2: Multi (Sub-tab switcher)
+    MultiSwitchSubTab(MultiSubTab),
+    // Tab 2A: Free 2-8P Builder
+    BuilderCountDec,
+    BuilderCountInc,
+    BuilderApplyTemplate(BuilderTemplate),
+    BuilderSeatControl(usize),
+    BuilderSeatTeam(usize),
+    BuilderActivateSeat(usize),
+    BuilderToggleBrawl,
+    BuilderToggleLargeMaze,
+    BuilderStartMatch,
+    // Tab 2B: Online Lobby
+    LobbyFocusField(u8),
+    LobbyToggleRole,
+    LobbyConnectOrDisconnect,
+    LobbyCopyInvite,
+    LobbySeatTeam(usize),
+    LobbyCycleAddBotKind,
+    LobbyHostAddBot,
+    LobbyHostRemoveBot,
+    LobbyHostCapDec,
+    LobbyHostCapInc,
+    LobbyHostToggleBrawl,
+    LobbyHostToggleLargeMaze,
+    LobbyToggleReady,
+    LobbyHostStartMatch,
+    // Tab 3: Settings (2-column grid)
     SettingsCycleMouse,
-    SettingsCyclePacing,
     SettingsBulletsDec,
     SettingsBulletsInc,
+    SettingsCrateMaxDec,
+    SettingsCrateMaxInc,
+    SettingsCycleCrateSpeed,
+    SettingsToggleSmoothCollision,
+    SettingsCycleTouchMode,
+    SettingsToggleFloatingStick,
+    SettingsCyclePacing,
+    SettingsCycleLabelMode,
+    SettingsToggleMute,
+    SettingsVolumeDec,
+    SettingsVolumeInc,
     SettingsToggleSkin,
-    SettingsToggleNameplates,
     SettingsToggleProbes,
-    SubPanelGoDuel,
+    SettingsToggleTouchPinned,
+    SettingsOpenTouchEditor,
+    // Tab 4: Replay & Mods Workshop
+    ReplayImportLocal,
+    ReplayExportLatest,
+    ReplayRefreshCatalogs,
+    ReplayPagePrev,
+    ReplayPageNext,
+    ReplayPlayRow(usize),
+    SkinSelectRow(usize),
+    SkinPageCycle,
+    SoundSelectRow(usize),
+    SoundPageCycle,
 }
 
 struct RailGeometry {
@@ -157,7 +334,7 @@ struct RailGeometry {
 }
 
 impl RailGeometry {
-    fn compute(viewport: Viewport) -> Self {
+    fn compute_ext(viewport: Viewport, safe: SafeAreaInsets, user_rail_scale: f32) -> Self {
         let css_w = viewport.css_width.max(240.0);
         let css_h = viewport.css_height.max(180.0);
         let base_btn_w = 96.0_f32;
@@ -168,14 +345,16 @@ impl RailGeometry {
         let base_total_h =
             base_pad_y * 2.0 + (RAIL_BUTTONS.len() as f32) * base_btn_h + 8.0 * base_gap;
 
-        let fit_scale = ((css_h - 14.0).max(140.0) / base_total_h).min(1.15);
-        let scale = (css_h / 640.0).clamp(0.72, 1.15).min(fit_scale);
+        let usable_h = (css_h - safe.top - safe.bottom - 14.0).max(120.0);
+        let fit_scale = (usable_h / base_total_h).min(1.28);
+        let base_scale = (css_h / 640.0).clamp(0.72, 1.15) * user_rail_scale.clamp(0.65, 1.50);
+        let scale = base_scale.min(fit_scale).max(0.36);
 
         let panel_w = (base_btn_w + base_pad_x * 2.0) * scale;
         let panel_h = base_total_h * scale;
-        let margin_r = (8.0 * scale).max(4.0);
+        let margin_r = (8.0 * scale).max(4.0) + safe.right;
         let panel_x = (css_w - margin_r - panel_w).max(4.0);
-        let panel_y = (0.5 * (css_h - panel_h)).max(4.0);
+        let panel_y = (safe.top + 0.5 * ((css_h - safe.top - safe.bottom) - panel_h)).max(4.0);
 
         let btn_x = panel_x + base_pad_x * scale;
         let btn_w = base_btn_w * scale;
@@ -195,6 +374,11 @@ impl RailGeometry {
         }
     }
 
+    #[cfg(test)]
+    fn compute(viewport: Viewport) -> Self {
+        Self::compute_ext(viewport, SafeAreaInsets::default(), 1.0)
+    }
+
     fn hit_test(&self, css_x: f32, css_y: f32) -> Option<RailButton> {
         if !self.panel_css.contains(css_x, css_y) {
             return None;
@@ -211,24 +395,31 @@ struct ModalGeometry {
 }
 
 impl ModalGeometry {
-    fn compute(viewport: Viewport) -> Self {
+    fn compute_ext(viewport: Viewport, safe: SafeAreaInsets, user_rail_scale: f32) -> Self {
         let css_w = viewport.css_width.max(240.0);
         let css_h = viewport.css_height.max(180.0);
-        let rail = RailGeometry::compute(viewport);
-        let avail_w = (rail.panel_css.x - 20.0).max(200.0);
+        let rail = RailGeometry::compute_ext(viewport, safe, user_rail_scale);
+        let left_bound = (safe.left + 10.0).max(10.0);
+        let avail_w = (rail.panel_css.x - left_bound - 10.0).max(160.0);
+        let avail_h = (css_h - safe.top - safe.bottom - 20.0).max(130.0);
         let scale = (avail_w / MODAL_LOGICAL_W)
-            .min((css_h - 24.0) / MODAL_LOGICAL_H)
-            .clamp(0.38, 1.15);
+            .min(avail_h / MODAL_LOGICAL_H)
+            .clamp(0.28, 1.15);
         let w = MODAL_LOGICAL_W * scale;
         let h = MODAL_LOGICAL_H * scale;
         let x = (0.5 * (css_w - w))
-            .min(rail.panel_css.x - 10.0 - w)
-            .max(10.0);
-        let y = (0.5 * (css_h - h)).max(8.0);
+            .min(rail.panel_css.x - 8.0 - w)
+            .max(left_bound);
+        let y = (safe.top + 0.5 * ((css_h - safe.top - safe.bottom) - h)).max(6.0);
         Self {
             scale,
             card_css: UiRect::new(x, y, w, h),
         }
+    }
+
+    #[cfg(test)]
+    fn compute(viewport: Viewport) -> Self {
+        Self::compute_ext(viewport, SafeAreaInsets::default(), 1.0)
     }
 
     #[inline]
@@ -237,6 +428,16 @@ impl ModalGeometry {
         (
             (css_x - self.card_css.x) * inv,
             (css_y - self.card_css.y) * inv,
+        )
+    }
+
+    #[inline]
+    fn local_rect_to_css(&self, r: UiRect) -> UiRect {
+        UiRect::new(
+            self.card_css.x + r.x * self.scale,
+            self.card_css.y + r.y * self.scale,
+            r.w * self.scale,
+            r.h * self.scale,
         )
     }
 
@@ -257,15 +458,63 @@ impl ModalGeometry {
 // --- Modal Local Layout Constants (`760 x 540` coordinate space) ---
 
 const MODAL_CLOSE_RECT: UiRect = UiRect::new(668.0, 14.0, 74.0, 34.0);
+
+// Tab 1 (`原版 1v1`)
 const DUEL_START_RECT: UiRect = UiRect::new(22.0, 426.0, 452.0, 52.0);
 const DUEL_RESUME_RECT: UiRect = UiRect::new(490.0, 426.0, 248.0, 52.0);
+const DUEL_AI_SELECTOR_RECT: UiRect = UiRect::new(490.0, 272.0, 248.0, 70.0);
 const DUEL_RULE_BRAWL_RECT: UiRect = UiRect::new(34.0, 365.0, 224.0, 36.0);
 const DUEL_RULE_MAZE_RECT: UiRect = UiRect::new(270.0, 365.0, 208.0, 36.0);
 const DUEL_RULE_MOUSE_RECT: UiRect = UiRect::new(490.0, 365.0, 236.0, 36.0);
 
-const SUBPANEL_PRIMARY_RECT: UiRect = UiRect::new(176.0, 426.0, 206.0, 48.0);
-const SUBPANEL_RESUME_RECT: UiRect = UiRect::new(398.0, 426.0, 186.0, 48.0);
-const SETTINGS_RESUME_RECT: UiRect = UiRect::new(266.0, 434.0, 228.0, 44.0);
+// Tab 2 (`多人/联机`)
+const MULTI_SUBTAB_BUILDER_RECT: UiRect = UiRect::new(22.0, 70.0, 236.0, 30.0);
+const MULTI_SUBTAB_ONLINE_RECT: UiRect = UiRect::new(266.0, 70.0, 208.0, 30.0);
+
+// Tab 2A (`本地/AI 自由编队 2-8P`)
+const BUILDER_COUNT_DEC_RECT: UiRect = UiRect::new(594.0, 70.0, 34.0, 30.0);
+const BUILDER_COUNT_INC_RECT: UiRect = UiRect::new(704.0, 70.0, 34.0, 30.0);
+const BUILDER_RULE_BRAWL_RECT: UiRect = UiRect::new(28.0, 370.0, 184.0, 34.0);
+const BUILDER_RULE_MAZE_RECT: UiRect = UiRect::new(220.0, 370.0, 166.0, 34.0);
+const BUILDER_START_RECT: UiRect = UiRect::new(22.0, 428.0, 452.0, 48.0);
+const BUILDER_RESUME_RECT: UiRect = UiRect::new(490.0, 428.0, 248.0, 48.0);
+
+// Tab 2B (`在线联机大厅`)
+const LOBBY_FIELD_WS_RECT: UiRect = UiRect::new(22.0, 126.0, 274.0, 32.0);
+const LOBBY_FIELD_ROOM_RECT: UiRect = UiRect::new(306.0, 126.0, 126.0, 32.0);
+const LOBBY_FIELD_NAME_RECT: UiRect = UiRect::new(442.0, 126.0, 132.0, 32.0);
+const LOBBY_ROLE_RECT: UiRect = UiRect::new(584.0, 126.0, 154.0, 32.0);
+
+const LOBBY_CONNECT_RECT: UiRect = UiRect::new(22.0, 166.0, 150.0, 32.0);
+const LOBBY_INVITE_RECT: UiRect = UiRect::new(180.0, 166.0, 136.0, 32.0);
+const LOBBY_CAP_DEC_RECT: UiRect = UiRect::new(374.0, 166.0, 28.0, 32.0);
+const LOBBY_CAP_INC_RECT: UiRect = UiRect::new(458.0, 166.0, 28.0, 32.0);
+const LOBBY_BOT_KIND_RECT: UiRect = UiRect::new(496.0, 166.0, 130.0, 32.0);
+const LOBBY_ADD_BOT_RECT: UiRect = UiRect::new(632.0, 166.0, 50.0, 32.0);
+const LOBBY_REM_BOT_RECT: UiRect = UiRect::new(688.0, 166.0, 50.0, 32.0);
+
+const LOBBY_BRAWL_RECT: UiRect = UiRect::new(22.0, 386.0, 168.0, 32.0);
+const LOBBY_MAZE_RECT: UiRect = UiRect::new(198.0, 386.0, 152.0, 32.0);
+const LOBBY_READY_RECT: UiRect = UiRect::new(22.0, 430.0, 214.0, 46.0);
+const LOBBY_START_RECT: UiRect = UiRect::new(248.0, 430.0, 266.0, 46.0);
+const LOBBY_RESUME_RECT: UiRect = UiRect::new(526.0, 430.0, 212.0, 46.0);
+
+// Tab 3 (`对战设置` 2-Column 7-Row Grid)
+const SETTINGS_TOUCH_EDITOR_RECT: UiRect = UiRect::new(112.0, 432.0, 256.0, 44.0);
+const SETTINGS_RESUME_RECT: UiRect = UiRect::new(392.0, 432.0, 256.0, 44.0);
+
+// Tab 4 (`回放工坊`)
+const REPLAY_IMPORT_RECT: UiRect = UiRect::new(22.0, 102.0, 134.0, 32.0);
+const REPLAY_EXPORT_RECT: UiRect = UiRect::new(164.0, 102.0, 140.0, 32.0);
+const REPLAY_REFRESH_RECT: UiRect = UiRect::new(312.0, 102.0, 114.0, 32.0);
+const REPLAY_PREV_PAGE_RECT: UiRect = UiRect::new(22.0, 440.0, 96.0, 34.0);
+const REPLAY_NEXT_PAGE_RECT: UiRect = UiRect::new(330.0, 440.0, 96.0, 34.0);
+const SKIN_PAGE_RECT: UiRect = UiRect::new(664.0, 76.0, 74.0, 24.0);
+const SOUND_PAGE_RECT: UiRect = UiRect::new(664.0, 260.0, 74.0, 24.0);
+const WORKSHOP_RESUME_RECT: UiRect = UiRect::new(448.0, 440.0, 290.0, 36.0);
+
+const REPLAY_ROWS_PER_PAGE: usize = 6;
+const MOD_ROWS_PER_SECTION: usize = 3;
 
 fn modal_tab_rect(index: usize) -> UiRect {
     let x = 250.0 + (index as f32) * 102.0;
@@ -280,38 +529,252 @@ fn duel_preset_card_rect(index: usize) -> UiRect {
     UiRect::new(x, y, 220.0, 114.0)
 }
 
-fn settings_row_rect(row: usize) -> UiRect {
-    UiRect::new(28.0, 88.0 + (row as f32) * 55.0, 704.0, 47.0)
+const BUILDER_TEMPLATES: [(BuilderTemplate, &str); 5] = [
+    (BuilderTemplate::RedBlue2v2, "2v2 红蓝"),
+    (BuilderTemplate::RedBlue3v3, "3v3 团战"),
+    (BuilderTemplate::RedBlue4v4, "4v4 大战"),
+    (BuilderTemplate::Challenge1v3, "1v3 挑战"),
+    (BuilderTemplate::AllFfa, "全员混战"),
+];
+
+fn builder_template_rect(idx: usize) -> UiRect {
+    let x = 104.0 + (idx as f32) * 128.0;
+    UiRect::new(x, 108.0, 120.0, 26.0)
 }
 
-fn settings_value_pill_rect(row: usize) -> UiRect {
-    let r = settings_row_rect(row);
-    UiRect::new(r.x + r.w - 222.0, r.y + 7.5, 208.0, 32.0)
+fn builder_seat_card_rect(slot: usize) -> UiRect {
+    let col = slot % 2;
+    let row = slot / 2;
+    let x = 22.0 + (col as f32) * 366.0;
+    let y = 142.0 + (row as f32) * 54.0;
+    UiRect::new(x, y, 350.0, 46.0)
 }
 
-fn settings_bullet_dec_rect() -> UiRect {
-    let r = settings_row_rect(2);
-    UiRect::new(r.x + r.w - 222.0, r.y + 7.5, 42.0, 32.0)
+fn builder_seat_control_rect(slot: usize) -> UiRect {
+    let card = builder_seat_card_rect(slot);
+    UiRect::new(card.x + 42.0, card.y + 7.0, 198.0, 32.0)
 }
 
-fn settings_bullet_inc_rect() -> UiRect {
-    let r = settings_row_rect(2);
-    UiRect::new(r.x + r.w - 56.0, r.y + 7.5, 42.0, 32.0)
+fn builder_seat_team_rect(slot: usize) -> UiRect {
+    let card = builder_seat_card_rect(slot);
+    UiRect::new(card.x + 246.0, card.y + 7.0, 96.0, 32.0)
+}
+
+fn lobby_seat_card_rect(slot: usize) -> UiRect {
+    let col = slot % 2;
+    let row = slot / 2;
+    let x = 22.0 + (col as f32) * 366.0;
+    let y = 208.0 + (row as f32) * 42.0;
+    UiRect::new(x, y, 350.0, 36.0)
+}
+
+fn lobby_seat_team_rect(slot: usize) -> UiRect {
+    let card = lobby_seat_card_rect(slot);
+    UiRect::new(card.x + 258.0, card.y + 4.0, 84.0, 28.0)
+}
+
+fn settings_cell_rect(col: usize, row: usize) -> UiRect {
+    let x = if col == 0 { 22.0 } else { 388.0 };
+    let y = 78.0 + (row as f32) * 49.0;
+    UiRect::new(x, y, 350.0, 43.0)
+}
+
+fn settings_cell_pill_rect(col: usize, row: usize) -> UiRect {
+    let c = settings_cell_rect(col, row);
+    UiRect::new(c.x + c.w - 170.0, c.y + 6.5, 162.0, 30.0)
+}
+
+fn settings_cell_stepper_rects(col: usize, row: usize) -> (UiRect, UiRect) {
+    let p = settings_cell_pill_rect(col, row);
+    (
+        UiRect::new(p.x, p.y, 36.0, p.h),
+        UiRect::new(p.x + p.w - 36.0, p.y, 36.0, p.h),
+    )
+}
+
+fn replay_list_row_rect(row: usize) -> UiRect {
+    UiRect::new(22.0, 144.0 + (row as f32) * 47.0, 404.0, 42.0)
+}
+
+fn skin_mod_row_rect(row: usize) -> UiRect {
+    UiRect::new(448.0, 106.0 + (row as f32) * 46.0, 290.0, 41.0)
+}
+
+fn sound_mod_row_rect(row: usize) -> UiRect {
+    UiRect::new(448.0, 290.0 + (row as f32) * 46.0, 290.0, 41.0)
+}
+
+fn online_sync_btn_css_rect(viewport: Viewport, safe: SafeAreaInsets) -> UiRect {
+    let x = (safe.left + 12.0).max(10.0) + 188.0;
+    let y = (safe.top + 8.0).max(8.0);
+    let _ = viewport;
+    UiRect::new(x, y, 88.0, 26.0)
+}
+
+fn default_bot_catalog() -> Vec<BotCatalogItem> {
+    vec![
+        BotCatalogItem {
+            kind: 0,
+            id: "laika".to_owned(),
+            name: "Laika".to_owned(),
+            title: "原版 4399 AI".to_owned(),
+            available: true,
+        },
+        BotCatalogItem {
+            kind: 1,
+            id: "master".to_owned(),
+            name: "Master4399".to_owned(),
+            title: "全武器大师".to_owned(),
+            available: true,
+        },
+        BotCatalogItem {
+            kind: 2,
+            id: "sniper".to_owned(),
+            name: "Sniper".to_owned(),
+            title: "折射狙击手".to_owned(),
+            available: true,
+        },
+        BotCatalogItem {
+            kind: 3,
+            id: "rusher".to_owned(),
+            name: "Rusher".to_owned(),
+            title: "狂暴突击手".to_owned(),
+            available: true,
+        },
+        BotCatalogItem {
+            kind: 4,
+            id: "trapper".to_owned(),
+            name: "Trapper".to_owned(),
+            title: "诡雷控场师".to_owned(),
+            available: true,
+        },
+    ]
+}
+
+fn default_skin_packs() -> Vec<ModPackItem> {
+    vec![ModPackItem {
+        id: BUILTIN_PACK_ID.to_owned(),
+        name: "4399 原版经典".to_owned(),
+        author: "Pure 4399".to_owned(),
+        base_url: "/assets/skins".to_owned(),
+        builtin: true,
+    }]
+}
+
+fn default_sound_packs() -> Vec<ModPackItem> {
+    vec![ModPackItem {
+        id: BUILTIN_PACK_ID.to_owned(),
+        name: "4399 原版音效".to_owned(),
+        author: "Pure 4399".to_owned(),
+        base_url: "/assets/sounds".to_owned(),
+        builtin: true,
+    }]
+}
+
+fn default_builder_seats() -> [BuilderSeat; 8] {
+    [
+        BuilderSeat {
+            control: BuilderControl::Human(0),
+            team: Some(0),
+        },
+        BuilderSeat {
+            control: BuilderControl::Bot(0),
+            team: Some(0),
+        },
+        BuilderSeat {
+            control: BuilderControl::Bot(0),
+            team: Some(1),
+        },
+        BuilderSeat {
+            control: BuilderControl::Bot(0),
+            team: Some(1),
+        },
+        BuilderSeat {
+            control: BuilderControl::Bot(0),
+            team: Some(2),
+        },
+        BuilderSeat {
+            control: BuilderControl::Bot(0),
+            team: Some(2),
+        },
+        BuilderSeat {
+            control: BuilderControl::Bot(0),
+            team: Some(3),
+        },
+        BuilderSeat {
+            control: BuilderControl::Bot(0),
+            team: Some(3),
+        },
+    ]
 }
 
 pub struct ClientApp {
     session: GameSession,
+    aux_renderer: SceneRenderer,
+    net_client: NetClient,
+    online_hud: SpectatorHud,
+    online_sound_tracker: SoundTracker,
+    online_alpha: f32,
+    online_input_accum_ms: f64,
+    online_round_start_tick: u64,
+    online_recorded_replays: Vec<MemoryReplayEntry>,
+    last_net_error_shown: String,
+
+    replay_player: Option<ReplayPlayer>,
+    replay_title: String,
+    replay_prev_snapshot: Option<RenderSnapshot>,
+    replay_hud: SpectatorHud,
+    replay_sound_tracker: SoundTracker,
+    replay_dragging_timeline: bool,
+    replay_touch_scrub_id: Option<i32>,
+
+    touch: TouchController,
+    coarse_pointer_device: bool,
+
+    host_commands: Vec<HostCommand>,
+    sound_cues: Vec<SoundCue>,
+    audio_volume: f32,
+
     menu_open: bool,
     active_tab: MenuTab,
+    multi_subtab: MultiSubTab,
     pending_preset: DuelPreset,
+    duel_ai_kind: u8,
     pending_brawl: bool,
     pending_large_maze: bool,
+
+    builder_count: usize,
+    builder_seats: [BuilderSeat; 8],
+
+    default_ws_url: String,
+    online_ws_url: String,
+    online_room_id: String,
+    online_player_name: String,
+    online_role: SeatRole,
+    lobby_add_bot_kind: u8,
+    focused_field: Option<u8>,
+    ime_composing: bool,
+
+    bot_catalog: Vec<BotCatalogItem>,
+    skin_packs: Vec<ModPackItem>,
+    sound_packs: Vec<ModPackItem>,
+    selected_skin_id: String,
+    selected_sound_id: String,
+    server_replays: Vec<ServerReplayItem>,
+    replay_page: usize,
+    skin_page: usize,
+    sound_page: usize,
+
+    toast: Option<(String, f64)>,
+    clock_ms: f64,
     next_seed: u64,
     pointer_css: (f32, f32),
     pointer_inside: bool,
+    mouse_editor_dragging: bool,
     last_viewport: Viewport,
     hovered_hit: Option<UiHit>,
     ui_key_down: [bool; KeyCode::COUNT],
+    extra_key_down: u8,
 }
 
 impl ClientApp {
@@ -319,27 +782,85 @@ impl ClientApp {
     pub fn new(seed: u64, pack: Option<&RawAssetPack>) -> Self {
         let mut session = GameSession::new(seed, pack);
         session.set_menu_paused(true);
+        let aux_renderer = SceneRenderer::new(pack);
         let pending_preset = session.setup().preset;
         let pending_brawl = session.brawl_enabled();
         let pending_large_maze = session.setup().large_maze;
+        let auto_room_num = (seed % 9000) + 1000;
+
         Self {
             session,
+            aux_renderer,
+            net_client: NetClient::new(),
+            online_hud: SpectatorHud::new(),
+            online_sound_tracker: SoundTracker::new(),
+            online_alpha: 1.0,
+            online_input_accum_ms: 0.0,
+            online_round_start_tick: 0,
+            online_recorded_replays: Vec::new(),
+            last_net_error_shown: String::new(),
+
+            replay_player: None,
+            replay_title: String::new(),
+            replay_prev_snapshot: None,
+            replay_hud: SpectatorHud::new(),
+            replay_sound_tracker: SoundTracker::new(),
+            replay_dragging_timeline: false,
+            replay_touch_scrub_id: None,
+
+            touch: TouchController::new(TouchConfig::default()),
+            coarse_pointer_device: false,
+
+            host_commands: Vec::new(),
+            sound_cues: Vec::new(),
+            audio_volume: 0.80,
+
             menu_open: true,
             active_tab: MenuTab::Duel,
+            multi_subtab: MultiSubTab::FreeBuilder,
             pending_preset,
+            duel_ai_kind: 0,
             pending_brawl,
             pending_large_maze,
+
+            builder_count: 4,
+            builder_seats: default_builder_seats(),
+
+            default_ws_url: DEFAULT_WS_URL.to_owned(),
+            online_ws_url: DEFAULT_WS_URL.to_owned(),
+            online_room_id: format!("room_{auto_room_num}"),
+            online_player_name: "玩家1".to_owned(),
+            online_role: SeatRole::Human,
+            lobby_add_bot_kind: 0,
+            focused_field: None,
+            ime_composing: false,
+
+            bot_catalog: default_bot_catalog(),
+            skin_packs: default_skin_packs(),
+            sound_packs: default_sound_packs(),
+            selected_skin_id: BUILTIN_PACK_ID.to_owned(),
+            selected_sound_id: BUILTIN_PACK_ID.to_owned(),
+            server_replays: Vec::new(),
+            replay_page: 0,
+            skin_page: 0,
+            sound_page: 0,
+
+            toast: None,
+            clock_ms: 1000.0,
             next_seed: seed,
             pointer_css: (0.0, 0.0),
             pointer_inside: false,
+            mouse_editor_dragging: false,
             last_viewport: Viewport::compute(1280.0, 720.0, 1.0, 1.0),
             hovered_hit: None,
             ui_key_down: [false; KeyCode::COUNT],
+            extra_key_down: 0,
         }
     }
 
     pub fn set_skin_pack(&mut self, pack: Option<&RawAssetPack>) {
         self.session.set_skin_pack(pack);
+        self.aux_renderer.set_skin_pack(pack);
     }
 
     pub fn session(&self) -> &GameSession {
@@ -355,11 +876,15 @@ impl ClientApp {
     }
 
     pub fn set_menu_open(&mut self, open: bool) {
+        if !open {
+            self.focused_field = None;
+            self.ime_composing = false;
+        } else {
+            self.touch.set_editor_open(false);
+            self.pending_brawl = self.active_brawl_enabled();
+        }
         self.menu_open = open;
         self.session.set_menu_paused(open);
-        if open {
-            self.pending_brawl = self.session.brawl_enabled();
-        }
         self.refresh_hover();
     }
 
@@ -368,23 +893,785 @@ impl ClientApp {
     }
 
     pub fn set_active_tab(&mut self, tab: MenuTab) {
+        if self.active_tab != tab {
+            self.focused_field = None;
+            self.ime_composing = false;
+        }
         self.active_tab = tab;
         self.refresh_hover();
     }
 
-    /// 启动待选的预设对局并自动收起主菜单进入战斗！
+    pub fn active_mode_name(&self) -> &'static str {
+        if self.replay_player.is_some() {
+            "replay"
+        } else {
+            match self.net_client.state() {
+                NetConnState::InMatch => "online_match",
+                NetConnState::Connecting | NetConnState::InLobby => "online_lobby",
+                NetConnState::Disconnected => "local",
+            }
+        }
+    }
+
+    pub fn online_state_summary(&self) -> (NetConnState, Option<u8>, bool, usize) {
+        let occupied = self.net_client.seats().iter().filter(|s| s.occupied).count();
+        (
+            self.net_client.state(),
+            self.net_client.your_slot(),
+            self.net_client.is_host(),
+            occupied,
+        )
+    }
+
+    pub fn replay_tick_summary(&self) -> Option<(u32, u32, bool)> {
+        self.replay_player
+            .as_ref()
+            .map(|rp| (rp.current_tick(), rp.total_ticks(), rp.is_takeover_active()))
+    }
+
+    pub fn active_snapshot(&self) -> &RenderSnapshot {
+        if let Some(ref rp) = self.replay_player {
+            rp.snapshot()
+        } else if let Some(snap) = self.net_client.snapshot() {
+            snap
+        } else {
+            self.session.snapshot()
+        }
+    }
+
+    pub fn open_touch_editor_preview(&mut self) {
+        self.set_menu_open(false);
+        self.touch.set_pinned_visible(true);
+        self.touch.set_editor_open(true);
+    }
+
+    /// Configures an 8-player multi-faction builder showcase on Tab 2A (used by `render_png --scene multi_8p`).
+    pub fn configure_multi_8p_preview(&mut self) {
+        self.builder_count = 8;
+        self.builder_seats = [
+            BuilderSeat {
+                control: BuilderControl::Human(0),
+                team: Some(0),
+            },
+            BuilderSeat {
+                control: BuilderControl::Bot(1),
+                team: Some(0),
+            },
+            BuilderSeat {
+                control: BuilderControl::Human(1),
+                team: Some(1),
+            },
+            BuilderSeat {
+                control: BuilderControl::Bot(2),
+                team: Some(1),
+            },
+            BuilderSeat {
+                control: BuilderControl::Bot(3),
+                team: Some(2),
+            },
+            BuilderSeat {
+                control: BuilderControl::Bot(4),
+                team: Some(2),
+            },
+            BuilderSeat {
+                control: BuilderControl::Bot(0),
+                team: Some(3),
+            },
+            BuilderSeat {
+                control: BuilderControl::Bot(0),
+                team: None,
+            },
+        ];
+        self.multi_subtab = MultiSubTab::FreeBuilder;
+        self.set_active_tab(MenuTab::Multi);
+        self.set_menu_open(true);
+    }
+
+    pub fn drain_host_commands(&mut self) -> Vec<HostCommand> {
+        self.pump_session_uploads();
+        self.pump_net_client_queues();
+        std::mem::take(&mut self.host_commands)
+    }
+
+    pub fn drain_sound_cues(&mut self) -> Vec<SoundCue> {
+        let mut out = self.session.drain_sound_cues();
+        if !self.sound_cues.is_empty() {
+            out.append(&mut self.sound_cues);
+        }
+        out
+    }
+
+    pub fn flush_partial_replay_on_unload(&mut self) -> Option<(String, Vec<u8>)> {
+        if self.replay_player.is_none() && self.net_client.state() == NetConnState::Disconnected {
+            self.session.flush_partial_replay()
+        } else {
+            None
+        }
+    }
+
+    pub fn has_active_text_field(&self) -> bool {
+        self.menu_open
+            && self.active_tab == MenuTab::Multi
+            && self.multi_subtab == MultiSubTab::OnlineLobby
+            && self.focused_field.is_some()
+    }
+
+    pub fn ime_focus_spec(&self, viewport: Viewport) -> Option<ImeFocusSpec> {
+        if !self.has_active_text_field() {
+            return None;
+        }
+        let field_id = self.focused_field?;
+        let (local_rect, value, max_chars) = match field_id {
+            FIELD_ID_WS_URL => (LOBBY_FIELD_WS_RECT, self.online_ws_url.clone(), 128),
+            FIELD_ID_ROOM_ID => (LOBBY_FIELD_ROOM_RECT, self.online_room_id.clone(), 32),
+            FIELD_ID_NICKNAME => (LOBBY_FIELD_NAME_RECT, self.online_player_name.clone(), 20),
+            _ => return None,
+        };
+        let modal = self.modal_geom(viewport);
+        let css = modal.local_rect_to_css(local_rect);
+        Some(ImeFocusSpec {
+            field_id,
+            css_x: css.x,
+            css_y: css.y,
+            css_w: css.w,
+            css_h: css.h,
+            value,
+            max_chars,
+        })
+    }
+
+    pub fn on_ime_text_changed(&mut self, field_id: u8, new_value: &str, is_composing: bool) {
+        self.ime_composing = is_composing;
+        let sanitized = sanitize_single_line(new_value);
+        match field_id {
+            FIELD_ID_WS_URL => self.online_ws_url = truncate_chars(&sanitized, 128),
+            FIELD_ID_ROOM_ID => self.online_room_id = truncate_chars(&sanitized, 32),
+            FIELD_ID_NICKNAME => self.online_player_name = truncate_chars(&sanitized, 20),
+            _ => {}
+        }
+    }
+
+    pub fn on_ime_commit_or_blur(&mut self, field_id: u8) {
+        self.ime_composing = false;
+        if self.focused_field == Some(field_id) {
+            self.focused_field = None;
+        }
+        if field_id == FIELD_ID_NICKNAME {
+            if self.online_player_name.trim().is_empty() {
+                self.online_player_name = "玩家1".to_owned();
+            }
+            self.emit_save_preferences();
+        }
+    }
+
+    pub fn set_default_ws_url(&mut self, ws_url: &str) {
+        let trimmed = ws_url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let clean = truncate_chars(trimmed, 128);
+        if self.online_ws_url.is_empty() || self.online_ws_url == self.default_ws_url {
+            self.online_ws_url = clean.clone();
+        }
+        self.default_ws_url = clean;
+    }
+
+    pub fn apply_url_online_params(
+        &mut self,
+        tab_online: bool,
+        ws_url: Option<&str>,
+        room_id: Option<&str>,
+        player_name: Option<&str>,
+    ) {
+        if let Some(ws) = ws_url.map(str::trim).filter(|s| !s.is_empty()) {
+            self.online_ws_url = truncate_chars(ws, 128);
+        }
+        let has_room = if let Some(room) = room_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.online_room_id = truncate_chars(room, 32);
+            true
+        } else {
+            false
+        };
+        if let Some(name) = player_name.map(str::trim).filter(|s| !s.is_empty()) {
+            self.online_player_name = truncate_chars(name, 20);
+        }
+        if tab_online || has_room {
+            self.active_tab = MenuTab::Multi;
+            self.multi_subtab = MultiSubTab::OnlineLobby;
+            self.set_menu_open(true);
+        }
+    }
+
+    pub fn on_ws_open(&mut self) {
+        self.net_client.on_ws_open();
+        self.pump_net_client_queues();
+    }
+
+    pub fn on_ws_binary(&mut self, bytes: &[u8], now_ms: f64) {
+        if now_ms.is_finite() && now_ms > 0.0 {
+            self.clock_ms = now_ms;
+        }
+        let prev_state = self.net_client.state();
+        match self.net_client.on_ws_binary(bytes, self.clock_ms) {
+            Ok(steps) => {
+                if prev_state != NetConnState::InMatch
+                    && self.net_client.state() == NetConnState::InMatch
+                {
+                    self.online_hud.clear();
+                    self.online_hud.label_mode = self.session.label_mode();
+                    self.sound_cues.push(SoundCue::StopAllLoops);
+                    self.online_sound_tracker.reset();
+                    self.online_input_accum_ms = 0.0;
+                    self.session.keyboard_mut().reset();
+                    self.session.mouse_mut().clear_trigger_state();
+                    if let Some(snap) = self.net_client.snapshot() {
+                        self.online_round_start_tick = snap.tick();
+                        self.aux_renderer.update_vfx(snap);
+                    }
+                    self.set_menu_open(false);
+                }
+
+                let laika_1v1 = self.net_client.is_laika_1v1();
+                for step in steps {
+                    if step.curr_snapshot.round_number() != step.prev_snapshot.round_number() {
+                        self.online_round_start_tick = step.curr_snapshot.tick();
+                    }
+                    self.online_hud.observe_tick(
+                        Some(&step.prev_snapshot),
+                        &step.curr_snapshot,
+                        &step.events,
+                        self.net_client.seat_names(),
+                        laika_1v1,
+                    );
+                    let maze = self.net_client.battle().map(tank_core::Battle::maze);
+                    self.online_sound_tracker.observe_tick(
+                        maze,
+                        &step.prev_snapshot,
+                        &step.curr_snapshot,
+                        &step.events,
+                        &step.inputs,
+                        &mut self.sound_cues,
+                    );
+                    self.aux_renderer.update_vfx(&step.curr_snapshot);
+                    let frozen = step.curr_snapshot.frozen();
+                    self.session.keyboard_mut().set_round_frozen(frozen);
+                    if frozen {
+                        self.session.mouse_mut().clear_trigger_state();
+                    }
+                }
+
+                if let Some(err) = self.net_client.last_error() {
+                    if err != self.last_net_error_shown {
+                        let msg = err.to_owned();
+                        self.last_net_error_shown.clone_from(&msg);
+                        self.show_toast(msg);
+                    }
+                } else {
+                    self.last_net_error_shown.clear();
+                }
+            }
+            Err(err) => {
+                self.show_toast(err);
+            }
+        }
+        self.pump_net_client_queues();
+    }
+
+    pub fn on_ws_closed(&mut self, reason: &str) {
+        let was_active = self.net_client.state() != NetConnState::Disconnected;
+        self.net_client.on_ws_closed(reason);
+        self.sound_cues.push(SoundCue::StopAllLoops);
+        self.online_sound_tracker.reset();
+        self.pump_net_client_queues();
+        if was_active {
+            let trimmed = reason.trim();
+            if trimmed.is_empty() {
+                self.show_toast("联机连接已断开");
+            } else {
+                self.show_toast(format!("联机已断开: {trimmed}"));
+            }
+        }
+    }
+
+    pub fn set_bot_catalog_json(&mut self, json: &str) {
+        if let Some(parsed) = parse_bots_json(json) {
+            self.merge_bot_catalog(parsed);
+        }
+    }
+
+    pub fn set_mods_catalog_json(&mut self, json: &str) {
+        if let Some((skins, sounds, bots)) = parse_mods_json(json) {
+            if !skins.is_empty() {
+                self.skin_packs = skins;
+                self.skin_page = 0;
+            }
+            if !sounds.is_empty() {
+                self.sound_packs = sounds;
+                self.sound_page = 0;
+            }
+            if !bots.is_empty() {
+                self.merge_bot_catalog(bots);
+            }
+        }
+    }
+
+    pub fn set_replays_catalog_json(&mut self, json: &str) {
+        if let Some(items) = parse_replays_json(json) {
+            self.server_replays = items;
+            self.clamp_replay_page();
+        }
+    }
+
+    pub fn load_replay_bytes(&mut self, title: &str, bytes: &[u8]) -> Result<(), String> {
+        let player = ReplayPlayer::from_ttrep_bytes(bytes)?;
+        if self.net_client.state() != NetConnState::Disconnected {
+            self.disconnect_online();
+        }
+        self.session.flush_for_mode_switch();
+        self.pump_session_uploads();
+
+        self.replay_hud.clear();
+        self.replay_hud.label_mode = self.session.label_mode();
+        self.replay_sound_tracker.reset();
+        self.sound_cues.push(SoundCue::StopAllLoops);
+        self.replay_dragging_timeline = false;
+        self.replay_touch_scrub_id = None;
+        self.replay_prev_snapshot = Some(player.snapshot().clone());
+        self.aux_renderer.update_vfx(player.snapshot());
+        self.replay_title = if title.trim().is_empty() {
+            "本地回放".to_owned()
+        } else {
+            truncate_chars(title.trim(), 48)
+        };
+        self.replay_player = Some(player);
+        self.set_menu_open(false);
+        Ok(())
+    }
+
+    pub fn show_toast(&mut self, message: impl Into<String>) {
+        let msg = message.into();
+        let trimmed = msg.trim();
+        if !trimmed.is_empty() {
+            self.toast = Some((truncate_chars(trimmed, 72), TOAST_DURATION_MS));
+        }
+    }
+
+    pub fn set_coarse_pointer_device(&mut self, is_coarse: bool) {
+        self.coarse_pointer_device = is_coarse;
+        if is_coarse {
+            self.touch.activate_from_touch();
+        }
+    }
+
+    pub fn set_safe_area_insets(&mut self, top: f32, right: f32, bottom: f32, left: f32) {
+        self.touch
+            .set_safe_area(SafeAreaInsets::new(top, right, bottom, left));
+    }
+
+    pub fn set_force_landscape_active(&mut self, active: bool) {
+        self.touch.set_force_landscape_active(active);
+    }
+
+    pub fn force_landscape_active(&self) -> bool {
+        self.touch.force_landscape_active()
+    }
+
+    pub fn on_touch_pointer_down(
+        &mut self,
+        pointer_id: i32,
+        raw_css_x: f32,
+        raw_css_y: f32,
+        raw_w: f32,
+        raw_h: f32,
+        viewport: Viewport,
+    ) -> bool {
+        self.last_viewport = viewport;
+        let (css_x, css_y, _, _) = map_client_to_app_css(
+            raw_css_x,
+            raw_css_y,
+            raw_w,
+            raw_h,
+            self.touch.force_landscape_active(),
+        );
+
+        // 1. Visual touch layout editor takes exclusive priority when open.
+        if self.touch.editor_open() {
+            if let Some(act) =
+                self.touch
+                    .on_pointer_down(pointer_id, css_x, css_y, true, viewport, self.menu_open)
+            {
+                self.handle_touch_ui_action(act);
+            }
+            return true;
+        }
+
+        // 2. Modal & Right Rail taps on touchscreen devices.
+        if self.menu_open {
+            let modal = self.modal_geom(viewport);
+            if modal.card_css.contains(css_x, css_y) {
+                let (lx, ly) = modal.css_to_local(css_x, css_y);
+                let hit = self.hit_test_modal_local(lx, ly);
+                self.clear_focus_unless_field_hit(hit);
+                if let Some(h) = hit {
+                    self.apply_ui_hit(h);
+                }
+                return true;
+            }
+        }
+
+        let rail = self.rail_geom(viewport);
+        if let Some(btn) = rail.hit_test(css_x, css_y) {
+            self.apply_ui_hit(UiHit::Rail(btn));
+            return true;
+        }
+        if rail.panel_css.contains(css_x, css_y) {
+            return true;
+        }
+
+        if self.menu_open {
+            self.set_menu_open(false);
+            return true;
+        }
+
+        // 3. Online snapshot sync pill when desynced.
+        if self.net_client.state() == NetConnState::InMatch
+            && self.net_client.desync_detected()
+            && online_sync_btn_css_rect(viewport, self.touch.safe_area()).contains(css_x, css_y)
+        {
+            self.apply_ui_hit(UiHit::OnlineSyncSnapshot);
+            return true;
+        }
+
+        // 4. Replay floating control bottom bar.
+        if let Some(ref mut rp) = self.replay_player {
+            if let Some(act) = rp.on_bar_pointer_down(css_x, css_y, viewport) {
+                match act {
+                    ReplayBarAction::ExitReplay => self.exit_replay_mode(),
+                    ReplayBarAction::SeekTick(_) => {
+                        self.replay_touch_scrub_id = Some(pointer_id);
+                        self.sync_replay_after_seek();
+                    }
+                    ReplayBarAction::StepBack
+                    | ReplayBarAction::StepForward
+                    | ReplayBarAction::ToggleTakeover => self.sync_replay_after_seek(),
+                    ReplayBarAction::TogglePlay
+                    | ReplayBarAction::CycleSpeed
+                    | ReplayBarAction::CycleSlot => {}
+                }
+                return true;
+            }
+        }
+
+        // 5. Virtual joystick, fire button, and portrait landscape hint capsule.
+        if let Some(act) =
+            self.touch
+                .on_pointer_down(pointer_id, css_x, css_y, true, viewport, self.menu_open)
+        {
+            self.handle_touch_ui_action(act);
+            return true;
+        }
+        false
+    }
+
+    pub fn on_touch_pointer_move(
+        &mut self,
+        pointer_id: i32,
+        raw_css_x: f32,
+        raw_css_y: f32,
+        raw_w: f32,
+        raw_h: f32,
+        viewport: Viewport,
+    ) -> bool {
+        self.last_viewport = viewport;
+        let (css_x, css_y, _, _) = map_client_to_app_css(
+            raw_css_x,
+            raw_css_y,
+            raw_w,
+            raw_h,
+            self.touch.force_landscape_active(),
+        );
+        if self.replay_touch_scrub_id == Some(pointer_id) {
+            let mut scrubbed = false;
+            if let Some(ref mut rp) = self.replay_player {
+                scrubbed = rp.on_bar_pointer_move(css_x, css_y, true, viewport).is_some();
+            }
+            if scrubbed {
+                self.sync_replay_after_seek();
+            }
+            return true;
+        }
+        self.touch
+            .on_pointer_move(pointer_id, css_x, css_y, true, viewport)
+    }
+
+    pub fn on_touch_pointer_up(&mut self, pointer_id: i32, cancelled: bool) {
+        if self.replay_touch_scrub_id == Some(pointer_id) {
+            self.replay_touch_scrub_id = None;
+        }
+        if cancelled {
+            let _ = self.touch.on_pointer_cancel(pointer_id);
+        } else {
+            let _ = self.touch.on_pointer_up(pointer_id);
+        }
+    }
+
+    pub fn export_preferences_json(&self) -> String {
+        let mut out = String::with_capacity(640);
+        out.push_str("{\"max_bullets\":");
+        out.push_str(&self.session.max_bullets().to_string());
+        out.push_str(",\"crate_max\":");
+        out.push_str(&self.session.crate_max().to_string());
+        out.push_str(",\"crate_interval_mult\":");
+        out.push_str(&format_clean_f64(self.session.crate_interval_mult()));
+        out.push_str(",\"use_smooth_collision\":");
+        out.push_str(bool_json(self.session.use_smooth_collision()));
+        out.push_str(",\"brawl\":");
+        out.push_str(bool_json(self.pending_brawl));
+        out.push_str(",\"large_maze\":");
+        out.push_str(bool_json(self.pending_large_maze));
+        out.push_str(",\"mouse_mode\":");
+        push_json_str(&mut out, mouse_mode_id(self.session.mouse().mode()));
+        out.push_str(",\"pacing\":");
+        push_json_str(&mut out, self.session.pacing().as_id());
+        out.push_str(",\"label_mode\":");
+        push_json_str(&mut out, label_mode_id(self.session.label_mode()));
+        out.push_str(",\"audio_muted\":");
+        out.push_str(bool_json(self.session.audio_muted()));
+        out.push_str(",\"audio_volume\":");
+        out.push_str(&self.audio_volume.to_string());
+        out.push_str(",\"use_skin\":");
+        out.push_str(bool_json(self.session.use_skin()));
+        out.push_str(",\"show_probes\":");
+        out.push_str(bool_json(self.session.show_probes()));
+        out.push_str(",\"touch_pinned\":");
+        out.push_str(bool_json(self.touch.pinned_visible()));
+        out.push_str(",\"player_name\":");
+        push_json_str(&mut out, &self.online_player_name);
+        out.push_str(",\"skin_pack_id\":");
+        push_json_str(&mut out, &self.selected_skin_id);
+        out.push_str(",\"sound_pack_id\":");
+        push_json_str(&mut out, &self.selected_sound_id);
+        out.push_str(",\"touch\":");
+        out.push_str(&self.touch.config().to_json_string());
+        out.push('}');
+        out
+    }
+
+    pub fn apply_preferences_json(&mut self, json: &str) {
+        let mut cur = JsonReader::new(json);
+        if cur.expect_byte(b'{').is_none() {
+            return;
+        }
+        cur.skip_ws();
+        if cur.peek() == Some(b'}') {
+            return;
+        }
+
+        let mut new_bullets = self.session.max_bullets();
+        let mut new_crate_max = self.session.crate_max();
+        let mut new_crate_mult = self.session.crate_interval_mult();
+        let mut new_smooth = self.session.use_smooth_collision();
+        let mut audio_touched = false;
+
+        loop {
+            let Some(key) = cur.parse_string() else {
+                break;
+            };
+            if cur.expect_byte(b':').is_none() {
+                break;
+            }
+            match key.as_str() {
+                "max_bullets" => {
+                    if let Some(v) = cur.parse_f64() {
+                        new_bullets = (v.round() as isize).clamp(1, 10) as usize;
+                    }
+                }
+                "crate_max" => {
+                    if let Some(v) = cur.parse_f64() {
+                        new_crate_max = (v.round() as isize).clamp(0, 6) as usize;
+                    }
+                }
+                "crate_interval_mult" => {
+                    if let Some(v) = cur.parse_f64() {
+                        if v.is_finite() && v > 0.0 {
+                            new_crate_mult = v.clamp(0.05, 2.0);
+                        }
+                    }
+                }
+                "use_smooth_collision" => {
+                    if let Some(b) = cur.parse_bool() {
+                        new_smooth = b;
+                    }
+                }
+                "brawl" => {
+                    if let Some(b) = cur.parse_bool() {
+                        self.pending_brawl = b;
+                    }
+                }
+                "large_maze" => {
+                    if let Some(b) = cur.parse_bool() {
+                        self.pending_large_maze = b;
+                    }
+                }
+                "mouse_mode" => {
+                    if let Some(s) = cur.parse_string() {
+                        if let Some(m) = mouse_mode_from_id(&s) {
+                            self.session.mouse_mut().set_mode(m);
+                        }
+                    }
+                }
+                "pacing" => {
+                    if let Some(s) = cur.parse_string() {
+                        if let Some(p) = FramePacing::from_id(&s) {
+                            self.session.set_pacing(p);
+                        }
+                    }
+                }
+                "label_mode" => {
+                    if let Some(s) = cur.parse_string() {
+                        if let Some(lm) = label_mode_from_id(&s) {
+                            self.set_all_label_modes(lm);
+                        }
+                    }
+                }
+                "audio_muted" => {
+                    if let Some(b) = cur.parse_bool() {
+                        self.session.set_audio_muted(b);
+                        audio_touched = true;
+                    }
+                }
+                "audio_volume" => {
+                    if let Some(v) = cur.parse_f64() {
+                        if v.is_finite() {
+                            self.audio_volume = (v as f32).clamp(0.0, 1.0);
+                            audio_touched = true;
+                        }
+                    }
+                }
+                "use_skin" => {
+                    if let Some(b) = cur.parse_bool() {
+                        self.session.set_use_skin(b);
+                    }
+                }
+                "show_probes" => {
+                    if let Some(b) = cur.parse_bool() {
+                        self.session.set_show_probes(b);
+                    }
+                }
+                "touch_pinned" => {
+                    if let Some(b) = cur.parse_bool() {
+                        self.touch.set_pinned_visible(b);
+                    }
+                }
+                "player_name" => {
+                    if let Some(s) = cur.parse_string() {
+                        let clean = sanitize_single_line(&s);
+                        if !clean.trim().is_empty() {
+                            self.online_player_name = truncate_chars(clean.trim(), 20);
+                        }
+                    }
+                }
+                "skin_pack_id" => {
+                    if let Some(s) = cur.parse_string() {
+                        if !s.trim().is_empty() {
+                            self.selected_skin_id = truncate_chars(s.trim(), 64);
+                        }
+                    }
+                }
+                "sound_pack_id" => {
+                    if let Some(s) = cur.parse_string() {
+                        if !s.trim().is_empty() {
+                            self.selected_sound_id = truncate_chars(s.trim(), 64);
+                        }
+                    }
+                }
+                "touch" => {
+                    if let Some(raw_obj) = cur.read_raw_value() {
+                        if let Some(cfg) = TouchConfig::from_json_str(raw_obj) {
+                            self.touch.set_config(cfg);
+                        }
+                    }
+                }
+                _ => {
+                    if cur.skip_value(1).is_none() {
+                        break;
+                    }
+                }
+            }
+            cur.skip_ws();
+            match cur.peek() {
+                Some(b',') => {
+                    cur.pos += 1;
+                }
+                Some(b'}') => break,
+                _ => break,
+            }
+        }
+
+        if new_bullets != self.session.max_bullets()
+            || new_crate_max != self.session.crate_max()
+            || (new_crate_mult - self.session.crate_interval_mult()).abs() > 1e-6
+            || new_smooth != self.session.use_smooth_collision()
+        {
+            let mut updated = self.session.setup().clone();
+            updated.max_bullets = new_bullets;
+            updated.crate_max = new_crate_max;
+            updated.crate_interval_mult = new_crate_mult;
+            updated.use_smooth_collision = new_smooth;
+            let was_paused = self.session.menu_paused();
+            self.session.start_match(updated);
+            self.session.set_menu_paused(was_paused);
+        }
+
+        if audio_touched {
+            self.host_commands.push(HostCommand::SetAudioVolume {
+                muted: self.session.audio_muted(),
+                volume: self.audio_volume,
+            });
+        }
+    }
+
+    /// 启动待选的 1v1 预设对局（若对手选了高阶/社区 AI 则自动走 `T0.5` `AutoRoomPlan` 联网拉起，否则零延迟本地开战）。
     pub fn start_selected_duel(&mut self) {
+        if self.pending_preset == DuelPreset::VsLaika && self.duel_ai_kind != 0 {
+            let cfg = RoomConfig {
+                max_tanks: 2,
+                max_bullets: self.session.max_bullets().clamp(1, 10) as u8,
+                use_smooth_collision: self.session.use_smooth_collision(),
+                crate_max: self.session.crate_max().min(6) as u8,
+                crate_interval_mult: self.session.crate_interval_mult(),
+                brawl_mode: self.pending_brawl,
+                large_maze: self.pending_large_maze,
+                team_2v2: false,
+            };
+            let plan = AutoRoomPlan {
+                config: cfg,
+                bot_kinds: vec![self.duel_ai_kind],
+                target_teams: None,
+            };
+            self.launch_auto_ai_room(plan);
+            return;
+        }
+
+        self.exit_replay_if_any();
+        if self.net_client.state() != NetConnState::Disconnected {
+            self.disconnect_online();
+        }
+
         let seed = self.next_seed;
         self.next_seed = self.next_seed.wrapping_add(SEED_GAMMA);
-        let max_bullets = self.session.max_bullets();
-        let setup = MatchSetup::from_preset(
+        let mut setup = MatchSetup::from_preset(
             self.pending_preset,
             self.pending_brawl,
             self.pending_large_maze,
-            max_bullets,
+            self.session.max_bullets(),
             seed,
         );
+        setup.crate_max = self.session.crate_max();
+        setup.crate_interval_mult = self.session.crate_interval_mult();
+        setup.use_smooth_collision = self.session.use_smooth_collision();
         self.session.start_match(setup);
+        self.pump_session_uploads();
         self.set_menu_open(false);
     }
 
@@ -400,8 +1687,96 @@ impl ClientApp {
         self.pending_large_maze = large_maze;
     }
 
+    pub fn on_focus_or_visible(&mut self) {
+        self.session.keyboard_mut().ensure_window_active();
+    }
+
     /// 处理 DOM `KeyboardEvent.code`（`down = true/false`）。返回 `true` 表示属于游戏/菜单识别按键（网页壳应 `preventDefault`）。
     pub fn on_key_event(&mut self, dom_code: &str, down: bool) -> bool {
+        self.session.keyboard_mut().ensure_window_active();
+        // 1. IME Text Input Shielding: never hijack keys while an HTML input overlay is focused!
+        if self.has_active_text_field() {
+            if self.ime_composing {
+                return false;
+            }
+            if dom_code == "Escape" || dom_code == "Enter" || dom_code == "NumpadEnter" {
+                if down {
+                    if let Some(fid) = self.focused_field {
+                        self.on_ime_commit_or_blur(fid);
+                    }
+                }
+                return true;
+            }
+            return false;
+        }
+
+        // 2. Extra DOM keys outside `KeyCode` (`Backspace`, `KeyZ`, `F11`, `BracketLeft`, `BracketRight`).
+        if let Some(bit) = extra_dom_key_bit(dom_code) {
+            let was_down = (self.extra_key_down & bit) != 0;
+            if down {
+                self.extra_key_down |= bit;
+                self.touch.on_keyboard_or_mouse_activity();
+            } else {
+                self.extra_key_down &= !bit;
+                return self.replay_player.is_some()
+                    || matches!(dom_code, "KeyZ" | "F11");
+            }
+            let is_press_edge = !was_down;
+            match dom_code {
+                "KeyZ" => {
+                    if is_press_edge {
+                        self.cycle_mouse_mode_and_save();
+                    }
+                    return true;
+                }
+                "F11" => {
+                    if is_press_edge {
+                        self.host_commands.push(HostCommand::ToggleFullscreen);
+                    }
+                    return true;
+                }
+                "Backspace" => {
+                    if !self.menu_open && is_press_edge {
+                        let mut exited = false;
+                        if let Some(ref mut rp) = self.replay_player {
+                            if rp.is_takeover_active() {
+                                rp.exit_takeover();
+                                exited = true;
+                            }
+                        }
+                        if exited {
+                            self.sync_replay_after_seek();
+                            return true;
+                        }
+                    }
+                    return self.replay_player.is_some();
+                }
+                "BracketLeft" => {
+                    if !self.menu_open && is_press_edge {
+                        if let Some(ref mut rp) = self.replay_player {
+                            if !rp.is_takeover_active() {
+                                rp.set_speed(rp.speed().speed_down());
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }
+                "BracketRight" => {
+                    if !self.menu_open && is_press_edge {
+                        if let Some(ref mut rp) = self.replay_player {
+                            if !rp.is_takeover_active() {
+                                rp.set_speed(rp.speed().speed_up());
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+        }
+
         let Some(key) = KeyCode::from_dom_code(dom_code) else {
             return false;
         };
@@ -414,10 +1789,17 @@ impl ClientApp {
             return true;
         }
 
+        self.touch.on_keyboard_or_mouse_activity();
         let is_press_edge = !was_down;
+
         if key == KeyCode::Escape {
             if is_press_edge {
-                self.set_menu_open(!self.menu_open);
+                if self.touch.editor_open() {
+                    self.touch.set_editor_open(false);
+                    self.emit_save_preferences();
+                } else {
+                    self.set_menu_open(!self.menu_open);
+                }
             }
             return true;
         }
@@ -426,7 +1808,14 @@ impl ClientApp {
             match key {
                 KeyCode::Enter => {
                     if is_press_edge {
-                        self.start_selected_duel();
+                        match self.active_tab {
+                            MenuTab::Duel => self.start_selected_duel(),
+                            MenuTab::Multi => match self.multi_subtab {
+                                MultiSubTab::FreeBuilder => self.start_free_builder_match(),
+                                MultiSubTab::OnlineLobby => self.trigger_online_primary_action(),
+                            },
+                            MenuTab::Settings | MenuTab::Replay => self.set_menu_open(false),
+                        }
                     }
                     return true;
                 }
@@ -457,47 +1846,125 @@ impl ClientApp {
                 _ => {}
             }
         } else {
+            // Replay-mode specific controls (`Space`, `←/→`, `G` takeover, `Tab` slot cycle)
+            if self.replay_player.is_some() {
+                match key {
+                    KeyCode::KeyG => {
+                        if is_press_edge {
+                            let mut entered = false;
+                            if let Some(ref mut rp) = self.replay_player {
+                                if !rp.is_takeover_active() {
+                                    let slot = rp.takeover_slot();
+                                    entered = rp.enter_takeover(slot);
+                                }
+                            }
+                            if entered {
+                                self.session.keyboard_mut().reset();
+                                self.session.mouse_mut().clear_trigger_state();
+                                self.sync_replay_after_seek();
+                            }
+                        }
+                        return true;
+                    }
+                    KeyCode::Space => {
+                        let takeover = self
+                            .replay_player
+                            .as_ref()
+                            .is_some_and(ReplayPlayer::is_takeover_active);
+                        if !takeover {
+                            if is_press_edge {
+                                if let Some(ref mut rp) = self.replay_player {
+                                    rp.toggle_play_pause();
+                                }
+                            }
+                            return true;
+                        }
+                    }
+                    KeyCode::ArrowLeft => {
+                        let takeover = self
+                            .replay_player
+                            .as_ref()
+                            .is_some_and(ReplayPlayer::is_takeover_active);
+                        if !takeover {
+                            if is_press_edge {
+                                if let Some(ref mut rp) = self.replay_player {
+                                    rp.step_backward_one();
+                                }
+                                self.sync_replay_after_seek();
+                            }
+                            return true;
+                        }
+                    }
+                    KeyCode::ArrowRight => {
+                        let takeover = self
+                            .replay_player
+                            .as_ref()
+                            .is_some_and(ReplayPlayer::is_takeover_active);
+                        if !takeover {
+                            if is_press_edge {
+                                if let Some(ref mut rp) = self.replay_player {
+                                    rp.step_forward_one();
+                                }
+                                self.sync_replay_after_seek();
+                            }
+                            return true;
+                        }
+                    }
+                    KeyCode::Tab => {
+                        if is_press_edge {
+                            if let Some(ref mut rp) = self.replay_player {
+                                rp.cycle_takeover_slot();
+                            }
+                        }
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+
             match key {
                 KeyCode::KeyR => {
                     if is_press_edge {
-                        self.session.restart_round();
+                        self.trigger_restart_round();
                     }
                     return true;
                 }
                 KeyCode::KeyB => {
                     if is_press_edge {
-                        let enabled = self.session.toggle_brawl();
-                        self.pending_brawl = enabled;
+                        self.trigger_toggle_brawl();
                     }
                     return true;
                 }
                 KeyCode::KeyV => {
                     if is_press_edge {
                         self.session.toggle_use_skin();
+                        self.emit_save_preferences();
                     }
                     return true;
                 }
                 KeyCode::KeyP | KeyCode::Tab => {
                     if is_press_edge {
                         self.session.toggle_show_probes();
+                        self.emit_save_preferences();
                     }
                     return true;
                 }
                 KeyCode::F4 | KeyCode::KeyF => {
                     if is_press_edge {
                         self.session.cycle_pacing();
+                        self.emit_save_preferences();
                     }
                     return true;
                 }
                 KeyCode::KeyU => {
                     if is_press_edge {
-                        self.session.toggle_audio_muted();
+                        self.toggle_audio_mute_and_emit();
                     }
                     return true;
                 }
-                KeyCode::KeyN if self.session.setup().preset != DuelPreset::LocalThree => {
+                KeyCode::KeyL | KeyCode::KeyN if !self.local_p3_human_active() => {
                     if is_press_edge {
-                        self.session.toggle_show_nameplates();
+                        self.cycle_label_mode_and_save();
                     }
                     return true;
                 }
@@ -516,6 +1983,28 @@ impl ClientApp {
         self.pointer_css = (css_x, css_y);
         self.pointer_inside = inside;
         self.session.mouse_mut().on_pointer_move(css_x, css_y, inside);
+
+        if self.touch.editor_open() {
+            let _ = self.touch.on_pointer_move(-1, css_x, css_y, false, viewport);
+            self.refresh_hover();
+            return;
+        }
+
+        if !self.coarse_pointer_device && inside {
+            self.touch.on_keyboard_or_mouse_activity();
+        }
+
+        if !self.menu_open && self.replay_player.is_some() {
+            let mut scrubbed = false;
+            if let Some(ref mut rp) = self.replay_player {
+                scrubbed = rp
+                    .on_bar_pointer_move(css_x, css_y, self.replay_dragging_timeline, viewport)
+                    .is_some();
+            }
+            if scrubbed {
+                self.sync_replay_after_seek();
+            }
+        }
         self.refresh_hover();
     }
 
@@ -530,13 +2019,28 @@ impl ClientApp {
             return;
         }
 
+        // 0. Touch layout editor (supports desktop mouse preview & dragging too).
+        if self.touch.editor_open() {
+            self.mouse_editor_dragging = true;
+            if let Some(act) =
+                self.touch
+                    .on_pointer_down(-1, css_x, css_y, false, viewport, self.menu_open)
+            {
+                self.handle_touch_ui_action(act);
+            }
+            self.refresh_hover();
+            return;
+        }
+
         // 1. Floating 4-Tab Modal takes top priority when open.
         if self.menu_open {
-            let modal = ModalGeometry::compute(viewport);
+            let modal = self.modal_geom(viewport);
             if modal.card_css.contains(css_x, css_y) {
                 let (lx, ly) = modal.css_to_local(css_x, css_y);
-                if let Some(hit) = self.hit_test_modal_local(lx, ly) {
-                    self.apply_ui_hit(hit);
+                let hit = self.hit_test_modal_local(lx, ly);
+                self.clear_focus_unless_field_hit(hit);
+                if let Some(h) = hit {
+                    self.apply_ui_hit(h);
                 }
                 self.refresh_hover();
                 return;
@@ -544,8 +2048,10 @@ impl ClientApp {
         }
 
         // 2. Right 9-button quick rail (never leaks clicks to battlefield fire).
-        let rail = RailGeometry::compute(viewport);
+        let rail = self.rail_geom(viewport);
         if let Some(btn) = rail.hit_test(css_x, css_y) {
+            self.focused_field = None;
+            self.ime_composing = false;
             self.apply_ui_hit(UiHit::Rail(btn));
             self.refresh_hover();
             return;
@@ -561,13 +2067,53 @@ impl ClientApp {
             return;
         }
 
-        // 4. Battlefield mouse fire.
+        // 4. Online desync resync button.
+        if self.net_client.state() == NetConnState::InMatch
+            && self.net_client.desync_detected()
+            && online_sync_btn_css_rect(viewport, self.touch.safe_area()).contains(css_x, css_y)
+        {
+            self.apply_ui_hit(UiHit::OnlineSyncSnapshot);
+            self.refresh_hover();
+            return;
+        }
+
+        // 5. Replay floating bottom control bar.
+        if self.replay_player.is_some() {
+            let mut bar_act = None;
+            if let Some(ref mut rp) = self.replay_player {
+                bar_act = rp.on_bar_pointer_down(css_x, css_y, viewport);
+            }
+            if let Some(act) = bar_act {
+                match act {
+                    ReplayBarAction::ExitReplay => self.exit_replay_mode(),
+                    ReplayBarAction::SeekTick(_) => {
+                        self.replay_dragging_timeline = true;
+                        self.sync_replay_after_seek();
+                    }
+                    ReplayBarAction::StepBack
+                    | ReplayBarAction::StepForward
+                    | ReplayBarAction::ToggleTakeover => self.sync_replay_after_seek(),
+                    ReplayBarAction::TogglePlay
+                    | ReplayBarAction::CycleSpeed
+                    | ReplayBarAction::CycleSlot => {}
+                }
+                self.refresh_hover();
+                return;
+            }
+        }
+
+        // 6. Battlefield mouse fire.
         self.session.mouse_mut().on_mouse_down(css_x, css_y);
         self.refresh_hover();
     }
 
     pub fn on_pointer_up(&mut self, button: i16) {
         if button == 0 {
+            if self.mouse_editor_dragging {
+                self.mouse_editor_dragging = false;
+                let _ = self.touch.on_pointer_up(-1);
+            }
+            self.replay_dragging_timeline = false;
             self.session.mouse_mut().on_mouse_up();
         }
     }
@@ -581,24 +2127,45 @@ impl ClientApp {
     pub fn on_blur_or_hidden(&mut self) {
         self.pointer_inside = false;
         self.hovered_hit = None;
+        self.mouse_editor_dragging = false;
+        self.replay_dragging_timeline = false;
+        self.replay_touch_scrub_id = None;
         self.ui_key_down.fill(false);
+        self.extra_key_down = 0;
+        self.touch.on_blur_or_hidden();
         self.session.on_blur_or_hidden();
     }
 
     pub fn desired_cursor(&self) -> PointerCursor {
         if self.pointer_inside && self.hovered_hit.is_some() {
-            PointerCursor::Pointer
-        } else if self.session.mouse().should_hide_os_cursor(
-            self.menu_open,
-            self.session.primary_mouse_human_slot().is_some(),
-        ) {
+            return PointerCursor::Pointer;
+        }
+        if self.pointer_inside && !self.menu_open {
+            if let Some(ref rp) = self.replay_player {
+                if rp.bar_contains(self.pointer_css.0, self.pointer_css.1, self.last_viewport) {
+                    return PointerCursor::Pointer;
+                }
+            }
+        }
+        let has_human_aim = if let Some(ref rp) = self.replay_player {
+            rp.is_takeover_active()
+        } else if self.net_client.state() == NetConnState::InMatch {
+            self.net_client.your_slot().is_some() && self.net_client.role() == SeatRole::Human
+        } else {
+            self.session.primary_mouse_human_slot().is_some()
+        };
+        if self
+            .session
+            .mouse()
+            .should_hide_os_cursor(self.menu_open || self.touch.editor_open(), has_human_aim)
+        {
             PointerCursor::Hidden
         } else {
             PointerCursor::Default
         }
     }
 
-    /// 若 `dt_ms` 为 `Some(dt)` 则先按 40ms 定步长推进逻辑帧，然后绘制完整战场 + 出生/结算横幅 + 右侧 9 钮快捷栏 +（若打开）4-Tab 悬浮主菜单。
+    /// 推进当前活跃模式（本地 / 联机 / 回放）并绘制完整浅色 4399 舞台、HUD、击杀播报、触屏摇杆、右侧 9 钮快捷栏与 4-Tab 悬浮主菜单。
     pub fn render_frame(
         &mut self,
         painter: &mut dyn Painter,
@@ -606,19 +2173,72 @@ impl ClientApp {
         dt_ms: Option<f64>,
     ) -> BusyFrameCounts {
         self.last_viewport = viewport;
-        if let Some(dt) = dt_ms {
-            let _ = self.session.step_frame_ms(dt, viewport);
+        let dt = dt_ms.filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0);
+        if dt > 0.0 {
+            self.clock_ms += dt;
+            self.advance_toast_ms(dt);
         }
+
+        // Step active runtime mode.
+        if self.replay_player.is_some() {
+            if dt > 0.0 && !self.menu_open {
+                self.advance_replay_mode(dt, viewport);
+            }
+        } else if self.net_client.state() != NetConnState::Disconnected {
+            self.advance_online_mode(dt, viewport);
+        } else if dt > 0.0 {
+            let _ = self
+                .session
+                .step_frame_ms_with_touch(dt, viewport, Some(&mut self.touch));
+        }
+
+        if self.touch.take_haptic_pulse() {
+            self.host_commands.push(HostCommand::TriggerHapticMs(12));
+        }
+        self.pump_session_uploads();
+        self.pump_net_client_queues();
         self.refresh_hover();
 
-        let counts = self.session.render_world(painter, viewport);
+        let rail = self.rail_geom(viewport);
+        let counts = if self.replay_player.is_some() {
+            self.render_replay_world(painter, viewport)
+        } else if self.net_client.state() == NetConnState::InMatch {
+            self.render_online_world(painter, viewport)
+        } else {
+            self.session.render_world(painter, viewport)
+        };
 
         if !self.menu_open {
-            self.draw_spawn_locator_tags(painter, viewport);
-            self.draw_round_summary(painter, viewport);
+            if self.replay_player.is_some() {
+                self.draw_active_round_summary(painter, viewport);
+                self.replay_hud
+                    .draw_kill_feed(painter, viewport, rail.panel_css.x);
+                if let Some(ref rp) = self.replay_player {
+                    rp.draw_replay_bar(painter, viewport);
+                }
+            } else if self.net_client.state() == NetConnState::InMatch {
+                self.draw_online_spawn_locator_tags(painter, viewport);
+                self.draw_active_round_summary(painter, viewport);
+                self.online_hud
+                    .draw_kill_feed(painter, viewport, rail.panel_css.x);
+                self.draw_online_top_status_bar(painter, viewport);
+            } else {
+                self.draw_spawn_locator_tags(painter, viewport);
+                self.draw_active_round_summary(painter, viewport);
+                self.session
+                    .draw_kill_feed(painter, viewport, rail.panel_css.x);
+                if matches!(
+                    self.net_client.state(),
+                    NetConnState::Connecting | NetConnState::InLobby
+                ) {
+                    self.draw_online_top_status_bar(painter, viewport);
+                }
+            }
+
+            self.touch.draw(painter, viewport, self.menu_open);
             self.draw_right_rail(painter, viewport);
         } else {
-            // Dim veil over battlefield, then crisp right rail + top-centered 760x540 modal card.
+            // Dim veil over battlefield, then crisp right rail + centered 760x540 modal card.
             painter.set_transform(Affine2d::scale(viewport.dpr, viewport.dpr));
             painter.fill_rect(
                 0.0,
@@ -633,28 +2253,1053 @@ impl ClientApp {
             self.draw_modal(painter, viewport);
         }
 
+        self.draw_toast_overlay(painter, viewport);
         painter.set_transform(Affine2d::IDENTITY);
         counts
     }
 
+    // --- Internal Runtime Coordinators ---
+
+    fn rail_geom(&self, viewport: Viewport) -> RailGeometry {
+        let user_scale = if self.touch.is_visible() {
+            self.touch.rail_scale(viewport)
+        } else {
+            1.0
+        };
+        RailGeometry::compute_ext(viewport, self.touch.safe_area(), user_scale)
+    }
+
+    fn modal_geom(&self, viewport: Viewport) -> ModalGeometry {
+        let user_scale = if self.touch.is_visible() {
+            self.touch.rail_scale(viewport)
+        } else {
+            1.0
+        };
+        ModalGeometry::compute_ext(viewport, self.touch.safe_area(), user_scale)
+    }
+
+    fn pump_session_uploads(&mut self) {
+        for (tag, bytes) in self.session.drain_pending_upload_replays() {
+            self.host_commands
+                .push(HostCommand::UploadAutoReplay { tag, bytes });
+        }
+    }
+
+    fn pump_net_client_queues(&mut self) {
+        for out in self.net_client.drain_outbound() {
+            match out {
+                NetOutbound::Connect { ws_url } => {
+                    self.host_commands.push(HostCommand::WsConnect { ws_url });
+                }
+                NetOutbound::SendBinary(data) => {
+                    self.host_commands.push(HostCommand::WsSendBinary(data));
+                }
+                NetOutbound::Disconnect => {
+                    self.host_commands.push(HostCommand::WsDisconnect);
+                }
+            }
+        }
+
+        for done in self.net_client.drain_completed_replays() {
+            let idx = self.online_recorded_replays.len() + 1;
+            let secs = done.replay.total_ticks as f64 / 25.0;
+            let title = format!(
+                "[联机] #{idx} · {}人 ({secs:.1}s)",
+                done.replay.tank_count
+            );
+            let subtitle = format!("房间 {} · {} 帧 .ttrep v2", self.net_client.room_id(), done.replay.total_ticks);
+            let filename = format!("{}.ttrep", sanitize_filename_stem(&done.tag));
+            if self.online_recorded_replays.len() >= MAX_ONLINE_MEMORY_REPLAYS {
+                self.online_recorded_replays.remove(0);
+            }
+            self.online_recorded_replays.push(MemoryReplayEntry {
+                title,
+                subtitle,
+                filename,
+                bytes: done.bytes.clone(),
+            });
+            self.host_commands.push(HostCommand::UploadAutoReplay {
+                tag: done.tag,
+                bytes: done.bytes,
+            });
+        }
+    }
+
+    fn emit_save_preferences(&mut self) {
+        let json = self.export_preferences_json();
+        if let Some(HostCommand::SavePreferencesJson(prev)) = self.host_commands.last_mut() {
+            *prev = json;
+        } else {
+            self.host_commands.push(HostCommand::SavePreferencesJson(json));
+        }
+    }
+
+    fn set_all_label_modes(&mut self, mode: LabelMode) {
+        self.session.set_label_mode(mode);
+        self.online_hud.label_mode = mode;
+        self.replay_hud.label_mode = mode;
+    }
+
+    fn cycle_label_mode_and_save(&mut self) {
+        let next = self.session.cycle_label_mode();
+        self.online_hud.label_mode = next;
+        self.replay_hud.label_mode = next;
+        self.emit_save_preferences();
+    }
+
+    fn cycle_mouse_mode_and_save(&mut self) {
+        let _ = self.session.mouse_mut().cycle_mode();
+        self.emit_save_preferences();
+    }
+
+    fn toggle_audio_mute_and_emit(&mut self) {
+        let muted = self.session.toggle_audio_muted();
+        self.host_commands.push(HostCommand::SetAudioVolume {
+            muted,
+            volume: self.audio_volume,
+        });
+        self.emit_save_preferences();
+    }
+
+    fn adjust_audio_volume(&mut self, delta: f32) {
+        let pct = ((self.audio_volume * 100.0).round() + delta * 100.0).clamp(0.0, 100.0);
+        self.audio_volume = pct / 100.0;
+        if self.audio_volume > 0.0 && self.session.audio_muted() {
+            self.session.set_audio_muted(false);
+        }
+        self.host_commands.push(HostCommand::SetAudioVolume {
+            muted: self.session.audio_muted(),
+            volume: self.audio_volume,
+        });
+        self.emit_save_preferences();
+    }
+
+    fn handle_touch_ui_action(&mut self, act: TouchUiAction) {
+        match act {
+            TouchUiAction::Consumed => {
+                if self.touch.take_haptic_pulse() {
+                    self.host_commands.push(HostCommand::TriggerHapticMs(12));
+                }
+            }
+            TouchUiAction::ToggleForceLandscape => {
+                let next = !self.touch.force_landscape_active();
+                self.touch.set_force_landscape_active(next);
+                self.host_commands
+                    .push(HostCommand::RequestForceLandscape(next));
+            }
+            TouchUiAction::EditorSaved => {
+                self.emit_save_preferences();
+                self.show_toast("触屏键位布局已保存");
+            }
+        }
+    }
+
+    fn local_p3_human_active(&self) -> bool {
+        self.replay_player.is_none()
+            && self.net_client.state() == NetConnState::Disconnected
+            && self.session.setup().slots.contains(&SlotRole::Human(2))
+    }
+
+    fn active_brawl_enabled(&self) -> bool {
+        if self.net_client.state() != NetConnState::Disconnected {
+            self.net_client.brawl_enabled()
+        } else {
+            self.session.brawl_enabled()
+        }
+    }
+
+    fn trigger_restart_round(&mut self) {
+        if self.replay_player.is_some() {
+            if let Some(ref mut rp) = self.replay_player {
+                rp.seek_to_tick(0);
+                rp.set_paused(false);
+            }
+            self.sync_replay_after_seek();
+            if self.menu_open {
+                self.set_menu_open(false);
+            }
+        } else if self.net_client.state() == NetConnState::InMatch {
+            if self.net_client.is_host() {
+                self.net_client.host_restart_round();
+                self.pump_net_client_queues();
+                if self.menu_open {
+                    self.set_menu_open(false);
+                }
+            } else {
+                self.show_toast("仅联机房主可重开当前回合");
+            }
+        } else {
+            self.session.restart_round();
+            self.pump_session_uploads();
+            if self.menu_open {
+                self.set_menu_open(false);
+            }
+        }
+    }
+
+    fn trigger_toggle_brawl(&mut self) {
+        if self.replay_player.is_some() {
+            return;
+        }
+        if self.net_client.state() == NetConnState::InLobby {
+            if self.net_client.is_host() {
+                let mut cfg = self.net_client.room_config();
+                cfg.brawl_mode = !cfg.brawl_mode;
+                self.net_client.host_set_config(cfg);
+                self.pump_net_client_queues();
+            }
+        } else if self.net_client.state() == NetConnState::Disconnected {
+            let enabled = self.session.toggle_brawl();
+            self.pending_brawl = enabled;
+            self.emit_save_preferences();
+        }
+    }
+
+    fn clear_focus_unless_field_hit(&mut self, hit: Option<UiHit>) {
+        if !matches!(hit, Some(UiHit::LobbyFocusField(_))) {
+            if let Some(fid) = self.focused_field {
+                self.on_ime_commit_or_blur(fid);
+            }
+        }
+    }
+
+    fn merge_bot_catalog(&mut self, incoming: Vec<BotCatalogItem>) {
+        let mut merged = default_bot_catalog();
+        for item in incoming {
+            if let Some(existing) = merged.iter_mut().find(|b| b.kind == item.kind) {
+                if !item.name.is_empty() {
+                    existing.name = item.name;
+                }
+                if !item.title.is_empty() {
+                    existing.title = item.title;
+                }
+                if !item.id.is_empty() {
+                    existing.id = item.id;
+                }
+                existing.available = item.available;
+            } else if item.available {
+                merged.push(item);
+            }
+        }
+        merged.sort_by_key(|b| b.kind);
+        self.bot_catalog = merged;
+
+        if !self.bot_catalog.iter().any(|b| b.kind == self.duel_ai_kind && b.available) {
+            self.duel_ai_kind = 0;
+        }
+        if !self
+            .bot_catalog
+            .iter()
+            .any(|b| b.kind == self.lobby_add_bot_kind && b.available)
+        {
+            self.lobby_add_bot_kind = 0;
+        }
+        for seat in &mut self.builder_seats {
+            if let BuilderControl::Bot(k) = seat.control {
+                if !self.bot_catalog.iter().any(|b| b.kind == k && b.available) {
+                    seat.control = BuilderControl::Bot(0);
+                }
+            }
+        }
+    }
+
+    fn next_available_bot_kind(&self, current: u8) -> u8 {
+        let avail: Vec<u8> = self
+            .bot_catalog
+            .iter()
+            .filter(|b| b.available)
+            .map(|b| b.kind)
+            .collect();
+        if avail.is_empty() {
+            return 0;
+        }
+        match avail.iter().position(|&k| k == current) {
+            Some(pos) => avail[(pos + 1) % avail.len()],
+            None => avail[0],
+        }
+    }
+
+    fn bot_display_name(&self, kind: u8) -> &str {
+        self.bot_catalog
+            .iter()
+            .find(|b| b.kind == kind)
+            .map_or("Laika", |b| b.name.as_str())
+    }
+
+    fn bot_display_title(&self, kind: u8) -> &str {
+        self.bot_catalog
+            .iter()
+            .find(|b| b.kind == kind)
+            .map_or("原版 4399 AI", |b| b.title.as_str())
+    }
+
+    fn launch_auto_ai_room(&mut self, plan: AutoRoomPlan) {
+        self.exit_replay_if_any();
+        self.session.flush_for_mode_switch();
+        self.pump_session_uploads();
+
+        let ws = if self.online_ws_url.trim().is_empty() {
+            self.default_ws_url.clone()
+        } else {
+            self.online_ws_url.trim().to_owned()
+        };
+        let suffix = (self.next_seed % 90_000) + 10_000;
+        self.next_seed = self.next_seed.wrapping_add(SEED_GAMMA);
+        let auto_room = format!("ai_{suffix}");
+        let player_name = if self.online_player_name.trim().is_empty() {
+            "玩家1".to_owned()
+        } else {
+            self.online_player_name.trim().to_owned()
+        };
+
+        self.net_client.clear_error();
+        self.last_net_error_shown.clear();
+        self.net_client
+            .connect(&ws, &auto_room, &player_name, SeatRole::Human, Some(plan));
+        self.pump_net_client_queues();
+        self.show_toast("正在连接服务器创建高阶 AI 对战房...");
+    }
+
+    fn apply_builder_template(&mut self, tpl: BuilderTemplate) {
+        match tpl {
+            BuilderTemplate::RedBlue2v2 => {
+                self.builder_count = 4;
+                self.builder_seats[0] = BuilderSeat {
+                    control: BuilderControl::Human(0),
+                    team: Some(0),
+                };
+                self.builder_seats[1] = BuilderSeat {
+                    control: BuilderControl::Bot(0),
+                    team: Some(0),
+                };
+                self.builder_seats[2] = BuilderSeat {
+                    control: BuilderControl::Bot(0),
+                    team: Some(1),
+                };
+                self.builder_seats[3] = BuilderSeat {
+                    control: BuilderControl::Bot(0),
+                    team: Some(1),
+                };
+            }
+            BuilderTemplate::RedBlue3v3 => {
+                self.builder_count = 6;
+                for i in 0..6 {
+                    self.builder_seats[i] = BuilderSeat {
+                        control: if i == 0 {
+                            BuilderControl::Human(0)
+                        } else {
+                            BuilderControl::Bot(0)
+                        },
+                        team: Some(u8::from(i >= 3)),
+                    };
+                }
+            }
+            BuilderTemplate::RedBlue4v4 => {
+                self.builder_count = 8;
+                for i in 0..8 {
+                    self.builder_seats[i] = BuilderSeat {
+                        control: if i == 0 {
+                            BuilderControl::Human(0)
+                        } else {
+                            BuilderControl::Bot(0)
+                        },
+                        team: Some(u8::from(i >= 4)),
+                    };
+                }
+            }
+            BuilderTemplate::Challenge1v3 => {
+                self.builder_count = 4;
+                self.builder_seats[0] = BuilderSeat {
+                    control: BuilderControl::Human(0),
+                    team: Some(0),
+                };
+                for i in 1..4 {
+                    self.builder_seats[i] = BuilderSeat {
+                        control: BuilderControl::Bot(0),
+                        team: Some(1),
+                    };
+                }
+            }
+            BuilderTemplate::AllFfa => {
+                for seat in &mut self.builder_seats {
+                    seat.team = None;
+                }
+            }
+        }
+    }
+
+    fn cycle_builder_seat_control(&mut self, slot: usize) {
+        if slot >= 8 {
+            return;
+        }
+        let mut used_humans = [false; 3];
+        for (idx, seat) in self.builder_seats.iter().take(self.builder_count).enumerate() {
+            if idx != slot {
+                if let BuilderControl::Human(h) = seat.control {
+                    if usize::from(h) < 3 {
+                        used_humans[usize::from(h)] = true;
+                    }
+                }
+            }
+        }
+
+        let mut choices: Vec<BuilderControl> = Vec::with_capacity(12);
+        for h in 0..3u8 {
+            if !used_humans[usize::from(h)] {
+                choices.push(BuilderControl::Human(h));
+            }
+        }
+        for b in &self.bot_catalog {
+            if b.available {
+                choices.push(BuilderControl::Bot(b.kind));
+            }
+        }
+        if choices.is_empty() {
+            choices.push(BuilderControl::Bot(0));
+        }
+
+        let cur = self.builder_seats[slot].control;
+        let next = match choices.iter().position(|&c| c == cur) {
+            Some(pos) => choices[(pos + 1) % choices.len()],
+            None => choices[0],
+        };
+        self.builder_seats[slot].control = next;
+    }
+
+    fn builder_teams_slice(&self) -> [Option<u8>; 8] {
+        std::array::from_fn(|i| self.builder_seats[i].team)
+    }
+
+    fn start_free_builder_match(&mut self) {
+        let count = self.builder_count.clamp(2, 8);
+        let teams_arr = self.builder_teams_slice();
+        let teams_vec = teams_arr[..count].to_vec();
+        if count_distinct_factions(&teams_vec, count) < 2 {
+            self.show_toast("至少需要 2 个不同阵营（或保留独立混战席位）才能开始对局！");
+            return;
+        }
+
+        let has_elite_bot = self.builder_seats[..count]
+            .iter()
+            .any(|s| matches!(s.control, BuilderControl::Bot(k) if k != 0));
+
+        if has_elite_bot {
+            let human_indices: Vec<usize> = self.builder_seats[..count]
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| matches!(s.control, BuilderControl::Human(_)).then_some(i))
+                .collect();
+            if human_indices.is_empty() {
+                self.show_toast("高阶 AI 联机房需保留 1 个 1P 席位作为房主（纯 AI 观战请选原版 Laika）");
+                return;
+            }
+            if human_indices.len() > 1 {
+                self.show_toast("高阶 AI 联机房单设备限 1 名真人，请将 2P/3P 改为 AI 或换用 Laika 同屏");
+                return;
+            }
+            let h_idx = human_indices[0];
+            let mut bot_kinds = Vec::with_capacity(count - 1);
+            let mut occupied_teams = Vec::with_capacity(count);
+            occupied_teams.push(self.builder_seats[h_idx].team);
+            for (idx, seat) in self.builder_seats[..count].iter().enumerate() {
+                if idx == h_idx {
+                    continue;
+                }
+                if let BuilderControl::Bot(k) = seat.control {
+                    bot_kinds.push(k);
+                    occupied_teams.push(seat.team);
+                }
+            }
+            let any_team = occupied_teams.iter().any(Option::is_some);
+            let is_2v2 = count == 4 && occupied_teams.as_slice() == [Some(0), Some(0), Some(1), Some(1)];
+            let cfg = RoomConfig {
+                max_tanks: count as u8,
+                max_bullets: self.session.max_bullets().clamp(1, 10) as u8,
+                use_smooth_collision: self.session.use_smooth_collision(),
+                crate_max: self.session.crate_max().min(6) as u8,
+                crate_interval_mult: self.session.crate_interval_mult(),
+                brawl_mode: self.pending_brawl,
+                large_maze: self.pending_large_maze,
+                team_2v2: is_2v2,
+            };
+            let plan = AutoRoomPlan {
+                config: cfg,
+                bot_kinds,
+                target_teams: any_team.then_some(occupied_teams),
+            };
+            self.launch_auto_ai_room(plan);
+            return;
+        }
+
+        // Pure Local 2..=8P Match (Humans + Laika): instant zero-latency start!
+        self.exit_replay_if_any();
+        if self.net_client.state() != NetConnState::Disconnected {
+            self.disconnect_online();
+        }
+
+        let seed = self.next_seed;
+        self.next_seed = self.next_seed.wrapping_add(SEED_GAMMA);
+
+        let mut slots = Vec::with_capacity(count);
+        let mut names = Vec::with_capacity(count);
+        let mut laika_ord = 0usize;
+        for seat in &self.builder_seats[..count] {
+            match seat.control {
+                BuilderControl::Human(ord) => {
+                    slots.push(SlotRole::Human(ord));
+                    names.push(format!("玩家 {}", ord + 1));
+                }
+                BuilderControl::Bot(_) => {
+                    laika_ord += 1;
+                    slots.push(SlotRole::Laika);
+                    names.push(format!("Laika {laika_ord}"));
+                }
+            }
+        }
+
+        let setup = MatchSetup {
+            preset: DuelPreset::VsLaika,
+            slots,
+            player_names: names,
+            teams: teams_vec,
+            brawl: self.pending_brawl,
+            large_maze: self.pending_large_maze,
+            max_bullets: self.session.max_bullets(),
+            crate_max: self.session.crate_max(),
+            crate_interval_mult: self.session.crate_interval_mult(),
+            use_smooth_collision: self.session.use_smooth_collision(),
+            seed,
+        };
+        self.session.start_match(setup);
+        self.pump_session_uploads();
+        self.set_menu_open(false);
+    }
+
+    fn connect_manual_lobby(&mut self) {
+        self.exit_replay_if_any();
+        self.session.flush_for_mode_switch();
+        self.pump_session_uploads();
+
+        let ws = if self.online_ws_url.trim().is_empty() {
+            self.default_ws_url.clone()
+        } else {
+            self.online_ws_url.trim().to_owned()
+        };
+        let room = if self.online_room_id.trim().is_empty() {
+            "room1".to_owned()
+        } else {
+            self.online_room_id.trim().to_owned()
+        };
+        let name = if self.online_player_name.trim().is_empty() {
+            "玩家1".to_owned()
+        } else {
+            self.online_player_name.trim().to_owned()
+        };
+        self.online_ws_url.clone_from(&ws);
+        self.online_room_id.clone_from(&room);
+        self.online_player_name.clone_from(&name);
+
+        self.net_client.clear_error();
+        self.last_net_error_shown.clear();
+        self.net_client
+            .connect(&ws, &room, &name, self.online_role, None);
+        self.pump_net_client_queues();
+    }
+
+    fn disconnect_online(&mut self) {
+        self.net_client.disconnect();
+        self.sound_cues.push(SoundCue::StopAllLoops);
+        self.online_sound_tracker.reset();
+        self.pump_net_client_queues();
+    }
+
+    fn trigger_online_primary_action(&mut self) {
+        match self.net_client.state() {
+            NetConnState::Disconnected => self.connect_manual_lobby(),
+            NetConnState::InLobby => {
+                if self.net_client.is_host() {
+                    self.request_online_host_start();
+                } else {
+                    self.toggle_online_ready();
+                }
+            }
+            NetConnState::InMatch => self.set_menu_open(false),
+            NetConnState::Connecting => {}
+        }
+    }
+
+    fn toggle_online_ready(&mut self) {
+        if self.net_client.state() != NetConnState::InLobby {
+            return;
+        }
+        let cur_ready = self
+            .net_client
+            .your_slot()
+            .and_then(|s| self.net_client.seats().get(usize::from(s)))
+            .is_some_and(|seat| seat.ready);
+        self.net_client.set_ready(!cur_ready);
+        self.pump_net_client_queues();
+    }
+
+    fn cycle_online_lobby_seat_team(&mut self, slot: usize) {
+        if self.net_client.state() != NetConnState::InLobby || !self.net_client.is_host() {
+            return;
+        }
+        let seats = self.net_client.seats();
+        let Some(target) = seats.get(slot) else {
+            return;
+        };
+        if !target.occupied {
+            return;
+        }
+        let next_team = cycle_opt_team(target.team);
+        let occupied_teams: Vec<Option<u8>> = seats
+            .iter()
+            .filter(|s| s.occupied)
+            .map(|s| {
+                if usize::from(s.slot) == slot {
+                    next_team
+                } else {
+                    s.team
+                }
+            })
+            .collect();
+        if let Err(err) = self.net_client.host_set_teams_for_occupied(&occupied_teams) {
+            self.show_toast(err);
+        }
+        self.pump_net_client_queues();
+    }
+
+    fn request_online_host_start(&mut self) {
+        if self.net_client.state() != NetConnState::InLobby || !self.net_client.is_host() {
+            return;
+        }
+        let occupied_teams: Vec<Option<u8>> = self
+            .net_client
+            .seats()
+            .iter()
+            .filter(|s| s.occupied)
+            .map(|s| s.team)
+            .collect();
+        let has_teams = occupied_teams.iter().any(Option::is_some);
+        let expected = has_teams.then_some(occupied_teams.as_slice());
+        if let Err(err) = self.net_client.host_request_start_match(expected) {
+            self.show_toast(err);
+        }
+        self.pump_net_client_queues();
+    }
+
+    fn copy_online_invite_link(&mut self) {
+        let ws = if self.net_client.state() != NetConnState::Disconnected {
+            self.net_client.ws_url()
+        } else {
+            self.online_ws_url.trim()
+        };
+        let room = if self.net_client.state() != NetConnState::Disconnected {
+            self.net_client.room_id()
+        } else {
+            self.online_room_id.trim()
+        };
+        let invite = build_invite_url(ws, room);
+        self.host_commands.push(HostCommand::CopyText(invite));
+        self.show_toast("房间邀请链接已复制到剪贴板");
+    }
+
+    fn advance_online_mode(&mut self, dt_ms: f64, viewport: Viewport) {
+        self.net_client.tick_ping(self.clock_ms);
+        if self.net_client.state() != NetConnState::InMatch {
+            return;
+        }
+        if dt_ms > 0.0 {
+            self.online_hud.advance_time_ms(dt_ms);
+            self.online_alpha = if self.session.pacing() == FramePacing::Hz25 {
+                1.0
+            } else {
+                self.net_client.advance_interpolation_ms(dt_ms)
+            };
+
+            self.online_input_accum_ms =
+                (self.online_input_accum_ms + dt_ms).min(ONLINE_INPUT_TICK_MS * 4.0);
+            while self.online_input_accum_ms >= ONLINE_INPUT_TICK_MS {
+                self.online_input_accum_ms -= ONLINE_INPUT_TICK_MS;
+                self.sample_and_send_online_input(viewport);
+            }
+        }
+    }
+
+    fn sample_and_send_online_input(&mut self, viewport: Viewport) {
+        if self.menu_open || self.net_client.role() != SeatRole::Human {
+            return;
+        }
+        let Some(my_slot_u8) = self.net_client.your_slot() else {
+            return;
+        };
+        let my_slot = usize::from(my_slot_u8);
+        let kb = self.session.keyboard_mut().next_tick_3p();
+        let kb_merged = or_inputs(kb[0], kb[1]);
+        let touch_in = self
+            .touch
+            .sample_tick_input(self.net_client.snapshot(), my_slot);
+        let mut combined = or_inputs(kb_merged, touch_in);
+        let mut net_mouse: Option<MouseAimInput> = None;
+
+        if self.session.mouse().mode() != MouseMode::Off {
+            if let Some(snap_clone) = self.net_client.snapshot().cloned() {
+                let origin = arena_origin(&snap_clone);
+                let m_out = self.session.mouse_mut().sample_human_tick(
+                    my_slot,
+                    viewport,
+                    &snap_clone,
+                    origin,
+                );
+                combined = or_inputs(combined, m_out.input);
+                if let Some(pt) = m_out.engine_mouse_aim {
+                    net_mouse = MouseAimInput::new(1, pt.x, pt.y);
+                } else if let Some(pt) = m_out.engine_remote_aim {
+                    net_mouse = MouseAimInput::new(2, pt.x, pt.y);
+                }
+            }
+        }
+
+        self.net_client.send_local_input(combined, net_mouse);
+    }
+
+    fn render_online_world(
+        &mut self,
+        painter: &mut dyn Painter,
+        viewport: Viewport,
+    ) -> BusyFrameCounts {
+        let Some(frame) = self.net_client.render_frame(self.online_alpha) else {
+            return self.session.render_world(painter, viewport);
+        };
+        let seat_names = self.net_client.seat_names();
+        let name_refs: Vec<&str> = seat_names.iter().map(String::as_str).collect();
+        let max_bullets = usize::from(self.net_client.room_config().max_bullets.clamp(1, 10));
+        let laika_1v1 = self.net_client.is_laika_1v1();
+        let opts = RenderOptions {
+            player_names: &name_refs,
+            show_nameplates: false,
+            show_probes: self.session.show_probes(),
+            laika_status: None,
+            use_skin: self.session.use_skin(),
+            max_bullets,
+        };
+        let counts = self.aux_renderer.render(painter, viewport, frame, &opts);
+
+        let snapshot = frame.snapshot;
+        if !matches!(snapshot.phase(), RoundPhase::Reset { .. }) {
+            let origin = arena_origin(snapshot);
+            let arena_scale = arena_view(snapshot, origin).a * viewport.stage_scale;
+            let shake_backing = self.aux_renderer.vfx().screen_offset(arena_scale);
+
+            self.online_hud.draw_overhead_labels(
+                painter,
+                viewport,
+                shake_backing,
+                frame,
+                origin,
+                seat_names,
+                self.net_client.human_slot_mask(),
+                max_bullets,
+                laika_1v1,
+            );
+
+            if !self.menu_open
+                && self.session.mouse().mode() != MouseMode::Off
+                && self.net_client.role() == SeatRole::Human
+            {
+                if let Some(my_slot) = self.net_client.your_slot().map(usize::from) {
+                    let active_skin = self
+                        .aux_renderer
+                        .skin()
+                        .filter(|_| self.session.use_skin());
+                    self.session.mouse().draw_reticle(
+                        painter,
+                        viewport,
+                        shake_backing,
+                        frame,
+                        origin,
+                        my_slot,
+                        laika_1v1,
+                        active_skin,
+                    );
+                }
+            }
+        }
+        counts
+    }
+
+    fn advance_replay_mode(&mut self, dt_ms: f64, viewport: Viewport) {
+        self.replay_hud.advance_time_ms(dt_ms);
+        let takeover_info = self
+            .replay_player
+            .as_ref()
+            .and_then(|rp| rp.is_takeover_active().then(|| (rp.takeover_slot(), rp.snapshot().clone())));
+
+        let (human_in, mouse_sample) = if let Some((tk_slot, ref snap)) = takeover_info {
+            let kb = self.session.keyboard_mut().next_tick_3p();
+            let kb_merged = or_inputs(kb[0], kb[1]);
+            let touch_in = self.touch.sample_tick_input(Some(snap), tk_slot);
+            let merged = or_inputs(kb_merged, touch_in);
+            let m_out = if self.session.mouse().mode() != MouseMode::Off {
+                let origin = arena_origin(snap);
+                Some(self.session.mouse_mut().sample_human_tick(
+                    tk_slot,
+                    viewport,
+                    snap,
+                    origin,
+                ))
+            } else {
+                None
+            };
+            (Some(merged), m_out)
+        } else {
+            (None, None)
+        };
+
+        let mut prev_snap = self
+            .replay_prev_snapshot
+            .take()
+            .or_else(|| self.replay_player.as_ref().map(|rp| rp.snapshot().clone()));
+
+        let mut committed = Vec::new();
+        if let Some(ref mut rp) = self.replay_player {
+            committed = rp.advance_playback_ms(dt_ms, human_in, mouse_sample);
+        }
+
+        if let Some(ref rp) = self.replay_player {
+            let names = rp.player_names();
+            let maze = rp.battle().maze();
+            for (curr_snap, events, inputs) in committed {
+                if let Some(ref prev) = prev_snap {
+                    self.replay_hud
+                        .observe_tick(Some(prev), &curr_snap, &events, names, false);
+                    self.replay_sound_tracker.observe_tick(
+                        Some(maze),
+                        prev,
+                        &curr_snap,
+                        &events,
+                        &inputs,
+                        &mut self.sound_cues,
+                    );
+                }
+                self.aux_renderer.update_vfx(&curr_snap);
+                prev_snap = Some(curr_snap);
+            }
+            let next_prev = prev_snap.unwrap_or_else(|| rp.snapshot().clone());
+            self.replay_prev_snapshot = Some(next_prev);
+        }
+        if self.replay_player.is_some() {
+            self.sync_replay_thoughts();
+        }
+    }
+
+    fn sync_replay_thoughts(&mut self) {
+        if let Some(ref rp) = self.replay_player {
+            let count = rp.snapshot().tanks().len();
+            if rp.is_takeover_active() {
+                for slot in 0..count {
+                    let th = rp.takeover_ai_thought(slot).map(str::to_owned);
+                    self.replay_hud.set_thought(slot, th);
+                }
+            } else {
+                self.replay_hud.clear_thoughts();
+            }
+        }
+    }
+
+    fn sync_replay_after_seek(&mut self) {
+        self.sound_cues.push(SoundCue::StopAllLoops);
+        self.replay_sound_tracker.reset();
+        if let Some(ref rp) = self.replay_player {
+            let snap = rp.snapshot().clone();
+            self.aux_renderer.update_vfx(&snap);
+            self.replay_prev_snapshot = Some(snap);
+        }
+        self.sync_replay_thoughts();
+    }
+
+    fn render_replay_world(
+        &mut self,
+        painter: &mut dyn Painter,
+        viewport: Viewport,
+    ) -> BusyFrameCounts {
+        let Some(ref rp) = self.replay_player else {
+            return self.session.render_world(painter, viewport);
+        };
+        let frame: RenderFrame<'_> = rp.interpolated_frame();
+        let names = rp.player_names();
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let max_bullets = usize::from(rp.replay().max_bullets.clamp(1, 10));
+        let opts = RenderOptions {
+            player_names: &name_refs,
+            show_nameplates: false,
+            show_probes: self.session.show_probes(),
+            laika_status: None,
+            use_skin: self.session.use_skin(),
+            max_bullets,
+        };
+        let counts = self.aux_renderer.render(painter, viewport, frame, &opts);
+
+        let snapshot = frame.snapshot;
+        if !matches!(snapshot.phase(), RoundPhase::Reset { .. }) {
+            let origin = arena_origin(snapshot);
+            let arena_scale = arena_view(snapshot, origin).a * viewport.stage_scale;
+            let shake_backing = self.aux_renderer.vfx().screen_offset(arena_scale);
+            let human_mask = if rp.is_takeover_active() && rp.takeover_slot() < 16 {
+                1u16 << rp.takeover_slot()
+            } else {
+                0
+            };
+
+            self.replay_hud.draw_overhead_labels(
+                painter,
+                viewport,
+                shake_backing,
+                frame,
+                origin,
+                names,
+                human_mask,
+                max_bullets,
+                false,
+            );
+
+            if !self.menu_open
+                && rp.is_takeover_active()
+                && self.session.mouse().mode() != MouseMode::Off
+            {
+                let active_skin = self
+                    .aux_renderer
+                    .skin()
+                    .filter(|_| self.session.use_skin());
+                self.session.mouse().draw_reticle(
+                    painter,
+                    viewport,
+                    shake_backing,
+                    frame,
+                    origin,
+                    rp.takeover_slot(),
+                    false,
+                    active_skin,
+                );
+            }
+        }
+        counts
+    }
+
+    fn exit_replay_if_any(&mut self) {
+        if self.replay_player.take().is_some() {
+            self.replay_prev_snapshot = None;
+            self.replay_dragging_timeline = false;
+            self.replay_touch_scrub_id = None;
+            self.replay_hud.clear();
+            self.replay_sound_tracker.reset();
+            self.sound_cues.push(SoundCue::StopAllLoops);
+        }
+    }
+
+    fn exit_replay_mode(&mut self) {
+        self.exit_replay_if_any();
+        self.aux_renderer.update_vfx(self.session.snapshot());
+        self.set_menu_open(true);
+        self.set_active_tab(MenuTab::Replay);
+    }
+
+    fn combined_memory_replays(&self) -> Vec<MemoryReplayEntry> {
+        let mut out = Vec::new();
+        for item in self.online_recorded_replays.iter().rev() {
+            out.push(item.clone());
+        }
+        for rec in self.session.recorded_entries().iter().rev() {
+            out.push(MemoryReplayEntry {
+                title: rec.title.clone(),
+                subtitle: rec.subtitle.clone(),
+                filename: format!("{}.ttrep", sanitize_filename_stem(&rec.tag)),
+                bytes: rec.bytes.clone(),
+            });
+        }
+        out
+    }
+
+    fn total_workshop_replays(&self) -> usize {
+        self.online_recorded_replays.len()
+            + self.session.recorded_entries().len()
+            + self.server_replays.len()
+    }
+
+    fn clamp_replay_page(&mut self) {
+        let total = self.total_workshop_replays();
+        let max_page = total.saturating_sub(1) / REPLAY_ROWS_PER_PAGE;
+        if self.replay_page > max_page {
+            self.replay_page = max_page;
+        }
+    }
+
+    fn export_current_or_latest_replay(&mut self) {
+        if let Some(ref rp) = self.replay_player {
+            let bytes = rp
+                .raw_bytes()
+                .map(<[u8]>::to_vec)
+                .or_else(|| rp.replay().encode().ok());
+            if let Some(data) = bytes {
+                let stem = sanitize_filename_stem(&self.replay_title);
+                let filename = if stem.is_empty() {
+                    "tank_replay.ttrep".to_owned()
+                } else {
+                    format!("{stem}.ttrep")
+                };
+                self.host_commands
+                    .push(HostCommand::DownloadReplay { filename, bytes: data });
+                return;
+            }
+        }
+        if let Some(latest) = self.combined_memory_replays().into_iter().next() {
+            self.host_commands.push(HostCommand::DownloadReplay {
+                filename: latest.filename,
+                bytes: latest.bytes,
+            });
+            return;
+        }
+        self.show_toast("暂无可导出的本会话录像，先打完一局或打开回放吧");
+    }
+
+    fn advance_toast_ms(&mut self, dt_ms: f64) {
+        if let Some((_, ref mut rem)) = self.toast {
+            *rem -= dt_ms;
+            if *rem <= 0.0 {
+                self.toast = None;
+            }
+        }
+    }
+
+    // --- Hit-Testing & UI Action Dispatch ---
+
     fn refresh_hover(&mut self) {
-        if !self.pointer_inside {
+        if !self.pointer_inside || self.touch.editor_open() {
             self.hovered_hit = None;
             return;
         }
         let (cx, cy) = self.pointer_css;
         let vp = self.last_viewport;
         if self.menu_open {
-            let modal = ModalGeometry::compute(vp);
+            let modal = self.modal_geom(vp);
             if modal.card_css.contains(cx, cy) {
                 let (lx, ly) = modal.css_to_local(cx, cy);
                 self.hovered_hit = self.hit_test_modal_local(lx, ly);
                 return;
             }
         }
-        let rail = RailGeometry::compute(vp);
+        let rail = self.rail_geom(vp);
         if let Some(btn) = rail.hit_test(cx, cy) {
             self.hovered_hit = Some(UiHit::Rail(btn));
+            return;
+        }
+        if !self.menu_open
+            && self.net_client.state() == NetConnState::InMatch
+            && self.net_client.desync_detected()
+            && online_sync_btn_css_rect(vp, self.touch.safe_area()).contains(cx, cy)
+        {
+            self.hovered_hit = Some(UiHit::OnlineSyncSnapshot);
             return;
         }
         self.hovered_hit = None;
@@ -676,6 +3321,9 @@ impl ClientApp {
                         return Some(UiHit::DuelPresetCard(preset));
                     }
                 }
+                if DUEL_AI_SELECTOR_RECT.contains(lx, ly) {
+                    return Some(UiHit::DuelCycleAiKind);
+                }
                 if DUEL_RULE_BRAWL_RECT.contains(lx, ly) {
                     return Some(UiHit::DuelToggleBrawl);
                 }
@@ -693,43 +3341,245 @@ impl ClientApp {
                 }
                 None
             }
-            MenuTab::Settings => {
-                if settings_value_pill_rect(0).contains(lx, ly) {
-                    return Some(UiHit::SettingsCycleMouse);
+            MenuTab::Multi => {
+                if MULTI_SUBTAB_BUILDER_RECT.contains(lx, ly) {
+                    return Some(UiHit::MultiSwitchSubTab(MultiSubTab::FreeBuilder));
                 }
-                if settings_value_pill_rect(1).contains(lx, ly) {
-                    return Some(UiHit::SettingsCyclePacing);
+                if MULTI_SUBTAB_ONLINE_RECT.contains(lx, ly) {
+                    return Some(UiHit::MultiSwitchSubTab(MultiSubTab::OnlineLobby));
                 }
-                if settings_bullet_dec_rect().contains(lx, ly) {
-                    return Some(UiHit::SettingsBulletsDec);
+                match self.multi_subtab {
+                    MultiSubTab::FreeBuilder => self.hit_test_builder_local(lx, ly),
+                    MultiSubTab::OnlineLobby => self.hit_test_lobby_local(lx, ly),
                 }
-                if settings_bullet_inc_rect().contains(lx, ly) {
-                    return Some(UiHit::SettingsBulletsInc);
-                }
-                if settings_value_pill_rect(3).contains(lx, ly) {
-                    return Some(UiHit::SettingsToggleSkin);
-                }
-                if settings_value_pill_rect(4).contains(lx, ly) {
-                    return Some(UiHit::SettingsToggleNameplates);
-                }
-                if settings_value_pill_rect(5).contains(lx, ly) {
-                    return Some(UiHit::SettingsToggleProbes);
-                }
-                if SETTINGS_RESUME_RECT.contains(lx, ly) {
-                    return Some(UiHit::DuelResumeMatch);
-                }
-                None
             }
-            MenuTab::Multi | MenuTab::Replay => {
-                if SUBPANEL_PRIMARY_RECT.contains(lx, ly) {
-                    return Some(UiHit::SubPanelGoDuel);
-                }
-                if SUBPANEL_RESUME_RECT.contains(lx, ly) {
-                    return Some(UiHit::DuelResumeMatch);
-                }
-                None
+            MenuTab::Settings => self.hit_test_settings_local(lx, ly),
+            MenuTab::Replay => self.hit_test_replay_local(lx, ly),
+        }
+    }
+
+    fn hit_test_builder_local(&self, lx: f32, ly: f32) -> Option<UiHit> {
+        if BUILDER_COUNT_DEC_RECT.contains(lx, ly) {
+            return Some(UiHit::BuilderCountDec);
+        }
+        if BUILDER_COUNT_INC_RECT.contains(lx, ly) {
+            return Some(UiHit::BuilderCountInc);
+        }
+        for (idx, &(tpl, _)) in BUILDER_TEMPLATES.iter().enumerate() {
+            if builder_template_rect(idx).contains(lx, ly) {
+                return Some(UiHit::BuilderApplyTemplate(tpl));
             }
         }
+        for slot in 0..8 {
+            if slot < self.builder_count {
+                if builder_seat_control_rect(slot).contains(lx, ly) {
+                    return Some(UiHit::BuilderSeatControl(slot));
+                }
+                if builder_seat_team_rect(slot).contains(lx, ly) {
+                    return Some(UiHit::BuilderSeatTeam(slot));
+                }
+            } else if builder_seat_card_rect(slot).contains(lx, ly) {
+                return Some(UiHit::BuilderActivateSeat(slot));
+            }
+        }
+        if BUILDER_RULE_BRAWL_RECT.contains(lx, ly) {
+            return Some(UiHit::BuilderToggleBrawl);
+        }
+        if BUILDER_RULE_MAZE_RECT.contains(lx, ly) {
+            return Some(UiHit::BuilderToggleLargeMaze);
+        }
+        if BUILDER_START_RECT.contains(lx, ly) {
+            return Some(UiHit::BuilderStartMatch);
+        }
+        if BUILDER_RESUME_RECT.contains(lx, ly) {
+            return Some(UiHit::DuelResumeMatch);
+        }
+        None
+    }
+
+    fn hit_test_lobby_local(&self, lx: f32, ly: f32) -> Option<UiHit> {
+        if LOBBY_FIELD_WS_RECT.contains(lx, ly) {
+            return Some(UiHit::LobbyFocusField(FIELD_ID_WS_URL));
+        }
+        if LOBBY_FIELD_ROOM_RECT.contains(lx, ly) {
+            return Some(UiHit::LobbyFocusField(FIELD_ID_ROOM_ID));
+        }
+        if LOBBY_FIELD_NAME_RECT.contains(lx, ly) {
+            return Some(UiHit::LobbyFocusField(FIELD_ID_NICKNAME));
+        }
+        if LOBBY_ROLE_RECT.contains(lx, ly) {
+            return Some(UiHit::LobbyToggleRole);
+        }
+        if LOBBY_CONNECT_RECT.contains(lx, ly) {
+            return Some(UiHit::LobbyConnectOrDisconnect);
+        }
+        if LOBBY_INVITE_RECT.contains(lx, ly) {
+            return Some(UiHit::LobbyCopyInvite);
+        }
+        if LOBBY_CAP_DEC_RECT.contains(lx, ly) {
+            return Some(UiHit::LobbyHostCapDec);
+        }
+        if LOBBY_CAP_INC_RECT.contains(lx, ly) {
+            return Some(UiHit::LobbyHostCapInc);
+        }
+        if LOBBY_BOT_KIND_RECT.contains(lx, ly) {
+            return Some(UiHit::LobbyCycleAddBotKind);
+        }
+        if LOBBY_ADD_BOT_RECT.contains(lx, ly) {
+            return Some(UiHit::LobbyHostAddBot);
+        }
+        if LOBBY_REM_BOT_RECT.contains(lx, ly) {
+            return Some(UiHit::LobbyHostRemoveBot);
+        }
+        if self.net_client.state() == NetConnState::InLobby && self.net_client.is_host() {
+            for slot in 0..8 {
+                if self
+                    .net_client
+                    .seats()
+                    .get(slot)
+                    .is_some_and(|s| s.occupied)
+                    && lobby_seat_team_rect(slot).contains(lx, ly)
+                {
+                    return Some(UiHit::LobbySeatTeam(slot));
+                }
+            }
+        }
+        if LOBBY_BRAWL_RECT.contains(lx, ly) {
+            return Some(UiHit::LobbyHostToggleBrawl);
+        }
+        if LOBBY_MAZE_RECT.contains(lx, ly) {
+            return Some(UiHit::LobbyHostToggleLargeMaze);
+        }
+        if LOBBY_READY_RECT.contains(lx, ly) {
+            return Some(UiHit::LobbyToggleReady);
+        }
+        if LOBBY_START_RECT.contains(lx, ly) {
+            return Some(UiHit::LobbyHostStartMatch);
+        }
+        if LOBBY_RESUME_RECT.contains(lx, ly) {
+            return Some(UiHit::DuelResumeMatch);
+        }
+        None
+    }
+
+    fn hit_test_settings_local(&self, lx: f32, ly: f32) -> Option<UiHit> {
+        // Left column (0..7)
+        if settings_cell_pill_rect(0, 0).contains(lx, ly) {
+            return Some(UiHit::SettingsCycleMouse);
+        }
+        let (b_dec, b_inc) = settings_cell_stepper_rects(0, 1);
+        if b_dec.contains(lx, ly) {
+            return Some(UiHit::SettingsBulletsDec);
+        }
+        if b_inc.contains(lx, ly) {
+            return Some(UiHit::SettingsBulletsInc);
+        }
+        let (c_dec, c_inc) = settings_cell_stepper_rects(0, 2);
+        if c_dec.contains(lx, ly) {
+            return Some(UiHit::SettingsCrateMaxDec);
+        }
+        if c_inc.contains(lx, ly) {
+            return Some(UiHit::SettingsCrateMaxInc);
+        }
+        if settings_cell_pill_rect(0, 3).contains(lx, ly) {
+            return Some(UiHit::SettingsCycleCrateSpeed);
+        }
+        if settings_cell_pill_rect(0, 4).contains(lx, ly) {
+            return Some(UiHit::SettingsToggleSmoothCollision);
+        }
+        if settings_cell_pill_rect(0, 5).contains(lx, ly) {
+            return Some(UiHit::SettingsCycleTouchMode);
+        }
+        if settings_cell_pill_rect(0, 6).contains(lx, ly) {
+            return Some(UiHit::SettingsToggleFloatingStick);
+        }
+
+        // Right column (0..7)
+        if settings_cell_pill_rect(1, 0).contains(lx, ly) {
+            return Some(UiHit::SettingsCyclePacing);
+        }
+        if settings_cell_pill_rect(1, 1).contains(lx, ly) {
+            return Some(UiHit::SettingsCycleLabelMode);
+        }
+        if settings_cell_pill_rect(1, 2).contains(lx, ly) {
+            return Some(UiHit::SettingsToggleMute);
+        }
+        let (v_dec, v_inc) = settings_cell_stepper_rects(1, 3);
+        if v_dec.contains(lx, ly) {
+            return Some(UiHit::SettingsVolumeDec);
+        }
+        if v_inc.contains(lx, ly) {
+            return Some(UiHit::SettingsVolumeInc);
+        }
+        if settings_cell_pill_rect(1, 4).contains(lx, ly) {
+            return Some(UiHit::SettingsToggleSkin);
+        }
+        if settings_cell_pill_rect(1, 5).contains(lx, ly) {
+            return Some(UiHit::SettingsToggleProbes);
+        }
+        if settings_cell_pill_rect(1, 6).contains(lx, ly) {
+            return Some(UiHit::SettingsToggleTouchPinned);
+        }
+
+        if SETTINGS_TOUCH_EDITOR_RECT.contains(lx, ly) {
+            return Some(UiHit::SettingsOpenTouchEditor);
+        }
+        if SETTINGS_RESUME_RECT.contains(lx, ly) {
+            return Some(UiHit::DuelResumeMatch);
+        }
+        None
+    }
+
+    fn hit_test_replay_local(&self, lx: f32, ly: f32) -> Option<UiHit> {
+        if REPLAY_IMPORT_RECT.contains(lx, ly) {
+            return Some(UiHit::ReplayImportLocal);
+        }
+        if REPLAY_EXPORT_RECT.contains(lx, ly) {
+            return Some(UiHit::ReplayExportLatest);
+        }
+        if REPLAY_REFRESH_RECT.contains(lx, ly) {
+            return Some(UiHit::ReplayRefreshCatalogs);
+        }
+        let total = self.total_workshop_replays();
+        let start = self.replay_page * REPLAY_ROWS_PER_PAGE;
+        for row in 0..REPLAY_ROWS_PER_PAGE {
+            if start + row < total && replay_list_row_rect(row).contains(lx, ly) {
+                return Some(UiHit::ReplayPlayRow(row));
+            }
+        }
+        if self.replay_page > 0 && REPLAY_PREV_PAGE_RECT.contains(lx, ly) {
+            return Some(UiHit::ReplayPagePrev);
+        }
+        if start + REPLAY_ROWS_PER_PAGE < total && REPLAY_NEXT_PAGE_RECT.contains(lx, ly) {
+            return Some(UiHit::ReplayPageNext);
+        }
+
+        if self.skin_packs.len() > MOD_ROWS_PER_SECTION && SKIN_PAGE_RECT.contains(lx, ly) {
+            return Some(UiHit::SkinPageCycle);
+        }
+        let skin_start = self.skin_page * MOD_ROWS_PER_SECTION;
+        for row in 0..MOD_ROWS_PER_SECTION {
+            if skin_start + row < self.skin_packs.len() && skin_mod_row_rect(row).contains(lx, ly) {
+                return Some(UiHit::SkinSelectRow(row));
+            }
+        }
+
+        if self.sound_packs.len() > MOD_ROWS_PER_SECTION && SOUND_PAGE_RECT.contains(lx, ly) {
+            return Some(UiHit::SoundPageCycle);
+        }
+        let sound_start = self.sound_page * MOD_ROWS_PER_SECTION;
+        for row in 0..MOD_ROWS_PER_SECTION {
+            if sound_start + row < self.sound_packs.len()
+                && sound_mod_row_rect(row).contains(lx, ly)
+            {
+                return Some(UiHit::SoundSelectRow(row));
+            }
+        }
+
+        if WORKSHOP_RESUME_RECT.contains(lx, ly) {
+            return Some(UiHit::DuelResumeMatch);
+        }
+        None
     }
 
     fn apply_ui_hit(&mut self, hit: UiHit) {
@@ -737,70 +3587,298 @@ impl ClientApp {
             UiHit::Rail(btn) => match btn {
                 RailButton::ToggleMenu => self.set_menu_open(!self.menu_open),
                 RailButton::PickDuel => {
-                    self.active_tab = MenuTab::Duel;
+                    self.set_active_tab(MenuTab::Duel);
                     self.set_menu_open(true);
                 }
-                RailButton::Restart => {
-                    self.session.restart_round();
-                    if self.menu_open {
-                        self.set_menu_open(false);
+                RailButton::Restart => self.trigger_restart_round(),
+                RailButton::ToggleBrawl => self.trigger_toggle_brawl(),
+                RailButton::SpawnCrate => {
+                    if self.replay_player.is_none()
+                        && self.net_client.state() == NetConnState::Disconnected
+                    {
+                        let _ = self.session.spawn_debug_crate();
                     }
                 }
-                RailButton::ToggleBrawl => {
-                    let enabled = self.session.toggle_brawl();
-                    self.pending_brawl = enabled;
-                }
-                RailButton::SpawnCrate => {
-                    let _ = self.session.spawn_debug_crate();
-                }
-                RailButton::CycleMouse => {
-                    let _ = self.session.mouse_mut().cycle_mode();
-                }
-                RailButton::ToggleAudio => {
-                    let _ = self.session.toggle_audio_muted();
-                }
+                RailButton::CycleMouse => self.cycle_mouse_mode_and_save(),
+                RailButton::ToggleAudio => self.toggle_audio_mute_and_emit(),
                 RailButton::CyclePacing => {
                     let _ = self.session.cycle_pacing();
+                    self.emit_save_preferences();
                 }
                 RailButton::OpenSettings => {
-                    self.active_tab = MenuTab::Settings;
+                    self.set_active_tab(MenuTab::Settings);
                     self.set_menu_open(true);
                 }
             },
+            UiHit::OnlineSyncSnapshot => {
+                self.net_client.request_snapshot_sync();
+                self.pump_net_client_queues();
+                self.show_toast("已请求服务器状态快照同步");
+            }
             UiHit::ModalClose | UiHit::DuelResumeMatch => self.set_menu_open(false),
             UiHit::ModalTab(tab) => self.set_active_tab(tab),
+
+            // Tab 1: Duel
             UiHit::DuelPresetCard(preset) => self.select_duel_preset(preset),
-            UiHit::DuelToggleBrawl => self.pending_brawl = !self.pending_brawl,
-            UiHit::DuelToggleLargeMaze => self.pending_large_maze = !self.pending_large_maze,
-            UiHit::DuelCycleMouse | UiHit::SettingsCycleMouse => {
-                let _ = self.session.mouse_mut().cycle_mode();
+            UiHit::DuelCycleAiKind => {
+                self.pending_preset = DuelPreset::VsLaika;
+                self.duel_ai_kind = self.next_available_bot_kind(self.duel_ai_kind);
             }
+            UiHit::DuelToggleBrawl | UiHit::BuilderToggleBrawl => {
+                self.pending_brawl = !self.pending_brawl;
+                self.emit_save_preferences();
+            }
+            UiHit::DuelToggleLargeMaze | UiHit::BuilderToggleLargeMaze => {
+                self.pending_large_maze = !self.pending_large_maze;
+                self.emit_save_preferences();
+            }
+            UiHit::DuelCycleMouse | UiHit::SettingsCycleMouse => self.cycle_mouse_mode_and_save(),
             UiHit::DuelStartMatch => self.start_selected_duel(),
-            UiHit::SettingsCyclePacing => {
-                let _ = self.session.cycle_pacing();
+
+            // Tab 2: Multi
+            UiHit::MultiSwitchSubTab(sub) => {
+                if self.multi_subtab != sub {
+                    self.focused_field = None;
+                    self.ime_composing = false;
+                }
+                self.multi_subtab = sub;
             }
+            UiHit::BuilderCountDec => {
+                self.builder_count = self.builder_count.saturating_sub(1).max(2);
+            }
+            UiHit::BuilderCountInc => {
+                self.builder_count = (self.builder_count + 1).min(8);
+            }
+            UiHit::BuilderApplyTemplate(tpl) => self.apply_builder_template(tpl),
+            UiHit::BuilderSeatControl(slot) => self.cycle_builder_seat_control(slot),
+            UiHit::BuilderSeatTeam(slot) => {
+                if slot < 8 {
+                    self.builder_seats[slot].team = cycle_opt_team(self.builder_seats[slot].team);
+                }
+            }
+            UiHit::BuilderActivateSeat(slot) => {
+                if slot < 8 && slot >= self.builder_count {
+                    self.builder_count = slot + 1;
+                }
+            }
+            UiHit::BuilderStartMatch => self.start_free_builder_match(),
+
+            // Tab 2B: Online Lobby
+            UiHit::LobbyFocusField(fid) => {
+                if self.net_client.state() == NetConnState::Disconnected {
+                    self.focused_field = Some(fid);
+                    self.ime_composing = false;
+                }
+            }
+            UiHit::LobbyToggleRole => {
+                if self.net_client.state() == NetConnState::Disconnected {
+                    self.online_role = if self.online_role == SeatRole::Human {
+                        SeatRole::Spectator
+                    } else {
+                        SeatRole::Human
+                    };
+                }
+            }
+            UiHit::LobbyConnectOrDisconnect => {
+                if self.net_client.state() == NetConnState::Disconnected {
+                    self.connect_manual_lobby();
+                } else {
+                    self.disconnect_online();
+                }
+            }
+            UiHit::LobbyCopyInvite => self.copy_online_invite_link(),
+            UiHit::LobbySeatTeam(slot) => self.cycle_online_lobby_seat_team(slot),
+            UiHit::LobbyCycleAddBotKind => {
+                self.lobby_add_bot_kind = self.next_available_bot_kind(self.lobby_add_bot_kind);
+            }
+            UiHit::LobbyHostAddBot => {
+                if self.net_client.state() == NetConnState::InLobby && self.net_client.is_host() {
+                    self.net_client.host_add_bot(self.lobby_add_bot_kind);
+                    self.pump_net_client_queues();
+                }
+            }
+            UiHit::LobbyHostRemoveBot => {
+                if self.net_client.state() == NetConnState::InLobby && self.net_client.is_host() {
+                    self.net_client.host_remove_bot();
+                    self.pump_net_client_queues();
+                }
+            }
+            UiHit::LobbyHostCapDec => {
+                if self.net_client.state() == NetConnState::InLobby && self.net_client.is_host() {
+                    let mut cfg = self.net_client.room_config();
+                    cfg.max_tanks = cfg.max_tanks.saturating_sub(1).clamp(2, 8);
+                    self.net_client.host_set_config(cfg);
+                    self.pump_net_client_queues();
+                }
+            }
+            UiHit::LobbyHostCapInc => {
+                if self.net_client.state() == NetConnState::InLobby && self.net_client.is_host() {
+                    let mut cfg = self.net_client.room_config();
+                    cfg.max_tanks = (cfg.max_tanks + 1).clamp(2, 8);
+                    self.net_client.host_set_config(cfg);
+                    self.pump_net_client_queues();
+                }
+            }
+            UiHit::LobbyHostToggleBrawl => {
+                if self.net_client.state() == NetConnState::InLobby && self.net_client.is_host() {
+                    let mut cfg = self.net_client.room_config();
+                    cfg.brawl_mode = !cfg.brawl_mode;
+                    self.net_client.host_set_config(cfg);
+                    self.pump_net_client_queues();
+                }
+            }
+            UiHit::LobbyHostToggleLargeMaze => {
+                if self.net_client.state() == NetConnState::InLobby && self.net_client.is_host() {
+                    let mut cfg = self.net_client.room_config();
+                    cfg.large_maze = !cfg.large_maze;
+                    self.net_client.host_set_config(cfg);
+                    self.pump_net_client_queues();
+                }
+            }
+            UiHit::LobbyToggleReady => self.toggle_online_ready(),
+            UiHit::LobbyHostStartMatch => self.request_online_host_start(),
+
+            // Tab 3: Settings
             UiHit::SettingsBulletsDec => {
                 let next = self.session.max_bullets().saturating_sub(1).max(1);
                 self.session.set_max_bullets(next);
+                self.emit_save_preferences();
             }
             UiHit::SettingsBulletsInc => {
                 let next = (self.session.max_bullets() + 1).min(10);
                 self.session.set_max_bullets(next);
+                self.emit_save_preferences();
             }
+            UiHit::SettingsCrateMaxDec => {
+                let next = self.session.crate_max().saturating_sub(1);
+                self.session.set_crate_max(next);
+                self.emit_save_preferences();
+            }
+            UiHit::SettingsCrateMaxInc => {
+                let next = (self.session.crate_max() + 1).min(6);
+                self.session.set_crate_max(next);
+                self.emit_save_preferences();
+            }
+            UiHit::SettingsCycleCrateSpeed => {
+                let cur = self.session.crate_interval_mult();
+                let next = if cur > 1.4 {
+                    1.0
+                } else if cur > 0.75 {
+                    0.5
+                } else {
+                    2.0
+                };
+                self.session.set_crate_interval_mult(next);
+                self.emit_save_preferences();
+            }
+            UiHit::SettingsToggleSmoothCollision => {
+                let _ = self.session.toggle_use_smooth_collision();
+                self.emit_save_preferences();
+            }
+            UiHit::SettingsCycleTouchMode => {
+                let next = self.touch.config().mode.cycle();
+                self.touch.config_mut().mode = next;
+                self.emit_save_preferences();
+            }
+            UiHit::SettingsToggleFloatingStick => {
+                let cur = self.touch.config().floating_joystick;
+                self.touch.config_mut().floating_joystick = !cur;
+                self.emit_save_preferences();
+            }
+            UiHit::SettingsCyclePacing => {
+                let _ = self.session.cycle_pacing();
+                self.emit_save_preferences();
+            }
+            UiHit::SettingsCycleLabelMode => self.cycle_label_mode_and_save(),
+            UiHit::SettingsToggleMute => self.toggle_audio_mute_and_emit(),
+            UiHit::SettingsVolumeDec => self.adjust_audio_volume(-0.10),
+            UiHit::SettingsVolumeInc => self.adjust_audio_volume(0.10),
             UiHit::SettingsToggleSkin => {
                 let _ = self.session.toggle_use_skin();
-            }
-            UiHit::SettingsToggleNameplates => {
-                let _ = self.session.toggle_show_nameplates();
+                self.emit_save_preferences();
             }
             UiHit::SettingsToggleProbes => {
                 let _ = self.session.toggle_show_probes();
+                self.emit_save_preferences();
             }
-            UiHit::SubPanelGoDuel => self.set_active_tab(MenuTab::Duel),
+            UiHit::SettingsToggleTouchPinned => {
+                let _ = self.touch.toggle_pinned_visible();
+                self.emit_save_preferences();
+            }
+            UiHit::SettingsOpenTouchEditor => self.open_touch_editor_preview(),
+
+            // Tab 4: Replay & Mods Workshop
+            UiHit::ReplayImportLocal => {
+                self.host_commands.push(HostCommand::OpenReplayFilePicker);
+            }
+            UiHit::ReplayExportLatest => self.export_current_or_latest_replay(),
+            UiHit::ReplayRefreshCatalogs => {
+                self.host_commands.push(HostCommand::RefreshServerCatalogs);
+                self.show_toast("正在刷新回放与模组目录...");
+            }
+            UiHit::ReplayPagePrev => {
+                self.replay_page = self.replay_page.saturating_sub(1);
+            }
+            UiHit::ReplayPageNext => {
+                self.replay_page += 1;
+                self.clamp_replay_page();
+            }
+            UiHit::ReplayPlayRow(row) => {
+                let idx = self.replay_page * REPLAY_ROWS_PER_PAGE + row;
+                let mem = self.combined_memory_replays();
+                if idx < mem.len() {
+                    let entry = &mem[idx];
+                    let title = entry.title.clone();
+                    let bytes = entry.bytes.clone();
+                    if let Err(err) = self.load_replay_bytes(&title, &bytes) {
+                        self.show_toast(err);
+                    }
+                } else if let Some(srv) = self.server_replays.get(idx - mem.len()).cloned() {
+                    self.host_commands.push(HostCommand::FetchReplayUrl {
+                        url: srv.url,
+                        title: srv.title,
+                    });
+                    self.show_toast("正在拉取回放文件...");
+                }
+            }
+            UiHit::SkinPageCycle => {
+                let pages = (self.skin_packs.len() + MOD_ROWS_PER_SECTION - 1)
+                    .max(1)
+                    / MOD_ROWS_PER_SECTION;
+                self.skin_page = (self.skin_page + 1) % pages.max(1);
+            }
+            UiHit::SkinSelectRow(row) => {
+                let idx = self.skin_page * MOD_ROWS_PER_SECTION + row;
+                if let Some(pack) = self.skin_packs.get(idx).cloned() {
+                    self.selected_skin_id.clone_from(&pack.id);
+                    self.host_commands.push(HostCommand::SelectSkinPack {
+                        id: pack.id,
+                        base_url: pack.base_url,
+                    });
+                    self.emit_save_preferences();
+                }
+            }
+            UiHit::SoundPageCycle => {
+                let pages = (self.sound_packs.len() + MOD_ROWS_PER_SECTION - 1)
+                    .max(1)
+                    / MOD_ROWS_PER_SECTION;
+                self.sound_page = (self.sound_page + 1) % pages.max(1);
+            }
+            UiHit::SoundSelectRow(row) => {
+                let idx = self.sound_page * MOD_ROWS_PER_SECTION + row;
+                if let Some(pack) = self.sound_packs.get(idx).cloned() {
+                    self.selected_sound_id.clone_from(&pack.id);
+                    self.host_commands.push(HostCommand::SelectSoundPack {
+                        id: pack.id,
+                        base_url: pack.base_url,
+                    });
+                    self.emit_save_preferences();
+                }
+            }
         }
     }
 
-    // --- Layer 2: Opening 59-Tick Spawn Locator Tags (only when constant nameplates are OFF) ---
+    // --- Layer 2: Opening 59-Tick Spawn Locator Tags (only when constant nameplates are Hidden) ---
 
     fn draw_spawn_locator_tags(&self, painter: &mut dyn Painter, viewport: Viewport) {
         if self.session.show_nameplates() {
@@ -811,118 +3889,85 @@ impl ClientApp {
             return;
         }
         let snapshot = self.session.snapshot();
-        if matches!(snapshot.phase(), RoundPhase::Reset { .. }) || snapshot.tanks().is_empty() {
+        let setup = self.session.setup();
+        let laika = self.session.is_laika_1v1();
+        let shake_backing = {
+            let stage_xf = viewport.stage_to_backing();
+            let origin = arena_origin(snapshot);
+            let arena_xf = arena_view(snapshot, origin);
+            self.session
+                .renderer()
+                .vfx()
+                .screen_offset(arena_xf.post_concat(stage_xf).a)
+        };
+        draw_spawn_locator_pills(
+            painter,
+            viewport,
+            snapshot,
+            &setup.player_names,
+            Some(&setup.slots),
+            laika,
+            opacity,
+            shake_backing,
+        );
+    }
+
+    fn draw_online_spawn_locator_tags(&self, painter: &mut dyn Painter, viewport: Viewport) {
+        if self.online_hud.label_mode != LabelMode::Hidden {
             return;
         }
-
+        let Some(snapshot) = self.net_client.snapshot() else {
+            return;
+        };
+        let elapsed = snapshot.tick().saturating_sub(self.online_round_start_tick);
+        let opacity = if elapsed < 49 {
+            1.0
+        } else if elapsed < 59 {
+            1.0 - (elapsed - 49) as f32 / 10.0
+        } else {
+            0.0
+        };
+        if opacity <= 0.005 {
+            return;
+        }
         let stage_xf = viewport.stage_to_backing();
         let origin = arena_origin(snapshot);
         let arena_xf = arena_view(snapshot, origin);
-        let (shake_bx, shake_by) = self
-            .session
-            .renderer()
+        let shake_backing = self
+            .aux_renderer
             .vfx()
             .screen_offset(arena_xf.post_concat(stage_xf).a);
-        let inv_stage = 1.0 / viewport.stage_scale.max(1e-4);
-        let shake_sx = shake_bx * inv_stage;
-        let shake_sy = shake_by * inv_stage;
-
-        let laika = self.session.is_laika_1v1();
-        let setup = self.session.setup();
-        let font_size = 10.5_f32;
-        let pill_h = 16.0_f32;
-        let dot_r = 2.4_f32;
-        let pad_x = 5.5_f32;
-        let gap = 3.5_f32;
-
-        painter.set_transform(stage_xf);
-        for tank in snapshot.tanks().iter().filter(|t| t.alive) {
-            let arena_pt = Point::new(
-                tank.pose.position.x + origin.x,
-                tank.pose.position.y + origin.y,
-            );
-            let (sx, sy) = arena_xf.apply(arena_pt.x as f32, arena_pt.y as f32);
-            let tx = sx + shake_sx;
-            let ty = sy + shake_sy;
-
-            let raw_name = setup
-                .player_names
-                .get(tank.id)
-                .map(String::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(if laika && tank.id == 1 {
-                    "Laika AI"
-                } else {
-                    "玩家"
-                });
-            let tag_text: Cow<'_, str> = match setup.slots.get(tank.id) {
-                Some(SlotRole::Human(p_idx)) if !raw_name.starts_with('P') => {
-                    Cow::Owned(format!("P{} {}", p_idx + 1, raw_name))
-                }
-                _ => Cow::Borrowed(raw_name),
-            };
-
-            let tw = painter.measure_text(&tag_text, font_size, true).max(18.0);
-            let pill_w = pad_x * 2.0 + dot_r * 2.0 + gap + tw;
-            let offset_up =
-                (tank.tank_scale as f32 * 44.0 * arena_xf.a).max(12.0) + pill_h * 0.5 + 3.0;
-            let cx = tx.clamp(4.0 + pill_w * 0.5, STAGE_WIDTH - 4.0 - pill_w * 0.5);
-            let cy = (ty - offset_up).clamp(4.0 + pill_h * 0.5, ARENA_HEIGHT - 4.0 - pill_h * 0.5);
-            let px = cx - pill_w * 0.5;
-            let py = cy - pill_h * 0.5;
-
-            let accent = TankColors::player_for_snapshot(tank.id, snapshot, laika).turret;
-            painter.fill_rounded_rect(
-                px,
-                py + 1.2,
-                pill_w,
-                pill_h,
-                4.5,
-                Rgba::rgba(0x0F172A, 32).scale_alpha(opacity),
-            );
-            painter.fill_rounded_rect(
-                px,
-                py,
-                pill_w,
-                pill_h,
-                4.5,
-                Rgba::rgba(COL_CARD_BG, 238).scale_alpha(opacity),
-            );
-            painter.stroke_rounded_rect(
-                px,
-                py,
-                pill_w,
-                pill_h,
-                4.5,
-                Rgba::rgba(accent, 198).scale_alpha(opacity),
-                StrokeStyle::solid(1.1),
-            );
-            painter.fill_circle(
-                px + pad_x + dot_r,
-                cy,
-                dot_r,
-                Rgba::rgb(accent).scale_alpha(opacity),
-            );
-            painter.draw_text(
-                &tag_text,
-                px + pad_x + dot_r * 2.0 + gap,
-                cy,
-                TextStyle {
-                    size_px: font_size,
-                    weight_bold: true,
-                    color: Rgba::rgb(COL_TEXT_MAIN).scale_alpha(opacity),
-                    align: TextAlign::Left,
-                    baseline: TextBaseline::Middle,
-                },
-            );
-        }
-        painter.set_transform(Affine2d::IDENTITY);
+        draw_spawn_locator_pills(
+            painter,
+            viewport,
+            snapshot,
+            self.net_client.seat_names(),
+            None,
+            self.net_client.is_laika_1v1(),
+            opacity,
+            shake_backing,
+        );
     }
 
-    // --- Layer 3: Round-End Victory / Draw Summary Banner (`2af1767:menus.rs:2265-2295`) ---
+    // --- Layer 3: Round-End Victory / Draw Summary Banner ---
 
-    fn draw_round_summary(&self, painter: &mut dyn Painter, viewport: Viewport) {
-        let Some(outcome) = self.session.round_outcome() else {
+    fn active_round_outcome(&self) -> Option<RoundOutcome> {
+        if let Some(ref rp) = self.replay_player {
+            snapshot_round_outcome(rp.snapshot(), rp.player_names(), false)
+        } else if self.net_client.state() == NetConnState::InMatch {
+            let snap = self.net_client.snapshot()?;
+            snapshot_round_outcome(
+                snap,
+                self.net_client.seat_names(),
+                self.net_client.is_laika_1v1(),
+            )
+        } else {
+            self.session.round_outcome()
+        }
+    }
+
+    fn draw_active_round_summary(&self, painter: &mut dyn Painter, viewport: Viewport) {
+        let Some(outcome) = self.active_round_outcome() else {
             return;
         };
         let (label, highlight_rgb, is_draw): (Cow<'_, str>, u32, bool) = match outcome {
@@ -947,7 +3992,6 @@ impl ClientApp {
         let bx = 0.5 * (STAGE_WIDTH - banner_w);
         let by = 44.0_f32;
 
-        // Soft drop shadow + crisp white card + 2px winner-colored outline
         painter.fill_rounded_rect(
             bx,
             by + 3.0,
@@ -974,7 +4018,6 @@ impl ClientApp {
             StrokeStyle::solid(2.0),
         );
 
-        // Left 28x28 colored badge with white checkmark (`✓`) or draw (`=`)
         let badge_x = bx + 10.0;
         let badge_y = by + 0.5 * (banner_h - badge_size);
         painter.fill_rounded_rect(
@@ -1019,14 +4062,167 @@ impl ClientApp {
         painter.set_transform(Affine2d::IDENTITY);
     }
 
+    fn draw_online_top_status_bar(&self, painter: &mut dyn Painter, viewport: Viewport) {
+        painter.set_transform(Affine2d::scale(viewport.dpr, viewport.dpr));
+        let safe = self.touch.safe_area();
+        let x = (safe.left + 12.0).max(10.0);
+        let y = (safe.top + 8.0).max(8.0);
+        let h = 26.0_f32;
+        let w = 180.0_f32;
+
+        let rtt_str = match self.net_client.rtt_ms() {
+            Some(ms) => format!("{ms}ms"),
+            None => "--".to_owned(),
+        };
+        let state_tag = match self.net_client.state() {
+            NetConnState::Connecting => "连接中...".to_owned(),
+            NetConnState::InLobby => format!("大厅 {} · {rtt_str}", self.net_client.room_id()),
+            NetConnState::InMatch => format!("房间 {} · {rtt_str}", self.net_client.room_id()),
+            NetConnState::Disconnected => "未连接".to_owned(),
+        };
+
+        painter.fill_rounded_rect(x, y + 1.5, w, h, 7.0, Rgba::rgba(0x0F172A, 24));
+        painter.fill_rounded_rect(x, y, w, h, 7.0, Rgba::rgba(COL_CARD_BG, 240));
+        painter.stroke_rounded_rect(
+            x,
+            y,
+            w,
+            h,
+            7.0,
+            Rgba::rgb(COL_BORDER),
+            StrokeStyle::solid(1.0),
+        );
+        painter.fill_circle(
+            x + 11.0,
+            y + h * 0.5,
+            3.5,
+            Rgba::rgb(if self.net_client.desync_detected() {
+                COL_RED_4399
+            } else {
+                COL_GREEN_OK
+            }),
+        );
+        draw_fitted_text(
+            painter,
+            &state_tag,
+            x + 20.0,
+            y + h * 0.5,
+            w - 28.0,
+            TextStyle {
+                size_px: 11.4,
+                weight_bold: true,
+                color: Rgba::rgb(COL_TEXT_MAIN),
+                align: TextAlign::Left,
+                baseline: TextBaseline::Middle,
+            },
+        );
+
+        if self.net_client.state() == NetConnState::InMatch && self.net_client.desync_detected() {
+            let btn = online_sync_btn_css_rect(viewport, safe);
+            let hov = self.hovered_hit == Some(UiHit::OnlineSyncSnapshot);
+            painter.fill_rounded_rect(
+                btn.x,
+                btn.y,
+                btn.w,
+                btn.h,
+                7.0,
+                Rgba::rgb(if hov { 0xFFE4E6 } else { COL_RED_TINT }),
+            );
+            painter.stroke_rounded_rect(
+                btn.x,
+                btn.y,
+                btn.w,
+                btn.h,
+                7.0,
+                Rgba::rgb(COL_RED_4399),
+                StrokeStyle::solid(1.3),
+            );
+            let (bcx, bcy) = btn.center();
+            draw_fitted_text(
+                painter,
+                "⚠ 同步快照",
+                bcx,
+                bcy,
+                btn.w - 10.0,
+                TextStyle {
+                    size_px: 11.2,
+                    weight_bold: true,
+                    color: Rgba::rgb(COL_RED_4399),
+                    align: TextAlign::Center,
+                    baseline: TextBaseline::Middle,
+                },
+            );
+        }
+
+        painter.set_transform(Affine2d::IDENTITY);
+    }
+
+    fn draw_toast_overlay(&self, painter: &mut dyn Painter, viewport: Viewport) {
+        let Some((ref text, rem_ms)) = self.toast else {
+            return;
+        };
+        let fade = (rem_ms / 400.0).clamp(0.0, 1.0) as f32;
+        if fade <= 0.01 {
+            return;
+        }
+
+        painter.set_transform(Affine2d::scale(viewport.dpr, viewport.dpr));
+        let font_px = 12.6_f32;
+        let tw = painter.measure_text(text, font_px, true);
+        let w = (tw + 32.0).clamp(160.0, (viewport.css_width - 32.0).max(160.0));
+        let h = 32.0_f32;
+        let x = 0.5 * (viewport.css_width - w);
+        let y = (self.touch.safe_area().top + 10.0).max(10.0);
+
+        painter.fill_rounded_rect(
+            x,
+            y + 2.0,
+            w,
+            h,
+            8.0,
+            Rgba::rgba(0x0F172A, 42).scale_alpha(fade),
+        );
+        painter.fill_rounded_rect(
+            x,
+            y,
+            w,
+            h,
+            8.0,
+            Rgba::rgba(COL_INK_DARK, 242).scale_alpha(fade),
+        );
+        painter.stroke_rounded_rect(
+            x,
+            y,
+            w,
+            h,
+            8.0,
+            Rgba::rgba(COL_RED_4399, 220).scale_alpha(fade),
+            StrokeStyle::solid(1.2),
+        );
+        draw_fitted_text(
+            painter,
+            text,
+            x + w * 0.5,
+            y + h * 0.5,
+            w - 20.0,
+            TextStyle {
+                size_px: font_px,
+                weight_bold: true,
+                color: Rgba::WHITE.scale_alpha(fade),
+                align: TextAlign::Center,
+                baseline: TextBaseline::Middle,
+            },
+        );
+        painter.set_transform(Affine2d::IDENTITY);
+    }
+
     // --- Layer 4: Right Light-4399 9-Button Quick Rail ---
 
     fn draw_right_rail(&self, painter: &mut dyn Painter, viewport: Viewport) {
-        let rail = RailGeometry::compute(viewport);
+        let rail = self.rail_geom(viewport);
         let s = rail.scale;
         painter.set_transform(Affine2d::scale(viewport.dpr, viewport.dpr));
 
-        // Translucent light arcade dock container
         painter.fill_rounded_rect(
             rail.panel_css.x,
             rail.panel_css.y + 2.0 * s,
@@ -1132,7 +4328,7 @@ impl ClientApp {
                 (Cow::Borrowed("重开 (R)"), bg, COL_CARD_BG, None)
             }
             RailButton::ToggleBrawl => {
-                if self.session.brawl_enabled() {
+                if self.active_brawl_enabled() {
                     let bg = if hovered {
                         COL_ORANGE_HOVER
                     } else {
@@ -1202,10 +4398,9 @@ impl ClientApp {
     // --- Layer 5: Centered 760x540 Light-4399 4-Tab Floating Modal ---
 
     fn draw_modal(&self, painter: &mut dyn Painter, viewport: Viewport) {
-        let modal = ModalGeometry::compute(viewport);
+        let modal = self.modal_geom(viewport);
         painter.set_transform(modal.local_to_backing(viewport.dpr));
 
-        // Card drop shadow + pure white surface
         painter.fill_rounded_rect(
             0.0,
             7.0,
@@ -1223,7 +4418,6 @@ impl ClientApp {
             Rgba::rgb(COL_CARD_BG),
         );
 
-        // Light gray top bar (`0xF4F6F9`) clipped cleanly to rounded top corners
         painter.save();
         painter.clip_rect(0.0, 0.0, MODAL_LOGICAL_W, 62.0);
         painter.fill_rounded_rect(
@@ -1308,7 +4502,6 @@ impl ClientApp {
                     StrokeStyle::solid(1.0),
                 );
             } else {
-                // Crisp 4399 red active indicator bar along bottom of selected tab pill
                 painter.fill_rounded_rect(
                     rect.x + 18.0,
                     rect.y + rect.h - 3.5,
@@ -1373,7 +4566,6 @@ impl ClientApp {
             },
         );
 
-        // Active Tab Body
         match self.active_tab {
             MenuTab::Duel => self.draw_tab_duel(painter),
             MenuTab::Multi => self.draw_tab_multi(painter),
@@ -1381,7 +4573,7 @@ impl ClientApp {
             MenuTab::Replay => self.draw_tab_replay(painter),
         }
 
-        // Unified Footer Shortcut Strip
+        // Unified Footer Shortcut Strip (NO trail key anywhere!)
         painter.stroke_line(
             22.0,
             496.0,
@@ -1392,12 +4584,12 @@ impl ClientApp {
         );
         draw_fitted_text(
             painter,
-            "快捷键: 1~4 切换页签 · R 重开回合 · B 乱斗开关 · V 贴图/矢量 · P 碰撞探针 · F4 帧率 · U 静音",
+            "快捷键: 1~4 页签 · R 重开 · Z 鼠标模式 · L 名牌三态 · U 静音 · V 贴图/矢量 · P 探针 · F4 帧率 · G 回放接管",
             MODAL_LOGICAL_W * 0.5,
             517.0,
             MODAL_LOGICAL_W - 44.0,
             TextStyle {
-                size_px: 11.6,
+                size_px: 11.4,
                 weight_bold: false,
                 color: Rgba::rgb(COL_TEXT_MUTED),
                 align: TextAlign::Center,
@@ -1407,6 +4599,8 @@ impl ClientApp {
 
         painter.set_transform(Affine2d::IDENTITY);
     }
+
+    // --- Tab 1: 原版 1v1 + AI 对手选择 ---
 
     fn draw_tab_duel(&self, painter: &mut dyn Painter) {
         draw_fitted_text(
@@ -1425,7 +4619,7 @@ impl ClientApp {
         );
         draw_fitted_text(
             painter,
-            "操作指南与扩展预告",
+            "操作指南与对手 AI 切换",
             492.0,
             82.0,
             240.0,
@@ -1438,7 +4632,7 @@ impl ClientApp {
             },
         );
 
-        // Left 2x2 Preset Cards
+        let ai_name = self.bot_display_name(self.duel_ai_kind);
         for (idx, &preset) in DuelPreset::ALL.iter().enumerate() {
             let rect = duel_preset_card_rect(idx);
             let selected = self.pending_preset == preset;
@@ -1481,7 +4675,6 @@ impl ClientApp {
                 );
             }
 
-            // Top-left badge pill
             let badge_text = preset.badge();
             let badge_w = (painter.measure_text(badge_text, 10.8, true) + 14.0).clamp(52.0, 124.0);
             let (badge_bg, badge_fg) = if selected {
@@ -1512,15 +4705,19 @@ impl ClientApp {
                 },
             );
 
-            // Title & subtitle
+            let card_title: Cow<'_, str> = if preset == DuelPreset::VsLaika {
+                Cow::Owned(format!("单机挑战 {ai_name}"))
+            } else {
+                Cow::Borrowed(preset.title())
+            };
             draw_fitted_text(
                 painter,
-                preset.title(),
+                &card_title,
                 rect.x + 14.0,
                 rect.y + 52.0,
                 rect.w - 26.0,
                 TextStyle {
-                    size_px: 15.5,
+                    size_px: 15.2,
                     weight_bold: true,
                     color: Rgba::rgb(COL_TEXT_MAIN),
                     align: TextAlign::Left,
@@ -1534,7 +4731,7 @@ impl ClientApp {
                 rect.y + 76.0,
                 rect.w - 26.0,
                 TextStyle {
-                    size_px: 12.2,
+                    size_px: 12.0,
                     weight_bold: false,
                     color: Rgba::rgb(COL_TEXT_SUB),
                     align: TextAlign::Left,
@@ -1543,7 +4740,11 @@ impl ClientApp {
             );
 
             let status_note = if selected {
-                "● 已选模式 (按 Enter 开战)"
+                if preset == DuelPreset::VsLaika && self.duel_ai_kind != 0 {
+                    "● 已选高阶 AI (Enter 自动建房)"
+                } else {
+                    "● 已选模式 (按 Enter 开战)"
+                }
             } else {
                 "点击选择此模式"
             };
@@ -1563,25 +4764,25 @@ impl ClientApp {
             );
         }
 
-        // Right Controls Guide Card (`490, 102, 248, 162`)
-        painter.fill_rounded_rect(490.0, 102.0, 248.0, 162.0, 10.0, Rgba::rgb(COL_SUB_BG));
+        // Right Controls Guide Card
+        painter.fill_rounded_rect(490.0, 102.0, 248.0, 160.0, 10.0, Rgba::rgb(COL_SUB_BG));
         painter.stroke_rounded_rect(
             490.0,
             102.0,
             248.0,
-            162.0,
+            160.0,
             10.0,
             Rgba::rgb(COL_BORDER_SOFT),
             StrokeStyle::solid(1.2),
         );
         draw_fitted_text(
             painter,
-            "键鼠操控与沙盒试枪",
+            "键鼠 / 触屏操控与沙盒试枪",
             504.0,
             122.0,
             220.0,
             TextStyle {
-                size_px: 13.2,
+                size_px: 13.0,
                 weight_bold: true,
                 color: Rgba::rgb(COL_TEXT_MAIN),
                 align: TextAlign::Left,
@@ -1591,19 +4792,19 @@ impl ClientApp {
         let guide_lines = [
             "1P: WASD+空格/Q (单人兼容方向键+M)",
             "2P: 方向键 + M   |   3P: IJKL + O",
-            "鼠标: 可选 4399 经典 360° 瞬转直行",
-            "沙盒试枪: 数字键 1-8 切换全部武器",
-            "装备与道具: 9 蛮牛 · 0 护盾 · C 刷箱",
+            "鼠标 (Z): 4399 经典 360° 瞬转直行",
+            "手机/平板: 左摇杆 + 右独立连发开火",
+            "沙盒试枪: 1-8 切枪 · 9 蛮牛 · 0 护盾",
         ];
         for (i, line) in guide_lines.iter().enumerate() {
             draw_fitted_text(
                 painter,
                 line,
                 504.0,
-                148.0 + (i as f32) * 23.0,
+                147.0 + (i as f32) * 22.5,
                 222.0,
                 TextStyle {
-                    size_px: 11.5,
+                    size_px: 11.3,
                     weight_bold: false,
                     color: Rgba::rgb(COL_TEXT_SUB),
                     align: TextAlign::Left,
@@ -1612,61 +4813,100 @@ impl ClientApp {
             );
         }
 
-        // Right Elite AI Preview Banner (`490, 274, 248, 66`)
-        painter.fill_rounded_rect(490.0, 274.0, 248.0, 66.0, 10.0, Rgba::rgb(COL_WARM_BG));
-        painter.stroke_rounded_rect(
-            490.0,
-            274.0,
-            248.0,
-            66.0,
+        // Right Clickable 1P vs AI Opponent Selector Card (`DUEL_AI_SELECTOR_RECT`)
+        let ai_hov = self.hovered_hit == Some(UiHit::DuelCycleAiKind);
+        let is_elite = self.duel_ai_kind != 0;
+        let ai_bg = if is_elite {
+            if ai_hov { 0xDBEAFE } else { COL_BLUE_TINT }
+        } else if ai_hov {
+            0xFEF3C7
+        } else {
+            COL_WARM_BG
+        };
+        let ai_border = if is_elite {
+            COL_BLUE_ACTION
+        } else {
+            COL_WARM_BORDER
+        };
+        painter.fill_rounded_rect(
+            DUEL_AI_SELECTOR_RECT.x,
+            DUEL_AI_SELECTOR_RECT.y,
+            DUEL_AI_SELECTOR_RECT.w,
+            DUEL_AI_SELECTOR_RECT.h,
             10.0,
-            Rgba::rgb(COL_WARM_BORDER),
-            StrokeStyle::solid(1.2),
+            Rgba::rgb(ai_bg),
+        );
+        painter.stroke_rounded_rect(
+            DUEL_AI_SELECTOR_RECT.x,
+            DUEL_AI_SELECTOR_RECT.y,
+            DUEL_AI_SELECTOR_RECT.w,
+            DUEL_AI_SELECTOR_RECT.h,
+            10.0,
+            Rgba::rgb(ai_border),
+            StrokeStyle::solid(if is_elite { 1.5 } else { 1.2 }),
         );
         draw_fitted_text(
             painter,
-            "高阶 AI 性格预告",
-            504.0,
-            292.0,
-            220.0,
+            "1P 挑战对手 AI (点击循环切换)",
+            DUEL_AI_SELECTOR_RECT.x + 12.0,
+            DUEL_AI_SELECTOR_RECT.y + 17.0,
+            224.0,
             TextStyle {
-                size_px: 12.2,
+                size_px: 11.5,
                 weight_bold: true,
-                color: Rgba::rgb(COL_WARM_TITLE),
+                color: Rgba::rgb(if is_elite {
+                    COL_BLUE_HOVER
+                } else {
+                    COL_WARM_TITLE
+                }),
                 align: TextAlign::Left,
                 baseline: TextBaseline::Middle,
             },
         );
+        let ai_line = format!(
+            "{} · {}",
+            self.bot_display_name(self.duel_ai_kind),
+            self.bot_display_title(self.duel_ai_kind)
+        );
         draw_fitted_text(
             painter,
-            "Master4399 / Sniper / Rusher / Trapper",
-            504.0,
-            310.0,
-            222.0,
+            &ai_line,
+            DUEL_AI_SELECTOR_RECT.x + 12.0,
+            DUEL_AI_SELECTOR_RECT.y + 38.0,
+            224.0,
             TextStyle {
-                size_px: 11.0,
+                size_px: 13.0,
                 weight_bold: true,
-                color: Rgba::rgb(COL_WARM_TEXT),
+                color: Rgba::rgb(COL_TEXT_MAIN),
                 align: TextAlign::Left,
                 baseline: TextBaseline::Middle,
             },
         );
+        let route_hint = if is_elite {
+            "自动创建 T0.5 服务端高阶 AI 房"
+        } else {
+            "纯本地零延迟运行 (离线秒开)"
+        };
         draw_fitted_text(
             painter,
-            "将在 T6.5 联机 AI 房接入",
-            504.0,
-            326.0,
-            222.0,
+            route_hint,
+            DUEL_AI_SELECTOR_RECT.x + 12.0,
+            DUEL_AI_SELECTOR_RECT.y + 56.0,
+            224.0,
             TextStyle {
-                size_px: 11.0,
+                size_px: 10.6,
                 weight_bold: false,
-                color: Rgba::rgb(COL_WARM_TEXT),
+                color: Rgba::rgb(if is_elite {
+                    COL_BLUE_ACTION
+                } else {
+                    COL_WARM_TEXT
+                }),
                 align: TextAlign::Left,
                 baseline: TextBaseline::Middle,
             },
         );
 
-        // Bottom Rules Bar (`22, 356, 716, 54`)
+        // Bottom Rules Bar
         painter.fill_rounded_rect(22.0, 356.0, 716.0, 54.0, 10.0, Rgba::rgb(COL_HEADER_BG));
         painter.stroke_rounded_rect(
             22.0,
@@ -1678,7 +4918,6 @@ impl ClientApp {
             StrokeStyle::solid(1.0),
         );
 
-        // Capsule 1: Classic vs Brawl
         let brawl_text = if self.pending_brawl {
             "★ 多刷道具乱斗"
         } else {
@@ -1694,9 +4933,8 @@ impl ClientApp {
             self.hovered_hit == Some(UiHit::DuelToggleBrawl),
         );
 
-        // Capsule 2: 10x7 Large Maze
         let maze_text = if self.pending_large_maze {
-            "✓ 10×7 大迷宫"
+            "★ 10×7 大迷宫"
         } else {
             "□ 10×7 大迷宫"
         };
@@ -1710,7 +4948,6 @@ impl ClientApp {
             self.hovered_hit == Some(UiHit::DuelToggleLargeMaze),
         );
 
-        // Capsule 3: Quick Mouse Mode Toggle
         let mouse_mode = self.session.mouse().mode();
         let mouse_label = match mouse_mode {
             MouseMode::Off => "鼠标: 关 (纯键盘)",
@@ -1732,33 +4969,548 @@ impl ClientApp {
             self.hovered_hit == Some(UiHit::DuelCycleMouse),
         );
 
-        // Primary Action Buttons Row
-        let start_hov = self.hovered_hit == Some(UiHit::DuelStartMatch);
-        painter.fill_rounded_rect(
-            DUEL_START_RECT.x,
-            DUEL_START_RECT.y + 2.0,
-            DUEL_START_RECT.w,
-            DUEL_START_RECT.h,
-            10.0,
-            Rgba::rgba(COL_RED_4399, 55),
+        draw_primary_red_button(
+            painter,
+            DUEL_START_RECT,
+            "开始对局 (Enter)",
+            17.0,
+            self.hovered_hit == Some(UiHit::DuelStartMatch),
         );
-        painter.fill_rounded_rect(
-            DUEL_START_RECT.x,
-            DUEL_START_RECT.y,
-            DUEL_START_RECT.w,
-            DUEL_START_RECT.h,
-            10.0,
-            Rgba::rgb(if start_hov { COL_RED_HOVER } else { COL_RED_4399 }),
+        draw_secondary_outline_button(
+            painter,
+            DUEL_RESUME_RECT,
+            "继续当前对局 (Esc)",
+            14.2,
+            self.hovered_hit == Some(UiHit::DuelResumeMatch),
         );
-        let (scx, scy) = DUEL_START_RECT.center();
+    }
+
+    // --- Tab 2: 多人/联机 (双子页签: 2A 自由编队 | 2B 在线联机大厅) ---
+
+    fn draw_tab_multi(&self, painter: &mut dyn Painter) {
+        for (rect, sub, label) in [
+            (
+                MULTI_SUBTAB_BUILDER_RECT,
+                MultiSubTab::FreeBuilder,
+                "本地/AI 自由编队 (2-8P)",
+            ),
+            (
+                MULTI_SUBTAB_ONLINE_RECT,
+                MultiSubTab::OnlineLobby,
+                "在线联机大厅",
+            ),
+        ] {
+            let active = self.multi_subtab == sub;
+            let hov = self.hovered_hit == Some(UiHit::MultiSwitchSubTab(sub));
+            let (bg, fg, border) = if active {
+                (COL_RED_TINT, COL_RED_4399, COL_RED_4399)
+            } else if hov {
+                (COL_HEADER_BG, COL_TEXT_MAIN, 0x94A3B8)
+            } else {
+                (COL_SUB_BG, COL_TEXT_SUB, COL_BORDER)
+            };
+            painter.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 7.5, Rgba::rgb(bg));
+            painter.stroke_rounded_rect(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                7.5,
+                Rgba::rgb(border),
+                StrokeStyle::solid(if active { 1.6 } else { 1.0 }),
+            );
+            let (cx, cy) = rect.center();
+            draw_fitted_text(
+                painter,
+                label,
+                cx,
+                cy,
+                rect.w - 16.0,
+                TextStyle {
+                    size_px: 12.6,
+                    weight_bold: true,
+                    color: Rgba::rgb(fg),
+                    align: TextAlign::Center,
+                    baseline: TextBaseline::Middle,
+                },
+            );
+        }
+
+        match self.multi_subtab {
+            MultiSubTab::FreeBuilder => self.draw_subtab_builder(painter),
+            MultiSubTab::OnlineLobby => self.draw_subtab_online_lobby(painter),
+        }
+    }
+
+    fn draw_subtab_builder(&self, painter: &mut dyn Painter) {
+        // Right side of subtab bar: Tank count stepper (`2..=8`)
         draw_fitted_text(
             painter,
-            "开始对局 (Enter)",
-            scx,
-            scy,
-            DUEL_START_RECT.w - 24.0,
+            "参战人数:",
+            524.0,
+            85.0,
+            66.0,
             TextStyle {
-                size_px: 17.0,
+                size_px: 12.4,
+                weight_bold: true,
+                color: Rgba::rgb(COL_TEXT_SUB),
+                align: TextAlign::Left,
+                baseline: TextBaseline::Middle,
+            },
+        );
+        draw_mini_stepper_btn(
+            painter,
+            BUILDER_COUNT_DEC_RECT,
+            "−",
+            self.builder_count > 2,
+            self.hovered_hit == Some(UiHit::BuilderCountDec),
+        );
+        draw_mini_stepper_btn(
+            painter,
+            BUILDER_COUNT_INC_RECT,
+            "+",
+            self.builder_count < 8,
+            self.hovered_hit == Some(UiHit::BuilderCountInc),
+        );
+        let cnt_str = format!("{} 人", self.builder_count);
+        draw_fitted_text(
+            painter,
+            &cnt_str,
+            666.0,
+            85.0,
+            64.0,
+            TextStyle {
+                size_px: 13.8,
+                weight_bold: true,
+                color: Rgba::rgb(COL_TEXT_MAIN),
+                align: TextAlign::Center,
+                baseline: TextBaseline::Middle,
+            },
+        );
+
+        // Quick Formation Templates Row
+        draw_fitted_text(
+            painter,
+            "快捷编队:",
+            24.0,
+            121.0,
+            76.0,
+            TextStyle {
+                size_px: 12.0,
+                weight_bold: true,
+                color: Rgba::rgb(COL_TEXT_SUB),
+                align: TextAlign::Left,
+                baseline: TextBaseline::Middle,
+            },
+        );
+        for (idx, &(tpl, label)) in BUILDER_TEMPLATES.iter().enumerate() {
+            let r = builder_template_rect(idx);
+            let hov = self.hovered_hit == Some(UiHit::BuilderApplyTemplate(tpl));
+            painter.fill_rounded_rect(
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                6.5,
+                Rgba::rgb(if hov { COL_BLUE_TINT } else { COL_SUB_BG }),
+            );
+            painter.stroke_rounded_rect(
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                6.5,
+                Rgba::rgb(if hov { COL_BLUE_ACTION } else { COL_BORDER }),
+                StrokeStyle::solid(1.0),
+            );
+            let (cx, cy) = r.center();
+            draw_fitted_text(
+                painter,
+                label,
+                cx,
+                cy,
+                r.w - 10.0,
+                TextStyle {
+                    size_px: 11.6,
+                    weight_bold: true,
+                    color: Rgba::rgb(if hov { COL_BLUE_HOVER } else { COL_TEXT_MAIN }),
+                    align: TextAlign::Center,
+                    baseline: TextBaseline::Middle,
+                },
+            );
+        }
+
+        // 8 Seat Cards (2 columns x 4 rows)
+        for slot in 0..8 {
+            let card = builder_seat_card_rect(slot);
+            if slot >= self.builder_count {
+                let hov = self.hovered_hit == Some(UiHit::BuilderActivateSeat(slot));
+                painter.fill_rounded_rect(
+                    card.x,
+                    card.y,
+                    card.w,
+                    card.h,
+                    8.0,
+                    Rgba::rgb(if hov { COL_HEADER_BG } else { 0xFAFBFD }),
+                );
+                painter.stroke_rounded_rect(
+                    card.x,
+                    card.y,
+                    card.w,
+                    card.h,
+                    8.0,
+                    Rgba::rgb(COL_BORDER_SOFT),
+                    StrokeStyle::solid(1.0),
+                );
+                let (cx, cy) = card.center();
+                let empty_lbl = format!("#{} 空席位 (点击开启)", slot + 1);
+                draw_fitted_text(
+                    painter,
+                    &empty_lbl,
+                    cx,
+                    cy,
+                    card.w - 20.0,
+                    TextStyle {
+                        size_px: 11.5,
+                        weight_bold: false,
+                        color: Rgba::rgb(COL_TEXT_MUTED),
+                        align: TextAlign::Center,
+                        baseline: TextBaseline::Middle,
+                    },
+                );
+                continue;
+            }
+
+            let seat = self.builder_seats[slot];
+            let accent = seat
+                .team
+                .map_or_else(|| TankColors::player(slot, false).turret, |t| TankColors::for_team(t).turret);
+
+            painter.fill_rounded_rect(card.x, card.y, card.w, card.h, 8.0, Rgba::rgb(COL_CARD_BG));
+            painter.stroke_rounded_rect(
+                card.x,
+                card.y,
+                card.w,
+                card.h,
+                8.0,
+                Rgba::rgb(COL_BORDER),
+                StrokeStyle::solid(1.1),
+            );
+            painter.fill_rounded_rect(
+                card.x + 2.0,
+                card.y + 6.0,
+                4.0,
+                card.h - 12.0,
+                2.0,
+                Rgba::rgb(accent),
+            );
+
+            let num_lbl = format!("#{}", slot + 1);
+            draw_fitted_text(
+                painter,
+                &num_lbl,
+                card.x + 22.0,
+                card.y + card.h * 0.5,
+                28.0,
+                TextStyle {
+                    size_px: 12.5,
+                    weight_bold: true,
+                    color: Rgba::rgb(COL_TEXT_SUB),
+                    align: TextAlign::Center,
+                    baseline: TextBaseline::Middle,
+                },
+            );
+
+            // Controller capsule
+            let ctrl_r = builder_seat_control_rect(slot);
+            let ctrl_hov = self.hovered_hit == Some(UiHit::BuilderSeatControl(slot));
+            let (ctrl_text, is_human, is_elite): (String, bool, bool) = match seat.control {
+                BuilderControl::Human(0) => ("★ 1P 真人 (WASD/鼠标/触屏)".to_owned(), true, false),
+                BuilderControl::Human(1) => ("★ 2P 真人 (方向键+M)".to_owned(), true, false),
+                BuilderControl::Human(_) => ("★ 3P 真人 (IJKL+O)".to_owned(), true, false),
+                BuilderControl::Bot(0) => ("AI: Laika (原版本地)".to_owned(), false, false),
+                BuilderControl::Bot(k) => (
+                    format!("AI: {} (高阶联机)", self.bot_display_name(k)),
+                    false,
+                    true,
+                ),
+            };
+            let ctrl_bg = if is_human {
+                if ctrl_hov { 0xFEF3C7 } else { COL_WARM_BG }
+            } else if is_elite {
+                if ctrl_hov { 0xDBEAFE } else { COL_BLUE_TINT }
+            } else if ctrl_hov {
+                COL_HEADER_BG
+            } else {
+                COL_SUB_BG
+            };
+            let ctrl_border = if is_human {
+                0xF59E0B
+            } else if is_elite {
+                COL_BLUE_ACTION
+            } else {
+                COL_BORDER
+            };
+            painter.fill_rounded_rect(ctrl_r.x, ctrl_r.y, ctrl_r.w, ctrl_r.h, 6.5, Rgba::rgb(ctrl_bg));
+            painter.stroke_rounded_rect(
+                ctrl_r.x,
+                ctrl_r.y,
+                ctrl_r.w,
+                ctrl_r.h,
+                6.5,
+                Rgba::rgb(ctrl_border),
+                StrokeStyle::solid(1.0),
+            );
+            let (ccx, ccy) = ctrl_r.center();
+            draw_fitted_text(
+                painter,
+                &ctrl_text,
+                ccx,
+                ccy,
+                ctrl_r.w - 12.0,
+                TextStyle {
+                    size_px: 11.6,
+                    weight_bold: true,
+                    color: Rgba::rgb(COL_TEXT_MAIN),
+                    align: TextAlign::Center,
+                    baseline: TextBaseline::Middle,
+                },
+            );
+
+            // Team faction capsule
+            let team_r = builder_seat_team_rect(slot);
+            let team_hov = self.hovered_hit == Some(UiHit::BuilderSeatTeam(slot));
+            draw_team_capsule(painter, team_r, seat.team, accent, team_hov);
+        }
+
+        // Rules & Validation Strip
+        painter.fill_rounded_rect(22.0, 362.0, 716.0, 50.0, 9.0, Rgba::rgb(COL_HEADER_BG));
+        painter.stroke_rounded_rect(
+            22.0,
+            362.0,
+            716.0,
+            50.0,
+            9.0,
+            Rgba::rgb(COL_BORDER_SOFT),
+            StrokeStyle::solid(1.0),
+        );
+
+        self.draw_rule_capsule(
+            painter,
+            BUILDER_RULE_BRAWL_RECT,
+            if self.pending_brawl {
+                "★ 多刷道具乱斗"
+            } else {
+                "原版经典刷箱"
+            },
+            self.pending_brawl,
+            COL_ORANGE_TINT,
+            COL_ORANGE_BRAWL,
+            self.hovered_hit == Some(UiHit::BuilderToggleBrawl),
+        );
+        self.draw_rule_capsule(
+            painter,
+            BUILDER_RULE_MAZE_RECT,
+            if self.pending_large_maze {
+                "★ 10×7 大迷宫"
+            } else {
+                "□ 10×7 大迷宫"
+            },
+            self.pending_large_maze,
+            COL_BLUE_TINT,
+            COL_BLUE_ACTION,
+            self.hovered_hit == Some(UiHit::BuilderToggleLargeMaze),
+        );
+
+        let teams_arr = self.builder_teams_slice();
+        let factions = count_distinct_factions(&teams_arr, self.builder_count);
+        let has_elite = self.builder_seats[..self.builder_count]
+            .iter()
+            .any(|s| matches!(s.control, BuilderControl::Bot(k) if k != 0));
+        let (status_txt, status_col) = if factions < 2 {
+            (
+                "⚠ 阵营不足 2 个，请点击席位右侧阵营胶囊调整".to_owned(),
+                COL_RED_4399,
+            )
+        } else if has_elite {
+            (
+                format!("• {factions} 阵营 · 含高阶 AI (自动建 T0.5 联机房)"),
+                COL_BLUE_HOVER,
+            )
+        } else {
+            (
+                format!("• {factions} 阵营就绪 · 全友伤 · 本地零延迟秒开"),
+                COL_GREEN_OK,
+            )
+        };
+        draw_fitted_text(
+            painter,
+            &status_txt,
+            398.0,
+            387.0,
+            330.0,
+            TextStyle {
+                size_px: 11.8,
+                weight_bold: true,
+                color: Rgba::rgb(status_col),
+                align: TextAlign::Left,
+                baseline: TextBaseline::Middle,
+            },
+        );
+
+        draw_primary_red_button(
+            painter,
+            BUILDER_START_RECT,
+            "开始自由编队对战 (Enter)",
+            16.0,
+            self.hovered_hit == Some(UiHit::BuilderStartMatch),
+        );
+        draw_secondary_outline_button(
+            painter,
+            BUILDER_RESUME_RECT,
+            "继续当前对局 (Esc)",
+            13.8,
+            self.hovered_hit == Some(UiHit::DuelResumeMatch),
+        );
+    }
+
+    fn draw_subtab_online_lobby(&self, painter: &mut dyn Painter) {
+        let conn_state = self.net_client.state();
+        let connected = conn_state != NetConnState::Disconnected;
+        let is_host = self.net_client.is_host();
+
+        // Connection status badge at top-right of subtab header
+        let (st_text, st_bg, st_fg) = match conn_state {
+            NetConnState::Disconnected => ("未连接服务器".to_owned(), COL_HEADER_BG, COL_TEXT_SUB),
+            NetConnState::Connecting => ("正在握手连接...".to_owned(), COL_WARM_BG, COL_WARM_TITLE),
+            NetConnState::InLobby => (
+                format!(
+                    "已入房: {} ({})",
+                    self.net_client.room_id(),
+                    if is_host { "房主" } else { "成员" }
+                ),
+                COL_GREEN_TINT,
+                COL_GREEN_OK,
+            ),
+            NetConnState::InMatch => (
+                format!("对局进行中: {}", self.net_client.room_id()),
+                COL_BLUE_TINT,
+                COL_BLUE_HOVER,
+            ),
+        };
+        painter.fill_rounded_rect(488.0, 70.0, 250.0, 30.0, 7.5, Rgba::rgb(st_bg));
+        draw_fitted_text(
+            painter,
+            &st_text,
+            613.0,
+            85.0,
+            234.0,
+            TextStyle {
+                size_px: 12.0,
+                weight_bold: true,
+                color: Rgba::rgb(st_fg),
+                align: TextAlign::Center,
+                baseline: TextBaseline::Middle,
+            },
+        );
+
+        // Field captions + 3 Canvas IME Text Inputs + Role Toggle
+        for (x, label) in [
+            (24.0, "服务器 WS 地址"),
+            (308.0, "房间号"),
+            (444.0, "玩家昵称"),
+            (586.0, "入房身份"),
+        ] {
+            draw_fitted_text(
+                painter,
+                label,
+                x,
+                114.0,
+                140.0,
+                TextStyle {
+                    size_px: 11.0,
+                    weight_bold: true,
+                    color: Rgba::rgb(COL_TEXT_SUB),
+                    align: TextAlign::Left,
+                    baseline: TextBaseline::Middle,
+                },
+            );
+        }
+
+        self.draw_canvas_input_field(
+            painter,
+            LOBBY_FIELD_WS_RECT,
+            FIELD_ID_WS_URL,
+            &self.online_ws_url,
+            DEFAULT_WS_URL,
+            !connected,
+        );
+        self.draw_canvas_input_field(
+            painter,
+            LOBBY_FIELD_ROOM_RECT,
+            FIELD_ID_ROOM_ID,
+            &self.online_room_id,
+            "room1",
+            !connected,
+        );
+        self.draw_canvas_input_field(
+            painter,
+            LOBBY_FIELD_NAME_RECT,
+            FIELD_ID_NICKNAME,
+            &self.online_player_name,
+            "玩家1",
+            !connected,
+        );
+
+        let role_label = if self.online_role == SeatRole::Spectator {
+            "身份: 观战席"
+        } else {
+            "身份: 参战席"
+        };
+        self.draw_rule_capsule(
+            painter,
+            LOBBY_ROLE_RECT,
+            role_label,
+            self.online_role == SeatRole::Human,
+            COL_BLUE_TINT,
+            COL_BLUE_ACTION,
+            !connected && self.hovered_hit == Some(UiHit::LobbyToggleRole),
+        );
+
+        // Toolbar Row: Connect/Disconnect + Copy Invite + Host Room Cap + Host Add/Remove AI
+        let conn_hov = self.hovered_hit == Some(UiHit::LobbyConnectOrDisconnect);
+        let (conn_lbl, conn_bg) = if connected {
+            (
+                "断开连接",
+                if conn_hov { COL_RED_HOVER } else { COL_RED_4399 },
+            )
+        } else {
+            (
+                "连接房间",
+                if conn_hov {
+                    COL_BLUE_HOVER
+                } else {
+                    COL_BLUE_ACTION
+                },
+            )
+        };
+        painter.fill_rounded_rect(
+            LOBBY_CONNECT_RECT.x,
+            LOBBY_CONNECT_RECT.y,
+            LOBBY_CONNECT_RECT.w,
+            LOBBY_CONNECT_RECT.h,
+            7.5,
+            Rgba::rgb(conn_bg),
+        );
+        let (ccx, ccy) = LOBBY_CONNECT_RECT.center();
+        draw_fitted_text(
+            painter,
+            conn_lbl,
+            ccx,
+            ccy,
+            LOBBY_CONNECT_RECT.w - 14.0,
+            TextStyle {
+                size_px: 12.6,
                 weight_bold: true,
                 color: Rgba::WHITE,
                 align: TextAlign::Center,
@@ -1766,38 +5518,1030 @@ impl ClientApp {
             },
         );
 
-        let resume_hov = self.hovered_hit == Some(UiHit::DuelResumeMatch);
-        painter.fill_rounded_rect(
-            DUEL_RESUME_RECT.x,
-            DUEL_RESUME_RECT.y,
-            DUEL_RESUME_RECT.w,
-            DUEL_RESUME_RECT.h,
-            10.0,
-            Rgba::rgb(if resume_hov { COL_HEADER_BG } else { COL_CARD_BG }),
+        draw_secondary_outline_button(
+            painter,
+            LOBBY_INVITE_RECT,
+            "复制邀请链接",
+            12.0,
+            self.hovered_hit == Some(UiHit::LobbyCopyInvite),
         );
-        painter.stroke_rounded_rect(
-            DUEL_RESUME_RECT.x,
-            DUEL_RESUME_RECT.y,
-            DUEL_RESUME_RECT.w,
-            DUEL_RESUME_RECT.h,
-            10.0,
-            Rgba::rgb(if resume_hov { COL_INK_DARK } else { 0x94A3B8 }),
-            StrokeStyle::solid(1.5),
-        );
-        let (rcx, rcy) = DUEL_RESUME_RECT.center();
+
+        let cfg = self.net_client.room_config();
+        let host_editable = conn_state == NetConnState::InLobby && is_host;
         draw_fitted_text(
             painter,
-            "继续当前对局 (Esc)",
-            rcx,
-            rcy,
-            DUEL_RESUME_RECT.w - 20.0,
+            "席位:",
+            328.0,
+            182.0,
+            42.0,
             TextStyle {
-                size_px: 14.2,
+                size_px: 11.4,
                 weight_bold: true,
-                color: Rgba::rgb(COL_INK_DARK),
+                color: Rgba::rgb(COL_TEXT_SUB),
+                align: TextAlign::Left,
+                baseline: TextBaseline::Middle,
+            },
+        );
+        draw_mini_stepper_btn(
+            painter,
+            LOBBY_CAP_DEC_RECT,
+            "−",
+            host_editable && cfg.max_tanks > 2,
+            self.hovered_hit == Some(UiHit::LobbyHostCapDec),
+        );
+        draw_mini_stepper_btn(
+            painter,
+            LOBBY_CAP_INC_RECT,
+            "+",
+            host_editable && cfg.max_tanks < 8,
+            self.hovered_hit == Some(UiHit::LobbyHostCapInc),
+        );
+        let cap_str = format!("{}席", cfg.max_tanks.clamp(2, 8));
+        draw_fitted_text(
+            painter,
+            &cap_str,
+            430.0,
+            182.0,
+            48.0,
+            TextStyle {
+                size_px: 12.2,
+                weight_bold: true,
+                color: Rgba::rgb(COL_TEXT_MAIN),
                 align: TextAlign::Center,
                 baseline: TextBaseline::Middle,
             },
+        );
+
+        let bot_lbl = format!("AI: {}", self.bot_display_name(self.lobby_add_bot_kind));
+        self.draw_rule_capsule(
+            painter,
+            LOBBY_BOT_KIND_RECT,
+            &bot_lbl,
+            self.lobby_add_bot_kind != 0,
+            COL_BLUE_TINT,
+            COL_BLUE_ACTION,
+            self.hovered_hit == Some(UiHit::LobbyCycleAddBotKind),
+        );
+        draw_mini_stepper_btn(
+            painter,
+            LOBBY_ADD_BOT_RECT,
+            "+AI",
+            host_editable,
+            self.hovered_hit == Some(UiHit::LobbyHostAddBot),
+        );
+        draw_mini_stepper_btn(
+            painter,
+            LOBBY_REM_BOT_RECT,
+            "-AI",
+            host_editable,
+            self.hovered_hit == Some(UiHit::LobbyHostRemoveBot),
+        );
+
+        // Live 8-Seat Lobby Grid
+        let seats = self.net_client.seats();
+        let your_slot = self.net_client.your_slot();
+        let max_tanks = usize::from(cfg.max_tanks.clamp(2, 8));
+        for slot in 0..8 {
+            let card = lobby_seat_card_rect(slot);
+            let seat_opt = seats.get(slot).filter(|s| s.occupied);
+            let within_cap = slot < max_tanks;
+
+            if let Some(seat) = seat_opt {
+                let is_me = your_slot == Some(seat.slot);
+                let accent = seat.team.map_or_else(
+                    || TankColors::player(slot, false).turret,
+                    |t| TankColors::for_team(t).turret,
+                );
+                painter.fill_rounded_rect(
+                    card.x,
+                    card.y,
+                    card.w,
+                    card.h,
+                    7.0,
+                    Rgba::rgb(if is_me { COL_WARM_BG } else { COL_CARD_BG }),
+                );
+                painter.stroke_rounded_rect(
+                    card.x,
+                    card.y,
+                    card.w,
+                    card.h,
+                    7.0,
+                    Rgba::rgb(if is_me { 0xF59E0B } else { COL_BORDER }),
+                    StrokeStyle::solid(if is_me { 1.4 } else { 1.0 }),
+                );
+                painter.fill_rounded_rect(
+                    card.x + 2.0,
+                    card.y + 5.0,
+                    3.5,
+                    card.h - 10.0,
+                    1.7,
+                    Rgba::rgb(accent),
+                );
+
+                let role_tag = match seat.role {
+                    SeatRole::Human => {
+                        if is_me {
+                            "你"
+                        } else {
+                            "真人"
+                        }
+                    }
+                    SeatRole::ServerLaika => "AI",
+                    SeatRole::BotBridge => "SDK",
+                    SeatRole::Spectator => "观战",
+                };
+                let ready_tag = if seat.ready { "已准备" } else { "未准备" };
+                let info = format!("#{} [{}] {} · {}", slot + 1, role_tag, seat.name, ready_tag);
+                draw_fitted_text(
+                    painter,
+                    &info,
+                    card.x + 12.0,
+                    card.y + card.h * 0.5,
+                    240.0,
+                    TextStyle {
+                        size_px: 11.6,
+                        weight_bold: true,
+                        color: Rgba::rgb(COL_TEXT_MAIN),
+                        align: TextAlign::Left,
+                        baseline: TextBaseline::Middle,
+                    },
+                );
+
+                let team_r = lobby_seat_team_rect(slot);
+                let team_hov =
+                    host_editable && self.hovered_hit == Some(UiHit::LobbySeatTeam(slot));
+                draw_team_capsule(painter, team_r, seat.team, accent, team_hov);
+            } else {
+                painter.fill_rounded_rect(
+                    card.x,
+                    card.y,
+                    card.w,
+                    card.h,
+                    7.0,
+                    Rgba::rgb(if within_cap { COL_SUB_BG } else { 0xFAFBFD }),
+                );
+                painter.stroke_rounded_rect(
+                    card.x,
+                    card.y,
+                    card.w,
+                    card.h,
+                    7.0,
+                    Rgba::rgb(COL_BORDER_SOFT),
+                    StrokeStyle::solid(1.0),
+                );
+                let txt = if !connected {
+                    format!("#{} 等待连接房间...", slot + 1)
+                } else if within_cap {
+                    format!("#{} 空闲席位 (等待加入或 +AI)", slot + 1)
+                } else {
+                    format!("#{} 未开放席位", slot + 1)
+                };
+                draw_fitted_text(
+                    painter,
+                    &txt,
+                    card.x + 14.0,
+                    card.y + card.h * 0.5,
+                    card.w - 24.0,
+                    TextStyle {
+                        size_px: 11.2,
+                        weight_bold: false,
+                        color: Rgba::rgb(COL_TEXT_MUTED),
+                        align: TextAlign::Left,
+                        baseline: TextBaseline::Middle,
+                    },
+                );
+            }
+        }
+
+        // Room Rules + Error / RTT Status Row
+        self.draw_rule_capsule(
+            painter,
+            LOBBY_BRAWL_RECT,
+            if cfg.brawl_mode {
+                "★ 乱斗多刷箱: 开"
+            } else {
+                "乱斗多刷箱: 关"
+            },
+            cfg.brawl_mode,
+            COL_ORANGE_TINT,
+            COL_ORANGE_BRAWL,
+            host_editable && self.hovered_hit == Some(UiHit::LobbyHostToggleBrawl),
+        );
+        self.draw_rule_capsule(
+            painter,
+            LOBBY_MAZE_RECT,
+            if cfg.large_maze {
+                "★ 10×7 大图: 开"
+            } else {
+                "□ 10×7 大图: 关"
+            },
+            cfg.large_maze,
+            COL_BLUE_TINT,
+            COL_BLUE_ACTION,
+            host_editable && self.hovered_hit == Some(UiHit::LobbyHostToggleLargeMaze),
+        );
+
+        if let Some(err) = self.net_client.last_error() {
+            painter.fill_rounded_rect(358.0, 386.0, 380.0, 32.0, 7.0, Rgba::rgb(COL_RED_TINT));
+            painter.stroke_rounded_rect(
+                358.0,
+                386.0,
+                380.0,
+                32.0,
+                7.0,
+                Rgba::rgb(COL_RED_4399),
+                StrokeStyle::solid(1.1),
+            );
+            draw_fitted_text(
+                painter,
+                err,
+                368.0,
+                402.0,
+                360.0,
+                TextStyle {
+                    size_px: 11.4,
+                    weight_bold: true,
+                    color: Rgba::rgb(COL_RED_4399),
+                    align: TextAlign::Left,
+                    baseline: TextBaseline::Middle,
+                },
+            );
+        } else {
+            let hint = if host_editable {
+                "房主提示: 点击席位右侧胶囊可分组阵营，全员准备后点击「开始对局」"
+            } else if conn_state == NetConnState::InLobby {
+                "提示: 点击下方「准备」等待房主开始对局"
+            } else {
+                "提示: 点击上方输入框可键入服务器地址、房间号与中文昵称"
+            };
+            draw_fitted_text(
+                painter,
+                hint,
+                362.0,
+                402.0,
+                374.0,
+                TextStyle {
+                    size_px: 11.2,
+                    weight_bold: false,
+                    color: Rgba::rgb(COL_TEXT_SUB),
+                    align: TextAlign::Left,
+                    baseline: TextBaseline::Middle,
+                },
+            );
+        }
+
+        // Bottom Action Buttons: Ready + Host Start + Resume
+        let my_ready = your_slot
+            .and_then(|s| seats.get(usize::from(s)))
+            .is_some_and(|seat| seat.ready);
+        let can_ready = conn_state == NetConnState::InLobby && your_slot.is_some();
+        let ready_hov = can_ready && self.hovered_hit == Some(UiHit::LobbyToggleReady);
+        let (r_bg, r_fg, r_border) = if !can_ready {
+            (COL_HEADER_BG, COL_TEXT_MUTED, COL_BORDER)
+        } else if my_ready {
+            (
+                if ready_hov { 0xDCFCE7 } else { COL_GREEN_TINT },
+                COL_GREEN_OK,
+                COL_GREEN_OK,
+            )
+        } else {
+            (
+                if ready_hov { 0xDBEAFE } else { COL_BLUE_TINT },
+                COL_BLUE_HOVER,
+                COL_BLUE_ACTION,
+            )
+        };
+        painter.fill_rounded_rect(
+            LOBBY_READY_RECT.x,
+            LOBBY_READY_RECT.y,
+            LOBBY_READY_RECT.w,
+            LOBBY_READY_RECT.h,
+            9.0,
+            Rgba::rgb(r_bg),
+        );
+        painter.stroke_rounded_rect(
+            LOBBY_READY_RECT.x,
+            LOBBY_READY_RECT.y,
+            LOBBY_READY_RECT.w,
+            LOBBY_READY_RECT.h,
+            9.0,
+            Rgba::rgb(r_border),
+            StrokeStyle::solid(1.4),
+        );
+        let (rcx, rcy) = LOBBY_READY_RECT.center();
+        draw_fitted_text(
+            painter,
+            if my_ready {
+                "★ 已准备 (点击取消)"
+            } else {
+                "准备参战"
+            },
+            rcx,
+            rcy,
+            LOBBY_READY_RECT.w - 18.0,
+            TextStyle {
+                size_px: 14.0,
+                weight_bold: true,
+                color: Rgba::rgb(r_fg),
+                align: TextAlign::Center,
+                baseline: TextBaseline::Middle,
+            },
+        );
+
+        let occupied_cnt = seats.iter().filter(|s| s.occupied).count();
+        let can_start = host_editable && occupied_cnt >= 2;
+        if can_start {
+            draw_primary_red_button(
+                painter,
+                LOBBY_START_RECT,
+                "房主开始对局",
+                15.2,
+                self.hovered_hit == Some(UiHit::LobbyHostStartMatch),
+            );
+        } else {
+            painter.fill_rounded_rect(
+                LOBBY_START_RECT.x,
+                LOBBY_START_RECT.y,
+                LOBBY_START_RECT.w,
+                LOBBY_START_RECT.h,
+                9.0,
+                Rgba::rgb(COL_HEADER_BG),
+            );
+            painter.stroke_rounded_rect(
+                LOBBY_START_RECT.x,
+                LOBBY_START_RECT.y,
+                LOBBY_START_RECT.w,
+                LOBBY_START_RECT.h,
+                9.0,
+                Rgba::rgb(COL_BORDER),
+                StrokeStyle::solid(1.0),
+            );
+            let (scx, scy) = LOBBY_START_RECT.center();
+            let lbl = if !connected {
+                "请先连接房间"
+            } else if !is_host {
+                "等待房主开始对局"
+            } else {
+                "需至少 2 人入座开局"
+            };
+            draw_fitted_text(
+                painter,
+                lbl,
+                scx,
+                scy,
+                LOBBY_START_RECT.w - 18.0,
+                TextStyle {
+                    size_px: 13.5,
+                    weight_bold: true,
+                    color: Rgba::rgb(COL_TEXT_MUTED),
+                    align: TextAlign::Center,
+                    baseline: TextBaseline::Middle,
+                },
+            );
+        }
+
+        draw_secondary_outline_button(
+            painter,
+            LOBBY_RESUME_RECT,
+            "返回舞台 (Esc)",
+            13.6,
+            self.hovered_hit == Some(UiHit::DuelResumeMatch),
+        );
+    }
+
+    fn draw_canvas_input_field(
+        &self,
+        painter: &mut dyn Painter,
+        rect: UiRect,
+        field_id: u8,
+        value: &str,
+        placeholder: &str,
+        editable: bool,
+    ) {
+        let focused = self.focused_field == Some(field_id) && editable;
+        let hov = editable && self.hovered_hit == Some(UiHit::LobbyFocusField(field_id));
+        let bg = if !editable {
+            COL_HEADER_BG
+        } else if focused {
+            COL_BLUE_TINT
+        } else {
+            COL_CARD_BG
+        };
+        let border = if focused {
+            COL_BLUE_ACTION
+        } else if hov {
+            0x94A3B8
+        } else {
+            COL_BORDER
+        };
+        painter.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 7.0, Rgba::rgb(bg));
+        painter.stroke_rounded_rect(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            7.0,
+            Rgba::rgb(border),
+            StrokeStyle::solid(if focused { 1.8 } else { 1.1 }),
+        );
+        let shown = if value.is_empty() { placeholder } else { value };
+        let fg = if value.is_empty() {
+            COL_TEXT_MUTED
+        } else if !editable {
+            COL_TEXT_SUB
+        } else {
+            COL_TEXT_MAIN
+        };
+        draw_fitted_text(
+            painter,
+            shown,
+            rect.x + 10.0,
+            rect.y + rect.h * 0.5,
+            rect.w - 20.0,
+            TextStyle {
+                size_px: 12.2,
+                weight_bold: focused,
+                color: Rgba::rgb(fg),
+                align: TextAlign::Left,
+                baseline: TextBaseline::Middle,
+            },
+        );
+    }
+
+    // --- Tab 3: 对战设置 (2列 x 7行 紧凑无遮挡网格 + 触屏布局编辑器入口, 严禁任何尾迹开关) ---
+
+    fn draw_tab_settings(&self, painter: &mut dyn Painter) {
+        let mouse_mode = self.session.mouse().mode();
+        let crate_mult = self.session.crate_interval_mult();
+        let crate_speed_txt = if crate_mult > 1.4 {
+            "慢 0.5x"
+        } else if crate_mult < 0.75 {
+            "快 2x"
+        } else {
+            "标准 1x"
+        };
+        let smooth_txt = if self.session.use_smooth_collision() {
+            "开启 (原版丝滑)"
+        } else {
+            "关闭 (硬碰撞)"
+        };
+        let joy_txt = self.touch.config().mode.short_label();
+        let float_txt = if self.touch.config().floating_joystick {
+            "开启 (左半屏随点)"
+        } else {
+            "关闭 (固定底座)"
+        };
+
+        let left_titles = [
+            "鼠标瞄准模式",
+            "普通弹匣上限",
+            "道具箱同屏上限",
+            "道具刷箱速度",
+            "贴墙丝滑碰撞",
+            "触屏摇杆模式",
+            "触屏悬浮摇杆",
+        ];
+        for (row, &title) in left_titles.iter().enumerate() {
+            draw_settings_cell_frame(painter, 0, row, title);
+        }
+
+        self.draw_setting_pill(
+            painter,
+            settings_cell_pill_rect(0, 0),
+            mouse_mode.label(),
+            mouse_mode != MouseMode::Off,
+            self.hovered_hit == Some(UiHit::SettingsCycleMouse),
+        );
+        self.draw_setting_stepper(
+            painter,
+            0,
+            1,
+            &format!("{} 发", self.session.max_bullets()),
+            self.session.max_bullets() > 1,
+            self.session.max_bullets() < 10,
+            self.hovered_hit == Some(UiHit::SettingsBulletsDec),
+            self.hovered_hit == Some(UiHit::SettingsBulletsInc),
+        );
+        self.draw_setting_stepper(
+            painter,
+            0,
+            2,
+            &format!("{} 个", self.session.crate_max()),
+            self.session.crate_max() > 0,
+            self.session.crate_max() < 6,
+            self.hovered_hit == Some(UiHit::SettingsCrateMaxDec),
+            self.hovered_hit == Some(UiHit::SettingsCrateMaxInc),
+        );
+        self.draw_setting_pill(
+            painter,
+            settings_cell_pill_rect(0, 3),
+            crate_speed_txt,
+            (crate_mult - 1.0).abs() > 0.1,
+            self.hovered_hit == Some(UiHit::SettingsCycleCrateSpeed),
+        );
+        self.draw_setting_pill(
+            painter,
+            settings_cell_pill_rect(0, 4),
+            smooth_txt,
+            self.session.use_smooth_collision(),
+            self.hovered_hit == Some(UiHit::SettingsToggleSmoothCollision),
+        );
+        self.draw_setting_pill(
+            painter,
+            settings_cell_pill_rect(0, 5),
+            joy_txt,
+            false,
+            self.hovered_hit == Some(UiHit::SettingsCycleTouchMode),
+        );
+        self.draw_setting_pill(
+            painter,
+            settings_cell_pill_rect(0, 6),
+            float_txt,
+            self.touch.config().floating_joystick,
+            self.hovered_hit == Some(UiHit::SettingsToggleFloatingStick),
+        );
+
+        let right_titles = [
+            "画面刷新率档位",
+            "头顶名牌三态 (L)",
+            "音效静音开关 (U)",
+            "主音量大小调节",
+            "画面贴图风格 (V)",
+            "碰撞探针调试 (P)",
+            "触屏虚拟按键显隐",
+        ];
+        for (row, &title) in right_titles.iter().enumerate() {
+            draw_settings_cell_frame(painter, 1, row, title);
+        }
+
+        let pacing_txt = format_pacing_setting(self.session.pacing());
+        let label_mode = self.session.label_mode();
+        let mute_txt = if self.session.audio_muted() {
+            "已静音 (U)"
+        } else {
+            "音效开启 (U)"
+        };
+        let vol_pct = (self.audio_volume * 100.0).round() as i32;
+        let skin_txt = if self.session.use_skin() {
+            "4399 原版贴图"
+        } else {
+            "纯矢量几何"
+        };
+        let probe_txt = if self.session.show_probes() {
+            "开启 (P)"
+        } else {
+            "关闭"
+        };
+        let touch_vis_txt = if self.touch.pinned_visible() {
+            "常驻显示"
+        } else {
+            "自动 (触屏唤醒)"
+        };
+
+        self.draw_setting_pill(
+            painter,
+            settings_cell_pill_rect(1, 0),
+            pacing_txt,
+            false,
+            self.hovered_hit == Some(UiHit::SettingsCyclePacing),
+        );
+        self.draw_setting_pill(
+            painter,
+            settings_cell_pill_rect(1, 1),
+            label_mode.label(),
+            label_mode != LabelMode::Hidden,
+            self.hovered_hit == Some(UiHit::SettingsCycleLabelMode),
+        );
+        self.draw_setting_pill(
+            painter,
+            settings_cell_pill_rect(1, 2),
+            mute_txt,
+            !self.session.audio_muted(),
+            self.hovered_hit == Some(UiHit::SettingsToggleMute),
+        );
+        self.draw_setting_stepper(
+            painter,
+            1,
+            3,
+            &format!("{vol_pct}%"),
+            vol_pct > 0,
+            vol_pct < 100,
+            self.hovered_hit == Some(UiHit::SettingsVolumeDec),
+            self.hovered_hit == Some(UiHit::SettingsVolumeInc),
+        );
+        self.draw_setting_pill(
+            painter,
+            settings_cell_pill_rect(1, 4),
+            skin_txt,
+            self.session.use_skin(),
+            self.hovered_hit == Some(UiHit::SettingsToggleSkin),
+        );
+        self.draw_setting_pill(
+            painter,
+            settings_cell_pill_rect(1, 5),
+            probe_txt,
+            self.session.show_probes(),
+            self.hovered_hit == Some(UiHit::SettingsToggleProbes),
+        );
+        self.draw_setting_pill(
+            painter,
+            settings_cell_pill_rect(1, 6),
+            touch_vis_txt,
+            self.touch.pinned_visible(),
+            self.hovered_hit == Some(UiHit::SettingsToggleTouchPinned),
+        );
+
+        // Bottom Buttons: Open Visual Touch Layout Editor + Finish & Return
+        let ed_hov = self.hovered_hit == Some(UiHit::SettingsOpenTouchEditor);
+        painter.fill_rounded_rect(
+            SETTINGS_TOUCH_EDITOR_RECT.x,
+            SETTINGS_TOUCH_EDITOR_RECT.y,
+            SETTINGS_TOUCH_EDITOR_RECT.w,
+            SETTINGS_TOUCH_EDITOR_RECT.h,
+            9.0,
+            Rgba::rgb(if ed_hov { COL_BLUE_HOVER } else { COL_BLUE_ACTION }),
+        );
+        let (ecx, ecy) = SETTINGS_TOUCH_EDITOR_RECT.center();
+        draw_fitted_text(
+            painter,
+            "打开触屏键位编辑器",
+            ecx,
+            ecy,
+            SETTINGS_TOUCH_EDITOR_RECT.w - 20.0,
+            TextStyle {
+                size_px: 13.6,
+                weight_bold: true,
+                color: Rgba::WHITE,
+                align: TextAlign::Center,
+                baseline: TextBaseline::Middle,
+            },
+        );
+
+        let res_hov = self.hovered_hit == Some(UiHit::DuelResumeMatch);
+        painter.fill_rounded_rect(
+            SETTINGS_RESUME_RECT.x,
+            SETTINGS_RESUME_RECT.y,
+            SETTINGS_RESUME_RECT.w,
+            SETTINGS_RESUME_RECT.h,
+            9.0,
+            Rgba::rgb(if res_hov { COL_INK_HOVER } else { COL_INK_DARK }),
+        );
+        let (rcx, rcy) = SETTINGS_RESUME_RECT.center();
+        draw_fitted_text(
+            painter,
+            "完成并返回对局 (Esc)",
+            rcx,
+            rcy,
+            SETTINGS_RESUME_RECT.w - 20.0,
+            TextStyle {
+                size_px: 13.6,
+                weight_bold: true,
+                color: Rgba::WHITE,
+                align: TextAlign::Center,
+                baseline: TextBaseline::Middle,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_setting_stepper(
+        &self,
+        painter: &mut dyn Painter,
+        col: usize,
+        row: usize,
+        value_text: &str,
+        can_dec: bool,
+        can_inc: bool,
+        dec_hov: bool,
+        inc_hov: bool,
+    ) {
+        let (dec, inc) = settings_cell_stepper_rects(col, row);
+        draw_mini_stepper_btn(painter, dec, "−", can_dec, dec_hov);
+        draw_mini_stepper_btn(painter, inc, "+", can_inc, inc_hov);
+        let mid_x = 0.5 * (dec.x + dec.w + inc.x);
+        let mid_y = dec.y + dec.h * 0.5;
+        draw_fitted_text(
+            painter,
+            value_text,
+            mid_x,
+            mid_y,
+            (inc.x - (dec.x + dec.w) - 6.0).max(24.0),
+            TextStyle {
+                size_px: 13.0,
+                weight_bold: true,
+                color: Rgba::rgb(COL_TEXT_MAIN),
+                align: TextAlign::Center,
+                baseline: TextBaseline::Middle,
+            },
+        );
+    }
+
+    // --- Tab 4: 回放工坊 (.ttrep v2 录像列表/导入导出 + 皮肤包/音效包热切换) ---
+
+    fn draw_tab_replay(&self, painter: &mut dyn Painter) {
+        draw_fitted_text(
+            painter,
+            "对局录像库 (.ttrep v2 点击即播 · G 键接管残局)",
+            22.0,
+            84.0,
+            404.0,
+            TextStyle {
+                size_px: 13.2,
+                weight_bold: true,
+                color: Rgba::rgb(COL_TEXT_MAIN),
+                align: TextAlign::Left,
+                baseline: TextBaseline::Middle,
+            },
+        );
+
+        draw_secondary_outline_button(
+            painter,
+            REPLAY_IMPORT_RECT,
+            "导入本地 .ttrep",
+            12.0,
+            self.hovered_hit == Some(UiHit::ReplayImportLocal),
+        );
+        draw_secondary_outline_button(
+            painter,
+            REPLAY_EXPORT_RECT,
+            "导出当前/上局",
+            12.0,
+            self.hovered_hit == Some(UiHit::ReplayExportLatest),
+        );
+        draw_secondary_outline_button(
+            painter,
+            REPLAY_REFRESH_RECT,
+            "刷新列表",
+            12.0,
+            self.hovered_hit == Some(UiHit::ReplayRefreshCatalogs),
+        );
+
+        let mem_replays = self.combined_memory_replays();
+        let total = mem_replays.len() + self.server_replays.len();
+        let start = self.replay_page * REPLAY_ROWS_PER_PAGE;
+
+        if total == 0 {
+            painter.fill_rounded_rect(22.0, 144.0, 404.0, 280.0, 10.0, Rgba::rgb(COL_SUB_BG));
+            painter.stroke_rounded_rect(
+                22.0,
+                144.0,
+                404.0,
+                280.0,
+                10.0,
+                Rgba::rgb(COL_BORDER_SOFT),
+                StrokeStyle::solid(1.1),
+            );
+            draw_fitted_text(
+                painter,
+                "暂无录像条目",
+                224.0,
+                256.0,
+                340.0,
+                TextStyle {
+                    size_px: 14.5,
+                    weight_bold: true,
+                    color: Rgba::rgb(COL_TEXT_SUB),
+                    align: TextAlign::Center,
+                    baseline: TextBaseline::Middle,
+                },
+            );
+            draw_fitted_text(
+                painter,
+                "打完任意一局自动生成 .ttrep v2，或点击上方「导入本地 .ttrep」",
+                224.0,
+                286.0,
+                364.0,
+                TextStyle {
+                    size_px: 11.6,
+                    weight_bold: false,
+                    color: Rgba::rgb(COL_TEXT_MUTED),
+                    align: TextAlign::Center,
+                    baseline: TextBaseline::Middle,
+                },
+            );
+        } else {
+            for row in 0..REPLAY_ROWS_PER_PAGE {
+                let idx = start + row;
+                if idx >= total {
+                    break;
+                }
+                let r = replay_list_row_rect(row);
+                let hov = self.hovered_hit == Some(UiHit::ReplayPlayRow(row));
+                let (badge, badge_col, title, subtitle): (&str, u32, &str, &str) =
+                    if idx < mem_replays.len() {
+                        let m = &mem_replays[idx];
+                        ("内存", COL_RED_4399, &m.title, &m.subtitle)
+                    } else {
+                        let s = &self.server_replays[idx - mem_replays.len()];
+                        let sub = if s.subtitle.is_empty() {
+                            s.file.as_str()
+                        } else {
+                            s.subtitle.as_str()
+                        };
+                        ("归档", COL_BLUE_ACTION, &s.title, sub)
+                    };
+
+                painter.fill_rounded_rect(
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h,
+                    8.0,
+                    Rgba::rgb(if hov { COL_BLUE_TINT } else { COL_SUB_BG }),
+                );
+                painter.stroke_rounded_rect(
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h,
+                    8.0,
+                    Rgba::rgb(if hov { COL_BLUE_ACTION } else { COL_BORDER_SOFT }),
+                    StrokeStyle::solid(if hov { 1.3 } else { 1.0 }),
+                );
+                painter.fill_rounded_rect(
+                    r.x + 8.0,
+                    r.y + 10.0,
+                    38.0,
+                    22.0,
+                    5.0,
+                    Rgba::rgb(badge_col),
+                );
+                draw_fitted_text(
+                    painter,
+                    badge,
+                    r.x + 27.0,
+                    r.y + 21.0,
+                    32.0,
+                    TextStyle {
+                        size_px: 10.5,
+                        weight_bold: true,
+                        color: Rgba::WHITE,
+                        align: TextAlign::Center,
+                        baseline: TextBaseline::Middle,
+                    },
+                );
+
+                draw_fitted_text(
+                    painter,
+                    title,
+                    r.x + 54.0,
+                    r.y + 14.0,
+                    r.w - 104.0,
+                    TextStyle {
+                        size_px: 12.4,
+                        weight_bold: true,
+                        color: Rgba::rgb(COL_TEXT_MAIN),
+                        align: TextAlign::Left,
+                        baseline: TextBaseline::Middle,
+                    },
+                );
+                draw_fitted_text(
+                    painter,
+                    subtitle,
+                    r.x + 54.0,
+                    r.y + 30.0,
+                    r.w - 104.0,
+                    TextStyle {
+                        size_px: 10.6,
+                        weight_bold: false,
+                        color: Rgba::rgb(COL_TEXT_MUTED),
+                        align: TextAlign::Left,
+                        baseline: TextBaseline::Middle,
+                    },
+                );
+                draw_fitted_text(
+                    painter,
+                    "播放 »",
+                    r.x + r.w - 28.0,
+                    r.y + r.h * 0.5,
+                    44.0,
+                    TextStyle {
+                        size_px: 11.2,
+                        weight_bold: true,
+                        color: Rgba::rgb(if hov { COL_BLUE_HOVER } else { COL_TEXT_SUB }),
+                        align: TextAlign::Center,
+                        baseline: TextBaseline::Middle,
+                    },
+                );
+            }
+        }
+
+        // Pagination footer for Left Replay List
+        let total_pages = (total.saturating_sub(1) / REPLAY_ROWS_PER_PAGE) + 1;
+        draw_mini_stepper_btn(
+            painter,
+            REPLAY_PREV_PAGE_RECT,
+            "« 上一页",
+            self.replay_page > 0,
+            self.hovered_hit == Some(UiHit::ReplayPagePrev),
+        );
+        draw_mini_stepper_btn(
+            painter,
+            REPLAY_NEXT_PAGE_RECT,
+            "下一页 »",
+            start + REPLAY_ROWS_PER_PAGE < total,
+            self.hovered_hit == Some(UiHit::ReplayPageNext),
+        );
+        let page_txt = format!("第 {}/{total_pages} 页 (共 {total} 条)", self.replay_page + 1);
+        draw_fitted_text(
+            painter,
+            &page_txt,
+            224.0,
+            457.0,
+            190.0,
+            TextStyle {
+                size_px: 11.6,
+                weight_bold: true,
+                color: Rgba::rgb(COL_TEXT_SUB),
+                align: TextAlign::Center,
+                baseline: TextBaseline::Middle,
+            },
+        );
+
+        // Vertical Divider
+        painter.stroke_line(
+            437.0,
+            76.0,
+            437.0,
+            476.0,
+            Rgba::rgb(COL_BORDER_SOFT),
+            StrokeStyle::solid(1.0),
+        );
+
+        // Right Column Section 1: Skin Packs (`/api/mods`)
+        draw_fitted_text(
+            painter,
+            "皮肤贴图包热切换",
+            448.0,
+            88.0,
+            208.0,
+            TextStyle {
+                size_px: 13.0,
+                weight_bold: true,
+                color: Rgba::rgb(COL_TEXT_MAIN),
+                align: TextAlign::Left,
+                baseline: TextBaseline::Middle,
+            },
+        );
+        if self.skin_packs.len() > MOD_ROWS_PER_SECTION {
+            draw_mini_stepper_btn(
+                painter,
+                SKIN_PAGE_RECT,
+                "翻页 »",
+                true,
+                self.hovered_hit == Some(UiHit::SkinPageCycle),
+            );
+        }
+        let skin_start = self.skin_page * MOD_ROWS_PER_SECTION;
+        for row in 0..MOD_ROWS_PER_SECTION {
+            let Some(pack) = self.skin_packs.get(skin_start + row) else {
+                break;
+            };
+            let active = self.selected_skin_id == pack.id;
+            let hov = self.hovered_hit == Some(UiHit::SkinSelectRow(row));
+            draw_mod_pack_row(painter, skin_mod_row_rect(row), pack, active, hov);
+        }
+
+        // Right Column Section 2: Sound Packs (`/api/mods`)
+        draw_fitted_text(
+            painter,
+            "音效语音包热切换",
+            448.0,
+            272.0,
+            208.0,
+            TextStyle {
+                size_px: 13.0,
+                weight_bold: true,
+                color: Rgba::rgb(COL_TEXT_MAIN),
+                align: TextAlign::Left,
+                baseline: TextBaseline::Middle,
+            },
+        );
+        if self.sound_packs.len() > MOD_ROWS_PER_SECTION {
+            draw_mini_stepper_btn(
+                painter,
+                SOUND_PAGE_RECT,
+                "翻页 »",
+                true,
+                self.hovered_hit == Some(UiHit::SoundPageCycle),
+            );
+        }
+        let sound_start = self.sound_page * MOD_ROWS_PER_SECTION;
+        for row in 0..MOD_ROWS_PER_SECTION {
+            let Some(pack) = self.sound_packs.get(sound_start + row) else {
+                break;
+            };
+            let active = self.selected_sound_id == pack.id;
+            let hov = self.hovered_hit == Some(UiHit::SoundSelectRow(row));
+            draw_mod_pack_row(painter, sound_mod_row_rect(row), pack, active, hov);
+        }
+
+        draw_secondary_outline_button(
+            painter,
+            WORKSHOP_RESUME_RECT,
+            "继续当前对局 (Esc)",
+            13.2,
+            self.hovered_hit == Some(UiHit::DuelResumeMatch),
         );
     }
 
@@ -1843,220 +6587,11 @@ impl ClientApp {
             text,
             cx,
             cy,
-            rect.w - 16.0,
+            rect.w - 14.0,
             TextStyle {
-                size_px: 12.8,
+                size_px: 12.4,
                 weight_bold: true,
                 color: Rgba::rgb(fg),
-                align: TextAlign::Center,
-                baseline: TextBaseline::Middle,
-            },
-        );
-    }
-
-    fn draw_tab_settings(&self, painter: &mut dyn Painter) {
-        let mouse_mode = self.session.mouse().mode();
-        let pacing_text = format_pacing_setting(self.session.pacing());
-        let skin_text = if self.session.use_skin() {
-            "4399 原版贴图"
-        } else {
-            "纯矢量几何 (V)"
-        };
-        let nameplate_text = if self.session.show_nameplates() {
-            "开启"
-        } else {
-            "关闭"
-        };
-        let probe_text = if self.session.show_probes() {
-            "开启 (P)"
-        } else {
-            "关闭"
-        };
-
-        let rows: [(&str, &str); 6] = [
-            ("鼠标瞄准模式", "切换纯键盘 / 4399 原版 360° 瞬转 / 新版 120px 智能倒车"),
-            ("画面刷新率档位", "25Hz 固定物理步长 + 高刷显示器平滑帧间插值"),
-            ("普通弹连发上限", "单辆坦克同时在场普通炮弹上限 (1 ~ 10 发，原版默认 5 发)"),
-            ("画面渲染风格", "实时切换 4399 原版 19 色染色贴图与纯矢量几何模式"),
-            ("头顶常驻名字牌", "关闭常驻名牌时仍保留每回合开局前 59 帧出生定位名牌"),
-            ("碰撞探针与雷圈调试", "显示车体精确碰撞采样点与隐形地雷触发半径圈"),
-        ];
-
-        for (idx, &(title, desc)) in rows.iter().enumerate() {
-            let r = settings_row_rect(idx);
-            painter.fill_rounded_rect(r.x, r.y, r.w, r.h, 9.0, Rgba::rgb(COL_SUB_BG));
-            painter.stroke_rounded_rect(
-                r.x,
-                r.y,
-                r.w,
-                r.h,
-                9.0,
-                Rgba::rgb(COL_BORDER_SOFT),
-                StrokeStyle::solid(1.0),
-            );
-            draw_fitted_text(
-                painter,
-                title,
-                r.x + 16.0,
-                r.y + 16.0,
-                440.0,
-                TextStyle {
-                    size_px: 13.5,
-                    weight_bold: true,
-                    color: Rgba::rgb(COL_TEXT_MAIN),
-                    align: TextAlign::Left,
-                    baseline: TextBaseline::Middle,
-                },
-            );
-            draw_fitted_text(
-                painter,
-                desc,
-                r.x + 16.0,
-                r.y + 34.0,
-                450.0,
-                TextStyle {
-                    size_px: 11.2,
-                    weight_bold: false,
-                    color: Rgba::rgb(COL_TEXT_MUTED),
-                    align: TextAlign::Left,
-                    baseline: TextBaseline::Middle,
-                },
-            );
-
-            match idx {
-                0 => self.draw_setting_pill(
-                    painter,
-                    settings_value_pill_rect(0),
-                    mouse_mode.label(),
-                    mouse_mode != MouseMode::Off,
-                    self.hovered_hit == Some(UiHit::SettingsCycleMouse),
-                ),
-                1 => self.draw_setting_pill(
-                    painter,
-                    settings_value_pill_rect(1),
-                    pacing_text,
-                    false,
-                    self.hovered_hit == Some(UiHit::SettingsCyclePacing),
-                ),
-                2 => {
-                    let dec = settings_bullet_dec_rect();
-                    let inc = settings_bullet_inc_rect();
-                    let cur = self.session.max_bullets();
-                    let dec_hov = self.hovered_hit == Some(UiHit::SettingsBulletsDec);
-                    let inc_hov = self.hovered_hit == Some(UiHit::SettingsBulletsInc);
-
-                    for (btn_r, sym, enabled, hov) in [
-                        (dec, "−", cur > 1, dec_hov),
-                        (inc, "+", cur < 10, inc_hov),
-                    ] {
-                        let bg = if !enabled {
-                            COL_HEADER_BG
-                        } else if hov {
-                            COL_INK_DARK
-                        } else {
-                            COL_CARD_BG
-                        };
-                        let fg = if !enabled {
-                            COL_TEXT_MUTED
-                        } else if hov {
-                            COL_CARD_BG
-                        } else {
-                            COL_TEXT_MAIN
-                        };
-                        painter.fill_rounded_rect(
-                            btn_r.x,
-                            btn_r.y,
-                            btn_r.w,
-                            btn_r.h,
-                            7.0,
-                            Rgba::rgb(bg),
-                        );
-                        painter.stroke_rounded_rect(
-                            btn_r.x,
-                            btn_r.y,
-                            btn_r.w,
-                            btn_r.h,
-                            7.0,
-                            Rgba::rgb(COL_BORDER),
-                            StrokeStyle::solid(1.0),
-                        );
-                        let (bx, by) = btn_r.center();
-                        painter.draw_text(
-                            sym,
-                            bx,
-                            by,
-                            TextStyle {
-                                size_px: 16.0,
-                                weight_bold: true,
-                                color: Rgba::rgb(fg),
-                                align: TextAlign::Center,
-                                baseline: TextBaseline::Middle,
-                            },
-                        );
-                    }
-
-                    let val_x = 0.5 * (dec.x + dec.w + inc.x);
-                    let val_y = dec.y + dec.h * 0.5;
-                    let val_str = format!("{cur} 发");
-                    draw_fitted_text(
-                        painter,
-                        &val_str,
-                        val_x,
-                        val_y,
-                        110.0,
-                        TextStyle {
-                            size_px: 14.0,
-                            weight_bold: true,
-                            color: Rgba::rgb(COL_TEXT_MAIN),
-                            align: TextAlign::Center,
-                            baseline: TextBaseline::Middle,
-                        },
-                    );
-                }
-                3 => self.draw_setting_pill(
-                    painter,
-                    settings_value_pill_rect(3),
-                    skin_text,
-                    self.session.use_skin(),
-                    self.hovered_hit == Some(UiHit::SettingsToggleSkin),
-                ),
-                4 => self.draw_setting_pill(
-                    painter,
-                    settings_value_pill_rect(4),
-                    nameplate_text,
-                    self.session.show_nameplates(),
-                    self.hovered_hit == Some(UiHit::SettingsToggleNameplates),
-                ),
-                _ => self.draw_setting_pill(
-                    painter,
-                    settings_value_pill_rect(5),
-                    probe_text,
-                    self.session.show_probes(),
-                    self.hovered_hit == Some(UiHit::SettingsToggleProbes),
-                ),
-            }
-        }
-
-        let res_hov = self.hovered_hit == Some(UiHit::DuelResumeMatch);
-        painter.fill_rounded_rect(
-            SETTINGS_RESUME_RECT.x,
-            SETTINGS_RESUME_RECT.y,
-            SETTINGS_RESUME_RECT.w,
-            SETTINGS_RESUME_RECT.h,
-            9.0,
-            Rgba::rgb(if res_hov { COL_INK_HOVER } else { COL_INK_DARK }),
-        );
-        let (rcx, rcy) = SETTINGS_RESUME_RECT.center();
-        draw_fitted_text(
-            painter,
-            "完成并返回对局 (Esc)",
-            rcx,
-            rcy,
-            SETTINGS_RESUME_RECT.w - 20.0,
-            TextStyle {
-                size_px: 13.8,
-                weight_bold: true,
-                color: Rgba::WHITE,
                 align: TextAlign::Center,
                 baseline: TextBaseline::Middle,
             },
@@ -2084,13 +6619,13 @@ impl ClientApp {
                 if hovered { 0x94A3B8 } else { COL_BORDER },
             )
         };
-        painter.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 7.5, Rgba::rgb(bg));
+        painter.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 7.0, Rgba::rgb(bg));
         painter.stroke_rounded_rect(
             rect.x,
             rect.y,
             rect.w,
             rect.h,
-            7.5,
+            7.0,
             Rgba::rgb(border),
             StrokeStyle::solid(if highlighted { 1.4 } else { 1.0 }),
         );
@@ -2100,9 +6635,9 @@ impl ClientApp {
             label,
             cx,
             cy,
-            rect.w - 16.0,
+            rect.w - 14.0,
             TextStyle {
-                size_px: 12.6,
+                size_px: 11.8,
                 weight_bold: true,
                 color: Rgba::rgb(fg),
                 align: TextAlign::Center,
@@ -2110,219 +6645,496 @@ impl ClientApp {
             },
         );
     }
+}
 
-    fn draw_tab_multi(&self, painter: &mut dyn Painter) {
-        let lines = [
-            "• 2～8 人自由编队（红/蓝/绿/金/紫/青/粉/碧 & 独立混战）与全友伤规则",
-            "• 在线 WebSocket 锁步联机大厅、一键复制房间邀请链接与断线令牌重连",
-            "• T0.5 入座回显 → 按在座顺序 SetTeams 回显核对 → StartMatch 开局状态机",
-            "• Master4399 / Sniper / Rusher / Trapper 联机 AI 房与外部 BotBridge 同房对战",
-        ];
-        self.draw_info_subpanel(
-            painter,
-            "2～8 人自由编队与在线联机大厅",
-            "完整多人编队构建器与联机大厅将在 T6.3 / T6.5 接通纯 Rust 前端",
-            &lines,
-            "当前 T6.2 阶段可前往「原版 1v1」畅玩单机挑战 Laika 与双人/三人同屏对战",
-        );
+// --- Shared Pure Drawing & Data Helpers ---
+
+#[allow(clippy::too_many_arguments)]
+fn draw_spawn_locator_pills(
+    painter: &mut dyn Painter,
+    viewport: Viewport,
+    snapshot: &RenderSnapshot,
+    player_names: &[String],
+    slots: Option<&[SlotRole]>,
+    laika: bool,
+    opacity: f32,
+    shake_backing: (f32, f32),
+) {
+    if matches!(snapshot.phase(), RoundPhase::Reset { .. }) || snapshot.tanks().is_empty() {
+        return;
     }
 
-    fn draw_tab_replay(&self, painter: &mut dyn Painter) {
-        let count = self.session.completed_replays().len();
-        let total_kb: usize = self
-            .session
-            .completed_replays()
-            .iter()
-            .map(Vec::len)
-            .sum::<usize>()
-            / 1024;
-        let recorded_summary = if count == 0 {
-            "• 本会话已自动录制回放：0 局（打完任意一局后自动生成 .ttrep v2 存入内存）".to_owned()
-        } else {
-            format!(
-                "• 本会话已自动录制回放：{count} 局（共 {} KB .ttrep v2 数据已在内存就绪）",
-                total_kb.max(1)
-            )
+    let stage_xf = viewport.stage_to_backing();
+    let origin = arena_origin(snapshot);
+    let arena_xf = arena_view(snapshot, origin);
+    let inv_stage = 1.0 / viewport.stage_scale.max(1e-4);
+    let shake_sx = shake_backing.0 * inv_stage;
+    let shake_sy = shake_backing.1 * inv_stage;
+
+    let font_size = 10.5_f32;
+    let pill_h = 16.0_f32;
+    let dot_r = 2.4_f32;
+    let pad_x = 5.5_f32;
+    let gap = 3.5_f32;
+
+    painter.set_transform(stage_xf);
+    for tank in snapshot.tanks().iter().filter(|t| t.alive) {
+        let arena_pt = Point::new(
+            tank.pose.position.x + origin.x,
+            tank.pose.position.y + origin.y,
+        );
+        let (sx, sy) = arena_xf.apply(arena_pt.x as f32, arena_pt.y as f32);
+        let tx = sx + shake_sx;
+        let ty = sy + shake_sy;
+
+        let raw_name = player_names
+            .get(tank.id)
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(if laika && tank.id == 1 {
+                "Laika AI"
+            } else {
+                "玩家"
+            });
+        let tag_text: Cow<'_, str> = match slots.and_then(|sl| sl.get(tank.id)) {
+            Some(SlotRole::Human(p_idx)) if !raw_name.starts_with('P') => {
+                Cow::Owned(format!("P{} {}", p_idx + 1, raw_name))
+            }
+            _ => Cow::Borrowed(raw_name),
         };
-        let lines_borrowed = [
-            recorded_summary.as_str(),
-            "• 百帧关键帧（每 100 tick）毫秒级拖拽跳帧、击杀红点刻度与 0.25x~4.0x 五档变速",
-            "• G 键任意时刻残局接管（其余存活坦克由实时 Laika AI 接手）与 Backspace 比特级退回",
-            "• 本地最近 100 局滚动保存、拖拽 .ttrep 文件导入导出与皮肤/音效 Mod 热切换",
-        ];
-        self.draw_info_subpanel(
-            painter,
-            ".ttrep v2 回放播放器与模组工坊",
-            "完整回放控制底栏、残局接管与 Mod 热切换将在 T6.6 接通纯 Rust 前端",
-            &lines_borrowed,
-            "底层 RoundRecorder 已实时运行，每局结算自动保存比特精确的 .ttrep v2 录像",
+
+        let tw = painter.measure_text(&tag_text, font_size, true).max(18.0);
+        let pill_w = pad_x * 2.0 + dot_r * 2.0 + gap + tw;
+        let offset_up =
+            (tank.tank_scale as f32 * 44.0 * arena_xf.a).max(12.0) + pill_h * 0.5 + 3.0;
+        let cx = tx.clamp(4.0 + pill_w * 0.5, STAGE_WIDTH - 4.0 - pill_w * 0.5);
+        let cy = (ty - offset_up).clamp(4.0 + pill_h * 0.5, ARENA_HEIGHT - 4.0 - pill_h * 0.5);
+        let px = cx - pill_w * 0.5;
+        let py = cy - pill_h * 0.5;
+
+        let accent = TankColors::player_for_snapshot(tank.id, snapshot, laika).turret;
+        painter.fill_rounded_rect(
+            px,
+            py + 1.2,
+            pill_w,
+            pill_h,
+            4.5,
+            Rgba::rgba(0x0F172A, 32).scale_alpha(opacity),
+        );
+        painter.fill_rounded_rect(
+            px,
+            py,
+            pill_w,
+            pill_h,
+            4.5,
+            Rgba::rgba(COL_CARD_BG, 238).scale_alpha(opacity),
+        );
+        painter.stroke_rounded_rect(
+            px,
+            py,
+            pill_w,
+            pill_h,
+            4.5,
+            Rgba::rgba(accent, 198).scale_alpha(opacity),
+            StrokeStyle::solid(1.1),
+        );
+        painter.fill_circle(
+            px + pad_x + dot_r,
+            cy,
+            dot_r,
+            Rgba::rgb(accent).scale_alpha(opacity),
+        );
+        painter.draw_text(
+            &tag_text,
+            px + pad_x + dot_r * 2.0 + gap,
+            cy,
+            TextStyle {
+                size_px: font_size,
+                weight_bold: true,
+                color: Rgba::rgb(COL_TEXT_MAIN).scale_alpha(opacity),
+                align: TextAlign::Left,
+                baseline: TextBaseline::Middle,
+            },
         );
     }
+    painter.set_transform(Affine2d::IDENTITY);
+}
 
-    fn draw_info_subpanel(
-        &self,
-        painter: &mut dyn Painter,
-        heading: &str,
-        badge_note: &str,
-        bullets: &[&str],
-        footer_note: &str,
-    ) {
-        painter.fill_rounded_rect(42.0, 96.0, 676.0, 306.0, 12.0, Rgba::rgb(COL_SUB_BG));
-        painter.stroke_rounded_rect(
-            42.0,
-            96.0,
-            676.0,
-            306.0,
-            12.0,
-            Rgba::rgb(COL_BORDER),
-            StrokeStyle::solid(1.2),
-        );
+fn snapshot_round_outcome(
+    snap: &RenderSnapshot,
+    names: &[String],
+    is_laika_1v1: bool,
+) -> Option<RoundOutcome> {
+    if !matches!(
+        snap.phase(),
+        RoundPhase::Frozen { .. } | RoundPhase::Reset { .. }
+    ) || snap.tanks().is_empty()
+    {
+        return None;
+    }
 
-        painter.fill_rounded_rect(68.0, 120.0, 74.0, 24.0, 6.0, Rgba::rgb(COL_RED_TINT));
-        painter.stroke_rounded_rect(
-            68.0,
-            120.0,
-            74.0,
-            24.0,
-            6.0,
-            Rgba::rgb(COL_RED_4399),
-            StrokeStyle::solid(1.0),
-        );
-        draw_fitted_text(
-            painter,
-            "路线图就绪",
-            105.0,
-            132.0,
-            64.0,
-            TextStyle {
-                size_px: 11.2,
-                weight_bold: true,
-                color: Rgba::rgb(COL_RED_4399),
-                align: TextAlign::Center,
-                baseline: TextBaseline::Middle,
-            },
-        );
-
-        draw_fitted_text(
-            painter,
-            heading,
-            154.0,
-            132.0,
-            540.0,
-            TextStyle {
-                size_px: 17.0,
-                weight_bold: true,
-                color: Rgba::rgb(COL_TEXT_MAIN),
-                align: TextAlign::Left,
-                baseline: TextBaseline::Middle,
-            },
-        );
-        draw_fitted_text(
-            painter,
-            badge_note,
-            68.0,
-            166.0,
-            624.0,
-            TextStyle {
-                size_px: 13.0,
-                weight_bold: true,
-                color: Rgba::rgb(COL_BLUE_HOVER),
-                align: TextAlign::Left,
-                baseline: TextBaseline::Middle,
-            },
-        );
-
-        for (i, line) in bullets.iter().enumerate() {
-            draw_fitted_text(
-                painter,
-                line,
-                68.0,
-                206.0 + (i as f32) * 34.0,
-                624.0,
-                TextStyle {
-                    size_px: 12.8,
-                    weight_bold: false,
-                    color: Rgba::rgb(COL_TEXT_SUB),
-                    align: TextAlign::Left,
-                    baseline: TextBaseline::Middle,
-                },
-            );
+    let has_teams =
+        snap.is_team_2v2() || snap.tanks().iter().any(|t| snap.team_of(t.id).is_some());
+    if has_teams {
+        let mut surviving_teams: Vec<u8> = snap
+            .tanks()
+            .iter()
+            .filter(|t| t.alive)
+            .filter_map(|t| snap.team_of(t.id))
+            .collect();
+        surviving_teams.sort_unstable();
+        surviving_teams.dedup();
+        if surviving_teams.len() == 1 {
+            let win_team = surviving_teams[0];
+            return Some(RoundOutcome::Winner {
+                label: format!("{} 获胜", team_cn_name(win_team)),
+                color_rgb: TankColors::for_team(win_team).turret,
+            });
         }
-
-        draw_fitted_text(
-            painter,
-            footer_note,
-            68.0,
-            368.0,
-            624.0,
-            TextStyle {
-                size_px: 12.0,
-                weight_bold: true,
-                color: Rgba::rgb(COL_TEXT_MUTED),
-                align: TextAlign::Left,
-                baseline: TextBaseline::Middle,
-            },
-        );
-
-        let go_hov = self.hovered_hit == Some(UiHit::SubPanelGoDuel);
-        painter.fill_rounded_rect(
-            SUBPANEL_PRIMARY_RECT.x,
-            SUBPANEL_PRIMARY_RECT.y,
-            SUBPANEL_PRIMARY_RECT.w,
-            SUBPANEL_PRIMARY_RECT.h,
-            9.0,
-            Rgba::rgb(if go_hov { COL_RED_HOVER } else { COL_RED_4399 }),
-        );
-        let (gx, gy) = SUBPANEL_PRIMARY_RECT.center();
-        draw_fitted_text(
-            painter,
-            "前往原版 1v1 开战",
-            gx,
-            gy,
-            SUBPANEL_PRIMARY_RECT.w - 20.0,
-            TextStyle {
-                size_px: 14.0,
-                weight_bold: true,
-                color: Rgba::WHITE,
-                align: TextAlign::Center,
-                baseline: TextBaseline::Middle,
-            },
-        );
-
-        let res_hov = self.hovered_hit == Some(UiHit::DuelResumeMatch);
-        painter.fill_rounded_rect(
-            SUBPANEL_RESUME_RECT.x,
-            SUBPANEL_RESUME_RECT.y,
-            SUBPANEL_RESUME_RECT.w,
-            SUBPANEL_RESUME_RECT.h,
-            9.0,
-            Rgba::rgb(if res_hov { COL_HEADER_BG } else { COL_CARD_BG }),
-        );
-        painter.stroke_rounded_rect(
-            SUBPANEL_RESUME_RECT.x,
-            SUBPANEL_RESUME_RECT.y,
-            SUBPANEL_RESUME_RECT.w,
-            SUBPANEL_RESUME_RECT.h,
-            9.0,
-            Rgba::rgb(COL_BORDER),
-            StrokeStyle::solid(1.3),
-        );
-        let (rx, ry) = SUBPANEL_RESUME_RECT.center();
-        draw_fitted_text(
-            painter,
-            "继续当前对局 (Esc)",
-            rx,
-            ry,
-            SUBPANEL_RESUME_RECT.w - 20.0,
-            TextStyle {
-                size_px: 13.5,
-                weight_bold: true,
-                color: Rgba::rgb(COL_INK_DARK),
-                align: TextAlign::Center,
-                baseline: TextBaseline::Middle,
-            },
-        );
+        return Some(RoundOutcome::Draw);
     }
+
+    let mut alive = snap.tanks().iter().filter(|t| t.alive);
+    let Some(winner) = alive.next() else {
+        return Some(RoundOutcome::Draw);
+    };
+    if alive.next().is_some() {
+        return Some(RoundOutcome::Draw);
+    }
+    let name = names
+        .get(winner.id)
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| format!("玩家 {}", winner.id + 1));
+    let color_rgb = TankColors::player_for_snapshot(winner.id, snap, is_laika_1v1).turret;
+    Some(RoundOutcome::Winner {
+        label: format!("{name} 获胜"),
+        color_rgb,
+    })
+}
+
+fn draw_primary_red_button(
+    painter: &mut dyn Painter,
+    rect: UiRect,
+    label: &str,
+    font_px: f32,
+    hovered: bool,
+) {
+    painter.fill_rounded_rect(
+        rect.x,
+        rect.y + 2.0,
+        rect.w,
+        rect.h,
+        10.0,
+        Rgba::rgba(COL_RED_4399, 55),
+    );
+    painter.fill_rounded_rect(
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        10.0,
+        Rgba::rgb(if hovered { COL_RED_HOVER } else { COL_RED_4399 }),
+    );
+    let (cx, cy) = rect.center();
+    draw_fitted_text(
+        painter,
+        label,
+        cx,
+        cy,
+        rect.w - 22.0,
+        TextStyle {
+            size_px: font_px,
+            weight_bold: true,
+            color: Rgba::WHITE,
+            align: TextAlign::Center,
+            baseline: TextBaseline::Middle,
+        },
+    );
+}
+
+fn draw_secondary_outline_button(
+    painter: &mut dyn Painter,
+    rect: UiRect,
+    label: &str,
+    font_px: f32,
+    hovered: bool,
+) {
+    painter.fill_rounded_rect(
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        8.5,
+        Rgba::rgb(if hovered { COL_HEADER_BG } else { COL_CARD_BG }),
+    );
+    painter.stroke_rounded_rect(
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        8.5,
+        Rgba::rgb(if hovered { COL_INK_DARK } else { 0x94A3B8 }),
+        StrokeStyle::solid(1.3),
+    );
+    let (cx, cy) = rect.center();
+    draw_fitted_text(
+        painter,
+        label,
+        cx,
+        cy,
+        rect.w - 16.0,
+        TextStyle {
+            size_px: font_px,
+            weight_bold: true,
+            color: Rgba::rgb(COL_INK_DARK),
+            align: TextAlign::Center,
+            baseline: TextBaseline::Middle,
+        },
+    );
+}
+
+fn draw_mini_stepper_btn(
+    painter: &mut dyn Painter,
+    rect: UiRect,
+    label: &str,
+    enabled: bool,
+    hovered: bool,
+) {
+    let bg = if !enabled {
+        COL_HEADER_BG
+    } else if hovered {
+        COL_INK_DARK
+    } else {
+        COL_CARD_BG
+    };
+    let fg = if !enabled {
+        COL_TEXT_MUTED
+    } else if hovered {
+        COL_CARD_BG
+    } else {
+        COL_TEXT_MAIN
+    };
+    painter.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 6.5, Rgba::rgb(bg));
+    painter.stroke_rounded_rect(
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        6.5,
+        Rgba::rgb(COL_BORDER),
+        StrokeStyle::solid(1.0),
+    );
+    let (cx, cy) = rect.center();
+    draw_fitted_text(
+        painter,
+        label,
+        cx,
+        cy,
+        rect.w - 6.0,
+        TextStyle {
+            size_px: 12.6,
+            weight_bold: true,
+            color: Rgba::rgb(fg),
+            align: TextAlign::Center,
+            baseline: TextBaseline::Middle,
+        },
+    );
+}
+
+fn draw_team_capsule(
+    painter: &mut dyn Painter,
+    rect: UiRect,
+    team: Option<u8>,
+    accent: u32,
+    hovered: bool,
+) {
+    let bg = if team.is_some() {
+        if hovered { 0xF1F5F9 } else { COL_SUB_BG }
+    } else if hovered {
+        COL_HEADER_BG
+    } else {
+        COL_CARD_BG
+    };
+    painter.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 6.5, Rgba::rgb(bg));
+    painter.stroke_rounded_rect(
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        6.5,
+        Rgba::rgb(if team.is_some() { accent } else { COL_BORDER }),
+        StrokeStyle::solid(if team.is_some() { 1.4 } else { 1.0 }),
+    );
+    painter.fill_circle(
+        rect.x + 12.0,
+        rect.y + rect.h * 0.5,
+        3.6,
+        Rgba::rgb(accent),
+    );
+    draw_fitted_text(
+        painter,
+        team_short_label(team),
+        rect.x + 21.0 + (rect.w - 27.0) * 0.5,
+        rect.y + rect.h * 0.5,
+        rect.w - 28.0,
+        TextStyle {
+            size_px: 11.6,
+            weight_bold: true,
+            color: Rgba::rgb(COL_TEXT_MAIN),
+            align: TextAlign::Center,
+            baseline: TextBaseline::Middle,
+        },
+    );
+}
+
+fn draw_settings_cell_frame(painter: &mut dyn Painter, col: usize, row: usize, title: &str) {
+    let r = settings_cell_rect(col, row);
+    painter.fill_rounded_rect(r.x, r.y, r.w, r.h, 8.0, Rgba::rgb(COL_SUB_BG));
+    painter.stroke_rounded_rect(
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        8.0,
+        Rgba::rgb(COL_BORDER_SOFT),
+        StrokeStyle::solid(1.0),
+    );
+    draw_fitted_text(
+        painter,
+        title,
+        r.x + 12.0,
+        r.y + r.h * 0.5,
+        162.0,
+        TextStyle {
+            size_px: 12.5,
+            weight_bold: true,
+            color: Rgba::rgb(COL_TEXT_MAIN),
+            align: TextAlign::Left,
+            baseline: TextBaseline::Middle,
+        },
+    );
+}
+
+fn draw_mod_pack_row(
+    painter: &mut dyn Painter,
+    rect: UiRect,
+    pack: &ModPackItem,
+    active: bool,
+    hovered: bool,
+) {
+    let bg = if active {
+        COL_RED_TINT
+    } else if hovered {
+        COL_BLUE_TINT
+    } else {
+        COL_SUB_BG
+    };
+    let border = if active {
+        COL_RED_4399
+    } else if hovered {
+        COL_BLUE_ACTION
+    } else {
+        COL_BORDER_SOFT
+    };
+    painter.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 8.0, Rgba::rgb(bg));
+    painter.stroke_rounded_rect(
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        8.0,
+        Rgba::rgb(border),
+        StrokeStyle::solid(if active { 1.5 } else { 1.0 }),
+    );
+    draw_fitted_text(
+        painter,
+        &pack.name,
+        rect.x + 12.0,
+        rect.y + 14.0,
+        rect.w - 72.0,
+        TextStyle {
+            size_px: 12.2,
+            weight_bold: true,
+            color: Rgba::rgb(COL_TEXT_MAIN),
+            align: TextAlign::Left,
+            baseline: TextBaseline::Middle,
+        },
+    );
+    let meta = if pack.builtin {
+        format!("官方内置 · {}", pack.id)
+    } else {
+        format!("作者: {} · {}", pack.author, pack.id)
+    };
+    draw_fitted_text(
+        painter,
+        &meta,
+        rect.x + 12.0,
+        rect.y + 30.0,
+        rect.w - 72.0,
+        TextStyle {
+            size_px: 10.4,
+            weight_bold: false,
+            color: Rgba::rgb(COL_TEXT_MUTED),
+            align: TextAlign::Left,
+            baseline: TextBaseline::Middle,
+        },
+    );
+    let tag = if active { "● 使用中" } else { "选用" };
+    draw_fitted_text(
+        painter,
+        tag,
+        rect.x + rect.w - 32.0,
+        rect.y + rect.h * 0.5,
+        52.0,
+        TextStyle {
+            size_px: 11.0,
+            weight_bold: true,
+            color: Rgba::rgb(if active { COL_RED_4399 } else { COL_BLUE_HOVER }),
+            align: TextAlign::Center,
+            baseline: TextBaseline::Middle,
+        },
+    );
+}
+
+const fn cycle_opt_team(cur: Option<u8>) -> Option<u8> {
+    match cur {
+        None => Some(0),
+        Some(t) if t < 7 => Some(t + 1),
+        Some(_) => None,
+    }
+}
+
+const fn extra_dom_key_bit(dom_code: &str) -> Option<u8> {
+    if eq_bytes(dom_code, "Backspace") {
+        Some(EXTRA_BIT_BACKSPACE)
+    } else if eq_bytes(dom_code, "KeyZ") {
+        Some(EXTRA_BIT_KEY_Z)
+    } else if eq_bytes(dom_code, "F11") {
+        Some(EXTRA_BIT_F11)
+    } else if eq_bytes(dom_code, "BracketLeft") {
+        Some(EXTRA_BIT_BRACKET_L)
+    } else if eq_bytes(dom_code, "BracketRight") {
+        Some(EXTRA_BIT_BRACKET_R)
+    } else {
+        None
+    }
+}
+
+const fn eq_bytes(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < ab.len() {
+        if ab[i] != bb[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 const fn format_pacing_setting(pacing: FramePacing) -> &'static str {
@@ -2333,6 +7145,131 @@ const fn format_pacing_setting(pacing: FramePacing) -> &'static str {
         FramePacing::Hz60 => "60 Hz 标准",
         FramePacing::Hz25 => "25 Hz 原生帧",
     }
+}
+
+const fn mouse_mode_id(mode: MouseMode) -> &'static str {
+    match mode {
+        MouseMode::Off => "off",
+        MouseMode::Classic => "classic",
+        MouseMode::New => "new",
+    }
+}
+
+fn mouse_mode_from_id(raw: &str) -> Option<MouseMode> {
+    match raw.trim() {
+        "off" | "Off" => Some(MouseMode::Off),
+        "classic" | "Classic" => Some(MouseMode::Classic),
+        "new" | "New" => Some(MouseMode::New),
+        _ => None,
+    }
+}
+
+const fn label_mode_id(mode: LabelMode) -> &'static str {
+    match mode {
+        LabelMode::FloatingTranslucent => "floating",
+        LabelMode::CompactNameOnly => "compact",
+        LabelMode::Hidden => "hidden",
+    }
+}
+
+fn label_mode_from_id(raw: &str) -> Option<LabelMode> {
+    match raw.trim() {
+        "floating" | "FloatingTranslucent" => Some(LabelMode::FloatingTranslucent),
+        "compact" | "CompactNameOnly" => Some(LabelMode::CompactNameOnly),
+        "hidden" | "Hidden" => Some(LabelMode::Hidden),
+        _ => None,
+    }
+}
+
+const fn bool_json(b: bool) -> &'static str {
+    if b {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+fn format_clean_f64(v: f64) -> String {
+    if !v.is_finite() {
+        "1.0".to_owned()
+    } else {
+        v.to_string()
+    }
+}
+
+fn sanitize_single_line(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| c != '\0' && c != '\r' && c != '\n')
+        .collect()
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+fn sanitize_filename_stem(raw: &str) -> String {
+    let out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        "tank_replay".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn build_invite_url(ws_url: &str, room_id: &str) -> String {
+    let clean_room = if room_id.is_empty() { "room1" } else { room_id };
+    let enc_room = percent_encode_query(clean_room);
+    if let Some(rest) = ws_url.strip_prefix("wss://") {
+        let host = rest.trim_end_matches('/');
+        format!("https://{host}/?tab=online&room={enc_room}")
+    } else if let Some(rest) = ws_url.strip_prefix("ws://") {
+        let host = rest.trim_end_matches('/');
+        format!("http://{host}/?tab=online&room={enc_room}")
+    } else {
+        format!("?tab=online&room={enc_room}")
+    }
+}
+
+fn percent_encode_query(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[usize::from(b >> 4)] as char);
+            out.push(HEX[usize::from(b & 0x0F)] as char);
+        }
+    }
+    out
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 fn draw_fitted_text(
@@ -2353,12 +7290,530 @@ fn draw_fitted_text(
     painter.draw_text(text, x, y, style);
 }
 
+// --- Zero-`serde` Handwritten JSON Deserializers (`/api/bots`, `/api/mods`, `/api/replays`, Preferences) ---
+
+struct JsonReader<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonReader<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn expect_byte(&mut self, expected: u8) -> Option<()> {
+        self.skip_ws();
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Option<u16> {
+        if self.pos + 4 > self.bytes.len() {
+            return None;
+        }
+        let mut val = 0u16;
+        for _ in 0..4 {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            let d = match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                b'A'..=b'F' => b - b'A' + 10,
+                _ => return None,
+            };
+            val = (val << 4) | u16::from(d);
+        }
+        Some(val)
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        self.expect_byte(b'"')?;
+        let mut raw = Vec::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            match b {
+                b'"' => return String::from_utf8(raw).ok(),
+                b'\\' => {
+                    let esc = *self.bytes.get(self.pos)?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' | b'\\' | b'/' => raw.push(esc),
+                        b'b' => raw.push(0x08),
+                        b'f' => raw.push(0x0C),
+                        b'n' => raw.push(b'\n'),
+                        b'r' => raw.push(b'\r'),
+                        b't' => raw.push(b'\t'),
+                        b'u' => {
+                            let u1 = self.parse_hex4()?;
+                            let ch = if (0xD800..=0xDBFF).contains(&u1) {
+                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                    return None;
+                                }
+                                self.pos += 2;
+                                let u2 = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&u2) {
+                                    return None;
+                                }
+                                let cp = 0x10000
+                                    + (((u32::from(u1) - 0xD800) << 10)
+                                        | (u32::from(u2) - 0xDC00));
+                                char::from_u32(cp)?
+                            } else {
+                                char::from_u32(u32::from(u1))?
+                            };
+                            let mut buf = [0u8; 4];
+                            raw.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        }
+                        _ => return None,
+                    }
+                }
+                other => raw.push(other),
+            }
+        }
+        None
+    }
+
+    fn parse_bool(&mut self) -> Option<bool> {
+        self.skip_ws();
+        let rem = &self.bytes[self.pos..];
+        if rem.starts_with(b"true") {
+            self.pos += 4;
+            Some(true)
+        } else if rem.starts_with(b"false") {
+            self.pos += 5;
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn parse_f64(&mut self) -> Option<f64> {
+        self.skip_ws();
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return None;
+        }
+        let slice = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        let parsed = slice.parse::<f64>().ok()?;
+        parsed.is_finite().then_some(parsed)
+    }
+
+    fn read_raw_value(&mut self) -> Option<&'a str> {
+        self.skip_ws();
+        let start = self.pos;
+        self.skip_value(0)?;
+        self.src.get(start..self.pos)
+    }
+
+    fn skip_value(&mut self, depth: u8) -> Option<()> {
+        if depth > 24 {
+            return None;
+        }
+        self.skip_ws();
+        match self.peek()? {
+            b'"' => {
+                let _ = self.parse_string()?;
+                Some(())
+            }
+            b't' | b'f' => {
+                let _ = self.parse_bool()?;
+                Some(())
+            }
+            b'n' => {
+                if self.bytes[self.pos..].starts_with(b"null") {
+                    self.pos += 4;
+                    Some(())
+                } else {
+                    None
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Some(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.peek()? {
+                        b',' => self.pos += 1,
+                        b']' => {
+                            self.pos += 1;
+                            return Some(());
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            b'{' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Some(());
+                }
+                loop {
+                    let _ = self.parse_string()?;
+                    self.expect_byte(b':')?;
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.peek()? {
+                        b',' => self.pos += 1,
+                        b'}' => {
+                            self.pos += 1;
+                            return Some(());
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            _ => {
+                let _ = self.parse_f64()?;
+                Some(())
+            }
+        }
+    }
+}
+
+fn parse_bot_entry_obj(cur: &mut JsonReader<'_>) -> Option<BotCatalogItem> {
+    cur.expect_byte(b'{')?;
+    cur.skip_ws();
+    if cur.peek() == Some(b'}') {
+        cur.pos += 1;
+        return None;
+    }
+    let mut kind_opt: Option<u8> = None;
+    let mut id = String::new();
+    let mut name = String::new();
+    let mut title = String::new();
+    let mut available = true;
+
+    loop {
+        let key = cur.parse_string()?;
+        cur.expect_byte(b':')?;
+        match key.as_str() {
+            "kind" => {
+                let v = cur.parse_f64()?;
+                if (0.0..=255.0).contains(&v) {
+                    kind_opt = Some(v.round() as u8);
+                }
+            }
+            "id" => id = cur.parse_string()?,
+            "name" => name = cur.parse_string()?,
+            "title" => title = cur.parse_string()?,
+            "description" | "desc" => {
+                let d = cur.parse_string()?;
+                if title.is_empty() {
+                    title = d;
+                }
+            }
+            "available" => available = cur.parse_bool()?,
+            _ => cur.skip_value(1)?,
+        }
+        cur.skip_ws();
+        match cur.peek()? {
+            b',' => cur.pos += 1,
+            b'}' => {
+                cur.pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    let kind = kind_opt?;
+    if name.is_empty() {
+        name.clone_from(&id);
+    }
+    if title.is_empty() {
+        title = "自定义 Bot".to_owned();
+    }
+    Some(BotCatalogItem {
+        kind,
+        id,
+        name,
+        title,
+        available,
+    })
+}
+
+fn parse_bots_array(cur: &mut JsonReader<'_>) -> Option<Vec<BotCatalogItem>> {
+    cur.expect_byte(b'[')?;
+    cur.skip_ws();
+    let mut out = Vec::new();
+    if cur.peek() == Some(b']') {
+        cur.pos += 1;
+        return Some(out);
+    }
+    loop {
+        if let Some(item) = parse_bot_entry_obj(cur) {
+            out.push(item);
+        }
+        cur.skip_ws();
+        match cur.peek()? {
+            b',' => cur.pos += 1,
+            b']' => {
+                cur.pos += 1;
+                return Some(out);
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn parse_bots_json(json: &str) -> Option<Vec<BotCatalogItem>> {
+    let mut cur = JsonReader::new(json);
+    cur.skip_ws();
+    if cur.peek() == Some(b'[') {
+        return parse_bots_array(&mut cur);
+    }
+    cur.expect_byte(b'{')?;
+    cur.skip_ws();
+    if cur.peek() == Some(b'}') {
+        return Some(Vec::new());
+    }
+    let mut bots = Vec::new();
+    loop {
+        let key = cur.parse_string()?;
+        cur.expect_byte(b':')?;
+        if key == "bots" {
+            bots = parse_bots_array(&mut cur)?;
+        } else {
+            cur.skip_value(1)?;
+        }
+        cur.skip_ws();
+        match cur.peek()? {
+            b',' => cur.pos += 1,
+            b'}' => return Some(bots),
+            _ => return None,
+        }
+    }
+}
+
+fn parse_mod_pack_array(cur: &mut JsonReader<'_>) -> Option<Vec<ModPackItem>> {
+    cur.expect_byte(b'[')?;
+    cur.skip_ws();
+    let mut out = Vec::new();
+    if cur.peek() == Some(b']') {
+        cur.pos += 1;
+        return Some(out);
+    }
+    loop {
+        cur.expect_byte(b'{')?;
+        cur.skip_ws();
+        let mut id = String::new();
+        let mut name = String::new();
+        let mut author = String::from("Community");
+        let mut base_url = String::new();
+        let mut builtin = false;
+        if cur.peek() != Some(b'}') {
+            loop {
+                let k = cur.parse_string()?;
+                cur.expect_byte(b':')?;
+                match k.as_str() {
+                    "id" => id = cur.parse_string()?,
+                    "name" => name = cur.parse_string()?,
+                    "author" => author = cur.parse_string()?,
+                    "base_url" | "baseUrl" => base_url = cur.parse_string()?,
+                    "builtin" => builtin = cur.parse_bool()?,
+                    _ => cur.skip_value(1)?,
+                }
+                cur.skip_ws();
+                match cur.peek()? {
+                    b',' => cur.pos += 1,
+                    b'}' => break,
+                    _ => return None,
+                }
+            }
+        }
+        cur.expect_byte(b'}')?;
+        if !id.is_empty() {
+            if name.is_empty() {
+                name.clone_from(&id);
+            }
+            out.push(ModPackItem {
+                id,
+                name,
+                author,
+                base_url,
+                builtin,
+            });
+        }
+        cur.skip_ws();
+        match cur.peek()? {
+            b',' => cur.pos += 1,
+            b']' => {
+                cur.pos += 1;
+                return Some(out);
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn parse_mods_json(
+    json: &str,
+) -> Option<(Vec<ModPackItem>, Vec<ModPackItem>, Vec<BotCatalogItem>)> {
+    let mut cur = JsonReader::new(json);
+    cur.expect_byte(b'{')?;
+    cur.skip_ws();
+    let mut skins = Vec::new();
+    let mut sounds = Vec::new();
+    let mut bots = Vec::new();
+    if cur.peek() == Some(b'}') {
+        return Some((skins, sounds, bots));
+    }
+    loop {
+        let key = cur.parse_string()?;
+        cur.expect_byte(b':')?;
+        match key.as_str() {
+            "skins" => skins = parse_mod_pack_array(&mut cur)?,
+            "sounds" => sounds = parse_mod_pack_array(&mut cur)?,
+            "bots" => bots = parse_bots_array(&mut cur)?,
+            _ => cur.skip_value(1)?,
+        }
+        cur.skip_ws();
+        match cur.peek()? {
+            b',' => cur.pos += 1,
+            b'}' => return Some((skins, sounds, bots)),
+            _ => return None,
+        }
+    }
+}
+
+fn parse_replays_array(cur: &mut JsonReader<'_>) -> Option<Vec<ServerReplayItem>> {
+    cur.expect_byte(b'[')?;
+    cur.skip_ws();
+    let mut out = Vec::new();
+    if cur.peek() == Some(b']') {
+        cur.pos += 1;
+        return Some(out);
+    }
+    loop {
+        cur.expect_byte(b'{')?;
+        cur.skip_ws();
+        let mut file = String::new();
+        let mut title = String::new();
+        let mut subtitle = String::new();
+        let mut url = String::new();
+        if cur.peek() != Some(b'}') {
+            loop {
+                let k = cur.parse_string()?;
+                cur.expect_byte(b':')?;
+                match k.as_str() {
+                    "file" | "filename" => file = cur.parse_string()?,
+                    "title" | "name" => title = cur.parse_string()?,
+                    "subtitle" => subtitle = cur.parse_string()?,
+                    "url" => url = cur.parse_string()?,
+                    _ => cur.skip_value(1)?,
+                }
+                cur.skip_ws();
+                match cur.peek()? {
+                    b',' => cur.pos += 1,
+                    b'}' => break,
+                    _ => return None,
+                }
+            }
+        }
+        cur.expect_byte(b'}')?;
+        if !url.is_empty() || !file.is_empty() {
+            if url.is_empty() {
+                url = format!("/replays/{file}");
+            }
+            if title.is_empty() {
+                title.clone_from(&file);
+            }
+            out.push(ServerReplayItem {
+                file,
+                title,
+                subtitle,
+                url,
+            });
+        }
+        cur.skip_ws();
+        match cur.peek()? {
+            b',' => cur.pos += 1,
+            b']' => {
+                cur.pos += 1;
+                return Some(out);
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn parse_replays_json(json: &str) -> Option<Vec<ServerReplayItem>> {
+    let mut cur = JsonReader::new(json);
+    cur.skip_ws();
+    if cur.peek() == Some(b'[') {
+        return parse_replays_array(&mut cur);
+    }
+    cur.expect_byte(b'{')?;
+    cur.skip_ws();
+    if cur.peek() == Some(b'}') {
+        return Some(Vec::new());
+    }
+    let mut items = Vec::new();
+    loop {
+        let key = cur.parse_string()?;
+        cur.expect_byte(b':')?;
+        if matches!(key.as_str(), "replays" | "items" | "entries") {
+            items = parse_replays_array(&mut cur)?;
+        } else {
+            cur.skip_value(1)?;
+        }
+        cur.skip_ws();
+        match cur.peek()? {
+            b',' => cur.pos += 1,
+            b'}' => return Some(items),
+            _ => return None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
     use super::*;
     use crate::painter::{BitmapRgba, GradientStop, LayerKey, PathCmd, SpriteId};
+    use crate::touch::JoystickMode;
+    use tank_core::{MazeOptions, TtrepReplay};
+    use tank_net::{ClientMsg, HostAction, LobbySeat, ServerMsg};
 
     #[derive(Default)]
     struct TestPainter {
@@ -2505,6 +7960,7 @@ mod tests {
         let mut app = ClientApp::new(0x4399, None);
         assert!(app.menu_open());
         assert_eq!(app.active_tab(), MenuTab::Duel);
+        assert_eq!(app.active_mode_name(), "local");
         assert!(app.session().menu_paused());
 
         // Digit keys 1..4 switch tabs while menu is open.
@@ -2548,7 +8004,6 @@ mod tests {
         app.start_selected_duel();
         assert!(!app.menu_open());
 
-        // Turn on Classic mouse control so any leaked click on the arena would fire a bullet!
         app.session_mut().mouse_mut().set_mode(MouseMode::Classic);
 
         let rail = RailGeometry::compute(vp);
@@ -2561,7 +8016,7 @@ mod tests {
             app.on_pointer_up(0);
         };
 
-        // Button 3 (index 3): Toggle Brawl
+        // Button 3: Toggle Brawl
         assert!(!app.session().brawl_enabled());
         click_rail(&mut app, 3);
         assert!(app.session().brawl_enabled());
@@ -2571,7 +8026,7 @@ mod tests {
             "clicking right rail brawl button must never fire a mouse shot"
         );
 
-        // Button 5 (index 5): Cycle Mouse Mode (Classic -> New -> Off -> Classic)
+        // Button 5: Cycle Mouse Mode (Classic -> New -> Off -> Classic)
         click_rail(&mut app, 5);
         assert_eq!(app.session().mouse().mode(), MouseMode::New);
         click_rail(&mut app, 5);
@@ -2581,20 +8036,19 @@ mod tests {
         app.session_mut().step_ticks_exact(1, vp);
         assert!(app.session().snapshot().bullets().is_empty());
 
-        // Button 2 (index 2): Restart Round
+        // Button 2: Restart Round
         let round_before = app.session().snapshot().round_number();
         click_rail(&mut app, 2);
         assert_eq!(app.session().snapshot().round_number(), round_before + 1);
         app.session_mut().step_ticks_exact(1, vp);
         assert!(app.session().snapshot().bullets().is_empty());
 
-        // Button 0 (index 0): Open & Close Menu
+        // Button 0: Open & Close Menu
         click_rail(&mut app, 0);
         assert!(app.menu_open());
         click_rail(&mut app, 0);
         assert!(!app.menu_open());
 
-        // Moving pointer back onto open arena with Classic mouse hides OS cursor.
         app.on_pointer_move(420.0, 300.0, true, vp);
         assert_eq!(app.desired_cursor(), PointerCursor::Hidden);
     }
@@ -2608,13 +8062,11 @@ mod tests {
 
         let p0_initial = app.session().snapshot().tanks()[0].pose;
 
-        // Hold KeyA (pure rotation, guaranteed never blocked by maze walls) and step 2 ticks.
         assert!(app.on_key_event("KeyA", true));
         app.session_mut().step_ticks_exact(2, vp);
         let p0_turned = app.session().snapshot().tanks()[0].pose;
         assert_ne!(p0_turned.angle_deg, p0_initial.angle_deg);
 
-        // While KeyA is still physically held, press Escape to open menu and Escape again to close.
         assert!(app.on_key_event("Escape", true));
         assert!(app.on_key_event("Escape", false));
         assert!(app.menu_open());
@@ -2623,7 +8075,6 @@ mod tests {
         assert!(app.on_key_event("Escape", false));
         assert!(!app.menu_open());
 
-        // Simulate OS key-repeat while KeyA remains physically depressed: tank must NOT ghost-turn!
         assert!(app.on_key_event("KeyA", true));
         app.session_mut().step_ticks_exact(4, vp);
         let p0_after_resume = app.session().snapshot().tanks()[0].pose;
@@ -2632,7 +8083,6 @@ mod tests {
             "held movement key across Esc open/close must stay blocked until physically released"
         );
 
-        // Once released and pressed fresh, movement resumes immediately.
         assert!(app.on_key_event("KeyA", false));
         assert!(app.on_key_event("KeyA", true));
         app.session_mut().step_ticks_exact(2, vp);
@@ -2643,7 +8093,7 @@ mod tests {
     }
 
     #[test]
-    fn render_frame_covers_all_tabs_and_spawn_locator_tags() {
+    fn render_frame_covers_all_tabs_and_never_renders_trail_switches() {
         let vp = Viewport::compute(1384.0, 960.0, 1.0, 1.0);
         let mut painter = TestPainter::new(1384, 960);
         let mut app = ClientApp::new(0x4399, None);
@@ -2654,8 +8104,15 @@ mod tests {
         }
         assert!(painter.texts.iter().any(|t| t == "开始对局 (Enter)"));
         assert!(painter.texts.iter().any(|t| t == "鼠标瞄准模式"));
+        // Strictly verify zero spectator trail UI strings exist anywhere in the 4 tabs!
+        assert!(
+            !painter
+                .texts
+                .iter()
+                .any(|t| t.contains("尾迹") || t.contains("轨迹")),
+            "spectator trails must NEVER appear anywhere in the UI"
+        );
 
-        // Close menu and disable constant nameplates to exercise 59-tick spawn locator pills.
         app.start_selected_duel();
         if app.session().show_nameplates() {
             app.session_mut().toggle_show_nameplates();
@@ -2663,5 +8120,335 @@ mod tests {
         painter.texts.clear();
         let _ = app.render_frame(&mut painter, vp, Some(16.0));
         assert!(painter.texts.iter().any(|t| t == "重开 (R)"));
+    }
+
+    #[test]
+    fn elite_and_community_bots_auto_emit_ws_connect_and_drive_t05_auto_room_plan() {
+        let vp = Viewport::compute(1280.0, 720.0, 1.0, 1.0);
+        let mut app = ClientApp::new(0x4399_1234, None);
+        app.set_default_ws_url("ws://127.0.0.1:18080");
+        app.set_bot_catalog_json(
+            r#"{"bots":[
+                {"kind":0,"id":"laika","name":"Laika","title":"原版 4399 AI","available":true},
+                {"kind":1,"id":"master","name":"Master4399","title":"全武器大师","available":true},
+                {"kind":10,"id":"omega","name":"OmegaBot","title":"社区冠军","available":true}
+            ]}"#,
+        );
+
+        // Click the Tab 1 AI opponent selector once (`Laika(0) -> Master4399(1)`) and start match.
+        let modal = ModalGeometry::compute(vp);
+        let click_modal = |app: &mut ClientApp, rect: UiRect| {
+            let (lx, ly) = rect.center();
+            app.on_pointer_down(
+                modal.card_css.x + lx * modal.scale,
+                modal.card_css.y + ly * modal.scale,
+                0,
+                vp,
+            );
+            app.on_pointer_up(0);
+        };
+
+        click_modal(&mut app, DUEL_AI_SELECTOR_RECT);
+        assert_eq!(app.duel_ai_kind, 1);
+        click_modal(&mut app, DUEL_START_RECT);
+
+        assert_eq!(app.active_mode_name(), "online_lobby");
+        let cmds = app.drain_host_commands();
+        assert!(
+            cmds.contains(&HostCommand::WsConnect {
+                ws_url: "ws://127.0.0.1:18080".to_owned()
+            }),
+            "starting against Master4399 (bot_kind=1) must emit HostCommand::WsConnect"
+        );
+
+        // Simulate WS open -> JoinRoom, then Welcome -> SetConfig + AddBot(1)!
+        app.on_ws_open();
+        let open_cmds = app.drain_host_commands();
+        let join_bin = open_cmds
+            .iter()
+            .find_map(|c| match c {
+                HostCommand::WsSendBinary(b) => Some(b.as_slice()),
+                _ => None,
+            })
+            .expect("JoinRoom frame");
+        match ClientMsg::decode(join_bin).expect("decode JoinRoom") {
+            ClientMsg::JoinRoom { room_id, role, .. } => {
+                assert!(room_id.starts_with("ai_"));
+                assert_eq!(role, SeatRole::Human);
+            }
+            other => panic!("expected JoinRoom, got {other:?}"),
+        }
+
+        let welcome = ServerMsg::Welcome {
+            client_id: 1,
+            reconnect_token: 42,
+            your_slot: Some(0),
+            is_host: true,
+            room_id: "ai_10000".to_owned(),
+            config: RoomConfig {
+                max_tanks: 2,
+                ..RoomConfig::default()
+            },
+            seats: vec![
+                LobbySeat {
+                    slot: 0,
+                    occupied: true,
+                    connected: true,
+                    role: SeatRole::Human,
+                    ready: false,
+                    name: "玩家1".to_owned(),
+                    team: None,
+                },
+                LobbySeat {
+                    slot: 1,
+                    occupied: false,
+                    connected: false,
+                    role: SeatRole::Human,
+                    ready: false,
+                    name: String::new(),
+                    team: None,
+                },
+            ],
+        };
+        app.on_ws_binary(&welcome.encode(), 1200.0);
+        let post_welcome = app.drain_host_commands();
+        let decoded_actions: Vec<ClientMsg> = post_welcome
+            .iter()
+            .filter_map(|c| match c {
+                HostCommand::WsSendBinary(b) => ClientMsg::decode(b).ok(),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            decoded_actions.iter().any(|m| matches!(
+                m,
+                ClientMsg::HostCommand(HostAction::AddBot { bot_kind: 1 })
+            )),
+            "T0.5 AutoRoomPlan must request AddBot {{ bot_kind: 1 }} after host Welcome"
+        );
+    }
+
+    #[test]
+    fn preferences_json_round_trips_all_settings_and_touch_layout_losslessly() {
+        let mut src = ClientApp::new(0x4399, None);
+        src.session_mut().set_max_bullets(8);
+        src.session_mut().set_crate_max(5);
+        src.session_mut().set_crate_interval_mult(0.5);
+        src.session_mut().set_use_smooth_collision(false);
+        src.set_pending_brawl(true);
+        src.set_pending_large_maze(true);
+        src.session_mut().mouse_mut().set_mode(MouseMode::New);
+        src.session_mut().set_pacing(FramePacing::Hz120);
+        src.set_all_label_modes(LabelMode::CompactNameOnly);
+        src.session_mut().set_audio_muted(true);
+        src.audio_volume = 0.40;
+        src.session_mut().set_use_skin(false);
+        src.session_mut().set_show_probes(true);
+        src.touch.set_pinned_visible(true);
+        src.touch.config_mut().mode = JoystickMode::Heading;
+        src.touch.config_mut().floating_joystick = false;
+        src.touch.config_mut().landscape.joy_x_pct = 21.5;
+        src.touch.config_mut().landscape.fire_scale = 1.25;
+        src.online_player_name = "四三九九高手".to_owned();
+        src.selected_skin_id = "neon_pack".to_owned();
+        src.selected_sound_id = "arcade_sfx".to_owned();
+
+        let exported = src.export_preferences_json();
+        assert!(exported.starts_with('{') && exported.ends_with('}'));
+
+        let mut dst = ClientApp::new(0x9999, None);
+        dst.apply_preferences_json(&exported);
+
+        assert_eq!(dst.session().max_bullets(), 8);
+        assert_eq!(dst.session().crate_max(), 5);
+        assert!((dst.session().crate_interval_mult() - 0.5).abs() < 1e-6);
+        assert!(!dst.session().use_smooth_collision());
+        assert!(dst.pending_brawl);
+        assert!(dst.pending_large_maze);
+        assert_eq!(dst.session().mouse().mode(), MouseMode::New);
+        assert_eq!(dst.session().pacing(), FramePacing::Hz120);
+        assert_eq!(dst.session().label_mode(), LabelMode::CompactNameOnly);
+        assert!(dst.session().audio_muted());
+        assert!((dst.audio_volume - 0.40).abs() < 1e-5);
+        assert!(!dst.session().use_skin());
+        assert!(dst.session().show_probes());
+        assert!(dst.touch.pinned_visible());
+        assert_eq!(dst.touch.config(), src.touch.config());
+        assert_eq!(dst.online_player_name, "四三九九高手");
+        assert_eq!(dst.selected_skin_id, "neon_pack");
+        assert_eq!(dst.selected_sound_id, "arcade_sfx");
+        assert_eq!(dst.export_preferences_json(), exported);
+    }
+
+    #[test]
+    fn ime_text_field_focus_returns_exact_css_box_and_shields_all_game_shortcuts() {
+        let vp = Viewport::compute(1280.0, 720.0, 1.0, 1.0);
+        let mut app = ClientApp::new(0x4399, None);
+        app.apply_url_online_params(true, Some("ws://10.0.0.2:18080"), Some("arena8"), None);
+        assert!(app.menu_open());
+        assert_eq!(app.active_tab(), MenuTab::Multi);
+        assert!(!app.has_active_text_field());
+
+        // Click Nickname input field (`field_id = 3`).
+        let modal = ModalGeometry::compute(vp);
+        let nick_css = modal.local_rect_to_css(LOBBY_FIELD_NAME_RECT);
+        let (cx, cy) = nick_css.center();
+        app.on_pointer_down(cx, cy, 0, vp);
+        app.on_pointer_up(0);
+
+        assert!(app.has_active_text_field());
+        let spec = app.ime_focus_spec(vp).expect("focused field spec");
+        assert_eq!(spec.field_id, FIELD_ID_NICKNAME);
+        assert!((spec.css_x - nick_css.x).abs() < 1e-3);
+        assert!((spec.css_y - nick_css.y).abs() < 1e-3);
+        assert!((spec.css_w - nick_css.w).abs() < 1e-3);
+        assert!((spec.css_h - nick_css.h).abs() < 1e-3);
+
+        // While focused, game/tab shortcuts (`Digit1`, `KeyR`, `KeyU`, `KeyL`, `Space`) must be shielded!
+        let muted_before = app.session().audio_muted();
+        let label_before = app.session().label_mode();
+        for code in ["Digit1", "KeyR", "KeyU", "KeyL", "KeyB", "Space"] {
+            assert!(
+                !app.on_key_event(code, true),
+                "key {code} must return false so HTML input receives keystrokes natively"
+            );
+            assert!(!app.on_key_event(code, false));
+        }
+        assert_eq!(app.active_tab(), MenuTab::Multi);
+        assert_eq!(app.session().audio_muted(), muted_before);
+        assert_eq!(app.session().label_mode(), label_before);
+
+        // Update CJK text via IME callback and commit with Enter.
+        app.on_ime_text_changed(FIELD_ID_NICKNAME, "坦克王", true);
+        // During CJK composition, even Enter is passed through to IME (`false`).
+        assert!(!app.on_key_event("Enter", true));
+        app.on_ime_text_changed(FIELD_ID_NICKNAME, "坦克王", false);
+        assert!(app.on_key_event("Enter", true));
+        assert!(app.on_key_event("Enter", false));
+
+        assert!(!app.has_active_text_field());
+        assert_eq!(app.online_player_name, "坦克王");
+        // Now Digit1 switches tabs normally again!
+        assert!(app.on_key_event("Digit1", true));
+        assert!(app.on_key_event("Digit1", false));
+        assert_eq!(app.active_tab(), MenuTab::Duel);
+    }
+
+    #[test]
+    fn load_replay_bytes_enters_replay_mode_and_supports_g_takeover_and_backspace_restore() {
+        let vp = Viewport::compute(1280.0, 720.0, 1.0, 1.0);
+        // Build a valid 40-tick 2-tank `.ttrep` v2 replay.
+        let rep = TtrepReplay {
+            seed: 0x4399_5555,
+            tank_count: 2,
+            fixed_maze: Some(MazeOptions {
+                width: 6,
+                height: 4,
+                open_dead_ends: false,
+            }),
+            max_bullets: 5,
+            use_smooth_collision: true,
+            crate_max: 3,
+            crate_interval_mult: 1.0,
+            names: vec!["红方".to_owned(), "蓝方".to_owned()],
+            total_ticks: 40,
+            inputs: vec![0b0_0001; 80],
+            initial_state: None,
+            tick_actions: Vec::new(),
+        };
+        let bytes = rep.encode().expect("encode ttrep");
+
+        let mut app = ClientApp::new(0x4399, None);
+        app.load_replay_bytes("测试回放", &bytes)
+            .expect("load replay bytes");
+        assert!(!app.menu_open());
+        assert_eq!(app.active_mode_name(), "replay");
+        assert_eq!(app.replay_tick_summary(), Some((0, 40, false)));
+
+        // Advance 10 ticks (400 ms) of normal playback.
+        let mut painter = TestPainter::new(1280, 720);
+        for _ in 0..10 {
+            let _ = app.render_frame(&mut painter, vp, Some(40.0));
+        }
+        assert_eq!(app.replay_tick_summary(), Some((10, 40, false)));
+        let origin_state_bytes = app
+            .replay_player
+            .as_ref()
+            .unwrap()
+            .battle()
+            .to_state_bytes();
+
+        // Press `G` to take over slot 0 and steer left + fire for 6 ticks.
+        assert!(app.on_key_event("KeyG", true));
+        assert!(app.on_key_event("KeyG", false));
+        assert_eq!(app.replay_tick_summary(), Some((10, 40, true)));
+
+        assert!(app.on_key_event("KeyA", true));
+        assert!(app.on_key_event("Space", true));
+        for _ in 0..6 {
+            let _ = app.render_frame(&mut painter, vp, Some(40.0));
+        }
+        assert!(app.on_key_event("KeyA", false));
+        assert!(app.on_key_event("Space", false));
+        assert_ne!(
+            app.replay_player.as_ref().unwrap().battle().to_state_bytes(),
+            origin_state_bytes,
+            "live Endgame Takeover must diverge from original replay timeline"
+        );
+
+        // Press `Backspace` to exit takeover and verify 100% bit-exact restoration to tick 10!
+        assert!(app.on_key_event("Backspace", true));
+        assert!(app.on_key_event("Backspace", false));
+        assert_eq!(app.replay_tick_summary(), Some((10, 40, false)));
+        assert_eq!(
+            app.replay_player.as_ref().unwrap().battle().to_state_bytes(),
+            origin_state_bytes,
+            "Backspace must restore Battle state at takeover_origin_tick bit-for-bit"
+        );
+    }
+
+    #[test]
+    fn blur_and_refocus_never_locks_out_wasd_or_space_gameplay_keys() {
+        let vp = Viewport::compute(1280.0, 720.0, 1.0, 1.0);
+        let mut app = ClientApp::new(0x4399_9999, None);
+        app.start_selected_duel();
+        assert!(!app.menu_open());
+
+        // Simulate browser tab blur (e.g. Alt-Tab / webview focus change).
+        app.on_blur_or_hidden();
+
+        let initial_pose = app.active_snapshot().tanks()[0].pose;
+        let initial_bullets = app.active_snapshot().tanks()[0].live_bullets;
+
+        // Immediately press KeyW + KeyD + Space without needing a separate focus event first.
+        assert!(app.on_key_event("KeyW", true));
+        assert!(app.on_key_event("KeyD", true));
+        assert!(app.on_key_event("Space", true));
+        assert!(app.on_key_event("Space", false));
+
+        let mut painter = TestPainter::new(1280, 720);
+        // Step tick 1 immediately to observe the freshly spawned bullet before any near-wall bounce self-kill.
+        let _ = app.render_frame(&mut painter, vp, Some(40.0));
+        let cues_tick1 = app.drain_sound_cues();
+        let fired_tick1 = app.active_snapshot().tanks()[0].live_bullets > initial_bullets
+            || !app.active_snapshot().bullets().is_empty()
+            || !cues_tick1.is_empty();
+        assert!(
+            fired_tick1,
+            "P1 tank must fire on Space after window blur"
+        );
+
+        for _ in 0..4 {
+            let _ = app.render_frame(&mut painter, vp, Some(40.0));
+        }
+
+        let after_tank = &app.active_snapshot().tanks()[0];
+        let moved_dist = (after_tank.pose.position.x - initial_pose.position.x)
+            .hypot(after_tank.pose.position.y - initial_pose.position.y);
+        let turned = (after_tank.pose.angle_deg - initial_pose.angle_deg).abs();
+        assert!(
+            moved_dist > 1.0 || turned > 1.0,
+            "P1 tank must respond to KeyW/KeyD after window blur, got dist={moved_dist}, turned={turned}"
+        );
     }
 }

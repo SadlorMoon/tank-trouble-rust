@@ -29,6 +29,8 @@ use wry::{WebContext, WebViewBuilder};
 
 const WINDOW_TITLE: &str = "坦克动荡 4399 — TankTrouble Desktop";
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:0";
+const DEFAULT_ENTRY_PATH: &str = "/";
+const PLAY_ENTRY_PATH: &str = "/play.html";
 const LAN_BIND_ADDR: &str = "0.0.0.0:8080";
 const DEFAULT_WIDTH: u32 = 1280;
 const DEFAULT_HEIGHT: u32 = 820;
@@ -53,6 +55,7 @@ const DESKTOP_INIT_SCRIPT: &str = r#"
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DesktopArgs {
     bind_addr: String,
+    entry_path: String,
     web_dir: Option<PathBuf>,
     width: u32,
     height: u32,
@@ -64,6 +67,7 @@ impl Default for DesktopArgs {
     fn default() -> Self {
         Self {
             bind_addr: DEFAULT_BIND_ADDR.to_string(),
+            entry_path: DEFAULT_ENTRY_PATH.to_string(),
             web_dir: None,
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
@@ -115,6 +119,8 @@ fn print_help() {
          OPTIONS:\n\
          \t--bind <addr>       HTTP & WebSocket bind address (default: {DEFAULT_BIND_ADDR})\n\
          \t--lan               Bind LAN address ({LAN_BIND_ADDR}) so friends can join\n\
+         \t--entry <path>      Initial web entry path to open (default: {DEFAULT_ENTRY_PATH})\n\
+         \t--play              Shortcut for --entry {PLAY_ENTRY_PATH} (pure-Rust WASM frontend)\n\
          \t--web-dir <path>    Path to web/ frontend directory (auto-detected if omitted)\n\
          \t--width <u32>       Initial window width in logical px (default: {DEFAULT_WIDTH})\n\
          \t--height <u32>      Initial window height in logical px (default: {DEFAULT_HEIGHT})\n\
@@ -134,6 +140,26 @@ fn parse_dimension(flag: &str, raw: &str, min_allowed: u32) -> Result<u32, Strin
     Ok(value)
 }
 
+fn normalize_entry_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--entry path cannot be empty".to_string());
+    }
+    if trimmed.contains("://")
+        || trimmed.starts_with("//")
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(format!("invalid --entry path: {trimmed}"));
+    }
+    let rest = trimmed.trim_start_matches('/');
+    if rest.is_empty() {
+        Ok(DEFAULT_ENTRY_PATH.to_string())
+    } else {
+        Ok(format!("/{rest}"))
+    }
+}
+
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<DesktopArgs>, String> {
     let mut parsed = DesktopArgs::default();
     let mut iter = args.into_iter();
@@ -148,6 +174,15 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<DesktopA
             }
             "--lan" => {
                 parsed.bind_addr = LAN_BIND_ADDR.to_string();
+            }
+            "--play" => {
+                parsed.entry_path = PLAY_ENTRY_PATH.to_string();
+            }
+            "--entry" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--entry requires a relative URL path".to_string())?;
+                parsed.entry_path = normalize_entry_path(&val)?;
             }
             "--web-dir" => {
                 let val = iter
@@ -444,7 +479,7 @@ fn main() {
     };
 
     let local_addr = server.local_addr();
-    let webview_url = webview_url_for(local_addr);
+    let webview_url = format!("{}{}", webview_url_for(local_addr), args.entry_path);
     let window_title = if local_addr.ip().is_unspecified() {
         format!("{WINDOW_TITLE} (LAN :{})", local_addr.port())
     } else {
@@ -576,6 +611,7 @@ mod tests {
     fn cli_args_parse_defaults_flags_and_errors() {
         let defaults = parse_args(Vec::<String>::new()).unwrap().unwrap();
         assert_eq!(defaults.bind_addr, DEFAULT_BIND_ADDR);
+        assert_eq!(defaults.entry_path, "/");
         assert_eq!(defaults.web_dir, None);
         assert_eq!(defaults.width, DEFAULT_WIDTH);
         assert_eq!(defaults.height, DEFAULT_HEIGHT);
@@ -687,5 +723,42 @@ mod tests {
             webview_url_for(SocketAddr::from((Ipv4Addr::LOCALHOST, 54321))),
             "http://127.0.0.1:54321"
         );
+    }
+
+    #[test]
+    fn cli_entry_and_play_flags_normalize_leading_slash() {
+        let default_args = parse_args(Vec::<String>::new()).unwrap().unwrap();
+        assert_eq!(default_args.entry_path, "/");
+
+        let play_args = parse_args(["--play".to_string()]).unwrap().unwrap();
+        assert_eq!(play_args.entry_path, "/play.html");
+
+        let bare_entry = parse_args(["--entry", "play.html"].into_iter().map(String::from))
+            .unwrap()
+            .unwrap();
+        assert_eq!(bare_entry.entry_path, "/play.html");
+
+        let slash_entry = parse_args(
+            ["--entry", "/play.html?autostart=1"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(slash_entry.entry_path, "/play.html?autostart=1");
+
+        let root_entry = parse_args(["--entry", "/"].into_iter().map(String::from))
+            .unwrap()
+            .unwrap();
+        assert_eq!(root_entry.entry_path, "/");
+
+        assert!(parse_args(["--entry".to_string()]).is_err());
+        assert!(parse_args(["--entry", ""].into_iter().map(String::from)).is_err());
+        assert!(parse_args(
+            ["--entry", "http://example.com"]
+                .into_iter()
+                .map(String::from)
+        )
+        .is_err());
     }
 }

@@ -2,9 +2,11 @@
 
 pub mod canvas2d_painter;
 pub mod play_shell;
+pub mod web_audio;
 
 pub use canvas2d_painter::WebCanvas2dPainter;
 pub use play_shell::boot_play_shell;
+pub use web_audio::WebAudioMixer;
 
 use std::sync::Once;
 

@@ -1,9 +1,13 @@
 //! Offline CLI headless PNG self-inspection tool (`TinySkiaPainter: Painter`).
 //!
-//! Renders four deterministic Pure-4399 inspection scenes to high-DPI PNG images using
+//! Renders eight deterministic Pure-4399 inspection scenes to high-DPI PNG images using
 //! `tiny-skia` and `ttf-parser`:
 //! - `busy` (default): T6.0 8-tank 4-team full VFX + HUD + overhead Chinese nameplates benchmark.
 //! - `menu`: Light-4399 4-Tab floating modal (`Tab 1: 原版 1v1`) + right 9-button quick rail + 1v1 stage.
+//! - `multi_8p`: `Tab 2: 多人/联机` 2-8P Free Team Builder with 8 multi-faction seats & AI personalities.
+//! - `settings`: `Tab 3: 对战设置` 2-column battle, audio, nameplate (`LabelMode`), and touch settings grid.
+//! - `replay_bar`: `.ttrep` v2 Replay mode with red kill markers, speed/slot pills, and `G` takeover bar.
+//! - `touch_mobile`: Mobile touch virtual analog joystick, fire button, safe-area rail, and layout editor.
 //! - `duel`: `1P vs Laika` mid-combat with Classic 4399 mouse crosshair & 60px-tethered scope circle.
 //! - `victory`: `1P vs Laika` `RoundPhase::Frozen` centered victory banner + bottom HUD score smoke.
 //!
@@ -11,7 +15,7 @@
 //!   cargo run -p tank_client --example render_png -- [options]
 //!
 //! Options:
-//!   --scene <kind>     Scene to render: busy | menu | duel | victory (default: busy)
+//!   --scene <kind>     Scene: busy | menu | multi_8p | settings | replay_bar | touch_mobile | duel | victory
 //!   --out <path>       Output PNG path (default: target/<scene>_scene_4399.png)
 //!   --width <u32>      Backing image width in pixels (default: 1384)
 //!   --height <u32>     Backing image height in pixels (default: 960)
@@ -34,9 +38,10 @@ use tank_client::painter::{
 };
 use tank_client::render::{arena_origin, arena_view};
 use tank_client::{
-    BusyBenchHarness, BusyFrameCounts, ClientApp, MouseMode, RawAssetPack,
+    BusyBenchHarness, BusyFrameCounts, ClientApp, DuelPreset, MatchSetup, MenuTab, MouseMode,
+    RawAssetPack, SlotRole,
 };
-use tank_core::{RenderSnapshot, RoundPhase};
+use tank_core::{MazeOptions, RenderSnapshot, RoundPhase, TtrepReplay};
 use tiny_skia::{
     BlendMode, Color, ColorU8, FillRule, FilterQuality, LineCap, LineJoin, LinearGradient, Mask,
     Paint, Path as SkiaPath, PathBuilder, Pixmap, PixmapPaint, Point, Rect, SpreadMode, Stroke,
@@ -48,6 +53,10 @@ enum SceneKind {
     #[default]
     Busy,
     Menu,
+    Multi8p,
+    Settings,
+    ReplayBar,
+    TouchMobile,
     Duel,
     Victory,
 }
@@ -57,10 +66,14 @@ impl SceneKind {
         match raw.trim().to_ascii_lowercase().as_str() {
             "busy" => Ok(Self::Busy),
             "menu" => Ok(Self::Menu),
+            "multi_8p" => Ok(Self::Multi8p),
+            "settings" => Ok(Self::Settings),
+            "replay_bar" => Ok(Self::ReplayBar),
+            "touch_mobile" => Ok(Self::TouchMobile),
             "duel" => Ok(Self::Duel),
             "victory" => Ok(Self::Victory),
             other => Err(format!(
-                "invalid --scene '{other}' (expected: busy | menu | duel | victory)"
+                "invalid --scene '{other}' (expected: busy | menu | multi_8p | settings | replay_bar | touch_mobile | duel | victory)"
             )),
         }
     }
@@ -69,6 +82,10 @@ impl SceneKind {
         match self {
             Self::Busy => "busy",
             Self::Menu => "menu",
+            Self::Multi8p => "multi_8p",
+            Self::Settings => "settings",
+            Self::ReplayBar => "replay_bar",
+            Self::TouchMobile => "touch_mobile",
             Self::Duel => "duel",
             Self::Victory => "victory",
         }
@@ -78,6 +95,10 @@ impl SceneKind {
         match self {
             Self::Busy => "target/busy_scene_4399.png",
             Self::Menu => "target/menu_scene_4399.png",
+            Self::Multi8p => "target/multi_8p_scene_4399.png",
+            Self::Settings => "target/settings_scene_4399.png",
+            Self::ReplayBar => "target/replay_bar_scene_4399.png",
+            Self::TouchMobile => "target/touch_mobile_scene_4399.png",
             Self::Duel => "target/duel_scene_4399.png",
             Self::Victory => "target/victory_scene_4399.png",
         }
@@ -97,7 +118,7 @@ struct CliArgs {
 
 fn print_usage() {
     eprintln!(
-        "Usage: render_png [--scene <busy|menu|duel|victory>] [--out <path>] [--width <u32>] [--height <u32>] [--ticks <u32>] [--alpha <f32>] [--skin-dir <path>] [--no-skin]"
+        "Usage: render_png [--scene <busy|menu|multi_8p|settings|replay_bar|touch_mobile|duel|victory>] [--out <path>] [--width <u32>] [--height <u32>] [--ticks <u32>] [--alpha <f32>] [--skin-dir <path>] [--no-skin]"
     );
 }
 
@@ -123,9 +144,9 @@ fn parse_cli_args() -> Result<CliArgs, String> {
                 std::process::exit(0);
             }
             "--scene" => {
-                let val = args
-                    .next()
-                    .ok_or("--scene requires one of: busy | menu | duel | victory")?;
+                let val = args.next().ok_or(
+                    "--scene requires one of: busy | menu | multi_8p | settings | replay_bar | touch_mobile | duel | victory",
+                )?;
                 scene = SceneKind::parse(&val)?;
             }
             "--out" => {
@@ -1278,7 +1299,159 @@ fn render_menu_scene(
     let mut app = ClientApp::new(0x4399, pack);
     let _ = app.render_frame(painter, viewport, None);
     let counts = app.render_frame(painter, viewport, None);
-    (app.session().snapshot().tick(), counts)
+    (app.active_snapshot().tick(), counts)
+}
+
+fn render_multi_8p_scene(
+    pack: Option<&RawAssetPack>,
+    painter: &mut TinySkiaPainter,
+    viewport: Viewport,
+    ticks: u32,
+) -> (u64, BusyFrameCounts) {
+    let mut app = ClientApp::new(0x4399, pack);
+    let setup_8p = MatchSetup {
+        preset: DuelPreset::VsLaika,
+        slots: vec![
+            SlotRole::Human(0),
+            SlotRole::Laika,
+            SlotRole::Human(1),
+            SlotRole::Laika,
+            SlotRole::Laika,
+            SlotRole::Laika,
+            SlotRole::Laika,
+            SlotRole::Laika,
+        ],
+        player_names: (1..=8).map(|i| format!("选手 {i}")).collect(),
+        teams: vec![
+            Some(0),
+            Some(0),
+            Some(1),
+            Some(1),
+            Some(2),
+            Some(2),
+            Some(3),
+            None,
+        ],
+        brawl: true,
+        large_maze: true,
+        max_bullets: 6,
+        crate_max: 5,
+        crate_interval_mult: 0.5,
+        use_smooth_collision: true,
+        seed: 0x4399_8888,
+    };
+    app.session_mut().start_match(setup_8p);
+    app.set_menu_open(false);
+    app.session_mut().step_ticks_exact(ticks.min(45), viewport);
+    app.configure_multi_8p_preview();
+
+    let _ = app.render_frame(painter, viewport, None);
+    let counts = app.render_frame(painter, viewport, None);
+    (app.active_snapshot().tick(), counts)
+}
+
+fn render_settings_scene(
+    pack: Option<&RawAssetPack>,
+    painter: &mut TinySkiaPainter,
+    viewport: Viewport,
+) -> (u64, BusyFrameCounts) {
+    let mut app = ClientApp::new(0x4399, pack);
+    app.session_mut().mouse_mut().set_mode(MouseMode::Classic);
+    app.set_active_tab(MenuTab::Settings);
+    app.set_menu_open(true);
+    let _ = app.render_frame(painter, viewport, None);
+    let counts = app.render_frame(painter, viewport, None);
+    (app.active_snapshot().tick(), counts)
+}
+
+fn render_replay_bar_scene(
+    pack: Option<&RawAssetPack>,
+    painter: &mut TinySkiaPainter,
+    viewport: Viewport,
+    ticks: u32,
+) -> (u64, BusyFrameCounts) {
+    let mut app = ClientApp::new(0x4399, pack);
+    app.start_selected_duel();
+    app.session_mut().mouse_mut().set_mode(MouseMode::Classic);
+
+    for step in 0..800u32 {
+        if app.session().battle().round_number() >= 2 {
+            break;
+        }
+        let phase = app.session().snapshot().phase();
+        if matches!(phase, RoundPhase::Playing) {
+            if let Some(laika) = app.session().snapshot().tanks().get(1).filter(|t| t.alive) {
+                let (cx, cy) = world_to_css(
+                    viewport,
+                    app.session().snapshot(),
+                    laika.pose.position.x,
+                    laika.pose.position.y,
+                );
+                app.on_pointer_move(cx, cy, true, viewport);
+            }
+            if step < 400 && step % 32 == 0 {
+                for code in ["Digit0", "Digit5", "Space"] {
+                    let _ = app.on_key_event(code, true);
+                    let _ = app.on_key_event(code, false);
+                }
+            }
+        }
+        app.session_mut().step_ticks_exact(1, viewport);
+    }
+
+    let raw_bytes = app
+        .session()
+        .completed_replays()
+        .first()
+        .cloned()
+        .unwrap_or_else(|| {
+            TtrepReplay {
+                seed: 0x4399,
+                tank_count: 2,
+                fixed_maze: Some(MazeOptions {
+                    width: 8,
+                    height: 5,
+                    open_dead_ends: false,
+                }),
+                max_bullets: 5,
+                use_smooth_collision: true,
+                crate_max: 3,
+                crate_interval_mult: 1.0,
+                names: vec!["玩家 1".to_owned(), "Laika AI".to_owned()],
+                total_ticks: 120,
+                inputs: vec![0b1_0001; 240],
+                initial_state: None,
+                tick_actions: Vec::new(),
+            }
+            .encode()
+            .expect("encode fallback replay")
+        });
+
+    let _ = app.load_replay_bytes("单机挑战 Laika 回放", &raw_bytes);
+    let target_steps = ticks.clamp(12, 90);
+    for _ in 0..target_steps {
+        let _ = app.render_frame(painter, viewport, Some(40.0));
+    }
+    let counts = app.render_frame(painter, viewport, None);
+    (app.active_snapshot().tick(), counts)
+}
+
+fn render_touch_mobile_scene(
+    pack: Option<&RawAssetPack>,
+    painter: &mut TinySkiaPainter,
+    viewport: Viewport,
+    ticks: u32,
+) -> (u64, BusyFrameCounts) {
+    let mut app = ClientApp::new(0x4399, pack);
+    app.start_selected_duel();
+    app.set_coarse_pointer_device(true);
+    app.set_safe_area_insets(0.0, 20.0, 10.0, 20.0);
+    app.session_mut().step_ticks_exact(ticks.min(50), viewport);
+    app.open_touch_editor_preview();
+
+    let _ = app.render_frame(painter, viewport, None);
+    let counts = app.render_frame(painter, viewport, None);
+    (app.active_snapshot().tick(), counts)
 }
 
 fn render_duel_scene(
@@ -1418,6 +1591,16 @@ fn main() -> Result<(), String> {
             render_busy_scene(pack.as_ref(), &mut painter, viewport, args.ticks, args.alpha)
         }
         SceneKind::Menu => render_menu_scene(pack.as_ref(), &mut painter, viewport),
+        SceneKind::Multi8p => {
+            render_multi_8p_scene(pack.as_ref(), &mut painter, viewport, args.ticks)
+        }
+        SceneKind::Settings => render_settings_scene(pack.as_ref(), &mut painter, viewport),
+        SceneKind::ReplayBar => {
+            render_replay_bar_scene(pack.as_ref(), &mut painter, viewport, args.ticks)
+        }
+        SceneKind::TouchMobile => {
+            render_touch_mobile_scene(pack.as_ref(), &mut painter, viewport, args.ticks)
+        }
         SceneKind::Duel => {
             render_duel_scene(pack.as_ref(), &mut painter, viewport, args.ticks, args.alpha)
         }

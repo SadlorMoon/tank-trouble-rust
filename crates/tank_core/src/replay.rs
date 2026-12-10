@@ -64,18 +64,15 @@ const MAX_REPLAY_TICKS: u32 = 1_000_000;
 const MAX_INITIAL_STATE_BYTES: usize = 256 * 1024;
 const MAX_TICK_ACTIONS: usize = 200_000;
 
-/// 规范化队内短消息：替换 `\r` / `\n` / `\0` 为空格并首尾裁剪；按字符数 `<= 64` 与 UTF-8 字节数 `<= 256` 截断。
+/// 规范化队内短消息：替换控制字符与换行为空格并首尾裁剪；按字符数 `<= 64` 与 UTF-8 字节数 `<= 256` 截断。
 pub fn sanitize_team_msg(raw: &str) -> Option<String> {
-    let trimmed_raw = raw.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    let trimmed_raw = raw.trim_matches(|c: char| c.is_control() || c.is_whitespace());
     if trimmed_raw.is_empty() {
         return None;
     }
     let mut out = String::with_capacity(trimmed_raw.len().min(MAX_TEAM_MSG_BYTES));
     for raw_ch in trimmed_raw.chars().take(MAX_TEAM_MSG_CHARS) {
-        let ch = match raw_ch {
-            '\r' | '\n' | '\0' => ' ',
-            other => other,
-        };
+        let ch = if raw_ch.is_control() { ' ' } else { raw_ch };
         if out.len() + ch.len_utf8() > MAX_TEAM_MSG_BYTES {
             break;
         }

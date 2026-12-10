@@ -1,0 +1,1654 @@
+//! Pure-Rust 4399 light-aesthetic Spectator & Battle HUD overlay (`Painter`-based).
+//!
+//! Provides:
+//! - [`LabelMode`] 3-state overhead label toggle (`FloatingTranslucent` / `CompactNameOnly` / `Hidden`)
+//! - Authoritative [`SimEvent::Kill`]-driven top-right sliding & fading Kill Feed (max 4 cards, `3500 ms`,
+//!   aligned strictly left of `right_rail_left_css - 10.0` so it never overlaps the 9-button rail)
+//! - Anti-obstruction overhead nameplates with explicit team prefix (`RenderSnapshot::team_of` only),
+//!   local human `★` marker, weapon/shield/El Toro badges, mini ammo pips, 2nd-line Chinese AI thoughts,
+//!   top-edge auto flip-down, deterministic overlap push-apart, and close-combat / projectile proximity auto-fade.
+
+use std::collections::VecDeque;
+
+use tank_core::{
+    EquipmentSnapshot, KillWeapon, Point, RenderSnapshot, RoundPhase, SimEvent, TankId, WeaponKind,
+};
+
+use crate::interpolate::RenderFrame;
+use crate::painter::{
+    Affine2d, Painter, Rgba, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
+    ARENA_HEIGHT, STAGE_HEIGHT, STAGE_WIDTH,
+};
+use crate::render::{arena_view, TankColors};
+
+pub const MAX_KILL_FEED_ENTRIES: usize = 4;
+pub const KILL_FEED_DURATION_MS: f64 = 3500.0;
+
+const KILL_FEED_SLIDE_IN_MS: f64 = 180.0;
+const KILL_FEED_FADE_OUT_MS: f64 = 650.0;
+const MAX_THOUGHT_CHARS: usize = 26;
+
+const LABEL_MARGIN: f32 = 4.0;
+const LABEL_GAP_X: f32 = 2.5;
+const LABEL_GAP_Y: f32 = 3.0;
+const LABEL_EPS: f32 = 0.01;
+
+/// Three-state overhead tank nameplate display mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LabelMode {
+    /// Translucent floating pill with name, weapon/equipment tags, mini ammo pips, and live AI thought.
+    #[default]
+    FloatingTranslucent,
+    /// Compact single-line pill showing only team dot, human star, explicit team tag, and player name.
+    CompactNameOnly,
+    /// Hides all overhead tank nameplates.
+    Hidden,
+}
+
+impl LabelMode {
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::FloatingTranslucent => Self::CompactNameOnly,
+            Self::CompactNameOnly => Self::Hidden,
+            Self::Hidden => Self::FloatingTranslucent,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FloatingTranslucent => "透标(武器+AI想法)",
+            Self::CompactNameOnly => "精简(仅名字)",
+            Self::Hidden => "隐藏",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::FloatingTranslucent => "名牌:透标",
+            Self::CompactNameOnly => "名牌:精简",
+            Self::Hidden => "名牌:隐藏",
+        }
+    }
+}
+
+/// Stage-space bounding box of an overhead tank nameplate used for overlap push-apart and proximity fade.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LabelRect {
+    pub id: TankId,
+    pub x0: f32,
+    pub y0: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl LabelRect {
+    #[inline]
+    pub fn x1(self) -> f32 {
+        self.x0 + self.w
+    }
+
+    #[inline]
+    pub fn y1(self) -> f32 {
+        self.y0 + self.h
+    }
+}
+
+/// Authoritative kill-feed entry populated from [`SimEvent::Kill`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct KillFeedEntry {
+    pub killer_id: TankId,
+    pub killer_name: String,
+    pub killer_rgb: u32,
+    pub victim_id: TankId,
+    pub victim_name: String,
+    pub victim_rgb: u32,
+    pub weapon: KillWeapon,
+    pub weapon_label: &'static str,
+    pub is_self: bool,
+    pub elapsed_ms: f64,
+}
+
+/// Light-4399 spectator & combat HUD state machine.
+#[derive(Clone, Debug)]
+pub struct SpectatorHud {
+    pub label_mode: LabelMode,
+    thoughts: Vec<Option<String>>,
+    kill_feed: VecDeque<KillFeedEntry>,
+}
+
+impl Default for SpectatorHud {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpectatorHud {
+    pub fn new() -> Self {
+        Self {
+            label_mode: LabelMode::FloatingTranslucent,
+            thoughts: Vec::new(),
+            kill_feed: VecDeque::with_capacity(MAX_KILL_FEED_ENTRIES + 1),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.clear_kill_feed();
+        self.clear_thoughts();
+    }
+
+    pub fn clear_kill_feed(&mut self) {
+        self.kill_feed.clear();
+    }
+
+    pub fn clear_thoughts(&mut self) {
+        for slot in &mut self.thoughts {
+            *slot = None;
+        }
+    }
+
+    pub fn cycle_label_mode(&mut self) -> LabelMode {
+        self.label_mode = self.label_mode.cycle();
+        self.label_mode
+    }
+
+    pub fn set_thought(&mut self, slot: usize, thought: Option<String>) {
+        if slot >= 64 {
+            return;
+        }
+        if self.thoughts.len() <= slot {
+            self.thoughts.resize(slot + 1, None);
+        }
+        self.thoughts[slot] = thought.and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(truncate_chars(trimmed, MAX_THOUGHT_CHARS))
+            }
+        });
+    }
+
+    pub fn thought(&self, slot: usize) -> Option<&str> {
+        self.thoughts.get(slot).and_then(Option::as_deref)
+    }
+
+    pub fn kill_feed(&self) -> &VecDeque<KillFeedEntry> {
+        &self.kill_feed
+    }
+
+    /// Advances millisecond timers for kill-feed slide-in and fade-out, expiring entries at `3500 ms`.
+    pub fn advance_time_ms(&mut self, dt_ms: f64) {
+        if !dt_ms.is_finite() || dt_ms <= 0.0 {
+            return;
+        }
+        for entry in &mut self.kill_feed {
+            entry.elapsed_ms += dt_ms;
+        }
+        while self
+            .kill_feed
+            .front()
+            .is_some_and(|e| e.elapsed_ms >= KILL_FEED_DURATION_MS)
+        {
+            self.kill_feed.pop_front();
+        }
+    }
+
+    /// Consumes authoritative [`SimEvent::Kill`] items into the top-right kill feed.
+    pub fn observe_tick(
+        &mut self,
+        _prev: Option<&RenderSnapshot>,
+        curr: &RenderSnapshot,
+        events: &[SimEvent],
+        player_names: &[String],
+        is_laika_1v1: bool,
+    ) {
+        let count = curr.tanks().len();
+
+        for &ev in events {
+            if let SimEvent::Kill {
+                owner,
+                victim,
+                weapon,
+            } = ev
+            {
+                let is_self = owner == victim;
+                let killer_name = resolve_tank_name(owner, count, player_names, is_laika_1v1);
+                let victim_name = resolve_tank_name(victim, count, player_names, is_laika_1v1);
+                let killer_rgb =
+                    TankColors::player_for_snapshot(owner, curr, is_laika_1v1).turret;
+                let victim_rgb =
+                    TankColors::player_for_snapshot(victim, curr, is_laika_1v1).turret;
+                let (weapon_label, _, _, _) = kill_weapon_badge_palette(weapon, is_self);
+
+                while self.kill_feed.len() >= MAX_KILL_FEED_ENTRIES {
+                    self.kill_feed.pop_front();
+                }
+                self.kill_feed.push_back(KillFeedEntry {
+                    killer_id: owner,
+                    killer_name,
+                    killer_rgb,
+                    victim_id: victim,
+                    victim_name,
+                    victim_rgb,
+                    weapon,
+                    weapon_label,
+                    is_self,
+                    elapsed_ms: 0.0,
+                });
+            }
+        }
+    }
+
+    /// Draws overhead tank nameplates with explicit team tags, human `★`, weapon/shield/El Toro badges,
+    /// mini ammo pips, 2nd-line AI thoughts, top-edge auto flip, overlap push-apart, and combat auto-fade.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_overhead_labels(
+        &self,
+        painter: &mut dyn Painter,
+        viewport: Viewport,
+        shake_backing: (f32, f32),
+        frame: RenderFrame<'_>,
+        origin: Point,
+        player_names: &[String],
+        human_slot_mask: u16,
+        max_bullets: usize,
+        is_laika_1v1: bool,
+    ) {
+        let mode = self.label_mode;
+        let snapshot = frame.snapshot;
+        if mode == LabelMode::Hidden
+            || matches!(snapshot.phase(), RoundPhase::Reset { .. })
+            || snapshot.tanks().is_empty()
+        {
+            return;
+        }
+
+        struct PreparedLabel<'a> {
+            rect: LabelRect,
+            tank_pos: Point,
+            header: String,
+            thought: Option<&'a str>,
+            weapon: WeaponKind,
+            live_bullets: usize,
+            mines_left: u32,
+            pips_w: f32,
+            is_human: bool,
+            accent: u32,
+        }
+
+        let count = snapshot.tanks().len();
+        let stage_xf = viewport.stage_to_backing();
+        let arena_xf = arena_view(snapshot, origin);
+        let shaken_stage_xf = stage_xf.post_translate(shake_backing.0, shake_backing.1);
+        let cell_stage = (snapshot.scale() as f32 * arena_xf.a).max(16.0);
+        let bullet_cap = max_bullets.clamp(1, 10);
+
+        let compact_crowd = count >= 7;
+        let header_size = if compact_crowd { 7.6_f32 } else { 8.4_f32 };
+        let thought_size = if compact_crowd { 6.8_f32 } else { 7.4_f32 };
+        let pad_x = if compact_crowd { 3.2_f32 } else { 3.8_f32 };
+        let dot_r = if compact_crowd { 1.85_f32 } else { 2.1_f32 };
+        let dot_gap = if compact_crowd { 2.6_f32 } else { 3.0_f32 };
+        let pip_gap = if compact_crowd { 3.2_f32 } else { 4.0_f32 };
+        let pip_r = if compact_crowd { 1.35_f32 } else { 1.55_f32 };
+        let pip_step = if compact_crowd { 3.5_f32 } else { 4.1_f32 };
+        let show_rich = mode == LabelMode::FloatingTranslucent;
+
+        let mut prepared: Vec<PreparedLabel<'_>> = Vec::with_capacity(count);
+        for tank in snapshot.tanks().iter().filter(|t| t.alive) {
+            let pose = frame.tank_pose(tank.id, tank.pose);
+            let (sx, sy) = arena_xf.apply(
+                (pose.position.x + origin.x) as f32,
+                (pose.position.y + origin.y) as f32,
+            );
+            let is_human = tank.id < 16 && (human_slot_mask & (1u16 << tank.id)) != 0;
+            let base_name = resolve_tank_name(tank.id, count, player_names, is_laika_1v1);
+            let team_prefix = snapshot.team_of(tank.id).map_or("", explicit_team_prefix);
+
+            let mut header = String::with_capacity(base_name.len() + 20);
+            if is_human {
+                header.push('★');
+            }
+            header.push_str(team_prefix);
+            header.push_str(&base_name);
+
+            if show_rich {
+                let wtag = weapon_cn_short(tank.weapon);
+                let eq_tag = equipment_short_badge(snapshot, tank.id);
+                if !wtag.is_empty() || eq_tag.is_some() {
+                    header.push(' ');
+                    header.push('[');
+                    header.push_str(wtag);
+                    if let Some(eq) = eq_tag {
+                        if !wtag.is_empty() {
+                            header.push('·');
+                        }
+                        header.push_str(&eq);
+                    }
+                    header.push(']');
+                }
+            }
+
+            let thought = if show_rich {
+                self.thought(tank.id).filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+
+            let header_w = painter.measure_text(&header, header_size, true).max(12.0);
+            let thought_w = thought.map_or(0.0, |th| {
+                painter.measure_text(th, thought_size, false).max(8.0)
+            });
+            let pips_w = if show_rich {
+                overhead_pips_width(tank.weapon, bullet_cap, pip_r, pip_step)
+            } else {
+                0.0
+            };
+            let top_row_w = dot_r * 2.0
+                + dot_gap
+                + header_w
+                + if pips_w > 0.0 { pip_gap + pips_w } else { 0.0 };
+            let pill_w = top_row_w.max(thought_w) + pad_x * 2.0;
+            let pill_h = if thought.is_some() {
+                if compact_crowd {
+                    18.4_f32
+                } else {
+                    20.2_f32
+                }
+            } else if compact_crowd {
+                11.2_f32
+            } else {
+                12.4_f32
+            };
+
+            let x0 = (sx - pill_w * 0.5)
+                .clamp(LABEL_MARGIN, (STAGE_WIDTH - pill_w - LABEL_MARGIN).max(LABEL_MARGIN));
+            let y0 = overhead_label_anchor_y(sy, cell_stage, pill_h);
+            let accent = TankColors::player_for_snapshot(tank.id, snapshot, is_laika_1v1).turret;
+
+            prepared.push(PreparedLabel {
+                rect: LabelRect {
+                    id: tank.id,
+                    x0,
+                    y0,
+                    w: pill_w,
+                    h: pill_h,
+                },
+                tank_pos: pose.position,
+                header,
+                thought,
+                weapon: tank.weapon,
+                live_bullets: tank.live_bullets,
+                mines_left: tank.mines_left,
+                pips_w,
+                is_human,
+                accent,
+            });
+        }
+
+        let mut rects: Vec<LabelRect> = prepared.iter().map(|p| p.rect).collect();
+        resolve_overhead_label_overlaps(
+            &mut rects,
+            LABEL_MARGIN,
+            STAGE_WIDTH - LABEL_MARGIN,
+            LABEL_MARGIN,
+            ARENA_HEIGHT - LABEL_MARGIN,
+        );
+        for resolved in rects {
+            if let Some(item) = prepared.iter_mut().find(|p| p.rect.id == resolved.id) {
+                item.rect = resolved;
+            }
+        }
+
+        painter.set_transform(shaken_stage_xf);
+        for item in prepared {
+            let fade_factor = compute_label_fade(
+                frame,
+                origin,
+                item.rect.id,
+                item.tank_pos,
+                item.rect,
+                cell_stage,
+            );
+            // Normal: light frosted 4399 capsule (`~0.76` bg, `~0.84` border).
+            // Close combat / bullet near box: `fade_factor` drops to `0.16`, yielding `~0.12` bg & `~0.13` border.
+            let bg_alpha = (194.0 * fade_factor).round().clamp(24.0, 220.0) as u8;
+            let border_alpha = (214.0 * fade_factor).round().clamp(30.0, 235.0) as u8;
+            let text_factor = 0.62 + 0.38 * fade_factor;
+            let text_alpha = (232.0 * text_factor).round().clamp(142.0, 240.0) as u8;
+            let halo_alpha = (195.0 * text_factor).round().clamp(115.0, 210.0) as u8;
+            let pips_alpha = (228.0 * text_factor).round().clamp(140.0, 235.0) as u8;
+            let dot_alpha = (236.0 * text_factor).round().clamp(150.0, 242.0) as u8;
+
+            let bg_rgb = if item.is_human { 0xFFF9E6 } else { 0xFFFFFF };
+            let border_rgb = if item.is_human { 0xE67E22 } else { item.accent };
+            let stroke_w = if item.is_human { 1.05 } else { 0.85 };
+
+            painter.fill_rounded_rect(
+                item.rect.x0,
+                item.rect.y0,
+                item.rect.w,
+                item.rect.h,
+                3.0,
+                Rgba::rgba(bg_rgb, bg_alpha),
+            );
+            painter.stroke_rounded_rect(
+                item.rect.x0,
+                item.rect.y0,
+                item.rect.w,
+                item.rect.h,
+                3.0,
+                Rgba::rgba(border_rgb, border_alpha),
+                StrokeStyle::solid(stroke_w),
+            );
+
+            let top_cy = item.rect.y0
+                + if item.thought.is_some() {
+                    6.0
+                } else {
+                    item.rect.h * 0.5
+                };
+            let dot_cx = item.rect.x0 + pad_x + dot_r;
+            painter.fill_circle(dot_cx, top_cy, dot_r, Rgba::rgba(item.accent, dot_alpha));
+
+            let header_x = item.rect.x0 + pad_x + dot_r * 2.0 + dot_gap;
+            draw_haloed_text(
+                painter,
+                &item.header,
+                header_x,
+                top_cy,
+                header_size,
+                true,
+                Rgba::rgba(0x181E27, text_alpha),
+                Rgba::rgba(0xFFFFFF, halo_alpha),
+                0.55,
+            );
+
+            if show_rich && item.pips_w > 0.0 {
+                let pips_left_x = item.rect.x1() - pad_x - item.pips_w;
+                draw_mini_ammo_pips(
+                    painter,
+                    pips_left_x,
+                    top_cy,
+                    item.weapon,
+                    item.live_bullets,
+                    item.mines_left,
+                    bullet_cap,
+                    snapshot.tick(),
+                    item.accent,
+                    pip_r,
+                    pip_step,
+                    pips_alpha,
+                );
+            }
+
+            if let Some(th) = item.thought {
+                let thought_cy = item.rect.y1() - 4.8;
+                draw_haloed_text(
+                    painter,
+                    th,
+                    item.rect.x0 + pad_x,
+                    thought_cy,
+                    thought_size,
+                    false,
+                    Rgba::rgba(0x243247, text_alpha),
+                    Rgba::rgba(0xFFFFFF, halo_alpha),
+                    0.50,
+                );
+            }
+        }
+        painter.set_transform(Affine2d::IDENTITY);
+    }
+
+    /// Draws up to 4 sliding & fading light-4399 kill-feed cards anchored strictly left of
+    /// `right_rail_left_css - 10.0` so they never collide with the right 9-button shortcut rail.
+    pub fn draw_kill_feed(
+        &self,
+        painter: &mut dyn Painter,
+        viewport: Viewport,
+        right_rail_left_css: f32,
+    ) {
+        if self.kill_feed.is_empty() {
+            return;
+        }
+
+        let limit_right_css = if right_rail_left_css.is_finite() && right_rail_left_css > 24.0 {
+            (right_rail_left_css - 10.0).min(viewport.css_width - 10.0)
+        } else {
+            viewport.css_width - 10.0
+        }
+        .max(96.0);
+
+        let ui_scale = (viewport.css_height / STAGE_HEIGHT).clamp(0.82, 1.45);
+        let font_size = 11.0 * ui_scale;
+        let badge_font_size = 10.0 * ui_scale;
+        let card_h = 22.0 * ui_scale;
+        let gap_y = 5.0 * ui_scale;
+        let pad_x = 8.0 * ui_scale;
+        let inner_gap = 5.5 * ui_scale;
+        let mut cursor_y = 10.0 * ui_scale;
+
+        painter.save();
+        painter.set_transform(Affine2d::scale(viewport.dpr, viewport.dpr));
+        // Clip strictly at `limit_right_css` so even during the 180ms slide-in ease, no pixel
+        // ever crosses into `right_rail_left_css`!
+        painter.clip_rect(0.0, 0.0, limit_right_css + 0.5, viewport.css_height);
+
+        for entry in self.kill_feed.iter().rev().take(MAX_KILL_FEED_ENTRIES) {
+            let remaining_ms = KILL_FEED_DURATION_MS - entry.elapsed_ms;
+            if remaining_ms <= 0.0 {
+                continue;
+            }
+            let in_t = (entry.elapsed_ms / KILL_FEED_SLIDE_IN_MS).clamp(0.0, 1.0) as f32;
+            let ease_in = 1.0 - (1.0 - in_t) * (1.0 - in_t);
+            let out_t = (remaining_ms / KILL_FEED_FADE_OUT_MS).clamp(0.0, 1.0) as f32;
+            let alpha_factor = ease_in.min(out_t);
+
+            let bg_alpha = (238.0 * alpha_factor).round().clamp(0.0, 245.0) as u8;
+            let border_alpha = (220.0 * alpha_factor).round().clamp(0.0, 235.0) as u8;
+            let ink_alpha = (252.0 * alpha_factor).round().clamp(0.0, 255.0) as u8;
+            if ink_alpha == 0 {
+                continue;
+            }
+
+            let (_, pill_bg, pill_border, pill_fg) =
+                kill_weapon_badge_palette(entry.weapon, entry.is_self);
+            let badge_w = painter
+                .measure_text(entry.weapon_label, badge_font_size, true)
+                .max(18.0)
+                + 10.0 * ui_scale;
+            let badge_h = 15.0 * ui_scale;
+
+            let (card_w, w_first, w_second) = if entry.is_self {
+                let w_v = painter
+                    .measure_text(&entry.victim_name, font_size, true)
+                    .max(14.0);
+                (pad_x * 2.0 + 3.0 * ui_scale + w_v + inner_gap + badge_w, w_v, 0.0)
+            } else {
+                let w_k = painter
+                    .measure_text(&entry.killer_name, font_size, true)
+                    .max(14.0);
+                let w_v = painter
+                    .measure_text(&entry.victim_name, font_size, true)
+                    .max(14.0);
+                (
+                    pad_x * 2.0
+                        + 3.0 * ui_scale
+                        + w_k
+                        + inner_gap
+                        + badge_w
+                        + inner_gap
+                        + w_v,
+                    w_k,
+                    w_v,
+                )
+            };
+
+            let slide_dx = (1.0 - ease_in) * 18.0 * ui_scale;
+            let card_x = (limit_right_css - card_w + slide_dx).max(8.0);
+
+            painter.fill_rounded_rect(
+                card_x,
+                cursor_y,
+                card_w,
+                card_h,
+                4.5 * ui_scale,
+                Rgba::rgba(0xF9FAFC, bg_alpha),
+            );
+            painter.stroke_rounded_rect(
+                card_x,
+                cursor_y,
+                card_w,
+                card_h,
+                4.5 * ui_scale,
+                Rgba::rgba(0xC6CEDB, border_alpha),
+                StrokeStyle::solid(1.0),
+            );
+            // Left team accent stripe
+            let stripe_rgb = if entry.is_self {
+                entry.victim_rgb
+            } else {
+                entry.killer_rgb
+            };
+            painter.fill_rounded_rect(
+                card_x + 1.5 * ui_scale,
+                cursor_y + 2.5 * ui_scale,
+                3.0 * ui_scale,
+                card_h - 5.0 * ui_scale,
+                1.5 * ui_scale,
+                Rgba::rgba(stripe_rgb, ink_alpha),
+            );
+
+            let mid_y = cursor_y + card_h * 0.5;
+            let mut x = card_x + pad_x + 3.0 * ui_scale;
+
+            if entry.is_self {
+                painter.draw_text(
+                    &entry.victim_name,
+                    x,
+                    mid_y,
+                    TextStyle {
+                        size_px: font_size,
+                        weight_bold: true,
+                        color: Rgba::rgba(darken_for_light_bg(entry.victim_rgb), ink_alpha),
+                        align: TextAlign::Left,
+                        baseline: TextBaseline::Middle,
+                    },
+                );
+                x += w_first + inner_gap;
+                draw_weapon_capsule(
+                    painter,
+                    x,
+                    mid_y - badge_h * 0.5,
+                    badge_w,
+                    badge_h,
+                    entry.weapon_label,
+                    badge_font_size,
+                    pill_bg,
+                    pill_border,
+                    pill_fg,
+                    alpha_factor,
+                );
+            } else {
+                painter.draw_text(
+                    &entry.killer_name,
+                    x,
+                    mid_y,
+                    TextStyle {
+                        size_px: font_size,
+                        weight_bold: true,
+                        color: Rgba::rgba(darken_for_light_bg(entry.killer_rgb), ink_alpha),
+                        align: TextAlign::Left,
+                        baseline: TextBaseline::Middle,
+                    },
+                );
+                x += w_first + inner_gap;
+                draw_weapon_capsule(
+                    painter,
+                    x,
+                    mid_y - badge_h * 0.5,
+                    badge_w,
+                    badge_h,
+                    entry.weapon_label,
+                    badge_font_size,
+                    pill_bg,
+                    pill_border,
+                    pill_fg,
+                    alpha_factor,
+                );
+                x += badge_w + inner_gap;
+                let _ = w_second;
+                painter.draw_text(
+                    &entry.victim_name,
+                    x,
+                    mid_y,
+                    TextStyle {
+                        size_px: font_size,
+                        weight_bold: true,
+                        color: Rgba::rgba(darken_for_light_bg(entry.victim_rgb), ink_alpha),
+                        align: TextAlign::Left,
+                        baseline: TextBaseline::Middle,
+                    },
+                );
+            }
+
+            cursor_y += card_h + gap_y;
+        }
+
+        painter.restore();
+        painter.set_transform(Affine2d::IDENTITY);
+    }
+}
+
+/// Computes top-edge auto-flip Y coordinate in `692x400` stage space.
+/// When the tank is near the top wall of the maze, flips the nameplate cleanly below the tank hull.
+pub fn overhead_label_anchor_y(tank_stage_y: f32, cell_stage: f32, pill_h: f32) -> f32 {
+    let clearance = cell_stage * 0.56;
+    let above_y = tank_stage_y - clearance - pill_h;
+    let max_y = (ARENA_HEIGHT - pill_h - LABEL_MARGIN).max(LABEL_MARGIN);
+    if above_y < LABEL_MARGIN {
+        (tank_stage_y + clearance).clamp(LABEL_MARGIN, max_y)
+    } else {
+        above_y.clamp(LABEL_MARGIN, max_y)
+    }
+}
+
+/// Deterministically nudges colliding overhead label rectangles apart vertically/horizontally.
+pub fn resolve_overhead_label_overlaps(
+    rects: &mut [LabelRect],
+    min_x: f32,
+    max_right: f32,
+    min_y: f32,
+    max_bottom: f32,
+) {
+    rects.sort_by(|a, b| {
+        a.y0.total_cmp(&b.y0)
+            .then_with(|| a.x0.total_cmp(&b.x0))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    for i in 0..rects.len() {
+        let mut rect = rects[i];
+        let max_x = (max_right - rect.w).max(min_x);
+        let max_y = (max_bottom - rect.h).max(min_y);
+        rect.x0 = rect.x0.clamp(min_x, max_x);
+        rect.y0 = rect.y0.clamp(min_y, max_y);
+        let placed = &rects[..i];
+
+        if placed
+            .iter()
+            .any(|&other| label_rects_overlap(rect.x0, rect.y0, rect.w, rect.h, other))
+        {
+            let desired_x = rect.x0;
+            let desired_y = rect.y0;
+            let step_y = rect.h + LABEL_GAP_Y;
+            let mut candidates: Vec<(f32, f32)> = Vec::with_capacity(placed.len() * 6 + 12);
+
+            for &other in placed {
+                candidates.push((desired_x, other.y0 - step_y));
+                candidates.push((desired_x, other.y1() + LABEL_GAP_Y));
+                let left_x = other.x0 - rect.w - LABEL_GAP_X;
+                let right_x = other.x1() + LABEL_GAP_X;
+                candidates.push((left_x, desired_y));
+                candidates.push((right_x, desired_y));
+                candidates.push((left_x, other.y0));
+                candidates.push((right_x, other.y0));
+            }
+            for k in 1..=(placed.len() + 2) {
+                let delta = k as f32 * step_y;
+                candidates.push((desired_x, desired_y - delta));
+                candidates.push((desired_x, desired_y + delta));
+            }
+            candidates.push((desired_x, min_y));
+            candidates.push((desired_x, max_y));
+
+            let mut best: Option<(f32, f32, f32)> = None;
+            for (cand_x, cand_y) in candidates {
+                if cand_x < min_x - LABEL_EPS
+                    || cand_x > max_x + LABEL_EPS
+                    || cand_y < min_y - LABEL_EPS
+                    || cand_y > max_y + LABEL_EPS
+                {
+                    continue;
+                }
+                let x = cand_x.clamp(min_x, max_x);
+                let y = cand_y.clamp(min_y, max_y);
+                if placed
+                    .iter()
+                    .any(|&other| label_rects_overlap(x, y, rect.w, rect.h, other))
+                {
+                    continue;
+                }
+                let dx = (x - desired_x).abs();
+                let dy = (y - desired_y).abs();
+                let score = (dx * 0.9).hypot(dy) + if y > desired_y { 0.25 } else { 0.0 };
+                if best.is_none_or(|(_, _, best_score)| score < best_score) {
+                    best = Some((x, y, score));
+                }
+            }
+
+            if let Some((best_x, best_y, _)) = best {
+                rect.x0 = best_x;
+                rect.y0 = best_y;
+            }
+        }
+
+        rects[i] = rect;
+    }
+}
+
+/// Computes background/border opacity multiplier (`0.16..=1.0`) for an overhead nameplate.
+///
+/// Drops opacity smoothly down to `0.16` (yielding `~0.12..0.14` final background/border alpha)
+/// whenever:
+/// - an enemy tank is within `< 2.4 * scale`,
+/// - an explicit ally (`RenderSnapshot::is_ally`) is within `< 1.1 * scale`, or
+/// - a visible bullet, special projectile, or visible mine (`opacity > 0.0`) is within
+///   `< 1.35 * scale` of the nameplate rectangle.
+pub fn compute_label_fade(
+    frame: RenderFrame<'_>,
+    origin: Point,
+    tank_id: TankId,
+    tank_pos: Point,
+    label_rect: LabelRect,
+    cell_stage: f32,
+) -> f32 {
+    const MIN_FADE: f32 = 0.16;
+
+    let snapshot = frame.snapshot;
+    let world_scale = snapshot.scale().max(1.0) as f32;
+    let arena_xf = arena_view(snapshot, origin);
+    let mut factor = 1.0_f32;
+
+    for other in snapshot.tanks().iter().filter(|o| o.alive && o.id != tank_id) {
+        let op = frame.tank_pose(other.id, other.pose).position;
+        let dist = ((op.x - tank_pos.x) as f32).hypot((op.y - tank_pos.y) as f32);
+        if snapshot.is_ally(tank_id, other.id) {
+            let hard = 1.1 * world_scale;
+            let soft = 1.45 * world_scale;
+            if dist < hard {
+                return MIN_FADE;
+            } else if dist < soft {
+                let t = (dist - hard) / (soft - hard);
+                factor = factor.min(MIN_FADE + (1.0 - MIN_FADE) * t);
+            }
+        } else {
+            let hard = 2.4 * world_scale;
+            let soft = 2.95 * world_scale;
+            if dist < hard {
+                return MIN_FADE;
+            } else if dist < soft {
+                let t = (dist - hard) / (soft - hard);
+                factor = factor.min(MIN_FADE + (1.0 - MIN_FADE) * t);
+            }
+        }
+    }
+
+    let hazard_hard = 1.35 * cell_stage;
+    let hazard_soft = 1.75 * cell_stage;
+    let mut min_hazard_dist = f32::INFINITY;
+
+    for (i, b) in snapshot.bullets().iter().enumerate() {
+        let bp = frame.bullet_position(i, b.position);
+        let (bx, by) = arena_xf.apply((bp.x + origin.x) as f32, (bp.y + origin.y) as f32);
+        let d = point_dist_sq_to_rect(bx, by, label_rect).sqrt();
+        if d < hazard_hard {
+            return MIN_FADE;
+        }
+        min_hazard_dist = min_hazard_dist.min(d);
+    }
+
+    for (i, &p) in snapshot.projectiles().iter().enumerate() {
+        if p.opacity <= 0.0 {
+            continue;
+        }
+        let pp = frame.projectile(i, p).position;
+        let (px, py) = arena_xf.apply((pp.x + origin.x) as f32, (pp.y + origin.y) as f32);
+        let d = point_dist_sq_to_rect(px, py, label_rect).sqrt();
+        if d < hazard_hard {
+            return MIN_FADE;
+        }
+        min_hazard_dist = min_hazard_dist.min(d);
+    }
+
+    for m in snapshot.mines() {
+        if m.opacity <= 0.0 {
+            continue;
+        }
+        let (mx, my) = arena_xf.apply(
+            (m.position.x + origin.x) as f32,
+            (m.position.y + origin.y) as f32,
+        );
+        let d = point_dist_sq_to_rect(mx, my, label_rect).sqrt();
+        if d < hazard_hard {
+            return MIN_FADE;
+        }
+        min_hazard_dist = min_hazard_dist.min(d);
+    }
+
+    if min_hazard_dist < hazard_soft {
+        let t = (min_hazard_dist - hazard_hard) / (hazard_soft - hazard_hard);
+        factor = factor.min(MIN_FADE + (1.0 - MIN_FADE) * t);
+    }
+
+    factor
+}
+
+/// Returns `(cn_label, pill_bg_rgb, pill_border_rgb, pill_text_rgb)` in pure light-4399 high-contrast colors.
+pub const fn kill_weapon_badge_palette(
+    weapon: KillWeapon,
+    is_self: bool,
+) -> (&'static str, u32, u32, u32) {
+    if is_self {
+        return ("自爆", 0xFEECEB, 0xF3B5B0, 0xB42318);
+    }
+    match weapon {
+        KillWeapon::Bullet => ("普通弹", 0xEEF2F7, 0xCBD5E1, 0x334155),
+        KillWeapon::Laser => ("激光", 0xE6F7EB, 0x9AD9AE, 0x137333),
+        KillWeapon::Frag => ("破片弹", 0xFFF3E6, 0xF5C28D, 0xB54708),
+        KillWeapon::Gatling => ("加特林", 0xFFF7E0, 0xEED07D, 0x9A6700),
+        KillWeapon::Homing => ("追踪导弹", 0xF3ECFF, 0xCBB5F7, 0x6938EF),
+        KillWeapon::RcMissile => ("遥控导弹", 0xE6F4FE, 0x9CD0F5, 0x0B6BCB),
+        KillWeapon::DeathRay => ("死光", 0xFCE8F3, 0xF3A8D1, 0xC11574),
+        KillWeapon::Mine => ("地雷", 0xF5F0E6, 0xD6C5A5, 0x6E562E),
+        KillWeapon::ElToro => ("蛮牛", 0xFEECE8, 0xF5B3A3, 0xB93815),
+    }
+}
+
+fn label_rects_overlap(x0: f32, y0: f32, w: f32, h: f32, other: LabelRect) -> bool {
+    x0 + LABEL_EPS < other.x1() + LABEL_GAP_X
+        && x0 + w + LABEL_GAP_X > other.x0 + LABEL_EPS
+        && y0 + LABEL_EPS < other.y1() + LABEL_GAP_Y
+        && y0 + h + LABEL_GAP_Y > other.y0 + LABEL_EPS
+}
+
+fn point_dist_sq_to_rect(px: f32, py: f32, rect: LabelRect) -> f32 {
+    let cx = px.clamp(rect.x0, rect.x1());
+    let cy = py.clamp(rect.y0, rect.y1());
+    let dx = px - cx;
+    let dy = py - cy;
+    dx * dx + dy * dy
+}
+
+fn explicit_team_prefix(team_id: u8) -> &'static str {
+    match team_id % 8 {
+        0 => "[红]",
+        1 => "[蓝]",
+        2 => "[绿]",
+        3 => "[黄]",
+        4 => "[紫]",
+        5 => "[青]",
+        6 => "[粉]",
+        _ => "[碧]",
+    }
+}
+
+const fn weapon_cn_short(weapon: WeaponKind) -> &'static str {
+    match weapon {
+        WeaponKind::Bullet => "",
+        WeaponKind::Laser => "激光",
+        WeaponKind::Frag => "破片",
+        WeaponKind::Gatling => "加特林",
+        WeaponKind::Homing => "追踪",
+        WeaponKind::RcMissile => "遥控",
+        WeaponKind::DeathRay => "死光",
+        WeaponKind::Mine => "地雷",
+    }
+}
+
+fn equipment_short_badge(snapshot: &RenderSnapshot, owner_id: TankId) -> Option<String> {
+    snapshot.equipment().iter().find_map(|eq| match *eq {
+        EquipmentSnapshot::Shield {
+            owner,
+            impacts_left,
+            ..
+        } if owner == owner_id => Some(format!("盾×{}", impacts_left.max(1))),
+        EquipmentSnapshot::ElToro {
+            owner,
+            impacts_left,
+            ..
+        } if owner == owner_id => Some(format!("牛×{}", impacts_left.max(1))),
+        _ => None,
+    })
+}
+
+fn overhead_pips_width(weapon: WeaponKind, max_bullets: usize, radius: f32, step: f32) -> f32 {
+    match weapon {
+        WeaponKind::Bullet => {
+            let n = max_bullets.clamp(1, 10);
+            (n.saturating_sub(1) as f32) * step + radius * 2.0
+        }
+        WeaponKind::Mine => 2.0 * step + radius * 2.0,
+        _ => radius * 2.0 + 2.4,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_mini_ammo_pips(
+    painter: &mut dyn Painter,
+    left_x: f32,
+    center_y: f32,
+    weapon: WeaponKind,
+    live_bullets: usize,
+    mines_left: u32,
+    max_bullets: usize,
+    tick: u64,
+    accent: u32,
+    radius: f32,
+    step: f32,
+    opacity: u8,
+) {
+    let scale_a = |base: u8| -> u8 {
+        ((u16::from(base) * u16::from(opacity) + 127) / 255) as u8
+    };
+    let ring_stroke = StrokeStyle::solid(1.0);
+    let subtle_border = StrokeStyle::solid(0.55);
+
+    match weapon {
+        WeaponKind::Bullet => {
+            let cap = max_bullets.clamp(1, 10);
+            let live = live_bullets.min(cap);
+            let ready = cap - live;
+            let empty = live >= cap;
+            for i in 0..cap {
+                let cx = left_x + radius + i as f32 * step;
+                if i < ready {
+                    painter.fill_circle(cx, center_y, radius, Rgba::rgba(accent, scale_a(255)));
+                    painter.stroke_circle(
+                        cx,
+                        center_y,
+                        radius,
+                        Rgba::rgba(0x1E232B, scale_a(60)),
+                        subtle_border,
+                    );
+                } else {
+                    let ring_rgb = if empty { 0xE04F16 } else { accent };
+                    let fill_a = if empty { 52 } else { 32 };
+                    painter.fill_circle(cx, center_y, radius, Rgba::rgba(ring_rgb, scale_a(fill_a)));
+                    painter.stroke_circle(
+                        cx,
+                        center_y,
+                        (radius - 0.12).max(0.5),
+                        Rgba::rgba(ring_rgb, scale_a(240)),
+                        ring_stroke,
+                    );
+                }
+            }
+        }
+        WeaponKind::Mine => {
+            const MAX_MINES: usize = 3;
+            let left = (mines_left as usize).min(MAX_MINES);
+            for i in 0..MAX_MINES {
+                let cx = left_x + radius + i as f32 * step;
+                if i < left {
+                    painter.fill_circle(cx, center_y, radius, Rgba::rgba(accent, scale_a(255)));
+                    painter.stroke_circle(
+                        cx,
+                        center_y,
+                        radius,
+                        Rgba::rgba(0x1E232B, scale_a(60)),
+                        subtle_border,
+                    );
+                } else {
+                    painter.fill_circle(cx, center_y, radius, Rgba::rgba(accent, scale_a(30)));
+                    painter.stroke_circle(
+                        cx,
+                        center_y,
+                        (radius - 0.12).max(0.5),
+                        Rgba::rgba(accent, scale_a(235)),
+                        ring_stroke,
+                    );
+                }
+            }
+        }
+        _ => {
+            let cx = left_x + radius + 1.2;
+            if live_bullets == 0 {
+                // 3-layer glowing ready dot
+                painter.fill_circle(
+                    cx,
+                    center_y,
+                    radius + 1.25,
+                    Rgba::rgba(accent, scale_a(78)),
+                );
+                painter.fill_circle(
+                    cx,
+                    center_y,
+                    radius + 0.12,
+                    Rgba::rgba(accent, scale_a(255)),
+                );
+                painter.fill_circle(
+                    cx - 0.45,
+                    center_y - 0.45,
+                    0.62,
+                    Rgba::rgba(0xFFFFFF, scale_a(190)),
+                );
+            } else {
+                // Pulsing active-flight ring
+                let phase = ((tick % 20) as f32 / 20.0 * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+                let pulse_r = radius + 0.25 + 0.55 * phase;
+                let pulse_a = (165.0 + 85.0 * phase).round() as u8;
+                painter.fill_circle(cx, center_y, radius, Rgba::rgba(accent, scale_a(40)));
+                painter.stroke_circle(
+                    cx,
+                    center_y,
+                    pulse_r.max(0.6),
+                    Rgba::rgba(accent, scale_a(pulse_a)),
+                    ring_stroke,
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_haloed_text(
+    painter: &mut dyn Painter,
+    text: &str,
+    x: f32,
+    cy: f32,
+    size_px: f32,
+    weight_bold: bool,
+    fg: Rgba,
+    halo: Rgba,
+    offset: f32,
+) {
+    if text.is_empty() || fg.a == 0 {
+        return;
+    }
+    if halo.a > 0 && offset > 0.0 {
+        let halo_style = TextStyle {
+            size_px,
+            weight_bold,
+            color: halo,
+            align: TextAlign::Left,
+            baseline: TextBaseline::Middle,
+        };
+        for (dx, dy) in [(-offset, 0.0), (offset, 0.0), (0.0, -offset), (0.0, offset)] {
+            painter.draw_text(text, x + dx, cy + dy, halo_style);
+        }
+    }
+    painter.draw_text(
+        text,
+        x,
+        cy,
+        TextStyle {
+            size_px,
+            weight_bold,
+            color: fg,
+            align: TextAlign::Left,
+            baseline: TextBaseline::Middle,
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_weapon_capsule(
+    painter: &mut dyn Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    label: &str,
+    font_size: f32,
+    bg_rgb: u32,
+    border_rgb: u32,
+    fg_rgb: u32,
+    alpha_factor: f32,
+) {
+    let bg_a = (242.0 * alpha_factor).round().clamp(0.0, 248.0) as u8;
+    let border_a = (228.0 * alpha_factor).round().clamp(0.0, 240.0) as u8;
+    let fg_a = (252.0 * alpha_factor).round().clamp(0.0, 255.0) as u8;
+    let r = (h * 0.35).max(2.5);
+
+    painter.fill_rounded_rect(x, y, w, h, r, Rgba::rgba(bg_rgb, bg_a));
+    painter.stroke_rounded_rect(
+        x,
+        y,
+        w,
+        h,
+        r,
+        Rgba::rgba(border_rgb, border_a),
+        StrokeStyle::solid(0.9),
+    );
+    painter.draw_text(
+        label,
+        x + w * 0.5,
+        y + h * 0.5,
+        TextStyle {
+            size_px: font_size,
+            weight_bold: true,
+            color: Rgba::rgba(fg_rgb, fg_a),
+            align: TextAlign::Center,
+            baseline: TextBaseline::Middle,
+        },
+    );
+}
+
+fn resolve_tank_name(
+    id: usize,
+    tank_count: usize,
+    player_names: &[String],
+    is_laika_1v1: bool,
+) -> String {
+    if let Some(custom) = player_names.get(id).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        return custom.to_string();
+    }
+    if id == 1 && is_laika_1v1 && tank_count == 2 {
+        return "Laika AI".to_string();
+    }
+    format!("玩家 {}", id + 1)
+}
+
+fn darken_for_light_bg(rgb: u32) -> u32 {
+    let r = (((rgb >> 16) & 0xFF) as f32 * 0.78) as u32;
+    let g = (((rgb >> 8) & 0xFF) as f32 * 0.78) as u32;
+    let b = ((rgb & 0xFF) as f32 * 0.78) as u32;
+    (r << 16) | (g << 8) | b
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::painter::{BitmapRgba, GradientStop, LayerKey, PathCmd, SpriteId};
+    use crate::render::arena_origin;
+    use tank_core::{Battle, BattleSettings, Cell, Maze, TankInput, TankPose};
+
+    #[derive(Default)]
+    struct RecordingPainter {
+        rounded_rects: Vec<(f32, f32, f32, f32, Rgba)>,
+        texts: Vec<String>,
+    }
+
+    impl Painter for RecordingPainter {
+        fn size_px(&self) -> (u32, u32) {
+            (1280, 720)
+        }
+        fn clear(&mut self, _color: Rgba) {}
+        fn save(&mut self) {}
+        fn restore(&mut self) {}
+        fn set_transform(&mut self, _xf: Affine2d) {}
+        fn clip_rect(&mut self, _x: f32, _y: f32, _w: f32, _h: f32) {}
+        fn fill_rect(&mut self, _x: f32, _y: f32, _w: f32, _h: f32, _color: Rgba) {}
+        fn stroke_rect(
+            &mut self,
+            _x: f32,
+            _y: f32,
+            _w: f32,
+            _h: f32,
+            _color: Rgba,
+            _stroke: StrokeStyle,
+        ) {
+        }
+        fn fill_rounded_rect(
+            &mut self,
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+            _radius: f32,
+            color: Rgba,
+        ) {
+            self.rounded_rects.push((x, y, w, h, color));
+        }
+        fn stroke_rounded_rect(
+            &mut self,
+            _x: f32,
+            _y: f32,
+            _w: f32,
+            _h: f32,
+            _radius: f32,
+            _color: Rgba,
+            _stroke: StrokeStyle,
+        ) {
+        }
+        fn fill_circle(&mut self, _cx: f32, _cy: f32, _r: f32, _color: Rgba) {}
+        fn fill_circle_linear_gradient(
+            &mut self,
+            _cx: f32,
+            _cy: f32,
+            _r: f32,
+            _x0: f32,
+            _y0: f32,
+            _x1: f32,
+            _y1: f32,
+            _stops: &[GradientStop],
+        ) {
+        }
+        fn stroke_circle(
+            &mut self,
+            _cx: f32,
+            _cy: f32,
+            _r: f32,
+            _color: Rgba,
+            _stroke: StrokeStyle,
+        ) {
+        }
+        fn stroke_line(
+            &mut self,
+            _x0: f32,
+            _y0: f32,
+            _x1: f32,
+            _y1: f32,
+            _color: Rgba,
+            _stroke: StrokeStyle,
+        ) {
+        }
+        fn stroke_polyline(
+            &mut self,
+            _points: &[(f32, f32)],
+            _closed: bool,
+            _color: Rgba,
+            _stroke: StrokeStyle,
+        ) {
+        }
+        fn fill_polygon(&mut self, _points: &[(f32, f32)], _color: Rgba) {}
+        fn fill_path(&mut self, _cmds: &[PathCmd], _color: Rgba) {}
+        fn stroke_path(&mut self, _cmds: &[PathCmd], _color: Rgba, _stroke: StrokeStyle) {}
+        fn register_sprite(&mut self, _id: SpriteId, _bitmap: &BitmapRgba) {}
+        fn has_sprite(&self, _id: SpriteId) -> bool {
+            true
+        }
+        fn draw_sprite(
+            &mut self,
+            _id: SpriteId,
+            _dst_x: f32,
+            _dst_y: f32,
+            _dst_w: f32,
+            _dst_h: f32,
+            _alpha: f32,
+        ) {
+        }
+        fn draw_cached_layer(
+            &mut self,
+            _key: LayerKey,
+            _dst_x: f32,
+            _dst_y: f32,
+            build: &mut dyn FnMut(&mut dyn Painter),
+        ) {
+            build(self);
+        }
+        fn measure_text(&mut self, text: &str, size_px: f32, _weight_bold: bool) -> f32 {
+            text.chars().count() as f32 * size_px * 0.65
+        }
+        fn draw_text(&mut self, text: &str, _x: f32, _y: f32, _style: TextStyle) {
+            self.texts.push(text.to_string());
+        }
+    }
+
+    fn open_corridor_maze(w: u32, h: u32) -> Maze {
+        let mut passages = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                if x + 1 < w {
+                    passages.push((Cell::new(x, y), Cell::new(x + 1, y)));
+                }
+                if y + 1 < h {
+                    passages.push((Cell::new(x, y), Cell::new(x, y + 1)));
+                }
+            }
+        }
+        Maze::from_passages(w, h, &passages).expect("valid open maze")
+    }
+
+    #[test]
+    fn label_mode_cycles_three_states() {
+        let m0 = LabelMode::default();
+        assert_eq!(m0, LabelMode::FloatingTranslucent);
+        assert_eq!(m0.label(), "透标(武器+AI想法)");
+        assert_eq!(m0.short_label(), "名牌:透标");
+
+        let m1 = m0.cycle();
+        assert_eq!(m1, LabelMode::CompactNameOnly);
+        assert_eq!(m1.label(), "精简(仅名字)");
+        assert_eq!(m1.short_label(), "名牌:精简");
+
+        let m2 = m1.cycle();
+        assert_eq!(m2, LabelMode::Hidden);
+        assert_eq!(m2.label(), "隐藏");
+        assert_eq!(m2.short_label(), "名牌:隐藏");
+        assert_eq!(m2.cycle(), LabelMode::FloatingTranslucent);
+    }
+
+    #[test]
+    fn kill_feed_caps_at_four_entries_fades_out_and_stays_left_of_right_rail() {
+        let battle = Battle::new_random_round(4, BattleSettings::default(), None, 42).unwrap();
+        let snap = battle.snapshot();
+        let names = vec![
+            "阿狸".to_string(),
+            "莱卡".to_string(),
+            "雷霆".to_string(),
+            "铁壁".to_string(),
+        ];
+        let mut hud = SpectatorHud::new();
+
+        let events = [
+            SimEvent::Kill {
+                owner: 0,
+                victim: 1,
+                weapon: KillWeapon::Laser,
+            },
+            SimEvent::Kill {
+                owner: 2,
+                victim: 3,
+                weapon: KillWeapon::DeathRay,
+            },
+            SimEvent::Kill {
+                owner: 1,
+                victim: 1,
+                weapon: KillWeapon::Bullet,
+            },
+            SimEvent::Kill {
+                owner: 3,
+                victim: 0,
+                weapon: KillWeapon::Homing,
+            },
+            SimEvent::Kill {
+                owner: 0,
+                victim: 2,
+                weapon: KillWeapon::ElToro,
+            },
+        ];
+        hud.observe_tick(None, &snap, &events, &names, false);
+        assert_eq!(hud.kill_feed().len(), MAX_KILL_FEED_ENTRIES);
+        // Oldest (`Laser`) was evicted; remaining 4 include self-kill `"自爆"` and newest `"蛮牛"`.
+        assert_eq!(hud.kill_feed()[0].weapon_label, "死光");
+        assert!(hud.kill_feed()[1].is_self);
+        assert_eq!(hud.kill_feed()[1].weapon_label, "自爆");
+        assert_eq!(hud.kill_feed()[3].weapon_label, "蛮牛");
+
+        // Advance past slide-in (200ms) and verify cards stay strictly left of `right_rail_left_css - 10.0`.
+        hud.advance_time_ms(200.0);
+        let vp = Viewport::compute(1280.0, 720.0, 1.0, 2.0);
+        let rail_left = 1210.0_f32;
+        let mut painter = RecordingPainter::default();
+        hud.draw_kill_feed(&mut painter, vp, rail_left);
+        assert!(!painter.rounded_rects.is_empty());
+        for &(x, _y, w, _h, _) in &painter.rounded_rects {
+            assert!(
+                x + w <= rail_left - 10.0 + 0.5,
+                "kill feed rect right edge {} exceeded rail limit {}",
+                x + w,
+                rail_left - 10.0
+            );
+        }
+
+        // Advance past 3500ms total lifetime -> all entries expire cleanly.
+        hud.advance_time_ms(3400.0);
+        assert!(hud.kill_feed().is_empty());
+    }
+
+    #[test]
+    fn top_edge_flips_below_hull_and_overlapping_labels_push_apart() {
+        let cell_stage = 50.0_f32;
+        let pill_h = 18.0_f32;
+        // Tank near top wall (`y = 20.0`) cannot fit label above without clipping `LABEL_MARGIN`, so it flips below!
+        let flipped_y = overhead_label_anchor_y(20.0, cell_stage, pill_h);
+        assert!(
+            flipped_y > 20.0,
+            "expected top-wall tank label to flip below hull, got y={flipped_y}"
+        );
+        // Tank in mid-arena (`y = 200.0`) anchors above the hull.
+        let normal_y = overhead_label_anchor_y(200.0, cell_stage, pill_h);
+        assert!(normal_y < 200.0 - pill_h);
+
+        // Two co-located tanks produce non-overlapping label rects after deterministic push-apart.
+        let mut rects = [
+            LabelRect {
+                id: 0,
+                x0: 300.0,
+                y0: 150.0,
+                w: 84.0,
+                h: 18.0,
+            },
+            LabelRect {
+                id: 1,
+                x0: 302.0,
+                y0: 151.0,
+                w: 84.0,
+                h: 18.0,
+            },
+        ];
+        resolve_overhead_label_overlaps(
+            &mut rects,
+            LABEL_MARGIN,
+            STAGE_WIDTH - LABEL_MARGIN,
+            LABEL_MARGIN,
+            ARENA_HEIGHT - LABEL_MARGIN,
+        );
+        assert!(
+            !label_rects_overlap(rects[0].x0, rects[0].y0, rects[0].w, rects[0].h, rects[1]),
+            "expected overlapping labels to separate cleanly: {:?}",
+            rects
+        );
+    }
+
+    #[test]
+    fn compute_label_fade_drops_opacity_when_bullet_or_enemy_approaches() {
+        let maze = open_corridor_maze(8, 5);
+        let s = maze.scale();
+        let spawns = [
+            TankPose::new(Point::new(1.5 * s, 2.5 * s), 90.0),
+            TankPose::new(Point::new(6.5 * s, 2.5 * s), 270.0),
+        ];
+        let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+
+        // Far apart and zero bullets -> full opacity factor `1.0`.
+        let snap_clear = battle.snapshot();
+        let origin = arena_origin(&snap_clear);
+        let axf = arena_view(&snap_clear, origin);
+        let cell_stage = s as f32 * axf.a;
+        let p0 = snap_clear.tanks()[0].pose.position;
+        let (sx0, sy0) = axf.apply((p0.x + origin.x) as f32, (p0.y + origin.y) as f32);
+        let rect0 = LabelRect {
+            id: 0,
+            x0: sx0 - 40.0,
+            y0: overhead_label_anchor_y(sy0, cell_stage, 18.0),
+            w: 80.0,
+            h: 18.0,
+        };
+        let clear_fade = compute_label_fade(
+            RenderFrame::still(&snap_clear),
+            origin,
+            0,
+            p0,
+            rect0,
+            cell_stage,
+        );
+        assert!(
+            (clear_fade - 1.0).abs() < 1e-5,
+            "expected full opacity 1.0 when clear, got {clear_fade}"
+        );
+
+        // Tank 0 fires a bullet right near its nameplate -> auto-fades down to `<= 0.20`!
+        let fire = TankInput {
+            fire: true,
+            ..TankInput::default()
+        };
+        battle.step(&[fire, TankInput::default()]).unwrap();
+        let snap_bullet = battle.snapshot();
+        let bullet_fade = compute_label_fade(
+            RenderFrame::still(&snap_bullet),
+            origin,
+            0,
+            snap_bullet.tanks()[0].pose.position,
+            rect0,
+            cell_stage,
+        );
+        assert!(
+            bullet_fade <= 0.20,
+            "expected nearby bullet to drop label fade <= 0.20, got {bullet_fade}"
+        );
+
+        // Close enemy (`< 2.4 * scale`) also drops fade to `<= 0.20`.
+        let close_maze = open_corridor_maze(8, 5);
+        let close_spawns = [
+            TankPose::new(Point::new(2.0 * s, 2.5 * s), 90.0),
+            TankPose::new(Point::new(3.5 * s, 2.5 * s), 270.0),
+        ];
+        let close_battle =
+            Battle::new(close_maze, BattleSettings::default(), &close_spawns).unwrap();
+        let snap_close = close_battle.snapshot();
+        let close_fade = compute_label_fade(
+            RenderFrame::still(&snap_close),
+            origin,
+            0,
+            snap_close.tanks()[0].pose.position,
+            rect0,
+            cell_stage,
+        );
+        assert!(
+            close_fade <= 0.20,
+            "expected close enemy (< 2.4*scale) to drop label fade <= 0.20, got {close_fade}"
+        );
+    }
+
+    #[test]
+    fn overhead_labels_respect_explicit_teams_and_three_modes() {
+        let mut ffa6 =
+            Battle::new_random_round(6, BattleSettings::default(), None, 2026).unwrap();
+        assert!(ffa6.debug_set_weapon(0, WeaponKind::Laser));
+        assert!(ffa6.set_equipment(0, Some(tank_core::EquipmentKind::Shield)));
+        let snap_ffa6 = ffa6.snapshot();
+        let origin = arena_origin(&snap_ffa6);
+        let vp = Viewport::compute(692.0, 480.0, 1.0, 2.0);
+        let names = vec![
+            "一号".to_string(),
+            "二号".to_string(),
+            "三号".to_string(),
+            "四号".to_string(),
+            "五号".to_string(),
+            "六号".to_string(),
+        ];
+
+        let mut hud = SpectatorHud::new();
+        hud.set_thought(1, Some("贴墙反弹封路".to_string()));
+        assert_eq!(hud.thought(1), Some("贴墙反弹封路"));
+
+        // 1. 6P FFA must NOT inject implicit 3v3 `[红]` / `[蓝]` prefixes, while showing `★`, weapon/shield, and thought.
+        let mut p1 = RecordingPainter::default();
+        hud.draw_overhead_labels(
+            &mut p1,
+            vp,
+            (0.0, 0.0),
+            RenderFrame::still(&snap_ffa6),
+            origin,
+            &names,
+            0b0001,
+            5,
+            false,
+        );
+        assert!(p1.texts.iter().any(|t| t.contains("★一号 [激光·盾×2]")));
+        assert!(p1.texts.iter().any(|t| t == "贴墙反弹封路"));
+        assert!(!p1.texts.iter().any(|t| t.contains("[红]") || t.contains("[蓝]")));
+
+        // 2. Explicit custom teams `[0,0,0,1,1,1]` + `CompactNameOnly` renders `[红]`/`[蓝]` without weapon tag or thought.
+        ffa6.set_custom_teams(&[0, 0, 0, 1, 1, 1]).unwrap();
+        let snap_team6 = ffa6.snapshot();
+        hud.cycle_label_mode();
+        assert_eq!(hud.label_mode, LabelMode::CompactNameOnly);
+        let mut p2 = RecordingPainter::default();
+        hud.draw_overhead_labels(
+            &mut p2,
+            vp,
+            (0.0, 0.0),
+            RenderFrame::still(&snap_team6),
+            origin,
+            &names,
+            0b0001,
+            5,
+            false,
+        );
+        assert!(p2.texts.iter().any(|t| t == "★[红]一号"));
+        assert!(p2.texts.iter().any(|t| t == "[蓝]四号"));
+        assert!(!p2.texts.iter().any(|t| t == "贴墙反弹封路"));
+
+        // 3. `Hidden` emits zero draw calls.
+        hud.cycle_label_mode();
+        assert_eq!(hud.label_mode, LabelMode::Hidden);
+        let mut p3 = RecordingPainter::default();
+        hud.draw_overhead_labels(
+            &mut p3,
+            vp,
+            (0.0, 0.0),
+            RenderFrame::still(&snap_team6),
+            origin,
+            &names,
+            0b0001,
+            5,
+            false,
+        );
+        assert!(p3.texts.is_empty());
+        assert!(p3.rounded_rects.is_empty());
+    }
+}

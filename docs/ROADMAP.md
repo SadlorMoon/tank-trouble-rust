@@ -45,7 +45,7 @@
 | T0.2 | 修复“只回最新帧”的旧 bot 被永久判超时 | 猫猫 | 已完成（3fe799f），小克复查通过 |
 | T0.3 | `rules --json` 人数上限与“最多 8 人”对齐 | 猫猫 | 已完成（3fe799f），小克复查通过 |
 | T0.4 | 加强服务器 Laika 隐身雷测试 | 猫猫 | **暂缓**（等本轮功能做完一起审；改法已写好） |
-| T0.5 | 队伍表与人数对不上时不再静默变混战 | 猫猫 | **并入 T6.5**（旧 JS 不再修） |
+| T0.5 | 队伍表与人数对不上时不再静默变混战 | 猫猫 | **已完成（并入 T6.5）**（双阶段 `LobbyUpdate` 在座数 + 逐席 `team` 回显核对通过才发 `StartMatch`，不一致直接中文报错阻断，含服务端与客户端单测） |
 | T0.6 | 重新发布 sdk-blackbox | 猫猫 | 已完成（sdk-blackbox@c9fc19a） |
 | T0.7 | 小清理（低优先级） | 猫猫 | **暂缓**（同上） |
 | T0.8 | sim 剩余 0.14% 不一致 + 其他武器的对比数字（低优先级） | 猫猫 | **暂缓**（同上） |
@@ -59,12 +59,12 @@
 | T5 | 天梯 / 正式比赛 | — | 远期 |
 | T6.0 | 性能试验（电脑 + 手机；不合格就停下等用户） | 猫猫 + **用户手机实测** | **已完成**（main@2a7afb3，本机 `i5-10210U` 2.8K `2.53～2.97ms` + Redmi K50 真机横屏 120Hz 连续 5m42s `120.1 FPS / 4.47ms`、原生 2K `3098×1113` `119.6 FPS / 4.70ms` 达标；iOS/macOS Safari 没测） |
 | T6.1 | 盘点（= 验收清单）+ 同步 DECISIONS | 猫猫 | **已完成**（main@dcb9c52，`docs/frontend_inventory.md` + `DECISIONS.md` 已同步） |
-| T6.2 | 画图接口 + 网页壳骨架：能打完一局单机，用户试手感 | 猫猫 + **用户试手感** | **已完成（待用户电脑试手感）**（`/play.html` 零手写业务 JS 独立入口已跑通浅色 4399 主菜单 → 单机对 Laika / 本地 2P/3P → 打完一局自动进第 2 局 + 多场景 `render_png`） |
-| T6.3 | 补齐战斗画面与菜单（含 main 上后加的功能） | 猫猫 | **待执行** |
-| T6.4 | 触屏操作与手机界面适配，用户在手机上试玩 | 猫猫 | **待执行** |
-| T6.5 | 联机界面（含 T0.5、T4 消息收发） | 猫猫 | **待执行** |
-| T6.6 | 回放、声音、存储、中文输入、桌面壳 | 猫猫 | **待执行** |
-| T6.7 | 全设备验收、切换默认、删除旧 JS | 猫猫 + **用户验收** | **待执行** |
+| T6.2 | 画图接口 + 网页壳骨架：能打完一局单机，用户试手感 | 猫猫 + **用户试手感** | **已完成**（main@6efab48，`/play.html` 零手写业务 JS 独立入口已跑通浅色 4399 主菜单 → 单机对 Laika / 本地 2P/3P → 打完一局自动进第 2 局 + 多场景 `render_png`；待用户一并试手感） |
+| T6.3 | 补齐战斗画面与菜单（含 main 上后加的功能） | 猫猫 | **已完成**（补齐三态防遮挡头顶名牌、`SimEvent` 武器胶囊击杀流、2～8 人自由组队构建器、4-Tab 设置与模组工坊 UI + 电脑 `1384×960` / 手机 `1280×590` 双分辨率 PNG 自查，已按用户要求彻底剔除坦克观战尾迹） |
+| T6.4 | 触屏操作与手机界面适配，用户在手机上试玩 | 猫猫 + **用户手机试玩** | **已完成（待用户手机试玩）**（单摇杆 `smart`/`heading` + 内圈原地精转 + 遥控弹偏航、9 连点独立开火 + 震动、横竖屏独立拖拽缩放编辑器、CSS `90°` 软横屏逆变换、四边安全区与碰键鼠自动隐藏） |
+| T6.5 | 联机界面（含 T0.5、T4 消息收发） | 猫猫 | **已完成**（纯 Rust WebSocket 联机大厅/帧同步/快照自愈、`T0.5` 双阶段回显确认状态机、`T3` `BotBridge` 兼容、`T4` `*_ext` 收发与 5-tick 限频；已实测 `/play.html` 与旧版 `/` 同房帧同步对战 `0 不同步`；手机流量网络延迟未测） |
+| T6.6 | 回放、声音、存储、中文输入、桌面壳 | 猫猫 | **已完成**（31 种音效 Web Audio `-10dB` 压缩混音 + 手势解锁与切后台恢复、`.ttrep` v1/v2 百帧关键帧回放/五档变速/`G` 残局接管/`Backspace` 比特级退回、自动存回放 + `sendBeacon`/离线补传 + 拖拽导入导出、透明 `#tank-ime-input` 中文输入法与粘贴、`/api/preferences` 随机端口落盘 + `tank_desktop.exe --play`） |
+| T6.7 | 全设备验收、切换默认、删除旧 JS | 猫猫 + **用户验收** | **进行中（待用户试玩 `/play.html` 与 `tank_desktop.exe --play` 确认后切默认 `/` 并删旧 JS）** |
 | T7 | 界面与信息展示（想法、按键、击杀提示、精彩时刻、bot 身份、HUD） | 猫猫 | 草案（T6 之后定稿） |
 
 ### T0.1 sim.wasm 与真实引擎对齐
@@ -452,6 +452,20 @@
    - **落地内容**：在 `crates/tank_client` 新增 `mouse.rs`（原版 4399 经典 360° 瞬转与新版 120px 智能倒车双鼠标模式 + 60px 拴绳准星，严格仅绑本地真人槽）、`session.rs`（严格 40ms 定步长消费 `Keyboard`/`MouseController` 输入队列、单人 `WASD+Space/Q` 与 `方向键+M` 双键区 9 连点合并、Laika `visible_for(None)` 公平视野决策、沙盒试枪 `1~8/9/0/C` 与乱斗刷箱、`Frozen` 结算期 `RenderSnapshot` 胜负推导、跨局自动封存 `.ttrep` v2 `RoundRecorder`）与 `ui.rs`（`2af1767` 浅色 4399 右侧 9 钮快捷栏、居中 `760×540` 4-Tab 悬浮主菜单、开局 59-tick 出生定位名牌、顶部胜负/平局横幅）；扩充 `examples/render_png.rs` 支持 `--scene <busy|menu|duel|victory>` 四场景自查出图；在 `crates/tank_web/src/play_shell.rs` + `web/play.html` 提供零手写业务 JS（仅 2 行 ES 模块加载）的新前端并存入口 `/play.html`（纯 Rust 绑定键鼠/`blur`/`visibilitychange` 停帧与异步加载 75 张原版贴图，预置透明锚定 `#tank-ime-input`）。
    - **当前产物体积**：`web/pkg/tank_web_bg.wasm` 原始 **`1,040.8 KB`（`1,040,810 B`）** / `gzip -9` **`395.9 KB`（`395,892 B`）**；`tank_web.js` **`36.5 KB`**（gzip **`7.3 KB`**）；`play.html` **`1.35 KB`**（gzip **`0.67 KB`**）——三件套合计 gzip **`403.9 KB`（`0.39 MB`）**。
    - **已测 / 没测**：已测全工作区 **268 项单测全过（`-D warnings` 0 警告，含单人双键区 9 连点、Esc 开关菜单防幽灵移动、完整打完第 1 局进第 2 局及 `.ttrep` v2 逐帧无损复盘单测）**、`render_png` 导出 `menu / duel / victory` 三张 `1384×960` PNG 自查通过、`tools/e2e_smoke.py` 通过、本机浏览器实机访问 `http://127.0.0.1:18080/play.html` 跑通「主菜单 → 单机挑战 Laika → 双键区与经典鼠标开火 → 第 1 局胜负横幅 → 自动进第 2 局比分累加 → Esc 暂停恢复」（0 控制台错误、0 Panic）；**没测**：真人玩家主观手感体验（待用户在电脑上亲自试玩反馈）、`T6.3~T6.6` 尚未接入的 2～8 人自由组队 UI / 联机大厅 UI / Web Audio 发声 / 回放播放器 UI / 手机触屏摇杆。
+7. **T6.3 ～ T6.6 全量纯 Rust 前端功能收口交付（2026-12-10，请用户直接试玩 `/play.html` 与 `tank_desktop.exe --play`）**：
+   - **落地内容**：
+     - **`T6.3` 战斗画面与 4-Tab 全功能菜单**：在 `crates/tank_client` 新增 `spectator_hud.rs`（`LabelMode` 透标/精简/隐藏三态世界缩放头顶名牌，含贴顶翻转、重叠确定性推挤、近战/弹道靠近 `0.08` 自动降透，以及右上角 `SimEvent::Kill` 9 武器彩色胶囊击杀播报；按用户当面指令**彻底剔除坦克移动观战尾迹**），并将 `ui.rs` 扩充为完整 4-Tab 浅色弹窗（`Tab 1` 1v1 预设 + 5 种内置/社区 AI 选择与高阶 AI 自动转 `T0.5` 开房；`Tab 2` 2～8 人自由编队构建器 + 在线联机大厅；`Tab 3` 武器奖池/物理/音量/高刷/鼠标/名牌/触屏双栏设置；`Tab 4` 回放库分页/本地导入导出 + `/api/mods` 皮肤包/音效包热切换，局部缺失资源逐项回退 `4399_original`）。
+     - **`T6.4` 移动端触屏与界面适配**：新增 `touch.rs`（`Smart` `118°/96°` 倒车滞回与 `Heading` 双模式单摇杆、`0.14..0.36` 内圈纯转向环、遥控导弹偏航接管、多点触控 9 连点开火队列 + 12ms 震动脉冲、`(pointer: coarse) and (hover: none)` 自动激活与碰物理键鼠自动隐藏、横竖屏独立键位拖拽缩放编辑器、CSS `90°` 软横屏逆坐标变换与四边 `safe-area-inset-*` 安全区避让）。
+     - **`T6.5`（含 `T0.5`、`T3`、`T4` 底层）联机客户端**：新增 `net_client.rs`（纯 Rust 零 Socket 状态机 + `web_sys::WebSocket` 二进制桥接；`T0.5` `AutoRoomPlan` 严格等首轮 `LobbyUpdate` 在座人数达标后再按实际在座顺序发 `SetTeams`、再等次轮 `LobbyUpdate` 逐席核对 `seat.team` 一致后才发 `StartMatch`，不一致直接报中文错误阻断绝不退化混战；`T3` `SeatRole::BotBridge` 席位兼容且不误套 Laika 深灰；`T4` 全面切换 `encode_client_input_ext` / `decode_server_msg_ext`，含 `sanitize_team_msg` 全控制字符过滤、5-tick 冷却、32 条环形缓冲与 `.ttrep` v2 `TeamSay` 记录；64-tick 校验和失步自动请求 `RequestSnapshot` 自愈）。
+     - **`T6.6` 回放、声音、存储、中文输入与桌面壳**：新增 `audio.rs`（31 种 `SoundClip` 与 `SoundTracker` 全武器状态机：每帧最多 2 声反弹、破片撞墙 2-tick 节流、加特林预热/电机循环/收枪、追踪弹迷宫 BFS 格距变频 ping、遥控弹 38-tick 信号、隐形雷五段音效、死光喷发防蓄力阵亡误播）与 `crates/tank_web/src/web_audio.rs`（Web Audio `-10dB` 动态压缩主总线、首次手势解锁、`visibilitychange`/`focus` 自动恢复及音效包覆盖回退）；新增 `replay_player.rs`（`.ttrep` v1/v2 百帧二进制关键帧快跳、击杀红点刻度、五档变速、`G` 任意帧残局接管对战实时 `LaikaBot`、`Backspace` 100% 比特级退回原片、不透明纯白回放底栏）；在 `play_shell.rs` + `tank_server` 打通透明锚定 `#tank-ime-input` 中文输入法选字与剪贴板粘贴/复制、`GET/POST /api/preferences` 原子落盘 `logs/preferences.json`（解决 `tank_desktop.exe` `127.0.0.1:0` 随机端口跨重启持久化）、每局自动上传 `/api/replays/save` + `pagehide`/`beforeunload` `sendBeacon` 刷盘 + `localStorage` 离线待传补传 + `.ttrep` 拖拽/文件选择导入与 Blob 下载；`tank_desktop.exe` 新增 `--play` / `--entry <path>` 参数（过渡期默认仍保持 `/`）。
+   - **当前完整版产物体积（`wasm-bindgen` Release）**：
+     - `web/pkg/tank_web_bg.wasm`：原始 **`1,634.11 KB`（`1,634,111 B` / `1,595.81 KiB`）**，`gzip -9` **`594.82 KB`（`594,818 B` / `580.88 KiB`）**；
+     - `web/pkg/tank_web.js`：原始 **`60.30 KB`（`60,303 B`）**，`gzip -9` **`10.39 KB`（`10,390 B`）**；
+     - `web/play.html`：原始 **`2.00 KB`（`2,001 B`）**，`gzip -9` **`0.88 KB`（`881 B`）**；
+     - 首屏三件套合计：原始 **`1,696.42 KB`（`1.62 MiB`）**，`gzip -9` **`606.09 KB`（`0.58 MiB`）**，远低于“几 MB 以内”目标，且保持手写业务 JS 为 **0**。
+   - **已测 / 没测**：
+     - **已测**：全工作区 **304 项单测全过（`RUSTFLAGS="-D warnings"` 0 警告）**；`py -3 tools/e2e_smoke.py` 全链路冒烟通过；`tank_server` 跨随机端口（`:28991` → 重启 `:28992`）`/api/preferences` 磁盘落盘恢复通过；`render_png` 导出桌面 `1384×960`（`multi_8p`、`settings`、`replay_bar`）与手机横屏 `1280×590`（`menu`、`multi_8p`、`touch_mobile`）共 6 张新增自查 PNG 逐张肉眼核验通过（字迹清晰、无出框、无缺字方块、触控键位与底栏/侧栏零重叠、零坦克尾迹）；本机 Chromium 浏览器实机 E2E 跑通 `/play.html` 本地 2P 键盘操控与重开自动落盘 `.ttrep` v2、**新前端 `/play.html`（`RustHost`）与旧前端 `/`（`LegacyGuest`）进同一房间 `t6_coexist_pro` 帧同步对战（`24-25 TPS`、`0 不同步`、`0 控制台错误`）**，以及 Tab 4 点击刚刚录下的联机回放 → `G` 残局接管 → `Backspace` 精确退回 `#181/956` 帧暂停态。
+     - **没测**：用户本人电脑与手机真机主观操控手感体验（经典鼠标、虚拟摇杆 `smart`/`heading` 手感）、手机蜂窝流量网络下 `T6.5` 联机延迟体感、iOS Safari / macOS Safari / Windows Firefox 实机浏览器，以及 `tank_desktop.exe --play` 弹出原生 WebView2 窗口后的手工交互。按 `T6.7` 与并存原则，旧默认入口 `/` 与旧 JS 暂未改动，等用户试玩确认后再切默认并删除旧 JS。
 
 ## 更新记录
 

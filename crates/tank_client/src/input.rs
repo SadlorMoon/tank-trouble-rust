@@ -310,8 +310,17 @@ impl Keyboard {
     }
 
     /// Convenience helper when the browser window/tab loses focus (`blur` / `visibilitychange`).
+    /// Marks the window inactive until `set_window_active(true, ...)` or `ensure_window_active()`.
     pub fn clear_on_blur(&mut self) {
         self.set_window_active(false, true, || None);
+    }
+
+    /// Re-activates keyboard sampling after focus returns or when live DOM key events arrive.
+    pub fn ensure_window_active(&mut self) {
+        if !self.window_active {
+            self.window_active = true;
+            self.blocked.fill(false);
+        }
     }
 
     pub fn set_window_active(

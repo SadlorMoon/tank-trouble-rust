@@ -2132,6 +2132,7 @@ dependencies = [
  "serde_json",
  "tank_ai",
  "tank_core",
+ "tank_net",
  "tiny-skia",
  "ttf-parser",
 ]

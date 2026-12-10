@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::net::TcpStream;
@@ -22,6 +22,8 @@ const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const CACHE_NO_STORE: &str = "no-cache, no-store, must-revalidate";
 const CACHE_STATIC_1D: &str = "public, max-age=86400";
 const CACHE_NO_CACHE: &str = "no-cache";
+
+static PREFS_IO_LOCK: Mutex<()> = Mutex::new(());
 
 /// Peek enough of an incoming TCP connection to classify WebSocket upgrade vs plain HTTP.
 pub(crate) async fn peek_http_head(stream: &TcpStream, buf: &mut [u8]) -> io::Result<usize> {
@@ -322,6 +324,44 @@ async fn build_http_response(raw_req: &[u8], state: &ServerState) -> HttpRespons
             };
         }
 
+        if decoded_path == "/api/preferences" {
+            if declared_len > MAX_POST_BODY_BYTES || body_bytes.len() > MAX_POST_BODY_BYTES {
+                return HttpResponse::text(
+                    413,
+                    "Payload Too Large",
+                    "413 Payload Too Large\n",
+                    false,
+                );
+            }
+            let Ok(body_str) = std::str::from_utf8(body_bytes) else {
+                return HttpResponse::text(400, "Bad Request", "invalid utf-8 body\n", false);
+            };
+            let clean_json = match validate_preferences_json_object(body_str) {
+                Ok(valid) => valid.to_string(),
+                Err(reason) => return HttpResponse::text(400, "Bad Request", reason, false),
+            };
+            let repo_root = state.repo_root.clone();
+            return match tokio::task::spawn_blocking(move || {
+                save_preferences_json(&repo_root, &clean_json)
+            })
+            .await
+            {
+                Ok(Ok(())) => HttpResponse::json("{\"ok\":true}".to_string(), false),
+                Ok(Err(err_msg)) => HttpResponse::text(
+                    500,
+                    "Internal Server Error",
+                    &err_msg,
+                    false,
+                ),
+                Err(_) => HttpResponse::text(
+                    500,
+                    "Internal Server Error",
+                    "500 Internal Server Error\n",
+                    false,
+                ),
+            };
+        }
+
         if decoded_path != "/api/telemetry" {
             return HttpResponse::method_not_allowed();
         }
@@ -368,6 +408,20 @@ async fn build_http_response(raw_req: &[u8], state: &ServerState) -> HttpRespons
             .telemetry
             .stats_json(state.config.tick_hz, state.active_ws_clients());
         return HttpResponse::json(body, head_only);
+    }
+
+    if decoded_path == "/api/preferences" {
+        let repo_root = state.repo_root.clone();
+        let task = tokio::task::spawn_blocking(move || load_preferences_json(&repo_root));
+        return match task.await {
+            Ok(body) => HttpResponse::json(body, head_only),
+            Err(_) => HttpResponse::text(
+                500,
+                "Internal Server Error",
+                "500 Internal Server Error\n",
+                head_only,
+            ),
+        };
     }
 
     if decoded_path == "/api/bots" {
@@ -970,4 +1024,184 @@ fn json_str_any<'a>(
     keys.iter()
         .find_map(|&wanted| map.get(wanted).and_then(serde_json::Value::as_str))
         .filter(|s| !s.is_empty())
+}
+
+// ============================================================================
+// /api/preferences local persistence (for random-port WebView2 desktop shell)
+// ============================================================================
+
+fn validate_preferences_json_object(raw: &str) -> Result<&str, &'static str> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return Err("preferences body must be a JSON object\n");
+    }
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(serde_json::Value::Object(_)) => Ok(trimmed),
+        _ => Err("invalid JSON object syntax\n"),
+    }
+}
+
+fn load_preferences_json(repo_root: &Path) -> String {
+    let _guard = PREFS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prefs_path = repo_root.join("logs").join("preferences.json");
+    if let Ok(raw) = fs::read_to_string(&prefs_path) {
+        if let Ok(valid) = validate_preferences_json_object(&raw) {
+            return valid.to_string();
+        }
+    }
+    String::from("{}")
+}
+
+fn save_preferences_json(repo_root: &Path, json_object: &str) -> Result<(), String> {
+    let _guard = PREFS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let logs_dir = repo_root.join("logs");
+    fs::create_dir_all(&logs_dir).map_err(|e| format!("create logs dir failed: {e}\n"))?;
+    let target_path = logs_dir.join("preferences.json");
+    let tmp_path = logs_dir.join("preferences.json.tmp");
+    fs::write(&tmp_path, json_object.as_bytes())
+        .map_err(|e| format!("write temp preferences failed: {e}\n"))?;
+    if fs::rename(&tmp_path, &target_path).is_err() {
+        fs::write(&target_path, json_object.as_bytes())
+            .map_err(|e| format!("overwrite preferences failed: {e}\n"))?;
+        let _ = fs::remove_file(&tmp_path);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{spawn_server, ServerConfig};
+    use std::net::SocketAddr;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn send_raw_http(addr: SocketAddr, req: &[u8]) -> (u16, String, String) {
+        let mut stream = TcpStream::connect(addr).await.expect("connect test HTTP");
+        stream.write_all(req).await.expect("write HTTP request");
+        let mut raw_resp = Vec::new();
+        stream
+            .read_to_end(&mut raw_resp)
+            .await
+            .expect("read HTTP response");
+        let hdr_end = find_header_terminator(&raw_resp).expect("HTTP header terminator");
+        let headers = String::from_utf8_lossy(&raw_resp[..hdr_end]).into_owned();
+        let body = String::from_utf8_lossy(&raw_resp[hdr_end + 4..]).into_owned();
+        let status_code = headers
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .expect("HTTP status code");
+        (status_code, headers, body)
+    }
+
+    #[tokio::test]
+    async fn api_preferences_get_default_atomic_post_utf8_roundtrip_and_rejects_invalid_json() {
+        let unique_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp_root = std::env::temp_dir().join(format!(
+            "tank_prefs_http_test_{}_{}",
+            std::process::id(),
+            unique_nanos
+        ));
+        let temp_web = temp_root.join("web");
+        fs::create_dir_all(&temp_web).expect("create temp web dir");
+
+        let srv = spawn_server(ServerConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            web_dir: Some(temp_web),
+            ..ServerConfig::default()
+        })
+        .await
+        .expect("spawn test server");
+        let addr = srv.local_addr();
+
+        // 1. Initial GET /api/preferences before file exists returns 200 `{}` with no-store cache header.
+        let (code, hdrs, body) = send_raw_http(
+            addr,
+            b"GET /api/preferences HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(body, "{}");
+        assert!(hdrs
+            .to_ascii_lowercase()
+            .contains("content-type: application/json; charset=utf-8"));
+        assert!(hdrs
+            .to_ascii_lowercase()
+            .contains("cache-control: no-cache, no-store, must-revalidate"));
+
+        // 2. POST /api/preferences with Chinese nickname, keybinds, and audio volume persists atomically.
+        let saved_payload = r#"{"nickname":"猫猫驾驶员","volume":0.64,"muted":false,"mouseMode":"classic","keys":{"p1Fire":"Space","restart":"KeyR"}}"#;
+        let post_req = format!(
+            "POST /api/preferences HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            saved_payload.len(),
+            saved_payload
+        );
+        let (post_code, _, post_body) = send_raw_http(addr, post_req.as_bytes()).await;
+        assert_eq!(post_code, 200);
+        assert_eq!(post_body, "{\"ok\":true}");
+        assert!(temp_root.join("logs").join("preferences.json").is_file());
+
+        // 3. Subsequent GET & HEAD /api/preferences read back the exact persisted UTF-8 JSON.
+        let (get2_code, _, get2_body) = send_raw_http(
+            addr,
+            b"GET /api/preferences HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert_eq!(get2_code, 200);
+        assert_eq!(get2_body, saved_payload);
+
+        let (head_code, _, head_body) = send_raw_http(
+            addr,
+            b"HEAD /api/preferences HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert_eq!(head_code, 200);
+        assert!(head_body.is_empty());
+
+        // 4. Invalid non-JSON garbage and non-object JSON must return 400 Bad Request without corrupting disk.
+        let garbage = "not valid json {{{";
+        let bad_req = format!(
+            "POST /api/preferences HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",
+            garbage.len(),
+            garbage
+        );
+        let (bad_code, _, _) = send_raw_http(addr, bad_req.as_bytes()).await;
+        assert_eq!(bad_code, 400);
+
+        let arr_body = "[1,2,3]";
+        let arr_req = format!(
+            "POST /api/preferences HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",
+            arr_body.len(),
+            arr_body
+        );
+        let (arr_code, _, _) = send_raw_http(addr, arr_req.as_bytes()).await;
+        assert_eq!(arr_code, 400);
+
+        // 5. Oversized payload (> 8 KiB) returns 413 Payload Too Large.
+        let huge = format!("{{\"pad\":\"{}\"}}", "x".repeat(MAX_POST_BODY_BYTES + 64));
+        let huge_req = format!(
+            "POST /api/preferences HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",
+            huge.len(),
+            huge
+        );
+        let (huge_code, _, _) = send_raw_http(addr, huge_req.as_bytes()).await;
+        assert_eq!(huge_code, 413);
+
+        // Original saved JSON remains completely intact after rejected requests.
+        let (get3_code, _, get3_body) = send_raw_http(
+            addr,
+            b"GET /api/preferences HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        assert_eq!(get3_code, 200);
+        assert_eq!(get3_body, saved_payload);
+
+        srv.shutdown().await;
+        let _ = fs::remove_dir_all(&temp_root);
+    }
 }

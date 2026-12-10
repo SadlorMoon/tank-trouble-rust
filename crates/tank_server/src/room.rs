@@ -2524,4 +2524,77 @@ mod tests {
             vec![(0, 0, expected_64.as_str()), (5, 0, "ready  flank")]
         );
     }
+
+    #[test]
+    fn host_adding_bots_before_setting_teams_preserves_assigned_teams_on_match_start() {
+        let mut room = Room::new("t05-add-bots-then-set-teams".to_string(), 25);
+        let (tx_host, mut rx_host) = mpsc::channel(32);
+        room.handle_join(1, "Host".into(), SeatRole::Human, None, 101, tx_host);
+
+        // Configure 4-seat custom-team room (`team_2v2: false` so teams come solely from `SetTeams`).
+        room.handle_client_message(
+            1,
+            ClientMsg::HostCommand(HostAction::SetConfig(RoomConfig {
+                max_tanks: 4,
+                team_2v2: false,
+                ..RoomConfig::default()
+            })),
+        );
+
+        // T0.5 sequence: add all 3 AI bots (Laika, Master4399, Sniper) BEFORE sending `SetTeams`.
+        for bot_kind in [0u8, 1u8, 2u8] {
+            room.handle_client_message(
+                1,
+                ClientMsg::HostCommand(HostAction::AddBot { bot_kind }),
+            );
+        }
+        assert_eq!(
+            room.seats.iter().filter(|s| s.occupied).count(),
+            4,
+            "host + 3 AI bots must occupy all 4 seats before SetTeams"
+        );
+        while rx_host.try_recv().is_ok() {}
+
+        let teams = [0, 0, 1, 1, 0, 0, 0, 0];
+        room.handle_client_message(
+            1,
+            ClientMsg::HostCommand(HostAction::SetTeams { len: 4, teams }),
+        );
+
+        let lobby_echo = match rx_host.try_recv().expect("host receives SetTeams LobbyUpdate") {
+            OutboundFrame::Binary(b) => ServerMsg::decode(&b).expect("decode LobbyUpdate"),
+            OutboundFrame::Pong(_) => panic!("unexpected Pong"),
+        };
+        match lobby_echo {
+            ServerMsg::LobbyUpdate { seats, .. } => {
+                assert_eq!(seats.len(), 4);
+                assert_eq!(
+                    [seats[0].team, seats[1].team, seats[2].team, seats[3].team],
+                    [Some(0), Some(0), Some(1), Some(1)]
+                );
+            }
+            other => panic!("expected LobbyUpdate after SetTeams, got {other:?}"),
+        }
+
+        room.handle_client_message(
+            1,
+            ClientMsg::HostCommand(HostAction::StartMatch { seed: Some(4399) }),
+        );
+        assert!(
+            room.has_active_match(),
+            "match with 4 occupied seats and 2 distinct teams must start cleanly"
+        );
+
+        let active = room.active_match.as_ref().expect("active match");
+        assert_eq!(
+            [0usize, 1, 2, 3].map(|slot| active.battle.team_of(slot)),
+            [Some(0), Some(0), Some(1), Some(1)],
+            "authoritative battle must preserve [0, 0, 1, 1] teams and never degrade to FFA"
+        );
+        assert_eq!(
+            [0usize, 1, 2, 3].map(|slot| active.snapshot.team_of(slot)),
+            [Some(0), Some(0), Some(1), Some(1)],
+            "initial RenderSnapshot must also preserve [0, 0, 1, 1] teams"
+        );
+    }
 }

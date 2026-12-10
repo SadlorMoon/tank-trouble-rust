@@ -1,20 +1,24 @@
 //! Pure-Rust local match session kernel (`GameSession`) driving 25 Hz fixed-step simulation,
-//! high-refresh interpolation, dual-keyzone human input merging, fair `visible_for(None)`
-//! `LaikaBot` AI decisions, brawl crate pacing, round rollover outcome banners, and
-//! bit-exact `.ttrep` v2 `RoundRecorder` archiving.
+//! high-refresh interpolation, 2～8P free-team formation (`teams: Vec<Option<u8>>`, zero implicit
+//! 6P 3v3, full friendly fire), dual-keyzone + touch human input merging, fair `visible_for(None)`
+//! `LaikaBot` AI decisions, `SpectatorHud` overhead labels & kill feed (no tank trails),
+//! `SoundTracker` cues, brawl crate pacing, round outcome banners, and `.ttrep` v2 auto-archiving.
 
 use tank_ai::{LaikaBot, LaikaStatus, WorldThreats};
 use tank_core::{
     encode_input, Battle, BattleSettings, CrateSettings, EquipmentKind, Hit, MazeOptions,
-    ReplayActionKind, RenderSnapshot, RoundPhase, RoundRecorder, TankInput, WeaponKind,
+    RenderSnapshot, ReplayActionKind, RoundPhase, RoundRecorder, TankInput, WeaponKind,
     BRAWL_CRATE_INTERVAL_TICKS, MAX_PLAYABLE_TANKS,
 };
 
+use crate::audio::{SoundCue, SoundTracker};
 use crate::input::Keyboard;
 use crate::interpolate::Interpolator;
 use crate::mouse::{MouseController, MouseMode};
 use crate::painter::{Painter, Viewport};
 use crate::render::{arena_origin, RenderOptions, SceneRenderer, TankColors};
+use crate::spectator_hud::{LabelMode, SpectatorHud};
+use crate::touch::TouchController;
 use crate::{BusyFrameCounts, RawAssetPack};
 
 const TICK_MS: f64 = 40.0;
@@ -41,10 +45,10 @@ impl DuelPreset {
 
     pub const fn title(self) -> &'static str {
         match self {
-            Self::VsLaika => "单机挑战 Laika",
+            Self::VsLaika => "单机挑战 AI",
             Self::LocalTwo => "双人同屏对战",
             Self::LocalThree => "三人同屏混战",
-            Self::LaikaWatch => "双 Laika 观战",
+            Self::LaikaWatch => "双 AI 观战演练",
         }
     }
 
@@ -59,7 +63,7 @@ impl DuelPreset {
 
     pub const fn subtitle(self) -> &'static str {
         match self {
-            Self::VsLaika => "WASD/方向键 或 4399 经典鼠标直面对决原版 Laika 猎犬",
+            Self::VsLaika => "WASD/方向键/触屏 或 4399 经典鼠标直面对决 AI",
             Self::LocalTwo => "P1 WASD+空格/Q · P2 方向键+M 同屏零延迟对抗",
             Self::LocalThree => "P1 WASD · P2 方向键 · P3 IJKL+O（开启鼠标时 P3 由鼠标操控）",
             Self::LaikaWatch => "两台原版 Laika AI 自动走位博弈与道具争夺演练",
@@ -104,6 +108,27 @@ impl FramePacing {
         }
     }
 
+    pub const fn as_id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Hz120 => "120",
+            Self::Hz90 => "90",
+            Self::Hz60 => "60",
+            Self::Hz25 => "25",
+        }
+    }
+
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "auto" | "Auto" => Some(Self::Auto),
+            "120" | "Hz120" => Some(Self::Hz120),
+            "90" | "Hz90" => Some(Self::Hz90),
+            "60" | "Hz60" => Some(Self::Hz60),
+            "25" | "Hz25" => Some(Self::Hz25),
+            _ => None,
+        }
+    }
+
     pub const fn min_frame_interval_ms(self) -> Option<f64> {
         match self {
             Self::Auto => None,
@@ -115,14 +140,23 @@ impl FramePacing {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MatchSetup {
     pub preset: DuelPreset,
     pub slots: Vec<SlotRole>,
     pub player_names: Vec<String>,
+    /// Per-slot team assignment:
+    /// - `None` = independent free-for-all tank
+    /// - `Some(0..=7)` = Red / Blue / Green / Yellow / Purple / Cyan / Pink / Teal
+    /// When all entries are `None`, `custom_teams` is NOT set on `Battle` (pure FFA even at 6 tanks).
+    /// When at least one entry is `Some(t)`, every `None` slot receives a unique non-conflicting team ID.
+    pub teams: Vec<Option<u8>>,
     pub brawl: bool,
     pub large_maze: bool,
     pub max_bullets: usize,
+    pub crate_max: usize,
+    pub crate_interval_mult: f64,
+    pub use_smooth_collision: bool,
     pub seed: u64,
 }
 
@@ -156,15 +190,109 @@ impl MatchSetup {
                 vec!["Laika 1".to_owned(), "Laika 2".to_owned()],
             ),
         };
+        let count = slots.len();
         Self {
             preset,
             slots,
             player_names,
+            teams: vec![None; count],
             brawl,
             large_maze,
             max_bullets: max_bullets.clamp(1, 10),
+            crate_max: 3,
+            crate_interval_mult: 1.0,
+            use_smooth_collision: true,
             seed,
         }
+    }
+}
+
+/// Counts how many distinct factions exist among `teams[..count]`, where each `None`
+/// counts as its own independent 1-tank faction and each `Some(t % 8)` groups teammates.
+pub fn count_distinct_factions(teams: &[Option<u8>], count: usize) -> usize {
+    let n = count.min(teams.len());
+    let mut explicit_mask = 0u8;
+    let mut solo_count = 0usize;
+    for item in teams.iter().take(n) {
+        match *item {
+            Some(tid) => explicit_mask |= 1u8 << (tid % 8),
+            None => solo_count += 1,
+        }
+    }
+    (explicit_mask.count_ones() as usize) + solo_count
+}
+
+/// Resolves `teams[..count]` into an explicit `Battle::set_custom_teams` slice when at least
+/// one slot has `Some(0..=7)`. Returns `None` when all slots are `None` (pure FFA).
+pub fn resolve_custom_teams(teams: &[Option<u8>], count: usize) -> Option<Vec<u8>> {
+    if count < 2 {
+        return None;
+    }
+    let any_explicit = (0..count).any(|i| teams.get(i).copied().flatten().is_some());
+    if !any_explicit {
+        return None;
+    }
+
+    let mut used = [false; 16];
+    for i in 0..count {
+        if let Some(tid) = teams.get(i).copied().flatten() {
+            used[usize::from(tid % 8)] = true;
+        }
+    }
+
+    let mut resolved = Vec::with_capacity(count);
+    let mut next_cand = 0usize;
+    for i in 0..count {
+        if let Some(tid) = teams.get(i).copied().flatten() {
+            resolved.push(tid % 8);
+        } else {
+            while next_cand < used.len() && used[next_cand] {
+                next_cand += 1;
+            }
+            let assigned = if next_cand < used.len() {
+                used[next_cand] = true;
+                next_cand as u8
+            } else {
+                (8 + i) as u8
+            };
+            resolved.push(assigned);
+        }
+    }
+
+    // `Battle::set_custom_teams` requires >= 2 distinct team numbers.
+    let first = resolved[0];
+    if resolved.iter().all(|&t| t == first) {
+        return None;
+    }
+    Some(resolved)
+}
+
+pub const fn team_cn_name(tid: u8) -> &'static str {
+    match tid % 8 {
+        0 => "红队",
+        1 => "蓝队",
+        2 => "绿队",
+        3 => "黄队",
+        4 => "紫队",
+        5 => "青队",
+        6 => "粉队",
+        _ => "碧队",
+    }
+}
+
+pub const fn team_short_label(team: Option<u8>) -> &'static str {
+    match team {
+        None => "独立",
+        Some(tid) => match tid % 8 {
+            0 => "红队",
+            1 => "蓝队",
+            2 => "绿队",
+            3 => "黄队",
+            4 => "紫队",
+            5 => "青队",
+            6 => "粉队",
+            _ => "碧队",
+        },
     }
 }
 
@@ -174,20 +302,38 @@ pub enum RoundOutcome {
     Draw,
 }
 
+#[derive(Clone, Debug)]
+pub struct RecordedLocalReplay {
+    pub seq: u32,
+    pub tag: String,
+    pub title: String,
+    pub subtitle: String,
+    pub total_ticks: u32,
+    pub tank_count: u8,
+    pub bytes: Vec<u8>,
+}
+
 pub struct GameSession {
     setup: MatchSetup,
     battle: Battle,
     interpolator: Interpolator,
     renderer: SceneRenderer,
+    spectator_hud: SpectatorHud,
+    sound_tracker: SoundTracker,
+    sound_cues: Vec<SoundCue>,
     keyboard: Keyboard,
     mouse: MouseController,
+    touch_override: Option<TankInput>,
     bots: Vec<Option<LaikaBot>>,
     threats_scratch: WorldThreats,
     hits_scratch: Vec<Hit>,
     inputs_scratch: Vec<TankInput>,
     input_bytes_scratch: Vec<u8>,
     recorder: RoundRecorder,
+    replay_seq: u32,
     completed_replays: Vec<Vec<u8>>,
+    recorded_entries: Vec<RecordedLocalReplay>,
+    pending_upload_replays: Vec<(String, Vec<u8>)>,
     next_brawl_crate_tick: Option<u64>,
     round_start_tick: u64,
     accum_ms: f64,
@@ -195,13 +341,13 @@ pub struct GameSession {
     audio_muted: bool,
     use_skin: bool,
     show_probes: bool,
-    show_nameplates: bool,
     menu_paused: bool,
 }
 
 impl GameSession {
     pub fn new(seed: u64, pack: Option<&RawAssetPack>) -> Self {
-        let setup = MatchSetup::from_preset(DuelPreset::VsLaika, false, false, 5, seed);
+        let mut setup = MatchSetup::from_preset(DuelPreset::VsLaika, false, false, 5, seed);
+        normalize_setup(&mut setup);
         let (battle, fixed_maze) = build_battle_from_setup(&setup);
         let bots = build_bots_for_round(&setup, &battle);
         let recorder =
@@ -215,20 +361,30 @@ impl GameSession {
         // Keep `p2_human_active = true` so `ArrowKeys + KeyM` feeds `fire_presses[1]` in 1P mode too.
         keyboard.set_p2_human_active(true);
 
+        let mut spectator_hud = SpectatorHud::new();
+        sync_bot_thoughts(&mut spectator_hud, &bots, &battle);
+
         Self {
             setup,
             battle,
             interpolator,
             renderer,
+            spectator_hud,
+            sound_tracker: SoundTracker::new(),
+            sound_cues: Vec::with_capacity(32),
             keyboard,
             mouse: MouseController::new(),
+            touch_override: None,
             bots,
             threats_scratch: WorldThreats::new(),
             hits_scratch: Vec::with_capacity(MAX_PLAYABLE_TANKS),
             inputs_scratch: Vec::with_capacity(MAX_PLAYABLE_TANKS),
             input_bytes_scratch: Vec::with_capacity(MAX_PLAYABLE_TANKS),
             recorder,
+            replay_seq: 0,
             completed_replays: Vec::new(),
+            recorded_entries: Vec::new(),
+            pending_upload_replays: Vec::new(),
             next_brawl_crate_tick: None,
             round_start_tick,
             accum_ms: 0.0,
@@ -236,7 +392,6 @@ impl GameSession {
             audio_muted: false,
             use_skin: true,
             show_probes: false,
-            show_nameplates: true,
             menu_paused: false,
         }
     }
@@ -264,6 +419,10 @@ impl GameSession {
 
         self.interpolator = Interpolator::new(&self.battle);
         self.renderer.update_vfx(self.interpolator.current());
+        self.spectator_hud.clear();
+        sync_bot_thoughts(&mut self.spectator_hud, &self.bots, &self.battle);
+        self.sound_cues.push(SoundCue::StopAllLoops);
+        self.sound_tracker.reset();
         self.keyboard.reset();
         self.keyboard.set_p2_human_active(true);
         self.keyboard
@@ -276,6 +435,7 @@ impl GameSession {
         if self.battle.restart_round().is_err() {
             return;
         }
+        apply_teams_to_battle(&self.setup, &mut self.battle);
         self.bots = build_bots_for_round(&self.setup, &self.battle);
         self.recorder = RoundRecorder::start(
             &self.battle,
@@ -289,10 +449,44 @@ impl GameSession {
 
         self.interpolator = Interpolator::new(&self.battle);
         self.renderer.update_vfx(self.interpolator.current());
+        self.spectator_hud.clear();
+        sync_bot_thoughts(&mut self.spectator_hud, &self.bots, &self.battle);
+        self.sound_cues.push(SoundCue::StopAllLoops);
+        self.sound_tracker.reset();
         self.keyboard.reset();
         self.keyboard
             .set_round_frozen(self.interpolator.current().frozen());
         self.mouse.clear_trigger_state();
+    }
+
+    /// Seals the in-progress local round if `>= 25` ticks have elapsed and re-arms `RoundRecorder`
+    /// so unloading the tab or switching to Online/Replay mode never loses or duplicates a match.
+    pub fn flush_partial_replay(&mut self) -> Option<(String, Vec<u8>)> {
+        let entry = self.seal_recorder_entry(MIN_PARTIAL_REPLAY_TICKS)?;
+        let out = (entry.tag.clone(), entry.bytes.clone());
+        self.record_completed_entry(entry, false);
+        self.recorder = RoundRecorder::start(
+            &self.battle,
+            self.setup.seed,
+            fixed_maze_for(&self.setup),
+            self.setup.player_names.clone(),
+        );
+        Some(out)
+    }
+
+    /// Flushes `>= 25` ticks into both memory replay list and `pending_upload_replays` before mode switches.
+    pub fn flush_for_mode_switch(&mut self) {
+        if let Some(entry) = self.seal_recorder_entry(MIN_PARTIAL_REPLAY_TICKS) {
+            self.record_completed_entry(entry, true);
+            self.recorder = RoundRecorder::start(
+                &self.battle,
+                self.setup.seed,
+                fixed_maze_for(&self.setup),
+                self.setup.player_names.clone(),
+            );
+        }
+        self.sound_cues.push(SoundCue::StopAllLoops);
+        self.sound_tracker.reset();
     }
 
     pub fn setup(&self) -> &MatchSetup {
@@ -313,6 +507,44 @@ impl GameSession {
 
     pub fn renderer_mut(&mut self) -> &mut SceneRenderer {
         &mut self.renderer
+    }
+
+    pub fn spectator_hud(&self) -> &SpectatorHud {
+        &self.spectator_hud
+    }
+
+    pub fn spectator_hud_mut(&mut self) -> &mut SpectatorHud {
+        &mut self.spectator_hud
+    }
+
+    pub fn label_mode(&self) -> LabelMode {
+        self.spectator_hud.label_mode
+    }
+
+    pub fn set_label_mode(&mut self, mode: LabelMode) {
+        self.spectator_hud.label_mode = mode;
+    }
+
+    pub fn cycle_label_mode(&mut self) -> LabelMode {
+        self.spectator_hud.cycle_label_mode()
+    }
+
+    pub fn drain_sound_cues(&mut self) -> Vec<SoundCue> {
+        std::mem::take(&mut self.sound_cues)
+    }
+
+    pub fn drain_pending_upload_replays(&mut self) -> Vec<(String, Vec<u8>)> {
+        std::mem::take(&mut self.pending_upload_replays)
+    }
+
+    pub fn recorded_entries(&self) -> &[RecordedLocalReplay] {
+        &self.recorded_entries
+    }
+
+    /// Sets an explicit per-tick 5-bit touch input override (useful for headless unit tests).
+    /// When `None`, `step_frame_ms_with_touch` samples the live [`TouchController`] instead.
+    pub fn set_touch_override(&mut self, input: Option<TankInput>) {
+        self.touch_override = input;
     }
 
     pub fn keyboard(&self) -> &Keyboard {
@@ -348,6 +580,10 @@ impl GameSession {
         self.audio_muted
     }
 
+    pub fn set_audio_muted(&mut self, muted: bool) {
+        self.audio_muted = muted;
+    }
+
     pub fn toggle_audio_muted(&mut self) -> bool {
         self.audio_muted = !self.audio_muted;
         self.audio_muted
@@ -355,6 +591,10 @@ impl GameSession {
 
     pub fn use_skin(&self) -> bool {
         self.use_skin
+    }
+
+    pub fn set_use_skin(&mut self, use_skin: bool) {
+        self.use_skin = use_skin;
     }
 
     pub fn toggle_use_skin(&mut self) -> bool {
@@ -366,18 +606,27 @@ impl GameSession {
         self.show_probes
     }
 
+    pub fn set_show_probes(&mut self, show_probes: bool) {
+        self.show_probes = show_probes;
+    }
+
     pub fn toggle_show_probes(&mut self) -> bool {
         self.show_probes = !self.show_probes;
         self.show_probes
     }
 
     pub fn show_nameplates(&self) -> bool {
-        self.show_nameplates
+        self.spectator_hud.label_mode != LabelMode::Hidden
     }
 
     pub fn toggle_show_nameplates(&mut self) -> bool {
-        self.show_nameplates = !self.show_nameplates;
-        self.show_nameplates
+        if self.spectator_hud.label_mode == LabelMode::Hidden {
+            self.spectator_hud.label_mode = LabelMode::FloatingTranslucent;
+            true
+        } else {
+            self.spectator_hud.label_mode = LabelMode::Hidden;
+            false
+        }
     }
 
     pub fn max_bullets(&self) -> usize {
@@ -393,14 +642,59 @@ impl GameSession {
         }
     }
 
+    pub fn crate_max(&self) -> usize {
+        self.setup.crate_max
+    }
+
+    pub fn set_crate_max(&mut self, crate_max: usize) {
+        let clamped = crate_max.min(6);
+        if self.setup.crate_max != clamped {
+            let mut updated = self.setup.clone();
+            updated.crate_max = clamped;
+            self.start_match(updated);
+        }
+    }
+
+    pub fn crate_interval_mult(&self) -> f64 {
+        self.setup.crate_interval_mult
+    }
+
+    pub fn set_crate_interval_mult(&mut self, mult: f64) {
+        let sanitized = sanitize_crate_mult(mult);
+        if (self.setup.crate_interval_mult - sanitized).abs() > 1e-6 {
+            let mut updated = self.setup.clone();
+            updated.crate_interval_mult = sanitized;
+            self.start_match(updated);
+        }
+    }
+
+    pub fn use_smooth_collision(&self) -> bool {
+        self.setup.use_smooth_collision
+    }
+
+    pub fn set_use_smooth_collision(&mut self, smooth: bool) {
+        if self.setup.use_smooth_collision != smooth {
+            let mut updated = self.setup.clone();
+            updated.use_smooth_collision = smooth;
+            self.start_match(updated);
+        }
+    }
+
+    pub fn toggle_use_smooth_collision(&mut self) -> bool {
+        let next = !self.setup.use_smooth_collision;
+        self.set_use_smooth_collision(next);
+        next
+    }
+
     pub fn brawl_enabled(&self) -> bool {
         self.setup.brawl
     }
 
     pub fn toggle_brawl(&mut self) -> bool {
         self.setup.brawl = !self.setup.brawl;
+        let count = self.battle.tanks().len();
         self.battle
-            .set_spread_spawns(self.setup.brawl || self.setup.large_maze);
+            .set_spread_spawns(self.setup.brawl || self.setup.large_maze || count >= 4);
         self.next_brawl_crate_tick = None;
         self.setup.brawl
     }
@@ -418,6 +712,31 @@ impl GameSession {
         spawned
     }
 
+    /// Bitmask of all local human tank slots (`1 << slot`).
+    pub fn human_slot_mask(&self) -> u16 {
+        let mut mask = 0u16;
+        for (idx, role) in self.setup.slots.iter().enumerate().take(16) {
+            if matches!(role, SlotRole::Human(_)) {
+                mask |= 1u16 << idx;
+            }
+        }
+        mask
+    }
+
+    /// Returns the local P1 human slot eligible for mobile touch joystick + fire merging (`None` in all-AI mode).
+    pub fn primary_touch_human_slot(&self) -> Option<usize> {
+        self.setup
+            .slots
+            .iter()
+            .position(|&role| role == SlotRole::Human(0))
+            .or_else(|| {
+                self.setup
+                    .slots
+                    .iter()
+                    .position(|role| matches!(role, SlotRole::Human(_)))
+            })
+    }
+
     /// Returns the human tank slot eligible for mouse control:
     /// - `LocalThree` (or any setup containing `SlotRole::Human(2)`): P3's slot (`Some(2)`).
     /// - `VsLaika` / `LocalTwo` (1P / 2P): P1's slot (`Some(0)`).
@@ -431,22 +750,14 @@ impl GameSession {
         {
             return Some(p3_slot);
         }
-        self.setup
-            .slots
-            .iter()
-            .position(|&role| role == SlotRole::Human(0))
-            .or_else(|| {
-                self.setup
-                    .slots
-                    .iter()
-                    .position(|role| matches!(role, SlotRole::Human(_)))
-            })
+        self.primary_touch_human_slot()
     }
 
     pub fn is_laika_1v1(&self) -> bool {
         self.setup.slots.len() == 2
             && matches!(self.setup.slots[0], SlotRole::Human(_))
             && self.setup.slots[1] == SlotRole::Laika
+            && self.setup.teams.iter().all(Option::is_none)
     }
 
     pub fn laika_status(&self) -> Option<LaikaStatus> {
@@ -485,14 +796,24 @@ impl GameSession {
     }
 
     pub fn step_frame_ms(&mut self, dt_ms: f64, viewport: Viewport) -> u32 {
+        self.step_frame_ms_with_touch(dt_ms, viewport, None)
+    }
+
+    pub fn step_frame_ms_with_touch(
+        &mut self,
+        dt_ms: f64,
+        viewport: Viewport,
+        mut touch: Option<&mut TouchController>,
+    ) -> u32 {
         if self.menu_paused || !dt_ms.is_finite() || dt_ms <= 0.0 {
             return 0;
         }
+        self.spectator_hud.advance_time_ms(dt_ms);
         self.accum_ms = (self.accum_ms + dt_ms).min(MAX_ACCUM_MS);
         let mut stepped = 0u32;
         while self.accum_ms >= TICK_MS {
             self.accum_ms -= TICK_MS;
-            self.step_one_tick(viewport);
+            self.step_one_tick(viewport, touch.as_deref_mut());
             stepped += 1;
         }
         stepped
@@ -500,7 +821,20 @@ impl GameSession {
 
     pub fn step_ticks_exact(&mut self, ticks: u32, viewport: Viewport) {
         for _ in 0..ticks {
-            self.step_one_tick(viewport);
+            self.spectator_hud.advance_time_ms(TICK_MS);
+            self.step_one_tick(viewport, None);
+        }
+    }
+
+    pub fn step_ticks_exact_with_touch(
+        &mut self,
+        ticks: u32,
+        viewport: Viewport,
+        mut touch: Option<&mut TouchController>,
+    ) {
+        for _ in 0..ticks {
+            self.spectator_hud.advance_time_ms(TICK_MS);
+            self.step_one_tick(viewport, touch.as_deref_mut());
         }
     }
 
@@ -549,6 +883,25 @@ impl GameSession {
                 surviving_teams.dedup();
                 if surviving_teams.len() == 1 {
                     let win_team = surviving_teams[0];
+                    let survivors: Vec<usize> = snap
+                        .tanks()
+                        .iter()
+                        .filter(|t| t.alive && snap.team_of(t.id) == Some(win_team))
+                        .map(|t| t.id)
+                        .collect();
+                    if survivors.len() == 1
+                        && self.setup.teams.get(survivors[0]).copied().flatten().is_none()
+                        && !snap.is_team_2v2()
+                    {
+                        let wid = survivors[0];
+                        let name = self.resolve_slot_name(wid);
+                        let color_rgb =
+                            TankColors::player_for_snapshot(wid, snap, self.is_laika_1v1()).turret;
+                        return Some(RoundOutcome::Winner {
+                            label: format!("{name} 获胜"),
+                            color_rgb,
+                        });
+                    }
                     return Some(RoundOutcome::Winner {
                         label: format!("{} 获胜", team_cn_name(win_team)),
                         color_rgb: TankColors::for_team(win_team).turret,
@@ -564,13 +917,7 @@ impl GameSession {
             if alive_tanks.next().is_some() {
                 return Some(RoundOutcome::Draw);
             }
-            let name = self
-                .setup
-                .player_names
-                .get(winner.id)
-                .filter(|s| !s.trim().is_empty())
-                .cloned()
-                .unwrap_or_else(|| format!("玩家 {}", winner.id + 1));
+            let name = self.resolve_slot_name(winner.id);
             let color_rgb =
                 TankColors::player_for_snapshot(winner.id, snap, self.is_laika_1v1()).turret;
             return Some(RoundOutcome::Winner {
@@ -592,6 +939,24 @@ impl GameSession {
             surviving_teams.dedup();
             if surviving_teams.len() == 1 {
                 let win_team = surviving_teams[0];
+                let survivors: Vec<usize> = (0..count)
+                    .filter(|&id| {
+                        self.battle.tanks()[id].is_alive()
+                            && self.battle.team_of(id) == Some(win_team)
+                    })
+                    .collect();
+                if survivors.len() == 1
+                    && self.setup.teams.get(survivors[0]).copied().flatten().is_none()
+                    && !self.battle.is_team_2v2()
+                {
+                    let wid = survivors[0];
+                    let name = self.resolve_slot_name(wid);
+                    let color_rgb = TankColors::for_team(win_team).turret;
+                    return Some(RoundOutcome::Winner {
+                        label: format!("{name} 获胜"),
+                        color_rgb,
+                    });
+                }
                 return Some(RoundOutcome::Winner {
                     label: format!("{} 获胜", team_cn_name(win_team)),
                     color_rgb: TankColors::for_team(win_team).turret,
@@ -608,13 +973,7 @@ impl GameSession {
             return Some(RoundOutcome::Draw);
         }
 
-        let name = self
-            .setup
-            .player_names
-            .get(winner_id)
-            .filter(|s| !s.trim().is_empty())
-            .cloned()
-            .unwrap_or_else(|| format!("玩家 {}", winner_id + 1));
+        let name = self.resolve_slot_name(winner_id);
         let color_rgb = TankColors::player(winner_id, self.is_laika_1v1()).turret;
         Some(RoundOutcome::Winner {
             label: format!("{name} 获胜"),
@@ -626,8 +985,8 @@ impl GameSession {
         &self.completed_replays
     }
 
-    /// Renders the arena, tanks, VFX, overhead nameplates, bottom HUD, Laika portrait,
-    /// and (when active) the 4399 mouse reticle — without mutating input queues.
+    /// Renders the arena, tanks, VFX, `SpectatorHud` overhead nameplates, bottom HUD,
+    /// Laika portrait, and (when active) the 4399 mouse reticle — without mutating input queues.
     pub fn render_world(
         &mut self,
         painter: &mut dyn Painter,
@@ -639,7 +998,9 @@ impl GameSession {
         let laika_1v1 = self.is_laika_1v1();
         let opts = RenderOptions {
             player_names: &name_refs,
-            show_nameplates: self.show_nameplates,
+            // Overhead nameplates are drawn exclusively by `SpectatorHud` (3-state `LabelMode`,
+            // anti-overlap push-apart, and combat auto-fade) so labels never double-render.
+            show_nameplates: false,
             show_probes: self.show_probes,
             laika_status: if laika_1v1 { self.laika_status() } else { None },
             use_skin: self.use_skin,
@@ -647,15 +1008,28 @@ impl GameSession {
         };
         let counts = self.renderer.render(painter, viewport, frame, &opts);
 
-        if !self.menu_paused && self.mouse.mode() != MouseMode::Off {
-            if let Some(controlled_slot) = self.primary_mouse_human_slot() {
-                let frame_after = self.interpolator.frame_f32(alpha);
-                let snapshot = frame_after.snapshot;
-                if !matches!(snapshot.phase(), RoundPhase::Reset { .. }) {
-                    let origin = arena_origin(snapshot);
-                    let arena_scale =
-                        crate::render::arena_view(snapshot, origin).a * viewport.stage_scale;
-                    let shake_backing = self.renderer.vfx().screen_offset(arena_scale);
+        let frame_after = self.interpolator.frame_f32(alpha);
+        let snapshot = frame_after.snapshot;
+        if !matches!(snapshot.phase(), RoundPhase::Reset { .. }) {
+            let origin = arena_origin(snapshot);
+            let arena_scale =
+                crate::render::arena_view(snapshot, origin).a * viewport.stage_scale;
+            let shake_backing = self.renderer.vfx().screen_offset(arena_scale);
+
+            self.spectator_hud.draw_overhead_labels(
+                painter,
+                viewport,
+                shake_backing,
+                frame_after,
+                origin,
+                &self.setup.player_names,
+                self.human_slot_mask(),
+                self.setup.max_bullets,
+                laika_1v1,
+            );
+
+            if !self.menu_paused && self.mouse.mode() != MouseMode::Off {
+                if let Some(controlled_slot) = self.primary_mouse_human_slot() {
                     let active_skin = self.renderer.skin().filter(|_| self.use_skin);
                     self.mouse.draw_reticle(
                         painter,
@@ -673,20 +1047,78 @@ impl GameSession {
         counts
     }
 
-    fn push_completed_replay(&mut self, bytes: Vec<u8>) {
+    pub fn draw_kill_feed(
+        &self,
+        painter: &mut dyn Painter,
+        viewport: Viewport,
+        right_rail_left_css: f32,
+    ) {
+        self.spectator_hud
+            .draw_kill_feed(painter, viewport, right_rail_left_css);
+    }
+
+    fn resolve_slot_name(&self, id: usize) -> String {
+        self.setup
+            .player_names
+            .get(id)
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| format!("玩家 {}", id + 1))
+    }
+
+    fn seal_recorder_entry(&mut self, min_ticks: u32) -> Option<RecordedLocalReplay> {
+        let rep = self.recorder.build_replay(min_ticks)?;
+        let bytes = rep.encode().ok()?;
+        self.replay_seq = self.replay_seq.saturating_add(1);
+        let seq = self.replay_seq;
+        let round_no = self.recorder.round_number();
+        let mode_slug = if self.is_laika_1v1() {
+            "local_1v1_laika".to_owned()
+        } else if self.setup.teams.iter().any(Option::is_some) {
+            format!("local_{}p_team", rep.tank_count)
+        } else {
+            format!("local_{}p_ffa", rep.tank_count)
+        };
+        let tag = format!("{mode_slug}_r{round_no}");
+        let secs = rep.total_ticks as f64 / 25.0;
+        let title = if self.is_laika_1v1() {
+            format!("本会话 #{seq} · 单机挑战 Laika ({secs:.1}s)")
+        } else if self.setup.teams.iter().any(Option::is_some) {
+            format!("本会话 #{seq} · {}人自由编队 ({secs:.1}s)", rep.tank_count)
+        } else {
+            format!("本会话 #{seq} · {}人混战 ({secs:.1}s)", rep.tank_count)
+        };
+        let subtitle = format!("第 {round_no} 回合 · {} 帧 .ttrep v2", rep.total_ticks);
+        Some(RecordedLocalReplay {
+            seq,
+            tag,
+            title,
+            subtitle,
+            total_ticks: rep.total_ticks,
+            tank_count: rep.tank_count,
+            bytes,
+        })
+    }
+
+    fn record_completed_entry(&mut self, entry: RecordedLocalReplay, enqueue_upload: bool) {
+        if enqueue_upload {
+            self.pending_upload_replays
+                .push((entry.tag.clone(), entry.bytes.clone()));
+        }
         if self.completed_replays.len() >= MAX_COMPLETED_REPLAYS {
             self.completed_replays.remove(0);
         }
-        self.completed_replays.push(bytes);
+        self.completed_replays.push(entry.bytes.clone());
+
+        if self.recorded_entries.len() >= MAX_COMPLETED_REPLAYS {
+            self.recorded_entries.remove(0);
+        }
+        self.recorded_entries.push(entry);
     }
 
     fn flush_recorder_if_at_least(&mut self, min_ticks: u32) {
-        if let Some(bytes) = self
-            .recorder
-            .build_replay(min_ticks)
-            .and_then(|rep| rep.encode().ok())
-        {
-            self.push_completed_replay(bytes);
+        if let Some(entry) = self.seal_recorder_entry(min_ticks) {
+            self.record_completed_entry(entry, true);
         }
     }
 
@@ -753,9 +1185,10 @@ impl GameSession {
         }
     }
 
-    fn step_one_tick(&mut self, viewport: Viewport) {
+    fn step_one_tick(&mut self, viewport: Viewport, touch: Option<&mut TouchController>) {
         self.apply_sandbox_and_record();
 
+        let prev_snapshot = self.interpolator.current().clone();
         let count = self.battle.tanks().len();
         let human_slots_count = self
             .setup
@@ -764,18 +1197,30 @@ impl GameSession {
             .filter(|r| matches!(r, SlotRole::Human(_)))
             .count();
 
-        // 1. Sample 3 physical keyboard zones once for this 25 Hz tick.
+        // 1. Sample 3 physical keyboard zones + optional mobile touch joystick/fire for P1.
         let kb_ticks = self.keyboard.next_tick_3p();
         let single_human_merged = or_inputs(kb_ticks[0], kb_ticks[1]);
+        let touch_slot = self.primary_touch_human_slot();
+        let touch_sample = touch_slot.map(|t_slot| {
+            let from_controller = match touch {
+                Some(tc) => tc.sample_tick_input(Some(&prev_snapshot), t_slot),
+                None => TankInput::default(),
+            };
+            let merged_touch = match self.touch_override {
+                Some(ov) => or_inputs(from_controller, ov),
+                None => from_controller,
+            };
+            (t_slot, merged_touch)
+        });
 
         // 2. Sample human-only mouse control (never given to any AI slot).
         let mouse_slot = self.primary_mouse_human_slot();
-        let origin = arena_origin(self.interpolator.current());
+        let origin = arena_origin(&prev_snapshot);
         let mouse_sample = if self.mouse.mode() != MouseMode::Off {
             mouse_slot.map(|slot| {
                 let out = self
                     .mouse
-                    .sample_human_tick(slot, viewport, self.interpolator.current(), origin);
+                    .sample_human_tick(slot, viewport, &prev_snapshot, origin);
                 (slot, out)
             })
         } else {
@@ -809,7 +1254,7 @@ impl GameSession {
         // 3. Fair AI vision (`visible_for(None)` hides cloaked mines with `opacity <= 0.0`).
         let has_ai = self.bots.iter().any(Option::is_some);
         let vis_snapshot = if has_ai {
-            let vis = self.interpolator.current().visible_for(None);
+            let vis = prev_snapshot.visible_for(None);
             self.threats_scratch.update(self.battle.maze(), &vis);
             Some(vis)
         } else {
@@ -844,6 +1289,9 @@ impl GameSession {
                     }
                 }
             };
+            if let Some((_, t_in)) = touch_sample.filter(|(s, _)| *s == slot) {
+                input = or_inputs(input, t_in);
+            }
             if let Some((_, m_out)) = mouse_sample.filter(|(s, _)| *s == slot) {
                 input = or_inputs(input, m_out.input);
             }
@@ -856,9 +1304,11 @@ impl GameSession {
         let _ = self
             .battle
             .step_into(&self.inputs_scratch, &mut self.hits_scratch);
+        let mut step_events = self.battle.last_events().to_vec();
 
         if self.battle.round_number() != prev_round {
             // Seal the completed round into `.ttrep` v2 and re-arm for the new round.
+            apply_teams_to_battle(&self.setup, &mut self.battle);
             self.flush_recorder_if_at_least(1);
             self.recorder = RoundRecorder::start(
                 &self.battle,
@@ -880,7 +1330,11 @@ impl GameSession {
                         Some(cur_tick.saturating_add(BRAWL_CRATE_INTERVAL_TICKS));
                 }
                 Some(due) if cur_tick >= due => {
+                    let before_len = self.battle.last_events().len();
                     let _ = self.battle.debug_spawn_crate();
+                    if self.battle.last_events().len() > before_len {
+                        step_events.extend_from_slice(&self.battle.last_events()[before_len..]);
+                    }
                     self.recorder.record_post_brawl_crate();
                     self.next_brawl_crate_tick =
                         Some(cur_tick.saturating_add(BRAWL_CRATE_INTERVAL_TICKS));
@@ -890,8 +1344,27 @@ impl GameSession {
         }
 
         self.interpolator.advance(&self.battle);
-        let frozen = self.interpolator.current().frozen();
-        self.renderer.update_vfx(self.interpolator.current());
+        let laika_1v1 = self.is_laika_1v1();
+        let curr_ref = self.interpolator.current();
+        self.spectator_hud.observe_tick(
+            Some(&prev_snapshot),
+            curr_ref,
+            &step_events,
+            &self.setup.player_names,
+            laika_1v1,
+        );
+        sync_bot_thoughts(&mut self.spectator_hud, &self.bots, &self.battle);
+        self.sound_tracker.observe_tick(
+            Some(self.battle.maze()),
+            &prev_snapshot,
+            curr_ref,
+            &step_events,
+            &self.inputs_scratch,
+            &mut self.sound_cues,
+        );
+
+        let frozen = curr_ref.frozen();
+        self.renderer.update_vfx(curr_ref);
         self.keyboard.set_round_frozen(frozen);
         if frozen {
             self.mouse.clear_trigger_state();
@@ -899,7 +1372,7 @@ impl GameSession {
     }
 }
 
-fn or_inputs(a: TankInput, b: TankInput) -> TankInput {
+pub(crate) fn or_inputs(a: TankInput, b: TankInput) -> TankInput {
     TankInput {
         forward: a.forward || b.forward,
         backward: a.backward || b.backward,
@@ -909,22 +1382,58 @@ fn or_inputs(a: TankInput, b: TankInput) -> TankInput {
     }
 }
 
+fn sanitize_crate_mult(mult: f64) -> f64 {
+    if mult.is_finite() && mult > 0.0 {
+        mult.clamp(
+            CrateSettings::MIN_INTERVAL_MULTIPLIER,
+            CrateSettings::MAX_INTERVAL_MULTIPLIER,
+        )
+    } else {
+        1.0
+    }
+}
+
+fn sync_bot_thoughts(hud: &mut SpectatorHud, bots: &[Option<LaikaBot>], battle: &Battle) {
+    let tanks = battle.tanks();
+    for slot in 0..tanks.len() {
+        let thought = match bots.get(slot).and_then(Option::as_ref) {
+            Some(bot) if tanks[slot].is_alive() => Some(bot.thought().to_owned()),
+            _ => None,
+        };
+        hud.set_thought(slot, thought);
+    }
+}
+
 fn normalize_setup(setup: &mut MatchSetup) {
     setup.max_bullets = setup.max_bullets.clamp(1, 10);
+    setup.crate_max = setup.crate_max.min(6);
+    setup.crate_interval_mult = sanitize_crate_mult(setup.crate_interval_mult);
     if setup.slots.len() < 2 {
         setup.slots = vec![SlotRole::Human(0), SlotRole::Laika];
     } else if setup.slots.len() > MAX_PLAYABLE_TANKS {
         setup.slots.truncate(MAX_PLAYABLE_TANKS);
     }
-    while setup.player_names.len() < setup.slots.len() {
+    let count = setup.slots.len();
+    while setup.player_names.len() < count {
         let idx = setup.player_names.len();
         let default_name = match setup.slots[idx] {
             SlotRole::Human(_) => format!("玩家 {}", idx + 1),
-            SlotRole::Laika => "Laika AI".to_owned(),
+            SlotRole::Laika => format!("Laika {}", idx + 1),
         };
         setup.player_names.push(default_name);
     }
-    setup.player_names.truncate(setup.slots.len());
+    setup.player_names.truncate(count);
+
+    for t in &mut setup.teams {
+        if let Some(tid) = *t {
+            *t = Some(tid % 8);
+        }
+    }
+    if setup.teams.len() < count {
+        setup.teams.resize(count, None);
+    } else if setup.teams.len() > count {
+        setup.teams.truncate(count);
+    }
 }
 
 fn fixed_maze_for(setup: &MatchSetup) -> Option<MazeOptions> {
@@ -935,24 +1444,45 @@ fn fixed_maze_for(setup: &MatchSetup) -> Option<MazeOptions> {
     })
 }
 
+fn apply_teams_to_battle(setup: &MatchSetup, battle: &mut Battle) {
+    let count = battle.tanks().len();
+    if let Some(resolved) = resolve_custom_teams(&setup.teams, count) {
+        let is_classic_2v2 = count == 4 && resolved.as_slice() == [0, 0, 1, 1];
+        battle.set_team_2v2(is_classic_2v2);
+        let _ = battle.set_custom_teams(&resolved);
+    } else {
+        battle.set_team_2v2(false);
+        battle.clear_custom_teams();
+    }
+}
+
 fn build_battle_from_setup(setup: &MatchSetup) -> (Battle, Option<MazeOptions>) {
     let count = setup.slots.len().clamp(2, MAX_PLAYABLE_TANKS);
     let settings = BattleSettings {
         max_bullets: setup.max_bullets.clamp(1, 10),
-        use_smooth_collision: true,
+        use_smooth_collision: setup.use_smooth_collision,
     };
-    let options = settings.with_crates(CrateSettings::default());
+    let crates = CrateSettings::new(
+        setup.crate_max.min(6),
+        sanitize_crate_mult(setup.crate_interval_mult),
+    );
+    let options = settings.with_crates(crates);
     let fixed_maze = fixed_maze_for(setup);
-    let spread_spawns = setup.brawl || setup.large_maze;
-    let battle = Battle::new_configured_round(
+    let resolved = resolve_custom_teams(&setup.teams, count);
+    let is_classic_2v2 = count == 4 && resolved.as_deref() == Some(&[0, 0, 1, 1][..]);
+    let spread_spawns = setup.brawl || setup.large_maze || count >= 4;
+    let mut battle = Battle::new_configured_round(
         count,
         options,
         fixed_maze,
         setup.seed,
         spread_spawns,
-        false,
+        is_classic_2v2,
     )
     .expect("valid configured local match battle");
+    if let Some(ref teams) = resolved {
+        let _ = battle.set_custom_teams(teams);
+    }
     (battle, fixed_maze)
 }
 
@@ -992,22 +1522,10 @@ fn equip_to_replay_id(eq: Option<EquipmentKind>) -> u8 {
     }
 }
 
-fn team_cn_name(tid: u8) -> &'static str {
-    match tid % 8 {
-        0 => "红队",
-        1 => "蓝队",
-        2 => "绿队",
-        3 => "黄队",
-        4 => "紫队",
-        5 => "青队",
-        6 => "粉队",
-        _ => "碧队",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::SoundClip;
     use crate::input::KeyCode;
     use tank_core::TtrepReplay;
 
@@ -1061,12 +1579,7 @@ mod tests {
                 .battle()
                 .last_events()
                 .iter()
-                .filter(|ev| {
-                    matches!(
-                        ev,
-                        tank_core::SimEvent::WeaponFired { owner: 0, .. }
-                    )
-                })
+                .filter(|ev| matches!(ev, tank_core::SimEvent::WeaponFired { owner: 0, .. }))
                 .count();
         }
         assert_ne!(
@@ -1077,6 +1590,125 @@ mod tests {
         assert_eq!(
             p1_shots_fired, 9,
             "1P merged ArrowLeft + 9x KeyM taps must fire all 9 shots across 18 ticks"
+        );
+        // SoundTracker must have emitted Bullet cues for the shots!
+        let cues = session.drain_sound_cues();
+        assert!(cues.iter().any(|c| matches!(
+            c,
+            SoundCue::Play {
+                clip: SoundClip::Bullet,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn six_player_ffa_has_zero_implicit_3v3_and_free_team_builder_assigns_unique_solo_ids() {
+        let vp = Viewport::from_backing_pixels(1384, 960);
+        let mut session = GameSession::new(0x4399_0006, None);
+
+        // 1. 6P all-`None` must remain pure Free-For-All (`team_of == None` for all 6 tanks).
+        let setup_6p_ffa = MatchSetup {
+            preset: DuelPreset::VsLaika,
+            slots: vec![
+                SlotRole::Human(0),
+                SlotRole::Laika,
+                SlotRole::Laika,
+                SlotRole::Laika,
+                SlotRole::Laika,
+                SlotRole::Laika,
+            ],
+            player_names: (1..=6).map(|i| format!("坦克 {i}")).collect(),
+            teams: vec![None; 6],
+            brawl: false,
+            large_maze: true,
+            max_bullets: 5,
+            crate_max: 4,
+            crate_interval_mult: 1.0,
+            use_smooth_collision: true,
+            seed: 0x6666,
+        };
+        session.start_match(setup_6p_ffa);
+        assert_eq!(session.battle().tanks().len(), 6);
+        assert!(session.battle().custom_teams().is_none());
+        for id in 0..6 {
+            assert_eq!(
+                session.snapshot().team_of(id),
+                None,
+                "6-player FFA must NEVER implicitly activate 3v3 teams"
+            );
+        }
+
+        // 2. Mixed 8P formation: Red trio [0, 1, 2], Green duo [3, 4], and 3 independent solos [5, 6, 7].
+        let mixed_teams = vec![
+            Some(0),
+            Some(0),
+            Some(0),
+            Some(2),
+            Some(2),
+            None,
+            None,
+            None,
+        ];
+        assert_eq!(count_distinct_factions(&mixed_teams, 8), 5);
+        let setup_8p_mixed = MatchSetup {
+            preset: DuelPreset::VsLaika,
+            slots: vec![
+                SlotRole::Human(0),
+                SlotRole::Laika,
+                SlotRole::Laika,
+                SlotRole::Laika,
+                SlotRole::Laika,
+                SlotRole::Laika,
+                SlotRole::Laika,
+                SlotRole::Laika,
+            ],
+            player_names: (1..=8).map(|i| format!("席位 {i}")).collect(),
+            teams: mixed_teams,
+            brawl: true,
+            large_maze: true,
+            max_bullets: 6,
+            crate_max: 6,
+            crate_interval_mult: 0.5,
+            use_smooth_collision: false,
+            seed: 0x8888,
+        };
+        session.start_match(setup_8p_mixed);
+        assert_eq!(session.battle().tanks().len(), 8);
+        assert!(!session.battle().settings().use_smooth_collision);
+
+        let snap = session.snapshot();
+        assert_eq!(snap.team_of(0), Some(0));
+        assert_eq!(snap.team_of(1), Some(0));
+        assert_eq!(snap.team_of(2), Some(0));
+        assert_eq!(snap.team_of(3), Some(2));
+        assert_eq!(snap.team_of(4), Some(2));
+        let solo_a = snap.team_of(5).expect("solo gets unique non-conflicting team id");
+        let solo_b = snap.team_of(6).expect("solo gets unique non-conflicting team id");
+        let solo_c = snap.team_of(7).expect("solo gets unique non-conflicting team id");
+        for solo in [solo_a, solo_b, solo_c] {
+            assert_ne!(solo, 0);
+            assert_ne!(solo, 2);
+        }
+        assert_ne!(solo_a, solo_b);
+        assert_ne!(solo_a, solo_c);
+        assert_ne!(solo_b, solo_c);
+
+        // Touch input OR-merges cleanly onto P1 (slot 0) while Laika slots write live Chinese thoughts.
+        let p0_start_angle = snap.tanks()[0].pose.angle_deg;
+        session.set_touch_override(Some(TankInput {
+            left: true,
+            ..TankInput::default()
+        }));
+        session.step_ticks_exact(2, vp);
+        assert_ne!(
+            session.snapshot().tanks()[0].pose.angle_deg,
+            p0_start_angle,
+            "touch override must steer P1 slot"
+        );
+        assert!(
+            session.spectator_hud().thought(1).is_some(),
+            "Laika slot must populate live Chinese thought into SpectatorHud"
         );
     }
 
@@ -1097,6 +1729,7 @@ mod tests {
         session.mouse_mut().set_mode(MouseMode::Classic);
 
         let mut saw_winner_banner = false;
+        let mut saw_kill_feed = false;
         let mut winner_slot: Option<usize> = None;
 
         for step in 0..400u32 {
@@ -1113,8 +1746,6 @@ mod tests {
                     session
                         .mouse_mut()
                         .on_pointer_move(bx / vp.dpr, by / vp.dpr, true);
-                    // Step 0 applies `Digit7` + turns toward Laika; step 1 fires the DeathRay
-                    // (with periodic fallback clicks if still playing past tick 60).
                     if step == 1 || (step >= 60 && step % 8 == 0) {
                         if step >= 60 && snap.tanks()[0].weapon != WeaponKind::DeathRay {
                             session.keyboard_mut().set_key(KeyCode::Digit7, true);
@@ -1130,6 +1761,9 @@ mod tests {
 
             assert_eq!(session.step_frame_ms(40.0, vp), 1);
 
+            if !session.spectator_hud().kill_feed().is_empty() {
+                saw_kill_feed = true;
+            }
             if let Some(outcome) = session.round_outcome() {
                 saw_winner_banner = true;
                 if let RoundOutcome::Winner { ref label, .. } = outcome {
@@ -1146,6 +1780,7 @@ mod tests {
             }
         }
 
+        assert!(saw_kill_feed, "SpectatorHud must capture SimEvent::Kill");
         assert!(
             saw_winner_banner,
             "round 1 must pass through Frozen/Reset with a RoundOutcome"
@@ -1155,17 +1790,20 @@ mod tests {
             2,
             "session must automatically roll into round 2 after Frozen + Reset"
         );
-        // Spawn tag opacity must reset to 1.0 at the start of round 2!
         assert_eq!(session.spawn_tag_opacity(), 1.0);
 
-        // Total score must have accumulated for the winning tank (unless mutual simultaneous draw).
-        let scores = session.battle().scores();
+        let scores = session.battle().scores().to_vec();
         if let Some(win_id) = winner_slot {
             assert_eq!(scores[win_id], 1);
         }
 
-        // Verify `.ttrep` v2 archive was emitted and replays 100% losslessly via `TtrepReplay::decode`!
+        // Verify `.ttrep` v2 archive was emitted into both memory list and pending upload queue!
         assert_eq!(session.completed_replays().len(), 1);
+        assert_eq!(session.recorded_entries().len(), 1);
+        let uploads = session.drain_pending_upload_replays();
+        assert_eq!(uploads.len(), 1);
+        assert!(uploads[0].0.starts_with("local_"));
+
         let raw_ttrep = &session.completed_replays()[0];
         let decoded = TtrepReplay::decode(raw_ttrep).expect("valid .ttrep v2 binary");
         assert!(decoded.total_ticks > 20);

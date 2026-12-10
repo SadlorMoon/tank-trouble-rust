@@ -1,36 +1,54 @@
 //! Pure-Rust `web-sys` playable game shell (`play.html` entry) for `tank_client::ClientApp`.
 //!
 //! Zero handwritten business JS:
-//! - Parses URL options (`seed`, `brawl`, `large`, `mouse`, `preset`, `autostart`) in Rust.
-//! - Adapts `<canvas>` backing pixels to `devicePixelRatio` on resize/orientation changes.
-//! - Attaches keyboard, mouse, focus/blur, and `visibilitychange` listeners via `Closure`.
-//! - Renders the first vector frame immediately (`0 ms` blank wait) and asynchronously
-//!   fetches all 75 original 4399 PNG skin assets via `window.fetch_with_str` in Rust.
+//! - Parses URL options (`seed`, `brawl`, `large`, `mouse`, `preset`, `autostart`, `tab`, `room`,
+//!   `name`, `ws` with full percent-decoding) in Rust.
+//! - Adapts `<canvas>` backing pixels to `devicePixelRatio`, safe-area CSS insets, `visualViewport`,
+//!   and `body.force-landscape` `90deg` soft-landscape rotation.
+//! - Wires `WebAudioMixer` (iOS/mobile gesture unlock + visibility/focus resume + Mod sound packs),
+//!   Mod skin pack hot-swap overlay on `4399_original`, binary `WebSocket`, transparent anchored
+//!   `#tank-ime-input` Chinese IME & clipboard, multi-touch `PointerEvent` + haptics + fullscreen,
+//!   `/api/preferences` + `localStorage` dual persistence, and `.ttrep` replay auto-upload /
+//!   offline retry queue / `sendBeacon` unload flush / file picker / drag-drop / Blob download.
 
 use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
+use tank_client::audio::SoundCue;
 use tank_client::painter::Viewport;
-use tank_client::{
-    default_4399_skin_paths, ClientApp, DuelPreset, MouseMode, PointerCursor, RawAssetPack,
-};
+use tank_client::ui::{ClientApp, HostCommand, ImeFocusSpec, MenuTab, PointerCursor};
+use tank_client::{default_4399_skin_paths, DuelPreset, MouseMode, RawAssetPack};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{
-    Document, Event, EventTarget, HtmlCanvasElement, HtmlInputElement, HtmlTextAreaElement,
-    KeyboardEvent, MouseEvent, Response, Window,
+    AddEventListenerOptions, BinaryType, Blob, BlobPropertyBag, Clipboard, CloseEvent, Document,
+    DragEvent, Element, Event, EventTarget, File, FileReader, HtmlAnchorElement,
+    HtmlCanvasElement, HtmlElement, HtmlInputElement, HtmlTextAreaElement, KeyboardEvent,
+    MessageEvent, MouseEvent, Performance, PointerEvent, RequestInit, Response, Url, WebSocket,
+    Window,
 };
 
 const DESKTOP_MAX_DPR: f32 = 3.0;
 const MOBILE_HIGH_DENSITY_MAX_DPR: f32 = 2.25;
+const DEFAULT_SKIN_PACK_ID: &str = "4399_original";
 const PRIMARY_SKIN_BASE: &str = "/assets/skins";
 const FALLBACK_SKIN_BASE: &str = "/assets/skins/4399_original";
+const IME_INPUT_ID: &str = "tank-ime-input";
+const REPLAY_FILE_INPUT_ID: &str = "tank-replay-file";
+const STORAGE_PREFS_KEY: &str = "tt4399_rust_prefs";
+const STORAGE_PENDING_REPLAYS_KEY: &str = "tt4399_pending_replays";
+const MAX_PENDING_REPLAY_QUEUE: usize = 5;
+const MAX_PENDING_REPLAY_ITEM_BYTES: usize = 192 * 1024;
+const TOUCH_SYNTHETIC_MOUSE_GUARD_MS: f64 = 450.0;
+const MAX_SIDE_EFFECT_ROUNDS: usize = 4;
 
 thread_local! {
     static ACTIVE_PLAY_SHELL: RefCell<Weak<RefCell<PlayShellState>>> = const { RefCell::new(Weak::new()) };
 }
 
+#[derive(Clone, Debug)]
 struct PlayBootConfig {
     seed: u64,
     brawl: bool,
@@ -38,6 +56,11 @@ struct PlayBootConfig {
     mouse_mode: Option<MouseMode>,
     preset: Option<DuelPreset>,
     autostart: bool,
+    explicit_tab: Option<MenuTab>,
+    tab_online: bool,
+    ws_url: Option<String>,
+    room_id: Option<String>,
+    player_name: Option<String>,
 }
 
 impl PlayBootConfig {
@@ -54,6 +77,11 @@ impl PlayBootConfig {
             mouse_mode: None,
             preset: None,
             autostart: false,
+            explicit_tab: None,
+            tab_online: false,
+            ws_url: None,
+            room_id: None,
+            player_name: None,
         };
 
         let query = search.trim().strip_prefix('?').unwrap_or(search.trim());
@@ -69,40 +97,113 @@ impl PlayBootConfig {
                 Some((k, v)) => (k.trim(), v.trim()),
                 None => (pair.trim(), "1"),
             };
-            if raw_k.eq_ignore_ascii_case("seed") {
-                if let Some(parsed) = parse_u64_param(raw_v) {
+            let key = percent_decode_query(raw_k);
+            let val = percent_decode_query(raw_v);
+            let v_trim = val.trim();
+
+            if key.eq_ignore_ascii_case("seed") {
+                if let Some(parsed) = parse_u64_param(v_trim) {
                     cfg.seed = if parsed == 0 { 1 } else { parsed };
                 }
-            } else if raw_k.eq_ignore_ascii_case("brawl") {
-                cfg.brawl = parse_bool_param(raw_v);
-            } else if raw_k.eq_ignore_ascii_case("large") {
-                cfg.large_maze = parse_bool_param(raw_v);
-            } else if raw_k.eq_ignore_ascii_case("mouse") {
-                if raw_v.eq_ignore_ascii_case("classic") || raw_v == "1" {
+            } else if key.eq_ignore_ascii_case("brawl") {
+                cfg.brawl = parse_bool_param(v_trim);
+            } else if key.eq_ignore_ascii_case("large") {
+                cfg.large_maze = parse_bool_param(v_trim);
+            } else if key.eq_ignore_ascii_case("mouse") {
+                if v_trim.eq_ignore_ascii_case("classic") || v_trim == "1" {
                     cfg.mouse_mode = Some(MouseMode::Classic);
-                } else if raw_v.eq_ignore_ascii_case("new") || raw_v == "2" {
+                } else if v_trim.eq_ignore_ascii_case("new") || v_trim == "2" {
                     cfg.mouse_mode = Some(MouseMode::New);
-                } else if raw_v.eq_ignore_ascii_case("off") || raw_v == "0" {
+                } else if v_trim.eq_ignore_ascii_case("off") || v_trim == "0" {
                     cfg.mouse_mode = Some(MouseMode::Off);
                 }
-            } else if raw_k.eq_ignore_ascii_case("preset") {
-                if raw_v.eq_ignore_ascii_case("2p") || raw_v.eq_ignore_ascii_case("local2") {
+            } else if key.eq_ignore_ascii_case("preset") {
+                if v_trim.eq_ignore_ascii_case("2p") || v_trim.eq_ignore_ascii_case("local2") {
                     cfg.preset = Some(DuelPreset::LocalTwo);
-                } else if raw_v.eq_ignore_ascii_case("3p") || raw_v.eq_ignore_ascii_case("local3") {
+                } else if v_trim.eq_ignore_ascii_case("3p") || v_trim.eq_ignore_ascii_case("local3")
+                {
                     cfg.preset = Some(DuelPreset::LocalThree);
-                } else if raw_v.eq_ignore_ascii_case("watch")
-                    || raw_v.eq_ignore_ascii_case("laika_watch")
+                } else if v_trim.eq_ignore_ascii_case("watch")
+                    || v_trim.eq_ignore_ascii_case("laika_watch")
                 {
                     cfg.preset = Some(DuelPreset::LaikaWatch);
-                } else if raw_v.eq_ignore_ascii_case("laika") || raw_v.eq_ignore_ascii_case("1p") {
+                } else if v_trim.eq_ignore_ascii_case("laika") || v_trim.eq_ignore_ascii_case("1p")
+                {
                     cfg.preset = Some(DuelPreset::VsLaika);
                 }
-            } else if raw_k.eq_ignore_ascii_case("autostart") {
-                cfg.autostart = parse_bool_param(raw_v);
+            } else if key.eq_ignore_ascii_case("autostart") {
+                cfg.autostart = parse_bool_param(v_trim);
+            } else if key.eq_ignore_ascii_case("tab") {
+                if v_trim.eq_ignore_ascii_case("online") || v_trim.eq_ignore_ascii_case("multi") {
+                    cfg.tab_online = true;
+                    cfg.explicit_tab = Some(MenuTab::Multi);
+                } else if v_trim.eq_ignore_ascii_case("duel") {
+                    cfg.explicit_tab = Some(MenuTab::Duel);
+                } else if v_trim.eq_ignore_ascii_case("settings") {
+                    cfg.explicit_tab = Some(MenuTab::Settings);
+                } else if v_trim.eq_ignore_ascii_case("replay") {
+                    cfg.explicit_tab = Some(MenuTab::Replay);
+                }
+            } else if key.eq_ignore_ascii_case("room") {
+                if !v_trim.is_empty() {
+                    cfg.room_id = Some(v_trim.to_string());
+                }
+            } else if key.eq_ignore_ascii_case("name") {
+                if !v_trim.is_empty() {
+                    cfg.player_name = Some(v_trim.to_string());
+                }
+            } else if key.eq_ignore_ascii_case("ws") {
+                if !v_trim.is_empty() {
+                    cfg.ws_url = Some(v_trim.to_string());
+                }
             }
         }
 
+        if cfg.explicit_tab.is_none() && (cfg.room_id.is_some() || cfg.ws_url.is_some()) {
+            cfg.tab_online = true;
+            cfg.explicit_tab = Some(MenuTab::Multi);
+        }
+
         cfg
+    }
+
+    fn has_online_params(&self) -> bool {
+        self.tab_online
+            || self.ws_url.is_some()
+            || self.room_id.is_some()
+            || self.player_name.is_some()
+    }
+
+    fn apply_to_app(&self, app: &mut ClientApp, allow_match_start: bool) {
+        if let Some(preset) = self.preset {
+            app.select_duel_preset(preset);
+        }
+        if self.brawl {
+            app.set_pending_brawl(true);
+        }
+        if self.large_maze {
+            app.set_pending_large_maze(true);
+        }
+        if self.has_online_params() {
+            app.apply_url_online_params(
+                self.tab_online,
+                self.ws_url.as_deref(),
+                self.room_id.as_deref(),
+                self.player_name.as_deref(),
+            );
+        }
+        if let Some(tab) = self.explicit_tab {
+            app.set_active_tab(tab);
+            if !self.autostart {
+                app.set_menu_open(true);
+            }
+        }
+        if allow_match_start && self.autostart {
+            app.start_selected_duel();
+        }
+        if let Some(mode) = self.mouse_mode {
+            app.session_mut().mouse_mut().set_mode(mode);
+        }
     }
 }
 
@@ -112,6 +213,253 @@ fn mouse_mode_name(mode: MouseMode) -> &'static str {
         MouseMode::Off => "off",
         MouseMode::Classic => "classic",
         MouseMode::New => "new",
+    }
+}
+
+#[inline]
+fn menu_tab_name(tab: MenuTab) -> &'static str {
+    match tab {
+        MenuTab::Duel => "duel",
+        MenuTab::Multi => "multi",
+        MenuTab::Settings => "settings",
+        MenuTab::Replay => "replay",
+    }
+}
+
+fn online_state_label<T: std::fmt::Debug>(state: &T) -> &'static str {
+    let lower = format!("{state:?}").to_ascii_lowercase();
+    if lower.contains("disconnect") || lower.contains("idle") || lower.contains("closed") {
+        "disconnected"
+    } else if lower.contains("match") || lower.contains("play") {
+        "match"
+    } else if lower.contains("lobby") || lower.contains("room") {
+        "lobby"
+    } else if lower.contains("connect") {
+        "connecting"
+    } else {
+        "disconnected"
+    }
+}
+
+fn escape_json_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn percent_decode_query(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn percent_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn encode_hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    let clean = hex.trim().as_bytes();
+    if clean.is_empty() || clean.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    let mut i = 0;
+    while i < clean.len() {
+        let hi = hex_nibble(clean[i])?;
+        let lo = hex_nibble(clean[i + 1])?;
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Some(out)
+}
+
+fn serialize_pending_replays(items: &[(String, Vec<u8>)]) -> String {
+    let mut lines = Vec::with_capacity(items.len());
+    for (tag, bytes) in items {
+        if !bytes.is_empty() && bytes.len() <= MAX_PENDING_REPLAY_ITEM_BYTES {
+            lines.push(format!(
+                "{}\t{}",
+                percent_encode_component(tag),
+                encode_hex_bytes(bytes)
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+fn deserialize_pending_replays(blob: &str) -> Vec<(String, Vec<u8>)> {
+    let mut items = Vec::new();
+    for line in blob.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((enc_tag, hex_body)) = trimmed.split_once('\t') else {
+            continue;
+        };
+        if let Some(bytes) = decode_hex_bytes(hex_body) {
+            if !bytes.is_empty() && bytes.len() <= MAX_PENDING_REPLAY_ITEM_BYTES {
+                items.push((percent_decode_query(enc_tag), bytes));
+            }
+        }
+    }
+    if items.len() > MAX_PENDING_REPLAY_QUEUE {
+        let drop_n = items.len() - MAX_PENDING_REPLAY_QUEUE;
+        items.drain(0..drop_n);
+    }
+    items
+}
+
+fn looks_like_nonempty_json_object(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return false;
+    }
+    let inner = trimmed[1..trimmed.len() - 1].trim();
+    !inner.is_empty()
+}
+
+fn parse_css_px(raw: &str) -> f32 {
+    let trimmed = raw.trim();
+    let num_part = trimmed.strip_suffix("px").unwrap_or(trimmed).trim();
+    num_part
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0)
+}
+
+fn derive_default_ws_url(protocol: &str, host: &str) -> String {
+    let scheme = if protocol.trim().eq_ignore_ascii_case("https:") {
+        "wss"
+    } else {
+        "ws"
+    };
+    let clean_host = host.trim();
+    if clean_host.is_empty() {
+        String::from("ws://127.0.0.1:8080/ws")
+    } else {
+        format!("{scheme}://{clean_host}/ws")
+    }
+}
+
+/// Maps physical client `(client_x, client_y)` into logical Canvas CSS coordinates `(lx, ly, inside)`,
+/// inverting the `90deg` clockwise CSS rotation when `body.force-landscape` is active on a portrait screen.
+#[inline]
+fn map_client_to_logical_canvas(
+    client_x: f32,
+    client_y: f32,
+    raw_w: f32,
+    raw_h: f32,
+    rect_x: f32,
+    rect_y: f32,
+    rect_w: f32,
+    rect_h: f32,
+    soft_rotated: bool,
+) -> (f32, f32, bool) {
+    if soft_rotated {
+        let lx = client_y;
+        let ly = raw_w - client_x;
+        let inside =
+            raw_h > 0.0 && raw_w > 0.0 && lx >= 0.0 && ly >= 0.0 && lx <= raw_h && ly <= raw_w;
+        (lx, ly, inside)
+    } else {
+        let lx = client_x - rect_x;
+        let ly = client_y - rect_y;
+        let inside = rect_w > 0.0
+            && rect_h > 0.0
+            && lx >= 0.0
+            && ly >= 0.0
+            && lx <= rect_w
+            && ly <= rect_h;
+        (lx, ly, inside)
+    }
+}
+
+/// Maps logical `ImeFocusSpec` rectangle into physical fixed viewport `(left, top, width, height)`.
+#[inline]
+fn map_ime_rect_to_screen(
+    spec: &ImeFocusSpec,
+    raw_w: f32,
+    soft_rotated: bool,
+) -> (f32, f32, f32, f32) {
+    if soft_rotated {
+        let sx = (raw_w - spec.css_y - spec.css_h).max(0.0);
+        let sy = spec.css_x.max(0.0);
+        let sw = spec.css_h.max(24.0);
+        let sh = spec.css_w.max(24.0);
+        (sx, sy, sw, sh)
+    } else {
+        (
+            spec.css_x.max(0.0),
+            spec.css_y.max(0.0),
+            spec.css_w.max(24.0),
+            spec.css_h.max(24.0),
+        )
     }
 }
 
@@ -174,10 +522,44 @@ impl PendingSkinLoader {
     }
 }
 
+struct ActiveWebSocket {
+    socket: WebSocket,
+    _on_open: Closure<dyn FnMut(Event)>,
+    _on_message: Closure<dyn FnMut(MessageEvent)>,
+    _on_error: Closure<dyn FnMut(Event)>,
+    _on_close: Closure<dyn FnMut(CloseEvent)>,
+}
+
+impl ActiveWebSocket {
+    fn detach_and_close(&self) {
+        self.socket.set_onopen(None);
+        self.socket.set_onmessage(None);
+        self.socket.set_onerror(None);
+        self.socket.set_onclose(None);
+        let rs = self.socket.ready_state();
+        if rs == WebSocket::CONNECTING || rs == WebSocket::OPEN {
+            let _ = self.socket.close();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CatalogKind {
+    Bots,
+    Mods,
+    Replays,
+}
+
 struct PlayShellState {
     window: Window,
+    document: Document,
+    performance: Option<Performance>,
     canvas: HtmlCanvasElement,
+    ime_input: Option<HtmlInputElement>,
+    replay_file_input: Option<HtmlInputElement>,
     painter: crate::WebCanvas2dPainter,
+    mixer: Rc<RefCell<crate::WebAudioMixer>>,
+    boot_cfg: PlayBootConfig,
     app: ClientApp,
     last_viewport: Viewport,
     last_render_ms: Option<f64>,
@@ -186,25 +568,101 @@ struct PlayShellState {
     ema_dt_ms: f64,
     skin_loaded: bool,
     skin_files_loaded: u32,
+    default_skin_pack: Option<RawAssetPack>,
+    active_skin_pack_id: String,
+    skin_pack_generation: u64,
+    pending_custom_skin: Option<(String, String)>,
     pending_skins: Option<Rc<RefCell<PendingSkinLoader>>>,
+    active_ws: Option<ActiveWebSocket>,
+    retired_sockets: Vec<ActiveWebSocket>,
+    ws_generation: u64,
+    ws_last_error_gen: Option<u64>,
+    ime_active_field_id: Option<u8>,
+    ime_composing: bool,
+    ime_last_rect_bits: Option<(u32, u32, u32, u32, bool)>,
+    force_landscape: bool,
+    last_touch_ms: f64,
+    ui_fallback_touch_id: Option<i32>,
+    last_download_blob_url: Option<String>,
+    in_flight_js_closures: HashMap<u64, Closure<dyn FnMut(JsValue)>>,
+    retired_js_closures: Vec<Closure<dyn FnMut(JsValue)>>,
+    in_flight_ev_closures: HashMap<u64, Closure<dyn FnMut(Event)>>,
+    retired_ev_closures: Vec<Closure<dyn FnMut(Event)>>,
+    next_cb_id: u64,
 }
 
 impl PlayShellState {
-    fn compute_current_viewport(&self) -> Viewport {
-        let css_w = self
+    #[inline]
+    fn now_ms(&self) -> f64 {
+        self.performance
+            .as_ref()
+            .map(Performance::now)
+            .unwrap_or_else(js_sys::Date::now)
+    }
+
+    fn gc_retired_closures(&mut self) {
+        self.retired_js_closures.clear();
+        self.retired_ev_closures.clear();
+        self.retired_sockets.clear();
+    }
+
+    fn alloc_cb_id(&mut self) -> u64 {
+        let id = self.next_cb_id;
+        self.next_cb_id = self.next_cb_id.wrapping_add(1);
+        id
+    }
+
+    fn retire_js_pair(&mut self, id_a: u64, id_b: u64) {
+        if let Some(cb) = self.in_flight_js_closures.remove(&id_a) {
+            self.retired_js_closures.push(cb);
+        }
+        if let Some(cb) = self.in_flight_js_closures.remove(&id_b) {
+            self.retired_js_closures.push(cb);
+        }
+    }
+
+    fn retire_ev_cb(&mut self, id: u64) {
+        if let Some(cb) = self.in_flight_ev_closures.remove(&id) {
+            self.retired_ev_closures.push(cb);
+        }
+    }
+
+    fn raw_window_css_size(&self) -> (f32, f32) {
+        let vv = self.window.visual_viewport();
+        let win_w = self
             .window
             .inner_width()
             .ok()
             .and_then(|v| v.as_f64())
-            .filter(|&w| w.is_finite() && w > 0.0)
-            .unwrap_or_else(|| f64::from(self.canvas.client_width().max(1))) as f32;
-        let css_h = self
+            .filter(|&w| w.is_finite() && w > 0.0);
+        let win_h = self
             .window
             .inner_height()
             .ok()
             .and_then(|v| v.as_f64())
-            .filter(|&h| h.is_finite() && h > 0.0)
+            .filter(|&h| h.is_finite() && h > 0.0);
+
+        let raw_w = win_w
+            .or_else(|| vv.as_ref().map(web_sys::VisualViewport::width).filter(|&w| w > 0.0))
+            .unwrap_or_else(|| f64::from(self.canvas.client_width().max(1))) as f32;
+        let raw_h = win_h
+            .or_else(|| vv.as_ref().map(web_sys::VisualViewport::height).filter(|&h| h > 0.0))
             .unwrap_or_else(|| f64::from(self.canvas.client_height().max(1))) as f32;
+        (raw_w.max(1.0), raw_h.max(1.0))
+    }
+
+    #[inline]
+    fn is_soft_landscape_rotated(&self, raw_w: f32, raw_h: f32) -> bool {
+        self.force_landscape && raw_w < raw_h
+    }
+
+    fn compute_current_viewport(&self) -> Viewport {
+        let (raw_w, raw_h) = self.raw_window_css_size();
+        let (css_w, css_h) = if self.is_soft_landscape_rotated(raw_w, raw_h) {
+            (raw_h, raw_w)
+        } else {
+            (raw_w, raw_h)
+        };
         let raw_dpr_f64 = self.window.device_pixel_ratio();
         let raw_dpr = if raw_dpr_f64.is_finite() && raw_dpr_f64 > 0.0 {
             raw_dpr_f64 as f32
@@ -213,6 +671,64 @@ impl PlayShellState {
         };
         let max_dpr = select_max_dpr(css_w, css_h, raw_dpr);
         Viewport::compute(css_w, css_h, raw_dpr, max_dpr)
+    }
+
+    fn refresh_safe_area_insets(&mut self) {
+        let Some(doc_el) = self.document.document_element() else {
+            return;
+        };
+        let Ok(Some(style)) = self.window.get_computed_style(&doc_el) else {
+            return;
+        };
+        let top = style
+            .get_property_value("--sat")
+            .ok()
+            .map(|s| parse_css_px(&s))
+            .unwrap_or(0.0);
+        let right = style
+            .get_property_value("--sar")
+            .ok()
+            .map(|s| parse_css_px(&s))
+            .unwrap_or(0.0);
+        let bottom = style
+            .get_property_value("--sab")
+            .ok()
+            .map(|s| parse_css_px(&s))
+            .unwrap_or(0.0);
+        let left = style
+            .get_property_value("--sal")
+            .ok()
+            .map(|s| parse_css_px(&s))
+            .unwrap_or(0.0);
+        if self.is_soft_landscape_rotated_now() {
+            // Canvas is rotated +90deg clockwise: logical top=physical left, right=top, bottom=right, left=bottom.
+            self.app.set_safe_area_insets(left, top, right, bottom);
+        } else {
+            self.app.set_safe_area_insets(top, right, bottom, left);
+        }
+    }
+
+    #[inline]
+    fn is_soft_landscape_rotated_now(&self) -> bool {
+        let (raw_w, raw_h) = self.raw_window_css_size();
+        self.is_soft_landscape_rotated(raw_w, raw_h)
+    }
+
+    fn map_client_point(&self, client_x: f32, client_y: f32) -> (f32, f32, bool) {
+        let (raw_w, raw_h) = self.raw_window_css_size();
+        let rotated = self.is_soft_landscape_rotated(raw_w, raw_h);
+        let rect = self.canvas.get_bounding_client_rect();
+        map_client_to_logical_canvas(
+            client_x,
+            client_y,
+            raw_w,
+            raw_h,
+            rect.x() as f32,
+            rect.y() as f32,
+            rect.width() as f32,
+            rect.height() as f32,
+            rotated,
+        )
     }
 
     fn sync_cursor(&mut self) {
@@ -227,14 +743,26 @@ impl PlayShellState {
         }
     }
 
+    fn teardown_active_ws(&mut self) {
+        self.ws_generation = self.ws_generation.wrapping_add(1);
+        if let Some(old) = self.active_ws.take() {
+            old.detach_and_close();
+            self.retired_sockets.push(old);
+        }
+    }
+
     fn handle_blur_or_hidden(&mut self) {
         self.app.on_blur_or_hidden();
+        self.ui_fallback_touch_id = None;
         self.last_render_ms = None;
+        if let Ok(mut m) = self.mixer.try_borrow_mut() {
+            m.stop_all_loops();
+        }
         self.sync_cursor();
     }
 
     fn render_now(&mut self, now_ms: Option<f64>) {
-        // Reclaim temporary fetch closures once async skin loading settles.
+        self.gc_retired_closures();
         if self
             .pending_skins
             .as_ref()
@@ -278,7 +806,7 @@ impl PlayShellState {
 
     fn status_json(&self) -> String {
         let session = self.app.session();
-        let snap = session.snapshot();
+        let snap = self.app.active_snapshot();
         let tanks = snap.tanks();
         let (maze_cols, maze_rows) = snap.dimensions();
         let alive_tanks = tanks.iter().filter(|t| t.alive).count();
@@ -306,13 +834,50 @@ impl PlayShellState {
         let brawl = session.brawl_enabled();
         let large_maze = maze_cols >= 10 || maze_rows >= 7;
 
+        let mode_name = self.app.active_mode_name();
+        let active_tab = menu_tab_name(self.app.active_tab());
+        let (conn_state, your_slot, is_host, occupied_seats) = self.app.online_state_summary();
+        let online_state = online_state_label(&conn_state);
+        let your_slot_json = match your_slot {
+            Some(slot) => slot.to_string(),
+            None => String::from("null"),
+        };
+        let (replay_tick_json, replay_total_json, in_takeover) = match self.app.replay_tick_summary()
+        {
+            Some((cur, tot, tk)) => (cur.to_string(), tot.to_string(), tk),
+            None => (String::from("null"), String::from("null"), false),
+        };
+        let ime_focused = self.app.has_active_text_field();
+        let force_landscape = self.app.force_landscape_active();
+        let (sound_pack, decoded_clips) = self
+            .mixer
+            .try_borrow()
+            .map(|m| (m.active_pack_id().to_string(), m.decoded_clip_count()))
+            .unwrap_or_else(|_| (String::from(DEFAULT_SKIN_PACK_ID), 0));
+
         format!(
-            "{{\"booted\":true,\"menu_open\":{},\"tick\":{},\"round\":{},\"scores\":{},\
+            "{{\"booted\":true,\"menu_open\":{},\"mode\":{},\"active_tab\":\"{}\",\
+             \"online_state\":\"{}\",\"your_slot\":{},\"is_host\":{},\"occupied_seats\":{},\
+             \"replay_tick\":{},\"replay_total_ticks\":{},\"in_takeover\":{},\
+             \"ime_focused\":{},\"force_landscape\":{},\
+             \"tick\":{},\"round\":{},\"scores\":{},\
              \"tank_count\":{},\"alive_tanks\":{},\"maze_cols\":{},\"maze_rows\":{},\
              \"backing_width\":{},\"backing_height\":{},\
-             \"skin_loaded\":{},\"skin_files_loaded\":{},\"brawl\":{},\"large_maze\":{},\
-             \"mouse_mode\":\"{}\",\"cursor\":\"{}\",\"fps\":{:.2}}}",
+             \"skin_loaded\":{},\"skin_files_loaded\":{},\"skin_pack\":{},\
+             \"sound_pack\":{},\"audio_decoded_clips\":{},\
+             \"brawl\":{},\"large_maze\":{},\"mouse_mode\":\"{}\",\"cursor\":\"{}\",\"fps\":{:.2}}}",
             self.app.menu_open(),
+            escape_json_string(mode_name),
+            active_tab,
+            online_state,
+            your_slot_json,
+            is_host,
+            occupied_seats,
+            replay_tick_json,
+            replay_total_json,
+            in_takeover,
+            ime_focused,
+            force_landscape,
             snap.tick(),
             snap.round_number(),
             scores_str,
@@ -324,6 +889,9 @@ impl PlayShellState {
             self.last_viewport.backing_height,
             self.skin_loaded,
             self.skin_files_loaded,
+            escape_json_string(&self.active_skin_pack_id),
+            escape_json_string(&sound_pack),
+            decoded_clips,
             brawl,
             large_maze,
             mouse_mode,
@@ -333,7 +901,7 @@ impl PlayShellState {
     }
 }
 
-/// Bootstraps the 100% pure-Rust playable web client on `#<canvas_id>`.
+/// Bootstraps the pure-Rust playable web client on `#<canvas_id>`.
 #[wasm_bindgen]
 pub fn boot_play_shell(canvas_id: &str) -> Result<(), JsValue> {
     crate::install_panic_hook();
@@ -342,6 +910,7 @@ pub fn boot_play_shell(canvas_id: &str) -> Result<(), JsValue> {
     let document = window
         .document()
         .ok_or_else(|| JsValue::from_str("Missing window.document"))?;
+    let performance = window.performance();
     let element = document
         .get_element_by_id(canvas_id)
         .ok_or_else(|| JsValue::from_str(&format!("Canvas #{canvas_id} not found")))?;
@@ -349,40 +918,64 @@ pub fn boot_play_shell(canvas_id: &str) -> Result<(), JsValue> {
         .dyn_into::<HtmlCanvasElement>()
         .map_err(|_| JsValue::from_str(&format!("#{canvas_id} is not an HtmlCanvasElement")))?;
 
-    let perf_bits = window
-        .performance()
-        .map(|p| p.now().to_bits())
-        .unwrap_or(0);
+    let ime_input = document
+        .get_element_by_id(IME_INPUT_ID)
+        .and_then(|el| el.dyn_into::<HtmlInputElement>().ok());
+    let replay_file_input = document
+        .get_element_by_id(REPLAY_FILE_INPUT_ID)
+        .and_then(|el| el.dyn_into::<HtmlInputElement>().ok());
+
+    let perf_bits = performance.as_ref().map(|p| p.now().to_bits()).unwrap_or(0);
     let default_seed = splitmix64_nonzero(js_sys::Date::now().to_bits() ^ perf_bits);
-    let search = window.location().search().unwrap_or_default();
+    let loc = window.location();
+    let search = loc.search().unwrap_or_default();
+    let protocol = loc.protocol().unwrap_or_default();
+    let host = loc.host().unwrap_or_default();
+    let default_ws = derive_default_ws_url(&protocol, &host);
     let cfg = PlayBootConfig::from_search(&search, default_seed);
 
     let mut app = ClientApp::new(cfg.seed, None);
-    if let Some(preset) = cfg.preset {
-        app.select_duel_preset(preset);
-    }
-    if cfg.brawl {
-        app.set_pending_brawl(true);
-    }
-    if cfg.large_maze {
-        app.set_pending_large_maze(true);
-    }
-    if cfg.autostart {
-        app.start_selected_duel();
-    }
-    if let Some(mode) = cfg.mouse_mode {
-        app.session_mut().mouse_mut().set_mode(mode);
+    app.set_default_ws_url(&default_ws);
+
+    let is_coarse = window
+        .match_media("(pointer: coarse) and (hover: none)")
+        .ok()
+        .flatten()
+        .map(|mql| mql.matches())
+        .unwrap_or(false);
+    if is_coarse {
+        app.set_coarse_pointer_device(true);
     }
 
+    // Restore localStorage preferences first so explicit URL query parameters always take priority.
+    let mut restored_local_prefs = false;
+    if let Ok(Some(storage)) = window.local_storage() {
+        if let Ok(Some(saved_json)) = storage.get_item(STORAGE_PREFS_KEY) {
+            if looks_like_nonempty_json_object(&saved_json) {
+                app.apply_preferences_json(&saved_json);
+                restored_local_prefs = true;
+            }
+        }
+    }
+
+    cfg.apply_to_app(&mut app, true);
+
     let painter = crate::WebCanvas2dPainter::new(document.clone(), canvas.clone())?;
+    let mixer = crate::WebAudioMixer::new(window.clone());
     let initial_vp = Viewport::compute(960.0, 640.0, 1.0, DESKTOP_MAX_DPR);
     let skin_paths = default_4399_skin_paths();
     let skin_loader = Rc::new(RefCell::new(PendingSkinLoader::new(skin_paths.len())));
 
     let state = Rc::new(RefCell::new(PlayShellState {
         window: window.clone(),
+        document: document.clone(),
+        performance,
         canvas: canvas.clone(),
+        ime_input,
+        replay_file_input,
         painter,
+        mixer,
+        boot_cfg: cfg,
         app,
         last_viewport: initial_vp,
         last_render_ms: None,
@@ -391,18 +984,44 @@ pub fn boot_play_shell(canvas_id: &str) -> Result<(), JsValue> {
         ema_dt_ms: 0.0,
         skin_loaded: false,
         skin_files_loaded: 0,
+        default_skin_pack: None,
+        active_skin_pack_id: String::from(DEFAULT_SKIN_PACK_ID),
+        skin_pack_generation: 1,
+        pending_custom_skin: None,
         pending_skins: Some(skin_loader.clone()),
+        active_ws: None,
+        retired_sockets: Vec::new(),
+        ws_generation: 1,
+        ws_last_error_gen: None,
+        ime_active_field_id: None,
+        ime_composing: false,
+        ime_last_rect_bits: None,
+        force_landscape: false,
+        last_touch_ms: -10_000.0,
+        ui_fallback_touch_id: None,
+        last_download_blob_url: None,
+        in_flight_js_closures: HashMap::with_capacity(64),
+        retired_js_closures: Vec::new(),
+        in_flight_ev_closures: HashMap::with_capacity(16),
+        retired_ev_closures: Vec::new(),
+        next_cb_id: 1,
     }));
 
     ACTIVE_PLAY_SHELL.with(|slot| {
         *slot.borrow_mut() = Rc::downgrade(&state);
     });
 
+    if let Ok(mut st) = state.try_borrow_mut() {
+        st.refresh_safe_area_insets();
+    }
+    pump_after_app_mutation(&state);
+
     // Immediately paint frame 0 in vector mode (0 ms blank screen wait).
     if !document.hidden() {
         if let Ok(mut st) = state.try_borrow_mut() {
             st.render_now(None);
         }
+        pump_after_app_mutation(&state);
     }
 
     let raf_fn: Rc<OnceCell<js_sys::Function>> = Rc::new(OnceCell::new());
@@ -417,9 +1036,11 @@ pub fn boot_play_shell(canvas_id: &str) -> Result<(), JsValue> {
                     st.raf_handle = None;
                     st.handle_blur_or_hidden();
                 }
+                pump_after_app_mutation(&state_raf);
                 return;
             }
 
+            let mut did_render = false;
             {
                 let Ok(mut st) = state_raf.try_borrow_mut() else {
                     return;
@@ -436,9 +1057,13 @@ pub fn boot_play_shell(canvas_id: &str) -> Result<(), JsValue> {
 
                 if should_render {
                     st.render_now(Some(now_ms));
+                    did_render = true;
                 }
             }
 
+            if did_render {
+                pump_after_app_mutation(&state_raf);
+            }
             schedule_next_raf(&win_raf, &doc_raf, &state_raf, &raf_fn_self);
         });
         let js_func: js_sys::Function = closure
@@ -451,6 +1076,9 @@ pub fn boot_play_shell(canvas_id: &str) -> Result<(), JsValue> {
 
     install_dom_listeners(&window, &document, &canvas, &state, &raf_fn)?;
     start_pure_rust_skin_loader(window.clone(), Rc::downgrade(&state), skin_loader);
+    fetch_initial_server_preferences(&state, restored_local_prefs);
+    refresh_server_catalogs(&state);
+    flush_pending_replays_from_storage(&state);
     schedule_next_raf(&window, &document, &state, &raf_fn);
 
     Ok(())
@@ -494,6 +1122,1301 @@ fn schedule_next_raf(
     }
 }
 
+/// Re-entrancy-safe post-action pump: drains `SoundCue`s, `HostCommand`s, IME focus geometry, and
+/// cursor CSS while releasing the `RefCell` borrow before invoking external DOM / network / audio calls.
+fn pump_after_app_mutation(state_rc: &Rc<RefCell<PlayShellState>>) {
+    for _round in 0..MAX_SIDE_EFFECT_ROUNDS {
+        let (mixer, cues, cmds, ime_spec) = {
+            let Ok(mut st) = state_rc.try_borrow_mut() else {
+                return;
+            };
+            st.gc_retired_closures();
+            let vp = st.compute_current_viewport();
+            st.last_viewport = vp;
+            st.sync_cursor();
+            let cues = st.app.drain_sound_cues();
+            let cmds = st.app.drain_host_commands();
+            let ime_spec = st.app.ime_focus_spec(vp);
+            (st.mixer.clone(), cues, cmds, ime_spec)
+        };
+
+        if !cues.is_empty() {
+            dispatch_sound_cues(&mixer, cues);
+        }
+        sync_ime_element(state_rc, ime_spec);
+
+        if cmds.is_empty() {
+            break;
+        }
+        for cmd in cmds {
+            execute_host_command(state_rc, cmd);
+        }
+    }
+}
+
+fn dispatch_sound_cues(mixer: &Rc<RefCell<crate::WebAudioMixer>>, cues: Vec<SoundCue>) {
+    let custom_pack_active = mixer
+        .try_borrow()
+        .map(|m| !m.active_pack_id().eq_ignore_ascii_case(DEFAULT_SKIN_PACK_ID))
+        .unwrap_or(false);
+
+    for cue in cues {
+        match cue {
+            SoundCue::Play { clip, volume } => {
+                if custom_pack_active || !clip.is_builtin_silent_placeholder() {
+                    crate::WebAudioMixer::play_stem(mixer, clip.stem(), volume);
+                }
+            }
+            SoundCue::StartLoop {
+                owner,
+                clip,
+                volume,
+            } => {
+                if let Ok(mut m) = mixer.try_borrow_mut() {
+                    m.start_loop(owner, clip.stem(), volume);
+                }
+            }
+            SoundCue::StopLoop { owner, clip } => {
+                if let Ok(mut m) = mixer.try_borrow_mut() {
+                    m.stop_loop(owner, clip.stem());
+                }
+            }
+            SoundCue::StopAllLoops => {
+                if let Ok(mut m) = mixer.try_borrow_mut() {
+                    m.stop_all_loops();
+                }
+            }
+        }
+    }
+}
+
+fn sync_ime_element(state_rc: &Rc<RefCell<PlayShellState>>, spec: Option<ImeFocusSpec>) {
+    enum DomImeOp {
+        None,
+        Activate {
+            input: HtmlInputElement,
+            css_text: Option<String>,
+            max_len: Option<i32>,
+            set_val: Option<String>,
+            focus_now: bool,
+        },
+        Park {
+            input: HtmlInputElement,
+            blur_now: bool,
+        },
+    }
+
+    let op = {
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
+            return;
+        };
+        let Some(input) = st.ime_input.clone() else {
+            return;
+        };
+
+        match spec {
+            Some(spec) => {
+                let (raw_w, raw_h) = st.raw_window_css_size();
+                let rotated = st.is_soft_landscape_rotated(raw_w, raw_h);
+                let (sx, sy, sw, sh) = map_ime_rect_to_screen(&spec, raw_w, rotated);
+                let rect_key = (sx.to_bits(), sy.to_bits(), sw.to_bits(), sh.to_bits(), true);
+                let css_text = if st.ime_last_rect_bits != Some(rect_key) {
+                    st.ime_last_rect_bits = Some(rect_key);
+                    Some(format!(
+                        "position:fixed;left:{sx:.1}px;top:{sy:.1}px;width:{sw:.1}px;height:{sh:.1}px;\
+                         opacity:0.01;pointer-events:auto;border:0;padding:0;margin:0;outline:none;\
+                         background:transparent;color:transparent;caret-color:transparent;\
+                         font-size:16px;z-index:20;"
+                    ))
+                } else {
+                    None
+                };
+
+                let desired_max = if spec.max_chars > 0 {
+                    Some((spec.max_chars.min(512)) as i32)
+                } else {
+                    None
+                };
+
+                let switched_field = st.ime_active_field_id != Some(spec.field_id);
+                if switched_field {
+                    st.ime_active_field_id = Some(spec.field_id);
+                    st.ime_composing = false;
+                    DomImeOp::Activate {
+                        input,
+                        css_text,
+                        max_len: desired_max,
+                        set_val: Some(spec.value),
+                        focus_now: true,
+                    }
+                } else {
+                    let set_val = if !st.ime_composing && input.value() != spec.value {
+                        Some(spec.value)
+                    } else {
+                        None
+                    };
+                    let input_el: &Element = input.as_ref();
+                    let is_focused = st.document.active_element().as_ref() == Some(input_el);
+                    DomImeOp::Activate {
+                        input,
+                        css_text,
+                        max_len: desired_max,
+                        set_val,
+                        focus_now: !is_focused,
+                    }
+                }
+            }
+            None => {
+                let was_active = st.ime_active_field_id.is_some()
+                    || st.ime_last_rect_bits.map(|b| b.4).unwrap_or(false);
+                if was_active {
+                    st.ime_active_field_id = None;
+                    st.ime_composing = false;
+                    st.ime_last_rect_bits = Some((0, 0, 0, 0, false));
+                    let input_el: &Element = input.as_ref();
+                    let is_focused = st.document.active_element().as_ref() == Some(input_el);
+                    DomImeOp::Park {
+                        input,
+                        blur_now: is_focused,
+                    }
+                } else {
+                    DomImeOp::None
+                }
+            }
+        }
+    };
+
+    match op {
+        DomImeOp::None => {}
+        DomImeOp::Activate {
+            input,
+            css_text,
+            max_len,
+            set_val,
+            focus_now,
+        } => {
+            if let Some(css) = css_text {
+                input.style().set_css_text(&css);
+            }
+            if let Some(ml) = max_len {
+                if input.max_length() != ml {
+                    input.set_max_length(ml);
+                }
+            }
+            if let Some(val) = set_val {
+                let utf16_len = val.encode_utf16().count() as u32;
+                input.set_value(&val);
+                let _ = input.set_selection_range(utf16_len, utf16_len);
+            }
+            if focus_now {
+                let html_el: &HtmlElement = input.as_ref();
+                let _ = html_el.focus();
+            }
+        }
+        DomImeOp::Park { input, blur_now } => {
+            input.style().set_css_text(
+                "position:fixed;left:-9999px;top:0;width:1px;height:1px;\
+                 opacity:0;pointer-events:none;border:0;padding:0;margin:0;font-size:16px;",
+            );
+            if blur_now {
+                let html_el: &HtmlElement = input.as_ref();
+                let _ = html_el.blur();
+            }
+        }
+    }
+}
+
+fn execute_host_command(state_rc: &Rc<RefCell<PlayShellState>>, cmd: HostCommand) {
+    match cmd {
+        HostCommand::WsConnect { ws_url } => {
+            connect_websocket(state_rc, &ws_url);
+        }
+        HostCommand::WsSendBinary(bytes) => {
+            if let Ok(st) = state_rc.try_borrow() {
+                if let Some(ref active) = st.active_ws {
+                    if active.socket.ready_state() == WebSocket::OPEN {
+                        let _ = active.socket.send_with_u8_array(&bytes);
+                    }
+                }
+            }
+        }
+        HostCommand::WsDisconnect => {
+            if let Ok(mut st) = state_rc.try_borrow_mut() {
+                st.teardown_active_ws();
+            }
+        }
+        HostCommand::CopyText(text) => {
+            copy_text_to_clipboard(state_rc, text);
+        }
+        HostCommand::OpenReplayFilePicker => {
+            let input_opt = state_rc
+                .try_borrow()
+                .ok()
+                .and_then(|st| st.replay_file_input.clone());
+            if let Some(input) = input_opt {
+                input.set_value("");
+                let html_el: &HtmlElement = input.as_ref();
+                html_el.click();
+            }
+        }
+        HostCommand::DownloadReplay { filename, bytes } => {
+            download_replay_blob(state_rc, &filename, &bytes);
+        }
+        HostCommand::UploadAutoReplay { tag, bytes } => {
+            upload_auto_replay(state_rc, tag, bytes, true);
+        }
+        HostCommand::FetchReplayUrl { url, title } => {
+            fetch_replay_from_url(state_rc, &url, title);
+        }
+        HostCommand::RefreshServerCatalogs => {
+            refresh_server_catalogs(state_rc);
+        }
+        HostCommand::SelectSkinPack { id, base_url } => {
+            select_skin_pack(state_rc, &id, &base_url);
+        }
+        HostCommand::SelectSoundPack { id, base_url } => {
+            let mixer_opt = state_rc.try_borrow().ok().map(|st| st.mixer.clone());
+            if let Some(mixer) = mixer_opt {
+                let clean_id = id.trim();
+                let is_default = clean_id.is_empty()
+                    || clean_id.eq_ignore_ascii_case(DEFAULT_SKIN_PACK_ID)
+                    || clean_id.eq_ignore_ascii_case("default");
+                let base_opt = if is_default || base_url.trim().is_empty() {
+                    None
+                } else {
+                    Some(base_url.trim())
+                };
+                crate::WebAudioMixer::set_sound_pack(
+                    &mixer,
+                    if is_default {
+                        DEFAULT_SKIN_PACK_ID
+                    } else {
+                        clean_id
+                    },
+                    base_opt,
+                );
+            }
+        }
+        HostCommand::SavePreferencesJson(json) => {
+            save_preferences_dual(state_rc, &json);
+        }
+        HostCommand::SetAudioVolume { muted, volume } => {
+            if let Ok(st) = state_rc.try_borrow() {
+                if let Ok(mut m) = st.mixer.try_borrow_mut() {
+                    m.set_muted(muted);
+                    m.set_volume(volume);
+                }
+            }
+        }
+        HostCommand::ToggleFullscreen => {
+            toggle_host_fullscreen(state_rc);
+        }
+        HostCommand::RequestForceLandscape(enable) => {
+            apply_force_landscape(state_rc, enable);
+        }
+        HostCommand::TriggerHapticMs(ms) => {
+            if let Ok(st) = state_rc.try_borrow() {
+                trigger_haptic_ms(&st.window, ms);
+            }
+        }
+    }
+}
+
+fn spawn_promise_pair<F, G>(
+    state_rc: &Rc<RefCell<PlayShellState>>,
+    promise: &js_sys::Promise,
+    mut on_ok: F,
+    mut on_err: G,
+) where
+    F: FnMut(Rc<RefCell<PlayShellState>>, JsValue) + 'static,
+    G: FnMut(Rc<RefCell<PlayShellState>>, JsValue) + 'static,
+{
+    let (ok_id, err_id) = {
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
+            return;
+        };
+        (st.alloc_cb_id(), st.alloc_cb_id())
+    };
+
+    let weak_ok = Rc::downgrade(state_rc);
+    let ok_closure = Closure::<dyn FnMut(JsValue)>::own_assert_unwind_safe(move |val: JsValue| {
+        if let Some(rc) = weak_ok.upgrade() {
+            on_ok(rc.clone(), val);
+            if let Ok(mut st) = rc.try_borrow_mut() {
+                st.retire_js_pair(ok_id, err_id);
+            };
+        }
+    });
+
+    let weak_err = Rc::downgrade(state_rc);
+    let err_closure = Closure::<dyn FnMut(JsValue)>::own_assert_unwind_safe(move |err: JsValue| {
+        if let Some(rc) = weak_err.upgrade() {
+            on_err(rc.clone(), err);
+            if let Ok(mut st) = rc.try_borrow_mut() {
+                st.retire_js_pair(ok_id, err_id);
+            };
+        }
+    });
+
+    let _ = promise.then2(&ok_closure, &err_closure);
+    if let Ok(mut st) = state_rc.try_borrow_mut() {
+        st.in_flight_js_closures.insert(ok_id, ok_closure);
+        st.in_flight_js_closures.insert(err_id, err_closure);
+    }
+}
+
+fn connect_websocket(state_rc: &Rc<RefCell<PlayShellState>>, ws_url: &str) {
+    let target_url = ws_url.trim();
+    if target_url.is_empty() {
+        if let Ok(mut st) = state_rc.try_borrow_mut() {
+            st.teardown_active_ws();
+            st.app.on_ws_closed("联机服务器地址为空");
+        }
+        return;
+    }
+
+    let gen = {
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
+            return;
+        };
+        st.teardown_active_ws();
+        st.ws_generation = st.ws_generation.wrapping_add(1);
+        st.ws_generation
+    };
+
+    let socket = match WebSocket::new(target_url) {
+        Ok(ws) => ws,
+        Err(_) => {
+            if let Ok(mut st) = state_rc.try_borrow_mut() {
+                st.app.on_ws_closed("无效的 WebSocket 地址");
+            }
+            return;
+        }
+    };
+    socket.set_binary_type(BinaryType::Arraybuffer);
+
+    let weak_open = Rc::downgrade(state_rc);
+    let on_open = Closure::<dyn FnMut(Event)>::own_assert_unwind_safe(move |_ev: Event| {
+        let Some(rc) = weak_open.upgrade() else {
+            return;
+        };
+        let valid = {
+            let Ok(mut st) = rc.try_borrow_mut() else {
+                return;
+            };
+            if st.ws_generation != gen {
+                false
+            } else {
+                st.app.on_ws_open();
+                true
+            }
+        };
+        if valid {
+            pump_after_app_mutation(&rc);
+        }
+    });
+
+    let weak_msg = Rc::downgrade(state_rc);
+    let on_message =
+        Closure::<dyn FnMut(MessageEvent)>::own_assert_unwind_safe(move |ev: MessageEvent| {
+            let Some(rc) = weak_msg.upgrade() else {
+                return;
+            };
+            let data = ev.data();
+            let bytes = if data.is_instance_of::<js_sys::ArrayBuffer>() {
+                js_sys::Uint8Array::new(&data).to_vec()
+            } else {
+                return;
+            };
+            let valid = {
+                let Ok(mut st) = rc.try_borrow_mut() else {
+                    return;
+                };
+                if st.ws_generation != gen {
+                    false
+                } else {
+                    let now_ms = st.now_ms();
+                    st.app.on_ws_binary(&bytes, now_ms);
+                    true
+                }
+            };
+            if valid {
+                pump_after_app_mutation(&rc);
+            }
+        });
+
+    let weak_err = Rc::downgrade(state_rc);
+    let on_error = Closure::<dyn FnMut(Event)>::own_assert_unwind_safe(move |_ev: Event| {
+        if let Some(rc) = weak_err.upgrade() {
+            if let Ok(mut st) = rc.try_borrow_mut() {
+                if st.ws_generation == gen {
+                    st.ws_last_error_gen = Some(gen);
+                }
+            };
+        }
+    });
+
+    let weak_close = Rc::downgrade(state_rc);
+    let on_close =
+        Closure::<dyn FnMut(CloseEvent)>::own_assert_unwind_safe(move |ev: CloseEvent| {
+            let Some(rc) = weak_close.upgrade() else {
+                return;
+            };
+            let valid = {
+                let Ok(mut st) = rc.try_borrow_mut() else {
+                    return;
+                };
+                if st.ws_generation != gen {
+                    false
+                } else {
+                    // Retire socket wrapper so `on_close` closure isn't dropped mid-execution.
+                    st.ws_generation = st.ws_generation.wrapping_add(1);
+                    if let Some(old) = st.active_ws.take() {
+                        old.detach_and_close();
+                        st.retired_sockets.push(old);
+                    }
+                    let raw_reason = ev.reason();
+                    let reason = if !raw_reason.trim().is_empty() {
+                        raw_reason
+                    } else if st.ws_last_error_gen == Some(gen) {
+                        format!("连接中断 (code {})", ev.code())
+                    } else {
+                        format!("连接已关闭 (code {})", ev.code())
+                    };
+                    st.app.on_ws_closed(&reason);
+                    true
+                }
+            };
+            if valid {
+                pump_after_app_mutation(&rc);
+            }
+        });
+
+    socket.set_onopen(Some(on_open.as_js_value().unchecked_ref()));
+    socket.set_onmessage(Some(on_message.as_js_value().unchecked_ref()));
+    socket.set_onerror(Some(on_error.as_js_value().unchecked_ref()));
+    socket.set_onclose(Some(on_close.as_js_value().unchecked_ref()));
+
+    if let Ok(mut st) = state_rc.try_borrow_mut() {
+        if st.ws_generation == gen {
+            st.active_ws = Some(ActiveWebSocket {
+                socket,
+                _on_open: on_open,
+                _on_message: on_message,
+                _on_error: on_error,
+                _on_close: on_close,
+            });
+        } else {
+            let _ = socket.close();
+        }
+    }
+}
+
+fn copy_text_to_clipboard(state_rc: &Rc<RefCell<PlayShellState>>, text: String) {
+    let (window, document) = {
+        let Ok(st) = state_rc.try_borrow() else {
+            return;
+        };
+        (st.window.clone(), st.document.clone())
+    };
+
+    // Safely inspect `navigator.clipboard` via `Reflect` because non-HTTPS LAN origins
+    // (`http://192.168.x.x:8080`) leave `navigator.clipboard` as `undefined`.
+    let nav = window.navigator();
+    let clip_opt = js_sys::Reflect::get(nav.as_ref(), &JsValue::from_str("clipboard"))
+        .ok()
+        .filter(|v| !v.is_undefined() && !v.is_null())
+        .and_then(|v| v.dyn_into::<Clipboard>().ok());
+
+    if let Some(clipboard) = clip_opt {
+        let promise = clipboard.write_text(&text);
+        let fallback_doc = document;
+        let fallback_text = text.clone();
+        spawn_promise_pair(
+            state_rc,
+            &promise,
+            move |rc, _val| {
+                if let Ok(mut st) = rc.try_borrow_mut() {
+                    st.app.show_toast("邀请链接已复制到剪贴板");
+                }
+            },
+            move |rc, _err| {
+                let copied = fallback_exec_command_copy(&fallback_doc, &fallback_text);
+                if let Ok(mut st) = rc.try_borrow_mut() {
+                    if copied {
+                        st.app.show_toast("邀请链接已复制到剪贴板");
+                    } else {
+                        st.app.show_toast("剪贴板复制受限，请手动复制地址栏");
+                    }
+                }
+                pump_after_app_mutation(&rc);
+            },
+        );
+    } else {
+        let copied = fallback_exec_command_copy(&document, &text);
+        if let Ok(mut st) = state_rc.try_borrow_mut() {
+            if copied {
+                st.app.show_toast("邀请链接已复制到剪贴板");
+            } else {
+                st.app.show_toast("剪贴板复制受限，请手动复制地址栏");
+            }
+        }
+        pump_after_app_mutation(state_rc);
+    }
+}
+
+fn fallback_exec_command_copy(document: &Document, text: &str) -> bool {
+    let Some(body) = document.body() else {
+        return false;
+    };
+    let Ok(el) = document.create_element("textarea") else {
+        return false;
+    };
+    let Ok(ta) = el.dyn_into::<HtmlTextAreaElement>() else {
+        return false;
+    };
+    ta.set_value(text);
+    ta.style().set_css_text(
+        "position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;",
+    );
+    let ta_el: &Element = ta.as_ref();
+    if body.insert_adjacent_element("beforeend", ta_el).is_err() {
+        return false;
+    }
+    let ta_html: &HtmlElement = ta.as_ref();
+    let _ = ta_html.focus();
+    ta.select();
+    let ok = js_sys::Reflect::get(document.as_ref(), &JsValue::from_str("execCommand"))
+        .ok()
+        .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
+        .and_then(|f| f.call1(document.as_ref(), &JsValue::from_str("copy")).ok())
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    ta_el.remove();
+    ok
+}
+
+fn toggle_host_fullscreen(state_rc: &Rc<RefCell<PlayShellState>>) {
+    let (window, document, canvas) = {
+        let Ok(st) = state_rc.try_borrow() else {
+            return;
+        };
+        (st.window.clone(), st.document.clone(), st.canvas.clone())
+    };
+
+    let is_desktop = js_sys::Reflect::get(window.as_ref(), &JsValue::from_str("__TANK_DESKTOP__"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    if is_desktop {
+        if let Ok(ipc) = js_sys::Reflect::get(window.as_ref(), &JsValue::from_str("ipc")) {
+            if let Ok(post_fn) = js_sys::Reflect::get(&ipc, &JsValue::from_str("postMessage"))
+                .and_then(|v| v.dyn_into::<js_sys::Function>())
+            {
+                let _ = post_fn.call1(&ipc, &JsValue::from_str("toggle_fullscreen"));
+                return;
+            }
+        }
+    }
+
+    if document.fullscreen_element().is_some() {
+        document.exit_fullscreen();
+    } else if let Some(doc_el) = document.document_element() {
+        if doc_el.request_fullscreen().is_err() {
+            let canvas_el: &Element = canvas.as_ref();
+            let _ = canvas_el.request_fullscreen();
+        }
+    } else {
+        let canvas_el: &Element = canvas.as_ref();
+        let _ = canvas_el.request_fullscreen();
+    }
+}
+
+fn apply_force_landscape(state_rc: &Rc<RefCell<PlayShellState>>, enable: bool) {
+    let document = {
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
+            return;
+        };
+        st.force_landscape = enable;
+        st.app.set_force_landscape_active(enable);
+        st.document.clone()
+    };
+    if let Some(body) = document.body() {
+        let body_el: &Element = body.as_ref();
+        body_el.set_class_name(if enable { "force-landscape" } else { "" });
+    }
+    if let Ok(mut st) = state_rc.try_borrow_mut() {
+        st.refresh_safe_area_insets();
+        st.ime_last_rect_bits = None;
+    }
+}
+
+fn trigger_haptic_ms(window: &Window, ms: u32) {
+    if ms == 0 {
+        return;
+    }
+    let nav = window.navigator();
+    if let Ok(vib_val) = js_sys::Reflect::get(nav.as_ref(), &JsValue::from_str("vibrate")) {
+        if let Ok(vib_fn) = vib_val.dyn_into::<js_sys::Function>() {
+            let _ = vib_fn.call1(nav.as_ref(), &JsValue::from_f64(f64::from(ms)));
+        }
+    }
+}
+
+fn fetch_initial_server_preferences(
+    state_rc: &Rc<RefCell<PlayShellState>>,
+    restored_local_prefs: bool,
+) {
+    let window = {
+        let Ok(st) = state_rc.try_borrow() else {
+            return;
+        };
+        st.window.clone()
+    };
+
+    let promise = window.fetch_with_str("/api/preferences");
+    spawn_promise_pair(
+        state_rc,
+        &promise,
+        move |rc, resp_val| {
+            let Ok(resp) = resp_val.dyn_into::<Response>() else {
+                return;
+            };
+            if !resp.ok() {
+                return;
+            }
+            let Ok(text_promise) = resp.text() else {
+                return;
+            };
+            spawn_promise_pair(
+                &rc,
+                &text_promise,
+                move |rc2, text_val| {
+                    let Some(text) = text_val.as_string() else {
+                        return;
+                    };
+                    if looks_like_nonempty_json_object(&text) {
+                        let win_opt = {
+                            let Ok(mut st) = rc2.try_borrow_mut() else {
+                                return;
+                            };
+                            st.app.apply_preferences_json(&text);
+                            // Preserve explicit URL params (without restarting an autostarted match).
+                            let boot_cfg = st.boot_cfg.clone();
+                            if !boot_cfg.autostart {
+                                boot_cfg.apply_to_app(&mut st.app, false);
+                            } else if let Some(mode) = boot_cfg.mouse_mode {
+                                st.app.session_mut().mouse_mut().set_mode(mode);
+                            }
+                            Some(st.window.clone())
+                        };
+                        if let Some(win) = win_opt {
+                            if let Ok(Some(storage)) = win.local_storage() {
+                                let _ = storage.set_item(STORAGE_PREFS_KEY, text.trim());
+                            }
+                        }
+                        pump_after_app_mutation(&rc2);
+                    } else if restored_local_prefs {
+                        // Disk `logs/preferences.json` was empty `{}`; backfill it from local prefs.
+                        let exported = rc2
+                            .try_borrow()
+                            .ok()
+                            .map(|st| st.app.export_preferences_json());
+                        if let Some(json) = exported {
+                            if looks_like_nonempty_json_object(&json) {
+                                post_preferences_to_server(&rc2, &json);
+                            }
+                        }
+                    }
+                },
+                |_rc2, _err| {},
+            );
+        },
+        |_rc, _err| {},
+    );
+}
+
+fn save_preferences_dual(state_rc: &Rc<RefCell<PlayShellState>>, json: &str) {
+    if let Ok(st) = state_rc.try_borrow() {
+        if let Ok(Some(storage)) = st.window.local_storage() {
+            let _ = storage.set_item(STORAGE_PREFS_KEY, json);
+        }
+    }
+    post_preferences_to_server(state_rc, json);
+}
+
+fn post_preferences_to_server(state_rc: &Rc<RefCell<PlayShellState>>, json: &str) {
+    let window = {
+        let Ok(st) = state_rc.try_borrow() else {
+            return;
+        };
+        st.window.clone()
+    };
+    let init = RequestInit::new();
+    init.set_method("POST");
+    init.set_body(&JsValue::from_str(json));
+    let promise = window.fetch_with_str_and_init("/api/preferences", &init);
+    spawn_promise_pair(
+        state_rc,
+        &promise,
+        |_rc, resp_val| {
+            if let Ok(resp) = resp_val.dyn_into::<Response>() {
+                let _confirmed = resp.ok();
+            }
+        },
+        |_rc, _err| {},
+    );
+}
+
+fn refresh_server_catalogs(state_rc: &Rc<RefCell<PlayShellState>>) {
+    fetch_single_catalog(state_rc, "/api/bots", CatalogKind::Bots);
+    fetch_single_catalog(state_rc, "/api/mods", CatalogKind::Mods);
+    fetch_single_catalog(state_rc, "/api/replays", CatalogKind::Replays);
+}
+
+fn fetch_single_catalog(
+    state_rc: &Rc<RefCell<PlayShellState>>,
+    endpoint: &str,
+    kind: CatalogKind,
+) {
+    let window = {
+        let Ok(st) = state_rc.try_borrow() else {
+            return;
+        };
+        st.window.clone()
+    };
+    let promise = window.fetch_with_str(endpoint);
+    spawn_promise_pair(
+        state_rc,
+        &promise,
+        move |rc, resp_val| {
+            let Ok(resp) = resp_val.dyn_into::<Response>() else {
+                return;
+            };
+            if !resp.ok() {
+                return;
+            }
+            let Ok(text_promise) = resp.text() else {
+                return;
+            };
+            spawn_promise_pair(
+                &rc,
+                &text_promise,
+                move |rc2, text_val| {
+                    let Some(json) = text_val.as_string() else {
+                        return;
+                    };
+                    if let Ok(mut st) = rc2.try_borrow_mut() {
+                        match kind {
+                            CatalogKind::Bots => st.app.set_bot_catalog_json(&json),
+                            CatalogKind::Mods => st.app.set_mods_catalog_json(&json),
+                            CatalogKind::Replays => st.app.set_replays_catalog_json(&json),
+                        }
+                    }
+                    pump_after_app_mutation(&rc2);
+                },
+                |_rc2, _err| {},
+            );
+        },
+        |_rc, _err| {},
+    );
+}
+
+fn enqueue_pending_replay_in_storage(window: &Window, tag: String, bytes: Vec<u8>) {
+    if bytes.is_empty() || bytes.len() > MAX_PENDING_REPLAY_ITEM_BYTES {
+        return;
+    }
+    let Ok(Some(storage)) = window.local_storage() else {
+        return;
+    };
+    let mut queue = storage
+        .get_item(STORAGE_PENDING_REPLAYS_KEY)
+        .ok()
+        .flatten()
+        .map(|s| deserialize_pending_replays(&s))
+        .unwrap_or_default();
+    queue.push((tag, bytes));
+    if queue.len() > MAX_PENDING_REPLAY_QUEUE {
+        let drop_n = queue.len() - MAX_PENDING_REPLAY_QUEUE;
+        queue.drain(0..drop_n);
+    }
+    let encoded = serialize_pending_replays(&queue);
+    let _ = storage.set_item(STORAGE_PENDING_REPLAYS_KEY, &encoded);
+}
+
+fn flush_pending_replays_from_storage(state_rc: &Rc<RefCell<PlayShellState>>) {
+    let pending = {
+        let Ok(st) = state_rc.try_borrow() else {
+            return;
+        };
+        let Ok(Some(storage)) = st.window.local_storage() else {
+            return;
+        };
+        let raw = storage.get_item(STORAGE_PENDING_REPLAYS_KEY).ok().flatten();
+        let _ = storage.remove_item(STORAGE_PENDING_REPLAYS_KEY);
+        raw.map(|s| deserialize_pending_replays(&s))
+            .unwrap_or_default()
+    };
+
+    for (tag, bytes) in pending {
+        upload_auto_replay(state_rc, tag, bytes, true);
+    }
+}
+
+fn upload_auto_replay(
+    state_rc: &Rc<RefCell<PlayShellState>>,
+    tag: String,
+    bytes: Vec<u8>,
+    requeue_on_fail: bool,
+) {
+    if bytes.is_empty() {
+        return;
+    }
+    let window = {
+        let Ok(st) = state_rc.try_borrow() else {
+            return;
+        };
+        st.window.clone()
+    };
+
+    let clean_tag = if tag.trim().is_empty() {
+        "local"
+    } else {
+        tag.trim()
+    };
+    let url = format!(
+        "/api/replays/save?tag={}",
+        percent_encode_component(clean_tag)
+    );
+    let u8_arr = js_sys::Uint8Array::from(bytes.as_slice());
+    let init = RequestInit::new();
+    init.set_method("POST");
+    init.set_body(u8_arr.as_ref());
+
+    let promise = window.fetch_with_str_and_init(&url, &init);
+    let tag_err = tag.clone();
+    let bytes_err = bytes.clone();
+    spawn_promise_pair(
+        state_rc,
+        &promise,
+        move |rc, resp_val| {
+            let ok = resp_val
+                .dyn_into::<Response>()
+                .map(|r| r.ok())
+                .unwrap_or(false);
+            if ok {
+                fetch_single_catalog(&rc, "/api/replays", CatalogKind::Replays);
+            } else if requeue_on_fail {
+                if let Ok(st) = rc.try_borrow() {
+                    enqueue_pending_replay_in_storage(&st.window, tag.clone(), bytes.clone());
+                }
+            }
+        },
+        move |rc, _err| {
+            if requeue_on_fail {
+                if let Ok(st) = rc.try_borrow() {
+                    enqueue_pending_replay_in_storage(&st.window, tag_err.clone(), bytes_err.clone());
+                }
+            }
+        },
+    );
+}
+
+fn flush_partial_replay_on_page_unload(state_rc: &Rc<RefCell<PlayShellState>>) {
+    let (window, partial) = {
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
+            return;
+        };
+        (st.window.clone(), st.app.flush_partial_replay_on_unload())
+    };
+    let Some((tag, bytes)) = partial else {
+        return;
+    };
+    if bytes.is_empty() {
+        return;
+    }
+
+    let clean_tag = if tag.trim().is_empty() {
+        "partial"
+    } else {
+        tag.trim()
+    };
+    let url = format!(
+        "/api/replays/save?tag={}",
+        percent_encode_component(clean_tag)
+    );
+    let u8_arr = js_sys::Uint8Array::from(bytes.as_slice());
+    let nav = window.navigator();
+    let sent_beacon = js_sys::Reflect::get(nav.as_ref(), &JsValue::from_str("sendBeacon"))
+        .ok()
+        .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
+        .and_then(|f| {
+            f.call2(nav.as_ref(), &JsValue::from_str(&url), u8_arr.as_ref())
+                .ok()
+        })
+        .and_then(|res| res.as_bool())
+        .unwrap_or(false);
+
+    if !sent_beacon {
+        let init = RequestInit::new();
+        init.set_method("POST");
+        init.set_body(u8_arr.as_ref());
+        let _ = js_sys::Reflect::set(
+            init.as_ref(),
+            &JsValue::from_str("keepalive"),
+            &JsValue::TRUE,
+        );
+        let _ = window.fetch_with_str_and_init(&url, &init);
+        enqueue_pending_replay_in_storage(&window, tag, bytes);
+    }
+}
+
+fn fetch_replay_from_url(state_rc: &Rc<RefCell<PlayShellState>>, url: &str, title: String) {
+    let clean_url = url.trim();
+    if clean_url.is_empty() {
+        return;
+    }
+    let window = {
+        let Ok(st) = state_rc.try_borrow() else {
+            return;
+        };
+        st.window.clone()
+    };
+    let promise = window.fetch_with_str(clean_url);
+    spawn_promise_pair(
+        state_rc,
+        &promise,
+        move |rc, resp_val| {
+            let Ok(resp) = resp_val.dyn_into::<Response>() else {
+                if let Ok(mut st) = rc.try_borrow_mut() {
+                    st.app.show_toast("回放文件拉取失败");
+                }
+                return;
+            };
+            if !resp.ok() {
+                if let Ok(mut st) = rc.try_borrow_mut() {
+                    st.app
+                        .show_toast(format!("回放文件拉取失败 (HTTP {})", resp.status()));
+                }
+                return;
+            }
+            let Ok(buf_promise) = resp.array_buffer() else {
+                return;
+            };
+            let title_inner = title.clone();
+            spawn_promise_pair(
+                &rc,
+                &buf_promise,
+                move |rc2, buf_val| {
+                    let bytes = js_sys::Uint8Array::new(&buf_val).to_vec();
+                    if let Ok(mut st) = rc2.try_borrow_mut() {
+                        if let Err(err) = st.app.load_replay_bytes(&title_inner, &bytes) {
+                            st.app.show_toast(format!("回放加载失败：{err}"));
+                        }
+                    }
+                    pump_after_app_mutation(&rc2);
+                },
+                |rc2, _err| {
+                    if let Ok(mut st) = rc2.try_borrow_mut() {
+                        st.app.show_toast("回放字节读取失败");
+                    }
+                },
+            );
+        },
+        |rc, _err| {
+            if let Ok(mut st) = rc.try_borrow_mut() {
+                st.app.show_toast("无法连接服务器获取回放");
+            }
+        },
+    );
+}
+
+fn read_replay_file_blob(state_rc: &Rc<RefCell<PlayShellState>>, file: File) {
+    let title = file.name();
+    let Ok(reader) = FileReader::new() else {
+        return;
+    };
+    let cb_id = {
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
+            return;
+        };
+        st.alloc_cb_id()
+    };
+
+    let reader_for_cb = reader.clone();
+    let weak = Rc::downgrade(state_rc);
+    let on_load_end = Closure::<dyn FnMut(Event)>::own_assert_unwind_safe(move |_ev: Event| {
+        let Some(rc) = weak.upgrade() else {
+            return;
+        };
+        if let Ok(res_val) = reader_for_cb.result() {
+            if res_val.is_instance_of::<js_sys::ArrayBuffer>() {
+                let bytes = js_sys::Uint8Array::new(&res_val).to_vec();
+                if let Ok(mut st) = rc.try_borrow_mut() {
+                    if let Err(err) = st.app.load_replay_bytes(&title, &bytes) {
+                        st.app.show_toast(format!("回放导入失败：{err}"));
+                    }
+                }
+            } else if let Ok(mut st) = rc.try_borrow_mut() {
+                st.app.show_toast("回放文件读取为空");
+            }
+        }
+        if let Ok(mut st) = rc.try_borrow_mut() {
+            st.retire_ev_cb(cb_id);
+        }
+        pump_after_app_mutation(&rc);
+    });
+
+    let opts = AddEventListenerOptions::new();
+    opts.set_once(true);
+    let reader_target: &EventTarget = reader.as_ref();
+    let _ = reader_target.add_event_listener_with_callback_and_add_event_listener_options(
+        "loadend",
+        on_load_end.as_js_value().unchecked_ref(),
+        &opts,
+    );
+
+    if reader.read_as_array_buffer(&file).is_ok() {
+        if let Ok(mut st) = state_rc.try_borrow_mut() {
+            st.in_flight_ev_closures.insert(cb_id, on_load_end);
+        }
+    }
+}
+
+fn download_replay_blob(state_rc: &Rc<RefCell<PlayShellState>>, filename: &str, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let document = {
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
+            return;
+        };
+        if let Some(prev_url) = st.last_download_blob_url.take() {
+            let _ = Url::revoke_object_url(&prev_url);
+        }
+        st.document.clone()
+    };
+
+    let u8_arr = js_sys::Uint8Array::from(bytes);
+    let parts = js_sys::Array::of1(u8_arr.as_ref());
+    let bag = BlobPropertyBag::new();
+    bag.set_type("application/octet-stream");
+    let Ok(blob) = Blob::new_with_u8_array_sequence_and_options(parts.as_ref(), &bag) else {
+        return;
+    };
+    let Ok(obj_url) = Url::create_object_url_with_blob(&blob) else {
+        return;
+    };
+
+    if let Ok(el) = document.create_element("a") {
+        if let Ok(anchor) = el.dyn_into::<HtmlAnchorElement>() {
+            let clean_name = if filename.trim().is_empty() {
+                "match.ttrep"
+            } else {
+                filename.trim()
+            };
+            anchor.set_href(&obj_url);
+            anchor.set_download(clean_name);
+            anchor.style().set_css_text("display:none");
+            let anchor_el: &Element = anchor.as_ref();
+            if let Some(body) = document.body() {
+                let _ = body.insert_adjacent_element("beforeend", anchor_el);
+            }
+            let anchor_html: &HtmlElement = anchor.as_ref();
+            anchor_html.click();
+            anchor_el.remove();
+        }
+    }
+
+    if let Ok(mut st) = state_rc.try_borrow_mut() {
+        st.last_download_blob_url = Some(obj_url);
+    }
+}
+
+fn select_skin_pack(state_rc: &Rc<RefCell<PlayShellState>>, id: &str, base_url: &str) {
+    let clean_id = id.trim();
+    let is_default = clean_id.is_empty()
+        || clean_id.eq_ignore_ascii_case(DEFAULT_SKIN_PACK_ID)
+        || clean_id.eq_ignore_ascii_case("default");
+
+    let custom_job = {
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
+            return;
+        };
+        st.skin_pack_generation = st.skin_pack_generation.wrapping_add(1);
+        let gen = st.skin_pack_generation;
+
+        if is_default {
+            st.pending_custom_skin = None;
+            st.active_skin_pack_id = String::from(DEFAULT_SKIN_PACK_ID);
+            if let Some(def_pack) = st.default_skin_pack.clone() {
+                st.painter.clear_sprites();
+                st.painter.clear_cached_layers();
+                st.app.set_skin_pack(Some(&def_pack));
+                st.skin_loaded = true;
+                st.skin_files_loaded = def_pack.files.len() as u32;
+            }
+            None
+        } else {
+            let resolved_base = if base_url.trim().is_empty() {
+                format!("/mods/skins/{}", percent_encode_component(clean_id))
+            } else {
+                base_url.trim().trim_end_matches('/').to_string()
+            };
+            if let Some(def_pack) = st.default_skin_pack.clone() {
+                st.pending_custom_skin = None;
+                Some((
+                    st.window.clone(),
+                    clean_id.to_string(),
+                    resolved_base,
+                    def_pack,
+                    gen,
+                ))
+            } else {
+                // Initial 75-texture built-in load hasn't finished yet; queue overlay until ready.
+                st.pending_custom_skin = Some((clean_id.to_string(), resolved_base));
+                None
+            }
+        }
+    };
+
+    if let Some((window, pack_id, resolved_base, base_pack, gen)) = custom_job {
+        start_custom_skin_overlay_load(state_rc, window, pack_id, resolved_base, base_pack, gen);
+    }
+}
+
+struct CustomSkinAccumulator {
+    merged: RawAssetPack,
+    total: usize,
+    completed: usize,
+    overlaid: usize,
+}
+
+fn start_custom_skin_overlay_load(
+    state_rc: &Rc<RefCell<PlayShellState>>,
+    window: Window,
+    pack_id: String,
+    base_url: String,
+    base_pack: RawAssetPack,
+    gen: u64,
+) {
+    let paths = default_4399_skin_paths();
+    if paths.is_empty() {
+        return;
+    }
+
+    let acc = Rc::new(RefCell::new(CustomSkinAccumulator {
+        merged: base_pack,
+        total: paths.len(),
+        completed: 0,
+        overlaid: 0,
+    }));
+
+    for &rel_path in paths {
+        let url = format!("{base_url}/{rel_path}");
+        let promise = window.fetch_with_str(&url);
+        let acc_ok = acc.clone();
+        let pack_id_ok = pack_id.clone();
+        let acc_err = acc.clone();
+        let pack_id_err = pack_id.clone();
+
+        spawn_promise_pair(
+            state_rc,
+            &promise,
+            move |rc, resp_val| {
+                let Ok(resp) = resp_val.dyn_into::<Response>() else {
+                    finish_one_custom_skin(&rc, &acc_ok, &pack_id_ok, gen, None);
+                    return;
+                };
+                if !resp.ok() {
+                    finish_one_custom_skin(&rc, &acc_ok, &pack_id_ok, gen, None);
+                    return;
+                }
+                let Ok(buf_promise) = resp.array_buffer() else {
+                    finish_one_custom_skin(&rc, &acc_ok, &pack_id_ok, gen, None);
+                    return;
+                };
+                let acc_buf = acc_ok.clone();
+                let pack_id_buf = pack_id_ok.clone();
+                let acc_buf_err = acc_ok.clone();
+                let pack_id_buf_err = pack_id_ok.clone();
+                spawn_promise_pair(
+                    &rc,
+                    &buf_promise,
+                    move |rc2, buf_val| {
+                        let bytes = js_sys::Uint8Array::new(&buf_val).to_vec();
+                        finish_one_custom_skin(
+                            &rc2,
+                            &acc_buf,
+                            &pack_id_buf,
+                            gen,
+                            Some((rel_path, bytes)),
+                        );
+                    },
+                    move |rc2, _err| {
+                        finish_one_custom_skin(&rc2, &acc_buf_err, &pack_id_buf_err, gen, None);
+                    },
+                );
+            },
+            move |rc, _err| {
+                finish_one_custom_skin(&rc, &acc_err, &pack_id_err, gen, None);
+            },
+        );
+    }
+}
+
+fn finish_one_custom_skin(
+    state_rc: &Rc<RefCell<PlayShellState>>,
+    acc_rc: &Rc<RefCell<CustomSkinAccumulator>>,
+    pack_id: &str,
+    gen: u64,
+    loaded: Option<(&'static str, Vec<u8>)>,
+) {
+    let finished_pack = {
+        let Ok(mut acc) = acc_rc.try_borrow_mut() else {
+            return;
+        };
+        if let Some((rel_path, bytes)) = loaded {
+            if !bytes.is_empty() {
+                acc.merged.insert(rel_path, bytes);
+                acc.overlaid += 1;
+            }
+        }
+        acc.completed += 1;
+        if acc.completed >= acc.total {
+            Some((acc.merged.clone(), acc.overlaid))
+        } else {
+            None
+        }
+    };
+
+    if let Some((merged, overlaid)) = finished_pack {
+        let mut applied = false;
+        if let Ok(mut st) = state_rc.try_borrow_mut() {
+            if st.skin_pack_generation == gen {
+                st.painter.clear_sprites();
+                st.painter.clear_cached_layers();
+                st.app.set_skin_pack(Some(&merged));
+                st.active_skin_pack_id = pack_id.to_string();
+                st.skin_loaded = true;
+                st.skin_files_loaded = merged.files.len() as u32;
+                if overlaid > 0 {
+                    st.app
+                        .show_toast(format!("已切换皮肤包：{pack_id}（覆盖 {overlaid} 张贴图）"));
+                } else {
+                    st.app
+                        .show_toast(format!("皮肤包 {pack_id} 未找到自定义贴图，已保留原版外观"));
+                }
+                applied = true;
+            }
+        }
+        if applied {
+            pump_after_app_mutation(state_rc);
+        }
+    }
+}
+
 fn is_ime_or_text_input_event(event: &KeyboardEvent) -> bool {
     if event.is_composing() || event.key_code() == 229 {
         return true;
@@ -506,16 +2429,6 @@ fn is_ime_or_text_input_event(event: &KeyboardEvent) -> bool {
         }
     }
     false
-}
-
-fn canvas_relative_pointer(canvas: &HtmlCanvasElement, event: &MouseEvent) -> (f32, f32, bool) {
-    let rect = canvas.get_bounding_client_rect();
-    let css_x = (f64::from(event.client_x()) - rect.x()) as f32;
-    let css_y = (f64::from(event.client_y()) - rect.y()) as f32;
-    let w = rect.width() as f32;
-    let h = rect.height() as f32;
-    let inside = w > 0.0 && h > 0.0 && css_x >= 0.0 && css_y >= 0.0 && css_x <= w && css_y <= h;
-    (css_x, css_y, inside)
 }
 
 fn add_listener<E, F>(target: &EventTarget, event_name: &str, mut handler: F) -> Result<(), JsValue>
@@ -547,44 +2460,86 @@ fn install_dom_listeners(
     let doc_target: &EventTarget = document.as_ref();
     let canvas_target: &EventTarget = canvas.as_ref();
 
-    // Keydown: skip IME composition / text input focus and browser modifier combos.
+    // Keydown: unlock audio, skip IME composition / text input focus and browser modifier combos.
     {
         let st_rc = state.clone();
         add_listener(win_target, "keydown", move |event: KeyboardEvent| {
+            let mixer_opt = st_rc.try_borrow().ok().map(|st| st.mixer.clone());
+            if let Some(ref mixer) = mixer_opt {
+                crate::WebAudioMixer::unlock_or_resume(mixer);
+            }
             if is_ime_or_text_input_event(&event) {
+                return;
+            }
+            if st_rc
+                .try_borrow()
+                .map(|st| st.app.has_active_text_field())
+                .unwrap_or(false)
+            {
                 return;
             }
             if event.ctrl_key() || event.meta_key() || event.alt_key() {
                 return;
             }
+            let mut mutated = false;
             if let Ok(mut st) = st_rc.try_borrow_mut() {
                 let handled = st.app.on_key_event(&event.code(), true);
                 if handled {
                     event.prevent_default();
                 }
-                st.sync_cursor();
+                mutated = true;
+            }
+            if mutated {
+                pump_after_app_mutation(&st_rc);
             }
         })?;
     }
 
-    // Keyup: release held keys cleanly while still skipping active IME composition / text inputs.
+    // Keyup: release held keys cleanly while skipping active IME composition / text inputs.
     {
         let st_rc = state.clone();
         add_listener(win_target, "keyup", move |event: KeyboardEvent| {
             if is_ime_or_text_input_event(&event) {
                 return;
             }
+            if st_rc
+                .try_borrow()
+                .map(|st| st.app.has_active_text_field())
+                .unwrap_or(false)
+            {
+                return;
+            }
+            let mut mutated = false;
             if let Ok(mut st) = st_rc.try_borrow_mut() {
                 let handled = st.app.on_key_event(&event.code(), false);
                 if handled && !event.ctrl_key() && !event.meta_key() && !event.alt_key() {
                     event.prevent_default();
                 }
-                st.sync_cursor();
+                mutated = true;
+            }
+            if mutated {
+                pump_after_app_mutation(&st_rc);
             }
         })?;
     }
 
-    // Window blur: clear latched inputs and reset rAF delta baseline.
+    // Window focus: re-activate keyboard state and auto-resume suspended/interrupted Web Audio.
+    {
+        let st_rc = state.clone();
+        add_listener(win_target, "focus", move |_event: Event| {
+            let mixer_opt = if let Ok(mut st) = st_rc.try_borrow_mut() {
+                st.app.on_focus_or_visible();
+                Some(st.mixer.clone())
+            } else {
+                None
+            };
+            if let Some(ref mixer) = mixer_opt {
+                crate::WebAudioMixer::unlock_or_resume(mixer);
+            }
+        })?;
+    }
+
+    // Window blur: clear latched inputs, stop looping motors, and reset rAF delta baseline.
     {
         let st_rc = state.clone();
         add_listener(win_target, "blur", move |_event: Event| {
@@ -594,7 +2549,40 @@ fn install_dom_listeners(
         })?;
     }
 
-    // Document visibilitychange: stop rAF loop when hidden (ROADMAP #6), resume cleanly on return.
+    // Resize / orientationchange / visualViewport resize: refresh safe-area insets & IME anchor.
+    {
+        let st_rc = state.clone();
+        add_listener(win_target, "resize", move |_event: Event| {
+            if let Ok(mut st) = st_rc.try_borrow_mut() {
+                st.refresh_safe_area_insets();
+                st.ime_last_rect_bits = None;
+            }
+            pump_after_app_mutation(&st_rc);
+        })?;
+    }
+    {
+        let st_rc = state.clone();
+        add_listener(win_target, "orientationchange", move |_event: Event| {
+            if let Ok(mut st) = st_rc.try_borrow_mut() {
+                st.refresh_safe_area_insets();
+                st.ime_last_rect_bits = None;
+            }
+            pump_after_app_mutation(&st_rc);
+        })?;
+    }
+    if let Some(vv) = window.visual_viewport() {
+        let vv_target: &EventTarget = vv.as_ref();
+        let st_rc = state.clone();
+        add_listener(vv_target, "resize", move |_event: Event| {
+            if let Ok(mut st) = st_rc.try_borrow_mut() {
+                st.refresh_safe_area_insets();
+                st.ime_last_rect_bits = None;
+            }
+            pump_after_app_mutation(&st_rc);
+        })?;
+    }
+
+    // Document visibilitychange: stop rAF loop when hidden (ROADMAP #6), resume audio + rAF on return.
     {
         let st_rc = state.clone();
         let win_vis = window.clone();
@@ -612,51 +2600,251 @@ fn install_dom_listeners(
                     let _ = win_vis.cancel_animation_frame(id);
                 }
             } else {
-                if let Ok(mut st) = st_rc.try_borrow_mut() {
+                let mixer_opt = if let Ok(mut st) = st_rc.try_borrow_mut() {
                     st.last_render_ms = None;
+                    st.app.on_focus_or_visible();
+                    st.refresh_safe_area_insets();
+                    Some(st.mixer.clone())
+                } else {
+                    None
+                };
+                if let Some(ref mixer) = mixer_opt {
+                    crate::WebAudioMixer::unlock_or_resume(mixer);
                 }
                 schedule_next_raf(&win_vis, &doc_vis, &st_rc, &raf_vis);
             }
         })?;
     }
 
-    // Window mousemove: track pointer across canvas and margins for classic/new mouse aim & menu hover.
+    // Page unload (`pagehide` + `beforeunload`): flush partial match replay via `sendBeacon`.
     {
         let st_rc = state.clone();
-        let canvas_mv = canvas.clone();
-        add_listener(win_target, "mousemove", move |event: MouseEvent| {
-            let (css_x, css_y, inside) = canvas_relative_pointer(&canvas_mv, &event);
+        add_listener(win_target, "pagehide", move |_event: Event| {
+            flush_partial_replay_on_page_unload(&st_rc);
+        })?;
+    }
+    {
+        let st_rc = state.clone();
+        add_listener(win_target, "beforeunload", move |_event: Event| {
+            flush_partial_replay_on_page_unload(&st_rc);
+        })?;
+    }
+
+    // Canvas `touchstart`: ensures older iOS Safari WebKit unlocks WebAudio on first finger touch.
+    {
+        let st_rc = state.clone();
+        add_listener(canvas_target, "touchstart", move |_event: Event| {
+            let mixer_opt = st_rc.try_borrow().ok().map(|st| st.mixer.clone());
+            if let Some(ref mixer) = mixer_opt {
+                crate::WebAudioMixer::unlock_or_resume(mixer);
+            }
+        })?;
+    }
+
+    // Multi-touch PointerEvents (`pointerdown` / `pointermove` / `pointerup` / `pointercancel`).
+    {
+        let st_rc = state.clone();
+        let canvas_pd = canvas.clone();
+        add_listener(canvas_target, "pointerdown", move |event: PointerEvent| {
+            let ptype = event.pointer_type();
+            if ptype == "mouse" {
+                return;
+            }
+            let mixer_opt = st_rc.try_borrow().ok().map(|st| st.mixer.clone());
+            if let Some(ref mixer) = mixer_opt {
+                crate::WebAudioMixer::unlock_or_resume(mixer);
+            }
+            let pid = event.pointer_id();
+            let canvas_el: &Element = canvas_pd.as_ref();
+            let _ = canvas_el.set_pointer_capture(pid);
+
+            let client_x = event.client_x() as f32;
+            let client_y = event.client_y() as f32;
+            let mut mutated = false;
             if let Ok(mut st) = st_rc.try_borrow_mut() {
+                st.last_touch_ms = st.now_ms();
+                st.app.set_coarse_pointer_device(true);
+                let (raw_w, raw_h) = st.raw_window_css_size();
+                let vp = st.compute_current_viewport();
+                st.last_viewport = vp;
+                let consumed =
+                    st.app
+                        .on_touch_pointer_down(pid, client_x, client_y, raw_w, raw_h, vp);
+                if !consumed {
+                    let (lx, ly, inside) = st.map_client_point(client_x, client_y);
+                    st.ui_fallback_touch_id = Some(pid);
+                    st.app.on_pointer_move(lx, ly, inside, vp);
+                    st.app.on_pointer_down(lx, ly, 0, vp);
+                }
+                mutated = true;
+            }
+            if mutated {
+                pump_after_app_mutation(&st_rc);
+                event.prevent_default();
+            }
+        })?;
+    }
+    {
+        let st_rc = state.clone();
+        add_listener(canvas_target, "pointermove", move |event: PointerEvent| {
+            if event.pointer_type() == "mouse" {
+                return;
+            }
+            let pid = event.pointer_id();
+            let client_x = event.client_x() as f32;
+            let client_y = event.client_y() as f32;
+            let mut mutated = false;
+            if let Ok(mut st) = st_rc.try_borrow_mut() {
+                st.last_touch_ms = st.now_ms();
+                let (raw_w, raw_h) = st.raw_window_css_size();
+                let vp = st.compute_current_viewport();
+                st.last_viewport = vp;
+                let consumed =
+                    st.app
+                        .on_touch_pointer_move(pid, client_x, client_y, raw_w, raw_h, vp);
+                if !consumed && st.ui_fallback_touch_id == Some(pid) {
+                    let (lx, ly, inside) = st.map_client_point(client_x, client_y);
+                    st.app.on_pointer_move(lx, ly, inside, vp);
+                }
+                mutated = true;
+            }
+            if mutated {
+                pump_after_app_mutation(&st_rc);
+                event.prevent_default();
+            }
+        })?;
+    }
+    {
+        let st_rc = state.clone();
+        let canvas_pu = canvas.clone();
+        add_listener(canvas_target, "pointerup", move |event: PointerEvent| {
+            if event.pointer_type() == "mouse" {
+                return;
+            }
+            let pid = event.pointer_id();
+            let canvas_el: &Element = canvas_pu.as_ref();
+            let _ = canvas_el.release_pointer_capture(pid);
+            let client_x = event.client_x() as f32;
+            let client_y = event.client_y() as f32;
+            let mut mutated = false;
+            if let Ok(mut st) = st_rc.try_borrow_mut() {
+                st.last_touch_ms = st.now_ms();
+                st.app.on_touch_pointer_up(pid, false);
+                if st.ui_fallback_touch_id == Some(pid) {
+                    st.ui_fallback_touch_id = None;
+                    let vp = st.compute_current_viewport();
+                    let (lx, ly, inside) = st.map_client_point(client_x, client_y);
+                    st.app.on_pointer_move(lx, ly, inside, vp);
+                    st.app.on_pointer_up(0);
+                }
+                mutated = true;
+            }
+            if mutated {
+                pump_after_app_mutation(&st_rc);
+                event.prevent_default();
+            }
+        })?;
+    }
+    {
+        let st_rc = state.clone();
+        let canvas_pc = canvas.clone();
+        add_listener(
+            canvas_target,
+            "pointercancel",
+            move |event: PointerEvent| {
+                if event.pointer_type() == "mouse" {
+                    return;
+                }
+                let pid = event.pointer_id();
+                let canvas_el: &Element = canvas_pc.as_ref();
+                let _ = canvas_el.release_pointer_capture(pid);
+                let mut mutated = false;
+                if let Ok(mut st) = st_rc.try_borrow_mut() {
+                    st.last_touch_ms = st.now_ms();
+                    st.app.on_touch_pointer_up(pid, true);
+                    if st.ui_fallback_touch_id == Some(pid) {
+                        st.ui_fallback_touch_id = None;
+                        st.app.on_pointer_up(0);
+                    }
+                    mutated = true;
+                }
+                if mutated {
+                    pump_after_app_mutation(&st_rc);
+                }
+            },
+        )?;
+    }
+
+    // Window mousemove: desktop mouse & automation tracking (guarded against synthetic touch echo).
+    {
+        let st_rc = state.clone();
+        add_listener(win_target, "mousemove", move |event: MouseEvent| {
+            let mut mutated = false;
+            if let Ok(mut st) = st_rc.try_borrow_mut() {
+                if st.now_ms() - st.last_touch_ms < TOUCH_SYNTHETIC_MOUSE_GUARD_MS {
+                    return;
+                }
+                let (css_x, css_y, inside) =
+                    st.map_client_point(event.client_x() as f32, event.client_y() as f32);
                 let vp = st.compute_current_viewport();
                 st.last_viewport = vp;
                 st.app.on_pointer_move(css_x, css_y, inside, vp);
-                st.sync_cursor();
+                mutated = true;
+            }
+            if mutated {
+                pump_after_app_mutation(&st_rc);
             }
         })?;
     }
 
-    // Canvas mousedown: menu hit-test & mouse fire.
+    // Canvas mousedown: unlock WebAudio, hit-test menu/text-fields & mouse fire.
     {
         let st_rc = state.clone();
-        let canvas_dn = canvas.clone();
         add_listener(canvas_target, "mousedown", move |event: MouseEvent| {
-            let (css_x, css_y, _inside) = canvas_relative_pointer(&canvas_dn, &event);
+            let mixer_opt = st_rc.try_borrow().ok().map(|st| st.mixer.clone());
+            if let Some(ref mixer) = mixer_opt {
+                crate::WebAudioMixer::unlock_or_resume(mixer);
+            }
+            let mut mutated = false;
             if let Ok(mut st) = st_rc.try_borrow_mut() {
+                if st.now_ms() - st.last_touch_ms < TOUCH_SYNTHETIC_MOUSE_GUARD_MS {
+                    return;
+                }
+                let (css_x, css_y, _inside) =
+                    st.map_client_point(event.client_x() as f32, event.client_y() as f32);
                 let vp = st.compute_current_viewport();
                 st.last_viewport = vp;
                 st.app.on_pointer_down(css_x, css_y, event.button(), vp);
-                st.sync_cursor();
+                mutated = true;
+            }
+            if mutated {
+                pump_after_app_mutation(&st_rc);
+                // Prevent browser default canvas click from stealing focus away from `#tank-ime-input`.
+                let keep_ime_focus = st_rc
+                    .try_borrow()
+                    .map(|st| st.app.has_active_text_field())
+                    .unwrap_or(false);
+                if keep_ime_focus {
+                    event.prevent_default();
+                }
             }
         })?;
     }
 
-    // Window mouseup: release mouse fire trigger even if pointer drifted outside canvas.
+    // Window mouseup: release mouse fire / slider drag even if pointer drifted outside canvas.
     {
         let st_rc = state.clone();
         add_listener(win_target, "mouseup", move |event: MouseEvent| {
+            let mut mutated = false;
             if let Ok(mut st) = st_rc.try_borrow_mut() {
+                if st.now_ms() - st.last_touch_ms < TOUCH_SYNTHETIC_MOUSE_GUARD_MS {
+                    return;
+                }
                 st.app.on_pointer_up(event.button());
-                st.sync_cursor();
+                mutated = true;
+            }
+            if mutated {
+                pump_after_app_mutation(&st_rc);
             }
         })?;
     }
@@ -665,9 +2853,16 @@ fn install_dom_listeners(
     {
         let st_rc = state.clone();
         add_listener(canvas_target, "mouseleave", move |_event: MouseEvent| {
+            let mut mutated = false;
             if let Ok(mut st) = st_rc.try_borrow_mut() {
+                if st.now_ms() - st.last_touch_ms < TOUCH_SYNTHETIC_MOUSE_GUARD_MS {
+                    return;
+                }
                 st.app.on_pointer_leave();
-                st.sync_cursor();
+                mutated = true;
+            }
+            if mutated {
+                pump_after_app_mutation(&st_rc);
             }
         })?;
     }
@@ -677,12 +2872,162 @@ fn install_dom_listeners(
         event.prevent_default();
     })?;
 
+    // Drag-and-drop `.ttrep` replay import on window.
+    add_listener(win_target, "dragover", move |event: DragEvent| {
+        event.prevent_default();
+        if let Some(dt) = event.data_transfer() {
+            dt.set_drop_effect("copy");
+        }
+    })?;
+    {
+        let st_rc = state.clone();
+        add_listener(win_target, "drop", move |event: DragEvent| {
+            event.prevent_default();
+            if let Some(file) = event
+                .data_transfer()
+                .and_then(|dt| dt.files())
+                .and_then(|fl| fl.get(0))
+            {
+                read_replay_file_blob(&st_rc, file);
+            }
+        })?;
+    }
+
+    // Hidden `#tank-replay-file` `<input type="file">` change handler.
+    let replay_input_opt = state
+        .try_borrow()
+        .ok()
+        .and_then(|st| st.replay_file_input.clone());
+    if let Some(replay_input) = replay_input_opt {
+        let input_target: &EventTarget = replay_input.as_ref();
+        let st_rc = state.clone();
+        let input_for_cb = replay_input.clone();
+        add_listener(input_target, "change", move |_event: Event| {
+            if let Some(file) = input_for_cb.files().and_then(|fl| fl.get(0)) {
+                read_replay_file_blob(&st_rc, file);
+            }
+        })?;
+    }
+
+    // Transparent anchored `#tank-ime-input` Chinese IME & paste listeners.
+    let ime_input_opt = state.try_borrow().ok().and_then(|st| st.ime_input.clone());
+    if let Some(ime_input) = ime_input_opt {
+        let ime_target: &EventTarget = ime_input.as_ref();
+
+        {
+            let st_rc = state.clone();
+            let input_cb = ime_input.clone();
+            add_listener(ime_target, "compositionstart", move |_event: Event| {
+                let mut mutated = false;
+                if let Ok(mut st) = st_rc.try_borrow_mut() {
+                    st.ime_composing = true;
+                    if let Some(fid) = st.ime_active_field_id {
+                        st.app.on_ime_text_changed(fid, &input_cb.value(), true);
+                        mutated = true;
+                    }
+                }
+                if mutated {
+                    pump_after_app_mutation(&st_rc);
+                }
+            })?;
+        }
+        {
+            let st_rc = state.clone();
+            let input_cb = ime_input.clone();
+            add_listener(ime_target, "compositionend", move |_event: Event| {
+                let mut mutated = false;
+                if let Ok(mut st) = st_rc.try_borrow_mut() {
+                    st.ime_composing = false;
+                    if let Some(fid) = st.ime_active_field_id {
+                        st.app.on_ime_text_changed(fid, &input_cb.value(), false);
+                        mutated = true;
+                    }
+                }
+                if mutated {
+                    pump_after_app_mutation(&st_rc);
+                }
+            })?;
+        }
+        {
+            let st_rc = state.clone();
+            let input_cb = ime_input.clone();
+            add_listener(ime_target, "input", move |_event: Event| {
+                let mut mutated = false;
+                if let Ok(mut st) = st_rc.try_borrow_mut() {
+                    let composing = st.ime_composing;
+                    if let Some(fid) = st.ime_active_field_id {
+                        st.app
+                            .on_ime_text_changed(fid, &input_cb.value(), composing);
+                        mutated = true;
+                    }
+                }
+                if mutated {
+                    pump_after_app_mutation(&st_rc);
+                }
+            })?;
+        }
+        {
+            let st_rc = state.clone();
+            let input_cb = ime_input.clone();
+            add_listener(ime_target, "keydown", move |event: KeyboardEvent| {
+                event.stop_propagation();
+                if event.is_composing() || event.key_code() == 229 {
+                    return;
+                }
+                let code = event.code();
+                if code == "Enter" || code == "NumpadEnter" || code == "Escape" {
+                    event.prevent_default();
+                    let committed = {
+                        let Ok(mut st) = st_rc.try_borrow_mut() else {
+                            return;
+                        };
+                        st.ime_composing = false;
+                        if let Some(fid) = st.ime_active_field_id.take() {
+                            st.app.on_ime_text_changed(fid, &input_cb.value(), false);
+                            st.app.on_ime_commit_or_blur(fid);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    let html_el: &HtmlElement = input_cb.as_ref();
+                    let _ = html_el.blur();
+                    if committed {
+                        pump_after_app_mutation(&st_rc);
+                    }
+                }
+            })?;
+        }
+        {
+            let st_rc = state.clone();
+            let input_cb = ime_input.clone();
+            add_listener(ime_target, "blur", move |_event: Event| {
+                let committed = {
+                    let Ok(mut st) = st_rc.try_borrow_mut() else {
+                        return;
+                    };
+                    st.ime_composing = false;
+                    if let Some(fid) = st.ime_active_field_id.take() {
+                        st.app.on_ime_text_changed(fid, &input_cb.value(), false);
+                        st.app.on_ime_commit_or_blur(fid);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if committed {
+                    pump_after_app_mutation(&st_rc);
+                }
+            })?;
+        }
+    }
+
     Ok(())
 }
 
 /// Pure-Rust asynchronous loader for all 75 original 4399 PNG textures.
-/// Probes `/assets/skins/4399_original/<first>` first and falls back to `/assets/skins/<path>`
-/// (matching `tank_server`'s static skin mount) so zero 404 storms occur on either server layout.
+/// Probes `/assets/skins/<first>` first and falls back to `/assets/skins/4399_original/<path>`
+/// so zero 404 storms occur on either server layout.
 fn start_pure_rust_skin_loader(
     window: Window,
     state_weak: Weak<RefCell<PlayShellState>>,
@@ -829,14 +3174,36 @@ fn finish_one_skin(
     };
 
     if should_apply {
-        if let (Some(state_rc), Ok(loader)) = (state_weak.upgrade(), loader_rc.try_borrow()) {
-            if let Ok(mut st) = state_rc.try_borrow_mut() {
-                st.painter.clear_sprites();
-                st.painter.clear_cached_layers();
-                st.app.set_skin_pack(Some(&loader.pack));
-                st.skin_loaded = true;
-                st.skin_files_loaded = loader.loaded_count as u32;
-            }
+        let Some(state_rc) = state_weak.upgrade() else {
+            return;
+        };
+        let queued_custom = {
+            let Ok(loader) = loader_rc.try_borrow() else {
+                return;
+            };
+            let Ok(mut st) = state_rc.try_borrow_mut() else {
+                return;
+            };
+            st.default_skin_pack = Some(loader.pack.clone());
+            st.painter.clear_sprites();
+            st.painter.clear_cached_layers();
+            st.app.set_skin_pack(Some(&loader.pack));
+            st.skin_loaded = true;
+            st.skin_files_loaded = loader.loaded_count as u32;
+            st.pending_custom_skin.take().map(|(custom_id, custom_base)| {
+                let gen = st.skin_pack_generation;
+                (
+                    st.window.clone(),
+                    custom_id,
+                    custom_base,
+                    loader.pack.clone(),
+                    gen,
+                )
+            })
+        };
+
+        if let Some((win, custom_id, custom_base, base_pack, gen)) = queued_custom {
+            start_custom_skin_overlay_load(&state_rc, win, custom_id, custom_base, base_pack, gen);
         }
     }
 }
@@ -857,10 +3224,7 @@ mod tests {
         assert!(matches!(cfg.mouse_mode, Some(MouseMode::Classic)));
         assert!(matches!(cfg.preset, Some(DuelPreset::LocalTwo)));
         assert!(cfg.autostart);
-        assert_eq!(
-            cfg.mouse_mode.map(mouse_mode_name),
-            Some("classic")
-        );
+        assert_eq!(cfg.mouse_mode.map(mouse_mode_name), Some("classic"));
 
         let def = PlayBootConfig::from_search("", 0);
         assert_ne!(def.seed, 0);
@@ -868,10 +3232,65 @@ mod tests {
         assert!(!def.large_maze);
         assert!(def.mouse_mode.is_none());
         assert!(!def.autostart);
+        assert!(!def.has_online_params());
 
         let hex_new = PlayBootConfig::from_search("?seed=0x10&mouse=new", 99);
         assert_eq!(hex_new.seed, 16);
         assert_eq!(hex_new.mouse_mode.map(mouse_mode_name), Some("new"));
+    }
+
+    #[test]
+    fn url_search_parser_decodes_online_invite_utf8_and_ws_params() {
+        let cfg = PlayBootConfig::from_search(
+            "?tab=online&room=room_4399&name=%E8%8E%B1%E5%8D%A1+Pro&ws=wss%3A%2F%2F175.178.241.22%2Fws",
+            42,
+        );
+        assert!(cfg.tab_online);
+        assert_eq!(cfg.explicit_tab, Some(MenuTab::Multi));
+        assert_eq!(cfg.room_id.as_deref(), Some("room_4399"));
+        assert_eq!(cfg.player_name.as_deref(), Some("莱卡 Pro"));
+        assert_eq!(cfg.ws_url.as_deref(), Some("wss://175.178.241.22/ws"));
+        assert_eq!(
+            derive_default_ws_url("https:", "example.com:8443"),
+            "wss://example.com:8443/ws"
+        );
+        assert_eq!(
+            derive_default_ws_url("http:", "127.0.0.1:18080"),
+            "ws://127.0.0.1:18080/ws"
+        );
+    }
+
+    #[test]
+    fn soft_landscape_inverse_pointer_and_pending_replay_queue_roundtrip() {
+        // Portrait 390x844 rotated +90deg clockwise around (390, 0) -> logical 844x390.
+        let (lx_tl, ly_tl, in_tl) =
+            map_client_to_logical_canvas(390.0, 0.0, 390.0, 844.0, 0.0, 0.0, 390.0, 844.0, true);
+        assert!((lx_tl - 0.0).abs() < 1e-4 && (ly_tl - 0.0).abs() < 1e-4 && in_tl);
+
+        let (lx_mid, ly_mid, in_mid) =
+            map_client_to_logical_canvas(195.0, 422.0, 390.0, 844.0, 0.0, 0.0, 390.0, 844.0, true);
+        assert!((lx_mid - 422.0).abs() < 1e-4 && (ly_mid - 195.0).abs() < 1e-4 && in_mid);
+
+        // Pending replay storage ring serialization round-trip.
+        let sample = vec![
+            (String::from("duel_莱卡"), vec![0x54, 0x54, 0x52, 0x50, 0x01]),
+            (String::from("online_8p"), vec![0xde, 0xad, 0xbe, 0xef]),
+        ];
+        let encoded = serialize_pending_replays(&sample);
+        let decoded = deserialize_pending_replays(&encoded);
+        assert_eq!(decoded, sample);
+
+        #[derive(Debug)]
+        enum MockConn {
+            Disconnected,
+            Connecting,
+            Lobby,
+            InMatch,
+        }
+        assert_eq!(online_state_label(&MockConn::Disconnected), "disconnected");
+        assert_eq!(online_state_label(&MockConn::Connecting), "connecting");
+        assert_eq!(online_state_label(&MockConn::Lobby), "lobby");
+        assert_eq!(online_state_label(&MockConn::InMatch), "match");
     }
 
     #[test]

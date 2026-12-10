@@ -7,6 +7,7 @@ description = "Platform-independent Pure 4399 Rust client core (Painter trait, a
 [dependencies]
 tank_core = { path = "../tank_core" }
 tank_ai = { path = "../tank_ai" }
+tank_net = { path = "../tank_net" }
 png = "0.17"
 
 [dev-dependencies]

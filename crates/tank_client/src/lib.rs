@@ -5,13 +5,18 @@
 #![forbid(unsafe_code)]
 
 pub mod assets;
+pub mod audio;
 pub mod busy_scene;
 pub mod input;
 pub mod interpolate;
 pub mod mouse;
+pub mod net_client;
 pub mod painter;
 pub mod render;
+pub mod replay_player;
 pub mod session;
+pub mod spectator_hud;
+pub mod touch;
 pub mod ui;
 pub mod vfx;
 
