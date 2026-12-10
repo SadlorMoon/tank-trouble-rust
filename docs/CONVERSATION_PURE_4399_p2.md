@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录（p2）
 
 > 对话 ID：`6cb9daeb-737e-4690-8066-ec796cfd7be8`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399_p2.jsonl`（共 2655 条步骤事件）
-> 完整无截断渲染：32 轮用户输入，149 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399_p2.jsonl`（共 2677 条步骤事件）
+> 完整无截断渲染：33 轮用户输入，150 条助手回复
 > 历史 Part 1 归档：`docs/CONVERSATION_PURE_4399.md`（`229e06ff`，只读封存）
 
 ---
@@ -1352,3 +1352,21 @@ Dots（`gpt-6.2-astra` `ultra`）已完成独立拆解（全程用仓库历史 `
 ### Assistant #149 (2026-12-10T14:11:37Z)
 
 正在编译带纯 Rust `?bench=1` 全道具同屏模式的 WASM 包，编好立刻启动本地服务并在你的 Chrome 打开。
+
+### Assistant #150 (2026-12-10T14:13:49Z)
+
+已在你本机 Chrome 打开 `http://127.0.0.1:18080/?bench=1`（按 **`H`** 可随时隐藏/显示左上角帧率统计面板，无遮挡看全场 8 车全道具特效；按 `D` 切换 DPR，按 `R` 重置统计）。
+
+### 1. 改了什么
+- 在 [play_shell.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_web/src/play_shell.rs) 与 [lib.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_web/src/lib.rs) 中补齐纯 Rust `?bench=1` 路由（保持 `web/index.html` 零手写 JS，已推送 `main@7ddb68a`），并启动后台 `tank_server.exe`（`:18080`）拉起本机 Chrome。
+
+### 2. 测了什么和没测什么
+- **已测**：`RUSTFLAGS="-D warnings" cargo test -p tank_web --all-targets` 零警告通过，重新打包 [tank_web_bg.wasm](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/pkg/tank_web_bg.wasm)，验证 `http://127.0.0.1:18080/api/health` 返回 `200 OK` 并在本机 Chrome 拉起页面。
+- **没测（附验证方法）**：动态画面观感交由你在刚弹出的 Chrome 窗口直接肉眼检验；若想自己上手试玩操作，把地址栏改成 `http://127.0.0.1:18080/?brawl=1` 即可进入多道具实战局。
+
+### 3. 需要拍板的事
+- 无（看完哪里觉得不像或需要停掉后台 `:18080` 服务随时喊我）。
+
+## User #33 (2026-12-10T14:17:50Z)
+
+这死光和护盾还是不如以前的桌面端像啊，你把现在的新情况和问题还有dots给的分析写进roadmap猫猫留言我问问小克
