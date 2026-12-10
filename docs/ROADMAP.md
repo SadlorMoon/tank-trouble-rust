@@ -44,11 +44,11 @@
 | T0.1 | sim.wasm 与真实引擎对齐 + 逐帧对比回归测试 | 猫猫 | 已完成（3fe799f），小克复查通过；剩余尾巴移到 T0.8 |
 | T0.2 | 修复“只回最新帧”的旧 bot 被永久判超时 | 猫猫 | 已完成（3fe799f），小克复查通过 |
 | T0.3 | `rules --json` 人数上限与“最多 8 人”对齐 | 猫猫 | 已完成（3fe799f），小克复查通过 |
-| T0.4 | 加强服务器 Laika 隐身雷测试 | 猫猫 | **已完成**（去掉测试里 `.with_round_start_seed(4399)` 15 帧开局观察暂停，并新增同帧未过滤 `active.snapshot` 对照断言 `control_bot.known_mines_count() > 0`，已做反向验证：去掉 `visible_for(None)` 立即失败） |
+| T0.4 | 加强服务器 Laika 隐身雷测试 | 猫猫 | **已完成**（main@24ad0e9，去掉测试里 `.with_round_start_seed(4399)` 15 帧开局观察暂停，并新增同帧未过滤 `active.snapshot` 对照断言 `control_bot.known_mines_count() > 0`，已做反向验证：去掉 `visible_for(None)` 立即失败） |
 | T0.5 | 队伍表与人数对不上时不再静默变混战 | 猫猫 | **已完成（main@2155874，并入 T6.5）**（双阶段 `LobbyUpdate` 在座数 + 逐席 `team` 回显核对通过才发 `StartMatch`，不一致直接中文报错阻断，含服务端与客户端单测） |
 | T0.6 | 重新发布 sdk-blackbox | 猫猫 | 已完成（sdk-blackbox@c9fc19a） |
-| T0.7 | 小清理（低优先级） | 猫猫 | **已完成**（`subprocess_bot.rs` `PathBuf` 按 Windows 条件编译、`tests.rs` `py` 跨平台零警告、CLI 帮助与 SDK 文档统一为 `--teams` 并保留 `--team-2v2` 兼容别名、`reply_tick != obs.tick` 严格丢弃跨局大帧号迟到回复及单测） |
-| T0.8 | sim 剩余 0.14% 不一致 + 其他武器的对比数字（低优先级） | 猫猫 | **已完成**（查明并修复 `tank_sim_wasm` 漏把飞行中 `Homing` 标为 `missile_launched=true` 的长探针撞墙 bug 并更新 `sdk/sim.wasm`；60 种子 `16,378` 帧未明漂移从 `16` 帧降为 **`0` 帧**，8 武器分类统计表见“六”） |
+| T0.7 | 小清理（低优先级） | 猫猫 | **已完成**（main@24ad0e9，`subprocess_bot.rs` `PathBuf` 按 Windows 条件编译、`tests.rs` `py` 跨平台零警告、CLI 帮助与 SDK 文档统一为 `--teams` 并保留 `--team-2v2` 兼容别名、`reply_tick != obs.tick` 严格丢弃跨局大帧号迟到回复及单测） |
+| T0.8 | sim 剩余 0.14% 不一致 + 其他武器的对比数字（低优先级） | 猫猫 | **已完成**（main@24ad0e9，查明并修复 `tank_sim_wasm` 漏把飞行中 `Homing` 标为 `missile_launched=true` 的长探针撞墙 bug 并更新 `sdk/sim.wasm`；60 种子 `16,378` 帧未明漂移从 `16` 帧降为 **`0` 帧**，8 武器分类统计表见“六”） |
 | T1 | 盲测：全新 AI 只拿黑盒包写 bot | **用户** | 可以开始（建议在 T2.1 发布前先做一次） |
 | T2.1 | 事件通知 | 猫猫 | **已完成**（main@4808e66，sdk-blackbox@f8a86c1） |
 | T2.2 | 复盘报告（我为什么死了） | — | 取消（AI 能自己做） |
@@ -64,7 +64,7 @@
 | T6.4 | 触屏操作与手机界面适配，用户在手机上试玩 | 猫猫 + **用户手机试玩** | **已完成（main@2155874，待用户手机试玩）**（单摇杆 `smart`/`heading` + 内圈原地精转 + 遥控弹偏航、9 连点独立开火 + 震动、横竖屏独立拖拽缩放编辑器、CSS `90°` 软横屏逆变换、四边安全区与碰键鼠自动隐藏） |
 | T6.5 | 联机界面（含 T0.5、T4 消息收发） | 猫猫 | **已完成**（main@2155874，纯 Rust WebSocket 联机大厅/帧同步/快照自愈、`T0.5` 双阶段回显确认状态机、`T3` `BotBridge` 兼容、`T4` `*_ext` 收发与 5-tick 限频；已实测 `/play.html` 与旧版 `/` 同房帧同步对战 `0 不同步`；手机流量网络延迟未测） |
 | T6.6 | 回放、声音、存储、中文输入、桌面壳 | 猫猫 | **已完成**（main@2155874，31 种音效 Web Audio `-10dB` 压缩混音 + 手势解锁与切后台恢复、`.ttrep` v1/v2 百帧关键帧回放/五档变速/`G` 残局接管/`Backspace` 比特级退回、自动存回放 + `sendBeacon`/离线补传 + 拖拽导入导出、透明 `#tank-ime-input` 中文输入法与粘贴、`/api/preferences` 随机端口落盘 + `tank_desktop.exe --play`） |
-| T6.7 | 全设备验收、切换默认、删除旧 JS | 猫猫 + **用户验收** | **已完成（代码切换与删旧 JS 已收口，待用户统一试玩）**（`web/index.html` 默认 `/` 已切至纯 Rust `tank_web`，已物理删除 `web/app.js` / `web/js/*` / `web/tank_wasm.wasm` 与 `crates/tank_wasm`，294 项单测 + `e2e_smoke.py` + 浏览器默认 `/` 实测全过） |
+| T6.7 | 全设备验收、切换默认、删除旧 JS | 猫猫 + **用户验收** | **已完成（main@24ad0e9，代码切换与删旧 JS 已收口，待用户统一试玩）**（`web/index.html` 默认 `/` 已切至纯 Rust `tank_web`，已物理删除 `web/app.js` / `web/js/*` / `web/tank_wasm.wasm` 与 `crates/tank_wasm`，294 项单测 + `e2e_smoke.py` + 浏览器默认 `/` 实测全过） |
 | T7 | 界面与信息展示（想法、按键、击杀提示、精彩时刻、bot 身份、HUD） | 猫猫 | 草案（T6 之后定稿） |
 
 ### T0.1 sim.wasm 与真实引擎对齐
