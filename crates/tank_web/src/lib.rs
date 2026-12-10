@@ -13,7 +13,10 @@ use std::sync::Once;
 use tank_client::painter::{
     Affine2d, LayerKey, Painter, Rgba, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
 };
-use tank_client::{default_4399_skin_paths, BusyBenchHarness, BusyFrameCounts, RawAssetPack};
+use tank_client::{
+    default_4399_skin_paths, BusyBenchHarness, BusyFrameCounts, DeathRayRenderStyle, RawAssetPack,
+    ShowcaseEffect, VfxShowcase,
+};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{HtmlCanvasElement, HtmlElement, Performance};
@@ -1537,6 +1540,378 @@ pub(crate) fn boot_bench_shell(canvas_id: &str, search: &str) -> Result<(), JsVa
                 if need_start {
                     if let Ok(mut a) = app_vis.try_borrow_mut() {
                         a.on_visibility_hidden();
+                    }
+                    if let Some(f) = raf_fn_vis.get() {
+                        let _ = win_vis.request_animation_frame(f);
+                    }
+                }
+            }
+        });
+        let doc_et: &EventTarget = document.as_ref();
+        doc_et.add_event_listener_with_callback(
+            "visibilitychange",
+            on_vis.as_ref().unchecked_ref(),
+        )?;
+        on_vis.forget();
+    }
+
+    if let Some(f) = raf_fn.get() {
+        if let Ok(mut act) = raf_active.try_borrow_mut() {
+            *act = true;
+        }
+        window.request_animation_frame(f)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn boot_vfx_showcase_shell(canvas_id: &str, search: &str) -> Result<(), JsValue> {
+    use std::cell::{OnceCell, RefCell};
+    use std::rc::Rc;
+    use wasm_bindgen::closure::Closure;
+    use web_sys::{Event, EventTarget, KeyboardEvent, MouseEvent, Response, Window};
+
+    install_panic_hook();
+    let window = web_sys::window().ok_or_else(|| JsValue::from_str("Missing global Window"))?;
+    let document = window
+        .document()
+        .ok_or_else(|| JsValue::from_str("Missing window.document"))?;
+    let element = document
+        .get_element_by_id(canvas_id)
+        .ok_or_else(|| JsValue::from_str(&format!("Canvas #{canvas_id} not found")))?;
+    let canvas = element
+        .dyn_into::<HtmlCanvasElement>()
+        .map_err(|_| JsValue::from_str(&format!("#{canvas_id} is not an HtmlCanvasElement")))?;
+
+    let painter = WebCanvas2dPainter::new(document.clone(), canvas.clone())?;
+    let mut showcase = VfxShowcase::new(None);
+    let mut max_dpr = DPR_CAP_NATIVE_UNCAPPED;
+
+    let query = search.trim().strip_prefix('?').unwrap_or(search.trim());
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, "1"));
+        let k = k.trim();
+        let v = v.trim();
+        if k.eq_ignore_ascii_case("vfx") || k.eq_ignore_ascii_case("effect") {
+            if v.eq_ignore_ascii_case("shield") || v == "2" {
+                showcase.set_effect(ShowcaseEffect::Shield);
+            } else if v.eq_ignore_ascii_case("death_ray") || v.eq_ignore_ascii_case("deathray") {
+                showcase.set_effect(ShowcaseEffect::DeathRay);
+            }
+        } else if k.eq_ignore_ascii_case("compare") || k.eq_ignore_ascii_case("split") {
+            showcase.set_split_compare(matches!(v, "1" | "true" | "yes" | "on"));
+        } else if k.eq_ignore_ascii_case("slow") {
+            showcase.set_slow_mo(matches!(v, "1" | "true" | "yes" | "on" | "0.25"));
+        } else if k.eq_ignore_ascii_case("speed") && v == "0.25" {
+            showcase.set_slow_mo(true);
+        } else if k.eq_ignore_ascii_case("paused") {
+            showcase.set_paused(matches!(v, "1" | "true" | "yes" | "on"));
+        } else if k.eq_ignore_ascii_case("style") {
+            if v.eq_ignore_ascii_case("new") || v.eq_ignore_ascii_case("t69") {
+                showcase.set_death_ray_style(DeathRayRenderStyle::T69FlashCode);
+            } else if v.eq_ignore_ascii_case("old") || v.eq_ignore_ascii_case("2af1767") {
+                showcase.set_death_ray_style(DeathRayRenderStyle::Desktop2af1767);
+            }
+        } else if k.eq_ignore_ascii_case("dpr") {
+            if let Ok(d) = v.parse::<f32>() {
+                if d.is_finite() && d >= 1.0 {
+                    max_dpr = d.clamp(1.0, 8.0);
+                }
+            }
+        }
+    }
+
+    struct ShowcaseRuntime {
+        painter: WebCanvas2dPainter,
+        showcase: VfxShowcase,
+        max_dpr: f32,
+        last_raf_ms: Option<f64>,
+    }
+
+    let rt_rc = Rc::new(RefCell::new(ShowcaseRuntime {
+        painter,
+        showcase,
+        max_dpr,
+        last_raf_ms: None,
+    }));
+
+    // Load 4399 skin assets in pure Rust.
+    {
+        fn fetch_showcase_skins(
+            win: Window,
+            base: &'static str,
+            rt_rc: Rc<RefCell<ShowcaseRuntime>>,
+        ) {
+            let paths = default_4399_skin_paths();
+            let total = paths.len();
+            let pack_rc = Rc::new(RefCell::new((RawAssetPack::new(), 0usize)));
+            for &rel_path in paths {
+                let url = format!("{base}/{rel_path}");
+                let p = win.fetch_with_str(&url);
+                let rt_ok = rt_rc.clone();
+                let pack_ok = pack_rc.clone();
+                let on_resp =
+                    Closure::<dyn FnMut(JsValue)>::own_assert_unwind_safe(move |val: JsValue| {
+                        let finish = |rt_f: &Rc<RefCell<ShowcaseRuntime>>,
+                                      pk_f: &Rc<RefCell<(RawAssetPack, usize)>>| {
+                            if let Ok(mut pk) = pk_f.try_borrow_mut() {
+                                pk.1 += 1;
+                                if pk.1 >= total && !pk.0.is_empty() {
+                                    let built = std::mem::take(&mut pk.0);
+                                    if let Ok(mut rt) = rt_f.try_borrow_mut() {
+                                        rt.painter.clear_sprites();
+                                        rt.painter.clear_cached_layers();
+                                        rt.showcase.set_skin_pack(Some(built));
+                                    }
+                                }
+                            }
+                        };
+                        let Ok(resp) = val.dyn_into::<Response>() else {
+                            finish(&rt_ok, &pack_ok);
+                            return;
+                        };
+                        if !resp.ok() {
+                            finish(&rt_ok, &pack_ok);
+                            return;
+                        }
+                        let Ok(buf_p) = resp.array_buffer() else {
+                            finish(&rt_ok, &pack_ok);
+                            return;
+                        };
+                        let rt_buf = rt_ok.clone();
+                        let pack_buf = pack_ok.clone();
+                        let on_buf = Closure::<dyn FnMut(JsValue)>::own_assert_unwind_safe(
+                            move |bval: JsValue| {
+                                let bytes = js_sys::Uint8Array::new(&bval).to_vec();
+                                if let Ok(mut pk) = pack_buf.try_borrow_mut() {
+                                    if !bytes.is_empty() {
+                                        pk.0.insert(rel_path, bytes);
+                                    }
+                                    pk.1 += 1;
+                                    if pk.1 >= total && !pk.0.is_empty() {
+                                        let built = std::mem::take(&mut pk.0);
+                                        if let Ok(mut rt) = rt_buf.try_borrow_mut() {
+                                            rt.painter.clear_sprites();
+                                            rt.painter.clear_cached_layers();
+                                            rt.showcase.set_skin_pack(Some(built));
+                                        }
+                                    }
+                                }
+                            },
+                        );
+                        let rt_berr = rt_ok.clone();
+                        let pack_berr = pack_ok.clone();
+                        let on_berr = Closure::<dyn FnMut(JsValue)>::own_assert_unwind_safe(
+                            move |_: JsValue| {
+                                if let Ok(mut pk) = pack_berr.try_borrow_mut() {
+                                    pk.1 += 1;
+                                    if pk.1 >= total && !pk.0.is_empty() {
+                                        let built = std::mem::take(&mut pk.0);
+                                        if let Ok(mut rt) = rt_berr.try_borrow_mut() {
+                                            rt.painter.clear_sprites();
+                                            rt.painter.clear_cached_layers();
+                                            rt.showcase.set_skin_pack(Some(built));
+                                        }
+                                    }
+                                }
+                            },
+                        );
+                        let _ = buf_p.then2(&on_buf, &on_berr);
+                        on_buf.forget();
+                        on_berr.forget();
+                    });
+                let rt_err = rt_rc.clone();
+                let pack_err = pack_rc.clone();
+                let on_err =
+                    Closure::<dyn FnMut(JsValue)>::own_assert_unwind_safe(move |_: JsValue| {
+                        if let Ok(mut pk) = pack_err.try_borrow_mut() {
+                            pk.1 += 1;
+                            if pk.1 >= total && !pk.0.is_empty() {
+                                let built = std::mem::take(&mut pk.0);
+                                if let Ok(mut rt) = rt_err.try_borrow_mut() {
+                                    rt.painter.clear_sprites();
+                                    rt.painter.clear_cached_layers();
+                                    rt.showcase.set_skin_pack(Some(built));
+                                }
+                            }
+                        }
+                    });
+                let _ = p.then2(&on_resp, &on_err);
+                on_resp.forget();
+                on_err.forget();
+            }
+        }
+
+        if let Some(&first) = default_4399_skin_paths().first() {
+            let probe = window.fetch_with_str(&format!("/assets/skins/{first}"));
+            let win_ok = window.clone();
+            let rt_ok = rt_rc.clone();
+            let on_ok =
+                Closure::<dyn FnMut(JsValue)>::own_assert_unwind_safe(move |val: JsValue| {
+                    let ok = val
+                        .dyn_into::<Response>()
+                        .map(|r| r.ok())
+                        .unwrap_or(false);
+                    let base = if ok {
+                        "/assets/skins"
+                    } else {
+                        "/assets/skins/4399_original"
+                    };
+                    fetch_showcase_skins(win_ok.clone(), base, rt_ok.clone());
+                });
+            let win_err = window.clone();
+            let rt_err = rt_rc.clone();
+            let on_err =
+                Closure::<dyn FnMut(JsValue)>::own_assert_unwind_safe(move |_: JsValue| {
+                    fetch_showcase_skins(
+                        win_err.clone(),
+                        "/assets/skins/4399_original",
+                        rt_err.clone(),
+                    );
+                });
+            let _ = probe.then2(&on_ok, &on_err);
+            on_ok.forget();
+            on_err.forget();
+        }
+    }
+
+    {
+        let rt_kd = rt_rc.clone();
+        let on_keydown =
+            Closure::<dyn FnMut(KeyboardEvent)>::own_assert_unwind_safe(move |ev: KeyboardEvent| {
+                if ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
+                    return;
+                }
+                let k = ev.key();
+                if ev.repeat() && k != "." && k != "/" && k != "ArrowRight" {
+                    return;
+                }
+                if let Ok(mut rt) = rt_kd.try_borrow_mut() {
+                    if rt.showcase.handle_key(&k) {
+                        ev.prevent_default();
+                    }
+                }
+            });
+        let win_et: &EventTarget = window.as_ref();
+        win_et.add_event_listener_with_callback("keydown", on_keydown.as_ref().unchecked_ref())?;
+        on_keydown.forget();
+    }
+
+    {
+        let rt_ck = rt_rc.clone();
+        let canvas_ck = canvas.clone();
+        let on_click =
+            Closure::<dyn FnMut(MouseEvent)>::own_assert_unwind_safe(move |ev: MouseEvent| {
+                let rect = canvas_ck.get_bounding_client_rect();
+                let cx = (f64::from(ev.client_x()) - rect.left()) as f32;
+                let cy = (f64::from(ev.client_y()) - rect.top()) as f32;
+                if let Ok(mut rt) = rt_ck.try_borrow_mut() {
+                    let _ = rt.showcase.handle_pointer_down(cx, cy);
+                }
+            });
+        let canvas_et: &EventTarget = canvas.as_ref();
+        canvas_et.add_event_listener_with_callback("mousedown", on_click.as_ref().unchecked_ref())?;
+        on_click.forget();
+    }
+
+    let raf_fn: Rc<OnceCell<js_sys::Function>> = Rc::new(OnceCell::new());
+    let raf_active = Rc::new(RefCell::new(false));
+    {
+        let rt_raf = rt_rc.clone();
+        let win_raf = window.clone();
+        let doc_raf = document.clone();
+        let canvas_raf = canvas.clone();
+        let raf_fn_self = raf_fn.clone();
+        let raf_active_self = raf_active.clone();
+        let closure = Closure::<dyn FnMut(f64)>::own_assert_unwind_safe(move |now_ms: f64| {
+            if doc_raf.hidden() {
+                if let Ok(mut act) = raf_active_self.try_borrow_mut() {
+                    *act = false;
+                }
+                if let Ok(mut rt) = rt_raf.try_borrow_mut() {
+                    rt.last_raf_ms = None;
+                }
+                return;
+            }
+            let css_w = {
+                let cw = canvas_raf.client_width();
+                if cw > 0 {
+                    cw as f32
+                } else {
+                    win_raf
+                        .inner_width()
+                        .ok()
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(1280.0) as f32
+                }
+            };
+            let css_h = {
+                let ch = canvas_raf.client_height();
+                if ch > 0 {
+                    ch as f32
+                } else {
+                    win_raf
+                        .inner_height()
+                        .ok()
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(720.0) as f32
+                }
+            };
+            let raw_dpr = (win_raf.device_pixel_ratio() as f32).max(1.0);
+            if let Ok(mut rt) = rt_raf.try_borrow_mut() {
+                let dt = rt
+                    .last_raf_ms
+                    .map(|prev| (now_ms - prev).max(0.0))
+                    .unwrap_or(0.0);
+                rt.last_raf_ms = Some(now_ms);
+                rt.showcase.advance_ms(dt);
+                let vp = Viewport::compute(css_w, css_h, raw_dpr, rt.max_dpr);
+                rt.painter
+                    .ensure_backing_size(vp.backing_width, vp.backing_height);
+                let ShowcaseRuntime {
+                    ref mut painter,
+                    ref mut showcase,
+                    ..
+                } = *rt;
+                showcase.render(painter, vp);
+            }
+            if let Some(f) = raf_fn_self.get() {
+                let _ = win_raf.request_animation_frame(f);
+            }
+        });
+        let js_func: js_sys::Function = closure
+            .as_js_value()
+            .unchecked_ref::<js_sys::Function>()
+            .clone();
+        let _ = raf_fn.set(js_func);
+        closure.forget();
+    }
+
+    {
+        let rt_vis = rt_rc.clone();
+        let win_vis = window.clone();
+        let doc_vis = document.clone();
+        let raf_fn_vis = raf_fn.clone();
+        let raf_active_vis = raf_active.clone();
+        let on_vis = Closure::<dyn FnMut(Event)>::own_assert_unwind_safe(move |_: Event| {
+            if doc_vis.hidden() {
+                if let Ok(mut rt) = rt_vis.try_borrow_mut() {
+                    rt.last_raf_ms = None;
+                }
+            } else {
+                let need_start = raf_active_vis
+                    .try_borrow_mut()
+                    .map(|mut act| {
+                        if !*act {
+                            *act = true;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if need_start {
+                    if let Ok(mut rt) = rt_vis.try_borrow_mut() {
+                        rt.last_raf_ms = None;
                     }
                     if let Some(f) = raf_fn_vis.get() {
                         let _ = win_vis.request_animation_frame(f);

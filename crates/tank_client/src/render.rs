@@ -19,7 +19,7 @@ use crate::painter::{
     Affine2d, BitmapRgba, LayerKey, Painter, PathCmd, Rgba, SpriteId, StrokeStyle, TextAlign,
     TextBaseline, TextStyle, Viewport, ARENA_HEIGHT, STAGE_WIDTH,
 };
-use crate::vfx::{next_vfx_sprite_id, CloudLayer, Vfx};
+use crate::vfx::{next_vfx_sprite_id, CloudLayer, DeathRayRenderStyle, Vfx};
 use crate::{BusyFrameCounts, RawAssetPack};
 
 pub use hud::HudTracker;
@@ -293,6 +293,7 @@ pub struct SceneRenderer {
     skin: Option<Skin>,
     vfx: Vfx,
     hud: HudTracker,
+    death_ray_style: DeathRayRenderStyle,
     fallback_bullet_sprite: Option<CachedBulletSprite>,
     last_wall_sig: Option<WallHashCacheSig>,
     cached_wall_hash: u64,
@@ -312,12 +313,21 @@ impl SceneRenderer {
             skin: pack.and_then(Skin::from_raw_pack),
             vfx: Vfx::new(),
             hud: HudTracker::new(),
+            death_ray_style: DeathRayRenderStyle::default(),
             fallback_bullet_sprite: None,
             last_wall_sig: None,
             cached_wall_hash: 0,
             #[cfg(test)]
             wall_hash_recomputes: 0,
         }
+    }
+
+    pub const fn death_ray_style(&self) -> DeathRayRenderStyle {
+        self.death_ray_style
+    }
+
+    pub fn set_death_ray_style(&mut self, style: DeathRayRenderStyle) {
+        self.death_ray_style = style;
     }
 
     fn cached_maze_content_hash(&mut self, snapshot: &RenderSnapshot, viewport: Viewport) -> u64 {
@@ -369,53 +379,93 @@ impl SceneRenderer {
         frame: RenderFrame<'_>,
         options: &RenderOptions<'_>,
     ) -> BusyFrameCounts {
+        self.render_in_panel(painter, viewport, 0.0, 0.0, 0, false, frame, options)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_in_panel(
+        &mut self,
+        painter: &mut dyn Painter,
+        viewport: Viewport,
+        offset_x_px: f32,
+        offset_y_px: f32,
+        layer_slot_base: u8,
+        clip_to_panel: bool,
+        frame: RenderFrame<'_>,
+        options: &RenderOptions<'_>,
+    ) -> BusyFrameCounts {
         let snapshot = frame.snapshot;
         self.vfx.update(snapshot);
 
-        let stage_xf = viewport.stage_to_backing();
+        let backing_w = viewport.backing_width.max(1);
+        let backing_h = viewport.backing_height.max(1);
+        if clip_to_panel {
+            painter.set_transform(Affine2d::IDENTITY);
+            painter.save();
+            painter.clip_rect(
+                offset_x_px,
+                offset_y_px,
+                backing_w as f32,
+                backing_h as f32,
+            );
+            painter.fill_rect(
+                offset_x_px,
+                offset_y_px,
+                backing_w as f32,
+                backing_h as f32,
+                Rgba::rgb(PAGE),
+            );
+        }
+
+        let local_stage_xf = viewport.stage_to_backing();
+        let stage_xf = local_stage_xf.post_translate(offset_x_px, offset_y_px);
         let origin = arena_origin(snapshot);
         let arena_xf = arena_view(snapshot, origin);
+        let local_arena_backing_xf = arena_xf.post_concat(local_stage_xf);
         let arena_backing_xf = arena_xf.post_concat(stage_xf);
 
-        let (shake_dx, shake_dy) = self.vfx.screen_offset(arena_backing_xf.a);
-        if shake_dx != 0.0 || shake_dy != 0.0 {
+        let (shake_dx, shake_dy) = self.vfx.screen_offset(local_arena_backing_xf.a);
+        if !clip_to_panel && (shake_dx != 0.0 || shake_dy != 0.0) {
             painter.clear(Rgba::rgb(PAGE));
         }
 
         let maze_hash = self.cached_maze_content_hash(snapshot, viewport);
-        let backing_w = viewport.backing_width.max(1);
-        let backing_h = viewport.backing_height.max(1);
         let is_reset = matches!(snapshot.phase(), RoundPhase::Reset { .. });
 
-        // Layer 1 (`slot: 0`): static `mazebg` floor + black border.
+        // Layer 1 (`slot: base + 0`): static `mazebg` floor + black border.
         let floor_key = LayerKey {
-            slot: 0,
+            slot: layer_slot_base,
             content_hash: maze_hash,
             width: backing_w,
             height: backing_h,
         };
-        painter.draw_cached_layer(floor_key, shake_dx, shake_dy, &mut |layer| {
-            layer.clear(Rgba::rgb(PAGE));
-            if !is_reset {
-                layer.set_transform(arena_backing_xf);
-                draw_static_arena_floor(layer, snapshot, origin);
-                layer.set_transform(Affine2d::IDENTITY);
-            }
-        });
+        painter.draw_cached_layer(
+            floor_key,
+            offset_x_px + shake_dx,
+            offset_y_px + shake_dy,
+            &mut |layer| {
+                layer.clear(Rgba::rgb(PAGE));
+                if !is_reset {
+                    layer.set_transform(local_arena_backing_xf);
+                    draw_static_arena_floor(layer, snapshot, origin);
+                    layer.set_transform(Affine2d::IDENTITY);
+                }
+            },
+        );
 
         let world_xf = arena_backing_xf.post_translate(shake_dx, shake_dy);
         let active_skin = self.skin.as_ref().filter(|_| options.use_skin);
         let is_laika_1v1 = options.laika_1v1_appearance || options.laika_status.is_some();
+        let death_ray_style = self.death_ray_style;
 
-        // Layer 2 (`mazebg` dynamic entities — BELOW `mazemc` walls, matching `frame_53.as:514`).
-        // Original Flash `mazebg` is unclipped so outer-wall Death Ray pierce arcs, stone chips,
-        // floor dust, and destroyed tank shards protrude naturally past outer walls (`Flash 32 B3`).
+        // Layer 2 (`mazebg` dynamic entities — BELOW `mazemc` walls).
         if !is_reset {
             painter.set_transform(world_xf);
             draw_mazebg_arena(
                 painter,
                 world_xf,
                 &mut self.vfx,
+                death_ray_style,
                 frame,
                 origin,
                 options,
@@ -424,21 +474,26 @@ impl SceneRenderer {
             );
         }
 
-        // Layer 3 (`slot: 2`): static `mazemc` `0x4D4D4D` walls on transparent surface ABOVE `mazebg`.
+        // Layer 3 (`slot: base + 2`): static `mazemc` `0x4D4D4D` walls on transparent surface ABOVE `mazebg`.
         let walls_key = LayerKey {
-            slot: 2,
+            slot: layer_slot_base.wrapping_add(2),
             content_hash: maze_hash,
             width: backing_w,
             height: backing_h,
         };
-        painter.draw_cached_layer(walls_key, shake_dx, shake_dy, &mut |layer| {
-            layer.clear(Rgba::TRANSPARENT);
-            if !is_reset {
-                layer.set_transform(arena_backing_xf);
-                draw_static_arena_walls(layer, snapshot, origin);
-                layer.set_transform(Affine2d::IDENTITY);
-            }
-        });
+        painter.draw_cached_layer(
+            walls_key,
+            offset_x_px + shake_dx,
+            offset_y_px + shake_dy,
+            &mut |layer| {
+                layer.clear(Rgba::TRANSPARENT);
+                if !is_reset {
+                    layer.set_transform(local_arena_backing_xf);
+                    draw_static_arena_walls(layer, snapshot, origin);
+                    layer.set_transform(Affine2d::IDENTITY);
+                }
+            },
+        );
 
         // Layer 4 (`game` dynamic entities — ABOVE `mazemc` walls).
         if !is_reset {
@@ -447,6 +502,7 @@ impl SceneRenderer {
                 painter,
                 world_xf,
                 &mut self.vfx,
+                death_ray_style,
                 &mut self.fallback_bullet_sprite,
                 frame,
                 origin,
@@ -471,8 +527,16 @@ impl SceneRenderer {
         }
 
         painter.set_transform(Affine2d::IDENTITY);
-        self.hud
-            .draw_cached(painter, viewport, snapshot, options, self.skin.is_some());
+        self.hud.draw_cached_at_offset(
+            painter,
+            viewport,
+            offset_x_px,
+            offset_y_px,
+            layer_slot_base.wrapping_add(1),
+            snapshot,
+            options,
+            self.skin.is_some(),
+        );
 
         if is_laika_1v1 && snapshot.tanks().len() == 2 {
             if let Some(skin) = active_skin {
@@ -480,6 +544,9 @@ impl SceneRenderer {
             }
         }
         painter.set_transform(Affine2d::IDENTITY);
+        if clip_to_panel {
+            painter.restore();
+        }
 
         let alive_tanks = snapshot.tanks().iter().filter(|t| t.alive).count() as u32;
         let visible_mines = snapshot
@@ -626,6 +693,7 @@ fn draw_mazebg_arena(
     painter: &mut dyn Painter,
     world_xf: Affine2d,
     vfx: &mut Vfx,
+    death_ray_style: DeathRayRenderStyle,
     frame: RenderFrame<'_>,
     origin: Point,
     options: &RenderOptions<'_>,
@@ -633,10 +701,11 @@ fn draw_mazebg_arena(
     skin: Option<&Skin>,
 ) {
     let snapshot = frame.snapshot;
+    let t69_ray = death_ray_style == DeathRayRenderStyle::T69FlashCode;
 
     // 1. Floor dust clouds & wall-chip rubble dots (`mazebg` below walls)
     vfx.draw_clouds(painter, frame, origin, CloudLayer::MazeBg, laika);
-    vfx.draw_dots(painter, frame, origin, true, laika);
+    vfx.draw_dots(painter, frame, origin, true, t69_ray, laika);
 
     // 2. Mines (`frame_53.as:1366` attached to `mazebg`, zero fake colored warning rings)
     draw_mines(
@@ -738,8 +807,10 @@ fn draw_mazebg_arena(
     // 5. Destroyed tank rotating polygon debris (`frame_53.as:863` attached to `mazebg`)
     vfx.draw_debris(painter, frame, origin, laika);
 
-    // 6. Death Ray beam & wall-pierce jagged electric arcs (`frame_53.as:1277` attached to `mazebg`)
-    vfx.draw_death_rays(painter, frame, origin, laika);
+    // 6. `T6.9` Death Ray comparison mode (`mazebg` below walls); default `Desktop2af1767` draws in `draw_game_arena`.
+    if t69_ray {
+        vfx.draw_death_rays_t69(painter, frame, origin, laika);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -747,6 +818,7 @@ fn draw_game_arena(
     painter: &mut dyn Painter,
     world_xf: Affine2d,
     vfx: &mut Vfx,
+    death_ray_style: DeathRayRenderStyle,
     fallback_bullet_sprite: &mut Option<CachedBulletSprite>,
     frame: RenderFrame<'_>,
     origin: Point,
@@ -977,11 +1049,17 @@ fn draw_game_arena(
         painter.set_transform(world_xf);
     }
 
-    // 4. RC Signal 90° radar cone, Laser beam, top-layer smoke & impact dots, and Shield radial dome
+    // 4. RC Signal 90° radar cone, `2af1767` Death Ray, Laser beam, top-layer smoke & impact dots, and Shield dome
     vfx.draw_remote_waves(painter, frame, origin, laika);
+    if death_ray_style == DeathRayRenderStyle::Desktop2af1767 {
+        vfx.draw_death_rays_2af1767(painter, frame, origin, laika);
+    }
     vfx.draw_lasers(painter, frame, origin, laika);
     vfx.draw_clouds(painter, frame, origin, CloudLayer::AboveTanks, laika);
-    vfx.draw_dots(painter, frame, origin, false, laika);
+    vfx.draw_dots(painter, frame, origin, false, false, laika);
+    if death_ray_style == DeathRayRenderStyle::Desktop2af1767 {
+        vfx.draw_legacy_wall_chips(painter, frame, origin);
+    }
     vfx.draw_shields(painter, frame, origin, laika);
 
     if options.show_probes {

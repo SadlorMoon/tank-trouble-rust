@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use tank_core::battle::{FROZEN_TICKS, RESET_TICKS};
 use tank_core::equipment::ELTOROCHARGETIME;
-use tank_core::special::{FRAGFRAGMENTS, MINEFRAGMENTS};
+use tank_core::special::{DEATHRAYWARMUPTIME, FRAGFRAGMENTS, MINEFRAGMENTS};
 use tank_core::{
     DeathRaySnapshot, EquipmentSnapshot, GameRng, LaserSnapshot, Point, ProjectileKind,
     RenderSnapshot, RoundPhase, ShieldImpact, SplitMix64, TankPose, ToroPhase, WallSegment,
@@ -61,6 +61,21 @@ const AIMER_SEGMENTS: usize = 100;
 const MAX_CLOUDS: usize = 960;
 const MAX_DEBRIS: usize = 64;
 const MAX_DOTS: usize = 320;
+const MAX_LEGACY_WALL_CHIPS: usize = 160;
+
+/// Selectable Death Ray rendering style (`T6.10`):
+/// - [`DeathRayRenderStyle::Desktop2af1767`] (default): original `main@2af1767` desktop look
+///   (above `mazemc` walls, 15-tick charging muzzle energy orb + spokes, 3-layer glowing under-stroke,
+///   `55 * unit` repeating dual counter-scrolling plasma stripes, dual-stroked white-core wall bolts,
+///   and `0x4D4D4D` diamond wall chips with motion tails).
+/// - [`DeathRayRenderStyle::T69FlashCode`]: `T6.9` `deathRay.as` experimental port (kept for live
+///   Old/New A/B toggling on the `?vfx=1` showcase).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DeathRayRenderStyle {
+    #[default]
+    Desktop2af1767,
+    T69FlashCode,
+}
 
 const DISC_TEX_SIZE: u32 = 64;
 const DISC_TEX_HALF: f32 = 32.0;
@@ -327,6 +342,7 @@ struct DotParticle {
     damping: f64,
     color: DotColor,
     ground: bool,
+    t69_death_ray_only: bool,
     prev_alpha: f64,
     alpha: f64,
     rule: DotFadeRule,
@@ -370,6 +386,27 @@ impl DotParticle {
             }
         }
         self.alpha > 0.0 || self.prev_alpha > 0.0
+    }
+}
+
+/// Exact `main@2af1767` `SparkColor::WallChip` (`0x4D4D4D` diamond chip with butt-capped motion streak).
+#[derive(Clone, Copy, Debug)]
+struct LegacyWallChip {
+    prev_position: Point,
+    position: Point,
+    velocity: Point,
+    radius: f64,
+    age: u8,
+    lifetime: u8,
+}
+
+impl LegacyWallChip {
+    fn tick(&mut self) -> bool {
+        self.prev_position = self.position;
+        self.age = self.age.saturating_add(1);
+        self.position = translated(self.position, self.velocity);
+        self.velocity = scaled(self.velocity, 0.89);
+        self.age < self.lifetime
     }
 }
 
@@ -1034,6 +1071,8 @@ pub struct Vfx {
     disc_buckets: [Vec<(SpriteId, f32, f32, f32)>; CLOUD_ALPHA_BUCKET_COUNT],
     checked_disc_ids: Vec<SpriteId>,
     dots: Vec<DotParticle>,
+    legacy_wall_chips: Vec<LegacyWallChip>,
+    legacy_chip_rng: SplitMix64,
     debris: Vec<Debris>,
     debris_fill_batches: PathBatchPool<(u32, u8)>,
     debris_stroke_buckets: [Vec<PathCmd>; DEBRIS_ALPHA_BUCKET_COUNT],
@@ -1064,6 +1103,8 @@ impl Vfx {
             disc_buckets: std::array::from_fn(|_| Vec::new()),
             checked_disc_ids: Vec::with_capacity(16),
             dots: Vec::new(),
+            legacy_wall_chips: Vec::new(),
+            legacy_chip_rng: SplitMix64::new(0x2AF1_7670),
             debris: Vec::new(),
             debris_fill_batches: PathBatchPool::new(),
             debris_stroke_buckets: std::array::from_fn(|_| Vec::new()),
@@ -1123,6 +1164,10 @@ impl Vfx {
         if self.dots.len() > MAX_DOTS {
             self.dots.drain(0..(self.dots.len() - MAX_DOTS));
         }
+        if self.legacy_wall_chips.len() > MAX_LEGACY_WALL_CHIPS {
+            self.legacy_wall_chips
+                .drain(0..(self.legacy_wall_chips.len() - MAX_LEGACY_WALL_CHIPS));
+        }
     }
 
     pub fn update(&mut self, snapshot: &RenderSnapshot) {
@@ -1141,6 +1186,8 @@ impl Vfx {
             self.prev_lasers.clear();
             self.clouds.clear();
             self.dots.clear();
+            self.legacy_wall_chips.clear();
+            self.legacy_chip_rng = SplitMix64::new(0x2AF1_7670);
             self.debris.clear();
             self.death_rays.clear();
             self.shield_domes.clear();
@@ -1171,7 +1218,11 @@ impl Vfx {
         }
         if !previous.frozen() {
             for _ in 0..active_ticks {
-                if self.clouds.is_empty() && self.debris.is_empty() && self.dots.is_empty() {
+                if self.clouds.is_empty()
+                    && self.debris.is_empty()
+                    && self.dots.is_empty()
+                    && self.legacy_wall_chips.is_empty()
+                {
                     break;
                 }
                 self.advance_particles(snapshot, unit);
@@ -1312,6 +1363,7 @@ impl Vfx {
                             damping: 0.95,
                             color: DotColor::Fixed(WALL_CHIP_RGB),
                             ground: true,
+                            t69_death_ray_only: true,
                             prev_alpha: 100.0,
                             alpha: 100.0,
                             rule: DotFadeRule::HoldThenLinear {
@@ -1320,6 +1372,40 @@ impl Vfx {
                             },
                         });
                     }
+                }
+
+                // Exact `main@2af1767` `SparkColor::WallChip` (`vfx.rs:1507-1536`):
+                // 50% chance at each segment-wall intersection -> 14-tick `0x4D4D4D` diamond chip on `game`.
+                let mut wall_scratch = Vec::new();
+                for pair in ray.points.windows(2) {
+                    let chip_rng = &mut self.legacy_chip_rng;
+                    let chips = &mut self.legacy_wall_chips;
+                    self.wall_grid.for_each_wall_in_segment(
+                        snapshot,
+                        pair[0],
+                        pair[1],
+                        &mut wall_scratch,
+                        |wall| {
+                            if let Some(hit) =
+                                segment_intersection(pair[0], pair[1], wall.start(), wall.end())
+                            {
+                                if chip_rng.rand_01() <= 0.5 {
+                                    let angle = chip_rng.rand_01() * std::f64::consts::TAU;
+                                    let speed = (0.5 + 2.0 * chip_rng.rand_01()) * unit;
+                                    let velocity =
+                                        Point::new(angle.cos() * speed, angle.sin() * speed);
+                                    chips.push(LegacyWallChip {
+                                        prev_position: hit,
+                                        position: hit,
+                                        velocity,
+                                        radius: (0.45 + 0.85 * chip_rng.rand_01()) * unit,
+                                        age: 0,
+                                        lifetime: 14,
+                                    });
+                                }
+                            }
+                        },
+                    );
                 }
             }
         }
@@ -1406,6 +1492,7 @@ impl Vfx {
                                 damping: 0.90,
                                 color: DotColor::OwnerBody(owner),
                                 ground: false,
+                                t69_death_ray_only: false,
                                 prev_alpha: 20.0,
                                 alpha: 20.0,
                                 rule: DotFadeRule::HoldThenLinear {
@@ -1558,6 +1645,7 @@ impl Vfx {
             .retain_mut(|cloud| cloud.tick(snapshot, grid, rng));
         self.dots
             .retain_mut(|dot| dot.tick(snapshot, grid, unit, rng));
+        self.legacy_wall_chips.retain_mut(LegacyWallChip::tick);
 
         let mut new_debris_smoke = Vec::new();
         self.debris.retain_mut(|fragment| {
@@ -2127,6 +2215,7 @@ impl Vfx {
                         damping: 0.95,
                         color: DotColor::OwnerBody(owner),
                         ground: false,
+                        t69_death_ray_only: false,
                         prev_alpha: 100.0,
                         alpha: 100.0,
                         rule: DotFadeRule::HoldThenLinear {
@@ -2189,6 +2278,7 @@ impl Vfx {
                 damping: 0.85,
                 color: DotColor::Fixed(WALL_CHIP_RGB),
                 ground: true,
+                t69_death_ray_only: false,
                 prev_alpha: 100.0,
                 alpha: 100.0,
                 rule: DotFadeRule::WallSkidRubble,
@@ -2306,6 +2396,7 @@ impl Vfx {
         frame: RenderFrame<'_>,
         origin: Point,
         ground: bool,
+        include_t69_death_ray_chips: bool,
         laika: bool,
     ) {
         if self.dots.is_empty() {
@@ -2318,7 +2409,7 @@ impl Vfx {
             bucket.clear();
         }
         for dot in &self.dots {
-            if dot.ground != ground {
+            if dot.ground != ground || (dot.t69_death_ray_only && !include_t69_death_ray_chips) {
                 continue;
             }
             let interp_alpha = dot.prev_alpha + (dot.alpha - dot.prev_alpha) * sub;
@@ -2441,11 +2532,324 @@ impl Vfx {
         }
     }
 
-    /// Authentic `deathRay.as` on `mazebg` (below `mazemc` walls):
+    /// Exact `main@2af1767` Death Ray rendering (`crates/tank_debug_app/src/render/vfx.rs:2401-2548`):
+    /// - Drawn on `game` above `mazemc` walls and tank barrels.
+    /// - 15-tick charging muzzle pulse orb (2 radial-gradient discs + 3..7 dual-stroked lightning spokes).
+    /// - 3 solid base/outline strokes (`rgb@65 width+2.8u`, `0x252333@222 width+0.75u`, `rgb@235 width`)
+    ///   with `1.0 + 0.14 * sin(active_left * 1.7)` breathing modulation.
+    /// - Dual counter-scrolling `55 * unit` repeating linear gradients (`WHITE@235 <-> rgb@235`),
+    ///   expanded into exact multi-period stops so Web Canvas 2D matches `tiny-skia` `SpreadMode::Repeat`.
+    /// - Wall-intersection 8-segment dual-stroked electric bolts (`rgb@175` + `WHITE@215` hot core).
+    pub fn draw_death_rays_2af1767(
+        &self,
+        painter: &mut dyn Painter,
+        frame: RenderFrame<'_>,
+        origin: Point,
+        laika: bool,
+    ) {
+        let snapshot = frame.snapshot;
+        if snapshot.death_rays().is_empty() {
+            return;
+        }
+        let unit = snapshot.scale() / 50.0;
+        let mut pts_buf: Vec<(f32, f32)> = Vec::new();
+        let mut repeat_stops: Vec<GradientStop> = Vec::with_capacity(65);
+        let mut wall_scratch: Vec<u32> = Vec::new();
+
+        for ray in snapshot.death_rays() {
+            let rgb = TankColors::player_for_snapshot(ray.owner, snapshot, laika).energy;
+            let center = translated(ray.origin, origin);
+            let cx = center.x as f32;
+            let cy = center.y as f32;
+
+            if ray.charge_radius > 0.0 {
+                let charge_progress = (1.0
+                    - f64::from(ray.warmup_left) / f64::from(DEATHRAYWARMUPTIME))
+                .clamp(0.15, 1.0);
+                let pulse = 1.0 - f64::from(ray.warmup_left % 4) / 4.0;
+                let base_r = ray.charge_radius.max(3.5 * unit);
+                let outer = (base_r * (1.45 + 0.45 * pulse)) as f32;
+                let orb_stops = [
+                    GradientStop {
+                        offset: 0.0,
+                        color: Rgba::rgba(WHITE, 255),
+                    },
+                    GradientStop {
+                        offset: 0.38,
+                        color: Rgba::rgba(WHITE, 245),
+                    },
+                    GradientStop {
+                        offset: 0.60,
+                        color: Rgba::rgba(rgb, 235),
+                    },
+                    GradientStop {
+                        offset: 0.82,
+                        color: Rgba::rgba(rgb, 130),
+                    },
+                    GradientStop {
+                        offset: 1.0,
+                        color: Rgba::rgba(rgb, 0),
+                    },
+                ];
+                painter.fill_circle_radial_gradient(cx, cy, outer, cx, cy, outer, &orb_stops);
+
+                let ring_alpha =
+                    opacity((150.0 + 95.0 * charge_progress) * (1.0 - 0.35 * pulse));
+                let ring_r = (base_r * (1.1 + 0.85 * (1.0 - pulse))) as f32;
+                let ring_stops = [
+                    GradientStop {
+                        offset: 0.0,
+                        color: Rgba::rgba(WHITE, 0),
+                    },
+                    GradientStop {
+                        offset: 0.64,
+                        color: Rgba::rgba(WHITE, ring_alpha),
+                    },
+                    GradientStop {
+                        offset: 0.80,
+                        color: Rgba::rgba(rgb, ring_alpha / 2),
+                    },
+                    GradientStop {
+                        offset: 1.0,
+                        color: Rgba::rgba(rgb, 0),
+                    },
+                ];
+                painter.fill_circle_radial_gradient(cx, cy, ring_r, cx, cy, ring_r, &ring_stops);
+
+                if ray.warmup_left > 0 {
+                    let mut charge_rng = SplitMix64::new(
+                        effect_tick(snapshot) ^ (ray.owner as u64).rotate_left(16) ^ 0xC4A8_9E11,
+                    );
+                    let spoke_count = 3 + (charge_progress * 4.0) as usize;
+                    let outer_f64 = f64::from(outer);
+                    for _ in 0..spoke_count {
+                        let a = charge_rng.rand_01() * std::f64::consts::TAU;
+                        let reach = outer_f64 * (1.15 + 0.75 * charge_rng.rand_01());
+                        let mid_a = a + (charge_rng.rand_01() - 0.5) * 0.55;
+                        let mid_r = reach * 0.55;
+                        let p0 = (
+                            (center.x + a.cos() * reach) as f32,
+                            (center.y + a.sin() * reach) as f32,
+                        );
+                        let p1 = (
+                            (center.x + mid_a.cos() * mid_r) as f32,
+                            (center.y + mid_a.sin() * mid_r) as f32,
+                        );
+                        let arc = [p0, p1, (cx, cy)];
+                        painter.stroke_polyline(
+                            &arc,
+                            false,
+                            Rgba::rgba(rgb, 175),
+                            StrokeStyle::round(((1.35 * unit).max(1.1)) as f32),
+                        );
+                        painter.stroke_polyline(
+                            &arc,
+                            false,
+                            Rgba::rgba(WHITE, 220),
+                            StrokeStyle::round(((0.65 * unit).max(0.55)) as f32),
+                        );
+                    }
+                }
+            }
+
+            if ray.thickness <= 0.0 || ray.points.len() < 2 {
+                continue;
+            }
+
+            let first = translated(ray.points[0], origin);
+            let second = translated(ray.points[1], origin);
+            pts_buf.clear();
+            pts_buf.extend(ray.points.iter().map(|&p| {
+                let tp = translated(p, origin);
+                (tp.x as f32, tp.y as f32)
+            }));
+
+            let width = ray.thickness * (1.0 + 0.14 * (f64::from(ray.active_left) * 1.7).sin());
+            painter.stroke_polyline(
+                &pts_buf,
+                false,
+                Rgba::rgba(rgb, 65),
+                StrokeStyle::round((width + 2.8 * unit) as f32),
+            );
+            painter.stroke_polyline(
+                &pts_buf,
+                false,
+                Rgba::rgba(0x252333, 222),
+                StrokeStyle::round((width + 0.75 * unit) as f32),
+            );
+            painter.stroke_polyline(
+                &pts_buf,
+                false,
+                Rgba::rgba(rgb, 235),
+                StrokeStyle::round(width as f32),
+            );
+
+            let heading_raw = delta(second, first);
+            let length = magnitude(heading_raw);
+            if length <= f64::EPSILON {
+                painter.stroke_polyline(
+                    &pts_buf,
+                    false,
+                    Rgba::WHITE,
+                    StrokeStyle::round((width * 0.5) as f32),
+                );
+                continue;
+            }
+
+            let heading = scaled(heading_raw, 1.0 / length);
+            let period = (55.0 * unit).max(1.0);
+            let scroll = f64::from(ray.active_left) * 5.5 * unit;
+
+            let mut proj_min = 0.0_f64;
+            let mut proj_max = 0.0_f64;
+            for (i, &(px, py)) in pts_buf.iter().enumerate() {
+                let pr = (f64::from(px) - center.x) * heading.x
+                    + (f64::from(py) - center.y) * heading.y;
+                if i == 0 {
+                    proj_min = pr;
+                    proj_max = pr;
+                } else {
+                    proj_min = proj_min.min(pr);
+                    proj_max = proj_max.max(pr);
+                }
+            }
+
+            let c_white = Rgba::rgba(WHITE, 235);
+            let c_rgb = Rgba::rgba(rgb, 235);
+            for (dir, stroke_w) in [(1.0_f64, width), (-1.0_f64, width * 0.5)] {
+                let pad = stroke_w + 4.0;
+                let phase_origin = dir * scroll;
+                let k_min = ((proj_min - pad - phase_origin) / period).floor() as i32;
+                let k_max = (((proj_max + pad - phase_origin) / period).ceil() as i32)
+                    .max(k_min + 1)
+                    .min(k_min + 64);
+                let n_periods = (k_max - k_min) as usize;
+                let p0 = phase_origin + f64::from(k_min) * period;
+                let p1 = phase_origin + f64::from(k_max) * period;
+                let gx0 = (center.x + heading.x * p0) as f32;
+                let gy0 = (center.y + heading.y * p0) as f32;
+                let gx1 = (center.x + heading.x * p1) as f32;
+                let gy1 = (center.y + heading.y * p1) as f32;
+
+                let total_half_steps = 2 * n_periods;
+                let denom = total_half_steps as f32;
+                repeat_stops.clear();
+                for m in 0..=total_half_steps {
+                    repeat_stops.push(GradientStop {
+                        offset: (m as f32) / denom,
+                        color: if m % 2 == 0 { c_white } else { c_rgb },
+                    });
+                }
+                painter.stroke_polyline_linear_gradient(
+                    &pts_buf,
+                    false,
+                    gx0,
+                    gy0,
+                    gx1,
+                    gy1,
+                    &repeat_stops,
+                    StrokeStyle::round(stroke_w as f32),
+                );
+            }
+
+            if ray.active_left > 0 {
+                let mut arc_rng = SplitMix64::new(
+                    effect_tick(snapshot) ^ (ray.owner as u64).rotate_left(24) ^ 0xD3A7_4A1C,
+                );
+                let w_outer = ((1.5 * unit).max(1.2)) as f32;
+                let w_inner = ((0.75 * unit).max(0.65)) as f32;
+                for pair in ray.points.windows(2) {
+                    self.wall_grid.for_each_wall_in_segment(
+                        snapshot,
+                        pair[0],
+                        pair[1],
+                        &mut wall_scratch,
+                        |wall| {
+                            if let Some(hit) =
+                                segment_intersection(pair[0], pair[1], wall.start(), wall.end())
+                            {
+                                if arc_rng.rand_01() <= 0.5 {
+                                    let mut bolt = [(0.0f32, 0.0f32); 9];
+                                    let mut cur = translated(hit, origin);
+                                    bolt[0] = (cur.x as f32, cur.y as f32);
+                                    for slot in bolt.iter_mut().skip(1) {
+                                        cur = Point::new(
+                                            cur.x + (arc_rng.rand_01() * 10.0 - 5.0) * unit,
+                                            cur.y + (arc_rng.rand_01() * 10.0 - 5.0) * unit,
+                                        );
+                                        *slot = (cur.x as f32, cur.y as f32);
+                                    }
+                                    painter.stroke_polyline(
+                                        &bolt,
+                                        false,
+                                        Rgba::rgba(rgb, 175),
+                                        StrokeStyle::round(w_outer),
+                                    );
+                                    painter.stroke_polyline(
+                                        &bolt,
+                                        false,
+                                        Rgba::rgba(WHITE, 215),
+                                        StrokeStyle::round(w_inner),
+                                    );
+                                }
+                            }
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Draws `main@2af1767` `SparkColor::WallChip` (`0x4D4D4D` diamond chips + motion streak tails) on `game`.
+    pub fn draw_legacy_wall_chips(
+        &self,
+        painter: &mut dyn Painter,
+        frame: RenderFrame<'_>,
+        origin: Point,
+    ) {
+        if self.legacy_wall_chips.is_empty() {
+            return;
+        }
+        let sub = frame.alpha();
+        for chip in &self.legacy_wall_chips {
+            let age_f = (f64::from(chip.age) + (sub - 1.0)).clamp(0.0, f64::from(chip.lifetime));
+            let life = (1.0 - age_f / f64::from(chip.lifetime)).clamp(0.0, 1.0);
+            if life <= 0.0 {
+                continue;
+            }
+            let radius = chip.radius * (0.45 + life * 0.55);
+            let pos = between(chip.prev_position, chip.position, sub);
+            let center = translated(pos, origin);
+            let angle = chip.velocity.y.atan2(chip.velocity.x).to_degrees();
+            let points = [(1.27, 0.0), (0.0, 0.85), (-1.04, 0.0), (0.0, -0.72)].map(|(x, y)| {
+                let p = local(center, angle, radius, x, y);
+                (p.x as f32, p.y as f32)
+            });
+            let tail_alpha = (235.0 * life * 0.22) as u8;
+            if tail_alpha >= 4 {
+                let tail = translated(center, scaled(chip.velocity, -0.56));
+                painter.stroke_line(
+                    tail.x as f32,
+                    tail.y as f32,
+                    center.x as f32,
+                    center.y as f32,
+                    Rgba::rgba(WALL_CHIP_RGB, tail_alpha),
+                    StrokeStyle::solid(radius as f32),
+                );
+            }
+            let fill_alpha = (235.0 * life.sqrt()).round().clamp(0.0, 255.0) as u8;
+            if fill_alpha > 0 {
+                painter.fill_polygon(&points, Rgba::rgba(WALL_CHIP_RGB, fill_alpha));
+            }
+        }
+    }
+
+    /// `T6.9` `deathRay.as` experimental rendering on `mazebg` (below `mazemc` walls),
+    /// retained for live Old/New A/B switching on the `?vfx=1` showcase:
     /// - Zero muzzle charge orb or radial spokes during `warmup_left > 0`.
     /// - Dual counter-scrolling 10-stop linear gradient (`owner_rot + 90°` full width + `owner_rot - 90°` half width).
     /// - 1-tick 8-segment solid `owner.turretColor` jagged electric arcs at wall-pierce `collisionPoints`.
-    pub fn draw_death_rays(
+    pub fn draw_death_rays_t69(
         &mut self,
         painter: &mut dyn Painter,
         frame: RenderFrame<'_>,
@@ -3114,6 +3518,23 @@ fn magnitude(point: Point) -> f64 {
     point.x.hypot(point.y)
 }
 
+fn segment_intersection(a1: Point, a2: Point, b1: Point, b2: Point) -> Option<Point> {
+    let r = delta(a2, a1);
+    let s = delta(b2, b1);
+    let denom = r.x * s.y - r.y * s.x;
+    if denom.abs() <= 1e-9 {
+        return None;
+    }
+    let qp = delta(b1, a1);
+    let t = (qp.x * s.y - qp.y * s.x) / denom;
+    let u = (qp.x * r.y - qp.y * r.x) / denom;
+    if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+        Some(translated(a1, scaled(r, t)))
+    } else {
+        None
+    }
+}
+
 fn distance(a: Point, b: Point) -> f64 {
     magnitude(delta(a, b))
 }
@@ -3532,7 +3953,7 @@ mod tests {
         assert!((1..=CLOUD_ALPHA_BUCKET_COUNT).contains(&spy.alpha_switches));
 
         spy.clear_counters();
-        vfx.draw_dots(&mut spy, frame, origin, false, false);
+        vfx.draw_dots(&mut spy, frame, origin, false, false, false);
         assert!((1..=CLOUD_ALPHA_BUCKET_COUNT).contains(&spy.alpha_switches));
 
         spy.clear_counters();
@@ -3573,5 +3994,280 @@ mod tests {
             ticks_alive >= 26,
             "20% stroke_alpha missile flight puff must decay mc_alpha from 100->0 over >=26 ticks (got {ticks_alive})"
         );
+    }
+
+    #[test]
+    fn vfx_pacing_is_identical_at_60_120_and_144hz_for_shared_timestamps() {
+        use crate::interpolate::Interpolator;
+        use crate::painter::{Affine2d, LayerKey, TextStyle, Viewport};
+        use crate::render::{RenderOptions, SceneRenderer};
+        use tank_core::{CrateSettings, WeaponKind};
+
+        #[derive(Default)]
+        struct PacingAuditPainter {
+            ops: Vec<(u8, i32, i32, u32)>,
+            sprites: BTreeMap<SpriteId, (u32, u32)>,
+        }
+        impl PacingAuditPainter {
+            fn q(v: f32) -> i32 {
+                (v * 100.0).round() as i32
+            }
+            fn record(&mut self, tag: u8, x: f32, y: f32, extra: u32) {
+                self.ops.push((tag, Self::q(x), Self::q(y), extra));
+            }
+        }
+        impl Painter for PacingAuditPainter {
+            fn size_px(&self) -> (u32, u32) {
+                (1384, 960)
+            }
+            fn clear(&mut self, c: Rgba) {
+                self.record(1, 0.0, 0.0, u32::from(c.a));
+            }
+            fn save(&mut self) {}
+            fn restore(&mut self) {}
+            fn set_transform(&mut self, _xf: Affine2d) {}
+            fn clip_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
+                self.record(2, x + w, y + h, 0);
+            }
+            fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: Rgba) {
+                self.record(3, x + w, y + h, u32::from(c.a));
+            }
+            fn stroke_rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: Rgba, _s: StrokeStyle) {
+                self.record(4, x + w, y + h, u32::from(c.a));
+            }
+            fn fill_rounded_rect(&mut self, x: f32, y: f32, w: f32, h: f32, _r: f32, c: Rgba) {
+                self.record(5, x + w, y + h, u32::from(c.a));
+            }
+            fn stroke_rounded_rect(
+                &mut self,
+                x: f32,
+                y: f32,
+                w: f32,
+                h: f32,
+                _r: f32,
+                c: Rgba,
+                _s: StrokeStyle,
+            ) {
+                self.record(6, x + w, y + h, u32::from(c.a));
+            }
+            fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, c: Rgba) {
+                self.record(7, cx + r, cy, u32::from(c.a));
+            }
+            fn fill_circle_linear_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                _x0: f32,
+                _y0: f32,
+                _x1: f32,
+                _y1: f32,
+                stops: &[GradientStop],
+            ) {
+                self.record(8, cx + r, cy, stops.len() as u32);
+            }
+            fn fill_circle_radial_gradient(
+                &mut self,
+                cx: f32,
+                cy: f32,
+                r: f32,
+                gx: f32,
+                gy: f32,
+                gr: f32,
+                stops: &[GradientStop],
+            ) {
+                self.record(9, cx + gx, cy + gy + r + gr, stops.len() as u32);
+            }
+            fn stroke_circle(&mut self, cx: f32, cy: f32, r: f32, c: Rgba, _s: StrokeStyle) {
+                self.record(10, cx + r, cy, u32::from(c.a));
+            }
+            fn stroke_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, c: Rgba, _s: StrokeStyle) {
+                self.record(11, x0 + x1, y0 + y1, u32::from(c.a));
+            }
+            fn stroke_polyline(
+                &mut self,
+                pts: &[(f32, f32)],
+                _closed: bool,
+                c: Rgba,
+                s: StrokeStyle,
+            ) {
+                let (fx, fy) = pts.first().copied().unwrap_or((0.0, 0.0));
+                self.record(
+                    12,
+                    fx + s.width,
+                    fy,
+                    ((pts.len() as u32) << 8) | u32::from(c.a),
+                );
+            }
+            fn stroke_polyline_linear_gradient(
+                &mut self,
+                pts: &[(f32, f32)],
+                _closed: bool,
+                x0: f32,
+                y0: f32,
+                x1: f32,
+                y1: f32,
+                stops: &[GradientStop],
+                s: StrokeStyle,
+            ) {
+                self.record(
+                    13,
+                    x0 + x1 + s.width,
+                    y0 + y1,
+                    ((pts.len() as u32) << 16) | (stops.len() as u32),
+                );
+            }
+            fn fill_polygon(&mut self, pts: &[(f32, f32)], c: Rgba) {
+                let (fx, fy) = pts.first().copied().unwrap_or((0.0, 0.0));
+                self.record(14, fx, fy, ((pts.len() as u32) << 8) | u32::from(c.a));
+            }
+            fn fill_path(&mut self, cmds: &[PathCmd], c: Rgba) {
+                self.record(15, 0.0, 0.0, ((cmds.len() as u32) << 8) | u32::from(c.a));
+            }
+            fn fill_path_radial_gradient(
+                &mut self,
+                cmds: &[PathCmd],
+                gx: f32,
+                gy: f32,
+                gr: f32,
+                stops: &[GradientStop],
+            ) {
+                self.record(
+                    16,
+                    gx + gr,
+                    gy,
+                    ((cmds.len() as u32) << 16) | (stops.len() as u32),
+                );
+            }
+            fn stroke_path(&mut self, cmds: &[PathCmd], c: Rgba, _s: StrokeStyle) {
+                self.record(17, 0.0, 0.0, ((cmds.len() as u32) << 8) | u32::from(c.a));
+            }
+            fn register_sprite(&mut self, id: SpriteId, bm: &BitmapRgba) {
+                self.sprites.insert(id, (bm.width, bm.height));
+            }
+            fn has_sprite(&self, id: SpriteId) -> bool {
+                self.sprites.contains_key(&id)
+            }
+            fn draw_sprite(&mut self, _id: SpriteId, x: f32, y: f32, w: f32, h: f32, a: f32) {
+                self.record(18, x + w, y + h, (a * 1000.0).round() as u32);
+            }
+            fn draw_cached_layer(
+                &mut self,
+                key: LayerKey,
+                dx: f32,
+                dy: f32,
+                _b: &mut dyn FnMut(&mut dyn Painter),
+            ) {
+                self.record(19, dx, dy, u32::from(key.slot));
+            }
+            fn measure_text(&mut self, text: &str, sz: f32, _b: bool) -> f32 {
+                (text.chars().count() as f32) * sz * 0.6
+            }
+            fn draw_text(&mut self, text: &str, x: f32, y: f32, _s: TextStyle) {
+                self.record(20, x, y, text.len() as u32);
+            }
+        }
+
+        // Simulate a rich 2.0s (50-tick) 4-tank battle with Death Ray, Shield + impact, Homing,
+        // Frag explosion, wall-scrape dust, and tank destruction at a given display refresh rate `hz`,
+        // capturing exact VFX state + draw ops at t = 500ms (alpha=0.5), 1000ms (alpha=0.0),
+        // 1500ms (alpha=0.5), and 2000ms (alpha=0.0).
+        fn run_at_refresh_hz(hz: u32) -> Vec<(u64, (u32, u32, u32, u32), Vec<(u8, i32, i32, u32)>)> {
+            let mut passages = Vec::new();
+            for x in 0..5u32 {
+                if x != 2 {
+                    passages.push((Cell::new(x, 0), Cell::new(x + 1, 0)));
+                }
+                passages.push((Cell::new(x, 1), Cell::new(x + 1, 1)));
+            }
+            passages.push((Cell::new(0, 0), Cell::new(0, 1)));
+            passages.push((Cell::new(5, 0), Cell::new(5, 1)));
+            let maze = Maze::from_passages(6, 2, &passages).unwrap();
+            let s = maze.scale();
+            let spawns = [
+                TankPose::new(Point::new(0.8 * s, 0.5 * s), 90.0),
+                TankPose::new(Point::new(4.5 * s, 0.5 * s), 270.0),
+                TankPose::new(Point::new(1.2 * s, 1.5 * s), 90.0),
+                TankPose::new(Point::new(4.8 * s, 1.5 * s), 270.0),
+            ];
+            let mut battle = Battle::new_with_options(
+                maze,
+                BattleSettings::default().with_crates(CrateSettings::new(0, 1.0)),
+                &spawns,
+            )
+            .unwrap();
+            battle.debug_set_weapon(0, WeaponKind::DeathRay);
+            battle.set_equipment(2, Some(EquipmentKind::Shield));
+            battle.debug_set_weapon(3, WeaponKind::Homing);
+
+            let mut interp = Interpolator::new(&battle);
+            let mut renderer = SceneRenderer::new(None);
+            renderer.update_vfx(interp.current());
+
+            let vp = Viewport::from_backing_pixels(1384, 960);
+            let names = ["P1", "P2", "P3", "P4"];
+            let opts = RenderOptions {
+                player_names: &names,
+                show_nameplates: false,
+                show_probes: false,
+                laika_status: None,
+                laika_1v1_appearance: false,
+                use_skin: false,
+                max_bullets: 8,
+            };
+
+            let idle = TankInput::default();
+            let fire = TankInput { fire: true, ..idle };
+            let total_frames = 2 * hz; // 2.0 seconds = 2000 ms
+            let mut cur_tick = 0u32;
+            let mut checkpoints = Vec::new();
+
+            for frame_idx in 1..=total_frames {
+                let now_ms = (f64::from(frame_idx) * 1000.0) / f64::from(hz);
+                let target_ticks = ((now_ms + 1e-7) / 40.0).floor() as u32;
+                while cur_tick < target_ticks {
+                    let next_t = cur_tick + 1;
+                    let p0 = if next_t == 1 { fire } else { idle };
+                    let p2 = TankInput {
+                        forward: (2..=18).contains(&next_t),
+                        right: (2..=8).contains(&next_t),
+                        ..idle
+                    };
+                    let p3 = if next_t == 3 || next_t == 22 { fire } else { idle };
+                    battle.step(&[p0, idle, p2, p3]).unwrap();
+                    interp.advance(&battle);
+                    renderer.update_vfx(interp.current());
+                    cur_tick = next_t;
+                }
+                let rem_ms = (now_ms - f64::from(cur_tick) * 40.0).clamp(0.0, 40.0);
+                let alpha = (rem_ms / 40.0) as f32;
+
+                let mut painter = PacingAuditPainter::default();
+                let counts = renderer.render(&mut painter, vp, interp.frame_f32(alpha), &opts);
+
+                // Every 500 ms (frame_idx * 2 % hz == 0): exact shared wall-clock checkpoint across 60/120/144Hz!
+                if (frame_idx * 2).is_multiple_of(hz) {
+                    let ms_tag = ((frame_idx * 2 / hz) * 500) as u64;
+                    checkpoints.push((
+                        ms_tag,
+                        (
+                            counts.clouds,
+                            counts.sparks,
+                            counts.projectiles,
+                            renderer.vfx().legacy_wall_chips.len() as u32,
+                        ),
+                        painter.ops,
+                    ));
+                }
+            }
+            checkpoints
+        }
+
+        let c60 = run_at_refresh_hz(60);
+        let c120 = run_at_refresh_hz(120);
+        let c144 = run_at_refresh_hz(144);
+        assert_eq!(c60.len(), 4);
+        assert_eq!(c60, c120, "120Hz VFX pacing/rendering must match 60Hz identically at 500/1000/1500/2000ms");
+        assert_eq!(c60, c144, "144Hz VFX pacing/rendering must match 60Hz identically at 500/1000/1500/2000ms");
     }
 }

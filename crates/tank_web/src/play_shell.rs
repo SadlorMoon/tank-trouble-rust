@@ -58,6 +58,7 @@ thread_local! {
 
 #[derive(Clone, Debug)]
 struct PlayBootConfig {
+    vfx: bool,
     bench: bool,
     seed: u64,
     brawl: bool,
@@ -80,6 +81,7 @@ impl PlayBootConfig {
             default_seed
         };
         let mut cfg = Self {
+            vfx: false,
             bench: false,
             seed: fallback_seed,
             brawl: false,
@@ -111,7 +113,13 @@ impl PlayBootConfig {
             let val = percent_decode_query(raw_v);
             let v_trim = val.trim();
 
-            if key.eq_ignore_ascii_case("bench") {
+            if key.eq_ignore_ascii_case("vfx") {
+                cfg.vfx = parse_bool_param(v_trim)
+                    || v_trim.eq_ignore_ascii_case("death_ray")
+                    || v_trim.eq_ignore_ascii_case("deathray")
+                    || v_trim.eq_ignore_ascii_case("shield")
+                    || v_trim == "2";
+            } else if key.eq_ignore_ascii_case("bench") {
                 cfg.bench = parse_bool_param(v_trim);
             } else if key.eq_ignore_ascii_case("seed") {
                 if let Some(parsed) = parse_u64_param(v_trim) {
@@ -1838,6 +1846,9 @@ pub fn boot_play_shell(canvas_id: &str) -> Result<(), JsValue> {
     let is_loopback_origin = is_loopback_hostname(&hostname);
     let default_ws = derive_default_ws_url(&protocol, &host);
     let cfg = PlayBootConfig::from_search(&search, default_seed);
+    if cfg.vfx {
+        return crate::boot_vfx_showcase_shell(canvas_id, &search);
+    }
     if cfg.bench {
         return crate::boot_bench_shell(canvas_id, &search);
     }

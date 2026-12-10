@@ -93,6 +93,21 @@ impl HudTracker {
         options: &RenderOptions<'_>,
         has_skin: bool,
     ) {
+        self.draw_cached_at_offset(painter, viewport, 0.0, 0.0, 1, snapshot, options, has_skin);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_cached_at_offset(
+        &mut self,
+        painter: &mut dyn Painter,
+        viewport: Viewport,
+        offset_x_px: f32,
+        offset_y_px: f32,
+        layer_slot: u8,
+        snapshot: &RenderSnapshot,
+        options: &RenderOptions<'_>,
+        has_skin: bool,
+    ) {
         let stage_xf = viewport.stage_to_backing();
         let hud_top_f = (stage_xf.f + ARENA_HEIGHT * stage_xf.d).round();
         let hud_bot_f = (stage_xf.f + STAGE_HEIGHT * stage_xf.d).round();
@@ -116,7 +131,7 @@ impl HudTracker {
             y0,
         );
         let key = LayerKey {
-            slot: 1,
+            slot: layer_slot,
             content_hash,
             width: hud_w,
             height: hud_h,
@@ -129,7 +144,7 @@ impl HudTracker {
             stage_xf.e,
             (stage_xf.f + ARENA_HEIGHT * stage_xf.d) - y0 as f32,
         );
-        painter.draw_cached_layer(key, 0.0, y0 as f32, &mut |layer| {
+        painter.draw_cached_layer(key, offset_x_px, offset_y_px + y0 as f32, &mut |layer| {
             layer.clear(Rgba::rgb(PAGE));
             layer.set_transform(local_hud_xf);
             draw_hud_contents(layer, snapshot, options, has_skin, smoke_age);

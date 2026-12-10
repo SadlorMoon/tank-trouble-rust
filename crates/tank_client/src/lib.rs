@@ -19,6 +19,7 @@ pub mod spectator_hud;
 pub mod touch;
 pub mod ui;
 pub mod vfx;
+pub mod vfx_showcase;
 
 use std::collections::BTreeMap;
 
@@ -117,3 +118,5 @@ pub use busy_scene::BusyBenchHarness;
 pub use mouse::{MouseController, MouseMode, MouseTickOutput};
 pub use session::{DuelPreset, FramePacing, GameSession, MatchSetup, RoundOutcome, SlotRole};
 pub use ui::{ClientApp, MenuTab, PointerCursor};
+pub use vfx::DeathRayRenderStyle;
+pub use vfx_showcase::{ShowcaseEffect, VfxShowcase};
