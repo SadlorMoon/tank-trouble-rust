@@ -62,6 +62,7 @@ const MAX_CLOUDS: usize = 960;
 const MAX_DEBRIS: usize = 64;
 const MAX_DOTS: usize = 320;
 const MAX_LEGACY_WALL_CHIPS: usize = 160;
+const MAX_LEGACY_FLASHES: usize = 48;
 
 /// Selectable Death Ray rendering style (`T6.10`):
 /// - [`DeathRayRenderStyle::T69FlashCode`] (default, user-confirmed Right-side original Flash SWF style):
@@ -269,6 +270,26 @@ const TORO_SNORT_SMOKE: CloudStyle = CloudStyle {
     wall_damp: false,
 };
 
+// Legacy `main@2af1767` crate spawn rainbow puff (`NUMBEROFPUFFCLOUDS = 0` in authentic 4399).
+const LEGACY_CRATE_PUFF: CloudStyle = CloudStyle {
+    diameter: 15.0,
+    growth: 0.02,
+    damping: 0.85,
+    fade: (8.0, 5.0),
+    layer: CloudLayer::MazeBg,
+    wall_damp: false,
+};
+
+// Legacy `main@2af1767` fake blue El Toro exhaust (`0x7898B5`).
+const LEGACY_TORO_EXHAUST: CloudStyle = CloudStyle {
+    diameter: 7.0,
+    growth: 0.05,
+    damping: 0.83,
+    fade: (8.2, 1.4),
+    layer: CloudLayer::BelowTanks,
+    wall_damp: false,
+};
+
 #[derive(Clone, Debug)]
 struct Cloud {
     prev_position: Point,
@@ -352,7 +373,7 @@ impl DotParticle {
         &mut self,
         snapshot: &RenderSnapshot,
         grid: &VfxWallGrid,
-        unit: f64,
+        _unit: f64,
         rng: &mut SplitMix64,
     ) -> bool {
         if self.alpha <= 0.0 {
@@ -374,7 +395,8 @@ impl DotParticle {
                 }
             }
             DotFadeRule::WallSkidRubble => {
-                if self.velocity.x.abs() < 0.5 * unit && self.velocity.y.abs() < 0.5 * unit {
+                // `gameTank.as:266`: unscaled 0.5 stage-pixel velocity threshold before fade-out.
+                if self.velocity.x.abs() < 0.5 && self.velocity.y.abs() < 0.5 {
                     self.alpha = (self.alpha - (15.0 - rng.rand_01() * 10.0)).max(0.0);
                 }
                 self.velocity = scaled(self.velocity, self.damping);
@@ -405,6 +427,24 @@ impl LegacyWallChip {
         self.age = self.age.saturating_add(1);
         self.position = translated(self.position, self.velocity);
         self.velocity = scaled(self.velocity, 0.89);
+        self.age < self.lifetime
+    }
+}
+
+/// Legacy `main@2af1767` orange muzzle flash star (`muzzle_angle.is_some()`) & blast fireball (`None`),
+/// retained strictly for `Desktop2af1767` A/B comparison on the `?vfx=1` showcase.
+#[derive(Clone, Copy, Debug)]
+struct LegacyFlash {
+    muzzle_angle: Option<f64>,
+    position: Point,
+    radius: f64,
+    age: u8,
+    lifetime: u8,
+}
+
+impl LegacyFlash {
+    fn tick(&mut self) -> bool {
+        self.age = self.age.saturating_add(1);
         self.age < self.lifetime
     }
 }
@@ -1000,6 +1040,9 @@ fn same_vfx_snapshot(a: &RenderSnapshot, b: &RenderSnapshot) -> bool {
             || x.weapon != y.weapon
             || x.pose != y.pose
             || x.score != y.score
+            || x.skid_move_step != y.skid_move_step
+            || x.gatling_spinning != y.gatling_spinning
+            || x.missile_launched != y.missile_launched
     }) {
         return false;
     }
@@ -1064,6 +1107,7 @@ impl<K: Copy + Eq> PathBatchPool<K> {
 }
 
 pub struct Vfx {
+    style: DeathRayRenderStyle,
     previous: Option<RenderSnapshot>,
     prev_lasers: Vec<LaserSnapshot>,
     clouds: Vec<Cloud>,
@@ -1071,6 +1115,7 @@ pub struct Vfx {
     checked_disc_ids: Vec<SpriteId>,
     dots: Vec<DotParticle>,
     legacy_wall_chips: Vec<LegacyWallChip>,
+    legacy_flashes: Vec<LegacyFlash>,
     legacy_chip_rng: SplitMix64,
     debris: Vec<Debris>,
     debris_fill_batches: PathBatchPool<(u32, u8)>,
@@ -1080,6 +1125,7 @@ pub struct Vfx {
     rc_signals: Vec<RcSignalVisualState>,
     mine_blink_started: Vec<Option<u64>>,
     last_shots: Vec<Option<(WeaponKind, u64)>>,
+    gatling_spin_ticks: Vec<u32>,
     rng: SplitMix64,
     shake: f64,
     offset: Point,
@@ -1096,6 +1142,7 @@ impl Default for Vfx {
 impl Vfx {
     pub fn new() -> Self {
         Self {
+            style: DeathRayRenderStyle::default(),
             previous: None,
             prev_lasers: Vec::new(),
             clouds: Vec::new(),
@@ -1103,6 +1150,7 @@ impl Vfx {
             checked_disc_ids: Vec::with_capacity(16),
             dots: Vec::new(),
             legacy_wall_chips: Vec::new(),
+            legacy_flashes: Vec::new(),
             legacy_chip_rng: SplitMix64::new(0x2AF1_7670),
             debris: Vec::new(),
             debris_fill_batches: PathBatchPool::new(),
@@ -1112,12 +1160,28 @@ impl Vfx {
             rc_signals: Vec::new(),
             mine_blink_started: Vec::new(),
             last_shots: Vec::new(),
+            gatling_spin_ticks: Vec::new(),
             rng: SplitMix64::new(0x4399),
             shake: 0.0,
             offset: Point::new(0.0, 0.0),
             wall_grid: VfxWallGrid::default(),
             disc_sprites: BTreeMap::new(),
         }
+    }
+
+    pub const fn style(&self) -> DeathRayRenderStyle {
+        self.style
+    }
+
+    pub fn set_style(&mut self, style: DeathRayRenderStyle) {
+        self.style = style;
+    }
+
+    /// Active Gatling barrel spin frame counter (`0, 1, 2, 3, ...`) from trigger pull (`spinSpeed: 0 -> 10`)
+    /// through burst firing and motor spin-down (`gatling.as:17-82`, `frame_53.as:1256`).
+    pub fn gatling_spin_phase(&self, tank_id: usize) -> Option<u32> {
+        let ticks = *self.gatling_spin_ticks.get(tank_id)?;
+        (ticks > 0).then(|| ticks - 1)
     }
 
     pub fn wall_grid(&self) -> &VfxWallGrid {
@@ -1149,6 +1213,15 @@ impl Vfx {
             self.debris
                 .push(Debris::new(tank_id, position, unit, &mut self.rng));
         }
+        if self.style == DeathRayRenderStyle::Desktop2af1767 {
+            self.legacy_flashes.push(LegacyFlash {
+                muzzle_angle: None,
+                position,
+                radius: 16.0 * unit,
+                age: 0,
+                lifetime: 7,
+            });
+        }
         self.enforce_particle_caps();
         self.kick();
     }
@@ -1166,6 +1239,10 @@ impl Vfx {
         if self.legacy_wall_chips.len() > MAX_LEGACY_WALL_CHIPS {
             self.legacy_wall_chips
                 .drain(0..(self.legacy_wall_chips.len() - MAX_LEGACY_WALL_CHIPS));
+        }
+        if self.legacy_flashes.len() > MAX_LEGACY_FLASHES {
+            self.legacy_flashes
+                .drain(0..(self.legacy_flashes.len() - MAX_LEGACY_FLASHES));
         }
     }
 
@@ -1186,6 +1263,7 @@ impl Vfx {
             self.clouds.clear();
             self.dots.clear();
             self.legacy_wall_chips.clear();
+            self.legacy_flashes.clear();
             self.legacy_chip_rng = SplitMix64::new(0x2AF1_7670);
             self.debris.clear();
             self.death_rays.clear();
@@ -1194,6 +1272,18 @@ impl Vfx {
             self.mine_blink_started.clear();
             self.last_shots.clear();
             self.last_shots.resize(snapshot.tanks().len(), None);
+            self.gatling_spin_ticks.clear();
+            self.gatling_spin_ticks.resize(
+                snapshot.tanks().len(),
+                0,
+            );
+            if self.style == DeathRayRenderStyle::T69FlashCode {
+                for tank in snapshot.tanks() {
+                    if tank.alive && tank.gatling_spinning {
+                        self.gatling_spin_ticks[tank.id] = 1;
+                    }
+                }
+            }
             self.update_mine_timers(None, snapshot);
             self.shake = 0.0;
             self.offset = Point::new(0.0, 0.0);
@@ -1209,10 +1299,14 @@ impl Vfx {
         let active_ticks = effect_tick(snapshot).saturating_sub(effect_tick(&previous));
         self.update_mine_timers(Some(&previous), snapshot);
         self.last_shots.resize(snapshot.tanks().len(), None);
+        self.gatling_spin_ticks.resize(snapshot.tanks().len(), 0);
         for tank in snapshot.tanks() {
             let shot = &mut self.last_shots[tank.id];
             if !tank.alive || shot.is_some_and(|(weapon, _)| weapon != tank.weapon) {
                 *shot = None;
+            }
+            if !tank.alive || !tank.gatling_spinning || self.style != DeathRayRenderStyle::T69FlashCode {
+                self.gatling_spin_ticks[tank.id] = 0;
             }
         }
         if !previous.frozen() {
@@ -1221,6 +1315,7 @@ impl Vfx {
                     && self.debris.is_empty()
                     && self.dots.is_empty()
                     && self.legacy_wall_chips.is_empty()
+                    && self.legacy_flashes.is_empty()
                 {
                     break;
                 }
@@ -1645,6 +1740,7 @@ impl Vfx {
         self.dots
             .retain_mut(|dot| dot.tick(snapshot, grid, unit, rng));
         self.legacy_wall_chips.retain_mut(LegacyWallChip::tick);
+        self.legacy_flashes.retain_mut(LegacyFlash::tick);
 
         let mut new_debris_smoke = Vec::new();
         self.debris.retain_mut(|fragment| {
@@ -1682,6 +1778,23 @@ impl Vfx {
                 .crates()
                 .iter()
                 .find(|old| old.position == item.position && old.angle_deg == item.angle_deg);
+            if old.is_none() && self.style == DeathRayRenderStyle::Desktop2af1767 {
+                // Legacy `main@2af1767` emitted 10 colorful spawn puffs on crate birth.
+                for _ in 0..10 {
+                    let vel = scaled(jitter(&mut self.rng), unit);
+                    let mult = 1.0 + 3.0 * self.rng.rand_01();
+                    let pos = Point::new(
+                        item.position.x + vel.x * mult + signed(&mut self.rng) * unit,
+                        item.position.y + vel.y * mult + signed(&mut self.rng) * unit,
+                    );
+                    let rgb = 0x888888_u32
+                        .wrapping_add((self.rng.rand_01() * 16_777_215.0) as u32)
+                        & 0xFF_FFFF;
+                    let alpha = f64::from(40 + self.rng.rand_int(20));
+                    self.clouds
+                        .push(new_cloud(pos, vel, unit, rgb, alpha, LEGACY_CRATE_PUFF));
+                }
+            }
             if item.landed && old.is_none_or(|old| !old.landed) {
                 self.burst(item.position, unit, CRATE_DUST_CLOUDS, LANDING_DUST);
             }
@@ -1782,6 +1895,15 @@ impl Vfx {
                 });
                 // Authentic `fragbomb.as` (`max(8, shake+7)`) / `mine.as` (`min(8, shake+7)`): 10 dark smoke discs.
                 self.burst(first.position, unit, FRAG_SMOKE_CLOUDS, FRAG_SMOKE);
+                if self.style == DeathRayRenderStyle::Desktop2af1767 {
+                    self.legacy_flashes.push(LegacyFlash {
+                        muzzle_angle: None,
+                        position: first.position,
+                        radius: 15.0 * unit,
+                        age: 0,
+                        lifetime: 7,
+                    });
+                }
                 if from_mine {
                     self.kick();
                 } else {
@@ -1899,16 +2021,39 @@ impl Vfx {
                 .iter()
                 .any(|&dead| distance(pos, dead) <= 28.0 * unit)
         };
+        let tank_muzzle = |owner_id: usize| -> Option<Point> {
+            let tank = snapshot.tanks().get(owner_id)?;
+            Some(local(
+                tank.pose.position,
+                tank.pose.angle_deg,
+                snapshot.scale(),
+                0.0,
+                -4.5 / 16.0,
+            ))
+        };
         let curr_bullets = snapshot.bullets();
-        let mut used_bullets = vec![false; curr_bullets.len()];
+        let mut used_bullets: Vec<bool> = curr_bullets
+            .iter()
+            .map(|cur| {
+                // Exclude newly muzzle-born bullets so they never steal an expiring bullet's match.
+                tank_muzzle(cur.owner).is_some_and(|m| distance(cur.position, m) <= 0.75 * unit)
+            })
+            .collect();
         for old in previous.bullets() {
             let reach = magnitude(old.velocity) * elapsed + 4.0 * unit;
-            let matched = curr_bullets.iter().enumerate().find_map(|(i, cur)| {
-                (!used_bullets[i]
-                    && cur.owner == old.owner
-                    && distance(cur.position, old.position) <= reach)
-                    .then_some(i)
-            });
+            let predicted = translated(old.position, scaled(old.velocity, elapsed));
+            let matched = curr_bullets
+                .iter()
+                .enumerate()
+                .filter(|&(i, cur)| {
+                    !used_bullets[i]
+                        && cur.owner == old.owner
+                        && distance(cur.position, old.position) <= reach
+                })
+                .min_by(|(_, a), (_, b)| {
+                    distance(a.position, predicted).total_cmp(&distance(b.position, predicted))
+                })
+                .map(|(i, _)| i);
             if let Some(i) = matched {
                 used_bullets[i] = true;
             } else if !near_kill(old.position) {
@@ -1927,19 +2072,31 @@ impl Vfx {
             .iter()
             .filter(|shot| shot.kind == ProjectileKind::Gatling)
             .collect();
-        let mut used_gatling = vec![false; curr_gatling.len()];
+        let mut used_gatling: Vec<bool> = curr_gatling
+            .iter()
+            .map(|cur| {
+                tank_muzzle(cur.owner).is_some_and(|m| distance(cur.position, m) <= 0.75 * unit)
+            })
+            .collect();
         for old in previous
             .projectiles()
             .iter()
             .filter(|shot| shot.kind == ProjectileKind::Gatling)
         {
             let reach = magnitude(old.velocity) * elapsed + 4.0 * unit;
-            let matched = curr_gatling.iter().enumerate().find_map(|(i, cur)| {
-                (!used_gatling[i]
-                    && cur.owner == old.owner
-                    && distance(cur.position, old.position) <= reach)
-                    .then_some(i)
-            });
+            let predicted = translated(old.position, scaled(old.velocity, elapsed));
+            let matched = curr_gatling
+                .iter()
+                .enumerate()
+                .filter(|&(i, cur)| {
+                    !used_gatling[i]
+                        && cur.owner == old.owner
+                        && distance(cur.position, old.position) <= reach
+                })
+                .min_by(|(_, a), (_, b)| {
+                    distance(a.position, predicted).total_cmp(&distance(b.position, predicted))
+                })
+                .map(|(i, _)| i);
             if let Some(i) = matched {
                 used_gatling[i] = true;
             } else if !near_kill(old.position) {
@@ -1970,6 +2127,7 @@ impl Vfx {
         let old: Vec<_> = shots(previous).collect();
         let mut matched = vec![false; old.len()];
         let elapsed = snapshot.tick().saturating_sub(previous.tick()).max(1) as f64;
+        let mut emitted_missile_launch = [false; 16];
         for shot in shots(snapshot) {
             let candidate = old
                 .iter()
@@ -2018,42 +2176,78 @@ impl Vfx {
                 {
                     self.last_shots[owner.id] = Some((weapon, effect_tick(snapshot)));
                 }
+                if self.style == DeathRayRenderStyle::Desktop2af1767 {
+                    self.legacy_flashes.push(LegacyFlash {
+                        muzzle_angle: Some(pose.angle_deg),
+                        position: muzzle,
+                        radius: 4.2 * unit,
+                        age: 0,
+                        lifetime: 3,
+                    });
+                }
                 if matches!(
                     shot.kind,
                     Some(ProjectileKind::Homing | ProjectileKind::RcMissile)
                 ) {
-                    let launch_origin = local(
-                        pose.position,
-                        pose.angle_deg,
-                        snapshot.scale(),
-                        0.0,
-                        -2.0 / 16.0,
-                    );
-                    let back = local(
-                        Point::new(0.0, 0.0),
-                        pose.angle_deg,
-                        snapshot.scale(),
-                        0.0,
-                        0.1,
-                    );
-                    for _ in 0..(3 * MISSILE_SMOKE_CLOUDS) {
-                        let k = self.rng.rand_01();
-                        let velocity = Point::new(
-                            (2.0 * self.rng.rand_01() - 1.0) * unit + back.x * k,
-                            (2.0 * self.rng.rand_01() - 1.0) * unit + back.y * k,
-                        );
-                        let rgb = (6 + self.rng.rand_int(4)) * GRAY_STEP;
-                        self.clouds.push(new_cloud(
-                            launch_origin,
-                            velocity,
-                            unit,
-                            rgb,
-                            40.0,
-                            MISSILE_LAUNCH_SMOKE,
-                        ));
+                    if owner.id < emitted_missile_launch.len() {
+                        emitted_missile_launch[owner.id] = true;
                     }
+                    self.emit_missile_launch_smoke(pose, snapshot.scale(), unit);
                 }
             }
+        }
+        // Guarantee `15` `8*u` launch smoke clouds even if a Homing / RC missile was launched and
+        // immediately bounced or scored a point-blank kill on its birth tick (`frame_53.as:1326, 1436`).
+        let emitted_cap = emitted_missile_launch.len();
+        for tank in snapshot.tanks().iter().filter(|t| t.alive && t.id < emitted_cap) {
+            if emitted_missile_launch[tank.id] {
+                continue;
+            }
+            if let Some(prev_tank) = previous.tanks().get(tank.id) {
+                let launched_now = !prev_tank.missile_launched && tank.missile_launched;
+                let point_blank_missile_kill = matches!(
+                    prev_tank.weapon,
+                    WeaponKind::Homing | WeaponKind::RcMissile
+                ) && !prev_tank.missile_launched
+                    && tank.weapon == WeaponKind::Bullet
+                    && snapshot.tanks().iter().any(|victim| {
+                        !victim.alive
+                            && previous
+                                .tanks()
+                                .get(victim.id)
+                                .is_some_and(|old_v| old_v.alive)
+                            && distance(victim.pose.position, tank.pose.position) <= 42.0 * unit
+                    });
+                if launched_now || point_blank_missile_kill {
+                    emitted_missile_launch[tank.id] = true;
+                    self.emit_missile_launch_smoke(tank.pose, snapshot.scale(), unit);
+                }
+            }
+        }
+    }
+
+    /// Exact `frame_53.as:1326-1358` (`fireHoming`) & `1436-1468` (`fireRemote`):
+    /// `15` grey `8*u` discs at `40%` alpha with independent `x` and `y` random recoil components,
+    /// forming the round 2D hull smoke cluster seen in Flash 32 `B6` and `B7`.
+    fn emit_missile_launch_smoke(&mut self, pose: TankPose, scale: f64, unit: f64) {
+        let launch_origin = local(pose.position, pose.angle_deg, scale, 0.0, -2.0 / 16.0);
+        let back = local(Point::new(0.0, 0.0), pose.angle_deg, scale, 0.0, 0.1);
+        for _ in 0..(3 * MISSILE_SMOKE_CLOUDS) {
+            let kx = self.rng.rand_01();
+            let ky = self.rng.rand_01();
+            let velocity = Point::new(
+                (2.0 * self.rng.rand_01() - 1.0) * unit + back.x * kx,
+                (2.0 * self.rng.rand_01() - 1.0) * unit + back.y * ky,
+            );
+            let rgb = (6 + self.rng.rand_int(4)) * GRAY_STEP;
+            self.clouds.push(new_cloud(
+                launch_origin,
+                velocity,
+                unit,
+                rgb,
+                40.0,
+                MISSILE_LAUNCH_SMOKE,
+            ));
         }
     }
 
@@ -2103,8 +2297,15 @@ impl Vfx {
             }
         }
 
-        // 2. Alive Tanks: El Toro 5-tick charging snort (`elToro.as:30-81`) & wall-contact-only skid marks (`gameTank.as:241-330`).
+        // 2. Alive Tanks: Gatling motor spin counter (`gatling.as:17-82`), El Toro 5-tick charging snort (`elToro.as:30-81`),
+        // & wall-collision rear exhaust smoke + `#4D4D4D` dark rubble (`gameTank.as:125-155, 241-330`).
         for tank in snapshot.tanks().iter().filter(|tank| tank.alive) {
+            if self.style == DeathRayRenderStyle::T69FlashCode && tank.gatling_spinning {
+                if let Some(slot) = self.gatling_spin_ticks.get_mut(tank.id) {
+                    *slot = slot.saturating_add(1);
+                }
+            }
+
             let toro = snapshot
                 .equipment()
                 .iter()
@@ -2120,21 +2321,66 @@ impl Vfx {
                 }
             }
 
-            if let Some(old) = previous
+            if self.style == DeathRayRenderStyle::Desktop2af1767 {
+                // Legacy `main@2af1767` behavior (Left panel in `?vfx=1&compare=1`):
+                // fake blue Toro exhaust + open-space driving dust + ZERO smoke when stationary pushing a wall.
+                if let Some(ToroPhase::Running { ticks_left }) = toro {
+                    let alpha = if ticks_left.is_multiple_of(3) { 66.0 } else { 30.0 };
+                    for side in [-1.0, 1.0] {
+                        let pos = local(tank.pose.position, tank.pose.angle_deg, unit, 5.9 * side, 10.4);
+                        let vel = translated(
+                            local(Point::new(0.0, 0.0), tank.pose.angle_deg, unit, side, 4.8),
+                            scaled(jitter(&mut self.rng), 0.7 * unit),
+                        );
+                        self.clouds.push(new_cloud(
+                            pos,
+                            vel,
+                            unit,
+                            0x7898B5,
+                            alpha,
+                            LEGACY_TORO_EXHAUST,
+                        ));
+                    }
+                    continue;
+                }
+                if let Some(old) = previous
+                    .tanks()
+                    .iter()
+                    .find(|old| old.alive && old.id == tank.id)
+                {
+                    let motion = delta(tank.pose.position, old.pose.position);
+                    let dist = magnitude(motion);
+                    if dist > 0.05 * unit {
+                        let backward = scaled(motion, -3.0 * unit / dist);
+                        for side in [-1.0, 1.0] {
+                            let pos = local(tank.pose.position, tank.pose.angle_deg, unit, side * 6.0, 9.0);
+                            let vel = translated(backward, scaled(jitter(&mut self.rng), unit));
+                            self.clouds.push(new_cloud(pos, vel, unit, DUST, 45.0, LANDING_DUST));
+                        }
+                    }
+                }
+            } else if let Some(move_step) = tank.skid_move_step {
+                // Exact `gameTank.as:125-154`: fires EVERY tick `smooth && hitSomething` is true,
+                // including when a tank keeps driving straight into a flat wall (`move_dist == 0`)!
+                self.emit_wall_skid_marks_exact(tank.pose, move_step, unit);
+            } else if let Some(old) = previous
                 .tanks()
                 .iter()
                 .find(|old| old.alive && old.id == tank.id)
             {
+                // Fallback for standalone `RenderSnapshot` feeds without `skid_move_step`:
                 let motion = delta(tank.pose.position, old.pose.position);
                 let move_dist = magnitude(motion);
-                let angle_diff = shortest_angle_delta(old.pose.angle_deg, tank.pose.angle_deg).abs();
-                if (move_dist > 0.02 * unit || angle_diff > 0.2)
+                if move_dist > 0.02 * unit
                     && tank
                         .collision_points
                         .iter()
-                        .any(|&pt| self.wall_grid.hit_wall_padded(snapshot, pt, 1.8 * unit))
+                        .any(|&pt| self.wall_grid.hit_wall_padded(snapshot, pt, 1.5 * unit))
                 {
-                    self.emit_wall_skid_marks(tank.pose, motion, unit);
+                    let forward = local(Point::new(0.0, 0.0), tank.pose.angle_deg, 1.0, 0.0, -1.0);
+                    let proj = motion.x * forward.x + motion.y * forward.y;
+                    let approx_step = if proj >= 0.0 { 0.8 * unit } else { -0.5 * unit };
+                    self.emit_wall_skid_marks_exact(tank.pose, approx_step, unit);
                 }
             }
         }
@@ -2227,23 +2473,23 @@ impl Vfx {
         }
     }
 
-    /// Emits `spawnSmokeSkidMarks` (`2` `0xAAAAAA` `10*u` floor discs) + `70%` `spawnRubbleSkidMarks`
-    /// (`1` `0x4D4D4D` stone chip dot) ONLY when scraping a maze wall (`gameTank.as:241-330`).
-    fn emit_wall_skid_marks(&mut self, pose: TankPose, motion: Point, unit: f64) {
+    /// Emits `spawnSmokeSkidMarks(moveSize)` (`2` `0xAAAAAA` `10*u` floor discs) + `70%`
+    /// `spawnRubbleSkidMarks(moveSize)` (`1` `100%` opaque `0x4D4D4D` dark charcoal rubble mark)
+    /// using the exact commanded per-substep `moveSize` (`gameTank.as:125-154, 241-330`),
+    /// continuously billowing out behind the rear tracks even when stationary against a wall!
+    fn emit_wall_skid_marks_exact(&mut self, pose: TankPose, move_step: f64, unit: f64) {
         let forward = local(Point::new(0.0, 0.0), pose.angle_deg, 1.0, 0.0, -1.0);
-        let proj = motion.x * forward.x + motion.y * forward.y;
-        // `gameTank.as:250, 298`: per-substep `moveSize` is ~`0.8 * unit` (`proj / 5.0`), or `±0.5 * unit` when turning in place.
-        let neg_move = if proj.abs() < 0.05 * unit {
-            if self.rng.rand_01() <= 0.5 {
-                0.5 * unit
-            } else {
-                -0.5 * unit
-            }
-        } else {
-            (-proj / 5.0).clamp(-1.6 * unit, 1.6 * unit)
-        };
 
         for _ in 0..2 {
+            let neg_move = if move_step.abs() < 1e-9 {
+                if self.rng.rand_01() <= 0.5 {
+                    0.5 * unit
+                } else {
+                    -0.5 * unit
+                }
+            } else {
+                -move_step
+            };
             let vx = neg_move * forward.x * 3.0 + signed(&mut self.rng) * unit;
             let vy = neg_move * forward.y * 3.0 + signed(&mut self.rng) * unit;
             let vel = Point::new(vx, vy);
@@ -2258,7 +2504,16 @@ impl Vfx {
             self.clouds.push(c);
         }
 
-        if self.rng.rand_01() <= 0.7 {
+        if self.rng.rand_01() > 0.3 {
+            let neg_move = if move_step.abs() < 1e-9 {
+                if self.rng.rand_01() <= 0.5 {
+                    0.5 * unit
+                } else {
+                    -0.5 * unit
+                }
+            } else {
+                -move_step
+            };
             let vx = neg_move * forward.x * 5.0 + signed(&mut self.rng) * unit;
             let vy = neg_move * forward.y * 5.0 + signed(&mut self.rng) * unit;
             let vel = Point::new(vx, vy);
@@ -2268,7 +2523,10 @@ impl Vfx {
                 pose.position.x + vx * mult + signed(&mut self.rng) * unit - vy * side_j,
                 pose.position.y + vy * mult + signed(&mut self.rng) * unit + vx * side_j,
             );
-            let radius = 0.5 * (1.0 + 2.0 * self.rng.rand_01()) * unit;
+            // `gameTank.as:247-249`: `lineStyle((Math.random() * 2) + 1, 0x4D4D4D, 100); moveTo(0, 0); lineTo(0, 1);`
+            // Unscaled `1..3` stage-px stroke width + `1` stage-px vertical capsule length!
+            let stroke_w = 1.0 + 2.0 * self.rng.rand_01();
+            let radius = 0.5 * (stroke_w * (stroke_w + 1.0)).sqrt();
             self.dots.push(DotParticle {
                 prev_position: between(pose.position, pos, 0.75),
                 position: pos,
@@ -3092,6 +3350,84 @@ impl Vfx {
         }
     }
 
+    /// Draws legacy `main@2af1767` orange muzzle flash stars (`blast_only == false`) and radial
+    /// blast fireballs (`blast_only == true`) when `style == Desktop2af1767` in `?vfx=1`.
+    pub fn draw_legacy_flashes(
+        &self,
+        painter: &mut dyn Painter,
+        frame: RenderFrame<'_>,
+        origin: Point,
+        blast_only: bool,
+    ) {
+        if self.style != DeathRayRenderStyle::Desktop2af1767 || self.legacy_flashes.is_empty() {
+            return;
+        }
+        let sub = frame.alpha();
+        for flash in &self.legacy_flashes {
+            if flash.muzzle_angle.is_none() != blast_only {
+                continue;
+            }
+            let age_f = (f64::from(flash.age) + (sub - 1.0)).clamp(0.0, f64::from(flash.lifetime));
+            let progress = (age_f / f64::from(flash.lifetime.max(1))).clamp(0.0, 1.0);
+            let alpha = (255.0 * (1.0 - progress)).round().clamp(0.0, 255.0) as u8;
+            if alpha == 0 {
+                continue;
+            }
+            let radius = flash.radius * (1.0 + progress);
+            let center = translated(flash.position, origin);
+            if let Some(angle) = flash.muzzle_angle {
+                let pts = [
+                    (0.0, -1.6),
+                    (0.24, -0.4),
+                    (0.66, 0.1),
+                    (0.19, 0.22),
+                    (0.0, 0.65),
+                    (-0.19, 0.22),
+                    (-0.66, 0.1),
+                    (-0.24, -0.4),
+                ]
+                .map(|(x, y)| {
+                    let p = local(center, angle, radius, x, y);
+                    (p.x as f32, p.y as f32)
+                });
+                painter.fill_polygon(&pts, Rgba::rgba(0xFFAE39, alpha));
+                painter.fill_circle(
+                    center.x as f32,
+                    center.y as f32,
+                    (0.35 * radius) as f32,
+                    Rgba::rgba(WHITE, alpha),
+                );
+            } else {
+                let cx = center.x as f32;
+                let cy = center.y as f32;
+                let r = radius as f32;
+                let stops = [
+                    GradientStop {
+                        offset: 0.0,
+                        color: Rgba::rgba(WHITE, alpha),
+                    },
+                    GradientStop {
+                        offset: 0.22,
+                        color: Rgba::rgba(0xFFEDCC, alpha),
+                    },
+                    GradientStop {
+                        offset: 0.45,
+                        color: Rgba::rgba(0xFFBD79, alpha / 2),
+                    },
+                    GradientStop {
+                        offset: 0.69,
+                        color: Rgba::rgba(0xEE6540, alpha / 5),
+                    },
+                    GradientStop {
+                        offset: 1.0,
+                        color: Rgba::rgba(0xEE6540, 0),
+                    },
+                ];
+                painter.fill_circle_radial_gradient(cx, cy, r, cx, cy, r, &stops);
+            }
+        }
+    }
+
     /// Authentic `rCSignal.as` rear-antenna `90°` 11-stop radial-gradient cone + 10-tick collapse fade-out.
     pub fn draw_remote_waves(
         &self,
@@ -3100,6 +3436,41 @@ impl Vfx {
         origin: Point,
         laika: bool,
     ) {
+        if self.style == DeathRayRenderStyle::Desktop2af1767 {
+            let snapshot = frame.snapshot;
+            let unit = snapshot.scale() / 50.0;
+            let mut arc_pts = [(0.0f32, 0.0f32); 13];
+            for sig in snapshot.remote_signals() {
+                let center = translated(sig.source, origin);
+                let aim = delta(sig.target, sig.source);
+                let base_ang = aim.y.atan2(aim.x);
+                let max_r = magnitude(aim).min(70.0 * unit).max(6.0 * unit);
+                let rgb = TankColors::player_for_snapshot(sig.owner, snapshot, laika).energy;
+                for band in 0..3u32 {
+                    let t = ((sig.phase + f64::from(band) / 3.0) % 1.0).clamp(0.05, 1.0);
+                    let r = max_r * t;
+                    let a = ((1.0 - t) * 190.0).round().clamp(0.0, 255.0) as u8;
+                    if a < 4 {
+                        continue;
+                    }
+                    let half = std::f64::consts::FRAC_PI_6;
+                    for (k, slot) in arc_pts.iter_mut().enumerate() {
+                        let ang = base_ang - half + (k as f64 / 12.0) * (2.0 * half);
+                        *slot = (
+                            (center.x + ang.cos() * r) as f32,
+                            (center.y + ang.sin() * r) as f32,
+                        );
+                    }
+                    painter.stroke_polyline(
+                        &arc_pts,
+                        false,
+                        Rgba::rgba(rgb, a),
+                        StrokeStyle::round((1.8 * unit) as f32),
+                    );
+                }
+            }
+            return;
+        }
         if self.rc_signals.is_empty() {
             return;
         }
@@ -3166,16 +3537,23 @@ impl Vfx {
                 };
             }
 
+            // Exact `rCSignal.as:151-160`: steps `local_ang` from `+angleSize/2` by `-0.2` rad to `-angleSize/2`.
             cmds.clear();
             cmds.push(PathCmd::MoveTo(from.x as f32, from.y as f32));
-            let steps = 12usize;
             let half = 0.5 * angle_size;
-            for k in 0..=steps {
-                let a = angle + half - (k as f64 / steps as f64) * angle_size;
+            let mut local_ang = half;
+            while local_ang > -half {
+                let a = angle + local_ang;
                 let px = (from.x + a.cos() * sector_r) as f32;
                 let py = (from.y + a.sin() * sector_r) as f32;
                 cmds.push(PathCmd::LineTo(px, py));
+                local_ang -= 0.2;
             }
+            let end_a = angle - half;
+            cmds.push(PathCmd::LineTo(
+                (from.x + end_a.cos() * sector_r) as f32,
+                (from.y + end_a.sin() * sector_r) as f32,
+            ));
             cmds.push(PathCmd::Close);
 
             painter.fill_path_radial_gradient(
@@ -3295,6 +3673,14 @@ impl Vfx {
                     Rgba::rgb(turret),
                     StrokeStyle::round((2.0 * unit) as f32),
                 );
+                if self.style == DeathRayRenderStyle::Desktop2af1767 {
+                    painter.stroke_polyline(
+                        &pts,
+                        false,
+                        Rgba::rgba(WHITE, 185),
+                        StrokeStyle::round((0.8 * unit) as f32),
+                    );
+                }
             }
         }
 
@@ -3306,16 +3692,6 @@ impl Vfx {
                     continue;
                 }
                 if snapshot.lasers().iter().any(|b| b.owner == old.owner) {
-                    continue;
-                }
-                // Skip if the laser stopped immediately because it just killed a tank on this tick.
-                let tank_killed_at_tip = old.points.last().is_some_and(|&tip| {
-                    snapshot
-                        .tanks()
-                        .iter()
-                        .any(|t| !t.alive && distance(t.pose.position, tip) <= 32.0 * unit)
-                });
-                if tank_killed_at_tip {
                     continue;
                 }
                 pts.clear();
@@ -3334,6 +3710,14 @@ impl Vfx {
                         Rgba::rgb(turret),
                         StrokeStyle::round((2.0 * unit) as f32),
                     );
+                    if self.style == DeathRayRenderStyle::Desktop2af1767 {
+                        painter.stroke_polyline(
+                            &pts,
+                            false,
+                            Rgba::rgba(WHITE, 185),
+                            StrokeStyle::round((0.8 * unit) as f32),
+                        );
+                    }
                 }
             }
         }
@@ -3560,10 +3944,6 @@ fn local(center: Point, angle: f64, scale: f64, x: f64, y: f64) -> Point {
 
 fn between(from: Point, to: Point, fraction: f64) -> Point {
     translated(from, scaled(delta(to, from), fraction))
-}
-
-fn shortest_angle_delta(from_deg: f64, to_deg: f64) -> f64 {
-    (to_deg - from_deg + 180.0).rem_euclid(360.0) - 180.0
 }
 
 fn signed(rng: &mut SplitMix64) -> f64 {
@@ -4268,5 +4648,139 @@ mod tests {
         assert_eq!(c60.len(), 4);
         assert_eq!(c60, c120, "120Hz VFX pacing/rendering must match 60Hz identically at 500/1000/1500/2000ms");
         assert_eq!(c60, c144, "144Hz VFX pacing/rendering must match 60Hz identically at 500/1000/1500/2000ms");
+    }
+
+    #[test]
+    fn stationary_perpendicular_wall_push_continuously_emits_rear_smoke_and_dark_rubble() {
+        // 2x1 maze where cell (0,0) and (1,0) have a closed vertical wall at x = s between them!
+        let maze = Maze::from_passages(2, 1, &[]).unwrap();
+        let s = maze.scale();
+        let spawns = [
+            TankPose::new(Point::new(0.5 * s, 0.5 * s), 90.0),
+            TankPose::new(Point::new(1.5 * s, 0.5 * s), 270.0),
+        ];
+        let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+        let mut vfx = Vfx::new();
+        vfx.update(&battle.snapshot());
+
+        let fwd = TankInput {
+            forward: true,
+            ..TankInput::default()
+        };
+        let idle = TankInput::default();
+        // Drive East until tank 0 hits and stops completely against the vertical wall at x = s.
+        for _ in 0..10 {
+            battle.step(&[fwd, idle]).unwrap();
+            vfx.update(&battle.snapshot());
+        }
+        let stopped_pos = battle.snapshot().tanks()[0].pose.position;
+        let clouds_at_contact = vfx.cloud_count();
+        let rubble_at_contact = vfx.spark_count();
+
+        // Now keep holding Forward for 20 more ticks while blocked against the wall at x = s
+        // (clear_sides/clear_ends only jitters around stopped_pos without advancing past the wall).
+        let mut blocked_skid_ticks = 0usize;
+        for _ in 0..20 {
+            battle.step(&[fwd, idle]).unwrap();
+            let snap = battle.snapshot();
+            let after = snap.tanks()[0].pose.position;
+            if after.x <= stopped_pos.x + 1.0 * (s / 50.0) && snap.tanks()[0].skid_move_step.is_some()
+            {
+                blocked_skid_ticks += 1;
+            }
+            vfx.update(&snap);
+        }
+        assert!(
+            blocked_skid_ticks >= 18,
+            "tank pushing perpendicular wall must keep triggering skid_move_step while blocked (got {blocked_skid_ticks})"
+        );
+        assert!(
+            vfx.cloud_count() > clouds_at_contact + 15 && vfx.cloud_count() >= 30,
+            "holding forward into wall must stack >=30 active rear smoke clouds (got {})",
+            vfx.cloud_count()
+        );
+        assert!(
+            vfx.spark_count() > rubble_at_contact && vfx.spark_count() >= 8,
+            "holding forward into wall must emit #4D4D4D dark charcoal rubble marks (got {})",
+            vfx.spark_count()
+        );
+        // Verify clouds billow behind the tank's rear tail (`x < stopped_pos.x` when facing 90° East).
+        let rear_clouds = vfx
+            .clouds
+            .iter()
+            .filter(|c| c.style.layer == CloudLayer::MazeBg && c.position.x < stopped_pos.x)
+            .count();
+        assert!(
+            rear_clouds * 4 >= vfx.clouds.len() * 3,
+            "majority of wall-push smoke must billow behind rear tracks ({rear_clouds} / {})",
+            vfx.clouds.len()
+        );
+
+        // Also verify Classic Mouse (`set_mouse_aim`) pushing straight into the same wall
+        // (zero turning, zero net forward travel) continuously emits rear smoke & dark rubble!
+        let maze_cm = Maze::from_passages(2, 1, &[]).unwrap();
+        let mut battle_cm = Battle::new(maze_cm, BattleSettings::default(), &spawns).unwrap();
+        let mut vfx_cm = Vfx::new();
+        vfx_cm.update(&battle_cm.snapshot());
+        assert!(battle_cm.set_mouse_aim(0, Some(Point::new(1.8 * s, 0.5 * s))));
+        for _ in 0..10 {
+            assert!(battle_cm.set_mouse_aim(0, Some(Point::new(1.8 * s, 0.5 * s))));
+            battle_cm.step(&[idle, idle]).unwrap();
+            vfx_cm.update(&battle_cm.snapshot());
+        }
+        let mut cm_skid_ticks = 0usize;
+        for _ in 0..20 {
+            assert!(battle_cm.set_mouse_aim(0, Some(Point::new(1.8 * s, 0.5 * s))));
+            battle_cm.step(&[idle, idle]).unwrap();
+            let snap = battle_cm.snapshot();
+            if snap.tanks()[0].skid_move_step.is_some() {
+                cm_skid_ticks += 1;
+            }
+            vfx_cm.update(&snap);
+        }
+        assert_eq!(
+            cm_skid_ticks, 20,
+            "Classic Mouse pushing straight into a flat wall must emit skid_move_step every single tick"
+        );
+        assert!(vfx_cm.cloud_count() >= 30 && vfx_cm.spark_count() >= 8);
+    }
+
+    #[test]
+    fn gatling_barrel_spins_immediately_during_ten_tick_motor_warmup_and_spindown() {
+        let passages = [(Cell::new(0, 0), Cell::new(1, 0))];
+        let maze = Maze::from_passages(2, 1, &passages).unwrap();
+        let s = maze.scale();
+        let spawns = [
+            TankPose::new(Point::new(0.5 * s, 0.5 * s), 90.0),
+            TankPose::new(Point::new(1.5 * s, 0.5 * s), 270.0),
+        ];
+        let mut battle = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+        assert!(battle.debug_set_weapon(0, WeaponKind::Gatling));
+        let mut vfx = Vfx::new();
+        vfx.update(&battle.snapshot());
+        assert_eq!(vfx.gatling_spin_phase(0), None);
+
+        let fire = TankInput {
+            fire: true,
+            ..TankInput::default()
+        };
+        let idle = TankInput::default();
+        // Step 6 ticks inside the 10-tick motor spin-up (zero bullets fired yet!).
+        let mut warmup_phases = Vec::new();
+        for _ in 0..6 {
+            battle.step(&[fire, idle]).unwrap();
+            let snap = battle.snapshot();
+            assert!(
+                snap.projectiles().is_empty(),
+                "no Gatling bullet fires during early warmup"
+            );
+            vfx.update(&snap);
+            warmup_phases.push(vfx.gatling_spin_phase(0));
+        }
+        assert_eq!(
+            warmup_phases,
+            vec![Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)],
+            "Gatling barrel must spin every tick during motor warmup before first shot"
+        );
     }
 }

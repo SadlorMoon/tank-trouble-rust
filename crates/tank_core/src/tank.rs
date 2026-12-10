@@ -384,6 +384,15 @@ impl TankTransform {
 /// 坦克 ID 是其在对战出生列表中的固定索引。
 pub type TankId = usize;
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TransientSkidStep(pub(crate) Option<f64>);
+
+impl PartialEq for TransientSkidStep {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tank {
     id: TankId,
@@ -397,6 +406,7 @@ pub struct Tank {
     pub(crate) missile_launched: bool,
     pub(crate) alive: bool,
     pub(crate) trigger_pressed: bool,
+    pub(crate) last_skid_step: TransientSkidStep,
 }
 
 impl Tank {
@@ -415,6 +425,7 @@ impl Tank {
             missile_launched: false,
             alive: true,
             trigger_pressed: false,
+            last_skid_step: TransientSkidStep(None),
         }
     }
 
@@ -452,6 +463,7 @@ impl Tank {
             missile_launched,
             alive,
             trigger_pressed,
+            last_skid_step: _,
         } = self;
         w.write_u8(*id as u8);
         w.write_f64(*scale);
@@ -488,6 +500,7 @@ impl Tank {
             missile_launched,
             alive,
             trigger_pressed,
+            last_skid_step: TransientSkidStep(None),
         })
     }
 
@@ -924,6 +937,7 @@ impl Tank {
                     self.prevent_corner_stick(&walls, reverse);
                 }
                 effects.record(self, move_step);
+                self.last_skid_step = TransientSkidStep(Some(move_step));
             }
         }
 

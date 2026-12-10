@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录（p2）
 
 > 对话 ID：`6cb9daeb-737e-4690-8066-ec796cfd7be8`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399_p2.jsonl`（共 3113 条步骤事件）
-> 完整无截断渲染：35 轮用户输入，161 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399_p2.jsonl`（共 3421 条步骤事件）
+> 完整无截断渲染：36 轮用户输入，170 条助手回复
 > 历史 Part 1 归档：`docs/CONVERSATION_PURE_4399.md`（`229e06ff`，只读封存）
 
 ---
@@ -1442,3 +1442,54 @@ Chrome 网页画布画面核验与 `1366×768` 新旧并排对比视频（含 `1
 ### Assistant #161 (2026-12-10T15:53:45Z)
 
 全仓 319 项单测与 WASM 构建已全部通过，正在 Chrome 中逐帧抓取三格蓄力截图、录制对比短视频并运行 `e2e_smoke.py`。
+
+### Assistant #162 (2026-12-10T15:55:47Z)
+
+### 改了什么
+1. 只读查明 `cue-lan` 上 `<USER_HOME>\Desktop\tank` 的启动器实际在 `CentBrowserPortable` 中运行原版 Flash `.swf`（对应展台右侧画法，全程 0 字节改动）；按你的决定将死光与护盾默认均保留右侧原版 Flash 画法（[vfx.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/vfx.rs)）。
+2. 修复死光扣扳机首拍提前跳帧的 1 拍偏移并补齐 `--no-skin` 三格渐亮（[tank.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/render/tank.rs)），同时在 `?vfx=1` 每段开火前补 20 拍未充能静置帧，使车头“0 格 → 第 1 条 → 第 2 条 → 第 3 条 → 射出死光”完整显现（[vfx_showcase.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/vfx_showcase.rs)）。
+3. 消除原版无限角速鼠标在 60/120/144Hz 下的 `40~80ms` 炮管角度插值拖尾并将按钮文案改清为 `鼠标:原版` / `鼠标:限速`（[interpolate.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/interpolate.rs)、[mouse.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/mouse.rs)）；手机虚拟摇杆默认切为同通道无限角速 `原版瞬转(无限角速)`（内圈 360° 原地瞬转、外圈瞬转+全速前进、遥控导弹 360° 瞬时制导，[touch.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/touch.rs)、[session.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/session.rs)）。
+
+### 测了什么和没测什么
+- **已测**：`RUSTFLAGS="-D warnings" cargo test --workspace --all-targets -- --test-threads=2` **319 项单测全过（0 警告）**；重编 `web/pkg/tank_web_bg.wasm`；`py -3 tools/e2e_smoke.py` 全过；在 Chrome 逐拍截图核验右侧车头 `0 → 1 → 2 → 3` 条依次亮起，并重录含 `1.0x` 与 `0.25x` 慢放的对比短视频 [t6_10_death_ray_compare.webm](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/logs/vfx_showcase/t6_10_death_ray_compare.webm)（归档副本 [t6_10_death_ray_compare.webm](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/t6_10_death_ray_compare.webm)），更新 [ROADMAP.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/ROADMAP.md#L673-L678) 并推送 `main@0403cd2`。
+- **没测**：你本人的实机鼠标跟手度与手机真机触屏摇杆手感。
+  - **验证方法**：本地服务已在后台运行——刷新 `http://127.0.0.1:18080/?vfx=1`（或 `http://127.0.0.1:18080/?vfx=1&compare=1`）查看死光车头三条依次亮起；打开 `http://127.0.0.1:18080/` 确认右侧栏切到 **`鼠标:原版`** 试鼠标瞬转手感；手机浏览器打开局域网 `:18080` 试默认虚拟摇杆。
+
+### 需要拍板的事
+目前死光保持原版物理的 `15` 拍（`0.60s`，每条约 `0.20s`）蓄力时长而未动 `tank_core` 规则哈希；你刷新看 `http://127.0.0.1:18080/?vfx=1` 的车头三格依次充能与 `鼠标:原版` 手感后，这个 `0.60s` 蓄力节奏可直接定稿，还是希望作为 `DECISIONS.md` 有意偏差加长蓄力时间？
+
+## User #36 (2026-12-10T16:07:12Z)
+
+保持原版物理的 15 拍直接定稿，目前这个死光和护盾我很满意了，其他的特效也要按照这个流程重新对齐，特别是我发现坦克一直撞墙车尾地上的黑烟特效和原版对比一点都不明显，其他道具也肯定有偏差，继续对齐
+
+### Assistant #163 (2026-12-10T16:32:59Z)
+
+正在运行全工作区单测（`RUSTFLAGS="-D warnings"`），跑完立即编译 WASM 并在 Chrome 逐舞台抓帧核验与录制对比视频。
+
+### Assistant #164 (2026-12-10T16:39:43Z)
+
+已修正撞墙尾烟双模式（键盘与经典鼠标直顶平墙）单测断言及 7/8/0 号展台靶车坐标，正在重跑 `tank_client` 单测验证。
+
+### Assistant #165 (2026-12-10T16:41:16Z)
+
+`tank_client` 全部 85 项单测已通过，正在完成全工作区回归测试、`tank_web` WASM 重编与 `e2e_smoke.py` 冒烟校验。
+
+### Assistant #166 (2026-12-10T16:41:39Z)
+
+已完成 10 舞台 `?vfx=1` 参数接入、全工作区单测（`RUSTFLAGS="-D warnings"` 0 警告）、Release WASM 重编及 `e2e_smoke.py` 冒烟验证。接下来在真实 Chrome Canvas 2D 中逐舞台抓帧自查并录制左右并排对比视频（含 `0.25x` 慢放）。
+
+### Assistant #167 (2026-12-10T16:42:00Z)
+
+Chrome 展台逐舞台抓帧与双对比短视频录制已启动，等待录制结束。
+
+### Assistant #168 (2026-12-10T16:48:37Z)
+
+自查首轮 Chrome 截图后，修正了 4 处展台细节（3 号舞台红车改用经典鼠标直顶平墙展示“旧画法零尾烟 vs 原版持续尾烟+深灰碎石”反差、4 号激光与 8 号遥控弹精确命中绿车、6 号加特林扩至 9×2 大厅避免流弹误伤发射车），85 项单测已过，正在重编 WASM 后复抓核验。
+
+### Assistant #169 (2026-12-10T16:49:12Z)
+
+WASM 重编完成，正在用 Chrome 重新抓取 4 个修正舞台的截图并更新两段 60fps VP9 左右对比视频。
+
+### Assistant #170 (2026-12-10T16:51:51Z)
+
+已完成全部 8 个新增特效舞台的 Chrome Canvas 2D 抓帧核验与两段 60fps VP9 左右对比视频（含 `1.0x` 与 `0.25x` 慢放）录制。接下来更新 `docs/ROADMAP.md`、同步 Part 2 会话日志并推送 `main`。

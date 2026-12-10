@@ -447,7 +447,7 @@
 
 **用户要做的**：T6.4（手机试玩）和 T6.7（全设备试玩）还等用户亲自玩。
 
-### T6.10 特效：先回到旧桌面端底子 + 特效展台（进行中：用户已选保留右侧原版 Flash 画法，补修死光车头三格依次充能与经典鼠标/触屏无限角速，待用户实测点头）
+### T6.10 特效：先回到旧桌面端底子 + 特效展台（进行中：1 死光[15拍原版物理]与 2 护盾用户已点头定稿；已扩充 3..9/0 共 8 个剩余特效舞台并修补撞墙车尾浓烟与深灰碎石等偏差，待用户逐项审看点头）
 
 **背景**：T6.9（猫猫自行加做）按原版代码重画了全部特效。用户看后指出护盾地面的六边形原版根本没有。修掉之后，死光和护盾在 Chrome 里动起来还是不如旧桌面端（`main@2af1767` 的 `crates/tank_debug_app/src/render/vfx.rs`）。
 
@@ -676,6 +676,21 @@
     - **死光车头三格依次蓄力修正（未改动 `tank_core` `DEATHRAYWARMUPTIME = 15` 与黄金哈希）**：修复 `crates/tank_client/src/render/tank.rs` 中 `turret_variant` 在扣扳机首拍（`warmup_left == 15`）提前跳到 `fire_01` 的 1 拍偏移，并补齐 `--no-skin` 矢量炮管的三格渐进亮起；同时给 `vfx_showcase.rs` 死光循环每段开头补上 `20` 拍（`0.80s`）待发静置帧（原先第 1 拍立即开火且左侧旧蓄力球遮住车头，导致肉眼看不到未充能 0 格与三格递进）。已重新在 Chrome 录制含 `1.0x` 与 `0.25x` 慢放的左右对比短视频并更新至 `tank-trouble-rust/logs/vfx_showcase/t6_10_death_ray_compare.webm`（会话副本 `C:/Users/Cue/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/t6_10_death_ray_compare.webm`），待用户确认 `15` 拍（`0.60s`）三格蓄力节奏是否合适。
     - **原版 4399 无限角速度鼠标丝滑度修复**：定位此前经典鼠标“不如原版 25 帧丝滑”的原因：① `RenderFrame::tank_pose` 把坦克朝向角也做了 `40ms` 线性角度插值（叠加等待下一逻辑拍的 `0~40ms`，造成炮管落后实时准星 `40~80ms` 的橡皮筋拖拽感）；② `MouseMode::New` 旧文案写作“4399新版智能”（实为原版 `B12` 限速 `10°/帧` 的公平限速模式）。现已为真人本地经典瞄准补充 `RenderFrame::with_instant_aim`（在存活且未锁控时以 `60/120/144Hz` 屏幕刷新率 0 延迟跟随准星朝向，同时保持 `(x, y)` 位移平滑插值），并将文案明确为 `4399原版(无限角速)`（底栏/侧栏 `鼠标:原版`）与 `公平限速(限10°/帧)`（`鼠标:限速`）。
     - **手机触屏虚拟摇杆提供同等无限角速灵活度**：`TouchConfig` 新增并默认启用 `JoystickMode::ClassicMouse`（`原版瞬转(无限角速)`，保留原 `Smart` / `Heading` 可在设置中切换），直接复用真人专属 `MouseAimInput(mode=1)` 无限角速通道覆盖本地单机、联机 `Human` 席位与回放 `G` 残局接管——摇杆内圈（`0.14..0.36`）原地 `360°` 瞬时指哪转哪，推至外圈（`>= 0.36`）`360°` 瞬转并全速前进，遥控导弹升空期间摇杆 `360°` 瞬时制导；AI / Bot 席位仍严格保持纯 5 键输入与零协议改动。
+15. **T6.10 死光/护盾定稿记录 + 撞墙车尾烟/深灰碎石及剩余全部武器道具特效核查修补与 10 舞台展台（2026-12-11，3..9/0 号舞台待用户亲眼审看点头）**：
+    - **用户拍板定稿项（保持不动）**：用户确认死光保持原版物理 `DEATHRAYWARMUPTIME = 15` 拍三格依次蓄力直接定稿，确认 **1 号死光与 2 号护盾效果满意、定稿保留当前右侧原版 Flash 画法**。
+    - **逐文件对照 `docs/reference_4399_v40_as/**` 与 Flash Player 32 真机实拍图（`dots_A/B/C/D.png`）定位并修补的偏差（零 `tank_core` 物理状态序列化/校验和/协议改动）**：
+      1. **坦克持续撞墙车尾浓烟与 `#4D4D4D` 深灰碎石不明显（`gameTank.as:125-154, 241-330`）**：
+         - **根因**：① 原先 `vfx.rs` 仅在 `(move_dist > 0.02 * unit || angle_diff > 0.2)` 时才发烟，当玩家（尤其是经典鼠标直指墙后或键盘正顶平墙）顶住墙不松手时，坦克受阻位移近似 `0` 且角度不变，直接变成 **0 朵尾烟、0 颗碎石**；② 原先用受阻后的实际位移反推 `moveSize`（甚至在 `clear_ends` 微退 `-0.5u` 时符号反相），导致粒子初速趋近 `0`、缩在车底看不见，而原版 Flash 每拍只要 `smooth && hitSomething` 为真就按**指令子步长 `moveSize`**（前进 `+0.8u` → 烟速 `-2.4u/拍`、碎石 `-4.0u/拍`）向车尾地面持续喷射 `2` 朵 `10u` `#AAAAAA` 浓烟 + `70%` 概率 `1` 颗 `100%` 不透明 `#4D4D4D` 深灰碎石；③ 原版碎石线宽 `(Math.random()*2)+1` 与停步衰减阈值 `< 0.5` 均为未乘 `u` 的舞台像素，原先乘 `u` 后在大迷宫下缩成亚像素细点。
+         - **修补**：在 `Tank` 记录瞬态 `TransientSkidStep(Option<f64>)`（不进 `to_state_bytes` / `state_checksum`，不影响黄金哈希与 `sim.wasm`）透传至 `TankSnapshot.skid_move_step`，`Vfx::emit_wall_skid_marks_exact` 严格按 `gameTank.as` 公式每拍向车尾 `mazebg` 地板持续喷出灰烟与未缩放 `1..3` 舞台像素宽 `#4D4D4D` 深灰碎石（新增单测同时覆盖键盘与经典鼠标直顶平墙持续 20 拍发烟与碎石）。
+      2. **加特林预热/收枪空转动画（`gatling.as:17-82`）与寿终 `2u` 消散烟配对（`gatlingBullet.as:126-165`）**：透传 `TankSnapshot.gatling_spinning`，在扣下扳机的 `10` 拍电机预热期（尚未出第 1 颗子弹）与松键 `35..45` 拍收枪期连续轮换 `gatling -> gatling_spin_2 -> gatling_spin_3` 旋转枪管贴图；`expired_bullet_poofs` 排除当帧枪口新生弹并按预测位置最小误差匹配，避免近枪口寿终消散烟被新生弹吞掉。
+      3. **追踪弹/遥控弹二维发射浓烟（`frame_53.as:1333-1334, 1443-1444`）与空弹架贴图**：`emit_missile_launch_smoke` 改为对 `x`、`y` 独立抽取两个随机数（形成 Flash 32 `B6`/`B7` 的圆形二维车体烟团而非一维斜线），由 `TankSnapshot.missile_launched` 精确驱动 `homing_spent`/`remote_spent` 及贴脸瞬杀帧补烟；遥控扇波按 `rCSignal.as` `0.2 rad` 折线步长绘制。
+      4. **激光末帧 120Hz 收尾与地雷矢量回退配色**：去掉 `draw_lasers` 在目标阵亡帧跳过末段子帧插值的分支，使最后 `70u` 尾段平滑收进爆炸点；`--no-skin` 矢量地雷底色修正为 `owner.turretColor`。
+    - **纯 Rust `?vfx=1` 特效展台扩充至 10 个独立单特效循环舞台（`crates/tank_client/src/vfx_showcase.rs`，双独立 `SceneRenderer` 零粒子串染）**：
+      - 顶栏与数字键 `1..9`、`0` 一键切换：`1 死光`（已定稿）、`2 护盾`（已定稿）、`3 撞墙尾烟`、`4 激光`、`5 破片弹`、`6 加特林`、`7 追踪弹`、`8 遥控弹`、`9 雷与箱`、`0 蛮牛`；同样支持 URL 直达（如 `http://127.0.0.1:18080/?vfx=1&compare=1&effect=3`）以及 `Space` 暂停、`.` 单步 `+1` 拍、`/` 子帧 `+1/4`、`M` `0.25x` 慢放、`V` 旧/新单屏瞬切、`S` 左右同屏 `左：旧桌面端 (main@2af1767) | 右：当前默认原版 Flash` 同步对比。
+    - **Chrome 实录 60fps VP9 左右对比短视频（均含 `1.0x` 原速 + `0.25x` 慢放）**：
+      - **撞墙车尾浓烟与 `#4D4D4D` 深灰碎石专项对比**：`tank-trouble-rust/logs/vfx_showcase/t6_10_wall_skid_compare.webm`（会话归档副本：`C:/Users/Cue/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/t6_10_wall_skid_compare.webm`）；
+      - **其余全部武器/装备/木箱舞台（`4 激光` ～ `9 雷与箱`、`0 蛮牛`）巡检对比**：`tank-trouble-rust/logs/vfx_showcase/t6_10_all_items_compare.webm`（会话归档副本：`C:/Users/Cue/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/t6_10_all_items_compare.webm`）。
+    - **验证状态**：全工作区 10 个 crate **322 项测试全过（`RUSTFLAGS="-D warnings"` 0 警告）**，`py -3 tools/e2e_smoke.py` 全过，全部新增舞台共 18 张真实 Chrome Canvas 2D 抓帧已逐张人工核验；按 `T6.10` 验收规矩，`3..9` 与 `0` 号舞台**不写通过定论**，等用户亲眼看展台或视频逐项点头。
 
 ## 更新记录
 

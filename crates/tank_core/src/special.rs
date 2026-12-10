@@ -1290,6 +1290,10 @@ impl SpecialWeapons {
         })
     }
 
+    pub(crate) fn is_gatling_spinning(&self, id: TankId) -> bool {
+        id < self.tank_count && self.gatling[id].is_some()
+    }
+
     pub(crate) fn gatling_state(&self, id: TankId) -> Option<(u32, u32)> {
         if id >= self.tank_count {
             return None;

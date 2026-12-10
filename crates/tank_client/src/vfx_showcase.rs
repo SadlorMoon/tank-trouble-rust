@@ -1,19 +1,38 @@
-//! Pure-Rust interactive VFX Showcase (`?vfx=1`, `T6.10`) for frame-accurate dynamic visual
-//! inspection and Old (`main@2af1767` desktop) vs New (`T6.9`) A/B comparison.
+//! Pure-Rust interactive 10-stage VFX Showcase (`?vfx=1`, `T6.10`) for frame-accurate dynamic
+//! visual inspection and Old (`main@2af1767` desktop) vs Authentic 4399 Flash SWF A/B comparison.
 //!
 //! Features:
-//! - Shows **one VFX at a time** at fixed positions in a deterministic seamless loop:
-//!   1. [`ShowcaseEffect::DeathRay`]: long straight corridor piercing 3 inner walls (`t = 1..=54`),
-//!      followed by `targetClosestTank` curved arc bending across inner walls (`t = 55..=114`).
-//!   2. [`ShowcaseEffect::Shield`]: uninterrupted full lifecycle (`没挨打 → 第 1 下剥离 → 第 2 下收缩归零`,
-//!      `t = 1..=80`), never overwritten mid-collapse.
-//! - Interactive playback controls (mouse/touch tap + keyboard shortcuts):
-//!   - Pause / Resume (`Space`)
-//!   - Step `+1` 40 ms logical tick (`.`) and `+0.25` sub-tick (`/`)
-//!   - `1.0x` normal speed ↔ `0.25x` slow-motion (`M`)
-//!   - Instantaneous **Old (`2af1767`) ↔ New (`T6.9`)** toggle on the exact same frame (`V` / `Tab`)
-//!   - Side-by-side synchronized **`旧桌面端 (2af1767) | 当前 T6.9 画法`** split view (`S`)
-//!   - Restart loop from tick 0 (`R`)
+//! - Shows **one isolated VFX at a time** at fixed positions in a deterministic seamless loop:
+//!   - `1` [`ShowcaseEffect::DeathRay`]: straight 3-wall corridor + `targetClosestTank` curved arc,
+//!     with 20-tick pre-fire idle + sequential 3-bar nose charge (`15` ticks).
+//!   - `2` [`ShowcaseEffect::Shield`]: uninterrupted full lifecycle (`没挨打 → 第1下剥离 → 第2下坍塌归零`).
+//!   - `3` [`ShowcaseEffect::WallSkid`]: open-air 0-dust check → `48`-tick continuous perpendicular
+//!     wall push (rear-tail smoke + `#4D4D4D` dark charcoal rubble) + angled wall scrape → reverse push.
+//!   - `4` [`ShowcaseEffect::Laser`]: 100-step stochastic bouncing `Aimer` → `8`-tick bouncing solid
+//!     `Laser` → `70`-pt/tick tail retraction & tank destruction.
+//!   - `5` [`ShowcaseEffect::Frag`]: 4-frame barrel recoil → bounce → manual airburst `40` spinning
+//!     shrapnel + `10` dark smoke + `8` `1px`-outlined `mazebg` tank debris polygons.
+//!   - `6` [`ShowcaseEffect::Gatling`]: `10`-tick spinning motor warmup → `20`-round `±5.5°` burst →
+//!     `45`-tick spinning motor spin-down → `125`-tick `2*u` expiration `poof` smoke.
+//!   - `7` [`ShowcaseEffect::Homing`]: `15` `8*u` 2D launch smoke + `homing_spent` → `50`-tick grey
+//!     exhaust → `target.baseColor` (`#00FF00`) lock-on propulsion smoke + corner chase kill.
+//!   - `8` [`ShowcaseEffect::Remote`]: `15` `8*u` 2D launch smoke + `remote_spent` + rear-antenna
+//!     `90°` 3-wave `rCSignal` radial cone → corner steer kill → `10`-tick cone narrowing fade-out.
+//!   - `9` [`ShowcaseEffect::MineAndCrate`]: crate `0 → overshoot → land` (`20` `mazebg` floor dust,
+//!     zero rainbow spawn puff) + rear mine lay (`10` dust) → blink → `0%` stealth cloak →
+//!     approaching tank uncloak → `6`-tick countdown detonation.
+//!   - `0` [`ShowcaseEffect::ElToro`]: `5`-tick bilateral grey nostril snort → `15`-tick `8*u` rush
+//!     with `4`-frame solid `baseColor` chassis ribbon + horn bullet deflection (`10` `baseColor`
+//!     dots) + head-on wall crash rear skid & uncapped shake.
+//! - Interactive controls (mouse/touch tap + keyboard shortcuts):
+//!   - `1..9`, `0`: Select effect tab
+//!   - `Space`: Pause / Resume
+//!   - `.`: Step `+1` 40 ms logical tick
+//!   - `/`: Step `+0.25` sub-tick (10 ms interpolation)
+//!   - `M`: Toggle `1.0x` normal speed ↔ `0.25x` slow-motion
+//!   - `V` / `Tab`: Instantaneous Old (`2af1767`) ↔ Authentic 4399 Flash toggle on the exact same frame
+//!   - `S`: Side-by-side synchronized **`左：旧桌面端 (2af1767) | 右：当前默认原版 Flash`** split view
+//!   - `R`: Restart loop from tick 1
 
 use tank_core::{
     Battle, BattleSettings, Cell, CrateSettings, EquipmentKind, Maze, Point, TankInput, TankPose,
@@ -29,32 +48,162 @@ use crate::vfx::DeathRayRenderStyle;
 use crate::RawAssetPack;
 
 const SIM_STEP_MS: f64 = 40.0;
-const BAR_HEIGHT_CSS: f32 = 76.0;
+const BAR_HEIGHT_CSS: f32 = 104.0;
 const DEATH_RAY_PRE_FIRE_TICKS: u32 = 20;
 const DEATH_RAY_STRAIGHT_TICKS: u32 = 74;
 const DEATH_RAY_CURVED_TICKS: u32 = 76;
 const DEATH_RAY_TOTAL_TICKS: u32 = DEATH_RAY_STRAIGHT_TICKS + DEATH_RAY_CURVED_TICKS;
 const SHIELD_TOTAL_TICKS: u32 = 80;
+const WALL_SKID_TOTAL_TICKS: u32 = 110;
+const LASER_TOTAL_TICKS: u32 = 80;
+const FRAG_TOTAL_TICKS: u32 = 85;
+const GATLING_TOTAL_TICKS: u32 = 168;
+const HOMING_TOTAL_TICKS: u32 = 115;
+const REMOTE_TOTAL_TICKS: u32 = 96;
+const MINE_CRATE_TOTAL_TICKS: u32 = 116;
+const EL_TORO_TOTAL_TICKS: u32 = 86;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ShowcaseEffect {
     #[default]
     DeathRay,
     Shield,
+    WallSkid,
+    Laser,
+    Frag,
+    Gatling,
+    Homing,
+    Remote,
+    MineAndCrate,
+    ElToro,
 }
 
 impl ShowcaseEffect {
+    pub const ALL: [Self; 10] = [
+        Self::DeathRay,
+        Self::Shield,
+        Self::WallSkid,
+        Self::Laser,
+        Self::Frag,
+        Self::Gatling,
+        Self::Homing,
+        Self::Remote,
+        Self::MineAndCrate,
+        Self::ElToro,
+    ];
+
+    pub fn from_query_param(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.eq_ignore_ascii_case("death_ray") || s.eq_ignore_ascii_case("deathray") {
+            Some(Self::DeathRay)
+        } else if s == "2" || s.eq_ignore_ascii_case("shield") {
+            Some(Self::Shield)
+        } else if s == "3"
+            || s.eq_ignore_ascii_case("wall")
+            || s.eq_ignore_ascii_case("skid")
+            || s.eq_ignore_ascii_case("wall_skid")
+        {
+            Some(Self::WallSkid)
+        } else if s == "4" || s.eq_ignore_ascii_case("laser") {
+            Some(Self::Laser)
+        } else if s == "5" || s.eq_ignore_ascii_case("frag") {
+            Some(Self::Frag)
+        } else if s == "6" || s.eq_ignore_ascii_case("gatling") {
+            Some(Self::Gatling)
+        } else if s == "7" || s.eq_ignore_ascii_case("homing") {
+            Some(Self::Homing)
+        } else if s == "8" || s.eq_ignore_ascii_case("remote") || s.eq_ignore_ascii_case("rc") {
+            Some(Self::Remote)
+        } else if s == "9"
+            || s.eq_ignore_ascii_case("mine")
+            || s.eq_ignore_ascii_case("crate")
+            || s.eq_ignore_ascii_case("mine_crate")
+        {
+            Some(Self::MineAndCrate)
+        } else if s == "0"
+            || s == "10"
+            || s.eq_ignore_ascii_case("toro")
+            || s.eq_ignore_ascii_case("el_toro")
+            || s.eq_ignore_ascii_case("eltoro")
+        {
+            Some(Self::ElToro)
+        } else {
+            None
+        }
+    }
+
     pub const fn total_ticks(self) -> u32 {
         match self {
             Self::DeathRay => DEATH_RAY_TOTAL_TICKS,
             Self::Shield => SHIELD_TOTAL_TICKS,
+            Self::WallSkid => WALL_SKID_TOTAL_TICKS,
+            Self::Laser => LASER_TOTAL_TICKS,
+            Self::Frag => FRAG_TOTAL_TICKS,
+            Self::Gatling => GATLING_TOTAL_TICKS,
+            Self::Homing => HOMING_TOTAL_TICKS,
+            Self::Remote => REMOTE_TOTAL_TICKS,
+            Self::MineAndCrate => MINE_CRATE_TOTAL_TICKS,
+            Self::ElToro => EL_TORO_TOTAL_TICKS,
+        }
+    }
+
+    pub const fn tab_label(self) -> &'static str {
+        match self {
+            Self::DeathRay => "1 死光",
+            Self::Shield => "2 护盾",
+            Self::WallSkid => "3 撞墙尾烟",
+            Self::Laser => "4 激光",
+            Self::Frag => "5 破片弹",
+            Self::Gatling => "6 加特林",
+            Self::Homing => "7 追踪弹",
+            Self::Remote => "8 遥控弹",
+            Self::MineAndCrate => "9 雷与箱",
+            Self::ElToro => "0 蛮牛",
         }
     }
 
     pub const fn title(self) -> &'static str {
         match self {
-            Self::DeathRay => "死光 (Death Ray)",
-            Self::Shield => "护盾 (Shield)",
+            Self::DeathRay => "1 死光 (Death Ray)",
+            Self::Shield => "2 护盾 (Shield)",
+            Self::WallSkid => "3 撞墙车尾烟尘与碎石 (Wall Skid)",
+            Self::Laser => "4 激光预瞄与光束 (Laser)",
+            Self::Frag => "5 破片弹与毁车残片 (Frag & Debris)",
+            Self::Gatling => "6 加特林预热旋转与散烟 (Gatling)",
+            Self::Homing => "7 追踪导弹发射浓烟与变色尾烟 (Homing)",
+            Self::Remote => "8 遥控导弹与车尾天线扇波 (RC Missile)",
+            Self::MineAndCrate => "9 潜伏地雷与刷箱落尘 (Mine & Crate)",
+            Self::ElToro => "0 蛮牛喷鼻气、色带与弹反 (El Toro)",
+        }
+    }
+
+    pub const fn accent_rgb(self) -> u32 {
+        match self {
+            Self::DeathRay => 0xE11D48,
+            Self::Shield => 0x2563EB,
+            Self::WallSkid => 0xD97706,
+            Self::Laser => 0xDC2626,
+            Self::Frag => 0x475569,
+            Self::Gatling => 0x0284C7,
+            Self::Homing => 0x16A34A,
+            Self::Remote => 0x9333EA,
+            Self::MineAndCrate => 0xCA8A04,
+            Self::ElToro => 0xEA580C,
+        }
+    }
+
+    const fn right_badge(self) -> &'static str {
+        match self {
+            Self::DeathRay => "右：当前默认画法 (原版 Flash 墙下死光 + 3格蓄力)",
+            Self::Shield => "右：当前默认画法 (原版 Flash 双层剥离护盾)",
+            Self::WallSkid => "右：当前默认画法 (平地0烟 + 持续撞墙车尾浓烟与#4D4D4D深灰碎石)",
+            Self::Laser => "右：当前默认画法 (100步30%随机虚线预瞄 + 黑底彩芯 + 70点/帧收尾)",
+            Self::Frag => "右：当前默认画法 (40枚自旋黑片 + 10朵深炭黑烟 + 墙下1px黑边残骸)",
+            Self::Gatling => "右：当前默认画法 (按下即转10帧预热 + 零枪口橙星 + 125帧2u消散烟)",
+            Self::Homing => "右：当前默认画法 (15朵8u二维发射烟 + 空弹架 + 锁定喷目标底盘绿烟)",
+            Self::Remote => "右：当前默认画法 (车尾天线90°三波径向扇形 + 命中后10帧收窄渐隐)",
+            Self::MineAndCrate => "右：当前默认画法 (刷箱0彩雾落尘20朵 + 地雷无红圈潜伏0%近身现形)",
+            Self::ElToro => "右：当前默认画法 (5帧灰鼻气 + 4帧底盘纯色拖带 + 双角弹反 + 撞墙尾烟)",
         }
     }
 }
@@ -73,8 +222,7 @@ struct ControlBtn {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BtnId {
-    EffectDeathRay,
-    EffectShield,
+    SelectEffect(ShowcaseEffect),
     ToggleOldNew,
     ToggleSplitCompare,
     PlayPause,
@@ -95,6 +243,7 @@ pub struct VfxShowcase {
     battle: Battle,
     interpolator: Interpolator,
     renderer: SceneRenderer,
+    legacy_renderer: SceneRenderer,
     skin_pack: Option<RawAssetPack>,
     buttons_css: Vec<ControlBtn>,
 }
@@ -104,9 +253,14 @@ impl VfxShowcase {
         let effect = ShowcaseEffect::DeathRay;
         let battle = build_stage_battle(effect, false);
         let interpolator = Interpolator::new(&battle);
+
         let mut renderer = SceneRenderer::new(pack.as_ref());
         renderer.set_death_ray_style(DeathRayRenderStyle::T69FlashCode);
         renderer.update_vfx(interpolator.current());
+
+        let mut legacy_renderer = SceneRenderer::new(pack.as_ref());
+        legacy_renderer.set_death_ray_style(DeathRayRenderStyle::Desktop2af1767);
+        legacy_renderer.update_vfx(interpolator.current());
 
         let mut s = Self {
             effect,
@@ -119,16 +273,17 @@ impl VfxShowcase {
             battle,
             interpolator,
             renderer,
+            legacy_renderer,
             skin_pack: pack,
-            buttons_css: Vec::with_capacity(10),
+            buttons_css: Vec::with_capacity(20),
         };
-        // Step onto tick 1 so the showcase immediately starts active on frame 0.
         s.step_one_logical_tick();
         s
     }
 
     pub fn set_skin_pack(&mut self, pack: Option<RawAssetPack>) {
         self.renderer.set_skin_pack(pack.as_ref());
+        self.legacy_renderer.set_skin_pack(pack.as_ref());
         self.skin_pack = pack;
     }
 
@@ -149,7 +304,6 @@ impl VfxShowcase {
 
     pub fn set_death_ray_style(&mut self, style: DeathRayRenderStyle) {
         self.style = style;
-        self.renderer.set_death_ray_style(style);
     }
 
     pub fn toggle_old_new(&mut self) -> DeathRayRenderStyle {
@@ -261,6 +415,38 @@ impl VfxShowcase {
                 self.set_effect(ShowcaseEffect::Shield);
                 true
             }
+            "3" => {
+                self.set_effect(ShowcaseEffect::WallSkid);
+                true
+            }
+            "4" => {
+                self.set_effect(ShowcaseEffect::Laser);
+                true
+            }
+            "5" => {
+                self.set_effect(ShowcaseEffect::Frag);
+                true
+            }
+            "6" => {
+                self.set_effect(ShowcaseEffect::Gatling);
+                true
+            }
+            "7" => {
+                self.set_effect(ShowcaseEffect::Homing);
+                true
+            }
+            "8" => {
+                self.set_effect(ShowcaseEffect::Remote);
+                true
+            }
+            "9" => {
+                self.set_effect(ShowcaseEffect::MineAndCrate);
+                true
+            }
+            "0" => {
+                self.set_effect(ShowcaseEffect::ElToro);
+                true
+            }
             " " | "Spacebar" => {
                 self.toggle_paused();
                 true
@@ -303,8 +489,7 @@ impl VfxShowcase {
             return false;
         };
         match btn.id {
-            BtnId::EffectDeathRay => self.set_effect(ShowcaseEffect::DeathRay),
-            BtnId::EffectShield => self.set_effect(ShowcaseEffect::Shield),
+            BtnId::SelectEffect(eff) => self.set_effect(eff),
             BtnId::ToggleOldNew => {
                 self.toggle_old_new();
             }
@@ -327,9 +512,16 @@ impl VfxShowcase {
     fn reset_stage_battle(&mut self, curved_death_ray_subphase: bool) {
         self.battle = build_stage_battle(self.effect, curved_death_ray_subphase);
         self.interpolator = Interpolator::new(&self.battle);
+
         self.renderer = SceneRenderer::new(self.skin_pack.as_ref());
-        self.renderer.set_death_ray_style(self.style);
+        self.renderer
+            .set_death_ray_style(DeathRayRenderStyle::T69FlashCode);
         self.renderer.update_vfx(self.interpolator.current());
+
+        self.legacy_renderer = SceneRenderer::new(self.skin_pack.as_ref());
+        self.legacy_renderer
+            .set_death_ray_style(DeathRayRenderStyle::Desktop2af1767);
+        self.legacy_renderer.update_vfx(self.interpolator.current());
     }
 
     fn step_one_logical_tick(&mut self) {
@@ -343,17 +535,36 @@ impl VfxShowcase {
         }
 
         let next_tick = self.loop_tick + 1;
+        if self.effect == ShowcaseEffect::MineAndCrate && next_tick == 4 {
+            let _ = self.battle.debug_spawn_crate();
+            self.interpolator.refresh_sandbox(&self.battle);
+            self.renderer.update_vfx(self.interpolator.current());
+            self.legacy_renderer.update_vfx(self.interpolator.current());
+        }
+
+        if self.effect == ShowcaseEffect::WallSkid {
+            let s = self.battle.maze().scale();
+            if next_tick <= 70 {
+                let _ = self
+                    .battle
+                    .set_mouse_aim(0, Some(Point::new(3.85 * s, 0.50 * s)));
+            } else {
+                let _ = self.battle.set_mouse_aim(0, None);
+            }
+        }
+
         let inputs = stage_inputs_for_tick(self.effect, next_tick);
         let _ = self.battle.step(&inputs);
         self.interpolator.advance(&self.battle);
         self.renderer.update_vfx(self.interpolator.current());
+        self.legacy_renderer.update_vfx(self.interpolator.current());
         self.loop_tick = next_tick;
     }
 
     fn phase_caption(&self) -> &'static str {
+        let t = self.loop_tick;
         match self.effect {
             ShowcaseEffect::DeathRay => {
-                let t = self.loop_tick;
                 if t < DEATH_RAY_PRE_FIRE_TICKS {
                     "阶段A 直长走廊 · 待发静置(车头3格未充能)"
                 } else if t < DEATH_RAY_PRE_FIRE_TICKS + 15 {
@@ -391,7 +602,6 @@ impl VfxShowcase {
                 }
             }
             ShowcaseEffect::Shield => {
-                let t = self.loop_tick;
                 if t <= 27 {
                     "阶段1 没挨打 · 展开至满尺寸 35u"
                 } else if t <= 44 {
@@ -400,6 +610,90 @@ impl VfxShowcase {
                     "阶段3 挨第2发 · 快速收缩坍塌归零"
                 } else {
                     "阶段4 完全消失 · 静置等待下一轮循环"
+                }
+            }
+            ShowcaseEffect::WallSkid => {
+                if t <= 20 {
+                    "阶段1 平地直行 · 原版平地零灰尘(旧版误出尘)"
+                } else if t <= 72 {
+                    "阶段2 持续正面顶墙 + 下排斜擦墙 · 车尾地上浓烟与#4D4D4D深灰碎石持续喷涌"
+                } else {
+                    "阶段3 倒车顶外墙 · 车头反向喷烟与碎石"
+                }
+            }
+            ShowcaseEffect::Laser => {
+                if t < 25 {
+                    "阶段1 激光预瞄 · 100步30%随机虚线折角瞄准靶车"
+                } else if t <= 33 {
+                    "阶段2 实线激光发射 · 黑底彩芯折角命中靶车"
+                } else {
+                    "阶段3 尾端沿路径70点/帧收走 + 毁车黑烟与墙下残骸"
+                }
+            }
+            ShowcaseEffect::Frag => {
+                if t < 7 {
+                    "阶段1 破片炮待发"
+                } else if t < 27 {
+                    "阶段2 4帧炮管后坐恢复 + 纯黑母弹碰墙反弹"
+                } else if t <= 52 {
+                    "阶段3 二次按键引爆 · 40枚自旋飞片 + 10朵深炭黑烟 + 不封顶震屏"
+                } else {
+                    "阶段4 飞片嵌墙渐隐(-5%/帧) + 墙下1px黑边坦克残片"
+                }
+            }
+            ShowcaseEffect::Gatling => {
+                if t < 9 {
+                    "阶段1 加特林待发"
+                } else if t <= 18 {
+                    "阶段2 电机预热10帧 · 按下瞬间枪管即开始连续旋转(未出弹)"
+                } else if t <= 78 {
+                    "阶段3 满速连射20发(每3帧1发±5.5°散射 · 零枪口橙星)"
+                } else if t <= 124 {
+                    "阶段4 松键电机减速停转 · 弹丸继续迷宫反弹"
+                } else {
+                    "阶段5 125帧寿终 · 每颗加特林小弹爆10朵2u细消散烟"
+                }
+            }
+            ShowcaseEffect::Homing => {
+                if t < 9 {
+                    "阶段1 追踪导弹在架(尖头弹体)"
+                } else if t <= 58 {
+                    "阶段2 发射15朵8u二维浓烟 + 切空弹架 + 前50帧未锁定喷纯灰烟"
+                } else if t <= 92 {
+                    "阶段3 第50帧锁定绿车 · 50%尾烟变目标底盘纯绿(#00FF00)拐弯追击"
+                } else {
+                    "阶段4 命中毁车(仅走destroyTank无多余导弹爆炸)"
+                }
+            }
+            ShowcaseEffect::Remote => {
+                if t < 9 {
+                    "阶段1 遥控导弹在架"
+                } else if t <= 55 {
+                    "阶段2 发射二维浓烟 + 车尾天线90°三波径向扇形追踪拐弯导弹"
+                } else {
+                    "阶段3 命中毁车 · 无线电扇波10帧收窄(-0.1rad/帧)并渐隐消失"
+                }
+            }
+            ShowcaseEffect::MineAndCrate => {
+                if t <= 22 {
+                    "阶段1 木箱过冲落地(20朵地板尘·零彩雾) + 车尾布雷滑停(10朵尘)"
+                } else if t <= 42 {
+                    "阶段2 地雷切红绿闪灯并按-10%/帧潜伏至0%完全隐形(无彩色预警圈)"
+                } else if t <= 66 {
+                    "阶段3 绿车驶近触发感应 · 地雷按+10%/帧重新显形闪灯"
+                } else {
+                    "阶段4 驶离后6帧倒计时引爆 · 40枚飞片 + 10朵黑烟 + 封顶8震屏"
+                }
+            }
+            ShowcaseEffect::ElToro => {
+                if t <= 10 {
+                    "阶段1 蛮牛双角待发"
+                } else if t <= 20 {
+                    "阶段2 10帧蓄力 · 前5帧双侧鼻孔交错喷15粒4u灰气(压在车身下)"
+                } else if t <= 36 {
+                    "阶段3 双倍速冲刺 · 4帧底盘纯红四边形拖带 + 牛角弹反黑弹喷10颗红点 + 撞墙尾烟震屏"
+                } else {
+                    "阶段4 撞墙结束切回普通炮 · 余烟与反弹弹丸继续飞行"
                 }
             }
         }
@@ -419,8 +713,9 @@ impl VfxShowcase {
         let alpha = self.alpha();
         let frame = self.interpolator.frame_f32(alpha);
         let names: &[&str] = match self.effect {
-            ShowcaseEffect::DeathRay => &["红车(展示)", "绿车(靶车)"],
             ShowcaseEffect::Shield => &["红车(护盾)", "绿车(第1枪)", "蓝车(第2枪)"],
+            ShowcaseEffect::WallSkid => &["红车(正面顶墙)", "绿车(斜角擦墙)"],
+            _ => &["红车(展示)", "绿车(靶车)"],
         };
         let opts = RenderOptions {
             player_names: names,
@@ -441,21 +736,13 @@ impl VfxShowcase {
             let right_vp = make_sub_viewport(right_w_px, dpr, body_h_css);
             let right_x_px = (left_w_px + gap_px) as f32;
 
-            let saved_style = self.style;
-            self.renderer
-                .set_death_ray_style(DeathRayRenderStyle::Desktop2af1767);
-            let _ = self.renderer.render_in_panel(
+            let _ = self.legacy_renderer.render_in_panel(
                 painter, left_vp, 0.0, body_y_px, 0, true, frame, &opts,
             );
-
-            self.renderer
-                .set_death_ray_style(DeathRayRenderStyle::T69FlashCode);
             let _ = self.renderer.render_in_panel(
                 painter, right_vp, right_x_px, body_y_px, 8, true, frame, &opts,
             );
-            self.renderer.set_death_ray_style(saved_style);
 
-            // Divider + clear badges at top of each half so video viewers immediately tell Left vs Right.
             painter.set_transform(Affine2d::IDENTITY);
             painter.fill_rect(
                 left_w_px as f32,
@@ -476,27 +763,20 @@ impl VfxShowcase {
                 "左：旧桌面端画法 (main@2af1767)",
                 0x1D4ED8,
             );
-            if self.effect == ShowcaseEffect::DeathRay {
-                draw_panel_badge(
-                    painter,
-                    right_x_css + 12.0_f32.min(left_w_css * 0.1),
-                    badge_y_css,
-                    "右：当前默认画法 (原版 Flash 墙下死光 + 3格蓄力)",
-                    0x059669,
-                );
-            } else {
-                draw_panel_badge(
-                    painter,
-                    right_x_css + 12.0_f32.min(left_w_css * 0.1),
-                    badge_y_css,
-                    "右：当前默认画法 (原版 Flash 双层剥离护盾)",
-                    0x059669,
-                );
-            }
+            draw_panel_badge(
+                painter,
+                right_x_css + 12.0_f32.min(left_w_css * 0.1),
+                badge_y_css,
+                self.effect.right_badge(),
+                0x059669,
+            );
         } else {
             let panel_vp = make_sub_viewport(viewport.backing_width, dpr, body_h_css);
-            self.renderer.set_death_ray_style(self.style);
-            let _ = self.renderer.render_in_panel(
+            let active_renderer = match self.style {
+                DeathRayRenderStyle::Desktop2af1767 => &mut self.legacy_renderer,
+                DeathRayRenderStyle::T69FlashCode => &mut self.renderer,
+            };
+            let _ = active_renderer.render_in_panel(
                 painter, panel_vp, 0.0, body_y_px, 0, true, frame, &opts,
             );
         }
@@ -507,7 +787,7 @@ impl VfxShowcase {
 
     fn draw_top_bar(&mut self, painter: &mut dyn Painter, viewport: Viewport) {
         let dpr = viewport.dpr.max(1.0);
-        let css_w = viewport.css_width.max(320.0);
+        let css_w = viewport.css_width.max(360.0);
         painter.set_transform(Affine2d::scale(dpr, dpr));
 
         painter.fill_rect(0.0, 0.0, css_w, BAR_HEIGHT_CSS, Rgba::rgb(0x0F172A));
@@ -519,6 +799,31 @@ impl VfxShowcase {
             Rgba::rgb(0x334155),
         );
 
+        self.buttons_css.clear();
+
+        // Row 1 (`y = 6..32`): 10 single-effect tabs (`1`..`9`, `0`).
+        let tab_gap = 5.0_f32;
+        let tab_count = ShowcaseEffect::ALL.len() as f32;
+        let avail_w = (css_w - 20.0 - tab_gap * (tab_count - 1.0)).max(300.0);
+        let tab_w = (avail_w / tab_count).clamp(58.0, 108.0);
+        let mut tx = 10.0_f32;
+        for eff in ShowcaseEffect::ALL {
+            let btn = ControlBtn {
+                id: BtnId::SelectEffect(eff),
+                x: tx,
+                y: 6.0,
+                w: tab_w,
+                h: 26.0,
+                label: eff.tab_label(),
+                active: self.effect == eff,
+                accent_rgb: eff.accent_rgb(),
+            };
+            draw_btn(painter, btn, 11.5);
+            self.buttons_css.push(btn);
+            tx += tab_w + tab_gap;
+        }
+
+        // Row 2 (`y = 38..64`): A/B comparison & frame-step playback controls.
         let style_label = match self.style {
             DeathRayRenderStyle::Desktop2af1767 => "画法: 旧桌面端 2af1767 (V)",
             DeathRayRenderStyle::T69FlashCode => "画法: 原版 Flash 默认 (V)",
@@ -539,21 +844,7 @@ impl VfxShowcase {
             "速度: 1.0x正常 (M)"
         };
 
-        let specs: &[(BtnId, &'static str, f32, bool, u32)] = &[
-            (
-                BtnId::EffectDeathRay,
-                "1 死光",
-                64.0,
-                self.effect == ShowcaseEffect::DeathRay,
-                0xE11D48,
-            ),
-            (
-                BtnId::EffectShield,
-                "2 护盾",
-                64.0,
-                self.effect == ShowcaseEffect::Shield,
-                0x2563EB,
-            ),
+        let controls: &[(BtnId, &'static str, f32, bool, u32)] = &[
             (
                 BtnId::ToggleOldNew,
                 style_label,
@@ -564,7 +855,7 @@ impl VfxShowcase {
             (
                 BtnId::ToggleSplitCompare,
                 split_label,
-                124.0,
+                122.0,
                 self.split_compare,
                 0x7C3AED,
             ),
@@ -575,83 +866,57 @@ impl VfxShowcase {
                 self.paused,
                 0xD97706,
             ),
-            (BtnId::StepTick, "单步+1帧 (.)", 94.0, false, 0x334155),
-            (BtnId::StepQuarter, "子帧+1/4 (/)", 94.0, false, 0x334155),
+            (BtnId::StepTick, "单步+1帧 (.)", 92.0, false, 0x334155),
+            (BtnId::StepQuarter, "子帧+1/4 (/)", 92.0, false, 0x334155),
             (
                 BtnId::ToggleSlowMo,
                 speed_label,
-                138.0,
+                136.0,
                 self.slow_mo,
                 0x059669,
             ),
             (BtnId::Restart, "重播 (R)", 72.0, false, 0x334155),
         ];
 
-        self.buttons_css.clear();
-        let mut x = 10.0_f32;
-        let y = 8.0_f32;
-        let h = 30.0_f32;
-        let gap = 6.0_f32;
-        for &(id, label, w, active, accent_rgb) in specs {
+        let mut cx = 10.0_f32;
+        for &(id, label, w, active, accent_rgb) in controls {
             let btn = ControlBtn {
                 id,
-                x,
-                y,
+                x: cx,
+                y: 38.0,
                 w,
-                h,
+                h: 26.0,
                 label,
                 active,
                 accent_rgb,
             };
-            let bg = if active { accent_rgb } else { 0x1E293B };
-            let border = if active { 0x93C5FD } else { 0x475569 };
-            painter.fill_rounded_rect(btn.x, btn.y, btn.w, btn.h, 6.0, Rgba::rgb(bg));
-            painter.stroke_rounded_rect(
-                btn.x,
-                btn.y,
-                btn.w,
-                btn.h,
-                6.0,
-                Rgba::rgb(border),
-                StrokeStyle::solid(1.0),
-            );
-            painter.draw_text(
-                btn.label,
-                btn.x + btn.w * 0.5,
-                btn.y + btn.h * 0.5,
-                TextStyle {
-                    size_px: 12.0,
-                    weight_bold: true,
-                    color: Rgba::WHITE,
-                    align: TextAlign::Center,
-                    baseline: TextBaseline::Middle,
-                },
-            );
+            draw_btn(painter, btn, 11.5);
             self.buttons_css.push(btn);
-            x += w + gap;
+            cx += w + 6.0;
         }
 
+        // Row 3 (`y = 84`): Live status summary.
         let status = format!(
-            "T6.10 特效展台 · {} · 节拍 {:03}/{:03} (插值 alpha={:.2}) · {} · {}",
+            "T6.10 特效展台 · {} · 节拍 {:03}/{:03} (alpha={:.2}) · {} · {}",
             self.effect.title(),
             self.loop_tick,
             self.effect.total_ticks(),
             self.alpha(),
             self.phase_caption(),
             if self.split_compare {
-                "同屏对比：左 旧桌面端(2af1767) | 右 T6.9"
+                "同屏对比：左 旧桌面端(2af1767) | 右 原版Flash"
             } else if self.style == DeathRayRenderStyle::Desktop2af1767 {
                 "当前全屏：旧桌面端画法 (main@2af1767)"
             } else {
-                "当前全屏：T6.9 代码重画画法"
+                "当前全屏：原版 Flash 默认画法"
             }
         );
         painter.draw_text(
             &status,
             12.0,
-            56.0,
+            84.0,
             TextStyle {
-                size_px: 13.0,
+                size_px: 12.5,
                 weight_bold: true,
                 color: Rgba::rgb(0xE2E8F0),
                 align: TextAlign::Left,
@@ -661,6 +926,33 @@ impl VfxShowcase {
     }
 }
 
+fn draw_btn(painter: &mut dyn Painter, btn: ControlBtn, font_px: f32) {
+    let bg = if btn.active { btn.accent_rgb } else { 0x1E293B };
+    let border = if btn.active { 0x93C5FD } else { 0x475569 };
+    painter.fill_rounded_rect(btn.x, btn.y, btn.w, btn.h, 5.5, Rgba::rgb(bg));
+    painter.stroke_rounded_rect(
+        btn.x,
+        btn.y,
+        btn.w,
+        btn.h,
+        5.5,
+        Rgba::rgb(border),
+        StrokeStyle::solid(1.0),
+    );
+    painter.draw_text(
+        btn.label,
+        btn.x + btn.w * 0.5,
+        btn.y + btn.h * 0.5,
+        TextStyle {
+            size_px: font_px,
+            weight_bold: true,
+            color: Rgba::WHITE,
+            align: TextAlign::Center,
+            baseline: TextBaseline::Middle,
+        },
+    );
+}
+
 fn make_sub_viewport(width_px: u32, dpr: f32, css_h: f32) -> Viewport {
     let w_px = width_px.max(1);
     let css_w = (w_px as f32) / dpr.max(1.0);
@@ -668,15 +960,15 @@ fn make_sub_viewport(width_px: u32, dpr: f32, css_h: f32) -> Viewport {
 }
 
 fn draw_panel_badge(painter: &mut dyn Painter, x: f32, y: f32, text: &str, bg_rgb: u32) {
-    let w = (painter.measure_text(text, 12.5, true) + 22.0).max(160.0);
-    let h = 24.0;
+    let w = (painter.measure_text(text, 12.0, true) + 20.0).max(150.0);
+    let h = 23.0;
     painter.fill_rounded_rect(x, y, w, h, 5.0, Rgba::rgba(bg_rgb, 232));
     painter.draw_text(
         text,
         x + w * 0.5,
         y + h * 0.5,
         TextStyle {
-            size_px: 12.5,
+            size_px: 12.0,
             weight_bold: true,
             color: Rgba::WHITE,
             align: TextAlign::Center,
@@ -694,10 +986,6 @@ fn build_stage_battle(effect: ShowcaseEffect, curved_death_ray_subphase: bool) -
 
     match effect {
         ShowcaseEffect::DeathRay => {
-            // 9x4 fixed showcase arena:
-            // Row 1 (`y = 1`) has 3 vertical inner walls (`x = 3, 5, 7`) along a long horizontal corridor,
-            // plus horizontal inner walls between Row 1 and Row 2 so both straight multi-wall pierce
-            // and `targetClosestTank` curved-arc multi-wall pierce are clearly visible!
             let mut passages = Vec::new();
             for x in 0..8u32 {
                 passages.push((Cell::new(x, 0), Cell::new(x + 1, 0)));
@@ -717,10 +1005,8 @@ fn build_stage_battle(effect: ShowcaseEffect, curved_death_ray_subphase: bool) -
             let s = maze.scale();
             let p0 = TankPose::new(Point::new(1.42 * s, 1.50 * s), 90.0);
             let p1 = if curved_death_ray_subphase {
-                // Ahead & below-right behind inner walls -> induces smooth curved Death Ray arc across walls!
                 TankPose::new(Point::new(7.50 * s, 3.50 * s), 270.0)
             } else {
-                // Behind P0's muzzle (`x < muzzle_x`) -> `d · (enemy - muzzle) < 0` -> pure straight long beam!
                 TankPose::new(Point::new(0.50 * s, 3.50 * s), 90.0)
             };
             let mut battle = Battle::new_with_options(maze, settings, &[p0, p1])
@@ -748,6 +1034,180 @@ fn build_stage_battle(effect: ShowcaseEffect, curved_death_ray_subphase: bool) -
             battle.set_equipment(0, Some(EquipmentKind::Shield));
             battle
         }
+        ShowcaseEffect::WallSkid => {
+            // 5x2 showcase: Row 0 has a closed vertical wall at `x = 3` (`(2,0) | (3,0)`),
+            // so Red tank drives across open air (`(0,0)->(2,0)` with 0 dust) and then keeps pushing
+            // straight into the `x = 3` inner wall for ~48 ticks while Green tank scrapes Row 1's south wall!
+            let mut passages = Vec::new();
+            for x in 0..4u32 {
+                if x != 2 {
+                    passages.push((Cell::new(x, 0), Cell::new(x + 1, 0)));
+                }
+                passages.push((Cell::new(x, 1), Cell::new(x + 1, 1)));
+            }
+            passages.push((Cell::new(0, 0), Cell::new(0, 1)));
+            passages.push((Cell::new(4, 0), Cell::new(4, 1)));
+            let maze = Maze::from_passages(5, 2, &passages).expect("wall_skid showcase maze");
+            let s = maze.scale();
+            let spawns = [
+                TankPose::new(Point::new(0.75 * s, 0.50 * s), 90.0),
+                TankPose::new(Point::new(0.75 * s, 1.55 * s), 105.0),
+            ];
+            Battle::new_with_options(maze, settings, &spawns).expect("wall_skid showcase battle")
+        }
+        ShowcaseEffect::Laser => {
+            // 5x2 L-bounce arena: Red tank at `(1.2, 0.5)` aimed diagonally (`60°`) so the 100-step
+            // bouncing aimer and 8-tick solid laser bounce off the top wall down onto Green tank at `(3.5, 1.45)`.
+            let mut passages = Vec::new();
+            for x in 0..4u32 {
+                passages.push((Cell::new(x, 0), Cell::new(x + 1, 0)));
+                passages.push((Cell::new(x, 1), Cell::new(x + 1, 1)));
+            }
+            for x in 2..=4u32 {
+                passages.push((Cell::new(x, 0), Cell::new(x, 1)));
+            }
+            let maze = Maze::from_passages(5, 2, &passages).expect("laser showcase maze");
+            let s = maze.scale();
+            let spawns = [
+                TankPose::new(Point::new(1.20 * s, 0.55 * s), 65.5),
+                TankPose::new(Point::new(3.05 * s, 1.45 * s), 270.0),
+            ];
+            let mut battle =
+                Battle::new_with_options(maze, settings, &spawns).expect("laser showcase battle");
+            battle.debug_set_weapon(0, WeaponKind::Laser);
+            battle
+        }
+        ShowcaseEffect::Frag => {
+            let mut passages = Vec::new();
+            for x in 0..4u32 {
+                passages.push((Cell::new(x, 0), Cell::new(x + 1, 0)));
+                passages.push((Cell::new(x, 1), Cell::new(x + 1, 1)));
+            }
+            passages.push((Cell::new(3, 0), Cell::new(3, 1)));
+            passages.push((Cell::new(4, 0), Cell::new(4, 1)));
+            let maze = Maze::from_passages(5, 2, &passages).expect("frag showcase maze");
+            let s = maze.scale();
+            let spawns = [
+                TankPose::new(Point::new(1.40 * s, 0.50 * s), 100.0),
+                TankPose::new(Point::new(3.55 * s, 0.72 * s), 270.0),
+            ];
+            let mut battle =
+                Battle::new_with_options(maze, settings, &spawns).expect("frag showcase battle");
+            battle.debug_set_weapon(0, WeaponKind::Frag);
+            battle
+        }
+        ShowcaseEffect::Gatling => {
+            // 9x2 wide hall (`125 * 0.11 = 13.75` cells max flight < `2 * 8.2 = 16.4` cells round-trip!)
+            // so all 20 Gatling bullets bounce off the East wall and expire cleanly right in the center
+            // of the hall (`x ≈ 3..5`) into `10` crisp `2*u` `poof` puffs without ever reaching Red tank!
+            let mut passages = Vec::new();
+            for x in 0..8u32 {
+                passages.push((Cell::new(x, 0), Cell::new(x + 1, 0)));
+                if x >= 2 {
+                    passages.push((Cell::new(x, 1), Cell::new(x + 1, 1)));
+                }
+            }
+            for x in 2..=8u32 {
+                passages.push((Cell::new(x, 0), Cell::new(x, 1)));
+            }
+            let maze = Maze::from_passages(9, 2, &passages).expect("gatling showcase maze");
+            let s = maze.scale();
+            let spawns = [
+                TankPose::new(Point::new(0.75 * s, 0.50 * s), 94.0),
+                TankPose::new(Point::new(0.55 * s, 1.50 * s), 90.0),
+            ];
+            let mut battle = Battle::new_with_options(maze, settings, &spawns)
+                .expect("gatling showcase battle");
+            battle.debug_set_weapon(0, WeaponKind::Gatling);
+            battle
+        }
+        ShowcaseEffect::Homing => {
+            // 7x2 L-corridor: Red fires due East (`90°`) along Row 0 (`50` ticks = `4.50*s` blind grey exhaust
+            // reaching `x ≈ 5.33*s` cleanly without pre-bouncing), then locks onto Green in Row 1 at `(6.25, 1.48)`
+            // (`50%` `#00FF00` green target-chassis exhaust!) and curves smoothly down-right to destroy Green!
+            let mut passages = Vec::new();
+            for x in 0..6u32 {
+                passages.push((Cell::new(x, 0), Cell::new(x + 1, 0)));
+                passages.push((Cell::new(x, 1), Cell::new(x + 1, 1)));
+            }
+            passages.push((Cell::new(5, 0), Cell::new(5, 1)));
+            passages.push((Cell::new(6, 0), Cell::new(6, 1)));
+            let maze = Maze::from_passages(7, 2, &passages).expect("homing showcase maze");
+            let s = maze.scale();
+            let spawns = [
+                TankPose::new(Point::new(0.55 * s, 0.50 * s), 90.0),
+                TankPose::new(Point::new(6.25 * s, 1.48 * s), 270.0),
+            ];
+            let mut battle =
+                Battle::new_with_options(maze, settings, &spawns).expect("homing showcase battle");
+            battle.debug_set_weapon(0, WeaponKind::Homing);
+            battle
+        }
+        ShowcaseEffect::Remote => {
+            let mut passages = Vec::new();
+            for x in 0..4u32 {
+                passages.push((Cell::new(x, 0), Cell::new(x + 1, 0)));
+                passages.push((Cell::new(x, 1), Cell::new(x + 1, 1)));
+            }
+            passages.push((Cell::new(3, 0), Cell::new(3, 1)));
+            passages.push((Cell::new(4, 0), Cell::new(4, 1)));
+            let maze = Maze::from_passages(5, 2, &passages).expect("remote showcase maze");
+            let s = maze.scale();
+            let spawns = [
+                TankPose::new(Point::new(1.10 * s, 0.50 * s), 90.0),
+                TankPose::new(Point::new(3.67 * s, 1.42 * s), 270.0),
+            ];
+            let mut battle =
+                Battle::new_with_options(maze, settings, &spawns).expect("remote showcase battle");
+            battle.debug_set_weapon(0, WeaponKind::RcMissile);
+            battle
+        }
+        ShowcaseEffect::MineAndCrate => {
+            // 6x2 arena with reachable crates (`CrateSettings::new(2, 1.0)` with huge timer so only our
+            // deterministic `debug_spawn_crate()` on tick 4 spawns a crate!).
+            let crate_opts = BattleSettings {
+                max_bullets: 8,
+                use_smooth_collision: true,
+            }
+            .with_crates(CrateSettings::new(2, 100.0));
+            let mut passages = Vec::new();
+            for x in 0..5u32 {
+                passages.push((Cell::new(x, 0), Cell::new(x + 1, 0)));
+                passages.push((Cell::new(x, 1), Cell::new(x + 1, 1)));
+            }
+            passages.push((Cell::new(0, 0), Cell::new(0, 1)));
+            passages.push((Cell::new(5, 0), Cell::new(5, 1)));
+            let maze = Maze::from_passages(6, 2, &passages).expect("mine_crate showcase maze");
+            let s = maze.scale();
+            let spawns = [
+                TankPose::new(Point::new(2.25 * s, 0.50 * s), 270.0),
+                TankPose::new(Point::new(5.15 * s, 0.50 * s), 270.0),
+            ];
+            let mut battle = Battle::new_with_options(maze, crate_opts, &spawns)
+                .expect("mine_crate showcase battle");
+            battle.debug_set_weapon(0, WeaponKind::Mine);
+            battle
+        }
+        ShowcaseEffect::ElToro => {
+            let mut passages = Vec::new();
+            for x in 0..4u32 {
+                passages.push((Cell::new(x, 0), Cell::new(x + 1, 0)));
+                passages.push((Cell::new(x, 1), Cell::new(x + 1, 1)));
+            }
+            for x in 2..=4u32 {
+                passages.push((Cell::new(x, 0), Cell::new(x, 1)));
+            }
+            let maze = Maze::from_passages(5, 2, &passages).expect("el_toro showcase maze");
+            let s = maze.scale();
+            let spawns = [
+                TankPose::new(Point::new(2.75 * s, 0.50 * s), 90.0),
+                TankPose::new(Point::new(4.55 * s, 1.42 * s), 312.0),
+            ];
+            let mut battle = Battle::new_with_options(maze, settings, &spawns)
+                .expect("el_toro showcase battle");
+            battle.set_equipment(0, Some(EquipmentKind::ElToro));
+            battle
+        }
     }
 }
 
@@ -765,13 +1225,105 @@ fn stage_inputs_for_tick(effect: ShowcaseEffect, loop_tick: u32) -> Vec<TankInpu
             let p2 = if loop_tick == 38 { fire } else { idle };
             vec![idle, p1, p2]
         }
+        ShowcaseEffect::WallSkid => {
+            let p0 = if loop_tick <= 70 {
+                TankInput {
+                    forward: true,
+                    ..idle
+                }
+            } else {
+                TankInput {
+                    backward: true,
+                    ..idle
+                }
+            };
+            let p1 = if (16..=72).contains(&loop_tick) {
+                TankInput {
+                    forward: true,
+                    right: loop_tick <= 26,
+                    ..idle
+                }
+            } else {
+                idle
+            };
+            vec![p0, p1]
+        }
+        ShowcaseEffect::Laser => {
+            let p0 = if (5..=8).contains(&loop_tick) {
+                TankInput { left: true, ..idle }
+            } else if (9..=12).contains(&loop_tick) {
+                TankInput {
+                    right: true,
+                    ..idle
+                }
+            } else if loop_tick == 25 {
+                fire
+            } else {
+                idle
+            };
+            vec![p0, idle]
+        }
+        ShowcaseEffect::Frag => {
+            let p0 = if loop_tick == 7 || loop_tick == 27 {
+                fire
+            } else {
+                idle
+            };
+            vec![p0, idle]
+        }
+        ShowcaseEffect::Gatling => {
+            let p0 = if (9..=78).contains(&loop_tick) {
+                fire
+            } else {
+                idle
+            };
+            vec![p0, idle]
+        }
+        ShowcaseEffect::Homing => {
+            let p0 = if loop_tick == 9 { fire } else { idle };
+            vec![p0, idle]
+        }
+        ShowcaseEffect::Remote => {
+            let p0 = if loop_tick == 9 {
+                fire
+            } else if (29..=34).contains(&loop_tick) {
+                TankInput {
+                    right: true,
+                    ..idle
+                }
+            } else {
+                idle
+            };
+            vec![p0, idle]
+        }
+        ShowcaseEffect::MineAndCrate => {
+            let p0 = TankInput {
+                fire: loop_tick == 6,
+                forward: (6..=22).contains(&loop_tick),
+                ..idle
+            };
+            let p1 = TankInput {
+                forward: (40..=88).contains(&loop_tick),
+                ..idle
+            };
+            vec![p0, p1]
+        }
+        ShowcaseEffect::ElToro => {
+            let p0 = if loop_tick == 11 { fire } else { idle };
+            let p1 = if loop_tick == 17 || loop_tick == 19 {
+                fire
+            } else {
+                idle
+            };
+            vec![p0, p1]
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tank_core::EquipmentSnapshot;
+    use tank_core::{EquipmentSnapshot, ProjectileKind};
 
     #[test]
     fn death_ray_showcase_loops_straight_then_curved_and_toggles_old_new_on_same_tick() {
@@ -783,8 +1335,6 @@ mod tests {
         assert_eq!(show.loop_tick(), 1);
         assert_eq!(death_ray_charge_bars(show.interpolator.current(), 0), 0);
 
-        // Verify 3-bar sequential nose charge across the 15-tick warmup:
-        // Tick 20 (trigger pull) -> 0 bars (`None`), Tick 21..25 -> 1 bar, Tick 26..30 -> 2 bars, Tick 31..34 -> 3 bars, Tick 35 -> beam erupts!
         while show.loop_tick() < DEATH_RAY_PRE_FIRE_TICKS {
             show.step_single_tick();
         }
@@ -836,7 +1386,6 @@ mod tests {
         );
         assert!(show.interpolator.current().death_rays()[0].points.is_empty());
 
-        // Advance to tick 42 (active straight beam).
         while show.loop_tick() < 42 {
             show.step_single_tick();
         }
@@ -850,7 +1399,6 @@ mod tests {
             "Phase A must be a straight corridor beam (y0={y0}, y1={y1})"
         );
 
-        // Toggling Old <-> New while paused must NOT advance or mutate `loop_tick` or `alpha`.
         show.step_quarter_tick();
         let tick_before = show.loop_tick();
         let alpha_before = show.alpha();
@@ -859,7 +1407,6 @@ mod tests {
         assert!((show.alpha() - alpha_before).abs() < 1e-6);
         assert_eq!(show.toggle_old_new(), DeathRayRenderStyle::T69FlashCode);
 
-        // Advance to tick 115 (Phase B active curved beam).
         while show.loop_tick() < 115 {
             show.step_single_tick();
         }
@@ -913,6 +1460,196 @@ mod tests {
         assert!(
             saw_fully_gone,
             "shield must completely vanish to 0 before restarting loop"
+        );
+    }
+
+    #[test]
+    fn all_remaining_showcase_stages_execute_full_4399_lifecycles_deterministically() {
+        let mut show = VfxShowcase::new(None);
+
+        // 3. WallSkid: open-air 0 clouds -> stationary wall-push stacks >=35 clouds & >=8 rubble!
+        assert!(show.handle_key("3"));
+        assert_eq!(show.effect(), ShowcaseEffect::WallSkid);
+        for _ in 0..8 {
+            show.step_single_tick();
+        }
+        assert_eq!(
+            show.renderer.vfx().cloud_count(),
+            0,
+            "authentic Flash must emit 0 clouds during open-air driving"
+        );
+        assert!(
+            show.legacy_renderer.vfx().cloud_count() > 0,
+            "legacy 2af1767 comparison panel must show old open-air dust"
+        );
+        while show.loop_tick() < 60 {
+            show.step_single_tick();
+        }
+        assert!(
+            show.renderer.vfx().cloud_count() >= 35,
+            "wall-pushing must stack dense rear smoke clouds (got {})",
+            show.renderer.vfx().cloud_count()
+        );
+        assert!(
+            show.renderer.vfx().spark_count() >= 8,
+            "wall-pushing must emit #4D4D4D dark rubble marks (got {})",
+            show.renderer.vfx().spark_count()
+        );
+
+        // 4. Laser: aimer -> active bouncing beam -> retraction
+        assert!(show.handle_key("4"));
+        assert!(!show.interpolator.current().aimers().is_empty());
+        let mut saw_laser = false;
+        let mut laser_killed = false;
+        for _ in 1..LASER_TOTAL_TICKS {
+            show.step_single_tick();
+            if !show.interpolator.current().lasers().is_empty() {
+                saw_laser = true;
+            }
+            if !show.interpolator.current().tanks()[1].alive {
+                laser_killed = true;
+            }
+        }
+        assert!(saw_laser, "Laser stage must fire bouncing solid laser");
+        assert!(laser_killed, "Laser stage bounced ray must destroy Green tank");
+
+        // 5. Frag: mother bomb -> 40 fragments + dark smoke
+        assert!(show.handle_key("5"));
+        let mut saw_frag_burst = false;
+        for _ in 1..FRAG_TOTAL_TICKS {
+            show.step_single_tick();
+            let frags = show
+                .interpolator
+                .current()
+                .projectiles()
+                .iter()
+                .filter(|p| p.kind == ProjectileKind::Fragment)
+                .count();
+            if frags >= 30 {
+                saw_frag_burst = true;
+            }
+        }
+        assert!(saw_frag_burst, "Frag stage must detonate into 40 spinning shrapnel");
+
+        // 6. Gatling: warmup spin before 1st shot -> 20 shots -> expiration poofs
+        assert!(show.handle_key("6"));
+        let mut saw_warmup_spin_without_bullets = false;
+        let mut max_gatling_in_air = 0usize;
+        for _ in 1..GATLING_TOTAL_TICKS {
+            show.step_single_tick();
+            let in_air = show
+                .interpolator
+                .current()
+                .projectiles()
+                .iter()
+                .filter(|p| p.kind == ProjectileKind::Gatling)
+                .count();
+            if in_air == 0 && show.renderer.vfx().gatling_spin_phase(0).unwrap_or(0) >= 2 {
+                saw_warmup_spin_without_bullets = true;
+            }
+            max_gatling_in_air = max_gatling_in_air.max(in_air);
+        }
+        assert!(
+            saw_warmup_spin_without_bullets,
+            "Gatling barrel must spin during 10-tick warmup before 1st bullet"
+        );
+        assert!(max_gatling_in_air >= 15);
+        assert!(
+            show.interpolator.current().tanks()[0].alive,
+            "Gatling shooter must stay alive through 125-tick bullet timeout poofs"
+        );
+        assert!(
+            show.renderer.vfx().cloud_count() > 0,
+            "Gatling 125-tick lifetime timeout must emit 2u poof smoke"
+        );
+
+        // 7. Homing: 15 launch clouds -> lock-on onto target 1 -> target destroyed
+        assert!(show.handle_key("7"));
+        let mut saw_homing_lock = false;
+        let mut target_killed = false;
+        for _ in 1..HOMING_TOTAL_TICKS {
+            show.step_single_tick();
+            if show
+                .interpolator
+                .current()
+                .projectiles()
+                .iter()
+                .any(|p| p.kind == ProjectileKind::Homing && p.homing_active && p.homing_target == Some(1))
+            {
+                saw_homing_lock = true;
+            }
+            if !show.interpolator.current().tanks()[1].alive {
+                target_killed = true;
+            }
+        }
+        assert!(saw_homing_lock, "Homing stage must lock onto Green tank after 50 ticks");
+        assert!(target_killed, "Homing stage must curve around corner and destroy Green tank");
+
+        // 8. Remote: rear-antenna radar cone -> steered hit -> cone fade
+        assert!(show.handle_key("8"));
+        let mut saw_remote_signal = false;
+        let mut remote_killed = false;
+        for _ in 1..REMOTE_TOTAL_TICKS {
+            show.step_single_tick();
+            if !show.interpolator.current().remote_signals().is_empty() {
+                saw_remote_signal = true;
+            }
+            if !show.interpolator.current().tanks()[1].alive {
+                remote_killed = true;
+            }
+        }
+        assert!(saw_remote_signal, "Remote stage must emit rCSignal radar cone");
+        assert!(remote_killed, "Remote stage steered missile must destroy Green tank");
+
+        // 9. Mine & Crate: crate lands + mine cloaks to 0% + proximity detonation!
+        assert!(show.handle_key("9"));
+        let mut saw_landed_crate = false;
+        let mut saw_cloaked_mine = false;
+        let mut saw_mine_detonation = false;
+        for _ in 1..MINE_CRATE_TOTAL_TICKS {
+            show.step_single_tick();
+            let snap = show.interpolator.current();
+            if snap.crates().iter().any(|c| c.landed) {
+                saw_landed_crate = true;
+            }
+            if snap.mines().iter().any(|m| m.opacity <= 0.001) {
+                saw_cloaked_mine = true;
+            }
+            if saw_cloaked_mine
+                && snap
+                    .projectiles()
+                    .iter()
+                    .filter(|p| p.kind == ProjectileKind::Fragment)
+                    .count()
+                    >= 25
+            {
+                saw_mine_detonation = true;
+            }
+        }
+        assert!(saw_landed_crate, "MineAndCrate stage must spawn and land a crate");
+        assert!(saw_cloaked_mine, "MineAndCrate stage must cloak mine to 0% opacity");
+        assert!(
+            saw_mine_detonation,
+            "MineAndCrate stage must uncloak on approaching tank and detonate"
+        );
+
+        // 0. El Toro: charging snort -> ribbon trails + bullet deflection -> wall crash
+        assert!(show.handle_key("0"));
+        let mut saw_ribbon = false;
+        let mut saw_horn_deflection = false;
+        for _ in 1..EL_TORO_TOTAL_TICKS {
+            show.step_single_tick();
+            if !show.interpolator.current().toro_trails().is_empty() {
+                saw_ribbon = true;
+            }
+            if show.renderer.vfx().spark_count() >= 10 {
+                saw_horn_deflection = true;
+            }
+        }
+        assert!(saw_ribbon, "ElToro stage must render 4-frame solid chassis ribbon quads");
+        assert!(
+            saw_horn_deflection,
+            "ElToro stage must deflect incoming bullet off horns with 10 baseColor dots"
         );
     }
 }

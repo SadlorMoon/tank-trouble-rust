@@ -18,7 +18,7 @@ use std::rc::{Rc, Weak};
 use tank_client::audio::SoundCue;
 use tank_client::painter::Viewport;
 use tank_client::ui::{ClientApp, HostCommand, ImeFocusSpec, MenuTab, PointerCursor};
-use tank_client::{default_4399_skin_paths, DuelPreset, MouseMode, RawAssetPack};
+use tank_client::{default_4399_skin_paths, DuelPreset, MouseMode, RawAssetPack, ShowcaseEffect};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -114,11 +114,16 @@ impl PlayBootConfig {
             let v_trim = val.trim();
 
             if key.eq_ignore_ascii_case("vfx") {
-                cfg.vfx = parse_bool_param(v_trim)
-                    || v_trim.eq_ignore_ascii_case("death_ray")
-                    || v_trim.eq_ignore_ascii_case("deathray")
-                    || v_trim.eq_ignore_ascii_case("shield")
-                    || v_trim == "2";
+                if v_trim == "0"
+                    || v_trim.eq_ignore_ascii_case("false")
+                    || v_trim.eq_ignore_ascii_case("no")
+                    || v_trim.eq_ignore_ascii_case("off")
+                {
+                    cfg.vfx = false;
+                } else {
+                    cfg.vfx =
+                        parse_bool_param(v_trim) || ShowcaseEffect::from_query_param(v_trim).is_some();
+                }
             } else if key.eq_ignore_ascii_case("bench") {
                 cfg.bench = parse_bool_param(v_trim);
             } else if key.eq_ignore_ascii_case("seed") {

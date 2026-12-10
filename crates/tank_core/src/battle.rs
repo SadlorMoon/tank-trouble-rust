@@ -1191,6 +1191,9 @@ impl Battle {
             rng: &mut self.rng,
             particles: &mut self.skid_particles,
         };
+        for tank in &mut self.tanks {
+            tank.last_skid_step = crate::tank::TransientSkidStep(None);
+        }
         for (tank, &input) in self.tanks.iter_mut().zip(inputs) {
             if tank.is_alive()
                 && !self.special.locks_control(tank)

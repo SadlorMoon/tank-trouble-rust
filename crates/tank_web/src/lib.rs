@@ -1591,11 +1591,17 @@ pub(crate) fn boot_vfx_showcase_shell(canvas_id: &str, search: &str) -> Result<(
         let (k, v) = pair.split_once('=').unwrap_or((pair, "1"));
         let k = k.trim();
         let v = v.trim();
-        if k.eq_ignore_ascii_case("vfx") || k.eq_ignore_ascii_case("effect") {
-            if v.eq_ignore_ascii_case("shield") || v == "2" {
-                showcase.set_effect(ShowcaseEffect::Shield);
-            } else if v.eq_ignore_ascii_case("death_ray") || v.eq_ignore_ascii_case("deathray") {
+        if k.eq_ignore_ascii_case("vfx") {
+            if v != "1" && v != "0" {
+                if let Some(eff) = ShowcaseEffect::from_query_param(v) {
+                    showcase.set_effect(eff);
+                }
+            }
+        } else if k.eq_ignore_ascii_case("effect") || k.eq_ignore_ascii_case("stage") {
+            if v == "1" {
                 showcase.set_effect(ShowcaseEffect::DeathRay);
+            } else if let Some(eff) = ShowcaseEffect::from_query_param(v) {
+                showcase.set_effect(eff);
             }
         } else if k.eq_ignore_ascii_case("compare") || k.eq_ignore_ascii_case("split") {
             showcase.set_split_compare(matches!(v, "1" | "true" | "yes" | "on"));

@@ -23,7 +23,10 @@ use crate::vfx::{next_vfx_sprite_id, CloudLayer, DeathRayRenderStyle, Vfx};
 use crate::{BusyFrameCounts, RawAssetPack};
 
 pub use hud::HudTracker;
-pub use tank::{draw_toro_horns_painter, draw_vector_tank, turret_variant, TankColors};
+pub use tank::{
+    draw_toro_horns_painter, draw_vector_tank, turret_variant, turret_variant_with_gatling,
+    TankColors,
+};
 
 pub const PAGE: u32 = 0xFFFFFF;
 pub const FLOOR: u32 = 0xE6E6E6;
@@ -328,6 +331,7 @@ impl SceneRenderer {
 
     pub fn set_death_ray_style(&mut self, style: DeathRayRenderStyle) {
         self.death_ray_style = style;
+        self.vfx.set_style(style);
     }
 
     fn cached_maze_content_hash(&mut self, snapshot: &RenderSnapshot, viewport: Viewport) -> u64 {
@@ -999,7 +1003,8 @@ fn draw_game_arena(
                 turret
             } else {
                 let age = vfx.shot_age(snapshot, tank.id, tank.weapon);
-                turret_variant(snapshot, tank, age)
+                let gatling_phase = vfx.gatling_spin_phase(tank.id);
+                turret_variant_with_gatling(snapshot, tank, age, gatling_phase)
                     .and_then(|name| skin.turret_variant(name, team))
                     .unwrap_or(turret)
             };
@@ -1023,6 +1028,13 @@ fn draw_game_arena(
                 );
             }
         } else {
+            let gatling_phase = vfx
+                .gatling_spin_phase(tank.id)
+                .or_else(|| {
+                    vfx.shot_age(snapshot, tank.id, tank.weapon)
+                        .map(|a| a as u32)
+                })
+                .map_or(0, |p| (p % 3) as u8);
             draw_vector_tank(
                 painter,
                 world_xf,
@@ -1031,6 +1043,7 @@ fn draw_game_arena(
                 tank.tank_scale,
                 tank.weapon,
                 tank::death_ray_charge_bars(snapshot, tank.id),
+                gatling_phase,
                 TankColors::player_for_snapshot(tank.id, snapshot, laika),
             );
             if toro {
@@ -1060,6 +1073,8 @@ fn draw_game_arena(
     vfx.draw_dots(painter, frame, origin, false, false, laika);
     if death_ray_style == DeathRayRenderStyle::Desktop2af1767 {
         vfx.draw_legacy_wall_chips(painter, frame, origin);
+        vfx.draw_legacy_flashes(painter, frame, origin, false);
+        vfx.draw_legacy_flashes(painter, frame, origin, true);
     }
     vfx.draw_shields(painter, frame, origin, laika);
 
@@ -1109,7 +1124,19 @@ fn draw_mines(
         }
         let active_ticks = vfx.mine_active_ticks(index, snapshot);
         let lit = active_ticks.is_some_and(|ticks| ticks % 20 < 10);
-        let team_color = TankColors::player_for_snapshot(mine.owner, snapshot, laika).energy;
+        let team_color = TankColors::player_for_snapshot(mine.owner, snapshot, laika).turret;
+        if vfx.style() == DeathRayRenderStyle::Desktop2af1767 {
+            let ring_a = (110.0 * mine.opacity).round().clamp(0.0, 255.0) as u8;
+            if ring_a > 2 {
+                painter.stroke_circle(
+                    center.x as f32,
+                    center.y as f32,
+                    mine.trigger_radius as f32,
+                    Rgba::rgba(team_color, ring_a),
+                    StrokeStyle::solid((0.9 * unit) as f32),
+                );
+            }
+        }
 
         if let Some(sprite) = skin.and_then(|skin| {
             let team = Team::player_for_snapshot(mine.owner, snapshot, laika);

@@ -143,6 +143,15 @@ pub fn turret_variant(
     tank: &TankSnapshot,
     shot_age: Option<u64>,
 ) -> Option<&'static str> {
+    turret_variant_with_gatling(snapshot, tank, shot_age, None)
+}
+
+pub fn turret_variant_with_gatling(
+    snapshot: &RenderSnapshot,
+    tank: &TankSnapshot,
+    shot_age: Option<u64>,
+    gatling_spin_phase: Option<u32>,
+) -> Option<&'static str> {
     let has_shot = |kind| {
         snapshot
             .projectiles()
@@ -162,13 +171,21 @@ pub fn turret_variant(
             3 => Some("frag_recover_3"),
             _ => None,
         },
-        WeaponKind::Gatling => match shot_age? % 3 {
-            1 => Some("gatling_spin_2"),
-            2 => Some("gatling_spin_3"),
-            _ => None,
-        },
-        WeaponKind::Homing if has_shot(ProjectileKind::Homing) => Some("homing_spent"),
-        WeaponKind::RcMissile if tank.control_locked && has_shot(ProjectileKind::RcMissile) => {
+        WeaponKind::Gatling => {
+            let phase = gatling_spin_phase.or_else(|| shot_age.map(|a| a as u32))?;
+            match phase % 3 {
+                1 => Some("gatling_spin_2"),
+                2 => Some("gatling_spin_3"),
+                _ => None,
+            }
+        }
+        WeaponKind::Homing if tank.missile_launched || has_shot(ProjectileKind::Homing) => {
+            Some("homing_spent")
+        }
+        WeaponKind::RcMissile
+            if (tank.missile_launched || tank.control_locked)
+                && has_shot(ProjectileKind::RcMissile) =>
+        {
             Some("remote_spent")
         }
         WeaponKind::DeathRay => {
@@ -267,6 +284,7 @@ pub fn draw_toro_horns_painter(
     painter.set_transform(world_xf);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_vector_tank(
     painter: &mut dyn Painter,
     world_xf: Affine2d,
@@ -275,6 +293,7 @@ pub fn draw_vector_tank(
     size: f64,
     weapon: WeaponKind,
     death_ray_bars: u8,
+    gatling_phase: u8,
     colors: TankColors,
 ) {
     let local_xf = Affine2d::scale(size as f32, size as f32)
@@ -302,7 +321,7 @@ pub fn draw_vector_tank(
         StrokeStyle::solid(2.4),
     );
 
-    draw_vector_barrel(painter, weapon, death_ray_bars, colors);
+    draw_vector_barrel(painter, weapon, death_ray_bars, gatling_phase, colors);
 
     painter.fill_circle(0.0, 4.0, 21.0, Rgba::rgb(colors.shade));
     painter.fill_circle(0.0, 1.0, 21.0, Rgba::rgb(TRACK));
@@ -337,6 +356,7 @@ fn draw_vector_barrel(
     painter: &mut dyn Painter,
     weapon: WeaponKind,
     death_ray_bars: u8,
+    gatling_phase: u8,
     colors: TankColors,
 ) {
     let barrel = colors.turret;
@@ -356,7 +376,12 @@ fn draw_vector_barrel(
             outlined_rect(painter, -15.0, -55.0, 30.0, 12.0, colors.shade);
         }
         WeaponKind::Gatling => {
-            for (x, y) in [(-12.0, -52.0), (-4.0, -56.0), (4.0, -52.0)] {
+            let ys = match gatling_phase % 3 {
+                1 => [-56.0_f32, -52.0, -52.0],
+                2 => [-52.0_f32, -52.0, -56.0],
+                _ => [-52.0_f32, -56.0, -52.0],
+            };
+            for ((x, _), y) in [(-12.0, 0), (-4.0, 1), (4.0, 2)].into_iter().zip(ys) {
                 outlined_rect(painter, x, y, 8.0, 43.0, barrel);
             }
             outlined_rect(painter, -12.0, -44.0, 24.0, 7.0, colors.shade);
