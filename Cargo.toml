@@ -6,7 +6,6 @@ members = [
     "crates/tank_server",
     "crates/tank_desktop",
     "crates/tank_parity",
-    "crates/tank_wasm",
     "crates/tank_sim_wasm",
     "crates/tank_arena",
     "crates/tank_client",

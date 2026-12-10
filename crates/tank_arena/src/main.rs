@@ -39,8 +39,7 @@ ARENA OPTIONS:
   --start-weapon <SLOT>:<W>   Repeatable: bullet|laser|frag|gatling|homing|remote|rc_missile|death_ray|mine
   --start-equip <SLOT>:<E>    Repeatable: shield|el_toro|none
   --spread-spawns             Spread initial tank spawns maximally across maze cells
-  --team-2v2                  Enable 2v2 team mode (requires 4 bots: slots 0&1 Red vs slots 2&3 Blue)
-  --teams <T0,T1,...>         Arbitrary custom team IDs per slot (e.g. 0,1,1 for 1v2; 0,0,1,1,1 for 2v3; 0,0,1,1,2,2 for 2v2v2)
+  --teams <T0,T1,...>         Custom team IDs per slot (e.g. 0,0,1,1 for 2v2; 0,1,1 for 1v2; 0,0,1,1,2,2 for 2v2v2)
   --spawn-crate-at-start      Attempt to spawn one crate at tick 0 of each round
   --replay <PATH>             Save .ttrep v2 replay (round 1 if --rounds 1, else most action-packed round)
   --telemetry <PATH>          Write full JSON TelemetryReport to file
@@ -337,7 +336,8 @@ fn parse_args_from(raw_args: Vec<String>) -> Result<CliCommand, String> {
                 config.spread_spawns = true;
             }
             "--team-2v2" => {
-                config.team_2v2 = true;
+                // Hidden backward-compatible alias for `--teams 0,0,1,1`.
+                config.teams = Some(vec![0, 0, 1, 1]);
             }
             "--teams" => {
                 let val = args.next().ok_or_else(|| {
@@ -601,5 +601,34 @@ mod tests {
                 .collect()
         )
         .is_err());
+    }
+
+    #[test]
+    fn cli_team_2v2_flag_is_alias_for_teams_0_0_1_1() {
+        let cmd = parse_args_from(
+            [
+                "--bot",
+                "laika",
+                "--bot",
+                "laika",
+                "--bot",
+                "laika",
+                "--bot",
+                "laika",
+                "--team-2v2",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        )
+        .unwrap();
+
+        match cmd {
+            CliCommand::Arena { config, .. } => {
+                assert_eq!(config.teams, Some(vec![0, 0, 1, 1]));
+                assert!(!config.team_2v2);
+            }
+            _ => panic!("expected Arena command"),
+        }
     }
 }

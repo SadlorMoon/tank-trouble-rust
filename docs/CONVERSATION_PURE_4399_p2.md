@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录（p2）
 
 > 对话 ID：`6cb9daeb-737e-4690-8066-ec796cfd7be8`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399_p2.jsonl`（共 1311 条步骤事件）
-> 完整无截断渲染：19 轮用户输入，85 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399_p2.jsonl`（共 1442 条步骤事件）
+> 完整无截断渲染：20 轮用户输入，95 条助手回复
 > 历史 Part 1 归档：`docs/CONVERSATION_PURE_4399.md`（`229e06ff`，只读封存）
 
 ---
@@ -780,3 +780,64 @@ Release 版 `tank_web.wasm`、`tank_server.exe` 与 `tank_desktop.exe` 已构建
 ### Assistant #85 (2026-12-10T07:11:28Z)
 
 `wasm-bindgen` 已重新生成 `web/pkg/` 产物，已派发 `Neon High` 测试子代理做最后一次 `tank_client` + `tank_web` 单测与 `1280×590` 触屏键位 PNG 复核。
+
+### Assistant #86 (2026-12-10T07:18:16Z)
+
+### 1. 改了什么（`main@2155874` / `747cffa`）
+- 在 `crates/tank_client` 补齐 [spectator_hud.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/spectator_hud.rs)（三态防遮挡头顶名牌 + `SimEvent::Kill` 武器胶囊击杀流，已按要求彻底删除坦克观战尾迹）、[touch.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/touch.rs)（`smart`/`heading` 单摇杆、9 连点开火、横竖屏独立键位编辑器、CSS `90°` 软横屏逆变换与碰键鼠自动隐藏）、[net_client.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/net_client.rs)（含 `T0.5` 双阶段 `LobbyUpdate` 回显确认开局、`T3` `BotBridge` 与 `T4` `*_ext` 收发）、[audio.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/audio.rs)（31 音效状态机）、[replay_player.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/replay_player.rs)（`.ttrep` v1/v2 百帧关键帧、五档变速、`G` 残局接管与 `Backspace` 比特级退回）及 [ui.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/ui.rs) 完整 4-Tab 浅色菜单。
+- 在 [web_audio.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_web/src/web_audio.rs)、[play_shell.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_web/src/play_shell.rs) 与 [play.html](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/web/play.html) 打通零手写业务 JS 的 Web Audio `-10dB` 压缩混音与手势/切后台恢复、二进制 `WebSocket`、透明 `#tank-ime-input` 中文输入法与粘贴、Mod 皮肤/音效热切换及回放自动上传/离线补传/拖拽导入导出；在 [http.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_server/src/http.rs) 与 [main.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_desktop/src/main.rs) 新增 `/api/preferences` 落盘与 `tank_desktop.exe --play`（`tank_web_bg.wasm` Release 原始 `1,634.11 KB` / `gzip -9` `594.82 KB`）。
+- 已 `kill` 掉卡死在读图压缩循环的旧浏览器子代理 `c64a52c1`，修复其日志暴露的浏览器失焦锁键问题，并更新 [frontend_inventory.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/frontend_inventory.md)、[ROADMAP.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/ROADMAP.md) 与 Part 2 对话归档推送 `origin/main`。
+
+### 2. 测了什么和没测什么
+- **已测**：
+  - 全工作区 **304/304** 项单测通过（`RUSTFLAGS="-D warnings"` 0 警告）、`py -3 tools/e2e_smoke.py` 通过、`tank_server` 跨随机端口（`:28991` → `:28992`）`/api/preferences` 重启持久化通过；
+  - `render_png` 桌面 `1384×960` 与手机 `1280×590` 双分辨率 PNG 核验通过（[t6_3_multi_8p_1384x960.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/t6_3_multi_8p_1384x960.png)、[t6_3_settings_1384x960.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/t6_3_settings_1384x960.png)、[t6_6_replay_bar_1384x960.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/t6_6_replay_bar_1384x960.png)、[t6_4_touch_mobile_1280x590.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/t6_4_touch_mobile_1280x590.png)）；
+  - 本机浏览器实机跑通 `/play.html` 本地 2P 操控与自动存回放、**新前端 `/play.html` 与旧前端 `/` 同房 `t6_coexist_pro` 帧同步对战（`0 不同步`、[final_step_16.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/browser_evidence/4cfde846-cade-409d-be71-2aa70bd72f10/final_step_16.png)）**，以及 Tab 4 加载回放 → `G` 残局接管 → `Backspace` 精确退回 `#181/956` 帧（[final_step_28.png](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/browser_evidence/4cfde846-cade-409d-be71-2aa70bd72f10/final_step_28.png)，`0` 控制台错误）。
+- **没测（附直接试玩验证方法，本地 `:18080` 服务已保持运行）**：
+  - 真人主观操控手感（键盘/经典鼠标/手机摇杆）、手机蜂窝流量下 `T6.5` 联机延迟、iOS Safari / macOS Safari / Firefox 实机及 `tank_desktop.exe --play` 窗口手操未测；
+  - **电脑浏览器直接试玩**：打开 http://127.0.0.1:18080/play.html
+  - **局域网手机直接试玩**：打开 http://[LAN_IP]:18080/play.html
+  - **桌面壳直接试玩**：在 `tank-trouble-rust` 目录运行 `.\target\release\tank_desktop.exe --play`
+
+### 3. 需要拍板的事
+- 请在电脑和手机上试玩 `/play.html`（及 `tank_desktop.exe --play`）：确认手感、摇杆模式（默认 `智能双向`，可在设置切 `车头跟随`）与界面无误后告诉我，我再执行 `T6.7` 把默认 `/` 切到纯 Rust 前端并物理删除旧 JS 与 `crates/tank_wasm`。
+
+## User #20 (2026-12-10T07:23:45Z)
+
+不管，先直接把规划的东西全做完我再测，然后注意不要再发生上面那样卡40分钟的情况
+
+### Assistant #87 (2026-12-10T07:26:48Z)
+
+收到，直接把任务单里已定稿的收尾项一并做完（`T6.7` 切换默认入口 `/` 并彻底删除旧 JS 与 `crates/tank_wasm`、`T0.4` 服务端隐身雷反向验证测试、`T0.7` Arena 清理、`T0.8` `sim.wasm` 追踪弹发射态探针 `0.14%` 误差修复与全武器统计），已开启 3 个无交集 `Carbon High` 子代理并行执行并挂载 4 分钟超时看门狗杜绝卡死。
+
+### Assistant #88 (2026-12-10T07:30:09Z)
+
+`T6.7` 默认入口 `/` 切换与旧 JS / `crates/tank_wasm` 物理清理已完成并完成代码审核，同步更新了服务端静态资源集成测试断言；正在等待 `T0.4/T0.7` 与 `T0.8` 两个编码子代理回报。
+
+### Assistant #89 (2026-12-10T07:32:10Z)
+
+`T0.4`（服务端隐身雷测试去开局观察种子 + 同帧反向对照断言）与 `T0.7`（跨平台零警告导入、`--teams` 文档统一与 `reply_tick != obs.tick` 严格帧校验）已完成并通过 `git diff` 审核，当前仅剩 `T0.8` 模拟器探针修复与全武器统计子代理收尾中。
+
+### Assistant #90 (2026-12-10T07:35:37Z)
+
+看门狗检查确认 `T0.8` 子代理运行健康（0 压缩循环，刚完成引擎对比审查），已催促其直接落盘 `crates/tank_sim_wasm/src/lib.rs` 修复与两项全武器统计单测。
+
+### Assistant #91 (2026-12-10T07:38:58Z)
+
+三项编码改动（`T6.7`、`T0.4/T0.7`、`T0.8`）已全部落盘并完成 `git diff` 审查，当前正在执行 `tank_sim_wasm` 的 `T0.8` 60 种子与 8 武器逐帧对比测试，随后重编译全套 Release 产物并跑终验。
+
+### Assistant #92 (2026-12-10T07:41:40Z)
+
+`T0.8` 根因已实测闭环（修复飞行中 `Homing` 的 `missile_launched` 探针后，60 种子 `16,378` 帧中未明原因漂移从 `16` 帧降为 **`0` 帧**，`homing` 与 `remote` 开局武器测试 `pose_no_rng` 均为 `0.00%`）；当前正在重打包 `web/pkg`、`sdk/sim.wasm` 与三端 Release 可执行文件。
+
+### Assistant #93 (2026-12-10T07:43:48Z)
+
+全套 Release 产物（`web/pkg/`、`sdk/sim.wasm`、`tank_server.exe`、`tank_arena.exe`、`tank_desktop.exe`）已编译完成并重启 `:18080`，已并行派发 3 个 `Neon High` 测试子代理执行全工作区单测 + `e2e_smoke.py`、默认根路径 `/` 浏览器验证与局域网真机快检（附 3.5 分钟看门狗）。
+
+### Assistant #94 (2026-12-10T07:44:50Z)
+
+局域网真机 `[LAN_IP]` 当前处于安全[REDACTED]已即时跳过不卡等待；正在等待本机默认入口 `/` 浏览器验证与全工作区单测 / `e2e_smoke.py` 回报。
+
+### Assistant #95 (2026-12-10T07:47:59Z)
+
+默认入口 `/` 已在浏览器跑通（0 控制台错误、0 旧 JS 请求），刚清理了测试缓存在 `127.0.0.1` 的 `touch_pinned` 配置并用干净的 `localhost:18080` 做单步桌面默认无触控层确认，同时等待全工作区单测与 `e2e_smoke.py` 汇总结果。

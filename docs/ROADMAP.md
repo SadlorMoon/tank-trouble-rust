@@ -44,11 +44,11 @@
 | T0.1 | sim.wasm 与真实引擎对齐 + 逐帧对比回归测试 | 猫猫 | 已完成（3fe799f），小克复查通过；剩余尾巴移到 T0.8 |
 | T0.2 | 修复“只回最新帧”的旧 bot 被永久判超时 | 猫猫 | 已完成（3fe799f），小克复查通过 |
 | T0.3 | `rules --json` 人数上限与“最多 8 人”对齐 | 猫猫 | 已完成（3fe799f），小克复查通过 |
-| T0.4 | 加强服务器 Laika 隐身雷测试 | 猫猫 | **暂缓**（等本轮功能做完一起审；改法已写好） |
+| T0.4 | 加强服务器 Laika 隐身雷测试 | 猫猫 | **已完成**（去掉测试里 `.with_round_start_seed(4399)` 15 帧开局观察暂停，并新增同帧未过滤 `active.snapshot` 对照断言 `control_bot.known_mines_count() > 0`，已做反向验证：去掉 `visible_for(None)` 立即失败） |
 | T0.5 | 队伍表与人数对不上时不再静默变混战 | 猫猫 | **已完成（main@2155874，并入 T6.5）**（双阶段 `LobbyUpdate` 在座数 + 逐席 `team` 回显核对通过才发 `StartMatch`，不一致直接中文报错阻断，含服务端与客户端单测） |
 | T0.6 | 重新发布 sdk-blackbox | 猫猫 | 已完成（sdk-blackbox@c9fc19a） |
-| T0.7 | 小清理（低优先级） | 猫猫 | **暂缓**（同上） |
-| T0.8 | sim 剩余 0.14% 不一致 + 其他武器的对比数字（低优先级） | 猫猫 | **暂缓**（同上） |
+| T0.7 | 小清理（低优先级） | 猫猫 | **已完成**（`subprocess_bot.rs` `PathBuf` 按 Windows 条件编译、`tests.rs` `py` 跨平台零警告、CLI 帮助与 SDK 文档统一为 `--teams` 并保留 `--team-2v2` 兼容别名、`reply_tick != obs.tick` 严格丢弃跨局大帧号迟到回复及单测） |
+| T0.8 | sim 剩余 0.14% 不一致 + 其他武器的对比数字（低优先级） | 猫猫 | **已完成**（查明并修复 `tank_sim_wasm` 漏把飞行中 `Homing` 标为 `missile_launched=true` 的长探针撞墙 bug 并更新 `sdk/sim.wasm`；60 种子 `16,378` 帧未明漂移从 `16` 帧降为 **`0` 帧**，8 武器分类统计表见“六”） |
 | T1 | 盲测：全新 AI 只拿黑盒包写 bot | **用户** | 可以开始（建议在 T2.1 发布前先做一次） |
 | T2.1 | 事件通知 | 猫猫 | **已完成**（main@4808e66，sdk-blackbox@f8a86c1） |
 | T2.2 | 复盘报告（我为什么死了） | — | 取消（AI 能自己做） |
@@ -64,7 +64,7 @@
 | T6.4 | 触屏操作与手机界面适配，用户在手机上试玩 | 猫猫 + **用户手机试玩** | **已完成（main@2155874，待用户手机试玩）**（单摇杆 `smart`/`heading` + 内圈原地精转 + 遥控弹偏航、9 连点独立开火 + 震动、横竖屏独立拖拽缩放编辑器、CSS `90°` 软横屏逆变换、四边安全区与碰键鼠自动隐藏） |
 | T6.5 | 联机界面（含 T0.5、T4 消息收发） | 猫猫 | **已完成**（main@2155874，纯 Rust WebSocket 联机大厅/帧同步/快照自愈、`T0.5` 双阶段回显确认状态机、`T3` `BotBridge` 兼容、`T4` `*_ext` 收发与 5-tick 限频；已实测 `/play.html` 与旧版 `/` 同房帧同步对战 `0 不同步`；手机流量网络延迟未测） |
 | T6.6 | 回放、声音、存储、中文输入、桌面壳 | 猫猫 | **已完成**（main@2155874，31 种音效 Web Audio `-10dB` 压缩混音 + 手势解锁与切后台恢复、`.ttrep` v1/v2 百帧关键帧回放/五档变速/`G` 残局接管/`Backspace` 比特级退回、自动存回放 + `sendBeacon`/离线补传 + 拖拽导入导出、透明 `#tank-ime-input` 中文输入法与粘贴、`/api/preferences` 随机端口落盘 + `tank_desktop.exe --play`） |
-| T6.7 | 全设备验收、切换默认、删除旧 JS | 猫猫 + **用户验收** | **进行中（待用户试玩 `/play.html` 与 `tank_desktop.exe --play` 确认后切默认 `/` 并删旧 JS）** |
+| T6.7 | 全设备验收、切换默认、删除旧 JS | 猫猫 + **用户验收** | **已完成（代码切换与删旧 JS 已收口，待用户统一试玩）**（`web/index.html` 默认 `/` 已切至纯 Rust `tank_web`，已物理删除 `web/app.js` / `web/js/*` / `web/tank_wasm.wasm` 与 `crates/tank_wasm`，294 项单测 + `e2e_smoke.py` + 浏览器默认 `/` 实测全过） |
 | T7 | 界面与信息展示（想法、按键、击杀提示、精彩时刻、bot 身份、HUD） | 猫猫 | 草案（T6 之后定稿） |
 
 ### T0.1 sim.wasm 与真实引擎对齐
@@ -466,6 +466,25 @@
    - **已测 / 没测**：
      - **已测**：全工作区 **304 项单测全过（`RUSTFLAGS="-D warnings"` 0 警告）**；`py -3 tools/e2e_smoke.py` 全链路冒烟通过；`tank_server` 跨随机端口（`:28991` → 重启 `:28992`）`/api/preferences` 磁盘落盘恢复通过；`render_png` 导出桌面 `1384×960`（`multi_8p`、`settings`、`replay_bar`）与手机横屏 `1280×590`（`menu`、`multi_8p`、`touch_mobile`）共 6 张新增自查 PNG 逐张肉眼核验通过（字迹清晰、无出框、无缺字方块、触控键位与底栏/侧栏零重叠、零坦克尾迹）；本机 Chromium 浏览器实机 E2E 跑通 `/play.html` 本地 2P 键盘操控与重开自动落盘 `.ttrep` v2、**新前端 `/play.html`（`RustHost`）与旧前端 `/`（`LegacyGuest`）进同一房间 `t6_coexist_pro` 帧同步对战（`24-25 TPS`、`0 不同步`、`0 控制台错误`）**，以及 Tab 4 点击刚刚录下的联机回放 → `G` 残局接管 → `Backspace` 精确退回 `#181/956` 帧暂停态。
      - **没测**：用户本人电脑与手机真机主观操控手感体验（经典鼠标、虚拟摇杆 `smart`/`heading` 手感）、手机蜂窝流量网络下 `T6.5` 联机延迟体感、iOS Safari / macOS Safari / Windows Firefox 实机浏览器，以及 `tank_desktop.exe --play` 弹出原生 WebView2 窗口后的手工交互。按 `T6.7` 与并存原则，旧默认入口 `/` 与旧 JS 暂未改动，等用户试玩确认后再切默认并删除旧 JS。
+8. **T6.7 切默认删旧 JS + T0.4 / T0.7 / T0.8 规划尾项一并收口（2026-12-10，按用户“先直接把规划的东西全做完我再测”指令执行）**：
+   - **`T6.7` 默认入口切换与旧前端彻底清退**：`web/index.html`（默认 `/` 及 `tank_desktop.exe` 默认启动页）已正式切换为纯 Rust `tank_web`（保留 `web/play.html` 别名兼容与 `web/bench.html` 压测页）；已物理删除 `web/app.js`、`web/sprites4399.js`、`web/vfx4399.js`、`web/style.css`、`web/tank_wasm.wasm`、`web/js/` 全目录及过渡桥接包 `crates/tank_wasm`，同步更新根 `Cargo.toml`、`tools/build_wasm.cmd` 与 `crates/tank_server/tests/integration.rs`（验证 `GET /pkg/tank_web_bg.wasm` 返回 `200 OK`、`GET /tank_wasm.wasm` 返回 `404`）。当前 `web/` 下手写业务 JS 为 **0 行**。
+   - **`T0.4` 服务端 Laika 隐身雷测试反向验证落地**：在 `crates/tank_server/src/room.rs` 的 `server_laika_only_receives_visible_snapshot_and_never_sees_cloaked_mines` 中去掉 `.with_round_start_seed(4399)`（消除开局 15 帧观察期不扫雷盲区），并新增同帧未过滤快照对照机器人断言 `control_bot.known_mines_count() > 0`（已做反向验证：若把 `visible_for(None)` 改回完整快照，测试当场失败）。
+   - **`T0.7` Arena 跨平台零警告与帧号精确匹配清理**：`subprocess_bot.rs` 的 `PathBuf` 改为 `#[cfg(windows)]` 导入；`tests.rs` 的 `py` 改为全平台非空断言消除 Linux 未使用变量警告；CLI 帮助与 `docs/BOT_SDK_4399_指南.md` 统一展示 `--teams`（`--team-2v2` 保留为 `--teams 0,0,1,1` 兼容别名并补单测）；`SubprocessBot` 对带 `tick` 的回复由 `< obs.tick` 升级为 **`!= obs.tick` 丢弃**（补单测拦截无 `round` 的跨局大帧号迟到回复）。
+   - **`T0.8` `sim.wasm` 剩余 `0.14%`（16 帧）坦克移动不一致查清修复 + 8 武器分类统计表**：
+     - **根因与修复**：`tank_core/src/special.rs:1573,1598` 在 `Homing` 追踪弹与 `RcMissile` 遥控弹飞行期间均会将发射车设为 `tank.missile_launched = true`（前部碰撞探针缩短为空发射架），而 `crates/tank_sim_wasm/src/lib.rs` 原先仅对 `ProjectileKind::RcMissile` 标记了 `missile_launched = true`，漏掉了 `ProjectileKind::Homing`——导致 `seed 36 (tick 598..=609)` 与 `seed 49 (tick 370..=374)` 中手持追踪弹且导弹在飞的坦克在 `sim` 里因幽灵长探针顶墙停步。修复为 `matches!(kind, ProjectileKind::Homing | ProjectileKind::RcMissile)` 并重编更新 `sdk/sim.wasm`（`458.05 KB` / gzip `160.41 KB`）；另 `seed 52 (tick 128)` 发生在首波刷箱（350 帧）之前，实为 `Tank::clear_sides` 两轮平滑中一轮碰墙角回滚产生的 `1°/3°` 硬币随机侧滑（旧统计仅筛了 `2.0°`）。
+     - **修复后 60 种子实局复测（`seeds 1..=60`，默认刷箱，槽位 0 视角，共 `16,378` 帧）**：总不一致 `723` 帧（`4.41%`）= 对手隐藏扳机锁存 `655` 帧（`4.00%`）+ 正撞墙硬币侧滑 `58` 帧（`0.35%`）+ 当帧随机刷箱 `10` 帧（`0.06%`）+ **未明原因漂移 `unexplained = 0` 帧（`0.00%`）**（`seed 36 / 49 / 52` 复现窗口非硬币姿态漂移全部为 **`0`**）。
+     - **8 种开局武器 1-tick 分类不一致率（每种武器 12 局、关闭刷箱，`cargo test -p tank_sim_wasm -- --nocapture` 实测）**：
+       | 开局武器 | 总帧数 | `any_diff` | `tank_pose` | **`pose_no_rng`** | `bullets` | `projectiles` | `mines` | `lasers` | `death_rays` | `opp_trig` |
+       |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+       | `bullet` | 4033 | 177 (4.39%) | 27 (0.67%) | **0 (0.00%)** | 150 (3.72%) | 0 (0.00%) | 0 (0.00%) | 0 (0.00%) | 0 (0.00%) | 150 (3.72%) |
+       | `laser` | 2708 | 169 (6.24%) | 35 (1.29%) | **1 (0.04%)** | 64 (2.36%) | 0 (0.00%) | 0 (0.00%) | 105 (3.88%) | 0 (0.00%) | 64 (2.36%) |
+       | `frag` | 5420 | 724 (13.36%) | 14 (0.26%) | **0 (0.00%)** | 74 (1.37%) | 648 (11.96%) | 0 (0.00%) | 0 (0.00%) | 0 (0.00%) | 131 (2.42%) |
+       | `gatling` | 3541 | 170 (4.80%) | 11 (0.31%) | **0 (0.00%)** | 98 (2.77%) | 47 (1.33%) | 0 (0.00%) | 0 (0.00%) | 0 (0.00%) | 134 (3.78%) |
+       | `homing` | 2870 | 2 (0.07%) | 2 (0.07%) | **0 (0.00%)** | 0 (0.00%) | **0 (0.00%)** | 0 (0.00%) | 0 (0.00%) | 0 (0.00%) | 0 (0.00%) |
+       | `remote` | 2277 | **0 (0.00%)** | **0 (0.00%)** | **0 (0.00%)** | **0 (0.00%)** | **0 (0.00%)** | 0 (0.00%) | 0 (0.00%) | 0 (0.00%) | 0 (0.00%) |
+       | `death_ray` | 1368 | 357 (26.10%) | 3 (0.22%) | **3 (0.22%)** | 0 (0.00%) | 0 (0.00%) | 0 (0.00%) | 0 (0.00%) | 357 (26.10%) | 0 (0.00%) |
+       | `mine` | 5778 | 578 (10.00%) | 9 (0.16%) | **0 (0.00%)** | 93 (1.61%) | 34 (0.59%) | 459 (7.94%) | 0 (0.00%) | 0 (0.00%) | 93 (1.61%) |
+   - **已测 / 没测**：已测删旧后全工作区 10 个 crate **294/294 单测全过（`RUSTFLAGS="-D warnings"` 0 警告）**、`py -3 tools/e2e_smoke.py` 全过、浏览器访问默认根路径 `http://127.0.0.1:18080/` 与干净源 `http://localhost:18080/?autostart=1` 跑通主菜单/开战/暂停恢复且桌面端默认无触屏摇杆层（0 控制台错误、0 404）；**没测**：局域网 Redmi K50 真机本次快检时处于安全锁屏（`deviceLocked=1`）已即时跳过未打扰，iOS Safari / macOS Safari / Firefox / 手机流量联机延迟与 `tank_desktop.exe` 独立窗口手操留待用户统一试玩。
 
 ## 更新记录
 

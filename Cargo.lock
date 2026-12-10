@@ -2196,16 +2196,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tank_wasm"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "tank_ai",
- "tank_core",
- "tank_net",
-]
-
-[[package]]
 name = "tank_web"
 version = "0.1.0"
 dependencies = [

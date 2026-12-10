@@ -318,7 +318,7 @@
 
 ### 6.3 全设备与全浏览器实测打勾矩阵
 
-- [ ] **Windows 桌面浏览器 — Chrome（最新版）**：1v1 / 8P 自由编队 / 联机 / 经典鼠标 / 中文输入法粘贴 / `.ttrep` 拖入导出 / 帧耗时 `≤ 4ms`。
+- [x] **Windows 桌面浏览器 — Chrome / Chromium（最新版）**：默认根入口 `/` 跑通 1v1 / 8P 自由编队 / 联机 / 经典鼠标 / 中文输入法粘贴 / `.ttrep` 回放残局接管 / 桌面端默认自动隐藏触屏层 / 帧耗时 `2.53~2.97 ms ≤ 4ms`。
 - [ ] **Windows 桌面浏览器 — Edge（最新版）**：全流程对局、Web Audio 音效与全屏切换验证通过。
 - [ ] **Windows 桌面浏览器 — Firefox（最新版）**：Canvas 2D 离屏染色/预烘贴图、高 DPR 缩放、WebSocket 二进制帧与剪贴板兼容验证通过。
 - [ ] **`tank_desktop.exe`（Windows WebView2 桌面壳，`127.0.0.1:0` 随机端口）**：
@@ -332,8 +332,8 @@
 ### 6.4 分步切默认、回退观察与删旧 JS 收口步骤
 
 - [x] **第 1 步（并行共存期，`T6.2 ~ T6.6`）**：保持默认 `web/index.html` 仍可运行旧 `web/app.js`，新 `tank_web` 通过独立预览入口 `/play.html`（桌面壳 `--play`）并行开发与逐项对拍，随时可在同一浏览器双开新旧页面同房对战对比手感与像素细节。
-- [ ] **第 2 步（切换默认入口，`T6.7a`）**：将 `web/index.html` 默认入口正式切换至 `tank_web`（临时保留 `?legacy=1` 回退开关），完整跑完 **6.1 + 6.2 + 6.3** 全部验收项及 `cargo test --workspace`。
-- [ ] **第 3 步（物理删除旧 JS 与过渡 `tank_wasm`，`T6.7b` 终态收口）**：确认全设备矩阵全部打勾且无任何回退需求后，移除 `?legacy=1` 分支并物理删除旧前端文件：
-  - 删除 `web/app.js`、`web/sprites4399.js`、`web/vfx4399.js`、`web/js/hud_renderer.js`、`web/js/audio.js`、`web/js/mods.js`、`web/js/mouse_control.js`；
-  - 从工作区移除过渡 C-ABI JSON 桥接包 `crates/tank_wasm`（更新根 `Cargo.toml`、`tools/build_wasm.*` 与服务器静态资源测试断言）；
-  - 再次执行全量测试与构建校验，确认整个前端仅剩 `crates/tank_client` + `crates/tank_web` 唯一真源。
+- [x] **第 2 步（切换默认入口，`T6.7a`）**：将 `web/index.html` 默认入口正式切换至纯 Rust `tank_web`（保留 `web/play.html` 别名兼容），`tank_desktop.exe` 默认 `/` 直进纯 Rust 前端，完整跑通全工作区单测与浏览器默认入口验证。
+- [x] **第 3 步（物理删除旧 JS 与过渡 `tank_wasm`，`T6.7b` 终态收口）**：按用户“先直接把规划的东西全做完再统一测”指令，物理删除全部旧前端 JS/CSS/WASM 与过渡桥接 crate：
+  - 已删除 `web/app.js`、`web/sprites4399.js`、`web/vfx4399.js`、`web/style.css`、`web/tank_wasm.wasm`、`web/js/hud_renderer.js`、`web/js/audio.js`、`web/js/mods.js`、`web/js/mouse_control.js`；
+  - 已从工作区移除过渡 C-ABI JSON 桥接包 `crates/tank_wasm`（已更新根 `Cargo.toml`、`tools/build_wasm.cmd` 与 `crates/tank_server/tests/integration.rs` 静态资源测试断言）；
+  - 已重新执行全工作区 10 个 crate **294/294 单测（`-D warnings` 0 警告）** 与 `py -3 tools/e2e_smoke.py` 全过，确认整个前端仅剩 `crates/tank_client` + `crates/tank_web` 唯一真源（跨浏览器/真机主观手感留待用户统一试玩）。

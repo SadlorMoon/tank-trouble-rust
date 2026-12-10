@@ -413,6 +413,10 @@ fn live_subprocess_python_bot_json_lines_round_trip_and_timeout() {
 #[test]
 fn resolve_python_skips_windows_store_stub_and_runs_embedded_master_bot() {
     let py = crate::resolve_python_executable().expect("working Python 3 must be resolved");
+    assert!(
+        !py.trim().is_empty(),
+        "resolved Python 3 executable must not be empty"
+    );
     #[cfg(windows)]
     assert!(
         !py.to_ascii_lowercase().contains(r"\microsoft\windowsapps\"),
@@ -688,6 +692,70 @@ fn subprocess_bot_untagged_skip_stale_does_not_deadlock_and_round_mismatch_is_di
     );
     rbot.shutdown();
     let _ = fs::remove_file(&round_path);
+}
+
+#[test]
+fn subprocess_bot_discards_stale_larger_tick_without_round_echo() {
+    // Bot echoes `tick` WITHOUT `round`: simulates a late reply from the previous round with a
+    // larger tick number (`tick: 999`) arriving right before the real `tick: 0` reply, as well as
+    // out-of-sync smaller/larger tick replies before `tick: 5`.
+    let py_tick_only = concat!(
+        "import sys, json\n",
+        "for line in sys.stdin:\n",
+        "    obs = json.loads(line)\n",
+        "    if obs.get('type') == 'end': break\n",
+        "    t = obs['tick']\n",
+        "    if t == 0:\n",
+        "        print(json.dumps({'tick': 999, 'forward': True}), flush=True)\n",
+        "        print(json.dumps({'tick': 0, 'left': True}), flush=True)\n",
+        "    elif t == 5:\n",
+        "        print(json.dumps({'tick': 3, 'forward': True}), flush=True)\n",
+        "        print(json.dumps({'tick': 42, 'backward': True}), flush=True)\n",
+        "        print(json.dumps({'tick': 5, 'shoot': True}), flush=True)\n",
+        "    else:\n",
+        "        print(json.dumps({'tick': t}), flush=True)\n"
+    );
+    let script_path = temp_test_path("tick_only_larger_stale.py");
+    fs::write(&script_path, py_tick_only).expect("write tick_only_larger_stale");
+    let cmd = format!("python -u \"{}\"", script_path.display());
+
+    let mut bot =
+        SubprocessBot::spawn(&cmd, Duration::from_millis(500)).expect("spawn tick-only bot");
+    let battle = Battle::new_random_round_with_options(
+        2,
+        BattleSettings::default().with_crates(Default::default()),
+        Some(MazeOptions {
+            width: 4,
+            height: 4,
+            open_dead_ends: false,
+        }),
+        102,
+    )
+    .unwrap();
+    let snap = battle.snapshot();
+
+    let mut obs0 = build_tick_observation(&battle, &snap, 0, Some(2), 5);
+    obs0.tick = 0;
+    let out0 = bot.step_outcome(&obs0);
+    assert!(!out0.timed_out, "tick 0 reply must arrive before timeout");
+    assert!(
+        out0.input.left && !out0.input.forward,
+        "stale tick=999 (> expected_tick=0) without round must be discarded in favor of tick=0 (got {:?})",
+        out0.input
+    );
+
+    let mut obs5 = build_tick_observation(&battle, &snap, 0, Some(2), 5);
+    obs5.tick = 5;
+    let out5 = bot.step_outcome(&obs5);
+    assert!(!out5.timed_out, "tick 5 reply must arrive before timeout");
+    assert!(
+        out5.input.fire && !out5.input.forward && !out5.input.backward,
+        "both tick<5 and tick>5 without round must be discarded in favor of tick=5 (got {:?})",
+        out5.input
+    );
+
+    bot.shutdown();
+    let _ = fs::remove_file(&script_path);
 }
 
 #[test]

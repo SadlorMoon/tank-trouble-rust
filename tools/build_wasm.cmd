@@ -3,8 +3,15 @@ setlocal
 cd /d "%~dp0.."
 set "RUSTFLAGS="
 
-echo [TankTrouble 4399 WASM] Building tank_wasm for wasm32-unknown-unknown (release)...
-cargo build -p tank_wasm --target wasm32-unknown-unknown --release
+where wasm-bindgen >nul 2>&1
+if errorlevel 1 (
+    echo [ERROR] wasm-bindgen not found on PATH.
+    echo Install it with: cargo install wasm-bindgen-cli
+    exit /b 1
+)
+
+echo [TankTrouble 4399 WASM] Building tank_web for wasm32-unknown-unknown (release)...
+cargo build -p tank_web --target wasm32-unknown-unknown --release
 if errorlevel 1 (
     echo.
     echo [ERROR] WASM build failed.
@@ -12,10 +19,10 @@ if errorlevel 1 (
     exit /b 1
 )
 
-set "WASM_SRC=target\wasm32-unknown-unknown\release\tank_wasm.wasm"
+set "WASM_SRC=target\wasm32-unknown-unknown\release\tank_web.wasm"
 if defined CARGO_TARGET_DIR (
-    if exist "%CARGO_TARGET_DIR%\wasm32-unknown-unknown\release\tank_wasm.wasm" (
-        set "WASM_SRC=%CARGO_TARGET_DIR%\wasm32-unknown-unknown\release\tank_wasm.wasm"
+    if exist "%CARGO_TARGET_DIR%\wasm32-unknown-unknown\release\tank_web.wasm" (
+        set "WASM_SRC=%CARGO_TARGET_DIR%\wasm32-unknown-unknown\release\tank_web.wasm"
     )
 )
 
@@ -24,13 +31,18 @@ if not exist "%WASM_SRC%" (
     exit /b 1
 )
 
-if not exist "web" mkdir "web"
-copy /Y "%WASM_SRC%" "web\tank_wasm.wasm" >nul
+if not exist "web\pkg" mkdir "web\pkg"
+echo [TankTrouble 4399 WASM] Running wasm-bindgen into web/pkg...
+wasm-bindgen --target web --out-dir web/pkg "%WASM_SRC%"
 if errorlevel 1 (
-    echo [ERROR] Failed to copy %WASM_SRC% to web\tank_wasm.wasm
+    echo [ERROR] wasm-bindgen failed for %WASM_SRC%
     exit /b 1
 )
 
-echo [TankTrouble 4399 WASM] Copied to web\tank_wasm.wasm successfully.
+if exist "web\pkg\.gitignore" del /F /Q "web\pkg\.gitignore"
+if exist "web\pkg\tank_web.d.ts" del /F /Q "web\pkg\tank_web.d.ts"
+if exist "web\pkg\tank_web_bg.wasm.d.ts" del /F /Q "web\pkg\tank_web_bg.wasm.d.ts"
+
+echo [TankTrouble 4399 WASM] Built web\pkg\tank_web.js and web\pkg\tank_web_bg.wasm successfully.
 endlocal
 exit /b 0

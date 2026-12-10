@@ -126,6 +126,8 @@ struct ObsTank {
     #[serde(default)]
     mines_left: u32,
     #[serde(default)]
+    missile_launched: Option<bool>,
+    #[serde(default)]
     trigger_latched: Option<bool>,
     #[serde(default)]
     equipment: Option<ObsTankEquip>,
@@ -340,14 +342,16 @@ fn build_spec_from_obs_json(raw: &[u8]) -> Result<SimWorldSpec, String> {
     let my_id = obs.my_id.or_else(|| obs.me.as_ref().and_then(|m| m.id));
     let me_trigger_latched = obs.me.as_ref().is_some_and(|m| m.trigger_latched);
 
-    let mut rc_owners = [false; tank_core::MAX_TANKS];
+    let mut launched_missile_owners = [false; tank_core::MAX_TANKS];
     let mut projectiles = Vec::with_capacity(obs.projectiles.len());
     for p in &obs.projectiles {
         let Some(kind) = parse_projectile_kind(&p.kind) else {
             continue;
         };
-        if kind == ProjectileKind::RcMissile && p.owner < tank_core::MAX_TANKS {
-            rc_owners[p.owner] = true;
+        if matches!(kind, ProjectileKind::Homing | ProjectileKind::RcMissile)
+            && p.owner < tank_core::MAX_TANKS
+        {
+            launched_missile_owners[p.owner] = true;
         }
         let opacity = p.opacity.unwrap_or_else(|| {
             if kind == ProjectileKind::Fragment && !p.armed {
@@ -451,6 +455,9 @@ fn build_spec_from_obs_json(raw: &[u8]) -> Result<SimWorldSpec, String> {
                     }
                 }
             });
+            let missile_launched = t
+                .missile_launched
+                .unwrap_or(t.id < tank_core::MAX_TANKS && launched_missile_owners[t.id]);
             let trigger_latched = t
                 .trigger_latched
                 .unwrap_or_else(|| my_id == Some(t.id) && me_trigger_latched);
@@ -462,7 +469,7 @@ fn build_spec_from_obs_json(raw: &[u8]) -> Result<SimWorldSpec, String> {
                 mines_left: t.mines_left,
                 team: t.team,
                 equipment,
-                missile_launched: t.id < tank_core::MAX_TANKS && rc_owners[t.id],
+                missile_launched,
                 trigger_latched,
             }
         })
@@ -522,6 +529,7 @@ struct SimTankOut {
     weapon: &'static str,
     live_bullets: usize,
     control_locked: bool,
+    missile_launched: bool,
     trigger_latched: bool,
 }
 
@@ -651,6 +659,7 @@ fn serialize_world_state(world: &SimWorld, hits: &[tank_core::Hit]) -> Vec<u8> {
                 weapon: weapon_str(t.weapon),
                 live_bullets: t.live_bullets,
                 control_locked: t.control_locked,
+                missile_launched: t.turret_profile.first() == Some(&(-22.5, -24.0)),
                 trigger_latched: raw_tanks
                     .get(t.id)
                     .map_or(false, |rt| rt.trigger_pressed()),
@@ -1289,5 +1298,508 @@ mod tests {
             rng_wall_slide_tiebreaks * 100 <= checked_frames,
             "wall-slide RNG tie-breaks ({rng_wall_slide_tiebreaks}/{checked_frames}) must be <= 1%"
         );
+    }
+
+    fn angle_diff_deg(a: f64, b: f64) -> f64 {
+        let d = (a - b).abs().rem_euclid(360.0);
+        d.min(360.0 - d)
+    }
+
+    fn is_wall_slide_coinflip_delta(dx: f64, dy: f64, da: f64) -> bool {
+        let dist = dx.hypot(dy);
+        let near_int_deg = (da - da.round()).abs() < 1e-5 && da <= 4.0 + 1e-5;
+        dist < 1.5 && near_int_deg && (da > 1e-5 || dist > 1e-6)
+    }
+
+    #[test]
+    fn t0_8_repro_seeds_36_49_52_homing_in_flight_have_zero_unexplained_drift() {
+        let settings = BattleSettings::default();
+        let options = settings.with_crates(tank_core::CrateSettings::default());
+
+        let mut total_frames = 0usize;
+        let mut mismatches = 0usize;
+        let mut opponent_trigger = 0usize;
+        let mut wall_coinflip = 0usize;
+        let mut crate_spawn = 0usize;
+        let mut special_rng_or_partial = 0usize;
+        let mut unexplained = 0usize;
+        let mut unexplained_details: Vec<String> = Vec::new();
+
+        let mut seed36_window_checked = 0usize;
+        let mut seed36_window_pose_drift = 0usize;
+        let mut seed49_window_checked = 0usize;
+        let mut seed49_window_pose_drift = 0usize;
+        let mut seed52_tick128_checked = 0usize;
+        let mut seed52_tick128_unexplained_pose = 0usize;
+
+        for seed in 1u64..=60 {
+            let mut battle = Battle::new_random_round_with_options(2, options, None, seed).unwrap();
+            let mut b0 = tank_ai::LaikaBot::new(0, settings).with_round_start_seed(seed);
+            let mut b1 = tank_ai::LaikaBot::new(1, settings).with_round_start_seed(seed);
+            let mut threats = tank_ai::WorldThreats::new();
+
+            for _ in 0..1500 {
+                if battle.phase().frozen() {
+                    break;
+                }
+                let snap = battle.snapshot();
+                let cur_tick = snap.tick();
+                let vis = snap.visible_for(None);
+                threats.update(battle.maze(), &vis);
+                let inp0 = b0.decide_snapshot_with_threats(battle.maze(), &vis, &threats);
+                let inp1 = b1.decide_snapshot_with_threats(battle.maze(), &vis, &threats);
+
+                let opp_trigger_hidden =
+                    (battle.tanks()[1].trigger_pressed() && inp1.fire)
+                    || battle.gatling_state(1).is_some();
+
+                let obs =
+                    tank_arena::build_tick_observation(&battle, &snap, 0, Some(1), settings.max_bullets);
+                let raw = serde_json::to_string(&obs).unwrap();
+                assert_eq!(unsafe { sim_load_obs(raw.as_ptr(), raw.len()) }, 1);
+
+                let step_bytes = [
+                    tank_core::encode_input(inp0),
+                    tank_core::encode_input(inp1),
+                ];
+                assert!(unsafe { sim_step(step_bytes.as_ptr(), step_bytes.len()) } > 0);
+                let sim_out = read_out_json();
+
+                battle.step(&[inp0, inp1]).unwrap();
+                let real_after = battle.snapshot().visible_for(None);
+                let events = battle.last_events();
+
+                total_frames += 1;
+
+                let mut any_tank_diff = false;
+                let mut all_tank_diffs_coinflip = true;
+                let mut alive_diff = false;
+                for i in 0..2 {
+                    let st = &sim_out["tanks"][i];
+                    let rt = &real_after.tanks()[i];
+                    if st["alive"].as_bool().unwrap() != rt.alive {
+                        any_tank_diff = true;
+                        alive_diff = true;
+                        all_tank_diffs_coinflip = false;
+                    } else if rt.alive {
+                        let dx = (st["x"].as_f64().unwrap() - rt.pose.position.x).abs();
+                        let dy = (st["y"].as_f64().unwrap() - rt.pose.position.y).abs();
+                        let da = angle_diff_deg(st["angle"].as_f64().unwrap(), rt.pose.angle_deg);
+                        if dx > 1e-6 || dy > 1e-6 || da > 1e-6 {
+                            any_tank_diff = true;
+                            if !is_wall_slide_coinflip_delta(dx, dy, da) {
+                                all_tank_diffs_coinflip = false;
+                            }
+                        }
+                    }
+                }
+
+                if seed == 36 && (598..=609).contains(&cur_tick) {
+                    seed36_window_checked += 1;
+                    if any_tank_diff && !all_tank_diffs_coinflip {
+                        seed36_window_pose_drift += 1;
+                    }
+                }
+                if seed == 49 && (370..=374).contains(&cur_tick) {
+                    seed49_window_checked += 1;
+                    if any_tank_diff && !all_tank_diffs_coinflip {
+                        seed49_window_pose_drift += 1;
+                    }
+                }
+                if seed == 52 && cur_tick == 128 {
+                    seed52_tick128_checked += 1;
+                    if any_tank_diff && !all_tank_diffs_coinflip {
+                        seed52_tick128_unexplained_pose += 1;
+                    }
+                }
+
+                let sim_bullets = sim_out["bullets"].as_array().unwrap();
+                let mut bullet_diff = sim_bullets.len() != real_after.bullets().len();
+                if !bullet_diff {
+                    for (sb, rb) in sim_bullets.iter().zip(real_after.bullets().iter()) {
+                        if (sb["x"].as_f64().unwrap() - rb.position.x).abs() > 1e-6
+                            || (sb["y"].as_f64().unwrap() - rb.position.y).abs() > 1e-6
+                        {
+                            bullet_diff = true;
+                            break;
+                        }
+                    }
+                }
+
+                let sim_crates = sim_out["crates"].as_array().unwrap();
+                let crate_spawned_now = events
+                    .iter()
+                    .any(|ev| matches!(ev, tank_core::SimEvent::CrateSpawned { .. }));
+                let crate_diff = crate_spawned_now || sim_crates.len() != real_after.crates().len();
+
+                if any_tank_diff || bullet_diff || crate_diff {
+                    mismatches += 1;
+                    if any_tank_diff && all_tank_diffs_coinflip && !bullet_diff && !crate_diff {
+                        wall_coinflip += 1;
+                    } else if crate_diff && !any_tank_diff && !bullet_diff {
+                        crate_spawn += 1;
+                    } else if opp_trigger_hidden && (!any_tank_diff || all_tank_diffs_coinflip) {
+                        opponent_trigger += 1;
+                    } else if alive_diff
+                        && (!real_after.projectiles().is_empty()
+                            || !real_after.lasers().is_empty()
+                            || !real_after.death_rays().is_empty()
+                            || !snap.equipment().is_empty())
+                    {
+                        special_rng_or_partial += 1;
+                    } else if bullet_diff && !snap.equipment().is_empty() && !any_tank_diff {
+                        // Active Shield grow-in (size < 70) / post-impact target_size=60 radius difference.
+                        special_rng_or_partial += 1;
+                    } else {
+                        unexplained += 1;
+                        if unexplained_details.len() < 16 {
+                            unexplained_details.push(format!(
+                                "seed={seed} tick={cur_tick} tank_diff={any_tank_diff} coinflip={all_tank_diffs_coinflip} bullet_diff={bullet_diff} crate_diff={crate_diff} w0={:?} w1={:?}",
+                                snap.tanks()[0].weapon,
+                                snap.tanks()[1].weapon
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        println!(
+            "[T0.8 60-seed Laika-vs-Laika breakdown] total_frames={total_frames} mismatches={mismatches} \
+             opponent_trigger={opponent_trigger} wall_coinflip={wall_coinflip} crate_spawn={crate_spawn} \
+             special_partial={special_rng_or_partial} unexplained={unexplained}"
+        );
+        println!(
+            "[T0.8 repro windows] seed36(598..=609): checked={seed36_window_checked}, pose_drift={seed36_window_pose_drift}; \
+             seed49(370..=374): checked={seed49_window_checked}, pose_drift={seed49_window_pose_drift}; \
+             seed52(128): checked={seed52_tick128_checked}, unexplained_pose={seed52_tick128_unexplained_pose}"
+        );
+
+        assert!(
+            seed36_window_checked > 0 && seed49_window_checked > 0 && seed52_tick128_checked == 1,
+            "repro windows must all be visited: s36={seed36_window_checked}, s49={seed49_window_checked}, s52={seed52_tick128_checked}"
+        );
+        assert_eq!(
+            seed36_window_pose_drift, 0,
+            "seed 36 ticks 598..=609 Homing-in-flight tank movement drift must be 0"
+        );
+        assert_eq!(
+            seed49_window_pose_drift, 0,
+            "seed 49 ticks 370..=374 Homing-in-flight tank movement drift must be 0"
+        );
+        assert_eq!(
+            seed52_tick128_unexplained_pose, 0,
+            "seed 52 tick 128 unexplained tank movement drift must be 0"
+        );
+        assert_eq!(
+            unexplained, 0,
+            "expected 0 unexplained tank/bullet drift across seeds 1..=60, got {unexplained}: {unexplained_details:?}"
+        );
+    }
+
+    #[test]
+    fn t0_8_all_start_weapons_per_category_mismatch_rates() {
+        let all_weapons = [
+            WeaponKind::Bullet,
+            WeaponKind::Laser,
+            WeaponKind::Frag,
+            WeaponKind::Gatling,
+            WeaponKind::Homing,
+            WeaponKind::RcMissile,
+            WeaponKind::DeathRay,
+            WeaponKind::Mine,
+        ];
+        let settings = BattleSettings::default();
+        let no_crate_options = settings.with_crates(tank_core::CrateSettings::new(0, 1.0));
+        let rounds_per_weapon = 12u64;
+
+        println!(
+            "\n[T0.8 Start-Weapon 1-Tick Sim Mismatch Summary ({rounds_per_weapon} rounds/weapon, crates off)]"
+        );
+        println!(
+            "{:<10} {:>7} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>10}",
+            "weapon",
+            "frames",
+            "any_diff",
+            "tank_pose",
+            "pose_no_rng",
+            "bullets",
+            "projectiles",
+            "mines",
+            "lasers",
+            "death_rays",
+            "opp_trig"
+        );
+
+        for weapon in all_weapons {
+            let mut frames = 0usize;
+            let mut any_diff_cnt = 0usize;
+            let mut tank_pose_cnt = 0usize;
+            let mut tank_pose_non_rng_cnt = 0usize;
+            let mut bullets_cnt = 0usize;
+            let mut bullets_non_opp_trig_cnt = 0usize;
+            let mut projectiles_cnt = 0usize;
+            let mut mines_cnt = 0usize;
+            let mut lasers_cnt = 0usize;
+            let mut death_rays_cnt = 0usize;
+            let mut opp_trigger_only_cnt = 0usize;
+            let mut other_cnt = 0usize;
+
+            for r in 0..rounds_per_weapon {
+                let seed = 4399u64 + r;
+                let mut battle =
+                    Battle::new_random_round_with_options(2, no_crate_options, None, seed).unwrap();
+                if weapon != WeaponKind::Bullet {
+                    assert!(battle.debug_set_weapon(0, weapon));
+                    assert!(battle.debug_set_weapon(1, weapon));
+                }
+                let mut b0 = tank_ai::LaikaBot::new(0, settings).with_round_start_seed(seed);
+                let mut b1 = tank_ai::LaikaBot::new(1, settings).with_round_start_seed(seed);
+                let mut threats = tank_ai::WorldThreats::new();
+
+                for _ in 0..600 {
+                    if battle.phase().frozen() {
+                        break;
+                    }
+                    let snap = battle.snapshot();
+                    let vis = snap.visible_for(None);
+                    threats.update(battle.maze(), &vis);
+                    let inp0 = b0.decide_snapshot_with_threats(battle.maze(), &vis, &threats);
+                    let inp1 = b1.decide_snapshot_with_threats(battle.maze(), &vis, &threats);
+
+                    let opp_hidden_trigger =
+                        (battle.tanks()[1].trigger_pressed() && inp1.fire)
+                        || battle.gatling_state(1).is_some();
+
+                    let obs = tank_arena::build_tick_observation(
+                        &battle,
+                        &snap,
+                        0,
+                        Some(r + 1),
+                        settings.max_bullets,
+                    );
+                    let raw = serde_json::to_string(&obs).unwrap();
+                    assert_eq!(unsafe { sim_load_obs(raw.as_ptr(), raw.len()) }, 1);
+
+                    let step_bytes = [
+                        tank_core::encode_input(inp0),
+                        tank_core::encode_input(inp1),
+                    ];
+                    assert!(unsafe { sim_step(step_bytes.as_ptr(), step_bytes.len()) } > 0);
+                    let sim_out = read_out_json();
+
+                    battle.step(&[inp0, inp1]).unwrap();
+                    let real_after = battle.snapshot().visible_for(None);
+
+                    frames += 1;
+
+                    let mut pose_diff = false;
+                    let mut pose_non_rng = false;
+                    let mut weapon_slot_diff = false;
+                    for i in 0..2 {
+                        let st = &sim_out["tanks"][i];
+                        let rt = &real_after.tanks()[i];
+                        if st["weapon"].as_str().unwrap() != weapon_str(rt.weapon) {
+                            weapon_slot_diff = true;
+                        }
+                        if st["alive"].as_bool().unwrap() != rt.alive {
+                            pose_diff = true;
+                            pose_non_rng = true;
+                        } else if rt.alive {
+                            let dx = (st["x"].as_f64().unwrap() - rt.pose.position.x).abs();
+                            let dy = (st["y"].as_f64().unwrap() - rt.pose.position.y).abs();
+                            let da = angle_diff_deg(st["angle"].as_f64().unwrap(), rt.pose.angle_deg);
+                            if dx > 1e-6 || dy > 1e-6 || da > 1e-6 {
+                                pose_diff = true;
+                                if !is_wall_slide_coinflip_delta(dx, dy, da) {
+                                    pose_non_rng = true;
+                                }
+                            }
+                        }
+                    }
+
+                    let sim_bullets = sim_out["bullets"].as_array().unwrap();
+                    let mut bullet_diff = sim_bullets.len() != real_after.bullets().len();
+                    if !bullet_diff {
+                        for (sb, rb) in sim_bullets.iter().zip(real_after.bullets().iter()) {
+                            if (sb["x"].as_f64().unwrap() - rb.position.x).abs() > 1e-6
+                                || (sb["y"].as_f64().unwrap() - rb.position.y).abs() > 1e-6
+                            {
+                                bullet_diff = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    let sim_projs = sim_out["projectiles"].as_array().unwrap();
+                    let mut proj_diff = sim_projs.len() != real_after.projectiles().len();
+                    if !proj_diff {
+                        for (sp, rp) in sim_projs.iter().zip(real_after.projectiles().iter()) {
+                            if sp["kind"].as_str().unwrap() != projectile_kind_str(rp.kind)
+                                || (sp["x"].as_f64().unwrap() - rp.position.x).abs() > 1e-6
+                                || (sp["y"].as_f64().unwrap() - rp.position.y).abs() > 1e-6
+                                || (sp["vx"].as_f64().unwrap() - rp.velocity.x).abs() > 1e-6
+                                || (sp["vy"].as_f64().unwrap() - rp.velocity.y).abs() > 1e-6
+                            {
+                                proj_diff = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    let sim_mines = sim_out["mines"].as_array().unwrap();
+                    let real_vis_mines: Vec<_> = real_after
+                        .mines()
+                        .iter()
+                        .filter(|m| m.opacity > 0.0)
+                        .collect();
+                    let mut mine_diff = sim_mines.len() != real_vis_mines.len();
+                    if !mine_diff {
+                        for (sm, rm) in sim_mines.iter().zip(real_vis_mines.iter()) {
+                            if (sm["x"].as_f64().unwrap() - rm.position.x).abs() > 1e-6
+                                || (sm["y"].as_f64().unwrap() - rm.position.y).abs() > 1e-6
+                                || sm["armed"].as_bool().unwrap() != rm.armed
+                                || sm["detonation_left"].as_u64().map(|v| v as u32)
+                                    != rm.detonation_left
+                            {
+                                mine_diff = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    let sim_lasers = sim_out["lasers"].as_array().unwrap();
+                    let mut laser_diff = sim_lasers.len() != real_after.lasers().len();
+                    if !laser_diff {
+                        for (sl, rl) in sim_lasers.iter().zip(real_after.lasers().iter()) {
+                            let sp = sl["points"].as_array().unwrap();
+                            if sp.len() != rl.points.len() {
+                                laser_diff = true;
+                                break;
+                            }
+                            if let (Some(sl_tip), Some(rl_tip)) = (sp.last(), rl.points.last()) {
+                                if (sl_tip[0].as_f64().unwrap() - rl_tip.x).abs() > 1e-6
+                                    || (sl_tip[1].as_f64().unwrap() - rl_tip.y).abs() > 1e-6
+                                {
+                                    laser_diff = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    let sim_rays = sim_out["death_rays"].as_array().unwrap();
+                    let mut ray_diff = sim_rays.len() != real_after.death_rays().len();
+                    if !ray_diff {
+                        for (sr, rr) in sim_rays.iter().zip(real_after.death_rays().iter()) {
+                            let end_arr = sr["end"].as_array().unwrap();
+                            let real_end = rr.points.last().copied().unwrap_or(rr.origin);
+                            if sr["warmup_left"].as_u64().unwrap() != u64::from(rr.warmup_left)
+                                || sr["active_left"].as_u64().unwrap() != u64::from(rr.active_left)
+                                || (end_arr[0].as_f64().unwrap() - real_end.x).abs() > 1e-6
+                                || (end_arr[1].as_f64().unwrap() - real_end.y).abs() > 1e-6
+                            {
+                                ray_diff = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    let any_diff = pose_diff
+                        || bullet_diff
+                        || proj_diff
+                        || mine_diff
+                        || laser_diff
+                        || ray_diff
+                        || weapon_slot_diff;
+
+                    if pose_diff {
+                        tank_pose_cnt += 1;
+                    }
+                    if pose_non_rng {
+                        tank_pose_non_rng_cnt += 1;
+                    }
+                    if bullet_diff {
+                        bullets_cnt += 1;
+                        if !opp_hidden_trigger {
+                            bullets_non_opp_trig_cnt += 1;
+                        }
+                    }
+                    if proj_diff {
+                        projectiles_cnt += 1;
+                    }
+                    if mine_diff {
+                        mines_cnt += 1;
+                    }
+                    if laser_diff {
+                        lasers_cnt += 1;
+                    }
+                    if ray_diff {
+                        death_rays_cnt += 1;
+                    }
+                    if any_diff {
+                        any_diff_cnt += 1;
+                        if opp_hidden_trigger && !pose_non_rng {
+                            opp_trigger_only_cnt += 1;
+                        }
+                        if weapon_slot_diff
+                            && !pose_diff
+                            && !bullet_diff
+                            && !proj_diff
+                            && !mine_diff
+                            && !laser_diff
+                            && !ray_diff
+                        {
+                            other_cnt += 1;
+                        }
+                    }
+                }
+            }
+
+            let pct = |c: usize| -> String {
+                if frames == 0 {
+                    "0(0.00%)".to_string()
+                } else {
+                    format!("{c}({:.2}%)", (c as f64) * 100.0 / (frames as f64))
+                }
+            };
+            println!(
+                "{:<10} {:>7} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>10} [other={}]",
+                weapon_str(weapon),
+                frames,
+                pct(any_diff_cnt),
+                pct(tank_pose_cnt),
+                pct(tank_pose_non_rng_cnt),
+                pct(bullets_cnt),
+                pct(projectiles_cnt),
+                pct(mines_cnt),
+                pct(lasers_cnt),
+                pct(death_rays_cnt),
+                pct(opp_trigger_only_cnt),
+                pct(other_cnt)
+            );
+
+            if weapon == WeaponKind::Bullet {
+                assert_eq!(
+                    tank_pose_non_rng_cnt, 0,
+                    "Bullet start-weapon non-coinflip tank pose drift must be 0"
+                );
+                assert_eq!(
+                    bullets_non_opp_trig_cnt, 0,
+                    "Bullet start-weapon unexpected bullet drift (excluding opponent hidden trigger) must be 0"
+                );
+                assert_eq!(
+                    projectiles_cnt + mines_cnt + lasers_cnt + death_rays_cnt,
+                    0,
+                    "Bullet start-weapon special entity drift must be 0"
+                );
+            }
+            if weapon == WeaponKind::Homing {
+                assert_eq!(
+                    tank_pose_non_rng_cnt, 0,
+                    "Homing start-weapon non-coinflip tank pose drift must be 0 after missile_launched fix"
+                );
+            }
+        }
     }
 }

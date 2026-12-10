@@ -2299,8 +2299,9 @@ mod tests {
         }
         assert!(cloaked, "mine should cloak within 80 ticks");
 
-        // Replace slot 1's Laika with a brand-new Laika that has NEVER observed the mine before cloaking.
-        let fresh_laika = LaikaBot::new(1, active.options.battle).with_round_start_seed(4399);
+        // Replace slot 1's Laika with a brand-new Laika (without opening-pause seed so it scans
+        // mines on its very first frame) that has NEVER observed the mine before cloaking.
+        let fresh_laika = LaikaBot::new(1, active.options.battle);
         active.server_bots[1] = Some(ServerBot::Laika(fresh_laika));
 
         // Run one authoritative tick through prepare_tick_and_dispatch:
@@ -2318,6 +2319,22 @@ mod tests {
             laika.known_mines_count(),
             0,
             "server Laika must never learn of cloaked mines via prepare_tick_and_dispatch"
+        );
+
+        // Reverse-verification control: an identically constructed `LaikaBot::new(1, ...)` fed the
+        // unfiltered `active.snapshot` on this exact frame DOES record the cloaked mine, proving
+        // the test fails immediately if `visible_for(None)` filtering is ever removed.
+        let mut control_bot = LaikaBot::new(1, active.options.battle);
+        let unfiltered_threats =
+            WorldThreats::from_snapshot(active.battle.maze(), &active.snapshot);
+        let _ = control_bot.decide_snapshot_with_threats(
+            active.battle.maze(),
+            &active.snapshot,
+            &unfiltered_threats,
+        );
+        assert!(
+            control_bot.known_mines_count() > 0,
+            "control Laika fed unfiltered snapshot must record the cloaked mine (got 0)"
         );
     }
 

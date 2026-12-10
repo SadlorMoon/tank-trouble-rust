@@ -952,10 +952,10 @@ async fn unified_single_port_serves_http_and_ws_with_online_modes() {
     let health_str = String::from_utf8(body_health).expect("utf8 health");
     assert_eq!(health_str, "{\"ok\":true,\"rooms\":0,\"tick_hz\":25}");
 
-    // 3. GET /tank_wasm.wasm returns application/wasm with WASM magic header
+    // 3. GET /pkg/tank_web_bg.wasm returns application/wasm with WASM magic header (and legacy /tank_wasm.wasm is 404)
     let (hdr_wasm, body_wasm) = raw_http_request(
         addr,
-        "GET /tank_wasm.wasm HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        "GET /pkg/tank_web_bg.wasm HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     )
     .await;
     assert!(hdr_wasm.starts_with("HTTP/1.1 200 OK"), "got: {hdr_wasm}");
@@ -964,6 +964,16 @@ async fn unified_single_port_serves_http_and_ws_with_online_modes() {
         "expected application/wasm: {hdr_wasm}"
     );
     assert!(body_wasm.starts_with(b"\0asm"), "expected WASM binary magic");
+
+    let (hdr_legacy, _) = raw_http_request(
+        addr,
+        "GET /tank_wasm.wasm HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        hdr_legacy.starts_with("HTTP/1.1 404 Not Found"),
+        "legacy tank_wasm.wasm must be gone: {hdr_legacy}"
+    );
 
     // 4. GET /api/replays returns valid JSON catalog
     let (hdr_replays, body_replays) = raw_http_request(

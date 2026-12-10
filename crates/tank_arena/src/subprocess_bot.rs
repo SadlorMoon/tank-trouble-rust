@@ -1,6 +1,7 @@
 //! Windows-safe non-blocking JSON-Lines subprocess bot runner.
 
 use std::io::{BufRead, BufReader, BufWriter, Write};
+#[cfg(windows)]
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -410,8 +411,8 @@ impl SubprocessBot {
     /// Sends one `TickObservation` JSON line and waits up to `timeout` for a `BotAction` reply,
     /// returning the 5-key `input`, sanitized optional `say` text, and whether the tick timed out.
     ///
-    /// - Bots that echo `tick` (and optionally `round`) get exact frame alignment: replies from an
-    ///   earlier `round` or an earlier `tick < obs.tick` are discarded while continuing to wait
+    /// - Bots that echo `tick` (and optionally `round`) get exact frame alignment: replies from a
+    ///   mismatched `round` or with `reply_tick != obs.tick` are discarded while continuing to wait
     ///   until the tick deadline.
     /// - Legacy untagged bots (`tick == None`) are accepted directly after draining pre-buffered
     ///   lines, so bots that skip stale queued ticks never fall into a permanent timeout cascade.
@@ -459,8 +460,9 @@ impl SubprocessBot {
                                 }
                             }
                             if let Some(reply_tick) = action.tick {
-                                if reply_tick < obs.tick {
-                                    // Explicit stale tick echo from an earlier timed-out frame: discard and keep waiting.
+                                if reply_tick != obs.tick {
+                                    // Explicit mismatched tick echo (including late previous-round replies with
+                                    // tick > obs.tick from bots that omit `round`): discard and keep waiting.
                                     continue;
                                 }
                             }
