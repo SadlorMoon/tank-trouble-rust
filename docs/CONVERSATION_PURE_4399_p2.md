@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录（p2）
 
 > 对话 ID：`6cb9daeb-737e-4690-8066-ec796cfd7be8`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399_p2.jsonl`（共 3421 条步骤事件）
-> 完整无截断渲染：36 轮用户输入，170 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399_p2.jsonl`（共 3456 条步骤事件）
+> 完整无截断渲染：37 轮用户输入，174 条助手回复
 > 历史 Part 1 归档：`docs/CONVERSATION_PURE_4399.md`（`229e06ff`，只读封存）
 
 ---
@@ -1493,3 +1493,37 @@ WASM 重编完成，正在用 Chrome 重新抓取 4 个修正舞台的截图并�
 ### Assistant #170 (2026-12-10T16:51:51Z)
 
 已完成全部 8 个新增特效舞台的 Chrome Canvas 2D 抓帧核验与两段 60fps VP9 左右对比视频（含 `1.0x` 与 `0.25x` 慢放）录制。接下来更新 `docs/ROADMAP.md`、同步 Part 2 会话日志并推送 `main`。
+
+### Assistant #171 (2026-12-10T16:54:15Z)
+
+### 1. 改了什么（`main@aac31be`）
+- **死光（15 拍原版物理）与护盾按你的决定正式定稿保持不动**，已记入 [ROADMAP.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/ROADMAP.md#L450)。
+- **修补持续撞墙车尾浓烟与深灰碎石（[tank.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_core/src/tank.rs#L939-L941)、[vfx.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/vfx.rs#L2476-L2544)）及剩余道具偏差**：修复此前顶住平墙位移为 `0` 时不发烟、按受阻位移算初速导致烟雾缩在车底的问题，改为按原版 `gameTank.as` 每拍用指令步长 `moveSize` 向车尾地板持续喷出 `2` 朵 `10u` 灰烟 + `70%` 概率 `1` 颗 `100%` 不透明 `#4D4D4D` 深灰碎石；同步修补加特林 `10` 拍电机预热/收枪枪管空转（[render/tank.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/render/tank.rs#L118-L152)）与近枪口 `2u` 寿终烟配对、追踪/遥控导弹二维圆形发射烟团与空弹架切换、激光击杀末帧 `70u` 尾段平滑收束（零物理校验和与协议改动）。
+- **纯 Rust `?vfx=1` 特效展台扩充至 10 个独立舞台（[vfx_showcase.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/vfx_showcase.rs#L67-L165)）**：数字键/顶栏 `1..9`、`0` 可逐个查看 `1 死光`、`2 护盾`、`3 撞墙尾烟`、`4 激光`、`5 破片弹`、`6 加特林`、`7 追踪弹`、`8 遥控弹`、`9 雷与箱`、`0 蛮牛`（均支持 `Space` 暂停、`.` 单步、`/` `1/4` 子帧、`M` `0.25x` 慢放、`V` 旧/新瞬切、`S` 左右同屏对比）。
+
+### 2. 测了什么和没测什么
+- **已测**：
+  - `RUSTFLAGS="-D warnings" cargo test --workspace --all-targets`：**322 项测试全过（0 警告）**，含键盘与经典鼠标直顶平墙持续 20 拍喷尾烟/深灰碎石单测、加特林 `10` 拍预热旋转单测与 10 个展台全生命周期确定性单测；`py -3 tools/e2e_smoke.py` 全过。
+  - 真实 Chrome Canvas 2D 逐舞台抓出 18 张关键帧 PNG 人工核验，并录制两段 60fps VP9 左右同屏对比视频（均含 `1.0x` 原速 + `0.25x` 慢放）：
+    1. 撞墙车尾浓烟与 `#4D4D4D` 碎石专项对比：[t6_10_wall_skid_compare.webm](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/logs/vfx_showcase/t6_10_wall_skid_compare.webm)（归档副本：[t6_10_wall_skid_compare.webm](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/t6_10_wall_skid_compare.webm)）
+    2. 其余全部道具舞台（`4..9, 0`）对比巡检：[t6_10_all_items_compare.webm](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/logs/vfx_showcase/t6_10_all_items_compare.webm)（归档副本：[t6_10_all_items_compare.webm](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/t6_10_all_items_compare.webm)）
+- **没测（验证方法）**：你亲眼在浏览器里的动态观感与真机实战手感尚未确认；本地 `:18080` 已热更，直接打开 http://127.0.0.1:18080/?vfx=1&compare=1&effect=3 即可从 `3 撞墙尾烟` 开始按 `3`～`9`、`0`（配合 `M` 慢放 / `.` 单帧）逐项检阅，或打开 http://127.0.0.1:18080/?autostart=1 直接用鼠标顶墙试手感。
+
+### 3. 需要拍板的事
+- 请看展台 `3..9`、`0`（特别是 `3 撞墙尾烟`）或上面两段视频：车尾持续撞墙的灰烟与 `#4D4D4D` 深灰碎石浓度、以及其余 7 个道具舞台里有没有哪一项你觉得还要再调？
+
+## User #37 (2026-12-10T17:06:25Z)
+
+太对了就是这种感觉，全部用右边，做得非常非常好，终于做到我要的感觉了，把目前的成果和对话上传到main，这个对话太长了我们换个对话继续，写好交接，太棒了猫猫！
+
+### Assistant #172 (2026-12-10T17:08:28Z)
+
+已完成 `T6.10` 终验结项记录、`docs/HANDOFF.md` Part 3 交接单及 Part 1/Part 2 双重防覆盖保护。接下来更新 `tank_server.exe`、`tank_arena.exe`、`tank_desktop.exe` Release 构建产物并恢复 `:18080` 本地服务。
+
+### Assistant #173 (2026-12-10T17:08:50Z)
+
+正在同步重编 Release 版 `tank_server.exe`、`tank_arena.exe` 与 `tank_desktop.exe`，完成后立即恢复本地服务并封存推送 Part 2 对话与交接单。
+
+### Assistant #174 (2026-12-10T17:10:00Z)
+
+Release 版 `tank_server.exe`、`tank_arena.exe`、`tank_desktop.exe` 已全部零警告编译完成。接下来恢复 `:18080` 本地服务，做最后一次 Part 2 完整对话封存同步并推送 `main`。

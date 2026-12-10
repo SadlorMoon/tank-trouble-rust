@@ -11,12 +11,15 @@ import sys
 from pathlib import Path
 
 ARCHIVE_CONV_ID = "229e06ff-3ead-4a17-8d0b-a38d4bb696aa"
+ARCHIVE_P2_CONV_ID = "6cb9daeb-737e-4690-8066-ec796cfd7be8"
 DEFAULT_CONV_ID = ARCHIVE_CONV_ID
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DOCS_DIR = REPO_ROOT / "docs"
 RAW_DIR = DOCS_DIR / "raw_transcript"
 MD_OUT = DOCS_DIR / "CONVERSATION_PURE_4399.md"
 RAW_OUT = RAW_DIR / "transcript_pure_4399.jsonl"
+P2_MD_OUT = DOCS_DIR / "CONVERSATION_PURE_4399_p2.md"
+P2_RAW_OUT = RAW_DIR / "transcript_pure_4399_p2.jsonl"
 SAFE_SUFFIX_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
@@ -118,18 +121,24 @@ def find_logs_dir(conv_id: str) -> Path:
 
 
 def resolve_output_paths(conv_id: str, suffix: str | None = None) -> tuple[Path, Path]:
-    """Resolve output paths while physically preventing non-archive conversations from overwriting 229e06ff."""
+    """Resolve output paths while physically preventing non-archive conversations from overwriting Part 1 or Part 2."""
     if suffix:
         clean = suffix.strip()
         if not SAFE_SUFFIX_RE.match(clean):
             raise ValueError(f"Invalid --suffix `{suffix}` (only [A-Za-z0-9_-] allowed, max 32 chars)")
+        if clean.lower() == "p2" and conv_id != ARCHIVE_P2_CONV_ID:
+            raise RuntimeError(
+                f"Refusing to overwrite archived Part 2 (6cb9daeb) transcript with conversation {conv_id}; use --suffix p3"
+            )
         return (
             DOCS_DIR / f"CONVERSATION_PURE_4399_{clean}.md",
             RAW_DIR / f"transcript_pure_4399_{clean}.jsonl",
         )
     if conv_id == ARCHIVE_CONV_ID:
         return MD_OUT, RAW_OUT
-    # Safety guard: any conversation other than 229e06ff MUST NEVER overwrite the archived files.
+    if conv_id == ARCHIVE_P2_CONV_ID:
+        return P2_MD_OUT, P2_RAW_OUT
+    # Safety guard: any conversation other than archived ones MUST NEVER overwrite archived files.
     short = re.sub(r"[^A-Za-z0-9]", "", conv_id)[:8] or "new"
     return (
         DOCS_DIR / f"CONVERSATION_PURE_4399_conv_{short}.md",
@@ -142,6 +151,10 @@ def sync_conversation(conv_id: str, suffix: str | None = None) -> tuple[int, int
     if conv_id != ARCHIVE_CONV_ID and (md_out == MD_OUT or raw_out == RAW_OUT):
         raise RuntimeError(
             f"Refusing to overwrite archived 229e06ff transcript with conversation {conv_id}"
+        )
+    if conv_id != ARCHIVE_P2_CONV_ID and (md_out == P2_MD_OUT or raw_out == P2_RAW_OUT):
+        raise RuntimeError(
+            f"Refusing to overwrite archived Part 2 (6cb9daeb) transcript with conversation {conv_id}"
         )
 
     logs_dir = find_logs_dir(conv_id)
