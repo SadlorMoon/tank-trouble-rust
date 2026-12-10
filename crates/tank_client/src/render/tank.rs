@@ -189,14 +189,38 @@ pub fn turret_variant(
                 .death_rays()
                 .iter()
                 .find(|ray| ray.owner == tank.id)?;
-            let elapsed = if ray.warmup_left > 0 {
-                DEATHRAYWARMUPTIME.saturating_sub(ray.warmup_left) as usize
+            // `frame_53.as:1271` calls `owner.turret.play()` from Frame 20 on the trigger tick
+            // (`warmup_left == DEATHRAYWARMUPTIME == 15`), so Frame 20 (`None`, 0 bars) holds on
+            // the trigger tick, then Frames 21..=25 (bar 1), 26..=30 (bar 2), 31 (bar 3, `stop()`)
+            // step sequentially across the 15-tick (`0.60s`) warmup before beam eruption.
+            if ray.warmup_left >= DEATHRAYWARMUPTIME {
+                return None;
+            }
+            let idx = if ray.warmup_left > 0 {
+                (DEATHRAYWARMUPTIME - 1 - ray.warmup_left) as usize
             } else {
                 FIRING.len() - 1
             };
-            Some(FIRING[elapsed.min(FIRING.len() - 1)])
+            Some(FIRING[idx.min(FIRING.len() - 1)])
         }
         _ => None,
+    }
+}
+
+/// Returns how many of the 3 horizontal nose coils (`0..=3`) are charged on a `DeathRay` turret
+/// (`GameTank.swf` `DefineSprite_68` frames `20 -> 21..25 -> 26..30 -> 31`).
+pub fn death_ray_charge_bars(snapshot: &RenderSnapshot, tank_id: usize) -> u8 {
+    let Some(ray) = snapshot.death_rays().iter().find(|r| r.owner == tank_id) else {
+        return 0;
+    };
+    if ray.warmup_left >= DEATHRAYWARMUPTIME {
+        0
+    } else if ray.warmup_left >= 10 {
+        1
+    } else if ray.warmup_left >= 5 {
+        2
+    } else {
+        3
     }
 }
 
@@ -250,6 +274,7 @@ pub fn draw_vector_tank(
     angle_deg: f64,
     size: f64,
     weapon: WeaponKind,
+    death_ray_bars: u8,
     colors: TankColors,
 ) {
     let local_xf = Affine2d::scale(size as f32, size as f32)
@@ -277,7 +302,7 @@ pub fn draw_vector_tank(
         StrokeStyle::solid(2.4),
     );
 
-    draw_vector_barrel(painter, weapon, colors);
+    draw_vector_barrel(painter, weapon, death_ray_bars, colors);
 
     painter.fill_circle(0.0, 4.0, 21.0, Rgba::rgb(colors.shade));
     painter.fill_circle(0.0, 1.0, 21.0, Rgba::rgb(TRACK));
@@ -308,7 +333,12 @@ fn outlined_rect(painter: &mut dyn Painter, x: f32, y: f32, w: f32, h: f32, rgb:
     painter.fill_rect(x + 2.0, y + 2.0, w - 4.0, h - 4.0, Rgba::rgb(rgb));
 }
 
-fn draw_vector_barrel(painter: &mut dyn Painter, weapon: WeaponKind, colors: TankColors) {
+fn draw_vector_barrel(
+    painter: &mut dyn Painter,
+    weapon: WeaponKind,
+    death_ray_bars: u8,
+    colors: TankColors,
+) {
     let barrel = colors.turret;
     match weapon {
         WeaponKind::Bullet => {
@@ -350,9 +380,14 @@ fn draw_vector_barrel(painter: &mut dyn Painter, weapon: WeaponKind, colors: Tan
             }
         }
         WeaponKind::DeathRay => {
-            outlined_rect(painter, -13.0, -42.0, 26.0, 31.0, colors.shade);
-            for x in [-13.0, 5.0] {
-                outlined_rect(painter, x, -52.0, 8.0, 40.0, barrel);
+            outlined_rect(painter, -8.0, -55.0, 16.0, 42.0, barrel);
+            for (idx, y) in [(-31.0_f32), -41.0, -51.0].into_iter().enumerate() {
+                let fill = if (idx as u8) < death_ray_bars {
+                    0x2D3138
+                } else {
+                    colors.light
+                };
+                outlined_rect(painter, -16.0, y, 32.0, 7.5, fill);
             }
         }
         WeaponKind::Mine => {

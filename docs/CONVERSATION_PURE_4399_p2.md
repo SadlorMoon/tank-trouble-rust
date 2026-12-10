@@ -1,8 +1,8 @@
 # 纯净 4399 v4.0 完整开发对话记录（p2）
 
 > 对话 ID：`6cb9daeb-737e-4690-8066-ec796cfd7be8`
-> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399_p2.jsonl`（共 2862 条步骤事件）
-> 完整无截断渲染：34 轮用户输入，156 条助手回复
+> 原始 JSONL 存档：`docs/raw_transcript/transcript_pure_4399_p2.jsonl`（共 3113 条步骤事件）
+> 完整无截断渲染：35 轮用户输入，161 条助手回复
 > 历史 Part 1 归档：`docs/CONVERSATION_PURE_4399.md`（`229e06ff`，只读封存）
 
 ---
@@ -1408,3 +1408,37 @@ Chrome `1366×768` VP9 录制器已启动，正在录制 `1.0x` 原速与 `0.25x
 ### Assistant #156 (2026-12-10T14:57:51Z)
 
 Chrome 网页画布画面核验与 `1366×768` 新旧并排对比视频（含 `1.0x` 原速与 `0.25x` 慢放）已录制完成。接下来在本机浏览器打开展台、回写 `docs/ROADMAP.md` 记录视频路径与节拍测试结论，并同步对话日志推送主干。
+
+### Assistant #157 (2026-12-10T14:59:39Z)
+
+**改了什么（`main@657fcc7`）**
+- 新增纯 Rust 特效展台 [vfx_showcase.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/vfx_showcase.rs)（`?vfx=1`，零手写 JS）：一次只播单个固定位置循环特效（`1` 死光直走廊穿 3 墙 + 诱导圆弧拐弯穿墙；`2` 护盾完整“未受击 → 第 1 击 → 第 2 击收缩归零”），支持 `V` 同帧切旧/新、`S` 左右同屏 `旧 | 新` 对比、`Space` 暂停、`.` 单步 `+1` 拍、`/` 子帧 `+1/4`、`M` `0.25x` 慢放、`R` 重播。
+- 按 `T6.10` 第 2 步在 [vfx.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/vfx.rs) 与 [render.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/render.rs) 把死光换回旧桌面端 `main@2af1767` 画法（墙上层级、15 帧炮口蓄力光球与闪电星芒、三层深边衬底、Canvas 2D 多周期停靠点展开的 `55u` 双向滚动条纹渐变、穿墙白芯折线电弧与菱形墙屑），护盾与其余特效本轮未动。
+- 核实全部前端循环均按 40ms（25Hz）逻辑节拍推进，在 [vfx.rs](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/crates/tank_client/src/vfx.rs) 新增 `60 / 120 / 144Hz` 共用时刻一致性单测，并把结论与视频路径写入 [ROADMAP.md](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/docs/ROADMAP.md)。
+
+**测了什么和没测什么**
+- **已测**：`RUSTFLAGS="-D warnings" cargo test --workspace --all-targets -- --test-threads=2` 全仓 10 个 crate 测试全过（零警告，含 `vfx::tests::vfx_pacing_is_identical_at_60_120_and_144hz_for_shared_timestamps` 与展台循环单测）；`py -3 tools/e2e_smoke.py` 全过；真实 Chrome 渲染核验并录制 `1366×768` 60fps 并排对比短视频（前 `4.8s` 为 `1.0x` 原速、后 `8.6s` 为 `0.25x` 慢放）：[t6_10_death_ray_compare.webm](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/logs/vfx_showcase/t6_10_death_ray_compare.webm)（归档副本：[t6_10_death_ray_compare.webm](file:///<USER_HOME>/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/t6_10_death_ray_compare.webm)），同时已在本机浏览器为你打开 http://127.0.0.1:18080/?vfx=1&compare=1 。
+- **没测**：你的肉眼动态观感确认（可直接在已打开的浏览器按 `M` 慢放、`Space` + `.` 逐拍、`V` 同位置切旧/新查看，或直接点开上面的 `.webm` 视频），以及第 3 步护盾换回旧桌面端画法（按规矩等死光通过后再动）。
+
+**需要拍板的事**
+- 请看一眼已打开的展台 http://127.0.0.1:18080/?vfx=1&compare=1 （或对比视频 [t6_10_death_ray_compare.webm](file:///<USER_HOME>/Desktop/hajimi/tank-trouble-rust/logs/vfx_showcase/t6_10_death_ray_compare.webm)）：左边的旧桌面端死光现在看**“可以”**进入下一步改护盾，还是有哪里你想调（比如要不要放到迷宫墙下方）？
+
+### Assistant #158 (2026-12-10T15:02:41Z)
+
+（后台刚发生了一次宿主服务重启，已自动帮你把本机 `127.0.0.1:18080` 的 `tank_server` 重新拉起，展台页面刷新即可正常访问。）
+
+## User #35 (2026-12-10T15:24:54Z)
+
+两个效果都是右边的好，保留右边的，但是死光充能原版没那么快，蓄力一下才打出去的，而且蓄力是车头三条依次亮起，我找到了一个可能是更早的我对特效很满意的版本，在cue电脑"<USER_HOME>\Desktop\tank"文件夹里，只读不要对这里面内容进行修改，这个版本特效我非常满意，你去看看，此外，鼠标操作我感觉甚至没有原版25帧的丝滑，原版的鼠标虽然不公平但是要复刻就要复刻完整，那个鼠标就是没有限制角速度的，而且后面手机玩家手柄也要对齐原版鼠标，做到一样灵活
+
+### Assistant #159 (2026-12-10T15:41:34Z)
+
+右版死光与护盾特效已设为默认，并补齐了死光蓄力车头三格依次推进的帧对齐与展台待发窗口。接下来修复原版鼠标在高刷屏幕下的 40～80ms 旋转插值拖尾，并把手机虚拟摇杆对齐到原版鼠标的 360° 无限角速度瞬转。
+
+### Assistant #160 (2026-12-10T15:53:09Z)
+
+已启动全仓零警告单测与 `tank_web` WASM 重编任务，完成后立刻进行 Chrome 展台三格蓄力截图与视频录制校验。
+
+### Assistant #161 (2026-12-10T15:53:45Z)
+
+全仓 319 项单测与 WASM 构建已全部通过，正在 Chrome 中逐帧抓取三格蓄力截图、录制对比短视频并运行 `e2e_smoke.py`。

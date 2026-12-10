@@ -7,8 +7,9 @@
 //! - Zero-dependency JSON persistence (`to_json_string` / `from_json_str`), safe-area insets,
 //!   portrait orientation hint capsule, and CSS `90°` soft-landscape inverse coordinate transform.
 
-use tank_core::{ProjectileKind, RenderSnapshot, TankInput};
+use tank_core::{Point, ProjectileKind, RenderSnapshot, TankInput};
 
+use crate::mouse::MouseTickOutput;
 use crate::painter::{
     Affine2d, Painter, Rgba, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
 };
@@ -43,35 +44,45 @@ const EDITOR_LOGICAL_H: f32 = 168.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum JoystickMode {
+    /// Aligns mobile virtual joystick to original 4399 classic mouse:
+    /// 360° unlimited-angular-velocity instant aim (inner ring `0.14..0.36` pure instant aim,
+    /// outer ring `>= 0.36` instant aim + full-speed forward drive + instant RC missile steering).
     #[default]
+    ClassicMouse,
+    /// 5-key smart bi-directional mode (`10°/tick` turn speed + `118°/96°` reverse hysteresis).
     Smart,
+    /// 5-key nose-following mode (`10°/tick` turn speed, never reverses).
     Heading,
 }
 
 impl JoystickMode {
     pub const fn cycle(self) -> Self {
         match self {
+            Self::ClassicMouse => Self::Smart,
             Self::Smart => Self::Heading,
-            Self::Heading => Self::Smart,
+            Self::Heading => Self::ClassicMouse,
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Smart => "智能双向(含丝滑倒车)",
-            Self::Heading => "车头跟随(永不倒车)",
+            Self::ClassicMouse => "原版瞬转(无限角速)",
+            Self::Smart => "5键智能(含丝滑倒车)",
+            Self::Heading => "5键车头(限角速度)",
         }
     }
 
     pub const fn short_label(self) -> &'static str {
         match self {
-            Self::Smart => "模式:智能",
-            Self::Heading => "模式:车头",
+            Self::ClassicMouse => "模式:原版瞬转",
+            Self::Smart => "模式:5键智能",
+            Self::Heading => "模式:5键车头",
         }
     }
 
     pub const fn as_id(self) -> &'static str {
         match self {
+            Self::ClassicMouse => "classic_mouse",
             Self::Smart => "smart",
             Self::Heading => "heading",
         }
@@ -79,6 +90,7 @@ impl JoystickMode {
 
     fn from_id(id: &str) -> Option<Self> {
         match id.trim() {
+            "classic_mouse" | "ClassicMouse" | "classic" => Some(Self::ClassicMouse),
             "smart" | "Smart" => Some(Self::Smart),
             "heading" | "Heading" => Some(Self::Heading),
             _ => None,
@@ -172,7 +184,7 @@ pub struct TouchConfig {
 impl Default for TouchConfig {
     fn default() -> Self {
         Self {
-            mode: JoystickMode::Smart,
+            mode: JoystickMode::ClassicMouse,
             floating_joystick: true,
             landscape: TouchAnchorLayout::default_landscape(),
             portrait: TouchAnchorLayout::default_portrait(),
@@ -905,6 +917,140 @@ impl TouchController {
             }
         }
         TouchUiAction::Consumed
+    }
+
+    /// Samples one 25 Hz logical tick from the virtual joystick + 9-tap fire latch, returning
+    /// [`MouseTickOutput`] so [`JoystickMode::ClassicMouse`] drives the exact human-only
+    /// unlimited-angular-velocity `engine_mouse_aim` / `engine_remote_aim` channel as desktop
+    /// original 4399 mouse (inner ring `0.14..0.36` -> `dist = 30 <= 60` pure instant aim;
+    /// outer ring `>= 0.36` -> `dist = 120 > 60` instant aim + full-speed forward drive +
+    /// instant 360° `RcMissile` compass steering).
+    pub fn sample_tick(
+        &mut self,
+        snapshot: Option<&RenderSnapshot>,
+        controlled_slot: usize,
+    ) -> MouseTickOutput {
+        if self.editor_open || !self.is_visible() {
+            self.pending_fire_taps = 0;
+            self.last_fire = false;
+            self.reverse_latched = false;
+            return MouseTickOutput::default();
+        }
+
+        if self.config.mode == JoystickMode::ClassicMouse {
+            if let Some(snap) = snapshot {
+                if snap.frozen() {
+                    self.pending_fire_taps = 0;
+                    self.last_fire = false;
+                    self.reverse_latched = false;
+                    return MouseTickOutput::default();
+                }
+                self.reverse_latched = false;
+                let fire = if self.pending_fire_taps == 0 {
+                    !self.fire_pointers.is_empty()
+                } else if self.last_fire {
+                    false
+                } else {
+                    self.pending_fire_taps -= 1;
+                    true
+                };
+                self.last_fire = fire;
+
+                let (jx, jy) = self.joy_vec;
+                let mag = jx.hypot(jy);
+                if !mag.is_finite() || mag < DEADZONE_MAG {
+                    return MouseTickOutput {
+                        input: TankInput {
+                            fire,
+                            ..TankInput::default()
+                        },
+                        engine_mouse_aim: None,
+                        engine_remote_aim: None,
+                    };
+                }
+                let ux = f64::from(jx / mag);
+                let uy = f64::from(jy / mag);
+
+                if let Some(rc) = snap
+                    .projectiles()
+                    .iter()
+                    .find(|p| p.owner == controlled_slot && p.kind == ProjectileKind::RcMissile)
+                {
+                    let aim = Point::new(rc.position.x + ux * 120.0, rc.position.y + uy * 120.0);
+                    return MouseTickOutput {
+                        input: TankInput {
+                            fire,
+                            ..TankInput::default()
+                        },
+                        engine_mouse_aim: None,
+                        engine_remote_aim: Some(aim),
+                    };
+                }
+
+                let Some(tank) = snap
+                    .tanks()
+                    .iter()
+                    .find(|t| t.id == controlled_slot && t.alive)
+                else {
+                    return MouseTickOutput::default();
+                };
+                let dist = if mag < INNER_PRECISION_MAX_MAG {
+                    30.0
+                } else {
+                    120.0
+                };
+                let aim = Point::new(
+                    tank.pose.position.x + ux * dist,
+                    tank.pose.position.y + uy * dist,
+                );
+                return MouseTickOutput {
+                    input: TankInput {
+                        fire,
+                        ..TankInput::default()
+                    },
+                    engine_mouse_aim: Some(aim),
+                    engine_remote_aim: Some(aim),
+                };
+            }
+        }
+
+        MouseTickOutput {
+            input: self.sample_tick_input(snapshot, controlled_slot),
+            engine_mouse_aim: None,
+            engine_remote_aim: None,
+        }
+    }
+
+    /// Computes live display-rate (60/120 Hz) instant heading for human `slot` when
+    /// [`JoystickMode::ClassicMouse`] is actively pushed outside the deadzone.
+    pub fn live_classic_aim_deg(
+        &self,
+        slot: usize,
+        snapshot: &RenderSnapshot,
+        menu_open: bool,
+        use_smooth_collision: bool,
+    ) -> Option<f64> {
+        if menu_open
+            || self.editor_open
+            || !self.is_visible()
+            || self.config.mode != JoystickMode::ClassicMouse
+            || snapshot.frozen()
+        {
+            return None;
+        }
+        let tank = snapshot
+            .tanks()
+            .iter()
+            .find(|t| t.id == slot && t.alive && !t.control_locked)?;
+        let (jx, jy) = self.joy_vec;
+        let mag = jx.hypot(jy);
+        if !mag.is_finite() || mag < DEADZONE_MAG {
+            return None;
+        }
+        if !use_smooth_collision {
+            return Some(tank.pose.angle_deg.rem_euclid(360.0));
+        }
+        Some((f64::from(jy).atan2(f64::from(jx)).to_degrees() + 90.0).rem_euclid(360.0))
     }
 
     /// Samples one 25 Hz logical tick of legal 5-bit `TankInput` from the virtual joystick
@@ -1940,6 +2086,7 @@ mod tests {
     #[test]
     fn smart_outer_ring_drives_forward_pivots_and_reverses_with_hysteresis() {
         let mut touch = TouchController::default();
+        touch.config_mut().mode = JoystickMode::Smart;
 
         // 1. Tank facing 0° (Up), push stick to 30° (within 55° cone) -> forward + right steer.
         let (fx, fy) = vec_at_deg_4399(30.0, 0.90);
@@ -2132,5 +2279,73 @@ mod tests {
         touch.on_keyboard_or_mouse_activity();
         assert!(touch.is_visible());
         assert!(touch.editor_open());
+    }
+
+    #[test]
+    fn classic_mouse_joystick_turns_180_deg_in_one_tick_with_inner_aim_and_outer_drive() {
+        use tank_core::{Battle, BattleSettings, Cell, Maze, TankPose};
+
+        let passages = [
+            (Cell::new(0, 0), Cell::new(1, 0)),
+            (Cell::new(1, 0), Cell::new(2, 0)),
+            (Cell::new(2, 0), Cell::new(3, 0)),
+        ];
+        let maze = Maze::from_passages(4, 1, &passages).unwrap();
+        let p0 = maze.cell_center(Cell::new(1, 0)).unwrap();
+        let p1 = maze.cell_center(Cell::new(3, 0)).unwrap();
+        // Tank 0 starts facing North (0 deg).
+        let mut battle = Battle::new(
+            maze,
+            BattleSettings::default(),
+            &[TankPose::new(p0, 0.0), TankPose::new(p1, 270.0)],
+        )
+        .unwrap();
+
+        let vp = Viewport::compute(844.0, 390.0, 2.0, 2.0);
+        let mut touch = TouchController::default();
+        assert_eq!(touch.config().mode, JoystickMode::ClassicMouse);
+
+        let joy_home_x = 844.0 * 0.14;
+        let joy_home_y = 390.0 * 0.73;
+        let max_disp = touch.cluster_metrics(vp).joy_max_disp;
+
+        // 1. Inner precision ring (`0.25 * max_disp`, South = 180 deg):
+        // Must snap 0 deg -> 180 deg in ONE single 25 Hz tick without creeping forward!
+        let _ = touch.on_pointer_down(1, joy_home_x, joy_home_y, true, vp, false);
+        let _ = touch.on_pointer_move(1, joy_home_x, joy_home_y + max_disp * 0.25, true, vp);
+        let snap0 = battle.snapshot();
+        assert_eq!(
+            touch.live_classic_aim_deg(0, &snap0, false, true),
+            Some(180.0)
+        );
+        let out_inner = touch.sample_tick(Some(&snap0), 0);
+        assert!(out_inner.engine_mouse_aim.is_some());
+        battle.set_mouse_aim(0, out_inner.engine_mouse_aim);
+        battle
+            .step(&[out_inner.input, TankInput::default()])
+            .unwrap();
+        let after_inner = battle.snapshot();
+        assert!(
+            (after_inner.tanks()[0].pose.angle_deg - 180.0).abs() < 1e-3,
+            "expected instant 180 deg snap in 1 tick, got {}",
+            after_inner.tanks()[0].pose.angle_deg
+        );
+        assert!(
+            (after_inner.tanks()[0].pose.position.x - p0.x).abs() < 1e-6
+                && (after_inner.tanks()[0].pose.position.y - p0.y).abs() < 1e-6,
+            "inner ring must aim instantaneously in-place without moving"
+        );
+
+        // 2. Outer drive ring (`0.90 * max_disp`, East = 90 deg):
+        // Must snap 180 deg -> 90 deg AND drive East in ONE single tick!
+        let _ = touch.on_pointer_move(1, joy_home_x + max_disp * 0.90, joy_home_y, true, vp);
+        let out_outer = touch.sample_tick(Some(&after_inner), 0);
+        battle.set_mouse_aim(0, out_outer.engine_mouse_aim);
+        battle
+            .step(&[out_outer.input, TankInput::default()])
+            .unwrap();
+        let after_outer = battle.snapshot();
+        assert!((after_outer.tanks()[0].pose.angle_deg - 90.0).abs() < 1e-3);
+        assert!(after_outer.tanks()[0].pose.position.x > p0.x + 1.0);
     }
 }

@@ -14,7 +14,7 @@ use tank_core::{
 use crate::audio::{SoundCue, SoundTracker};
 use crate::input::Keyboard;
 use crate::interpolate::Interpolator;
-use crate::mouse::{MouseController, MouseMode};
+use crate::mouse::{MouseController, MouseMode, MouseTickOutput};
 use crate::painter::{Painter, Viewport};
 use crate::render::{arena_origin, RenderOptions, SceneRenderer, TankColors};
 use crate::spectator_hud::{LabelMode, SpectatorHud};
@@ -992,8 +992,33 @@ impl GameSession {
         painter: &mut dyn Painter,
         viewport: Viewport,
     ) -> BusyFrameCounts {
+        self.render_world_with_touch(painter, viewport, None)
+    }
+
+    pub fn render_world_with_touch(
+        &mut self,
+        painter: &mut dyn Painter,
+        viewport: Viewport,
+        touch: Option<&TouchController>,
+    ) -> BusyFrameCounts {
         let alpha = self.interpolation_alpha();
-        let frame = self.interpolator.frame_f32(alpha);
+        let raw_frame = self.interpolator.frame_f32(alpha);
+        let raw_origin = arena_origin(raw_frame.snapshot);
+        let smooth = self.setup.use_smooth_collision;
+        let instant_aim = self
+            .primary_mouse_human_slot()
+            .and_then(|s| {
+                self.mouse
+                    .live_classic_aim_deg(s, viewport, raw_frame, raw_origin, self.menu_paused, smooth)
+                    .map(|deg| (s, deg))
+            })
+            .or_else(|| {
+                let tc = touch?;
+                let s = self.primary_touch_human_slot()?;
+                tc.live_classic_aim_deg(s, raw_frame.snapshot, self.menu_paused, smooth)
+                    .map(|deg| (s, deg))
+            });
+        let frame = raw_frame.with_instant_aim_opt(instant_aim);
         let name_refs: Vec<&str> = self.setup.player_names.iter().map(String::as_str).collect();
         let laika_1v1 = self.is_laika_1v1();
         let opts = RenderOptions {
@@ -1009,7 +1034,10 @@ impl GameSession {
         };
         let counts = self.renderer.render(painter, viewport, frame, &opts);
 
-        let frame_after = self.interpolator.frame_f32(alpha);
+        let frame_after = self
+            .interpolator
+            .frame_f32(alpha)
+            .with_instant_aim_opt(instant_aim);
         let snapshot = frame_after.snapshot;
         if !matches!(snapshot.phase(), RoundPhase::Reset { .. }) {
             let origin = arena_origin(snapshot);
@@ -1203,15 +1231,14 @@ impl GameSession {
         let single_human_merged = or_inputs(kb_ticks[0], kb_ticks[1]);
         let touch_slot = self.primary_touch_human_slot();
         let touch_sample = touch_slot.map(|t_slot| {
-            let from_controller = match touch {
-                Some(tc) => tc.sample_tick_input(Some(&prev_snapshot), t_slot),
-                None => TankInput::default(),
+            let mut from_controller = match touch {
+                Some(tc) => tc.sample_tick(Some(&prev_snapshot), t_slot),
+                None => MouseTickOutput::default(),
             };
-            let merged_touch = match self.touch_override {
-                Some(ov) => or_inputs(from_controller, ov),
-                None => from_controller,
-            };
-            (t_slot, merged_touch)
+            if let Some(ov) = self.touch_override {
+                from_controller.input = or_inputs(from_controller.input, ov);
+            }
+            (t_slot, from_controller)
         });
 
         // 2. Sample human-only mouse control (never given to any AI slot).
@@ -1229,21 +1256,27 @@ impl GameSession {
         };
 
         for slot in 0..count {
-            if let Some((m_slot, m_out)) = mouse_sample.filter(|(s, _)| *s == slot) {
-                if let Some(pt) = m_out.engine_mouse_aim {
-                    self.battle.set_mouse_aim(m_slot, Some(pt));
-                    self.battle.set_remote_aim(m_slot, Some(pt));
+            let desktop_aim = mouse_sample.filter(|(s, o)| {
+                *s == slot && (o.engine_mouse_aim.is_some() || o.engine_remote_aim.is_some())
+            });
+            let touch_aim = touch_sample.filter(|(s, o)| {
+                *s == slot && (o.engine_mouse_aim.is_some() || o.engine_remote_aim.is_some())
+            });
+            if let Some((a_slot, a_out)) = desktop_aim.or(touch_aim) {
+                if let Some(pt) = a_out.engine_mouse_aim {
+                    self.battle.set_mouse_aim(a_slot, Some(pt));
+                    self.battle.set_remote_aim(a_slot, Some(pt));
                     self.recorder
-                        .record_mouse_aim(m_slot, 1, pt.x as f32, pt.y as f32);
-                } else if let Some(pt) = m_out.engine_remote_aim {
-                    self.battle.set_mouse_aim(m_slot, None);
-                    self.battle.set_remote_aim(m_slot, Some(pt));
+                        .record_mouse_aim(a_slot, 1, pt.x as f32, pt.y as f32);
+                } else if let Some(pt) = a_out.engine_remote_aim {
+                    self.battle.set_mouse_aim(a_slot, None);
+                    self.battle.set_remote_aim(a_slot, Some(pt));
                     self.recorder
-                        .record_mouse_aim(m_slot, 2, pt.x as f32, pt.y as f32);
+                        .record_mouse_aim(a_slot, 2, pt.x as f32, pt.y as f32);
                 } else {
-                    self.battle.set_mouse_aim(m_slot, None);
-                    self.battle.set_remote_aim(m_slot, None);
-                    self.recorder.record_mouse_aim(m_slot, 0, 0.0, 0.0);
+                    self.battle.set_mouse_aim(a_slot, None);
+                    self.battle.set_remote_aim(a_slot, None);
+                    self.recorder.record_mouse_aim(a_slot, 0, 0.0, 0.0);
                 }
             } else {
                 self.battle.set_mouse_aim(slot, None);
@@ -1290,8 +1323,8 @@ impl GameSession {
                     }
                 }
             };
-            if let Some((_, t_in)) = touch_sample.filter(|(s, _)| *s == slot) {
-                input = or_inputs(input, t_in);
+            if let Some((_, t_out)) = touch_sample.filter(|(s, _)| *s == slot) {
+                input = or_inputs(input, t_out.input);
             }
             if let Some((_, m_out)) = mouse_sample.filter(|(s, _)| *s == slot) {
                 input = or_inputs(input, m_out.input);

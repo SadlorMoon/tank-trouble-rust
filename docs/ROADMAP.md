@@ -447,7 +447,7 @@
 
 **用户要做的**：T6.4（手机试玩）和 T6.7（全设备试玩）还等用户亲自玩。
 
-### T6.10 特效：先回到旧桌面端底子 + 特效展台（进行中：第 1、2、4 步已落地，死光待用户看展台点头）
+### T6.10 特效：先回到旧桌面端底子 + 特效展台（进行中：用户已选保留右侧原版 Flash 画法，补修死光车头三格依次充能与经典鼠标/触屏无限角速，待用户实测点头）
 
 **背景**：T6.9（猫猫自行加做）按原版代码重画了全部特效。用户看后指出护盾地面的六边形原版根本没有。修掉之后，死光和护盾在 Chrome 里动起来还是不如旧桌面端（`main@2af1767` 的 `crates/tank_debug_app/src/render/vfx.rs`）。
 
@@ -670,6 +670,12 @@
     - **Chrome 实录对比短视频位置**：
       - 工作区本地路径（`logs/` 已在 `.gitignore` 中忽略，不进 Git 仓库体积）：`tank-trouble-rust/logs/vfx_showcase/t6_10_death_ray_compare.webm`（Chrome `1366×768` 60fps VP9 实录，约 `13.4s` / `2.56 MB`：前 `4.8s` 为 `1.0x` 原速“左旧 `2af1767` | 右 `T6.9`”直走廊 + 诱导拐弯完整循环，后 `8.6s` 为 `0.25x` 慢放蓄力光球、双向条纹滚动与穿墙白芯电弧同屏对比）；
       - 会话归档副本：`C:/Users/Cue/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/t6_10_death_ray_compare.webm`。
+14. **T6.10 用户审看展台后的修订回报（2026-12-10 晚，保留右侧原版 Flash 画法 + 死光车头三格依次蓄力 + 原版无限角速鼠标与手机摇杆）**：
+    - **两个特效均保留右侧原版 Flash 画法**：用户审看 `?vfx=1&compare=1` 左右对比后拍板**死光与护盾两个效果都是右边的好，保留右边的**；已将 `DeathRayRenderStyle` 默认切回右侧 `T69FlashCode`（展台仍保留 `V` 键单屏切换与 `S` 键左右并排对比），护盾保持右侧原版双层剥离画法不变。
+    - **`cue-lan` `C:\Users\cue\Desktop\tank` 只读核查发现（全程 0 字节写入/修改）**：该目录下的 `.cmd` 启动器通过 `tools\serve_flash_2laika.mjs`（`127.0.0.1:14399`）在 `CentBrowserPortable` 中直接运行真 Adobe Flash `.swf`（`local_assets\flash_2laika\TankTroublev40_3v3_allweapons.swf` 与 `TankTroublev40_4ai_allweapons.swf`），对应展台右侧画法；同时核对其中导出的 `GameTank.swf` `DefineSprite_68` 第 `20..=31` 帧 PNG，确认原版死光在 `DEATHRAYWARMUPTIME = 15` 拍（`0.60s`）蓄力期内无枪口光球、而是由车头三条横格依次变黑亮起（第 20 帧 0 条 → 第 `21..25` 帧第 1 条 → 第 `26..30` 帧第 1+2 条 → 第 31 帧全部 3 条满格后出束）。
+    - **死光车头三格依次蓄力修正（未改动 `tank_core` `DEATHRAYWARMUPTIME = 15` 与黄金哈希）**：修复 `crates/tank_client/src/render/tank.rs` 中 `turret_variant` 在扣扳机首拍（`warmup_left == 15`）提前跳到 `fire_01` 的 1 拍偏移，并补齐 `--no-skin` 矢量炮管的三格渐进亮起；同时给 `vfx_showcase.rs` 死光循环每段开头补上 `20` 拍（`0.80s`）待发静置帧（原先第 1 拍立即开火且左侧旧蓄力球遮住车头，导致肉眼看不到未充能 0 格与三格递进）。已重新在 Chrome 录制含 `1.0x` 与 `0.25x` 慢放的左右对比短视频并更新至 `tank-trouble-rust/logs/vfx_showcase/t6_10_death_ray_compare.webm`（会话副本 `C:/Users/Cue/.gemini/antigravity/brain/6cb9daeb-737e-4690-8066-ec796cfd7be8/t6_10_death_ray_compare.webm`），待用户确认 `15` 拍（`0.60s`）三格蓄力节奏是否合适。
+    - **原版 4399 无限角速度鼠标丝滑度修复**：定位此前经典鼠标“不如原版 25 帧丝滑”的原因：① `RenderFrame::tank_pose` 把坦克朝向角也做了 `40ms` 线性角度插值（叠加等待下一逻辑拍的 `0~40ms`，造成炮管落后实时准星 `40~80ms` 的橡皮筋拖拽感）；② `MouseMode::New` 旧文案写作“4399新版智能”（实为原版 `B12` 限速 `10°/帧` 的公平限速模式）。现已为真人本地经典瞄准补充 `RenderFrame::with_instant_aim`（在存活且未锁控时以 `60/120/144Hz` 屏幕刷新率 0 延迟跟随准星朝向，同时保持 `(x, y)` 位移平滑插值），并将文案明确为 `4399原版(无限角速)`（底栏/侧栏 `鼠标:原版`）与 `公平限速(限10°/帧)`（`鼠标:限速`）。
+    - **手机触屏虚拟摇杆提供同等无限角速灵活度**：`TouchConfig` 新增并默认启用 `JoystickMode::ClassicMouse`（`原版瞬转(无限角速)`，保留原 `Smart` / `Heading` 可在设置中切换），直接复用真人专属 `MouseAimInput(mode=1)` 无限角速通道覆盖本地单机、联机 `Human` 席位与回放 `G` 残局接管——摇杆内圈（`0.14..0.36`）原地 `360°` 瞬时指哪转哪，推至外圈（`>= 0.36`）`360°` 瞬转并全速前进，遥控导弹升空期间摇杆 `360°` 瞬时制导；AI / Bot 席位仍严格保持纯 5 键输入与零协议改动。
 
 ## 更新记录
 

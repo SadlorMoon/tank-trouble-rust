@@ -228,6 +228,7 @@ impl Interpolator {
             projectile_starts: &self.projectile_starts,
             alpha,
             snapped_tanks: self.snapped_tanks,
+            instant_aim: None,
         }
     }
 
@@ -428,6 +429,7 @@ pub struct RenderFrame<'a> {
     projectile_starts: &'a [Option<ProjectileSnapshot>],
     alpha: f64,
     snapped_tanks: u16,
+    instant_aim: Option<(usize, f64)>,
 }
 
 impl<'a> RenderFrame<'a> {
@@ -439,7 +441,28 @@ impl<'a> RenderFrame<'a> {
             projectile_starts: &[],
             alpha: 1.0,
             snapped_tanks: 0,
+            instant_aim: None,
         }
+    }
+
+    /// Overrides the rendered visual heading of human-controlled `slot` with `angle_deg` at
+    /// display refresh rate (60/120/144 Hz) when the tank is alive, unfrozen, and not control-locked,
+    /// eliminating the 40–80 ms linear angular sweep lag under 4399 classic unlimited-angular-velocity
+    /// mouse / touch aiming while keeping `(x, y)` position smoothly interpolated.
+    pub fn with_instant_aim(mut self, slot: usize, angle_deg: f64) -> Self {
+        if angle_deg.is_finite() {
+            self.instant_aim = Some((slot, angle_deg));
+        }
+        self
+    }
+
+    pub fn with_instant_aim_opt(mut self, aim: Option<(usize, f64)>) -> Self {
+        if let Some((slot, deg)) = aim {
+            if deg.is_finite() {
+                self.instant_aim = Some((slot, deg));
+            }
+        }
+        self
     }
 
     pub fn alpha(self) -> f64 {
@@ -447,16 +470,30 @@ impl<'a> RenderFrame<'a> {
     }
 
     pub fn tank_pose(self, id: usize, current: TankPose) -> TankPose {
-        if id < 16 && (self.snapped_tanks & (1u16 << id)) != 0 {
-            return current;
+        let mut pose = if id < 16 && (self.snapped_tanks & (1u16 << id)) != 0 {
+            current
+        } else {
+            let previous = self.previous.and_then(|s| s.tanks().get(id));
+            previous
+                .filter(|tank| tank.alive)
+                .map_or(current, |tank| TankPose {
+                    position: point(tank.pose.position, current.position, self.alpha),
+                    angle_deg: angle(tank.pose.angle_deg, current.angle_deg, self.alpha),
+                })
+        };
+        if let Some((aim_slot, live_deg)) = self.instant_aim {
+            if aim_slot == id
+                && !self.snapshot.frozen()
+                && self
+                    .snapshot
+                    .tanks()
+                    .get(id)
+                    .is_some_and(|t| t.alive && !t.control_locked)
+            {
+                pose.angle_deg = live_deg.rem_euclid(360.0);
+            }
         }
-        let previous = self.previous.and_then(|s| s.tanks().get(id));
-        previous
-            .filter(|tank| tank.alive)
-            .map_or(current, |tank| TankPose {
-                position: point(tank.pose.position, current.position, self.alpha),
-                angle_deg: angle(tank.pose.angle_deg, current.angle_deg, self.alpha),
-            })
+        pose
     }
 
     pub fn bullet_position(self, index: usize, current: Point) -> Point {
@@ -962,5 +999,54 @@ mod tests {
         assert!(fresh.snapshot.crates().is_empty());
         assert!(fresh.snapshot.bullets().is_empty());
         assert!(fresh.snapshot.projectiles().is_empty());
+    }
+
+    #[test]
+    fn instant_aim_snaps_live_heading_while_interpolating_position_and_respecting_lock() {
+        let mut battle = corridor_battle();
+        let mut snapshots = Interpolator::new(&battle);
+        battle
+            .step(&[
+                TankInput {
+                    forward: true,
+                    right: true,
+                    ..IDLE
+                },
+                IDLE,
+            ])
+            .unwrap();
+        snapshots.advance(&battle);
+        let prev_pose = snapshots.previous().tanks()[0].pose;
+        let curr_pose = snapshots.current().tanks()[0].pose;
+        assert_ne!(prev_pose.position, curr_pose.position);
+        assert_ne!(prev_pose.angle_deg, curr_pose.angle_deg);
+
+        // Without instant aim, angle interpolates linearly at alpha = 0.5; with instant aim,
+        // angle snaps immediately to live cursor (e.g. 247.5 deg) while position stays interpolated.
+        let base_frame = snapshots.frame(0.5);
+        let aim_frame = snapshots.frame(0.5).with_instant_aim(0, -112.5);
+        let pose0 = aim_frame.tank_pose(0, curr_pose);
+        assert_eq!(pose0.position, point(prev_pose.position, curr_pose.position, 0.5));
+        assert!((pose0.angle_deg - 247.5).abs() < 1e-9);
+        assert_ne!(pose0.angle_deg, base_frame.tank_pose(0, curr_pose).angle_deg);
+
+        // Non-targeted tank slot 1 is unaffected.
+        let curr_pose_1 = snapshots.current().tanks()[1].pose;
+        assert_eq!(
+            aim_frame.tank_pose(1, curr_pose_1),
+            base_frame.tank_pose(1, curr_pose_1)
+        );
+
+        // When tank 0 is control-locked (e.g. Death Ray firing/charging), instant_aim does not override lock.
+        assert!(battle.debug_set_weapon(0, WeaponKind::DeathRay));
+        battle.step(&[FIRE, IDLE]).unwrap();
+        snapshots.advance(&battle);
+        assert!(snapshots.current().tanks()[0].control_locked);
+        let locked_curr = snapshots.current().tanks()[0].pose;
+        let locked_frame = snapshots.frame(0.5).with_instant_aim(0, 12.0);
+        assert_eq!(
+            locked_frame.tank_pose(0, locked_curr),
+            snapshots.frame(0.5).tank_pose(0, locked_curr)
+        );
     }
 }

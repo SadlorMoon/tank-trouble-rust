@@ -1030,6 +1030,7 @@ fn draw_game_arena(
                 pose.angle_deg,
                 tank.tank_scale,
                 tank.weapon,
+                tank::death_ray_charge_bars(snapshot, tank.id),
                 TankColors::player_for_snapshot(tank.id, snapshot, laika),
             );
             if toro {

@@ -64,16 +64,15 @@ const MAX_DOTS: usize = 320;
 const MAX_LEGACY_WALL_CHIPS: usize = 160;
 
 /// Selectable Death Ray rendering style (`T6.10`):
-/// - [`DeathRayRenderStyle::Desktop2af1767`] (default): original `main@2af1767` desktop look
-///   (above `mazemc` walls, 15-tick charging muzzle energy orb + spokes, 3-layer glowing under-stroke,
-///   `55 * unit` repeating dual counter-scrolling plasma stripes, dual-stroked white-core wall bolts,
-///   and `0x4D4D4D` diamond wall chips with motion tails).
-/// - [`DeathRayRenderStyle::T69FlashCode`]: `T6.9` `deathRay.as` experimental port (kept for live
-///   Old/New A/B toggling on the `?vfx=1` showcase).
+/// - [`DeathRayRenderStyle::T69FlashCode`] (default, user-confirmed Right-side original Flash SWF style):
+///   drawn on `mazebg` below maze walls, `owner_rot ± 90°` counter-scrolling linear gradients,
+///   single-frame jagged wall-intersection bolts, and `#4D4D4D` rubble dots.
+/// - [`DeathRayRenderStyle::Desktop2af1767`]: legacy `main@2af1767` desktop look (kept for A/B
+///   comparison on the `?vfx=1` showcase).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DeathRayRenderStyle {
-    #[default]
     Desktop2af1767,
+    #[default]
     T69FlashCode,
 }
 

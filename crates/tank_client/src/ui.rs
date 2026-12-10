@@ -17,7 +17,7 @@ use tank_net::{MouseAimInput, RoomConfig, SeatRole};
 use crate::audio::{SoundCue, SoundTracker};
 use crate::input::KeyCode;
 use crate::interpolate::RenderFrame;
-use crate::mouse::MouseMode;
+use crate::mouse::{MouseMode, MouseTickOutput};
 use crate::net_client::{AutoRoomPlan, NetClient, NetConnState, NetOutbound};
 use crate::painter::{
     Affine2d, Painter, Rgba, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
@@ -2286,7 +2286,8 @@ impl ClientApp {
         } else if self.net_client.state() == NetConnState::InMatch {
             self.render_online_world(painter, viewport)
         } else {
-            self.session.render_world(painter, viewport)
+            self.session
+                .render_world_with_touch(painter, viewport, Some(&self.touch))
         };
 
         if !self.menu_open {
@@ -3036,11 +3037,16 @@ impl ClientApp {
         let my_slot = usize::from(my_slot_u8);
         let kb = self.session.keyboard_mut().next_tick_3p();
         let kb_merged = or_inputs(kb[0], kb[1]);
-        let touch_in = self
+        let touch_out = self
             .touch
-            .sample_tick_input(self.net_client.snapshot(), my_slot);
-        let mut combined = or_inputs(kb_merged, touch_in);
+            .sample_tick(self.net_client.snapshot(), my_slot);
+        let mut combined = or_inputs(kb_merged, touch_out.input);
         let mut net_mouse: Option<MouseAimInput> = None;
+        if let Some(pt) = touch_out.engine_mouse_aim {
+            net_mouse = MouseAimInput::new(1, pt.x, pt.y);
+        } else if let Some(pt) = touch_out.engine_remote_aim {
+            net_mouse = MouseAimInput::new(2, pt.x, pt.y);
+        }
 
         if self.session.mouse().mode() != MouseMode::Off {
             if let Some(snap_clone) = self.net_client.snapshot().cloned() {
@@ -3068,9 +3074,28 @@ impl ClientApp {
         painter: &mut dyn Painter,
         viewport: Viewport,
     ) -> BusyFrameCounts {
-        let Some(frame) = self.net_client.render_frame(self.online_alpha) else {
-            return self.session.render_world(painter, viewport);
+        let Some(raw_frame) = self.net_client.render_frame(self.online_alpha) else {
+            return self
+                .session
+                .render_world_with_touch(painter, viewport, Some(&self.touch));
         };
+        let smooth = self.net_client.room_config().use_smooth_collision;
+        let instant_aim = if !self.menu_open && self.net_client.role() == SeatRole::Human {
+            self.net_client.your_slot().map(usize::from).and_then(|s| {
+                let raw_origin = arena_origin(raw_frame.snapshot);
+                self.session
+                    .mouse()
+                    .live_classic_aim_deg(s, viewport, raw_frame, raw_origin, self.menu_open, smooth)
+                    .or_else(|| {
+                        self.touch
+                            .live_classic_aim_deg(s, raw_frame.snapshot, self.menu_open, smooth)
+                    })
+                    .map(|deg| (s, deg))
+            })
+        } else {
+            None
+        };
+        let frame = raw_frame.with_instant_aim_opt(instant_aim);
         let seat_names = self.net_client.seat_names();
         let name_refs: Vec<&str> = seat_names.iter().map(String::as_str).collect();
         let max_bullets = usize::from(self.net_client.room_config().max_bullets.clamp(1, 10));
@@ -3148,9 +3173,9 @@ impl ClientApp {
                 }
                 let kb = session.keyboard_mut().next_tick_3p();
                 let kb_merged = or_inputs(kb[0], kb[1]);
-                let touch_in = touch.sample_tick_input(Some(snap), tk_slot);
-                let merged = or_inputs(kb_merged, touch_in);
-                let m_out = if session.mouse().mode() != MouseMode::Off {
+                let touch_out = touch.sample_tick(Some(snap), tk_slot);
+                let merged = or_inputs(kb_merged, touch_out.input);
+                let desktop_out = if session.mouse().mode() != MouseMode::Off {
                     let origin = arena_origin(snap);
                     Some(session.mouse_mut().sample_human_tick(
                         tk_slot,
@@ -3160,6 +3185,28 @@ impl ClientApp {
                     ))
                 } else {
                     None
+                };
+                let m_out = match desktop_out {
+                    Some(d)
+                        if d.engine_mouse_aim.is_some()
+                            || d.engine_remote_aim.is_some()
+                            || d.input.fire =>
+                    {
+                        Some(d)
+                    }
+                    other => {
+                        if touch_out.engine_mouse_aim.is_some()
+                            || touch_out.engine_remote_aim.is_some()
+                        {
+                            Some(MouseTickOutput {
+                                input: tank_core::TankInput::default(),
+                                engine_mouse_aim: touch_out.engine_mouse_aim,
+                                engine_remote_aim: touch_out.engine_remote_aim,
+                            })
+                        } else {
+                            other
+                        }
+                    }
                 };
                 (merged, m_out)
             })
@@ -3225,9 +3272,27 @@ impl ClientApp {
         viewport: Viewport,
     ) -> BusyFrameCounts {
         let Some(ref rp) = self.replay_player else {
-            return self.session.render_world(painter, viewport);
+            return self
+                .session
+                .render_world_with_touch(painter, viewport, Some(&self.touch));
         };
-        let frame: RenderFrame<'_> = rp.interpolated_frame();
+        let raw_frame: RenderFrame<'_> = rp.interpolated_frame();
+        let instant_aim = if !self.menu_open && rp.is_takeover_active() {
+            let s = rp.takeover_slot();
+            let smooth = rp.replay().use_smooth_collision;
+            let raw_origin = arena_origin(raw_frame.snapshot);
+            self.session
+                .mouse()
+                .live_classic_aim_deg(s, viewport, raw_frame, raw_origin, self.menu_open, smooth)
+                .or_else(|| {
+                    self.touch
+                        .live_classic_aim_deg(s, raw_frame.snapshot, self.menu_open, smooth)
+                })
+                .map(|deg| (s, deg))
+        } else {
+            None
+        };
+        let frame: RenderFrame<'_> = raw_frame.with_instant_aim_opt(instant_aim);
         let names = rp.player_names();
         let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let max_bullets = usize::from(rp.replay().max_bullets.clamp(1, 10));

@@ -42,16 +42,16 @@ impl MouseMode {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Off => "关闭",
-            Self::Classic => "4399经典瞬转",
-            Self::New => "4399新版智能",
+            Self::Classic => "4399原版(无限角速)",
+            Self::New => "公平限速(限10°/帧)",
         }
     }
 
     pub const fn short_label(self) -> &'static str {
         match self {
             Self::Off => "鼠标:关",
-            Self::Classic => "鼠标:经典",
-            Self::New => "鼠标:新版",
+            Self::Classic => "鼠标:原版",
+            Self::New => "鼠标:限速",
         }
     }
 }
@@ -166,6 +166,44 @@ impl MouseController {
         let wx = f64::from(arena_x) - origin.x;
         let wy = f64::from(arena_y) - origin.y;
         (wx.is_finite() && wy.is_finite()).then_some(Point::new(wx, wy))
+    }
+
+    /// Computes the live display-rate (60/120/144 Hz) instant aim heading for human `slot`
+    /// in [`MouseMode::Classic`], eliminating 40–80 ms interpolated angular drag behind the cursor.
+    pub fn live_classic_aim_deg(
+        &self,
+        slot: usize,
+        viewport: Viewport,
+        frame: RenderFrame<'_>,
+        origin: Point,
+        menu_open: bool,
+        use_smooth_collision: bool,
+    ) -> Option<f64> {
+        if menu_open
+            || self.mode != MouseMode::Classic
+            || !self.pointer_inside
+            || frame.snapshot.frozen()
+        {
+            return None;
+        }
+        let tank = frame
+            .snapshot
+            .tanks()
+            .iter()
+            .find(|t| t.id == slot && t.alive && !t.control_locked)?;
+        let world = self.world_cursor(viewport, frame.snapshot, origin)?;
+        if !use_smooth_collision {
+            return Some(tank.pose.angle_deg.rem_euclid(360.0));
+        }
+        let pos = frame.tank_pose(slot, tank.pose).position;
+        let dx = world.x - pos.x;
+        let dy = world.y - pos.y;
+        let aim_deg = if dx == 0.0 && dy == 0.0 {
+            180.0
+        } else {
+            dy.atan2(dx).to_degrees() + 90.0
+        };
+        Some(aim_deg.rem_euclid(360.0))
     }
 
     /// Consumes one 25 Hz logical tick of mouse steering and trigger state for human `slot`.

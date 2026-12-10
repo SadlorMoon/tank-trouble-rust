@@ -30,8 +30,9 @@ use crate::RawAssetPack;
 
 const SIM_STEP_MS: f64 = 40.0;
 const BAR_HEIGHT_CSS: f32 = 76.0;
-const DEATH_RAY_STRAIGHT_TICKS: u32 = 54;
-const DEATH_RAY_CURVED_TICKS: u32 = 60;
+const DEATH_RAY_PRE_FIRE_TICKS: u32 = 20;
+const DEATH_RAY_STRAIGHT_TICKS: u32 = 74;
+const DEATH_RAY_CURVED_TICKS: u32 = 76;
 const DEATH_RAY_TOTAL_TICKS: u32 = DEATH_RAY_STRAIGHT_TICKS + DEATH_RAY_CURVED_TICKS;
 const SHIELD_TOTAL_TICKS: u32 = 80;
 
@@ -104,12 +105,12 @@ impl VfxShowcase {
         let battle = build_stage_battle(effect, false);
         let interpolator = Interpolator::new(&battle);
         let mut renderer = SceneRenderer::new(pack.as_ref());
-        renderer.set_death_ray_style(DeathRayRenderStyle::Desktop2af1767);
+        renderer.set_death_ray_style(DeathRayRenderStyle::T69FlashCode);
         renderer.update_vfx(interpolator.current());
 
         let mut s = Self {
             effect,
-            style: DeathRayRenderStyle::Desktop2af1767,
+            style: DeathRayRenderStyle::T69FlashCode,
             split_compare: false,
             paused: false,
             slow_mo: false,
@@ -353,15 +354,37 @@ impl VfxShowcase {
         match self.effect {
             ShowcaseEffect::DeathRay => {
                 let t = self.loop_tick;
-                if t <= 16 {
-                    "阶段A 直长走廊 · 15帧炮口蓄力"
-                } else if t <= 46 {
+                if t < DEATH_RAY_PRE_FIRE_TICKS {
+                    "阶段A 直长走廊 · 待发静置(车头3格未充能)"
+                } else if t < DEATH_RAY_PRE_FIRE_TICKS + 15 {
+                    let bars = crate::render::tank::death_ray_charge_bars(
+                        self.interpolator.current(),
+                        0,
+                    );
+                    match bars {
+                        0 => "阶段A 直长走廊 · 按下开火(开始蓄力)",
+                        1 => "阶段A 直长走廊 · 车头第 1/3 条充能",
+                        2 => "阶段A 直长走廊 · 车头第 2/3 条充能",
+                        _ => "阶段A 直长走廊 · 车头第 3/3 条满格蓄力",
+                    }
+                } else if t <= DEATH_RAY_PRE_FIRE_TICKS + 45 {
                     "阶段A 直长走廊 · 穿3道内墙喷发"
                 } else if t <= DEATH_RAY_STRAIGHT_TICKS {
                     "阶段A 直长走廊 · 收束余韵"
-                } else if t <= DEATH_RAY_STRAIGHT_TICKS + 16 {
-                    "阶段B 诱导拐弯 · 15帧炮口蓄力"
-                } else if t <= DEATH_RAY_STRAIGHT_TICKS + 46 {
+                } else if t < DEATH_RAY_STRAIGHT_TICKS + DEATH_RAY_PRE_FIRE_TICKS {
+                    "阶段B 诱导拐弯 · 待发静置(车头3格未充能)"
+                } else if t < DEATH_RAY_STRAIGHT_TICKS + DEATH_RAY_PRE_FIRE_TICKS + 15 {
+                    let bars = crate::render::tank::death_ray_charge_bars(
+                        self.interpolator.current(),
+                        0,
+                    );
+                    match bars {
+                        0 => "阶段B 诱导拐弯 · 按下开火(开始蓄力)",
+                        1 => "阶段B 诱导拐弯 · 车头第 1/3 条充能",
+                        2 => "阶段B 诱导拐弯 · 车头第 2/3 条充能",
+                        _ => "阶段B 诱导拐弯 · 车头第 3/3 条满格蓄力",
+                    }
+                } else if t <= DEATH_RAY_STRAIGHT_TICKS + DEATH_RAY_PRE_FIRE_TICKS + 45 {
                     "阶段B 诱导拐弯 · 圆弧弯折穿墙击毁"
                 } else {
                     "阶段B 诱导拐弯 · 收束与残骸定格"
@@ -458,16 +481,16 @@ impl VfxShowcase {
                     painter,
                     right_x_css + 12.0_f32.min(left_w_css * 0.1),
                     badge_y_css,
-                    "右：T6.9 原版代码重画 (对比)",
-                    0xB45309,
+                    "右：当前默认画法 (原版 Flash 墙下死光 + 3格蓄力)",
+                    0x059669,
                 );
             } else {
                 draw_panel_badge(
                     painter,
                     right_x_css + 12.0_f32.min(left_w_css * 0.1),
                     badge_y_css,
-                    "右：当前画法 (护盾待死光验收后再切)",
-                    0x475569,
+                    "右：当前默认画法 (原版 Flash 双层剥离护盾)",
+                    0x059669,
                 );
             }
         } else {
@@ -498,7 +521,7 @@ impl VfxShowcase {
 
         let style_label = match self.style {
             DeathRayRenderStyle::Desktop2af1767 => "画法: 旧桌面端 2af1767 (V)",
-            DeathRayRenderStyle::T69FlashCode => "画法: T6.9 代码画法 (V)",
+            DeathRayRenderStyle::T69FlashCode => "画法: 原版 Flash 默认 (V)",
         };
         let split_label = if self.split_compare {
             "并排旧|新: 开 (S)"
@@ -535,8 +558,8 @@ impl VfxShowcase {
                 BtnId::ToggleOldNew,
                 style_label,
                 168.0,
-                self.style == DeathRayRenderStyle::Desktop2af1767,
-                0x1D4ED8,
+                self.style == DeathRayRenderStyle::T69FlashCode,
+                0x059669,
             ),
             (
                 BtnId::ToggleSplitCompare,
@@ -733,7 +756,8 @@ fn stage_inputs_for_tick(effect: ShowcaseEffect, loop_tick: u32) -> Vec<TankInpu
     let fire = TankInput { fire: true, ..idle };
     match effect {
         ShowcaseEffect::DeathRay => {
-            let should_fire = loop_tick == 1 || loop_tick == DEATH_RAY_STRAIGHT_TICKS + 1;
+            let should_fire = loop_tick == DEATH_RAY_PRE_FIRE_TICKS
+                || loop_tick == DEATH_RAY_STRAIGHT_TICKS + DEATH_RAY_PRE_FIRE_TICKS;
             vec![if should_fire { fire } else { idle }, idle]
         }
         ShowcaseEffect::Shield => {
@@ -751,13 +775,69 @@ mod tests {
 
     #[test]
     fn death_ray_showcase_loops_straight_then_curved_and_toggles_old_new_on_same_tick() {
+        use crate::render::tank::{death_ray_charge_bars, turret_variant};
+
         let mut show = VfxShowcase::new(None);
         assert_eq!(show.effect(), ShowcaseEffect::DeathRay);
-        assert_eq!(show.death_ray_style(), DeathRayRenderStyle::Desktop2af1767);
+        assert_eq!(show.death_ray_style(), DeathRayRenderStyle::T69FlashCode);
         assert_eq!(show.loop_tick(), 1);
+        assert_eq!(death_ray_charge_bars(show.interpolator.current(), 0), 0);
 
-        // Advance to tick 24 (active straight beam).
-        while show.loop_tick() < 24 {
+        // Verify 3-bar sequential nose charge across the 15-tick warmup:
+        // Tick 20 (trigger pull) -> 0 bars (`None`), Tick 21..25 -> 1 bar, Tick 26..30 -> 2 bars, Tick 31..34 -> 3 bars, Tick 35 -> beam erupts!
+        while show.loop_tick() < DEATH_RAY_PRE_FIRE_TICKS {
+            show.step_single_tick();
+        }
+        assert_eq!(death_ray_charge_bars(show.interpolator.current(), 0), 0);
+        assert_eq!(
+            turret_variant(
+                show.interpolator.current(),
+                &show.interpolator.current().tanks()[0],
+                None
+            ),
+            None
+        );
+
+        show.step_single_tick(); // tick 21 (`warmup_left = 14`) -> 1st bar
+        assert_eq!(death_ray_charge_bars(show.interpolator.current(), 0), 1);
+        assert_eq!(
+            turret_variant(
+                show.interpolator.current(),
+                &show.interpolator.current().tanks()[0],
+                None
+            ),
+            Some("death_ray_fire_01")
+        );
+
+        while show.loop_tick() < DEATH_RAY_PRE_FIRE_TICKS + 6 {
+            show.step_single_tick(); // tick 26 (`warmup_left = 9`) -> 2nd bar
+        }
+        assert_eq!(death_ray_charge_bars(show.interpolator.current(), 0), 2);
+        assert_eq!(
+            turret_variant(
+                show.interpolator.current(),
+                &show.interpolator.current().tanks()[0],
+                None
+            ),
+            Some("death_ray_fire_06")
+        );
+
+        while show.loop_tick() < DEATH_RAY_PRE_FIRE_TICKS + 11 {
+            show.step_single_tick(); // tick 31 (`warmup_left = 4`) -> 3rd bar
+        }
+        assert_eq!(death_ray_charge_bars(show.interpolator.current(), 0), 3);
+        assert_eq!(
+            turret_variant(
+                show.interpolator.current(),
+                &show.interpolator.current().tanks()[0],
+                None
+            ),
+            Some("death_ray_fire_11")
+        );
+        assert!(show.interpolator.current().death_rays()[0].points.is_empty());
+
+        // Advance to tick 42 (active straight beam).
+        while show.loop_tick() < 42 {
             show.step_single_tick();
         }
         let straight_rays = show.interpolator.current().death_rays();
@@ -774,13 +854,13 @@ mod tests {
         show.step_quarter_tick();
         let tick_before = show.loop_tick();
         let alpha_before = show.alpha();
-        assert_eq!(show.toggle_old_new(), DeathRayRenderStyle::T69FlashCode);
+        assert_eq!(show.toggle_old_new(), DeathRayRenderStyle::Desktop2af1767);
         assert_eq!(show.loop_tick(), tick_before);
         assert!((show.alpha() - alpha_before).abs() < 1e-6);
-        assert_eq!(show.toggle_old_new(), DeathRayRenderStyle::Desktop2af1767);
+        assert_eq!(show.toggle_old_new(), DeathRayRenderStyle::T69FlashCode);
 
-        // Advance to tick 78 (Phase B active curved beam).
-        while show.loop_tick() < 78 {
+        // Advance to tick 115 (Phase B active curved beam).
+        while show.loop_tick() < 115 {
             show.step_single_tick();
         }
         let curved_rays = show.interpolator.current().death_rays();
