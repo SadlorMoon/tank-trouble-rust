@@ -291,8 +291,41 @@ impl RenderOptions<'_> {
     }
 }
 
+/// The exact camera for a presented arena. Local coordinates include `origin`
+/// just like Flash's mazemc. The HUD and the joystick are in screen space.
+#[derive(Clone, Copy, Debug)]
+pub struct ArenaCamera {
+    viewport: Viewport,
+    pub(crate) origin: Point,
+    arena: Affine2d,
+    base: Affine2d,
+    pub(crate) shake: (f32, f32),
+}
+
+impl ArenaCamera {
+    pub fn at_rest(viewport: Viewport, snapshot: &RenderSnapshot) -> Self {
+        let origin = arena_origin(snapshot);
+        let arena = arena_view(snapshot, origin);
+        let base = arena.post_concat(viewport.stage_to_backing());
+        Self { viewport, origin, arena, base, shake: (0.0, 0.0) }
+    }
+
+    pub(crate) fn local_to_backing(self) -> Affine2d {
+        self.base.post_translate(self.shake.0, self.shake.1)
+    }
+
+    /// Input has already been unrotated to logical CSS by the host.
+    pub(crate) fn css_to_world(self, x: f32, y: f32) -> Option<Point> {
+        let inv = self.local_to_backing().invert()?;
+        let (ax, ay) = inv.apply(x * self.viewport.dpr, y * self.viewport.dpr);
+        let (wx, wy) = (f64::from(ax) - self.origin.x, f64::from(ay) - self.origin.y);
+        (wx.is_finite() && wy.is_finite()).then_some(Point::new(wx, wy))
+    }
+}
+
 pub struct SceneRenderer {
     skin: Option<Skin>,
+    last_camera: Option<(u64, (u32, u32), ArenaCamera)>,
     vfx: Vfx,
     hud: HudTracker,
     death_ray_style: DeathRayRenderStyle,
@@ -313,6 +346,7 @@ impl SceneRenderer {
     pub fn new(pack: Option<&RawAssetPack>) -> Self {
         Self {
             skin: pack.and_then(Skin::from_raw_pack),
+            last_camera: None,
             vfx: Vfx::new(),
             hud: HudTracker::new(),
             death_ray_style: DeathRayRenderStyle::default(),
@@ -375,6 +409,24 @@ impl SceneRenderer {
         self.vfx.update(snapshot);
     }
 
+    pub(crate) fn prepare_camera(&mut self, vp: Viewport, snap: &RenderSnapshot) -> ArenaCamera {
+        self.vfx.update(snap);
+        let mut camera = ArenaCamera::at_rest(vp, snap);
+        camera.shake = self.vfx.screen_offset(camera.base.a);
+        camera
+    }
+
+    /// Input between paints uses the picture the human actually saw, even if WS or a
+    /// catch-up tick has already advanced VFX. Never reuse a camera across view changes.
+    pub(crate) fn input_camera(&self, vp: Viewport, snap: &RenderSnapshot) -> ArenaCamera {
+        self.last_camera
+            .filter(|(round, dims, cam)| *round == snap.round_number()
+                && *dims == snap.dimensions() && cam.viewport == vp)
+            .map_or_else(|| ArenaCamera::at_rest(vp, snap), |(_, _, cam)| cam)
+    }
+
+    pub(crate) fn forget_camera(&mut self) { self.last_camera = None; }
+
     pub fn render(
         &mut self,
         painter: &mut dyn Painter,
@@ -397,8 +449,25 @@ impl SceneRenderer {
         frame: RenderFrame<'_>,
         options: &RenderOptions<'_>,
     ) -> BusyFrameCounts {
+        let camera = self.prepare_camera(viewport, frame.snapshot);
+        self.draw_camera(painter, camera, offset_x_px, offset_y_px, layer_slot_base,
+                         clip_to_panel, frame, options)
+    }
+
+    pub(crate) fn render_prepared(&mut self, painter: &mut dyn Painter, camera: ArenaCamera,
+        frame: RenderFrame<'_>, options: &RenderOptions<'_>) -> BusyFrameCounts {
+        self.draw_camera(painter, camera, 0.0, 0.0, 0, false, frame, options)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_camera(&mut self, painter: &mut dyn Painter, camera: ArenaCamera,
+        offset_x_px: f32, offset_y_px: f32, layer_slot_base: u8, clip_to_panel: bool,
+        frame: RenderFrame<'_>, options: &RenderOptions<'_>) -> BusyFrameCounts {
         let snapshot = frame.snapshot;
-        self.vfx.update(snapshot);
+        let viewport = camera.viewport;
+        if !clip_to_panel {
+            self.last_camera = Some((snapshot.round_number(), snapshot.dimensions(), camera));
+        }
 
         let backing_w = viewport.backing_width.max(1);
         let backing_h = viewport.backing_height.max(1);
@@ -422,12 +491,10 @@ impl SceneRenderer {
 
         let local_stage_xf = viewport.stage_to_backing();
         let stage_xf = local_stage_xf.post_translate(offset_x_px, offset_y_px);
-        let origin = arena_origin(snapshot);
-        let arena_xf = arena_view(snapshot, origin);
-        let local_arena_backing_xf = arena_xf.post_concat(local_stage_xf);
-        let arena_backing_xf = arena_xf.post_concat(stage_xf);
-
-        let (shake_dx, shake_dy) = self.vfx.screen_offset(local_arena_backing_xf.a);
+        let origin = camera.origin;
+        let arena_xf = camera.arena;
+        let local_arena_backing_xf = camera.base;
+        let (shake_dx, shake_dy) = camera.shake;
         if !clip_to_panel && (shake_dx != 0.0 || shake_dy != 0.0) {
             painter.clear(Rgba::rgb(PAGE));
         }
@@ -456,7 +523,7 @@ impl SceneRenderer {
             },
         );
 
-        let world_xf = arena_backing_xf.post_translate(shake_dx, shake_dy);
+        let world_xf = camera.local_to_backing().post_translate(offset_x_px, offset_y_px);
         let active_skin = self.skin.as_ref().filter(|_| options.use_skin);
         let is_laika_1v1 = options.laika_1v1_appearance || options.laika_status.is_some();
         let death_ray_style = self.death_ray_style;
@@ -1398,6 +1465,8 @@ mod tests {
     #[derive(Default)]
     struct MockPainter {
         size: (u32, u32),
+        transform: Affine2d,
+        last_dot: Option<(f32, f32)>,
         sprites: HashMap<SpriteId, (u32, u32)>,
         layer_offsets: HashMap<u8, (f32, f32)>,
         layer_keys: HashMap<u8, LayerKey>,
@@ -1422,7 +1491,7 @@ mod tests {
         fn clear(&mut self, _color: Rgba) {}
         fn save(&mut self) {}
         fn restore(&mut self) {}
-        fn set_transform(&mut self, _xf: Affine2d) {}
+        fn set_transform(&mut self, xf: Affine2d) { self.transform = xf; }
         fn clip_rect(&mut self, _x: f32, _y: f32, _w: f32, _h: f32) {}
         fn fill_rect(&mut self, _x: f32, _y: f32, _w: f32, _h: f32, _color: Rgba) {}
         fn stroke_rect(
@@ -1456,7 +1525,9 @@ mod tests {
             _stroke: StrokeStyle,
         ) {
         }
-        fn fill_circle(&mut self, _cx: f32, _cy: f32, _r: f32, _color: Rgba) {}
+        fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, _color: Rgba) {
+            if r == 1.5 { self.last_dot = Some(self.transform.apply(cx, cy)); }
+        }
         fn fill_circle_linear_gradient(
             &mut self,
             _cx: f32,
@@ -1567,6 +1638,85 @@ mod tests {
     }
 
     #[test]
+    fn shaken_rendered_target_roundtrips_for_live_cannon_rc_reticle_and_between_paints() {
+        use crate::mouse::{MouseController, MouseMode};
+        use crate::touch::map_client_to_app_css;
+        let links: Vec<_> = (1..8).map(|x| (Cell::new(x-1,0), Cell::new(x,0))).collect();
+        let maze = Maze::from_passages(8, 1, &links).unwrap();
+        let spawn = [2,3,7].map(|x| TankPose::new(maze.cell_center(Cell::new(x,0)).unwrap(), 90.0));
+        let initial = Battle::new(maze, BattleSettings::default(), &spawn).unwrap();
+        let idle = TankInput::default();
+        for dpr in [1.0, 1.25, 2.5] {
+            let mut battle = initial.clone();
+            let vp = Viewport::compute(712.0, 490.0, dpr, dpr);
+            let mut painter = MockPainter::new(vp.backing_width, vp.backing_height);
+            let mut renderer = SceneRenderer::new(None);
+            let opts = RenderOptions::default();
+            renderer.render(&mut painter, vp, RenderFrame::still(&battle.snapshot()), &opts);
+            let hud = painter.layer_offsets[&1];
+            for t in 0..25 {
+                let shot = TankInput { fire: t == 0, ..idle };
+                battle.step(&[shot,idle,idle]).unwrap();
+                let snap = battle.snapshot();
+                renderer.render(&mut painter, vp, RenderFrame::still(&snap), &opts);
+                if !snap.tanks()[1].alive { break; }
+            }
+            let snap = battle.snapshot();
+            assert!(!snap.tanks()[1].alive && !snap.frozen());
+            // Observe the offset the Painter actually received for the maze, not an injected shake.
+            let (dx,dy) = painter.layer_offsets[&0];
+            assert_ne!((dx,dy), (0.0,0.0));
+            assert_eq!(painter.layer_offsets[&1], hud);
+            let tank = snap.tanks()[0].pose.position;
+            let pt = Point::new(tank.x + 27.0, tank.y - 39.0);
+            let origin = arena_origin(&snap);
+            let base = arena_view(&snap, origin).post_concat(vp.stage_to_backing());
+            let (x,y) = base.apply((pt.x+origin.x) as f32,(pt.y+origin.y) as f32);
+            let px = (x+dx, y+dy);
+            let css = (px.0 / dpr, px.1 / dpr);
+            let mut mouse = MouseController::new();
+            mouse.set_mode(MouseMode::Classic);
+            let camera = renderer.input_camera(vp, &snap);
+            for rotated in [false, true] {
+                let (raw_x,raw_y,w,h) = if rotated {
+                    (490.0 - css.1, css.0, 490.0, 712.0)
+                } else { (css.0, css.1, 712.0, 490.0) };
+                let (cx,cy,_,_) = map_client_to_app_css(raw_x,raw_y,w,h,rotated);
+                mouse.on_mouse_down(cx,cy);
+                let sample = mouse.sample_human_tick(0, camera, &snap);
+                for w in [sample.engine_mouse_aim, sample.engine_remote_aim] {
+                    let w = w.unwrap();
+                    assert!((w.x-pt.x).hypot(w.y-pt.y) < 0.001);
+                }
+                let miss = mouse.world_cursor(ArenaCamera::at_rest(vp,&snap)).unwrap();
+                assert!((miss.x-pt.x).hypot(miss.y-pt.y) > 0.01, "unshaken inverse must miss");
+                let frame = RenderFrame::still(&snap);
+                let heading = mouse.live_classic_aim_deg(0, camera, frame, false, true).unwrap();
+                assert!((heading-((-39_f64).atan2(27.0).to_degrees()+90.0)).abs() < 0.001);
+                mouse.draw_reticle(&mut painter,camera,frame,0,false,None);
+                let dot = painter.last_dot.expect("drawn scopeCross center");
+                assert!((dot.0-px.0).hypot(dot.1-px.1) < 0.001, "reticle moved under shake");
+                mouse.on_mouse_up();
+            }
+            // Receive a newer tick without a render. The last presented arena must still win.
+            let mut changed = false;
+            for _ in 0..16 {
+                battle.step(&[idle; 3]).unwrap();
+                let next = battle.snapshot();
+                renderer.update_vfx(&next);
+                if renderer.vfx().screen_offset(camera.base.a) != (dx,dy) {
+                    let sample = mouse.sample_human_tick(0,renderer.input_camera(vp,&next),&next);
+                    let w = sample.engine_mouse_aim.unwrap();
+                    assert!((w.x-pt.x).hypot(w.y-pt.y) < 0.001);
+                    changed = true;
+                    break;
+                }
+            }
+            assert!(changed, "a later physics tick must produce a different shake");
+        }
+    }
+
+    #[test]
     fn flash_layout_top_wall_hud_clearance_and_exact_mouse_inverse() {
         use crate::mouse::{MouseController, MouseMode};
         for (cols, rows) in [(11, 4), (8, 8), (4, 11)] {
@@ -1592,7 +1742,7 @@ mod tests {
                 let mut mouse = MouseController::new();
                 mouse.set_mode(MouseMode::Classic);
                 mouse.on_pointer_move(sx / dpr, sy / dpr, true);
-                let w = mouse.world_cursor(vp, &snap, origin).unwrap();
+                let w = mouse.world_cursor(ArenaCamera::at_rest(vp, &snap)).unwrap();
                 assert!((w.x - target.x).abs() < 0.001 && (w.y - target.y).abs() < 0.001);
             }
         }

@@ -16,7 +16,7 @@ use crate::input::Keyboard;
 use crate::interpolate::Interpolator;
 use crate::mouse::{MouseController, MouseMode, MouseTickOutput};
 use crate::painter::{Painter, Viewport};
-use crate::render::{arena_origin, RenderOptions, SceneRenderer, TankColors};
+use crate::render::{arena_origin, ArenaCamera, RenderOptions, SceneRenderer, TankColors};
 use crate::spectator_hud::{LabelMode, SpectatorHud};
 use crate::touch::TouchController;
 use crate::{BusyFrameCounts, RawAssetPack};
@@ -418,6 +418,7 @@ impl GameSession {
         self.accum_ms = 0.0;
 
         self.interpolator = Interpolator::new(&self.battle);
+        self.renderer.forget_camera();
         self.renderer.update_vfx(self.interpolator.current());
         self.spectator_hud.clear();
         sync_bot_thoughts(&mut self.spectator_hud, &self.bots, &self.battle);
@@ -448,6 +449,7 @@ impl GameSession {
         self.accum_ms = 0.0;
 
         self.interpolator = Interpolator::new(&self.battle);
+        self.renderer.forget_camera();
         self.renderer.update_vfx(self.interpolator.current());
         self.spectator_hud.clear();
         sync_bot_thoughts(&mut self.spectator_hud, &self.bots, &self.battle);
@@ -695,7 +697,7 @@ impl GameSession {
         let count = self.battle.tanks().len();
         let spread = self.setup.brawl || self.setup.large_maze || count >= 4;
         self.battle.set_spread_spawns(spread);
-        self.recorder.record_pre_action(ReplayActionKind::SetBrawlMode(self.setup.brawl));
+        self.recorder.record_brawl_mode(self.setup.brawl);
         self.next_brawl_crate_tick = None;
         self.setup.brawl
     }
@@ -996,15 +998,14 @@ impl GameSession {
         self.render_world_with_touch(painter, viewport, None)
     }
 
-    fn local_instant_aim(&self, viewport: Viewport, raw_frame: crate::interpolate::RenderFrame<'_>, touch: Option<&TouchController>) -> Option<(usize, f64)> {
-        let raw_origin = arena_origin(raw_frame.snapshot);
+    fn local_instant_aim(&self, camera: ArenaCamera, raw_frame: crate::interpolate::RenderFrame<'_>, touch: Option<&TouchController>) -> Option<(usize, f64)> {
         let smooth = self.setup.use_smooth_collision;
         self
             .primary_mouse_human_slot()
             .filter(|s| Some(*s) != self.primary_touch_human_slot() || touch.is_none_or(TouchController::desktop_aim_allowed))
             .and_then(|s| {
                 self.mouse
-                    .live_classic_aim_deg(s, viewport, raw_frame, raw_origin, self.menu_paused, smooth)
+                    .live_classic_aim_deg(s, camera, raw_frame, self.menu_paused, smooth)
                     .map(|deg| (s, deg))
             })
             .or_else(|| {
@@ -1023,7 +1024,8 @@ impl GameSession {
     ) -> BusyFrameCounts {
         let alpha = self.interpolation_alpha();
         let raw_frame = self.interpolator.frame_f32(alpha);
-        let instant_aim = self.local_instant_aim(viewport, raw_frame, touch);
+        let camera = self.renderer.prepare_camera(viewport, raw_frame.snapshot);
+        let instant_aim = self.local_instant_aim(camera, raw_frame, touch);
         let frame = raw_frame.with_instant_aim_opt(instant_aim);
         let name_refs: Vec<&str> = self.setup.player_names.iter().map(String::as_str).collect();
         let laika_1v1 = self.is_laika_1v1();
@@ -1038,7 +1040,7 @@ impl GameSession {
             use_skin: self.use_skin,
             max_bullets: self.setup.max_bullets,
         };
-        let counts = self.renderer.render(painter, viewport, frame, &opts);
+        let counts = self.renderer.render_prepared(painter, camera, frame, &opts);
 
         let frame_after = self
             .interpolator
@@ -1047,9 +1049,7 @@ impl GameSession {
         let snapshot = frame_after.snapshot;
         if !matches!(snapshot.phase(), RoundPhase::Reset { .. }) {
             let origin = arena_origin(snapshot);
-            let arena_scale =
-                crate::render::arena_view(snapshot, origin).a * viewport.stage_scale;
-            let shake_backing = self.renderer.vfx().screen_offset(arena_scale);
+            let shake_backing = camera.shake;
 
             self.spectator_hud.draw_overhead_labels(
                 painter,
@@ -1068,10 +1068,8 @@ impl GameSession {
                     let active_skin = self.renderer.skin().filter(|_| self.use_skin);
                     self.mouse.draw_reticle(
                         painter,
-                        viewport,
-                        shake_backing,
+                        camera,
                         frame_after,
-                        origin,
                         controlled_slot,
                         laika_1v1,
                         active_skin,
@@ -1251,12 +1249,11 @@ impl GameSession {
 
         // 2. Sample human-only mouse control (never given to any AI slot).
         let mouse_slot = self.primary_mouse_human_slot();
-        let origin = arena_origin(&prev_snapshot);
         let mouse_sample = if self.mouse.mode() != MouseMode::Off {
             mouse_slot.map(|slot| {
                 let out = self
                     .mouse
-                    .sample_owned_tick(mouse_allowed, slot, viewport, &prev_snapshot, origin);
+                    .sample_owned_tick(mouse_allowed, slot, self.renderer.input_camera(viewport, &prev_snapshot), &prev_snapshot);
                 (slot, out)
             })
         } else {
@@ -1599,7 +1596,7 @@ mod tests {
             }
             let initial = s.battle().tanks()[0].pose().angle_deg;
             let expected = if stick { 90.0 } else if mouse { 328.265 } else { initial };
-            let shown = s.local_instant_aim(vp, s.interpolator.frame_f32(0.2), Some(&touch))
+            let shown = s.local_instant_aim(s.renderer.input_camera(vp,s.snapshot()), s.interpolator.frame_f32(0.2), Some(&touch))
                 .map_or(initial, |(_,a)| a);
             assert!((shown - expected).abs() < 0.01, "display: {mouse}/{stick}: {shown} vs {expected}");
             s.step_ticks_exact_with_touch(1,vp,Some(&mut touch));
@@ -1608,11 +1605,11 @@ mod tests {
             headings.push(actual);
             if mouse && stick {
                 assert!(touch.on_pointer_up(7));
-                assert!(s.local_instant_aim(vp,s.interpolator.frame_f32(0.2),Some(&touch)).is_none());
+                assert!(s.local_instant_aim(s.renderer.input_camera(vp,s.snapshot()),s.interpolator.frame_f32(0.2),Some(&touch)).is_none());
                 s.step_ticks_exact_with_touch(1,vp,Some(&mut touch));
                 assert!((s.battle().tanks()[0].pose().angle_deg-90.0).abs()<0.01);
                 touch.on_physical_mouse_activity();
-                assert!(s.local_instant_aim(vp,s.interpolator.frame_f32(0.2),Some(&touch)).is_some());
+                assert!(s.local_instant_aim(s.renderer.input_camera(vp,s.snapshot()),s.interpolator.frame_f32(0.2),Some(&touch)).is_some());
             }
         }
         assert!((headings[1]-headings[3]).abs() > 200.0);
@@ -1639,6 +1636,54 @@ mod tests {
         let replay = s.recorder.build_replay(1).unwrap();
         assert!(replay.tick_actions.iter().any(|a| matches!(a.kind,
             ReplayActionKind::RemoteAim{slot:0,x,y} if a.tick == 1 && (f64::from(x)-before.x-120.).abs() < 0.001 && (f64::from(y)-before.y).abs() < 0.001)));
+    }
+
+    #[test]
+    fn brawl_switch_at_seal_is_visible_to_seek_play_takeover_without_a_phantom_tick() {
+        use crate::replay_player::ReplayPlayer;
+        use tank_core::ReplayTickAction;
+        let vp = Viewport::from_backing_pixels(712,490);
+        for (end, start_on, toggles) in [(30,false,1), (30,true,1), (30,false,2), (100,true,3)] {
+            let mut s = GameSession::new(4399,None);
+            s.start_match(MatchSetup::from_preset(DuelPreset::LocalTwo,false,false,5,4399));
+            if start_on { assert!(s.toggle_brawl()); }
+            let initial = s.battle().to_state_bytes();
+            s.step_ticks_exact(end,vp);
+            let tick = s.battle().tick();
+            for _ in 0..toggles { s.toggle_brawl(); }
+            let live = s.battle().to_state_bytes();
+            let (_, bytes) = s.flush_partial_replay().expect("real hide/flush path");
+            let mut replay = TtrepReplay::decode(&bytes).unwrap();
+            assert_eq!(replay.total_ticks, end);
+            assert_eq!(replay.tick_actions.iter().filter(|a| a.tick == end
+                && matches!(a.kind,ReplayActionKind::SetBrawlMode(_))).count(), toggles);
+            // A legacy sandbox pre-action with no backing input row must NOT execute.
+            replay.tick_actions.push(ReplayTickAction{tick:end, kind:ReplayActionKind::SpawnCrate});
+            let mut rb = replay.build_battle().unwrap();
+            assert_eq!(rb.to_state_bytes(), initial);
+            for n in 0..end {
+                assert!(replay.step_replay_tick(&mut rb,n,&mut Vec::new(),&mut Vec::new()));
+            }
+            assert_eq!(rb.to_state_bytes(), live);
+            assert_eq!(rb.tick(),tick);
+            let mut player=ReplayPlayer::from_decoded(replay).unwrap();
+            let mut steps=0;
+            while player.current_tick()<end {
+                steps+=player.advance_playback_ms(40.0,|_,_| unreachable!()).len();
+            }
+            assert_eq!(steps,end as usize);
+            assert_eq!(player.battle().to_state_bytes(),live);
+            player.seek_to_tick(0);
+            assert_eq!(player.battle().to_state_bytes(),initial);
+            player.seek_to_tick(end);
+            assert_eq!(player.battle().to_state_bytes(),live);
+            assert!(player.enter_takeover(0));
+            assert_eq!(player.battle().to_state_bytes(),live);
+            player.step_takeover_tick(TankInput::default(),None).unwrap();
+            player.exit_takeover();
+            assert_eq!(player.current_tick(),end);
+            assert_eq!(player.battle().to_state_bytes(),live);
+        }
     }
 
     #[test]

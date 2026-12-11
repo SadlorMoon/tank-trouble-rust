@@ -1221,6 +1221,7 @@ impl ClientApp {
                 if prev_state != NetConnState::InMatch
                     && self.net_client.state() == NetConnState::InMatch
                 {
+                    self.aux_renderer.forget_camera();
                     self.online_hud.clear();
                     self.online_hud.label_mode = self.session.label_mode();
                     self.sound_cues.push(SoundCue::StopAllLoops);
@@ -1341,6 +1342,7 @@ impl ClientApp {
         self.replay_dragging_timeline = false;
         self.replay_touch_scrub_id = None;
         self.replay_prev_snapshot = Some(player.snapshot().clone());
+        self.aux_renderer.forget_camera();
         self.aux_renderer.update_vfx(player.snapshot());
         self.replay_title = if title.trim().is_empty() {
             "本地回放".to_owned()
@@ -3101,12 +3103,11 @@ impl ClientApp {
 
         if self.session.mouse().mode() != MouseMode::Off {
             if let Some(snap_clone) = self.net_client.snapshot().cloned() {
-                let origin = arena_origin(&snap_clone);
+                let camera = self.aux_renderer.input_camera(viewport, &snap_clone);
                 let m_out = self.session.mouse_mut().sample_owned_tick(
                     self.touch.desktop_aim_allowed(), my_slot,
-                    viewport,
+                    camera,
                     &snap_clone,
-                    origin,
                 );
                 combined = or_inputs(combined, m_out.input);
                 if let Some(pt) = m_out.engine_mouse_aim {
@@ -3130,12 +3131,12 @@ impl ClientApp {
                 .session
                 .render_world_with_touch(painter, viewport, Some(&self.touch));
         };
+        let camera = self.aux_renderer.prepare_camera(viewport, raw_frame.snapshot);
         let smooth = self.net_client.room_config().use_smooth_collision;
         let instant_aim = if !self.menu_open && self.net_client.role() == SeatRole::Human {
             self.net_client.your_slot().map(usize::from).and_then(|s| {
-                let raw_origin = arena_origin(raw_frame.snapshot);
                 (if self.touch.desktop_aim_allowed() {
-                    self.session.mouse().live_classic_aim_deg(s, viewport, raw_frame, raw_origin, self.menu_open, smooth)
+                    self.session.mouse().live_classic_aim_deg(s, camera, raw_frame, self.menu_open, smooth)
                 } else {
                     self.touch.live_classic_aim_deg(s, raw_frame.snapshot, self.menu_open, smooth)
                 })
@@ -3158,13 +3159,12 @@ impl ClientApp {
             use_skin: self.session.use_skin(),
             max_bullets,
         };
-        let counts = self.aux_renderer.render(painter, viewport, frame, &opts);
+        let counts = self.aux_renderer.render_prepared(painter, camera, frame, &opts);
 
         let snapshot = frame.snapshot;
         if !matches!(snapshot.phase(), RoundPhase::Reset { .. }) {
             let origin = arena_origin(snapshot);
-            let arena_scale = arena_view(snapshot, origin).a * viewport.stage_scale;
-            let shake_backing = self.aux_renderer.vfx().screen_offset(arena_scale);
+            let shake_backing = camera.shake;
 
             self.online_hud.draw_overhead_labels(
                 painter,
@@ -3190,10 +3190,8 @@ impl ClientApp {
                         .filter(|_| self.session.use_skin());
                     self.session.mouse().draw_reticle(
                         painter,
-                        viewport,
-                        shake_backing,
+                        camera,
                         frame,
-                        origin,
                         my_slot,
                         laika_1v1,
                         active_skin,
@@ -3226,7 +3224,7 @@ impl ClientApp {
                 let touch_out = touch.sample_tick(Some(snap), tk_slot);
                 let merged = or_inputs(kb_merged, touch_out.input);
                 let desktop = session.mouse_mut().sample_owned_tick(
-                    touch.desktop_aim_allowed(), tk_slot, viewport, snap, arena_origin(snap));
+                    touch.desktop_aim_allowed(), tk_slot, self.aux_renderer.input_camera(viewport, snap), snap);
                 let combined = or_inputs(merged, desktop.input);
                 let aim = if touch.desktop_aim_allowed() { desktop } else { touch_out };
                 (combined, Some(MouseTickOutput { input: Default::default(), ..aim }))
@@ -3277,6 +3275,7 @@ impl ClientApp {
     }
 
     fn sync_replay_after_seek(&mut self) {
+        self.aux_renderer.forget_camera();
         self.sound_cues.push(SoundCue::StopAllLoops);
         self.replay_sound_tracker.reset();
         if let Some(ref mut rp) = self.replay_player {
@@ -3305,12 +3304,12 @@ impl ClientApp {
                 .render_world_with_touch(painter, viewport, Some(&self.touch));
         };
         let raw_frame: RenderFrame<'_> = rp.interpolated_frame();
+        let camera = self.aux_renderer.prepare_camera(viewport, raw_frame.snapshot);
         let instant_aim = if !self.menu_open && rp.is_takeover_active() {
             let s = rp.takeover_slot();
             let smooth = rp.replay().use_smooth_collision;
-            let raw_origin = arena_origin(raw_frame.snapshot);
             (if self.touch.desktop_aim_allowed() {
-                    self.session.mouse().live_classic_aim_deg(s, viewport, raw_frame, raw_origin, self.menu_open, smooth)
+                    self.session.mouse().live_classic_aim_deg(s, camera, raw_frame, self.menu_open, smooth)
                 } else {
                     self.touch.live_classic_aim_deg(s, raw_frame.snapshot, self.menu_open, smooth)
                 })
@@ -3337,13 +3336,12 @@ impl ClientApp {
             use_skin: self.session.use_skin(),
             max_bullets,
         };
-        let counts = self.aux_renderer.render(painter, viewport, frame, &opts);
+        let counts = self.aux_renderer.render_prepared(painter, camera, frame, &opts);
 
         let snapshot = frame.snapshot;
         if !matches!(snapshot.phase(), RoundPhase::Reset { .. }) {
             let origin = arena_origin(snapshot);
-            let arena_scale = arena_view(snapshot, origin).a * viewport.stage_scale;
-            let shake_backing = self.aux_renderer.vfx().screen_offset(arena_scale);
+            let shake_backing = camera.shake;
             let human_mask = if rp.is_takeover_active() && rp.takeover_slot() < 16 {
                 1u16 << rp.takeover_slot()
             } else {
@@ -3373,10 +3371,8 @@ impl ClientApp {
                     .filter(|_| self.session.use_skin());
                 self.session.mouse().draw_reticle(
                     painter,
-                    viewport,
-                    shake_backing,
+                    camera,
                     frame,
-                    origin,
                     rp.takeover_slot(),
                     false,
                     active_skin,

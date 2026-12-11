@@ -1697,7 +1697,7 @@ mod tests {
     fn takeover_step_aligned_sampling_preserves_sub_tick_taps_across_40ms_60hz_120hz_and_80ms() {
         use crate::input::Keyboard;
         use crate::mouse::{MouseController, MouseMode};
-        use crate::render::arena_origin;
+        use crate::render::ArenaCamera;
 
         let (raw, _) = record_v2_replay_with_kill_mouse_and_teamsay();
         let vp = Viewport::compute(1280.0, 720.0, 1.0, 1.0);
@@ -1744,8 +1744,7 @@ mod tests {
             *calls += 1;
             let kb_ticks = kb.next_tick_3p();
             let human = or_inputs(kb_ticks[0], kb_ticks[1]);
-            let origin = arena_origin(snap);
-            let m_out = mouse.sample_human_tick(slot, vp, snap, origin);
+            let m_out = mouse.sample_human_tick(slot, ArenaCamera::at_rest(vp, snap), snap);
             (human, Some(m_out))
         };
 

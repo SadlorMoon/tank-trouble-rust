@@ -175,15 +175,19 @@ pub struct ReplayActionIndex {
 
 impl ReplayActionIndex {
     pub fn new(replay: &TtrepReplay) -> Self {
-        let mut offsets = vec![0u32; replay.total_ticks as usize + 1];
+        // Frames are [0, T), but a menu toggle is already applied on the reached
+        // boundary [0, T]. Old unexecuted pre-step actions at T must stay unexecuted.
+        let in_range = |a: &ReplayTickAction| a.tick < replay.total_ticks
+            || (a.tick == replay.total_ticks && matches!(a.kind, ReplayActionKind::SetBrawlMode(_)));
+        let mut offsets = vec![0u32; replay.total_ticks as usize + 2];
         for a in &replay.tick_actions {
-            if a.tick < replay.total_ticks { offsets[a.tick as usize + 1] += 1; }
+            if in_range(a) { offsets[a.tick as usize + 1] += 1; }
         }
         for i in 1..offsets.len() { offsets[i] += offsets[i-1]; }
         let mut cursor = offsets.clone();
         let mut order = vec![0u32; *offsets.last().unwrap_or(&0) as usize];
         for (i, a) in replay.tick_actions.iter().enumerate() {
-            if a.tick < replay.total_ticks {
+            if in_range(a) {
                 let pos = &mut cursor[a.tick as usize];
                 order[*pos as usize] = i as u32;
                 *pos += 1;
@@ -212,21 +216,34 @@ impl TtrepReplay {
     }
 
     pub fn build_battle(&self) -> Result<Battle, BattleError> {
-        if let Some(state_bytes) = &self.initial_state {
-            return Battle::from_state_bytes(state_bytes)
-                .map_err(|_| BattleError::InvalidTankCount { count: 0 });
+        let mut battle = if let Some(state_bytes) = &self.initial_state {
+            Battle::from_state_bytes(state_bytes)
+                .map_err(|_| BattleError::InvalidTankCount { count: 0 })?
+        } else {
+            Battle::new_random_round_with_options(
+                usize::from(self.tank_count), self.battle_options(), self.fixed_maze, self.seed,
+            )?
+        };
+        self.apply_reached_boundary(&mut battle, self.tick_actions.iter().filter(|a| a.tick == 0));
+        Ok(battle)
+    }
+
+    // A frame advances from boundary N to N+1. Tag 8 records a live menu switch,
+    // not a planned simulation input: its final value is visible on arrival, including
+    // when the recorder seals before there is another input row. It consumes no tick/RNG.
+    fn apply_reached_boundary<'a>(&self, battle: &mut Battle, actions: impl Iterator<Item = &'a ReplayTickAction>) {
+        for a in actions {
+            if let ReplayActionKind::SetBrawlMode(on) = a.kind {
+                battle.set_spread_spawns(on || self.fixed_maze.is_some() || self.tank_count >= 4);
+            }
         }
-        Battle::new_random_round_with_options(
-            usize::from(self.tank_count),
-            self.battle_options(),
-            self.fixed_maze,
-            self.seed,
-        )
     }
 
     /// 将 `tick_index` 步进前需要生效的附加动作（鼠标瞄准、沙盒调试等）应用到 `battle`。
     pub fn apply_pre_step_actions(&self, battle: &mut Battle, tick_index: u32) {
-        self.apply_pre(battle, self.tick_actions.iter().filter(|a| a.tick == tick_index));
+        let actions = self.tick_actions.iter().filter(|a| a.tick == tick_index);
+        self.apply_reached_boundary(battle, actions.clone());
+        if tick_index < self.total_ticks { self.apply_pre(battle, actions); }
     }
 
     fn apply_pre<'a>(&self, battle: &mut Battle, actions: impl Iterator<Item = &'a ReplayTickAction>) {
@@ -249,7 +266,8 @@ impl TtrepReplay {
                     battle.set_mouse_aim(s, None);
                     battle.set_remote_aim(s, Some(p));
                 }
-                ReplayActionKind::SetBrawlMode(enabled) => battle.set_spread_spawns(*enabled || self.fixed_maze.is_some() || self.tank_count >= 4),
+                // Tag 8 was already applied on arrival at this boundary.
+                ReplayActionKind::SetBrawlMode(_) => {}
                 ReplayActionKind::SpawnCrate => {
                     let _ = battle.debug_spawn_crate();
                 }
@@ -281,7 +299,10 @@ impl TtrepReplay {
 
     /// 将 `tick_index` 步进后需要生效的附加动作（乱斗定时刷箱）应用到 `battle`。
     pub fn apply_post_step_actions(&self, battle: &mut Battle, tick_index: u32) {
-        Self::apply_post(battle, self.tick_actions.iter().filter(|a| a.tick == tick_index));
+        if tick_index < self.total_ticks {
+            Self::apply_post(battle, self.tick_actions.iter().filter(|a| a.tick == tick_index));
+            self.apply_reached_boundary(battle, self.tick_actions.iter().filter(|a| a.tick == tick_index + 1));
+        }
     }
 
     fn apply_post<'a>(battle: &mut Battle, actions: impl Iterator<Item = &'a ReplayTickAction>) {
@@ -315,12 +336,19 @@ impl TtrepReplay {
         inputs_buf: &mut Vec<TankInput>,
         hits_buf: &mut Vec<Hit>,
     ) -> bool {
-        self.step_with_actions(battle, tick_index, inputs_buf, hits_buf, self.tick_actions.iter().filter(|a| a.tick == tick_index))
+        let advanced = self.step_with_actions(battle, tick_index, inputs_buf, hits_buf,
+            self.tick_actions.iter().filter(|a| a.tick == tick_index));
+        if advanced {
+            self.apply_reached_boundary(battle, self.tick_actions.iter().filter(|a| a.tick == tick_index + 1));
+        }
+        advanced
     }
 
     pub fn step_indexed_tick(&self, index: &ReplayActionIndex, battle: &mut Battle, tick_index: u32,
         inputs_buf: &mut Vec<TankInput>, hits_buf: &mut Vec<Hit>) -> bool {
-        self.step_with_actions(battle, tick_index, inputs_buf, hits_buf, index.at(self, tick_index))
+        let advanced = self.step_with_actions(battle, tick_index, inputs_buf, hits_buf, index.at(self, tick_index));
+        if advanced { self.apply_reached_boundary(battle, index.at(self, tick_index + 1)); }
+        advanced
     }
 
     fn step_with_actions<'a>(&self, battle: &mut Battle, tick_index: u32, inputs_buf: &mut Vec<TankInput>,
@@ -725,6 +753,13 @@ impl RoundRecorder {
         self.tick_actions.push(ReplayTickAction {
             tick: self.total_ticks,
             kind,
+        });
+    }
+
+    /// The menu has already toggled on the current frame boundary (even if sealed now).
+    pub fn record_brawl_mode(&mut self, enabled: bool) {
+        self.tick_actions.push(ReplayTickAction {
+            tick: self.total_ticks, kind: ReplayActionKind::SetBrawlMode(enabled),
         });
     }
 

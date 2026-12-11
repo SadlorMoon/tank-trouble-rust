@@ -8,8 +8,8 @@ use tank_core::{Point, ProjectileKind, RenderSnapshot, TankInput};
 
 use crate::assets::{Skin, PIXELS_PER_UNIT};
 use crate::interpolate::RenderFrame;
-use crate::painter::{Affine2d, Painter, PathCmd, Rgba, StrokeStyle, Viewport};
-use crate::render::{arena_view, TankColors};
+use crate::painter::{Affine2d, Painter, PathCmd, Rgba, StrokeStyle};
+use crate::render::{ArenaCamera, TankColors};
 
 const DEADZONE_RADIUS: f64 = 60.0;
 const REVERSE_ZONE_RADIUS: f64 = 120.0;
@@ -149,23 +149,10 @@ impl MouseController {
         self.mode != MouseMode::Off && self.pointer_inside && !menu_open && has_human_slot
     }
 
-    /// Maps the current CSS pointer position back through `Viewport::css_to_stage` and
-    /// `render::arena_view(snapshot, origin).invert()` into exact `tank_core` world coordinates.
-    pub fn world_cursor(
-        &self,
-        viewport: Viewport,
-        snapshot: &RenderSnapshot,
-        origin: Point,
-    ) -> Option<Point> {
-        if self.mode == MouseMode::Off || !self.pointer_inside {
-            return None;
-        }
-        let (stage_x, stage_y) = viewport.css_to_stage(self.css_x, self.css_y);
-        let inv_arena = arena_view(snapshot, origin).invert()?;
-        let (arena_x, arena_y) = inv_arena.apply(stage_x, stage_y);
-        let wx = f64::from(arena_x) - origin.x;
-        let wy = f64::from(arena_y) - origin.y;
-        (wx.is_finite() && wy.is_finite()).then_some(Point::new(wx, wy))
+    /// Flash `mazemc.globalToLocal`: invert the same complete transform used to draw.
+    pub fn world_cursor(&self, camera: ArenaCamera) -> Option<Point> {
+        if self.mode == MouseMode::Off || !self.pointer_inside { return None; }
+        camera.css_to_world(self.css_x, self.css_y)
     }
 
     /// Computes the live display-rate (60/120/144 Hz) instant aim heading for human `slot`
@@ -173,9 +160,8 @@ impl MouseController {
     pub fn live_classic_aim_deg(
         &self,
         slot: usize,
-        viewport: Viewport,
+        camera: ArenaCamera,
         frame: RenderFrame<'_>,
-        origin: Point,
         menu_open: bool,
         use_smooth_collision: bool,
     ) -> Option<f64> {
@@ -191,7 +177,7 @@ impl MouseController {
             .tanks()
             .iter()
             .find(|t| t.id == slot && t.alive && !t.control_locked)?;
-        let world = self.world_cursor(viewport, frame.snapshot, origin)?;
+        let world = self.world_cursor(camera)?;
         if !use_smooth_collision {
             return Some(tank.pose.angle_deg.rem_euclid(360.0));
         }
@@ -209,8 +195,8 @@ impl MouseController {
     /// Consumes one 25 Hz logical tick of mouse steering and trigger state for human `slot`.
     /// Consume real mouse edges even while the joystick owns aim. In that case the
     /// click is still a fire button, not a stale movement/steering target for a later tick.
-    pub fn sample_owned_tick(&mut self, owns_aim:bool, slot:usize, vp:Viewport, snap:&RenderSnapshot, origin:Point) -> MouseTickOutput {
-        let out = self.sample_human_tick(slot,vp,snap,origin);
+    pub fn sample_owned_tick(&mut self, owns_aim:bool, slot:usize, camera:ArenaCamera, snap:&RenderSnapshot) -> MouseTickOutput {
+        let out = self.sample_human_tick(slot,camera,snap);
         if owns_aim { out } else { MouseTickOutput {
             input: TankInput {fire:out.input.fire,..Default::default()}, ..Default::default()
         }}
@@ -219,9 +205,8 @@ impl MouseController {
     pub fn sample_human_tick(
         &mut self,
         slot: usize,
-        viewport: Viewport,
+        camera: ArenaCamera,
         snapshot: &RenderSnapshot,
-        origin: Point,
     ) -> MouseTickOutput {
         if snapshot.frozen() {
             self.pending_clicks = 0;
@@ -233,7 +218,7 @@ impl MouseController {
             self.last_mouse_fire = false;
             return MouseTickOutput::default();
         };
-        let Some(world) = self.world_cursor(viewport, snapshot, origin) else {
+        let Some(world) = self.world_cursor(camera) else {
             self.last_mouse_fire = false;
             return MouseTickOutput::default();
         };
@@ -358,10 +343,8 @@ impl MouseController {
     pub fn draw_reticle(
         &self,
         painter: &mut dyn Painter,
-        viewport: Viewport,
-        shake_backing: (f32, f32),
+        camera: ArenaCamera,
         frame: RenderFrame<'_>,
-        origin: Point,
         controlled_slot: usize,
         laika: bool,
         skin: Option<&Skin>,
@@ -370,7 +353,7 @@ impl MouseController {
             return;
         }
         let snapshot = frame.snapshot;
-        let Some(world) = self.world_cursor(viewport, snapshot, origin) else {
+        let Some(world) = self.world_cursor(camera) else {
             return;
         };
 
@@ -395,10 +378,8 @@ impl MouseController {
         let is_outer_forward =
             self.mode == MouseMode::New && alive && delta_len > REVERSE_ZONE_RADIUS;
 
-        let stage_xf = viewport.stage_to_backing();
-        let arena_xf = arena_view(snapshot, origin);
-        let arena_backing_xf = arena_xf.post_concat(stage_xf);
-        let shaken_xf = arena_backing_xf.post_translate(shake_backing.0, shake_backing.1);
+        let origin = camera.origin;
+        let shaken_xf = camera.local_to_backing();
         let team_rgb = TankColors::player_for_snapshot(controlled_slot, snapshot, laika).turret;
 
         let circ_ax = (circle_wx + origin.x) as f32;
@@ -446,7 +427,8 @@ impl MouseController {
         }
 
         // 2. Cursor scopeCross (pinned to unshaken cursor so pointer never jitters under explosion shake).
-        painter.set_transform(arena_backing_xf);
+        // world was obtained from this exact inverse: forward(world) is the CSS pointer.
+        painter.set_transform(shaken_xf);
         if let Some(sp) = skin.and_then(|s| s.sprite_named("effects/scope_cross.png")) {
             sp.ensure_registered(painter);
             painter.draw_sprite(
@@ -493,7 +475,8 @@ fn normalize_signed_180(deg: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::arena_origin;
+    use crate::render::{arena_origin, arena_view};
+    use crate::painter::Viewport;
     use tank_core::{Battle, BattleSettings, Cell, Maze, TankPose, WeaponKind};
 
     fn world_to_css(
@@ -537,7 +520,7 @@ mod tests {
         assert!(mouse.should_hide_os_cursor(false, true));
         assert!(!mouse.should_hide_os_cursor(true, true));
 
-        let mapped = mouse.world_cursor(vp, &snap, origin).unwrap();
+        let mapped = mouse.world_cursor(ArenaCamera::at_rest(vp, &snap)).unwrap();
         assert!((mapped.x - target_east.x).abs() < 1e-2);
         assert!((mapped.y - target_east.y).abs() < 1e-2);
 
@@ -547,17 +530,17 @@ mod tests {
             mouse.on_mouse_up();
         }
         let fires: [bool; 6] =
-            std::array::from_fn(|_| mouse.sample_human_tick(0, vp, &snap, origin).input.fire);
+            std::array::from_fn(|_| mouse.sample_human_tick(0, ArenaCamera::at_rest(vp, &snap), &snap).input.fire);
         assert_eq!(fires, [true, false, true, false, true, false]);
 
         // Classic mode populates both `engine_mouse_aim` and `engine_remote_aim`.
-        let classic_out = mouse.sample_human_tick(0, vp, &snap, origin);
+        let classic_out = mouse.sample_human_tick(0, ArenaCamera::at_rest(vp, &snap), &snap);
         assert!(classic_out.engine_mouse_aim.is_some());
         assert!(classic_out.engine_remote_aim.is_some());
 
         // Switch to New mode: cursor straight ahead at +150px East -> forward=true, no turn.
         assert_eq!(mouse.cycle_mode(), MouseMode::New);
-        let new_fwd = mouse.sample_human_tick(0, vp, &snap, origin);
+        let new_fwd = mouse.sample_human_tick(0, ArenaCamera::at_rest(vp, &snap), &snap);
         assert!(new_fwd.engine_mouse_aim.is_none());
         assert!(new_fwd.engine_remote_aim.is_some());
         assert!(new_fwd.input.forward && !new_fwd.input.backward);
@@ -567,7 +550,7 @@ mod tests {
         let target_behind_near = Point::new(p0.x - 85.0, p0.y);
         let (bx_css, by_css) = world_to_css(target_behind_near, vp, &snap, origin);
         mouse.on_pointer_move(bx_css, by_css, true);
-        let new_rev = mouse.sample_human_tick(0, vp, &snap, origin);
+        let new_rev = mouse.sample_human_tick(0, ArenaCamera::at_rest(vp, &snap), &snap);
         assert!(new_rev.input.backward && !new_rev.input.forward);
 
         // Active RcMissile in New mode delegates steering to `engine_remote_aim` without tank wheel bits.
@@ -582,8 +565,7 @@ mod tests {
             ])
             .unwrap();
         let rc_snap = battle.snapshot();
-        let rc_origin = arena_origin(&rc_snap);
-        let rc_out = mouse.sample_human_tick(0, vp, &rc_snap, rc_origin);
+        let rc_out = mouse.sample_human_tick(0, ArenaCamera::at_rest(vp, &rc_snap), &rc_snap);
         assert_eq!(rc_out.input, TankInput::default());
         assert!(rc_out.engine_mouse_aim.is_none());
         assert!(rc_out.engine_remote_aim.is_some());
