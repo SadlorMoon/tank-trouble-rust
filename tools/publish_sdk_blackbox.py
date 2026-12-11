@@ -5,7 +5,7 @@ orphan `sdk-blackbox` branch (for external players and independent AI agents).
 Contents exported:
   - README.md + SHA256SUMS (exact package manifest)
   - .gitignore
-  - bin/tank_arena.exe         (black-box 25Hz engine + built-in Laika & Dummy benchmark opponents + `connect` online bridge)
+  - bin/tank_arena.exe         (black-box 25Hz engine + built-in Laika benchmark opponent + `connect` online bridge)
   - sdk/sim.wasm               (zero-cheat lookahead physics simulator compiled from tank_core)
   - sdk/sim_client.py          (optional Python wasmtime wrapper for sdk/sim.wasm)
   - docs/BOT_SDK_4399.md       (pure black-box Protocol v1 + 4399 physics manual)
@@ -78,7 +78,6 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
 | 参数名 | 说明 |
 | :--- | :--- |
 | `laika` | 原版 4399 基准 AI（公平视野，无透视） |
-| `dummy` | 静止靶机（调试开火、反弹与武器机制专用） |
 
 > 注：本 SDK 对局人数上限为 **8 人**，所有武器均遵循**全友伤**规则，Bot 使用 5 键输入且 0 帧延迟。
 
@@ -531,12 +530,6 @@ def sanitize_blackbox_doc(raw_md: str) -> str:
         ("mods/_templates/bot_template/bot.py", "templates/python/starter_bot.py"),
         ("`starter_4399_bot.py`", "`templates/python/starter_bot.py`"),
         ("bots/starter_4399_bot.py", "templates/python/starter_bot.py"),
-        ("`master_4399_bot.py`", "`master`（内置黑盒 S 级对手）"),
-        ('"cmd:python bots/master_4399_bot.py"', "master"),
-        ('"cmd:python bots/sniper_4399_bot.py"', "sniper"),
-        ('"cmd:python bots/rusher_4399_bot.py"', "rusher"),
-        ('"cmd:python bots/trapper_4399_bot.py"', "trapper"),
-        ('"python bots/master_4399_bot.py"', "master"),
         ("target/release/tank_arena", "bin/tank_arena.exe"),
         ("target/release/examples/starter_rust_bot.exe", "templates/rust/target/release/my_4399_bot.exe"),
         ("cargo build --release -p tank_arena --example starter_rust_bot", "cd templates/rust && cargo build --release && cd ../.."),
@@ -697,6 +690,9 @@ def assemble(root: Path, out: Path, platform: str = "windows", arena: Path | Non
                 text = text.replace(old + ".exe", old)
             text = text.replace("**Windows x64**", "**Linux x86-64**")
         return text
+    engine = root / "crates/tank_arena/assets/bots/engine.b64"
+    if engine.is_file() and engine.read_bytes().strip()[:128] in arena_exe.read_bytes():
+        raise ValueError("full game binary is not publishable; rebuild tank_arena --no-default-features")
     sim_wasm = root / "sdk" / "sim.wasm"
     sim_client = root / "sdk" / "sim_client.py"
 
@@ -740,7 +736,7 @@ def assemble(root: Path, out: Path, platform: str = "windows", arena: Path | Non
     (out / "tools").mkdir(parents=True, exist_ok=True)
     for tool_name in ("_common.py", "weapon_drills.py", "eval_4399_bot.py", "cricket_tournament.py"):
         raw_tool = (root / "tools" / "benchmarks" / tool_name).read_text(encoding="utf-8")
-        cleaned_tool = sanitize_blackbox_doc(raw_tool)
+        cleaned_tool = sanitize_blackbox_doc(raw_tool).replace('opponent="dummy"', 'opponent="laika"')
         (out / "tools" / tool_name).write_text(cleaned_tool, encoding="utf-8")
 
     # No omissions, extra paths, or stale files can enter the manifest.

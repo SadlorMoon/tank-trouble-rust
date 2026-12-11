@@ -25,7 +25,7 @@ SUBCOMMANDS:
   connect [CONNECT_OPTIONS]   Connect an SDK Bot to a live online tank_server room (SeatRole::BotBridge)
 
 ARENA OPTIONS:
-  --bot <SPEC>                Repeatable (2..=8): `laika` | `master` | `sniper` | `rusher` | `trapper` | `dummy` | `cmd:<COMMAND>`
+  --bot <SPEC>                Repeatable (2..=8): `laika` | `cmd:<COMMAND>`
   --name <NAME>               Repeatable display name per slot (defaults to Laika1/Bot1/etc.)
   --seed <u64>                Initial RNG seed (default: 4399; round r uses seed + r)
   --rounds <usize>            Number of rounds to run (default: 1)
@@ -49,7 +49,7 @@ ARENA OPTIONS:
 CONNECT OPTIONS:
   --server <ADDR>             WebSocket server address (e.g. ws://127.0.0.1:18080 or 127.0.0.1:18080)
   --room <ROOM>               Target online room ID
-  --bot <SPEC>                Bot specification (`laika` | `master` | `sniper` | `rusher` | `trapper` | `dummy` | `cmd:<COMMAND>`)
+  --bot <SPEC>                Bot specification (`laika` | `cmd:<COMMAND>`)
   --name <NAME>               Optional player display name in room lobby
   --timeout-ms <u64>          Per-tick bot reply budget in ms before reusing previous keys (default: {DEFAULT_BOT_TIMEOUT_MS})
   --rounds <usize>            Disconnect cleanly after completing N rounds (default: unlimited)
@@ -488,7 +488,7 @@ fn main() {
                 );
                 for s in &t.per_slot {
                     println!(
-                        "  [{}] {:<12} ({}) | wins={} kills={} deaths={} suicides={} shots={} crates={} timeouts={} lat={:.2}ms (max {:.2}ms)",
+                        "  [{}] {:<12} ({}) | wins={} kills={} deaths={} suicides={} shots={} crates={} timeouts={} invalid={} crashed_at={:?} lat={:.2}ms (max {:.2}ms)",
                         s.slot,
                         s.name,
                         s.kind,
@@ -498,7 +498,7 @@ fn main() {
                         s.suicides,
                         s.shots_fired,
                         s.crates_picked,
-                        s.timeouts,
+                        s.timeouts, s.invalid_replies, s.crashed_at,
                         s.avg_latency_ms,
                         s.max_latency_ms
                     );

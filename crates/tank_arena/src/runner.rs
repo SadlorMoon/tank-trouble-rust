@@ -14,6 +14,8 @@ use tank_core::{
     ToroPhase, WeaponKind, MAX_PLAYABLE_TANKS,
 };
 
+#[cfg(feature = "game-bots")]
+
 use crate::builtin_bots::EmbeddedBotKind;
 use crate::protocol::{build_tick_observation_with_team_msgs, weapon_to_str, TeamMessageObs};
 use crate::subprocess_bot::SubprocessBot;
@@ -26,9 +28,13 @@ pub const PRE_DEATH_SAMPLE_STRIDE: usize = 5;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BotSpec {
     Laika,
+    #[cfg(feature = "game-bots")]
     Master,
+    #[cfg(feature = "game-bots")]
     Sniper,
+    #[cfg(feature = "game-bots")]
     Rusher,
+    #[cfg(feature = "game-bots")]
     Trapper,
     Dummy,
     Command(String),
@@ -40,22 +46,27 @@ impl BotSpec {
         if trimmed.eq_ignore_ascii_case("laika") {
             return Ok(Self::Laika);
         }
+        #[cfg(feature = "game-bots")]
         if trimmed.eq_ignore_ascii_case("master") || trimmed.eq_ignore_ascii_case("master4399") {
             return Ok(Self::Master);
         }
+        #[cfg(feature = "game-bots")]
         if trimmed.eq_ignore_ascii_case("sniper") {
             return Ok(Self::Sniper);
         }
+        #[cfg(feature = "game-bots")]
         if trimmed.eq_ignore_ascii_case("rusher") {
             return Ok(Self::Rusher);
         }
+        #[cfg(feature = "game-bots")]
         if trimmed.eq_ignore_ascii_case("trapper") {
             return Ok(Self::Trapper);
         }
+        #[cfg(feature = "game-bots")]
         if trimmed.eq_ignore_ascii_case("dummy") {
             return Ok(Self::Dummy);
         }
-        if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("cmd:") {
+        if trimmed.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("cmd:")) {
             let cmd = trimmed[4..].trim();
             if cmd.is_empty() {
                 return Err("`cmd:` bot specification requires a non-empty command".to_string());
@@ -63,16 +74,20 @@ impl BotSpec {
             return Ok(Self::Command(cmd.to_string()));
         }
         Err(format!(
-            "invalid --bot spec `{raw}` (expected `laika`, `master`, `sniper`, `rusher`, `trapper`, `dummy`, or `cmd:<COMMAND>`)"
+            "invalid --bot spec `{raw}` (expected built-in Laika or cmd:<COMMAND>; other built-ins are not SDK opponents)"
         ))
     }
 
     pub fn kind_label(&self) -> String {
         match self {
             Self::Laika => "laika".to_string(),
+            #[cfg(feature = "game-bots")]
             Self::Master => "master".to_string(),
+            #[cfg(feature = "game-bots")]
             Self::Sniper => "sniper".to_string(),
+            #[cfg(feature = "game-bots")]
             Self::Rusher => "rusher".to_string(),
+            #[cfg(feature = "game-bots")]
             Self::Trapper => "trapper".to_string(),
             Self::Dummy => "dummy".to_string(),
             Self::Command(cmd) => format!("cmd:{cmd}"),
@@ -82,9 +97,13 @@ impl BotSpec {
     pub fn default_name(&self, slot: usize) -> String {
         match self {
             Self::Laika => format!("Laika{}", slot + 1),
+            #[cfg(feature = "game-bots")]
             Self::Master => EmbeddedBotKind::Master.display_name().to_string(),
+            #[cfg(feature = "game-bots")]
             Self::Sniper => EmbeddedBotKind::Sniper.display_name().to_string(),
+            #[cfg(feature = "game-bots")]
             Self::Rusher => EmbeddedBotKind::Rusher.display_name().to_string(),
+            #[cfg(feature = "game-bots")]
             Self::Trapper => EmbeddedBotKind::Trapper.display_name().to_string(),
             Self::Dummy => format!("Dummy{}", slot + 1),
             Self::Command(_) => format!("Bot{}", slot + 1),
@@ -187,6 +206,10 @@ pub struct SlotTelemetry {
     pub weapon_shots: BTreeMap<String, u64>,
     pub weapon_kills: BTreeMap<String, u64>,
     pub crates_picked: u64,
+    #[serde(default)]
+    pub crashed_at: Option<(u64,u64)>,
+    #[serde(default)]
+    pub invalid_replies: u64,
     pub timeouts: u64,
     pub avg_latency_ms: f64,
     pub max_latency_ms: f64,
@@ -245,24 +268,28 @@ impl SlotRuntime {
             BotSpec::Laika => {
                 SlotController::Laika(LaikaBot::new(slot, settings).with_round_start_seed(seed))
             }
+            #[cfg(feature = "game-bots")]
             BotSpec::Master => SlotController::Subprocess(SubprocessBot::spawn_embedded_python(
                 EmbeddedBotKind::Master.label(),
                 EmbeddedBotKind::Master.payload_b64(),
                 EmbeddedBotKind::Master.mask_key(),
                 timeout,
             )?),
+            #[cfg(feature = "game-bots")]
             BotSpec::Sniper => SlotController::Subprocess(SubprocessBot::spawn_embedded_python(
                 EmbeddedBotKind::Sniper.label(),
                 EmbeddedBotKind::Sniper.payload_b64(),
                 EmbeddedBotKind::Sniper.mask_key(),
                 timeout,
             )?),
+            #[cfg(feature = "game-bots")]
             BotSpec::Rusher => SlotController::Subprocess(SubprocessBot::spawn_embedded_python(
                 EmbeddedBotKind::Rusher.label(),
                 EmbeddedBotKind::Rusher.payload_b64(),
                 EmbeddedBotKind::Rusher.mask_key(),
                 timeout,
             )?),
+            #[cfg(feature = "game-bots")]
             BotSpec::Trapper => SlotController::Subprocess(SubprocessBot::spawn_embedded_python(
                 EmbeddedBotKind::Trapper.label(),
                 EmbeddedBotKind::Trapper.payload_b64(),
@@ -516,6 +543,7 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
             weapon_shots: BTreeMap::new(),
             weapon_kills: BTreeMap::new(),
             crates_picked: 0,
+            crashed_at: None, invalid_replies: 0,
             timeouts: 0,
             avg_latency_ms: 0.0,
             max_latency_ms: 0.0,
@@ -913,6 +941,9 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
     // Notify subprocess bots of match completion and finalize latency/timeout stats.
     for (slot, runtime) in runtimes.iter_mut().enumerate() {
         runtime.send_end(&match_scores);
+        if let SlotController::Subprocess(bot) = &runtime.controller {
+            per_slot[slot].crashed_at = bot.crashed_at(); per_slot[slot].invalid_replies = bot.invalid_replies();
+        }
         per_slot[slot].timeouts = runtime.timeouts();
         per_slot[slot].avg_latency_ms = runtime.avg_latency_ms();
         per_slot[slot].max_latency_ms = runtime.max_latency_ms();

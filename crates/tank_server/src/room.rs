@@ -36,9 +36,9 @@ const CHECKSUM_RING_CAPACITY: usize = 64;
 const MAX_SERVER_ROOM_TANKS: usize = 8;
 /// Keep an active match alive with zero connected humans for 120 seconds before reaping.
 const EMPTY_MATCH_IDLE_SECS: u64 = 120;
-const SUBPROCESS_BOT_TIMEOUT: Duration = Duration::from_millis(60);
+const SUBPROCESS_BOT_TIMEOUT: Duration = Duration::from_millis(tank_arena::DEFAULT_BOT_TIMEOUT_MS);
 /// Shared per-tick deadline across all parallel Python subprocess bots (keeps 25Hz = 40ms rock-solid).
-const PARALLEL_BOT_TICK_DEADLINE: Duration = Duration::from_millis(28);
+const PARALLEL_BOT_TICK_DEADLINE: Duration = SUBPROCESS_BOT_TIMEOUT;
 
 #[derive(Clone, Debug)]
 pub(crate) enum OutboundFrame {
@@ -196,10 +196,12 @@ enum BotWorkerMsg {
 /// execute concurrently within one shared tick deadline without blocking Tokio worker threads.
 struct AsyncServerBot {
     req_tx: Option<std_mpsc::SyncSender<BotWorkerMsg>>,
-    resp_rx: mpsc::UnboundedReceiver<(u64, TankInput, Option<String>)>,
+    resp_rx: mpsc::UnboundedReceiver<(u64, Option<TankInput>, Option<String>, Instant)>,
     inbox: Vec<TeamMessageObs>,
     pending_reply_say: Option<String>,
     discard_inflight_say: bool,
+    expired: bool,
+    reply_deadline: Option<Instant>,
     last_input: TankInput,
     in_flight_tick: Option<u64>,
     dead: bool,
@@ -208,10 +210,11 @@ struct AsyncServerBot {
 impl AsyncServerBot {
     fn new(slot: usize, mut sub: SubprocessBot) -> Self {
         let (req_tx, req_rx) = std_mpsc::sync_channel::<BotWorkerMsg>(1);
-        let (resp_tx, resp_rx) = mpsc::unbounded_channel::<(u64, TankInput, Option<String>)>();
+        let (resp_tx, resp_rx) = mpsc::unbounded_channel::<(u64, Option<TankInput>, Option<String>, Instant)>();
         let _ = thread::Builder::new()
             .name(format!("tank-bot-{slot}"))
             .spawn(move || {
+
                 while let Ok(msg) = req_rx.recv() {
                     match msg {
                         BotWorkerMsg::Step { tick, obs } => {
@@ -219,7 +222,7 @@ impl AsyncServerBot {
                             if !sub.is_alive() {
                                 break;
                             }
-                            if resp_tx.send((tick, outcome.input, outcome.say)).is_err() {
+                            if resp_tx.send((tick, (!outcome.timed_out).then_some(outcome.input), outcome.say, Instant::now())).is_err() {
                                 break;
                             }
                         }
@@ -235,7 +238,7 @@ impl AsyncServerBot {
             resp_rx,
             inbox: Vec::new(),
             pending_reply_say: None,
-            discard_inflight_say: false,
+            discard_inflight_say: false, expired: false, reply_deadline: None,
             last_input: TankInput::default(),
             in_flight_tick: None,
             dead: false,
@@ -252,9 +255,11 @@ impl AsyncServerBot {
         self.discard_inflight_say = self.in_flight_tick.is_some();
     }
 
-    fn accept_reply(&mut self, tick: u64, inp: TankInput, say: Option<String>) {
+    fn accept_reply(&mut self, tick: u64, inp: Option<TankInput>, say: Option<String>, delivered: Instant) {
         if self.in_flight_tick == Some(tick) {
             self.in_flight_tick = None;
+            if self.expired || self.reply_deadline.take().is_some_and(|deadline| delivered > deadline) { self.expired = false; return; }
+            let Some(inp) = inp else { return; };
             self.last_input = inp;
             if !self.discard_inflight_say && say.is_some() {
                 self.pending_reply_say = say;
@@ -266,7 +271,7 @@ impl AsyncServerBot {
     fn drain_late_replies(&mut self) {
         loop {
             match self.resp_rx.try_recv() {
-                Ok((tick, inp, say)) => self.accept_reply(tick, inp, say),
+                Ok((tick, inp, say, delivered)) => self.accept_reply(tick, inp, say, delivered),
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     self.dead = true;
@@ -292,6 +297,7 @@ impl AsyncServerBot {
         }) {
             Ok(()) => {
                 self.in_flight_tick = Some(tick);
+                self.reply_deadline = Some(Instant::now() + SUBPROCESS_BOT_TIMEOUT);
                 true
             }
             Err(std_mpsc::TrySendError::Disconnected(_)) => {
@@ -312,10 +318,10 @@ impl AsyncServerBot {
         }
         loop {
             match time::timeout_at(deadline, self.resp_rx.recv()).await {
-                Ok(Some((tick, inp, say))) => {
-                    self.accept_reply(tick, inp, say);
+                Ok(Some((tick, inp, say, delivered))) => {
+                    self.accept_reply(tick, inp, say, delivered);
                     if tick == target_tick {
-                        return inp;
+                        return self.last_input;
                     }
                 }
                 Ok(None) => {
@@ -324,6 +330,7 @@ impl AsyncServerBot {
                     return TankInput::default();
                 }
                 Err(_) => {
+                    self.expired = true;
                     return self.last_input;
                 }
             }
@@ -2435,13 +2442,13 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn async_bot_collect_until_yields_without_blocking_tokio_worker() {
         let (_req_tx, _req_rx) = std_mpsc::sync_channel::<BotWorkerMsg>(1);
-        let (resp_tx, resp_rx) = mpsc::unbounded_channel::<(u64, TankInput, Option<String>)>();
+        let (resp_tx, resp_rx) = mpsc::unbounded_channel::<(u64, Option<TankInput>, Option<String>, Instant)>();
         let mut bot = AsyncServerBot {
             req_tx: Some(_req_tx),
             resp_rx,
             inbox: Vec::new(),
             pending_reply_say: None,
-            discard_inflight_say: false,
+            discard_inflight_say: false, expired: false, reply_deadline: None,
             last_input: TankInput::default(),
             in_flight_tick: Some(7),
             dead: false,
@@ -2460,7 +2467,7 @@ mod tests {
         tokio::spawn(async move {
             time::sleep(Duration::from_millis(5)).await;
             flag.store(true, Ordering::SeqCst);
-            let _ = resp_tx.send((7, expected, None));
+            let _ = resp_tx.send((7, Some(expected), None, Instant::now()));
         });
 
         let got = bot

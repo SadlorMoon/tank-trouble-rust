@@ -24,6 +24,8 @@ use tank_net::{
 };
 use tungstenite::{Message, WebSocket};
 
+#[cfg(feature = "game-bots")]
+
 use crate::builtin_bots::EmbeddedBotKind;
 use crate::protocol::{
     build_tick_observation_with_team_msgs, build_visible_events, TeamMessageObs, TickObservation,
@@ -392,24 +394,10 @@ impl AsyncSubprocessWorker {
         }
     }
 
-    fn drain_late_replies(
-        &mut self,
-        current_round: u64,
-        last_input_byte: &mut u8,
-    ) -> Option<String> {
-        let mut late_say = None;
+    fn discard_late_replies(&mut self) {
         while let Ok(reply) = self.reply_rx.try_recv() {
-            if Some(reply.req_id) == self.in_flight {
-                self.in_flight = None;
-            }
-            if reply.round == current_round && !reply.outcome.timed_out {
-                *last_input_byte = encode_input_byte(reply.outcome.input);
-                if reply.outcome.say.is_some() {
-                    late_say = reply.outcome.say;
-                }
-            }
+            if Some(reply.req_id) == self.in_flight { self.in_flight = None; }
         }
-        late_say
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -425,11 +413,11 @@ impl AsyncSubprocessWorker {
         last_input_byte: &mut u8,
         bot_timeouts: &mut u64,
     ) -> Option<String> {
-        let late_say = self.drain_late_replies(current_round, last_input_byte);
+        self.discard_late_replies();
 
         if self.in_flight.is_some() {
             *bot_timeouts = bot_timeouts.saturating_add(1);
-            return late_say;
+            return None;
         }
 
         let full_snapshot = battle.snapshot();
@@ -458,7 +446,7 @@ impl AsyncSubprocessWorker {
             .is_err()
         {
             *bot_timeouts = bot_timeouts.saturating_add(1);
-            return late_say;
+            return None;
         }
         self.in_flight = Some(req_id);
 
@@ -469,20 +457,20 @@ impl AsyncSubprocessWorker {
                 }
                 if reply.round == current_round && !reply.outcome.timed_out {
                     *last_input_byte = encode_input_byte(reply.outcome.input);
-                    reply.outcome.say.or(late_say)
+                    reply.outcome.say
                 } else {
                     *bot_timeouts = bot_timeouts.saturating_add(1);
-                    late_say
+                    None
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
                 *bot_timeouts = bot_timeouts.saturating_add(1);
-                late_say
+                None
             }
             Err(RecvTimeoutError::Disconnected) => {
                 self.in_flight = None;
                 *bot_timeouts = bot_timeouts.saturating_add(1);
-                late_say
+                None
             }
         }
     }
@@ -525,7 +513,7 @@ enum BotDriver {
 
 impl BotDriver {
     fn new(spec: &BotSpec, timeout_ms: u64) -> Result<Self, String> {
-        let pipe_timeout = Duration::from_millis(timeout_ms.max(1).saturating_mul(10).max(500));
+        let pipe_timeout = Duration::from_millis(timeout_ms.max(1));
         match spec {
             BotSpec::Dummy => Ok(Self::Dummy),
             BotSpec::Laika => Ok(Self::Laika {
@@ -533,15 +521,19 @@ impl BotDriver {
                 settings: BattleSettings::default(),
                 base_seed: 4399,
             }),
+            #[cfg(feature = "game-bots")]
             BotSpec::Master => Ok(Self::Subprocess(AsyncSubprocessWorker::spawn(
                 SubprocessBot::spawn_embedded(EmbeddedBotKind::Master, pipe_timeout)?,
             ))),
+            #[cfg(feature = "game-bots")]
             BotSpec::Sniper => Ok(Self::Subprocess(AsyncSubprocessWorker::spawn(
                 SubprocessBot::spawn_embedded(EmbeddedBotKind::Sniper, pipe_timeout)?,
             ))),
+            #[cfg(feature = "game-bots")]
             BotSpec::Rusher => Ok(Self::Subprocess(AsyncSubprocessWorker::spawn(
                 SubprocessBot::spawn_embedded(EmbeddedBotKind::Rusher, pipe_timeout)?,
             ))),
+            #[cfg(feature = "game-bots")]
             BotSpec::Trapper => Ok(Self::Subprocess(AsyncSubprocessWorker::spawn(
                 SubprocessBot::spawn_embedded(EmbeddedBotKind::Trapper, pipe_timeout)?,
             ))),

@@ -237,3 +237,7 @@ cargo build --release -p tank_arena --example starter_rust_bot
 - **确定性同步与 `state_checksum` 失步校验**：服务器仅转发各席位按键、人类鼠标瞄准坐标与同队短消息，不传输完整局面数据；桥接器在本机执行确定性物理步进并校验 `state_checksum`。一旦检测到丢帧或 `state_checksum` 不一致，立即向 `stderr` 打印包含精确帧号的失步日志（`DESYNC at tick <N>`），向 Bot 发送 `end` 后以非 0 状态码退出。
 
 > **重要声明**：**联机接入由客户端本机计算整局状态，仅用于娱乐对战，不防本机内存/改包作弊，不计入正式排名。**
+
+### 25 ms 截止与 SDK 推演边界（T8）
+带 round/tick 标签的迟到回复不应用；Arena、connect 和房间托管 Bot 的超时/无效回复沿用上一拍按键，不重发 say。无标签旧协议不能识别跨拍迟到的回复，建议回显 round/tick。成绩按席分别列出 timeouts、invalid_replies 和 crashed_at（首个发现退出的 [round,tick]，正常为 null）。每条回复上限为 16 KiB。
+sim.wasm 使用平滑碰撞，子弹数范围为 1..10；非默认房间若关闭平滑碰撞或设 0 发，不保证推演与该房间一致。以实际观察为准。SDK 发布版内置基准仅 Laika，其他对手请以 cmd: 传入自己的程序。

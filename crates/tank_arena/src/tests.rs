@@ -411,6 +411,7 @@ fn live_subprocess_python_bot_json_lines_round_trip_and_timeout() {
 }
 
 #[test]
+#[cfg(feature = "game-bots")]
 fn resolve_python_skips_windows_store_stub_and_runs_embedded_master_bot() {
     let py = crate::resolve_python_executable().expect("working Python 3 must be resolved");
     assert!(
@@ -1285,15 +1286,33 @@ time.sleep(.18)  # interpreter / module initialization, before reading any game 
 for line in sys.stdin:
     obs = json.loads(line)
     if obs["type"] == "end": break
-    if obs["tick"] == 1: time.sleep(.18)
-    print(json.dumps({"round":obs["round"],"tick":obs["tick"],"right":True,"say":"once"}), flush=True)
+    if obs["tick"] == 1: time.sleep(.45)
+    print(json.dumps({"round":obs["round"],"tick":obs["tick"],"right":True,"say":"once" if obs["tick"] == 0 else None}), flush=True)
 "#).unwrap();
     let result = run_arena(&ArenaConfig {
         bots: vec![BotSpec::Command(format!("python -u \"{}\"", path.display())), BotSpec::Dummy, BotSpec::Dummy],
-        teams: Some(vec![0, 0, 1]), max_ticks: 2, timeout_ms: 25, ..ArenaConfig::default()
+        teams: Some(vec![0, 0, 1]), max_ticks: 7, timeout_ms: 25, ..ArenaConfig::default()
     }).unwrap();
     let _ = fs::remove_file(path);
-    assert_eq!(result.replay.inputs, [8, 0, 0, 8, 0, 0]);
-    assert_eq!(result.telemetry.per_slot[0].timeouts, 1);
+    assert_eq!(result.replay.inputs, [8, 0, 0].repeat(7));
+    assert_eq!(result.telemetry.per_slot[0].timeouts, 6);
     assert_eq!(result.replay.team_messages().len(), 1);
+}
+
+#[test]
+fn sdk_reports_invalid_and_exit_separately_and_keeps_last_keys() {
+    let path = temp_test_path("protocol_health.py");
+    fs::write(&path, r#"import json,sys
+for line in sys.stdin:
+    o=json.loads(line)
+    if o["tick"] == 0: print(json.dumps({"right":True,"tick":0}),flush=True)
+    elif o["tick"] == 1: print("not a reply",flush=True)
+    else: break
+"#).unwrap();
+    let result = run_arena(&ArenaConfig { bots: vec![BotSpec::Command(format!("python -u \"{}\"", path.display())), BotSpec::Dummy], max_ticks:4, ..ArenaConfig::default() }).unwrap();
+    let _ = fs::remove_file(path);
+    assert_eq!(result.replay.inputs, [8,0].repeat(4));
+    let stats=&result.telemetry.per_slot[0];
+    assert_eq!(stats.invalid_replies,1);
+    assert_eq!(stats.crashed_at.map(|(_,t)|t), Some(2));
 }

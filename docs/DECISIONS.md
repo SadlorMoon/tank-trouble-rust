@@ -16,7 +16,7 @@
   - 所有 AI（含单机 / 联机 / Arena 的 Laika 与外部 Bot）统一走 `visible_for` 公平视野，看不到潜伏隐身雷（`opacity <= 0`）。
 - **SDK 交付策略**：
   - **只给事实，不给答案**：SDK 只提供 AI 自己拿不到的客观事实（单源规则导出 `tank_arena rules --json`、零作弊推演模拟器 `sdk/sim.wasm`、经 `visible_for` 过滤的每帧可见事件流与击杀归属），**不给**分析、躲法建议或策略攻略；AI 能自己记日志、推演、跑脚本完成的功能（死因复盘报告、自博弈胜率表封装）一律不做。
-  - 黑盒基准对手只保留内置 Laika（游戏内对战仍可继续选 Master / Sniper / Rusher / Trapper）。
+  - 黑盒基准对手只保留内置 Laika；发行二进制不链接四套策略载荷（游戏内对战仍可继续选 Master / Sniper / Rusher / Trapper）。
 - **联机 Bot 接入边界**：给联机开放与 SDK 完全一致的 JSON-Lines 接口（`tank_arena connect`，走 `SeatRole::BotBridge`）；服务器只转发按键与同队短消息，局面由 Bot 所在本机自行用 `tank_core` 推算，超时沿用上一帧按键不拖慢房间，失步报错退出；定位**仅限娱乐对战、不防本机改包作弊、不进正式排名**。
 - **队内通信**：组队模式下提供自由文字传话管道（`BotAction.say` → 队友下一帧 `TickObservation.team_msgs`，限长 64 字符、限频每 5 tick 1 条、仅发给同队队友并记入 `.ttrep` v2 回放），不规定配合协议；网页端显示与人类发送方式待单独拍板后再做。
 - **回放机制**：本机运行（单机 / 联机）的每一局自动保存比特精确 `.ttrep` v2 回放到本地 `replays/`（gitignored，滚动保留最近 100 份）以便查 Bug。

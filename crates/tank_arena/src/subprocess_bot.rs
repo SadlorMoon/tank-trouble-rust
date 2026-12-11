@@ -1,10 +1,10 @@
 //! Windows-safe non-blocking JSON-Lines subprocess bot runner.
 
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 #[cfg(windows)]
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -235,7 +235,9 @@ pub struct SubprocessStepOutcome {
 pub struct SubprocessBot {
     command: String,
     child: Option<Child>,
-    stdin: Option<BufWriter<ChildStdin>>,
+    writer: Option<SyncSender<String>>,
+    crashed_at: Option<(u64, u64)>,
+    invalid_replies: u64,
     rx: Receiver<String>,
     timeout: Duration,
     timeouts: u64,
@@ -283,29 +285,37 @@ impl SubprocessBot {
             .take()
             .ok_or_else(|| format!("failed to open stdout for `{command}`"))?;
 
-        let (tx, rx) = mpsc::channel();
+        Ok(Self::from_pipes(command.to_owned(), child, stdin, stdout, None, timeout))
+    }
+
+    fn from_pipes(command: String, child: Child, stdin: ChildStdin, stdout: ChildStdout,
+                  bootstrap: Option<String>, timeout: Duration) -> Self {
+        // One pending observation at most: the tick thread never writes an OS pipe.
+        let (writer, requests) = mpsc::sync_channel::<String>(1);
         thread::spawn(move || {
+            let mut sink = BufWriter::new(stdin);
+            let mut send = |line: &str| -> std::io::Result<()> {
+                sink.write_all(line.as_bytes())?; sink.write_all(b"\n")?; sink.flush()
+            };
+            if let Some(first) = bootstrap { if send(&first).is_err() { return; } }
+            for line in requests { if send(&line).is_err() { break; } }
+        });
+        let (tx, rx) = mpsc::sync_channel(4);
+        thread::spawn(move || {
+            const MAX_REPLY: usize = 16 * 1024;
             let mut reader = BufReader::new(stdout);
             let mut buf = Vec::with_capacity(256);
             loop {
                 buf.clear();
-                match reader.read_until(b'\n', &mut buf) {
+                match (&mut reader).take((MAX_REPLY + 1) as u64).read_until(b'\n', &mut buf) {
                     Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let line = String::from_utf8_lossy(&buf);
-                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
-                        if tx.send(trimmed).is_err() {
-                            break;
-                        }
-                    }
+                    Ok(n) if n > MAX_REPLY => break,
+                    Ok(_) => if tx.send(String::from_utf8_lossy(&buf).into_owned()).is_err() { break; },
                 }
             }
         });
-
-        Ok(Self {
-            command: command.to_string(),
-            child: Some(child),
-            stdin: Some(BufWriter::new(stdin)),
+        Self {
+            command, child: Some(child), writer: Some(writer), crashed_at: None, invalid_replies: 0,
             rx,
             timeout,
             timeouts: 0,
@@ -314,10 +324,11 @@ impl SubprocessBot {
             max_latency_us: 0,
             last_thought: None,
             alive: true,
-        })
+        }
     }
 
     /// Convenience wrapper to spawn a built-in `EmbeddedBotKind` persona directly from memory.
+    #[cfg(feature = "game-bots")]
     pub fn spawn_embedded(
         kind: crate::builtin_bots::EmbeddedBotKind,
         timeout: Duration,
@@ -362,46 +373,18 @@ impl SubprocessBot {
             .take()
             .ok_or_else(|| format!("failed to open stdout for built-in bot `{label}`"))?;
 
-        let mut stdin = BufWriter::new(stdin_raw);
-        stdin
-            .write_all(payload_b64.trim().as_bytes())
-            .and_then(|()| stdin.write_all(b"\n"))
-            .and_then(|()| stdin.flush())
-            .map_err(|e| format!("failed to initialize built-in bot `{label}`: {e}"))?;
-
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            let mut buf = Vec::with_capacity(256);
-            loop {
-                buf.clear();
-                match reader.read_until(b'\n', &mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let line = String::from_utf8_lossy(&buf);
-                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
-                        if tx.send(trimmed).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-
-        Ok(Self {
-            command: format!("builtin:{label}"),
-            child: Some(child),
-            stdin: Some(stdin),
-            rx,
-            timeout,
-            timeouts: 0,
-            total_ticks: 0,
-            total_latency_us: 0,
-            max_latency_us: 0,
-            last_thought: None,
-            alive: true,
-        })
+        Ok(Self::from_pipes(format!("builtin:{label}"), child, stdin_raw, stdout,
+                            Some(payload_b64.trim().to_owned()), timeout))
     }
+
+    fn failed(&mut self, obs: &TickObservation) -> SubprocessStepOutcome {
+        self.crashed_at.get_or_insert((obs.round, obs.tick));
+        self.alive = false;
+        SubprocessStepOutcome { timed_out: true, ..Default::default() }
+    }
+
+    pub fn crashed_at(&self) -> Option<(u64,u64)> { self.crashed_at }
+    pub fn invalid_replies(&self) -> u64 { self.invalid_replies }
 
     /// Sends one `TickObservation` JSON line and waits up to `timeout` for a `BotAction` reply.
     pub fn step(&mut self, obs: &TickObservation) -> TankInput {
@@ -417,38 +400,24 @@ impl SubprocessBot {
     /// - Legacy untagged bots (`tick == None`) are accepted directly after draining pre-buffered
     ///   lines, so bots that skip stale queued ticks never fall into a permanent timeout cascade.
     pub fn step_outcome(&mut self, obs: &TickObservation) -> SubprocessStepOutcome {
-        if !self.alive {
-            return SubprocessStepOutcome::default();
-        }
-
-        // Drain any late responses that already arrived from previously timed-out ticks.
-        while self.rx.try_recv().is_ok() {}
-
-        let payload = match serde_json::to_string(obs) {
-            Ok(s) => s,
-            Err(_) => return SubprocessStepOutcome::default(),
-        };
-
-        let Some(stdin) = self.stdin.as_mut() else {
-            self.alive = false;
-            return SubprocessStepOutcome::default();
-        };
-
-        if stdin.write_all(payload.as_bytes()).is_err()
-            || stdin.write_all(b"\n").is_err()
-            || stdin.flush().is_err()
-        {
-            self.alive = false;
-            return SubprocessStepOutcome::default();
-        }
-
+        if !self.alive { return self.failed(obs); }
+        for _ in 0..4 { if self.rx.try_recv().is_err() { break; } }
         let start = Instant::now();
         let deadline = start + self.timeout;
         self.total_ticks = self.total_ticks.saturating_add(1);
-
+        let Ok(payload) = serde_json::to_string(obs) else { return self.failed(obs) };
+        let Some(writer) = &self.writer else { return self.failed(obs) };
+        match writer.try_send(payload) {
+            Ok(()) => (),
+            Err(TrySendError::Disconnected(_)) => return self.failed(obs),
+            Err(TrySendError::Full(_)) => {
+                self.timeouts += 1;
+                return SubprocessStepOutcome { timed_out: true, ..Default::default() };
+            }
+        }
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            match self.rx.recv_timeout(remaining) {
+            match if remaining.is_zero() { Err(RecvTimeoutError::Timeout) } else { self.rx.recv_timeout(remaining) } {
                 Ok(line) => {
                     let parsed = serde_json::from_str::<BotAction>(&line);
                     match parsed {
@@ -485,7 +454,8 @@ impl SubprocessBot {
                             let elapsed_us = start.elapsed().as_micros() as u64;
                             self.total_latency_us = self.total_latency_us.saturating_add(elapsed_us);
                             self.max_latency_us = self.max_latency_us.max(elapsed_us);
-                            return SubprocessStepOutcome::default();
+                            self.invalid_replies += 1;
+                            return SubprocessStepOutcome { timed_out: true, ..Default::default() };
                         }
                     }
                 }
@@ -501,8 +471,7 @@ impl SubprocessBot {
                     };
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    self.alive = false;
-                    return SubprocessStepOutcome::default();
+                    return self.failed(obs);
                 }
             }
         }
@@ -514,17 +483,15 @@ impl SubprocessBot {
             return;
         }
         let msg = EndMessage::new(scores.to_vec());
-        if let (Some(stdin), Ok(payload)) = (self.stdin.as_mut(), serde_json::to_string(&msg)) {
-            let _ = stdin.write_all(payload.as_bytes());
-            let _ = stdin.write_all(b"\n");
-            let _ = stdin.flush();
+        if let (Some(writer), Ok(payload)) = (&self.writer, serde_json::to_string(&msg)) {
+            let _ = writer.try_send(payload);
         }
     }
 
     /// Cleanly closes stdin and terminates the child process if still running.
     pub fn shutdown(&mut self) {
         self.alive = false;
-        self.stdin.take();
+        self.writer.take();
         if let Some(mut child) = self.child.take() {
             // Give the process a tiny grace window to exit on EOF after `end`.
             for _ in 0..4 {

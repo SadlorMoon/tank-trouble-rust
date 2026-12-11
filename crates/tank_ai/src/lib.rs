@@ -121,13 +121,13 @@ impl LaikaBot {
 
     /// Convenience wrapper over [`LaikaBot::input`] using a [`Battle`] directly.
     pub fn decide(&mut self, battle: &Battle) -> TankInput {
-        let snapshot = battle.snapshot();
+        let snapshot = battle.snapshot().visible_for(Some(self.id));
         self.input(battle.maze(), &snapshot)
     }
 
     /// Bit-identical to [`LaikaBot::decide`], reusing shared per-tick [`WorldThreats`].
     pub fn decide_with_threats(&mut self, battle: &Battle, threats: &WorldThreats) -> TankInput {
-        let snapshot = battle.snapshot();
+        let snapshot = battle.snapshot().visible_for(Some(self.id));
         self.input_with_world(battle.maze(), &snapshot, threats)
     }
 

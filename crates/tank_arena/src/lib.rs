@@ -1,6 +1,7 @@
 //! Pure 4399 v4.0 headless Bot SDK arena, `.ttrep` codec, telemetry evaluator, and online bridge.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "game-bots")]
 pub mod builtin_bots;
 pub mod connect;
 pub mod protocol;

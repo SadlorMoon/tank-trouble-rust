@@ -387,6 +387,9 @@ impl RenderSnapshot {
     /// 因此裁剪所有 `opacity <= 0.0` 的隐形地雷，避免客户端或 AI 读取潜伏雷坐标。
     pub fn visible_for(&self, _viewer: Option<TankId>) -> Self {
         let mut filtered = self.clone();
+        for mine in &filtered.mines {
+            if mine.opacity <= 0.0 { filtered.tanks[mine.owner].live_bullets = filtered.tanks[mine.owner].live_bullets.saturating_sub(1); }
+        }
         filtered.mines.retain(|mine| mine.opacity > 0.0);
         filtered
     }
@@ -783,7 +786,9 @@ mod tests {
             let snap = battle.snapshot();
             if snap.mines().len() == 1 && snap.mines()[0].opacity == 0.0 {
                 assert!(snap.visible_for(Some(0)).mines().is_empty());
-                assert!(snap.visible_for(Some(1)).mines().is_empty());
+                let fair = snap.visible_for(Some(1));
+                assert!(fair.mines().is_empty());
+                assert_eq!(fair.tanks()[0].live_bullets + 1, snap.tanks()[0].live_bullets);
                 hidden_seen = true;
                 break;
             }
