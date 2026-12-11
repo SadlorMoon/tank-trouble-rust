@@ -19,7 +19,7 @@ pub const AFTERMATH_TICKS: u16 = 125;
 pub const FROZEN_TICKS: u16 = 50;
 pub const RESET_TICKS: u16 = 5;
 pub const END_COUNTDOWN_TICKS: u16 = AFTERMATH_TICKS + FROZEN_TICKS;
-const KILL_END_COUNTDOWN_TICKS: u16 = 125;
+pub(crate) const KILL_END_COUNTDOWN_TICKS: u16 = 125;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RoundPhase {

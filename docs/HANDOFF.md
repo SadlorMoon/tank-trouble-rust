@@ -65,7 +65,7 @@
   # 同目录 Assets/{Tank,GameTank,Crate,Laika}.swf 均可按此方式取出
   ```
 - **`local_assets/skins/4399_original/` & `local_assets/sounds/4399_original/`**：默认加载的 4399 原版贴图（含 `tank/`、`crates/`、`projectiles/`、`effects/`、`laika/` 及 `T6.11` 新增的 `hud/classic_tank_*.png` `#304` 侧视坦克五层染色贴图）与 31 种原版音效。
-- **`sdk/` & `tools/publish_sdk_blackbox.py`**：面向外部 AI 的黑盒 Bot SDK 模板、`sim.wasm`、`sim_client.py` 与干净 staging 16 文件精确白名单打包器。
+- **`sdk/` & `tools/publish_sdk_blackbox.py`**：面向外部 AI 的黑盒 Bot SDK 模板、`sim.wasm`、Python / Node 两个模拟器封装与干净 staging 17 文件精确白名单打包器。
 
 ---
 
@@ -123,7 +123,7 @@
   - 正常游戏主页：`http://127.0.0.1:8080/`（支持 `?seed=137&preset=2p&autostart=1` 快速进场）
   - 10 舞台特效展台：`http://127.0.0.1:8080/?vfx=1`（左右新旧对比：`/?vfx=1&compare=1&effect=1`；快捷键 `1..9, 0` 切舞台、`Space` 暂停、`.` 单步 `+1` 拍、`/` `+1/4` 子帧、`M` `0.25x` 慢放、`V` 切画法、`S` 并排对比）
   - 8 车高负载性能压测场：`http://127.0.0.1:8080/?bench=1`
-- **生成黑盒 Bot SDK 分发包**（16 项精确白名单 + SHA-256 校验，要求传入**空/新建**输出目录）：
+- **生成黑盒 Bot SDK 分发包**（17 项精确白名单 + SHA-256 校验，要求传入**空/新建**输出目录）：
   ```powershell
   py -3 tools/publish_sdk_blackbox.py --out <全新的空输出目录>
   ```
@@ -137,7 +137,7 @@
    - 在本机浏览器与安卓 120Hz 真机（如 Redmi K50）复测 `/?bench=1`（与 `T6.0` 基线：PC `draw_avg = 2.53～2.97 ms`、Redmi K50 `120.1 FPS / 4.47 ms` 对比）及手机触屏试玩（`T6.4`、`T6.7`），以及有条件时在 iOS/macOS Safari 与二合一触屏设备上做真机手操验收。
 2. **公网联机服部署与黑盒 SDK `T1` 盲测（按用户指令执行）**：
    - 如用户需要更新公网联机服，将最新 `target/release/tank_server.exe`、`web/` 与 `local_assets/` 同步至联机服务器即可；
-   - 如用户开始 **`T1` 盲测**，远端上一版是 `sdk-blackbox@42bcab5`（源码对应主干 `48a28f3`；发布说明里的 `b938e9a` 为改写前本地哈希）。T8 候选与已发布版本不能混称。用 `python tools/publish_sdk_blackbox.py --build --platform windows --out <空目录>` 从当前源码重编、生成并在空目录复验；只有维护者合入并发布后才开始盲测。配合 [`docs/ROADMAP.md`](./ROADMAP.md) 附录 A 的盲测提示词交由全新外部 AI 独立编写 Bot 并收集 `docs/blind_tests/` 报告。
+   - 如用户开始 **`T1` 盲测**，本轮 T9 的远端发布基线为 `sdk-blackbox@90bcc86`；新的云端候选见 ROADMAP 任务表。候选与已发布版本不能混称。用 `python tools/publish_sdk_blackbox.py --build --platform windows --out <空目录>` 从当前源码重编、生成并在空目录复验；只有维护者合入并发布后才开始盲测。配合 [`docs/ROADMAP.md`](./ROADMAP.md) 附录 A 的盲测提示词交由全新外部 AI 独立编写 Bot 并收集 `docs/blind_tests/` 报告。
 3. **下一阶段新功能（均处于 `草案 / 待拍板`，动手写代码前必须先与用户敲定交互细节）**：
    - **`T7` 界面与信息展示**（详见 [`docs/ROADMAP.md`](./ROADMAP.md) `T7` 与“五、待拍板”）：
      - **`T4` 队友自由文字消息**的网页端显示方式（头顶气泡 vs 角落聊天栏）与人类玩家发送方式（打字 / 预设短句快捷键）；

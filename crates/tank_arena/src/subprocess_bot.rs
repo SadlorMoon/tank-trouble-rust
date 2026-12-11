@@ -231,16 +231,34 @@ pub struct SubprocessStepOutcome {
     pub timed_out: bool,
 }
 
+/// Per seat, per fault kind, across the entire match. Totals keep counting after the sample fills.
+pub const FAULT_SAMPLE_LIMIT: usize = 32;
+
+#[derive(Default)]
+struct Faults {
+    count: u64,
+    first: Vec<[u64; 2]>,
+}
+
+impl Faults {
+    fn record(&mut self, round: u64, tick: u64) {
+        self.count = self.count.saturating_add(1);
+        if self.first.len() < FAULT_SAMPLE_LIMIT {
+            self.first.push([round, tick]);
+        }
+    }
+}
+
 /// Non-blocking JSON-Lines subprocess bot wrapper with timeout enforcement and telemetry stats.
 pub struct SubprocessBot {
     command: String,
     child: Option<Child>,
     writer: Option<SyncSender<String>>,
     crashed_at: Option<(u64, u64)>,
-    invalid_replies: u64,
+    invalid_replies: Faults,
     rx: Receiver<String>,
     timeout: Duration,
-    timeouts: u64,
+    timeouts: Faults,
     total_ticks: u64,
     total_latency_us: u64,
     max_latency_us: u64,
@@ -315,10 +333,10 @@ impl SubprocessBot {
             }
         });
         Self {
-            command, child: Some(child), writer: Some(writer), crashed_at: None, invalid_replies: 0,
+            command, child: Some(child), writer: Some(writer), crashed_at: None, invalid_replies: Faults::default(),
             rx,
             timeout,
-            timeouts: 0,
+            timeouts: Faults::default(),
             total_ticks: 0,
             total_latency_us: 0,
             max_latency_us: 0,
@@ -384,7 +402,10 @@ impl SubprocessBot {
     }
 
     pub fn crashed_at(&self) -> Option<(u64,u64)> { self.crashed_at }
-    pub fn invalid_replies(&self) -> u64 { self.invalid_replies }
+    pub fn invalid_replies(&self) -> u64 { self.invalid_replies.count }
+
+    pub fn first_invalid_reply_ticks(&self) -> &[[u64; 2]] { &self.invalid_replies.first }
+    pub fn first_timeout_ticks(&self) -> &[[u64; 2]] { &self.timeouts.first }
 
     /// Sends one `TickObservation` JSON line and waits up to `timeout` for a `BotAction` reply.
     pub fn step(&mut self, obs: &TickObservation) -> TankInput {
@@ -411,7 +432,7 @@ impl SubprocessBot {
             Ok(()) => (),
             Err(TrySendError::Disconnected(_)) => return self.failed(obs),
             Err(TrySendError::Full(_)) => {
-                self.timeouts += 1;
+                self.timeouts.record(obs.round, obs.tick);
                 return SubprocessStepOutcome { timed_out: true, ..Default::default() };
             }
         }
@@ -454,13 +475,13 @@ impl SubprocessBot {
                             let elapsed_us = start.elapsed().as_micros() as u64;
                             self.total_latency_us = self.total_latency_us.saturating_add(elapsed_us);
                             self.max_latency_us = self.max_latency_us.max(elapsed_us);
-                            self.invalid_replies += 1;
+                            self.invalid_replies.record(obs.round, obs.tick);
                             return SubprocessStepOutcome { timed_out: true, ..Default::default() };
                         }
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    self.timeouts = self.timeouts.saturating_add(1);
+                    self.timeouts.record(obs.round, obs.tick);
                     let elapsed_us = self.timeout.as_micros() as u64;
                     self.total_latency_us = self.total_latency_us.saturating_add(elapsed_us);
                     self.max_latency_us = self.max_latency_us.max(elapsed_us);
@@ -514,7 +535,7 @@ impl SubprocessBot {
     }
 
     pub fn timeouts(&self) -> u64 {
-        self.timeouts
+        self.timeouts.count
     }
 
     pub fn total_ticks(&self) -> u64 {
@@ -549,5 +570,19 @@ impl SubprocessBot {
 impl Drop for SubprocessBot {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod fault_sample_tests {
+    use super::*;
+    #[test]
+    fn capped_across_rounds_without_losing_totals() {
+        let mut log = Faults::default();
+        for r in 1..=2 { for t in 0..20 { log.record(r,t); } }
+        assert_eq!(log.count, 40);
+        assert_eq!(log.first, (1..=2).flat_map(|r| (0..20).map(move |t| [r,t])).take(FAULT_SAMPLE_LIMIT).collect::<Vec<_>>());
+        let guide = include_str!("../../../docs/BOT_SDK_4399_指南.md");
+        assert!(guide.contains(&format!("每席每类跨整场只保留最早的 {} 条", FAULT_SAMPLE_LIMIT)));
     }
 }

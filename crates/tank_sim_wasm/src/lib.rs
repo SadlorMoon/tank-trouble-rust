@@ -957,6 +957,69 @@ mod tests {
     use super::*;
     use tank_core::{Battle, BattleSettings, Cell, Maze, TankInput};
 
+    // The published guide is the contract. Exercise both sides of its boundaries through the
+    // exported ABI so an implementation-only limit change cannot silently invalidate it.
+    #[test]
+    fn sdk_guide_save_slot_range_and_bullet_clamp_match_live_abi() {
+        let guide = include_str!("../../../docs/BOT_SDK_4399_指南.md");
+        let mut obs: serde_json::Value = serde_json::from_str(
+            guide
+                .split_once("```json\n")
+                .unwrap()
+                .1
+                .split_once("```")
+                .unwrap()
+                .0,
+        )
+        .unwrap();
+        let slots = guide
+            .split_once("sim_save_slot(slot: ")
+            .unwrap()
+            .1
+            .split_once(')')
+            .unwrap()
+            .0;
+        assert!(guide.contains(&format!("sim_restore_slot(slot: {slots})")));
+        let (first, end) = slots.split_once("..").unwrap();
+        let (first, end) = (first.parse::<u32>().unwrap(), end.parse::<u32>().unwrap());
+        let load = |obs: &serde_json::Value| {
+            let bytes = serde_json::to_vec(obs).unwrap();
+            assert_eq!(unsafe { sim_load_obs(bytes.as_ptr(), bytes.len()) }, 1);
+        };
+        load(&obs);
+        for i in first..end {
+            assert_eq!(sim_save_slot(i), 1, "documented slot {i}");
+        }
+        for i in first..end {
+            assert_eq!(sim_restore_slot(i), 1, "documented slot {i}");
+        }
+        for i in [first.wrapping_sub(1), end] {
+            assert_eq!(sim_save_slot(i), 0, "outside documented slot range at {i}");
+            assert_eq!(
+                sim_restore_slot(i),
+                0,
+                "outside documented slot range at {i}"
+            );
+        }
+        let cap = guide
+            .split_once("每车普通弹上限夹在闭区间 `")
+            .unwrap()
+            .1
+            .split_once('`')
+            .unwrap()
+            .0;
+        let (lo, hi) = cap.split_once("..=").unwrap();
+        let (lo, hi) = (lo.parse::<usize>().unwrap(), hi.parse::<usize>().unwrap());
+        for (input, expected) in [(0, lo), (lo, lo), (hi, hi), (hi + 1, hi)] {
+            obs["me"]["max_bullets"] = serde_json::json!(input);
+            load(&obs);
+            assert_eq!(
+                with_sim(|s| s.world.as_ref().unwrap().battle().settings().max_bullets),
+                expected
+            );
+        }
+    }
+
     fn read_out_json() -> serde_json::Value {
         let len = sim_out_len() as usize;
         let ptr = sim_out_ptr();

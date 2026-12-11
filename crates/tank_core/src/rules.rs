@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use crate::battle::{AFTERMATH_TICKS, END_COUNTDOWN_TICKS, FROZEN_TICKS, RESET_TICKS};
+use crate::battle::{KILL_END_COUNTDOWN_TICKS, AFTERMATH_TICKS, END_COUNTDOWN_TICKS, FROZEN_TICKS, RESET_TICKS};
 use crate::bullet::{
     BULLET_DEADLY_DELAY, BULLET_LIFETIME, BULLET_MUZZLE_OFFSET, BULLET_SPEED, BULLET_SUBSTEPS,
     DEFAULT_LIVE_BULLETS, MAX_LIVE_BULLETS,
@@ -54,6 +54,7 @@ pub fn rules_json() -> String {
             "\"geometry\":{{",
             "\"unit_formula\":\"scale / 50.0\",",
             "\"wall_thickness_formula\":\"2.0 * floor(scale / 16.0)\",",
+            "\"tank_local_px_to_world\":\"local_px * tank_scale_factor * scale / 100\",",
             "\"tank_scale_factor\":{tank_scale_factor},",
             "\"hull_half_width_px\":{hull_hw},",
             "\"hull_half_height_px\":{hull_hh},",
@@ -131,21 +132,23 @@ pub fn rules_json() -> String {
             "}},",
             "\"round\":{{",
             "\"aftermath_ticks\":{aftermath},\"frozen_ticks\":{frozen},",
+            "\"kill_aftermath_ticks_after_hit\":{kill_rest},",
             "\"reset_ticks\":{reset},\"end_countdown_ticks\":{end_cd},",
             "\"friendly_fire_enabled\":true,",
             "\"friendly_fire_immune_in_team_mode\":false",
             "}},",
             "\"tick_resolution_order\":[",
             "\"inputs_and_aim\",",
-            "\"tank_movement_and_el_toro_charge_ram\",",
-            "\"weapon_firing\",",
-            "\"bullets_advance_and_hits\",",
+            "\"tank_movement_and_aimer_sampling\",",
+            "\"weapon_firing_and_crate_landing_or_pickup\",",
+            "\"remote_steering_and_equipment_including_el_toro_ram\",",
+            "\"previous_bullets_advance_and_hits\",",
             "\"special_projectiles_lasers_death_rays_mines\",",
-            "\"crates_spawn_and_pickup\",",
+            "\"skid_particles_and_crate_spawn_timer\",",
             "\"round_end_and_scoring\"",
             "],",
             "\"known_4399_quirks\":[",
-            "\"Driving forward on the exact fire tick can collide with your own bullet if a wall immediately reflects it back onto the hull.\",",
+            "\"A new normal bullet is visible but does not advance on the fire tick. A reflection on its first movement tick can immediately cancel shooter immunity.\",",
             "\"Shield contact uses a circle around the tank center without wall occlusion, so bullets across a thin wall within shield radius can trigger a shield impact.\",",
             "\"Remote missile locks the launching tank until the missile hits a tank or expires; pressing fire does NOT cancel it.\",",
             "\"Laser aimer reflects across multiple walls up to aimer_length_units; laser and death_ray pierce Shield.\",",
@@ -228,6 +231,7 @@ pub fn rules_json() -> String {
         c_brawl = BRAWL_CRATE_INTERVAL_TICKS,
         aftermath = AFTERMATH_TICKS,
         frozen = FROZEN_TICKS,
+        kill_rest = KILL_END_COUNTDOWN_TICKS - FROZEN_TICKS - 1,
         reset = RESET_TICKS,
         end_cd = END_COUNTDOWN_TICKS,
     );

@@ -211,6 +211,11 @@ pub struct SlotTelemetry {
     #[serde(default)]
     pub invalid_replies: u64,
     pub timeouts: u64,
+    /// Observation tags [round, tick]; the counts above are not truncated.
+    #[serde(default)]
+    pub first_timeout_ticks: Vec<[u64; 2]>,
+    #[serde(default)]
+    pub first_invalid_reply_ticks: Vec<[u64; 2]>,
     pub avg_latency_ms: f64,
     pub max_latency_ms: f64,
 }
@@ -545,6 +550,8 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
             crates_picked: 0,
             crashed_at: None, invalid_replies: 0,
             timeouts: 0,
+            first_timeout_ticks: Vec::new(),
+            first_invalid_reply_ticks: Vec::new(),
             avg_latency_ms: 0.0,
             max_latency_ms: 0.0,
         })
@@ -942,7 +949,10 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
     for (slot, runtime) in runtimes.iter_mut().enumerate() {
         runtime.send_end(&match_scores);
         if let SlotController::Subprocess(bot) = &runtime.controller {
-            per_slot[slot].crashed_at = bot.crashed_at(); per_slot[slot].invalid_replies = bot.invalid_replies();
+            per_slot[slot].crashed_at = bot.crashed_at();
+            per_slot[slot].invalid_replies = bot.invalid_replies();
+            per_slot[slot].first_timeout_ticks = bot.first_timeout_ticks().to_vec();
+            per_slot[slot].first_invalid_reply_ticks = bot.first_invalid_reply_ticks().to_vec();
         }
         per_slot[slot].timeouts = runtime.timeouts();
         per_slot[slot].avg_latency_ms = runtime.avg_latency_ms();

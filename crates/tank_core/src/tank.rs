@@ -1448,3 +1448,7 @@ mod tests {
         assert!(!tank.samples_hit_wall(&maze));
     }
 }
+
+#[cfg(test)]
+#[path = "sdk_facts.rs"]
+mod sdk_facts;

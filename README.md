@@ -72,10 +72,11 @@ py -3 tools/e2e_smoke.py
 Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
 cmd /c tools\build_wasm.cmd
 
-# 导出干净的 16 文件白名单黑盒 Bot SDK 包（目标需为空目录）
+# 导出干净的 17 文件白名单黑盒 Bot SDK 包（目标需为空目录）
 py -3 tools/publish_sdk_blackbox.py --out .\logs\sdk_blackbox_dist
 ```
 
+- SDK 模拟器：Python 封装先 `python -m pip install wasmtime`；Node 直接使用 `sdk/sim_client.js`，没有 npm 依赖。黑盒包可以导出录像，但没有回放查看器。
 - **Bot SDK 中文指南**：[`docs/BOT_SDK_4399_指南.md`](docs/BOT_SDK_4399_指南.md)
 
 ---

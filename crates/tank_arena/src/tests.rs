@@ -1296,6 +1296,8 @@ for line in sys.stdin:
     let _ = fs::remove_file(path);
     assert_eq!(result.replay.inputs, [8, 0, 0].repeat(7));
     assert_eq!(result.telemetry.per_slot[0].timeouts, 6);
+    assert_eq!(result.telemetry.per_slot[0].first_timeout_ticks, (1..=6).map(|t| [1, t]).collect::<Vec<_>>());
+    assert!(result.telemetry.per_slot[0].first_invalid_reply_ticks.is_empty());
     assert_eq!(result.replay.team_messages().len(), 1);
 }
 
@@ -1314,5 +1316,240 @@ for line in sys.stdin:
     assert_eq!(result.replay.inputs, [8,0].repeat(4));
     let stats=&result.telemetry.per_slot[0];
     assert_eq!(stats.invalid_replies,1);
+    assert_eq!(stats.first_invalid_reply_ticks, [[1, 1]]);
+    assert!(stats.first_timeout_ticks.is_empty());
     assert_eq!(stats.crashed_at.map(|(_,t)|t), Some(2));
+}
+
+#[test]
+fn sdk_guide_observation_and_protocol_examples_match_engine() {
+    use serde_json::{json, Value};
+    let guide = include_str!("../../../docs/BOT_SDK_4399_指南.md");
+    let maze = Maze::from_wall_segments(3, 3, &[]).unwrap();
+    let spawns = [
+        TankPose::new(Point::new(192., 192.), 0.),
+        TankPose::new(Point::new(320., 320.), 0.),
+    ];
+    let mut b = Battle::new(maze, BattleSettings::default(), &spawns).unwrap();
+    b.step(&[
+        TankInput {
+            fire: true,
+            ..Default::default()
+        },
+        TankInput::default(),
+    ])
+    .unwrap();
+    let obs = build_tick_observation(&b, &b.snapshot(), 0, Some(1), b.settings().max_bullets);
+    let v = serde_json::to_value(obs).unwrap();
+    // Compare exactly to the serializer's published numeric literals. Reparsing the
+    // decimal with serde_json's default parser can change its f64 by one ULP.
+    let fields = v.as_object().unwrap();
+    let lines = fields
+        .iter()
+        .map(|(k, value)| format!("  \"{k}\": {value}"))
+        .collect::<Vec<_>>()
+        .join(",\n");
+    let formatted = format!("{{\n{lines}\n}}");
+    if std::env::var_os("SDK_PRINT_FACTS").is_some() {
+        println!("<!-- SDK_OBS -->\n{formatted}\n<!-- END_OBS -->");
+    }
+    let blocks: Vec<&str> = guide
+        .split("```json\n")
+        .skip(1)
+        .map(|s| s.split("```").next().unwrap().trim())
+        .collect();
+    assert_eq!(
+        blocks[0], formatted,
+        "published observation must match a real fire-tick snapshot"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(blocks[1]).unwrap(),
+        serde_json::to_value(crate::protocol::EndMessage::new(vec![3, 2])).unwrap()
+    );
+    let action: BotAction = serde_json::from_str(blocks[2]).unwrap();
+    assert_eq!(action.tick, v["tick"].as_u64());
+    assert_eq!(action.round, v["round"].as_u64());
+    assert_eq!(tank_core::encode_input(action.to_tank_input()), 9);
+    let rules: Value = serde_json::from_str(&tank_core::rules::rules_json()).unwrap();
+    let cases = [
+        format!(
+            "{} Hz（{} ms 一拍）",
+            tank_core::config::TICK_HZ,
+            tank_core::config::TICK_MILLIS
+        ),
+        format!("**{} ms**", crate::DEFAULT_BOT_TIMEOUT_MS),
+        format!("留 {} ms", crate::BOT_STARTUP_WINDOW.as_millis()),
+        format!("每局最多 `{}` tick", ArenaConfig::default().max_ticks),
+        format!("每 {} tick 最多 1 条", tank_core::TEAM_MSG_COOLDOWN_TICKS),
+        format!("{} 个字符", tank_core::MAX_TEAM_MSG_CHARS),
+        format!("上限 {} 字节", tank_core::MAX_TEAM_MSG_BYTES),
+        format!(
+            "{} 字符，仅用于本地遥测",
+            crate::protocol::MAX_THOUGHT_CHARS
+        ),
+        format!(
+            "`{} * unit`",
+            rules["weapons"]["laser"]["aimer_length_units"]
+        ),
+        format!(
+            "`{}°/tick`",
+            rules["weapons"]["remote"]["turn_deg_per_tick"]
+        ),
+        format!(
+            "`{}` tick 寿命",
+            rules["weapons"]["remote"]["lifetime_ticks"]
+        ),
+        format!("最多 {} 次", rules["equipment"]["shield"]["max_impacts"]),
+        format!(
+            "{} tick 蓄力 + {} tick 冲锋",
+            rules["equipment"]["el_toro"]["charge_ticks"],
+            rules["equipment"]["el_toro"]["run_ticks"]
+        ),
+        format!(
+            "进入 {} tick 倒计时",
+            rules["weapons"]["mine"]["detonate_delay_ticks"]
+        ),
+        format!(
+            "每 {} tick 额外刷",
+            rules["crates"]["brawl_extra_crate_interval_ticks"]
+        ),
+    ];
+    for fact in cases {
+        assert!(
+            guide.contains(&fact),
+            "SDK guide missing current value: {fact}"
+        );
+    }
+    assert_eq!(v["me"]["tank_scale"], json!(b.tanks()[0].tank_scale()));
+}
+
+#[test]
+fn sdk_guide_keys_seats_versions_and_event_dictionary_match_protocol() {
+    let guide = include_str!("../../../docs/BOT_SDK_4399_指南.md");
+    let key_spec = guide
+        .split_once("掩码（`")
+        .unwrap()
+        .1
+        .split_once("`）")
+        .unwrap()
+        .0;
+    let keys: Vec<_> = key_spec
+        .split(", ")
+        .map(|entry| {
+            let (name, num) = entry.split_once('=').unwrap();
+            (name, num.parse::<u8>().unwrap())
+        })
+        .collect();
+    assert_eq!(keys.len(), 5);
+    for (field, short) in [
+        ("forward", "F"),
+        ("backward", "B"),
+        ("left", "L"),
+        ("right", "R"),
+        ("fire", "Fire"),
+    ] {
+        let mask = keys.iter().find(|(s, _)| *s == short).unwrap().1;
+        let obj = serde_json::json!({(field):true});
+        let action = serde_json::from_value::<BotAction>(obj)
+            .unwrap()
+            .to_tank_input();
+        assert_eq!(tank_core::encode_input(action), mask, "{field}");
+        assert_eq!(tank_core::decode_input(mask), action);
+    }
+    let range = guide
+        .split_once("支持 `")
+        .unwrap()
+        .1
+        .split_once('`')
+        .unwrap()
+        .0;
+    let (lo, hi) = range.split_once("..=").unwrap();
+    let (lo, hi) = (lo.parse::<usize>().unwrap(), hi.parse::<usize>().unwrap());
+    assert!(guide.contains(&format!("可重复传入 `{range}` 次")));
+    for (n, valid) in [(lo - 1, false), (lo, true), (hi, true), (hi + 1, false)] {
+        let c = ArenaConfig {
+            bots: vec![BotSpec::Dummy; n],
+            max_ticks: 1,
+            ..ArenaConfig::default()
+        };
+        assert_eq!(run_arena(&c).is_ok(), valid, "documented seat range at {n}");
+    }
+    assert!(guide.contains(&format!("**`protocol: {}`**", crate::SDK_PROTOCOL_VERSION)));
+    assert!(guide.contains(&format!(
+        "传 0 沿用历史的 {} ms 下限",
+        crate::ThinkingBudget::new(0).timeout_ms
+    )));
+    let rules: serde_json::Value = serde_json::from_str(&tank_core::rules::rules_json()).unwrap();
+    assert!(guide.contains(&format!(
+        "**{} 帧延迟**",
+        rules["input_model"]["reaction_delay_ticks"]
+    )));
+    assert!(guide.contains(rules["geometry"]["unit_formula"].as_str().unwrap()));
+    // The set of accepted kind names is generated by serde from the exported enum.
+    // Compare the complete dictionary, not only the number of Markdown rows.
+    let err = serde_json::from_value::<crate::protocol::SimEventObs>(
+        serde_json::json!({"kind":"__unknown_kind__"}),
+    )
+    .unwrap_err()
+    .to_string();
+    let engine: std::collections::BTreeSet<_> = err
+        .split_once("expected one of ")
+        .unwrap()
+        .1
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(String::from)
+        .collect();
+    let documented: std::collections::BTreeSet<_> = guide
+        .lines()
+        .filter_map(|l| l.strip_prefix("| `\""))
+        .map(|r| r.split_once("\"` |").unwrap().0.to_owned())
+        .collect();
+    assert_eq!(documented, engine);
+    assert!(guide.contains(&format!("**{} 种 `kind`**", engine.len())));
+    assert!(guide.contains(&format!(
+        "上述 {} 种武器",
+        tank_core::WeaponKind::IMPLEMENTED_SPECIALS.len() + 1
+    )));
+}
+
+#[test]
+fn sdk_guide_reply_bytes_match_reader_on_both_sides_including_newline() {
+    let guide = include_str!("../../../docs/BOT_SDK_4399_指南.md");
+    let kib = guide
+        .split_once("每条回复上限为 ")
+        .unwrap()
+        .1
+        .split_once(" KiB")
+        .unwrap()
+        .0
+        .parse::<usize>()
+        .unwrap();
+    let path = temp_test_path("sdk_reply_byte_boundary.py");
+    fs::write(
+        &path,
+        r#"import sys,json
+limit=int(sys.argv[1])
+for line in sys.stdin:
+    obs=json.loads(line)
+    if obs['type']=='end': break
+    body=b'{"right":true}'
+    sys.stdout.buffer.write(body+b' '*(limit-len(body)-1)+b'\n');sys.stdout.buffer.flush()
+"#,
+    )
+    .unwrap();
+    let bot = |n| BotSpec::Command(format!("python -u \"{}\" {n}", path.display()));
+    let cap = kib * 1024;
+    let c = ArenaConfig {
+        bots: vec![bot(cap), bot(cap + 1)],
+        max_ticks: 1,
+        timeout_ms: 2000,
+        ..ArenaConfig::default()
+    };
+    let r = run_arena(&c).unwrap();
+    let _ = fs::remove_file(path);
+    assert_eq!(r.replay.inputs, [8, 0]);
+    assert_eq!(r.telemetry.per_slot[0].crashed_at, None);
+    assert_eq!(r.telemetry.per_slot[1].crashed_at, Some((1, 0)));
 }

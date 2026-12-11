@@ -15,7 +15,7 @@ class BlackboxPackageTests(unittest.TestCase):
         self.root = Path(self.tmp.name, "source")
         self.out = Path(self.tmp.name, "output")
         for name in (
-            "target/release/tank_arena.exe", "sdk/sim.wasm", "sdk/sim_client.py",
+            "target/release/tank_arena.exe", "sdk/sim.wasm", "sdk/sim_client.py", "sdk/sim_client.js",
             "docs/BOT_SDK_4399_指南.md", "mods/_templates/bot_template/bot.py",
             "crates/tank_arena/examples/starter_rust_bot.rs",
             *(f"tools/benchmarks/{n}" for n in (
@@ -45,12 +45,21 @@ class BlackboxPackageTests(unittest.TestCase):
         self.assertIn(f"--remap-path-prefix={self.root / 'rust sdk'}=/rust",flags)
         self.assertNotIn("RUSTFLAGS",env)
 
+    def test_maintainer_document_counts_match_real_whitelist(self):
+        repo = Path(__file__).resolve().parents[1]
+        count = len(sdk.PAYLOAD)
+        self.assertEqual(count, len(sdk.LINUX_PAYLOAD))
+        self.assertIn(f"{count} 文件白名单", (repo / "README.md").read_text(encoding="utf-8"))
+        handoff = (repo / "docs/HANDOFF.md").read_text(encoding="utf-8")
+        for phrase in [f"{count} 文件精确白名单", f"{count} 项精确白名单"]:
+            self.assertIn(phrase, handoff)
+
     def test_exact_package_and_manifest(self):
         self.out.mkdir()  # Both new and existing empty destinations are supported.
         sdk.publish(self.root, self.out)
         self.assertEqual({p.relative_to(self.out).as_posix() for p in self.out.rglob("*")
                           if p.is_file()}, sdk.PAYLOAD | {"SHA256SUMS"})
-        self.assertEqual(len((self.out / "SHA256SUMS").read_text().splitlines()), 16)
+        self.assertEqual(len((self.out / "SHA256SUMS").read_text().splitlines()), 17)
         sdk.verify(self.out)
         (self.out / "sdk/sim.wasm").write_bytes(b"corrupt")
         with self.assertRaisesRegex(ValueError, "SHA256SUMS"):
