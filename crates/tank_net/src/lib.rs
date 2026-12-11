@@ -175,6 +175,10 @@ pub enum ClientMsg {
         input_byte: u8,
         client_checksum: Option<u64>,
     },
+    /// Explicit cancellation of local controls (menu, blur, IME or touch editor).
+    ResetHumanInput {
+        tick: u64,
+    },
     RequestSnapshot {
         from_tick: u64,
     },
@@ -425,6 +429,17 @@ impl<'a> Reader<'a> {
 }
 
 impl ClientMsg {
+    fn decoded_input(tick: u64, raw: u8, client_checksum: Option<u64>) -> Self {
+        if raw == RESET_HUMAN_INPUT_BYTE {
+            Self::ResetHumanInput { tick }
+        } else {
+            Self::InputTick {
+                tick,
+                input_byte: raw & 0x1F,
+                client_checksum,
+            }
+        }
+    }
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Self::JoinRoom {
@@ -512,6 +527,14 @@ impl ClientMsg {
                 }
                 w.finish()
             }
+            Self::ResetHumanInput { tick } => {
+                // Old servers mask the input byte to its five key bits, i.e. neutral.
+                let mut w = Writer::new(24, 4);
+                w.u64(*tick);
+                w.u8(RESET_HUMAN_INPUT_BYTE);
+                w.bool(false);
+                w.finish()
+            }
             Self::RequestSnapshot { from_tick } => {
                 let mut w = Writer::new(12, 5);
                 w.u64(*from_tick);
@@ -589,11 +612,12 @@ impl ClientMsg {
                 };
                 Ok(Self::HostCommand(act))
             }
-            4 => Ok(Self::InputTick {
-                tick: r.u64()?,
-                input_byte: r.u8()? & 0x1F,
-                client_checksum: if r.bool()? { Some(r.u64()?) } else { None },
-            }),
+            4 => {
+                let tick = r.u64()?;
+                let raw = r.u8()?;
+                let checksum = if r.bool()? { Some(r.u64()?) } else { None };
+                Ok(Self::decoded_input(tick, raw, checksum))
+            }
             5 => Ok(Self::RequestSnapshot { from_tick: r.u64()? }),
             6 => Ok(Self::Ping {
                 client_time_ms: r.u64()?,
@@ -854,7 +878,7 @@ pub fn decode_client_msg_with_mouse(
         return Ok((ClientMsg::decode(bytes)?, None));
     }
     let tick = r.u64()?;
-    let input_byte = r.u8()? & 0x1F;
+    let raw = r.u8()?;
     let client_checksum = if r.bool()? { Some(r.u64()?) } else { None };
     let mouse = if r.remaining() >= 9 {
         let mode = r.u8()?;
@@ -868,14 +892,7 @@ pub fn decode_client_msg_with_mouse(
     } else {
         None
     };
-    Ok((
-        ClientMsg::InputTick {
-            tick,
-            input_byte,
-            client_checksum,
-        },
-        mouse,
-    ))
+    Ok((ClientMsg::decoded_input(tick, raw, client_checksum), mouse))
 }
 
 /// 线缆兼容地编码 `ServerMsg::TickBroadcast`：当全员均无鼠标瞄准时与原版逐字节一致；
@@ -959,6 +976,7 @@ pub struct NetTeamMsg {
     pub text: String,
 }
 
+const RESET_HUMAN_INPUT_BYTE: u8 = 0x80;
 const TEAM_COMMS_EXT_TAG: u8 = 0x53; // 'S'
 
 /// 线缆向后兼容地编码 `ClientMsg::InputTick`（支持可选鼠标坐标与可选队内发言 `say`）：
@@ -1009,8 +1027,11 @@ pub fn decode_client_msg_ext(
         return Ok((ClientMsg::decode(bytes)?, None, None));
     }
     let tick = r.u64()?;
-    let input_byte = r.u8()? & 0x1F;
+    let raw_input = r.u8()?;
     let client_checksum = if r.bool()? { Some(r.u64()?) } else { None };
+    if raw_input == RESET_HUMAN_INPUT_BYTE {
+        return Ok((ClientMsg::ResetHumanInput { tick }, None, None));
+    }
     let mouse = if r.remaining() > 0 {
         let mode = r.u8()?;
         let x = r.f32()?;
@@ -1034,11 +1055,7 @@ pub fn decode_client_msg_ext(
         None
     };
     Ok((
-        ClientMsg::InputTick {
-            tick,
-            input_byte,
-            client_checksum,
-        },
+        ClientMsg::decoded_input(tick, raw_input, client_checksum),
         mouse,
         say,
     ))
@@ -1201,6 +1218,29 @@ pub fn decode_state_snapshot_brawl_due(raw: &[u8]) -> Option<u64> {
 mod tests {
     use super::*;
     use tank_core::TankInput;
+
+    #[test]
+    fn explicit_reset_roundtrips_all_decoders_and_has_zero_legacy_key_bits() {
+        let msg = ClientMsg::ResetHumanInput { tick: 12 };
+        let wire = msg.encode();
+        let legacy_wire = ClientMsg::InputTick {
+            tick: 12,
+            input_byte: 0,
+            client_checksum: None,
+        }
+        .encode();
+        let mut differences = wire.iter().zip(&legacy_wire).filter(|(a, b)| a != b);
+        assert_eq!(wire.len(), legacy_wire.len());
+        assert_eq!(differences.next(), Some((&RESET_HUMAN_INPUT_BYTE, &0u8)));
+        assert!(differences.next().is_none());
+        assert_eq!(RESET_HUMAN_INPUT_BYTE & 0x1f, 0);
+        assert_eq!(ClientMsg::decode(&wire).unwrap(), msg);
+        assert_eq!(
+            decode_client_msg_with_mouse(&wire).unwrap(),
+            (msg.clone(), None)
+        );
+        assert_eq!(decode_client_msg_ext(&wire).unwrap(), (msg, None, None));
+    }
 
     #[test]
     fn pure_4399_net_messages_round_trip_and_stay_compact() {

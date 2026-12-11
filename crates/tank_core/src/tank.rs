@@ -393,6 +393,16 @@ impl PartialEq for TransientSkidStep {
     }
 }
 
+// Pure per-tick rendering evidence, intentionally excluded from deterministic state/equality.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ToroVisuals {
+    pub hits: Vec<(Point, Point)>, // (actual contact, outgoing substep velocity)
+    pub wall_crash: bool,
+}
+impl PartialEq for ToroVisuals {
+    fn eq(&self, _: &Self) -> bool { true }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tank {
     id: TankId,
@@ -406,6 +416,7 @@ pub struct Tank {
     pub(crate) missile_launched: bool,
     pub(crate) alive: bool,
     pub(crate) trigger_pressed: bool,
+    pub(crate) toro_visuals: ToroVisuals,
     pub(crate) last_skid_step: TransientSkidStep,
 }
 
@@ -425,6 +436,7 @@ impl Tank {
             missile_launched: false,
             alive: true,
             trigger_pressed: false,
+            toro_visuals: ToroVisuals::default(),
             last_skid_step: TransientSkidStep(None),
         }
     }
@@ -463,6 +475,7 @@ impl Tank {
             missile_launched,
             alive,
             trigger_pressed,
+            toro_visuals: _,
             last_skid_step: _,
         } = self;
         w.write_u8(*id as u8);
@@ -500,6 +513,7 @@ impl Tank {
             missile_launched,
             alive,
             trigger_pressed,
+            toro_visuals: ToroVisuals::default(),
             last_skid_step: TransientSkidStep(None),
         })
     }

@@ -412,7 +412,12 @@ impl EditorCardGeom {
     }
 }
 
+/// Ownership is latched across pointerup. A stale cursor is not new mouse input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveAimSource { Mouse, Joystick }
+
 pub struct TouchController {
+    active_aim: ActiveAimSource,
     config: TouchConfig,
     safe_area: SafeAreaInsets,
     force_landscape_active: bool,
@@ -440,6 +445,7 @@ impl Default for TouchController {
 impl TouchController {
     pub fn new(config: TouchConfig) -> Self {
         Self {
+            active_aim: ActiveAimSource::Mouse,
             config: config.clamped(),
             safe_area: SafeAreaInsets::default(),
             force_landscape_active: false,
@@ -584,8 +590,17 @@ impl TouchController {
     }
 
     /// Automatically hides unpinned touch controls when a physical keyboard or desktop mouse is used.
+    pub fn active_aim_source(&self) -> ActiveAimSource { self.active_aim }
+
+    pub fn desktop_aim_allowed(&self) -> bool { self.active_aim == ActiveAimSource::Mouse }
+
+    /// Only called for a physical pointer of type mouse, never touch-generated UI fallback.
+    pub fn on_physical_mouse_activity(&mut self) {
+        if self.joy_pointer_id.is_none() { self.active_aim = ActiveAimSource::Mouse; }
+    }
+
     pub fn on_keyboard_or_mouse_activity(&mut self) {
-        if !self.pinned_visible && !self.editor_open {
+        if self.joy_pointer_id.is_none() && !self.pinned_visible && !self.editor_open {
             self.active_from_touch = false;
             self.clear_active_touches();
         }
@@ -747,6 +762,7 @@ impl TouchController {
                 && css_y >= viewport.css_height * 0.18;
 
             if in_fixed_zone || in_floating_zone {
+                self.active_aim = ActiveAimSource::Joystick;
                 self.joy_pointer_id = Some(pointer_id);
                 if !in_fixed_zone && in_floating_zone {
                     let css_w = viewport.css_width.max(200.0);
@@ -2264,10 +2280,19 @@ mod tests {
         let _ = touch.on_pointer_down(1, 118.0, 285.0, true, vp, false);
         assert!(touch.is_visible());
 
-        // Physical keyboard or desktop mouse activity hides unpinned touch overlay & clears active pointers.
+        // A held joystick has exclusive physical priority even on hybrid devices.
+        touch.on_keyboard_or_mouse_activity();
+        assert!(touch.is_visible());
+        assert!(!touch.desktop_aim_allowed());
+        assert!(touch.on_pointer_up(1));
+        // Once released, keyboard may hide the overlay but cannot revive stale aim.
         touch.on_keyboard_or_mouse_activity();
         assert!(!touch.is_visible());
         assert_eq!(touch.joy_vector(), (0.0, 0.0));
+
+        assert!(!touch.desktop_aim_allowed());
+        touch.on_physical_mouse_activity();
+        assert!(touch.desktop_aim_allowed());
 
         // When pinned visible or in layout editor mode, keyboard activity does NOT hide it.
         touch.set_pinned_visible(true);

@@ -432,6 +432,7 @@ pub(crate) fn advance_toros(
         let prev_pos = tanks[owner].pose().position;
         let forward = as1_weapon_direction(tanks[owner].weapon_rotation());
         let clear = tanks[owner].advance_charge(maze, smooth, ELTOROSPEED, effects);
+        tanks[owner].toro_visuals.wall_crash = !clear;
         let new_pos = tanks[owner].pose().position;
         let ram_tip_end = new_pos.offset(forward, scale * 4.5 / 16.0);
 

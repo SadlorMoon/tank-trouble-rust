@@ -163,7 +163,13 @@ impl Affine2d {
     }
 }
 
-/// Shared viewport mapping between CSS pixels, device backing pixels, and the `692x480` logical stage.
+/// Flash's root is 712×490. Its 692×480 game coordinate system starts at (10, 10)
+/// within that root; the simulation dimensions themselves must never be changed to fit the window.
+const FLASH_ROOT_WIDTH: f32 = STAGE_WIDTH + 20.0;
+const FLASH_ROOT_HEIGHT: f32 = STAGE_HEIGHT + 10.0;
+pub(crate) const FLASH_INSET: f32 = 10.0;
+
+/// Shared letterbox/DPR transform for drawing *and* pointer inversion.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Viewport {
     pub css_width: f32,
@@ -185,9 +191,9 @@ impl Viewport {
         let backing_height = (css_h * dpr).round().max(1.0) as u32;
         let bw = backing_width as f32;
         let bh = backing_height as f32;
-        let stage_scale = (bw / STAGE_WIDTH).min(bh / STAGE_HEIGHT);
-        let stage_offset_x = 0.5 * (bw - STAGE_WIDTH * stage_scale);
-        let stage_offset_y = 0.5 * (bh - STAGE_HEIGHT * stage_scale);
+        let stage_scale = (bw / FLASH_ROOT_WIDTH).min(bh / FLASH_ROOT_HEIGHT);
+        let stage_offset_x = 0.5 * (bw - FLASH_ROOT_WIDTH * stage_scale) + FLASH_INSET * stage_scale;
+        let stage_offset_y = 0.5 * (bh - FLASH_ROOT_HEIGHT * stage_scale) + FLASH_INSET * stage_scale;
         Self {
             css_width: css_w,
             css_height: css_h,

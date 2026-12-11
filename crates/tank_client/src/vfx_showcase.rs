@@ -35,7 +35,7 @@
 //!   - `R`: Restart loop from tick 1
 
 use tank_core::{
-    Battle, BattleSettings, Cell, CrateSettings, EquipmentKind, Maze, Point, TankInput, TankPose,
+    Battle, BattleSettings, Cell, CrateSettings, EquipmentKind, KillWeapon, Maze, Point, SimEvent, TankInput, TankPose,
     WeaponKind,
 };
 
@@ -56,11 +56,13 @@ const DEATH_RAY_TOTAL_TICKS: u32 = DEATH_RAY_STRAIGHT_TICKS + DEATH_RAY_CURVED_T
 const SHIELD_TOTAL_TICKS: u32 = 80;
 const WALL_SKID_TOTAL_TICKS: u32 = 110;
 const LASER_TOTAL_TICKS: u32 = 80;
-const FRAG_TOTAL_TICKS: u32 = 85;
+const FRAG_FIRST_TICKS: u32 = 44;
+const FRAG_TOTAL_TICKS: u32 = 90;
 const GATLING_TOTAL_TICKS: u32 = 168;
 const HOMING_TOTAL_TICKS: u32 = 115;
 const REMOTE_TOTAL_TICKS: u32 = 96;
 const MINE_CRATE_TOTAL_TICKS: u32 = 116;
+const TORO_FIRST_TICKS: u32 = 36;
 const EL_TORO_TOTAL_TICKS: u32 = 86;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -194,16 +196,16 @@ impl ShowcaseEffect {
 
     const fn right_badge(self) -> &'static str {
         match self {
-            Self::DeathRay => "右：当前默认画法 (原版 Flash 墙下死光 + 3格蓄力)",
-            Self::Shield => "右：当前默认画法 (原版 Flash 双层剥离护盾)",
-            Self::WallSkid => "右：当前默认画法 (平地0烟 + 持续撞墙车尾浓烟与#4D4D4D深灰碎石)",
-            Self::Laser => "右：当前默认画法 (100步30%随机虚线预瞄 + 黑底彩芯 + 70点/帧收尾)",
-            Self::Frag => "右：当前默认画法 (40枚自旋黑片 + 10朵深炭黑烟 + 墙下1px黑边残骸)",
-            Self::Gatling => "右：当前默认画法 (按下即转10帧预热 + 零枪口橙星 + 125帧2u消散烟)",
-            Self::Homing => "右：当前默认画法 (15朵8u二维发射烟 + 空弹架 + 锁定喷目标底盘绿烟)",
-            Self::Remote => "右：当前默认画法 (车尾天线90°三波径向扇形 + 命中后10帧收窄渐隐)",
-            Self::MineAndCrate => "右：当前默认画法 (刷箱0彩雾落尘20朵 + 地雷无红圈潜伏0%近身现形)",
-            Self::ElToro => "右：当前默认画法 (5帧灰鼻气 + 4帧底盘纯色拖带 + 双角弹反 + 撞墙尾烟)",
+            Self::DeathRay => "右：当前原版 Flash 风格复刻 (原版 Flash 墙下死光 + 3格蓄力)",
+            Self::Shield => "右：当前原版 Flash 风格复刻 (原版 Flash 双层剥离护盾)",
+            Self::WallSkid => "右：当前原版 Flash 风格复刻 (平地0烟 + 持续撞墙车尾浓烟与#4D4D4D深灰碎石)",
+            Self::Laser => "右：当前原版 Flash 风格复刻 (100步30%随机虚线预瞄 + 黑底彩芯 + 70点/帧收尾)",
+            Self::Frag => "右：当前原版 Flash 风格复刻 (40枚自旋黑片 + 10朵深炭黑烟 + 墙下1px黑边残骸)",
+            Self::Gatling => "右：当前原版 Flash 风格复刻 (按下即转10帧预热 + 零枪口橙星 + 125帧2u消散烟)",
+            Self::Homing => "右：当前原版 Flash 风格复刻 (15朵8u二维发射烟 + 空弹架 + 锁定喷目标底盘绿烟)",
+            Self::Remote => "右：当前原版 Flash 风格复刻 (车尾天线90°三波径向扇形 + 命中后10帧收窄渐隐)",
+            Self::MineAndCrate => "右：当前原版 Flash 风格复刻 (刷箱0彩雾落尘20朵 + 地雷无红圈潜伏0%近身现形)",
+            Self::ElToro => "右：当前原版 Flash 风格复刻 (5帧灰鼻气 + 4帧底盘纯色拖带 + 双角弹反 + 撞墙尾烟)",
         }
     }
 }
@@ -239,6 +241,7 @@ pub struct VfxShowcase {
     paused: bool,
     slow_mo: bool,
     loop_tick: u32,
+    frag_airburst_this_tick: bool,
     accum_ms: f64,
     battle: Battle,
     interpolator: Interpolator,
@@ -269,6 +272,7 @@ impl VfxShowcase {
             paused: false,
             slow_mo: false,
             loop_tick: 0,
+            frag_airburst_this_tick: false,
             accum_ms: 0.0,
             battle,
             interpolator,
@@ -509,8 +513,8 @@ impl VfxShowcase {
         true
     }
 
-    fn reset_stage_battle(&mut self, curved_death_ray_subphase: bool) {
-        self.battle = build_stage_battle(self.effect, curved_death_ray_subphase);
+    fn reset_stage_battle(&mut self, second_phase: bool) {
+        self.battle = build_stage_battle(self.effect, second_phase);
         self.interpolator = Interpolator::new(&self.battle);
 
         self.renderer = SceneRenderer::new(self.skin_pack.as_ref());
@@ -530,7 +534,10 @@ impl VfxShowcase {
             self.loop_tick = 0;
             self.reset_stage_battle(false);
         }
-        if self.effect == ShowcaseEffect::DeathRay && self.loop_tick == DEATH_RAY_STRAIGHT_TICKS {
+        if matches!((self.effect, self.loop_tick),
+            (ShowcaseEffect::DeathRay, DEATH_RAY_STRAIGHT_TICKS)
+            | (ShowcaseEffect::Frag, FRAG_FIRST_TICKS)
+            | (ShowcaseEffect::ElToro, TORO_FIRST_TICKS)) {
             self.reset_stage_battle(true);
         }
 
@@ -554,146 +561,159 @@ impl VfxShowcase {
         }
 
         let inputs = stage_inputs_for_tick(self.effect, next_tick);
-        let _ = self.battle.step(&inputs);
+        let armed_frag_pressed = self.effect == ShowcaseEffect::Frag
+            && inputs[0].fire
+            && self.interpolator.current().projectiles().iter().any(|p|
+                p.owner == 0 && p.kind == tank_core::ProjectileKind::FragBomb);
+        self.battle.step(&inputs).expect("showcase inputs match stage seats");
+        self.frag_airburst_this_tick = armed_frag_pressed && self.battle.last_events().iter().any(|e|
+            matches!(e, SimEvent::Detonated { owner: 0, weapon: KillWeapon::Frag, .. }));
         self.interpolator.advance(&self.battle);
         self.renderer.update_vfx(self.interpolator.current());
         self.legacy_renderer.update_vfx(self.interpolator.current());
         self.loop_tick = next_tick;
     }
 
+    fn killed_target(&self, weapon: KillWeapon) -> bool {
+        self.battle.last_events().iter().any(|e|
+            matches!(e, SimEvent::Kill { owner: 0, victim: 1, weapon: w } if *w == weapon))
+    }
+
     fn phase_caption(&self) -> &'static str {
         let t = self.loop_tick;
+        let snap = self.interpolator.current();
+        let events = self.battle.last_events();
+        if snap.tanks().is_empty() {
+            return "重置场地";
+        }
+        let shots = |kind| snap.projectiles().iter().find(|p| p.owner == 0 && p.kind == kind);
+        let fired = |kind| events.iter().any(|e| matches!(e,
+            SimEvent::WeaponFired { owner: 0, weapon, .. } if *weapon == kind));
         match self.effect {
             ShowcaseEffect::DeathRay => {
-                if t < DEATH_RAY_PRE_FIRE_TICKS {
-                    "阶段A 直长走廊 · 待发静置(车头3格未充能)"
-                } else if t < DEATH_RAY_PRE_FIRE_TICKS + 15 {
-                    let bars = crate::render::tank::death_ray_charge_bars(
-                        self.interpolator.current(),
-                        0,
-                    );
-                    match bars {
-                        0 => "阶段A 直长走廊 · 按下开火(开始蓄力)",
-                        1 => "阶段A 直长走廊 · 车头第 1/3 条充能",
-                        2 => "阶段A 直长走廊 · 车头第 2/3 条充能",
-                        _ => "阶段A 直长走廊 · 车头第 3/3 条满格蓄力",
+                let b = t > DEATH_RAY_STRAIGHT_TICKS;
+                if b && self.killed_target(KillWeapon::DeathRay) {
+                    "阶段B 诱导拐弯 · 当拍弯折死光击毁靶车"
+                } else if b && !snap.tanks()[1].alive {
+                    "阶段B 诱导拐弯 · 靶车已毁"
+                } else if let Some(ray) = snap.death_rays().first() {
+                    if !ray.points.is_empty() {
+                        if b { "阶段B 诱导拐弯 · 光束展开" } else { "阶段A 直长走廊 · 穿墙光束" }
+                    } else {
+                        match crate::render::tank::death_ray_charge_bars(snap, 0) {
+                            0 => "开始蓄力 · 尚未亮格",
+                            1 => "车头第 1/3 条充能",
+                            2 => "车头第 2/3 条充能",
+                            _ => "车头第 3/3 条满格蓄力",
+                        }
                     }
-                } else if t <= DEATH_RAY_PRE_FIRE_TICKS + 45 {
-                    "阶段A 直长走廊 · 穿3道内墙喷发"
-                } else if t <= DEATH_RAY_STRAIGHT_TICKS {
-                    "阶段A 直长走廊 · 收束余韵"
-                } else if t < DEATH_RAY_STRAIGHT_TICKS + DEATH_RAY_PRE_FIRE_TICKS {
-                    "阶段B 诱导拐弯 · 待发静置(车头3格未充能)"
-                } else if t < DEATH_RAY_STRAIGHT_TICKS + DEATH_RAY_PRE_FIRE_TICKS + 15 {
-                    let bars = crate::render::tank::death_ray_charge_bars(
-                        self.interpolator.current(),
-                        0,
-                    );
-                    match bars {
-                        0 => "阶段B 诱导拐弯 · 按下开火(开始蓄力)",
-                        1 => "阶段B 诱导拐弯 · 车头第 1/3 条充能",
-                        2 => "阶段B 诱导拐弯 · 车头第 2/3 条充能",
-                        _ => "阶段B 诱导拐弯 · 车头第 3/3 条满格蓄力",
-                    }
-                } else if t <= DEATH_RAY_STRAIGHT_TICKS + DEATH_RAY_PRE_FIRE_TICKS + 45 {
-                    "阶段B 诱导拐弯 · 圆弧弯折穿墙击毁"
-                } else {
-                    "阶段B 诱导拐弯 · 收束与残骸定格"
-                }
+                } else if snap.tanks()[0].weapon == WeaponKind::DeathRay {
+                    if b { "阶段B 诱导拐弯 · 待发" } else { "阶段A 直长走廊 · 待发" }
+                } else { "光束结束" }
             }
             ShowcaseEffect::Shield => {
-                if t <= 27 {
-                    "阶段1 没挨打 · 展开至满尺寸 35u"
-                } else if t <= 44 {
-                    "阶段2 挨第1发 · 第1层剥离缩至 30u"
-                } else if t <= 63 {
-                    "阶段3 挨第2发 · 快速收缩坍塌归零"
-                } else {
-                    "阶段4 完全消失 · 静置等待下一轮循环"
+                match snap.equipment().iter().find_map(|e| match e {
+                    tank_core::EquipmentSnapshot::Shield { owner: 0, impacts_left, .. } => Some(*impacts_left),
+                    _ => None,
+                }) {
+                    Some(2) => "护盾展开 · 未挨打",
+                    Some(1) => "护盾已挨一发 · 第一层剥离",
+                    Some(_) => "护盾已挨两发 · 收缩归零",
+                    None => "护盾已消失",
                 }
             }
             ShowcaseEffect::WallSkid => {
-                if t <= 20 {
-                    "阶段1 平地直行 · 原版平地零灰尘(旧版误出尘)"
-                } else if t <= 72 {
-                    "阶段2 持续正面顶墙 + 下排斜擦墙 · 车尾地上浓烟与#4D4D4D深灰碎石持续喷涌"
-                } else {
-                    "阶段3 倒车顶外墙 · 车头反向喷烟与碎石"
-                }
+                if snap.tanks().iter().any(|t| t.skid_move_step.is_some_and(|s| s < 0.0)) {
+                    "倒车碰墙 · 反向烟尘与碎石"
+                } else if snap.tanks().iter().any(|t| t.skid_move_step.is_some()) {
+                    "当拍实际撞墙 · 车尾烟尘与碎石"
+                } else { "当拍未撞墙 · 不产生新的刮擦烟尘" }
             }
             ShowcaseEffect::Laser => {
-                if t < 25 {
-                    "阶段1 激光预瞄 · 100步30%随机虚线折角瞄准靶车"
-                } else if t <= 33 {
-                    "阶段2 实线激光发射 · 黑底彩芯折角命中靶车"
-                } else {
-                    "阶段3 尾端沿路径70点/帧收走 + 毁车黑烟与墙下残骸"
-                }
+                if self.killed_target(KillWeapon::Laser) { "当拍折射激光击毁靶车" }
+                else if !snap.lasers().is_empty() { "实线激光 · 黑底彩芯" }
+                else if !snap.aimers().is_empty() { "虚线激光预瞄" }
+                else if !snap.tanks()[1].alive { "靶车已毁 · 激光余韵" }
+                else { "激光收束" }
             }
             ShowcaseEffect::Frag => {
-                if t < 7 {
-                    "阶段1 破片炮待发"
-                } else if t < 27 {
-                    "阶段2 4帧炮管后坐恢复 + 纯黑母弹碰墙反弹"
-                } else if t <= 52 {
-                    "阶段3 二次按键引爆 · 40枚自旋飞片 + 10朵深炭黑烟 + 不封顶震屏"
+                let det = self.battle.last_events().iter().any(|e|
+                    matches!(e, SimEvent::Detonated { owner: 0, weapon: KillWeapon::Frag, .. }));
+                let airborne = self.interpolator.current().projectiles().iter().any(|p|
+                    p.kind == tank_core::ProjectileKind::FragBomb);
+                if t <= FRAG_FIRST_TICKS {
+                    if self.frag_airburst_this_tick {
+                        "阶段A 当拍二次开火 · 飞行中空爆"
+                    } else if airborne {
+                        "阶段A 母弹飞行 · 等待第二次开火"
+                    } else if self.battle.tanks()[0].weapon() == WeaponKind::Frag {
+                        "阶段A 破片炮待发"
+                    } else {
+                        "阶段A 空爆后续"
+                    }
+                } else if det && self.killed_target(KillWeapon::Frag) {
+                    "阶段B 当拍母弹直击靶车 · 碰爆"
+                } else if airborne {
+                    "阶段B 母弹飞行 · 不再按键"
+                } else if !self.battle.tanks()[1].is_alive() {
+                    "阶段B 靶车已毁"
                 } else {
-                    "阶段4 飞片嵌墙渐隐(-5%/帧) + 墙下1px黑边坦克残片"
+                    "阶段B 破片炮待发"
                 }
             }
             ShowcaseEffect::Gatling => {
-                if t < 9 {
-                    "阶段1 加特林待发"
-                } else if t <= 18 {
-                    "阶段2 电机预热10帧 · 按下瞬间枪管即开始连续旋转(未出弹)"
-                } else if t <= 78 {
-                    "阶段3 满速连射20发(每3帧1发±5.5°散射 · 零枪口橙星)"
-                } else if t <= 124 {
-                    "阶段4 松键电机减速停转 · 弹丸继续迷宫反弹"
-                } else {
-                    "阶段5 125帧寿终 · 每颗加特林小弹爆10朵2u细消散烟"
-                }
+                if fired(WeaponKind::Gatling) { "当拍加特林射击" }
+                else if shots(tank_core::ProjectileKind::Gatling).is_some() { "加特林弹丸在空中" }
+                else if snap.tanks()[0].gatling_spinning { "电机旋转 · 暂无在飞弹丸" }
+                else if snap.tanks()[0].weapon == WeaponKind::Gatling { "加特林待发" }
+                else { "加特林展示收尾" }
             }
             ShowcaseEffect::Homing => {
-                if t < 9 {
-                    "阶段1 追踪导弹在架(尖头弹体)"
-                } else if t <= 58 {
-                    "阶段2 发射15朵8u二维浓烟 + 切空弹架 + 前50帧未锁定喷纯灰烟"
-                } else if t <= 92 {
-                    "阶段3 第50帧锁定绿车 · 50%尾烟变目标底盘纯绿(#00FF00)拐弯追击"
-                } else {
-                    "阶段4 命中毁车(仅走destroyTank无多余导弹爆炸)"
-                }
+                if self.killed_target(KillWeapon::Homing) { "当拍追踪弹击毁靶车" }
+                else if let Some(p) = shots(tank_core::ProjectileKind::Homing) {
+                    if p.homing_active && p.homing_target == Some(1) {
+                        "追踪弹已锁定绿车 · 目标底盘色尾烟"
+                    } else { "导弹飞行 · 尚未锁定靶车" }
+                } else if !snap.tanks()[1].alive { "靶车已毁" }
+                else { "追踪导弹待发" }
             }
             ShowcaseEffect::Remote => {
-                if t < 9 {
-                    "阶段1 遥控导弹在架"
-                } else if t <= 55 {
-                    "阶段2 发射二维浓烟 + 车尾天线90°三波径向扇形追踪拐弯导弹"
-                } else {
-                    "阶段3 命中毁车 · 无线电扇波10帧收窄(-0.1rad/帧)并渐隐消失"
-                }
+                if self.killed_target(KillWeapon::RcMissile) { "当拍遥控弹击毁靶车" }
+                else if !snap.remote_signals().is_empty() { "遥控弹飞行 · 车尾天线扇波" }
+                else if !snap.tanks()[1].alive { "靶车已毁 · 扇波收尾" }
+                else { "遥控导弹待发" }
             }
             ShowcaseEffect::MineAndCrate => {
-                if t <= 22 {
-                    "阶段1 木箱过冲落地(20朵地板尘·零彩雾) + 车尾布雷滑停(10朵尘)"
-                } else if t <= 42 {
-                    "阶段2 地雷切红绿闪灯并按-10%/帧潜伏至0%完全隐形(无彩色预警圈)"
-                } else if t <= 66 {
-                    "阶段3 绿车驶近触发感应 · 地雷按+10%/帧重新显形闪灯"
-                } else {
-                    "阶段4 驶离后6帧倒计时引爆 · 40枚飞片 + 10朵黑烟 + 封顶8震屏"
-                }
+                if events.iter().any(|e| matches!(e, SimEvent::Detonated { weapon: KillWeapon::Mine, .. })) {
+                    "当拍地雷引爆 · 破片与黑烟"
+                } else if events.iter().any(|e| matches!(e, SimEvent::CrateLanded { .. })) {
+                    "当拍木箱落地 · 扬尘"
+                } else if let Some(m) = snap.mines().first() {
+                    if m.detonation_left.is_some() { "地雷已进入引爆倒数" }
+                    else if m.opacity == 0.0 { "地雷完全潜伏" }
+                    else if m.armed { "地雷感应中" }
+                    else if m.settled { "地雷已停稳 · 等待感应" }
+                    else { "地雷滑行中" }
+                } else if shots(tank_core::ProjectileKind::Fragment).is_some() { "地雷破片在场" }
+                else if snap.crates().iter().any(|c| !c.landed) { "木箱原地弹出" }
+                else { "地雷与木箱 · 场地静置" }
             }
             ShowcaseEffect::ElToro => {
-                if t <= 10 {
-                    "阶段1 蛮牛双角待发"
-                } else if t <= 20 {
-                    "阶段2 10帧蓄力 · 前5帧双侧鼻孔交错喷15粒4u灰气(压在车身下)"
-                } else if t <= 36 {
-                    "阶段3 双倍速冲刺 · 4帧底盘纯红四边形拖带 + 牛角弹反黑弹喷10颗红点 + 撞墙尾烟震屏"
+                let tank = &self.interpolator.current().tanks()[0];
+                if t <= TORO_FIRST_TICKS {
+                    if !tank.toro_hits.is_empty() {
+                        "阶段A 当拍车头迎面弹反 · 触点喷十颗底盘色圆点"
+                    } else {
+                        "阶段A 迎面来弹演示"
+                    }
+                } else if tank.toro_wall_crash {
+                    "阶段B 当拍撞墙震屏 · 存活切回普通炮"
+                } else if self.battle.tanks()[0].equipment().is_none() && tank.alive {
+                    "阶段B 撞墙余韵 · 普通炮"
+                } else if self.interpolator.current().toro_trails().is_empty() {
+                    "阶段B 无来弹 · 双角待发或蓄力"
                 } else {
-                    "阶段4 撞墙结束切回普通炮 · 余烟与反弹弹丸继续飞行"
+                    "阶段B 无来弹 · 蛮牛向墙冲锋"
                 }
             }
         }
@@ -904,11 +924,11 @@ impl VfxShowcase {
             self.alpha(),
             self.phase_caption(),
             if self.split_compare {
-                "同屏对比：左 旧桌面端(2af1767) | 右 原版Flash"
+                "同屏对比：左 旧桌面端(2af1767) | 右 当前原版 Flash 风格复刻"
             } else if self.style == DeathRayRenderStyle::Desktop2af1767 {
                 "当前全屏：旧桌面端画法 (main@2af1767)"
             } else {
-                "当前全屏：原版 Flash 默认画法"
+                "当前全屏：当前原版 Flash 风格复刻"
             }
         );
         painter.draw_text(
@@ -977,7 +997,7 @@ fn draw_panel_badge(painter: &mut dyn Painter, x: f32, y: f32, text: &str, bg_rg
     );
 }
 
-fn build_stage_battle(effect: ShowcaseEffect, curved_death_ray_subphase: bool) -> Battle {
+fn build_stage_battle(effect: ShowcaseEffect, second_phase: bool) -> Battle {
     let settings = BattleSettings {
         max_bullets: 8,
         use_smooth_collision: true,
@@ -1004,8 +1024,8 @@ fn build_stage_battle(effect: ShowcaseEffect, curved_death_ray_subphase: bool) -
             let maze = Maze::from_passages(9, 4, &passages).expect("death_ray showcase maze");
             let s = maze.scale();
             let p0 = TankPose::new(Point::new(1.42 * s, 1.50 * s), 90.0);
-            let p1 = if curved_death_ray_subphase {
-                TankPose::new(Point::new(7.50 * s, 3.50 * s), 270.0)
+            let p1 = if second_phase {
+                TankPose::new(Point::new(7.50 * s, 2.50 * s), 270.0)
             } else {
                 TankPose::new(Point::new(0.50 * s, 3.50 * s), 90.0)
             };
@@ -1089,7 +1109,11 @@ fn build_stage_battle(effect: ShowcaseEffect, curved_death_ray_subphase: bool) -
             let s = maze.scale();
             let spawns = [
                 TankPose::new(Point::new(1.40 * s, 0.50 * s), 100.0),
-                TankPose::new(Point::new(3.55 * s, 0.72 * s), 270.0),
+                if second_phase {
+                    TankPose::new(Point::new(3.55 * s, 0.72 * s), 270.0)
+                } else {
+                    TankPose::new(Point::new(4.35 * s, 1.45 * s), 270.0)
+                },
             ];
             let mut battle =
                 Battle::new_with_options(maze, settings, &spawns).expect("frag showcase battle");
@@ -1201,7 +1225,11 @@ fn build_stage_battle(effect: ShowcaseEffect, curved_death_ray_subphase: bool) -
             let s = maze.scale();
             let spawns = [
                 TankPose::new(Point::new(2.75 * s, 0.50 * s), 90.0),
-                TankPose::new(Point::new(4.55 * s, 1.42 * s), 312.0),
+                if second_phase {
+                    TankPose::new(Point::new(4.55 * s, 1.42 * s), 270.0)
+                } else {
+                    TankPose::new(Point::new(4.40 * s, 0.50 * s), 270.0)
+                },
             ];
             let mut battle = Battle::new_with_options(maze, settings, &spawns)
                 .expect("el_toro showcase battle");
@@ -1264,7 +1292,7 @@ fn stage_inputs_for_tick(effect: ShowcaseEffect, loop_tick: u32) -> Vec<TankInpu
             vec![p0, idle]
         }
         ShowcaseEffect::Frag => {
-            let p0 = if loop_tick == 7 || loop_tick == 27 {
+            let p0 = if loop_tick == 7 || loop_tick == 17 || loop_tick == FRAG_FIRST_TICKS + 7 {
                 fire
             } else {
                 idle
@@ -1309,8 +1337,8 @@ fn stage_inputs_for_tick(effect: ShowcaseEffect, loop_tick: u32) -> Vec<TankInpu
             vec![p0, p1]
         }
         ShowcaseEffect::ElToro => {
-            let p0 = if loop_tick == 11 { fire } else { idle };
-            let p1 = if loop_tick == 17 || loop_tick == 19 {
+            let p0 = if loop_tick == TORO_FIRST_TICKS + 7 { fire } else { idle };
+            let p1 = if loop_tick == 6 {
                 fire
             } else {
                 idle
@@ -1418,6 +1446,88 @@ mod tests {
             (cy1 - cy0).abs() > 12.0,
             "Phase B must curve across inner walls toward offset target (cy0={cy0}, cy1={cy1})"
         );
+    }
+
+    #[test]
+    fn three_stages_show_actual_events_not_predicted_captions() {
+        let mut show = VfxShowcase::new(None);
+        let mut bent_kill = None;
+        for _ in 1..DEATH_RAY_TOTAL_TICKS {
+            show.step_single_tick();
+            if show.killed_target(KillWeapon::DeathRay) {
+                assert!(show.loop_tick > DEATH_RAY_STRAIGHT_TICKS);
+                let beam = &show.interpolator.current().death_rays()[0].points;
+                let (a, b, c) = (beam[0], beam[beam.len()/2], beam[beam.len()-1]);
+                // A diagonal straight line must not satisfy the bending test.
+                let cross = (b.x-a.x)*(c.y-a.y) - (b.y-a.y)*(c.x-a.x);
+                assert!(cross.abs() > 1.0);
+                assert!(show.phase_caption().contains("当拍弯折死光击毁"));
+                bent_kill = Some(show.loop_tick);
+            }
+        }
+        assert!(bent_kill.is_some(), "curved ray must really kill its target");
+        show.set_effect(ShowcaseEffect::Frag);
+        let (mut air, mut contact) = (None, None);
+        for _ in 1..FRAG_TOTAL_TICKS {
+            let previously_flying = show.interpolator.current().projectiles().iter().find(|p|
+                p.owner == 0 && p.kind == ProjectileKind::FragBomb).map(|p| p.position);
+            show.step_single_tick();
+            let t = show.loop_tick;
+            let det_pos = show.battle.last_events().iter().find_map(|e| match e {
+                SimEvent::Detonated { owner: 0, weapon: KillWeapon::Frag, position } => Some(*position),
+                _ => None,
+            });
+            if let Some(pos) = det_pos {
+                let keys = stage_inputs_for_tick(show.effect, t);
+                if t <= FRAG_FIRST_TICKS {
+                    assert!(keys[0].fire && !stage_inputs_for_tick(show.effect, t-1)[0].fire);
+                    assert_eq!(Some(pos), previously_flying);
+                    assert!(show.battle.tanks()[1].is_alive());
+                    assert!(show.phase_caption().contains("当拍二次开火"));
+                    assert!(air.replace(t).is_none());
+                } else {
+                    assert!(!keys[0].fire && previously_flying.is_some());
+                    assert!(show.killed_target(KillWeapon::Frag));
+                    assert!(show.phase_caption().contains("当拍母弹直击"));
+                    assert!(contact.replace(t).is_none());
+                }
+            }
+        }
+        assert!(air.is_some() && contact.is_some());
+        show.set_effect(ShowcaseEffect::ElToro);
+        let (mut reflect, mut crash) = (None, None);
+        for _ in 1..EL_TORO_TOTAL_TICKS {
+            show.step_single_tick();
+            let snap = show.interpolator.current();
+            let bull = &snap.tanks()[0];
+            if !bull.toro_hits.is_empty() {
+                assert!(show.loop_tick <= TORO_FIRST_TICKS && bull.alive);
+                assert_eq!(bull.toro_hits.len(), 1);
+                let (pt, vel) = bull.toro_hits[0];
+                assert!(pt.x > bull.pose.position.x && vel.x > 0.0);
+                assert!(show.phase_caption().contains("当拍车头迎面弹反"));
+                // Restoring the canonical archive cannot restore these visual-only markers.
+                let bytes = show.battle.to_state_bytes();
+                let restored = Battle::from_state_bytes(&bytes).unwrap();
+                assert_eq!(bytes, restored.to_state_bytes());
+                assert_eq!(show.battle.state_checksum(), restored.state_checksum());
+                assert!(restored.snapshot().tanks()[0].toro_hits.is_empty());
+                reflect = Some(show.loop_tick);
+            }
+            if show.loop_tick > TORO_FIRST_TICKS {
+                assert!(snap.bullets().is_empty());
+            }
+            if bull.toro_wall_crash {
+                assert!(show.loop_tick > TORO_FIRST_TICKS && bull.alive);
+                assert_eq!(bull.weapon, WeaponKind::Bullet);
+                assert!(show.battle.tanks()[0].equipment().is_none());
+                assert!(show.phase_caption().contains("当拍撞墙震屏"));
+                assert_ne!(show.renderer.vfx().screen_offset(8.0), (0.0, 0.0));
+                assert!(crash.replace(show.loop_tick).is_none());
+            }
+        }
+        assert!(reflect.is_some() && crash.is_some(), "reflection {reflect:?} crash {crash:?}");
+        eprintln!("stage ticks: curved kill {bent_kill:?}, manual airburst {air:?}, contact {contact:?}, deflection {reflect:?}, wall crash {crash:?}");
     }
 
     #[test]

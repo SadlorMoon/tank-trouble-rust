@@ -8,7 +8,9 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tank_ai::{LaikaBot, WorldThreats};
-use tank_arena::{build_tick_observation, SubprocessBot, TickObservation};
+use tank_arena::{
+    build_tick_observation_with_team_msgs, SubprocessBot, TeamMessageObs, TickObservation,
+};
 use tank_core::{
     Battle, CrateSettings, Hit, MazeOptions, Point, RenderSnapshot, RoundPhase, RoundRecorder,
     SimEvent, TankInput, BRAWL_CRATE_INTERVAL_TICKS, MAX_TANKS,
@@ -74,6 +76,38 @@ pub(crate) enum RoomCommand {
     },
 }
 
+// One counter, not an unbounded packet queue. Directions and aim never enter this queue.
+#[derive(Clone, Copy, Debug, Default)]
+struct HumanFireEdges {
+    presses: u8,
+    emitted_down: bool,
+}
+
+impl HumanFireEdges {
+    const MAX_PRESSES: u8 = 8;
+
+    fn note_input(&mut self, old: u8, new: u8) {
+        if old & 16 == 0 && new & 16 != 0 {
+            self.presses = (self.presses + 1).min(Self::MAX_PRESSES);
+        }
+    }
+
+    fn sample(&mut self, latest: u8) -> u8 {
+        let fire = if self.presses != 0 {
+            if self.emitted_down {
+                false // distinct presses always have a release between them
+            } else {
+                self.presses -= 1;
+                true
+            }
+        } else {
+            latest & 16 != 0
+        };
+        self.emitted_down = fire;
+        (latest & 15) | if fire { 16 } else { 0 }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct SeatState {
     slot: u8,
@@ -85,6 +119,7 @@ struct SeatState {
     client_id: Option<u32>,
     reconnect_token: Option<u64>,
     latest_input: u8,
+    fire_edges: HumanFireEdges,
     latest_mouse_aim: Option<MouseAimInput>,
     pending_say: Option<String>,
     bot_kind: Option<u8>,
@@ -103,6 +138,7 @@ impl SeatState {
             client_id: None,
             reconnect_token: None,
             latest_input: 0,
+            fire_edges: HumanFireEdges::default(),
             latest_mouse_aim: None,
             pending_say: None,
             bot_kind: None,
@@ -119,6 +155,7 @@ impl SeatState {
         self.client_id = None;
         self.reconnect_token = None;
         self.latest_input = 0;
+        self.fire_edges = HumanFireEdges::default();
         self.latest_mouse_aim = None;
         self.pending_say = None;
         self.bot_kind = None;
@@ -159,7 +196,10 @@ enum BotWorkerMsg {
 /// execute concurrently within one shared tick deadline without blocking Tokio worker threads.
 struct AsyncServerBot {
     req_tx: Option<std_mpsc::SyncSender<BotWorkerMsg>>,
-    resp_rx: mpsc::UnboundedReceiver<(u64, TankInput)>,
+    resp_rx: mpsc::UnboundedReceiver<(u64, TankInput, Option<String>)>,
+    inbox: Vec<TeamMessageObs>,
+    pending_reply_say: Option<String>,
+    discard_inflight_say: bool,
     last_input: TankInput,
     in_flight_tick: Option<u64>,
     dead: bool,
@@ -168,18 +208,18 @@ struct AsyncServerBot {
 impl AsyncServerBot {
     fn new(slot: usize, mut sub: SubprocessBot) -> Self {
         let (req_tx, req_rx) = std_mpsc::sync_channel::<BotWorkerMsg>(1);
-        let (resp_tx, resp_rx) = mpsc::unbounded_channel::<(u64, TankInput)>();
+        let (resp_tx, resp_rx) = mpsc::unbounded_channel::<(u64, TankInput, Option<String>)>();
         let _ = thread::Builder::new()
             .name(format!("tank-bot-{slot}"))
             .spawn(move || {
                 while let Ok(msg) = req_rx.recv() {
                     match msg {
                         BotWorkerMsg::Step { tick, obs } => {
-                            let inp = sub.step(&obs);
+                            let outcome = sub.step_outcome(&obs);
                             if !sub.is_alive() {
                                 break;
                             }
-                            if resp_tx.send((tick, inp)).is_err() {
+                            if resp_tx.send((tick, outcome.input, outcome.say)).is_err() {
                                 break;
                             }
                         }
@@ -193,6 +233,9 @@ impl AsyncServerBot {
         Self {
             req_tx: Some(req_tx),
             resp_rx,
+            inbox: Vec::new(),
+            pending_reply_say: None,
+            discard_inflight_say: false,
             last_input: TankInput::default(),
             in_flight_tick: None,
             dead: false,
@@ -203,15 +246,27 @@ impl AsyncServerBot {
         self.dead
     }
 
+    fn reset_comms(&mut self) {
+        self.inbox.clear();
+        self.pending_reply_say = None;
+        self.discard_inflight_say = self.in_flight_tick.is_some();
+    }
+
+    fn accept_reply(&mut self, tick: u64, inp: TankInput, say: Option<String>) {
+        if self.in_flight_tick == Some(tick) {
+            self.in_flight_tick = None;
+            self.last_input = inp;
+            if !self.discard_inflight_say && say.is_some() {
+                self.pending_reply_say = say;
+            }
+            self.discard_inflight_say = false;
+        }
+    }
+
     fn drain_late_replies(&mut self) {
         loop {
             match self.resp_rx.try_recv() {
-                Ok((tick, inp)) => {
-                    self.last_input = inp;
-                    if self.in_flight_tick == Some(tick) {
-                        self.in_flight_tick = None;
-                    }
-                }
+                Ok((tick, inp, say)) => self.accept_reply(tick, inp, say),
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     self.dead = true;
@@ -257,10 +312,9 @@ impl AsyncServerBot {
         }
         loop {
             match time::timeout_at(deadline, self.resp_rx.recv()).await {
-                Ok(Some((tick, inp))) => {
-                    self.last_input = inp;
+                Ok(Some((tick, inp, say))) => {
+                    self.accept_reply(tick, inp, say);
                     if tick == target_tick {
-                        self.in_flight_tick = None;
                         return inp;
                     }
                 }
@@ -479,6 +533,7 @@ impl Room {
             client_id: Some(1),
             reconnect_token: Some(1),
             latest_input: 0,
+            fire_edges: HumanFireEdges::default(),
             latest_mouse_aim: None,
             pending_say: None,
             bot_kind: None,
@@ -495,6 +550,7 @@ impl Room {
                 client_id: None,
                 reconnect_token: None,
                 latest_input: 0,
+                fire_edges: HumanFireEdges::default(),
                 latest_mouse_aim: None,
                 pending_say: None,
                 bot_kind: Some(0),
@@ -508,6 +564,9 @@ impl Room {
     /// Headless helper: set the latest 1-byte input for a human slot.
     pub fn set_slot_input(&mut self, slot: usize, input_byte: u8) {
         if let Some(seat) = self.seats.get_mut(slot) {
+            if seat.role == SeatRole::Human {
+                seat.fire_edges.note_input(seat.latest_input, input_byte);
+            }
             seat.latest_input = input_byte & 0x1F;
         }
     }
@@ -544,6 +603,7 @@ impl Room {
                         seat.connected = false;
                         seat.client_id = None;
                         seat.latest_input = 0;
+                        seat.fire_edges = HumanFireEdges::default();
                         seat.latest_mouse_aim = None;
                         seat.pending_say = None;
                     } else {
@@ -857,6 +917,7 @@ impl Room {
                 seat.client_id = Some(client_id);
                 seat.reconnect_token = Some(fallback_token);
                 seat.latest_input = 0;
+                seat.fire_edges = HumanFireEdges::default();
                 seat.latest_mouse_aim = None;
                 seat.pending_say = None;
                 seat.bot_kind = None;
@@ -961,6 +1022,19 @@ impl Room {
                 }
                 self.handle_host_action(client_id, action);
             }
+            ClientMsg::ResetHumanInput { .. } => {
+                if let Some(seat) = self
+                    .clients
+                    .get(&client_id)
+                    .and_then(|c| c.slot)
+                    .and_then(|slot| self.seats.get_mut(usize::from(slot)))
+                    .filter(|seat| seat.role == SeatRole::Human)
+                {
+                    seat.latest_input = 0;
+                    seat.fire_edges = HumanFireEdges::default();
+                    seat.latest_mouse_aim = None;
+                }
+            }
             ClientMsg::InputTick {
                 tick,
                 input_byte,
@@ -968,8 +1042,13 @@ impl Room {
             } => {
                 if let Some(slot) = self.clients.get(&client_id).and_then(|c| c.slot) {
                     if let Some(seat) = self.seats.get_mut(slot as usize) {
+                        if seat.role == SeatRole::Human {
+                            seat.fire_edges.note_input(seat.latest_input, input_byte);
+                            seat.latest_mouse_aim = mouse_aim;
+                        } else {
+                            seat.latest_mouse_aim = None;
+                        }
                         seat.latest_input = input_byte & 0x1F;
-                        seat.latest_mouse_aim = mouse_aim;
                         if let Some(clean) = say.as_deref().and_then(tank_core::sanitize_team_msg) {
                             seat.pending_say = Some(clean);
                         }
@@ -1239,6 +1318,11 @@ impl Room {
                 );
                 active.last_say_tick = [None; MAX_TANKS];
                 active.last_step_team_msgs.clear();
+                for bot in active.server_bots.iter_mut().flatten() {
+                    if let ServerBot::Subprocess(sub) = bot {
+                        sub.reset_comms();
+                    }
+                }
                 active.round_kills.clear();
                 let tick = active.battle.tick();
                 active.round_start_tick = tick;
@@ -1381,6 +1465,7 @@ impl Room {
         seat.client_id = None;
         seat.reconnect_token = None;
         seat.latest_input = 0;
+        seat.fire_edges = HumanFireEdges::default();
         seat.bot_kind = Some(0);
         true
     }
@@ -1420,6 +1505,7 @@ impl Room {
         seat.client_id = None;
         seat.reconnect_token = None;
         seat.latest_input = 0;
+        seat.fire_edges = HumanFireEdges::default();
         seat.bot_kind = Some(entry.kind);
         true
     }
@@ -1538,6 +1624,7 @@ impl Room {
         for slot in 0..tank_count {
             let seat = &mut self.seats[slot];
             seat.latest_input = 0;
+            seat.fire_edges = HumanFireEdges::default();
             seat.latest_mouse_aim = None;
             seat.pending_say = None;
             seat_names.push(seat.name.clone());
@@ -1642,17 +1729,37 @@ impl Room {
             }
             if let Some(ServerBot::Subprocess(sub)) = active.server_bots[slot].as_mut() {
                 let is_alive = active.snapshot.tanks().get(slot).is_some_and(|t| t.alive);
+                sub.drain_late_replies();
                 if is_alive {
-                    let obs = build_tick_observation(
+                    // Retain messages across an occasional overdue worker. Never hand the process
+                    // unfiltered room traffic (including an echo of its own message).
+                    let team = active.battle.team_of(slot);
+                    for (sent_team, msg) in &active.last_step_team_msgs {
+                        if Some(*sent_team) == team
+                            && usize::from(msg.from) != slot
+                            && sub.inbox.len() < 64
+                        {
+                            sub.inbox.push(TeamMessageObs {
+                                from: usize::from(msg.from),
+                                tick: msg.tick,
+                                text: msg.text.clone(),
+                            });
+                        }
+                    }
+                    if sub.in_flight_tick.is_some() || sub.dead {
+                        continue;
+                    }
+                    let obs = build_tick_observation_with_team_msgs(
                         &active.battle,
                         &active.snapshot,
                         slot,
                         Some(round_num),
                         max_bullets,
+                        std::mem::take(&mut sub.inbox),
                     );
                     dispatched_slots[slot] = sub.dispatch(current_tick, obs);
                 } else {
-                    sub.drain_late_replies();
+                    sub.reset_comms();
                 }
             }
         }
@@ -1668,7 +1775,7 @@ impl Room {
 
         // Phase 2: Compute Rust Laika bots & human inputs while Python worker threads are running.
         for slot in 0..tank_count {
-            let seat = &self.seats[slot];
+            let seat = &mut self.seats[slot];
             match active.server_bots[slot].as_mut() {
                 Some(ServerBot::Laika(bot)) => {
                     let vis = visible_snapshot
@@ -1692,10 +1799,18 @@ impl Room {
                     active.mouse_aims_buf[slot] = None;
                 }
                 None if seat.connected => {
-                    let byte = seat.latest_input & 0x1F;
+                    let byte = if seat.role == SeatRole::Human {
+                        seat.fire_edges.sample(seat.latest_input)
+                    } else {
+                        seat.latest_input & 0x1F
+                    };
                     active.inputs_buf[slot] = decode_input_byte(byte);
                     active.input_bytes_buf[slot] = byte;
-                    active.mouse_aims_buf[slot] = seat.latest_mouse_aim;
+                    active.mouse_aims_buf[slot] = if seat.role == SeatRole::Human {
+                        seat.latest_mouse_aim
+                    } else {
+                        None
+                    };
                 }
                 None => {
                     active.inputs_buf[slot] = TankInput::default();
@@ -1722,6 +1837,9 @@ impl Room {
                 } else {
                     TankInput::default()
                 };
+                if let Some(say) = sub.pending_reply_say.take().filter(|_| is_alive) {
+                    self.seats[slot].pending_say = tank_core::sanitize_team_msg(&say);
+                }
                 active.inputs_buf[slot] = inp;
                 active.input_bytes_buf[slot] = encode_input_byte(inp);
             }
@@ -1750,6 +1868,9 @@ impl Room {
                 } else {
                     sub.last_input
                 };
+                if let Some(say) = sub.pending_reply_say.take().filter(|_| is_alive) {
+                    self.seats[slot].pending_say = tank_core::sanitize_team_msg(&say);
+                }
                 active.inputs_buf[slot] = inp;
                 active.input_bytes_buf[slot] = encode_input_byte(inp);
             }
@@ -1920,6 +2041,11 @@ impl Room {
         if round_changed {
             active.last_say_tick = [None; MAX_TANKS];
             active.last_step_team_msgs.clear();
+            for bot in active.server_bots.iter_mut().flatten() {
+                if let ServerBot::Subprocess(sub) = bot {
+                    sub.reset_comms();
+                }
+            }
             active.recorder = RoundRecorder::start(
                 &active.battle,
                 active.seed,
@@ -2197,6 +2323,35 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
+    fn t611_fire_edges_bound_and_disconnect_clear_reserved_seat() {
+        let mut room = Room::new("fire-reserved".to_owned(), 25);
+        let (tx, _rx) = mpsc::channel(32);
+        room.handle_join(7, "pilot".into(), SeatRole::Human, None, 777, tx);
+        room.handle_client_message(
+            7,
+            ClientMsg::HostCommand(HostAction::StartMatch { seed: Some(4399) }),
+        );
+        for _ in 0..1000 {
+            room.set_slot_input(0, 16);
+            room.set_slot_input(0, 0);
+        }
+        assert_eq!(
+            room.seats[0].fire_edges.presses,
+            HumanFireEdges::MAX_PRESSES
+        );
+        // Already released on the wire, but still has a full backlog at disconnect.
+        room.handle_disconnect(7);
+        assert_eq!(room.seats[0].fire_edges.presses, 0);
+        let (retx, _rerx) = mpsc::channel(32);
+        room.handle_join(8, "pilot".into(), SeatRole::Human, Some(777), 888, retx);
+        for _ in 0..=HumanFireEdges::MAX_PRESSES {
+            let (frame, _, _) =
+                tank_net::decode_server_msg_ext(&room.step_headless_tick().unwrap()).unwrap();
+            assert!(matches!(frame, ServerMsg::TickBroadcast(f) if f.inputs[0] == 0));
+        }
+    }
+
+    #[test]
     fn slow_client_with_full_outbound_queue_is_evicted_while_preserving_match_seat() {
         let mut room = Room::new("slow-test".to_string(), 25);
         // Tiny outbound queue (capacity 1) to simulate a backed-up slow client.
@@ -2280,10 +2435,13 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn async_bot_collect_until_yields_without_blocking_tokio_worker() {
         let (_req_tx, _req_rx) = std_mpsc::sync_channel::<BotWorkerMsg>(1);
-        let (resp_tx, resp_rx) = mpsc::unbounded_channel::<(u64, TankInput)>();
+        let (resp_tx, resp_rx) = mpsc::unbounded_channel::<(u64, TankInput, Option<String>)>();
         let mut bot = AsyncServerBot {
             req_tx: Some(_req_tx),
             resp_rx,
+            inbox: Vec::new(),
+            pending_reply_say: None,
+            discard_inflight_say: false,
             last_input: TankInput::default(),
             in_flight_tick: Some(7),
             dead: false,
@@ -2302,7 +2460,7 @@ mod tests {
         tokio::spawn(async move {
             time::sleep(Duration::from_millis(5)).await;
             flag.store(true, Ordering::SeqCst);
-            let _ = resp_tx.send((7, expected));
+            let _ = resp_tx.send((7, expected, None));
         });
 
         let got = bot

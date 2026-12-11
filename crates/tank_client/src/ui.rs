@@ -100,8 +100,8 @@ pub enum HostCommand {
     WsDisconnect,
     CopyText(String),
     OpenReplayFilePicker,
-    DownloadReplay { filename: String, bytes: Vec<u8> },
-    UploadAutoReplay { tag: String, bytes: Vec<u8> },
+    DownloadReplay { filename: String, bytes: std::sync::Arc<[u8]> },
+    UploadAutoReplay { tag: String, bytes: std::sync::Arc<[u8]> },
     FetchReplayUrl { url: String, title: String },
     RefreshServerCatalogs,
     SelectSkinPack { id: String, base_url: String },
@@ -201,7 +201,7 @@ struct MemoryReplayEntry {
     title: String,
     subtitle: String,
     filename: String,
-    bytes: Vec<u8>,
+    bytes: std::sync::Arc<[u8]>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -327,6 +327,7 @@ enum UiHit {
 }
 
 struct RailGeometry {
+    compact: bool,
     scale: f32,
     panel_css: UiRect,
     buttons_css: [(RailButton, UiRect); 9],
@@ -367,6 +368,7 @@ impl RailGeometry {
         });
 
         Self {
+            compact: false,
             scale,
             panel_css: UiRect::new(panel_x, panel_y, panel_w, panel_h),
             buttons_css,
@@ -378,7 +380,25 @@ impl RailGeometry {
         Self::compute_ext(viewport, SafeAreaInsets::default(), 1.0)
     }
 
+    /// Collapse only if the actual right edge of this maze reaches the rail.
+    /// In compact mode panel_css is the sole input rectangle, not an invisible 9-button rail.
+    fn fit_battle(&mut self, viewport: Viewport, safe: SafeAreaInsets, snapshot: &RenderSnapshot) {
+        let (right, bottom) = crate::render::arena_css_edges(snapshot, viewport);
+        if self.panel_css.x >= right + 2.0 {
+            return;
+        }
+        self.compact = true;
+        let h = (30.0 * self.scale).max(20.0);
+        let w = (90.0 * self.scale).max(56.0);
+        let x = (viewport.css_width - safe.right - w - 4.0).max(0.0);
+        let y = (viewport.css_height - safe.bottom - h - 4.0).max(bottom + 2.0);
+        self.panel_css = UiRect::new(x, y, w, h.min((viewport.css_height - y).max(0.0)));
+    }
+
     fn hit_test(&self, css_x: f32, css_y: f32) -> Option<RailButton> {
+        if self.compact {
+            return self.panel_css.contains(css_x, css_y).then_some(RailButton::ToggleMenu);
+        }
         if !self.panel_css.contains(css_x, css_y) {
             return None;
         }
@@ -717,6 +737,8 @@ pub struct ClientApp {
     online_input_accum_ms: f64,
     online_round_start_tick: u64,
     online_recorded_replays: Vec<MemoryReplayEntry>,
+    #[cfg(test)]
+    replay_payload_reads: std::cell::Cell<usize>,
     last_net_error_shown: String,
 
     replay_player: Option<ReplayPlayer>,
@@ -797,6 +819,8 @@ impl ClientApp {
             online_input_accum_ms: 0.0,
             online_round_start_tick: 0,
             online_recorded_replays: Vec::new(),
+            #[cfg(test)]
+            replay_payload_reads: Default::default(),
             last_net_error_shown: String::new(),
 
             replay_player: None,
@@ -2058,11 +2082,21 @@ impl ClientApp {
         true
     }
 
-    pub fn on_pointer_move(&mut self, css_x: f32, css_y: f32, inside: bool, viewport: Viewport) {
+    pub fn on_pointer_move(&mut self, x: f32, y: f32, inside: bool, viewport: Viewport) {
+        self.touch.on_physical_mouse_activity();
+        self.pointer_move_inner(x,y,inside,viewport,true);
+    }
+
+    /// Touch fallback may operate UI without moving the desktop cursor or stealing aim.
+    pub fn on_touch_ui_move(&mut self, x:f32, y:f32, inside:bool, vp:Viewport) {
+        self.pointer_move_inner(x,y,inside,vp,false);
+    }
+
+    fn pointer_move_inner(&mut self, css_x:f32, css_y:f32, inside:bool, viewport:Viewport, hardware_mouse:bool) {
         self.last_viewport = viewport;
         self.pointer_css = (css_x, css_y);
         self.pointer_inside = inside;
-        self.session.mouse_mut().on_pointer_move(css_x, css_y, inside);
+        if hardware_mouse { self.session.mouse_mut().on_pointer_move(css_x, css_y, inside); }
 
         if self.touch.editor_open() {
             let _ = self.touch.on_pointer_move(-1, css_x, css_y, false, viewport);
@@ -2070,7 +2104,7 @@ impl ClientApp {
             return;
         }
 
-        if !self.coarse_pointer_device && inside {
+        if hardware_mouse && !self.coarse_pointer_device && inside {
             self.touch.on_keyboard_or_mouse_activity();
         }
 
@@ -2088,11 +2122,20 @@ impl ClientApp {
         self.refresh_hover();
     }
 
-    pub fn on_pointer_down(&mut self, css_x: f32, css_y: f32, button: i16, viewport: Viewport) {
+    pub fn on_pointer_down(&mut self, x:f32, y:f32, button:i16, vp:Viewport) {
+        self.touch.on_physical_mouse_activity();
+        self.pointer_down_inner(x,y,button,vp,true);
+    }
+
+    pub fn on_touch_ui_down(&mut self,x:f32,y:f32,vp:Viewport) {
+        self.pointer_down_inner(x,y,0,vp,false);
+    }
+
+    fn pointer_down_inner(&mut self, css_x:f32, css_y:f32, button:i16, viewport:Viewport, hardware_mouse:bool) {
         self.last_viewport = viewport;
         self.pointer_css = (css_x, css_y);
         self.pointer_inside = true;
-        self.session.mouse_mut().on_pointer_move(css_x, css_y, true);
+        if hardware_mouse { self.session.mouse_mut().on_pointer_move(css_x, css_y, true); }
 
         if button != 0 {
             self.refresh_hover();
@@ -2183,18 +2226,20 @@ impl ClientApp {
         }
 
         // 6. Battlefield mouse fire.
-        self.session.mouse_mut().on_mouse_down(css_x, css_y);
+        if hardware_mouse { self.session.mouse_mut().on_mouse_down(css_x, css_y); }
         self.refresh_hover();
     }
 
-    pub fn on_pointer_up(&mut self, button: i16) {
+    pub fn on_pointer_up(&mut self, button:i16) { self.pointer_up_inner(button,true); }
+    pub fn on_touch_ui_up(&mut self) { self.pointer_up_inner(0,false); }
+    fn pointer_up_inner(&mut self, button:i16, hardware_mouse:bool) {
         if button == 0 {
             if self.mouse_editor_dragging {
                 self.mouse_editor_dragging = false;
                 let _ = self.touch.on_pointer_up(-1);
             }
             self.replay_dragging_timeline = false;
-            self.session.mouse_mut().on_mouse_up();
+            if hardware_mouse { self.session.mouse_mut().on_mouse_up(); }
         }
     }
 
@@ -2345,7 +2390,12 @@ impl ClientApp {
         } else {
             1.0
         };
-        RailGeometry::compute_ext(viewport, self.touch.safe_area(), user_scale)
+        let safe = self.touch.safe_area();
+        let mut rail = RailGeometry::compute_ext(viewport, safe, user_scale);
+        if !self.menu_open {
+            rail.fit_battle(viewport, safe, self.active_snapshot());
+        }
+        rail
     }
 
     fn modal_geom(&self, viewport: Viewport) -> ModalGeometry {
@@ -2391,15 +2441,16 @@ impl ClientApp {
             if self.online_recorded_replays.len() >= MAX_ONLINE_MEMORY_REPLAYS {
                 self.online_recorded_replays.remove(0);
             }
+            let bytes: std::sync::Arc<[u8]> = done.bytes.into();
             self.online_recorded_replays.push(MemoryReplayEntry {
                 title,
                 subtitle,
                 filename,
-                bytes: done.bytes.clone(),
+                bytes: bytes.clone(),
             });
             self.host_commands.push(HostCommand::UploadAutoReplay {
                 tag: done.tag,
-                bytes: done.bytes,
+                bytes,
             });
         }
     }
@@ -3011,7 +3062,7 @@ impl ClientApp {
             && self.net_client.state() == NetConnState::InMatch
             && self.net_client.role() == SeatRole::Human
         {
-            self.net_client.send_human_input(0, None);
+            self.net_client.reset_human_input();
             self.online_input_accum_ms = 0.0;
             self.pump_net_client_queues();
         }
@@ -3051,8 +3102,8 @@ impl ClientApp {
         if self.session.mouse().mode() != MouseMode::Off {
             if let Some(snap_clone) = self.net_client.snapshot().cloned() {
                 let origin = arena_origin(&snap_clone);
-                let m_out = self.session.mouse_mut().sample_human_tick(
-                    my_slot,
+                let m_out = self.session.mouse_mut().sample_owned_tick(
+                    self.touch.desktop_aim_allowed(), my_slot,
                     viewport,
                     &snap_clone,
                     origin,
@@ -3083,13 +3134,11 @@ impl ClientApp {
         let instant_aim = if !self.menu_open && self.net_client.role() == SeatRole::Human {
             self.net_client.your_slot().map(usize::from).and_then(|s| {
                 let raw_origin = arena_origin(raw_frame.snapshot);
-                self.session
-                    .mouse()
-                    .live_classic_aim_deg(s, viewport, raw_frame, raw_origin, self.menu_open, smooth)
-                    .or_else(|| {
-                        self.touch
-                            .live_classic_aim_deg(s, raw_frame.snapshot, self.menu_open, smooth)
-                    })
+                (if self.touch.desktop_aim_allowed() {
+                    self.session.mouse().live_classic_aim_deg(s, viewport, raw_frame, raw_origin, self.menu_open, smooth)
+                } else {
+                    self.touch.live_classic_aim_deg(s, raw_frame.snapshot, self.menu_open, smooth)
+                })
                     .map(|deg| (s, deg))
             })
         } else {
@@ -3130,6 +3179,7 @@ impl ClientApp {
             );
 
             if !self.menu_open
+                && self.touch.desktop_aim_allowed()
                 && self.session.mouse().mode() != MouseMode::Off
                 && self.net_client.role() == SeatRole::Human
             {
@@ -3175,40 +3225,11 @@ impl ClientApp {
                 let kb_merged = or_inputs(kb[0], kb[1]);
                 let touch_out = touch.sample_tick(Some(snap), tk_slot);
                 let merged = or_inputs(kb_merged, touch_out.input);
-                let desktop_out = if session.mouse().mode() != MouseMode::Off {
-                    let origin = arena_origin(snap);
-                    Some(session.mouse_mut().sample_human_tick(
-                        tk_slot,
-                        viewport,
-                        snap,
-                        origin,
-                    ))
-                } else {
-                    None
-                };
-                let m_out = match desktop_out {
-                    Some(d)
-                        if d.engine_mouse_aim.is_some()
-                            || d.engine_remote_aim.is_some()
-                            || d.input.fire =>
-                    {
-                        Some(d)
-                    }
-                    other => {
-                        if touch_out.engine_mouse_aim.is_some()
-                            || touch_out.engine_remote_aim.is_some()
-                        {
-                            Some(MouseTickOutput {
-                                input: tank_core::TankInput::default(),
-                                engine_mouse_aim: touch_out.engine_mouse_aim,
-                                engine_remote_aim: touch_out.engine_remote_aim,
-                            })
-                        } else {
-                            other
-                        }
-                    }
-                };
-                (merged, m_out)
+                let desktop = session.mouse_mut().sample_owned_tick(
+                    touch.desktop_aim_allowed(), tk_slot, viewport, snap, arena_origin(snap));
+                let combined = or_inputs(merged, desktop.input);
+                let aim = if touch.desktop_aim_allowed() { desktop } else { touch_out };
+                (combined, Some(MouseTickOutput { input: Default::default(), ..aim }))
             })
         } else {
             Vec::new()
@@ -3258,9 +3279,16 @@ impl ClientApp {
     fn sync_replay_after_seek(&mut self) {
         self.sound_cues.push(SoundCue::StopAllLoops);
         self.replay_sound_tracker.reset();
-        if let Some(ref rp) = self.replay_player {
+        if let Some(ref mut rp) = self.replay_player {
             let snap = rp.snapshot().clone();
-            self.aux_renderer.update_vfx(&snap);
+            let warmup = rp.take_seek_warmup();
+            if !warmup.is_empty() || rp.current_tick() == 0 {
+                let style = self.aux_renderer.vfx().style();
+                *self.aux_renderer.vfx_mut() = crate::vfx::Vfx::new();
+                self.aux_renderer.vfx_mut().set_style(style);
+                for frame in &warmup { self.aux_renderer.update_vfx(frame); }
+            }
+            if warmup.is_empty() { self.aux_renderer.update_vfx(&snap); }
             self.replay_prev_snapshot = Some(snap);
         }
         self.sync_replay_thoughts();
@@ -3281,12 +3309,10 @@ impl ClientApp {
             let s = rp.takeover_slot();
             let smooth = rp.replay().use_smooth_collision;
             let raw_origin = arena_origin(raw_frame.snapshot);
-            self.session
-                .mouse()
-                .live_classic_aim_deg(s, viewport, raw_frame, raw_origin, self.menu_open, smooth)
-                .or_else(|| {
-                    self.touch
-                        .live_classic_aim_deg(s, raw_frame.snapshot, self.menu_open, smooth)
+            (if self.touch.desktop_aim_allowed() {
+                    self.session.mouse().live_classic_aim_deg(s, viewport, raw_frame, raw_origin, self.menu_open, smooth)
+                } else {
+                    self.touch.live_classic_aim_deg(s, raw_frame.snapshot, self.menu_open, smooth)
                 })
                 .map(|deg| (s, deg))
         } else {
@@ -3338,6 +3364,7 @@ impl ClientApp {
 
             if !self.menu_open
                 && rp.is_takeover_active()
+                && self.touch.desktop_aim_allowed()
                 && self.session.mouse().mode() != MouseMode::Off
             {
                 let active_skin = self
@@ -3377,20 +3404,33 @@ impl ClientApp {
         self.set_active_tab(MenuTab::Replay);
     }
 
-    fn combined_memory_replays(&self) -> Vec<MemoryReplayEntry> {
-        let mut out = Vec::new();
-        for item in self.online_recorded_replays.iter().rev() {
-            out.push(item.clone());
+    fn memory_len(&self) -> usize {
+        self.online_recorded_replays.len() + self.session.recorded_entries().len()
+    }
+
+    fn memory_metadata(&self, index: usize) -> Option<(&str, &str)> {
+        let online = self.online_recorded_replays.len();
+        if index < online {
+            let e = &self.online_recorded_replays[online - 1 - index];
+            return Some((&e.title, &e.subtitle));
         }
-        for rec in self.session.recorded_entries().iter().rev() {
-            out.push(MemoryReplayEntry {
-                title: rec.title.clone(),
-                subtitle: rec.subtitle.clone(),
-                filename: format!("{}.ttrep", sanitize_filename_stem(&rec.tag)),
-                bytes: rec.bytes.clone(),
-            });
+        let local = self.session.recorded_entries();
+        let e = local.get(local.len().checked_sub(index - online + 1)?)?;
+        Some((&e.title, &e.subtitle))
+    }
+
+    /// Only explicit open/export actions request a body. The menu renderer uses metadata only.
+    fn memory_payload(&self, index: usize) -> Option<(String, std::sync::Arc<[u8]>)> {
+        #[cfg(test)]
+        self.replay_payload_reads.set(self.replay_payload_reads.get() + 1);
+        let online = self.online_recorded_replays.len();
+        if index < online {
+            let e = &self.online_recorded_replays[online - 1 - index];
+            return Some((e.filename.clone(), e.bytes.clone()));
         }
-        out
+        let local = self.session.recorded_entries();
+        let e = local.get(local.len().checked_sub(index - online + 1)?)?;
+        Some((format!("{}.ttrep", sanitize_filename_stem(&e.tag)), e.bytes.clone()))
     }
 
     fn total_workshop_replays(&self) -> usize {
@@ -3421,14 +3461,14 @@ impl ClientApp {
                     format!("{stem}.ttrep")
                 };
                 self.host_commands
-                    .push(HostCommand::DownloadReplay { filename, bytes: data });
+                    .push(HostCommand::DownloadReplay { filename, bytes: data.into() });
                 return;
             }
         }
-        if let Some(latest) = self.combined_memory_replays().into_iter().next() {
+        if let Some((filename, bytes)) = self.memory_payload(0) {
             self.host_commands.push(HostCommand::DownloadReplay {
-                filename: latest.filename,
-                bytes: latest.bytes,
+                filename,
+                bytes,
             });
             return;
         }
@@ -3996,15 +4036,13 @@ impl ClientApp {
             }
             UiHit::ReplayPlayRow(row) => {
                 let idx = self.replay_page * REPLAY_ROWS_PER_PAGE + row;
-                let mem = self.combined_memory_replays();
-                if idx < mem.len() {
-                    let entry = &mem[idx];
-                    let title = entry.title.clone();
-                    let bytes = entry.bytes.clone();
+                let mem_len = self.memory_len();
+                if let Some((_, bytes)) = self.memory_payload(idx) {
+                    let title = self.memory_metadata(idx).unwrap().0.to_owned();
                     if let Err(err) = self.load_replay_bytes(&title, &bytes) {
                         self.show_toast(err);
                     }
-                } else if let Some(srv) = self.server_replays.get(idx - mem.len()).cloned() {
+                } else if let Some(srv) = self.server_replays.get(idx - mem_len).cloned() {
                     self.host_commands.push(HostCommand::FetchReplayUrl {
                         url: srv.url,
                         title: srv.title,
@@ -4307,6 +4345,15 @@ impl ClientApp {
             StrokeStyle::solid((1.1 * s).max(0.9)),
         );
 
+        if rail.compact {
+            let (x, y) = rail.panel_css.center();
+            draw_fitted_text(painter, "菜单/快捷", x, y, rail.panel_css.w - 6.0,
+                TextStyle { size_px: (12.2 * s).max(9.0), weight_bold: true,
+                            color: Rgba::rgb(COL_TEXT_MAIN), align: TextAlign::Center,
+                            baseline: TextBaseline::Middle });
+            painter.set_transform(Affine2d::IDENTITY);
+            return;
+        }
         for &(btn, rect) in &rail.buttons_css {
             let hovered = self.hovered_hit == Some(UiHit::Rail(btn));
             let (label, bg_rgb, fg_rgb, border_opt) = self.rail_button_visual(btn, hovered);
@@ -6334,8 +6381,8 @@ impl ClientApp {
             self.hovered_hit == Some(UiHit::ReplayRefreshCatalogs),
         );
 
-        let mem_replays = self.combined_memory_replays();
-        let total = mem_replays.len() + self.server_replays.len();
+        let mem_len = self.memory_len();
+        let total = mem_len + self.server_replays.len();
         let start = self.replay_page * REPLAY_ROWS_PER_PAGE;
 
         if total == 0 {
@@ -6386,11 +6433,10 @@ impl ClientApp {
                 let r = replay_list_row_rect(row);
                 let hov = self.hovered_hit == Some(UiHit::ReplayPlayRow(row));
                 let (badge, badge_col, title, subtitle): (&str, u32, &str, &str) =
-                    if idx < mem_replays.len() {
-                        let m = &mem_replays[idx];
-                        ("内存", COL_RED_4399, &m.title, &m.subtitle)
+                    if let Some((title, subtitle)) = self.memory_metadata(idx) {
+                        ("内存", COL_RED_4399, title, subtitle)
                     } else {
-                        let s = &self.server_replays[idx - mem_replays.len()];
+                        let s = &self.server_replays[idx - mem_len];
                         let sub = if s.subtitle.is_empty() {
                             s.file.as_str()
                         } else {
@@ -7960,6 +8006,92 @@ mod tests {
     }
 
     #[test]
+    fn replay_menu_draw_reads_only_page_metadata_and_no_bodies() {
+        let mut app = ClientApp::new(4399, None);
+        let body: std::sync::Arc<[u8]> = vec![0; 560 * 1024].into();
+        for n in 0..(REPLAY_ROWS_PER_PAGE * 3) {
+            app.online_recorded_replays.push(MemoryReplayEntry {
+                title: format!("clip{n}"), subtitle: "sample".into(), filename: "test.ttrep".into(),
+                bytes: body.clone(),
+            });
+        }
+        app.replay_page = 1;
+        let mut painter = TestPainter::new(712,490);
+        app.draw_tab_replay(&mut painter);
+        assert_eq!(app.replay_payload_reads.get(), 0, "no payload access, clone or copy while drawing");
+        assert_eq!(painter.texts.iter().filter(|s| s.starts_with("clip")).count(), REPLAY_ROWS_PER_PAGE);
+        assert!(std::sync::Arc::ptr_eq(&body, &app.memory_payload(1).unwrap().1));
+    }
+
+    #[test]
+    fn flash_layout_seed137_compact_button_opens_but_last_column_fires() {
+        let vp = Viewport::compute(712.0, 490.0, 1.0, 1.0);
+        let mut app = ClientApp::new(137, None);
+        app.select_duel_preset(DuelPreset::LocalTwo);
+        app.start_selected_duel();
+        assert_eq!(app.active_snapshot().dimensions(), (11, 4));
+        let rail = app.rail_geom(vp);
+        assert!(rail.compact);
+        let (x,y) = rail.panel_css.center();
+        app.on_pointer_down(x, y, 0, vp);
+        app.on_pointer_up(0);
+        assert!(app.menu_open());
+        assert!(!app.rail_geom(vp).compact);
+        app.set_menu_open(false);
+        app.session_mut().mouse_mut().set_mode(MouseMode::Classic);
+        let (right, _) = crate::render::arena_css_edges(app.active_snapshot(), vp);
+        app.on_pointer_move(right - 20.0, 102.0, true, vp);
+        assert_eq!(app.desired_cursor(), PointerCursor::Hidden);
+        app.on_pointer_down(right - 20.0, 102.0, 0, vp);
+        app.on_pointer_up(0);
+        app.session_mut().step_ticks_exact(1, vp);
+        assert!(!app.menu_open() && !app.session().snapshot().bullets().is_empty());
+
+        // In a portrait window CSS-rotated +90°, real pointer coordinates must hit the
+        // same compact toggle. The old invisible column is still outside its hit rect.
+        app.touch.set_force_landscape_active(true);
+        let (x, y) = app.rail_geom(vp).panel_css.center();
+        assert!(app.on_touch_pointer_down(71, 490.0-y, x, 490.0, 712.0, vp));
+        assert!(app.menu_open());
+        app.on_touch_pointer_up(71, false);
+    }
+
+    #[test]
+    fn flash_layout_fits_rail_to_actual_maze_and_never_steals_the_last_column() {
+        use tank_core::{Battle, BattleSettings, Cell, Maze, TankPose};
+        for (cols, rows, screen, compact) in [
+            (11, 4, (712.0, 490.0), true),
+            (11, 4, (800.0, 600.0), true),
+            (11, 4, (1600.0, 800.0), false),
+            (8, 8, (712.0, 490.0), false),
+            (4, 11, (712.0, 490.0), false),
+        ] {
+            let m = Maze::from_passages(cols, rows, &[]).unwrap();
+            let spawn = [Cell::new(0, 0), Cell::new(cols - 1, rows - 1)]
+                .map(|c| TankPose::new(m.cell_center(c).unwrap(), 0.0));
+            let snap = Battle::new(m, BattleSettings::default(), &spawn).unwrap().snapshot();
+            for dpr in [1.0, 1.25, 2.0, 3.0] {
+                let vp = Viewport::compute(screen.0, screen.1, dpr, dpr);
+                let mut rail = RailGeometry::compute(vp);
+                rail.fit_battle(vp, SafeAreaInsets::default(), &snap);
+                assert_eq!(compact, rail.compact, "{cols}×{rows} {screen:?}");
+                let (right, bottom) = crate::render::arena_css_edges(&snap, vp);
+                if compact {
+                    assert!(rail.panel_css.y > bottom + 0.5);
+                    let (x, y) = rail.panel_css.center();
+                    assert_eq!(rail.hit_test(x, y), Some(RailButton::ToggleMenu));
+                } else {
+                    assert!(rail.panel_css.x > right);
+                }
+                for y in 0..bottom.floor() as i32 {
+                    assert!(!rail.panel_css.contains(right - 1.0, y as f32));
+                    assert_eq!(rail.hit_test(right - 1.0, y as f32), None);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn menu_defaults_open_and_enter_or_modal_button_starts_1v1_match() {
         let vp = Viewport::compute(1280.0, 720.0, 1.0, 1.0);
         let mut app = ClientApp::new(0x4399, None);
@@ -8004,14 +8136,16 @@ mod tests {
 
     #[test]
     fn right_rail_buttons_hit_accurately_and_never_leak_mouse_shots() {
-        let vp = Viewport::compute(1384.0, 960.0, 1.0, 1.0);
+        // This test exercises an expanded rail. A narrow viewport is covered separately.
+        let vp = Viewport::compute(1920.0, 960.0, 1.0, 1.0);
         let mut app = ClientApp::new(0x4399, None);
         app.start_selected_duel();
         assert!(!app.menu_open());
 
         app.session_mut().mouse_mut().set_mode(MouseMode::Classic);
 
-        let rail = RailGeometry::compute(vp);
+        let rail = app.rail_geom(vp);
+        assert!(!rail.compact);
         let click_rail = |app: &mut ClientApp, index: usize| {
             let (_, rect) = rail.buttons_css[index];
             let (cx, cy) = rect.center();
@@ -8516,8 +8650,9 @@ mod tests {
         let extract_input_bytes = |cmds: &[HostCommand]| -> Vec<u8> {
             cmds.iter()
                 .filter_map(|cmd| match cmd {
-                    HostCommand::WsSendBinary(raw) => match ClientMsg::decode(raw).ok()? {
+                    HostCommand::WsSendBinary(raw) => match tank_net::decode_client_msg_ext(raw).ok()?.0 {
                         ClientMsg::InputTick { input_byte, .. } => Some(input_byte),
+                        ClientMsg::ResetHumanInput { .. } => Some(0x80),
                         _ => None,
                     },
                     _ => None,
@@ -8531,7 +8666,7 @@ mod tests {
         let _ = app.render_frame(&mut painter, vp, Some(40.0));
         let non_zero_inputs = extract_input_bytes(&app.drain_host_commands());
         assert!(
-            non_zero_inputs.iter().any(|&b| b != 0),
+            non_zero_inputs.iter().any(|&b| (1..=31).contains(&b)),
             "expected non-zero PlayerInput/InputTick before suspending controls, got {non_zero_inputs:?}"
         );
 
@@ -8542,7 +8677,7 @@ mod tests {
         let esc_inputs = extract_input_bytes(&app.drain_host_commands());
         assert_eq!(
             esc_inputs,
-            vec![0],
+            vec![0x80],
             "Escape menu open must immediately flush InputTick {{ input_byte: 0 }}"
         );
 
@@ -8555,14 +8690,14 @@ mod tests {
         let _ = app.render_frame(&mut painter, vp, Some(40.0));
         assert!(extract_input_bytes(&app.drain_host_commands())
             .iter()
-            .any(|&b| b != 0));
+            .any(|&b| (1..=31).contains(&b)));
 
         // 3. Window blur / visibility hidden (`on_blur_or_hidden()`) -> immediately queues `input_byte == 0`!
         app.on_blur_or_hidden();
         let blur_inputs = extract_input_bytes(&app.drain_host_commands());
         assert_eq!(
             blur_inputs,
-            vec![0],
+            vec![0x80],
             "on_blur_or_hidden must immediately flush InputTick {{ input_byte: 0 }}"
         );
 
@@ -8571,12 +8706,12 @@ mod tests {
         let _ = app.render_frame(&mut painter, vp, Some(40.0));
         assert!(extract_input_bytes(&app.drain_host_commands())
             .iter()
-            .any(|&b| b != 0));
+            .any(|&b| (1..=31).contains(&b)));
         app.open_touch_editor_preview();
-        assert_eq!(extract_input_bytes(&app.drain_host_commands()), vec![0]);
+        assert_eq!(extract_input_bytes(&app.drain_host_commands()), vec![0x80]);
 
         app.touch.set_editor_open(false);
         app.focus_ime_field(FIELD_ID_NICKNAME);
-        assert_eq!(extract_input_bytes(&app.drain_host_commands()), vec![0]);
+        assert_eq!(extract_input_bytes(&app.drain_host_commands()), vec![0x80]);
     }
 }

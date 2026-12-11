@@ -1679,6 +1679,7 @@ fn render_replay_bar_scene(
             }
             .encode()
             .expect("encode fallback replay")
+            .into()
         });
 
     let _ = app.load_replay_bytes("单机挑战 Laika 回放", &raw_bytes);

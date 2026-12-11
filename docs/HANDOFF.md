@@ -54,8 +54,9 @@
 
 - **自动化测试**：`RUSTFLAGS="-D warnings" cargo test --workspace --all-targets -- --test-threads=2` **10 个 crate 共 322 项测试全过（0 警告）**；`py -3 tools/e2e_smoke.py` 全链路冒烟通过。
 - **前端与模拟器 WASM 产物**：
-  - `web/pkg/tank_web_bg.wasm` + `web/pkg/tank_web.js`（由 `tools\build_wasm.cmd` 生成；本机若 `%PATH%` 无 `wasm-bindgen.exe`，可运行 `cargo install wasm-bindgen-cli --version 0.2.114` 或检查本机工具目录）；
-  - `sdk/sim.wasm`（与 `crates/tank_sim_wasm` 最新 `T0.8` 代码同步）。
+  - `web/pkg/tank_web_bg.wasm` + `web/pkg/tank_web.js`（由 `tools\build_wasm.cmd` 生成；本机若 `%PATH%` 无 `wasm-bindgen.exe`，可运行 `cargo install wasm-bindgen-cli --version 0.2.130 --locked` 或检查本机工具目录）；
+  - `sdk/sim.wasm`（同一脚本以 `--locked` 从 `crates/tank_sim_wasm` 编译；在打包前核对 CLI 版本与 `Cargo.lock` 完全相等）。
+  - 随仓 WASM 的 Linux 逐字节复建条件：Rust/Cargo 1.100.1、`wasm32-unknown-unknown`、`wasm-bindgen-cli 0.2.130`；使用干净的 `CARGO_HOME=/tmp/tank-cargo-home`、空 target、无 `RUSTFLAGS`，以 `--release --locked` 构建。第三方库的 panic 位置可能带 Cargo 源文件路径，因此公共产物不用个人账户目录构建。
 - **原生 Release 可执行文件**：`target/release/tank_server.exe`、`target/release/tank_arena.exe`、`target/release/tank_desktop.exe` 已全部同步重编至当前 `main` 最新代码。
 - **协作纪律提醒**：严格遵守 `AGENTS.md` 默认**零子代理**单人精做纪律（未经用户当次明确要求不开启任何子代理；局部构建设 `$env:CARGO_BUILD_JOBS = '2'`，同一时刻最多 1 个 `cargo` 任务）。
 

@@ -2,6 +2,7 @@
   "version": 1,
   "pixels_per_unit": 4,
   "sources": {
+    "side_tank": {"path": "swf/Assets/Tank.swf", "commit": "99a76641b394b5be9de80c7d08df6b31d131483a", "sha256": "51d440c0b290c463c0a1c1018e0dab3f50a969e9def24da74ba91e3b94b9df90"},
     "tank": {
       "path": "swf/Assets/GameTank.swf",
       "sha256": "d1e004d4c60e2c19a5f7219c3e1fc57f535a3ffdafe8b3784d1ad25a06076fbd"
@@ -86,6 +87,11 @@
     "blink": 1
   },
   "sprites": {
+    "hud/side_outline.png": {"anchor": [144, 114], "offset": [-36.0, -28.5], "size": [296, 166], "source": {"swf": "side_tank", "symbol": 304, "frame": 1, "layer": "AS2 black GlowFilter(0,1,3,3,7,1,false,false)", "accessories": false}},
+    "hud/side_turret_base.png": {"anchor": [144, 114], "offset": [-36.0, -28.5], "size": [296, 166], "source": {"swf": "side_tank", "symbol": 304, "frame": 1, "layer": "253/221 background", "accessories": false}},
+    "hud/side_turret_overlay.png": {"anchor": [144, 114], "offset": [-36.0, -28.5], "size": [296, 166], "source": {"swf": "side_tank", "symbol": 304, "frame": 1, "layer": "253/222", "accessories": false}},
+    "hud/side_tracks_base.png": {"anchor": [144, 114], "offset": [-36.0, -28.5], "size": [296, 166], "source": {"swf": "side_tank", "symbol": 304, "frame": 1, "layer": "219/214 background", "accessories": false}},
+    "hud/side_tracks_overlay.png": {"anchor": [144, 114], "offset": [-36.0, -28.5], "size": [296, 166], "source": {"swf": "side_tank", "symbol": 304, "frame": 1, "layer": "219/215", "accessories": false}},
     "tank/hull_base.png": {
       "anchor": [
         120,

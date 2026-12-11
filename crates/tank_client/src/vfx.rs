@@ -1040,6 +1040,8 @@ fn same_vfx_snapshot(a: &RenderSnapshot, b: &RenderSnapshot) -> bool {
             || x.weapon != y.weapon
             || x.pose != y.pose
             || x.score != y.score
+            || x.toro_hits != y.toro_hits
+            || x.toro_wall_crash != y.toro_wall_crash
             || x.skid_move_step != y.skid_move_step
             || x.gatling_spinning != y.gatling_spinning
             || x.missile_launched != y.missile_launched
@@ -1470,36 +1472,38 @@ impl Vfx {
 
                 // Exact `main@2af1767` `SparkColor::WallChip` (`vfx.rs:1507-1536`):
                 // 50% chance at each segment-wall intersection -> 14-tick `0x4D4D4D` diamond chip on `game`.
-                let mut wall_scratch = Vec::new();
-                for pair in ray.points.windows(2) {
-                    let chip_rng = &mut self.legacy_chip_rng;
-                    let chips = &mut self.legacy_wall_chips;
-                    self.wall_grid.for_each_wall_in_segment(
-                        snapshot,
-                        pair[0],
-                        pair[1],
-                        &mut wall_scratch,
-                        |wall| {
-                            if let Some(hit) =
-                                segment_intersection(pair[0], pair[1], wall.start(), wall.end())
-                            {
-                                if chip_rng.rand_01() <= 0.5 {
-                                    let angle = chip_rng.rand_01() * std::f64::consts::TAU;
-                                    let speed = (0.5 + 2.0 * chip_rng.rand_01()) * unit;
-                                    let velocity =
-                                        Point::new(angle.cos() * speed, angle.sin() * speed);
-                                    chips.push(LegacyWallChip {
-                                        prev_position: hit,
-                                        position: hit,
-                                        velocity,
-                                        radius: (0.45 + 0.85 * chip_rng.rand_01()) * unit,
-                                        age: 0,
-                                        lifetime: 14,
-                                    });
+                if self.style == DeathRayRenderStyle::Desktop2af1767 {
+                    let mut wall_scratch = Vec::new();
+                    for pair in ray.points.windows(2) {
+                        let chip_rng = &mut self.legacy_chip_rng;
+                        let chips = &mut self.legacy_wall_chips;
+                        self.wall_grid.for_each_wall_in_segment(
+                            snapshot,
+                            pair[0],
+                            pair[1],
+                            &mut wall_scratch,
+                            |wall| {
+                                if let Some(hit) =
+                                    segment_intersection(pair[0], pair[1], wall.start(), wall.end())
+                                {
+                                    if chip_rng.rand_01() <= 0.5 {
+                                        let angle = chip_rng.rand_01() * std::f64::consts::TAU;
+                                        let speed = (0.5 + 2.0 * chip_rng.rand_01()) * unit;
+                                        let velocity =
+                                            Point::new(angle.cos() * speed, angle.sin() * speed);
+                                        chips.push(LegacyWallChip {
+                                            prev_position: hit,
+                                            position: hit,
+                                            velocity,
+                                            radius: (0.45 + 0.85 * chip_rng.rand_01()) * unit,
+                                            age: 0,
+                                            lifetime: 14,
+                                        });
+                                    }
                                 }
-                            }
-                        },
-                    );
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -2363,87 +2367,18 @@ impl Vfx {
                 // Exact `gameTank.as:125-154`: fires EVERY tick `smooth && hitSomething` is true,
                 // including when a tank keeps driving straight into a flat wall (`move_dist == 0`)!
                 self.emit_wall_skid_marks_exact(tank.pose, move_step, unit);
-            } else if let Some(old) = previous
-                .tanks()
-                .iter()
-                .find(|old| old.alive && old.id == tank.id)
-            {
-                // Fallback for standalone `RenderSnapshot` feeds without `skid_move_step`:
-                let motion = delta(tank.pose.position, old.pose.position);
-                let move_dist = magnitude(motion);
-                if move_dist > 0.02 * unit
-                    && tank
-                        .collision_points
-                        .iter()
-                        .any(|&pt| self.wall_grid.hit_wall_padded(snapshot, pt, 1.5 * unit))
-                {
-                    let forward = local(Point::new(0.0, 0.0), tank.pose.angle_deg, 1.0, 0.0, -1.0);
-                    let proj = motion.x * forward.x + motion.y * forward.y;
-                    let approx_step = if proj >= 0.0 { 0.8 * unit } else { -0.5 * unit };
-                    self.emit_wall_skid_marks_exact(tank.pose, approx_step, unit);
-                }
             }
         }
 
         // 3. El Toro horn bullet deflection 10 round dots (`elToro.as:82-125`).
-        for &prev_eq in previous.equipment() {
-            let EquipmentSnapshot::ElToro {
-                owner,
-                phase: prev_phase,
-                horns,
-                impacts_left: prev_left,
-                ..
-            } = prev_eq
-            else {
-                continue;
-            };
-            let curr_eq_left = snapshot
-                .equipment()
-                .iter()
-                .find_map(|eq| match *eq {
-                    EquipmentSnapshot::ElToro {
-                        owner: id,
-                        impacts_left,
-                        ..
-                    } if id == owner => Some(impacts_left),
-                    _ => None,
-                });
-            let owner_alive = snapshot.tanks().get(owner).is_some_and(|t| t.alive);
-            let hits_now = match curr_eq_left {
-                Some(curr_left) => prev_left.saturating_sub(curr_left),
-                // If `ElToro` disappeared from `snapshot.equipment()`, only count a final 5th bullet
-                // deflection when `prev_left == 1` and the charge did NOT simply expire or hit a wall.
-                None => {
-                    let expired_run = matches!(prev_phase, ToroPhase::Running { ticks_left: 1 });
-                    let has_nearby_reflected_bullet = snapshot
-                        .bullets()
-                        .iter()
-                        .any(|b| b.owner != owner && distance(b.position, between(horns[0], horns[1], 0.5)) <= 36.0 * unit);
-                    if owner_alive && prev_left == 1 && !expired_run && has_nearby_reflected_bullet {
-                        1
-                    } else {
-                        if owner_alive
-                            && matches!(prev_phase, ToroPhase::Running { ticks_left } if ticks_left > 1)
-                        {
-                            // `elToro.as:188-194`: charging bull crashed into a wall early -> uncapped shake!
-                            self.kick_uncapped();
-                        }
-                        0
-                    }
-                }
-            };
-            if hits_now > 0 {
-                let hit_pos = between(horns[0], horns[1], 0.5);
-                // Estimate reflected bullet substep velocity (`2 * speedX/Y` where `speed = vel / 5`).
-                let reflected_bias = snapshot
-                    .bullets()
-                    .iter()
-                    .map(|b| (distance(b.position, hit_pos), b.velocity))
-                    .min_by(|a, b| a.0.total_cmp(&b.0))
-                    .filter(|(d, _)| *d <= 36.0 * unit)
-                    .map_or(Point::new(0.0, 0.0), |(_, v)| scaled(v, 0.4));
-
-                for _ in 0..(10 * hits_now) {
+        for tank in snapshot.tanks() {
+            if tank.toro_wall_crash {
+                self.kick_uncapped();
+            }
+            for &(hit_pos, substep_velocity) in &tank.toro_hits {
+                let owner = tank.id;
+                let reflected_bias = scaled(substep_velocity, 2.0);
+                for _ in 0..10 {
                     let ang = self.rng.rand_01() * 360.0;
                     let spd = (0.5 + self.rng.rand_01()) * unit;
                     let vel = Point::new(
@@ -2526,7 +2461,7 @@ impl Vfx {
             // `gameTank.as:247-249`: `lineStyle((Math.random() * 2) + 1, 0x4D4D4D, 100); moveTo(0, 0); lineTo(0, 1);`
             // Unscaled `1..3` stage-px stroke width + `1` stage-px vertical capsule length!
             let stroke_w = 1.0 + 2.0 * self.rng.rand_01();
-            let radius = 0.5 * (stroke_w * (stroke_w + 1.0)).sqrt();
+            let radius = 0.5 * stroke_w;
             self.dots.push(DotParticle {
                 prev_position: between(pose.position, pos, 0.75),
                 position: pos,
@@ -2682,6 +2617,14 @@ impl Vfx {
                     TankColors::player_for_snapshot(owner, snapshot, laika).body
                 }
             };
+            if matches!(dot.rule, DotFadeRule::WallSkidRubble) {
+                // gameTank.as:247-249, moveTo(0,0); lineTo(0,1) with round caps.
+                painter.stroke_line(
+                    center.x as f32, center.y as f32, center.x as f32, (center.y + 1.0) as f32,
+                    Rgba::rgba(rgb, alpha_u8), StrokeStyle::round((2.0 * dot.radius) as f32),
+                );
+                continue;
+            }
             let sprite = self
                 .disc_sprites
                 .entry(rgb)
@@ -3523,7 +3466,7 @@ impl Vfx {
             let from = translated(antenna_world, origin);
             let aim_delta = delta(target_world, tank_center);
             let angle = aim_delta.y.atan2(aim_delta.x);
-            let sector_r = magnitude(aim_delta).min(70.0 * unit).max(4.0 * unit);
+            let sector_r = magnitude(aim_delta).min(70.0) * unit;
 
             let rgb = TankColors::player_for_snapshot(state.owner, snapshot, laika).turret;
             for i in 0..11 {
@@ -3616,12 +3559,28 @@ impl Vfx {
 
     /// Authentic `laser.as:103-120` (`3 * unit` `30%` black under-stroke + `2 * unit` `100%` `turretColor` core)
     /// with 120 Hz arc-length sub-tick head/tail glide around wall bounce vertices!
-    pub fn draw_lasers(
+    pub(crate) fn flash_laser_owner_mask(&self, frame: RenderFrame<'_>) -> u16 {
+        let mut mask = 0;
+        if self.style == DeathRayRenderStyle::T69FlashCode {
+            for beam in frame.snapshot.lasers() {
+                mask |= 1u16 << beam.owner;
+            }
+            if frame.alpha() < 0.999 && !frame.snapshot.frozen() {
+                for beam in &self.prev_lasers {
+                    mask |= 1u16 << beam.owner;
+                }
+            }
+        }
+        mask
+    }
+
+    pub(crate) fn draw_lasers(
         &self,
         painter: &mut dyn Painter,
         frame: RenderFrame<'_>,
         origin: Point,
         laika: bool,
+        only_owner: Option<usize>,
     ) {
         let snapshot = frame.snapshot;
         let unit = snapshot.scale() / 50.0;
@@ -3630,6 +3589,7 @@ impl Vfx {
         let mut matched_prev = [false; 16];
 
         for beam in snapshot.lasers() {
+            if only_owner.is_some_and(|owner| owner != beam.owner) { continue; }
             if beam.points.len() < 2 {
                 continue;
             }
@@ -3687,6 +3647,7 @@ impl Vfx {
         // Retracting tail on the final tick when a laser disappears from `snapshot.lasers()` (`L_prev -> 0`).
         if sub < 0.999 && !snapshot.frozen() {
             for (idx, old) in self.prev_lasers.iter().enumerate() {
+                if only_owner.is_some_and(|owner| owner != old.owner) { continue; }
                 let already_matched = idx < matched_prev.len() && matched_prev[idx];
                 if already_matched || old.points.len() < 2 {
                     continue;
@@ -4102,6 +4063,76 @@ mod tests {
     }
 
     #[test]
+    fn eight_ticks_parallel_wall_and_center_never_guess_a_skid() {
+        let p: Vec<_> = (1..6).map(|x| (Cell::new(x-1, 0), Cell::new(x, 0))).collect();
+        let maze = Maze::from_passages(6, 1, &p).unwrap();
+        let s = maze.scale();
+        for (smooth, y, heading, pushes_wall) in [
+            (true, 0.23, 90.0, false), (false, 0.23, 90.0, false),
+            (true, 0.5, 90.0, false), (false, 0.5, 90.0, false),
+            (true, 0.5, 0.0, true),
+        ] {
+            let mut battle = Battle::new(maze.clone(), BattleSettings {
+                use_smooth_collision: smooth, ..BattleSettings::default()
+            }, &[
+                TankPose::new(Point::new(s, y*s), heading),
+                TankPose::new(Point::new(5.5*s, 0.5*s), 270.0),
+            ]).unwrap();
+            let keys = [TankInput {forward: true, ..TankInput::default()}, TankInput::default()];
+            if pushes_wall {
+                for _ in 0..16 { battle.step(&keys).unwrap(); }
+            }
+            let mut v = Vfx::new();
+            v.update(&battle.snapshot());
+            for tick in 1..=8 {
+                battle.step(&keys).unwrap();
+                let snap = battle.snapshot();
+                assert_eq!(snap.tanks()[0].skid_move_step.is_some(), pushes_wall);
+                v.update(&snap);
+                if pushes_wall { assert!(v.cloud_count() >= 2*tick); }
+                else { assert_eq!((v.cloud_count(), v.spark_count()), (0, 0)); }
+            }
+            if pushes_wall { assert!(v.spark_count() > 0); }
+        }
+    }
+
+    #[test]
+    fn toro_dots_use_actual_contact_and_outgoing_substep_not_nearest_bullet() {
+        let p: Vec<_> = (1..6).map(|x| (Cell::new(x-1, 0), Cell::new(x, 0))).collect();
+        let maze = Maze::from_passages(6, 1, &p).unwrap();
+        let s = maze.scale();
+        let mut b = Battle::new(maze, BattleSettings::default(), &[
+            TankPose::new(Point::new(2.5*s, 0.5*s), 90.0),
+            TankPose::new(Point::new(4.0*s, 0.55*s), 270.0),
+        ]).unwrap();
+        assert!(b.set_equipment(0, Some(EquipmentKind::ElToro)));
+        let mut v = Vfx::new();
+        v.update(&b.snapshot());
+        let idle = TankInput::default();
+        for i in 0..40 {
+            b.step(&[idle, TankInput { fire: i == 0, ..idle }]).unwrap();
+            let snap = b.snapshot();
+            v.update(&snap);
+            if let Some(&(at, vel)) = snap.tanks()[0].toro_hits.first() {
+                // Off-center impact, not the midpoint of both horns.
+                assert!((at.y - snap.tanks()[0].pose.position.y).abs() > 0.02*s);
+                let birth: Vec<_> = v.dots.iter().filter(|d|
+                    matches!(d.color, DotColor::OwnerBody(0)) && d.prev_position == at).collect();
+                assert_eq!(birth.len(), 10);
+                for d in birth {
+                    let jitter_speed = magnitude(delta(d.velocity, scaled(vel, 2.0))) / (s/50.0);
+                    assert!((0.5..=1.5).contains(&jitter_speed));
+                }
+                let count = v.dots.len();
+                v.update(&snap);
+                assert_eq!(v.dots.len(), count);
+                return;
+            }
+        }
+        panic!("no actual horn contact");
+    }
+
+    #[test]
     fn tank_destruction_spawns_smoke_debris_and_screen_shake_then_clears_on_restart() {
         let passages: Vec<_> = (1..8)
             .map(|x| (Cell::new(x - 1, 0), Cell::new(x, 0)))
@@ -4148,6 +4179,8 @@ mod tests {
             radial_circle_calls: usize,
             alpha_switches: usize,
             last_alpha: Option<u32>,
+            rubble: Vec<(f32, f32, Rgba, StrokeStyle)>,
+            gradient_radius: Vec<f32>,
         }
 
         impl BatchSpyPainter {
@@ -4236,15 +4269,11 @@ mod tests {
                 _stroke: StrokeStyle,
             ) {
             }
-            fn stroke_line(
-                &mut self,
-                _x0: f32,
-                _y0: f32,
-                _x1: f32,
-                _y1: f32,
-                _color: Rgba,
-                _stroke: StrokeStyle,
-            ) {
+            fn stroke_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, c: Rgba, stroke: StrokeStyle) {
+                self.rubble.push((x1-x0, y1-y0, c, stroke));
+            }
+            fn fill_path_radial_gradient(&mut self, _: &[PathCmd], _: f32, _: f32, radius: f32, _: &[GradientStop]) {
+                self.gradient_radius.push(radius);
             }
             fn stroke_polyline(
                 &mut self,
@@ -4344,6 +4373,29 @@ mod tests {
         spy.clear_counters();
         vfx.draw_shields(&mut spy, frame, origin, false);
         assert!(spy.radial_circle_calls >= 2);
+
+        for _ in 0..16 { vfx.emit_wall_skid_marks_exact(snap.tanks()[0].pose, 1.0, unit); }
+        spy.rubble.clear();
+        vfx.draw_dots(&mut spy, frame, origin, true, false, false);
+        assert!(!spy.rubble.is_empty());
+        for &(dx, dy, c, stroke) in &spy.rubble {
+            assert_eq!(dx, 0.0);
+            assert!((dy - 1.0).abs() < 0.0001);
+            assert_eq!(c, Rgba::rgb(WALL_CHIP_RGB));
+            assert_eq!(stroke.cap, crate::painter::LineCapStyle::Round);
+            assert!((1.0..=3.0).contains(&stroke.width));
+        }
+        // rCSignal.as:32,155: measure world distance first, cap at 70, THEN scale.
+        // Gradient radius is twice the sector radius; very short waves have no 4u floor.
+        let center = snap.tanks()[0].pose.position;
+        for d in [0.5_f64, 100.0] {
+            vfx.rc_signals.clear();
+            vfx.rc_signals.push(RcSignalVisualState::new(0, center, center,
+                Point::new(center.x + d, center.y)));
+            vfx.draw_remote_waves(&mut spy, frame, origin, false);
+            let r = spy.gradient_radius.pop().expect("actual radial sector draw");
+            assert!((r - (2.0 * d.min(70.0) * unit) as f32).abs() < 1e-4);
+        }
     }
 
     #[test]

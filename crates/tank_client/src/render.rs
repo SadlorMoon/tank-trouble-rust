@@ -35,7 +35,6 @@ pub const TRACK: u32 = 0x111111;
 pub const WHITE: u32 = 0xFFFFFF;
 pub const MUTED: u32 = 0x555555;
 pub const PROBE: u32 = 0xAE4717;
-const ARENA_MARGIN: f32 = 10.0;
 
 const BULLET_TEX_SIZE: u32 = 48;
 const BULLET_TEX_CENTER: f32 = 24.0;
@@ -539,7 +538,7 @@ impl SceneRenderer {
             layer_slot_base.wrapping_add(1),
             snapshot,
             options,
-            self.skin.is_some(),
+            active_skin,
         );
 
         if is_laika_1v1 && snapshot.tanks().len() == 2 {
@@ -570,25 +569,37 @@ impl SceneRenderer {
     }
 }
 
+// frame_53.as:1722–1737: viewport supplies the 10px root inset. SCALE and the
+// world coordinates stay canonical; only the presentation of an oversize maze is fitted.
+fn maze_footprint(snapshot: &RenderSnapshot) -> (f32, f32, f32) {
+    let (cols, rows) = snapshot.dimensions();
+    let cell = snapshot.scale();
+    let border = (cell / 16.0).floor() as f32 + 1.0;
+    ((f64::from(cols) * cell).floor() as f32 + 2.0 * border,
+     (f64::from(rows) * cell).floor() as f32 + 2.0 * border, border)
+}
+
 pub fn arena_origin(snapshot: &RenderSnapshot) -> Point {
-    let (width, height) = snapshot.dimensions();
-    Point::new(
-        (f64::from(STAGE_WIDTH) - (f64::from(width) * snapshot.scale()).floor()) / 2.0,
-        (f64::from(ARENA_HEIGHT) - (f64::from(height) * snapshot.scale()).floor()) / 2.0,
-    )
+    let (w, _, border) = maze_footprint(snapshot);
+    Point::new(f64::from(border + ((STAGE_WIDTH - w.min(STAGE_WIDTH)) * 0.5).floor()),
+               f64::from(border))
 }
 
 pub fn arena_view(snapshot: &RenderSnapshot, origin: Point) -> Affine2d {
-    let border = ((snapshot.scale() / 16.0).floor() + 1.0) as f32;
-    let width = (STAGE_WIDTH - 2.0 * (origin.x as f32 - border)).max(1.0);
-    let height = (ARENA_HEIGHT - 2.0 * (origin.y as f32 - border)).max(1.0);
-    let scale = ((STAGE_WIDTH - 2.0 * ARENA_MARGIN) / width)
-        .min((ARENA_HEIGHT - 2.0 * ARENA_MARGIN) / height)
-        .min(1.0);
-    Affine2d::scale(scale, scale).post_translate(
-        STAGE_WIDTH * (1.0 - scale) * 0.5,
-        ARENA_HEIGHT * (1.0 - scale) * 0.5,
-    )
+    let (w, h, border) = maze_footprint(snapshot);
+    let scale = (STAGE_WIDTH / w.max(1.0)).min(ARENA_HEIGHT / h.max(1.0)).min(1.0);
+    let x = ((STAGE_WIDTH - w * scale) * 0.5).floor().max(0.0);
+    Affine2d::scale(scale, scale).post_translate(x - (origin.x as f32 - border) * scale,
+                                                 -(origin.y as f32 - border) * scale)
+}
+
+/// Map ink bounds (including the outer black border) in viewport CSS pixels.
+pub(crate) fn arena_css_edges(snapshot: &RenderSnapshot, viewport: Viewport) -> (f32, f32) {
+    let origin = arena_origin(snapshot);
+    let (w, h, border) = maze_footprint(snapshot);
+    let xf = arena_view(snapshot, origin).post_concat(viewport.stage_to_backing());
+    let (x, y) = xf.apply(origin.x as f32 - border + w, origin.y as f32 - border + h);
+    (x / viewport.dpr, y / viewport.dpr)
 }
 
 fn translated(p: Point, origin: Point) -> Point {
@@ -811,7 +822,7 @@ fn draw_mazebg_arena(
     // 5. Destroyed tank rotating polygon debris (`frame_53.as:863` attached to `mazebg`)
     vfx.draw_debris(painter, frame, origin, laika);
 
-    // 6. `T6.9` Death Ray comparison mode (`mazebg` below walls); default `Desktop2af1767` draws in `draw_game_arena`.
+    // 6. Default Flash #215 is drawn on mazebg, below walls; the left comparison alone uses the desktop overlay.
     if t69_ray {
         vfx.draw_death_rays_t69(painter, frame, origin, laika);
     }
@@ -987,9 +998,20 @@ fn draw_game_arena(
         }
     }
 
-    // 3. Alive Tanks
+    // frame_53.as:1209-1211: the solid #226 beam takes its owner's old depth;
+    // the owner moves to the top. Other tanks retain their layer relative to the beam.
+    let raised = vfx.flash_laser_owner_mask(frame);
+    let tanks = snapshot.tanks();
     let mut at_world_xf = true;
-    for tank in snapshot.tanks().iter().filter(|tank| tank.alive) {
+    for (tank, old_depth) in tanks.iter().map(|t| (t, true)).chain(
+        tanks.iter().filter(|t| raised & (1 << t.id) != 0).map(|t| (t, false)),
+    ) {
+        if old_depth && raised & (1 << tank.id) != 0 {
+            if !at_world_xf { painter.set_transform(world_xf); at_world_xf = true; }
+            vfx.draw_lasers(painter, frame, origin, laika, Some(tank.id));
+            continue;
+        }
+        if !tank.alive { continue; }
         let pose = frame.tank_pose(tank.id, tank.pose);
         let center = translated(pose.position, origin);
         let toro = snapshot.equipment().iter().any(|equipment| {
@@ -1068,7 +1090,9 @@ fn draw_game_arena(
     if death_ray_style == DeathRayRenderStyle::Desktop2af1767 {
         vfx.draw_death_rays_2af1767(painter, frame, origin, laika);
     }
-    vfx.draw_lasers(painter, frame, origin, laika);
+    if death_ray_style == DeathRayRenderStyle::Desktop2af1767 {
+        vfx.draw_lasers(painter, frame, origin, laika, None);
+    }
     vfx.draw_clouds(painter, frame, origin, CloudLayer::AboveTanks, laika);
     vfx.draw_dots(painter, frame, origin, false, false, laika);
     if death_ray_style == DeathRayRenderStyle::Desktop2af1767 {
@@ -1375,6 +1399,7 @@ mod tests {
     struct MockPainter {
         size: (u32, u32),
         sprites: HashMap<SpriteId, (u32, u32)>,
+        layer_offsets: HashMap<u8, (f32, f32)>,
         layer_keys: HashMap<u8, LayerKey>,
         layer_rebuilds: HashMap<u8, usize>,
         sprite_draw_ids: Vec<SpriteId>,
@@ -1494,10 +1519,11 @@ mod tests {
         fn draw_cached_layer(
             &mut self,
             key: LayerKey,
-            _dst_x: f32,
-            _dst_y: f32,
+            dst_x: f32,
+            dst_y: f32,
             build: &mut dyn FnMut(&mut dyn Painter),
         ) {
+            self.layer_offsets.insert(key.slot, (dst_x, dst_y));
             if self.layer_keys.get(&key.slot) != Some(&key) {
                 self.layer_keys.insert(key.slot, key);
                 *self.layer_rebuilds.entry(key.slot).or_insert(0) += 1;
@@ -1511,6 +1537,64 @@ mod tests {
         }
         fn draw_text(&mut self, text: &str, _x: f32, _y: f32, _style: TextStyle) {
             self.text_draws.push(text.to_owned());
+        }
+    }
+
+    #[test]
+    fn flash_layout_scoreboard_layer_stays_put_during_real_destruction_shake() {
+        let links: Vec<_> = (1..8).map(|x| (Cell::new(x-1, 0),Cell::new(x, 0))).collect();
+        let maze = Maze::from_passages(8, 1, &links).unwrap();
+        let spawn = [2, 3].map(|x| TankPose::new(maze.cell_center(Cell::new(x, 0)).unwrap(), 90.0));
+        let mut battle = Battle::new(maze, BattleSettings::default(), &spawn).unwrap();
+        let vp = Viewport::compute(712.0,490.0,2.0,2.0);
+        let mut painter = MockPainter::new(vp.backing_width, vp.backing_height);
+        let mut renderer = SceneRenderer::new(None);
+        let options = RenderOptions::default();
+        let idle = TankInput::default();
+        renderer.render(&mut painter, vp, RenderFrame::still(&battle.snapshot()), &options);
+        let hud_rest = painter.layer_offsets[&1];
+        let world_rest = painter.layer_offsets[&0];
+        battle.step(&[TankInput { fire:true, ..idle }, idle]).unwrap();
+        for _ in 0..25 {
+            let snap = battle.snapshot();
+            renderer.render(&mut painter, vp, RenderFrame::still(&snap), &options);
+            assert_eq!(painter.layer_offsets[&1], hud_rest, "HUD inherited game shake");
+            if !snap.tanks()[1].alive { break; }
+            battle.step(&[idle,idle]).unwrap();
+        }
+        assert!(!battle.snapshot().tanks()[1].alive);
+        assert_ne!(painter.layer_offsets[&0], world_rest, "positive control: world must shake");
+    }
+
+    #[test]
+    fn flash_layout_top_wall_hud_clearance_and_exact_mouse_inverse() {
+        use crate::mouse::{MouseController, MouseMode};
+        for (cols, rows) in [(11, 4), (8, 8), (4, 11)] {
+            let m = Maze::from_passages(cols, rows, &[]).unwrap();
+            let spawn = [Cell::new(0, 0), Cell::new(cols - 1, rows - 1)]
+                .map(|c| TankPose::new(m.cell_center(c).unwrap(), 0.0));
+            let snap = Battle::new(m, BattleSettings::default(), &spawn).unwrap().snapshot();
+            let origin = arena_origin(&snap);
+            for dpr in [1.0, 1.25, 2.5] {
+                let vp = Viewport::compute(712.0, 490.0, dpr, dpr);
+                let xf = arena_view(&snap, origin).post_concat(vp.stage_to_backing());
+                let half_wall = (snap.scale() / 16.0).floor() as f32;
+                let (x, top_wall) = xf.apply(origin.x as f32 - half_wall, origin.y as f32 - half_wall);
+                assert!((top_wall / dpr - 11.0).abs() < 0.3, "{cols}×{rows} at DPR {dpr}");
+                let (right, bottom) = arena_css_edges(&snap, vp);
+                assert!((right + x / dpr - 712.0).abs() < 2.1);
+                // A fractional DPR rounds the backing height to an integer. Compare the
+                // *actual* transformed HUD edge rather than an unrounded CSS constant.
+                let hud_top = vp.stage_to_backing().apply(0.0, ARENA_HEIGHT).1 / dpr;
+                assert!(bottom <= hud_top + 1e-3, "bottom={bottom} HUD={hud_top}");
+                let target = spawn[1].position;
+                let (sx, sy) = xf.apply((target.x + origin.x) as f32, (target.y + origin.y) as f32);
+                let mut mouse = MouseController::new();
+                mouse.set_mode(MouseMode::Classic);
+                mouse.on_pointer_move(sx / dpr, sy / dpr, true);
+                let w = mouse.world_cursor(vp, &snap, origin).unwrap();
+                assert!((w.x - target.x).abs() < 0.001 && (w.y - target.y).abs() < 0.001);
+            }
         }
     }
 

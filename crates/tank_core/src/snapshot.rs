@@ -29,6 +29,9 @@ pub struct TankSnapshot {
     pub turret_profile: &'static [(f64, f64)],
     /// 当帧触发 `gameTank.as:125-154` 撞墙平滑脱困烟尘与深灰碎石时的单子步指令位移 `moveSize`。
     pub skid_move_step: Option<f64>,
+    /// Actual horn contacts this tick: (contact point, reflected bullet substep velocity).
+    pub toro_hits: Vec<(Point, Point)>,
+    pub toro_wall_crash: bool,
     /// 加特林电机是否处于预热、连射或松键减速旋转期（`gatling.as:17-82`）。
     pub gatling_spinning: bool,
     /// 追踪导弹或遥控导弹已发射升空（`homing_spent` / `remote_spent` 空弹架状态）。
@@ -166,6 +169,8 @@ impl RenderSnapshot {
                 turret,
                 turret_profile: tank.turret_outline(),
                 skid_move_step: tank.last_skid_step.0,
+                toro_hits: tank.toro_visuals.hits.clone(),
+                toro_wall_crash: tank.toro_visuals.wall_crash,
                 gatling_spinning: battle.special.is_gatling_spinning(tank.id()),
                 missile_launched: tank.missile_launched,
             }

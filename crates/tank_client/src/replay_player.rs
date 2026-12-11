@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 
+use tank_core::replay::ReplayActionIndex;
 use tank_ai::{LaikaBot, WorldThreats};
 use tank_core::{
     Battle, Hit, Point, RenderSnapshot, ReplayActionKind, SimEvent, TankInput, TtrepReplay,
@@ -258,6 +259,8 @@ struct TakeoverSession {
 
 pub struct ReplayPlayer {
     replay: TtrepReplay,
+    actions: ReplayActionIndex,
+    seek_warmup: Vec<RenderSnapshot>,
     raw_bytes: Option<Vec<u8>>,
     player_names: Vec<String>,
     battle: Battle,
@@ -311,6 +314,7 @@ impl ReplayPlayer {
             })
             .collect();
 
+        let actions = ReplayActionIndex::new(&replay);
         let mut active_aim: ActiveAimSlots = [(None, None); MAX_TANKS];
         let mut keyframes =
             Vec::with_capacity((replay.total_ticks / KEYFRAME_INTERVAL) as usize + 2);
@@ -333,9 +337,10 @@ impl ReplayPlayer {
                 });
             }
 
-            update_active_aim_for_tick(&replay, tick_idx, &mut active_aim);
+            update_active_aim_for_tick(actions.at(&replay, tick_idx), &mut active_aim);
 
-            if !replay.step_replay_tick(
+            if !replay.step_indexed_tick(
+                &actions,
                 &mut scan_battle,
                 tick_idx,
                 &mut inputs_scratch,
@@ -370,6 +375,8 @@ impl ReplayPlayer {
 
         Ok(Self {
             replay,
+            actions,
+            seek_warmup: Vec::new(),
             raw_bytes,
             player_names,
             battle: initial_battle,
@@ -511,15 +518,17 @@ impl ReplayPlayer {
             .map(LaikaBot::thought)
     }
 
-    /// Seeks to `target_tick` (`0..=total_ticks`) in `< 100` replay steps using the nearest
+    /// Seeks to `target_tick` (`0..=total_ticks`) in at most 111 replay steps (including VFX prewarm) using the nearest
     /// preceding 100-tick keyframe, resetting `Interpolator` cleanly. Automatically exits
     /// Endgame Takeover if active.
     pub fn seek_to_tick(&mut self, target_tick: u32) {
         self.takeover = None;
         let clamped = target_tick.min(self.replay.total_ticks);
+        let warm_start = clamped.saturating_sub(12);
+        self.seek_warmup.clear();
         let kf_idx = self
             .keyframes
-            .partition_point(|kf| kf.tick <= clamped)
+            .partition_point(|kf| kf.tick <= warm_start)
             .saturating_sub(1);
         let kf = &self.keyframes[kf_idx];
 
@@ -533,7 +542,9 @@ impl ReplayPlayer {
         }
 
         for tick_idx in kf.tick..clamped {
-            if !self.replay.step_replay_tick(
+            if tick_idx == warm_start { self.seek_warmup.push(restored.snapshot()); }
+            if !self.replay.step_indexed_tick(
+                &self.actions,
                 &mut restored,
                 tick_idx,
                 &mut self.inputs_scratch,
@@ -541,12 +552,18 @@ impl ReplayPlayer {
             ) {
                 break;
             }
+            if tick_idx >= warm_start { self.seek_warmup.push(restored.snapshot()); }
         }
 
         self.battle = restored;
         self.current_tick = clamped;
         self.accum_ms = 0.0;
         self.interpolator = Interpolator::new(&self.battle);
+    }
+
+    /// Baseline snapshot plus at most 12 visual-only steps; no audio or gameplay events are replayed.
+    pub fn take_seek_warmup(&mut self) -> Vec<RenderSnapshot> {
+        std::mem::take(&mut self.seek_warmup)
     }
 
     pub fn step_forward_one(&mut self) {
@@ -557,7 +574,8 @@ impl ReplayPlayer {
         self.accum_ms = 0.0;
         if self.current_tick < self.replay.total_ticks {
             let tick_idx = self.current_tick;
-            if self.replay.step_replay_tick(
+            if self.replay.step_indexed_tick(
+                &self.actions,
                 &mut self.battle,
                 tick_idx,
                 &mut self.inputs_scratch,
@@ -691,7 +709,8 @@ impl ReplayPlayer {
         while self.accum_ms >= step_ms && self.current_tick < self.replay.total_ticks {
             self.accum_ms -= step_ms;
             let tick_idx = self.current_tick;
-            if !self.replay.step_replay_tick(
+            if !self.replay.step_indexed_tick(
+                &self.actions,
                 &mut self.battle,
                 tick_idx,
                 &mut self.inputs_scratch,
@@ -1293,12 +1312,11 @@ impl ReplayPlayer {
     }
 }
 
-fn update_active_aim_for_tick(
-    replay: &TtrepReplay,
-    tick_idx: u32,
+fn update_active_aim_for_tick<'a>(
+    actions: impl Iterator<Item = &'a tank_core::ReplayTickAction>,
     active_aim: &mut ActiveAimSlots,
 ) {
-    for act in replay.tick_actions.iter().filter(|a| a.tick == tick_idx) {
+    for act in actions {
         match &act.kind {
             ReplayActionKind::ClearAim { slot } => {
                 let s = usize::from(*slot);
@@ -1554,6 +1572,12 @@ mod tests {
         for check_tick in [0u32, 42, 85, 100, 108, 114, 139, 140, 75] {
             player.seek_to_tick(check_tick);
             assert_eq!(player.current_tick(), check_tick);
+            let warm = player.take_seek_warmup();
+            if check_tick > 0 {
+                assert_eq!(warm.len(), check_tick.min(12) as usize + 1);
+                assert_eq!(warm.last().unwrap().tick(), player.snapshot().tick());
+                assert!(warm.windows(2).all(|w| w[0].tick() + 1 == w[1].tick()));
+            }
             let expected = &ground_truth_states[check_tick as usize].1;
             assert_eq!(
                 &player.battle().to_state_bytes(),

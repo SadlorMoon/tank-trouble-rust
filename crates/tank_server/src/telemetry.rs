@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MAX_RECENT_MATCHES: usize = 80;
 const MAX_CLIENT_PAYLOAD_BYTES: usize = 8 * 1024;
 const MAX_AUTO_REPLAY_FILES: usize = 100;
-const MAX_REPLAY_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_REPLAY_BYTES: usize = 4 * 1024 * 1024;
 
 static REPLAY_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 static REPLAY_SAVE_LOCK: Mutex<()> = Mutex::new(());

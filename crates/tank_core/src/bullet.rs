@@ -289,6 +289,9 @@ impl Bullet {
                     .filter(|(time, _)| *time == 0.0)
                 {
                     self.step = reflect(self.step, normal);
+                    if tank.equipment() == Some(crate::EquipmentKind::ElToro) {
+                        tank.toro_visuals.hits.push((self.position, self.step));
+                    }
                     if record_repulsion(tank, self.position) {
                         events.push(SimEvent::ShieldHit {
                             owner: tank.id(),

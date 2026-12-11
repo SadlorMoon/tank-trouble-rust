@@ -207,6 +207,15 @@ impl MouseController {
     }
 
     /// Consumes one 25 Hz logical tick of mouse steering and trigger state for human `slot`.
+    /// Consume real mouse edges even while the joystick owns aim. In that case the
+    /// click is still a fire button, not a stale movement/steering target for a later tick.
+    pub fn sample_owned_tick(&mut self, owns_aim:bool, slot:usize, vp:Viewport, snap:&RenderSnapshot, origin:Point) -> MouseTickOutput {
+        let out = self.sample_human_tick(slot,vp,snap,origin);
+        if owns_aim { out } else { MouseTickOutput {
+            input: TankInput {fire:out.input.fire,..Default::default()}, ..Default::default()
+        }}
+    }
+
     pub fn sample_human_tick(
         &mut self,
         slot: usize,

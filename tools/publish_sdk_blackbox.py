@@ -3,7 +3,7 @@
 orphan `sdk-blackbox` branch (for external players and independent AI agents).
 
 Contents exported:
-  - README.md
+  - README.md + SHA256SUMS (exact package manifest)
   - .gitignore
   - bin/tank_arena.exe         (black-box 25Hz engine + built-in Laika & Dummy benchmark opponents + `connect` online bridge)
   - sdk/sim.wasm               (zero-cheat lookahead physics simulator compiled from tank_core)
@@ -19,9 +19,12 @@ Contents exported:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -594,36 +597,76 @@ def audit_no_source_leakage(out_dir: Path) -> None:
                 raise RuntimeError(f"LEAKAGE AUDIT FAILED: token `{tok}` found in {f.relative_to(out_dir)}")
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Build black-box SDK directory for sdk-blackbox branch")
-    parser.add_argument("--out", required=True, help="Target output directory (must be clean or will be populated)")
-    args = parser.parse_args()
+PAYLOAD = frozenset({
+    ".gitignore", "README.md", "bin/tank_arena.exe", "sdk/sim.wasm",
+    "sdk/sim_client.py", "docs/BOT_SDK_4399.md", "docs/rules.json",
+    "templates/python/starter_bot.py", "templates/rust/Cargo.toml",
+    "templates/rust/src/main.rs", "templates/rust/src/protocol.rs",
+    "templates/cpp/starter_bot.cpp", "tools/_common.py", "tools/eval_4399_bot.py",
+    "tools/weapon_drills.py", "tools/cricket_tournament.py",
+})
+MANIFEST = "SHA256SUMS"
 
-    root = Path(__file__).resolve().parent.parent
-    out = Path(args.out).resolve()
-    out.mkdir(parents=True, exist_ok=True)
 
+def is_link(path: Path) -> bool:
+    # Also reject Windows directory junctions/reparse entries (even on Python < 3.12).
+    attrs = path.lstat()
+    return stat.S_ISLNK(attrs.st_mode) or bool(
+        getattr(attrs, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def check_tree(directory: Path, expected: frozenset[str]) -> None:
+    """Allow only the exact regular files and their necessary parent directories."""
+    if is_link(directory) or not directory.is_dir():
+        raise ValueError(f"not an ordinary SDK directory: {directory}")
+    directories = {p.as_posix() for name in expected for p in Path(name).parents if p != Path(".")}
+    seen = set()
+    pending = [directory]
+    while pending:
+        for path in pending.pop().iterdir():
+            name = path.relative_to(directory).as_posix()
+            if is_link(path):
+                raise ValueError(f"SDK links are not allowed: {name}")
+            if path.is_dir() and name in directories:
+                pending.append(path)
+                continue
+            if name not in expected or not path.is_file():
+                raise ValueError(f"unexpected SDK path: {name}")
+            seen.add(name)
+    if seen != expected:
+        raise ValueError(f"missing SDK files: {', '.join(sorted(expected - seen))}")
+
+
+def checksums(directory: Path) -> bytes:
+    lines = []
+    for name in sorted(PAYLOAD):
+        digest = hashlib.sha256()
+        with (directory / name).open("rb") as f:
+            for block in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(block)
+        lines.append(f"{digest.hexdigest()}  {name}\n")
+    return "".join(lines).encode("ascii")
+
+
+def verify(directory: Path) -> None:
+    check_tree(directory, PAYLOAD | {MANIFEST})
+    if (directory / MANIFEST).read_bytes() != checksums(directory):
+        raise ValueError("SDK SHA256SUMS mismatch")
+
+
+def assemble(root: Path, out: Path) -> None:
     arena_exe = root / "target" / "release" / "tank_arena.exe"
     sim_wasm = root / "sdk" / "sim.wasm"
     sim_client = root / "sdk" / "sim_client.py"
-    if not arena_exe.is_file():
-        print(f"error: missing {arena_exe} — build tank_arena release first", file=sys.stderr)
-        return 1
-    if not sim_wasm.is_file():
-        print(f"error: missing {sim_wasm} — build tank_sim_wasm release first", file=sys.stderr)
-        return 1
 
     # 1. Binaries & zero-cheat physics simulator (no obsolete tank_viewer.exe)
     (out / "bin").mkdir(parents=True, exist_ok=True)
     shutil.copy2(arena_exe, out / "bin" / "tank_arena.exe")
-    old_viewer = out / "bin" / "tank_viewer.exe"
-    if old_viewer.exists():
-        old_viewer.unlink()
 
     (out / "sdk").mkdir(parents=True, exist_ok=True)
     shutil.copy2(sim_wasm, out / "sdk" / "sim.wasm")
-    if sim_client.is_file():
-        shutil.copy2(sim_client, out / "sdk" / "sim_client.py")
+    shutil.copy2(sim_client, out / "sdk" / "sim_client.py")
 
     # 2. Docs, authoritative rules.json & README
     (out / "README.md").write_text(SDK_README.strip() + "\n", encoding="utf-8")
@@ -660,9 +703,55 @@ def main() -> int:
         cleaned_tool = sanitize_blackbox_doc(raw_tool)
         (out / "tools" / tool_name).write_text(cleaned_tool, encoding="utf-8")
 
-    # 5. Mandatory zero-leakage verification
+    # No omissions, extra paths, or stale files can enter the manifest.
+    check_tree(out, PAYLOAD)
     audit_no_source_leakage(out)
-    print(f"Black-box SDK assembled & leakage-audited cleanly at: {out}")
+    (out / MANIFEST).write_bytes(checksums(out))
+    verify(out)
+
+
+def require_empty(out: Path) -> None:
+    if (out.exists() or out.is_symlink()) and is_link(out):
+        raise ValueError(f"refusing linked output directory: {out}")
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise ValueError(f"refusing nonempty or non-directory --out: {out}; use a fresh directory")
+
+
+def publish(root: Path, out: Path) -> None:
+    # A sibling temporary directory keeps the final rename on the same volume.
+    # Do not remove, overlay or clean a user's existing files (including .git).
+    require_empty(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=".sdk-stage-") as tmp:
+        stage = Path(tmp) / "package"
+        stage.mkdir()
+        assemble(root, stage)
+        require_empty(out)
+        existed = out.exists()
+        if existed:
+            out.rmdir()  # Windows cannot rename a directory on top of an empty one.
+        try:
+            stage.rename(out)
+        except OSError:
+            if existed and not out.exists():
+                out.mkdir()
+            raise
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Assemble/verify a black-box SDK without touching git")
+    parser.add_argument("--out", required=True, type=Path, help="New or empty output directory")
+    parser.add_argument("--verify", action="store_true", help="Only verify an existing package and SHA256SUMS")
+    args = parser.parse_args()
+    try:
+        if args.verify:
+            verify(args.out)
+        else:
+            publish(Path(__file__).resolve().parent.parent, args.out)
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"Black-box SDK verified: {args.out} ({len(PAYLOAD)} files + {MANIFEST})")
     return 0
 
 

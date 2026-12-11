@@ -310,7 +310,7 @@ pub struct RecordedLocalReplay {
     pub subtitle: String,
     pub total_ticks: u32,
     pub tank_count: u8,
-    pub bytes: Vec<u8>,
+    pub bytes: std::sync::Arc<[u8]>,
 }
 
 pub struct GameSession {
@@ -331,9 +331,9 @@ pub struct GameSession {
     input_bytes_scratch: Vec<u8>,
     recorder: RoundRecorder,
     replay_seq: u32,
-    completed_replays: Vec<Vec<u8>>,
+    completed_replays: Vec<std::sync::Arc<[u8]>>,
     recorded_entries: Vec<RecordedLocalReplay>,
-    pending_upload_replays: Vec<(String, Vec<u8>)>,
+    pending_upload_replays: Vec<(String, std::sync::Arc<[u8]>)>,
     next_brawl_crate_tick: Option<u64>,
     round_start_tick: u64,
     accum_ms: f64,
@@ -463,7 +463,7 @@ impl GameSession {
     /// so unloading the tab or switching to Online/Replay mode never loses or duplicates a match.
     pub fn flush_partial_replay(&mut self) -> Option<(String, Vec<u8>)> {
         let entry = self.seal_recorder_entry(MIN_PARTIAL_REPLAY_TICKS)?;
-        let out = (entry.tag.clone(), entry.bytes.clone());
+        let out = (entry.tag.clone(), entry.bytes.to_vec());
         self.record_completed_entry(entry, false);
         self.recorder = RoundRecorder::start(
             &self.battle,
@@ -533,7 +533,7 @@ impl GameSession {
         std::mem::take(&mut self.sound_cues)
     }
 
-    pub fn drain_pending_upload_replays(&mut self) -> Vec<(String, Vec<u8>)> {
+    pub fn drain_pending_upload_replays(&mut self) -> Vec<(String, std::sync::Arc<[u8]>)> {
         std::mem::take(&mut self.pending_upload_replays)
     }
 
@@ -693,8 +693,9 @@ impl GameSession {
     pub fn toggle_brawl(&mut self) -> bool {
         self.setup.brawl = !self.setup.brawl;
         let count = self.battle.tanks().len();
-        self.battle
-            .set_spread_spawns(self.setup.brawl || self.setup.large_maze || count >= 4);
+        let spread = self.setup.brawl || self.setup.large_maze || count >= 4;
+        self.battle.set_spread_spawns(spread);
+        self.recorder.record_pre_action(ReplayActionKind::SetBrawlMode(self.setup.brawl));
         self.next_brawl_crate_tick = None;
         self.setup.brawl
     }
@@ -981,7 +982,7 @@ impl GameSession {
         })
     }
 
-    pub fn completed_replays(&self) -> &[Vec<u8>] {
+    pub fn completed_replays(&self) -> &[std::sync::Arc<[u8]>] {
         &self.completed_replays
     }
 
@@ -995,18 +996,12 @@ impl GameSession {
         self.render_world_with_touch(painter, viewport, None)
     }
 
-    pub fn render_world_with_touch(
-        &mut self,
-        painter: &mut dyn Painter,
-        viewport: Viewport,
-        touch: Option<&TouchController>,
-    ) -> BusyFrameCounts {
-        let alpha = self.interpolation_alpha();
-        let raw_frame = self.interpolator.frame_f32(alpha);
+    fn local_instant_aim(&self, viewport: Viewport, raw_frame: crate::interpolate::RenderFrame<'_>, touch: Option<&TouchController>) -> Option<(usize, f64)> {
         let raw_origin = arena_origin(raw_frame.snapshot);
         let smooth = self.setup.use_smooth_collision;
-        let instant_aim = self
+        self
             .primary_mouse_human_slot()
+            .filter(|s| Some(*s) != self.primary_touch_human_slot() || touch.is_none_or(TouchController::desktop_aim_allowed))
             .and_then(|s| {
                 self.mouse
                     .live_classic_aim_deg(s, viewport, raw_frame, raw_origin, self.menu_paused, smooth)
@@ -1017,7 +1012,18 @@ impl GameSession {
                 let s = self.primary_touch_human_slot()?;
                 tc.live_classic_aim_deg(s, raw_frame.snapshot, self.menu_paused, smooth)
                     .map(|deg| (s, deg))
-            });
+            })
+    }
+
+    pub fn render_world_with_touch(
+        &mut self,
+        painter: &mut dyn Painter,
+        viewport: Viewport,
+        touch: Option<&TouchController>,
+    ) -> BusyFrameCounts {
+        let alpha = self.interpolation_alpha();
+        let raw_frame = self.interpolator.frame_f32(alpha);
+        let instant_aim = self.local_instant_aim(viewport, raw_frame, touch);
         let frame = raw_frame.with_instant_aim_opt(instant_aim);
         let name_refs: Vec<&str> = self.setup.player_names.iter().map(String::as_str).collect();
         let laika_1v1 = self.is_laika_1v1();
@@ -1057,7 +1063,7 @@ impl GameSession {
                 laika_1v1,
             );
 
-            if !self.menu_paused && self.mouse.mode() != MouseMode::Off {
+            if !self.menu_paused && self.mouse.mode() != MouseMode::Off && (self.primary_mouse_human_slot() != self.primary_touch_human_slot() || touch.is_none_or(TouchController::desktop_aim_allowed)) {
                 if let Some(controlled_slot) = self.primary_mouse_human_slot() {
                     let active_skin = self.renderer.skin().filter(|_| self.use_skin);
                     self.mouse.draw_reticle(
@@ -1125,7 +1131,7 @@ impl GameSession {
             subtitle,
             total_ticks: rep.total_ticks,
             tank_count: rep.tank_count,
-            bytes,
+            bytes: bytes.into(),
         })
     }
 
@@ -1230,6 +1236,8 @@ impl GameSession {
         let kb_ticks = self.keyboard.next_tick_3p();
         let single_human_merged = or_inputs(kb_ticks[0], kb_ticks[1]);
         let touch_slot = self.primary_touch_human_slot();
+        let mouse_allowed = self.primary_mouse_human_slot() != touch_slot
+            || touch.as_deref().is_none_or(TouchController::desktop_aim_allowed);
         let touch_sample = touch_slot.map(|t_slot| {
             let mut from_controller = match touch {
                 Some(tc) => tc.sample_tick(Some(&prev_snapshot), t_slot),
@@ -1248,7 +1256,7 @@ impl GameSession {
             mouse_slot.map(|slot| {
                 let out = self
                     .mouse
-                    .sample_human_tick(slot, viewport, &prev_snapshot, origin);
+                    .sample_owned_tick(mouse_allowed, slot, viewport, &prev_snapshot, origin);
                 (slot, out)
             })
         } else {
@@ -1564,6 +1572,100 @@ mod tests {
     use tank_core::TtrepReplay;
 
     #[test]
+    fn seed4399_hybrid_aim_same_owner_at_display_logic_and_reacquisition() {
+        let vp = Viewport::from_backing_pixels(692,480);
+        let mut headings = vec![];
+        for (mouse, stick) in [(false,false), (true,false), (false,true), (true,true)] {
+            let mut s = GameSession::new(4399,None);
+            s.start_match(MatchSetup::from_preset(DuelPreset::LocalTwo,false,false,5,4399));
+            s.mouse_mut().set_mode(MouseMode::Classic);
+            let mut touch = TouchController::default();
+            let snap = s.snapshot();
+            let origin = arena_origin(snap);
+            let pos = snap.tanks()[0].pose.position;
+            let theta = (328.265_f64 - 90.0).to_radians();
+            // World-space fixture, so an unrelated viewport/maze anchor change cannot change the target.
+            let (sx, sy) = crate::render::arena_view(snap, origin).apply(
+                (pos.x + theta.cos() * 30.0 + origin.x) as f32,
+                (pos.y + theta.sin() * 30.0 + origin.y) as f32);
+            let (bx, by) = vp.stage_to_backing().apply(sx,sy);
+            if mouse { s.mouse_mut().on_pointer_move(bx/vp.dpr,by/vp.dpr,true); }
+            if stick {
+                touch.activate_from_touch();
+                assert!(touch.on_pointer_down(7,170.0,260.0,true,vp,false).is_some());
+                assert!(touch.on_pointer_move(7,275.0,260.0,true,vp));
+                touch.on_physical_mouse_activity(); // physical movement cannot steal a held stick.
+                assert!(!touch.desktop_aim_allowed());
+            }
+            let initial = s.battle().tanks()[0].pose().angle_deg;
+            let expected = if stick { 90.0 } else if mouse { 328.265 } else { initial };
+            let shown = s.local_instant_aim(vp, s.interpolator.frame_f32(0.2), Some(&touch))
+                .map_or(initial, |(_,a)| a);
+            assert!((shown - expected).abs() < 0.01, "display: {mouse}/{stick}: {shown} vs {expected}");
+            s.step_ticks_exact_with_touch(1,vp,Some(&mut touch));
+            let actual = s.battle().tanks()[0].pose().angle_deg;
+            assert!((actual - expected).abs() < 0.01, "logic: {mouse}/{stick}: {actual} vs {expected}");
+            headings.push(actual);
+            if mouse && stick {
+                assert!(touch.on_pointer_up(7));
+                assert!(s.local_instant_aim(vp,s.interpolator.frame_f32(0.2),Some(&touch)).is_none());
+                s.step_ticks_exact_with_touch(1,vp,Some(&mut touch));
+                assert!((s.battle().tanks()[0].pose().angle_deg-90.0).abs()<0.01);
+                touch.on_physical_mouse_activity();
+                assert!(s.local_instant_aim(vp,s.interpolator.frame_f32(0.2),Some(&touch)).is_some());
+            }
+        }
+        assert!((headings[1]-headings[3]).abs() > 200.0);
+    }
+
+    #[test]
+    fn remote_missile_stick_override_ignores_stale_desktop_target() {
+        let vp = Viewport::from_backing_pixels(692,480);
+        let mut s = GameSession::new(4399,None);
+        s.start_match(MatchSetup::from_preset(DuelPreset::LocalTwo,false,false,5,4399));
+        assert!(s.battle.debug_set_weapon(0, WeaponKind::RcMissile));
+        s.interpolator.refresh_sandbox(&s.battle);
+        s.mouse_mut().set_mode(MouseMode::Classic);
+        s.mouse_mut().on_pointer_move(360.,75.,true);
+        let mut touch = TouchController::default();
+        touch.activate_from_touch();
+        assert!(touch.on_pointer_down(9,170.,260.,true,vp,false).is_some());
+        assert!(touch.on_pointer_move(9,275.,260.,true,vp));
+        s.set_touch_override(Some(TankInput {fire:true,..TankInput::default()}));
+        s.step_ticks_exact_with_touch(1,vp,Some(&mut touch));
+        s.set_touch_override(None);
+        let before = s.snapshot().projectiles().iter().find(|p| p.kind == tank_core::ProjectileKind::RcMissile).unwrap().position;
+        s.step_ticks_exact_with_touch(1,vp,Some(&mut touch));
+        let replay = s.recorder.build_replay(1).unwrap();
+        assert!(replay.tick_actions.iter().any(|a| matches!(a.kind,
+            ReplayActionKind::RemoteAim{slot:0,x,y} if a.tick == 1 && (f64::from(x)-before.x-120.).abs() < 0.001 && (f64::from(y)-before.y).abs() < 0.001)));
+    }
+
+    #[test]
+    fn natural_round_end_after_brawl_toggle_replays_bit_exactly() {
+        for seed in [4399, 7, 78] {
+            let vp = Viewport::from_backing_pixels(692, 480);
+            let mut session = GameSession::new(seed, None);
+            session.start_match(MatchSetup::from_preset(DuelPreset::VsLaika, false, false, 5, seed));
+            session.step_ticks_exact(4, vp);
+            assert!(session.toggle_brawl());
+            let round = session.battle().round_number();
+            for _ in 0..5000 {
+                session.step_ticks_exact(1, vp);
+                if session.battle().round_number() != round { break; }
+            }
+            assert_ne!(session.battle().round_number(), round, "no natural end for {seed}");
+            let bytes = &session.recorded_entries().last().unwrap().bytes;
+            let replay = tank_core::TtrepReplay::decode(bytes).unwrap();
+            assert!(replay.tick_actions.iter().any(|a| a.tick == 4 && a.kind == ReplayActionKind::SetBrawlMode(true)));
+            let mut rb = replay.build_battle().unwrap();
+            let (mut inputs, mut hits) = (vec![], vec![]);
+            for i in 0..replay.total_ticks { assert!(replay.step_replay_tick(&mut rb, i, &mut inputs, &mut hits)); }
+            assert_eq!(rb.to_state_bytes(), session.battle().to_state_bytes(), "seed={seed}");
+        }
+    }
+
+    #[test]
     fn non_human_slots_never_receive_mouse_aim_and_3p_routes_mouse_to_p3() {
         let mut session = GameSession::new(0x4399_0001, None);
         assert_eq!(session.primary_mouse_human_slot(), Some(0));
@@ -1838,6 +1940,8 @@ mod tests {
         assert_eq!(uploads.len(), 1);
         assert!(uploads[0].0.starts_with("local_"));
 
+        assert!(std::sync::Arc::ptr_eq(&uploads[0].1, &session.recorded_entries()[0].bytes));
+        assert!(std::sync::Arc::ptr_eq(&uploads[0].1, &session.completed_replays()[0]));
         let raw_ttrep = &session.completed_replays()[0];
         let decoded = TtrepReplay::decode(raw_ttrep).expect("valid .ttrep v2 binary");
         assert!(decoded.total_ticks > 20);

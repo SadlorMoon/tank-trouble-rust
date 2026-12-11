@@ -100,6 +100,9 @@ pub enum ReplayActionKind {
     SetEquipment { slot: u8, equip_id: u8 },
     /// 步进后乱斗额外刷箱（对应 `brawl_mode` 每 50 tick 额外刷箱）
     BrawlSpawnCrate,
+    /// Actual local brawl switch. Large fixed-maze / 4+ games retain spread spawns when off.
+    /// Extra crate attempts are separate explicit post-step events.
+    SetBrawlMode(bool),
     /// 队内自由文本消息记录（仅元数据，不影响物理步进与 RNG）
     TeamSay { slot: u8, text: String },
 }
@@ -163,6 +166,39 @@ pub struct TtrepReplay {
     pub tick_actions: Vec<ReplayTickAction>,
 }
 
+/// Stable counting index. Construction is O(T+A), lookup is O(1), even for old
+/// hand-authored v2 streams with out-of-order actions; entry order within a tick is preserved.
+pub struct ReplayActionIndex {
+    offsets: Vec<u32>,
+    order: Vec<u32>,
+}
+
+impl ReplayActionIndex {
+    pub fn new(replay: &TtrepReplay) -> Self {
+        let mut offsets = vec![0u32; replay.total_ticks as usize + 1];
+        for a in &replay.tick_actions {
+            if a.tick < replay.total_ticks { offsets[a.tick as usize + 1] += 1; }
+        }
+        for i in 1..offsets.len() { offsets[i] += offsets[i-1]; }
+        let mut cursor = offsets.clone();
+        let mut order = vec![0u32; *offsets.last().unwrap_or(&0) as usize];
+        for (i, a) in replay.tick_actions.iter().enumerate() {
+            if a.tick < replay.total_ticks {
+                let pos = &mut cursor[a.tick as usize];
+                order[*pos as usize] = i as u32;
+                *pos += 1;
+            }
+        }
+        Self { offsets, order }
+    }
+
+    pub fn at<'a>(&'a self, replay: &'a TtrepReplay, tick: u32) -> impl Iterator<Item=&'a ReplayTickAction> + Clone {
+        let range = self.offsets.get(tick as usize..).and_then(|x| x.get(..2))
+            .map_or(0..0, |x| x[0] as usize..x[1] as usize);
+        self.order[range].iter().map(|i| &replay.tick_actions[*i as usize])
+    }
+}
+
 impl TtrepReplay {
     pub fn battle_options(&self) -> BattleOptions {
         BattleSettings {
@@ -190,7 +226,11 @@ impl TtrepReplay {
 
     /// 将 `tick_index` 步进前需要生效的附加动作（鼠标瞄准、沙盒调试等）应用到 `battle`。
     pub fn apply_pre_step_actions(&self, battle: &mut Battle, tick_index: u32) {
-        for act in self.tick_actions.iter().filter(|a| a.tick == tick_index) {
+        self.apply_pre(battle, self.tick_actions.iter().filter(|a| a.tick == tick_index));
+    }
+
+    fn apply_pre<'a>(&self, battle: &mut Battle, actions: impl Iterator<Item = &'a ReplayTickAction>) {
+        for act in actions {
             match &act.kind {
                 ReplayActionKind::ClearAim { slot } => {
                     let s = usize::from(*slot);
@@ -209,6 +249,7 @@ impl TtrepReplay {
                     battle.set_mouse_aim(s, None);
                     battle.set_remote_aim(s, Some(p));
                 }
+                ReplayActionKind::SetBrawlMode(enabled) => battle.set_spread_spawns(*enabled || self.fixed_maze.is_some() || self.tank_count >= 4),
                 ReplayActionKind::SpawnCrate => {
                     let _ = battle.debug_spawn_crate();
                 }
@@ -240,7 +281,11 @@ impl TtrepReplay {
 
     /// 将 `tick_index` 步进后需要生效的附加动作（乱斗定时刷箱）应用到 `battle`。
     pub fn apply_post_step_actions(&self, battle: &mut Battle, tick_index: u32) {
-        for act in self.tick_actions.iter().filter(|a| a.tick == tick_index) {
+        Self::apply_post(battle, self.tick_actions.iter().filter(|a| a.tick == tick_index));
+    }
+
+    fn apply_post<'a>(battle: &mut Battle, actions: impl Iterator<Item = &'a ReplayTickAction>) {
+        for act in actions {
             match &act.kind {
                 ReplayActionKind::BrawlSpawnCrate => {
                     let _ = battle.debug_spawn_crate();
@@ -270,11 +315,21 @@ impl TtrepReplay {
         inputs_buf: &mut Vec<TankInput>,
         hits_buf: &mut Vec<Hit>,
     ) -> bool {
+        self.step_with_actions(battle, tick_index, inputs_buf, hits_buf, self.tick_actions.iter().filter(|a| a.tick == tick_index))
+    }
+
+    pub fn step_indexed_tick(&self, index: &ReplayActionIndex, battle: &mut Battle, tick_index: u32,
+        inputs_buf: &mut Vec<TankInput>, hits_buf: &mut Vec<Hit>) -> bool {
+        self.step_with_actions(battle, tick_index, inputs_buf, hits_buf, index.at(self, tick_index))
+    }
+
+    fn step_with_actions<'a>(&self, battle: &mut Battle, tick_index: u32, inputs_buf: &mut Vec<TankInput>,
+        hits_buf: &mut Vec<Hit>, actions: impl Iterator<Item = &'a ReplayTickAction> + Clone) -> bool {
         let Some(row) = self.tick_inputs(tick_index) else {
             return false;
         };
         let count = usize::from(self.tank_count);
-        self.apply_pre_step_actions(battle, tick_index);
+        self.apply_pre(battle, actions.clone());
         inputs_buf.clear();
         for &b in &row[..count] {
             inputs_buf.push(decode_input(b));
@@ -282,7 +337,7 @@ impl TtrepReplay {
         if battle.step_into(inputs_buf, hits_buf).is_err() {
             return false;
         }
-        self.apply_post_step_actions(battle, tick_index);
+        Self::apply_post(battle, actions);
         true
     }
 
@@ -395,6 +450,7 @@ impl TtrepReplay {
                         buf.push(*slot);
                         buf.push(*equip_id);
                     }
+                    ReplayActionKind::SetBrawlMode(enabled) => buf.extend_from_slice(&[8, u8::from(*enabled)]),
                     ReplayActionKind::BrawlSpawnCrate => {
                         buf.push(6);
                     }
@@ -507,6 +563,7 @@ impl TtrepReplay {
                         equip_id: r.u8()?,
                     },
                     6 => ReplayActionKind::BrawlSpawnCrate,
+                    8 => ReplayActionKind::SetBrawlMode(r.bool("brawl_mode")?),
                     7 => {
                         let slot = r.u8()?;
                         let len = usize::from(r.u16()?);

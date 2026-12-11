@@ -2172,3 +2172,332 @@ async fn live_online_bot_bridge_connect_plays_full_2v2_round_with_human_mouse_an
 
     let _ = std::fs::remove_dir_all(&temp_root);
 }
+
+// T6.11: send the complete sub-tick burst in one websocket flush; no sleeps between
+// key events. Each observation below is an actual authoritative 25 Hz broadcast.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t611_loopback_fire_edges_explicit_reset_and_pure_five_key_bridge() {
+    let srv = spawn_server(ServerConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        auto_record_replays: false,
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let mut human = TestClient::connect(&srv.ws_url()).await;
+    let mut bot = TestClient::connect(&srv.ws_url()).await;
+    for (c, role) in [
+        (&mut human, SeatRole::Human),
+        (&mut bot, SeatRole::BotBridge),
+    ] {
+        c.send(&ClientMsg::JoinRoom {
+            room_id: "t611edges".into(),
+            player_name: format!("{role:?}"),
+            role,
+            reconnect_token: None,
+        })
+        .await;
+        assert!(matches!(c.recv().await, ServerMsg::Welcome { .. }));
+        c.send(&ClientMsg::SetReady { ready: true }).await;
+    }
+    human
+        .send(&ClientMsg::HostCommand(HostAction::StartMatch {
+            seed: Some(4399),
+        }))
+        .await;
+    let mut reference = loop {
+        match human.recv().await {
+            ServerMsg::MatchStart(i) => {
+                break Battle::new_configured_round(
+                    usize::from(i.tank_count),
+                    i.options,
+                    i.fixed_maze,
+                    i.seed,
+                    i.spread_spawns,
+                    i.team_2v2,
+                )
+                .unwrap()
+            }
+            ServerMsg::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    };
+    async fn tick(c: &mut TestClient, reference: &mut Battle) -> tank_net::TickFrame {
+        loop {
+            let (msg, aims, _) =
+                tank_net::decode_server_msg_ext(&c.recv_raw_binary().await).unwrap();
+            if let ServerMsg::TickBroadcast(frame) = msg {
+                assert!(
+                    aims.get(1).copied().flatten().is_none(),
+                    "bot must not broadcast either aim mode"
+                );
+                if frame.tick <= reference.tick() {
+                    continue;
+                }
+                assert_eq!(frame.tick, reference.tick() + 1);
+                step_local(reference, &frame.inputs); // strictly 5-key reference; never applies mouse aim
+                if let Some(checksum) = frame.server_checksum {
+                    assert_eq!(checksum, reference.state_checksum());
+                }
+                return frame;
+            }
+        }
+    }
+    async fn burst(c: &mut TestClient, tick: u64, keys: &[u8]) {
+        for &key in keys {
+            let msg = if key == 0x80 {
+                ClientMsg::ResetHumanInput { tick }
+            } else {
+                ClientMsg::InputTick {
+                    tick,
+                    input_byte: key,
+                    client_checksum: None,
+                }
+            };
+            c.ws.feed(Message::Binary(msg.encode())).await.unwrap();
+        }
+        c.ws.flush().await.unwrap();
+    }
+    let first = tick(&mut human, &mut reference).await;
+    burst(&mut human, first.tick, &[16, 0]).await;
+    let t = tick(&mut human, &mut reference).await;
+    assert_eq!(t.inputs[0], 16);
+    assert_eq!(tick(&mut human, &mut reference).await.inputs[0], 0);
+    // Three presses in one inter-tick interval; latest axis (forward) applies right away.
+    burst(&mut human, reference.tick(), &[16, 0, 16, 0, 16, 1]).await;
+    for expected in [17, 1, 17, 1, 17, 1] {
+        assert_eq!(tick(&mut human, &mut reference).await.inputs[0], expected);
+    }
+    burst(&mut human, reference.tick(), &[16, 16]).await;
+    for _ in 0..3 {
+        assert_eq!(tick(&mut human, &mut reference).await.inputs[0], 16);
+    }
+    burst(&mut human, reference.tick(), &[0, 16, 0, 16, 0, 0x80]).await;
+    for _ in 0..3 {
+        assert_eq!(tick(&mut human, &mut reference).await.inputs[0], 0);
+    }
+    for mode in [1, 2] {
+        let bytes = tank_net::encode_client_input_ext(
+            reference.tick(),
+            8,
+            None,
+            tank_net::MouseAimInput::new(mode, 0.0, 0.0),
+            None,
+        );
+        bot.send_raw_binary(bytes).await;
+        let t = tick(&mut human, &mut reference).await;
+        assert_eq!(t.inputs[1], 8, "bot turning key must not be delayed");
+    }
+    while reference.tick() < 25 {
+        tick(&mut human, &mut reference).await;
+    }
+    human
+        .send(&ClientMsg::RequestSnapshot {
+            from_tick: reference.tick(),
+        })
+        .await;
+    loop {
+        let raw = human.recv_raw_binary().await;
+        let (msg, _, _) = tank_net::decode_server_msg_ext(&raw).unwrap();
+        match msg {
+            ServerMsg::TickBroadcast(frame) => {
+                step_local(&mut reference, &frame.inputs);
+            }
+            ServerMsg::StateSnapshot { tick, state_bytes } if tick == reference.tick() => {
+                let server_battle = Battle::from_state_bytes(&state_bytes).unwrap();
+                assert_eq!(
+                    server_battle.snapshot().tanks()[1].pose.angle_deg,
+                    reference.snapshot().tanks()[1].pose.angle_deg
+                );
+                assert_eq!(server_battle.state_checksum(), reference.state_checksum());
+                break;
+            }
+            _ => {}
+        }
+    }
+    human.close().await;
+    bot.close().await;
+    srv.shutdown().await;
+}
+
+// Run the IDENTICAL Python file in all three supported bot hosts. The live room contains
+// external run_connect (seat 1), internal community ModBot (seat 2) and an enemy ModBot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t611_team_qa_across_arena_external_bridge_and_internal_modbot() {
+    use std::fs;
+    use tank_arena::{run_arena, run_connect, ArenaConfig, BotSpec, ConnectConfig};
+    let root = std::env::temp_dir().join(format!(
+        "tank611qa-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let dir = root.join("mods/bots/teamqa");
+    let web = root.join("web");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&web).unwrap();
+    let script = dir.join("bot.py");
+    fs::write(&script, include_bytes!("fixtures/team_qa.py")).unwrap();
+    fs::write(dir.join("bot.json"),r#"{"id":"teamqa","name":"TeamQA","author":"T6","version":"1","command":["python","bot.py"]}"#).unwrap();
+    let cmd = format!("python -u \"{}\"", script.display());
+    let check_traces = || {
+        for (slot, expected) in [
+            (1, vec!["Q2", "A2:Q1"]),
+            (2, vec!["Q1", "A1:Q2"]),
+            (3, vec![]),
+        ] {
+            let path = dir.join(format!("obs-{slot}.jsonl"));
+            let raw = fs::read_to_string(&path).unwrap();
+            let mut got = Vec::new();
+            for line in raw.lines() {
+                let messages: Vec<serde_json::Value> = serde_json::from_str(line).unwrap();
+                for msg in messages {
+                    got.push(msg["text"].as_str().unwrap().to_owned());
+                }
+            }
+            assert_eq!(got, expected, "team-filtered observation of {slot}");
+            fs::remove_file(path).unwrap();
+        }
+    };
+    let check_replay = |replay: &tank_core::TtrepReplay| {
+        let msgs = replay.team_messages();
+        for (slot, text) in [
+            (1, "Q1"),
+            (2, "Q2"),
+            (3, "private-other-team"),
+            (1, "A1:Q2"),
+            (2, "A2:Q1"),
+        ] {
+            assert_eq!(
+                msgs.iter()
+                    .filter(|(_, s, t)| *s == slot && *t == text)
+                    .count(),
+                1,
+                "{slot}/{text}: {msgs:?}"
+            );
+        }
+    };
+    let answer = BotSpec::Command(cmd.clone());
+    let arena = run_arena(&ArenaConfig {
+        bots: vec![
+            BotSpec::Dummy,
+            answer.clone(),
+            answer.clone(),
+            answer.clone(),
+        ],
+        teams: Some(vec![0, 0, 0, 1]),
+        max_ticks: 42,
+        seed: 4399,
+        timeout_ms: 1000,
+        ..ArenaConfig::default()
+    })
+    .unwrap();
+    check_replay(&arena.replay);
+    check_traces();
+
+    let srv = spawn_server(ServerConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        web_dir: Some(web),
+        auto_record_replays: true,
+        ..ServerConfig::default()
+    })
+    .await
+    .unwrap();
+    let addr = srv.local_addr();
+    let mut host = TestClient::connect(&srv.ws_url()).await;
+    host.send(&ClientMsg::JoinRoom {
+        room_id: "t611qa".into(),
+        player_name: "Host".into(),
+        role: SeatRole::Human,
+        reconnect_token: None,
+    })
+    .await;
+    assert!(matches!(host.recv().await, ServerMsg::Welcome { .. }));
+    host.send(&ClientMsg::SetReady { ready: true }).await;
+    // Finite-lived byte-transparent pipe, solely to close the real blocking bridge after the assertions.
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("ws://{}", proxy.local_addr().unwrap());
+    let (stop, done) = tokio::sync::oneshot::channel::<()>();
+    let pump = tokio::spawn(async move {
+        let (mut front, _) = proxy.accept().await.unwrap();
+        let mut back = TcpStream::connect(addr).await.unwrap();
+        tokio::select! {_ = tokio::io::copy_bidirectional(&mut front,&mut back)=>{},_ = done=>{}}
+    });
+    let bridge = tokio::task::spawn_blocking(move || {
+        run_connect(&ConnectConfig {
+            server: proxy_url,
+            room: "t611qa".into(),
+            bot: answer,
+            name: Some("QA-bridge".into()),
+            timeout_ms: 150,
+            auto_ready: true,
+            max_rounds: None,
+        })
+    });
+    loop {
+        if let ServerMsg::LobbyUpdate { seats, .. } = host.recv().await {
+            if seats.get(1).is_some_and(|s| s.occupied && s.ready) {
+                break;
+            }
+        }
+    }
+    host.send(&ClientMsg::HostCommand(HostAction::AddBot { bot_kind: 10 }))
+        .await;
+    host.send(&ClientMsg::HostCommand(HostAction::AddBot { bot_kind: 10 }))
+        .await;
+    host.send(&ClientMsg::HostCommand(HostAction::SetTeams {
+        len: 4,
+        teams: [0, 0, 0, 1, 255, 255, 255, 255],
+    }))
+    .await;
+    host.send(&ClientMsg::HostCommand(HostAction::StartMatch {
+        seed: Some(4399),
+    }))
+    .await;
+    let mut got = Vec::new();
+    loop {
+        let (msg, _, msgs) =
+            tank_net::decode_server_msg_ext(&host.recv_raw_binary().await).unwrap();
+        got.extend(msgs.into_iter().map(|m| (m.from, m.text)));
+        match msg {
+            ServerMsg::TickBroadcast(f) if f.tick >= 48 => break,
+            ServerMsg::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        got.len(),
+        4,
+        "expected only allied, nonduplicate WS messages: {got:?}"
+    );
+    for (slot, text) in [(1, "Q1"), (2, "Q2"), (1, "A1:Q2"), (2, "A2:Q1")] {
+        assert!(got.contains(&(slot, text.into())));
+    }
+    host.send(&ClientMsg::HostCommand(HostAction::RestartRound))
+        .await;
+    loop {
+        if let ServerMsg::StateSnapshot { tick, .. } = host.recv().await {
+            if tick >= 48 {
+                break;
+            }
+        }
+    }
+    let _ = stop.send(());
+    pump.await.unwrap();
+    let _closed_transport = timeout(Duration::from_secs(5), bridge)
+        .await
+        .expect("bridge stops on closed transport")
+        .unwrap();
+    check_traces();
+    let rep = fs::read_dir(root.join("replays"))
+        .unwrap()
+        .flatten()
+        .find(|e| e.path().extension().is_some_and(|a| a == "ttrep"))
+        .unwrap();
+    check_replay(&tank_core::TtrepReplay::load_from_file(rep.path()).unwrap());
+    host.close().await;
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

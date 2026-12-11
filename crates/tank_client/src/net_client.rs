@@ -514,6 +514,20 @@ impl NetClient {
         }
     }
 
+    /// Cancel unsampled human fire edges immediately, unlike an ordinary all-keys-up sample.
+    pub fn reset_human_input(&mut self) {
+        if self.state != NetConnState::InMatch
+            || self.role != SeatRole::Human
+            || self.your_slot.is_none()
+        {
+            return;
+        }
+        if let Some(battle) = &self.battle {
+            let msg = ClientMsg::ResetHumanInput { tick: battle.tick() };
+            self.outbound.push(NetOutbound::SendBinary(msg.encode()));
+        }
+    }
+
     pub fn send_human_input(&mut self, input_byte: u8, mouse: Option<MouseAimInput>) {
         self.send_local_input(decode_input_byte(input_byte), mouse);
     }
@@ -1353,23 +1367,20 @@ impl NetClient {
         state_bytes: &[u8],
         snap_brawl_due: Option<u64>,
     ) -> Result<(), String> {
-        let prev_sig = self
-            .battle
-            .as_ref()
-            .map(|b| (b.round_number(), b.tick(), b.state_checksum()));
         let corrected_battle = Battle::from_state_bytes(state_bytes)
             .map_err(|e| format!("权威状态快照解码失败: {e}"))?;
-        let new_sig = (
-            corrected_battle.round_number(),
-            corrected_battle.tick(),
-            corrected_battle.state_checksum(),
-        );
+        // Re-encode both sides: a legacy packet may encode identical semantics differently.
+        // A matching presentation checksum cannot detect advanced spawn RNG/deadlines.
+        let previous = self.battle.as_ref().map(|local| (
+            local.round_number(),
+            local.to_state_bytes() == corrected_battle.to_state_bytes(),
+        ));
 
         self.state = NetConnState::InMatch;
         self.desync_detected = false;
         self.last_snapshot_req_tick = None;
 
-        if prev_sig.is_some_and(|(prev_r, _, _)| prev_r != new_sig.0) {
+        if previous.is_some_and(|(round, _)| round != corrected_battle.round_number()) {
             self.next_brawl_crate_tick = None;
             self.last_say_sent_tick = None;
         }
@@ -1393,7 +1404,7 @@ impl NetClient {
         }
 
         let names = self.recorder_names_for_battle(&corrected_battle);
-        match prev_sig {
+        match previous {
             None => {
                 self.interpolator = Some(Interpolator::new(&corrected_battle));
                 self.interp_elapsed_ms = 0.0;
@@ -1407,7 +1418,7 @@ impl NetClient {
                 }
                 self.battle = Some(corrected_battle);
             }
-            Some(sig) if sig == new_sig => {
+            Some((_, true)) => {
                 // Local simulation matched authoritative server state 100% — preserve continuous `.ttrep` recorder!
                 if let Some(interp) = self.interpolator.as_mut() {
                     interp.refresh_sandbox(&corrected_battle);
@@ -2076,6 +2087,48 @@ mod tests {
             );
         }
         (rep.total_ticks, battle.state_checksum())
+    }
+
+    #[test]
+    fn seed_78_hidden_rng_snapshot_seals_once_and_reanchors_to_full_state() {
+        let options = RoomConfig::default().to_battle_options();
+        let info = MatchStartInfo { seed: 78, options, tank_count: 2, fixed_maze: None,
+            seat_names: vec!["A".into(), "B".into()], your_slot: Some(0), brawl_mode: false,
+            spread_spawns: false, team_2v2: false };
+        let mut authority = Battle::new_configured_round(2, options, None, 78, false, false).unwrap();
+        let mut client = NetClient::new();
+        client.on_ws_binary(&ServerMsg::MatchStart(info).encode(), 0.0).unwrap();
+        for tick in 1..=1000 {
+            authority.step(&[TankInput::default(); 2]).unwrap();
+            let packet = ServerMsg::TickBroadcast(TickFrame { tick, inputs: vec![0; 2],
+                server_checksum: Some(authority.state_checksum()) });
+            client.on_ws_binary(&packet.encode(), 40.0 * tick as f64).unwrap();
+            if tick == 26 {
+                let before = authority.to_state_bytes();
+                let visible = authority.state_checksum();
+                assert!(!authority.debug_spawn_crate());
+                assert_eq!(visible, authority.state_checksum());
+                assert_ne!(before, authority.to_state_bytes());
+            }
+            if tick == 26 || tick % 100 == 0 {
+                let state = authority.to_state_bytes();
+                client.on_ws_binary(&ServerMsg::StateSnapshot { tick, state_bytes: state.clone() }.encode(), 40.0 * tick as f64).unwrap();
+                assert_eq!(client.battle().unwrap().to_state_bytes(), state);
+                let sealed = client.drain_completed_replays();
+                if tick == 26 {
+                    assert_eq!(sealed.len(), 1);
+                    assert_eq!(sealed[0].replay.total_ticks, 26);
+                } else { assert!(sealed.is_empty(), "identical periodic snapshot cut recorder at {tick}"); }
+            }
+        }
+        let (_, bytes) = client.flush_partial_replay_for_unload().unwrap();
+        let replay = tank_core::TtrepReplay::decode(&bytes).unwrap();
+        assert_eq!(replay.total_ticks, 974);
+        let mut rb = replay.build_battle().unwrap();
+        let (mut inputs, mut hits) = (vec![], vec![]);
+        for i in 0..replay.total_ticks { assert!(replay.step_replay_tick(&mut rb,i,&mut inputs,&mut hits)); }
+        assert_eq!(rb.to_state_bytes(), authority.to_state_bytes());
+        assert_eq!(client.battle().unwrap().to_state_bytes(), authority.to_state_bytes());
     }
 
     #[test]

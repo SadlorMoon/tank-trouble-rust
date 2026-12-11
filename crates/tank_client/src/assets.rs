@@ -27,6 +27,11 @@ pub const DEFAULT_4399_SKIN_PATHS: &[&str] = &[
     "crates/remote.png",
     "crates/unlabeled_target.png",
     "crates/unlabeled_triangles.png",
+    "hud/side_outline.png",
+    "hud/side_turret_base.png",
+    "hud/side_turret_overlay.png",
+    "hud/side_tracks_base.png",
+    "hud/side_tracks_overlay.png",
     "effects/scope_circle.png",
     "effects/scope_circle_active.png",
     "effects/scope_cross.png",
@@ -99,9 +104,14 @@ struct BuiltinSpriteSpec {
     anchor: (f32, f32),
 }
 
-/// Built-in 99-sprite registration & alias table extracted from `local_assets/skins/4399_original/manifest.json`
+/// Built-in sprite registration & alias table extracted from `local_assets/skins/4399_original/manifest.json`
 /// so browser packs loaded solely from [`DEFAULT_4399_SKIN_PATHS`] resolve all aliases and anchors without `manifest.json`.
 const BUILTIN_4399_SPRITES: &[BuiltinSpriteSpec] = &[
+    BuiltinSpriteSpec { path: "hud/side_outline.png", file: "hud/side_outline.png", anchor: (144.0, 114.0) },
+    BuiltinSpriteSpec { path: "hud/side_turret_base.png", file: "hud/side_turret_base.png", anchor: (144.0, 114.0) },
+    BuiltinSpriteSpec { path: "hud/side_turret_overlay.png", file: "hud/side_turret_overlay.png", anchor: (144.0, 114.0) },
+    BuiltinSpriteSpec { path: "hud/side_tracks_base.png", file: "hud/side_tracks_base.png", anchor: (144.0, 114.0) },
+    BuiltinSpriteSpec { path: "hud/side_tracks_overlay.png", file: "hud/side_tracks_overlay.png", anchor: (144.0, 114.0) },
     BuiltinSpriteSpec { path: "tank/hull_base.png", file: "tank/hull_base.png", anchor: (120.0, 160.0) },
     BuiltinSpriteSpec { path: "tank/hull_overlay.png", file: "tank/hull_overlay.png", anchor: (122.0, 162.0) },
     BuiltinSpriteSpec { path: "tank/turrets/bullet_base.png", file: "tank/turrets/bullet_base.png", anchor: (90.0, 220.0) },
@@ -458,6 +468,7 @@ impl LaikaPose {
 
 #[derive(Clone, Debug, Default)]
 pub struct Skin {
+    side_tanks: Option<TeamSprites>,
     hull: Option<TeamSprites>,
     turrets: [Option<TeamSprites>; WEAPONS.len()],
     pub crate_pickup: Option<Sprite>,
@@ -486,6 +497,7 @@ impl Skin {
 
     fn from_pack(pack: &Pack<'_>) -> Option<Self> {
         let mut skin = Self {
+            side_tanks: pack.side_tanks(),
             hull: pack.tinted("tank/hull", true),
             turrets: WEAPONS.map(|name| pack.tinted(&format!("tank/turrets/{name}"), false)),
             crate_pickup: pack.sprite("crates/crate.png"),
@@ -534,6 +546,7 @@ impl Skin {
                             name,
                             "bullet.png" | "frag.png" | "fragment.png" | "gatling.png"
                         ),
+                        "hud" => name == "side_outline.png",
                         _ => false,
                     };
                     if core || layer_file(name) {
@@ -559,7 +572,7 @@ impl Skin {
     }
 
     fn into_usable(self) -> Option<Self> {
-        (self.hull.is_some()
+        (self.side_tanks.is_some() || self.hull.is_some()
             || self.turrets.iter().any(Option::is_some)
             || self.crate_pickup.is_some()
             || self.crates.iter().any(Option::is_some)
@@ -700,6 +713,11 @@ impl Skin {
             CrateItem::Shield => "shield",
         };
         self.sprite_named(&format!("crates/icons/{name}.png"))
+    }
+
+    /// Standard accessory-free Tank.swf #304 scoreboard sprite, one cached bitmap per palette.
+    pub fn side_tank(&self, team: Team) -> Option<&Sprite> {
+        self.side_tanks.as_ref().map(|all| &all[team.index()])
     }
 
     pub fn hud_tank(&self, tank: HudTank) -> Option<&Sprite> {
@@ -879,6 +897,29 @@ impl<'a> Pack<'a> {
         let mut image = canvas(part.width(), part.height())?;
         part.draw(&mut image, part.origin);
         has_coverage(&image).then(|| Sprite::new(image, offset))
+    }
+
+    fn side_tanks(&self) -> Option<TeamSprites> {
+        let outline = self.part("hud/side_outline.png")?;
+        let mut turret = self.part("hud/side_turret_base.png")?;
+        let turret_ink = self.part("hud/side_turret_overlay.png")?;
+        let mut tracks = self.part("hud/side_tracks_base.png")?;
+        let tracks_ink = self.part("hud/side_tracks_overlay.png")?;
+        let parts = [&outline, &turret, &turret_ink, &tracks, &tracks_ink];
+        let (x, y) = parts.iter().fold(outline.origin, |(x, y), p| (x.min(p.origin.0), y.min(p.origin.1)));
+        let (r, b) = parts.iter().fold((x, y), |(r, b), p| (r.max(p.origin.0 + p.width()), b.max(p.origin.1 + p.height())));
+        let mut backing = canvas(r - x, b - y)?;
+        outline.draw(&mut backing, (x, y));
+        Some(COLORS.map(|(body, gun)| {
+            let mut bitmap = backing.clone();
+            set_rgb(&mut turret.image, gun);
+            set_rgb(&mut tracks.image, body);
+            // #304 depth 3 turret, depth 10 tracks. Each keeps its own untouched shading.
+            for part in [&turret, &turret_ink, &tracks, &tracks_ink] {
+                part.draw(&mut bitmap, (x,y));
+            }
+            Sprite::new(bitmap, logical_offset((x, y)))
+        }))
     }
 
     fn tinted(&self, name: &str, chassis: bool) -> Option<TeamSprites> {
@@ -1523,6 +1564,20 @@ mod tests {
 
         for raw in [&full_raw, &png_only] {
             let skin = Skin::from_raw_pack(raw).unwrap();
+            // Pick a fully opaque, unshaded texel in each original background and one
+            // fully black outline texel: all 19 palette pairs must be applied independently.
+            for (index, (body, gun)) in COLORS.into_iter().enumerate() {
+                let sprite = skin.side_tank(Team(index)).unwrap();
+                assert_eq!(sprite.offset, (-36.0, -28.5));
+                assert_eq!((sprite.image.width, sprite.image.height), (296, 166));
+                let rgba = |x: usize, y: usize| {
+                    let at = (y * 296 + x) * 4;
+                    u32::from_be_bytes(sprite.image.data[at..at + 4].try_into().unwrap())
+                };
+                assert_eq!(rgba(266, 8), (gun << 8) | 255);
+                assert_eq!(rgba(130, 64), (body << 8) | 255);
+                assert_eq!(rgba(268, 2), 255);
+            }
             for team in [
                 Team::player(0, false),
                 Team(1),

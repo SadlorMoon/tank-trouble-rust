@@ -47,9 +47,8 @@ const LOCAL_REPLAY_URL_PREFIX: &str = "local-replay://";
 const MAX_REPLAY_OUTBOX_ENTRIES: usize = 8;
 const MAX_MEMORY_LOCAL_REPLAYS: usize = 12;
 const MAX_PERSISTED_LOCAL_REPLAYS: usize = 8;
-const MAX_REPLAY_STORAGE_ITEM_BYTES: usize = 512 * 1024;
-const QUOTA_TOAST_MSG: &str = "浏览器存储空间已满，回放仅暂存在当前页，请及时导出 .ttrep";
-const TOUCH_SYNTHETIC_MOUSE_GUARD_MS: f64 = 450.0;
+const MAX_REPLAY_STORAGE_ITEM_BYTES: usize = 4 * 1024 * 1024;
+const QUOTA_TOAST_MSG: &str = "浏览器存储空间不足或不可用，回放已保留在本页，请在关闭前打开并导出 .ttrep";
 const MAX_SIDE_EFFECT_ROUNDS: usize = 4;
 
 thread_local! {
@@ -368,10 +367,7 @@ fn deserialize_pending_replays(blob: &str) -> Vec<(String, Vec<u8>)> {
             }
         }
     }
-    if items.len() > MAX_REPLAY_OUTBOX_ENTRIES {
-        let drop_n = items.len() - MAX_REPLAY_OUTBOX_ENTRIES;
-        items.drain(0..drop_n);
-    }
+    // Don't drop a legacy record before its new copy is durable.
     items
 }
 
@@ -760,12 +756,7 @@ pub(crate) struct ReplayOutboxEntry {
     pub bytes: Vec<u8>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BrowserLocalReplay {
-    pub digest: String,
-    pub tag: String,
-    pub bytes: Vec<u8>,
-}
+pub(crate) type BrowserLocalReplay = ReplayOutboxEntry;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ReconnectSessionRecord {
@@ -1488,7 +1479,6 @@ struct PlayShellState {
     ime_composing: bool,
     ime_last_rect_bits: Option<(u32, u32, u32, u32, bool)>,
     force_landscape: bool,
-    last_touch_ms: f64,
     ui_fallback_touch_id: Option<i32>,
     last_download_blob_url: Option<String>,
     in_flight_js_closures: HashMap<u64, Closure<dyn FnMut(JsValue)>>,
@@ -1967,7 +1957,6 @@ pub fn boot_play_shell(canvas_id: &str) -> Result<(), JsValue> {
         ime_composing: false,
         ime_last_rect_bits: None,
         force_landscape: false,
-        last_touch_ms: -10_000.0,
         ui_fallback_touch_id: None,
         last_download_blob_url: None,
         in_flight_js_closures: HashMap::with_capacity(64),
@@ -2337,7 +2326,7 @@ fn execute_host_command(state_rc: &Rc<RefCell<PlayShellState>>, cmd: HostCommand
             download_replay_blob(state_rc, &filename, &bytes);
         }
         HostCommand::UploadAutoReplay { tag, bytes } => {
-            upload_auto_replay(state_rc, tag, bytes);
+            upload_auto_replay(state_rc, tag, bytes.to_vec());
         }
         HostCommand::FetchReplayUrl { url, title } => {
             fetch_replay_from_url(state_rc, &url, title);
@@ -3029,145 +3018,137 @@ fn fetch_single_catalog(
     );
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LocalRingPersistOutcome {
-    Saved,
-    StorageUnavailable,
-    QuotaFullSessionOnly,
+// localStorage.setItem is atomic per key even on quota failure. Never release
+// the only durable copy (outbox) on the strength of an in-memory insertion.
+trait ReplayStorage {
+    fn read(&self, key: &str) -> Result<Option<String>, ()>;
+    fn write(&self, key: &str, value: &str) -> bool;
+    fn erase(&self, key: &str) -> bool;
 }
 
-fn persist_local_replay_ring_to_storage(
-    window: &Window,
-    ring: &[BrowserLocalReplay],
-) -> LocalRingPersistOutcome {
-    let Ok(Some(storage)) = window.local_storage() else {
-        return LocalRingPersistOutcome::StorageUnavailable;
-    };
-    if ring.is_empty() {
-        let _ = storage.remove_item(STORAGE_LOCAL_REPLAYS_V1_KEY);
-        return LocalRingPersistOutcome::Saved;
+impl ReplayStorage for web_sys::Storage {
+    fn read(&self, key: &str) -> Result<Option<String>, ()> {
+        self.get_item(key).map_err(|_| ())
     }
-    let mut count = ring.len().min(MAX_PERSISTED_LOCAL_REPLAYS);
-    while count >= 1 {
-        let encoded = serialize_local_replay_ring_json(&ring[..count]);
-        if storage
-            .set_item(STORAGE_LOCAL_REPLAYS_V1_KEY, &encoded)
-            .is_ok()
-        {
-            return LocalRingPersistOutcome::Saved;
-        }
-        count -= 1;
+    fn write(&self, key: &str, value: &str) -> bool {
+        self.set_item(key, value).is_ok()
     }
-    LocalRingPersistOutcome::QuotaFullSessionOnly
+    fn erase(&self, key: &str) -> bool {
+        self.remove_item(key).is_ok()
+    }
 }
 
-fn persist_outbox_to_storage(storage: &web_sys::Storage, outbox: &[ReplayOutboxEntry]) {
+fn read_outbox(storage: &impl ReplayStorage) -> Result<Vec<ReplayOutboxEntry>, ()> {
+    Ok(storage.read(STORAGE_REPLAY_OUTBOX_V2_KEY)?
+        .as_deref().map(parse_replay_outbox_json).unwrap_or_default())
+}
+
+fn persist_outbox_to_storage(storage: &impl ReplayStorage, outbox: &[ReplayOutboxEntry]) -> bool {
     if outbox.is_empty() {
-        let _ = storage.remove_item(STORAGE_REPLAY_OUTBOX_V2_KEY);
-        return;
+        return storage.erase(STORAGE_REPLAY_OUTBOX_V2_KEY);
     }
-    let mut start = outbox.len().saturating_sub(MAX_REPLAY_OUTBOX_ENTRIES);
-    while start < outbox.len() {
-        let encoded = serialize_replay_outbox_json(&outbox[start..]);
-        if storage
-            .set_item(STORAGE_REPLAY_OUTBOX_V2_KEY, &encoded)
-            .is_ok()
-        {
-            return;
-        }
-        start += 1;
-    }
+    // Don't shrink to a suffix on quota: older unacknowledged siblings are not disposable.
+    outbox.len() <= MAX_REPLAY_OUTBOX_ENTRIES
+        && outbox.iter().all(|r| !r.bytes.is_empty() && r.bytes.len() <= MAX_REPLAY_STORAGE_ITEM_BYTES)
+        && storage.write(STORAGE_REPLAY_OUTBOX_V2_KEY, &serialize_replay_outbox_json(outbox))
 }
 
-fn load_and_migrate_outbox_from_storage(window: &Window) -> Vec<ReplayOutboxEntry> {
-    let Ok(Some(storage)) = window.local_storage() else {
+fn load_and_migrate_outbox(storage: &impl ReplayStorage) -> Vec<ReplayOutboxEntry> {
+    let Ok(mut outbox) = read_outbox(storage) else {
         return Vec::new();
     };
-    let mut outbox = storage
-        .get_item(STORAGE_REPLAY_OUTBOX_V2_KEY)
-        .ok()
-        .flatten()
-        .map(|raw| parse_replay_outbox_json(&raw))
-        .unwrap_or_default();
-
-    let mut migrated = false;
-    for legacy_key in [
-        LEGACY_PENDING_REPLAYS_V1_KEY,
-        LEGACY_TT4399_PENDING_REPLAYS_KEY,
-    ] {
-        if let Ok(Some(raw_legacy)) = storage.get_item(legacy_key) {
-            let parsed_json = parse_replay_outbox_json(&raw_legacy);
-            if !parsed_json.is_empty() {
-                for entry in parsed_json {
-                    if !outbox
-                        .iter()
-                        .any(|e| e.digest.eq_ignore_ascii_case(&entry.digest))
-                    {
+    let mut legacy_keys = Vec::new();
+    for key in [LEGACY_PENDING_REPLAYS_V1_KEY, LEGACY_TT4399_PENDING_REPLAYS_KEY] {
+        if let Ok(Some(raw)) = storage.read(key) {
+            let mut entries = parse_replay_outbox_json(&raw);
+            if entries.is_empty() {
+                entries = deserialize_pending_replays(&raw).into_iter()
+                    .map(|(tag, bytes)| ReplayOutboxEntry { digest: fnv1a64_hex(&bytes), tag, bytes })
+                    .collect();
+            }
+            if !entries.is_empty() {
+                legacy_keys.push(key);
+                for entry in entries {
+                    if !outbox.iter().any(|e| e.digest == entry.digest) {
                         outbox.push(entry);
                     }
                 }
-            } else {
-                for (tag, bytes) in deserialize_pending_replays(&raw_legacy) {
-                    let digest = fnv1a64_hex(&bytes);
-                    if !outbox
-                        .iter()
-                        .any(|e| e.digest.eq_ignore_ascii_case(&digest))
-                    {
-                        outbox.push(ReplayOutboxEntry { digest, tag, bytes });
-                    }
-                }
             }
-            let _ = storage.remove_item(legacy_key);
-            migrated = true;
         }
     }
-
-    if outbox.len() > MAX_REPLAY_OUTBOX_ENTRIES {
-        let drop_n = outbox.len() - MAX_REPLAY_OUTBOX_ENTRIES;
-        outbox.drain(0..drop_n);
-        migrated = true;
-    }
-    if migrated {
-        persist_outbox_to_storage(&storage, &outbox);
+    // A failed legacy migration likewise leaves its source untouched for the next launch.
+    if !legacy_keys.is_empty() && persist_outbox_to_storage(storage, &outbox) {
+        for key in legacy_keys {
+            storage.erase(key);
+        }
     }
     outbox
 }
 
-fn upsert_replay_in_outbox_storage(window: &Window, entry: &ReplayOutboxEntry) {
-    if entry.bytes.is_empty() || entry.bytes.len() > MAX_REPLAY_STORAGE_ITEM_BYTES {
-        return;
+fn upsert_replay_in_outbox_storage(storage: &impl ReplayStorage, entry: &ReplayOutboxEntry) -> bool {
+    let Ok(mut outbox) = read_outbox(storage) else { return false };
+    if outbox.iter().any(|e| e.digest == entry.digest) {
+        return true;
     }
-    let Ok(Some(storage)) = window.local_storage() else {
-        return;
-    };
-    let mut outbox = storage
-        .get_item(STORAGE_REPLAY_OUTBOX_V2_KEY)
-        .ok()
-        .flatten()
-        .map(|raw| parse_replay_outbox_json(&raw))
-        .unwrap_or_default();
-    outbox.retain(|e| !e.digest.eq_ignore_ascii_case(&entry.digest));
     outbox.push(entry.clone());
-    persist_outbox_to_storage(&storage, &outbox);
+    persist_outbox_to_storage(storage, &outbox)
 }
 
-fn remove_replay_digest_from_outbox_storage(window: &Window, digest: &str) {
-    let Ok(Some(storage)) = window.local_storage() else {
-        return;
-    };
-    let Some(raw) = storage
-        .get_item(STORAGE_REPLAY_OUTBOX_V2_KEY)
-        .ok()
-        .flatten()
-    else {
-        return;
-    };
-    let mut outbox = parse_replay_outbox_json(&raw);
-    let before_len = outbox.len();
+fn ack_replay_digest(storage: &impl ReplayStorage, digest: &str) -> bool {
+    let Ok(mut outbox) = read_outbox(storage) else { return false };
+    let before = outbox.len();
     outbox.retain(|e| !e.digest.eq_ignore_ascii_case(digest));
-    if outbox.len() != before_len {
-        persist_outbox_to_storage(&storage, &outbox);
+    before == outbox.len() || persist_outbox_to_storage(storage, &outbox)
+}
+
+// Each record is a separate transfer: memory release is never mistaken for durable ACK.
+// A full disk retains older saved entries; only the normal eight-record disk ring rotates.
+// Keep memory separately accessible to playback/export even when storage is disabled.
+fn retain_local_replay(
+    storage: Option<&impl ReplayStorage>,
+    memory: &mut Vec<BrowserLocalReplay>,
+    entry: BrowserLocalReplay,
+) -> bool {
+    let digest = entry.digest.clone();
+    upsert_local_replay_ring(memory, entry);
+    let Some(storage) = storage else { return false };
+    let Ok(old) = storage.read(STORAGE_LOCAL_REPLAYS_V1_KEY) else { return false };
+    let mut disk = old.as_deref().map(parse_local_replay_ring_json).unwrap_or_default();
+    if disk.iter().any(|r| r.digest == digest) {
+        return true;
     }
+    let Some(newest) = memory.first().filter(|r| r.digest == digest) else { return false };
+    disk.truncate(MAX_PERSISTED_LOCAL_REPLAYS - 1);
+    disk.insert(0, newest.clone());
+    storage.write(STORAGE_LOCAL_REPLAYS_V1_KEY, &serialize_local_replay_ring_json(&disk))
+}
+
+// All 403 paths use the same copy-then-ack operation. If quota allows only some
+// items, ACK only those; others remain recoverable from their original outbox.
+fn recover_denied_replays(
+    storage: Option<&impl ReplayStorage>,
+    memory: &mut Vec<BrowserLocalReplay>,
+    extra: Option<BrowserLocalReplay>,
+) -> (bool, bool) {
+    let mut pending = storage.map(load_and_migrate_outbox).unwrap_or_default();
+    if let Some(extra) = extra {
+        if !pending.iter().any(|r| r.digest == extra.digest) {
+            pending.push(extra);
+        }
+    }
+    let changed = !pending.is_empty();
+    let mut session_fallback = false;
+    for entry in pending {
+        let digest = entry.digest.clone();
+        if retain_local_replay(storage, memory, entry) {
+            if let Some(storage) = storage {
+                ack_replay_digest(storage, &digest);
+            }
+        } else {
+            session_fallback = true;
+        }
+    }
+    (changed, session_fallback)
 }
 
 fn promote_replay_and_outbox_to_browser_local_ring(
@@ -3177,51 +3158,27 @@ fn promote_replay_and_outbox_to_browser_local_ring(
 ) {
     if let Ok(mut st) = state_rc.try_borrow_mut() {
         st.server_loopback_storage_denied = true;
-        let drained_outbox = if let Ok(Some(storage)) = st.window.local_storage() {
-            let items = storage
-                .get_item(STORAGE_REPLAY_OUTBOX_V2_KEY)
-                .ok()
-                .flatten()
-                .map(|raw| parse_replay_outbox_json(&raw))
-                .unwrap_or_default();
-            if !items.is_empty() {
-                let _ = storage.remove_item(STORAGE_REPLAY_OUTBOX_V2_KEY);
-            }
-            items
-        } else {
-            Vec::new()
-        };
-
-        let mut touched = false;
-        for item in drained_outbox {
-            upsert_local_replay_ring(
-                &mut st.local_replay_ring,
-                BrowserLocalReplay {
-                    digest: item.digest,
-                    tag: item.tag,
-                    bytes: item.bytes,
-                },
-            );
-            touched = true;
-        }
-        if let Some(extra) = extra_entry {
-            let already_present = st
-                .local_replay_ring
-                .iter()
-                .any(|r| r.digest.eq_ignore_ascii_case(&extra.digest));
-            if !already_present {
-                upsert_local_replay_ring(&mut st.local_replay_ring, extra);
-                touched = true;
+        let storage = st.window.local_storage().ok().flatten();
+        let (changed, fallback) = recover_denied_replays(
+            storage.as_ref(), &mut st.local_replay_ring, extra_entry,
+        );
+        if changed && notify_ui {
+            st.refresh_merged_replay_catalog();
+            if fallback {
+                st.app.show_toast(QUOTA_TOAST_MSG);
             }
         }
+    }
+}
 
-        if touched {
-            let outcome = persist_local_replay_ring_to_storage(&st.window, &st.local_replay_ring);
-            if notify_ui {
-                st.refresh_merged_replay_catalog();
-                if outcome == LocalRingPersistOutcome::QuotaFullSessionOnly {
-                    st.app.show_toast(QUOTA_TOAST_MSG);
-                }
+fn enqueue_replay_or_keep_local(state_rc: &Rc<RefCell<PlayShellState>>, entry: &ReplayOutboxEntry) {
+    if let Ok(mut st) = state_rc.try_borrow_mut() {
+        let storage = st.window.local_storage().ok().flatten();
+        if !storage.as_ref().is_some_and(|s| upsert_replay_in_outbox_storage(s, entry)) {
+            let saved = retain_local_replay(storage.as_ref(), &mut st.local_replay_ring, entry.clone());
+            st.refresh_merged_replay_catalog();
+            if !saved {
+                st.app.show_toast(QUOTA_TOAST_MSG);
             }
         }
     }
@@ -3234,7 +3191,8 @@ fn flush_pending_replays_from_storage(state_rc: &Rc<RefCell<PlayShellState>>) {
         };
         (
             st.server_loopback_storage_denied,
-            load_and_migrate_outbox_from_storage(&st.window),
+            st.window.local_storage().ok().flatten().as_ref()
+                .map(load_and_migrate_outbox).unwrap_or_default(),
         )
     };
     if pending.is_empty() {
@@ -3250,8 +3208,19 @@ fn flush_pending_replays_from_storage(state_rc: &Rc<RefCell<PlayShellState>>) {
     }
 }
 
+fn valid_autosave_size(state_rc: &Rc<RefCell<PlayShellState>>, len: usize) -> bool {
+    if len > MAX_REPLAY_STORAGE_ITEM_BYTES {
+        if let Ok(mut st) = state_rc.try_borrow_mut() {
+            st.app.show_toast("回放超过 4 MiB，未自动保存");
+        }
+        false
+    } else {
+        len > 0
+    }
+}
+
 fn upload_auto_replay(state_rc: &Rc<RefCell<PlayShellState>>, tag: String, bytes: Vec<u8>) {
-    if bytes.is_empty() || bytes.len() > MAX_REPLAY_STORAGE_ITEM_BYTES {
+    if !valid_autosave_size(state_rc, bytes.len()) {
         return;
     }
     let clean_tag = if tag.trim().is_empty() {
@@ -3283,9 +3252,7 @@ fn upload_auto_replay(state_rc: &Rc<RefCell<PlayShellState>>, tag: String, bytes
         tag: clean_tag,
         bytes,
     };
-    if let Ok(st) = state_rc.try_borrow() {
-        upsert_replay_in_outbox_storage(&st.window, &entry);
-    }
+    enqueue_replay_or_keep_local(state_rc, &entry);
     post_outbox_replay_entry(state_rc, entry);
 }
 
@@ -3345,14 +3312,14 @@ fn post_outbox_replay_entry(state_rc: &Rc<RefCell<PlayShellState>>, entry: Repla
             };
             let status = resp.status();
             if resp.ok() {
-                if let Ok(st) = rc.try_borrow() {
-                    remove_replay_digest_from_outbox_storage(&st.window, &digest_ok);
+                if let Some(storage) = rc.try_borrow().ok().and_then(|st| st.window.local_storage().ok().flatten()) {
+                    ack_replay_digest(&storage, &digest_ok);
                 }
                 fetch_single_catalog(&rc, "/api/replays", CatalogKind::Replays);
             } else if status == 400 {
                 // Corrupt/invalid replay payload: remove only this digest so it never retries forever.
-                if let Ok(st) = rc.try_borrow() {
-                    remove_replay_digest_from_outbox_storage(&st.window, &digest_ok);
+                if let Some(storage) = rc.try_borrow().ok().and_then(|st| st.window.local_storage().ok().flatten()) {
+                    ack_replay_digest(&storage, &digest_ok);
                 }
             } else if status == 403 {
                 promote_replay_and_outbox_to_browser_local_ring(
@@ -3391,7 +3358,7 @@ fn flush_partial_replay_on_page_unload(state_rc: &Rc<RefCell<PlayShellState>>) {
     let Some((tag, bytes)) = partial else {
         return;
     };
-    if bytes.is_empty() || bytes.len() > MAX_REPLAY_STORAGE_ITEM_BYTES {
+    if !valid_autosave_size(state_rc, bytes.len()) {
         return;
     }
 
@@ -3410,21 +3377,21 @@ fn flush_partial_replay_on_page_unload(state_rc: &Rc<RefCell<PlayShellState>>) {
                 tag: clean_tag.to_string(),
                 bytes,
             }),
-            false,
+            true,
         );
         return;
     }
 
-    // ALWAYS persist to `tank_replay_outbox_v2` BEFORE calling `navigator.sendBeacon`:
+    // Attempt to persist to `tank_replay_outbox_v2` BEFORE calling `navigator.sendBeacon`:
     // `sendBeacon` returning `true` only means queued by browser (NOT HTTP 200). If `sendBeacon`
     // succeeds on loopback, server deduplicates by digest; if it fails or hits 403 on non-loopback,
-    // next boot rescues the replay from `tank_replay_outbox_v2` with zero data loss.
+    // a committed outbox entry remains for retry. A quota failure is reported separately.
     let outbox_entry = ReplayOutboxEntry {
         digest,
         tag: clean_tag.to_string(),
         bytes: bytes.clone(),
     };
-    upsert_replay_in_outbox_storage(&window, &outbox_entry);
+    enqueue_replay_or_keep_local(state_rc, &outbox_entry);
 
     let url = format!(
         "/api/replays/save?tag={}",
@@ -4075,7 +4042,6 @@ fn install_dom_listeners(
             let client_y = event.client_y() as f32;
             let mut mutated = false;
             if let Ok(mut st) = st_rc.try_borrow_mut() {
-                st.last_touch_ms = st.now_ms();
                 st.app.set_coarse_pointer_device(true);
                 let (raw_w, raw_h) = st.raw_window_css_size();
                 let vp = st.compute_current_viewport();
@@ -4086,8 +4052,8 @@ fn install_dom_listeners(
                 if !consumed {
                     let (lx, ly, inside) = st.map_client_point(client_x, client_y);
                     st.ui_fallback_touch_id = Some(pid);
-                    st.app.on_pointer_move(lx, ly, inside, vp);
-                    st.app.on_pointer_down(lx, ly, 0, vp);
+                    st.app.on_touch_ui_move(lx, ly, inside, vp);
+                    st.app.on_touch_ui_down(lx, ly, vp);
                 }
                 mutated = true;
             }
@@ -4108,7 +4074,6 @@ fn install_dom_listeners(
             let client_y = event.client_y() as f32;
             let mut mutated = false;
             if let Ok(mut st) = st_rc.try_borrow_mut() {
-                st.last_touch_ms = st.now_ms();
                 let (raw_w, raw_h) = st.raw_window_css_size();
                 let vp = st.compute_current_viewport();
                 st.last_viewport = vp;
@@ -4117,7 +4082,7 @@ fn install_dom_listeners(
                         .on_touch_pointer_move(pid, client_x, client_y, raw_w, raw_h, vp);
                 if !consumed && st.ui_fallback_touch_id == Some(pid) {
                     let (lx, ly, inside) = st.map_client_point(client_x, client_y);
-                    st.app.on_pointer_move(lx, ly, inside, vp);
+                    st.app.on_touch_ui_move(lx, ly, inside, vp);
                 }
                 mutated = true;
             }
@@ -4141,14 +4106,13 @@ fn install_dom_listeners(
             let client_y = event.client_y() as f32;
             let mut mutated = false;
             if let Ok(mut st) = st_rc.try_borrow_mut() {
-                st.last_touch_ms = st.now_ms();
                 st.app.on_touch_pointer_up(pid, false);
                 if st.ui_fallback_touch_id == Some(pid) {
                     st.ui_fallback_touch_id = None;
                     let vp = st.compute_current_viewport();
                     let (lx, ly, inside) = st.map_client_point(client_x, client_y);
-                    st.app.on_pointer_move(lx, ly, inside, vp);
-                    st.app.on_pointer_up(0);
+                    st.app.on_touch_ui_move(lx, ly, inside, vp);
+                    st.app.on_touch_ui_up();
                 }
                 mutated = true;
             }
@@ -4173,11 +4137,10 @@ fn install_dom_listeners(
                 let _ = canvas_el.release_pointer_capture(pid);
                 let mut mutated = false;
                 if let Ok(mut st) = st_rc.try_borrow_mut() {
-                    st.last_touch_ms = st.now_ms();
                     st.app.on_touch_pointer_up(pid, true);
                     if st.ui_fallback_touch_id == Some(pid) {
                         st.ui_fallback_touch_id = None;
-                        st.app.on_pointer_up(0);
+                        st.app.on_touch_ui_up();
                     }
                     mutated = true;
                 }
@@ -4191,12 +4154,10 @@ fn install_dom_listeners(
     // Window mousemove: desktop mouse & automation tracking (guarded against synthetic touch echo).
     {
         let st_rc = state.clone();
-        add_listener(win_target, "mousemove", move |event: MouseEvent| {
+        add_listener(win_target, "pointermove", move |event: PointerEvent| {
+            if event.pointer_type() != "mouse" { return; }
             let mut mutated = false;
             if let Ok(mut st) = st_rc.try_borrow_mut() {
-                if st.now_ms() - st.last_touch_ms < TOUCH_SYNTHETIC_MOUSE_GUARD_MS {
-                    return;
-                }
                 let (css_x, css_y, inside) =
                     st.map_client_point(event.client_x() as f32, event.client_y() as f32);
                 let vp = st.compute_current_viewport();
@@ -4213,16 +4174,14 @@ fn install_dom_listeners(
     // Canvas mousedown: unlock WebAudio, hit-test menu/text-fields & mouse fire.
     {
         let st_rc = state.clone();
-        add_listener(canvas_target, "mousedown", move |event: MouseEvent| {
+        add_listener(canvas_target, "pointerdown", move |event: PointerEvent| {
+            if event.pointer_type() != "mouse" { return; }
             let mixer_opt = st_rc.try_borrow().ok().map(|st| st.mixer.clone());
             if let Some(ref mixer) = mixer_opt {
                 crate::WebAudioMixer::unlock_or_resume(mixer);
             }
             let mut mutated = false;
             if let Ok(mut st) = st_rc.try_borrow_mut() {
-                if st.now_ms() - st.last_touch_ms < TOUCH_SYNTHETIC_MOUSE_GUARD_MS {
-                    return;
-                }
                 let (css_x, css_y, _inside) =
                     st.map_client_point(event.client_x() as f32, event.client_y() as f32);
                 let vp = st.compute_current_viewport();
@@ -4247,12 +4206,10 @@ fn install_dom_listeners(
     // Window mouseup: release mouse fire / slider drag even if pointer drifted outside canvas.
     {
         let st_rc = state.clone();
-        add_listener(win_target, "mouseup", move |event: MouseEvent| {
+        add_listener(win_target, "pointerup", move |event: PointerEvent| {
+            if event.pointer_type() != "mouse" { return; }
             let mut mutated = false;
             if let Ok(mut st) = st_rc.try_borrow_mut() {
-                if st.now_ms() - st.last_touch_ms < TOUCH_SYNTHETIC_MOUSE_GUARD_MS {
-                    return;
-                }
                 st.app.on_pointer_up(event.button());
                 mutated = true;
             }
@@ -4265,12 +4222,10 @@ fn install_dom_listeners(
     // Canvas mouseleave: clear hover/inside flag.
     {
         let st_rc = state.clone();
-        add_listener(canvas_target, "mouseleave", move |_event: MouseEvent| {
+        add_listener(canvas_target, "pointerleave", move |event: PointerEvent| {
+            if event.pointer_type() != "mouse" { return; }
             let mut mutated = false;
             if let Ok(mut st) = st_rc.try_borrow_mut() {
-                if st.now_ms() - st.last_touch_ms < TOUCH_SYNTHETIC_MOUSE_GUARD_MS {
-                    return;
-                }
                 st.app.on_pointer_leave();
                 mutated = true;
             }
@@ -4806,6 +4761,106 @@ mod tests {
         assert!(ring_json.contains("\"size\":5"));
         let decoded_ring = parse_local_replay_ring_json(&ring_json);
         assert_eq!(decoded_ring, persisted_slice);
+    }
+
+    // localStorage writes are atomic across replacement of one key; setting an
+    // effective shared quota lets this test exercise real production 403 transfer code.
+    #[derive(Default)]
+    struct QuotaStorage {
+        data: RefCell<HashMap<String, String>>,
+        limit: std::cell::Cell<usize>,
+    }
+    impl ReplayStorage for QuotaStorage {
+        fn read(&self, key: &str) -> Result<Option<String>, ()> {
+            Ok(self.data.borrow().get(key).cloned())
+        }
+        fn write(&self, key: &str, value: &str) -> bool {
+            let mut data = self.data.borrow_mut();
+            let occupied: usize = data.iter().filter(|(k, _)| k.as_str() != key)
+                .map(|(_, v)| v.len()).sum();
+            if occupied + value.len() > self.limit.get() { return false; }
+            data.insert(key.into(), value.into());
+            true
+        }
+        fn erase(&self, key: &str) -> bool {
+            self.data.borrow_mut().remove(key);
+            true
+        }
+    }
+
+    fn test_record(tag: &str, bytes: Vec<u8>) -> ReplayOutboxEntry {
+        ReplayOutboxEntry { digest: fnv1a64_hex(&bytes), tag: tag.into(), bytes }
+    }
+
+    // Valid v2 with one recorded mouse action on every physics tick, not padding.
+    fn long_mouse_match(ticks: u32) -> Vec<u8> {
+        let mut raw = b"TTRP\x02".to_vec();
+        raw.extend(4399u64.to_le_bytes());
+        raw.extend([2, 0, 5, 1, 3]); // two players, generated maze, classic rules
+        raw.extend(1.0f64.to_le_bytes());
+        raw.extend([2, 0, b'P', b'1', 2, 0, b'P', b'2']);
+        raw.extend(ticks.to_le_bytes());
+        raw.resize(raw.len() + ticks as usize * 2, 0);
+        raw.extend(0u32.to_le_bytes()); // no initial snapshot; use seed
+        raw.extend(ticks.to_le_bytes());
+        for tick in 0..ticks {
+            raw.extend(tick.to_le_bytes());
+            raw.extend([1, 0]); // MouseAim, first seat
+            raw.extend(((tick % 692) as f32 + 0.25).to_le_bytes());
+            raw.extend(((tick % 480) as f32 + 0.5).to_le_bytes());
+        }
+        raw
+    }
+
+    #[test]
+    fn denied_403_quota_keeps_long_mouse_replay_playable_and_releases_only_durable_digests() {
+        let db = QuotaStorage::default();
+        db.limit.set(4_000_000);
+        let small = test_record("短局", long_mouse_match(20));
+        let long = test_record("鼠标长局", long_mouse_match(35_840));
+        assert_eq!(long.bytes.len(), 573_486);
+        assert!(upsert_replay_in_outbox_storage(&db, &small));
+        assert!(upsert_replay_in_outbox_storage(&db, &long));
+        // One small transfer fits, but the long item cannot coexist on disk in both keys.
+        db.limit.set(db.read(STORAGE_REPLAY_OUTBOX_V2_KEY).unwrap().unwrap().len() + 1024);
+        let mut memory = Vec::new();
+        assert_eq!(recover_denied_replays(Some(&db), &mut memory, None), (true, true));
+        let durable = parse_local_replay_ring_json(&db.read(STORAGE_LOCAL_REPLAYS_V1_KEY).unwrap().unwrap());
+        assert_eq!(durable, [small.clone()]);
+        assert_eq!(read_outbox(&db).unwrap(), [long.clone()]);
+        assert_eq!(memory, [long.clone(), small.clone()]);
+        assert!(build_merged_replay_catalog_json(&memory, "[]").contains(&format!("local-replay://{}", long.digest)));
+        let playback = tank_client::replay_player::ReplayPlayer::from_ttrep_bytes(&memory[0].bytes).unwrap();
+        assert_eq!(playback.replay().total_ticks, 35_840);
+        assert_eq!(playback.raw_bytes(), Some(long.bytes.as_slice())); // same bytes offered for export
+
+        // Reload + space recovered: the retained outbox rescues the long entry;
+        // the successful digest is ACKed and no sibling is lost.
+        db.limit.set(4_000_000);
+        let mut restored = durable;
+        assert_eq!(recover_denied_replays(Some(&db), &mut restored, None), (true, false));
+        assert!(db.read(STORAGE_REPLAY_OUTBOX_V2_KEY).unwrap().is_none());
+        assert_eq!(parse_local_replay_ring_json(&db.read(STORAGE_LOCAL_REPLAYS_V1_KEY).unwrap().unwrap()), [long, small]);
+    }
+
+    #[test]
+    fn full_outbox_fails_without_erasing_siblings_and_new_replay_remains_in_session() {
+        let db = QuotaStorage::default();
+        db.limit.set(2_000);
+        let old = test_record("old", long_mouse_match(4));
+        let new = test_record("new", long_mouse_match(200));
+        assert!(upsert_replay_in_outbox_storage(&db, &old));
+        assert!(!upsert_replay_in_outbox_storage(&db, &new));
+        assert_eq!(read_outbox(&db).unwrap(), [old.clone()]);
+        // Also covers a new remote-origin save not previously present in the outbox.
+        let mut memory = Vec::new();
+        assert_eq!(recover_denied_replays(Some(&db), &mut memory, Some(new.clone())), (true, true));
+        assert_eq!(memory, [new, old]);
+        let mut bound = Vec::new();
+        upsert_local_replay_ring(&mut bound, test_record("4 MiB", vec![0; 4 * 1024 * 1024]));
+        upsert_local_replay_ring(&mut bound, test_record("over limit", vec![0; 4 * 1024 * 1024 + 1]));
+        assert_eq!(bound.len(), 1);
+        assert_eq!(bound[0].tag, "4 MiB");
     }
 
     #[test]

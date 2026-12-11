@@ -12,11 +12,11 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+use crate::telemetry::MAX_REPLAY_BYTES as MAX_REPLAY_UPLOAD_BYTES;
 use crate::ServerState;
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_POST_BODY_BYTES: usize = 8 * 1024;
-const MAX_REPLAY_UPLOAD_BYTES: usize = 512 * 1024;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -100,7 +100,10 @@ pub(crate) async fn handle_http_connection(
         _ => return,
     };
 
-    let response = build_http_response(&raw_req, &state, peer_ip).await;
+    let Ok(local_addr) = stream.local_addr() else {
+        return;
+    };
+    let response = build_http_response_at(&raw_req, &state, peer_ip, local_addr.port()).await;
     let _ = timeout(HTTP_WRITE_TIMEOUT, write_response(&stream, &response)).await;
 }
 
@@ -257,10 +260,38 @@ async fn write_all(stream: &TcpStream, mut data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-async fn build_http_response(
+/// Check the browser Origin against the *accepted socket*, never the caller-supplied Host header.
+fn local_origin_allowed(headers: &str, port: u16) -> bool {
+    let mut origins = headers.lines().skip(1).filter_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim()
+            .eq_ignore_ascii_case("origin")
+            .then(|| value.trim())
+    });
+    let Some(origin) = origins.next() else {
+        return true;
+    };
+    if origins.next().is_some() {
+        return false;
+    }
+    let Some(authority) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    // Default port is omitted by browsers, including for bracketed IPv6 hosts.
+    if port == 80 && matches!(authority, "127.0.0.1" | "localhost" | "[::1]") {
+        return true;
+    }
+    let Some((host, requested_port)) = authority.rsplit_once(':') else {
+        return false;
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]") && requested_port == port.to_string()
+}
+
+async fn build_http_response_at(
     raw_req: &[u8],
     state: &ServerState,
     peer_ip: IpAddr,
+    listen_port: u16,
 ) -> HttpResponse {
     let is_loopback = is_loopback_ip(peer_ip);
     let header_end = find_header_terminator(raw_req).unwrap_or(raw_req.len());
@@ -301,6 +332,18 @@ async fn build_http_response(
         return HttpResponse::text(400, "Bad Request", "400 Bad Request\n", head_only);
     }
 
+    if matches!(
+        decoded_path.as_str(),
+        "/api/preferences" | "/api/replays/save"
+    ) && (!is_loopback || !local_origin_allowed(header_str, listen_port))
+    {
+        return HttpResponse::text(
+            403,
+            "Forbidden",
+            "403 Forbidden: local origin only\n",
+            head_only,
+        );
+    }
     if is_post {
         let declared_len = parse_content_length(&raw_req[..header_end]);
         let body_start = header_end.saturating_add(4);
@@ -316,14 +359,6 @@ async fn build_http_response(
         };
 
         if decoded_path == "/api/replays/save" {
-            if !is_loopback {
-                return HttpResponse::text(
-                    403,
-                    "Forbidden",
-                    "403 Forbidden: loopback only\n",
-                    head_only,
-                );
-            }
             if declared_len > MAX_REPLAY_UPLOAD_BYTES || body_bytes.len() > MAX_REPLAY_UPLOAD_BYTES
             {
                 return HttpResponse::text(
@@ -361,14 +396,6 @@ async fn build_http_response(
         }
 
         if decoded_path == "/api/preferences" {
-            if !is_loopback {
-                return HttpResponse::text(
-                    403,
-                    "Forbidden",
-                    "403 Forbidden: loopback only\n",
-                    head_only,
-                );
-            }
             if declared_len > MAX_POST_BODY_BYTES || body_bytes.len() > MAX_POST_BODY_BYTES {
                 return HttpResponse::text(
                     413,
@@ -455,14 +482,6 @@ async fn build_http_response(
     }
 
     if decoded_path == "/api/preferences" {
-        if !is_loopback {
-            return HttpResponse::text(
-                403,
-                "Forbidden",
-                "403 Forbidden: loopback only\n",
-                head_only,
-            );
-        }
         let repo_root = state.repo_root.clone();
         let task = tokio::task::spawn_blocking(move || load_preferences_json(&repo_root));
         return match task.await {
@@ -1137,6 +1156,11 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    // Synthetic-IP loopback-policy tests do not use a live TCP listener.
+    async fn build_http_response(raw: &[u8], state: &ServerState, peer_ip: IpAddr) -> HttpResponse {
+        build_http_response_at(raw, state, peer_ip, 4399).await
+    }
+
     async fn send_raw_http(addr: SocketAddr, req: &[u8]) -> (u16, String, String) {
         let mut stream = TcpStream::connect(addr).await.expect("connect test HTTP");
         stream.write_all(req).await.expect("write HTTP request");
@@ -1452,6 +1476,94 @@ mod tests {
         assert_eq!(String::from_utf8(ok_get.body).unwrap(), local_prefs);
 
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn t611_origin_canonical_default_port_and_duplicate_header() {
+        for host in ["127.0.0.1", "localhost", "[::1]"] {
+            let header = format!("GET / HTTP/1.1\r\nOrigin: http://{host}");
+            assert!(local_origin_allowed(&header, 80));
+            assert!(!local_origin_allowed(&header, 8080));
+            assert!(!local_origin_allowed(&format!("{header}\r\nOrigin: http://{host}"), 80));
+        }
+    }
+
+    #[tokio::test]
+    async fn t611_local_origin_and_long_replay_on_random_listen_port() {
+        let root = std::env::temp_dir().join(format!(
+            "t611-origin-{}-{:?}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let web = root.join("web");
+        fs::create_dir_all(&web).unwrap();
+        let srv = spawn_server(ServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            web_dir: Some(web),
+            ..ServerConfig::default()
+        })
+        .await
+        .unwrap();
+        let addr = srv.local_addr();
+        let port = addr.port();
+        let mut replay = tank_core::TtrepReplay::decode(&make_sample_ttrep_bytes(4399)).unwrap();
+        replay.total_ticks = 36_000;
+        replay.inputs.resize(
+            replay.total_ticks as usize * usize::from(replay.tank_count),
+            0,
+        );
+        replay.tick_actions = (0..replay.total_ticks)
+            .map(|tick| tank_core::ReplayTickAction {
+                tick,
+                kind: tank_core::ReplayActionKind::MouseAim {
+                    slot: 0,
+                    x: (tick % 700) as f32,
+                    y: (tick % 400) as f32,
+                },
+            })
+            .collect();
+        let data = replay.encode().unwrap();
+        assert!(data.len() > 512 * 1024 && data.len() < MAX_REPLAY_UPLOAD_BYTES);
+        for (origin, expected) in [
+            (Some("http://evil.example".into()), 403),
+            (
+                Some(format!("http://localhost:{}", port.saturating_sub(1))),
+                403,
+            ),
+            (Some(format!("http://127.0.0.1:{port}")), 200),
+            (Some(format!("http://localhost:{port}")), 200),
+            (Some(format!("http://[::1]:{port}")), 200),
+            (None, 200),
+        ] {
+            let hdr = origin
+                .map(|o| format!("Origin: {o}\r\n"))
+                .unwrap_or_default();
+            for (path, body) in [
+                ("/api/preferences", &b"{}"[..]),
+                ("/api/replays/save", data.as_slice()),
+            ] {
+                let mut req = format!(
+                    "POST {path} HTTP/1.1\r\nHost: localhost\r\n{hdr}Content-Length: {}\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes();
+                req.extend_from_slice(body);
+                let (code, _, _) = send_raw_http(addr, &req).await;
+                assert_eq!(code, expected, "{path} / {hdr}");
+            }
+        }
+        let saved = fs::read_dir(root.join("replays"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read(saved).unwrap(), data);
+        srv.shutdown().await;
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

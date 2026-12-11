@@ -6,6 +6,7 @@ use tank_ai::LaikaStatus;
 use tank_core::config::{HEIGHTTOBOTTOM, TICK_HZ};
 use tank_core::{EquipmentSnapshot, RenderSnapshot, RoundPhase, WeaponKind};
 
+use crate::assets::{Skin, Team, PIXELS_PER_UNIT};
 use crate::painter::{
     Affine2d, LayerKey, Painter, Rgba, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
     ARENA_HEIGHT, STAGE_HEIGHT, STAGE_WIDTH,
@@ -91,9 +92,9 @@ impl HudTracker {
         viewport: Viewport,
         snapshot: &RenderSnapshot,
         options: &RenderOptions<'_>,
-        has_skin: bool,
+        skin: Option<&Skin>,
     ) {
-        self.draw_cached_at_offset(painter, viewport, 0.0, 0.0, 1, snapshot, options, has_skin);
+        self.draw_cached_at_offset(painter, viewport, 0.0, 0.0, 1, snapshot, options, skin);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -106,7 +107,7 @@ impl HudTracker {
         layer_slot: u8,
         snapshot: &RenderSnapshot,
         options: &RenderOptions<'_>,
-        has_skin: bool,
+        skin: Option<&Skin>,
     ) {
         let stage_xf = viewport.stage_to_backing();
         let hud_top_f = (stage_xf.f + ARENA_HEIGHT * stage_xf.d).round();
@@ -123,7 +124,7 @@ impl HudTracker {
         let content_hash = compute_hud_hash(
             snapshot,
             options,
-            has_skin,
+            skin,
             smoke_age,
             hud_w,
             hud_h,
@@ -147,7 +148,7 @@ impl HudTracker {
         painter.draw_cached_layer(key, offset_x_px, offset_y_px + y0 as f32, &mut |layer| {
             layer.clear(Rgba::rgb(PAGE));
             layer.set_transform(local_hud_xf);
-            draw_hud_contents(layer, snapshot, options, has_skin, smoke_age);
+            draw_hud_contents(layer, snapshot, options, skin, local_hud_xf, smoke_age);
             layer.set_transform(Affine2d::IDENTITY);
         });
     }
@@ -157,7 +158,7 @@ impl HudTracker {
 fn compute_hud_hash(
     snapshot: &RenderSnapshot,
     options: &RenderOptions<'_>,
-    has_skin: bool,
+    skin: Option<&Skin>,
     smoke_age: [Option<u64>; 3],
     hud_w: u32,
     hud_h: u32,
@@ -177,7 +178,7 @@ fn compute_hud_hash(
     fnv_mix(&mut h, options.max_bullets.max(1) as u64);
     fnv_mix(&mut h, u64::from(options.show_probes));
     fnv_mix(&mut h, u64::from(options.use_skin));
-    fnv_mix(&mut h, u64::from(has_skin));
+    fnv_mix(&mut h, skin.and_then(|s| s.side_tank(Team(0))).map_or(0, |s| u64::from(s.id.0)));
     let laika_tag = match options.laika_status {
         None => 0u64,
         Some(st) => 1 + st as u64,
@@ -242,11 +243,11 @@ fn draw_hud_contents(
     painter: &mut dyn Painter,
     snapshot: &RenderSnapshot,
     options: &RenderOptions<'_>,
-    has_skin: bool,
+    skin: Option<&Skin>,
+    hud_xf: Affine2d,
     smoke_age: [Option<u64>; 3],
 ) {
     painter.fill_rect(0.0, 0.0, STAGE_WIDTH, HEIGHTTOBOTTOM as f32, Rgba::rgb(PAGE));
-    painter.fill_rect(0.0, 0.0, STAGE_WIDTH, 1.0, Rgba::rgb(0xC0C0C0));
 
     let tanks = snapshot.tanks();
     if tanks.is_empty() {
@@ -264,8 +265,9 @@ fn draw_hud_contents(
     }
 
     if tanks.len() <= 3 {
-        draw_classic_hud(painter, snapshot, options, has_skin, smoke_age);
+        draw_classic_hud(painter, snapshot, options, skin, hud_xf, smoke_age);
     } else {
+        painter.fill_rect(0.0, 0.0, STAGE_WIDTH, 1.0, Rgba::rgb(0xC0C0C0));
         draw_multi_hud(painter, snapshot, options);
     }
 }
@@ -274,130 +276,48 @@ fn draw_classic_hud(
     painter: &mut dyn Painter,
     snapshot: &RenderSnapshot,
     options: &RenderOptions<'_>,
-    has_skin: bool,
+    skin: Option<&Skin>,
+    hud_xf: Affine2d,
     smoke_age: [Option<u64>; 3],
 ) {
     let tanks = snapshot.tanks();
     let three_players = tanks.len() == 3;
-    let card_width = 160.0_f32;
-    let player_x = if three_players {
-        [15.0, 185.0, 355.0]
-    } else {
-        [15.0, STAGE_WIDTH - 15.0 - card_width, 0.0]
-    };
     let laika = options.laika_1v1_appearance || options.laika_status.is_some();
-    let max_bullets = options.max_bullets.max(1).min(10);
-
-    for tank in tanks.iter().take(3) {
-        let id = tank.id;
-        let x = player_x[id];
-        let ai = id == 1 && laika && !three_players;
-        let right = id == if three_players { 2 } else { 1 };
+    let max_bullets = options.max_bullets.clamp(1, 10);
+    for (slot, tank) in tanks.iter().take(3).enumerate() {
+        // frame_53.as:1617–1677 (root coordinates); #166's tankIcon is at (-12,+3).
+        let board = classic_scoreboard(tanks.len(), slot);
+        let right = slot + 1 == tanks.len() && slot != 0;
         let facing = if right { -1.0 } else { 1.0 };
-        let portrait_x = if right { x + card_width - 34.0 } else { x + 34.0 };
-        let score_x = portrait_x + 67.0 * facing;
-        let accent = if ai {
-            0x343B48
+        let tx = board - 12.0;
+        let ty = STAGE_HEIGHT - 25.0 - crate::painter::FLASH_INSET - ARENA_HEIGHT + 3.0;
+        let team = Team::player_for_snapshot(tank.id, snapshot, laika);
+        if let Some(sprite) = skin.and_then(|s| s.side_tank(team)) {
+            sprite.ensure_registered(painter);
+            painter.set_transform(hud_xf.pre_concat(Affine2d::scale(facing, 1.0).post_translate(tx, ty)));
+            painter.draw_sprite(sprite.id, sprite.offset.0, sprite.offset.1,
+                                sprite.image.width as f32 / PIXELS_PER_UNIT,
+                                sprite.image.height as f32 / PIXELS_PER_UNIT, 1.0);
+            painter.set_transform(hud_xf);
         } else {
-            TankColors::player_for_snapshot(id, snapshot, laika).turret
-        };
-
-        painter.fill_rect(x, 4.0, card_width, 51.0, Rgba::rgb(0xF3F4F6));
-        let outer_edge = if right { x + card_width - 3.0 } else { x };
-        painter.fill_rect(outer_edge, 4.0, 3.0, 51.0, Rgba::rgb(accent));
-
-        draw_score_tank(
-            painter,
-            portrait_x,
-            if ai { 33.0 } else { 39.0 },
-            facing,
-            accent,
-        );
-
-        let name = options.resolve_name(id, tanks.len());
-        if ai {
-            painter.draw_text(
-                &name,
-                portrait_x + 0.65,
-                53.5,
-                TextStyle {
-                    size_px: 10.0,
-                    weight_bold: true,
-                    color: Rgba::rgb(0xC0C3CA),
-                    align: TextAlign::Center,
-                    baseline: TextBaseline::Alphabetic,
-                },
-            );
-            painter.draw_text(
-                &name,
-                portrait_x,
-                52.5,
-                TextStyle {
-                    size_px: 10.0,
-                    weight_bold: true,
-                    color: Rgba::rgb(TRACK),
-                    align: TextAlign::Center,
-                    baseline: TextBaseline::Alphabetic,
-                },
-            );
-        } else {
-            let (nx, align) = if right {
-                (x + card_width - 36.0, TextAlign::Right)
-            } else {
-                (x + 36.0, TextAlign::Left)
-            };
-            painter.draw_text(
-                &name,
-                nx,
-                18.0,
-                TextStyle {
-                    size_px: 12.5,
-                    weight_bold: true,
-                    color: Rgba::rgb(TRACK),
-                    align,
-                    baseline: TextBaseline::Alphabetic,
-                },
-            );
+            draw_score_tank(painter, tx, ty, facing, team.rgb_pair().1);
         }
-
-        if let Some(age) = smoke_age.get(id).copied().flatten() {
+        let score_x = if right { board - 53.9 } else { board + 30.4 };
+        if let Some(age) = smoke_age.get(tank.id).copied().flatten() {
             draw_score_smoke(painter, score_x, age);
         }
-        draw_text_centered_fit(
-            painter,
-            score_x,
-            68.0,
-            40.0,
-            27.0,
-            true,
-            &tank.score.to_string(),
-            Rgba::rgb(TRACK),
-        );
-
-        draw_ammo_row(
-            painter,
-            tank.alive,
-            tank.weapon,
-            tank.live_bullets,
-            tank.mines_left,
-            equipment_label(snapshot, id),
-            max_bullets,
-            accent,
-            score_x,
-            76.0,
-            51.0,
-            2.35,
-            6.0,
-            8.8,
-            false,
-        );
+        painter.draw_text(&tank.score.to_string(), score_x, ty+10.0, TextStyle {
+            size_px: 24.0, weight_bold: true, color: Rgba::rgb(0x373737),
+            align: if right { TextAlign::Right } else { TextAlign::Left },
+            baseline: TextBaseline::Middle,
+        });
+        let name = options.resolve_name(tank.id, tanks.len());
+        draw_text_centered_fit(painter, tx, 95.0, 15.0, 9.2, false, &name, Rgba::rgb(MUTED));
+        draw_ammo_row(painter, tank.alive, tank.weapon, tank.live_bullets, tank.mines_left,
+            equipment_label(snapshot,tank.id), max_bullets, team.rgb_pair().1, tx, 90.0,
+            76.0, 1.6, 4.5, 7.0, true);
     }
 
-    let (status_x, status_w) = if three_players {
-        (602.5, 149.0)
-    } else {
-        (STAGE_WIDTH * 0.5, 250.0)
-    };
     let mode = if let Some(status) = options.laika_status {
         let action = match status {
             LaikaStatus::Idle => AI_ACTIONS[0],
@@ -417,49 +337,40 @@ fn draw_classic_hud(
     } else {
         "2P 本地对战".to_owned()
     };
-    draw_text_centered_fit(
-        painter,
-        status_x,
-        status_w,
-        22.0,
-        13.5,
-        true,
-        &mode,
-        Rgba::rgb(TRACK),
-    );
+    // Keep the round / AI status available without putting cards or dividers behind the icons.
+    let caption = format!("{mode} · 第 {} 局 · {}", snapshot.round_number(), format_phase(snapshot, options));
+    draw_text_centered_fit(painter, STAGE_WIDTH * 0.5, 240.0, 6.5, 7.0, false, &caption, Rgba::rgb(MUTED));
+}
 
-    let phase_str = format_phase(snapshot, options);
-    let round_str = format!("第 {} 局 · {phase_str}", snapshot.round_number());
-    draw_text_centered_fit(
-        painter,
-        status_x,
-        status_w,
-        44.0,
-        11.5,
-        false,
-        &round_str,
-        Rgba::rgb(MUTED),
-    );
-
-    painter.fill_rect(15.0, 56.0, STAGE_WIDTH - 30.0, 1.0, Rgba::rgb(0xE1E1E1));
-    let skin_hint = if !has_skin {
-        "矢量模式"
-    } else if options.use_skin {
-        "原版贴图"
-    } else {
-        "矢量回退"
+// Convert the original MOVIEWIDTH-based root coordinates to our 10px-inset local stage.
+fn classic_scoreboard(count: usize, slot: usize) -> f32 {
+    let offset = match (count, slot) {
+        (2, 0) => -150.0, (2, 1) => 190.0,
+        (3, 0) => -180.0, (3, 2) => 220.0,
+        _ => 0.0,
     };
-    let footer = format!("WASD + 空格/Q   方向键 + M   {skin_hint}");
-    draw_text_centered_fit(
-        painter,
-        STAGE_WIDTH * 0.5,
-        520.0,
-        71.0,
-        9.8,
-        false,
-        &footer,
-        Rgba::rgb(MUTED),
-    );
+    STAGE_WIDTH * 0.5 + offset - crate::painter::FLASH_INSET
+}
+
+#[cfg(test)]
+mod classic_layout_tests {
+    use super::*;
+
+    #[test]
+    fn classic_tank_and_score_anchors_match_original_root_coordinates() {
+        for (count, expected) in [
+            (2, &[196.0, 536.0][..]),
+            (3, &[166.0, 346.0, 566.0][..]),
+        ] {
+            let vp = Viewport::compute(712.0, 490.0, 1.0, 1.0);
+            for (slot, expected_root_x) in expected.iter().copied().enumerate() {
+                let x = classic_scoreboard(count, slot);
+                let (_, y) = vp.stage_to_backing().apply(x, STAGE_HEIGHT-25.0-crate::painter::FLASH_INSET);
+                assert_eq!(vp.stage_to_backing().apply(x, 0.0).0, expected_root_x);
+                assert_eq!(y, 455.0);
+            }
+        }
+    }
 }
 
 fn draw_multi_hud(

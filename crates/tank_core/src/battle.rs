@@ -1068,6 +1068,11 @@ impl Battle {
         }
 
         hits.clear();
+        // Even a frozen/countdown frame must not repeat last tick's impact or shake.
+        for tank in &mut self.tanks {
+            tank.toro_visuals.hits.clear();
+            tank.toro_visuals.wall_crash = false;
+        }
         self.last_events.0.clear();
         if !self.phase.frozen() {
             self.step_simulation_into(inputs, hits);
