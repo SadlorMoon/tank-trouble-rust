@@ -65,7 +65,7 @@
 | T0.7 | 小清理（低优先级） | 猫猫 | **已完成**（main@24ad0e9，`subprocess_bot.rs` `PathBuf` 按 Windows 条件编译、`tests.rs` `py` 跨平台零警告、CLI 帮助与 SDK 文档统一为 `--teams` 并保留 `--team-2v2` 兼容别名、`reply_tick != obs.tick` 严格丢弃跨局大帧号迟到回复及单测） |
 | T0.8 | sim 剩余 0.14% 不一致 + 其他武器的对比数字（低优先级） | 猫猫 | **已完成**（main@24ad0e9，查明并修复 `tank_sim_wasm` 漏把飞行中 `Homing` 标为 `missile_launched=true` 的长探针撞墙 bug 并更新 `sdk/sim.wasm`；60 种子 `16,378` 帧未明漂移从 `16` 帧降为 **`0` 帧**，8 武器分类统计表见“六”） |
 | T1.0 | 盲测前准备：从最新 main 重新发布黑盒包 + 核对 SDK 指南 | 猫猫 | 已发布 T8 Windows x64 黑盒包 `sdk-blackbox@90bcc86`；Linux x86-64 独立分发 |
-| T1 | 盲测：全新 AI 只拿黑盒包写 bot | **用户** | T1.0 已发布，待用户盲测 |
+| T1 | 盲测：全新 AI 只拿黑盒包写 bot | **用户** | **已完成第 1 次**（`sdk-blackbox@90bcc86`，`gpt-6.2-sol / ultra`，归档于 `docs/blind_tests/第1次.md`；自测 96 局 78.1%、独立隐藏种子 50 局 90.0%，均 25 ms 零超时） |
 | T2.1 | 事件通知 | 猫猫 | **已完成**（main@4808e66，sdk-blackbox@f8a86c1） |
 | T2.2 | 复盘报告（我为什么死了） | — | 取消（AI 能自己做） |
 | T2.3 | 和自己的旧版本对打 | — | 取消（AI 能自己做） |
