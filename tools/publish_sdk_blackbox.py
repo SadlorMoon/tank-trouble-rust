@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import shutil
 import stat
 import subprocess
@@ -775,16 +776,55 @@ def publish(root: Path, out: Path, platform: str = "windows", arena: Path | None
             raise
 
 
+def remapped_env(root: Path, environ: dict[str, str], sysroot: Path) -> dict[str, str]:
+    """Unit separator encoding preserves Windows user paths containing spaces; narrow mappings win."""
+    env = dict(environ)
+    cargo_home = Path(env.get("CARGO_HOME", str(Path.home() / ".cargo"))).resolve()
+    rustup_home = Path(env.get("RUSTUP_HOME", str(Path.home() / ".rustup"))).resolve()
+    flags = (env.get("CARGO_ENCODED_RUSTFLAGS", "").split("\x1f")
+             if "CARGO_ENCODED_RUSTFLAGS" in env else env.get("RUSTFLAGS", "").split())
+    pairs = [(Path.home(), "/home/build"), (rustup_home, "/rustup"),
+             (cargo_home, "/cargo"), (sysroot, "/rust"), (root, "/src")]
+    flags += [f"--remap-path-prefix={path.resolve()}={dest}" for path, dest in pairs]
+    env.pop("RUSTFLAGS", None)
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(filter(None, flags))
+    return env
+
+
+def build_release_arena(root: Path, platform: str, target: str | None) -> Path:
+    if target and (not target.startswith("x86_64-") or
+                   (("windows" in target) != (platform == "windows"))):
+        raise ValueError("target triple does not match the requested x86-64 release platform")
+    if not target and (sys.platform.startswith("win") != (platform == "windows")):
+        raise ValueError("cross compilation needs --target and a host --rules-arena")
+    sysroot = subprocess.check_output([os.environ.get("RUSTC", "rustc"), "--print", "sysroot"],
+                                      cwd=root, text=True).strip()
+    env = remapped_env(root, dict(os.environ), Path(sysroot))
+    cmd = ["cargo", "build", "--locked", "--release", "-p", "tank_arena", "--no-default-features"]
+    if target:
+        cmd += ["--target", target]
+    subprocess.run(cmd, cwd=root, env=env, check=True)
+    directory = root / env.get("CARGO_TARGET_DIR", "target")
+    return directory / (target or "") / "release" / ("tank_arena.exe" if platform == "windows" else "tank_arena")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Assemble/verify a black-box SDK without touching git")
     parser.add_argument("--out", required=True, type=Path, help="New or empty output directory")
     parser.add_argument("--verify", action="store_true", help="Only verify an existing package and SHA256SUMS")
     parser.add_argument("--platform", choices=("windows", "linux"), default="windows",
                         help="Payload target; public branch is Windows x64 (default)")
+    parser.add_argument("--build", action="store_true", help="Build the Laika-only SDK CLI with path remapping before packaging")
+    parser.add_argument("--target", help="Optional x86_64 cargo triple for --build (use --rules-arena for cross builds)")
     parser.add_argument("--arena", type=Path, help="Exact release binary to ship")
     parser.add_argument("--rules-arena", type=Path, help="Cross packaging only: host release binary built from the same source to export rules")
     args = parser.parse_args()
     try:
+        if args.build and (args.arena or args.verify) or args.target and not args.build:
+            raise ValueError("choose either --build [--target], --arena, or --verify")
+        root = Path(__file__).resolve().parent.parent
+        if args.build:
+            args.arena = build_release_arena(root, args.platform, args.target)
         if args.verify:
             verify(args.out)
         else:

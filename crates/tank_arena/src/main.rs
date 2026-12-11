@@ -69,8 +69,8 @@ fn parse_maze_dims(raw: &str) -> Result<(u32, u32), String> {
     let height: u32 = h
         .parse()
         .map_err(|_| format!("invalid maze height in `{raw}`"))?;
-    if width == 0 || height == 0 {
-        return Err(format!("maze dimensions must be > 0, got `{raw}`"));
+    if !MazeOptions::supported_size(width,height) {
+        return Err(format!("maze dimensions must be 1..=256 per axis and at most 4096 cells, got `{raw}`"));
     }
     Ok((width, height))
 }
@@ -522,6 +522,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arena_maze_matches_replay_and_snapshot_limits() {
+        assert_eq!(parse_maze_dims("256x16").unwrap(),(256,16));
+        assert!(parse_maze_dims("65x64").is_err());
+        assert!(parse_maze_dims("257x1").is_err());
+        assert!(parse_maze_dims("0x9").is_err());
+    }
 
     #[test]
     fn cli_connect_parses_defaults_and_flags() {

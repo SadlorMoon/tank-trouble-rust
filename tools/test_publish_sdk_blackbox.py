@@ -36,6 +36,15 @@ class BlackboxPackageTests(unittest.TestCase):
         rules.start()
         self.addCleanup(rules.stop)
 
+    def test_release_path_remapping_handles_spaces_and_preserves_cross_flags(self):
+        env=sdk.remapped_env(self.root, {"CARGO_HOME": str(self.root/"cargo home"), "RUSTFLAGS":"--test-flag"},
+                             self.root/"rust sdk")
+        flags=env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
+        self.assertIn("--test-flag",flags)
+        self.assertIn(f"--remap-path-prefix={self.root / 'cargo home'}=/cargo",flags)
+        self.assertIn(f"--remap-path-prefix={self.root / 'rust sdk'}=/rust",flags)
+        self.assertNotIn("RUSTFLAGS",env)
+
     def test_exact_package_and_manifest(self):
         self.out.mkdir()  # Both new and existing empty destinations are supported.
         sdk.publish(self.root, self.out)

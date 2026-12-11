@@ -86,7 +86,7 @@
 
 ### 1. 全量自动化测试与实机进程冒烟
 
-- **Windows（PowerShell 5.1，含 `tank_desktop` 共 10 个 crate，当前 `347/347` 全过、0 警告）**：
+- **Windows（PowerShell 5.1，含 `tank_desktop` 共 10 个 crate，历史 Windows 记录 347/347，不是跨平台实时计数；本轮未运行 Windows 真机）**：
   ```powershell
   $env:CARGO_BUILD_JOBS = "2"
   $env:RUSTFLAGS = "-D warnings"
@@ -95,7 +95,7 @@
   cargo build --release -p tank_server -p tank_arena -p tank_desktop
   py -3 tools/e2e_smoke.py
   ```
-- **Linux / macOS（排除 Windows 专用 WebView2 壳 `tank_desktop`，共 9 个 crate）**：
+- **Linux / macOS（排除 Windows 专用 WebView2 壳 `tank_desktop`，共 9 个 crate；T8 前 f192d2a 的 Linux 基线 345 个，通过数以后以当次命令输出为准）**：
   ```bash
   RUSTFLAGS="-D warnings" cargo test --workspace --exclude tank_desktop --all-targets --locked
   ```
@@ -137,11 +137,11 @@
    - 在本机浏览器与安卓 120Hz 真机（如 Redmi K50）复测 `/?bench=1`（与 `T6.0` 基线：PC `draw_avg = 2.53～2.97 ms`、Redmi K50 `120.1 FPS / 4.47 ms` 对比）及手机触屏试玩（`T6.4`、`T6.7`），以及有条件时在 iOS/macOS Safari 与二合一触屏设备上做真机手操验收。
 2. **公网联机服部署与黑盒 SDK `T1` 盲测（按用户指令执行）**：
    - 如用户需要更新公网联机服，将最新 `target/release/tank_server.exe`、`web/` 与 `local_assets/` 同步至联机服务器即可；
-   - 如用户开始 **`T1` 盲测**，可用 `py -3 tools/publish_sdk_blackbox.py --out ...` 产出最新黑盒包（或按需刷新 `sdk-blackbox` 发布分支），T2.4 后的候选黑盒包应在独立空目录验证，不使用过时的 `f8a86c1` 盲测。配合 [`docs/ROADMAP.md`](./ROADMAP.md) 附录 A 的盲测提示词交由全新外部 AI 独立编写 Bot 并收集 `docs/blind_tests/` 报告。
+   - 如用户开始 **`T1` 盲测**，远端上一版是 `sdk-blackbox@42bcab5`（源码对应主干 `48a28f3`；发布说明里的 `b938e9a` 为改写前本地哈希）。T8 候选与已发布版本不能混称。用 `python tools/publish_sdk_blackbox.py --build --platform windows --out <空目录>` 从当前源码重编、生成并在空目录复验；只有维护者合入并发布后才开始盲测。配合 [`docs/ROADMAP.md`](./ROADMAP.md) 附录 A 的盲测提示词交由全新外部 AI 独立编写 Bot 并收集 `docs/blind_tests/` 报告。
 3. **下一阶段新功能（均处于 `草案 / 待拍板`，动手写代码前必须先与用户敲定交互细节）**：
    - **`T7` 界面与信息展示**（详见 [`docs/ROADMAP.md`](./ROADMAP.md) `T7` 与“五、待拍板”）：
      - **`T4` 队友自由文字消息**的网页端显示方式（头顶气泡 vs 角落聊天栏）与人类玩家发送方式（打字 / 预设短句快捷键）；
      - Bot `thought` 实时想法展示（仅自己/队友/观众可见，回放全可见）、回放/观战实时按键显示、基于 `SimEvent` 的精彩时刻回放进度条跳转开关、Bot 身份与作者皮肤色、观战位与常开 Bot 擂台房。
-4. **T2.4 已实现（云端候选）**：外部 Bot 在 Arena 和 connect 的标准回包时限均为 25 ms；40 ms 是物理步长。非标准运行在文本和 JSON 报告中标记。
+4. **T2.4 已合入主干（10126c0），上一版 SDK 已发布（42bcab5）**：外部 Bot 在 Arena 和 connect 的标准回包时限均为 25 ms；40 ms 是物理步长。非标准运行在文本和 JSON 报告中标记。
 
 桌面保存依赖回环来源：本机默认启动即可。给局域网联机请用 `--lan`（通配监听，壳仍访问回环）；若显式 `--bind <某个局域网地址>`，壳也只能访问该地址，网络隔离策略不会开放本机文件接口。

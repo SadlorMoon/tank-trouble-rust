@@ -123,3 +123,30 @@ fn two_classic_arsenals_have_fixed_physics() {
     assert!(charged, "expected an actual El Toro charge");
     assert_eq!(values, cases.map(|c| (c.2, c.3)));
 }
+
+/// Captured from the unmodified f192d2a parent, no forced kills/crates or debug actions.
+/// Failure is a physics/serialization change: NEVER replace these constants without user approval.
+#[test]
+fn two_natural_rounds_first_wave_restart_and_next_round_full_state() {
+    let mut b=Battle::new_configured_round(2,BattleOptions::default(),None,4399,false,false).unwrap();
+    let mut records=Vec::new();
+    for t in 0..866 {
+        let inputs:[_;2]=std::array::from_fn(|i| TankInput {
+            forward:t>=650 && (t+i*3)%33<13, right:t>=650 && (t+i)%23<7,
+            fire:t>=650 && (t+i*3)%11==0,..TankInput::default()
+        });
+        let before=b.round_number();
+        b.step(&inputs).unwrap();
+        let first=records.is_empty() && b.last_events().iter().any(|e| matches!(e,tank_core::SimEvent::CrateSpawned{..}));
+        let restarted=b.round_number()!=before;
+        if first || restarted || t==865 {
+            let hash=b.to_state_bytes().iter().fold(0xcbf29ce484222325u64,|v,b|(v^u64::from(*b)).wrapping_mul(0x100000001b3));
+            records.push((b.tick(),b.round_number(),b.state_checksum(),hash));
+        }
+    }
+    assert_eq!(records,[
+      (541,1,12679787428093889157,16183132703997805377),
+      (826,2,3691517806812857582,8146415695933361563),
+      (866,2,8201829445909933662,1414948153111059067)
+    ]);
+}

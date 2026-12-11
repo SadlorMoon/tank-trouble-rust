@@ -848,7 +848,7 @@ impl Battle {
         self.spread_spawns = enabled;
     }
 
-    pub const fn is_team_2v2(&self) -> bool {
+    pub fn is_team_2v2(&self) -> bool {
         self.team_2v2 && self.tanks.len() == 4
     }
 

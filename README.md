@@ -52,10 +52,10 @@ tank-trouble-rust/
 
 ### 1. 运行游戏与诊断舞台
 - **Windows 原生桌面壳**：双击 [`launchers/Start_4399_Classic.cmd`](launchers/Start_4399_Classic.cmd) 或运行 `target\release\tank_desktop.exe`
-- **浏览器网页端 / 联机服**：运行 `cargo run --release -p tank_server`（默认监听 `:8080`）
-  - 正常对局入口：`http://127.0.0.1:8080/`
-  - 纯 Rust 10 舞台特效展台：`http://127.0.0.1:8080/?vfx=1`（新旧左右对比：`/?vfx=1&compare=1`）
-  - 8 车高负载 120Hz 性能压测场：`http://127.0.0.1:8080/?bench=1`
+- **浏览器网页端 / 联机服**：运行 `cargo run --release -p tank_server`（默认监听 `:18080`）
+  - 正常对局入口：`http://127.0.0.1:18080/`
+  - 纯 Rust 10 舞台特效展台：`http://127.0.0.1:18080/?vfx=1`（新旧左右对比：`/?vfx=1&compare=1`）
+  - 8 车高负载 120Hz 性能压测场：`http://127.0.0.1:18080/?bench=1`（发版启动脚本或显式 `--bind 0.0.0.0:8080` 则用 8080）
 
 ### 2. 测试、构建 WASM 与打包 SDK
 
