@@ -38,13 +38,7 @@ from _common import (
 )
 
 
-DEFAULT_ROSTER = (
-    "Master4399=master,"
-    "Sniper=sniper,"
-    "Rusher=rusher,"
-    "Trapper=trapper,"
-    "Laika=laika"
-)
+DEFAULT_ROSTER = "Candidate=cmd:python templates/python/starter_bot.py,Laika=laika"
 
 NORMAL_WEAPON_KEYS = frozenset({"bullet", "normal", "standard", ""})
 
@@ -217,7 +211,7 @@ def parse_roster(raw: str) -> List[RosterEntry]:
         seen_names.add(name.lower())
         entries.append(RosterEntry(name=name, spec=spec))
     if len(entries) < 2:
-        raise ValueError("Roster must contain at least 2 bots (e.g. 'Master4399=cmd:...,Laika=laika')")
+        raise ValueError("Roster must contain at least 2 bots (e.g. 'Candidate=cmd:...,Laika=laika')")
     return entries
 
 
@@ -567,24 +561,17 @@ def curate_top3_replays(
     def has_replay(r: MatchRecord) -> bool:
         return r.ok and r.replay_path is not None and r.replay_path.is_file()
 
-    # 1) 01_master_vs_laika.ttrep — Best Master4399 vs Laika 1v1 (or best 1v1)
+    # 1) 01_best_duel.ttrep — Best 1v1
     duel_candidates = [r for r in matches_1v1 if has_replay(r)]
-    featured_duels = [
-        r for r in duel_candidates
-        if {n.lower() for n in r.bot_names} == {"master4399", "laika"}
-    ]
-    pool_01 = featured_duels if featured_duels else duel_candidates
+    pool_01 = duel_candidates
     best_01: Optional[MatchRecord] = max(pool_01, key=lambda r: r.excitement_score) if pool_01 else None
 
     if best_01 is not None and best_01.replay_path is not None:
         used_ids.add(best_01.match_id)
-        dst_01 = curate_dir / "01_master_vs_laika.ttrep"
+        dst_01 = curate_dir / "01_best_duel.ttrep"
         shutil.copy2(best_01.replay_path, dst_01)
         a_name, b_name = best_01.bot_names[0], best_01.bot_names[1]
-        if {a_name.lower(), b_name.lower()} == {"master4399", "laika"}:
-            title_01 = "巅峰单挑: Master4399 vs Laika"
-        else:
-            title_01 = f"巅峰单挑: {a_name} vs {b_name}"
+        title_01 = f"巅峰单挑: {a_name} vs {b_name}"
         winner_label = best_01.winner_name or "平局"
         wk_zh = format_weapon_summary_zh(best_01.combined_weapon_kills)
         subtitle_01 = (
@@ -609,11 +596,7 @@ def curate_top3_replays(
         dst_02 = curate_dir / "02_three_way_melee.ttrep"
         shutil.copy2(best_02.replay_path, dst_02)
         n_bots = len(best_02.bot_names)
-        title_02 = (
-            "三方混战: Master4399 vs Laika vs Starter4399"
-            if n_bots == 3 and {n.lower() for n in best_02.bot_names} == {"master4399", "laika", "starter4399"}
-            else f"{n_bots}方大乱斗: {' vs '.join(best_02.bot_names)}"
-        )
+        title_02 = f"{n_bots}方大乱斗: {' vs '.join(best_02.bot_names)}"
         winner_label = best_02.winner_name or "平局"
         wk_zh = format_weapon_summary_zh(best_02.combined_weapon_kills)
         subtitle_02 = (
@@ -638,11 +621,7 @@ def curate_top3_replays(
 
     if best_03 is None or best_03.special_kills == 0:
         print("\n[Curator] Running curated 4399 Special Weapons Clash showcase for 03_special_weapons_clash.ttrep...")
-        roster_by_lower = {e.name.lower(): e for e in roster}
-        if "master4399" in roster_by_lower and "laika" in roster_by_lower:
-            duelists = [roster_by_lower["master4399"], roster_by_lower["laika"]]
-        else:
-            duelists = list(roster[:2])
+        duelists = list(roster[:2])
 
         special_presets = [
             (

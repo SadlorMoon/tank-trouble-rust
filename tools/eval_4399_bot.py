@@ -380,7 +380,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--bot",
         required=True,
-        help='Candidate bot spec (e.g. master or "laika")',
+        help='Candidate bot spec (e.g. "cmd:python templates/python/starter_bot.py" or "laika")',
     )
     parser.add_argument(
         "--bot-name",

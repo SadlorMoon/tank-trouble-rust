@@ -133,9 +133,9 @@ DRILL_SPECS: Tuple[DrillSpec, ...] = (
         title_en="Ricochet & Duel",
         kind="weapon",
         cases=(
-            DrillCase(seed=439901, maze="5x5", opponent="dummy", max_ticks=600, crate_max=0, role="attack", fast_include=True),
+            DrillCase(seed=439901, maze="5x5", opponent="laika", max_ticks=600, crate_max=0, role="attack", fast_include=True),
             DrillCase(seed=439902, maze="6x5", opponent="laika", max_ticks=600, crate_max=0, role="attack", fast_include=True),
-            DrillCase(seed=439903, maze="6x5", opponent="dummy", max_ticks=600, crate_max=0, role="attack", fast_include=False),
+            DrillCase(seed=439903, maze="6x5", opponent="laika", max_ticks=600, crate_max=0, role="attack", fast_include=False),
             DrillCase(seed=439904, maze="5x5", opponent="laika", max_ticks=600, crate_max=0, role="attack", fast_include=False),
         ),
     ),
@@ -145,9 +145,9 @@ DRILL_SPECS: Tuple[DrillSpec, ...] = (
         title_en="Laser Aimer Bank-Shot",
         kind="weapon",
         cases=(
-            DrillCase(seed=439911, maze="5x5", opponent="dummy", max_ticks=600, crate_max=0, start_weapons=("0:laser",), role="attack", fast_include=True),
+            DrillCase(seed=439911, maze="5x5", opponent="laika", max_ticks=600, crate_max=0, start_weapons=("0:laser",), role="attack", fast_include=True),
             DrillCase(seed=439912, maze="6x5", opponent="laika", max_ticks=600, crate_max=0, start_weapons=("0:laser",), role="attack", fast_include=True),
-            DrillCase(seed=439913, maze="6x5", opponent="dummy", max_ticks=600, crate_max=0, start_weapons=("0:laser",), role="attack", fast_include=False),
+            DrillCase(seed=439913, maze="6x5", opponent="laika", max_ticks=600, crate_max=0, start_weapons=("0:laser",), role="attack", fast_include=False),
             DrillCase(seed=439914, maze="5x5", opponent="laika", max_ticks=600, crate_max=0, start_weapons=("0:laser",), role="attack", fast_include=False),
         ),
     ),
@@ -157,9 +157,9 @@ DRILL_SPECS: Tuple[DrillSpec, ...] = (
         title_en="Frag Remote Detonation",
         kind="weapon",
         cases=(
-            DrillCase(seed=439921, maze="5x5", opponent="dummy", max_ticks=600, crate_max=0, start_weapons=("0:frag",), role="attack", fast_include=True),
+            DrillCase(seed=439921, maze="5x5", opponent="laika", max_ticks=600, crate_max=0, start_weapons=("0:frag",), role="attack", fast_include=True),
             DrillCase(seed=439922, maze="6x5", opponent="laika", max_ticks=600, crate_max=0, start_weapons=("0:frag",), role="attack", fast_include=True),
-            DrillCase(seed=439923, maze="6x5", opponent="dummy", max_ticks=600, crate_max=0, start_weapons=("0:frag",), role="attack", fast_include=False),
+            DrillCase(seed=439923, maze="6x5", opponent="laika", max_ticks=600, crate_max=0, start_weapons=("0:frag",), role="attack", fast_include=False),
             DrillCase(seed=439924, maze="5x5", opponent="laika", max_ticks=600, crate_max=0, start_weapons=("0:frag",), role="attack", fast_include=False),
         ),
     ),
@@ -169,9 +169,9 @@ DRILL_SPECS: Tuple[DrillSpec, ...] = (
         title_en="Gatling Hold-Fire Spinup & Tracking",
         kind="weapon",
         cases=(
-            DrillCase(seed=439931, maze="5x5", opponent="dummy", max_ticks=600, crate_max=0, start_weapons=("0:gatling",), role="attack", fast_include=True),
+            DrillCase(seed=439931, maze="5x5", opponent="laika", max_ticks=600, crate_max=0, start_weapons=("0:gatling",), role="attack", fast_include=True),
             DrillCase(seed=439932, maze="6x5", opponent="laika", max_ticks=600, crate_max=0, start_weapons=("0:gatling",), role="attack", fast_include=True),
-            DrillCase(seed=439933, maze="6x5", opponent="dummy", max_ticks=600, crate_max=0, start_weapons=("0:gatling",), role="attack", fast_include=False),
+            DrillCase(seed=439933, maze="6x5", opponent="laika", max_ticks=600, crate_max=0, start_weapons=("0:gatling",), role="attack", fast_include=False),
             DrillCase(seed=439934, maze="5x5", opponent="laika", max_ticks=600, crate_max=0, start_weapons=("0:gatling",), role="attack", fast_include=False),
         ),
     ),
@@ -193,9 +193,9 @@ DRILL_SPECS: Tuple[DrillSpec, ...] = (
         title_en="RC Missile Maze Steering",
         kind="weapon",
         cases=(
-            DrillCase(seed=439951, maze="5x5", opponent="dummy", max_ticks=750, crate_max=0, start_weapons=("0:remote",), role="attack", fast_include=True),
+            DrillCase(seed=439951, maze="5x5", opponent="laika", max_ticks=750, crate_max=0, start_weapons=("0:remote",), role="attack", fast_include=True),
             DrillCase(seed=439952, maze="6x5", opponent="laika", max_ticks=750, crate_max=0, start_weapons=("0:remote",), role="attack", fast_include=True),
-            DrillCase(seed=439953, maze="6x5", opponent="dummy", max_ticks=750, crate_max=0, start_weapons=("0:remote",), role="attack", fast_include=False),
+            DrillCase(seed=439953, maze="6x5", opponent="laika", max_ticks=750, crate_max=0, start_weapons=("0:remote",), role="attack", fast_include=False),
             DrillCase(seed=439954, maze="5x5", opponent="laika", max_ticks=750, crate_max=0, start_weapons=("0:remote",), role="attack", fast_include=False),
         ),
     ),
@@ -205,9 +205,9 @@ DRILL_SPECS: Tuple[DrillSpec, ...] = (
         title_en="DeathRay Wall-Penetration",
         kind="weapon",
         cases=(
-            DrillCase(seed=439961, maze="5x5", opponent="dummy", max_ticks=600, crate_max=0, start_weapons=("0:death_ray",), role="attack", fast_include=True),
+            DrillCase(seed=439961, maze="5x5", opponent="laika", max_ticks=600, crate_max=0, start_weapons=("0:death_ray",), role="attack", fast_include=True),
             DrillCase(seed=439962, maze="6x5", opponent="laika", max_ticks=600, crate_max=0, start_weapons=("0:death_ray",), role="attack", fast_include=True),
-            DrillCase(seed=439963, maze="6x5", opponent="dummy", max_ticks=600, crate_max=0, start_weapons=("0:death_ray",), role="attack", fast_include=False),
+            DrillCase(seed=439963, maze="6x5", opponent="laika", max_ticks=600, crate_max=0, start_weapons=("0:death_ray",), role="attack", fast_include=False),
             DrillCase(seed=439964, maze="5x5", opponent="laika", max_ticks=600, crate_max=0, start_weapons=("0:death_ray",), role="attack", fast_include=False),
         ),
     ),
@@ -229,9 +229,9 @@ DRILL_SPECS: Tuple[DrillSpec, ...] = (
         title_en="El Toro Charge & Deflect",
         kind="equip",
         cases=(
-            DrillCase(seed=439981, maze="5x5", opponent="dummy", max_ticks=600, crate_max=0, start_equips=("0:el_toro",), role="equip", fast_include=True),
+            DrillCase(seed=439981, maze="5x5", opponent="laika", max_ticks=600, crate_max=0, start_equips=("0:el_toro",), role="equip", fast_include=True),
             DrillCase(seed=439982, maze="6x5", opponent="laika", max_ticks=600, crate_max=0, start_equips=("0:el_toro",), role="equip", fast_include=True),
-            DrillCase(seed=439983, maze="6x5", opponent="dummy", max_ticks=600, crate_max=0, start_equips=("0:el_toro",), role="equip", fast_include=False),
+            DrillCase(seed=439983, maze="6x5", opponent="laika", max_ticks=600, crate_max=0, start_equips=("0:el_toro",), role="equip", fast_include=False),
             DrillCase(seed=439984, maze="5x5", opponent="laika", max_ticks=600, crate_max=0, start_equips=("0:el_toro",), role="equip", fast_include=False),
         ),
     ),
@@ -799,7 +799,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--bot",
         required=True,
-        help='Bot spec to test (e.g. "laika" or master)',
+        help='Bot spec to test (e.g. "laika" or "cmd:python templates/python/starter_bot.py")',
     )
     parser.add_argument(
         "--bot-name",
