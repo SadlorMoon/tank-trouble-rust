@@ -11,6 +11,8 @@
 //!   `/api/preferences` + `localStorage` dual persistence, and `.ttrep` replay auto-upload /
 //!   offline retry queue / `sendBeacon` unload flush / file picker / drag-drop / Blob download.
 
+mod display;
+
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
@@ -1480,6 +1482,7 @@ struct PlayShellState {
     ime_composing: bool,
     ime_last_rect_bits: Option<(u32, u32, u32, u32, bool)>,
     force_landscape: bool,
+    orientation: display::Orientation,
     ui_fallback_touch_id: Option<i32>,
     last_download_blob_url: Option<String>,
     in_flight_js_closures: HashMap<u64, Closure<dyn FnMut(JsValue)>>,
@@ -1958,6 +1961,7 @@ pub fn boot_play_shell(canvas_id: &str) -> Result<(), JsValue> {
         ime_composing: false,
         ime_last_rect_bits: None,
         force_landscape: false,
+        orientation: display::Orientation::Idle,
         ui_fallback_touch_id: None,
         last_download_blob_url: None,
         in_flight_js_closures: HashMap::with_capacity(64),
@@ -2378,6 +2382,7 @@ fn execute_host_command(state_rc: &Rc<RefCell<PlayShellState>>, cmd: HostCommand
                 }
             }
         }
+        HostCommand::ToggleMobileLandscape => display::toggle_landscape(state_rc),
         HostCommand::ToggleFullscreen => {
             toggle_host_fullscreen(state_rc);
         }
@@ -2742,11 +2747,11 @@ fn fallback_exec_command_copy(document: &Document, text: &str) -> bool {
 }
 
 fn toggle_host_fullscreen(state_rc: &Rc<RefCell<PlayShellState>>) {
-    let (window, document, canvas) = {
+    let window = {
         let Ok(st) = state_rc.try_borrow() else {
             return;
         };
-        (st.window.clone(), st.document.clone(), st.canvas.clone())
+        st.window.clone()
     };
 
     let is_desktop = js_sys::Reflect::get(window.as_ref(), &JsValue::from_str("__TANK_DESKTOP__"))
@@ -2765,17 +2770,7 @@ fn toggle_host_fullscreen(state_rc: &Rc<RefCell<PlayShellState>>) {
         }
     }
 
-    if document.fullscreen_element().is_some() {
-        document.exit_fullscreen();
-    } else if let Some(doc_el) = document.document_element() {
-        if doc_el.request_fullscreen().is_err() {
-            let canvas_el: &Element = canvas.as_ref();
-            let _ = canvas_el.request_fullscreen();
-        }
-    } else {
-        let canvas_el: &Element = canvas.as_ref();
-        let _ = canvas_el.request_fullscreen();
-    }
+    display::toggle_fullscreen(state_rc);
 }
 
 fn apply_force_landscape(state_rc: &Rc<RefCell<PlayShellState>>, enable: bool) {
@@ -2789,7 +2784,7 @@ fn apply_force_landscape(state_rc: &Rc<RefCell<PlayShellState>>, enable: bool) {
     };
     if let Some(body) = document.body() {
         let body_el: &Element = body.as_ref();
-        body_el.set_class_name(if enable { "force-landscape" } else { "" });
+        let _ = body_el.class_list().toggle_with_force("force-landscape", enable);
     }
     if let Ok(mut st) = state_rc.try_borrow_mut() {
         st.refresh_safe_area_insets();
@@ -3978,10 +3973,18 @@ fn install_dom_listeners(
         })?;
     }
 
+    {
+        let state = state.clone();
+        add_listener(doc_target, "fullscreenchange", move |_event: Event| {
+            display::sync_fullscreen(&state);
+        })?;
+    }
+
     // Resize / orientationchange / visualViewport resize: refresh safe-area insets & IME anchor.
     {
         let st_rc = state.clone();
         add_listener(win_target, "resize", move |_event: Event| {
+            display::release_soft_on_natural_landscape(&st_rc);
             if let Ok(mut st) = st_rc.try_borrow_mut() {
                 st.refresh_safe_area_insets();
                 st.ime_last_rect_bits = None;
@@ -4155,7 +4158,9 @@ fn install_dom_listeners(
             let client_y = event.client_y() as f32;
             let mut mutated = false;
             if let Ok(mut st) = st_rc.try_borrow_mut() {
-                st.app.on_touch_pointer_up(pid, false);
+                let (w, h) = st.raw_window_css_size();
+                let vp = st.compute_current_viewport();
+                st.app.on_touch_release_at(pid, client_x, client_y, w, h, vp);
                 if st.ui_fallback_touch_id == Some(pid) {
                     st.ui_fallback_touch_id = None;
                     let vp = st.compute_current_viewport();

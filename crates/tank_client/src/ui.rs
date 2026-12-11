@@ -109,6 +109,7 @@ pub enum HostCommand {
     SavePreferencesJson(String),
     SetAudioVolume { muted: bool, volume: f32 },
     ToggleFullscreen,
+    ToggleMobileLandscape,
     RequestForceLandscape(bool),
     TriggerHapticMs(u32),
 }
@@ -313,6 +314,8 @@ enum UiHit {
     SettingsToggleProbes,
     SettingsToggleTouchPinned,
     SettingsOpenTouchEditor,
+    SettingsLandscape,
+    SettingsFullscreen,
     // Tab 4: Replay & Mods Workshop
     ReplayImportLocal,
     ReplayExportLatest,
@@ -414,16 +417,18 @@ struct ModalGeometry {
 }
 
 impl ModalGeometry {
-    fn compute_ext(viewport: Viewport, safe: SafeAreaInsets, user_rail_scale: f32) -> Self {
+    fn compute_ext(viewport: Viewport, safe: SafeAreaInsets, user_rail_scale: f32, mobile_settings: bool) -> Self {
         let css_w = viewport.css_width.max(240.0);
         let css_h = viewport.css_height.max(180.0);
         let rail = RailGeometry::compute_ext(viewport, safe, user_rail_scale);
         let left_bound = (safe.left + 10.0).max(10.0);
-        let avail_w = (rail.panel_css.x - left_bound - 10.0).max(160.0);
+        let avail_w = (rail.panel_css.x - left_bound - 10.0).max(if mobile_settings { 1.0 } else { 160.0 });
         let avail_h = (css_h - safe.top - safe.bottom - 20.0).max(130.0);
+        // The desktop minimum can push a narrow portrait dialog under its own rail.
+        let min_scale = if mobile_settings { 0.01 } else { 0.28 };
         let scale = (avail_w / MODAL_LOGICAL_W)
             .min(avail_h / MODAL_LOGICAL_H)
-            .clamp(0.28, 1.15);
+            .clamp(min_scale, 1.15);
         let w = MODAL_LOGICAL_W * scale;
         let h = MODAL_LOGICAL_H * scale;
         let x = (0.5 * (css_w - w))
@@ -438,7 +443,7 @@ impl ModalGeometry {
 
     #[cfg(test)]
     fn compute(viewport: Viewport) -> Self {
-        Self::compute_ext(viewport, SafeAreaInsets::default(), 1.0)
+        Self::compute_ext(viewport, SafeAreaInsets::default(), 1.0, false)
     }
 
     #[inline]
@@ -521,6 +526,15 @@ const LOBBY_RESUME_RECT: UiRect = UiRect::new(526.0, 430.0, 212.0, 46.0);
 // Tab 3 (`对战设置` 2-Column 7-Row Grid)
 const SETTINGS_TOUCH_EDITOR_RECT: UiRect = UiRect::new(112.0, 432.0, 256.0, 44.0);
 const SETTINGS_RESUME_RECT: UiRect = UiRect::new(392.0, 432.0, 256.0, 44.0);
+
+// On a touchscreen reuse the otherwise keyboard-only footer as four larger targets.
+// Draw and hit-test from the same geometry; never grow the nine-button battle rail.
+const MOBILE_SETTINGS_FOOTER: [(UiHit, UiRect); 4] = [
+    (UiHit::SettingsLandscape, UiRect::new(22.0, 424.0, 170.0, 100.0)),
+    (UiHit::SettingsFullscreen, UiRect::new(204.0, 424.0, 170.0, 100.0)),
+    (UiHit::SettingsOpenTouchEditor, UiRect::new(386.0, 424.0, 170.0, 100.0)),
+    (UiHit::DuelResumeMatch, UiRect::new(568.0, 424.0, 170.0, 100.0)),
+];
 
 // Tab 4 (`回放工坊`)
 const REPLAY_IMPORT_RECT: UiRect = UiRect::new(22.0, 102.0, 134.0, 32.0);
@@ -751,6 +765,9 @@ pub struct ClientApp {
 
     touch: TouchController,
     coarse_pointer_device: bool,
+    native_landscape_active: bool,
+    fullscreen_active: bool,
+    pending_display_tap: Option<(i32, UiHit)>,
 
     host_commands: Vec<HostCommand>,
     sound_cues: Vec<SoundCue>,
@@ -833,6 +850,9 @@ impl ClientApp {
 
             touch: TouchController::new(TouchConfig::default()),
             coarse_pointer_device: false,
+            native_landscape_active: false,
+            fullscreen_active: false,
+            pending_display_tap: None,
 
             host_commands: Vec::new(),
             sound_cues: Vec::new(),
@@ -900,6 +920,7 @@ impl ClientApp {
 
     pub fn set_menu_open(&mut self, open: bool) {
         if !open {
+            self.pending_display_tap = None;
             self.focused_field = None;
             self.ime_composing = false;
         } else {
@@ -920,6 +941,7 @@ impl ClientApp {
 
     pub fn set_active_tab(&mut self, tab: MenuTab) {
         if self.active_tab != tab {
+            self.pending_display_tap = None;
             self.focused_field = None;
             self.ime_composing = false;
         }
@@ -1374,6 +1396,11 @@ impl ClientApp {
             .set_safe_area(SafeAreaInsets::new(top, right, bottom, left));
     }
 
+    pub fn set_display_host_state(&mut self, native_landscape: bool, fullscreen: bool) {
+        self.native_landscape_active = native_landscape;
+        self.fullscreen_active = fullscreen;
+    }
+
     pub fn set_force_landscape_active(&mut self, active: bool) {
         self.touch.set_force_landscape_active(active);
     }
@@ -1419,7 +1446,14 @@ impl ClientApp {
                 let hit = self.hit_test_modal_local(lx, ly);
                 self.clear_focus_unless_field_hit(hit);
                 if let Some(h) = hit {
-                    self.apply_ui_hit(h);
+                    if matches!(h, UiHit::SettingsLandscape | UiHit::SettingsFullscreen) {
+                        // Touch activates the browser on pointerup, not pointerdown.
+                        if self.pending_display_tap.is_none() {
+                            self.pending_display_tap = Some((pointer_id, h));
+                        }
+                    } else {
+                        self.apply_ui_hit(h);
+                    }
                 }
                 return true;
             }
@@ -1510,7 +1544,38 @@ impl ClientApp {
             .on_pointer_move(pointer_id, css_x, css_y, true, viewport)
     }
 
+    /// Commit a display action only on the matching trusted release inside its original button.
+    pub fn on_touch_release_at(
+        &mut self,
+        id: i32,
+        raw_x: f32,
+        raw_y: f32,
+        raw_w: f32,
+        raw_h: f32,
+        vp: Viewport,
+    ) {
+        if let Some((owner, hit)) = self.pending_display_tap {
+            if owner == id && self.menu_open && self.active_tab == MenuTab::Settings {
+                let (x, y, _, _) = map_client_to_app_css(
+                    raw_x,
+                    raw_y,
+                    raw_w,
+                    raw_h,
+                    self.force_landscape_active(),
+                );
+                let (lx, ly) = self.modal_geom(vp).css_to_local(x, y);
+                if self.hit_test_modal_local(lx, ly) == Some(hit) {
+                    self.apply_ui_hit(hit);
+                }
+            }
+        }
+        self.on_touch_pointer_up(id, false);
+    }
+
     pub fn on_touch_pointer_up(&mut self, pointer_id: i32, cancelled: bool) {
+        if self.pending_display_tap.is_some_and(|(id, _)| id == pointer_id) {
+            self.pending_display_tap = None;
+        }
         if self.replay_touch_scrub_id == Some(pointer_id) {
             self.replay_touch_scrub_id = None;
         }
@@ -2257,6 +2322,7 @@ impl ClientApp {
     }
 
     pub fn on_blur_or_hidden(&mut self) {
+        self.pending_display_tap = None;
         self.pointer_inside = false;
         self.hovered_hit = None;
         self.mouse_editor_dragging = false;
@@ -2411,7 +2477,10 @@ impl ClientApp {
         } else {
             1.0
         };
-        ModalGeometry::compute_ext(viewport, self.touch.safe_area(), user_scale)
+        ModalGeometry::compute_ext(
+            viewport, self.touch.safe_area(), user_scale,
+            self.coarse_pointer_device && self.active_tab == MenuTab::Settings,
+        )
     }
 
     fn pump_session_uploads(&mut self) {
@@ -3735,6 +3804,10 @@ impl ClientApp {
             return Some(UiHit::SettingsToggleTouchPinned);
         }
 
+        if self.coarse_pointer_device {
+            return MOBILE_SETTINGS_FOOTER.iter()
+                .find_map(|&(hit, rect)| rect.contains(lx, ly).then_some(hit));
+        }
         if SETTINGS_TOUCH_EDITOR_RECT.contains(lx, ly) {
             return Some(UiHit::SettingsOpenTouchEditor);
         }
@@ -4018,6 +4091,8 @@ impl ClientApp {
                 let _ = self.touch.toggle_pinned_visible();
                 self.emit_save_preferences();
             }
+            UiHit::SettingsLandscape => self.host_commands.push(HostCommand::ToggleMobileLandscape),
+            UiHit::SettingsFullscreen => self.host_commands.push(HostCommand::ToggleFullscreen),
             UiHit::SettingsOpenTouchEditor => self.open_touch_editor_preview(),
 
             // Tab 4: Replay & Mods Workshop
@@ -4680,6 +4755,10 @@ impl ClientApp {
             MenuTab::Replay => self.draw_tab_replay(painter),
         }
 
+        if self.active_tab == MenuTab::Settings && self.coarse_pointer_device {
+            painter.set_transform(Affine2d::IDENTITY);
+            return;
+        }
         // Unified Footer Shortcut Strip (NO trail key anywhere!)
         painter.stroke_line(
             22.0,
@@ -6258,6 +6337,17 @@ impl ClientApp {
             self.hovered_hit == Some(UiHit::SettingsToggleTouchPinned),
         );
 
+        if self.coarse_pointer_device {
+            let labels = [
+                if self.force_landscape_active() || self.native_landscape_active { "竖屏" } else { "横屏" },
+                if self.fullscreen_active { "退出全屏" } else { "全屏" },
+                "键位编辑", "返回对局",
+            ];
+            for ((hit, rect), label) in MOBILE_SETTINGS_FOOTER.into_iter().zip(labels) {
+                draw_secondary_outline_button(painter, rect, label, 24.0, self.hovered_hit == Some(hit));
+            }
+            return;
+        }
         // Bottom Buttons: Open Visual Touch Layout Editor + Finish & Return
         let ed_hov = self.hovered_hit == Some(UiHit::SettingsOpenTouchEditor);
         painter.fill_rounded_rect(
@@ -8005,6 +8095,107 @@ mod tests {
         fn draw_text(&mut self, text: &str, _x: f32, _y: f32, _style: TextStyle) {
             self.texts.push(text.to_owned());
         }
+    }
+
+    #[test]
+    fn mobile_display_buttons_draw_and_hit_the_same_uncovered_rectangles() {
+        let mut app = ClientApp::new(4399, None);
+        app.set_active_tab(MenuTab::Settings);
+        let mut desktop = TestPainter::new(960, 640);
+        app.draw_tab_settings(&mut desktop);
+        assert!(!desktop.texts.iter().any(|s| s == "横屏" || s == "全屏"));
+        app.set_coarse_pointer_device(true);
+        for (w, h) in [(320., 568.), (390., 844.), (844., 390.)] {
+            let vp = Viewport::compute(w, h, 2.0, 2.0);
+            app.set_safe_area_insets(20., 7., 12., 5.);
+            let modal = app.modal_geom(vp);
+            let rail = app.rail_geom(vp);
+            let mut painter = TestPainter::new(w as u32, h as u32);
+            app.draw_tab_settings(&mut painter);
+            for ((hit, rect), label) in
+                MOBILE_SETTINGS_FOOTER
+                    .iter()
+                    .zip(["横屏", "全屏", "键位编辑", "返回对局"])
+            {
+                assert!(painter.texts.iter().any(|s| s == label));
+                let r = modal.local_rect_to_css(*rect);
+                assert!(
+                    r.x >= 5.0
+                        && r.y >= 20.0
+                        && r.x + r.w < rail.panel_css.x
+                        && r.y + r.h <= h - 12.0,
+                    "{w}×{h} {label}: {r:?}, rail starts at {}",
+                    rail.panel_css.x
+                );
+                assert!(r.w >= 40.0 && r.h >= 24.0, "{w}×{h} {label}: {r:?}");
+                for (x, y) in [
+                    (r.x + 1.0, r.y + 1.0),
+                    r.center(),
+                    (r.x + r.w - 1.0, r.y + r.h - 1.0),
+                ] {
+                    let (x, y) = modal.css_to_local(x, y);
+                    assert_eq!(app.hit_test_modal_local(x, y), Some(*hit));
+                }
+            }
+        }
+        app.set_display_host_state(true, true);
+        let mut active = TestPainter::new(390, 844);
+        app.draw_tab_settings(&mut active);
+        assert!(active.texts.iter().any(|s| s == "竖屏"));
+        assert!(active.texts.iter().any(|s| s == "退出全屏"));
+        assert!(
+            !app.force_landscape_active(),
+            "native rotation must not rotate touch coordinates twice"
+        );
+    }
+
+    #[test]
+    fn mobile_display_taps_commit_once_on_release_cancel_cleanly_and_work_rotated() {
+        let mut app = ClientApp::new(4399, None);
+        app.set_active_tab(MenuTab::Settings);
+        app.set_menu_open(true);
+        app.set_coarse_pointer_device(true);
+        for rotated in [false, true] {
+            app.set_force_landscape_active(rotated);
+            let (w, h) = (390., 844.);
+            let vp = if rotated {
+                Viewport::compute(h, w, 2., 2.)
+            } else {
+                Viewport::compute(w, h, 2., 2.)
+            };
+            for (hit, rect) in MOBILE_SETTINGS_FOOTER[..2].iter().copied() {
+                let (x, y) = app.modal_geom(vp).local_rect_to_css(rect).center();
+                let (x, y) = if rotated { (w - y, x) } else { (x, y) };
+                let count = |app: &mut ClientApp| {
+                    app.drain_host_commands()
+                        .iter()
+                        .filter(|c| {
+                            matches!(
+                                (hit, c),
+                                (UiHit::SettingsLandscape, HostCommand::ToggleMobileLandscape)
+                                    | (UiHit::SettingsFullscreen, HostCommand::ToggleFullscreen)
+                            )
+                        })
+                        .count()
+                };
+                assert!(app.on_touch_pointer_down(71, x, y, w, h, vp));
+                assert_eq!(count(&mut app), 0, "down is too early for fullscreen");
+                app.on_touch_release_at(99, x, y, w, h, vp);
+                assert_eq!(count(&mut app), 0);
+                app.on_touch_release_at(71, x, y, w, h, vp);
+                app.on_touch_release_at(71, x, y, w, h, vp);
+                assert_eq!(count(&mut app), 1);
+                for cancel in [false, true] {
+                    app.on_touch_pointer_down(72, x, y, w, h, vp);
+                    if cancel {
+                        app.on_touch_pointer_up(72, true);
+                    }
+                    app.on_touch_release_at(72, if cancel { x } else { 0. }, y, w, h, vp);
+                    assert_eq!(count(&mut app), 0);
+                }
+            }
+        }
+        assert!(app.menu_open());
     }
 
     #[test]

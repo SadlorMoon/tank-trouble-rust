@@ -36,6 +36,7 @@ features = [
     "DataTransfer",
     "Document",
     "DomRect",
+    "DomTokenList",
     "DragEvent",
     "DynamicsCompressorNode",
     "Element",
