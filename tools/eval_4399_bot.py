@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional, Sequence
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (
+    STANDARD_REPLY_MS,
     compute_proc_timeout,
     configure_utf8_stdio,
     derive_bot_name,
@@ -417,8 +418,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--timeout-ms",
         type=int,
-        default=100,
-        help="Per-tick bot timeout in milliseconds (default: 100)",
+        default=STANDARD_REPLY_MS,
+        help="Per-tick bot timeout in milliseconds (default: %(default)s)",
     )
     parser.add_argument(
         "--crate-max",

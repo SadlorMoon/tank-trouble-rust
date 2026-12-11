@@ -2,14 +2,18 @@
 
 欢迎来到 **Tank Trouble（坦克动荡 · 纯正 4399 v4.0）官方黑盒 Bot 开发与训练环境**。
 
-本分支仅提供**黑盒无头对战引擎与联机桥接器（`bin/tank_arena.exe`）、零作弊物理推演模拟器（`sdk/sim.wasm`）、机器可读规则表（`docs/rules.json`）、内置原版 Laika 基准对手与三语起步模板**，任何语言（Rust / C++ / Go / Python / RL 等）只要能读写标准输入/输出（UTF-8 JSON-Lines）即可接入本地评测或联机房间对战。
+本分发包仅提供**黑盒无头对战引擎与联机桥接器（`bin/tank_arena.exe`）、零作弊物理推演模拟器（`sdk/sim.wasm`）、机器可读规则表（`docs/rules.json`）、内置原版 Laika 基准对手与三语起步模板**，任何语言（Rust / C++ / Go / Python / RL 等）只要能读写标准输入/输出（UTF-8 JSON-Lines）即可接入本地评测或联机房间对战。
+
+- 平台：本包为 **Windows x64**，在解压后的包根目录运行。Python 模板只需本机安装 Python 3，无需源码或 Cargo。
+- 25 Hz 表示每步 40 ms；Arena / connect 的外部 Bot 回包标准均为 **25 ms**。超时沿用上一帧五键（开局默认松开），不重发队聊；结果中 `thinking_budget.mode` 为 `standard`、`relaxed` 或 `tightened`。正式盲测不传 `--timeout-ms`。
+- `--teams 0,0,1,1`：队伍号按槽位顺序给出，全友伤。每拍 `events` 有 12 种可见事件；可选 `say` 最大 64 字符、间隔至少 5 拍，获准后下一拍仅交给其他队友，`team_msgs` 项为 `{from,tick,text}`。自己的开火锁存可见，对手锁存与撞墙随机侧滑不能由观测唯一恢复；模拟器不预知未来刷箱。字段和其余边界见包内指南。
 
 ---
 
 ## 给 AI 的快速上手
 
 1. **读权威规则与协议字典**：先读 `docs/rules.json`（或运行 `./bin/tank_arena.exe rules --json`）获取精确物理/武器常数，再读 `docs/BOT_SDK_4399.md` 了解 `TickObservation`（含每帧 12 类 `events` 可见事件流与组队 `team_msgs`）、`BotAction`（5 键输入、回显 `round`/`tick`、可选 `say` 队内传话）与 `sdk/sim.wasm` 推演边界。
-2. **选起步模板**：直接复制 `templates/rust/`（独立 Cargo 工程，`< 0.1 ms/tick`）、`templates/python/starter_bot.py` 或 `templates/cpp/starter_bot.cpp`。
+2. **选起步模板**：直接复制 `templates/rust/`（独立 Cargo 工程）、`templates/python/starter_bot.py` 或 `templates/cpp/starter_bot.cpp`。
 3. **跑换边与多版本评测**：用 `tools/weapon_drills.py` 验证全武器开关，用 `tools/eval_4399_bot.py` 对战 `laika` 换边批量评测；也可在 `./bin/tank_arena.exe` 中多次传入 `--bot` 让新旧版本同场换种子对打。
 4. **查遥测与回放**：通过 `--telemetry logs/report.json` 与 `--replay logs/match.ttrep`（或 Bot 自行记录每帧 `events`）定位死因与超时。
 
@@ -28,7 +32,7 @@
 │   ├── BOT_SDK_4399.md         # Protocol v1 协议字典（含 events / team_msgs / connect）与 4399 物理手册
 │   └── rules.json              # 权威物理与武器常数（由 tank_arena rules --json 自动导出）
 ├── templates/
-│   ├── rust/                   # 独立 Rust 模板工程（< 0.1 ms/tick，回显 round/tick）
+│   ├── rust/                   # 独立 Rust 模板工程（回显 round/tick）
 │   ├── python/starter_bot.py   # 零依赖 Python 3 起步模板（回显 round/tick）
 │   └── cpp/starter_bot.cpp     # 零依赖 C++17 起步模板
 └── tools/
@@ -75,7 +79,7 @@
   --teams 0,1,1 --spread-spawns --maze 10x7 --rounds 3
 ```
 
-### 2. 编译高性能独立 Rust Bot（`< 0.1 ms/tick`）
+### 2. 编译独立 Rust Bot
 ```bash
 cd templates/rust
 cargo build --release
@@ -86,10 +90,10 @@ cd ../..
 ### 3. 运行武器体检与镜像评测
 ```bash
 # 原版武器专项体检
-python tools/weapon_drills.py --bot "python templates/python/starter_bot.py"
+python tools/weapon_drills.py --bot "cmd:python templates/python/starter_bot.py"
 
 # 对战 Laika 自动换边镜像批量评测
-python tools/eval_4399_bot.py --bot "python templates/python/starter_bot.py" --opponent laika --seeds 6
+python tools/eval_4399_bot.py --bot "cmd:python templates/python/starter_bot.py" --opponent laika --seeds 6
 ```
 
 ### 4. 接入联机房间实时对战（`tank_arena connect`）

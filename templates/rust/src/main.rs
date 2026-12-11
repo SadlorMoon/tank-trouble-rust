@@ -5,7 +5,7 @@
 //!
 //! Run against Laika or the 5-Bot Gauntlet:
 //!   ./bin/tank_arena.exe --bot "cmd:templates/rust/target/release/my_4399_bot.exe" --bot laika --rounds 5
-//!   python tools/eval_gauntlet.py --bot "templates/rust/target/release/my_4399_bot.exe" --seeds 4
+//!   python tools/eval_4399_bot.py --bot "cmd:templates/rust/target/release/my_4399_bot.exe" --seeds 4
 
 #![forbid(unsafe_code)]
 

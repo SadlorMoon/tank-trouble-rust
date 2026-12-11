@@ -13,6 +13,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
+STANDARD_REPLY_MS = 25  # Same public budget as tank_arena and connect.
+
+
 def configure_utf8_stdio() -> None:
     """Ensure clean UTF-8 output on Windows PowerShell / cmd consoles."""
     for stream in (sys.stdout, sys.stderr):
@@ -24,8 +27,9 @@ def configure_utf8_stdio() -> None:
 
 
 def repo_root() -> Path:
-    """Return the repository root, two levels above `tools/benchmarks/`."""
-    return Path(__file__).resolve().parents[2]
+    """Source uses tools/benchmarks/, a standalone SDK uses tools/."""
+    parent = Path(__file__).resolve().parent
+    return parent.parent.parent if parent.name == "benchmarks" else parent.parent
 
 
 def resolve_arena_cmd(arena_override: Optional[str], root: Path) -> List[str]:
