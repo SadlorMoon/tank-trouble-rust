@@ -1,78 +1,82 @@
-# TankTrouble Rust — 纯正 4399 v4.0 复刻、社区 Mod 与 Bot 对战平台
+# TankTrouble Rust — 纯正 4399 v4.0 全 Rust 复刻与公平 Bot SDK 竞技场
 
-用纯 Rust 1:1 高保真复刻经典 4399 版《坦克动荡》（TankTrouble v4.0）：固定 25 Hz 确定性物理内核、原版 10 种武器与装备（普通弹/激光/破片/加特林/追踪/遥控/死光/地雷/护盾/蛮牛）、原版贴图与 30 条 WAV 音效；采用**单一统一前端（HTML5 Canvas + WASM）+ 原生 Windows WebView2 桌面壳 `tank_desktop.exe`**，支持 PC 桌面/浏览器/手机触控跨端联机、16 人自定义编队大乱斗、`.ttrep` 回放与残局接管、MC 式文件夹社区 Mod（皮肤/音效/地图/声明式特效/Bot），以及黑盒 Bot SDK 赛博斗蛐蛐。
+用纯 Rust 高保真复刻经典 4399 版《坦克动荡》（TankTrouble v4.0）：固定 25 Hz 确定性物理内核（黄金哈希锁死）、原版 10 种武器与装备（普通弹/激光/破片/加特林/追踪/遥控/死光/地雷/护盾/蛮牛）、原版贴图（含 `Tank.swf #304` 经典侧视记分板坦克）与 31 种音效；采用**唯一纯 Rust 跨平台网页前端（`tank_client` + `tank_web` 直接驱动硬件加速 2D Canvas，公开 `web/` 手写业务 JS = 0 行）+ 轻量 Windows WebView2 桌面壳 `tank_desktop.exe`**，支持电脑浏览器、手机/平板触屏（无限角速摇杆）、桌面端与外部 SDK Bot（`tank_arena connect`）2～8 人自由编队全友伤对战、比特精确 `.ttrep` v2 回放与 `G` 残局接管，以及公平零作弊的黑盒 Bot SDK（`rules --json` + `sdk/sim.wasm`）。
+
+> **AI Agent / 开发者接手先读这里（按优先级排序）**：
+> 1. [`docs/DECISIONS.md`](docs/DECISIONS.md) — 单页权威产品边界、明确不做项与原版 4399 有意偏差清单
+> 2. [`docs/HANDOFF.md`](docs/HANDOFF.md) — **跨 AI Agent 通用全量交接总手册**（10 个 crate 架构、已完成基线、红线门禁与构建命令）
+> 3. [`docs/ROADMAP.md`](docs/ROADMAP.md) — 任务路线图、历次复查记录、`T1` 盲测提示词与 `T7` / `T2.4` 待拍板草案
+> 4. [`AGENTS.md`](AGENTS.md) / [`CLAUDE.md`](CLAUDE.md) — 单主干规范、测试门禁与历史对话归档只读保护
+> 5. [`docs/audits/README.md`](docs/audits/README.md) — 独立全仓审计、原版 Flash Player 32 真机视觉拆解、实帧对照图与 `T6.11` 两轮重审报告
 
 ---
 
-## 仓库目录地图（先看这里）
+## 仓库目录地图
 
 ```text
 tank-trouble-rust/
-├── crates/            # Rust 核心工作区（8 个精简 crate，详见下表）
-├── web/               # 唯一跨端前端（模块化 js/ + 4399 贴图/特效引擎 + tank_wasm.wasm）
-├── mods/              # MC 式文件夹社区 Mod（skins/ sounds/ maps/ vfx/ bots/ + 模板与示例）
+├── crates/            # Rust 工作区（10 个 crate，详见下表）
+├── web/               # 唯一纯 Rust Web 前端宿主（index.html + pkg/tank_web_bg.wasm，手写业务 JS = 0）
+├── sdk/               # 面向外部 AI 的零作弊推演模拟器 sim.wasm、客户端封装与入门模板
+├── local_assets/      # 4399 原版默认贴图包（含 #304 经典侧视 HUD 坦克）与 31 种 WAV 音效
+├── mods/              # 文件夹式社区资源扩展（skins/ sounds/ bots/ + 模板）
+├── bots/              # 内置参考 Python Bot 与模板
 ├── launchers/         # Windows 一键启动脚本（桌面客户端 / 局域网开房 / 独立联机服）
-├── bots/              # 统一 Python Bot 引擎 (_engine_4399.py) + 4 个薄入口 + 入门模板
-├── tools/             # 构建/打包/日志同步脚本（离线 Bot 评测脚本归档在 tools/benchmarks/）
-├── local_assets/      # 4399 原版内置默认贴图包与 30 条原版 WAV 音效
-├── sample_replays/    # 精选 .ttrep 对局回放与清单
-├── docs/              # Bot SDK 中文指南、验收总报告与完整开发对话归档
-├── Cargo.toml         # Rust 工作区配置
-└── AGENTS.md          # 仓库开发与构建规范
+├── sample_replays/    # 黄金回归与演示用 .ttrep 对局回放
+├── tools/             # WASM 构建、E2E 冒烟、黑盒 SDK 白名单打包与对话归档同步脚本
+├── docs/              # DECISIONS / HANDOFF / ROADMAP / BOT_SDK 指南 / audits 审计归档 / 历史对话归档
+├── Cargo.toml         # Rust 工作区与依赖锁配置
+└── AGENTS.md          # 跨 Agent 开发与构建门禁规范（同见 CLAUDE.md）
 ```
 
 ---
 
-## 8 个 Rust Crate 一览
+## 10 个 Rust Crate 一览
 
 | Crate | 职责 |
 | --- | --- |
-| `crates/tank_core` | 固定 25 Hz 确定性物理内核（迷宫 & 自定义地图、10 种原版武器/装备、只读 `SimEvent` 事件流、`.ttrep` 回放） |
-| `crates/tank_ai` | 原版手感 Laika AI（迷宫距离场、9 道具熟练运用、自定义多队防友伤与协同） |
-| `crates/tank_net` | 客户端、服务端与 WASM 共用的二进制联机协议（含自定义地图自动下发） |
-| `crates/tank_server` | 权威 25 Hz 多人联机 WebSocket + HTTP 统一服务器 + `mods/` 热扫描与分发 + 异步 Bot 宿主 |
-| `crates/tank_wasm` | 浏览器 WASM 引擎（供 `web/` 桌面壳、PC 浏览器与手机端统一调用） |
-| `crates/tank_desktop` | 原生 Windows WebView2 桌面壳（进程内嵌入 `tank_server`，双击即开无地址栏窗口、关窗零残留） |
-| `crates/tank_arena` | 无头 Bot SDK 竞技场 CLI、JSON-Lines 子进程桥与内嵌 Bot 打包引擎 |
-| `crates/tank_parity` | 对照原版 4399 Flash 行为的一致性校验工具 |
+| `crates/tank_core` | 固定 25 Hz 确定性物理内核（迷宫、10 种武器/装备、2～8 人全友伤自由编队、`visible_for` 公平视野、`SimEvent`、`.ttrep` v1/v2 回放编解码与 `O(T+A)` 预索引） |
+| `crates/tank_parity` | 原版 4399 Flash 反编译常量与规则一致性校验套件 |
+| `crates/tank_ai` | 内置基准对手 Laika AI（含潜伏前亲眼所见地雷的公平记忆，严格受 `visible_for` 约束不透视隐身雷） |
+| `crates/tank_net` | 二进制联机帧同步协议（含 `StartMatchChecked` 原子开局锁、真人鼠标扩展、`BotBridge`、同队 `say` 传话与乱斗快照尾帧） |
+| `crates/tank_server` | 权威 25 Hz 多人联机 WebSocket + HTTP 服务器（真人短按开火边沿保护、非真人鼠标剥离、内置 `ModBot` 队聊互通、回环同源 `Origin` 保护配置/回放接口） |
+| `crates/tank_arena` | 无头 Bot 竞技场 CLI（`rules --json` 单源规则导出、多子进程对战评测、`tank_arena connect` 外部 Bot 联机接入桥） |
+| `crates/tank_sim_wasm` | 黑盒 Bot SDK 推演模拟器源码（产出 `sdk/sim.wasm`，60 种子 `16,378` 帧 `unexplained = 0`） |
+| `crates/tank_client` | 纯 Rust 零 OS/浏览器依赖客户端内核（`Painter` 抽象、19 色染色贴图、9 连点队列、无限角速鼠标与触屏摇杆、呈现相机屏震精确逆映射、原版 4 层遮挡特效、`/?vfx=1` 十舞台展台、31 音效状态机、4-Tab 菜单与百帧关键帧回放器） |
+| `crates/tank_web` | `wasm-bindgen` + `web-sys` 浏览器薄壳（真实 DPR 硬件加速 Canvas 2D 合批、Web Audio 混音、透明 `<input>` 中文输入法与 `4 MiB` 可靠回放环） |
+| `crates/tank_desktop` | 轻量 Windows WebView2 原生桌面壳（进程内嵌随机回环端口 `tank_server`，双击即玩） |
 
 ---
 
-## 快速上手（Windows 一键脚本都在 `launchers/`）
+## 快速上手与常用开发命令
 
-### 1. 桌面原生客户端 & 联机开服
-- **打开原生桌面客户端（推荐，独立 WebView2 窗口）**：双击 [`launchers/Start_4399_Classic.cmd`](launchers/Start_4399_Classic.cmd)（或直接运行 `target\release\tank_desktop.exe`）
-- **桌面端 + 局域网联机房（好友浏览器直连 `:8080`）**：双击 [`launchers/Start_4399_Online.cmd`](launchers/Start_4399_Online.cmd)
-- **公网/独立单口联机服（`:11111` / `:18080` / `:8080`）**：[`launchers/Start_4399_WebServer_11111.cmd`](launchers/Start_4399_WebServer_11111.cmd) / [`launchers/Start_4399_Server.cmd`](launchers/Start_4399_Server.cmd) / [`launchers/Start_4399_Web.cmd`](launchers/Start_4399_Web.cmd)
+### 1. 运行游戏与诊断舞台
+- **Windows 原生桌面壳**：双击 [`launchers/Start_4399_Classic.cmd`](launchers/Start_4399_Classic.cmd) 或运行 `target\release\tank_desktop.exe`
+- **浏览器网页端 / 联机服**：运行 `cargo run --release -p tank_server`（默认监听 `:8080`）
+  - 正常对局入口：`http://127.0.0.1:8080/`
+  - 纯 Rust 10 舞台特效展台：`http://127.0.0.1:8080/?vfx=1`（新旧左右对比：`/?vfx=1&compare=1`）
+  - 8 车高负载 120Hz 性能压测场：`http://127.0.0.1:8080/?bench=1`
 
-### 2. MC 式文件夹 Mod 系统（详见 [`mods/README.md`](mods/README.md)）
-将社区资源包拖入 `mods/` 对应子目录，在游戏主菜单 **「模组 Mod」** 标签页点击 **「刷新扫描」** 即可实时热切换（缺省贴图/音效/特效自动回退 4399 原版，自定义地图联机时由房主自动下发给全房玩家）：
-- `mods/skins/<id>/` — 皮肤贴图包（支持缺图 fallback 默认包）
-- `mods/sounds/<id>/` — 音效包（支持缺音 fallback 默认包）
-- `mods/maps/<id>/map.json` — 自定义迷宫地图（内置示例 `crossroads` + 菜单内自带可视化地图编辑器）
-- `mods/vfx/<id>/vfx.json` — 基于 `SimEvent` 的声明式特效包（内置示例 `neon_arcade`）
-- `mods/bots/<id>/bot.json` — 标准 stdio 外部机器人
+### 2. 测试、构建 WASM 与打包 SDK
 
-### 3. 常用开发与 Bot 评测命令
+```powershell
+# 全工作区测试（Windows 10 crates；Linux/macOS 加 --exclude tank_desktop）
+$env:RUSTFLAGS = "-D warnings"
+cargo test --workspace --all-targets
 
-```bash
-# 全工作区测试（含纯 4399 黄金哈希、自定义地图联机同步、Mod 发现与桌面壳单测）
-cargo test --workspace
+# 跨进程联机 + Arena + BotBridge 端到端冒烟
+Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+py -3 tools/e2e_smoke.py
 
-# 直接运行原生桌面壳（F11 全屏，Esc 呼出主菜单）
-cargo run --release -p tank_desktop
+# 重编前端 web/pkg/* 与模拟器 sdk/sim.wasm（需 wasm-bindgen-cli 0.2.130，自动校验 Cargo.lock）
+Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+cmd /c tools\build_wasm.cmd
 
-# 重建前端 WASM 并同步覆盖 web/tank_wasm.wasm
-tools\build_wasm.cmd
-
-# 10 项原版武器/装备专项考场 & 镜像评测
-python tools/benchmarks/weapon_drills.py --bot "cmd:python bots/master_4399_bot.py" --fast
-python tools/benchmarks/eval_4399_bot.py --bot "cmd:python bots/master_4399_bot.py" --seeds 10
-python tools/benchmarks/cricket_tournament.py
+# 导出干净的 16 文件白名单黑盒 Bot SDK 包（目标需为空目录）
+py -3 tools/publish_sdk_blackbox.py --out .\logs\sdk_blackbox_dist
 ```
 
-- **Bot SDK 接入指南**：[`docs/BOT_SDK_4399_指南.md`](docs/BOT_SDK_4399_指南.md)
-- **四个 Git 分支**：`main`（唯一纯净 4399 活跃主线）、`sdk-blackbox`（黑盒 Bot 分发分支）、`dev-arena` / `perf/foundation`（历史归档分支）。
+- **Bot SDK 中文指南**：[`docs/BOT_SDK_4399_指南.md`](docs/BOT_SDK_4399_指南.md)
 
 ---
 
@@ -80,6 +84,6 @@ python tools/benchmarks/cricket_tournament.py
 
 | 场景 | 快捷键 |
 | --- | --- |
-| **本地对战** | **P1**：方向键 + `M`（或单人自动匹配） / **P2**：`WASD` + `Space`/`Q` / **P3**：鼠标 + 左键 |
-| **全局控制** | `Esc` 主菜单 · `F11` 原生全屏 · `R` 重开回合 · `U` 静音 · `V` 原版贴图/矢量切换 · `P` 碰撞探针与地雷触发圈 |
-| **观战 & 回放** | `L` 名牌模式 · `X` 弹道轨迹 · `Space` 暂停 · `←`/`→` 微调帧 · `[`/`]` 调速 · `G` **一键残局接管** |
+| **本地对战** | **单人**：`WASD` + `Space`/`Q` 与 `方向键` + `M` 双键区通用（或经典鼠标 `Z` 切换） · **2P/3P**：`方向键+M` / `WASD+Q` / `IJKL+O`（或鼠标） |
+| **全局控制** | `Esc` 菜单 · `F11` 全屏 · `R` 重开回合 · `U` 静音 · `V` 原版贴图/矢量切换 · `L` 名牌模式（透标/精简/隐藏） · `F4` 帧率信息 |
+| **回放播放器** | `Space` 暂停/播放 · `←`/`→` 单帧步进 · `[`/`]` 五档变速 · `G` **任意帧残局接管对战实时 Laika** · `Backspace` 比特精确退回原回放 |

@@ -1,73 +1,145 @@
-# 会话交接单（HANDOFF — Part 2 `6cb9daeb` → Part 3 新会话）
+# Tank Trouble Rust — 跨 AI Agent 通用全量交接总手册（HANDOFF）
 
-> Part 3 新会话接手前，请按顺序读完：
-> 1. `../AGENTS.md`（工作区持久化规则，已自动注入）
-> 2. `AGENTS.md`（仓库构建、主代理单人精做纪律与对话同步规范）
-> 3. `docs/DECISIONS.md`（单页产品决定与原版 4399 有意偏差清单）
-> 4. `docs/ROADMAP.md`（当前阶段路线图、审计记录与下一阶段草案）
-> 5. 本文件 `docs/HANDOFF.md`
+> 本手册面向**任何接手本仓库的 AI 编程 Agent（Claude Code、OpenAI Codex、Cursor、Windsurf、Dots、Antigravity 等）与人类开发者**，无需依赖任何特定 IDE 的本地隐藏会话缓存即可在 5 分钟内掌握全部产品拍板、代码架构、历史脉络、红线门禁与下一步工作。
 
 ---
 
-## 1. 新会话首次接手必做动作（登记 Part 3 对话 ID，严禁覆盖 Part 1 / Part 2 归档）
+## 〇、5 分钟接手必读顺序（按优先级从高到低）
 
-- **历史归档只读封存（脚本 `tools/sync_conversation_log.py` 已内置双重硬拦截）**：
-  - **Part 1**（会话 `229e06ff-3ead-4a17-8d0b-a38d4bb696aa`）：`docs/CONVERSATION_PURE_4399.md` + `docs/raw_transcript/transcript_pure_4399.jsonl`
-  - **Part 2**（会话 `6cb9daeb-737e-4690-8066-ec796cfd7be8`）：`docs/CONVERSATION_PURE_4399_p2.md` + `docs/raw_transcript/transcript_pure_4399_p2.jsonl`
-  - **严禁覆盖上述 4 份历史归档文件**。
-- **Part 3 新会话首次收到用户消息并开始干活时**，立刻把自己的 `<Conversation ID>` 填入：
-  1. `c:\Users\Cue\Desktop\hajimi\AGENTS.md`（替换 `<待新会话填入 Part 3 对话 ID>`）
-  2. `c:\Users\Cue\Desktop\hajimi\tank-trouble-rust\AGENTS.md`（同上）
-- 此后每次 `git push origin main` 前，运行：
-  ```powershell
-  py -3 tools/sync_conversation_log.py <PART3_CONV_ID> --suffix p3
+1. **[`docs/DECISIONS.md`](./DECISIONS.md)**（**最高权威单页决定清单**）：记录全部已拍板的产品定位、明确不做的事、以及相对原版 4399 v4.0 的 7 条有意偏差。**动代码前必先核对；如需求与其中任意一条冲突，必须先提醒用户拍板确认。**
+2. **本文件 [`docs/HANDOFF.md`](./HANDOFF.md)**：全仓 10 个 crate 架构地图、已完成完整基线（含 `T6.11` 两轮独立重审收口）、不可触碰的工程红线、跨平台构建/测试/WASM 逐字节复现命令与后续任务入口。
+3. **[`docs/ROADMAP.md`](./ROADMAP.md)**：完整任务单（`T0` ～ `T6.11` 已完成记录、`T1` 盲测提示词、`T7` 界面与信息展示草案、`T2.4` 思考超时草案及历次复查反馈）。
+4. **[`AGENTS.md`](../AGENTS.md) / [`CLAUDE.md`](../CLAUDE.md)**：单主干工作流、测试门禁与历史对话归档只读保护规范。
+5. **[`docs/audits/README.md`](./audits/README.md)**：历次外部独立全仓审计、原版 5 份 SWF 在 `Adobe Flash Player 32.0.0.465` 下的真机拆解、实帧对照板（`docs/audits/images/`）、统一修复方案与 `T6.11` 提交后两轮独立重审报告。
+6. **历史开发完整对话归档（按需检索早期拍板原话，全部只读封存、严禁覆盖）**：
+   - **Part 1**（`229e06ff`）：[`docs/CONVERSATION_PURE_4399.md`](./CONVERSATION_PURE_4399.md) + `docs/raw_transcript/transcript_pure_4399.jsonl`
+   - **Part 2**（`6cb9daeb`）：[`docs/CONVERSATION_PURE_4399_p2.md`](./CONVERSATION_PURE_4399_p2.md) + `docs/raw_transcript/transcript_pure_4399_p2.jsonl`
+   - **Part 3**（`a4494c8a`）：[`docs/CONVERSATION_PURE_4399_p3.md`](./CONVERSATION_PURE_4399_p3.md) + `docs/raw_transcript/transcript_pure_4399_p3.jsonl`
+
+---
+
+## 一、不可触碰的工程与产品红线（Must-Not-Break Invariants）
+
+1. **只维护 `main` 单主干**：所有开发、删减与修复直接在 `main` 上提交并 fast-forward 推送，**严禁**开长分支再“整棵树复制覆盖 `main`”，严禁 `git push --force`。
+2. **经典物理黄金指纹锁死（`crates/tank_core/tests/classic_physics.rs`）**：
+   - 已将 `sample_replays/` 3 份回放的中段与终局 `state_checksum()`，以及 2 局覆盖普通弹 + 7 种特殊武器 + 护盾 + 蛮牛的固定种子对局结果硬编码钉死（已做临时改坏物理常量的反向验证）。
+   - **硬规矩**：该测试一旦失败即代表核心物理被改变，**必须立即停下报告用户**；未经用户明确同意，绝对禁止刷新测试里的黄金常量。
+3. **纯 Rust 网页前端 + 公开 `web/` 手写业务 JS = 0 行**：
+   - 公开 `web/` 目录仅含 `index.html`、`play.html`、`pkg/tank_web.js`（`wasm-bindgen` 自动生成胶水）与 `pkg/tank_web_bg.wasm`；除 `<canvas>` 外页面仅保留两个隐藏原生 `<input>`（`#tank-ime-input` 承接中文输入法组词与剪贴板、`#tank-replay-file` 唤起本地 `.ttrep` 文件选择）。
+   - `crates/tank_client` 与 `crates/tank_web` **严禁**引入 `std::time::Instant`（在 `wasm32` 下会 panic）、OS 线程或逐帧 JSON 序列化。
+4. **原版 4399 Flash 视觉与特效定稿边界（`T6.10` + `T6.11` 用户亲眼拍板）**：
+   - 默认特效画法锁定为 `DeathRayRenderStyle::T69FlashCode`（十项原版 Flash SWF 画法；旧桌面端 `Desktop2af1767` 画法仅留在 `/?vfx=1` 左栏供对比且平时后台零计算）。
+   - **明确不还原 Laika 时间轴微表情**（用户当面拍板：保留 `local_assets/skins/4399_original/laika/{idle,blink,growl,scoff}.png` 四图静态切换，**不做** `Laika.swf #29` 头颈/汽缸/眨眼时间轴动画）。
+   - **不画护盾地面 `8×8` 六边形蜂窝**（原版 `shieldGraphic.init()` 从未被调用，Flash 32 真机画面无地面蜂窝）、**不画坦克平地行驶移动尾迹**（仅开启平滑碰撞且权威物理实际碰墙 `skid_move_step.is_some()` 时向车尾喷 `#AAAAAA` 灰烟与 `1px` `#4D4D4D` 碎石）、**不复活未开放废案符号**（电弹 `#216`、流体 `#203..205`、废稿死光 `#213/#214`）。
+5. **人机公平边界**：
+   - 无限角速经典鼠标与遥控鼠标瞄准（`MouseAimInput`）**仅限 `SeatRole::Human` 真人席位**（`tank_server` 在收包与权威组包双层剥离非 `Human` 席位的瞄准输入）。
+   - 所有 AI（内置 Laika、房间目录子进程 `ModBot`、外部 `tank_arena connect` `BotBridge`）严格纯 **5 键输入**、0 帧人为延迟，并统一走 `visible_for` 公平视野过滤（`opacity <= 0` 的潜伏隐身雷信息与事件严格 0 泄露）。
+6. **历史归档保护与凭据安全**：
+   - 严禁覆盖或删改上述 Part 1 / Part 2 / Part 3 共 6 份对话归档文件（`tools/sync_conversation_log.py` 已硬编码三重防覆盖拦截）；严禁将任何密钥、Token、明文密码或私有机器敏感信息提交进 Git 仓库。
+
+---
+
+## 二、全仓模块地图与原版参考坐标
+
+### 1. Workspace 10 个 Rust Crates
+
+| Crate | 路径 | 职责说明 |
+|---|---|---|
+| `tank_core` | `crates/tank_core/` | 纯确定性 25Hz 4399 v4.0 物理内核（迷宫生成、7 子步弹道、碰撞探针、7 种特殊武器 + 护盾/蛮牛、全友伤自由编队、`visible_for` 公平快照、`SimEvent`、TTST 状态序列化与 `.ttrep` v1/v2 回放编解码/预索引）。 |
+| `tank_parity` | `crates/tank_parity/` | 原版 4399 反编译数值、常量与协议一致性校验套件。 |
+| `tank_ai` | `crates/tank_ai/` | 内置基准对手 `LaikaBot`（含潜伏前亲眼见过的地雷公平记忆，严格吃 `visible_for` 过滤快照）及策略变体。 |
+| `tank_net` | `crates/tank_net/` | 零依赖二进制联机协议（含 `SeatRole::{Human, ServerLaika, ModBot, BotBridge, Spectator}`、`StartMatchChecked` 原子开局锁、鼠标瞄准扩展、同队 `say` 消息与 `next_brawl_crate_tick` 乱斗快照尾帧）。 |
+| `tank_server` | `crates/tank_server/` | 联机房间与静态资源 HTTP/WebSocket 服务器（2～8 人自由编队、权威 25Hz 帧广播、真人短按开火边沿有界队列、非真人瞄准剥离、内置子进程 `ModBot` 队聊互通、仅限本机回环 + 同源 `Origin` 校验的 `/api/preferences` 与 `4 MiB` `/api/replays/save`）。 |
+| `tank_arena` | `crates/tank_arena/` | 无头 Bot 评测器与联机桥接 CLI：支持 `rules --json` 单源规则导出、多子进程 JSON-Lines 对战评测，以及 `tank_arena connect` 将任意本地 SDK Bot 无缝接入远程联机房间（`SeatRole::BotBridge`）。 |
+| `tank_sim_wasm` | `crates/tank_sim_wasm/` | 供外部 AI Bot 推演的零作弊 WebAssembly 物理模拟器源码（编译产出 `sdk/sim.wasm`，60 种子 `16,378` 帧 `unexplained = 0`）。 |
+| `tank_client` | `crates/tank_client/` | 纯 Rust 零浏览器/OS 依赖客户端内核：`Painter` 抽象、75+5 张原版贴图 19 色预乘染色（含 `Tank.swf #304` 五层经典侧视 HUD 坦克）、三键区 9 连点边沿队列、真人无限角速鼠标与移动端触屏虚拟摇杆（含 `ActiveAimSource` 混合输入仲裁与 `+90°` 软横屏逆映射）、120Hz 帧间插值与呈现相机屏震精确逆变换、原版 4 层遮挡特效系统、`/?vfx=1` 十舞台展台、31 音效状态机、4-Tab 浅色菜单（紧凑窗侧栏自动折叠防遮挡）、WebSocket 联机状态机（含 `to_state_bytes` 隐藏状态纠偏回放重锚）与 `O(T+A)` 百帧关键帧回放器（`G` 残局接管 / `Backspace` 退回）。 |
+| `tank_web` | `crates/tank_web/` | `wasm-bindgen` + `web-sys` 浏览器薄壳：真实 DPR 硬件加速 Canvas 2D 合批绘制、Web Audio `-10dB` 动态压缩混音与手势解锁、透明 `#tank-ime-input` 中文输入法与剪贴板、`sessionStorage` 重连令牌、`4 MiB` 会话回放环与逐条确认 `outbox` 可靠持久化、`/?bench=1` 压测入口。 |
+| `tank_desktop` | `crates/tank_desktop/` | Windows 轻量原生 WebView2 桌面壳（内嵌本地随机回环端口 `127.0.0.1:0` `tank_server` 与独立 WebView2 数据目录，支持 `--lan`）。 |
+
+### 2. 原版 4399 素材、反编译参考与黑盒 SDK 目录
+
+- **`docs/reference_4399_v40_as/`**：原版 5 份 SWF（`TankTroublev40 / Tank / GameTank / Crate / Laika`）完整反编译 ActionScript 参考文本。
+- **未修改原版二进制 SWF 历史提取坐标**（不在当前工作树占体积，随时可从 Git 对象无损取出核对）：
+  ```bash
+  git show 99a76641b394b5be9de80c7d08df6b31d131483a:gui_tank_original/swf/TankTroublev40.swf > /tmp/TankTroublev40.swf
+  # 同目录 Assets/{Tank,GameTank,Crate,Laika}.swf 均可按此方式取出
   ```
-  自动更新独立的 `docs/CONVERSATION_PURE_4399_p3.md` 与 `docs/raw_transcript/transcript_pure_4399_p3.jsonl` 并随代码提交推送。
+- **`local_assets/skins/4399_original/` & `local_assets/sounds/4399_original/`**：默认加载的 4399 原版贴图（含 `tank/`、`crates/`、`projectiles/`、`effects/`、`laika/` 及 `T6.11` 新增的 `hud/classic_tank_*.png` `#304` 侧视坦克五层染色贴图）与 31 种原版音效。
+- **`sdk/` & `tools/publish_sdk_blackbox.py`**：面向外部 AI 的黑盒 Bot SDK 模板、`sim.wasm`、`sim_client.py` 与干净 staging 16 文件精确白名单打包器。
 
 ---
 
-## 2. Part 2（`6cb9daeb`）已完成并经用户确认的完整基线（2026-12-11）
+## 三、已完成基线总结（截至 `T6.11` 两轮独立重审通过）
 
-1. **Bot SDK 新能力与 T0 尾项全部收口（`T2.1`、`T3`、`T4` 后端、`T0.4`、`T0.5`、`T0.7`、`T0.8`）**：
-   - `T2.1`：每帧经 `visible_for` 过滤的可见事件流与击杀归属（潜伏隐身雷 `opacity <= 0` 严格零泄露）；
-   - `T3`：`tank_arena connect` 本机子进程 Bot 走 `SeatRole::BotBridge` 直连远程联机房；
-   - `T4` 后端：`BotAction.say` → 同队 `TickObservation.team_msgs`（限 64 字符、每 5 tick 1 条、敌队与观战收不到字节、写入 `.ttrep` v2 `TeamSay`；网页端怎么显示与人类怎么发送留待 `T7` 拍板）；
-   - `T0.8`：修复 `tank_sim_wasm` 飞行中 `Homing` `missile_launched` 探针标记并更新 `sdk/sim.wasm`，60 种子 `16,378` 帧未明姿态漂移降至 **`0` 帧**。
-2. **T6 全 Rust 跨平台网页前端重构 + T6.8 双重审计返工全部收口（`T6.0` ～ `T6.8`）**：
-   - 架构为 **`crates/tank_client`（纯 Rust 零 OS/浏览器依赖内核） + `crates/tank_web`（`wasm-bindgen` + `web-sys` 硬件加速 2D Canvas / Web Audio 薄壳） + `crates/tank_desktop`（Windows WebView2 轻量桌面壳）**；
-   - 公开 `web/` 目录仅含 `index.html`、`play.html`、`pkg/tank_web.js`、`pkg/tank_web_bg.wasm` 与 `assets/**`，**手写业务 JS = 0 行**（所有旧版手写 JS 与旧 `crates/tank_wasm` 已物理删除）；除 `<canvas>` 外仅保留两个不可见原生 `<input>`（`#tank-ime-input` 中文输入法与 `#tank-replay-file` 本地 `.ttrep` 选择器）；
-   - 真机 120Hz 性能已达标：本机 `i5-10210U` 2.8K `draw_avg = 2.53～2.97 ms`，局域网 Redmi K50 真机横屏 120Hz 连续 5 分 42 秒 `120.1 FPS / draw_avg = 4.47 ms`、原生 2K `3098×1113` `119.6 FPS / 4.70 ms`；
-   - `T6.8` 已落实回环专用 `/api/preferences` 与 `/api/replays/save`（非 `127.0.0.1/::1` 返回 `403` 并自动退回浏览器 `localStorage` 设置与本地回放环）、`HostAction::StartMatchChecked` 原子开局校验、`next_brawl_crate_tick` 乱斗快照尾帧、联机失焦/开菜单零输入释放、回放接管 40ms 步进对齐采样、`sessionStorage` 重连令牌与软横屏 `+90°` 安全区逆映射。
-3. **T6.9 / T6.10 原版 4399 Flash 视觉特效与操控手感全量对齐（用户已亲眼验收确认“全部用右边”结项）**：
-   - **默认渲染画法**：`DeathRayRenderStyle::T69FlashCode`（原版 Flash SWF 画法）全量定稿为默认，涵盖：
-     - 4 层舞台深度硬遮挡（`mazebg` 迷宫墙下 vs `mazemc` `#4D4D4D` 墙体 vs `game` 墙上 `BelowTanks` / `AboveTanks`）与无羽化实心圆烟乘积寿命衰减；
-     - `1 死光`：原版物理 `15` 拍车头三格依次变黑蓄力、`mazebg` 墙下双向滚动线性渐变光束、穿墙锯齿电弧与外墙不裁剪探出；
-     - `2 护盾`：无地面六边形死代码的双层受击点径向剥离圆泡 + 中心呼吸白波 + 50 颗底盘色撞击微粒 + 2 击坍塌归零；
-     - `3 撞墙尾烟`：平地行驶零灰尘，键盘或经典鼠标顶墙/擦墙（含直顶平墙静止 `move_dist == 0`）每拍按指令 `moveSize` 向车尾地板持续喷涌 `2` 朵 `10u` `#AAAAAA` 浓烟与 `70%` 概率 `1` 颗 `100%` 不透明 `#4D4D4D` 深灰碎石；
-     - `4..9, 0` 全部武器与装备：100 段 `30%` 随机虚线预瞄与黑底彩芯折角激光（含末帧 `70u` 平滑收尾）、破片弹 40 飞片与深炭黑烟、加特林 `10` 拍电机预热/收枪空转枪管与 `125` 拍 `2u` 寿终消散烟、追踪弹二维发射浓烟与 50 拍后目标底盘色锁定尾烟、遥控弹车尾天线 `90°` 三波径向扇形与命中后 10 拍收窄渐隐、零刷箱彩雾的木箱过冲落尘与无彩色预警圈的 `0%` 潜伏隐身雷、蛮牛蓄力双侧灰鼻烟 + 4 帧纯色底盘残影带 + 牛角弹反圆点；
-   - **纯 Rust 10 舞台特效展台（`/?vfx=1` / `/?vfx=1&compare=1`）**：保留在 `crates/tank_client/src/vfx_showcase.rs`，随时可通过 `1..9, 0`、`Space`、`.`、`/`、`M`（`0.25x` 慢放）、`V`、`S` 做回归核验（`/?bench=1` 仍为 8 车性能压测入口）；
-   - **原版无限角速度鼠标与触屏摇杆对齐**：`MouseMode::Classic`（`4399原版(无限角速)`）支持 120Hz 屏幕刷新率零延迟朝向响应（`RenderFrame::with_instant_aim`），手机触屏默认启用 `JoystickMode::ClassicMouse`（`原版瞬转(无限角速)`），与电脑经典鼠标拥有同等瞬转灵活度（AI / Bot 仍严格锁死纯 5 键输入）。
+1. **Bot SDK、联机接入与队内通信后端（`T0.1～T0.8`、`T2.1`、`T3`、`T4` 后端）**：
+   - `tank_arena rules --json`（`max_tanks: 8`）、`sdk/sim.wasm`（修复飞行中追踪弹 `missile_launched` 探针，60 种子 `unexplained = 0`）、每帧经 `visible_for` 过滤的 12 种 `SimEvent` 事件流、`tank_arena connect` 外部 Bot 联机桥接、`BotAction.say` ↔ `TickObservation.team_msgs`（64 字符上限、5-tick 限频、敌队与观战零泄露、覆盖 `Arena` / 外部 `BotBridge` / 房间内置子进程 `ModBot` 三条路径并记入 `.ttrep` v2 `TeamSay`）。
+2. **全 Rust 跨平台前端与原版 4399 舞台/HUD/特效还原（`T6.0～T6.11`）**：
+   - 完整替代并物理删除全部旧版手写业务 JS 与旧 `tank_wasm`；
+   - **正式局经典舞台构图与防遮挡（`T6.11` 2.1）**：对齐 `frame_53.as:1722-1737`（`712×490` 舞台内 `10px` 边距、水平居中、纵向贴上 `y ≈ 10` 而非垂直居中），紧凑窗口下右侧 9 钮栏自动折叠为底缘右下角「菜单/快捷」按钮，对迷宫最右列 **0 遮挡、0 鼠标抢占**；且屏震偏移纳入统一呈现相机矩阵，震屏瞬间鼠标瞄准反算误差 `< 2e-5` 世界单位；
+   - **经典 1P–3P 原版侧视立体坦克底栏（`T6.11` 2.2）**：从历史原版 `Tank.swf #304` 提取五层无饰件斜侧视坦克贴图，支持 19 色与深灰 Laika 分层染色、纯白底对称排布与系统字体大比分（4～8 人自动切换多人团队底栏；Laika 保持四张静态表情图）；
+   - **十项原版 Flash 特效与诚实展台（`T6.10` + `T6.11` 3.1～3.3）**：15 拍车头三格蓄力墙下死光、无地面蜂窝双层径向剥离护盾、仅权威实碰触发的车尾 `#AAAAAA` 灰烟与 `1px` `#4D4D4D` 碎石（近墙平行无碰撞严格 `0` 烟）、发射车自身盖住根部的双描边折角激光、破片 40 飞片、加特林 10 拍预热旋转与 `2u` 寿终烟、追踪弹二维发射烟与目标底盘色锁定烟、遥控弹 `min(d, 70) * u` 三波扇形、零刷箱彩雾过冲木箱与 `0%` 隐身雷、蛮牛鼻烟 + 4 帧底盘色带 + 真实弹反触点圆点；`/?vfx=1` 十舞台全部按当拍真实事件驱动字幕与断言；
+   - **联机输入、混合瞄准与回放可靠性（`T6.8` + `T6.11` 1.1～1.7, 4.1）**：服务端真人开火边沿有界队列（解决 40ms 两拍间快按快松被吞）、非真人席位剥离鼠标瞬转、`ActiveAimSource` 解决二合一设备静止旧鼠标压死触屏摇杆、收到权威快照对比完整 `to_state_bytes()` 自动重锚定隐藏 RNG 纠偏后的回放、单机局中切乱斗记入 `.ttrep` v2 `tag=8`（含末拍切完立即退页封存边界）、回环接口强制校验同源 `Origin`、单回放上限提升至 `4 MiB` + 逐条确认 `outbox`、回放 `O(T+A)` 分拍索引 + seek 12 拍视觉预热 + `Arc<[u8]>` 绘表零正文拷贝。
 
 ---
 
-## 3. 当前构建产物与工作区健康度
+## 四、构建、测试、WASM 重编与打包命令速查
 
-- **自动化测试**：`RUSTFLAGS="-D warnings" cargo test --workspace --all-targets -- --test-threads=2` **10 个 crate 共 322 项测试全过（0 警告）**；`py -3 tools/e2e_smoke.py` 全链路冒烟通过。
-- **前端与模拟器 WASM 产物**：
-  - `web/pkg/tank_web_bg.wasm` + `web/pkg/tank_web.js`（由 `tools\build_wasm.cmd` 生成；本机若 `%PATH%` 无 `wasm-bindgen.exe`，可运行 `cargo install wasm-bindgen-cli --version 0.2.130 --locked` 或检查本机工具目录）；
-  - `sdk/sim.wasm`（同一脚本以 `--locked` 从 `crates/tank_sim_wasm` 编译；在打包前核对 CLI 版本与 `Cargo.lock` 完全相等）。
-  - 随仓 WASM 的 Linux 逐字节复建条件：Rust/Cargo 1.100.1、`wasm32-unknown-unknown`、`wasm-bindgen-cli 0.2.130`；使用干净的 `CARGO_HOME=/tmp/tank-cargo-home`、空 target、无 `RUSTFLAGS`，以 `--release --locked` 构建。第三方库的 panic 位置可能带 Cargo 源文件路径，因此公共产物不用个人账户目录构建。
-- **原生 Release 可执行文件**：`target/release/tank_server.exe`、`target/release/tank_arena.exe`、`target/release/tank_desktop.exe` 已全部同步重编至当前 `main` 最新代码。
-- **协作纪律提醒**：严格遵守 `AGENTS.md` 默认**零子代理**单人精做纪律（未经用户当次明确要求不开启任何子代理；局部构建设 `$env:CARGO_BUILD_JOBS = '2'`，同一时刻最多 1 个 `cargo` 任务）。
+### 1. 全量自动化测试与实机进程冒烟
+
+- **Windows（PowerShell 5.1，含 `tank_desktop` 共 10 个 crate，当前 `347/347` 全过、0 警告）**：
+  ```powershell
+  $env:CARGO_BUILD_JOBS = "2"
+  $env:RUSTFLAGS = "-D warnings"
+  cargo test --workspace --all-targets -- --test-threads=2
+  Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+  cargo build --release -p tank_server -p tank_arena -p tank_desktop
+  py -3 tools/e2e_smoke.py
+  ```
+- **Linux / macOS（排除 Windows 专用 WebView2 壳 `tank_desktop`，共 9 个 crate）**：
+  ```bash
+  RUSTFLAGS="-D warnings" cargo test --workspace --exclude tank_desktop --all-targets --locked
+  ```
+
+### 2. 重编前端 `tank_web` 与模拟器 `sdk/sim.wasm`（注意先清 `RUSTFLAGS`）
+
+- **重要前提**：`Cargo.lock` 当前锁定 `wasm-bindgen = 0.2.130`，本机 `wasm-bindgen-cli` 版本必须严格等于 **`0.2.130`**（安装命令：`cargo install wasm-bindgen-cli --version 0.2.130 --locked`），且编译 WASM 前必须清除 `RUSTFLAGS` 以防宿主机标志污染 `wasm32` 构建。
+- **Windows 一键脚本（自动校验 `Cargo.lock` 中的 `wasm-bindgen` 版本并同步更新 `web/pkg/*` 与 `sdk/sim.wasm`）**：
+  ```powershell
+  Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+  cmd /c tools\build_wasm.cmd
+  ```
+- **Linux 逐字节可重现构建条件**（用于独立审计核对随仓二进制 SHA-256）：
+  - 工具链：`rustc / cargo 1.100.1` + target `wasm32-unknown-unknown` + `wasm-bindgen-cli 0.2.130`；
+  - 使用干净 `CARGO_HOME=/tmp/tank-cargo-home`、空 target 目录、无 `RUSTFLAGS`：
+    ```bash
+    CARGO_HOME=/tmp/tank-cargo-home cargo build -p tank_web -p tank_sim_wasm --target wasm32-unknown-unknown --release --locked
+    wasm-bindgen --target web --no-typescript --out-dir web/pkg target/wasm32-unknown-unknown/release/tank_web.wasm
+    cp target/wasm32-unknown-unknown/release/tank_sim_wasm.wasm sdk/sim.wasm
+    ```
+
+### 3. 开发诊断入口与黑盒 SDK 打包
+
+- **启动本地服务器**：`cargo run --release -p tank_server`（默认 `http://127.0.0.1:8080`）或直接双击 `target/release/tank_desktop.exe`
+  - 正常游戏主页：`http://127.0.0.1:8080/`（支持 `?seed=137&preset=2p&autostart=1` 快速进场）
+  - 10 舞台特效展台：`http://127.0.0.1:8080/?vfx=1`（左右新旧对比：`/?vfx=1&compare=1&effect=1`；快捷键 `1..9, 0` 切舞台、`Space` 暂停、`.` 单步 `+1` 拍、`/` `+1/4` 子帧、`M` `0.25x` 慢放、`V` 切画法、`S` 并排对比）
+  - 8 车高负载性能压测场：`http://127.0.0.1:8080/?bench=1`
+- **生成黑盒 Bot SDK 分发包**（16 项精确白名单 + SHA-256 校验，要求传入**空/新建**输出目录）：
+  ```powershell
+  py -3 tools/publish_sdk_blackbox.py --out <全新的空输出目录>
+  ```
 
 ---
 
-## 4. Part 3 下一步入口（按用户指令与 `docs/ROADMAP.md` 推进）
+## 五、当前未测真机项与后续待办路线入口
 
-1. **实机体验与联机开服（按用户需要随时执行）**：
-   - 用户在电脑浏览器 / `tank_desktop.exe` / 手机触屏真机试玩（`T6.4`、`T6.7`），如有任何手感或 UI 微调即时响应；
-   - 如需部署公网联机服，可直接通过已配置免密 SSH 的 `ssh tank-server` 将最新 `target/release/tank_server.exe` 与 `web/` 部署至 `C:\tank-server\`；
-   - 如需用最新 `T0.8` `sdk/sim.wasm` 刷新 `sdk-blackbox` 黑盒发布包并开展 **T1 盲测**，可按用户指令打包同步。
-2. **小克复查与下一轮新功能（`docs/ROADMAP.md`）**：
-   - `T6.8` 已完成待小克复查；
-   - **T7 界面与信息展示**（Bot `thought` 想法气泡、回放/观战按键显示、击杀提示与精彩时刻回放刻度开关、Bot 身份与作者色、**`T4` 队友自由文字网页显示与人类发送方式**）及 **T2.4 评测程序默认思考时间与联机一致** 目前均为 `草案` / `五、待拍板` 状态——动手写代码前先与用户（及小克）敲定具体交互方案，再按单主干推进。
+1. **真机体验与 120Hz 性能复测（随时可配合用户开展）**：
+   - 在 Windows 实机运行 `target/release/tank_desktop.exe` 验证随机回环端口跨重启设置/回放恢复与 `712×490` / 全屏手感；
+   - 在本机浏览器与安卓 120Hz 真机（如 Redmi K50）复测 `/?bench=1`（与 `T6.0` 基线：PC `draw_avg = 2.53～2.97 ms`、Redmi K50 `120.1 FPS / 4.47 ms` 对比）及手机触屏试玩（`T6.4`、`T6.7`），以及有条件时在 iOS/macOS Safari 与二合一触屏设备上做真机手操验收。
+2. **公网联机服部署与黑盒 SDK `T1` 盲测（按用户指令执行）**：
+   - 如用户需要更新公网联机服，将最新 `target/release/tank_server.exe`、`web/` 与 `local_assets/` 同步至联机服务器即可；
+   - 如用户开始 **`T1` 盲测**，可用 `py -3 tools/publish_sdk_blackbox.py --out ...` 产出最新黑盒包（或按需刷新 `sdk-blackbox` 发布分支），配合 [`docs/ROADMAP.md`](./ROADMAP.md) 附录 A 的盲测提示词交由全新外部 AI 独立编写 Bot 并收集 `docs/blind_tests/` 报告。
+3. **下一阶段新功能（均处于 `草案 / 待拍板`，动手写代码前必须先与用户敲定交互细节）**：
+   - **`T7` 界面与信息展示**（详见 [`docs/ROADMAP.md`](./ROADMAP.md) `T7` 与“五、待拍板”）：
+     - **`T4` 队友自由文字消息**的网页端显示方式（头顶气泡 vs 角落聊天栏）与人类玩家发送方式（打字 / 预设短句快捷键）；
+     - Bot `thought` 实时想法展示（仅自己/队友/观众可见，回放全可见）、回放/观战实时按键显示、基于 `SimEvent` 的精彩时刻回放进度条跳转开关、Bot 身份与作者皮肤色、观战位与常开 Bot 擂台房。
+   - **`T2.4` 评测程序默认思考时间与联机一致**：将 `tank_arena` 默认单帧回复超时与联机 40ms 帧预算对齐（放宽需显式传参并在结果注明）。

@@ -68,7 +68,7 @@
 | T6.8 | 审计返工：服务器“保存设置 / 上传回放”只许本机用 + 3 个小项 | 猫猫 | **已完成**（main@5e39105），小克已复查通过（2026-12-11，余下一个小口子并入 T6.11 第 3 步） |
 | T6.9 | 特效按原版代码重画（猫猫自行加做，见“六”第 11、12 条） | 猫猫 | 已完成（main@d4f13f4、81fb4c3、7ddb68a）；用户试看：死光、护盾不如旧桌面端，由 T6.10 接手 |
 | T6.10 | 特效：纯 Rust 10 舞台特效展台 + 全武器/护盾/撞墙尾烟动态对齐验收 | 猫猫 + **用户看展台验收** | **已完成（main@aac31be，用户亲眼验收全部 10 个舞台点头通过）**（全部一致采用右侧原版 Flash 画法：15 拍车头三格依次蓄力墙下死光、无六边形双层径向剥离护盾、持续撞墙车尾灰烟与 `#4D4D4D` 深灰碎石、加特林 10 拍预热旋转与 125 拍 `2u` 消散烟、导弹二维发射烟与绿烟锁定、遥控扇波收拢、无彩雾刷箱与潜伏雷、蛮牛鼻烟色带弹反 + 原版无限角速鼠标与触屏摇杆） |
-| T6.11 | 审计小修：bot 座位不准用鼠标瞬转 + 经典模式“指纹测试” + 本机接口查请求来源 + 2 个顺手项 + 重跑 `?bench=1` | 猫猫 | **代码与云端验证完成**（本地 main@`58253ce`；Windows / Redmi K50 待本地真机复测） |
+| T6.11 | 审计小修：bot 座位不准用鼠标瞬转 + 经典模式“指纹测试” + 本机接口查请求来源 + 2 个顺手项 + 重跑 `?bench=1`（并入 Dots 全仓工程审计与 Flash32 视觉对照审计共 15 项修复） | 猫猫 + Dots | **已完成**（`main@2f29730` / `9b2c8a9`，两轮独立重审 `0 P0 / 0 P1` 通过，Windows 10 crate `347/347` 单测与 `e2e_smoke.py` 全过；Windows 图形窗口 / Redmi K50 `?bench=1` 待真机手测） |
 | T7 | 界面与信息展示（想法、按键、击杀提示、精彩时刻、bot 身份、HUD） | 猫猫 | 草案（T6 之后定稿） |
 
 ### T0.1 sim.wasm 与真实引擎对齐
@@ -503,7 +503,7 @@
 | 3.1～3.3 原版 Flash 风格 | 近墙平行不冒烟、真撞墙出烟，实线激光 owner 层级、死光不越墙、碰墙与弹反粒子、遥控信号半径及旧画法守卫。十展台实跑；#1 弯折击杀 t110；#5 空爆 t17、直击 t70；#0 弹反 t17、无来弹存活撞墙震屏切炮 t63，字幕不预测结果。 |
 | 4.1、4.2 | 回放按 tick 建索引、顺序推进；seek 最多 12 拍视觉预热，跨关键帧/接管末态保持；内存录像共享正文，分页绘表零正文访问。wasm-bindgen-cli `0.2.130`，锁定依赖，同一公开工具链设置在两个空目标目录重编，JS 与两项 WASM 逐字节相同。SDK 白名单 16 项与 SHA 清单、非空拒绝与防止半成品：5 条 Python 回归通过，未推 SDK 分支。 |
 
-**全量**：Linux 云端 `RUSTFLAGS="-D warnings" cargo test --workspace --exclude tank_desktop --all-targets --locked`：343 通过、0 失败、0 忽略、0 警告（首候选 341，独审修复新增 2 条）。E2E 跑了规则导出、四 Bot 两局、四席 WebSocket 与外部 BotBridge（使用 Linux release 可执行文件，不是 Windows 桌面测试）。Chromium 131.0.6778.204 实跑七组正式局和十个展台。公开 web 手写业务 JS 仍为零；四份封存对话逐字节未改。
+**全量**：Linux 云端 `RUSTFLAGS="-D warnings" cargo test --workspace --exclude tank_desktop --all-targets --locked`：343 通过、0 失败、0 忽略、0 警告（首候选 341，独审修复新增 2 条）；第二轮提交后独立只读重审通过（`0 P0 / 0 P1`，报告归档于 `docs/audits/2026-12-11_dots_t6_11_exec_and_reaudit.md`）。本机 Windows 合入 `main`（内容树 `e3a7f61ac597661967f411369db5393129949c31` 逐字节一致）后实测 `RUSTFLAGS="-D warnings" cargo test --workspace --all-targets`（含 `tank_desktop` 全 10 个 crate）**347 通过、0 失败、0 警告**，同步重编 Windows Release `tank_server.exe` / `tank_arena.exe` / `tank_desktop.exe` 并跑通 Windows 实机 `py -3 tools/e2e_smoke.py`。Chromium 131.0.6778.204 实跑七组正式局和十个展台。公开 web 手写业务 JS 仍为零；历史封存对话逐字节未改。
 
 **性能/未测**：Linux 云端无头 Chromium 131、1280×720、DPR 1，`?bench=1` 跑 65.01 s / 3626 帧，全程 55.76 FPS、draw 均值 2.342 ms；末 300 帧 59.21 FPS、draw P95 3.0 ms、P99 4.6 ms。本次仅采样约一分钟，不作为 60/120 FPS 或五分钟稳定性验收，不能据此和旧的真机数字判定硬件退化。**Windows / WebView2 与 Redmi K50：待本地真机复测**；未运行 Windows cmd.exe、iOS/macOS Safari，未验证实际设备高刷或温升。
 

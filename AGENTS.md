@@ -1,37 +1,36 @@
 ---
-description: Mandatory project rules and persistent user preferences for tank-trouble-rust
+description: Mandatory project rules and cross-agent engineering guidelines for tank-trouble-rust
 ---
 
-# Tank Trouble Rust — 持久化开发规则与记忆
+# Tank Trouble Rust — 跨 Agent 开发规范与项目记忆（AGENTS.md）
 
-## 1. 推送前同步当前活跃主会话的完整对话记录（严禁覆盖历史归档）
-- **Part 1 历史归档（只读封存）**：会话 `229e06ff-3ead-4a17-8d0b-a38d4bb696aa`（`TANK`）已完整封存在 `docs/CONVERSATION_PURE_4399.md` 与 `docs/raw_transcript/transcript_pure_4399.jsonl`，**严禁用任何新会话 ID 覆盖**。
-- **Part 2 历史归档（只读封存）**：会话 `6cb9daeb-737e-4690-8066-ec796cfd7be8`（T2.1/T3/T4 + T0 尾项 + T6 全 Rust 前端重构与 T6.10 原版特效全对齐）已完整封存在 `docs/CONVERSATION_PURE_4399_p2.md` 与 `docs/raw_transcript/transcript_pure_4399_p2.jsonl`，**严禁用任何新会话 ID 覆盖**（`tools/sync_conversation_log.py` 已内置 Part 1 & Part 2 双重防覆盖保护）。
-- **Part 3 当前活跃主会话**：`<待新会话填入 Part 3 对话 ID>`（Part 3 新会话首次接手时立刻把自己的 Conversation ID 登记到此行及上层 `../AGENTS.md`）。
-- **每次 `git push` 到 `origin/main` 之前**，针对当前活跃主会话执行：
-  ```powershell
-  py -3 tools/sync_conversation_log.py <ACTIVE_CONV_ID> --suffix p3
-  ```
-- 同步产出文件（独立于 Part 1 / Part 2 归档）：
-  - `docs/CONVERSATION_PURE_4399_p3.md`（完整无截断渲染）
-  - `docs/raw_transcript/transcript_pure_4399_p3.jsonl`（原始步骤事件存档）
+> 任何接手本仓库的 AI Agent（Codex、Claude Code、Cursor、Windsurf、Dots、Antigravity 等）在修改任何代码前，请先按顺序阅读：
+> 1. [`docs/DECISIONS.md`](./docs/DECISIONS.md)（单页权威产品决定、明确不做清单、原版 4399 有意偏差清单）
+> 2. [`docs/HANDOFF.md`](./docs/HANDOFF.md)（跨 Agent 全量交接总手册：10 个 crate 架构、已完成基线、红线门禁与构建命令）
+> 3. [`docs/ROADMAP.md`](./docs/ROADMAP.md)（任务单、审计记录与待拍板草案）
+> 4. [`docs/audits/README.md`](./docs/audits/README.md)（历次独立审计、原版 Flash Player 32 真机拆解与 `T6.11` 两轮重审归档）
 
-## 2. 纯净 4399 v4.0 血统、决定清单与构建约束
-- **先读 `docs/DECISIONS.md`**：所有已拍板的产品边界、明确不做的事与原版 4399 有意偏差集中记录在 `docs/DECISIONS.md`；改动如与其冲突，必须先提醒用户确认。
-- **单主干与协作沟通**：
-  - 只维护 `main` 单主干，做减法直接在 `main` 上删，禁止多分支“复制覆盖 `main`”。
-  - **主代理单人精做纪律（默认零子代理，适配本机 `i5-10210U 4C/8T + 16GB RAM`）**：
-    - **默认不开启任何子代理**：编码、重构、逐帧 PNG 序列帧核验、审核与回归测试默认全部由主代理 `Carbon High` 亲自逐项完成，保障细节质量并节约额度；未经用户当次明确指示，不派发子代理。
-    - **仅当用户明确要求开启子代理时**：编码/审核子代理强制使用 `Carbon High`（`Model: "inherit"`）并由主代理做 `git diff` 审核；测试子代理强制使用 `Neon High`（`Model: "pro"`，严禁 `Hy High` / `flash` / `flash_lite`）且只准取证不准改源码；同一时刻最多 1 个 `cargo` 任务（局部检查限 `CARGO_BUILD_JOBS=2`）。
-  - 重大架构分岔动手前先用大白话讲清代价让用户拍板；每次汇报只写：改了什么（尽量 3 行内）、测了什么与**没测什么**、需要拍板的事（最多 1 件），不用“完美 / S 级 / 100%”等词汇。
-- **经典 4399 模式零污染**：经典规则下的核心物理与黄金哈希必须保持比特一致。
-- **桌面端/Web 端构建习惯（Windows PowerShell 5.1，本机 MSVC Rust 工具链）**：
-  - 推送前执行 `cargo test --workspace` 并保持 `-D warnings` 零警告；有改动服务端/Bot 时顺手跑 `py -3 tools/e2e_smoke.py` 验证实机可运行。
-  - 编译 `tank_web`（`tools\build_wasm.cmd`）或 `tank_sim_wasm`（`--target wasm32-unknown-unknown`）前必须先 `Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue`，编译后同步更新 `web/pkg/tank_web_bg.wasm`（及 `tank_web.js`）或 `sdk/sim.wasm`。
-  - 修改桌面壳/服务端/Bot 后需保持 `target/release/tank_desktop.exe`、`target/release/tank_server.exe` 与 `target/release/tank_arena.exe` 为最新 Release 构建。
-  - Windows 运行 Python 脚本优先用 `py -3`（避免 `%PATH%` 命中 Microsoft Store 的 `python.exe` 占位程序）。
+## 1. 历史对话归档只读保护与隐私红线
+- **以下 3 份历史开发对话归档（共 6 个文件）已全部封存为只读历史记录，任何新会话或任何 Agent 均严禁覆盖或删改**（`tools/sync_conversation_log.py` 已内置三重防覆盖保护）：
+  - **Part 1 归档（`229e06ff`）**：`docs/CONVERSATION_PURE_4399.md` + `docs/raw_transcript/transcript_pure_4399.jsonl`
+  - **Part 2 归档（`6cb9daeb`）**：`docs/CONVERSATION_PURE_4399_p2.md` + `docs/raw_transcript/transcript_pure_4399_p2.jsonl`
+  - **Part 3 归档（`a4494c8a`）**：`docs/CONVERSATION_PURE_4399_p3.md` + `docs/raw_transcript/transcript_pure_4399_p3.jsonl`
+- 若后续新会话需要归档自身对话，必须使用全新的后缀（如 `--suffix p4`）输出到独立新文件。
+- **严禁**将任何密钥、Token、明文密码、私有 IP 或本机个人隐私路径写入 Git 仓库文件或提交到远端。
 
-## 3. 本地开发与安全边界
-- 已从旧云端机迁移至本地电脑运行，不再使用旧的 `tanktest_ssh.py` 远程 SSH 通道。
-- 写入、修改、删除与构建操作默认限定在当前工作区内进行，未经用户明确指示不改动工作区外的个人文件，且严禁将任何密钥、Token 或密码写入仓库文件。
+## 2. 纯净 4399 v4.0 血统、决定清单与硬性红线
+- **先核对 `docs/DECISIONS.md`**：改动如与已拍板决定冲突，必须先当场提醒用户确认再动手；涉及重大架构分岔或未定稿草案（如 `T7` 界面与 `T4` 队聊网页 UI、`T2.4` 默认思考时间），先用大白话讲清方案与代价等用户拍板。
+- **单主干工作流**：只维护 `main` 单主干，删减直接在 `main` 上做，禁止开长分支再“复制覆盖 `main`”，禁止 `--force` 强推。
+- **经典 4399 物理黄金指纹锁（`crates/tank_core/tests/classic_physics.rs`）**：经典规则下的核心物理与黄金哈希必须保持比特一致。一旦黄金指纹测试失败，说明物理变了，**必须立即停下报告用户**，未经用户明确同意严禁修改测试常量。
+- **前端与视觉已定稿红线**：
+  - 唯一前端为纯 Rust Canvas 2D 网页端（`crates/tank_client` + `crates/tank_web`），公开 `web/` 手写业务 JS 必须保持 **0 行**；`tank_client` / `tank_web` 禁 `std::time::Instant`、禁 OS 线程、禁帧内 JSON 序列化。
+  - 保留 `T6.10` / `T6.11` 已定稿的原版 Flash 特效画法（默认 `DeathRayRenderStyle::T69FlashCode`）；**不还原 Laika 时间轴微表情**（保留四图静态切换）、**不画护盾地面 `8×8` 六边形死代码**、**不画坦克平地行驶移动尾迹**。
+  - 经典鼠标与遥控鼠标瞄准（`MouseAimInput`）严格仅限 `SeatRole::Human` 真人；所有 AI / Bot 统一纯 5 键输入 + `visible_for` 零隐身雷泄露。
+- **沟通汇报风格**：每次汇报简明扼要只给三样——**改了什么**（尽量 3 行内）、**测了什么和没测什么**（附验证方法）、**需要拍板的事**（最多 1 件）；禁用“完美 / S 级 / 100% 零回归”等夸大词。
 
+## 3. 构建与测试门禁
+- 提交/推送前必须跑通全工作区测试并保持 `-D warnings` 零警告：
+  - Windows：`RUSTFLAGS="-D warnings" cargo test --workspace --all-targets`（局部编译建议 `CARGO_BUILD_JOBS=2`，同一时刻最多 1 个 `cargo` 任务），并运行 `py -3 tools/e2e_smoke.py`。
+  - Linux / macOS：`RUSTFLAGS="-D warnings" cargo test --workspace --exclude tank_desktop --all-targets --locked`。
+- 修改 `tank_client` / `tank_web` 或 `tank_sim_wasm` 后，必须先清除 `RUSTFLAGS`，使用与 `Cargo.lock` 一致的 `wasm-bindgen-cli 0.2.130`（Windows 可直接运行 `tools\build_wasm.cmd`）重编同步随仓 `web/pkg/tank_web_bg.wasm`、`web/pkg/tank_web.js` 与 `sdk/sim.wasm`。
+- Windows 下修改桌面壳/服务端/评测器后，保持 `target/release/tank_desktop.exe`、`target/release/tank_server.exe` 与 `target/release/tank_arena.exe` 为最新 Release 构建。

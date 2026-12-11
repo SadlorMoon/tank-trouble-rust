@@ -12,6 +12,7 @@ from pathlib import Path
 
 ARCHIVE_CONV_ID = "229e06ff-3ead-4a17-8d0b-a38d4bb696aa"
 ARCHIVE_P2_CONV_ID = "6cb9daeb-737e-4690-8066-ec796cfd7be8"
+ARCHIVE_P3_CONV_ID = "a4494c8a-e4a8-4b83-b0a7-19225b2d42a5"
 DEFAULT_CONV_ID = ARCHIVE_CONV_ID
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DOCS_DIR = REPO_ROOT / "docs"
@@ -20,6 +21,8 @@ MD_OUT = DOCS_DIR / "CONVERSATION_PURE_4399.md"
 RAW_OUT = RAW_DIR / "transcript_pure_4399.jsonl"
 P2_MD_OUT = DOCS_DIR / "CONVERSATION_PURE_4399_p2.md"
 P2_RAW_OUT = RAW_DIR / "transcript_pure_4399_p2.jsonl"
+P3_MD_OUT = DOCS_DIR / "CONVERSATION_PURE_4399_p3.md"
+P3_RAW_OUT = RAW_DIR / "transcript_pure_4399_p3.jsonl"
 SAFE_SUFFIX_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
@@ -57,13 +60,20 @@ HOST_PRIVACY_REPLACEMENTS: list[tuple[re.Pattern[str], str]] = [
     ),
     # Generic Windows default machine names
     (re.compile(r"\bDESKTOP-[A-Z0-9]{4,12}\b", re.IGNORECASE), "[LOCAL_HOST]"),
-    # Generic Windows user home paths (C:\Users\<name>, c:/Users/<name>, file:///c%3a/Users/<name>)
+    # Generic Windows user home paths (C:\Users\<name>, c:/Users/<name>, C:\\\\Users\\\\<name>, file:///c%3a/Users/<name>)
     (
         re.compile(
-            r"c(?:%3a|:)(?:\\\\|\\|/)users(?:\\\\|\\|/)[A-Za-z0-9._-]+(?=(?:\\\\|\\|/|\b|[^A-Za-z0-9_]))",
+            r"c(?:%3a|:)(?:\\+|/)users(?:\\+|/)[A-Za-z0-9._-]+(?![A-Za-z0-9._-])",
             re.IGNORECASE,
         ),
         "<USER_HOME>",
+    ),
+    (
+        re.compile(
+            r"\busers(?:\\+|/)cue(?![A-Za-z0-9._-])",
+            re.IGNORECASE,
+        ),
+        "users/<USER>",
     ),
 ]
 
@@ -128,7 +138,11 @@ def resolve_output_paths(conv_id: str, suffix: str | None = None) -> tuple[Path,
             raise ValueError(f"Invalid --suffix `{suffix}` (only [A-Za-z0-9_-] allowed, max 32 chars)")
         if clean.lower() == "p2" and conv_id != ARCHIVE_P2_CONV_ID:
             raise RuntimeError(
-                f"Refusing to overwrite archived Part 2 (6cb9daeb) transcript with conversation {conv_id}; use --suffix p3"
+                f"Refusing to overwrite archived Part 2 (6cb9daeb) transcript with conversation {conv_id}; use a new --suffix (e.g. p4)"
+            )
+        if clean.lower() == "p3" and conv_id != ARCHIVE_P3_CONV_ID:
+            raise RuntimeError(
+                f"Refusing to overwrite archived Part 3 (a4494c8a) transcript with conversation {conv_id}; use a new --suffix (e.g. p4)"
             )
         return (
             DOCS_DIR / f"CONVERSATION_PURE_4399_{clean}.md",
@@ -138,6 +152,8 @@ def resolve_output_paths(conv_id: str, suffix: str | None = None) -> tuple[Path,
         return MD_OUT, RAW_OUT
     if conv_id == ARCHIVE_P2_CONV_ID:
         return P2_MD_OUT, P2_RAW_OUT
+    if conv_id == ARCHIVE_P3_CONV_ID:
+        return P3_MD_OUT, P3_RAW_OUT
     # Safety guard: any conversation other than archived ones MUST NEVER overwrite archived files.
     short = re.sub(r"[^A-Za-z0-9]", "", conv_id)[:8] or "new"
     return (
@@ -155,6 +171,10 @@ def sync_conversation(conv_id: str, suffix: str | None = None) -> tuple[int, int
     if conv_id != ARCHIVE_P2_CONV_ID and (md_out == P2_MD_OUT or raw_out == P2_RAW_OUT):
         raise RuntimeError(
             f"Refusing to overwrite archived Part 2 (6cb9daeb) transcript with conversation {conv_id}"
+        )
+    if conv_id != ARCHIVE_P3_CONV_ID and (md_out == P3_MD_OUT or raw_out == P3_RAW_OUT):
+        raise RuntimeError(
+            f"Refusing to overwrite archived Part 3 (a4494c8a) transcript with conversation {conv_id}"
         )
 
     logs_dir = find_logs_dir(conv_id)
