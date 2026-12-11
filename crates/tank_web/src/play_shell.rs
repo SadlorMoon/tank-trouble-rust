@@ -606,11 +606,11 @@ impl<'a> MiniJsonCur<'a> {
         None
     }
 
-    fn parse_u64(&mut self) -> Option<u64> {
+    fn parse_token(&mut self) -> Option<u128> {
         self.skip_ws();
         if self.peek() == Some(b'"') {
             let s = self.parse_string()?;
-            return s.trim().parse::<u64>().ok();
+            return s.trim().parse::<u128>().ok();
         }
         let start = self.pos;
         let bytes = self.src.as_bytes();
@@ -620,7 +620,7 @@ impl<'a> MiniJsonCur<'a> {
         if self.pos == start {
             None
         } else {
-            self.src.get(start..self.pos)?.parse::<u64>().ok()
+            self.src.get(start..self.pos)?.parse::<u128>().ok()
         }
     }
 
@@ -764,7 +764,7 @@ pub(crate) struct ReconnectSessionRecord {
     pub room_id: String,
     pub player_name: String,
     pub role: String,
-    pub token: u64,
+    pub token: u128,
 }
 
 pub(crate) fn serialize_replay_outbox_json(entries: &[ReplayOutboxEntry]) -> String {
@@ -1200,7 +1200,7 @@ pub(crate) fn decode_reconnect_session_json(json: &str) -> Option<ReconnectSessi
     let mut room_id = String::new();
     let mut player_name = String::new();
     let mut role = String::new();
-    let mut token_opt: Option<u64> = None;
+    let mut token_opt: Option<u128> = None;
 
     loop {
         let key = cur.parse_string()?;
@@ -1213,7 +1213,7 @@ pub(crate) fn decode_reconnect_session_json(json: &str) -> Option<ReconnectSessi
             "room_id" => room_id = cur.parse_string()?,
             "player_name" => player_name = cur.parse_string()?,
             "role" => role = cur.parse_string()?,
-            "token" => token_opt = cur.parse_u64(),
+            "token" => token_opt = cur.parse_token(),
             _ => cur.skip_value(1)?,
         }
         cur.skip_ws();
@@ -4943,16 +4943,16 @@ mod tests {
             room_id: String::from("  arena_4399 "),
             player_name: String::from(" 四三九九高手 "),
             role: String::from("Human"),
-            token: u64::MAX,
+            token: u128::MAX,
         };
         let json = encode_reconnect_session_json(&rec);
-        assert!(json.contains("\"token\":\"18446744073709551615\""));
+        assert!(json.contains("\"token\":\"340282366920938463463374607431768211455\""));
         let decoded = decode_reconnect_session_json(&json).expect("decode valid reconnect record");
         assert_eq!(decoded.ws_url, "wss://175.178.241.22:8443/ws");
         assert_eq!(decoded.room_id, "arena_4399");
         assert_eq!(decoded.player_name, "四三九九高手");
         assert_eq!(decoded.role, "human");
-        assert_eq!(decoded.token, u64::MAX);
+        assert_eq!(decoded.token, u128::MAX);
 
         let spec_json = r#"{"ws_url":"ws://127.0.0.1:18080/ws","room_id":"r1","player_name":"观战者","role":"spectator","token":"987654321","extra":true}"#;
         let spec_dec = decode_reconnect_session_json(spec_json).expect("decode spectator record");

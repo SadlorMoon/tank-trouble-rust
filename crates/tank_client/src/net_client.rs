@@ -111,7 +111,7 @@ pub struct NetClient {
     role: SeatRole,
     your_slot: Option<u8>,
     is_host: bool,
-    reconnect_token: Option<u64>,
+    reconnect_token: Option<u128>,
     room_config: RoomConfig,
     seats: Vec<LobbySeat>,
     seat_names: Vec<String>,
@@ -208,11 +208,11 @@ impl NetClient {
         self.is_host
     }
 
-    pub fn reconnect_token(&self) -> Option<u64> {
+    pub fn reconnect_token(&self) -> Option<u128> {
         self.reconnect_token
     }
 
-    pub fn set_reconnect_token(&mut self, token: Option<u64>) {
+    pub fn set_reconnect_token(&mut self, token: Option<u128>) {
         self.reconnect_token = token;
     }
 

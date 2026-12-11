@@ -308,6 +308,12 @@ impl TelemetryStore {
         if let Some(parent) = self.log_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
+        const LOG_CAP:u64=8 * 1024 * 1024;
+        if self.log_path.metadata().map_or(0, |m|m.len()).saturating_add(line.len() as u64 + 1)>LOG_CAP {
+            let old=self.log_path.with_extension("jsonl.previous");
+            if old.exists() && fs::remove_file(&old).is_err() { return; }
+            if fs::rename(&self.log_path,old).is_err() { return; }
+        }
         if let Ok(mut file) = OpenOptions::new()
             .create(true)
             .append(true)

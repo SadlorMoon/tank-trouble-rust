@@ -58,11 +58,12 @@ impl OutboundFrame {
 
 pub(crate) enum RoomCommand {
     Join {
+        ack: tokio::sync::oneshot::Sender<bool>,
         client_id: u32,
         player_name: String,
         role: SeatRole,
-        reconnect_token: Option<u64>,
-        fallback_token: u64,
+        reconnect_token: Option<u128>,
+        fallback_token: u128,
         tx: mpsc::Sender<OutboundFrame>,
     },
     ClientMessage {
@@ -117,7 +118,7 @@ struct SeatState {
     ready: bool,
     name: String,
     client_id: Option<u32>,
-    reconnect_token: Option<u64>,
+    reconnect_token: Option<u128>,
     latest_input: u8,
     fire_edges: HumanFireEdges,
     latest_mouse_aim: Option<MouseAimInput>,
@@ -180,6 +181,7 @@ impl SeatState {
 }
 
 struct ConnectedClient {
+    next_snapshot: Option<std::time::Instant>,
     slot: Option<u8>,
     tx: mpsc::Sender<OutboundFrame>,
 }
@@ -381,9 +383,13 @@ struct ActiveMatch {
     checksum_ring: VecDeque<(u64, u64)>,
 }
 
+fn background_io(task: impl FnOnce() + Send + 'static) {
+    if let Ok(handle)=tokio::runtime::Handle::try_current() { handle.spawn_blocking(task); } else { task(); }
+}
+
 impl Drop for ActiveMatch {
     fn drop(&mut self) {
-        let _ = self.flush_replay_to_disk(25, "_partial");
+        if let Some(write) = self.prepare_replay_save(25, "_partial") { background_io(move || { write(); }); }
         let scores = self.battle.scores();
         for bot in self.server_bots.iter_mut().flatten() {
             if let ServerBot::Subprocess(sub) = bot {
@@ -394,25 +400,25 @@ impl Drop for ActiveMatch {
 }
 
 impl ActiveMatch {
-    fn flush_replay_to_disk(&self, min_ticks: u32, tag_suffix: &str) -> Option<String> {
+    fn prepare_replay_save(&self, min_ticks: u32, tag_suffix: &str) -> Option<Box<dyn FnOnce() -> Option<String> + Send>> {
         if !self.auto_record {
             return None;
         }
         let replay = self.recorder.build_replay(min_ticks)?;
-        let bytes = replay.encode().ok()?;
         let tag = format!(
             "srv_{}_r{}{}",
             self.room_id,
             self.recorder.round_number(),
             tag_suffix
         );
-        match save_recorded_replay(&self.repo_root, &tag, &bytes) {
+        let root=self.repo_root.clone();
+        Some(Box::new(move || { let bytes=replay.encode().ok()?; match save_recorded_replay(&root, &tag, &bytes) {
             Ok(filename) => Some(filename),
             Err(err) => {
                 eprintln!("[tank_server] failed to save replay ({tag}): {err}");
                 None
             }
-        }
+        }}))
     }
 
     fn record_checksum(&mut self, tick: u64, checksum: u64) {
@@ -812,13 +818,23 @@ impl Room {
             .and_then(|s| s.client_id);
     }
 
+    fn send_requested_snapshot(&mut self, client_id: u32) {
+        let Some(client) = self.clients.get_mut(&client_id) else {return};
+        let now=std::time::Instant::now();
+        if client.next_snapshot.is_some_and(|t| now < t) { return; }
+        if let Some(active)=&self.active_match {
+            client.next_snapshot=Some(now + Duration::from_millis(500));
+            let frame=active.encode_snapshot_frame(); self.send_frame_to(client_id,frame);
+        }
+    }
+
     fn handle_join(
         &mut self,
         client_id: u32,
         player_name: String,
         role: SeatRole,
-        reconnect_token: Option<u64>,
-        fallback_token: u64,
+        reconnect_token: Option<u128>,
+        fallback_token: u128,
         tx: mpsc::Sender<OutboundFrame>,
     ) {
         if role == SeatRole::ServerLaika {
@@ -833,7 +849,7 @@ impl Room {
         if self.active_match.is_some() {
             if let Some(tok) = reconnect_token {
                 if let Some(slot_idx) = self.seats.iter().position(|s| {
-                    s.occupied
+                    s.occupied && !s.connected && s.client_id.is_none() && s.role == role
                         && s.reconnect_token == Some(tok)
                         && matches!(s.role, SeatRole::Human | SeatRole::BotBridge)
                 }) {
@@ -852,8 +868,7 @@ impl Room {
 
                     self.clients.insert(
                         client_id,
-                        ConnectedClient {
-                            slot: Some(slot),
+                        ConnectedClient { next_snapshot: None, slot: Some(slot),
                             tx,
                         },
                     );
@@ -888,7 +903,7 @@ impl Room {
 
             // Mid-match late-join spectator.
             self.clients
-                .insert(client_id, ConnectedClient { slot: None, tx });
+                .insert(client_id, ConnectedClient { next_snapshot: None, slot: None, tx });
             self.idle_match_ticks = 0;
 
             let welcome = ServerMsg::Welcome {
@@ -934,8 +949,7 @@ impl Room {
 
         self.clients.insert(
             client_id,
-            ConnectedClient {
-                slot: assigned_slot,
+            ConnectedClient { next_snapshot: None, slot: assigned_slot,
                 tx,
             },
         );
@@ -1064,16 +1078,14 @@ impl Room {
                 if let (Some(client_sum), Some(active)) = (client_checksum, &self.active_match) {
                     if let Some(server_sum) = active.lookup_checksum(tick) {
                         if server_sum != client_sum {
-                            let snap_frame = active.encode_snapshot_frame();
-                            self.send_frame_to(client_id, snap_frame);
+                            self.send_requested_snapshot(client_id);
                         }
                     }
                 }
             }
             ClientMsg::RequestSnapshot { from_tick: _ } => {
-                if let Some(active) = &self.active_match {
-                    let snap_frame = active.encode_snapshot_frame();
-                    self.send_frame_to(client_id, snap_frame);
+                if self.active_match.is_some() {
+                    self.send_requested_snapshot(client_id);
                 } else {
                     self.send_to(
                         client_id,
@@ -1297,7 +1309,7 @@ impl Room {
                     );
                     return;
                 };
-                let _ = active.flush_replay_to_disk(25, "_restart");
+                if let Some(write)=active.prepare_replay_save(25,"_restart") { background_io(move || { write(); }); }
                 if let Err(err) = active.battle.restart_round() {
                     self.send_to(
                         host_id,
@@ -1968,9 +1980,10 @@ impl Room {
         let mut broadcast_snapshot = false;
         let round_changed = active.battle.round_number() != prev_round;
         let mut round_record: Option<ServerRoundRecord> = None;
+        let mut save=None;
 
         if round_changed {
-            let replay_file = active.flush_replay_to_disk(1, "");
+            save = active.prepare_replay_save(1, "");
             let kills = std::mem::take(&mut active.round_kills);
             let new_scores = active.battle.scores().to_vec();
             let mut winner: Option<String> = None;
@@ -2013,7 +2026,7 @@ impl Room {
                 tank_count,
                 winner,
                 players,
-                replay_file,
+                replay_file: None,
                 kills,
             });
             active.prev_scores = new_scores;
@@ -2071,8 +2084,9 @@ impl Room {
             server_checksum,
         };
 
-        if let (Some(store), Some(rec)) = (&self.telemetry, round_record) {
-            store.record_server_round(rec);
+        if let Some(mut rec)=round_record {
+            let store=self.telemetry.clone();
+            background_io(move || { rec.replay_file=save.and_then(|write|write()); if let Some(store)=store { store.record_server_round(rec); } });
         }
         if round_changed || new_tick % CHECKSUM_INTERVAL_TICKS == 0 {
             self.sync_room_telemetry();
@@ -2160,6 +2174,7 @@ impl Room {
     pub(crate) fn handle_command(&mut self, cmd: RoomCommand) -> bool {
         match cmd {
             RoomCommand::Join {
+                ack,
                 client_id,
                 player_name,
                 role,
@@ -2175,6 +2190,7 @@ impl Room {
                     fallback_token,
                     tx,
                 );
+                let _=ack.send(self.clients.contains_key(&client_id));
                 self.should_keep_alive()
             }
             RoomCommand::ClientMessage {
@@ -2307,9 +2323,16 @@ pub(crate) async fn run_room(
             biased;
             cmd = rx.recv() => {
                 let Some(cmd) = cmd else { break; };
-                if !room.handle_command(cmd) {
-                    break;
-                }
+                // Keep command order and checked-start atomic. No tick can run before the start returns;
+                // other rooms continue ticking while this lobby probes the interpreter or scans mods.
+                let slow=!has_match && matches!(&cmd, RoomCommand::ClientMessage { msg: ClientMsg::HostCommand(
+                    HostAction::StartMatch {..} | HostAction::StartMatchChecked {..} | HostAction::AddBot {..}), ..});
+                let keep=if slow {
+                    let Ok((updated,keep))=tokio::task::spawn_blocking(move || {
+                        let keep=room.handle_command(cmd); (room,keep)
+                    }).await else { break }; room=updated; keep
+                } else { room.handle_command(cmd) };
+                if !keep { break; }
                 if !has_match && room.has_active_match() {
                     ticker.reset();
                 }

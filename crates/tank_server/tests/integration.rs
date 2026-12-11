@@ -685,10 +685,11 @@ async fn desync_self_healing_and_late_join_spectator_snapshot() {
     }
     assert!(healed_snap.is_some(), "bad client_checksum must trigger auto StateSnapshot");
 
-    // Explicit RequestSnapshot also works.
+    // Both triggers share a per-connection cooldown; an ordinary later request still works.
+    tokio::time::sleep(Duration::from_millis(520)).await;
     host.send(&ClientMsg::RequestSnapshot { from_tick: 0 }).await;
     let mut requested_snap = false;
-    for _ in 0..10 {
+    for _ in 0..36 {
         match host.recv().await {
             ServerMsg::StateSnapshot { tick, state_bytes } => {
                 let decoded =
@@ -1701,7 +1702,7 @@ async fn auto_replay_http_save_list_download_and_server_recording() {
         .await
         .expect("connect tcp");
     let header = format!(
-        "POST /api/replays/save?tag=local_1v1_r1 HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /api/replays/save?tag=local_1v1_r1 HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         bytes.len()
     );
     let mut req_buf = header.into_bytes();

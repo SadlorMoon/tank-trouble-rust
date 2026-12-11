@@ -1049,7 +1049,7 @@ impl ClientApp {
         )
     }
 
-    pub fn active_reconnect_session(&self) -> Option<(&str, &str, &str, tank_net::SeatRole, u64)> {
+    pub fn active_reconnect_session(&self) -> Option<(&str, &str, &str, tank_net::SeatRole, u128)> {
         self.net_client
             .reconnect_token()
             .filter(|&tok| {
@@ -1073,7 +1073,7 @@ impl ClientApp {
         ws_url: &str,
         room_id: &str,
         role: tank_net::SeatRole,
-        token: u64,
+        token: u128,
     ) -> bool {
         let clean_ws = ws_url.trim();
         let clean_room = room_id.trim();

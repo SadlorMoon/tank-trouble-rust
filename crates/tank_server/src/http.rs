@@ -277,6 +277,10 @@ fn local_origin_allowed(headers: &str, port: u16) -> bool {
     let Some(authority) = origin.strip_prefix("http://") else {
         return false;
     };
+    loopback_authority(authority, port)
+}
+
+pub(crate) fn loopback_authority(authority: &str, port: u16) -> bool {
     // Default port is omitted by browsers, including for bracketed IPv6 hosts.
     if port == 80 && matches!(authority, "127.0.0.1" | "localhost" | "[::1]") {
         return true;
@@ -287,6 +291,12 @@ fn local_origin_allowed(headers: &str, port: u16) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]") && requested_port == port.to_string()
 }
 
+fn local_host_allowed(headers:&str, port:u16)->bool {
+    let mut hosts=headers.lines().skip(1).filter_map(|line| {
+        let (name,value)=line.split_once(':')?; name.eq_ignore_ascii_case("host").then(||value.trim())
+    });
+    hosts.next().is_some_and(|h|loopback_authority(h,port)) && hosts.next().is_none()
+}
 async fn build_http_response_at(
     raw_req: &[u8],
     state: &ServerState,
@@ -334,8 +344,8 @@ async fn build_http_response_at(
 
     if matches!(
         decoded_path.as_str(),
-        "/api/preferences" | "/api/replays/save"
-    ) && (!is_loopback || !local_origin_allowed(header_str, listen_port))
+        "/api/preferences" | "/api/replays/save" | "/api/telemetry"
+    ) && (!is_loopback || !local_origin_allowed(header_str, listen_port) || !local_host_allowed(header_str,listen_port))
     {
         return HttpResponse::text(
             403,
@@ -1163,7 +1173,9 @@ mod tests {
 
     async fn send_raw_http(addr: SocketAddr, req: &[u8]) -> (u16, String, String) {
         let mut stream = TcpStream::connect(addr).await.expect("connect test HTTP");
-        stream.write_all(req).await.expect("write HTTP request");
+        let mut adjusted=req.to_vec();
+        if let Some(end)=find_header_terminator(req).map(|n|n+4) { let head=String::from_utf8_lossy(&req[..end]).replace("Host: 127.0.0.1\r\n",&format!("Host: {}\r\n",addr)).replace("Host: localhost\r\n",&format!("Host: localhost:{}\r\n",addr.port())); adjusted=[head.as_bytes(),&req[end..]].concat(); }
+        stream.write_all(&adjusted).await.expect("write HTTP request");
         let mut raw_resp = Vec::new();
         stream
             .read_to_end(&mut raw_resp)
@@ -1432,13 +1444,13 @@ mod tests {
             tel_payload
         );
         let tel_resp = build_http_response(tel_req.as_bytes(), &state, lan_peer).await;
-        assert_eq!(tel_resp.status_code, 200);
+        assert_eq!(tel_resp.status_code, 403);
 
         // Loopback IPv6 (`::1`) and IPv4 (`127.0.0.1`) succeed with 200 on both endpoints,
         // and even after loopback persists preferences.json, remote `192.168.10.57` still cannot read or overwrite it!
         let local_prefs = r#"{"nickname":"LocalOwner","volume":0.5}"#;
         let local_post = format!(
-            "POST /api/preferences HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /api/preferences HTTP/1.1\r\nHost: localhost:4399\r\nContent-Length: {}\r\n\r\n{}",
             local_prefs.len(),
             local_prefs
         );
@@ -1467,7 +1479,7 @@ mod tests {
             403
         );
         let ok_get = build_http_response(
-            b"GET /api/preferences HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            b"GET /api/preferences HTTP/1.1\r\nHost: 127.0.0.1:4399\r\n\r\n",
             &state,
             v4_loopback,
         )
@@ -1476,6 +1488,16 @@ mod tests {
         assert_eq!(String::from_utf8(ok_get.body).unwrap(), local_prefs);
 
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn local_storage_api_authority_contract() {
+        for authority in ["localhost:4399", "127.0.0.1:4399", "[::1]:4399"] {
+            assert!(loopback_authority(authority,4399));
+        }
+        assert!(!loopback_authority("test.invalid:4399",4399));
+        assert!(!loopback_authority("localhost:80",4399));
+        assert!(!local_host_allowed("GET / HTTP/1.1",4399));
     }
 
     #[test]

@@ -12,13 +12,12 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use tank_net::{decode_client_msg_ext, ClientMsg, ServerMsg, DEFAULT_SERVER_PORT};
-use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -66,7 +65,6 @@ pub(crate) struct ServerState {
     pub(crate) telemetry: Arc<telemetry::TelemetryStore>,
     active_ws_clients: AtomicUsize,
     next_client_id: AtomicU32,
-    next_token_seq: AtomicU64,
     rooms: Mutex<HashMap<String, mpsc::Sender<RoomCommand>>>,
 }
 
@@ -80,7 +78,6 @@ impl ServerState {
             telemetry,
             active_ws_clients: AtomicUsize::new(0),
             next_client_id: AtomicU32::new(1),
-            next_token_seq: AtomicU64::new(1),
             rooms: Mutex::new(HashMap::new()),
         }
     }
@@ -112,21 +109,12 @@ impl ServerState {
         self.next_client_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn next_reconnect_token(&self, room_id: &str) -> u64 {
-        let seq = self.next_token_seq.fetch_add(1, Ordering::Relaxed);
-        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        for &b in room_id.as_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        let tok = h ^ (h >> 31);
-        if tok == 0 {
-            1
-        } else {
-            tok
-        }
+    fn next_reconnect_token() -> Option<u128> {
+        let mut bytes=[0u8;16];
+        getrandom::getrandom(&mut bytes).ok()?;
+        let token=u128::from_le_bytes(bytes);
+        // Never issue a value that could be confused with an old 64-bit credential.
+        (token >> 64 != 0).then_some(token)
     }
 
     fn get_or_create_room(
@@ -334,7 +322,7 @@ async fn send_disconnect(room_tx: &mpsc::Sender<RoomCommand>, client_id: u32) {
     }
 }
 
-async fn serve_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<ServerState>) {
+async fn serve_connection(stream: TcpStream, peer_ip: IpAddr, state: Arc<ServerState>) {
     let _ = stream.set_nodelay(true);
     let mut peek_buf = [0u8; 4096];
     let peeked = match tokio::time::timeout(
@@ -352,33 +340,34 @@ async fn serve_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<Ser
         return;
     }
 
-    if !state.try_acquire_ws_slot() {
-        let _ = stream
-            .write_all(
-                b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 19\r\nConnection: close\r\n\r\nserver at capacity\n",
-            )
-            .await;
-        let _ = stream.shutdown().await;
-        return;
-    }
-
+    let Ok(local_addr) = stream.local_addr() else { return };
+    let local_ws = http::is_loopback_ip(peer_ip) && local_addr.ip().is_loopback();
     struct WsClientGuard(Arc<ServerState>);
-    impl Drop for WsClientGuard {
-        fn drop(&mut self) {
-            self.0.active_ws_clients.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-    let _ws_guard = WsClientGuard(Arc::clone(&state));
-
+    impl Drop for WsClientGuard { fn drop(&mut self) { self.0.active_ws_clients.fetch_sub(1, Ordering::AcqRel); } }
+    let mut ws_guard = None;
     let ws_config = WebSocketConfig {
         max_message_size: Some(WS_MAX_MESSAGE_SIZE),
         max_frame_size: Some(WS_MAX_FRAME_SIZE),
         ..WebSocketConfig::default()
     };
-    let Ok(ws_stream) = tokio_tungstenite::accept_async_with_config(stream, Some(ws_config)).await
-    else {
-        return;
-    };
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response, ErrorResponse};
+    let upgrade = tokio_tungstenite::accept_hdr_async_with_config(stream, |req: &Request, resp: Response| {
+        let deny = |status| { let mut e = ErrorResponse::new(None); *e.status_mut() = status; e };
+        use tokio_tungstenite::tungstenite::http::StatusCode;
+        let mut hosts = req.headers().get_all("host").iter();
+        let mut origins = req.headers().get_all("origin").iter();
+        let origin=origins.next();
+        // Browsers send Origin. Native clients (including port-forwarded SDK bridges) do not.
+        if local_ws && origin.is_some() && !(hosts.next().and_then(|h|h.to_str().ok()).is_some_and(|h|http::loopback_authority(h,local_addr.port()))
+            && hosts.next().is_none() && origin.and_then(|v|v.to_str().ok()).and_then(|v|v.strip_prefix("http://")).is_some_and(|h|http::loopback_authority(h,local_addr.port())) && origins.next().is_none()) {
+            return Err(deny(StatusCode::FORBIDDEN));
+        }
+        if !state.try_acquire_ws_slot() { return Err(deny(StatusCode::SERVICE_UNAVAILABLE)); }
+        ws_guard=Some(WsClientGuard(Arc::clone(&state)));
+        Ok(resp)
+    }, Some(ws_config));
+    let Ok(Ok(ws_stream)) = tokio::time::timeout(Duration::from_secs(10),upgrade).await else { return };
+    let _ws_guard=ws_guard;
 
     let (mut ws_sink, mut ws_read) = ws_stream.split();
     let (out_tx, mut out_rx) = mpsc::channel::<OutboundFrame>(CLIENT_OUTBOUND_QUEUE);
@@ -400,7 +389,10 @@ async fn serve_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<Ser
     let mut joined_room: Option<(String, mpsc::Sender<RoomCommand>)> = None;
     let mut rate_limiter = WsRateLimiter::new();
 
-    while let Some(next_msg) = ws_read.next().await {
+    let join_deadline=tokio::time::Instant::now()+Duration::from_secs(15);
+    loop {
+        let next=if joined_room.is_some(){ws_read.next().await} else { tokio::time::timeout_at(join_deadline,ws_read.next()).await.ok().flatten() };
+        let Some(next_msg)=next else { break };
         match next_msg {
             Ok(Message::Binary(payload)) => {
                 match rate_limiter.check() {
@@ -451,7 +443,7 @@ async fn serve_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<Ser
                             send_disconnect(&old_tx, client_id).await;
                         }
 
-                        let fallback_token = state.next_reconnect_token(&room_id);
+                        let Some(fallback_token) = ServerState::next_reconnect_token() else { break };
                         let mut attempts = 0u8;
                         let pending_name = player_name;
                         loop {
@@ -469,7 +461,9 @@ async fn serve_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<Ser
                                 }
                             };
 
+                            let (ack_tx,ack_rx)=oneshot::channel();
                             let cmd = RoomCommand::Join {
+                                ack: ack_tx,
                                 client_id,
                                 player_name: pending_name.clone(),
                                 role,
@@ -479,7 +473,7 @@ async fn serve_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<Ser
                             };
                             match room_tx.try_send(cmd) {
                                 Ok(()) => {
-                                    joined_room = Some((room_id, room_tx));
+                                    if matches!(tokio::time::timeout(Duration::from_secs(10),ack_rx).await, Ok(Ok(true))) { joined_room=Some((room_id,room_tx)); } else { send_disconnect(&room_tx,client_id).await; }
                                     break;
                                 }
                                 Err(mpsc::error::TrySendError::Full(_)) => {
@@ -607,5 +601,6 @@ async fn serve_connection(mut stream: TcpStream, peer_ip: IpAddr, state: Arc<Ser
         send_disconnect(&room_tx, client_id).await;
     }
     drop(out_tx);
+    writer.abort();
     let _ = writer.await;
 }

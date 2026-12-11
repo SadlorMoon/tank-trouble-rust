@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+getrandom = "0.2"
 tank_core = { path = "../tank_core" }
 tank_ai = { path = "../tank_ai" }
 tank_arena = { path = "../tank_arena" }

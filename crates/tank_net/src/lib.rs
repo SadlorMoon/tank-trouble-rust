@@ -164,7 +164,7 @@ pub enum ClientMsg {
         room_id: String,
         player_name: String,
         role: SeatRole,
-        reconnect_token: Option<u64>,
+        reconnect_token: Option<u128>,
     },
     SetReady {
         ready: bool,
@@ -191,7 +191,7 @@ pub enum ClientMsg {
 pub enum ServerMsg {
     Welcome {
         client_id: u32,
-        reconnect_token: u64,
+        reconnect_token: u128,
         your_slot: Option<u8>,
         is_host: bool,
         room_id: String,
@@ -356,6 +356,12 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(a))
     }
 
+    fn token(&mut self) -> Result<u128, NetError> {
+        let lo = self.u64()?; self.token_suffix(lo)
+    }
+    fn token_suffix(&mut self, lo: u64) -> Result<u128, NetError> {
+        match self.remaining() { 0 => Ok(lo.into()), 8 => Ok((u128::from(self.u64()?)<<64)|u128::from(lo)), _ => Err(NetError::Truncated) }
+    }
     fn f32(&mut self) -> Result<f32, NetError> {
         let mut a = [0u8; 4];
         a.copy_from_slice(self.slice(4)?);
@@ -454,7 +460,8 @@ impl ClientMsg {
                 w.u8(*role as u8);
                 w.bool(reconnect_token.is_some());
                 if let Some(tok) = *reconnect_token {
-                    w.u64(tok);
+                    w.u64(tok as u64);
+                    if tok >> 64 != 0 { w.u64((tok >> 64) as u64); }
                 }
                 w.finish()
             }
@@ -555,7 +562,7 @@ impl ClientMsg {
                 room_id: r.str(64)?,
                 player_name: r.str(64)?,
                 role: SeatRole::from_u8(r.u8()?)?,
-                reconnect_token: if r.bool()? { Some(r.u64()?) } else { None },
+                reconnect_token: if r.bool()? { Some(r.token()?) } else { None },
             }),
             2 => Ok(Self::SetReady { ready: r.bool()? }),
             3 => {
@@ -641,12 +648,13 @@ impl ServerMsg {
             } => {
                 let mut w = Writer::new(128, 1);
                 w.u32(*client_id);
-                w.u64(*reconnect_token);
+                w.u64(*reconnect_token as u64);
                 w.opt_slot(*your_slot);
                 w.bool(*is_host);
                 w.str(room_id);
                 w.room_config(*config);
                 w.seats(seats);
+                if reconnect_token >> 64 != 0 { w.u64((reconnect_token >> 64) as u64); }
                 w.finish()
             }
             Self::LobbyUpdate {
@@ -728,15 +736,12 @@ impl ServerMsg {
     pub fn decode(bytes: &[u8]) -> Result<Self, NetError> {
         let (tag, mut r) = Reader::open(bytes)?;
         match tag {
-            1 => Ok(Self::Welcome {
-                client_id: r.u32()?,
-                reconnect_token: r.u64()?,
-                your_slot: r.opt_slot()?,
-                is_host: r.bool()?,
-                room_id: r.str(64)?,
-                config: r.room_config()?,
-                seats: r.seats()?,
-            }),
+            1 => {
+                let client_id=r.u32()?; let low=r.u64()?;
+                let your_slot=r.opt_slot()?; let is_host=r.bool()?; let room_id=r.str(64)?;
+                let config=r.room_config()?; let seats=r.seats()?; let reconnect_token=r.token_suffix(low)?;
+                Ok(Self::Welcome { client_id,reconnect_token,your_slot,is_host,room_id,config,seats })
+            }
             2 => Ok(Self::LobbyUpdate {
                 host_slot: r.opt_slot()?,
                 config: r.room_config()?,
@@ -1219,6 +1224,13 @@ mod tests {
     use super::*;
     use tank_core::TankInput;
 
+    #[test]
+    fn reconnect_credentials_roundtrip_legacy_and_full_width() {
+        for n in [9u128, 1u128<<98|23, u128::MAX] {
+            let join=ClientMsg::JoinRoom { room_id:"unit".into(), player_name:"P1".into(), role:SeatRole::Human, reconnect_token:Some(n) };
+            assert_eq!(ClientMsg::decode(&join.encode()).unwrap(),join);
+        }
+    }
     #[test]
     fn explicit_reset_roundtrips_all_decoders_and_has_zero_legacy_key_bits() {
         let msg = ClientMsg::ResetHumanInput { tick: 12 };
