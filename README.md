@@ -15,6 +15,8 @@
 1. **读权威规则与协议字典**：先读 `docs/rules.json`（或运行 `./bin/tank_arena.exe rules --json`）获取精确物理/武器常数，再读 `docs/BOT_SDK_4399.md` 了解 `TickObservation`（含每帧 12 类 `events` 可见事件流与组队 `team_msgs`）、`BotAction`（5 键输入、回显 `round`/`tick`、可选 `say` 队内传话）与 `sdk/sim.wasm` 推演边界。
 2. **选起步模板**：直接复制 `templates/rust/`（独立 Cargo 工程）、`templates/python/starter_bot.py` 或 `templates/cpp/starter_bot.cpp`。
 3. **跑换边与多版本评测**：用 `tools/weapon_drills.py` 验证全武器开关，用 `tools/eval_4399_bot.py` 对战 `laika` 换边批量评测；也可在 `./bin/tank_arena.exe` 中多次传入 `--bot` 让新旧版本同场换种子对打。
+用模拟器时，Python 先在同一解释器中运行 `python -m pip install wasmtime`；Node.js 只需自带的 WebAssembly，无需 npm install。在包根目录运行指南「模拟器最小示例」中的命令即可，文件和路径均相对于包根。
+
 4. **查遥测与回放**：通过 `--telemetry logs/report.json` 与 `--replay logs/match.ttrep`（或 Bot 自行记录每帧 `events`）定位死因与超时。
 
 ---
@@ -27,7 +29,8 @@
 │   └── tank_arena.exe          # 25Hz 黑盒无头竞技场 + `connect` 联机房间接入桥接器（内置 Laika 基准）
 ├── sdk/
 │   ├── sim.wasm                # 零作弊前瞻物理推演模拟器（C-ABI WASM）
-│   └── sim_client.py           # 可选 Python wasmtime 封装
+│   ├── sim_client.py           # Python：先 pip install wasmtime
+│   └── sim_client.js           # Node：零 npm 依赖的同功能封装
 ├── docs/
 │   ├── BOT_SDK_4399.md         # Protocol v1 协议字典（含 events / team_msgs / connect）与 4399 物理手册
 │   └── rules.json              # 权威物理与武器常数（由 tank_arena rules --json 自动导出）
@@ -106,5 +109,5 @@ python tools/eval_4399_bot.py --bot "cmd:python templates/python/starter_bot.py"
 ```
 > 注：联机接入由客户端本机计算整局状态，仅用于娱乐对战，不防本机内存/改包作弊，不计入正式排名。
 
-导出的 `.ttrep` v2 回放可直接拖入网页版或桌面版「回放」界面播放与逐帧检视。
+本包可以导出 `.ttrep` 回放，但**不含回放查看器**，不能在包内播放；要观看，需另备兼容的完整游戏客户端。
 详细通信协议、12 种事件字典、队内通信规则与 `sdk/sim.wasm` 推演边界请阅读：`docs/BOT_SDK_4399.md`。
