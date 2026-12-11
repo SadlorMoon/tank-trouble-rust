@@ -50,6 +50,8 @@ pub struct ConnectConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_budget: Option<crate::ThinkingBudget>,
     pub ws_url: String,
     pub room: String,
     pub slot: u8,
@@ -784,11 +786,15 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectReport, String> {
 
     let endpoint = parse_ws_endpoint(&config.server)?;
     let ws_url = endpoint.ws_url.clone();
-    let tick_timeout = Duration::from_millis(config.timeout_ms.max(1));
+    let budget = crate::ThinkingBudget::new(config.timeout_ms);
+    let tick_timeout = Duration::from_millis(budget.timeout_ms);
 
     // Validate & launch bot driver up front so broken commands fail before occupying a lobby seat.
     let mut bot_driver = BotDriver::new(&config.bot, config.timeout_ms)?;
 
+    if matches!(bot_driver, BotDriver::Subprocess(_)) {
+        thread::sleep(crate::BOT_STARTUP_WINDOW); // before joining a room, never hold its clock
+    }
     let ws = connect_ws(&endpoint)?;
     let mut conn = WsConnection::new(ws);
 
@@ -842,6 +848,7 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectReport, String> {
                         bot_driver.send_end(&scores);
                     }
                     return Ok(ConnectReport {
+                        thinking_budget: Some(budget),
                         ws_url,
                         room: room_id,
                         slot,
@@ -876,6 +883,7 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectReport, String> {
                         bot_driver.send_end(&scores);
                     }
                     return Ok(ConnectReport {
+                        thinking_budget: Some(budget),
                         ws_url,
                         room: room_id,
                         slot,
@@ -981,6 +989,7 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectReport, String> {
                                     let scores = new_battle.scores().to_vec();
                                     bot_driver.send_end(&scores);
                                     return Ok(ConnectReport {
+                                        thinking_budget: Some(budget),
                                         ws_url,
                                         room: room_id,
                                         slot,
@@ -1183,6 +1192,7 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectReport, String> {
                                     let scores = b.scores().to_vec();
                                     bot_driver.send_end(&scores);
                                     return Ok(ConnectReport {
+                                        thinking_budget: Some(budget),
                                         ws_url,
                                         room: room_id,
                                         slot,
@@ -1211,6 +1221,7 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectReport, String> {
                                 bot_driver.send_end(&scores);
                                 conn.close_cleanly();
                                 return Ok(ConnectReport {
+                                    thinking_budget: Some(budget),
                                     ws_url,
                                     room: room_id,
                                     slot,

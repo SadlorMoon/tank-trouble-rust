@@ -7,7 +7,7 @@ use std::process;
 
 use tank_arena::{
     parse_equipment, parse_weapon, run_arena, run_connect, ArenaConfig, BotSpec, ConnectConfig,
-    SDK_PROTOCOL_VERSION,
+    ThinkingBudget, DEFAULT_BOT_TIMEOUT_MS, SDK_PROTOCOL_VERSION,
 };
 use tank_core::{EquipmentKind, MazeOptions, WeaponKind};
 
@@ -35,7 +35,7 @@ ARENA OPTIONS:
   --crate-max <usize>         Max simultaneous crates, 0..=10 (default: 3)
   --crate-interval <f64>      Crate spawn interval multiplier, 0.05..=2.0 (default: 1.0)
   --brawl-crates              Enable extra crate spawns every 50 ticks after first wave (matches Brawl mode)
-  --timeout-ms <u64>          Subprocess bot per-tick timeout in ms (default: 100)
+  --timeout-ms <u64>          Per-tick bot reply budget in ms; timeout keeps previous keys (default: {DEFAULT_BOT_TIMEOUT_MS})
   --start-weapon <SLOT>:<W>   Repeatable: bullet|laser|frag|gatling|homing|remote|rc_missile|death_ray|mine
   --start-equip <SLOT>:<E>    Repeatable: shield|el_toro|none
   --spread-spawns             Spread initial tank spawns maximally across maze cells
@@ -51,7 +51,7 @@ CONNECT OPTIONS:
   --room <ROOM>               Target online room ID
   --bot <SPEC>                Bot specification (`laika` | `master` | `sniper` | `rusher` | `trapper` | `dummy` | `cmd:<COMMAND>`)
   --name <NAME>               Optional player display name in room lobby
-  --timeout-ms <u64>          Per-tick bot reply budget in ms before reusing previous keys (default: 25)
+  --timeout-ms <u64>          Per-tick bot reply budget in ms before reusing previous keys (default: {DEFAULT_BOT_TIMEOUT_MS})
   --rounds <usize>            Disconnect cleanly after completing N rounds (default: unlimited)
   --no-ready                  Do not automatically send SetReady(true) upon joining lobby
   --json                      Print ConnectReport JSON to stdout on completion"
@@ -124,7 +124,7 @@ fn parse_connect_args<I: IntoIterator<Item = String>>(raw_args: I) -> Result<Cli
     let mut room: Option<String> = None;
     let mut bot: Option<BotSpec> = None;
     let mut name: Option<String> = None;
-    let mut timeout_ms: u64 = 25;
+    let mut timeout_ms = DEFAULT_BOT_TIMEOUT_MS;
     let mut auto_ready = true;
     let mut max_rounds: Option<usize> = None;
     let mut json_stdout = false;
@@ -446,6 +446,7 @@ fn main() {
                     }
                 }
             } else {
+                println!("{}", ThinkingBudget::new(config.timeout_ms));
                 println!(
                     "tank_arena connect | url={} room={} slot={} rounds={} ticks={} timeouts={} scores={:?}",
                     report.ws_url,
@@ -480,6 +481,7 @@ fn main() {
                 }
             } else {
                 let t = &result.telemetry;
+                println!("{}", ThinkingBudget::new(config.timeout_ms));
                 println!(
                     "tank_arena pure-4399 | seed={} rounds={} ticks={} (avg {:.1}/round) draws={}",
                     t.seed, t.rounds, t.total_ticks, t.avg_round_ticks, t.draws

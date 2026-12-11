@@ -1276,3 +1276,24 @@ fn team_say_pipeline_truncates_rate_limits_isolates_teams_and_records_ttrep_v2()
         .collect();
     assert_eq!(decoded_msgs, expected_replay_msgs);
 }
+
+#[test]
+fn arena_cold_start_and_timeout_keep_five_keys_without_repeating_say() {
+    let path = temp_test_path("cold_budget.py");
+    fs::write(&path, r#"import json, sys, time
+time.sleep(.18)  # interpreter / module initialization, before reading any game state
+for line in sys.stdin:
+    obs = json.loads(line)
+    if obs["type"] == "end": break
+    if obs["tick"] == 1: time.sleep(.18)
+    print(json.dumps({"round":obs["round"],"tick":obs["tick"],"right":True,"say":"once"}), flush=True)
+"#).unwrap();
+    let result = run_arena(&ArenaConfig {
+        bots: vec![BotSpec::Command(format!("python -u \"{}\"", path.display())), BotSpec::Dummy, BotSpec::Dummy],
+        teams: Some(vec![0, 0, 1]), max_ticks: 2, timeout_ms: 25, ..ArenaConfig::default()
+    }).unwrap();
+    let _ = fs::remove_file(path);
+    assert_eq!(result.replay.inputs, [8, 0, 0, 8, 0, 0]);
+    assert_eq!(result.telemetry.per_slot[0].timeouts, 1);
+    assert_eq!(result.replay.team_messages().len(), 1);
+}

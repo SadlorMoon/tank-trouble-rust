@@ -130,7 +130,7 @@ impl Default for ArenaConfig {
             use_smooth_collision: true,
             crate_max: 3,
             crate_interval_mult: 1.0,
-            timeout_ms: 100,
+            timeout_ms: crate::DEFAULT_BOT_TIMEOUT_MS,
             start_weapons: Vec::new(),
             start_equips: Vec::new(),
             brawl_crates: false,
@@ -194,6 +194,9 @@ pub struct SlotTelemetry {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TelemetryReport {
+    /// Absent in older reports: do not silently label historical 100ms runs standard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_budget: Option<crate::ThinkingBudget>,
     pub seed: u64,
     pub rounds: usize,
     pub tank_count: usize,
@@ -224,6 +227,7 @@ enum SlotController {
 
 struct SlotRuntime {
     controller: SlotController,
+    last_input: TankInput,
     total_ticks: u64,
     total_latency_us: u64,
     max_latency_us: u64,
@@ -270,6 +274,7 @@ impl SlotRuntime {
         };
         Ok(Self {
             controller,
+            last_input: TankInput::default(),
             total_ticks: 0,
             total_latency_us: 0,
             max_latency_us: 0,
@@ -277,6 +282,7 @@ impl SlotRuntime {
     }
 
     fn reset_for_round(&mut self, slot: usize, settings: BattleSettings, round_seed: u64) {
+        self.last_input = TankInput::default();
         if let SlotController::Laika(bot) = &mut self.controller {
             *bot = LaikaBot::new(slot, settings).with_round_start_seed(round_seed);
         }
@@ -323,7 +329,12 @@ impl SlotRuntime {
                     team_msgs,
                 );
                 let outcome = bot.step_outcome(&obs);
-                (outcome.input, outcome.say)
+                if outcome.timed_out {
+                    (self.last_input, None) // never replay chat from the preceding tick
+                } else {
+                    self.last_input = outcome.input;
+                    (outcome.input, outcome.say)
+                }
             }
         }
     }
@@ -479,7 +490,8 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
     };
     let crate_settings = CrateSettings::new(config.crate_max.min(10), config.crate_interval_mult);
     let options = settings.with_crates(crate_settings);
-    let timeout = Duration::from_millis(config.timeout_ms.max(1));
+    let budget = crate::ThinkingBudget::new(config.timeout_ms);
+    let timeout = Duration::from_millis(budget.timeout_ms);
 
     let mut runtimes: Vec<SlotRuntime> = config
         .bots
@@ -488,6 +500,9 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
         .map(|(slot, spec)| SlotRuntime::new(slot, spec, settings, config.seed, timeout))
         .collect::<Result<Vec<_>, _>>()?;
 
+    if runtimes.iter().any(|r| matches!(r.controller, SlotController::Subprocess(_))) {
+        std::thread::sleep(crate::BOT_STARTUP_WINDOW);
+    }
     let mut per_slot: Vec<SlotTelemetry> = (0..tank_count)
         .map(|slot| SlotTelemetry {
             slot,
@@ -906,6 +921,7 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
     let (_, replay_round, replay) = best_replay.expect("rounds >= 1 guarantees a replay");
 
     let telemetry = TelemetryReport {
+        thinking_budget: Some(budget),
         seed: config.seed,
         rounds: config.rounds,
         tank_count,
