@@ -635,8 +635,7 @@ impl Maze {
     pub(crate) fn decode_state(r: &mut crate::state_codec::BinReader<'_>) -> Result<Self, String> {
         let width = r.read_u32()?;
         let height = r.read_u32()?;
-        let total = u64::from(width) * u64::from(height);
-        if width == 0 || height == 0 || width > 256 || height > 256 || total > 4096 {
+        if !MazeOptions::supported_size(width, height) {
             return Err(format!("无效迷宫尺寸: {width}x{height}"));
         }
         let mut grid = Grid::closed(width, height).map_err(|e| e.to_string())?;

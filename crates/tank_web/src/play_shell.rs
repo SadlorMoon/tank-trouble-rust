@@ -42,6 +42,7 @@ const STORAGE_REPLAY_OUTBOX_V2_KEY: &str = "tank_replay_outbox_v2";
 const LEGACY_PENDING_REPLAYS_V1_KEY: &str = "tank_pending_replays_v1";
 const LEGACY_TT4399_PENDING_REPLAYS_KEY: &str = "tt4399_pending_replays";
 const STORAGE_LOCAL_REPLAYS_V1_KEY: &str = "tank_local_replays_v1";
+const STORAGE_LARGE_REPLAY_V1_KEY: &str = "tank_replay_compact_v1";
 const SESSION_RECONNECT_V1_KEY: &str = "tank_reconnect_session_v1";
 const LOCAL_REPLAY_URL_PREFIX: &str = "local-replay://";
 const MAX_REPLAY_OUTBOX_ENTRIES: usize = 8;
@@ -1659,7 +1660,7 @@ impl PlayShellState {
         self.ui_fallback_touch_id = None;
         self.last_render_ms = None;
         if let Ok(mut m) = self.mixer.try_borrow_mut() {
-            m.stop_all_loops();
+            m.pause_for_background();
         }
         self.sync_cursor();
     }
@@ -1972,6 +1973,12 @@ pub fn boot_play_shell(canvas_id: &str) -> Result<(), JsValue> {
 
     if let Ok(mut st) = state.try_borrow_mut() {
         st.refresh_safe_area_insets();
+        if let Some(entry) = st.window.local_storage().ok().flatten()
+            .and_then(|s| s.get_item(STORAGE_LARGE_REPLAY_V1_KEY).ok().flatten())
+            .and_then(|s| unpack_large_replay(&s)) {
+            upsert_local_replay_ring(&mut st.local_replay_ring,entry);
+            st.refresh_merged_replay_catalog();
+        }
     }
     pump_after_app_mutation(&state);
 
@@ -2920,9 +2927,9 @@ fn fetch_initial_server_preferences(
 fn save_preferences_dual(state_rc: &Rc<RefCell<PlayShellState>>, json: &str) {
     let should_post = if let Ok(mut st) = state_rc.try_borrow_mut() {
         st.local_prefs_mutated_since_boot = true;
-        if let Ok(Some(storage)) = st.window.local_storage() {
-            let _ = storage.set_item(STORAGE_PREFS_KEY, json);
-        }
+        let local_saved = st.window.local_storage().ok().flatten()
+            .is_some_and(|storage| storage.set_item(STORAGE_PREFS_KEY, json).is_ok());
+        if !local_saved { st.app.show_toast("浏览器未能保存偏好（配额或隐私限制）；本页仍生效，远端页面关闭后可能丢失"); }
         !st.server_loopback_storage_denied
     } else {
         false
@@ -3101,6 +3108,39 @@ fn ack_replay_digest(storage: &impl ReplayStorage, digest: &str) -> bool {
     before == outbox.len() || persist_outbox_to_storage(storage, &outbox)
 }
 
+// Emergency slot for a single large recording: 15 binary bits per safe BMP scalar, not
+// base64's six. 4 MiB becomes ~4.27 MiB of UTF-16 rather than ~10.67 MiB. localStorage
+// replacement is atomic; if even this fails all previous durable items and the RAM copy survive.
+fn pack_large_replay(entry:&BrowserLocalReplay)->String {
+    let mut out = format!("{}\n{}\n{}\n",entry.bytes.len(),entry.digest,sanitize_replay_tag(&entry.tag));
+    let (mut acc,mut n)=(0u32,0u32);
+    for &b in &entry.bytes {
+        acc=(acc<<8)|u32::from(b); n+=8;
+        if n>=15 {n-=15;out.push(char::from_u32(0x1000+((acc>>n)&0x7fff)).unwrap());}
+    }
+    if n>0 {out.push(char::from_u32(0x1000+((acc<<(15-n))&0x7fff)).unwrap());}
+    out
+}
+fn unpack_large_replay(raw:&str)->Option<BrowserLocalReplay> {
+    let mut p=raw.splitn(4,'\n');
+    let len=p.next()?.parse::<usize>().ok()?;
+    if len==0 || len>MAX_REPLAY_STORAGE_ITEM_BYTES{return None;}
+    let digest=p.next()?; if !is_valid_digest_hex(digest){return None;}
+    let tag=p.next()?; let encoded=p.next()?;
+    let mut bytes=Vec::with_capacity(len);
+    let (mut acc, mut n)=(0u32,0u32);
+    let mut chars=0;
+    for c in encoded.chars() {
+        chars+=1;
+        if chars>(len*8).div_ceil(15){return None;}
+        let v=(c as u32).checked_sub(0x1000)?; if v>0x7fff{return None;}
+        acc=(acc<<15)|v;n+=15;
+        while n>=8 {n-=8;if bytes.len()<len {bytes.push((acc>>n) as u8);}}
+    }
+    if chars!=(len*8).div_ceil(15) || bytes.len()!=len || fnv1a64_hex(&bytes)!=digest {return None;}
+    Some(BrowserLocalReplay{bytes,tag:sanitize_replay_tag(tag),digest:digest.to_owned()})
+}
+
 // Each record is a separate transfer: memory release is never mistaken for durable ACK.
 // A full disk retains older saved entries; only the normal eight-record disk ring rotates.
 // Keep memory separately accessible to playback/export even when storage is disabled.
@@ -3120,7 +3160,9 @@ fn retain_local_replay(
     let Some(newest) = memory.first().filter(|r| r.digest == digest) else { return false };
     disk.truncate(MAX_PERSISTED_LOCAL_REPLAYS - 1);
     disk.insert(0, newest.clone());
-    storage.write(STORAGE_LOCAL_REPLAYS_V1_KEY, &serialize_local_replay_ring_json(&disk))
+    if storage.write(STORAGE_LOCAL_REPLAYS_V1_KEY, &serialize_local_replay_ring_json(&disk)) { return true; }
+    // Do not commandeer the separate emergency slot for ordinary small clips.
+    newest.bytes.len() > 3 * 1024 * 1024 && storage.write(STORAGE_LARGE_REPLAY_V1_KEY,&pack_large_replay(newest))
 }
 
 // All 403 paths use the same copy-then-ack operation. If quota allows only some
@@ -3512,7 +3554,14 @@ fn fetch_replay_from_url(state_rc: &Rc<RefCell<PlayShellState>>, url: &str, titl
     );
 }
 
+fn valid_replay_file_size(n: f64) -> bool { n > 0.0 && n <= MAX_REPLAY_STORAGE_ITEM_BYTES as f64 }
+
 fn read_replay_file_blob(state_rc: &Rc<RefCell<PlayShellState>>, file: File) {
+    if !valid_replay_file_size(file.size()) {
+        if let Ok(mut st) = state_rc.try_borrow_mut() { st.app.show_toast("回放文件为空或超过 4 MiB，未读取"); }
+        pump_after_app_mutation(state_rc);
+        return;
+    }
     let title = file.name();
     let Ok(reader) = FileReader::new() else {
         return;
@@ -4162,6 +4211,7 @@ fn install_dom_listeners(
                     st.map_client_point(event.client_x() as f32, event.client_y() as f32);
                 let vp = st.compute_current_viewport();
                 st.last_viewport = vp;
+                st.app.sync_mouse_buttons(event.buttons());
                 st.app.on_pointer_move(css_x, css_y, inside, vp);
                 mutated = true;
             }
@@ -4210,6 +4260,7 @@ fn install_dom_listeners(
             if event.pointer_type() != "mouse" { return; }
             let mut mutated = false;
             if let Ok(mut st) = st_rc.try_borrow_mut() {
+                st.app.sync_mouse_buttons(event.buttons());
                 st.app.on_pointer_up(event.button());
                 mutated = true;
             }
@@ -4990,5 +5041,21 @@ mod tests {
         );
         assert_eq!(select_max_dpr(844.0, 390.0, 2.0), DESKTOP_MAX_DPR);
         assert_ne!(splitmix64_nonzero(0), 0);
+    }
+}
+
+#[cfg(test)]
+mod t8_storage_contracts {
+    use super::*;
+    #[test] fn size_before_read_and_compact_four_mib_roundtrip() {
+        let n=MAX_REPLAY_STORAGE_ITEM_BYTES;
+        assert!(valid_replay_file_size(n as f64)); assert!(!valid_replay_file_size((n+1) as f64));
+        for len in [1,2,3,15,19,n] {
+            let bytes:Vec<u8>=(0..len).map(|i| (i.wrapping_mul(71) & 255) as u8).collect();
+            let item=BrowserLocalReplay{digest:fnv1a64_hex(&bytes),tag:"offline".into(),bytes};
+            let saved=pack_large_replay(&item);
+            assert!(saved.encode_utf16().count()*2<5*1024*1024);
+            assert_eq!(unpack_large_replay(&saved).unwrap(),item);
+        }
     }
 }

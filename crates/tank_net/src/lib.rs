@@ -1075,6 +1075,13 @@ pub fn encode_tick_broadcast_ext(
     mouse_aims: &[Option<MouseAimInput>],
     team_msgs: &[NetTeamMsg],
 ) -> Vec<u8> {
+    encode_tick_broadcast_with_receipt(frame, mouse_aims, team_msgs, None)
+}
+
+/// Sender-only confirmation is separate from team deliveries; older decoders skip the trailer.
+pub fn encode_tick_broadcast_with_receipt(frame: &TickFrame, mouse_aims: &[Option<MouseAimInput>],
+    team_msgs: &[NetTeamMsg], accepted_self: Option<&NetTeamMsg>) -> Vec<u8> {
+    let receipt = accepted_self.and_then(|msg| tank_core::sanitize_team_msg(&msg.text).map(|s| (msg.from,s)));
     let cleaned: Vec<(u8, u64, String)> = team_msgs
         .iter()
         .filter_map(|m| {
@@ -1082,7 +1089,7 @@ pub fn encode_tick_broadcast_ext(
         })
         .take(MAX_TANKS)
         .collect();
-    if cleaned.is_empty() {
+    if cleaned.is_empty() && receipt.is_none() {
         return encode_tick_broadcast_with_mouse(frame, mouse_aims);
     }
     let mut bytes = ServerMsg::TickBroadcast(frame.clone()).encode();
@@ -1116,6 +1123,11 @@ pub fn encode_tick_broadcast_ext(
         bytes.extend_from_slice(&(raw.len() as u16).to_le_bytes());
         bytes.extend_from_slice(raw);
     }
+    if let Some((from,text)) = receipt {
+        bytes.push(0x54); bytes.push(from);
+        bytes.extend_from_slice(&(text.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(text.as_bytes());
+    }
     bytes
 }
 
@@ -1123,9 +1135,15 @@ pub fn encode_tick_broadcast_ext(
 pub fn decode_server_msg_ext(
     bytes: &[u8],
 ) -> Result<(ServerMsg, Vec<Option<MouseAimInput>>, Vec<NetTeamMsg>), NetError> {
+    let (msg, aims, team, _) = decode_server_with_receipt(bytes)?;
+    Ok((msg, aims, team))
+}
+
+pub type ServerWithReceipt = (ServerMsg, Vec<Option<MouseAimInput>>, Vec<NetTeamMsg>, Option<NetTeamMsg>);
+pub fn decode_server_with_receipt(bytes: &[u8]) -> Result<ServerWithReceipt,NetError> {
     let (tag, mut r) = Reader::open(bytes)?;
     if tag != 4 {
-        return Ok((ServerMsg::decode(bytes)?, Vec::new(), Vec::new()));
+        return Ok((ServerMsg::decode(bytes)?, Vec::new(), Vec::new(), None));
     }
     let tick = r.u64()?;
     let n = usize::from(r.u8()?);
@@ -1152,6 +1170,7 @@ pub fn decode_server_msg_ext(
         }
     }
     let mut team_msgs = Vec::new();
+    let mut receipt = None;
     if r.remaining() > 0 {
         let ext_tag = r.u8()?;
         if ext_tag == TEAM_COMMS_EXT_TAG {
@@ -1172,17 +1191,14 @@ pub fn decode_server_msg_ext(
                     });
                 }
             }
+            if r.remaining() > 0 && r.u8()? == 0x54 {
+                let from=r.u8()?;
+                let raw=r.str(tank_core::MAX_TEAM_MSG_BYTES)?;
+                receipt=tank_core::sanitize_team_msg(&raw).map(|text| NetTeamMsg{ from,tick,text });
+            }
         }
     }
-    Ok((
-        ServerMsg::TickBroadcast(TickFrame {
-            tick,
-            inputs,
-            server_checksum,
-        }),
-        mouse_aims,
-        team_msgs,
-    ))
+    Ok((ServerMsg::TickBroadcast(TickFrame { tick, inputs, server_checksum }), mouse_aims, team_msgs, receipt))
 }
 
 /// 线缆向后兼容地编码 `ServerMsg::StateSnapshot`：当 `next_brawl_crate_tick` 为 `None` 时

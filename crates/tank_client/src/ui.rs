@@ -2232,6 +2232,11 @@ impl ClientApp {
         self.refresh_hover();
     }
 
+    /// The DOM switches buttons on pointermove during a chord. Only reconcile releases;
+    /// a press that began outside the canvas must never acquire controls.
+    pub fn sync_mouse_buttons(&mut self, buttons: u16) {
+        self.session.mouse_mut().sync_primary_buttons(buttons);
+    }
     pub fn on_pointer_up(&mut self, button:i16) { self.pointer_up_inner(button,true); }
     pub fn on_touch_ui_up(&mut self) { self.pointer_up_inner(0,false); }
     fn pointer_up_inner(&mut self, button:i16, hardware_mouse:bool) {
@@ -2410,6 +2415,7 @@ impl ClientApp {
     }
 
     fn pump_session_uploads(&mut self) {
+        if self.session.take_replay_overflow() { self.show_toast("单机回放动作超过上限：本片段未保存"); }
         for (tag, bytes) in self.session.drain_pending_upload_replays() {
             self.host_commands
                 .push(HostCommand::UploadAutoReplay { tag, bytes });

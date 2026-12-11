@@ -389,7 +389,7 @@ impl Battle {
         for _ in 0..s_len {
             skid_particles.push(SkidParticle::decode_state(&mut r)?);
         }
-        let crates = CrateSystem::decode_state(&mut r)?;
+        let crates = CrateSystem::decode_state(&mut r, &maze)?;
         let special = SpecialWeapons::decode_state(&mut r, tank_count)?;
         let mut custom_teams: Option<[u8; MAX_TANKS]> = None;
         let (spread_spawns, team_2v2) = if r.remaining() >= 1 {
@@ -632,7 +632,7 @@ impl Battle {
             if cell_count < 2 * tank_count as u64 {
                 return Err(BattleError::SpawnAreaTooSmall);
             }
-            if cell_count > u64::from(u32::MAX) {
+            if !MazeOptions::supported_size(options.width, options.height) {
                 return Err(BattleError::Maze(MazeError::GridTooLarge));
             }
         }
@@ -1009,6 +1009,8 @@ impl Battle {
     /// Sets the persistent remote missile aim in maze-local logical coordinates.
     /// Quantizes to f32 once at entry so live simulation, net wire, and `.ttrep` v2 replay are bit-identical.
     /// Passing None restores keyboard steering for this tank.
+    pub fn remote_aim(&self, id: TankId) -> Option<Point> { self.special.remote_aim(id) }
+
     pub fn set_remote_aim(&mut self, id: TankId, aim: Option<Point>) -> bool {
         let q = aim.map(|p| Point::new(f64::from(p.x as f32), f64::from(p.y as f32)));
         self.special.set_remote_aim(id, q)
@@ -1164,7 +1166,7 @@ impl Battle {
                 }
             }
             RoundPhase::Aftermath { ticks_left } => RoundPhase::Aftermath {
-                ticks_left: ticks_left - 1,
+                ticks_left: ticks_left.saturating_sub(1),
             },
             RoundPhase::Frozen { ticks_left: 1 } => {
                 self.bullets.clear();
@@ -1177,11 +1179,11 @@ impl Battle {
                 }
             }
             RoundPhase::Frozen { ticks_left } => RoundPhase::Frozen {
-                ticks_left: ticks_left - 1,
+                ticks_left: ticks_left.saturating_sub(1),
             },
             RoundPhase::Reset { ticks_left: 1 } => return self.restart_round(),
             RoundPhase::Reset { ticks_left } => RoundPhase::Reset {
-                ticks_left: ticks_left - 1,
+                ticks_left: ticks_left.saturating_sub(1),
             },
         };
         Ok(())

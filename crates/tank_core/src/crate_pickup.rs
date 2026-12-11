@@ -187,19 +187,22 @@ impl CrateSystem {
         }
     }
 
-    pub(crate) fn decode_state(r: &mut crate::state_codec::BinReader<'_>) -> Result<Self, String> {
+    pub(crate) fn decode_state(r: &mut crate::state_codec::BinReader<'_>, maze: &Maze) -> Result<Self, String> {
         let settings = r.read_crate_settings()?;
         let timer = r.read_f64()?;
         let first_wave_done = r.read_bool()?;
         let r_len = r.read_len(4096)?;
         let mut reachable = Vec::with_capacity(r_len);
         for _ in 0..r_len {
-            reachable.push(r.read_cell()?);
+            let cell = r.read_cell()?;
+            if maze.cell_center(cell).is_none() { return Err("木箱可达格越界".into()); }
+            reachable.push(cell);
         }
         let b_len = r.read_len(64)?;
         let mut boxes = Vec::with_capacity(b_len);
         for _ in 0..b_len {
             let cell = r.read_cell()?;
+            if maze.cell_center(cell).is_none() { return Err("木箱所在格越界".into()); }
             let view = CrateSnapshot {
                 position: r.read_point()?,
                 angle_deg: r.read_f64()?,

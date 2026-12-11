@@ -73,6 +73,8 @@ pub struct WebAudioMixer {
     active_voices: usize,
     next_voice_id: u64,
     last_played_ms: HashMap<String, f64>,
+    desired_loops: HashMap<(usize,String),f32>,
+    loops_in_background: bool,
     active_loops: HashMap<(usize, String), ActiveLoopVoice>,
     in_flight_voice_closures: HashMap<u64, Closure<dyn FnMut(Event)>>,
     retired_event_closures: Vec<Closure<dyn FnMut(Event)>>,
@@ -107,6 +109,8 @@ impl WebAudioMixer {
             active_voices: 0,
             next_voice_id: 1,
             last_played_ms: HashMap::with_capacity(32),
+            desired_loops: HashMap::with_capacity(8),
+            loops_in_background: false,
             active_loops: HashMap::with_capacity(8),
             in_flight_voice_closures: HashMap::with_capacity(MAX_ACTIVE_VOICES + 2),
             retired_event_closures: Vec::new(),
@@ -163,6 +167,8 @@ impl WebAudioMixer {
                 }
             }
 
+            m.loops_in_background=false;
+            m.restore_loops();
             !m.default_loaded && !m.default_loading
         };
 
@@ -202,7 +208,7 @@ impl WebAudioMixer {
                     || clean_id.eq_ignore_ascii_case(DEFAULT_PACK_ID)
                     || requested_base.as_deref() == Some(m.default_base_url.as_str());
 
-                m.stop_all_loops();
+                m.suspend_voices();
                 m.pack_generation = m.pack_generation.wrapping_add(1);
                 let gen = m.pack_generation;
 
@@ -240,9 +246,7 @@ impl WebAudioMixer {
     pub fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
         self.sync_master_gain();
-        if muted {
-            self.stop_all_loops();
-        }
+        if muted { self.suspend_voices(); } else { self.restore_loops(); }
     }
 
     #[inline]
@@ -264,6 +268,7 @@ impl WebAudioMixer {
         };
         self.volume = clean;
         self.sync_master_gain();
+        if clean > 0.0 {self.restore_loops();} else {self.suspend_voices();}
     }
 
     #[inline]
@@ -404,7 +409,7 @@ impl WebAudioMixer {
     pub fn start_loop(&mut self, owner: usize, stem: &str, volume_scale: f32) {
         self.gc_retired_closures();
         let norm = normalize_stem(stem);
-        if norm.is_empty() || self.muted || self.volume <= 0.0 {
+        if norm.is_empty() {
             return;
         }
         let clean_gain = if volume_scale.is_finite() {
@@ -418,6 +423,8 @@ impl WebAudioMixer {
         }
 
         let key = (owner, norm.clone());
+        self.desired_loops.insert(key.clone(),clean_gain);
+        if self.muted || self.loops_in_background || self.volume<=0.0 {return;}
         if let Some(existing) = self.active_loops.get(&key) {
             existing.gain.gain().set_value(clean_gain);
             return;
@@ -477,13 +484,25 @@ impl WebAudioMixer {
         if norm.is_empty() {
             return;
         }
-        if let Some(loop_voice) = self.active_loops.remove(&(owner, norm)) {
+        let key=(owner,norm);
+        self.desired_loops.remove(&key);
+        if let Some(loop_voice) = self.active_loops.remove(&key) {
             teardown_loop_voice(loop_voice);
         }
     }
 
     /// Stops and disconnects all active looping sounds across all owners.
     pub fn stop_all_loops(&mut self) {
+        self.desired_loops.clear(); self.suspend_voices();
+    }
+    pub fn pause_for_background(&mut self) { self.loops_in_background=true; self.suspend_voices(); }
+    fn restore_loops(&mut self) {
+        if self.muted || self.loops_in_background || self.volume<=0.0 {return;}
+        let wanted:Vec<_>=self.desired_loops.iter().filter(|(k,_)| !self.active_loops.contains_key(*k))
+            .map(|(k,v)|(k.clone(),*v)).collect();
+        for ((owner,stem),vol) in wanted {self.start_loop(owner,&stem,vol);}
+    }
+    fn suspend_voices(&mut self) {
         for (_, loop_voice) in self.active_loops.drain() {
             teardown_loop_voice(loop_voice);
         }
@@ -1149,6 +1168,7 @@ impl WebAudioMixer {
                         if m.pack_generation == expected_gen {
                             m.decoding_stems.remove(&stem_ok);
                             m.decoded_buffers.insert(stem_ok.clone(), audio_buf);
+                            m.restore_loops();
                         }
                     }
                 } else {

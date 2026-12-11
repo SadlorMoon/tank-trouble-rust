@@ -1370,6 +1370,9 @@ impl SpecialWeapons {
             })
     }
 
+    pub(crate) fn remote_aim(&self, id: TankId) -> Option<Point> {
+        self.remote_aim.get(id).copied().flatten()
+    }
     pub(crate) fn set_remote_aim(&mut self, id: TankId, aim: Option<Point>) -> bool {
         if id >= self.tank_count || aim.map_or(false, |p| !p.x.is_finite() || !p.y.is_finite()) {
             return false;

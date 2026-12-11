@@ -16,7 +16,7 @@ use tank_core::{
     SimEvent, TankInput, BRAWL_CRATE_INTERVAL_TICKS, MAX_TANKS,
 };
 use tank_net::{
-    decode_input_byte, encode_input_byte, encode_state_snapshot_ext, encode_tick_broadcast_ext,
+    decode_input_byte, encode_input_byte, encode_state_snapshot_ext, encode_tick_broadcast_with_receipt,
     encode_tick_broadcast_with_mouse, ClientMsg, ExpectedSeatSpec, HostAction, LobbySeat,
     MatchStartInfo, MouseAimInput, NetTeamMsg, RoomConfig, SeatRole, ServerMsg, TickFrame,
     MAX_PLAYERS,
@@ -2143,10 +2143,12 @@ impl Room {
                                     filtered.push(msg.clone());
                                 }
                             }
-                            let bytes = encode_tick_broadcast_ext(
+                            let own = active.last_step_team_msgs.iter().find_map(|(team,msg)|
+                                (Some(*team)==client_team && Some(msg.from)==client.slot).then_some(msg));
+                            let bytes = encode_tick_broadcast_with_receipt(
                                 &frame,
                                 &active.mouse_aims_buf,
-                                &filtered,
+                                &filtered, own,
                             );
                             if client.tx.try_send(OutboundFrame::from_raw(bytes)).is_err() {
                                 failed.push(cid);

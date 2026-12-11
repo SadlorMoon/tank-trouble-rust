@@ -39,6 +39,13 @@ pub struct MazeOptions {
     pub open_dead_ends: bool,
 }
 
+impl MazeOptions {
+    /// The same resource envelope for live generation, recordings and correction snapshots.
+    pub const fn supported_size(width: u32, height: u32) -> bool {
+        width > 0 && height > 0 && width <= 256 && height <= 256 && width * height <= 4096
+    }
+}
+
 impl Default for MazeOptions {
     fn default() -> Self {
         Self {

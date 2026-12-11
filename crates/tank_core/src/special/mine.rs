@@ -64,7 +64,7 @@ impl Mine {
         let deadly_delay = r.read_u32()?;
         let armed = r.read_bool()?;
         let detonation_left = if r.read_bool()? {
-            Some(r.read_u32()?)
+            Some(r.read_positive_ticks()?)
         } else {
             None
         };
@@ -221,14 +221,14 @@ impl Mine {
             }
         }
         if let Some(left) = &mut mine.detonation_left {
-            *left -= 1;
+            *left = left.saturating_sub(1);
             if *left == 0 {
                 return false;
             }
         }
         mine.deadly_delay = mine.deadly_delay.saturating_sub(1);
         if mine.armed {
-            self.alpha = (self.alpha + 10).min(100);
+            self.alpha = self.alpha.saturating_add(10).min(100);
         } else if mine.deadly_delay == 0 {
             self.alpha = self.alpha.saturating_sub(10);
         }

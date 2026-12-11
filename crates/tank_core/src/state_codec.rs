@@ -218,9 +218,15 @@ impl<'a> BinReader<'a> {
         }
     }
 
+    pub(crate) fn read_positive_ticks(&mut self) -> Result<u32,String> {
+        let n = self.read_u32()?;
+        if n == 0 { Err("无效的零倒计时".into()) } else { Ok(n) }
+    }
+
     pub(crate) fn read_round_phase(&mut self) -> Result<RoundPhase, String> {
         let tag = self.read_u8()?;
         let ticks_left = self.read_u16()?;
+        if tag != 0 && ticks_left == 0 { return Err("无效回合阶段倒计时".into()); }
         match tag {
             0 => Ok(RoundPhase::Playing),
             1 => Ok(RoundPhase::Aftermath { ticks_left }),
@@ -244,10 +250,23 @@ impl<'a> BinReader<'a> {
     }
 
     pub(crate) fn read_maze_options(&mut self) -> Result<MazeOptions, String> {
-        Ok(MazeOptions {
-            width: self.read_u32()?,
-            height: self.read_u32()?,
-            open_dead_ends: self.read_bool()?,
-        })
+        let width = self.read_u32()?;
+        let height = self.read_u32()?;
+        if !MazeOptions::supported_size(width, height) { return Err("无效迷宫尺寸".into()); }
+        Ok(MazeOptions { width, height, open_dead_ends: self.read_bool()? })
+    }
+}
+
+#[cfg(test)]
+mod t8_contracts {
+    use super::*;
+    #[test] fn resource_and_countdown_contracts() {
+        for (w,h,ok) in [(1,1,true),(256,16,true),(64,64,true),(64,65,false),(0,1,false),(257,1,false)] {
+            assert_eq!(MazeOptions::supported_size(w,h),ok);
+        }
+        for n in [0_u32,1,125] {assert_eq!(BinReader::new(&n.to_le_bytes()).read_positive_ticks().is_ok(),n>0);}
+        for tag in [1,2,3] {for n in [0_u8,1,50] {
+            assert_eq!(BinReader::new(&[tag,n,0]).read_round_phase().is_ok(),n>0);
+        }}
     }
 }

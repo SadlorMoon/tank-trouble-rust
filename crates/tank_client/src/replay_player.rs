@@ -314,6 +314,13 @@ impl ReplayPlayer {
             })
             .collect();
 
+        // Budget the combined work as well as the format's individual dimension/tick caps.
+        let (width,height)=scan_battle.maze().dimensions();
+        let keyframes=u64::from(replay.total_ticks / KEYFRAME_INTERVAL) + 2;
+        if u64::from(width)*u64::from(height)*u64::from(replay.total_ticks)>32_000_000 ||
+            keyframes.saturating_mul(scan_battle.to_state_bytes().len() as u64)>64*1024*1024 {
+            return Err("回放预扫描超出格数×帧数或关键帧缓存预算，未开始预扫".into());
+        }
         let actions = ReplayActionIndex::new(&replay);
         let mut active_aim: ActiveAimSlots = [(None, None); MAX_TANKS];
         let mut keyframes =
@@ -538,7 +545,7 @@ impl ReplayPlayer {
         let tank_count = restored.tanks().len().min(MAX_TANKS);
         for slot in 0..tank_count {
             restored.set_mouse_aim(slot, kf.active_aim[slot].0);
-            restored.set_remote_aim(slot, kf.active_aim[slot].1);
+            // TTST already contains the authoritative remote aim (including mid-round anchors).
         }
 
         for tick_idx in kf.tick..clamped {
@@ -1860,5 +1867,36 @@ mod tests {
             assert_eq!(calls, 2);
             assert_eq!(p.battle().state_checksum(), cs2_40);
         }
+    }
+}
+
+#[cfg(test)]
+mod t8_anchor_tests {
+    use super::*;
+    use tank_core::{RoundRecorder,BattleOptions,WeaponKind};
+    #[test]
+    fn remote_latch_is_consistent_across_reset_reanchor_seek_and_takeover_return() {
+        let mut b=Battle::new_configured_round(2,BattleOptions::default(),None,78,false,false).unwrap();
+        let p=Point::new(317.,191.);
+        b.set_remote_aim(0,Some(p));
+        let mut rec=RoundRecorder::start(&b,78,None,vec![]);
+        let mut expected=vec![b.to_state_bytes()];
+        for t in 0..135 {
+            if t==2 {b.set_remote_aim(0,None);rec.record_mouse_aim(0,0,0.,0.);}
+            if t==5 || t==8 {
+                if t==8 { b.debug_set_weapon(0,WeaponKind::RcMissile);
+                    rec.record_pre_action(ReplayActionKind::SetWeapon{slot:0,weapon_id:5});}
+                b.set_remote_aim(0,Some(p)); rec.record_mouse_aim(0,2,p.x as f32,p.y as f32);
+            }
+            rec.record_tick_inputs(&[0,0]); b.step(&[TankInput::default();2]).unwrap();
+            expected.push(b.to_state_bytes());
+        }
+        let rep=rec.build_replay(1).unwrap();
+        let mut seq=rep.build_battle().unwrap();let(mut inputs,mut hits)=(vec![],vec![]);
+        for i in 0..135 {assert!(rep.step_replay_tick(&mut seq,i,&mut inputs,&mut hits));assert_eq!(seq.to_state_bytes(),expected[i as usize+1]);}
+        let mut player=ReplayPlayer::from_decoded(rep).unwrap();
+        for i in [135,0,1,3,9,120,8,135] {player.seek_to_tick(i); assert_eq!(player.battle().to_state_bytes(),expected[i as usize]);}
+        player.seek_to_tick(120); assert!(player.enter_takeover(0));player.exit_takeover();
+        assert_eq!(player.battle().to_state_bytes(),expected[120]);
     }
 }

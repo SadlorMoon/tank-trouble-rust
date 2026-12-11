@@ -126,6 +126,11 @@ impl MouseController {
         self.mouse_down = true;
     }
 
+    /// DOM pointer events use the aggregate mask during button chords. Never create a
+    /// press for a mouse that entered the canvas with its button already held.
+    pub fn sync_primary_buttons(&mut self, buttons:u16) {
+        if buttons & 1 == 0 {self.on_mouse_up();}
+    }
     pub fn on_mouse_up(&mut self) {
         self.mouse_down = false;
     }
@@ -569,5 +574,17 @@ mod tests {
         assert_eq!(rc_out.input, TankInput::default());
         assert!(rc_out.engine_mouse_aim.is_none());
         assert!(rc_out.engine_remote_aim.is_some());
+    }
+}
+
+#[cfg(test)]
+mod t8_chord {
+    use super::*;
+    #[test] fn primary_release_inside_right_chord_never_sticks_or_invents_a_press() {
+        let mut m=MouseController::default();
+        m.sync_primary_buttons(1);assert!(!m.mouse_down);
+        m.on_mouse_down(144.,130.);m.sync_primary_buttons(3);assert!(m.mouse_down);
+        m.sync_primary_buttons(2);assert!(!m.mouse_down);
+        m.sync_primary_buttons(0);assert!(!m.mouse_down);
     }
 }

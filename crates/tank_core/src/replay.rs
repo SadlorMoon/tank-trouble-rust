@@ -408,6 +408,7 @@ impl TtrepReplay {
         buf.push(self.tank_count);
         match self.fixed_maze {
             Some(m) => {
+                if !MazeOptions::supported_size(m.width, m.height) { return Err(TtrepError::LimitExceeded("maze dimensions")); }
                 buf.push(1);
                 buf.extend_from_slice(&m.width.to_le_bytes());
                 buf.extend_from_slice(&m.height.to_le_bytes());
@@ -515,6 +516,7 @@ impl TtrepReplay {
         let fixed_maze = if has_fixed_maze {
             let width = r.u32()?;
             let height = r.u32()?;
+            if !MazeOptions::supported_size(width, height) { return Err(TtrepError::LimitExceeded("maze dimensions")); }
             let open_dead_ends = r.bool("open_dead_ends")?;
             Some(MazeOptions {
                 width,
@@ -680,6 +682,8 @@ pub struct RoundRecorder {
     tick_actions: Vec<ReplayTickAction>,
     total_ticks: u32,
     round_number: u64,
+    action_bytes: usize,
+    overflow: bool,
     last_aim: [(u8, u32, u32); MAX_TANKS],
 }
 
@@ -706,8 +710,25 @@ impl RoundRecorder {
             tick_actions: Vec::new(),
             total_ticks: 0,
             round_number: battle.round_number(),
-            last_aim: [(0, 0, 0); MAX_TANKS],
+            action_bytes: 0,
+            overflow: false,
+            last_aim: std::array::from_fn(|i| battle.remote_aim(i).map_or((0, 0, 0), |p| (2, (p.x as f32).to_bits(), (p.y as f32).to_bits()))),
         }
+    }
+
+    /// Seal at a tick boundary well before the wire/storage caps (includes free text).
+    pub fn needs_segment(&self) -> bool {
+        self.total_ticks > 0 && (self.action_bytes + self.inputs.len() + self.initial_state.len() >= 1024 * 1024
+            || self.tick_actions.len() >= MAX_TICK_ACTIONS - 64 || self.total_ticks >= MAX_REPLAY_TICKS - 1)
+    }
+    pub fn overflowed(&self) -> bool { self.overflow }
+    fn append_action(&mut self, action: ReplayTickAction) {
+        if self.overflow || self.tick_actions.len() >= MAX_TICK_ACTIONS {
+            self.overflow = true;
+            return;
+        }
+        self.action_bytes += match &action.kind { ReplayActionKind::TeamSay {text,..} => 16 + text.len(), _ => 16 };
+        self.tick_actions.push(action);
     }
 
     pub fn round_number(&self) -> u64 {
@@ -750,7 +771,7 @@ impl RoundRecorder {
             },
             _ => ReplayActionKind::ClearAim { slot: slot as u8 },
         };
-        self.tick_actions.push(ReplayTickAction {
+        self.append_action(ReplayTickAction {
             tick: self.total_ticks,
             kind,
         });
@@ -758,14 +779,17 @@ impl RoundRecorder {
 
     /// The menu has already toggled on the current frame boundary (even if sealed now).
     pub fn record_brawl_mode(&mut self, enabled: bool) {
-        self.tick_actions.push(ReplayTickAction {
+        self.append_action(ReplayTickAction {
             tick: self.total_ticks, kind: ReplayActionKind::SetBrawlMode(enabled),
         });
     }
 
     /// 记录步进前的沙盒/调试动作（绑定到即将推进的 `total_ticks`）。
     pub fn record_pre_action(&mut self, kind: ReplayActionKind) {
-        self.tick_actions.push(ReplayTickAction {
+        if let ReplayActionKind::SetWeapon {slot, ..} | ReplayActionKind::SetEquipment {slot, ..} = &kind {
+            if let Some(key) = self.last_aim.get_mut(usize::from(*slot)) { *key = (u8::MAX,0,0); }
+        }
+        self.append_action(ReplayTickAction {
             tick: self.total_ticks,
             kind,
         });
@@ -775,7 +799,7 @@ impl RoundRecorder {
     pub fn record_team_say(&mut self, slot: usize, text: &str) {
         if slot < usize::from(self.tank_count) {
             if let Some(clean) = sanitize_team_msg(text) {
-                self.tick_actions.push(ReplayTickAction {
+                self.append_action(ReplayTickAction {
                     tick: self.total_ticks,
                     kind: ReplayActionKind::TeamSay {
                         slot: slot as u8,
@@ -788,6 +812,7 @@ impl RoundRecorder {
 
     /// 记录当前帧的压缩 5 键输入并递增已录帧数。
     pub fn record_tick_inputs(&mut self, input_bytes: &[u8]) {
+        if self.overflow || self.total_ticks >= MAX_REPLAY_TICKS { self.overflow=true; return; }
         let count = usize::from(self.tank_count);
         for idx in 0..count {
             let b = input_bytes.get(idx).copied().unwrap_or(0) & 0x1F;
@@ -799,7 +824,7 @@ impl RoundRecorder {
     /// 记录刚刚完成的帧（`total_ticks - 1`）之后的乱斗额外刷箱动作。
     pub fn record_post_brawl_crate(&mut self) {
         if let Some(tick) = self.total_ticks.checked_sub(1) {
-            self.tick_actions.push(ReplayTickAction {
+            self.append_action(ReplayTickAction {
                 tick,
                 kind: ReplayActionKind::BrawlSpawnCrate,
             });
@@ -808,7 +833,7 @@ impl RoundRecorder {
 
     /// 导出当前录制结果为 `.ttrep` v2 回放；若不足 `min_ticks` 帧则返回 `None`。
     pub fn build_replay(&self, min_ticks: u32) -> Option<TtrepReplay> {
-        if self.total_ticks < min_ticks || !(2..=MAX_TANKS as u8).contains(&self.tank_count) {
+        if self.overflow || self.total_ticks < min_ticks || !(2..=MAX_TANKS as u8).contains(&self.tank_count) {
             return None;
         }
         Some(TtrepReplay {
@@ -1097,5 +1122,19 @@ mod tests {
             TtrepReplay::decode(&bad_bytes),
             Err(TtrepError::LimitExceeded("team_say"))
         );
+    }
+}
+
+#[cfg(test)]
+mod t8_capacity {
+    use super::*;
+    #[test] fn bounded_actions_and_early_rollover() {
+        let b=Battle::new_configured_round(2,BattleOptions::default(),None,7,false,false).unwrap();
+        let mut rec=RoundRecorder::start(&b,7,None,vec![]); rec.record_tick_inputs(&[0,0]);
+        rec.action_bytes=1024*1024; assert!(rec.needs_segment());
+        assert!(rec.build_replay(1).is_some());
+        rec.tick_actions.resize(MAX_TICK_ACTIONS,ReplayTickAction{tick:0,kind:ReplayActionKind::SpawnCrate});
+        rec.record_mouse_aim(0,2,10.,10.);rec.record_tick_inputs(&[0,0]);
+        assert!(rec.overflowed());assert_eq!(rec.total_ticks(),1);assert_eq!(rec.tick_actions.len(),MAX_TICK_ACTIONS);
     }
 }

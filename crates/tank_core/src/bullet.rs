@@ -218,7 +218,7 @@ impl Bullet {
             owner: usize::from(r.read_u8()?),
             position: r.read_point()?,
             step: r.read_point()?,
-            ticks_left: r.read_u32()?,
+            ticks_left: r.read_positive_ticks()?,
             deadly_delay: r.read_u32()?,
         })
     }
@@ -314,7 +314,7 @@ impl Bullet {
                 tank.id() != self.owner || !(leaving_muzzle || tank.equipment.protects_owner())
             });
         self.deadly_delay = self.deadly_delay.saturating_sub(1);
-        self.ticks_left -= 1;
+        self.ticks_left = self.ticks_left.saturating_sub(1);
         if !hit && self.ticks_left == 0 {
             events.push(SimEvent::BulletExpired {
                 owner: self.owner,

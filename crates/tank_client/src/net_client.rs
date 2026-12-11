@@ -22,7 +22,7 @@ use tank_core::{
     BRAWL_CRATE_INTERVAL_TICKS,
 };
 use tank_net::{
-    decode_server_msg_ext, decode_state_snapshot_brawl_due, encode_client_input_ext, ClientMsg,
+    decode_server_with_receipt, decode_state_snapshot_brawl_due, encode_client_input_ext, ClientMsg,
     ExpectedSeatSpec, HostAction, LobbySeat, MatchStartInfo, MouseAimInput, NetTeamMsg,
     RoomConfig, SeatRole, ServerMsg, TickFrame, MAX_PLAYERS,
 };
@@ -415,8 +415,8 @@ impl NetClient {
         now_ms: f64,
     ) -> Result<Vec<OnlineStepOutput>, String> {
         let snap_brawl_due = decode_state_snapshot_brawl_due(bytes);
-        let (msg, mouse_aims, team_msgs) =
-            decode_server_msg_ext(bytes).map_err(|e| format!("网络消息解码失败: {e}"))?;
+        let (msg, mouse_aims, team_msgs, own_receipt) =
+            decode_server_with_receipt(bytes).map_err(|e| format!("网络消息解码失败: {e}"))?;
 
         let mut outputs = Vec::new();
         match msg {
@@ -462,7 +462,7 @@ impl NetClient {
             }
             ServerMsg::TickBroadcast(frame) => {
                 if let Some(step_out) =
-                    self.handle_tick_broadcast(frame, &mouse_aims, team_msgs)?
+                    self.handle_tick_broadcast(frame, &mouse_aims, team_msgs, own_receipt)?
                 {
                     outputs.push(step_out);
                 }
@@ -539,18 +539,14 @@ impl NetClient {
         {
             return;
         }
-        let (target_tick, client_checksum, in_team) = {
+        let (target_tick, client_checksum) = {
             let Some(battle) = &self.battle else {
                 return;
             };
             let t = battle.tick();
             let cs = (t > 0 && t % CHECKSUM_REPORT_INTERVAL_TICKS == 0)
                 .then(|| battle.state_checksum());
-            let teamed = self
-                .your_slot
-                .and_then(|s| battle.team_of(usize::from(s)))
-                .is_some();
-            (t, cs, teamed)
+            (t, cs)
         };
         let input_byte = encode_input_byte(input);
 
@@ -559,14 +555,7 @@ impl NetClient {
         });
         let say = if can_send_say {
             let taken = self.pending_say.take();
-            if let Some(ref clean) = taken {
-                self.last_say_sent_tick = Some(target_tick);
-                if in_team {
-                    if let (Some(slot), Some(rec)) = (self.your_slot, self.recorder.as_mut()) {
-                        rec.record_team_say(usize::from(slot), clean);
-                    }
-                }
-            }
+            if taken.is_some() { self.last_say_sent_tick = Some(target_tick); }
             taken
         } else {
             None
@@ -1200,6 +1189,7 @@ impl NetClient {
         frame: TickFrame,
         mouse_aims: &[Option<MouseAimInput>],
         team_msgs: Vec<NetTeamMsg>,
+        own_receipt: Option<NetTeamMsg>,
     ) -> Result<Option<OnlineStepOutput>, String> {
         let Some(battle) = self.battle.as_mut() else {
             return Ok(None);
@@ -1212,9 +1202,9 @@ impl NetClient {
         if frame.tick != current_tick + 1 {
             self.desync_detected = true;
             if self.last_snapshot_req_tick.is_none_or(|last| {
-                current_tick >= last.saturating_add(SNAPSHOT_REQ_COOLDOWN_TICKS)
+                frame.tick >= last.saturating_add(SNAPSHOT_REQ_COOLDOWN_TICKS)
             }) {
-                self.last_snapshot_req_tick = Some(current_tick);
+                self.last_snapshot_req_tick = Some(frame.tick);
                 let req = ClientMsg::RequestSnapshot {
                     from_tick: current_tick,
                 };
@@ -1227,6 +1217,9 @@ impl NetClient {
         let prev_round = battle.round_number();
 
         // 1. Record incoming team messages BEFORE `record_tick_inputs` so replay 0-based tick matches.
+        if let Some(msg) = own_receipt.filter(|m| Some(m.from)==self.your_slot && m.tick==frame.tick) {
+            if let Some(rec) = &mut self.recorder { rec.record_team_say(usize::from(msg.from), &msg.text); }
+        }
         for msg in &team_msgs {
             if let Some(rec) = self.recorder.as_mut() {
                 rec.record_team_say(usize::from(msg.from), &msg.text);
@@ -1334,10 +1327,12 @@ impl NetClient {
             }
         }
 
-        if round_changed {
+        if round_changed || self.recorder.as_ref().is_some_and(RoundRecorder::needs_segment) {
             self.flush_active_recorder(1);
-            self.next_brawl_crate_tick = None;
-            self.last_say_sent_tick = None;
+            if round_changed {
+                self.next_brawl_crate_tick = None;
+                self.last_say_sent_tick = None;
+            }
             if let Some(b) = &self.battle {
                 self.recorder = Some(RoundRecorder::start(
                     b,
@@ -1572,7 +1567,7 @@ fn resolve_room_custom_teams(occupied_seats: &[&LobbySeat]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use tank_core::ReplayActionKind;
-    use tank_net::{decode_client_msg_ext, encode_tick_broadcast_ext};
+    use tank_net::{decode_client_msg_ext};
 
     fn make_seat(
         slot: u8,
@@ -1916,6 +1911,8 @@ mod tests {
         let (_, _, say0) = decode_client_msg_ext(wire0).unwrap();
         assert_eq!(say0.as_deref(), Some("侧翼 包抄 快上"));
 
+        // An outbound message has no authority to alter our local recording.
+        assert!(client.recorder.as_ref().unwrap().build_replay(0).unwrap().team_messages().is_empty());
         // Step ticks 1..=5 with an incoming teammate message on tick 1; verify local cooldown blocks re-say on ticks 0..=4.
         for tick in 1..=5u64 {
             assert!(
@@ -1936,14 +1933,15 @@ mod tests {
             } else {
                 Vec::new()
             };
-            let broadcast = encode_tick_broadcast_ext(
+            let own=NetTeamMsg{from:0,tick,text:"侧翼 包抄 快上".into()};
+            let broadcast = tank_net::encode_tick_broadcast_with_receipt(
                 &TickFrame {
                     tick,
                     inputs: vec![0, 0, 0, 0],
                     server_checksum: None,
                 },
                 &[],
-                &incoming_msgs,
+                &incoming_msgs, (tick==1).then_some(&own),
             );
             let steps = client.on_ws_binary(&broadcast, tick as f64 * 40.0).unwrap();
             assert_eq!(steps.len(), 1);
@@ -1971,6 +1969,8 @@ mod tests {
         let replays = client.drain_completed_replays();
         assert_eq!(replays.len(), 1);
         let decoded = TtrepReplay::decode(&replays[0].bytes).expect("valid .ttrep v2");
+        assert!(decoded.team_messages().contains(&(0,0,"侧翼 包抄 快上")));
+        assert!(!decoded.team_messages().iter().any(|(_,_,s)|*s=="准备集火"));
         assert!(decoded.tick_actions.iter().any(|act| {
             act.tick == 0
                 && act.kind
@@ -1979,6 +1979,21 @@ mod tests {
                         text: "收到，中路掩护".to_string(),
                     }
         }));
+    }
+
+    #[test]
+    fn repeated_forward_gap_retries_without_advancing_client() {
+        let mut client=NetClient::new();
+        let info=MatchStartInfo{seed:7,tank_count:2,fixed_maze:None,
+            options:RoomConfig::default().to_battle_options(),seat_names:vec![],your_slot:Some(0),
+            brawl_mode:false,spread_spawns:false,team_2v2:false};
+        client.on_ws_binary(&ServerMsg::MatchStart(info).encode(),0.).unwrap();
+        let _=client.drain_outbound();
+        for (tick,want) in [(7,true),(8,false),(36,false),(37,true)] {
+            client.on_ws_binary(&ServerMsg::TickBroadcast(TickFrame{tick,inputs:vec![0,0],server_checksum:None}).encode(),0.).unwrap();
+            assert_eq!(client.drain_outbound().len(),usize::from(want));
+            assert_eq!(battle_tick(&client),0);
+        }
     }
 
     fn battle_tick(client: &NetClient) -> u64 {

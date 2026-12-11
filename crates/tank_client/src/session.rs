@@ -330,6 +330,7 @@ pub struct GameSession {
     inputs_scratch: Vec<TankInput>,
     input_bytes_scratch: Vec<u8>,
     recorder: RoundRecorder,
+    replay_overflow_notice: bool,
     replay_seq: u32,
     completed_replays: Vec<std::sync::Arc<[u8]>>,
     recorded_entries: Vec<RecordedLocalReplay>,
@@ -385,6 +386,7 @@ impl GameSession {
             completed_replays: Vec::new(),
             recorded_entries: Vec::new(),
             pending_upload_replays: Vec::new(),
+            replay_overflow_notice:false,
             next_brawl_crate_tick: None,
             round_start_tick,
             accum_ms: 0.0,
@@ -534,6 +536,8 @@ impl GameSession {
     pub fn drain_sound_cues(&mut self) -> Vec<SoundCue> {
         std::mem::take(&mut self.sound_cues)
     }
+
+    pub fn take_replay_overflow(&mut self)->bool {std::mem::take(&mut self.replay_overflow_notice)}
 
     pub fn drain_pending_upload_replays(&mut self) -> Vec<(String, std::sync::Arc<[u8]>)> {
         std::mem::take(&mut self.pending_upload_replays)
@@ -1100,6 +1104,7 @@ impl GameSession {
     }
 
     fn seal_recorder_entry(&mut self, min_ticks: u32) -> Option<RecordedLocalReplay> {
+        if self.recorder.overflowed(){self.replay_overflow_notice=true;}
         let rep = self.recorder.build_replay(min_ticks)?;
         let bytes = rep.encode().ok()?;
         self.replay_seq = self.replay_seq.saturating_add(1);
@@ -1219,6 +1224,11 @@ impl GameSession {
     }
 
     fn step_one_tick(&mut self, viewport: Viewport, touch: Option<&mut TouchController>) {
+        if self.recorder.needs_segment() {
+            self.flush_recorder_if_at_least(1);
+            self.recorder = RoundRecorder::start(&self.battle,self.setup.seed,
+                fixed_maze_for(&self.setup),self.setup.player_names.clone());
+        }
         self.apply_sandbox_and_record();
 
         let prev_snapshot = self.interpolator.current().clone();
