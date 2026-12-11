@@ -32,14 +32,18 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
 
 欢迎来到 **Tank Trouble（坦克动荡 · 纯正 4399 v4.0）官方黑盒 Bot 开发与训练环境**。
 
-本分支仅提供**黑盒无头对战引擎与联机桥接器（`bin/tank_arena.exe`）、零作弊物理推演模拟器（`sdk/sim.wasm`）、机器可读规则表（`docs/rules.json`）、内置原版 Laika 基准对手与三语起步模板**，任何语言（Rust / C++ / Go / Python / RL 等）只要能读写标准输入/输出（UTF-8 JSON-Lines）即可接入本地评测或联机房间对战。
+本分发包仅提供**黑盒无头对战引擎与联机桥接器（`bin/tank_arena.exe`）、零作弊物理推演模拟器（`sdk/sim.wasm`）、机器可读规则表（`docs/rules.json`）、内置原版 Laika 基准对手与三语起步模板**，任何语言（Rust / C++ / Go / Python / RL 等）只要能读写标准输入/输出（UTF-8 JSON-Lines）即可接入本地评测或联机房间对战。
+
+- 平台：本包为 **Windows x64**，在解压后的包根目录运行。Python 模板只需本机安装 Python 3，无需源码或 Cargo。
+- 25 Hz 表示每步 40 ms；Arena / connect 的外部 Bot 回包标准均为 **25 ms**。超时沿用上一帧五键（开局默认松开），不重发队聊；结果中 `thinking_budget.mode` 为 `standard`、`relaxed` 或 `tightened`。正式盲测不传 `--timeout-ms`。
+- `--teams 0,0,1,1`：队伍号按槽位顺序给出，全友伤。每拍 `events` 有 12 种可见事件；可选 `say` 最大 64 字符、间隔至少 5 拍，获准后下一拍仅交给其他队友，`team_msgs` 项为 `{from,tick,text}`。自己的开火锁存可见，对手锁存与撞墙随机侧滑不能由观测唯一恢复；模拟器不预知未来刷箱。字段和其余边界见包内指南。
 
 ---
 
 ## 给 AI 的快速上手
 
 1. **读权威规则与协议字典**：先读 `docs/rules.json`（或运行 `./bin/tank_arena.exe rules --json`）获取精确物理/武器常数，再读 `docs/BOT_SDK_4399.md` 了解 `TickObservation`（含每帧 12 类 `events` 可见事件流与组队 `team_msgs`）、`BotAction`（5 键输入、回显 `round`/`tick`、可选 `say` 队内传话）与 `sdk/sim.wasm` 推演边界。
-2. **选起步模板**：直接复制 `templates/rust/`（独立 Cargo 工程，`< 0.1 ms/tick`）、`templates/python/starter_bot.py` 或 `templates/cpp/starter_bot.cpp`。
+2. **选起步模板**：直接复制 `templates/rust/`（独立 Cargo 工程）、`templates/python/starter_bot.py` 或 `templates/cpp/starter_bot.cpp`。
 3. **跑换边与多版本评测**：用 `tools/weapon_drills.py` 验证全武器开关，用 `tools/eval_4399_bot.py` 对战 `laika` 换边批量评测；也可在 `./bin/tank_arena.exe` 中多次传入 `--bot` 让新旧版本同场换种子对打。
 4. **查遥测与回放**：通过 `--telemetry logs/report.json` 与 `--replay logs/match.ttrep`（或 Bot 自行记录每帧 `events`）定位死因与超时。
 
@@ -58,7 +62,7 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
 │   ├── BOT_SDK_4399.md         # Protocol v1 协议字典（含 events / team_msgs / connect）与 4399 物理手册
 │   └── rules.json              # 权威物理与武器常数（由 tank_arena rules --json 自动导出）
 ├── templates/
-│   ├── rust/                   # 独立 Rust 模板工程（< 0.1 ms/tick，回显 round/tick）
+│   ├── rust/                   # 独立 Rust 模板工程（回显 round/tick）
 │   ├── python/starter_bot.py   # 零依赖 Python 3 起步模板（回显 round/tick）
 │   └── cpp/starter_bot.cpp     # 零依赖 C++17 起步模板
 └── tools/
@@ -105,7 +109,7 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
   --teams 0,1,1 --spread-spawns --maze 10x7 --rounds 3
 ```
 
-### 2. 编译高性能独立 Rust Bot（`< 0.1 ms/tick`）
+### 2. 编译独立 Rust Bot
 ```bash
 cd templates/rust
 cargo build --release
@@ -116,10 +120,10 @@ cd ../..
 ### 3. 运行武器体检与镜像评测
 ```bash
 # 原版武器专项体检
-python tools/weapon_drills.py --bot "python templates/python/starter_bot.py"
+python tools/weapon_drills.py --bot "cmd:python templates/python/starter_bot.py"
 
 # 对战 Laika 自动换边镜像批量评测
-python tools/eval_4399_bot.py --bot "python templates/python/starter_bot.py" --opponent laika --seeds 6
+python tools/eval_4399_bot.py --bot "cmd:python templates/python/starter_bot.py" --opponent laika --seeds 6
 ```
 
 ### 4. 接入联机房间实时对战（`tank_arena connect`）
@@ -561,7 +565,7 @@ def make_standalone_rust_main(example_src: str) -> str:
     )
     src = src.replace(
         "python tools/eval_gauntlet.py --bot \"cmd:target/release/examples/starter_rust_bot.exe\" --seeds 4",
-        "python tools/eval_gauntlet.py --bot \"templates/rust/target/release/my_4399_bot.exe\" --seeds 4",
+        "python tools/eval_4399_bot.py --bot \"cmd:templates/rust/target/release/my_4399_bot.exe\" --seeds 4",
     )
     return src
 
@@ -589,7 +593,7 @@ def audit_no_source_leakage(out_dir: Path) -> None:
         "BEGIN OPENSSH " + "PRIVATE KEY",
     ]
     for f in out_dir.rglob("*"):
-        if not f.is_file() or f.suffix.lower() in (".exe", ".wasm", ".bin", ".png", ".ttrep"):
+        if not f.is_file() or f.parent == out_dir / "bin" or f.suffix.lower() in (".exe", ".wasm", ".bin", ".png", ".ttrep"):
             continue
         txt = f.read_text(encoding="utf-8", errors="ignore")
         for tok in forbidden_tokens:
@@ -606,6 +610,11 @@ PAYLOAD = frozenset({
     "tools/weapon_drills.py", "tools/cricket_tournament.py",
 })
 MANIFEST = "SHA256SUMS"
+LINUX_PAYLOAD = (PAYLOAD - {"bin/tank_arena.exe"}) | {"bin/tank_arena"}
+
+
+def package_payload(directory: Path) -> frozenset[str]:
+    return LINUX_PAYLOAD if (directory / "bin/tank_arena").exists() else PAYLOAD
 
 
 def is_link(path: Path) -> bool:
@@ -638,9 +647,26 @@ def check_tree(directory: Path, expected: frozenset[str]) -> None:
         raise ValueError(f"missing SDK files: {', '.join(sorted(expected - seen))}")
 
 
+def check_binary(directory: Path, payload: frozenset[str]) -> None:
+    # Avoid an ELF named .exe (or PE named tank_arena) passing the hash-only check.
+    windows = payload == PAYLOAD
+    path = directory / ("bin/tank_arena.exe" if windows else "bin/tank_arena")
+    with path.open("rb") as f:
+        header = f.read(64)
+        if windows:
+            if len(header) == 64 and header.startswith(b"MZ"):
+                f.seek(int.from_bytes(header[60:64], "little"))
+                if f.read(6) == b"PE\0\0\x64\x86":
+                    return
+        elif (len(header) == 64 and header.startswith(b"\x7fELF\x02\x01")
+              and header[18:20] == b"\x3e\0"):
+            return
+    raise ValueError("unexpected SDK executable format; expected Windows x64 PE or Linux x64 ELF")
+
+
 def checksums(directory: Path) -> bytes:
     lines = []
-    for name in sorted(PAYLOAD):
+    for name in sorted(package_payload(directory)):
         digest = hashlib.sha256()
         with (directory / name).open("rb") as f:
             for block in iter(lambda: f.read(1024 * 1024), b""):
@@ -650,32 +676,46 @@ def checksums(directory: Path) -> bytes:
 
 
 def verify(directory: Path) -> None:
-    check_tree(directory, PAYLOAD | {MANIFEST})
+    payload = package_payload(directory)
+    check_tree(directory, payload | {MANIFEST})
+    check_binary(directory, payload)
     if (directory / MANIFEST).read_bytes() != checksums(directory):
         raise ValueError("SDK SHA256SUMS mismatch")
 
 
-def assemble(root: Path, out: Path) -> None:
-    arena_exe = root / "target" / "release" / "tank_arena.exe"
+def assemble(root: Path, out: Path, platform: str = "windows", arena: Path | None = None,
+             rules_arena: Path | None = None) -> None:
+    # The public branch stays Windows x64. A Linux x64 pack can be smoke-tested in isolation.
+    if platform not in {"windows", "linux"}:
+        raise ValueError(f"unsupported SDK platform: {platform}")
+    name = "tank_arena.exe" if platform == "windows" else "tank_arena"
+    arena_exe = arena if arena is not None else root / "target" / "release" / name
+    payload = PAYLOAD if platform == "windows" else LINUX_PAYLOAD
+    def platform_text(text: str) -> str:
+        if platform == "linux":
+            for old in ("tank_arena", "my_4399_bot", "my_cpp_bot"):
+                text = text.replace(old + ".exe", old)
+            text = text.replace("**Windows x64**", "**Linux x86-64**")
+        return text
     sim_wasm = root / "sdk" / "sim.wasm"
     sim_client = root / "sdk" / "sim_client.py"
 
     # 1. Binaries & zero-cheat physics simulator (no obsolete tank_viewer.exe)
     (out / "bin").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(arena_exe, out / "bin" / "tank_arena.exe")
+    shutil.copy2(arena_exe, out / "bin" / name)
 
     (out / "sdk").mkdir(parents=True, exist_ok=True)
     shutil.copy2(sim_wasm, out / "sdk" / "sim.wasm")
     shutil.copy2(sim_client, out / "sdk" / "sim_client.py")
 
     # 2. Docs, authoritative rules.json & README
-    (out / "README.md").write_text(SDK_README.strip() + "\n", encoding="utf-8")
+    (out / "README.md").write_text(platform_text(SDK_README.strip()) + "\n", encoding="utf-8")
     (out / ".gitignore").write_text(SDK_GITIGNORE, encoding="utf-8")
     (out / "docs").mkdir(parents=True, exist_ok=True)
     raw_doc = (root / "docs" / "BOT_SDK_4399_指南.md").read_text(encoding="utf-8")
-    (out / "docs" / "BOT_SDK_4399.md").write_text(sanitize_blackbox_doc(raw_doc), encoding="utf-8")
+    (out / "docs" / "BOT_SDK_4399.md").write_text(platform_text(sanitize_blackbox_doc(raw_doc)), encoding="utf-8")
     rules_proc = subprocess.run(
-        [str(arena_exe), "rules", "--json"],
+        [str(rules_arena or (out / "bin" / name)), "rules", "--json"],
         capture_output=True,
         text=True,
         check=True,
@@ -691,10 +731,10 @@ def assemble(root: Path, out: Path) -> None:
     (out / "templates" / "rust" / "Cargo.toml").write_text(RUST_CARGO_TOML, encoding="utf-8")
     (out / "templates" / "rust" / "src" / "protocol.rs").write_text(RUST_PROTOCOL_RS, encoding="utf-8")
     rust_example = (root / "crates" / "tank_arena" / "examples" / "starter_rust_bot.rs").read_text(encoding="utf-8")
-    (out / "templates" / "rust" / "src" / "main.rs").write_text(make_standalone_rust_main(rust_example), encoding="utf-8")
+    (out / "templates" / "rust" / "src" / "main.rs").write_text(platform_text(make_standalone_rust_main(rust_example)), encoding="utf-8")
 
     (out / "templates" / "cpp").mkdir(parents=True, exist_ok=True)
-    (out / "templates" / "cpp" / "starter_bot.cpp").write_text(CPP_STARTER, encoding="utf-8")
+    (out / "templates" / "cpp" / "starter_bot.cpp").write_text(platform_text(CPP_STARTER), encoding="utf-8")
 
     # 4. Evaluation tools (single-Laika benchmark baseline)
     (out / "tools").mkdir(parents=True, exist_ok=True)
@@ -704,7 +744,7 @@ def assemble(root: Path, out: Path) -> None:
         (out / "tools" / tool_name).write_text(cleaned_tool, encoding="utf-8")
 
     # No omissions, extra paths, or stale files can enter the manifest.
-    check_tree(out, PAYLOAD)
+    check_tree(out, payload)
     audit_no_source_leakage(out)
     (out / MANIFEST).write_bytes(checksums(out))
     verify(out)
@@ -717,7 +757,8 @@ def require_empty(out: Path) -> None:
         raise ValueError(f"refusing nonempty or non-directory --out: {out}; use a fresh directory")
 
 
-def publish(root: Path, out: Path) -> None:
+def publish(root: Path, out: Path, platform: str = "windows", arena: Path | None = None,
+            rules_arena: Path | None = None) -> None:
     # A sibling temporary directory keeps the final rename on the same volume.
     # Do not remove, overlay or clean a user's existing files (including .git).
     require_empty(out)
@@ -725,7 +766,7 @@ def publish(root: Path, out: Path) -> None:
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=".sdk-stage-") as tmp:
         stage = Path(tmp) / "package"
         stage.mkdir()
-        assemble(root, stage)
+        assemble(root, stage, platform, arena, rules_arena)
         require_empty(out)
         existed = out.exists()
         if existed:
@@ -742,12 +783,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Assemble/verify a black-box SDK without touching git")
     parser.add_argument("--out", required=True, type=Path, help="New or empty output directory")
     parser.add_argument("--verify", action="store_true", help="Only verify an existing package and SHA256SUMS")
+    parser.add_argument("--platform", choices=("windows", "linux"), default="windows",
+                        help="Payload target; public branch is Windows x64 (default)")
+    parser.add_argument("--arena", type=Path, help="Exact release binary to ship")
+    parser.add_argument("--rules-arena", type=Path, help="Cross packaging only: host release binary built from the same source to export rules")
     args = parser.parse_args()
     try:
         if args.verify:
             verify(args.out)
         else:
-            publish(Path(__file__).resolve().parent.parent, args.out)
+            publish(Path(__file__).resolve().parent.parent, args.out, args.platform, args.arena, args.rules_arena)
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

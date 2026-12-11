@@ -25,6 +25,10 @@ class BlackboxPackageTests(unittest.TestCase):
             path = self.root / name
             path.parent.mkdir(exist_ok=True, parents=True)
             path.write_bytes(b"fixture\n")
+        pe = bytearray(64)
+        pe[:2] = b"MZ"
+        pe[60:64] = (64).to_bytes(4, "little")
+        (self.root / "target/release/tank_arena.exe").write_bytes(pe + b"PE\0\0\x64\x86")
         # The source tree has unrelated unlisted files; do not copy it wholesale.
         (self.root / "leftover.txt").write_bytes(b"not public")
         rules = patch.object(sdk.subprocess, "run",
@@ -42,6 +46,39 @@ class BlackboxPackageTests(unittest.TestCase):
         (self.out / "sdk/sim.wasm").write_bytes(b"corrupt")
         with self.assertRaisesRegex(ValueError, "SHA256SUMS"):
             sdk.verify(self.out)
+
+    def test_linux_package_and_reject_mislabeled_binary(self):
+        binary = self.root / "target/release/tank_arena"
+        elf = bytearray(64)
+        elf[:6] = b"\x7fELF\x02\x01"
+        elf[18:20] = b"\x3e\0"
+        binary.write_bytes(elf)
+        sdk.publish(self.root, self.out, "linux", binary)
+        sdk.verify(self.out)
+        self.assertTrue((self.out / "bin/tank_arena").is_file())
+        self.assertNotIn("bin/tank_arena.exe", (self.out / "README.md").read_text(encoding="utf-8"))
+        with self.assertRaisesRegex(ValueError, "executable format"):
+            sdk.publish(self.root, self.out.parent / "win", arena=binary)
+
+    def test_public_tools_find_only_the_package_and_use_standard_budget(self):
+        from importlib.util import spec_from_file_location, module_from_spec
+        tools = Path(__file__).resolve().parent
+        for name in ("_common.py", "eval_4399_bot.py", "weapon_drills.py", "cricket_tournament.py"):
+            (self.root / "tools/benchmarks" / name).write_bytes((tools / "benchmarks" / name).read_bytes())
+        sdk.publish(self.root, self.out)
+        spec = spec_from_file_location("isolated_sdk_common", self.out / "tools/_common.py")
+        public = module_from_spec(spec)
+        spec.loader.exec_module(public)
+        self.assertEqual(public.repo_root(), self.out)
+        self.assertEqual(public.resolve_arena_cmd(None, public.repo_root()),
+                         [str(self.out / "bin/tank_arena.exe")])
+        import sys
+        for name in ("eval_4399_bot.py", "weapon_drills.py", "cricket_tournament.py"):
+            with subprocess.Popen([sys.executable, "-B", str(self.out / "tools" / name), "--help"],
+                                  cwd=self.out, stdout=subprocess.PIPE, encoding="utf-8") as proc:
+                help_text, _ = proc.communicate()
+                self.assertEqual(proc.returncode, 0)
+            self.assertIn("(default: 25)", " ".join(help_text.split()))
 
     def test_tampered_manifest_and_links_fail(self):
         sdk.publish(self.root, self.out)
