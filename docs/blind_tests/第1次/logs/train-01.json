@@ -1,0 +1,143 @@
+{
+  "tool": "eval_4399_bot",
+  "candidate_spec": "cmd:node bot.js",
+  "candidate_name": "bot",
+  "opponent_spec": "laika",
+  "opponent_name": "Laika",
+  "arena": "C:\\Users\\Cue\\Desktop\\tanktest\\blind_test_1\\bin\\tank_arena.exe",
+  "config": {
+    "seeds": 2,
+    "base_seed": 439900,
+    "max_ticks": 1500,
+    "timeout_ms": 25,
+    "crate_max": 3,
+    "maze": null,
+    "pass_win_rate": 50.0
+  },
+  "elapsed_s": 2.744,
+  "summary": {
+    "total_rounds": 4,
+    "completed_rounds": 4,
+    "errors": 0,
+    "wins": 2,
+    "losses": 2,
+    "draws": 0,
+    "win_rate_pct": 50.0,
+    "side0_wins": 1,
+    "side0_rounds": 2,
+    "side0_win_rate_pct": 50.0,
+    "side1_wins": 1,
+    "side1_rounds": 2,
+    "side1_win_rate_pct": 50.0,
+    "kills": 2,
+    "deaths": 2,
+    "suicides": 0,
+    "kd_ratio": 1.0,
+    "shots_fired": 9,
+    "crates_picked": 0,
+    "timeouts": 0,
+    "avg_latency_ms": 0.69,
+    "max_latency_ms": 11.91,
+    "avg_round_ticks": 158.8,
+    "weapon_kills": {
+      "bullet": 2
+    },
+    "weapon_shots": {
+      "bullet": 9
+    },
+    "pass_threshold_pct": 50.0,
+    "passed": true,
+    "badge": "PASS"
+  },
+  "best_replay": null,
+  "rounds": [
+    {
+      "seed": 439900,
+      "candidate_slot": 0,
+      "ok": true,
+      "error": null,
+      "outcome": "LOSS",
+      "kills": 0,
+      "deaths": 1,
+      "suicides": 0,
+      "shots_fired": 0,
+      "weapon_shots": {},
+      "weapon_kills": {},
+      "crates_picked": 0,
+      "timeouts": 0,
+      "avg_latency_ms": 0.5605915492957746,
+      "max_latency_ms": 11.907,
+      "total_ticks": 142,
+      "excitement_score": -1000000000.0,
+      "elapsed_s": 0.655
+    },
+    {
+      "seed": 439900,
+      "candidate_slot": 1,
+      "ok": true,
+      "error": null,
+      "outcome": "WIN",
+      "kills": 1,
+      "deaths": 0,
+      "suicides": 0,
+      "shots_fired": 4,
+      "weapon_shots": {
+        "bullet": 4
+      },
+      "weapon_kills": {
+        "bullet": 1
+      },
+      "crates_picked": 0,
+      "timeouts": 0,
+      "avg_latency_ms": 0.7322710843373494,
+      "max_latency_ms": 8.47,
+      "total_ticks": 166,
+      "excitement_score": 63.0,
+      "elapsed_s": 0.695
+    },
+    {
+      "seed": 439901,
+      "candidate_slot": 0,
+      "ok": true,
+      "error": null,
+      "outcome": "WIN",
+      "kills": 1,
+      "deaths": 0,
+      "suicides": 0,
+      "shots_fired": 5,
+      "weapon_shots": {
+        "bullet": 5
+      },
+      "weapon_kills": {
+        "bullet": 1
+      },
+      "crates_picked": 0,
+      "timeouts": 0,
+      "avg_latency_ms": 0.8653533333333333,
+      "max_latency_ms": 11.25,
+      "total_ticks": 150,
+      "excitement_score": 65.0,
+      "elapsed_s": 0.699
+    },
+    {
+      "seed": 439901,
+      "candidate_slot": 1,
+      "ok": true,
+      "error": null,
+      "outcome": "LOSS",
+      "kills": 0,
+      "deaths": 1,
+      "suicides": 0,
+      "shots_fired": 0,
+      "weapon_shots": {},
+      "weapon_kills": {},
+      "crates_picked": 0,
+      "timeouts": 0,
+      "avg_latency_ms": 0.614632768361582,
+      "max_latency_ms": 10.639,
+      "total_ticks": 177,
+      "excitement_score": -1000000000.0,
+      "elapsed_s": 0.679
+    }
+  ]
+}
