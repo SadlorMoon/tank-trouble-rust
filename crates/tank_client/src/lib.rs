@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub use tank_core::MatchMode;
 pub mod assets;
 pub mod audio;
 pub mod busy_scene;

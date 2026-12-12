@@ -11,15 +11,7 @@ use tank_core::{
 /// Apply the room's extra post-step brawl attempt before checksumming or observing
 /// the frame. A failed attempt can consume RNG and still requires a snapshot/record.
 pub fn finish_brawl_tick(battle: &mut tank_core::Battle, due: &mut Option<u64>) -> bool {
-    if battle.phase() != tank_core::RoundPhase::Playing || !battle.first_crate_wave_done() {
-        return false;
-    }
-    let tick = battle.tick();
-    let next = tick.saturating_add(tank_core::BRAWL_CRATE_INTERVAL_TICKS);
-    if tick < *due.get_or_insert(next) { return false; }
-    let _ = battle.debug_spawn_crate();
-    *due = Some(next);
-    true
+    battle.finish_legacy_brawl_tick(due)
 }
 
 pub const PROTOCOL_MAGIC: [u8; 2] = *b"TT";
@@ -92,7 +84,10 @@ pub struct RoomConfig {
     pub use_smooth_collision: bool,
     pub crate_max: u8,
     pub crate_interval_mult: f64,
+    /// Legacy additive timer only. New modes are mutually exclusive with it.
     pub brawl_mode: bool,
+    pub mode: tank_core::MatchMode,
+    pub spread_spawns: bool,
     pub large_maze: bool,
     pub team_2v2: bool,
 }
@@ -105,7 +100,9 @@ impl Default for RoomConfig {
             use_smooth_collision: true,
             crate_max: 3,
             crate_interval_mult: 1.0,
+            mode: tank_core::MatchMode::Classic,
             brawl_mode: false,
+            spread_spawns: false,
             large_maze: false,
             team_2v2: false,
         }
@@ -144,7 +141,9 @@ pub struct MatchStartInfo {
     pub options: BattleOptions,
     pub seat_names: Vec<String>,
     pub your_slot: Option<u8>,
+    /// Legacy additive timer only. New modes are mutually exclusive with it.
     pub brawl_mode: bool,
+    pub mode: tank_core::MatchMode,
     pub spread_spawns: bool,
     pub team_2v2: bool,
 }
@@ -233,6 +232,12 @@ pub enum ServerMsg {
     },
 }
 
+fn decode_mode(flags:u8)->Result<tank_core::MatchMode,NetError>{
+    if flags & 0xc0 != 0 || (flags & 1 != 0 && flags & 0x18 != 0) {
+        return Err(NetError::InvalidTag(flags));
+    }
+    tank_core::MatchMode::decode((flags>>3)&3).map_err(|_|NetError::InvalidTag(flags))
+}
 struct Writer {
     buf: Vec<u8>,
 }
@@ -293,7 +298,9 @@ impl Writer {
         self.f64(cfg.crate_interval_mult);
         let flags = u8::from(cfg.brawl_mode)
             | (u8::from(cfg.large_maze) << 1)
-            | (u8::from(cfg.team_2v2) << 2);
+            | (u8::from(cfg.team_2v2) << 2)
+            | ((cfg.mode as u8) << 3) | (u8::from(cfg.spread_spawns)<<5);
+        if flags & 0x38 != 0 {self.buf[2]=2;}
         self.u8(flags);
     }
 
@@ -325,7 +332,7 @@ impl<'a> Reader<'a> {
         if bytes[0..2] != PROTOCOL_MAGIC {
             return Err(NetError::InvalidMagic);
         }
-        if bytes[2] != NET_PROTOCOL_VERSION {
+        if bytes[2] != NET_PROTOCOL_VERSION && bytes[2] != 2 {
             return Err(NetError::UnsupportedVersion(bytes[2]));
         }
         Ok((bytes[3], Self { bytes, pos: 4 }))
@@ -421,7 +428,9 @@ impl<'a> Reader<'a> {
             use_smooth_collision,
             crate_max,
             crate_interval_mult,
+            mode: decode_mode(flags)?,
             brawl_mode: (flags & 1) != 0,
+            spread_spawns: (flags & 32)!=0,
             large_maze: (flags & 2) != 0,
             team_2v2: (flags & 4) != 0,
         })
@@ -704,7 +713,8 @@ impl ServerMsg {
                 w.opt_slot(info.your_slot);
                 let flags = u8::from(info.brawl_mode)
                     | (u8::from(info.spread_spawns) << 1)
-                    | (u8::from(info.team_2v2) << 2);
+                    | (u8::from(info.team_2v2) << 2) | ((info.mode as u8) << 3);
+                if info.mode!=tank_core::MatchMode::Classic {w.buf[2]=2;}
                 w.u8(flags);
                 w.finish()
             }
@@ -795,7 +805,8 @@ impl ServerMsg {
                     options: battle.with_crates(crates),
                     seat_names,
                     your_slot,
-                    brawl_mode: (flags & 1) != 0,
+                    mode: decode_mode(flags)?,
+            brawl_mode: (flags & 1) != 0,
                     spread_spawns: (flags & 2) != 0,
                     team_2v2: (flags & 4) != 0,
                 }))
@@ -1376,7 +1387,7 @@ mod tests {
                 options: RoomConfig::default().to_battle_options(),
                 seat_names: vec!["P1".into(), "P2".into(), "Laika".into()],
                 your_slot: Some(1),
-                brawl_mode: true,
+                mode: tank_core::MatchMode::Classic, brawl_mode: true,
                 spread_spawns: true,
                 team_2v2: false,
             }),

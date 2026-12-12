@@ -34,7 +34,10 @@ ARENA OPTIONS:
   --open-dead-ends            Open dead ends when using --maze
   --crate-max <usize>         Max simultaneous crates, 0..=10 (default: 3)
   --crate-interval <f64>      Crate spawn interval multiplier, 0.05..=2.0 (default: 1.0)
-  --brawl-crates              Enable extra crate spawns every 50 ticks after first wave (matches Brawl mode)
+  --mode classic|brawl|item   Classic (default), fixed 75+50n drops or opening items only
+  --item-mode same|different  Item variant (default: same); nine-item independent rotation
+  --item-pool shield,laser    Targeted drill, unique items only; default full nine\n  --item-seed N --item-index N  Training deck and zero-based draw offset (item only)
+  --brawl-crates              Legacy extra spawns after classic first wave; not --mode brawl
   --timeout-ms <u64>          Per-tick bot reply budget in ms; timeout keeps previous keys (default: {DEFAULT_BOT_TIMEOUT_MS})
   --start-weapon <SLOT>:<W>   Repeatable: bullet|laser|frag|gatling|homing|remote|rc_missile|death_ray|mine
   --start-equip <SLOT>:<E>    Repeatable: shield|el_toro|none
@@ -237,6 +240,10 @@ fn parse_args_from(raw_args: Vec<String>) -> Result<CliCommand, String> {
         bots: Vec::new(),
         ..ArenaConfig::default()
     };
+    let mut requested_mode=None;
+    let mut item_mode=None;
+    let mut crate_flags=false;
+    let mut item_index_given=false;
     let mut maze_dims: Option<(u32, u32)> = None;
     let mut open_dead_ends = false;
     let mut json_stdout = false;
@@ -289,7 +296,28 @@ fn parse_args_from(raw_args: Vec<String>) -> Result<CliCommand, String> {
             "--open-dead-ends" => {
                 open_dead_ends = true;
             }
+            "--mode" => {
+                let value=args.next().ok_or("--mode requires classic|brawl|item")?;
+                if requested_mode.replace(value).is_some(){return Err("duplicate --mode".into());}
+            }
+            "--item-mode" => {
+                let value=args.next().ok_or("--item-mode requires same|different")?;
+                if item_mode.replace(value).is_some(){return Err("duplicate --item-mode".into());}
+            }
+            "--item-pool" => {
+                let raw=args.next().ok_or("missing --item-pool")?;
+                config.item_pool=raw.split(',').map(|s|tank_core::ITEMS.into_iter().find(|item|item.sdk_name()==s.trim()).ok_or_else(||format!("unknown special item: {s}"))).collect::<Result<_,_>>()?;
+                item_index_given=true;
+            }
+            "--item-seed" => {
+                config.item_seed=Some(args.next().ok_or("missing --item-seed")?.parse().map_err(|_|"invalid --item-seed")?);
+            }
+            "--item-index" => {
+                config.item_index=args.next().ok_or("missing --item-index")?.parse().map_err(|_|"invalid --item-index")?;
+                item_index_given=true;
+            }
             "--crate-max" => {
+                crate_flags=true;
                 let val = args
                     .next()
                     .ok_or_else(|| "--crate-max requires a usize value".to_string())?;
@@ -298,6 +326,7 @@ fn parse_args_from(raw_args: Vec<String>) -> Result<CliCommand, String> {
                     .map_err(|_| format!("invalid --crate-max `{val}`"))?;
             }
             "--crate-interval" => {
+                crate_flags=true;
                 let val = args
                     .next()
                     .ok_or_else(|| "--crate-interval requires an f64 value".to_string())?;
@@ -377,6 +406,29 @@ fn parse_args_from(raw_args: Vec<String>) -> Result<CliCommand, String> {
         }
     }
 
+    use tank_core::MatchMode;
+    if requested_mode.is_some() && (config.brawl_crates || config.brawl_shield){
+        return Err("legacy --brawl-crates/--brawl-shield conflicts with --mode".into());
+    }
+    config.mode=match requested_mode.as_deref().unwrap_or("classic") {
+        "classic"=>MatchMode::Classic, "brawl"=>MatchMode::Brawl,
+        "item"=>match item_mode.as_deref().unwrap_or("same") {
+            "same"=>MatchMode::ItemSame,"different"=>MatchMode::ItemDifferent,
+            _=>return Err("--item-mode requires same|different".into())
+        }, _=>return Err("--mode requires classic|brawl|item".into())
+    };
+    if config.mode.item_mode().is_none() && (item_mode.is_some() || config.item_seed.is_some() || item_index_given){
+        return Err("--item-* requires --mode item".into());
+    }
+    if config.mode!=MatchMode::Classic && (crate_flags || config.spawn_crate_at_start){
+        return Err("fixed mode conflicts with --crate-max/--crate-interval/--spawn-crate-at-start".into());
+    }
+    if config.mode!=MatchMode::Classic && (!config.start_equips.is_empty() || !config.start_weapons.is_empty()){
+        return Err("fixed mode conflicts with --start-weapon/--start-equip; use --mode item --item-pool for drills".into());
+    }
+    if config.brawl_crates {
+        eprintln!("legacy --brawl-crates: classic timer plus extra attempts; use --mode brawl for 75 + 50n");
+    }
     if config.bots.is_empty() {
         config.bots = vec![BotSpec::Laika, BotSpec::Laika];
     }
@@ -475,8 +527,10 @@ fn main() {
                 // The full capture has already been written to --telemetry (if requested).
                 let mut report = result.telemetry;
                 report.pre_death_2s.clear();
+                report.round_details.clear();
                 let mut summary = serde_json::to_value(&report).expect("telemetry JSON");
                 summary.as_object_mut().unwrap().remove("pre_death_2s");
+                summary.as_object_mut().unwrap().remove("round_details");
                 match serde_json::to_string(&summary) {
                     Ok(line) => println!("{line}"),
                     Err(err) => {
@@ -486,6 +540,7 @@ fn main() {
                 }
             } else {
                 let t = &result.telemetry;
+                println!("effective_rules: {}", t.effective_rules);
                 println!("{}", ThinkingBudget::new(config.timeout_ms));
                 println!(
                     "tank_arena pure-4399 | seed={} rounds={} ticks={} (avg {:.1}/round) draws={}",

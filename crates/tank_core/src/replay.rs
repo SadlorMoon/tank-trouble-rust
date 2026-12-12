@@ -103,6 +103,7 @@ pub enum ReplayActionKind {
     /// Actual local brawl switch. Large fixed-maze / 4+ games retain spread spawns when off.
     /// Extra crate attempts are separate explicit post-step events.
     SetBrawlMode(bool),
+    QueueMode { mode: crate::MatchMode, seed: u64 },
     /// Already run on arrival at this boundary; unlike legacy tag 3 this can occur at T.
     BoundaryCrate,
     /// Exact equipment call. Legacy tag 5 also forced a loadout reset.
@@ -182,7 +183,7 @@ impl ReplayActionIndex {
         // Frames are [0, T), but a menu toggle is already applied on the reached
         // boundary [0, T]. Old unexecuted pre-step actions at T must stay unexecuted.
         let in_range = |a: &ReplayTickAction| a.tick < replay.total_ticks
-            || (a.tick == replay.total_ticks && matches!(a.kind, ReplayActionKind::SetBrawlMode(_) | ReplayActionKind::BoundaryCrate));
+            || (a.tick == replay.total_ticks && matches!(a.kind, ReplayActionKind::SetBrawlMode(_) | ReplayActionKind::QueueMode { .. } | ReplayActionKind::BoundaryCrate));
         let mut offsets = vec![0u32; replay.total_ticks as usize + 2];
         for a in &replay.tick_actions {
             if in_range(a) { offsets[a.tick as usize + 1] += 1; }
@@ -238,6 +239,7 @@ impl TtrepReplay {
     fn apply_reached_boundary<'a>(&self, battle: &mut Battle, actions: impl Iterator<Item = &'a ReplayTickAction>) {
         for a in actions {
             match a.kind {
+                ReplayActionKind::QueueMode { mode, seed } => battle.queue_mode(mode,seed),
                 ReplayActionKind::SetBrawlMode(on) => {
                     battle.set_spread_spawns(on || self.fixed_maze.is_some() || self.tank_count >= 4);
                 }
@@ -276,7 +278,7 @@ impl TtrepReplay {
                     battle.set_remote_aim(s, Some(p));
                 }
                 // Tag 8 was already applied on arrival at this boundary.
-                ReplayActionKind::SetBrawlMode(_) | ReplayActionKind::BoundaryCrate => {}
+                ReplayActionKind::SetBrawlMode(_) | ReplayActionKind::QueueMode { .. } | ReplayActionKind::BoundaryCrate => {}
                 ReplayActionKind::SpawnCrate => {
                     let _ = battle.debug_spawn_crate();
                 }
@@ -495,6 +497,9 @@ impl TtrepReplay {
                     }
                     ReplayActionKind::BoundaryCrate => buf.push(9),
                     ReplayActionKind::ApplyEquipment { slot, equip_id } => buf.extend_from_slice(&[10, *slot, *equip_id]),
+                    ReplayActionKind::QueueMode { mode, seed } => {
+                        buf.extend_from_slice(&[11, *mode as u8]); buf.extend_from_slice(&seed.to_le_bytes());
+                    }
                     ReplayActionKind::SetBrawlMode(enabled) => buf.extend_from_slice(&[8, u8::from(*enabled)]),
                     ReplayActionKind::BrawlSpawnCrate => {
                         buf.push(6);
@@ -609,6 +614,10 @@ impl TtrepReplay {
                         equip_id: r.u8()?,
                     },
                     6 => ReplayActionKind::BrawlSpawnCrate,
+                    11 => {
+                        let code=r.u8()?;
+                        ReplayActionKind::QueueMode {mode:crate::MatchMode::decode(code).map_err(|_|TtrepError::InvalidFlag("mode",code))?, seed:r.u64()?}
+                    }
                     8 => ReplayActionKind::SetBrawlMode(r.bool("brawl_mode")?),
                     9 => ReplayActionKind::BoundaryCrate,
                     10 => ReplayActionKind::ApplyEquipment { slot: r.u8()?, equip_id: r.u8()? },
@@ -796,6 +805,10 @@ impl RoundRecorder {
     }
 
     /// The menu has already toggled on the current frame boundary (even if sealed now).
+    pub fn record_next_mode(&mut self, mode: crate::MatchMode, seed:u64) {
+        self.append_action(ReplayTickAction {tick:self.total_ticks,kind:ReplayActionKind::QueueMode{mode,seed}});
+    }
+
     pub fn record_brawl_mode(&mut self, enabled: bool) {
         self.append_action(ReplayTickAction {
             tick: self.total_ticks, kind: ReplayActionKind::SetBrawlMode(enabled),

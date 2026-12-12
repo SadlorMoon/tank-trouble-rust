@@ -9,6 +9,7 @@ for line in sys.stdin:
     obs = json.loads(line)
     if obs.get("type") == "end":
         break
+    # mode defaults to classic; item_mode and opening_items are optional, never future draws.
     me = obs.get("me") or {}
     my_id, my_team = int(obs.get("my_id", 0)), me.get("team")
     enemies = [t for t in (obs.get("tanks") or []) if t.get("alive") and int(t.get("id", -1)) != my_id and (my_team is None or t.get("team") != my_team)]

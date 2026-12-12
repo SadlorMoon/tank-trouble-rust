@@ -189,12 +189,14 @@ pub enum SimEvent {
         position: Point,
     },
     CrateSpawned {
+        reward: crate::CrateReward,
         position: Point,
     },
     CrateLanded {
         position: Point,
     },
     CratePicked {
+        reward: crate::CrateReward,
         picker: TankId,
         position: Point,
     },
@@ -217,7 +219,7 @@ pub enum SimEvent {
 }
 
 #[derive(Clone, Debug, Default)]
-struct TransientEvents(Vec<SimEvent>);
+struct TransientEvents(Vec<SimEvent>, Option<crate::DropAttempt>);
 
 impl PartialEq for TransientEvents {
     fn eq(&self, _other: &Self) -> bool {
@@ -260,6 +262,7 @@ pub struct Battle {
     team_2v2: bool,
     custom_teams: Option<[u8; MAX_TANKS]>,
     rng: SplitMix64,
+    pub(crate) mode_state: Option<crate::mode::ModeState>,
     tanks: Vec<Tank>,
     bullets: Vec<Bullet>,
     skid_particles: Vec<SkidParticle>,
@@ -286,6 +289,7 @@ impl Battle {
             team_2v2,
             custom_teams,
             rng,
+            mode_state,
             tanks,
             bullets,
             skid_particles,
@@ -327,7 +331,8 @@ impl Battle {
         special.encode_state(&mut w);
         let flags = u8::from(*spread_spawns)
             | (u8::from(*team_2v2) << 1)
-            | (u8::from(custom_teams.is_some()) << 4);
+            | (u8::from(custom_teams.is_some()) << 4)
+            | (u8::from(mode_state.is_some()) << 5);
         if flags != 0 {
             w.write_u8(flags);
             if let Some(teams) = custom_teams {
@@ -336,6 +341,7 @@ impl Battle {
                 }
             }
         }
+        if let Some(mode) = mode_state { mode.encode(&mut w); }
         w.into_bytes()
     }
 
@@ -398,6 +404,7 @@ impl Battle {
         }
         let crates = CrateSystem::decode_state(&mut r, &maze)?;
         let special = SpecialWeapons::decode_state(&mut r, tank_count)?;
+        let mut mode_state = None;
         let mut custom_teams: Option<[u8; MAX_TANKS]> = None;
         let (spread_spawns, team_2v2) = if r.remaining() >= 1 {
             let flags = r.read_u8()?;
@@ -416,6 +423,7 @@ impl Battle {
                 }
                 custom_teams = Some(arr);
             }
+            if flags & 32 != 0 { mode_state = Some(crate::mode::ModeState::decode(&mut r, tank_count, tick)?); }
             (spread, team)
         } else {
             (false, false)
@@ -435,6 +443,7 @@ impl Battle {
             team_2v2,
             custom_teams,
             rng,
+            mode_state,
             tanks,
             bullets,
             skid_particles,
@@ -471,6 +480,7 @@ impl Battle {
             spread_spawns: false,
             team_2v2: team_2v2 && tanks.len() == 4,
             custom_teams,
+            mode_state: None,
             rng: SplitMix64::new(0x51A0_0000_0000_0001),
             tanks,
             bullets,
@@ -572,6 +582,7 @@ impl Battle {
             team_2v2: false,
             custom_teams: None,
             rng,
+            mode_state: None,
             tanks,
             bullets: Vec::new(),
             skid_particles: Vec::new(),
@@ -836,15 +847,19 @@ impl Battle {
         )?;
         let tanks = Self::spawn_tanks(&maze, &spawns)?;
         self.special = SpecialWeapons::new(tanks.len());
+        let prev = self.mode_state.take();
+        if let Some(m)=&prev {self.crates.set_settings(m.classic);}
         self.crates.reset_round(&maze, &tanks, &mut rng);
         self.maze = maze;
         self.tanks = tanks;
         self.bullets.clear();
         self.skid_particles.clear();
         self.last_events.0.clear();
+        self.last_events.1=None;
         self.phase = Self::initial_phase(self.tanks.len());
         self.round_number += 1;
         self.rng = rng;
+        if let Some(m) = prev {self.deal_round(m.next,m.seed,if m.active==m.next {m.index.wrapping_add(1)} else {0},if m.active==m.next {&m.pool} else {&crate::ITEMS});}
         Ok(())
     }
 
@@ -913,6 +928,8 @@ impl Battle {
             None
         }
     }
+
+    pub fn last_drop_attempt(&self) -> Option<crate::DropAttempt> { self.last_events.1 }
 
     pub const fn tick(&self) -> u64 {
         self.tick
@@ -1084,11 +1101,22 @@ impl Battle {
             tank.toro_visuals.wall_crash = false;
         }
         self.last_events.0.clear();
+        self.last_events.1=None;
         if !self.phase.frozen() {
             self.step_simulation_into(inputs, hits);
         }
+        let prior_round = self.round_number;
         self.advance_phase(!hits.is_empty())?;
         self.tick += 1;
+        if prior_round == self.round_number && self.phase == RoundPhase::Playing {
+            if let Some(m) = self.mode_state.as_mut().filter(|m|m.active == crate::MatchMode::Brawl) {
+                m.elapsed += 1;
+                let first = crate::BRAWL_FIRST_TICK;
+                if m.elapsed >= first && (m.elapsed-first) % crate::BRAWL_CRATE_INTERVAL_TICKS == 0 {
+                    self.last_events.1=Some(self.crates.brawl_attempt(m.elapsed == first, &self.maze, &self.tanks, &mut m.rng, &mut self.last_events.0));
+                }
+            }
+        }
         Ok(self.tick)
     }
 
@@ -1328,6 +1356,7 @@ impl Battle {
             let alive = tank.is_alive();
             tank.equipment.finish_tick(alive);
         }
+        if self.mode() != crate::MatchMode::Classic {return;}
         self.crates.advance_spawn_timer(
             &self.maze,
             &self.tanks,
@@ -2639,5 +2668,36 @@ mod tests {
             mine_kill,
             "mine fragment kill after TTST snapshot round-trip must still be attributed to KillWeapon::Mine"
         );
+    }
+}
+
+#[cfg(test)]
+mod mode_clock_tests {
+    use super::*;
+    #[test]
+    fn t12_death_precedes_first_drop_and_transition_resets_clock() {
+        for n in [2,5] {
+            let mut b=Battle::new_configured_round(n,BattleOptions::default(),None,4399,false,false).unwrap();
+            b.start_mode(crate::MatchMode::Brawl,4399,0);
+            let idle=vec![TankInput::default();n];
+            for _ in 0..74 {b.step(&idle).unwrap();}
+            let target=b.tanks[1].pose().position;
+            b.bullets.push(Bullet::from_sim(0,target,Point::new(0.,0.),100));
+            let report=b.step(&idle).unwrap();
+            assert_eq!(report.hits[0].victim,1);
+            if n==2 {
+                assert!(matches!(b.phase(),RoundPhase::Aftermath{..}));
+                while b.round_number()==1 {
+                    assert!(b.snapshot().crates().is_empty());assert_eq!(b.last_drop_attempt(),None);
+                    b.step(&idle).unwrap();
+                }
+                assert_eq!(b.brawl_elapsed(),Some(0));
+                for _ in 0..74 {b.step(&idle).unwrap();assert_eq!(b.last_drop_attempt(),None);}
+                b.step(&idle).unwrap();assert_eq!(b.last_drop_attempt(),Some(crate::DropAttempt::Placed(1)));
+            } else {
+                assert_eq!(b.crate_settings().max_crates(),5);
+                assert_eq!(b.last_drop_attempt(),Some(crate::DropAttempt::Placed(2)));
+            }
+        }
     }
 }

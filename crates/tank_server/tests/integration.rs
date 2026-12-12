@@ -164,7 +164,7 @@ async fn two_clients_plus_laika_deterministic_checksum_sync() {
             use_smooth_collision: true,
             crate_max: 99,
             crate_interval_mult: 1.0,
-            brawl_mode: false,
+            spread_spawns: false, mode: tank_core::MatchMode::Classic, brawl_mode: false,
             large_maze: false,
             team_2v2: false,
         })))
@@ -1067,7 +1067,7 @@ async fn unified_single_port_serves_http_and_ws_with_online_modes() {
             use_smooth_collision: true,
             crate_max: 3,
             crate_interval_mult: 1.0,
-            brawl_mode: true,
+            spread_spawns: false, mode: tank_core::MatchMode::Classic, brawl_mode: true,
             large_maze: true,
             team_2v2: true,
         })))

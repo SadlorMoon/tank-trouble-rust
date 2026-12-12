@@ -473,6 +473,7 @@ impl ActiveMatch {
             options: self.options,
             seat_names: self.seat_names.clone(),
             your_slot,
+            mode: self.battle.mode(),
             brawl_mode: self.brawl_mode,
             spread_spawns: self.spread_spawns,
             team_2v2: self.team_2v2,
@@ -1128,7 +1129,20 @@ impl Room {
     fn handle_host_action(&mut self, host_id: u32, action: HostAction) {
         match action {
             HostAction::SetConfig(raw_cfg) => {
-                if self.active_match.is_some() {
+                if let Some(active)=self.active_match.as_mut() {
+                    // Everything except the mode remains locked. Old additive-timer rooms
+                    // must be restarted before opting in to the new rules.
+                    let mut next=self.config;
+                    next.mode=raw_cfg.mode;
+                    if !active.brawl_mode && next==raw_cfg && next.mode != self.config.mode {
+                        active.battle.queue_mode(next.mode,active.seed);
+                        active.recorder.record_next_mode(next.mode,active.seed);
+                        let snapshot=active.encode_snapshot_frame();
+                        self.config=next;
+                        self.broadcast_lobby_update(None);
+                        self.broadcast_frame(snapshot);
+                        return;
+                    }
                     self.send_to(
                         host_id,
                         &ServerMsg::Error {
@@ -1169,6 +1183,8 @@ impl Room {
                     use_smooth_collision: raw_cfg.use_smooth_collision,
                     crate_max,
                     crate_interval_mult: sanitized_crate.spawn_interval_multiplier(),
+                    mode: raw_cfg.mode,
+                    spread_spawns: raw_cfg.spread_spawns,
                     brawl_mode: raw_cfg.brawl_mode,
                     large_maze: raw_cfg.large_maze,
                     team_2v2: raw_cfg.team_2v2,
@@ -1466,7 +1482,7 @@ impl Room {
                     failed.push(cid);
                 }
             }
-            if active.brawl_mode || active.battle.custom_teams().is_some() {
+            if active.brawl_mode || active.battle.mode()!=tank_core::MatchMode::Classic || active.battle.custom_teams().is_some() {
                 Some(active.encode_snapshot_frame())
             } else {
                 None
@@ -1599,7 +1615,7 @@ impl Room {
             height: 7,
             open_dead_ends: false,
         });
-        let spread_spawns = use_large_maze;
+        let spread_spawns = self.config.spread_spawns || use_large_maze;
         let has_explicit_teams = self.seats[..tank_count].iter().any(|s| s.team.is_some());
         let resolved_custom_teams: Option<Vec<u8>> = if has_explicit_teams {
             let mut used = [false; 256];
@@ -1683,9 +1699,7 @@ impl Room {
             }
         }
 
-        if brawl_mode {
-            // 第一波严格等待原版 4399 计时器触发公平等距刷箱，开局不提前发道具或刷箱。
-        }
+        battle.start_mode(self.config.mode,actual_seed,0);
 
         let snapshot = battle.snapshot();
         let initial_checksum = battle.state_checksum();
@@ -3174,5 +3188,46 @@ mod tests {
             }
         }
         assert!(saw_periodic_due, "brawl crate spawn snapshot must carry next due tick");
+    }
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+    #[tokio::test(flavor = "current_thread")]
+    async fn t12_room_and_reconnect_snapshot_keep_active_and_pending_modes() {
+        use tank_core::MatchMode;
+        for mode in [MatchMode::Classic,MatchMode::Brawl,MatchMode::ItemSame,MatchMode::ItemDifferent] {
+            let mut room=Room::new("modes".into(),25);
+            let (a,mut ar)=mpsc::channel(256);let (b,mut br)=mpsc::channel(256);
+            room.handle_join(1,"a".into(),SeatRole::Human,None,101,a);
+            room.handle_join(2,"b".into(),SeatRole::Human,None,102,b);
+            let cfg=RoomConfig{mode,..RoomConfig::default()};
+            room.handle_host_action(1,HostAction::SetConfig(cfg));
+            room.start_match_inner(Some(4399)).unwrap();
+            let mut control=Battle::new_configured_round(2,cfg.to_battle_options(),None,4399,false,false).unwrap();
+            control.start_mode(mode,4399,0);
+            for tick in 1..=126 {
+                assert!(room.step_tick().await);control.step(&[TankInput::default();2]).unwrap();
+                let m=room.active_match.as_ref().unwrap();
+                assert_eq!(m.battle.to_state_bytes(),control.to_state_bytes(),"tick {tick}");
+                assert_eq!(m.battle.last_events(),control.last_events());
+                assert_eq!(m.next_brawl_crate_tick,None);
+                while ar.try_recv().is_ok(){}while br.try_recv().is_ok(){}
+                if tick==74{
+                    room.handle_host_action(1,HostAction::SetConfig(RoomConfig{mode:mode.next(),..cfg}));
+                    control.queue_mode(mode.next(),4399);
+                    let m=room.active_match.as_ref().unwrap();
+                    assert_eq!(m.match_start_info(Some(0)).mode,mode);
+                    assert_eq!(room.config.mode,mode.next());
+                    assert_eq!(m.battle.next_mode(),mode.next());
+                    let recovered=Battle::from_state_bytes(&m.battle.to_state_bytes()).unwrap();
+                    assert_eq!(recovered.to_state_bytes(),control.to_state_bytes());
+                }
+            }
+            room.handle_host_action(1,HostAction::RestartRound);
+            control.restart_round().unwrap();
+            assert_eq!(room.active_match.as_ref().unwrap().battle.to_state_bytes(),control.to_state_bytes());
+        }
     }
 }

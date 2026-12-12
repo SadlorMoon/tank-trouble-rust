@@ -395,7 +395,7 @@ pub fn build_visible_events(
                     })
                 }
             }
-            SimEvent::CrateSpawned { position } => Some(SimEventObs::CrateSpawned {
+            SimEvent::CrateSpawned { position, .. } => Some(SimEventObs::CrateSpawned {
                 x: position.x,
                 y: position.y,
             }),
@@ -403,7 +403,7 @@ pub fn build_visible_events(
                 x: position.x,
                 y: position.y,
             }),
-            SimEvent::CratePicked { picker, position } => Some(SimEventObs::CratePicked {
+            SimEvent::CratePicked { picker, position, .. } => Some(SimEventObs::CratePicked {
                 picker,
                 x: position.x,
                 y: position.y,
@@ -436,8 +436,18 @@ pub fn build_visible_events(
         .collect()
 }
 
+fn classic_mode() -> String { "classic".into() }
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TickObservation {
+    #[serde(default = "classic_mode")]
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brawl_elapsed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opening_items: Vec<String>,
     pub protocol: u32,
     #[serde(rename = "type")]
     pub msg_type: String,
@@ -946,6 +956,10 @@ pub fn build_tick_observation_with_team_msgs(
         .collect();
 
     TickObservation {
+        mode:battle.mode().name().into(),
+        item_mode:battle.mode().item_mode().map(str::to_owned),
+        brawl_elapsed:battle.brawl_elapsed(),
+        opening_items:battle.opening_items().iter().map(|v|v.sdk_name().into()).collect(),
         protocol: SDK_PROTOCOL_VERSION,
         msg_type: "tick".to_string(),
         tick: visible.tick(),

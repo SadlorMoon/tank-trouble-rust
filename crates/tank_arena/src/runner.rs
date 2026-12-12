@@ -125,6 +125,10 @@ pub struct ArenaConfig {
     pub timeout_ms: u64,
     pub start_weapons: Vec<(TankId, WeaponKind)>,
     pub start_equips: Vec<(TankId, Option<EquipmentKind>)>,
+    pub mode: tank_core::MatchMode,
+    pub item_seed: Option<u64>,
+    pub item_index: u64,
+    pub item_pool: Vec<tank_core::CrateReward>,
     pub brawl_crates: bool,
     pub brawl_shield: bool,
     pub spread_spawns: bool,
@@ -151,6 +155,10 @@ impl Default for ArenaConfig {
             timeout_ms: crate::DEFAULT_BOT_TIMEOUT_MS,
             start_weapons: Vec::new(),
             start_equips: Vec::new(),
+            mode: tank_core::MatchMode::Classic,
+            item_seed: None,
+            item_index: 0,
+            item_pool:tank_core::ITEMS.to_vec(),
             brawl_crates: false,
             brawl_shield: false,
             spread_spawns: false,
@@ -229,6 +237,10 @@ pub struct SlotTelemetry {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TelemetryReport {
+    #[serde(default)]
+    pub effective_rules: serde_json::Value,
+    #[serde(default)]
+    pub round_details: Vec<crate::evidence::RoundEvidence>,
     /// Absent in older reports: do not silently label historical 100ms runs standard.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_budget: Option<crate::ThinkingBudget>,
@@ -488,6 +500,9 @@ fn write_json_file(path: &Path, report: &TelemetryReport) -> Result<(), String> 
 /// Runs a complete headless Pure-4399 match across `config.rounds` rounds,
 /// collects telemetry + 2s pre-death captures, and optionally saves `.ttrep` and JSON telemetry.
 pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
+    if config.mode!=tank_core::MatchMode::Classic && (config.brawl_crates || config.brawl_shield || config.spawn_crate_at_start){
+        return Err("conflicting legacy/new crate rules".into());
+    }
     let tank_count = config.bots.len();
     if !(2..=MAX_PLAYABLE_TANKS).contains(&tank_count) {
         return Err(format!(
@@ -568,6 +583,7 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
 
     let mut match_scores = vec![0u64; tank_count];
     let mut draws = 0u64;
+    let mut round_details=Vec::new();
     let mut total_ticks = 0u64;
     let mut pre_death_2s: Vec<DeathCapture> = Vec::new();
 
@@ -596,7 +612,13 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
             )
         }
         .map_err(|e| format!("failed to build round {round_number}: {e}"))?;
-        // Pure 4399 Brawl mode uses original shield physics (no grace override).
+        // The map and starting physics always follow the same construction as classic.
+        let draw = config.item_index.wrapping_add(round_idx as u64);
+        if config.mode.item_mode().is_some() {
+            battle.start_item_drill(config.mode, config.item_seed.unwrap_or(config.seed), draw,&config.item_pool)?;
+        } else {
+            battle.start_mode(config.mode, round_seed, 0);
+        }
         let _ = config.brawl_shield;
         if let Some(teams) = &config.teams {
             battle.set_custom_teams(teams)?;
@@ -631,6 +653,7 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
         let mut hits = Vec::new();
         let mut next_brawl_crate_tick: Option<u64> = None;
 
+        let mut evidence=crate::evidence::RoundEvidence::new(&battle,round_number,round_seed);
         let mut full_snap = battle.snapshot();
 
         for _ in 0..config.max_ticks {
@@ -710,27 +733,13 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
             let new_tick = battle
                 .step_into(&inputs, &mut hits)
                 .map_err(|e| format!("battle step failed on round {round_number}: {e}"))?;
-            if config.brawl_crates
-                && battle.phase() == RoundPhase::Playing
-                && battle.first_crate_wave_done()
-            {
-                match next_brawl_crate_tick {
-                    None => {
-                        next_brawl_crate_tick =
-                            Some(new_tick.saturating_add(tank_core::BRAWL_CRATE_INTERVAL_TICKS));
-                    }
-                    Some(due) if new_tick >= due => {
-                        let _ = battle.debug_spawn_crate();
-                        recorder.record_post_brawl_crate();
-                        next_brawl_crate_tick =
-                            Some(new_tick.saturating_add(tank_core::BRAWL_CRATE_INTERVAL_TICKS));
-                    }
-                    Some(_) => {}
-                }
+            if config.brawl_crates && battle.finish_legacy_brawl_tick(&mut next_brawl_crate_tick) {
+                recorder.record_post_brawl_crate();
             }
             total_ticks = total_ticks.saturating_add(1);
 
             let after_snap = battle.snapshot();
+            evidence.observe(&battle);
 
             round_action_score += count_events(&mut per_slot, battle.last_events());
 
@@ -784,6 +793,8 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
 
         // Tallies from battle.scores() (awarded upon Aftermath -> Frozen).
         let round_scores = battle.scores();
+        evidence.finish(&battle);
+        round_details.push(evidence);
         let any_winner = round_scores.iter().any(|&s| s > 0);
         if any_winner {
             for (slot, &s) in round_scores.iter().enumerate() {
@@ -832,6 +843,21 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
     let (_, replay_round, replay) = best_replay.expect("rounds >= 1 guarantees a replay");
 
     let telemetry = TelemetryReport {
+        effective_rules: serde_json::json!({
+            "version":tank_core::MODE_VERSION,"mode":config.mode.name(),"item_mode":config.mode.item_mode(),
+            "crate_max":config.mode.cap(tank_count,options.crates).max_crates(),
+            "classic_timer":config.mode==tank_core::MatchMode::Classic,
+            "legacy_extra":config.brawl_crates,
+            "first_tick":(config.mode==tank_core::MatchMode::Brawl).then_some(tank_core::BRAWL_FIRST_TICK),
+            "interval":(config.mode==tank_core::MatchMode::Brawl || config.brawl_crates).then_some(tank_core::BRAWL_CRATE_INTERVAL_TICKS),
+            "classic_multiplier":(config.mode==tank_core::MatchMode::Classic).then_some(options.crates.spawn_interval_multiplier()),
+            "spread_spawns":config.spread_spawns, "teams":config.teams,
+            "item_seed":config.mode.item_mode().map(|_|config.item_seed.unwrap_or(config.seed)),
+            "item_index":config.mode.item_mode().map(|_|config.item_index),
+            "pool":config.mode.item_mode().map(|_|config.item_pool.iter().map(|v|v.sdk_name()).collect::<Vec<_>>()),
+            "training_override":config.item_pool!=tank_core::ITEMS || !config.start_equips.is_empty() || !config.start_weapons.is_empty()
+        }),
+        round_details,
         thinking_budget: Some(budget),
         seed: config.seed,
         rounds: config.rounds,

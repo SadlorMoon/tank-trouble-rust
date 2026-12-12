@@ -4,6 +4,7 @@
 #[cfg(feature = "game-bots")]
 pub mod builtin_bots;
 pub mod connect;
+pub mod evidence;
 pub mod protocol;
 pub mod runner;
 pub mod subprocess_bot;

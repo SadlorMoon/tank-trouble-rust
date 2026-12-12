@@ -8,7 +8,7 @@ use tank_ai::{LaikaBot, LaikaStatus, WorldThreats};
 use tank_core::{
     encode_input, Battle, BattleSettings, CrateSettings, EquipmentKind, Hit, MazeOptions,
     RenderSnapshot, ReplayActionKind, RoundPhase, RoundRecorder, TankInput, WeaponKind,
-    BRAWL_CRATE_INTERVAL_TICKS, MAX_PLAYABLE_TANKS,
+    MAX_PLAYABLE_TANKS,
 };
 
 use crate::audio::{SoundCue, SoundTracker};
@@ -151,7 +151,9 @@ pub struct MatchSetup {
     /// When all entries are `None`, `custom_teams` is NOT set on `Battle` (pure FFA even at 6 tanks).
     /// When at least one entry is `Some(t)`, every `None` slot receives a unique non-conflicting team ID.
     pub teams: Vec<Option<u8>>,
+    /// Old additive timer only; true exclusively for old tag-8 compatibility.
     pub brawl: bool,
+    pub mode: tank_core::MatchMode,
     pub large_maze: bool,
     pub max_bullets: usize,
     pub crate_max: usize,
@@ -196,7 +198,8 @@ impl MatchSetup {
             slots,
             player_names,
             teams: vec![None; count],
-            brawl,
+            mode: if brawl {tank_core::MatchMode::Brawl} else {tank_core::MatchMode::Classic},
+            brawl:false,
             large_maze,
             max_bullets: max_bullets.clamp(1, 10),
             crate_max: 3,
@@ -693,9 +696,18 @@ impl GameSession {
     }
 
     pub fn brawl_enabled(&self) -> bool {
-        self.setup.brawl
+        self.setup.brawl || self.battle.next_mode()==tank_core::MatchMode::Brawl
     }
 
+    pub fn queue_mode(&mut self, mode:tank_core::MatchMode) {
+        if self.battle.next_mode()!=mode {
+            self.setup.mode=mode;
+            self.battle.queue_mode(mode,self.setup.seed);
+            self.recorder.record_next_mode(mode,self.setup.seed);
+        }
+    }
+
+    /// Pre-T12 tag-8 replay compatibility. Interactive controls use queue_mode only.
     pub fn toggle_brawl(&mut self) -> bool {
         self.setup.brawl = !self.setup.brawl;
         let count = self.battle.tanks().len();
@@ -1333,27 +1345,11 @@ impl GameSession {
             self.bots = build_bots_for_round(&self.setup, &self.battle);
             self.next_brawl_crate_tick = None;
             self.round_start_tick = self.battle.tick();
-        } else if self.setup.brawl
-            && self.battle.phase() == RoundPhase::Playing
-            && self.battle.first_crate_wave_done()
-        {
-            let cur_tick = self.battle.tick();
-            match self.next_brawl_crate_tick {
-                None => {
-                    self.next_brawl_crate_tick =
-                        Some(cur_tick.saturating_add(BRAWL_CRATE_INTERVAL_TICKS));
-                }
-                Some(due) if cur_tick >= due => {
-                    let before_len = self.battle.last_events().len();
-                    let _ = self.battle.debug_spawn_crate();
-                    if self.battle.last_events().len() > before_len {
-                        step_events.extend_from_slice(&self.battle.last_events()[before_len..]);
-                    }
-                    self.recorder.record_post_brawl_crate();
-                    self.next_brawl_crate_tick =
-                        Some(cur_tick.saturating_add(BRAWL_CRATE_INTERVAL_TICKS));
-                }
-                Some(_) => {}
+        } else if self.setup.brawl {
+            let before = self.battle.last_events().len();
+            if self.battle.finish_legacy_brawl_tick(&mut self.next_brawl_crate_tick) {
+                step_events.extend_from_slice(&self.battle.last_events()[before..]);
+                self.recorder.record_post_brawl_crate();
             }
         }
 
@@ -1497,6 +1493,7 @@ fn build_battle_from_setup(setup: &MatchSetup) -> (Battle, Option<MazeOptions>) 
     if let Some(ref teams) = resolved {
         let _ = battle.set_custom_teams(teams);
     }
+    battle.start_mode(setup.mode,setup.seed,0);
     (battle, fixed_maze)
 }
 
@@ -1837,6 +1834,7 @@ mod tests {
             ],
             player_names: (1..=6).map(|i| format!("坦克 {i}")).collect(),
             teams: vec![None; 6],
+            mode: tank_core::MatchMode::Classic,
             brawl: false,
             large_maze: true,
             max_bullets: 5,
@@ -1882,7 +1880,8 @@ mod tests {
             ],
             player_names: (1..=8).map(|i| format!("席位 {i}")).collect(),
             teams: mixed_teams,
-            brawl: true,
+            mode: tank_core::MatchMode::Brawl,
+            brawl: false,
             large_maze: true,
             max_bullets: 6,
             crate_max: 6,

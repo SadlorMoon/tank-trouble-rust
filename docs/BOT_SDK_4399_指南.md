@@ -38,7 +38,7 @@ cargo build --release -p tank_arena --example starter_rust_bot
   --bot laika \
   --rounds 5
 
-# 多刷道具（乱斗）模式：第一波之后每 50 tick 额外刷 1 个道具箱
+# 旧参数，不是新版乱斗：经典计时器首波后每 50 tick 额外刷箱一次（尝试，不保证成功）
 ./target/release/tank_arena \
   --bot "cmd:python bots/my_bot.py" \
   --bot laika \
@@ -76,6 +76,7 @@ cargo build --release -p tank_arena --example starter_rust_bot
   "maze": {"height":3,"scale":128.0,"wall_thickness":16.0,"walls":[[0.0,0.0,128.0,0.0],[0.0,0.0,0.0,128.0],[128.0,0.0,256.0,0.0],[384.0,0.0,384.0,128.0],[256.0,0.0,384.0,0.0],[0.0,128.0,0.0,256.0],[384.0,128.0,384.0,256.0],[0.0,384.0,128.0,384.0],[0.0,256.0,0.0,384.0],[128.0,384.0,256.0,384.0],[384.0,256.0,384.0,384.0],[256.0,384.0,384.0,384.0]],"width":3},
   "me": {"alive":true,"angle":0.0,"control_locked":false,"equipment":null,"gatling":{"active":false,"shots_left":0,"spinning":false,"warmup_left":0},"id":0,"live_bullets":1,"max_bullets":5,"mines_left":0,"my_aimer":null,"my_death_ray":null,"my_frag":null,"my_rc_missile":null,"score":0,"tank_scale":0.7040000000000001,"trigger_latched":true,"weapon":"bullet","x":192.0,"y":192.0},
   "mines": [],
+  "mode": "classic",
   "my_id": 0,
   "phase": "playing",
   "projectiles": [],
@@ -335,3 +336,13 @@ console.log(sim.step([1, 0]).tanks[0].y);
 
 例：空 4×1 横廊，两车中心 (1.5S,0.5S)、(2.5S,0.5S)，相向静止。左车第 1 拍开火，右车不还击：第 6 拍右车阵亡，第 80 拍冻结，得分 [1, 0]。若右车第 2 拍也开火：第 7 拍左车阵亡，余额重置为 74，第 81 拍冻结，得分 [0, 0]。
 <!-- sdk-facts:end -->
+
+
+## T12：开局规则与观测（模式版本 1）
+
+- 不写参数或 **--mode classic**：保留经典开局和原刷箱表。旧命令 **--brawl-crates** 仍为经典首波后每 50 tick 额外刷箱的独立尝试，不是新乱斗。不要与 --mode 混用。
+- **--mode brawl**：同配置经典的地图、出生、分散开关、基础装备和伤害；不附加大图、无敌或随机初装。完成局内第 75 拍且仍在 playing 时，公平等距首波尝试放入存活数的一半（向上取整）；其后第 125、175、225…拍各尝试 1 箱。只使用这一条时钟；先处理拾取和阵亡，满额或无位置不补刷。开局 2～8 席的上限依序为 3、4、4、5、5、6、6。局内计时不受快照、重连或分段影响。
+- **--mode item --item-mode same**（默认分项）：laser、frag、gatling、homing、remote、death_ray、mine、shield、el_toro 九项等权，一局所有席同一项，每九局各一次再洗牌。**--item-mode different**：按席无放回，跨同一轮换每席各一次。护盾与蛮牛在装备槽，普通炮不变；不额外刷箱。专项训练可用 --item-pool shield 或 --item-pool laser,mine 缩池，耗尽才重复。旧 --start-weapon/--start-equip 仍可用于经典专项，不能叠加新模式。新模式不接收 --crate-max、--crate-interval、--spawn-crate-at-start。
+- --item-seed 与 --item-index 指定独立抽签序列及从零开始的偏移，供训练工具跨进程轮换；不写时跟随首个地图种子和第零项。换边应保持种子、顺序、按席道具一致，只交换程序。固定排列每席各一份，跨轮换的 7 局批次内不重复。抽签不消耗地图或物理随机数。
+- 每一条 TickObservation 新增 mode（classic/brawl/item），道具战另有 item_mode、按席的 opening_items，乱斗有 brawl_elapsed（本局已完成的对战拍数）；无未来抽签或随机状态，旧观测缺 mode 按 classic。第一条观测即可看到已分配的道具。sim.wasm 只恢复可见局面，不代预测随机刷箱、抽签和隐藏状态；未落地的箱子在真实局按当前角度和缩放的四角接触判定，接触且有资格可以先取走，不再发落地事件；模拟器重建时使用零角度、目标缩放的一半，边缘接触可能不同。
+- --json 的 effective_rules 是本次有效设置；--telemetry 的 round_details 逐局列种子、初态指纹、开局分配、局长、胜方分数、首死及核心事件。开局发放不算拾取；事件拍号是步进后的局内拍号。模式锁到局末，房主或本地对局中修改在下一局生效；旧录像按原语义播放。

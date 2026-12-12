@@ -64,6 +64,8 @@ struct PlayBootConfig {
     bench: bool,
     seed: u64,
     brawl: bool,
+    mode: Option<tank_client::MatchMode>,
+    item_different:bool,
     large_maze: bool,
     mouse_mode: Option<MouseMode>,
     preset: Option<DuelPreset>,
@@ -87,6 +89,8 @@ impl PlayBootConfig {
             bench: false,
             seed: fallback_seed,
             brawl: false,
+            mode:None,
+            item_different:false,
             large_maze: false,
             mouse_mode: None,
             preset: None,
@@ -132,6 +136,13 @@ impl PlayBootConfig {
                 if let Some(parsed) = parse_u64_param(v_trim) {
                     cfg.seed = if parsed == 0 { 1 } else { parsed };
                 }
+            } else if key.eq_ignore_ascii_case("mode") {
+                cfg.mode=match v_trim {
+                    "classic"=>Some(tank_client::MatchMode::Classic),"brawl"=>Some(tank_client::MatchMode::Brawl),
+                    "item"=>Some(tank_client::MatchMode::ItemSame),_=>None,
+                };
+            } else if key.eq_ignore_ascii_case("item-mode") || key.eq_ignore_ascii_case("item_mode") {
+                cfg.item_different=v_trim=="different";
             } else if key.eq_ignore_ascii_case("brawl") {
                 cfg.brawl = parse_bool_param(v_trim);
             } else if key.eq_ignore_ascii_case("large") {
@@ -205,7 +216,11 @@ impl PlayBootConfig {
         if let Some(preset) = self.preset {
             app.select_duel_preset(preset);
         }
-        if self.brawl {
+        if let Some(mode)=self.mode {
+            app.set_pending_mode(if mode==tank_client::MatchMode::ItemSame && self.item_different {
+                tank_client::MatchMode::ItemDifferent
+            }else{mode});
+        }else if self.brawl {
             app.set_pending_brawl(true);
         }
         if self.large_maze {

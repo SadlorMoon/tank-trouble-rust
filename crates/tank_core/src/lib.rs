@@ -10,6 +10,8 @@ pub mod det_math;
 pub mod equipment;
 pub mod math;
 pub mod maze;
+pub mod mode;
+pub use mode::{DropAttempt, MatchMode, BRAWL_FIRST_TICK, ITEMS, MODE_VERSION};
 pub mod replay;
 pub mod rng;
 pub mod rules;

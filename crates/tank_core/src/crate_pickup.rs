@@ -289,6 +289,20 @@ impl CrateSystem {
         self.settings
     }
 
+    pub(crate) fn set_settings(&mut self, settings: CrateSettings) { self.settings = settings; }
+
+    pub(crate) fn brawl_attempt(&mut self, first: bool, maze: &Maze, tanks: &[Tank],
+        rng: &mut impl GameRng, events: &mut Vec<SimEvent>) -> crate::DropAttempt {
+        self.first_wave_done = true;
+        let before = self.boxes.len();
+        if before >= self.settings.max_crates() { return crate::DropAttempt::Full; }
+        if first { self.try_spawn_fair_first_wave(maze,tanks,rng,events); }
+        else { self.try_spawn(maze,tanks,rng,events); }
+        match self.boxes.len()-before {
+            0 => crate::DropAttempt::NoPosition, n => crate::DropAttempt::Placed(n)
+        }
+    }
+
     pub(crate) fn first_wave_done(&self) -> bool {
         self.first_wave_done
     }
@@ -370,6 +384,7 @@ impl CrateSystem {
                     CrateReward::Equipment(kind) => tank.equipment = Equipment::new(Some(kind)),
                 }
                 events.push(SimEvent::CratePicked {
+                    reward: item.reward,
                     picker: tank.id(),
                     position: item.view.position,
                 });
@@ -523,7 +538,8 @@ impl CrateSystem {
                 let angle_deg = rng.rand_01() * 90.0 - 45.0;
                 let pickup = CratePickup::new(cell, maze, angle_deg, reward);
                 events.push(SimEvent::CrateSpawned {
-                    position: pickup.view.position,
+                    reward,
+                position: pickup.view.position,
                 });
                 self.boxes.push(pickup);
                 chosen.push(cell);
@@ -575,6 +591,7 @@ impl CrateSystem {
             };
             let pickup = CratePickup::new(cell, maze, angle_deg, reward);
             events.push(SimEvent::CrateSpawned {
+                reward,
                 position: pickup.view.position,
             });
             self.boxes.push(pickup);
@@ -858,5 +875,74 @@ mod tests {
                 item.cell
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod mode_contract {
+    use super::*;
+    use crate::{Battle,BattleOptions,MatchMode,DropAttempt,SplitMix64,TankPose,TankInput};
+    #[test]
+    fn t12_airborne_contact_eligibility_and_sim_approximation() {
+        let maze=Maze::from_passages(2,1,&[(Cell::new(0,0),Cell::new(1,0))]).unwrap();
+        let origin=maze.cell_center(Cell::new(0,0)).unwrap();
+        let reward=CrateReward::Weapon(WeaponKind::Mine);
+        let mut tanks=[Tank::new(0,TankPose::new(origin,0.0),maze.scale())];
+        for (cell,eligible,immediate) in [(0,true,true),(1,true,false),(0,false,false)] {
+            let mut system=CrateSystem::new(&maze,&tanks,CrateSettings::default(),&mut SplitMix64::new(1));
+            system.boxes.push(CratePickup::new(Cell::new(cell,0),&maze,0.0,reward));
+            tanks[0].set_weapon(if eligible {WeaponKind::Bullet}else{WeaponKind::Laser});
+            let mut events=vec![];
+            system.advance(&maze,&mut tanks,&mut events);
+            assert_eq!(events.len(),usize::from(immediate));
+            for _ in 0..40 {system.advance(&maze,&mut tanks,&mut events);}
+            if immediate {
+                assert!(matches!(events.as_slice(),[SimEvent::CratePicked{picker:0,..}]));
+            } else {
+                assert!(matches!(events.as_slice(),[SimEvent::CrateLanded{..}]));
+                if cell==0 {
+                    tanks[0].set_weapon(WeaponKind::Bullet);
+                    system.advance(&maze,&mut tanks,&mut events);
+                    assert!(matches!(events.as_slice(),[SimEvent::CrateLanded{..},SimEvent::CratePicked{..}]));
+                }
+            }
+        }
+        // Same visible airborne box near the hull edge: true size=0 vs simulator half target.
+        let mut actual=CratePickup::new(Cell::new(0,0),&maze,0.0,reward);
+        let mismatch=(1..50).find(|offset|{
+            actual.view.position.x=origin.x+f64::from(*offset)*maze.scale()/100.0;
+            let sim=CrateSystem::from_sim(&maze,&[(actual.view.position,reward,false)]);
+            !actual.touches(&tanks[0]) && sim.boxes[0].touches(&tanks[0])
+        });
+        assert!(mismatch.is_some(),"airborne scale approximation no longer differs: update guide");
+    }
+
+    #[test]
+    fn t12_capacity_failure_rng_and_pickup_before_schedule(){
+        let mut b=Battle::new_configured_round(2,BattleOptions::default(),None,4399,false,false).unwrap();
+        b.start_mode(MatchMode::Brawl,4399,0);
+        let idle=[TankInput::default();2];
+        for _ in 0..124 {b.step(&idle).unwrap();}
+        let mut full=b.clone();
+        let filler=full.crates.boxes[0].clone();
+        full.crates.boxes.resize(3,filler);
+        let mut pickup=full.clone();
+        let mut failed=b.clone();
+        let cell=b.maze().cell_at(b.tanks()[0].pose().position).unwrap();
+        failed.crates.reachable=vec![cell];
+        pickup.crates.boxes[0]=CratePickup::new(cell,b.maze(),0.0,CrateReward::Weapon(WeaponKind::Mine));
+        let rng=&b.mode_state.as_ref().unwrap().rng;
+        full.step(&idle).unwrap(); failed.step(&idle).unwrap(); pickup.step(&idle).unwrap();
+        assert_eq!(full.last_drop_attempt(),Some(DropAttempt::Full));
+        assert_eq!(&full.mode_state.as_ref().unwrap().rng,rng);
+        assert_eq!(failed.last_drop_attempt(),Some(DropAttempt::NoPosition));
+        assert_ne!(&failed.mode_state.as_ref().unwrap().rng,rng);
+        assert!(pickup.last_events().iter().any(|e|matches!(e,SimEvent::CratePicked{picker:0,..})));
+        assert_ne!(pickup.last_drop_attempt(),Some(DropAttempt::Full));
+        full.crates.boxes.clear();
+        for _ in 126..175 {full.step(&idle).unwrap();failed.step(&idle).unwrap();assert_eq!(full.last_drop_attempt(),None);assert_eq!(failed.last_drop_attempt(),None);}
+        full.step(&idle).unwrap();failed.step(&idle).unwrap();
+        assert!(full.last_drop_attempt().is_some());
+        assert_eq!(failed.last_drop_attempt(),Some(DropAttempt::NoPosition));
     }
 }

@@ -949,6 +949,7 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectReport, String> {
                         )
                         .map_err(|e| format!("failed to construct MatchStart battle: {e}"))?;
 
+                        new_battle.start_mode(info.mode,info.seed,0);
                         let custom_teams = resolve_lobby_custom_teams(&lobby_seats, tank_count);
                         let has_custom_teams = custom_teams.is_some();
                         if let Some(ref teams) = custom_teams {
@@ -971,7 +972,7 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectReport, String> {
                             info.seed,
                         );
 
-                        if brawl_mode || has_custom_teams {
+                        if brawl_mode || info.mode!=tank_core::MatchMode::Classic || has_custom_teams {
                             let initial_tick = new_battle.tick();
                             match try_absorb_immediate_snapshot(
                                 &mut conn,
@@ -1406,7 +1407,7 @@ mod tests {
                     options,
                     seat_names: vec!["Host".to_string(), "Bridge".to_string()],
                     your_slot: Some(1),
-                    brawl_mode: false,
+                    mode: tank_core::MatchMode::Classic, brawl_mode: false,
                     spread_spawns: false,
                     team_2v2: false,
                 })
@@ -1542,7 +1543,7 @@ for line in sys.stdin:
                     options,
                     seat_names: vec!["P1".into(), "P2".into(), "P3".into(), "P4".into()],
                     your_slot: Some(1),
-                    brawl_mode: true,
+                    mode: tank_core::MatchMode::Classic, brawl_mode: true,
                     spread_spawns: true,
                     team_2v2: true,
                 })
@@ -1815,7 +1816,7 @@ for line in sys.stdin:
                     options,
                     seat_names: vec!["Host".to_string(), "Bridge".to_string()],
                     your_slot: Some(1),
-                    brawl_mode: true,
+                    mode: tank_core::MatchMode::Classic, brawl_mode: true,
                     spread_spawns: audit,
                     team_2v2: false,
                 })

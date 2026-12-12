@@ -1590,3 +1590,36 @@ fn reject_invalid_limits_and_loadout_slots() {
         assert!(run_arena(&cfg).unwrap_err().contains(arg));
     }
 }
+
+#[test]
+fn t12_rules_observation_and_arena_replay_match_engine() {
+    use tank_core::{MatchMode,ITEMS};
+    let rules:serde_json::Value=serde_json::from_str(&tank_core::rules::rules_json()).unwrap();
+    let guide=include_str!("../../../docs/BOT_SDK_4399_指南.md").replace("\r\n","\n");
+    let brawl=&rules["modes"]["brawl"];
+    assert!(guide.contains(&format!("第 {} 拍",brawl["first_tick"])));
+    assert!(guide.contains(&format!("第 {}、{}、{}…拍",tank_core::BRAWL_FIRST_TICK+50,tank_core::BRAWL_FIRST_TICK+100,tank_core::BRAWL_FIRST_TICK+150)));
+    assert!(guide.contains(&ITEMS.map(|v|v.sdk_name()).join("、")));
+    assert_eq!(brawl["cap_by_seats_2_to_8"],serde_json::json!([3,4,4,5,5,6,6]));
+    for mode in [MatchMode::Classic,MatchMode::Brawl,MatchMode::ItemSame,MatchMode::ItemDifferent] {
+        let config=ArenaConfig{mode,bots:vec![BotSpec::Dummy;2],max_ticks:126,..Default::default()};
+        let result=run_arena(&config).unwrap();
+        let mut b=Battle::new_configured_round(2,Default::default(),None,4399,false,false).unwrap();
+        b.start_mode(mode,4399,0);
+        let mut copy=result.replay.build_battle().unwrap();
+        assert_eq!(b.to_state_bytes(),copy.to_state_bytes());
+        let obs=build_tick_observation(&b,&b.snapshot(),0,None,5);
+        assert_eq!(obs.mode,mode.name());
+        assert_eq!(obs.opening_items,b.opening_items().iter().map(|it|it.sdk_name()).collect::<Vec<_>>());
+        let wire=serde_json::to_string(&obs).unwrap();
+        for hidden in ["item_seed","item_index","next_mode","rng","thought"] {assert!(!wire.contains(hidden));}
+        let (mut inputs,mut hits)=(vec![],vec![]);
+        for i in 0..126 {
+            b.step(&[TankInput::default();2]).unwrap();
+            assert!(result.replay.step_replay_tick(&mut copy,i,&mut inputs,&mut hits));
+            assert_eq!(copy.to_state_bytes(),b.to_state_bytes());
+            assert_eq!(copy.last_events(),b.last_events());
+        }
+        assert_eq!(result.telemetry.round_details[0].attempts.len(),if mode==MatchMode::Brawl{2}else{0});
+    }
+}

@@ -778,7 +778,7 @@ pub struct ClientApp {
     multi_subtab: MultiSubTab,
     pending_preset: DuelPreset,
     duel_ai_kind: u8,
-    pending_brawl: bool,
+    pending_mode: tank_core::MatchMode,
     pending_large_maze: bool,
 
     builder_count: usize,
@@ -822,7 +822,7 @@ impl ClientApp {
         session.set_menu_paused(true);
         let aux_renderer = SceneRenderer::new(pack);
         let pending_preset = session.setup().preset;
-        let pending_brawl = session.brawl_enabled();
+        let pending_mode = session.battle().next_mode();
         let pending_large_maze = session.setup().large_maze;
         let auto_room_num = (seed % 9000) + 1000;
 
@@ -863,7 +863,7 @@ impl ClientApp {
             multi_subtab: MultiSubTab::FreeBuilder,
             pending_preset,
             duel_ai_kind: 0,
-            pending_brawl,
+            pending_mode,
             pending_large_maze,
 
             builder_count: 4,
@@ -925,7 +925,7 @@ impl ClientApp {
             self.ime_composing = false;
         } else {
             self.touch.set_editor_open(false);
-            self.pending_brawl = self.active_brawl_enabled();
+            self.pending_mode = self.selected_mode();
         }
         self.menu_open = open;
         self.session.set_menu_paused(open);
@@ -1597,7 +1597,9 @@ impl ClientApp {
         out.push_str(",\"use_smooth_collision\":");
         out.push_str(bool_json(self.session.use_smooth_collision()));
         out.push_str(",\"brawl\":");
-        out.push_str(bool_json(self.pending_brawl));
+        out.push_str(bool_json(self.pending_mode==tank_core::MatchMode::Brawl));
+        out.push_str(",\"mode\":");
+        out.push_str(&(self.pending_mode as u8).to_string());
         out.push_str(",\"large_maze\":");
         out.push_str(bool_json(self.pending_large_maze));
         out.push_str(",\"mouse_mode\":");
@@ -1676,7 +1678,12 @@ impl ClientApp {
                 }
                 "brawl" => {
                     if let Some(b) = cur.parse_bool() {
-                        self.pending_brawl = b;
+                        self.set_pending_brawl(b);
+                    }
+                }
+                "mode" => {
+                    if let Some(mode)=cur.parse_f64().and_then(|n|tank_core::MatchMode::decode(n as u8).ok()) {
+                        self.pending_mode=mode;
                     }
                 }
                 "large_maze" => {
@@ -1811,7 +1818,9 @@ impl ClientApp {
                 use_smooth_collision: self.session.use_smooth_collision(),
                 crate_max: self.session.crate_max().min(6) as u8,
                 crate_interval_mult: self.session.crate_interval_mult(),
-                brawl_mode: self.pending_brawl,
+                mode:self.pending_mode,
+                spread_spawns:false,
+                brawl_mode:false,
                 large_maze: self.pending_large_maze,
                 team_2v2: false,
             };
@@ -1833,11 +1842,12 @@ impl ClientApp {
         self.next_seed = self.next_seed.wrapping_add(SEED_GAMMA);
         let mut setup = MatchSetup::from_preset(
             self.pending_preset,
-            self.pending_brawl,
+            false,
             self.pending_large_maze,
             self.session.max_bullets(),
             seed,
         );
+        setup.mode=self.pending_mode;
         setup.crate_max = self.session.crate_max();
         setup.crate_interval_mult = self.session.crate_interval_mult();
         setup.use_smooth_collision = self.session.use_smooth_collision();
@@ -1851,7 +1861,11 @@ impl ClientApp {
     }
 
     pub fn set_pending_brawl(&mut self, brawl: bool) {
-        self.pending_brawl = brawl;
+        self.pending_mode=if brawl {tank_core::MatchMode::Brawl} else {tank_core::MatchMode::Classic};
+    }
+
+    pub fn set_pending_mode(&mut self,mode:tank_core::MatchMode){
+        self.pending_mode=mode;
     }
 
     pub fn set_pending_large_maze(&mut self, large_maze: bool) {
@@ -2607,12 +2621,10 @@ impl ClientApp {
             && self.session.setup().slots.contains(&SlotRole::Human(2))
     }
 
-    fn active_brawl_enabled(&self) -> bool {
-        if self.net_client.state() != NetConnState::Disconnected {
-            self.net_client.brawl_enabled()
-        } else {
-            self.session.brawl_enabled()
-        }
+    fn selected_mode(&self) -> tank_core::MatchMode {
+        if self.net_client.state()!=NetConnState::Disconnected {
+            self.net_client.room_config().mode
+        } else { self.session.battle().next_mode() }
     }
 
     fn trigger_restart_round(&mut self) {
@@ -2645,20 +2657,25 @@ impl ClientApp {
     }
 
     fn trigger_toggle_brawl(&mut self) {
-        if self.replay_player.is_some() {
-            return;
-        }
-        if self.net_client.state() == NetConnState::InLobby {
-            if self.net_client.is_host() {
-                let mut cfg = self.net_client.room_config();
-                cfg.brawl_mode = !cfg.brawl_mode;
+        if self.replay_player.is_some() {return;}
+        let next=self.selected_mode().next();
+        match self.net_client.state() {
+            NetConnState::InLobby | NetConnState::InMatch if self.net_client.is_host()=>{
+                let mut cfg=self.net_client.room_config();
+                cfg.brawl_mode=false;
+                cfg.mode=next;
                 self.net_client.host_set_config(cfg);
                 self.pump_net_client_queues();
             }
-        } else if self.net_client.state() == NetConnState::Disconnected {
-            let enabled = self.session.toggle_brawl();
-            self.pending_brawl = enabled;
-            self.emit_save_preferences();
+            NetConnState::Disconnected=>{
+                self.session.queue_mode(next);
+                self.pending_mode=next;
+                self.emit_save_preferences();
+            }
+            _=>{self.show_toast("仅房主可选模式");return;}
+        }
+        if self.net_client.state()!=NetConnState::InLobby {
+            self.show_toast(format!("{}：下一局生效",next.label()));
         }
     }
 
@@ -2925,7 +2942,9 @@ impl ClientApp {
                 use_smooth_collision: self.session.use_smooth_collision(),
                 crate_max: self.session.crate_max().min(6) as u8,
                 crate_interval_mult: self.session.crate_interval_mult(),
-                brawl_mode: self.pending_brawl,
+                mode:self.pending_mode,
+                spread_spawns:count>=4,
+                brawl_mode:false,
                 large_maze: self.pending_large_maze,
                 team_2v2: is_2v2,
             };
@@ -2969,7 +2988,8 @@ impl ClientApp {
             slots,
             player_names: names,
             teams: teams_vec,
-            brawl: self.pending_brawl,
+            brawl:false,
+            mode:self.pending_mode,
             large_maze: self.pending_large_maze,
             max_bullets: self.session.max_bullets(),
             crate_max: self.session.crate_max(),
@@ -3912,7 +3932,7 @@ impl ClientApp {
                 self.duel_ai_kind = self.next_available_bot_kind(self.duel_ai_kind);
             }
             UiHit::DuelToggleBrawl | UiHit::BuilderToggleBrawl => {
-                self.pending_brawl = !self.pending_brawl;
+                self.pending_mode=self.pending_mode.next();
                 self.emit_save_preferences();
             }
             UiHit::DuelToggleLargeMaze | UiHit::BuilderToggleLargeMaze => {
@@ -4008,7 +4028,8 @@ impl ClientApp {
             UiHit::LobbyHostToggleBrawl => {
                 if self.net_client.state() == NetConnState::InLobby && self.net_client.is_host() {
                     let mut cfg = self.net_client.room_config();
-                    cfg.brawl_mode = !cfg.brawl_mode;
+                    cfg.brawl_mode=false;
+                    cfg.mode=cfg.mode.next();
                     self.net_client.host_set_config(cfg);
                     self.pump_net_client_queues();
                 }
@@ -4510,16 +4531,12 @@ impl ClientApp {
                 (Cow::Borrowed("重开 (R)"), bg, COL_CARD_BG, None)
             }
             RailButton::ToggleBrawl => {
-                if self.active_brawl_enabled() {
-                    let bg = if hovered {
-                        COL_ORANGE_HOVER
-                    } else {
-                        COL_ORANGE_BRAWL
-                    };
-                    (Cow::Borrowed("乱斗:开"), bg, COL_CARD_BG, None)
-                } else {
-                    white_btn(Cow::Borrowed("乱斗"))
-                }
+                let next=self.selected_mode();
+                let current=self.net_client.battle().unwrap_or_else(||self.session.battle()).mode();
+                let title=if current==next {Cow::Borrowed(current.label())} else {Cow::Owned(format!("下局:{}",next.label()))};
+                if next!=tank_core::MatchMode::Classic {
+                    (title,if hovered {COL_ORANGE_HOVER} else {COL_ORANGE_BRAWL},COL_CARD_BG,None)
+                } else {white_btn(title)}
             }
             RailButton::SpawnCrate => white_btn(Cow::Borrowed("刷箱 (C)")),
             RailButton::CycleMouse => {
@@ -5104,16 +5121,12 @@ impl ClientApp {
             StrokeStyle::solid(1.0),
         );
 
-        let brawl_text = if self.pending_brawl {
-            "★ 多刷道具乱斗"
-        } else {
-            "原版经典规则"
-        };
+        let brawl_text=self.pending_mode.label();
         self.draw_rule_capsule(
             painter,
             DUEL_RULE_BRAWL_RECT,
             brawl_text,
-            self.pending_brawl,
+            self.pending_mode!=tank_core::MatchMode::Classic,
             COL_ORANGE_TINT,
             COL_ORANGE_BRAWL,
             self.hovered_hit == Some(UiHit::DuelToggleBrawl),
@@ -5484,12 +5497,8 @@ impl ClientApp {
         self.draw_rule_capsule(
             painter,
             BUILDER_RULE_BRAWL_RECT,
-            if self.pending_brawl {
-                "★ 多刷道具乱斗"
-            } else {
-                "原版经典刷箱"
-            },
-            self.pending_brawl,
+            self.pending_mode.label(),
+            self.pending_mode!=tank_core::MatchMode::Classic,
             COL_ORANGE_TINT,
             COL_ORANGE_BRAWL,
             self.hovered_hit == Some(UiHit::BuilderToggleBrawl),
@@ -5903,12 +5912,8 @@ impl ClientApp {
         self.draw_rule_capsule(
             painter,
             LOBBY_BRAWL_RECT,
-            if cfg.brawl_mode {
-                "★ 乱斗多刷箱: 开"
-            } else {
-                "乱斗多刷箱: 关"
-            },
-            cfg.brawl_mode,
+            if cfg.brawl_mode {"旧乱斗"} else {cfg.mode.label()},
+            cfg.brawl_mode || cfg.mode!=tank_core::MatchMode::Classic,
             COL_ORANGE_TINT,
             COL_ORANGE_BRAWL,
             host_editable && self.hovered_hit == Some(UiHit::LobbyHostToggleBrawl),
@@ -8595,7 +8600,7 @@ mod tests {
         assert_eq!(dst.session().crate_max(), 5);
         assert!((dst.session().crate_interval_mult() - 0.5).abs() < 1e-6);
         assert!(!dst.session().use_smooth_collision());
-        assert!(dst.pending_brawl);
+        assert_eq!(dst.pending_mode,tank_core::MatchMode::Brawl);
         assert!(dst.pending_large_maze);
         assert_eq!(dst.session().mouse().mode(), MouseMode::New);
         assert_eq!(dst.session().pacing(), FramePacing::Hz120);
@@ -8831,7 +8836,7 @@ mod tests {
             options: cfg.to_battle_options(),
             seat_names: vec!["车长A1".to_owned(), "Laika".to_owned()],
             your_slot: Some(0),
-            brawl_mode: false,
+            mode: tank_core::MatchMode::Classic, brawl_mode: false,
             spread_spawns: false,
             team_2v2: false,
         });

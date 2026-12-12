@@ -452,7 +452,12 @@ impl NetClient {
                 seats,
             } => {
                 self.room_config = config;
-                if self.state != NetConnState::InMatch {
+                if self.state==NetConnState::InMatch {
+                    if let Some(b)=self.battle.as_mut().filter(|b| b.next_mode()!=config.mode) {
+                        b.queue_mode(config.mode,self.match_seed);
+                        if let Some(rec)=self.recorder.as_mut() {rec.record_next_mode(config.mode,self.match_seed);}
+                    }
+                } else {
                     self.state = NetConnState::InLobby;
                     self.brawl_mode = config.brawl_mode;
                 }
@@ -1171,6 +1176,7 @@ impl NetClient {
 
         self.state = NetConnState::InMatch;
         self.your_slot = info.your_slot;
+        battle.start_mode(info.mode,info.seed,0);
         self.seat_names = info.seat_names.clone();
         self.brawl_mode = info.brawl_mode;
         self.match_seed = info.seed;
@@ -1279,31 +1285,12 @@ impl NetClient {
         if let Some(rec) = self.recorder.as_mut() {
             rec.record_tick_inputs(&frame.inputs);
         }
-        let events = battle.last_events().to_vec();
-
         // 4. Handle round transitions & post-step `brawl_mode` extra crate cadence (`room.rs:1851-1885`).
         let round_changed = battle.round_number() != prev_round;
-        if !round_changed
-            && self.brawl_mode
-            && battle.phase() == RoundPhase::Playing
-            && battle.first_crate_wave_done()
-        {
-            match self.next_brawl_crate_tick {
-                None => {
-                    self.next_brawl_crate_tick =
-                        Some(new_tick.saturating_add(BRAWL_CRATE_INTERVAL_TICKS));
-                }
-                Some(due) if new_tick >= due => {
-                    let _ = battle.debug_spawn_crate();
-                    if let Some(rec) = self.recorder.as_mut() {
-                        rec.record_post_brawl_crate();
-                    }
-                    self.next_brawl_crate_tick =
-                        Some(new_tick.saturating_add(BRAWL_CRATE_INTERVAL_TICKS));
-                }
-                Some(_) => {}
-            }
+        if !round_changed && self.brawl_mode && battle.finish_legacy_brawl_tick(&mut self.next_brawl_crate_tick) {
+            if let Some(rec)=self.recorder.as_mut(){rec.record_post_brawl_crate();}
         }
+        let events = battle.last_events().to_vec();
 
         // 5. Advance client interpolator & verify server checksum.
         let actual_checksum = battle.state_checksum();
@@ -1365,12 +1352,14 @@ impl NetClient {
 
     fn handle_state_snapshot(
         &mut self,
-        _tick: u64,
+        tick: u64,
         state_bytes: &[u8],
         snap_brawl_due: Option<u64>,
     ) -> Result<(), String> {
+        if self.battle.as_ref().is_some_and(|b|tick < b.tick()) {return Ok(());}
         let corrected_battle = Battle::from_state_bytes(state_bytes)
             .map_err(|e| format!("权威状态快照解码失败: {e}"))?;
+        if tick!=corrected_battle.tick(){return Err("权威快照拍号不一致".into());}
         // Re-encode both sides: a legacy packet may encode identical semantics differently.
         // A matching presentation checksum cannot detect advanced spawn RNG/deadlines.
         let previous = self.battle.as_ref().map(|local| (
@@ -1928,7 +1917,7 @@ mod tests {
                 "Blue2".into(),
             ],
             your_slot: Some(0),
-            brawl_mode: false,
+            mode: tank_core::MatchMode::Classic, brawl_mode: false,
             spread_spawns: true,
             team_2v2: true,
         });
@@ -2022,7 +2011,7 @@ mod tests {
         let mut client=NetClient::new();
         let info=MatchStartInfo{seed:7,tank_count:2,fixed_maze:None,
             options:RoomConfig::default().to_battle_options(),seat_names:vec![],your_slot:Some(0),
-            brawl_mode:false,spread_spawns:false,team_2v2:false};
+            mode: tank_core::MatchMode::Classic, brawl_mode:false,spread_spawns:false,team_2v2:false};
         client.on_ws_binary(&ServerMsg::MatchStart(info).encode(),0.).unwrap();
         let _=client.drain_outbound();
         for (tick,want) in [(7,true),(8,false),(36,false),(37,true)] {
@@ -2050,7 +2039,7 @@ mod tests {
             options: cfg.to_battle_options(),
             seat_names: vec!["P1".into(), "Laika-1".into()],
             your_slot: Some(0),
-            brawl_mode: false,
+            mode: tank_core::MatchMode::Classic, brawl_mode: false,
             spread_spawns: false,
             team_2v2: false,
         };
@@ -2144,7 +2133,7 @@ mod tests {
     fn seed_78_hidden_rng_snapshot_seals_once_and_reanchors_to_full_state() {
         let options = RoomConfig::default().to_battle_options();
         let info = MatchStartInfo { seed: 78, options, tank_count: 2, fixed_maze: None,
-            seat_names: vec!["A".into(), "B".into()], your_slot: Some(0), brawl_mode: false,
+            seat_names: vec!["A".into(), "B".into()], your_slot: Some(0), mode: tank_core::MatchMode::Classic, brawl_mode: false,
             spread_spawns: false, team_2v2: false };
         let mut authority = Battle::new_configured_round(2, options, None, 78, false, false).unwrap();
         let mut client = NetClient::new();
@@ -2196,7 +2185,7 @@ mod tests {
             options: cfg.to_battle_options(),
             seat_names: vec!["P1".into(), "Laika".into()],
             your_slot: Some(0),
-            brawl_mode: false,
+            mode: tank_core::MatchMode::Classic, brawl_mode: false,
             spread_spawns: true,
             team_2v2: false,
         };
@@ -2379,7 +2368,7 @@ mod tests {
             options: cfg.to_battle_options(),
             seat_names: vec!["P1".into(), "Laika".into()],
             your_slot: Some(0),
-            brawl_mode: true,
+            mode: tank_core::MatchMode::Classic, brawl_mode: true,
             spread_spawns: true,
             team_2v2: false,
         };
@@ -2620,5 +2609,55 @@ mod tests {
         client.set_reconnect_token(Some(0xAAAA));
         client.disconnect();
         assert_eq!(client.reconnect_token(), None);
+    }
+}
+
+#[cfg(test)]
+mod mode_sync_tests {
+    use super::*;
+    use tank_core::MatchMode;
+    use crate::session::{DuelPreset,GameSession,MatchSetup};
+    use crate::painter::Viewport;
+    #[test]
+    fn t12_local_net_authority_delayed_snapshot_and_next_round_lockstep(){
+        let vp=Viewport::from_backing_pixels(712,490);
+        for mode in [MatchMode::Classic,MatchMode::Brawl,MatchMode::ItemSame,MatchMode::ItemDifferent]{
+            let cfg=RoomConfig{mode,..Default::default()};
+            let mut c=NetClient::new();
+            let mut s=GameSession::new(4399,None);
+            let mut setup=MatchSetup::from_preset(DuelPreset::LocalTwo,false,false,5,4399);
+            setup.mode=mode;s.start_match(setup);
+            let info=MatchStartInfo{seed:4399,tank_count:2,fixed_maze:None,options:cfg.to_battle_options(),
+                seat_names:vec![],your_slot:Some(0),mode,brawl_mode:false,spread_spawns:false,team_2v2:false};
+            c.on_ws_binary(&ServerMsg::MatchStart(info).encode(),0.).unwrap();
+            let mut authority=Battle::new_configured_round(2,cfg.to_battle_options(),None,4399,false,false).unwrap();
+            authority.start_mode(mode,4399,0);
+            let mut delayed=vec![];
+            for tick in 1..=126 {
+                authority.step(&[TankInput::default();2]).unwrap();
+                c.on_ws_binary(&ServerMsg::TickBroadcast(TickFrame{tick,inputs:vec![0;2],server_checksum:Some(authority.state_checksum())}).encode(),tick as f64*40.).unwrap();
+                s.step_ticks_exact(1,vp);
+                for actual in [c.battle().unwrap(),s.battle()] {
+                    assert_eq!(actual.to_state_bytes(),authority.to_state_bytes(),"{mode:?}/{tick}");
+                    assert_eq!(actual.last_events(),authority.last_events());
+                }
+                if tick==74 {delayed=ServerMsg::StateSnapshot{tick,state_bytes:authority.to_state_bytes()}.encode();}
+                if tick==75 {c.on_ws_binary(&delayed,3010.).unwrap();assert_eq!(c.battle().unwrap().tick(),75);}
+                if tick==76 {
+                    let next=mode.next();
+                    let lobby=ServerMsg::LobbyUpdate{host_slot:Some(0),config:RoomConfig{mode:next,..cfg},seats:vec![]};
+                    c.on_ws_binary(&lobby.encode(),3050.).unwrap();
+                    authority.queue_mode(next,4399);s.queue_mode(next);
+                    let snap=ServerMsg::StateSnapshot{tick,state_bytes:authority.to_state_bytes()}.encode();
+                    c.on_ws_binary(&snap,3051.).unwrap();
+                    assert_eq!(c.battle().unwrap().mode(),mode);
+                    assert_eq!(c.battle().unwrap().next_mode(),next);
+                }
+            }
+            authority.restart_round().unwrap();s.restart_round();
+            c.on_ws_binary(&ServerMsg::StateSnapshot{tick:126,state_bytes:authority.to_state_bytes()}.encode(),5050.).unwrap();
+            assert_eq!(s.battle().to_state_bytes(),authority.to_state_bytes());
+            assert_eq!(c.battle().unwrap().to_state_bytes(),authority.to_state_bytes());
+        }
     }
 }
