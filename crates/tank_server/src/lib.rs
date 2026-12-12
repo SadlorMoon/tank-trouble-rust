@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use tank_net::{decode_client_msg_ext, ClientMsg, ServerMsg, DEFAULT_SERVER_PORT};
+use tank_net::{decode_client_display, ClientMsg, ServerMsg, DEFAULT_SERVER_PORT};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -413,7 +413,7 @@ async fn serve_connection(stream: TcpStream, peer_ip: IpAddr, state: Arc<ServerS
                         break;
                     }
                 }
-                match decode_client_msg_ext(&payload) {
+                match decode_client_display(&payload) {
                     Err(err) => {
                         let _ = out_tx.try_send(OutboundFrame::from_msg(&ServerMsg::Error {
                             code: 400,
@@ -427,6 +427,7 @@ async fn serve_connection(stream: TcpStream, peer_ip: IpAddr, state: Arc<ServerS
                             role,
                             reconnect_token,
                         },
+                        _,
                         _,
                         _,
                     )) => {
@@ -500,13 +501,14 @@ async fn serve_connection(stream: TcpStream, peer_ip: IpAddr, state: Arc<ServerS
                             }
                         }
                     }
-                    Ok((ClientMsg::Ping { client_time_ms }, _, _)) => {
+                    Ok((ClientMsg::Ping { client_time_ms }, _, _, _)) => {
                         if let Some((_, room_tx)) = &joined_room {
                             match room_tx.try_send(RoomCommand::ClientMessage {
                                 client_id,
                                 msg: ClientMsg::Ping { client_time_ms },
                                 mouse_aim: None,
                                 say: None,
+                                display: vec![],
                             }) {
                                 Ok(()) => {}
                                 Err(mpsc::error::TrySendError::Full(_)) => {
@@ -534,7 +536,7 @@ async fn serve_connection(stream: TcpStream, peer_ip: IpAddr, state: Arc<ServerS
                             }));
                         }
                     }
-                    Ok((msg, mouse_aim, say)) => {
+                    Ok((msg, mouse_aim, say, display)) => {
                         let is_input = matches!(msg, ClientMsg::InputTick { .. });
                         if let Some((_, room_tx)) = &joined_room {
                             match room_tx.try_send(RoomCommand::ClientMessage {
@@ -542,6 +544,7 @@ async fn serve_connection(stream: TcpStream, peer_ip: IpAddr, state: Arc<ServerS
                                 msg,
                                 mouse_aim,
                                 say,
+                                display,
                             }) {
                                 Ok(()) => {}
                                 Err(mpsc::error::TrySendError::Full(_)) => {

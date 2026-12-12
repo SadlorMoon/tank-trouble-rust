@@ -209,6 +209,7 @@ pub enum SimEvent {
         position: Point,
     },
     ShieldHit {
+        shooter: TankId,
         owner: TankId,
         position: Point,
     },
@@ -218,8 +219,9 @@ pub enum SimEvent {
     },
 }
 
+type Inventory = (WeaponKind,Option<EquipmentKind>);
 #[derive(Clone, Debug, Default)]
-struct TransientEvents(Vec<SimEvent>, Option<crate::DropAttempt>);
+struct TransientEvents(Vec<SimEvent>, Option<crate::DropAttempt>, [Option<Inventory>;MAX_TANKS]);
 
 impl PartialEq for TransientEvents {
     fn eq(&self, _other: &Self) -> bool {
@@ -856,6 +858,7 @@ impl Battle {
         self.skid_particles.clear();
         self.last_events.0.clear();
         self.last_events.1=None;
+        self.last_events.2.fill(None);
         self.phase = Self::initial_phase(self.tanks.len());
         self.round_number += 1;
         self.rng = rng;
@@ -927,6 +930,11 @@ impl Battle {
         } else {
             None
         }
+    }
+
+    /// Capture before shield/round cleanup, not the previous tick's potentially stale inventory.
+    pub fn held_on_death(&self,slot:usize)->Option<(WeaponKind,Option<EquipmentKind>)>{
+        self.last_events.2.get(slot).copied().flatten()
     }
 
     pub fn last_drop_attempt(&self) -> Option<crate::DropAttempt> { self.last_events.1 }
@@ -1102,6 +1110,7 @@ impl Battle {
         }
         self.last_events.0.clear();
         self.last_events.1=None;
+        self.last_events.2.fill(None);
         if !self.phase.frozen() {
             self.step_simulation_into(inputs, hits);
         }
@@ -1319,6 +1328,8 @@ impl Battle {
             None,
         );
         for &hit in &hits[hits_before_toro..] {
+            let victim=&tanks[hit.victim];
+            self.last_events.2[hit.victim]=Some((victim.weapon(),victim.equipment()));
             events.push(SimEvent::Kill {
                 owner: hit.owner,
                 victim: hit.victim,
@@ -1349,6 +1360,10 @@ impl Battle {
             existing_specials,
             custom_teams.as_ref(),
         );
+        for hit in &hits[hits_before_bullets..] {
+            let victim=&tanks[hit.victim];
+            self.last_events.2[hit.victim]=Some((victim.weapon(),victim.equipment()));
+        }
         retain_existing(&mut self.skid_particles, existing_particles, |particle| {
             particle.advance(&self.maze.drawn_walls(), &mut self.rng)
         });
@@ -1357,7 +1372,7 @@ impl Battle {
             tank.equipment.finish_tick(alive);
         }
         if self.mode() != crate::MatchMode::Classic {return;}
-        self.crates.advance_spawn_timer(
+        self.last_events.1 = self.crates.advance_spawn_timer(
             &self.maze,
             &self.tanks,
             &mut self.rng,
@@ -2674,6 +2689,28 @@ mod tests {
 #[cfg(test)]
 mod mode_clock_tests {
     use super::*;
+    #[test]
+    fn t13_classic_drop_attempt_matches_the_actual_event_without_changing_state() {
+        for cap in [0, 3] {
+            let options = BattleSettings::default().with_crates(CrateSettings::new(cap,1.0));
+            let mut b=Battle::new_configured_round(2,options,None,4399,false,false).unwrap();
+            let idle=vec![TankInput::default();2];
+            for t in 1..=550 {
+                b.step(&idle).unwrap();
+                if let Some(attempt)=b.last_drop_attempt() {
+                    assert!((350..=550).contains(&t));
+                    let n=b.last_events().iter().filter(|e|matches!(e,SimEvent::CrateSpawned{..})).count();
+                    if cap==0 {assert_eq!(attempt,crate::DropAttempt::Full);}
+                    else {assert_eq!(attempt,crate::DropAttempt::Placed(n));assert_eq!(n,1);}
+                    let restored=Battle::from_state_bytes(&b.to_state_bytes()).unwrap();
+                    assert_eq!(restored.last_drop_attempt(),None);
+                    assert_eq!(restored.to_state_bytes(),b.to_state_bytes());
+                    break;
+                }
+                assert!(t<550);
+            }
+        }
+    }
     #[test]
     fn t12_death_precedes_first_drop_and_transition_resets_clock() {
         for n in [2,5] {

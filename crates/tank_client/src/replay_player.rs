@@ -403,6 +403,11 @@ impl ReplayPlayer {
         })
     }
 
+    /// T7 data only: rebuild from recorded changes even after a backward seek. No UI or Bot access.
+    pub fn display_at_current_tick(&self)->tank_core::DisplayBoard{
+        self.replay.display_at(self.current_tick())
+    }
+
     pub fn replay(&self) -> &TtrepReplay {
         &self.replay
     }

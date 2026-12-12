@@ -1108,6 +1108,7 @@ mod tests {
                 position: Point::new(60.0, 50.0),
             },
             SimEvent::ShieldHit {
+                shooter:0,
                 owner: 1,
                 position: Point::new(70.0, 50.0),
             },

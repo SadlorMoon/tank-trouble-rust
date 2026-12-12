@@ -13,9 +13,13 @@ import shutil
 import statistics
 import subprocess
 import tempfile
+import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools/benchmarks"))
+from train_4399 import measurements
+
 TIMES = (75, 100, 125)
 ITEMS = "laser frag gatling homing remote death_ray mine shield el_toro".split()
 
@@ -63,10 +67,10 @@ def compare(out, tmp, rounds, seed):
                 "node": subprocess.check_output(["node", "-v"], text=True).strip(), "binary_sha256": {}}
     for first in TIMES:
         mode.write_text(original.replace("BRAWL_FIRST_TICK: u64 = 75;", f"BRAWL_FIRST_TICK: u64 = {first};"), encoding="utf8")
-        subprocess.run(["cargo", "build", "-p", "tank_arena", "--locked", "--no-default-features"],
+        subprocess.run(["cargo", "build", "-p", "tank_arena", "--release", "--locked", "--no-default-features"],
                        check=True, cwd=src, env=env)
         bins[first] = tmp / f"arena_{first}"
-        shutil.copy2(target / "debug/tank_arena", bins[first])
+        shutil.copy2(target / "release/tank_arena", bins[first])
         rules = subprocess.check_output([bins[first], "rules", "--json"])
         assert json.loads(rules)["modes"]["brawl"]["first_tick"] == first
         metadata["binary_sha256"][first] = sha(bins[first])
@@ -116,15 +120,21 @@ def summarize(out):
         key=f.name.split("_slot")[0]
         reports=[json.loads((out / (key+f"_slot{s}.json")).read_bytes()) for s in (0,1)]
         rows=[r["round_details"] for r in reports]
-        assert [(r["seed"],r["opening_items"],r["initial_checksum"]) for r in rows[0]] == [
-                 (r["seed"],r["opening_items"],r["initial_checksum"]) for r in rows[1]]
+        assert [(r["seed"],r["opening_items"],r["initial_checksum"],r["layout_id"]) for r in rows[0]] == [
+                 (r["seed"],r["opening_items"],r["initial_checksum"],r["layout_id"]) for r in rows[1]]
         abnormalities = []
         for side,report in enumerate(reports):
             for s in report["per_slot"]:
                 if s["timeouts"] or s["invalid_replies"] or s["crashed_at"] or s["end_status"] not in (None,"ok","exited"):
                     abnormalities.append([side, s["slot"],s["timeouts"],s["invalid_replies"],s["crashed_at"],s["end_status"],
                                           s["first_timeout_ticks"],s["first_invalid_reply_ticks"]])
-        summary[key] = {**coverage(rows[0]+rows[1]),"abnormal":abnormalities}
+        sample = [{"case": {"candidate_slots": [side]}, "detail": d}
+                  for side, rounds in enumerate(rows) for d in rounds]
+        healthy = [row for row in sample if not any(
+            s["timeouts"] or s["invalid_replies"] or s["crashed_at"] is not None
+            for s in row["detail"]["seats"])]
+        summary[key] = {**coverage(rows[0]+rows[1]),"abnormal":abnormalities,
+                        "all": measurements(sample), "normal": measurements(healthy)}
     (out/"summary.json").write_text(json.dumps(summary,indent=2),encoding="utf8")
 
 

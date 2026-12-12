@@ -422,7 +422,7 @@ pub fn build_visible_events(
                     y: position.y,
                 })
             }
-            SimEvent::ShieldHit { owner, position } => Some(SimEventObs::ShieldHit {
+            SimEvent::ShieldHit { owner, position, .. } => Some(SimEventObs::ShieldHit {
                 owner,
                 x: position.x,
                 y: position.y,
@@ -512,10 +512,15 @@ pub struct BotAction {
     pub right: bool,
     #[serde(default, alias = "shoot")]
     pub fire: bool,
-    #[serde(default)]
+    #[serde(default,deserialize_with="read_thought",skip_serializing_if="Option::is_none")]
     pub thought: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub say: Option<String>,
+}
+
+// A missing field means no update; explicit null is an immediate clear.
+fn read_thought<'de,D:serde::Deserializer<'de>>(d:D)->Result<Option<String>,D::Error>{
+    Ok(Some(Option::<String>::deserialize(d)?.unwrap_or_default()))
 }
 
 impl BotAction {

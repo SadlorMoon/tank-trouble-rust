@@ -1007,6 +1007,48 @@ pub struct NetTeamMsg {
 }
 
 const RESET_HUMAN_INPUT_BYTE: u8 = 0x80;
+// T13: bounded versioned display trailer. Not a second communication channel:
+// participants' bot processes consume only visible events + filtered team_msgs.
+const DISPLAY_TAG:u8=0x56;
+pub fn append_display(bytes:&mut Vec<u8>,events:&[tank_core::DisplayEvent]) {
+    if events.is_empty(){return;}
+    bytes.push(DISPLAY_TAG);
+    let count=events.len().min(2*MAX_TANKS);
+    bytes.push(count as u8);
+    for item in &events[..count]{ item.encode(bytes); }
+}
+
+fn read_display(r:&mut Reader<'_>,limit:usize)->Result<Vec<tank_core::DisplayEvent>,NetError> {
+    if r.remaining()==0 || r.bytes[r.pos]!=DISPLAY_TAG {return Ok(vec![]);}
+    let _=r.u8()?;
+    let count=usize::from(r.u8()?);
+    if count>limit || r.remaining()>tank_core::display::MAX_DISPLAY_BYTES{return Err(NetError::LimitExceeded("display"));}
+    let mut raw=r.slice(r.remaining())?;
+    let mut out=Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(tank_core::DisplayEvent::decode(&mut raw).ok_or(NetError::InvalidTag(DISPLAY_TAG))?);
+    }
+    if !raw.is_empty(){return Err(NetError::InvalidTag(DISPLAY_TAG));}
+    Ok(out)
+}
+
+pub fn encode_bot_input(tick:u64,input:u8,checksum:Option<u64>,say:Option<&str>,
+    thought:Option<&str>,info:Option<&tank_core::BotProfile>)->Vec<u8>{
+    let mut out=encode_client_input_ext(tick,input,checksum,None,say);
+    if thought.is_none() && info.is_none(){return out;}
+    if say.and_then(tank_core::sanitize_team_msg).is_none(){
+        out.extend_from_slice(&[0;9]);out.extend_from_slice(&[TEAM_COMMS_EXT_TAG,0,0]);
+    }
+    let mut events=vec![];
+    if let Some(profile)=info {events.push(tank_core::DisplayEvent::Profile{slot:0,info:profile.clone()});}
+    if let Some(raw)=thought {
+        let text=tank_core::display::clean_label(raw,tank_core::display::THOUGHT_CHARS);
+        let remaining=if text.is_empty(){0}else{tank_core::display::THOUGHT_TTL};
+        events.push(tank_core::DisplayEvent::Thought{slot:0,text,remaining});
+    }
+    append_display(&mut out,&events);out
+}
+
 const TEAM_COMMS_EXT_TAG: u8 = 0x53; // 'S'
 
 /// 线缆向后兼容地编码 `ClientMsg::InputTick`（支持可选鼠标坐标与可选队内发言 `say`）：
@@ -1052,15 +1094,19 @@ pub fn encode_client_input_ext(
 pub fn decode_client_msg_ext(
     bytes: &[u8],
 ) -> Result<(ClientMsg, Option<MouseAimInput>, Option<String>), NetError> {
+    decode_client_display(bytes).map(|(msg,mouse,say,_)|(msg,mouse,say))
+}
+pub type ClientDisplay = (ClientMsg, Option<MouseAimInput>, Option<String>, Vec<tank_core::DisplayEvent>);
+pub fn decode_client_display(bytes:&[u8])->Result<ClientDisplay,NetError>{
     let (tag, mut r) = Reader::open(bytes)?;
     if tag != 4 {
-        return Ok((ClientMsg::decode(bytes)?, None, None));
+        return Ok((ClientMsg::decode(bytes)?, None, None, vec![]));
     }
     let tick = r.u64()?;
     let raw_input = r.u8()?;
     let client_checksum = if r.bool()? { Some(r.u64()?) } else { None };
     if raw_input == RESET_HUMAN_INPUT_BYTE {
-        return Ok((ClientMsg::ResetHumanInput { tick }, None, None));
+        return Ok((ClientMsg::ResetHumanInput { tick }, None, None, vec![]));
     }
     let mouse = if r.remaining() > 0 {
         let mode = r.u8()?;
@@ -1088,6 +1134,7 @@ pub fn decode_client_msg_ext(
         ClientMsg::decoded_input(tick, raw_input, client_checksum),
         mouse,
         say,
+        read_display(&mut r,2)?,
     ))
 }
 
@@ -1106,6 +1153,11 @@ pub fn encode_tick_broadcast_ext(
 /// Sender-only confirmation is separate from team deliveries; older decoders skip the trailer.
 pub fn encode_tick_broadcast_with_receipt(frame: &TickFrame, mouse_aims: &[Option<MouseAimInput>],
     team_msgs: &[NetTeamMsg], accepted_self: Option<&NetTeamMsg>) -> Vec<u8> {
+    encode_tick_display(frame,mouse_aims,team_msgs,accepted_self,&[])
+}
+
+pub fn encode_tick_display(frame:&TickFrame,mouse_aims:&[Option<MouseAimInput>],
+    team_msgs:&[NetTeamMsg],accepted_self:Option<&NetTeamMsg>,display:&[tank_core::DisplayEvent])->Vec<u8>{
     let receipt = accepted_self.and_then(|msg| tank_core::sanitize_team_msg(&msg.text).map(|s| (msg.from,s)));
     let cleaned: Vec<(u8, u64, String)> = team_msgs
         .iter()
@@ -1114,7 +1166,7 @@ pub fn encode_tick_broadcast_with_receipt(frame: &TickFrame, mouse_aims: &[Optio
         })
         .take(MAX_TANKS)
         .collect();
-    if cleaned.is_empty() && receipt.is_none() {
+    if cleaned.is_empty() && receipt.is_none() && display.is_empty() {
         return encode_tick_broadcast_with_mouse(frame, mouse_aims);
     }
     let mut bytes = ServerMsg::TickBroadcast(frame.clone()).encode();
@@ -1153,6 +1205,7 @@ pub fn encode_tick_broadcast_with_receipt(frame: &TickFrame, mouse_aims: &[Optio
         bytes.extend_from_slice(&(text.len() as u16).to_le_bytes());
         bytes.extend_from_slice(text.as_bytes());
     }
+    append_display(&mut bytes,display);
     bytes
 }
 
@@ -1166,9 +1219,19 @@ pub fn decode_server_msg_ext(
 
 pub type ServerWithReceipt = (ServerMsg, Vec<Option<MouseAimInput>>, Vec<NetTeamMsg>, Option<NetTeamMsg>);
 pub fn decode_server_with_receipt(bytes: &[u8]) -> Result<ServerWithReceipt,NetError> {
+    decode_server_display(bytes).map(|(msg,aims,team,receipt,_)|(msg,aims,team,receipt))
+}
+pub type ServerDisplay=(ServerMsg,Vec<Option<MouseAimInput>>,Vec<NetTeamMsg>,Option<NetTeamMsg>,Vec<tank_core::DisplayEvent>);
+pub fn decode_server_display(bytes:&[u8])->Result<ServerDisplay,NetError>{
     let (tag, mut r) = Reader::open(bytes)?;
     if tag != 4 {
-        return Ok((ServerMsg::decode(bytes)?, Vec::new(), Vec::new(), None));
+        let msg=ServerMsg::decode(bytes)?;
+        let display=if let ServerMsg::StateSnapshot{ref state_bytes,..}=msg {
+            let _=r.slice(12+state_bytes.len())?;
+            if r.remaining()>=9 && r.bytes[r.pos]==SNAPSHOT_BRAWL_EXT_TAG {let _=r.slice(9)?;}
+            read_display(&mut r,2*MAX_TANKS)?
+        } else {vec![]};
+        return Ok((msg, Vec::new(), Vec::new(), None,display));
     }
     let tick = r.u64()?;
     let n = usize::from(r.u8()?);
@@ -1216,14 +1279,15 @@ pub fn decode_server_with_receipt(bytes: &[u8]) -> Result<ServerWithReceipt,NetE
                     });
                 }
             }
-            if r.remaining() > 0 && r.u8()? == 0x54 {
+            if r.remaining() > 0 && r.bytes[r.pos] == 0x54 {
+                let _=r.u8()?;
                 let from=r.u8()?;
                 let raw=r.str(tank_core::MAX_TEAM_MSG_BYTES)?;
                 receipt=tank_core::sanitize_team_msg(&raw).map(|text| NetTeamMsg{ from,tick,text });
             }
         }
     }
-    Ok((ServerMsg::TickBroadcast(TickFrame { tick, inputs, server_checksum }), mouse_aims, team_msgs, receipt))
+    Ok((ServerMsg::TickBroadcast(TickFrame { tick, inputs, server_checksum }), mouse_aims, team_msgs, receipt, read_display(&mut r,2*MAX_TANKS)?))
 }
 
 /// 线缆向后兼容地编码 `ServerMsg::StateSnapshot`：当 `next_brawl_crate_tick` 为 `None` 时
@@ -1722,6 +1786,35 @@ mod tests {
                 ClientMsg::decode(&bad_team),
                 Err(NetError::InvalidTag(t)) if t == invalid_team
             ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+    use tank_core::{BotProfile,DisplayEvent};
+    #[test]
+    fn t13_display_trailer_does_not_alias_chat_mouse_or_legacy_brawl(){
+        let info=BotProfile::new("bot","author","v1","#abcdef");
+        for say in [None,Some("hi")]{
+            let raw=encode_bot_input(8,4,Some(90),say,Some("一二三四五六七八九"),Some(&info));
+            let (m,mouse,got,events)=decode_client_display(&raw).unwrap();
+            assert_eq!(got.as_deref(),say);assert_eq!(mouse,None);
+            assert_eq!(decode_client_msg_ext(&raw).unwrap().0,m);
+            assert!(matches!(&events[1],DisplayEvent::Thought{text,..} if text=="一二三四五六七八"));
+            assert!(decode_client_display(&raw[..raw.len()-1]).is_err());
+            let frame=TickFrame{tick:9,inputs:vec![4,0],server_checksum:Some(91)};
+            let msgs:Vec<_>=say.map(|s|NetTeamMsg{from:0,tick:8,text:s.into()}).into_iter().collect();
+            let packet=encode_tick_display(&frame,&[],&msgs,msgs.first(),&events);
+            let (m,_,chat,own,status)=decode_server_display(&packet).unwrap();
+            assert_eq!(m,ServerMsg::TickBroadcast(frame));
+            assert_eq!(status,events);assert_eq!(chat,msgs);assert_eq!(own.is_some(),say.is_some());
+            assert_eq!(decode_server_msg_ext(&packet).unwrap().2,msgs);
+            let mut snap=encode_state_snapshot_ext(9,vec![1,2,3],Some(10));
+            append_display(&mut snap,&events);
+            assert_eq!(decode_server_display(&snap).unwrap().4,events);
+            assert_eq!(decode_state_snapshot_brawl_due(&snap),Some(10));
         }
     }
 }

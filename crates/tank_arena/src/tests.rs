@@ -1386,10 +1386,11 @@ fn sdk_guide_observation_and_protocol_examples_match_engine() {
         format!("每 {} tick 最多 1 条", tank_core::TEAM_MSG_COOLDOWN_TICKS),
         format!("{} 个字符", tank_core::MAX_TEAM_MSG_CHARS),
         format!("上限 {} 字节", tank_core::MAX_TEAM_MSG_BYTES),
-        format!(
-            "{} 字符，仅用于本地遥测",
-            crate::protocol::MAX_THOUGHT_CHARS
-        ),
+        format!("先按 {} 字符截断", crate::protocol::MAX_THOUGHT_CHARS),
+        format!("展示仅保留前 {} 个 Unicode 字符", tank_core::display::THOUGHT_CHARS),
+        format!("每席最多每 {} 拍更新一次", tank_core::TEAM_MSG_COOLDOWN_TICKS),
+        format!("{} 拍过期", tank_core::display::THOUGHT_TTL),
+        format!("四个公开字段各 {} 个 Unicode 字符", tank_core::display::PROFILE_CHARS),
         format!(
             "`{} * unit`",
             rules["weapons"]["laser"]["aimer_length_units"]
@@ -1621,5 +1622,40 @@ fn t12_rules_observation_and_arena_replay_match_engine() {
             assert_eq!(copy.last_events(),b.last_events());
         }
         assert_eq!(result.telemetry.round_details[0].attempts.len(),if mode==MatchMode::Brawl{2}else{0});
+    }
+}
+
+#[test]
+fn t13_inputs_compat_and_communications_limits_come_from_rules() {
+    let action=|raw:&str|serde_json::from_str::<BotAction>(raw).unwrap().truncated_thought();
+    assert_eq!(action("{}"),None);
+    assert_eq!(action(r#"{"thought":null}"#),Some(String::new()));
+    assert_eq!(action(r#"{"thought":"  "}"#),Some(String::new()));
+    let rules:serde_json::Value=serde_json::from_str(&tank_core::rules::rules_json()).unwrap();
+    let comm=&rules["communications"];
+    assert_eq!(comm["thought_chars"],8);
+    assert_eq!(comm["thought_ttl"],50);
+    assert_eq!(comm["say_chars"],64);
+    assert_eq!(comm["cooldown_ticks"],5);
+    assert_eq!(comm["thought_in_observation"],false);
+}
+
+#[test]
+fn t13_per_round_outcomes_matches_raw_authoritative_counts() {
+    let mode=tank_core::MatchMode::ItemDifferent;
+    let result=run_arena(&ArenaConfig{seed:13007,rounds:18,mode,..ArenaConfig::default()}).unwrap();
+    let details=&result.telemetry.round_details;
+    assert_eq!(details.len(),18);
+    for i in 0..2 {
+        let player=&result.telemetry.per_slot[i];
+        let events=||details.iter().flat_map(|d|d.events.iter()).filter(|e|e.seat==Some(i));
+        assert_eq!(player.shots_fired,events().filter(|e|e.kind=="use").count() as u64);
+        assert_eq!(player.suicides,events().filter(|e|e.kind=="kill"&&e.victim==Some(i)).count() as u64);
+        for d in details {
+            assert_eq!(d.first_death,d.events.iter().filter(|e|e.kind=="kill").map(|e|e.tick).min());
+            assert_eq!(d.seats[i].first_death,d.events.iter().find(|e|e.kind=="kill"&&e.victim==Some(i)).map(|e|e.tick));
+            assert_ne!(d.opening_items[0],d.opening_items[1]);
+            assert!(d.attempts.is_empty());
+        }
     }
 }

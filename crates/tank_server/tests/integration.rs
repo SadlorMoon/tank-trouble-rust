@@ -2356,7 +2356,7 @@ async fn t611_team_qa_across_arena_external_bridge_and_internal_modbot() {
     fs::create_dir_all(&web).unwrap();
     let script = dir.join("bot.py");
     fs::write(&script, include_bytes!("fixtures/team_qa.py")).unwrap();
-    fs::write(dir.join("bot.json"),r#"{"id":"teamqa","name":"TeamQA","author":"T6","version":"1","command":["python","bot.py"]}"#).unwrap();
+    fs::write(dir.join("bot.json"),r##"{"id":"teamqa","name":"TeamQA","author":"T6","version":"1","color":"#458","command":["python","bot.py"]}"##).unwrap();
     let cmd = format!("python -u \"{}\"", script.display());
     let check_traces = || {
         for (slot, expected) in [
@@ -2378,6 +2378,13 @@ async fn t611_team_qa_across_arena_external_bridge_and_internal_modbot() {
         }
     };
     let check_replay = |replay: &tank_core::TtrepReplay| {
+        // The arena recording and the authoritative server recording preserve every seat.
+        let board = replay.display_at(32);
+        for id in 1..4 {
+            assert_eq!(board.thought(id,32),Some(format!("S{id}你好世界🍎💡").as_str()));
+            assert_eq!(board.profile(id),Some(&tank_core::BotProfile::new("TeamQA","T6","1","#458")));
+        }
+        assert!(!replay.encode().unwrap().windows(6).any(|s| s==b"bot.py"));
         let msgs = replay.team_messages();
         for (slot, text) in [
             (1, "Q1"),
@@ -2473,9 +2480,22 @@ async fn t611_team_qa_across_arena_external_bridge_and_internal_modbot() {
     }))
     .await;
     let mut got = Vec::new();
+    let mut host_board = tank_core::DisplayBoard::default();
+    let mut audience = TestClient::connect(&srv.ws_url()).await;
+    audience.send(&ClientMsg::JoinRoom {
+        room_id: "t611qa".into(), player_name: "Spectator".into(),
+        role: SeatRole::Spectator, reconnect_token: None,
+    }).await;
     loop {
-        let (msg, _, msgs) =
-            tank_net::decode_server_msg_ext(&host.recv_raw_binary().await).unwrap();
+        let (msg, _, msgs, _, display) =
+            tank_net::decode_server_display(&host.recv_raw_binary().await).unwrap();
+        let tick = match &msg {
+            ServerMsg::TickBroadcast(f)=>f.tick, ServerMsg::StateSnapshot{tick,..}=>*tick, _=>0,
+        };
+        for event in &display {
+            assert!(!matches!(event,tank_core::DisplayEvent::Thought{slot:3,..}));
+            host_board.apply(tick,event);
+        }
         got.extend(msgs.into_iter().map(|m| (m.from, m.text)));
         match msg {
             ServerMsg::TickBroadcast(f) if f.tick >= 48 => break,
@@ -2483,6 +2503,22 @@ async fn t611_team_qa_across_arena_external_bridge_and_internal_modbot() {
             _ => {}
         }
     }
+    assert!(host_board.thought(1,48).is_some() && host_board.thought(2,48).is_some());
+    assert_eq!(host_board.thought(3,48),None);
+    assert_eq!(host_board.profile(3).unwrap().color, "#458");
+    let mut all = tank_core::DisplayBoard::default();
+    let mut public_chat = Vec::new();
+    loop {
+        let (msg,_,chat,_,events) = tank_net::decode_server_display(&audience.recv_raw_binary().await).unwrap();
+        let tick = match &msg { ServerMsg::TickBroadcast(f)=>f.tick,
+            ServerMsg::StateSnapshot{tick,..}=>*tick,_=>0 };
+        for event in events {all.apply(tick,&event);}
+        public_chat.extend(chat);
+        if tick>=48 {break;}
+    }
+    assert_eq!(all.thought(3,48),Some("S3你好世界🍎💡"));
+    assert!(public_chat.iter().any(|m|m.from==3 && m.text=="private-other-team"));
+    audience.close().await;
     assert_eq!(
         got.len(),
         4,

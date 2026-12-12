@@ -22,7 +22,7 @@ use tank_core::{
     BRAWL_CRATE_INTERVAL_TICKS,
 };
 use tank_net::{
-    decode_server_with_receipt, decode_state_snapshot_brawl_due, encode_client_input_ext, ClientMsg,
+    decode_server_display, decode_state_snapshot_brawl_due, encode_client_input_ext, ClientMsg,
     ExpectedSeatSpec, HostAction, LobbySeat, MatchStartInfo, MouseAimInput, NetTeamMsg,
     RoomConfig, SeatRole, ServerMsg, TickFrame, MAX_PLAYERS,
 };
@@ -118,6 +118,7 @@ pub struct NetClient {
     rtt_ms: Option<u32>,
     desync_detected: bool,
     last_error: Option<String>,
+    display: tank_core::DisplayBoard,
     recent_team_msgs: VecDeque<NetTeamMsg>,
     pending_say: Option<String>,
     last_say_sent_tick: Option<u64>,
@@ -160,6 +161,7 @@ impl NetClient {
             rtt_ms: None,
             desync_detected: false,
             last_error: None,
+            display: Default::default(),
             recent_team_msgs: VecDeque::with_capacity(MAX_RECENT_TEAM_MSGS),
             pending_say: None,
             last_say_sent_tick: None,
@@ -246,6 +248,15 @@ impl NetClient {
 
     pub fn clear_error(&mut self) {
         self.last_error = None;
+    }
+
+    /// Presentation only. No Bot observation or simulation reads this data.
+    pub fn display(&self) -> &tank_core::DisplayBoard { &self.display }
+
+    pub fn team_messages_for(&self, team: Option<u8>) -> impl Iterator<Item=&NetTeamMsg> {
+        self.recent_team_msgs.iter().filter(move |message| {
+            team.is_none_or(|t| self.battle.as_ref().and_then(|b| b.team_of(usize::from(message.from))) == Some(t))
+        })
     }
 
     pub fn recent_team_msgs(&self) -> &VecDeque<NetTeamMsg> {
@@ -360,6 +371,7 @@ impl NetClient {
         self.rtt_ms = None;
         self.desync_detected = false;
         self.last_error = None;
+        self.display = Default::default();
         self.recent_team_msgs.clear();
         self.pending_say = None;
         self.last_say_sent_tick = None;
@@ -388,6 +400,8 @@ impl NetClient {
         self.seats.clear();
         self.seat_names.clear();
         self.desync_detected = false;
+        self.display = Default::default();
+        self.recent_team_msgs.clear();
         self.pending_say = None;
         self.last_say_sent_tick = None;
         self.last_ping_sent_ms = None;
@@ -416,8 +430,8 @@ impl NetClient {
         now_ms: f64,
     ) -> Result<Vec<OnlineStepOutput>, String> {
         let snap_brawl_due = decode_state_snapshot_brawl_due(bytes);
-        let (msg, mouse_aims, team_msgs, own_receipt) =
-            decode_server_with_receipt(bytes).map_err(|e| format!("网络消息解码失败: {e}"))?;
+        let (msg, mouse_aims, team_msgs, own_receipt, display) =
+            decode_server_display(bytes).map_err(|e| format!("网络消息解码失败: {e}"))?;
 
         let mut outputs = Vec::new();
         match msg {
@@ -430,6 +444,10 @@ impl NetClient {
                 config,
                 seats,
             } => {
+                self.display = Default::default();
+                self.recent_team_msgs.clear();
+                self.pending_say = None;
+                self.last_say_sent_tick = None;
                 self.state = NetConnState::InLobby;
                 // A second connection can reach a live match before its old socket has
                 // closed. The temporary spectator token must not replace a player credential.
@@ -474,13 +492,13 @@ impl NetClient {
             }
             ServerMsg::TickBroadcast(frame) => {
                 if let Some(step_out) =
-                    self.handle_tick_broadcast(frame, &mouse_aims, team_msgs, own_receipt)?
+                    self.handle_tick_broadcast(frame, &mouse_aims, team_msgs, own_receipt, &display)?
                 {
                     outputs.push(step_out);
                 }
             }
             ServerMsg::StateSnapshot { tick, state_bytes } => {
-                self.handle_state_snapshot(tick, &state_bytes, snap_brawl_due)?;
+                self.handle_state_snapshot(tick, &state_bytes, snap_brawl_due, &display)?;
             }
             ServerMsg::Pong {
                 client_time_ms,
@@ -510,6 +528,8 @@ impl NetClient {
         self.state = NetConnState::Disconnected;
         self.auto_stage = None;
         self.desync_detected = false;
+        self.display = Default::default();
+        self.recent_team_msgs.clear();
         self.pending_say = None;
         self.last_say_sent_tick = None;
         self.last_ping_sent_ms = None;
@@ -584,6 +604,9 @@ impl NetClient {
     }
 
     pub fn queue_team_say(&mut self, text: &str) -> bool {
+        if self.role != SeatRole::BotBridge || self.your_slot.is_none() || self.state != NetConnState::InMatch {
+            return false;
+        }
         let Some(clean) = tank_core::sanitize_team_msg(text) else {
             return false;
         };
@@ -839,6 +862,7 @@ impl NetClient {
                 self.match_fixed_maze,
                 names,
             ));
+            if let Some(rec) = &mut self.recorder { rec.record_display_anchor(&self.display, b.tick()); }
         }
         Some(("online_partial".to_string(), bytes))
     }
@@ -1147,6 +1171,10 @@ impl NetClient {
     fn handle_match_start(&mut self, info: MatchStartInfo) -> Result<(), String> {
         self.flush_active_recorder(1);
         self.auto_stage = None;
+        self.display = Default::default();
+        self.recent_team_msgs.clear();
+        self.pending_say = None;
+        self.last_say_sent_tick = None;
 
         let tank_count = usize::from(info.tank_count);
         let mut battle = Battle::new_configured_round(
@@ -1203,6 +1231,7 @@ impl NetClient {
         mouse_aims: &[Option<MouseAimInput>],
         team_msgs: Vec<NetTeamMsg>,
         own_receipt: Option<NetTeamMsg>,
+        display: &[tank_core::DisplayEvent],
     ) -> Result<Option<OnlineStepOutput>, String> {
         let Some(battle) = self.battle.as_mut() else {
             return Ok(None);
@@ -1287,6 +1316,19 @@ impl NetClient {
         }
         // 4. Handle round transitions & post-step `brawl_mode` extra crate cadence (`room.rs:1851-1885`).
         let round_changed = battle.round_number() != prev_round;
+        if round_changed {
+            self.recent_team_msgs.clear();
+            self.display.clear_round();
+            self.pending_say = None;
+        }
+        for ev in display {
+            if !self.display.snapshot(new_tick).contains(ev) {
+                self.display.apply(new_tick, ev);
+                if !round_changed {
+                    if let Some(rec) = &mut self.recorder { rec.record_display(ev); }
+                }
+            }
+        }
         if !round_changed && self.brawl_mode && battle.finish_legacy_brawl_tick(&mut self.next_brawl_crate_tick) {
             if let Some(rec)=self.recorder.as_mut(){rec.record_post_brawl_crate();}
         }
@@ -1334,6 +1376,7 @@ impl NetClient {
                     self.match_fixed_maze,
                     self.seat_names.clone(),
                 ));
+                if let Some(rec) = &mut self.recorder { rec.record_display_anchor(&self.display, new_tick); }
             }
         }
 
@@ -1355,6 +1398,7 @@ impl NetClient {
         tick: u64,
         state_bytes: &[u8],
         snap_brawl_due: Option<u64>,
+        display: &[tank_core::DisplayEvent],
     ) -> Result<(), String> {
         if self.battle.as_ref().is_some_and(|b|tick < b.tick()) {return Ok(());}
         let corrected_battle = Battle::from_state_bytes(state_bytes)
@@ -1372,6 +1416,9 @@ impl NetClient {
         self.last_snapshot_req_tick = None;
 
         if previous.is_some_and(|(round, _)| round != corrected_battle.round_number()) {
+            self.display.clear_round();
+            self.recent_team_msgs.clear();
+            self.pending_say = None;
             self.next_brawl_crate_tick = None;
             self.last_say_sent_tick = None;
         }
@@ -1394,6 +1441,7 @@ impl NetClient {
             self.next_brawl_crate_tick = None;
         }
 
+        let new_segment = self.recorder.is_none() || !matches!(previous,Some((_,true)));
         let names = self.recorder_names_for_battle(&corrected_battle);
         match previous {
             None => {
@@ -1438,6 +1486,24 @@ impl NetClient {
                     names,
                 ));
                 self.battle = Some(corrected_battle);
+            }
+        }
+        // A personalized snapshot includes only this identity's authorized data. Replace
+        // the projection, so missing entries also revoke stale text after a missed frame.
+        let old = self.display.snapshot(tick);
+        self.display = Default::default();
+        for event in display { self.display.apply(tick, event); }
+        if let Some(rec) = &mut self.recorder {
+            if new_segment { rec.record_display_anchor(&self.display, tick); }
+            else {
+                for ev in display.iter().filter(|e| !old.contains(e)) { rec.record_display(ev); }
+                for ev in old {
+                    if let tank_core::DisplayEvent::Thought { slot, .. } = ev {
+                        if self.display.thought(usize::from(slot),tick).is_none() {
+                            rec.record_display(&tank_core::DisplayEvent::Thought{slot,text:String::new(),remaining:0});
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -1882,7 +1948,7 @@ mod tests {
             ..RoomConfig::default()
         };
         let mut client = NetClient::new();
-        client.connect("ws://127.0.0.1:18080/ws", "t4-room", "Red1", SeatRole::Human, None);
+        client.connect("ws://127.0.0.1:18080/ws", "t4-room", "Red1", SeatRole::BotBridge, None);
         let _ = client.drain_outbound();
 
         let welcome = ServerMsg::Welcome {
@@ -1893,7 +1959,7 @@ mod tests {
             room_id: "t4-room".to_string(),
             config: cfg,
             seats: vec![
-                make_seat(0, true, SeatRole::Human, "Red1", Some(0)),
+                make_seat(0, true, SeatRole::BotBridge, "Red1", Some(0)),
                 make_seat(1, true, SeatRole::Human, "Red2", Some(0)),
                 make_seat(2, true, SeatRole::ServerLaika, "Blue1", Some(1)),
                 make_seat(3, true, SeatRole::ServerLaika, "Blue2", Some(1)),
@@ -2659,5 +2725,48 @@ mod mode_sync_tests {
             assert_eq!(s.battle().to_state_bytes(),authority.to_state_bytes());
             assert_eq!(c.battle().unwrap().to_state_bytes(),authority.to_state_bytes());
         }
+    }
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::*;
+    use crate::replay_player::ReplayPlayer;
+    #[test]
+    fn t13_human_readonly_role_reset_and_replay_seek_restore_remaining_ttl(){
+        let mut client=NetClient::new();
+        client.connect("ws://127.0.0.1:18080/ws","view","user",SeatRole::Spectator,None);
+        let cfg=RoomConfig::default();
+        client.on_ws_binary(&ServerMsg::MatchStart(MatchStartInfo{seed:78,tank_count:2,
+            fixed_maze:None,options:cfg.to_battle_options(),seat_names:vec!["X".into(),"Y".into()],
+            your_slot:None,mode:tank_core::MatchMode::Classic,brawl_mode:false,
+            spread_spawns:false,team_2v2:false}).encode(),0.).unwrap();
+        let thought = tank_core::DisplayEvent::Thought{slot:1,text:"visible".into(),remaining:50};
+        let chat=NetTeamMsg{from:1,tick:0,text:"hello".into()};
+        for tick in 1..=60 {
+            let raw=tank_net::encode_tick_display(&TickFrame{tick,inputs:vec![0,0],server_checksum:None},&[],
+                if tick==1{std::slice::from_ref(&chat)}else{&[]},None,
+                if tick==1{std::slice::from_ref(&thought)}else{&[]});
+            client.on_ws_binary(&raw,40.*tick as f64).unwrap();
+            if tick==25 {
+                assert_eq!(client.display().thought(1,25),Some("visible"));
+                client.flush_partial_replay_for_unload().unwrap();
+            }
+        }
+        let (_,raw)=client.flush_partial_replay_for_unload().unwrap();
+        let replay=tank_core::TtrepReplay::decode(&raw).unwrap();
+        let mut player=ReplayPlayer::from_decoded(replay).unwrap();
+        for t in [35,0,25,26,9,35] {
+            player.seek_to_tick(t);
+            assert_eq!(player.display_at_current_tick().thought(1,u64::from(t)),(t<26).then_some("visible"));
+        }
+        assert_eq!(client.recent_team_msgs().len(),1);
+        client.role=SeatRole::Human;
+        client.on_ws_binary(&ServerMsg::Welcome{client_id:1,reconnect_token:5,your_slot:Some(0),is_host:false,
+            room_id:"view".into(),config:cfg,seats:vec![]}.encode(),2500.).unwrap();
+        assert!(client.recent_team_msgs().is_empty());
+        assert!(client.display().thought(1,1).is_none());
+        client.state=NetConnState::InMatch;
+        assert!(!client.queue_team_say("no"));
     }
 }

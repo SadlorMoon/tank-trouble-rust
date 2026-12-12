@@ -26,6 +26,8 @@ SUBCOMMANDS:
 
 ARENA OPTIONS:
   --bot <SPEC>                Repeatable (2..=8): `laika` | `cmd:<COMMAND>`
+  --bot-dir SLOT:PATH         Explicit working directory for that command Bot
+  --no-team-chat              Drop say (including delivery and replay)
   --name <NAME>               Repeatable display name per slot (defaults to Laika1/Bot1/etc.)
   --seed <u64>                Initial RNG seed (default: 4399; round r uses seed + r)
   --rounds <usize>            Number of rounds to run (default: 1)
@@ -36,7 +38,8 @@ ARENA OPTIONS:
   --crate-interval <f64>      Crate spawn interval multiplier, 0.05..=2.0 (default: 1.0)
   --mode classic|brawl|item   Classic (default), fixed 75+50n drops or opening items only
   --item-mode same|different  Item variant (default: same); nine-item independent rotation
-  --item-pool shield,laser    Targeted drill, unique items only; default full nine\n  --item-seed N --item-index N  Training deck and zero-based draw offset (item only)
+  --item-pool shield,laser    Targeted drill, unique items only; default full nine
+  --item-seed N --item-index N  Training deck and zero-based draw offset (item only)
   --brawl-crates              Legacy extra spawns after classic first wave; not --mode brawl
   --timeout-ms <u64>          Per-tick bot reply budget in ms; timeout keeps previous keys (default: {DEFAULT_BOT_TIMEOUT_MS})
   --start-weapon <SLOT>:<W>   Repeatable: bullet|laser|frag|gatling|homing|remote|rc_missile|death_ray|mine
@@ -295,6 +298,13 @@ fn parse_args_from(raw_args: Vec<String>) -> Result<CliCommand, String> {
             }
             "--open-dead-ends" => {
                 open_dead_ends = true;
+            }
+            "--no-team-chat"=>config.team_chat=false,
+            "--bot-dir"=>{
+                let raw=args.next().ok_or("missing --bot-dir SLOT:PATH")?;
+                let (id,dir)=raw.split_once(':').ok_or("expected --bot-dir SLOT:PATH")?;
+                let slot=id.parse().map_err(|_|"invalid --bot-dir slot")?;
+                if dir.is_empty() || config.bot_dirs.insert(slot,PathBuf::from(dir)).is_some(){return Err("missing or duplicate --bot-dir".into());}
             }
             "--mode" => {
                 let value=args.next().ok_or("--mode requires classic|brawl|item")?;

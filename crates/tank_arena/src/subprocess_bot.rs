@@ -228,6 +228,7 @@ pub fn split_command_args(cmd: &str) -> Vec<String> {
 pub struct SubprocessStepOutcome {
     pub input: TankInput,
     pub say: Option<String>,
+    pub thought: Option<String>,
     pub timed_out: bool,
 }
 
@@ -293,6 +294,9 @@ pub struct SubprocessBot {
 
 impl SubprocessBot {
     pub fn spawn(command: &str, timeout: Duration) -> Result<Self, String> {
+        Self::spawn_in(command,timeout,None)
+    }
+    pub fn spawn_in(command:&str,timeout:Duration,dir:Option<&std::path::Path>)->Result<Self,String>{
         let args = split_command_args(command);
         let Some((program, rest)) = args.split_first() else {
             return Err("bot command is empty".to_string());
@@ -306,7 +310,15 @@ impl SubprocessBot {
             program.clone()
         };
 
-        let mut cmd = Command::new(&resolved_program);
+        // With a per-seat cwd, resolve a packaged executable before Command::spawn.
+        // Windows does not use the child cwd when resolving the executable.
+        let in_dir = dir.map(|d|d.join(&resolved_program))
+            .filter(|p| p.is_file() && !is_generic_python_command(program))
+            .map(|p|p.canonicalize()).transpose()
+            .map_err(|e| format!("cannot resolve bot executable: {e}"))?;
+        let mut cmd = Command::new(in_dir.as_deref().unwrap_or_else(||std::path::Path::new(&resolved_program)));
+        if let Some(directory)=dir{cmd.current_dir(directory);}
+        cmd.env("PYTHONDONTWRITEBYTECODE","1");
         cmd.args(rest)
             .env("PYTHONUTF8", "1")
             .env("PYTHONIOENCODING", "utf-8")
@@ -503,14 +515,13 @@ impl SubprocessBot {
                             self.max_processed_us = self.max_processed_us.max(start.elapsed().as_micros() as u64);
                             self.total_latency_us = self.total_latency_us.saturating_add(elapsed_us);
                             self.max_latency_us = self.max_latency_us.max(elapsed_us);
-                            if let Some(thought) = action.truncated_thought() {
-                                if !thought.is_empty() {
-                                    self.last_thought = Some(thought);
-                                }
+                            if let Some(thought)=action.truncated_thought(){
+                                self.last_thought=(!thought.is_empty()).then_some(thought);
                             }
                             return SubprocessStepOutcome {
                                 input: action.to_tank_input(),
                                 say: action.sanitized_say(),
+                                thought: action.truncated_thought(),
                                 timed_out: false,
                             };
                         }

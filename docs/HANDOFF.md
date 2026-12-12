@@ -65,7 +65,7 @@
   # 同目录 Assets/{Tank,GameTank,Crate,Laika}.swf 均可按此方式取出
   ```
 - **`local_assets/skins/4399_original/` & `local_assets/sounds/4399_original/`**：默认加载的 4399 原版贴图（含 `tank/`、`crates/`、`projectiles/`、`effects/`、`laika/` 及 `T6.11` 新增的 `hud/classic_tank_*.png` `#304` 侧视坦克五层染色贴图）与 31 种原版音效。
-- **`sdk/` & `tools/publish_sdk_blackbox.py`**：面向外部 AI 的黑盒 Bot SDK 模板、`sim.wasm`、Python / Node 两个模拟器封装与干净 staging 17 文件精确白名单打包器。
+- **`sdk/` & `tools/publish_sdk_blackbox.py`**：面向外部 AI 的黑盒 Bot SDK 模板、`sim.wasm`、Python / Node 两个模拟器封装与干净 staging 19 文件精确白名单打包器。
 
 ---
 
@@ -74,7 +74,7 @@
 当前已交付 T10（`main@1aeb562`）、T11（`main@5add58a`）与 Windows 黑盒 SDK（`sdk-blackbox@7833ca4`）。T10 修复回复截止、评测异常分类、事件计数、残局推演与工具设置。T11 覆盖录像、重连、乱斗事件、结算日志、全屏和资源统计。下面保留较早阶段的验收记录，涉及新模式和观战可见性的变化以 T12 / T13 任务单为准。
 
 1. **Bot SDK、联机接入与队内通信后端（`T0.1～T0.8`、`T2.1`、`T3`、`T4` 后端）**：
-   - `tank_arena rules --json`（`max_tanks: 8`）、`sdk/sim.wasm`（修复飞行中追踪弹 `missile_launched` 探针，60 种子 `unexplained = 0`）、每帧经 `visible_for` 过滤的 12 种 `SimEvent` 事件流、`tank_arena connect` 外部 Bot 联机桥接、`BotAction.say` ↔ `TickObservation.team_msgs`（64 字符上限、5-tick 限频、敌队与观战零泄露、覆盖 `Arena` / 外部 `BotBridge` / 房间内置子进程 `ModBot` 三条路径并记入 `.ttrep` v2 `TeamSay`）。
+   - `tank_arena rules --json`（`max_tanks: 8`）、`sdk/sim.wasm`（修复飞行中追踪弹 `missile_launched` 探针，60 种子 `unexplained = 0`）、每帧经 `visible_for` 过滤的 12 种 `SimEvent` 事件流、`tank_arena connect` 外部 Bot 联机桥接、`BotAction.say` ↔ `TickObservation.team_msgs`（64 字符上限、5-tick 限频、敌队与临时观战零泄露；T13 正式观众可见全部，真人只读、覆盖 `Arena` / 外部 `BotBridge` / 房间内置子进程 `ModBot` 三条路径并记入 `.ttrep` v2 `TeamSay`）。
 2. **全 Rust 跨平台前端与原版 4399 舞台/HUD/特效还原（`T6.0～T6.11`）**：
    - 完整替代并物理删除全部旧版手写业务 JS 与旧 `tank_wasm`；
    - **正式局经典舞台构图与防遮挡（`T6.11` 2.1）**：对齐 `frame_53.as:1722-1737`（`712×490` 舞台内 `10px` 边距、水平居中、纵向贴上 `y ≈ 10` 而非垂直居中），紧凑窗口下右侧 9 钮栏自动折叠为底缘右下角「菜单/快捷」按钮，对迷宫最右列 **0 遮挡、0 鼠标抢占**；且屏震偏移纳入统一呈现相机矩阵，震屏瞬间鼠标瞄准反算误差 `< 2e-5` 世界单位；
@@ -125,7 +125,7 @@
   - 正常游戏主页：`http://127.0.0.1:8080/`（支持 `?seed=137&preset=2p&autostart=1` 快速进场）
   - 10 舞台特效展台：`http://127.0.0.1:8080/?vfx=1`（左右新旧对比：`/?vfx=1&compare=1&effect=1`；快捷键 `1..9, 0` 切舞台、`Space` 暂停、`.` 单步 `+1` 拍、`/` `+1/4` 子帧、`M` `0.25x` 慢放、`V` 切画法、`S` 并排对比）
   - 8 车高负载性能压测场：`http://127.0.0.1:8080/?bench=1`
-- **生成黑盒 Bot SDK 分发包**（17 项精确白名单 + SHA-256 校验，要求传入**空/新建**输出目录）：
+- **生成黑盒 Bot SDK 分发包**（19 项精确白名单 + SHA-256 校验，要求传入**空/新建**输出目录）：
   ```powershell
   # 发布必须单独构建 Laika-only，不能复用含策略的默认 release 目录
 $env:CARGO_TARGET_DIR = Join-Path $env:TEMP ("tank-sdk-" + [guid]::NewGuid())

@@ -407,19 +407,27 @@ impl CrateSystem {
         tanks: &[Tank],
         rng: &mut impl GameRng,
         events: &mut Vec<SimEvent>,
-    ) {
+    ) -> Option<crate::DropAttempt> {
         self.timer -= 1.0;
         if self.timer <= 0.0 {
             self.timer = (Self::base_delay(rng)
                 + CRATESPAWNMAZESIZESCALE / self.reachable.len().max(1) as f64)
                 * self.settings.spawn_interval_multiplier();
+            let before = self.boxes.len();
             if !self.first_wave_done {
                 self.first_wave_done = true;
                 self.try_spawn_fair_first_wave(maze, tanks, rng, events);
             } else {
                 self.try_spawn(maze, tanks, rng, events);
             }
+            // Observation only: retain the original timer, branches and RNG order verbatim.
+            return Some(match self.boxes.len() - before {
+                0 if before >= self.settings.max_crates() => crate::DropAttempt::Full,
+                0 => crate::DropAttempt::NoPosition,
+                n => crate::DropAttempt::Placed(n),
+            });
         }
+        None
     }
 
     fn roll_reward(&self, rng: &mut impl GameRng) -> Option<CrateReward> {

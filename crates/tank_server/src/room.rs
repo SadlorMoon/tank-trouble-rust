@@ -16,7 +16,7 @@ use tank_core::{
     SimEvent, TankInput, MAX_TANKS,
 };
 use tank_net::{
-    decode_input_byte, encode_input_byte, encode_state_snapshot_ext, encode_tick_broadcast_with_receipt,
+    decode_input_byte, encode_input_byte, encode_state_snapshot_ext, encode_tick_display,
     encode_tick_broadcast_with_mouse, ClientMsg, ExpectedSeatSpec, HostAction, LobbySeat,
     MatchStartInfo, MouseAimInput, NetTeamMsg, RoomConfig, SeatRole, ServerMsg, TickFrame,
     MAX_PLAYERS,
@@ -71,6 +71,7 @@ pub(crate) enum RoomCommand {
         msg: ClientMsg,
         mouse_aim: Option<MouseAimInput>,
         say: Option<String>,
+        display: Vec<tank_core::DisplayEvent>,
     },
     Disconnect {
         client_id: u32,
@@ -191,6 +192,8 @@ impl SeatState {
 }
 
 struct ConnectedClient {
+    // None is not enough: unsuccessful reclaims, overflow and ordinary spectators are distinct.
+    formal_spectator: bool,
     next_snapshot: Option<std::time::Instant>,
     slot: Option<u8>,
     tx: mpsc::Sender<OutboundFrame>,
@@ -209,9 +212,10 @@ enum BotWorkerMsg {
 /// execute concurrently within one shared tick deadline without blocking Tokio worker threads.
 struct AsyncServerBot {
     req_tx: Option<std_mpsc::SyncSender<BotWorkerMsg>>,
-    resp_rx: mpsc::UnboundedReceiver<(u64, Option<TankInput>, Option<String>, Instant)>,
+    resp_rx: mpsc::UnboundedReceiver<(u64, Option<TankInput>, Option<String>, Option<String>, Instant)>,
     inbox: Vec<TeamMessageObs>,
     pending_reply_say: Option<String>,
+    pending_reply_thought: Option<String>,
     discard_inflight_say: bool,
     expired: bool,
     reply_deadline: Option<Instant>,
@@ -223,7 +227,7 @@ struct AsyncServerBot {
 impl AsyncServerBot {
     fn new(slot: usize, mut sub: SubprocessBot) -> Self {
         let (req_tx, req_rx) = std_mpsc::sync_channel::<BotWorkerMsg>(1);
-        let (resp_tx, resp_rx) = mpsc::unbounded_channel::<(u64, Option<TankInput>, Option<String>, Instant)>();
+        let (resp_tx, resp_rx) = mpsc::unbounded_channel::<(u64, Option<TankInput>, Option<String>, Option<String>, Instant)>();
         let _ = thread::Builder::new()
             .name(format!("tank-bot-{slot}"))
             .spawn(move || {
@@ -235,7 +239,7 @@ impl AsyncServerBot {
                             if !sub.is_alive() {
                                 break;
                             }
-                            if resp_tx.send((tick, (!outcome.timed_out).then_some(outcome.input), outcome.say, sub.last_received_at().map(Instant::from_std).unwrap_or_else(Instant::now))).is_err() {
+                            if resp_tx.send((tick, (!outcome.timed_out).then_some(outcome.input), outcome.say, outcome.thought, sub.last_received_at().map(Instant::from_std).unwrap_or_else(Instant::now))).is_err() {
                                 break;
                             }
                         }
@@ -251,6 +255,7 @@ impl AsyncServerBot {
             resp_rx,
             inbox: Vec::new(),
             pending_reply_say: None,
+            pending_reply_thought: None,
             discard_inflight_say: false, expired: false, reply_deadline: None,
             last_input: TankInput::default(),
             in_flight_tick: None,
@@ -265,17 +270,19 @@ impl AsyncServerBot {
     fn reset_comms(&mut self) {
         self.inbox.clear();
         self.pending_reply_say = None;
+        self.pending_reply_thought = None;
         self.discard_inflight_say = self.in_flight_tick.is_some();
     }
 
-    fn accept_reply(&mut self, tick: u64, inp: Option<TankInput>, say: Option<String>, delivered: Instant) {
+    fn accept_reply(&mut self, tick: u64, inp: Option<TankInput>, say: Option<String>, thought: Option<String>, delivered: Instant) {
         if self.in_flight_tick == Some(tick) {
             self.in_flight_tick = None;
             if self.expired || self.reply_deadline.take().is_some_and(|deadline| delivered > deadline) { self.expired = false; return; }
             let Some(inp) = inp else { return; };
             self.last_input = inp;
-            if !self.discard_inflight_say && say.is_some() {
+            if !self.discard_inflight_say {
                 self.pending_reply_say = say;
+                self.pending_reply_thought = thought;
             }
             self.discard_inflight_say = false;
         }
@@ -284,7 +291,7 @@ impl AsyncServerBot {
     fn drain_late_replies(&mut self) {
         loop {
             match self.resp_rx.try_recv() {
-                Ok((tick, inp, say, delivered)) => self.accept_reply(tick, inp, say, delivered),
+                Ok((tick, inp, say, thought, delivered)) => self.accept_reply(tick, inp, say, thought, delivered),
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     self.dead = true;
@@ -333,8 +340,8 @@ impl AsyncServerBot {
         loop {
             // The extra handoff interval is not an extension of reply_deadline.
             match time::timeout_at(deadline + Duration::from_millis(2), self.resp_rx.recv()).await {
-                Ok(Some((tick, inp, say, delivered))) => {
-                    self.accept_reply(tick, inp, say, delivered);
+                Ok(Some((tick, inp, say, thought, delivered))) => {
+                    self.accept_reply(tick, inp, say, thought, delivered);
                     if tick == target_tick {
                         return self.last_input;
                     }
@@ -400,6 +407,10 @@ struct ActiveMatch {
     inputs_buf: Vec<TankInput>,
     input_bytes_buf: Vec<u8>,
     mouse_aims_buf: Vec<Option<MouseAimInput>>,
+    display: tank_core::DisplayBoard,
+    display_changes: Vec<tank_core::DisplayEvent>,
+    pending_profile: [Option<tank_core::BotProfile>; MAX_TANKS],
+    pending_thought: [Option<String>; MAX_TANKS],
     last_say_tick: [Option<u64>; MAX_TANKS],
     last_step_team_msgs: Vec<(u8, NetTeamMsg)>,
     checksum_ring: VecDeque<(u64, u64)>,
@@ -480,12 +491,31 @@ impl ActiveMatch {
         }
     }
 
+    fn visible_to(&self, client: &ConnectedClient, event: &tank_core::DisplayEvent) -> bool {
+        matches!(event, tank_core::DisplayEvent::Profile {..})
+            || client.formal_spectator
+            || client.slot.is_some_and(|s| {
+                usize::from(s) == event.slot() || self.battle.team_of(usize::from(s))
+                    .is_some_and(|team| Some(team) == self.battle.team_of(event.slot()))
+            })
+    }
+
     fn encode_snapshot_frame(&self) -> OutboundFrame {
-        OutboundFrame::from_raw(encode_state_snapshot_ext(
+        self.snapshot_for(None)
+    }
+
+    // A shared packet is intrinsically public. Only a directed resync may carry private state.
+    fn snapshot_for(&self, client: Option<&ConnectedClient>) -> OutboundFrame {
+        let mut raw = encode_state_snapshot_ext(
             self.battle.tick(),
             self.battle.to_state_bytes(),
             self.next_brawl_crate_tick,
-        ))
+        );
+        let mut data = self.display.snapshot(self.battle.tick());
+        data.retain(|e| matches!(e,tank_core::DisplayEvent::Profile {..})
+            || client.is_some_and(|c| self.visible_to(c, e)));
+        tank_net::append_display(&mut raw, &data);
+        OutboundFrame::from_raw(raw)
     }
 }
 
@@ -646,6 +676,15 @@ impl Room {
                         seat.fire_edges = HumanFireEdges::default();
                         seat.latest_mouse_aim = None;
                         seat.pending_say = None;
+                        if let Some(active) = &mut self.active_match {
+                            let i = usize::from(slot);
+                            active.pending_profile[i] = None;
+                            active.pending_thought[i] = None;
+                            if let Some(ev) = active.display.clear(i) {
+                                active.recorder.record_display(&ev);
+                                active.display_changes.push(ev);
+                            }
+                        }
                     } else {
                         seat.clear();
                     }
@@ -836,13 +875,26 @@ impl Room {
             .and_then(|s| s.client_id);
     }
 
+    fn broadcast_snapshots(&mut self) {
+        let Some(active) = self.active_match.as_ref() else { return };
+        if !active.display.snapshot(active.battle.tick()).iter()
+            .any(|e| matches!(e, tank_core::DisplayEvent::Thought { .. })) {
+            self.broadcast_frame(active.encode_snapshot_frame());
+            return;
+        }
+        let failed = self.clients.iter().filter_map(|(&id, client)| {
+            client.tx.try_send(active.snapshot_for(Some(client))).is_err().then_some(id)
+        }).collect::<Vec<_>>();
+        if !failed.is_empty() { self.evict_failed_clients(failed); }
+    }
+
     fn send_requested_snapshot(&mut self, client_id: u32) {
         let Some(client) = self.clients.get_mut(&client_id) else {return};
         let now=std::time::Instant::now();
         if client.next_snapshot.is_some_and(|t| now < t) { return; }
         if let Some(active)=&self.active_match {
             client.next_snapshot=Some(now + Duration::from_millis(500));
-            let frame=active.encode_snapshot_frame(); self.send_frame_to(client_id,frame);
+            let frame=active.snapshot_for(Some(client)); self.send_frame_to(client_id,frame);
         }
     }
 
@@ -863,6 +915,8 @@ impl Room {
             return;
         }
 
+        let formal_spectator = role == SeatRole::Spectator && !reconnect_token.is_some_and(|tok|
+            self.seats.iter().any(|s| s.occupied && s.reconnect_token == Some(tok)));
         // Active match path: reconnect seat reclaiming OR mid-match late-join spectator.
         if self.active_match.is_some() {
             if let Some(tok) = reconnect_token {
@@ -886,7 +940,7 @@ impl Room {
 
                     self.clients.insert(
                         client_id,
-                        ConnectedClient { next_snapshot: None, slot: Some(slot),
+                        ConnectedClient { formal_spectator: false, next_snapshot: None, slot: Some(slot),
                             tx,
                         },
                     );
@@ -909,7 +963,7 @@ impl Room {
 
                     if let Some(active) = &self.active_match {
                         let start_msg = ServerMsg::MatchStart(active.match_start_info(Some(slot)));
-                        let snap_frame = active.encode_snapshot_frame();
+                        let snap_frame = active.snapshot_for(self.clients.get(&client_id));
                         self.send_to(client_id, &start_msg);
                         self.send_frame_to(client_id, snap_frame);
                     }
@@ -921,7 +975,7 @@ impl Room {
 
             // Mid-match late-join spectator.
             self.clients
-                .insert(client_id, ConnectedClient { next_snapshot: None, slot: None, tx });
+                .insert(client_id, ConnectedClient { formal_spectator, next_snapshot: None, slot: None, tx });
             self.idle_match_ticks = 0;
 
             let welcome = ServerMsg::Welcome {
@@ -937,7 +991,7 @@ impl Room {
 
             if let Some(active) = &self.active_match {
                 let start_msg = ServerMsg::MatchStart(active.match_start_info(None));
-                let snap_frame = active.encode_snapshot_frame();
+                let snap_frame = active.snapshot_for(self.clients.get(&client_id));
                 self.send_to(client_id, &start_msg);
                 self.send_frame_to(client_id, snap_frame);
             }
@@ -967,7 +1021,7 @@ impl Room {
 
         self.clients.insert(
             client_id,
-            ConnectedClient { next_snapshot: None, slot: assigned_slot,
+            ConnectedClient { formal_spectator, next_snapshot: None, slot: assigned_slot,
                 tx,
             },
         );
@@ -1013,7 +1067,7 @@ impl Room {
 
     #[cfg(test)]
     fn handle_client_message(&mut self, client_id: u32, msg: ClientMsg) {
-        self.handle_client_message_ext(client_id, msg, None, None);
+        self.handle_client_message_ext(client_id, msg, None, None, vec![]);
     }
 
     fn handle_client_message_ext(
@@ -1022,6 +1076,7 @@ impl Room {
         msg: ClientMsg,
         mouse_aim: Option<MouseAimInput>,
         say: Option<String>,
+        display: Vec<tank_core::DisplayEvent>,
     ) {
         if !self.clients.contains_key(&client_id) {
             return;
@@ -1088,8 +1143,20 @@ impl Room {
                             seat.latest_mouse_aim = None;
                         }
                         seat.latest_input = input_byte & 0x1F;
-                        if let Some(clean) = say.as_deref().and_then(tank_core::sanitize_team_msg) {
-                            seat.pending_say = Some(clean);
+                        if let Some(active) = self.active_match.as_mut().filter(|a| {
+                            seat.role == SeatRole::BotBridge && tick >= a.round_start_tick && tick <= a.battle.tick()
+                        }) {
+                            let i = usize::from(slot);
+                            // Reject claimed slot/TTL. A seat can only update itself, never a teammate.
+                            if let Some(clean) = say.as_deref().and_then(tank_core::sanitize_team_msg) {
+                                seat.pending_say = Some(clean);
+                            }
+                            for event in display {
+                                match event {
+                                    tank_core::DisplayEvent::Profile { info, .. } => active.pending_profile[i] = Some(info),
+                                    tank_core::DisplayEvent::Thought { text, .. } => active.pending_thought[i] = Some(text),
+                                }
+                            }
                         }
                     }
                 }
@@ -1137,10 +1204,9 @@ impl Room {
                     if !active.brawl_mode && next==raw_cfg && next.mode != self.config.mode {
                         active.battle.queue_mode(next.mode,active.seed);
                         active.recorder.record_next_mode(next.mode,active.seed);
-                        let snapshot=active.encode_snapshot_frame();
                         self.config=next;
                         self.broadcast_lobby_update(None);
-                        self.broadcast_frame(snapshot);
+                        self.broadcast_snapshots();
                         return;
                     }
                     self.send_to(
@@ -1371,6 +1437,11 @@ impl Room {
                 );
                 active.last_say_tick = [None; MAX_TANKS];
                 active.last_step_team_msgs.clear();
+                active.pending_thought.fill(None);
+                active.display.clear_round();
+                active.display_changes.clear();
+                for seat in &mut self.seats { seat.pending_say = None; }
+                active.recorder.record_display_anchor(&active.display, active.battle.tick());
                 for bot in active.server_bots.iter_mut().flatten() {
                     if let ServerBot::Subprocess(sub) = bot {
                         sub.reset_comms();
@@ -1670,6 +1741,7 @@ impl Room {
         }
 
         let mut seat_names = Vec::with_capacity(tank_count);
+        let mut display = tank_core::DisplayBoard::default();
         let mut server_bots = Vec::with_capacity(tank_count);
         let mut has_server_bots = false;
         let mut has_laika = false;
@@ -1690,8 +1762,13 @@ impl Room {
                     options.battle,
                     actual_seed,
                 );
-                if matches!(bot, ServerBot::Laika(_)) {
+                let actual_kind = if matches!(bot, ServerBot::Laika(_)) {
                     has_laika = true;
+                    0
+                } else { bot_kind };
+                if let Some(info) = bots::resolve_bot_spec(&repo_root, actual_kind) {
+                    display.register(slot, tank_core::BotProfile::new(
+                        &info.name, &info.author, &info.version, &info.color));
                 }
                 server_bots.push(Some(bot));
             } else {
@@ -1708,8 +1785,9 @@ impl Room {
 
         let initial_scores = battle.scores().to_vec();
         let start_tick = battle.tick();
-        let recorder =
+        let mut recorder =
             RoundRecorder::start(&battle, actual_seed, fixed_maze, seat_names.clone());
+        recorder.record_display_anchor(&display, start_tick);
 
         self.active_match = Some(ActiveMatch {
             room_id: self.room_id.clone(),
@@ -1743,6 +1821,10 @@ impl Room {
             inputs_buf: vec![TankInput::default(); tank_count],
             input_bytes_buf: vec![0u8; tank_count],
             mouse_aims_buf: vec![None; tank_count],
+            display_changes: display.snapshot(start_tick),
+            display,
+            pending_profile: std::array::from_fn(|_|None),
+            pending_thought: std::array::from_fn(|_|None),
             last_say_tick: [None; MAX_TANKS],
             last_step_team_msgs: Vec::new(),
             checksum_ring,
@@ -1787,8 +1869,9 @@ impl Room {
                 let is_alive = active.snapshot.tanks().get(slot).is_some_and(|t| t.alive);
                 sub.drain_late_replies();
                 if is_alive {
-                    // Retain messages across an occasional overdue worker. Never hand the process
-                    // unfiltered room traffic (including an echo of its own message).
+                    // Only this one observation gets N-1 messages. Never deliver stale traffic
+                    // after an over-budget worker becomes available.
+                    sub.inbox.clear();
                     let team = active.battle.team_of(slot);
                     for (sent_team, msg) in &active.last_step_team_msgs {
                         if Some(*sent_team) == team
@@ -1893,6 +1976,7 @@ impl Room {
                 } else {
                     TankInput::default()
                 };
+                active.pending_thought[slot] = sub.pending_reply_thought.take().filter(|_| is_alive);
                 if let Some(say) = sub.pending_reply_say.take().filter(|_| is_alive) {
                     self.seats[slot].pending_say = tank_core::sanitize_team_msg(&say);
                 }
@@ -1924,6 +2008,7 @@ impl Room {
                 } else {
                     sub.last_input
                 };
+                active.pending_thought[slot] = sub.pending_reply_thought.take().filter(|_| is_alive);
                 if let Some(say) = sub.pending_reply_say.take().filter(|_| is_alive) {
                     self.seats[slot].pending_say = tank_core::sanitize_team_msg(&say);
                 }
@@ -1987,6 +2072,16 @@ impl Room {
             .step_into(&active.inputs_buf, &mut active.hits_buf)
             .ok()?;
         active.recorder.record_tick_inputs(&active.input_bytes_buf);
+        for i in 0..tank_count {
+            let profile = active.pending_profile[i].take()
+                .and_then(|info| active.display.register(i, info));
+            let thought = active.pending_thought[i].take()
+                .and_then(|text| active.display.submit(i, new_tick, &text));
+            for event in [profile,thought].into_iter().flatten() {
+                active.recorder.record_display(&event);
+                active.display_changes.push(event);
+            }
+        }
 
         for ev in active.battle.last_events() {
             if let SimEvent::Kill {
@@ -2094,12 +2189,16 @@ impl Room {
             }
             active.segmented = true;
             active.recorder = RoundRecorder::start(&active.battle, active.seed, active.fixed_maze, active.seat_names.clone());
+            active.recorder.record_display_anchor(&active.display, new_tick);
         }
 
         if round_changed {
             active.segmented = false;
             active.last_say_tick = [None; MAX_TANKS];
             active.last_step_team_msgs.clear();
+            active.pending_thought.fill(None);
+            active.display.clear_round();
+            active.display_changes = active.display.snapshot(new_tick);
             for bot in active.server_bots.iter_mut().flatten() {
                 if let ServerBot::Subprocess(sub) = bot {
                     sub.reset_comms();
@@ -2111,6 +2210,7 @@ impl Room {
                 active.fixed_maze,
                 active.seat_names.clone(),
             );
+            active.recorder.record_display_anchor(&active.display, new_tick);
         }
 
         let checksum = active.battle.state_checksum();
@@ -2161,7 +2261,7 @@ impl Room {
                 let has_team_msgs = self
                     .active_match
                     .as_ref()
-                    .is_some_and(|active| !active.last_step_team_msgs.is_empty());
+                    .is_some_and(|active| !active.last_step_team_msgs.is_empty() || !active.display_changes.is_empty());
                 if !has_team_msgs {
                     let bytes = self.active_match.as_ref().map_or_else(
                         || ServerMsg::TickBroadcast(frame.clone()).encode(),
@@ -2178,35 +2278,34 @@ impl Room {
                                 .and_then(|s| active.battle.team_of(usize::from(s)));
                             filtered.clear();
                             for (msg_team, msg) in &active.last_step_team_msgs {
-                                if Some(*msg_team) == client_team && Some(msg.from) != client.slot {
+                                if client.formal_spectator || (Some(*msg_team) == client_team && Some(msg.from) != client.slot) {
                                     filtered.push(msg.clone());
                                 }
                             }
                             let own = active.last_step_team_msgs.iter().find_map(|(team,msg)|
                                 (Some(*team)==client_team && Some(msg.from)==client.slot).then_some(msg));
-                            let bytes = encode_tick_broadcast_with_receipt(
+                            let visible: Vec<_> = active.display_changes.iter()
+                                .filter(|event| active.visible_to(client, event)).cloned().collect();
+                            let bytes = encode_tick_display(
                                 &frame,
                                 &active.mouse_aims_buf,
-                                &filtered, own,
+                                &filtered, own, &visible,
                             );
                             if client.tx.try_send(OutboundFrame::from_raw(bytes)).is_err() {
                                 failed.push(cid);
                             }
                         }
                     }
+                    if let Some(active) = &mut self.active_match { active.display_changes.clear(); }
                     if !failed.is_empty() {
                         self.evict_failed_clients(failed);
                     }
                 }
+            } else if let Some(active) = &mut self.active_match {
+                active.display_changes.clear();
             }
             if broadcast_snapshot {
-                let snap_frame = self
-                    .active_match
-                    .as_ref()
-                    .map(ActiveMatch::encode_snapshot_frame);
-                if let Some(snap_frame) = snap_frame {
-                    self.broadcast_frame(snap_frame);
-                }
+                self.broadcast_snapshots();
             }
         }
         true
@@ -2239,8 +2338,9 @@ impl Room {
                 msg,
                 mouse_aim,
                 say,
+                display,
             } => {
-                self.handle_client_message_ext(client_id, msg, mouse_aim, say);
+                self.handle_client_message_ext(client_id, msg, mouse_aim, say, display);
                 self.should_keep_alive()
             }
             RoomCommand::Disconnect { client_id } => self.handle_disconnect(client_id),
@@ -2577,12 +2677,13 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn async_bot_collect_until_yields_without_blocking_tokio_worker() {
         let (_req_tx, _req_rx) = std_mpsc::sync_channel::<BotWorkerMsg>(1);
-        let (resp_tx, resp_rx) = mpsc::unbounded_channel::<(u64, Option<TankInput>, Option<String>, Instant)>();
+        let (resp_tx, resp_rx) = mpsc::unbounded_channel::<(u64, Option<TankInput>, Option<String>, Option<String>, Instant)>();
         let mut bot = AsyncServerBot {
             req_tx: Some(_req_tx),
             resp_rx,
             inbox: Vec::new(),
             pending_reply_say: None,
+            pending_reply_thought: None,
             discard_inflight_say: false, expired: false, reply_deadline: None,
             last_input: TankInput::default(),
             in_flight_tick: Some(7),
@@ -2602,7 +2703,7 @@ mod tests {
         tokio::spawn(async move {
             time::sleep(Duration::from_millis(5)).await;
             flag.store(true, Ordering::SeqCst);
-            let _ = resp_tx.send((7, Some(expected), None, Instant::now()));
+            let _ = resp_tx.send((7, Some(expected), None, None, Instant::now()));
         });
 
         let got = bot
@@ -2798,6 +2899,7 @@ mod tests {
                 client_checksum: None,
             },
             mouse_aim: None,
+            display: vec![],
             say: Some(overlong),
         });
         room.handle_command(RoomCommand::ClientMessage {
@@ -2808,11 +2910,12 @@ mod tests {
                 client_checksum: None,
             },
             mouse_aim: None,
+            display: vec![],
             say: None,
         });
 
         assert!(room.step_tick().await);
-        // Teammate slot 1 receives the 64-char truncated message; sender, opponents, spectator get [].
+        // Teammate slot 1 receives the 64-char truncated message; sender and opponents get []; formal spectators see every team.
         assert_eq!(
             decode_next_tick(&mut rx1),
             vec![NetTeamMsg {
@@ -2824,7 +2927,7 @@ mod tests {
         assert!(decode_next_tick(&mut rx0).is_empty());
         assert!(decode_next_tick(&mut rx2).is_empty());
         assert!(decode_next_tick(&mut rx3).is_empty());
-        assert!(decode_next_tick(&mut rx_spec).is_empty());
+        assert_eq!(decode_next_tick(&mut rx_spec).len(),1);
 
         // Within 5 ticks (pre_tick == 1..=4), slot 0 sends another message -> dropped by rate limit.
         for pre_t in 1..5u64 {
@@ -2837,6 +2940,7 @@ mod tests {
                         client_checksum: None,
                     },
                     mouse_aim: None,
+                    display: vec![],
                     say: Some("spam within 5-tick cooldown".to_string()),
                 });
             }
@@ -2855,6 +2959,7 @@ mod tests {
                 client_checksum: None,
             },
             mouse_aim: None,
+            display: vec![],
             say: Some("  ready\r\nflank  ".to_string()),
         });
         assert!(room.step_tick().await);
@@ -2869,7 +2974,7 @@ mod tests {
         assert!(decode_next_tick(&mut rx0).is_empty());
         assert!(decode_next_tick(&mut rx2).is_empty());
         assert!(decode_next_tick(&mut rx3).is_empty());
-        assert!(decode_next_tick(&mut rx_spec).is_empty());
+        assert_eq!(decode_next_tick(&mut rx_spec).len(),1);
 
         // Replay recorder captured only the accepted (non-rate-limited) team messages at exact 0-based ticks.
         let replay = room
@@ -3229,5 +3334,71 @@ mod mode_tests {
             control.restart_round().unwrap();
             assert_eq!(room.active_match.as_ref().unwrap().battle.to_state_bytes(),control.to_state_bytes());
         }
+    }
+}
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::*;
+    use tank_core::{BotProfile, DisplayEvent};
+    fn drain(rx: &mut mpsc::Receiver<OutboundFrame>)->Vec<tank_net::ServerDisplay> {
+        let mut out=vec![];
+        while let Ok(OutboundFrame::Binary(b))=rx.try_recv() {out.push(tank_net::decode_server_display(&b).unwrap());}
+        out
+    }
+    #[tokio::test]
+    async fn t13_visibility_assignment_temporary_spectator_reconnect_and_recording() {
+        let mut room=Room::new("t13".into(),25);
+        let mut peers:Vec<_>=(0..7).map(|_|mpsc::channel(32)).collect();
+        for (i,role) in [SeatRole::BotBridge,SeatRole::Human,SeatRole::Human,SeatRole::BotBridge,SeatRole::Spectator].into_iter().enumerate(){
+            room.handle_join(10+i as u32,format!("seat{i}"),role,None,100+i as u128,peers[i].0.clone());
+        }
+        room.handle_client_message(10,ClientMsg::HostCommand(HostAction::SetConfig(RoomConfig{
+            max_tanks:4,team_2v2:true,..RoomConfig::default()
+        })));
+        room.handle_client_message(10,ClientMsg::HostCommand(HostAction::StartMatch{seed:Some(4399)}));
+        // A still-connected participant may be provisionally slotless, not a spectator.
+        room.handle_join(15,"reclaim".into(),SeatRole::Human,Some(102),105,peers[5].0.clone());
+        room.handle_join(16,"spec".into(),SeatRole::Spectator,Some(102),106,peers[6].0.clone());
+        for (_,r) in &mut peers {drain(r);}
+        room.active_match.as_mut().unwrap().segment_ticks=Some(1);
+        let intent=ClientMsg::InputTick{tick:0,input_byte:0,client_checksum:None};
+        let profile=BotProfile::new("sample","author","v1","teal");
+        let display=vec![
+            DisplayEvent::Profile{slot:3,info:profile.clone()},
+            DisplayEvent::Thought{slot:3,text:"ready".into(),remaining:1}
+        ];
+        room.handle_client_message_ext(10,intent.clone(),None,Some("hi".into()),display.clone());
+        room.handle_client_message_ext(11,intent,None,Some("human denied".into()),display);
+        assert!(room.step_tick().await);
+        for (i,(_,rx)) in peers.iter_mut().enumerate() {
+            let frames=drain(rx);
+            let (_,_,team,receipt,shown)=frames.iter().find(|s|matches!(s.0,ServerMsg::TickBroadcast(_))).unwrap();
+            assert_eq!(team.len(),usize::from(matches!(i,1|4)));
+            assert_eq!(receipt.is_some(),i==0);
+            assert!(shown.contains(&DisplayEvent::Profile{slot:0,info:profile.clone()}));
+            assert_eq!(shown.len(),1+usize::from(matches!(i,0|1|4)));
+            assert_eq!(shown.contains(&DisplayEvent::Thought{slot:0,text:"ready".into(),remaining:50}),matches!(i,0|1|4));
+            room.handle_client_message(10+i as u32,ClientMsg::RequestSnapshot{from_tick:0});
+            let snap=drain(rx);
+            assert_eq!(snap[0].4,*shown);
+        }
+        let active=room.active_match.as_mut().unwrap();
+        let tail=active.recorder.build_replay(0).unwrap();
+        assert_eq!(tail.display_at(0).thought(0,0),Some("ready"));
+        assert_eq!(tail.display_at(0).thought(0,50),None);
+        active.segment_ticks=None;
+        room.handle_disconnect(11);
+        let (tx,mut reclaimed)=mpsc::channel(32);
+        room.handle_join(21,"reclaimed".into(),SeatRole::Human,Some(101),201,tx);
+        let frames=drain(&mut reclaimed);
+        assert!(frames.iter().any(|f|matches!(f.0,ServerMsg::StateSnapshot{..}) && f.4.len()==2));
+        room.handle_disconnect(10);
+        assert!(room.active_match.as_ref().unwrap().display.thought(0,1).is_none());
+        assert!(room.step_tick().await);
+        let frames=drain(&mut reclaimed);
+        assert!(frames.iter().any(|f| f.4.contains(&DisplayEvent::Thought{slot:0,text:String::new(),remaining:0})));
+        let tail=room.active_match.as_ref().unwrap().recorder.build_replay(1).unwrap();
+        assert_eq!(tail.display_at(1).thought(0,1),None);
     }
 }

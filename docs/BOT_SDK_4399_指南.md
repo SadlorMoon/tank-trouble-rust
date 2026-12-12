@@ -124,12 +124,12 @@ cargo build --release -p tank_arena --example starter_rust_bot
 {"round": 1, "tick": 1, "forward": true, "backward": false, "left": false, "right": true, "fire": false, "thought": "可选短注", "say": "可选队内短消息"}
 ```
 
-- **按键别名与思考备注**：兼容简写别名 `f` / `b` / `l` / `r` / `shoot`。`thought` 最多保留 120 字符，仅用于本地遥测与排错，不会发给其他 Bot。
+- **按键别名与思考备注**：兼容简写别名 `f` / `b` / `l` / `r` / `shoot`。`thought` 兼容旧输入（先按 120 字符截断），展示仅保留前 8 个 Unicode 字符，不进入任何参赛 Bot 观测。
 - **队内自由文本通信（`say` → `team_msgs`）客观规则**：
   1. **生效范围**：仅在组队模式下（当前槽位 `me.team != null`，如 `--teams 0,0,1,1`）生效；自由混战（`me.team == null`）下 `say` 会被直接忽略。
   2. **长度与清洗**：`say` 为可选自由文本字符串，换行符/控制字符会自动替换为空格并去除首尾空白；单条最多 **64 个字符**（超出自动截断至 64 字符，UTF-8 编码上限 256 字节；空串不发送）。
   3. **发送限频**：每个槽位独立限频为 **每 5 tick 最多 1 条**；冷却窗口内提交的后续 `say` 会被直接丢弃。
-  4. **投递时机与隔离**：被受理的消息会在**下一帧**仅出现在**同队其他队友**的 `TickObservation.team_msgs` 数组中，元素格式为 `{"from": 0, "tick": 1, "text": "..."}`（`from` 为发送者槽位号，`tick` 为消息发出的帧号）；发送者本人、敌方队伍与观战者均不会收到。
+  4. **投递时机与隔离**：被受理的消息会在**下一帧**仅出现在**同队其他队友**的 `TickObservation.team_msgs` 数组中，元素格式为 `{"from": 0, "tick": 1, "text": "..."}`（`from` 为发送者槽位号，`tick` 为消息发出的帧号）；发送 Bot 不收到自身消息，对手与临时观战收不到。正式观众可见各队，参赛真人只读本人队伍。
   5. **回放归档**：所有生效的队内消息均完整写入 `.ttrep` v2 回放文件。
 
 ---
@@ -346,3 +346,45 @@ console.log(sim.step([1, 0]).tanks[0].y);
 - --item-seed 与 --item-index 指定独立抽签序列及从零开始的偏移，供训练工具跨进程轮换；不写时跟随首个地图种子和第零项。换边应保持种子、顺序、按席道具一致，只交换程序。固定排列每席各一份，跨轮换的 7 局批次内不重复。抽签不消耗地图或物理随机数。
 - 每一条 TickObservation 新增 mode（classic/brawl/item），道具战另有 item_mode、按席的 opening_items，乱斗有 brawl_elapsed（本局已完成的对战拍数）；无未来抽签或随机状态，旧观测缺 mode 按 classic。第一条观测即可看到已分配的道具。sim.wasm 只恢复可见局面，不代预测随机刷箱、抽签和隐藏状态；未落地的箱子在真实局按当前角度和缩放的四角接触判定，接触且有资格可以先取走，不再发落地事件；模拟器重建时使用零角度、目标缩放的一半，边缘接触可能不同。
 - --json 的 effective_rules 是本次有效设置；--telemetry 的 round_details 逐局列种子、初态指纹、开局分配、局长、胜方分数、首死及核心事件。开局发放不算拾取；事件拍号是步进后的局内拍号。模式锁到局末，房主或本地对局中修改在下一局生效；旧录像按原语义播放。
+
+
+## T13：标准档、自由档与交付
+
+在 SDK 根目录，用 Python 3.9+ 运行。主仓维护者将命令中的 tools/train_4399.py 换成 tools/benchmarks/train_4399.py 并指定已构建的 --arena。训练目录和专用 Bot 目录不能互相包含。默认训练种子从 13130001 开始，非用户隐藏种子；同组后续继续使用，复核成绩不可当作盲测成绩。所有工具保持默认 25 ms；本训练命令不提供调整时限的入口。
+
+~~~sh
+python tools/train_4399.py check --run runs/demo --source mybot --cmd "python bot.py"
+python tools/train_4399.py full --run runs/demo --source mybot --cmd "python bot.py"
+python tools/train_4399.py debug --run runs/demo --source mybot --cmd "python bot.py" --mode brawl --seed 23
+python tools/train_4399.py best --run runs/demo --version v1
+python tools/train_4399.py coverage --run runs/demo --version v1
+python tools/train_4399.py teams --run runs/demo --version v1
+python tools/train_4399.py report --run runs/demo
+~~~
+
+- 若还没有 v0，直接 full 会先单列一局 check，使用首次正常跑完的程序冻结 v0。已经通过的 check 或 debug 也会锁定 v0，不随之后改动覆盖。首次完整评测是 v1，以此类推。完整评测的第 4 组第一次对 v0，以后对上一次完整评测候选。same_version=true 表示源码和命令摘要相同，不能声称改进。
+- 新训练可显式选 --track standard（默认最多 4 次完整评测，280 局主考核）或 --track free（不限）。账本的训练编号、档位、竞技场 SHA-256 与已消耗次数跨进程保持，完整评测在启动第一局前计次。换新目录代表另一项训练，不是合法的重置或恢复方式。这里是离线记录工具，不是防人为篡改的考场。
+- 每次 full 包含 1 经典、2 乱斗、3a 相同道具、3b 不同道具（均对 Laika），4 经典对冻结版本。5 行 × 7 种子 × 双向换边 = 70 局。每一对固定地图、出生、规则、种子、每席开局物品，只交换参赛程序；保留 layout_id、initial_checksum、effective_rules 和 thinking_budget。相同道具 7 项不重复，下次先补缺 2 项；不同道具每席分别记录。两项均用独立 --item-seed 和逐次推进的 --item-index，同对共用一次抽取。
+- coverage 另用 9 种子 × 2 次换边 × 两项 = 36 局，每席必须全覆盖。teams 为两份候选副本组队对两名 Laika，全友伤，10 种子换边 20 局，关队聊 --no-team-chat 同样再跑 20 局。debug 单项、best 补测、coverage 和 teams 独立计成本，不挤占四次完整评测。best 只按操作者亲选的 --version 冻结，实测它对 v0；v2 起还实测对上一完整候选。v0/v1 没有前一完整候选，previous=null。可多次手选，但所有旧记录保留。
+- 运行中断，读 training.json 的 active，例如 002-full 用 python tools/train_4399.py full --run runs/demo --resume。仅恢复该编号与原冻结输入，不接受新参数；已落盘的胜负、失败和无效局都不会重跑，未完成尝试保留并另开 try 编号。非正常强制终止可能缺少精确中断用时，单列未知次数，不猜值。若中断在自动初检，先恢复 check，再启动 full。
+- 使用 --source 指向只含本 Bot 的源码、实际运行文件和依赖锁文件的独立目录。Python/Node 使用相对入口（python bot.py、node bot.js），本机编译程序可用 ./mybot.exe。模拟器及封装如需一起冻结也放在目录内，不依赖目录外的相对路径。快照忽略 .git 与 __pycache__，拒绝链接；不装依赖或联网，不自动执行 bot.json 命令。每席从原始快照复制到独立工作目录（--bot-dir 席号:目录），逐次核对哈希。解释器、系统库与外部安装包仍由操作者提供，版本与依赖清单请随源码提供。不要放入密钥、隐私文件或运行不可信程序；复制目录不提供安全隔离。
+
+### 分数和原始数据
+
+- 每局一个 telemetry.json；stdout.json 为 --json 统计汇总，不包含逐局详情与阵亡关键帧。command.json 保留实际 argv，临时路径用相应快照替换即可复跑。result.json 为该局核验与归类，table.txt 和 summary.json 为分组表、正反向成绩、未覆盖项与明细。training.json 保存训练、评测编号、程序命令及每个文件的摘要，objects/ 存放源码副本，totals.json 汇总全部任务的局数和已计墙钟。每局单独启动竞技场；seconds 涵盖程序准备、启动、对局与结果读取，startup_ms 是竞技场在创建选手及冷启动等待上使用的时间，已包含在总耗时内。
+- 统计分母采用正常局与候选方单方异常的弃权局（负）。对手异常、双方异常、席位或计分不完备为无效；进程错误、文件丢失和规则不符也不算胜。按队计 2v2 胜负。低胜率不报错；异常、缺场或无有效样本返回非零。旧 eval_4399_bot.py 等工具显式的胜率门槛仍按原规则。程序不替选版本。
+- round_details 按局记录 seats（所在队、首次死亡、异常、发送、送达、误伤与自杀）、attempts（含满额、无位置）、opening_items、权威事件与计分。仅认引擎事件，不按按键估计。spawn 表示实际生成，grant 是开局发放，pick 为拾箱，use 为真正开火或冲锋，kill 按归因包含自杀及误杀，held_death 为阵亡时仍持有该道具；普通弹不计持有。护盾被动命中记 absorb，不能归属的使用或击杀标 null。friendly_hits 统计造成队友阵亡或护盾命中的接触，friendly_kills 只计队友阵亡；不把单纯靠近或未造成损失的反射记伤害。
+- physical_all 为有实际观测的全体，存在异常时另列 physical_normal。首死前严格小于首次阵亡拍，同拍单列；无人阵亡时统计至终局，覆盖率统一给出 [分子,分母]，零分母不作推断。每席未获分配项见 missing_by_seat，场上未出现且未发放的道具见 unseen。say_submitted 是有效内容请求数，say_sent 是受理数，say_delivered 是下一拍队友含该消息的观测收到有效及时回复的次数，say_received 从收件方统计；最后一拍、超时或未消费不能冒充已送达。
+
+### 身份与展示协议（不含展示界面）
+
+bot.json 可选，例：
+
+~~~json
+{"name":"Example","author":"Author","version":"1.0","color":"#4C769C","command":["python","bot.py"]}
+~~~
+
+只读取入口旁或明确工作目录里的小型清单（最多 16 KiB，四个公开字段各 32 个 Unicode 字符）；房间和录像只传公开字段，命令仅供操作者核验后在本机显式启动。旧的无清单命令仍有效。thought 为 Bot 主动输出的短状态，而非策略推理日志。每席最多每 5 拍更新一次，最多 8 个 Unicode 字符，50 拍过期；省略表示不更新，空串或 null 立即清空。同文不续时，超期后再次提交可重新显示。切局、掉线清空；回放跳转和分段按剩余拍数恢复。
+
+- say 由 Bot 发给队友，真人只读；正式观众和完整赛后录像可见各队。thought 仅本人、同队玩家、正式观众和完整回放可见。对手、临时观战者均不得读到两者；作者、名称、版本和颜色公开。参赛客户端本机录像只保存自己实际获准收到的字段，完整服端录像才含全场。任何参赛 Bot 观测都不包含展示字段。
+- 交付保留整个训练目录、所有版本源码与命令、原始 JSON 与盲测报告。逐轮填写 notes.json 的目标、改动、证据、效果、放弃方案、视频摘要、文档缺口、成本与可取得的模型用量，缺失项留 null，运行 report 汇总。不得编造实验或推理过程。

@@ -11,10 +11,10 @@ Contents exported:
   - sdk/sim_client.py          (optional Python wasmtime wrapper for sdk/sim.wasm)
   - docs/BOT_SDK_4399.md       (pure black-box Protocol v1 + 4399 physics manual)
   - docs/rules.json            (machine-readable authoritative 4399 physics & weapon rules)
-  - templates/python/starter_bot.py
+  - templates/python/{starter_bot.py,bot.json}
   - templates/rust/{Cargo.toml, src/protocol.rs, src/main.rs}  (100% standalone crate)
   - templates/cpp/starter_bot.cpp
-  - tools/{_common.py, eval_4399_bot.py, weapon_drills.py, cricket_tournament.py}
+  - tools/{_common.py, eval_4399_bot.py, weapon_drills.py, cricket_tournament.py, train_4399.py}
 """
 
 from __future__ import annotations
@@ -55,6 +55,22 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
 
 ---
 
+## T12 / T13：一次完整训练
+
+在解压根目录运行（Python 3.9+，无第三方评测依赖）。模板目录可替换成自己的独立源码目录。只运行可信程序，命令由操作者明确确认，工具不读取 bot.json 的命令来启动进程。固定的程序副本不是安全沙盒。
+
+~~~sh
+python tools/train_4399.py full --run runs/sample --track standard --source templates/python --cmd "python starter_bot.py"
+python tools/train_4399.py best --run runs/sample --version v1
+python tools/train_4399.py coverage --run runs/sample --version v1
+python tools/train_4399.py teams --run runs/sample --version v1
+python tools/train_4399.py report --run runs/sample
+~~~
+
+第一次自动另跑一局运行检查来保存 v0；首次完整评测候选记 v1。完整评测 70 局，默认标准档 4 次，另一个新目录可在创建时选 --track free 不限次。两档都不传 --timeout-ms；没有胜率门槛，不会代选 best。完成后回填每轮 notes.json，保留整个训练目录。中断时按 training.json 的 active 恢复（如 python tools/train_4399.py full --run runs/sample --resume）。进程故障、弃权和无效局不能通过重启挑掉。
+
+四组选经典、乱斗、道具战相同/不同、与本次训练的冻结旧版，各行七个种子正反换边。道具按席位固定；单轮实际未覆盖项见 table.txt。coverage 单独实测全部九项，teams 开关队聊各 20 局。模式命令为 --mode classic、--mode brawl（第 75 拍及之后每 50 拍）、--mode item --item-mode same 或 different；旧 --brawl-crates 不等于新乱斗。Bot 的 thought 只用于展示和回放，最多 8 个 Unicode 字符，5 拍限频、50 拍失效，不进入对方或队友程序观测。更详细的口径和提交清单见 docs/BOT_SDK_4399.md。
+
 ## 目录一览
 
 ```text
@@ -70,9 +86,10 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
 │   └── rules.json              # 权威物理与武器常数（由 tank_arena rules --json 自动导出）
 ├── templates/
 │   ├── rust/                   # 独立 Rust 模板工程（回显 round/tick）
-│   ├── python/starter_bot.py   # 零依赖 Python 3 起步模板（回显 round/tick）
+│   ├── python/                 # starter_bot.py + 可选 bot.json
 │   └── cpp/starter_bot.cpp     # 零依赖 C++17 起步模板
 └── tools/
+    ├── train_4399.py           # 两档训练、冻结、四组换边、专项与原始账本
     ├── eval_4399_bot.py        # 单对手镜像批量评测（默认对战 laika）
     ├── weapon_drills.py        # 原版武器/装备专项体检
     └── cricket_tournament.py   # 多 Bot 循环赛与混战锦标赛
@@ -94,7 +111,7 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
 
 ### 1. 导出权威规则表 & 让模板 Bot 与 Laika 开打
 ```bash
-# 查看完整引擎 CLI 参数（支持 2~8 人混战、--teams 任意编队、--brawl-crates 多刷道具、connect 联机接入等）
+# 查看完整引擎 CLI 参数（支持 2~8 人混战、--teams 任意编队、--mode classic|brawl|item；--brawl-crates 仅旧时钟、connect 联机接入等）
 ./bin/tank_arena.exe --help
 
 # 查看机器可读权威规则 JSON（与 docs/rules.json 一致）
@@ -525,7 +542,7 @@ int main() {
 
         std::cout << "{\\"forward\\":true,\\"backward\\":false,\\"left\\":false,\\"right\\":true,"
                   << "\\"fire\\":" << (fire ? "true" : "false")
-                  << ",\\"thought\\":\\"C++ starter\\"}\\n"
+                  << ",\\"thought\\":\\"C++ demo\\"}\\n"
                   << std::flush;
     }
     return 0;
@@ -619,10 +636,10 @@ def audit_no_source_leakage(out_dir: Path) -> None:
 PAYLOAD = frozenset({
     ".gitignore", "README.md", "bin/tank_arena.exe", "sdk/sim.wasm",
     "sdk/sim_client.py", "sdk/sim_client.js", "docs/BOT_SDK_4399.md", "docs/rules.json",
-    "templates/python/starter_bot.py", "templates/rust/Cargo.toml",
+    "templates/python/starter_bot.py", "templates/python/bot.json", "templates/rust/Cargo.toml",
     "templates/rust/src/main.rs", "templates/rust/src/protocol.rs",
     "templates/cpp/starter_bot.cpp", "tools/_common.py", "tools/eval_4399_bot.py",
-    "tools/weapon_drills.py", "tools/cricket_tournament.py",
+    "tools/weapon_drills.py", "tools/cricket_tournament.py", "tools/train_4399.py",
 })
 MANIFEST = "SHA256SUMS"
 LINUX_PAYLOAD = (PAYLOAD - {"bin/tank_arena.exe"}) | {"bin/tank_arena"}
@@ -746,6 +763,10 @@ def assemble(root: Path, out: Path, platform: str = "windows", arena: Path | Non
     (out / "templates" / "python").mkdir(parents=True, exist_ok=True)
     py_template = root / "mods" / "_templates" / "bot_template" / "bot.py"
     shutil.copy2(py_template, out / "templates" / "python" / "starter_bot.py")
+    # Only the bundled template and reviewed local command; no dynamic community catalog.
+    (out / "templates" / "python" / "bot.json").write_text(
+        '{"name":"Starter","author":"Example","version":"1.0","color":"#4C769C",'
+        '"command":["python","starter_bot.py"]}\n', encoding="utf-8")
 
     (out / "templates" / "rust" / "src").mkdir(parents=True, exist_ok=True)
     (out / "templates" / "rust" / "Cargo.toml").write_text(RUST_CARGO_TOML, encoding="utf-8")
@@ -758,7 +779,7 @@ def assemble(root: Path, out: Path, platform: str = "windows", arena: Path | Non
 
     # 4. Evaluation tools (single-Laika benchmark baseline)
     (out / "tools").mkdir(parents=True, exist_ok=True)
-    for tool_name in ("_common.py", "weapon_drills.py", "eval_4399_bot.py", "cricket_tournament.py"):
+    for tool_name in ("train_4399.py", "_common.py", "weapon_drills.py", "eval_4399_bot.py", "cricket_tournament.py"):
         raw_tool = (root / "tools" / "benchmarks" / tool_name).read_text(encoding="utf-8")
         cleaned_tool = sanitize_blackbox_doc(raw_tool).replace('opponent="dummy"', 'opponent="laika"')
         (out / "tools" / tool_name).write_text(cleaned_tool, encoding="utf-8")

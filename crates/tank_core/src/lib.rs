@@ -7,6 +7,8 @@ pub mod bullet;
 pub mod config;
 pub mod crate_pickup;
 pub mod det_math;
+pub mod display;
+pub use display::{BotProfile,DisplayEvent,DisplayBoard};
 pub mod equipment;
 pub mod math;
 pub mod maze;

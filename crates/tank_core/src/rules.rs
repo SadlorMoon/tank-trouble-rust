@@ -236,6 +236,9 @@ pub fn rules_json() -> String {
         end_cd = END_COUNTDOWN_TICKS,
     );
     s.pop();
+    let _ = write!(s, ",\"communications\":{{\"say_chars\":{},\"cooldown_ticks\":{},\"thought_chars\":{},\"thought_ttl\":{},\"profile_chars\":{},\"thought_in_observation\":false}}",
+        crate::MAX_TEAM_MSG_CHARS, crate::TEAM_MSG_COOLDOWN_TICKS, crate::display::THOUGHT_CHARS,
+        crate::display::THOUGHT_TTL, crate::display::PROFILE_CHARS);
     let rewards=crate::ITEMS.map(|x|format!("\"{}\"",x.sdk_name())).join(",");
     let caps=(2..=MAX_PLAYABLE_TANKS).map(|n|crate::MatchMode::Brawl.cap(n,crate::CrateSettings::default()).max_crates().to_string()).collect::<Vec<_>>().join(",");
     let _=write!(s, ",\"modes\":{{\"version\":{},\"default\":\"classic\",\"brawl\":{{\"first_tick\":{},\"interval\":{},\"cap_by_seats_2_to_8\":[{}],\"classic_timer\":false}},\"item\":{{\"variants\":[\"same\",\"different\"],\"pool\":[{}],\"crate_max\":0}}}}}}",crate::MODE_VERSION,crate::BRAWL_FIRST_TICK,BRAWL_CRATE_INTERVAL_TICKS,caps,rewards);

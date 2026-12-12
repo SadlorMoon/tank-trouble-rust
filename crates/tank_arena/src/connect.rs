@@ -342,6 +342,8 @@ struct WorkerReply {
 }
 
 struct AsyncSubprocessWorker {
+    latest_thought: Option<String>,
+    profile: Option<tank_core::BotProfile>,
     cmd_tx: Sender<WorkerCmd>,
     reply_rx: Receiver<WorkerReply>,
     in_flight: Option<u64>,
@@ -389,6 +391,8 @@ impl AsyncSubprocessWorker {
             cmd_tx,
             reply_rx,
             in_flight: None,
+            latest_thought: None,
+            profile: None,
             next_req_id: 1,
             ended: false,
             join_handle: Some(handle),
@@ -414,9 +418,11 @@ impl AsyncSubprocessWorker {
         last_input_byte: &mut u8,
         bot_timeouts: &mut u64,
     ) -> Option<String> {
+        self.latest_thought = None;
         self.discard_late_replies();
 
         if self.in_flight.is_some() {
+            pending_team_msgs.clear();
             *bot_timeouts = bot_timeouts.saturating_add(1);
             return None;
         }
@@ -461,6 +467,7 @@ impl AsyncSubprocessWorker {
                 }
                 if reply.round == current_round && !reply.outcome.timed_out {
                     *last_input_byte = encode_input_byte(reply.outcome.input);
+                    self.latest_thought = reply.outcome.thought;
                     reply.outcome.say
                 } else {
                     *bot_timeouts = bot_timeouts.saturating_add(1);
@@ -541,9 +548,11 @@ impl BotDriver {
             BotSpec::Trapper => Ok(Self::Subprocess(AsyncSubprocessWorker::spawn(
                 SubprocessBot::spawn_embedded(EmbeddedBotKind::Trapper, pipe_timeout)?,
             ))),
-            BotSpec::Command(cmd) => Ok(Self::Subprocess(AsyncSubprocessWorker::spawn(
-                SubprocessBot::spawn(cmd, pipe_timeout)?,
-            ))),
+            BotSpec::Command(cmd) => {
+                let mut worker = AsyncSubprocessWorker::spawn(SubprocessBot::spawn(cmd, pipe_timeout)?);
+                worker.profile = crate::profile::profile_for(spec, None);
+                Ok(Self::Subprocess(worker))
+            }
         }
     }
 
@@ -759,12 +768,14 @@ fn dispatch_bot_and_send_input(
     );
     *last_queried_frame = Some((battle.round_number(), state_tick));
 
-    let wire = encode_client_input_ext(
+    let (thought, profile) = if let BotDriver::Subprocess(worker) = bot_driver {
+        (worker.latest_thought.take(), worker.profile.take())
+    } else { (None,None) };
+    let wire = tank_net::encode_bot_input(
         state_tick,
         *last_input_byte,
         client_checksum,
-        None,
-        say_to_send.as_deref(),
+        say_to_send.as_deref(), thought.as_deref(), profile.as_ref(),
     );
     conn.send_binary(wire)
 }
@@ -1145,7 +1156,10 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectReport, String> {
                             }
                         }
 
+                        // A missed worker observation must not surface as a delayed message.
+                        pending_team_msgs.clear();
                         let my_id = usize::from(slot);
+                        if !round_changed {
                         if let Some(my_team) = b.team_of(my_id) {
                             for m in net_team_msgs {
                                 let from_id = usize::from(m.from);
@@ -1161,6 +1175,7 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectReport, String> {
                             }
                         }
 
+                        }
                         saved_raw_events.clear();
                         if expect_brawl_snapshot && frame.server_checksum.is_none() {
                             saved_raw_events.extend_from_slice(b.last_events());

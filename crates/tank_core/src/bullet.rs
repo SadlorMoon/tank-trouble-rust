@@ -71,6 +71,7 @@ impl TankContact {
             *step = reflect(*step, normal);
             if record_repulsion(&mut tanks[self.victim], point) {
                 events.push(SimEvent::ShieldHit {
+                    shooter: self.victim,
                     owner: self.victim,
                     position: point,
                 });
@@ -294,6 +295,7 @@ impl Bullet {
                     }
                     if record_repulsion(tank, self.position) {
                         events.push(SimEvent::ShieldHit {
+                            shooter:self.owner,
                             owner: tank.id(),
                             position: self.position,
                         });

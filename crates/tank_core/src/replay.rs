@@ -110,6 +110,7 @@ pub enum ReplayActionKind {
     ApplyEquipment { slot: u8, equip_id: u8 },
     /// 队内自由文本消息记录（仅元数据，不影响物理步进与 RNG）
     TeamSay { slot: u8, text: String },
+    Display(crate::DisplayEvent),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -308,7 +309,7 @@ impl TtrepReplay {
                     }
                     let _ = battle.set_equipment(s, eq);
                 }
-                ReplayActionKind::BrawlSpawnCrate | ReplayActionKind::TeamSay { .. } => {}
+                ReplayActionKind::BrawlSpawnCrate | ReplayActionKind::Display(_) | ReplayActionKind::TeamSay { .. } => {}
             }
         }
     }
@@ -333,7 +334,17 @@ impl TtrepReplay {
         }
     }
 
-    /// 提取回放中记录的所有队内通信消息 `(tick, slot, text)`。
+    /// 使用录像局内相对拍号查询展示快照；不得并入物理步进。
+    pub fn display_at(&self,tick:u32)->crate::DisplayBoard {
+        let mut board=crate::DisplayBoard::default();
+        for action in &self.tick_actions {
+            if action.tick<=tick.min(self.total_ticks) {
+                if let ReplayActionKind::Display(update)=&action.kind {board.apply(u64::from(action.tick),update);}
+            }
+        }
+        board
+    }
+
     pub fn team_messages(&self) -> Vec<(u32, u8, &str)> {
         self.tick_actions
             .iter()
@@ -504,6 +515,13 @@ impl TtrepReplay {
                     ReplayActionKind::BrawlSpawnCrate => {
                         buf.push(6);
                     }
+                    ReplayActionKind::Display(update)=>{
+                        buf.push(12);
+                        let mut data=Vec::with_capacity(update.encoded_len());
+                        update.encode(&mut data);
+                        buf.extend_from_slice(&(data.len() as u16).to_le_bytes());
+                        buf.extend_from_slice(&data);
+                    }
                     ReplayActionKind::TeamSay { slot, text } => {
                         let truncated = truncate_utf8_bytes(text, MAX_TEAM_MSG_BYTES);
                         let raw = truncated.as_bytes();
@@ -614,6 +632,14 @@ impl TtrepReplay {
                         equip_id: r.u8()?,
                     },
                     6 => ReplayActionKind::BrawlSpawnCrate,
+                    12 => {
+                        let n=usize::from(r.u16()?);
+                        if n>6+16*crate::display::PROFILE_CHARS {return Err(TtrepError::LimitExceeded("display event"));}
+                        let mut raw=r.slice(n)?;
+                        let update=crate::DisplayEvent::decode(&mut raw).ok_or(TtrepError::InvalidFlag("display event",12))?;
+                        if !raw.is_empty() || update.slot()>=usize::from(tank_count){return Err(TtrepError::LimitExceeded("display slot"));}
+                        ReplayActionKind::Display(update)
+                    }
                     11 => {
                         let code=r.u8()?;
                         ReplayActionKind::QueueMode {mode:crate::MatchMode::decode(code).map_err(|_|TtrepError::InvalidFlag("mode",code))?, seed:r.u64()?}
@@ -754,7 +780,7 @@ impl RoundRecorder {
             self.overflow = true;
             return;
         }
-        self.action_bytes += match &action.kind { ReplayActionKind::TeamSay {text,..} => 16 + text.len(), _ => 16 };
+        self.action_bytes += match &action.kind { ReplayActionKind::Display(x)=>16+x.encoded_len(), ReplayActionKind::TeamSay {text,..} => 16 + text.len(), _ => 16 };
         self.tick_actions.push(action);
     }
 
@@ -804,7 +830,16 @@ impl RoundRecorder {
         });
     }
 
-    /// The menu has already toggled on the current frame boundary (even if sealed now).
+    /// A change at a completed frame boundary (or the beginning of a segment).
+    pub fn record_display(&mut self,update:&crate::DisplayEvent) {
+        if update.slot()<usize::from(self.tank_count) {
+            self.append_action(ReplayTickAction{tick:self.total_ticks,kind:ReplayActionKind::Display(update.clone())});
+        }
+    }
+    pub fn record_display_anchor(&mut self,board:&crate::DisplayBoard,absolute_tick:u64) {
+        for update in board.snapshot(absolute_tick){ self.record_display(&update); }
+    }
+
     pub fn record_next_mode(&mut self, mode: crate::MatchMode, seed:u64) {
         self.append_action(ReplayTickAction {tick:self.total_ticks,kind:ReplayActionKind::QueueMode{mode,seed}});
     }

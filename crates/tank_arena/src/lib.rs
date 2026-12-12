@@ -6,6 +6,7 @@ pub mod builtin_bots;
 pub mod connect;
 pub mod evidence;
 pub mod protocol;
+pub mod profile;
 pub mod runner;
 pub mod subprocess_bot;
 pub use tank_core::replay as ttrep;

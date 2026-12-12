@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal zero-dependency Windows E2E smoke test for Pure 4399 TankTrouble.
+"""Minimal zero-dependency native E2E smoke test for Pure 4399 TankTrouble.
 
 Verifies the REAL compiled Release executables end-to-end (no mocks):
 1. `tank_arena.exe rules --json` exports valid authoritative rules JSON.
@@ -29,8 +29,10 @@ import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-ARENA_EXE = REPO_ROOT / "target" / "release" / "tank_arena.exe"
-SERVER_EXE = REPO_ROOT / "target" / "release" / "tank_server.exe"
+_RELEASE = Path(os.environ.get("CARGO_TARGET_DIR", REPO_ROOT / "target")).resolve() / "release"
+_SUFFIX = ".exe" if os.name == "nt" else ""
+ARENA_EXE = _RELEASE / ("tank_arena" + _SUFFIX)
+SERVER_EXE = _RELEASE / ("tank_server" + _SUFFIX)
 
 
 def fail(msg: str) -> None:
@@ -388,7 +390,7 @@ def run_server_checks() -> None:
 def main() -> None:
     run_arena_checks()
     run_server_checks()
-    print("[E2E PASS] All Windows end-to-end smoke checks passed.")
+    print(f"[E2E PASS] Native end-to-end smoke checks passed ({sys.platform}).")
 
 
 if __name__ == "__main__":

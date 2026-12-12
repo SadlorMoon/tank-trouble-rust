@@ -19,7 +19,7 @@ class BlackboxPackageTests(unittest.TestCase):
             "docs/BOT_SDK_4399_指南.md", "mods/_templates/bot_template/bot.py",
             "crates/tank_arena/examples/starter_rust_bot.rs",
             *(f"tools/benchmarks/{n}" for n in (
-                "_common.py", "weapon_drills.py", "eval_4399_bot.py", "cricket_tournament.py",
+                "train_4399.py", "_common.py", "weapon_drills.py", "eval_4399_bot.py", "cricket_tournament.py",
             )),
         ):
             path = self.root / name
@@ -59,7 +59,9 @@ class BlackboxPackageTests(unittest.TestCase):
         sdk.publish(self.root, self.out)
         self.assertEqual({p.relative_to(self.out).as_posix() for p in self.out.rglob("*")
                           if p.is_file()}, sdk.PAYLOAD | {"SHA256SUMS"})
-        self.assertEqual(len((self.out / "SHA256SUMS").read_text().splitlines()), 17)
+        self.assertEqual(len((self.out / "SHA256SUMS").read_text().splitlines()), 19)
+        self.assertIn("tools/train_4399.py", sdk.PAYLOAD)
+        self.assertIn("templates/python/bot.json", sdk.PAYLOAD)
         sdk.verify(self.out)
         (self.out / "sdk/sim.wasm").write_bytes(b"corrupt")
         with self.assertRaisesRegex(ValueError, "SHA256SUMS"):
@@ -81,7 +83,7 @@ class BlackboxPackageTests(unittest.TestCase):
     def test_public_tools_find_only_the_package_and_use_standard_budget(self):
         from importlib.util import spec_from_file_location, module_from_spec
         tools = Path(__file__).resolve().parent
-        for name in ("_common.py", "eval_4399_bot.py", "weapon_drills.py", "cricket_tournament.py"):
+        for name in ("train_4399.py", "_common.py", "eval_4399_bot.py", "weapon_drills.py", "cricket_tournament.py"):
             (self.root / "tools/benchmarks" / name).write_bytes((tools / "benchmarks" / name).read_bytes())
         sdk.publish(self.root, self.out)
         spec = spec_from_file_location("isolated_sdk_common", self.out / "tools/_common.py")
@@ -91,6 +93,11 @@ class BlackboxPackageTests(unittest.TestCase):
         self.assertEqual(public.resolve_arena_cmd(None, public.repo_root()),
                          [str(self.out / "bin/tank_arena.exe")])
         import sys
+        with subprocess.Popen([sys.executable, "-B", str(self.out / "tools/train_4399.py"), "--help"],
+                              cwd=self.out, stdout=subprocess.PIPE, encoding="utf-8") as proc:
+            help_text, _ = proc.communicate()
+            self.assertEqual(proc.returncode, 0)
+            self.assertIn("--resume", help_text)
         for name in ("eval_4399_bot.py", "weapon_drills.py", "cricket_tournament.py"):
             with subprocess.Popen([sys.executable, "-B", str(self.out / "tools" / name), "--help"],
                                   cwd=self.out, stdout=subprocess.PIPE, encoding="utf-8") as proc:

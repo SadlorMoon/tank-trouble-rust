@@ -89,7 +89,7 @@ impl BotSpec {
             #[cfg(feature = "game-bots")]
             Self::Trapper => "trapper".to_string(),
             Self::Dummy => "dummy".to_string(),
-            Self::Command(cmd) => format!("cmd:{cmd}"),
+            Self::Command(_) => "external".into(),
         }
     }
 
@@ -129,6 +129,8 @@ pub struct ArenaConfig {
     pub item_seed: Option<u64>,
     pub item_index: u64,
     pub item_pool: Vec<tank_core::CrateReward>,
+    pub team_chat:bool,
+    pub bot_dirs:BTreeMap<usize,PathBuf>,
     pub brawl_crates: bool,
     pub brawl_shield: bool,
     pub spread_spawns: bool,
@@ -159,6 +161,8 @@ impl Default for ArenaConfig {
             item_seed: None,
             item_index: 0,
             item_pool:tank_core::ITEMS.to_vec(),
+            team_chat:true,
+            bot_dirs:BTreeMap::new(),
             brawl_crates: false,
             brawl_shield: false,
             spread_spawns: false,
@@ -239,6 +243,7 @@ pub struct SlotTelemetry {
 pub struct TelemetryReport {
     #[serde(default)]
     pub effective_rules: serde_json::Value,
+    #[serde(default)] pub startup_ms:u64,
     #[serde(default)]
     pub round_details: Vec<crate::evidence::RoundEvidence>,
     /// Absent in older reports: do not silently label historical 100ms runs standard.
@@ -288,6 +293,7 @@ impl SlotRuntime {
         settings: BattleSettings,
         seed: u64,
         timeout: Duration,
+        dir:Option<&Path>,
     ) -> Result<Self, String> {
         let controller = match spec {
             BotSpec::Laika => {
@@ -322,7 +328,7 @@ impl SlotRuntime {
                 timeout,
             )?),
             BotSpec::Dummy => SlotController::Dummy,
-            BotSpec::Command(cmd) => SlotController::Subprocess(SubprocessBot::spawn(cmd, timeout)?),
+            BotSpec::Command(cmd) => SlotController::Subprocess(SubprocessBot::spawn_in(cmd, timeout,dir)?),
         };
         Ok(Self {
             controller,
@@ -351,7 +357,7 @@ impl SlotRuntime {
         visible_snapshot: &RenderSnapshot,
         threats: Option<&WorldThreats>,
         team_msgs: Vec<TeamMessageObs>,
-    ) -> (TankInput, Option<String>) {
+    ) -> (TankInput, Option<String>,Option<String>,bool) {
         match &mut self.controller {
             SlotController::Laika(bot) => {
                 let start = Instant::now();
@@ -365,11 +371,11 @@ impl SlotRuntime {
                 self.total_ticks = self.total_ticks.saturating_add(1);
                 self.total_latency_us = self.total_latency_us.saturating_add(elapsed_us);
                 self.max_latency_us = self.max_latency_us.max(elapsed_us);
-                (input, None)
+                (input, None,None,false)
             }
             SlotController::Dummy => {
                 self.total_ticks = self.total_ticks.saturating_add(1);
-                (TankInput::default(), None)
+                (TankInput::default(), None,None,false)
             }
             SlotController::Subprocess(bot) => {
                 let obs = build_tick_observation_with_team_msgs(
@@ -382,20 +388,19 @@ impl SlotRuntime {
                 );
                 let outcome = bot.step_outcome(&obs);
                 if outcome.timed_out {
-                    (self.last_input, None) // never replay chat from the preceding tick
+                    (self.last_input, None,None,false) // never replay chat from the preceding tick
                 } else {
                     self.last_input = outcome.input;
-                    (outcome.input, outcome.say)
+                    (outcome.input, outcome.say,outcome.thought,true)
                 }
             }
         }
     }
 
-    fn last_thought(&self) -> Option<String> {
+    fn health(&self)->(u64,u64,Option<(u64,u64)>){
         match &self.controller {
-            SlotController::Laika(bot) => Some(format!("laika:{:?}", bot.status())),
-            SlotController::Dummy => None,
-            SlotController::Subprocess(bot) => bot.last_thought().map(str::to_string),
+            SlotController::Subprocess(bot)=>(bot.timeouts(),bot.invalid_replies(),bot.crashed_at()),
+            _=>(0,0,None),
         }
     }
 
@@ -528,6 +533,10 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
         ));
     }
 
+    for (&i,dir) in &config.bot_dirs {
+        if !matches!(config.bots.get(i),Some(BotSpec::Command(_))) || !dir.is_dir(){return Err(format!("--bot-dir must select a command seat and a real directory, slot={i}"));}
+    }
+    let profiles:Vec<_>=config.bots.iter().enumerate().map(|(i,spec)|crate::profile::profile_for(spec,config.bot_dirs.get(&i).map(PathBuf::as_path))).collect();
     let names: Vec<String> = (0..tank_count)
         .map(|slot| {
             config
@@ -535,6 +544,7 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
                 .get(slot)
                 .filter(|n| !n.trim().is_empty())
                 .cloned()
+                .or_else(||profiles[slot].as_ref().filter(|p|!p.name.is_empty()).map(|p|p.name.clone()))
                 .unwrap_or_else(|| config.bots[slot].default_name(slot))
         })
         .collect();
@@ -549,16 +559,18 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
     let budget = crate::ThinkingBudget::new(config.timeout_ms);
     let timeout = Duration::from_millis(budget.timeout_ms);
 
+    let startup=Instant::now();
     let mut runtimes: Vec<SlotRuntime> = config
         .bots
         .iter()
         .enumerate()
-        .map(|(slot, spec)| SlotRuntime::new(slot, spec, settings, config.seed, timeout))
+        .map(|(slot, spec)| SlotRuntime::new(slot, spec, settings, config.seed, timeout,config.bot_dirs.get(&slot).map(PathBuf::as_path)))
         .collect::<Result<Vec<_>, _>>()?;
 
     if runtimes.iter().any(|r| matches!(r.controller, SlotController::Subprocess(_))) {
         std::thread::sleep(crate::BOT_STARTUP_WINDOW);
     }
+    let startup_ms=startup.elapsed().as_millis() as u64;
     let mut per_slot: Vec<SlotTelemetry> = (0..tank_count)
         .map(|slot| SlotTelemetry {
             slot,
@@ -648,6 +660,13 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
 
         let mut recorder =
             RoundRecorder::start(&battle, round_seed, config.fixed_maze, names.clone());
+        let mut display=tank_core::DisplayBoard::default();
+        for (slot,info) in profiles.iter().enumerate() {
+            if let Some(profile)=info {
+                if let Some(e)=display.register(slot,profile.clone()) {recorder.record_display(&e);}
+            }
+        }
+        let health_before:Vec<_>=runtimes.iter().map(SlotRuntime::health).collect();
         let mut tick_input_bytes: Vec<u8> = Vec::with_capacity(tank_count);
         let mut round_action_score = 0u64;
         let mut hits = Vec::new();
@@ -671,6 +690,7 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
 
             let mut inputs = Vec::with_capacity(tank_count);
             let mut next_team_msgs: Vec<(u8, TeamMessageObs)> = Vec::new();
+            let mut display_updates=Vec::new();
             for (slot, runtime) in runtimes.iter_mut().enumerate() {
                 let slot_team = full_snap.team_of(slot);
                 let slot_team_msgs: Vec<TeamMessageObs> = prev_tick_team_msgs
@@ -678,7 +698,8 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
                     .filter(|(msg_team, msg)| Some(*msg_team) == slot_team && msg.from != slot)
                     .map(|(_, msg)| msg.clone())
                     .collect();
-                let (input, maybe_say) = runtime.decide(
+                let delivered:Vec<_>=slot_team_msgs.iter().map(|m|m.from).collect();
+                let (input, maybe_say, thought, accepted) = runtime.decide(
                     slot,
                     round_number,
                     max_bullets,
@@ -689,13 +710,20 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
                     slot_team_msgs,
                 );
                 inputs.push(input);
-
-                if let (Some(text), Some(team_id)) = (maybe_say, slot_team) {
+                if accepted {
+                    for from in delivered { evidence.seats[from].say_delivered+=1; evidence.seats[slot].say_received+=1; }
+                }
+                let change=if runtime.health().2.is_some(){display.clear(slot)}
+                    else{thought.as_deref().and_then(|text|display.submit(slot,cur_tick+1,text))};
+                if let Some(update)=change {display_updates.push(update);}
+                if maybe_say.is_some(){evidence.seats[slot].say_submitted+=1;}
+                if let (Some(text), Some(team_id)) = (maybe_say.filter(|_|config.team_chat), slot_team) {
                     let allowed = last_say_tick[slot].map_or(true, |prev| {
                         cur_tick >= prev.saturating_add(tank_core::TEAM_MSG_COOLDOWN_TICKS)
                     });
                     if allowed {
                         last_say_tick[slot] = Some(cur_tick);
+                        evidence.seats[slot].say_sent+=1;
                         next_team_msgs.push((
                             team_id,
                             TeamMessageObs {
@@ -709,7 +737,7 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
             }
 
             let current_thoughts: Vec<Option<String>> =
-                runtimes.iter().map(SlotRuntime::last_thought).collect();
+                (0..tank_count).map(|i|display.thought(i,cur_tick+1).map(str::to_owned)).collect();
             let current_tanks = summarize_tanks(&full_snap);
             if ring.len() == PRE_DEATH_WINDOW_TICKS {
                 ring.pop_front();
@@ -728,6 +756,7 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
                 tick_input_bytes.push(encode_input(inp));
             }
             recorder.record_tick_inputs(&tick_input_bytes);
+            for e in &display_updates {recorder.record_display(e);}
             prev_tick_team_msgs = next_team_msgs;
 
             let new_tick = battle
@@ -793,6 +822,13 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
 
         // Tallies from battle.scores() (awarded upon Aftermath -> Frozen).
         let round_scores = battle.scores();
+        for (slot,runtime) in runtimes.iter().enumerate() {
+            let (timeouts,invalid,crashed)=runtime.health();
+            let seat=&mut evidence.seats[slot];
+            seat.timeouts=timeouts.saturating_sub(health_before[slot].0);
+            seat.invalid_replies=invalid.saturating_sub(health_before[slot].1);
+            seat.crashed_at=crashed;
+        }
         evidence.finish(&battle);
         round_details.push(evidence);
         let any_winner = round_scores.iter().any(|&s| s > 0);
@@ -844,6 +880,7 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
 
     let telemetry = TelemetryReport {
         effective_rules: serde_json::json!({
+            "team_chat": config.team_chat,
             "version":tank_core::MODE_VERSION,"mode":config.mode.name(),"item_mode":config.mode.item_mode(),
             "crate_max":config.mode.cap(tank_count,options.crates).max_crates(),
             "classic_timer":config.mode==tank_core::MatchMode::Classic,
@@ -858,6 +895,7 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
             "training_override":config.item_pool!=tank_core::ITEMS || !config.start_equips.is_empty() || !config.start_weapons.is_empty()
         }),
         round_details,
+        startup_ms,
         thinking_budget: Some(budget),
         seed: config.seed,
         rounds: config.rounds,
