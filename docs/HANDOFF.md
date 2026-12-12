@@ -8,7 +8,7 @@
 
 1. **[`docs/DECISIONS.md`](./DECISIONS.md)**（**最高权威单页决定清单**）：记录全部已拍板的产品定位、明确不做的事、以及相对原版 4399 v4.0 的有意偏差。**动代码前必先核对；如需求与其中任意一条冲突，必须先提醒用户拍板确认。**
 2. **本文件 [`docs/HANDOFF.md`](./HANDOFF.md)**：全仓 10 个 crate 架构地图、已完成完整基线（含 `T6.11` 两轮独立重审收口）、不可触碰的工程红线、跨平台构建/测试/WASM 逐字节复现命令与后续任务入口。
-3. **[ROADMAP.md](./ROADMAP.md)** 记录最新任务顺序、T10 / T11 已发布基线、T12 / T13 需求与验收、盲测提示词和 T7 范围。
+3. **[ROADMAP.md](./ROADMAP.md)** 记录最新任务顺序、T12 / T13 发布基线与验收、盲测提示词和 T7 范围。
 4. **[`AGENTS.md`](../AGENTS.md) / [`CLAUDE.md`](../CLAUDE.md)**：单主干工作流、测试门禁与历史对话归档只读保护规范。
 5. **[`docs/audits/README.md`](./audits/README.md)**：历次外部独立全仓审计、原版 5 份 SWF 在 `Adobe Flash Player 32.0.0.465` 下的真机拆解、实帧对照板（`docs/audits/images/`）、统一修复方案与 `T6.11` 提交后两轮独立重审报告。
 6. **历史开发完整对话归档（按需检索早期拍板原话，全部只读封存、严禁覆盖）**：
@@ -48,7 +48,7 @@
 | `tank_core` | `crates/tank_core/` | 纯确定性 25Hz 4399 v4.0 物理内核（迷宫生成、7 子步弹道、碰撞探针、7 种特殊武器 + 护盾/蛮牛、全友伤自由编队、`visible_for` 公平快照、`SimEvent`、TTST 状态序列化与 `.ttrep` v1/v2 回放编解码/预索引）。 |
 | `tank_parity` | `crates/tank_parity/` | 原版 4399 反编译数值、常量与协议一致性校验套件。 |
 | `tank_ai` | `crates/tank_ai/` | 内置基准对手 `LaikaBot`（含潜伏前亲眼见过的地雷公平记忆，严格吃 `visible_for` 过滤快照）及策略变体。 |
-| `tank_net` | `crates/tank_net/` | 零依赖二进制联机协议（含 `SeatRole::{Human, ServerLaika, ModBot, BotBridge, Spectator}`、`StartMatchChecked` 原子开局锁、鼠标瞄准扩展、同队 `say` 消息与 `next_brawl_crate_tick` 乱斗快照尾帧）。 |
+| `tank_net` | `crates/tank_net/` | 零依赖二进制联机协议（含 `SeatRole::{Human, ServerLaika, ModBot, BotBridge, Spectator}`、`StartMatchChecked` 原子开局锁、鼠标瞄准扩展、队聊与观战字段、当前与下局模式，以及旧乱斗快照 `next_brawl_crate_tick`）。 |
 | `tank_server` | `crates/tank_server/` | 联机房间与静态资源 HTTP/WebSocket 服务器（2～8 人自由编队、权威 25Hz 帧广播、真人短按开火边沿有界队列、非真人瞄准剥离、内置子进程 `ModBot` 队聊互通、仅限本机回环 + 同源 `Origin` 校验的 `/api/preferences` 与 `4 MiB` `/api/replays/save`）。 |
 | `tank_arena` | `crates/tank_arena/` | 无头 Bot 评测器与联机桥接 CLI：支持 `rules --json` 单源规则导出、多子进程 JSON-Lines 对战评测，以及 `tank_arena connect` 将任意本地 SDK Bot 无缝接入远程联机房间（`SeatRole::BotBridge`）。 |
 | `tank_sim_wasm` | `crates/tank_sim_wasm/` | 供外部 AI Bot 推演的零作弊 WebAssembly 物理模拟器源码（编译产出 `sdk/sim.wasm`，60 种子 `16,378` 帧 `unexplained = 0`）。 |
@@ -71,7 +71,9 @@
 
 ## 三、已完成基线总结
 
-当前已交付 T10（`main@1aeb562`）、T11（`main@5add58a`）与 Windows 黑盒 SDK（`sdk-blackbox@7833ca4`）。T10 修复回复截止、评测异常分类、事件计数、残局推演与工具设置。T11 覆盖录像、重连、乱斗事件、结算日志、全屏和资源统计。下面保留较早阶段的验收记录，涉及新模式和观战可见性的变化以 T12 / T13 任务单为准。
+T12 / T13 联合验收版本为 `main@f0a6479`（树 `143e8db`），Windows 黑盒 SDK 为 `sdk-blackbox@1ed96d3`（树 `fc5f728`）。乱斗首刷为第 75 拍，此后每 50 拍尝试补箱。两种道具战均包含九项。SDK 提供两档训练、冻结版本、换边评测和独立 2v2 对照。新模式、队聊和观战可见性以 [DECISIONS](./DECISIONS.md) 为准。
+
+此前 T10（`main@1aeb562`）和 T11（`main@5add58a`）已随 `sdk-blackbox@7833ca4` 发布。以下保留较早阶段的验收记录。
 
 1. **Bot SDK、联机接入与队内通信后端（`T0.1～T0.8`、`T2.1`、`T3`、`T4` 后端）**：
    - `tank_arena rules --json`（`max_tanks: 8`）、`sdk/sim.wasm`（修复飞行中追踪弹 `missile_launched` 探针，60 种子 `unexplained = 0`）、每帧经 `visible_for` 过滤的 12 种 `SimEvent` 事件流、`tank_arena connect` 外部 Bot 联机桥接、`BotAction.say` ↔ `TickObservation.team_msgs`（64 字符上限、5-tick 限频、敌队与临时观战零泄露；T13 正式观众可见全部，真人只读、覆盖 `Arena` / 外部 `BotBridge` / 房间内置子进程 `ModBot` 三条路径并记入 `.ttrep` v2 `TeamSay`）。
@@ -141,9 +143,9 @@ py -3 tools/publish_sdk_blackbox.py --build --platform windows --out <全新的�
    - 在本机浏览器与安卓 120Hz 真机（如 Redmi K50）复测 `/?bench=1`（与 `T6.0` 基线：PC `draw_avg = 2.53～2.97 ms`、Redmi K50 `120.1 FPS / 4.47 ms` 对比）及手机触屏试玩（`T6.4`、`T6.7`），以及有条件时在 iOS/macOS Safari 与二合一触屏设备上做真机手操验收。
 2. **公网联机服部署与黑盒 SDK `T1` 盲测（按用户指令执行）**：
    - 如用户需要更新公网联机服，将最新 `target/release/tank_server.exe`、`web/` 与 `local_assets/` 同步至联机服务器即可；
-   - 远端已发布基线为 `sdk-blackbox@7833ca4`。T12 和 T13 全部通过独立审计后，从同一最终候选打包、复验并只发布一次。更新这里和 [任务表](./ROADMAP.md) 的实际发布号后，再按附录 A 启动第 3、4 次盲测。只给测试者新包，不提供历史 Bot。
+   - 第 3、4 次盲测均使用 `sdk-blackbox@1ed96d3` 对应的同一平台黑盒包和 [ROADMAP 附录 A](./ROADMAP.md) 标准档提示词。只给测试者黑盒包，不附历史 Bot、主干源码或验收资料。
 3. **下一阶段按 [ROADMAP](./ROADMAP.md) 执行**。
-   - T12 实现三种对局模式、开局和回放兼容，实测两人对抗中道具的有效覆盖率。T13 接入标准档与自由档、四组评测、独立 2v2 对照、身份与观战字段。
+   - T12 和 T13 已联合发布。下一步由用户启动 T1 第 3 次盲测，归档并复查后再启动第 4 次。
    - T7 的显示工作放在两次盲测后。队聊放角落，人类只读。气泡仅自己、队友、观众实时可见。玩家立绘、信息栏、实时按键和回放精彩时刻分项处理。
 4. **时限**。外部 Bot 在 Arena 和 connect 的标准回包时限均为 25 ms，物理步长为 40 ms。非标准运行在文本和 JSON 报告中标记。
 

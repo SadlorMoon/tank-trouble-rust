@@ -4,7 +4,7 @@
 
 ## 一、已拍板的产品与技术决定
 
-> 2026-12-12 第十一次规划。标有 T12 / T13 / T7 的新规则是实施目标。当前发布的 `sdk-blackbox@7833ca4` 仍使用旧规则，进度以 [ROADMAP](./ROADMAP.md) 任务表为准。
+> 2026-12-13 第十一次规划验收。T12 / T13 已合入 `main@f0a6479` 并发布 Windows 黑盒包 `sdk-blackbox@1ed96d3`。T7 的协议字段已接入，界面留到第 4 次盲测后。详见 [ROADMAP](./ROADMAP.md)。
 
 - **核心定位**：纯正 4399 v4.0 坦克动荡复刻 + 公平可验证的 Bot SDK 竞技场。
 - **唯一前端**：纯 Rust 网页端（Rust 经 `web-sys` 直接调用浏览器 2D Canvas 绘制战斗画面、菜单、按钮与文字；除 `<canvas>` 外页面仅保留两个不可见原生 `<input>` 元素——一个透明锚定文本 `<input>`（`#tank-ime-input`）承接中文输入法合成与剪贴板粘贴，以及一个浏览器唤起本地 `.ttrep` 文件选择器所必需的隐藏 `<input type="file">`（`#tank-replay-file`）；公开 `web/` 手写业务 JS 为零，`T6.7` 默认入口切换至 `web/index.html` 及旧版手写 JS / `tank_wasm` 清理已完成，全设备真机试玩留由用户把关）作为唯一渲染端，Windows 桌面端仅做轻量 WebView2 壳（`tank_desktop.exe`）。
