@@ -106,8 +106,8 @@ cargo build --release -p tank_arena --example starter_rust_bot
 | `"kill"` | `owner: usize`, `victim: usize`, `weapon: string` | 坦克 `victim` 被槽位 `owner` 的武器或装备击毁（`weapon` 取值含上述 8 种武器及 `"el_toro"`；自杀或误伤队友时照实记录 `owner`） |
 | `"detonated"` | `owner: usize`, `weapon: string`, `x: f64`, `y: f64` | 爆炸型实体引爆（如 `"frag"` 破片弹或 `"mine"` 地雷在 `(x, y)` 引爆） |
 | `"crate_spawned"` | `x: f64`, `y: f64` | 新道具箱在 `(x, y)` 刷新生成（开始下落） |
-| `"crate_landed"` | `x: f64`, `y: f64` | 道具箱在 `(x, y)` 完成落地，可被拾取 |
-| `"crate_picked"` | `picker: usize`, `x: f64`, `y: f64` | 槽位 `picker` 在 `(x, y)` 拾取已落地道具箱 |
+| `"crate_landed"` | `x: f64`, `y: f64` | 道具箱动画在 `(x, y)` 达到落地状态 |
+| `"crate_picked"` | `picker: usize`, `x: f64`, `y: f64` | 槽位 `picker` 在 `(x, y)` 拾取道具箱。拾取先于本拍的动画更新，按存活、接触和装备条件判定，无需先收到 `crate_landed` |
 | `"mine_settled"` | `owner: usize`, `x: f64`, `y: f64` | 槽位 `owner` 布设的地雷在 `(x, y)` 停止滑行并静止 |
 | `"mine_armed"` | `owner: usize`, `x: f64`, `y: f64` | 槽位 `owner` 的地雷在 `(x, y)` 被进入触发圈的坦克触发激活倒计时 |
 | `"shield_hit"` | `owner: usize`, `x: f64`, `y: f64` | 槽位 `owner` 的能量护盾在 `(x, y)` 拦截一次弹体撞击 |
@@ -209,6 +209,8 @@ cargo build --release -p tank_arena --example starter_rust_bot
 
 ### 25 ms 截止与 SDK 推演边界（T8）
 带 round/tick 标签的迟到回复不应用；Arena、connect 和房间托管 Bot 的超时/无效回复沿用上一拍按键，不重发 say。无标签旧协议不能识别跨拍迟到的回复，建议回显 round/tick。成绩按席分别列出 timeouts、invalid_replies 和 crashed_at（首个发现退出的 [round,tick]，正常为 null）。每条回复上限为 16 KiB（按 UTF-8 字节计，包含行末换行；超过上限会关闭该回复通道）。
+道具箱观测含 `landed`，未携带动画的精确缩放量和速度。模拟器从未落地的观测重建时以近似动画初值开始，接触时间可能与实局不同。
+
 sim.wasm 使用平滑碰撞，每车普通弹上限夹在闭区间 `1..=10`；非默认房间若关闭平滑碰撞或设 0 发，不保证推演与该房间一致。以实际观察为准。SDK 发布版内置基准仅 Laika，其他对手请以 cmd: 传入自己的程序。
 
 
