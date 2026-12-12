@@ -145,7 +145,7 @@ py -3 tools/publish_sdk_blackbox.py --build --platform windows --out <全新的�
    - 如用户需要更新公网联机服，将最新 `target/release/tank_server.exe`、`web/` 与 `local_assets/` 同步至联机服务器即可；
    - 第 3、4 次盲测均使用 `sdk-blackbox@1ed96d3` 对应的同一平台黑盒包和 [ROADMAP 附录 A](./ROADMAP.md) 标准档提示词。只给测试者黑盒包，不附历史 Bot、主干源码或验收资料。
 3. **下一阶段按 [ROADMAP](./ROADMAP.md) 执行**。
-   - T12 和 T13 已联合发布。下一步由用户启动 T1 第 3 次盲测，归档并复查后再启动第 4 次。
+   - T12 和 T13 已联合发布。[第 3 次盲测](./blind_tests/第3次.md) 已验收归档（`main@29c6d4a`）。第 4 次待用户选定较低成本配置后启动，独立复测请另选未公开种子。
    - T7 的显示工作放在两次盲测后。队聊放角落，人类只读。气泡仅自己、队友、观众实时可见。玩家立绘、信息栏、实时按键和回放精彩时刻分项处理。
 4. **时限**。外部 Bot 在 Arena 和 connect 的标准回包时限均为 25 ms，物理步长为 40 ms。非标准运行在文本和 JSON 报告中标记。
 
