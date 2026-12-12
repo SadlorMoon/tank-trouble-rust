@@ -1680,13 +1680,6 @@ impl Room {
 
         let actual_seed = seed.unwrap_or_else(|| self.generate_seed());
         let options = self.config.to_battle_options();
-        let use_large_maze = self.config.large_maze || self.config.team_2v2;
-        let fixed_maze = use_large_maze.then_some(MazeOptions {
-            width: 10,
-            height: 7,
-            open_dead_ends: false,
-        });
-        let spread_spawns = self.config.spread_spawns || use_large_maze;
         let has_explicit_teams = self.seats[..tank_count].iter().any(|s| s.team.is_some());
         let resolved_custom_teams: Option<Vec<u8>> = if has_explicit_teams {
             let mut used = [false; 256];
@@ -1725,7 +1718,20 @@ impl Room {
             None
         };
 
-        let team_2v2 = self.config.team_2v2 && tank_count == 4 && !has_explicit_teams;
+        // T12 builders send an independent spread flag. Use the *resolved*
+        // formation, not the legacy shortcut, and keep map size independent.
+        // Pre-T12 clients cannot set this flag; retain their exact layout policy.
+        let builder_teams = self.config.spread_spawns && has_explicit_teams;
+        let legacy_2v2 = self.config.team_2v2 && !builder_teams;
+        let use_large_maze = self.config.large_maze || legacy_2v2;
+        let fixed_maze = use_large_maze.then_some(MazeOptions {
+            width: 10,
+            height: 7,
+            open_dead_ends: false,
+        });
+        let spread_spawns = self.config.spread_spawns || use_large_maze;
+        let team_2v2 = (legacy_2v2 && tank_count == 4 && !has_explicit_teams)
+            || (builder_teams && matches!(resolved_custom_teams.as_deref(), Some([0, 0, 1, 1])));
         let brawl_mode = self.config.brawl_mode;
         let mut battle = Battle::new_configured_round(
             tank_count,
@@ -3299,6 +3305,84 @@ mod tests {
 #[cfg(test)]
 mod mode_tests {
     use super::*;
+    // Replay the real builder parameters through Room, a local GameSession and a
+    // NetClient receiving only the lobby echo + MatchStart (no corrective snapshot).
+    #[test]
+    fn t12_builder_seed_team_formation_and_map_match_local_and_net() {
+        use tank_client::{net_client::NetClient, DuelPreset, GameSession, MatchSetup, SlotRole};
+        use tank_core::MatchMode;
+        let mut local = GameSession::new(4399, None);
+        for mode in [MatchMode::Classic, MatchMode::Brawl, MatchMode::ItemSame, MatchMode::ItemDifferent] {
+            for large_maze in [false, true] {
+                for (team_2v2, teams) in [
+                    (true, vec![Some(0), Some(0), Some(1), Some(1)]),
+                    (false, vec![Some(0), Some(0), Some(1), Some(1)]),
+                    (false, vec![Some(0), Some(1), Some(0), Some(1)]),
+                    (false, vec![None, None, Some(1), Some(1)]),
+                    (false, vec![None; 4]),
+                    (false, vec![Some(0), Some(0), Some(1), Some(1), None, None]),
+                    (false, vec![None; 8]),
+                ] {
+                    let count = teams.len();
+                    let cfg = RoomConfig {
+                        mode, team_2v2, large_maze, spread_spawns: true,
+                        max_tanks: count as u8, ..RoomConfig::default()
+                    };
+                    let mut room = Room::new_headless_benchmark(count as u8, 4399).unwrap();
+                    room.config = cfg;
+                    for (seat, &team) in room.seats.iter_mut().zip(&teams) {
+                        seat.team = team;
+                    }
+                    room.start_match_inner(Some(4399)).unwrap();
+                    let mut setup = MatchSetup::from_preset(DuelPreset::VsLaika, false, large_maze, 5, 4399);
+                    setup.slots.resize(count, SlotRole::Laika);
+                    setup.teams = teams.clone();
+                    setup.mode = mode;
+                    local.start_match(setup);
+                    let lobby = ServerMsg::LobbyUpdate {
+                        host_slot: Some(0), config: cfg, seats: room.lobby_seats(),
+                    };
+                    let mut net = NetClient::new();
+                    net.on_ws_binary(&lobby.encode(), 0.).unwrap();
+                    let active = room.active_match.as_mut().unwrap();
+                    let start = ServerMsg::MatchStart(active.match_start_info(Some(0)));
+                    net.on_ws_binary(&start.encode(), 0.).unwrap();
+                    let label = format!("{mode:?} large={large_maze} teams={teams:?} flag={team_2v2}");
+                    assert_eq!(active.fixed_maze.is_some(), large_maze, "{label}");
+                    for other in [local.battle(), net.battle().unwrap()] {
+                        assert_eq!(other.to_state_bytes(), active.battle.to_state_bytes(), "{label}");
+                    }
+                    local.restart_round();
+                    active.battle.restart_round().unwrap();
+                    assert_eq!(local.battle().to_state_bytes(), active.battle.to_state_bytes(), "{label}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn t12_pre_builder_room_flags_keep_old_large_map_and_formation() {
+        // The old 2v2 shortcut implies a large maze. Explicit teams used to
+        // suppress its formation; without the new independent spread flag keep it.
+        let map = Some(MazeOptions { width: 10, height: 7, open_dead_ends: false });
+        for (shortcut, explicit) in [(true, false), (true, true), (false, true)] {
+            let mut room = Room::new_headless_benchmark(4, 4399).unwrap();
+            room.config.team_2v2 = shortcut;
+            let mut expected = Battle::new_configured_round(
+                4, room.config.to_battle_options(), if shortcut { map } else { None },
+                4399, shortcut, shortcut && !explicit,
+            ).unwrap();
+            if explicit {
+                for (i, seat) in room.seats.iter_mut().enumerate() {
+                    seat.team = Some((i / 2) as u8);
+                }
+                expected.set_custom_teams(&[0, 0, 1, 1]).unwrap();
+            }
+            room.start_match_inner(Some(4399)).unwrap();
+            assert_eq!(room.active_match.as_ref().unwrap().battle.to_state_bytes(), expected.to_state_bytes());
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn t12_room_and_reconnect_snapshot_keep_active_and_pending_modes() {
         use tank_core::MatchMode;
