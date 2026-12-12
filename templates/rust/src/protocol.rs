@@ -1,4 +1,5 @@
 //! Pure-4399 v4.0 Bot SDK Protocol v1 standalone Rust types (zero engine dependencies).
+fn classic_mode()->String{"classic".into()}
 
 use serde::{Deserialize, Serialize};
 
@@ -263,6 +264,14 @@ pub struct TeamMessageObs {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TickObservation {
+    #[serde(default = "classic_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub item_mode: Option<String>,
+    #[serde(default)]
+    pub brawl_elapsed: Option<u64>,
+    #[serde(default)]
+    pub opening_items: Vec<String>,
     pub protocol: u32,
     #[serde(rename = "type")]
     pub msg_type: String,

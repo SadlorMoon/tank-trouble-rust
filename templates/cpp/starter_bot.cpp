@@ -26,7 +26,7 @@ int main() {
 
         std::cout << "{\"forward\":true,\"backward\":false,\"left\":false,\"right\":true,"
                   << "\"fire\":" << (fire ? "true" : "false")
-                  << ",\"thought\":\"C++ starter\"}\n"
+                  << ",\"thought\":\"C++ demo\"}\n"
                   << std::flush;
     }
     return 0;
