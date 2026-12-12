@@ -1,0 +1,7 @@
+{
+  "name": "折线",
+  "author": "Codex",
+  "version": "v3",
+  "color": "#237F87",
+  "command": ["python", "bot.py"]
+}

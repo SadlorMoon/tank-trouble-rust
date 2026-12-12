@@ -1,0 +1,22 @@
+{
+  "label": "T1.3",
+  "sdk_commit": "1ed96d3dca4fccb3c9c5ee8515898c90c0c9ffc9",
+  "sdk_sha256": "82be65d5184f29b2053f1304e3cdea2e5164580a97a923939fe7865264f06280",
+  "model": "gpt-6.2-sol",
+  "effort": "ultra",
+  "prompt_sha256": "6dfe73ef8148fbcebdae02f24f3ee0aee1942435e45fd283da4ae133ab9b2997",
+  "training_seed_source": "SDK default",
+  "protocol": "round seed pairs, standard budget; do not discard errors",
+  "groups": {
+    "classic": 25,
+    "brawl": 25,
+    "same": 9,
+    "different": 9,
+    "say_on": 10,
+    "say_off": 10,
+    "previous": 25
+  },
+  "base_seed": 587330969,
+  "item_seed": 1218909865,
+  "created": "2026-12-13T00:22:31+08:00"
+}

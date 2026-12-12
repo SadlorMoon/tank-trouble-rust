@@ -1,0 +1,358 @@
+{
+  "training_id": "050cfdd3bc5c4ddd8dba51195364674b",
+  "track": "standard",
+  "active": null,
+  "best": "v3",
+  "versions": {
+    "v0": "a7d5283b5a0fc4f82b4750230e9a63557fe36fc422517a34ab7361a0c500f322",
+    "v1": "6808b5280c525b30f355d666ad39ff0ec643d9584f618e6c9bf6a12eb00eab8e",
+    "v2": "8ca472ace041ff7a367431f14486dc6a1691b9b67a2ac80f5feded9906946bfd",
+    "v3": "3396bd9a9818f9591d36c1342aca49e6320fc1b67a85c8d25e00d4f043a0e799"
+  },
+  "full": 3,
+  "seeds": [
+    13130000,
+    13130001,
+    13130002,
+    13130003,
+    13130004,
+    13130005,
+    13130006,
+    13130007,
+    13131001,
+    13131002,
+    13131003,
+    13131004,
+    13131005,
+    13131006,
+    13131007,
+    13131008,
+    13131009,
+    13132001,
+    13132002,
+    13132003,
+    13132004,
+    13132005,
+    13132006,
+    13132007,
+    13132008,
+    13132009,
+    13132010
+  ],
+  "scheduled": 315,
+  "reported_games": 315,
+  "actual_launches": 315,
+  "status": {
+    "normal": 314,
+    "forfeit": 1
+  },
+  "seconds": 301.58200000006036,
+  "errors": [],
+  "jobs": [
+    {
+      "id": "001-check",
+      "candidate": "trial1",
+      "status": {
+        "normal": 1
+      },
+      "scheduled": 1,
+      "seconds": 0.8909999999959837,
+      "anomalies": [],
+      "pair_errors": [],
+      "groups": {
+        "check": {
+          "valid": 1,
+          "wins": 0,
+          "losses": 1,
+          "draws": 0,
+          "status": {
+            "normal": 1
+          }
+        }
+      }
+    },
+    {
+      "id": "002-full",
+      "candidate": "v1",
+      "status": {
+        "normal": 70
+      },
+      "scheduled": 70,
+      "seconds": 62.45400000002701,
+      "anomalies": [],
+      "pair_errors": [],
+      "groups": {
+        "1": {
+          "valid": 14,
+          "wins": 7,
+          "losses": 4,
+          "draws": 3,
+          "status": {
+            "normal": 14
+          }
+        },
+        "2": {
+          "valid": 14,
+          "wins": 7,
+          "losses": 5,
+          "draws": 2,
+          "status": {
+            "normal": 14
+          }
+        },
+        "3a": {
+          "valid": 14,
+          "wins": 5,
+          "losses": 7,
+          "draws": 2,
+          "status": {
+            "normal": 14
+          }
+        },
+        "3b": {
+          "valid": 14,
+          "wins": 8,
+          "losses": 5,
+          "draws": 1,
+          "status": {
+            "normal": 14
+          }
+        },
+        "4": {
+          "valid": 14,
+          "wins": 5,
+          "losses": 2,
+          "draws": 7,
+          "status": {
+            "normal": 14
+          }
+        }
+      }
+    },
+    {
+      "id": "003-full",
+      "candidate": "v2",
+      "status": {
+        "normal": 70
+      },
+      "scheduled": 70,
+      "seconds": 64.46800000000803,
+      "anomalies": [],
+      "pair_errors": [],
+      "groups": {
+        "1": {
+          "valid": 14,
+          "wins": 9,
+          "losses": 4,
+          "draws": 1,
+          "status": {
+            "normal": 14
+          }
+        },
+        "2": {
+          "valid": 14,
+          "wins": 9,
+          "losses": 4,
+          "draws": 1,
+          "status": {
+            "normal": 14
+          }
+        },
+        "3a": {
+          "valid": 14,
+          "wins": 4,
+          "losses": 5,
+          "draws": 5,
+          "status": {
+            "normal": 14
+          }
+        },
+        "3b": {
+          "valid": 14,
+          "wins": 5,
+          "losses": 6,
+          "draws": 3,
+          "status": {
+            "normal": 14
+          }
+        },
+        "4": {
+          "valid": 14,
+          "wins": 7,
+          "losses": 6,
+          "draws": 1,
+          "status": {
+            "normal": 14
+          }
+        }
+      }
+    },
+    {
+      "id": "004-full",
+      "candidate": "v3",
+      "status": {
+        "normal": 70
+      },
+      "scheduled": 70,
+      "seconds": 64.52800000002026,
+      "anomalies": [],
+      "pair_errors": [],
+      "groups": {
+        "1": {
+          "valid": 14,
+          "wins": 10,
+          "losses": 2,
+          "draws": 2,
+          "status": {
+            "normal": 14
+          }
+        },
+        "2": {
+          "valid": 14,
+          "wins": 8,
+          "losses": 4,
+          "draws": 2,
+          "status": {
+            "normal": 14
+          }
+        },
+        "3a": {
+          "valid": 14,
+          "wins": 7,
+          "losses": 7,
+          "draws": 0,
+          "status": {
+            "normal": 14
+          }
+        },
+        "3b": {
+          "valid": 14,
+          "wins": 6,
+          "losses": 5,
+          "draws": 3,
+          "status": {
+            "normal": 14
+          }
+        },
+        "4": {
+          "valid": 14,
+          "wins": 6,
+          "losses": 2,
+          "draws": 6,
+          "status": {
+            "normal": 14
+          }
+        }
+      }
+    },
+    {
+      "id": "005-best",
+      "candidate": "v3",
+      "status": {
+        "normal": 28
+      },
+      "scheduled": 28,
+      "seconds": 28.12900000000809,
+      "anomalies": [],
+      "pair_errors": [],
+      "groups": {
+        "v0": {
+          "valid": 14,
+          "wins": 6,
+          "losses": 3,
+          "draws": 5,
+          "status": {
+            "normal": 14
+          }
+        },
+        "v2": {
+          "valid": 14,
+          "wins": 6,
+          "losses": 2,
+          "draws": 6,
+          "status": {
+            "normal": 14
+          }
+        }
+      }
+    },
+    {
+      "id": "006-coverage",
+      "candidate": "v3",
+      "status": {
+        "normal": 36
+      },
+      "scheduled": 36,
+      "seconds": 31.874999999985448,
+      "anomalies": [],
+      "pair_errors": [],
+      "groups": {
+        "9a": {
+          "valid": 18,
+          "wins": 6,
+          "losses": 8,
+          "draws": 4,
+          "status": {
+            "normal": 18
+          }
+        },
+        "9b": {
+          "valid": 18,
+          "wins": 4,
+          "losses": 9,
+          "draws": 5,
+          "status": {
+            "normal": 18
+          }
+        }
+      }
+    },
+    {
+      "id": "007-teams",
+      "candidate": "v3",
+      "status": {
+        "normal": 39,
+        "forfeit": 1
+      },
+      "scheduled": 40,
+      "seconds": 49.23700000001554,
+      "anomalies": [
+        {
+          "case": 21,
+          "status": "forfeit",
+          "faults": [
+            {
+              "slot": 0,
+              "crashed_at": null,
+              "invalid_replies": 0,
+              "timeouts": 0,
+              "end_status": "timeout"
+            }
+          ]
+        }
+      ],
+      "pair_errors": [],
+      "groups": {
+        "say_on": {
+          "valid": 20,
+          "wins": 13,
+          "losses": 4,
+          "draws": 3,
+          "status": {
+            "normal": 20
+          }
+        },
+        "say_off": {
+          "valid": 20,
+          "wins": 13,
+          "losses": 5,
+          "draws": 2,
+          "status": {
+            "forfeit": 1,
+            "normal": 19
+          }
+        }
+      }
+    }
+  ]
+}

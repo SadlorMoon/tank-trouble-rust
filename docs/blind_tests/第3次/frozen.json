@@ -1,0 +1,51 @@
+{
+  "training_id": "050cfdd3bc5c4ddd8dba51195364674b",
+  "best": "v3",
+  "package": {
+    ".gitignore": "0406eb6bdb85776c73fdcdd157433449da494f410401b21a36fc8a645f4bf08d",
+    "bin/tank_arena.exe": "8a4ef8a43f72754604947ecdb1ecac3379974d136aff1063b9c1c2301a5e8dcf",
+    "docs/BOT_SDK_4399.md": "1be8c972f82a79091796ced1e82c61e0e5c279501514efe41529510306b73e99",
+    "docs/rules.json": "e5b1917767fc6dee40ab82253d6ceb460d35417e8dfe409f593bc83b101aa626",
+    "README.md": "579338acee06763dae8a5cbb85c8661e2a769bae7eb2ebfb6024d9bd03bfc51b",
+    "sdk/sim.wasm": "532a4e9429e1899d6f4e0757795857fa2e49268628b516f583a2415219bd45d9",
+    "sdk/sim_client.js": "b9ad00dcdb07cf01a964e10a61be85d64a52fdccc860513b7130faa0acca0f98",
+    "sdk/sim_client.py": "8aba5832c0a4032032c44b3deedc3f3b44f55cac63e314f37640a012b23b173b",
+    "SHA256SUMS": "28d4a6bdd21ccebb3716aada7af34a547e35f8c6ba6c0299c8f4255c1a5b9adc",
+    "templates/cpp/starter_bot.cpp": "b3410dbe5e28026c0850660b90ce8f308aa25f9d9000cd20dbda70a972bb0d13",
+    "templates/python/bot.json": "9be3fa3aa841a6f3e890680fd13e0eb25e6f320ce71b08d5af567a92cd67e22e",
+    "templates/python/starter_bot.py": "640f47971be36f3476326b1cc49465c8d34142ec81c1d0735b61f78c9b7db9b5",
+    "templates/rust/Cargo.toml": "e2838c39accef376bd011b177c1cf8802e7c117efd6fc95a24452e1a4fad7be9",
+    "templates/rust/src/main.rs": "514e3d097971dd9900a7955b4a1c7ec1d15d3d5105cf2bf1cac58cb1e251a813",
+    "templates/rust/src/protocol.rs": "a1f0dbfd1aae69e1042e330ce2067c6b6f2cf79530986fdca8775314d77d89a9",
+    "tools/_common.py": "1202dae3a1a63b0084003f45eb0f6398ed714b8a0ff74e584e898bdc184d19f8",
+    "tools/cricket_tournament.py": "90be7e20c9e36cc8b99b4300ff9841719d253e8a2a659e768ec3fa91ce5bc45c",
+    "tools/eval_4399_bot.py": "472d095df7c66d5012aaf958301c4f9dfb7a89038b17f2b059c439558195862b",
+    "tools/train_4399.py": "21f2e72b6aab1d15c364a4a0d38524ccf8e78860c55cb70f3e0b8cfc5a27d5b0",
+    "tools/weapon_drills.py": "dc3e38fcc8362c6b31a3309e58015a89f50ab1658f0b177bb7aff57363f86235"
+  },
+  "candidate": {
+    "id": "3396bd9a9818f9591d36c1342aca49e6320fc1b67a85c8d25e00d4f043a0e799",
+    "cmd": "python bot.py",
+    "files": {
+      "bot.json": "9fdc6a08ba7e285f58795de19efafaf5fde4dda946f7879b553f969f147dad81",
+      "bot.py": "a89fb7dd0a93c36bd6bb9c3c0fa2334e4531d11519cdc13d68a01748b24173b6",
+      "maze.py": "7bf033a1ce0ccf88c3508180f98ff103e411c876317da51b0522dd9f68f508ce"
+    },
+    "runtime": {
+      "os": "Windows",
+      "architecture": "AMD64",
+      "driver_python": "3.10.11"
+    }
+  },
+  "previous": {
+    "id": "9cdf3d0cb981f58fcc45b3c7337df1f3c5331f1038db0776ef397c704faa979d",
+    "cmd": "node bot.js",
+    "files": {
+      "bot.js": "d55311a87858c6f70701ab3a3ec83d35efe15bed196aa64f0363f05eb218e594",
+      "docs/rules.json": "e5b1917767fc6dee40ab82253d6ceb460d35417e8dfe409f593bc83b101aa626",
+      "sdk/sim.wasm": "532a4e9429e1899d6f4e0757795857fa2e49268628b516f583a2415219bd45d9",
+      "sdk/sim_client.js": "b9ad00dcdb07cf01a964e10a61be85d64a52fdccc860513b7130faa0acca0f98",
+      "sdk/sim_client.py": "8aba5832c0a4032032c44b3deedc3f3b44f55cac63e314f37640a012b23b173b"
+    }
+  }
+}
