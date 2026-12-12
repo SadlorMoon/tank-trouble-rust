@@ -189,6 +189,7 @@ struct ConnectedClient {
 enum BotWorkerMsg {
     Step {
         tick: u64,
+        start: Instant,
         obs: Box<TickObservation>,
     },
     End(Vec<u64>),
@@ -219,12 +220,12 @@ impl AsyncServerBot {
 
                 while let Ok(msg) = req_rx.recv() {
                     match msg {
-                        BotWorkerMsg::Step { tick, obs } => {
-                            let outcome = sub.step_outcome(&obs);
+                        BotWorkerMsg::Step { tick, start, obs } => {
+                            let outcome = sub.step_outcome_since(&obs, start.into_std());
                             if !sub.is_alive() {
                                 break;
                             }
-                            if resp_tx.send((tick, (!outcome.timed_out).then_some(outcome.input), outcome.say, Instant::now())).is_err() {
+                            if resp_tx.send((tick, (!outcome.timed_out).then_some(outcome.input), outcome.say, sub.last_received_at().map(Instant::from_std).unwrap_or_else(Instant::now))).is_err() {
                                 break;
                             }
                         }
@@ -293,13 +294,14 @@ impl AsyncServerBot {
             self.dead = true;
             return false;
         };
+        let start = Instant::now();
         match tx.try_send(BotWorkerMsg::Step {
-            tick,
+            tick, start,
             obs: Box::new(obs),
         }) {
             Ok(()) => {
                 self.in_flight_tick = Some(tick);
-                self.reply_deadline = Some(Instant::now() + SUBPROCESS_BOT_TIMEOUT);
+                self.reply_deadline = Some(start + SUBPROCESS_BOT_TIMEOUT);
                 true
             }
             Err(std_mpsc::TrySendError::Disconnected(_)) => {
@@ -319,7 +321,8 @@ impl AsyncServerBot {
             return self.last_input;
         }
         loop {
-            match time::timeout_at(deadline, self.resp_rx.recv()).await {
+            // The extra handoff interval is not an extension of reply_deadline.
+            match time::timeout_at(deadline + Duration::from_millis(2), self.resp_rx.recv()).await {
                 Ok(Some((tick, inp, say, delivered))) => {
                     self.accept_reply(tick, inp, say, delivered);
                     if tick == target_tick {
@@ -341,7 +344,11 @@ impl AsyncServerBot {
 
     fn send_end(&mut self, scores: &[u64]) {
         if let Some(tx) = self.req_tx.take() {
-            let _ = tx.try_send(BotWorkerMsg::End(scores.to_vec()));
+            if let Err(std_mpsc::TrySendError::Full(end)) = tx.try_send(BotWorkerMsg::End(scores.to_vec())) {
+                // The worker has at most one queued observation and a bounded step deadline.
+                // Don't block the Tokio room thread when that observation has not yet been read.
+                thread::spawn(move || { let _ = tx.send(end); });
+            }
         }
     }
 }

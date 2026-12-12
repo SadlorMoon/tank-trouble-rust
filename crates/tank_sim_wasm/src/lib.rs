@@ -255,6 +255,10 @@ fn default_max_bullets() -> usize {
 #[derive(Deserialize)]
 struct ObsInput {
     #[serde(default)]
+    phase: Option<String>,
+    #[serde(default)]
+    phase_ticks_left: Option<u16>,
+    #[serde(default)]
     tick: u64,
     #[serde(default = "default_round")]
     round: u64,
@@ -496,7 +500,17 @@ fn build_spec_from_obs_json(raw: &[u8]) -> Result<SimWorldSpec, String> {
         })
         .collect();
 
+    use tank_core::RoundPhase;
+    let phase = match (obs.phase.as_deref(), obs.phase_ticks_left) {
+        // Older observations did not contain enough information to reconstruct a countdown.
+        (_, None) => None,
+        (Some("aftermath"), Some(ticks_left @ 1..)) => Some(RoundPhase::Aftermath { ticks_left }),
+        (Some("frozen"), Some(ticks_left @ 1..)) => Some(RoundPhase::Frozen { ticks_left }),
+        (Some("reset"), Some(ticks_left @ 1..)) => Some(RoundPhase::Reset { ticks_left }),
+        _ => return Err("phase_ticks_left requires a countdown phase and a positive value".into()),
+    };
     Ok(SimWorldSpec {
+        phase,
         width: obs.maze.width,
         height: obs.maze.height,
         walls: obs.maze.walls,
@@ -606,6 +620,8 @@ struct SimHitOut {
 
 #[derive(Serialize)]
 struct SimStateOut {
+    phase: &'static str,
+    phase_ticks_left: Option<u16>,
     ok: bool,
     tick: u64,
     tanks: Vec<SimTankOut>,
@@ -645,6 +661,13 @@ fn serialize_world_state(world: &SimWorld, hits: &[tank_core::Hit]) -> Vec<u8> {
     let raw_bullets = world.battle().bullets();
     let raw_proj_ticks = world.battle().projectile_ticks_left();
     let out = SimStateOut {
+        phase: match snap.phase() {
+            tank_core::RoundPhase::Playing => "playing",
+            tank_core::RoundPhase::Aftermath { .. } => "aftermath",
+            tank_core::RoundPhase::Frozen { .. } => "frozen",
+            tank_core::RoundPhase::Reset { .. } => "reset",
+        },
+        phase_ticks_left: snap.phase().remaining_ticks(),
         ok: true,
         tick: snap.tick(),
         tanks: snap
@@ -961,7 +984,7 @@ mod tests {
     // exported ABI so an implementation-only limit change cannot silently invalidate it.
     #[test]
     fn sdk_guide_save_slot_range_and_bullet_clamp_match_live_abi() {
-        let guide = include_str!("../../../docs/BOT_SDK_4399_指南.md");
+        let guide = include_str!("../../../docs/BOT_SDK_4399_指南.md").replace("\r\n", "\n");
         let mut obs: serde_json::Value = serde_json::from_str(
             guide
                 .split_once("```json\n")
@@ -1265,6 +1288,41 @@ mod tests {
             after_dr["tanks"][1]["alive"], false,
             "active death_ray loaded into sim must kill tank 1 in beam path"
         );
+    }
+
+    #[test]
+    fn seed_1_last_aftermath_tick_freezes_before_turn() {
+        let settings = BattleSettings::default();
+        let seed = 1;
+        let mut battle = Battle::new_random_round(2, settings, None, seed).unwrap();
+        let mut b0 = tank_ai::LaikaBot::new(0, settings).with_round_start_seed(seed);
+        let mut b1 = tank_ai::LaikaBot::new(1, settings).with_round_start_seed(seed);
+        let mut threats = tank_ai::WorldThreats::new();
+        for _ in 0..292 {
+            let snap = battle.snapshot();
+            let vis = snap.visible_for(None);
+            threats.update(battle.maze(), &vis);
+            let a = b0.decide_snapshot_with_threats(battle.maze(), &vis, &threats);
+            let b = b1.decide_snapshot_with_threats(battle.maze(), &vis, &threats);
+            battle.step(&[a,b]).unwrap();
+        }
+        let obs = tank_arena::build_tick_observation(&battle, &battle.snapshot(), 1, Some(1), 5);
+        assert_eq!(obs.phase_ticks_left,Some(1));
+        let mut old = serde_json::to_value(&obs).unwrap();
+        old.as_object_mut().unwrap().remove("phase_ticks_left");
+        let raw=serde_json::to_vec(&old).unwrap();
+        assert_eq!(unsafe { sim_load_obs(raw.as_ptr(),raw.len()) },1);
+        let raw=serde_json::to_vec(&obs).unwrap();
+        assert_eq!(unsafe { sim_load_obs(raw.as_ptr(),raw.len()) },1);
+        for input in [[0u8,0],[0,8]] {
+            battle.step(&input.map(tank_core::decode_input)).unwrap();
+            assert!(unsafe { sim_step(input.as_ptr(),2) }>0);
+            let sim=read_out_json();
+            assert_eq!(sim["phase"],"frozen");
+            assert_eq!(sim["phase_ticks_left"],battle.phase().remaining_ticks().unwrap());
+            assert_eq!(sim["tanks"][1]["angle"],battle.tanks()[1].pose().angle_deg);
+        }
+        assert_eq!(battle.tanks()[1].pose().angle_deg,10.);
     }
 
     #[test]

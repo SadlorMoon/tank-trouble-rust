@@ -70,6 +70,7 @@ class SimClient:
         return self._read_out_json()
 
     def load_obs(self, obs: dict[str, Any] | str | bytes) -> dict[str, Any]:
+        """Forward phase + optional phase_ticks_left intact, including opaque JSON input."""
         raw = (
             obs
             if isinstance(obs, (bytes, bytearray))

@@ -1323,8 +1323,11 @@ for line in sys.stdin:
 
 #[test]
 fn sdk_guide_observation_and_protocol_examples_match_engine() {
+    let end_ms = crate::subprocess_bot::END_WINDOW.as_millis();
+    assert!(include_str!("../../../docs/BOT_SDK_4399_指南.md").replace("\r\n", "\n")
+        .contains(&format!("**{end_ms} ms** 结算窗口")));
     use serde_json::{json, Value};
-    let guide = include_str!("../../../docs/BOT_SDK_4399_指南.md");
+    let guide = include_str!("../../../docs/BOT_SDK_4399_指南.md").replace("\r\n", "\n");
     let maze = Maze::from_wall_segments(3, 3, &[]).unwrap();
     let spawns = [
         TankPose::new(Point::new(192., 192.), 0.),
@@ -1425,7 +1428,7 @@ fn sdk_guide_observation_and_protocol_examples_match_engine() {
 
 #[test]
 fn sdk_guide_keys_seats_versions_and_event_dictionary_match_protocol() {
-    let guide = include_str!("../../../docs/BOT_SDK_4399_指南.md");
+    let guide = include_str!("../../../docs/BOT_SDK_4399_指南.md").replace("\r\n", "\n");
     let key_spec = guide
         .split_once("掩码（`")
         .unwrap()
@@ -1516,7 +1519,7 @@ fn sdk_guide_keys_seats_versions_and_event_dictionary_match_protocol() {
 
 #[test]
 fn sdk_guide_reply_bytes_match_reader_on_both_sides_including_newline() {
-    let guide = include_str!("../../../docs/BOT_SDK_4399_指南.md");
+    let guide = include_str!("../../../docs/BOT_SDK_4399_指南.md").replace("\r\n", "\n");
     let kib = guide
         .split_once("每条回复上限为 ")
         .unwrap()
@@ -1552,4 +1555,38 @@ for line in sys.stdin:
     assert_eq!(r.replay.inputs, [8, 0]);
     assert_eq!(r.telemetry.per_slot[0].crashed_at, None);
     assert_eq!(r.telemetry.per_slot[1].crashed_at, Some((1, 0)));
+}
+
+#[test]
+fn event_counts_match_audit_fixtures() {
+    let shooter = r#"python -u -c "import json,sys; [print(json.dumps({'fire':o['tick']>=10 or o['tick']%2==0}),flush=True) for o in map(json.loads,sys.stdin) if o['type']!='end']""#;
+    let result = run_arena(&ArenaConfig {
+        seed: 3, crate_max: 0, max_ticks: 252, timeout_ms: 200,
+        bots: vec![BotSpec::Command(shooter.into()), BotSpec::Dummy], ..Default::default()
+    }).unwrap();
+    assert_eq!(result.telemetry.per_slot[0].shots_fired, 6);
+    assert_eq!(result.telemetry.per_slot[0].weapon_shots["bullet"], 6);
+    let result = run_arena(&ArenaConfig {
+        seed: 1, brawl_crates: true, crate_interval_mult: 0.1, max_ticks: 500, ..Default::default()
+    }).unwrap();
+    assert_eq!(result.telemetry.per_slot.iter().map(|s|s.crates_picked).collect::<Vec<_>>(), [2,1]);
+    for s in &result.telemetry.per_slot {
+        assert_eq!(s.weapon_kills.values().sum::<u64>(), s.kills);
+        assert_eq!(s.weapon_shots.values().sum::<u64>(), s.shots_fired);
+        for (weapon, count) in &s.weapon_kills {
+            assert_eq!(*count, result.telemetry.pre_death_2s.iter()
+                .filter(|h| h.killer == s.slot && h.victim != s.slot && h.weapon == *weapon).count() as u64);
+        }
+    }
+}
+
+#[test]
+fn reject_invalid_limits_and_loadout_slots() {
+    for (cfg, arg) in [
+        (ArenaConfig { max_ticks: 0, ..Default::default() }, "--max-ticks 0"),
+        (ArenaConfig { start_weapons: vec![(2,WeaponKind::Bullet)], ..Default::default() }, "--start-weapon slot 2"),
+        (ArenaConfig { start_equips: vec![(9,None)], ..Default::default() }, "--start-equip slot 9"),
+    ] {
+        assert!(run_arena(&cfg).unwrap_err().contains(arg));
+    }
 }

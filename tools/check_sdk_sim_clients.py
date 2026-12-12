@@ -61,7 +61,17 @@ try { s.load_obs('{}'); } catch { out.push(true); } console.log(JSON.stringify(o
     assert left[3] is True and left[6] is True and left[2] == left[7]
     assert left[9:] == [False, True] and left[4]["tick"] == left[2]["tick"] + 1
     assert left[5]["tick"] == left[4]["tick"] + 3
-    print("Python + Node: packaged examples and all wrapper operations agree")
+    # A single remaining live tick must freeze before the next attempted turn.
+    late = json.loads(correct)
+    late.update(phase="aftermath", phase_ticks_left=1)
+    late["tanks"][1]["alive"] = False
+    raw = json.dumps(late)
+    left = json.loads(run(sys.executable, "-c", py, root, raw))
+    right = json.loads(run("node", "-e", js, root, raw))
+    assert left == right and left[2]["phase_ticks_left"] == 1
+    assert left[4]["phase"] == "frozen"
+    assert left[4]["tanks"][0]["angle"] == left[5]["tanks"][0]["angle"]
+    print("Python + Node: packaged examples, all wrapper operations and phase boundary agree")
 
 
 if __name__ == "__main__":

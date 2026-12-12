@@ -96,7 +96,7 @@ class BlackboxPackageTests(unittest.TestCase):
                                   cwd=self.out, stdout=subprocess.PIPE, encoding="utf-8") as proc:
                 help_text, _ = proc.communicate()
                 self.assertEqual(proc.returncode, 0)
-            self.assertIn("(default: 25)", " ".join(help_text.split()))
+            self.assertIn("(default: arena)", " ".join(help_text.split()))
 
     def test_tampered_manifest_and_links_fail(self):
         sdk.publish(self.root, self.out)

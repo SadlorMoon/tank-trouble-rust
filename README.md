@@ -73,7 +73,10 @@ Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
 cmd /c tools\build_wasm.cmd
 
 # 导出干净的 17 文件白名单黑盒 Bot SDK 包（目标需为空目录）
-py -3 tools/publish_sdk_blackbox.py --out .\logs\sdk_blackbox_dist
+# 发布必须单独构建 Laika-only，不能复用含策略的默认 release 目录
+$env:CARGO_TARGET_DIR = Join-Path $env:TEMP ("tank-sdk-" + [guid]::NewGuid())
+py -3 tools/publish_sdk_blackbox.py --build --platform windows --out .\logs\sdk_blackbox_dist
+Remove-Item Env:CARGO_TARGET_DIR
 ```
 
 - SDK 模拟器：Python 封装先 `python -m pip install wasmtime`；Node 直接使用 `sdk/sim_client.js`，没有 npm 依赖。黑盒包可以导出录像，但没有回放查看器。

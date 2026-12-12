@@ -249,14 +249,39 @@ impl Faults {
     }
 }
 
+struct Reply {
+    received: Instant,
+    bytes: Vec<u8>,
+}
+
+enum Request {
+    Step(String),
+    End(String, SyncSender<()>),
+}
+
+// An observation's deadline is inclusive. Do not timestamp it at dequeue/JSON parse.
+fn receive_before(rx: &Receiver<Reply>, deadline: Instant, now: Instant)
+    -> Result<Reply, RecvTimeoutError> {
+    // Even if the consumer has been descheduled, a complete line may already be queued.
+    let line = rx.recv_timeout(deadline.saturating_duration_since(now))?;
+    if line.received > deadline {
+        return Err(RecvTimeoutError::Timeout);
+    }
+    Ok(line)
+}
+
+pub const END_WINDOW: Duration = Duration::from_millis(500);
+
 /// Non-blocking JSON-Lines subprocess bot wrapper with timeout enforcement and telemetry stats.
 pub struct SubprocessBot {
     command: String,
     child: Option<Child>,
-    writer: Option<SyncSender<String>>,
+    writer: Option<SyncSender<Request>>,
     crashed_at: Option<(u64, u64)>,
     invalid_replies: Faults,
-    rx: Receiver<String>,
+    rx: Receiver<Reply>,
+    max_processed_us: u64,
+    last_received_at: Option<Instant>,
     timeout: Duration,
     timeouts: Faults,
     total_ticks: u64,
@@ -309,14 +334,22 @@ impl SubprocessBot {
     fn from_pipes(command: String, child: Child, stdin: ChildStdin, stdout: ChildStdout,
                   bootstrap: Option<String>, timeout: Duration) -> Self {
         // One pending observation at most: the tick thread never writes an OS pipe.
-        let (writer, requests) = mpsc::sync_channel::<String>(1);
+        let (writer, requests) = mpsc::sync_channel::<Request>(1);
         thread::spawn(move || {
             let mut sink = BufWriter::new(stdin);
             let mut send = |line: &str| -> std::io::Result<()> {
                 sink.write_all(line.as_bytes())?; sink.write_all(b"\n")?; sink.flush()
             };
             if let Some(first) = bootstrap { if send(&first).is_err() { return; } }
-            for line in requests { if send(&line).is_err() { break; } }
+            for request in requests {
+                match request {
+                    Request::Step(line) => if send(&line).is_err() { break; },
+                    Request::End(line, ack) => {
+                        if send(&line).is_ok() { let _ = ack.send(()); }
+                        break;
+                    }
+                }
+            }
         });
         let (tx, rx) = mpsc::sync_channel(4);
         thread::spawn(move || {
@@ -327,14 +360,19 @@ impl SubprocessBot {
                 buf.clear();
                 match (&mut reader).take((MAX_REPLY + 1) as u64).read_until(b'\n', &mut buf) {
                     Ok(0) | Err(_) => break,
-                    Ok(n) if n > MAX_REPLY => break,
-                    Ok(_) => if tx.send(String::from_utf8_lossy(&buf).into_owned()).is_err() { break; },
+                    Ok(n) => {
+                        let received = Instant::now();
+                        if n > MAX_REPLY || buf.last() != Some(&b'\n') { break; }
+                        if tx.send(Reply { received, bytes: buf.clone() }).is_err() { break; }
+                    }
                 }
             }
         });
         Self {
             command, child: Some(child), writer: Some(writer), crashed_at: None, invalid_replies: Faults::default(),
             rx,
+            last_received_at: None,
+            max_processed_us: 0,
             timeout,
             timeouts: Faults::default(),
             total_ticks: 0,
@@ -421,26 +459,30 @@ impl SubprocessBot {
     /// - Legacy untagged bots (`tick == None`) are accepted directly after draining pre-buffered
     ///   lines, so bots that skip stale queued ticks never fall into a permanent timeout cascade.
     pub fn step_outcome(&mut self, obs: &TickObservation) -> SubprocessStepOutcome {
+        self.step_outcome_since(obs, Instant::now())
+    }
+
+    /// Bridge and room pass the dispatch instant so a queued worker cannot restart the budget.
+    pub fn step_outcome_since(&mut self, obs: &TickObservation, start: Instant) -> SubprocessStepOutcome {
+        self.last_received_at = None;
         if !self.alive { return self.failed(obs); }
         for _ in 0..4 { if self.rx.try_recv().is_err() { break; } }
-        let start = Instant::now();
         let deadline = start + self.timeout;
         self.total_ticks = self.total_ticks.saturating_add(1);
+        if Instant::now() > deadline { return self.timeout_outcome(obs); }
         let Ok(payload) = serde_json::to_string(obs) else { return self.failed(obs) };
         let Some(writer) = &self.writer else { return self.failed(obs) };
-        match writer.try_send(payload) {
+        match writer.try_send(Request::Step(payload)) {
             Ok(()) => (),
             Err(TrySendError::Disconnected(_)) => return self.failed(obs),
-            Err(TrySendError::Full(_)) => {
-                self.timeouts.record(obs.round, obs.tick);
-                return SubprocessStepOutcome { timed_out: true, ..Default::default() };
-            }
+            Err(TrySendError::Full(_)) => return self.timeout_outcome(obs),
         }
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match if remaining.is_zero() { Err(RecvTimeoutError::Timeout) } else { self.rx.recv_timeout(remaining) } {
+            match receive_before(&self.rx, deadline, Instant::now()) {
                 Ok(line) => {
-                    let parsed = serde_json::from_str::<BotAction>(&line);
+                    if line.received < start { continue; }
+                    let parsed = serde_json::from_slice::<BotAction>(&line.bytes);
+                    let elapsed_us = line.received.duration_since(start).as_micros() as u64;
                     match parsed {
                         Ok(action) => {
                             if let Some(reply_round) = action.round {
@@ -457,7 +499,8 @@ impl SubprocessBot {
                                 }
                             }
 
-                            let elapsed_us = start.elapsed().as_micros() as u64;
+                            self.last_received_at = Some(line.received);
+                            self.max_processed_us = self.max_processed_us.max(start.elapsed().as_micros() as u64);
                             self.total_latency_us = self.total_latency_us.saturating_add(elapsed_us);
                             self.max_latency_us = self.max_latency_us.max(elapsed_us);
                             if let Some(thought) = action.truncated_thought() {
@@ -472,7 +515,8 @@ impl SubprocessBot {
                             };
                         }
                         Err(_) => {
-                            let elapsed_us = start.elapsed().as_micros() as u64;
+                            self.last_received_at = Some(line.received);
+                            self.max_processed_us = self.max_processed_us.max(start.elapsed().as_micros() as u64);
                             self.total_latency_us = self.total_latency_us.saturating_add(elapsed_us);
                             self.max_latency_us = self.max_latency_us.max(elapsed_us);
                             self.invalid_replies.record(obs.round, obs.tick);
@@ -480,17 +524,7 @@ impl SubprocessBot {
                         }
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    self.timeouts.record(obs.round, obs.tick);
-                    let elapsed_us = self.timeout.as_micros() as u64;
-                    self.total_latency_us = self.total_latency_us.saturating_add(elapsed_us);
-                    self.max_latency_us = self.max_latency_us.max(elapsed_us);
-                    return SubprocessStepOutcome {
-                        input: TankInput::default(),
-                        say: None,
-                        timed_out: true,
-                    };
-                }
+                Err(RecvTimeoutError::Timeout) => return self.timeout_outcome(obs),
                 Err(RecvTimeoutError::Disconnected) => {
                     return self.failed(obs);
                 }
@@ -498,14 +532,55 @@ impl SubprocessBot {
         }
     }
 
-    /// Sends the SDK v1 match-end message `{"protocol":1,"type":"end","scores":[...]}`.
-    pub fn send_end(&mut self, scores: &[u64]) {
-        if !self.alive {
-            return;
+    fn timeout_outcome(&mut self, obs: &TickObservation) -> SubprocessStepOutcome {
+        self.timeouts.record(obs.round, obs.tick);
+        let cost = self.timeout.as_micros() as u64;
+        self.total_latency_us = self.total_latency_us.saturating_add(cost);
+        self.max_latency_us = self.max_latency_us.max(cost);
+        SubprocessStepOutcome { timed_out: true, ..Default::default() }
+    }
+
+    pub fn last_received_at(&self) -> Option<Instant> { self.last_received_at }
+    pub fn max_processed_latency_ms(&self) -> f64 { self.max_processed_us as f64 / 1000.0 }
+
+    /// One shared bound covers queue space, actual flush, EOF and process exit.
+    pub fn send_end(&mut self, scores: &[u64]) -> &'static str {
+        let status = self.finish(scores, END_WINDOW);
+        if status != "ok" { eprintln!("bot end: {status}"); }
+        self.shutdown();
+        status
+    }
+
+    fn finish(&mut self, scores: &[u64], window: Duration) -> &'static str {
+        if !self.alive { return "not_running"; }
+        let Some(writer) = self.writer.take() else { return "not_running" };
+        let deadline = Instant::now() + window;
+        let (tx, rx) = mpsc::sync_channel(1);
+        let payload = serde_json::to_string(&EndMessage::new(scores.to_vec())).unwrap();
+        let mut request = Request::End(payload, tx);
+        loop {
+            match writer.try_send(request) {
+                Ok(()) => break,
+                Err(TrySendError::Disconnected(_)) => return "write_failed",
+                Err(TrySendError::Full(r)) => request = r,
+            }
+            if Instant::now() >= deadline { return "timeout"; }
+            thread::sleep(Duration::from_millis(1));
         }
-        let msg = EndMessage::new(scores.to_vec());
-        if let (Some(writer), Ok(payload)) = (&self.writer, serde_json::to_string(&msg)) {
-            let _ = writer.try_send(payload);
+        drop(writer);
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(()) => (),
+            Err(RecvTimeoutError::Timeout) => return "timeout",
+            Err(RecvTimeoutError::Disconnected) => return "write_failed",
+        }
+        let Some(child) = self.child.as_mut() else { return "not_running" };
+        loop {
+            match child.try_wait() {
+                Ok(Some(code)) if code.success() => return "ok",
+                Ok(Some(_)) | Err(_) => return "exit_failed",
+                Ok(None) if Instant::now() >= deadline => return "timeout",
+                Ok(None) => thread::sleep(Duration::from_millis(2)),
+            }
         }
     }
 
@@ -582,7 +657,36 @@ mod fault_sample_tests {
         for r in 1..=2 { for t in 0..20 { log.record(r,t); } }
         assert_eq!(log.count, 40);
         assert_eq!(log.first, (1..=2).flat_map(|r| (0..20).map(move |t| [r,t])).take(FAULT_SAMPLE_LIMIT).collect::<Vec<_>>());
-        let guide = include_str!("../../../docs/BOT_SDK_4399_指南.md");
+        let guide = include_str!("../../../docs/BOT_SDK_4399_指南.md").replace("\r\n", "\n");
         assert!(guide.contains(&format!("每席每类跨整场只保留最早的 {} 条", FAULT_SAMPLE_LIMIT)));
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    #[test]
+    fn inclusive_deadline_uses_reader_time_not_consumer_time() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(crate::DEFAULT_BOT_TIMEOUT_MS);
+        let ns = Duration::from_nanos(1);
+        for (received, now, accepted) in [
+            (deadline-ns, start, true), (deadline, start, true),
+            (deadline+ns, start, false), (deadline-ns, deadline+ns, true),
+        ] {
+            let (tx, rx) = mpsc::sync_channel(1);
+            tx.send(Reply { received, bytes: vec![] }).unwrap();
+            assert_eq!(receive_before(&rx, deadline, now).is_ok(), accepted);
+        }
+    }
+
+    #[test]
+    fn end_window_is_distinct_from_step_timeouts() {
+        for (delay, expected) in [("0", "ok"), ("0.1", "ok"), ("3", "timeout")] {
+            let cmd = format!(r#"python -u -c "import sys,time,json; assert json.loads(sys.stdin.readline())['type']=='end'; time.sleep({delay})""#);
+            let mut bot = SubprocessBot::spawn(&cmd, Duration::from_millis(25)).unwrap();
+            assert_eq!(bot.send_end(&[1,0]), expected);
+            assert_eq!(bot.timeouts(), 0);
+        }
     }
 }

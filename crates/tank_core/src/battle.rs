@@ -37,6 +37,13 @@ pub enum RoundPhase {
 }
 
 impl RoundPhase {
+    pub const fn remaining_ticks(self) -> Option<u16> {
+        match self {
+            Self::Playing => None,
+            Self::Aftermath { ticks_left } | Self::Frozen { ticks_left } | Self::Reset { ticks_left } => Some(ticks_left),
+        }
+    }
+
     pub const fn end_countdown(self) -> u16 {
         match self {
             Self::Playing => END_COUNTDOWN_TICKS,
@@ -450,8 +457,9 @@ impl Battle {
         bullets: Vec<Bullet>,
         crates: CrateSystem,
         special: SpecialWeapons,
+        observed_phase: Option<RoundPhase>,
     ) -> Self {
-        let phase = Self::initial_phase(tanks.len());
+        let phase = observed_phase.unwrap_or_else(|| Self::initial_phase(tanks.len()));
         Self {
             maze,
             settings,

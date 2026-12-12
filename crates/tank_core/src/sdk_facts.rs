@@ -114,6 +114,48 @@ fn grid_and_geometry(out: &mut String) {
     .unwrap();
 }
 
+fn additional_geometry(out: &mut String) {
+    writeln!(out,"**贴墙探针全集（局部坐标）。** 与上面同一换算，按前、后、右、左顺序列全；护盾不替换炮塔，蛮牛使用自己的前缘，遥控弹发射后用空架。\n\n| 状态 | 点数 | (x,y) |\n|:--|--:|:--|").unwrap();
+    let mut tank = Tank::new(0, TankPose::new(Point::new(0.,0.),0.),100.);
+    let mut row = |name: &str, t: &Tank| {
+        let pts = t.collision_points();
+        let coords = pts.iter().map(|p| format!("({:.3},{:.3})",p.x/t.tank_scale(),p.y/t.tank_scale())).collect::<Vec<_>>();
+        writeln!(out,"| {name} | {} | {} |",pts.len(),coords.join(" ")).unwrap();
+    };
+    for weapon in std::iter::once(WeaponKind::Bullet).chain(WeaponKind::IMPLEMENTED_SPECIALS) {
+        tank.set_weapon(weapon);
+        row(weapon.name(),&tank);
+    }
+    tank.set_weapon(WeaponKind::RcMissile);
+    tank.missile_launched=true;
+    row("遥控弹空架",&tank);
+    tank.set_weapon(WeaponKind::Bullet);
+    tank.equipment=crate::equipment::Equipment::from_sim_toro(crate::ToroPhase::Ready,1);
+    row("蛮牛",&tank);
+    let s=scale_for_grid(6,2).unwrap();
+    let mut b=world(6,2,&[(2.*s,s,90.),(4.*s,s,270.)]);
+    let go=TankInput{forward:true,..Default::default()};
+    for _ in 0..80 {
+        b.step(&[go,go]).unwrap();
+        if b.tanks()[0].pose().position.x>b.tanks()[1].pose().position.x {break;}
+    }
+    assert!(b.tanks()[0].pose().position.x>b.tanks()[1].pose().position.x);
+    writeln!(out,"\n**车与车**不互相阻挡，能直接穿过。空 6×2 场地，(2S,S) 向右与 (4S,S) 向左持续前进，第 {} 拍车心横坐标顺序反转。`trace_bullet.points` 是起点、反弹折点和终点（相邻重合点可省略），不是每拍的位置。\n",b.tick()).unwrap();
+    let mut b=world(6,2,&[(s,s,90.),(5.*s,1.5*s,270.)]);
+    assert!(b.debug_set_weapon(0,WeaponKind::RcMissile));
+    writeln!(out,"**遥控弹。** 同一空场，(S,S) 朝右，另一车在 (5S,1.5S) 静止。命令角与实际速度方向不同，后者按 `atan2(vx, -vy)` 换算，正上为零、顺时针为正。下表为每拍执行后，未碰墙。\n\n| 拍 | 输入 | 命令角 ° | vx | vy | 速度方向 ° |\n|--:|:--|--:|--:|--:|--:|").unwrap();
+    for i in 1..=6 {
+        let input=TankInput{fire:i==1,right:i==2,..Default::default()};
+        b.step(&[input,TankInput::default()]).unwrap();
+        let p=b.snapshot().projectiles()[0];
+        let v=p.velocity;
+        let heading=v.x.atan2(-v.y).to_degrees().rem_euclid(360.);
+        let cmd=match i {1=>"开火",2=>"右转",_=>"无"};
+        writeln!(out,"| {i} | {cmd} | {:.3} | {:.6} | {:.6} | {heading:.3} |",p.angle_deg,v.x,v.y).unwrap();
+    }
+    out.push('\n');
+}
+
 fn motion(out: &mut String) {
     // The random tie-break is observable through the real steering method, not
     // inferred from the full turn constant (which would miss an altered fraction).
@@ -292,10 +334,11 @@ fn ending(out: &mut String) {
 fn sdk_guide_matches_engine() {
     let mut facts = String::new();
     grid_and_geometry(&mut facts);
+    additional_geometry(&mut facts);
     motion(&mut facts);
     ball(&mut facts);
     ending(&mut facts);
-    let doc = include_str!("../../../docs/BOT_SDK_4399_指南.md");
+    let doc = include_str!("../../../docs/BOT_SDK_4399_指南.md").replace("\r\n", "\n");
     let section = doc.split_once(START).unwrap().1.split_once(END).unwrap().0;
     if std::env::var_os("SDK_PRINT_FACTS").is_some() {
         println!("{START}\n{facts}{END}");

@@ -444,6 +444,8 @@ pub struct TickObservation {
     pub tick: u64,
     pub round: u64,
     pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_ticks_left: Option<u16>,
     pub my_id: TankId,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub brawl_shield: bool,
@@ -949,6 +951,7 @@ pub fn build_tick_observation_with_team_msgs(
         tick: visible.tick(),
         round: round_override.unwrap_or_else(|| visible.round_number()),
         phase: phase_to_str(visible.phase()).to_string(),
+        phase_ticks_left: visible.phase().remaining_ticks(),
         my_id,
         brawl_shield: false,
         team_2v2: battle.is_team_2v2(),

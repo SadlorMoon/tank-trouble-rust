@@ -472,7 +472,12 @@ fn main() {
             };
 
             if json_stdout {
-                match serde_json::to_string(&result.telemetry) {
+                // The full capture has already been written to --telemetry (if requested).
+                let mut report = result.telemetry;
+                report.pre_death_2s.clear();
+                let mut summary = serde_json::to_value(&report).expect("telemetry JSON");
+                summary.as_object_mut().unwrap().remove("pre_death_2s");
+                match serde_json::to_string(&summary) {
                     Ok(line) => println!("{line}"),
                     Err(err) => {
                         eprintln!("error: failed to serialize telemetry json: {err}");

@@ -7,11 +7,10 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tank_ai::{LaikaBot, WorldThreats};
-use tank_core::special::GATLING_FIRE_INTERVAL;
 use tank_core::{
-    encode_input, Battle, BattleSettings, CrateSettings, EquipmentKind, EquipmentSnapshot, Hit,
-    MazeOptions, ProjectileKind, RenderSnapshot, RoundPhase, RoundRecorder, TankId, TankInput,
-    ToroPhase, WeaponKind, MAX_PLAYABLE_TANKS,
+    encode_input, Battle, BattleSettings, CrateSettings, EquipmentKind, Hit,
+    MazeOptions, RenderSnapshot, RoundPhase, RoundRecorder, TankId, TankInput,
+    SimEvent, WeaponKind, MAX_PLAYABLE_TANKS,
 };
 
 #[cfg(feature = "game-bots")]
@@ -199,6 +198,14 @@ pub struct SlotTelemetry {
     pub name: String,
     pub kind: String,
     pub wins: u64,
+    #[serde(default)]
+    pub losses: u64,
+    #[serde(default)]
+    pub draws: u64,
+    #[serde(default)]
+    pub end_status: Option<String>,
+    #[serde(default)]
+    pub max_processed_latency_ms: f64,
     pub kills: u64,
     pub deaths: u64,
     pub suicides: u64,
@@ -234,6 +241,7 @@ pub struct TelemetryReport {
     pub total_ticks: u64,
     pub avg_round_ticks: f64,
     pub per_slot: Vec<SlotTelemetry>,
+    #[serde(default)]
     pub pre_death_2s: Vec<DeathCapture>,
 }
 
@@ -406,36 +414,28 @@ impl SlotRuntime {
         }
     }
 
-    fn send_end(&mut self, scores: &[u64]) {
-        if let SlotController::Subprocess(bot) = &mut self.controller {
-            bot.send_end(scores);
-        }
-    }
 }
 
-fn gatling_shots_left(battle: &Battle, slot: TankId) -> u32 {
-    match battle.gatling_state(slot) {
-        Some((warmup_left, fire_ticks_left)) => {
-            if warmup_left == 0 && fire_ticks_left == 0 {
-                0
-            } else {
-                let rem = fire_ticks_left.saturating_sub(warmup_left.saturating_sub(1));
-                if rem == 0 {
-                    0
-                } else {
-                    rem.div_ceil(GATLING_FIRE_INTERVAL)
-                }
+// Count exactly what the core emitted, including auto-fire, same-tick expiry and equipment.
+fn count_events(slots: &mut [SlotTelemetry], events: &[SimEvent]) -> u64 {
+    let mut score = 0;
+    for event in events {
+        let (slot, name) = match *event {
+            SimEvent::WeaponFired { owner, weapon, .. } => (owner, weapon_to_str(weapon)),
+            SimEvent::ToroChargeStart { owner, .. } => (owner, "el_toro"),
+            SimEvent::CratePicked { picker, .. } => {
+                slots[picker].crates_picked += 1;
+                score += 3;
+                continue;
             }
-        }
-        None => 0,
+            _ => continue,
+        };
+        let stats = &mut slots[slot];
+        stats.shots_fired += 1;
+        *stats.weapon_shots.entry(name.into()).or_default() += 1;
+        score += 1;
     }
-}
-
-fn toro_phase_of(snapshot: &RenderSnapshot, slot: TankId) -> Option<ToroPhase> {
-    snapshot.equipment().iter().find_map(|eq| match *eq {
-        EquipmentSnapshot::ElToro { owner, phase, .. } if owner == slot => Some(phase),
-        _ => None,
-    })
+    score
 }
 
 fn summarize_tanks(snapshot: &RenderSnapshot) -> Vec<TankBrief> {
@@ -494,6 +494,15 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
             "arena requires between 2 and {MAX_PLAYABLE_TANKS} bots, got {tank_count}"
         ));
     }
+    if config.max_ticks == 0 {
+        return Err("--max-ticks 0 is outside the valid range 1..=u64::MAX".into());
+    }
+    for (flag, slot) in config.start_weapons.iter().map(|(i,_)| ("--start-weapon", *i))
+        .chain(config.start_equips.iter().map(|(i,_)| ("--start-equip", *i))) {
+        if slot >= tank_count {
+            return Err(format!("{flag} slot {slot} is outside the valid range 0..{}", tank_count));
+        }
+    }
     if config.rounds == 0 {
         return Err("rounds must be at least 1".to_string());
     }
@@ -540,7 +549,7 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
             slot,
             name: names[slot].clone(),
             kind: config.bots[slot].kind_label(),
-            wins: 0,
+            wins: 0, losses: 0, draws: 0, end_status: None, max_processed_latency_ms: 0.0,
             kills: 0,
             deaths: 0,
             suicides: 0,
@@ -611,7 +620,6 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
             runtime.reset_for_round(slot, settings, round_seed);
         }
 
-        let mut prev_fire = vec![false; tank_count];
         let mut last_say_tick: Vec<Option<u64>> = vec![None; tank_count];
         let mut prev_tick_team_msgs: Vec<(u8, TeamMessageObs)> = Vec::new();
         let mut ring: VecDeque<PreDeathKeyframe> = VecDeque::with_capacity(PRE_DEATH_WINDOW_TICKS);
@@ -689,53 +697,6 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
                 last_thoughts: current_thoughts.clone(),
             });
 
-            // Capture pre-step per-slot weapon/gatling/mine counts for accurate shot telemetry.
-            let prev_gatling_shots: Vec<u32> = (0..tank_count)
-                .map(|s| gatling_shots_left(&battle, s))
-                .collect();
-            let prev_bullet_counts: Vec<usize> = (0..tank_count)
-                .map(|s| full_snap.bullets().iter().filter(|b| b.owner == s).count())
-                .collect();
-            let prev_laser_counts: Vec<usize> = (0..tank_count)
-                .map(|s| full_snap.lasers().iter().filter(|l| l.owner == s).count())
-                .collect();
-            let prev_frag_counts: Vec<usize> = (0..tank_count)
-                .map(|s| {
-                    full_snap
-                        .projectiles()
-                        .iter()
-                        .filter(|p| p.owner == s && p.kind == ProjectileKind::FragBomb)
-                        .count()
-                })
-                .collect();
-            let prev_homing_counts: Vec<usize> = (0..tank_count)
-                .map(|s| {
-                    full_snap
-                        .projectiles()
-                        .iter()
-                        .filter(|p| p.owner == s && p.kind == ProjectileKind::Homing)
-                        .count()
-                })
-                .collect();
-            let prev_rc_counts: Vec<usize> = (0..tank_count)
-                .map(|s| {
-                    full_snap
-                        .projectiles()
-                        .iter()
-                        .filter(|p| p.owner == s && p.kind == ProjectileKind::RcMissile)
-                        .count()
-                })
-                .collect();
-            let prev_ray_counts: Vec<usize> = (0..tank_count)
-                .map(|s| {
-                    full_snap
-                        .death_rays()
-                        .iter()
-                        .filter(|r| r.owner == s)
-                        .count()
-                })
-                .collect();
-
             for (_, msg) in &next_team_msgs {
                 recorder.record_team_say(msg.from, &msg.text);
             }
@@ -771,104 +732,7 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
 
             let after_snap = battle.snapshot();
 
-            // Track crate pickups and weapon shots.
-            for slot in 0..tank_count {
-                let before_tank = &full_snap.tanks()[slot];
-                let after_tank = &after_snap.tanks()[slot];
-                let pulled = inputs[slot].fire && !prev_fire[slot];
-                prev_fire[slot] = inputs[slot].fire;
-
-                if before_tank.weapon == WeaponKind::Bullet
-                    && after_tank.weapon != WeaponKind::Bullet
-                {
-                    per_slot[slot].crates_picked += 1;
-                    round_action_score += 3;
-                }
-
-                let mut fired_weapon: Option<&'static str> = None;
-                let mut fired_count = 0u64;
-
-                let before_toro = toro_phase_of(&full_snap, slot);
-                let after_toro = toro_phase_of(&after_snap, slot);
-                if before_toro == Some(ToroPhase::Ready)
-                    && matches!(after_toro, Some(ToroPhase::Charging { .. }))
-                {
-                    fired_weapon = Some("el_toro");
-                    fired_count = 1;
-                } else if pulled
-                    && before_tank.alive
-                    && !before_tank.control_locked
-                    && before_tank.weapon == WeaponKind::Bullet
-                    && before_toro.is_none()
-                    && prev_bullet_counts[slot] < max_bullets
-                {
-                    fired_weapon = Some("bullet");
-                    fired_count = 1;
-                } else {
-                    let after_lasers = after_snap
-                        .lasers()
-                        .iter()
-                        .filter(|l| l.owner == slot)
-                        .count();
-                    let after_frags = after_snap
-                        .projectiles()
-                        .iter()
-                        .filter(|p| p.owner == slot && p.kind == ProjectileKind::FragBomb)
-                        .count();
-                    let after_homing = after_snap
-                        .projectiles()
-                        .iter()
-                        .filter(|p| p.owner == slot && p.kind == ProjectileKind::Homing)
-                        .count();
-                    let after_rc = after_snap
-                        .projectiles()
-                        .iter()
-                        .filter(|p| p.owner == slot && p.kind == ProjectileKind::RcMissile)
-                        .count();
-                    let after_rays = after_snap
-                        .death_rays()
-                        .iter()
-                        .filter(|r| r.owner == slot)
-                        .count();
-                    let after_gatling_shots = gatling_shots_left(&battle, slot);
-
-                    if after_lasers > prev_laser_counts[slot] {
-                        fired_weapon = Some("laser");
-                        fired_count = (after_lasers - prev_laser_counts[slot]) as u64;
-                    } else if after_frags > prev_frag_counts[slot] {
-                        fired_weapon = Some("frag");
-                        fired_count = (after_frags - prev_frag_counts[slot]) as u64;
-                    } else if after_homing > prev_homing_counts[slot] {
-                        fired_weapon = Some("homing");
-                        fired_count = (after_homing - prev_homing_counts[slot]) as u64;
-                    } else if after_rc > prev_rc_counts[slot] {
-                        fired_weapon = Some("remote");
-                        fired_count = (after_rc - prev_rc_counts[slot]) as u64;
-                    } else if after_rays > prev_ray_counts[slot] {
-                        fired_weapon = Some("death_ray");
-                        fired_count = (after_rays - prev_ray_counts[slot]) as u64;
-                    } else if before_tank.weapon == WeaponKind::Mine
-                        && after_tank.mines_left < before_tank.mines_left
-                    {
-                        fired_weapon = Some("mine");
-                        fired_count = u64::from(before_tank.mines_left - after_tank.mines_left);
-                    } else if before_tank.weapon == WeaponKind::Gatling
-                        && prev_gatling_shots[slot] > after_gatling_shots
-                    {
-                        fired_weapon = Some("gatling");
-                        fired_count = u64::from(prev_gatling_shots[slot] - after_gatling_shots);
-                    }
-                }
-
-                if let Some(w) = fired_weapon {
-                    per_slot[slot].shots_fired += fired_count;
-                    *per_slot[slot]
-                        .weapon_shots
-                        .entry(w.to_string())
-                        .or_insert(0) += fired_count;
-                    round_action_score += fired_count;
-                }
-            }
+            round_action_score += count_events(&mut per_slot, battle.last_events());
 
             // Record hits, kills, deaths, suicides, and 2.0s pre-death ring-buffer keyframes.
             if !hits.is_empty() {
@@ -923,13 +787,18 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
         let any_winner = round_scores.iter().any(|&s| s > 0);
         if any_winner {
             for (slot, &s) in round_scores.iter().enumerate() {
-                if s > 0 {
-                    match_scores[slot] += s;
-                    per_slot[slot].wins += s;
+                // With the legacy 2v2 score layout only the first slot of a team earns points.
+                match_scores[slot] += s;
+                if s > 0 || (battle.custom_teams().is_none() && battle.is_team_2v2()
+                    && round_scores[slot / 2 * 2] > 0) {
+                    per_slot[slot].wins += 1;
+                } else {
+                    per_slot[slot].losses += 1;
                 }
             }
         } else {
             draws += 1;
+            for stats in &mut per_slot { stats.draws += 1; }
         }
 
         let replay = recorder
@@ -947,8 +816,9 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
 
     // Notify subprocess bots of match completion and finalize latency/timeout stats.
     for (slot, runtime) in runtimes.iter_mut().enumerate() {
-        runtime.send_end(&match_scores);
-        if let SlotController::Subprocess(bot) = &runtime.controller {
+        if let SlotController::Subprocess(bot) = &mut runtime.controller {
+            per_slot[slot].end_status = Some(bot.send_end(&match_scores).into());
+            per_slot[slot].max_processed_latency_ms = bot.max_processed_latency_ms();
             per_slot[slot].crashed_at = bot.crashed_at();
             per_slot[slot].invalid_replies = bot.invalid_replies();
             per_slot[slot].first_timeout_ticks = bot.first_timeout_ticks().to_vec();

@@ -110,6 +110,7 @@ pub struct SimCrateSpec {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SimWorldSpec {
+    pub phase: Option<crate::RoundPhase>,
     pub width: u32,
     pub height: u32,
     pub walls: Vec<[f64; 4]>,
@@ -291,6 +292,7 @@ impl SimWorld {
             bullets,
             crates,
             special,
+            spec.phase,
         );
         let n = battle.tanks().len();
         Ok(Self {
@@ -473,6 +475,7 @@ mod tests {
             .map(|w| [w.start().x, w.start().y, w.end().x, w.end().y])
             .collect();
         let spec = SimWorldSpec {
+            phase: None,
             width: 3,
             height: 2,
             walls,
@@ -504,6 +507,13 @@ mod tests {
             crates: Vec::new(),
         };
         let mut sim = SimWorld::from_spec(&spec).unwrap();
+
+        // points are geometric vertices, not one point per simulated tick.
+        let short = sim.trace_bullet(2.5*s, 1.5*s, 1., 0., None, 5);
+        assert_eq!((short.ticks, short.bounces, short.points.len()), (5, 0, 2));
+        let bounce = sim.trace_bullet(2.5*s, 1.5*s, 0.1*s, 0., None, 24);
+        assert!(bounce.bounces > 0);
+        assert_eq!(bounce.points.len(), bounce.bounces as usize+2);
 
         // Step 10 ticks with identical inputs (P0 fires & drives forward, P1 turns left)
         for t in 0..10 {

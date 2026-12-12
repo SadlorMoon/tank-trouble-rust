@@ -181,7 +181,7 @@ def run_arena_checks() -> None:
     r_rules = subprocess.run(
         [str(ARENA_EXE), "rules", "--json"],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
         timeout=15,
     )
     if r_rules.returncode != 0:
@@ -206,7 +206,7 @@ def run_arena_checks() -> None:
             "--json",
         ],
         capture_output=True,
-        text=True,
+        text=True, encoding="utf-8",
         timeout=60,
     )
     if r_match.returncode != 0:
@@ -331,7 +331,7 @@ def run_server_checks() -> None:
                 cwd=str(REPO_ROOT),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
+                text=True, encoding="utf-8",
                 creationflags=creationflags,
             )
             try:

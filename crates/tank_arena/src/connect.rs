@@ -325,6 +325,7 @@ impl WsConnection {
 enum WorkerCmd {
     Step {
         req_id: u64,
+        start: std::time::Instant,
         round: u64,
         obs: Box<TickObservation>,
     },
@@ -357,8 +358,8 @@ impl AsyncSubprocessWorker {
             let mut bot = bot;
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
-                    WorkerCmd::Step { req_id, round, obs } => {
-                        let outcome = bot.step_outcome(&obs);
+                    WorkerCmd::Step { req_id, start, round, obs } => {
+                        let outcome = bot.step_outcome_since(&obs, start);
                         if reply_tx
                             .send(WorkerReply {
                                 req_id,
@@ -440,6 +441,7 @@ impl AsyncSubprocessWorker {
             .cmd_tx
             .send(WorkerCmd::Step {
                 req_id,
+                start: std::time::Instant::now(),
                 round: current_round,
                 obs: Box::new(obs),
             })
@@ -450,7 +452,9 @@ impl AsyncSubprocessWorker {
         }
         self.in_flight = Some(req_id);
 
-        match self.reply_rx.recv_timeout(tick_timeout) {
+        // The reader timestamp decides eligibility. Leave bounded scheduling
+        // room to deliver an on-time parsed result without extending the bot deadline.
+        match self.reply_rx.recv_timeout(tick_timeout.saturating_add(Duration::from_millis(2))) {
             Ok(reply) => {
                 if Some(reply.req_id) == self.in_flight {
                     self.in_flight = None;
