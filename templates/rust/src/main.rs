@@ -1,9 +1,9 @@
 //! High-performance Pure-4399 v4.0 Rust Bot Starter (JSON-Lines SDK v1).
 //!
-//! Build release binary (~0.05 ms/tick, 50-150x faster than CPython):
+//! Build release binary:
 //!   cd templates/rust && cargo build --release
 //!
-//! Run against Laika or the 5-Bot Gauntlet:
+//! Run against Laika:
 //!   ./bin/tank_arena.exe --bot "cmd:templates/rust/target/release/my_4399_bot.exe" --bot laika --rounds 5
 //!   python tools/eval_4399_bot.py --bot "cmd:templates/rust/target/release/my_4399_bot.exe" --seeds 4
 
@@ -217,7 +217,6 @@ impl StarterRustBot {
         let scale = obs.maze.scale.max(1.0);
         let tank_r = 55.0 * me.tank_scale;
 
-        // Pick nearest living enemy (respecting 2v2 teams!)
         let enemy: Option<&TankObs> = obs
             .tanks
             .iter()
@@ -237,7 +236,6 @@ impl StarterRustBot {
             return BotAction::default();
         };
 
-        // 1. RC Missile steering override
         if let Some(rc) = &me.my_rc_missile {
             let (wx, wy) = self.grid.next_waypoint(rc.x, rc.y, enemy.x, enemy.y);
             let diff = angle_diff(rc.angle, vec_to_angle(wx - rc.x, wy - rc.y));
@@ -250,7 +248,6 @@ impl StarterRustBot {
             };
         }
 
-        // 2. Frag mid-air detonation
         if let Some(frag) = &me.my_frag {
             if frag.can_detonate {
                 let d_enemy = (frag.x - enemy.x).hypot(frag.y - enemy.y);
@@ -270,7 +267,6 @@ impl StarterRustBot {
             }
         }
 
-        // 3. Decide navigation target (landed crate if holding normal bullet, else enemy)
         let mut target = (enemy.x, enemy.y);
         if me.weapon == "bullet" {
             if let Some(cr) = obs
@@ -299,7 +295,6 @@ impl StarterRustBot {
         let enemy_diff = angle_diff(me.angle, enemy_ang);
         let clear_los = has_clear_los(me.x, me.y, enemy.x, enemy.y, &obs.maze.walls);
 
-        // 4. Weapon-aware firing decision (strictly respecting rising-edge vs Gatling hold!)
         let mut want_fire = false;
         let mut hold_fire = false;
         let mut steer_angle = vec_to_angle(wx - me.x, wy - me.y);

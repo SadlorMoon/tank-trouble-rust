@@ -14,6 +14,8 @@
 
 1. **读权威规则与协议字典**：先读 `docs/rules.json`（或运行 `./bin/tank_arena.exe rules --json`）获取精确物理/武器常数，再读 `docs/BOT_SDK_4399.md` 了解 `TickObservation`（含每帧 12 类 `events` 可见事件流与组队 `team_msgs`）、`BotAction`（5 键输入、回显 `round`/`tick`、可选 `say` 队内传话）与 `sdk/sim.wasm` 推演边界。
 2. **选起步模板**：直接复制 `templates/rust/`（独立 Cargo 工程）、`templates/python/starter_bot.py` 或 `templates/cpp/starter_bot.cpp`。
+评测工具默认不传 `--timeout-ms`，请核对 Arena 返回的 `thinking_budget`。`--json` 只输出统计汇总；含阵亡关键帧的完整数据用 `--telemetry <文件>`。脚本遇席位异常、没有有效样本或未达到评测阈值会返回非零，判定细节见指南。
+
 3. **跑换边与多版本评测**：用 `tools/weapon_drills.py` 验证全武器开关，用 `tools/eval_4399_bot.py` 对战 `laika` 换边批量评测；也可在 `./bin/tank_arena.exe` 中多次传入 `--bot` 让新旧版本同场换种子对打。
 用模拟器时，Python 先在同一解释器中运行 `python -m pip install wasmtime`；Node.js 只需自带的 WebAssembly，无需 npm install。在包根目录运行指南「模拟器最小示例」中的命令即可，文件和路径均相对于包根。
 

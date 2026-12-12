@@ -23,7 +23,8 @@ from typing import Any, Dict, List, Optional, Sequence
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (
-    STANDARD_REPLY_MS,
+    classify_round,
+    pair_status,
     compute_proc_timeout,
     configure_utf8_stdio,
     derive_bot_name,
@@ -45,6 +46,9 @@ class LegResult:
     candidate_slot: int  # 0 or 1
     ok: bool
     error: Optional[str] = None
+    status: str = "error"
+    faults: List[Dict[str, Any]] = field(default_factory=list)
+    thinking_budget: Optional[Dict[str, Any]] = None
     won: bool = False
     lost: bool = False
     draw: bool = False
@@ -105,7 +109,7 @@ def run_mirrored_leg(
     seed: int,
     candidate_slot: int,
     max_ticks: int,
-    timeout_ms: int,
+    timeout_ms: Optional[int],
     crate_max: int,
     maze: Optional[str],
     replay_out: Optional[Path],
@@ -137,11 +141,12 @@ def run_mirrored_leg(
                 "--rounds", "1",
                 "--max-ticks", str(max_ticks),
                 "--crate-max", str(crate_max),
-                "--timeout-ms", str(timeout_ms),
                 "--telemetry", str(telemetry_path),
                 "--json",
             ]
         )
+        if timeout_ms is not None:
+            cmd.extend(["--timeout-ms", str(timeout_ms)])
         if maze:
             cmd.extend(["--maze", maze])
         if replay_out is not None:
@@ -159,6 +164,11 @@ def run_mirrored_leg(
                 elapsed_s=elapsed_s,
             )
 
+        status, faults = classify_round(telemetry, 2, candidate_slot)
+        budget = telemetry.get("thinking_budget")
+        if status == "invalid":
+            return LegResult(seed=seed, candidate_slot=candidate_slot, ok=False, error=f"{status}: {faults}",
+                            status=status, faults=faults, thinking_budget=budget, elapsed_s=elapsed_s)
         cand_slot_data = find_slot_telemetry(telemetry, candidate_slot)
         opp_slot_data = find_slot_telemetry(telemetry, opp_slot)
         scores = telemetry.get("scores") or [0, 0]
@@ -171,13 +181,16 @@ def run_mirrored_leg(
         lost = opp_score > cand_score and opp_score > 0
         draw = (not won and not lost) or (draws > 0 and cand_score == opp_score)
 
+        if status == "forfeit":
+            won, lost, draw = False, True, False
+
         wshots = parse_int_map(cand_slot_data.get("weapon_shots"))
         wkills = parse_int_map(cand_slot_data.get("weapon_kills"))
 
         res = LegResult(
             seed=seed,
             candidate_slot=candidate_slot,
-            ok=True,
+            ok=True, status=status, faults=faults, thinking_budget=budget,
             won=won,
             lost=lost,
             draw=draw,
@@ -204,6 +217,8 @@ def run_mirrored_leg(
 # ---------------------------------------------------------------------------
 
 def outcome_char(res: LegResult) -> str:
+    if res.status in ("invalid", "forfeit"):
+        return res.status.upper()
     if not res.ok:
         return "ERR"
     if res.won:
@@ -219,7 +234,11 @@ def aggregate_stats(
 ) -> Dict[str, Any]:
     total = len(legs)
     ok_legs = [r for r in legs if r.ok]
-    errors = total - len(ok_legs)
+    errors = sum(r.status == "error" and not r.ok for r in legs)
+    invalid = sum(r.status == "invalid" for r in legs)
+    forfeits = sum(r.status == "forfeit" for r in legs)
+    pairs = {str(seed): pair_status([r for r in legs if r.seed == seed])
+             for seed in sorted({r.seed for r in legs})}
 
     wins = sum(1 for r in ok_legs if r.won)
     losses = sum(1 for r in ok_legs if r.lost)
@@ -230,7 +249,7 @@ def aggregate_stats(
     s0_wins = sum(1 for r in s0_legs if r.won)
     s1_wins = sum(1 for r in s1_legs if r.won)
 
-    win_rate = (100.0 * wins / total) if total > 0 else 0.0
+    win_rate = (100.0 * wins / len(ok_legs)) if ok_legs else 0.0
     s0_win_rate = (100.0 * s0_wins / len(s0_legs)) if s0_legs else 0.0
     s1_win_rate = (100.0 * s1_wins / len(s1_legs)) if s1_legs else 0.0
 
@@ -256,9 +275,13 @@ def aggregate_stats(
     weapon_kills_sorted = dict(sorted(weapon_kills.items(), key=lambda kv: (-kv[1], kv[0])))
     weapon_shots_sorted = dict(sorted(weapon_shots.items(), key=lambda kv: (-kv[1], kv[0])))
 
-    passed = (errors == 0) and (timeouts == 0) and (win_rate >= pass_win_rate)
+    passed = bool(ok_legs) and all(p == "normal" for p in pairs.values()) and win_rate >= pass_win_rate
     if errors > 0:
         badge = "FAIL (EXECUTION ERROR)"
+    elif not ok_legs:
+        badge = "FAIL (NO VALID SAMPLES)"
+    elif invalid or forfeits:
+        badge = "FAIL (SEAT FAULT)"
     elif timeouts > 0 and win_rate >= pass_win_rate:
         badge = "FAIL (TIMEOUTS)"
     elif passed:
@@ -270,6 +293,9 @@ def aggregate_stats(
         "total_rounds": total,
         "completed_rounds": len(ok_legs),
         "errors": errors,
+        "invalid": invalid,
+        "forfeits": forfeits,
+        "pairs": pairs,
         "wins": wins,
         "losses": losses,
         "draws": draws,
@@ -307,7 +333,7 @@ def print_summary(
     seeds: int,
     base_seed: int,
     max_ticks: int,
-    timeout_ms: int,
+    timeout_ms: Optional[int],
     crate_max: int,
     maze: Optional[str],
     legs: List[LegResult],
@@ -327,9 +353,11 @@ def print_summary(
     maze_str = maze if maze else "default"
     print(
         f"  Config    : {seeds} seeds x 2 sides = {2 * seeds} rounds (base={base_seed}, "
-        f"maze={maze_str}, crates={crate_max}, max_ticks={max_ticks}, timeout={timeout_ms}ms)"
+        f"maze={maze_str}, crates={crate_max}, max_ticks={max_ticks}, requested_timeout_ms={timeout_ms})"
     )
     print(sep)
+    print("  thinking_budget:", sorted({json.dumps(r.thinking_budget, sort_keys=True) for r in legs}))
+    print(f"  Valid: {stats['completed_rounds']}  invalid: {stats['invalid']}  forfeits: {stats['forfeits']}")
     print(f"  Result    : {stats['wins']}W / {stats['losses']}L / {stats['draws']}D  "
           f"(Win Rate: {stats['win_rate_pct']:.1f}%  |  Side 0: {stats['side0_win_rate_pct']:.1f}%  "
           f"|  Side 1: {stats['side1_win_rate_pct']:.1f}%)")
@@ -418,8 +446,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--timeout-ms",
         type=int,
-        default=STANDARD_REPLY_MS,
-        help="Per-tick bot timeout in milliseconds (default: %(default)s)",
+        default=None,
+        help="Override arena timeout in ms (default: arena)",
     )
     parser.add_argument(
         "--crate-max",
@@ -538,6 +566,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         pass
 
             r0, r1 = pair[0], pair[1]
+            if pair_status(pair) != "normal":
+                print(f"  seed={seed} pair={pair_status(pair)} faults={[r.faults for r in pair]}")
             pair_k = (r0.kills if r0.ok else 0) + (r1.kills if r1.ok else 0)
             pair_d = (r0.deaths if r0.ok else 0) + (r1.deaths if r1.ok else 0)
             pair_s = (r0.suicides if r0.ok else 0) + (r1.suicides if r1.ok else 0)
@@ -628,6 +658,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "seed": r.seed,
                     "candidate_slot": r.candidate_slot,
                     "ok": r.ok,
+                    "status": r.status,
+                    "faults": r.faults,
+                    "thinking_budget": r.thinking_budget,
                     "error": r.error,
                     "outcome": outcome_char(r),
                     "kills": r.kills,
@@ -651,7 +684,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         json_out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print(f"JSON benchmark report written to: {json_out_path}")
 
-    return 0 if stats["errors"] == 0 else 1
+    return 0 if stats["passed"] else 1
 
 
 if __name__ == "__main__":

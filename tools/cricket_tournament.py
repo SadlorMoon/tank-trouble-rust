@@ -27,7 +27,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (
-    STANDARD_REPLY_MS,
+    classify_round,
+    pair_status,
     compute_proc_timeout,
     configure_utf8_stdio,
     find_slot_telemetry,
@@ -106,6 +107,9 @@ class MatchRecord:
     bot_names: List[str]
     ok: bool
     error: Optional[str] = None
+    status: str = "error"
+    faults: List[Dict[str, Any]] = field(default_factory=list)
+    thinking_budget: Optional[Dict[str, Any]] = None
     winner_name: Optional[str] = None
     is_draw: bool = False
     total_ticks: int = 0
@@ -115,6 +119,7 @@ class MatchRecord:
     special_score: float = -1e9
     replay_path: Optional[Path] = None
     note: str = ""
+    pair_status: Optional[str] = None
 
     @property
     def total_kills(self) -> int:
@@ -288,7 +293,7 @@ def run_single_round(
     entrants: Sequence[RosterEntry],
     seed: int,
     max_ticks: int,
-    timeout_ms: int,
+    timeout_ms: Optional[int],
     crate_max: int,
     crate_interval: Optional[float] = None,
     spawn_crate_at_start: bool = False,
@@ -323,11 +328,12 @@ def run_single_round(
                 "--rounds", "1",
                 "--max-ticks", str(max_ticks),
                 "--crate-max", str(crate_max),
-                "--timeout-ms", str(timeout_ms),
                 "--telemetry", str(telemetry_path),
                 "--json",
             ]
         )
+        if timeout_ms is not None:
+            cmd.extend(["--timeout-ms", str(timeout_ms)])
         if crate_interval is not None:
             cmd.extend(["--crate-interval", f"{crate_interval:.2f}"])
         if spawn_crate_at_start:
@@ -354,6 +360,12 @@ def run_single_round(
                 note=note,
             )
 
+        status, faults = classify_round(telemetry, len(entrants))
+        budget = telemetry.get("thinking_budget")
+        if status != "normal":
+            return MatchRecord(match_id=match_id, stage=stage, seed=seed, bot_names=bot_names,
+                               ok=False, status=status, faults=faults, thinking_budget=budget,
+                               error=f"{status}: {faults}", elapsed_s=elapsed_s)
         scores = [int(x) for x in (telemetry.get("scores") or [])]
         draws = int(telemetry.get("draws", 0))
         total_ticks = int(telemetry.get("total_ticks", 0))
@@ -402,7 +414,7 @@ def run_single_round(
             stage=stage,
             seed=seed,
             bot_names=bot_names,
-            ok=True,
+            ok=True, status=status, thinking_budget=budget,
             winner_name=winner_name,
             is_draw=is_draw,
             total_ticks=total_ticks,
@@ -550,7 +562,7 @@ def curate_top3_replays(
     root: Path,
     base_seed: int,
     max_ticks: int,
-    timeout_ms: int,
+    timeout_ms: Optional[int],
     stage_tmp_dir: Path,
     next_match_id: int,
 ) -> List[Dict[str, Any]]:
@@ -666,6 +678,8 @@ def curate_top3_replays(
                 replay_out=rep_tmp,
                 note=s_note,
             )
+            if not rec.ok:
+                raise RuntimeError(f"special round {s_seed}: {rec.error}")
             if has_replay(rec):
                 special_candidates.append(rec)
                 print(
@@ -768,8 +782,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--timeout-ms",
         type=int,
-        default=STANDARD_REPLY_MS,
-        help="Per-tick bot subprocess timeout in ms (default: %(default)s)",
+        default=None,
+        help="Override arena timeout in ms (default: arena)",
     )
     parser.add_argument(
         "--arena",
@@ -895,6 +909,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             )
 
         # ------------------------------------------------------------------
+        for i in range(0, len(matches_1v1), 2):
+            pair = matches_1v1[i:i+2]
+            for rec in pair:
+                rec.pair_status = pair_status(pair)
+            print(f"    seed={pair[0].seed}: mirrored pair {pair_status(pair)}")
+
         # Stage 2: Multi-Bot FFA Melee Showcase
         # ------------------------------------------------------------------
         if args.ffa_rounds > 0:
@@ -1011,6 +1031,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "seed": m.seed,
                     "bots": m.bot_names,
                     "ok": m.ok,
+                    "status": m.status,
+                    "faults": m.faults,
+                    "pair_status": m.pair_status,
+                    "thinking_budget": m.thinking_budget,
                     "error": m.error,
                     "winner": m.winner_name,
                     "is_draw": m.is_draw,
@@ -1033,7 +1057,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"\nJSON tournament report written to: {json_out_path}")
 
     errors = sum(1 for m in (*matches_1v1, *matches_ffa) if not m.ok)
-    return 0 if errors == 0 else 1
+    samples = [*matches_1v1, *matches_ffa]
+    print("thinking_budget:", sorted({json.dumps(m.thinking_budget, sort_keys=True) for m in samples}))
+    return 0 if samples and errors == 0 else 1
 
 
 if __name__ == "__main__":

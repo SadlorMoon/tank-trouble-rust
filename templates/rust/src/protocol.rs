@@ -269,6 +269,8 @@ pub struct TickObservation {
     pub tick: u64,
     pub round: u64,
     pub phase: String,
+    #[serde(default)]
+    pub phase_ticks_left: Option<u16>,
     pub my_id: TankId,
     #[serde(default)]
     pub brawl_shield: bool,

@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
-STANDARD_REPLY_MS = 25  # Same public budget as tank_arena and connect.
 
 
 def configure_utf8_stdio() -> None:
@@ -118,6 +117,40 @@ def find_slot_telemetry(telemetry: Dict[str, Any], slot: int) -> Dict[str, Any]:
     return {}
 
 
+def classify_round(telemetry: Dict[str, Any], seats: int,
+                   candidate: Optional[int] = None) -> Tuple[str, List[Dict[str, Any]]]:
+    """Assess every seat before scoring. In a symmetric tournament there is no candidate."""
+    rows = telemetry.get("per_slot")
+    scores = telemetry.get("scores")
+    if (not isinstance(rows, list) or len(rows) != seats or
+            not isinstance(scores, list) or len(scores) != seats or
+            any(type(s) is not int or s < 0 for s in scores) or
+            not all(isinstance(r, dict) and type(r.get("slot")) is int for r in rows) or
+            {r["slot"] for r in rows} != set(range(seats))):
+        return "invalid", [{"error": "missing or malformed seats/scores"}]
+    faults = []
+    for row in rows:
+        if ("crashed_at" not in row or
+                any(type(row.get(k)) is not int or row[k] < 0
+                    for k in ("invalid_replies", "timeouts"))):
+            return "invalid", [{"error": "missing or malformed seat health", "slot": row["slot"]}]
+        if (row["crashed_at"] is not None or row["invalid_replies"] or row["timeouts"]
+                or row.get("end_status") not in (None, "ok")):
+            faults.append({k: row.get(k) for k in
+                           ("slot", "crashed_at", "invalid_replies", "timeouts", "end_status")})
+    if not faults:
+        return "normal", faults
+    if len(faults) == 1 and (candidate is None or faults[0]["slot"] == candidate):
+        return "forfeit", faults
+    return "invalid", faults
+
+
+def pair_status(pair) -> str:
+    if len(pair) != 2 or not all(r.ok for r in pair):
+        return "incomplete"
+    return "forfeit" if any(r.status == "forfeit" for r in pair) else "normal"
+
+
 def parse_int_map(raw: Any) -> Dict[str, int]:
     """Convert a JSON weapon-count mapping into `{str: int}` safely."""
     if isinstance(raw, dict):
@@ -128,7 +161,7 @@ def parse_int_map(raw: Any) -> Dict[str, int]:
 def compute_proc_timeout(
     arena_cmd: Sequence[str],
     max_ticks: int,
-    timeout_ms: int,
+    timeout_ms: Optional[int],
     min_timeout_s: int = 60,
     pad_s: int = 30,
 ) -> int:
@@ -136,7 +169,7 @@ def compute_proc_timeout(
     is_cargo = bool(arena_cmd and Path(arena_cmd[0]).stem.lower() == "cargo")
     if is_cargo:
         return 300
-    return max(min_timeout_s, int(max_ticks * max(timeout_ms, 50) / 1000.0) + pad_s)
+    return max(min_timeout_s, int(max_ticks * max(timeout_ms or 0, 50) / 1000.0) + pad_s)
 
 
 def run_arena_telemetry(

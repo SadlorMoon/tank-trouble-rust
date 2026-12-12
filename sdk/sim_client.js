@@ -26,6 +26,7 @@ class SimClient {
     }
   }
   rules() { this.e.sim_rules_json(); return this._out(); }
+  // The ABI consumes phase + phase_ticks_left together, without JS re-counting ticks.
   load_obs(obs) {
     const data = obs instanceof Uint8Array ? obs : Buffer.from(typeof obs === 'string' ? obs : JSON.stringify(obs), 'utf8');
     const ok = this._with(data, (p, n) => this.e.sim_load_obs(p, n));
