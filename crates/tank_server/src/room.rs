@@ -375,6 +375,17 @@ enum ServerBot {
     Subprocess(AsyncServerBot),
 }
 
+/// Only the room, never a wire message, can replace a registered controller.
+enum PendingProfile {
+    Register(tank_core::BotProfile),
+    Takeover(tank_core::BotProfile),
+}
+
+fn bot_profile(root: &Path, kind: u8) -> Option<tank_core::BotProfile> {
+    let spec = bots::resolve_bot_spec(root, kind)?;
+    Some(tank_core::BotProfile::new(&spec.name, &spec.author, &spec.version, &spec.color))
+}
+
 struct ActiveMatch {
     room_id: String,
     repo_root: PathBuf,
@@ -409,7 +420,7 @@ struct ActiveMatch {
     mouse_aims_buf: Vec<Option<MouseAimInput>>,
     display: tank_core::DisplayBoard,
     display_changes: Vec<tank_core::DisplayEvent>,
-    pending_profile: [Option<tank_core::BotProfile>; MAX_TANKS],
+    pending_profile: [Option<PendingProfile>; MAX_TANKS],
     pending_thought: [Option<String>; MAX_TANKS],
     last_say_tick: [Option<u64>; MAX_TANKS],
     last_step_team_msgs: Vec<(u8, NetTeamMsg)>,
@@ -680,7 +691,9 @@ impl Room {
                             let i = usize::from(slot);
                             active.pending_profile[i] = None;
                             active.pending_thought[i] = None;
-                            if let Some(ev) = active.display.clear(i) {
+                            // The seat is reserved: clear immediately, but a quick
+                            // reclaim is still subject to its five-tick cooldown.
+                            if let Some(ev) = active.display.submit(i, active.battle.tick(), "") {
                                 active.recorder.record_display(&ev);
                                 active.display_changes.push(ev);
                             }
@@ -1153,7 +1166,7 @@ impl Room {
                             }
                             for event in display {
                                 match event {
-                                    tank_core::DisplayEvent::Profile { info, .. } => active.pending_profile[i] = Some(info),
+                                    tank_core::DisplayEvent::Profile { info, .. } => active.pending_profile[i] = Some(PendingProfile::Register(info)),
                                     tank_core::DisplayEvent::Thought { text, .. } => active.pending_thought[i] = Some(text),
                                 }
                             }
@@ -1772,9 +1785,8 @@ impl Room {
                     has_laika = true;
                     0
                 } else { bot_kind };
-                if let Some(info) = bots::resolve_bot_spec(&repo_root, actual_kind) {
-                    display.register(slot, tank_core::BotProfile::new(
-                        &info.name, &info.author, &info.version, &info.color));
+                if let Some(info) = bot_profile(&repo_root, actual_kind) {
+                    display.register(slot, info);
                 }
                 server_bots.push(Some(bot));
             } else {
@@ -1869,6 +1881,13 @@ impl Room {
                     LaikaBot::new(slot, active.options.battle).with_round_start_seed(seed),
                 ));
                 active.has_laika = true;
+                // Keep the original seat label stable. Publish the new controller
+                // on its first completed tick, preserving the previous replay frame.
+                active.pending_profile[slot] = Some(PendingProfile::Takeover(
+                    bot_profile(&active.repo_root, 0).expect("Laika is always built in"),
+                ));
+                active.pending_thought[slot] = None;
+                self.seats[slot].pending_say = None;
                 continue;
             }
             if let Some(ServerBot::Subprocess(sub)) = active.server_bots[slot].as_mut() {
@@ -2079,10 +2098,25 @@ impl Room {
             .ok()?;
         active.recorder.record_tick_inputs(&active.input_bytes_buf);
         for i in 0..tank_count {
-            let profile = active.pending_profile[i].take()
-                .and_then(|info| active.display.register(i, info));
-            let thought = active.pending_thought[i].take()
-                .and_then(|text| active.display.submit(i, new_tick, &text));
+            let (profile, thought) = match active.pending_profile[i].take() {
+                Some(PendingProfile::Takeover(info)) => {
+                    // One authoritative change feeds live clients, future snapshots,
+                    // the completed frame and the next replay segment/round anchor.
+                    active.display_changes.retain(|event| event.slot() != i);
+                    let change = tank_core::DisplayEvent::Profile { slot: i as u8, info };
+                    active.display.apply(new_tick, &change);
+                    (Some(change), active.display.clear(i))
+                }
+                incoming => {
+                    let profile = match incoming {
+                        Some(PendingProfile::Register(info)) => active.display.register(i, info),
+                        _ => None,
+                    };
+                    let thought = active.pending_thought[i].take()
+                        .and_then(|text| active.display.submit(i, new_tick, &text));
+                    (profile, thought)
+                }
+            };
             for event in [profile,thought].into_iter().flatten() {
                 active.recorder.record_display(&event);
                 active.display_changes.push(event);
@@ -3431,6 +3465,78 @@ mod visibility_tests {
         out
     }
     #[tokio::test]
+    async fn t13_normal_modbot_exit_replaces_profile_and_clears_thought_at_handover() {
+        use std::fs;
+        use tank_core::TtrepReplay;
+        let dir = std::env::temp_dir().join(format!("tank-controller-{}-{}", std::process::id(), now_unix_ms()));
+        let bot = dir.join("mods/bots/short");
+        fs::create_dir_all(&bot).unwrap();
+        fs::write(bot.join("bot.json"),
+            r#"{"id":"short","name":"Short","author":"Test","version":"1","command":["python","bot.py"]}"#).unwrap();
+        fs::write(bot.join("bot.py"), r#"import json, sys
+for index, line in enumerate(sys.stdin):
+    obs = json.loads(line)
+    print(json.dumps(dict(round=obs["round"], tick=obs["tick"], thought="waiting")), flush=True)
+    if index == 5:
+        break
+"#).unwrap();
+
+        let mut room = Room::with_repo_root("controller".into(), 25, dir.clone());
+        let (human, mut hr) = mpsc::channel(128);
+        let (observer, mut sr) = mpsc::channel(128);
+        room.handle_join(1, "host".into(), SeatRole::Human, None, 11, human);
+        room.handle_join(2, "spec".into(), SeatRole::Spectator, None, 12, observer);
+        room.handle_host_action(1, HostAction::AddBot { bot_kind: 10 });
+        room.handle_host_action(1, HostAction::StartMatch { seed: Some(4399) });
+        let old = BotProfile::new("Short", "Test", "1", "");
+        let new = BotProfile::new("Laika", "Pure 4399", "4.0", "");
+        assert_eq!(room.active_match.as_ref().unwrap().display.profile(1), Some(&old));
+        let mut change = None;
+        let mut shown = false;
+        for _ in 0..32 {
+            assert!(room.step_tick().await);
+            let active = room.active_match.as_ref().unwrap();
+            let tick = active.battle.tick();
+            let frames = drain(&mut sr);
+            let public = drain(&mut hr);
+            let replacement = DisplayEvent::Profile { slot: 1, info: new.clone() };
+            assert!(!public.iter().flat_map(|f| &f.4).any(|ev| matches!(ev, DisplayEvent::Thought { .. })));
+            if matches!(active.server_bots[1], Some(ServerBot::Laika(_))) {
+                assert_eq!(active.display.profile(1), Some(&new));
+                assert_eq!(active.display.thought(1, tick), None);
+                assert!(frames.iter().any(|f| f.4.contains(&replacement) &&
+                    f.4.contains(&DisplayEvent::Thought { slot: 1, text: String::new(), remaining: 0 })));
+                assert!(public.iter().any(|f| f.4.contains(&replacement)));
+                change = Some(tick as u32);
+                break;
+            }
+            shown |= active.display.thought(1, tick) == Some("waiting");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let tick = change.expect("the six-reply program exited normally");
+        assert!(shown);
+        let (late, mut rx) = mpsc::channel(32);
+        room.handle_join(3, "late".into(), SeatRole::Spectator, None, 13, late);
+        let frames = drain(&mut rx);
+        let snap = frames.iter().find(|f| matches!(f.0, ServerMsg::StateSnapshot { .. })).unwrap();
+        assert_eq!(snap.4, [DisplayEvent::Profile { slot: 1, info: new.clone() }]);
+        let active = room.active_match.as_ref().unwrap();
+        let bytes = active.recorder.build_replay(1).unwrap().encode().unwrap();
+        let replay = TtrepReplay::decode(&bytes).unwrap();
+        assert_eq!(replay.display_at(tick-1).profile(1), Some(&old));
+        assert_eq!(replay.display_at(tick-1).thought(1, u64::from(tick-1)), Some("waiting"));
+        assert_eq!(replay.display_at(tick).profile(1), Some(&new));
+        assert_eq!(replay.display_at(tick).thought(1, u64::from(tick)), None);
+
+        room.handle_host_action(1, HostAction::RestartRound);
+        let active = room.active_match.as_ref().unwrap();
+        let next = active.recorder.build_replay(0).unwrap().display_at(0);
+        assert_eq!(next.profile(1), Some(&new));
+        assert_eq!(next.thought(1, 0), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn t13_visibility_assignment_temporary_spectator_reconnect_and_recording() {
         let mut room=Room::new("t13".into(),25);
         let mut peers:Vec<_>=(0..7).map(|_|mpsc::channel(32)).collect();
@@ -3467,22 +3573,50 @@ mod visibility_tests {
             let snap=drain(rx);
             assert_eq!(snap[0].4,*shown);
         }
+        // A bridge cannot replace a registered author or reset its
+        // per-seat cooldown by supplying a different claimed slot.
+        let intent=ClientMsg::InputTick{tick:1,input_byte:0,client_checksum:None};
+        room.handle_client_message_ext(10, intent, None, None, vec![
+            DisplayEvent::Profile { slot: 2, info: BotProfile::new("other", "", "", "") },
+            DisplayEvent::Thought { slot: 2, text: "updated".into(), remaining: 50 },
+        ]);
         let active=room.active_match.as_mut().unwrap();
         let tail=active.recorder.build_replay(0).unwrap();
         assert_eq!(tail.display_at(0).thought(0,0),Some("ready"));
         assert_eq!(tail.display_at(0).thought(0,50),None);
         active.segment_ticks=None;
+        assert!(room.step_tick().await);
+        let active = room.active_match.as_ref().unwrap();
+        assert_eq!(active.display.profile(0), Some(&profile));
+        assert_eq!(active.display.thought(0, 2), Some("ready"));
+        assert_eq!(active.display.profile(2), None);
+        assert_eq!(active.display.thought(2, 2), None);
         room.handle_disconnect(11);
         let (tx,mut reclaimed)=mpsc::channel(32);
         room.handle_join(21,"reclaimed".into(),SeatRole::Human,Some(101),201,tx);
         let frames=drain(&mut reclaimed);
         assert!(frames.iter().any(|f|matches!(f.0,ServerMsg::StateSnapshot{..}) && f.4.len()==2));
         room.handle_disconnect(10);
-        assert!(room.active_match.as_ref().unwrap().display.thought(0,1).is_none());
+        assert!(room.active_match.as_ref().unwrap().display.thought(0,2).is_none());
+        let (tx, _receiver) = mpsc::channel(32);
+        room.handle_join(22, "back".into(), SeatRole::BotBridge, Some(100), 222, tx);
+        assert_eq!(room.clients[&22].slot, Some(0));
+        let update = |room: &mut Room, tick| {
+            let action = ClientMsg::InputTick { tick, input_byte: 0, client_checksum: None };
+            let event = DisplayEvent::Thought { slot: 0, text: "back".into(), remaining: 50 };
+            room.handle_client_message_ext(22, action, None, None, vec![event]);
+        };
+        update(&mut room, 2);
         assert!(room.step_tick().await);
+        assert_eq!(room.active_match.as_ref().unwrap().display.thought(0, 3), None);
         let frames=drain(&mut reclaimed);
         assert!(frames.iter().any(|f| f.4.contains(&DisplayEvent::Thought{slot:0,text:String::new(),remaining:0})));
         let tail=room.active_match.as_ref().unwrap().recorder.build_replay(1).unwrap();
-        assert_eq!(tail.display_at(1).thought(0,1),None);
+        assert_eq!(tail.display_at(2).thought(0,2),None);
+        assert!(room.step_tick().await);
+        assert!(room.step_tick().await);
+        update(&mut room, 5);
+        assert!(room.step_tick().await);
+        assert_eq!(room.active_match.as_ref().unwrap().display.thought(0, 6), Some("back"));
     }
 }
