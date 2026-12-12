@@ -8,6 +8,20 @@ use tank_core::{
     BattleOptions, BattleSettings, CrateSettings, MazeOptions, MAX_PLAYABLE_TANKS, MAX_TANKS,
 };
 
+/// Apply the room's extra post-step brawl attempt before checksumming or observing
+/// the frame. A failed attempt can consume RNG and still requires a snapshot/record.
+pub fn finish_brawl_tick(battle: &mut tank_core::Battle, due: &mut Option<u64>) -> bool {
+    if battle.phase() != tank_core::RoundPhase::Playing || !battle.first_crate_wave_done() {
+        return false;
+    }
+    let tick = battle.tick();
+    let next = tick.saturating_add(tank_core::BRAWL_CRATE_INTERVAL_TICKS);
+    if tick < *due.get_or_insert(next) { return false; }
+    let _ = battle.debug_spawn_crate();
+    *due = Some(next);
+    true
+}
+
 pub const PROTOCOL_MAGIC: [u8; 2] = *b"TT";
 pub const NET_PROTOCOL_VERSION: u8 = 1;
 pub const DEFAULT_SERVER_PORT: u16 = 18080;

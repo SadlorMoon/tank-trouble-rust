@@ -446,6 +446,21 @@ async fn disconnect_and_reconnect_reclaims_exact_original_seat_and_syncs_state()
         }
     }
 
+    // Race: the second socket reaches the room before the old socket is closed.
+    let mut early = TestClient::connect(&url).await;
+    early.send(&ClientMsg::JoinRoom {
+        room_id: "reclaim-room".into(), player_name: "ReclaimA".into(),
+        role: SeatRole::Human, reconnect_token: Some(token_a),
+    }).await;
+    match early.recv().await {
+        ServerMsg::Welcome {your_slot,reconnect_token,..} => {
+            assert_eq!(your_slot,None);
+            assert_ne!(reconnect_token,token_a);
+        }
+        other => panic!("unexpected early welcome: {other:?}"),
+    }
+    early.close().await;
+
     // Client A disconnects at tick 15!
     client_a.close().await;
 

@@ -103,6 +103,10 @@ pub enum ReplayActionKind {
     /// Actual local brawl switch. Large fixed-maze / 4+ games retain spread spawns when off.
     /// Extra crate attempts are separate explicit post-step events.
     SetBrawlMode(bool),
+    /// Already run on arrival at this boundary; unlike legacy tag 3 this can occur at T.
+    BoundaryCrate,
+    /// Exact equipment call. Legacy tag 5 also forced a loadout reset.
+    ApplyEquipment { slot: u8, equip_id: u8 },
     /// 队内自由文本消息记录（仅元数据，不影响物理步进与 RNG）
     TeamSay { slot: u8, text: String },
 }
@@ -178,7 +182,7 @@ impl ReplayActionIndex {
         // Frames are [0, T), but a menu toggle is already applied on the reached
         // boundary [0, T]. Old unexecuted pre-step actions at T must stay unexecuted.
         let in_range = |a: &ReplayTickAction| a.tick < replay.total_ticks
-            || (a.tick == replay.total_ticks && matches!(a.kind, ReplayActionKind::SetBrawlMode(_)));
+            || (a.tick == replay.total_ticks && matches!(a.kind, ReplayActionKind::SetBrawlMode(_) | ReplayActionKind::BoundaryCrate));
         let mut offsets = vec![0u32; replay.total_ticks as usize + 2];
         for a in &replay.tick_actions {
             if in_range(a) { offsets[a.tick as usize + 1] += 1; }
@@ -233,8 +237,12 @@ impl TtrepReplay {
     // when the recorder seals before there is another input row. It consumes no tick/RNG.
     fn apply_reached_boundary<'a>(&self, battle: &mut Battle, actions: impl Iterator<Item = &'a ReplayTickAction>) {
         for a in actions {
-            if let ReplayActionKind::SetBrawlMode(on) = a.kind {
-                battle.set_spread_spawns(on || self.fixed_maze.is_some() || self.tank_count >= 4);
+            match a.kind {
+                ReplayActionKind::SetBrawlMode(on) => {
+                    battle.set_spread_spawns(on || self.fixed_maze.is_some() || self.tank_count >= 4);
+                }
+                ReplayActionKind::BoundaryCrate => { let _ = battle.debug_spawn_crate(); }
+                _ => {}
             }
         }
     }
@@ -242,7 +250,8 @@ impl TtrepReplay {
     /// 将 `tick_index` 步进前需要生效的附加动作（鼠标瞄准、沙盒调试等）应用到 `battle`。
     pub fn apply_pre_step_actions(&self, battle: &mut Battle, tick_index: u32) {
         let actions = self.tick_actions.iter().filter(|a| a.tick == tick_index);
-        self.apply_reached_boundary(battle, actions.clone());
+        // build_battle / apply_post_step_actions already ran non-idempotent boundary calls.
+        self.apply_reached_boundary(battle, actions.clone().filter(|a| matches!(a.kind, ReplayActionKind::SetBrawlMode(_))));
         if tick_index < self.total_ticks { self.apply_pre(battle, actions); }
     }
 
@@ -267,7 +276,7 @@ impl TtrepReplay {
                     battle.set_remote_aim(s, Some(p));
                 }
                 // Tag 8 was already applied on arrival at this boundary.
-                ReplayActionKind::SetBrawlMode(_) => {}
+                ReplayActionKind::SetBrawlMode(_) | ReplayActionKind::BoundaryCrate => {}
                 ReplayActionKind::SpawnCrate => {
                     let _ = battle.debug_spawn_crate();
                 }
@@ -276,7 +285,8 @@ impl TtrepReplay {
                         let _ = battle.debug_set_weapon(usize::from(*slot), w);
                     }
                 }
-                ReplayActionKind::SetEquipment { slot, equip_id } => {
+                ReplayActionKind::SetEquipment { slot, equip_id } |
+                ReplayActionKind::ApplyEquipment { slot, equip_id } => {
                     let s = usize::from(*slot);
                     let eq = match *equip_id {
                         0 => None,
@@ -284,6 +294,10 @@ impl TtrepReplay {
                         2 => Some(EquipmentKind::ElToro),
                         _ => continue,
                     };
+                    if matches!(act.kind, ReplayActionKind::ApplyEquipment { .. }) {
+                        let _ = battle.set_equipment(s, eq);
+                        continue;
+                    }
                     if eq == Some(EquipmentKind::ElToro) {
                         let _ = battle.debug_set_weapon(s, WeaponKind::Bullet);
                     }
@@ -479,6 +493,8 @@ impl TtrepReplay {
                         buf.push(*slot);
                         buf.push(*equip_id);
                     }
+                    ReplayActionKind::BoundaryCrate => buf.push(9),
+                    ReplayActionKind::ApplyEquipment { slot, equip_id } => buf.extend_from_slice(&[10, *slot, *equip_id]),
                     ReplayActionKind::SetBrawlMode(enabled) => buf.extend_from_slice(&[8, u8::from(*enabled)]),
                     ReplayActionKind::BrawlSpawnCrate => {
                         buf.push(6);
@@ -594,6 +610,8 @@ impl TtrepReplay {
                     },
                     6 => ReplayActionKind::BrawlSpawnCrate,
                     8 => ReplayActionKind::SetBrawlMode(r.bool("brawl_mode")?),
+                    9 => ReplayActionKind::BoundaryCrate,
+                    10 => ReplayActionKind::ApplyEquipment { slot: r.u8()?, equip_id: r.u8()? },
                     7 => {
                         let slot = r.u8()?;
                         let len = usize::from(r.u16()?);
@@ -784,9 +802,13 @@ impl RoundRecorder {
         });
     }
 
+    pub fn record_boundary_crate(&mut self) {
+        self.append_action(ReplayTickAction { tick: self.total_ticks, kind: ReplayActionKind::BoundaryCrate });
+    }
+
     /// 记录步进前的沙盒/调试动作（绑定到即将推进的 `total_ticks`）。
     pub fn record_pre_action(&mut self, kind: ReplayActionKind) {
-        if let ReplayActionKind::SetWeapon {slot, ..} | ReplayActionKind::SetEquipment {slot, ..} = &kind {
+        if let ReplayActionKind::SetWeapon {slot, ..} | ReplayActionKind::SetEquipment {slot, ..} | ReplayActionKind::ApplyEquipment {slot, ..} = &kind {
             if let Some(key) = self.last_aim.get_mut(usize::from(*slot)) { *key = (u8::MAX,0,0); }
         }
         self.append_action(ReplayTickAction {

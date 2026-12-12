@@ -12,8 +12,8 @@ use tank_arena::{
     build_tick_observation_with_team_msgs, SubprocessBot, TeamMessageObs, TickObservation,
 };
 use tank_core::{
-    Battle, CrateSettings, Hit, MazeOptions, Point, RenderSnapshot, RoundPhase, RoundRecorder,
-    SimEvent, TankInput, BRAWL_CRATE_INTERVAL_TICKS, MAX_TANKS,
+    Battle, CrateSettings, Hit, MazeOptions, Point, RenderSnapshot, RoundRecorder,
+    SimEvent, TankInput, MAX_TANKS,
 };
 use tank_net::{
     decode_input_byte, encode_input_byte, encode_state_snapshot_ext, encode_tick_broadcast_with_receipt,
@@ -128,6 +128,16 @@ struct SeatState {
 }
 
 impl SeatState {
+    fn summary_role(&self) -> &'static str {
+        if self.bot_kind.is_some() { return "bot"; }
+        match self.role {
+            SeatRole::Human => "human",
+            SeatRole::BotBridge => "bot_bridge",
+            SeatRole::ServerLaika => "bot",
+            SeatRole::Spectator => "spectator",
+        }
+    }
+
     fn empty(slot: u8) -> Self {
         Self {
             slot,
@@ -367,6 +377,11 @@ struct ActiveMatch {
     fixed_maze: Option<MazeOptions>,
     options: tank_core::BattleOptions,
     seat_names: Vec<String>,
+    seat_roles: Vec<&'static str>,
+    seat_teams: Vec<Option<u8>>,
+    segmented: bool,
+    #[cfg(test)]
+    segment_ticks: Option<u32>,
     brawl_mode: bool,
     spread_spawns: bool,
     team_2v2: bool,
@@ -411,7 +426,11 @@ impl ActiveMatch {
         if !self.auto_record {
             return None;
         }
-        let replay = self.recorder.build_replay(min_ticks)?;
+        let min_ticks = if self.segmented { 1 } else { min_ticks };
+        let replay = self.recorder.build_replay(min_ticks).or_else(|| {
+            if self.recorder.overflowed() { eprintln!("[tank_server] replay recorder overflow"); }
+            None
+        })?;
         let tag = format!(
             "srv_{}_r{}{}",
             self.room_id,
@@ -761,16 +780,7 @@ impl Room {
             .iter()
             .filter(|s| s.occupied)
             .map(|s| {
-                let role = if s.bot_kind.is_some() {
-                    "bot"
-                } else {
-                    match s.role {
-                        SeatRole::Human => "human",
-                        SeatRole::BotBridge => "bot_bridge",
-                        SeatRole::ServerLaika => "bot",
-                        SeatRole::Spectator => "spectator",
-                    }
-                };
+                let role = s.summary_role();
                 LiveSeatStats {
                     slot: s.slot,
                     name: s.name.clone(),
@@ -1336,6 +1346,7 @@ impl Room {
                 if active.brawl_mode {
                     active.apply_brawl_loadout();
                 }
+                active.segmented = false;
                 active.recorder = RoundRecorder::start(
                     &active.battle,
                     active.seed,
@@ -1695,6 +1706,11 @@ impl Room {
             fixed_maze,
             options,
             seat_names,
+            seat_roles: self.seats[..tank_count].iter().map(SeatState::summary_role).collect(),
+            seat_teams: (0..tank_count).map(|i| battle.team_of(i)).collect(),
+            segmented: false,
+            #[cfg(test)]
+            segment_ticks: None,
             brawl_mode,
             spread_spawns,
             team_2v2,
@@ -2013,11 +2029,15 @@ impl Room {
                         .cloned()
                         .unwrap_or_else(|| format!("P{}", i + 1)),
                     score: new_scores.get(i).copied().unwrap_or(0),
-                    is_bot: active.server_bots.get(i).is_some_and(Option::is_some),
+                    is_bot: matches!(active.seat_roles[i], "bot" | "bot_bridge"),
+                    role: active.seat_roles[i],
+                    team: active.seat_teams[i],
                 })
                 .collect();
             let mode = if active.team_2v2 {
                 "2v2".to_string()
+            } else if active.seat_teams.iter().any(Option::is_some) {
+                "custom_teams".to_string()
             } else if tank_count == 2 {
                 "1v1".to_string()
             } else {
@@ -2044,28 +2064,26 @@ impl Room {
             if round_changed {
                 active.apply_brawl_loadout();
                 broadcast_snapshot = true;
-            } else if active.battle.phase() == RoundPhase::Playing
-                && active.battle.first_crate_wave_done()
-            {
-                match active.next_brawl_crate_tick {
-                    None => {
-                        active.next_brawl_crate_tick =
-                            Some(new_tick.saturating_add(BRAWL_CRATE_INTERVAL_TICKS));
-                    }
-                    Some(due) if new_tick >= due => {
-                        // 即使未成功刷出箱子，debug_spawn_crate() 也可能消耗 RNG，必须记录并同步快照。
-                        let _ = active.battle.debug_spawn_crate();
-                        active.recorder.record_post_brawl_crate();
-                        broadcast_snapshot = true;
-                        active.next_brawl_crate_tick =
-                            Some(new_tick.saturating_add(BRAWL_CRATE_INTERVAL_TICKS));
-                    }
-                    Some(_) => {}
-                }
+            } else if tank_net::finish_brawl_tick(&mut active.battle, &mut active.next_brawl_crate_tick) {
+                active.recorder.record_post_brawl_crate();
+                broadcast_snapshot = true;
             }
         }
 
+        // No team/aim/input or brawl action from this tick may cross the boundary.
+        let segment_due = active.recorder.needs_segment();
+        #[cfg(test)]
+        let segment_due = segment_due || active.segment_ticks.is_some_and(|n| active.recorder.total_ticks() >= n);
+        if !round_changed && segment_due {
+            if let Some(write) = active.prepare_replay_save(1, "_part") {
+                background_io(move || { write(); });
+            }
+            active.segmented = true;
+            active.recorder = RoundRecorder::start(&active.battle, active.seed, active.fixed_maze, active.seat_names.clone());
+        }
+
         if round_changed {
+            active.segmented = false;
             active.last_say_tick = [None; MAX_TANKS];
             active.last_step_team_msgs.clear();
             for bot in active.server_bots.iter_mut().flatten() {
@@ -2360,6 +2378,77 @@ pub(crate) async fn run_room(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn room_segments_only_after_full_tick_and_saves_partial_tail() {
+        use std::fs;
+        let dir=std::env::temp_dir().join(format!("tank-seg-{}-{}",std::process::id(),now_unix_ms()));
+        let mut room=Room::new_headless_benchmark(8,4399).unwrap();
+        let active=room.active_match.as_mut().unwrap();
+        active.repo_root=dir.clone();
+        active.auto_record=true;
+        active.segment_ticks=Some(3);
+        let mut states=vec![active.battle.to_state_bytes()];
+        for t in 1..=7 {
+            room.seats[0].latest_mouse_aim = MouseAimInput::new(1,100.+f64::from(t), 140.);
+            assert!(room.step_headless_tick().is_some());
+            let a=room.active_match.as_ref().unwrap();
+            assert_eq!(a.recorder.total_ticks(),t%3);
+            if t%3==0 || t==7 { states.push(a.battle.to_state_bytes()); }
+        }
+        drop(room);
+        let mut segments=fs::read_dir(dir.join("replays")).unwrap().flatten()
+            .filter(|e|e.path().is_file())
+            .map(|e|tank_core::TtrepReplay::decode(&fs::read(e.path()).unwrap()).unwrap())
+            .collect::<Vec<_>>();
+        segments.sort_by_key(|r|r.build_battle().unwrap().tick());
+        assert_eq!(segments.iter().map(|r|r.total_ticks).collect::<Vec<_>>(),[3,3,1]);
+        for (i,r) in segments.iter().enumerate(){
+            let mut b=r.build_battle().unwrap();
+            assert_eq!(b.to_state_bytes(),states[i]);
+            for t in 0..r.total_ticks {
+                assert!(r.step_replay_tick(&mut b,t,&mut vec![],&mut vec![]));
+            }
+            assert_eq!(b.to_state_bytes(),states[i+1],"segment {i}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn round_log_uses_initial_roles_and_effective_teams() {
+        use std::fs;
+        let root=std::env::temp_dir().join(format!("tank-teams-{}-{}",std::process::id(),now_unix_ms()));
+        for (players,legacy,custom,mode) in [(2,false,false,"1v1"),(4,false,false,"4p_ffa"),
+                                               (4,true,false,"2v2"),(4,false,true,"custom_teams")] {
+            let dir=root.join(mode);
+            let mut room=Room::new_headless_benchmark(players,4399).unwrap();
+            room.seats[0].role=SeatRole::BotBridge;
+            room.config.team_2v2=legacy;
+            if custom {
+                for (i,seat) in room.seats.iter_mut().enumerate() { seat.team=Some((i/2) as u8); }
+            }
+            room.telemetry=Some(Arc::new(TelemetryStore::new(&dir)));
+            room.start_match_inner(Some(4399)).unwrap();
+            room.seats[0].role=SeatRole::Human;
+            let path=dir.join("logs/matches.jsonl");
+            for t in 0..6000 {
+                room.set_slot_input(0, if t%2==0 {16} else {0});
+                room.step_headless_tick().unwrap();
+                if path.is_file(){break;}
+            }
+            let raw=fs::read_to_string(path).unwrap();
+            let item:serde_json::Value=serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+            assert_eq!(item["mode"],mode);
+            let rows=item["players"].as_array().unwrap();
+            assert_eq!(rows[0]["is_bot"],true);
+            assert_eq!(rows[0]["role"],"bot_bridge");
+            assert_eq!(rows[1]["role"],"bot");
+            for (i,p) in rows.iter().enumerate(){
+                if legacy||custom {assert_eq!(p["team"],i/2);} else {assert!(p["team"].is_null());}
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn t611_fire_edges_bound_and_disconnect_clear_reserved_seat() {
@@ -3078,7 +3167,7 @@ mod tests {
                 if matches!(ServerMsg::decode(&b), Ok(ServerMsg::StateSnapshot { .. })) {
                     assert_eq!(
                         tank_net::decode_state_snapshot_brawl_due(&b),
-                        Some(due + BRAWL_CRATE_INTERVAL_TICKS)
+                        Some(due + tank_core::BRAWL_CRATE_INTERVAL_TICKS)
                     );
                     saw_periodic_due = true;
                 }

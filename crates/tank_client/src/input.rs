@@ -162,6 +162,13 @@ pub enum SandboxAction {
     Crate,
 }
 
+/// Actual calls in dispatch order. An unsuccessful crate attempt may still consume RNG.
+pub(crate) enum SandboxCall {
+    Weapon(usize, WeaponKind),
+    Equipment(usize, Option<EquipmentKind>),
+    Crate,
+}
+
 impl SandboxAction {
     fn from_key(key: KeyCode) -> Option<Self> {
         match key {
@@ -363,15 +370,17 @@ impl Keyboard {
     }
 
     pub fn apply_sandbox(&mut self, battle: &mut Battle) -> bool {
-        let (loadout, crate_spawned) = self.apply_sandbox_to(battle, 1);
+        let (loadout, crate_spawned) = self.apply_sandbox_to(battle, 1, |_| {});
         loadout || crate_spawned
     }
 
     pub fn apply_duel_sandbox(&mut self, battle: &mut Battle) -> (bool, bool) {
-        self.apply_sandbox_to(battle, 2)
+        self.apply_sandbox_to(battle, 2, |_| {})
     }
 
-    fn apply_sandbox_to(&mut self, battle: &mut Battle, players: usize) -> (bool, bool) {
+    pub(crate) fn apply_sandbox_to(
+        &mut self, battle: &mut Battle, players: usize, mut record: impl FnMut(SandboxCall),
+    ) -> (bool, bool) {
         let count = players.min(battle.tanks().len());
         let mut loadout = false;
         let mut crate_spawned = false;
@@ -379,13 +388,19 @@ impl Keyboard {
             match action {
                 SandboxAction::Weapon(weapon) => {
                     for id in 0..count {
-                        loadout |= battle.debug_set_weapon(id, weapon);
+                        if battle.debug_set_weapon(id, weapon) {
+                            record(SandboxCall::Weapon(id, weapon));
+                            loadout = true;
+                        }
                     }
                 }
                 SandboxAction::Equipment(equipment) => {
-                    loadout |= toggle_equipment(battle, count, equipment);
+                    loadout |= toggle_equipment(battle, count, equipment, &mut record);
                 }
-                SandboxAction::Crate => crate_spawned |= battle.debug_spawn_crate(),
+                SandboxAction::Crate => {
+                    record(SandboxCall::Crate);
+                    crate_spawned |= battle.debug_spawn_crate();
+                }
             }
         }
         (loadout, crate_spawned)
@@ -455,7 +470,9 @@ impl Keyboard {
     }
 }
 
-fn toggle_equipment(battle: &mut Battle, players: usize, equipment: EquipmentKind) -> bool {
+fn toggle_equipment(
+    battle: &mut Battle, players: usize, equipment: EquipmentKind, record: &mut impl FnMut(SandboxCall),
+) -> bool {
     let equip = battle.tanks()[..players]
         .iter()
         .any(|tank| tank.is_alive() && tank.equipment() != Some(equipment));
@@ -465,9 +482,15 @@ fn toggle_equipment(battle: &mut Battle, players: usize, equipment: EquipmentKin
         if selected == Some(EquipmentKind::ElToro)
             && battle.tanks()[id].weapon() != WeaponKind::Bullet
         {
-            changed |= battle.debug_set_weapon(id, WeaponKind::Bullet);
+            if battle.debug_set_weapon(id, WeaponKind::Bullet) {
+                changed = true;
+                record(SandboxCall::Weapon(id, WeaponKind::Bullet));
+            }
         }
-        changed |= battle.set_equipment(id, selected);
+        if battle.set_equipment(id, selected) {
+            record(SandboxCall::Equipment(id, selected));
+            changed = true;
+        }
     }
     changed
 }

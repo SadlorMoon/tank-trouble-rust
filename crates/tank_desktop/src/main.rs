@@ -20,9 +20,8 @@ use std::time::Duration;
 
 use tank_server::{spawn_server, ServerConfig};
 use tao::dpi::{LogicalSize, PhysicalPosition};
-use tao::event::{ElementState, Event, WindowEvent};
+use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
-use tao::keyboard::KeyCode;
 use tao::window::{Fullscreen, Window, WindowBuilder};
 use tokio::sync::oneshot;
 use wry::{WebContext, WebViewBuilder};
@@ -42,12 +41,12 @@ const DESKTOP_INIT_SCRIPT: &str = r#"
 (() => {
   window.__TANK_DESKTOP__ = true;
   window.addEventListener('keydown', (e) => {
-    if (e.key === 'F11' && !e.repeat) {
-      e.preventDefault();
-      if (window.ipc && typeof window.ipc.postMessage === 'function') {
-        window.ipc.postMessage('toggle_fullscreen');
-      }
-    }
+    if (e.code !== 'F11' && e.key !== 'F11') return;
+    if (!window.ipc || typeof window.ipc.postMessage !== 'function') return;
+    // Desktop capture owns this key, including editable controls and repeats.
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (!e.repeat) window.ipc.postMessage('toggle_fullscreen');
   }, true);
 })();
 "#;
@@ -571,20 +570,6 @@ fn main() {
             }
             Event::UserEvent(UserEvent::SetTitle(title)) => {
                 window.set_title(&title);
-            }
-            Event::WindowEvent {
-                event:
-                    WindowEvent::KeyboardInput {
-                        event: key_event, ..
-                    },
-                ..
-            } => {
-                if key_event.state == ElementState::Pressed
-                    && !key_event.repeat
-                    && key_event.physical_key == KeyCode::F11
-                {
-                    toggle_fullscreen(&window);
-                }
             }
             Event::LoopDestroyed => {
                 web_state.take();

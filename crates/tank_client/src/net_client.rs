@@ -342,6 +342,7 @@ impl NetClient {
 
         if (!self.ws_url.is_empty() && self.ws_url != clean_url)
             || (!self.room_id.is_empty() && self.room_id != clean_room)
+            || self.role != role
             || auto_plan.is_some()
         {
             self.reconnect_token = None;
@@ -430,7 +431,13 @@ impl NetClient {
                 seats,
             } => {
                 self.state = NetConnState::InLobby;
-                self.reconnect_token = Some(reconnect_token);
+                // A second connection can reach a live match before its old socket has
+                // closed. The temporary spectator token must not replace a player credential.
+                if your_slot.is_some() || self.role == SeatRole::Spectator
+                    || self.reconnect_token.is_none() || self.room_id != room_id
+                {
+                    self.reconnect_token = Some(reconnect_token);
+                }
                 self.your_slot = your_slot;
                 self.is_host = is_host;
                 self.room_id = room_id;
@@ -1597,6 +1604,35 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn early_spectator_welcome_preserves_only_same_player_credentials() {
+        for role in [SeatRole::Human, SeatRole::BotBridge] {
+            let mut client = NetClient::new();
+            let url = "ws://127.0.0.1:18080/ws";
+            let welcome = |token,slot| ServerMsg::Welcome {
+                client_id: 1, reconnect_token: token, your_slot: slot, is_host: false,
+                room_id:"retry".into(), config:RoomConfig::default(), seats:vec![],
+            }.encode();
+            for (slot,token) in [(Some(0),7),(None,9),(Some(0),7)] {
+                client.connect(url,"retry","P",role,None);
+                client.on_ws_open();
+                let messages=decode_sent_client_msgs(&client.drain_outbound());
+                if token == 9 || client.reconnect_token().is_some() {
+                    assert!(matches!(messages.last(),Some(ClientMsg::JoinRoom{reconnect_token:Some(7),..})));
+                }
+                client.on_ws_binary(&welcome(token,slot),0.).unwrap();
+                assert_eq!(client.reconnect_token(),Some(7));
+                assert_eq!(client.your_slot,slot);
+            }
+            client.connect(url,"retry","P",SeatRole::Spectator,None);
+            assert_eq!(client.reconnect_token(),None);
+            client.on_ws_binary(&welcome(10,None),0.).unwrap();
+            assert_eq!(client.reconnect_token(),Some(10));
+            client.connect(url,"other","P",role,None);
+            assert_eq!(client.reconnect_token(),None);
+        }
     }
 
     #[test]

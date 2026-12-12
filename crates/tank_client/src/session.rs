@@ -712,7 +712,7 @@ impl GameSession {
         }
         let spawned = self.battle.debug_spawn_crate();
         // Record unconditionally because `debug_spawn_crate` may advance `Battle`'s RNG even on `false`.
-        self.recorder.record_pre_action(ReplayActionKind::SpawnCrate);
+        self.recorder.record_boundary_crate();
         if spawned {
             self.interpolator.refresh_sandbox(&self.battle);
         }
@@ -1165,62 +1165,27 @@ impl GameSession {
             self.keyboard.clear_sandbox();
             return;
         }
-        let count = self.battle.tanks().len();
-        let human_count = self
-            .setup
-            .slots
-            .iter()
-            .filter(|r| matches!(r, SlotRole::Human(_)))
-            .count();
-        if human_count == 0 {
+        use crate::input::SandboxCall;
+        let players = self.setup.slots.iter().filter(|r| matches!(r, SlotRole::Human(_))).count();
+        if players == 0 {
             self.keyboard.clear_sandbox();
             return;
         }
-
-        let prev_weapons: Vec<WeaponKind> =
-            self.battle.tanks().iter().map(|t| t.weapon()).collect();
-        let prev_equips: Vec<Option<EquipmentKind>> =
-            self.battle.tanks().iter().map(|t| t.equipment()).collect();
-        let prev_crates_len = self.interpolator.current().crates().len();
-
-        let (any_changed, duel_crate_flag) = if human_count >= 2 {
-            let (l, c) = self.keyboard.apply_duel_sandbox(&mut self.battle);
-            (l || c, Some(c))
-        } else {
-            (self.keyboard.apply_sandbox(&mut self.battle), None)
-        };
-
-        if !any_changed {
-            return;
-        }
-
-        self.interpolator.refresh_sandbox(&self.battle);
-        let crate_spawned = duel_crate_flag
-            .unwrap_or_else(|| self.interpolator.current().crates().len() > prev_crates_len);
-
-        for id in 0..count {
-            let cur_w = self.battle.tanks()[id].weapon();
-            if cur_w != prev_weapons[id] {
-                self.recorder.record_pre_action(ReplayActionKind::SetWeapon {
-                    slot: id as u8,
-                    weapon_id: weapon_to_replay_id(cur_w),
-                });
-                if let Some(Some(bot)) = self.bots.get_mut(id) {
-                    bot.reset_loadout();
-                }
-            }
-            let cur_eq = self.battle.tanks()[id].equipment();
-            if cur_eq != prev_equips[id] {
-                self.recorder
-                    .record_pre_action(ReplayActionKind::SetEquipment {
-                        slot: id as u8,
-                        equip_id: equip_to_replay_id(cur_eq),
-                    });
-            }
-        }
-        if crate_spawned {
-            self.recorder.record_pre_action(ReplayActionKind::SpawnCrate);
-        }
+        let (loadout, spawned) = self.keyboard.apply_sandbox_to(
+            &mut self.battle, players.min(2), |call| {
+                let action = match call {
+                    SandboxCall::Weapon(id, weapon) => {
+                        if let Some(Some(bot)) = self.bots.get_mut(id) { bot.reset_loadout(); }
+                        ReplayActionKind::SetWeapon { slot: id as u8, weapon_id: weapon_to_replay_id(weapon) }
+                    }
+                    SandboxCall::Equipment(id, equipment) => ReplayActionKind::ApplyEquipment {
+                        slot: id as u8, equip_id: equip_to_replay_id(equipment),
+                    },
+                    SandboxCall::Crate => ReplayActionKind::SpawnCrate,
+                };
+                self.recorder.record_pre_action(action);
+            });
+        if loadout || spawned { self.interpolator.refresh_sandbox(&self.battle); }
     }
 
     fn step_one_tick(&mut self, viewport: Viewport, touch: Option<&mut TouchController>) {
@@ -1646,6 +1611,67 @@ mod tests {
         let replay = s.recorder.build_replay(1).unwrap();
         assert!(replay.tick_actions.iter().any(|a| matches!(a.kind,
             ReplayActionKind::RemoteAim{slot:0,x,y} if a.tick == 1 && (f64::from(x)-before.x-120.).abs() < 0.001 && (f64::from(y)-before.y).abs() < 0.001)));
+    }
+
+    #[test]
+    fn sandbox_records_executed_calls_including_repeats_rng_and_sealed_boundary() {
+        use crate::replay_player::ReplayPlayer;
+        let vp = Viewport::from_backing_pixels(712, 490);
+        for (seed, case) in [(1,0), (1,1), (78,2), (1,3), (1,4), (1,5), (78,6)] {
+            let mut s = GameSession::new(seed, None);
+            s.start_match(MatchSetup::from_preset(DuelPreset::LocalTwo, false, false, 5, seed));
+            s.step_ticks_exact(25, vp);
+            let press = |s: &mut GameSession, k| {
+                s.keyboard_mut().set_key(k, true);
+                s.keyboard_mut().set_key(k, false);
+            };
+            match case {
+                0 => for k in [KeyCode::Digit8, KeyCode::KeyM, KeyCode::Digit8] {
+                    press(&mut s,k);
+                    s.step_ticks_exact(1,vp);
+                },
+                1 | 2 => {
+                    for _ in 0..if case == 1 { 2 } else { 1 } { press(&mut s, KeyCode::KeyC); }
+                    s.step_ticks_exact(1,vp);
+                    assert_eq!(s.snapshot().crates().len(), if case == 1 { 2 } else { 0 });
+                }
+                3 | 6 => assert_eq!(s.spawn_debug_crate(), case==3),
+                4 => { s.toggle_brawl(); s.step_ticks_exact(12,vp); }
+                _ => {
+                    for k in [KeyCode::Digit8, KeyCode::Digit9, KeyCode::Digit0, KeyCode::Digit9] {
+                        press(&mut s,k);
+                    }
+                    s.step_ticks_exact(1,vp);
+                    s.spawn_debug_crate();
+                    s.toggle_brawl();
+                    s.spawn_debug_crate();
+                    s.step_ticks_exact(1,vp);
+                }
+            }
+            let live = s.battle().to_state_bytes();
+            let (_, bytes) = s.flush_partial_replay().unwrap();
+            let replay = TtrepReplay::decode(&bytes).unwrap();
+            let end = replay.total_ticks;
+            let mut rb = replay.build_battle().unwrap();
+            for n in 0..end {
+                assert!(replay.step_replay_tick(&mut rb,n,&mut Vec::new(),&mut Vec::new()));
+            }
+            assert_eq!(rb.to_state_bytes(),live,"sequential case {case}");
+            let mut player = ReplayPlayer::from_decoded(replay).unwrap();
+            player.seek_to_tick(end);
+            assert_eq!(player.battle().to_state_bytes(),live,"seek case {case}");
+            player.seek_to_tick(end-1);
+            player.advance_playback_ms(40.,|_,_|unreachable!());
+            assert_eq!(player.battle().to_state_bytes(),live,"re-entry case {case}");
+            // Simulate a segment starting exactly here, then continue on the live timeline.
+            let mut seg = RoundRecorder::start(s.battle(),seed,None,s.setup.player_names.clone());
+            seg.record_tick_inputs(&[0,0]);
+            let replay = seg.build_replay(1).unwrap();
+            let mut after = replay.build_battle().unwrap();
+            assert!(replay.step_replay_tick(&mut after,0,&mut Vec::new(),&mut Vec::new()));
+            s.step_ticks_exact(1,vp);
+            assert_eq!(after.to_state_bytes(),s.battle().to_state_bytes(),"continued case {case}");
+        }
     }
 
     #[test]

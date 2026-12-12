@@ -57,7 +57,7 @@ pub(crate) fn save_recorded_replay(
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
                 let path = e.path();
-                if name.to_ascii_lowercase().ends_with(".ttrep") && path.is_file() {
+                if name.to_ascii_lowercase().ends_with(".ttrep") && e.file_type().is_ok_and(|t| t.is_file()) {
                     Some((name, path))
                 } else {
                     None
@@ -100,30 +100,57 @@ pub(crate) fn save_recorded_replay(
     let seq = REPLAY_FILE_SEQ.fetch_add(1, Ordering::Relaxed) % 1000;
     let filename = format!("{ts_ms:013}_{seq:03}_{safe_tag}_{digest12}.ttrep");
     let target = replays_dir.join(&filename);
-    fs::write(&target, bytes).map_err(|e| format!("write replay failed: {e}"))?;
-
-    // Prune oldest recordings beyond MAX_AUTO_REPLAY_FILES.
-    if let Ok(entries) = fs::read_dir(&replays_dir) {
-        let mut files: Vec<(String, PathBuf)> = entries
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if name.to_ascii_lowercase().ends_with(".ttrep") && e.path().is_file() {
-                    Some((name, e.path()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if files.len() > MAX_AUTO_REPLAY_FILES {
-            files.sort_by(|a, b| a.0.cmp(&b.0));
-            let excess = files.len() - MAX_AUTO_REPLAY_FILES;
-            for (_, old_path) in files.into_iter().take(excess) {
-                let _ = fs::remove_file(old_path);
+    // Old files (including manually copied and pre-upgrade recordings) have no ownership
+    // record. Keep flat URLs, but never infer ownership from a sortable filename.
+    let registry = replays_dir.join(".recorded");
+    fs::create_dir_all(&registry).map_err(|e| format!("create replay index: {e}"))?;
+    if !fs::symlink_metadata(&registry).is_ok_and(|m| m.is_dir()) {
+        return Err("invalid replay index directory".into());
+    }
+    let mut file = OpenOptions::new().create_new(true).write(true).open(&target)
+        .map_err(|e| format!("create replay: {e}"))?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&target);
+        return Err(format!("write replay: {e}"));
+    }
+    drop(file);
+    // A missing marker leaks storage rather than authorizing deletion. Track the content
+    // digest too: a manually replaced file with the same name is no longer ours.
+    let marker = registry.join(&filename);
+    OpenOptions::new().create_new(true).write(true).open(&marker)
+        .and_then(|mut f| f.write_all(digest12.as_bytes()))
+        .map_err(|e| format!("register replay: {e}"))?;
+    if let Ok(entries) = fs::read_dir(&registry) {
+        let mut older = Vec::new();
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_file()) { continue; }
+            let Ok(name) = entry.file_name().into_string() else { continue };
+            if name == filename || !name.ends_with(".ttrep") { continue; }
+            let path = replays_dir.join(&name);
+            let Ok(meta) = path.symlink_metadata() else {
+                if !path.exists() { let _ = fs::remove_file(entry.path()); }
+                continue;
+            };
+            if meta.is_file() && meta.len() <= MAX_REPLAY_BYTES as u64 {
+                older.push((meta.modified().unwrap_or(UNIX_EPOCH),path,entry.path()));
+            }
+        }
+        older.sort_unstable();
+        let mut excess = (older.len()+1).saturating_sub(MAX_AUTO_REPLAY_FILES);
+        for (_, path, marker) in older {
+            if excess == 0 { break; }
+            let Ok(stored) = fs::read_to_string(&marker) else { continue; };
+            let Ok(old) = fs::read(&path) else { continue; };
+            if stored != fnv1a64_hex12(&old) || fs::remove_file(&path).is_ok() {
+                let _ = fs::remove_file(marker);
+                excess -= 1;
             }
         }
     }
-
+    if !fs::read(&target).is_ok_and(|saved| saved == bytes) {
+        return Err("saved replay is missing or incomplete".into());
+    }
     Ok(filename)
 }
 
@@ -155,6 +182,8 @@ pub(crate) struct RoundPlayerSummary {
     pub name: String,
     pub score: u64,
     pub is_bot: bool,
+    pub role: &'static str,
+    pub team: Option<u8>,
 }
 
 pub(crate) struct ServerRoundRecord {
@@ -248,7 +277,8 @@ impl TelemetryStore {
             }
             line.push_str("{\"name\":");
             push_json_escaped(&mut line, &p.name);
-            let _ = write!(line, ",\"score\":{},\"is_bot\":{}}}", p.score, p.is_bot);
+            let _ = write!(line, ",\"score\":{},\"is_bot\":{},\"role\":\"{}\",\"team\":{}}}",
+                p.score, p.is_bot, p.role, p.team.map_or_else(|| "null".into(), |t| t.to_string()));
         }
         line.push(']');
         if let Some(rf) = &rec.replay_file {

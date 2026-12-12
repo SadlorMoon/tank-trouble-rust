@@ -386,6 +386,9 @@ async fn build_http_response_at(
             })
             .await
             {
+                Ok(Ok(fname)) if !state.repo_root.join("replays").join(&fname).is_file() => {
+                    HttpResponse::text(500, "Internal Server Error", "missing replay", false)
+                }
                 Ok(Ok(fname)) => {
                     let url = format!("/replays/{}", percent_encode_path_segment(&fname));
                     let mut out = String::from("{\"ok\":true,\"file\":");
@@ -1578,10 +1581,7 @@ mod tests {
             }
         }
         let saved = fs::read_dir(root.join("replays"))
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
+            .unwrap().flatten().find(|entry|entry.path().is_file()).unwrap()
             .path();
         assert_eq!(fs::read(saved).unwrap(), data);
         srv.shutdown().await;
@@ -1611,6 +1611,12 @@ mod tests {
         .expect("spawn loopback server");
         let addr = srv.local_addr();
 
+        let dir = temp_root.join("replays");
+        fs::create_dir_all(&dir).unwrap();
+        let manual = make_sample_ttrep_bytes(555);
+        for i in 0..100 {
+            fs::write(dir.join(format!("zzz_{i}.ttrep")), &manual).unwrap();
+        }
         let ttrep_a = make_sample_ttrep_bytes(0x4399_0001);
         let mut req1 = format!(
             "POST /api/replays/save?tag=local_1v1_r1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
@@ -1624,6 +1630,10 @@ mod tests {
         let json1: serde_json::Value = serde_json::from_str(&body1).unwrap();
         let file1 = json1["file"].as_str().unwrap().to_string();
         assert!(file1.ends_with(".ttrep"));
+        assert_eq!(json1["ok"], true);
+        assert_eq!(fs::read(dir.join(&file1)).unwrap(), ttrep_a);
+        let req = format!("GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",json1["url"].as_str().unwrap());
+        assert_eq!(send_raw_http(addr, req.as_bytes()).await.0, 200);
 
         // Retry uploading the exact same .ttrep bytes (even with a different tag query from outbox retry):
         // must return 200 with the exact same deduplicated filename and NOT create a second file!
@@ -1651,7 +1661,7 @@ mod tests {
                 })
                 .count()
         };
-        assert_eq!(count_ttrep(), 1, "replays/ must contain strictly 1 file after duplicate upload");
+        assert_eq!(count_ttrep(), 101, "one managed file plus 100 manual files");
 
         // Uploading a distinct replay creates a second file as expected.
         let ttrep_b = make_sample_ttrep_bytes(0x4399_0002);
@@ -1666,7 +1676,16 @@ mod tests {
         let json3: serde_json::Value = serde_json::from_str(&body3).unwrap();
         let file3 = json3["file"].as_str().unwrap().to_string();
         assert_ne!(file3, file1);
-        assert_eq!(count_ttrep(), 2);
+        assert_eq!(count_ttrep(), 102);
+        for seed in 1000..1100 {
+            let bytes = make_sample_ttrep_bytes(seed);
+            let name = crate::telemetry::save_recorded_replay(&temp_root, "auto", &bytes).unwrap();
+            assert_eq!(fs::read(dir.join(name)).unwrap(), bytes);
+        }
+        assert_eq!(count_ttrep(), 200);
+        for i in 0..100 {
+            assert_eq!(fs::read(dir.join(format!("zzz_{i}.ttrep"))).unwrap(), manual);
+        }
 
         srv.shutdown().await;
         let _ = fs::remove_dir_all(&temp_root);

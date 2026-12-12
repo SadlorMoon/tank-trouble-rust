@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tank_ai::{LaikaBot, WorldThreats};
 use tank_core::{
-    Battle, BattleSettings, Hit, Point, RoundPhase, SimEvent, TankInput, BRAWL_CRATE_INTERVAL_TICKS,
+    Battle, BattleSettings, Hit, Point, SimEvent, TankInput,
 };
 use tank_net::{
     decode_input_byte, decode_server_msg_ext, decode_state_snapshot_brawl_due,
@@ -1022,6 +1022,8 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectReport, String> {
                         let Some(slot) = my_slot else {
                             continue;
                         };
+                        // Never rewind a newer observation for a delayed same-match snapshot.
+                        if battle.as_ref().is_some_and(|b| tick < b.tick()) { continue; }
                         let updated = Battle::from_state_bytes(&state_bytes)
                             .map_err(|e| format!("failed to decode StateSnapshot at tick {tick}: {e}"))?;
                         let prev_round = battle.as_ref().map(Battle::round_number);
@@ -1118,6 +1120,13 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectReport, String> {
                             .map_err(|e| format!("local simulation step failed at tick {}: {e}", frame.tick))?;
                         ticks_simulated = ticks_simulated.saturating_add(1);
 
+                        let round_changed = b.round_number() != prev_round;
+                        let expect_brawl_snapshot = brawl_mode && if round_changed {
+                            next_brawl_crate_tick = None;
+                            true
+                        } else {
+                            tank_net::finish_brawl_tick(b, &mut next_brawl_crate_tick)
+                        };
                         let local_cs = b.state_checksum();
                         if let Some(server_cs) = frame.server_checksum {
                             if local_cs != server_cs {
@@ -1147,28 +1156,6 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectReport, String> {
                                             text: clean,
                                         });
                                     }
-                                }
-                            }
-                        }
-
-                        let round_changed = b.round_number() != prev_round;
-                        let mut expect_brawl_snapshot = false;
-                        if brawl_mode {
-                            if round_changed {
-                                expect_brawl_snapshot = true;
-                                next_brawl_crate_tick = None;
-                            } else if b.phase() == RoundPhase::Playing && b.first_crate_wave_done() {
-                                match next_brawl_crate_tick {
-                                    None => {
-                                        next_brawl_crate_tick =
-                                            Some(new_tick.saturating_add(BRAWL_CRATE_INTERVAL_TICKS));
-                                    }
-                                    Some(due) if new_tick >= due => {
-                                        expect_brawl_snapshot = true;
-                                        next_brawl_crate_tick =
-                                            Some(new_tick.saturating_add(BRAWL_CRATE_INTERVAL_TICKS));
-                                    }
-                                    Some(_) => {}
                                 }
                             }
                         }
@@ -1729,6 +1716,14 @@ for line in sys.stdin:
 
     #[test]
     fn connect_syncs_next_brawl_crate_tick_from_state_snapshot_trailer() {
+        run_brawl_bridge_fixture(0,3,false);
+        for delay in [0,60] {
+            run_brawl_bridge_fixture(delay,10,true);
+            run_brawl_bridge_fixture(delay,1,true);
+        }
+    }
+
+    fn run_brawl_bridge_fixture(delay_ms:u64, cap:usize, audit:bool) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -1776,17 +1771,17 @@ for line in sys.stdin:
             let _ = ws.read().unwrap(); // SetReady
 
             let options =
-                BattleSettings::default().with_crates(CrateSettings::new(3, 0.05));
+                BattleSettings::default().with_crates(CrateSettings::new(cap, if audit {1.} else {0.05}));
             let mut server_battle = Battle::new_configured_round(
                 2,
                 options,
                 Some(MazeOptions {
-                    width: 5,
-                    height: 4,
-                    open_dead_ends: true,
+                    width: if audit {10} else {5},
+                    height: if audit {7} else {4},
+                    open_dead_ends: !audit,
                 }),
                 4399,
-                false,
+                audit,
                 false,
             )
             .unwrap();
@@ -1795,6 +1790,12 @@ for line in sys.stdin:
                 server_battle
                     .step_into(&[TankInput::default(), TankInput::default()], &mut hits)
                     .unwrap();
+            }
+            if audit {
+                assert_eq!(server_battle.tick()+tank_core::BRAWL_CRATE_INTERVAL_TICKS, 502);
+                while server_battle.tick()<499 {
+                    server_battle.step_into(&[TankInput::default();2],&mut hits).unwrap();
+                }
             }
             let snap_tick = server_battle.tick();
             // Schedule brawl crate 3 ticks after `snap_tick` (NOT `snap_tick + 1 + 50`):
@@ -1807,15 +1808,15 @@ for line in sys.stdin:
                     seed: 4399,
                     tank_count: 2,
                     fixed_maze: Some(MazeOptions {
-                        width: 5,
-                        height: 4,
-                        open_dead_ends: true,
+                        width: if audit {10} else {5},
+                        height: if audit {7} else {4},
+                        open_dead_ends: !audit,
                     }),
                     options,
                     seat_names: vec!["Host".to_string(), "Bridge".to_string()],
                     your_slot: Some(1),
                     brawl_mode: true,
-                    spread_spawns: false,
+                    spread_spawns: audit,
                     team_2v2: false,
                 })
                 .encode(),
@@ -1850,7 +1851,8 @@ for line in sys.stdin:
                     .unwrap();
                 let broadcast_snap = t == due_tick;
                 if broadcast_snap {
-                    let _ = server_battle.debug_spawn_crate();
+                    let success = server_battle.debug_spawn_crate();
+                    if audit { assert_eq!(success,cap>1); }
                 }
                 let server_checksum = (!broadcast_snap).then(|| server_battle.state_checksum());
                 ws.send(Message::Binary(
@@ -1863,10 +1865,11 @@ for line in sys.stdin:
                 ))
                 .unwrap();
                 if broadcast_snap {
+                    thread::sleep(Duration::from_millis(delay_ms));
                     ws.send(Message::Binary(tank_net::encode_state_snapshot_ext(
                         t,
                         server_battle.to_state_bytes(),
-                        Some(t + BRAWL_CRATE_INTERVAL_TICKS),
+                        Some(t + tank_core::BRAWL_CRATE_INTERVAL_TICKS),
                     )))
                     .unwrap();
                 }
@@ -1874,7 +1877,15 @@ for line in sys.stdin:
                     Message::Binary(raw) => {
                         let (msg, _, _) = decode_client_msg_ext(&raw).unwrap();
                         match msg {
-                            ClientMsg::InputTick { tick, .. } => assert_eq!(tick, t),
+                            ClientMsg::InputTick { tick, input_byte, .. } => {
+                                assert_eq!(tick,t);
+                                if audit {
+                                    // Bit 0 = one spawn; bit 1 = duplicate; bit 3 = two visible crates.
+                                    let expected = if cap == 1 || t < due_tick {0}
+                                        else if t == due_tick {9} else {8};
+                                    assert_eq!(input_byte,expected,"tick={t} delay={delay_ms} cap={cap}");
+                                }
+                            }
                             other => panic!("expected InputTick({t}), got {other:?}"),
                         }
                     }
@@ -1890,14 +1901,22 @@ for line in sys.stdin:
         let cfg = ConnectConfig {
             server: format!("ws://{addr}"),
             room: "brawl_due_room".to_string(),
-            bot: BotSpec::Dummy,
+            bot: if audit {
+                BotSpec::Command(r#"python -u -c "import sys,json
+for line in sys.stdin:
+ o=json.loads(line)
+ if o['type']=='end': break
+ n=sum(e['kind']=='crate_spawned' for e in o['events'])
+ print(json.dumps(dict(tick=o['tick'],round=o['round'],forward=n==1,backward=n>1,right=len(o['crates'])==2)),flush=True)""#.into())
+            } else { BotSpec::Dummy },
             name: Some("Bridge".to_string()),
-            timeout_ms: 25,
+            timeout_ms: 250,
             auto_ready: true,
             max_rounds: None,
         };
         let report = run_connect(&cfg).expect("brawl due trailer must prevent snapshot desync");
         assert_eq!(report.ticks_simulated, 5);
+        assert_eq!(report.bot_timeouts,0);
         server.join().unwrap();
     }
 }

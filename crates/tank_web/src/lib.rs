@@ -437,6 +437,28 @@ fn build_paths_json(paths: &[&str]) -> String {
     out
 }
 
+// Count decoded response bodies, never transferSize (which may be zero on cache hits).
+// Missing or privacy-redacted Resource Timing data is unknown, not a zero-byte module.
+fn measured_wasm_size(performance: &Performance) -> u32 {
+    let resources = performance.get_entries_by_type("resource");
+    for i in (0..resources.length()).rev() {
+        let entry = resources.get(i);
+        let field = |key: &str| js_sys::Reflect::get(&entry, &key.into()).ok();
+        let Some(url) = field("name").and_then(|n| n.as_string()) else { continue };
+        if url.split(['?', '#']).next().is_some_and(|p| p.ends_with("/tank_web_bg.wasm")) {
+            if let Some(size) = field("decodedBodySize").and_then(|n| n.as_f64()).filter(|&n| n > 0.) {
+                return size as u32;
+            }
+        }
+    }
+    0
+}
+
+fn skin_totals(pack: &RawAssetPack, explicit: Option<u32>) -> (u32, u32) {
+    let bytes = explicit.unwrap_or_else(|| pack.files.values().fold(0u32, |n, b| n.saturating_add(b.len() as u32)));
+    (pack.files.len() as u32, bytes)
+}
+
 #[wasm_bindgen]
 pub struct BenchApp {
     painter: WebCanvas2dPainter,
@@ -444,7 +466,7 @@ pub struct BenchApp {
     harness: BusyBenchHarness,
     skin_pack: RawAssetPack,
     skin_files_loaded: u32,
-    accumulated_skin_bytes: u32,
+    explicit_skin_bytes: Option<u32>,
     wasm_bytes: u32,
     skin_bytes: u32,
     max_dpr: f32,
@@ -484,14 +506,15 @@ impl BenchApp {
         let harness = BusyBenchHarness::new(None);
         let initial_viewport = Viewport::compute(960.0, 640.0, 1.0, DPR_CAP_MOBILE_DEFAULT);
 
+        let wasm_bytes = measured_wasm_size(&performance);
         Ok(BenchApp {
             painter,
             performance,
             harness,
             skin_pack: RawAssetPack::new(),
             skin_files_loaded: 0,
-            accumulated_skin_bytes: 0,
-            wasm_bytes: 0,
+            explicit_skin_bytes: None,
+            wasm_bytes,
             skin_bytes: 0,
             max_dpr: DPR_CAP_MOBILE_DEFAULT,
             raw_dpr: 1.0,
@@ -515,16 +538,8 @@ impl BenchApp {
         if bytes.is_empty() {
             return;
         }
-        if self.skin_pack.get(rel_path).is_none() {
-            self.skin_files_loaded = self.skin_files_loaded.saturating_add(1);
-            self.accumulated_skin_bytes = self
-                .accumulated_skin_bytes
-                .saturating_add(bytes.len() as u32);
-            if self.skin_bytes == 0 {
-                self.skin_bytes = self.accumulated_skin_bytes;
-            }
-        }
         self.skin_pack.insert(rel_path, bytes.to_vec());
+        (self.skin_files_loaded, self.skin_bytes) = skin_totals(&self.skin_pack, self.explicit_skin_bytes);
     }
 
     pub fn apply_skin_pack(&mut self) {
@@ -534,19 +549,13 @@ impl BenchApp {
             self.harness.set_skin_pack(None);
         } else {
             self.harness.set_skin_pack(Some(&self.skin_pack));
-            if self.skin_bytes == 0 {
-                self.skin_bytes = self.accumulated_skin_bytes;
-            }
         }
     }
 
     pub fn set_wasm_bytes(&mut self, wasm_bytes: u32, skin_bytes: u32) {
-        self.wasm_bytes = wasm_bytes;
-        self.skin_bytes = if skin_bytes > 0 {
-            skin_bytes
-        } else {
-            self.accumulated_skin_bytes
-        };
+        self.wasm_bytes = if wasm_bytes == 0 { measured_wasm_size(&self.performance) } else { wasm_bytes };
+        self.explicit_skin_bytes = (skin_bytes > 0).then_some(skin_bytes);
+        (self.skin_files_loaded, self.skin_bytes) = skin_totals(&self.skin_pack, self.explicit_skin_bytes);
     }
 
     pub fn set_max_dpr(&mut self, max_dpr: f32) {
@@ -728,8 +737,9 @@ impl BenchApp {
     \"stage_scale\": {stage_scale:.4}\n\
   }},\n\
   \"payload\": {{\n\
+    \"size_basis\": \"decoded_body_bytes_not_network_transfer\",\n\
     \"wasm_bytes\": {wasm_bytes},\n\
-    \"wasm_kb\": {wasm_kb:.1},\n\
+    \"wasm_kb\": {wasm_kb},\n\
     \"skin_bytes\": {skin_bytes},\n\
     \"skin_kb\": {skin_kb:.1},\n\
     \"skin_files_loaded\": {skin_files}\n\
@@ -796,8 +806,8 @@ impl BenchApp {
             bw = vp.backing_width,
             bh = vp.backing_height,
             stage_scale = json_f32(vp.stage_scale),
-            wasm_bytes = self.wasm_bytes,
-            wasm_kb = json_f64(f64::from(self.wasm_bytes) / 1024.0),
+            wasm_bytes = if self.wasm_bytes == 0 { "null".into() } else { self.wasm_bytes.to_string() },
+            wasm_kb = if self.wasm_bytes == 0 { "null".into() } else { format!("{:.1}", f64::from(self.wasm_bytes)/1024.) },
             skin_bytes = self.skin_bytes,
             skin_kb = json_f64(f64::from(self.skin_bytes) / 1024.0),
             skin_files = self.skin_files_loaded,
@@ -959,7 +969,7 @@ impl BenchApp {
                 "4.0x原生"
             };
 
-            let wasm_kb = f64::from(wasm_bytes) / 1024.0;
+            let wasm_kb = if wasm_bytes == 0 { "未知".into() } else { format!("{:.0}KB",f64::from(wasm_bytes)/1024.) };
             let skin_kb = f64::from(skin_bytes) / 1024.0;
 
             layer.set_transform(
@@ -1093,7 +1103,7 @@ impl BenchApp {
 
             // Row 5: WASM/Skin payload size & over-budget frame counts
             let line_payload = format!(
-                "体积: WASM {:.0}KB + 贴图 {:.0}KB({}张) | 掉帧: draw>16.7ms {} · dt>25ms {}",
+                "原始: WASM {} + 贴图 {:.0}KB({}张) | 掉帧: draw>16.7ms {} · dt>25ms {}",
                 wasm_kb, skin_kb, skin_files_loaded, draw_over_16_7ms, raf_over_25ms,
             );
             layer.draw_text(
@@ -1945,6 +1955,19 @@ pub(crate) fn boot_vfx_showcase_shell(canvas_id: &str, search: &str) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skin_body_bytes_count_unique_paths_and_honor_explicit_override() {
+        let mut pack = RawAssetPack::new();
+        pack.insert("a", vec![0; 17]);
+        pack.insert("b", vec![0; 91]);
+        assert_eq!(skin_totals(&pack,None), (2,108));
+        pack.insert("b", vec![0; 91]);
+        assert_eq!(skin_totals(&pack,None), (2,108));
+        pack.insert("a", vec![0; 30]);
+        assert_eq!(skin_totals(&pack,Some(9)), (2,9));
+        assert_eq!(skin_totals(&pack,None), (2,121));
+    }
 
     #[test]
     fn rolling_stats_and_five_minute_buckets_accumulate_accurately() {
