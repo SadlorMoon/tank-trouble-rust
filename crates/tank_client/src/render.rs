@@ -242,6 +242,9 @@ pub struct RenderOptions<'a> {
     pub laika_1v1_appearance: bool,
     pub use_skin: bool,
     pub max_bullets: usize,
+    /// What the side cards show besides the battle state: bot profile, latest team
+    /// message and live keys. `None` outside the side layout or when nothing is known.
+    pub seat_extras: Option<&'a [side_panels::SeatExtra]>,
 }
 
 impl Default for RenderOptions<'static> {
@@ -254,6 +257,7 @@ impl Default for RenderOptions<'static> {
             laika_1v1_appearance: false,
             use_skin: true,
             max_bullets: 5,
+            seat_extras: None,
         }
     }
 }

@@ -745,6 +745,7 @@ impl VfxShowcase {
             laika_1v1_appearance: false,
             use_skin: self.renderer.has_skin(),
             max_bullets: 8,
+            seat_extras: None,
         };
 
         if self.split_compare {

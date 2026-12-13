@@ -4,7 +4,7 @@
 //!
 //! Each card is cached in its own layer and only redrawn when what it shows changes.
 
-use tank_core::{RenderSnapshot, RoundPhase};
+use tank_core::{RenderSnapshot, RoundPhase, TankInput};
 
 use crate::assets::{LaikaPose, Skin, Team, PIXELS_PER_UNIT};
 use crate::painter::{
@@ -25,6 +25,32 @@ const CARD_BG: u32 = 0xF5F6F8;
 const CARD_BG_OUT: u32 = 0xECEDF0;
 const CARD_EDGE: u32 = 0xDDE1E7;
 const OUT_RED: u32 = 0xB83227;
+const KEY_IDLE: u32 = 0xFFFFFF;
+const KEY_EDGE: u32 = 0xC5CAD3;
+
+/// What a card shows besides the battle state. The screen that owns the data
+/// (an online room or a replay) fills it in; every field is optional.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SeatExtra {
+    /// Bot profile line under the name, such as "作者 小明 · v2".
+    pub byline: Option<String>,
+    /// The seat's latest team message while it is still fresh.
+    pub say: Option<String>,
+    /// Keys held on the latest tick. Only spectators and replays fill this in.
+    pub keys: Option<TankInput>,
+}
+
+fn extra<'a>(options: &'a RenderOptions<'_>, slot: usize) -> Option<&'a SeatExtra> {
+    options.seat_extras.and_then(|all| all.get(slot))
+}
+
+fn key_bits(keys: TankInput) -> u64 {
+    u64::from(keys.forward)
+        | u64::from(keys.backward) << 1
+        | u64::from(keys.left) << 2
+        | u64::from(keys.right) << 3
+        | u64::from(keys.fire) << 4
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn draw_side_panels(
@@ -151,6 +177,13 @@ fn card_hash(
     fnv_mix(&mut h, u64::from(matches!(snapshot.phase(), RoundPhase::Frozen { .. })));
     let name = options.resolve_name_cow(id, snapshot.tanks().len());
     fnv_mix_bytes(&mut h, name.as_bytes());
+    if let Some(x) = extra(options, card.slot) {
+        fnv_mix(&mut h, 0x5EA7);
+        fnv_mix_bytes(&mut h, x.byline.as_deref().unwrap_or("").as_bytes());
+        fnv_mix(&mut h, 0xFF);
+        fnv_mix_bytes(&mut h, x.say.as_deref().unwrap_or("").as_bytes());
+        fnv_mix(&mut h, x.keys.map_or(1 << 8, key_bits));
+    }
     h
 }
 
@@ -212,6 +245,8 @@ fn draw_card(
         painter.draw_text(&score, inner_x + inner_w, top + p * 0.5 + score_size * 0.36, text(score_size, true, if alive { accent } else { MUTED }, TextAlign::Right));
         draw_ammo_row(painter, alive, tank.weapon, tank.live_bullets, tank.mines_left, equipment,
             max_bullets, accent, inner_x + inner_w * 0.5, inner_w, r.bottom() - pad - 1.0, 1.9, 5.0, 8.0, true);
+        let portrait = CssRect::new(inner_x, top, p, p);
+        draw_extras(painter, portrait, extra(options, card.slot), alive, accent, card.right_side, 8.5);
         if !alive {
             draw_out_tag(painter, inner_x + 1.0, top + 1.0, 8.5);
         }
@@ -230,6 +265,9 @@ fn draw_card(
             status_line = Some(format!("AI · {}", laika_action(st)));
         }
     }
+    if status_line.is_none() {
+        status_line = extra(options, card.slot).and_then(|x| x.byline.clone());
+    }
     if tall {
         let rows_h = score_size + 8.0 + status_h + if status_line.is_some() { ammo_font + 6.0 } else { 0.0 };
         let p_h = (r.h - 2.0 * pad - rows_h).max(24.0);
@@ -245,6 +283,7 @@ fn draw_card(
         if let Some(line) = status_line {
             draw_text_left_fit(painter, inner_x, inner_w, ammo_y + ammo_font + 6.0, ammo_font, false, &line, Rgba::rgb(MUTED));
         }
+        draw_extras(painter, portrait, extra(options, card.slot), alive, accent, card.right_side, (r.w * 0.052).clamp(11.0, 16.0));
         if !alive {
             draw_out_tag(painter, portrait.x + 4.0, portrait.y + 4.0, (r.w * 0.05).clamp(11.0, 16.0));
         }
@@ -264,10 +303,97 @@ fn draw_card(
         painter.draw_text(&score, dx, top + name_size + score_size + 2.0, text(score_size, true, if alive { accent } else { MUTED }, TextAlign::Left));
         draw_ammo_row(painter, alive, tank.weapon, tank.live_bullets, tank.mines_left, equipment,
             max_bullets, accent, dx + dw * 0.5, dw, r.bottom() - pad - 2.0, 2.3, 6.2, ammo_font, dw < 130.0);
+        draw_extras(painter, portrait, extra(options, card.slot), alive, accent, card.right_side, (p * 0.12).clamp(9.5, 14.0));
         if !alive {
             draw_out_tag(painter, portrait.x + 3.0, portrait.y + 3.0, 11.0);
         }
     }
+}
+
+/// Live keys in the portrait's inner top corner and the latest team message as a
+/// bubble along the portrait's bottom edge. Keys are left off once the player is out.
+fn draw_extras(
+    painter: &mut dyn Painter,
+    portrait: CssRect,
+    extra: Option<&SeatExtra>,
+    alive: bool,
+    accent: u32,
+    right_side: bool,
+    font: f32,
+) {
+    let Some(x) = extra else { return };
+    if let (Some(keys), true) = (x.keys, alive) {
+        let k = (portrait.w.min(portrait.h * 1.6) * 0.095).clamp(7.0, 20.0);
+        let cluster_w = 3.0 * k + 2.0 * k * 0.18 + k * 0.4 + k * 1.5;
+        let gap = (k * 0.35).max(2.0);
+        let x0 = if right_side { portrait.x + gap } else { portrait.right() - gap - cluster_w };
+        draw_keys(painter, x0, portrait.y + gap, k, keys, accent);
+    }
+    if let Some(say) = x.say.as_deref().filter(|s| !s.is_empty()) {
+        let h = font * 1.75;
+        let inset = (font * 0.35).max(2.0);
+        let bx = portrait.x + inset;
+        let bw = (portrait.w - 2.0 * inset).max(8.0);
+        let by = portrait.bottom() - inset - h;
+        painter.fill_rounded_rect(bx, by, bw, h, h * 0.32, Rgba::rgb(0xFFFFFF).with_alpha(if alive { 238 } else { 200 }));
+        painter.stroke_rounded_rect(bx + 0.5, by + 0.5, bw - 1.0, h - 1.0, h * 0.32, Rgba::rgb(accent).with_alpha(200), StrokeStyle::solid(1.0));
+        let pad = font * 0.45;
+        let shown = ellipsize(painter, say, bw - 2.0 * pad, font);
+        painter.draw_text(&shown, bx + pad, by + h * 0.5 + font * 0.36, text(font, false, TRACK, TextAlign::Left));
+    }
+}
+
+/// Keyboard-shaped cluster: up on top, left/down/right below, fire to the side.
+fn draw_keys(painter: &mut dyn Painter, x: f32, y: f32, k: f32, keys: TankInput, accent: u32) {
+    let g = k * 0.18;
+    let r = (k * 0.22).max(1.5);
+    let key = |painter: &mut dyn Painter, kx: f32, ky: f32, w: f32, on: bool| {
+        painter.fill_rounded_rect(kx, ky, w, k, r, if on { Rgba::rgb(accent) } else { Rgba::rgb(KEY_IDLE).with_alpha(200) });
+        painter.stroke_rounded_rect(kx + 0.5, ky + 0.5, w - 1.0, k - 1.0, r, Rgba::rgb(if on { accent } else { KEY_EDGE }), StrokeStyle::solid(1.0));
+    };
+    let arrow = |painter: &mut dyn Painter, cx: f32, cy: f32, dir: (f32, f32), on: bool| {
+        let a = k * 0.26;
+        let (dx, dy) = dir;
+        let (px, py) = (-dy, dx);
+        let tip = (cx + dx * a, cy + dy * a);
+        let l = (cx - dx * a * 0.7 + px * a, cy - dy * a * 0.7 + py * a);
+        let rr = (cx - dx * a * 0.7 - px * a, cy - dy * a * 0.7 - py * a);
+        painter.fill_polygon(&[tip, l, rr], Rgba::rgb(if on { 0xFFFFFF } else { MUTED }));
+    };
+    let col = |i: f32| x + i * (k + g);
+    let row2 = y + k + g;
+    key(painter, col(1.0), y, k, keys.forward);
+    arrow(painter, col(1.0) + k * 0.5, y + k * 0.5, (0.0, -1.0), keys.forward);
+    for (i, on, dir) in [(0.0, keys.left, (-1.0, 0.0)), (1.0, keys.backward, (0.0, 1.0)), (2.0, keys.right, (1.0, 0.0))] {
+        key(painter, col(i), row2, k, on);
+        arrow(painter, col(i) + k * 0.5, row2 + k * 0.5, dir, on);
+    }
+    let fx = col(3.0) + k * 0.4 - g;
+    let fw = k * 1.5;
+    let fy = y + (k + g) * 0.5;
+    key(painter, fx, fy, fw, keys.fire);
+    let fs = k * 0.62;
+    painter.draw_text("火", fx + fw * 0.5, fy + k * 0.5 + fs * 0.36, text(fs, true, if keys.fire { 0xFFFFFF } else { MUTED }, TextAlign::Center));
+}
+
+/// Cuts `s` to fit `max_w` at `size`, ending in "…" when it had to cut.
+fn ellipsize(painter: &mut dyn Painter, s: &str, max_w: f32, size: f32) -> String {
+    if painter.measure_text(s, size, false) <= max_w {
+        return s.to_owned();
+    }
+    let mut out = String::new();
+    for ch in s.chars() {
+        out.push(ch);
+        out.push('…');
+        let fits = painter.measure_text(&out, size, false) <= max_w;
+        out.pop();
+        if !fits {
+            out.pop();
+            break;
+        }
+    }
+    out.push('…');
+    out
 }
 
 fn draw_out_tag(painter: &mut dyn Painter, x: f32, y: f32, size: f32) {

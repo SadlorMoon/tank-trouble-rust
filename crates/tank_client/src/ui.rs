@@ -25,6 +25,7 @@ use crate::painter::{
 };
 use crate::render::{arena_origin, arena_stage_view, RenderOptions, SceneRenderer, TankColors};
 use crate::replay_player::{ReplayBarAction, ReplayPlayer};
+use crate::seat_feed::{self, Said};
 use crate::session::{
     count_distinct_factions, or_inputs, team_short_label, DuelPreset, FramePacing, GameSession,
     MatchSetup, SlotRole,
@@ -771,6 +772,7 @@ pub struct ClientApp {
     replay_title: String,
     replay_prev_snapshot: Option<RenderSnapshot>,
     replay_hud: SpectatorHud,
+    replay_feed: crate::seat_feed::ReplayFeed,
     replay_sound_tracker: SoundTracker,
     replay_dragging_timeline: bool,
     replay_touch_scrub_id: Option<i32>,
@@ -856,6 +858,7 @@ impl ClientApp {
             replay_title: String::new(),
             replay_prev_snapshot: None,
             replay_hud: SpectatorHud::new(),
+            replay_feed: Default::default(),
             replay_sound_tracker: SoundTracker::new(),
             replay_dragging_timeline: false,
             replay_touch_scrub_id: None,
@@ -3263,6 +3266,15 @@ impl ClientApp {
         let name_refs: Vec<&str> = seat_names.iter().map(String::as_str).collect();
         let max_bullets = usize::from(self.net_client.room_config().max_bullets.clamp(1, 10));
         let laika_1v1 = self.net_client.is_laika_1v1();
+        let now_tick = self.net_client.current_tick();
+        let said = self.net_client.recent_team_msgs().iter().map(|m| Said { tick: m.tick, slot: m.from, text: &m.text });
+        let seat_count = frame.snapshot.tanks().len();
+        let display = self.net_client.display();
+        let extras = seat_feed::seat_extras(seat_count, display, said.clone(), now_tick, self.net_client.spectator_inputs());
+        let chat = seat_feed::recent_chat(said, now_tick);
+        for slot in 0..seat_count {
+            self.online_hud.set_thought(slot, display.thought(slot, now_tick).map(str::to_owned));
+        }
         let opts = RenderOptions {
             player_names: &name_refs,
             show_nameplates: false,
@@ -3271,6 +3283,7 @@ impl ClientApp {
             laika_1v1_appearance: laika_1v1,
             use_skin: self.session.use_skin(),
             max_bullets,
+            seat_extras: Some(&extras),
         };
         let counts = self.aux_renderer.render_prepared(painter, camera, frame, &opts);
 
@@ -3290,6 +3303,7 @@ impl ClientApp {
                 max_bullets,
                 laika_1v1,
             );
+            seat_feed::draw_team_chat(painter, viewport, snapshot, &opts, &chat);
 
             if !self.menu_open
                 && self.touch.desktop_aim_allowed()
@@ -3382,7 +3396,13 @@ impl ClientApp {
                     self.replay_hud.set_thought(slot, th);
                 }
             } else {
-                self.replay_hud.clear_thoughts();
+                // Recorded thoughts at the current tick, also right after a backward seek.
+                self.replay_feed.sync(rp.replay(), rp.current_tick());
+                let tick = u64::from(rp.current_tick());
+                for slot in 0..count {
+                    let th = self.replay_feed.board().thought(slot, tick).map(str::to_owned);
+                    self.replay_hud.set_thought(slot, th);
+                }
             }
         }
     }
@@ -3440,6 +3460,12 @@ impl ClientApp {
             && names
                 .get(1)
                 .is_some_and(|n| n.trim().get(..5).is_some_and(|p| p.eq_ignore_ascii_case("laika")));
+        self.replay_feed.sync(rp.replay(), rp.current_tick());
+        let now_tick = u64::from(rp.current_tick());
+        let seat_count = frame.snapshot.tanks().len();
+        let keys = rp.recorded_inputs_at_current_tick();
+        let extras = seat_feed::seat_extras(seat_count, self.replay_feed.board(), self.replay_feed.said(), now_tick, &keys);
+        let chat = seat_feed::recent_chat(self.replay_feed.said(), now_tick);
         let opts = RenderOptions {
             player_names: &name_refs,
             show_nameplates: false,
@@ -3448,6 +3474,7 @@ impl ClientApp {
             laika_1v1_appearance: replay_laika_1v1,
             use_skin: self.session.use_skin(),
             max_bullets,
+            seat_extras: Some(&extras),
         };
         let counts = self.aux_renderer.render_prepared(painter, camera, frame, &opts);
 
@@ -3472,6 +3499,7 @@ impl ClientApp {
                 max_bullets,
                 false,
             );
+            seat_feed::draw_team_chat(painter, viewport, snapshot, &opts, &chat);
 
             if !self.menu_open
                 && rp.is_takeover_active()

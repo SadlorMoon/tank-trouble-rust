@@ -158,6 +158,7 @@ impl BusyBenchHarness {
             laika_1v1_appearance: false,
             use_skin: true,
             max_bullets: 8,
+            seat_extras: None,
         };
         self.renderer.render(painter, viewport, frame, &opts)
     }

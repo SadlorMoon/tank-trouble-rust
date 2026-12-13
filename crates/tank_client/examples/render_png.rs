@@ -1872,6 +1872,7 @@ where
         laika_1v1_appearance: false,
         use_skin: pack.is_some(),
         max_bullets: 8,
+        seat_extras: None,
     };
 
     let mut cur_tick = 0u32;

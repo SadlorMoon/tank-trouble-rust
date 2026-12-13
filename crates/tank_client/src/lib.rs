@@ -15,6 +15,7 @@ pub mod net_client;
 pub mod painter;
 pub mod render;
 pub mod replay_player;
+pub mod seat_feed;
 pub mod session;
 pub mod spectator_hud;
 pub mod touch;

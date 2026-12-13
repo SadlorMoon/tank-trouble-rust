@@ -4645,6 +4645,7 @@ mod tests {
                 laika_1v1_appearance: false,
                 use_skin: false,
                 max_bullets: 8,
+                seat_extras: None,
             };
 
             let idle = TankInput::default();

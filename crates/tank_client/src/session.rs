@@ -1055,6 +1055,7 @@ impl GameSession {
             laika_1v1_appearance: laika_1v1,
             use_skin: self.use_skin,
             max_bullets: self.setup.max_bullets,
+            seat_extras: None,
         };
         let counts = self.renderer.render_prepared(painter, camera, frame, &opts);
 

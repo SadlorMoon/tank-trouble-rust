@@ -1,0 +1,297 @@
+//! What the audience sees of each seat besides the battle itself: bot profile lines,
+//! team messages (on the seat's card and in a corner log), overhead thoughts and live keys.
+//!
+//! Everything here is presentation only. The online room passes in exactly what the
+//! server chose to send this client (teammates' messages to a player, everything to a
+//! formal spectator), and a replay passes in what was recorded, so this module never
+//! widens who sees what. Live keys are only filled in for spectators and replays.
+
+use tank_core::{BotProfile, DisplayBoard, DisplayEvent, RenderSnapshot, ReplayActionKind, TankInput, TtrepReplay};
+
+use crate::assets::Team;
+use crate::painter::{Affine2d, Painter, Rgba, TextAlign, TextBaseline, TextStyle, Viewport};
+use crate::render::layout::CssRect;
+use crate::render::side_panels::SeatExtra;
+use crate::render::{arena_origin, arena_stage_view, RenderOptions};
+
+/// A team message stays on its seat's card for 4 s.
+pub const SAY_SHOW_TICKS: u64 = 100;
+/// The corner log keeps a message for 10 s, fading over the last 2 s.
+pub const CHAT_SHOW_TICKS: u64 = 250;
+const CHAT_FADE_TICKS: u64 = 50;
+/// The corner log shows at most this many lines.
+pub const CHAT_MAX_LINES: usize = 4;
+
+/// One team message: the tick it was said on, the seat that said it, and the text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Said<'a> {
+    pub tick: u64,
+    pub slot: u8,
+    pub text: &'a str,
+}
+
+/// "作者 小明 · v2", or the bot's own name when the author is unknown.
+pub fn byline(profile: &BotProfile) -> Option<String> {
+    let author = profile.author.trim();
+    let version = profile.version.trim();
+    let mut out = if author.is_empty() {
+        profile.name.trim().to_owned()
+    } else {
+        format!("作者 {author}")
+    };
+    if !version.is_empty() {
+        if !out.is_empty() {
+            out.push_str(" · ");
+        }
+        out.push_str(version);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Builds the per-seat card extras. `messages` must be in the order they were said.
+pub fn seat_extras<'a>(
+    count: usize,
+    board: &DisplayBoard,
+    messages: impl IntoIterator<Item = Said<'a>>,
+    now_tick: u64,
+    keys: &[TankInput],
+) -> Vec<SeatExtra> {
+    let mut out: Vec<SeatExtra> = (0..count)
+        .map(|slot| SeatExtra {
+            byline: board.profile(slot).and_then(byline),
+            say: None,
+            keys: keys.get(slot).copied(),
+        })
+        .collect();
+    for m in messages {
+        if m.tick <= now_tick && now_tick - m.tick < SAY_SHOW_TICKS {
+            if let Some(seat) = out.get_mut(usize::from(m.slot)) {
+                seat.say = Some(m.text.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// A replay's team messages and display changes, pulled out once so a frame does not
+/// have to walk every recorded action (mouse aims alone are one per seat per tick).
+#[derive(Debug, Default)]
+pub struct ReplayFeed {
+    key: Option<(usize, u32, usize)>,
+    displays: Vec<(u32, DisplayEvent)>,
+    said: Vec<(u64, u8, String)>,
+    board_tick: Option<u32>,
+    board: DisplayBoard,
+}
+
+impl ReplayFeed {
+    /// Brings the cache up to `tick` of `replay`, rebuilding it when another replay is loaded.
+    pub fn sync(&mut self, replay: &TtrepReplay, tick: u32) {
+        let key = (replay as *const TtrepReplay as usize, replay.total_ticks, replay.tick_actions.len());
+        if self.key != Some(key) {
+            self.key = Some(key);
+            self.displays.clear();
+            self.said.clear();
+            self.board_tick = None;
+            let end = replay.total_ticks;
+            for action in &replay.tick_actions {
+                match &action.kind {
+                    ReplayActionKind::Display(ev) if action.tick <= end => self.displays.push((action.tick, ev.clone())),
+                    ReplayActionKind::TeamSay { slot, text } if action.tick <= end => {
+                        self.said.push((u64::from(action.tick), *slot, text.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if self.board_tick != Some(tick) {
+            // Same rule as `TtrepReplay::display_at`, so a backward seek shows the same as playing.
+            let mut board = DisplayBoard::default();
+            for (t, ev) in &self.displays {
+                if *t <= tick.min(replay.total_ticks) {
+                    board.apply(u64::from(*t), ev);
+                }
+            }
+            self.board = board;
+            self.board_tick = Some(tick);
+        }
+    }
+
+    pub fn board(&self) -> &DisplayBoard {
+        &self.board
+    }
+
+    pub fn said(&self) -> impl Iterator<Item = Said<'_>> + Clone {
+        self.said.iter().map(|(tick, slot, text)| Said { tick: *tick, slot: *slot, text })
+    }
+}
+
+/// One line of the corner log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatLine {
+    pub slot: u8,
+    pub text: String,
+    /// 255 when fresh, falling to 0 as the line expires.
+    pub alpha: u8,
+}
+
+/// The newest messages still worth showing, oldest first.
+pub fn recent_chat<'a>(messages: impl IntoIterator<Item = Said<'a>>, now_tick: u64) -> Vec<ChatLine> {
+    let mut lines: Vec<ChatLine> = messages
+        .into_iter()
+        .filter(|m| m.tick <= now_tick && now_tick - m.tick < CHAT_SHOW_TICKS)
+        .map(|m| {
+            let left = CHAT_SHOW_TICKS - (now_tick - m.tick);
+            let alpha = if left >= CHAT_FADE_TICKS { 255 } else { (255 * left / CHAT_FADE_TICKS) as u8 };
+            ChatLine { slot: m.slot, text: m.text.to_owned(), alpha }
+        })
+        .collect();
+    let skip = lines.len().saturating_sub(CHAT_MAX_LINES);
+    lines.drain(..skip);
+    lines
+}
+
+/// Maze ink bounds in viewport CSS pixels.
+pub fn maze_css_rect(snapshot: &RenderSnapshot, viewport: Viewport) -> CssRect {
+    let origin = arena_origin(snapshot);
+    let (w, h, border) = crate::render::layout::maze_footprint(snapshot);
+    let xf = css_xf(snapshot, viewport);
+    let (x0, y0) = xf.apply(origin.x as f32 - border, origin.y as f32 - border);
+    let (x1, y1) = xf.apply(origin.x as f32 - border + w, origin.y as f32 - border + h);
+    CssRect::new(x0, y0, x1 - x0, y1 - y0)
+}
+
+fn css_xf(snapshot: &RenderSnapshot, viewport: Viewport) -> Affine2d {
+    let origin = arena_origin(snapshot);
+    let inv = 1.0 / viewport.dpr.max(0.01);
+    arena_stage_view(snapshot, origin, viewport)
+        .post_concat(viewport.stage_to_backing())
+        .post_concat(Affine2d::scale(inv, inv))
+}
+
+/// Team messages as a small log in the maze's bottom-left corner. It only appears
+/// while there are fresh lines, and turns faint when a live tank is under it so the
+/// battle stays readable.
+pub fn draw_team_chat(
+    painter: &mut dyn Painter,
+    viewport: Viewport,
+    snapshot: &RenderSnapshot,
+    options: &RenderOptions<'_>,
+    lines: &[ChatLine],
+) {
+    if lines.is_empty() || snapshot.tanks().is_empty() {
+        return;
+    }
+    let maze = maze_css_rect(snapshot, viewport);
+    // A phone-sized maze keeps only the two newest lines so the log covers less of the battle.
+    let keep = if maze.h < 500.0 { 2 } else { CHAT_MAX_LINES };
+    let lines = &lines[lines.len().saturating_sub(keep)..];
+    let font = (maze.h * 0.026).clamp(10.0, 15.0);
+    let line_h = font * 1.55;
+    let pad = font * 0.6;
+    let w = (maze.w * 0.42).clamp(150.0, 400.0).min(maze.w - 12.0);
+    let h = line_h * lines.len() as f32 + pad;
+    let x = maze.x + 8.0;
+    let y = maze.bottom() - 8.0 - h;
+    let panel = CssRect::new(x, y, w, h);
+
+    let xf = css_xf(snapshot, viewport);
+    let origin = arena_origin(snapshot);
+    let near = snapshot.tanks().iter().filter(|t| t.alive).any(|t| {
+        let (cx, cy) = xf.apply((t.pose.position.x + origin.x) as f32, (t.pose.position.y + origin.y) as f32);
+        cx > panel.x - 24.0 && cx < panel.right() + 24.0 && cy > panel.y - 24.0 && cy < panel.bottom() + 24.0
+    });
+    let dim = if near { 0.35 } else { 1.0 };
+
+    let dpr = viewport.dpr;
+    painter.save();
+    painter.set_transform(Affine2d::scale(dpr, dpr));
+    let newest = f32::from(lines.iter().map(|l| l.alpha).max().unwrap_or(0)) / 255.0;
+    painter.fill_rounded_rect(x, y, w, h, 6.0, Rgba::rgb(0xFFFFFF).with_alpha((170.0 * newest * dim) as u8));
+    let count = snapshot.tanks().len();
+    for (i, line) in lines.iter().enumerate() {
+        let a = f32::from(line.alpha) / 255.0 * dim;
+        let slot = usize::from(line.slot);
+        let laika = slot == 1 && count == 2 && options.laika_1v1_appearance;
+        let accent = if slot < count { Team::player_for_snapshot(slot, snapshot, laika).rgb_pair().1 } else { 0x666666 };
+        let baseline = y + pad * 0.5 + line_h * (i as f32 + 1.0) - line_h * 0.32;
+        let name = format!("{}：", options.resolve_name_cow(slot, count));
+        let tx = x + pad;
+        painter.fill_circle(tx + font * 0.3, baseline - font * 0.33, font * 0.28, Rgba::rgb(accent).with_alpha((255.0 * a) as u8));
+        let nx = tx + font * 0.85;
+        let name_w = painter.measure_text(&name, font, true).min(w * 0.4);
+        painter.draw_text(&name, nx, baseline, style(font, true, Rgba::rgb(accent).with_alpha((255.0 * a) as u8)));
+        let rest = (x + w - pad) - (nx + name_w);
+        let shown = fit(painter, &line.text, rest, font);
+        painter.draw_text(&shown, nx + name_w, baseline, style(font, false, Rgba::rgb(0x2B2F36).with_alpha((255.0 * a) as u8)));
+    }
+    painter.restore();
+}
+
+fn style(size: f32, bold: bool, color: Rgba) -> TextStyle {
+    TextStyle { size_px: size, weight_bold: bold, color, align: TextAlign::Left, baseline: TextBaseline::Alphabetic }
+}
+
+fn fit(painter: &mut dyn Painter, s: &str, max_w: f32, size: f32) -> String {
+    if max_w <= 0.0 {
+        return String::new();
+    }
+    if painter.measure_text(s, size, false) <= max_w {
+        return s.to_owned();
+    }
+    let mut out = String::new();
+    for ch in s.chars() {
+        out.push(ch);
+        out.push('…');
+        let fits = painter.measure_text(&out, size, false) <= max_w;
+        out.pop();
+        if !fits {
+            out.pop();
+            break;
+        }
+    }
+    out.push('…');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn said(tick: u64, slot: u8, text: &str) -> Said<'_> {
+        Said { tick, slot, text }
+    }
+
+    #[test]
+    fn card_keeps_only_the_latest_fresh_message_and_profile_line() {
+        let mut board = DisplayBoard::default();
+        board.register(1, BotProfile { name: "Foo".into(), author: "小明".into(), version: "v2".into(), color: String::new() });
+        let msgs = [said(10, 0, "旧的"), said(60, 0, "新的"), said(20, 1, "太早")];
+        let keys = [TankInput { fire: true, ..TankInput::default() }];
+        let x = seat_extras(2, &board, msgs, 125, &keys);
+        assert_eq!(x[0].say.as_deref(), Some("新的"));
+        assert_eq!(x[1].say, None, "a message older than 4 s leaves the card");
+        assert_eq!(x[1].byline.as_deref(), Some("作者 小明 · v2"));
+        assert!(x[0].keys.is_some_and(|k| k.fire));
+        assert_eq!(x[1].keys, None, "no keys unless the caller may show them");
+    }
+
+    #[test]
+    fn corner_log_keeps_four_newest_and_fades_out() {
+        let msgs: Vec<_> = (0..6).map(|i| said(100 + i * 10, (i % 3) as u8, "x")).collect();
+        let lines = recent_chat(msgs.iter().copied(), 160);
+        assert_eq!(lines.len(), CHAT_MAX_LINES);
+        assert!(lines.iter().all(|l| l.alpha == 255));
+        let fading = recent_chat([said(0, 0, "x")], CHAT_SHOW_TICKS - 10);
+        assert!(fading[0].alpha < 255 && fading[0].alpha > 0);
+        assert!(recent_chat([said(0, 0, "x")], CHAT_SHOW_TICKS).is_empty());
+        assert!(recent_chat([said(50, 0, "x")], 40).is_empty(), "nothing from the future after a seek");
+    }
+
+    #[test]
+    fn byline_falls_back_to_the_bot_name() {
+        let p = BotProfile { name: "Laika+".into(), author: " ".into(), version: String::new(), color: String::new() };
+        assert_eq!(byline(&p).as_deref(), Some("Laika+"));
+        assert_eq!(byline(&BotProfile::default()), None);
+    }
+}

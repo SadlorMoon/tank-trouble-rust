@@ -434,6 +434,21 @@ impl ReplayPlayer {
         self.replay.display_at(self.current_tick())
     }
 
+    /// Keys each seat held on the tick just played, as recorded. Empty at tick 0 and
+    /// during a takeover, when the recorded keys no longer drive the battle.
+    pub fn recorded_inputs_at_current_tick(&self) -> Vec<tank_core::TankInput> {
+        if self.is_takeover_active() || self.current_tick == 0 {
+            return Vec::new();
+        }
+        let count = usize::from(self.replay.tank_count);
+        let start = (self.current_tick as usize - 1) * count;
+        self.replay
+            .inputs
+            .get(start..start + count)
+            .map(|row| row.iter().map(|&b| tank_core::decode_input(b)).collect())
+            .unwrap_or_default()
+    }
+
     pub fn replay(&self) -> &TtrepReplay {
         &self.replay
     }

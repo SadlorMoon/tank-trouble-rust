@@ -134,6 +134,8 @@ pub struct NetClient {
     interp_elapsed_ms: f64,
     recorder: Option<RoundRecorder>,
     hits_buf: Vec<Hit>,
+    /// Keys every seat held on the latest stepped tick. Shown only to formal spectators.
+    last_inputs: Vec<TankInput>,
     outbound: Vec<NetOutbound>,
     completed_replays: Vec<CompletedOnlineReplay>,
 }
@@ -177,6 +179,7 @@ impl NetClient {
             interp_elapsed_ms: 0.0,
             recorder: None,
             hits_buf: Vec::with_capacity(16),
+            last_inputs: Vec::new(),
             outbound: Vec::new(),
             completed_replays: Vec::new(),
         }
@@ -257,6 +260,17 @@ impl NetClient {
         self.recent_team_msgs.iter().filter(move |message| {
             team.is_none_or(|t| self.battle.as_ref().and_then(|b| b.team_of(usize::from(message.from))) == Some(t))
         })
+    }
+
+    /// Keys each seat held on the latest tick, for the spectator view only: a player
+    /// gets an empty slice, so opponents' keys never reach a seated player's screen.
+    pub fn spectator_inputs(&self) -> &[TankInput] {
+        if self.role == SeatRole::Spectator { &self.last_inputs } else { &[] }
+    }
+
+    /// Current simulation tick, or 0 before a match starts.
+    pub fn current_tick(&self) -> u64 {
+        self.battle.as_ref().map_or(0, Battle::tick)
     }
 
     pub fn recent_team_msgs(&self) -> &VecDeque<NetTeamMsg> {
@@ -372,6 +386,7 @@ impl NetClient {
         self.desync_detected = false;
         self.last_error = None;
         self.display = Default::default();
+        self.last_inputs.clear();
         self.recent_team_msgs.clear();
         self.pending_say = None;
         self.last_say_sent_tick = None;
@@ -401,6 +416,7 @@ impl NetClient {
         self.seat_names.clear();
         self.desync_detected = false;
         self.display = Default::default();
+        self.last_inputs.clear();
         self.recent_team_msgs.clear();
         self.pending_say = None;
         self.last_say_sent_tick = None;
@@ -445,6 +461,7 @@ impl NetClient {
                 seats,
             } => {
                 self.display = Default::default();
+        self.last_inputs.clear();
                 self.recent_team_msgs.clear();
                 self.pending_say = None;
                 self.last_say_sent_tick = None;
@@ -529,6 +546,7 @@ impl NetClient {
         self.auto_stage = None;
         self.desync_detected = false;
         self.display = Default::default();
+        self.last_inputs.clear();
         self.recent_team_msgs.clear();
         self.pending_say = None;
         self.last_say_sent_tick = None;
@@ -1172,6 +1190,7 @@ impl NetClient {
         self.flush_active_recorder(1);
         self.auto_stage = None;
         self.display = Default::default();
+        self.last_inputs.clear();
         self.recent_team_msgs.clear();
         self.pending_say = None;
         self.last_say_sent_tick = None;
@@ -1314,6 +1333,7 @@ impl NetClient {
         if let Some(rec) = self.recorder.as_mut() {
             rec.record_tick_inputs(&frame.inputs);
         }
+        self.last_inputs.clone_from(&inputs);
         // 4. Handle round transitions & post-step `brawl_mode` extra crate cadence (`room.rs:1851-1885`).
         let round_changed = battle.round_number() != prev_round;
         if round_changed {
@@ -1492,6 +1512,7 @@ impl NetClient {
         // the projection, so missing entries also revoke stale text after a missed frame.
         let old = self.display.snapshot(tick);
         self.display = Default::default();
+        self.last_inputs.clear();
         for event in display { self.display.apply(tick, event); }
         if let Some(rec) = &mut self.recorder {
             if new_segment { rec.record_display_anchor(&self.display, tick); }
