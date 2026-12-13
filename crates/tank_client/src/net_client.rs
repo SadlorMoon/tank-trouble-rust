@@ -302,6 +302,18 @@ impl NetClient {
     /// Presentation only. No Bot observation or simulation reads this data.
     pub fn display(&self) -> &tank_core::DisplayBoard { &self.display }
 
+    /// Puts the colors that bot authors chose in `bot.json` on the snapshots about to be drawn.
+    fn sync_seat_palette(&mut self) {
+        if self.interpolator.is_none() {
+            return;
+        }
+        let laika = self.is_laika_1v1();
+        if let Some(interp) = self.interpolator.as_mut() {
+            let palette = crate::assets::author_palette(&self.display, interp.current(), laika);
+            interp.set_seat_palette(palette);
+        }
+    }
+
     pub fn team_messages_for(&self, team: Option<u8>) -> impl Iterator<Item=&NetTeamMsg> {
         self.recent_team_msgs.iter().filter(move |message| {
             team.is_none_or(|t| self.battle.as_ref().and_then(|b| b.team_of(usize::from(message.from))) == Some(t))
@@ -1428,6 +1440,10 @@ impl NetClient {
             self.interpolator = Some(Interpolator::new(battle));
         }
         self.interp_elapsed_ms = 0.0;
+        self.sync_seat_palette();
+        let Some(battle) = self.battle.as_ref() else {
+            return Ok(None);
+        };
 
         let curr_snapshot = self
             .interpolator

@@ -126,6 +126,12 @@ impl TankColors {
         if let Some(team_id) = snapshot.team_of(id) {
             return Self::for_team(team_id);
         }
+        if let Some(slot) = snapshot
+            .seat_palette(id)
+            .and_then(|i| crate::assets::Team(usize::from(i)).default_slot())
+        {
+            return Self::player(slot, false);
+        }
         Self::player(id, laika)
     }
 

@@ -37,6 +37,18 @@ use crate::touch::{
 };
 use crate::{BusyFrameCounts, RawAssetPack};
 
+/// A replay of one human against Laika keeps the original two-color look.
+fn replay_is_laika_1v1(rp: &ReplayPlayer) -> bool {
+    let snap = rp.snapshot();
+    snap.tanks().len() == 2
+        && snap.team_of(0).is_none()
+        && snap.team_of(1).is_none()
+        && rp
+            .player_names()
+            .get(1)
+            .is_some_and(|n| n.trim().get(..5).is_some_and(|p| p.eq_ignore_ascii_case("laika")))
+}
+
 // --- Authentic Light-4399 Arcade Palette (`main@2af1767` baseline) ---
 
 const COL_CARD_BG: u32 = 0xFFFFFF;
@@ -3610,6 +3622,12 @@ impl ClientApp {
         painter: &mut dyn Painter,
         viewport: Viewport,
     ) -> BusyFrameCounts {
+        if let Some(rp) = self.replay_player.as_mut() {
+            self.replay_feed.sync(rp.replay(), rp.current_tick());
+            let laika = replay_is_laika_1v1(rp);
+            let palette = crate::assets::author_palette(self.replay_feed.board(), rp.snapshot(), laika);
+            rp.set_seat_palette(palette);
+        }
         let Some(ref rp) = self.replay_player else {
             return self
                 .session
@@ -3633,13 +3651,7 @@ impl ClientApp {
         let names = rp.player_names();
         let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let max_bullets = usize::from(rp.replay().max_bullets.clamp(1, 10));
-        let replay_laika_1v1 = rp.snapshot().tanks().len() == 2
-            && rp.snapshot().team_of(0).is_none()
-            && rp.snapshot().team_of(1).is_none()
-            && names
-                .get(1)
-                .is_some_and(|n| n.trim().get(..5).is_some_and(|p| p.eq_ignore_ascii_case("laika")));
-        self.replay_feed.sync(rp.replay(), rp.current_tick());
+        let replay_laika_1v1 = replay_is_laika_1v1(rp);
         let now_tick = u64::from(rp.current_tick());
         let seat_count = frame.snapshot.tanks().len();
         let keys = rp.recorded_inputs_at_current_tick();

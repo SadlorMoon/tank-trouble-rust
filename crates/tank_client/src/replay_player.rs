@@ -469,6 +469,13 @@ impl ReplayPlayer {
         self.interpolator.current()
     }
 
+    /// Display-only seat colors from the recorded `bot.json` profiles.
+    pub fn set_seat_palette(&mut self, palette: Option<[u8; tank_core::MAX_TANKS]>) {
+        if self.interpolator.current().seat_palette_all() != palette {
+            self.interpolator.set_seat_palette(palette);
+        }
+    }
+
     pub fn is_paused(&self) -> bool {
         self.paused
     }

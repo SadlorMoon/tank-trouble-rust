@@ -377,8 +377,93 @@ impl Team {
         if let Some(team_id) = snapshot.team_of(id) {
             return Self::for_team(team_id);
         }
+        if let Some(index) = snapshot.seat_palette(id) {
+            return Self(usize::from(index));
+        }
         Self::player(id, laika)
     }
+
+    /// The player slot whose default colors are this palette entry (inverse of [`Team::player`]).
+    pub fn default_slot(self) -> Option<usize> {
+        (0..16).find(|&id| Self::player(id, false) == self)
+    }
+}
+
+/// Palette entries an author may ask for. Laika's grey and the shades kept for teams are left out.
+pub const AUTHOR_PALETTE: [u8; 16] = [0, 1, 2, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17];
+
+/// Reads a `bot.json` color: `#RGB` or `#RRGGBB`, the `#` optional.
+pub fn parse_author_color(text: &str) -> Option<u32> {
+    let hex = text.trim();
+    let hex = hex.strip_prefix('#').unwrap_or(hex);
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        6 => u32::from_str_radix(hex, 16).ok(),
+        3 => {
+            let v = u32::from_str_radix(hex, 16).ok()?;
+            let (r, g, b) = ((v >> 8) & 0xF, (v >> 4) & 0xF, v & 0xF);
+            Some(((r * 17) << 16) | ((g * 17) << 8) | (b * 17))
+        }
+        _ => None,
+    }
+}
+
+/// "Redmean" color distance: cheap and close enough to how people see hue differences.
+fn color_distance(a: u32, b: u32) -> u32 {
+    let ch = |c: u32, s: u32| ((c >> s) & 0xFF) as i32;
+    let (r1, g1, b1) = (ch(a, 16), ch(a, 8), ch(a, 0));
+    let (r2, g2, b2) = (ch(b, 16), ch(b, 8), ch(b, 0));
+    let rm = (r1 + r2) / 2;
+    let (dr, dg, db) = (r1 - r2, g1 - g2, b1 - b2);
+    ((((512 + rm) * dr * dr) >> 8) + 4 * dg * dg + (((767 - rm) * db * db) >> 8)) as u32
+}
+
+/// Seat colors chosen by bot authors, for free-for-all games only.
+///
+/// Team games keep team colors, and a game against Laika keeps the original look. Seats with no
+/// usable `bot.json` color keep their usual color and are never moved. Each author seat, in seat
+/// order, takes the free palette entry closest to the color it asked for, so no two seats share a
+/// color. Returns `None` when nobody asked for a color.
+pub fn author_palette(
+    board: &tank_core::DisplayBoard,
+    snapshot: &RenderSnapshot,
+    laika: bool,
+) -> Option<[u8; tank_core::MAX_TANKS]> {
+    let seats = snapshot.tanks().len().min(tank_core::MAX_TANKS);
+    if laika || snapshot.is_team_2v2() || (0..seats).any(|id| snapshot.team_of(id).is_some()) {
+        return None;
+    }
+    let mut wishes = [None; tank_core::MAX_TANKS];
+    for (slot, wish) in wishes.iter_mut().enumerate().take(seats) {
+        *wish = board.profile(slot).and_then(|p| parse_author_color(&p.color));
+    }
+    if wishes.iter().all(Option::is_none) {
+        return None;
+    }
+    let mut out = [0u8; tank_core::MAX_TANKS];
+    let mut taken = [false; COLORS.len()];
+    for (slot, entry) in out.iter_mut().enumerate() {
+        let default = Team::player(slot, false).index();
+        *entry = default as u8;
+        if slot < seats && wishes[slot].is_none() {
+            taken[default] = true;
+        }
+    }
+    for slot in 0..seats {
+        let Some(wish) = wishes[slot] else { continue };
+        let pick = AUTHOR_PALETTE
+            .iter()
+            .copied()
+            .filter(|&i| !taken[usize::from(i)])
+            .min_by_key(|&i| (color_distance(wish, COLORS[usize::from(i)].1), i));
+        if let Some(i) = pick {
+            taken[usize::from(i)] = true;
+            out[slot] = i;
+        }
+    }
+    Some(out)
 }
 
 pub type TeamSprites = [Sprite; COLORS.len()];
@@ -1763,5 +1848,80 @@ mod tests {
         assert_eq!(Team::player_for_snapshot(1, &csnap, true), Team(2));
         assert_eq!(Team::player_for_snapshot(2, &csnap, true), Team(1));
         assert_eq!(Team::player_for_snapshot(3, &csnap, true), Team(18));
+    }
+}
+
+#[cfg(test)]
+mod author_color_tests {
+    use super::*;
+    use crate::render::tank::TankColors;
+    use tank_core::{Battle, BattleSettings, BotProfile, DisplayBoard, DisplayEvent};
+
+    fn snapshot(count: usize, teams: Option<&[u8]>) -> RenderSnapshot {
+        let mut b = Battle::new_random_round(count, BattleSettings::default(), None, 7).unwrap();
+        if let Some(t) = teams {
+            b.set_custom_teams(t).unwrap();
+        }
+        b.snapshot()
+    }
+
+    fn board(colors: &[(u8, &str)]) -> DisplayBoard {
+        let mut board = DisplayBoard::default();
+        for &(slot, color) in colors {
+            let info = BotProfile::new("Bot", "Me", "1", color);
+            board.apply(0, &DisplayEvent::Profile { slot, info });
+        }
+        board
+    }
+
+    #[test]
+    fn reads_short_and_long_hex_with_or_without_hash() {
+        assert_eq!(parse_author_color("#4C769C"), Some(0x4C769C));
+        assert_eq!(parse_author_color("4c769c"), Some(0x4C769C));
+        assert_eq!(parse_author_color(" #458 "), Some(0x445588));
+        assert_eq!(parse_author_color("blue"), None);
+        assert_eq!(parse_author_color("#12345"), None);
+        assert_eq!(parse_author_color("#+12345"), None);
+    }
+
+    #[test]
+    fn authors_get_the_nearest_free_color_and_other_seats_keep_theirs() {
+        // Seat 2 asks for red, which seat 0 (no bot.json) already has; seat 3 asks for teal.
+        let snap = snapshot(4, None);
+        let palette = author_palette(&board(&[(2, "#F00"), (3, "#10B090")]), &snap, false).unwrap();
+        assert_eq!(palette[0], 0, "seat 0 keeps red");
+        assert_eq!(palette[1], 1, "seat 1 keeps green");
+        assert_ne!(palette[2], 0, "red is taken, so seat 2 gets the next closest");
+        assert!(matches!(palette[2], 9..=15), "a red-ish shade, got {}", palette[2]);
+        assert_eq!(palette[3], 10, "teal");
+        let mut used: Vec<u8> = palette[..4].to_vec();
+        used.sort_unstable();
+        used.dedup();
+        assert_eq!(used.len(), 4, "no two seats share a color");
+
+        let mut snap = snap;
+        snap.set_seat_palette(Some(palette));
+        assert_eq!(Team::player_for_snapshot(3, &snap, false), Team(10));
+        assert_eq!(TankColors::player_for_snapshot(3, &snap, false).turret, 0x14B896);
+        assert_eq!(TankColors::player_for_snapshot(0, &snap, false), TankColors::player(0, false));
+    }
+
+    #[test]
+    fn two_authors_wanting_one_color_split_it_by_seat_order() {
+        let snap = snapshot(3, None);
+        let palette = author_palette(&board(&[(1, "#00B8CC"), (2, "#00B8CC")]), &snap, false).unwrap();
+        assert_eq!(palette[1], 6);
+        assert_ne!(palette[2], 6);
+        assert_ne!(palette[2], palette[0]);
+    }
+
+    #[test]
+    fn teams_laika_and_games_without_colors_keep_the_usual_look() {
+        let colors = board(&[(1, "#00B8CC")]);
+        assert_eq!(author_palette(&colors, &snapshot(4, Some(&[0, 0, 1, 1])), false), None);
+        assert_eq!(author_palette(&colors, &snapshot(2, None), true), None);
+        assert_eq!(author_palette(&board(&[(1, "not a color")]), &snapshot(2, None), false), None);
+        let snap = snapshot(4, Some(&[0, 0, 1, 1]));
+        assert_eq!(TankColors::player_for_snapshot(1, &snap, false), TankColors::for_team(0));
     }
 }

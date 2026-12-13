@@ -66,6 +66,9 @@ pub struct RenderSnapshot {
     phase: RoundPhase,
     team_2v2: bool,
     custom_teams: Option<[u8; crate::MAX_TANKS]>,
+    /// 仅供显示：各席外观色板编号（作者在 bot.json 里选的颜色），由客户端写入；
+    /// 不进校验和，不进任何 bot 观测，战斗快照刷新时保留原值。
+    seat_palette: Option<[u8; crate::MAX_TANKS]>,
     dimensions: (u32, u32),
     scale: f64,
     wall_thickness: f64,
@@ -94,6 +97,7 @@ impl RenderSnapshot {
             phase: RoundPhase::Playing,
             team_2v2: false,
             custom_teams: None,
+            seat_palette: None,
             dimensions: maze.dimensions(),
             scale: maze.scale(),
             wall_thickness: maze.wall_thickness(),
@@ -253,6 +257,21 @@ impl RenderSnapshot {
         } else {
             None
         }
+    }
+
+    /// 显示用的席位色板编号；`None` 表示按默认配色。
+    pub fn seat_palette(&self, id: TankId) -> Option<u8> {
+        self.seat_palette.and_then(|p| p.get(id).copied())
+    }
+
+    /// 整张显示用席位色板。
+    pub fn seat_palette_all(&self) -> Option<[u8; crate::MAX_TANKS]> {
+        self.seat_palette
+    }
+
+    /// 写入显示用席位色板（客户端按 bot.json 颜色算好后调用）。不影响判定和校验和。
+    pub fn set_seat_palette(&mut self, palette: Option<[u8; crate::MAX_TANKS]>) {
+        self.seat_palette = palette;
     }
 
     /// 判断 `a` 与 `b` 是否属于同一支队伍（用于团队协作、不抢箱子、防误伤队友等）。

@@ -55,6 +55,13 @@ impl Interpolator {
         }
     }
 
+    /// Stamps the display-only seat colors (from `bot.json`) on both snapshots. Later ticks keep
+    /// them, because each new snapshot is refreshed in place from one already stamped.
+    pub fn set_seat_palette(&mut self, palette: Option<[u8; tank_core::MAX_TANKS]>) {
+        self.prev_snapshot.set_seat_palette(palette);
+        self.curr_snapshot.set_seat_palette(palette);
+    }
+
     pub fn current(&self) -> &RenderSnapshot {
         &self.curr_snapshot
     }
@@ -75,7 +82,9 @@ impl Interpolator {
         if battle.round_number() != self.curr_snapshot.round_number()
             || battle.tick() != self.curr_snapshot.tick()
         {
+            let palette = self.curr_snapshot.seat_palette_all();
             *self = Self::new(battle);
+            self.set_seat_palette(palette);
             return;
         }
         let mut next = self.curr_snapshot.clone();
@@ -127,7 +136,9 @@ impl Interpolator {
         if battle.round_number() != self.curr_snapshot.round_number()
             || self.curr_snapshot.tick().checked_add(1) != Some(battle.tick())
         {
+            let palette = self.curr_snapshot.seat_palette_all();
             *self = Self::new(battle);
+            self.set_seat_palette(palette);
             return;
         }
         self.snapped_tanks = 0;
