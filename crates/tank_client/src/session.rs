@@ -368,7 +368,7 @@ impl GameSession {
         keyboard.set_p2_human_active(true);
 
         let mut spectator_hud = SpectatorHud::new();
-        sync_bot_thoughts(&mut spectator_hud, &bots, &battle);
+        sync_bot_thoughts(&mut spectator_hud, &bots, &battle, &setup.slots);
 
         Self {
             setup,
@@ -429,7 +429,7 @@ impl GameSession {
         self.renderer.forget_camera();
         self.renderer.update_vfx(self.interpolator.current());
         self.spectator_hud.clear();
-        sync_bot_thoughts(&mut self.spectator_hud, &self.bots, &self.battle);
+        sync_bot_thoughts(&mut self.spectator_hud, &self.bots, &self.battle, &self.setup.slots);
         self.sound_cues.push(SoundCue::StopAllLoops);
         self.sound_tracker.reset();
         self.keyboard.reset();
@@ -460,7 +460,7 @@ impl GameSession {
         self.renderer.forget_camera();
         self.renderer.update_vfx(self.interpolator.current());
         self.spectator_hud.clear();
-        sync_bot_thoughts(&mut self.spectator_hud, &self.bots, &self.battle);
+        sync_bot_thoughts(&mut self.spectator_hud, &self.bots, &self.battle, &self.setup.slots);
         self.sound_cues.push(SoundCue::StopAllLoops);
         self.sound_tracker.reset();
         self.keyboard.reset();
@@ -1374,7 +1374,7 @@ impl GameSession {
             &self.setup.player_names,
             laika_1v1,
         );
-        sync_bot_thoughts(&mut self.spectator_hud, &self.bots, &self.battle);
+        sync_bot_thoughts(&mut self.spectator_hud, &self.bots, &self.battle, &self.setup.slots);
         self.sound_tracker.observe_tick(
             Some(self.battle.maze()),
             &prev_snapshot,
@@ -1414,11 +1414,30 @@ fn sanitize_crate_mult(mult: f64) -> f64 {
     }
 }
 
-fn sync_bot_thoughts(hud: &mut SpectatorHud, bots: &[Option<LaikaBot>], battle: &Battle) {
+/// A bot's short state goes to its own side only. With a person at the keyboard,
+/// an opposing bot's thought would tell them what it is about to do; with nobody
+/// playing, the screen is a spectator's and shows everyone.
+fn thought_shown_locally(slots: &[SlotRole], battle: &Battle, slot: usize) -> bool {
+    let mut humans = slots
+        .iter()
+        .enumerate()
+        .filter(|(_, role)| matches!(role, SlotRole::Human(_)))
+        .map(|(i, _)| i)
+        .peekable();
+    if humans.peek().is_none() {
+        return true;
+    }
+    let team = battle.team_of(slot);
+    humans.any(|h| team.is_some() && battle.team_of(h) == team)
+}
+
+fn sync_bot_thoughts(hud: &mut SpectatorHud, bots: &[Option<LaikaBot>], battle: &Battle, slots: &[SlotRole]) {
     let tanks = battle.tanks();
     for slot in 0..tanks.len() {
         let thought = match bots.get(slot).and_then(Option::as_ref) {
-            Some(bot) if tanks[slot].is_alive() => Some(bot.thought().to_owned()),
+            Some(bot) if tanks[slot].is_alive() && thought_shown_locally(slots, battle, slot) => {
+                Some(bot.thought().to_owned())
+            }
             _ => None,
         };
         hud.set_thought(slot, thought);
@@ -1547,6 +1566,26 @@ mod tests {
     use crate::audio::SoundClip;
     use crate::input::KeyCode;
     use tank_core::TtrepReplay;
+
+    #[test]
+    fn a_player_never_sees_the_opposing_bots_thoughts() {
+        let mut s = GameSession::new(4399, None);
+        s.start_match(MatchSetup::from_preset(DuelPreset::VsLaika, false, false, 5, 4399));
+        assert_eq!(s.spectator_hud().thought(1), None, "the human's opponent stays silent");
+
+        s.start_match(MatchSetup::from_preset(DuelPreset::LaikaWatch, false, false, 5, 4399));
+        assert!(s.spectator_hud().thought(0).is_some() && s.spectator_hud().thought(1).is_some(),
+            "with nobody playing the screen is a spectator's");
+
+        let mut setup = MatchSetup::from_preset(DuelPreset::VsLaika, false, false, 5, 4399);
+        setup.slots = vec![SlotRole::Human(0), SlotRole::Laika, SlotRole::Laika, SlotRole::Laika];
+        setup.player_names = Vec::new();
+        setup.teams = vec![Some(0), Some(0), Some(1), Some(1)];
+        s.start_match(setup);
+        let hud = s.spectator_hud();
+        assert!(hud.thought(1).is_some(), "a bot on my team shares its state with me");
+        assert_eq!((hud.thought(2), hud.thought(3)), (None, None));
+    }
 
     #[test]
     fn seed4399_hybrid_aim_same_owner_at_display_logic_and_reacquisition() {
