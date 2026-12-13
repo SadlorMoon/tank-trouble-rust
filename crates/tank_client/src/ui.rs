@@ -2400,6 +2400,10 @@ impl ClientApp {
         viewport: Viewport,
         dt_ms: Option<f64>,
     ) -> BusyFrameCounts {
+        let mut viewport = viewport;
+        if !self.menu_open {
+            viewport.touch_controls = self.touch.control_circles(viewport);
+        }
         self.last_viewport = viewport;
         let dt = dt_ms.filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0);
         if dt > 0.0 {
@@ -3497,7 +3501,7 @@ impl ClientApp {
                 names,
                 human_mask,
                 max_bullets,
-                false,
+                replay_laika_1v1,
             );
             seat_feed::draw_team_chat(painter, viewport, snapshot, &opts, &chat);
 

@@ -127,7 +127,19 @@ pub fn side_layout(viewport: Viewport, snapshot: &RenderSnapshot) -> Option<Side
     let (left_slots, right_slots) = split_sides(snapshot);
     let per_side = left_slots.len().max(right_slots.len()).max(1);
     let cards_top = margin + header_h + gap;
-    let avail = (h - margin - cards_top).max(40.0);
+    let mut cards_bottom = h - margin;
+    // Touch controls over a column push that column's cards up, if they still fit.
+    for (cx, cy, r) in viewport.touch_controls.into_iter().flatten() {
+        let over_column = cx - r < left.right() || cx + r > right.x;
+        if over_column && cy > h * 0.35 {
+            cards_bottom = cards_bottom.min(cy - r - gap);
+        }
+    }
+    let min_card = if compact { 44.0 } else { 72.0 };
+    if cards_bottom - cards_top < per_side as f32 * (min_card + gap) {
+        cards_bottom = h - margin;
+    }
+    let avail = (cards_bottom - cards_top).max(40.0);
     let cap = if compact { panel_w * 0.95 } else { panel_w * 1.05 };
     let card_h = ((avail - gap * (per_side - 1) as f32) / per_side as f32).min(cap).floor();
     let stack_h = card_h * per_side as f32 + gap * (per_side - 1) as f32;
@@ -252,5 +264,23 @@ mod tests {
         }
         assert!(side_layout(vp.classic(), &snap).is_none());
         assert!(side_layout(Viewport::compute(390.0, 844.0, 2.0, 2.0), &snap).is_none());
+    }
+
+    #[test]
+    fn touch_controls_over_a_column_push_cards_up_only_when_they_still_fit() {
+        let mut vp = Viewport::compute(800.0, 360.0, 3.0, 3.0);
+        let snap = battle(2, None);
+        let free = side_layout(vp, &snap).unwrap();
+        // Joystick bottom-left over the left column, fire button over the right column.
+        vp.touch_controls = [Some((60.0, 270.0, 70.0)), Some((740.0, 250.0, 60.0))];
+        let l = side_layout(vp, &snap).unwrap();
+        for c in &l.cards {
+            assert!(c.rect.bottom() <= 190.0 + 0.5, "card {:?} under the controls", c.rect);
+        }
+        assert_eq!(l.arena, free.arena, "the maze does not move");
+        // Eight players cannot fit above the controls: fall back to the full column.
+        let crowded = battle(8, None);
+        let full = side_layout(Viewport::compute(800.0, 360.0, 3.0, 3.0), &crowded).unwrap();
+        assert_eq!(side_layout(vp, &crowded).unwrap().cards, full.cards);
     }
 }

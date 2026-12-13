@@ -501,6 +501,27 @@ impl TouchController {
         self.editor_open || self.pinned_visible || self.active_from_touch
     }
 
+    /// Home positions of the joystick and fire button (css centre and outer radius), or
+    /// `None` when the controls are hidden. The floating joystick origin is ignored so the
+    /// battle layout does not move under the player's thumb.
+    pub fn control_circles(&self, viewport: Viewport) -> [Option<(f32, f32, f32)>; 2] {
+        if !self.is_visible() {
+            return [None, None];
+        }
+        let m = self.cluster_metrics(viewport);
+        let layout = self.active_layout(viewport);
+        let css_w = viewport.css_width.max(200.0);
+        let css_h = viewport.css_height.max(160.0);
+        let safe = self.safe_area;
+        let r = m.joy_base_r;
+        let jx = (css_w * (layout.joy_x_pct / 100.0))
+            .clamp(safe.left + r + 6.0, (css_w - safe.right - r - 6.0).max(safe.left + r + 6.0));
+        let jy = (css_h * (layout.joy_y_pct / 100.0))
+            .clamp(safe.top + r + 6.0, (css_h - safe.bottom - r - 6.0).max(safe.top + r + 6.0));
+        // Labels sit under each control; keep a little room for them.
+        [Some((jx, jy, r + 22.0)), Some((m.fire_center.0, m.fire_center.1, m.fire_r + 22.0))]
+    }
+
     pub fn pinned_visible(&self) -> bool {
         self.pinned_visible
     }

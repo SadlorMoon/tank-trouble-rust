@@ -2765,7 +2765,8 @@ mod presentation_tests {
         let thought = tank_core::DisplayEvent::Thought{slot:1,text:"visible".into(),remaining:50};
         let chat=NetTeamMsg{from:1,tick:0,text:"hello".into()};
         for tick in 1..=60 {
-            let raw=tank_net::encode_tick_display(&TickFrame{tick,inputs:vec![0,0],server_checksum:None},&[],
+            let keys=if tick==60{vec![tank_core::encode_input(TankInput{forward:true,fire:true,..Default::default()}),0]}else{vec![0,0]};
+            let raw=tank_net::encode_tick_display(&TickFrame{tick,inputs:keys,server_checksum:None},&[],
                 if tick==1{std::slice::from_ref(&chat)}else{&[]},None,
                 if tick==1{std::slice::from_ref(&thought)}else{&[]});
             client.on_ws_binary(&raw,40.*tick as f64).unwrap();
@@ -2782,7 +2783,11 @@ mod presentation_tests {
             assert_eq!(player.display_at_current_tick().thought(1,u64::from(t)),(t<26).then_some("visible"));
         }
         assert_eq!(client.recent_team_msgs().len(),1);
+        // Live keys are shown to formal spectators only, never to a player seat.
+        assert_eq!(client.spectator_inputs().len(),2);
+        assert!(client.spectator_inputs()[0].forward && client.spectator_inputs()[0].fire);
         client.role=SeatRole::Human;
+        assert!(client.spectator_inputs().is_empty());
         client.on_ws_binary(&ServerMsg::Welcome{client_id:1,reconnect_token:5,your_slot:Some(0),is_host:false,
             room_id:"view".into(),config:cfg,seats:vec![]}.encode(),2500.).unwrap();
         assert!(client.recent_team_msgs().is_empty());

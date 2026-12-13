@@ -184,6 +184,9 @@ pub struct Viewport {
     /// space between them, without top or bottom strips. `classic()` restores the
     /// original 4399 letterboxed stage with its bottom scoreboard.
     pub side_panels: bool,
+    /// On-screen touch controls (css centre x, centre y, radius). Player cards keep clear
+    /// of any that sit over a side column; empty when no touch controls are shown.
+    pub touch_controls: [Option<(f32, f32, f32)>; 2],
 }
 
 impl Viewport {
@@ -208,6 +211,7 @@ impl Viewport {
             stage_offset_x,
             stage_offset_y,
             side_panels: true,
+            touch_controls: [None, None],
         }
     }
 
