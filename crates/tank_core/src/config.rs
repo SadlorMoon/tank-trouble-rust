@@ -40,16 +40,20 @@ pub struct MazeOptions {
 }
 
 impl MazeOptions {
-    /// The "大迷宫" option. Up to four tanks keep the 10×7 grid; from five tanks on the grid
-    /// grows to 13×9, which roughly doubles the time to the fourth elimination in eight-player
-    /// rounds (docs/八人局地图对比.md).
+    /// The "大迷宫" option. Up to four tanks keep the 10×7 grid; five or six tanks get 15×10
+    /// and seven or eight get 18×12. Both match the 3:2 maze area of the battle screen, so
+    /// the maze fills it on a 1080p screen (docs/八人局地图对比.md).
     pub const fn large_for(tank_count: usize) -> Self {
         let (width, height) = Self::large_dims(tank_count);
         Self { width, height, open_dead_ends: false }
     }
 
     pub const fn large_dims(tank_count: usize) -> (u32, u32) {
-        if tank_count > 4 { (13, 9) } else { (10, 7) }
+        match tank_count {
+            0..=4 => (10, 7),
+            5..=6 => (15, 10),
+            _ => (18, 12),
+        }
     }
 
     /// The same resource envelope for live generation, recordings and correction snapshots.
@@ -203,7 +207,7 @@ mod tests {
             assert_eq!(MazeOptions::large_dims(n), (10, 7));
         }
         for n in 5..=8 {
-            assert_eq!(MazeOptions::large_dims(n), (13, 9));
+            assert_eq!(MazeOptions::large_dims(n), if n <= 6 { (15, 10) } else { (18, 12) });
             let o = MazeOptions::large_for(n);
             assert!(MazeOptions::supported_size(o.width, o.height) && !o.open_dead_ends);
         }

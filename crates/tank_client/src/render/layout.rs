@@ -109,16 +109,29 @@ pub fn side_layout(viewport: Viewport, snapshot: &RenderSnapshot) -> Option<Side
     let compact = h < 560.0 || w < 900.0;
     let margin = if compact { 4.0 } else { 10.0 };
     let gap = if compact { 4.0 } else { 8.0 };
+    // Narrow columns for upright (portrait-shaped) pictures, so the maze gets the width.
     let panel_w = if compact {
-        (w * 0.135).clamp(84.0, 150.0)
+        (w * 0.105).clamp(72.0, 118.0)
     } else {
-        (w * 0.15).clamp(170.0, 320.0)
+        (h * 0.135).clamp(124.0, 200.0).min(w * 0.12)
     };
-    let arena_w = w - 2.0 * (margin + panel_w + gap);
+    let mut panel_w = panel_w;
+    let mut arena_w = w - 2.0 * (margin + panel_w + gap);
     if arena_w < 200.0 || h < 200.0 {
         return None;
     }
-    let header_h = if compact { 28.0 } else { (h * 0.05).clamp(44.0, 64.0) };
+    // Width the maze cannot use (it is height-bound) goes to the cards instead of empty
+    // bands beside the maze. The maze keeps its size.
+    let (fw, fh, _) = maze_footprint(snapshot);
+    let maze_w = (h - 2.0 * margin) * fw / fh.max(1.0);
+    let spare = ((arena_w - maze_w) * 0.5).floor();
+    if spare > 1.0 {
+        let max_panel = if compact { w * 0.17 } else { (w * 0.16).min(h * 0.22) };
+        let grow = spare.min((max_panel - panel_w).max(0.0));
+        panel_w += grow;
+        arena_w -= 2.0 * grow;
+    }
+    let header_h = if compact { 28.0 } else { (h * 0.06).clamp(46.0, 72.0) };
     let col_h = h - 2.0 * margin;
     let left = CssRect::new(margin, margin, panel_w, col_h);
     let right = CssRect::new(w - margin - panel_w, margin, panel_w, col_h);
@@ -140,7 +153,9 @@ pub fn side_layout(viewport: Viewport, snapshot: &RenderSnapshot) -> Option<Side
         cards_bottom = h - margin;
     }
     let avail = (cards_bottom - cards_top).max(40.0);
-    let cap = if compact { panel_w * 0.95 } else { panel_w * 1.05 };
+    // A card is about one upright picture plus a few text rows; fewer players get
+    // taller pictures, never wider columns.
+    let cap = if compact { panel_w * 1.15 } else { panel_w * 2.1 };
     let card_h = ((avail - gap * (per_side - 1) as f32) / per_side as f32).min(cap).floor();
     let stack_h = card_h * per_side as f32 + gap * (per_side - 1) as f32;
     let y0 = (cards_top + ((avail - stack_h) * 0.5).max(0.0)).floor();
@@ -264,6 +279,25 @@ mod tests {
         }
         assert!(side_layout(vp.classic(), &snap).is_none());
         assert!(side_layout(Viewport::compute(390.0, 844.0, 2.0, 2.0), &snap).is_none());
+    }
+
+    #[test]
+    fn narrow_upright_cards_leave_most_of_a_1080p_screen_to_the_maze() {
+        let vp = Viewport::compute(1920.0, 1080.0, 1.0, 1.0);
+        let mut b = Battle::new_random_round(8, BattleSettings::default(), Some(tank_core::MazeOptions::large_for(8)), 7).unwrap();
+        b.set_custom_teams(&[0, 0, 1, 1, 2, 2, 3, 3]).unwrap();
+        let l = side_layout(vp, &b.snapshot()).unwrap();
+        assert!(l.arena.w >= 1560.0, "maze area {:?}", l.arena);
+        for c in &l.cards {
+            assert!(c.rect.w <= 180.0 && c.rect.h > c.rect.w * 1.4, "upright card {:?}", c.rect);
+        }
+        // A height-bound maze hands its spare width to the cards; the maze keeps its size.
+        let duel = Battle::new_random_round(2, BattleSettings::default(), Some(tank_core::MazeOptions::large_for(2)), 7).unwrap().snapshot();
+        let d = side_layout(vp, &duel).unwrap();
+        let (fw, fh, _) = maze_footprint(&duel);
+        let k = (d.arena.w / fw).min(d.arena.h / fh);
+        assert!((d.arena.h / fh - k).abs() < 1e-3, "still height-bound");
+        assert!(d.arena.w - fw * k < 4.0, "no empty bands beside the maze");
     }
 
     #[test]

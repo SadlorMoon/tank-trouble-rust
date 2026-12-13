@@ -1843,7 +1843,7 @@ mod tests {
         };
         session.start_match(setup_6p_ffa);
         assert_eq!(session.battle().tanks().len(), 6);
-        assert_eq!(session.battle().maze().dimensions(), (13, 9), "5+ tanks use the 13×9 large maze");
+        assert_eq!(session.battle().maze().dimensions(), (15, 10), "5-6 tanks use the 15×10 large maze");
         assert!(session.battle().custom_teams().is_none());
         for id in 0..6 {
             assert_eq!(

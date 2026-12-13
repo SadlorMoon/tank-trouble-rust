@@ -3380,7 +3380,7 @@ mod mode_tests {
                     let label = format!("{mode:?} large={large_maze} teams={teams:?} flag={team_2v2}");
                     assert_eq!(active.fixed_maze.is_some(), large_maze, "{label}");
                     if large_maze {
-                        let want = if count > 4 { (13, 9) } else { (10, 7) };
+                        let want = MazeOptions::large_dims(count);
                         assert_eq!(active.battle.maze().dimensions(), want, "{label}");
                     }
                     for other in [local.battle(), net.battle().unwrap()] {

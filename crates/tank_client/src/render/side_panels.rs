@@ -103,7 +103,7 @@ fn draw_round_header(
     let r = layout.left_header;
     let line1 = format!("第 {} 局 · {}", snapshot.round_number(), format_phase(snapshot, options));
     let tanks = snapshot.tanks();
-    let line2 = if snapshot.team_of(0).is_some() {
+    let parts: Vec<String> = if snapshot.team_of(0).is_some() {
         let mut ids: Vec<u8> = tanks.iter().filter_map(|t| snapshot.team_of(t.id)).collect();
         ids.sort_unstable();
         ids.dedup();
@@ -117,12 +117,13 @@ fn draw_round_header(
                     .unwrap_or(0);
                 format!("{} {score}", team_name(tid))
             })
-            .collect::<Vec<_>>()
-            .join(" · ")
+            .collect()
     } else {
         let alive = tanks.iter().filter(|t| t.alive).count();
-        if tanks.len() == 2 { format!("1 对 1 · 剩 {alive} 人") } else { format!("{}人混战 · 剩 {alive} 人", tanks.len()) }
+        let kind = if tanks.len() == 2 { "1 对 1".to_owned() } else { format!("{}人混战", tanks.len()) };
+        vec![kind, format!("剩 {alive} 人")]
     };
+    let line2 = parts.join(" · ");
     if layout.compact {
         draw_text_left_fit(painter, r.x + 4.0, r.w - 8.0, r.y + 12.0, 11.0, true, &line1, Rgba::rgb(TRACK));
         draw_text_left_fit(painter, r.x + 4.0, r.w - 8.0, r.y + 25.0, 9.5, false, &line2, Rgba::rgb(MUTED));
@@ -130,7 +131,18 @@ fn draw_round_header(
         let big = (r.h * 0.38).clamp(16.0, 24.0);
         let small = (r.h * 0.28).clamp(12.0, 17.0);
         draw_text_left_fit(painter, r.x + 2.0, r.w - 4.0, r.y + big + 2.0, big, true, &line1, Rgba::rgb(TRACK));
-        draw_text_left_fit(painter, r.x + 2.0, r.w - 4.0, r.y + big + small + 9.0, small, false, &line2, Rgba::rgb(MUTED));
+        // A narrow column splits the totals over two lines rather than shrinking them.
+        let fits = painter.measure_text(&line2, small, false) <= r.w - 4.0;
+        if fits || parts.len() < 2 {
+            draw_text_left_fit(painter, r.x + 2.0, r.w - 4.0, r.y + big + small + 9.0, small, false, &line2, Rgba::rgb(MUTED));
+        } else {
+            let half = parts.len().div_ceil(2);
+            let small = small * 0.9;
+            for (i, chunk) in parts.chunks(half).enumerate() {
+                let y = r.y + big + small + 8.0 + i as f32 * (small + 3.0);
+                draw_text_left_fit(painter, r.x + 2.0, r.w - 4.0, y, small, false, &chunk.join(" · "), Rgba::rgb(MUTED));
+            }
+        }
     }
 }
 
@@ -224,7 +236,7 @@ fn draw_card(
     let strip_x = if card.right_side { r.right() - strip } else { r.x };
     painter.fill_rect(strip_x, r.y + radius * 0.5, strip, r.h - radius, Rgba::rgb(accent).with_alpha(if alive { 255 } else { 110 }));
 
-    let pad = if compact { 5.0 } else { 9.0 };
+    let pad = if compact { 5.0 } else { (r.w * 0.06).clamp(6.0, 9.0) };
     let inner_x = if card.right_side { r.x + pad } else { r.x + strip + pad };
     let inner_w = r.w - strip - 2.0 * pad;
     let name = options.resolve_name_cow(tank.id, tanks.len());
@@ -239,25 +251,34 @@ fn draw_card(
         draw_text_left_fit(painter, inner_x, inner_w, r.y + pad + name_size, name_size, true, &name, Rgba::rgb(name_color));
         let ammo_h = 14.0;
         let top = r.y + pad + name_size + 4.0;
-        let p = (r.bottom() - pad - ammo_h - top).min(inner_w * 0.55).max(12.0);
-        draw_portrait(painter, CssRect::new(inner_x, top, p, p), tank.id, accent, alive, laika, snapshot, skin, base, card.right_side);
-        let score_size = (p * 0.62).clamp(14.0, 26.0);
-        painter.draw_text(&score, inner_x + inner_w, top + p * 0.5 + score_size * 0.36, text(score_size, true, if alive { accent } else { MUTED }, TextAlign::Right));
+        // Upright picture: three wide, four high.
+        let ph = (r.bottom() - pad - ammo_h - top).clamp(12.0, inner_w * 0.75);
+        let p = (ph * 0.75).min(inner_w * 0.56);
+        let (px, sx, salign) = if card.right_side {
+            (inner_x + inner_w - p, inner_x, TextAlign::Left)
+        } else {
+            (inner_x, inner_x + inner_w, TextAlign::Right)
+        };
+        draw_portrait(painter, CssRect::new(px, top, p, ph), tank.id, accent, alive, laika, snapshot, skin, base, card.right_side);
+        let score_size = (ph * 0.5).clamp(14.0, 24.0);
+        painter.draw_text(&score, sx, top + ph * 0.5 + score_size * 0.36, text(score_size, true, if alive { accent } else { MUTED }, salign));
         draw_ammo_row(painter, alive, tank.weapon, tank.live_bullets, tank.mines_left, equipment,
             max_bullets, accent, inner_x + inner_w * 0.5, inner_w, r.bottom() - pad - 1.0, 1.9, 5.0, 8.0, true);
-        let portrait = CssRect::new(inner_x, top, p, p);
-        draw_extras(painter, portrait, extra(options, card.slot), alive, accent, card.right_side, 8.5);
+        let portrait = CssRect::new(px, top, p, ph);
+        // The picture is narrow here, so a message runs across the card, over the ammo row.
+        let bubble = CssRect::new(inner_x, top, inner_w, r.bottom() - pad + 2.0 - top);
+        draw_extras(painter, portrait, bubble, extra(options, card.slot), alive, accent, card.right_side, 8.5);
         if !alive {
-            draw_out_tag(painter, inner_x + 1.0, top + 1.0, 8.5);
+            draw_out_tag(painter, px + 1.0, top + 1.0, 8.5);
         }
         return;
     }
 
-    // Tall card: portrait across the top, then name and score, then ammo and status.
+    // Tall card: upright portrait across the top, then name and score, then ammo and status.
     let tall = r.h > r.w * 0.78;
-    let name_size = (r.w * 0.068).clamp(13.0, 21.0);
-    let score_size = (r.w * 0.11).clamp(20.0, 34.0);
-    let ammo_font = (r.w * 0.05).clamp(10.5, 16.0);
+    let name_size = (r.w * 0.11).clamp(13.0, 19.0);
+    let score_size = (r.w * 0.15).clamp(20.0, 30.0);
+    let ammo_font = (r.w * 0.08).clamp(10.5, 14.0);
     let status_h = ammo_font + 10.0;
     let mut status_line: Option<String> = None;
     if laika {
@@ -270,7 +291,7 @@ fn draw_card(
     }
     if tall {
         let rows_h = score_size + 8.0 + status_h + if status_line.is_some() { ammo_font + 6.0 } else { 0.0 };
-        let p_h = (r.h - 2.0 * pad - rows_h).max(24.0);
+        let p_h = (r.h - 2.0 * pad - rows_h).clamp(24.0, inner_w * 2.2);
         let portrait = CssRect::new(inner_x, r.y + pad, inner_w, p_h);
         draw_portrait(painter, portrait, tank.id, accent, alive, laika, snapshot, skin, base, card.right_side);
         let row_y = portrait.bottom() + score_size + 4.0;
@@ -279,13 +300,13 @@ fn draw_card(
         painter.draw_text(&score, inner_x + inner_w, row_y, text(score_size, true, if alive { accent } else { MUTED }, TextAlign::Right));
         let ammo_y = row_y + status_h;
         draw_ammo_row(painter, alive, tank.weapon, tank.live_bullets, tank.mines_left, equipment,
-            max_bullets, accent, inner_x + inner_w * 0.5, inner_w, ammo_y, 3.2, 8.6, ammo_font, false);
+            max_bullets, accent, inner_x + inner_w * 0.5, inner_w, ammo_y, 3.2, 8.6, ammo_font, inner_w < 130.0);
         if let Some(line) = status_line {
             draw_text_left_fit(painter, inner_x, inner_w, ammo_y + ammo_font + 6.0, ammo_font, false, &line, Rgba::rgb(MUTED));
         }
-        draw_extras(painter, portrait, extra(options, card.slot), alive, accent, card.right_side, (r.w * 0.052).clamp(11.0, 16.0));
+        draw_extras(painter, portrait, portrait, extra(options, card.slot), alive, accent, card.right_side, (r.w * 0.085).clamp(11.0, 15.0));
         if !alive {
-            draw_out_tag(painter, portrait.x + 4.0, portrait.y + 4.0, (r.w * 0.05).clamp(11.0, 16.0));
+            draw_out_tag(painter, portrait.x + 4.0, portrait.y + 4.0, (r.w * 0.08).clamp(11.0, 15.0));
         }
     } else {
         // Wide card: portrait on the inner side, details beside it.
@@ -303,7 +324,7 @@ fn draw_card(
         painter.draw_text(&score, dx, top + name_size + score_size + 2.0, text(score_size, true, if alive { accent } else { MUTED }, TextAlign::Left));
         draw_ammo_row(painter, alive, tank.weapon, tank.live_bullets, tank.mines_left, equipment,
             max_bullets, accent, dx + dw * 0.5, dw, r.bottom() - pad - 2.0, 2.3, 6.2, ammo_font, dw < 130.0);
-        draw_extras(painter, portrait, extra(options, card.slot), alive, accent, card.right_side, (p * 0.12).clamp(9.5, 14.0));
+        draw_extras(painter, portrait, portrait, extra(options, card.slot), alive, accent, card.right_side, (p * 0.12).clamp(9.5, 14.0));
         if !alive {
             draw_out_tag(painter, portrait.x + 3.0, portrait.y + 3.0, 11.0);
         }
@@ -315,6 +336,7 @@ fn draw_card(
 fn draw_extras(
     painter: &mut dyn Painter,
     portrait: CssRect,
+    bubble_area: CssRect,
     extra: Option<&SeatExtra>,
     alive: bool,
     accent: u32,
@@ -323,23 +345,30 @@ fn draw_extras(
 ) {
     let Some(x) = extra else { return };
     if let (Some(keys), true) = (x.keys, alive) {
-        let k = (portrait.w.min(portrait.h * 1.6) * 0.095).clamp(7.0, 20.0);
+        let k = (portrait.w.min(portrait.h * 1.6) * 0.125).clamp(7.0, 20.0);
         let cluster_w = 3.0 * k + 2.0 * k * 0.18 + k * 0.4 + k * 1.5;
         let gap = (k * 0.35).max(2.0);
         let x0 = if right_side { portrait.x + gap } else { portrait.right() - gap - cluster_w };
         draw_keys(painter, x0, portrait.y + gap, k, keys, accent);
     }
     if let Some(say) = x.say.as_deref().filter(|s| !s.is_empty()) {
-        let h = font * 1.75;
+        let portrait = bubble_area;
         let inset = (font * 0.35).max(2.0);
         let bx = portrait.x + inset;
         let bw = (portrait.w - 2.0 * inset).max(8.0);
-        let by = portrait.bottom() - inset - h;
-        painter.fill_rounded_rect(bx, by, bw, h, h * 0.32, Rgba::rgb(0xFFFFFF).with_alpha(if alive { 238 } else { 200 }));
-        painter.stroke_rounded_rect(bx + 0.5, by + 0.5, bw - 1.0, h - 1.0, h * 0.32, Rgba::rgb(accent).with_alpha(200), StrokeStyle::solid(1.0));
         let pad = font * 0.45;
-        let shown = ellipsize(painter, say, bw - 2.0 * pad, font);
-        painter.draw_text(&shown, bx + pad, by + h * 0.5 + font * 0.36, text(font, false, TRACK, TextAlign::Left));
+        // Upright portraits are narrow: let a message take a second line when there is room.
+        let max_lines = if portrait.h > portrait.w * 0.9 { 2 } else { 1 };
+        let lines = wrap_lines(painter, say, bw - 2.0 * pad, font, max_lines);
+        let line_h = font * 1.3;
+        let h = font * 0.45 + line_h * lines.len() as f32;
+        let by = portrait.bottom() - inset - h;
+        painter.fill_rounded_rect(bx, by, bw, h, (font * 0.55).min(h * 0.32), Rgba::rgb(0xFFFFFF).with_alpha(if alive { 238 } else { 200 }));
+        painter.stroke_rounded_rect(bx + 0.5, by + 0.5, bw - 1.0, h - 1.0, (font * 0.55).min(h * 0.32), Rgba::rgb(accent).with_alpha(200), StrokeStyle::solid(1.0));
+        for (i, line) in lines.iter().enumerate() {
+            let base = by + font * 0.225 + line_h * (i as f32 + 0.5) + font * 0.36;
+            painter.draw_text(line, bx + pad, base, text(font, false, TRACK, TextAlign::Left));
+        }
     }
 }
 
@@ -374,6 +403,34 @@ fn draw_keys(painter: &mut dyn Painter, x: f32, y: f32, k: f32, keys: TankInput,
     key(painter, fx, fy, fw, keys.fire);
     let fs = k * 0.62;
     painter.draw_text("火", fx + fw * 0.5, fy + k * 0.5 + fs * 0.36, text(fs, true, if keys.fire { 0xFFFFFF } else { MUTED }, TextAlign::Center));
+}
+
+/// Breaks `s` into at most `max_lines` lines of `max_w`; the last line ends in "…" if cut.
+fn wrap_lines(painter: &mut dyn Painter, s: &str, max_w: f32, size: f32, max_lines: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut rest: &str = s;
+    while lines.len() + 1 < max_lines && !rest.is_empty() {
+        if painter.measure_text(rest, size, false) <= max_w {
+            break;
+        }
+        let mut end = 0;
+        for (i, ch) in rest.char_indices() {
+            let next = i + ch.len_utf8();
+            if painter.measure_text(&rest[..next], size, false) > max_w {
+                break;
+            }
+            end = next;
+        }
+        if end == 0 {
+            break;
+        }
+        lines.push(rest[..end].to_owned());
+        rest = rest[end..].trim_start();
+    }
+    if !rest.is_empty() || lines.is_empty() {
+        lines.push(ellipsize(painter, rest, max_w, size));
+    }
+    lines
 }
 
 /// Cuts `s` to fit `max_w` at `size`, ending in "…" when it had to cut.

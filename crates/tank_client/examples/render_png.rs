@@ -21,6 +21,7 @@
 //!   --height <u32>     Backing image height in pixels (default: 960)
 //!   --ticks <u32>      Additional 25 Hz ticks to advance (default: 60)
 //!   --alpha <f32>      Sub-tick interpolation alpha in 0.0..=1.0 (default: 0.5)
+//!   --dpr <f32>        Device pixel ratio; the CSS size is width/dpr × height/dpr (default: 1)
 //!   --skin-dir <path>  Override skin directory (default: auto-detect local_assets/skins/4399_original)
 //!   --no-skin          Disable PNG skin pack to inspect pure vector fallback rendering
 
@@ -169,11 +170,12 @@ struct CliArgs {
     skin_dir: Option<PathBuf>,
     no_skin: bool,
     replay: Option<PathBuf>,
+    dpr: f32,
 }
 
 fn print_usage() {
     eprintln!(
-        "Usage: render_png [--scene <busy|menu|multi_8p|settings|replay_bar|touch_mobile|duel|victory>] [--vfx-strip <death_ray|shield|toro|rc_laser|explosions>] [--out <path>] [--width <u32>] [--height <u32>] [--ticks <u32>] [--alpha <f32>] [--skin-dir <path>] [--no-skin] [--scene replay_file --replay <file.ttrep>]"
+        "Usage: render_png [--scene <busy|menu|multi_8p|settings|replay_bar|touch_mobile|duel|victory>] [--vfx-strip <death_ray|shield|toro|rc_laser|explosions>] [--out <path>] [--width <u32>] [--height <u32>] [--ticks <u32>] [--alpha <f32>] [--skin-dir <path>] [--no-skin] [--dpr <f32>] [--scene replay_file --replay <file.ttrep>]"
     );
 }
 
@@ -189,6 +191,7 @@ fn parse_cli_args() -> Result<CliArgs, String> {
     let mut skin_dir = None;
     let mut no_skin = false;
     let mut replay = None;
+    let mut dpr = 1.0_f32;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -258,6 +261,13 @@ fn parse_cli_args() -> Result<CliArgs, String> {
                 let val = args.next().ok_or("--replay requires a .ttrep path")?;
                 replay = Some(PathBuf::from(val));
             }
+            "--dpr" => {
+                let val = args.next().ok_or("--dpr requires an f32 value")?;
+                dpr = val
+                    .parse::<f32>()
+                    .map_err(|_| format!("invalid --dpr: {val}"))?
+                    .clamp(0.5, 4.0);
+            }
             "--no-skin" => {
                 no_skin = true;
             }
@@ -291,6 +301,7 @@ fn parse_cli_args() -> Result<CliArgs, String> {
         skin_dir,
         no_skin,
         replay,
+        dpr,
     })
 }
 
@@ -2253,7 +2264,7 @@ fn main() -> Result<(), String> {
         None
     };
 
-    let viewport = Viewport::from_backing_pixels(args.width, args.height);
+    let viewport = Viewport::compute(args.width as f32 / args.dpr, args.height as f32 / args.dpr, args.dpr, args.dpr);
     let mut painter = TinySkiaPainter::new(args.width, args.height);
 
     let (label_name, final_tick, counts) = if let Some(strip) = args.vfx_strip {

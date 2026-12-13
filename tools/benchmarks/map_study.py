@@ -23,7 +23,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import configure_utf8_stdio, repo_root, resolve_arena_cmd, work_dir  # noqa: E402
 
-SIZES = ["10x7", "12x7", "12x8", "14x8", "13x9", "14x9", "16x9"]
+SIZES = ["10x7", "13x9", "15x10", "16x10", "16x11", "18x10", "18x11", "18x12", "20x11"]
 FORMS = {"ffa": None, "2x4": "0,0,1,1,2,2,3,3", "4v4": "0,0,0,0,1,1,1,1"}
 MODES = ["classic", "brawl"]
 
