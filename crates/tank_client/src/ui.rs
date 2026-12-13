@@ -8936,6 +8936,7 @@ mod tests {
             inputs: vec![0b0_0001; 80],
             initial_state: None,
             tick_actions: Vec::new(),
+            portraits: Vec::new(),
         };
         let bytes = rep.encode().expect("encode ttrep");
 

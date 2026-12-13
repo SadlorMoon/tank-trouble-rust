@@ -152,6 +152,11 @@ impl fmt::Display for TtrepError {
 
 impl std::error::Error for TtrepError {}
 
+/// Largest single portrait kept in a replay.
+pub const MAX_REPLAY_PORTRAIT_BYTES: usize = 64 * 1024;
+const PORTRAIT_SECTION_MAGIC: [u8; 4] = *b"PORT";
+
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TtrepReplay {
     pub seed: u64,
@@ -170,6 +175,9 @@ pub struct TtrepReplay {
     pub initial_state: Option<Vec<u8>>,
     /// Sparse per-tick non-keyboard actions (mouse aim, brawl extra crates, sandbox actions) in `.ttrep` v2.
     pub tick_actions: Vec<ReplayTickAction>,
+    /// Side-card pictures by seat, as the players set them (still or animated file bytes,
+    /// never decoded here). Stored after the actions as a `PORT` section, v2 only.
+    pub portraits: Vec<(u8, Vec<u8>)>,
 }
 
 /// Stable counting index. Construction is O(T+A), lookup is O(1), even for old
@@ -417,7 +425,15 @@ impl TtrepReplay {
             return Err(TtrepError::LimitExceeded("inputs_length_mismatch"));
         }
 
-        let is_v2 = self.initial_state.is_some() || !self.tick_actions.is_empty();
+        let is_v2 = self.initial_state.is_some() || !self.tick_actions.is_empty() || !self.portraits.is_empty();
+        let mut seen = [false; MAX_TANKS];
+        for (slot, bytes) in &self.portraits {
+            let i = usize::from(*slot);
+            if i >= usize::from(self.tank_count) || seen[i] || bytes.is_empty() || bytes.len() > MAX_REPLAY_PORTRAIT_BYTES {
+                return Err(TtrepError::LimitExceeded("portraits"));
+            }
+            seen[i] = true;
+        }
         if let Some(st) = &self.initial_state {
             if st.len() > MAX_INITIAL_STATE_BYTES {
                 return Err(TtrepError::LimitExceeded("initial_state"));
@@ -530,6 +546,15 @@ impl TtrepReplay {
                         buf.extend_from_slice(&(raw.len() as u16).to_le_bytes());
                         buf.extend_from_slice(raw);
                     }
+                }
+            }
+            if !self.portraits.is_empty() {
+                buf.extend_from_slice(&PORTRAIT_SECTION_MAGIC);
+                buf.push(self.portraits.len() as u8);
+                for (slot, bytes) in &self.portraits {
+                    buf.push(*slot);
+                    buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                    buf.extend_from_slice(bytes);
                 }
             }
         }
@@ -667,6 +692,27 @@ impl TtrepReplay {
         } else {
             (None, Vec::new())
         };
+        let mut portraits = Vec::new();
+        if version == TTREP_VERSION_V2 && r.remaining() > 0 {
+            if r.exact::<4>()? != PORTRAIT_SECTION_MAGIC {
+                return Err(TtrepError::InvalidFlag("portrait section", 0));
+            }
+            let count = r.u8()?;
+            if count == 0 || count > tank_count {
+                return Err(TtrepError::LimitExceeded("portraits"));
+            }
+            let mut seen = [false; MAX_TANKS];
+            for _ in 0..count {
+                let slot = r.u8()?;
+                let len = r.u32()? as usize;
+                let i = usize::from(slot);
+                if slot >= tank_count || seen[i] || len == 0 || len > MAX_REPLAY_PORTRAIT_BYTES {
+                    return Err(TtrepError::LimitExceeded("portraits"));
+                }
+                seen[i] = true;
+                portraits.push((slot, r.slice(len)?.to_vec()));
+            }
+        }
         if r.remaining() != 0 {
             return Err(TtrepError::TrailingBytes(r.remaining()));
         }
@@ -683,6 +729,7 @@ impl TtrepReplay {
             inputs,
             initial_state,
             tick_actions,
+            portraits,
         })
     }
 
@@ -919,6 +966,7 @@ impl RoundRecorder {
             inputs: self.inputs.clone(),
             initial_state: Some(self.initial_state.clone()),
             tick_actions: self.tick_actions.clone(),
+            portraits: Vec::new(),
         })
     }
 }
@@ -1021,6 +1069,44 @@ mod tests {
     }
 
     #[test]
+    fn portraits_ride_along_after_the_actions_and_are_checked() {
+        let base = TtrepReplay {
+            seed: 7,
+            tank_count: 3,
+            fixed_maze: None,
+            max_bullets: 5,
+            use_smooth_collision: true,
+            crate_max: 3,
+            crate_interval_mult: 1.0,
+            names: vec!["a".into(), "b".into(), "c".into()],
+            total_ticks: 1,
+            inputs: vec![0, 1, 2],
+            initial_state: None,
+            tick_actions: Vec::new(),
+            portraits: vec![(2, vec![0xFF, 0xD8, 0xFF, 1]), (0, b"TTAP-like".to_vec())],
+        };
+        let bytes = base.encode().unwrap();
+        assert_eq!(bytes[4], TTREP_VERSION_V2, "pictures need the v2 layout");
+        assert_eq!(TtrepReplay::decode(&bytes).unwrap(), base);
+        // Without pictures nothing is appended.
+        let plain = TtrepReplay { portraits: Vec::new(), ..base.clone() };
+        assert_eq!(TtrepReplay::decode(&plain.encode().unwrap()).unwrap(), plain);
+        // A seat outside the game, a repeated seat or an oversized picture is refused.
+        for bad in [
+            vec![(3, vec![1])],
+            vec![(1, vec![1]), (1, vec![2])],
+            vec![(1, vec![0; MAX_REPLAY_PORTRAIT_BYTES + 1])],
+            vec![(1, Vec::new())],
+        ] {
+            assert!(TtrepReplay { portraits: bad, ..base.clone() }.encode().is_err());
+        }
+        let mut tampered = bytes.clone();
+        tampered.push(0);
+        assert!(TtrepReplay::decode(&tampered).is_err());
+        assert!(TtrepReplay::decode(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    #[test]
     fn ttrep_truncates_long_chinese_names_on_utf8_char_boundary() {
         let long_zh = "坦克动荡纯正版".repeat(12); // > 128 UTF-8 bytes
         let replay = TtrepReplay {
@@ -1036,6 +1122,7 @@ mod tests {
             inputs: vec![1, 2, 3, 4],
             initial_state: None,
             tick_actions: Vec::new(),
+            portraits: Vec::new(),
         };
         let encoded = replay.encode().expect("encode ttrep with long Chinese name");
         let decoded = TtrepReplay::decode(&encoded).expect("decode must not fail UTF-8");

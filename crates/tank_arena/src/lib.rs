@@ -12,7 +12,7 @@ pub mod runner;
 pub mod subprocess_bot;
 pub use tank_core::replay as ttrep;
 
-pub use connect::{normalize_ws_url, run_connect, ConnectConfig, ConnectReport};
+pub use connect::{normalize_ws_url, read_portrait_file, run_connect, ConnectConfig, ConnectReport};
 pub use protocol::{
     build_tick_observation, build_tick_observation_with_team_msgs, build_visible_events,
     parse_equipment, parse_weapon, phase_to_str, weapon_to_str, BotAction, BulletObs, CrateObs,

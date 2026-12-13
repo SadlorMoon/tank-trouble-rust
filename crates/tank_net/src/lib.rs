@@ -198,22 +198,118 @@ pub enum ClientMsg {
     Ping {
         client_time_ms: u64,
     },
-    /// The sender's own portrait (JPEG, PNG or WebP, at most [`MAX_PORTRAIT_BYTES`]);
-    /// empty clears it. Sending it, even empty, also tells the server that this client
-    /// understands [`ServerMsg::Portrait`], so older clients never receive one.
+    /// The sender's own portrait (JPEG, PNG, WebP or an animated [`PORTRAIT_ANIM_MAGIC`]
+    /// sheet, at most [`MAX_PORTRAIT_BYTES`]); empty clears it. Sending it, even empty, also
+    /// tells the server that this client understands [`ServerMsg::Portrait`], so older
+    /// clients never receive one. A bridged bot may send it for its own seat.
     SetPortrait {
+        bytes: Vec<u8>,
+    },
+    /// The portrait of another seat: the host may set one for a server bot's seat. Same
+    /// picture rules as [`ClientMsg::SetPortrait`]; empty clears it.
+    SetSeatPortrait {
+        slot: u8,
         bytes: Vec<u8>,
     },
 }
 
-/// Largest portrait picture accepted on the wire.
-pub const MAX_PORTRAIT_BYTES: usize = 32 * 1024;
+/// Largest portrait accepted on the wire, still or animated. It stays under the room
+/// server's 64 KiB WebSocket message limit with room for the message header.
+pub const MAX_PORTRAIT_BYTES: usize = 60 * 1024;
+/// Largest still picture; the web shell compresses to 30 KiB, a little slack is kept.
+pub const MAX_STILL_PORTRAIT_BYTES: usize = 32 * 1024;
+/// First bytes of an animated portrait: a header then one picture holding every frame,
+/// stacked top to bottom.
+pub const PORTRAIT_ANIM_MAGIC: &[u8; 4] = b"TTAP";
+/// Most frames in an animated portrait.
+pub const MAX_PORTRAIT_FRAMES: usize = 12;
+/// Shortest and longest time one frame stays on screen.
+pub const PORTRAIT_FRAME_MS: std::ops::RangeInclusive<u16> = 40..=2000;
 
-/// Whether `bytes` starts like a JPEG, PNG or WebP file.
-pub fn looks_like_portrait_image(bytes: &[u8]) -> bool {
+/// An animated portrait: frame size, how long each frame shows, and the picture that
+/// holds all frames stacked vertically (frame `i` starts at row `i * frame_h`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnimatedPortrait<'a> {
+    pub frame_w: u16,
+    pub frame_h: u16,
+    pub delays_ms: Vec<u16>,
+    /// Where the stacked picture starts inside the whole file.
+    pub image_offset: usize,
+    pub image: &'a [u8],
+}
+
+fn looks_like_still_image(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0xFF, 0xD8, 0xFF])
         || bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
         || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+}
+
+/// Reads an animated portrait's header. Layout: `TTAP`, version 1, frame count
+/// (2..=[`MAX_PORTRAIT_FRAMES`]), frame width and height (u16 LE, 1..=512), one u16 LE
+/// delay in milliseconds per frame (within [`PORTRAIT_FRAME_MS`]), then a JPEG, PNG or
+/// WebP picture.
+pub fn parse_animated_portrait(bytes: &[u8]) -> Option<AnimatedPortrait<'_>> {
+    let rest = bytes.strip_prefix(PORTRAIT_ANIM_MAGIC.as_slice())?;
+    let (&version, rest) = rest.split_first()?;
+    let (&frames, rest) = rest.split_first()?;
+    if version != 1 || !(2..=MAX_PORTRAIT_FRAMES).contains(&usize::from(frames)) || rest.len() < 4 {
+        return None;
+    }
+    let frame_w = u16::from_le_bytes([rest[0], rest[1]]);
+    let frame_h = u16::from_le_bytes([rest[2], rest[3]]);
+    if !(1..=512).contains(&frame_w) || !(1..=512).contains(&frame_h) {
+        return None;
+    }
+    let rest = &rest[4..];
+    let n = usize::from(frames);
+    if rest.len() < n * 2 {
+        return None;
+    }
+    let delays_ms: Vec<u16> = rest[..n * 2]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    if delays_ms.iter().any(|d| !PORTRAIT_FRAME_MS.contains(d)) {
+        return None;
+    }
+    let image = &rest[n * 2..];
+    if !looks_like_still_image(image) {
+        return None;
+    }
+    Some(AnimatedPortrait { frame_w, frame_h, delays_ms, image_offset: bytes.len() - image.len(), image })
+}
+
+/// Builds an animated portrait file (see [`parse_animated_portrait`]). Returns `None`
+/// when a value is out of range.
+pub fn encode_animated_portrait(frame_w: u16, frame_h: u16, delays_ms: &[u16], image: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(10 + delays_ms.len() * 2 + image.len());
+    out.extend_from_slice(PORTRAIT_ANIM_MAGIC);
+    out.push(1);
+    out.push(u8::try_from(delays_ms.len()).ok()?);
+    out.extend_from_slice(&frame_w.to_le_bytes());
+    out.extend_from_slice(&frame_h.to_le_bytes());
+    for d in delays_ms {
+        out.extend_from_slice(&d.to_le_bytes());
+    }
+    out.extend_from_slice(image);
+    parse_animated_portrait(&out)?;
+    Some(out)
+}
+
+/// Whether `bytes` starts like a JPEG, PNG or WebP file, or is a well-formed animated
+/// portrait. Size is checked by [`portrait_bytes_ok`].
+pub fn looks_like_portrait_image(bytes: &[u8]) -> bool {
+    looks_like_still_image(bytes) || parse_animated_portrait(bytes).is_some()
+}
+
+/// Whether `bytes` may be kept and sent as a portrait: a still picture of at most
+/// [`MAX_STILL_PORTRAIT_BYTES`], or an animated one of at most [`MAX_PORTRAIT_BYTES`].
+pub fn portrait_bytes_ok(bytes: &[u8]) -> bool {
+    if looks_like_still_image(bytes) {
+        bytes.len() <= MAX_STILL_PORTRAIT_BYTES
+    } else {
+        bytes.len() <= MAX_PORTRAIT_BYTES && parse_animated_portrait(bytes).is_some()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -612,6 +708,14 @@ impl ClientMsg {
                 w.buf.extend_from_slice(&bytes[..len]);
                 w.finish()
             }
+            Self::SetSeatPortrait { slot, bytes } => {
+                let len = bytes.len().min(MAX_PORTRAIT_BYTES);
+                let mut w = Writer::new(9 + len, 8);
+                w.u8(*slot);
+                w.u32(len as u32);
+                w.buf.extend_from_slice(&bytes[..len]);
+                w.finish()
+            }
         }
     }
 
@@ -692,6 +796,13 @@ impl ClientMsg {
             7 => Ok(Self::SetPortrait {
                 bytes: r.portrait()?,
             }),
+            8 => {
+                let slot = r.u8()?;
+                if usize::from(slot) >= MAX_TANKS {
+                    return Err(NetError::LimitExceeded("portrait slot"));
+                }
+                Ok(Self::SetSeatPortrait { slot, bytes: r.portrait()? })
+            }
             v => Err(NetError::InvalidTag(v)),
         }
     }
@@ -1877,6 +1988,33 @@ mod display_tests {
     }
 
     #[test]
+    fn animated_portraits_parse_and_respect_their_limits() {
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 9];
+        let file = encode_animated_portrait(144, 192, &[100, 250, 100], &jpeg).unwrap();
+        let anim = parse_animated_portrait(&file).unwrap();
+        assert_eq!((anim.frame_w, anim.frame_h), (144, 192));
+        assert_eq!(anim.delays_ms, [100, 250, 100]);
+        assert_eq!(anim.image, jpeg);
+        assert_eq!(&file[anim.image_offset..], jpeg);
+        assert!(looks_like_portrait_image(&file) && portrait_bytes_ok(&file));
+        // One frame, too many frames, a bad delay or a non-picture body are refused.
+        assert!(encode_animated_portrait(144, 192, &[100], &jpeg).is_none());
+        assert!(encode_animated_portrait(144, 192, &[100; MAX_PORTRAIT_FRAMES + 1], &jpeg).is_none());
+        assert!(encode_animated_portrait(144, 192, &[10, 100], &jpeg).is_none());
+        assert!(encode_animated_portrait(144, 192, &[100, 100], b"<svg/>").is_none());
+        assert!(encode_animated_portrait(0, 192, &[100, 100], &jpeg).is_none());
+        // A still picture keeps the smaller cap; an animated one may use the larger.
+        let mut still = jpeg.to_vec();
+        still.resize(MAX_STILL_PORTRAIT_BYTES + 1, 0);
+        assert!(!portrait_bytes_ok(&still));
+        let mut big = encode_animated_portrait(144, 192, &[100, 100], &still).unwrap();
+        assert!(portrait_bytes_ok(&big));
+        big.resize(MAX_PORTRAIT_BYTES + 1, 0);
+        assert!(!portrait_bytes_ok(&big));
+        assert!(parse_animated_portrait(&file[..9]).is_none());
+    }
+
+    #[test]
     fn portrait_messages_roundtrip_and_reject_oversize() {
         let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3];
         assert!(looks_like_portrait_image(&jpeg));
@@ -1897,6 +2035,10 @@ mod display_tests {
         assert!(ServerMsg::decode(&big).is_err());
         let bad_slot = ServerMsg::Portrait { slot: MAX_TANKS as u8, bytes: vec![] }.encode();
         assert!(ServerMsg::decode(&bad_slot).is_err());
+        let seat = ClientMsg::SetSeatPortrait { slot: 5, bytes: jpeg.to_vec() };
+        assert_eq!(ClientMsg::decode(&seat.encode()).unwrap(), seat);
+        let bad_seat = ClientMsg::SetSeatPortrait { slot: MAX_TANKS as u8, bytes: vec![] }.encode();
+        assert!(ClientMsg::decode(&bad_seat).is_err());
     }
 
 }

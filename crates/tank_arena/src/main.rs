@@ -63,6 +63,8 @@ CONNECT OPTIONS:
   --name <NAME>               Optional player display name in room lobby
   --timeout-ms <u64>          Per-tick bot reply budget in ms before reusing previous keys (default: {DEFAULT_BOT_TIMEOUT_MS})
   --rounds <usize>            Disconnect cleanly after completing N rounds (default: unlimited)
+  --portrait <FILE>           Picture for this bot's seat card: JPEG, PNG or WebP of at most 32 KiB,
+                              or an animated TTAP file of at most 60 KiB (see docs/BOT_SDK.md)
   --no-ready                  Do not automatically send SetReady(true) upon joining lobby
   --json                      Print ConnectReport JSON to stdout on completion"
     );
@@ -142,10 +144,17 @@ fn parse_connect_args<I: IntoIterator<Item = String>>(raw_args: I) -> Result<Cli
     let mut auto_ready = true;
     let mut max_rounds: Option<usize> = None;
     let mut json_stdout = false;
+    let mut portrait: Option<Vec<u8>> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(CliCommand::Help),
+            "--portrait" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--portrait requires a file path".to_string())?;
+                portrait = Some(tank_arena::read_portrait_file(std::path::Path::new(&val))?);
+            }
             "--server" => {
                 let val = args
                     .next()
@@ -220,6 +229,7 @@ fn parse_connect_args<I: IntoIterator<Item = String>>(raw_args: I) -> Result<Cli
             timeout_ms,
             auto_ready,
             max_rounds,
+            portrait,
         },
         json_stdout,
     })
@@ -666,6 +676,30 @@ mod tests {
         assert!(parse_maze_dims("65x64").is_err());
         assert!(parse_maze_dims("257x1").is_err());
         assert!(parse_maze_dims("0x9").is_err());
+    }
+
+    #[test]
+    fn cli_connect_reads_and_checks_a_portrait_file() {
+        let dir = std::env::temp_dir().join(format!("arena-portrait-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("bot.jpg");
+        std::fs::write(&good, [0xFF, 0xD8, 0xFF, 0xE0, 1]).unwrap();
+        let bad = dir.join("bot.svg");
+        std::fs::write(&bad, b"<svg/>").unwrap();
+        let args = |file: &std::path::Path| -> Vec<String> {
+            ["connect", "--server", "x:1", "--room", "r", "--bot", "laika", "--portrait"]
+                .into_iter()
+                .map(String::from)
+                .chain([file.display().to_string()])
+                .collect()
+        };
+        match parse_args_from(args(&good)).unwrap() {
+            CliCommand::Connect { config, .. } => assert_eq!(config.portrait.as_deref(), Some(&[0xFF, 0xD8, 0xFF, 0xE0, 1][..])),
+            _ => panic!("expected Connect command"),
+        }
+        assert!(parse_args_from(args(&bad)).is_err());
+        assert!(parse_args_from(args(&dir.join("missing.png"))).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

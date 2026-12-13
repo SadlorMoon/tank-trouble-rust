@@ -48,6 +48,22 @@ pub struct ConnectConfig {
     pub timeout_ms: u64,
     pub auto_ready: bool,
     pub max_rounds: Option<usize>,
+    /// Picture to show on this bot's seat card (`--portrait`), already read and checked.
+    pub portrait: Option<Vec<u8>>,
+}
+
+/// Reads a seat-card picture for `connect --portrait` and checks it the way the room
+/// server will, so a bad file stops before joining instead of ending the match.
+pub fn read_portrait_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read --portrait file: {e}"))?;
+    if !tank_net::portrait_bytes_ok(&bytes) {
+        return Err(format!(
+            "--portrait must be a JPEG, PNG or WebP of at most {} KiB, or an animated TTAP of at most {} KiB",
+            tank_net::MAX_STILL_PORTRAIT_BYTES / 1024,
+            tank_net::MAX_PORTRAIT_BYTES / 1024
+        ));
+    }
+    Ok(bytes)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -922,6 +938,9 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectReport, String> {
                         };
                         my_slot = Some(slot);
                         lobby_seats = seats;
+                        if let Some(bytes) = &config.portrait {
+                            conn.send_binary(ClientMsg::SetPortrait { bytes: bytes.clone() }.encode())?;
+                        }
                         if config.auto_ready {
                             conn.send_binary(ClientMsg::SetReady { ready: true }.encode())?;
                         }
@@ -1348,6 +1367,7 @@ mod tests {
             timeout_ms: 25,
             auto_ready: true,
             max_rounds: Some(1),
+            portrait: None,
         };
         let err = run_connect(&cfg).unwrap_err();
         assert!(
@@ -1454,6 +1474,7 @@ mod tests {
             timeout_ms: 25,
             auto_ready: true,
             max_rounds: None,
+            portrait: None,
         };
         let err = run_connect(&cfg).unwrap_err();
         assert!(
@@ -1718,6 +1739,7 @@ for line in sys.stdin:
             timeout_ms: 300,
             auto_ready: true,
             max_rounds: None,
+            portrait: None,
         };
         let report = run_connect(&cfg).expect("connect session should complete cleanly on Close");
         assert_eq!(report.slot, 1);
@@ -1929,6 +1951,7 @@ for line in sys.stdin:
             timeout_ms: 250,
             auto_ready: true,
             max_rounds: None,
+            portrait: None,
         };
         let report = run_connect(&cfg).expect("brawl due trailer must prevent snapshot desync");
         assert_eq!(report.ticks_simulated, 5);

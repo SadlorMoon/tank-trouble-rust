@@ -1970,6 +1970,7 @@ async fn live_online_bot_bridge_connect_plays_full_2v2_round_with_human_mouse_an
             timeout_ms: 40,
             auto_ready: true,
             max_rounds: Some(1),
+            portrait: None,
         })
     });
 
@@ -1993,6 +1994,7 @@ async fn live_online_bot_bridge_connect_plays_full_2v2_round_with_human_mouse_an
             timeout_ms: 40,
             auto_ready: true,
             max_rounds: Some(1),
+            portrait: None,
         })
     });
 
@@ -2015,6 +2017,7 @@ async fn live_online_bot_bridge_connect_plays_full_2v2_round_with_human_mouse_an
             timeout_ms: 40,
             auto_ready: true,
             max_rounds: Some(1),
+            portrait: None,
         })
     });
 
@@ -2457,6 +2460,7 @@ async fn t611_team_qa_across_arena_external_bridge_and_internal_modbot() {
             timeout_ms: 150,
             auto_ready: true,
             max_rounds: None,
+            portrait: None,
         })
     });
     loop {

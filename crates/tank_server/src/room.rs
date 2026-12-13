@@ -19,7 +19,7 @@ use tank_net::{
     decode_input_byte, encode_input_byte, encode_state_snapshot_ext, encode_tick_display,
     encode_tick_broadcast_with_mouse, ClientMsg, ExpectedSeatSpec, HostAction, LobbySeat,
     MatchStartInfo, MouseAimInput, NetTeamMsg, RoomConfig, SeatRole, ServerMsg, TickFrame,
-    MAX_PLAYERS, MAX_PORTRAIT_BYTES, looks_like_portrait_image,
+    MAX_PLAYERS, portrait_bytes_ok,
 };
 use tokio::sync::mpsc;
 use tokio::time::{self, Instant, MissedTickBehavior};
@@ -433,6 +433,8 @@ struct ActiveMatch {
     last_say_tick: [Option<u64>; MAX_TANKS],
     last_step_team_msgs: Vec<(u8, NetTeamMsg)>,
     checksum_ring: VecDeque<(u64, u64)>,
+    /// Seat pictures as they stand, saved with each replay.
+    replay_portraits: Vec<(u8, Arc<Vec<u8>>)>,
 }
 
 fn background_io(task: impl FnOnce() + Send + 'static) {
@@ -461,6 +463,13 @@ impl ActiveMatch {
             if self.recorder.overflowed() { eprintln!("[tank_server] replay recorder overflow"); }
             None
         })?;
+        let mut replay = replay;
+        replay.portraits = self
+            .replay_portraits
+            .iter()
+            .filter(|(slot, p)| usize::from(*slot) < self.tank_count && p.len() <= tank_core::MAX_REPLAY_PORTRAIT_BYTES)
+            .map(|(slot, p)| (*slot, p.to_vec()))
+            .collect();
         let tag = format!(
             "srv_{}_r{}{}",
             self.room_id,
@@ -554,7 +563,7 @@ pub struct Room {
     idle_match_ticks: u64,
     /// Slots whose portrait the clients were last told about, so a vacated seat's
     /// picture is cleared on their screens too.
-    portrait_shown: Vec<bool>,
+    portrait_shown: Vec<Option<Arc<Vec<u8>>>>,
 }
 
 /// Least time between two portrait changes from one client.
@@ -589,7 +598,7 @@ impl Room {
             host_client_id: None,
             active_match: None,
             idle_match_ticks: 0,
-            portrait_shown: vec![false; MAX_TANKS],
+            portrait_shown: vec![None; MAX_TANKS],
         }
     }
 
@@ -798,7 +807,7 @@ impl Room {
 
     fn broadcast_lobby_update(&mut self, exclude_client: Option<u32>) {
         self.sync_room_telemetry();
-        self.clear_vacated_portraits();
+        self.sync_seat_portraits();
         if self.clients.is_empty() {
             return;
         }
@@ -1221,46 +1230,60 @@ impl Room {
                     },
                 );
             }
-            ClientMsg::SetPortrait { bytes } => self.handle_set_portrait(client_id, bytes),
+            ClientMsg::SetPortrait { bytes } => self.handle_set_portrait(client_id, None, bytes),
+            ClientMsg::SetSeatPortrait { slot, bytes } => self.handle_set_portrait(client_id, Some(slot), bytes),
         }
     }
 
-    /// Stores the sender's portrait and passes it to everyone in the room who can show
-    /// it. The first message from a client, even an empty one, also sends it every
-    /// portrait already in the room.
-    fn handle_set_portrait(&mut self, client_id: u32, bytes: Vec<u8>) {
+    /// Stores a seat's portrait and passes it to everyone in the room who can show it.
+    /// `target` None is the sender's own seat (a person, or a bridged bot); `Some(slot)`
+    /// may also name a server bot's seat when the sender is the host. The first message
+    /// from a client, even an empty or refused one, also sends it every portrait already
+    /// in the room.
+    fn handle_set_portrait(&mut self, client_id: u32, target: Option<u8>, bytes: Vec<u8>) {
         let Some(client) = self.clients.get_mut(&client_id) else {
             return;
         };
         let first = !client.portraits;
         client.portraits = true;
-        let slot = client.slot;
+        let own = client.slot;
         let last_change = client.portrait_changed_at;
         if first {
             let existing: Vec<(u8, Arc<Vec<u8>>)> = self
                 .seats
                 .iter()
-                .filter(|seat| seat.occupied && Some(seat.slot) != slot)
+                .filter(|seat| seat.occupied && (Some(seat.slot) != own || target.is_some()))
                 .filter_map(|seat| seat.portrait.clone().map(|p| (seat.slot, p)))
                 .collect();
             for (s, p) in existing {
                 self.send_to(client_id, &ServerMsg::Portrait { slot: s, bytes: p.to_vec() });
             }
         }
-        // Only a person in a seat has a portrait; spectators and bridged bots do not.
-        let Some(slot) = slot.filter(|&s| {
-            self.seats.get(usize::from(s)).is_some_and(|seat| {
-                seat.role == SeatRole::Human && seat.client_id == Some(client_id)
-            })
-        }) else {
+        let is_host = self.host_client_id == Some(client_id);
+        let allowed = |seat: &SeatState| {
+            seat.occupied
+                && if seat.client_id == Some(client_id) {
+                    matches!(seat.role, SeatRole::Human | SeatRole::BotBridge)
+                } else {
+                    is_host && seat.is_server_bot()
+                }
+        };
+        let Some(slot) = target.or(own).filter(|&s| self.seats.get(usize::from(s)).is_some_and(allowed)) else {
+            if target.is_some() {
+                self.send_to(
+                    client_id,
+                    &ServerMsg::Error { code: 403, message: "only your own seat, or a server bot's seat for the host, takes a portrait".to_string() },
+                );
+            }
             return;
         };
-        if !bytes.is_empty()
-            && (bytes.len() > MAX_PORTRAIT_BYTES || !looks_like_portrait_image(&bytes))
-        {
+        if !bytes.is_empty() && !portrait_bytes_ok(&bytes) {
             self.send_to(
                 client_id,
-                &ServerMsg::Error { code: 400, message: "portrait must be a JPEG, PNG or WebP of at most 32 KiB".to_string() },
+                &ServerMsg::Error {
+                    code: 400,
+                    message: "portrait must be a JPEG, PNG or WebP of at most 32 KiB, or an animated TTAP of at most 60 KiB".to_string(),
+                },
             );
             return;
         }
@@ -1289,11 +1312,25 @@ impl Room {
             c.portrait_changed_at = Some(now);
         }
         self.seats[i].portrait = (!bytes.is_empty()).then(|| Arc::new(bytes.clone()));
-        self.portrait_shown[i] = !bytes.is_empty();
+        self.portrait_shown[i] = self.seats[i].portrait.clone();
         self.broadcast_portrait(slot, bytes);
     }
 
+    /// Copies the seats' pictures into the running match, for its replays.
+    fn refresh_match_portraits(&mut self) {
+        let portraits: Vec<(u8, Arc<Vec<u8>>)> = self
+            .seats
+            .iter()
+            .filter(|s| s.occupied)
+            .filter_map(|s| s.portrait.clone().map(|p| (s.slot, p)))
+            .collect();
+        if let Some(active) = self.active_match.as_mut() {
+            active.replay_portraits = portraits;
+        }
+    }
+
     fn broadcast_portrait(&mut self, slot: u8, bytes: Vec<u8>) {
+        self.refresh_match_portraits();
         let frame = OutboundFrame::from_msg(&ServerMsg::Portrait { slot, bytes });
         let mut failed = Vec::new();
         for (&cid, client) in &self.clients {
@@ -1306,13 +1343,19 @@ impl Room {
         }
     }
 
-    /// Tells clients to drop the picture of every seat that was emptied since.
-    fn clear_vacated_portraits(&mut self) {
+    /// Tells clients about every seat whose picture changed since they were last told:
+    /// a seat that was emptied, or seats that were packed into new slots.
+    fn sync_seat_portraits(&mut self) {
         for i in 0..self.portrait_shown.len() {
-            let has = self.seats.get(i).is_some_and(|s| s.portrait.is_some());
-            if self.portrait_shown[i] && !has {
-                self.portrait_shown[i] = false;
-                self.broadcast_portrait(i as u8, Vec::new());
+            let now = self.seats.get(i).and_then(|s| s.portrait.clone());
+            let same = match (&self.portrait_shown[i], &now) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            if !same {
+                self.portrait_shown[i] = now.clone();
+                self.broadcast_portrait(i as u8, now.map(|p| p.to_vec()).unwrap_or_default());
             }
         }
     }
@@ -1953,7 +1996,9 @@ impl Room {
             last_say_tick: [None; MAX_TANKS],
             last_step_team_msgs: Vec::new(),
             checksum_ring,
+            replay_portraits: Vec::new(),
         });
+        self.refresh_match_portraits();
         self.idle_match_ticks = 0;
         self.sync_room_telemetry();
         Ok(())
@@ -2645,6 +2690,9 @@ mod tests {
         use std::fs;
         let dir=std::env::temp_dir().join(format!("tank-seg-{}-{}",std::process::id(),now_unix_ms()));
         let mut room=Room::new_headless_benchmark(8,4399).unwrap();
+        // A bot seat's picture travels with every saved segment.
+        room.seats[2].portrait=Some(Arc::new(vec![0xFF,0xD8,0xFF,0xE0,2]));
+        room.refresh_match_portraits();
         let active=room.active_match.as_mut().unwrap();
         active.repo_root=dir.clone();
         active.auto_record=true;
@@ -2664,6 +2712,7 @@ mod tests {
             .collect::<Vec<_>>();
         segments.sort_by_key(|r|r.build_battle().unwrap().tick());
         assert_eq!(segments.iter().map(|r|r.total_ticks).collect::<Vec<_>>(),[3,3,1]);
+        assert!(segments.iter().all(|r|r.portraits==[(2,vec![0xFF,0xD8,0xFF,0xE0,2])]));
         for (i,r) in segments.iter().enumerate(){
             let mut b=r.build_battle().unwrap();
             assert_eq!(b.to_state_bytes(),states[i]);
@@ -3619,6 +3668,37 @@ mod visibility_tests {
         assert_eq!(portraits(&drain(&mut c_rx)), [(0, 0)]);
         assert!(portraits(&drain(&mut old_rx)).is_empty());
         assert!(room.seats[0].portrait.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_host_sets_a_server_bots_portrait_and_others_cannot() {
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 7];
+        let anim = tank_net::encode_animated_portrait(144, 192, &[120, 120], &jpeg).unwrap();
+        let mut room = Room::new("bot-portraits".into(), 25);
+        let (a_tx, mut a_rx) = mpsc::channel(128);
+        let (b_tx, mut b_rx) = mpsc::channel(128);
+        room.handle_join(1, "host".into(), SeatRole::Human, None, 11, a_tx);
+        room.handle_join(2, "guest".into(), SeatRole::Human, None, 12, b_tx);
+        room.handle_client_message(1, ClientMsg::HostCommand(HostAction::AddLaika));
+        let bot = room.seats.iter().find(|s| s.is_server_bot()).unwrap().slot;
+        room.handle_client_message(2, ClientMsg::SetPortrait { bytes: vec![] });
+        let _ = (drain(&mut a_rx), drain(&mut b_rx));
+
+        // A guest may not dress the host's bot, nor someone else's seat.
+        room.handle_client_message(2, ClientMsg::SetSeatPortrait { slot: bot, bytes: jpeg.clone() });
+        assert!(drain(&mut b_rx).iter().any(|f| matches!(f.0, ServerMsg::Error { code: 403, .. })));
+        room.handle_client_message(2, ClientMsg::SetSeatPortrait { slot: 0, bytes: jpeg.clone() });
+        assert!(drain(&mut b_rx).iter().any(|f| matches!(f.0, ServerMsg::Error { code: 403, .. })));
+        assert!(room.seats[usize::from(bot)].portrait.is_none() && room.seats[0].portrait.is_none());
+
+        // The host may, with an animated picture, and everyone who asked sees it.
+        room.handle_client_message(1, ClientMsg::SetSeatPortrait { slot: bot, bytes: anim.clone() });
+        assert_eq!(portraits(&drain(&mut b_rx)), [(bot, anim.len())]);
+        assert_eq!(portraits(&drain(&mut a_rx)), [(bot, anim.len())]);
+
+        // Removing the bot clears its picture for everyone.
+        room.handle_client_message(1, ClientMsg::HostCommand(HostAction::RemoveLaika));
+        assert!(portraits(&drain(&mut b_rx)).contains(&(bot, 0)));
     }
 
     #[tokio::test]
