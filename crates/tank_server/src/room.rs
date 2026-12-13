@@ -1737,11 +1737,7 @@ impl Room {
         let builder_teams = self.config.spread_spawns && has_explicit_teams;
         let legacy_2v2 = self.config.team_2v2 && !builder_teams;
         let use_large_maze = self.config.large_maze || legacy_2v2;
-        let fixed_maze = use_large_maze.then_some(MazeOptions {
-            width: 10,
-            height: 7,
-            open_dead_ends: false,
-        });
+        let fixed_maze = use_large_maze.then_some(MazeOptions::large_for(tank_count));
         let spread_spawns = self.config.spread_spawns || use_large_maze;
         let team_2v2 = (legacy_2v2 && tank_count == 4 && !has_explicit_teams)
             || (builder_teams && matches!(resolved_custom_teams.as_deref(), Some([0, 0, 1, 1])));
@@ -3383,6 +3379,10 @@ mod mode_tests {
                     net.on_ws_binary(&start.encode(), 0.).unwrap();
                     let label = format!("{mode:?} large={large_maze} teams={teams:?} flag={team_2v2}");
                     assert_eq!(active.fixed_maze.is_some(), large_maze, "{label}");
+                    if large_maze {
+                        let want = if count > 4 { (13, 9) } else { (10, 7) };
+                        assert_eq!(active.battle.maze().dimensions(), want, "{label}");
+                    }
                     for other in [local.battle(), net.battle().unwrap()] {
                         assert_eq!(other.to_state_bytes(), active.battle.to_state_bytes(), "{label}");
                     }

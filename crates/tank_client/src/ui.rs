@@ -5524,10 +5524,9 @@ impl ClientApp {
         self.draw_rule_capsule(
             painter,
             BUILDER_RULE_MAZE_RECT,
-            if self.pending_large_maze {
-                "★ 10×7 大迷宫"
-            } else {
-                "□ 10×7 大迷宫"
+            &{
+                let (w, h) = tank_core::MazeOptions::large_dims(self.builder_count);
+                format!("{} {w}×{h} 大迷宫", if self.pending_large_maze { "★" } else { "□" })
             },
             self.pending_large_maze,
             COL_BLUE_TINT,
@@ -5940,9 +5939,9 @@ impl ClientApp {
             painter,
             LOBBY_MAZE_RECT,
             if cfg.large_maze {
-                "★ 10×7 大图: 开"
+                "★ 大迷宫: 开"
             } else {
-                "□ 10×7 大图: 关"
+                "□ 大迷宫: 关"
             },
             cfg.large_maze,
             COL_BLUE_TINT,

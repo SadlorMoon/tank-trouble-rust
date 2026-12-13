@@ -37,7 +37,7 @@ use tank_client::painter::{
     Affine2d, BitmapRgba, GradientStop, LayerKey, LineCapStyle, LineJoinStyle, Painter, PathCmd,
     Rgba, SpriteId, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
 };
-use tank_client::render::{arena_origin, arena_view, RenderOptions, SceneRenderer};
+use tank_client::render::{arena_origin, arena_stage_view, RenderOptions, SceneRenderer};
 use tank_client::{
     BusyBenchHarness, BusyFrameCounts, ClientApp, DuelPreset, MatchSetup, MenuTab, MouseMode,
     RawAssetPack, SlotRole,
@@ -63,6 +63,8 @@ enum SceneKind {
     TouchMobile,
     Duel,
     Victory,
+    /// A `.ttrep` given with `--replay`, played to `--ticks` and shown with the battle layout.
+    ReplayFile,
 }
 
 impl SceneKind {
@@ -76,6 +78,7 @@ impl SceneKind {
             "touch_mobile" => Ok(Self::TouchMobile),
             "duel" => Ok(Self::Duel),
             "victory" => Ok(Self::Victory),
+            "replay_file" => Ok(Self::ReplayFile),
             other => Err(format!(
                 "invalid --scene '{other}' (expected: busy | menu | multi_8p | settings | replay_bar | touch_mobile | duel | victory)"
             )),
@@ -92,6 +95,7 @@ impl SceneKind {
             Self::TouchMobile => "touch_mobile",
             Self::Duel => "duel",
             Self::Victory => "victory",
+            Self::ReplayFile => "replay_file",
         }
     }
 
@@ -105,6 +109,7 @@ impl SceneKind {
             Self::TouchMobile => "target/touch_mobile_scene_4399.png",
             Self::Duel => "target/duel_scene_4399.png",
             Self::Victory => "target/victory_scene_4399.png",
+            Self::ReplayFile => "target/replay_file_scene_4399.png",
         }
     }
 }
@@ -163,11 +168,12 @@ struct CliArgs {
     alpha: f32,
     skin_dir: Option<PathBuf>,
     no_skin: bool,
+    replay: Option<PathBuf>,
 }
 
 fn print_usage() {
     eprintln!(
-        "Usage: render_png [--scene <busy|menu|multi_8p|settings|replay_bar|touch_mobile|duel|victory>] [--vfx-strip <death_ray|shield|toro|rc_laser|explosions>] [--out <path>] [--width <u32>] [--height <u32>] [--ticks <u32>] [--alpha <f32>] [--skin-dir <path>] [--no-skin]"
+        "Usage: render_png [--scene <busy|menu|multi_8p|settings|replay_bar|touch_mobile|duel|victory>] [--vfx-strip <death_ray|shield|toro|rc_laser|explosions>] [--out <path>] [--width <u32>] [--height <u32>] [--ticks <u32>] [--alpha <f32>] [--skin-dir <path>] [--no-skin] [--scene replay_file --replay <file.ttrep>]"
     );
 }
 
@@ -182,6 +188,7 @@ fn parse_cli_args() -> Result<CliArgs, String> {
     let mut alpha = 0.5_f32;
     let mut skin_dir = None;
     let mut no_skin = false;
+    let mut replay = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -247,6 +254,10 @@ fn parse_cli_args() -> Result<CliArgs, String> {
                 let val = args.next().ok_or("--skin-dir requires a directory path")?;
                 skin_dir = Some(PathBuf::from(val));
             }
+            "--replay" => {
+                let val = args.next().ok_or("--replay requires a .ttrep path")?;
+                replay = Some(PathBuf::from(val));
+            }
             "--no-skin" => {
                 no_skin = true;
             }
@@ -279,6 +290,7 @@ fn parse_cli_args() -> Result<CliArgs, String> {
         alpha,
         skin_dir,
         no_skin,
+        replay,
     })
 }
 
@@ -1469,7 +1481,7 @@ fn ascii_5x7_bitmap(ch: char) -> Option<[u8; 7]> {
 
 fn world_to_css(viewport: Viewport, snapshot: &RenderSnapshot, wx: f64, wy: f64) -> (f32, f32) {
     let origin = arena_origin(snapshot);
-    let arena_xf = arena_view(snapshot, origin);
+    let arena_xf = arena_stage_view(snapshot, origin, viewport);
     let (stage_x, stage_y) = arena_xf.apply((wx + origin.x) as f32, (wy + origin.y) as f32);
     let (bx, by) = viewport.stage_to_backing().apply(stage_x, stage_y);
     let inv_dpr = 1.0 / viewport.dpr.max(1e-4);
@@ -1690,6 +1702,24 @@ fn render_replay_bar_scene(
     }
     let counts = app.render_frame(painter, viewport, None);
     (app.active_snapshot().tick(), counts)
+}
+
+/// Plays a recorded match up to `ticks` (25 per second) and paints that moment.
+fn render_replay_file_scene(
+    pack: Option<&RawAssetPack>,
+    painter: &mut TinySkiaPainter,
+    viewport: Viewport,
+    bytes: &[u8],
+    ticks: u32,
+) -> Result<(u64, BusyFrameCounts), String> {
+    let mut app = ClientApp::new(0x4399, pack);
+    app.load_replay_bytes("回放", bytes)?;
+    // 40 ms per frame is one tick at 1x; paint every frame so effects build up as in play.
+    for _ in 0..ticks {
+        let _ = app.render_frame(painter, viewport, Some(40.0));
+    }
+    let counts = app.render_frame(painter, viewport, None);
+    Ok((app.active_snapshot().tick(), counts))
 }
 
 fn render_touch_mobile_scene(
@@ -2248,6 +2278,11 @@ fn main() -> Result<(), String> {
                 render_duel_scene(pack.as_ref(), &mut painter, viewport, args.ticks, args.alpha)
             }
             SceneKind::Victory => render_victory_scene(pack.as_ref(), &mut painter, viewport),
+            SceneKind::ReplayFile => {
+                let path = args.replay.as_ref().ok_or("--scene replay_file needs --replay <file.ttrep>")?;
+                let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+                render_replay_file_scene(pack.as_ref(), &mut painter, viewport, &bytes, args.ticks)?
+            }
         };
         (args.scene.name(), t, c)
     };

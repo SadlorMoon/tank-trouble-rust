@@ -40,6 +40,18 @@ pub struct MazeOptions {
 }
 
 impl MazeOptions {
+    /// The "大迷宫" option. Up to four tanks keep the 10×7 grid; from five tanks on the grid
+    /// grows to 13×9, which roughly doubles the time to the fourth elimination in eight-player
+    /// rounds (docs/八人局地图对比.md).
+    pub const fn large_for(tank_count: usize) -> Self {
+        let (width, height) = Self::large_dims(tank_count);
+        Self { width, height, open_dead_ends: false }
+    }
+
+    pub const fn large_dims(tank_count: usize) -> (u32, u32) {
+        if tank_count > 4 { (13, 9) } else { (10, 7) }
+    }
+
     /// The same resource envelope for live generation, recordings and correction snapshots.
     pub const fn supported_size(width: u32, height: u32) -> bool {
         width > 0 && height > 0 && width <= 256 && height <= 256 && width * height <= 4096
@@ -183,5 +195,17 @@ mod tests {
             assert_eq!(crates.spawn_interval_multiplier(), expected);
         }
         assert_eq!(CrateSettings::new(0, 1.0).max_crates(), 0);
+    }
+
+    #[test]
+    fn large_maze_grows_only_beyond_four_tanks() {
+        for n in 1..=4 {
+            assert_eq!(MazeOptions::large_dims(n), (10, 7));
+        }
+        for n in 5..=8 {
+            assert_eq!(MazeOptions::large_dims(n), (13, 9));
+            let o = MazeOptions::large_for(n);
+            assert!(MazeOptions::supported_size(o.width, o.height) && !o.open_dead_ends);
+        }
     }
 }

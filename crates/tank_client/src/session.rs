@@ -1447,11 +1447,8 @@ fn normalize_setup(setup: &mut MatchSetup) {
 }
 
 fn fixed_maze_for(setup: &MatchSetup) -> Option<MazeOptions> {
-    setup.large_maze.then_some(MazeOptions {
-        width: 10,
-        height: 7,
-        open_dead_ends: false,
-    })
+    let count = setup.slots.len().clamp(2, MAX_PLAYABLE_TANKS);
+    setup.large_maze.then_some(MazeOptions::large_for(count))
 }
 
 fn apply_teams_to_battle(setup: &MatchSetup, battle: &mut Battle) {
@@ -1845,6 +1842,7 @@ mod tests {
         };
         session.start_match(setup_6p_ffa);
         assert_eq!(session.battle().tanks().len(), 6);
+        assert_eq!(session.battle().maze().dimensions(), (13, 9), "5+ tanks use the 13×9 large maze");
         assert!(session.battle().custom_teams().is_none());
         for id in 0..6 {
             assert_eq!(
