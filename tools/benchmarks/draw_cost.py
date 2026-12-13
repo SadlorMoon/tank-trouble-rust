@@ -20,16 +20,25 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-EXE = ROOT / "target" / "release" / "examples" / ("draw_cost.exe" if sys.platform == "win32" else "draw_cost")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _common import target_dirs  # noqa: E402
+
+EXE_NAME = "draw_cost.exe" if sys.platform == "win32" else "draw_cost"
 
 
-def run(frames, width, height, portraits, repeats, repick_every=0):
+def find_exe(root=ROOT):
+    """The example as built: CARGO_TARGET_DIR first, then the repo's target."""
+    candidates = [base / "release" / "examples" / EXE_NAME for base in target_dirs(root)]
+    return next((c for c in candidates if c.is_file()), candidates[0])
+
+
+def run(exe, frames, width, height, portraits, repeats, repick_every=0):
     best = None
     report = None
     for _ in range(repeats):
         start = time.perf_counter()
         out = subprocess.run(
-            [str(EXE), "--frames", str(frames), "--width", str(width), "--height", str(height), "--portraits", portraits,
+            [str(exe), "--frames", str(frames), "--width", str(width), "--height", str(height), "--portraits", portraits,
              "--repick-every", str(repick_every)],
             check=True, capture_output=True, text=True,
         ).stdout
@@ -52,10 +61,11 @@ def main(argv=None):
     if not args.no_build:
         # Always rebuild, so the numbers never come from an older binary.
         subprocess.run(["cargo", "build", "-q", "--release", "-p", "tank_client", "--example", "draw_cost"], cwd=ROOT, check=True)
-    if not EXE.exists():
-        print(f"missing {EXE.name}; build it with: cargo build --release -p tank_client --example draw_cost", file=sys.stderr)
+    exe = find_exe()
+    if not exe.exists():
+        print(f"missing {exe}; build it with: cargo build --release -p tank_client --example draw_cost", file=sys.stderr)
         return 2
-    rows = [run(args.frames, args.width, args.height, p, args.repeats, args.repick_every) for p in ("none", "still", "animated")]
+    rows = [run(exe, args.frames, args.width, args.height, p, args.repeats, args.repick_every) for p in ("none", "still", "animated")]
     print(json.dumps(rows, ensure_ascii=False, indent=1))
     return 0
 

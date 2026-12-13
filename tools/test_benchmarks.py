@@ -13,6 +13,7 @@ import _common
 import eval_4399_bot as ev
 import weapon_drills as drills
 import cricket_tournament as cricket
+import draw_cost
 
 
 def result(seat=None, **fault):
@@ -80,6 +81,37 @@ class Benchmarks(unittest.TestCase):
         src = Path(drills.__file__).read_text(encoding="utf-8").lower()
         for banned in ("hints", "18-tick", "spinup", "mastery_pts", "score_to_grade"):
             self.assertNotIn(banned, src)
+
+
+
+class BuildFolders(unittest.TestCase):
+    def make(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x")
+        if not sys.platform.startswith("win"):
+            path.chmod(0o755)
+        return path
+
+    def test_cargo_target_dir_wins_over_the_repo_target(self):
+        exe = "tank_arena.exe" if _common.os.name == "nt" else "tank_arena"
+        ex = "draw_cost.exe" if sys.platform == "win32" else "draw_cost"
+        with tempfile.TemporaryDirectory() as tmp:
+            root, own = Path(tmp) / "repo", Path(tmp) / "elsewhere"
+            stale = self.make(root / "target" / "release" / exe)
+            fresh = self.make(own / "release" / exe)
+            self.make(root / "target" / "release" / "examples" / ex)
+            fresh_ex = self.make(own / "release" / "examples" / ex)
+            with patch.dict(_common.os.environ, {"CARGO_TARGET_DIR": str(own)}):
+                self.assertEqual(_common.resolve_arena_cmd(None, root), [str(fresh)])
+                self.assertEqual(draw_cost.find_exe(root), fresh_ex)
+            env = {k: v for k, v in _common.os.environ.items() if k != "CARGO_TARGET_DIR"}
+            with patch.dict(_common.os.environ, env, clear=True):
+                self.assertEqual(_common.resolve_arena_cmd(None, root), [str(stale)])
+            # An SDK's own bin and an explicit --arena still come first.
+            sdk = self.make(root / "bin" / exe)
+            with patch.dict(_common.os.environ, {"CARGO_TARGET_DIR": str(own)}):
+                self.assertEqual(_common.resolve_arena_cmd(None, root), [str(sdk)])
+                self.assertEqual(_common.resolve_arena_cmd(str(stale), root), [str(stale)])
 
 
 if __name__ == "__main__":
