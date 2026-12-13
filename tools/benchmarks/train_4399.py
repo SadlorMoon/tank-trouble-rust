@@ -20,7 +20,7 @@ import sys
 import time
 import uuid
 
-from _common import classify_round, configure_utf8_stdio, repo_root, resolve_arena_cmd, work_dir
+from _common import classify_round, configure_utf8_stdio, end_warnings, repo_root, resolve_arena_cmd, work_dir
 
 ITEMS = "laser frag gatling homing remote death_ray mine shield el_toro".split()
 BUDGET = {"mode": "standard", "timeout_ms": 25}
@@ -236,7 +236,8 @@ def inspect(doc, brief, case):
                                  for k in ("say_sent", "say_received", "say_delivered")):
         raise ValueError("禁用队聊后不应转发")
     status, result, faults = score(doc, case)
-    return dict(status=status, result=result, faults=faults, startup_ms=doc["startup_ms"],
+    return dict(status=status, result=result, faults=faults, end_warnings=end_warnings(doc),
+                startup_ms=doc["startup_ms"],
                 budget=doc["thinking_budget"], rules=rules, detail=info)
 
 

@@ -161,8 +161,7 @@ def classify_round(telemetry: Dict[str, Any], seats: int,
                 any(type(row.get(k)) is not int or row[k] < 0
                     for k in ("invalid_replies", "timeouts"))):
             return "invalid", [{"error": "missing or malformed seat health", "slot": row["slot"]}]
-        if (row["crashed_at"] is not None or row["invalid_replies"] or row["timeouts"]
-                or row.get("end_status") not in (None, "ok")):
+        if row["crashed_at"] is not None or row["invalid_replies"] or row["timeouts"]:
             faults.append({k: row.get(k) for k in
                            ("slot", "crashed_at", "invalid_replies", "timeouts", "end_status")})
     if not faults:
@@ -170,6 +169,19 @@ def classify_round(telemetry: Dict[str, Any], seats: int,
     if len(faults) == 1 and (candidate is None or faults[0]["slot"] == candidate):
         return "forfeit", faults
     return "invalid", faults
+
+
+def end_warnings(telemetry: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Seats that were slow or broken in the 500 ms end window.
+
+    The round is already decided by then, so this never changes the score; it is
+    reported as a warning only (user decision 2026-12-13).
+    """
+    rows = telemetry.get("per_slot") if isinstance(telemetry, dict) else None
+    if not isinstance(rows, list):
+        return []
+    return [{"slot": r.get("slot"), "end_status": r.get("end_status")} for r in rows
+            if isinstance(r, dict) and r.get("end_status") not in (None, "ok")]
 
 
 def pair_status(pair) -> str:

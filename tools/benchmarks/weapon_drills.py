@@ -16,6 +16,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 from _common import (
     work_dir,
     classify_round,
+    end_warnings,
     compute_proc_timeout,
     configure_utf8_stdio,
     derive_bot_name,
@@ -72,6 +73,7 @@ class CaseResult:
     error: Optional[str] = None
     status: str = "error"
     faults: List[Dict[str, Any]] = field(default_factory=list)
+    end_warnings: List[Dict[str, Any]] = field(default_factory=list)
     thinking_budget: Optional[Dict[str, Any]] = None
     won: bool = False
     lost: bool = False
@@ -301,6 +303,7 @@ def run_single_case(
         res = CaseResult(
             case=case,
             ok=True, status=status, faults=faults, thinking_budget=budget,
+            end_warnings=end_warnings(telemetry),
             won=won,
             lost=lost,
             draw=draw,

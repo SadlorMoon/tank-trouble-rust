@@ -28,6 +28,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 from _common import (
     work_dir,
     classify_round,
+    end_warnings,
     pair_status,
     compute_proc_timeout,
     configure_utf8_stdio,
@@ -109,6 +110,7 @@ class MatchRecord:
     error: Optional[str] = None
     status: str = "error"
     faults: List[Dict[str, Any]] = field(default_factory=list)
+    end_warnings: List[Dict[str, Any]] = field(default_factory=list)
     thinking_budget: Optional[Dict[str, Any]] = None
     winner_name: Optional[str] = None
     is_draw: bool = False
@@ -415,6 +417,7 @@ def run_single_round(
             seed=seed,
             bot_names=bot_names,
             ok=True, status=status, thinking_budget=budget,
+            end_warnings=end_warnings(telemetry),
             winner_name=winner_name,
             is_draw=is_draw,
             total_ticks=total_ticks,
@@ -1033,6 +1036,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "ok": m.ok,
                     "status": m.status,
                     "faults": m.faults,
+                    "end_warnings": m.end_warnings,
                     "pair_status": m.pair_status,
                     "thinking_budget": m.thinking_budget,
                     "error": m.error,

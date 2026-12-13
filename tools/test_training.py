@@ -127,11 +127,17 @@ class TrainingTests(unittest.TestCase):
     def test_scoring_every_seat_including_end_window(self):
         case = t.schedule("teams", 1, "v1", 1)[0]
         for slot in range(4):
-            for k, v in [("crashed_at", [1, 1]), ("invalid_replies", 1), ("timeouts", 1), ("end_status", "timeout")]:
+            for k, v in [("crashed_at", [1, 1]), ("invalid_replies", 1), ("timeouts", 1)]:
                 doc = telemetry(case)
                 doc["per_slot"][slot][k] = v
                 expected = ("forfeit", "loss") if slot < 2 else ("invalid", None)
                 self.assertEqual(t.score(doc, case)[:2], expected)
+            # A slow exit after the round is decided keeps the real score; it is only a warning.
+            doc = telemetry(case)
+            doc["per_slot"][slot]["end_status"] = "timeout"
+            normal = t.score(telemetry(case), case)
+            self.assertEqual(t.score(doc, case), normal)
+            self.assertEqual(t.end_warnings(doc), [{"slot": slot, "end_status": "timeout"}])
         doc = telemetry(case)
         doc["scores"] = [0, 0, 1, 1]
         self.assertEqual(t.score(doc, case)[:2], ("normal", "loss"))

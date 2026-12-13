@@ -55,11 +55,15 @@ class Benchmarks(unittest.TestCase):
         self.assertEqual(partial["summary"]["win_rate_pct"], 100)
         self.assertEqual(list(partial["summary"]["pairs"].values()), ["incomplete"])
         for fault in ({"crashed_at": [1, 0]}, {"invalid_replies": 1},
-                      {"timeouts": 1}, {"end_status": "timeout"}):
+                      {"timeouts": 1}):
             bad = self.check_cli(ev, opts, [result(1, **fault),result(0, **fault)], False)
             self.assertEqual(bad["summary"]["completed_rounds"], 0)
             self.assertEqual(bad["summary"]["invalid"], 2)
             self.assertFalse(bad["summary"]["passed"])
+        slow = self.check_cli(ev, opts, [result(1, end_status="timeout"), result()], True)
+        self.assertEqual(slow["summary"]["forfeits"], 0)
+        self.assertEqual(slow["summary"]["end_warnings"], 1)
+        self.assertEqual(slow["rounds"][0]["end_warnings"], [{"slot": 1, "end_status": "timeout"}])
         bad = self.check_cli(ev, opts, [result(0, timeouts=1), result()], False)
         self.assertEqual(bad["summary"]["losses"], 2)
         self.assertEqual(bad["summary"]["forfeits"], 1)
