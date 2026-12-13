@@ -6,7 +6,7 @@
 
 use tank_core::{RenderSnapshot, RoundPhase, TankInput};
 
-use crate::assets::{LaikaPose, Skin, Team, PIXELS_PER_UNIT};
+use crate::assets::{LaikaPose, Skin, Sprite, Team, PIXELS_PER_UNIT};
 use crate::painter::{
     Affine2d, LayerKey, Painter, Rgba, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
 };
@@ -42,6 +42,10 @@ pub struct SeatExtra {
 
 fn extra<'a>(options: &'a RenderOptions<'_>, slot: usize) -> Option<&'a SeatExtra> {
     options.seat_extras.and_then(|all| all.get(slot))
+}
+
+fn picture<'a>(options: &'a RenderOptions<'_>, slot: usize) -> Option<&'a Sprite> {
+    options.portraits.and_then(|all| all.get(slot)).and_then(|p| p.as_deref())
 }
 
 fn key_bits(keys: TankInput) -> u64 {
@@ -182,6 +186,7 @@ fn card_hash(
     fnv_mix(&mut h, u64::from(options.use_skin && skin.is_some()));
     let laika = is_laika_seat(snapshot, options, card.slot);
     fnv_mix(&mut h, u64::from(laika));
+    fnv_mix(&mut h, picture(options, card.slot).map_or(0, |p| 1 + u64::from(p.id.0)));
     if laika {
         fnv_mix(&mut h, laika_expression(snapshot) as u64);
         fnv_mix(&mut h, options.laika_status.map_or(0, |s| 1 + s as u64));
@@ -259,7 +264,7 @@ fn draw_card(
         } else {
             (inner_x, inner_x + inner_w, TextAlign::Right)
         };
-        draw_portrait(painter, CssRect::new(px, top, p, ph), tank.id, accent, alive, laika, snapshot, skin, base, card.right_side);
+        draw_portrait(painter, CssRect::new(px, top, p, ph), tank.id, accent, alive, laika, snapshot, skin, base, card.right_side, picture(options, card.slot));
         let score_size = (ph * 0.5).clamp(14.0, 24.0);
         painter.draw_text(&score, sx, top + ph * 0.5 + score_size * 0.36, text(score_size, true, if alive { accent } else { MUTED }, salign));
         draw_ammo_row(painter, alive, tank.weapon, tank.live_bullets, tank.mines_left, equipment,
@@ -293,7 +298,7 @@ fn draw_card(
         let rows_h = score_size + 8.0 + status_h + if status_line.is_some() { ammo_font + 6.0 } else { 0.0 };
         let p_h = (r.h - 2.0 * pad - rows_h).clamp(24.0, inner_w * 2.2);
         let portrait = CssRect::new(inner_x, r.y + pad, inner_w, p_h);
-        draw_portrait(painter, portrait, tank.id, accent, alive, laika, snapshot, skin, base, card.right_side);
+        draw_portrait(painter, portrait, tank.id, accent, alive, laika, snapshot, skin, base, card.right_side, picture(options, card.slot));
         let row_y = portrait.bottom() + score_size + 4.0;
         let score_w = painter.measure_text(&score, score_size, true);
         draw_text_left_fit(painter, inner_x, inner_w - score_w - 8.0, row_y - 3.0, name_size, true, &name, Rgba::rgb(name_color));
@@ -318,7 +323,7 @@ fn draw_card(
         };
         let dw = inner_w - p - pad;
         let portrait = CssRect::new(px, r.y + pad, p, p);
-        draw_portrait(painter, portrait, tank.id, accent, alive, laika, snapshot, skin, base, card.right_side);
+        draw_portrait(painter, portrait, tank.id, accent, alive, laika, snapshot, skin, base, card.right_side, picture(options, card.slot));
         let top = r.y + pad;
         draw_text_left_fit(painter, dx, dw, top + name_size, name_size, true, &name, Rgba::rgb(name_color));
         painter.draw_text(&score, dx, top + name_size + score_size + 2.0, text(score_size, true, if alive { accent } else { MUTED }, TextAlign::Left));
@@ -475,10 +480,26 @@ fn draw_portrait(
     skin: Option<&Skin>,
     base: Affine2d,
     mirror: bool,
+    picture: Option<&Sprite>,
 ) {
     let radius = (b.w.min(b.h) * 0.08).clamp(3.0, 8.0);
     painter.fill_rounded_rect(b.x, b.y, b.w, b.h, radius, Rgba::rgb(accent).with_alpha(if alive { 34 } else { 16 }));
     let alpha = if alive { 1.0 } else { 0.38 };
+    if let Some(pic) = picture {
+        // A picked picture fills the whole frame (cropped to fit) and is never mirrored.
+        pic.ensure_registered(painter);
+        let (iw, ih) = (pic.image.width as f32, pic.image.height as f32);
+        let s = (b.w / iw).max(b.h / ih);
+        let dx = b.x + (b.w - iw * s) * 0.5;
+        let dy = b.y + (b.h - ih * s) * 0.5;
+        painter.save();
+        painter.clip_rect(b.x, b.y, b.w, b.h);
+        painter.set_transform(Affine2d::scale(s, s).post_translate(dx, dy).post_concat(base));
+        painter.draw_sprite(pic.id, 0.0, 0.0, iw, ih, alpha);
+        painter.restore();
+        painter.set_transform(base);
+        return;
+    }
     let sprite = skin.and_then(|s| {
         if laika {
             let pose = if alive { laika_expression(snapshot) } else { LaikaPose::Growl };

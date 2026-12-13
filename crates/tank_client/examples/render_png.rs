@@ -1761,6 +1761,18 @@ fn render_duel_scene(
     let mut app = ClientApp::new(0x4399, pack);
     app.start_selected_duel();
     app.session_mut().mouse_mut().set_mode(MouseMode::Classic);
+    if std::env::var_os("TANK_DEMO_PORTRAIT").is_some() {
+        // A made-up upright picture for seat 0, to check how a picked portrait looks.
+        let (w, h) = (tank_client::portraits::PORTRAIT_W, tank_client::portraits::PORTRAIT_H);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let ring = ((x as i32 - 72).pow(2) + (y as i32 - 70).pow(2)) < 40 * 40;
+                rgba.extend_from_slice(&if ring { [240, 190, 150, 255] } else { [(60 + y / 3) as u8, (90 + x / 3) as u8, 200, 255] });
+            }
+        }
+        app.portrait_picked(tank_client::portraits::PortraitKey::Local(0), vec![0xFF, 0xD8, 0xFF, 0xE0], w, h, rgba);
+    }
 
     // Warm cached maze & HUD layers at tick 0.
     let (init_cx, init_cy) = compute_duel_aim_css(viewport, app.session().snapshot(), 0);
@@ -1884,6 +1896,7 @@ where
         use_skin: pack.is_some(),
         max_bullets: 8,
         seat_extras: None,
+        portraits: None,
     };
 
     let mut cur_tick = 0u32;

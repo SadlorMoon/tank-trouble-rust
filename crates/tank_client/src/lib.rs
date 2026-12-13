@@ -12,6 +12,7 @@ pub mod input;
 pub mod interpolate;
 pub mod mouse;
 pub mod net_client;
+pub mod portraits;
 pub mod painter;
 pub mod render;
 pub mod replay_player;

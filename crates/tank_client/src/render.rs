@@ -245,6 +245,9 @@ pub struct RenderOptions<'a> {
     /// What the side cards show besides the battle state: bot profile, latest team
     /// message and live keys. `None` outside the side layout or when nothing is known.
     pub seat_extras: Option<&'a [side_panels::SeatExtra]>,
+    /// Pictures the players picked for their side cards, by seat. A seat without one
+    /// shows its tank (or Laika) as before.
+    pub portraits: Option<&'a [Option<std::sync::Arc<crate::assets::Sprite>>]>,
 }
 
 impl Default for RenderOptions<'static> {
@@ -258,6 +261,7 @@ impl Default for RenderOptions<'static> {
             use_skin: true,
             max_bullets: 5,
             seat_extras: None,
+            portraits: None,
         }
     }
 }

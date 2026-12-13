@@ -159,6 +159,7 @@ impl BusyBenchHarness {
             use_skin: true,
             max_bullets: 8,
             seat_extras: None,
+            portraits: None,
         };
         self.renderer.render(painter, viewport, frame, &opts)
     }

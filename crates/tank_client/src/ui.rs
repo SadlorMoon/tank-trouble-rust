@@ -18,7 +18,8 @@ use crate::audio::{SoundCue, SoundTracker};
 use crate::input::KeyCode;
 use crate::interpolate::RenderFrame;
 use crate::mouse::{MouseMode, MouseTickOutput};
-use crate::net_client::{AutoRoomPlan, NetClient, NetConnState, NetOutbound};
+use crate::net_client::{AutoRoomPlan, NetClient, NetConnState, NetOutbound, PortraitEvent};
+use crate::portraits::{PortraitKey, PortraitStore, PORTRAIT_SEATS};
 use crate::painter::{
     Affine2d, Painter, Rgba, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
     ARENA_HEIGHT, STAGE_WIDTH,
@@ -113,6 +114,14 @@ pub enum HostCommand {
     ToggleMobileLandscape,
     RequestForceLandscape(bool),
     TriggerHapticMs(u32),
+    /// Let the player choose a picture for this seat. The shell crops it to an upright
+    /// picture, then calls [`ClientApp::portrait_picked`].
+    PickPortrait { key: PortraitKey },
+    /// Turn saved or received picture bytes into a bitmap, then call
+    /// [`ClientApp::portrait_decoded`].
+    DecodePortrait { key: PortraitKey, generation: u32, bytes: std::sync::Arc<[u8]> },
+    /// Keep this local seat's picture across visits; empty bytes delete it.
+    SavePortrait { seat: u8, bytes: std::sync::Arc<[u8]> },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -784,6 +793,8 @@ pub struct ClientApp {
     pending_display_tap: Option<(i32, UiHit)>,
 
     host_commands: Vec<HostCommand>,
+    portraits: PortraitStore,
+    pending_portrait_tap: Option<PortraitKey>,
     sound_cues: Vec<SoundCue>,
     audio_volume: f32,
 
@@ -870,6 +881,8 @@ impl ClientApp {
             pending_display_tap: None,
 
             host_commands: Vec::new(),
+            portraits: PortraitStore::new(),
+            pending_portrait_tap: None,
             sound_cues: Vec::new(),
             audio_volume: 0.80,
 
@@ -1056,7 +1069,105 @@ impl ClientApp {
     pub fn drain_host_commands(&mut self) -> Vec<HostCommand> {
         self.pump_session_uploads();
         self.pump_net_client_queues();
+        self.pump_portraits();
         std::mem::take(&mut self.host_commands)
+    }
+
+    /// Applies portraits the room server sent and asks the shell to decode new bytes.
+    fn pump_portraits(&mut self) {
+        let mut changed = false;
+        for ev in self.net_client.drain_portrait_events() {
+            changed |= match ev {
+                PortraitEvent::Reset => {
+                    self.portraits.clear_online();
+                    true
+                }
+                PortraitEvent::Set { slot, bytes } => {
+                    self.portraits.set_bytes(PortraitKey::Online(slot), &bytes)
+                }
+            };
+        }
+        for req in self.portraits.take_decode_requests() {
+            self.host_commands.push(HostCommand::DecodePortrait {
+                key: req.key,
+                generation: req.generation,
+                bytes: req.bytes,
+            });
+        }
+        if changed {
+            self.sync_local_portraits();
+        }
+    }
+
+    fn sync_local_portraits(&mut self) {
+        self.session.set_portraits(self.portraits.local_sprites());
+    }
+
+    /// Restores a local seat's saved picture at start-up.
+    pub fn load_saved_portrait(&mut self, seat: u8, bytes: &[u8]) {
+        let key = PortraitKey::Local(seat);
+        if self.portraits.set_bytes(key, bytes) && seat == 0 {
+            self.net_client.set_own_portrait(bytes.to_vec());
+        }
+    }
+
+    /// The shell's answer to [`HostCommand::PickPortrait`]: the file to save and send,
+    /// and the same picture as RGBA pixels to draw.
+    pub fn portrait_picked(&mut self, key: PortraitKey, bytes: Vec<u8>, width: u32, height: u32, rgba: Vec<u8>) {
+        let Some(bitmap) = crate::painter::BitmapRgba::new(width, height, rgba) else {
+            self.show_toast("这张图片读不出来，换一张试试");
+            return;
+        };
+        let shared: std::sync::Arc<[u8]> = std::sync::Arc::from(bytes.as_slice());
+        if !self.portraits.set_picked(key, bytes, bitmap) {
+            self.show_toast("这张图片压缩后仍太大或格式不支持，换一张试试");
+            return;
+        }
+        if let PortraitKey::Local(seat) = key {
+            self.sync_local_portraits();
+            self.host_commands.push(HostCommand::SavePortrait { seat, bytes: shared.clone() });
+            if seat == 0 {
+                self.net_client.set_own_portrait(shared.to_vec());
+            }
+        }
+        self.show_toast("立绘已更新");
+    }
+
+    /// The shell's answer to [`HostCommand::DecodePortrait`].
+    pub fn portrait_decoded(&mut self, key: PortraitKey, generation: u32, width: u32, height: u32, rgba: Vec<u8>) {
+        let Some(bitmap) = crate::painter::BitmapRgba::new(width, height, rgba) else {
+            return;
+        };
+        if self.portraits.decoded(key, generation, bitmap) && matches!(key, PortraitKey::Local(_)) {
+            self.sync_local_portraits();
+        }
+    }
+
+    /// The mouse steers a tank in live play, so a click is a shot wherever it lands.
+    fn mouse_aiming_live(&self) -> bool {
+        self.session.mouse().mode() != crate::mouse::MouseMode::Off
+            && matches!(self.active_snapshot().phase(), RoundPhase::Playing)
+    }
+
+    /// Which picture a click at this point would change, if it lands on a side-card
+    /// portrait the player may set: any seat of a local game, or my own seat online.
+    pub fn portrait_key_at(&self, css_x: f32, css_y: f32, viewport: Viewport) -> Option<PortraitKey> {
+        if self.menu_open || self.replay_player.is_some() {
+            return None;
+        }
+        let online = self.net_client.state() == NetConnState::InMatch;
+        let layout = crate::render::layout::side_layout(viewport, self.active_snapshot())?;
+        let card = layout.cards.iter().find(|c| c.rect.contains(css_x, css_y))?;
+        if card.slot >= PORTRAIT_SEATS {
+            return None;
+        }
+        if online {
+            let mine = self.net_client.your_slot().map(usize::from) == Some(card.slot)
+                && self.net_client.role() == SeatRole::Human;
+            mine.then_some(PortraitKey::Local(0))
+        } else {
+            Some(PortraitKey::Local(card.slot as u8))
+        }
     }
 
     pub fn drain_sound_cues(&mut self) -> Vec<SoundCue> {
@@ -2296,7 +2407,22 @@ impl ClientApp {
             return;
         }
 
-        // 5. Replay floating bottom control bar.
+        // 5. A side-card portrait: choose a picture. With mouse aiming during live play
+        //    the click stays a shot, since the cursor often sweeps over the columns.
+        if !(hardware_mouse && self.mouse_aiming_live()) {
+            if let Some(key) = self.portrait_key_at(css_x, css_y, viewport) {
+                if hardware_mouse {
+                    self.host_commands.push(HostCommand::PickPortrait { key });
+                } else {
+                    // A touch may only open the file picker when it is lifted.
+                    self.pending_portrait_tap = Some(key);
+                }
+                self.refresh_hover();
+                return;
+            }
+        }
+
+        // 6. Replay floating bottom control bar.
         if self.replay_player.is_some() {
             let mut bar_act = None;
             if let Some(ref mut rp) = self.replay_player {
@@ -2321,7 +2447,7 @@ impl ClientApp {
             }
         }
 
-        // 6. Battlefield mouse fire.
+        // 7. Battlefield mouse fire.
         if hardware_mouse { self.session.mouse_mut().on_mouse_down(css_x, css_y); }
         self.refresh_hover();
     }
@@ -2334,6 +2460,12 @@ impl ClientApp {
     pub fn on_pointer_up(&mut self, button:i16) { self.pointer_up_inner(button,true); }
     pub fn on_touch_ui_up(&mut self) { self.pointer_up_inner(0,false); }
     fn pointer_up_inner(&mut self, button:i16, hardware_mouse:bool) {
+        if let Some(key) = self.pending_portrait_tap.take() {
+            let (x, y) = self.pointer_css;
+            if !hardware_mouse && self.portrait_key_at(x, y, self.last_viewport) == Some(key) {
+                self.host_commands.push(HostCommand::PickPortrait { key });
+            }
+        }
         if button == 0 {
             if self.mouse_editor_dragging {
                 self.mouse_editor_dragging = false;
@@ -2366,6 +2498,12 @@ impl ClientApp {
 
     pub fn desired_cursor(&self) -> PointerCursor {
         if self.pointer_inside && self.hovered_hit.is_some() {
+            return PointerCursor::Pointer;
+        }
+        if self.pointer_inside
+            && !self.mouse_aiming_live()
+            && self.portrait_key_at(self.pointer_css.0, self.pointer_css.1, self.last_viewport).is_some()
+        {
             return PointerCursor::Pointer;
         }
         if self.pointer_inside && !self.menu_open {
@@ -3288,6 +3426,7 @@ impl ClientApp {
             use_skin: self.session.use_skin(),
             max_bullets,
             seat_extras: Some(&extras),
+            portraits: Some(self.portraits.online_sprites()),
         };
         let counts = self.aux_renderer.render_prepared(painter, camera, frame, &opts);
 
@@ -3479,6 +3618,7 @@ impl ClientApp {
             use_skin: self.session.use_skin(),
             max_bullets,
             seat_extras: Some(&extras),
+            portraits: None,
         };
         let counts = self.aux_renderer.render_prepared(painter, camera, frame, &opts);
 
@@ -8277,6 +8417,37 @@ mod tests {
         assert_eq!(app.replay_payload_reads.get(), 0, "no payload access, clone or copy while drawing");
         assert_eq!(painter.texts.iter().filter(|s| s.starts_with("clip")).count(), REPLAY_ROWS_PER_PAGE);
         assert!(std::sync::Arc::ptr_eq(&body, &app.memory_payload(1).unwrap().1));
+    }
+
+    #[test]
+    fn clicking_a_side_card_picks_a_portrait_unless_the_mouse_is_aiming() {
+        let vp = Viewport::compute(1920.0, 1080.0, 1.0, 1.0);
+        let mut app = ClientApp::new(4399, None);
+        app.select_duel_preset(DuelPreset::LocalTwo);
+        app.start_selected_duel();
+        app.set_menu_open(false);
+        let _ = app.drain_host_commands();
+        let layout = crate::render::layout::side_layout(vp, app.active_snapshot()).expect("side columns at 1080p");
+        let card = layout.cards.iter().find(|c| c.slot == 1).unwrap().rect;
+        let (x, y) = (card.x + card.w * 0.5, card.y + card.h * 0.5);
+        app.on_pointer_down(x, y, 0, vp);
+        app.on_pointer_up(0);
+        let cmds = app.drain_host_commands();
+        assert!(cmds.contains(&HostCommand::PickPortrait { key: PortraitKey::Local(1) }), "{cmds:?}");
+
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 7];
+        app.portrait_picked(PortraitKey::Local(1), jpeg.clone(), 3, 4, vec![90; 48]);
+        let cmds = app.drain_host_commands();
+        assert!(cmds.iter().any(|c| matches!(c, HostCommand::SavePortrait { seat: 1, bytes } if **bytes == *jpeg)));
+        assert!(app.portraits.local_sprites()[1].is_some());
+        assert_eq!(app.session.portraits.len(), PORTRAIT_SEATS);
+        assert!(app.session.portraits[1].is_some());
+
+        // Mouse aiming in live play: the same click is a shot, not a picker.
+        app.session_mut().mouse_mut().set_mode(MouseMode::Classic);
+        app.on_pointer_down(x, y, 0, vp);
+        app.on_pointer_up(0);
+        assert!(!app.drain_host_commands().iter().any(|c| matches!(c, HostCommand::PickPortrait { .. })));
     }
 
     #[test]

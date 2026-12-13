@@ -746,6 +746,7 @@ impl VfxShowcase {
             use_skin: self.renderer.has_skin(),
             max_bullets: 8,
             seat_extras: None,
+            portraits: None,
         };
 
         if self.split_compare {

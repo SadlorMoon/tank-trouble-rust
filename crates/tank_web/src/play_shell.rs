@@ -19,6 +19,7 @@ use std::rc::{Rc, Weak};
 
 use tank_client::audio::SoundCue;
 use tank_client::painter::Viewport;
+use tank_client::portraits::{PortraitKey, PORTRAIT_H, PORTRAIT_SEATS, PORTRAIT_W};
 use tank_client::ui::{ClientApp, HostCommand, ImeFocusSpec, MenuTab, PointerCursor};
 use tank_client::{default_4399_skin_paths, DuelPreset, MouseMode, RawAssetPack, ShowcaseEffect};
 use wasm_bindgen::closure::Closure;
@@ -1466,6 +1467,9 @@ struct PlayShellState {
     canvas: HtmlCanvasElement,
     ime_input: Option<HtmlInputElement>,
     replay_file_input: Option<HtmlInputElement>,
+    /// Hidden image picker for side-card portraits, made on first use.
+    portrait_input: Option<HtmlInputElement>,
+    portrait_pick_key: Option<PortraitKey>,
     painter: crate::WebCanvas2dPainter,
     mixer: Rc<RefCell<crate::WebAudioMixer>>,
     boot_cfg: PlayBootConfig,
@@ -1945,6 +1949,8 @@ pub fn boot_play_shell(canvas_id: &str) -> Result<(), JsValue> {
         canvas: canvas.clone(),
         ime_input,
         replay_file_input,
+        portrait_input: None,
+        portrait_pick_key: None,
         painter,
         mixer,
         boot_cfg: cfg,
@@ -2062,6 +2068,7 @@ pub fn boot_play_shell(canvas_id: &str) -> Result<(), JsValue> {
     install_dom_listeners(&window, &document, &canvas, &state, &raf_fn)?;
     start_pure_rust_skin_loader(window.clone(), Rc::downgrade(&state), skin_loader);
     fetch_initial_server_preferences(&state, restored_local_prefs);
+    restore_saved_portraits(&state);
     refresh_server_catalogs(&state);
     flush_pending_replays_from_storage(&state);
     schedule_next_raf(&window, &document, &state, &raf_fn);
@@ -2337,6 +2344,9 @@ fn execute_host_command(state_rc: &Rc<RefCell<PlayShellState>>, cmd: HostCommand
         HostCommand::CopyText(text) => {
             copy_text_to_clipboard(state_rc, text);
         }
+        HostCommand::PickPortrait { key } => open_portrait_picker(state_rc, key),
+        HostCommand::DecodePortrait { key, generation, bytes } => decode_portrait_bytes(state_rc, key, generation, &bytes),
+        HostCommand::SavePortrait { seat, bytes } => save_portrait(state_rc, seat, &bytes),
         HostCommand::OpenReplayFilePicker => {
             let input_opt = state_rc
                 .try_borrow()
@@ -3565,6 +3575,273 @@ fn fetch_replay_from_url(state_rc: &Rc<RefCell<PlayShellState>>, url: &str, titl
 }
 
 fn valid_replay_file_size(n: f64) -> bool { n > 0.0 && n <= MAX_REPLAY_STORAGE_ITEM_BYTES as f64 }
+
+// ============================================================================
+// Side-card portraits: pick, crop, compress, decode and keep
+// ============================================================================
+
+const STORAGE_PORTRAIT_PREFIX: &str = "tank_portrait_v1_";
+/// Largest file accepted from the picker before it is shrunk (phone photos are big).
+const MAX_PORTRAIT_SOURCE_BYTES: f64 = 25.0 * 1024.0 * 1024.0;
+/// Compressed pictures stay under this so they fit the 32 KiB network limit.
+const PORTRAIT_TARGET_BYTES: usize = 30 * 1024;
+
+fn open_portrait_picker(state_rc: &Rc<RefCell<PlayShellState>>, key: PortraitKey) {
+    let (input, created) = {
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
+            return;
+        };
+        st.portrait_pick_key = Some(key);
+        if let Some(input) = st.portrait_input.clone() {
+            (input, false)
+        } else {
+            let Some(input) = st
+                .document
+                .create_element("input")
+                .ok()
+                .and_then(|el| el.dyn_into::<HtmlInputElement>().ok())
+            else {
+                return;
+            };
+            input.set_type("file");
+            input.set_accept("image/*");
+            let _ = input.set_attribute("style", "display:none");
+            if let Some(body) = st.document.body() {
+                let _ = body.append_child(&input);
+            }
+            st.portrait_input = Some(input.clone());
+            (input, true)
+        }
+    };
+    if created {
+        let st_rc = state_rc.clone();
+        let input_cb = input.clone();
+        let target: &EventTarget = input.as_ref();
+        let _ = add_listener(target, "change", move |_event: Event| {
+            let file = input_cb.files().and_then(|fl| fl.get(0));
+            let key = st_rc.try_borrow_mut().ok().and_then(|mut st| st.portrait_pick_key.take());
+            if let (Some(file), Some(key)) = (file, key) {
+                if file.size() <= 0.0 || file.size() > MAX_PORTRAIT_SOURCE_BYTES {
+                    if let Ok(mut st) = st_rc.try_borrow_mut() {
+                        st.app.show_toast("图片为空或超过 25 MiB，换一张试试");
+                    }
+                    pump_after_app_mutation(&st_rc);
+                    return;
+                }
+                let blob: &Blob = file.as_ref();
+                portrait_from_blob(&st_rc, blob, move |rc, canvas, ctx| {
+                    let rgba = canvas_rgba(&ctx);
+                    let jpeg = compress_portrait(&canvas);
+                    if let Ok(mut st) = rc.try_borrow_mut() {
+                        match (jpeg, rgba) {
+                            (Some(jpeg), Some(rgba)) => st.app.portrait_picked(key, jpeg, PORTRAIT_W, PORTRAIT_H, rgba),
+                            _ => st.app.show_toast("这张图片读不出来，换一张试试"),
+                        }
+                    }
+                });
+            }
+        });
+    }
+    input.set_value("");
+    let el: &HtmlElement = input.as_ref();
+    el.click();
+}
+
+/// Draws an image file into an upright PORTRAIT_W × PORTRAIT_H canvas, cropped to fill
+/// it, then calls `done`. Unreadable files end with a toast.
+fn portrait_from_blob<F>(state_rc: &Rc<RefCell<PlayShellState>>, blob: &Blob, done: F)
+where
+    F: FnOnce(Rc<RefCell<PlayShellState>>, HtmlCanvasElement, web_sys::CanvasRenderingContext2d) + 'static,
+{
+    let Some(window) = state_rc.try_borrow().ok().map(|st| st.window.clone()) else {
+        return;
+    };
+    let Ok(promise) = window.create_image_bitmap_with_blob(blob) else {
+        return;
+    };
+    let mut done = Some(done);
+    spawn_promise_pair(
+        state_rc,
+        &promise,
+        move |rc, val| {
+            let Ok(bitmap) = val.dyn_into::<web_sys::ImageBitmap>() else {
+                return;
+            };
+            let made = rc.try_borrow().ok().and_then(|st| {
+                let canvas = st.document.create_element("canvas").ok()?.dyn_into::<HtmlCanvasElement>().ok()?;
+                canvas.set_width(PORTRAIT_W);
+                canvas.set_height(PORTRAIT_H);
+                let ctx = canvas.get_context("2d").ok()??.dyn_into::<web_sys::CanvasRenderingContext2d>().ok()?;
+                Some((canvas, ctx))
+            });
+            let (sw, sh) = (f64::from(bitmap.width()), f64::from(bitmap.height()));
+            if let (Some((canvas, ctx)), true) = (made, sw > 0.0 && sh > 0.0) {
+                let (w, h) = (f64::from(PORTRAIT_W), f64::from(PORTRAIT_H));
+                // Light card colour behind transparent pictures; JPEG keeps no alpha.
+                ctx.set_fill_style_str("#f5f6f8");
+                ctx.fill_rect(0.0, 0.0, w, h);
+                ctx.set_image_smoothing_enabled(true);
+                let scale = (w / sw).max(h / sh);
+                let (cw, ch) = (w / scale, h / scale);
+                let _ = ctx.draw_image_with_image_bitmap_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+                    &bitmap, (sw - cw) * 0.5, (sh - ch) * 0.5, cw, ch, 0.0, 0.0, w, h);
+                bitmap.close();
+                if let Some(f) = done.take() {
+                    f(rc.clone(), canvas, ctx);
+                }
+            } else {
+                bitmap.close();
+            }
+            pump_after_app_mutation(&rc);
+        },
+        |rc, _err| {
+            if let Ok(mut st) = rc.try_borrow_mut() {
+                st.app.show_toast("这张图片读不出来，换一张试试");
+            }
+            pump_after_app_mutation(&rc);
+        },
+    );
+}
+
+fn canvas_rgba(ctx: &web_sys::CanvasRenderingContext2d) -> Option<Vec<u8>> {
+    let data = ctx
+        .get_image_data(0.0, 0.0, f64::from(PORTRAIT_W), f64::from(PORTRAIT_H))
+        .ok()?;
+    Some(data.data().0)
+}
+
+/// JPEG bytes of the canvas, lowering the quality until it fits.
+fn compress_portrait(canvas: &HtmlCanvasElement) -> Option<Vec<u8>> {
+    for q in [0.85, 0.72, 0.6, 0.45, 0.3] {
+        let url = canvas
+            .to_data_url_with_type_and_encoder_options("image/jpeg", &JsValue::from_f64(q))
+            .ok()?;
+        let b64 = url.split_once(";base64,")?.1;
+        let bytes = decode_base64(b64)?;
+        if bytes.len() <= PORTRAIT_TARGET_BYTES {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn decode_portrait_bytes(state_rc: &Rc<RefCell<PlayShellState>>, key: PortraitKey, generation: u32, bytes: &[u8]) {
+    let parts = js_sys::Array::new();
+    parts.push(&js_sys::Uint8Array::from(bytes));
+    let Ok(blob) = Blob::new_with_u8_array_sequence(&parts) else {
+        return;
+    };
+    portrait_from_blob(state_rc, &blob, move |rc, _canvas, ctx| {
+        if let (Some(rgba), Ok(mut st)) = (canvas_rgba(&ctx), rc.try_borrow_mut()) {
+            st.app.portrait_decoded(key, generation, PORTRAIT_W, PORTRAIT_H, rgba);
+        }
+    });
+}
+
+fn save_portrait(state_rc: &Rc<RefCell<PlayShellState>>, seat: u8, bytes: &[u8]) {
+    let post = {
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
+            return;
+        };
+        let key = format!("{STORAGE_PORTRAIT_PREFIX}{seat}");
+        let saved = st.window.local_storage().ok().flatten().is_some_and(|storage| {
+            if bytes.is_empty() {
+                storage.remove_item(&key).is_ok()
+            } else {
+                storage.set_item(&key, &encode_base64(bytes)).is_ok()
+            }
+        });
+        if !saved && st.server_loopback_storage_denied {
+            st.app.show_toast("浏览器未能保存立绘；本局仍显示，关闭页面后会丢失");
+        }
+        (!st.server_loopback_storage_denied).then(|| st.window.clone())
+    };
+    let Some(window) = post else {
+        return;
+    };
+    let init = RequestInit::new();
+    init.set_method("POST");
+    init.set_body(&js_sys::Uint8Array::from(bytes));
+    let promise = window.fetch_with_str_and_init(&format!("/api/portraits/{seat}"), &init);
+    spawn_promise_pair(state_rc, &promise, |_rc, _v| {}, |_rc, _e| {});
+}
+
+/// Saved portraits: this browser's copy first, then the local server's (the desktop
+/// app opens on a new port each time, so its browser storage does not last).
+fn restore_saved_portraits(state_rc: &Rc<RefCell<PlayShellState>>) {
+    let (found, fetch) = {
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
+            return;
+        };
+        let mut found = 0;
+        if let Ok(Some(storage)) = st.window.local_storage() {
+            for seat in 0..PORTRAIT_SEATS as u8 {
+                let saved = storage
+                    .get_item(&format!("{STORAGE_PORTRAIT_PREFIX}{seat}"))
+                    .ok()
+                    .flatten()
+                    .and_then(|b64| decode_base64(&b64));
+                if let Some(bytes) = saved {
+                    st.app.load_saved_portrait(seat, &bytes);
+                    found += 1;
+                }
+            }
+        }
+        let fetch = (!st.server_loopback_storage_denied && st.is_loopback_origin).then(|| st.window.clone());
+        (found, fetch)
+    };
+    if found > 0 {
+        pump_after_app_mutation(state_rc);
+        return;
+    }
+    let Some(window) = fetch else {
+        return;
+    };
+    let promise = window.fetch_with_str("/api/portraits");
+    spawn_promise_pair(
+        state_rc,
+        &promise,
+        |rc, resp_val| {
+            let Ok(resp) = resp_val.dyn_into::<Response>() else {
+                return;
+            };
+            if !resp.ok() {
+                return;
+            }
+            let Ok(text_promise) = resp.text() else {
+                return;
+            };
+            spawn_promise_pair(
+                &rc,
+                &text_promise,
+                |rc2, text_val| {
+                    let Some(text) = text_val.as_string() else {
+                        return;
+                    };
+                    let obj = js_sys::JSON::parse(&text).ok().and_then(|v| v.dyn_into::<js_sys::Object>().ok());
+                    let Some(obj) = obj else {
+                        return;
+                    };
+                    if let Ok(mut st) = rc2.try_borrow_mut() {
+                        for seat in 0..PORTRAIT_SEATS as u8 {
+                            let val = js_sys::Reflect::get(&obj, &JsValue::from_str(&seat.to_string())).ok();
+                            let bytes = val.and_then(|v| v.as_string()).and_then(|b64| decode_base64(&b64));
+                            if let Some(bytes) = bytes {
+                                if let Ok(Some(storage)) = st.window.local_storage() {
+                                    let _ = storage.set_item(&format!("{STORAGE_PORTRAIT_PREFIX}{seat}"), &encode_base64(&bytes));
+                                }
+                                st.app.load_saved_portrait(seat, &bytes);
+                            }
+                        }
+                    }
+                    pump_after_app_mutation(&rc2);
+                },
+                |_rc2, _e| {},
+            );
+        },
+        |_rc, _e| {},
+    );
+}
 
 fn read_replay_file_blob(state_rc: &Rc<RefCell<PlayShellState>>, file: File) {
     if !valid_replay_file_size(file.size()) {

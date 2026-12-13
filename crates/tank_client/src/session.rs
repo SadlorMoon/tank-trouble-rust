@@ -345,6 +345,8 @@ pub struct GameSession {
     audio_muted: bool,
     use_skin: bool,
     show_probes: bool,
+    /// Side-card pictures for the local seats, set by the app.
+    pub(crate) portraits: Vec<Option<std::sync::Arc<crate::assets::Sprite>>>,
     menu_paused: bool,
 }
 
@@ -397,6 +399,7 @@ impl GameSession {
             audio_muted: false,
             use_skin: true,
             show_probes: false,
+            portraits: Vec::new(),
             menu_paused: false,
         }
     }
@@ -1032,6 +1035,12 @@ impl GameSession {
             })
     }
 
+    /// Pictures shown on the side cards of local seats.
+    pub fn set_portraits(&mut self, portraits: &[Option<std::sync::Arc<crate::assets::Sprite>>]) {
+        self.portraits.clear();
+        self.portraits.extend_from_slice(portraits);
+    }
+
     pub fn render_world_with_touch(
         &mut self,
         painter: &mut dyn Painter,
@@ -1056,6 +1065,7 @@ impl GameSession {
             use_skin: self.use_skin,
             max_bullets: self.setup.max_bullets,
             seat_extras: None,
+            portraits: Some(&self.portraits),
         };
         let counts = self.renderer.render_prepared(painter, camera, frame, &opts);
 

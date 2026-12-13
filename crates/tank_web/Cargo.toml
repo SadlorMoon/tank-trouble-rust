@@ -55,6 +55,7 @@ features = [
     "HtmlElement",
     "HtmlInputElement",
     "HtmlTextAreaElement",
+    "ImageBitmap",
     "ImageData",
     "InputEvent",
     "KeyboardEvent",
