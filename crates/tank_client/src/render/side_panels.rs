@@ -6,9 +6,9 @@
 
 use tank_core::{RenderSnapshot, RoundPhase, TankInput};
 
-use crate::assets::{LaikaPose, Skin, Sprite, Team, PIXELS_PER_UNIT};
+use crate::assets::{LaikaPose, Skin, Team, PIXELS_PER_UNIT};
 use crate::painter::{
-    Affine2d, LayerKey, Painter, Rgba, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
+    Affine2d, LayerKey, Painter, Rgba, SpriteRegion, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
 };
 
 use super::hud::{
@@ -16,6 +16,7 @@ use super::hud::{
     format_phase, laika_action, team_name,
 };
 use super::layout::{CssRect, SeatCard, SideLayout};
+use crate::portraits::PortraitPicture;
 use super::{fnv_mix, fnv_mix_bytes, laika_expression, RenderOptions, FNV_OFFSET, MUTED, TRACK};
 
 /// Layer slots `base + 32 ..= base + 39` hold the eight cards.
@@ -44,8 +45,8 @@ fn extra<'a>(options: &'a RenderOptions<'_>, slot: usize) -> Option<&'a SeatExtr
     options.seat_extras.and_then(|all| all.get(slot))
 }
 
-fn picture<'a>(options: &'a RenderOptions<'_>, slot: usize) -> Option<&'a Sprite> {
-    options.portraits.and_then(|all| all.get(slot)).and_then(|p| p.as_deref())
+fn picture<'a>(options: &'a RenderOptions<'_>, slot: usize) -> Option<&'a PortraitPicture> {
+    options.portraits.and_then(|all| all.get(slot)).and_then(Option::as_ref)
 }
 
 fn key_bits(keys: TankInput) -> u64 {
@@ -385,16 +386,20 @@ fn portrait_rect(
 }
 
 /// A picked picture fills the whole portrait frame (cropped to fit) and is never mirrored.
-fn draw_picture(painter: &mut dyn Painter, b: CssRect, pic: &Sprite, alive: bool, base: Affine2d) {
-    pic.ensure_registered(painter);
-    let (iw, ih) = (pic.image.width as f32, pic.image.height as f32);
+fn draw_picture(painter: &mut dyn Painter, b: CssRect, pic: &PortraitPicture, alive: bool, base: Affine2d) {
+    if !pic.texture.ensure_uploaded(painter) {
+        return;
+    }
+    let (iw, ih) = pic.size();
     let s = (b.w / iw).max(b.h / ih);
     let dx = b.x + (b.w - iw * s) * 0.5;
     let dy = b.y + (b.h - ih * s) * 0.5;
     painter.save();
     painter.clip_rect(b.x, b.y, b.w, b.h);
     painter.set_transform(Affine2d::scale(s, s).post_translate(dx, dy).post_concat(base));
-    painter.draw_sprite(pic.id, 0.0, 0.0, iw, ih, if alive { 1.0 } else { 0.38 });
+    let sheet = (pic.texture.width as f32, pic.texture.height as f32);
+    let dst = SpriteRegion { x: 0.0, y: 0.0, w: iw, h: ih };
+    painter.draw_sprite_region(pic.texture.id, sheet, pic.region(), dst, if alive { 1.0 } else { 0.38 });
     painter.restore();
     painter.set_transform(base);
 }
@@ -545,7 +550,7 @@ fn draw_portrait(
     skin: Option<&Skin>,
     base: Affine2d,
     mirror: bool,
-    picture: Option<&Sprite>,
+    picture: Option<&PortraitPicture>,
 ) {
     if picture.is_some() {
         // Drawn under the cached card layer by `draw_side_panels`.

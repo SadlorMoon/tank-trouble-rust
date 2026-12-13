@@ -247,7 +247,7 @@ pub struct RenderOptions<'a> {
     pub seat_extras: Option<&'a [side_panels::SeatExtra]>,
     /// Pictures the players picked for their side cards, by seat. A seat without one
     /// shows its tank (or Laika) as before.
-    pub portraits: Option<&'a [Option<std::sync::Arc<crate::assets::Sprite>>]>,
+    pub portraits: Option<&'a [Option<crate::portraits::PortraitPicture>]>,
 }
 
 impl Default for RenderOptions<'static> {

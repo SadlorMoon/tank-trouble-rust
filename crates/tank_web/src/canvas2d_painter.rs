@@ -16,7 +16,7 @@ use std::f64::consts::TAU;
 
 use tank_client::painter::{
     Affine2d, BitmapRgba, GradientStop, LayerKey, LineCapStyle, LineJoinStyle, Painter, PathCmd,
-    Rgba, SpriteId, StrokeStyle, TextAlign, TextBaseline, TextStyle,
+    Rgba, SpriteId, SpriteRegion, StrokeStyle, TextAlign, TextBaseline, TextStyle,
 };
 use wasm_bindgen::{Clamped, JsCast, JsValue};
 use web_sys::{CanvasRenderingContext2d, Document, HtmlCanvasElement, ImageData};
@@ -197,6 +197,20 @@ impl<T> DenseSpriteTable<T> {
             }
         }
         self.overflow_sprites.insert(id, value);
+    }
+
+    fn remove(&mut self, id: SpriteId) -> Option<T> {
+        let raw = id.0;
+        if (raw as usize) < DENSE_SPRITE_CAP {
+            return self.skin_sprites.get_mut(raw as usize).and_then(Option::take);
+        }
+        if raw >= VFX_SPRITE_BASE {
+            let idx = (raw - VFX_SPRITE_BASE) as usize;
+            if idx < DENSE_SPRITE_CAP {
+                return self.vfx_sprites.get_mut(idx).and_then(Option::take);
+            }
+        }
+        self.overflow_sprites.remove(&id)
     }
 
     fn clear(&mut self) {
@@ -1060,6 +1074,48 @@ impl Painter for WebCanvas2dPainter {
             f64::from(dst_y),
             f64::from(dst_w),
             f64::from(dst_h),
+        );
+    }
+
+    fn release_sprite(&mut self, id: SpriteId) {
+        if let Some(canvas) = self.sprites.remove(id) {
+            // Shrinking the canvas lets the browser free its pixels at once.
+            canvas.set_width(0);
+            canvas.set_height(0);
+        }
+    }
+
+    fn draw_sprite_region(
+        &mut self,
+        id: SpriteId,
+        _sprite_size: (f32, f32),
+        src: SpriteRegion,
+        dst: SpriteRegion,
+        alpha: f32,
+    ) {
+        let clamped_alpha = if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 0.0 };
+        if clamped_alpha <= 0.0 || dst.w <= 0.0 || dst.h <= 0.0 || src.w <= 0.0 || src.h <= 0.0 {
+            return;
+        }
+        let Some(sprite_canvas) = self.sprites.get(id) else {
+            return;
+        };
+        let quantized_alpha = if clamped_alpha >= 0.996 {
+            1.0
+        } else {
+            (clamped_alpha * 128.0).round() / 128.0
+        };
+        Self::apply_global_alpha(&self.ctx, &mut self.state, quantized_alpha);
+        let _ = self.ctx.draw_image_with_html_canvas_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+            sprite_canvas,
+            f64::from(src.x),
+            f64::from(src.y),
+            f64::from(src.w),
+            f64::from(src.h),
+            f64::from(dst.x),
+            f64::from(dst.y),
+            f64::from(dst.w),
+            f64::from(dst.h),
         );
     }
 

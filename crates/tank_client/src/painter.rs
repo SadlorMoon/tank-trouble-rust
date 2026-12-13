@@ -342,6 +342,15 @@ impl BitmapRgba {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SpriteId(pub u32);
 
+/// A rectangle in a sprite's own pixels, or on the canvas.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpriteRegion {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LayerKey {
     pub slot: u8,
@@ -479,6 +488,36 @@ pub trait Painter {
 
     fn register_sprite(&mut self, id: SpriteId, bitmap: &BitmapRgba);
     fn has_sprite(&self, id: SpriteId) -> bool;
+    /// Frees a sprite that will not be drawn again. Painters that keep nothing ignore it.
+    fn release_sprite(&mut self, id: SpriteId) {
+        let _ = id;
+    }
+    /// Draws the `src` part of a `sprite_w` × `sprite_h` sprite into `dst`. The default
+    /// clips to `dst` and draws the whole sprite; painters that can crop do it directly.
+    fn draw_sprite_region(
+        &mut self,
+        id: SpriteId,
+        sprite_size: (f32, f32),
+        src: SpriteRegion,
+        dst: SpriteRegion,
+        alpha: f32,
+    ) {
+        if src.w <= 0.0 || src.h <= 0.0 {
+            return;
+        }
+        let (kx, ky) = (dst.w / src.w, dst.h / src.h);
+        self.save();
+        self.clip_rect(dst.x, dst.y, dst.w, dst.h);
+        self.draw_sprite(
+            id,
+            dst.x - src.x * kx,
+            dst.y - src.y * ky,
+            sprite_size.0 * kx,
+            sprite_size.1 * ky,
+            alpha,
+        );
+        self.restore();
+    }
     fn draw_sprite(
         &mut self,
         id: SpriteId,

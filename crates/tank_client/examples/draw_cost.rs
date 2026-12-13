@@ -8,10 +8,14 @@
 //!
 //! Usage:
 //!   draw_cost [--frames N] [--width W] [--height H] [--portraits none|still|animated]
+//!             [--repick-every N]
 //!
-//! Prints one JSON object with per-frame averages and maxima.
+//! `--repick-every N` picks new pictures for every seat each N frames, the way joining
+//! rooms and opening replays changes them, to check that old textures are freed.
+//! Prints one JSON object with per-frame averages and maxima, and what is still held at
+//! the end: textures and their bytes in the painter, and pixel bytes kept by the client.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use tank_client::painter::{
     Affine2d, BitmapRgba, GradientStop, LayerKey, PathCmd, Painter, Rgba, SpriteId, StrokeStyle,
@@ -33,7 +37,7 @@ struct Counts {
 
 #[derive(Default)]
 struct CountingPainter {
-    sprites: HashSet<SpriteId>,
+    sprites: HashMap<SpriteId, u64>,
     layers: std::collections::HashMap<u8, LayerKey>,
     now: Counts,
     width: u32,
@@ -103,13 +107,16 @@ impl Painter for CountingPainter {
         self.call();
     }
     fn register_sprite(&mut self, id: SpriteId, bitmap: &BitmapRgba) {
-        if self.sprites.insert(id) {
+        if self.sprites.insert(id, bitmap.data.len() as u64).is_none() {
             self.now.new_textures += 1;
             self.now.texture_bytes += bitmap.data.len() as u64;
         }
     }
     fn has_sprite(&self, id: SpriteId) -> bool {
-        self.sprites.contains(&id)
+        self.sprites.contains_key(&id)
+    }
+    fn release_sprite(&mut self, id: SpriteId) {
+        self.sprites.remove(&id);
     }
     fn draw_sprite(&mut self, _id: SpriteId, _x: f32, _y: f32, _w: f32, _h: f32, _a: f32) {
         self.call();
@@ -149,6 +156,7 @@ fn main() {
     let mut frames = 1500u32;
     let (mut width, mut height) = (1920.0f32, 1080.0f32);
     let mut portraits = String::from("animated");
+    let mut repick_every = 0u32;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let v = args.next().unwrap_or_default();
@@ -157,6 +165,7 @@ fn main() {
             "--width" => width = v.parse().expect("--width"),
             "--height" => height = v.parse().expect("--height"),
             "--portraits" => portraits = v,
+            "--repick-every" => repick_every = v.parse().expect("--repick-every"),
             other => panic!("unknown argument {other}"),
         }
     }
@@ -178,19 +187,24 @@ fn main() {
     };
     app.session_mut().start_match(setup);
     app.set_menu_open(false);
-    for seat in 0..8u8 {
-        let key = PortraitKey::Local(seat);
-        match portraits.as_str() {
-            "none" => {}
-            "still" => app.portrait_picked(key, vec![0xFF, 0xD8, 0xFF, 0xE0], PORTRAIT_W, PORTRAIT_H, sheet(1)),
-            "animated" => {
-                let file = encode_animated_portrait(PORTRAIT_W as u16, PORTRAIT_H as u16, &[80; 12], &[0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
-                app.portrait_picked(key, file, PORTRAIT_W, PORTRAIT_H * 12, sheet(12));
+    let pick_all = |app: &mut ClientApp, round: u8| {
+        for seat in 0..8u8 {
+            let key = PortraitKey::Local(seat);
+            let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, round];
+            match portraits.as_str() {
+                "none" => {}
+                "still" => app.portrait_picked(key, jpeg, PORTRAIT_W, PORTRAIT_H, sheet(1)),
+                "animated" => {
+                    let file = encode_animated_portrait(PORTRAIT_W as u16, PORTRAIT_H as u16, &[80; 12], &jpeg).unwrap();
+                    app.portrait_picked(key, file, PORTRAIT_W, PORTRAIT_H * 12, sheet(12));
+                }
+                other => panic!("--portraits none|still|animated, not {other}"),
             }
-            other => panic!("--portraits none|still|animated, not {other}"),
         }
-    }
-    let _ = app.drain_host_commands();
+        let _ = app.drain_host_commands();
+    };
+    pick_all(&mut app, 0);
+    let mut repicks = 0u8;
 
     let mut painter = CountingPainter { width: width as u32, height: height as u32, ..CountingPainter::default() };
     let mut total = Counts::default();
@@ -212,6 +226,10 @@ fn main() {
             *t += v;
             *m = (*m).max(v);
         }
+        if repick_every > 0 && f > 0 && f % repick_every == 0 {
+            repicks = repicks.wrapping_add(1);
+            pick_all(&mut app, repicks);
+        }
         if app.session().snapshot().tanks().iter().filter(|t| t.alive).count() <= 1 {
             app.session_mut().restart_round();
             restarts += 1;
@@ -222,7 +240,8 @@ fn main() {
         "{{\"frames\":{frames},\"width\":{width},\"height\":{height},\"portraits\":\"{portraits}\",\"rounds_restarted\":{restarts},\
 \"avg\":{{\"draw_calls\":{:.1},\"sprite_draws\":{:.1},\"text_draws\":{:.1},\"layer_builds\":{:.3},\"new_textures\":{:.3}}},\
 \"max\":{{\"draw_calls\":{},\"sprite_draws\":{},\"text_draws\":{},\"layer_builds\":{},\"new_textures\":{}}},\
-\"textures_total\":{},\"texture_bytes_total\":{}}}",
+\"textures_total\":{},\"texture_bytes_total\":{},\"repicks\":{repicks},\
+\"held_at_end\":{{\"textures\":{},\"texture_bytes\":{},\"client_pixel_bytes\":{}}}}}",
         total.draw_calls as f64 / n,
         total.sprite_draws as f64 / n,
         total.text_draws as f64 / n,
@@ -235,5 +254,8 @@ fn main() {
         max.new_textures,
         total.new_textures,
         total.texture_bytes,
+        painter.sprites.len(),
+        painter.sprites.values().sum::<u64>(),
+        app.portrait_pixels_held(),
     );
 }

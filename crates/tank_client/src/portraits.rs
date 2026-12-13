@@ -8,12 +8,18 @@
 //! frames that are drawn. Decoding and encoding images is left to the platform shell: it
 //! is asked with a [`DecodeRequest`] and answers with [`PortraitStore::decoded`].
 //!
+//! Each picture is one texture: an animated one is drawn a frame at a time out of its
+//! sheet. Once the painter holds the texture the pixels here are dropped, and a texture
+//! that is replaced or cleared is handed back with [`PortraitStore::take_released`] so the
+//! painter can free it.
+//!
 //! Three sets are kept. Local portraits belong to the seats of a game on this device and
 //! are saved; seat 0 is also "my" portrait in an online room. Online portraits are the
 //! ones the room server sent for each seat of the current room. Replay portraits come
 //! from the replay being watched. Only local ones are saved.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub use tank_net::{
     encode_animated_portrait, parse_animated_portrait, MAX_PORTRAIT_BYTES, MAX_PORTRAIT_FRAMES,
@@ -21,8 +27,7 @@ pub use tank_net::{
 };
 use tank_net::portrait_bytes_ok;
 
-use crate::assets::Sprite;
-use crate::painter::BitmapRgba;
+use crate::painter::{BitmapRgba, Painter, SpriteId, SpriteRegion};
 
 /// Width of a stored portrait frame in pixels (three wide, four high).
 pub const PORTRAIT_W: u32 = 144;
@@ -52,11 +57,89 @@ pub struct DecodeRequest {
     pub bytes: Arc<[u8]>,
 }
 
+/// One decoded picture as a single texture: a still picture, or every frame of an
+/// animated one stacked top to bottom.
+#[derive(Debug)]
+pub struct PortraitTexture {
+    pub id: SpriteId,
+    pub width: u32,
+    /// Height of the whole sheet.
+    pub height: u32,
+    pub frame_h: u32,
+    /// Kept until the painter holds the texture.
+    pixels: Mutex<Option<BitmapRgba>>,
+    /// Set when a painter did not have the texture and the pixels were already gone.
+    lost: AtomicBool,
+}
+
+impl PortraitTexture {
+    fn new(sheet: BitmapRgba, frame_h: u32) -> Self {
+        Self {
+            id: crate::assets::next_skin_sprite_id(),
+            width: sheet.width,
+            height: sheet.height,
+            frame_h,
+            pixels: Mutex::new(Some(sheet)),
+            lost: AtomicBool::new(false),
+        }
+    }
+
+    /// Hands the texture to `painter` if it does not have it yet. The pixels are kept
+    /// only for a painter that does not keep textures. Returns whether it can be drawn.
+    pub fn ensure_uploaded(&self, painter: &mut dyn Painter) -> bool {
+        if painter.has_sprite(self.id) {
+            return true;
+        }
+        let Ok(mut pixels) = self.pixels.lock() else {
+            return false;
+        };
+        let Some(bitmap) = pixels.as_ref() else {
+            self.lost.store(true, Ordering::Relaxed);
+            return false;
+        };
+        painter.register_sprite(self.id, bitmap);
+        if painter.has_sprite(self.id) {
+            *pixels = None;
+        }
+        true
+    }
+
+    /// Bytes of pixels still held on this side (0 once the painter has the texture).
+    pub fn held_bytes(&self) -> usize {
+        self.pixels.lock().ok().and_then(|p| p.as_ref().map(|b| b.data.len())).unwrap_or(0)
+    }
+}
+
+/// The frame of a portrait to draw now.
 #[derive(Clone, Debug)]
+pub struct PortraitPicture {
+    pub texture: Arc<PortraitTexture>,
+    pub frame: u32,
+}
+
+impl PortraitPicture {
+    /// Size of one frame in pixels.
+    pub fn size(&self) -> (f32, f32) {
+        (self.texture.width as f32, self.texture.frame_h as f32)
+    }
+
+    /// Where this frame sits in the texture.
+    pub fn region(&self) -> SpriteRegion {
+        let (w, h) = self.size();
+        SpriteRegion { x: 0.0, y: self.frame as f32 * h, w, h }
+    }
+
+    /// Whether both show the same frame of the same texture.
+    pub fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.texture, &other.texture) && self.frame == other.frame
+    }
+}
+
+#[derive(Debug)]
 struct Entry {
     bytes: Arc<[u8]>,
-    /// Decoded frames, empty until the shell answers. One frame for a still picture.
-    frames: Vec<Arc<Sprite>>,
+    /// Decoded picture, `None` until the shell answers.
+    texture: Option<Arc<PortraitTexture>>,
     /// Milliseconds each frame stays up; empty for a still picture.
     delays_ms: Vec<u16>,
     generation: u32,
@@ -69,26 +152,30 @@ impl Entry {
 
     /// The frame to show `now_ms` after an arbitrary start; all players run on the
     /// same clock so the result only depends on the time.
-    fn frame_at(&self, now_ms: f64) -> Option<Arc<Sprite>> {
-        if self.frames.len() <= 1 || self.delays_ms.len() != self.frames.len() {
-            return self.frames.first().cloned();
+    fn frame_at(&self, now_ms: f64) -> Option<PortraitPicture> {
+        let texture = self.texture.clone()?;
+        let count = (texture.height / texture.frame_h.max(1)) as usize;
+        if count <= 1 || self.delays_ms.len() != count {
+            return Some(PortraitPicture { texture, frame: 0 });
         }
         let total: u64 = self.delays_ms.iter().map(|&d| u64::from(d)).sum();
         let mut t = if now_ms.is_finite() && now_ms > 0.0 { now_ms as u64 % total.max(1) } else { 0 };
+        let mut frame = count - 1;
         for (i, &d) in self.delays_ms.iter().enumerate() {
             if t < u64::from(d) {
-                return self.frames.get(i).cloned();
+                frame = i;
+                break;
             }
             t -= u64::from(d);
         }
-        self.frames.last().cloned()
+        Some(PortraitPicture { texture, frame: frame as u32 })
     }
 }
 
 #[derive(Debug, Default)]
 struct Set {
     entries: [Option<Entry>; PORTRAIT_SEATS],
-    shown: [Option<Arc<Sprite>>; PORTRAIT_SEATS],
+    shown: [Option<PortraitPicture>; PORTRAIT_SEATS],
 }
 
 impl Set {
@@ -99,7 +186,7 @@ impl Set {
             let next = entry.as_ref().and_then(|e| e.frame_at(now_ms));
             let same = match (&*shown, &next) {
                 (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (Some(a), Some(b)) => a.same(b),
                 _ => false,
             };
             if !same {
@@ -120,6 +207,7 @@ pub struct PortraitStore {
     now_ms: f64,
     next_generation: u32,
     decode_requests: Vec<DecodeRequest>,
+    released: Vec<SpriteId>,
 }
 
 /// Whether `bytes` can be kept and sent as a portrait: a still JPEG, PNG or WebP of at
@@ -136,9 +224,10 @@ fn picture_and_delays(bytes: &[u8]) -> (&[u8], Vec<u16>) {
     }
 }
 
-/// Cuts a decoded sheet into `count` frames stacked top to bottom. Each frame may be
-/// at most twice the stored size, so a shell that decodes at 2x still fits.
-fn split_frames(sheet: BitmapRgba, count: usize) -> Option<Vec<Arc<Sprite>>> {
+/// Makes one texture of a decoded sheet holding `count` frames stacked top to bottom.
+/// Each frame may be at most twice the stored size, so a shell that decodes at 2x
+/// still fits.
+fn sheet_texture(sheet: BitmapRgba, count: usize) -> Option<Arc<PortraitTexture>> {
     let count_u32 = u32::try_from(count).ok().filter(|&n| n >= 1)?;
     if !sheet.height.is_multiple_of(count_u32) {
         return None;
@@ -147,20 +236,7 @@ fn split_frames(sheet: BitmapRgba, count: usize) -> Option<Vec<Arc<Sprite>>> {
     if sheet.width > PORTRAIT_W * 2 || frame_h > PORTRAIT_H * 2 || frame_h == 0 {
         return None;
     }
-    if count == 1 {
-        return Some(vec![Arc::new(Sprite::new(sheet, (0.0, 0.0)))]);
-    }
-    let row = sheet.width as usize * 4;
-    let frame_bytes = row * frame_h as usize;
-    let frames = sheet
-        .data
-        .chunks_exact(frame_bytes)
-        .map(|chunk| {
-            let bitmap = BitmapRgba::new(sheet.width, frame_h, chunk.to_vec())?;
-            Some(Arc::new(Sprite::new(bitmap, (0.0, 0.0))))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    (frames.len() == count).then_some(frames)
+    Some(Arc::new(PortraitTexture::new(sheet, frame_h)))
 }
 
 /// The pictures of a set, as a replay keeps them: seats inside the game only.
@@ -203,6 +279,19 @@ impl PortraitStore {
         set.entries.get(i)?.as_ref()
     }
 
+    /// Puts a new entry (or none) in a seat, handing back the old texture.
+    fn replace(&mut self, key: PortraitKey, entry: Option<Entry>) -> bool {
+        let Some(slot) = self.slot_mut(key) else {
+            return false;
+        };
+        let old = std::mem::replace(slot, entry);
+        let had = old.is_some();
+        if let Some(id) = old.and_then(|e| e.texture).map(|t| t.id) {
+            self.released.push(id);
+        }
+        had
+    }
+
     fn refresh_sprites(&mut self) {
         let now = self.now_ms;
         self.local.refresh(now);
@@ -219,6 +308,7 @@ impl PortraitStore {
     /// Returns whether a local seat's picture changed, which the game view must be told.
     pub fn animate(&mut self, now_ms: f64) -> bool {
         self.now_ms = now_ms;
+        self.redecode_lost();
         let local = self.local.refresh(now_ms);
         self.online.refresh(now_ms);
         self.replay.refresh(now_ms);
@@ -233,14 +323,15 @@ impl PortraitStore {
             return false;
         }
         let (_, delays_ms) = picture_and_delays(&bytes);
-        let Some(frames) = split_frames(bitmap, delays_ms.len().max(1)) else {
+        let Some(texture) = sheet_texture(bitmap, delays_ms.len().max(1)) else {
             return false;
         };
+        if self.slot_mut(key).is_none() {
+            return false;
+        }
         let generation = self.bump();
-        let Some(slot) = self.slot_mut(key) else {
-            return false;
-        };
-        *slot = Some(Entry { bytes: Arc::from(bytes), frames, delays_ms, generation });
+        let entry = Entry { bytes: Arc::from(bytes), texture: Some(texture), delays_ms, generation };
+        self.replace(key, Some(entry));
         self.decode_requests.retain(|r| r.key != key);
         self.refresh_sprites();
         true
@@ -258,13 +349,13 @@ impl PortraitStore {
         if self.entry(key).is_some_and(|e| &*e.bytes == bytes) {
             return false;
         }
+        if self.slot_mut(key).is_none() {
+            return false;
+        }
         let generation = self.bump();
         let (picture, delays_ms) = picture_and_delays(bytes);
         let picture: Arc<[u8]> = Arc::from(picture);
-        let Some(slot) = self.slot_mut(key) else {
-            return false;
-        };
-        *slot = Some(Entry { bytes: Arc::from(bytes), frames: Vec::new(), delays_ms, generation });
+        self.replace(key, Some(Entry { bytes: Arc::from(bytes), texture: None, delays_ms, generation }));
         self.decode_requests.retain(|r| r.key != key);
         self.decode_requests.push(DecodeRequest { key, generation, bytes: picture });
         self.refresh_sprites();
@@ -279,17 +370,19 @@ impl PortraitStore {
         if entry.generation != generation {
             return false;
         }
-        let Some(frames) = split_frames(bitmap, entry.frame_count()) else {
+        let Some(texture) = sheet_texture(bitmap, entry.frame_count()) else {
             return false;
         };
-        entry.frames = frames;
+        if let Some(old) = entry.texture.replace(texture) {
+            self.released.push(old.id);
+        }
         self.refresh_sprites();
         true
     }
 
     pub fn clear(&mut self, key: PortraitKey) -> bool {
         self.decode_requests.retain(|r| r.key != key);
-        let changed = self.slot_mut(key).and_then(Option::take).is_some();
+        let changed = self.replace(key, None);
         if changed {
             self.refresh_sprites();
         }
@@ -328,18 +421,62 @@ impl PortraitStore {
         std::mem::take(&mut self.decode_requests)
     }
 
+    /// Textures of pictures that were replaced or cleared, for the painter to free.
+    pub fn take_released(&mut self) -> Vec<SpriteId> {
+        std::mem::take(&mut self.released)
+    }
+
+    /// Asks the shell again for pictures whose pixels were dropped after upload but
+    /// that a painter no longer has.
+    fn redecode_lost(&mut self) {
+        let mut lost = Vec::new();
+        for (set, make) in [
+            (&self.local, PortraitKey::Local as fn(u8) -> PortraitKey),
+            (&self.online, PortraitKey::Online),
+            (&self.replay, PortraitKey::Replay),
+        ] {
+            for (i, entry) in set.entries.iter().enumerate() {
+                let Some(e) = entry else { continue };
+                if e.texture.as_ref().is_some_and(|t| t.lost.load(Ordering::Relaxed)) {
+                    lost.push((make(i as u8), e.bytes.clone()));
+                }
+            }
+        }
+        for (key, bytes) in lost {
+            let generation = self.bump();
+            let Some(Some(entry)) = self.slot_mut(key) else { continue };
+            entry.generation = generation;
+            if let Some(old) = entry.texture.take() {
+                self.released.push(old.id);
+            }
+            let picture: Arc<[u8]> = Arc::from(picture_and_delays(&bytes).0);
+            self.decode_requests.retain(|r| r.key != key);
+            self.decode_requests.push(DecodeRequest { key, generation, bytes: picture });
+        }
+    }
+
+    /// Pixels still held on this side, in bytes, over every picture.
+    pub fn held_bytes(&self) -> usize {
+        [&self.local, &self.online, &self.replay]
+            .iter()
+            .flat_map(|set| set.entries.iter().flatten())
+            .filter_map(|e| e.texture.as_ref())
+            .map(|t| t.held_bytes())
+            .sum()
+    }
+
     /// Pictures to draw for a local game, by seat.
-    pub fn local_sprites(&self) -> &[Option<Arc<Sprite>>] {
+    pub fn local_sprites(&self) -> &[Option<PortraitPicture>] {
         &self.local.shown
     }
 
     /// Pictures to draw in an online room, by seat.
-    pub fn online_sprites(&self) -> &[Option<Arc<Sprite>>] {
+    pub fn online_sprites(&self) -> &[Option<PortraitPicture>] {
         &self.online.shown
     }
 
     /// Pictures to draw for the replay being watched, by seat.
-    pub fn replay_sprites(&self) -> &[Option<Arc<Sprite>>] {
+    pub fn replay_sprites(&self) -> &[Option<PortraitPicture>] {
         &self.replay.shown
     }
 }
@@ -389,6 +526,30 @@ mod tests {
     }
 
     #[test]
+    fn textures_are_handed_back_when_replaced_or_cleared() {
+        let file = encode_animated_portrait(3, 4, &[100, 300], &jpeg(7)).unwrap();
+        let sheet = || BitmapRgba::new(3, 8, vec![7; 96]).unwrap();
+        let mut store = PortraitStore::new();
+        assert!(store.set_picked(PortraitKey::Local(1), file.clone(), sheet()));
+        assert_eq!(store.held_bytes(), 96, "pixels stay until a painter takes them");
+        let first = store.local_sprites()[1].clone().unwrap();
+        assert!(store.take_released().is_empty());
+
+        assert!(store.set_picked(PortraitKey::Local(1), jpeg(3), BitmapRgba::new(3, 4, vec![1; 48]).unwrap()));
+        assert_eq!(store.take_released(), [first.texture.id]);
+        let still = store.local_sprites()[1].clone().unwrap();
+        assert!(store.set_bytes(PortraitKey::Local(1), &file), "new bytes wait for decoding");
+        assert_eq!(store.take_released(), [still.texture.id]);
+        assert!(store.local_sprites()[1].is_none());
+        let req = store.take_decode_requests().pop().unwrap();
+        assert!(store.decoded(PortraitKey::Local(1), req.generation, sheet()));
+        let decoded = store.local_sprites()[1].clone().unwrap();
+        assert!(store.clear(PortraitKey::Local(1)));
+        assert_eq!(store.take_released(), [decoded.texture.id]);
+        assert!(store.take_released().is_empty());
+    }
+
+    #[test]
     fn animated_pictures_split_into_frames_and_follow_the_clock() {
         let mut store = PortraitStore::new();
         let file = encode_animated_portrait(3, 4, &[100, 300], &jpeg(7)).unwrap();
@@ -402,13 +563,14 @@ mod tests {
         assert!(store.decoded(PortraitKey::Online(1), req.generation, sheet()));
         store.animate(50.0);
         let first = store.online_sprites()[1].clone().unwrap();
-        assert_eq!(first.image.height, 4);
-        assert_eq!(first.image.data[0], 0);
+        assert_eq!(first.size(), (3.0, 4.0));
+        assert_eq!(first.region(), SpriteRegion { x: 0.0, y: 0.0, w: 3.0, h: 4.0 });
         store.animate(150.0);
         let second = store.online_sprites()[1].clone().unwrap();
-        assert_eq!(second.image.data[0], 48, "the second frame starts half way down the sheet");
+        assert!(Arc::ptr_eq(&first.texture, &second.texture), "every frame comes from one texture");
+        assert_eq!(second.region().y, 4.0, "the second frame starts half way down the sheet");
         store.animate(410.0);
-        assert!(Arc::ptr_eq(store.online_sprites()[1].as_ref().unwrap(), &first), "the loop restarts");
+        assert!(store.online_sprites()[1].as_ref().unwrap().same(&first), "the loop restarts");
 
         // A picked animated picture shows at once; only local changes ask for a redraw.
         assert!(store.set_picked(PortraitKey::Local(2), file.clone(), sheet()));

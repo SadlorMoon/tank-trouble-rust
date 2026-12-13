@@ -240,7 +240,7 @@ fn weapon_index(weapon: WeaponKind) -> usize {
 
 /// Allocates monotonically increasing skin `SpriteId`s in `1..0x7FFF_FFFF`
 /// (`0x8000_0000..` is reserved for `vfx` procedural radial sprites).
-fn next_skin_sprite_id() -> SpriteId {
+pub(crate) fn next_skin_sprite_id() -> SpriteId {
     static NEXT: AtomicU32 = AtomicU32::new(1);
     loop {
         let cur = NEXT.load(Ordering::Relaxed);

@@ -1099,6 +1099,12 @@ impl ClientApp {
         }
     }
 
+    /// Portrait pixel bytes still kept on this side (they are dropped once the painter
+    /// holds each texture).
+    pub fn portrait_pixels_held(&self) -> usize {
+        self.portraits.held_bytes()
+    }
+
     fn sync_local_portraits(&mut self) {
         self.session.set_portraits(self.portraits.local_sprites());
         self.session.set_portrait_files(self.portraits.local_files());
@@ -2554,6 +2560,9 @@ impl ClientApp {
         viewport: Viewport,
         dt_ms: Option<f64>,
     ) -> BusyFrameCounts {
+        for id in self.portraits.take_released() {
+            painter.release_sprite(id);
+        }
         let mut viewport = viewport;
         if !self.menu_open {
             viewport.touch_controls = self.touch.control_circles(viewport);
@@ -8296,6 +8305,9 @@ mod tests {
         fn has_sprite(&self, id: SpriteId) -> bool {
             self.sprites.contains_key(&id)
         }
+        fn release_sprite(&mut self, id: SpriteId) {
+            self.sprites.remove(&id);
+        }
         fn draw_sprite(
             &mut self,
             _id: SpriteId,
@@ -8497,17 +8509,41 @@ mod tests {
         assert!(app.portraits.animate(150.0));
         app.sync_local_portraits();
         let b = app.session.portraits[1].clone().unwrap();
-        assert!(!std::sync::Arc::ptr_eq(&a, &b));
+        assert!(!a.same(&b));
+        assert!(std::sync::Arc::ptr_eq(&a.texture, &b.texture), "both frames come from one texture");
 
         // A new frame of the picture is drawn under the cached side cards, so the
         // cards themselves are not rebuilt for it.
         let mut painter = TestPainter::new(1280, 720);
+        assert_eq!(app.portraits.held_bytes(), 96);
         let _ = app.render_frame(&mut painter, vp, Some(1.0));
         let before = painter.layers.clone();
         let shown = app.session.portraits[1].clone().unwrap();
+        assert!(painter.has_sprite(shown.texture.id));
+        assert_eq!(app.portraits.held_bytes(), 0, "the painter holds the pixels now");
         let _ = app.render_frame(&mut painter, vp, Some(100.0));
-        assert!(!std::sync::Arc::ptr_eq(&shown, app.session.portraits[1].as_ref().unwrap()));
+        assert!(!shown.same(app.session.portraits[1].as_ref().unwrap()));
         assert_eq!(painter.layers, before);
+
+        // A replaced picture's texture is freed by the painter on the next frame.
+        app.portrait_picked(PortraitKey::Local(0), vec![0xFF, 0xD8, 0xFF, 0xE0, 8], 3, 4, vec![5; 48]);
+        let _ = app.drain_host_commands();
+        let _ = app.render_frame(&mut painter, vp, Some(16.0));
+        let old = app.session.portraits[0].clone().unwrap();
+        assert!(painter.has_sprite(old.texture.id));
+        app.portrait_picked(PortraitKey::Local(0), vec![0xFF, 0xD8, 0xFF, 0xE0, 9], 3, 4, vec![6; 48]);
+        let _ = app.drain_host_commands();
+        let _ = app.render_frame(&mut painter, vp, Some(16.0));
+        assert!(!painter.has_sprite(old.texture.id));
+        assert!(app.portraits.clear(PortraitKey::Local(0)));
+        app.sync_local_portraits();
+
+        // A painter that does not have the texture any more gets it decoded again.
+        let mut fresh = TestPainter::new(1280, 720);
+        let _ = app.render_frame(&mut fresh, vp, Some(16.0));
+        let _ = app.render_frame(&mut fresh, vp, Some(16.0));
+        let cmds = app.drain_host_commands();
+        assert!(cmds.iter().any(|c| matches!(c, HostCommand::DecodePortrait { key: PortraitKey::Local(1), .. })), "{cmds:?}");
 
         // A replay of this game keeps the file, and watching it decodes the picture again.
         app.session.step_ticks_exact(40, vp);

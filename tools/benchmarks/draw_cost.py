@@ -6,7 +6,11 @@ numbers are what the browser's Canvas 2D would be asked to do per frame, plus th
 client core's own CPU time on this machine. Browser drawing time itself needs a real
 device.
 
-    python3 tools/benchmarks/draw_cost.py [--frames 1500] [--width 1920 --height 1080]
+    python3 tools/benchmarks/draw_cost.py [--frames 1500] [--width 1920 --height 1080] [--repick-every 0]
+
+`held_at_end` says what is still kept after the run: textures in the painter and pixel
+bytes in the client. With `--repick-every N` every seat gets a new picture each N frames,
+so a texture count that keeps growing would show a leak.
 """
 import argparse
 import json
@@ -19,13 +23,14 @@ ROOT = Path(__file__).resolve().parents[2]
 EXE = ROOT / "target" / "release" / "examples" / ("draw_cost.exe" if sys.platform == "win32" else "draw_cost")
 
 
-def run(frames, width, height, portraits, repeats):
+def run(frames, width, height, portraits, repeats, repick_every=0):
     best = None
     report = None
     for _ in range(repeats):
         start = time.perf_counter()
         out = subprocess.run(
-            [str(EXE), "--frames", str(frames), "--width", str(width), "--height", str(height), "--portraits", portraits],
+            [str(EXE), "--frames", str(frames), "--width", str(width), "--height", str(height), "--portraits", portraits,
+             "--repick-every", str(repick_every)],
             check=True, capture_output=True, text=True,
         ).stdout
         took = time.perf_counter() - start
@@ -41,6 +46,7 @@ def main(argv=None):
     ap.add_argument("--width", type=int, default=1920)
     ap.add_argument("--height", type=int, default=1080)
     ap.add_argument("--repeats", type=int, default=3, help="best of N runs for the time")
+    ap.add_argument("--repick-every", type=int, default=0, help="new pictures for every seat each N frames")
     ap.add_argument("--no-build", action="store_true", help="use the example binary as it is")
     args = ap.parse_args(argv)
     if not args.no_build:
@@ -49,7 +55,7 @@ def main(argv=None):
     if not EXE.exists():
         print(f"missing {EXE.name}; build it with: cargo build --release -p tank_client --example draw_cost", file=sys.stderr)
         return 2
-    rows = [run(args.frames, args.width, args.height, p, args.repeats) for p in ("none", "still", "animated")]
+    rows = [run(args.frames, args.width, args.height, p, args.repeats, args.repick_every) for p in ("none", "still", "animated")]
     print(json.dumps(rows, ensure_ascii=False, indent=1))
     return 0
 

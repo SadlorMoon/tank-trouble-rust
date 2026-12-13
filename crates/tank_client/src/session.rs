@@ -348,7 +348,7 @@ pub struct GameSession {
     use_skin: bool,
     show_probes: bool,
     /// Side-card pictures for the local seats, set by the app.
-    pub(crate) portraits: Vec<Option<std::sync::Arc<crate::assets::Sprite>>>,
+    pub(crate) portraits: Vec<Option<crate::portraits::PortraitPicture>>,
     /// The same pictures as files, saved into this game's replays.
     portrait_files: Vec<Option<std::sync::Arc<[u8]>>>,
     menu_paused: bool,
@@ -1045,7 +1045,7 @@ impl GameSession {
         self.portrait_files = files;
     }
 
-    pub fn set_portraits(&mut self, portraits: &[Option<std::sync::Arc<crate::assets::Sprite>>]) {
+    pub fn set_portraits(&mut self, portraits: &[Option<crate::portraits::PortraitPicture>]) {
         self.portraits.clear();
         self.portraits.extend_from_slice(portraits);
     }
