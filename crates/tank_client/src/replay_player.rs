@@ -265,6 +265,11 @@ impl BarGeometry {
     }
 }
 
+/// A jump to a kill lands this many ticks (2 s) before it.
+pub const KILL_LEAD_TICKS: u32 = 50;
+/// A timeline click this close to a kill marker (bar pixels) jumps to that kill.
+const KILL_MARKER_SNAP_PX: f32 = 5.0;
+
 type ActiveAimSlots = [(Option<Point>, Option<Point>); MAX_TANKS];
 
 struct ReplayKeyframe {
@@ -292,6 +297,8 @@ pub struct ReplayPlayer {
     current_tick: u32,
     keyframes: Vec<ReplayKeyframe>,
     kill_ticks: Vec<u32>,
+    /// Who scored each entry of `kill_ticks` (`None` when the tick only had an unowned hit).
+    kill_owners: Vec<Option<usize>>,
     speed: ReplaySpeed,
     paused: bool,
     selected_slot: usize,
@@ -351,6 +358,7 @@ impl ReplayPlayer {
         let mut keyframes =
             Vec::with_capacity((replay.total_ticks / KEYFRAME_INTERVAL) as usize + 2);
         let mut kill_ticks = Vec::new();
+        let mut kill_owners = Vec::new();
         let mut inputs_scratch = Vec::with_capacity(tank_count);
         let mut hits_scratch = Vec::with_capacity(tank_count);
 
@@ -381,12 +389,14 @@ impl ReplayPlayer {
                 return Err(format!("回放预扫描在第 {tick_idx} 帧步进失败"));
             }
 
-            let had_kill_event = scan_battle
-                .last_events()
-                .iter()
-                .any(|ev| matches!(ev, SimEvent::Kill { .. }));
-            if had_kill_event || !hits_scratch.is_empty() {
+            let killer = scan_battle.last_events().iter().find_map(|ev| match ev {
+                SimEvent::Kill { owner, .. } => Some(*owner),
+                _ => None,
+            });
+            if killer.is_some() || !hits_scratch.is_empty() {
+                // One entry per tick, pushed in tick order, so the list stays sorted and unique.
                 kill_ticks.push(tick_idx + 1);
+                kill_owners.push(killer);
             }
         }
 
@@ -398,8 +408,6 @@ impl ReplayPlayer {
             });
         }
 
-        kill_ticks.sort_unstable();
-        kill_ticks.dedup();
 
         let initial_battle = Battle::from_state_bytes(&keyframes[0].state_bytes)
             .map_err(|e| format!("还原回放第 0 帧状态失败: {e}"))?;
@@ -416,6 +424,7 @@ impl ReplayPlayer {
             current_tick: 0,
             keyframes,
             kill_ticks,
+            kill_owners,
             speed: ReplaySpeed::X100,
             paused: false,
             selected_slot: 0,
@@ -532,6 +541,60 @@ impl ReplayPlayer {
 
     pub fn kill_ticks(&self) -> &[u32] {
         &self.kill_ticks
+    }
+
+    /// Where a jump to a kill lands: two seconds before it, so the run-up is on screen.
+    fn kill_jump_target(kill_tick: u32) -> u32 {
+        kill_tick.saturating_sub(KILL_LEAD_TICKS)
+    }
+
+    /// Jumps to the run-up of the next (or previous) kill and pauses there. Returns the tick it
+    /// landed on, or `None` when there is no kill that way or a takeover is running.
+    pub fn jump_to_kill(&mut self, forward: bool) -> Option<u32> {
+        if self.takeover.is_some() {
+            return None;
+        }
+        let now = self.current_tick;
+        let target = if forward {
+            self.kill_ticks.iter().map(|&k| Self::kill_jump_target(k)).find(|&t| t > now)?
+        } else {
+            // Skip the run-up we are already watching, so a second press goes one kill further back.
+            let floor = now.saturating_sub(KILL_LEAD_TICKS / 2);
+            self.kill_ticks.iter().rev().map(|&k| Self::kill_jump_target(k)).find(|&t| t < floor)?
+        };
+        self.paused = true;
+        self.seek_to_tick(target);
+        Some(target)
+    }
+
+    /// The kill marker under a timeline click, if any (within a few pixels of the bar).
+    fn kill_marker_near(&self, lx: f32) -> Option<u32> {
+        let total = self.replay.total_ticks.max(1) as f32;
+        self.kill_ticks
+            .iter()
+            .map(|&k| (k, (TRACK_LOCAL_X + (k as f32 / total).clamp(0.0, 1.0) * TRACK_LOCAL_W - lx).abs()))
+            .filter(|&(_, d)| d <= KILL_MARKER_SNAP_PX)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(k, _)| k)
+    }
+
+    fn kill_marker_rgb(&self, index: usize) -> u32 {
+        let snap = self.snapshot();
+        match self.kill_owners.get(index).copied().flatten() {
+            Some(owner) if owner < snap.tanks().len() => {
+                let laika = owner == 1 && self.is_laika_1v1_look();
+                TankColors::player_for_snapshot(owner, snap, laika).turret
+            }
+            _ => COL_RED_4399,
+        }
+    }
+
+    fn is_laika_1v1_look(&self) -> bool {
+        self.snapshot().tanks().len() == 2
+            && self
+                .player_names
+                .get(1)
+                .is_some_and(|n| n.to_ascii_lowercase().starts_with("laika"))
     }
 
     pub fn keyframe_count(&self) -> usize {
@@ -926,7 +989,10 @@ impl ReplayPlayer {
                 ReplayBarAction::StepForward
             }
             BarHoverTarget::Timeline => {
-                let tick = geom.tick_at_local_x(lx, self.replay.total_ticks);
+                let tick = match self.kill_marker_near(lx) {
+                    Some(kill) if self.takeover.is_none() => Self::kill_jump_target(kill),
+                    _ => geom.tick_at_local_x(lx, self.replay.total_ticks),
+                };
                 self.paused = true;
                 self.seek_to_tick(tick);
                 ReplayBarAction::SeekTick(tick)
@@ -1001,6 +1067,10 @@ impl ReplayPlayer {
             painter.set_transform(Affine2d::scale(viewport.dpr, viewport.dpr));
             painter.fill_rounded_rect(r.x, y, r.w, 3.0, 1.5, Rgba::rgb(COL_TRACK_BG).with_alpha(150));
             painter.fill_rounded_rect(r.x, y, r.w * frac, 3.0, 1.5, Rgba::rgb(COL_BLUE_ACTION).with_alpha(200));
+            for (i, &kt) in self.kill_ticks.iter().enumerate() {
+                let kx = r.x + r.w * (kt as f32 / total).clamp(0.0, 1.0);
+                painter.fill_rect(kx - 1.0, y - 2.0, 2.0, 5.0, Rgba::rgb(self.kill_marker_rgb(i)).with_alpha(220));
+            }
             painter.set_transform(Affine2d::IDENTITY);
             return;
         }
@@ -1218,18 +1288,20 @@ impl ReplayPlayer {
             );
         }
 
-        // Red kill markers along the scrubber timeline
-        for &kt in &self.kill_ticks {
+        // Kill markers along the scrubber timeline, in the killer's color (red when unknown).
+        for (i, &kt) in self.kill_ticks.iter().enumerate() {
             let k_frac = (kt as f32 / total).clamp(0.0, 1.0);
             let mx = TRACK_LOCAL_X + k_frac * TRACK_LOCAL_W;
+            let rgb = self.kill_marker_rgb(i);
             painter.fill_rounded_rect(
                 mx - 1.1,
                 TRACK_LOCAL_Y - 4.0,
                 2.2,
                 TRACK_LOCAL_H + 8.0,
                 1.0,
-                Rgba::rgba(COL_RED_4399, 236),
+                Rgba::rgba(rgb, 236),
             );
+            painter.fill_circle(mx, TRACK_LOCAL_Y - 5.0, 2.2, Rgba::rgba(rgb, 236));
         }
 
         // Playhead knob
@@ -1781,6 +1853,46 @@ mod tests {
             player.on_bar_pointer_down(ex_css, ey_css, vp),
             Some(ReplayBarAction::ExitReplay)
         );
+    }
+
+    #[test]
+    fn kill_markers_know_the_killer_and_arrows_jump_to_the_run_up() {
+        let (raw, _) = record_v2_replay_with_kill_mouse_and_teamsay();
+        let mut player = ReplayPlayer::from_ttrep_bytes(&raw).expect("decode v2 replay");
+        let kills = player.kill_ticks().to_vec();
+        assert_eq!(player.kill_owners.len(), kills.len());
+        assert!(kills.windows(2).all(|w| w[0] < w[1]), "one sorted entry per tick");
+        let first = kills[0];
+        let owner = player.kill_owners[0].expect("the first kill has a killer");
+        assert!(owner < 2);
+
+        let landing = ReplayPlayer::kill_jump_target(first);
+        assert_eq!(player.jump_to_kill(true), Some(landing));
+        assert!(player.is_paused());
+        assert_eq!(player.current_tick(), landing);
+        // Pressing back while watching that run-up goes further back, and there is nothing earlier.
+        assert_eq!(player.jump_to_kill(false), None);
+        player.seek_to_tick(player.total_ticks());
+        assert_eq!(player.jump_to_kill(true), None);
+        assert_eq!(
+            player.jump_to_kill(false),
+            Some(ReplayPlayer::kill_jump_target(*kills.last().unwrap()))
+        );
+
+        // A click right on a marker lands on its run-up instead of the raw spot.
+        let vp = Viewport::compute(1280.0, 720.0, 1.0, 1.0);
+        let geom = player.bar_geom(vp);
+        let total = player.total_ticks() as f32;
+        let lx = TRACK_LOCAL_X + first as f32 / total * TRACK_LOCAL_W + 2.0;
+        assert_eq!(player.kill_marker_near(lx), Some(first));
+        let cx = geom.card_css.x + lx * geom.scale;
+        let cy = geom.card_css.y + (TRACK_LOCAL_Y + TRACK_LOCAL_H * 0.5) * geom.scale;
+        player.note_activity();
+        assert_eq!(
+            player.on_bar_pointer_down(cx, cy, vp),
+            Some(ReplayBarAction::SeekTick(landing))
+        );
+        assert_eq!(player.current_tick(), landing);
     }
 
     #[test]

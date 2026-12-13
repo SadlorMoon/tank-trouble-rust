@@ -2191,7 +2191,7 @@ impl ClientApp {
                 _ => {}
             }
         } else {
-            // Replay-mode specific controls (`Space`, `←/→`, `G` takeover, `Tab` slot cycle)
+            // Replay-mode specific controls (`Space`, `←/→`, `↑/↓` previous/next kill, `G` takeover, `Tab` slot cycle)
             if self.replay_player.is_some() {
                 match key {
                     KeyCode::KeyG => {
@@ -2251,6 +2251,26 @@ impl ClientApp {
                                     rp.step_forward_one();
                                 }
                                 self.sync_replay_after_seek();
+                            }
+                            return true;
+                        }
+                    }
+                    KeyCode::ArrowUp | KeyCode::ArrowDown => {
+                        let takeover = self
+                            .replay_player
+                            .as_ref()
+                            .is_some_and(ReplayPlayer::is_takeover_active);
+                        if !takeover {
+                            if is_press_edge {
+                                let forward = key == KeyCode::ArrowDown;
+                                let jumped = self
+                                    .replay_player
+                                    .as_mut()
+                                    .and_then(|rp| rp.jump_to_kill(forward))
+                                    .is_some();
+                                if jumped {
+                                    self.sync_replay_after_seek();
+                                }
                             }
                             return true;
                         }
