@@ -121,14 +121,17 @@
   Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
   cmd /c tools\build_wasm.cmd
   ```
-- **Linux 逐字节可重现构建条件**（用于独立审计核对随仓二进制 SHA-256）：
-  - 工具链：`rustc / cargo 1.100.1` + target `wasm32-unknown-unknown` + `wasm-bindgen-cli 0.2.130`；
-  - 使用干净 `CARGO_HOME=/tmp/tank-cargo-home`、空 target 目录、无 `RUSTFLAGS`：
+- **Linux 逐字节可重现构建条件**（用于独立审计核对随仓二进制 SHA-256；12-13 外部审计用两套空 target 复现过随仓三件套）：
+  - 工具链：`rustc / cargo 1.97.0` + target `wasm32-unknown-unknown` + 从 crates.io 源码安装的 `wasm-bindgen-cli 0.2.130`（`cargo install wasm-bindgen-cli --version 0.2.130 --locked`）。换成官方预编译的同版本 CLI 只会让 `tank_web_bg.wasm` 的 `producers` 段多出版本标识（约 12 字节），代码不变，但整文件比对会不同；换成别的 rustc（例如 1.100.1）三个文件都会不同。
+  - 空 target 目录、无 `RUSTFLAGS`，把实际 `CARGO_HOME` 映成 `/cargo`（否则 wasm 里会带本机路径）：
     ```bash
-    CARGO_HOME=/tmp/tank-cargo-home cargo build -p tank_web -p tank_sim_wasm --target wasm32-unknown-unknown --release --locked
+    env -u RUSTFLAGS CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
+      cargo build -p tank_web -p tank_sim_wasm --target wasm32-unknown-unknown --release --locked
     wasm-bindgen --target web --no-typescript --out-dir web/pkg target/wasm32-unknown-unknown/release/tank_web.wasm
     cp target/wasm32-unknown-unknown/release/tank_sim_wasm.wasm sdk/sim.wasm
+    sha256sum web/pkg/tank_web.js web/pkg/tank_web_bg.wasm sdk/sim.wasm
     ```
+  - 门禁（测试、两条 clippy）也以 1.97.0 为准：1.100.1 下测试照样全过，但 clippy 会报新增的 lint（最先是 `tank_net` 的 `chunks_exact`）。升级 Rust 版本另做一件事、先问用户，不在业务修复里顺带改，也不整批关 lint。
 
 ### 3. 开发诊断入口与黑盒 SDK 打包
 
