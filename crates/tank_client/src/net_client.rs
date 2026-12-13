@@ -1768,7 +1768,7 @@ pub(crate) mod tests {
             your_slot: None,
             is_host: false,
             room_id: "watch".into(),
-            config: cfg.clone(),
+            config: cfg,
             seats,
         };
         client.on_ws_binary(&welcome.encode(), 0.0).unwrap();
