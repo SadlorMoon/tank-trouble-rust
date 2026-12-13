@@ -347,6 +347,8 @@ pub struct GameSession {
     show_probes: bool,
     /// Side-card pictures for the local seats, set by the app.
     pub(crate) portraits: Vec<Option<std::sync::Arc<crate::assets::Sprite>>>,
+    /// The same pictures as files, saved into this game's replays.
+    portrait_files: Vec<Option<std::sync::Arc<[u8]>>>,
     menu_paused: bool,
 }
 
@@ -400,6 +402,7 @@ impl GameSession {
             use_skin: true,
             show_probes: false,
             portraits: Vec::new(),
+            portrait_files: Vec::new(),
             menu_paused: false,
         }
     }
@@ -1036,6 +1039,10 @@ impl GameSession {
     }
 
     /// Pictures shown on the side cards of local seats.
+    pub fn set_portrait_files(&mut self, files: Vec<Option<std::sync::Arc<[u8]>>>) {
+        self.portrait_files = files;
+    }
+
     pub fn set_portraits(&mut self, portraits: &[Option<std::sync::Arc<crate::assets::Sprite>>]) {
         self.portraits.clear();
         self.portraits.extend_from_slice(portraits);
@@ -1128,9 +1135,10 @@ impl GameSession {
             .unwrap_or_else(|| format!("玩家 {}", id + 1))
     }
 
-    fn seal_recorder_entry(&mut self, min_ticks: u32) -> Option<RecordedLocalReplay> {
+    pub(crate) fn seal_recorder_entry(&mut self, min_ticks: u32) -> Option<RecordedLocalReplay> {
         if self.recorder.overflowed(){self.replay_overflow_notice=true;}
-        let rep = self.recorder.build_replay(min_ticks)?;
+        let mut rep = self.recorder.build_replay(min_ticks)?;
+        rep.portraits = crate::portraits::replay_portrait_files(&self.portrait_files, usize::from(rep.tank_count));
         let bytes = rep.encode().ok()?;
         self.replay_seq = self.replay_seq.saturating_add(1);
         let seq = self.replay_seq;

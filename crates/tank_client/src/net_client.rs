@@ -141,6 +141,8 @@ pub struct NetClient {
     /// My portrait file, sent to every room I join (empty when I have none).
     own_portrait: Vec<u8>,
     portrait_events: Vec<PortraitEvent>,
+    /// Seat pictures of the current room as the server sent them, kept for replays.
+    room_portraits: Vec<Option<std::sync::Arc<[u8]>>>,
 }
 
 /// Portrait changes for the screen that shows the room.
@@ -196,6 +198,7 @@ impl NetClient {
             completed_replays: Vec::new(),
             own_portrait: Vec::new(),
             portrait_events: Vec::new(),
+            room_portraits: Vec::new(),
         }
     }
 
@@ -209,6 +212,18 @@ impl NetClient {
             let msg = ClientMsg::SetPortrait { bytes: self.own_portrait.clone() };
             self.enqueue_msg(&msg);
         }
+    }
+
+    /// As host, sets a server bot seat's picture; the room sends it back to everyone.
+    pub fn set_seat_portrait(&mut self, slot: u8, bytes: Vec<u8>) {
+        if self.state != NetConnState::Disconnected {
+            self.enqueue_msg(&ClientMsg::SetSeatPortrait { slot, bytes });
+        }
+    }
+
+    fn reset_portraits(&mut self) {
+        self.room_portraits.clear();
+        self.portrait_events.push(PortraitEvent::Reset);
     }
 
     pub fn drain_portrait_events(&mut self) -> Vec<PortraitEvent> {
@@ -429,7 +444,7 @@ impl NetClient {
         self.interpolator = None;
         self.interp_elapsed_ms = 0.0;
         self.recorder = None;
-        self.portrait_events.push(PortraitEvent::Reset);
+        self.reset_portraits();
 
         self.outbound.push(NetOutbound::Connect { ws_url: clean_url });
     }
@@ -459,7 +474,7 @@ impl NetClient {
         self.interpolator = None;
         self.interp_elapsed_ms = 0.0;
         self.recorder = None;
-        self.portrait_events.push(PortraitEvent::Reset);
+        self.reset_portraits();
     }
 
     pub fn on_ws_open(&mut self) {
@@ -512,7 +527,7 @@ impl NetClient {
                 self.brawl_mode = config.brawl_mode;
                 self.sync_seats(seats);
                 // Also tells the server that this client can show other players' pictures.
-                self.portrait_events.push(PortraitEvent::Reset);
+                self.reset_portraits();
                 let msg = ClientMsg::SetPortrait {
                     bytes: if self.role == SeatRole::Human { self.own_portrait.clone() } else { Vec::new() },
                 };
@@ -567,6 +582,13 @@ impl NetClient {
                 }
             }
             ServerMsg::Portrait { slot, bytes } => {
+                let i = usize::from(slot);
+                if i < tank_core::MAX_TANKS {
+                    if self.room_portraits.len() <= i {
+                        self.room_portraits.resize(i + 1, None);
+                    }
+                    self.room_portraits[i] = (!bytes.is_empty()).then(|| std::sync::Arc::from(bytes.as_slice()));
+                }
                 self.portrait_events.push(PortraitEvent::Set { slot, bytes });
             }
             ServerMsg::Error { code, message } => {
@@ -598,7 +620,7 @@ impl NetClient {
         self.interpolator = None;
         self.interp_elapsed_ms = 0.0;
         self.recorder = None;
-        self.portrait_events.push(PortraitEvent::Reset);
+        self.reset_portraits();
 
         let trimmed = reason.trim();
         if !trimmed.is_empty() {
@@ -912,7 +934,8 @@ impl NetClient {
             return None;
         }
         let rec = self.recorder.take()?;
-        let replay = rec.build_replay(25)?;
+        let mut replay = rec.build_replay(25)?;
+        replay.portraits = crate::portraits::replay_portrait_files(&self.room_portraits, usize::from(replay.tank_count));
         let bytes = replay.encode().ok()?;
         if let Some(ref b) = self.battle {
             let names = self.recorder_names_for_battle(b);
@@ -1602,6 +1625,8 @@ impl NetClient {
         let Some(replay) = rec.build_replay(min_ticks) else {
             return;
         };
+        let mut replay = replay;
+        replay.portraits = crate::portraits::replay_portrait_files(&self.room_portraits, usize::from(replay.tank_count));
         let Ok(bytes) = replay.encode() else {
             return;
         };
@@ -1742,10 +1767,15 @@ mod tests {
         client.on_ws_binary(&ServerMsg::Portrait { slot: 3, bytes: jpeg.clone() }.encode(), 1.0).unwrap();
         let events = client.drain_portrait_events();
         assert_eq!(events.last(), Some(&PortraitEvent::Set { slot: 3, bytes: jpeg.clone() }));
+        assert_eq!(crate::portraits::replay_portrait_files(&client.room_portraits, 4), [(3, jpeg.clone())]);
         client.set_own_portrait(vec![]);
         assert_eq!(decode_sent_client_msgs(&client.drain_outbound()), vec![ClientMsg::SetPortrait { bytes: vec![] }]);
+        // As host, a server bot's seat takes a picture too.
+        client.set_seat_portrait(2, jpeg.clone());
+        assert_eq!(decode_sent_client_msgs(&client.drain_outbound()), vec![ClientMsg::SetSeatPortrait { slot: 2, bytes: jpeg.clone() }]);
         client.disconnect();
         assert_eq!(client.drain_portrait_events(), vec![PortraitEvent::Reset]);
+        assert!(client.room_portraits.is_empty());
     }
 
     #[test]

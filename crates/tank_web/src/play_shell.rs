@@ -19,7 +19,10 @@ use std::rc::{Rc, Weak};
 
 use tank_client::audio::SoundCue;
 use tank_client::painter::Viewport;
-use tank_client::portraits::{PortraitKey, PORTRAIT_H, PORTRAIT_SEATS, PORTRAIT_W};
+use tank_client::portraits::{
+    encode_animated_portrait, PortraitKey, MAX_PORTRAIT_BYTES, MAX_PORTRAIT_FRAMES, PORTRAIT_FRAME_MS, PORTRAIT_H,
+    PORTRAIT_SEATS, PORTRAIT_W,
+};
 use tank_client::ui::{ClientApp, HostCommand, ImeFocusSpec, MenuTab, PointerCursor};
 use tank_client::{default_4399_skin_paths, DuelPreset, MouseMode, RawAssetPack, ShowcaseEffect};
 use wasm_bindgen::closure::Closure;
@@ -3583,7 +3586,7 @@ fn valid_replay_file_size(n: f64) -> bool { n > 0.0 && n <= MAX_REPLAY_STORAGE_I
 const STORAGE_PORTRAIT_PREFIX: &str = "tank_portrait_v1_";
 /// Largest file accepted from the picker before it is shrunk (phone photos are big).
 const MAX_PORTRAIT_SOURCE_BYTES: f64 = 25.0 * 1024.0 * 1024.0;
-/// Compressed pictures stay under this so they fit the 32 KiB network limit.
+/// Still pictures are compressed under this, inside the 32 KiB still-picture limit.
 const PORTRAIT_TARGET_BYTES: usize = 30 * 1024;
 
 fn open_portrait_picker(state_rc: &Rc<RefCell<PlayShellState>>, key: PortraitKey) {
@@ -3628,23 +3631,264 @@ fn open_portrait_picker(state_rc: &Rc<RefCell<PlayShellState>>, key: PortraitKey
                     pump_after_app_mutation(&st_rc);
                     return;
                 }
-                let blob: &Blob = file.as_ref();
-                portrait_from_blob(&st_rc, blob, move |rc, canvas, ctx| {
-                    let rgba = canvas_rgba(&ctx);
-                    let jpeg = compress_portrait(&canvas);
-                    if let Ok(mut st) = rc.try_borrow_mut() {
-                        match (jpeg, rgba) {
-                            (Some(jpeg), Some(rgba)) => st.app.portrait_picked(key, jpeg, PORTRAIT_W, PORTRAIT_H, rgba),
-                            _ => st.app.show_toast("这张图片读不出来，换一张试试"),
-                        }
-                    }
-                });
+                if !pick_animated_portrait(&st_rc, &file, key) {
+                    pick_still_portrait(&st_rc, file.as_ref(), key, false);
+                }
             }
         });
     }
     input.set_value("");
     let el: &HtmlElement = input.as_ref();
     el.click();
+}
+
+/// A still picture from the picker: cropped, compressed and handed to the app.
+/// `first_frame` says it stands in for a moving picture this browser cannot read.
+fn pick_still_portrait(state_rc: &Rc<RefCell<PlayShellState>>, blob: &Blob, key: PortraitKey, first_frame: bool) {
+    portrait_from_blob(state_rc, blob, move |rc, canvas, ctx| {
+        let rgba = canvas_rgba(&ctx, PORTRAIT_H);
+        let jpeg = compress_portrait(&canvas, PORTRAIT_TARGET_BYTES);
+        if let Ok(mut st) = rc.try_borrow_mut() {
+            match (jpeg, rgba) {
+                (Some(jpeg), Some(rgba)) => {
+                    st.app.portrait_picked(key, jpeg, PORTRAIT_W, PORTRAIT_H, rgba);
+                    if first_frame {
+                        st.app.show_toast("这个浏览器读不了动图，先用了第一帧");
+                    }
+                }
+                _ => st.app.show_toast("这张图片读不出来，换一张试试"),
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Animated portraits. GIF, animated WebP and APNG files are read with the browser's
+// ImageDecoder (called from Rust through Reflect; no hand-written JS). Up to
+// MAX_PORTRAIT_FRAMES frames are taken evenly across the clip, each cropped like a
+// still picture, stacked into one sheet and compressed into a single JPEG. Frames are
+// halved until the file fits the network limit. Browsers without ImageDecoder get the
+// first frame as a still picture.
+// ---------------------------------------------------------------------------
+
+/// Room for the TTAP header in front of the JPEG sheet.
+const PORTRAIT_ANIM_HEADER_ROOM: usize = 10 + 2 * MAX_PORTRAIT_FRAMES;
+
+fn js_get(target: &JsValue, name: &str) -> JsValue {
+    js_sys::Reflect::get(target, &JsValue::from_str(name)).unwrap_or(JsValue::UNDEFINED)
+}
+
+fn js_call(target: &JsValue, name: &str, args: &[JsValue]) -> Option<JsValue> {
+    let f = js_get(target, name).dyn_into::<js_sys::Function>().ok()?;
+    let list = js_sys::Array::new();
+    for a in args {
+        list.push(a);
+    }
+    f.apply(target, &list).ok()
+}
+
+struct AnimPick {
+    key: PortraitKey,
+    decoder: JsValue,
+    /// Source frame numbers still to read, in order.
+    pending: Vec<u32>,
+    /// Source frames per picked frame, to stretch each delay over the skipped ones.
+    stride: f64,
+    sheet: HtmlCanvasElement,
+    ctx: web_sys::CanvasRenderingContext2d,
+    delays_ms: Vec<u16>,
+}
+
+/// Starts reading a moving picture. Returns false when the file is not one this
+/// browser can read as moving, so the caller takes the still path.
+fn pick_animated_portrait(state_rc: &Rc<RefCell<PlayShellState>>, file: &web_sys::File, key: PortraitKey) -> bool {
+    let kind = file.type_();
+    if !matches!(kind.as_str(), "image/gif" | "image/webp" | "image/apng" | "image/png") {
+        return false;
+    }
+    let Some(window) = state_rc.try_borrow().ok().map(|st| st.window.clone()) else {
+        return false;
+    };
+    let Ok(ctor) = js_get(window.as_ref(), "ImageDecoder").dyn_into::<js_sys::Function>() else {
+        // GIF and WebP are often animated: say so when only a still can be made.
+        if kind != "image/png" {
+            pick_still_portrait(state_rc, file.as_ref(), key, true);
+            return true;
+        }
+        return false;
+    };
+    let Some(stream) = js_call(file.as_ref(), "stream", &[]) else {
+        return false;
+    };
+    let init = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&init, &"data".into(), &stream);
+    let _ = js_sys::Reflect::set(&init, &"type".into(), &JsValue::from_str(&kind));
+    let args = js_sys::Array::of1(&init);
+    let Ok(decoder) = js_sys::Reflect::construct(&ctor, &args) else {
+        return false;
+    };
+    let Ok(ready) = js_get(&js_get(&decoder, "tracks"), "ready").dyn_into::<js_sys::Promise>() else {
+        let _ = js_call(&decoder, "close", &[]);
+        return false;
+    };
+    let blob: Blob = file.clone().into();
+    let fallback = blob.clone();
+    spawn_promise_pair(
+        state_rc,
+        &ready,
+        move |rc, _| {
+            let track = js_get(&js_get(&decoder, "tracks"), "selectedTrack");
+            let count = js_get(&track, "frameCount").as_f64().unwrap_or(0.0);
+            if count.is_nan() || count < 2.0 {
+                let _ = js_call(&decoder, "close", &[]);
+                pick_still_portrait(&rc, &blob, key, false);
+                return;
+            }
+            let count = count.min(10_000.0) as u32;
+            let n = count.min(MAX_PORTRAIT_FRAMES as u32);
+            let pending: Vec<u32> = (0..n).map(|i| (u64::from(i) * u64::from(count) / u64::from(n)) as u32).collect();
+            let made = rc.try_borrow().ok().and_then(|st| {
+                let canvas = st.document.create_element("canvas").ok()?.dyn_into::<HtmlCanvasElement>().ok()?;
+                canvas.set_width(PORTRAIT_W);
+                canvas.set_height(PORTRAIT_H * n);
+                let ctx = canvas.get_context("2d").ok()??.dyn_into::<web_sys::CanvasRenderingContext2d>().ok()?;
+                Some((canvas, ctx))
+            });
+            let Some((sheet, ctx)) = made else {
+                let _ = js_call(&decoder, "close", &[]);
+                return;
+            };
+            ctx.set_fill_style_str("#f5f6f8");
+            ctx.fill_rect(0.0, 0.0, f64::from(PORTRAIT_W), f64::from(PORTRAIT_H * n));
+            ctx.set_image_smoothing_enabled(true);
+            let pick = AnimPick {
+                key,
+                decoder: decoder.clone(),
+                pending: pending.into_iter().rev().collect(),
+                stride: f64::from(count) / f64::from(n),
+                sheet,
+                ctx,
+                delays_ms: Vec::new(),
+            };
+            read_next_portrait_frame(&rc, Rc::new(RefCell::new(pick)));
+        },
+        move |rc, _| pick_still_portrait(&rc, &fallback, key, false),
+    );
+    true
+}
+
+fn read_next_portrait_frame(state_rc: &Rc<RefCell<PlayShellState>>, pick: Rc<RefCell<AnimPick>>) {
+    let Some(index) = pick.borrow_mut().pending.pop() else {
+        finish_animated_portrait(state_rc, &pick.borrow());
+        return;
+    };
+    let opts = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&opts, &"frameIndex".into(), &JsValue::from(index));
+    let decoder = pick.borrow().decoder.clone();
+    let Some(promise) = js_call(&decoder, "decode", &[opts.into()]).and_then(|p| p.dyn_into::<js_sys::Promise>().ok()) else {
+        let _ = js_call(&decoder, "close", &[]);
+        return;
+    };
+    let on_err = pick.clone();
+    spawn_promise_pair(
+        state_rc,
+        &promise,
+        move |rc, result| {
+            let frame = js_get(&result, "image");
+            {
+                let mut p = pick.borrow_mut();
+                let row = p.delays_ms.len() as f64;
+                let sw = js_get(&frame, "displayWidth").as_f64().unwrap_or(0.0);
+                let sh = js_get(&frame, "displayHeight").as_f64().unwrap_or(0.0);
+                let (w, h) = (f64::from(PORTRAIT_W), f64::from(PORTRAIT_H));
+                if sw > 0.0 && sh > 0.0 {
+                    let scale = (w / sw).max(h / sh);
+                    let (cw, ch) = (w / scale, h / scale);
+                    let args = [
+                        frame.clone(),
+                        JsValue::from((sw - cw) * 0.5),
+                        JsValue::from((sh - ch) * 0.5),
+                        JsValue::from(cw),
+                        JsValue::from(ch),
+                        JsValue::from(0.0),
+                        JsValue::from(row * h),
+                        JsValue::from(w),
+                        JsValue::from(h),
+                    ];
+                    let _ = js_call(p.ctx.as_ref(), "drawImage", &args);
+                }
+                // VideoFrame.duration is in microseconds and may be missing.
+                let us = js_get(&frame, "duration").as_f64().filter(|d| d.is_finite() && *d > 0.0).unwrap_or(100_000.0);
+                let ms = (us / 1000.0 * p.stride).round();
+                let ms = ms.clamp(f64::from(*PORTRAIT_FRAME_MS.start()), f64::from(*PORTRAIT_FRAME_MS.end())) as u16;
+                p.delays_ms.push(ms);
+            }
+            let _ = js_call(&frame, "close", &[]);
+            read_next_portrait_frame(&rc, pick.clone());
+        },
+        move |rc, _| {
+            let _ = js_call(&on_err.borrow().decoder, "close", &[]);
+            if let Ok(mut st) = rc.try_borrow_mut() {
+                st.app.show_toast("这张动图读不出来，换一张试试");
+            }
+            pump_after_app_mutation(&rc);
+        },
+    );
+}
+
+/// Compresses the sheet, halving the frames until it fits, and hands it to the app.
+fn finish_animated_portrait(state_rc: &Rc<RefCell<PlayShellState>>, pick: &AnimPick) {
+    let _ = js_call(&pick.decoder, "close", &[]);
+    let mut sheet = pick.sheet.clone();
+    let mut ctx = pick.ctx.clone();
+    let mut delays = pick.delays_ms.clone();
+    let budget = MAX_PORTRAIT_BYTES - PORTRAIT_ANIM_HEADER_ROOM;
+    let result = loop {
+        let frames = delays.len() as u32;
+        let target = if frames >= 2 { budget } else { PORTRAIT_TARGET_BYTES };
+        if let Some(jpeg) = compress_portrait(&sheet, target) {
+            let file = if frames >= 2 { encode_animated_portrait(PORTRAIT_W as u16, PORTRAIT_H as u16, &delays, &jpeg) } else { Some(jpeg) };
+            break file.zip(canvas_rgba(&ctx, PORTRAIT_H * frames.max(1))).map(|(f, rgba)| (f, frames.max(1), rgba));
+        }
+        if frames < 2 {
+            break None;
+        }
+        // Keep every other frame; each kept frame also covers the one dropped after it.
+        let kept = frames.div_ceil(2);
+        let made = state_rc.try_borrow().ok().and_then(|st| {
+            let canvas = st.document.create_element("canvas").ok()?.dyn_into::<HtmlCanvasElement>().ok()?;
+            canvas.set_width(PORTRAIT_W);
+            canvas.set_height(PORTRAIT_H * kept);
+            let c = canvas.get_context("2d").ok()??.dyn_into::<web_sys::CanvasRenderingContext2d>().ok()?;
+            Some((canvas, c))
+        });
+        let Some((next, next_ctx)) = made else {
+            break None;
+        };
+        let (w, h) = (f64::from(PORTRAIT_W), f64::from(PORTRAIT_H));
+        let mut merged = Vec::with_capacity(kept as usize);
+        for k in 0..kept {
+            let src = f64::from(k * 2) * h;
+            let _ = next_ctx.draw_image_with_html_canvas_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+                &sheet, 0.0, src, w, h, 0.0, f64::from(k) * h, w, h);
+            let pair: u32 = delays.iter().skip(k as usize * 2).take(2).map(|&d| u32::from(d)).sum();
+            merged.push(pair.min(u32::from(*PORTRAIT_FRAME_MS.end())) as u16);
+        }
+        sheet = next;
+        ctx = next_ctx;
+        delays = merged;
+        if delays.len() < 2 {
+            // A single frame left: keep it as a still picture.
+            delays.clear();
+        }
+    };
+    if let Ok(mut st) = state_rc.try_borrow_mut() {
+        match result {
+            Some((file, frames, rgba)) => st.app.portrait_picked(pick.key, file, PORTRAIT_W, PORTRAIT_H * frames, rgba),
+            None => st.app.show_toast("这张动图压缩后仍太大，换一张短一点的试试"),
+        }
+    }
+    pump_after_app_mutation(state_rc);
 }
 
 /// Draws an image file into an upright PORTRAIT_W × PORTRAIT_H canvas, cropped to fill
@@ -3703,22 +3947,23 @@ where
     );
 }
 
-fn canvas_rgba(ctx: &web_sys::CanvasRenderingContext2d) -> Option<Vec<u8>> {
+fn canvas_rgba(ctx: &web_sys::CanvasRenderingContext2d, height: u32) -> Option<Vec<u8>> {
     let data = ctx
-        .get_image_data(0.0, 0.0, f64::from(PORTRAIT_W), f64::from(PORTRAIT_H))
+        .get_image_data(0.0, 0.0, f64::from(PORTRAIT_W), f64::from(height))
         .ok()?;
     Some(data.data().0)
 }
 
-/// JPEG bytes of the canvas, lowering the quality until it fits.
-fn compress_portrait(canvas: &HtmlCanvasElement) -> Option<Vec<u8>> {
+/// JPEG bytes of the canvas, lowering the quality until it fits `target` bytes.
+fn compress_portrait(canvas: &HtmlCanvasElement, target: usize) -> Option<Vec<u8>> {
+    let target_bytes = target;
     for q in [0.85, 0.72, 0.6, 0.45, 0.3] {
         let url = canvas
             .to_data_url_with_type_and_encoder_options("image/jpeg", &JsValue::from_f64(q))
             .ok()?;
         let b64 = url.split_once(";base64,")?.1;
         let bytes = decode_base64(b64)?;
-        if bytes.len() <= PORTRAIT_TARGET_BYTES {
+        if bytes.len() <= target_bytes {
             return Some(bytes);
         }
     }
@@ -3731,11 +3976,49 @@ fn decode_portrait_bytes(state_rc: &Rc<RefCell<PlayShellState>>, key: PortraitKe
     let Ok(blob) = Blob::new_with_u8_array_sequence(&parts) else {
         return;
     };
-    portrait_from_blob(state_rc, &blob, move |rc, _canvas, ctx| {
-        if let (Some(rgba), Ok(mut st)) = (canvas_rgba(&ctx), rc.try_borrow_mut()) {
-            st.app.portrait_decoded(key, generation, PORTRAIT_W, PORTRAIT_H, rgba);
-        }
-    });
+    let Some(window) = state_rc.try_borrow().ok().map(|st| st.window.clone()) else {
+        return;
+    };
+    let Ok(promise) = window.create_image_bitmap_with_blob(&blob) else {
+        return;
+    };
+    spawn_promise_pair(
+        state_rc,
+        &promise,
+        move |rc, val| {
+            let Ok(bitmap) = val.dyn_into::<web_sys::ImageBitmap>() else {
+                return;
+            };
+            let (bw, bh) = (bitmap.width(), bitmap.height());
+            // A frame sheet is exactly one frame wide and a whole number of frames high;
+            // anything else is cropped to one upright frame like a picked picture.
+            let frames = if bw == PORTRAIT_W && bh % PORTRAIT_H == 0 { (bh / PORTRAIT_H).clamp(1, MAX_PORTRAIT_FRAMES as u32) } else { 1 };
+            let height = PORTRAIT_H * frames;
+            let made = rc.try_borrow().ok().and_then(|st| {
+                let canvas = st.document.create_element("canvas").ok()?.dyn_into::<HtmlCanvasElement>().ok()?;
+                canvas.set_width(PORTRAIT_W);
+                canvas.set_height(height);
+                let ctx = canvas.get_context("2d").ok()??.dyn_into::<web_sys::CanvasRenderingContext2d>().ok()?;
+                Some(ctx)
+            });
+            if let (Some(ctx), true) = (made, bw > 0 && bh > 0) {
+                let (w, h) = (f64::from(PORTRAIT_W), f64::from(height));
+                let (sw, sh) = (f64::from(bw), f64::from(bh));
+                ctx.set_fill_style_str("#f5f6f8");
+                ctx.fill_rect(0.0, 0.0, w, h);
+                let scale = (w / sw).max(h / sh);
+                let (cw, ch) = (w / scale, h / scale);
+                let _ = ctx.draw_image_with_image_bitmap_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+                    &bitmap, (sw - cw) * 0.5, (sh - ch) * 0.5, cw, ch, 0.0, 0.0, w, h);
+                if let (Some(rgba), Ok(mut st)) = (canvas_rgba(&ctx, height), rc.try_borrow_mut()) {
+                    st.app.portrait_decoded(key, generation, PORTRAIT_W, height, rgba);
+                }
+            }
+            bitmap.close();
+            pump_after_app_mutation(&rc);
+        },
+        |_rc, _err| {},
+    );
 }
 
 fn save_portrait(state_rc: &Rc<RefCell<PlayShellState>>, seat: u8, bytes: &[u8]) {

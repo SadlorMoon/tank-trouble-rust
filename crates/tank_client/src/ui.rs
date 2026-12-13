@@ -1101,6 +1101,7 @@ impl ClientApp {
 
     fn sync_local_portraits(&mut self) {
         self.session.set_portraits(self.portraits.local_sprites());
+        self.session.set_portrait_files(self.portraits.local_files());
     }
 
     /// Restores a local seat's saved picture at start-up.
@@ -1123,14 +1124,19 @@ impl ClientApp {
             self.show_toast("这张图片压缩后仍太大或格式不支持，换一张试试");
             return;
         }
-        if let PortraitKey::Local(seat) = key {
-            self.sync_local_portraits();
-            self.host_commands.push(HostCommand::SavePortrait { seat, bytes: shared.clone() });
-            if seat == 0 {
-                self.net_client.set_own_portrait(shared.to_vec());
+        match key {
+            PortraitKey::Local(seat) => {
+                self.sync_local_portraits();
+                self.host_commands.push(HostCommand::SavePortrait { seat, bytes: shared.clone() });
+                if seat == 0 {
+                    self.net_client.set_own_portrait(shared.to_vec());
+                }
             }
+            // The host dressing a server bot: the room sends it back to everyone.
+            PortraitKey::Online(slot) => self.net_client.set_seat_portrait(slot, shared.to_vec()),
+            PortraitKey::Replay(_) => {}
         }
-        self.show_toast("立绘已更新");
+        self.show_toast(if self.portraits.is_animated(key) { "动态立绘已更新" } else { "立绘已更新" });
     }
 
     /// The shell's answer to [`HostCommand::DecodePortrait`].
@@ -1150,7 +1156,8 @@ impl ClientApp {
     }
 
     /// Which picture a click at this point would change, if it lands on a side-card
-    /// portrait the player may set: any seat of a local game, or my own seat online.
+    /// portrait the player may set: any seat of a local game, my own seat online, or,
+    /// for the host, a server bot's seat online.
     pub fn portrait_key_at(&self, css_x: f32, css_y: f32, viewport: Viewport) -> Option<PortraitKey> {
         if self.menu_open || self.replay_player.is_some() {
             return None;
@@ -1164,7 +1171,14 @@ impl ClientApp {
         if online {
             let mine = self.net_client.your_slot().map(usize::from) == Some(card.slot)
                 && self.net_client.role() == SeatRole::Human;
-            mine.then_some(PortraitKey::Local(0))
+            if mine {
+                return Some(PortraitKey::Local(0));
+            }
+            let server_bot = self.net_client.is_host()
+                && self.net_client.seats().iter().any(|s| {
+                    usize::from(s.slot) == card.slot && s.occupied && s.role == SeatRole::ServerLaika
+                });
+            server_bot.then_some(PortraitKey::Online(card.slot as u8))
         } else {
             Some(PortraitKey::Local(card.slot as u8))
         }
@@ -1497,6 +1511,11 @@ impl ClientApp {
         } else {
             truncate_chars(title.trim(), 48)
         };
+        // Pictures saved with the replay; the shell decodes them like any other.
+        self.portraits.clear_replay();
+        for (slot, bytes) in &player.replay().portraits {
+            self.portraits.set_bytes(PortraitKey::Replay(*slot), bytes);
+        }
         self.replay_player = Some(player);
         self.set_menu_open(false);
         Ok(())
@@ -2567,6 +2586,9 @@ impl ClientApp {
         }
         self.pump_session_uploads();
         self.pump_net_client_queues();
+        if self.portraits.animate(self.clock_ms) {
+            self.sync_local_portraits();
+        }
         self.refresh_hover();
 
         let rail = self.rail_geom(viewport);
@@ -3626,7 +3648,7 @@ impl ClientApp {
             use_skin: self.session.use_skin(),
             max_bullets,
             seat_extras: Some(&extras),
-            portraits: None,
+            portraits: Some(self.portraits.replay_sprites()),
         };
         let counts = self.aux_renderer.render_prepared(painter, camera, frame, &opts);
 
@@ -3677,6 +3699,7 @@ impl ClientApp {
 
     fn exit_replay_if_any(&mut self) {
         if self.replay_player.take().is_some() {
+            self.portraits.clear_replay();
             self.replay_prev_snapshot = None;
             self.replay_dragging_timeline = false;
             self.replay_touch_scrub_id = None;
@@ -8456,6 +8479,40 @@ mod tests {
         app.on_pointer_down(x, y, 0, vp);
         app.on_pointer_up(0);
         assert!(!app.drain_host_commands().iter().any(|c| matches!(c, HostCommand::PickPortrait { .. })));
+    }
+
+    #[test]
+    fn animated_portraits_play_and_travel_into_local_replays() {
+        use crate::portraits::encode_animated_portrait;
+        let vp = Viewport::compute(1280.0, 720.0, 1.0, 1.0);
+        let mut app = ClientApp::new(4399, None);
+        app.select_duel_preset(DuelPreset::LocalTwo);
+        app.start_selected_duel();
+        let file = encode_animated_portrait(3, 4, &[100, 100], &[0xFF, 0xD8, 0xFF, 0xE0, 3]).unwrap();
+        let sheet: Vec<u8> = (0..96).map(|i| i as u8).collect();
+        app.portrait_picked(PortraitKey::Local(1), file.clone(), 3, 8, sheet);
+        let _ = app.drain_host_commands();
+        assert!(app.portraits.is_animated(PortraitKey::Local(1)));
+        // The game view gets the next frame when the clock moves on.
+        app.portraits.animate(50.0);
+        app.sync_local_portraits();
+        let a = app.session.portraits[1].clone().unwrap();
+        assert!(app.portraits.animate(150.0));
+        app.sync_local_portraits();
+        let b = app.session.portraits[1].clone().unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&a, &b));
+
+        // A replay of this game keeps the file, and watching it decodes the picture again.
+        app.session.step_ticks_exact(40, vp);
+        let sealed = app.session.seal_recorder_entry(1).unwrap();
+        let replay = tank_core::TtrepReplay::decode(&sealed.bytes).unwrap();
+        assert_eq!(replay.portraits, [(1, file.clone())]);
+        app.load_replay_bytes("t", &sealed.bytes).unwrap();
+        let cmds = app.drain_host_commands();
+        assert!(cmds.iter().any(|c| matches!(c, HostCommand::DecodePortrait { key: PortraitKey::Replay(1), .. })), "{cmds:?}");
+        assert_eq!(app.portraits.bytes(PortraitKey::Replay(1)), Some(&file[..]));
+        app.exit_replay_if_any();
+        assert!(app.portraits.bytes(PortraitKey::Replay(1)).is_none());
     }
 
     #[test]
