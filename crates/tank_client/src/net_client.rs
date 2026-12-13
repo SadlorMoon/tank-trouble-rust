@@ -1731,7 +1731,7 @@ fn resolve_room_custom_teams(occupied_seats: &[&LobbySeat]) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tank_core::ReplayActionKind;
     use tank_net::{decode_client_msg_ext};
@@ -1752,6 +1752,54 @@ mod tests {
             name: name.to_string(),
             team,
         }
+    }
+
+    /// A formal spectator of a 2v2 room (slots 0-1 team 0, 2-3 team 1) that has seen
+    /// one message from each team.
+    pub(crate) fn spectator_of_2v2_with_chat() -> NetClient {
+        let cfg = RoomConfig { max_tanks: 4, team_2v2: true, ..RoomConfig::default() };
+        let mut client = NetClient::new();
+        client.connect("ws://127.0.0.1:18080/ws", "watch", "看客", SeatRole::Spectator, None);
+        let seats = vec![
+            make_seat(0, true, SeatRole::BotBridge, "Red1", Some(0)),
+            make_seat(1, true, SeatRole::ServerLaika, "Red2", Some(0)),
+            make_seat(2, true, SeatRole::BotBridge, "Blue1", Some(1)),
+            make_seat(3, true, SeatRole::ServerLaika, "Blue2", Some(1)),
+        ];
+        let welcome = ServerMsg::Welcome {
+            client_id: 9,
+            reconnect_token: 9,
+            your_slot: None,
+            is_host: false,
+            room_id: "watch".into(),
+            config: cfg.clone(),
+            seats,
+        };
+        client.on_ws_binary(&welcome.encode(), 0.0).unwrap();
+        let start = ServerMsg::MatchStart(MatchStartInfo {
+            seed: 4399,
+            tank_count: 4,
+            fixed_maze: Some(MazeOptions { width: 10, height: 7, open_dead_ends: false }),
+            options: cfg.to_battle_options(),
+            seat_names: vec!["Red1".into(), "Red2".into(), "Blue1".into(), "Blue2".into()],
+            your_slot: None,
+            mode: tank_core::MatchMode::Classic,
+            brawl_mode: false,
+            spread_spawns: true,
+            team_2v2: true,
+        });
+        client.on_ws_binary(&start.encode(), 5.0).unwrap();
+        assert_eq!(client.state(), NetConnState::InMatch);
+        let msgs = vec![
+            NetTeamMsg { from: 0, tick: 0, text: "红队进攻".into() },
+            NetTeamMsg { from: 2, tick: 0, text: "蓝队防守".into() },
+        ];
+        let frame = TickFrame { tick: 1, inputs: vec![0, 0, 0, 0], server_checksum: None };
+        let wire = tank_net::encode_tick_broadcast_with_receipt(&frame, &[], &msgs, None);
+        client.on_ws_binary(&wire, 40.0).unwrap();
+        assert_eq!(client.recent_team_msgs().len(), 2);
+        let _ = client.drain_outbound();
+        client
     }
 
     fn decode_sent_client_msgs(outbound: &[NetOutbound]) -> Vec<ClientMsg> {

@@ -809,6 +809,10 @@ pub struct ClientApp {
     pending_portrait_tap: Option<PortraitKey>,
     /// A finger that went down on a side card (touch path): opens the picker if lifted there.
     pending_portrait_touch: Option<(i32, PortraitKey)>,
+    /// A formal spectator may follow one team's chat (`None` = everyone), switched with
+    /// `T` or by tapping the corner log, which is drawn at `team_chat_rect`.
+    chat_team_filter: Option<u8>,
+    team_chat_rect: Option<crate::render::layout::CssRect>,
     sound_cues: Vec<SoundCue>,
     audio_volume: f32,
 
@@ -898,6 +902,8 @@ impl ClientApp {
             portraits: PortraitStore::new(),
             pending_portrait_tap: None,
             pending_portrait_touch: None,
+            chat_team_filter: None,
+            team_chat_rect: None,
             sound_cues: Vec::new(),
             audio_volume: 0.80,
 
@@ -1179,6 +1185,58 @@ impl ClientApp {
     /// Which picture a click at this point would change, if it lands on a side-card
     /// portrait the player may set: any seat of a local game, my own seat online, or,
     /// for the host, a server bot's seat online.
+    /// Teams of the online match, for a formal spectator only (players never filter).
+    fn spectator_chat_teams(&self) -> Vec<u8> {
+        if self.net_client.state() != NetConnState::InMatch || self.net_client.role() != SeatRole::Spectator {
+            return Vec::new();
+        }
+        let Some(battle) = self.net_client.battle() else { return Vec::new() };
+        let mut teams: Vec<u8> = (0..battle.tanks().len()).filter_map(|i| battle.team_of(i)).collect();
+        teams.sort_unstable();
+        teams.dedup();
+        if teams.len() < 2 { Vec::new() } else { teams }
+    }
+
+    /// The team whose chat the spectator follows now, if that team is still in the match.
+    fn active_chat_team_filter(&self) -> Option<u8> {
+        self.chat_team_filter.filter(|t| self.spectator_chat_teams().contains(t))
+    }
+
+    fn cycle_chat_team_filter(&mut self) -> bool {
+        let teams = self.spectator_chat_teams();
+        if teams.is_empty() {
+            return false;
+        }
+        self.chat_team_filter = seat_feed::next_team_filter(&teams, self.active_chat_team_filter());
+        true
+    }
+
+    /// Team messages the online view shows: all that reached this client, or one team's.
+    fn online_said(&self) -> Vec<Said<'_>> {
+        self.net_client
+            .team_messages_for(self.active_chat_team_filter())
+            .map(|m| Said { tick: m.tick, slot: m.from, text: m.text.as_str() })
+            .collect()
+    }
+
+    fn chat_filter_header(&self) -> Option<String> {
+        if self.spectator_chat_teams().is_empty() {
+            return None;
+        }
+        Some(match self.active_chat_team_filter() {
+            Some(t) => format!("只看第 {} 队 · 按 T 或点这里切换", u16::from(t) + 1),
+            None => "全部队聊 · 按 T 或点这里只看一队".to_owned(),
+        })
+    }
+
+    /// A tap on the spectator's corner log switches whose chat it follows.
+    fn tap_team_chat(&mut self, css_x: f32, css_y: f32) -> bool {
+        if self.menu_open || !self.team_chat_rect.is_some_and(|r| r.contains(css_x, css_y)) {
+            return false;
+        }
+        self.cycle_chat_team_filter()
+    }
+
     /// The viewport a frame is laid out in: the on-screen touch controls push the side
     /// cards up. Hit tests must use the same one, or a tap lands on the card's old place.
     fn layout_viewport(&self, viewport: Viewport) -> Viewport {
@@ -1676,6 +1734,11 @@ impl ClientApp {
                 }
                 return true;
             }
+        }
+
+        // 4b. The spectator's corner chat log: follow one team or all.
+        if self.tap_team_chat(css_x, css_y) {
+            return true;
         }
 
         // 5. A side card, unless the finger is on the fire button or the joystick's own
@@ -2320,6 +2383,12 @@ impl ClientApp {
                 }
             }
 
+            if key == KeyCode::KeyT && !self.spectator_chat_teams().is_empty() {
+                if is_press_edge {
+                    self.cycle_chat_team_filter();
+                }
+                return true;
+            }
             match key {
                 KeyCode::KeyR => {
                     if is_press_edge {
@@ -2490,6 +2559,12 @@ impl ClientApp {
             && online_sync_btn_css_rect(viewport, self.touch.safe_area()).contains(css_x, css_y)
         {
             self.apply_ui_hit(UiHit::OnlineSyncSnapshot);
+            self.refresh_hover();
+            return;
+        }
+
+        // 4b. The spectator's corner chat log: follow one team or all.
+        if self.tap_team_chat(css_x, css_y) {
             self.refresh_hover();
             return;
         }
@@ -3507,10 +3582,11 @@ impl ClientApp {
         let max_bullets = usize::from(self.net_client.room_config().max_bullets.clamp(1, 10));
         let laika_1v1 = self.net_client.is_laika_1v1();
         let now_tick = self.net_client.current_tick();
-        let said = self.net_client.recent_team_msgs().iter().map(|m| Said { tick: m.tick, slot: m.from, text: &m.text });
+        let said = self.online_said();
+        let chat_header = self.chat_filter_header();
         let seat_count = frame.snapshot.tanks().len();
         let display = self.net_client.display();
-        let extras = seat_feed::seat_extras(seat_count, display, said.clone(), now_tick, self.net_client.spectator_inputs());
+        let extras = seat_feed::seat_extras(seat_count, display, said.iter().copied(), now_tick, self.net_client.spectator_inputs());
         let chat = seat_feed::recent_chat(said, now_tick);
         for slot in 0..seat_count {
             self.online_hud.set_thought(slot, display.thought(slot, now_tick).map(str::to_owned));
@@ -3544,7 +3620,8 @@ impl ClientApp {
                 max_bullets,
                 laika_1v1,
             );
-            seat_feed::draw_team_chat(painter, viewport, snapshot, &opts, &chat);
+            let drawn = seat_feed::draw_team_chat(painter, viewport, snapshot, &opts, &chat, chat_header.as_deref());
+            self.team_chat_rect = drawn.filter(|_| chat_header.is_some());
 
             if !self.menu_open
                 && self.touch.desktop_aim_allowed()
@@ -3741,7 +3818,7 @@ impl ClientApp {
                 max_bullets,
                 replay_laika_1v1,
             );
-            seat_feed::draw_team_chat(painter, viewport, snapshot, &opts, &chat);
+            let _ = seat_feed::draw_team_chat(painter, viewport, snapshot, &opts, &chat, None);
 
             if !self.menu_open
                 && rp.is_takeover_active()
@@ -8591,6 +8668,45 @@ mod tests {
         assert!(app.on_touch_pointer_down(3, d.x + 4.0, d.y + 4.0, 844.0, 390.0, vp));
         app.on_touch_release_at(3, 422.0, 200.0, 844.0, 390.0, vp);
         assert!(!app.drain_host_commands().iter().any(|c| matches!(c, HostCommand::PickPortrait { .. })));
+    }
+
+    #[test]
+    fn spectators_can_follow_one_team_or_all_of_the_chat() {
+        let vp = Viewport::compute(1920.0, 1080.0, 1.0, 1.0);
+        let mut app = ClientApp::new(4399, None);
+        app.net_client = crate::net_client::tests::spectator_of_2v2_with_chat();
+        app.set_menu_open(false);
+        let texts = |app: &ClientApp| app.online_said().iter().map(|m| m.text.to_owned()).collect::<Vec<_>>();
+        assert_eq!(texts(&app), ["红队进攻", "蓝队防守"]);
+        let press_t = |app: &mut ClientApp| {
+            assert!(app.on_key_event("KeyT", true));
+            app.on_key_event("KeyT", false);
+        };
+        press_t(&mut app);
+        assert_eq!(texts(&app), ["红队进攻"]);
+        press_t(&mut app);
+        assert_eq!(texts(&app), ["蓝队防守"]);
+        press_t(&mut app);
+        assert_eq!(texts(&app), ["红队进攻", "蓝队防守"]);
+
+        // The corner log carries the switch for touch screens and stays up while filtered.
+        let mut painter = TestPainter::new(1920, 1080);
+        let _ = app.render_frame(&mut painter, vp, Some(16.0));
+        let panel = app.team_chat_rect.expect("spectator chat log drawn");
+        let (x, y) = (panel.x + panel.w * 0.5, panel.y + panel.h * 0.5);
+        app.on_pointer_down(x, y, 0, vp);
+        app.on_pointer_up(0);
+        assert_eq!(texts(&app), ["红队进攻"]);
+        let _ = app.render_frame(&mut painter, vp, Some(16.0));
+        assert!(app.team_chat_rect.is_some());
+
+        // A seated player never filters, and T is not taken from them.
+        let mut player = ClientApp::new(4399, None);
+        player.select_duel_preset(DuelPreset::LocalTwo);
+        player.start_selected_duel();
+        player.set_menu_open(false);
+        assert!(player.spectator_chat_teams().is_empty());
+        assert!(!player.cycle_chat_team_filter());
     }
 
     #[test]
