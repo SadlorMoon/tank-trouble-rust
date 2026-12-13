@@ -3985,6 +3985,9 @@ impl ClientApp {
                 self.pending_mode=self.pending_mode.next();
                 self.emit_save_preferences();
             }
+            UiHit::BuilderToggleLargeMaze if self.builder_count >= 5 => {
+                self.show_toast("5 人及以上固定用大迷宫，4 人及以下可选");
+            }
             UiHit::DuelToggleLargeMaze | UiHit::BuilderToggleLargeMaze => {
                 self.pending_large_maze = !self.pending_large_maze;
                 self.emit_save_preferences();
@@ -5558,9 +5561,13 @@ impl ClientApp {
             BUILDER_RULE_MAZE_RECT,
             &{
                 let (w, h) = tank_core::MazeOptions::large_dims(self.builder_count);
-                format!("{} {w}×{h} 大迷宫", if self.pending_large_maze { "★" } else { "□" })
+                if self.builder_count >= 5 {
+                    format!("★ {w}×{h} 大迷宫·5人起")
+                } else {
+                    format!("{} {w}×{h} 大迷宫", if self.pending_large_maze { "★" } else { "□" })
+                }
             },
-            self.pending_large_maze,
+            tank_core::MazeOptions::uses_large(self.builder_count, self.pending_large_maze),
             COL_BLUE_TINT,
             COL_BLUE_ACTION,
             self.hovered_hit == Some(UiHit::BuilderToggleLargeMaze),
@@ -5972,6 +5979,8 @@ impl ClientApp {
             LOBBY_MAZE_RECT,
             if cfg.large_maze {
                 "★ 大迷宫: 开"
+            } else if cfg.max_tanks >= 5 {
+                "□ 大迷宫: 5人起开"
             } else {
                 "□ 大迷宫: 关"
             },

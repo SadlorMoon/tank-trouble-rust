@@ -1736,8 +1736,8 @@ impl Room {
         // Pre-T12 clients cannot set this flag; retain their exact layout policy.
         let builder_teams = self.config.spread_spawns && has_explicit_teams;
         let legacy_2v2 = self.config.team_2v2 && !builder_teams;
-        let use_large_maze = self.config.large_maze || legacy_2v2;
-        let fixed_maze = use_large_maze.then_some(MazeOptions::large_for(tank_count));
+        let use_large_maze = MazeOptions::uses_large(tank_count, self.config.large_maze || legacy_2v2);
+        let fixed_maze = MazeOptions::resolve(tank_count, self.config.large_maze || legacy_2v2);
         let spread_spawns = self.config.spread_spawns || use_large_maze;
         let team_2v2 = (legacy_2v2 && tank_count == 4 && !has_explicit_teams)
             || (builder_teams && matches!(resolved_custom_teams.as_deref(), Some([0, 0, 1, 1])));
@@ -3378,8 +3378,9 @@ mod mode_tests {
                     let start = ServerMsg::MatchStart(active.match_start_info(Some(0)));
                     net.on_ws_binary(&start.encode(), 0.).unwrap();
                     let label = format!("{mode:?} large={large_maze} teams={teams:?} flag={team_2v2}");
-                    assert_eq!(active.fixed_maze.is_some(), large_maze, "{label}");
-                    if large_maze {
+                    let want_large = large_maze || count >= 5;
+                    assert_eq!(active.fixed_maze.is_some(), want_large, "{label}");
+                    if want_large {
                         let want = MazeOptions::large_dims(count);
                         assert_eq!(active.battle.maze().dimensions(), want, "{label}");
                     }

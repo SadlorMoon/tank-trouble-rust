@@ -1449,7 +1449,7 @@ fn normalize_setup(setup: &mut MatchSetup) {
 
 fn fixed_maze_for(setup: &MatchSetup) -> Option<MazeOptions> {
     let count = setup.slots.len().clamp(2, MAX_PLAYABLE_TANKS);
-    setup.large_maze.then_some(MazeOptions::large_for(count))
+    MazeOptions::resolve(count, setup.large_maze)
 }
 
 fn apply_teams_to_battle(setup: &MatchSetup, battle: &mut Battle) {
@@ -1834,7 +1834,7 @@ mod tests {
             teams: vec![None; 6],
             mode: tank_core::MatchMode::Classic,
             brawl: false,
-            large_maze: true,
+            large_maze: false,
             max_bullets: 5,
             crate_max: 4,
             crate_interval_mult: 1.0,
@@ -1843,7 +1843,8 @@ mod tests {
         };
         session.start_match(setup_6p_ffa);
         assert_eq!(session.battle().tanks().len(), 6);
-        assert_eq!(session.battle().maze().dimensions(), (15, 10), "5-6 tanks use the 15×10 large maze");
+        assert_eq!(session.battle().maze().dimensions(), (15, 10),
+                   "5-6 tanks use the 15×10 large maze even with the option off");
         assert!(session.battle().custom_teams().is_none());
         for id in 0..6 {
             assert_eq!(

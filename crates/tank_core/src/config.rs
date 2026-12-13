@@ -48,6 +48,21 @@ impl MazeOptions {
         Self { width, height, open_dead_ends: false }
     }
 
+    /// Games with five or more tanks always get the large maze; the original random
+    /// sizes are too cramped for them. Four or fewer use it only when the player asked.
+    pub const fn uses_large(tank_count: usize, opted_in: bool) -> bool {
+        opted_in || tank_count >= 5
+    }
+
+    /// The fixed maze for a game, or `None` for the original random size.
+    pub const fn resolve(tank_count: usize, opted_in: bool) -> Option<Self> {
+        if Self::uses_large(tank_count, opted_in) {
+            Some(Self::large_for(tank_count))
+        } else {
+            None
+        }
+    }
+
     pub const fn large_dims(tank_count: usize) -> (u32, u32) {
         match tank_count {
             0..=4 => (10, 7),
@@ -199,6 +214,18 @@ mod tests {
             assert_eq!(crates.spawn_interval_multiplier(), expected);
         }
         assert_eq!(CrateSettings::new(0, 1.0).max_crates(), 0);
+    }
+
+    #[test]
+    fn five_or_more_tanks_always_get_the_large_maze() {
+        for n in 2..=4 {
+            assert_eq!(MazeOptions::resolve(n, false), None);
+            assert_eq!(MazeOptions::resolve(n, true), Some(MazeOptions::large_for(n)));
+        }
+        for n in 5..=8 {
+            assert_eq!(MazeOptions::resolve(n, false), Some(MazeOptions::large_for(n)));
+            assert_eq!(MazeOptions::resolve(n, true), Some(MazeOptions::large_for(n)));
+        }
     }
 
     #[test]
