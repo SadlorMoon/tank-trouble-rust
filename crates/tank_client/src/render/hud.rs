@@ -18,7 +18,7 @@ use super::{fnv_mix, fnv_mix_bytes, FNV_OFFSET, MUTED, PAGE, RenderOptions, TRAC
 const MAX_MINE_PIPS: usize = 3;
 const SCORE_SMOKE_TICKS: u64 = 12;
 
-const AI_ACTIONS: [&str; 8] = [
+pub(super) const AI_ACTIONS: [&str; 8] = [
     "待命", "追击", "拾取", "撤退", "规避", "脱困", "瞄准", "开火",
 ];
 
@@ -215,7 +215,7 @@ fn compute_hud_hash(
     h
 }
 
-fn equipment_tag(snapshot: &RenderSnapshot, id: usize) -> u64 {
+pub(super) fn equipment_tag(snapshot: &RenderSnapshot, id: usize) -> u64 {
     snapshot
         .equipment()
         .iter()
@@ -227,7 +227,7 @@ fn equipment_tag(snapshot: &RenderSnapshot, id: usize) -> u64 {
         .unwrap_or(0)
 }
 
-fn equipment_label(snapshot: &RenderSnapshot, id: usize) -> &'static str {
+pub(super) fn equipment_label(snapshot: &RenderSnapshot, id: usize) -> &'static str {
     snapshot
         .equipment()
         .iter()
@@ -319,16 +319,7 @@ fn draw_classic_hud(
     }
 
     let mode = if let Some(status) = options.laika_status {
-        let action = match status {
-            LaikaStatus::Idle => AI_ACTIONS[0],
-            LaikaStatus::Pursuing => AI_ACTIONS[1],
-            LaikaStatus::Collecting => AI_ACTIONS[2],
-            LaikaStatus::Retreating => AI_ACTIONS[3],
-            LaikaStatus::Dodging => AI_ACTIONS[4],
-            LaikaStatus::Recovering => AI_ACTIONS[5],
-            LaikaStatus::Aiming => AI_ACTIONS[6],
-            LaikaStatus::Firing => AI_ACTIONS[7],
-        };
+        let action = laika_action(status);
         format!("1P 对战 AI · {action}")
     } else if options.laika_1v1_appearance && !three_players {
         "1P 对战 AI".to_owned()
@@ -340,6 +331,19 @@ fn draw_classic_hud(
     // Keep the round / AI status available without putting cards or dividers behind the icons.
     let caption = format!("{mode} · 第 {} 局 · {}", snapshot.round_number(), format_phase(snapshot, options));
     draw_text_centered_fit(painter, STAGE_WIDTH * 0.5, 240.0, 6.5, 7.0, false, &caption, Rgba::rgb(MUTED));
+}
+
+pub(super) fn laika_action(status: LaikaStatus) -> &'static str {
+    match status {
+        LaikaStatus::Idle => AI_ACTIONS[0],
+        LaikaStatus::Pursuing => AI_ACTIONS[1],
+        LaikaStatus::Collecting => AI_ACTIONS[2],
+        LaikaStatus::Retreating => AI_ACTIONS[3],
+        LaikaStatus::Dodging => AI_ACTIONS[4],
+        LaikaStatus::Recovering => AI_ACTIONS[5],
+        LaikaStatus::Aiming => AI_ACTIONS[6],
+        LaikaStatus::Firing => AI_ACTIONS[7],
+    }
 }
 
 // Convert the original MOVIEWIDTH-based root coordinates to our 10px-inset local stage.
@@ -533,7 +537,7 @@ fn draw_multi_hud(
     );
 }
 
-fn team_name(tid: u8) -> &'static str {
+pub(super) fn team_name(tid: u8) -> &'static str {
     match tid % 8 {
         0 => "红队",
         1 => "蓝队",
@@ -546,7 +550,7 @@ fn team_name(tid: u8) -> &'static str {
     }
 }
 
-fn format_phase(snapshot: &RenderSnapshot, options: &RenderOptions<'_>) -> String {
+pub(super) fn format_phase(snapshot: &RenderSnapshot, options: &RenderOptions<'_>) -> String {
     match snapshot.phase() {
         RoundPhase::Playing => "对战中".to_owned(),
         RoundPhase::Aftermath { ticks_left } => {
@@ -572,7 +576,7 @@ fn format_phase(snapshot: &RenderSnapshot, options: &RenderOptions<'_>) -> Strin
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_ammo_row(
+pub(super) fn draw_ammo_row(
     painter: &mut dyn Painter,
     alive: bool,
     weapon: WeaponKind,
@@ -799,7 +803,7 @@ fn draw_ammo_row(
     }
 }
 
-fn draw_score_tank(painter: &mut dyn Painter, x: f32, y: f32, facing: f32, accent: u32) {
+pub(super) fn draw_score_tank(painter: &mut dyn Painter, x: f32, y: f32, facing: f32, accent: u32) {
     let map_pt = |lx: f32, ly: f32| (x + lx * 1.1 * facing, y + ly);
     let track_pts = [
         map_pt(-25.0, -1.0),
@@ -867,7 +871,7 @@ fn draw_score_smoke(painter: &mut dyn Painter, x: f32, age: u64) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_text_centered_fit(
+pub(super) fn draw_text_centered_fit(
     painter: &mut dyn Painter,
     center_x: f32,
     max_width: f32,
@@ -898,7 +902,7 @@ fn draw_text_centered_fit(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_text_left_fit(
+pub(super) fn draw_text_left_fit(
     painter: &mut dyn Painter,
     x: f32,
     max_width: f32,

@@ -23,7 +23,7 @@ use crate::painter::{
     Affine2d, Painter, Rgba, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
     ARENA_HEIGHT, STAGE_WIDTH,
 };
-use crate::render::{arena_origin, arena_view, RenderOptions, SceneRenderer, TankColors};
+use crate::render::{arena_origin, arena_stage_view, RenderOptions, SceneRenderer, TankColors};
 use crate::replay_player::{ReplayBarAction, ReplayPlayer};
 use crate::session::{
     count_distinct_factions, or_inputs, team_short_label, DuelPreset, FramePacing, GameSession,
@@ -386,6 +386,18 @@ impl RailGeometry {
     /// Collapse only if the actual right edge of this maze reaches the rail.
     /// In compact mode panel_css is the sole input rectangle, not an invisible 9-button rail.
     fn fit_battle(&mut self, viewport: Viewport, safe: SafeAreaInsets, snapshot: &RenderSnapshot) {
+        // Battle layout with player columns: the menu is a single button in the right
+        // column header, so no control sits on top of the maze or a player card.
+        if let Some(side) = crate::render::layout::side_layout(viewport, snapshot) {
+            self.compact = true;
+            let head = side.right_header;
+            let h = (30.0 * self.scale).max(20.0).min(head.h.max(18.0));
+            let w = (90.0 * self.scale).max(56.0).min(head.w);
+            let x = (head.right() - w).min(viewport.css_width - safe.right - w).max(0.0);
+            let y = (head.y + 0.5 * (head.h - h)).max(safe.top);
+            self.panel_css = UiRect::new(x, y, w, h);
+            return;
+        }
         let (right, bottom) = crate::render::arena_css_edges(snapshot, viewport);
         if self.panel_css.x >= right + 2.0 {
             return;
@@ -2413,6 +2425,12 @@ impl ClientApp {
         self.refresh_hover();
 
         let rail = self.rail_geom(viewport);
+        // With player columns the kill feed hugs the maze's right edge instead of the rail.
+        let feed_right = if crate::render::layout::side_layout(viewport, self.active_snapshot()).is_some() {
+            crate::render::arena_css_edges(self.active_snapshot(), viewport).0 + 10.0
+        } else {
+            rail.panel_css.x
+        };
         let counts = if self.replay_player.is_some() {
             self.render_replay_world(painter, viewport)
         } else if self.net_client.state() == NetConnState::InMatch {
@@ -2425,19 +2443,19 @@ impl ClientApp {
         if !self.menu_open {
             if self.replay_player.is_some() {
                 self.replay_hud
-                    .draw_kill_feed(painter, viewport, rail.panel_css.x);
+                    .draw_kill_feed(painter, viewport, feed_right);
                 if let Some(ref rp) = self.replay_player {
                     rp.draw_replay_bar(painter, viewport);
                 }
             } else if self.net_client.state() == NetConnState::InMatch {
                 self.draw_online_spawn_locator_tags(painter, viewport);
                 self.online_hud
-                    .draw_kill_feed(painter, viewport, rail.panel_css.x);
+                    .draw_kill_feed(painter, viewport, feed_right);
                 self.draw_online_top_status_bar(painter, viewport);
             } else {
                 self.draw_spawn_locator_tags(painter, viewport);
                 self.session
-                    .draw_kill_feed(painter, viewport, rail.panel_css.x);
+                    .draw_kill_feed(painter, viewport, feed_right);
                 if matches!(
                     self.net_client.state(),
                     NetConnState::Connecting | NetConnState::InLobby
@@ -4201,7 +4219,7 @@ impl ClientApp {
         let shake_backing = {
             let stage_xf = viewport.stage_to_backing();
             let origin = arena_origin(snapshot);
-            let arena_xf = arena_view(snapshot, origin);
+            let arena_xf = arena_stage_view(snapshot, origin, viewport);
             self.session
                 .renderer()
                 .vfx()
@@ -4239,7 +4257,7 @@ impl ClientApp {
         }
         let stage_xf = viewport.stage_to_backing();
         let origin = arena_origin(snapshot);
-        let arena_xf = arena_view(snapshot, origin);
+        let arena_xf = arena_stage_view(snapshot, origin, viewport);
         let shake_backing = self
             .aux_renderer
             .vfx()
@@ -6867,7 +6885,7 @@ fn draw_spawn_locator_pills(
 
     let stage_xf = viewport.stage_to_backing();
     let origin = arena_origin(snapshot);
-    let arena_xf = arena_view(snapshot, origin);
+    let arena_xf = arena_stage_view(snapshot, origin, viewport);
     let inv_stage = 1.0 / viewport.stage_scale.max(1e-4);
     let shake_sx = shake_backing.0 * inv_stage;
     let shake_sy = shake_backing.1 * inv_stage;
@@ -8269,7 +8287,7 @@ mod tests {
                 .map(|c| TankPose::new(m.cell_center(c).unwrap(), 0.0));
             let snap = Battle::new(m, BattleSettings::default(), &spawn).unwrap().snapshot();
             for dpr in [1.0, 1.25, 2.0, 3.0] {
-                let vp = Viewport::compute(screen.0, screen.1, dpr, dpr);
+                let vp = Viewport::compute(screen.0, screen.1, dpr, dpr).classic();
                 let mut rail = RailGeometry::compute(vp);
                 rail.fit_battle(vp, SafeAreaInsets::default(), &snap);
                 assert_eq!(compact, rail.compact, "{cols}×{rows} {screen:?}");
@@ -8334,8 +8352,8 @@ mod tests {
 
     #[test]
     fn right_rail_buttons_hit_accurately_and_never_leak_mouse_shots() {
-        // This test exercises an expanded rail. A narrow viewport is covered separately.
-        let vp = Viewport::compute(1920.0, 960.0, 1.0, 1.0);
+        // This test exercises an expanded rail (classic stage). A narrow viewport is covered separately.
+        let vp = Viewport::compute(1920.0, 960.0, 1.0, 1.0).classic();
         let mut app = ClientApp::new(0x4399, None);
         app.start_selected_duel();
         assert!(!app.menu_open());
@@ -8455,8 +8473,15 @@ mod tests {
             app.session_mut().toggle_show_nameplates();
         }
         painter.texts.clear();
-        let _ = app.render_frame(&mut painter, vp, Some(16.0));
+        let _ = app.render_frame(&mut painter, vp.classic(), Some(16.0));
         assert!(painter.texts.iter().any(|t| t == "重开 (R)"));
+
+        // Battle presentation: player columns, round header, and the menu folded into one button.
+        painter.texts.clear();
+        let _ = app.render_frame(&mut painter, vp, Some(16.0));
+        assert!(painter.texts.iter().any(|t| t.starts_with("第 ") && t.contains(" 局")));
+        assert!(painter.texts.iter().any(|t| t == "菜单/快捷"));
+        assert!(!painter.texts.iter().any(|t| t == "重开 (R)"));
     }
 
     #[test]

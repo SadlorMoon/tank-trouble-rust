@@ -1554,7 +1554,7 @@ mod tests {
             let pos = snap.tanks()[0].pose.position;
             let theta = (328.265_f64 - 90.0).to_radians();
             // World-space fixture, so an unrelated viewport/maze anchor change cannot change the target.
-            let (sx, sy) = crate::render::arena_view(snap, origin).apply(
+            let (sx, sy) = crate::render::arena_stage_view(snap, origin, vp).apply(
                 (pos.x + theta.cos() * 30.0 + origin.x) as f32,
                 (pos.y + theta.sin() * 30.0 + origin.y) as f32);
             let (bx, by) = vp.stage_to_backing().apply(sx,sy);

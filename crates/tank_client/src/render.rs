@@ -3,6 +3,8 @@
 //! fallback, 2～8 player bottom HUD, and overhead Chinese tank nameplates).
 
 pub mod hud;
+pub mod layout;
+pub mod side_panels;
 pub mod tank;
 
 use std::borrow::Cow;
@@ -305,7 +307,7 @@ pub struct ArenaCamera {
 impl ArenaCamera {
     pub fn at_rest(viewport: Viewport, snapshot: &RenderSnapshot) -> Self {
         let origin = arena_origin(snapshot);
-        let arena = arena_view(snapshot, origin);
+        let arena = arena_stage_view(snapshot, origin, viewport);
         let base = arena.post_concat(viewport.stage_to_backing());
         Self { viewport, origin, arena, base, shake: (0.0, 0.0) }
     }
@@ -597,18 +599,32 @@ impl SceneRenderer {
         }
 
         painter.set_transform(Affine2d::IDENTITY);
-        self.hud.draw_cached_at_offset(
-            painter,
-            viewport,
-            offset_x_px,
-            offset_y_px,
-            layer_slot_base.wrapping_add(1),
-            snapshot,
-            options,
-            active_skin,
-        );
+        let side = layout::side_layout(viewport, snapshot);
+        if let Some(ref side) = side {
+            side_panels::draw_side_panels(
+                painter,
+                viewport,
+                side,
+                (offset_x_px, offset_y_px),
+                layer_slot_base.wrapping_add(1),
+                snapshot,
+                options,
+                active_skin,
+            );
+        } else {
+            self.hud.draw_cached_at_offset(
+                painter,
+                viewport,
+                offset_x_px,
+                offset_y_px,
+                layer_slot_base.wrapping_add(1),
+                snapshot,
+                options,
+                active_skin,
+            );
+        }
 
-        if is_laika_1v1 && snapshot.tanks().len() == 2 {
+        if side.is_none() && is_laika_1v1 && snapshot.tanks().len() == 2 {
             if let Some(skin) = active_skin {
                 draw_laika_portrait(painter, stage_xf, snapshot, skin);
             }
@@ -638,13 +654,7 @@ impl SceneRenderer {
 
 // frame_53.as:1722–1737: viewport supplies the 10px root inset. SCALE and the
 // world coordinates stay canonical; only the presentation of an oversize maze is fitted.
-fn maze_footprint(snapshot: &RenderSnapshot) -> (f32, f32, f32) {
-    let (cols, rows) = snapshot.dimensions();
-    let cell = snapshot.scale();
-    let border = (cell / 16.0).floor() as f32 + 1.0;
-    ((f64::from(cols) * cell).floor() as f32 + 2.0 * border,
-     (f64::from(rows) * cell).floor() as f32 + 2.0 * border, border)
-}
+use layout::maze_footprint;
 
 pub fn arena_origin(snapshot: &RenderSnapshot) -> Point {
     let (w, _, border) = maze_footprint(snapshot);
@@ -660,11 +670,28 @@ pub fn arena_view(snapshot: &RenderSnapshot, origin: Point) -> Affine2d {
                                                  -(origin.y as f32 - border) * scale)
 }
 
+/// The maze transform actually used on screen, in stage coordinates: the classic stage
+/// fit when `viewport.side_panels` is off (or the screen is too narrow), otherwise the
+/// maze fitted between the player columns. `result.post_concat(stage_to_backing)` is
+/// the local-to-backing transform in both cases.
+pub fn arena_stage_view(snapshot: &RenderSnapshot, origin: Point, viewport: Viewport) -> Affine2d {
+    match layout::side_layout(viewport, snapshot) {
+        Some(l) => {
+            let base = layout::fitted_arena_backing(snapshot, origin, viewport, &l);
+            match viewport.stage_to_backing().invert() {
+                Some(inv) => base.post_concat(inv),
+                None => arena_view(snapshot, origin),
+            }
+        }
+        None => arena_view(snapshot, origin),
+    }
+}
+
 /// Map ink bounds (including the outer black border) in viewport CSS pixels.
 pub(crate) fn arena_css_edges(snapshot: &RenderSnapshot, viewport: Viewport) -> (f32, f32) {
     let origin = arena_origin(snapshot);
     let (w, h, border) = maze_footprint(snapshot);
-    let xf = arena_view(snapshot, origin).post_concat(viewport.stage_to_backing());
+    let xf = arena_stage_view(snapshot, origin, viewport).post_concat(viewport.stage_to_backing());
     let (x, y) = xf.apply(origin.x as f32 - border + w, origin.y as f32 - border + h);
     (x / viewport.dpr, y / viewport.dpr)
 }
@@ -1617,7 +1644,7 @@ mod tests {
         let maze = Maze::from_passages(8, 1, &links).unwrap();
         let spawn = [2, 3].map(|x| TankPose::new(maze.cell_center(Cell::new(x, 0)).unwrap(), 90.0));
         let mut battle = Battle::new(maze, BattleSettings::default(), &spawn).unwrap();
-        let vp = Viewport::compute(712.0,490.0,2.0,2.0);
+        let vp = Viewport::compute(712.0,490.0,2.0,2.0).classic();
         let mut painter = MockPainter::new(vp.backing_width, vp.backing_height);
         let mut renderer = SceneRenderer::new(None);
         let options = RenderOptions::default();
@@ -1648,7 +1675,7 @@ mod tests {
         let idle = TankInput::default();
         for dpr in [1.0, 1.25, 2.5] {
             let mut battle = initial.clone();
-            let vp = Viewport::compute(712.0, 490.0, dpr, dpr);
+            let vp = Viewport::compute(712.0, 490.0, dpr, dpr).classic();
             let mut painter = MockPainter::new(vp.backing_width, vp.backing_height);
             let mut renderer = SceneRenderer::new(None);
             let opts = RenderOptions::default();
@@ -1726,7 +1753,7 @@ mod tests {
             let snap = Battle::new(m, BattleSettings::default(), &spawn).unwrap().snapshot();
             let origin = arena_origin(&snap);
             for dpr in [1.0, 1.25, 2.5] {
-                let vp = Viewport::compute(712.0, 490.0, dpr, dpr);
+                let vp = Viewport::compute(712.0, 490.0, dpr, dpr).classic();
                 let xf = arena_view(&snap, origin).post_concat(vp.stage_to_backing());
                 let half_wall = (snap.scale() / 16.0).floor() as f32;
                 let (x, top_wall) = xf.apply(origin.x as f32 - half_wall, origin.y as f32 - half_wall);

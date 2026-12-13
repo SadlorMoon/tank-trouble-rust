@@ -480,7 +480,7 @@ fn normalize_signed_180(deg: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::{arena_origin, arena_view};
+    use crate::render::{arena_origin, arena_stage_view};
     use crate::painter::Viewport;
     use tank_core::{Battle, BattleSettings, Cell, Maze, TankPose, WeaponKind};
 
@@ -490,7 +490,7 @@ mod tests {
         snapshot: &RenderSnapshot,
         origin: Point,
     ) -> (f32, f32) {
-        let arena_xf = arena_view(snapshot, origin);
+        let arena_xf = arena_stage_view(snapshot, origin, viewport);
         let (sx, sy) = arena_xf.apply((world.x + origin.x) as f32, (world.y + origin.y) as f32);
         let (bx, by) = viewport.stage_to_backing().apply(sx, sy);
         (bx / viewport.dpr, by / viewport.dpr)

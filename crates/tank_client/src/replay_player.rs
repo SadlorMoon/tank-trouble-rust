@@ -26,6 +26,9 @@ pub const KEYFRAME_INTERVAL: u32 = 100;
 
 const BASE_TICK_MS: f64 = 40.0;
 const MAX_TAKEOVER_ACCUM_MS: f64 = 160.0;
+/// While a replay plays untouched, its control bar folds away after this long and
+/// comes back on the next pointer move, tap or pause.
+const BAR_AUTOHIDE_MS: f64 = 3000.0;
 
 // --- Light-4399 Replay Bar Palette (`main@2af1767` aesthetic baseline) ---
 
@@ -186,6 +189,27 @@ struct BarGeometry {
 }
 
 impl BarGeometry {
+    /// `arena`: with player columns, the bar sits centred over the maze, and the menu
+    /// lives in the column header, so no rail space is kept free.
+    fn compute_for(viewport: Viewport, arena: Option<crate::render::layout::CssRect>) -> Self {
+        let Some(arena) = arena else {
+            return Self::compute(viewport);
+        };
+        let css_h = viewport.css_height.max(180.0);
+        let avail_w = (arena.w - 12.0).max(220.0);
+        let scale = (avail_w / BAR_LOGICAL_W)
+            .min((css_h * 0.16) / BAR_LOGICAL_H)
+            .clamp(0.42, 1.10);
+        let w = BAR_LOGICAL_W * scale;
+        let h = BAR_LOGICAL_H * scale;
+        let x = (arena.x + 0.5 * (arena.w - w)).max(4.0);
+        let y = (css_h - h - 6.0).max(4.0);
+        Self {
+            scale,
+            card_css: BarRect::new(x, y, w, h),
+        }
+    }
+
     fn compute(viewport: Viewport) -> Self {
         let css_w = viewport.css_width.max(240.0);
         let css_h = viewport.css_height.max(180.0);
@@ -274,6 +298,7 @@ pub struct ReplayPlayer {
     takeover: Option<TakeoverSession>,
     accum_ms: f64,
     hovered: Option<BarHoverTarget>,
+    bar_idle_ms: f64,
     threats_scratch: WorldThreats,
     inputs_scratch: Vec<TankInput>,
     hits_scratch: Vec<Hit>,
@@ -397,6 +422,7 @@ impl ReplayPlayer {
             takeover: None,
             accum_ms: 0.0,
             hovered: None,
+            bar_idle_ms: 0.0,
             threats_scratch: WorldThreats::new(),
             inputs_scratch,
             hits_scratch,
@@ -694,6 +720,7 @@ impl ReplayPlayer {
         if self.paused || !dt_ms.is_finite() || dt_ms <= 0.0 {
             return Vec::new();
         }
+        self.bar_idle_ms = (self.bar_idle_ms + dt_ms).min(BAR_AUTOHIDE_MS * 2.0);
 
         if self.takeover.is_some() {
             self.accum_ms = (self.accum_ms + dt_ms).min(MAX_TAKEOVER_ACCUM_MS);
@@ -827,8 +854,24 @@ impl ReplayPlayer {
 
     // --- Light-4399 Floating Replay Control Bottom Bar & Pointer Hit-Testing ---
 
+    fn bar_geom(&self, viewport: Viewport) -> BarGeometry {
+        let arena = crate::render::layout::side_layout(viewport, self.snapshot()).map(|l| l.arena);
+        BarGeometry::compute_for(viewport, arena)
+    }
+
+    /// The control bar shows while paused, during takeover, under the pointer, and for a
+    /// few seconds after any pointer activity.
+    pub fn bar_visible(&self) -> bool {
+        self.paused || self.takeover.is_some() || self.hovered.is_some() || self.bar_idle_ms < BAR_AUTOHIDE_MS
+    }
+
+    /// Brings the folded control bar back (pointer move, tap, key press).
+    pub fn note_activity(&mut self) {
+        self.bar_idle_ms = 0.0;
+    }
+
     pub fn bar_contains(&self, css_x: f32, css_y: f32, viewport: Viewport) -> bool {
-        BarGeometry::compute(viewport).card_css.contains(css_x, css_y)
+        self.bar_visible() && self.bar_geom(viewport).card_css.contains(css_x, css_y)
     }
 
     /// Hit-tests the floating replay control bar, immediately applies playback/seek/speed/takeover
@@ -840,8 +883,10 @@ impl ReplayPlayer {
         css_y: f32,
         viewport: Viewport,
     ) -> Option<ReplayBarAction> {
-        let geom = BarGeometry::compute(viewport);
-        if !geom.card_css.contains(css_x, css_y) {
+        let was_visible = self.bar_visible();
+        self.note_activity();
+        let geom = self.bar_geom(viewport);
+        if !was_visible || !geom.card_css.contains(css_x, css_y) {
             return None;
         }
         let (lx, ly) = geom.css_to_local(css_x, css_y);
@@ -899,7 +944,8 @@ impl ReplayPlayer {
         dragging_timeline: bool,
         viewport: Viewport,
     ) -> Option<u32> {
-        let geom = BarGeometry::compute(viewport);
+        self.note_activity();
+        let geom = self.bar_geom(viewport);
         let (lx, ly) = geom.css_to_local(css_x, css_y);
         self.hovered = if geom.card_css.contains(css_x, css_y) {
             hit_test_hover_target(lx, ly)
@@ -925,7 +971,19 @@ impl ReplayPlayer {
         }
 
         // 2. Bottom floating light-4399 control bar in logical `740x42` coordinates.
-        let geom = BarGeometry::compute(viewport);
+        let geom = self.bar_geom(viewport);
+        if !self.bar_visible() {
+            // Folded: a thin progress line where the bar's timeline would be.
+            let total = self.replay.total_ticks.max(1) as f32;
+            let frac = (self.current_tick as f32 / total).clamp(0.0, 1.0);
+            let r = geom.card_css;
+            let y = r.y + r.h - 3.0;
+            painter.set_transform(Affine2d::scale(viewport.dpr, viewport.dpr));
+            painter.fill_rounded_rect(r.x, y, r.w, 3.0, 1.5, Rgba::rgb(COL_TRACK_BG).with_alpha(150));
+            painter.fill_rounded_rect(r.x, y, r.w * frac, 3.0, 1.5, Rgba::rgb(COL_BLUE_ACTION).with_alpha(200));
+            painter.set_transform(Affine2d::IDENTITY);
+            return;
+        }
         painter.set_transform(geom.local_to_backing(viewport.dpr));
 
         // Soft drop shadow + crisp white rounded card + slate border
@@ -1669,7 +1727,7 @@ mod tests {
 
         // 5. Exercise floating control bar hit-testing, scrubbing, speed cycle, and takeover button.
         let vp = Viewport::compute(1280.0, 720.0, 1.0, 1.0);
-        let geom = BarGeometry::compute(vp);
+        let geom = player.bar_geom(vp);
         let local_to_css = |lx: f32, ly: f32| -> (f32, f32) {
             (
                 geom.card_css.x + lx * geom.scale,

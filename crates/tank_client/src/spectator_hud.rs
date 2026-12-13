@@ -19,7 +19,7 @@ use crate::painter::{
     Affine2d, Painter, Rgba, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
     ARENA_HEIGHT, STAGE_HEIGHT, STAGE_WIDTH,
 };
-use crate::render::{arena_view, TankColors};
+use crate::render::{arena_stage_view, TankColors};
 
 pub const MAX_KILL_FEED_ENTRIES: usize = 4;
 pub const KILL_FEED_DURATION_MS: f64 = 3500.0;
@@ -278,7 +278,7 @@ impl SpectatorHud {
 
         let count = snapshot.tanks().len();
         let stage_xf = viewport.stage_to_backing();
-        let arena_xf = arena_view(snapshot, origin);
+        let arena_xf = arena_stage_view(snapshot, origin, viewport);
         let shaken_stage_xf = stage_xf.post_translate(shake_backing.0, shake_backing.1);
         let cell_stage = (snapshot.scale() as f32 * arena_xf.a).max(16.0);
         let bullet_cap = max_bullets.clamp(1, 10);
@@ -409,6 +409,7 @@ impl SpectatorHud {
                 item.tank_pos,
                 item.rect,
                 cell_stage,
+                arena_xf,
             );
             // Normal: light frosted 4399 capsule (`~0.76` bg, `~0.84` border).
             // Close combat / bullet near box: `fade_factor` drops to `0.16`, yielding `~0.12` bg & `~0.13` border.
@@ -812,12 +813,12 @@ pub fn compute_label_fade(
     tank_pos: Point,
     label_rect: LabelRect,
     cell_stage: f32,
+    arena_xf: Affine2d,
 ) -> f32 {
     const MIN_FADE: f32 = 0.16;
 
     let snapshot = frame.snapshot;
     let world_scale = snapshot.scale().max(1.0) as f32;
-    let arena_xf = arena_view(snapshot, origin);
     let mut factor = 1.0_f32;
 
     for other in snapshot.tanks().iter().filter(|o| o.alive && o.id != tank_id) {
@@ -1506,7 +1507,7 @@ mod tests {
         // Far apart and zero bullets -> full opacity factor `1.0`.
         let snap_clear = battle.snapshot();
         let origin = arena_origin(&snap_clear);
-        let axf = arena_view(&snap_clear, origin);
+        let axf = crate::render::arena_view(&snap_clear, origin);
         let cell_stage = s as f32 * axf.a;
         let p0 = snap_clear.tanks()[0].pose.position;
         let (sx0, sy0) = axf.apply((p0.x + origin.x) as f32, (p0.y + origin.y) as f32);
@@ -1524,6 +1525,7 @@ mod tests {
             p0,
             rect0,
             cell_stage,
+            axf,
         );
         assert!(
             (clear_fade - 1.0).abs() < 1e-5,
@@ -1544,6 +1546,7 @@ mod tests {
             snap_bullet.tanks()[0].pose.position,
             rect0,
             cell_stage,
+            axf,
         );
         assert!(
             bullet_fade <= 0.20,
@@ -1566,6 +1569,7 @@ mod tests {
             snap_close.tanks()[0].pose.position,
             rect0,
             cell_stage,
+            axf,
         );
         assert!(
             close_fade <= 0.20,

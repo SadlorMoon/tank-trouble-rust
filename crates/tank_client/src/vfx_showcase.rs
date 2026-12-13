@@ -976,7 +976,7 @@ fn draw_btn(painter: &mut dyn Painter, btn: ControlBtn, font_px: f32) {
 fn make_sub_viewport(width_px: u32, dpr: f32, css_h: f32) -> Viewport {
     let w_px = width_px.max(1);
     let css_w = (w_px as f32) / dpr.max(1.0);
-    Viewport::compute(css_w, css_h.max(64.0), dpr, dpr)
+    Viewport::compute(css_w, css_h.max(64.0), dpr, dpr).classic()
 }
 
 fn draw_panel_badge(painter: &mut dyn Painter, x: f32, y: f32, text: &str, bg_rgb: u32) {

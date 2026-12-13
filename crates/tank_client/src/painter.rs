@@ -180,6 +180,10 @@ pub struct Viewport {
     pub stage_scale: f32,
     pub stage_offset_x: f32,
     pub stage_offset_y: f32,
+    /// Battle presentation: player columns on both sides and the maze fitted to the
+    /// space between them, without top or bottom strips. `classic()` restores the
+    /// original 4399 letterboxed stage with its bottom scoreboard.
+    pub side_panels: bool,
 }
 
 impl Viewport {
@@ -203,7 +207,15 @@ impl Viewport {
             stage_scale,
             stage_offset_x,
             stage_offset_y,
+            side_panels: true,
         }
+    }
+
+    /// The original 4399 stage: maze inside the 692x400 field, scoreboard below.
+    #[must_use]
+    pub fn classic(mut self) -> Self {
+        self.side_panels = false;
+        self
     }
 
     pub fn from_backing_pixels(backing_width: u32, backing_height: u32) -> Self {
