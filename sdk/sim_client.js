@@ -49,5 +49,25 @@ class SimClient {
     this.e.sim_trace_bullet(x, y, vx, vy, owner, max_ticks);
     return this._out();
   }
+  // Try several key plans from the loaded state without changing it. plans[i][tick] is a row
+  // of key bytes, one per tank, as in step(). Returns one result per plan, see sim_client.py.
+  probe(plans, watch = -1) {
+    if (!this.e.sim_probe) throw new Error('this sim.wasm has no sim_probe (needs sim_abi_version 2)');
+    const ticks = plans.length ? plans[0].length : 0;
+    if (!ticks || plans.some(p => p.length !== ticks)) {
+      throw new Error('probe needs at least one plan, all with the same number of ticks');
+    }
+    const stride = Math.max(1, ...plans.flatMap(p => p.map(row => row.length)));
+    const raw = new Uint8Array(plans.length * ticks * stride);
+    let i = 0;
+    for (const plan of plans) for (const row of plan) {
+      row.forEach((k, j) => { raw[i + j] = k & 31; });
+      i += stride;
+    }
+    this._with(raw, (p, n) => this.e.sim_probe(p, n, stride, ticks, watch));
+    const out = this._out();
+    if (!out.ok) throw new Error('sim_probe failed: ' + JSON.stringify(out));
+    return out.results;
+  }
 }
 module.exports = { SimClient };

@@ -6,7 +6,6 @@ import argparse
 import json
 import shutil
 import sys
-import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -15,7 +14,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (
+    work_dir,
     classify_round,
+    end_warnings,
     compute_proc_timeout,
     configure_utf8_stdio,
     derive_bot_name,
@@ -72,6 +73,7 @@ class CaseResult:
     error: Optional[str] = None
     status: str = "error"
     faults: List[Dict[str, Any]] = field(default_factory=list)
+    end_warnings: List[Dict[str, Any]] = field(default_factory=list)
     thinking_budget: Optional[Dict[str, Any]] = None
     won: bool = False
     lost: bool = False
@@ -234,7 +236,7 @@ def run_single_case(
     except Exception as exc:
         return CaseResult(case=case, ok=False, error=str(exc))
 
-    with tempfile.TemporaryDirectory(prefix="tt_drill_") as tmpdir:
+    with work_dir(prefix="tt_drill_") as tmpdir:
         tmp_path = Path(tmpdir)
         telemetry_path = tmp_path / "telemetry.json"
         tmp_replay_path: Optional[Path] = None
@@ -301,6 +303,7 @@ def run_single_case(
         res = CaseResult(
             case=case,
             ok=True, status=status, faults=faults, thinking_budget=budget,
+            end_warnings=end_warnings(telemetry),
             won=won,
             lost=lost,
             draw=draw,

@@ -11,6 +11,9 @@ Usage inside a Python Bot:
     state = sim.step([0x11, 0x00])      # 5-key bitmask per tank (F=1, B=2, L=4, R=8, Fire=16)
     sim.restore_slot(0)
     trace = sim.trace_bullet(x, y, vx, vy, owner=0, max_ticks=120)
+    # Try two 20-tick plans at once; the loaded state is left unchanged.
+    plans = [[[0x01, 0]] * 20, [[0x04, 0]] * 20]   # each row: one key byte per tank
+    first_hit = [r["hit_tick"] for r in sim.probe(plans, watch=0)]
 """
 from __future__ import annotations
 
@@ -45,6 +48,10 @@ class SimClient:
         self._step_n = exports["sim_step_n"]
         self._state_json = exports["sim_state_json"]
         self._trace_bullet = exports["sim_trace_bullet"]
+        try:
+            self._probe = exports["sim_probe"]
+        except (KeyError, IndexError):  # sim.wasm before ABI version 2
+            self._probe = None
 
     def _read_out_json(self) -> dict[str, Any]:
         length = int(self._out_len(self._store))
@@ -123,3 +130,28 @@ class SimClient:
             int(max_ticks),
         )
         return self._read_out_json()
+
+    def probe(self, plans: Sequence[Sequence[Sequence[int]]], watch: int = -1) -> list[dict[str, Any]]:
+        """Try several key plans from the loaded state without changing it.
+
+        Each plan is a list of rows (one row per tick, same length for every plan); each row
+        holds one key byte per tank as in `step`. Returns one dict per plan with `hit_tick`
+        (1-based tick at which tank `watch` was destroyed, or None), `hit_by`, `ticks` and `hits`.
+        """
+        if self._probe is None:
+            raise RuntimeError("this sim.wasm has no sim_probe (needs sim_abi_version 2)")
+        plans = [list(plan) for plan in plans]
+        if not plans or not plans[0] or any(len(p) != len(plans[0]) for p in plans):
+            raise ValueError("probe needs at least one plan, all with the same number of ticks")
+        stride = max(len(row) for plan in plans for row in plan) or 1
+        raw = bytearray()
+        for plan in plans:
+            for row in plan:
+                raw += bytes(int(b) & 0x1F for b in row)
+                raw += bytes(stride - len(row))
+        ticks = len(plans[0])
+        self._with_bytes(bytes(raw), lambda p, n: self._probe(self._store, p, n, stride, ticks, int(watch)))
+        res = self._read_out_json()
+        if not res.get("ok"):
+            raise ValueError(f"sim_probe failed: {res}")
+        return res["results"]

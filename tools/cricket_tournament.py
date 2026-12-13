@@ -18,7 +18,6 @@ import itertools
 import json
 import shutil
 import sys
-import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,7 +26,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (
+    work_dir,
     classify_round,
+    end_warnings,
     pair_status,
     compute_proc_timeout,
     configure_utf8_stdio,
@@ -109,6 +110,7 @@ class MatchRecord:
     error: Optional[str] = None
     status: str = "error"
     faults: List[Dict[str, Any]] = field(default_factory=list)
+    end_warnings: List[Dict[str, Any]] = field(default_factory=list)
     thinking_budget: Optional[Dict[str, Any]] = None
     winner_name: Optional[str] = None
     is_draw: bool = False
@@ -317,7 +319,7 @@ def run_single_round(
             note=note,
         )
 
-    with tempfile.TemporaryDirectory(prefix="tt_cricket_") as tmpdir:
+    with work_dir(prefix="tt_cricket_") as tmpdir:
         telemetry_path = Path(tmpdir) / "telemetry.json"
         cmd: List[str] = [*arena_cmd]
         for entry in entrants:
@@ -415,6 +417,7 @@ def run_single_round(
             seed=seed,
             bot_names=bot_names,
             ok=True, status=status, thinking_budget=budget,
+            end_warnings=end_warnings(telemetry),
             winner_name=winner_name,
             is_draw=is_draw,
             total_ticks=total_ticks,
@@ -866,7 +869,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     curated_manifest: List[Dict[str, Any]] = []
     match_counter = 1
 
-    with tempfile.TemporaryDirectory(prefix="tt_tournament_replays_") as stage_tmp:
+    with work_dir(prefix="tt_tournament_replays_") as stage_tmp:
         stage_tmp_path = Path(stage_tmp)
 
         # ------------------------------------------------------------------
@@ -1033,6 +1036,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "ok": m.ok,
                     "status": m.status,
                     "faults": m.faults,
+                    "end_warnings": m.end_warnings,
                     "pair_status": m.pair_status,
                     "thinking_budget": m.thinking_budget,
                     "error": m.error,

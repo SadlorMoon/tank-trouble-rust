@@ -17,11 +17,10 @@ import shutil
 import statistics
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 
-from _common import classify_round, configure_utf8_stdio, repo_root, resolve_arena_cmd
+from _common import classify_round, configure_utf8_stdio, end_warnings, repo_root, resolve_arena_cmd, work_dir
 
 ITEMS = "laser frag gatling homing remote death_ray mine shield el_toro".split()
 BUDGET = {"mode": "standard", "timeout_ms": 25}
@@ -118,7 +117,7 @@ def snapshot(directory, source, command):
     dest = directory / "objects" / key
     if not dest.exists():
         dest.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        with work_dir(dir=dest.parent) as tmp:
             copy = Path(tmp) / "payload"
             for rel in files:
                 path = copy / rel
@@ -177,7 +176,7 @@ def schedule(kind, number, version, seed, mode="classic"):
 
 def command_for(binary, case, working, versions, destination):
     argv = [str(binary), "--seed", str(case["seed"]), "--rounds", "1", "--json",
-            "--telemetry", str(destination)]
+            "--telemetry", str(destination), "--replay", str(destination.parent / "replay.ttrep")]
     for i, bot in enumerate(case["seats"]):
         if bot == "laika":
             argv += ["--bot", bot]
@@ -237,7 +236,8 @@ def inspect(doc, brief, case):
                                  for k in ("say_sent", "say_received", "say_delivered")):
         raise ValueError("禁用队聊后不应转发")
     status, result, faults = score(doc, case)
-    return dict(status=status, result=result, faults=faults, startup_ms=doc["startup_ms"],
+    return dict(status=status, result=result, faults=faults, end_warnings=end_warnings(doc),
+                startup_ms=doc["startup_ms"],
                 budget=doc["thinking_budget"], rules=rules, detail=info)
 
 
@@ -246,7 +246,7 @@ def run_case(directory, job, case, binary, attempt):
     attempt.mkdir(parents=True)
     started = time.monotonic()
     dest = attempt / "telemetry.json"
-    with tempfile.TemporaryDirectory(prefix="training-") as temp:
+    with work_dir(prefix="training-") as temp:
         work = Path(temp)
         for i, version in enumerate(case["seats"]):
             if version != "laika":

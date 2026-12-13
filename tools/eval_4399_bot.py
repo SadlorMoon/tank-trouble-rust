@@ -14,7 +14,6 @@ import argparse
 import json
 import shutil
 import sys
-import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,7 +22,9 @@ from typing import Any, Dict, List, Optional, Sequence
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (
+    work_dir,
     classify_round,
+    end_warnings,
     pair_status,
     compute_proc_timeout,
     configure_utf8_stdio,
@@ -48,6 +49,7 @@ class LegResult:
     error: Optional[str] = None
     status: str = "error"
     faults: List[Dict[str, Any]] = field(default_factory=list)
+    end_warnings: List[Dict[str, Any]] = field(default_factory=list)
     thinking_budget: Optional[Dict[str, Any]] = None
     won: bool = False
     lost: bool = False
@@ -120,7 +122,7 @@ def run_mirrored_leg(
     except Exception as exc:
         return LegResult(seed=seed, candidate_slot=candidate_slot, ok=False, error=str(exc))
 
-    with tempfile.TemporaryDirectory(prefix="tt_eval_") as tmpdir:
+    with work_dir(prefix="tt_eval_") as tmpdir:
         tmp_path = Path(tmpdir)
         telemetry_path = tmp_path / "telemetry.json"
 
@@ -191,6 +193,7 @@ def run_mirrored_leg(
             seed=seed,
             candidate_slot=candidate_slot,
             ok=True, status=status, faults=faults, thinking_budget=budget,
+            end_warnings=end_warnings(telemetry),
             won=won,
             lost=lost,
             draw=draw,
@@ -237,6 +240,7 @@ def aggregate_stats(
     errors = sum(r.status == "error" and not r.ok for r in legs)
     invalid = sum(r.status == "invalid" for r in legs)
     forfeits = sum(r.status == "forfeit" for r in legs)
+    slow_end = sum(bool(r.end_warnings) for r in legs)
     pairs = {str(seed): pair_status([r for r in legs if r.seed == seed])
              for seed in sorted({r.seed for r in legs})}
 
@@ -295,6 +299,7 @@ def aggregate_stats(
         "errors": errors,
         "invalid": invalid,
         "forfeits": forfeits,
+        "end_warnings": slow_end,
         "pairs": pairs,
         "wins": wins,
         "losses": losses,
@@ -358,6 +363,8 @@ def print_summary(
     print(sep)
     print("  thinking_budget:", sorted({json.dumps(r.thinking_budget, sort_keys=True) for r in legs}))
     print(f"  Valid: {stats['completed_rounds']}  invalid: {stats['invalid']}  forfeits: {stats['forfeits']}")
+    if stats.get("end_warnings"):
+        print(f"  Warning: {stats['end_warnings']} round(s) where a bot missed the 500 ms end window (score kept)")
     print(f"  Result    : {stats['wins']}W / {stats['losses']}L / {stats['draws']}D  "
           f"(Win Rate: {stats['win_rate_pct']:.1f}%  |  Side 0: {stats['side0_win_rate_pct']:.1f}%  "
           f"|  Side 1: {stats['side1_win_rate_pct']:.1f}%)")
@@ -522,7 +529,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     best_leg: Optional[LegResult] = None
     best_replay_saved: Optional[Path] = None
 
-    with tempfile.TemporaryDirectory(prefix="tt_best_replay_") as best_tmp:
+    with work_dir(prefix="tt_best_replay_") as best_tmp:
         best_tmp_path = Path(best_tmp)
         staged_best = best_tmp_path / "best_win.ttrep"
 
@@ -660,6 +667,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "ok": r.ok,
                     "status": r.status,
                     "faults": r.faults,
+                    "end_warnings": r.end_warnings,
                     "thinking_budget": r.thinking_budget,
                     "error": r.error,
                     "outcome": outcome_char(r),

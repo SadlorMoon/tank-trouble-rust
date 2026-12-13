@@ -5,12 +5,16 @@ Zero external dependencies (Python 3.9+ stdlib only).
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
+import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 
 
@@ -23,6 +27,29 @@ def configure_utf8_stdio() -> None:
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except Exception:
                 pass
+
+
+@contextlib.contextmanager
+def work_dir(prefix: str = "tt_", dir: Optional[os.PathLike] = None) -> Iterator[str]:
+    """Scratch directory with ordinary permissions, removed afterwards.
+
+    Replaces tempfile.TemporaryDirectory: since Python 3.12.4 on Windows its 0o700
+    directory gets an owner-only ACL, which some sandboxes then refuse to open
+    ("[WinError 5] 拒绝访问", third blind test). This one inherits the parent's ACL.
+    """
+    base = Path(dir) if dir is not None else Path(tempfile.gettempdir())
+    base.mkdir(parents=True, exist_ok=True)
+    while True:
+        path = base / f"{prefix}{uuid.uuid4().hex[:12]}"
+        try:
+            path.mkdir()
+            break
+        except FileExistsError:
+            continue
+    try:
+        yield str(path)
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def repo_root() -> Path:
@@ -134,8 +161,7 @@ def classify_round(telemetry: Dict[str, Any], seats: int,
                 any(type(row.get(k)) is not int or row[k] < 0
                     for k in ("invalid_replies", "timeouts"))):
             return "invalid", [{"error": "missing or malformed seat health", "slot": row["slot"]}]
-        if (row["crashed_at"] is not None or row["invalid_replies"] or row["timeouts"]
-                or row.get("end_status") not in (None, "ok")):
+        if row["crashed_at"] is not None or row["invalid_replies"] or row["timeouts"]:
             faults.append({k: row.get(k) for k in
                            ("slot", "crashed_at", "invalid_replies", "timeouts", "end_status")})
     if not faults:
@@ -143,6 +169,19 @@ def classify_round(telemetry: Dict[str, Any], seats: int,
     if len(faults) == 1 and (candidate is None or faults[0]["slot"] == candidate):
         return "forfeit", faults
     return "invalid", faults
+
+
+def end_warnings(telemetry: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Seats that were slow or broken in the 500 ms end window.
+
+    The round is already decided by then, so this never changes the score; it is
+    reported as a warning only (user decision 2026-12-13).
+    """
+    rows = telemetry.get("per_slot") if isinstance(telemetry, dict) else None
+    if not isinstance(rows, list):
+        return []
+    return [{"slot": r.get("slot"), "end_status": r.get("end_status")} for r in rows
+            if isinstance(r, dict) and r.get("end_status") not in (None, "ok")]
 
 
 def pair_status(pair) -> str:
