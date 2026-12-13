@@ -19,7 +19,6 @@ import concurrent.futures
 import json
 import os
 import sys
-import tempfile
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -29,6 +28,7 @@ from typing import Any, Dict, List, Optional, Tuple
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (
+    work_dir,
     compute_proc_timeout,
     configure_utf8_stdio,
     find_slot_telemetry,
@@ -97,7 +97,7 @@ def run_single_leg(
     maze: Optional[str],
     capture_replay: bool,
 ) -> LegOutcome:
-    with tempfile.TemporaryDirectory(prefix="tt_gauntlet_") as tmpdir:
+    with work_dir(prefix="tt_gauntlet_") as tmpdir:
         tmp = Path(tmpdir)
         tele_path = tmp / "telemetry.json"
         replay_path = tmp / "round.ttrep" if capture_replay else None

@@ -17,12 +17,11 @@ import json
 import statistics as st
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _common import configure_utf8_stdio, repo_root, resolve_arena_cmd  # noqa: E402
+from _common import configure_utf8_stdio, repo_root, resolve_arena_cmd, work_dir  # noqa: E402
 
 SIZES = ["10x7", "12x7", "12x8", "14x8", "13x9", "14x9", "16x9"]
 FORMS = {"ffa": None, "2x4": "0,0,1,1,2,2,3,3", "4v4": "0,0,0,0,1,1,1,1"}
@@ -86,7 +85,7 @@ def main() -> int:
     args = ap.parse_args()
     arena = resolve_arena_cmd(args.arena, repo_root())
     rows = []
-    with tempfile.TemporaryDirectory() as tmp:
+    with work_dir() as tmp:
         for size, (form, teams), mode in itertools.product(args.sizes.split(","), FORMS.items(), MODES):
             row = study(arena, size, form, teams, mode, args.rounds, args.seed, args.max_ticks, tmp)
             rows.append(row)

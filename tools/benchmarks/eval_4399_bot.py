@@ -14,7 +14,6 @@ import argparse
 import json
 import shutil
 import sys
-import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,6 +22,7 @@ from typing import Any, Dict, List, Optional, Sequence
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (
+    work_dir,
     classify_round,
     pair_status,
     compute_proc_timeout,
@@ -120,7 +120,7 @@ def run_mirrored_leg(
     except Exception as exc:
         return LegResult(seed=seed, candidate_slot=candidate_slot, ok=False, error=str(exc))
 
-    with tempfile.TemporaryDirectory(prefix="tt_eval_") as tmpdir:
+    with work_dir(prefix="tt_eval_") as tmpdir:
         tmp_path = Path(tmpdir)
         telemetry_path = tmp_path / "telemetry.json"
 
@@ -522,7 +522,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     best_leg: Optional[LegResult] = None
     best_replay_saved: Optional[Path] = None
 
-    with tempfile.TemporaryDirectory(prefix="tt_best_replay_") as best_tmp:
+    with work_dir(prefix="tt_best_replay_") as best_tmp:
         best_tmp_path = Path(best_tmp)
         staged_best = best_tmp_path / "best_win.ttrep"
 

@@ -17,11 +17,10 @@ import shutil
 import statistics
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 
-from _common import classify_round, configure_utf8_stdio, repo_root, resolve_arena_cmd
+from _common import classify_round, configure_utf8_stdio, repo_root, resolve_arena_cmd, work_dir
 
 ITEMS = "laser frag gatling homing remote death_ray mine shield el_toro".split()
 BUDGET = {"mode": "standard", "timeout_ms": 25}
@@ -118,7 +117,7 @@ def snapshot(directory, source, command):
     dest = directory / "objects" / key
     if not dest.exists():
         dest.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        with work_dir(dir=dest.parent) as tmp:
             copy = Path(tmp) / "payload"
             for rel in files:
                 path = copy / rel
@@ -246,7 +245,7 @@ def run_case(directory, job, case, binary, attempt):
     attempt.mkdir(parents=True)
     started = time.monotonic()
     dest = attempt / "telemetry.json"
-    with tempfile.TemporaryDirectory(prefix="training-") as temp:
+    with work_dir(prefix="training-") as temp:
         work = Path(temp)
         for i, version in enumerate(case["seats"]):
             if version != "laika":

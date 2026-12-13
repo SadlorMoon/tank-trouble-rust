@@ -5,12 +5,16 @@ Zero external dependencies (Python 3.9+ stdlib only).
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
+import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 
 
@@ -23,6 +27,29 @@ def configure_utf8_stdio() -> None:
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except Exception:
                 pass
+
+
+@contextlib.contextmanager
+def work_dir(prefix: str = "tt_", dir: Optional[os.PathLike] = None) -> Iterator[str]:
+    """Scratch directory with ordinary permissions, removed afterwards.
+
+    Replaces tempfile.TemporaryDirectory: since Python 3.12.4 on Windows its 0o700
+    directory gets an owner-only ACL, which some sandboxes then refuse to open
+    ("[WinError 5] 拒绝访问", third blind test). This one inherits the parent's ACL.
+    """
+    base = Path(dir) if dir is not None else Path(tempfile.gettempdir())
+    base.mkdir(parents=True, exist_ok=True)
+    while True:
+        path = base / f"{prefix}{uuid.uuid4().hex[:12]}"
+        try:
+            path.mkdir()
+            break
+        except FileExistsError:
+            continue
+    try:
+        yield str(path)
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 def repo_root() -> Path:

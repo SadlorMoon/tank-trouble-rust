@@ -18,7 +18,6 @@ import itertools
 import json
 import shutil
 import sys
-import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +26,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (
+    work_dir,
     classify_round,
     pair_status,
     compute_proc_timeout,
@@ -317,7 +317,7 @@ def run_single_round(
             note=note,
         )
 
-    with tempfile.TemporaryDirectory(prefix="tt_cricket_") as tmpdir:
+    with work_dir(prefix="tt_cricket_") as tmpdir:
         telemetry_path = Path(tmpdir) / "telemetry.json"
         cmd: List[str] = [*arena_cmd]
         for entry in entrants:
@@ -866,7 +866,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     curated_manifest: List[Dict[str, Any]] = []
     match_counter = 1
 
-    with tempfile.TemporaryDirectory(prefix="tt_tournament_replays_") as stage_tmp:
+    with work_dir(prefix="tt_tournament_replays_") as stage_tmp:
         stage_tmp_path = Path(stage_tmp)
 
         # ------------------------------------------------------------------
