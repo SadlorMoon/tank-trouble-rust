@@ -136,6 +136,7 @@
   - 正常游戏主页：`http://127.0.0.1:8080/`（支持 `?seed=137&preset=2p&autostart=1` 快速进场）
   - 10 舞台特效展台：`http://127.0.0.1:8080/?vfx=1`（左右新旧对比：`/?vfx=1&compare=1&effect=1`；快捷键 `1..9, 0` 切舞台、`Space` 暂停、`.` 单步 `+1` 拍、`/` `+1/4` 子帧、`M` `0.25x` 慢放、`V` 切画法、`S` 并排对比）
   - 8 车高负载性能压测场：`http://127.0.0.1:8080/?bench=1`
+- **本机天梯（T5 第一步）**：`python3 tools/benchmarks/ladder.py init|run|board --dir <天梯目录>`，说明见 [本机天梯](./本机天梯.md)；测试 `python3 tools/test_ladder.py`。不进黑盒包。
 - **生成黑盒 Bot SDK 分发包**（19 项精确白名单 + SHA-256 校验，要求传入**空/新建**输出目录）：
   ```powershell
   # 发布必须单独构建 Laika-only，不能复用含策略的默认 release 目录
