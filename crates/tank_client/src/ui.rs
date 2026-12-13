@@ -8502,6 +8502,16 @@ mod tests {
         let b = app.session.portraits[1].clone().unwrap();
         assert!(!std::sync::Arc::ptr_eq(&a, &b));
 
+        // A new frame of the picture is drawn under the cached side cards, so the
+        // cards themselves are not rebuilt for it.
+        let mut painter = TestPainter::new(1280, 720);
+        let _ = app.render_frame(&mut painter, vp, Some(1.0));
+        let before = painter.layers.clone();
+        let shown = app.session.portraits[1].clone().unwrap();
+        let _ = app.render_frame(&mut painter, vp, Some(100.0));
+        assert!(!std::sync::Arc::ptr_eq(&shown, app.session.portraits[1].as_ref().unwrap()));
+        assert_eq!(painter.layers, before);
+
         // A replay of this game keeps the file, and watching it decodes the picture again.
         app.session.step_ticks_exact(40, vp);
         let sealed = app.session.seal_recorder_entry(1).unwrap();
