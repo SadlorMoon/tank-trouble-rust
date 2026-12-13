@@ -501,6 +501,26 @@ impl TouchController {
         self.editor_open || self.pinned_visible || self.active_from_touch
     }
 
+    /// Whether a finger is steering with the joystick.
+    pub fn joystick_active(&self) -> bool {
+        self.joy_pointer_id.is_some()
+    }
+
+    /// Whether a touch here lands on the fire button, the joystick's fixed zone or the
+    /// landscape hint, the same zones `on_pointer_down` checks. The floating joystick
+    /// (anywhere on the left half) is not counted, so other things there can take a tap.
+    pub fn hits_fixed_control(&self, css_x: f32, css_y: f32, viewport: Viewport) -> bool {
+        if !self.is_visible() {
+            return false;
+        }
+        if self.should_show_portrait_hint(viewport) && self.portrait_hint_rect(viewport).contains(css_x, css_y) {
+            return true;
+        }
+        let m = self.cluster_metrics(viewport);
+        (css_x - m.fire_center.0).hypot(css_y - m.fire_center.1) <= m.fire_r * 1.22
+            || (css_x - m.joy_center.0).hypot(css_y - m.joy_center.1) <= m.joy_base_r * 1.28
+    }
+
     /// Home positions of the joystick and fire button (css centre and outer radius), or
     /// `None` when the controls are hidden. The floating joystick origin is ignored so the
     /// battle layout does not move under the player's thumb.

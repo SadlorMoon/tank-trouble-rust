@@ -807,6 +807,8 @@ pub struct ClientApp {
     host_commands: Vec<HostCommand>,
     portraits: PortraitStore,
     pending_portrait_tap: Option<PortraitKey>,
+    /// A finger that went down on a side card (touch path): opens the picker if lifted there.
+    pending_portrait_touch: Option<(i32, PortraitKey)>,
     sound_cues: Vec<SoundCue>,
     audio_volume: f32,
 
@@ -895,6 +897,7 @@ impl ClientApp {
             host_commands: Vec::new(),
             portraits: PortraitStore::new(),
             pending_portrait_tap: None,
+            pending_portrait_touch: None,
             sound_cues: Vec::new(),
             audio_volume: 0.80,
 
@@ -1176,12 +1179,22 @@ impl ClientApp {
     /// Which picture a click at this point would change, if it lands on a side-card
     /// portrait the player may set: any seat of a local game, my own seat online, or,
     /// for the host, a server bot's seat online.
+    /// The viewport a frame is laid out in: the on-screen touch controls push the side
+    /// cards up. Hit tests must use the same one, or a tap lands on the card's old place.
+    fn layout_viewport(&self, viewport: Viewport) -> Viewport {
+        let mut viewport = viewport;
+        if !self.menu_open {
+            viewport.touch_controls = self.touch.control_circles(viewport);
+        }
+        viewport
+    }
+
     pub fn portrait_key_at(&self, css_x: f32, css_y: f32, viewport: Viewport) -> Option<PortraitKey> {
         if self.menu_open || self.replay_player.is_some() {
             return None;
         }
         let online = self.net_client.state() == NetConnState::InMatch;
-        let layout = crate::render::layout::side_layout(viewport, self.active_snapshot())?;
+        let layout = crate::render::layout::side_layout(self.layout_viewport(viewport), self.active_snapshot())?;
         let card = layout.cards.iter().find(|c| c.rect.contains(css_x, css_y))?;
         if card.slot >= PORTRAIT_SEATS {
             return None;
@@ -1665,7 +1678,16 @@ impl ClientApp {
             }
         }
 
-        // 5. Virtual joystick, fire button, and portrait landscape hint capsule.
+        // 5. A side card, unless the finger is on the fire button or the joystick's own
+        //    zone: the floating joystick would otherwise take every touch on the left cards.
+        if !self.touch.editor_open() && !self.touch.hits_fixed_control(css_x, css_y, viewport) {
+            if let Some(key) = self.portrait_key_at(css_x, css_y, viewport) {
+                self.pending_portrait_touch = Some((pointer_id, key));
+                return true;
+            }
+        }
+
+        // 6. Virtual joystick, fire button, and portrait landscape hint capsule.
         if let Some(act) =
             self.touch
                 .on_pointer_down(pointer_id, css_x, css_y, true, viewport, self.menu_open)
@@ -1732,10 +1754,21 @@ impl ClientApp {
                 }
             }
         }
+        if let Some((owner, key)) = self.pending_portrait_touch {
+            if owner == id {
+                let (x, y, _, _) = map_client_to_app_css(raw_x, raw_y, raw_w, raw_h, self.force_landscape_active());
+                if self.portrait_key_at(x, y, vp) == Some(key) {
+                    self.host_commands.push(HostCommand::PickPortrait { key });
+                }
+            }
+        }
         self.on_touch_pointer_up(id, false);
     }
 
     pub fn on_touch_pointer_up(&mut self, pointer_id: i32, cancelled: bool) {
+        if self.pending_portrait_touch.is_some_and(|(id, _)| id == pointer_id) {
+            self.pending_portrait_touch = None;
+        }
         if self.pending_display_tap.is_some_and(|(id, _)| id == pointer_id) {
             self.pending_display_tap = None;
         }
@@ -2595,10 +2628,7 @@ impl ClientApp {
         for id in self.portraits.take_released() {
             painter.release_sprite(id);
         }
-        let mut viewport = viewport;
-        if !self.menu_open {
-            viewport.touch_controls = self.touch.control_circles(viewport);
-        }
+        let viewport = self.layout_viewport(viewport);
         self.last_viewport = viewport;
         let dt = dt_ms.filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0);
         if dt > 0.0 {
@@ -8519,6 +8549,47 @@ mod tests {
         app.session_mut().mouse_mut().set_mode(MouseMode::Classic);
         app.on_pointer_down(x, y, 0, vp);
         app.on_pointer_up(0);
+        assert!(!app.drain_host_commands().iter().any(|c| matches!(c, HostCommand::PickPortrait { .. })));
+    }
+
+    #[test]
+    fn touch_taps_on_side_cards_use_the_drawn_cards_even_over_the_joystick_half() {
+        // A phone in landscape: the on-screen controls push the side cards up.
+        let vp = Viewport::compute(844.0, 390.0, 3.0, 3.0);
+        let mut app = ClientApp::new(4399, None);
+        app.select_duel_preset(DuelPreset::LocalTwo);
+        app.start_selected_duel();
+        app.set_menu_open(false);
+        app.set_coarse_pointer_device(true);
+        app.touch.set_pinned_visible(true);
+        let mut painter = TestPainter::new(844, 390);
+        let _ = app.render_frame(&mut painter, vp, Some(16.0));
+        let _ = app.drain_host_commands();
+        let drawn = crate::render::layout::side_layout(app.last_viewport, app.active_snapshot()).expect("side columns");
+        let bare = crate::render::layout::side_layout(vp, app.active_snapshot()).expect("side columns");
+        let card = |l: &crate::render::layout::SideLayout, slot| l.cards.iter().find(|c| c.slot == slot).unwrap().rect;
+        for slot in [0usize, 1] {
+            let (d, b) = (card(&drawn, slot), card(&bare, slot));
+            assert!(d.y < b.y, "the controls should move card {slot} up in this layout");
+            // Inside the drawn card, above where the card would be without the controls.
+            let (x, y) = (d.x + d.w * 0.5, d.y + 2.0);
+            assert!(!b.contains(x, y));
+            assert_eq!(app.portrait_key_at(x, y, vp), Some(PortraitKey::Local(slot as u8)), "slot {slot}");
+            // A finger lifted on the same card opens the picker; the left one must not start
+            // the floating joystick, which covers the lower left half of the screen.
+            let (x, y) = (d.x + d.w * 0.5, d.y + d.h * 0.6);
+            assert!(y >= 390.0 * 0.18);
+            let pid = 7 + slot as i32;
+            assert!(app.on_touch_pointer_down(pid, x, y, 844.0, 390.0, vp));
+            assert!(!app.touch.joystick_active(), "slot {slot}");
+            app.on_touch_release_at(pid, x, y, 844.0, 390.0, vp);
+            let cmds = app.drain_host_commands();
+            assert!(cmds.contains(&HostCommand::PickPortrait { key: PortraitKey::Local(slot as u8) }), "slot {slot}: {cmds:?}");
+        }
+        // Lifted somewhere else: no picker.
+        let d = card(&drawn, 0);
+        assert!(app.on_touch_pointer_down(3, d.x + 4.0, d.y + 4.0, 844.0, 390.0, vp));
+        app.on_touch_release_at(3, 422.0, 200.0, 844.0, 390.0, vp);
         assert!(!app.drain_host_commands().iter().any(|c| matches!(c, HostCommand::PickPortrait { .. })));
     }
 
