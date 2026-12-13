@@ -138,6 +138,18 @@ pub struct NetClient {
     last_inputs: Vec<TankInput>,
     outbound: Vec<NetOutbound>,
     completed_replays: Vec<CompletedOnlineReplay>,
+    /// My portrait file, sent to every room I join (empty when I have none).
+    own_portrait: Vec<u8>,
+    portrait_events: Vec<PortraitEvent>,
+}
+
+/// Portrait changes for the screen that shows the room.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PortraitEvent {
+    /// Left or changed room: forget every seat's picture.
+    Reset,
+    /// The picture of `slot`; empty means none.
+    Set { slot: u8, bytes: Vec<u8> },
 }
 
 impl Default for NetClient {
@@ -182,7 +194,25 @@ impl NetClient {
             last_inputs: Vec::new(),
             outbound: Vec::new(),
             completed_replays: Vec::new(),
+            own_portrait: Vec::new(),
+            portrait_events: Vec::new(),
         }
+    }
+
+    /// Sets the picture sent for my seat. In a room it is sent at once.
+    pub fn set_own_portrait(&mut self, bytes: Vec<u8>) {
+        if bytes == self.own_portrait {
+            return;
+        }
+        self.own_portrait = bytes;
+        if matches!(self.state, NetConnState::InLobby | NetConnState::InMatch) {
+            let msg = ClientMsg::SetPortrait { bytes: self.own_portrait.clone() };
+            self.enqueue_msg(&msg);
+        }
+    }
+
+    pub fn drain_portrait_events(&mut self) -> Vec<PortraitEvent> {
+        std::mem::take(&mut self.portrait_events)
     }
 
     pub fn state(&self) -> NetConnState {
@@ -399,6 +429,7 @@ impl NetClient {
         self.interpolator = None;
         self.interp_elapsed_ms = 0.0;
         self.recorder = None;
+        self.portrait_events.push(PortraitEvent::Reset);
 
         self.outbound.push(NetOutbound::Connect { ws_url: clean_url });
     }
@@ -428,6 +459,7 @@ impl NetClient {
         self.interpolator = None;
         self.interp_elapsed_ms = 0.0;
         self.recorder = None;
+        self.portrait_events.push(PortraitEvent::Reset);
     }
 
     pub fn on_ws_open(&mut self) {
@@ -479,6 +511,12 @@ impl NetClient {
                 self.room_config = config;
                 self.brawl_mode = config.brawl_mode;
                 self.sync_seats(seats);
+                // Also tells the server that this client can show other players' pictures.
+                self.portrait_events.push(PortraitEvent::Reset);
+                let msg = ClientMsg::SetPortrait {
+                    bytes: if self.role == SeatRole::Human { self.own_portrait.clone() } else { Vec::new() },
+                };
+                self.enqueue_msg(&msg);
                 self.handle_auto_plan_on_welcome();
             }
             ServerMsg::LobbyUpdate {
@@ -528,6 +566,9 @@ impl NetClient {
                     }
                 }
             }
+            ServerMsg::Portrait { slot, bytes } => {
+                self.portrait_events.push(PortraitEvent::Set { slot, bytes });
+            }
             ServerMsg::Error { code, message } => {
                 if self.state == NetConnState::Connecting {
                     self.reconnect_token = None;
@@ -557,6 +598,7 @@ impl NetClient {
         self.interpolator = None;
         self.interp_elapsed_ms = 0.0;
         self.recorder = None;
+        self.portrait_events.push(PortraitEvent::Reset);
 
         let trimmed = reason.trim();
         if !trimmed.is_empty() {
@@ -1683,6 +1725,30 @@ mod tests {
     }
 
     #[test]
+    fn my_portrait_goes_out_on_welcome_and_room_pictures_come_back_as_events() {
+        let mut client = NetClient::new();
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 5];
+        client.set_own_portrait(jpeg.clone());
+        assert!(client.drain_outbound().is_empty(), "not sent before joining");
+        client.connect("ws://127.0.0.1:18080/ws", "pic", "P", SeatRole::Human, None);
+        client.on_ws_open();
+        let _ = client.drain_outbound();
+        let welcome = ServerMsg::Welcome {
+            client_id: 1, reconnect_token: 3, your_slot: Some(0), is_host: true,
+            room_id: "pic".into(), config: RoomConfig::default(), seats: vec![],
+        };
+        client.on_ws_binary(&welcome.encode(), 0.0).unwrap();
+        assert_eq!(decode_sent_client_msgs(&client.drain_outbound()), vec![ClientMsg::SetPortrait { bytes: jpeg.clone() }]);
+        client.on_ws_binary(&ServerMsg::Portrait { slot: 3, bytes: jpeg.clone() }.encode(), 1.0).unwrap();
+        let events = client.drain_portrait_events();
+        assert_eq!(events.last(), Some(&PortraitEvent::Set { slot: 3, bytes: jpeg.clone() }));
+        client.set_own_portrait(vec![]);
+        assert_eq!(decode_sent_client_msgs(&client.drain_outbound()), vec![ClientMsg::SetPortrait { bytes: vec![] }]);
+        client.disconnect();
+        assert_eq!(client.drain_portrait_events(), vec![PortraitEvent::Reset]);
+    }
+
+    #[test]
     fn early_spectator_welcome_preserves_only_same_player_credentials() {
         for role in [SeatRole::Human, SeatRole::BotBridge] {
             let mut client = NetClient::new();
@@ -1758,11 +1824,12 @@ mod tests {
         };
         client.on_ws_binary(&welcome.encode(), 100.0).unwrap();
 
-        // Must ONLY emit SetConfig + 3 AddBot commands — ZERO SetTeams and ZERO StartMatch!
+        // Must ONLY emit the portrait hello, SetConfig + 3 AddBot commands — ZERO SetTeams and ZERO StartMatch!
         let step1_msgs = decode_sent_client_msgs(&client.drain_outbound());
         assert_eq!(
             step1_msgs,
             vec![
+                ClientMsg::SetPortrait { bytes: vec![] },
                 ClientMsg::HostCommand(HostAction::SetConfig(cfg)),
                 ClientMsg::HostCommand(HostAction::AddBot { bot_kind: 1 }),
                 ClientMsg::HostCommand(HostAction::AddBot { bot_kind: 2 }),
@@ -1987,6 +2054,8 @@ mod tests {
             ],
         };
         client.on_ws_binary(&welcome.encode(), 0.0).unwrap();
+        // Welcome also announces portrait support (empty: no picture of my own).
+        assert_eq!(decode_sent_client_msgs(&client.drain_outbound()), vec![ClientMsg::SetPortrait { bytes: vec![] }]);
 
         let start = ServerMsg::MatchStart(MatchStartInfo {
             seed: 4399,

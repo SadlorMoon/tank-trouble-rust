@@ -929,7 +929,7 @@ pub fn run_connect(config: &ConnectConfig) -> Result<ConnectReport, String> {
                     ServerMsg::LobbyUpdate { seats, .. } => {
                         lobby_seats = seats;
                     }
-                    ServerMsg::Pong { .. } => {}
+                    ServerMsg::Pong { .. } | ServerMsg::Portrait { .. } => {}
                     ServerMsg::Error { code, message } => {
                         if let Some(ref b) = battle {
                             bot_driver.send_end(b.scores());

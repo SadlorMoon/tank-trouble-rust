@@ -342,10 +342,10 @@ async fn build_http_response_at(
         return HttpResponse::text(400, "Bad Request", "400 Bad Request\n", head_only);
     }
 
-    if matches!(
+    if (matches!(
         decoded_path.as_str(),
-        "/api/preferences" | "/api/replays/save" | "/api/telemetry"
-    ) && (!is_loopback || !local_origin_allowed(header_str, listen_port) || !local_host_allowed(header_str,listen_port))
+        "/api/preferences" | "/api/replays/save" | "/api/telemetry" | "/api/portraits"
+    ) || decoded_path.starts_with("/api/portraits/")) && (!is_loopback || !local_origin_allowed(header_str, listen_port) || !local_host_allowed(header_str,listen_port))
     {
         return HttpResponse::text(
             403,
@@ -405,6 +405,25 @@ async fn build_http_response_at(
                     "500 Internal Server Error\n",
                     false,
                 ),
+            };
+        }
+
+        if let Some(seat_str) = decoded_path.strip_prefix("/api/portraits/") {
+            let Some(seat) = seat_str.parse::<u8>().ok().filter(|&s| usize::from(s) < PORTRAIT_SEATS) else {
+                return HttpResponse::text(404, "Not Found", "404 Not Found\n", false);
+            };
+            if declared_len > tank_net::MAX_PORTRAIT_BYTES || body_bytes.len() > tank_net::MAX_PORTRAIT_BYTES {
+                return HttpResponse::text(413, "Payload Too Large", "413 Payload Too Large\n", false);
+            }
+            if !body_bytes.is_empty() && !tank_net::looks_like_portrait_image(body_bytes) {
+                return HttpResponse::text(400, "Bad Request", "portrait must be JPEG, PNG or WebP\n", false);
+            }
+            let repo_root = state.repo_root.clone();
+            let body_owned = body_bytes.to_vec();
+            return match tokio::task::spawn_blocking(move || save_portrait(&repo_root, seat, &body_owned)).await {
+                Ok(Ok(())) => HttpResponse::json("{\"ok\":true}".to_string(), false),
+                Ok(Err(err_msg)) => HttpResponse::text(500, "Internal Server Error", &err_msg, false),
+                Err(_) => HttpResponse::text(500, "Internal Server Error", "500 Internal Server Error\n", false),
             };
         }
 
@@ -492,6 +511,15 @@ async fn build_http_response_at(
             .telemetry
             .stats_json(state.config.tick_hz, state.active_ws_clients());
         return HttpResponse::json(body, head_only);
+    }
+
+    if decoded_path == "/api/portraits" {
+        let repo_root = state.repo_root.clone();
+        let task = tokio::task::spawn_blocking(move || load_portraits_json(&repo_root));
+        return match task.await {
+            Ok(body) => HttpResponse::json(body, head_only),
+            Err(_) => HttpResponse::text(500, "Internal Server Error", "500 Internal Server Error\n", head_only),
+        };
     }
 
     if decoded_path == "/api/preferences" {
@@ -1161,6 +1189,70 @@ fn save_preferences_json(repo_root: &Path, json_object: &str) -> Result<(), Stri
     Ok(())
 }
 
+// ============================================================================
+// /api/portraits: side-card pictures of local seats, kept for the desktop shell
+// ============================================================================
+
+const PORTRAIT_SEATS: usize = 8;
+
+fn portrait_path(repo_root: &Path, seat: u8) -> PathBuf {
+    repo_root.join("logs").join("portraits").join(format!("seat{seat}.img"))
+}
+
+fn save_portrait(repo_root: &Path, seat: u8, bytes: &[u8]) -> Result<(), String> {
+    let _guard = PREFS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = portrait_path(repo_root, seat);
+    if bytes.is_empty() {
+        let _ = fs::remove_file(&path);
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("create portraits dir failed: {e}\n"))?;
+    }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes).map_err(|e| format!("write portrait failed: {e}\n"))?;
+    if fs::rename(&tmp, &path).is_err() {
+        fs::write(&path, bytes).map_err(|e| format!("overwrite portrait failed: {e}\n"))?;
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
+/// `{"0":"<base64>",...}` for every saved seat picture.
+fn load_portraits_json(repo_root: &Path) -> String {
+    let _guard = PREFS_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = String::from("{");
+    for seat in 0..PORTRAIT_SEATS as u8 {
+        let Ok(bytes) = fs::read(portrait_path(repo_root, seat)) else {
+            continue;
+        };
+        if bytes.len() > tank_net::MAX_PORTRAIT_BYTES || !tank_net::looks_like_portrait_image(&bytes) {
+            continue;
+        }
+        if out.len() > 1 {
+            out.push(',');
+        }
+        let _ = write!(out, "\"{seat}\":\"{}\"", base64_encode(&bytes));
+    }
+    out.push('}');
+    out
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1490,6 +1582,40 @@ mod tests {
         assert_eq!(ok_get.status_code, 200);
         assert_eq!(String::from_utf8(ok_get.body).unwrap(), local_prefs);
 
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn portraits_are_kept_for_loopback_only() {
+        let temp_root = std::env::temp_dir().join(format!("tank_portrait_api_{}_{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
+        let temp_web = temp_root.join("web");
+        fs::create_dir_all(&temp_web).unwrap();
+        fs::write(temp_web.join("index.html"), b"<!doctype html>").unwrap();
+        let state = ServerState::new(ServerConfig {
+            bind_addr: "0.0.0.0:0".to_string(),
+            web_dir: Some(temp_web),
+            ..ServerConfig::default()
+        });
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        let lan: IpAddr = "192.168.10.57".parse().unwrap();
+        let post = |seat: &str, host: &str, body: &[u8]| {
+            let mut req = format!("POST /api/portraits/{seat} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+            req.extend_from_slice(body);
+            req
+        };
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4];
+        assert_eq!(build_http_response(&post("2", "192.168.10.57", &jpeg), &state, lan).await.status_code, 403);
+        assert_eq!(build_http_response(&post("2", "127.0.0.1:4399", b"GIF89a"), &state, local).await.status_code, 400);
+        assert_eq!(build_http_response(&post("8", "127.0.0.1:4399", &jpeg), &state, local).await.status_code, 404);
+        assert_eq!(build_http_response(&post("2", "127.0.0.1:4399", &jpeg), &state, local).await.status_code, 200);
+        let get = b"GET /api/portraits HTTP/1.1\r\nHost: 127.0.0.1:4399\r\n\r\n";
+        let got = build_http_response(get, &state, local).await;
+        assert_eq!(String::from_utf8(got.body).unwrap(), r#"{"2":"/9j/4AECAwQ="}"#);
+        let lan_get = b"GET /api/portraits HTTP/1.1\r\nHost: 192.168.10.57\r\n\r\n";
+        assert_eq!(build_http_response(lan_get, &state, lan).await.status_code, 403);
+        assert_eq!(build_http_response(&post("2", "127.0.0.1:4399", b""), &state, local).await.status_code, 200);
+        assert_eq!(build_http_response(get, &state, local).await.body, b"{}");
         let _ = fs::remove_dir_all(&temp_root);
     }
 

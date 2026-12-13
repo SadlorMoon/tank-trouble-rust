@@ -19,7 +19,7 @@ use tank_net::{
     decode_input_byte, encode_input_byte, encode_state_snapshot_ext, encode_tick_display,
     encode_tick_broadcast_with_mouse, ClientMsg, ExpectedSeatSpec, HostAction, LobbySeat,
     MatchStartInfo, MouseAimInput, NetTeamMsg, RoomConfig, SeatRole, ServerMsg, TickFrame,
-    MAX_PLAYERS,
+    MAX_PLAYERS, MAX_PORTRAIT_BYTES, looks_like_portrait_image,
 };
 use tokio::sync::mpsc;
 use tokio::time::{self, Instant, MissedTickBehavior};
@@ -126,6 +126,8 @@ struct SeatState {
     pending_say: Option<String>,
     bot_kind: Option<u8>,
     team: Option<u8>,
+    /// The seat holder's portrait picture, as sent; kept through a reconnect.
+    portrait: Option<Arc<Vec<u8>>>,
 }
 
 impl SeatState {
@@ -155,6 +157,7 @@ impl SeatState {
             pending_say: None,
             bot_kind: None,
             team: None,
+            portrait: None,
         }
     }
 
@@ -172,6 +175,7 @@ impl SeatState {
         self.pending_say = None;
         self.bot_kind = None;
         self.team = None;
+        self.portrait = None;
     }
 
     fn is_server_bot(&self) -> bool {
@@ -197,6 +201,10 @@ struct ConnectedClient {
     next_snapshot: Option<std::time::Instant>,
     slot: Option<u8>,
     tx: mpsc::Sender<OutboundFrame>,
+    /// Sent `SetPortrait` at least once, so it understands `ServerMsg::Portrait`.
+    portraits: bool,
+    /// When this client last changed its seat's portrait.
+    portrait_changed_at: Option<Instant>,
 }
 
 enum BotWorkerMsg {
@@ -544,7 +552,13 @@ pub struct Room {
     host_client_id: Option<u32>,
     active_match: Option<ActiveMatch>,
     idle_match_ticks: u64,
+    /// Slots whose portrait the clients were last told about, so a vacated seat's
+    /// picture is cleared on their screens too.
+    portrait_shown: Vec<bool>,
 }
+
+/// Least time between two portrait changes from one client.
+const PORTRAIT_MIN_INTERVAL: Duration = Duration::from_secs(2);
 
 impl Room {
     pub fn new(room_id: String, tick_hz: u32) -> Self {
@@ -575,6 +589,7 @@ impl Room {
             host_client_id: None,
             active_match: None,
             idle_match_ticks: 0,
+            portrait_shown: vec![false; MAX_TANKS],
         }
     }
 
@@ -619,6 +634,7 @@ impl Room {
             pending_say: None,
             bot_kind: None,
             team: None,
+            portrait: None,
         };
         for slot in 1..total_tanks {
             room.seats[slot as usize] = SeatState {
@@ -636,6 +652,7 @@ impl Room {
                 pending_say: None,
                 bot_kind: Some(0),
                 team: None,
+                portrait: None,
             };
         }
         room.start_match_inner(Some(seed))?;
@@ -781,6 +798,7 @@ impl Room {
 
     fn broadcast_lobby_update(&mut self, exclude_client: Option<u32>) {
         self.sync_room_telemetry();
+        self.clear_vacated_portraits();
         if self.clients.is_empty() {
             return;
         }
@@ -953,7 +971,7 @@ impl Room {
 
                     self.clients.insert(
                         client_id,
-                        ConnectedClient { formal_spectator: false, next_snapshot: None, slot: Some(slot),
+                        ConnectedClient { formal_spectator: false, next_snapshot: None, slot: Some(slot), portraits: false, portrait_changed_at: None,
                             tx,
                         },
                     );
@@ -988,7 +1006,7 @@ impl Room {
 
             // Mid-match late-join spectator.
             self.clients
-                .insert(client_id, ConnectedClient { formal_spectator, next_snapshot: None, slot: None, tx });
+                .insert(client_id, ConnectedClient { formal_spectator, next_snapshot: None, slot: None, tx, portraits: false, portrait_changed_at: None });
             self.idle_match_ticks = 0;
 
             let welcome = ServerMsg::Welcome {
@@ -1034,7 +1052,7 @@ impl Room {
 
         self.clients.insert(
             client_id,
-            ConnectedClient { formal_spectator, next_snapshot: None, slot: assigned_slot,
+            ConnectedClient { formal_spectator, next_snapshot: None, slot: assigned_slot, portraits: false, portrait_changed_at: None,
                 tx,
             },
         );
@@ -1202,6 +1220,99 @@ impl Room {
                         message: "already joined a room".to_string(),
                     },
                 );
+            }
+            ClientMsg::SetPortrait { bytes } => self.handle_set_portrait(client_id, bytes),
+        }
+    }
+
+    /// Stores the sender's portrait and passes it to everyone in the room who can show
+    /// it. The first message from a client, even an empty one, also sends it every
+    /// portrait already in the room.
+    fn handle_set_portrait(&mut self, client_id: u32, bytes: Vec<u8>) {
+        let Some(client) = self.clients.get_mut(&client_id) else {
+            return;
+        };
+        let first = !client.portraits;
+        client.portraits = true;
+        let slot = client.slot;
+        let last_change = client.portrait_changed_at;
+        if first {
+            let existing: Vec<(u8, Arc<Vec<u8>>)> = self
+                .seats
+                .iter()
+                .filter(|seat| seat.occupied && Some(seat.slot) != slot)
+                .filter_map(|seat| seat.portrait.clone().map(|p| (seat.slot, p)))
+                .collect();
+            for (s, p) in existing {
+                self.send_to(client_id, &ServerMsg::Portrait { slot: s, bytes: p.to_vec() });
+            }
+        }
+        // Only a person in a seat has a portrait; spectators and bridged bots do not.
+        let Some(slot) = slot.filter(|&s| {
+            self.seats.get(usize::from(s)).is_some_and(|seat| {
+                seat.role == SeatRole::Human && seat.client_id == Some(client_id)
+            })
+        }) else {
+            return;
+        };
+        if !bytes.is_empty()
+            && (bytes.len() > MAX_PORTRAIT_BYTES || !looks_like_portrait_image(&bytes))
+        {
+            self.send_to(
+                client_id,
+                &ServerMsg::Error { code: 400, message: "portrait must be a JPEG, PNG or WebP of at most 32 KiB".to_string() },
+            );
+            return;
+        }
+        let i = usize::from(slot);
+        let same = match (&self.seats[i].portrait, bytes.is_empty()) {
+            (None, true) => true,
+            (Some(old), false) => old.as_slice() == bytes.as_slice(),
+            _ => false,
+        };
+        if same {
+            if !bytes.is_empty() {
+                // A reconnecting client re-sends its picture: show it again to itself only.
+                self.send_to(client_id, &ServerMsg::Portrait { slot, bytes });
+            }
+            return;
+        }
+        let now = Instant::now();
+        if last_change.is_some_and(|t| now.duration_since(t) < PORTRAIT_MIN_INTERVAL) {
+            self.send_to(
+                client_id,
+                &ServerMsg::Error { code: 429, message: "portrait changed too often, try again in a moment".to_string() },
+            );
+            return;
+        }
+        if let Some(c) = self.clients.get_mut(&client_id) {
+            c.portrait_changed_at = Some(now);
+        }
+        self.seats[i].portrait = (!bytes.is_empty()).then(|| Arc::new(bytes.clone()));
+        self.portrait_shown[i] = !bytes.is_empty();
+        self.broadcast_portrait(slot, bytes);
+    }
+
+    fn broadcast_portrait(&mut self, slot: u8, bytes: Vec<u8>) {
+        let frame = OutboundFrame::from_msg(&ServerMsg::Portrait { slot, bytes });
+        let mut failed = Vec::new();
+        for (&cid, client) in &self.clients {
+            if client.portraits && client.tx.try_send(frame.clone()).is_err() {
+                failed.push(cid);
+            }
+        }
+        if !failed.is_empty() {
+            self.evict_failed_clients(failed);
+        }
+    }
+
+    /// Tells clients to drop the picture of every seat that was emptied since.
+    fn clear_vacated_portraits(&mut self) {
+        for i in 0..self.portrait_shown.len() {
+            let has = self.seats.get(i).is_some_and(|s| s.portrait.is_some());
+            if self.portrait_shown[i] && !has {
+                self.portrait_shown[i] = false;
+                self.broadcast_portrait(i as u8, Vec::new());
             }
         }
     }
@@ -3465,6 +3576,51 @@ mod visibility_tests {
         while let Ok(OutboundFrame::Binary(b))=rx.try_recv() {out.push(tank_net::decode_server_display(&b).unwrap());}
         out
     }
+    fn portraits(frames: &[tank_net::ServerDisplay]) -> Vec<(u8, usize)> {
+        frames.iter().filter_map(|f| match &f.0 {
+            ServerMsg::Portrait { slot, bytes } => Some((*slot, bytes.len())),
+            _ => None,
+        }).collect()
+    }
+
+    #[tokio::test]
+    async fn portraits_reach_only_clients_that_asked_and_clear_when_the_seat_empties() {
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 9, 9];
+        let mut room = Room::new("portraits".into(), 25);
+        let (a_tx, mut a_rx) = mpsc::channel(128);
+        let (b_tx, mut b_rx) = mpsc::channel(128);
+        let (old_tx, mut old_rx) = mpsc::channel(128);
+        room.handle_join(1, "a".into(), SeatRole::Human, None, 11, a_tx);
+        room.handle_join(2, "b".into(), SeatRole::Human, None, 12, b_tx);
+        room.handle_join(3, "old".into(), SeatRole::Spectator, None, 13, old_tx);
+        room.handle_client_message(2, ClientMsg::SetPortrait { bytes: vec![] });
+        room.handle_client_message(1, ClientMsg::SetPortrait { bytes: jpeg.clone() });
+        let _ = drain(&mut a_rx);
+        assert_eq!(portraits(&drain(&mut b_rx)), [(0, jpeg.len())]);
+        assert!(portraits(&drain(&mut old_rx)).is_empty(), "a client that never asked gets none");
+
+        // Changing again at once is refused; a bad file is refused.
+        room.handle_client_message(1, ClientMsg::SetPortrait { bytes: vec![0xFF, 0xD8, 0xFF, 1] });
+        assert!(drain(&mut a_rx).iter().any(|f| matches!(f.0, ServerMsg::Error { code: 429, .. })));
+        room.handle_client_message(2, ClientMsg::SetPortrait { bytes: b"<svg/>".to_vec() });
+        assert!(drain(&mut b_rx).iter().any(|f| matches!(f.0, ServerMsg::Error { code: 400, .. })));
+
+        // A spectator that asks late gets what is already there but cannot set one.
+        let (c_tx, mut c_rx) = mpsc::channel(128);
+        room.handle_join(4, "watch".into(), SeatRole::Spectator, None, 14, c_tx);
+        let _ = drain(&mut c_rx);
+        room.handle_client_message(4, ClientMsg::SetPortrait { bytes: jpeg.clone() });
+        assert_eq!(portraits(&drain(&mut c_rx)), [(0, jpeg.len())]);
+        assert!(portraits(&drain(&mut b_rx)).is_empty());
+
+        // The seat empties in the lobby: everyone who can show pictures drops it.
+        room.handle_disconnect(1);
+        assert_eq!(portraits(&drain(&mut b_rx)), [(0, 0)]);
+        assert_eq!(portraits(&drain(&mut c_rx)), [(0, 0)]);
+        assert!(portraits(&drain(&mut old_rx)).is_empty());
+        assert!(room.seats[0].portrait.is_none());
+    }
+
     #[tokio::test]
     async fn t13_normal_modbot_exit_replaces_profile_and_clears_thought_at_handover() {
         use std::fs;

@@ -198,6 +198,22 @@ pub enum ClientMsg {
     Ping {
         client_time_ms: u64,
     },
+    /// The sender's own portrait (JPEG, PNG or WebP, at most [`MAX_PORTRAIT_BYTES`]);
+    /// empty clears it. Sending it, even empty, also tells the server that this client
+    /// understands [`ServerMsg::Portrait`], so older clients never receive one.
+    SetPortrait {
+        bytes: Vec<u8>,
+    },
+}
+
+/// Largest portrait picture accepted on the wire.
+pub const MAX_PORTRAIT_BYTES: usize = 32 * 1024;
+
+/// Whether `bytes` starts like a JPEG, PNG or WebP file.
+pub fn looks_like_portrait_image(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+        || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -229,6 +245,12 @@ pub enum ServerMsg {
     Error {
         code: u16,
         message: String,
+    },
+    /// Portrait of the player in `slot`; empty means none. Only sent to clients that
+    /// sent [`ClientMsg::SetPortrait`] first.
+    Portrait {
+        slot: u8,
+        bytes: Vec<u8>,
     },
 }
 
@@ -387,6 +409,14 @@ impl<'a> Reader<'a> {
         let mut a = [0u8; 4];
         a.copy_from_slice(self.slice(4)?);
         Ok(f32::from_le_bytes(a))
+    }
+
+    fn portrait(&mut self) -> Result<Vec<u8>, NetError> {
+        let len = self.u32()? as usize;
+        if len > MAX_PORTRAIT_BYTES {
+            return Err(NetError::LimitExceeded("portrait"));
+        }
+        Ok(self.slice(len)?.to_vec())
     }
 
     fn remaining(&self) -> usize {
@@ -575,6 +605,13 @@ impl ClientMsg {
                 w.u64(*client_time_ms);
                 w.finish()
             }
+            Self::SetPortrait { bytes } => {
+                let len = bytes.len().min(MAX_PORTRAIT_BYTES);
+                let mut w = Writer::new(8 + len, 7);
+                w.u32(len as u32);
+                w.buf.extend_from_slice(&bytes[..len]);
+                w.finish()
+            }
         }
     }
 
@@ -651,6 +688,9 @@ impl ClientMsg {
             5 => Ok(Self::RequestSnapshot { from_tick: r.u64()? }),
             6 => Ok(Self::Ping {
                 client_time_ms: r.u64()?,
+            }),
+            7 => Ok(Self::SetPortrait {
+                bytes: r.portrait()?,
             }),
             v => Err(NetError::InvalidTag(v)),
         }
@@ -754,6 +794,14 @@ impl ServerMsg {
                 w.str(message);
                 w.finish()
             }
+            Self::Portrait { slot, bytes } => {
+                let len = bytes.len().min(MAX_PORTRAIT_BYTES);
+                let mut w = Writer::new(8 + len, 8);
+                w.u8(*slot);
+                w.u32(len as u32);
+                w.buf.extend_from_slice(&bytes[..len]);
+                w.finish()
+            }
         }
     }
 
@@ -842,6 +890,16 @@ impl ServerMsg {
                 code: r.u16()?,
                 message: r.str(256)?,
             }),
+            8 => {
+                let slot = r.u8()?;
+                if usize::from(slot) >= MAX_TANKS {
+                    return Err(NetError::LimitExceeded("slot"));
+                }
+                Ok(Self::Portrait {
+                    slot,
+                    bytes: r.portrait()?,
+                })
+            }
             v => Err(NetError::InvalidTag(v)),
         }
     }
@@ -1817,4 +1875,28 @@ mod display_tests {
             assert_eq!(decode_state_snapshot_brawl_due(&snap),Some(10));
         }
     }
+
+    #[test]
+    fn portrait_messages_roundtrip_and_reject_oversize() {
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3];
+        assert!(looks_like_portrait_image(&jpeg));
+        assert!(!looks_like_portrait_image(b"<svg>"));
+        let set = ClientMsg::SetPortrait { bytes: jpeg.to_vec() };
+        assert_eq!(ClientMsg::decode(&set.encode()).unwrap(), set);
+        assert_eq!(decode_client_display(&set.encode()).unwrap().0, set);
+        let empty = ClientMsg::SetPortrait { bytes: vec![] };
+        assert_eq!(ClientMsg::decode(&empty.encode()).unwrap(), empty);
+        let msg = ServerMsg::Portrait { slot: 7, bytes: jpeg.to_vec() };
+        assert_eq!(ServerMsg::decode(&msg.encode()).unwrap(), msg);
+        assert_eq!(decode_server_display(&msg.encode()).unwrap().0, msg);
+        // A hand-built frame that claims more than the cap is refused before reading it.
+        let mut big = ServerMsg::Portrait { slot: 0, bytes: vec![] }.encode();
+        let n = big.len();
+        big[n - 4..].copy_from_slice(&((MAX_PORTRAIT_BYTES + 1) as u32).to_le_bytes());
+        big.extend(std::iter::repeat_n(0u8, MAX_PORTRAIT_BYTES + 1));
+        assert!(ServerMsg::decode(&big).is_err());
+        let bad_slot = ServerMsg::Portrait { slot: MAX_TANKS as u8, bytes: vec![] }.encode();
+        assert!(ServerMsg::decode(&bad_slot).is_err());
+    }
+
 }
