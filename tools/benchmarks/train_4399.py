@@ -176,7 +176,7 @@ def schedule(kind, number, version, seed, mode="classic"):
 
 def command_for(binary, case, working, versions, destination):
     argv = [str(binary), "--seed", str(case["seed"]), "--rounds", "1", "--json",
-            "--telemetry", str(destination)]
+            "--telemetry", str(destination), "--replay", str(destination.parent / "replay.ttrep")]
     for i, bot in enumerate(case["seats"]):
         if bot == "laika":
             argv += ["--bot", bot]

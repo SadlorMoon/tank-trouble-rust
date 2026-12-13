@@ -231,6 +231,23 @@ Arena、connect 和房间 ModBot 用同一条规则：每拍分派请求时开�
 
 `--telemetry` 写文件与 `--json` 标准输出同用 `per_slot`。按席看 `first_timeout_ticks`（超时）和 `first_invalid_reply_ticks`（无效回复）；每项是 Arena 计划交给该席位的观测拍 `[round,tick]`（写入队列已满也可能超时，并非证明 Bot 成功收到该观察）（局从 1 起，局内初始观测从 0 起），每席每类跨整场只保留最早的 32 条。总数仍看 `timeouts` / `invalid_replies`；无事发生时数组为空。格式合法但标签不匹配的迟到回复被丢弃，不因此记无效；截止仍无可用回复才算超时。进程退出另见 `crashed_at`。读取旧报告时缺失样本字段表示没有这份记录，不代表过去没发生。
 
+### 逐拍复盘（`tank_arena replay`）
+
+对局时加 `--replay game.ttrep` 存录像，之后用 `tank_arena replay game.ttrep` 逐拍展开成 JSON Lines，不用再写解析器：
+
+~~~bash
+./target/release/tank_arena --bot "cmd:python bot.py" --bot laika --seed 7 --replay game.ttrep
+./target/release/tank_arena replay game.ttrep > frames.jsonl                          # 全部帧
+./target/release/tank_arena replay game.ttrep --seat 0 --before-death 50 > death.jsonl # 0 号阵亡前 2 秒，附它当时收到的观测
+./target/release/tank_arena replay game.ttrep --from 300 --to 360                     # 指定帧段
+~~~
+
+- 第一行 `header`：种子、人数、名字、总帧数、模式、`deaths`（`i` 帧、`victim`、`killer`、`weapon`），可先看这里再决定截哪一段。最后一行 `end`：比分和存活席位。
+- 中间每帧一行 `tick`：`i` 是录像内 0 起帧号（`--from/--to/--before-death` 都按它算），`tick` 是这一拍的对局拍号；`keys` 每席 5 个字符，依次是前 `f`、后 `b`、左 `l`、右 `r`、开火 `s`，没按写 `.`；`tanks` 是这一拍开始时各坦克的位置、角度、存活和武器；`say` 是这一拍各席说出的队聊（下一拍才送到队友）；`thought` 是这一拍交出、下一拍起显示的头顶想法；`deaths` 是这一拍步进后阵亡的坦克。
+- `--seat S` 时每帧多一个 `obs`，内容与 Arena 在这一拍发给 S 号子进程的 tick 消息逐字段相同（视野过滤、队聊送达都一样），可以直接喂回自己的 bot 重现当时的决定。`--before-death N` 只留每次阵亡前的 N 帧（含阵亡那一帧）；同时给了 `--seat` 时只看这个席位的阵亡。
+- 关键帧里位置长时间不变时，可以对照同一段的 `keys`：按着前进或后退却没动是被墙顶住；只按左右是原地转向；什么都没按就是 bot 自己停下。
+- 一个 `.ttrep` 只存一局：`--rounds 1` 存那一局，多局时存动作最多的一局（见 `--help`）。
+
 ### 模拟器最小示例
 
 在包根运行，Python 先用同一解释器执行 `python -m pip install wasmtime`（即 `pip install wasmtime`），Node.js 不需安装任何 npm 包。下面给两个不依赖 shell 引号规则的文件示例；分别保存为包根的 `example.py`、`example.js` 再执行 `python example.py` 或 `node example.js`。两者使用同一个无内墙局面，只向前推演一拍，不是策略。
@@ -371,9 +388,9 @@ python tools/train_4399.py report --run runs/demo
 
 ### 分数和原始数据
 
-- 每局一个 telemetry.json；stdout.json 为 --json 统计汇总，不包含逐局详情与阵亡关键帧。command.json 保留实际 argv，临时路径用相应快照替换即可复跑。result.json 为该局核验与归类，table.txt 和 summary.json 为分组表、正反向成绩、未覆盖项与明细。training.json 保存训练、评测编号、程序命令及每个文件的摘要，objects/ 存放源码副本，totals.json 汇总全部任务的局数和已计墙钟。每局单独启动竞技场；seconds 涵盖程序准备、启动、对局与结果读取，startup_ms 是竞技场在创建选手及冷启动等待上使用的时间，已包含在总耗时内。
+- 每局一个 telemetry.json 和一份 replay.ttrep（可用 tank_arena replay 逐拍展开，见“逐拍复盘”）；stdout.json 为 --json 统计汇总，不包含逐局详情与阵亡关键帧。command.json 保留实际 argv，临时路径用相应快照替换即可复跑。result.json 为该局核验与归类，table.txt 和 summary.json 为分组表、正反向成绩、未覆盖项与明细。training.json 保存训练、评测编号、程序命令及每个文件的摘要，objects/ 存放源码副本，totals.json 汇总全部任务的局数和已计墙钟。每局单独启动竞技场；seconds 涵盖程序准备、启动、对局与结果读取，startup_ms 是竞技场在创建选手及冷启动等待上使用的时间，已包含在总耗时内。
 - 统计分母采用正常局与候选方单方异常的弃权局（负）。对手异常、双方异常、席位或计分不完备为无效；进程错误、文件丢失和规则不符也不算胜。按队计 2v2 胜负。低胜率不报错；异常、缺场或无有效样本返回非零。旧 eval_4399_bot.py 等工具显式的胜率门槛仍按原规则。程序不替选版本。
-- round_details 按局记录 seats（所在队、首次死亡、异常、发送、送达、误伤与自杀）、attempts（含满额、无位置）、opening_items、权威事件与计分。仅认引擎事件，不按按键估计。spawn 表示实际生成，grant 是开局发放，pick 为拾箱，use 为真正开火或冲锋，kill 按归因包含自杀及误杀，held_death 为阵亡时仍持有该道具；普通弹不计持有。护盾被动命中记 absorb，不能归属的使用或击杀标 null。friendly_hits 统计造成队友阵亡或护盾命中的接触，friendly_kills 只计队友阵亡；不把单纯靠近或未造成损失的反射记伤害。
+- round_details 按局记录 seats（所在队、首次死亡、异常、发送、送达、误伤与自杀）、attempts（含满额、无位置）、opening_items、权威事件与计分。仅认引擎事件，不按按键估计。spawn 表示实际生成，grant 是开局发放，pick 为拾箱，use 为真正开火或冲锋，kill 按归因包含自杀及误杀，held_death 为阵亡时仍持有该道具；普通弹不计持有。护盾被动命中记 absorb：每条是一次弹体被护盾弹开，同一拍几发弹同时打到就各记一条。护盾只有 2 格，前两次接触各占一格，占满后从下一拍起收缩消失；同一拍里第三次及以后的接触照样弹开，但不再多耗。要看真实剩余，读观测里该席 equipment 的 impacts_left（tank_arena replay --seat 可逐拍看到）。不能归属的使用或击杀标 null。friendly_hits 统计造成队友阵亡或护盾命中的接触，friendly_kills 只计队友阵亡；不把单纯靠近或未造成损失的反射记伤害。
 - physical_all 为有实际观测的全体，存在异常时另列 physical_normal。首死前严格小于首次阵亡拍，同拍单列；无人阵亡时统计至终局，覆盖率统一给出 [分子,分母]，零分母不作推断。每席未获分配项见 missing_by_seat，场上未出现且未发放的道具见 unseen。say_submitted 是有效内容请求数，say_sent 是受理数，say_delivered 是下一拍队友含该消息的观测收到有效及时回复的次数，say_received 从收件方统计；最后一拍、超时或未消费不能冒充已送达。
 
 ### 身份与展示协议（不含展示界面）

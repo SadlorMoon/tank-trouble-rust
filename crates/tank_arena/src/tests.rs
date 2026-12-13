@@ -1659,3 +1659,61 @@ fn t13_per_round_outcomes_matches_raw_authoritative_counts() {
         }
     }
 }
+
+#[test]
+fn replay_dump_lists_every_frame_and_the_same_deaths_as_telemetry() {
+    use crate::replay_dump::{dump_replay, keys_string, DumpOptions};
+    let config = ArenaConfig {
+        bots: vec![BotSpec::Laika, BotSpec::Laika],
+        seed: 11,
+        rounds: 1,
+        max_ticks: 900,
+        ..ArenaConfig::default()
+    };
+    let result = run_arena(&config).expect("laika match");
+    let replay = &result.replay;
+
+    let mut out = Vec::new();
+    dump_replay(replay, &DumpOptions::default(), &mut out).expect("dump");
+    let lines: Vec<serde_json::Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.first().unwrap()["type"], "header");
+    assert_eq!(lines.last().unwrap()["type"], "end");
+    let ticks: Vec<_> = lines.iter().filter(|v| v["type"] == "tick").collect();
+    assert_eq!(ticks.len(), replay.total_ticks as usize);
+    for (i, t) in ticks.iter().enumerate() {
+        assert_eq!(t["i"], i as u64);
+        let row = replay.tick_inputs(i as u32).unwrap();
+        let keys: Vec<String> = row.iter().map(|&b| keys_string(tank_core::decode_input(b))).collect();
+        assert_eq!(t["keys"], serde_json::json!(keys));
+        assert!(t.get("obs").is_none());
+    }
+    let deaths = lines[0]["deaths"].as_array().unwrap();
+    let telemetry_deaths: u64 = result.telemetry.per_slot.iter().map(|s| s.deaths).sum();
+    assert_eq!(deaths.len() as u64, telemetry_deaths);
+    assert_eq!(lines.last().unwrap()["scores"], serde_json::json!(result.telemetry.scores));
+
+    // --seat adds that seat's observation; --before-death keeps only the frames leading up to it.
+    if let Some(first) = deaths.first() {
+        let victim = first["victim"].as_u64().unwrap() as usize;
+        let at = first["i"].as_u64().unwrap() as u32;
+        let mut out = Vec::new();
+        let opts = DumpOptions { seat: Some(victim), before_death: Some(5), ..DumpOptions::default() };
+        dump_replay(replay, &opts, &mut out).expect("dump around death");
+        let frames: Vec<serde_json::Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|v| v["type"] == "tick")
+            .collect();
+        assert_eq!(frames.first().unwrap()["i"], at.saturating_sub(4) as u64);
+        assert!(frames.iter().any(|f| f["i"] == at as u64));
+        assert!(frames.iter().all(|f| f["obs"]["my_id"] == victim as u64));
+    }
+    let mut out = Vec::new();
+    assert!(dump_replay(replay, &DumpOptions { seat: Some(9), ..DumpOptions::default() }, &mut out).is_err());
+    assert_eq!(keys_string(tank_core::TankInput { forward: true, fire: true, ..Default::default() }), "f...s");
+}

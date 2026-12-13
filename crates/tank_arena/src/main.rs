@@ -18,10 +18,14 @@ fn print_help() {
 USAGE:
   tank_arena [OPTIONS]
   tank_arena rules [--json]
+  tank_arena replay <FILE.ttrep> [--seat S] [--from N] [--to N] [--before-death N]
   tank_arena connect --server <ADDR> --room <ROOM> --bot <SPEC> [CONNECT_OPTIONS]
 
 SUBCOMMANDS:
   rules [--json]              Print authoritative machine-readable 4399 physics & weapon rules JSON
+  replay <FILE.ttrep>         Print the replay one frame per JSON line: keys per seat (f b l r s, . = up),
+                              tanks, team says, thoughts and kills; --seat S adds the exact observation
+                              that seat was sent; --before-death N keeps only N frames before each death
   connect [CONNECT_OPTIONS]   Connect an SDK Bot to a live online tank_server room (SeatRole::BotBridge)
 
 ARENA OPTIONS:
@@ -114,6 +118,10 @@ fn parse_slot_equip(raw: &str) -> Result<(usize, Option<EquipmentKind>), String>
 enum CliCommand {
     Help,
     Rules { json_stdout: bool },
+    Replay {
+        path: PathBuf,
+        options: tank_arena::replay_dump::DumpOptions,
+    },
     Connect {
         config: ConnectConfig,
         json_stdout: bool,
@@ -217,6 +225,35 @@ fn parse_connect_args<I: IntoIterator<Item = String>>(raw_args: I) -> Result<Cli
     })
 }
 
+fn parse_replay_args<I: IntoIterator<Item = String>>(raw_args: I) -> Result<CliCommand, String> {
+    let mut args = raw_args.into_iter();
+    let mut path: Option<PathBuf> = None;
+    let mut options = tank_arena::replay_dump::DumpOptions::default();
+    let num = |flag: &str, v: Option<String>| -> Result<u32, String> {
+        let v = v.ok_or_else(|| format!("{flag} requires a number"))?;
+        v.parse().map_err(|_| format!("invalid {flag} `{v}`"))
+    };
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "--seat" => options.seat = Some(num("--seat", args.next())? as usize),
+            "--from" => options.from = Some(num("--from", args.next())?),
+            "--to" => options.to = Some(num("--to", args.next())?),
+            "--before-death" => options.before_death = Some(num("--before-death", args.next())?),
+            other if other.starts_with("--") => {
+                return Err(format!("unknown argument `{other}` for `replay`"));
+            }
+            other => {
+                if path.replace(PathBuf::from(other)).is_some() {
+                    return Err("`replay` takes one .ttrep file".to_string());
+                }
+            }
+        }
+    }
+    let path = path.ok_or_else(|| "`replay` requires a .ttrep file".to_string())?;
+    Ok(CliCommand::Replay { path, options })
+}
+
 fn parse_args_from(raw_args: Vec<String>) -> Result<CliCommand, String> {
     if raw_args.first().map(String::as_str) == Some("rules") {
         let mut json_stdout = false;
@@ -232,6 +269,10 @@ fn parse_args_from(raw_args: Vec<String>) -> Result<CliCommand, String> {
             }
         }
         return Ok(CliCommand::Rules { json_stdout });
+    }
+
+    if raw_args.first().map(String::as_str) == Some("replay") {
+        return parse_replay_args(raw_args.into_iter().skip(1));
     }
 
     if raw_args.first().map(String::as_str) == Some("connect") {
@@ -486,6 +527,26 @@ fn main() {
                 );
             } else {
                 println!("{compact}");
+            }
+        }
+        CliCommand::Replay { path, options } => {
+            let replay = match tank_arena::TtrepReplay::load_from_file(&path) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!("error: cannot read `{}`: {err}", path.display());
+                    process::exit(1);
+                }
+            };
+            let stdout = std::io::stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
+            if let Err(err) = tank_arena::replay_dump::dump_replay(&replay, &options, &mut out) {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+            use std::io::Write as _;
+            if let Err(err) = out.flush() {
+                eprintln!("error: {err}");
+                process::exit(1);
             }
         }
         CliCommand::Connect {

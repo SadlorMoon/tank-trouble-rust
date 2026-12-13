@@ -51,7 +51,7 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
 3. **跑换边与多版本评测**：用 `tools/weapon_drills.py` 验证全武器开关，用 `tools/eval_4399_bot.py` 对战 `laika` 换边批量评测；也可在 `./bin/tank_arena.exe` 中多次传入 `--bot` 让新旧版本同场换种子对打。
 用模拟器时，Python 先在同一解释器中运行 `python -m pip install wasmtime`；Node.js 只需自带的 WebAssembly，无需 npm install。在包根目录运行指南「模拟器最小示例」中的命令即可，文件和路径均相对于包根。
 
-4. **查遥测与回放**：通过 `--telemetry logs/report.json` 与 `--replay logs/match.ttrep`（或 Bot 自行记录每帧 `events`）定位死因与超时。
+4. **查遥测与回放**：通过 `--telemetry logs/report.json` 与 `--replay logs/match.ttrep` 定位死因与超时；`./bin/tank_arena.exe replay logs/match.ttrep --seat 0 --before-death 50` 把录像逐拍展开成 JSON Lines（每席按键、坦克、队聊、想法、阵亡，加 `--seat` 附该席当时收到的观测）。train_4399.py 每局另存 replay.ttrep。
 
 ---
 
