@@ -422,6 +422,22 @@ fn color_distance(a: u32, b: u32) -> u32 {
 
 /// Seat colors chosen by bot authors, for free-for-all games only.
 ///
+/// A name the game itself gives the built-in Laika: `Laika`, `Laika AI`, or `Laika`
+/// followed by a seat number (`Laika-2`, `Laika 1`, `Laika2`, `Laika_3`). SDK bots
+/// that merely start with "Laika" (`LaikaFan`, `Laika+`) are not Laika. Only used where
+/// no seat role is known, such as a replay.
+pub fn is_builtin_laika_name(name: &str) -> bool {
+    let name = name.trim();
+    let Some(rest) = name.get(..5).filter(|p| p.eq_ignore_ascii_case("laika")).and(name.get(5..)) else {
+        return false;
+    };
+    if rest.is_empty() || rest.eq_ignore_ascii_case(" ai") {
+        return true;
+    }
+    let digits = rest.strip_prefix(['-', ' ', '_']).unwrap_or(rest);
+    !digits.is_empty() && digits.len() <= 2 && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Team games keep team colors, and a game against Laika keeps the original look. Seats with no
 /// usable `bot.json` color keep their usual color and are never moved. Each author seat, in seat
 /// order, takes the free palette entry closest to the color it asked for, so no two seats share a

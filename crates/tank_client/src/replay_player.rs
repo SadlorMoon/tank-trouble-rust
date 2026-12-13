@@ -605,7 +605,7 @@ impl ReplayPlayer {
             && self
                 .player_names
                 .get(1)
-                .is_some_and(|n| n.to_ascii_lowercase().starts_with("laika"))
+                .is_some_and(|n| crate::assets::is_builtin_laika_name(n))
     }
 
     pub fn keyframe_count(&self) -> usize {

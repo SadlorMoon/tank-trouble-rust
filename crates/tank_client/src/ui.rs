@@ -43,10 +43,7 @@ fn replay_is_laika_1v1(rp: &ReplayPlayer) -> bool {
     snap.tanks().len() == 2
         && snap.team_of(0).is_none()
         && snap.team_of(1).is_none()
-        && rp
-            .player_names()
-            .get(1)
-            .is_some_and(|n| n.trim().get(..5).is_some_and(|p| p.eq_ignore_ascii_case("laika")))
+        && rp.player_names().get(1).is_some_and(|n| crate::assets::is_builtin_laika_name(n))
 }
 
 // --- Authentic Light-4399 Arcade Palette (`main@2af1767` baseline) ---

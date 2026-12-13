@@ -364,12 +364,14 @@ impl NetClient {
             .find(|s| s.occupied && s.slot == 1)
             .or_else(|| occupied.get(1).copied());
 
+        // The seat's role is the truth; a name only stands in when no seat is known,
+        // and then only the names the game itself gives Laika count.
         if let Some(seat) = seat1 {
-            seat.role == SeatRole::ServerLaika || starts_with_laika_ignore_case(&seat.name)
+            seat.role == SeatRole::ServerLaika
         } else {
             self.seat_names
                 .get(1)
-                .is_some_and(|name| starts_with_laika_ignore_case(name))
+                .is_some_and(|name| crate::assets::is_builtin_laika_name(name))
         }
     }
 
@@ -1670,12 +1672,6 @@ impl NetClient {
     }
 }
 
-fn starts_with_laika_ignore_case(name: &str) -> bool {
-    let trimmed = name.trim();
-    trimmed
-        .get(..5)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("laika"))
-}
 
 /// Counts distinct camps across occupied seats (`Some(t)` shares team `t`, each `None` is a distinct solo camp).
 fn count_distinct_camps(teams: &[Option<u8>]) -> usize {
@@ -1800,6 +1796,31 @@ pub(crate) mod tests {
         assert_eq!(client.recent_team_msgs().len(), 2);
         let _ = client.drain_outbound();
         client
+    }
+
+    #[test]
+    fn only_a_real_laika_gets_the_laika_look() {
+        for (name, yes) in [
+            ("Laika", true), ("laika", true), ("Laika-2", true), ("Laika 1", true), ("Laika2", true),
+            ("Laika AI", true), (" Laika_3 ", true),
+            ("LaikaFan", false), ("Laika+", false), ("Laika-Killer", false), ("Laikabot", false), ("", false),
+        ] {
+            assert_eq!(crate::assets::is_builtin_laika_name(name), yes, "{name:?}");
+        }
+        let mut client = NetClient::new();
+        client.connect("ws://127.0.0.1:18080/ws", "r", "P1", SeatRole::Human, None);
+        let lobby = |seat1: LobbySeat| ServerMsg::LobbyUpdate {
+            host_slot: Some(0),
+            config: RoomConfig::default(),
+            seats: vec![make_seat(0, true, SeatRole::Human, "P1", None), seat1],
+        };
+        // An SDK bot whose name merely starts with "Laika" is not Laika.
+        client.on_ws_binary(&lobby(make_seat(1, true, SeatRole::BotBridge, "LaikaFan", None)).encode(), 0.0).unwrap();
+        assert!(!client.is_laika_1v1());
+        client.on_ws_binary(&lobby(make_seat(1, true, SeatRole::BotBridge, "Laika-1", None)).encode(), 1.0).unwrap();
+        assert!(!client.is_laika_1v1(), "the seat's role decides, not its name");
+        client.on_ws_binary(&lobby(make_seat(1, true, SeatRole::ServerLaika, "随便叫", None)).encode(), 2.0).unwrap();
+        assert!(client.is_laika_1v1());
     }
 
     fn decode_sent_client_msgs(outbound: &[NetOutbound]) -> Vec<ClientMsg> {
