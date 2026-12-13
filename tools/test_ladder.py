@@ -67,6 +67,12 @@ class Ladder(unittest.TestCase):
             code = ladder.main(list(args) + ["--dir", str(self.dir)])
         return code, buf.getvalue()
 
+    def rows(self):
+        return ladder.results(self.dir, ladder.load_state(self.dir))
+
+    def board(self, mode="classic"):
+        return json.loads((self.dir / "leaderboard.json").read_text(encoding="utf-8"))["modes"][mode]
+
     def run_ladder(self, *extra):
         return self.cli("run", "--arena", str(self.arena), "--rng-seed", "1", *extra)
 
@@ -96,7 +102,7 @@ class Ladder(unittest.TestCase):
         self.bot("crashy", -1)
         code, out = self.run_ladder()
         self.assertEqual(code, 0, out)
-        rows = ladder.results(self.dir)
+        rows = self.rows()
         self.assertEqual(len(rows), 12)  # 4 players -> 6 pairs, both sides
         for pair in zip(rows[::2], rows[1::2]):
             self.assertEqual(pair[0]["seed"], pair[1]["seed"])
@@ -118,7 +124,7 @@ class Ladder(unittest.TestCase):
         self.run_ladder("--fixtures", "1")
         self.run_ladder("--fixtures", "1")
         self.run_ladder("--fixtures", "1")
-        pairs = [tuple(sorted(r["seats"])) for r in ladder.results(self.dir)[::2]]
+        pairs = [tuple(sorted(r["seats"])) for r in self.rows()[::2]]
         self.assertEqual(len(set(pairs)), 3)
 
     def test_settings_modes_budget_and_invalid_games(self):
@@ -130,7 +136,7 @@ class Ladder(unittest.TestCase):
         self.bot("b", 4)
         code, out = self.run_ladder()
         self.assertEqual(code, 0, out)
-        rows = ladder.results(self.dir)
+        rows = self.rows()
         self.assertEqual(sorted({r["mode"] for r in rows}), ["brawl", "item-different"])
         self.assertTrue(all(r["budget_ms"] == 40 and r["status"] == "normal" for r in rows))
         self.assertIn("40 ms", (self.dir / "leaderboard.md").read_text(encoding="utf-8"))
@@ -160,6 +166,174 @@ class Ladder(unittest.TestCase):
         self.assertGreater(board["x@2"]["rating"], 1500)
         self.assertLess(reset["classic"]["x@2"]["rating"], 1500)  # restarted at 1500, drew a weaker side
         self.assertGreater(reset["classic"]["x@2"]["rating"], reset["classic"]["y@1"]["rating"])
+
+    def test_cleanup_only_touches_own_games(self):
+        """P1-01：别人放在 matches/ 下的东西、没打完的半局之外的文件都不能删。"""
+        self.cli("init")
+        self.bot("a", 6)
+        notes = self.dir / "matches" / "我的笔记"
+        notes.mkdir(parents=True)
+        (notes / "a.txt").write_text("keep", encoding="utf-8")
+        stray = self.dir / "matches" / "000001"  # a numbered folder the ladder never scheduled
+        stray.mkdir()
+        (stray / "x.ttrep").write_bytes(b"mine")
+        code, out = self.run_ladder()  # only a + laika: plays
+        self.assertEqual(code, 0, out)
+        self.assertEqual((notes / "a.txt").read_text(encoding="utf-8"), "keep")
+        self.assertEqual((stray / "x.ttrep").read_bytes(), b"mine")
+        self.assertTrue(all(r["id"] != 1 for r in self.rows()))
+        # Too few players must not clean anything either.
+        shutil.rmtree(self.dir / "pool" / "a")
+        self.run_ladder()
+        self.assertTrue((notes / "a.txt").is_file() and (stray / "x.ttrep").is_file())
+
+    def test_keep_replays_counts_own_games(self):
+        """P1-01：keep_replays 只数天梯自己的对局，回放和遥测一起删，结果保留。"""
+        self.cli("init")
+        self.bot("a", 6)
+        other = self.dir / "matches" / "999999"
+        other.mkdir(parents=True)
+        (other / "replay.ttrep").write_bytes(b"user")
+        (other / "telemetry.json").write_text("{}", encoding="utf-8")
+        for keep, expect in ((None, 2), (1, 1), (0, 0)):
+            cfg = json.loads((self.dir / "ladder.json").read_text(encoding="utf-8"))
+            cfg["keep_replays"] = keep
+            (self.dir / "ladder.json").write_text(json.dumps(cfg), encoding="utf-8")
+            self.run_ladder()
+            newest = sorted(self.rows(), key=lambda r: -r["id"])
+            kept = [r for r in newest if (self.dir / "matches" / f"{r['id']:06d}" / "replay.ttrep").exists()]
+            self.assertEqual(len(kept), len(newest) if keep is None else keep)
+            for r in newest:
+                folder = self.dir / "matches" / f"{r['id']:06d}"
+                self.assertEqual((folder / "replay.ttrep").exists(), (folder / "telemetry.json").exists())
+                self.assertTrue((folder / "result.json").is_file())
+            self.assertEqual((other / "replay.ttrep").read_bytes(), b"user")
+            self.assertTrue((other / "telemetry.json").is_file())
+
+    def test_interrupted_leg_is_replayed_with_same_seed(self):
+        """P2-03：中断留下的半组，下次同种子同座位补打，凑成换边一对。"""
+        self.cli("init")
+        self.bot("a", 6)
+        state = ladder.load_state(self.dir)
+        ladder.scan(self.dir, state)
+        games = [dict(fixture=1, mode="classic", seed=777, seats=["a@1", "laika"]),
+                 dict(fixture=1, mode="classic", seed=777, seats=["laika", "a@1"])]
+        state["next_fixture"] = 2
+        ladder.assign_ids(self.dir, state, games)
+        cfg = ladder.merged(ladder.DEFAULTS, {})
+        ladder.play(self.dir, [str(self.arena)], games[0], state["versions"], cfg)
+        half = self.dir / "matches" / f"{games[1]['id']:06d}"
+        half.mkdir()
+        (half / "telemetry.json").write_text("{", encoding="utf-8")  # killed mid-write
+        ladder.save(self.dir / "state.json", state)
+        code, out = self.run_ladder("--fixtures", "0")
+        self.assertEqual(code, 0, out)
+        rows = [r for r in self.rows() if r["seed"] == 777]
+        self.assertEqual(sorted(tuple(r["seats"]) for r in rows), [("a@1", "laika"), ("laika", "a@1")])
+        self.assertEqual(self.board()["summary"]["single_legs"], 0)
+
+    def test_broken_bot_is_paused_then_restored(self):
+        """P1-02：已入池的 bot 改坏了要暂停，不能拿旧版本继续打。"""
+        self.cli("init")
+        self.bot("a", 6)
+        self.bot("b", 4)
+        self.run_ladder()
+        before = len(self.rows())
+        (self.dir / "pool" / "b" / "bot.json").write_text("{bad json", encoding="utf-8")
+        code, out = self.run_ladder()
+        self.assertEqual(code, 1, out)
+        self.assertIn("暂停", out)
+        new = self.rows()[before:]
+        self.assertTrue(new and all("b@1" not in r["seats"] for r in new))
+        self.assertIn("b@1", (self.dir / "leaderboard.md").read_text(encoding="utf-8"))
+        self.bot("b", 4)  # same content again: same version comes back
+        code, out = self.run_ladder()
+        self.assertEqual(code, 0, out)
+        self.assertIn("恢复", out)
+        self.assertTrue(any("b@1" in r["seats"] for r in self.rows()[before:]))
+        self.assertNotIn("b@2", ladder.load_state(self.dir)["versions"])
+
+    def test_new_version_shows_inherited_rating_before_playing(self):
+        """P2-01：新版本还没打就上榜，显示继承分；人数不够也要刷新榜单。"""
+        self.cli("init")
+        self.bot("a", 9)
+        self.run_ladder()
+        old = next(x for x in self.board()["active"] if x["key"] == "a@1")["rating"]
+        self.assertGreater(old, 1500)
+        cfg = json.loads((self.dir / "ladder.json").read_text(encoding="utf-8"))
+        cfg["anchor"]["enabled"] = False  # leaves a@2 alone: no games this run
+        (self.dir / "ladder.json").write_text(json.dumps(cfg), encoding="utf-8")
+        (self.dir / "pool" / "a" / "bot.py").write_text("print('v2')\n", encoding="utf-8")
+        self.run_ladder()
+        board = self.board()
+        row = next(x for x in board["active"] if x["key"] == "a@2")
+        prev = next(x for x in board["retired"] if x["key"] == "a@1")["rating"]
+        self.assertEqual((row["games"], row["rating"]), (0, prev))
+
+    def test_mixed_budgets_are_reported(self):
+        """P2-02：表头按实际对局的思考时间写，混了要标出来。"""
+        self.cli("init")
+        self.bot("a", 6)
+        self.run_ladder()
+        md = (self.dir / "leaderboard.md").read_text(encoding="utf-8")
+        self.assertNotIn("思考时间", md)
+        cfg = json.loads((self.dir / "ladder.json").read_text(encoding="utf-8"))
+        cfg["timeout_ms"] = 40
+        (self.dir / "ladder.json").write_text(json.dumps(cfg), encoding="utf-8")
+        self.run_ladder()
+        cfg["timeout_ms"] = None
+        (self.dir / "ladder.json").write_text(json.dumps(cfg), encoding="utf-8")
+        self.cli("board")
+        md = (self.dir / "leaderboard.md").read_text(encoding="utf-8")
+        self.assertIn("25 ms × 2", md)
+        self.assertIn("40 ms × 2", md)
+        self.assertIn("混合", md)
+        self.assertEqual(self.board()["summary"]["budgets_ms"], {"25": 2, "40": 2})
+
+    def test_invalid_games_do_not_count_as_played(self):
+        """P2-03：无效局不算打过，下次优先补这对。"""
+        state = ladder.blank_state()
+        state["versions"] = {k: {"active": True} for k in ("x@1", "y@1", "z@1")}
+        cfg = ladder.merged(ladder.DEFAULTS, {"anchor": {"enabled": False, "rating": 1500}})
+        history = [dict(id=1, mode="classic", seats=["x@1", "y@1"], status="error"),
+                   dict(id=2, mode="classic", seats=["x@1", "z@1"], status="normal"),
+                   dict(id=3, mode="classic", seats=["y@1", "z@1"], status="normal")]
+        games = ladder.plan(state, cfg, history, 1, ladder.random.Random(0))
+        self.assertEqual(sorted(games[0]["seats"]), ["x@1", "y@1"])
+
+    @unittest.skipIf(sys.platform == "win32", "可执行位只在 POSIX 上有意义")
+    def test_exec_bit_is_part_of_version(self):
+        """P2-05：只改可执行位也要算新版本；直接执行的入口必须可执行。"""
+        self.cli("init")
+        folder = self.bot("a", 6, command="./run.sh")
+        script = folder / "run.sh"
+        script.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+        state = ladder.load_state(self.dir)
+        report = ladder.scan(self.dir, state)
+        self.assertEqual(report[0][1], "跳过")
+        self.assertIn("可执行", report[0][2])
+        script.chmod(0o755)
+        self.assertEqual(ladder.scan(self.dir, state)[0][1], "新加入")
+        (folder / "strength.txt").chmod(0o755)
+        self.assertEqual(ladder.scan(self.dir, state)[0][1], "新版本")
+        old = dict(state["versions"]["a@1"])
+        old.pop("executable")
+        old["id"] = ladder.identity(old["files"], old["cmd"])  # a version frozen before this fix
+        self.assertEqual(ladder.version_id(old["files"], old["cmd"], None), old["id"])
+
+    def test_board_on_python39(self):
+        """P2-04：Python 3.9 下 init → run → board 都要能跑。"""
+        py39 = shutil.which("python3.9")
+        if not py39:
+            self.skipTest("没有 python3.9")
+        import subprocess
+        self.bot("a", 6)
+        script = Path(__file__).resolve().parent / "benchmarks" / "ladder.py"
+        for args in (["init"], ["board"], ["run", "--arena", str(self.arena)], ["board"]):
+            proc = subprocess.run([py39, str(script)] + args + ["--dir", str(self.dir)],
+                                  capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("本机天梯排行", (self.dir / "leaderboard.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

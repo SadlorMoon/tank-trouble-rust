@@ -117,15 +117,40 @@ def command_text(args):
     return " ".join(f'"{a}"' if any(c.isspace() for c in a) else a for a in args)
 
 
-def check_entry(args, files):
-    """The entry program must be inside the frozen folder, e.g. python bot.py, node bot.js, ./bot."""
+def entry_index(args):
+    """Index of the program file: after an interpreter and its flags, else the command itself."""
     entry = 1 if re.fullmatch(r"(?:python(?:3(?:\.\d+)?)?|py|node|deno|bun)(?:\.exe)?",
                                Path(args[0]).name, re.IGNORECASE) else 0
     while entry < len(args) and args[entry].startswith("-"):
         entry += 1
-    if (entry >= len(args) or Path(args[entry]).as_posix().removeprefix("./") not in files
+    return entry
+
+
+def relative(path):
+    text = Path(path).as_posix()
+    return text[2:] if text.startswith("./") else text
+
+
+def check_entry(args, files):
+    """The entry program must be inside the frozen folder, e.g. python bot.py, node bot.js, ./bot."""
+    entry = entry_index(args)
+    if (entry >= len(args) or relative(args[entry]) not in files
             or any(Path(a).is_absolute() or ".." in Path(a).parts for a in args[entry:])):
         raise ValueError("入口要用文件夹里的相对路径，例 python bot.py、node bot.js 或 ./bot")
+    return entry
+
+
+def executable_files(root, files):
+    """POSIX execute bits are part of a version: chmod +x alone must make a new version."""
+    if os.name == "nt":
+        return []
+    return sorted(rel for rel in files if os.stat(root / rel).st_mode & 0o111)
+
+
+def version_id(files, cmd, executables):
+    if executables is None:  # versions frozen before execute bits were recorded
+        return identity(files, cmd)
+    return identity({"files": files, "executable": executables}, cmd)
 
 
 def read_bot(folder):
@@ -137,10 +162,13 @@ def read_bot(folder):
         raise ValueError("bot.json 不是对象")
     args = parse_command(info.get("command"))
     files = file_index(folder)
-    check_entry(args, files)
+    entry = check_entry(args, files)
+    executables = executable_files(folder, files)
+    if entry == 0 and os.name != "nt" and relative(args[0]) not in executables:
+        raise ValueError(f"{args[0]} 没有可执行权限（chmod +x），或改用解释器启动")
     cmd = command_text(args)
     text = lambda k: str(info.get(k) or "")[:32]
-    return dict(id=identity(files, cmd), cmd=cmd, files=files,
+    return dict(id=version_id(files, cmd, executables), cmd=cmd, files=files, executable=executables,
                 name=text("name") or folder.name, author=text("author"), version=text("version"))
 
 
@@ -154,24 +182,32 @@ def freeze(directory, folder, bot):
         for rel in bot["files"]:
             (copy / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(folder / rel, copy / rel)
-        if file_index(copy) != bot["files"]:
+        if file_index(copy) != bot["files"] or executable_files(copy, bot["files"]) != bot["executable"]:
             raise ValueError("复制时文件变了，请等改完再运行")
         copy.rename(dest)
 
 
 def frozen(directory, entry):
     src = directory / "objects" / entry["id"]
-    if not src.is_dir() or file_index(src) != entry["files"] or identity(entry["files"], entry["cmd"]) != entry["id"]:
+    executables = entry.get("executable")
+    if (not src.is_dir() or file_index(src) != entry["files"]
+            or (executables is not None and executable_files(src, entry["files"]) != executables)
+            or version_id(entry["files"], entry["cmd"], executables) != entry["id"]):
         raise ValueError(f"{entry['key']} 的冻结快照被改动过，已停止")
     return src
 
 
 def blank_state():
-    return {"format": 1, "bots": {}, "versions": {}, "next_match": 1}
+    return {"format": 2, "bots": {}, "versions": {}, "games": {}, "next_match": 1, "next_fixture": 1}
 
 
 def scan(directory, state):
-    """Register new or changed folders as new versions; a missing folder retires its bot."""
+    """Register new or changed folders as new versions.
+
+    A folder that can't be read is paused: it plays no game until it is fixed, and its record stays.
+    A missing folder retires its bot. Returns (bot, what, detail) rows; what is one of
+    新加入 / 新版本 / 恢复 / 暂停 / 跳过 / 退出.
+    """
     pool = directory / "pool"
     pool.mkdir(parents=True, exist_ok=True)
     report = []
@@ -179,26 +215,42 @@ def scan(directory, state):
     for folder in sorted(p for p in pool.iterdir() if p.is_dir() and not p.name.startswith(".")):
         name = folder.name
         if name.lower() == ANCHOR or not re.fullmatch(r"[A-Za-z0-9_\-]{1,40}", name):
-            report.append((name, "跳过", "文件夹名只用字母、数字、_、-，且不能叫 laika"))
+            report.append((name, "跳过", "文件夹名只用字母、数字、_、-，且不能叫 laika；没有参赛"))
             continue
         seen.add(name)
+        record = state["bots"].get(name)
+        current = state["versions"].get(record["current"]) if record and record["current"] else None
         try:
             bot = read_bot(folder)
         except (ValueError, OSError, json.JSONDecodeError) as exc:
-            report.append((name, "跳过", str(exc)))
+            if current:
+                current["active"] = False
+                current["paused"] = str(exc)
+                report.append((name, "暂停", f"{exc}；{current['key']} 这次不参赛，成绩保留，改好后自动恢复"))
+            else:
+                report.append((name, "跳过", f"{exc}；没有参赛"))
             continue
-        record = state["bots"].setdefault(name, {"current": None, "versions": []})
-        current = state["versions"].get(record["current"]) if record["current"] else None
         if current and current["id"] == bot["id"]:
             if not current["active"]:
                 current["active"] = True
+                current.pop("paused", None)
                 report.append((name, "恢复", current["key"]))
             continue
+        old = next((state["versions"][k] for k in (record or {}).get("versions", [])
+                    if state["versions"][k]["id"] == bot["id"]), None)
         freeze(directory, folder, bot)
-        n = len(record["versions"]) + 1
-        key = f"{name}@{n}"
         if current:
             current["active"] = False
+            current.pop("paused", None)
+        record = state["bots"].setdefault(name, {"current": None, "versions": []})
+        if old:  # went back to an earlier version: reuse it instead of minting a copy
+            old["active"] = True
+            old.pop("paused", None)
+            record["current"] = old["key"]
+            report.append((name, "恢复", f"{old['key']}（换回旧版本）"))
+            continue
+        n = len(record["versions"]) + 1
+        key = f"{name}@{n}"
         state["versions"][key] = dict(bot, key=key, bot=name, n=n, active=True,
                                       previous=record["current"], added_at=int(time.time()))
         record["versions"].append(key)
@@ -206,30 +258,87 @@ def scan(directory, state):
         report.append((name, "新版本" if current else "新加入", f"{key}  {bot['cmd']}"))
     for name, record in state["bots"].items():
         current = state["versions"].get(record["current"]) if record["current"] else None
-        if name not in seen and current and current["active"]:
+        if name not in seen and current and (current["active"] or current.get("paused")):
             current["active"] = False
+            current.pop("paused", None)
             report.append((name, "退出", "pool 里没有这个文件夹了，成绩保留"))
     return report
 
 
 # ---------------------------------------------------------------------------
-# Matches
+# Matches. Only games this ladder scheduled (state["games"]) are ever read or cleaned;
+# anything else under matches/ is left alone.
 # ---------------------------------------------------------------------------
 
-def results(directory):
-    rows = []
+GAME_FILES = ("result.json", "result.writing", "telemetry.json", "replay.ttrep")
+RATED = ("normal", "forfeit")
+
+
+def game_dir(directory, game_id):
+    return directory / "matches" / f"{int(game_id):06d}"
+
+
+def adopt_format1(directory, state):
+    """Ladders made by the first version kept no game list: adopt their own numbered results."""
+    if "games" in state:
+        return
+    state["games"] = {}
+    state.setdefault("next_fixture", 1)
     for path in sorted((directory / "matches").glob("*/result.json")):
+        if not re.fullmatch(r"\d{6}", path.parent.name):
+            continue
         try:
-            rows.append(load(path))
+            row = load(path)
         except (OSError, json.JSONDecodeError):
             continue
+        if isinstance(row, dict) and row.get("id") == int(path.parent.name):
+            state["games"][str(row["id"])] = dict(id=row["id"], fixture=None, mode=row["mode"],
+                                                  seed=row["seed"], seats=row["seats"], state="done")
+    state["format"] = 2
+
+
+def results(directory, state):
+    rows = []
+    for key, game in state["games"].items():
+        if game["state"] != "done":
+            continue
+        try:
+            row = load(game_dir(directory, key) / "result.json")
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(row, dict) and row.get("id") == game["id"]:
+            rows.append(row)
     return sorted(rows, key=lambda r: r["id"])
 
 
-def clear_unfinished(directory):
-    for path in (directory / "matches").glob("*"):
-        if path.is_dir() and not (path / "result.json").is_file():
-            shutil.rmtree(path, ignore_errors=True)
+def tidy_game_dir(folder):
+    """Remove only the files a game writes; keep the folder if anything else is in it."""
+    for name in GAME_FILES:
+        (folder / name).unlink(missing_ok=True)
+    try:
+        folder.rmdir()
+    except OSError:
+        return folder.exists()
+    return False
+
+
+def resume_pending(directory, state, report):
+    """Unfinished games from an interrupted run: keep any that did finish, replay the rest
+    with the same seed and seats so each pair of sides stays complete."""
+    again = []
+    for key, game in sorted(state["games"].items(), key=lambda kv: kv[1]["id"]):
+        if game["state"] != "pending":
+            continue
+        folder = game_dir(directory, key)
+        if (folder / "result.json").is_file():
+            game["state"] = "done"
+            continue
+        if folder.exists() and tidy_game_dir(folder):
+            report.append((folder.name, "留下", "这局没打完，目录里有不认识的文件，没有删"))
+        game["state"] = "dropped"
+        if all(k == ANCHOR or state["versions"].get(k, {}).get("active") for k in game["seats"]):
+            again.append({k: game[k] for k in ("fixture", "mode", "seed", "seats")})
+    return again
 
 
 def entrants(state, cfg):
@@ -238,12 +347,13 @@ def entrants(state, cfg):
 
 
 def plan(state, cfg, history, limit, rng):
-    """Fewest games between the pair in that mode go first, so every pair keeps up."""
+    """Fewest rated games between the pair in that mode go first, so every pair keeps up."""
     players = entrants(state, cfg)
     played = {}
     for row in history:
-        pair = (row["mode"],) + tuple(sorted(row["seats"]))
-        played[pair] = played.get(pair, 0) + 1
+        if row["status"] in RATED:
+            pair = (row["mode"],) + tuple(sorted(row["seats"]))
+            played[pair] = played.get(pair, 0) + 1
     fixtures = []
     for mode in cfg["modes"]:
         for i, a in enumerate(players):
@@ -255,10 +365,24 @@ def plan(state, cfg, history, limit, rng):
     games = []
     for _, _, mode, a, b in fixtures:
         for _ in range(cfg["seeds_per_fixture"]):
+            fixture = state["next_fixture"]
+            state["next_fixture"] += 1
             seed = secrets.randbits(48)
-            games.append(dict(mode=mode, seed=seed, seats=[a, b]))
-            games.append(dict(mode=mode, seed=seed, seats=[b, a]))
+            games.append(dict(fixture=fixture, mode=mode, seed=seed, seats=[a, b]))
+            games.append(dict(fixture=fixture, mode=mode, seed=seed, seats=[b, a]))
     return games
+
+
+def assign_ids(directory, state, games):
+    """Ids never reuse a folder that already exists, whoever made it."""
+    next_id = max([state["next_match"]] + [g["id"] + 1 for g in state["games"].values()])
+    for game in games:
+        while game_dir(directory, next_id).exists():
+            next_id += 1
+        game["id"] = next_id
+        state["games"][str(next_id)] = dict(game, state="pending")
+        next_id += 1
+    state["next_match"] = next_id
 
 
 def arena_argv(binary, game, work, versions, cfg, telemetry, replay):
@@ -286,7 +410,7 @@ def check_telemetry(doc, game, cfg):
 
 
 def play(directory, binary, game, versions, cfg):
-    folder = directory / "matches" / f"{game['id']:06d}"
+    folder = game_dir(directory, game["id"])
     folder.mkdir(parents=True)
     telemetry = folder / "telemetry.json"
     replay = folder / "replay.ttrep"
@@ -324,13 +448,16 @@ def play(directory, binary, game, versions, cfg):
     return row
 
 
-def prune_replays(directory, keep):
+def prune_replays(directory, state, keep):
+    """keep_replays counts this ladder's own finished games, newest first. A game's replay and
+    telemetry go together; result.json is always kept."""
     if keep is None:
         return
-    replays = sorted((directory / "matches").glob("*/replay.ttrep"))
-    for path in replays[:max(0, len(replays) - keep)]:
-        path.unlink(missing_ok=True)
-        (path.parent / "telemetry.json").unlink(missing_ok=True)
+    done = sorted((g["id"] for g in state["games"].values() if g["state"] == "done"), reverse=True)
+    for game_id in done[keep:]:
+        folder = game_dir(directory, game_id)
+        (folder / "replay.ttrep").unlink(missing_ok=True)
+        (folder / "telemetry.json").unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -342,28 +469,29 @@ def blank_line(rating):
             "forfeit_losses": 0, "invalid": 0, "end_warnings": 0}
 
 
+def rating_line(state, cfg, board, key):
+    """The one place a version's starting rating is decided, whether or not it has played."""
+    if key not in board:
+        start = cfg["anchor"]["rating"] if key == ANCHOR else cfg["rating"]["initial"]
+        prev = state["versions"].get(key, {}).get("previous")
+        while prev and cfg["new_version"] == "inherit":
+            if prev in board:
+                start = board[prev]["rating"]
+                break
+            prev = state["versions"].get(prev, {}).get("previous")
+        board[key] = blank_line(start)
+    return board[key]
+
+
 def ratings(state, cfg, history):
     """Elo per mode, recomputed from the whole history in match order, so settings apply retroactively."""
     r = cfg["rating"]
     anchor_fixed = cfg["anchor"]["enabled"]
-    boards = {mode: {} for mode in MODES}
-
-    def line(board, key):
-        if key not in board:
-            start = cfg["anchor"]["rating"] if key == ANCHOR else r["initial"]
-            prev = state["versions"].get(key, {}).get("previous")
-            while prev and cfg["new_version"] == "inherit":
-                if prev in board:
-                    start = board[prev]["rating"]
-                    break
-                prev = state["versions"].get(prev, {}).get("previous")
-            board[key] = blank_line(start)
-        return board[key]
-
+    boards = {}
     for row in history:
         board = boards.setdefault(row["mode"], {})
-        a, b = (line(board, k) for k in row["seats"])
-        if row["status"] not in ("normal", "forfeit"):
+        a, b = (rating_line(state, cfg, board, k) for k in row["seats"])
+        if row["status"] not in RATED:
             a["invalid"] += 1
             b["invalid"] += 1
             continue
@@ -384,36 +512,78 @@ def ratings(state, cfg, history):
             me["wins" if score == 1 else "losses" if score == 0 else "draws"] += 1
         if row["status"] == "forfeit":
             (a if row["winner"] == 1 else b)["forfeit_losses"] += 1
-    return {mode: board for mode, board in boards.items() if board}
+    return boards
+
+
+def mode_summary(rows):
+    """Budget mix and pairing health of one mode's history."""
+    budgets = {}
+    fixtures = {}
+    invalid = 0
+    for row in rows:
+        if row["status"] not in RATED:
+            invalid += 1
+            continue
+        label = str(row["budget_ms"]) if row.get("budget_ms") is not None else "未知"
+        budgets[label] = budgets.get(label, 0) + 1
+        key = row.get("fixture") or (row["seed"], tuple(sorted(row["seats"])))
+        fixtures[key] = fixtures.get(key, 0) + 1
+    return {"budgets_ms": budgets, "rated": sum(budgets.values()), "invalid": invalid,
+            "pairs": sum(1 for n in fixtures.values() if n >= 2),
+            "single_legs": sum(1 for n in fixtures.values() if n == 1)}
+
+
+def budget_text(budgets):
+    if not budgets:
+        return ""
+    if set(budgets) == {str(STANDARD_TIMEOUT_MS)}:
+        return ""
+    parts = "；".join(f"{k} ms × {v}" if k != "未知" else f"未知 × {v}" for k, v in sorted(budgets.items()))
+    mixed = "（混合，分数不完全可比）" if len(budgets) > 1 else f"（不是标准的 {STANDARD_TIMEOUT_MS} ms）"
+    return f"思考时间：{parts}{mixed}"
+
+
+def write_text(path, text):
+    """Atomic like save(); Path.write_text(newline=...) needs Python 3.10."""
+    tmp = path.with_suffix(".writing")
+    with tmp.open("w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def describe(state, key):
+    info = state["versions"].get(key, {})
+    return dict(name=info.get("name", "Laika"), author=info.get("author", "内置"), version=info.get("version", ""))
 
 
 def leaderboard(directory, state, cfg, history):
     boards = ratings(state, cfg, history)
     out = {"generated_at": int(time.time()), "settings": cfg, "modes": {}}
     lines = ["# 本机天梯排行", ""]
-    if cfg["timeout_ms"] is not None:
-        lines += [f"注意：思考时间设成了 {cfg['timeout_ms']} ms，不是标准的 {STANDARD_TIMEOUT_MS} ms。", ""]
+    paused = sorted(k for k, v in state["versions"].items() if v.get("paused"))
+    if paused:
+        lines += ["暂停（文件有问题，这次没参赛，成绩保留）：" + "、".join(
+            f"{k}（{state['versions'][k]['paused']}）" for k in paused), ""]
     for mode in cfg["modes"]:
-        board = boards.get(mode, {})
-        rows = []
-        for key, item in board.items():
-            info = state["versions"].get(key, {})
-            if not (cfg["anchor"]["enabled"] if key == ANCHOR else info.get("active")):
-                continue
-            rows.append(dict(item, key=key, name=info.get("name", "Laika"), author=info.get("author", "内置"),
-                             version=info.get("version", ""), rating=round(item["rating"], 1)))
-        for key in entrants(state, cfg):
-            if key not in board:
-                info = state["versions"].get(key, {})
-                rows.append(dict(blank_line(cfg["anchor"]["rating"] if key == ANCHOR else cfg["rating"]["initial"]),
-                                 key=key, name=info.get("name", "Laika"), author=info.get("author", "内置"),
-                                 version=info.get("version", "")))
+        board = boards.setdefault(mode, {})
+        players = entrants(state, cfg)
+        for key in players:
+            rating_line(state, cfg, board, key)
+        rows = [dict(board[k], key=k, rating=round(board[k]["rating"], 1), **describe(state, k)) for k in players]
         rows.sort(key=lambda x: (-x["rating"], x["key"]))
-        retired = sorted((dict(v, key=k, rating=round(v["rating"], 1)) for k, v in board.items()
-                          if k != ANCHOR and not state["versions"].get(k, {}).get("active")),
+        retired = sorted((dict(v, key=k, rating=round(v["rating"], 1), **describe(state, k))
+                          for k, v in board.items() if k not in players and k != ANCHOR),
                          key=lambda x: -x["rating"])
-        out["modes"][mode] = {"active": rows, "retired": retired}
-        lines += [f"## {MODE_NAMES[mode]}", "",
+        summary = mode_summary([row for row in history if row["mode"] == mode])
+        out["modes"][mode] = {"active": rows, "retired": retired, "summary": summary}
+        lines += [f"## {MODE_NAMES[mode]}", ""]
+        note = budget_text(summary["budgets_ms"])
+        if note:
+            lines += [note, ""]
+        lines += [f"计分 {summary['rated']} 局（成对 {summary['pairs']} 组，只打了一边 {summary['single_legs']} 组），"
+                  f"无效 {summary['invalid']} 局。", "",
                   "| 名次 | 名字 | 作者 | 版本 | 编号 | 积分 | 局数 | 胜 | 平 | 负 | 弃权负 | 无效 |",
                   "|---|---|---|---|---|---|---|---|---|---|---|---|"]
         for i, x in enumerate(rows, 1):
@@ -423,7 +593,7 @@ def leaderboard(directory, state, cfg, history):
                          f"{x['wins']} | {x['draws']} | {x['losses']} | {x['forfeit_losses']} | {x['invalid']} |")
         lines.append("")
     save(directory / "leaderboard.json", out)
-    (directory / "leaderboard.md").write_text("\n".join(lines), encoding="utf-8", newline="\n")
+    write_text(directory / "leaderboard.md", "\n".join(lines))
     return lines
 
 
@@ -433,7 +603,9 @@ def leaderboard(directory, state, cfg, history):
 
 def load_state(directory):
     path = directory / "state.json"
-    return load(path) if path.is_file() else blank_state()
+    state = load(path) if path.is_file() else blank_state()
+    adopt_format1(directory, state)
+    return state
 
 
 def print_scan(report):
@@ -443,35 +615,40 @@ def print_scan(report):
 
 def run(directory, binary, cfg, limit, rng):
     state = load_state(directory)
-    print_scan(scan(directory, state))
+    report = scan(directory, state)
+    again = resume_pending(directory, state, report)
+    print_scan(report)
+    problems = sum(what in ("暂停", "跳过", "留下") for _, what, _ in report)
     save(directory / "state.json", state)
-    clear_unfinished(directory)
-    history = results(directory)
     if len(entrants(state, cfg)) < 2:
         print("池里少于 2 个参赛者（含 Laika），没有可打的对局。")
-        return 0
-    games = plan(state, cfg, history, limit if limit is not None else cfg["fixtures_per_run"], rng)
-    first = max([state["next_match"]] + [row["id"] + 1 for row in history])
-    for i, game in enumerate(games):
-        game["id"] = first + i
-    state["next_match"] = first + len(games)
+        print("\n".join(leaderboard(directory, state, cfg, results(directory, state))))
+        return 1 if problems else 0
+    games = [g for g in again if g["mode"] in cfg["modes"]]
+    if games:
+        print(f"补打上次没打完的 {len(games)} 局（同种子、同座位）。")
+    games += plan(state, cfg, results(directory, state), limit if limit is not None else cfg["fixtures_per_run"], rng)
+    assign_ids(directory, state, games)
     save(directory / "state.json", state)
     workers = cfg["parallel"] or max(1, (os.cpu_count() or 2) // 3)
-    print(f"开打 {len(games)} 局（{len(games)//2} 组，每组换边各一局），同时 {workers} 局。")
-    done = []
+    print(f"开打 {len(games)} 局（同一组种子换边各一局），同时 {workers} 局。")
+    bad = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for row in pool.map(lambda g: play(directory, binary, g, state["versions"], cfg), games):
-            done.append(row)
+            state["games"][str(row["id"])]["state"] = "done"
+            save(directory / "state.json", state)
+            bad += row["status"] not in RATED
             mark = {"normal": "", "forfeit": "（弃权）"}.get(row["status"], "（无效：" + (row["faults"][0].get("error", "异常") if row["faults"] else "异常") + "）")
             who = "平" if row["winner"] is None else row["seats"][row["winner"]] + " 胜"
             print(f"  #{row['id']} {MODE_NAMES[row['mode']]} {row['seats'][0]} vs {row['seats'][1]}："
-                  f"{who if row['status'] in ('normal', 'forfeit') else ''}{mark}")
-    prune_replays(directory, cfg["keep_replays"])
-    print("\n".join(leaderboard(directory, state, cfg, results(directory))))
-    bad = sum(r["status"] not in ("normal", "forfeit") for r in done)
+                  f"{who if row['status'] in RATED else ''}{mark}")
+    prune_replays(directory, state, cfg["keep_replays"])
+    print("\n".join(leaderboard(directory, state, cfg, results(directory, state))))
     if bad:
         print(f"{bad} 局无效（工具或双方出错），没计分，详情在 matches/<编号>/result.json。")
-    return 0 if not bad else 1
+    if problems:
+        print(f"{problems} 个文件夹有问题（见上面的暂停、跳过、留下），它们这次没参赛。")
+    return 0 if not (bad or problems) else 1
 
 
 def main(argv=None):
@@ -479,14 +656,14 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("task", choices=("init", "scan", "run", "board"))
     ap.add_argument("--dir", required=True, type=Path, help="天梯目录")
-    ap.add_argument("--fixtures", type=int, help="这次最多打几组（每组换边两局）；默认用 ladder.json")
+    ap.add_argument("--fixtures", type=int, help="这次最多打几组新对局（每组换边两局，0 = 只补打上次没打完的）；默认用 ladder.json")
     ap.add_argument("--arena", help="已编译的 tank_arena；默认自动找 target/release")
     ap.add_argument("--rng-seed", type=int, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     directory = args.dir.resolve()
     try:
-        if args.fixtures is not None and args.fixtures < 1:
-            raise ValueError("--fixtures 必须是正整数")
+        if args.fixtures is not None and args.fixtures < 0:
+            raise ValueError("--fixtures 必须是非负整数（0 = 只补打上次没打完的）")
         with locked(directory):
             if args.task == "init":
                 if not (directory / "ladder.json").exists():
@@ -497,12 +674,13 @@ def main(argv=None):
             cfg = settings(directory)
             if args.task == "scan":
                 state = load_state(directory)
-                print_scan(scan(directory, state) or [("pool", "无变化", "")])
+                report = scan(directory, state)
+                print_scan(report or [("pool", "无变化", "")])
                 save(directory / "state.json", state)
-                return 0
+                return 1 if any(what in ("暂停", "跳过") for _, what, _ in report) else 0
             if args.task == "board":
                 state = load_state(directory)
-                print("\n".join(leaderboard(directory, state, cfg, results(directory))))
+                print("\n".join(leaderboard(directory, state, cfg, results(directory, state))))
                 return 0
             binary = resolve_arena_cmd(args.arena, repo_root())
             if len(binary) != 1 or not Path(binary[0]).is_file():
@@ -513,7 +691,7 @@ def main(argv=None):
         print(f"error: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
-        print("已中断。打完的局已记下，没打完的下次 run 会清掉重排。", file=sys.stderr)
+        print("已中断。打完的局已记下，没打完的下次 run 用同一种子、同一座位补打。", file=sys.stderr)
         return 130
 
 

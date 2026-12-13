@@ -1,6 +1,7 @@
 """T13 offline training: real ledger/files; small deterministic arena boundary fixtures."""
 import contextlib
 import io
+import os
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -64,6 +65,15 @@ class TrainingTests(unittest.TestCase):
         for cmd in ["", "python ../bot.py", "node absent.js", "python -c demo"]:
             with self.assertRaises(ValueError):
                 t.snapshot(self.run, self.src, cmd)
+
+    @unittest.skipIf(os.name == "nt", "可执行位只在 POSIX 上有意义")
+    def test_direct_entry_must_be_executable(self):
+        (self.src/"run.sh").write_text("#!/bin/sh\necho hi\n")
+        with self.assertRaisesRegex(ValueError, "可执行"):
+            t.snapshot(self.run, self.src, "./run.sh")
+        (self.src/"run.sh").chmod(0o755)
+        obj = t.snapshot(self.run, self.src, "./run.sh")
+        self.assertTrue(os.access(t.verify_object(self.run, obj)/"run.sh", os.X_OK))
 
     def test_plan_limits_prior_candidate_and_explicit_choice(self):
         for track, count in [("standard", 4), ("free", 7)]:
