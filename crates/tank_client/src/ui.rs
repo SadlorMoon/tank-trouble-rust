@@ -9068,6 +9068,7 @@ mod tests {
                     kind: tank_core::ReplayActionKind::TeamSay { slot: 0, text: text.to_owned() },
                 }],
                 portraits: Vec::new(),
+                round: None,
             }
             .encode()
             .expect("encode ttrep")
@@ -9103,6 +9104,7 @@ mod tests {
             inputs: vec![0b0_0001; 80],
             initial_state: None,
             tick_actions: Vec::new(),
+            round: None,
             portraits: Vec::new(),
         };
         let bytes = rep.encode().expect("encode ttrep");

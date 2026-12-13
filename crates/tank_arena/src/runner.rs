@@ -849,9 +849,14 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
             for stats in &mut per_slot { stats.draws += 1; }
         }
 
-        let replay = recorder
+        let mut replay = recorder
             .build_replay(0)
             .ok_or_else(|| format!("failed to build v2 replay for round {round_number}"))?;
+        // Every round's battle starts as round 1; the file has to say which one it is.
+        // A single game keeps the old layout.
+        if config.rounds > 1 {
+            replay.round = u32::try_from(round_number).ok();
+        }
 
         let should_replace = match &best_replay {
             None => true,

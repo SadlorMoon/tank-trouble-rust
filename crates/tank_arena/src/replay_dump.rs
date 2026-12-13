@@ -38,6 +38,10 @@ struct Header<'a> {
     item_mode: Option<String>,
     max_bullets: u8,
     keys_format: &'static str,
+    /// The arena round this file holds, as the bot saw it in `round`.
+    round: u32,
+    /// False when the file did not say (one game, or an older multi-round file): then 1 is assumed.
+    round_recorded: bool,
     deaths: Vec<DeathLine>,
 }
 
@@ -174,6 +178,7 @@ pub fn dump_replay(replay: &TtrepReplay, opts: &DumpOptions, out: &mut impl Writ
     let deaths = scan_deaths(replay)?;
     let mut battle = replay.build_battle().map_err(|e| format!("cannot rebuild battle: {e}"))?;
     let max_bullets = usize::from(replay.max_bullets);
+    let round = u64::from(replay.round.unwrap_or(1));
 
     let mut said_at: Vec<Vec<(usize, String)>> = vec![Vec::new(); replay.total_ticks as usize + 1];
     let mut thought_at: Vec<Vec<(usize, String)>> = vec![Vec::new(); replay.total_ticks as usize + 2];
@@ -200,6 +205,8 @@ pub fn dump_replay(replay: &TtrepReplay, opts: &DumpOptions, out: &mut impl Writ
         item_mode: battle.mode().item_mode().map(str::to_owned),
         max_bullets: replay.max_bullets,
         keys_format: KEYS_FORMAT,
+        round: replay.round.unwrap_or(1),
+        round_recorded: replay.round.is_some(),
         deaths: deaths.clone(),
     };
     write_line(out, &header)?;
@@ -221,7 +228,7 @@ pub fn dump_replay(replay: &TtrepReplay, opts: &DumpOptions, out: &mut impl Writ
                     .filter(|(t, m)| team.is_some() && *t == team && m.from != s)
                     .map(|(_, m)| m.clone())
                     .collect();
-                Some(build_tick_observation_with_team_msgs(&battle, &snap, s, None, max_bullets, msgs))
+                Some(build_tick_observation_with_team_msgs(&battle, &snap, s, Some(round), max_bullets, msgs))
             }
             _ => None,
         };

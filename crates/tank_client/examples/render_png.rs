@@ -1701,6 +1701,7 @@ fn render_replay_bar_scene(
                 initial_state: None,
                 tick_actions: Vec::new(),
                 portraits: Vec::new(),
+                round: None,
             }
             .encode()
             .expect("encode fallback replay")

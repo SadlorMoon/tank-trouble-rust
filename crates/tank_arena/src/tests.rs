@@ -74,6 +74,7 @@ fn ttrep_round_trip_matches_wasm_v1_binary_layout() {
         initial_state: None,
         tick_actions: Vec::new(),
         portraits: Vec::new(),
+        round: None,
     };
 
     let bytes = replay.encode().expect("encode ttrep");
@@ -1717,4 +1718,45 @@ fn replay_dump_lists_every_frame_and_the_same_deaths_as_telemetry() {
     let mut out = Vec::new();
     assert!(dump_replay(replay, &DumpOptions { seat: Some(9), ..DumpOptions::default() }, &mut out).is_err());
     assert_eq!(keys_string(tank_core::TankInput { forward: true, fire: true, ..Default::default() }), "f...s");
+}
+
+#[test]
+fn multi_round_replay_remembers_its_round_for_the_dump() {
+    use crate::replay_dump::{dump_replay, DumpOptions};
+    // Find a match whose saved round is not the first, so round 1 cannot pass by luck.
+    let result = (1..40)
+        .map(|seed| {
+            run_arena(&ArenaConfig {
+                bots: vec![BotSpec::Laika, BotSpec::Laika],
+                seed,
+                rounds: 3,
+                max_ticks: 300,
+                ..ArenaConfig::default()
+            })
+            .expect("laika match")
+        })
+        .find(|r| r.replay_round > 1)
+        .expect("some seed saves a later round");
+    let replay = tank_core::TtrepReplay::decode(&result.replay.encode().unwrap()).unwrap();
+    assert_eq!(replay.round, Some(result.replay_round as u32));
+
+    let mut out = Vec::new();
+    dump_replay(&replay, &DumpOptions { seat: Some(0), ..DumpOptions::default() }, &mut out).expect("dump");
+    let lines: Vec<serde_json::Value> =
+        String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines[0]["round"], result.replay_round as u64);
+    assert_eq!(lines[0]["round_recorded"], true);
+    let obs: Vec<_> = lines.iter().filter(|v| v["type"] == "tick").map(|v| &v["obs"]).collect();
+    assert!(!obs.is_empty() && obs.iter().all(|o| o["round"] == result.replay_round as u64));
+
+    // Older files said nothing: the dump assumes round 1 and says so.
+    let old = tank_core::TtrepReplay { round: None, ..replay };
+    let mut out = Vec::new();
+    dump_replay(&old, &DumpOptions::default(), &mut out).expect("dump");
+    let header: serde_json::Value = serde_json::from_str(String::from_utf8(out).unwrap().lines().next().unwrap()).unwrap();
+    assert_eq!((header["round"].as_u64(), header["round_recorded"].as_bool()), (Some(1), Some(false)));
+
+    // A single game writes no round, so its file stays as before.
+    let single = run_arena(&ArenaConfig { bots: vec![BotSpec::Laika, BotSpec::Laika], seed: 3, rounds: 1, max_ticks: 100, ..ArenaConfig::default() }).unwrap();
+    assert_eq!(single.replay.round, None);
 }

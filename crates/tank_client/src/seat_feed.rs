@@ -342,6 +342,7 @@ mod tests {
             initial_state: None,
             tick_actions,
             portraits: Vec::new(),
+            round: None,
         }
     }
 

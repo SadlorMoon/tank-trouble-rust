@@ -155,6 +155,8 @@ impl std::error::Error for TtrepError {}
 /// Largest single portrait kept in a replay.
 pub const MAX_REPLAY_PORTRAIT_BYTES: usize = 64 * 1024;
 const PORTRAIT_SECTION_MAGIC: [u8; 4] = *b"PORT";
+/// Which round of a multi-round arena match a file holds (`ROND` + u32), v2 only.
+const ROUND_SECTION_MAGIC: [u8; 4] = *b"ROND";
 
 
 #[derive(Clone, Debug, PartialEq)]
@@ -178,6 +180,10 @@ pub struct TtrepReplay {
     /// Side-card pictures by seat, as the players set them (still or animated file bytes,
     /// never decoded here). Stored after the actions as a `PORT` section, v2 only.
     pub portraits: Vec<(u8, Vec<u8>)>,
+    /// The round of a multi-round arena match this file holds, counted from 1. `None` in
+    /// files that never said: a single game, or arena files from before this was recorded.
+    /// Stored after the pictures as a `ROND` section, v2 only; files without it are unchanged.
+    pub round: Option<u32>,
 }
 
 /// Stable counting index. Construction is O(T+A), lookup is O(1), even for old
@@ -425,7 +431,13 @@ impl TtrepReplay {
             return Err(TtrepError::LimitExceeded("inputs_length_mismatch"));
         }
 
-        let is_v2 = self.initial_state.is_some() || !self.tick_actions.is_empty() || !self.portraits.is_empty();
+        let is_v2 = self.initial_state.is_some()
+            || !self.tick_actions.is_empty()
+            || !self.portraits.is_empty()
+            || self.round.is_some();
+        if self.round == Some(0) {
+            return Err(TtrepError::LimitExceeded("round"));
+        }
         let mut seen = [false; MAX_TANKS];
         for (slot, bytes) in &self.portraits {
             let i = usize::from(*slot);
@@ -556,6 +568,10 @@ impl TtrepReplay {
                     buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
                     buf.extend_from_slice(bytes);
                 }
+            }
+            if let Some(round) = self.round {
+                buf.extend_from_slice(&ROUND_SECTION_MAGIC);
+                buf.extend_from_slice(&round.to_le_bytes());
             }
         }
         Ok(buf)
@@ -693,10 +709,9 @@ impl TtrepReplay {
             (None, Vec::new())
         };
         let mut portraits = Vec::new();
-        if version == TTREP_VERSION_V2 && r.remaining() > 0 {
-            if r.exact::<4>()? != PORTRAIT_SECTION_MAGIC {
-                return Err(TtrepError::InvalidFlag("portrait section", 0));
-            }
+        let mut round = None;
+        let mut section = if version == TTREP_VERSION_V2 && r.remaining() > 0 { Some(r.exact::<4>()?) } else { None };
+        if section == Some(PORTRAIT_SECTION_MAGIC) {
             let count = r.u8()?;
             if count == 0 || count > tank_count {
                 return Err(TtrepError::LimitExceeded("portraits"));
@@ -712,6 +727,18 @@ impl TtrepReplay {
                 seen[i] = true;
                 portraits.push((slot, r.slice(len)?.to_vec()));
             }
+            section = if r.remaining() > 0 { Some(r.exact::<4>()?) } else { None };
+        }
+        if section == Some(ROUND_SECTION_MAGIC) {
+            let n = r.u32()?;
+            if n == 0 {
+                return Err(TtrepError::LimitExceeded("round"));
+            }
+            round = Some(n);
+            section = None;
+        }
+        if section.is_some() {
+            return Err(TtrepError::InvalidFlag("trailing section", 0));
         }
         if r.remaining() != 0 {
             return Err(TtrepError::TrailingBytes(r.remaining()));
@@ -730,6 +757,7 @@ impl TtrepReplay {
             initial_state,
             tick_actions,
             portraits,
+            round,
         })
     }
 
@@ -967,6 +995,7 @@ impl RoundRecorder {
             initial_state: Some(self.initial_state.clone()),
             tick_actions: self.tick_actions.clone(),
             portraits: Vec::new(),
+            round: None,
         })
     }
 }
@@ -1083,6 +1112,7 @@ mod tests {
             inputs: vec![0, 1, 2],
             initial_state: None,
             tick_actions: Vec::new(),
+            round: None,
             portraits: vec![(2, vec![0xFF, 0xD8, 0xFF, 1]), (0, b"TTAP-like".to_vec())],
         };
         let bytes = base.encode().unwrap();
@@ -1107,6 +1137,49 @@ mod tests {
     }
 
     #[test]
+    fn arena_round_rides_after_the_pictures_and_old_files_are_unchanged() {
+        let base = TtrepReplay {
+            seed: 7,
+            tank_count: 2,
+            fixed_maze: None,
+            max_bullets: 5,
+            use_smooth_collision: true,
+            crate_max: 3,
+            crate_interval_mult: 1.0,
+            names: vec!["a".into(), "b".into()],
+            total_ticks: 1,
+            inputs: vec![0, 1],
+            initial_state: Some(vec![1, 2, 3]),
+            tick_actions: Vec::new(),
+            portraits: Vec::new(),
+            round: None,
+        };
+        let plain = base.encode().unwrap();
+        for with in [
+            TtrepReplay { round: Some(3), ..base.clone() },
+            TtrepReplay { round: Some(2), portraits: vec![(1, vec![9])], ..base.clone() },
+            TtrepReplay { round: Some(4), initial_state: None, ..base.clone() },
+        ] {
+            let bytes = with.encode().unwrap();
+            assert_eq!(bytes[4], TTREP_VERSION_V2);
+            assert_eq!(TtrepReplay::decode(&bytes).unwrap(), with);
+        }
+        let three = TtrepReplay { round: Some(3), ..base.clone() }.encode().unwrap();
+        assert_eq!(&three[..plain.len()], &plain[..], "the round is only appended");
+        assert_eq!(TtrepReplay::decode(&plain).unwrap().round, None);
+        assert!(TtrepReplay { round: Some(0), ..base.clone() }.encode().is_err());
+        let mut zero = plain.clone();
+        zero.extend_from_slice(b"ROND");
+        zero.extend_from_slice(&0u32.to_le_bytes());
+        assert!(TtrepReplay::decode(&zero).is_err());
+        let mut twice = three.clone();
+        twice.extend_from_slice(b"ROND");
+        twice.extend_from_slice(&5u32.to_le_bytes());
+        assert!(TtrepReplay::decode(&twice).is_err());
+        assert!(TtrepReplay::decode(&three[..three.len() - 1]).is_err());
+    }
+
+    #[test]
     fn ttrep_truncates_long_chinese_names_on_utf8_char_boundary() {
         let long_zh = "坦克动荡纯正版".repeat(12); // > 128 UTF-8 bytes
         let replay = TtrepReplay {
@@ -1121,6 +1194,7 @@ mod tests {
             total_ticks: 2,
             inputs: vec![1, 2, 3, 4],
             initial_state: None,
+            round: None,
             tick_actions: Vec::new(),
             portraits: Vec::new(),
         };
