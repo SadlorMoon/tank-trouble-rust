@@ -71,7 +71,9 @@
 
 ## 三、已完成基线总结
 
-T12 / T13 联合验收版本为 `main@f0a6479`（树 `143e8db`），Windows 黑盒 SDK 为 `sdk-blackbox@1ed96d3`（树 `fc5f728`）。乱斗首刷为第 75 拍，此后每 50 拍尝试补箱。两种道具战均包含九项。SDK 提供两档训练、冻结版本、换边评测和独立 2v2 对照。新模式、队聊和观战可见性以 [DECISIONS](./DECISIONS.md) 为准。
+**最新（12-13）**：按 [下一阶段开发计划](./下一阶段开发计划.md) 做完左右玩家卡片、竖版立绘（静态与动态，玩家自己传、联机同步、存进回放）、5～8 人大迷宫、角落队聊、头顶想法、实时按键、击杀播报、逐拍复盘工具；随后 clippy 清零并列入门禁，动态立绘每张图只占一张贴图，作者在 `bot.json` 里选的颜色用于混战中的坦克与卡片，回放进度条的击杀标记按击杀者着色并可用 `↑`/`↓` 跳到击杀前 2 秒。当前黑盒包 `sdk-blackbox@8b12620`（对应 `main@815495c`），第 4 次盲测用它。乱斗首刷固定第 75 拍。
+
+此前 T12 / T13 联合验收版本为 `main@f0a6479`（树 `143e8db`），当时的 Windows 黑盒 SDK 为 `sdk-blackbox@1ed96d3`（树 `fc5f728`，第 3 次盲测所用）。乱斗首刷为第 75 拍，此后每 50 拍尝试补箱。两种道具战均包含九项。SDK 提供两档训练、冻结版本、换边评测和独立 2v2 对照。新模式、队聊和观战可见性以 [DECISIONS](./DECISIONS.md) 为准。
 
 此前 T10（`main@1aeb562`）和 T11（`main@5add58a`）已随 `sdk-blackbox@7833ca4` 发布。以下保留较早阶段的验收记录。
 
@@ -99,10 +101,17 @@ T12 / T13 联合验收版本为 `main@f0a6479`（树 `143e8db`），Windows 黑�
   cargo build --release -p tank_server -p tank_arena -p tank_desktop
   py -3 tools/e2e_smoke.py
   ```
-- **Linux / macOS（排除 Windows 专用 WebView2 壳 `tank_desktop`，共 9 个 crate；T8 前 f192d2a 的 Linux 基线 345 个，通过数以后以当次命令输出为准）**：
+- **Linux / macOS（排除 Windows 专用 WebView2 壳 `tank_desktop`，共 9 个 crate；12-13 Linux 实测 426 个全过，通过数以当次命令输出为准）**：
   ```bash
   RUSTFLAGS="-D warnings" cargo test --workspace --exclude tank_desktop --all-targets --locked
   ```
+- **clippy（12-13 起列入门禁，须 0 条）**：
+  ```bash
+  cargo clippy --workspace --exclude tank_desktop --all-targets --locked -- -D warnings   # Windows 去掉 --exclude
+  # 改过 tank_client / tank_web / tank_sim_wasm 时再跑一次 wasm 目标（先清 RUSTFLAGS）
+  cargo clippy -p tank_web -p tank_sim_wasm -p tank_client --target wasm32-unknown-unknown --locked -- -D warnings
+  ```
+  只允许在具体函数或类型上加带理由的 `#[allow(clippy::...)]`；`tank_core`、`tank_ai` 声明 `rust-version = 1.82`，不要用更新的标准库写法。
 
 ### 2. 重编前端 `tank_web` 与模拟器 `sdk/sim.wasm`（注意先清 `RUSTFLAGS`）
 
@@ -143,10 +152,10 @@ py -3 tools/publish_sdk_blackbox.py --build --platform windows --out <全新的�
    - 在本机浏览器与安卓 120Hz 真机（如 Redmi K50）复测 `/?bench=1`（与 `T6.0` 基线：PC `draw_avg = 2.53～2.97 ms`、Redmi K50 `120.1 FPS / 4.47 ms` 对比）及手机触屏试玩（`T6.4`、`T6.7`），以及有条件时在 iOS/macOS Safari 与二合一触屏设备上做真机手操验收。
 2. **公网联机服部署与黑盒 SDK `T1` 盲测（按用户指令执行）**：
    - 如用户需要更新公网联机服，将最新 `target/release/tank_server.exe`、`web/` 与 `local_assets/` 同步至联机服务器即可；
-   - 第 3、4 次盲测均使用 `sdk-blackbox@1ed96d3` 对应的同一平台黑盒包和 [ROADMAP 附录 A](./ROADMAP.md) 标准档提示词。只给测试者黑盒包，不附历史 Bot、主干源码或验收资料。
+   - 第 3 次盲测用的是 `sdk-blackbox@1ed96d3`；第 4 次改用新包 `sdk-blackbox@8b12620`（含 `sim_probe`、逐拍复盘等），提示词仍是 [ROADMAP 附录 A](./ROADMAP.md) 标准档。只给测试者黑盒包，不附历史 Bot、主干源码或验收资料。
 3. **下一阶段按 [ROADMAP](./ROADMAP.md) 执行**。
    - T12 和 T13 已联合发布。[第 3 次盲测](./blind_tests/第3次.md) 已验收归档（`main@29c6d4a`）。第 4 次待用户选定较低成本配置后启动，独立复测请另选未公开种子。
-   - T7 的显示工作放在两次盲测后。队聊放角落，人类只读。气泡仅自己、队友、观众实时可见。玩家立绘、信息栏、实时按键和回放精彩时刻分项处理。
+   - T7 的显示部分已在代码里做完：左右卡片、立绘、角落队聊（人类只读）、头顶想法（仅自己、队友、观众实时可见）、观战与回放实时按键、击杀播报、作者颜色、回放击杀标记与跳转。都还没在真机上试玩，试玩清单见 ROADMAP T6.12。立绘屏蔽开关用户 12-13 决定不做。
 4. **时限**。外部 Bot 在 Arena 和 connect 的标准回包时限均为 25 ms，物理步长为 40 ms。非标准运行在文本和 JSON 报告中标记。
 
 桌面保存依赖回环来源：本机默认启动即可。给局域网联机请用 `--lan`（通配监听，壳仍访问回环）；若显式 `--bind <某个局域网地址>`，壳也只能访问该地址，网络隔离策略不会开放本机文件接口。
