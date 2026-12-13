@@ -4040,7 +4040,30 @@ fn save_portrait(state_rc: &Rc<RefCell<PlayShellState>>, seat: u8, bytes: &[u8])
     init.set_method("POST");
     init.set_body(&js_sys::Uint8Array::from(bytes));
     let promise = window.fetch_with_str_and_init(&format!("/api/portraits/{seat}"), &init);
-    spawn_promise_pair(state_rc, &promise, |_rc, _v| {}, |_rc, _e| {});
+    let failed = |rc: Rc<RefCell<PlayShellState>>| {
+        if let Ok(mut st) = rc.try_borrow_mut() {
+            st.app.show_toast(PORTRAIT_SERVER_SAVE_FAILED);
+        }
+        pump_after_app_mutation(&rc);
+    };
+    spawn_promise_pair(
+        state_rc,
+        &promise,
+        move |rc, resp_val| {
+            if !resp_val.dyn_into::<Response>().is_ok_and(|resp| resp.ok()) {
+                failed(rc);
+            }
+        },
+        move |rc, _e| failed(rc),
+    );
+}
+
+const PORTRAIT_SERVER_SAVE_FAILED: &str = "立绘没能存到本机服务器；这个浏览器里仍保留";
+
+/// Which seats still need the local server's copy after this browser's own copies are
+/// loaded: every seat without one, so one saved seat never hides the rest.
+fn portrait_seats_from_server(local_found: u16) -> impl Iterator<Item = u8> {
+    (0..PORTRAIT_SEATS as u8).filter(move |seat| local_found & (1 << seat) == 0)
 }
 
 /// Saved portraits: this browser's copy first, then the local server's (the desktop
@@ -4050,7 +4073,7 @@ fn restore_saved_portraits(state_rc: &Rc<RefCell<PlayShellState>>) {
         let Ok(mut st) = state_rc.try_borrow_mut() else {
             return;
         };
-        let mut found = 0;
+        let mut found: u16 = 0;
         if let Ok(Some(storage)) = st.window.local_storage() {
             for seat in 0..PORTRAIT_SEATS as u8 {
                 let saved = storage
@@ -4060,25 +4083,27 @@ fn restore_saved_portraits(state_rc: &Rc<RefCell<PlayShellState>>) {
                     .and_then(|b64| decode_base64(&b64));
                 if let Some(bytes) = saved {
                     st.app.load_saved_portrait(seat, &bytes);
-                    found += 1;
+                    found |= 1 << seat;
                 }
             }
         }
         let fetch = (!st.server_loopback_storage_denied && st.is_loopback_origin).then(|| st.window.clone());
         (found, fetch)
     };
-    if found > 0 {
+    if found != 0 {
         pump_after_app_mutation(state_rc);
-        return;
     }
     let Some(window) = fetch else {
         return;
     };
+    if portrait_seats_from_server(found).next().is_none() {
+        return;
+    }
     let promise = window.fetch_with_str("/api/portraits");
     spawn_promise_pair(
         state_rc,
         &promise,
-        |rc, resp_val| {
+        move |rc, resp_val| {
             let Ok(resp) = resp_val.dyn_into::<Response>() else {
                 return;
             };
@@ -4091,7 +4116,7 @@ fn restore_saved_portraits(state_rc: &Rc<RefCell<PlayShellState>>) {
             spawn_promise_pair(
                 &rc,
                 &text_promise,
-                |rc2, text_val| {
+                move |rc2, text_val| {
                     let Some(text) = text_val.as_string() else {
                         return;
                     };
@@ -4100,7 +4125,7 @@ fn restore_saved_portraits(state_rc: &Rc<RefCell<PlayShellState>>) {
                         return;
                     };
                     if let Ok(mut st) = rc2.try_borrow_mut() {
-                        for seat in 0..PORTRAIT_SEATS as u8 {
+                        for seat in portrait_seats_from_server(found) {
                             let val = js_sys::Reflect::get(&obj, &JsValue::from_str(&seat.to_string())).ok();
                             let bytes = val.and_then(|v| v.as_string()).and_then(|b64| decode_base64(&b64));
                             if let Some(bytes) = bytes {
@@ -5203,6 +5228,14 @@ fn finish_one_skin(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_saved_seat_does_not_hide_the_servers_other_seats() {
+        let only_seat0 = super::portrait_seats_from_server(0b1).collect::<Vec<_>>();
+        assert_eq!(only_seat0, vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(super::portrait_seats_from_server(0).count(), 8);
+        assert_eq!(super::portrait_seats_from_server(0xff).count(), 0);
+    }
+
     use super::*;
 
     #[test]
