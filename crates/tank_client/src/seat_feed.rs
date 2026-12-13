@@ -154,20 +154,25 @@ pub struct ChatLine {
     pub alpha: u8,
 }
 
-/// The newest messages still worth showing, oldest first.
+/// The newest messages still worth showing, oldest first. Only the last few in the
+/// window are kept while scanning, so nothing else's text is copied.
 pub fn recent_chat<'a>(messages: impl IntoIterator<Item = Said<'a>>, now_tick: u64) -> Vec<ChatLine> {
-    let mut lines: Vec<ChatLine> = messages
-        .into_iter()
-        .filter(|m| m.tick <= now_tick && now_tick - m.tick < CHAT_SHOW_TICKS)
+    let mut kept: std::collections::VecDeque<Said<'a>> = std::collections::VecDeque::with_capacity(CHAT_MAX_LINES + 1);
+    for m in messages {
+        if m.tick <= now_tick && now_tick - m.tick < CHAT_SHOW_TICKS {
+            if kept.len() == CHAT_MAX_LINES {
+                kept.pop_front();
+            }
+            kept.push_back(m);
+        }
+    }
+    kept.into_iter()
         .map(|m| {
             let left = CHAT_SHOW_TICKS - (now_tick - m.tick);
             let alpha = if left >= CHAT_FADE_TICKS { 255 } else { (255 * left / CHAT_FADE_TICKS) as u8 };
             ChatLine { slot: m.slot, text: m.text.to_owned(), alpha }
         })
-        .collect();
-    let skip = lines.len().saturating_sub(CHAT_MAX_LINES);
-    lines.drain(..skip);
-    lines
+        .collect()
 }
 
 /// Maze ink bounds in viewport CSS pixels.

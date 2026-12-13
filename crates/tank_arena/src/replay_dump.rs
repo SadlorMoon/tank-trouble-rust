@@ -8,6 +8,7 @@
 use std::io::Write;
 
 use serde::Serialize;
+use tank_core::replay::ReplayActionIndex;
 use tank_core::{decode_input, Battle, Hit, ReplayActionKind, TankId, TankInput, TtrepReplay};
 
 use crate::protocol::{build_tick_observation_with_team_msgs, weapon_to_str, TeamMessageObs, TickObservation};
@@ -140,12 +141,12 @@ fn tanks_brief(battle: &Battle) -> Vec<TankBrief> {
 }
 
 /// 第一遍：只为找出阵亡拍（`--before-death` 和表头用）。
-fn scan_deaths(replay: &TtrepReplay) -> Result<Vec<DeathLine>, String> {
+fn scan_deaths(replay: &TtrepReplay, index: &ReplayActionIndex) -> Result<Vec<DeathLine>, String> {
     let mut battle = replay.build_battle().map_err(|e| format!("cannot rebuild battle: {e}"))?;
     let (mut inputs, mut hits) = (Vec::new(), Vec::new());
     let mut out = Vec::new();
     for i in 0..replay.total_ticks {
-        if !replay.step_replay_tick(&mut battle, i, &mut inputs, &mut hits) {
+        if !replay.step_indexed_tick(index, &mut battle, i, &mut inputs, &mut hits) {
             return Err(format!("replay stopped early at frame {i}"));
         }
         for &hit in &hits {
@@ -175,25 +176,34 @@ pub fn dump_replay(replay: &TtrepReplay, opts: &DumpOptions, out: &mut impl Writ
             return Err(format!("--seat {s} is out of range (this replay has {count} seats)"));
         }
     }
-    let deaths = scan_deaths(replay)?;
+    // One action index for both passes, so a frame looks up only its own actions.
+    let index = ReplayActionIndex::new(replay);
+    let deaths = scan_deaths(replay, &index)?;
     let mut battle = replay.build_battle().map_err(|e| format!("cannot rebuild battle: {e}"))?;
     let max_bullets = usize::from(replay.max_bullets);
     let round = u64::from(replay.round.unwrap_or(1));
 
-    let mut said_at: Vec<Vec<(usize, String)>> = vec![Vec::new(); replay.total_ticks as usize + 1];
-    let mut thought_at: Vec<Vec<(usize, String)>> = vec![Vec::new(); replay.total_ticks as usize + 2];
+    // Sparse lists sorted by frame (stable, so same-frame order is kept), not one
+    // bucket per frame: a long replay with few messages costs only its messages.
+    let mut said: Vec<(u32, usize, &str)> = Vec::new();
+    let mut thoughts: Vec<(u32, usize, &str)> = Vec::new();
     for action in &replay.tick_actions {
-        let at = action.tick as usize;
         match &action.kind {
-            ReplayActionKind::TeamSay { slot, text } if at < said_at.len() => {
-                said_at[at].push((usize::from(*slot), text.clone()))
+            ReplayActionKind::TeamSay { slot, text } if action.tick <= replay.total_ticks => {
+                said.push((action.tick, usize::from(*slot), text))
             }
-            ReplayActionKind::Display(tank_core::DisplayEvent::Thought { slot, text, .. }) if at < thought_at.len() => {
-                thought_at[at].push((usize::from(*slot), text.clone()))
+            ReplayActionKind::Display(tank_core::DisplayEvent::Thought { slot, text, .. })
+                if action.tick <= replay.total_ticks + 1 =>
+            {
+                thoughts.push((action.tick, usize::from(*slot), text))
             }
             _ => {}
         }
     }
+    said.sort_by_key(|e| e.0);
+    thoughts.sort_by_key(|e| e.0);
+    let said_at = |tick: u32| events_at(&said, tick);
+    let thought_at = |tick: u32| events_at(&thoughts, tick);
 
     let header = Header {
         kind: "header",
@@ -233,12 +243,12 @@ pub fn dump_replay(replay: &TtrepReplay, opts: &DumpOptions, out: &mut impl Writ
             _ => None,
         };
         let tanks = if show { tanks_brief(&battle) } else { Vec::new() };
-        pending = said_at[i as usize]
+        pending = said_at(i)
             .iter()
-            .map(|(slot, text)| (snap.team_of(*slot), TeamMessageObs { from: *slot, tick, text: text.clone() }))
+            .map(|&(_, slot, text)| (snap.team_of(slot), TeamMessageObs { from: slot, tick, text: text.to_owned() }))
             .collect();
 
-        if !replay.step_replay_tick(&mut battle, i, &mut inputs, &mut hits) {
+        if !replay.step_indexed_tick(&index, &mut battle, i, &mut inputs, &mut hits) {
             return Err(format!("replay stopped early at frame {i}"));
         }
         if show {
@@ -248,10 +258,10 @@ pub fn dump_replay(replay: &TtrepReplay, opts: &DumpOptions, out: &mut impl Writ
                 tick,
                 keys,
                 tanks,
-                say: said_at[i as usize].iter().map(|(slot, text)| Said { slot: *slot, text: text.clone() }).collect(),
-                thought: thought_at[i as usize + 1]
+                say: said_at(i).iter().map(|&(_, slot, text)| Said { slot, text: text.to_owned() }).collect(),
+                thought: thought_at(i + 1)
                     .iter()
-                    .map(|(slot, text)| ThoughtLine { slot: *slot, text: text.clone() })
+                    .map(|&(_, slot, text)| ThoughtLine { slot, text: text.to_owned() })
                     .collect(),
                 deaths: deaths.iter().filter(|d| d.i == i).cloned().collect(),
                 obs,
@@ -268,6 +278,12 @@ pub fn dump_replay(replay: &TtrepReplay, opts: &DumpOptions, out: &mut impl Writ
         alive: end_snap.tanks().iter().filter(|t| t.alive).map(|t| t.id).collect(),
     };
     write_line(out, &end)
+}
+
+fn events_at<'a>(events: &'a [(u32, usize, &'a str)], tick: u32) -> &'a [(u32, usize, &'a str)] {
+    let start = events.partition_point(|e| e.0 < tick);
+    let end = start + events[start..].partition_point(|e| e.0 == tick);
+    &events[start..end]
 }
 
 /// Returned when the reader closed the pipe early (for example `| head`); not a failure.

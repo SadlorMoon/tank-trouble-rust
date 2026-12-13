@@ -1760,3 +1760,60 @@ fn multi_round_replay_remembers_its_round_for_the_dump() {
     let single = run_arena(&ArenaConfig { bots: vec![BotSpec::Laika, BotSpec::Laika], seed: 3, rounds: 1, max_ticks: 100, ..ArenaConfig::default() }).unwrap();
     assert_eq!(single.replay.round, None);
 }
+
+#[test]
+fn replay_dump_puts_out_of_order_messages_on_their_frames_and_ends_like_plain_stepping() {
+    use crate::replay_dump::{dump_replay, DumpOptions};
+    use tank_core::{DisplayEvent, ReplayActionKind, ReplayTickAction};
+    let result = run_arena(&ArenaConfig {
+        bots: vec![BotSpec::Laika, BotSpec::Laika],
+        seed: 5,
+        rounds: 1,
+        max_ticks: 120,
+        ..ArenaConfig::default()
+    })
+    .expect("laika match");
+    let mut replay = result.replay.clone();
+    let last = replay.total_ticks - 1;
+    assert!(last > 20, "match too short: {last}");
+    let mid = last / 2;
+    // Added newest first, as an old recorder might; two on one frame keep their order.
+    let say = |tick, slot, text: &str| ReplayTickAction { tick, kind: ReplayActionKind::TeamSay { slot, text: text.into() } };
+    let think = |tick, slot, text: &str| ReplayTickAction {
+        tick,
+        kind: ReplayActionKind::Display(DisplayEvent::Thought { slot, text: text.into(), remaining: 25 }),
+    };
+    replay.tick_actions.extend([
+        think(last + 1, 1, "最后"),
+        say(mid, 1, "乙"),
+        say(mid, 0, "甲"),
+        think(11, 0, "想"),
+        say(3, 1, "早"),
+    ]);
+
+    let mut out = Vec::new();
+    dump_replay(&replay, &DumpOptions::default(), &mut out).expect("dump");
+    let lines: Vec<serde_json::Value> =
+        String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let frame = |i: u32| lines.iter().find(|v| v["type"] == "tick" && v["i"] == i as u64).unwrap();
+    let texts = |v: &serde_json::Value| -> Vec<String> {
+        v.as_array().map_or_else(Vec::new, |a| a.iter().map(|s| s["text"].as_str().unwrap().to_owned()).collect())
+    };
+    let said = |i: u32| texts(&frame(i)["say"]);
+    let thought = |i: u32| texts(&frame(i)["thought"]);
+    assert_eq!(said(3), ["早"]);
+    assert_eq!(said(mid), ["乙", "甲"]);
+    assert_eq!(thought(10), ["想"]);
+    assert_eq!(thought(last), ["最后"]);
+    assert!(said(4).is_empty() && thought(11).is_empty());
+
+    // The indexed stepping ends exactly where stepping frame by frame does.
+    let mut battle = replay.build_battle().unwrap();
+    let (mut inputs, mut hits) = (Vec::new(), Vec::new());
+    for i in 0..replay.total_ticks {
+        assert!(replay.step_replay_tick(&mut battle, i, &mut inputs, &mut hits));
+    }
+    let end = lines.last().unwrap();
+    let scores: Vec<_> = battle.snapshot().tanks().iter().map(|t| t.score).collect();
+    assert_eq!(end["scores"], serde_json::json!(scores));
+}
