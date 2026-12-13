@@ -77,19 +77,23 @@ pub fn seat_extras<'a>(
 /// have to walk every recorded action (mouse aims alone are one per seat per tick).
 #[derive(Debug, Default)]
 pub struct ReplayFeed {
-    key: Option<(usize, u32, usize)>,
+    /// The load this cache was built from. A replay's address or size says nothing about
+    /// its content: a second replay of the same shape can land where the first one was.
+    load: Option<u64>,
     displays: Vec<(u32, DisplayEvent)>,
+    /// `displays` is in tick order, so playing forward only has to apply the new ones.
+    displays_sorted: bool,
     said: Vec<(u64, u8, String)>,
     board_tick: Option<u32>,
     board: DisplayBoard,
 }
 
 impl ReplayFeed {
-    /// Brings the cache up to `tick` of `replay`, rebuilding it when another replay is loaded.
-    pub fn sync(&mut self, replay: &TtrepReplay, tick: u32) {
-        let key = (replay as *const TtrepReplay as usize, replay.total_ticks, replay.tick_actions.len());
-        if self.key != Some(key) {
-            self.key = Some(key);
+    /// Brings the cache up to `tick` of `replay`. `load` names this load of the replay
+    /// (see `ReplayPlayer::load_id`); a new one rebuilds everything.
+    pub fn sync(&mut self, replay: &TtrepReplay, load: u64, tick: u32) {
+        if self.load != Some(load) {
+            self.load = Some(load);
             self.displays.clear();
             self.said.clear();
             self.board_tick = None;
@@ -103,17 +107,32 @@ impl ReplayFeed {
                     _ => {}
                 }
             }
+            self.displays_sorted = self.displays.windows(2).all(|w| w[0].0 <= w[1].0);
         }
-        if self.board_tick != Some(tick) {
-            // Same rule as `TtrepReplay::display_at`, so a backward seek shows the same as playing.
-            let mut board = DisplayBoard::default();
-            for (t, ev) in &self.displays {
-                if *t <= tick.min(replay.total_ticks) {
-                    board.apply(u64::from(*t), ev);
+        // Same rule as `TtrepReplay::display_at`, so a backward seek shows the same as playing.
+        let tick = tick.min(replay.total_ticks);
+        match self.board_tick {
+            Some(at) if at == tick => {}
+            Some(at) if at < tick && self.displays_sorted => {
+                let from = self.displays.partition_point(|(t, _)| *t <= at);
+                for (t, ev) in &self.displays[from..] {
+                    if *t > tick {
+                        break;
+                    }
+                    self.board.apply(u64::from(*t), ev);
                 }
+                self.board_tick = Some(tick);
             }
-            self.board = board;
-            self.board_tick = Some(tick);
+            _ => {
+                let mut board = DisplayBoard::default();
+                for (t, ev) in &self.displays {
+                    if *t <= tick {
+                        board.apply(u64::from(*t), ev);
+                    }
+                }
+                self.board = board;
+                self.board_tick = Some(tick);
+            }
         }
     }
 
@@ -298,6 +317,70 @@ mod tests {
         assert!(fading[0].alpha < 255 && fading[0].alpha > 0);
         assert!(recent_chat([said(0, 0, "x")], CHAT_SHOW_TICKS).is_empty());
         assert!(recent_chat([said(50, 0, "x")], 40).is_empty(), "nothing from the future after a seek");
+    }
+
+    fn replay_with(text: &str, thoughts: &[(u32, &str)]) -> TtrepReplay {
+        use tank_core::ReplayTickAction;
+        let mut tick_actions = vec![ReplayTickAction { tick: 5, kind: ReplayActionKind::TeamSay { slot: 0, text: text.into() } }];
+        for (tick, t) in thoughts {
+            tick_actions.push(ReplayTickAction {
+                tick: *tick,
+                kind: ReplayActionKind::Display(DisplayEvent::Thought { slot: 1, text: (*t).into(), remaining: 200 }),
+            });
+        }
+        TtrepReplay {
+            seed: 1,
+            tank_count: 2,
+            fixed_maze: None,
+            max_bullets: 5,
+            use_smooth_collision: false,
+            crate_max: 0,
+            crate_interval_mult: 1.0,
+            names: vec!["A".into(), "B".into()],
+            total_ticks: 100,
+            inputs: vec![0; 200],
+            initial_state: None,
+            tick_actions,
+            portraits: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_second_replay_of_the_same_shape_is_not_mixed_up_with_the_first() {
+        let mut feed = ReplayFeed::default();
+        let first = Box::new(replay_with("第一份", &[(3, "一")]));
+        feed.sync(&first, 1, 50);
+        assert_eq!(feed.said().next().map(|s| s.text), Some("第一份"));
+        drop(first);
+        // Same size, same length, quite possibly the same address: only the load tells them apart.
+        let second = Box::new(replay_with("第二份", &[(3, "二")]));
+        feed.sync(&second, 2, 50);
+        assert_eq!(feed.said().next().map(|s| s.text), Some("第二份"));
+        assert_eq!(feed.board().thought(1, 50), Some("二"));
+    }
+
+    #[test]
+    fn playing_forward_matches_a_fresh_build_at_every_tick() {
+        let thoughts = [(3, "a"), (10, "b"), (10, "c"), (40, "d"), (99, "e"), (150, "too late")];
+        let replay = replay_with("x", &thoughts);
+        let mut playing = ReplayFeed::default();
+        for tick in (0..=110).chain([20, 0, 120]) {
+            playing.sync(&replay, 7, tick);
+            let fresh = replay.display_at(tick);
+            for slot in 0..2 {
+                for at in [u64::from(tick), u64::from(tick) + 150] {
+                    assert_eq!(playing.board().thought(slot, at), fresh.thought(slot, at), "tick {tick}");
+                }
+            }
+        }
+        // Out-of-order actions (old hand-made files) still follow `display_at`.
+        let mut shuffled = replay_with("x", &[(40, "late"), (3, "early")]);
+        shuffled.tick_actions.swap(1, 2);
+        let mut feed = ReplayFeed::default();
+        for tick in [2, 3, 39, 40, 60] {
+            feed.sync(&shuffled, 8, tick);
+            assert_eq!(feed.board().thought(1, u64::from(tick)), shuffled.display_at(tick).thought(1, u64::from(tick)));
+        }
     }
 
     #[test]

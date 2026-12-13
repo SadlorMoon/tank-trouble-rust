@@ -286,7 +286,12 @@ struct TakeoverSession {
     bots: Vec<Option<LaikaBot>>,
 }
 
+/// Hands out `ReplayPlayer::load_id`s, unique for the life of the program.
+static NEXT_LOAD_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub struct ReplayPlayer {
+    /// Unique per loaded replay, so caches keyed on it never mix two replays up.
+    load_id: u64,
     replay: TtrepReplay,
     actions: ReplayActionIndex,
     seek_warmup: Vec<RenderSnapshot>,
@@ -414,6 +419,7 @@ impl ReplayPlayer {
         let interpolator = Interpolator::new(&initial_battle);
 
         Ok(Self {
+            load_id: NEXT_LOAD_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             replay,
             actions,
             seek_warmup: Vec::new(),
@@ -460,6 +466,11 @@ impl ReplayPlayer {
 
     pub fn replay(&self) -> &TtrepReplay {
         &self.replay
+    }
+
+    /// Different for every loaded replay, even two with the same size and length.
+    pub fn load_id(&self) -> u64 {
+        self.load_id
     }
 
     pub fn raw_bytes(&self) -> Option<&[u8]> {

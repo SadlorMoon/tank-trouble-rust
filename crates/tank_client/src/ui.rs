@@ -3608,7 +3608,7 @@ impl ClientApp {
                 }
             } else {
                 // Recorded thoughts at the current tick, also right after a backward seek.
-                self.replay_feed.sync(rp.replay(), rp.current_tick());
+                self.replay_feed.sync(rp.replay(), rp.load_id(), rp.current_tick());
                 let tick = u64::from(rp.current_tick());
                 for slot in 0..count {
                     let th = self.replay_feed.board().thought(slot, tick).map(str::to_owned);
@@ -3643,7 +3643,7 @@ impl ClientApp {
         viewport: Viewport,
     ) -> BusyFrameCounts {
         if let Some(rp) = self.replay_player.as_mut() {
-            self.replay_feed.sync(rp.replay(), rp.current_tick());
+            self.replay_feed.sync(rp.replay(), rp.load_id(), rp.current_tick());
             let laika = replay_is_laika_1v1(rp);
             let palette = crate::assets::author_palette(self.replay_feed.board(), rp.snapshot(), laika);
             rp.set_seat_palette(palette);
@@ -9045,6 +9045,41 @@ mod tests {
         assert!(app.on_key_event("Digit1", true));
         assert!(app.on_key_event("Digit1", false));
         assert_eq!(app.active_tab(), MenuTab::Duel);
+    }
+
+    #[test]
+    fn loading_a_second_replay_of_the_same_shape_shows_its_own_messages() {
+        let vp = Viewport::compute(1280.0, 720.0, 1.0, 1.0);
+        let make = |text: &str| {
+            TtrepReplay {
+                seed: 0x4399_5555,
+                tank_count: 2,
+                fixed_maze: Some(MazeOptions { width: 6, height: 4, open_dead_ends: false }),
+                max_bullets: 5,
+                use_smooth_collision: true,
+                crate_max: 3,
+                crate_interval_mult: 1.0,
+                names: vec!["红方".to_owned(), "蓝方".to_owned()],
+                total_ticks: 40,
+                inputs: vec![0; 80],
+                initial_state: None,
+                tick_actions: vec![tank_core::ReplayTickAction {
+                    tick: 0,
+                    kind: tank_core::ReplayActionKind::TeamSay { slot: 0, text: text.to_owned() },
+                }],
+                portraits: Vec::new(),
+            }
+            .encode()
+            .expect("encode ttrep")
+        };
+        let mut app = ClientApp::new(0x4399, None);
+        let mut painter = TestPainter::new(1280, 720);
+        for text in ["第一份", "第二份"] {
+            app.load_replay_bytes("t", &make(text)).expect("load replay");
+            let _ = app.render_frame(&mut painter, vp, Some(16.0));
+            let said: Vec<_> = app.replay_feed.said().map(|m| m.text.to_owned()).collect();
+            assert_eq!(said, [text]);
+        }
     }
 
     #[test]
