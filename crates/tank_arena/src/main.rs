@@ -540,11 +540,17 @@ fn main() {
             let stdout = std::io::stdout();
             let mut out = std::io::BufWriter::new(stdout.lock());
             if let Err(err) = tank_arena::replay_dump::dump_replay(&replay, &options, &mut out) {
+                if err == tank_arena::replay_dump::OUTPUT_CLOSED {
+                    process::exit(0);
+                }
                 eprintln!("error: {err}");
                 process::exit(1);
             }
             use std::io::Write as _;
             if let Err(err) = out.flush() {
+                if err.kind() == std::io::ErrorKind::BrokenPipe {
+                    process::exit(0);
+                }
                 eprintln!("error: {err}");
                 process::exit(1);
             }

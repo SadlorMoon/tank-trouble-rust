@@ -263,7 +263,16 @@ pub fn dump_replay(replay: &TtrepReplay, opts: &DumpOptions, out: &mut impl Writ
     write_line(out, &end)
 }
 
+/// Returned when the reader closed the pipe early (for example `| head`); not a failure.
+pub const OUTPUT_CLOSED: &str = "output closed";
+
 fn write_line(out: &mut impl Write, value: &impl Serialize) -> Result<(), String> {
-    serde_json::to_writer(&mut *out, value).map_err(|e| format!("json write failed: {e}"))?;
-    out.write_all(b"\n").map_err(|e| format!("write failed: {e}"))
+    let io = |e: std::io::Error| {
+        if e.kind() == std::io::ErrorKind::BrokenPipe { OUTPUT_CLOSED.to_string() } else { format!("write failed: {e}") }
+    };
+    serde_json::to_writer(&mut *out, value).map_err(|e| match e.io_error_kind() {
+        Some(std::io::ErrorKind::BrokenPipe) => OUTPUT_CLOSED.to_string(),
+        _ => format!("json write failed: {e}"),
+    })?;
+    out.write_all(b"\n").map_err(io)
 }
