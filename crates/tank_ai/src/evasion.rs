@@ -232,7 +232,7 @@ fn dodge_flights(
         };
         if !navigation
             .distance(start, source)
-            .map_or(false, |range| range <= max_range)
+            .is_some_and(|range| range <= max_range)
         {
             continue;
         }

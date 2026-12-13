@@ -14,7 +14,6 @@ use tank_core::{
 };
 
 #[cfg(feature = "game-bots")]
-
 use crate::builtin_bots::EmbeddedBotKind;
 use crate::protocol::{build_tick_observation_with_team_msgs, weapon_to_str, TeamMessageObs};
 use crate::subprocess_bot::SubprocessBot;
@@ -272,6 +271,8 @@ pub struct ArenaResult {
     pub replay_round: usize,
 }
 
+// One controller per seat; boxing the Laika state would only add an indirection.
+#[allow(clippy::large_enum_variant)]
 enum SlotController {
     Laika(LaikaBot),
     Dummy,
@@ -718,7 +719,7 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
                 if let Some(update)=change {display_updates.push(update);}
                 if maybe_say.is_some(){evidence.seats[slot].say_submitted+=1;}
                 if let (Some(text), Some(team_id)) = (maybe_say.filter(|_|config.team_chat), slot_team) {
-                    let allowed = last_say_tick[slot].map_or(true, |prev| {
+                    let allowed = last_say_tick[slot].is_none_or(|prev| {
                         cur_tick >= prev.saturating_add(tank_core::TEAM_MSG_COOLDOWN_TICKS)
                     });
                     if allowed {
@@ -786,7 +787,7 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
                     .filter(|(idx, _)| idx % PRE_DEATH_SAMPLE_STRIDE == 0)
                     .map(|(_, kf)| kf.clone())
                     .collect();
-                if sampled_kfs.last().map_or(true, |last| last.tick != final_kf.tick) {
+                if sampled_kfs.last().is_none_or(|last| last.tick != final_kf.tick) {
                     sampled_kfs.push(final_kf);
                 }
 

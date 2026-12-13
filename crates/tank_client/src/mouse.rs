@@ -320,8 +320,8 @@ impl MouseController {
                 }
 
                 let angle_diff_abs = (target_rot - cur_rot).abs();
-                let in_throttle_cone = angle_diff_abs < THROTTLE_CONE_DEG
-                    || angle_diff_abs > 360.0 - THROTTLE_CONE_DEG;
+                let in_throttle_cone =
+                    !(THROTTLE_CONE_DEG..=360.0 - THROTTLE_CONE_DEG).contains(&angle_diff_abs);
                 let (forward, backward) = if delta_length > DEADZONE_RADIUS && in_throttle_cone {
                     (!reverse_mode, reverse_mode)
                 } else {

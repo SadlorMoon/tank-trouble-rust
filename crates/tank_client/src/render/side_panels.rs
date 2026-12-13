@@ -401,6 +401,7 @@ fn draw_picture(painter: &mut dyn Painter, b: CssRect, pic: &Sprite, alive: bool
 
 /// Live keys in the portrait's inner top corner and the latest team message as a
 /// bubble along the portrait's bottom edge. Keys are left off once the player is out.
+#[allow(clippy::too_many_arguments)]
 fn draw_extras(
     painter: &mut dyn Painter,
     portrait: CssRect,

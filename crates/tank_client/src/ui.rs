@@ -1791,10 +1791,7 @@ impl ClientApp {
         let mut new_smooth = self.session.use_smooth_collision();
         let mut audio_touched = false;
 
-        loop {
-            let Some(key) = cur.parse_string() else {
-                break;
-            };
+        while let Some(key) = cur.parse_string() {
             if cur.expect_byte(b':').is_none() {
                 break;
             }

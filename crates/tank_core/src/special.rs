@@ -472,7 +472,7 @@ fn homing_target_cached(
     let cell = maze.cell_at(position)?;
     let cache_hit = cache
         .as_ref()
-        .map_or(false, |(cached_cell, _)| *cached_cell == cell);
+        .is_some_and(|(cached_cell, _)| *cached_cell == cell);
     if !cache_hit {
         let distances = maze.homing_distances(cell)?;
         *cache = Some((cell, distances));
@@ -612,9 +612,7 @@ fn build_aimer_snapshot(owner: TankId, path: &CachedAimerPath, tanks: &[Tank]) -
             }
         }
         last_point = point;
-        if active > 0 {
-            active -= 1;
-        }
+        active = active.saturating_sub(1);
         // 原版 4399 aimer.as:73-89：过 AIMERACTIVE 宽限后隔点检测所有活车，遇第一辆即截断。
         if active == 0 && j % 2 == 0 && tanks.iter().any(|t| t.is_alive() && t.contains(point)) {
             break;
@@ -1374,7 +1372,7 @@ impl SpecialWeapons {
         self.remote_aim.get(id).copied().flatten()
     }
     pub(crate) fn set_remote_aim(&mut self, id: TankId, aim: Option<Point>) -> bool {
-        if id >= self.tank_count || aim.map_or(false, |p| !p.x.is_finite() || !p.y.is_finite()) {
+        if id >= self.tank_count || aim.is_some_and(|p| !p.x.is_finite() || !p.y.is_finite()) {
             return false;
         }
         self.remote_aim[id] = aim;
@@ -1463,7 +1461,7 @@ impl SpecialWeapons {
             let pose = tank.pose();
             let cached_hit = self.aimer_cache[id]
                 .as_ref()
-                .map_or(false, |(cached_pose, _)| pose_bits_eq(*cached_pose, pose));
+                .is_some_and(|(cached_pose, _)| pose_bits_eq(*cached_pose, pose));
             if !cached_hit {
                 self.aimer_cache[id] = Some((pose, trace_aimer_walls(tank, maze)));
             }
@@ -1675,6 +1673,7 @@ impl SpecialWeapons {
         self.advance_with_teams(maze, tanks, rng, hits, &mut events, frame, None);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn advance_with_teams(
         &mut self,
         maze: &Maze,

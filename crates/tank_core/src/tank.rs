@@ -441,6 +441,7 @@ impl Tank {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_sim(
         id: TankId,
         pose: TankPose,

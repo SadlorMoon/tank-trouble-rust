@@ -3372,6 +3372,7 @@ impl Vfx {
     }
 
     /// Authentic `rCSignal.as` rear-antenna `90°` 11-stop radial-gradient cone + 10-tick collapse fade-out.
+    #[allow(clippy::needless_range_loop)]
     pub fn draw_remote_waves(
         &self,
         painter: &mut dyn Painter,
@@ -4603,6 +4604,7 @@ mod tests {
         // Frag explosion, wall-scrape dust, and tank destruction at a given display refresh rate `hz`,
         // capturing exact VFX state + draw ops at t = 500ms (alpha=0.5), 1000ms (alpha=0.0),
         // 1500ms (alpha=0.5), and 2000ms (alpha=0.0).
+        #[allow(clippy::type_complexity)]
         fn run_at_refresh_hz(hz: u32) -> Vec<(u64, (u32, u32, u32, u32), Vec<(u8, i32, i32, u32)>)> {
             let mut passages = Vec::new();
             for x in 0..5u32 {

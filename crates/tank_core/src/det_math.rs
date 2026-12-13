@@ -46,6 +46,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::assertions_on_constants)]
     fn det_math_primitives_are_consistent_and_libm_backed() {
         assert!(USING_LIBM);
         let (s, c) = sin_cos(0.75);

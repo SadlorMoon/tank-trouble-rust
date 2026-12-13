@@ -220,7 +220,7 @@ fn ram(
             });
             if intercept {
                 let cost = advance + steps.unsigned_abs() * 2;
-                if best.map_or(true, |(_, previous)| cost < previous) {
+                if best.is_none_or(|(_, previous)| cost < previous) {
                     best = Some((angle, cost));
                 }
                 break;

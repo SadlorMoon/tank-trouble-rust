@@ -25,7 +25,6 @@ use tank_net::{
 use tungstenite::{Message, WebSocket};
 
 #[cfg(feature = "game-bots")]
-
 use crate::builtin_bots::EmbeddedBotKind;
 use crate::protocol::{
     build_tick_observation_with_team_msgs, build_visible_events, TeamMessageObs, TickObservation,
@@ -528,6 +527,8 @@ impl Drop for AsyncSubprocessWorker {
     }
 }
 
+// One driver per seat; boxing the Laika state would only add an indirection.
+#[allow(clippy::large_enum_variant)]
 enum BotDriver {
     Dummy,
     Laika {
@@ -759,7 +760,7 @@ fn dispatch_bot_and_send_input(
 ) -> Result<(), String> {
     let state_tick = battle.tick();
     let client_checksum =
-        (state_tick > 0 && state_tick % CHECKSUM_REPORT_INTERVAL == 0).then(|| battle.state_checksum());
+        (state_tick > 0 && state_tick.is_multiple_of(CHECKSUM_REPORT_INTERVAL)).then(|| battle.state_checksum());
 
     if battle.phase().frozen() {
         *last_input_byte = 0;

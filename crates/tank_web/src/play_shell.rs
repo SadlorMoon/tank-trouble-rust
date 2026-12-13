@@ -194,10 +194,8 @@ impl PlayBootConfig {
                 if !v_trim.is_empty() {
                     cfg.player_name = Some(v_trim.to_string());
                 }
-            } else if key.eq_ignore_ascii_case("ws") {
-                if !v_trim.is_empty() {
-                    cfg.ws_url = Some(v_trim.to_string());
-                }
+            } else if key.eq_ignore_ascii_case("ws") && !v_trim.is_empty() {
+                cfg.ws_url = Some(v_trim.to_string());
             }
         }
 
@@ -359,7 +357,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
 
 fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
     let clean = hex.trim().as_bytes();
-    if clean.is_empty() || clean.len() % 2 != 0 {
+    if clean.is_empty() || !clean.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(clean.len() / 2);
@@ -416,7 +414,7 @@ pub(crate) fn fnv1a64_hex(bytes: &[u8]) -> String {
 fn is_valid_digest_hex(s: &str) -> bool {
     s.len() == 16
         && s.bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F'))
+            .all(|b| b.is_ascii_hexdigit())
 }
 
 const B64_ENCODE_TABLE: &[u8; 64] =
@@ -1323,6 +1321,7 @@ fn derive_default_ws_url(protocol: &str, host: &str) -> String {
 /// Maps physical client `(client_x, client_y)` into logical Canvas CSS coordinates `(lx, ly, inside)`,
 /// inverting the `90deg` clockwise CSS rotation when `body.force-landscape` is active on a portrait screen.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn map_client_to_logical_canvas(
     client_x: f32,
     client_y: f32,
@@ -2496,22 +2495,17 @@ fn connect_websocket(state_rc: &Rc<RefCell<PlayShellState>>, ws_url: &str) {
         if let Ok(Some(ss)) = st.window.session_storage() {
             if let Ok(Some(raw_saved)) = ss.get_item(SESSION_RECONNECT_V1_KEY) {
                 match decode_reconnect_session_json(&raw_saved) {
-                    Some(saved) => {
-                        if saved.ws_url == norm_ws && saved.room_id == norm_room {
-                            if saved.role == target_role_str {
-                                let _ = st.app.seed_reconnect_token_if_matching(
-                                    &target_ws_owned,
-                                    &target_room_owned,
-                                    target_role,
-                                    saved.token,
-                                );
-                            }
-                        } else {
-                            let _ = ss.remove_item(SESSION_RECONNECT_V1_KEY);
-                            clear_cached_reconnect = true;
+                    Some(saved) if saved.ws_url == norm_ws && saved.room_id == norm_room => {
+                        if saved.role == target_role_str {
+                            let _ = st.app.seed_reconnect_token_if_matching(
+                                &target_ws_owned,
+                                &target_room_owned,
+                                target_role,
+                                saved.token,
+                            );
                         }
                     }
-                    None => {
+                    _ => {
                         let _ = ss.remove_item(SESSION_RECONNECT_V1_KEY);
                         clear_cached_reconnect = true;
                     }
@@ -5457,8 +5451,8 @@ mod tests {
         let mut memory = Vec::new();
         assert_eq!(recover_denied_replays(Some(&db), &mut memory, None), (true, true));
         let durable = parse_local_replay_ring_json(&db.read(STORAGE_LOCAL_REPLAYS_V1_KEY).unwrap().unwrap());
-        assert_eq!(durable, [small.clone()]);
-        assert_eq!(read_outbox(&db).unwrap(), [long.clone()]);
+        assert_eq!(durable, std::slice::from_ref(&small));
+        assert_eq!(read_outbox(&db).unwrap(), std::slice::from_ref(&long));
         assert_eq!(memory, [long.clone(), small.clone()]);
         assert!(build_merged_replay_catalog_json(&memory, "[]").contains(&format!("local-replay://{}", long.digest)));
         let playback = tank_client::replay_player::ReplayPlayer::from_ttrep_bytes(&memory[0].bytes).unwrap();
@@ -5482,7 +5476,7 @@ mod tests {
         let new = test_record("new", long_mouse_match(200));
         assert!(upsert_replay_in_outbox_storage(&db, &old));
         assert!(!upsert_replay_in_outbox_storage(&db, &new));
-        assert_eq!(read_outbox(&db).unwrap(), [old.clone()]);
+        assert_eq!(read_outbox(&db).unwrap(), std::slice::from_ref(&old));
         // Also covers a new remote-origin save not previously present in the outbox.
         let mut memory = Vec::new();
         assert_eq!(recover_denied_replays(Some(&db), &mut memory, Some(new.clone())), (true, true));

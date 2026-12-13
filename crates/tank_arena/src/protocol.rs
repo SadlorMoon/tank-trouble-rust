@@ -775,7 +775,7 @@ pub fn build_tick_observation_with_team_msgs(
             trigger_latched: battle
                 .tanks()
                 .get(my_id)
-                .map_or(false, |tank| tank.trigger_pressed()),
+                .is_some_and(|tank| tank.trigger_pressed()),
             tank_scale: t.tank_scale,
             gatling: build_gatling_obs(battle, my_id, t.weapon),
             equipment: equipment_for_tank(&visible, my_id),

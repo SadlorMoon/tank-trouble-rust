@@ -148,10 +148,10 @@ impl LaikaBot {
         world: Option<&WorldThreats>,
     ) -> TankInput {
         let number = snapshot.round_number();
-        if self.round.as_ref().map_or(true, |round| {
+        if self.round.as_ref().is_none_or(|round| {
             round.number != number
                 || !round.navigation.matches(maze)
-                || round.last_tick.map_or(false, |tick| tick > snapshot.tick())
+                || round.last_tick.is_some_and(|tick| tick > snapshot.tick())
         }) {
             let delay = if self.opening_seed.is_some() {
                 ROUND_START_PAUSE
@@ -576,7 +576,7 @@ impl RoundMemory {
             .iter()
             .filter_map(|target| maze.cell_at(target.tank.pose.position))
             .any(|cell| {
-                self.navigation.distance(start, cell).map_or(false, |d| {
+                self.navigation.distance(start, cell).is_some_and(|d| {
                     d <= (shot_nodes - 1) as f64 * std::f64::consts::SQRT_2
                 }) && self.navigation.path_to(maze, start, cell).len() <= shot_nodes
             });
@@ -636,7 +636,7 @@ impl RoundMemory {
                                 &vulnerable_allies,
                                 self.gatling_held,
                             )
-                            .map_or(false, |fire| fire.safe_gatling_heading(next_pose))
+                            .is_some_and(|fire| fire.safe_gatling_heading(next_pose))
                         {
                             movement = turn;
                         }
@@ -656,7 +656,7 @@ impl RoundMemory {
                         &vulnerable_allies,
                         self.gatling_held,
                     )
-                    .map_or(false, |fire| fire.safe_gatling_heading(pose)))
+                    .is_some_and(|fire| fire.safe_gatling_heading(pose)))
             {
                 input = TankInput {
                     fire: true,
@@ -829,7 +829,7 @@ impl RoundMemory {
                         vulnerable_allies,
                         self.gatling_held,
                     )
-                    .map_or(false, |fire| fire.safe_to_launch(pose))
+                    .is_some_and(|fire| fire.safe_to_launch(pose))
                 };
             if !safe {
                 tactics.clear();
@@ -1057,14 +1057,14 @@ impl RoundMemory {
                 return (Goal::Collect(cell), crate_thought(reward));
             }
         }
-        if tank.weapon == WeaponKind::Bullet && !toro {
-            if max_bullets > 0
-                && ammo_used >= max_bullets
-                && range < 10.0
-                && snapshot.tick() >= self.retry_retreat_at
-            {
-                return (Goal::Retreat, "弹尽战术撤退");
-            }
+        if tank.weapon == WeaponKind::Bullet
+            && !toro
+            && max_bullets > 0
+            && ammo_used >= max_bullets
+            && range < 10.0
+            && snapshot.tick() >= self.retry_retreat_at
+        {
+            return (Goal::Retreat, "弹尽战术撤退");
         }
         if tank.weapon == WeaponKind::Frag
             && !snapshot
@@ -1099,7 +1099,7 @@ impl RoundMemory {
                 .observed
                 .iter()
                 .find(|(id, _)| *id == tank.id)
-                .map_or(false, |(_, old)| {
+                .is_some_and(|(_, old)| {
                     let advance = distance(tank.pose.position, old.position);
                     if moved {
                         advance < scale * 0.018
@@ -1356,7 +1356,7 @@ impl RoundMemory {
         let mut best: Option<(f64, f64)> = None;
         for steps in 1..=18 {
             let turn_cost = f64::from(steps) * 1.3;
-            if best.map_or(false, |(_, cost)| turn_cost >= cost) {
+            if best.is_some_and(|(_, cost)| turn_cost >= cost) {
                 break;
             }
             for side in [-1.0, 1.0] {
@@ -1364,7 +1364,7 @@ impl RoundMemory {
                 if let Some(eta) = fire.check_bullet_path(TankPose::new(tank.pose.position, angle))
                 {
                     let cost = eta + turn_cost;
-                    if best.map_or(true, |(_, previous)| cost < previous) {
+                    if best.is_none_or(|(_, previous)| cost < previous) {
                         best = Some((angle, cost));
                     }
                 }
@@ -1391,7 +1391,7 @@ fn gatling_shot_due(held: u32) -> bool {
 
 fn try_to_retaliate(fire: &FireControl<'_>, pose: TankPose) -> bool {
     fire.check_bullet_path(pose)
-        .map_or(false, |eta| eta <= 28.0)
+        .is_some_and(|eta| eta <= 28.0)
 }
 
 const fn crate_thought(reward: Option<tank_core::CrateReward>) -> &'static str {

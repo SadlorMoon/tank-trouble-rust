@@ -198,7 +198,7 @@ fn pure_4399_observation_hides_cloaked_mines_and_exposes_all_specials() {
         let obs = build_tick_observation(&battle, &snap, 0, None, 5);
         assert_eq!(obs.me.weapon, "laser");
         assert!(
-            obs.me.my_aimer.as_ref().map_or(false, |pts| pts.len() >= 2),
+            obs.me.my_aimer.as_ref().is_some_and(|pts| pts.len() >= 2),
             "laser should expose my_aimer polyline"
         );
         assert!(matches!(
@@ -625,7 +625,7 @@ fn subprocess_bot_untagged_skip_stale_does_not_deadlock_and_round_mismatch_is_di
     {
         let snap0 = battle.snapshot();
         let obs0 = build_tick_observation(&battle, &snap0, 0, Some(1), 5);
-        assert_eq!(bot.step(&obs0).forward, true);
+        assert!(bot.step(&obs0).forward);
         battle
             .step(&[TankInput::default(), TankInput::default()])
             .unwrap();

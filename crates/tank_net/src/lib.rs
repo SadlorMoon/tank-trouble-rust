@@ -1379,13 +1379,13 @@ pub fn encode_tick_display(frame:&TickFrame,mouse_aims:&[Option<MouseAimInput>],
 }
 
 /// 解码 `ServerMsg`，并提取 `TickBroadcast` 的鼠标瞄准载荷与队内短消息列表。
-pub fn decode_server_msg_ext(
-    bytes: &[u8],
-) -> Result<(ServerMsg, Vec<Option<MouseAimInput>>, Vec<NetTeamMsg>), NetError> {
+pub fn decode_server_msg_ext(bytes: &[u8]) -> Result<ServerMsgExt, NetError> {
     let (msg, aims, team, _) = decode_server_with_receipt(bytes)?;
     Ok((msg, aims, team))
 }
 
+/// `ServerMsg` plus per-seat mouse aim and team messages.
+pub type ServerMsgExt = (ServerMsg, Vec<Option<MouseAimInput>>, Vec<NetTeamMsg>);
 pub type ServerWithReceipt = (ServerMsg, Vec<Option<MouseAimInput>>, Vec<NetTeamMsg>, Option<NetTeamMsg>);
 pub fn decode_server_with_receipt(bytes: &[u8]) -> Result<ServerWithReceipt,NetError> {
     decode_server_display(bytes).map(|(msg,aims,team,receipt,_)|(msg,aims,team,receipt))

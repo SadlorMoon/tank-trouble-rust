@@ -146,8 +146,10 @@ pub struct MatchSetup {
     pub slots: Vec<SlotRole>,
     pub player_names: Vec<String>,
     /// Per-slot team assignment:
+    ///
     /// - `None` = independent free-for-all tank
     /// - `Some(0..=7)` = Red / Blue / Green / Yellow / Purple / Cyan / Pink / Teal
+    ///
     /// When all entries are `None`, `custom_teams` is NOT set on `Battle` (pure FFA even at 6 tanks).
     /// When at least one entry is `Some(t)`, every `None` slot receives a unique non-conflicting team ID.
     pub teams: Vec<Option<u8>>,
@@ -1441,6 +1443,7 @@ fn thought_shown_locally(slots: &[SlotRole], battle: &Battle, slot: usize) -> bo
     humans.any(|h| team.is_some() && battle.team_of(h) == team)
 }
 
+#[allow(clippy::needless_range_loop)]
 fn sync_bot_thoughts(hud: &mut SpectatorHud, bots: &[Option<LaikaBot>], battle: &Battle, slots: &[SlotRole]) {
     let tanks = battle.tanks();
     for slot in 0..tanks.len() {

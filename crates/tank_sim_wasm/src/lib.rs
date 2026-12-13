@@ -687,7 +687,7 @@ fn serialize_world_state(world: &SimWorld, hits: &[tank_core::Hit]) -> Vec<u8> {
                 missile_launched: t.turret_profile.first() == Some(&(-22.5, -24.0)),
                 trigger_latched: raw_tanks
                     .get(t.id)
-                    .map_or(false, |rt| rt.trigger_pressed()),
+                    .is_some_and(|rt| rt.trigger_pressed()),
             })
             .collect(),
         bullets: snap

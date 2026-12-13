@@ -144,7 +144,7 @@ impl ServerState {
 
     fn remove_closed_room(&self, room_id: &str) {
         let mut rooms = self.rooms.lock().unwrap_or_else(|e| e.into_inner());
-        if rooms.get(room_id).map_or(false, |tx| tx.is_closed()) {
+        if rooms.get(room_id).is_some_and(|tx| tx.is_closed()) {
             rooms.remove(room_id);
         }
     }

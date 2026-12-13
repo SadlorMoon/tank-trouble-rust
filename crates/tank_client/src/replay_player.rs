@@ -390,7 +390,7 @@ impl ReplayPlayer {
             }
         }
 
-        if replay.total_ticks > 0 && replay.total_ticks % KEYFRAME_INTERVAL == 0 {
+        if replay.total_ticks > 0 && replay.total_ticks.is_multiple_of(KEYFRAME_INTERVAL) {
             keyframes.push(ReplayKeyframe {
                 tick: replay.total_ticks,
                 state_bytes: scan_battle.to_state_bytes(),
@@ -711,9 +711,7 @@ impl ReplayPlayer {
         human_input: TankInput,
         mouse_sample: Option<MouseTickOutput>,
     ) -> Option<(RenderSnapshot, Vec<SimEvent>, Vec<TankInput>)> {
-        if self.takeover.is_none() {
-            return None;
-        }
+        self.takeover.as_ref()?;
         Some(self.step_one_takeover_internal(human_input, mouse_sample))
     }
 

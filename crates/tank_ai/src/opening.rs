@@ -427,7 +427,7 @@ impl Tactics {
                 Action::Fire(_) => true,
                 Action::DriveCell(cell) => maze
                     .cell_center(*cell)
-                    .map_or(true, |p| within_box(pose.position, p, maze.scale() / 3.0)),
+                    .is_none_or(|p| within_box(pose.position, p, maze.scale() / 3.0)),
                 Action::DrivePoint(point, _) => {
                     within_box(pose.position, *point, maze.scale() / 4.0)
                 }
@@ -616,7 +616,7 @@ fn probe(
     );
     let mut velocity = offset(Point::new(0.0, 0.0), direction, BULLET_SPEED * scale / 50.0);
     let mut closest = f64::INFINITY;
-    for tick in 0..(BULLET_LIFETIME + 2) / 3 {
+    for tick in 0..BULLET_LIFETIME.div_ceil(3) {
         advance_sample(walls, &mut point, &mut velocity);
         for tank in tanks.iter().filter(|tank| tank.alive) {
             let displacement = delta(tank.pose.position, point);
@@ -639,7 +639,7 @@ fn probe(
                 {
                     if navigation
                         .distance(from, to)
-                        .map_or(false, |d| d <= NEAR_MISS_CELLS)
+                        .is_some_and(|d| d <= NEAR_MISS_CELLS)
                     {
                         closest = gap;
                     }

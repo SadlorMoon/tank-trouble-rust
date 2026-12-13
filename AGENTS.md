@@ -32,5 +32,6 @@ description: Mandatory project rules and cross-agent engineering guidelines for 
 - 提交/推送前必须跑通全工作区测试并保持 `-D warnings` 零警告：
   - Windows：`RUSTFLAGS="-D warnings" cargo test --workspace --all-targets`（局部编译建议 `CARGO_BUILD_JOBS=2`，同一时刻最多 1 个 `cargo` 任务），并运行 `py -3 tools/e2e_smoke.py`。
   - Linux / macOS：`RUSTFLAGS="-D warnings" cargo test --workspace --exclude tank_desktop --all-targets --locked`。
+- clippy 也是门禁，必须 0 条：Windows `cargo clippy --workspace --all-targets --locked -- -D warnings`；Linux / macOS 加 `--exclude tank_desktop`。改了 `tank_client` / `tank_web` / `tank_sim_wasm` 再跑一次 `cargo clippy -p tank_web -p tank_sim_wasm -p tank_client --target wasm32-unknown-unknown --locked -- -D warnings`（先清除 `RUSTFLAGS`）。确有理由不改时，在该函数或类型上单独加 `#[allow(clippy::…)]`，不要整 crate 关掉。`tank_core`、`tank_ai` 声明了 `rust-version = "1.82"`，clippy 会按它给建议，别手动换成更新版本才有的写法。
 - 修改 `tank_client` / `tank_web` 或 `tank_sim_wasm` 后，必须先清除 `RUSTFLAGS`，使用与 `Cargo.lock` 一致的 `wasm-bindgen-cli 0.2.130`（Windows 可直接运行 `tools\build_wasm.cmd`）重编同步随仓 `web/pkg/tank_web_bg.wasm`、`web/pkg/tank_web.js` 与 `sdk/sim.wasm`。Linux / macOS 编 wasm 时同时设 `CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=/cargo"`，编完用 `strings` 确认三个文件不含本机路径。
 - Windows 下修改桌面壳/服务端/评测器后，保持 `target/release/tank_desktop.exe`、`target/release/tank_server.exe` 与 `target/release/tank_arena.exe` 为最新 Release 构建。

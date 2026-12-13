@@ -250,7 +250,7 @@ impl BenchStats {
         }
 
         if self.total_frames <= 5
-            || self.total_frames % 6 == 0
+            || self.total_frames.is_multiple_of(6)
             || self.total_frames % TELEMETRY_REFRESH_INTERVAL_FRAMES == 1
         {
             self.cached_summary = self.compute_rolling_summary();

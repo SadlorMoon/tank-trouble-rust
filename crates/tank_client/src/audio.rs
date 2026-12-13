@@ -692,7 +692,7 @@ impl SoundTracker {
             if remote {
                 if state
                     .start_tick
-                    .is_some_and(|start| tick >= start + 3 && (tick - start - 3) % 38 == 0)
+                    .is_some_and(|start| tick >= start + 3 && (tick - start - 3).is_multiple_of(38))
                 {
                     out.push(SoundCue::Play {
                         clip: SoundClip::RemoteSignal,

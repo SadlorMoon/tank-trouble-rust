@@ -26,6 +26,7 @@ impl Rgba {
     }
 
     #[inline]
+    #[allow(clippy::self_named_constructors)]
     pub const fn rgba(rgb: u32, a: u8) -> Self {
         Self {
             r: ((rgb >> 16) & 0xFF) as u8,
@@ -383,6 +384,7 @@ pub trait Painter {
     fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Rgba);
     fn stroke_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Rgba, stroke: StrokeStyle);
     fn fill_rounded_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: Rgba);
+    #[allow(clippy::too_many_arguments)]
     fn stroke_rounded_rect(
         &mut self,
         x: f32,
@@ -395,6 +397,7 @@ pub trait Painter {
     );
 
     fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, color: Rgba);
+    #[allow(clippy::too_many_arguments)]
     fn fill_circle_linear_gradient(
         &mut self,
         cx: f32,
@@ -406,6 +409,7 @@ pub trait Painter {
         y1: f32,
         stops: &[GradientStop],
     );
+    #[allow(clippy::too_many_arguments)]
     fn fill_circle_radial_gradient(
         &mut self,
         cx: f32,
@@ -439,6 +443,7 @@ pub trait Painter {
         color: Rgba,
         stroke: StrokeStyle,
     );
+    #[allow(clippy::too_many_arguments)]
     fn stroke_polyline_linear_gradient(
         &mut self,
         points: &[(f32, f32)],

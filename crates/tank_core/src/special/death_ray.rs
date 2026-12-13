@@ -306,7 +306,7 @@ fn trace(maze: &Maze, tanks: &[Tank], owner: TankId, origin: Point, heading: Poi
         position = position.offset(delta, 1.0);
         points.push(position);
         arc.samples += 1;
-        if arc.target.map_or(false, |target| {
+        if arc.target.is_some_and(|target| {
             delta.dot(target.offset(previous, -1.0)) <= 0.0
         }) {
             arc = Arc::acquire(tanks, owner, position, delta, scale);

@@ -356,27 +356,6 @@ fn classic_scoreboard(count: usize, slot: usize) -> f32 {
     STAGE_WIDTH * 0.5 + offset - crate::painter::FLASH_INSET
 }
 
-#[cfg(test)]
-mod classic_layout_tests {
-    use super::*;
-
-    #[test]
-    fn classic_tank_and_score_anchors_match_original_root_coordinates() {
-        for (count, expected) in [
-            (2, &[196.0, 536.0][..]),
-            (3, &[166.0, 346.0, 566.0][..]),
-        ] {
-            let vp = Viewport::compute(712.0, 490.0, 1.0, 1.0);
-            for (slot, expected_root_x) in expected.iter().copied().enumerate() {
-                let x = classic_scoreboard(count, slot);
-                let (_, y) = vp.stage_to_backing().apply(x, STAGE_HEIGHT-25.0-crate::painter::FLASH_INSET);
-                assert_eq!(vp.stage_to_backing().apply(x, 0.0).0, expected_root_x);
-                assert_eq!(y, 455.0);
-            }
-        }
-    }
-}
-
 fn draw_multi_hud(
     painter: &mut dyn Painter,
     snapshot: &RenderSnapshot,
@@ -385,7 +364,7 @@ fn draw_multi_hud(
     let tanks = snapshot.tanks();
     let count = tanks.len();
     let margin = 10.0_f32;
-    let max_bullets = options.max_bullets.max(1).min(10);
+    let max_bullets = options.max_bullets.clamp(1, 10);
 
     if count > 8 {
         let cols = 8usize;
@@ -604,7 +583,7 @@ pub(super) fn draw_ammo_row(
             let empty = alive && live >= total;
             let shown_pips = if compact { total.min(5) } else { total.min(6) };
             let shown_rem = if total > shown_pips {
-                ((remaining * shown_pips + total - 1) / total).min(shown_pips)
+                (remaining * shown_pips).div_ceil(total).min(shown_pips)
             } else {
                 remaining
             };
@@ -930,4 +909,25 @@ pub(super) fn draw_text_left_fit(
             baseline: TextBaseline::Alphabetic,
         },
     );
+}
+
+#[cfg(test)]
+mod classic_layout_tests {
+    use super::*;
+
+    #[test]
+    fn classic_tank_and_score_anchors_match_original_root_coordinates() {
+        for (count, expected) in [
+            (2, &[196.0, 536.0][..]),
+            (3, &[166.0, 346.0, 566.0][..]),
+        ] {
+            let vp = Viewport::compute(712.0, 490.0, 1.0, 1.0);
+            for (slot, expected_root_x) in expected.iter().copied().enumerate() {
+                let x = classic_scoreboard(count, slot);
+                let (_, y) = vp.stage_to_backing().apply(x, STAGE_HEIGHT-25.0-crate::painter::FLASH_INSET);
+                assert_eq!(vp.stage_to_backing().apply(x, 0.0).0, expected_root_x);
+                assert_eq!(y, 455.0);
+            }
+        }
+    }
 }

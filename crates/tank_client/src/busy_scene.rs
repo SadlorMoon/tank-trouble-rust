@@ -299,7 +299,7 @@ impl BusyBenchHarness {
             }
         } else {
             self.rc_flight_age = 0;
-            if tick % 36 == 0 {
+            if tick.is_multiple_of(36) {
                 self.battle.debug_set_weapon(4, WeaponKind::RcMissile);
                 self.last_fire[4] = false;
             }
@@ -322,7 +322,7 @@ impl BusyBenchHarness {
                     self.battle.debug_set_weapon(6, WeaponKind::Mine);
                     self.last_fire[6] = false;
                 }
-            } else if tick % 22 == 0 && self.battle.tanks()[6].weapon() != WeaponKind::Frag {
+            } else if tick.is_multiple_of(22) && self.battle.tanks()[6].weapon() != WeaponKind::Frag {
                 self.battle.debug_set_weapon(6, WeaponKind::Frag);
                 self.last_fire[6] = false;
             }
@@ -451,7 +451,7 @@ impl BusyBenchHarness {
                     WeaponKind::Bullet => {
                         can_pull
                             && (urgent_bullets
-                                || (want_bullets && ((tick + id as u64) % 3 != 0)))
+                                || (want_bullets && !(tick + id as u64).is_multiple_of(3)))
                     }
                 }
             };
@@ -491,8 +491,7 @@ impl BusyBenchHarness {
 
         let need_state_patch = respawned_mask != 0
             || self.battle.phase() != RoundPhase::Playing
-            || total_flying < MIN_FLYING_PROJECTILES
-            || total_flying > MAX_FLYING_PROJECTILES
+            || !(MIN_FLYING_PROJECTILES..=MAX_FLYING_PROJECTILES).contains(&total_flying)
             || cloaked_mines > 3
             || rays_empty;
 

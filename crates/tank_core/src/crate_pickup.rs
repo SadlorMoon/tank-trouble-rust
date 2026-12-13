@@ -464,7 +464,7 @@ impl CrateSystem {
         if alive_cells.len() <= 1 {
             return self.try_spawn(maze, tanks, rng, events);
         }
-        let desired = ((alive_cells.len() + 1) / 2).min(cap.saturating_sub(self.boxes.len()));
+        let desired = alive_cells.len().div_ceil(2).min(cap.saturating_sub(self.boxes.len()));
         if desired == 0 {
             return false;
         }
@@ -480,7 +480,7 @@ impl CrateSystem {
         let mut candidates: Vec<(bool, f64, f64, f64, Cell)> = Vec::new();
         for &cell in &self.reachable {
             if self.boxes.iter().any(|item| item.cell == cell)
-                || alive_cells.iter().any(|&tc| tc == cell)
+                || alive_cells.contains(&cell)
             {
                 continue;
             }

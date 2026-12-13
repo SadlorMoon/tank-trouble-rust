@@ -159,7 +159,7 @@ fn wanted(i: u32, opts: &DumpOptions, deaths: &[DeathLine]) -> bool {
         None => true,
         Some(window) => deaths
             .iter()
-            .filter(|d| opts.seat.map_or(true, |s| d.victim == s))
+            .filter(|d| opts.seat.is_none_or(|s| d.victim == s))
             .any(|d| i <= d.i && d.i - i < window.max(1)),
     }
 }

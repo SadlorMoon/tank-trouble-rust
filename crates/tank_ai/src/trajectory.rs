@@ -360,7 +360,7 @@ impl<'a> FireControl<'a> {
                 }
                 let apose = TankPose::new(apos, ally.tank.pose.angle_deg);
                 if let Some(time) = hit_fraction(ally.tank, apose, from, to) {
-                    if first.map_or(true, |hit| (time, ally.tank.id) < (hit.0, hit.1)) {
+                    if first.is_none_or(|hit| (time, ally.tank.id) < (hit.0, hit.1)) {
                         first = Some((time, ally.tank.id, true));
                     }
                 }
@@ -376,7 +376,7 @@ impl<'a> FireControl<'a> {
                 }
                 let target = TankPose::new(tpos, track.tank.pose.angle_deg);
                 if let Some(time) = hit_fraction(track.tank, target, from, to) {
-                    if first.map_or(true, |hit| (time, track.tank.id) < (hit.0, hit.1)) {
+                    if first.is_none_or(|hit| (time, track.tank.id) < (hit.0, hit.1)) {
                         first = Some((time, track.tank.id, false));
                     }
                 }

@@ -218,9 +218,12 @@ enum BotWorkerMsg {
 
 /// Non-blocking per-slot worker thread wrapping a `SubprocessBot` so 7 Python bots in 8P Brawl
 /// execute concurrently within one shared tick deadline without blocking Tokio worker threads.
+/// One worker reply: tick, input, say, thought, arrival time.
+type BotReply = (u64, Option<TankInput>, Option<String>, Option<String>, Instant);
+
 struct AsyncServerBot {
     req_tx: Option<std_mpsc::SyncSender<BotWorkerMsg>>,
-    resp_rx: mpsc::UnboundedReceiver<(u64, Option<TankInput>, Option<String>, Option<String>, Instant)>,
+    resp_rx: mpsc::UnboundedReceiver<BotReply>,
     inbox: Vec<TeamMessageObs>,
     pending_reply_say: Option<String>,
     pending_reply_thought: Option<String>,
@@ -378,6 +381,8 @@ impl AsyncServerBot {
     }
 }
 
+// At most one per seat; boxing the Laika state would only add an indirection.
+#[allow(clippy::large_enum_variant)]
 enum ServerBot {
     Laika(LaikaBot),
     Subprocess(AsyncServerBot),
@@ -2004,6 +2009,7 @@ impl Room {
         Ok(())
     }
 
+    #[allow(clippy::needless_range_loop)]
     fn prepare_tick_and_dispatch(&mut self) -> Option<(u64, [bool; MAX_TANKS])> {
         let active = self.active_match.as_mut()?;
         let tank_count = active.tank_count;
@@ -2163,6 +2169,7 @@ impl Room {
         }
     }
 
+    #[allow(clippy::needless_range_loop)]
     async fn collect_subprocess_bots_async(
         &mut self,
         current_tick: u64,
@@ -2204,7 +2211,7 @@ impl Room {
             let maybe_say = self.seats[slot].pending_say.take();
             if self.seats[slot].connected {
                 if let (Some(text), Some(team_id)) = (maybe_say, active.battle.team_of(slot)) {
-                    let cooldown_ok = active.last_say_tick[slot].map_or(true, |prev| {
+                    let cooldown_ok = active.last_say_tick[slot].is_none_or(|prev| {
                         pre_tick >= prev.saturating_add(tank_core::TEAM_MSG_COOLDOWN_TICKS)
                     });
                     if cooldown_ok {

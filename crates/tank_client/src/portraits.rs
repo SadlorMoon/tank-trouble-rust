@@ -140,7 +140,7 @@ fn picture_and_delays(bytes: &[u8]) -> (&[u8], Vec<u16>) {
 /// at most twice the stored size, so a shell that decodes at 2x still fits.
 fn split_frames(sheet: BitmapRgba, count: usize) -> Option<Vec<Arc<Sprite>>> {
     let count_u32 = u32::try_from(count).ok().filter(|&n| n >= 1)?;
-    if sheet.height % count_u32 != 0 {
+    if !sheet.height.is_multiple_of(count_u32) {
         return None;
     }
     let frame_h = sheet.height / count_u32;

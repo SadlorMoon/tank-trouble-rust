@@ -1136,6 +1136,7 @@ impl Battle {
         Ok(TickReport { tick, hits })
     }
 
+    #[allow(clippy::needless_range_loop)]
     fn advance_phase(&mut self, tank_destroyed: bool) -> Result<(), BattleError> {
         let custom_teams = self.custom_teams;
         let is_2v2 = custom_teams.is_none() && self.is_team_2v2();
@@ -2025,10 +2026,8 @@ mod tests {
                     original.set_remote_aim(3, Some(Point::new(260.0, 180.0)));
                 }
             }
-            if tick == 45 {
-                if original.tanks()[2].is_alive() {
-                    original.debug_set_weapon(2, WeaponKind::DeathRay);
-                }
+            if tick == 45 && original.tanks()[2].is_alive() {
+                original.debug_set_weapon(2, WeaponKind::DeathRay);
             }
             if tick == 65 {
                 if original.tanks()[0].is_alive() {

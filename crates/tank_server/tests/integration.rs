@@ -243,9 +243,9 @@ async fn two_clients_plus_laika_deterministic_checksum_sync() {
     while tick_a < 30 || tick_b < 30 {
         if tick_a <= tick_b && tick_a < 30 {
             let inp_a = encode_input_byte(TankInput {
-                forward: tick_a % 3 != 0,
+                forward: !tick_a.is_multiple_of(3),
                 backward: false,
-                left: tick_a % 5 == 0,
+                left: tick_a.is_multiple_of(5),
                 right: false,
                 fire: tick_a == 4 || tick_a == 12,
             });
@@ -281,10 +281,10 @@ async fn two_clients_plus_laika_deterministic_checksum_sync() {
             }
         } else {
             let inp_b = encode_input_byte(TankInput {
-                forward: tick_b % 2 == 0,
+                forward: tick_b.is_multiple_of(2),
                 backward: false,
                 left: false,
-                right: tick_b % 4 == 0,
+                right: tick_b.is_multiple_of(4),
                 fire: tick_b == 7,
             });
             client_b
@@ -541,7 +541,7 @@ async fn disconnect_and_reconnect_reclaims_exact_original_seat_and_syncs_state()
         Battle::from_state_bytes(&snap_bytes).expect("decode reconnect StateSnapshot");
     assert_eq!(battle_a_re.tick(), snap_tick);
     assert!(
-        snap_tick >= 25 && snap_tick <= 30,
+        (25..=30).contains(&snap_tick),
         "reconnect snapshot tick {snap_tick} should leave >= 20 ticks before tick 50"
     );
 
@@ -1276,9 +1276,9 @@ async fn api_bots_and_live_1v1_master4399_subprocess_bot_zero_desync() {
     while local_battle.tick() < 25 {
         let next_t = local_battle.tick() + 1;
         let inp = encode_input_byte(TankInput {
-            forward: next_t % 2 == 0,
+            forward: next_t.is_multiple_of(2),
             backward: false,
-            left: next_t % 5 == 0,
+            left: next_t.is_multiple_of(5),
             right: false,
             fire: next_t == 8,
         });

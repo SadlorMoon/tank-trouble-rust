@@ -481,11 +481,10 @@ fn toggle_equipment(
     for id in 0..players {
         if selected == Some(EquipmentKind::ElToro)
             && battle.tanks()[id].weapon() != WeaponKind::Bullet
+            && battle.debug_set_weapon(id, WeaponKind::Bullet)
         {
-            if battle.debug_set_weapon(id, WeaponKind::Bullet) {
-                changed = true;
-                record(SandboxCall::Weapon(id, WeaponKind::Bullet));
-            }
+            changed = true;
+            record(SandboxCall::Weapon(id, WeaponKind::Bullet));
         }
         if battle.set_equipment(id, selected) {
             record(SandboxCall::Equipment(id, selected));

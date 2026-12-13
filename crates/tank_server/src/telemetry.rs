@@ -67,11 +67,11 @@ pub(crate) fn save_recorded_replay(
         existing.sort_by(|a, b| a.0.cmp(&b.0));
         for (name, path) in existing {
             if name.to_ascii_lowercase().ends_with(&suffix) {
-                if fs::read(&path).map_or(false, |old| old == bytes) {
+                if fs::read(&path).is_ok_and(|old| old == bytes) {
                     return Ok(name);
                 }
-            } else if fs::metadata(&path).map_or(false, |m| m.len() == bytes.len() as u64)
-                && fs::read(&path).map_or(false, |old| old == bytes)
+            } else if fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64)
+                && fs::read(&path).is_ok_and(|old| old == bytes)
             {
                 return Ok(name);
             }
