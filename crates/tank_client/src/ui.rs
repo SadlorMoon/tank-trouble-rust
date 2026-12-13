@@ -2570,12 +2570,20 @@ impl ClientApp {
         self.refresh_hover();
 
         let rail = self.rail_geom(viewport);
-        // With player columns the kill feed hugs the maze's right edge instead of the rail.
-        let feed_right = if crate::render::layout::side_layout(viewport, self.active_snapshot()).is_some() {
-            crate::render::arena_css_edges(self.active_snapshot(), viewport).0 + 10.0
-        } else {
-            rail.panel_css.x
-        };
+        // With player columns the kill feed sits over the maze's top-right corner, so it
+        // makes way for tanks there and keeps only the two newest cards on a phone.
+        let (feed_right, feed_avoid, feed_max) =
+            if crate::render::layout::side_layout(viewport, self.active_snapshot()).is_some() {
+                let snapshot = self.active_snapshot();
+                let small = seat_feed::maze_css_rect(snapshot, viewport).h < 500.0;
+                (
+                    crate::render::arena_css_edges(snapshot, viewport).0 + 10.0,
+                    seat_feed::live_tank_css(snapshot, viewport),
+                    if small { 2 } else { crate::spectator_hud::MAX_KILL_FEED_ENTRIES },
+                )
+            } else {
+                (rail.panel_css.x, Vec::new(), crate::spectator_hud::MAX_KILL_FEED_ENTRIES)
+            };
         let counts = if self.replay_player.is_some() {
             self.render_replay_world(painter, viewport)
         } else if self.net_client.state() == NetConnState::InMatch {
@@ -2588,19 +2596,19 @@ impl ClientApp {
         if !self.menu_open {
             if self.replay_player.is_some() {
                 self.replay_hud
-                    .draw_kill_feed(painter, viewport, feed_right);
+                    .draw_kill_feed_over(painter, viewport, feed_right, &feed_avoid, feed_max);
                 if let Some(ref rp) = self.replay_player {
                     rp.draw_replay_bar(painter, viewport);
                 }
             } else if self.net_client.state() == NetConnState::InMatch {
                 self.draw_online_spawn_locator_tags(painter, viewport);
                 self.online_hud
-                    .draw_kill_feed(painter, viewport, feed_right);
+                    .draw_kill_feed_over(painter, viewport, feed_right, &feed_avoid, feed_max);
                 self.draw_online_top_status_bar(painter, viewport);
             } else {
                 self.draw_spawn_locator_tags(painter, viewport);
                 self.session
-                    .draw_kill_feed(painter, viewport, feed_right);
+                    .draw_kill_feed(painter, viewport, feed_right, &feed_avoid, feed_max);
                 if matches!(
                     self.net_client.state(),
                     NetConnState::Connecting | NetConnState::InLobby

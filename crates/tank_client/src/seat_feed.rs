@@ -161,6 +161,18 @@ pub fn maze_css_rect(snapshot: &RenderSnapshot, viewport: Viewport) -> CssRect {
     CssRect::new(x0, y0, x1 - x0, y1 - y0)
 }
 
+/// Centres of the live tanks in viewport CSS pixels, for overlays that make way for them.
+pub fn live_tank_css(snapshot: &RenderSnapshot, viewport: Viewport) -> Vec<(f32, f32)> {
+    let xf = css_xf(snapshot, viewport);
+    let origin = arena_origin(snapshot);
+    snapshot
+        .tanks()
+        .iter()
+        .filter(|t| t.alive)
+        .map(|t| xf.apply((t.pose.position.x + origin.x) as f32, (t.pose.position.y + origin.y) as f32))
+        .collect()
+}
+
 fn css_xf(snapshot: &RenderSnapshot, viewport: Viewport) -> Affine2d {
     let origin = arena_origin(snapshot);
     let inv = 1.0 / viewport.dpr.max(0.01);

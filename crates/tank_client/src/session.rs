@@ -1112,9 +1112,11 @@ impl GameSession {
         painter: &mut dyn Painter,
         viewport: Viewport,
         right_rail_left_css: f32,
+        tanks_css: &[(f32, f32)],
+        max_entries: usize,
     ) {
         self.spectator_hud
-            .draw_kill_feed(painter, viewport, right_rail_left_css);
+            .draw_kill_feed_over(painter, viewport, right_rail_left_css, tanks_css, max_entries);
     }
 
     fn resolve_slot_name(&self, id: usize) -> String {

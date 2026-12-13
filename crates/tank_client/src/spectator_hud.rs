@@ -26,6 +26,8 @@ pub const KILL_FEED_DURATION_MS: f64 = 3500.0;
 
 const KILL_FEED_SLIDE_IN_MS: f64 = 180.0;
 const KILL_FEED_FADE_OUT_MS: f64 = 650.0;
+/// How strongly a kill card shows while a live tank is under it (same as the team chat).
+const KILL_FEED_COVERED_ALPHA: f32 = 0.35;
 const MAX_THOUGHT_CHARS: usize = 26;
 
 const LABEL_MARGIN: f32 = 4.0;
@@ -509,6 +511,20 @@ impl SpectatorHud {
         viewport: Viewport,
         right_rail_left_css: f32,
     ) {
+        self.draw_kill_feed_over(painter, viewport, right_rail_left_css, &[], MAX_KILL_FEED_ENTRIES);
+    }
+
+    /// The same feed drawn over the battle: a card turns faint while a live tank
+    /// (`tanks_css`, centres in CSS pixels) is under it, and at most `max_entries`
+    /// newest cards are shown, so a small screen keeps more of the maze clear.
+    pub fn draw_kill_feed_over(
+        &self,
+        painter: &mut dyn Painter,
+        viewport: Viewport,
+        right_rail_left_css: f32,
+        tanks_css: &[(f32, f32)],
+        max_entries: usize,
+    ) {
         if self.kill_feed.is_empty() {
             return;
         }
@@ -535,7 +551,7 @@ impl SpectatorHud {
         // ever crosses into `right_rail_left_css`!
         painter.clip_rect(0.0, 0.0, limit_right_css + 0.5, viewport.css_height);
 
-        for entry in self.kill_feed.iter().rev().take(MAX_KILL_FEED_ENTRIES) {
+        for entry in self.kill_feed.iter().rev().take(max_entries.min(MAX_KILL_FEED_ENTRIES)) {
             let remaining_ms = KILL_FEED_DURATION_MS - entry.elapsed_ms;
             if remaining_ms <= 0.0 {
                 continue;
@@ -545,10 +561,7 @@ impl SpectatorHud {
             let out_t = (remaining_ms / KILL_FEED_FADE_OUT_MS).clamp(0.0, 1.0) as f32;
             let alpha_factor = ease_in.min(out_t);
 
-            let bg_alpha = (238.0 * alpha_factor).round().clamp(0.0, 245.0) as u8;
-            let border_alpha = (220.0 * alpha_factor).round().clamp(0.0, 235.0) as u8;
-            let ink_alpha = (252.0 * alpha_factor).round().clamp(0.0, 255.0) as u8;
-            if ink_alpha == 0 {
+            if (252.0 * alpha_factor).round() <= 0.0 {
                 continue;
             }
 
@@ -587,6 +600,15 @@ impl SpectatorHud {
 
             let slide_dx = (1.0 - ease_in) * 18.0 * ui_scale;
             let card_x = (limit_right_css - card_w + slide_dx).max(8.0);
+            let margin = 20.0 * ui_scale;
+            let covered = tanks_css.iter().any(|&(x, y)| {
+                x > card_x - margin && x < card_x + card_w + margin
+                    && y > cursor_y - margin && y < cursor_y + card_h + margin
+            });
+            let alpha_factor = if covered { alpha_factor * KILL_FEED_COVERED_ALPHA } else { alpha_factor };
+            let bg_alpha = (238.0 * alpha_factor).round().clamp(0.0, 245.0) as u8;
+            let border_alpha = (220.0 * alpha_factor).round().clamp(0.0, 235.0) as u8;
+            let ink_alpha = (252.0 * alpha_factor).round().clamp(0.0, 255.0) as u8;
 
             painter.fill_rounded_rect(
                 card_x,
@@ -1379,6 +1401,36 @@ mod tests {
         assert_eq!(m2.label(), "隐藏");
         assert_eq!(m2.short_label(), "名牌:隐藏");
         assert_eq!(m2.cycle(), LabelMode::FloatingTranslucent);
+    }
+
+    #[test]
+    fn kill_feed_over_the_maze_shows_fewer_cards_and_fades_where_a_tank_is() {
+        let battle = Battle::new_random_round(4, BattleSettings::default(), None, 42).unwrap();
+        let snap = battle.snapshot();
+        let names: Vec<String> = ["甲", "乙", "丙", "丁"].iter().map(|s| s.to_string()).collect();
+        let mut hud = SpectatorHud::new();
+        let kill = |owner, victim| SimEvent::Kill { owner, victim, weapon: KillWeapon::Bullet };
+        hud.observe_tick(None, &snap, &[kill(0, 1), kill(2, 3), kill(0, 2)], &names, false);
+        hud.advance_time_ms(400.0);
+        let vp = Viewport::compute(844.0, 390.0, 1.0, 3.0);
+        let cards = |p: &RecordingPainter| -> Vec<(f32, f32, f32, f32, u8)> {
+            p.rounded_rects.iter()
+                .filter(|r| (r.4.r, r.4.g, r.4.b) == (0xF9, 0xFA, 0xFC))
+                .map(|r| (r.0, r.1, r.2, r.3, r.4.a)).collect()
+        };
+
+        let mut painter = RecordingPainter::default();
+        hud.draw_kill_feed_over(&mut painter, vp, 700.0, &[], 2);
+        let clear = cards(&painter);
+        assert_eq!(clear.len(), 2, "a phone keeps the two newest cards");
+        assert_eq!(clear[0].4, clear[1].4);
+
+        let (x, y, w, h, _) = clear[0]; // a tank just above the top card
+        let mut painter = RecordingPainter::default();
+        hud.draw_kill_feed_over(&mut painter, vp, 700.0, &[(x + w / 2.0, y - h / 2.0)], 2);
+        let shaded = cards(&painter);
+        assert!(shaded[0].4 < clear[0].4 / 2, "the card over a tank turns faint");
+        assert_eq!(shaded[1].4, clear[1].4, "the other card stays as it was");
     }
 
     #[test]
