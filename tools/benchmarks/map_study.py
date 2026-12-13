@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Eight-player map pacing study (stdlib only).
+"""Map pacing study for 5～8 player games (stdlib only).
 
-Runs eight built-in Laika bots on several fixed maze sizes, for free-for-all and two
+Runs N built-in Laika bots (`--players`, default 8) on several fixed maze sizes, for free-for-all and two
 team formations, in classic and brawl crate modes, and prints the elimination pace:
-time to the first, fourth and sixth death, the length of the last-two phase, how
+time to the first death and until four and two tanks are left, the length of the
+last-two phase, how
 often someone picked up an item before the first death, and the share of self-kills.
 
 Laika is a stand-in for real players: compare sizes with it, then confirm the choice
@@ -24,7 +25,15 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 from _common import configure_utf8_stdio, repo_root, resolve_arena_cmd, work_dir  # noqa: E402
 
 SIZES = ["10x7", "13x9", "15x10", "16x10", "16x11", "18x10", "18x11", "18x12", "20x11"]
-FORMS = {"ffa": None, "2x4": "0,0,1,1,2,2,3,3", "4v4": "0,0,0,0,1,1,1,1"}
+def forms(players):
+    """Free-for-all, teams of two, and two halves."""
+    pairs = ",".join(str(i // 2) for i in range(players))
+    halves = ",".join("0" if i < players // 2 else "1" for i in range(players))
+    out = {"ffa": None}
+    if players % 2 == 0:
+        out[f"{players // 2}x2"] = pairs
+    out[f"{players // 2}v{players - players // 2}"] = halves
+    return out
 MODES = ["classic", "brawl"]
 
 
@@ -32,9 +41,9 @@ def med(xs):
     return round(st.median(xs), 1) if xs else None
 
 
-def study(arena, size, form, teams, mode, rounds, seed, max_ticks, tmp):
-    tel = Path(tmp) / f"ms_{size}_{form}_{mode}.json"
-    cmd = arena + ["--bot", "laika"] * 8 + [
+def study(arena, size, form, teams, mode, rounds, seed, max_ticks, tmp, players=8):
+    tel = Path(tmp) / f"ms_{players}_{size}_{form}_{mode}.json"
+    cmd = arena + ["--bot", "laika"] * players + [
         "--maze", size, "--rounds", str(rounds), "--max-ticks", str(max_ticks),
         "--spread-spawns", "--mode", mode, "--seed", str(seed), "--telemetry", str(tel),
     ]
@@ -51,12 +60,12 @@ def study(arena, size, form, teams, mode, rounds, seed, max_ticks, tmp):
         capped += end >= max_ticks
         if deaths:
             m["first"].append(deaths[0])
-        if len(deaths) >= 4:
-            m["four"].append(deaths[3])
-        if len(deaths) >= 6:
-            m["two"].append(deaths[5])
+        if players > 4 and len(deaths) >= players - 4:
+            m["four"].append(deaths[players - 5])
+        if len(deaths) >= players - 2:
+            m["two"].append(deaths[players - 3])
             if form == "ffa":
-                m["lasttwo"].append(end - deaths[5])
+                m["lasttwo"].append(end - deaths[players - 3])
         picks = [e["tick"] for e in r["events"] if e["kind"] == "pick"]
         picked_first += bool(deaths) and any(p < deaths[0] for p in picks)
         ks = [e for e in r["events"] if e["kind"] == "kill"]
@@ -64,7 +73,7 @@ def study(arena, size, form, teams, mode, rounds, seed, max_ticks, tmp):
         self_kills += sum(1 for e in ks if e.get("seat") == e.get("victim"))
     n = len(m["end"])
     return {
-        "size": size, "form": form, "mode": mode, "rounds": n,
+        "players": players, "size": size, "form": form, "mode": mode, "rounds": n,
         "end_med": med(m["end"]), "first_med": med(m["first"]), "four_med": med(m["four"]),
         "two_med": med(m["two"]), "lasttwo_med": med(m["lasttwo"]),
         "pick_before_first": round(picked_first / n, 2) if n else None,
@@ -81,13 +90,14 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=20261213)
     ap.add_argument("--max-ticks", type=int, default=7500)
     ap.add_argument("--sizes", default=",".join(SIZES))
+    ap.add_argument("--players", type=int, default=8, choices=range(5, 9))
     ap.add_argument("--out", help="write all rows as JSON here")
     args = ap.parse_args()
     arena = resolve_arena_cmd(args.arena, repo_root())
     rows = []
     with work_dir() as tmp:
-        for size, (form, teams), mode in itertools.product(args.sizes.split(","), FORMS.items(), MODES):
-            row = study(arena, size, form, teams, mode, args.rounds, args.seed, args.max_ticks, tmp)
+        for size, (form, teams), mode in itertools.product(args.sizes.split(","), forms(args.players).items(), MODES):
+            row = study(arena, size, form, teams, mode, args.rounds, args.seed, args.max_ticks, tmp, args.players)
             rows.append(row)
             print(json.dumps(row, ensure_ascii=False), flush=True)
     if args.out:
