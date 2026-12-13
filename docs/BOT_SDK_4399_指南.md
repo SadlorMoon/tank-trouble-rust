@@ -169,13 +169,14 @@ cargo build --release -p tank_arena --example starter_rust_bot
   - 未显式传入的对手 `trigger_latched` 状态、对手加特林内部计数器；
   - 依赖实局 RNG 的随机分支（加特林连射散角、破片/地雷引爆后的随机破片方向、坦克正撞墙面平滑侧滑的随机半步转向（角度见下方实测表））。
 - **导出 C-ABI 接口**：
-  - `sim_abi_version() -> u32`
+  - `sim_abi_version() -> u32`：当前为 2（2 新增 `sim_probe`，版本 1 的接口不变）
   - `sim_alloc(len)` / `sim_dealloc(ptr, len)` / `sim_out_ptr()` / `sim_out_len()`
   - `sim_rules_json() -> u32`：返回与 `tank_arena rules --json` 相同的权威规则 JSON
   - `sim_load_obs(ptr, len) -> u32`：从 `TickObservation` JSON 初始化当前推演世界
   - `sim_save_slot(slot: 0..16)` / `sim_restore_slot(slot: 0..16)`：按槽克隆当前状态并回滚，便于树搜索 / 分支推演
   - `sim_step(inputs_ptr, inputs_len)` / `sim_step_n(inputs_ptr, inputs_len, ticks)`：按每车 1 字节 5 键掩码（`F=1, B=2, L=4, R=8, Fire=16`）推演 1 帧或 N 帧并返回最新可见状态与命中列表
   - `sim_trace_bullet(x, y, vx, vy, owner, max_ticks)`：精确预测普通弹在当前迷宫与活车状态下的反弹路径与命中坦克
+  - `sim_probe(inputs_ptr, inputs_len, stride, ticks, watch) -> u32`：一次试多套按键计划，返回每套里坦克 `watch` 第几拍被击毁。从当前已载入的状态出发，**不改动当前状态和存档槽**。`inputs` 是若干套计划首尾相接，每套 `ticks` 行（1..=250），每行 `stride` 字节（每车 1 字节，同 `sim_step`；超出 `stride` 的车不按键）；一次最多 256 套。结果 `{"ok":true,"results":[{"hit_tick","hit_by","ticks","hits"}]}`：`hit_tick` 从 1 数，没被击毁为 `null`；`ticks` 是实际推演的拍数（被击毁后即停）；`hits` 列出途中每次击毁的 `tick`、`owner`、`victim`。`watch < 0` 时每套都跑满、只列击毁。两种封装都提供 `probe(plans, watch)`，`plans[i][t]` 是第 i 套第 t 拍的按键行。它只是把多次 `sim_step` 合成一次调用，推演规则和能看到的信息都没变，上面“刻意不建模”的边界照样存在。
 
 ---
 

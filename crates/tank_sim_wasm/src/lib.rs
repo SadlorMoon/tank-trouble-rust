@@ -25,6 +25,8 @@ use tank_core::{
 
 const MAX_SAVE_SLOTS: usize = 16;
 const MAX_STEP_N: u32 = 250;
+/// Upper bound on the plans one `sim_probe` call may try.
+const MAX_PROBE_PLANS: usize = 256;
 
 struct SimEngine {
     world: Option<SimWorld>,
@@ -798,9 +800,10 @@ fn serialize_world_state(world: &SimWorld, hits: &[tank_core::Hit]) -> Vec<u8> {
 // C-ABI WASM Exports
 // ============================================================================
 
+/// 2 adds `sim_probe`; everything from version 1 is unchanged.
 #[no_mangle]
 pub extern "C" fn sim_abi_version() -> u32 {
-    1
+    2
 }
 
 #[no_mangle]
@@ -932,6 +935,92 @@ pub unsafe extern "C" fn sim_step_n(inputs_ptr: *const u8, inputs_len: usize, ti
     })
 }
 
+#[derive(Serialize)]
+struct ProbeHitOut {
+    tick: u32,
+    owner: TankId,
+    victim: TankId,
+}
+
+#[derive(Serialize)]
+struct ProbePlanOut {
+    /// 1-based tick of the plan at which `watch` was destroyed, or `null`.
+    hit_tick: Option<u32>,
+    hit_by: Option<TankId>,
+    /// Ticks actually run (stops right after `watch` is destroyed).
+    ticks: u32,
+    hits: Vec<ProbeHitOut>,
+}
+
+#[derive(Serialize)]
+struct ProbeOut {
+    ok: bool,
+    results: Vec<ProbePlanOut>,
+}
+
+/// Tries several key plans from the loaded state and reports, for each, the first tick at
+/// which tank `watch` is destroyed. The active state and the save slots are left unchanged,
+/// so a bot can compare many plans in one call.
+///
+/// `inputs` holds the plans back to back: each plan is `ticks` rows, each row `stride` bytes
+/// (one packed 5-key byte per tank, as in `sim_step`; tanks past `stride` press nothing).
+/// `ticks` is `1..=250` and at most 256 plans fit in one call. Pass `watch < 0` to run every
+/// plan to the end and only list hits.
+#[no_mangle]
+pub unsafe extern "C" fn sim_probe(
+    inputs_ptr: *const u8,
+    inputs_len: usize,
+    stride: u32,
+    ticks: u32,
+    watch: i32,
+) -> u32 {
+    let inputs = read_slice(inputs_ptr, inputs_len);
+    with_sim(|s| {
+        let Some(world) = s.world.as_ref() else {
+            return s.write_error("no observation loaded; call sim_load_obs first");
+        };
+        if stride == 0 || !(1..=MAX_STEP_N).contains(&ticks) {
+            return s.write_error("stride must be >= 1 and ticks 1..=250");
+        }
+        let row = stride as usize;
+        let plan_len = row * ticks as usize;
+        if inputs.is_empty() || inputs.len() % plan_len != 0 {
+            return s.write_error("inputs length must be a whole number of plans (stride * ticks)");
+        }
+        let plans = inputs.len() / plan_len;
+        if plans > MAX_PROBE_PLANS {
+            return s.write_error("at most 256 plans per call");
+        }
+        let watch = (watch >= 0).then_some(watch as TankId);
+        let mut results = Vec::with_capacity(plans);
+        for plan in inputs.chunks_exact(plan_len) {
+            let mut probe = world.clone();
+            let mut out = ProbePlanOut { hit_tick: None, hit_by: None, ticks: 0, hits: Vec::new() };
+            for (i, keys) in plan.chunks_exact(row).enumerate() {
+                let hits = match probe.step_bytes(keys) {
+                    Ok(hits) => hits,
+                    Err(err) => return s.write_error(&err),
+                };
+                let tick = i as u32 + 1;
+                out.ticks = tick;
+                for h in &hits {
+                    out.hits.push(ProbeHitOut { tick, owner: h.owner, victim: h.victim });
+                    if out.hit_tick.is_none() && Some(h.victim) == watch {
+                        out.hit_tick = Some(tick);
+                        out.hit_by = Some(h.owner);
+                    }
+                }
+                if out.hit_tick.is_some() {
+                    break;
+                }
+            }
+            results.push(out);
+        }
+        let bytes = serde_json::to_vec(&ProbeOut { ok: true, results }).unwrap_or_default();
+        s.write_out(&bytes)
+    })
+}
+
 /// Writes the current active simulator visible state JSON into `out_buf`.
 #[no_mangle]
 pub extern "C" fn sim_state_json() -> u32 {
@@ -1052,7 +1141,7 @@ mod tests {
 
     #[test]
     fn sim_wasm_abi_loads_steps_branches_and_traces_bit_exact() {
-        assert_eq!(sim_abi_version(), 1);
+        assert_eq!(sim_abi_version(), 2);
         assert!(sim_rules_json() > 100);
         let rules = read_out_json();
         assert_eq!(rules["tick_hz"], 25);
@@ -1147,6 +1236,45 @@ mod tests {
         let tr = read_out_json();
         assert_eq!(tr["ok"], true);
         assert_eq!(tr["hit_tank"], 1);
+
+        // sim_probe: tank 1 fires down the corridor at tank 0 in plan A and holds fire in plan B.
+        const T: usize = 40;
+        let mut plans = Vec::new();
+        for fire in [true, false] {
+            for t in 0..T {
+                plans.extend_from_slice(&[0x00, if fire && t == 0 { 0x10 } else { 0x00 }]);
+            }
+        }
+        assert!(sim_state_json() > 0);
+        let before = read_out_json();
+        assert!(unsafe { sim_probe(plans.as_ptr(), plans.len(), 2, T as u32, 0) } > 0);
+        let probe = read_out_json();
+        assert_eq!(probe["ok"], true);
+        let res = probe["results"].as_array().unwrap();
+        assert_eq!(res.len(), 2);
+        let hit_tick = res[0]["hit_tick"].as_u64().expect("plan A hits tank 0") as u32;
+        assert_eq!(res[0]["hit_by"], 1);
+        assert_eq!(res[0]["ticks"], hit_tick);
+        assert!(res[1]["hit_tick"].is_null());
+        assert_eq!(res[1]["ticks"], T as u64);
+        // The probe leaves the active world alone.
+        assert!(sim_state_json() > 0);
+        assert_eq!(read_out_json(), before);
+        // Same answer as stepping by hand.
+        let mut manual = None;
+        for t in 0..T {
+            let keys = [0x00u8, if t == 0 { 0x10 } else { 0x00 }];
+            assert!(unsafe { sim_step(keys.as_ptr(), keys.len()) } > 0);
+            let step = read_out_json();
+            if step["hits"].as_array().unwrap().iter().any(|h| h["victim"] == 0) {
+                manual = Some(t as u32 + 1);
+                break;
+            }
+        }
+        assert_eq!(manual, Some(hit_tick));
+        // Malformed plans are rejected, not truncated.
+        assert_eq!(unsafe { sim_probe(plans.as_ptr(), plans.len() - 1, 2, T as u32, 0) }, 0);
+        assert_eq!(read_out_json()["ok"], false);
     }
 
     #[test]

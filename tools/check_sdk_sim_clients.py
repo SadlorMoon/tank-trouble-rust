@@ -1,7 +1,7 @@
 """Release gate, not part of the blind package: run from any cwd with a standalone SDK directory.
 
 Uses Node's built-in WebAssembly and Python wasmtime. Executes the guide examples exactly;
-compares all eight wrapper operations on shipped bytes and an engine-generated observation.
+compares all nine wrapper operations on shipped bytes and an engine-generated observation.
 """
 import argparse
 import json
@@ -37,6 +37,7 @@ s=SimClient("sdk/sim.wasm")
 raw=sys.stdin.buffer.read()
 out=[s.rules(), s.load_obs(raw), s.state(), s.save_slot(0), s.step([33,0]), s.step_n([8,0],3),
      s.restore_slot(0), s.state(), s.trace_bullet(192,156,0,-11.52,0,20), s.restore_slot(100)]
+out.append(s.probe([[[16,16]]*40, [[1,0]]*40, [[0,0]]*40], 0)); out.append(s.state())
 try: s.load_obs("{}")
 except ValueError: out.append(True)
 print(json.dumps(out))
@@ -46,6 +47,7 @@ const { SimClient }=require('./sdk/sim_client.js'), s=new SimClient();
 const raw=require('node:fs').readFileSync(0);
 const out=[s.rules(),s.load_obs(raw),s.state(),s.save_slot(0),s.step([33,0]),s.step_n([8,0],3),
            s.restore_slot(0),s.state(),s.trace_bullet(192,156,0,-11.52,0,20),s.restore_slot(100)];
+out.push(s.probe([Array(40).fill([16,16]), Array(40).fill([1,0]), Array(40).fill([0,0])], 0), s.state());
 try { s.load_obs('{}'); } catch { out.push(true); } console.log(JSON.stringify(out));
 """
     # Consume the bounds actually shipped in the guide, not arbitrary smoke slot numbers.
@@ -59,7 +61,10 @@ try { s.load_obs('{}'); } catch { out.push(true); } console.log(JSON.stringify(o
     assert right == reference, "observed scale hints changed canonical geometry"
     assert left == right and left[0] == json.loads((root / "docs/rules.json").read_bytes())
     assert left[3] is True and left[6] is True and left[2] == left[7]
-    assert left[9:] == [False, True] and left[4]["tick"] == left[2]["tick"] + 1
+    assert left[9] is False and left[12] is True and left[4]["tick"] == left[2]["tick"] + 1
+    # sim_probe: one result per plan, ticks stop at the hit, and the loaded state is untouched.
+    assert len(left[10]) == 3 and left[11] == left[7]
+    assert all(r["ticks"] == (r["hit_tick"] or 40) for r in left[10])
     assert left[5]["tick"] == left[4]["tick"] + 3
     # A single remaining live tick must freeze before the next attempted turn.
     late = json.loads(correct)
