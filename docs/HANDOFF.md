@@ -131,7 +131,7 @@
     cp target/wasm32-unknown-unknown/release/tank_sim_wasm.wasm sdk/sim.wasm
     sha256sum web/pkg/tank_web.js web/pkg/tank_web_bg.wasm sdk/sim.wasm
     ```
-  - 门禁（测试、两条 clippy）也以 1.97.0 为准：1.100.1 下测试照样全过，但 clippy 会报新增的 lint（最先是 `tank_net` 的 `chunks_exact`）。升级 Rust 版本另做一件事、先问用户，不在业务修复里顺带改，也不整批关 lint。
+  - 门禁（测试、两条 clippy）和发布都以 1.97.0 为准，**用户 12-14 决定不升级**（见 DECISIONS“工具链”）：1.100.1 下测试照样全过，但 clippy 会报新增的 lint（最先是 `tank_net` 的 `chunks_exact`）。要换版本另议、先问用户，不在业务修复里顺带改，也不整批关 lint。
 
 ### 3. 开发诊断入口与黑盒 SDK 打包
 
