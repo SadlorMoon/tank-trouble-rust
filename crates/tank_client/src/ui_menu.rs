@@ -44,6 +44,8 @@ pub(super) enum Icon {
     Replay,
     Gear,
     Fullscreen,
+    /// A phone lying on its side.
+    Rotate,
     Restart,
     Person,
     Robot,
@@ -286,6 +288,14 @@ impl ClientApp {
         v
     }
 
+    /// A touch screen held upright, or already turned sideways by the game.
+    pub(super) fn offer_phone_landscape(&self) -> bool {
+        self.coarse_pointer_device
+            && (self.native_landscape_active
+                || self.touch.force_landscape_active()
+                || self.last_viewport.css_width < self.last_viewport.css_height)
+    }
+
     /// Keyboard hints only help with a keyboard: a phone or tablet hides them.
     fn keys_shown(&self) -> bool {
         !self.coarse_pointer_device
@@ -340,8 +350,20 @@ impl ClientApp {
             let key = if self.keys_shown() { char::from(b'1' + i as u8) } else { ' ' };
             button_sub(v, tile(i), Some(UiHit::ModalTab(tab)), title, sub, Look::Tile(key), Some(icon));
         }
-        let full = if self.fullscreen_active { "退出全屏" } else { "全屏" };
-        button_sub(v, tile(5), Some(UiHit::SettingsFullscreen), full, self.key_hint("F11"), Look::Tile(' '), Some(Icon::Fullscreen));
+        if self.offer_phone_landscape() {
+            // Phones often keep the page upright and many refuse full screen, so the
+            // home screen offers the turn-sideways button instead (full screen stays
+            // in 设置 → 画面).
+            let (title, sub) = if self.native_landscape_active || self.touch.force_landscape_active() {
+                ("恢复竖屏", "转回原来的方向")
+            } else {
+                ("横屏", "手机没自动转过来时点这里")
+            };
+            button_sub(v, tile(5), Some(UiHit::SettingsLandscape), title, sub, Look::Tile(' '), Some(Icon::Rotate));
+        } else {
+            let full = if self.fullscreen_active { "退出全屏" } else { "全屏" };
+            button_sub(v, tile(5), Some(UiHit::SettingsFullscreen), full, self.key_hint("F11"), Look::Tile(' '), Some(Icon::Fullscreen));
+        }
     }
 
     fn mode_and_maze_rows(&self, v: &mut Vec<W>, y: f32, maze_locked: bool) {
@@ -617,14 +639,14 @@ impl ClientApp {
                 rows.push((Some(UiHit::SettingsToggleTouchPinned), "一直显示手机按钮", "关掉时，用键盘或鼠标会自动藏起来".into(), RowCtl::Switch(self.touch.pinned_visible())));
                 rows.push((Some(UiHit::SettingsOpenTouchEditor), "摆放手机按钮", "拖动摇杆和开火键到顺手的位置".into(), RowCtl::Action("打开")));
                 if self.coarse_pointer_device {
-                    rows.push((Some(UiHit::SettingsLandscape), "横屏", "竖着拿手机时，把画面转成横的".into(), RowCtl::Action(if self.native_landscape_active { "关闭" } else { "打开" })));
+                    rows.push((Some(UiHit::SettingsLandscape), "横屏", "手机没自动转过来时，把画面转成横的".into(), RowCtl::Action(if self.native_landscape_active { "关闭" } else { "打开" })));
                 }
             }
             1 => {
                 rows.push((Some(UiHit::SettingsToggleBulletTrails), "子弹轨迹", "子弹后面拖一条渐渐变淡的线，颜色和坦克一样".into(), RowCtl::Switch(self.session.bullet_trails())));
                 rows.push((Some(UiHit::SettingsCycleLabelMode), "头顶名牌", self.key_hint("按 L 也能切换").into(), RowCtl::Cycle(labels_plain(self.session.label_mode()).into())));
                 rows.push((Some(UiHit::SettingsCyclePacing), "画面帧数", "屏幕刷新快的可以选更高，更顺滑".into(), RowCtl::Cycle(pacing_plain(self.session.pacing()).into())));
-                rows.push((Some(UiHit::SettingsFullscreen), "全屏", self.key_hint("F11 也行").into(), RowCtl::Action(if self.fullscreen_active { "退出全屏" } else { "进入全屏" })));
+                rows.push((Some(UiHit::SettingsFullscreen), "全屏", if self.keys_shown() { "F11 也行".into() } else { "苹果手机和微信里的浏览器不让网页全屏".into() }, RowCtl::Action(if self.fullscreen_active { "退出全屏" } else { "进入全屏" })));
             }
             2 => {
                 rows.push((Some(UiHit::SettingsToggleMute), "音效", self.key_hint("按 U 也能开关").into(), RowCtl::Switch(!self.session.audio_muted())));
@@ -1094,6 +1116,17 @@ pub(super) fn draw_icon(painter: &mut dyn Painter, icon: Icon, cx: f32, cy: f32,
                     line,
                 );
             }
+        }
+        Icon::Rotate => {
+            painter.stroke_rounded_rect(cx - 10.0 * s, cy - 6.0 * s, 20.0 * s, 12.0 * s, 2.5 * s, c, line);
+            painter.fill_circle(cx + 7.0 * s, cy, 1.2 * s, c);
+            let pts: Vec<(f32, f32)> = (0..=8)
+                .map(|k| {
+                    let a = 3.6 + k as f32 * 0.22;
+                    (cx + 2.0 * s + a.cos() * 10.0 * s, cy + 2.0 * s + a.sin() * 10.0 * s)
+                })
+                .collect();
+            painter.stroke_polyline(&pts, false, c, StrokeStyle::round(1.6 * s));
         }
         Icon::Restart => {
             let pts: Vec<(f32, f32)> = (0..=12)

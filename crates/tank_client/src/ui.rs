@@ -5211,6 +5211,35 @@ mod tests {
     }
 
     #[test]
+    fn phone_held_upright_gets_the_landscape_button_on_the_home_screen() {
+        let mut app = ClientApp::new(4399, None);
+        let paint = |app: &mut ClientApp, w: f32, h: f32| {
+            let mut painter = TestPainter::new(w as u32, h as u32);
+            let _ = app.render_frame(&mut painter, Viewport::compute(w, h, 1.0, 1.0), None);
+            painter.texts
+        };
+        // A desktop keeps full screen on the home screen.
+        let texts = paint(&mut app, 1600.0, 900.0);
+        assert!(app.menu_rect_of(UiHit::SettingsFullscreen).is_some());
+        assert!(app.menu_rect_of(UiHit::SettingsLandscape).is_none());
+        assert!(texts.iter().any(|t| t == "全屏"));
+        // A phone held upright offers to turn the picture sideways instead.
+        app.set_coarse_pointer_device(true);
+        let texts = paint(&mut app, 390.0, 844.0);
+        assert!(app.menu_rect_of(UiHit::SettingsLandscape).is_some());
+        assert!(app.menu_rect_of(UiHit::SettingsFullscreen).is_none());
+        assert!(texts.iter().any(|t| t == "横屏"));
+        // Once the game has turned it, the same tile turns it back.
+        app.set_force_landscape_active(true);
+        let texts = paint(&mut app, 844.0, 390.0);
+        assert!(texts.iter().any(|t| t == "恢复竖屏"));
+        // A tablet already lying sideways keeps full screen.
+        app.set_force_landscape_active(false);
+        let _ = paint(&mut app, 1180.0, 820.0);
+        assert!(app.menu_rect_of(UiHit::SettingsFullscreen).is_some());
+    }
+
+    #[test]
     fn mobile_display_taps_commit_once_on_release_cancel_cleanly_and_work_rotated() {
         let mut app = ClientApp::new(4399, None);
         app.set_active_tab(MenuTab::Settings);

@@ -95,7 +95,7 @@ pub(super) fn toggle_fullscreen(state: &State) {
     };
     let enter = doc.fullscreen_element().is_none();
     if enter && !doc.fullscreen_enabled() {
-        message(state, "当前浏览器不支持全屏");
+        message(state, "这个浏览器不让网页全屏（苹果手机、微信里常见），可以点「横屏」");
         return;
     }
     let request = fullscreen(&doc, enter); // still inside the actual pointerup/keydown
@@ -107,7 +107,7 @@ pub(super) fn toggle_fullscreen(state: &State) {
                 return;
             }
         }
-        message(&state, "浏览器未允许切换全屏");
+        message(&state, "浏览器没有同意全屏，可以再点一次，或点「横屏」");
     });
 }
 
