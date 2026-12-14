@@ -1,0 +1,1014 @@
+{
+  "work": "C:\\Users\\USR\\blind04-dsh-20261214",
+  "run": "runs/main",
+  "training_id": "92b5ed7b3f814100a38e6d17a90de15c",
+  "track": "standard",
+  "full_count": 1,
+  "best": "v1",
+  "sdk_check": {
+    "present": true,
+    "same_as_codex_sums": true,
+    "checked_files": 19,
+    "missing": [],
+    "mismatches": [],
+    "ok": true
+  },
+  "versions": {
+    "v0": {
+      "id": "a18619a7c8af0c4f9716c61f379f36c43630dde6d05ce07bfc5c11e8992dedca",
+      "cmd": "node bot.js",
+      "file_count": 2,
+      "snapshot_exists": true,
+      "mismatches": [],
+      "ok": true
+    },
+    "v1": {
+      "id": "39969a38cd0758c102b37fcda661b7507cc94cb4e4fc7d8c6b769d9b908db166",
+      "cmd": "node bot.js",
+      "file_count": 9,
+      "snapshot_exists": true,
+      "mismatches": [],
+      "ok": true
+    }
+  },
+  "best_dir_check": {
+    "best_version": "v1",
+    "source": "bots/v1",
+    "source_exists": true,
+    "diffs": [],
+    "extra_files": [],
+    "exact_match": true
+  },
+  "totals": {
+    "training_id": "92b5ed7b3f814100a38e6d17a90de15c",
+    "track": "standard",
+    "full_count": 1,
+    "active": null,
+    "best": "v1",
+    "jobs": [
+      {
+        "id": "001-check",
+        "kind": "check",
+        "version": "trial1",
+        "number": null,
+        "began": 1797258763.4522119,
+        "model_usage": null,
+        "previous": null,
+        "ok": true,
+        "actual_launches": 1,
+        "seconds": 0.6719999999986612,
+        "reported_games": 1,
+        "unknown_interruption_seconds": 0,
+        "valid": 1,
+        "scheduled": 1,
+        "status": {
+          "normal": 1
+        },
+        "ended": 1797258764.1392477,
+        "first_normal": "v0"
+      },
+      {
+        "id": "002-full",
+        "kind": "full",
+        "version": "v1",
+        "number": 1,
+        "began": 1797262551.2117877,
+        "model_usage": null,
+        "previous": null,
+        "ok": true,
+        "actual_launches": 70,
+        "seconds": 66.76799999999639,
+        "reported_games": 70,
+        "unknown_interruption_seconds": 0,
+        "valid": 70,
+        "scheduled": 70,
+        "status": {
+          "normal": 70
+        },
+        "ended": 1797262618.4610279
+      },
+      {
+        "id": "003-best",
+        "kind": "best",
+        "version": "v1",
+        "number": null,
+        "began": 1797263444.624098,
+        "model_usage": null,
+        "previous": null,
+        "ok": true,
+        "actual_launches": 14,
+        "seconds": 12.578000000001339,
+        "reported_games": 14,
+        "unknown_interruption_seconds": 0,
+        "valid": 14,
+        "scheduled": 14,
+        "status": {
+          "normal": 14
+        },
+        "ended": 1797263457.2749634
+      },
+      {
+        "id": "004-coverage",
+        "kind": "coverage",
+        "version": "v1",
+        "number": null,
+        "began": 1797263459.9040484,
+        "model_usage": null,
+        "previous": null,
+        "ok": true,
+        "actual_launches": 36,
+        "seconds": 36.10899999999674,
+        "reported_games": 36,
+        "unknown_interruption_seconds": 0,
+        "valid": 36,
+        "scheduled": 36,
+        "status": {
+          "normal": 36
+        },
+        "ended": 1797263496.1758978
+      },
+      {
+        "id": "005-teams",
+        "kind": "teams",
+        "version": "v1",
+        "number": null,
+        "began": 1797263498.759701,
+        "model_usage": null,
+        "previous": null,
+        "ok": false,
+        "actual_launches": 40,
+        "seconds": 76.32500000001164,
+        "reported_games": 40,
+        "unknown_interruption_seconds": 0,
+        "valid": 40,
+        "scheduled": 40,
+        "status": {
+          "normal": 39,
+          "forfeit": 1
+        },
+        "ended": 1797263575.329536
+      },
+      {
+        "id": "006-teams",
+        "kind": "teams",
+        "version": "v1",
+        "number": null,
+        "began": 1797263585.1905553,
+        "model_usage": null,
+        "previous": null,
+        "ok": false,
+        "actual_launches": 40,
+        "seconds": 79.60699999998178,
+        "reported_games": 40,
+        "unknown_interruption_seconds": 0,
+        "valid": 40,
+        "scheduled": 40,
+        "status": {
+          "forfeit": 28,
+          "normal": 12
+        },
+        "ended": 1797263665.036343
+      },
+      {
+        "id": "007-teams",
+        "kind": "teams",
+        "version": "v1",
+        "number": null,
+        "began": 1797263686.914814,
+        "model_usage": null,
+        "previous": null,
+        "ok": false,
+        "actual_launches": 40,
+        "seconds": 76.5630000000092,
+        "reported_games": 40,
+        "unknown_interruption_seconds": 0,
+        "valid": 40,
+        "scheduled": 40,
+        "status": {
+          "normal": 39,
+          "forfeit": 1
+        },
+        "ended": 1797263763.7024677
+      },
+      {
+        "id": "008-teams",
+        "kind": "teams",
+        "version": "v1",
+        "number": null,
+        "began": 1797263771.6370192,
+        "model_usage": null,
+        "previous": null,
+        "ok": false,
+        "actual_launches": 40,
+        "seconds": 76.0630000000092,
+        "reported_games": 40,
+        "unknown_interruption_seconds": 0,
+        "valid": 40,
+        "scheduled": 40,
+        "status": {
+          "normal": 34,
+          "forfeit": 6
+        },
+        "ended": 1797263847.8298876
+      },
+      {
+        "id": "009-teams",
+        "kind": "teams",
+        "version": "v1",
+        "number": null,
+        "began": 1797263861.519815,
+        "model_usage": null,
+        "previous": null,
+        "ok": false,
+        "actual_launches": 40,
+        "seconds": 77.10700000000361,
+        "reported_games": 40,
+        "unknown_interruption_seconds": 0,
+        "valid": 40,
+        "scheduled": 40,
+        "status": {
+          "normal": 39,
+          "forfeit": 1
+        },
+        "ended": 1797263938.8299193
+      },
+      {
+        "id": "010-teams",
+        "kind": "teams",
+        "version": "v1",
+        "number": null,
+        "began": 1797263952.0303197,
+        "model_usage": null,
+        "previous": null,
+        "ok": false,
+        "actual_launches": 40,
+        "seconds": 76.88900000001013,
+        "reported_games": 40,
+        "unknown_interruption_seconds": 0,
+        "valid": 40,
+        "scheduled": 40,
+        "status": {
+          "normal": 37,
+          "forfeit": 3
+        },
+        "ended": 1797264029.1905234
+      },
+      {
+        "id": "011-teams",
+        "kind": "teams",
+        "version": "v1",
+        "number": null,
+        "began": 1797264029.5486445,
+        "model_usage": null,
+        "previous": null,
+        "ok": false,
+        "actual_launches": 40,
+        "seconds": 81.65500000001339,
+        "reported_games": 40,
+        "unknown_interruption_seconds": 0,
+        "valid": 40,
+        "scheduled": 40,
+        "status": {
+          "normal": 13,
+          "forfeit": 27
+        },
+        "ended": 1797264111.5569963
+      },
+      {
+        "id": "012-teams",
+        "kind": "teams",
+        "version": "v1",
+        "number": null,
+        "began": 1797264111.835947,
+        "model_usage": null,
+        "previous": null,
+        "ok": false,
+        "actual_launches": 40,
+        "seconds": 79.0789999999979,
+        "reported_games": 40,
+        "unknown_interruption_seconds": 0,
+        "valid": 40,
+        "scheduled": 40,
+        "status": {
+          "normal": 23,
+          "forfeit": 17
+        },
+        "ended": 1797264191.1206088
+      },
+      {
+        "id": "013-teams",
+        "kind": "teams",
+        "version": "v1",
+        "number": null,
+        "began": 1797264492.78059,
+        "model_usage": null,
+        "previous": null,
+        "ok": true,
+        "actual_launches": 40,
+        "seconds": 75.46899999999005,
+        "reported_games": 40,
+        "unknown_interruption_seconds": 0,
+        "valid": 40,
+        "scheduled": 40,
+        "status": {
+          "normal": 40
+        },
+        "ended": 1797264568.4183795
+      }
+    ],
+    "actual_launches": 481,
+    "reported_games": 481,
+    "scheduled": 481,
+    "valid": 481,
+    "seconds": 814.88400000002,
+    "unknown_interruption_seconds": 0
+  },
+  "counted_launches": 481,
+  "counted_normal": 397,
+  "counted_non_normal": 84,
+  "timeout_flag_violations": [],
+  "missing_replays_count": 0,
+  "missing_replays_sample": [],
+  "jobs": [
+    {
+      "id": "001-check",
+      "kind": "check",
+      "version": "trial1",
+      "status": {
+        "normal": 1
+      },
+      "launches": 1,
+      "normal_count": 1,
+      "statuses": {
+        "normal": 1
+      },
+      "summary_statuses": null,
+      "summary_groups": [
+        {
+          "group": "check",
+          "opponent": "laika",
+          "valid": 1,
+          "scheduled": 1,
+          "wins": 0,
+          "losses": 1,
+          "draws": 0,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 0.6719999999986612,
+          "median_first_death": null,
+          "missing_by_seat": null,
+          "unseen_items": null
+        }
+      ]
+    },
+    {
+      "id": "002-full",
+      "kind": "full",
+      "version": "v1",
+      "status": {
+        "normal": 70
+      },
+      "launches": 70,
+      "normal_count": 70,
+      "statuses": {
+        "normal": 70
+      },
+      "summary_statuses": null,
+      "summary_groups": [
+        {
+          "group": "1",
+          "opponent": "laika",
+          "valid": 14,
+          "scheduled": 14,
+          "wins": 14,
+          "losses": 0,
+          "draws": 0,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 13.095000000001164,
+          "median_first_death": null,
+          "missing_by_seat": null,
+          "unseen_items": null
+        },
+        {
+          "group": "2",
+          "opponent": "laika",
+          "valid": 14,
+          "scheduled": 14,
+          "wins": 10,
+          "losses": 2,
+          "draws": 2,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 13.873999999988882,
+          "median_first_death": null,
+          "missing_by_seat": null,
+          "unseen_items": null
+        },
+        {
+          "group": "3a",
+          "opponent": "laika",
+          "valid": 14,
+          "scheduled": 14,
+          "wins": 12,
+          "losses": 1,
+          "draws": 1,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 15.671999999998661,
+          "median_first_death": null,
+          "missing_by_seat": [
+            [
+              "frag",
+              "homing"
+            ],
+            [
+              "frag",
+              "homing"
+            ]
+          ],
+          "unseen_items": null
+        },
+        {
+          "group": "3b",
+          "opponent": "laika",
+          "valid": 14,
+          "scheduled": 14,
+          "wins": 7,
+          "losses": 6,
+          "draws": 1,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 11.408000000003085,
+          "median_first_death": null,
+          "missing_by_seat": [
+            [
+              "frag",
+              "homing"
+            ],
+            [
+              "frag",
+              "shield"
+            ]
+          ],
+          "unseen_items": null
+        },
+        {
+          "group": "4",
+          "opponent": "v0",
+          "valid": 14,
+          "scheduled": 14,
+          "wins": 11,
+          "losses": 1,
+          "draws": 2,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 12.719000000004598,
+          "median_first_death": null,
+          "missing_by_seat": null,
+          "unseen_items": null
+        }
+      ]
+    },
+    {
+      "id": "003-best",
+      "kind": "best",
+      "version": "v1",
+      "status": {
+        "normal": 14
+      },
+      "launches": 14,
+      "normal_count": 14,
+      "statuses": {
+        "normal": 14
+      },
+      "summary_statuses": null,
+      "summary_groups": [
+        {
+          "group": "v0",
+          "opponent": "v0",
+          "valid": 14,
+          "scheduled": 14,
+          "wins": 11,
+          "losses": 1,
+          "draws": 2,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 12.578000000001339,
+          "median_first_death": null,
+          "missing_by_seat": null,
+          "unseen_items": null
+        }
+      ]
+    },
+    {
+      "id": "004-coverage",
+      "kind": "coverage",
+      "version": "v1",
+      "status": {
+        "normal": 36
+      },
+      "launches": 36,
+      "normal_count": 36,
+      "statuses": {
+        "normal": 36
+      },
+      "summary_statuses": null,
+      "summary_groups": [
+        {
+          "group": "9a",
+          "opponent": "laika",
+          "valid": 18,
+          "scheduled": 18,
+          "wins": 11,
+          "losses": 6,
+          "draws": 1,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 17.499999999992724,
+          "median_first_death": null,
+          "missing_by_seat": [
+            [],
+            []
+          ],
+          "unseen_items": null
+        },
+        {
+          "group": "9b",
+          "opponent": "laika",
+          "valid": 18,
+          "scheduled": 18,
+          "wins": 13,
+          "losses": 5,
+          "draws": 0,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 18.609000000004016,
+          "median_first_death": null,
+          "missing_by_seat": [
+            [],
+            []
+          ],
+          "unseen_items": null
+        }
+      ]
+    },
+    {
+      "id": "005-teams",
+      "kind": "teams",
+      "version": "v1",
+      "status": {
+        "normal": 39,
+        "forfeit": 1
+      },
+      "launches": 40,
+      "normal_count": 39,
+      "statuses": {
+        "normal": 39,
+        "forfeit": 1
+      },
+      "summary_statuses": null,
+      "summary_groups": [
+        {
+          "group": "say_on",
+          "opponent": "laika",
+          "valid": 20,
+          "scheduled": 20,
+          "wins": 20,
+          "losses": 0,
+          "draws": 0,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 38.248999999981606,
+          "median_first_death": null,
+          "missing_by_seat": null,
+          "unseen_items": null
+        },
+        {
+          "group": "say_off",
+          "opponent": "laika",
+          "valid": 20,
+          "scheduled": 20,
+          "wins": 19,
+          "losses": 1,
+          "draws": 0,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 38.076000000030035,
+          "median_first_death": null,
+          "missing_by_seat": null,
+          "unseen_items": null
+        }
+      ]
+    },
+    {
+      "id": "006-teams",
+      "kind": "teams",
+      "version": "v1",
+      "status": {
+        "forfeit": 28,
+        "normal": 12
+      },
+      "launches": 40,
+      "normal_count": 12,
+      "statuses": {
+        "forfeit": 28,
+        "normal": 12
+      },
+      "summary_statuses": null,
+      "summary_groups": [
+        {
+          "group": "say_on",
+          "opponent": "laika",
+          "valid": 20,
+          "scheduled": 20,
+          "wins": 10,
+          "losses": 10,
+          "draws": 0,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 39.65399999998772,
+          "median_first_death": null,
+          "missing_by_seat": null,
+          "unseen_items": null
+        },
+        {
+          "group": "say_off",
+          "opponent": "laika",
+          "valid": 20,
+          "scheduled": 20,
+          "wins": 2,
+          "losses": 18,
+          "draws": 0,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 39.95299999999406,
+          "median_first_death": null,
+          "missing_by_seat": null,
+          "unseen_items": null
+        }
+      ]
+    },
+    {
+      "id": "007-teams",
+      "kind": "teams",
+      "version": "v1",
+      "status": {
+        "normal": 39,
+        "forfeit": 1
+      },
+      "launches": 40,
+      "normal_count": 39,
+      "statuses": {
+        "normal": 39,
+        "forfeit": 1
+      },
+      "summary_statuses": null,
+      "summary_groups": [
+        {
+          "group": "say_on",
+          "opponent": "laika",
+          "valid": 20,
+          "scheduled": 20,
+          "wins": 20,
+          "losses": 0,
+          "draws": 0,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 38.70400000000518,
+          "median_first_death": null,
+          "missing_by_seat": null,
+          "unseen_items": null
+        },
+        {
+          "group": "say_off",
+          "opponent": "laika",
+          "valid": 20,
+          "scheduled": 20,
+          "wins": 19,
+          "losses": 1,
+          "draws": 0,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 37.859000000004016,
+          "median_first_death": null,
+          "missing_by_seat": null,
+          "unseen_items": null
+        }
+      ]
+    },
+    {
+      "id": "008-teams",
+      "kind": "teams",
+      "version": "v1",
+      "status": {
+        "normal": 34,
+        "forfeit": 6
+      },
+      "launches": 40,
+      "normal_count": 34,
+      "statuses": {
+        "normal": 34,
+        "forfeit": 6
+      },
+      "summary_statuses": null,
+      "summary_groups": [
+        {
+          "group": "say_on",
+          "opponent": "laika",
+          "valid": 20,
+          "scheduled": 20,
+          "wins": 18,
+          "losses": 2,
+          "draws": 0,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 37.03199999999924,
+          "median_first_death": null,
+          "missing_by_seat": null,
+          "unseen_items": null
+        },
+        {
+          "group": "say_off",
+          "opponent": "laika",
+          "valid": 20,
+          "scheduled": 20,
+          "wins": 16,
+          "losses": 4,
+          "draws": 0,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 39.03100000000995,
+          "median_first_death": null,
+          "missing_by_seat": null,
+          "unseen_items": null
+        }
+      ]
+    },
+    {
+      "id": "009-teams",
+      "kind": "teams",
+      "version": "v1",
+      "status": {
+        "normal": 39,
+        "forfeit": 1
+      },
+      "launches": 40,
+      "normal_count": 39,
+      "statuses": {
+        "normal": 39,
+        "forfeit": 1
+      },
+      "summary_statuses": null,
+      "summary_groups": [
+        {
+          "group": "say_on",
+          "opponent": "laika",
+          "valid": 20,
+          "scheduled": 20,
+          "wins": 19,
+          "losses": 1,
+          "draws": 0,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 39.01400000001013,
+          "median_first_death": null,
+          "missing_by_seat": null,
+          "unseen_items": null
+        },
+        {
+          "group": "say_off",
+          "opponent": "laika",
+          "valid": 20,
+          "scheduled": 20,
+          "wins": 20,
+          "losses": 0,
+          "draws": 0,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 38.09299999999348,
+          "median_first_death": null,
+          "missing_by_seat": null,
+          "unseen_items": null
+        }
+      ]
+    },
+    {
+      "id": "010-teams",
+      "kind": "teams",
+      "version": "v1",
+      "status": {
+        "normal": 37,
+        "forfeit": 3
+      },
+      "launches": 40,
+      "normal_count": 37,
+      "statuses": {
+        "normal": 37,
+        "forfeit": 3
+      },
+      "summary_statuses": null,
+      "summary_groups": [
+        {
+          "group": "say_on",
+          "opponent": "laika",
+          "valid": 20,
+          "scheduled": 20,
+          "wins": 19,
+          "losses": 1,
+          "draws": 0,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 38.749000000003434,
+          "median_first_death": null,
+          "missing_by_seat": null,
+          "unseen_items": null
+        },
+        {
+          "group": "say_off",
+          "opponent": "laika",
+          "valid": 20,
+          "scheduled": 20,
+          "wins": 18,
+          "losses": 2,
+          "draws": 0,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 38.140000000006694,
+          "median_first_death": null,
+          "missing_by_seat": null,
+          "unseen_items": null
+        }
+      ]
+    },
+    {
+      "id": "011-teams",
+      "kind": "teams",
+      "version": "v1",
+      "status": {
+        "normal": 13,
+        "forfeit": 27
+      },
+      "launches": 40,
+      "normal_count": 13,
+      "statuses": {
+        "normal": 13,
+        "forfeit": 27
+      },
+      "summary_statuses": null,
+      "summary_groups": [
+        {
+          "group": "say_on",
+          "opponent": "laika",
+          "valid": 20,
+          "scheduled": 20,
+          "wins": 8,
+          "losses": 12,
+          "draws": 0,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 39.17200000000594,
+          "median_first_death": null,
+          "missing_by_seat": null,
+          "unseen_items": null
+        },
+        {
+          "group": "say_off",
+          "opponent": "laika",
+          "valid": 20,
+          "scheduled": 20,
+          "wins": 5,
+          "losses": 15,
+          "draws": 0,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 42.48300000000745,
+          "median_first_death": null,
+          "missing_by_seat": null,
+          "unseen_items": null
+        }
+      ]
+    },
+    {
+      "id": "012-teams",
+      "kind": "teams",
+      "version": "v1",
+      "status": {
+        "normal": 23,
+        "forfeit": 17
+      },
+      "launches": 40,
+      "normal_count": 23,
+      "statuses": {
+        "normal": 23,
+        "forfeit": 17
+      },
+      "summary_statuses": null,
+      "summary_groups": [
+        {
+          "group": "say_on",
+          "opponent": "laika",
+          "valid": 20,
+          "scheduled": 20,
+          "wins": 16,
+          "losses": 4,
+          "draws": 0,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 38.955000000001746,
+          "median_first_death": null,
+          "missing_by_seat": null,
+          "unseen_items": null
+        },
+        {
+          "group": "say_off",
+          "opponent": "laika",
+          "valid": 20,
+          "scheduled": 20,
+          "wins": 7,
+          "losses": 13,
+          "draws": 0,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 40.12399999999616,
+          "median_first_death": null,
+          "missing_by_seat": null,
+          "unseen_items": null
+        }
+      ]
+    },
+    {
+      "id": "013-teams",
+      "kind": "teams",
+      "version": "v1",
+      "status": {
+        "normal": 40
+      },
+      "launches": 40,
+      "normal_count": 40,
+      "statuses": {
+        "normal": 40
+      },
+      "summary_statuses": null,
+      "summary_groups": [
+        {
+          "group": "say_on",
+          "opponent": "laika",
+          "valid": 20,
+          "scheduled": 20,
+          "wins": 20,
+          "losses": 0,
+          "draws": 0,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 37.859999999993306,
+          "median_first_death": null,
+          "missing_by_seat": null,
+          "unseen_items": null
+        },
+        {
+          "group": "say_off",
+          "opponent": "laika",
+          "valid": 20,
+          "scheduled": 20,
+          "wins": 20,
+          "losses": 0,
+          "draws": 0,
+          "forward": null,
+          "reverse": null,
+          "statuses": null,
+          "seconds": 37.60899999999674,
+          "median_first_death": null,
+          "missing_by_seat": null,
+          "unseen_items": null
+        }
+      ]
+    }
+  ]
+}

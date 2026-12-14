@@ -1,14 +1,16 @@
 # 第四次盲测完整记录
 
+[返回第 4 次盲测总览与三方横向对比](../../第4次.md)
+
 2026-12-14 至 12-15，Windows x64。三个独立工作目录使用同一份 [黑盒 SDK e103ab7](https://github.com/SadlorMoon/tank-trouble-rust/tree/e103ab781e7e9f787ab4170583d8d828423f9101) 和同一份[初始提示词](Codex/prompt.txt)。本页只归档各自运行过程中留下的记录，没有另跑比赛。
 
-| 会话与冻结版本 | 完整评测轮数 | 账本启动次数 / 有效局 | 下载 |
+| 会话与冻结版本 | 完整评测轮数 | 账本启动 / 正常局 | 正式验收与下载 |
 |---|---:|---:|---|
-| Codex CLI · gpt-6.2-sol / ultra · 越墙 v4 | 4 | 386 / 385 | [报告](Codex/盲测报告.md) · [工作目录](Codex/workspace.zip) · [会话](Codex/conversation.zip) · [账本汇总](Codex/totals.json) |
-| DSH · DeepSeek-V4.1-Flash-1214 / max · Tide v1 | 1 | 481 / 481 | [报告](DSH/盲测报告.md) · [工作目录](DSH/workspace.zip) · [会话](DSH/conversation.zip) · [账本汇总](DSH/totals.json) |
-| OpenCode · Muse Ember 1.1 Free / max · EmberTank v3 | 3 | 316 / 315 | [报告](Ember/盲测报告.md) · [工作目录](Ember/workspace.zip) · [会话](Ember/conversation.zip) · [账本汇总](Ember/totals.json) |
+| Codex CLI · gpt-6.2-sol / ultra · 越墙 v4 | 4 | 386 / 385 | [验收页](../../第4次.md#codex--越墙-v4完整验收详情) · [报告](Codex/盲测报告.md) · [工作目录](Codex/workspace.zip) · [会话](Codex/conversation.zip) · [账本汇总](Codex/totals.json) |
+| DSH · DeepSeek-V4.1-Flash-1214 / max · Tide v1 | 1 | 481 / 397（另 84 局超时 forfeit） | [验收报告](../DSH.md) · [报告](DSH/盲测报告.md) · [工作目录](DSH/workspace.zip) · [会话](DSH/conversation.zip) · [账本汇总](DSH/totals.json) |
+| OpenCode · Muse Ember 1.1 Free / max · EmberTank v3 | 3 | 316 / 315（另 1 次中断） | [验收报告](../Ember.md) · [报告](Ember/盲测报告.md) · [工作目录](Ember/workspace.zip) · [会话](Ember/conversation.zip) · [账本汇总](Ember/totals.json) |
 
-表中次数取自各自的 totals.json。工作目录还保留账本之外的自主实验。DSH 的账本包括九组团队评测，Ember 有一次中断。不能用启动次数直接比较模型强弱。
+表中启动次数取自各自的 `totals.json`，正常局数取自逐局 `result.json` 核验。工作目录还保留账本之外的自主实验。DSH 的账本包括九组团队评测（其中 `005–012-teams` 累计 84 局超时 forfeit，`013-teams` 40/40 正常），Ember 在 `007-teams` 有一次中断续跑。不能用启动次数直接比较模型强弱。
 
 ## 怎样查看
 

@@ -1,0 +1,10 @@
+{
+  "name": "Tide",
+  "author": "USR",
+  "version": "1.0",
+  "color": "#3A7CA5",
+  "command": [
+    "node",
+    "bot.js"
+  ]
+}

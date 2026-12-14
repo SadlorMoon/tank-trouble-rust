@@ -1,0 +1,47 @@
+{
+  "cli": "dsh",
+  "provider": "deepseek-account",
+  "model": "deepseek-flash (DeepSeek-V4.1-Flash-1214)",
+  "reasoning_effort": "max",
+  "segments": [
+    {
+      "name": "initial",
+      "source": "cli/events.jsonl",
+      "started_local": "2026-12-14T22:26:24+08:00",
+      "ended_local": "2026-12-14T23:08:35+08:00",
+      "duration_seconds": 2531,
+      "status_events": 283,
+      "input_tokens": 268891,
+      "cache_read_tokens": 107944576,
+      "cache_write_tokens": 0,
+      "output_tokens": 425388,
+      "total_tokens": 108638855,
+      "ended_reason": "insufficient_balance"
+    },
+    {
+      "name": "resume",
+      "source": "cli/resume.jsonl",
+      "started_local": "2026-12-14T23:17:54+08:00",
+      "ended_local": "2026-12-15T00:11:38+08:00",
+      "duration_seconds": 3224,
+      "status_events": 333,
+      "input_tokens": 1090985,
+      "cache_read_tokens": 159560064,
+      "cache_write_tokens": 0,
+      "output_tokens": 354474,
+      "total_tokens": 161005523,
+      "ended_reason": "completed"
+    }
+  ],
+  "main_session_total": {
+    "active_duration_seconds": 5755,
+    "wall_span_seconds": 6314,
+    "status_events": 616,
+    "input_tokens": 1359876,
+    "cache_read_tokens": 267504640,
+    "total_input_tokens": 268864516,
+    "output_tokens": 779862,
+    "total_tokens": 269644378
+  },
+  "subagents_note": "10 个子会话原生记录不包含独立 token 用量字段，上表仅计主会话 CLI 状态事件。"
+}
