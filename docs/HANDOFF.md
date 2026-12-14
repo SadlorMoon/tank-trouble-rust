@@ -101,7 +101,7 @@
   cargo build --release -p tank_server -p tank_arena -p tank_desktop
   py -3 tools/e2e_smoke.py
   ```
-- **Linux / macOS（排除 Windows 专用 WebView2 壳 `tank_desktop`，共 9 个 crate；12-13 Linux 实测 436 个全过，通过数以当次命令输出为准）**：
+- **Linux / macOS（排除 Windows 专用 WebView2 壳 `tank_desktop`，共 9 个 crate；12-14 Linux 实测 437 个全过，通过数以当次命令输出为准）**：
   ```bash
   RUSTFLAGS="-D warnings" cargo test --workspace --exclude tank_desktop --all-targets --locked
   ```
