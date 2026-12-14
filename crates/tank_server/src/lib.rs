@@ -324,19 +324,9 @@ async fn send_disconnect(room_tx: &mpsc::Sender<RoomCommand>, client_id: u32) {
 
 async fn serve_connection(stream: TcpStream, peer_ip: IpAddr, state: Arc<ServerState>) {
     let _ = stream.set_nodelay(true);
-    let mut peek_buf = [0u8; 4096];
-    let peeked = match tokio::time::timeout(
-        Duration::from_secs(5),
-        http::peek_http_head(&stream, &mut peek_buf),
-    )
-    .await
-    {
-        Ok(Ok(n)) if n > 0 => n,
-        _ => return,
-    };
-
-    if !http::is_websocket_upgrade(&peek_buf[..peeked]) {
-        http::handle_http_connection(stream, state, peer_ip).await;
+    // Plain HTTP requests (page files, API) are answered on the same connection until it closes;
+    // a WebSocket upgrade, first or after some files, continues below.
+    if !http::serve_http_until_upgrade(&stream, &state, peer_ip).await {
         return;
     }
 

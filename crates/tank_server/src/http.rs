@@ -22,6 +22,10 @@ const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_POST_BODY_BYTES: usize = 8 * 1024;
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a kept-alive connection may sit idle before its next request (also sent as `Keep-Alive`).
+const HTTP_KEEP_ALIVE_IDLE: Duration = Duration::from_secs(5);
+/// Requests served on one connection before the server closes it.
+const HTTP_MAX_REQUESTS_PER_CONNECTION: u32 = 1000;
 
 const CACHE_NO_STORE: &str = "no-cache, no-store, must-revalidate";
 const CACHE_STATIC_1D: &str = "public, max-age=86400";
@@ -100,22 +104,124 @@ pub(crate) fn is_loopback_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Serve a single non-WebSocket HTTP/1.1 connection (`GET` / `HEAD` / `POST`) and close cleanly.
-pub(crate) async fn handle_http_connection(
-    stream: TcpStream,
-    state: Arc<ServerState>,
+/// Serve plain HTTP/1.1 requests (`GET` / `HEAD` / `POST`) on one connection, one after another,
+/// so a browser loading the page's hundred-odd files reuses a few connections instead of opening
+/// one per file. Returns `true` when the next request on the connection is a WebSocket upgrade,
+/// left unread for the WebSocket handshake; `false` once the connection is done.
+pub(crate) async fn serve_http_until_upgrade(
+    stream: &TcpStream,
+    state: &ServerState,
     peer_ip: IpAddr,
-) {
-    let raw_req = match timeout(HTTP_READ_TIMEOUT, read_http_request(&stream)).await {
-        Ok(Ok(bytes)) if !bytes.is_empty() => bytes,
-        _ => return,
-    };
-
+) -> bool {
     let Ok(local_addr) = stream.local_addr() else {
-        return;
+        return false;
     };
-    let response = build_http_response_at(&raw_req, &state, peer_ip, local_addr.port()).await;
-    let _ = timeout(HTTP_WRITE_TIMEOUT, write_response(&stream, &response)).await;
+    // One whole header block fits, so each request is read off the socket exactly.
+    let mut peek_buf = vec![0u8; MAX_HTTP_HEADER_BYTES];
+    let mut served = 0u32;
+    loop {
+        let wait = if served == 0 { HTTP_READ_TIMEOUT } else { HTTP_KEEP_ALIVE_IDLE };
+        let peeked = match timeout(wait, peek_http_head(stream, &mut peek_buf)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => return false,
+        };
+        if is_websocket_upgrade(&peek_buf[..peeked]) {
+            return true;
+        }
+        served += 1;
+        let may_keep_alive = served < HTTP_MAX_REQUESTS_PER_CONNECTION;
+        let head = &peek_buf[..peeked];
+        if !serve_one_request(stream, state, peer_ip, local_addr.port(), head, may_keep_alive).await {
+            return false;
+        }
+    }
+}
+
+/// Read one request whose header block is `head` (peeked, not yet read), answer it, and say
+/// whether the connection can carry another one.
+async fn serve_one_request(
+    stream: &TcpStream,
+    state: &ServerState,
+    peer_ip: IpAddr,
+    port: u16,
+    head: &[u8],
+    may_keep_alive: bool,
+) -> bool {
+    let Some(header_end) = find_header_terminator(head) else {
+        // Header block larger than the limit: answer whatever arrives, then close.
+        let raw_req = match timeout(HTTP_READ_TIMEOUT, read_http_request(stream)).await {
+            Ok(Ok(bytes)) if !bytes.is_empty() => bytes,
+            _ => return false,
+        };
+        let response = build_http_response_at(&raw_req, state, peer_ip, port).await;
+        let _ = timeout(HTTP_WRITE_TIMEOUT, write_response(stream, &response, false)).await;
+        return false;
+    };
+    let content_len = parse_content_length(&head[..header_end]);
+    // A body over the replay limit is read only one byte past it (the handler answers 413), and
+    // the rest is left on the socket, so that connection must not be reused.
+    let body_len = content_len.min(MAX_REPLAY_UPLOAD_BYTES + 1);
+    let mut raw_req = Vec::with_capacity(header_end + 4);
+    let total = header_end + 4 + body_len;
+    if !matches!(timeout(HTTP_READ_TIMEOUT, read_exactly(stream, &mut raw_req, total)).await, Ok(Ok(()))) {
+        return false;
+    }
+    let response = build_http_response_at(&raw_req, state, peer_ip, port).await;
+    let keep_alive = may_keep_alive
+        && body_len == content_len
+        && !matches!(response.status_code, 400 | 413 | 500..)
+        && wants_keep_alive(&raw_req[..header_end]);
+    let written = timeout(HTTP_WRITE_TIMEOUT, write_response(stream, &response, keep_alive)).await;
+    keep_alive && matches!(written, Ok(Ok(())))
+}
+
+/// HTTP/1.1 keeps a connection open unless the request says `Connection: close`; HTTP/1.0 and
+/// anything unparsable get one answer and a close. So does a body whose length is not one plain
+/// `Content-Length` (chunked, repeated or garbled), since its bytes could pass for the next request.
+fn wants_keep_alive(header_bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(header_bytes) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    if !lines.next().is_some_and(|line| line.trim_end().ends_with(" HTTP/1.1")) {
+        return false;
+    }
+    let mut lengths = 0;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding")
+            || (name.eq_ignore_ascii_case("connection")
+                && value.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("close")))
+        {
+            return false;
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            lengths += 1;
+            if lengths > 1 || value.trim().parse::<usize>().is_err() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Read until `buf` holds `total` bytes, never past them (the next request stays on the socket).
+async fn read_exactly(stream: &TcpStream, buf: &mut Vec<u8>, total: usize) -> io::Result<()> {
+    let mut chunk = [0u8; 4096];
+    while buf.len() < total {
+        let want = (total - buf.len()).min(chunk.len());
+        stream.readable().await?;
+        match stream.try_read(&mut chunk[..want]) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 struct HttpResponse {
@@ -228,7 +334,12 @@ fn parse_content_length(header_bytes: &[u8]) -> usize {
     0
 }
 
-async fn write_response(stream: &TcpStream, resp: &HttpResponse) -> io::Result<()> {
+async fn write_response(stream: &TcpStream, resp: &HttpResponse, keep_alive: bool) -> io::Result<()> {
+    let connection = if keep_alive {
+        format!("Keep-Alive: timeout={}\r\n", HTTP_KEEP_ALIVE_IDLE.as_secs())
+    } else {
+        "Connection: close\r\n".to_owned()
+    };
     let mut header = String::with_capacity(256);
     let _ = write!(
         header,
@@ -238,13 +349,14 @@ async fn write_response(stream: &TcpStream, resp: &HttpResponse) -> io::Result<(
          Cache-Control: {}\r\n\
          X-Content-Type-Options: nosniff\r\n\
          {}\
-         Connection: close\r\n\r\n",
+         {}\r\n",
         resp.status_code,
         resp.reason,
         resp.content_type,
         resp.body.len(),
         resp.cache_control,
         resp.extra_headers,
+        connection,
     );
     write_all(stream, header.as_bytes()).await?;
     if !resp.head_only && !resp.body.is_empty() {
@@ -1399,6 +1511,10 @@ mod tests {
         let mut stream = TcpStream::connect(addr).await.expect("connect test HTTP");
         let mut adjusted=req.to_vec();
         if let Some(end)=find_header_terminator(req).map(|n|n+4) { let head=String::from_utf8_lossy(&req[..end]).replace("Host: 127.0.0.1\r\n",&format!("Host: {}\r\n",addr)).replace("Host: localhost\r\n",&format!("Host: localhost:{}\r\n",addr.port())); adjusted=[head.as_bytes(),&req[end..]].concat(); }
+        // One request per connection here; read_to_end below needs the server to hang up.
+        if let Some(end) = find_header_terminator(&adjusted) {
+            adjusted.splice(end + 2..end + 2, b"Connection: close\r\n".iter().copied());
+        }
         stream.write_all(&adjusted).await.expect("write HTTP request");
         let mut raw_resp = Vec::new();
         stream
@@ -1415,6 +1531,106 @@ mod tests {
             .and_then(|s| s.parse::<u16>().ok())
             .expect("HTTP status code");
         (status_code, headers, body)
+    }
+
+    /// Read one response off a connection that stays open, by its `Content-Length`.
+    async fn read_one_response(stream: &mut TcpStream, with_body: bool) -> (String, Vec<u8>) {
+        let mut head = Vec::new();
+        while find_header_terminator(&head).is_none() {
+            let byte = stream.read_u8().await.expect("response head");
+            head.push(byte);
+        }
+        let head = String::from_utf8(head).expect("utf-8 head");
+        let len = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length: "))
+            .map_or(0, |v| v.trim().parse::<usize>().expect("length"));
+        let mut body = vec![0u8; if with_body { len } else { 0 }];
+        stream.read_exact(&mut body).await.expect("response body");
+        (head, body)
+    }
+
+    #[tokio::test]
+    async fn browser_connections_are_reused_until_close_and_can_upgrade_to_websocket() {
+        let root = std::env::temp_dir().join(format!(
+            "keepalive-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let web = root.join("web");
+        fs::create_dir_all(&web).unwrap();
+        fs::write(web.join("index.html"), "<p>hello</p>").unwrap();
+        fs::write(web.join("a.js"), "export const a = 1;").unwrap();
+        let srv = spawn_server(ServerConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            web_dir: Some(web),
+            ..ServerConfig::default()
+        })
+        .await
+        .unwrap();
+        let addr = srv.local_addr();
+        let get = |path: &str, extra: &str| format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{extra}\r\n");
+
+        // Several files, one after another and two sent back to back, all on one connection.
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        conn.write_all(get("/index.html", "").as_bytes()).await.unwrap();
+        let (head, body) = read_one_response(&mut conn, true).await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(head.contains("Keep-Alive: timeout=5\r\n") && !head.contains("Connection: close"), "{head}");
+        assert_eq!(body, b"<p>hello</p>");
+        let etag = head.lines().find_map(|l| l.strip_prefix("ETag: ")).unwrap().to_owned();
+        let pair = get("/a.js", "") + &format!("HEAD /index.html HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        conn.write_all(pair.as_bytes()).await.unwrap();
+        let (head, body) = read_one_response(&mut conn, true).await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(body, b"export const a = 1;");
+        let (head, _) = read_one_response(&mut conn, false).await;
+        assert!(head.starts_with("HTTP/1.1 200") && head.contains("Content-Length: 12\r\n"), "{head}");
+        conn.write_all(get("/index.html", &format!("If-None-Match: {etag}\r\n")).as_bytes()).await.unwrap();
+        let (head, body) = read_one_response(&mut conn, true).await;
+        assert!(head.starts_with("HTTP/1.1 304"), "{head}");
+        assert!(body.is_empty());
+
+        // `Connection: close` gets one more answer, then the server hangs up.
+        conn.write_all(get("/a.js", "Connection: close\r\n").as_bytes()).await.unwrap();
+        let (head, _) = read_one_response(&mut conn, true).await;
+        assert!(head.contains("Connection: close\r\n"), "{head}");
+        let mut rest = Vec::new();
+        conn.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty());
+
+        // HTTP/1.0 is answered once and closed.
+        let mut old = TcpStream::connect(addr).await.unwrap();
+        old.write_all(b"GET /a.js HTTP/1.0\r\n\r\n").await.unwrap();
+        let mut raw = Vec::new();
+        old.read_to_end(&mut raw).await.unwrap();
+        assert!(String::from_utf8_lossy(&raw).contains("Connection: close\r\n"));
+
+        // A WebSocket upgrade after a file on the same connection still reaches the game server.
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        conn.write_all(get("/index.html", "").as_bytes()).await.unwrap();
+        let (head, _) = read_one_response(&mut conn, true).await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let (ws, resp) = tokio_tungstenite::client_async(format!("ws://{addr}/ws"), conn)
+            .await
+            .expect("upgrade on a reused connection");
+        assert_eq!(resp.status().as_u16(), 101);
+        drop(ws);
+
+        srv.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_plain_http11_requests_keep_the_connection() {
+        assert!(wants_keep_alive(b"GET / HTTP/1.1\r\nHost: a"));
+        assert!(wants_keep_alive(b"POST /x HTTP/1.1\r\nContent-Length: 3"));
+        assert!(wants_keep_alive(b"GET / HTTP/1.1\r\nConnection: keep-alive"));
+        assert!(!wants_keep_alive(b"GET / HTTP/1.0\r\nConnection: keep-alive"));
+        assert!(!wants_keep_alive(b"GET / HTTP/1.1\r\nConnection: Keep-Alive, Close"));
+        assert!(!wants_keep_alive(b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked"));
+        assert!(!wants_keep_alive(b"POST /x HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 3"));
+        assert!(!wants_keep_alive(b"POST /x HTTP/1.1\r\nContent-Length: 3x"));
     }
 
     fn header_of<'a>(resp: &'a HttpResponse, name: &str) -> Option<&'a str> {

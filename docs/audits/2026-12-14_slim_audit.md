@@ -68,7 +68,7 @@
 
 ## 六、建议以后做的（这轮没做）
 
-1. **服务器保持连接（keep-alive）**：现在每个请求都 `Connection: close`，首次打开 113 个小文件要建 113 次连接。局域网无感；隔着外网时会多花时间（估算：浏览器同时开 6 条连接、往返 100 ms，约多 2 秒，没实测）。改动在 `http.rs` 的收发循环，中等工作量。
+1. ~~**服务器保持连接（keep-alive）**~~ **已做（同日，用户拍板“改掉”）**：原来每个请求都 `Connection: close`，首次打开 113 个文件要建约 114 次连接。现在一条连接连续答多个文件。实测：本机起一个中转，每次往返人为加 100 ms（模拟手机隔着外网），无头 Chromium 清空缓存连开 3 次，所有文件到齐从约 **4.6 秒降到 2.6 秒**，`load` 事件从约 0.43 秒到 0.33 秒，每次打开的连接数从约 114 条降到 6 条。对照组是同一份代码只把“每条连接最多答几个请求”改成 1。
 2. **音效 2.4 MB 是 WAV**：现在 gzip 后约 1.7 MB（实测 1,681,133 字节）。换成 OGG/MP3 估计能降到几百 KB（没实测），但会动原版素材的格式（苹果旧 Safari 不吃 OGG），要用户拍板。
 3. **ROADMAP 约 82 KB**：每个新会话都要读一遍，挪走已完成的小节能让接手更快。
 
@@ -91,6 +91,7 @@
 
 - Linux `RUSTFLAGS="-D warnings" cargo test --workspace --exclude tank_desktop --all-targets --locked`：440 项全过（上一轮记录 439；删了 1 个旧导出测试，加了压缩 / 304 测试）。
 - 两条 clippy（工作区、wasm 目标）0 条。
+- 加连接保持后：442 项全过（新增 2 项），工作区 clippy 0 条，`e2e_smoke.py`、`browser_smoke.cjs` 再跑通过。
 - `python3 tools/e2e_smoke.py` 全过；`node tools/browser_smoke.cjs` 通过（5 项）。
 - `render_png` 17 张图删前删后逐字节相同；`sdk/sim.wasm` 逐字节不变；wasm 里搜不到本机路径。
-- 没测：Windows（`build_wasm.cmd`、桌面壳）、真手机、真实外网延迟。
+- 没测：Windows（`build_wasm.cmd`、桌面壳）、真手机、真实外网（保持连接只在本机加延迟的中转上测过）。

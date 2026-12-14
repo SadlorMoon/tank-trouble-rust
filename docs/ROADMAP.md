@@ -100,7 +100,7 @@
 | T13 | SDK 训练、统计与交付 | 执行者 | **已完成**（`main@d6d7f1d`、`d7f3148`）。四组 70 局、两档、独立 2v2 和观战协议已验收。联合发布 `sdk-blackbox@1ed96d3`，T7 界面待做 |
 | T14 | 第十二次复查修复：立绘尺寸把关、云端浏览器冒烟工具、ROADMAP 瘦身、第 4 次提示词 | 小克 | **已完成**（`main@d89cf34`）。Linux `-D warnings` 437 项全过，两条 clippy 0 条，`e2e_smoke.py` 和 `browser_smoke.cjs` 通过，`web/pkg` 用 Rust 1.97.0 + wasm-bindgen 0.2.130 重编（`sdk/sim.wasm`、`tank_web.js` 逐字节不变）。没测：Windows、真机 |
 | T15 | 界面重做：游戏菜单（白底，对战中只留 `☰`）、子弹按坦克着色、可开关的子弹轨迹、对战与回放画面小修 | 小克 | **已完成**（见下方更新记录 12-14 条）。Linux `-D warnings` 439 项全过，两条 clippy 0 条，`e2e_smoke.py` 和 `browser_smoke.cjs` 通过；待 T6.12 真机一起看 |
-| T16 | 全仓瘦身：新版不用的旧文件挪进 `backup/`，删旧特效画法和新旧对比，wasm 去调试名字段，服务器加 ETag/304 和局域网 gzip | 小克 | **已完成**（[审计报告](./audits/2026-12-14_slim_audit.md)）。Linux `-D warnings` 440 项全过，两条 clippy 0 条，`e2e_smoke.py`、`browser_smoke.cjs` 通过，17 张自查图删前删后逐字节相同，`sdk/sim.wasm` 不变。没测：Windows（`build_wasm.cmd`、桌面壳）、真机、真实外网 |
+| T16 | 全仓瘦身：新版不用的旧文件挪进 `backup/`，删旧特效画法和新旧对比，wasm 去调试名字段，服务器加 ETag/304、局域网 gzip 和连接保持 | 小克 | **已完成**（[审计报告](./audits/2026-12-14_slim_audit.md)）。Linux `-D warnings` 440 项全过，两条 clippy 0 条，`e2e_smoke.py`、`browser_smoke.cjs` 通过，17 张自查图删前删后逐字节相同，`sdk/sim.wasm` 不变。没测：Windows（`build_wasm.cmd`、桌面壳）、真机、真实外网 |
 
 ### T1.0 盲测前准备（T12 / T13 已联合发布 sdk-blackbox@1ed96d3）
 
@@ -453,6 +453,7 @@ T6 的代码都做完了，剩下这些只有用户能做。原先散在 T6.4、
 - 2026-12-14 小克：按用户“全都由你改、直接推到 main”和“菜单平时只留透明按钮”“白底、少颜色”做 T15：新菜单（`ui_menu.rs`，首页 + 五个二级页，对战中只留 `☰`）、子弹按开火坦克着色、设置里的子弹轨迹开关（默认关）、名牌去掉 `[红]` 前缀、“余震”改“即将结束”、卡片上“余5”改“子弹 5”、回放左上角“回放中”和控制条用词；DECISIONS 加第 12、13 条，T6.12 加一组试玩项。字体仍用系统字体（DECISIONS 第 12 条写明原因）。
 - 2026-12-14 小克：用户问手机不自动横屏、不能全屏的设置在哪。原来“横屏”藏在设置 → 操作最后一行，现在手机竖着拿时首页第六格就是“横屏 / 恢复竖屏”；不能全屏时的提示改成说明原因并指向“横屏”。DECISIONS 第 12 条、T6.12 已同步。
 - 2026-12-14 小克：按用户“对整个 main 彻底瘦身”做 T16：`launchers/`、旧压测页、过时报告、特效包示例挪进 `backup/`（有说明）；删旧桌面特效画法和 `/?vfx=1` 新旧对比、旧压测页专用 JS 导出、服务器特效包目录；wasm 2.06→1.69 MB；服务器改为 ETag + 304、局域网和外网用 gzip；新增 `tools/build_wasm.sh`。DECISIONS 一、二节，HANDOFF，README，mods/README 同步，T6.12 加一组。顺带查了“土豆姐”提示词的说法，记在审计报告第七节。
+- 2026-12-14 小克：用户对审计建议第 1 条说“改掉”：服务器改为 HTTP/1.1 连接保持（一条连接连续答多个文件，空闲 5 秒关）。本机加 100 ms 往返延迟的中转实测，首次打开所有文件到齐约 4.6 → 2.6 秒，连接数约 114 → 6。新增 2 项测试（一条连接连续取文件后再升级 WebSocket；关掉复用时会失败），Linux `-D warnings` 442 项全过，clippy 0 条，`e2e_smoke.py`、`browser_smoke.cjs` 通过。审计报告第六节、DECISIONS、HANDOFF 已同步。没测：真实外网、Windows。
 ---
 
 ## 附录 A：第 4 次盲测提示词（sdk-blackbox@8b12620，2026-12-14 修订）
