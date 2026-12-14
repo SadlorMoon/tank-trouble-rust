@@ -4,7 +4,7 @@
 
 ## 一、已拍板的产品与技术决定
 
-> 2026-12-13 更新。T12 / T13 已合入 `main@f0a6479`（第 3 次盲测用 `sdk-blackbox@1ed96d3`）。之后按下一阶段开发计划做完 T7 的显示部分（左右卡片、立绘、队聊、想法气泡、按键、击杀播报、作者颜色、回放击杀标记），新黑盒包 `sdk-blackbox@8b12620` 用于第 4 次盲测。详见 [ROADMAP](./ROADMAP.md)。
+> 2026-12-13 更新。T12 / T13 已合入 `main@f0a6479`（第 3 次盲测用 `sdk-blackbox@1ed96d3`）。之后按下一阶段开发计划做完 T7 的显示部分（左右卡片、立绘、队聊、想法气泡、按键、击杀播报、作者颜色、回放击杀标记），新黑盒包 `sdk-blackbox@e103ab7`（12-14 从 `main@24d125c` 重发，规则不变）用于第 4 次盲测。详见 [ROADMAP](./ROADMAP.md)。
 
 - **核心定位**：纯正 4399 v4.0 坦克动荡复刻 + 公平可验证的 Bot SDK 竞技场。
 - **唯一前端**：纯 Rust 网页端（Rust 经 `web-sys` 直接调用浏览器 2D Canvas 绘制战斗画面、菜单、按钮与文字；除 `<canvas>` 外页面仅保留两个不可见原生 `<input>` 元素——一个透明锚定文本 `<input>`（`#tank-ime-input`）承接中文输入法合成与剪贴板粘贴，以及一个浏览器唤起本地 `.ttrep` 文件选择器所必需的隐藏 `<input type="file">`（`#tank-replay-file`）；点卡片选立绘时另由 Rust 临时建一个隐藏图片 `<input type="file">`；公开 `web/` 手写业务 JS 为零，`T6.7` 默认入口切换至 `web/index.html` 及旧版手写 JS / `tank_wasm` 清理已完成，全设备真机试玩留由用户把关）作为唯一渲染端，Windows 桌面端仅做轻量 WebView2 壳（`tank_desktop.exe`）。
