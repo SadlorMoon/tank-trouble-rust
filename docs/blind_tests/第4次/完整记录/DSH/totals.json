@@ -1,0 +1,284 @@
+{
+  "training_id": "92b5ed7b3f814100a38e6d17a90de15c",
+  "track": "standard",
+  "full_count": 1,
+  "active": null,
+  "best": "v1",
+  "jobs": [
+    {
+      "id": "001-check",
+      "kind": "check",
+      "version": "trial1",
+      "number": null,
+      "began": 1797258763.4522119,
+      "model_usage": null,
+      "previous": null,
+      "ok": true,
+      "actual_launches": 1,
+      "seconds": 0.6719999999986612,
+      "reported_games": 1,
+      "unknown_interruption_seconds": 0,
+      "valid": 1,
+      "scheduled": 1,
+      "status": {
+        "normal": 1
+      },
+      "ended": 1797258764.1392477,
+      "first_normal": "v0"
+    },
+    {
+      "id": "002-full",
+      "kind": "full",
+      "version": "v1",
+      "number": 1,
+      "began": 1797262551.2117877,
+      "model_usage": null,
+      "previous": null,
+      "ok": true,
+      "actual_launches": 70,
+      "seconds": 66.76799999999639,
+      "reported_games": 70,
+      "unknown_interruption_seconds": 0,
+      "valid": 70,
+      "scheduled": 70,
+      "status": {
+        "normal": 70
+      },
+      "ended": 1797262618.4610279
+    },
+    {
+      "id": "003-best",
+      "kind": "best",
+      "version": "v1",
+      "number": null,
+      "began": 1797263444.624098,
+      "model_usage": null,
+      "previous": null,
+      "ok": true,
+      "actual_launches": 14,
+      "seconds": 12.578000000001339,
+      "reported_games": 14,
+      "unknown_interruption_seconds": 0,
+      "valid": 14,
+      "scheduled": 14,
+      "status": {
+        "normal": 14
+      },
+      "ended": 1797263457.2749634
+    },
+    {
+      "id": "004-coverage",
+      "kind": "coverage",
+      "version": "v1",
+      "number": null,
+      "began": 1797263459.9040484,
+      "model_usage": null,
+      "previous": null,
+      "ok": true,
+      "actual_launches": 36,
+      "seconds": 36.10899999999674,
+      "reported_games": 36,
+      "unknown_interruption_seconds": 0,
+      "valid": 36,
+      "scheduled": 36,
+      "status": {
+        "normal": 36
+      },
+      "ended": 1797263496.1758978
+    },
+    {
+      "id": "005-teams",
+      "kind": "teams",
+      "version": "v1",
+      "number": null,
+      "began": 1797263498.759701,
+      "model_usage": null,
+      "previous": null,
+      "ok": false,
+      "actual_launches": 40,
+      "seconds": 76.32500000001164,
+      "reported_games": 40,
+      "unknown_interruption_seconds": 0,
+      "valid": 40,
+      "scheduled": 40,
+      "status": {
+        "normal": 39,
+        "forfeit": 1
+      },
+      "ended": 1797263575.329536
+    },
+    {
+      "id": "006-teams",
+      "kind": "teams",
+      "version": "v1",
+      "number": null,
+      "began": 1797263585.1905553,
+      "model_usage": null,
+      "previous": null,
+      "ok": false,
+      "actual_launches": 40,
+      "seconds": 79.60699999998178,
+      "reported_games": 40,
+      "unknown_interruption_seconds": 0,
+      "valid": 40,
+      "scheduled": 40,
+      "status": {
+        "forfeit": 28,
+        "normal": 12
+      },
+      "ended": 1797263665.036343
+    },
+    {
+      "id": "007-teams",
+      "kind": "teams",
+      "version": "v1",
+      "number": null,
+      "began": 1797263686.914814,
+      "model_usage": null,
+      "previous": null,
+      "ok": false,
+      "actual_launches": 40,
+      "seconds": 76.5630000000092,
+      "reported_games": 40,
+      "unknown_interruption_seconds": 0,
+      "valid": 40,
+      "scheduled": 40,
+      "status": {
+        "normal": 39,
+        "forfeit": 1
+      },
+      "ended": 1797263763.7024677
+    },
+    {
+      "id": "008-teams",
+      "kind": "teams",
+      "version": "v1",
+      "number": null,
+      "began": 1797263771.6370192,
+      "model_usage": null,
+      "previous": null,
+      "ok": false,
+      "actual_launches": 40,
+      "seconds": 76.0630000000092,
+      "reported_games": 40,
+      "unknown_interruption_seconds": 0,
+      "valid": 40,
+      "scheduled": 40,
+      "status": {
+        "normal": 34,
+        "forfeit": 6
+      },
+      "ended": 1797263847.8298876
+    },
+    {
+      "id": "009-teams",
+      "kind": "teams",
+      "version": "v1",
+      "number": null,
+      "began": 1797263861.519815,
+      "model_usage": null,
+      "previous": null,
+      "ok": false,
+      "actual_launches": 40,
+      "seconds": 77.10700000000361,
+      "reported_games": 40,
+      "unknown_interruption_seconds": 0,
+      "valid": 40,
+      "scheduled": 40,
+      "status": {
+        "normal": 39,
+        "forfeit": 1
+      },
+      "ended": 1797263938.8299193
+    },
+    {
+      "id": "010-teams",
+      "kind": "teams",
+      "version": "v1",
+      "number": null,
+      "began": 1797263952.0303197,
+      "model_usage": null,
+      "previous": null,
+      "ok": false,
+      "actual_launches": 40,
+      "seconds": 76.88900000001013,
+      "reported_games": 40,
+      "unknown_interruption_seconds": 0,
+      "valid": 40,
+      "scheduled": 40,
+      "status": {
+        "normal": 37,
+        "forfeit": 3
+      },
+      "ended": 1797264029.1905234
+    },
+    {
+      "id": "011-teams",
+      "kind": "teams",
+      "version": "v1",
+      "number": null,
+      "began": 1797264029.5486445,
+      "model_usage": null,
+      "previous": null,
+      "ok": false,
+      "actual_launches": 40,
+      "seconds": 81.65500000001339,
+      "reported_games": 40,
+      "unknown_interruption_seconds": 0,
+      "valid": 40,
+      "scheduled": 40,
+      "status": {
+        "normal": 13,
+        "forfeit": 27
+      },
+      "ended": 1797264111.5569963
+    },
+    {
+      "id": "012-teams",
+      "kind": "teams",
+      "version": "v1",
+      "number": null,
+      "began": 1797264111.835947,
+      "model_usage": null,
+      "previous": null,
+      "ok": false,
+      "actual_launches": 40,
+      "seconds": 79.0789999999979,
+      "reported_games": 40,
+      "unknown_interruption_seconds": 0,
+      "valid": 40,
+      "scheduled": 40,
+      "status": {
+        "normal": 23,
+        "forfeit": 17
+      },
+      "ended": 1797264191.1206088
+    },
+    {
+      "id": "013-teams",
+      "kind": "teams",
+      "version": "v1",
+      "number": null,
+      "began": 1797264492.78059,
+      "model_usage": null,
+      "previous": null,
+      "ok": true,
+      "actual_launches": 40,
+      "seconds": 75.46899999999005,
+      "reported_games": 40,
+      "unknown_interruption_seconds": 0,
+      "valid": 40,
+      "scheduled": 40,
+      "status": {
+        "normal": 40
+      },
+      "ended": 1797264568.4183795
+    }
+  ],
+  "actual_launches": 481,
+  "reported_games": 481,
+  "scheduled": 481,
+  "valid": 481,
+  "seconds": 814.88400000002,
+  "unknown_interruption_seconds": 0
+}
