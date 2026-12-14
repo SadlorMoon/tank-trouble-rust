@@ -1133,6 +1133,7 @@ pub struct Vfx {
     offset: Point,
     wall_grid: VfxWallGrid,
     disc_sprites: BTreeMap<u32, CachedDiscSprite>,
+    bullet_trails: crate::bullet_trails::BulletTrails,
 }
 
 impl Default for Vfx {
@@ -1168,7 +1169,14 @@ impl Vfx {
             offset: Point::new(0.0, 0.0),
             wall_grid: VfxWallGrid::default(),
             disc_sprites: BTreeMap::new(),
+            bullet_trails: crate::bullet_trails::BulletTrails::default(),
         }
+    }
+
+    /// Display-only bullet trails, followed on every snapshot even while hidden so that
+    /// turning them on shows them at once.
+    pub fn bullet_trails(&self) -> &crate::bullet_trails::BulletTrails {
+        &self.bullet_trails
     }
 
     pub const fn style(&self) -> DeathRayRenderStyle {
@@ -1250,6 +1258,7 @@ impl Vfx {
 
     pub fn update(&mut self, snapshot: &RenderSnapshot) {
         self.wall_grid.sync(snapshot);
+        self.bullet_trails.update(snapshot);
         if self
             .previous
             .as_ref()
@@ -4649,6 +4658,8 @@ mod tests {
                 max_bullets: 8,
                 seat_extras: None,
                 portraits: None,
+                bullet_trails: false,
+                replay: false,
             };
 
             let idle = TankInput::default();

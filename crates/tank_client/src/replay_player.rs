@@ -39,9 +39,10 @@ const COL_BORDER: u32 = 0xCBD5E1;
 const COL_RED_4399: u32 = 0xE61919;
 const COL_RED_HOVER: u32 = 0xDC2626;
 const COL_RED_TINT: u32 = 0xFFF1F2;
-const COL_BLUE_ACTION: u32 = 0x1A53FF;
-const COL_BLUE_HOVER: u32 = 0x1D4ED8;
-const COL_BLUE_TINT: u32 = 0xEFF6FF;
+// The main action and the progress line use the menu's black ink.
+const COL_BLUE_ACTION: u32 = 0x1F2329;
+const COL_BLUE_HOVER: u32 = 0x3A3F47;
+const COL_BLUE_TINT: u32 = 0xF3F4F6;
 const COL_ORANGE_LIVE: u32 = 0xEA580C;
 const COL_ORANGE_HOVER: u32 = 0xC2410C;
 const COL_ORANGE_TINT: u32 = 0xFFF7ED;
@@ -1181,7 +1182,7 @@ impl ReplayPlayer {
             let active_non_1x = self.speed != ReplaySpeed::X100;
             let colors = if active_non_1x {
                 (
-                    if hov { 0xDBEAFE } else { COL_BLUE_TINT },
+                    if hov { 0xE8EAED } else { COL_BLUE_TINT },
                     COL_BLUE_HOVER,
                     Some(COL_BLUE_ACTION),
                 )
@@ -1204,7 +1205,7 @@ impl ReplayPlayer {
             draw_bar_pill(
                 painter,
                 RECT_TAKEOVER,
-                "退回原片(Bksp)",
+                "回到录像 ⌫",
                 10.8,
                 (bg, COL_BAR_BG, None),
             );
@@ -1213,7 +1214,7 @@ impl ReplayPlayer {
             draw_bar_pill(
                 painter,
                 RECT_TAKEOVER,
-                "接管残局(G)",
+                "我来打 G",
                 11.2,
                 (bg, COL_BAR_BG, None),
             );
@@ -1415,7 +1416,7 @@ impl ReplayPlayer {
         let cy = RECT_SLOT.y + RECT_SLOT.h * 0.5;
         painter.fill_circle(RECT_SLOT.x + 10.0, cy, 3.6, Rgba::rgb(accent));
 
-        let slot_label = format!("槽:P{}", slot + 1);
+        let slot_label = format!("{} 号位", slot + 1);
         draw_fitted_text(
             painter,
             &slot_label,

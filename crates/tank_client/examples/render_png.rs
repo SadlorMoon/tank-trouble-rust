@@ -1899,6 +1899,8 @@ where
         max_bullets: 8,
         seat_extras: None,
         portraits: None,
+        bullet_trails: false,
+        replay: false,
     };
 
     let mut cur_tick = 0u32;

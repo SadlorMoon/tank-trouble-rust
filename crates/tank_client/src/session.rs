@@ -347,6 +347,8 @@ pub struct GameSession {
     audio_muted: bool,
     use_skin: bool,
     show_probes: bool,
+    /// Display-only fading line behind bullets (settings → 子弹轨迹). Off by default.
+    bullet_trails: bool,
     /// Side-card pictures for the local seats, set by the app.
     pub(crate) portraits: Vec<Option<crate::portraits::PortraitPicture>>,
     /// The same pictures as files, saved into this game's replays.
@@ -403,6 +405,7 @@ impl GameSession {
             audio_muted: false,
             use_skin: true,
             show_probes: false,
+            bullet_trails: false,
             portraits: Vec::new(),
             portrait_files: Vec::new(),
             menu_paused: false,
@@ -630,6 +633,14 @@ impl GameSession {
     pub fn toggle_show_probes(&mut self) -> bool {
         self.show_probes = !self.show_probes;
         self.show_probes
+    }
+
+    pub fn bullet_trails(&self) -> bool {
+        self.bullet_trails
+    }
+
+    pub fn set_bullet_trails(&mut self, on: bool) {
+        self.bullet_trails = on;
     }
 
     pub fn show_nameplates(&self) -> bool {
@@ -1075,6 +1086,8 @@ impl GameSession {
             max_bullets: self.setup.max_bullets,
             seat_extras: None,
             portraits: Some(&self.portraits),
+            bullet_trails: self.bullet_trails,
+            replay: false,
         };
         let counts = self.renderer.render_prepared(painter, camera, frame, &opts);
 

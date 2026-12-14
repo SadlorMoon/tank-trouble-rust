@@ -747,6 +747,8 @@ impl VfxShowcase {
             max_bullets: 8,
             seat_extras: None,
             portraits: None,
+            bullet_trails: false,
+            replay: false,
         };
 
         if self.split_compare {

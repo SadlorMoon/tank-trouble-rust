@@ -305,13 +305,11 @@ impl SpectatorHud {
             );
             let is_human = tank.id < 16 && (human_slot_mask & (1u16 << tank.id)) != 0;
             let base_name = resolve_tank_name(tank.id, count, player_names, is_laika_1v1);
-            let team_prefix = snapshot.team_of(tank.id).map_or("", explicit_team_prefix);
 
             let mut header = String::with_capacity(base_name.len() + 20);
             if is_human {
                 header.push('★');
             }
-            header.push_str(team_prefix);
             header.push_str(&base_name);
 
             if show_rich {
@@ -951,19 +949,6 @@ fn point_dist_sq_to_rect(px: f32, py: f32, rect: LabelRect) -> f32 {
     let dx = px - cx;
     let dy = py - cy;
     dx * dx + dy * dy
-}
-
-fn explicit_team_prefix(team_id: u8) -> &'static str {
-    match team_id % 8 {
-        0 => "[红]",
-        1 => "[蓝]",
-        2 => "[绿]",
-        3 => "[黄]",
-        4 => "[紫]",
-        5 => "[青]",
-        6 => "[粉]",
-        _ => "[碧]",
-    }
 }
 
 const fn weapon_cn_short(weapon: WeaponKind) -> &'static str {
@@ -1651,7 +1636,7 @@ mod tests {
         hud.set_thought(1, Some("贴墙反弹封路".to_string()));
         assert_eq!(hud.thought(1), Some("贴墙反弹封路"));
 
-        // 1. 6P FFA must NOT inject implicit 3v3 `[红]` / `[蓝]` prefixes, while showing `★`, weapon/shield, and thought.
+        // 1. 6P FFA shows `★`, weapon/shield, and thought, with no team prefix.
         let mut p1 = RecordingPainter::default();
         hud.draw_overhead_labels(
             &mut p1,
@@ -1668,7 +1653,8 @@ mod tests {
         assert!(p1.texts.iter().any(|t| t == "贴墙反弹封路"));
         assert!(!p1.texts.iter().any(|t| t.contains("[红]") || t.contains("[蓝]")));
 
-        // 2. Explicit custom teams `[0,0,0,1,1,1]` + `CompactNameOnly` renders `[红]`/`[蓝]` without weapon tag or thought.
+        // 2. Explicit custom teams `[0,0,0,1,1,1]` + `CompactNameOnly`: the plate's dot and the
+        //    tank already carry the team colour, so the name stays bare (no `[红]`/`[蓝]`).
         ffa6.set_custom_teams(&[0, 0, 0, 1, 1, 1]).unwrap();
         let snap_team6 = ffa6.snapshot();
         hud.cycle_label_mode();
@@ -1685,8 +1671,9 @@ mod tests {
             5,
             false,
         );
-        assert!(p2.texts.iter().any(|t| t == "★[红]一号"));
-        assert!(p2.texts.iter().any(|t| t == "[蓝]四号"));
+        assert!(p2.texts.iter().any(|t| t == "★一号"));
+        assert!(p2.texts.iter().any(|t| t == "四号"));
+        assert!(!p2.texts.iter().any(|t| t.contains("[红]") || t.contains("[蓝]")));
         assert!(!p2.texts.iter().any(|t| t == "贴墙反弹封路"));
 
         // 3. `Hidden` emits zero draw calls.

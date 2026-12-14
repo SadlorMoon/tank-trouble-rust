@@ -52,7 +52,7 @@
 | `tank_server` | `crates/tank_server/` | 联机房间与静态资源 HTTP/WebSocket 服务器（2～8 人自由编队、权威 25Hz 帧广播、真人短按开火边沿有界队列、非真人瞄准剥离、内置子进程 `ModBot` 队聊互通、仅限本机回环 + 同源 `Origin` 校验的 `/api/preferences` 与 `4 MiB` `/api/replays/save`）。 |
 | `tank_arena` | `crates/tank_arena/` | 无头 Bot 评测器与联机桥接 CLI：支持 `rules --json` 单源规则导出、多子进程 JSON-Lines 对战评测，以及 `tank_arena connect` 将任意本地 SDK Bot 无缝接入远程联机房间（`SeatRole::BotBridge`）。 |
 | `tank_sim_wasm` | `crates/tank_sim_wasm/` | 供外部 AI Bot 推演的零作弊 WebAssembly 物理模拟器源码（编译产出 `sdk/sim.wasm`，60 种子 `16,378` 帧 `unexplained = 0`）。 |
-| `tank_client` | `crates/tank_client/` | 纯 Rust 零浏览器/OS 依赖客户端内核：`Painter` 抽象、75+5 张原版贴图 19 色预乘染色（含 `Tank.swf #304` 五层经典侧视 HUD 坦克）、三键区 9 连点边沿队列、真人无限角速鼠标与移动端触屏虚拟摇杆（含 `ActiveAimSource` 混合输入仲裁与 `+90°` 软横屏逆映射）、120Hz 帧间插值与呈现相机屏震精确逆变换、原版 4 层遮挡特效系统、`/?vfx=1` 十舞台展台、31 音效状态机、4-Tab 浅色菜单（紧凑窗侧栏自动折叠防遮挡）、WebSocket 联机状态机（含 `to_state_bytes` 隐藏状态纠偏回放重锚）与 `O(T+A)` 百帧关键帧回放器（`G` 残局接管 / `Backspace` 退回）。 |
+| `tank_client` | `crates/tank_client/` | 纯 Rust 零浏览器/OS 依赖客户端内核：`Painter` 抽象、75+5 张原版贴图 19 色预乘染色（含 `Tank.swf #304` 五层经典侧视 HUD 坦克）、三键区 9 连点边沿队列、真人无限角速鼠标与移动端触屏虚拟摇杆（含 `ActiveAimSource` 混合输入仲裁与 `+90°` 软横屏逆映射）、120Hz 帧间插值与呈现相机屏震精确逆变换、原版 4 层遮挡特效系统、`/?vfx=1` 十舞台展台、31 音效状态机、白底游戏菜单（对战中只留右上角半透明 `☰`，点开才展开首页和五个二级页；`ui_menu.rs`）、子弹按开火坦克着色与可开关的子弹轨迹（`bullet_trails.rs`，默认关）、WebSocket 联机状态机（含 `to_state_bytes` 隐藏状态纠偏回放重锚）与 `O(T+A)` 百帧关键帧回放器（`G` 残局接管 / `Backspace` 退回）。 |
 | `tank_web` | `crates/tank_web/` | `wasm-bindgen` + `web-sys` 浏览器薄壳：真实 DPR 硬件加速 Canvas 2D 合批绘制、Web Audio `-10dB` 动态压缩混音与手势解锁、透明 `#tank-ime-input` 中文输入法与剪贴板、`sessionStorage` 重连令牌、`4 MiB` 会话回放环与逐条确认 `outbox` 可靠持久化、`/?bench=1` 压测入口。 |
 | `tank_desktop` | `crates/tank_desktop/` | Windows 轻量原生 WebView2 桌面壳（内嵌本地随机回环端口 `127.0.0.1:0` `tank_server` 与独立 WebView2 数据目录，支持 `--lan`）。 |
 
@@ -101,7 +101,7 @@
   cargo build --release -p tank_server -p tank_arena -p tank_desktop
   py -3 tools/e2e_smoke.py
   ```
-- **Linux / macOS（排除 Windows 专用 WebView2 壳 `tank_desktop`，共 9 个 crate；12-14 Linux 实测 437 个全过，通过数以当次命令输出为准）**：
+- **Linux / macOS（排除 Windows 专用 WebView2 壳 `tank_desktop`，共 9 个 crate；12-14 Linux 实测 439 个全过，通过数以当次命令输出为准）**：
   ```bash
   RUSTFLAGS="-D warnings" cargo test --workspace --exclude tank_desktop --all-targets --locked
   ```

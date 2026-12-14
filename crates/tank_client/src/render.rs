@@ -38,100 +38,98 @@ pub const WHITE: u32 = 0xFFFFFF;
 pub const MUTED: u32 = 0x555555;
 pub const PROBE: u32 = 0xAE4717;
 
-const BULLET_TEX_SIZE: u32 = 48;
-const BULLET_TEX_CENTER: f32 = 24.0;
-const BULLET_PIXELS_PER_UNIT: f32 = 7.0;
+const SHOT_TEX_SIZE: u32 = 40;
+const SHOT_TEX_CENTER: f32 = 20.0;
+const SHOT_TEX_RADIUS: f32 = 18.5;
+/// Sizes of the original round shots (`projectiles/{bullet,gatling,frag}.png` at 4 px a unit).
+const BULLET_RADIUS_UNITS: f64 = 2.5;
+const GATLING_RADIUS_UNITS: f64 = 1.25;
+const FRAG_BOMB_RADIUS_UNITS: f64 = 3.6;
 
 struct CachedBulletSprite {
     id: SpriteId,
     bitmap: BitmapRgba,
 }
 
-/// Pre-bakes an anti-aliased `48x48` straight-RGBA ordinary bullet sprite using 4×4 supersampling
-/// (`1.0 * unit = 7.0` px, center `(24.0, 24.0)`, >2.6px transparent border on all sides).
-fn bake_bullet_sprite(core_rgb: u32, highlight_alpha: u8) -> CachedBulletSprite {
-    let outer_r = 3.05 * BULLET_PIXELS_PER_UNIT;
-    let outer_r2 = outer_r * outer_r;
-    let core_r = 2.25 * BULLET_PIXELS_PER_UNIT;
-    let core_r2 = core_r * core_r;
-    let hi_cx = BULLET_TEX_CENTER - 0.65 * BULLET_PIXELS_PER_UNIT;
-    let hi_cy = BULLET_TEX_CENTER - 0.65 * BULLET_PIXELS_PER_UNIT;
-    let hi_r = 0.85 * BULLET_PIXELS_PER_UNIT;
-    let hi_r2 = hi_r * hi_r;
+/// The colour a tank's shots are drawn in: the tank's own body colour as drawn on screen.
+/// This is the single place to change when tanks get player-made skins with a main colour.
+pub fn shot_rgb(owner: usize, snapshot: &RenderSnapshot, laika: bool) -> u32 {
+    TankColors::player_for_snapshot(owner, snapshot, laika).body
+}
 
-    let blend_over = |dst: (f32, f32, f32, f32), rgb: u32, alpha_u8: u8| -> (f32, f32, f32, f32) {
-        let sa = f32::from(alpha_u8) / 255.0;
-        let sr = (f32::from(((rgb >> 16) & 0xFF) as u8) / 255.0) * sa;
-        let sg = (f32::from(((rgb >> 8) & 0xFF) as u8) / 255.0) * sa;
-        let sb = (f32::from((rgb & 0xFF) as u8) / 255.0) * sa;
-        let inv = 1.0 - sa;
+/// The rim around a round shot: the shot colour darkened most of the way to black.
+fn shot_rim_rgb(core: u32) -> u32 {
+    let ch = |shift: u32| ((((core >> shift) & 0xFF) as f32) * 0.28 + 8.0).min(255.0) as u32;
+    (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+/// Bakes an anti-aliased round shot: a flat disc in `core_rgb` with a dark rim
+/// (4×4 supersampling, straight RGBA, transparent outside the disc).
+fn bake_shot_sprite(core_rgb: u32) -> CachedBulletSprite {
+    let outer_r2 = SHOT_TEX_RADIUS * SHOT_TEX_RADIUS;
+    let core_r = SHOT_TEX_RADIUS * 0.70;
+    let core_r2 = core_r * core_r;
+    let rim = shot_rim_rgb(core_rgb);
+    let rgb = |c: u32| {
         (
-            sr + dst.0 * inv,
-            sg + dst.1 * inv,
-            sb + dst.2 * inv,
-            sa + dst.3 * inv,
+            ((c >> 16) & 0xFF) as f32,
+            ((c >> 8) & 0xFF) as f32,
+            (c & 0xFF) as f32,
         )
     };
-
-    let mut data = vec![0u8; (BULLET_TEX_SIZE as usize) * (BULLET_TEX_SIZE as usize) * 4];
-    for py in 0..BULLET_TEX_SIZE {
-        for px in 0..BULLET_TEX_SIZE {
-            // Fast bounding-box reject before 4×4 subsampling.
-            let dx_near = (px as f32 + 0.5 - BULLET_TEX_CENTER).abs() - 0.75;
-            let dy_near = (py as f32 + 0.5 - BULLET_TEX_CENTER).abs() - 0.75;
-            if dx_near > outer_r || dy_near > outer_r {
-                continue;
-            }
-            let mut acc = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    let (rr, rg, rb) = rgb(rim);
+    let (cr, cg, cb) = rgb(core_rgb);
+    let mut data = vec![0u8; (SHOT_TEX_SIZE as usize) * (SHOT_TEX_SIZE as usize) * 4];
+    for py in 0..SHOT_TEX_SIZE {
+        for px in 0..SHOT_TEX_SIZE {
+            let (mut a, mut r, mut g, mut b) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
             for sy in 0..4u32 {
-                let sample_y = py as f32 + (sy as f32 + 0.5) * 0.25;
-                let dy0 = sample_y - BULLET_TEX_CENTER;
-                let dyh = sample_y - hi_cy;
+                let dy = py as f32 + (sy as f32 + 0.5) * 0.25 - SHOT_TEX_CENTER;
                 for sx in 0..4u32 {
-                    let sample_x = px as f32 + (sx as f32 + 0.5) * 0.25;
-                    let dx0 = sample_x - BULLET_TEX_CENTER;
-                    let d2 = dx0 * dx0 + dy0 * dy0;
+                    let dx = px as f32 + (sx as f32 + 0.5) * 0.25 - SHOT_TEX_CENTER;
+                    let d2 = dx * dx + dy * dy;
                     if d2 > outer_r2 {
                         continue;
                     }
-                    let mut p = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
-                    p = blend_over(p, 0x1E232B, 245);
-                    if d2 <= core_r2 {
-                        p = blend_over(p, core_rgb, 255);
-                    }
-                    let dxh = sample_x - hi_cx;
-                    if dxh * dxh + dyh * dyh <= hi_r2 {
-                        p = blend_over(p, WHITE, highlight_alpha);
-                    }
-                    acc.0 += p.0;
-                    acc.1 += p.1;
-                    acc.2 += p.2;
-                    acc.3 += p.3;
+                    let (sr, sg, sb) = if d2 <= core_r2 { (cr, cg, cb) } else { (rr, rg, rb) };
+                    a += 1.0;
+                    r += sr;
+                    g += sg;
+                    b += sb;
                 }
             }
-            let avg_a = acc.3 * (1.0 / 16.0);
-            if avg_a > 1.0 / 512.0 {
-                let inv_a = 1.0 / avg_a;
-                let idx = ((py * BULLET_TEX_SIZE + px) as usize) * 4;
-                data[idx] = ((acc.0 * (1.0 / 16.0) * inv_a) * 255.0)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                data[idx + 1] = ((acc.1 * (1.0 / 16.0) * inv_a) * 255.0)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                data[idx + 2] = ((acc.2 * (1.0 / 16.0) * inv_a) * 255.0)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                data[idx + 3] = (avg_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            if a > 0.0 {
+                let idx = ((py * SHOT_TEX_SIZE + px) as usize) * 4;
+                data[idx] = (r / a).round() as u8;
+                data[idx + 1] = (g / a).round() as u8;
+                data[idx + 2] = (b / a).round() as u8;
+                data[idx + 3] = (a / 16.0 * 255.0).round() as u8;
             }
         }
     }
-
     CachedBulletSprite {
         id: next_vfx_sprite_id(),
-        bitmap: BitmapRgba::new(BULLET_TEX_SIZE, BULLET_TEX_SIZE, data)
-            .expect("valid 48x48 bullet bitmap"),
+        bitmap: BitmapRgba::new(SHOT_TEX_SIZE, SHOT_TEX_SIZE, data)
+            .expect("valid round shot bitmap"),
     }
+}
+
+/// Draws one round shot of `radius` (arena-local px) centred on `(x, y)`.
+fn draw_round_shot(
+    painter: &mut dyn Painter,
+    sprites: &mut std::collections::BTreeMap<u32, CachedBulletSprite>,
+    rgb: u32,
+    x: f32,
+    y: f32,
+    radius: f32,
+    alpha: f32,
+) {
+    let sprite = sprites.entry(rgb).or_insert_with(|| bake_shot_sprite(rgb));
+    if !painter.has_sprite(sprite.id) {
+        painter.register_sprite(sprite.id, &sprite.bitmap);
+    }
+    let half = radius * (SHOT_TEX_CENTER / SHOT_TEX_RADIUS);
+    painter.draw_sprite(sprite.id, x - half, y - half, half * 2.0, half * 2.0, alpha);
 }
 
 pub(crate) const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -248,6 +246,10 @@ pub struct RenderOptions<'a> {
     /// Pictures the players picked for their side cards, by seat. A seat without one
     /// shows its tank (or Laika) as before.
     pub portraits: Option<&'a [Option<crate::portraits::PortraitPicture>]>,
+    /// Display-only fading line behind ordinary bullets and gatling rounds. Off by default.
+    pub bullet_trails: bool,
+    /// Drawing a recorded match: the round header says "回放中" instead of "对战中".
+    pub replay: bool,
 }
 
 impl Default for RenderOptions<'static> {
@@ -262,6 +264,8 @@ impl Default for RenderOptions<'static> {
             max_bullets: 5,
             seat_extras: None,
             portraits: None,
+            bullet_trails: false,
+            replay: false,
         }
     }
 }
@@ -339,7 +343,7 @@ pub struct SceneRenderer {
     vfx: Vfx,
     hud: HudTracker,
     death_ray_style: DeathRayRenderStyle,
-    fallback_bullet_sprite: Option<CachedBulletSprite>,
+    shot_sprites: std::collections::BTreeMap<u32, CachedBulletSprite>,
     last_wall_sig: Option<WallHashCacheSig>,
     cached_wall_hash: u64,
     #[cfg(test)]
@@ -360,7 +364,7 @@ impl SceneRenderer {
             vfx: Vfx::new(),
             hud: HudTracker::new(),
             death_ray_style: DeathRayRenderStyle::default(),
-            fallback_bullet_sprite: None,
+            shot_sprites: std::collections::BTreeMap::new(),
             last_wall_sig: None,
             cached_wall_hash: 0,
             #[cfg(test)]
@@ -583,7 +587,7 @@ impl SceneRenderer {
                 world_xf,
                 &mut self.vfx,
                 death_ray_style,
-                &mut self.fallback_bullet_sprite,
+                &mut self.shot_sprites,
                 frame,
                 origin,
                 options,
@@ -936,7 +940,7 @@ fn draw_game_arena(
     world_xf: Affine2d,
     vfx: &mut Vfx,
     death_ray_style: DeathRayRenderStyle,
-    fallback_bullet_sprite: &mut Option<CachedBulletSprite>,
+    shot_sprites: &mut std::collections::BTreeMap<u32, CachedBulletSprite>,
     frame: RenderFrame<'_>,
     origin: Point,
     options: &RenderOptions<'_>,
@@ -951,45 +955,23 @@ fn draw_game_arena(
     vfx.draw_clouds(painter, frame, origin, CloudLayer::BelowTanks, laika);
     vfx.draw_toro_trails(painter, frame, origin, laika);
 
-    // 2. Ordinary Bullets & Special Projectiles (below owner tank barrel via `owner.swapDepths`)
+    // 2. Ordinary Bullets & Special Projectiles (below owner tank barrel via `owner.swapDepths`).
+    // Round shots (bullets, gatling rounds, frag bombs and their fragments) take the colour
+    // of the tank that fired them, with a thin dark rim so light colours stay visible.
+    if options.bullet_trails {
+        let colour = |owner: usize| shot_rgb(owner, snapshot, laika);
+        let to_local = |p: Point| {
+            let t = translated(p, origin);
+            (t.x as f32, t.y as f32)
+        };
+        vfx.bullet_trails().draw(painter, frame, unit, &colour, &to_local);
+    }
     if !snapshot.bullets().is_empty() {
-        if let Some(bullet_sp) = skin.and_then(|s| s.bullet.as_ref()) {
-            bullet_sp.ensure_registered(painter);
-            let u = unit as f32;
-            let off_x = bullet_sp.offset.0 * u;
-            let off_y = bullet_sp.offset.1 * u;
-            let dst_w = (bullet_sp.image.width as f32 / PIXELS_PER_UNIT) * u;
-            let dst_h = (bullet_sp.image.height as f32 / PIXELS_PER_UNIT) * u;
-            for (index, bullet) in snapshot.bullets().iter().enumerate() {
-                let p = translated(frame.bullet_position(index, bullet.position), origin);
-                painter.draw_sprite(
-                    bullet_sp.id,
-                    (p.x as f32) + off_x,
-                    (p.y as f32) + off_y,
-                    dst_w,
-                    dst_h,
-                    1.0,
-                );
-            }
-        } else {
-            let half = (BULLET_TEX_CENTER / BULLET_PIXELS_PER_UNIT) * (unit as f32);
-            let size = half * 2.0;
-            let sprite = fallback_bullet_sprite
-                .get_or_insert_with(|| bake_bullet_sprite(0x000000, 0));
-            if !painter.has_sprite(sprite.id) {
-                painter.register_sprite(sprite.id, &sprite.bitmap);
-            }
-            for (index, bullet) in snapshot.bullets().iter().enumerate() {
-                let p = translated(frame.bullet_position(index, bullet.position), origin);
-                painter.draw_sprite(
-                    sprite.id,
-                    (p.x as f32) - half,
-                    (p.y as f32) - half,
-                    size,
-                    size,
-                    1.0,
-                );
-            }
+        let radius = (BULLET_RADIUS_UNITS * unit) as f32;
+        for (index, bullet) in snapshot.bullets().iter().enumerate() {
+            let p = translated(frame.bullet_position(index, bullet.position), origin);
+            let rgb = shot_rgb(bullet.owner, snapshot, laika);
+            draw_round_shot(painter, shot_sprites, rgb, p.x as f32, p.y as f32, radius, 1.0);
         }
     }
 
@@ -998,7 +980,11 @@ fn draw_game_arena(
         let center = translated(projectile.position, origin);
         let team_rgb = TankColors::player_for_snapshot(projectile.owner, snapshot, laika).turret;
 
-        if let Some(sprite) = skin.and_then(|skin| {
+        let round_shot = matches!(
+            projectile.kind,
+            ProjectileKind::FragBomb | ProjectileKind::Fragment | ProjectileKind::Gatling
+        );
+        if let Some(sprite) = skin.filter(|_| !round_shot).and_then(|skin| {
             skin.projectile(
                 projectile.kind,
                 Team::player_for_snapshot(projectile.owner, snapshot, laika),
@@ -1026,13 +1012,10 @@ fn draw_game_arena(
         };
         match projectile.kind {
             ProjectileKind::FragBomb => {
-                // `TankTroublev40 #217`: solid `#000000` shape `#211` at `2.82x` scale (no glossy white dot).
-                painter.fill_circle(
-                    center.x as f32,
-                    center.y as f32,
-                    (3.5 * unit) as f32,
-                    Rgba::BLACK,
-                );
+                // `TankTroublev40 #217`: shape `#211` at `2.82x` scale, in the firing tank's colour.
+                let rgb = shot_rgb(projectile.owner, snapshot, laika);
+                let r = (FRAG_BOMB_RADIUS_UNITS * unit) as f32;
+                draw_round_shot(painter, shot_sprites, rgb, center.x as f32, center.y as f32, r, 1.0);
             }
             ProjectileKind::Fragment => {
                 // `TankTroublev40 #219`: solid `#000000` shape `#218` at `170u%` scale.
@@ -1046,20 +1029,17 @@ fn draw_game_arena(
                             t((0.5, 2.65)),
                             t((-1.45, 0.95)),
                         ],
-                        0x000000,
+                        shot_rgb(projectile.owner, snapshot, laika),
                         alpha,
-                        0.0,
+                        (0.45 * unit) as f32,
                     );
                 }
             }
             ProjectileKind::Gatling => {
-                // `TankTroublev40 #221`: solid `#000000` shape `#211` at `1.0x` scale.
-                painter.fill_circle(
-                    center.x as f32,
-                    center.y as f32,
-                    (1.25 * unit) as f32,
-                    Rgba::BLACK,
-                );
+                // `TankTroublev40 #221`: shape `#211` at `1.0x` scale, in the firing tank's colour.
+                let rgb = shot_rgb(projectile.owner, snapshot, laika);
+                let r = (GATLING_RADIUS_UNITS * unit) as f32;
+                draw_round_shot(painter, shot_sprites, rgb, center.x as f32, center.y as f32, r, 1.0);
             }
             ProjectileKind::RcMissile => {
                 draw_silhouette(
@@ -1829,7 +1809,7 @@ mod tests {
     }
 
     #[test]
-    fn eight_player_nameplates_cache_once_and_ordinary_bullets_render_via_48x48_sprites() {
+    fn eight_player_nameplates_cache_once_and_ordinary_bullets_render_via_owner_coloured_sprites() {
         let vp = Viewport::from_backing_pixels(1384, 960);
         let options = BattleSettings::default().with_crates(Default::default());
         let maze_opts = MazeOptions {
@@ -1888,15 +1868,15 @@ mod tests {
             );
         }
 
-        // Verify pre-baked 48x48 bullet sprites were registered and drawn via `draw_sprite`.
+        // Verify pre-baked owner-coloured bullet sprites were registered and drawn via `draw_sprite`.
         let bullet_sprite_ids: Vec<SpriteId> = painter
             .sprites
             .iter()
-            .filter_map(|(&id, &dims)| (dims == (48, 48)).then_some(id))
+            .filter_map(|(&id, &dims)| (dims == (SHOT_TEX_SIZE, SHOT_TEX_SIZE)).then_some(id))
             .collect();
         assert!(
             !bullet_sprite_ids.is_empty(),
-            "ordinary bullets must register 48x48 pre-baked sprites"
+            "ordinary bullets must register pre-baked owner-coloured sprites"
         );
         let bullet_sprite_draws_f1 = painter
             .sprite_draw_ids
@@ -1926,12 +1906,15 @@ mod tests {
             }
         }
 
-        // Sanity-check straight-RGBA transparent border and opaque core on `bake_bullet_sprite`.
-        let sample = bake_bullet_sprite(0xE61919, 165);
-        assert_eq!((sample.bitmap.width, sample.bitmap.height), (48, 48));
+        // A round shot is transparent outside, opaque in its own colour at the centre,
+        // with a darker rim.
+        let sample = bake_shot_sprite(0xE61919);
+        assert_eq!((sample.bitmap.width, sample.bitmap.height), (40, 40));
         assert_eq!(&sample.bitmap.data[0..4], &[0, 0, 0, 0]);
-        let center_px = ((24 * 48 + 24) * 4) as usize;
-        assert_eq!(sample.bitmap.data[center_px + 3], 255);
+        let center_px = ((20 * 40 + 20) * 4) as usize;
+        assert_eq!(&sample.bitmap.data[center_px..center_px + 4], &[0xE6, 0x19, 0x19, 255]);
+        let rim_px = ((20 * 40 + 37) * 4) as usize;
+        assert!(sample.bitmap.data[rim_px] < 0x60 && sample.bitmap.data[rim_px + 3] > 200);
     }
 
     #[test]
@@ -1979,7 +1962,7 @@ mod tests {
             0x262626,
             "online 1v1 ServerLaika (laika_status=None, laika_1v1_appearance=true) must use dark-gray chassis palette"
         );
-        assert!(renderer.fallback_bullet_sprite.is_some());
+        assert!(!renderer.shot_sprites.is_empty());
 
         // Advancing to tick 2 updates `last_wall_sig` (tick 1 -> 2) and recomputes wall hash once while keeping floor & wall layers cached.
         battle.step(&[TankInput::default(); 2]).unwrap();

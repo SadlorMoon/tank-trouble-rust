@@ -176,9 +176,13 @@ impl PlayBootConfig {
             } else if key.eq_ignore_ascii_case("autostart") {
                 cfg.autostart = parse_bool_param(v_trim);
             } else if key.eq_ignore_ascii_case("tab") {
-                if v_trim.eq_ignore_ascii_case("online") || v_trim.eq_ignore_ascii_case("multi") {
+                if v_trim.eq_ignore_ascii_case("online") {
                     cfg.tab_online = true;
+                    cfg.explicit_tab = Some(MenuTab::Online);
+                } else if v_trim.eq_ignore_ascii_case("multi") {
                     cfg.explicit_tab = Some(MenuTab::Multi);
+                } else if v_trim.eq_ignore_ascii_case("home") {
+                    cfg.explicit_tab = Some(MenuTab::Home);
                 } else if v_trim.eq_ignore_ascii_case("duel") {
                     cfg.explicit_tab = Some(MenuTab::Duel);
                 } else if v_trim.eq_ignore_ascii_case("settings") {
@@ -201,7 +205,7 @@ impl PlayBootConfig {
 
         if cfg.explicit_tab.is_none() && (cfg.room_id.is_some() || cfg.ws_url.is_some()) {
             cfg.tab_online = true;
-            cfg.explicit_tab = Some(MenuTab::Multi);
+            cfg.explicit_tab = Some(MenuTab::Online);
         }
 
         cfg
@@ -263,8 +267,10 @@ fn mouse_mode_name(mode: MouseMode) -> &'static str {
 #[inline]
 fn menu_tab_name(tab: MenuTab) -> &'static str {
     match tab {
+        MenuTab::Home => "home",
         MenuTab::Duel => "duel",
         MenuTab::Multi => "multi",
+        MenuTab::Online => "online",
         MenuTab::Settings => "settings",
         MenuTab::Replay => "replay",
     }
@@ -5272,7 +5278,7 @@ mod tests {
             42,
         );
         assert!(cfg.tab_online);
-        assert_eq!(cfg.explicit_tab, Some(MenuTab::Multi));
+        assert_eq!(cfg.explicit_tab, Some(MenuTab::Online));
         assert_eq!(cfg.room_id.as_deref(), Some("room_4399"));
         assert_eq!(cfg.player_name.as_deref(), Some("莱卡 Pro"));
         assert_eq!(cfg.ws_url.as_deref(), Some("wss://175.178.241.22/ws"));

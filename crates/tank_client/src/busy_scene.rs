@@ -160,6 +160,9 @@ impl BusyBenchHarness {
             max_bullets: 8,
             seat_extras: None,
             portraits: None,
+            // The busy bench measures the worst case, so the optional trails are on.
+            bullet_trails: true,
+            replay: false,
         };
         self.renderer.render(painter, viewport, frame, &opts)
     }

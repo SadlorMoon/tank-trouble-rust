@@ -7,6 +7,7 @@
 pub use tank_core::MatchMode;
 pub mod assets;
 pub mod audio;
+pub mod bullet_trails;
 pub mod busy_scene;
 pub mod input;
 pub mod interpolate;

@@ -531,10 +531,11 @@ pub(super) fn team_name(tid: u8) -> &'static str {
 
 pub(super) fn format_phase(snapshot: &RenderSnapshot, options: &RenderOptions<'_>) -> String {
     match snapshot.phase() {
+        RoundPhase::Playing if options.replay => "回放中".to_owned(),
         RoundPhase::Playing => "对战中".to_owned(),
         RoundPhase::Aftermath { ticks_left } => {
             let tenths = (u32::from(ticks_left) * 10 + TICK_HZ / 2) / TICK_HZ;
-            format!("余震 {}.{} 秒", tenths / 10, tenths % 10)
+            format!("即将结束 {}.{} 秒", tenths / 10, tenths % 10)
         }
         RoundPhase::Frozen { .. } => {
             if let Some(winner) = snapshot.tanks().iter().find(|t| t.alive) {
@@ -591,11 +592,11 @@ pub(super) fn draw_ammo_row(
             let (label, label_rgb) = if !alive {
                 ("出局".to_owned(), 0xB83227)
             } else if empty {
-                (format!("空仓{equipment}"), 0xD9480F)
+                (format!("没子弹了{equipment}"), 0xD9480F)
             } else if compact {
-                (format!("余{remaining}{equipment}"), MUTED)
+                (format!("子弹 {remaining}{equipment}"), MUTED)
             } else {
-                (format!("余{remaining}/{total}{equipment}"), MUTED)
+                (format!("子弹 {remaining}/{total}{equipment}"), MUTED)
             };
             let avail_text_w = (max_width - pips_w - gap).max(16.0);
             let measured = painter.measure_text(&label, font_size, false).max(1.0);

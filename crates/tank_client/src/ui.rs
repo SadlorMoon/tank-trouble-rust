@@ -2,10 +2,10 @@
 //! - Three seamless runtime modes: `"local"` (`GameSession`), `"online_lobby"` / `"online_match"`
 //!   (`NetClient` + `T0.5` `AutoRoomPlan` for elite/community server bots), and `"replay"`
 //!   (`ReplayPlayer` with 100-tick keyframes, `G` Endgame Takeover, and `Backspace` bit-exact restore)
-//! - Right-side 9-button quick rail (`RailGeometry`, safe-area & `rail_scale` aware)
-//! - Centered `760x540` floating 4-tab modal (`Tab 1` 原版 1v1 + AI selector, `Tab 2` 2-8P Free Team
-//!   Builder & Online WebSocket Lobby with 3 IME-anchored fields, `Tab 3` 2-column Battle/Audio/Touch
-//!   Settings with zero-`serde` JSON persistence, `Tab 4` Replay & Skin/Sound Mod Workshop)
+//! - One faint `☰` menu button (`MenuButtonGeometry`) that leaves the battlefield and both side
+//!   columns free; clicking it (or Esc) opens the game menu drawn by [`menu`]: a home screen with
+//!   one big start button plus pages for quick duel, multi-seat builder, online lobby (3
+//!   IME-anchored fields), replays and sectioned settings (zero-`serde` JSON persistence)
 //! - Mobile touch virtual joystick, 9-tap fire latch, visual layout editor, and haptic/landscape hooks.
 //! - Strictly NO tank spectator trails (`LabelMode` 3-state nameplates + top-right Kill Feed only).
 
@@ -28,7 +28,7 @@ use crate::render::{arena_origin, arena_stage_view, RenderOptions, SceneRenderer
 use crate::replay_player::{ReplayBarAction, ReplayPlayer};
 use crate::seat_feed::{self, Said};
 use crate::session::{
-    count_distinct_factions, or_inputs, team_short_label, DuelPreset, FramePacing, GameSession,
+    count_distinct_factions, or_inputs, DuelPreset, FramePacing, GameSession,
     MatchSetup, SlotRole,
 };
 use crate::spectator_hud::{LabelMode, SpectatorHud};
@@ -36,6 +36,9 @@ use crate::touch::{
     map_client_to_app_css, SafeAreaInsets, TouchConfig, TouchController, TouchUiAction,
 };
 use crate::{BusyFrameCounts, RawAssetPack};
+
+#[path = "ui_menu.rs"]
+mod menu;
 
 /// A replay of one human against Laika keeps the original two-color look.
 fn replay_is_laika_1v1(rp: &ReplayPlayer) -> bool {
@@ -49,33 +52,13 @@ fn replay_is_laika_1v1(rp: &ReplayPlayer) -> bool {
 // --- Authentic Light-4399 Arcade Palette (`main@2af1767` baseline) ---
 
 const COL_CARD_BG: u32 = 0xFFFFFF;
-const COL_HEADER_BG: u32 = 0xF4F6F9;
-const COL_SUB_BG: u32 = 0xF8FAFC;
 const COL_RED_4399: u32 = 0xE61919;
-const COL_RED_HOVER: u32 = 0xDC2626;
 const COL_RED_TINT: u32 = 0xFFF1F2;
-const COL_BLUE_ACTION: u32 = 0x1A53FF;
-const COL_BLUE_HOVER: u32 = 0x1D4ED8;
-const COL_BLUE_TINT: u32 = 0xEFF6FF;
-const COL_ORANGE_BRAWL: u32 = 0xEA580C;
-const COL_ORANGE_HOVER: u32 = 0xC2410C;
-const COL_ORANGE_TINT: u32 = 0xFFF7ED;
 const COL_GREEN_OK: u32 = 0x15803D;
-const COL_GREEN_TINT: u32 = 0xF0FDF4;
 const COL_INK_DARK: u32 = 0x1E2430;
-const COL_INK_HOVER: u32 = 0x2D3648;
 const COL_TEXT_MAIN: u32 = 0x181C24;
-const COL_TEXT_SUB: u32 = 0x475569;
-const COL_TEXT_MUTED: u32 = 0x64748B;
 const COL_BORDER: u32 = 0xCBD5E1;
-const COL_BORDER_SOFT: u32 = 0xE2E8F0;
-const COL_WARM_BG: u32 = 0xFFFBEB;
-const COL_WARM_BORDER: u32 = 0xFDE68A;
-const COL_WARM_TITLE: u32 = 0x92400E;
-const COL_WARM_TEXT: u32 = 0x78350F;
 
-const MODAL_LOGICAL_W: f32 = 760.0;
-const MODAL_LOGICAL_H: f32 = 540.0;
 const SEED_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 const DEFAULT_WS_URL: &str = "ws://127.0.0.1:18080";
 const BUILTIN_PACK_ID: &str = "4399_original";
@@ -135,22 +118,34 @@ pub enum HostCommand {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MenuTab {
+    /// The home screen: start, continue, and the five pages below.
     #[default]
+    Home,
     Duel,
     Multi,
+    Online,
     Settings,
     Replay,
 }
 
 impl MenuTab {
-    pub const ALL: [Self; 4] = [Self::Duel, Self::Multi, Self::Settings, Self::Replay];
+    pub const ALL: [Self; 6] = [
+        Self::Home,
+        Self::Duel,
+        Self::Multi,
+        Self::Online,
+        Self::Settings,
+        Self::Replay,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Duel => "原版 1v1",
-            Self::Multi => "多人/联机",
-            Self::Settings => "对战设置",
-            Self::Replay => "回放工坊",
+            Self::Home => "主菜单",
+            Self::Duel => "快速对战",
+            Self::Multi => "多人编队",
+            Self::Online => "联机对战",
+            Self::Settings => "设置",
+            Self::Replay => "回放",
         }
     }
 }
@@ -160,13 +155,6 @@ pub enum PointerCursor {
     Default,
     Pointer,
     Hidden,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum MultiSubTab {
-    #[default]
-    FreeBuilder,
-    OnlineLobby,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,7 +212,7 @@ struct MemoryReplayEntry {
     bytes: std::sync::Arc<[u8]>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct UiRect {
     x: f32,
     y: f32,
@@ -249,57 +237,31 @@ impl UiRect {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RailButton {
-    ToggleMenu,
-    PickDuel,
-    Restart,
-    ToggleBrawl,
-    SpawnCrate,
-    CycleMouse,
-    ToggleAudio,
-    CyclePacing,
-    OpenSettings,
-}
-
-const RAIL_BUTTONS: [RailButton; 9] = [
-    RailButton::ToggleMenu,
-    RailButton::PickDuel,
-    RailButton::Restart,
-    RailButton::ToggleBrawl,
-    RailButton::SpawnCrate,
-    RailButton::CycleMouse,
-    RailButton::ToggleAudio,
-    RailButton::CyclePacing,
-    RailButton::OpenSettings,
-];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UiHit {
-    Rail(RailButton),
+    /// The faint `☰` button left on the battle screen.
+    MenuButton,
     OnlineSyncSnapshot,
-    ModalClose,
+    /// Header `‹ 返回`: back to the home screen.
+    MenuBack,
     ModalTab(MenuTab),
-    // Tab 1: Duel
+    HomeRestart,
+    SetMode(tank_core::MatchMode),
+    SetLargeMaze(bool),
+    // Quick match
     DuelPresetCard(DuelPreset),
     DuelCycleAiKind,
-    DuelToggleBrawl,
-    DuelToggleLargeMaze,
     DuelCycleMouse,
     DuelStartMatch,
     DuelResumeMatch,
-    // Tab 2: Multi (Sub-tab switcher)
-    MultiSwitchSubTab(MultiSubTab),
-    // Tab 2A: Free 2-8P Builder
+    // Team builder (2-8 seats)
     BuilderCountDec,
     BuilderCountInc,
     BuilderApplyTemplate(BuilderTemplate),
     BuilderSeatControl(usize),
     BuilderSeatTeam(usize),
     BuilderActivateSeat(usize),
-    BuilderToggleBrawl,
-    BuilderToggleLargeMaze,
     BuilderStartMatch,
-    // Tab 2B: Online Lobby
+    // Online
     LobbyFocusField(u8),
     LobbyToggleRole,
     LobbyConnectOrDisconnect,
@@ -314,7 +276,8 @@ enum UiHit {
     LobbyHostToggleLargeMaze,
     LobbyToggleReady,
     LobbyHostStartMatch,
-    // Tab 3: Settings (2-column grid)
+    // Settings
+    SettingsSection(u8),
     SettingsCycleMouse,
     SettingsBulletsDec,
     SettingsBulletsInc,
@@ -331,11 +294,13 @@ enum UiHit {
     SettingsVolumeInc,
     SettingsToggleSkin,
     SettingsToggleProbes,
+    SettingsToggleBulletTrails,
     SettingsToggleTouchPinned,
     SettingsOpenTouchEditor,
     SettingsLandscape,
     SettingsFullscreen,
-    // Tab 4: Replay & Mods Workshop
+    DevSpawnCrate,
+    // Replays, skin and sound packs
     ReplayImportLocal,
     ReplayExportLatest,
     ReplayRefreshCatalogs,
@@ -348,97 +313,35 @@ enum UiHit {
     SoundPageCycle,
 }
 
-struct RailGeometry {
-    compact: bool,
-    scale: f32,
-    panel_css: UiRect,
-    buttons_css: [(RailButton, UiRect); 9],
+/// Where the faint `☰` menu button sits during play: in the right column's header when
+/// the side cards are shown, otherwise in the top-right corner (or below the maze when
+/// the maze reaches that corner).
+struct MenuButtonGeometry {
+    rect: UiRect,
 }
 
-impl RailGeometry {
-    fn compute_ext(viewport: Viewport, safe: SafeAreaInsets, user_rail_scale: f32) -> Self {
-        let css_w = viewport.css_width.max(240.0);
-        let css_h = viewport.css_height.max(180.0);
-        let base_btn_w = 96.0_f32;
-        let base_btn_h = 31.0_f32;
-        let base_gap = 5.0_f32;
-        let base_pad_x = 6.0_f32;
-        let base_pad_y = 7.0_f32;
-        let base_total_h =
-            base_pad_y * 2.0 + (RAIL_BUTTONS.len() as f32) * base_btn_h + 8.0 * base_gap;
-
-        let usable_h = (css_h - safe.top - safe.bottom - 14.0).max(120.0);
-        let fit_scale = (usable_h / base_total_h).min(1.28);
-        let base_scale = (css_h / 640.0).clamp(0.72, 1.15) * user_rail_scale.clamp(0.65, 1.50);
-        let scale = base_scale.min(fit_scale).max(0.36);
-
-        let panel_w = (base_btn_w + base_pad_x * 2.0) * scale;
-        let panel_h = base_total_h * scale;
-        let margin_r = (8.0 * scale).max(4.0) + safe.right;
-        let panel_x = (css_w - margin_r - panel_w).max(4.0);
-        let panel_y = (safe.top + 0.5 * ((css_h - safe.top - safe.bottom) - panel_h)).max(4.0);
-
-        let btn_x = panel_x + base_pad_x * scale;
-        let btn_w = base_btn_w * scale;
-        let btn_h = base_btn_h * scale;
-        let step_y = (base_btn_h + base_gap) * scale;
-        let start_y = panel_y + base_pad_y * scale;
-
-        let buttons_css = std::array::from_fn(|idx| {
-            let y = start_y + (idx as f32) * step_y;
-            (RAIL_BUTTONS[idx], UiRect::new(btn_x, y, btn_w, btn_h))
-        });
-
-        Self {
-            compact: false,
-            scale,
-            panel_css: UiRect::new(panel_x, panel_y, panel_w, panel_h),
-            buttons_css,
-        }
-    }
-
-    #[cfg(test)]
-    fn compute(viewport: Viewport) -> Self {
-        Self::compute_ext(viewport, SafeAreaInsets::default(), 1.0)
-    }
-
-    /// Collapse only if the actual right edge of this maze reaches the rail.
-    /// In compact mode panel_css is the sole input rectangle, not an invisible 9-button rail.
-    fn fit_battle(&mut self, viewport: Viewport, safe: SafeAreaInsets, snapshot: &RenderSnapshot) {
-        // Battle layout with player columns: the menu is a single button in the right
-        // column header, so no control sits on top of the maze or a player card.
+impl MenuButtonGeometry {
+    fn compute(viewport: Viewport, safe: SafeAreaInsets, snapshot: &RenderSnapshot) -> Self {
+        let size = (viewport.css_height / 22.0).clamp(30.0, 40.0);
         if let Some(side) = crate::render::layout::side_layout(viewport, snapshot) {
-            self.compact = true;
             let head = side.right_header;
-            let h = (30.0 * self.scale).max(20.0).min(head.h.max(18.0));
-            let w = (90.0 * self.scale).max(56.0).min(head.w);
-            let x = (head.right() - w).min(viewport.css_width - safe.right - w).max(0.0);
-            let y = (head.y + 0.5 * (head.h - h)).max(safe.top);
-            self.panel_css = UiRect::new(x, y, w, h);
-            return;
+            let s = size.min(head.h.max(22.0));
+            let x = (head.right() - s).min(viewport.css_width - safe.right - s).max(0.0);
+            let y = (head.y + 0.5 * (head.h - s)).max(safe.top);
+            return Self { rect: UiRect::new(x, y, s, s) };
         }
         let (right, bottom) = crate::render::arena_css_edges(snapshot, viewport);
-        if self.panel_css.x >= right + 2.0 {
-            return;
-        }
-        self.compact = true;
-        let h = (30.0 * self.scale).max(20.0);
-        let w = (90.0 * self.scale).max(56.0);
-        let x = (viewport.css_width - safe.right - w - 4.0).max(0.0);
-        let y = (viewport.css_height - safe.bottom - h - 4.0).max(bottom + 2.0);
-        self.panel_css = UiRect::new(x, y, w, h.min((viewport.css_height - y).max(0.0)));
+        let x = (viewport.css_width - safe.right - size - 6.0).max(0.0);
+        let y = if x >= right + 2.0 {
+            safe.top + 6.0
+        } else {
+            (viewport.css_height - safe.bottom - size - 6.0).max(bottom + 2.0)
+        };
+        Self { rect: UiRect::new(x, y, size, size.min((viewport.css_height - y).max(0.0))) }
     }
 
-    fn hit_test(&self, css_x: f32, css_y: f32) -> Option<RailButton> {
-        if self.compact {
-            return self.panel_css.contains(css_x, css_y).then_some(RailButton::ToggleMenu);
-        }
-        if !self.panel_css.contains(css_x, css_y) {
-            return None;
-        }
-        self.buttons_css
-            .iter()
-            .find_map(|&(btn, rect)| rect.contains(css_x, css_y).then_some(btn))
+    fn hit_test(&self, css_x: f32, css_y: f32) -> bool {
+        self.rect.contains(css_x, css_y)
     }
 }
 
@@ -448,24 +351,17 @@ struct ModalGeometry {
 }
 
 impl ModalGeometry {
-    fn compute_ext(viewport: Viewport, safe: SafeAreaInsets, user_rail_scale: f32, mobile_settings: bool) -> Self {
+    /// The menu panel, as large as fits (up to 1.45×) inside the safe area.
+    fn compute_ext(viewport: Viewport, safe: SafeAreaInsets) -> Self {
         let css_w = viewport.css_width.max(240.0);
         let css_h = viewport.css_height.max(180.0);
-        let rail = RailGeometry::compute_ext(viewport, safe, user_rail_scale);
-        let left_bound = (safe.left + 10.0).max(10.0);
-        let avail_w = (rail.panel_css.x - left_bound - 10.0).max(if mobile_settings { 1.0 } else { 160.0 });
-        let avail_h = (css_h - safe.top - safe.bottom - 20.0).max(130.0);
-        // The desktop minimum can push a narrow portrait dialog under its own rail.
-        let min_scale = if mobile_settings { 0.01 } else { 0.28 };
-        let scale = (avail_w / MODAL_LOGICAL_W)
-            .min(avail_h / MODAL_LOGICAL_H)
-            .clamp(min_scale, 1.15);
-        let w = MODAL_LOGICAL_W * scale;
-        let h = MODAL_LOGICAL_H * scale;
-        let x = (0.5 * (css_w - w))
-            .min(rail.panel_css.x - 8.0 - w)
-            .max(left_bound);
-        let y = (safe.top + 0.5 * ((css_h - safe.top - safe.bottom) - h)).max(6.0);
+        let avail_w = (css_w - safe.left - safe.right - 16.0).max(120.0);
+        let avail_h = (css_h - safe.top - safe.bottom - 12.0).max(90.0);
+        let scale = (avail_w / menu::PANEL_W).min(avail_h / menu::PANEL_H).clamp(0.2, 1.45);
+        let w = menu::PANEL_W * scale;
+        let h = menu::PANEL_H * scale;
+        let x = (safe.left + 0.5 * (css_w - safe.left - safe.right - w)).max(0.0);
+        let y = (safe.top + 0.5 * (css_h - safe.top - safe.bottom - h)).max(0.0);
         Self {
             scale,
             card_css: UiRect::new(x, y, w, h),
@@ -474,7 +370,7 @@ impl ModalGeometry {
 
     #[cfg(test)]
     fn compute(viewport: Viewport) -> Self {
-        Self::compute_ext(viewport, SafeAreaInsets::default(), 1.0, false)
+        Self::compute_ext(viewport, SafeAreaInsets::default())
     }
 
     #[inline]
@@ -508,164 +404,6 @@ impl ModalGeometry {
             self.card_css.y * dpr,
         )
     }
-}
-
-// --- Modal Local Layout Constants (`760 x 540` coordinate space) ---
-
-const MODAL_CLOSE_RECT: UiRect = UiRect::new(668.0, 14.0, 74.0, 34.0);
-
-// Tab 1 (`原版 1v1`)
-const DUEL_START_RECT: UiRect = UiRect::new(22.0, 426.0, 452.0, 52.0);
-const DUEL_RESUME_RECT: UiRect = UiRect::new(490.0, 426.0, 248.0, 52.0);
-const DUEL_AI_SELECTOR_RECT: UiRect = UiRect::new(490.0, 272.0, 248.0, 70.0);
-const DUEL_RULE_BRAWL_RECT: UiRect = UiRect::new(34.0, 365.0, 224.0, 36.0);
-const DUEL_RULE_MAZE_RECT: UiRect = UiRect::new(270.0, 365.0, 208.0, 36.0);
-const DUEL_RULE_MOUSE_RECT: UiRect = UiRect::new(490.0, 365.0, 236.0, 36.0);
-
-// Tab 2 (`多人/联机`)
-const MULTI_SUBTAB_BUILDER_RECT: UiRect = UiRect::new(22.0, 70.0, 236.0, 30.0);
-const MULTI_SUBTAB_ONLINE_RECT: UiRect = UiRect::new(266.0, 70.0, 208.0, 30.0);
-
-// Tab 2A (`本地/AI 自由编队 2-8P`)
-const BUILDER_COUNT_DEC_RECT: UiRect = UiRect::new(594.0, 70.0, 34.0, 30.0);
-const BUILDER_COUNT_INC_RECT: UiRect = UiRect::new(704.0, 70.0, 34.0, 30.0);
-const BUILDER_RULE_BRAWL_RECT: UiRect = UiRect::new(28.0, 370.0, 184.0, 34.0);
-const BUILDER_RULE_MAZE_RECT: UiRect = UiRect::new(220.0, 370.0, 166.0, 34.0);
-const BUILDER_START_RECT: UiRect = UiRect::new(22.0, 428.0, 452.0, 48.0);
-const BUILDER_RESUME_RECT: UiRect = UiRect::new(490.0, 428.0, 248.0, 48.0);
-
-// Tab 2B (`在线联机大厅`)
-const LOBBY_FIELD_WS_RECT: UiRect = UiRect::new(22.0, 126.0, 274.0, 32.0);
-const LOBBY_FIELD_ROOM_RECT: UiRect = UiRect::new(306.0, 126.0, 126.0, 32.0);
-const LOBBY_FIELD_NAME_RECT: UiRect = UiRect::new(442.0, 126.0, 132.0, 32.0);
-const LOBBY_ROLE_RECT: UiRect = UiRect::new(584.0, 126.0, 154.0, 32.0);
-
-const LOBBY_CONNECT_RECT: UiRect = UiRect::new(22.0, 166.0, 150.0, 32.0);
-const LOBBY_INVITE_RECT: UiRect = UiRect::new(180.0, 166.0, 136.0, 32.0);
-const LOBBY_CAP_DEC_RECT: UiRect = UiRect::new(374.0, 166.0, 28.0, 32.0);
-const LOBBY_CAP_INC_RECT: UiRect = UiRect::new(458.0, 166.0, 28.0, 32.0);
-const LOBBY_BOT_KIND_RECT: UiRect = UiRect::new(496.0, 166.0, 130.0, 32.0);
-const LOBBY_ADD_BOT_RECT: UiRect = UiRect::new(632.0, 166.0, 50.0, 32.0);
-const LOBBY_REM_BOT_RECT: UiRect = UiRect::new(688.0, 166.0, 50.0, 32.0);
-
-const LOBBY_BRAWL_RECT: UiRect = UiRect::new(22.0, 386.0, 168.0, 32.0);
-const LOBBY_MAZE_RECT: UiRect = UiRect::new(198.0, 386.0, 152.0, 32.0);
-const LOBBY_READY_RECT: UiRect = UiRect::new(22.0, 430.0, 214.0, 46.0);
-const LOBBY_START_RECT: UiRect = UiRect::new(248.0, 430.0, 266.0, 46.0);
-const LOBBY_RESUME_RECT: UiRect = UiRect::new(526.0, 430.0, 212.0, 46.0);
-
-// Tab 3 (`对战设置` 2-Column 7-Row Grid)
-const SETTINGS_TOUCH_EDITOR_RECT: UiRect = UiRect::new(112.0, 432.0, 256.0, 44.0);
-const SETTINGS_RESUME_RECT: UiRect = UiRect::new(392.0, 432.0, 256.0, 44.0);
-
-// On a touchscreen reuse the otherwise keyboard-only footer as four larger targets.
-// Draw and hit-test from the same geometry; never grow the nine-button battle rail.
-const MOBILE_SETTINGS_FOOTER: [(UiHit, UiRect); 4] = [
-    (UiHit::SettingsLandscape, UiRect::new(22.0, 424.0, 170.0, 100.0)),
-    (UiHit::SettingsFullscreen, UiRect::new(204.0, 424.0, 170.0, 100.0)),
-    (UiHit::SettingsOpenTouchEditor, UiRect::new(386.0, 424.0, 170.0, 100.0)),
-    (UiHit::DuelResumeMatch, UiRect::new(568.0, 424.0, 170.0, 100.0)),
-];
-
-// Tab 4 (`回放工坊`)
-const REPLAY_IMPORT_RECT: UiRect = UiRect::new(22.0, 102.0, 134.0, 32.0);
-const REPLAY_EXPORT_RECT: UiRect = UiRect::new(164.0, 102.0, 140.0, 32.0);
-const REPLAY_REFRESH_RECT: UiRect = UiRect::new(312.0, 102.0, 114.0, 32.0);
-const REPLAY_PREV_PAGE_RECT: UiRect = UiRect::new(22.0, 440.0, 96.0, 34.0);
-const REPLAY_NEXT_PAGE_RECT: UiRect = UiRect::new(330.0, 440.0, 96.0, 34.0);
-const SKIN_PAGE_RECT: UiRect = UiRect::new(664.0, 76.0, 74.0, 24.0);
-const SOUND_PAGE_RECT: UiRect = UiRect::new(664.0, 260.0, 74.0, 24.0);
-const WORKSHOP_RESUME_RECT: UiRect = UiRect::new(448.0, 440.0, 290.0, 36.0);
-
-const REPLAY_ROWS_PER_PAGE: usize = 6;
-const MOD_ROWS_PER_SECTION: usize = 3;
-
-fn modal_tab_rect(index: usize) -> UiRect {
-    let x = 250.0 + (index as f32) * 102.0;
-    UiRect::new(x, 14.0, 96.0, 34.0)
-}
-
-fn duel_preset_card_rect(index: usize) -> UiRect {
-    let col = index % 2;
-    let row = index / 2;
-    let x = 22.0 + (col as f32) * 232.0;
-    let y = 102.0 + (row as f32) * 124.0;
-    UiRect::new(x, y, 220.0, 114.0)
-}
-
-const BUILDER_TEMPLATES: [(BuilderTemplate, &str); 5] = [
-    (BuilderTemplate::RedBlue2v2, "2v2 红蓝"),
-    (BuilderTemplate::RedBlue3v3, "3v3 团战"),
-    (BuilderTemplate::RedBlue4v4, "4v4 大战"),
-    (BuilderTemplate::Challenge1v3, "1v3 挑战"),
-    (BuilderTemplate::AllFfa, "全员混战"),
-];
-
-fn builder_template_rect(idx: usize) -> UiRect {
-    let x = 104.0 + (idx as f32) * 128.0;
-    UiRect::new(x, 108.0, 120.0, 26.0)
-}
-
-fn builder_seat_card_rect(slot: usize) -> UiRect {
-    let col = slot % 2;
-    let row = slot / 2;
-    let x = 22.0 + (col as f32) * 366.0;
-    let y = 142.0 + (row as f32) * 54.0;
-    UiRect::new(x, y, 350.0, 46.0)
-}
-
-fn builder_seat_control_rect(slot: usize) -> UiRect {
-    let card = builder_seat_card_rect(slot);
-    UiRect::new(card.x + 42.0, card.y + 7.0, 198.0, 32.0)
-}
-
-fn builder_seat_team_rect(slot: usize) -> UiRect {
-    let card = builder_seat_card_rect(slot);
-    UiRect::new(card.x + 246.0, card.y + 7.0, 96.0, 32.0)
-}
-
-fn lobby_seat_card_rect(slot: usize) -> UiRect {
-    let col = slot % 2;
-    let row = slot / 2;
-    let x = 22.0 + (col as f32) * 366.0;
-    let y = 208.0 + (row as f32) * 42.0;
-    UiRect::new(x, y, 350.0, 36.0)
-}
-
-fn lobby_seat_team_rect(slot: usize) -> UiRect {
-    let card = lobby_seat_card_rect(slot);
-    UiRect::new(card.x + 258.0, card.y + 4.0, 84.0, 28.0)
-}
-
-fn settings_cell_rect(col: usize, row: usize) -> UiRect {
-    let x = if col == 0 { 22.0 } else { 388.0 };
-    let y = 78.0 + (row as f32) * 49.0;
-    UiRect::new(x, y, 350.0, 43.0)
-}
-
-fn settings_cell_pill_rect(col: usize, row: usize) -> UiRect {
-    let c = settings_cell_rect(col, row);
-    UiRect::new(c.x + c.w - 170.0, c.y + 6.5, 162.0, 30.0)
-}
-
-fn settings_cell_stepper_rects(col: usize, row: usize) -> (UiRect, UiRect) {
-    let p = settings_cell_pill_rect(col, row);
-    (
-        UiRect::new(p.x, p.y, 36.0, p.h),
-        UiRect::new(p.x + p.w - 36.0, p.y, 36.0, p.h),
-    )
-}
-
-fn replay_list_row_rect(row: usize) -> UiRect {
-    UiRect::new(22.0, 144.0 + (row as f32) * 47.0, 404.0, 42.0)
-}
-
-fn skin_mod_row_rect(row: usize) -> UiRect {
-    UiRect::new(448.0, 106.0 + (row as f32) * 46.0, 290.0, 41.0)
-}
-
-fn sound_mod_row_rect(row: usize) -> UiRect {
-    UiRect::new(448.0, 290.0 + (row as f32) * 46.0, 290.0, 41.0)
 }
 
 fn online_sync_btn_css_rect(viewport: Viewport, safe: SafeAreaInsets) -> UiRect {
@@ -815,7 +553,8 @@ pub struct ClientApp {
 
     menu_open: bool,
     active_tab: MenuTab,
-    multi_subtab: MultiSubTab,
+    /// Which settings section is open (see `menu::SETTINGS_SECTIONS`).
+    settings_section: u8,
     pending_preset: DuelPreset,
     duel_ai_kind: u8,
     pending_mode: tank_core::MatchMode,
@@ -856,7 +595,7 @@ pub struct ClientApp {
 }
 
 impl ClientApp {
-    /// 默认启动在主菜单打开状态（`menu_open = true`, `active_tab = MenuTab::Duel`，底层已就绪一局 `VsLaika` 浅色战场作为背景）。
+    /// 默认启动在主菜单打开状态（`menu_open = true`, `active_tab = MenuTab::Home`，底层已就绪一局 `VsLaika` 战场作为背景）。
     pub fn new(seed: u64, pack: Option<&RawAssetPack>) -> Self {
         let mut session = GameSession::new(seed, pack);
         session.set_menu_paused(true);
@@ -905,8 +644,8 @@ impl ClientApp {
             audio_volume: 0.80,
 
             menu_open: true,
-            active_tab: MenuTab::Duel,
-            multi_subtab: MultiSubTab::FreeBuilder,
+            active_tab: MenuTab::Home,
+            settings_section: 0,
             pending_preset,
             duel_ai_kind: 0,
             pending_mode,
@@ -979,6 +718,14 @@ impl ClientApp {
             self.flush_neutral_online_human_input();
         }
         self.refresh_hover();
+    }
+
+    /// Esc or the `☰` button: closing returns to the battle; opening shows the home screen.
+    fn toggle_menu_from_battle(&mut self) {
+        if !self.menu_open {
+            self.set_active_tab(MenuTab::Home);
+        }
+        self.set_menu_open(!self.menu_open);
     }
 
     pub fn active_tab(&self) -> MenuTab {
@@ -1079,7 +826,6 @@ impl ClientApp {
                 team: None,
             },
         ];
-        self.multi_subtab = MultiSubTab::FreeBuilder;
         self.set_active_tab(MenuTab::Multi);
         self.set_menu_open(true);
     }
@@ -1363,8 +1109,7 @@ impl ClientApp {
 
     pub fn has_active_text_field(&self) -> bool {
         self.menu_open
-            && self.active_tab == MenuTab::Multi
-            && self.multi_subtab == MultiSubTab::OnlineLobby
+            && self.active_tab == MenuTab::Online
             && self.focused_field.is_some()
     }
 
@@ -1373,12 +1118,13 @@ impl ClientApp {
             return None;
         }
         let field_id = self.focused_field?;
-        let (local_rect, value, max_chars) = match field_id {
-            FIELD_ID_WS_URL => (LOBBY_FIELD_WS_RECT, self.online_ws_url.clone(), 128),
-            FIELD_ID_ROOM_ID => (LOBBY_FIELD_ROOM_RECT, self.online_room_id.clone(), 32),
-            FIELD_ID_NICKNAME => (LOBBY_FIELD_NAME_RECT, self.online_player_name.clone(), 20),
+        let (value, max_chars) = match field_id {
+            FIELD_ID_WS_URL => (self.online_ws_url.clone(), 128),
+            FIELD_ID_ROOM_ID => (self.online_room_id.clone(), 32),
+            FIELD_ID_NICKNAME => (self.online_player_name.clone(), 20),
             _ => return None,
         };
+        let local_rect = self.menu_field_rect(field_id)?;
         let modal = self.modal_geom(viewport);
         let css = modal.local_rect_to_css(local_rect);
         Some(ImeFocusSpec {
@@ -1448,8 +1194,7 @@ impl ClientApp {
             self.online_player_name = truncate_chars(name, 20);
         }
         if tab_online || has_room {
-            self.active_tab = MenuTab::Multi;
-            self.multi_subtab = MultiSubTab::OnlineLobby;
+            self.active_tab = MenuTab::Online;
             self.set_menu_open(true);
         }
     }
@@ -1674,7 +1419,7 @@ impl ClientApp {
             let modal = self.modal_geom(viewport);
             if modal.card_css.contains(css_x, css_y) {
                 let (lx, ly) = modal.css_to_local(css_x, css_y);
-                let hit = self.hit_test_modal_local(lx, ly);
+                let hit = self.menu_hit(lx, ly);
                 self.clear_focus_unless_field_hit(hit);
                 if let Some(h) = hit {
                     if matches!(h, UiHit::SettingsLandscape | UiHit::SettingsFullscreen) {
@@ -1690,17 +1435,12 @@ impl ClientApp {
             }
         }
 
-        let rail = self.rail_geom(viewport);
-        if let Some(btn) = rail.hit_test(css_x, css_y) {
-            self.apply_ui_hit(UiHit::Rail(btn));
-            return true;
-        }
-        if rail.panel_css.contains(css_x, css_y) {
-            return true;
-        }
-
         if self.menu_open {
             self.set_menu_open(false);
+            return true;
+        }
+        if self.menu_button_geom(viewport).hit_test(css_x, css_y) {
+            self.apply_ui_hit(UiHit::MenuButton);
             return true;
         }
 
@@ -1800,7 +1540,7 @@ impl ClientApp {
         vp: Viewport,
     ) {
         if let Some((owner, hit)) = self.pending_display_tap {
-            if owner == id && self.menu_open && self.active_tab == MenuTab::Settings {
+            if owner == id && self.menu_open {
                 let (x, y, _, _) = map_client_to_app_css(
                     raw_x,
                     raw_y,
@@ -1809,7 +1549,7 @@ impl ClientApp {
                     self.force_landscape_active(),
                 );
                 let (lx, ly) = self.modal_geom(vp).css_to_local(x, y);
-                if self.hit_test_modal_local(lx, ly) == Some(hit) {
+                if self.menu_hit(lx, ly) == Some(hit) {
                     self.apply_ui_hit(hit);
                 }
             }
@@ -1872,6 +1612,8 @@ impl ClientApp {
         out.push_str(bool_json(self.session.use_skin()));
         out.push_str(",\"show_probes\":");
         out.push_str(bool_json(self.session.show_probes()));
+        out.push_str(",\"bullet_trails\":");
+        out.push_str(bool_json(self.session.bullet_trails()));
         out.push_str(",\"touch_pinned\":");
         out.push_str(bool_json(self.touch.pinned_visible()));
         out.push_str(",\"player_name\":");
@@ -1987,6 +1729,11 @@ impl ClientApp {
                 "show_probes" => {
                     if let Some(b) = cur.parse_bool() {
                         self.session.set_show_probes(b);
+                    }
+                }
+                "bullet_trails" => {
+                    if let Some(b) = cur.parse_bool() {
+                        self.session.set_bullet_trails(b);
                     }
                 }
                 "touch_pinned" => {
@@ -2235,53 +1982,41 @@ impl ClientApp {
                 if self.touch.editor_open() {
                     self.touch.set_editor_open(false);
                     self.emit_save_preferences();
+                } else if self.menu_open && self.active_tab != MenuTab::Home {
+                    // Esc steps back to the home screen first, like other games.
+                    self.set_active_tab(MenuTab::Home);
                 } else {
-                    self.set_menu_open(!self.menu_open);
+                    self.toggle_menu_from_battle();
                 }
             }
             return true;
         }
 
         if self.menu_open {
-            match key {
-                KeyCode::Enter => {
-                    if is_press_edge {
-                        match self.active_tab {
-                            MenuTab::Duel => self.start_selected_duel(),
-                            MenuTab::Multi => match self.multi_subtab {
-                                MultiSubTab::FreeBuilder => self.start_free_builder_match(),
-                                MultiSubTab::OnlineLobby => self.trigger_online_primary_action(),
-                            },
-                            MenuTab::Settings | MenuTab::Replay => self.set_menu_open(false),
-                        }
-                    }
-                    return true;
+            let page = match key {
+                KeyCode::Digit1 => Some(MenuTab::Duel),
+                KeyCode::Digit2 => Some(MenuTab::Multi),
+                KeyCode::Digit3 => Some(MenuTab::Online),
+                KeyCode::Digit4 => Some(MenuTab::Replay),
+                KeyCode::Digit5 => Some(MenuTab::Settings),
+                _ => None,
+            };
+            if let Some(tab) = page {
+                if is_press_edge {
+                    self.set_active_tab(tab);
                 }
-                KeyCode::Digit1 => {
-                    if is_press_edge {
-                        self.set_active_tab(MenuTab::Duel);
+                return true;
+            }
+            if key == KeyCode::Enter {
+                if is_press_edge {
+                    match self.active_tab {
+                        MenuTab::Home | MenuTab::Duel => self.start_selected_duel(),
+                        MenuTab::Multi => self.start_free_builder_match(),
+                        MenuTab::Online => self.trigger_online_primary_action(),
+                        MenuTab::Settings | MenuTab::Replay => self.set_menu_open(false),
                     }
-                    return true;
                 }
-                KeyCode::Digit2 => {
-                    if is_press_edge {
-                        self.set_active_tab(MenuTab::Multi);
-                    }
-                    return true;
-                }
-                KeyCode::Digit3 => {
-                    if is_press_edge {
-                        self.set_active_tab(MenuTab::Settings);
-                    }
-                    return true;
-                }
-                KeyCode::Digit4 => {
-                    if is_press_edge {
-                        self.set_active_tab(MenuTab::Replay);
-                    }
-                    return true;
-                }
-                _ => {}
+                return true;
             }
         } else {
             // Replay-mode specific controls (`Space`, `←/→`, `↑/↓` previous/next kill, `G` takeover, `Tab` slot cycle)
@@ -2515,12 +2250,12 @@ impl ClientApp {
             return;
         }
 
-        // 1. Floating 4-Tab Modal takes top priority when open.
+        // 1. The open menu takes every click; a click outside the panel closes it.
         if self.menu_open {
             let modal = self.modal_geom(viewport);
             if modal.card_css.contains(css_x, css_y) {
                 let (lx, ly) = modal.css_to_local(css_x, css_y);
-                let hit = self.hit_test_modal_local(lx, ly);
+                let hit = self.menu_hit(lx, ly);
                 self.clear_focus_unless_field_hit(hit);
                 if let Some(h) = hit {
                     self.apply_ui_hit(h);
@@ -2528,25 +2263,14 @@ impl ClientApp {
                 self.refresh_hover();
                 return;
             }
-        }
-
-        // 2. Right 9-button quick rail (never leaks clicks to battlefield fire).
-        let rail = self.rail_geom(viewport);
-        if let Some(btn) = rail.hit_test(css_x, css_y) {
-            self.focused_field = None;
-            self.ime_composing = false;
-            self.apply_ui_hit(UiHit::Rail(btn));
-            self.refresh_hover();
-            return;
-        }
-        if rail.panel_css.contains(css_x, css_y) {
-            self.refresh_hover();
-            return;
-        }
-
-        // 3. Clicking the dark veil outside both modal card and right rail closes the modal.
-        if self.menu_open {
             self.set_menu_open(false);
+            return;
+        }
+
+        // 2. The faint `☰` menu button (never leaks a click to battlefield fire).
+        if self.menu_button_geom(viewport).hit_test(css_x, css_y) {
+            self.apply_ui_hit(UiHit::MenuButton);
+            self.refresh_hover();
             return;
         }
 
@@ -2731,7 +2455,7 @@ impl ClientApp {
         }
         self.refresh_hover();
 
-        let rail = self.rail_geom(viewport);
+        let menu_button = self.menu_button_geom(viewport);
         // With player columns the kill feed sits over the maze's top-right corner, so it
         // makes way for tanks there and keeps only the two newest cards on a phone.
         let (feed_right, feed_avoid, feed_max) =
@@ -2744,7 +2468,7 @@ impl ClientApp {
                     if small { 2 } else { crate::spectator_hud::MAX_KILL_FEED_ENTRIES },
                 )
             } else {
-                (rail.panel_css.x, Vec::new(), crate::spectator_hud::MAX_KILL_FEED_ENTRIES)
+                (menu_button.rect.x - 8.0, Vec::new(), crate::spectator_hud::MAX_KILL_FEED_ENTRIES)
             };
         let counts = if self.replay_player.is_some() {
             self.render_replay_world(painter, viewport)
@@ -2780,21 +2504,18 @@ impl ClientApp {
             }
 
             self.touch.draw(painter, viewport, self.menu_open);
-            self.draw_right_rail(painter, viewport);
+            if !self.touch.editor_open() {
+                painter.set_transform(Affine2d::scale(viewport.dpr, viewport.dpr));
+                menu::draw_menu_button(
+                    painter,
+                    menu_button.rect,
+                    self.hovered_hit == Some(UiHit::MenuButton),
+                    self.coarse_pointer_device,
+                );
+                painter.set_transform(Affine2d::IDENTITY);
+            }
         } else {
-            // Dim veil over battlefield, then crisp right rail + centered 760x540 modal card.
-            painter.set_transform(Affine2d::scale(viewport.dpr, viewport.dpr));
-            painter.fill_rect(
-                0.0,
-                0.0,
-                viewport.css_width,
-                viewport.css_height,
-                Rgba::rgba(0x0F172A, 108),
-            );
-            painter.set_transform(Affine2d::IDENTITY);
-
-            self.draw_right_rail(painter, viewport);
-            self.draw_modal(painter, viewport);
+            self.draw_menu(painter, viewport);
         }
 
         self.draw_toast_overlay(painter, viewport);
@@ -2804,30 +2525,12 @@ impl ClientApp {
 
     // --- Internal Runtime Coordinators ---
 
-    fn rail_geom(&self, viewport: Viewport) -> RailGeometry {
-        let user_scale = if self.touch.is_visible() {
-            self.touch.rail_scale(viewport)
-        } else {
-            1.0
-        };
-        let safe = self.touch.safe_area();
-        let mut rail = RailGeometry::compute_ext(viewport, safe, user_scale);
-        if !self.menu_open {
-            rail.fit_battle(viewport, safe, self.active_snapshot());
-        }
-        rail
+    fn menu_button_geom(&self, viewport: Viewport) -> MenuButtonGeometry {
+        MenuButtonGeometry::compute(viewport, self.touch.safe_area(), self.active_snapshot())
     }
 
     fn modal_geom(&self, viewport: Viewport) -> ModalGeometry {
-        let user_scale = if self.touch.is_visible() {
-            self.touch.rail_scale(viewport)
-        } else {
-            1.0
-        };
-        ModalGeometry::compute_ext(
-            viewport, self.touch.safe_area(), user_scale,
-            self.coarse_pointer_device && self.active_tab == MenuTab::Settings,
-        )
+        ModalGeometry::compute_ext(viewport, self.touch.safe_area())
     }
 
     fn pump_session_uploads(&mut self) {
@@ -3081,13 +2784,6 @@ impl ClientApp {
             .iter()
             .find(|b| b.kind == kind)
             .map_or("Laika", |b| b.name.as_str())
-    }
-
-    fn bot_display_title(&self, kind: u8) -> &str {
-        self.bot_catalog
-            .iter()
-            .find(|b| b.kind == kind)
-            .map_or("原版 4399 AI", |b| b.title.as_str())
     }
 
     fn launch_auto_ai_room(&mut self, plan: AutoRoomPlan) {
@@ -3598,6 +3294,8 @@ impl ClientApp {
             max_bullets,
             seat_extras: Some(&extras),
             portraits: Some(self.portraits.online_sprites()),
+            bullet_trails: self.session.bullet_trails(),
+            replay: false,
         };
         let counts = self.aux_renderer.render_prepared(painter, camera, frame, &opts);
 
@@ -3791,6 +3489,8 @@ impl ClientApp {
             max_bullets,
             seat_extras: Some(&extras),
             portraits: Some(self.portraits.replay_sprites()),
+            bullet_trails: self.session.bullet_trails(),
+            replay: true,
         };
         let counts = self.aux_renderer.render_prepared(painter, camera, frame, &opts);
 
@@ -3895,7 +3595,7 @@ impl ClientApp {
 
     fn clamp_replay_page(&mut self) {
         let total = self.total_workshop_replays();
-        let max_page = total.saturating_sub(1) / REPLAY_ROWS_PER_PAGE;
+        let max_page = total.saturating_sub(1) / menu::REPLAY_ROWS;
         if self.replay_page > max_page {
             self.replay_page = max_page;
         }
@@ -3949,15 +3649,18 @@ impl ClientApp {
         let vp = self.last_viewport;
         if self.menu_open {
             let modal = self.modal_geom(vp);
-            if modal.card_css.contains(cx, cy) {
-                let (lx, ly) = modal.css_to_local(cx, cy);
-                self.hovered_hit = self.hit_test_modal_local(lx, ly);
-                return;
-            }
+            self.hovered_hit = modal
+                .card_css
+                .contains(cx, cy)
+                .then(|| {
+                    let (lx, ly) = modal.css_to_local(cx, cy);
+                    self.menu_hit(lx, ly)
+                })
+                .flatten();
+            return;
         }
-        let rail = self.rail_geom(vp);
-        if let Some(btn) = rail.hit_test(cx, cy) {
-            self.hovered_hit = Some(UiHit::Rail(btn));
+        if self.menu_button_geom(vp).hit_test(cx, cy) {
+            self.hovered_hit = Some(UiHit::MenuButton);
             return;
         }
         if !self.menu_open
@@ -3971,321 +3674,48 @@ impl ClientApp {
         self.hovered_hit = None;
     }
 
-    fn hit_test_modal_local(&self, lx: f32, ly: f32) -> Option<UiHit> {
-        if MODAL_CLOSE_RECT.contains(lx, ly) {
-            return Some(UiHit::ModalClose);
-        }
-        for (idx, &tab) in MenuTab::ALL.iter().enumerate() {
-            if modal_tab_rect(idx).contains(lx, ly) {
-                return Some(UiHit::ModalTab(tab));
-            }
-        }
-        match self.active_tab {
-            MenuTab::Duel => {
-                for (idx, &preset) in DuelPreset::ALL.iter().enumerate() {
-                    if duel_preset_card_rect(idx).contains(lx, ly) {
-                        return Some(UiHit::DuelPresetCard(preset));
-                    }
-                }
-                if DUEL_AI_SELECTOR_RECT.contains(lx, ly) {
-                    return Some(UiHit::DuelCycleAiKind);
-                }
-                if DUEL_RULE_BRAWL_RECT.contains(lx, ly) {
-                    return Some(UiHit::DuelToggleBrawl);
-                }
-                if DUEL_RULE_MAZE_RECT.contains(lx, ly) {
-                    return Some(UiHit::DuelToggleLargeMaze);
-                }
-                if DUEL_RULE_MOUSE_RECT.contains(lx, ly) {
-                    return Some(UiHit::DuelCycleMouse);
-                }
-                if DUEL_START_RECT.contains(lx, ly) {
-                    return Some(UiHit::DuelStartMatch);
-                }
-                if DUEL_RESUME_RECT.contains(lx, ly) {
-                    return Some(UiHit::DuelResumeMatch);
-                }
-                None
-            }
-            MenuTab::Multi => {
-                if MULTI_SUBTAB_BUILDER_RECT.contains(lx, ly) {
-                    return Some(UiHit::MultiSwitchSubTab(MultiSubTab::FreeBuilder));
-                }
-                if MULTI_SUBTAB_ONLINE_RECT.contains(lx, ly) {
-                    return Some(UiHit::MultiSwitchSubTab(MultiSubTab::OnlineLobby));
-                }
-                match self.multi_subtab {
-                    MultiSubTab::FreeBuilder => self.hit_test_builder_local(lx, ly),
-                    MultiSubTab::OnlineLobby => self.hit_test_lobby_local(lx, ly),
-                }
-            }
-            MenuTab::Settings => self.hit_test_settings_local(lx, ly),
-            MenuTab::Replay => self.hit_test_replay_local(lx, ly),
-        }
-    }
-
-    fn hit_test_builder_local(&self, lx: f32, ly: f32) -> Option<UiHit> {
-        if BUILDER_COUNT_DEC_RECT.contains(lx, ly) {
-            return Some(UiHit::BuilderCountDec);
-        }
-        if BUILDER_COUNT_INC_RECT.contains(lx, ly) {
-            return Some(UiHit::BuilderCountInc);
-        }
-        for (idx, &(tpl, _)) in BUILDER_TEMPLATES.iter().enumerate() {
-            if builder_template_rect(idx).contains(lx, ly) {
-                return Some(UiHit::BuilderApplyTemplate(tpl));
-            }
-        }
-        for slot in 0..8 {
-            if slot < self.builder_count {
-                if builder_seat_control_rect(slot).contains(lx, ly) {
-                    return Some(UiHit::BuilderSeatControl(slot));
-                }
-                if builder_seat_team_rect(slot).contains(lx, ly) {
-                    return Some(UiHit::BuilderSeatTeam(slot));
-                }
-            } else if builder_seat_card_rect(slot).contains(lx, ly) {
-                return Some(UiHit::BuilderActivateSeat(slot));
-            }
-        }
-        if BUILDER_RULE_BRAWL_RECT.contains(lx, ly) {
-            return Some(UiHit::BuilderToggleBrawl);
-        }
-        if BUILDER_RULE_MAZE_RECT.contains(lx, ly) {
-            return Some(UiHit::BuilderToggleLargeMaze);
-        }
-        if BUILDER_START_RECT.contains(lx, ly) {
-            return Some(UiHit::BuilderStartMatch);
-        }
-        if BUILDER_RESUME_RECT.contains(lx, ly) {
-            return Some(UiHit::DuelResumeMatch);
-        }
-        None
-    }
-
-    fn hit_test_lobby_local(&self, lx: f32, ly: f32) -> Option<UiHit> {
-        if LOBBY_FIELD_WS_RECT.contains(lx, ly) {
-            return Some(UiHit::LobbyFocusField(FIELD_ID_WS_URL));
-        }
-        if LOBBY_FIELD_ROOM_RECT.contains(lx, ly) {
-            return Some(UiHit::LobbyFocusField(FIELD_ID_ROOM_ID));
-        }
-        if LOBBY_FIELD_NAME_RECT.contains(lx, ly) {
-            return Some(UiHit::LobbyFocusField(FIELD_ID_NICKNAME));
-        }
-        if LOBBY_ROLE_RECT.contains(lx, ly) {
-            return Some(UiHit::LobbyToggleRole);
-        }
-        if LOBBY_CONNECT_RECT.contains(lx, ly) {
-            return Some(UiHit::LobbyConnectOrDisconnect);
-        }
-        if LOBBY_INVITE_RECT.contains(lx, ly) {
-            return Some(UiHit::LobbyCopyInvite);
-        }
-        if LOBBY_CAP_DEC_RECT.contains(lx, ly) {
-            return Some(UiHit::LobbyHostCapDec);
-        }
-        if LOBBY_CAP_INC_RECT.contains(lx, ly) {
-            return Some(UiHit::LobbyHostCapInc);
-        }
-        if LOBBY_BOT_KIND_RECT.contains(lx, ly) {
-            return Some(UiHit::LobbyCycleAddBotKind);
-        }
-        if LOBBY_ADD_BOT_RECT.contains(lx, ly) {
-            return Some(UiHit::LobbyHostAddBot);
-        }
-        if LOBBY_REM_BOT_RECT.contains(lx, ly) {
-            return Some(UiHit::LobbyHostRemoveBot);
-        }
-        if self.net_client.state() == NetConnState::InLobby && self.net_client.is_host() {
-            for slot in 0..8 {
-                if self
-                    .net_client
-                    .seats()
-                    .get(slot)
-                    .is_some_and(|s| s.occupied)
-                    && lobby_seat_team_rect(slot).contains(lx, ly)
-                {
-                    return Some(UiHit::LobbySeatTeam(slot));
-                }
-            }
-        }
-        if LOBBY_BRAWL_RECT.contains(lx, ly) {
-            return Some(UiHit::LobbyHostToggleBrawl);
-        }
-        if LOBBY_MAZE_RECT.contains(lx, ly) {
-            return Some(UiHit::LobbyHostToggleLargeMaze);
-        }
-        if LOBBY_READY_RECT.contains(lx, ly) {
-            return Some(UiHit::LobbyToggleReady);
-        }
-        if LOBBY_START_RECT.contains(lx, ly) {
-            return Some(UiHit::LobbyHostStartMatch);
-        }
-        if LOBBY_RESUME_RECT.contains(lx, ly) {
-            return Some(UiHit::DuelResumeMatch);
-        }
-        None
-    }
-
-    fn hit_test_settings_local(&self, lx: f32, ly: f32) -> Option<UiHit> {
-        // Left column (0..7)
-        if settings_cell_pill_rect(0, 0).contains(lx, ly) {
-            return Some(UiHit::SettingsCycleMouse);
-        }
-        let (b_dec, b_inc) = settings_cell_stepper_rects(0, 1);
-        if b_dec.contains(lx, ly) {
-            return Some(UiHit::SettingsBulletsDec);
-        }
-        if b_inc.contains(lx, ly) {
-            return Some(UiHit::SettingsBulletsInc);
-        }
-        let (c_dec, c_inc) = settings_cell_stepper_rects(0, 2);
-        if c_dec.contains(lx, ly) {
-            return Some(UiHit::SettingsCrateMaxDec);
-        }
-        if c_inc.contains(lx, ly) {
-            return Some(UiHit::SettingsCrateMaxInc);
-        }
-        if settings_cell_pill_rect(0, 3).contains(lx, ly) {
-            return Some(UiHit::SettingsCycleCrateSpeed);
-        }
-        if settings_cell_pill_rect(0, 4).contains(lx, ly) {
-            return Some(UiHit::SettingsToggleSmoothCollision);
-        }
-        if settings_cell_pill_rect(0, 5).contains(lx, ly) {
-            return Some(UiHit::SettingsCycleTouchMode);
-        }
-        if settings_cell_pill_rect(0, 6).contains(lx, ly) {
-            return Some(UiHit::SettingsToggleFloatingStick);
-        }
-
-        // Right column (0..7)
-        if settings_cell_pill_rect(1, 0).contains(lx, ly) {
-            return Some(UiHit::SettingsCyclePacing);
-        }
-        if settings_cell_pill_rect(1, 1).contains(lx, ly) {
-            return Some(UiHit::SettingsCycleLabelMode);
-        }
-        if settings_cell_pill_rect(1, 2).contains(lx, ly) {
-            return Some(UiHit::SettingsToggleMute);
-        }
-        let (v_dec, v_inc) = settings_cell_stepper_rects(1, 3);
-        if v_dec.contains(lx, ly) {
-            return Some(UiHit::SettingsVolumeDec);
-        }
-        if v_inc.contains(lx, ly) {
-            return Some(UiHit::SettingsVolumeInc);
-        }
-        if settings_cell_pill_rect(1, 4).contains(lx, ly) {
-            return Some(UiHit::SettingsToggleSkin);
-        }
-        if settings_cell_pill_rect(1, 5).contains(lx, ly) {
-            return Some(UiHit::SettingsToggleProbes);
-        }
-        if settings_cell_pill_rect(1, 6).contains(lx, ly) {
-            return Some(UiHit::SettingsToggleTouchPinned);
-        }
-
-        if self.coarse_pointer_device {
-            return MOBILE_SETTINGS_FOOTER.iter()
-                .find_map(|&(hit, rect)| rect.contains(lx, ly).then_some(hit));
-        }
-        if SETTINGS_TOUCH_EDITOR_RECT.contains(lx, ly) {
-            return Some(UiHit::SettingsOpenTouchEditor);
-        }
-        if SETTINGS_RESUME_RECT.contains(lx, ly) {
-            return Some(UiHit::DuelResumeMatch);
-        }
-        None
-    }
-
-    fn hit_test_replay_local(&self, lx: f32, ly: f32) -> Option<UiHit> {
-        if REPLAY_IMPORT_RECT.contains(lx, ly) {
-            return Some(UiHit::ReplayImportLocal);
-        }
-        if REPLAY_EXPORT_RECT.contains(lx, ly) {
-            return Some(UiHit::ReplayExportLatest);
-        }
-        if REPLAY_REFRESH_RECT.contains(lx, ly) {
-            return Some(UiHit::ReplayRefreshCatalogs);
-        }
-        let total = self.total_workshop_replays();
-        let start = self.replay_page * REPLAY_ROWS_PER_PAGE;
-        for row in 0..REPLAY_ROWS_PER_PAGE {
-            if start + row < total && replay_list_row_rect(row).contains(lx, ly) {
-                return Some(UiHit::ReplayPlayRow(row));
-            }
-        }
-        if self.replay_page > 0 && REPLAY_PREV_PAGE_RECT.contains(lx, ly) {
-            return Some(UiHit::ReplayPagePrev);
-        }
-        if start + REPLAY_ROWS_PER_PAGE < total && REPLAY_NEXT_PAGE_RECT.contains(lx, ly) {
-            return Some(UiHit::ReplayPageNext);
-        }
-
-        if self.skin_packs.len() > MOD_ROWS_PER_SECTION && SKIN_PAGE_RECT.contains(lx, ly) {
-            return Some(UiHit::SkinPageCycle);
-        }
-        let skin_start = self.skin_page * MOD_ROWS_PER_SECTION;
-        for row in 0..MOD_ROWS_PER_SECTION {
-            if skin_start + row < self.skin_packs.len() && skin_mod_row_rect(row).contains(lx, ly) {
-                return Some(UiHit::SkinSelectRow(row));
-            }
-        }
-
-        if self.sound_packs.len() > MOD_ROWS_PER_SECTION && SOUND_PAGE_RECT.contains(lx, ly) {
-            return Some(UiHit::SoundPageCycle);
-        }
-        let sound_start = self.sound_page * MOD_ROWS_PER_SECTION;
-        for row in 0..MOD_ROWS_PER_SECTION {
-            if sound_start + row < self.sound_packs.len()
-                && sound_mod_row_rect(row).contains(lx, ly)
-            {
-                return Some(UiHit::SoundSelectRow(row));
-            }
-        }
-
-        if WORKSHOP_RESUME_RECT.contains(lx, ly) {
-            return Some(UiHit::DuelResumeMatch);
-        }
-        None
-    }
-
     fn apply_ui_hit(&mut self, hit: UiHit) {
         match hit {
-            UiHit::Rail(btn) => match btn {
-                RailButton::ToggleMenu => self.set_menu_open(!self.menu_open),
-                RailButton::PickDuel => {
-                    self.set_active_tab(MenuTab::Duel);
-                    self.set_menu_open(true);
+            UiHit::MenuButton => self.toggle_menu_from_battle(),
+            UiHit::MenuBack => self.set_active_tab(MenuTab::Home),
+            UiHit::HomeRestart => {
+                self.trigger_restart_round();
+                self.set_menu_open(false);
+            }
+            UiHit::SetMode(mode) => {
+                self.pending_mode = mode;
+                self.emit_save_preferences();
+            }
+            UiHit::SetLargeMaze(_)
+                if self.active_tab == MenuTab::Multi && self.builder_count >= 5 =>
+            {
+                self.show_toast("5 人及以上固定用大迷宫，4 人及以下可选");
+            }
+            UiHit::SetLargeMaze(large) => {
+                self.pending_large_maze = large;
+                self.emit_save_preferences();
+            }
+            UiHit::SettingsSection(section) => {
+                self.settings_section = section.min(menu::SETTINGS_SECTIONS.len() as u8 - 1);
+            }
+            UiHit::SettingsToggleBulletTrails => {
+                let on = !self.session.bullet_trails();
+                self.session.set_bullet_trails(on);
+                self.emit_save_preferences();
+            }
+            UiHit::DevSpawnCrate => {
+                if self.replay_player.is_none()
+                    && self.net_client.state() == NetConnState::Disconnected
+                {
+                    let _ = self.session.spawn_debug_crate();
                 }
-                RailButton::Restart => self.trigger_restart_round(),
-                RailButton::ToggleBrawl => self.trigger_toggle_brawl(),
-                RailButton::SpawnCrate => {
-                    if self.replay_player.is_none()
-                        && self.net_client.state() == NetConnState::Disconnected
-                    {
-                        let _ = self.session.spawn_debug_crate();
-                    }
-                }
-                RailButton::CycleMouse => self.cycle_mouse_mode_and_save(),
-                RailButton::ToggleAudio => self.toggle_audio_mute_and_emit(),
-                RailButton::CyclePacing => {
-                    let _ = self.session.cycle_pacing();
-                    self.emit_save_preferences();
-                }
-                RailButton::OpenSettings => {
-                    self.set_active_tab(MenuTab::Settings);
-                    self.set_menu_open(true);
-                }
-            },
+            }
             UiHit::OnlineSyncSnapshot => {
                 self.net_client.request_snapshot_sync();
                 self.pump_net_client_queues();
                 self.show_toast("已请求服务器状态快照同步");
             }
-            UiHit::ModalClose | UiHit::DuelResumeMatch => self.set_menu_open(false),
+            UiHit::DuelResumeMatch => self.set_menu_open(false),
             UiHit::ModalTab(tab) => self.set_active_tab(tab),
 
             // Tab 1: Duel
@@ -4294,28 +3724,10 @@ impl ClientApp {
                 self.pending_preset = DuelPreset::VsLaika;
                 self.duel_ai_kind = self.next_available_bot_kind(self.duel_ai_kind);
             }
-            UiHit::DuelToggleBrawl | UiHit::BuilderToggleBrawl => {
-                self.pending_mode=self.pending_mode.next();
-                self.emit_save_preferences();
-            }
-            UiHit::BuilderToggleLargeMaze if self.builder_count >= 5 => {
-                self.show_toast("5 人及以上固定用大迷宫，4 人及以下可选");
-            }
-            UiHit::DuelToggleLargeMaze | UiHit::BuilderToggleLargeMaze => {
-                self.pending_large_maze = !self.pending_large_maze;
-                self.emit_save_preferences();
-            }
             UiHit::DuelCycleMouse | UiHit::SettingsCycleMouse => self.cycle_mouse_mode_and_save(),
             UiHit::DuelStartMatch => self.start_selected_duel(),
 
             // Tab 2: Multi
-            UiHit::MultiSwitchSubTab(sub) => {
-                if self.multi_subtab != sub {
-                    self.focused_field = None;
-                    self.ime_composing = false;
-                }
-                self.multi_subtab = sub;
-            }
             UiHit::BuilderCountDec => {
                 self.builder_count = self.builder_count.saturating_sub(1).max(2);
             }
@@ -4499,7 +3911,7 @@ impl ClientApp {
                 self.clamp_replay_page();
             }
             UiHit::ReplayPlayRow(row) => {
-                let idx = self.replay_page * REPLAY_ROWS_PER_PAGE + row;
+                let idx = self.replay_page * menu::REPLAY_ROWS + row;
                 let mem_len = self.memory_len();
                 if let Some((_, bytes)) = self.memory_payload(idx) {
                     let title = self.memory_metadata(idx).unwrap().0.to_owned();
@@ -4515,13 +3927,13 @@ impl ClientApp {
                 }
             }
             UiHit::SkinPageCycle => {
-                let pages = (self.skin_packs.len() + MOD_ROWS_PER_SECTION - 1)
+                let pages = (self.skin_packs.len() + menu::MOD_ROWS - 1)
                     .max(1)
-                    / MOD_ROWS_PER_SECTION;
+                    / menu::MOD_ROWS;
                 self.skin_page = (self.skin_page + 1) % pages.max(1);
             }
             UiHit::SkinSelectRow(row) => {
-                let idx = self.skin_page * MOD_ROWS_PER_SECTION + row;
+                let idx = self.skin_page * menu::MOD_ROWS + row;
                 if let Some(pack) = self.skin_packs.get(idx).cloned() {
                     self.selected_skin_id.clone_from(&pack.id);
                     self.host_commands.push(HostCommand::SelectSkinPack {
@@ -4532,13 +3944,13 @@ impl ClientApp {
                 }
             }
             UiHit::SoundPageCycle => {
-                let pages = (self.sound_packs.len() + MOD_ROWS_PER_SECTION - 1)
+                let pages = (self.sound_packs.len() + menu::MOD_ROWS - 1)
                     .max(1)
-                    / MOD_ROWS_PER_SECTION;
+                    / menu::MOD_ROWS;
                 self.sound_page = (self.sound_page + 1) % pages.max(1);
             }
             UiHit::SoundSelectRow(row) => {
-                let idx = self.sound_page * MOD_ROWS_PER_SECTION + row;
+                let idx = self.sound_page * menu::MOD_ROWS + row;
                 if let Some(pack) = self.sound_packs.get(idx).cloned() {
                     self.selected_sound_id.clone_from(&pack.id);
                     self.host_commands.push(HostCommand::SelectSoundPack {
@@ -4776,2447 +4188,6 @@ impl ClientApp {
         painter.set_transform(Affine2d::IDENTITY);
     }
 
-    // --- Layer 4: Right Light-4399 9-Button Quick Rail ---
-
-    fn draw_right_rail(&self, painter: &mut dyn Painter, viewport: Viewport) {
-        let rail = self.rail_geom(viewport);
-        let s = rail.scale;
-        painter.set_transform(Affine2d::scale(viewport.dpr, viewport.dpr));
-
-        painter.fill_rounded_rect(
-            rail.panel_css.x,
-            rail.panel_css.y + 2.0 * s,
-            rail.panel_css.w,
-            rail.panel_css.h,
-            10.0 * s,
-            Rgba::rgba(0x0F172A, 24),
-        );
-        painter.fill_rounded_rect(
-            rail.panel_css.x,
-            rail.panel_css.y,
-            rail.panel_css.w,
-            rail.panel_css.h,
-            10.0 * s,
-            Rgba::rgba(COL_SUB_BG, 238),
-        );
-        painter.stroke_rounded_rect(
-            rail.panel_css.x,
-            rail.panel_css.y,
-            rail.panel_css.w,
-            rail.panel_css.h,
-            10.0 * s,
-            Rgba::rgb(COL_BORDER),
-            StrokeStyle::solid((1.1 * s).max(0.9)),
-        );
-
-        if rail.compact {
-            let (x, y) = rail.panel_css.center();
-            draw_fitted_text(painter, "菜单/快捷", x, y, rail.panel_css.w - 6.0,
-                TextStyle { size_px: (12.2 * s).max(9.0), weight_bold: true,
-                            color: Rgba::rgb(COL_TEXT_MAIN), align: TextAlign::Center,
-                            baseline: TextBaseline::Middle });
-            painter.set_transform(Affine2d::IDENTITY);
-            return;
-        }
-        for &(btn, rect) in &rail.buttons_css {
-            let hovered = self.hovered_hit == Some(UiHit::Rail(btn));
-            let (label, bg_rgb, fg_rgb, border_opt) = self.rail_button_visual(btn, hovered);
-            let r = 6.5 * s;
-
-            painter.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, r, Rgba::rgb(bg_rgb));
-            if let Some(border_rgb) = border_opt {
-                painter.stroke_rounded_rect(
-                    rect.x,
-                    rect.y,
-                    rect.w,
-                    rect.h,
-                    r,
-                    Rgba::rgb(border_rgb),
-                    StrokeStyle::solid((1.1 * s).max(0.85)),
-                );
-            }
-            let (cx, cy) = rect.center();
-            draw_fitted_text(
-                painter,
-                &label,
-                cx,
-                cy,
-                rect.w - 10.0 * s,
-                TextStyle {
-                    size_px: 12.2 * s,
-                    weight_bold: true,
-                    color: Rgba::rgb(fg_rgb),
-                    align: TextAlign::Center,
-                    baseline: TextBaseline::Middle,
-                },
-            );
-        }
-
-        painter.set_transform(Affine2d::IDENTITY);
-    }
-
-    fn rail_button_visual(
-        &self,
-        btn: RailButton,
-        hovered: bool,
-    ) -> (Cow<'static, str>, u32, u32, Option<u32>) {
-        let white_btn = |text: Cow<'static, str>| {
-            let bg = if hovered { COL_HEADER_BG } else { COL_CARD_BG };
-            let border = if hovered { 0x94A3B8 } else { COL_BORDER };
-            (text, bg, COL_TEXT_MAIN, Some(border))
-        };
-
-        match btn {
-            RailButton::ToggleMenu => {
-                if self.menu_open {
-                    let bg = if hovered { COL_INK_HOVER } else { COL_INK_DARK };
-                    (Cow::Borrowed("关闭"), bg, COL_CARD_BG, None)
-                } else {
-                    let bg = if hovered { COL_RED_HOVER } else { COL_RED_4399 };
-                    (Cow::Borrowed("菜单"), bg, COL_CARD_BG, None)
-                }
-            }
-            RailButton::PickDuel => {
-                if self.menu_open && self.active_tab == MenuTab::Duel {
-                    (
-                        Cow::Borrowed("1v1选敌"),
-                        COL_RED_TINT,
-                        COL_RED_4399,
-                        Some(COL_RED_4399),
-                    )
-                } else {
-                    white_btn(Cow::Borrowed("1v1选敌"))
-                }
-            }
-            RailButton::Restart => {
-                let bg = if hovered {
-                    COL_BLUE_HOVER
-                } else {
-                    COL_BLUE_ACTION
-                };
-                (Cow::Borrowed("重开 (R)"), bg, COL_CARD_BG, None)
-            }
-            RailButton::ToggleBrawl => {
-                let next=self.selected_mode();
-                let current=self.net_client.battle().unwrap_or_else(||self.session.battle()).mode();
-                let title=if current==next {Cow::Borrowed(current.label())} else {Cow::Owned(format!("下局:{}",next.label()))};
-                if next!=tank_core::MatchMode::Classic {
-                    (title,if hovered {COL_ORANGE_HOVER} else {COL_ORANGE_BRAWL},COL_CARD_BG,None)
-                } else {white_btn(title)}
-            }
-            RailButton::SpawnCrate => white_btn(Cow::Borrowed("刷箱 (C)")),
-            RailButton::CycleMouse => {
-                let mode = self.session.mouse().mode();
-                let label = Cow::Borrowed(mode.short_label());
-                match mode {
-                    MouseMode::Off => white_btn(label),
-                    MouseMode::Classic => (
-                        label,
-                        if hovered { 0xFFE4E6 } else { COL_RED_TINT },
-                        COL_RED_4399,
-                        Some(COL_RED_4399),
-                    ),
-                    MouseMode::New => (
-                        label,
-                        if hovered { 0xDBEAFE } else { COL_BLUE_TINT },
-                        COL_BLUE_HOVER,
-                        Some(COL_BLUE_ACTION),
-                    ),
-                }
-            }
-            RailButton::ToggleAudio => {
-                if self.session.audio_muted() {
-                    (
-                        Cow::Borrowed("音效:静音"),
-                        if hovered { 0xE2E8F0 } else { COL_HEADER_BG },
-                        COL_TEXT_SUB,
-                        Some(COL_BORDER),
-                    )
-                } else {
-                    white_btn(Cow::Borrowed("音效:开"))
-                }
-            }
-            RailButton::CyclePacing => {
-                let raw = self.session.pacing().short_label();
-                let text = if raw.contains(':') {
-                    Cow::Borrowed(raw)
-                } else {
-                    Cow::Owned(format!("帧率:{raw}"))
-                };
-                white_btn(text)
-            }
-            RailButton::OpenSettings => {
-                if self.menu_open && self.active_tab == MenuTab::Settings {
-                    (
-                        Cow::Borrowed("设置"),
-                        COL_RED_TINT,
-                        COL_RED_4399,
-                        Some(COL_RED_4399),
-                    )
-                } else {
-                    white_btn(Cow::Borrowed("设置"))
-                }
-            }
-        }
-    }
-
-    // --- Layer 5: Centered 760x540 Light-4399 4-Tab Floating Modal ---
-
-    fn draw_modal(&self, painter: &mut dyn Painter, viewport: Viewport) {
-        let modal = self.modal_geom(viewport);
-        painter.set_transform(modal.local_to_backing(viewport.dpr));
-
-        painter.fill_rounded_rect(
-            0.0,
-            7.0,
-            MODAL_LOGICAL_W,
-            MODAL_LOGICAL_H,
-            14.0,
-            Rgba::rgba(0x0F172A, 56),
-        );
-        painter.fill_rounded_rect(
-            0.0,
-            0.0,
-            MODAL_LOGICAL_W,
-            MODAL_LOGICAL_H,
-            14.0,
-            Rgba::rgb(COL_CARD_BG),
-        );
-
-        painter.save();
-        painter.clip_rect(0.0, 0.0, MODAL_LOGICAL_W, 62.0);
-        painter.fill_rounded_rect(
-            0.0,
-            0.0,
-            MODAL_LOGICAL_W,
-            80.0,
-            14.0,
-            Rgba::rgb(COL_HEADER_BG),
-        );
-        painter.restore();
-        painter.stroke_line(
-            0.0,
-            62.0,
-            MODAL_LOGICAL_W,
-            62.0,
-            Rgba::rgb(COL_BORDER_SOFT),
-            StrokeStyle::solid(1.0),
-        );
-        painter.stroke_rounded_rect(
-            0.0,
-            0.0,
-            MODAL_LOGICAL_W,
-            MODAL_LOGICAL_H,
-            14.0,
-            Rgba::rgb(COL_BORDER),
-            StrokeStyle::solid(1.5),
-        );
-
-        // Top Bar Left: "4399" Red Badge + Brand Title
-        painter.fill_rounded_rect(16.0, 16.0, 48.0, 30.0, 7.0, Rgba::rgb(COL_RED_4399));
-        draw_fitted_text(
-            painter,
-            "4399",
-            40.0,
-            31.0,
-            42.0,
-            TextStyle {
-                size_px: 14.5,
-                weight_bold: true,
-                color: Rgba::WHITE,
-                align: TextAlign::Center,
-                baseline: TextBaseline::Middle,
-            },
-        );
-        draw_fitted_text(
-            painter,
-            "坦克动荡 · 纯 Rust 网页版",
-            72.0,
-            31.0,
-            170.0,
-            TextStyle {
-                size_px: 13.8,
-                weight_bold: true,
-                color: Rgba::rgb(COL_TEXT_MAIN),
-                align: TextAlign::Left,
-                baseline: TextBaseline::Middle,
-            },
-        );
-
-        // Top Bar Middle: 4 Tab Capsules
-        for (idx, &tab) in MenuTab::ALL.iter().enumerate() {
-            let rect = modal_tab_rect(idx);
-            let active = self.active_tab == tab;
-            let hovered = self.hovered_hit == Some(UiHit::ModalTab(tab));
-            let (bg, fg, border_opt) = if active {
-                (COL_INK_DARK, COL_CARD_BG, None)
-            } else if hovered {
-                (0xE8EEF5, COL_TEXT_MAIN, Some(0x94A3B8))
-            } else {
-                (COL_CARD_BG, COL_TEXT_SUB, Some(COL_BORDER))
-            };
-            painter.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 8.0, Rgba::rgb(bg));
-            if let Some(b_col) = border_opt {
-                painter.stroke_rounded_rect(
-                    rect.x,
-                    rect.y,
-                    rect.w,
-                    rect.h,
-                    8.0,
-                    Rgba::rgb(b_col),
-                    StrokeStyle::solid(1.0),
-                );
-            } else {
-                painter.fill_rounded_rect(
-                    rect.x + 18.0,
-                    rect.y + rect.h - 3.5,
-                    rect.w - 36.0,
-                    2.5,
-                    1.2,
-                    Rgba::rgb(COL_RED_4399),
-                );
-            }
-            let (cx, cy) = rect.center();
-            draw_fitted_text(
-                painter,
-                tab.label(),
-                cx,
-                cy,
-                rect.w - 12.0,
-                TextStyle {
-                    size_px: 13.0,
-                    weight_bold: true,
-                    color: Rgba::rgb(fg),
-                    align: TextAlign::Center,
-                    baseline: TextBaseline::Middle,
-                },
-            );
-        }
-
-        // Top Bar Right: "× 关闭" Button
-        let close_hovered = self.hovered_hit == Some(UiHit::ModalClose);
-        let close_bg = if close_hovered { COL_RED_TINT } else { COL_CARD_BG };
-        let close_fg = if close_hovered { COL_RED_4399 } else { COL_TEXT_MAIN };
-        let close_border = if close_hovered { COL_RED_4399 } else { COL_BORDER };
-        painter.fill_rounded_rect(
-            MODAL_CLOSE_RECT.x,
-            MODAL_CLOSE_RECT.y,
-            MODAL_CLOSE_RECT.w,
-            MODAL_CLOSE_RECT.h,
-            8.0,
-            Rgba::rgb(close_bg),
-        );
-        painter.stroke_rounded_rect(
-            MODAL_CLOSE_RECT.x,
-            MODAL_CLOSE_RECT.y,
-            MODAL_CLOSE_RECT.w,
-            MODAL_CLOSE_RECT.h,
-            8.0,
-            Rgba::rgb(close_border),
-            StrokeStyle::solid(1.1),
-        );
-        let (ccx, ccy) = MODAL_CLOSE_RECT.center();
-        draw_fitted_text(
-            painter,
-            "× 关闭",
-            ccx,
-            ccy,
-            MODAL_CLOSE_RECT.w - 10.0,
-            TextStyle {
-                size_px: 13.0,
-                weight_bold: true,
-                color: Rgba::rgb(close_fg),
-                align: TextAlign::Center,
-                baseline: TextBaseline::Middle,
-            },
-        );
-
-        match self.active_tab {
-            MenuTab::Duel => self.draw_tab_duel(painter),
-            MenuTab::Multi => self.draw_tab_multi(painter),
-            MenuTab::Settings => self.draw_tab_settings(painter),
-            MenuTab::Replay => self.draw_tab_replay(painter),
-        }
-
-        if self.active_tab == MenuTab::Settings && self.coarse_pointer_device {
-            painter.set_transform(Affine2d::IDENTITY);
-            return;
-        }
-        // Unified Footer Shortcut Strip (NO trail key anywhere!)
-        painter.stroke_line(
-            22.0,
-            496.0,
-            MODAL_LOGICAL_W - 22.0,
-            496.0,
-            Rgba::rgb(COL_BORDER_SOFT),
-            StrokeStyle::solid(1.0),
-        );
-        draw_fitted_text(
-            painter,
-            "快捷键: 1~4 页签 · R 重开 · Z 鼠标模式 · L 名牌三态 · U 静音 · V 贴图/矢量 · P 探针 · F4 帧率 · G 回放接管",
-            MODAL_LOGICAL_W * 0.5,
-            517.0,
-            MODAL_LOGICAL_W - 44.0,
-            TextStyle {
-                size_px: 11.4,
-                weight_bold: false,
-                color: Rgba::rgb(COL_TEXT_MUTED),
-                align: TextAlign::Center,
-                baseline: TextBaseline::Middle,
-            },
-        );
-
-        painter.set_transform(Affine2d::IDENTITY);
-    }
-
-    // --- Tab 1: 原版 1v1 + AI 对手选择 ---
-
-    fn draw_tab_duel(&self, painter: &mut dyn Painter) {
-        draw_fitted_text(
-            painter,
-            "选择原版单机 / 同屏对战模式",
-            24.0,
-            82.0,
-            440.0,
-            TextStyle {
-                size_px: 13.5,
-                weight_bold: true,
-                color: Rgba::rgb(COL_TEXT_MAIN),
-                align: TextAlign::Left,
-                baseline: TextBaseline::Middle,
-            },
-        );
-        draw_fitted_text(
-            painter,
-            "操作指南与对手 AI 切换",
-            492.0,
-            82.0,
-            240.0,
-            TextStyle {
-                size_px: 13.0,
-                weight_bold: true,
-                color: Rgba::rgb(COL_TEXT_SUB),
-                align: TextAlign::Left,
-                baseline: TextBaseline::Middle,
-            },
-        );
-
-        let ai_name = self.bot_display_name(self.duel_ai_kind);
-        for (idx, &preset) in DuelPreset::ALL.iter().enumerate() {
-            let rect = duel_preset_card_rect(idx);
-            let selected = self.pending_preset == preset;
-            let hovered = self.hovered_hit == Some(UiHit::DuelPresetCard(preset));
-
-            let bg = if selected {
-                COL_RED_TINT
-            } else if hovered {
-                COL_SUB_BG
-            } else {
-                COL_CARD_BG
-            };
-            let border = if selected {
-                COL_RED_4399
-            } else if hovered {
-                0x94A3B8
-            } else {
-                COL_BORDER
-            };
-            let bw = if selected { 2.0 } else { 1.2 };
-
-            painter.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 10.0, Rgba::rgb(bg));
-            painter.stroke_rounded_rect(
-                rect.x,
-                rect.y,
-                rect.w,
-                rect.h,
-                10.0,
-                Rgba::rgb(border),
-                StrokeStyle::solid(bw),
-            );
-            if selected {
-                painter.fill_rounded_rect(
-                    rect.x + 1.0,
-                    rect.y + 10.0,
-                    4.0,
-                    rect.h - 20.0,
-                    2.0,
-                    Rgba::rgb(COL_RED_4399),
-                );
-            }
-
-            let badge_text = preset.badge();
-            let badge_w = (painter.measure_text(badge_text, 10.8, true) + 14.0).clamp(52.0, 124.0);
-            let (badge_bg, badge_fg) = if selected {
-                (COL_RED_4399, COL_CARD_BG)
-            } else {
-                (COL_HEADER_BG, COL_TEXT_SUB)
-            };
-            painter.fill_rounded_rect(
-                rect.x + 14.0,
-                rect.y + 12.0,
-                badge_w,
-                20.0,
-                5.0,
-                Rgba::rgb(badge_bg),
-            );
-            draw_fitted_text(
-                painter,
-                badge_text,
-                rect.x + 14.0 + badge_w * 0.5,
-                rect.y + 22.0,
-                badge_w - 8.0,
-                TextStyle {
-                    size_px: 10.8,
-                    weight_bold: true,
-                    color: Rgba::rgb(badge_fg),
-                    align: TextAlign::Center,
-                    baseline: TextBaseline::Middle,
-                },
-            );
-
-            let card_title: Cow<'_, str> = if preset == DuelPreset::VsLaika {
-                Cow::Owned(format!("单机挑战 {ai_name}"))
-            } else {
-                Cow::Borrowed(preset.title())
-            };
-            draw_fitted_text(
-                painter,
-                &card_title,
-                rect.x + 14.0,
-                rect.y + 52.0,
-                rect.w - 26.0,
-                TextStyle {
-                    size_px: 15.2,
-                    weight_bold: true,
-                    color: Rgba::rgb(COL_TEXT_MAIN),
-                    align: TextAlign::Left,
-                    baseline: TextBaseline::Middle,
-                },
-            );
-            draw_fitted_text(
-                painter,
-                preset.subtitle(),
-                rect.x + 14.0,
-                rect.y + 76.0,
-                rect.w - 26.0,
-                TextStyle {
-                    size_px: 12.0,
-                    weight_bold: false,
-                    color: Rgba::rgb(COL_TEXT_SUB),
-                    align: TextAlign::Left,
-                    baseline: TextBaseline::Middle,
-                },
-            );
-
-            let status_note = if selected {
-                if preset == DuelPreset::VsLaika && self.duel_ai_kind != 0 {
-                    "● 已选高阶 AI (Enter 自动建房)"
-                } else {
-                    "● 已选模式 (按 Enter 开战)"
-                }
-            } else {
-                "点击选择此模式"
-            };
-            draw_fitted_text(
-                painter,
-                status_note,
-                rect.x + 14.0,
-                rect.y + 98.0,
-                rect.w - 26.0,
-                TextStyle {
-                    size_px: 11.0,
-                    weight_bold: selected,
-                    color: Rgba::rgb(if selected { COL_RED_4399 } else { COL_TEXT_MUTED }),
-                    align: TextAlign::Left,
-                    baseline: TextBaseline::Middle,
-                },
-            );
-        }
-
-        // Right Controls Guide Card
-        painter.fill_rounded_rect(490.0, 102.0, 248.0, 160.0, 10.0, Rgba::rgb(COL_SUB_BG));
-        painter.stroke_rounded_rect(
-            490.0,
-            102.0,
-            248.0,
-            160.0,
-            10.0,
-            Rgba::rgb(COL_BORDER_SOFT),
-            StrokeStyle::solid(1.2),
-        );
-        draw_fitted_text(
-            painter,
-            "键鼠 / 触屏操控与沙盒试枪",
-            504.0,
-            122.0,
-            220.0,
-            TextStyle {
-                size_px: 13.0,
-                weight_bold: true,
-                color: Rgba::rgb(COL_TEXT_MAIN),
-                align: TextAlign::Left,
-                baseline: TextBaseline::Middle,
-            },
-        );
-        let guide_lines = [
-            "1P: WASD+空格/Q (单人兼容方向键+M)",
-            "2P: 方向键 + M   |   3P: IJKL + O",
-            "鼠标 (Z): 4399 经典 360° 瞬转直行",
-            "手机/平板: 左摇杆 + 右独立连发开火",
-            "沙盒试枪: 1-8 切枪 · 9 蛮牛 · 0 护盾",
-        ];
-        for (i, line) in guide_lines.iter().enumerate() {
-            draw_fitted_text(
-                painter,
-                line,
-                504.0,
-                147.0 + (i as f32) * 22.5,
-                222.0,
-                TextStyle {
-                    size_px: 11.3,
-                    weight_bold: false,
-                    color: Rgba::rgb(COL_TEXT_SUB),
-                    align: TextAlign::Left,
-                    baseline: TextBaseline::Middle,
-                },
-            );
-        }
-
-        // Right Clickable 1P vs AI Opponent Selector Card (`DUEL_AI_SELECTOR_RECT`)
-        let ai_hov = self.hovered_hit == Some(UiHit::DuelCycleAiKind);
-        let is_elite = self.duel_ai_kind != 0;
-        let ai_bg = if is_elite {
-            if ai_hov { 0xDBEAFE } else { COL_BLUE_TINT }
-        } else if ai_hov {
-            0xFEF3C7
-        } else {
-            COL_WARM_BG
-        };
-        let ai_border = if is_elite {
-            COL_BLUE_ACTION
-        } else {
-            COL_WARM_BORDER
-        };
-        painter.fill_rounded_rect(
-            DUEL_AI_SELECTOR_RECT.x,
-            DUEL_AI_SELECTOR_RECT.y,
-            DUEL_AI_SELECTOR_RECT.w,
-            DUEL_AI_SELECTOR_RECT.h,
-            10.0,
-            Rgba::rgb(ai_bg),
-        );
-        painter.stroke_rounded_rect(
-            DUEL_AI_SELECTOR_RECT.x,
-            DUEL_AI_SELECTOR_RECT.y,
-            DUEL_AI_SELECTOR_RECT.w,
-            DUEL_AI_SELECTOR_RECT.h,
-            10.0,
-            Rgba::rgb(ai_border),
-            StrokeStyle::solid(if is_elite { 1.5 } else { 1.2 }),
-        );
-        draw_fitted_text(
-            painter,
-            "1P 挑战对手 AI (点击循环切换)",
-            DUEL_AI_SELECTOR_RECT.x + 12.0,
-            DUEL_AI_SELECTOR_RECT.y + 17.0,
-            224.0,
-            TextStyle {
-                size_px: 11.5,
-                weight_bold: true,
-                color: Rgba::rgb(if is_elite {
-                    COL_BLUE_HOVER
-                } else {
-                    COL_WARM_TITLE
-                }),
-                align: TextAlign::Left,
-                baseline: TextBaseline::Middle,
-            },
-        );
-        let ai_line = format!(
-            "{} · {}",
-            self.bot_display_name(self.duel_ai_kind),
-            self.bot_display_title(self.duel_ai_kind)
-        );
-        draw_fitted_text(
-            painter,
-            &ai_line,
-            DUEL_AI_SELECTOR_RECT.x + 12.0,
-            DUEL_AI_SELECTOR_RECT.y + 38.0,
-            224.0,
-            TextStyle {
-                size_px: 13.0,
-                weight_bold: true,
-                color: Rgba::rgb(COL_TEXT_MAIN),
-                align: TextAlign::Left,
-                baseline: TextBaseline::Middle,
-            },
-        );
-        let route_hint = if is_elite {
-            "自动创建 T0.5 服务端高阶 AI 房"
-        } else {
-            "纯本地零延迟运行 (离线秒开)"
-        };
-        draw_fitted_text(
-            painter,
-            route_hint,
-            DUEL_AI_SELECTOR_RECT.x + 12.0,
-            DUEL_AI_SELECTOR_RECT.y + 56.0,
-            224.0,
-            TextStyle {
-                size_px: 10.6,
-                weight_bold: false,
-                color: Rgba::rgb(if is_elite {
-                    COL_BLUE_ACTION
-                } else {
-                    COL_WARM_TEXT
-                }),
-                align: TextAlign::Left,
-                baseline: TextBaseline::Middle,
-            },
-        );
-
-        // Bottom Rules Bar
-        painter.fill_rounded_rect(22.0, 356.0, 716.0, 54.0, 10.0, Rgba::rgb(COL_HEADER_BG));
-        painter.stroke_rounded_rect(
-            22.0,
-            356.0,
-            716.0,
-            54.0,
-            10.0,
-            Rgba::rgb(COL_BORDER_SOFT),
-            StrokeStyle::solid(1.0),
-        );
-
-        let brawl_text=self.pending_mode.label();
-        self.draw_rule_capsule(
-            painter,
-            DUEL_RULE_BRAWL_RECT,
-            brawl_text,
-            self.pending_mode!=tank_core::MatchMode::Classic,
-            COL_ORANGE_TINT,
-            COL_ORANGE_BRAWL,
-            self.hovered_hit == Some(UiHit::DuelToggleBrawl),
-        );
-
-        let maze_text = if self.pending_large_maze {
-            "★ 10×7 大迷宫"
-        } else {
-            "□ 10×7 大迷宫"
-        };
-        self.draw_rule_capsule(
-            painter,
-            DUEL_RULE_MAZE_RECT,
-            maze_text,
-            self.pending_large_maze,
-            COL_BLUE_TINT,
-            COL_BLUE_ACTION,
-            self.hovered_hit == Some(UiHit::DuelToggleLargeMaze),
-        );
-
-        let mouse_mode = self.session.mouse().mode();
-        let mouse_label = match mouse_mode {
-            MouseMode::Off => "鼠标: 关 (纯键盘)",
-            MouseMode::Classic => "鼠标: 4399经典瞬转",
-            MouseMode::New => "鼠标: 4399新版智能",
-        };
-        let (m_tint, m_accent) = match mouse_mode {
-            MouseMode::Off => (COL_CARD_BG, COL_BORDER),
-            MouseMode::Classic => (COL_RED_TINT, COL_RED_4399),
-            MouseMode::New => (COL_BLUE_TINT, COL_BLUE_ACTION),
-        };
-        self.draw_rule_capsule(
-            painter,
-            DUEL_RULE_MOUSE_RECT,
-            mouse_label,
-            mouse_mode != MouseMode::Off,
-            m_tint,
-            m_accent,
-            self.hovered_hit == Some(UiHit::DuelCycleMouse),
-        );
-
-        draw_primary_red_button(
-            painter,
-            DUEL_START_RECT,
-            "开始对局 (Enter)",
-            17.0,
-            self.hovered_hit == Some(UiHit::DuelStartMatch),
-        );
-        draw_secondary_outline_button(
-            painter,
-            DUEL_RESUME_RECT,
-            "继续当前对局 (Esc)",
-            14.2,
-            self.hovered_hit == Some(UiHit::DuelResumeMatch),
-        );
-    }
-
-    // --- Tab 2: 多人/联机 (双子页签: 2A 自由编队 | 2B 在线联机大厅) ---
-
-    fn draw_tab_multi(&self, painter: &mut dyn Painter) {
-        for (rect, sub, label) in [
-            (
-                MULTI_SUBTAB_BUILDER_RECT,
-                MultiSubTab::FreeBuilder,
-                "本地/AI 自由编队 (2-8P)",
-            ),
-            (
-                MULTI_SUBTAB_ONLINE_RECT,
-                MultiSubTab::OnlineLobby,
-                "在线联机大厅",
-            ),
-        ] {
-            let active = self.multi_subtab == sub;
-            let hov = self.hovered_hit == Some(UiHit::MultiSwitchSubTab(sub));
-            let (bg, fg, border) = if active {
-                (COL_RED_TINT, COL_RED_4399, COL_RED_4399)
-            } else if hov {
-                (COL_HEADER_BG, COL_TEXT_MAIN, 0x94A3B8)
-            } else {
-                (COL_SUB_BG, COL_TEXT_SUB, COL_BORDER)
-            };
-            painter.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 7.5, Rgba::rgb(bg));
-            painter.stroke_rounded_rect(
-                rect.x,
-                rect.y,
-                rect.w,
-                rect.h,
-                7.5,
-                Rgba::rgb(border),
-                StrokeStyle::solid(if active { 1.6 } else { 1.0 }),
-            );
-            let (cx, cy) = rect.center();
-            draw_fitted_text(
-                painter,
-                label,
-                cx,
-                cy,
-                rect.w - 16.0,
-                TextStyle {
-                    size_px: 12.6,
-                    weight_bold: true,
-                    color: Rgba::rgb(fg),
-                    align: TextAlign::Center,
-                    baseline: TextBaseline::Middle,
-                },
-            );
-        }
-
-        match self.multi_subtab {
-            MultiSubTab::FreeBuilder => self.draw_subtab_builder(painter),
-            MultiSubTab::OnlineLobby => self.draw_subtab_online_lobby(painter),
-        }
-    }
-
-    fn draw_subtab_builder(&self, painter: &mut dyn Painter) {
-        // Right side of subtab bar: Tank count stepper (`2..=8`)
-        draw_fitted_text(
-            painter,
-            "参战人数:",
-            524.0,
-            85.0,
-            66.0,
-            TextStyle {
-                size_px: 12.4,
-                weight_bold: true,
-                color: Rgba::rgb(COL_TEXT_SUB),
-                align: TextAlign::Left,
-                baseline: TextBaseline::Middle,
-            },
-        );
-        draw_mini_stepper_btn(
-            painter,
-            BUILDER_COUNT_DEC_RECT,
-            "−",
-            self.builder_count > 2,
-            self.hovered_hit == Some(UiHit::BuilderCountDec),
-        );
-        draw_mini_stepper_btn(
-            painter,
-            BUILDER_COUNT_INC_RECT,
-            "+",
-            self.builder_count < 8,
-            self.hovered_hit == Some(UiHit::BuilderCountInc),
-        );
-        let cnt_str = format!("{} 人", self.builder_count);
-        draw_fitted_text(
-            painter,
-            &cnt_str,
-            666.0,
-            85.0,
-            64.0,
-            TextStyle {
-                size_px: 13.8,
-                weight_bold: true,
-                color: Rgba::rgb(COL_TEXT_MAIN),
-                align: TextAlign::Center,
-                baseline: TextBaseline::Middle,
-            },
-        );
-
-        // Quick Formation Templates Row
-        draw_fitted_text(
-            painter,
-            "快捷编队:",
-            24.0,
-            121.0,
-            76.0,
-            TextStyle {
-                size_px: 12.0,
-                weight_bold: true,
-                color: Rgba::rgb(COL_TEXT_SUB),
-                align: TextAlign::Left,
-                baseline: TextBaseline::Middle,
-            },
-        );
-        for (idx, &(tpl, label)) in BUILDER_TEMPLATES.iter().enumerate() {
-            let r = builder_template_rect(idx);
-            let hov = self.hovered_hit == Some(UiHit::BuilderApplyTemplate(tpl));
-            painter.fill_rounded_rect(
-                r.x,
-                r.y,
-                r.w,
-                r.h,
-                6.5,
-                Rgba::rgb(if hov { COL_BLUE_TINT } else { COL_SUB_BG }),
-            );
-            painter.stroke_rounded_rect(
-                r.x,
-                r.y,
-                r.w,
-                r.h,
-                6.5,
-                Rgba::rgb(if hov { COL_BLUE_ACTION } else { COL_BORDER }),
-                StrokeStyle::solid(1.0),
-            );
-            let (cx, cy) = r.center();
-            draw_fitted_text(
-                painter,
-                label,
-                cx,
-                cy,
-                r.w - 10.0,
-                TextStyle {
-                    size_px: 11.6,
-                    weight_bold: true,
-                    color: Rgba::rgb(if hov { COL_BLUE_HOVER } else { COL_TEXT_MAIN }),
-                    align: TextAlign::Center,
-                    baseline: TextBaseline::Middle,
-                },
-            );
-        }
-
-        // 8 Seat Cards (2 columns x 4 rows)
-        for slot in 0..8 {
-            let card = builder_seat_card_rect(slot);
-            if slot >= self.builder_count {
-                let hov = self.hovered_hit == Some(UiHit::BuilderActivateSeat(slot));
-                painter.fill_rounded_rect(
-                    card.x,
-                    card.y,
-                    card.w,
-                    card.h,
-                    8.0,
-                    Rgba::rgb(if hov { COL_HEADER_BG } else { 0xFAFBFD }),
-                );
-                painter.stroke_rounded_rect(
-                    card.x,
-                    card.y,
-                    card.w,
-                    card.h,
-                    8.0,
-                    Rgba::rgb(COL_BORDER_SOFT),
-                    StrokeStyle::solid(1.0),
-                );
-                let (cx, cy) = card.center();
-                let empty_lbl = format!("#{} 空席位 (点击开启)", slot + 1);
-                draw_fitted_text(
-                    painter,
-                    &empty_lbl,
-                    cx,
-                    cy,
-                    card.w - 20.0,
-                    TextStyle {
-                        size_px: 11.5,
-                        weight_bold: false,
-                        color: Rgba::rgb(COL_TEXT_MUTED),
-                        align: TextAlign::Center,
-                        baseline: TextBaseline::Middle,
-                    },
-                );
-                continue;
-            }
-
-            let seat = self.builder_seats[slot];
-            let accent = seat
-                .team
-                .map_or_else(|| TankColors::player(slot, false).turret, |t| TankColors::for_team(t).turret);
-
-            painter.fill_rounded_rect(card.x, card.y, card.w, card.h, 8.0, Rgba::rgb(COL_CARD_BG));
-            painter.stroke_rounded_rect(
-                card.x,
-                card.y,
-                card.w,
-                card.h,
-                8.0,
-                Rgba::rgb(COL_BORDER),
-                StrokeStyle::solid(1.1),
-            );
-            painter.fill_rounded_rect(
-                card.x + 2.0,
-                card.y + 6.0,
-                4.0,
-                card.h - 12.0,
-                2.0,
-                Rgba::rgb(accent),
-            );
-
-            let num_lbl = format!("#{}", slot + 1);
-            draw_fitted_text(
-                painter,
-                &num_lbl,
-                card.x + 22.0,
-                card.y + card.h * 0.5,
-                28.0,
-                TextStyle {
-                    size_px: 12.5,
-                    weight_bold: true,
-                    color: Rgba::rgb(COL_TEXT_SUB),
-                    align: TextAlign::Center,
-                    baseline: TextBaseline::Middle,
-                },
-            );
-
-            // Controller capsule
-            let ctrl_r = builder_seat_control_rect(slot);
-            let ctrl_hov = self.hovered_hit == Some(UiHit::BuilderSeatControl(slot));
-            let (ctrl_text, is_human, is_elite): (String, bool, bool) = match seat.control {
-                BuilderControl::Human(0) => ("★ 1P 真人 (WASD/鼠标/触屏)".to_owned(), true, false),
-                BuilderControl::Human(1) => ("★ 2P 真人 (方向键+M)".to_owned(), true, false),
-                BuilderControl::Human(_) => ("★ 3P 真人 (IJKL+O)".to_owned(), true, false),
-                BuilderControl::Bot(0) => ("AI: Laika (原版本地)".to_owned(), false, false),
-                BuilderControl::Bot(k) => (
-                    format!("AI: {} (高阶联机)", self.bot_display_name(k)),
-                    false,
-                    true,
-                ),
-            };
-            let ctrl_bg = if is_human {
-                if ctrl_hov { 0xFEF3C7 } else { COL_WARM_BG }
-            } else if is_elite {
-                if ctrl_hov { 0xDBEAFE } else { COL_BLUE_TINT }
-            } else if ctrl_hov {
-                COL_HEADER_BG
-            } else {
-                COL_SUB_BG
-            };
-            let ctrl_border = if is_human {
-                0xF59E0B
-            } else if is_elite {
-                COL_BLUE_ACTION
-            } else {
-                COL_BORDER
-            };
-            painter.fill_rounded_rect(ctrl_r.x, ctrl_r.y, ctrl_r.w, ctrl_r.h, 6.5, Rgba::rgb(ctrl_bg));
-            painter.stroke_rounded_rect(
-                ctrl_r.x,
-                ctrl_r.y,
-                ctrl_r.w,
-                ctrl_r.h,
-                6.5,
-                Rgba::rgb(ctrl_border),
-                StrokeStyle::solid(1.0),
-            );
-            let (ccx, ccy) = ctrl_r.center();
-            draw_fitted_text(
-                painter,
-                &ctrl_text,
-                ccx,
-                ccy,
-                ctrl_r.w - 12.0,
-                TextStyle {
-                    size_px: 11.6,
-                    weight_bold: true,
-                    color: Rgba::rgb(COL_TEXT_MAIN),
-                    align: TextAlign::Center,
-                    baseline: TextBaseline::Middle,
-                },
-            );
-
-            // Team faction capsule
-            let team_r = builder_seat_team_rect(slot);
-            let team_hov = self.hovered_hit == Some(UiHit::BuilderSeatTeam(slot));
-            draw_team_capsule(painter, team_r, seat.team, accent, team_hov);
-        }
-
-        // Rules & Validation Strip
-        painter.fill_rounded_rect(22.0, 362.0, 716.0, 50.0, 9.0, Rgba::rgb(COL_HEADER_BG));
-        painter.stroke_rounded_rect(
-            22.0,
-            362.0,
-            716.0,
-            50.0,
-            9.0,
-            Rgba::rgb(COL_BORDER_SOFT),
-            StrokeStyle::solid(1.0),
-        );
-
-        self.draw_rule_capsule(
-            painter,
-            BUILDER_RULE_BRAWL_RECT,
-            self.pending_mode.label(),
-            self.pending_mode!=tank_core::MatchMode::Classic,
-            COL_ORANGE_TINT,
-            COL_ORANGE_BRAWL,
-            self.hovered_hit == Some(UiHit::BuilderToggleBrawl),
-        );
-        self.draw_rule_capsule(
-            painter,
-            BUILDER_RULE_MAZE_RECT,
-            &{
-                let (w, h) = tank_core::MazeOptions::large_dims(self.builder_count);
-                if self.builder_count >= 5 {
-                    format!("★ {w}×{h} 大迷宫·5人起")
-                } else {
-                    format!("{} {w}×{h} 大迷宫", if self.pending_large_maze { "★" } else { "□" })
-                }
-            },
-            tank_core::MazeOptions::uses_large(self.builder_count, self.pending_large_maze),
-            COL_BLUE_TINT,
-            COL_BLUE_ACTION,
-            self.hovered_hit == Some(UiHit::BuilderToggleLargeMaze),
-        );
-
-        let teams_arr = self.builder_teams_slice();
-        let factions = count_distinct_factions(&teams_arr, self.builder_count);
-        let has_elite = self.builder_seats[..self.builder_count]
-            .iter()
-            .any(|s| matches!(s.control, BuilderControl::Bot(k) if k != 0));
-        let (status_txt, status_col) = if factions < 2 {
-            (
-                "⚠ 阵营不足 2 个，请点击席位右侧阵营胶囊调整".to_owned(),
-                COL_RED_4399,
-            )
-        } else if has_elite {
-            (
-                format!("• {factions} 阵营 · 含高阶 AI (自动建 T0.5 联机房)"),
-                COL_BLUE_HOVER,
-            )
-        } else {
-            (
-                format!("• {factions} 阵营就绪 · 全友伤 · 本地零延迟秒开"),
-                COL_GREEN_OK,
-            )
-        };
-        draw_fitted_text(
-            painter,
-            &status_txt,
-            398.0,
-            387.0,
-            330.0,
-            TextStyle {
-                size_px: 11.8,
-                weight_bold: true,
-                color: Rgba::rgb(status_col),
-                align: TextAlign::Left,
-                baseline: TextBaseline::Middle,
-            },
-        );
-
-        draw_primary_red_button(
-            painter,
-            BUILDER_START_RECT,
-            "开始自由编队对战 (Enter)",
-            16.0,
-            self.hovered_hit == Some(UiHit::BuilderStartMatch),
-        );
-        draw_secondary_outline_button(
-            painter,
-            BUILDER_RESUME_RECT,
-            "继续当前对局 (Esc)",
-            13.8,
-            self.hovered_hit == Some(UiHit::DuelResumeMatch),
-        );
-    }
-
-    fn draw_subtab_online_lobby(&self, painter: &mut dyn Painter) {
-        let conn_state = self.net_client.state();
-        let connected = conn_state != NetConnState::Disconnected;
-        let is_host = self.net_client.is_host();
-
-        // Connection status badge at top-right of subtab header
-        let (st_text, st_bg, st_fg) = match conn_state {
-            NetConnState::Disconnected => ("未连接服务器".to_owned(), COL_HEADER_BG, COL_TEXT_SUB),
-            NetConnState::Connecting => ("正在握手连接...".to_owned(), COL_WARM_BG, COL_WARM_TITLE),
-            NetConnState::InLobby => (
-                format!(
-                    "已入房: {} ({})",
-                    self.net_client.room_id(),
-                    if is_host { "房主" } else { "成员" }
-                ),
-                COL_GREEN_TINT,
-                COL_GREEN_OK,
-            ),
-            NetConnState::InMatch => (
-                format!("对局进行中: {}", self.net_client.room_id()),
-                COL_BLUE_TINT,
-                COL_BLUE_HOVER,
-            ),
-        };
-        painter.fill_rounded_rect(488.0, 70.0, 250.0, 30.0, 7.5, Rgba::rgb(st_bg));
-        draw_fitted_text(
-            painter,
-            &st_text,
-            613.0,
-            85.0,
-            234.0,
-            TextStyle {
-                size_px: 12.0,
-                weight_bold: true,
-                color: Rgba::rgb(st_fg),
-                align: TextAlign::Center,
-                baseline: TextBaseline::Middle,
-            },
-        );
-
-        // Field captions + 3 Canvas IME Text Inputs + Role Toggle
-        for (x, label) in [
-            (24.0, "服务器 WS 地址"),
-            (308.0, "房间号"),
-            (444.0, "玩家昵称"),
-            (586.0, "入房身份"),
-        ] {
-            draw_fitted_text(
-                painter,
-                label,
-                x,
-                114.0,
-                140.0,
-                TextStyle {
-                    size_px: 11.0,
-                    weight_bold: true,
-                    color: Rgba::rgb(COL_TEXT_SUB),
-                    align: TextAlign::Left,
-                    baseline: TextBaseline::Middle,
-                },
-            );
-        }
-
-        self.draw_canvas_input_field(
-            painter,
-            LOBBY_FIELD_WS_RECT,
-            FIELD_ID_WS_URL,
-            &self.online_ws_url,
-            DEFAULT_WS_URL,
-            !connected,
-        );
-        self.draw_canvas_input_field(
-            painter,
-            LOBBY_FIELD_ROOM_RECT,
-            FIELD_ID_ROOM_ID,
-            &self.online_room_id,
-            "room1",
-            !connected,
-        );
-        self.draw_canvas_input_field(
-            painter,
-            LOBBY_FIELD_NAME_RECT,
-            FIELD_ID_NICKNAME,
-            &self.online_player_name,
-            "玩家1",
-            !connected,
-        );
-
-        let role_label = if self.online_role == SeatRole::Spectator {
-            "身份: 观战席"
-        } else {
-            "身份: 参战席"
-        };
-        self.draw_rule_capsule(
-            painter,
-            LOBBY_ROLE_RECT,
-            role_label,
-            self.online_role == SeatRole::Human,
-            COL_BLUE_TINT,
-            COL_BLUE_ACTION,
-            !connected && self.hovered_hit == Some(UiHit::LobbyToggleRole),
-        );
-
-        // Toolbar Row: Connect/Disconnect + Copy Invite + Host Room Cap + Host Add/Remove AI
-        let conn_hov = self.hovered_hit == Some(UiHit::LobbyConnectOrDisconnect);
-        let (conn_lbl, conn_bg) = if connected {
-            (
-                "断开连接",
-                if conn_hov { COL_RED_HOVER } else { COL_RED_4399 },
-            )
-        } else {
-            (
-                "连接房间",
-                if conn_hov {
-                    COL_BLUE_HOVER
-                } else {
-                    COL_BLUE_ACTION
-                },
-            )
-        };
-        painter.fill_rounded_rect(
-            LOBBY_CONNECT_RECT.x,
-            LOBBY_CONNECT_RECT.y,
-            LOBBY_CONNECT_RECT.w,
-            LOBBY_CONNECT_RECT.h,
-            7.5,
-            Rgba::rgb(conn_bg),
-        );
-        let (ccx, ccy) = LOBBY_CONNECT_RECT.center();
-        draw_fitted_text(
-            painter,
-            conn_lbl,
-            ccx,
-            ccy,
-            LOBBY_CONNECT_RECT.w - 14.0,
-            TextStyle {
-                size_px: 12.6,
-                weight_bold: true,
-                color: Rgba::WHITE,
-                align: TextAlign::Center,
-                baseline: TextBaseline::Middle,
-            },
-        );
-
-        draw_secondary_outline_button(
-            painter,
-            LOBBY_INVITE_RECT,
-            "复制邀请链接",
-            12.0,
-            self.hovered_hit == Some(UiHit::LobbyCopyInvite),
-        );
-
-        let cfg = self.net_client.room_config();
-        let host_editable = conn_state == NetConnState::InLobby && is_host;
-        draw_fitted_text(
-            painter,
-            "席位:",
-            328.0,
-            182.0,
-            42.0,
-            TextStyle {
-                size_px: 11.4,
-                weight_bold: true,
-                color: Rgba::rgb(COL_TEXT_SUB),
-                align: TextAlign::Left,
-                baseline: TextBaseline::Middle,
-            },
-        );
-        draw_mini_stepper_btn(
-            painter,
-            LOBBY_CAP_DEC_RECT,
-            "−",
-            host_editable && cfg.max_tanks > 2,
-            self.hovered_hit == Some(UiHit::LobbyHostCapDec),
-        );
-        draw_mini_stepper_btn(
-            painter,
-            LOBBY_CAP_INC_RECT,
-            "+",
-            host_editable && cfg.max_tanks < 8,
-            self.hovered_hit == Some(UiHit::LobbyHostCapInc),
-        );
-        let cap_str = format!("{}席", cfg.max_tanks.clamp(2, 8));
-        draw_fitted_text(
-            painter,
-            &cap_str,
-            430.0,
-            182.0,
-            48.0,
-            TextStyle {
-                size_px: 12.2,
-                weight_bold: true,
-                color: Rgba::rgb(COL_TEXT_MAIN),
-                align: TextAlign::Center,
-                baseline: TextBaseline::Middle,
-            },
-        );
-
-        let bot_lbl = format!("AI: {}", self.bot_display_name(self.lobby_add_bot_kind));
-        self.draw_rule_capsule(
-            painter,
-            LOBBY_BOT_KIND_RECT,
-            &bot_lbl,
-            self.lobby_add_bot_kind != 0,
-            COL_BLUE_TINT,
-            COL_BLUE_ACTION,
-            self.hovered_hit == Some(UiHit::LobbyCycleAddBotKind),
-        );
-        draw_mini_stepper_btn(
-            painter,
-            LOBBY_ADD_BOT_RECT,
-            "+AI",
-            host_editable,
-            self.hovered_hit == Some(UiHit::LobbyHostAddBot),
-        );
-        draw_mini_stepper_btn(
-            painter,
-            LOBBY_REM_BOT_RECT,
-            "-AI",
-            host_editable,
-            self.hovered_hit == Some(UiHit::LobbyHostRemoveBot),
-        );
-
-        // Live 8-Seat Lobby Grid
-        let seats = self.net_client.seats();
-        let your_slot = self.net_client.your_slot();
-        let max_tanks = usize::from(cfg.max_tanks.clamp(2, 8));
-        for slot in 0..8 {
-            let card = lobby_seat_card_rect(slot);
-            let seat_opt = seats.get(slot).filter(|s| s.occupied);
-            let within_cap = slot < max_tanks;
-
-            if let Some(seat) = seat_opt {
-                let is_me = your_slot == Some(seat.slot);
-                let accent = seat.team.map_or_else(
-                    || TankColors::player(slot, false).turret,
-                    |t| TankColors::for_team(t).turret,
-                );
-                painter.fill_rounded_rect(
-                    card.x,
-                    card.y,
-                    card.w,
-                    card.h,
-                    7.0,
-                    Rgba::rgb(if is_me { COL_WARM_BG } else { COL_CARD_BG }),
-                );
-                painter.stroke_rounded_rect(
-                    card.x,
-                    card.y,
-                    card.w,
-                    card.h,
-                    7.0,
-                    Rgba::rgb(if is_me { 0xF59E0B } else { COL_BORDER }),
-                    StrokeStyle::solid(if is_me { 1.4 } else { 1.0 }),
-                );
-                painter.fill_rounded_rect(
-                    card.x + 2.0,
-                    card.y + 5.0,
-                    3.5,
-                    card.h - 10.0,
-                    1.7,
-                    Rgba::rgb(accent),
-                );
-
-                let role_tag = match seat.role {
-                    SeatRole::Human => {
-                        if is_me {
-                            "你"
-                        } else {
-                            "真人"
-                        }
-                    }
-                    SeatRole::ServerLaika => "AI",
-                    SeatRole::BotBridge => "SDK",
-                    SeatRole::Spectator => "观战",
-                };
-                let ready_tag = if seat.ready { "已准备" } else { "未准备" };
-                let info = format!("#{} [{}] {} · {}", slot + 1, role_tag, seat.name, ready_tag);
-                draw_fitted_text(
-                    painter,
-                    &info,
-                    card.x + 12.0,
-                    card.y + card.h * 0.5,
-                    240.0,
-                    TextStyle {
-                        size_px: 11.6,
-                        weight_bold: true,
-                        color: Rgba::rgb(COL_TEXT_MAIN),
-                        align: TextAlign::Left,
-                        baseline: TextBaseline::Middle,
-                    },
-                );
-
-                let team_r = lobby_seat_team_rect(slot);
-                let team_hov =
-                    host_editable && self.hovered_hit == Some(UiHit::LobbySeatTeam(slot));
-                draw_team_capsule(painter, team_r, seat.team, accent, team_hov);
-            } else {
-                painter.fill_rounded_rect(
-                    card.x,
-                    card.y,
-                    card.w,
-                    card.h,
-                    7.0,
-                    Rgba::rgb(if within_cap { COL_SUB_BG } else { 0xFAFBFD }),
-                );
-                painter.stroke_rounded_rect(
-                    card.x,
-                    card.y,
-                    card.w,
-                    card.h,
-                    7.0,
-                    Rgba::rgb(COL_BORDER_SOFT),
-                    StrokeStyle::solid(1.0),
-                );
-                let txt = if !connected {
-                    format!("#{} 等待连接房间...", slot + 1)
-                } else if within_cap {
-                    format!("#{} 空闲席位 (等待加入或 +AI)", slot + 1)
-                } else {
-                    format!("#{} 未开放席位", slot + 1)
-                };
-                draw_fitted_text(
-                    painter,
-                    &txt,
-                    card.x + 14.0,
-                    card.y + card.h * 0.5,
-                    card.w - 24.0,
-                    TextStyle {
-                        size_px: 11.2,
-                        weight_bold: false,
-                        color: Rgba::rgb(COL_TEXT_MUTED),
-                        align: TextAlign::Left,
-                        baseline: TextBaseline::Middle,
-                    },
-                );
-            }
-        }
-
-        // Room Rules + Error / RTT Status Row
-        self.draw_rule_capsule(
-            painter,
-            LOBBY_BRAWL_RECT,
-            if cfg.brawl_mode {"旧乱斗"} else {cfg.mode.label()},
-            cfg.brawl_mode || cfg.mode!=tank_core::MatchMode::Classic,
-            COL_ORANGE_TINT,
-            COL_ORANGE_BRAWL,
-            host_editable && self.hovered_hit == Some(UiHit::LobbyHostToggleBrawl),
-        );
-        self.draw_rule_capsule(
-            painter,
-            LOBBY_MAZE_RECT,
-            if cfg.large_maze {
-                "★ 大迷宫: 开"
-            } else if cfg.max_tanks >= 5 {
-                "□ 大迷宫: 5人起开"
-            } else {
-                "□ 大迷宫: 关"
-            },
-            cfg.large_maze,
-            COL_BLUE_TINT,
-            COL_BLUE_ACTION,
-            host_editable && self.hovered_hit == Some(UiHit::LobbyHostToggleLargeMaze),
-        );
-
-        if let Some(err) = self.net_client.last_error() {
-            painter.fill_rounded_rect(358.0, 386.0, 380.0, 32.0, 7.0, Rgba::rgb(COL_RED_TINT));
-            painter.stroke_rounded_rect(
-                358.0,
-                386.0,
-                380.0,
-                32.0,
-                7.0,
-                Rgba::rgb(COL_RED_4399),
-                StrokeStyle::solid(1.1),
-            );
-            draw_fitted_text(
-                painter,
-                err,
-                368.0,
-                402.0,
-                360.0,
-                TextStyle {
-                    size_px: 11.4,
-                    weight_bold: true,
-                    color: Rgba::rgb(COL_RED_4399),
-                    align: TextAlign::Left,
-                    baseline: TextBaseline::Middle,
-                },
-            );
-        } else {
-            let hint = if host_editable {
-                "房主提示: 点击席位右侧胶囊可分组阵营，全员准备后点击「开始对局」"
-            } else if conn_state == NetConnState::InLobby {
-                "提示: 点击下方「准备」等待房主开始对局"
-            } else {
-                "提示: 点击上方输入框可键入服务器地址、房间号与中文昵称"
-            };
-            draw_fitted_text(
-                painter,
-                hint,
-                362.0,
-                402.0,
-                374.0,
-                TextStyle {
-                    size_px: 11.2,
-                    weight_bold: false,
-                    color: Rgba::rgb(COL_TEXT_SUB),
-                    align: TextAlign::Left,
-                    baseline: TextBaseline::Middle,
-                },
-            );
-        }
-
-        // Bottom Action Buttons: Ready + Host Start + Resume
-        let my_ready = your_slot
-            .and_then(|s| seats.get(usize::from(s)))
-            .is_some_and(|seat| seat.ready);
-        let can_ready = conn_state == NetConnState::InLobby && your_slot.is_some();
-        let ready_hov = can_ready && self.hovered_hit == Some(UiHit::LobbyToggleReady);
-        let (r_bg, r_fg, r_border) = if !can_ready {
-            (COL_HEADER_BG, COL_TEXT_MUTED, COL_BORDER)
-        } else if my_ready {
-            (
-                if ready_hov { 0xDCFCE7 } else { COL_GREEN_TINT },
-                COL_GREEN_OK,
-                COL_GREEN_OK,
-            )
-        } else {
-            (
-                if ready_hov { 0xDBEAFE } else { COL_BLUE_TINT },
-                COL_BLUE_HOVER,
-                COL_BLUE_ACTION,
-            )
-        };
-        painter.fill_rounded_rect(
-            LOBBY_READY_RECT.x,
-            LOBBY_READY_RECT.y,
-            LOBBY_READY_RECT.w,
-            LOBBY_READY_RECT.h,
-            9.0,
-            Rgba::rgb(r_bg),
-        );
-        painter.stroke_rounded_rect(
-            LOBBY_READY_RECT.x,
-            LOBBY_READY_RECT.y,
-            LOBBY_READY_RECT.w,
-            LOBBY_READY_RECT.h,
-            9.0,
-            Rgba::rgb(r_border),
-            StrokeStyle::solid(1.4),
-        );
-        let (rcx, rcy) = LOBBY_READY_RECT.center();
-        draw_fitted_text(
-            painter,
-            if my_ready {
-                "★ 已准备 (点击取消)"
-            } else {
-                "准备参战"
-            },
-            rcx,
-            rcy,
-            LOBBY_READY_RECT.w - 18.0,
-            TextStyle {
-                size_px: 14.0,
-                weight_bold: true,
-                color: Rgba::rgb(r_fg),
-                align: TextAlign::Center,
-                baseline: TextBaseline::Middle,
-            },
-        );
-
-        let occupied_cnt = seats.iter().filter(|s| s.occupied).count();
-        let can_start = host_editable && occupied_cnt >= 2;
-        if can_start {
-            draw_primary_red_button(
-                painter,
-                LOBBY_START_RECT,
-                "房主开始对局",
-                15.2,
-                self.hovered_hit == Some(UiHit::LobbyHostStartMatch),
-            );
-        } else {
-            painter.fill_rounded_rect(
-                LOBBY_START_RECT.x,
-                LOBBY_START_RECT.y,
-                LOBBY_START_RECT.w,
-                LOBBY_START_RECT.h,
-                9.0,
-                Rgba::rgb(COL_HEADER_BG),
-            );
-            painter.stroke_rounded_rect(
-                LOBBY_START_RECT.x,
-                LOBBY_START_RECT.y,
-                LOBBY_START_RECT.w,
-                LOBBY_START_RECT.h,
-                9.0,
-                Rgba::rgb(COL_BORDER),
-                StrokeStyle::solid(1.0),
-            );
-            let (scx, scy) = LOBBY_START_RECT.center();
-            let lbl = if !connected {
-                "请先连接房间"
-            } else if !is_host {
-                "等待房主开始对局"
-            } else {
-                "需至少 2 人入座开局"
-            };
-            draw_fitted_text(
-                painter,
-                lbl,
-                scx,
-                scy,
-                LOBBY_START_RECT.w - 18.0,
-                TextStyle {
-                    size_px: 13.5,
-                    weight_bold: true,
-                    color: Rgba::rgb(COL_TEXT_MUTED),
-                    align: TextAlign::Center,
-                    baseline: TextBaseline::Middle,
-                },
-            );
-        }
-
-        draw_secondary_outline_button(
-            painter,
-            LOBBY_RESUME_RECT,
-            "返回舞台 (Esc)",
-            13.6,
-            self.hovered_hit == Some(UiHit::DuelResumeMatch),
-        );
-    }
-
-    fn draw_canvas_input_field(
-        &self,
-        painter: &mut dyn Painter,
-        rect: UiRect,
-        field_id: u8,
-        value: &str,
-        placeholder: &str,
-        editable: bool,
-    ) {
-        let focused = self.focused_field == Some(field_id) && editable;
-        let hov = editable && self.hovered_hit == Some(UiHit::LobbyFocusField(field_id));
-        let bg = if !editable {
-            COL_HEADER_BG
-        } else if focused {
-            COL_BLUE_TINT
-        } else {
-            COL_CARD_BG
-        };
-        let border = if focused {
-            COL_BLUE_ACTION
-        } else if hov {
-            0x94A3B8
-        } else {
-            COL_BORDER
-        };
-        painter.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 7.0, Rgba::rgb(bg));
-        painter.stroke_rounded_rect(
-            rect.x,
-            rect.y,
-            rect.w,
-            rect.h,
-            7.0,
-            Rgba::rgb(border),
-            StrokeStyle::solid(if focused { 1.8 } else { 1.1 }),
-        );
-        let shown = if value.is_empty() { placeholder } else { value };
-        let fg = if value.is_empty() {
-            COL_TEXT_MUTED
-        } else if !editable {
-            COL_TEXT_SUB
-        } else {
-            COL_TEXT_MAIN
-        };
-        draw_fitted_text(
-            painter,
-            shown,
-            rect.x + 10.0,
-            rect.y + rect.h * 0.5,
-            rect.w - 20.0,
-            TextStyle {
-                size_px: 12.2,
-                weight_bold: focused,
-                color: Rgba::rgb(fg),
-                align: TextAlign::Left,
-                baseline: TextBaseline::Middle,
-            },
-        );
-    }
-
-    // --- Tab 3: 对战设置 (2列 x 7行 紧凑无遮挡网格 + 触屏布局编辑器入口, 严禁任何尾迹开关) ---
-
-    fn draw_tab_settings(&self, painter: &mut dyn Painter) {
-        let mouse_mode = self.session.mouse().mode();
-        let crate_mult = self.session.crate_interval_mult();
-        let crate_speed_txt = if crate_mult > 1.4 {
-            "慢 0.5x"
-        } else if crate_mult < 0.75 {
-            "快 2x"
-        } else {
-            "标准 1x"
-        };
-        let smooth_txt = if self.session.use_smooth_collision() {
-            "开启 (原版丝滑)"
-        } else {
-            "关闭 (硬碰撞)"
-        };
-        let joy_txt = self.touch.config().mode.short_label();
-        let float_txt = if self.touch.config().floating_joystick {
-            "开启 (左半屏随点)"
-        } else {
-            "关闭 (固定底座)"
-        };
-
-        let left_titles = [
-            "鼠标瞄准模式",
-            "普通弹匣上限",
-            "道具箱同屏上限",
-            "道具刷箱速度",
-            "贴墙丝滑碰撞",
-            "触屏摇杆模式",
-            "触屏悬浮摇杆",
-        ];
-        for (row, &title) in left_titles.iter().enumerate() {
-            draw_settings_cell_frame(painter, 0, row, title);
-        }
-
-        self.draw_setting_pill(
-            painter,
-            settings_cell_pill_rect(0, 0),
-            mouse_mode.label(),
-            mouse_mode != MouseMode::Off,
-            self.hovered_hit == Some(UiHit::SettingsCycleMouse),
-        );
-        self.draw_setting_stepper(
-            painter,
-            0,
-            1,
-            &format!("{} 发", self.session.max_bullets()),
-            self.session.max_bullets() > 1,
-            self.session.max_bullets() < 10,
-            self.hovered_hit == Some(UiHit::SettingsBulletsDec),
-            self.hovered_hit == Some(UiHit::SettingsBulletsInc),
-        );
-        self.draw_setting_stepper(
-            painter,
-            0,
-            2,
-            &format!("{} 个", self.session.crate_max()),
-            self.session.crate_max() > 0,
-            self.session.crate_max() < 6,
-            self.hovered_hit == Some(UiHit::SettingsCrateMaxDec),
-            self.hovered_hit == Some(UiHit::SettingsCrateMaxInc),
-        );
-        self.draw_setting_pill(
-            painter,
-            settings_cell_pill_rect(0, 3),
-            crate_speed_txt,
-            (crate_mult - 1.0).abs() > 0.1,
-            self.hovered_hit == Some(UiHit::SettingsCycleCrateSpeed),
-        );
-        self.draw_setting_pill(
-            painter,
-            settings_cell_pill_rect(0, 4),
-            smooth_txt,
-            self.session.use_smooth_collision(),
-            self.hovered_hit == Some(UiHit::SettingsToggleSmoothCollision),
-        );
-        self.draw_setting_pill(
-            painter,
-            settings_cell_pill_rect(0, 5),
-            joy_txt,
-            false,
-            self.hovered_hit == Some(UiHit::SettingsCycleTouchMode),
-        );
-        self.draw_setting_pill(
-            painter,
-            settings_cell_pill_rect(0, 6),
-            float_txt,
-            self.touch.config().floating_joystick,
-            self.hovered_hit == Some(UiHit::SettingsToggleFloatingStick),
-        );
-
-        let right_titles = [
-            "画面刷新率档位",
-            "头顶名牌三态 (L)",
-            "音效静音开关 (U)",
-            "主音量大小调节",
-            "画面贴图风格 (V)",
-            "碰撞探针调试 (P)",
-            "触屏虚拟按键显隐",
-        ];
-        for (row, &title) in right_titles.iter().enumerate() {
-            draw_settings_cell_frame(painter, 1, row, title);
-        }
-
-        let pacing_txt = format_pacing_setting(self.session.pacing());
-        let label_mode = self.session.label_mode();
-        let mute_txt = if self.session.audio_muted() {
-            "已静音 (U)"
-        } else {
-            "音效开启 (U)"
-        };
-        let vol_pct = (self.audio_volume * 100.0).round() as i32;
-        let skin_txt = if self.session.use_skin() {
-            "4399 原版贴图"
-        } else {
-            "纯矢量几何"
-        };
-        let probe_txt = if self.session.show_probes() {
-            "开启 (P)"
-        } else {
-            "关闭"
-        };
-        let touch_vis_txt = if self.touch.pinned_visible() {
-            "常驻显示"
-        } else {
-            "自动 (触屏唤醒)"
-        };
-
-        self.draw_setting_pill(
-            painter,
-            settings_cell_pill_rect(1, 0),
-            pacing_txt,
-            false,
-            self.hovered_hit == Some(UiHit::SettingsCyclePacing),
-        );
-        self.draw_setting_pill(
-            painter,
-            settings_cell_pill_rect(1, 1),
-            label_mode.label(),
-            label_mode != LabelMode::Hidden,
-            self.hovered_hit == Some(UiHit::SettingsCycleLabelMode),
-        );
-        self.draw_setting_pill(
-            painter,
-            settings_cell_pill_rect(1, 2),
-            mute_txt,
-            !self.session.audio_muted(),
-            self.hovered_hit == Some(UiHit::SettingsToggleMute),
-        );
-        self.draw_setting_stepper(
-            painter,
-            1,
-            3,
-            &format!("{vol_pct}%"),
-            vol_pct > 0,
-            vol_pct < 100,
-            self.hovered_hit == Some(UiHit::SettingsVolumeDec),
-            self.hovered_hit == Some(UiHit::SettingsVolumeInc),
-        );
-        self.draw_setting_pill(
-            painter,
-            settings_cell_pill_rect(1, 4),
-            skin_txt,
-            self.session.use_skin(),
-            self.hovered_hit == Some(UiHit::SettingsToggleSkin),
-        );
-        self.draw_setting_pill(
-            painter,
-            settings_cell_pill_rect(1, 5),
-            probe_txt,
-            self.session.show_probes(),
-            self.hovered_hit == Some(UiHit::SettingsToggleProbes),
-        );
-        self.draw_setting_pill(
-            painter,
-            settings_cell_pill_rect(1, 6),
-            touch_vis_txt,
-            self.touch.pinned_visible(),
-            self.hovered_hit == Some(UiHit::SettingsToggleTouchPinned),
-        );
-
-        if self.coarse_pointer_device {
-            let labels = [
-                if self.force_landscape_active() || self.native_landscape_active { "竖屏" } else { "横屏" },
-                if self.fullscreen_active { "退出全屏" } else { "全屏" },
-                "键位编辑", "返回对局",
-            ];
-            for ((hit, rect), label) in MOBILE_SETTINGS_FOOTER.into_iter().zip(labels) {
-                draw_secondary_outline_button(painter, rect, label, 24.0, self.hovered_hit == Some(hit));
-            }
-            return;
-        }
-        // Bottom Buttons: Open Visual Touch Layout Editor + Finish & Return
-        let ed_hov = self.hovered_hit == Some(UiHit::SettingsOpenTouchEditor);
-        painter.fill_rounded_rect(
-            SETTINGS_TOUCH_EDITOR_RECT.x,
-            SETTINGS_TOUCH_EDITOR_RECT.y,
-            SETTINGS_TOUCH_EDITOR_RECT.w,
-            SETTINGS_TOUCH_EDITOR_RECT.h,
-            9.0,
-            Rgba::rgb(if ed_hov { COL_BLUE_HOVER } else { COL_BLUE_ACTION }),
-        );
-        let (ecx, ecy) = SETTINGS_TOUCH_EDITOR_RECT.center();
-        draw_fitted_text(
-            painter,
-            "打开触屏键位编辑器",
-            ecx,
-            ecy,
-            SETTINGS_TOUCH_EDITOR_RECT.w - 20.0,
-            TextStyle {
-                size_px: 13.6,
-                weight_bold: true,
-                color: Rgba::WHITE,
-                align: TextAlign::Center,
-                baseline: TextBaseline::Middle,
-            },
-        );
-
-        let res_hov = self.hovered_hit == Some(UiHit::DuelResumeMatch);
-        painter.fill_rounded_rect(
-            SETTINGS_RESUME_RECT.x,
-            SETTINGS_RESUME_RECT.y,
-            SETTINGS_RESUME_RECT.w,
-            SETTINGS_RESUME_RECT.h,
-            9.0,
-            Rgba::rgb(if res_hov { COL_INK_HOVER } else { COL_INK_DARK }),
-        );
-        let (rcx, rcy) = SETTINGS_RESUME_RECT.center();
-        draw_fitted_text(
-            painter,
-            "完成并返回对局 (Esc)",
-            rcx,
-            rcy,
-            SETTINGS_RESUME_RECT.w - 20.0,
-            TextStyle {
-                size_px: 13.6,
-                weight_bold: true,
-                color: Rgba::WHITE,
-                align: TextAlign::Center,
-                baseline: TextBaseline::Middle,
-            },
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_setting_stepper(
-        &self,
-        painter: &mut dyn Painter,
-        col: usize,
-        row: usize,
-        value_text: &str,
-        can_dec: bool,
-        can_inc: bool,
-        dec_hov: bool,
-        inc_hov: bool,
-    ) {
-        let (dec, inc) = settings_cell_stepper_rects(col, row);
-        draw_mini_stepper_btn(painter, dec, "−", can_dec, dec_hov);
-        draw_mini_stepper_btn(painter, inc, "+", can_inc, inc_hov);
-        let mid_x = 0.5 * (dec.x + dec.w + inc.x);
-        let mid_y = dec.y + dec.h * 0.5;
-        draw_fitted_text(
-            painter,
-            value_text,
-            mid_x,
-            mid_y,
-            (inc.x - (dec.x + dec.w) - 6.0).max(24.0),
-            TextStyle {
-                size_px: 13.0,
-                weight_bold: true,
-                color: Rgba::rgb(COL_TEXT_MAIN),
-                align: TextAlign::Center,
-                baseline: TextBaseline::Middle,
-            },
-        );
-    }
-
-    // --- Tab 4: 回放工坊 (.ttrep v2 录像列表/导入导出 + 皮肤包/音效包热切换) ---
-
-    fn draw_tab_replay(&self, painter: &mut dyn Painter) {
-        draw_fitted_text(
-            painter,
-            "对局录像库 (.ttrep v2 点击即播 · G 键接管残局)",
-            22.0,
-            84.0,
-            404.0,
-            TextStyle {
-                size_px: 13.2,
-                weight_bold: true,
-                color: Rgba::rgb(COL_TEXT_MAIN),
-                align: TextAlign::Left,
-                baseline: TextBaseline::Middle,
-            },
-        );
-
-        draw_secondary_outline_button(
-            painter,
-            REPLAY_IMPORT_RECT,
-            "导入本地 .ttrep",
-            12.0,
-            self.hovered_hit == Some(UiHit::ReplayImportLocal),
-        );
-        draw_secondary_outline_button(
-            painter,
-            REPLAY_EXPORT_RECT,
-            "导出当前/上局",
-            12.0,
-            self.hovered_hit == Some(UiHit::ReplayExportLatest),
-        );
-        draw_secondary_outline_button(
-            painter,
-            REPLAY_REFRESH_RECT,
-            "刷新列表",
-            12.0,
-            self.hovered_hit == Some(UiHit::ReplayRefreshCatalogs),
-        );
-
-        let mem_len = self.memory_len();
-        let total = mem_len + self.server_replays.len();
-        let start = self.replay_page * REPLAY_ROWS_PER_PAGE;
-
-        if total == 0 {
-            painter.fill_rounded_rect(22.0, 144.0, 404.0, 280.0, 10.0, Rgba::rgb(COL_SUB_BG));
-            painter.stroke_rounded_rect(
-                22.0,
-                144.0,
-                404.0,
-                280.0,
-                10.0,
-                Rgba::rgb(COL_BORDER_SOFT),
-                StrokeStyle::solid(1.1),
-            );
-            draw_fitted_text(
-                painter,
-                "暂无录像条目",
-                224.0,
-                256.0,
-                340.0,
-                TextStyle {
-                    size_px: 14.5,
-                    weight_bold: true,
-                    color: Rgba::rgb(COL_TEXT_SUB),
-                    align: TextAlign::Center,
-                    baseline: TextBaseline::Middle,
-                },
-            );
-            draw_fitted_text(
-                painter,
-                "打完任意一局自动生成 .ttrep v2，或点击上方「导入本地 .ttrep」",
-                224.0,
-                286.0,
-                364.0,
-                TextStyle {
-                    size_px: 11.6,
-                    weight_bold: false,
-                    color: Rgba::rgb(COL_TEXT_MUTED),
-                    align: TextAlign::Center,
-                    baseline: TextBaseline::Middle,
-                },
-            );
-        } else {
-            for row in 0..REPLAY_ROWS_PER_PAGE {
-                let idx = start + row;
-                if idx >= total {
-                    break;
-                }
-                let r = replay_list_row_rect(row);
-                let hov = self.hovered_hit == Some(UiHit::ReplayPlayRow(row));
-                let (badge, badge_col, title, subtitle): (&str, u32, &str, &str) =
-                    if let Some((title, subtitle)) = self.memory_metadata(idx) {
-                        ("内存", COL_RED_4399, title, subtitle)
-                    } else {
-                        let s = &self.server_replays[idx - mem_len];
-                        let sub = if s.subtitle.is_empty() {
-                            s.file.as_str()
-                        } else {
-                            s.subtitle.as_str()
-                        };
-                        ("归档", COL_BLUE_ACTION, &s.title, sub)
-                    };
-
-                painter.fill_rounded_rect(
-                    r.x,
-                    r.y,
-                    r.w,
-                    r.h,
-                    8.0,
-                    Rgba::rgb(if hov { COL_BLUE_TINT } else { COL_SUB_BG }),
-                );
-                painter.stroke_rounded_rect(
-                    r.x,
-                    r.y,
-                    r.w,
-                    r.h,
-                    8.0,
-                    Rgba::rgb(if hov { COL_BLUE_ACTION } else { COL_BORDER_SOFT }),
-                    StrokeStyle::solid(if hov { 1.3 } else { 1.0 }),
-                );
-                painter.fill_rounded_rect(
-                    r.x + 8.0,
-                    r.y + 10.0,
-                    38.0,
-                    22.0,
-                    5.0,
-                    Rgba::rgb(badge_col),
-                );
-                draw_fitted_text(
-                    painter,
-                    badge,
-                    r.x + 27.0,
-                    r.y + 21.0,
-                    32.0,
-                    TextStyle {
-                        size_px: 10.5,
-                        weight_bold: true,
-                        color: Rgba::WHITE,
-                        align: TextAlign::Center,
-                        baseline: TextBaseline::Middle,
-                    },
-                );
-
-                draw_fitted_text(
-                    painter,
-                    title,
-                    r.x + 54.0,
-                    r.y + 14.0,
-                    r.w - 104.0,
-                    TextStyle {
-                        size_px: 12.4,
-                        weight_bold: true,
-                        color: Rgba::rgb(COL_TEXT_MAIN),
-                        align: TextAlign::Left,
-                        baseline: TextBaseline::Middle,
-                    },
-                );
-                draw_fitted_text(
-                    painter,
-                    subtitle,
-                    r.x + 54.0,
-                    r.y + 30.0,
-                    r.w - 104.0,
-                    TextStyle {
-                        size_px: 10.6,
-                        weight_bold: false,
-                        color: Rgba::rgb(COL_TEXT_MUTED),
-                        align: TextAlign::Left,
-                        baseline: TextBaseline::Middle,
-                    },
-                );
-                draw_fitted_text(
-                    painter,
-                    "播放 »",
-                    r.x + r.w - 28.0,
-                    r.y + r.h * 0.5,
-                    44.0,
-                    TextStyle {
-                        size_px: 11.2,
-                        weight_bold: true,
-                        color: Rgba::rgb(if hov { COL_BLUE_HOVER } else { COL_TEXT_SUB }),
-                        align: TextAlign::Center,
-                        baseline: TextBaseline::Middle,
-                    },
-                );
-            }
-        }
-
-        // Pagination footer for Left Replay List
-        let total_pages = (total.saturating_sub(1) / REPLAY_ROWS_PER_PAGE) + 1;
-        draw_mini_stepper_btn(
-            painter,
-            REPLAY_PREV_PAGE_RECT,
-            "« 上一页",
-            self.replay_page > 0,
-            self.hovered_hit == Some(UiHit::ReplayPagePrev),
-        );
-        draw_mini_stepper_btn(
-            painter,
-            REPLAY_NEXT_PAGE_RECT,
-            "下一页 »",
-            start + REPLAY_ROWS_PER_PAGE < total,
-            self.hovered_hit == Some(UiHit::ReplayPageNext),
-        );
-        let page_txt = format!("第 {}/{total_pages} 页 (共 {total} 条)", self.replay_page + 1);
-        draw_fitted_text(
-            painter,
-            &page_txt,
-            224.0,
-            457.0,
-            190.0,
-            TextStyle {
-                size_px: 11.6,
-                weight_bold: true,
-                color: Rgba::rgb(COL_TEXT_SUB),
-                align: TextAlign::Center,
-                baseline: TextBaseline::Middle,
-            },
-        );
-
-        // Vertical Divider
-        painter.stroke_line(
-            437.0,
-            76.0,
-            437.0,
-            476.0,
-            Rgba::rgb(COL_BORDER_SOFT),
-            StrokeStyle::solid(1.0),
-        );
-
-        // Right Column Section 1: Skin Packs (`/api/mods`)
-        draw_fitted_text(
-            painter,
-            "皮肤贴图包热切换",
-            448.0,
-            88.0,
-            208.0,
-            TextStyle {
-                size_px: 13.0,
-                weight_bold: true,
-                color: Rgba::rgb(COL_TEXT_MAIN),
-                align: TextAlign::Left,
-                baseline: TextBaseline::Middle,
-            },
-        );
-        if self.skin_packs.len() > MOD_ROWS_PER_SECTION {
-            draw_mini_stepper_btn(
-                painter,
-                SKIN_PAGE_RECT,
-                "翻页 »",
-                true,
-                self.hovered_hit == Some(UiHit::SkinPageCycle),
-            );
-        }
-        let skin_start = self.skin_page * MOD_ROWS_PER_SECTION;
-        for row in 0..MOD_ROWS_PER_SECTION {
-            let Some(pack) = self.skin_packs.get(skin_start + row) else {
-                break;
-            };
-            let active = self.selected_skin_id == pack.id;
-            let hov = self.hovered_hit == Some(UiHit::SkinSelectRow(row));
-            draw_mod_pack_row(painter, skin_mod_row_rect(row), pack, active, hov);
-        }
-
-        // Right Column Section 2: Sound Packs (`/api/mods`)
-        draw_fitted_text(
-            painter,
-            "音效语音包热切换",
-            448.0,
-            272.0,
-            208.0,
-            TextStyle {
-                size_px: 13.0,
-                weight_bold: true,
-                color: Rgba::rgb(COL_TEXT_MAIN),
-                align: TextAlign::Left,
-                baseline: TextBaseline::Middle,
-            },
-        );
-        if self.sound_packs.len() > MOD_ROWS_PER_SECTION {
-            draw_mini_stepper_btn(
-                painter,
-                SOUND_PAGE_RECT,
-                "翻页 »",
-                true,
-                self.hovered_hit == Some(UiHit::SoundPageCycle),
-            );
-        }
-        let sound_start = self.sound_page * MOD_ROWS_PER_SECTION;
-        for row in 0..MOD_ROWS_PER_SECTION {
-            let Some(pack) = self.sound_packs.get(sound_start + row) else {
-                break;
-            };
-            let active = self.selected_sound_id == pack.id;
-            let hov = self.hovered_hit == Some(UiHit::SoundSelectRow(row));
-            draw_mod_pack_row(painter, sound_mod_row_rect(row), pack, active, hov);
-        }
-
-        draw_secondary_outline_button(
-            painter,
-            WORKSHOP_RESUME_RECT,
-            "继续当前对局 (Esc)",
-            13.2,
-            self.hovered_hit == Some(UiHit::DuelResumeMatch),
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_rule_capsule(
-        &self,
-        painter: &mut dyn Painter,
-        rect: UiRect,
-        text: &str,
-        active: bool,
-        active_bg: u32,
-        accent_rgb: u32,
-        hovered: bool,
-    ) {
-        let bg = if active {
-            active_bg
-        } else if hovered {
-            COL_SUB_BG
-        } else {
-            COL_CARD_BG
-        };
-        let border = if active {
-            accent_rgb
-        } else if hovered {
-            0x94A3B8
-        } else {
-            COL_BORDER
-        };
-        let fg = if active { accent_rgb } else { COL_TEXT_MAIN };
-        painter.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 8.0, Rgba::rgb(bg));
-        painter.stroke_rounded_rect(
-            rect.x,
-            rect.y,
-            rect.w,
-            rect.h,
-            8.0,
-            Rgba::rgb(border),
-            StrokeStyle::solid(if active { 1.6 } else { 1.1 }),
-        );
-        let (cx, cy) = rect.center();
-        draw_fitted_text(
-            painter,
-            text,
-            cx,
-            cy,
-            rect.w - 14.0,
-            TextStyle {
-                size_px: 12.4,
-                weight_bold: true,
-                color: Rgba::rgb(fg),
-                align: TextAlign::Center,
-                baseline: TextBaseline::Middle,
-            },
-        );
-    }
-
-    fn draw_setting_pill(
-        &self,
-        painter: &mut dyn Painter,
-        rect: UiRect,
-        label: &str,
-        highlighted: bool,
-        hovered: bool,
-    ) {
-        let (bg, fg, border) = if highlighted {
-            (
-                if hovered { 0xFFE4E6 } else { COL_RED_TINT },
-                COL_RED_4399,
-                COL_RED_4399,
-            )
-        } else {
-            (
-                if hovered { COL_HEADER_BG } else { COL_CARD_BG },
-                COL_TEXT_MAIN,
-                if hovered { 0x94A3B8 } else { COL_BORDER },
-            )
-        };
-        painter.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 7.0, Rgba::rgb(bg));
-        painter.stroke_rounded_rect(
-            rect.x,
-            rect.y,
-            rect.w,
-            rect.h,
-            7.0,
-            Rgba::rgb(border),
-            StrokeStyle::solid(if highlighted { 1.4 } else { 1.0 }),
-        );
-        let (cx, cy) = rect.center();
-        draw_fitted_text(
-            painter,
-            label,
-            cx,
-            cy,
-            rect.w - 14.0,
-            TextStyle {
-                size_px: 11.8,
-                weight_bold: true,
-                color: Rgba::rgb(fg),
-                align: TextAlign::Center,
-                baseline: TextBaseline::Middle,
-            },
-        );
-    }
 }
 
 // --- Shared Pure Drawing & Data Helpers ---
@@ -7332,290 +4303,6 @@ fn draw_spawn_locator_pills(
     painter.set_transform(Affine2d::IDENTITY);
 }
 
-fn draw_primary_red_button(
-    painter: &mut dyn Painter,
-    rect: UiRect,
-    label: &str,
-    font_px: f32,
-    hovered: bool,
-) {
-    painter.fill_rounded_rect(
-        rect.x,
-        rect.y + 2.0,
-        rect.w,
-        rect.h,
-        10.0,
-        Rgba::rgba(COL_RED_4399, 55),
-    );
-    painter.fill_rounded_rect(
-        rect.x,
-        rect.y,
-        rect.w,
-        rect.h,
-        10.0,
-        Rgba::rgb(if hovered { COL_RED_HOVER } else { COL_RED_4399 }),
-    );
-    let (cx, cy) = rect.center();
-    draw_fitted_text(
-        painter,
-        label,
-        cx,
-        cy,
-        rect.w - 22.0,
-        TextStyle {
-            size_px: font_px,
-            weight_bold: true,
-            color: Rgba::WHITE,
-            align: TextAlign::Center,
-            baseline: TextBaseline::Middle,
-        },
-    );
-}
-
-fn draw_secondary_outline_button(
-    painter: &mut dyn Painter,
-    rect: UiRect,
-    label: &str,
-    font_px: f32,
-    hovered: bool,
-) {
-    painter.fill_rounded_rect(
-        rect.x,
-        rect.y,
-        rect.w,
-        rect.h,
-        8.5,
-        Rgba::rgb(if hovered { COL_HEADER_BG } else { COL_CARD_BG }),
-    );
-    painter.stroke_rounded_rect(
-        rect.x,
-        rect.y,
-        rect.w,
-        rect.h,
-        8.5,
-        Rgba::rgb(if hovered { COL_INK_DARK } else { 0x94A3B8 }),
-        StrokeStyle::solid(1.3),
-    );
-    let (cx, cy) = rect.center();
-    draw_fitted_text(
-        painter,
-        label,
-        cx,
-        cy,
-        rect.w - 16.0,
-        TextStyle {
-            size_px: font_px,
-            weight_bold: true,
-            color: Rgba::rgb(COL_INK_DARK),
-            align: TextAlign::Center,
-            baseline: TextBaseline::Middle,
-        },
-    );
-}
-
-fn draw_mini_stepper_btn(
-    painter: &mut dyn Painter,
-    rect: UiRect,
-    label: &str,
-    enabled: bool,
-    hovered: bool,
-) {
-    let bg = if !enabled {
-        COL_HEADER_BG
-    } else if hovered {
-        COL_INK_DARK
-    } else {
-        COL_CARD_BG
-    };
-    let fg = if !enabled {
-        COL_TEXT_MUTED
-    } else if hovered {
-        COL_CARD_BG
-    } else {
-        COL_TEXT_MAIN
-    };
-    painter.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 6.5, Rgba::rgb(bg));
-    painter.stroke_rounded_rect(
-        rect.x,
-        rect.y,
-        rect.w,
-        rect.h,
-        6.5,
-        Rgba::rgb(COL_BORDER),
-        StrokeStyle::solid(1.0),
-    );
-    let (cx, cy) = rect.center();
-    draw_fitted_text(
-        painter,
-        label,
-        cx,
-        cy,
-        rect.w - 6.0,
-        TextStyle {
-            size_px: 12.6,
-            weight_bold: true,
-            color: Rgba::rgb(fg),
-            align: TextAlign::Center,
-            baseline: TextBaseline::Middle,
-        },
-    );
-}
-
-fn draw_team_capsule(
-    painter: &mut dyn Painter,
-    rect: UiRect,
-    team: Option<u8>,
-    accent: u32,
-    hovered: bool,
-) {
-    let bg = if team.is_some() {
-        if hovered { 0xF1F5F9 } else { COL_SUB_BG }
-    } else if hovered {
-        COL_HEADER_BG
-    } else {
-        COL_CARD_BG
-    };
-    painter.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 6.5, Rgba::rgb(bg));
-    painter.stroke_rounded_rect(
-        rect.x,
-        rect.y,
-        rect.w,
-        rect.h,
-        6.5,
-        Rgba::rgb(if team.is_some() { accent } else { COL_BORDER }),
-        StrokeStyle::solid(if team.is_some() { 1.4 } else { 1.0 }),
-    );
-    painter.fill_circle(
-        rect.x + 12.0,
-        rect.y + rect.h * 0.5,
-        3.6,
-        Rgba::rgb(accent),
-    );
-    draw_fitted_text(
-        painter,
-        team_short_label(team),
-        rect.x + 21.0 + (rect.w - 27.0) * 0.5,
-        rect.y + rect.h * 0.5,
-        rect.w - 28.0,
-        TextStyle {
-            size_px: 11.6,
-            weight_bold: true,
-            color: Rgba::rgb(COL_TEXT_MAIN),
-            align: TextAlign::Center,
-            baseline: TextBaseline::Middle,
-        },
-    );
-}
-
-fn draw_settings_cell_frame(painter: &mut dyn Painter, col: usize, row: usize, title: &str) {
-    let r = settings_cell_rect(col, row);
-    painter.fill_rounded_rect(r.x, r.y, r.w, r.h, 8.0, Rgba::rgb(COL_SUB_BG));
-    painter.stroke_rounded_rect(
-        r.x,
-        r.y,
-        r.w,
-        r.h,
-        8.0,
-        Rgba::rgb(COL_BORDER_SOFT),
-        StrokeStyle::solid(1.0),
-    );
-    draw_fitted_text(
-        painter,
-        title,
-        r.x + 12.0,
-        r.y + r.h * 0.5,
-        162.0,
-        TextStyle {
-            size_px: 12.5,
-            weight_bold: true,
-            color: Rgba::rgb(COL_TEXT_MAIN),
-            align: TextAlign::Left,
-            baseline: TextBaseline::Middle,
-        },
-    );
-}
-
-fn draw_mod_pack_row(
-    painter: &mut dyn Painter,
-    rect: UiRect,
-    pack: &ModPackItem,
-    active: bool,
-    hovered: bool,
-) {
-    let bg = if active {
-        COL_RED_TINT
-    } else if hovered {
-        COL_BLUE_TINT
-    } else {
-        COL_SUB_BG
-    };
-    let border = if active {
-        COL_RED_4399
-    } else if hovered {
-        COL_BLUE_ACTION
-    } else {
-        COL_BORDER_SOFT
-    };
-    painter.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 8.0, Rgba::rgb(bg));
-    painter.stroke_rounded_rect(
-        rect.x,
-        rect.y,
-        rect.w,
-        rect.h,
-        8.0,
-        Rgba::rgb(border),
-        StrokeStyle::solid(if active { 1.5 } else { 1.0 }),
-    );
-    draw_fitted_text(
-        painter,
-        &pack.name,
-        rect.x + 12.0,
-        rect.y + 14.0,
-        rect.w - 72.0,
-        TextStyle {
-            size_px: 12.2,
-            weight_bold: true,
-            color: Rgba::rgb(COL_TEXT_MAIN),
-            align: TextAlign::Left,
-            baseline: TextBaseline::Middle,
-        },
-    );
-    let meta = if pack.builtin {
-        format!("官方内置 · {}", pack.id)
-    } else {
-        format!("作者: {} · {}", pack.author, pack.id)
-    };
-    draw_fitted_text(
-        painter,
-        &meta,
-        rect.x + 12.0,
-        rect.y + 30.0,
-        rect.w - 72.0,
-        TextStyle {
-            size_px: 10.4,
-            weight_bold: false,
-            color: Rgba::rgb(COL_TEXT_MUTED),
-            align: TextAlign::Left,
-            baseline: TextBaseline::Middle,
-        },
-    );
-    let tag = if active { "● 使用中" } else { "选用" };
-    draw_fitted_text(
-        painter,
-        tag,
-        rect.x + rect.w - 32.0,
-        rect.y + rect.h * 0.5,
-        52.0,
-        TextStyle {
-            size_px: 11.0,
-            weight_bold: true,
-            color: Rgba::rgb(if active { COL_RED_4399 } else { COL_BLUE_HOVER }),
-            align: TextAlign::Center,
-            baseline: TextBaseline::Middle,
-        },
-    );
-}
-
 const fn cycle_opt_team(cur: Option<u8>) -> Option<u8> {
     match cur {
         None => Some(0),
@@ -7654,16 +4341,6 @@ const fn eq_bytes(a: &str, b: &str) -> bool {
         i += 1;
     }
     true
-}
-
-const fn format_pacing_setting(pacing: FramePacing) -> &'static str {
-    match pacing {
-        FramePacing::Auto => "自适应高刷 (Auto)",
-        FramePacing::Hz120 => "120 Hz 插值",
-        FramePacing::Hz90 => "90 Hz 插值",
-        FramePacing::Hz60 => "60 Hz 标准",
-        FramePacing::Hz25 => "25 Hz 原生帧",
-    }
 }
 
 const fn mouse_mode_id(mode: MouseMode) -> &'static str {
@@ -8477,51 +5154,56 @@ mod tests {
     }
 
     #[test]
-    fn mobile_display_buttons_draw_and_hit_the_same_uncovered_rectangles() {
+    fn every_menu_target_is_drawn_inside_the_safe_area_and_hits_itself() {
         let mut app = ClientApp::new(4399, None);
-        app.set_active_tab(MenuTab::Settings);
-        let mut desktop = TestPainter::new(960, 640);
-        app.draw_tab_settings(&mut desktop);
-        assert!(!desktop.texts.iter().any(|s| s == "横屏" || s == "全屏"));
-        app.set_coarse_pointer_device(true);
-        for (w, h) in [(320., 568.), (390., 844.), (844., 390.)] {
-            let vp = Viewport::compute(w, h, 2.0, 2.0);
-            app.set_safe_area_insets(20., 7., 12., 5.);
-            let modal = app.modal_geom(vp);
-            let rail = app.rail_geom(vp);
-            let mut painter = TestPainter::new(w as u32, h as u32);
-            app.draw_tab_settings(&mut painter);
-            for ((hit, rect), label) in
-                MOBILE_SETTINGS_FOOTER
-                    .iter()
-                    .zip(["横屏", "全屏", "键位编辑", "返回对局"])
-            {
-                assert!(painter.texts.iter().any(|s| s == label));
-                let r = modal.local_rect_to_css(*rect);
-                assert!(
-                    r.x >= 5.0
-                        && r.y >= 20.0
-                        && r.x + r.w < rail.panel_css.x
-                        && r.y + r.h <= h - 12.0,
-                    "{w}×{h} {label}: {r:?}, rail starts at {}",
-                    rail.panel_css.x
-                );
-                assert!(r.w >= 40.0 && r.h >= 24.0, "{w}×{h} {label}: {r:?}");
-                for (x, y) in [
-                    (r.x + 1.0, r.y + 1.0),
-                    r.center(),
-                    (r.x + r.w - 1.0, r.y + r.h - 1.0),
-                ] {
-                    let (x, y) = modal.css_to_local(x, y);
-                    assert_eq!(app.hit_test_modal_local(x, y), Some(*hit));
+        app.set_menu_open(true);
+        for coarse in [false, true] {
+            app.set_coarse_pointer_device(coarse);
+            for (w, h) in [(1920., 1080.), (712., 490.), (844., 390.), (390., 844.), (320., 568.)] {
+                let vp = Viewport::compute(w, h, 2.0, 2.0);
+                app.set_safe_area_insets(20., 7., 12., 5.);
+                let modal = app.modal_geom(vp);
+                for tab in MenuTab::ALL {
+                    app.set_active_tab(tab);
+                    let sections = if tab == MenuTab::Settings { menu::SETTINGS_SECTIONS.len() as u8 } else { 1 };
+                    for section in 0..sections {
+                        app.settings_section = section;
+                        let targets = app.menu_targets();
+                        assert!(!targets.is_empty(), "{tab:?}");
+                        for (hit, r) in targets {
+                            assert!(
+                                r.x >= 0. && r.y >= 0. && r.x + r.w <= menu::PANEL_W && r.y + r.h <= menu::PANEL_H,
+                                "{tab:?}/{section} {hit:?} leaves the panel: {r:?}"
+                            );
+                            let css = modal.local_rect_to_css(r);
+                            assert!(
+                                css.x >= 5.0 - 1e-3
+                                    && css.y >= 20.0 - 1e-3
+                                    && css.x + css.w <= w - 7.0 + 1e-3
+                                    && css.y + css.h <= h - 12.0 + 1e-3,
+                                "{w}×{h} {tab:?} {hit:?}: {css:?}"
+                            );
+                            for (x, y) in [(css.x + 1.0, css.y + 1.0), css.center(), (css.x + css.w - 1.0, css.y + css.h - 1.0)] {
+                                let (lx, ly) = modal.css_to_local(x, y);
+                                assert_eq!(app.menu_hit(lx, ly), Some(hit), "{w}×{h} {tab:?}/{section} at {r:?}");
+                            }
+                        }
+                    }
                 }
             }
+            app.set_active_tab(MenuTab::Settings);
+            app.settings_section = 0;
+            assert_eq!(app.menu_rect_of(UiHit::SettingsLandscape).is_some(), coarse, "landscape is a phone-only row");
         }
         app.set_display_host_state(true, true);
+        app.settings_section = 1;
         let mut active = TestPainter::new(390, 844);
-        app.draw_tab_settings(&mut active);
-        assert!(active.texts.iter().any(|s| s == "竖屏"));
+        app.draw_menu(&mut active, Viewport::compute(390., 844., 1., 1.));
         assert!(active.texts.iter().any(|s| s == "退出全屏"));
+        app.settings_section = 0;
+        let mut active = TestPainter::new(390, 844);
+        app.draw_menu(&mut active, Viewport::compute(390., 844., 1., 1.));
+        assert!(active.texts.iter().any(|s| s == "关闭"), "landscape row offers to switch back");
         assert!(
             !app.force_landscape_active(),
             "native rotation must not rotate touch coordinates twice"
@@ -8542,7 +5224,9 @@ mod tests {
             } else {
                 Viewport::compute(w, h, 2., 2.)
             };
-            for (hit, rect) in MOBILE_SETTINGS_FOOTER[..2].iter().copied() {
+            for (hit, section) in [(UiHit::SettingsLandscape, 0), (UiHit::SettingsFullscreen, 1)] {
+                app.settings_section = section;
+                let rect = app.menu_rect_of(hit).expect("display row shown");
                 let (x, y) = app.modal_geom(vp).local_rect_to_css(rect).center();
                 let (x, y) = if rotated { (w - y, x) } else { (x, y) };
                 let count = |app: &mut ClientApp| {
@@ -8581,7 +5265,7 @@ mod tests {
     fn replay_menu_draw_reads_only_page_metadata_and_no_bodies() {
         let mut app = ClientApp::new(4399, None);
         let body: std::sync::Arc<[u8]> = vec![0; 560 * 1024].into();
-        for n in 0..(REPLAY_ROWS_PER_PAGE * 3) {
+        for n in 0..(menu::REPLAY_ROWS * 3) {
             app.online_recorded_replays.push(MemoryReplayEntry {
                 title: format!("clip{n}"), subtitle: "sample".into(), filename: "test.ttrep".into(),
                 bytes: body.clone(),
@@ -8589,9 +5273,10 @@ mod tests {
         }
         app.replay_page = 1;
         let mut painter = TestPainter::new(712,490);
-        app.draw_tab_replay(&mut painter);
+        app.set_active_tab(MenuTab::Replay);
+        app.draw_menu(&mut painter, Viewport::compute(712., 490., 1., 1.));
         assert_eq!(app.replay_payload_reads.get(), 0, "no payload access, clone or copy while drawing");
-        assert_eq!(painter.texts.iter().filter(|s| s.starts_with("clip")).count(), REPLAY_ROWS_PER_PAGE);
+        assert_eq!(painter.texts.iter().filter(|s| s.starts_with("clip")).count(), menu::REPLAY_ROWS);
         assert!(std::sync::Arc::ptr_eq(&body, &app.memory_payload(1).unwrap().1));
     }
 
@@ -8775,19 +5460,17 @@ mod tests {
     }
 
     #[test]
-    fn flash_layout_seed137_compact_button_opens_but_last_column_fires() {
+    fn flash_layout_seed137_menu_button_opens_but_last_column_fires() {
         let vp = Viewport::compute(712.0, 490.0, 1.0, 1.0);
         let mut app = ClientApp::new(137, None);
         app.select_duel_preset(DuelPreset::LocalTwo);
         app.start_selected_duel();
         assert_eq!(app.active_snapshot().dimensions(), (11, 4));
-        let rail = app.rail_geom(vp);
-        assert!(rail.compact);
-        let (x,y) = rail.panel_css.center();
+        let (x, y) = app.menu_button_geom(vp).rect.center();
         app.on_pointer_down(x, y, 0, vp);
         app.on_pointer_up(0);
         assert!(app.menu_open());
-        assert!(!app.rail_geom(vp).compact);
+        assert_eq!(app.active_tab(), MenuTab::Home, "the button always opens the home screen");
         app.set_menu_open(false);
         app.session_mut().mouse_mut().set_mode(MouseMode::Classic);
         let (right, _) = crate::render::arena_css_edges(app.active_snapshot(), vp);
@@ -8799,85 +5482,92 @@ mod tests {
         assert!(!app.menu_open() && !app.session().snapshot().bullets().is_empty());
 
         // In a portrait window CSS-rotated +90°, real pointer coordinates must hit the
-        // same compact toggle. The old invisible column is still outside its hit rect.
+        // same button.
         app.touch.set_force_landscape_active(true);
-        let (x, y) = app.rail_geom(vp).panel_css.center();
+        let (x, y) = app.menu_button_geom(vp).rect.center();
         assert!(app.on_touch_pointer_down(71, 490.0-y, x, 490.0, 712.0, vp));
         assert!(app.menu_open());
         app.on_touch_pointer_up(71, false);
     }
 
     #[test]
-    fn flash_layout_fits_rail_to_actual_maze_and_never_steals_the_last_column() {
+    fn menu_button_stays_on_screen_and_never_covers_the_maze() {
         use tank_core::{Battle, BattleSettings, Cell, Maze, TankPose};
-        for (cols, rows, screen, compact) in [
-            (11, 4, (712.0, 490.0), true),
-            (11, 4, (800.0, 600.0), true),
-            (11, 4, (1600.0, 800.0), false),
-            (8, 8, (712.0, 490.0), false),
-            (4, 11, (712.0, 490.0), false),
-        ] {
+        for (cols, rows) in [(11, 4), (8, 8), (4, 11), (15, 9), (9, 15)] {
             let m = Maze::from_passages(cols, rows, &[]).unwrap();
             let spawn = [Cell::new(0, 0), Cell::new(cols - 1, rows - 1)]
                 .map(|c| TankPose::new(m.cell_center(c).unwrap(), 0.0));
             let snap = Battle::new(m, BattleSettings::default(), &spawn).unwrap().snapshot();
-            for dpr in [1.0, 1.25, 2.0, 3.0] {
-                let vp = Viewport::compute(screen.0, screen.1, dpr, dpr).classic();
-                let mut rail = RailGeometry::compute(vp);
-                rail.fit_battle(vp, SafeAreaInsets::default(), &snap);
-                assert_eq!(compact, rail.compact, "{cols}×{rows} {screen:?}");
-                let (right, bottom) = crate::render::arena_css_edges(&snap, vp);
-                if compact {
-                    assert!(rail.panel_css.y > bottom + 0.5);
-                    let (x, y) = rail.panel_css.center();
-                    assert_eq!(rail.hit_test(x, y), Some(RailButton::ToggleMenu));
-                } else {
-                    assert!(rail.panel_css.x > right);
-                }
-                for y in 0..bottom.floor() as i32 {
-                    assert!(!rail.panel_css.contains(right - 1.0, y as f32));
-                    assert_eq!(rail.hit_test(right - 1.0, y as f32), None);
+            for screen in [(712.0, 490.0), (800.0, 600.0), (1600.0, 800.0), (1920.0, 1080.0), (844.0, 390.0)] {
+                for dpr in [1.0, 2.0, 3.0] {
+                    for classic in [false, true] {
+                        let vp = Viewport::compute(screen.0, screen.1, dpr, dpr);
+                        let vp = if classic { vp.classic() } else { vp };
+                        let r = MenuButtonGeometry::compute(vp, SafeAreaInsets::default(), &snap).rect;
+                        let tag = format!("{cols}×{rows} {screen:?} dpr {dpr} classic {classic}: {r:?}");
+                        assert!(r.w >= 22.0 && r.h >= 22.0, "{tag}");
+                        assert!(r.x >= 0.0 && r.y >= 0.0, "{tag}");
+                        assert!(r.x + r.w <= vp.css_width + 1e-3 && r.y + r.h <= vp.css_height + 1e-3, "{tag}");
+                        let (right, bottom) = crate::render::arena_css_edges(&snap, vp);
+                        assert!(r.x >= right || r.y >= bottom, "{tag} overlaps the maze ({right}, {bottom})");
+                    }
                 }
             }
         }
     }
 
     #[test]
-    fn menu_defaults_open_and_enter_or_modal_button_starts_1v1_match() {
+    fn menu_opens_on_home_and_enter_or_the_start_button_starts_a_match() {
         let vp = Viewport::compute(1280.0, 720.0, 1.0, 1.0);
         let mut app = ClientApp::new(0x4399, None);
         assert!(app.menu_open());
-        assert_eq!(app.active_tab(), MenuTab::Duel);
+        assert_eq!(app.active_tab(), MenuTab::Home);
         assert_eq!(app.active_mode_name(), "local");
         assert!(app.session().menu_paused());
 
-        // Digit keys 1..4 switch tabs while menu is open.
-        assert!(app.on_key_event("Digit3", true));
-        assert!(app.on_key_event("Digit3", false));
-        assert_eq!(app.active_tab(), MenuTab::Settings);
-        assert!(app.on_key_event("Digit1", true));
-        assert!(app.on_key_event("Digit1", false));
-        assert_eq!(app.active_tab(), MenuTab::Duel);
+        // Digit keys open pages while the menu is open; Esc goes back home before closing.
+        let tap = |app: &mut ClientApp, code: &str| {
+            assert!(app.on_key_event(code, true));
+            assert!(app.on_key_event(code, false));
+        };
+        for (code, tab) in [
+            ("Digit1", MenuTab::Duel),
+            ("Digit2", MenuTab::Multi),
+            ("Digit3", MenuTab::Online),
+            ("Digit4", MenuTab::Replay),
+            ("Digit5", MenuTab::Settings),
+        ] {
+            tap(&mut app, code);
+            assert_eq!(app.active_tab(), tab);
+            tap(&mut app, "Escape");
+            assert_eq!(app.active_tab(), MenuTab::Home);
+            assert!(app.menu_open());
+        }
 
-        // Pressing Enter starts the 1v1 match and closes the modal.
-        assert!(app.on_key_event("Enter", true));
-        assert!(app.on_key_event("Enter", false));
+        // Pressing Enter on the home screen starts the 1v1 match and closes the menu.
+        tap(&mut app, "Enter");
         assert!(!app.menu_open());
         assert!(!app.session().menu_paused());
         assert_eq!(app.session().setup().preset, DuelPreset::VsLaika);
 
-        // Reopen menu, select LocalTwo + brawl + large maze, and click "开始对局 (Enter)" button.
-        app.set_menu_open(true);
-        app.select_duel_preset(DuelPreset::LocalTwo);
-        app.set_pending_brawl(true);
-        app.set_pending_large_maze(true);
-
-        let modal = ModalGeometry::compute(vp);
-        let (lx, ly) = DUEL_START_RECT.center();
-        let click_x = modal.card_css.x + lx * modal.scale;
-        let click_y = modal.card_css.y + ly * modal.scale;
-        app.on_pointer_down(click_x, click_y, 0, vp);
-        app.on_pointer_up(0);
+        // Reopen the menu, pick two players + brawl + large maze on the quick-match page,
+        // then click its start button.
+        tap(&mut app, "Escape");
+        assert!(app.menu_open());
+        assert_eq!(app.active_tab(), MenuTab::Home);
+        let modal = app.modal_geom(vp);
+        let click = |app: &mut ClientApp, hit: UiHit| {
+            let r = app.menu_rect_of(hit).unwrap_or_else(|| panic!("{hit:?} not shown"));
+            let (x, y) = modal.local_rect_to_css(r).center();
+            app.on_pointer_down(x, y, 0, vp);
+            app.on_pointer_up(0);
+        };
+        click(&mut app, UiHit::ModalTab(MenuTab::Duel));
+        assert_eq!(app.active_tab(), MenuTab::Duel);
+        click(&mut app, UiHit::DuelPresetCard(DuelPreset::LocalTwo));
+        click(&mut app, UiHit::SetMode(tank_core::MatchMode::Brawl));
+        click(&mut app, UiHit::SetLargeMaze(true));
+        click(&mut app, UiHit::DuelStartMatch);
 
         assert!(!app.menu_open());
         assert_eq!(app.session().setup().preset, DuelPreset::LocalTwo);
@@ -8886,58 +5576,55 @@ mod tests {
     }
 
     #[test]
-    fn right_rail_buttons_hit_accurately_and_never_leak_mouse_shots() {
-        // This test exercises an expanded rail (classic stage). A narrow viewport is covered separately.
+    fn menu_button_and_menu_clicks_never_leak_mouse_shots() {
         let vp = Viewport::compute(1920.0, 960.0, 1.0, 1.0).classic();
         let mut app = ClientApp::new(0x4399, None);
         app.start_selected_duel();
         assert!(!app.menu_open());
-
         app.session_mut().mouse_mut().set_mode(MouseMode::Classic);
 
-        let rail = app.rail_geom(vp);
-        assert!(!rail.compact);
-        let click_rail = |app: &mut ClientApp, index: usize| {
-            let (_, rect) = rail.buttons_css[index];
-            let (cx, cy) = rect.center();
-            app.on_pointer_move(cx, cy, true, vp);
-            assert_eq!(app.desired_cursor(), PointerCursor::Pointer);
-            app.on_pointer_down(cx, cy, 0, vp);
+        let click = |app: &mut ClientApp, (x, y): (f32, f32)| {
+            app.on_pointer_move(x, y, true, vp);
+            app.on_pointer_down(x, y, 0, vp);
             app.on_pointer_up(0);
         };
-
-        // Button 3: Toggle Brawl
-        assert!(!app.session().brawl_enabled());
-        click_rail(&mut app, 3);
-        assert!(app.session().brawl_enabled());
-        app.session_mut().step_ticks_exact(1, vp);
-        assert!(
-            app.session().snapshot().bullets().is_empty(),
-            "clicking right rail brawl button must never fire a mouse shot"
-        );
-
-        // Button 5: Cycle Mouse Mode (Classic -> New -> Off -> Classic)
-        click_rail(&mut app, 5);
-        assert_eq!(app.session().mouse().mode(), MouseMode::New);
-        click_rail(&mut app, 5);
-        assert_eq!(app.session().mouse().mode(), MouseMode::Off);
-        click_rail(&mut app, 5);
-        assert_eq!(app.session().mouse().mode(), MouseMode::Classic);
-        app.session_mut().step_ticks_exact(1, vp);
-        assert!(app.session().snapshot().bullets().is_empty());
-
-        // Button 2: Restart Round
-        let round_before = app.session().snapshot().round_number();
-        click_rail(&mut app, 2);
-        assert_eq!(app.session().snapshot().round_number(), round_before + 1);
-        app.session_mut().step_ticks_exact(1, vp);
-        assert!(app.session().snapshot().bullets().is_empty());
-
-        // Button 0: Open & Close Menu
-        click_rail(&mut app, 0);
+        let no_shot = |app: &mut ClientApp, why: &str| {
+            app.session_mut().step_ticks_exact(1, vp);
+            assert!(app.session().snapshot().bullets().is_empty(), "{why} must never fire a mouse shot");
+        };
+        let button = app.menu_button_geom(vp).rect.center();
+        app.on_pointer_move(button.0, button.1, true, vp);
+        assert_eq!(app.desired_cursor(), PointerCursor::Pointer);
+        click(&mut app, button);
         assert!(app.menu_open());
-        click_rail(&mut app, 0);
+        assert_eq!(app.active_tab(), MenuTab::Home);
+
+        let modal = app.modal_geom(vp);
+        let at = |app: &ClientApp, hit: UiHit| {
+            modal.local_rect_to_css(app.menu_rect_of(hit).unwrap_or_else(|| panic!("{hit:?} not shown"))).center()
+        };
+        { let p = at(&app, UiHit::ModalTab(MenuTab::Settings)); click(&mut app, p); }
+        assert_eq!(app.active_tab(), MenuTab::Settings);
+        { let p = at(&app, UiHit::SettingsCycleMouse); click(&mut app, p); }
+        assert_eq!(app.session().mouse().mode(), MouseMode::New);
+        { let p = at(&app, UiHit::SettingsCycleMouse); click(&mut app, p); }
+        { let p = at(&app, UiHit::SettingsCycleMouse); click(&mut app, p); }
+        assert_eq!(app.session().mouse().mode(), MouseMode::Classic);
+        { let p = at(&app, UiHit::MenuBack); click(&mut app, p); }
+        assert_eq!(app.active_tab(), MenuTab::Home);
+
+        let round_before = app.session().snapshot().round_number();
+        { let p = at(&app, UiHit::HomeRestart); click(&mut app, p); }
+        assert_eq!(app.session().snapshot().round_number(), round_before + 1);
+        assert!(!app.menu_open(), "restarting goes straight back to the battle");
+        no_shot(&mut app, "the restart button");
+
+        // A click on the dark veil outside the panel only closes the menu.
+        click(&mut app, button);
+        assert!(app.menu_open());
+        click(&mut app, (modal.card_css.x - 20.0, modal.card_css.y + 40.0));
         assert!(!app.menu_open());
+        no_shot(&mut app, "closing the menu");
 
         app.on_pointer_move(420.0, 300.0, true, vp);
         assert_eq!(app.desired_cursor(), PointerCursor::Hidden);
@@ -8983,7 +5670,7 @@ mod tests {
     }
 
     #[test]
-    fn render_frame_covers_all_tabs_and_never_renders_trail_switches() {
+    fn render_frame_covers_all_pages_and_only_offers_bullet_trails() {
         let vp = Viewport::compute(1384.0, 960.0, 1.0, 1.0);
         let mut painter = TestPainter::new(1384, 960);
         let mut app = ClientApp::new(0x4399, None);
@@ -8992,31 +5679,40 @@ mod tests {
             app.set_active_tab(tab);
             let _ = app.render_frame(&mut painter, vp, None);
         }
-        assert!(painter.texts.iter().any(|t| t == "开始对局 (Enter)"));
-        assert!(painter.texts.iter().any(|t| t == "鼠标瞄准模式"));
-        // Strictly verify zero spectator trail UI strings exist anywhere in the 4 tabs!
+        app.set_active_tab(MenuTab::Settings);
+        for section in 0..menu::SETTINGS_SECTIONS.len() as u8 {
+            app.settings_section = section;
+            let _ = app.render_frame(&mut painter, vp, None);
+        }
+        assert!(painter.texts.iter().any(|t| t == "开始对局"));
+        assert!(painter.texts.iter().any(|t| t == "鼠标瞄准"));
+        // Bullet trails are the one trail a player may switch on; tank (spectator) trails
+        // must never appear anywhere in the UI.
+        assert!(painter.texts.iter().any(|t| t == "子弹轨迹"));
         assert!(
             !painter
                 .texts
                 .iter()
-                .any(|t| t.contains("尾迹") || t.contains("轨迹")),
+                .any(|t| t.contains("尾迹") || (t.contains("轨迹") && t != "子弹轨迹")),
             "spectator trails must NEVER appear anywhere in the UI"
         );
+        assert!(!app.session.bullet_trails(), "bullet trails start switched off");
 
+        // Battle presentation: player columns, round header, and no menu text at all.
         app.start_selected_duel();
         if app.session().show_nameplates() {
             app.session_mut().toggle_show_nameplates();
         }
-        painter.texts.clear();
-        let _ = app.render_frame(&mut painter, vp.classic(), Some(16.0));
-        assert!(painter.texts.iter().any(|t| t == "重开 (R)"));
-
-        // Battle presentation: player columns, round header, and the menu folded into one button.
-        painter.texts.clear();
-        let _ = app.render_frame(&mut painter, vp, Some(16.0));
-        assert!(painter.texts.iter().any(|t| t.starts_with("第 ") && t.contains(" 局")));
-        assert!(painter.texts.iter().any(|t| t == "菜单/快捷"));
-        assert!(!painter.texts.iter().any(|t| t == "重开 (R)"));
+        for vp in [vp, vp.classic()] {
+            painter.texts.clear();
+            let _ = app.render_frame(&mut painter, vp, Some(16.0));
+            assert!(!painter.texts.iter().any(|t| t == "开始对局" || t == "重开本局"), "{:?}", painter.texts);
+        }
+        assert!(painter.texts.iter().any(|t| t.starts_with("第 ") && t.contains(" 局")) || {
+            painter.texts.clear();
+            let _ = app.render_frame(&mut painter, vp, Some(16.0));
+            painter.texts.iter().any(|t| t.starts_with("第 ") && t.contains(" 局"))
+        });
     }
 
     #[test]
@@ -9032,22 +5728,19 @@ mod tests {
             ]}"#,
         );
 
-        // Click the Tab 1 AI opponent selector once (`Laika(0) -> Master4399(1)`) and start match.
+        // On the quick-match page, click the opponent once (`Laika(0) -> Master4399(1)`) and start.
+        app.set_active_tab(MenuTab::Duel);
         let modal = ModalGeometry::compute(vp);
-        let click_modal = |app: &mut ClientApp, rect: UiRect| {
-            let (lx, ly) = rect.center();
-            app.on_pointer_down(
-                modal.card_css.x + lx * modal.scale,
-                modal.card_css.y + ly * modal.scale,
-                0,
-                vp,
-            );
+        let click_modal = |app: &mut ClientApp, hit: UiHit| {
+            let rect = app.menu_rect_of(hit).unwrap_or_else(|| panic!("{hit:?} not shown"));
+            let (x, y) = modal.local_rect_to_css(rect).center();
+            app.on_pointer_down(x, y, 0, vp);
             app.on_pointer_up(0);
         };
 
-        click_modal(&mut app, DUEL_AI_SELECTOR_RECT);
+        click_modal(&mut app, UiHit::DuelCycleAiKind);
         assert_eq!(app.duel_ai_kind, 1);
-        click_modal(&mut app, DUEL_START_RECT);
+        click_modal(&mut app, UiHit::DuelStartMatch);
 
         assert_eq!(app.active_mode_name(), "online_lobby");
         let cmds = app.drain_host_commands();
@@ -9183,12 +5876,14 @@ mod tests {
         let mut app = ClientApp::new(0x4399, None);
         app.apply_url_online_params(true, Some("ws://10.0.0.2:18080"), Some("arena8"), None);
         assert!(app.menu_open());
-        assert_eq!(app.active_tab(), MenuTab::Multi);
+        assert_eq!(app.active_tab(), MenuTab::Online);
         assert!(!app.has_active_text_field());
 
         // Click Nickname input field (`field_id = 3`).
         let modal = ModalGeometry::compute(vp);
-        let nick_css = modal.local_rect_to_css(LOBBY_FIELD_NAME_RECT);
+        let nick_css = modal.local_rect_to_css(
+            app.menu_rect_of(UiHit::LobbyFocusField(FIELD_ID_NICKNAME)).expect("nickname field"),
+        );
         let (cx, cy) = nick_css.center();
         app.on_pointer_down(cx, cy, 0, vp);
         app.on_pointer_up(0);
@@ -9211,7 +5906,7 @@ mod tests {
             );
             assert!(!app.on_key_event(code, false));
         }
-        assert_eq!(app.active_tab(), MenuTab::Multi);
+        assert_eq!(app.active_tab(), MenuTab::Online);
         assert_eq!(app.session().audio_muted(), muted_before);
         assert_eq!(app.session().label_mode(), label_before);
 
