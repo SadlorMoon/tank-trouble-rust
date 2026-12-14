@@ -8611,7 +8611,7 @@ mod tests {
         let cmds = app.drain_host_commands();
         assert!(cmds.contains(&HostCommand::PickPortrait { key: PortraitKey::Local(1) }), "{cmds:?}");
 
-        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 7];
+        let jpeg = tank_net::stand_in_jpeg(3, 4, 7);
         app.portrait_picked(PortraitKey::Local(1), jpeg.clone(), 3, 4, vec![90; 48]);
         let cmds = app.drain_host_commands();
         assert!(cmds.iter().any(|c| matches!(c, HostCommand::SavePortrait { seat: 1, bytes } if **bytes == *jpeg)));
@@ -8713,7 +8713,7 @@ mod tests {
         let mut app = ClientApp::new(4399, None);
         app.select_duel_preset(DuelPreset::LocalTwo);
         app.start_selected_duel();
-        let file = encode_animated_portrait(3, 4, &[100, 100], &[0xFF, 0xD8, 0xFF, 0xE0, 3]).unwrap();
+        let file = encode_animated_portrait(3, 4, &[100, 100], &tank_net::stand_in_jpeg(3, 8, 3)).unwrap();
         let sheet: Vec<u8> = (0..96).map(|i| i as u8).collect();
         app.portrait_picked(PortraitKey::Local(1), file.clone(), 3, 8, sheet);
         let _ = app.drain_host_commands();
@@ -8742,12 +8742,12 @@ mod tests {
         assert_eq!(painter.layers, before);
 
         // A replaced picture's texture is freed by the painter on the next frame.
-        app.portrait_picked(PortraitKey::Local(0), vec![0xFF, 0xD8, 0xFF, 0xE0, 8], 3, 4, vec![5; 48]);
+        app.portrait_picked(PortraitKey::Local(0), tank_net::stand_in_jpeg(3, 4, 8), 3, 4, vec![5; 48]);
         let _ = app.drain_host_commands();
         let _ = app.render_frame(&mut painter, vp, Some(16.0));
         let old = app.session.portraits[0].clone().unwrap();
         assert!(painter.has_sprite(old.texture.id));
-        app.portrait_picked(PortraitKey::Local(0), vec![0xFF, 0xD8, 0xFF, 0xE0, 9], 3, 4, vec![6; 48]);
+        app.portrait_picked(PortraitKey::Local(0), tank_net::stand_in_jpeg(3, 4, 9), 3, 4, vec![6; 48]);
         let _ = app.drain_host_commands();
         let _ = app.render_frame(&mut painter, vp, Some(16.0));
         assert!(!painter.has_sprite(old.texture.id));

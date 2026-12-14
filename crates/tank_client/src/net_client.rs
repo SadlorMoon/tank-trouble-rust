@@ -1838,7 +1838,7 @@ pub(crate) mod tests {
     #[test]
     fn my_portrait_goes_out_on_welcome_and_room_pictures_come_back_as_events() {
         let mut client = NetClient::new();
-        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 5];
+        let jpeg = tank_net::stand_in_jpeg(144, 192, 5);
         client.set_own_portrait(jpeg.clone());
         assert!(client.drain_outbound().is_empty(), "not sent before joining");
         client.connect("ws://127.0.0.1:18080/ws", "pic", "P", SeatRole::Human, None);

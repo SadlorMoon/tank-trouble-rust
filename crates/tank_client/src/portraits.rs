@@ -486,7 +486,7 @@ mod tests {
     use super::*;
 
     fn jpeg(tag: u8) -> Vec<u8> {
-        vec![0xFF, 0xD8, 0xFF, 0xE0, tag]
+        tank_net::stand_in_jpeg(3, 4, tag)
     }
 
     fn bitmap() -> BitmapRgba {

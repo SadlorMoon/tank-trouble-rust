@@ -225,6 +225,12 @@ pub const PORTRAIT_ANIM_MAGIC: &[u8; 4] = b"TTAP";
 pub const MAX_PORTRAIT_FRAMES: usize = 12;
 /// Shortest and longest time one frame stays on screen.
 pub const PORTRAIT_FRAME_MS: std::ops::RangeInclusive<u16> = 40..=2000;
+/// Widest or tallest picture a portrait may hold, read from its file header. A small
+/// file can claim a huge picture; the browser would then try to decode all of it.
+pub const MAX_PORTRAIT_SIDE: u32 = 4096;
+/// Most pixels a portrait's picture may hold (2048 × 2048, about 16 MiB once decoded).
+/// The web shell makes 144 × 192 stills and 144 × 2304 sheets at most.
+pub const MAX_PORTRAIT_PIXELS: u64 = 2048 * 2048;
 
 /// An animated portrait: frame size, how long each frame shows, and the picture that
 /// holds all frames stacked vertically (frame `i` starts at row `i * frame_h`).
@@ -242,6 +248,92 @@ fn looks_like_still_image(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0xFF, 0xD8, 0xFF])
         || bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
         || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+}
+
+/// Width and height a JPEG, PNG or WebP file says it holds, read from its header only.
+/// `None` when the header is missing, cut short or of another kind.
+pub fn picture_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let be16 = |at: usize| Some(u16::from_be_bytes([*bytes.get(at)?, *bytes.get(at + 1)?]));
+    let le16 = |at: usize| Some(u16::from_le_bytes([*bytes.get(at)?, *bytes.get(at + 1)?]));
+    let le24 = |at: usize| Some(u32::from_le_bytes([*bytes.get(at)?, *bytes.get(at + 1)?, *bytes.get(at + 2)?, 0]));
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        // JPEG: walk the marker segments up to the first start-of-frame.
+        let mut at = 2;
+        loop {
+            if *bytes.get(at)? != 0xFF {
+                return None;
+            }
+            while *bytes.get(at)? == 0xFF {
+                at += 1;
+            }
+            let marker = *bytes.get(at)?;
+            at += 1;
+            match marker {
+                0x01 | 0xD0..=0xD7 => continue,
+                // A second start of image, the end, or a scan before any frame header.
+                0xD8..=0xDA => return None,
+                _ => {}
+            }
+            let len = usize::from(be16(at)?);
+            if len < 2 {
+                return None;
+            }
+            if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+                let height = be16(at + 3)?;
+                let width = be16(at + 5)?;
+                return Some((u32::from(width), u32::from(height)));
+            }
+            at += len;
+        }
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        if bytes.get(12..16)? != b"IHDR" {
+            return None;
+        }
+        let word = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+        return Some((word(16)?, word(20)?));
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let data = 20;
+        return match bytes.get(12..16)? {
+            b"VP8 " => {
+                if bytes.get(data + 3..data + 6)? != [0x9D, 0x01, 0x2A] {
+                    return None;
+                }
+                Some((u32::from(le16(data + 6)? & 0x3FFF), u32::from(le16(data + 8)? & 0x3FFF)))
+            }
+            b"VP8L" => {
+                if *bytes.get(data)? != 0x2F {
+                    return None;
+                }
+                let bits = u32::from_le_bytes(bytes.get(data + 1..data + 5)?.try_into().ok()?);
+                Some(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1))
+            }
+            b"VP8X" => Some((le24(data + 4)? + 1, le24(data + 7)? + 1)),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Whether a JPEG, PNG or WebP picture states a size the shell may decode: both sides
+/// within 1..=[`MAX_PORTRAIT_SIDE`] and at most [`MAX_PORTRAIT_PIXELS`] in all.
+fn picture_size_ok(bytes: &[u8]) -> bool {
+    picture_size(bytes).is_some_and(|(w, h)| {
+        (1..=MAX_PORTRAIT_SIDE).contains(&w)
+            && (1..=MAX_PORTRAIT_SIDE).contains(&h)
+            && u64::from(w) * u64::from(h) <= MAX_PORTRAIT_PIXELS
+    })
+}
+
+/// The smallest JPEG header [`picture_size`] reads: start of image and a one-component
+/// start-of-frame of `width` × `height`, then `tag`. Not a picture a browser can show;
+/// tests and offline tools use it to stand in for one.
+#[doc(hidden)]
+pub fn stand_in_jpeg(width: u16, height: u16, tag: u8) -> Vec<u8> {
+    let [h1, h0] = height.to_be_bytes();
+    let [w1, w0] = width.to_be_bytes();
+    vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, h1, h0, w1, w0, 0x01, 0x01, 0x11, 0x00, tag]
 }
 
 /// Reads an animated portrait's header. Layout: `TTAP`, version 1, frame count
@@ -304,11 +396,14 @@ pub fn looks_like_portrait_image(bytes: &[u8]) -> bool {
 
 /// Whether `bytes` may be kept and sent as a portrait: a still picture of at most
 /// [`MAX_STILL_PORTRAIT_BYTES`], or an animated one of at most [`MAX_PORTRAIT_BYTES`].
+/// The picture's header must also state a size within [`MAX_PORTRAIT_SIDE`] and
+/// [`MAX_PORTRAIT_PIXELS`].
 pub fn portrait_bytes_ok(bytes: &[u8]) -> bool {
     if looks_like_still_image(bytes) {
-        bytes.len() <= MAX_STILL_PORTRAIT_BYTES
+        bytes.len() <= MAX_STILL_PORTRAIT_BYTES && picture_size_ok(bytes)
     } else {
-        bytes.len() <= MAX_PORTRAIT_BYTES && parse_animated_portrait(bytes).is_some()
+        bytes.len() <= MAX_PORTRAIT_BYTES
+            && parse_animated_portrait(bytes).is_some_and(|anim| picture_size_ok(anim.image))
     }
 }
 
@@ -1989,7 +2084,7 @@ mod display_tests {
 
     #[test]
     fn animated_portraits_parse_and_respect_their_limits() {
-        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 9];
+        let jpeg = stand_in_jpeg(144, 576, 9);
         let file = encode_animated_portrait(144, 192, &[100, 250, 100], &jpeg).unwrap();
         let anim = parse_animated_portrait(&file).unwrap();
         assert_eq!((anim.frame_w, anim.frame_h), (144, 192));
@@ -2012,6 +2107,65 @@ mod display_tests {
         big.resize(MAX_PORTRAIT_BYTES + 1, 0);
         assert!(!portrait_bytes_ok(&big));
         assert!(parse_animated_portrait(&file[..9]).is_none());
+        // A well-formed animated file whose sheet claims a huge picture is refused.
+        let bomb = encode_animated_portrait(144, 192, &[100, 100], &stand_in_jpeg(144, 60_000, 9)).unwrap();
+        assert!(looks_like_portrait_image(&bomb) && !portrait_bytes_ok(&bomb));
+    }
+
+    #[test]
+    fn portraits_must_state_a_picture_size_the_shell_can_decode() {
+        assert_eq!(picture_size(&stand_in_jpeg(144, 192, 1)), Some((144, 192)));
+        // JPEG: APP segments and fill bytes before the frame header are skipped.
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0xAA, 0xBB, 0xFF, 0xFF];
+        jpeg.extend_from_slice(&stand_in_jpeg(300, 400, 2)[3..]);
+        assert_eq!(picture_size(&jpeg), Some((300, 400)));
+        // A progressive frame (SOF2) counts; a scan before any frame header does not.
+        let mut progressive = stand_in_jpeg(10, 20, 3);
+        progressive[3] = 0xC2;
+        assert_eq!(picture_size(&progressive), Some((10, 20)));
+        assert_eq!(picture_size(&[0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x08, 1, 2, 3, 4, 5, 6]), None);
+        assert_eq!(picture_size(&[0xFF, 0xD8, 0xFF, 0xE0, 9]), None);
+        // PNG reads its IHDR chunk.
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&144u32.to_be_bytes());
+        png.extend_from_slice(&2304u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0]);
+        assert_eq!(picture_size(&png), Some((144, 2304)));
+        assert!(portrait_bytes_ok(&png));
+        let mut huge_png = png.clone();
+        huge_png[16..20].copy_from_slice(&30_000u32.to_be_bytes());
+        huge_png[20..24].copy_from_slice(&30_000u32.to_be_bytes());
+        assert!(!portrait_bytes_ok(&huge_png));
+        // WebP: lossy, lossless and extended headers.
+        let webp = |chunk: &[u8; 4], data: &[u8]| {
+            let mut out = b"RIFF\0\0\0\0WEBP".to_vec();
+            out.extend_from_slice(chunk);
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(data);
+            out
+        };
+        let lossy = webp(b"VP8 ", &[0, 0, 0, 0x9D, 0x01, 0x2A, 144, 0, 192, 0]);
+        assert_eq!(picture_size(&lossy), Some((144, 192)));
+        let bits: u32 = (144 - 1) | ((192 - 1) << 14);
+        let mut lossless_data = vec![0x2F];
+        lossless_data.extend_from_slice(&bits.to_le_bytes());
+        assert_eq!(picture_size(&webp(b"VP8L", &lossless_data)), Some((144, 192)));
+        let extended = webp(b"VP8X", &[0x02, 0, 0, 0, 143, 0, 0, 0xFF, 0x08, 0]);
+        assert_eq!(picture_size(&extended), Some((144, 2304)));
+        assert!(portrait_bytes_ok(&extended));
+        let wide = webp(b"VP8X", &[0, 0, 0, 0, 0xFF, 0xFF, 0x00, 0, 0, 0]);
+        assert_eq!(picture_size(&wide), Some((65_536, 1)));
+        assert!(!portrait_bytes_ok(&wide));
+        // Sides and pixel count are both capped; zero sides are refused.
+        assert!(portrait_bytes_ok(&stand_in_jpeg(2048, 2048, 4)));
+        assert!(!portrait_bytes_ok(&stand_in_jpeg(2049, 2048, 4)));
+        assert!(!portrait_bytes_ok(&stand_in_jpeg(4097, 10, 4)));
+        assert!(!portrait_bytes_ok(&stand_in_jpeg(0, 192, 4)));
+        assert!(!portrait_bytes_ok(&stand_in_jpeg(u16::MAX, u16::MAX, 4)));
+        // A picture with no readable size is refused, though it still looks like one.
+        assert!(looks_like_portrait_image(&[0xFF, 0xD8, 0xFF, 0xE0, 9]));
+        assert!(!portrait_bytes_ok(&[0xFF, 0xD8, 0xFF, 0xE0, 9]));
     }
 
     #[test]

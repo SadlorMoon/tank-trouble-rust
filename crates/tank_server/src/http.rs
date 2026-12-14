@@ -415,8 +415,13 @@ async fn build_http_response_at(
             if declared_len > tank_net::MAX_PORTRAIT_BYTES || body_bytes.len() > tank_net::MAX_PORTRAIT_BYTES {
                 return HttpResponse::text(413, "Payload Too Large", "413 Payload Too Large\n", false);
             }
-            if !body_bytes.is_empty() && !tank_net::looks_like_portrait_image(body_bytes) {
-                return HttpResponse::text(400, "Bad Request", "portrait must be JPEG, PNG or WebP\n", false);
+            if !body_bytes.is_empty() && !tank_net::portrait_bytes_ok(body_bytes) {
+                return HttpResponse::text(
+                    400,
+                    "Bad Request",
+                    "portrait must be a JPEG, PNG or WebP (or an animated TTAP) of a picture at most 4096 pixels a side and 2048 x 2048 in all\n",
+                    false,
+                );
             }
             let repo_root = state.repo_root.clone();
             let body_owned = body_bytes.to_vec();
@@ -1226,7 +1231,7 @@ fn load_portraits_json(repo_root: &Path) -> String {
         let Ok(bytes) = fs::read(portrait_path(repo_root, seat)) else {
             continue;
         };
-        if bytes.len() > tank_net::MAX_PORTRAIT_BYTES || !tank_net::looks_like_portrait_image(&bytes) {
+        if !tank_net::portrait_bytes_ok(&bytes) {
             continue;
         }
         if out.len() > 1 {
@@ -1604,14 +1609,16 @@ mod tests {
             req.extend_from_slice(body);
             req
         };
-        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4];
+        let jpeg = tank_net::stand_in_jpeg(144, 192, 4);
         assert_eq!(build_http_response(&post("2", "192.168.10.57", &jpeg), &state, lan).await.status_code, 403);
         assert_eq!(build_http_response(&post("2", "127.0.0.1:4399", b"GIF89a"), &state, local).await.status_code, 400);
+        let huge = tank_net::stand_in_jpeg(u16::MAX, u16::MAX, 4);
+        assert_eq!(build_http_response(&post("2", "127.0.0.1:4399", &huge), &state, local).await.status_code, 400);
         assert_eq!(build_http_response(&post("8", "127.0.0.1:4399", &jpeg), &state, local).await.status_code, 404);
         assert_eq!(build_http_response(&post("2", "127.0.0.1:4399", &jpeg), &state, local).await.status_code, 200);
         let get = b"GET /api/portraits HTTP/1.1\r\nHost: 127.0.0.1:4399\r\n\r\n";
         let got = build_http_response(get, &state, local).await;
-        assert_eq!(String::from_utf8(got.body).unwrap(), r#"{"2":"/9j/4AECAwQ="}"#);
+        assert_eq!(String::from_utf8(got.body).unwrap(), format!(r#"{{"2":"{}"}}"#, base64_encode(&jpeg)));
         let lan_get = b"GET /api/portraits HTTP/1.1\r\nHost: 192.168.10.57\r\n\r\n";
         assert_eq!(build_http_response(lan_get, &state, lan).await.status_code, 403);
         assert_eq!(build_http_response(&post("2", "127.0.0.1:4399", b""), &state, local).await.status_code, 200);

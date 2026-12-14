@@ -1287,7 +1287,9 @@ impl Room {
                 client_id,
                 &ServerMsg::Error {
                     code: 400,
-                    message: "portrait must be a JPEG, PNG or WebP of at most 32 KiB, or an animated TTAP of at most 60 KiB".to_string(),
+                    message: "portrait must be a JPEG, PNG or WebP of at most 32 KiB, or an animated TTAP of at most 60 KiB, \
+                              holding a picture of at most 4096 pixels a side and 2048 x 2048 pixels in all"
+                        .to_string(),
                 },
             );
             return;
@@ -3641,7 +3643,7 @@ mod visibility_tests {
 
     #[tokio::test]
     async fn portraits_reach_only_clients_that_asked_and_clear_when_the_seat_empties() {
-        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 9, 9];
+        let jpeg = tank_net::stand_in_jpeg(144, 192, 9);
         let mut room = Room::new("portraits".into(), 25);
         let (a_tx, mut a_rx) = mpsc::channel(128);
         let (b_tx, mut b_rx) = mpsc::channel(128);
@@ -3656,10 +3658,14 @@ mod visibility_tests {
         assert!(portraits(&drain(&mut old_rx)).is_empty(), "a client that never asked gets none");
 
         // Changing again at once is refused; a bad file is refused.
-        room.handle_client_message(1, ClientMsg::SetPortrait { bytes: vec![0xFF, 0xD8, 0xFF, 1] });
+        room.handle_client_message(1, ClientMsg::SetPortrait { bytes: tank_net::stand_in_jpeg(144, 192, 8) });
         assert!(drain(&mut a_rx).iter().any(|f| matches!(f.0, ServerMsg::Error { code: 429, .. })));
         room.handle_client_message(2, ClientMsg::SetPortrait { bytes: b"<svg/>".to_vec() });
         assert!(drain(&mut b_rx).iter().any(|f| matches!(f.0, ServerMsg::Error { code: 400, .. })));
+        // A small file that claims a picture too big to decode is a bad file too.
+        room.handle_client_message(2, ClientMsg::SetPortrait { bytes: tank_net::stand_in_jpeg(u16::MAX, u16::MAX, 1) });
+        assert!(drain(&mut b_rx).iter().any(|f| matches!(f.0, ServerMsg::Error { code: 400, .. })));
+        assert!(room.seats[1].portrait.is_none());
 
         // A spectator that asks late gets what is already there but cannot set one.
         let (c_tx, mut c_rx) = mpsc::channel(128);
@@ -3679,8 +3685,8 @@ mod visibility_tests {
 
     #[tokio::test]
     async fn the_host_sets_a_server_bots_portrait_and_others_cannot() {
-        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 7];
-        let anim = tank_net::encode_animated_portrait(144, 192, &[120, 120], &jpeg).unwrap();
+        let jpeg = tank_net::stand_in_jpeg(144, 192, 7);
+        let anim = tank_net::encode_animated_portrait(144, 192, &[120, 120], &tank_net::stand_in_jpeg(144, 384, 7)).unwrap();
         let mut room = Room::new("bot-portraits".into(), 25);
         let (a_tx, mut a_rx) = mpsc::channel(128);
         let (b_tx, mut b_rx) = mpsc::channel(128);

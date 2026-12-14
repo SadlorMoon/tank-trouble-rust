@@ -8,7 +8,7 @@
 
 1. **[`docs/DECISIONS.md`](./DECISIONS.md)**（**最高权威单页决定清单**）：记录全部已拍板的产品定位、明确不做的事、以及相对原版 4399 v4.0 的有意偏差。**动代码前必先核对；如需求与其中任意一条冲突，必须先提醒用户拍板确认。**
 2. **本文件 [`docs/HANDOFF.md`](./HANDOFF.md)**：全仓 10 个 crate 架构地图、已完成完整基线（含 `T6.11` 两轮独立重审收口）、不可触碰的工程红线、跨平台构建/测试/WASM 逐字节复现命令与后续任务入口。
-3. **[ROADMAP.md](./ROADMAP.md)** 记录最新任务顺序、T12 / T13 发布基线与验收、盲测提示词和 T7 范围。
+3. **[ROADMAP.md](./ROADMAP.md)** 记录现状、最新任务顺序、T12 / T13 规则与验收、盲测提示词和 T7 范围；已完成任务和旧记录在 [ROADMAP_历史.md](./ROADMAP_历史.md)。
 4. **[`AGENTS.md`](../AGENTS.md) / [`CLAUDE.md`](../CLAUDE.md)**：单主干工作流、测试门禁与历史对话归档只读保护规范。
 5. **[`docs/audits/README.md`](./audits/README.md)**：历次外部独立全仓审计、原版 5 份 SWF 在 `Adobe Flash Player 32.0.0.465` 下的真机拆解、实帧对照板（`docs/audits/images/`）、统一修复方案与 `T6.11` 提交后两轮独立重审报告。
 6. **历史开发完整对话归档（按需检索早期拍板原话，全部只读封存、严禁覆盖）**：
@@ -139,6 +139,12 @@
   - 正常游戏主页：`http://127.0.0.1:8080/`（支持 `?seed=137&preset=2p&autostart=1` 快速进场）
   - 10 舞台特效展台：`http://127.0.0.1:8080/?vfx=1`（左右新旧对比：`/?vfx=1&compare=1&effect=1`；快捷键 `1..9, 0` 切舞台、`Space` 暂停、`.` 单步 `+1` 拍、`/` `+1/4` 子帧、`M` `0.25x` 慢放、`V` 切画法、`S` 并排对比）
   - 8 车高负载性能压测场：`http://127.0.0.1:8080/?bench=1`
+- **云端浏览器冒烟（2026-12-14 起）**：Claude Code 云端容器自带无头 Chromium 和 Playwright，界面改动交付前先跑一遍，别再写“云端拿不到浏览器”：
+  ```bash
+  cargo build -p tank_server
+  node tools/browser_smoke.cjs --out <截图目录>        # 或 --url http://127.0.0.1:18080/ 测已开的服务器
+  ```
+  它用临时目录里的 `web/` 副本起服务器（录像和立绘不落进仓库），电脑 1920×1080 走菜单 → 开局 → 点左侧卡片选图（自动生成 PNG）→ 浏览器和本机服务器都存下 → 刷新后还在；手机 844×390 触屏走菜单 → 开局 → 点卡片弹出选图。任何控制台错误、页面报错或没反应都算失败（退出码 1），截图要自己看一眼。它只证明“能打开、点了有反应”，手感、帧率、真实手机和 Windows 桌面壳仍要真机。改了 `tank_client` / `tank_web` 先重编 `web/pkg` 再跑，否则测的是旧包。
 - **本机天梯（T5 第一步）**：`python3 tools/benchmarks/ladder.py init|run|board --dir <天梯目录>`，说明见 [本机天梯](./本机天梯.md)；测试 `python3 tools/test_ladder.py`。不进黑盒包。
 - **生成黑盒 Bot SDK 分发包**（19 项精确白名单 + SHA-256 校验，要求传入**空/新建**输出目录）：
   ```powershell
@@ -156,7 +162,7 @@ py -3 tools/publish_sdk_blackbox.py --build --platform windows --out <全新的�
    - 在本机浏览器与安卓 120Hz 真机（如 Redmi K50）复测 `/?bench=1`（与 `T6.0` 基线：PC `draw_avg = 2.53～2.97 ms`、Redmi K50 `120.1 FPS / 4.47 ms` 对比）及手机触屏试玩（`T6.4`、`T6.7`），以及有条件时在 iOS/macOS Safari 与二合一触屏设备上做真机手操验收。
 2. **公网联机服部署与黑盒 SDK `T1` 盲测（按用户指令执行）**：
    - 如用户需要更新公网联机服，将最新 `target/release/tank_server.exe`、`web/` 与 `local_assets/` 同步至联机服务器即可；
-   - 第 3 次盲测用的是 `sdk-blackbox@1ed96d3`；第 4 次改用新包 `sdk-blackbox@8b12620`（含 `sim_probe`、逐拍复盘等），提示词仍是 [ROADMAP 附录 A](./ROADMAP.md) 标准档。只给测试者黑盒包，不附历史 Bot、主干源码或验收资料。
+   - 第 3 次盲测用的是 `sdk-blackbox@1ed96d3`；第 4 次改用新包 `sdk-blackbox@8b12620`（含 `sim_probe`、逐拍复盘等），提示词用 [ROADMAP 附录 A](./ROADMAP.md) 的 12-14 修订版（目标改回“尽量强”） 标准档。只给测试者黑盒包，不附历史 Bot、主干源码或验收资料。
 3. **下一阶段按 [ROADMAP](./ROADMAP.md) 执行**。
    - T12 和 T13 已联合发布。[第 3 次盲测](./blind_tests/第3次.md) 已验收归档（`main@29c6d4a`）。第 4 次待用户选定较低成本配置后启动，独立复测请另选未公开种子。
    - T7 的显示部分已在代码里做完：左右卡片、立绘、角落队聊（人类只读）、头顶想法（仅自己、队友、观众实时可见）、观战与回放实时按键、击杀播报、作者颜色、回放击杀标记与跳转。都还没在真机上试玩，试玩清单见 ROADMAP T6.12。立绘屏蔽开关用户 12-13 决定不做。

@@ -190,7 +190,7 @@ fn main() {
     let pick_all = |app: &mut ClientApp, round: u8| {
         for seat in 0..8u8 {
             let key = PortraitKey::Local(seat);
-            let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, round];
+            let jpeg = tank_net::stand_in_jpeg(144, 192, round);
             match portraits.as_str() {
                 "none" => {}
                 "still" => app.portrait_picked(key, jpeg, PORTRAIT_W, PORTRAIT_H, sheet(1)),

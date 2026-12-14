@@ -64,7 +64,8 @@ CONNECT OPTIONS:
   --timeout-ms <u64>          Per-tick bot reply budget in ms before reusing previous keys (default: {DEFAULT_BOT_TIMEOUT_MS})
   --rounds <usize>            Disconnect cleanly after completing N rounds (default: unlimited)
   --portrait <FILE>           Picture for this bot's seat card: JPEG, PNG or WebP of at most 32 KiB,
-                              or an animated TTAP file of at most 60 KiB (see docs/BOT_SDK.md)
+                              or an animated TTAP file of at most 60 KiB; the picture at most 4096 px
+                              a side and 2048x2048 px in all (see docs/BOT_SDK_4399.md)
   --no-ready                  Do not automatically send SetReady(true) upon joining lobby
   --json                      Print ConnectReport JSON to stdout on completion"
     );
@@ -683,9 +684,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("arena-portrait-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let good = dir.join("bot.jpg");
-        std::fs::write(&good, [0xFF, 0xD8, 0xFF, 0xE0, 1]).unwrap();
+        let jpeg = tank_net::stand_in_jpeg(144, 192, 1);
+        std::fs::write(&good, &jpeg).unwrap();
         let bad = dir.join("bot.svg");
         std::fs::write(&bad, b"<svg/>").unwrap();
+        // A small file that claims a picture too big to decode is refused like a bad one.
+        let huge = dir.join("huge.jpg");
+        std::fs::write(&huge, tank_net::stand_in_jpeg(u16::MAX, u16::MAX, 1)).unwrap();
         let args = |file: &std::path::Path| -> Vec<String> {
             ["connect", "--server", "x:1", "--room", "r", "--bot", "laika", "--portrait"]
                 .into_iter()
@@ -694,10 +699,11 @@ mod tests {
                 .collect()
         };
         match parse_args_from(args(&good)).unwrap() {
-            CliCommand::Connect { config, .. } => assert_eq!(config.portrait.as_deref(), Some(&[0xFF, 0xD8, 0xFF, 0xE0, 1][..])),
+            CliCommand::Connect { config, .. } => assert_eq!(config.portrait.as_deref(), Some(&jpeg[..])),
             _ => panic!("expected Connect command"),
         }
         assert!(parse_args_from(args(&bad)).is_err());
+        assert!(parse_args_from(args(&huge)).is_err());
         assert!(parse_args_from(args(&dir.join("missing.png"))).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

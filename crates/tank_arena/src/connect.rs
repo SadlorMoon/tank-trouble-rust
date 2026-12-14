@@ -57,9 +57,12 @@ pub fn read_portrait_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read --portrait file: {e}"))?;
     if !tank_net::portrait_bytes_ok(&bytes) {
         return Err(format!(
-            "--portrait must be a JPEG, PNG or WebP of at most {} KiB, or an animated TTAP of at most {} KiB",
+            "--portrait must be a JPEG, PNG or WebP of at most {} KiB, or an animated TTAP of at most {} KiB, \
+             whose picture is at most {} pixels a side and {} pixels in all",
             tank_net::MAX_STILL_PORTRAIT_BYTES / 1024,
-            tank_net::MAX_PORTRAIT_BYTES / 1024
+            tank_net::MAX_PORTRAIT_BYTES / 1024,
+            tank_net::MAX_PORTRAIT_SIDE,
+            tank_net::MAX_PORTRAIT_PIXELS
         ));
     }
     Ok(bytes)

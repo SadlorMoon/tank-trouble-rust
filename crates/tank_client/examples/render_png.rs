@@ -1773,7 +1773,7 @@ fn render_duel_scene(
                 rgba.extend_from_slice(&if ring { [240, 190, 150, 255] } else { [(60 + y / 3) as u8, (90 + x / 3) as u8, 200, 255] });
             }
         }
-        app.portrait_picked(tank_client::portraits::PortraitKey::Local(0), vec![0xFF, 0xD8, 0xFF, 0xE0], w, h, rgba);
+        app.portrait_picked(tank_client::portraits::PortraitKey::Local(0), tank_net::stand_in_jpeg(w as u16, h as u16, 0), w, h, rgba);
     }
 
     // Warm cached maze & HUD layers at tick 0.

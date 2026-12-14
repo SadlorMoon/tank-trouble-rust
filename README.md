@@ -5,7 +5,7 @@
 > **AI Agent / 开发者接手先读这里（按优先级排序）**：
 > 1. [`docs/DECISIONS.md`](docs/DECISIONS.md) — 单页权威产品边界、明确不做项与原版 4399 有意偏差清单
 > 2. [`docs/HANDOFF.md`](docs/HANDOFF.md) — **跨 AI Agent 通用全量交接总手册**（10 个 crate 架构、已完成基线、红线门禁与构建命令）
-> 3. [`docs/ROADMAP.md`](docs/ROADMAP.md) — 任务路线图、历次复查记录、`T1` 盲测提示词与 `T7` / `T2.4` 待拍板草案
+> 3. [`docs/ROADMAP.md`](docs/ROADMAP.md) — 现状、任务单、`T1` 盲测提示词（附录 A）与最新执行反馈；已完成任务和旧记录在 [`docs/ROADMAP_历史.md`](docs/ROADMAP_历史.md)
 > 4. [`AGENTS.md`](AGENTS.md) / [`CLAUDE.md`](CLAUDE.md) — 单主干规范、测试门禁与历史对话归档只读保护
 > 5. [`docs/audits/README.md`](docs/audits/README.md) — 独立全仓审计、原版 Flash Player 32 真机视觉拆解、实帧对照图与 `T6.11` 两轮重审报告
 
