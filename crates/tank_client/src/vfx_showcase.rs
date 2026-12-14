@@ -44,7 +44,6 @@ use crate::painter::{
     Affine2d, Painter, Rgba, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
 };
 use crate::render::{RenderOptions, SceneRenderer};
-use crate::vfx::DeathRayRenderStyle;
 use crate::RawAssetPack;
 
 const SIM_STEP_MS: f64 = 40.0;
@@ -194,20 +193,6 @@ impl ShowcaseEffect {
         }
     }
 
-    const fn right_badge(self) -> &'static str {
-        match self {
-            Self::DeathRay => "右：当前原版 Flash 风格复刻 (原版 Flash 墙下死光 + 3格蓄力)",
-            Self::Shield => "右：当前原版 Flash 风格复刻 (原版 Flash 双层剥离护盾)",
-            Self::WallSkid => "右：当前原版 Flash 风格复刻 (平地0烟 + 持续撞墙车尾浓烟与#4D4D4D深灰碎石)",
-            Self::Laser => "右：当前原版 Flash 风格复刻 (100步30%随机虚线预瞄 + 黑底彩芯 + 70点/帧收尾)",
-            Self::Frag => "右：当前原版 Flash 风格复刻 (40枚自旋黑片 + 10朵深炭黑烟 + 墙下1px黑边残骸)",
-            Self::Gatling => "右：当前原版 Flash 风格复刻 (按下即转10帧预热 + 零枪口橙星 + 125帧2u消散烟)",
-            Self::Homing => "右：当前原版 Flash 风格复刻 (15朵8u二维发射烟 + 空弹架 + 锁定喷目标底盘绿烟)",
-            Self::Remote => "右：当前原版 Flash 风格复刻 (车尾天线90°三波径向扇形 + 命中后10帧收窄渐隐)",
-            Self::MineAndCrate => "右：当前原版 Flash 风格复刻 (刷箱0彩雾落尘20朵 + 地雷无红圈潜伏0%近身现形)",
-            Self::ElToro => "右：当前原版 Flash 风格复刻 (5帧灰鼻气 + 4帧底盘纯色拖带 + 双角弹反 + 撞墙尾烟)",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -225,8 +210,6 @@ struct ControlBtn {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BtnId {
     SelectEffect(ShowcaseEffect),
-    ToggleOldNew,
-    ToggleSplitCompare,
     PlayPause,
     StepTick,
     StepQuarter,
@@ -236,8 +219,6 @@ enum BtnId {
 
 pub struct VfxShowcase {
     effect: ShowcaseEffect,
-    style: DeathRayRenderStyle,
-    split_compare: bool,
     paused: bool,
     slow_mo: bool,
     loop_tick: u32,
@@ -246,7 +227,6 @@ pub struct VfxShowcase {
     battle: Battle,
     interpolator: Interpolator,
     renderer: SceneRenderer,
-    legacy_renderer: SceneRenderer,
     skin_pack: Option<RawAssetPack>,
     buttons_css: Vec<ControlBtn>,
 }
@@ -258,17 +238,10 @@ impl VfxShowcase {
         let interpolator = Interpolator::new(&battle);
 
         let mut renderer = SceneRenderer::new(pack.as_ref());
-        renderer.set_death_ray_style(DeathRayRenderStyle::T69FlashCode);
         renderer.update_vfx(interpolator.current());
-
-        let mut legacy_renderer = SceneRenderer::new(pack.as_ref());
-        legacy_renderer.set_death_ray_style(DeathRayRenderStyle::Desktop2af1767);
-        legacy_renderer.update_vfx(interpolator.current());
 
         let mut s = Self {
             effect,
-            style: DeathRayRenderStyle::T69FlashCode,
-            split_compare: false,
             paused: false,
             slow_mo: false,
             loop_tick: 0,
@@ -277,7 +250,6 @@ impl VfxShowcase {
             battle,
             interpolator,
             renderer,
-            legacy_renderer,
             skin_pack: pack,
             buttons_css: Vec::with_capacity(20),
         };
@@ -287,7 +259,6 @@ impl VfxShowcase {
 
     pub fn set_skin_pack(&mut self, pack: Option<RawAssetPack>) {
         self.renderer.set_skin_pack(pack.as_ref());
-        self.legacy_renderer.set_skin_pack(pack.as_ref());
         self.skin_pack = pack;
     }
 
@@ -300,36 +271,6 @@ impl VfxShowcase {
             self.effect = effect;
             self.restart_loop();
         }
-    }
-
-    pub const fn death_ray_style(&self) -> DeathRayRenderStyle {
-        self.style
-    }
-
-    pub fn set_death_ray_style(&mut self, style: DeathRayRenderStyle) {
-        self.style = style;
-    }
-
-    pub fn toggle_old_new(&mut self) -> DeathRayRenderStyle {
-        let next = match self.style {
-            DeathRayRenderStyle::Desktop2af1767 => DeathRayRenderStyle::T69FlashCode,
-            DeathRayRenderStyle::T69FlashCode => DeathRayRenderStyle::Desktop2af1767,
-        };
-        self.set_death_ray_style(next);
-        next
-    }
-
-    pub const fn split_compare(&self) -> bool {
-        self.split_compare
-    }
-
-    pub fn set_split_compare(&mut self, enable: bool) {
-        self.split_compare = enable;
-    }
-
-    pub fn toggle_split_compare(&mut self) -> bool {
-        self.split_compare = !self.split_compare;
-        self.split_compare
     }
 
     pub const fn paused(&self) -> bool {
@@ -467,14 +408,6 @@ impl VfxShowcase {
                 self.toggle_slow_mo();
                 true
             }
-            "v" | "V" | "Tab" => {
-                self.toggle_old_new();
-                true
-            }
-            "s" | "S" => {
-                self.toggle_split_compare();
-                true
-            }
             "r" | "R" => {
                 self.restart_loop();
                 true
@@ -494,12 +427,6 @@ impl VfxShowcase {
         };
         match btn.id {
             BtnId::SelectEffect(eff) => self.set_effect(eff),
-            BtnId::ToggleOldNew => {
-                self.toggle_old_new();
-            }
-            BtnId::ToggleSplitCompare => {
-                self.toggle_split_compare();
-            }
             BtnId::PlayPause => {
                 self.toggle_paused();
             }
@@ -518,14 +445,7 @@ impl VfxShowcase {
         self.interpolator = Interpolator::new(&self.battle);
 
         self.renderer = SceneRenderer::new(self.skin_pack.as_ref());
-        self.renderer
-            .set_death_ray_style(DeathRayRenderStyle::T69FlashCode);
         self.renderer.update_vfx(self.interpolator.current());
-
-        self.legacy_renderer = SceneRenderer::new(self.skin_pack.as_ref());
-        self.legacy_renderer
-            .set_death_ray_style(DeathRayRenderStyle::Desktop2af1767);
-        self.legacy_renderer.update_vfx(self.interpolator.current());
     }
 
     fn step_one_logical_tick(&mut self) {
@@ -546,7 +466,6 @@ impl VfxShowcase {
             let _ = self.battle.debug_spawn_crate();
             self.interpolator.refresh_sandbox(&self.battle);
             self.renderer.update_vfx(self.interpolator.current());
-            self.legacy_renderer.update_vfx(self.interpolator.current());
         }
 
         if self.effect == ShowcaseEffect::WallSkid {
@@ -570,7 +489,6 @@ impl VfxShowcase {
             matches!(e, SimEvent::Detonated { owner: 0, weapon: KillWeapon::Frag, .. }));
         self.interpolator.advance(&self.battle);
         self.renderer.update_vfx(self.interpolator.current());
-        self.legacy_renderer.update_vfx(self.interpolator.current());
         self.loop_tick = next_tick;
     }
 
@@ -751,59 +669,10 @@ impl VfxShowcase {
             replay: false,
         };
 
-        if self.split_compare {
-            let total_w_px = viewport.backing_width.max(2);
-            let gap_px = ((2.0 * dpr).round() as u32).max(2);
-            let left_w_px = (total_w_px.saturating_sub(gap_px)) / 2;
-            let right_w_px = total_w_px.saturating_sub(left_w_px + gap_px).max(1);
-            let left_vp = make_sub_viewport(left_w_px, dpr, body_h_css);
-            let right_vp = make_sub_viewport(right_w_px, dpr, body_h_css);
-            let right_x_px = (left_w_px + gap_px) as f32;
-
-            let _ = self.legacy_renderer.render_in_panel(
-                painter, left_vp, 0.0, body_y_px, 0, true, frame, &opts,
-            );
-            let _ = self.renderer.render_in_panel(
-                painter, right_vp, right_x_px, body_y_px, 8, true, frame, &opts,
-            );
-
-            painter.set_transform(Affine2d::IDENTITY);
-            painter.fill_rect(
-                left_w_px as f32,
-                body_y_px,
-                gap_px as f32,
-                body_h_px as f32,
-                Rgba::rgb(0x1E293B),
-            );
-
-            painter.set_transform(Affine2d::scale(dpr, dpr));
-            let left_w_css = (left_w_px as f32) / dpr;
-            let right_x_css = right_x_px / dpr;
-            let badge_y_css = BAR_HEIGHT_CSS + 8.0;
-            draw_panel_badge(
-                painter,
-                12.0,
-                badge_y_css,
-                "左：旧桌面端画法 (main@2af1767)",
-                0x1D4ED8,
-            );
-            draw_panel_badge(
-                painter,
-                right_x_css + 12.0_f32.min(left_w_css * 0.1),
-                badge_y_css,
-                self.effect.right_badge(),
-                0x059669,
-            );
-        } else {
-            let panel_vp = make_sub_viewport(viewport.backing_width, dpr, body_h_css);
-            let active_renderer = match self.style {
-                DeathRayRenderStyle::Desktop2af1767 => &mut self.legacy_renderer,
-                DeathRayRenderStyle::T69FlashCode => &mut self.renderer,
-            };
-            let _ = active_renderer.render_in_panel(
-                painter, panel_vp, 0.0, body_y_px, 0, true, frame, &opts,
-            );
-        }
+        let panel_vp = make_sub_viewport(viewport.backing_width, dpr, body_h_css);
+        let _ = self.renderer.render_in_panel(
+            painter, panel_vp, 0.0, body_y_px, 0, true, frame, &opts,
+        );
 
         self.draw_top_bar(painter, viewport);
         painter.set_transform(Affine2d::IDENTITY);
@@ -847,16 +716,7 @@ impl VfxShowcase {
             tx += tab_w + tab_gap;
         }
 
-        // Row 2 (`y = 38..64`): A/B comparison & frame-step playback controls.
-        let style_label = match self.style {
-            DeathRayRenderStyle::Desktop2af1767 => "画法: 旧桌面端 2af1767 (V)",
-            DeathRayRenderStyle::T69FlashCode => "画法: 原版 Flash 默认 (V)",
-        };
-        let split_label = if self.split_compare {
-            "并排旧|新: 开 (S)"
-        } else {
-            "并排旧|新: 关 (S)"
-        };
+        // Row 2 (`y = 38..64`): frame-step playback controls.
         let play_label = if self.paused {
             "▶ 播放 (Space)"
         } else {
@@ -869,20 +729,6 @@ impl VfxShowcase {
         };
 
         let controls: &[(BtnId, &'static str, f32, bool, u32)] = &[
-            (
-                BtnId::ToggleOldNew,
-                style_label,
-                168.0,
-                self.style == DeathRayRenderStyle::T69FlashCode,
-                0x059669,
-            ),
-            (
-                BtnId::ToggleSplitCompare,
-                split_label,
-                122.0,
-                self.split_compare,
-                0x7C3AED,
-            ),
             (
                 BtnId::PlayPause,
                 play_label,
@@ -921,19 +767,12 @@ impl VfxShowcase {
 
         // Row 3 (`y = 84`): Live status summary.
         let status = format!(
-            "T6.10 特效展台 · {} · 节拍 {:03}/{:03} (alpha={:.2}) · {} · {}",
+            "T6.10 特效展台 · {} · 节拍 {:03}/{:03} (alpha={:.2}) · {}",
             self.effect.title(),
             self.loop_tick,
             self.effect.total_ticks(),
             self.alpha(),
             self.phase_caption(),
-            if self.split_compare {
-                "同屏对比：左 旧桌面端(2af1767) | 右 当前原版 Flash 风格复刻"
-            } else if self.style == DeathRayRenderStyle::Desktop2af1767 {
-                "当前全屏：旧桌面端画法 (main@2af1767)"
-            } else {
-                "当前全屏：当前原版 Flash 风格复刻"
-            }
         );
         painter.draw_text(
             &status,
@@ -981,24 +820,6 @@ fn make_sub_viewport(width_px: u32, dpr: f32, css_h: f32) -> Viewport {
     let w_px = width_px.max(1);
     let css_w = (w_px as f32) / dpr.max(1.0);
     Viewport::compute(css_w, css_h.max(64.0), dpr, dpr).classic()
-}
-
-fn draw_panel_badge(painter: &mut dyn Painter, x: f32, y: f32, text: &str, bg_rgb: u32) {
-    let w = (painter.measure_text(text, 12.0, true) + 20.0).max(150.0);
-    let h = 23.0;
-    painter.fill_rounded_rect(x, y, w, h, 5.0, Rgba::rgba(bg_rgb, 232));
-    painter.draw_text(
-        text,
-        x + w * 0.5,
-        y + h * 0.5,
-        TextStyle {
-            size_px: 12.0,
-            weight_bold: true,
-            color: Rgba::WHITE,
-            align: TextAlign::Center,
-            baseline: TextBaseline::Middle,
-        },
-    );
 }
 
 fn build_stage_battle(effect: ShowcaseEffect, second_phase: bool) -> Battle {
@@ -1358,12 +1179,11 @@ mod tests {
     use tank_core::{EquipmentSnapshot, ProjectileKind};
 
     #[test]
-    fn death_ray_showcase_loops_straight_then_curved_and_toggles_old_new_on_same_tick() {
+    fn death_ray_showcase_loops_straight_then_curved() {
         use crate::render::tank::{death_ray_charge_bars, turret_variant};
 
         let mut show = VfxShowcase::new(None);
         assert_eq!(show.effect(), ShowcaseEffect::DeathRay);
-        assert_eq!(show.death_ray_style(), DeathRayRenderStyle::T69FlashCode);
         assert_eq!(show.loop_tick(), 1);
         assert_eq!(death_ray_charge_bars(show.interpolator.current(), 0), 0);
 
@@ -1432,12 +1252,6 @@ mod tests {
         );
 
         show.step_quarter_tick();
-        let tick_before = show.loop_tick();
-        let alpha_before = show.alpha();
-        assert_eq!(show.toggle_old_new(), DeathRayRenderStyle::Desktop2af1767);
-        assert_eq!(show.loop_tick(), tick_before);
-        assert!((show.alpha() - alpha_before).abs() < 1e-6);
-        assert_eq!(show.toggle_old_new(), DeathRayRenderStyle::T69FlashCode);
 
         while show.loop_tick() < 115 {
             show.step_single_tick();
@@ -1591,10 +1405,6 @@ mod tests {
             show.renderer.vfx().cloud_count(),
             0,
             "authentic Flash must emit 0 clouds during open-air driving"
-        );
-        assert!(
-            show.legacy_renderer.vfx().cloud_count() > 0,
-            "legacy 2af1767 comparison panel must show old open-air dust"
         );
         while show.loop_tick() < 60 {
             show.step_single_tick();

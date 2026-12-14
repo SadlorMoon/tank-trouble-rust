@@ -21,9 +21,9 @@ tank-trouble-rust/
 ├── local_assets/      # 4399 原版默认贴图包（含 #304 侧视坦克）与 31 种 WAV 音效
 ├── mods/              # 文件夹式社区资源扩展（skins/ sounds/ bots/ + 模板）
 ├── bots/              # 内置参考 Python Bot 与模板
-├── launchers/         # Windows 一键启动脚本（桌面客户端 / 局域网开房 / 独立联机服）
+├── backup/            # 2026-12-14 瘦身挪出来的旧东西（旧启动脚本等），游戏不读，见里面的 README
 ├── sample_replays/    # 黄金回归与演示用 .ttrep 对局回放
-├── tools/             # WASM 构建、E2E 冒烟、黑盒 SDK 白名单打包与对话归档同步脚本
+├── tools/             # WASM 构建（build_wasm.cmd / build_wasm.sh）、E2E 与浏览器冒烟、黑盒 SDK 打包、天梯与评测脚本
 ├── docs/              # DECISIONS / HANDOFF / ROADMAP / BOT_SDK 指南 / audits 审计归档 / 历史对话归档
 ├── Cargo.toml         # Rust 工作区与依赖锁配置
 └── AGENTS.md          # 跨 Agent 开发与构建门禁规范（同见 CLAUDE.md）
@@ -51,11 +51,12 @@ tank-trouble-rust/
 ## 快速上手与常用开发命令
 
 ### 1. 运行游戏与诊断舞台
-- **Windows 原生桌面壳**：双击 [`launchers/Start_4399_Classic.cmd`](launchers/Start_4399_Classic.cmd) 或运行 `target\release\tank_desktop.exe`
+- **Windows 原生桌面壳**：`cargo build --release -p tank_desktop` 后双击 `target\release\tank_desktop.exe`；开局域网房间让朋友加入：`tank_desktop.exe --lan`（旧的 `launchers/*.cmd` 已移到 `backup/`）
 - **浏览器网页端 / 联机服**：运行 `cargo run --release -p tank_server`（默认监听 `:18080`）
   - 正常对局入口：`http://127.0.0.1:18080/`
-  - 纯 Rust 10 舞台特效展台：`http://127.0.0.1:18080/?vfx=1`（新旧左右对比：`/?vfx=1&compare=1`）
-  - 8 车高负载 120Hz 性能压测场：`http://127.0.0.1:18080/?bench=1`（发版启动脚本或显式 `--bind 0.0.0.0:8080` 则用 8080）
+  - 纯 Rust 10 舞台特效展台：`http://127.0.0.1:18080/?vfx=1`
+  - 8 车高负载 120Hz 性能压测场：`http://127.0.0.1:18080/?bench=1`（显式 `-- --bind 0.0.0.0:8080 --web-dir web` 则用 8080）
+  - 局域网 / 外网的浏览器会收到 gzip 压缩的游戏文件（约 0.68 MB，原 2 MB），再次打开只做一次“没变”校验；本机（含桌面壳）不压缩
 
 ### 2. 测试、构建 WASM 与打包 SDK
 
@@ -73,7 +74,7 @@ py -3 tools/e2e_smoke.py
 
 # 重编前端 web/pkg/* 与模拟器 sdk/sim.wasm（需 wasm-bindgen-cli 0.2.130，自动校验 Cargo.lock）
 Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
-cmd /c tools\build_wasm.cmd
+cmd /c tools\build_wasm.cmd        # Linux / macOS：tools/build_wasm.sh
 
 # 导出干净的 19 文件白名单黑盒 Bot SDK 包（目标需为空目录）
 # 发布必须单独构建 Laika-only，不能复用含策略的默认 release 目录

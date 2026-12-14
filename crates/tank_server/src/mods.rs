@@ -3,7 +3,6 @@
 //! Supported layout under `<repo_or_exe_root>/mods/`:
 //! - `mods/skins/<id>/pack.json` (+ `manifest.json` + PNG/WebP sprites)
 //! - `mods/sounds/<id>/pack.json` (+ `manifest.json` + WAV/OGG/MP3 clips)
-//! - `mods/vfx/<id>/vfx.json` (declarative VFX color/scale overrides)
 //! - `mods/bots/<id>/bot.json` (host-private subprocess bots; NEVER served over HTTP)
 
 use std::fmt::Write as _;
@@ -16,7 +15,6 @@ use crate::bots::{self, BOT_CATALOG};
 use crate::telemetry::push_json_escaped;
 
 pub const BUILTIN_PACK_ID: &str = "4399_original";
-pub const BUILTIN_VFX_ID: &str = "classic";
 pub const MAX_MOD_ID_LEN: usize = 64;
 pub const MAX_MOD_JSON_BYTES: u64 = 1024 * 1024; // 1 MiB safety limit for metadata JSON
 
@@ -29,18 +27,6 @@ pub struct ModPackEntry {
     pub description: String,
     pub builtin: bool,
     pub base_url: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VfxModEntry {
-    pub id: String,
-    pub name: String,
-    pub author: String,
-    pub version: String,
-    pub description: String,
-    pub builtin: bool,
-    pub base_url: String,
-    pub url: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,7 +59,6 @@ pub struct BotModEntry {
 pub struct ModsCatalog {
     pub skins: Vec<ModPackEntry>,
     pub sounds: Vec<ModPackEntry>,
-    pub vfx: Vec<VfxModEntry>,
     pub bots: Vec<BotModEntry>,
 }
 
@@ -119,22 +104,10 @@ pub fn scan_mods(repo_root: &Path) -> ModsCatalog {
         base_url: "/assets/sounds".to_string(),
     }];
 
-    let mut vfx = vec![VfxModEntry {
-        id: BUILTIN_VFX_ID.to_string(),
-        name: "4399 原版特效".to_string(),
-        author: "Pure 4399".to_string(),
-        version: "4.0".to_string(),
-        description: "原版 4399 像素粒子、激光、护盾与爆炸特效".to_string(),
-        builtin: true,
-        base_url: String::new(),
-        url: String::new(),
-    }];
-
     if let Ok(mods_root) = fs::canonicalize(repo_root.join("mods")) {
         if mods_root.is_dir() {
             skins.extend(scan_pack_kind(&mods_root, "skins"));
             sounds.extend(scan_pack_kind(&mods_root, "sounds"));
-            vfx.extend(scan_vfx(&mods_root));
         }
     }
 
@@ -157,7 +130,6 @@ pub fn scan_mods(repo_root: &Path) -> ModsCatalog {
     ModsCatalog {
         skins,
         sounds,
-        vfx,
         bots,
     }
 }
@@ -179,27 +151,6 @@ pub fn mods_catalog_json(repo_root: &Path) -> String {
             out.push(',');
         }
         push_pack_entry_json(&mut out, item);
-    }
-    out.push_str("],\"vfx\":[");
-    for (idx, item) in catalog.vfx.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"id\":");
-        push_json_escaped(&mut out, &item.id);
-        out.push_str(",\"name\":");
-        push_json_escaped(&mut out, &item.name);
-        out.push_str(",\"author\":");
-        push_json_escaped(&mut out, &item.author);
-        out.push_str(",\"version\":");
-        push_json_escaped(&mut out, &item.version);
-        out.push_str(",\"description\":");
-        push_json_escaped(&mut out, &item.description);
-        let _ = write!(out, ",\"builtin\":{},\"base_url\":", item.builtin);
-        push_json_escaped(&mut out, &item.base_url);
-        out.push_str(",\"url\":");
-        push_json_escaped(&mut out, &item.url);
-        out.push('}');
     }
     out.push_str("],\"bots\":[");
     for (idx, item) in catalog.bots.iter().enumerate() {
@@ -339,7 +290,7 @@ pub fn resolve_mod_asset_path(
     if kind == "bots" || kind.starts_with('_') || kind.starts_with('.') {
         return Err(ModAssetError::Forbidden);
     }
-    if !matches!(kind, "skins" | "sounds" | "vfx") {
+    if !matches!(kind, "skins" | "sounds") {
         return Err(ModAssetError::NotFound);
     }
     if !is_valid_mod_id(id) {
@@ -417,47 +368,6 @@ fn scan_pack_kind(mods_root: &Path, kind: &str) -> Vec<ModPackEntry> {
             description,
             builtin: false,
             base_url,
-        });
-    }
-    out.sort_by(|a, b| a.id.cmp(&b.id));
-    out
-}
-
-fn scan_vfx(mods_root: &Path) -> Vec<VfxModEntry> {
-    let kind_dir = mods_root.join("vfx");
-    let Ok(kind_canon) = fs::canonicalize(&kind_dir) else {
-        return Vec::new();
-    };
-    if !kind_canon.starts_with(mods_root) || !kind_canon.is_dir() {
-        return Vec::new();
-    }
-
-    let mut out = Vec::new();
-    for (id, mod_dir) in list_valid_mod_subdirs(mods_root, &kind_canon) {
-        if id.eq_ignore_ascii_case(BUILTIN_VFX_ID) {
-            continue;
-        }
-        let Some(val) = read_mod_json(&mod_dir, "vfx.json") else {
-            continue;
-        };
-        let Some(obj) = val.as_object() else {
-            continue;
-        };
-        if !matches!(obj.get("overrides"), Some(Value::Object(_))) {
-            continue;
-        }
-        let (name, author, version, description) = extract_common_meta(obj, &id);
-        let base_url = format!("/mods/vfx/{id}");
-        let url = format!("/mods/vfx/{id}/vfx.json");
-        out.push(VfxModEntry {
-            id,
-            name,
-            author,
-            version,
-            description,
-            builtin: false,
-            base_url,
-            url,
         });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -657,9 +567,6 @@ mod tests {
         assert_eq!(catalog.sounds.len(), 1);
         assert_eq!(catalog.sounds[0].id, "4399_original");
         assert!(catalog.sounds[0].builtin);
-        assert_eq!(catalog.vfx.len(), 1);
-        assert_eq!(catalog.vfx[0].id, "classic");
-        assert!(catalog.vfx[0].builtin);
         assert_eq!(catalog.bots.len(), 5);
         let _ = fs::remove_dir_all(&root);
     }
@@ -669,14 +576,8 @@ mod tests {
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let catalog = scan_mods(&repo_root);
 
-        assert!(
-            catalog.vfx.iter().any(|v| v.id == "neon_arcade" && !v.builtin),
-            "expected neon_arcade VFX in {:?}",
-            catalog.vfx
-        );
         assert!(!catalog.skins.iter().any(|s| s.id.starts_with('_')));
         assert!(!catalog.sounds.iter().any(|s| s.id.starts_with('_')));
-        assert!(!catalog.vfx.iter().any(|v| v.id.starts_with('_')));
         assert!(!catalog.bots.iter().any(|b| b.id.starts_with('_')));
 
         // Verify /api/mods output is valid JSON.
@@ -684,7 +585,7 @@ mod tests {
         let parsed: Value = serde_json::from_str(&json_str).expect("valid /api/mods JSON");
         assert!(parsed.get("skins").and_then(Value::as_array).is_some());
         assert!(parsed.get("sounds").and_then(Value::as_array).is_some());
-        assert!(parsed.get("vfx").and_then(Value::as_array).is_some());
+        assert!(parsed.get("vfx").is_none(), "VFX mods were never used by the game");
         assert!(parsed.get("bots").and_then(Value::as_array).is_some());
     }
 
@@ -709,12 +610,12 @@ mod tests {
             Err(ModAssetError::Forbidden)
         );
         assert_eq!(
-            resolve_mod_asset_path(&repo_root, "/mods/vfx/neon_arcade/../other/vfx.json"),
+            resolve_mod_asset_path(&repo_root, "/mods/skins/demo/../other/pack.json"),
             Err(ModAssetError::Forbidden)
         );
-        assert!(
-            resolve_mod_asset_path(&repo_root, "/mods/vfx/neon_arcade/vfx.json").is_ok(),
-            "valid neon_arcade vfx.json must resolve"
+        assert_eq!(
+            resolve_mod_asset_path(&repo_root, "/mods/vfx/neon_arcade/vfx.json"),
+            Err(ModAssetError::NotFound)
         );
     }
 

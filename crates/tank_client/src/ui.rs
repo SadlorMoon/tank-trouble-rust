@@ -3428,9 +3428,7 @@ impl ClientApp {
             let snap = rp.snapshot().clone();
             let warmup = rp.take_seek_warmup();
             if !warmup.is_empty() || rp.current_tick() == 0 {
-                let style = self.aux_renderer.vfx().style();
                 *self.aux_renderer.vfx_mut() = crate::vfx::Vfx::new();
-                self.aux_renderer.vfx_mut().set_style(style);
                 for frame in &warmup { self.aux_renderer.update_vfx(frame); }
             }
             if warmup.is_empty() { self.aux_renderer.update_vfx(&snap); }

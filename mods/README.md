@@ -1,6 +1,6 @@
 # 坦克动荡 Pure 4399 — 社区 Mod 扩展目录 (`mods/`)
 
-像 Minecraft 一样即拖即用！将自定义 **皮肤、音效、特效、AI Bot** 放入对应子目录即可**热加载生效**，**无需重启 `tank_server`**。
+像 Minecraft 一样即拖即用！将自定义 **皮肤、音效、AI Bot** 放入对应子目录即可**热加载生效**，**无需重启 `tank_server`**。
 
 ## 目录结构一览
 
@@ -13,8 +13,6 @@ mods/
 │   └── bot_template/          # 25 行最小可运行 Python Bot 模板 (bot.json + bot.py)
 ├── skins/<你的模组ID>/        # 自定义贴图皮肤包 (pack.json + manifest.json + PNG/WebP)
 ├── sounds/<你的模组ID>/       # 自定义音效包 (pack.json + manifest.json + WAV/OGG/MP3)
-├── vfx/<你的模组ID>/          # 声明式粒子/激光/护盾特效预设 (vfx.json)
-│   └── neon_arcade/vfx.json   # 内置示例：赛博霓虹街机配色特效包
 └── bots/<你的模组ID>/         # 自定义 AI Bot (bot.json + 脚本/程序，仅主机可见)
 ```
 
@@ -24,7 +22,7 @@ mods/
 - **临时禁用模组**：在文件夹名前加下划线（如 `_my_skin`）或点号（`.my_skin`），服务端会自动忽略它；`_templates/` 也是因此被自动跳过。
 - **零重启热加载**：每次请求 `GET /api/mods` 或 `GET /api/bots` 都会实时扫描 `mods/`，放好文件后刷新网页即可看到新模组。
 - **隐私与安全**：
-  - `skins/`、`sounds/`、`vfx/` 通过 `/mods/<类型>/<id>/<相对路径>` 提供给前端加载。
+  - `skins/`、`sounds/` 通过 `/mods/<类型>/<id>/<相对路径>` 提供给前端加载。
   - `bots/` **绝不会通过 HTTP 暴露**（请求 `/mods/bots/...` 一律返回 `403 Forbidden`），保护房主本地 Bot 源码隐私。
 
 ---
@@ -45,28 +43,9 @@ mods/
 - `manifest.json`：在 `entries` 中列出你替换的音频文件（如 `bullet.wav`、`explosion.wav`），其余音效自动回退到原版 30 条 4399 音效。
 - 支持格式：`WAV`、`OGG`、`MP3`。
 
-## 3. 制作自定义特效预设 (`mods/vfx/<id>/vfx.json`)
+> 特效包（`mods/vfx/`）以前能放进来，但新版游戏从来不读它，已在 2026-12-14 去掉，旧示例移到 `backup/mods/vfx/`。特效统一用原版 Flash 画法。
 
-参考内置示例 `mods/vfx/neon_arcade/vfx.json`，无需写一行代码，用声明式 JSON 即可改写爆炸、激光、护盾、火花与死光的配色和缩放倍率：
-
-```json
-{
-  "id": "neon_arcade",
-  "name": "霓虹街机 (Neon Arcade)",
-  "author": "Pure 4399 Community",
-  "version": "1.0.0",
-  "description": "赛博霓虹配色特效包",
-  "overrides": {
-    "particle_scale": 1.25,
-    "explosion": { "primary_color": "#FF2E97", "secondary_color": "#00F5FF", "scale": 1.3 },
-    "laser": { "beam_color": "#00F5FF", "core_color": "#FFFFFF", "glow_color": "#FF2E97" },
-    "shield": { "ring_color": "#00E5FF", "wave_color": "#B347FF" },
-    "sparks": { "wall_chip_color": "#FFE600", "ember_color": "#FF2E97", "scale": 1.35 }
-  }
-}
-```
-
-## 4. 制作自定义 AI Bot (`mods/bots/<id>/`)
+## 3. 制作自定义 AI Bot (`mods/bots/<id>/`)
 
 复制 `mods/_templates/bot_template/` 到 `mods/bots/<你的ID>/`：
 

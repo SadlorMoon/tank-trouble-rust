@@ -6,8 +6,11 @@ use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
+
+use flate2::write::GzEncoder;
+use flate2::Compression;
 
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -23,6 +26,14 @@ const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const CACHE_NO_STORE: &str = "no-cache, no-store, must-revalidate";
 const CACHE_STATIC_1D: &str = "public, max-age=86400";
 const CACHE_NO_CACHE: &str = "no-cache";
+/// Largest file the server gzips (the game's wasm is about 2 MB).
+const MAX_GZIP_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Gzipped copy of a static file, keyed by path, with the file version it was made from.
+type GzipCache = HashMap<PathBuf, (String, Vec<u8>)>;
+
+/// Gzipped copies of static files, made once per file version (`etag`) and reused.
+static GZIP_CACHE: LazyLock<Mutex<GzipCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static PREFS_IO_LOCK: Mutex<()> = Mutex::new(());
 
@@ -112,7 +123,7 @@ struct HttpResponse {
     reason: &'static str,
     content_type: &'static str,
     cache_control: &'static str,
-    extra_headers: &'static str,
+    extra_headers: String,
     body: Vec<u8>,
     head_only: bool,
 }
@@ -124,7 +135,7 @@ impl HttpResponse {
             reason,
             content_type: "text/plain; charset=utf-8",
             cache_control: CACHE_NO_STORE,
-            extra_headers: "",
+            extra_headers: String::new(),
             body: body.as_bytes().to_vec(),
             head_only,
         }
@@ -136,7 +147,7 @@ impl HttpResponse {
             reason: "Method Not Allowed",
             content_type: "text/plain; charset=utf-8",
             cache_control: CACHE_NO_STORE,
-            extra_headers: "Allow: GET, HEAD, POST\r\n",
+            extra_headers: "Allow: GET, HEAD, POST\r\n".to_owned(),
             body: b"405 Method Not Allowed\n".to_vec(),
             head_only: false,
         }
@@ -148,7 +159,7 @@ impl HttpResponse {
             reason: "OK",
             content_type: "application/json; charset=utf-8",
             cache_control: CACHE_NO_STORE,
-            extra_headers: "",
+            extra_headers: String::new(),
             body: body.into_bytes(),
             head_only,
         }
@@ -592,7 +603,13 @@ async fn build_http_response_at(
         return HttpResponse::text(403, "Forbidden", "403 Forbidden\n", head_only);
     }
 
-    let task = tokio::task::spawn_blocking(move || serve_static_or_api(&web_dir, &decoded_path, head_only));
+    let fetch = StaticFetch {
+        head_only,
+        // Loopback (the desktop shell, local play) gains nothing from compression.
+        gzip: !is_loopback && accepts_gzip(header_str),
+        if_none_match: header_value(header_str, "if-none-match").map(str::to_owned),
+    };
+    let task = tokio::task::spawn_blocking(move || serve_static_or_api(&web_dir, &decoded_path, &fetch));
     match task.await {
         Ok(resp) => resp,
         Err(_) => HttpResponse::text(
@@ -604,7 +621,41 @@ async fn build_http_response_at(
     }
 }
 
-fn serve_static_or_api(web_dir: &Path, decoded_path: &str, head_only: bool) -> HttpResponse {
+/// How the browser asked for a static file.
+#[derive(Clone, Debug, Default)]
+struct StaticFetch {
+    head_only: bool,
+    /// Send a gzipped copy of text-like files and the wasm.
+    gzip: bool,
+    /// `If-None-Match` as sent; a match answers `304 Not Modified`.
+    if_none_match: Option<String>,
+}
+
+fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
+    headers.lines().skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+fn accepts_gzip(headers: &str) -> bool {
+    header_value(headers, "accept-encoding").is_some_and(|value| {
+        value.split(',').any(|item| {
+            let mut parts = item.split(';');
+            let coding = parts.next().unwrap_or("").trim();
+            let refused = parts.any(|p| {
+                p.trim()
+                    .strip_prefix("q=")
+                    .and_then(|q| q.trim().parse::<f32>().ok())
+                    .is_some_and(|q| q <= 0.0)
+            });
+            coding.eq_ignore_ascii_case("gzip") && !refused
+        })
+    })
+}
+
+fn serve_static_or_api(web_dir: &Path, decoded_path: &str, fetch: &StaticFetch) -> HttpResponse {
+    let head_only = fetch.head_only;
     let Ok(web_root) = fs::canonicalize(web_dir) else {
         return HttpResponse::text(404, "Not Found", "404 Not Found\n", head_only);
     };
@@ -639,7 +690,7 @@ fn serve_static_or_api(web_dir: &Path, decoded_path: &str, head_only: bool) -> H
             .strip_prefix("/assets/skins")
             .unwrap_or("")
             .trim_start_matches('/');
-        return serve_file_under(&skins_root, sub, head_only);
+        return serve_file_under(&skins_root, sub, fetch);
     }
 
     if decoded_path == "/assets/sounds" || decoded_path.starts_with("/assets/sounds/") {
@@ -651,12 +702,12 @@ fn serve_static_or_api(web_dir: &Path, decoded_path: &str, head_only: bool) -> H
             .strip_prefix("/assets/sounds")
             .unwrap_or("")
             .trim_start_matches('/');
-        return serve_file_under(&sounds_root, sub, head_only);
+        return serve_file_under(&sounds_root, sub, fetch);
     }
 
     let rel = decoded_path.trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
-    serve_file_under(&web_root, rel, head_only)
+    serve_file_under(&web_root, rel, fetch)
 }
 
 fn serve_mod_asset(repo_root: &Path, decoded_path: &str, head_only: bool) -> HttpResponse {
@@ -669,7 +720,7 @@ fn serve_mod_asset(repo_root: &Path, decoded_path: &str, head_only: bool) -> Htt
                     reason: "OK",
                     content_type,
                     cache_control: CACHE_NO_CACHE,
-                    extra_headers: "",
+                    extra_headers: String::new(),
                     body,
                     head_only,
                 },
@@ -736,7 +787,7 @@ fn serve_replay_from(
             reason: "OK",
             content_type: "application/octet-stream",
             cache_control: CACHE_NO_CACHE,
-            extra_headers: "",
+            extra_headers: String::new(),
             body,
             head_only,
         },
@@ -744,7 +795,8 @@ fn serve_replay_from(
     }
 }
 
-fn serve_file_under(base_dir: &Path, rel_posix: &str, head_only: bool) -> HttpResponse {
+fn serve_file_under(base_dir: &Path, rel_posix: &str, fetch: &StaticFetch) -> HttpResponse {
+    let head_only = fetch.head_only;
     if rel_posix.is_empty() {
         return HttpResponse::text(403, "Forbidden", "403 Forbidden\n", head_only);
     }
@@ -773,18 +825,89 @@ fn serve_file_under(base_dir: &Path, rel_posix: &str, head_only: bool) -> HttpRe
     };
 
     let (content_type, cache_control) = mime_and_cache(&final_path);
-    match fs::read(&final_path) {
-        Ok(body) => HttpResponse {
-            status_code: 200,
-            reason: "OK",
-            content_type,
-            cache_control,
-            extra_headers: "",
-            body,
-            head_only,
-        },
-        Err(_) => HttpResponse::text(404, "Not Found", "404 Not Found\n", head_only),
+    let compressible = is_compressible(&final_path);
+    // The file's size and change time name this version of it.
+    let version = fs::metadata(&final_path).ok().and_then(|meta| {
+        let nanos = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+        Some((meta.len(), format!("{:x}-{:x}", meta.len(), nanos)))
+    });
+    let gzip = fetch.gzip
+        && compressible
+        && version.as_ref().is_some_and(|(len, _)| *len <= MAX_GZIP_SOURCE_BYTES);
+    let mut extra_headers = String::new();
+    if compressible {
+        extra_headers.push_str("Vary: Accept-Encoding\r\n");
     }
+    if let Some((_, tag)) = &version {
+        if fetch.if_none_match.as_deref().is_some_and(|sent| etag_matches(sent, tag)) {
+            let suffix = if gzip { "-gz" } else { "" };
+            let _ = write!(extra_headers, "ETag: \"{tag}{suffix}\"\r\n");
+            return HttpResponse {
+                status_code: 304,
+                reason: "Not Modified",
+                content_type,
+                cache_control,
+                extra_headers,
+                body: Vec::new(),
+                head_only: true,
+            };
+        }
+    }
+    let Ok(raw) = fs::read(&final_path) else {
+        return HttpResponse::text(404, "Not Found", "404 Not Found\n", head_only);
+    };
+    let packed = match &version {
+        Some((_, tag)) if gzip => gzipped(&final_path, tag, &raw),
+        _ => None,
+    };
+    if let Some((_, tag)) = &version {
+        let suffix = if packed.is_some() { "-gz" } else { "" };
+        let _ = write!(extra_headers, "ETag: \"{tag}{suffix}\"\r\n");
+    }
+    if packed.is_some() {
+        extra_headers.push_str("Content-Encoding: gzip\r\n");
+    }
+    HttpResponse {
+        status_code: 200,
+        reason: "OK",
+        content_type,
+        cache_control,
+        extra_headers,
+        body: packed.unwrap_or(raw),
+        head_only,
+    }
+}
+
+/// True if `If-None-Match` names this file version, plain or gzipped.
+fn etag_matches(sent: &str, tag: &str) -> bool {
+    sent.split(',').any(|item| {
+        let item = item.trim();
+        let item = item.strip_prefix("W/").unwrap_or(item).trim_matches('"');
+        item == "*" || item == tag || item.strip_suffix("-gz") == Some(tag)
+    })
+}
+
+fn is_compressible(path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    matches!(ext.as_deref(), Some("html" | "htm" | "css" | "js" | "mjs" | "wasm" | "json" | "svg" | "wav"))
+}
+
+/// Gzipped copy of `raw`, made once per file version and kept in memory.
+fn gzipped(path: &Path, tag: &str, raw: &[u8]) -> Option<Vec<u8>> {
+    if let Ok(cache) = GZIP_CACHE.lock() {
+        if let Some((cached_tag, body)) = cache.get(path) {
+            if cached_tag == tag {
+                return Some(body.clone());
+            }
+        }
+    }
+    let mut encoder = GzEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::default());
+    io::Write::write_all(&mut encoder, raw).ok()?;
+    let packed = encoder.finish().ok()?;
+    if let Ok(mut cache) = GZIP_CACHE.lock() {
+        cache.insert(path.to_path_buf(), (tag.to_owned(), packed.clone()));
+    }
+    Some(packed)
 }
 
 fn safe_join(base_dir: &Path, rel_posix: &str) -> Option<PathBuf> {
@@ -817,10 +940,11 @@ fn mime_and_cache(path: &Path) -> (&'static str, &'static str) {
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
     match ext.as_deref() {
-        Some("html" | "htm") => ("text/html; charset=utf-8", CACHE_NO_STORE),
-        Some("css") => ("text/css; charset=utf-8", CACHE_NO_STORE),
-        Some("js" | "mjs") => ("text/javascript; charset=utf-8", CACHE_NO_STORE),
-        Some("wasm") => ("application/wasm", CACHE_NO_STORE),
+        // Always revalidated (ETag), so a rebuilt page, glue and wasm are never mixed.
+        Some("html" | "htm") => ("text/html; charset=utf-8", CACHE_NO_CACHE),
+        Some("css") => ("text/css; charset=utf-8", CACHE_NO_CACHE),
+        Some("js" | "mjs") => ("text/javascript; charset=utf-8", CACHE_NO_CACHE),
+        Some("wasm") => ("application/wasm", CACHE_NO_CACHE),
         Some("json") => ("application/json; charset=utf-8", CACHE_NO_CACHE),
         Some("png") => ("image/png", CACHE_STATIC_1D),
         Some("webp") => ("image/webp", CACHE_STATIC_1D),
@@ -1291,6 +1415,68 @@ mod tests {
             .and_then(|s| s.parse::<u16>().ok())
             .expect("HTTP status code");
         (status_code, headers, body)
+    }
+
+    fn header_of<'a>(resp: &'a HttpResponse, name: &str) -> Option<&'a str> {
+        resp.extra_headers.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    }
+
+    #[tokio::test]
+    async fn lan_browsers_get_gzip_and_304_while_loopback_gets_plain_bytes() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!("tank_gzip_test_{}_{nanos}", std::process::id()));
+        let web = root.join("web");
+        fs::create_dir_all(web.join("pkg")).expect("create temp web dir");
+        let wasm: Vec<u8> = b"\0asm".iter().copied().chain((0..40_000u32).map(|i| (i % 17) as u8)).collect();
+        fs::write(web.join("pkg").join("game_bg.wasm"), &wasm).expect("write wasm");
+        fs::write(web.join("pic.png"), [0x89u8, b'P', b'N', b'G', 1, 2, 3]).expect("write png");
+        let state = ServerState::new(ServerConfig {
+            bind_addr: "0.0.0.0:0".to_string(),
+            web_dir: Some(web),
+            ..ServerConfig::default()
+        });
+        let lan: IpAddr = "192.168.10.57".parse().unwrap();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let get = |extra: &str, path: &str| format!("GET {path} HTTP/1.1\r\nHost: 192.168.10.2\r\n{extra}\r\n");
+
+        let packed = build_http_response(get("Accept-Encoding: gzip, deflate, br\r\n", "/pkg/game_bg.wasm").as_bytes(), &state, lan).await;
+        assert_eq!(packed.status_code, 200);
+        assert_eq!(packed.cache_control, CACHE_NO_CACHE);
+        assert_eq!(header_of(&packed, "content-encoding"), Some("gzip"));
+        assert_eq!(header_of(&packed, "vary"), Some("Accept-Encoding"));
+        assert!(packed.body.len() < wasm.len() / 4, "{} bytes", packed.body.len());
+        let mut unpacked = Vec::new();
+        io::Read::read_to_end(&mut flate2::read::GzDecoder::new(packed.body.as_slice()), &mut unpacked).expect("valid gzip");
+        assert_eq!(unpacked, wasm);
+        let etag = header_of(&packed, "etag").expect("etag").to_owned();
+        assert!(etag.ends_with("-gz\""), "{etag}");
+
+        // Second visit: same version, so nothing is sent again.
+        let again = build_http_response(get(&format!("Accept-Encoding: gzip\r\nIf-None-Match: {etag}\r\n"), "/pkg/game_bg.wasm").as_bytes(), &state, lan).await;
+        assert_eq!(again.status_code, 304);
+        assert!(again.body.is_empty());
+
+        // `gzip;q=0` and no Accept-Encoding both mean plain bytes.
+        for extra in ["Accept-Encoding: gzip;q=0\r\n", ""] {
+            let plain = build_http_response(get(extra, "/pkg/game_bg.wasm").as_bytes(), &state, lan).await;
+            assert_eq!(plain.body, wasm);
+            assert_eq!(header_of(&plain, "content-encoding"), None);
+        }
+        // Loopback (desktop shell) skips compression; pictures are never recompressed.
+        let local = build_http_response(get("Accept-Encoding: gzip\r\n", "/pkg/game_bg.wasm").as_bytes(), &state, loopback).await;
+        assert_eq!(local.body, wasm);
+        let png = build_http_response(get("Accept-Encoding: gzip\r\n", "/pic.png").as_bytes(), &state, lan).await;
+        assert_eq!(header_of(&png, "content-encoding"), None);
+        assert_eq!(header_of(&png, "vary"), None);
+        assert!(header_of(&png, "etag").is_some());
+
+        assert!(etag_matches("W/\"a-1\", \"b-2-gz\"", "b-2"));
+        assert!(etag_matches("*", "b-2"));
+        assert!(!etag_matches("\"b-22\"", "b-2"));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

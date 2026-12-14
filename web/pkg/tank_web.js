@@ -1,159 +1,3 @@
-export class BenchApp {
-    __destroy_into_raw() {
-        const ptr = this.__wbg_ptr;
-        this.__wbg_ptr = 0;
-        BenchAppFinalization.unregister(this);
-        return ptr;
-    }
-    free() {
-        const ptr = this.__destroy_into_raw();
-        wasm.__wbg_benchapp_free(ptr, 0);
-    }
-    /**
-     * @param {string} rel_path
-     * @param {Uint8Array | number[]} bytes
-     */
-    add_skin_asset(rel_path, bytes) {
-        let ptr0, len0, ptr1, len1;
-        try {
-            ptr0 = passStringToWasm0(rel_path, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len0 = WASM_VECTOR_LEN;
-            ptr1 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
-            len1 = WASM_VECTOR_LEN;
-        } catch (e) {
-            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
-            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
-            throw e;
-        }
-        wasm.benchapp_add_skin_asset(this.__wbg_ptr, ptr0, len0, ptr1, len1);
-    }
-    apply_skin_pack() {
-        wasm.benchapp_apply_skin_pack(this.__wbg_ptr);
-    }
-    /**
-     * @param {number} now_ms
-     * @param {number} css_w
-     * @param {number} css_h
-     * @param {number} raw_dpr
-     */
-    frame(now_ms, css_w, css_h, raw_dpr) {
-        const ret = wasm.benchapp_frame(this.__wbg_ptr, now_ms, css_w, css_h, raw_dpr);
-        if (ret[1]) {
-            throw takeFromExternrefTable0(ret[0]);
-        }
-    }
-    /**
-     * Hit-tests a pointer tap/click (in CSS pixels relative to canvas top-left) against the
-     * Rust-drawn telemetry panel buttons for touch-only mobile operation.
-     * Returns `"dpr"`, `"reset"`, `"copy"`, or `""`.
-     * @param {number} css_x
-     * @param {number} css_y
-     * @returns {string}
-     */
-    handle_canvas_tap(css_x, css_y) {
-        let deferred1_0;
-        let deferred1_1;
-        try {
-            const ret = wasm.benchapp_handle_canvas_tap(this.__wbg_ptr, css_x, css_y);
-            deferred1_0 = ret[0];
-            deferred1_1 = ret[1];
-            return getStringFromWasm0(ret[0], ret[1]);
-        } finally {
-            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
-        }
-    }
-    /**
-     * Marks the copy-JSON button as recently copied so the Rust HUD flashes visual confirmation.
-     */
-    mark_copied() {
-        wasm.benchapp_mark_copied(this.__wbg_ptr);
-    }
-    /**
-     * @param {string} canvas_id
-     */
-    constructor(canvas_id) {
-        const ptr0 = passStringToWasm0(canvas_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.benchapp_new(ptr0, len0);
-        if (ret[2]) {
-            throw takeFromExternrefTable0(ret[1]);
-        }
-        this.__wbg_ptr = ret[0];
-        BenchAppFinalization.register(this, this.__wbg_ptr, this);
-        return this;
-    }
-    on_visibility_hidden() {
-        wasm.benchapp_on_visibility_hidden(this.__wbg_ptr);
-    }
-    /**
-     * @returns {string}
-     */
-    report_json() {
-        let deferred1_0;
-        let deferred1_1;
-        try {
-            const ret = wasm.benchapp_report_json(this.__wbg_ptr);
-            deferred1_0 = ret[0];
-            deferred1_1 = ret[1];
-            return getStringFromWasm0(ret[0], ret[1]);
-        } finally {
-            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
-        }
-    }
-    reset_stats() {
-        wasm.benchapp_reset_stats(this.__wbg_ptr);
-    }
-    /**
-     * @param {boolean} hide
-     */
-    set_hide_hud(hide) {
-        wasm.benchapp_set_hide_hud(this.__wbg_ptr, hide);
-    }
-    /**
-     * @param {number} max_dpr
-     */
-    set_max_dpr(max_dpr) {
-        wasm.benchapp_set_max_dpr(this.__wbg_ptr, max_dpr);
-    }
-    /**
-     * @param {number} wasm_bytes
-     * @param {number} skin_bytes
-     */
-    set_wasm_bytes(wasm_bytes, skin_bytes) {
-        wasm.benchapp_set_wasm_bytes(this.__wbg_ptr, wasm_bytes, skin_bytes);
-    }
-    /**
-     * @returns {string}
-     */
-    skin_asset_paths_json() {
-        let deferred1_0;
-        let deferred1_1;
-        try {
-            const ret = wasm.benchapp_skin_asset_paths_json(this.__wbg_ptr);
-            deferred1_0 = ret[0];
-            deferred1_1 = ret[1];
-            return getStringFromWasm0(ret[0], ret[1]);
-        } finally {
-            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
-        }
-    }
-    /**
-     * @returns {number}
-     */
-    toggle_dpr_cap() {
-        const ret = wasm.benchapp_toggle_dpr_cap(this.__wbg_ptr);
-        return ret;
-    }
-    /**
-     * @returns {boolean}
-     */
-    toggle_hud() {
-        const ret = wasm.benchapp_toggle_hud(this.__wbg_ptr);
-        return ret !== 0;
-    }
-}
-if (Symbol.dispose) BenchApp.prototype[Symbol.dispose] = BenchApp.prototype.free;
-
 /**
  * Bootstraps the pure-Rust playable web client on `#<canvas_id>`.
  * @param {string} canvas_id
@@ -1377,27 +1221,27 @@ function __wbg_get_imports() {
         },
         __wbindgen_generic_0000000000000004: function(arg0, arg1) {
             // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("CloseEvent")], shim_idx: 1, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__22);
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__7);
             return ret;
         },
         __wbindgen_generic_0000000000000005: function(arg0, arg1) {
             // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("Event")], shim_idx: 1, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__23);
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__8);
             return ret;
         },
         __wbindgen_generic_0000000000000006: function(arg0, arg1) {
             // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("KeyboardEvent")], shim_idx: 1, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__24);
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__9);
             return ret;
         },
         __wbindgen_generic_0000000000000007: function(arg0, arg1) {
             // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("MessageEvent")], shim_idx: 1, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__25);
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__10);
             return ret;
         },
         __wbindgen_generic_0000000000000008: function(arg0, arg1) {
             // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("MouseEvent")], shim_idx: 1, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__26);
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__11);
             return ret;
         },
         __wbindgen_generic_0000000000000009: function(arg0) {
@@ -1430,24 +1274,24 @@ function wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bin
     wasm.wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true_(arg0, arg1, arg2);
 }
 
-function wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__22(arg0, arg1, arg2) {
-    wasm.wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__22(arg0, arg1, arg2);
+function wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__7(arg0, arg1, arg2) {
+    wasm.wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__7(arg0, arg1, arg2);
 }
 
-function wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__23(arg0, arg1, arg2) {
-    wasm.wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__23(arg0, arg1, arg2);
+function wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__8(arg0, arg1, arg2) {
+    wasm.wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__8(arg0, arg1, arg2);
 }
 
-function wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__24(arg0, arg1, arg2) {
-    wasm.wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__24(arg0, arg1, arg2);
+function wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__9(arg0, arg1, arg2) {
+    wasm.wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__9(arg0, arg1, arg2);
 }
 
-function wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__25(arg0, arg1, arg2) {
-    wasm.wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__25(arg0, arg1, arg2);
+function wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__10(arg0, arg1, arg2) {
+    wasm.wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__10(arg0, arg1, arg2);
 }
 
-function wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__26(arg0, arg1, arg2) {
-    wasm.wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__26(arg0, arg1, arg2);
+function wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__11(arg0, arg1, arg2) {
+    wasm.wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue______true__11(arg0, arg1, arg2);
 }
 
 function wasm_bindgen_34ca0d77bfcbf224___convert__closures_____invoke___wasm_bindgen_34ca0d77bfcbf224___JsValue__core_7d5f0a2ba6a62c33___result__Result_____wasm_bindgen_34ca0d77bfcbf224___JsError___true_(arg0, arg1, arg2) {
@@ -1470,9 +1314,6 @@ const __wbindgen_enum_AudioContextState = ["suspended", "running", "closed"];
 
 
 const __wbindgen_enum_BinaryType = ["blob", "arraybuffer"];
-const BenchAppFinalization = (typeof FinalizationRegistry === 'undefined')
-    ? { register: () => {}, unregister: () => {} }
-    : new FinalizationRegistry(ptr => wasm.__wbg_benchapp_free(ptr, 1));
 
 function addToExternrefTable0(obj) {
     const idx = wasm.__externref_table_alloc();

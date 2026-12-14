@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use tank_core::battle::{FROZEN_TICKS, RESET_TICKS};
 use tank_core::equipment::ELTOROCHARGETIME;
-use tank_core::special::{DEATHRAYWARMUPTIME, FRAGFRAGMENTS, MINEFRAGMENTS};
+use tank_core::special::{FRAGFRAGMENTS, MINEFRAGMENTS};
 use tank_core::{
     DeathRaySnapshot, EquipmentSnapshot, GameRng, LaserSnapshot, Point, ProjectileKind,
     RenderSnapshot, RoundPhase, ShieldImpact, SplitMix64, TankPose, ToroPhase, WallSegment,
@@ -61,21 +61,6 @@ const AIMER_SEGMENTS: usize = 100;
 const MAX_CLOUDS: usize = 960;
 const MAX_DEBRIS: usize = 64;
 const MAX_DOTS: usize = 320;
-const MAX_LEGACY_WALL_CHIPS: usize = 160;
-const MAX_LEGACY_FLASHES: usize = 48;
-
-/// Selectable Death Ray rendering style (`T6.10`):
-/// - [`DeathRayRenderStyle::T69FlashCode`] (default, user-confirmed Right-side original Flash SWF style):
-///   drawn on `mazebg` below maze walls, `owner_rot ± 90°` counter-scrolling linear gradients,
-///   single-frame jagged wall-intersection bolts, and `#4D4D4D` rubble dots.
-/// - [`DeathRayRenderStyle::Desktop2af1767`]: legacy `main@2af1767` desktop look (kept for A/B
-///   comparison on the `?vfx=1` showcase).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum DeathRayRenderStyle {
-    Desktop2af1767,
-    #[default]
-    T69FlashCode,
-}
 
 const DISC_TEX_SIZE: u32 = 64;
 const DISC_TEX_HALF: f32 = 32.0;
@@ -270,26 +255,6 @@ const TORO_SNORT_SMOKE: CloudStyle = CloudStyle {
     wall_damp: false,
 };
 
-// Legacy `main@2af1767` crate spawn rainbow puff (`NUMBEROFPUFFCLOUDS = 0` in authentic 4399).
-const LEGACY_CRATE_PUFF: CloudStyle = CloudStyle {
-    diameter: 15.0,
-    growth: 0.02,
-    damping: 0.85,
-    fade: (8.0, 5.0),
-    layer: CloudLayer::MazeBg,
-    wall_damp: false,
-};
-
-// Legacy `main@2af1767` fake blue El Toro exhaust (`0x7898B5`).
-const LEGACY_TORO_EXHAUST: CloudStyle = CloudStyle {
-    diameter: 7.0,
-    growth: 0.05,
-    damping: 0.83,
-    fade: (8.2, 1.4),
-    layer: CloudLayer::BelowTanks,
-    wall_damp: false,
-};
-
 #[derive(Clone, Debug)]
 struct Cloud {
     prev_position: Point,
@@ -407,45 +372,6 @@ impl DotParticle {
             }
         }
         self.alpha > 0.0 || self.prev_alpha > 0.0
-    }
-}
-
-/// Exact `main@2af1767` `SparkColor::WallChip` (`0x4D4D4D` diamond chip with butt-capped motion streak).
-#[derive(Clone, Copy, Debug)]
-struct LegacyWallChip {
-    prev_position: Point,
-    position: Point,
-    velocity: Point,
-    radius: f64,
-    age: u8,
-    lifetime: u8,
-}
-
-impl LegacyWallChip {
-    fn tick(&mut self) -> bool {
-        self.prev_position = self.position;
-        self.age = self.age.saturating_add(1);
-        self.position = translated(self.position, self.velocity);
-        self.velocity = scaled(self.velocity, 0.89);
-        self.age < self.lifetime
-    }
-}
-
-/// Legacy `main@2af1767` orange muzzle flash star (`muzzle_angle.is_some()`) & blast fireball (`None`),
-/// retained strictly for `Desktop2af1767` A/B comparison on the `?vfx=1` showcase.
-#[derive(Clone, Copy, Debug)]
-struct LegacyFlash {
-    muzzle_angle: Option<f64>,
-    position: Point,
-    radius: f64,
-    age: u8,
-    lifetime: u8,
-}
-
-impl LegacyFlash {
-    fn tick(&mut self) -> bool {
-        self.age = self.age.saturating_add(1);
-        self.age < self.lifetime
     }
 }
 
@@ -1109,16 +1035,12 @@ impl<K: Copy + Eq> PathBatchPool<K> {
 }
 
 pub struct Vfx {
-    style: DeathRayRenderStyle,
     previous: Option<RenderSnapshot>,
     prev_lasers: Vec<LaserSnapshot>,
     clouds: Vec<Cloud>,
     disc_buckets: [Vec<(SpriteId, f32, f32, f32)>; CLOUD_ALPHA_BUCKET_COUNT],
     checked_disc_ids: Vec<SpriteId>,
     dots: Vec<DotParticle>,
-    legacy_wall_chips: Vec<LegacyWallChip>,
-    legacy_flashes: Vec<LegacyFlash>,
-    legacy_chip_rng: SplitMix64,
     debris: Vec<Debris>,
     debris_fill_batches: PathBatchPool<(u32, u8)>,
     debris_stroke_buckets: [Vec<PathCmd>; DEBRIS_ALPHA_BUCKET_COUNT],
@@ -1145,16 +1067,12 @@ impl Default for Vfx {
 impl Vfx {
     pub fn new() -> Self {
         Self {
-            style: DeathRayRenderStyle::default(),
             previous: None,
             prev_lasers: Vec::new(),
             clouds: Vec::new(),
             disc_buckets: std::array::from_fn(|_| Vec::new()),
             checked_disc_ids: Vec::with_capacity(16),
             dots: Vec::new(),
-            legacy_wall_chips: Vec::new(),
-            legacy_flashes: Vec::new(),
-            legacy_chip_rng: SplitMix64::new(0x2AF1_7670),
             debris: Vec::new(),
             debris_fill_batches: PathBatchPool::new(),
             debris_stroke_buckets: std::array::from_fn(|_| Vec::new()),
@@ -1177,14 +1095,6 @@ impl Vfx {
     /// turning them on shows them at once.
     pub fn bullet_trails(&self) -> &crate::bullet_trails::BulletTrails {
         &self.bullet_trails
-    }
-
-    pub const fn style(&self) -> DeathRayRenderStyle {
-        self.style
-    }
-
-    pub fn set_style(&mut self, style: DeathRayRenderStyle) {
-        self.style = style;
     }
 
     /// Active Gatling barrel spin frame counter (`0, 1, 2, 3, ...`) from trigger pull (`spinSpeed: 0 -> 10`)
@@ -1223,15 +1133,6 @@ impl Vfx {
             self.debris
                 .push(Debris::new(tank_id, position, unit, &mut self.rng));
         }
-        if self.style == DeathRayRenderStyle::Desktop2af1767 {
-            self.legacy_flashes.push(LegacyFlash {
-                muzzle_angle: None,
-                position,
-                radius: 16.0 * unit,
-                age: 0,
-                lifetime: 7,
-            });
-        }
         self.enforce_particle_caps();
         self.kick();
     }
@@ -1245,14 +1146,6 @@ impl Vfx {
         }
         if self.dots.len() > MAX_DOTS {
             self.dots.drain(0..(self.dots.len() - MAX_DOTS));
-        }
-        if self.legacy_wall_chips.len() > MAX_LEGACY_WALL_CHIPS {
-            self.legacy_wall_chips
-                .drain(0..(self.legacy_wall_chips.len() - MAX_LEGACY_WALL_CHIPS));
-        }
-        if self.legacy_flashes.len() > MAX_LEGACY_FLASHES {
-            self.legacy_flashes
-                .drain(0..(self.legacy_flashes.len() - MAX_LEGACY_FLASHES));
         }
     }
 
@@ -1273,9 +1166,6 @@ impl Vfx {
             self.prev_lasers.clear();
             self.clouds.clear();
             self.dots.clear();
-            self.legacy_wall_chips.clear();
-            self.legacy_flashes.clear();
-            self.legacy_chip_rng = SplitMix64::new(0x2AF1_7670);
             self.debris.clear();
             self.death_rays.clear();
             self.shield_domes.clear();
@@ -1288,11 +1178,9 @@ impl Vfx {
                 snapshot.tanks().len(),
                 0,
             );
-            if self.style == DeathRayRenderStyle::T69FlashCode {
-                for tank in snapshot.tanks() {
-                    if tank.alive && tank.gatling_spinning {
-                        self.gatling_spin_ticks[tank.id] = 1;
-                    }
+            for tank in snapshot.tanks() {
+                if tank.alive && tank.gatling_spinning {
+                    self.gatling_spin_ticks[tank.id] = 1;
                 }
             }
             self.update_mine_timers(None, snapshot);
@@ -1316,7 +1204,7 @@ impl Vfx {
             if !tank.alive || shot.is_some_and(|(weapon, _)| weapon != tank.weapon) {
                 *shot = None;
             }
-            if !tank.alive || !tank.gatling_spinning || self.style != DeathRayRenderStyle::T69FlashCode {
+            if !tank.alive || !tank.gatling_spinning {
                 self.gatling_spin_ticks[tank.id] = 0;
             }
         }
@@ -1325,8 +1213,6 @@ impl Vfx {
                 if self.clouds.is_empty()
                     && self.debris.is_empty()
                     && self.dots.is_empty()
-                    && self.legacy_wall_chips.is_empty()
-                    && self.legacy_flashes.is_empty()
                 {
                     break;
                 }
@@ -1336,7 +1222,7 @@ impl Vfx {
             self.shake = (self.shake - 0.5 * active_ticks as f64).max(0.0);
             self.transitions(&previous, snapshot, unit);
             if active_ticks > 0 && !snapshot.frozen() {
-                self.emit_continuous(&previous, snapshot, unit);
+                self.emit_continuous(snapshot, unit);
                 self.sync_stateful_effects(snapshot, unit, true);
             } else {
                 self.sync_stateful_effects(snapshot, unit, false);
@@ -1479,41 +1365,6 @@ impl Vfx {
                     }
                 }
 
-                // Exact `main@2af1767` `SparkColor::WallChip` (`vfx.rs:1507-1536`):
-                // 50% chance at each segment-wall intersection -> 14-tick `0x4D4D4D` diamond chip on `game`.
-                if self.style == DeathRayRenderStyle::Desktop2af1767 {
-                    let mut wall_scratch = Vec::new();
-                    for pair in ray.points.windows(2) {
-                        let chip_rng = &mut self.legacy_chip_rng;
-                        let chips = &mut self.legacy_wall_chips;
-                        self.wall_grid.for_each_wall_in_segment(
-                            snapshot,
-                            pair[0],
-                            pair[1],
-                            &mut wall_scratch,
-                            |wall| {
-                                if let Some(hit) =
-                                    segment_intersection(pair[0], pair[1], wall.start(), wall.end())
-                                {
-                                    if chip_rng.rand_01() <= 0.5 {
-                                        let angle = chip_rng.rand_01() * std::f64::consts::TAU;
-                                        let speed = (0.5 + 2.0 * chip_rng.rand_01()) * unit;
-                                        let velocity =
-                                            Point::new(angle.cos() * speed, angle.sin() * speed);
-                                        chips.push(LegacyWallChip {
-                                            prev_position: hit,
-                                            position: hit,
-                                            velocity,
-                                            radius: (0.45 + 0.85 * chip_rng.rand_01()) * unit,
-                                            age: 0,
-                                            lifetime: 14,
-                                        });
-                                    }
-                                }
-                            },
-                        );
-                    }
-                }
             }
         }
 
@@ -1752,8 +1603,6 @@ impl Vfx {
             .retain_mut(|cloud| cloud.tick(snapshot, grid, rng));
         self.dots
             .retain_mut(|dot| dot.tick(snapshot, grid, unit, rng));
-        self.legacy_wall_chips.retain_mut(LegacyWallChip::tick);
-        self.legacy_flashes.retain_mut(LegacyFlash::tick);
 
         let mut new_debris_smoke = Vec::new();
         self.debris.retain_mut(|fragment| {
@@ -1791,23 +1640,6 @@ impl Vfx {
                 .crates()
                 .iter()
                 .find(|old| old.position == item.position && old.angle_deg == item.angle_deg);
-            if old.is_none() && self.style == DeathRayRenderStyle::Desktop2af1767 {
-                // Legacy `main@2af1767` emitted 10 colorful spawn puffs on crate birth.
-                for _ in 0..10 {
-                    let vel = scaled(jitter(&mut self.rng), unit);
-                    let mult = 1.0 + 3.0 * self.rng.rand_01();
-                    let pos = Point::new(
-                        item.position.x + vel.x * mult + signed(&mut self.rng) * unit,
-                        item.position.y + vel.y * mult + signed(&mut self.rng) * unit,
-                    );
-                    let rgb = 0x888888_u32
-                        .wrapping_add((self.rng.rand_01() * 16_777_215.0) as u32)
-                        & 0xFF_FFFF;
-                    let alpha = f64::from(40 + self.rng.rand_int(20));
-                    self.clouds
-                        .push(new_cloud(pos, vel, unit, rgb, alpha, LEGACY_CRATE_PUFF));
-                }
-            }
             if item.landed && old.is_none_or(|old| !old.landed) {
                 self.burst(item.position, unit, CRATE_DUST_CLOUDS, LANDING_DUST);
             }
@@ -1908,15 +1740,6 @@ impl Vfx {
                 });
                 // Authentic `fragbomb.as` (`max(8, shake+7)`) / `mine.as` (`min(8, shake+7)`): 10 dark smoke discs.
                 self.burst(first.position, unit, FRAG_SMOKE_CLOUDS, FRAG_SMOKE);
-                if self.style == DeathRayRenderStyle::Desktop2af1767 {
-                    self.legacy_flashes.push(LegacyFlash {
-                        muzzle_angle: None,
-                        position: first.position,
-                        radius: 15.0 * unit,
-                        age: 0,
-                        lifetime: 7,
-                    });
-                }
                 if from_mine {
                     self.kick();
                 } else {
@@ -2189,15 +2012,6 @@ impl Vfx {
                 {
                     self.last_shots[owner.id] = Some((weapon, effect_tick(snapshot)));
                 }
-                if self.style == DeathRayRenderStyle::Desktop2af1767 {
-                    self.legacy_flashes.push(LegacyFlash {
-                        muzzle_angle: Some(pose.angle_deg),
-                        position: muzzle,
-                        radius: 4.2 * unit,
-                        age: 0,
-                        lifetime: 3,
-                    });
-                }
                 if matches!(
                     shot.kind,
                     Some(ProjectileKind::Homing | ProjectileKind::RcMissile)
@@ -2264,7 +2078,7 @@ impl Vfx {
         }
     }
 
-    fn emit_continuous(&mut self, previous: &RenderSnapshot, snapshot: &RenderSnapshot, unit: f64) {
+    fn emit_continuous(&mut self, snapshot: &RenderSnapshot, unit: f64) {
         // 1. Homing & RC Missile flight exhaust (`homingbullet.as:213-250`, `rCMissile.as:126-163`):
         // 5 discs/tick, 4*u diameter, 20% alpha, -0.2 * shot_vel + (-0.5..0.5)*u, target.baseColor when Homing locked!
         for shot in snapshot.projectiles().iter().filter(|shot| {
@@ -2313,7 +2127,7 @@ impl Vfx {
         // 2. Alive Tanks: Gatling motor spin counter (`gatling.as:17-82`), El Toro 5-tick charging snort (`elToro.as:30-81`),
         // & wall-collision rear exhaust smoke + `#4D4D4D` dark rubble (`gameTank.as:125-155, 241-330`).
         for tank in snapshot.tanks().iter().filter(|tank| tank.alive) {
-            if self.style == DeathRayRenderStyle::T69FlashCode && tank.gatling_spinning {
+            if tank.gatling_spinning {
                 if let Some(slot) = self.gatling_spin_ticks.get_mut(tank.id) {
                     *slot = slot.saturating_add(1);
                 }
@@ -2334,45 +2148,7 @@ impl Vfx {
                 }
             }
 
-            if self.style == DeathRayRenderStyle::Desktop2af1767 {
-                // Legacy `main@2af1767` behavior (Left panel in `?vfx=1&compare=1`):
-                // fake blue Toro exhaust + open-space driving dust + ZERO smoke when stationary pushing a wall.
-                if let Some(ToroPhase::Running { ticks_left }) = toro {
-                    let alpha = if ticks_left.is_multiple_of(3) { 66.0 } else { 30.0 };
-                    for side in [-1.0, 1.0] {
-                        let pos = local(tank.pose.position, tank.pose.angle_deg, unit, 5.9 * side, 10.4);
-                        let vel = translated(
-                            local(Point::new(0.0, 0.0), tank.pose.angle_deg, unit, side, 4.8),
-                            scaled(jitter(&mut self.rng), 0.7 * unit),
-                        );
-                        self.clouds.push(new_cloud(
-                            pos,
-                            vel,
-                            unit,
-                            0x7898B5,
-                            alpha,
-                            LEGACY_TORO_EXHAUST,
-                        ));
-                    }
-                    continue;
-                }
-                if let Some(old) = previous
-                    .tanks()
-                    .iter()
-                    .find(|old| old.alive && old.id == tank.id)
-                {
-                    let motion = delta(tank.pose.position, old.pose.position);
-                    let dist = magnitude(motion);
-                    if dist > 0.05 * unit {
-                        let backward = scaled(motion, -3.0 * unit / dist);
-                        for side in [-1.0, 1.0] {
-                            let pos = local(tank.pose.position, tank.pose.angle_deg, unit, side * 6.0, 9.0);
-                            let vel = translated(backward, scaled(jitter(&mut self.rng), unit));
-                            self.clouds.push(new_cloud(pos, vel, unit, DUST, 45.0, LANDING_DUST));
-                        }
-                    }
-                }
-            } else if let Some(move_step) = tank.skid_move_step {
+            if let Some(move_step) = tank.skid_move_step {
                 // Exact `gameTank.as:125-154`: fires EVERY tick `smooth && hitSomething` is true,
                 // including when a tank keeps driving straight into a flat wall (`move_dist == 0`)!
                 self.emit_wall_skid_marks_exact(tank.pose, move_step, unit);
@@ -2597,7 +2373,6 @@ impl Vfx {
         frame: RenderFrame<'_>,
         origin: Point,
         ground: bool,
-        include_t69_death_ray_chips: bool,
         laika: bool,
     ) {
         if self.dots.is_empty() {
@@ -2610,7 +2385,7 @@ impl Vfx {
             bucket.clear();
         }
         for dot in &self.dots {
-            if dot.ground != ground || (dot.t69_death_ray_only && !include_t69_death_ray_chips) {
+            if dot.ground != ground || (dot.t69_death_ray_only && !ground) {
                 continue;
             }
             let interp_alpha = dot.prev_alpha + (dot.alpha - dot.prev_alpha) * sub;
@@ -2742,319 +2517,7 @@ impl Vfx {
     }
 
     /// Exact `main@2af1767` Death Ray rendering (`crates/tank_debug_app/src/render/vfx.rs:2401-2548`):
-    /// - Drawn on `game` above `mazemc` walls and tank barrels.
-    /// - 15-tick charging muzzle pulse orb (2 radial-gradient discs + 3..7 dual-stroked lightning spokes).
-    /// - 3 solid base/outline strokes (`rgb@65 width+2.8u`, `0x252333@222 width+0.75u`, `rgb@235 width`)
-    ///   with `1.0 + 0.14 * sin(active_left * 1.7)` breathing modulation.
-    /// - Dual counter-scrolling `55 * unit` repeating linear gradients (`WHITE@235 <-> rgb@235`),
-    ///   expanded into exact multi-period stops so Web Canvas 2D matches `tiny-skia` `SpreadMode::Repeat`.
-    /// - Wall-intersection 8-segment dual-stroked electric bolts (`rgb@175` + `WHITE@215` hot core).
-    pub fn draw_death_rays_2af1767(
-        &self,
-        painter: &mut dyn Painter,
-        frame: RenderFrame<'_>,
-        origin: Point,
-        laika: bool,
-    ) {
-        let snapshot = frame.snapshot;
-        if snapshot.death_rays().is_empty() {
-            return;
-        }
-        let unit = snapshot.scale() / 50.0;
-        let mut pts_buf: Vec<(f32, f32)> = Vec::new();
-        let mut repeat_stops: Vec<GradientStop> = Vec::with_capacity(65);
-        let mut wall_scratch: Vec<u32> = Vec::new();
-
-        for ray in snapshot.death_rays() {
-            let rgb = TankColors::player_for_snapshot(ray.owner, snapshot, laika).energy;
-            let center = translated(ray.origin, origin);
-            let cx = center.x as f32;
-            let cy = center.y as f32;
-
-            if ray.charge_radius > 0.0 {
-                let charge_progress = (1.0
-                    - f64::from(ray.warmup_left) / f64::from(DEATHRAYWARMUPTIME))
-                .clamp(0.15, 1.0);
-                let pulse = 1.0 - f64::from(ray.warmup_left % 4) / 4.0;
-                let base_r = ray.charge_radius.max(3.5 * unit);
-                let outer = (base_r * (1.45 + 0.45 * pulse)) as f32;
-                let orb_stops = [
-                    GradientStop {
-                        offset: 0.0,
-                        color: Rgba::rgba(WHITE, 255),
-                    },
-                    GradientStop {
-                        offset: 0.38,
-                        color: Rgba::rgba(WHITE, 245),
-                    },
-                    GradientStop {
-                        offset: 0.60,
-                        color: Rgba::rgba(rgb, 235),
-                    },
-                    GradientStop {
-                        offset: 0.82,
-                        color: Rgba::rgba(rgb, 130),
-                    },
-                    GradientStop {
-                        offset: 1.0,
-                        color: Rgba::rgba(rgb, 0),
-                    },
-                ];
-                painter.fill_circle_radial_gradient(cx, cy, outer, cx, cy, outer, &orb_stops);
-
-                let ring_alpha =
-                    opacity((150.0 + 95.0 * charge_progress) * (1.0 - 0.35 * pulse));
-                let ring_r = (base_r * (1.1 + 0.85 * (1.0 - pulse))) as f32;
-                let ring_stops = [
-                    GradientStop {
-                        offset: 0.0,
-                        color: Rgba::rgba(WHITE, 0),
-                    },
-                    GradientStop {
-                        offset: 0.64,
-                        color: Rgba::rgba(WHITE, ring_alpha),
-                    },
-                    GradientStop {
-                        offset: 0.80,
-                        color: Rgba::rgba(rgb, ring_alpha / 2),
-                    },
-                    GradientStop {
-                        offset: 1.0,
-                        color: Rgba::rgba(rgb, 0),
-                    },
-                ];
-                painter.fill_circle_radial_gradient(cx, cy, ring_r, cx, cy, ring_r, &ring_stops);
-
-                if ray.warmup_left > 0 {
-                    let mut charge_rng = SplitMix64::new(
-                        effect_tick(snapshot) ^ (ray.owner as u64).rotate_left(16) ^ 0xC4A8_9E11,
-                    );
-                    let spoke_count = 3 + (charge_progress * 4.0) as usize;
-                    let outer_f64 = f64::from(outer);
-                    for _ in 0..spoke_count {
-                        let a = charge_rng.rand_01() * std::f64::consts::TAU;
-                        let reach = outer_f64 * (1.15 + 0.75 * charge_rng.rand_01());
-                        let mid_a = a + (charge_rng.rand_01() - 0.5) * 0.55;
-                        let mid_r = reach * 0.55;
-                        let p0 = (
-                            (center.x + a.cos() * reach) as f32,
-                            (center.y + a.sin() * reach) as f32,
-                        );
-                        let p1 = (
-                            (center.x + mid_a.cos() * mid_r) as f32,
-                            (center.y + mid_a.sin() * mid_r) as f32,
-                        );
-                        let arc = [p0, p1, (cx, cy)];
-                        painter.stroke_polyline(
-                            &arc,
-                            false,
-                            Rgba::rgba(rgb, 175),
-                            StrokeStyle::round(((1.35 * unit).max(1.1)) as f32),
-                        );
-                        painter.stroke_polyline(
-                            &arc,
-                            false,
-                            Rgba::rgba(WHITE, 220),
-                            StrokeStyle::round(((0.65 * unit).max(0.55)) as f32),
-                        );
-                    }
-                }
-            }
-
-            if ray.thickness <= 0.0 || ray.points.len() < 2 {
-                continue;
-            }
-
-            let first = translated(ray.points[0], origin);
-            let second = translated(ray.points[1], origin);
-            pts_buf.clear();
-            pts_buf.extend(ray.points.iter().map(|&p| {
-                let tp = translated(p, origin);
-                (tp.x as f32, tp.y as f32)
-            }));
-
-            let width = ray.thickness * (1.0 + 0.14 * (f64::from(ray.active_left) * 1.7).sin());
-            painter.stroke_polyline(
-                &pts_buf,
-                false,
-                Rgba::rgba(rgb, 65),
-                StrokeStyle::round((width + 2.8 * unit) as f32),
-            );
-            painter.stroke_polyline(
-                &pts_buf,
-                false,
-                Rgba::rgba(0x252333, 222),
-                StrokeStyle::round((width + 0.75 * unit) as f32),
-            );
-            painter.stroke_polyline(
-                &pts_buf,
-                false,
-                Rgba::rgba(rgb, 235),
-                StrokeStyle::round(width as f32),
-            );
-
-            let heading_raw = delta(second, first);
-            let length = magnitude(heading_raw);
-            if length <= f64::EPSILON {
-                painter.stroke_polyline(
-                    &pts_buf,
-                    false,
-                    Rgba::WHITE,
-                    StrokeStyle::round((width * 0.5) as f32),
-                );
-                continue;
-            }
-
-            let heading = scaled(heading_raw, 1.0 / length);
-            let period = (55.0 * unit).max(1.0);
-            let scroll = f64::from(ray.active_left) * 5.5 * unit;
-
-            let mut proj_min = 0.0_f64;
-            let mut proj_max = 0.0_f64;
-            for (i, &(px, py)) in pts_buf.iter().enumerate() {
-                let pr = (f64::from(px) - center.x) * heading.x
-                    + (f64::from(py) - center.y) * heading.y;
-                if i == 0 {
-                    proj_min = pr;
-                    proj_max = pr;
-                } else {
-                    proj_min = proj_min.min(pr);
-                    proj_max = proj_max.max(pr);
-                }
-            }
-
-            let c_white = Rgba::rgba(WHITE, 235);
-            let c_rgb = Rgba::rgba(rgb, 235);
-            for (dir, stroke_w) in [(1.0_f64, width), (-1.0_f64, width * 0.5)] {
-                let pad = stroke_w + 4.0;
-                let phase_origin = dir * scroll;
-                let k_min = ((proj_min - pad - phase_origin) / period).floor() as i32;
-                let k_max = (((proj_max + pad - phase_origin) / period).ceil() as i32)
-                    .max(k_min + 1)
-                    .min(k_min + 64);
-                let n_periods = (k_max - k_min) as usize;
-                let p0 = phase_origin + f64::from(k_min) * period;
-                let p1 = phase_origin + f64::from(k_max) * period;
-                let gx0 = (center.x + heading.x * p0) as f32;
-                let gy0 = (center.y + heading.y * p0) as f32;
-                let gx1 = (center.x + heading.x * p1) as f32;
-                let gy1 = (center.y + heading.y * p1) as f32;
-
-                let total_half_steps = 2 * n_periods;
-                let denom = total_half_steps as f32;
-                repeat_stops.clear();
-                for m in 0..=total_half_steps {
-                    repeat_stops.push(GradientStop {
-                        offset: (m as f32) / denom,
-                        color: if m % 2 == 0 { c_white } else { c_rgb },
-                    });
-                }
-                painter.stroke_polyline_linear_gradient(
-                    &pts_buf,
-                    false,
-                    gx0,
-                    gy0,
-                    gx1,
-                    gy1,
-                    &repeat_stops,
-                    StrokeStyle::round(stroke_w as f32),
-                );
-            }
-
-            if ray.active_left > 0 {
-                let mut arc_rng = SplitMix64::new(
-                    effect_tick(snapshot) ^ (ray.owner as u64).rotate_left(24) ^ 0xD3A7_4A1C,
-                );
-                let w_outer = ((1.5 * unit).max(1.2)) as f32;
-                let w_inner = ((0.75 * unit).max(0.65)) as f32;
-                for pair in ray.points.windows(2) {
-                    self.wall_grid.for_each_wall_in_segment(
-                        snapshot,
-                        pair[0],
-                        pair[1],
-                        &mut wall_scratch,
-                        |wall| {
-                            if let Some(hit) =
-                                segment_intersection(pair[0], pair[1], wall.start(), wall.end())
-                            {
-                                if arc_rng.rand_01() <= 0.5 {
-                                    let mut bolt = [(0.0f32, 0.0f32); 9];
-                                    let mut cur = translated(hit, origin);
-                                    bolt[0] = (cur.x as f32, cur.y as f32);
-                                    for slot in bolt.iter_mut().skip(1) {
-                                        cur = Point::new(
-                                            cur.x + (arc_rng.rand_01() * 10.0 - 5.0) * unit,
-                                            cur.y + (arc_rng.rand_01() * 10.0 - 5.0) * unit,
-                                        );
-                                        *slot = (cur.x as f32, cur.y as f32);
-                                    }
-                                    painter.stroke_polyline(
-                                        &bolt,
-                                        false,
-                                        Rgba::rgba(rgb, 175),
-                                        StrokeStyle::round(w_outer),
-                                    );
-                                    painter.stroke_polyline(
-                                        &bolt,
-                                        false,
-                                        Rgba::rgba(WHITE, 215),
-                                        StrokeStyle::round(w_inner),
-                                    );
-                                }
-                            }
-                        },
-                    );
-                }
-            }
-        }
-    }
-
-    /// Draws `main@2af1767` `SparkColor::WallChip` (`0x4D4D4D` diamond chips + motion streak tails) on `game`.
-    pub fn draw_legacy_wall_chips(
-        &self,
-        painter: &mut dyn Painter,
-        frame: RenderFrame<'_>,
-        origin: Point,
-    ) {
-        if self.legacy_wall_chips.is_empty() {
-            return;
-        }
-        let sub = frame.alpha();
-        for chip in &self.legacy_wall_chips {
-            let age_f = (f64::from(chip.age) + (sub - 1.0)).clamp(0.0, f64::from(chip.lifetime));
-            let life = (1.0 - age_f / f64::from(chip.lifetime)).clamp(0.0, 1.0);
-            if life <= 0.0 {
-                continue;
-            }
-            let radius = chip.radius * (0.45 + life * 0.55);
-            let pos = between(chip.prev_position, chip.position, sub);
-            let center = translated(pos, origin);
-            let angle = chip.velocity.y.atan2(chip.velocity.x).to_degrees();
-            let points = [(1.27, 0.0), (0.0, 0.85), (-1.04, 0.0), (0.0, -0.72)].map(|(x, y)| {
-                let p = local(center, angle, radius, x, y);
-                (p.x as f32, p.y as f32)
-            });
-            let tail_alpha = (235.0 * life * 0.22) as u8;
-            if tail_alpha >= 4 {
-                let tail = translated(center, scaled(chip.velocity, -0.56));
-                painter.stroke_line(
-                    tail.x as f32,
-                    tail.y as f32,
-                    center.x as f32,
-                    center.y as f32,
-                    Rgba::rgba(WALL_CHIP_RGB, tail_alpha),
-                    StrokeStyle::solid(radius as f32),
-                );
-            }
-            let fill_alpha = (235.0 * life.sqrt()).round().clamp(0.0, 255.0) as u8;
-            if fill_alpha > 0 {
-                painter.fill_polygon(&points, Rgba::rgba(WALL_CHIP_RGB, fill_alpha));
-            }
-        }
-    }
-
-    /// `T6.9` `deathRay.as` experimental rendering on `mazebg` (below `mazemc` walls),
-    /// retained for live Old/New A/B switching on the `?vfx=1` showcase:
+    /// `T6.9` `deathRay.as` rendering on `mazebg` (below `mazemc` walls):
     /// - Zero muzzle charge orb or radial spokes during `warmup_left > 0`.
     /// - Dual counter-scrolling 10-stop linear gradient (`owner_rot + 90°` full width + `owner_rot - 90°` half width).
     /// - 1-tick 8-segment solid `owner.turretColor` jagged electric arcs at wall-pierce `collisionPoints`.
@@ -3302,84 +2765,6 @@ impl Vfx {
         }
     }
 
-    /// Draws legacy `main@2af1767` orange muzzle flash stars (`blast_only == false`) and radial
-    /// blast fireballs (`blast_only == true`) when `style == Desktop2af1767` in `?vfx=1`.
-    pub fn draw_legacy_flashes(
-        &self,
-        painter: &mut dyn Painter,
-        frame: RenderFrame<'_>,
-        origin: Point,
-        blast_only: bool,
-    ) {
-        if self.style != DeathRayRenderStyle::Desktop2af1767 || self.legacy_flashes.is_empty() {
-            return;
-        }
-        let sub = frame.alpha();
-        for flash in &self.legacy_flashes {
-            if flash.muzzle_angle.is_none() != blast_only {
-                continue;
-            }
-            let age_f = (f64::from(flash.age) + (sub - 1.0)).clamp(0.0, f64::from(flash.lifetime));
-            let progress = (age_f / f64::from(flash.lifetime.max(1))).clamp(0.0, 1.0);
-            let alpha = (255.0 * (1.0 - progress)).round().clamp(0.0, 255.0) as u8;
-            if alpha == 0 {
-                continue;
-            }
-            let radius = flash.radius * (1.0 + progress);
-            let center = translated(flash.position, origin);
-            if let Some(angle) = flash.muzzle_angle {
-                let pts = [
-                    (0.0, -1.6),
-                    (0.24, -0.4),
-                    (0.66, 0.1),
-                    (0.19, 0.22),
-                    (0.0, 0.65),
-                    (-0.19, 0.22),
-                    (-0.66, 0.1),
-                    (-0.24, -0.4),
-                ]
-                .map(|(x, y)| {
-                    let p = local(center, angle, radius, x, y);
-                    (p.x as f32, p.y as f32)
-                });
-                painter.fill_polygon(&pts, Rgba::rgba(0xFFAE39, alpha));
-                painter.fill_circle(
-                    center.x as f32,
-                    center.y as f32,
-                    (0.35 * radius) as f32,
-                    Rgba::rgba(WHITE, alpha),
-                );
-            } else {
-                let cx = center.x as f32;
-                let cy = center.y as f32;
-                let r = radius as f32;
-                let stops = [
-                    GradientStop {
-                        offset: 0.0,
-                        color: Rgba::rgba(WHITE, alpha),
-                    },
-                    GradientStop {
-                        offset: 0.22,
-                        color: Rgba::rgba(0xFFEDCC, alpha),
-                    },
-                    GradientStop {
-                        offset: 0.45,
-                        color: Rgba::rgba(0xFFBD79, alpha / 2),
-                    },
-                    GradientStop {
-                        offset: 0.69,
-                        color: Rgba::rgba(0xEE6540, alpha / 5),
-                    },
-                    GradientStop {
-                        offset: 1.0,
-                        color: Rgba::rgba(0xEE6540, 0),
-                    },
-                ];
-                painter.fill_circle_radial_gradient(cx, cy, r, cx, cy, r, &stops);
-            }
-        }
-    }
-
     /// Authentic `rCSignal.as` rear-antenna `90°` 11-stop radial-gradient cone + 10-tick collapse fade-out.
     #[allow(clippy::needless_range_loop)]
     pub fn draw_remote_waves(
@@ -3389,41 +2774,6 @@ impl Vfx {
         origin: Point,
         laika: bool,
     ) {
-        if self.style == DeathRayRenderStyle::Desktop2af1767 {
-            let snapshot = frame.snapshot;
-            let unit = snapshot.scale() / 50.0;
-            let mut arc_pts = [(0.0f32, 0.0f32); 13];
-            for sig in snapshot.remote_signals() {
-                let center = translated(sig.source, origin);
-                let aim = delta(sig.target, sig.source);
-                let base_ang = aim.y.atan2(aim.x);
-                let max_r = magnitude(aim).min(70.0 * unit).max(6.0 * unit);
-                let rgb = TankColors::player_for_snapshot(sig.owner, snapshot, laika).energy;
-                for band in 0..3u32 {
-                    let t = ((sig.phase + f64::from(band) / 3.0) % 1.0).clamp(0.05, 1.0);
-                    let r = max_r * t;
-                    let a = ((1.0 - t) * 190.0).round().clamp(0.0, 255.0) as u8;
-                    if a < 4 {
-                        continue;
-                    }
-                    let half = std::f64::consts::FRAC_PI_6;
-                    for (k, slot) in arc_pts.iter_mut().enumerate() {
-                        let ang = base_ang - half + (k as f64 / 12.0) * (2.0 * half);
-                        *slot = (
-                            (center.x + ang.cos() * r) as f32,
-                            (center.y + ang.sin() * r) as f32,
-                        );
-                    }
-                    painter.stroke_polyline(
-                        &arc_pts,
-                        false,
-                        Rgba::rgba(rgb, a),
-                        StrokeStyle::round((1.8 * unit) as f32),
-                    );
-                }
-            }
-            return;
-        }
         if self.rc_signals.is_empty() {
             return;
         }
@@ -3571,14 +2921,12 @@ impl Vfx {
     /// with 120 Hz arc-length sub-tick head/tail glide around wall bounce vertices!
     pub(crate) fn flash_laser_owner_mask(&self, frame: RenderFrame<'_>) -> u16 {
         let mut mask = 0;
-        if self.style == DeathRayRenderStyle::T69FlashCode {
-            for beam in frame.snapshot.lasers() {
+        for beam in frame.snapshot.lasers() {
+            mask |= 1u16 << beam.owner;
+        }
+        if frame.alpha() < 0.999 && !frame.snapshot.frozen() {
+            for beam in &self.prev_lasers {
                 mask |= 1u16 << beam.owner;
-            }
-            if frame.alpha() < 0.999 && !frame.snapshot.frozen() {
-                for beam in &self.prev_lasers {
-                    mask |= 1u16 << beam.owner;
-                }
             }
         }
         mask
@@ -3643,14 +2991,6 @@ impl Vfx {
                     Rgba::rgb(turret),
                     StrokeStyle::round((2.0 * unit) as f32),
                 );
-                if self.style == DeathRayRenderStyle::Desktop2af1767 {
-                    painter.stroke_polyline(
-                        &pts,
-                        false,
-                        Rgba::rgba(WHITE, 185),
-                        StrokeStyle::round((0.8 * unit) as f32),
-                    );
-                }
             }
         }
 
@@ -3681,14 +3021,6 @@ impl Vfx {
                         Rgba::rgb(turret),
                         StrokeStyle::round((2.0 * unit) as f32),
                     );
-                    if self.style == DeathRayRenderStyle::Desktop2af1767 {
-                        painter.stroke_polyline(
-                            &pts,
-                            false,
-                            Rgba::rgba(WHITE, 185),
-                            StrokeStyle::round((0.8 * unit) as f32),
-                        );
-                    }
                 }
             }
         }
@@ -3870,23 +3202,6 @@ fn opacity(percent: f64) -> u8 {
 
 fn magnitude(point: Point) -> f64 {
     point.x.hypot(point.y)
-}
-
-fn segment_intersection(a1: Point, a2: Point, b1: Point, b2: Point) -> Option<Point> {
-    let r = delta(a2, a1);
-    let s = delta(b2, b1);
-    let denom = r.x * s.y - r.y * s.x;
-    if denom.abs() <= 1e-9 {
-        return None;
-    }
-    let qp = delta(b1, a1);
-    let t = (qp.x * s.y - qp.y * s.x) / denom;
-    let u = (qp.x * r.y - qp.y * r.x) / denom;
-    if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
-        Some(translated(a1, scaled(r, t)))
-    } else {
-        None
-    }
 }
 
 fn distance(a: Point, b: Point) -> f64 {
@@ -4371,7 +3686,7 @@ mod tests {
         assert!((1..=CLOUD_ALPHA_BUCKET_COUNT).contains(&spy.alpha_switches));
 
         spy.clear_counters();
-        vfx.draw_dots(&mut spy, frame, origin, false, false, false);
+        vfx.draw_dots(&mut spy, frame, origin, false, false);
         assert!((1..=CLOUD_ALPHA_BUCKET_COUNT).contains(&spy.alpha_switches));
 
         spy.clear_counters();
@@ -4386,7 +3701,7 @@ mod tests {
 
         for _ in 0..16 { vfx.emit_wall_skid_marks_exact(snap.tanks()[0].pose, 1.0, unit); }
         spy.rubble.clear();
-        vfx.draw_dots(&mut spy, frame, origin, true, false, false);
+        vfx.draw_dots(&mut spy, frame, origin, true, false);
         assert!(!spy.rubble.is_empty());
         for &(dx, dy, c, stroke) in &spy.rubble {
             assert_eq!(dx, 0.0);
@@ -4700,7 +4015,7 @@ mod tests {
                             counts.clouds,
                             counts.sparks,
                             counts.projectiles,
-                            renderer.vfx().legacy_wall_chips.len() as u32,
+                            renderer.vfx().debris_count() as u32,
                         ),
                         painter.ops,
                     ));

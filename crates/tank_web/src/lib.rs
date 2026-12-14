@@ -14,7 +14,7 @@ use tank_client::painter::{
     Affine2d, LayerKey, Painter, Rgba, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
 };
 use tank_client::{
-    default_4399_skin_paths, BusyBenchHarness, BusyFrameCounts, DeathRayRenderStyle, RawAssetPack,
+    default_4399_skin_paths, BusyBenchHarness, BusyFrameCounts, RawAssetPack,
     ShowcaseEffect, VfxShowcase,
 };
 use wasm_bindgen::prelude::*;
@@ -405,38 +405,6 @@ fn json_f32(v: f32) -> f32 {
     }
 }
 
-fn escape_json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn build_paths_json(paths: &[&str]) -> String {
-    let mut out = String::from("[");
-    for (idx, path) in paths.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        out.push_str(&escape_json_str(path));
-    }
-    out.push(']');
-    out
-}
-
 // Count decoded response bodies, never transferSize (which may be zero on cache hits).
 // Missing or privacy-redacted Resource Timing data is unknown, not a zero-byte module.
 fn measured_wasm_size(performance: &Performance) -> u32 {
@@ -459,8 +427,7 @@ fn skin_totals(pack: &RawAssetPack, explicit: Option<u32>) -> (u32, u32) {
     (pack.files.len() as u32, bytes)
 }
 
-#[wasm_bindgen]
-pub struct BenchApp {
+pub(crate) struct BenchApp {
     painter: WebCanvas2dPainter,
     performance: Performance,
     harness: BusyBenchHarness,
@@ -482,9 +449,7 @@ pub struct BenchApp {
     telemetry_last_refresh_frame: u64,
 }
 
-#[wasm_bindgen]
 impl BenchApp {
-    #[wasm_bindgen(constructor)]
     pub fn new(canvas_id: &str) -> Result<BenchApp, JsValue> {
         install_panic_hook();
 
@@ -530,10 +495,6 @@ impl BenchApp {
         })
     }
 
-    pub fn skin_asset_paths_json(&self) -> String {
-        build_paths_json(default_4399_skin_paths())
-    }
-
     pub fn add_skin_asset(&mut self, rel_path: &str, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
@@ -550,12 +511,6 @@ impl BenchApp {
         } else {
             self.harness.set_skin_pack(Some(&self.skin_pack));
         }
-    }
-
-    pub fn set_wasm_bytes(&mut self, wasm_bytes: u32, skin_bytes: u32) {
-        self.wasm_bytes = if wasm_bytes == 0 { measured_wasm_size(&self.performance) } else { wasm_bytes };
-        self.explicit_skin_bytes = (skin_bytes > 0).then_some(skin_bytes);
-        (self.skin_files_loaded, self.skin_bytes) = skin_totals(&self.skin_pack, self.explicit_skin_bytes);
     }
 
     pub fn set_max_dpr(&mut self, max_dpr: f32) {
@@ -1613,20 +1568,12 @@ pub(crate) fn boot_vfx_showcase_shell(canvas_id: &str, search: &str) -> Result<(
             } else if let Some(eff) = ShowcaseEffect::from_query_param(v) {
                 showcase.set_effect(eff);
             }
-        } else if k.eq_ignore_ascii_case("compare") || k.eq_ignore_ascii_case("split") {
-            showcase.set_split_compare(matches!(v, "1" | "true" | "yes" | "on"));
         } else if k.eq_ignore_ascii_case("slow") {
             showcase.set_slow_mo(matches!(v, "1" | "true" | "yes" | "on" | "0.25"));
         } else if k.eq_ignore_ascii_case("speed") && v == "0.25" {
             showcase.set_slow_mo(true);
         } else if k.eq_ignore_ascii_case("paused") {
             showcase.set_paused(matches!(v, "1" | "true" | "yes" | "on"));
-        } else if k.eq_ignore_ascii_case("style") {
-            if v.eq_ignore_ascii_case("new") || v.eq_ignore_ascii_case("t69") {
-                showcase.set_death_ray_style(DeathRayRenderStyle::T69FlashCode);
-            } else if v.eq_ignore_ascii_case("old") || v.eq_ignore_ascii_case("2af1767") {
-                showcase.set_death_ray_style(DeathRayRenderStyle::Desktop2af1767);
-            }
         } else if k.eq_ignore_ascii_case("dpr") {
             if let Ok(d) = v.parse::<f32>() {
                 if d.is_finite() && d >= 1.0 {
@@ -1990,12 +1937,6 @@ mod tests {
         assert!((stats.minute_buckets[0].avg_fps() - 60.0).abs() < 0.05);
         assert!((stats.minute_buckets[4].avg_fps() - 60.0).abs() < 0.05);
         assert!(stats.five_min_no_drop_pass());
-    }
-
-    #[test]
-    fn paths_json_escapes_valid_array() {
-        let json = build_paths_json(&["tank/hull.png", "effects/spark\"1.png"]);
-        assert_eq!(json, "[\"tank/hull.png\",\"effects/spark\\\"1.png\"]");
     }
 
     #[test]

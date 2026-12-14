@@ -950,13 +950,33 @@ async fn unified_single_port_serves_http_and_ws_with_online_modes() {
         hdr_index.to_ascii_lowercase().contains("text/html"),
         "expected text/html: {hdr_index}"
     );
+    let hdr_index_lower = hdr_index.to_ascii_lowercase();
     assert!(
-        hdr_index
-            .to_ascii_lowercase()
-            .contains("no-cache, no-store, must-revalidate"),
-        "expected no-store cache header: {hdr_index}"
+        hdr_index_lower.contains("cache-control: no-cache\r\n"),
+        "the page must always be revalidated: {hdr_index}"
     );
     assert!(!body_index.is_empty());
+    let etag = hdr_index
+        .lines()
+        .find_map(|line| line.strip_prefix("ETag: "))
+        .expect("static files carry an ETag")
+        .trim()
+        .to_owned();
+
+    // 1b. Asking again with that ETag gets 304 and no body; a changed one gets the page.
+    let (hdr_same, body_same) = raw_http_request(
+        addr,
+        &format!("GET / HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert!(hdr_same.starts_with("HTTP/1.1 304 Not Modified"), "got: {hdr_same}");
+    assert!(body_same.is_empty());
+    let (hdr_other, _) = raw_http_request(
+        addr,
+        "GET / HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: \"0-0\"\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(hdr_other.starts_with("HTTP/1.1 200 OK"), "got: {hdr_other}");
 
     // 2. GET /api/health returns 200 OK JSON with rooms=0, tick_hz=25
     let (hdr_health, body_health) = raw_http_request(
@@ -980,6 +1000,14 @@ async fn unified_single_port_serves_http_and_ws_with_online_modes() {
         "expected application/wasm: {hdr_wasm}"
     );
     assert!(body_wasm.starts_with(b"\0asm"), "expected WASM binary magic");
+    // Loopback (desktop shell, local play) is never gzipped, even when the browser offers it.
+    let (hdr_wasm_gz, body_wasm_gz) = raw_http_request(
+        addr,
+        "GET /pkg/tank_web_bg.wasm HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(!hdr_wasm_gz.to_ascii_lowercase().contains("content-encoding"), "got: {hdr_wasm_gz}");
+    assert_eq!(body_wasm_gz, body_wasm);
 
     let (hdr_legacy, _) = raw_http_request(
         addr,
@@ -1388,7 +1416,7 @@ async fn websocket_enforces_connection_cap_message_size_and_rate_limit() {
 }
 
 #[tokio::test]
-async fn api_mods_discovers_examples_serves_maps_vfx_and_blocks_traversal_and_bots() {
+async fn api_mods_lists_packs_and_blocks_traversal_and_bots() {
     let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
     let server = spawn_server(ServerConfig {
         bind_addr: "127.0.0.1:0".to_string(),
@@ -1401,7 +1429,7 @@ async fn api_mods_discovers_examples_serves_maps_vfx_and_blocks_traversal_and_bo
     .expect("spawn server for mods test");
     let addr = server.local_addr();
 
-    // 1. GET /api/mods discovers built-ins + neon_arcade while skipping _templates.
+    // 1. GET /api/mods lists built-ins while skipping _templates.
     let (hdr_mods, body_mods) = raw_http_request(
         addr,
         "GET /api/mods HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
@@ -1428,16 +1456,7 @@ async fn api_mods_discovers_examples_serves_maps_vfx_and_blocks_traversal_and_bo
         .iter()
         .any(|s| s["id"] == "4399_original" && s["builtin"] == true));
 
-    let vfx = mods_val["vfx"].as_array().expect("vfx array");
-    assert!(vfx
-        .iter()
-        .any(|v| v["id"] == "classic" && v["builtin"] == true));
-    let neon = vfx
-        .iter()
-        .find(|v| v["id"] == "neon_arcade")
-        .expect("neon_arcade VFX must be discovered");
-    assert_eq!(neon["url"], "/mods/vfx/neon_arcade/vfx.json");
-    assert_eq!(neon["builtin"], false);
+    assert!(mods_val.get("vfx").is_none(), "VFX mods were never used by the game");
 
     let bots = mods_val["bots"].as_array().expect("bots array");
     assert!(bots.len() >= 5, "expected built-in bots in /api/mods");
@@ -1445,17 +1464,13 @@ async fn api_mods_discovers_examples_serves_maps_vfx_and_blocks_traversal_and_bo
         .iter()
         .any(|b| b["id"].as_str().unwrap_or("").starts_with('_')));
 
-    // 2. GET /mods/vfx/neon_arcade/vfx.json serves declarative VFX preset with application/json.
-    let (hdr_vfx, body_vfx) = raw_http_request(
+    // 2. The old VFX mod folder is no longer served.
+    let (hdr_vfx, _) = raw_http_request(
         addr,
         "GET /mods/vfx/neon_arcade/vfx.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     )
     .await;
-    assert!(hdr_vfx.starts_with("HTTP/1.1 200 OK"), "got: {hdr_vfx}");
-    assert!(hdr_vfx.to_ascii_lowercase().contains("application/json"));
-    let vfx_val: serde_json::Value =
-        serde_json::from_slice(&body_vfx).expect("valid neon_arcade vfx json");
-    assert!(vfx_val["overrides"].is_object());
+    assert!(hdr_vfx.starts_with("HTTP/1.1 404 Not Found"), "got: {hdr_vfx}");
 
     // 3. Security: path traversal, _templates, and mods/bots are strictly rejected (403/404).
     for forbidden_path in [

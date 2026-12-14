@@ -38,7 +38,8 @@ if errorlevel 1 (
 
 set "RELEASE=%CARGO_TARGET_DIR%\wasm32-unknown-unknown\release"
 if not exist "web\pkg" mkdir "web\pkg" || exit /b 1
-wasm-bindgen --target web --no-typescript --out-dir web/pkg "%RELEASE%\tank_web.wasm" || exit /b 1
+rem The debug name section is a third of a megabyte nobody downloads for.
+wasm-bindgen --target web --no-typescript --remove-name-section --out-dir web/pkg "%RELEASE%\tank_web.wasm" || exit /b 1
 copy /y "%RELEASE%\tank_sim_wasm.wasm" "sdk\sim.wasm" >nul || exit /b 1
 
 for %%F in (".gitignore" "tank_web.d.ts" "tank_web_bg.wasm.d.ts") do (

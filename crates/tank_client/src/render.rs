@@ -21,7 +21,7 @@ use crate::painter::{
     Affine2d, BitmapRgba, LayerKey, Painter, PathCmd, Rgba, SpriteId, StrokeStyle, TextAlign,
     TextBaseline, TextStyle, Viewport, ARENA_HEIGHT, STAGE_WIDTH,
 };
-use crate::vfx::{next_vfx_sprite_id, CloudLayer, DeathRayRenderStyle, Vfx};
+use crate::vfx::{next_vfx_sprite_id, CloudLayer, Vfx};
 use crate::{BusyFrameCounts, RawAssetPack};
 
 pub use hud::HudTracker;
@@ -342,7 +342,6 @@ pub struct SceneRenderer {
     last_camera: Option<(u64, (u32, u32), ArenaCamera)>,
     vfx: Vfx,
     hud: HudTracker,
-    death_ray_style: DeathRayRenderStyle,
     shot_sprites: std::collections::BTreeMap<u32, CachedBulletSprite>,
     last_wall_sig: Option<WallHashCacheSig>,
     cached_wall_hash: u64,
@@ -363,22 +362,12 @@ impl SceneRenderer {
             last_camera: None,
             vfx: Vfx::new(),
             hud: HudTracker::new(),
-            death_ray_style: DeathRayRenderStyle::default(),
             shot_sprites: std::collections::BTreeMap::new(),
             last_wall_sig: None,
             cached_wall_hash: 0,
             #[cfg(test)]
             wall_hash_recomputes: 0,
         }
-    }
-
-    pub const fn death_ray_style(&self) -> DeathRayRenderStyle {
-        self.death_ray_style
-    }
-
-    pub fn set_death_ray_style(&mut self, style: DeathRayRenderStyle) {
-        self.death_ray_style = style;
-        self.vfx.set_style(style);
     }
 
     fn cached_maze_content_hash(&mut self, snapshot: &RenderSnapshot, viewport: Viewport) -> u64 {
@@ -540,7 +529,6 @@ impl SceneRenderer {
         let world_xf = camera.local_to_backing().post_translate(offset_x_px, offset_y_px);
         let active_skin = self.skin.as_ref().filter(|_| options.use_skin);
         let is_laika_1v1 = options.laika_1v1_appearance || options.laika_status.is_some();
-        let death_ray_style = self.death_ray_style;
 
         // Layer 2 (`mazebg` dynamic entities — BELOW `mazemc` walls).
         if !is_reset {
@@ -549,7 +537,6 @@ impl SceneRenderer {
                 painter,
                 world_xf,
                 &mut self.vfx,
-                death_ray_style,
                 frame,
                 origin,
                 options,
@@ -586,7 +573,6 @@ impl SceneRenderer {
                 painter,
                 world_xf,
                 &mut self.vfx,
-                death_ray_style,
                 &mut self.shot_sprites,
                 frame,
                 origin,
@@ -814,7 +800,6 @@ fn draw_mazebg_arena(
     painter: &mut dyn Painter,
     world_xf: Affine2d,
     vfx: &mut Vfx,
-    death_ray_style: DeathRayRenderStyle,
     frame: RenderFrame<'_>,
     origin: Point,
     options: &RenderOptions<'_>,
@@ -822,11 +807,10 @@ fn draw_mazebg_arena(
     skin: Option<&Skin>,
 ) {
     let snapshot = frame.snapshot;
-    let t69_ray = death_ray_style == DeathRayRenderStyle::T69FlashCode;
 
     // 1. Floor dust clouds & wall-chip rubble dots (`mazebg` below walls)
     vfx.draw_clouds(painter, frame, origin, CloudLayer::MazeBg, laika);
-    vfx.draw_dots(painter, frame, origin, true, t69_ray, laika);
+    vfx.draw_dots(painter, frame, origin, true, laika);
 
     // 2. Mines (`frame_53.as:1366` attached to `mazebg`, zero fake colored warning rings)
     draw_mines(
@@ -929,9 +913,7 @@ fn draw_mazebg_arena(
     vfx.draw_debris(painter, frame, origin, laika);
 
     // 6. Default Flash #215 is drawn on mazebg, below walls; the left comparison alone uses the desktop overlay.
-    if t69_ray {
-        vfx.draw_death_rays_t69(painter, frame, origin, laika);
-    }
+    vfx.draw_death_rays_t69(painter, frame, origin, laika);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -939,7 +921,6 @@ fn draw_game_arena(
     painter: &mut dyn Painter,
     world_xf: Affine2d,
     vfx: &mut Vfx,
-    death_ray_style: DeathRayRenderStyle,
     shot_sprites: &mut std::collections::BTreeMap<u32, CachedBulletSprite>,
     frame: RenderFrame<'_>,
     origin: Point,
@@ -1167,21 +1148,10 @@ fn draw_game_arena(
         painter.set_transform(world_xf);
     }
 
-    // 4. RC Signal 90° radar cone, `2af1767` Death Ray, Laser beam, top-layer smoke & impact dots, and Shield dome
+    // 4. RC Signal 90° radar cone, top-layer smoke & impact dots, and Shield dome
     vfx.draw_remote_waves(painter, frame, origin, laika);
-    if death_ray_style == DeathRayRenderStyle::Desktop2af1767 {
-        vfx.draw_death_rays_2af1767(painter, frame, origin, laika);
-    }
-    if death_ray_style == DeathRayRenderStyle::Desktop2af1767 {
-        vfx.draw_lasers(painter, frame, origin, laika, None);
-    }
     vfx.draw_clouds(painter, frame, origin, CloudLayer::AboveTanks, laika);
-    vfx.draw_dots(painter, frame, origin, false, false, laika);
-    if death_ray_style == DeathRayRenderStyle::Desktop2af1767 {
-        vfx.draw_legacy_wall_chips(painter, frame, origin);
-        vfx.draw_legacy_flashes(painter, frame, origin, false);
-        vfx.draw_legacy_flashes(painter, frame, origin, true);
-    }
+    vfx.draw_dots(painter, frame, origin, false, laika);
     vfx.draw_shields(painter, frame, origin, laika);
 
     if options.show_probes {
@@ -1231,18 +1201,6 @@ fn draw_mines(
         let active_ticks = vfx.mine_active_ticks(index, snapshot);
         let lit = active_ticks.is_some_and(|ticks| ticks % 20 < 10);
         let team_color = TankColors::player_for_snapshot(mine.owner, snapshot, laika).turret;
-        if vfx.style() == DeathRayRenderStyle::Desktop2af1767 {
-            let ring_a = (110.0 * mine.opacity).round().clamp(0.0, 255.0) as u8;
-            if ring_a > 2 {
-                painter.stroke_circle(
-                    center.x as f32,
-                    center.y as f32,
-                    mine.trigger_radius as f32,
-                    Rgba::rgba(team_color, ring_a),
-                    StrokeStyle::solid((0.9 * unit) as f32),
-                );
-            }
-        }
 
         if let Some(sprite) = skin.and_then(|skin| {
             let team = Team::player_for_snapshot(mine.owner, snapshot, laika);

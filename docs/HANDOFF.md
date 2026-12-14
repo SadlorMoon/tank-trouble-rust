@@ -28,7 +28,7 @@
    - 公开 `web/` 目录仅含 `index.html`、`play.html`、`pkg/tank_web.js`（`wasm-bindgen` 自动生成胶水）与 `pkg/tank_web_bg.wasm`；除 `<canvas>` 外页面仅保留两个隐藏原生 `<input>`（`#tank-ime-input` 承接中文输入法组词与剪贴板、`#tank-replay-file` 唤起本地 `.ttrep` 文件选择）。
    - `crates/tank_client` 与 `crates/tank_web` **严禁**引入 `std::time::Instant`（在 `wasm32` 下会 panic）、OS 线程或逐帧 JSON 序列化。
 4. **原版 4399 Flash 视觉与特效定稿边界（`T6.10` + `T6.11` 用户亲眼拍板）**：
-   - 默认特效画法锁定为 `DeathRayRenderStyle::T69FlashCode`（十项原版 Flash SWF 画法；旧桌面端 `Desktop2af1767` 画法仅留在 `/?vfx=1` 左栏供对比且平时后台零计算）。
+   - 特效只有一种画法：十项原版 Flash SWF 画法（`T6.10` 叫 `T69FlashCode`）。旧桌面端 `Desktop2af1767` 画法和 `/?vfx=1` 的新旧对比已在 12-14 瘦身时删掉（删前删后 17 张 `render_png` 自查图逐字节相同），不要再加回来。
    - **明确不还原 Laika 时间轴微表情**（用户当面拍板：保留 `local_assets/skins/4399_original/laika/{idle,blink,growl,scoff}.png` 四图静态切换，**不做** `Laika.swf #29` 头颈/汽缸/眨眼时间轴动画）。
    - **不画护盾地面 `8×8` 六边形蜂窝**（原版 `shieldGraphic.init()` 从未被调用，Flash 32 真机画面无地面蜂窝）、**不画坦克平地行驶移动尾迹**（仅开启平滑碰撞且权威物理实际碰墙 `skid_move_step.is_some()` 时向车尾喷 `#AAAAAA` 灰烟与 `1px` `#4D4D4D` 碎石）、**不复活未开放废案符号**（电弹 `#216`、流体 `#203..205`、废稿死光 `#213/#214`）。
 5. **人机公平边界**：
@@ -49,7 +49,7 @@
 | `tank_parity` | `crates/tank_parity/` | 原版 4399 反编译数值、常量与协议一致性校验套件。 |
 | `tank_ai` | `crates/tank_ai/` | 内置基准对手 `LaikaBot`（含潜伏前亲眼见过的地雷公平记忆，严格吃 `visible_for` 过滤快照）及策略变体。 |
 | `tank_net` | `crates/tank_net/` | 零依赖二进制联机协议（含 `SeatRole::{Human, ServerLaika, ModBot, BotBridge, Spectator}`、`StartMatchChecked` 原子开局锁、鼠标瞄准扩展、队聊与观战字段、当前与下局模式，以及旧乱斗快照 `next_brawl_crate_tick`）。 |
-| `tank_server` | `crates/tank_server/` | 联机房间与静态资源 HTTP/WebSocket 服务器（2～8 人自由编队、权威 25Hz 帧广播、真人短按开火边沿有界队列、非真人瞄准剥离、内置子进程 `ModBot` 队聊互通、仅限本机回环 + 同源 `Origin` 校验的 `/api/preferences` 与 `4 MiB` `/api/replays/save`）。 |
+| `tank_server` | `crates/tank_server/` | 联机房间与静态资源 HTTP/WebSocket 服务器（2～8 人自由编队、权威 25Hz 帧广播、真人短按开火边沿有界队列、非真人瞄准剥离、内置子进程 `ModBot` 队聊互通、仅限本机回环 + 同源 `Origin` 校验的 `/api/preferences` 与 `4 MiB` `/api/replays/save`；静态文件带 `ETag`，浏览器再开只拿 `304`；局域网 / 外网浏览器拿 gzip（压一次存内存，`flate2`），本机回环不压缩）。 |
 | `tank_arena` | `crates/tank_arena/` | 无头 Bot 评测器与联机桥接 CLI：支持 `rules --json` 单源规则导出、多子进程 JSON-Lines 对战评测，以及 `tank_arena connect` 将任意本地 SDK Bot 无缝接入远程联机房间（`SeatRole::BotBridge`）。 |
 | `tank_sim_wasm` | `crates/tank_sim_wasm/` | 供外部 AI Bot 推演的零作弊 WebAssembly 物理模拟器源码（编译产出 `sdk/sim.wasm`，60 种子 `16,378` 帧 `unexplained = 0`）。 |
 | `tank_client` | `crates/tank_client/` | 纯 Rust 零浏览器/OS 依赖客户端内核：`Painter` 抽象、75+5 张原版贴图 19 色预乘染色（含 `Tank.swf #304` 五层经典侧视 HUD 坦克）、三键区 9 连点边沿队列、真人无限角速鼠标与移动端触屏虚拟摇杆（含 `ActiveAimSource` 混合输入仲裁与 `+90°` 软横屏逆映射）、120Hz 帧间插值与呈现相机屏震精确逆变换、原版 4 层遮挡特效系统、`/?vfx=1` 十舞台展台、31 音效状态机、白底游戏菜单（对战中只留右上角半透明 `☰`，点开才展开首页和五个二级页；`ui_menu.rs`）、子弹按开火坦克着色与可开关的子弹轨迹（`bullet_trails.rs`，默认关）、WebSocket 联机状态机（含 `to_state_bytes` 隐藏状态纠偏回放重锚）与 `O(T+A)` 百帧关键帧回放器（`G` 残局接管 / `Backspace` 退回）。 |
@@ -101,7 +101,7 @@
   cargo build --release -p tank_server -p tank_arena -p tank_desktop
   py -3 tools/e2e_smoke.py
   ```
-- **Linux / macOS（排除 Windows 专用 WebView2 壳 `tank_desktop`，共 9 个 crate；12-14 Linux 实测 439 个全过，通过数以当次命令输出为准）**：
+- **Linux / macOS（排除 Windows 专用 WebView2 壳 `tank_desktop`，共 9 个 crate；12-14 瘦身后 Linux 实测 440 个全过，通过数以当次命令输出为准）**：
   ```bash
   RUSTFLAGS="-D warnings" cargo test --workspace --exclude tank_desktop --all-targets --locked
   ```
@@ -116,18 +116,14 @@
 ### 2. 重编前端 `tank_web` 与模拟器 `sdk/sim.wasm`（注意先清 `RUSTFLAGS`）
 
 - **重要前提**：`Cargo.lock` 当前锁定 `wasm-bindgen = 0.2.130`，本机 `wasm-bindgen-cli` 版本必须严格等于 **`0.2.130`**（安装命令：`cargo install wasm-bindgen-cli --version 0.2.130 --locked`），且编译 WASM 前必须清除 `RUSTFLAGS` 以防宿主机标志污染 `wasm32` 构建。
-- **Windows 一键脚本（自动校验 `Cargo.lock` 中的 `wasm-bindgen` 版本并同步更新 `web/pkg/*` 与 `sdk/sim.wasm`）**：
-  ```powershell
-  Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
-  cmd /c tools\build_wasm.cmd
-  ```
+- **一键脚本（自动校验 `Cargo.lock` 中的 `wasm-bindgen` 版本并同步更新 `web/pkg/*` 与 `sdk/sim.wasm`）**：Windows `cmd /c tools\build_wasm.cmd`（先 `Remove-Item Env:RUSTFLAGS`）；Linux / macOS `tools/build_wasm.sh`（自带清 `RUSTFLAGS`、路径映射，最后打印三个文件的 SHA-256）。两边都给 `wasm-bindgen` 加了 `--remove-name-section`：去掉 337 KB 只给调试器看的函数名段，`tank_web_bg.wasm` 从 2.06 MB 降到 1.69 MB；浏览器报错里的函数名会变成编号，panic 提示（文件和行号）不受影响。
 - **Linux 逐字节可重现构建条件**（用于独立审计核对随仓二进制 SHA-256；12-13 外部审计用两套空 target 复现过随仓三件套）：
   - 工具链：`rustc / cargo 1.97.0` + target `wasm32-unknown-unknown` + 从 crates.io 源码安装的 `wasm-bindgen-cli 0.2.130`（`cargo install wasm-bindgen-cli --version 0.2.130 --locked`）。换成官方预编译的同版本 CLI 只会让 `tank_web_bg.wasm` 的 `producers` 段多出版本标识（约 12 字节），代码不变，但整文件比对会不同；换成别的 rustc（例如 1.100.1）三个文件都会不同。
   - 空 target 目录、无 `RUSTFLAGS`，把实际 `CARGO_HOME` 映成 `/cargo`（否则 wasm 里会带本机路径）：
     ```bash
     env -u RUSTFLAGS CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
       cargo build -p tank_web -p tank_sim_wasm --target wasm32-unknown-unknown --release --locked
-    wasm-bindgen --target web --no-typescript --out-dir web/pkg target/wasm32-unknown-unknown/release/tank_web.wasm
+    wasm-bindgen --target web --no-typescript --remove-name-section --out-dir web/pkg target/wasm32-unknown-unknown/release/tank_web.wasm
     cp target/wasm32-unknown-unknown/release/tank_sim_wasm.wasm sdk/sim.wasm
     sha256sum web/pkg/tank_web.js web/pkg/tank_web_bg.wasm sdk/sim.wasm
     ```
@@ -135,9 +131,9 @@
 
 ### 3. 开发诊断入口与黑盒 SDK 打包
 
-- **启动本地服务器**：`cargo run --release -p tank_server`（裸命令默认端口 `18080`；下列 `8080` 入口请使用 `launchers/Start_4399_Web.cmd` 或显式追加 `-- --bind 0.0.0.0:8080 --web-dir web`）或直接双击 `target/release/tank_desktop.exe`
+- **启动本地服务器**：`cargo run --release -p tank_server`（裸命令默认端口 `18080`；下列 `8080` 入口显式追加 `-- --bind 0.0.0.0:8080 --web-dir web`）或直接双击 `target/release/tank_desktop.exe`（局域网开房加 `--lan`）。旧 `launchers/*.cmd` 已移到 `backup/`。
   - 正常游戏主页：`http://127.0.0.1:8080/`（支持 `?seed=137&preset=2p&autostart=1` 快速进场）
-  - 10 舞台特效展台：`http://127.0.0.1:8080/?vfx=1`（左右新旧对比：`/?vfx=1&compare=1&effect=1`；快捷键 `1..9, 0` 切舞台、`Space` 暂停、`.` 单步 `+1` 拍、`/` `+1/4` 子帧、`M` `0.25x` 慢放、`V` 切画法、`S` 并排对比）
+  - 10 舞台特效展台：`http://127.0.0.1:8080/?vfx=1`（`&effect=1..10` 直达某舞台；快捷键 `1..9, 0` 切舞台、`Space` 暂停、`.` 单步 `+1` 拍、`/` `+1/4` 子帧、`M` `0.25x` 慢放、`R` 重播）
   - 8 车高负载性能压测场：`http://127.0.0.1:8080/?bench=1`
 - **云端浏览器冒烟（2026-12-14 起）**：Claude Code 云端容器自带无头 Chromium 和 Playwright，界面改动交付前先跑一遍，别再写“云端拿不到浏览器”：
   ```bash

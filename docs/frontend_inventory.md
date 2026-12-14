@@ -12,7 +12,7 @@
   - 当年纯净 4399 原生桌面端终版 `2af1767`（2026-12-08，紧接 `a1c9cc7` 删除桌面调试端之前）完整定型了原版 4399 的纯白舞台（`PAGE = 0xFFFFFF`）、浅灰迷宫地面（`FLOOR = 0xE6E6E6`）、深灰方头墙体（`WALL = 0x4D4D4D`）、1px 纯黑外框、19 色预乘染色精灵、预烘 1:1 像素烟云与 30 相位护盾图块、9 连点不吞键队列、25Hz 逻辑 + 任意高刷帧间插值、右侧 9 钮快捷栏、不挤压战场的 760×540 浅色 4-Tab 悬浮弹窗、31 种音效状态机、回放变速/跳帧/残局接管及观战头顶名牌/击杀流。
   - **为何严格排除 `dev-arena@223fb80`**：`dev-arena@223fb80`（2026-12-04）是早期魔改实验分支，包含 `crates/tank_debug_app/src/theme.rs`（内置 `neon_cyber`、`tactical_blueprint`、`esports_contrast` 等深色霓虹电竞主题）、`src/arena_menu.rs` 与 `src/render/overlay.rs`，直接违背 `docs/DECISIONS.md` 已拍板的**「纯 4399 浅色极简审美（白底、浅灰迷宫、深灰墙、鲜明坦克色），严禁引入深色霓虹电竞风」**铁律，且缺少 `2af1767` 后补齐的 `SimEvent` 武器击杀归因、`replay_player.rs` 与 `spectator_hud.rs`。因此移植时**严禁**从 `dev-arena@223fb80` 拷入任何主题或菜单代码。
 - [x] **功能、协议与规则唯一基线：`main@6a10d01`（当前主干）**
-  - `2af1767` 之后主干演进出的所有正式规则、协议与跨端能力必须 100% 保留或按新约束升级，包括：`MAX_PLAYABLE_TANKS = 8`（2～8 人自由编队 + 全友伤，移除隐式 6 人 3v3）、5 种内置 AI 性格与社区扩展 Bot、`T0.5` 联机/多 Bot 开局回显确认状态机、`T2.1` 12 种 `SimEvent` 事件流、`T3` `SeatRole::BotBridge` 外部 SDK Bot 同房对战、`T4` 队内自由文字扩展协议（`*_ext` 编解码与 `.ttrep` v2 `TeamSay`，UI 展示留待 `T7`）、`.ttrep` v2 自动保存与最近 100 局滚动保留、Mod 皮肤/音效/特效包动态发现与切换、真人专属经典鼠标 360° 瞄准、移动端触屏摇杆/开火/横竖屏/安全区/软键盘避让、中文输入法与剪贴板粘贴、移动端首次手势音频解锁、以及 `tank_desktop.exe`（WebView2 `127.0.0.1:0` 随机端口）本地 HTTP 确认落盘存储。
+  - `2af1767` 之后主干演进出的所有正式规则、协议与跨端能力必须 100% 保留或按新约束升级，包括：`MAX_PLAYABLE_TANKS = 8`（2～8 人自由编队 + 全友伤，移除隐式 6 人 3v3）、5 种内置 AI 性格与社区扩展 Bot、`T0.5` 联机/多 Bot 开局回显确认状态机、`T2.1` 12 种 `SimEvent` 事件流、`T3` `SeatRole::BotBridge` 外部 SDK Bot 同房对战、`T4` 队内自由文字扩展协议（`*_ext` 编解码与 `.ttrep` v2 `TeamSay`，UI 展示留待 `T7`）、`.ttrep` v2 自动保存与最近 100 局滚动保留、Mod 皮肤/音效/特效包动态发现与切换（2026-12-14 注：特效包在新版客户端里一直没接上，已随 T16 瘦身去掉，见 `backup/README.md`）、真人专属经典鼠标 360° 瞄准、移动端触屏摇杆/开火/横竖屏/安全区/软键盘避让、中文输入法与剪贴板粘贴、移动端首次手势音频解锁、以及 `tank_desktop.exe`（WebView2 `127.0.0.1:0` 随机端口）本地 HTTP 确认落盘存储。
 
 ### 1.2 目标三层架构与 6 条防返工硬约束（对齐 `docs/ROADMAP.md` §六.2 & §六.4）
 
@@ -215,7 +215,7 @@
     3. 支持 `GET /api/replays` 在线列表（含 `[本机]` 自动录像与 `sample_replays/` 精选录像）、本地文件选择器导入、将 `.ttrep` 直接拖入画布即刻播放，以及将当前回放/刚打完的对局导出下载为 `.ttrep` 文件。
 - [x] **Mod 皮肤包 / 音效包 / 特效包动态发现、热切换与缺失资源逐项回退**
   - 源码坐标：`web/js/mods.js:1-245`、`web/sprites4399.js:411-500`、`web/js/audio.js:140-215, 271-282`、`web/vfx4399.js:295-390`、`crates/tank_server/src/http.rs:387-414, 462-485`、`crates/tank_server/src/mods.rs`。
-  - 必须保留：启动及点击「刷新扫描」时请求 `GET /api/mods` 发现 `mods/skins/*`、`mods/sounds/*`、`mods/vfx/*` 与 `mods/bots/*`；内置默认资源从 `/assets/skins` 与 `/assets/sounds` 加载；切换皮肤包或音效包时**叠加在 `4399_original` 默认清单之上**（局部 Mod 包缺失任意单张贴图或单条音频，或自定义音频解码失败时，自动逐项回退原版 4399 资源绝不报错静音/黑块）；静态无服务端托管时平滑降级为内置经典包。
+  - 必须保留：启动及点击「刷新扫描」时请求 `GET /api/mods` 发现 `mods/skins/*`、`mods/sounds/*`、`mods/vfx/*`（2026-12-14 已去掉，新版从未读取）与 `mods/bots/*`；内置默认资源从 `/assets/skins` 与 `/assets/sounds` 加载；切换皮肤包或音效包时**叠加在 `4399_original` 默认清单之上**（局部 Mod 包缺失任意单张贴图或单条音频，或自定义音频解码失败时，自动逐项回退原版 4399 资源绝不报错静音/黑块）；静态无服务端托管时平滑降级为内置经典包。
 
 ### 3.3 鼠标、移动端触屏、输入法、Web Audio 解锁与 `tank_desktop.exe` 落盘
 

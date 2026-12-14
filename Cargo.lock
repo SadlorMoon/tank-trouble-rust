@@ -2174,6 +2174,7 @@ dependencies = [
 name = "tank_server"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "futures-util",
  "getrandom 0.2.17",
  "serde_json",
