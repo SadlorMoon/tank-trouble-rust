@@ -58,6 +58,20 @@ def repo_root() -> Path:
     return parent.parent.parent if parent.name == "benchmarks" else parent.parent
 
 
+def target_dirs(root: Path) -> List[Path]:
+    """Cargo build folders to look in, newest-intended first: an explicit
+    CARGO_TARGET_DIR (what `cargo build` just wrote), then the repo's own target."""
+    dirs: List[Path] = []
+    env_target = os.environ.get("CARGO_TARGET_DIR")
+    if env_target:
+        p = Path(env_target)
+        dirs.append(p if p.is_absolute() else (Path.cwd() / p).resolve())
+    default = root / "target"
+    if default not in dirs:
+        dirs.append(default)
+    return dirs
+
+
 def resolve_arena_cmd(arena_override: Optional[str], root: Path) -> List[str]:
     """Auto-detect `tank_arena` binary or fall back to `cargo run`."""
     if arena_override:
@@ -76,12 +90,7 @@ def resolve_arena_cmd(arena_override: Optional[str], root: Path) -> List[str]:
         if candidate.is_file():
             return [str(candidate)]
 
-    search_bases: List[Path] = [root / "target"]
-    env_target = os.environ.get("CARGO_TARGET_DIR")
-    if env_target:
-        search_bases.append(Path(env_target))
-
-    for base in search_bases:
+    for base in target_dirs(root):
         for profile in ("release", "debug"):
             for exe_name in exe_names:
                 candidate = base / profile / exe_name

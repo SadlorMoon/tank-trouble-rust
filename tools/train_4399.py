@@ -114,6 +114,9 @@ def snapshot(directory, source, command):
     if (entry >= len(args) or Path(args[entry]).as_posix() not in files
             or any(Path(x).is_absolute() or ".." in Path(x).parts for x in args[entry:])):
         raise ValueError("请用快照内相对入口，例 python bot.py、node bot.js 或 ./bot")
+    runnable = lambda root: entry or os.name == "nt" or os.access(root / Path(args[0]), os.X_OK)
+    if not runnable(source):
+        raise ValueError(f"{args[0]} 没有可执行权限（chmod +x），或改用解释器启动")
     dest = directory / "objects" / key
     if not dest.exists():
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -126,6 +129,8 @@ def snapshot(directory, source, command):
             if file_index(copy) != files:
                 raise ValueError("制作快照时源码发生了变化")
             copy.rename(dest)
+    if not runnable(dest):  # an older snapshot of the same files frozen without the execute bit
+        raise ValueError(f"快照 objects/{key} 里的 {args[0]} 没有可执行权限，删掉这个快照目录后重试")
     obj = {"id": key, "cmd": command, "files": files,
            "runtime": {"os": platform.system(), "architecture": platform.machine(),
                        "driver_python": platform.python_version()}}

@@ -168,6 +168,7 @@ fn dist_point_to_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -
     (px - (ax + t * dx)).hypot(py - (ay + t * dy))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn seg_intersects(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, dx: f64, dy: f64) -> bool {
     let rx = bx - ax;
     let ry = by - ay;
