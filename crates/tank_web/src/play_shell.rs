@@ -24,6 +24,7 @@ use tank_client::portraits::{
     PORTRAIT_SEATS, PORTRAIT_W,
 };
 use tank_client::ui::{ClientApp, HostCommand, ImeFocusSpec, MenuTab, PointerCursor};
+use tank_client::assets::{Skin, SkinBuilder};
 use tank_client::{default_4399_skin_paths, DuelPreset, MouseMode, RawAssetPack, ShowcaseEffect};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::*;
@@ -1418,6 +1419,18 @@ fn select_max_dpr(css_w: f32, css_h: f32, raw_dpr: f32) -> f32 {
     }
 }
 
+/// How long each frame may spend building the default skin.
+const SKIN_BUILD_BUDGET_MS: f64 = 6.0;
+
+struct PendingSkinBuild {
+    builder: SkinBuilder,
+    pack: RawAssetPack,
+    files: u32,
+}
+
+/// A custom skin pack to load once the default one is in place.
+type QueuedCustomSkin = (Window, String, String, RawAssetPack, u64);
+
 struct PendingSkinLoader {
     pack: RawAssetPack,
     total: usize,
@@ -1497,6 +1510,11 @@ struct PlayShellState {
     skin_loaded: bool,
     skin_files_loaded: u32,
     default_skin_pack: Option<RawAssetPack>,
+    /// The built default skin, kept so switching back to it is instant.
+    default_skin: Option<std::sync::Arc<Skin>>,
+    /// The default skin being built a few milliseconds per frame (T20): building
+    /// it in one go froze the page for over a second right after it opened.
+    skin_build: Option<PendingSkinBuild>,
     active_skin_pack_id: String,
     skin_pack_generation: u64,
     pending_custom_skin: Option<(String, String)>,
@@ -1526,6 +1544,32 @@ impl PlayShellState {
             .as_ref()
             .map(Performance::now)
             .unwrap_or_else(js_sys::Date::now)
+    }
+
+    /// Works on the default skin for about [`SKIN_BUILD_BUDGET_MS`] and applies it once
+    /// it is done. Returns a custom skin pack that was waiting for the default one.
+    fn pump_skin_build(&mut self) -> Option<QueuedCustomSkin> {
+        let perf = self.performance.clone();
+        let now = || perf.as_ref().map(Performance::now).unwrap_or_else(js_sys::Date::now);
+        let build = self.skin_build.as_mut()?;
+        let start = now();
+        while !build.builder.step() && now() - start < SKIN_BUILD_BUDGET_MS {}
+        if !build.builder.is_done() {
+            return None;
+        }
+        let build = self.skin_build.take()?;
+        let skin = build.builder.finish().map(std::sync::Arc::new);
+        self.default_skin_pack = Some(build.pack.clone());
+        self.default_skin = skin.clone();
+        self.painter.clear_sprites();
+        self.painter.clear_cached_layers();
+        self.app.set_skin(skin);
+        self.skin_loaded = true;
+        self.skin_files_loaded = build.files;
+        let gen = self.skin_pack_generation;
+        self.pending_custom_skin
+            .take()
+            .map(|(custom_id, custom_base)| (self.window.clone(), custom_id, custom_base, build.pack, gen))
     }
 
     fn gc_retired_closures(&mut self) {
@@ -1978,6 +2022,8 @@ pub fn boot_play_shell(canvas_id: &str) -> Result<(), JsValue> {
         skin_loaded: false,
         skin_files_loaded: 0,
         default_skin_pack: None,
+        default_skin: None,
+        skin_build: None,
         active_skin_pack_id: String::from(DEFAULT_SKIN_PACK_ID),
         skin_pack_generation: 1,
         pending_custom_skin: None,
@@ -2040,11 +2086,13 @@ pub fn boot_play_shell(canvas_id: &str) -> Result<(), JsValue> {
             }
 
             let mut did_render = false;
+            let queued_custom;
             {
                 let Ok(mut st) = state_raf.try_borrow_mut() else {
                     return;
                 };
                 st.raf_handle = None;
+                queued_custom = st.pump_skin_build();
 
                 let min_interval = st.app.session().pacing().min_frame_interval_ms();
                 let should_render = match (min_interval, st.last_render_ms) {
@@ -2060,6 +2108,9 @@ pub fn boot_play_shell(canvas_id: &str) -> Result<(), JsValue> {
                 }
             }
 
+            if let Some((win, custom_id, custom_base, base_pack, gen)) = queued_custom {
+                start_custom_skin_overlay_load(&state_raf, win, custom_id, custom_base, base_pack, gen);
+            }
             if did_render {
                 pump_after_app_mutation(&state_raf);
             }
@@ -4277,7 +4328,10 @@ fn select_skin_pack(state_rc: &Rc<RefCell<PlayShellState>>, id: &str, base_url: 
             if let Some(def_pack) = st.default_skin_pack.clone() {
                 st.painter.clear_sprites();
                 st.painter.clear_cached_layers();
-                st.app.set_skin_pack(Some(&def_pack));
+                match st.default_skin.clone() {
+                    Some(skin) => st.app.set_skin(Some(skin)),
+                    None => st.app.set_skin_pack(Some(&def_pack)),
+                }
                 st.skin_loaded = true;
                 st.skin_files_loaded = def_pack.files.len() as u32;
             }
@@ -5201,34 +5255,19 @@ fn finish_one_skin(
         let Some(state_rc) = state_weak.upgrade() else {
             return;
         };
-        let queued_custom = {
-            let Ok(loader) = loader_rc.try_borrow() else {
-                return;
-            };
-            let Ok(mut st) = state_rc.try_borrow_mut() else {
-                return;
-            };
-            st.default_skin_pack = Some(loader.pack.clone());
-            st.painter.clear_sprites();
-            st.painter.clear_cached_layers();
-            st.app.set_skin_pack(Some(&loader.pack));
-            st.skin_loaded = true;
-            st.skin_files_loaded = loader.loaded_count as u32;
-            st.pending_custom_skin.take().map(|(custom_id, custom_base)| {
-                let gen = st.skin_pack_generation;
-                (
-                    st.window.clone(),
-                    custom_id,
-                    custom_base,
-                    loader.pack.clone(),
-                    gen,
-                )
-            })
+        let Ok(loader) = loader_rc.try_borrow() else {
+            return;
         };
-
-        if let Some((win, custom_id, custom_base, base_pack, gen)) = queued_custom {
-            start_custom_skin_overlay_load(&state_rc, win, custom_id, custom_base, base_pack, gen);
-        }
+        let Ok(mut st) = state_rc.try_borrow_mut() else {
+            return;
+        };
+        // Built a few milliseconds per frame by `pump_skin_build`, so the menu stays
+        // clickable meanwhile; it shows the plain drawn look until the skin is ready.
+        st.skin_build = SkinBuilder::new(loader.pack.clone()).map(|builder| PendingSkinBuild {
+            builder,
+            pack: loader.pack.clone(),
+            files: loader.loaded_count as u32,
+        });
     }
 }
 

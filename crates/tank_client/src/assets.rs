@@ -588,88 +588,11 @@ pub struct Skin {
 }
 
 impl Skin {
+    /// Builds the whole skin at once. A browser should use [`SkinBuilder`] instead and
+    /// spread the work over frames: recolouring every sprite for all team colours takes
+    /// long enough to freeze a page (T20).
     pub fn from_raw_pack(raw: &RawAssetPack) -> Option<Self> {
-        if raw.is_empty() {
-            return None;
-        }
-        let pack = Pack::from_raw(raw)?;
-        Self::from_pack(&pack)
-    }
-
-    fn from_pack(pack: &Pack<'_>) -> Option<Self> {
-        let mut skin = Self {
-            side_tanks: pack.side_tanks(),
-            hull: pack.tinted("tank/hull", true),
-            turrets: WEAPONS.map(|name| pack.tinted(&format!("tank/turrets/{name}"), false)),
-            crate_pickup: pack.sprite("crates/crate.png"),
-            crates: WEAPONS.map(|name| pack.sprite(&format!("crates/{name}.png"))),
-            bullet: pack.sprite("projectiles/bullet.png"),
-            frag: pack.sprite("projectiles/frag.png"),
-            fragment: pack.sprite("projectiles/fragment.png"),
-            gatling: pack.sprite("projectiles/gatling.png"),
-            homing: pack.tinted("projectiles/homing", false),
-            remote: pack.tinted("projectiles/remote", false),
-            mines: ["mine_idle", "mine_armed"]
-                .map(|name| pack.tinted(&format!("projectiles/{name}"), false)),
-            mine_armed_off: pack.tinted("projectiles/mine_armed_off", false),
-            mine_blink_lit: pack.tinted("projectiles/mine_blink", false),
-            ..Self::default()
-        };
-        for path in pack.entries.keys() {
-            let Some((folder, name)) = path.rsplit_once('/') else {
-                continue;
-            };
-            match folder {
-                "tank/turrets" => {
-                    if let Some(variant) = name.strip_suffix("_base.png") {
-                        if !WEAPONS.contains(&variant) {
-                            if let Some(sprites) =
-                                pack.tinted(&format!("{folder}/{variant}"), false)
-                            {
-                                skin.turret_variants.insert(variant.to_owned(), sprites);
-                            }
-                        }
-                    } else if name.ends_with(".png") && !layer_file(name) {
-                        if let Some(sprite) = pack.sprite(path) {
-                            skin.extra_sprites.insert(path.to_owned(), sprite);
-                        }
-                    }
-                }
-                "laika" | "effects" | "crates" | "crates/icons" | "projectiles" | "hud" => {
-                    let core = match folder {
-                        "crates" => {
-                            name == "crate.png"
-                                || name
-                                    .strip_suffix(".png")
-                                    .is_some_and(|n| WEAPONS.contains(&n))
-                        }
-                        "projectiles" => matches!(
-                            name,
-                            "bullet.png" | "frag.png" | "fragment.png" | "gatling.png"
-                        ),
-                        "hud" => name == "side_outline.png",
-                        _ => false,
-                    };
-                    if core || layer_file(name) {
-                        continue;
-                    }
-                    if let Some(sprite) = pack.sprite(path) {
-                        skin.extra_sprites.insert(path.to_owned(), sprite);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !skin.extra_sprites.contains_key("crates/shield.png") {
-            if let Some(base) = skin.crate_pickup.as_ref() {
-                let target_stencil = skin.extra_sprites.get("crates/unlabeled_target.png");
-                if let Some(synth) = synthesize_shield_crate(base, target_stencil) {
-                    skin.extra_sprites
-                        .insert("crates/shield.png".to_owned(), synth);
-                }
-            }
-        }
-        skin.into_usable()
+        SkinBuilder::new(raw.clone())?.finish()
     }
 
     fn into_usable(self) -> Option<Self> {
@@ -867,8 +790,135 @@ struct SpriteMeta {
     offset: Option<(f32, f32)>,
 }
 
-struct Pack<'a> {
-    raw: &'a RawAssetPack,
+/// One piece of work in building a [`Skin`].
+enum SkinJob {
+    SideTanks,
+    Hull,
+    Turret(usize),
+    Singles,
+    Entry(String),
+}
+
+/// Builds a [`Skin`] one piece at a time, so a page can do a few pieces per frame
+/// and stay responsive while the skin is being prepared (T20). The result is the
+/// same as [`Skin::from_raw_pack`].
+pub struct SkinBuilder {
+    pack: Pack,
+    skin: Skin,
+    /// Work still to do, last first.
+    jobs: Vec<SkinJob>,
+}
+
+impl SkinBuilder {
+    pub fn new(raw: RawAssetPack) -> Option<Self> {
+        if raw.is_empty() {
+            return None;
+        }
+        let pack = Pack::from_raw(raw)?;
+        let mut jobs = vec![SkinJob::SideTanks, SkinJob::Hull];
+        jobs.extend((0..WEAPONS.len()).map(SkinJob::Turret));
+        jobs.push(SkinJob::Singles);
+        jobs.extend(pack.entries.keys().cloned().map(SkinJob::Entry));
+        jobs.reverse();
+        Some(Self { pack, skin: Skin::default(), jobs })
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.jobs.is_empty()
+    }
+
+    /// Does one piece of the work. Returns `true` once nothing is left.
+    pub fn step(&mut self) -> bool {
+        let Some(job) = self.jobs.pop() else {
+            return true;
+        };
+        let (pack, skin) = (&self.pack, &mut self.skin);
+        match job {
+            SkinJob::SideTanks => skin.side_tanks = pack.side_tanks(),
+            SkinJob::Hull => skin.hull = pack.tinted("tank/hull", true),
+            SkinJob::Turret(i) => {
+                skin.turrets[i] = pack.tinted(&format!("tank/turrets/{}", WEAPONS[i]), false);
+            }
+            SkinJob::Singles => {
+                skin.crate_pickup = pack.sprite("crates/crate.png");
+                skin.crates = WEAPONS.map(|name| pack.sprite(&format!("crates/{name}.png")));
+                skin.bullet = pack.sprite("projectiles/bullet.png");
+                skin.frag = pack.sprite("projectiles/frag.png");
+                skin.fragment = pack.sprite("projectiles/fragment.png");
+                skin.gatling = pack.sprite("projectiles/gatling.png");
+                skin.homing = pack.tinted("projectiles/homing", false);
+                skin.remote = pack.tinted("projectiles/remote", false);
+                skin.mines = ["mine_idle", "mine_armed"]
+                    .map(|name| pack.tinted(&format!("projectiles/{name}"), false));
+                skin.mine_armed_off = pack.tinted("projectiles/mine_armed_off", false);
+                skin.mine_blink_lit = pack.tinted("projectiles/mine_blink", false);
+            }
+            SkinJob::Entry(path) => build_entry(pack, skin, &path),
+        }
+        self.jobs.is_empty()
+    }
+
+    /// Does whatever is left and returns the skin, or `None` if the pack held nothing usable.
+    pub fn finish(mut self) -> Option<Skin> {
+        while !self.step() {}
+        let mut skin = self.skin;
+        if !skin.extra_sprites.contains_key("crates/shield.png") {
+            if let Some(base) = skin.crate_pickup.as_ref() {
+                let target_stencil = skin.extra_sprites.get("crates/unlabeled_target.png");
+                if let Some(synth) = synthesize_shield_crate(base, target_stencil) {
+                    skin.extra_sprites.insert("crates/shield.png".to_owned(), synth);
+                }
+            }
+        }
+        skin.into_usable()
+    }
+}
+
+/// Extra sprites and turret variants found in the pack beyond the fixed set.
+fn build_entry(pack: &Pack, skin: &mut Skin, path: &str) {
+    let Some((folder, name)) = path.rsplit_once('/') else {
+        return;
+    };
+    match folder {
+        "tank/turrets" => {
+            if let Some(variant) = name.strip_suffix("_base.png") {
+                if !WEAPONS.contains(&variant) {
+                    if let Some(sprites) = pack.tinted(&format!("{folder}/{variant}"), false) {
+                        skin.turret_variants.insert(variant.to_owned(), sprites);
+                    }
+                }
+            } else if name.ends_with(".png") && !layer_file(name) {
+                if let Some(sprite) = pack.sprite(path) {
+                    skin.extra_sprites.insert(path.to_owned(), sprite);
+                }
+            }
+        }
+        "laika" | "effects" | "crates" | "crates/icons" | "projectiles" | "hud" => {
+            let core = match folder {
+                "crates" => {
+                    name == "crate.png"
+                        || name.strip_suffix(".png").is_some_and(|n| WEAPONS.contains(&n))
+                }
+                "projectiles" => matches!(
+                    name,
+                    "bullet.png" | "frag.png" | "fragment.png" | "gatling.png"
+                ),
+                "hud" => name == "side_outline.png",
+                _ => false,
+            };
+            if core || layer_file(name) {
+                return;
+            }
+            if let Some(sprite) = pack.sprite(path) {
+                skin.extra_sprites.insert(path.to_owned(), sprite);
+            }
+        }
+        _ => {}
+    }
+}
+
+struct Pack {
+    raw: RawAssetPack,
     pixels_per_unit: f32,
     entries: BTreeMap<String, SpriteMeta>,
 }
@@ -884,11 +934,11 @@ fn is_safe_png_path(path: &str) -> bool {
         })
 }
 
-impl<'a> Pack<'a> {
-    fn from_raw(raw: &'a RawAssetPack) -> Option<Self> {
+impl Pack {
+    fn from_raw(raw: RawAssetPack) -> Option<Self> {
         if let Some(manifest_bytes) = raw.get("manifest.json") {
-            let source = std::str::from_utf8(manifest_bytes).ok()?;
-            let rest = source.strip_prefix('\u{feff}').unwrap_or(source);
+            let source = std::str::from_utf8(manifest_bytes).ok()?.to_owned();
+            let rest = source.strip_prefix('\u{feff}').unwrap_or(&source);
             return Self::parse_manifest(raw, rest);
         }
         // Browser / path-only packs without `manifest.json` use the built-in 4399 manifest.
@@ -911,7 +961,7 @@ impl<'a> Pack<'a> {
         })
     }
 
-    fn parse_manifest(raw: &'a RawAssetPack, text: &str) -> Option<Self> {
+    fn parse_manifest(raw: RawAssetPack, text: &str) -> Option<Self> {
         let JsonVal::Object(fields) = parse_json(text)? else {
             return None;
         };
@@ -1638,6 +1688,37 @@ mod tests {
             bmp.data[idx + 2],
             bmp.data[idx + 3],
         ]
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn building_a_skin_step_by_step_gives_the_same_pictures_as_in_one_go() {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local_assets/skins/4399_original");
+        if !root.is_dir() {
+            return;
+        }
+        let raw = RawAssetPack::load_from_dir(&root).unwrap();
+        let whole = Skin::from_raw_pack(&raw).expect("original pack builds");
+        let mut builder = SkinBuilder::new(raw).unwrap();
+        let mut steps = 0;
+        while !builder.step() {
+            steps += 1;
+        }
+        // Many small pieces, so a page can spread them over frames.
+        assert!(steps > 40, "{steps} steps");
+        let stepped = builder.finish().unwrap();
+        let bits = |s: &Option<TeamSprites>| s.as_ref().map(|t| t.iter().map(|x| x.image.data.clone()).collect::<Vec<_>>());
+        assert_eq!(bits(&whole.hull), bits(&stepped.hull));
+        assert_eq!(bits(&whole.side_tanks), bits(&stepped.side_tanks));
+        for (a, b) in whole.turrets.iter().zip(&stepped.turrets) {
+            assert_eq!(bits(a), bits(b));
+        }
+        assert_eq!(whole.extra_sprites.keys().collect::<Vec<_>>(), stepped.extra_sprites.keys().collect::<Vec<_>>());
+        for (k, v) in &whole.extra_sprites {
+            assert_eq!(v.image.data, stepped.extra_sprites[k].image.data, "{k}");
+        }
+        assert_eq!(whole.turret_variants.keys().collect::<Vec<_>>(), stepped.turret_variants.keys().collect::<Vec<_>>());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

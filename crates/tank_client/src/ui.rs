@@ -686,9 +686,17 @@ impl ClientApp {
         }
     }
 
+    /// Builds the skin once and shares it between the game and replay renderers.
     pub fn set_skin_pack(&mut self, pack: Option<&RawAssetPack>) {
-        self.session.set_skin_pack(pack);
-        self.aux_renderer.set_skin_pack(pack);
+        let skin = pack.and_then(crate::assets::Skin::from_raw_pack).map(std::sync::Arc::new);
+        self.set_skin(skin);
+    }
+
+    /// Uses a skin built elsewhere, for example step by step with
+    /// [`crate::assets::SkinBuilder`] so the page never freezes while it is made.
+    pub fn set_skin(&mut self, skin: Option<std::sync::Arc<crate::assets::Skin>>) {
+        self.session.set_skin(skin.clone());
+        self.aux_renderer.set_skin(skin);
     }
 
     pub fn session(&self) -> &GameSession {
@@ -5393,6 +5401,10 @@ mod tests {
                 let _ = app.render_frame(&mut painter, vp, Some(dt));
             }
             let live = app.active_snapshot().tick() - t0;
+            // A 400 ms hitch: live play catches up at most 160 ms (4 ticks)...
+            let before = app.active_snapshot().tick();
+            let _ = app.render_frame(&mut painter, vp, Some(400.0));
+            assert_eq!(app.active_snapshot().tick() - before, 4, "{hz} Hz live hitch");
             let (title, bytes) = app.flush_partial_replay_on_unload().expect("live play was recorded");
             app.load_replay_bytes(&title, &bytes).expect("replay loads");
             app.set_menu_open(false);
@@ -5404,6 +5416,9 @@ mod tests {
             }
             let (r1, _, _) = app.replay_tick_summary().unwrap();
             let replay_rate = f64::from(r1 - r0) / (frames as f64 * dt / 1000.0);
+            // ...and so does a 1× replay, so it never runs ahead of live play.
+            let _ = app.render_frame(&mut painter, vp, Some(400.0));
+            assert_eq!(app.replay_tick_summary().unwrap().0 - r1, 4, "{hz} Hz replay hitch");
             assert!((249..=251).contains(&live), "{hz} Hz live: {live} ticks in 10 s");
             assert!((replay_rate - 25.0).abs() < 0.15, "{hz} Hz replay: {replay_rate} ticks/s");
         }

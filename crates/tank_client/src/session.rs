@@ -416,6 +416,10 @@ impl GameSession {
         self.renderer.set_skin_pack(pack);
     }
 
+    pub fn set_skin(&mut self, skin: Option<std::sync::Arc<crate::assets::Skin>>) {
+        self.renderer.set_skin(skin);
+    }
+
     pub fn start_match(&mut self, mut setup: MatchSetup) {
         self.flush_recorder_if_at_least(MIN_PARTIAL_REPLAY_TICKS);
         normalize_setup(&mut setup);

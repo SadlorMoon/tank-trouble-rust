@@ -26,6 +26,11 @@ pub const KEYFRAME_INTERVAL: u32 = 100;
 
 const BASE_TICK_MS: f64 = 40.0;
 const MAX_TAKEOVER_ACCUM_MS: f64 = 160.0;
+/// Real time a stalled frame may catch up in normal playback: the same 160 ms as
+/// live play (`session.rs` `MAX_ACCUM_MS`), so after a hitch a 1× replay drops the
+/// same time live play does and never runs ahead of it (T17). Slow tiers whose tick
+/// is longer still get one tick.
+const MAX_PLAYBACK_CATCHUP_MS: f64 = 160.0;
 /// While a replay plays untouched, its control bar folds away after this long and
 /// comes back on the next pointer move, tap or pause.
 const BAR_AUTOHIDE_MS: f64 = 3000.0;
@@ -837,7 +842,7 @@ impl ReplayPlayer {
         }
 
         let step_ms = BASE_TICK_MS / self.speed.multiplier();
-        self.accum_ms = (self.accum_ms + dt_ms).min(step_ms * 8.0);
+        self.accum_ms = (self.accum_ms + dt_ms).min(MAX_PLAYBACK_CATCHUP_MS.max(step_ms));
         let mut committed = Vec::new();
 
         while self.accum_ms >= step_ms && self.current_tick < self.replay.total_ticks {

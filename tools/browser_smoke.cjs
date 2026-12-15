@@ -199,11 +199,11 @@ async function openGame(page, url) {
   await page.waitForTimeout(2500);
 }
 
-// Points down the left edge where the left side card of a 1v1 sits: the card is
-// centred at 1080p and moves up on a phone when the touch controls show.
+// Points down the left edge inside the top cell, where player 1 of a 1v1 sits
+// (four equal cells per side, players fill them from the top).
 function leftCardSpots(viewport) {
   const x = Math.round(viewport.width * 0.05);
-  return [0.535, 0.3, 0.45, 0.62].map((f) => ({ x, y: Math.round(viewport.height * f) }));
+  return [0.17, 0.12, 0.22, 0.27].map((f) => ({ x, y: Math.round(viewport.height * f) }));
 }
 
 // Presses each spot until one opens the picture picker, then answers it with `png`.

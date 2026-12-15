@@ -57,30 +57,22 @@ pub fn shot_rgb(owner: usize, snapshot: &RenderSnapshot, laika: bool) -> u32 {
     TankColors::player_for_snapshot(owner, snapshot, laika).body
 }
 
-#[derive(Clone, Copy)]
-#[allow(dead_code)]
-enum ShotLook { Flat, DarkerEdge, Shaded, OldBlackRim }
-const SHOT_LOOK: ShotLook = ShotLook::DarkerEdge;
+/// Share of a round shot's radius drawn in the shot colour; the outer ring is the edge.
+const SHOT_CORE_FRACTION: f32 = 0.78;
+/// The edge is the shot's own colour, darker (user 12-15: not black, it still reads as
+/// a bullet and keeps the tank's colour).
+const SHOT_EDGE_SHADE: f32 = 0.62;
 
 fn shot_texel(core: [f32; 3], dx: f32, dy: f32) -> [f32; 3] {
-    let d = (dx * dx + dy * dy).sqrt() / SHOT_TEX_RADIUS;
-    let mul = |k: f32, add: f32| core.map(|c| (c * k + add).min(255.0));
-    match SHOT_LOOK {
-        ShotLook::Flat => core,
-        ShotLook::OldBlackRim => if d <= 0.70 { core } else { mul(0.28, 8.0) },
-        ShotLook::DarkerEdge => if d <= 0.78 { core } else { mul(0.62, 0.0) },
-        ShotLook::Shaded => {
-            let hx = dx / SHOT_TEX_RADIUS + 0.35;
-            let hy = dy / SHOT_TEX_RADIUS + 0.35;
-            let glow = (1.0 - (hx * hx + hy * hy).sqrt() / 0.55).max(0.0) * 0.45;
-            let dark = 1.0 - 0.32 * d * d;
-            core.map(|c| (c * dark * (1.0 - glow) + 255.0 * glow).min(255.0))
-        }
+    if (dx * dx + dy * dy).sqrt() <= SHOT_TEX_RADIUS * SHOT_CORE_FRACTION {
+        core
+    } else {
+        core.map(|c| c * SHOT_EDGE_SHADE)
     }
 }
 
-/// Bakes an anti-aliased round shot in `core_rgb` (4×4 supersampling, straight RGBA,
-/// transparent outside the disc).
+/// Bakes an anti-aliased round shot: a disc in `core_rgb` with a thin edge in a darker
+/// shade of the same colour (4×4 supersampling, straight RGBA, transparent outside).
 fn bake_shot_sprite(core_rgb: u32) -> CachedBulletSprite {
     let outer_r2 = SHOT_TEX_RADIUS * SHOT_TEX_RADIUS;
     let core = [
@@ -346,7 +338,8 @@ impl ArenaCamera {
 }
 
 pub struct SceneRenderer {
-    skin: Option<Skin>,
+    /// Shared with the other renderers of the same app: built once (T20).
+    skin: Option<std::sync::Arc<Skin>>,
     last_camera: Option<(u64, (u32, u32), ArenaCamera)>,
     vfx: Vfx,
     hud: HudTracker,
@@ -366,7 +359,7 @@ impl Default for SceneRenderer {
 impl SceneRenderer {
     pub fn new(pack: Option<&RawAssetPack>) -> Self {
         Self {
-            skin: pack.and_then(Skin::from_raw_pack),
+            skin: pack.and_then(Skin::from_raw_pack).map(std::sync::Arc::new),
             last_camera: None,
             vfx: Vfx::new(),
             hud: HudTracker::new(),
@@ -396,7 +389,12 @@ impl SceneRenderer {
     }
 
     pub fn set_skin_pack(&mut self, pack: Option<&RawAssetPack>) {
-        self.skin = pack.and_then(Skin::from_raw_pack);
+        self.skin = pack.and_then(Skin::from_raw_pack).map(std::sync::Arc::new);
+    }
+
+    /// Uses a skin built elsewhere, for example one shared between renderers.
+    pub fn set_skin(&mut self, skin: Option<std::sync::Arc<Skin>>) {
+        self.skin = skin;
     }
 
     pub fn has_skin(&self) -> bool {
@@ -404,7 +402,7 @@ impl SceneRenderer {
     }
 
     pub fn skin(&self) -> Option<&Skin> {
-        self.skin.as_ref()
+        self.skin.as_deref()
     }
 
     pub fn vfx(&self) -> &Vfx {
@@ -535,7 +533,7 @@ impl SceneRenderer {
         );
 
         let world_xf = camera.local_to_backing().post_translate(offset_x_px, offset_y_px);
-        let active_skin = self.skin.as_ref().filter(|_| options.use_skin);
+        let active_skin = self.skin.as_deref().filter(|_| options.use_skin);
         let is_laika_1v1 = options.laika_1v1_appearance || options.laika_status.is_some();
 
         // Layer 2 (`mazebg` dynamic entities — BELOW `mazemc` walls).
@@ -946,7 +944,7 @@ fn draw_game_arena(
 
     // 2. Ordinary Bullets & Special Projectiles (below owner tank barrel via `owner.swapDepths`).
     // Round shots (bullets, gatling rounds, frag bombs and their fragments) take the colour
-    // of the tank that fired them, drawn flat with no rim (user 12-15).
+    // of the tank that fired them, with a thin edge in a darker shade of that colour.
     if options.bullet_trails {
         let colour = |owner: usize| shot_rgb(owner, snapshot, laika);
         let to_local = |p: Point| {
