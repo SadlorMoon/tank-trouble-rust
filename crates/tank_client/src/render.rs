@@ -57,31 +57,60 @@ pub fn shot_rgb(owner: usize, snapshot: &RenderSnapshot, laika: bool) -> u32 {
     TankColors::player_for_snapshot(owner, snapshot, laika).body
 }
 
-/// Bakes an anti-aliased round shot: a flat disc in `core_rgb` and nothing else
-/// (no rim, per user 12-15; 4×4 supersampling, straight RGBA, transparent outside).
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+enum ShotLook { Flat, DarkerEdge, Shaded, OldBlackRim }
+const SHOT_LOOK: ShotLook = ShotLook::DarkerEdge;
+
+fn shot_texel(core: [f32; 3], dx: f32, dy: f32) -> [f32; 3] {
+    let d = (dx * dx + dy * dy).sqrt() / SHOT_TEX_RADIUS;
+    let mul = |k: f32, add: f32| core.map(|c| (c * k + add).min(255.0));
+    match SHOT_LOOK {
+        ShotLook::Flat => core,
+        ShotLook::OldBlackRim => if d <= 0.70 { core } else { mul(0.28, 8.0) },
+        ShotLook::DarkerEdge => if d <= 0.78 { core } else { mul(0.62, 0.0) },
+        ShotLook::Shaded => {
+            let hx = dx / SHOT_TEX_RADIUS + 0.35;
+            let hy = dy / SHOT_TEX_RADIUS + 0.35;
+            let glow = (1.0 - (hx * hx + hy * hy).sqrt() / 0.55).max(0.0) * 0.45;
+            let dark = 1.0 - 0.32 * d * d;
+            core.map(|c| (c * dark * (1.0 - glow) + 255.0 * glow).min(255.0))
+        }
+    }
+}
+
+/// Bakes an anti-aliased round shot in `core_rgb` (4×4 supersampling, straight RGBA,
+/// transparent outside the disc).
 fn bake_shot_sprite(core_rgb: u32) -> CachedBulletSprite {
     let outer_r2 = SHOT_TEX_RADIUS * SHOT_TEX_RADIUS;
-    let rgb = [
-        ((core_rgb >> 16) & 0xFF) as u8,
-        ((core_rgb >> 8) & 0xFF) as u8,
-        (core_rgb & 0xFF) as u8,
+    let core = [
+        ((core_rgb >> 16) & 0xFF) as f32,
+        ((core_rgb >> 8) & 0xFF) as f32,
+        (core_rgb & 0xFF) as f32,
     ];
     let mut data = vec![0u8; (SHOT_TEX_SIZE as usize) * (SHOT_TEX_SIZE as usize) * 4];
     for py in 0..SHOT_TEX_SIZE {
         for px in 0..SHOT_TEX_SIZE {
             let mut covered = 0u32;
+            let mut sum = [0.0_f32; 3];
             for sy in 0..4u32 {
                 let dy = py as f32 + (sy as f32 + 0.5) * 0.25 - SHOT_TEX_CENTER;
                 for sx in 0..4u32 {
                     let dx = px as f32 + (sx as f32 + 0.5) * 0.25 - SHOT_TEX_CENTER;
                     if dx * dx + dy * dy <= outer_r2 {
                         covered += 1;
+                        let c = shot_texel(core, dx, dy);
+                        for i in 0..3 {
+                            sum[i] += c[i];
+                        }
                     }
                 }
             }
             if covered > 0 {
                 let idx = ((py * SHOT_TEX_SIZE + px) as usize) * 4;
-                data[idx..idx + 3].copy_from_slice(&rgb);
+                for i in 0..3 {
+                    data[idx + i] = (sum[i] / covered as f32).round() as u8;
+                }
                 data[idx + 3] = (covered as f32 / 16.0 * 255.0).round() as u8;
             }
         }
@@ -1843,16 +1872,16 @@ mod tests {
             }
         }
 
-        // A round shot is transparent outside and its own colour everywhere inside:
-        // no dark rim (user 12-15).
+        // A round shot is transparent outside, its own colour inside, and has a thin
+        // edge in a darker shade of the same colour, not black (user 12-15).
         let sample = bake_shot_sprite(0xE61919);
         assert_eq!((sample.bitmap.width, sample.bitmap.height), (40, 40));
         assert_eq!(&sample.bitmap.data[0..4], &[0, 0, 0, 0]);
         let center_px = ((20 * 40 + 20) * 4) as usize;
         assert_eq!(&sample.bitmap.data[center_px..center_px + 4], &[0xE6, 0x19, 0x19, 255]);
         let edge_px = ((20 * 40 + 37) * 4) as usize;
-        assert_eq!(&sample.bitmap.data[edge_px..edge_px + 3], &[0xE6, 0x19, 0x19]);
-        assert!(sample.bitmap.data[edge_px + 3] > 200);
+        let edge = &sample.bitmap.data[edge_px..edge_px + 4];
+        assert!((0x80..0xA0).contains(&edge[0]) && edge[1] < 0x20 && edge[2] < 0x20 && edge[3] > 200, "{edge:?}");
     }
 
     #[test]
