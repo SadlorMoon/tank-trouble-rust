@@ -1,0 +1,7 @@
+{
+  "name": "NeonTank",
+  "author": "Antigravity",
+  "version": "4.0",
+  "color": "#00E5FF",
+  "command": ["./neon_tank.exe"]
+}
