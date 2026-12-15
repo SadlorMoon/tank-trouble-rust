@@ -2,8 +2,8 @@
 //!
 //! Provides:
 //! - [`LabelMode`] 3-state overhead label toggle (`FloatingTranslucent` / `CompactNameOnly` / `Hidden`)
-//! - Authoritative [`SimEvent::Kill`]-driven top-right sliding & fading Kill Feed (max 4 cards, `5000 ms`,
-//!   aligned strictly left of `right_rail_left_css - 10.0` so it never overlaps the 9-button rail)
+//! - Authoritative [`SimEvent::Kill`]-driven sliding & fading Kill Feed at the top middle of the maze
+//!   (max 4 cards, `5000 ms`), leaving the maze corners to the team chat ([`crate::chat_feed`])
 //! - Anti-obstruction overhead nameplates with explicit team prefix (`RenderSnapshot::team_of` only),
 //!   local human `★` marker, weapon/shield/El Toro badges, mini ammo pips, 2nd-line Chinese AI thoughts,
 //!   top-edge auto flip-down, deterministic overlap push-apart, and close-combat / projectile proximity auto-fade.
@@ -19,6 +19,7 @@ use crate::painter::{
     Affine2d, Painter, Rgba, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
     ARENA_HEIGHT, STAGE_WIDTH,
 };
+use crate::render::layout::CssRect;
 use crate::render::side_panels::carry_to_next_line;
 use crate::render::{arena_stage_view, TankColors};
 
@@ -28,8 +29,8 @@ pub const KILL_FEED_DURATION_MS: f64 = 5000.0;
 
 const KILL_FEED_SLIDE_IN_MS: f64 = 180.0;
 const KILL_FEED_FADE_OUT_MS: f64 = 650.0;
-/// How strongly a kill card shows while a live tank is under it (same as the team chat).
-const KILL_FEED_COVERED_ALPHA: f32 = 0.35;
+/// How strongly a kill card shows while the fighting is under it (same as the team chat).
+pub(crate) const KILL_FEED_COVERED_ALPHA: f32 = 0.35;
 const MAX_THOUGHT_CHARS: usize = 26;
 /// A thought is shown on an opaque tag for its first 3 s, then the tag turns
 /// see-through so it hides less of the maze.
@@ -543,38 +544,21 @@ impl SpectatorHud {
         painter.set_transform(Affine2d::IDENTITY);
     }
 
-    /// Draws up to 4 sliding & fading light-4399 kill-feed cards anchored strictly left of
-    /// `right_rail_left_css - 10.0` so they never collide with the right 9-button shortcut rail.
-    pub fn draw_kill_feed(
-        &self,
-        painter: &mut dyn Painter,
-        viewport: Viewport,
-        right_rail_left_css: f32,
-    ) {
-        self.draw_kill_feed_over(painter, viewport, right_rail_left_css, &[], MAX_KILL_FEED_ENTRIES);
-    }
-
-    /// The same feed drawn over the battle: a card turns faint while a live tank
-    /// (`tanks_css`, centres in CSS pixels) is under it, and at most `max_entries`
-    /// newest cards are shown, so a small screen keeps more of the maze clear.
+    /// Draws up to `max_entries` (at most 4) sliding and fading kill cards centred at the
+    /// top of `maze` (CSS pixels), newest on top. A card turns faint while a point in
+    /// `avoid` (tanks, bullets, shots; CSS pixels) is under or near it, and a small
+    /// screen passes a lower `max_entries` so more of the maze stays clear.
     pub fn draw_kill_feed_over(
         &self,
         painter: &mut dyn Painter,
         viewport: Viewport,
-        right_rail_left_css: f32,
-        tanks_css: &[(f32, f32)],
+        maze: CssRect,
+        avoid: &[(f32, f32)],
         max_entries: usize,
     ) {
         if self.kill_feed.is_empty() {
             return;
         }
-
-        let limit_right_css = if right_rail_left_css.is_finite() && right_rail_left_css > 24.0 {
-            (right_rail_left_css - 10.0).min(viewport.css_width - 10.0)
-        } else {
-            viewport.css_width - 10.0
-        }
-        .max(96.0);
 
         // Sized for a 1080p recording: names about 29 px there, scaling with the screen
         // height, never smaller than about 10.5 px on a phone.
@@ -585,13 +569,13 @@ impl SpectatorHud {
         let gap_y = 5.0 * ui_scale;
         let pad_x = 8.0 * ui_scale;
         let inner_gap = 5.5 * ui_scale;
-        let mut cursor_y = 10.0 * ui_scale;
+        let mut cursor_y = maze.y + (6.0 * ui_scale).max(5.0);
+        let centre_x = maze.x + maze.w * 0.5;
 
         painter.save();
         painter.set_transform(Affine2d::scale(viewport.dpr, viewport.dpr));
-        // Clip strictly at `limit_right_css` so even during the 180ms slide-in ease, no pixel
-        // ever crosses into `right_rail_left_css`!
-        painter.clip_rect(0.0, 0.0, limit_right_css + 0.5, viewport.css_height);
+        // Cards slide in from above; nothing is drawn outside the maze meanwhile.
+        painter.clip_rect(maze.x, maze.y, maze.w, maze.h);
 
         for entry in self.kill_feed.iter().rev().take(max_entries.min(MAX_KILL_FEED_ENTRIES)) {
             let remaining_ms = KILL_FEED_DURATION_MS - entry.elapsed_ms;
@@ -640,12 +624,12 @@ impl SpectatorHud {
                 )
             };
 
-            let slide_dx = (1.0 - ease_in) * 18.0 * ui_scale;
-            let card_x = (limit_right_css - card_w + slide_dx).max(8.0);
+            let card_x = (centre_x - card_w * 0.5).max(maze.x);
+            let card_y = cursor_y - (1.0 - ease_in) * 12.0 * ui_scale;
             let margin = 20.0 * ui_scale;
-            let covered = tanks_css.iter().any(|&(x, y)| {
+            let covered = avoid.iter().any(|&(x, y)| {
                 x > card_x - margin && x < card_x + card_w + margin
-                    && y > cursor_y - margin && y < cursor_y + card_h + margin
+                    && y > card_y - margin && y < card_y + card_h + margin
             });
             let alpha_factor = if covered { alpha_factor * KILL_FEED_COVERED_ALPHA } else { alpha_factor };
             let bg_alpha = (238.0 * alpha_factor).round().clamp(0.0, 245.0) as u8;
@@ -654,7 +638,7 @@ impl SpectatorHud {
 
             painter.fill_rounded_rect(
                 card_x,
-                cursor_y,
+                card_y,
                 card_w,
                 card_h,
                 4.5 * ui_scale,
@@ -662,7 +646,7 @@ impl SpectatorHud {
             );
             painter.stroke_rounded_rect(
                 card_x,
-                cursor_y,
+                card_y,
                 card_w,
                 card_h,
                 4.5 * ui_scale,
@@ -677,14 +661,14 @@ impl SpectatorHud {
             };
             painter.fill_rounded_rect(
                 card_x + 1.5 * ui_scale,
-                cursor_y + 2.5 * ui_scale,
+                card_y + 2.5 * ui_scale,
                 4.0 * ui_scale,
                 card_h - 5.0 * ui_scale,
                 2.0 * ui_scale,
                 Rgba::rgba(stripe_rgb, ink_alpha),
             );
 
-            let mid_y = cursor_y + card_h * 0.5;
+            let mid_y = card_y + card_h * 0.5;
             let mut x = card_x + pad_x + 3.0 * ui_scale;
 
             if entry.is_self {
@@ -1278,7 +1262,7 @@ fn draw_weapon_capsule(
     );
 }
 
-fn resolve_tank_name(
+pub(crate) fn resolve_tank_name(
     id: usize,
     tank_count: usize,
     player_names: &[String],
@@ -1293,7 +1277,7 @@ fn resolve_tank_name(
     format!("玩家 {}", id + 1)
 }
 
-fn darken_for_light_bg(rgb: u32) -> u32 {
+pub(crate) fn darken_for_light_bg(rgb: u32) -> u32 {
     let r = (((rgb >> 16) & 0xFF) as f32 * 0.78) as u32;
     let g = (((rgb >> 8) & 0xFF) as f32 * 0.78) as u32;
     let b = ((rgb & 0xFF) as f32 * 0.78) as u32;
@@ -1311,16 +1295,19 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::painter::{BitmapRgba, GradientStop, LayerKey, PathCmd, SpriteId};
     use crate::render::arena_origin;
     use tank_core::{Battle, BattleSettings, Cell, Maze, TankInput, TankPose};
 
+    /// Records rounded boxes and text (with where each text was drawn, CSS pixels as
+    /// passed in); text is 0.65 × size wide per character.
     #[derive(Default)]
-    struct RecordingPainter {
-        rounded_rects: Vec<(f32, f32, f32, f32, Rgba)>,
-        texts: Vec<String>,
+    pub(crate) struct RecordingPainter {
+        pub(crate) rounded_rects: Vec<(f32, f32, f32, f32, Rgba)>,
+        pub(crate) texts: Vec<String>,
+        pub(crate) text_at: Vec<(String, f32, f32, Rgba)>,
     }
 
     impl Painter for RecordingPainter {
@@ -1434,8 +1421,9 @@ mod tests {
         fn measure_text(&mut self, text: &str, size_px: f32, _weight_bold: bool) -> f32 {
             text.chars().count() as f32 * size_px * 0.65
         }
-        fn draw_text(&mut self, text: &str, _x: f32, _y: f32, _style: TextStyle) {
+        fn draw_text(&mut self, text: &str, x: f32, y: f32, style: TextStyle) {
             self.texts.push(text.to_string());
+            self.text_at.push((text.to_string(), x, y, style.color));
         }
     }
 
@@ -1489,15 +1477,16 @@ mod tests {
                 .map(|r| (r.0, r.1, r.2, r.3, r.4.a)).collect()
         };
 
+        let maze = CssRect::new(130.0, 6.0, 584.0, 378.0);
         let mut painter = RecordingPainter::default();
-        hud.draw_kill_feed_over(&mut painter, vp, 700.0, &[], 2);
+        hud.draw_kill_feed_over(&mut painter, vp, maze, &[], 2);
         let clear = cards(&painter);
         assert_eq!(clear.len(), 2, "a phone keeps the two newest cards");
         assert_eq!(clear[0].4, clear[1].4);
 
         let (x, y, w, h, _) = clear[0]; // a tank just above the top card
         let mut painter = RecordingPainter::default();
-        hud.draw_kill_feed_over(&mut painter, vp, 700.0, &[(x + w / 2.0, y - h / 2.0)], 2);
+        hud.draw_kill_feed_over(&mut painter, vp, maze, &[(x + w / 2.0, y - h / 2.0)], 2);
         let shaded = cards(&painter);
         assert!(shaded[0].4 < clear[0].4 / 2, "the card over a tank turns faint");
         assert_eq!(shaded[1].4, clear[1].4, "the other card stays as it was");
@@ -1550,20 +1539,19 @@ mod tests {
         assert_eq!(hud.kill_feed()[1].weapon_label, "自爆");
         assert_eq!(hud.kill_feed()[3].weapon_label, "蛮牛");
 
-        // Advance past slide-in (200ms) and verify cards stay strictly left of `right_rail_left_css - 10.0`.
+        // Past the slide-in, the cards sit centred at the top of the maze, inside it, so
+        // the corners stay free for the team chat.
         hud.advance_time_ms(200.0);
         let vp = Viewport::compute(1280.0, 720.0, 1.0, 2.0);
-        let rail_left = 1210.0_f32;
+        let maze = CssRect::new(110.0, 6.0, 1060.0, 708.0);
         let mut painter = RecordingPainter::default();
-        hud.draw_kill_feed(&mut painter, vp, rail_left);
-        assert!(!painter.rounded_rects.is_empty());
-        for &(x, _y, w, _h, _) in &painter.rounded_rects {
-            assert!(
-                x + w <= rail_left - 10.0 + 0.5,
-                "kill feed rect right edge {} exceeded rail limit {}",
-                x + w,
-                rail_left - 10.0
-            );
+        hud.draw_kill_feed_over(&mut painter, vp, maze, &[], MAX_KILL_FEED_ENTRIES);
+        let cards: Vec<_> = painter.rounded_rects.iter().filter(|r| (r.4.r, r.4.g, r.4.b) == (0xF9, 0xFA, 0xFC)).collect();
+        assert_eq!(cards.len(), MAX_KILL_FEED_ENTRIES);
+        for &&(x, y, w, _h, _) in &cards {
+            assert!((x + w * 0.5 - (maze.x + maze.w * 0.5)).abs() < 0.5, "centred: {x} + {w}");
+            assert!(y >= maze.y && x >= maze.x && x + w <= maze.right());
+            assert!(x > maze.x + maze.w * 0.3 && x + w < maze.right() - maze.w * 0.3, "clear of the corners");
         }
 
         // Advance past the 5000ms lifetime -> all entries expire cleanly.

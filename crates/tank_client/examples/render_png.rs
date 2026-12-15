@@ -1898,7 +1898,6 @@ where
         use_skin: pack.is_some(),
         max_bullets: 8,
         seat_extras: None,
-        team_chat: None,
         portraits: None,
         bullet_trails: false,
         replay: false,

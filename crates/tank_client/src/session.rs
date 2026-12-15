@@ -1089,7 +1089,6 @@ impl GameSession {
             use_skin: self.use_skin,
             max_bullets: self.setup.max_bullets,
             seat_extras: None,
-            team_chat: None,
             portraits: Some(&self.portraits),
             bullet_trails: self.bullet_trails,
             replay: false,
@@ -1138,12 +1137,11 @@ impl GameSession {
         &self,
         painter: &mut dyn Painter,
         viewport: Viewport,
-        right_rail_left_css: f32,
-        tanks_css: &[(f32, f32)],
+        maze: crate::render::layout::CssRect,
+        avoid: &[(f32, f32)],
         max_entries: usize,
     ) {
-        self.spectator_hud
-            .draw_kill_feed_over(painter, viewport, right_rail_left_css, tanks_css, max_entries);
+        self.spectator_hud.draw_kill_feed_over(painter, viewport, maze, avoid, max_entries);
     }
 
     fn resolve_slot_name(&self, id: usize) -> String {

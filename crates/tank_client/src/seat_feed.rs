@@ -1,5 +1,5 @@
 //! What the audience sees of each seat besides the battle itself: bot profile lines,
-//! team messages (in the team's chat box or on the seat's card), overhead thoughts and
+//! team messages (in the maze corners, see [`crate::chat_feed`]), overhead thoughts and
 //! live keys.
 //!
 //! Everything here is presentation only. The online room passes in exactly what the
@@ -13,10 +13,6 @@ use crate::painter::{Affine2d, Viewport};
 use crate::render::layout::CssRect;
 use crate::render::side_panels::SeatExtra;
 use crate::render::{arena_origin, arena_stage_view};
-
-/// A team message stays on its seat's card for 8 s (or until the seat says the next
-/// one). Teams with a chat box in their column show it there instead.
-pub const SAY_SHOW_TICKS: u64 = 200;
 
 /// One team message: the tick it was said on, the seat that said it, and the text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,29 +40,12 @@ pub fn byline(profile: &BotProfile) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-/// Builds the per-seat card extras. `messages` must be in the order they were said.
-pub fn seat_extras<'a>(
-    count: usize,
-    board: &DisplayBoard,
-    messages: impl IntoIterator<Item = Said<'a>>,
-    now_tick: u64,
-    keys: &[TankInput],
-) -> Vec<SeatExtra> {
-    let mut out: Vec<SeatExtra> = (0..count)
-        .map(|slot| SeatExtra {
-            byline: board.profile(slot).and_then(byline),
-            say: None,
-            keys: keys.get(slot).copied(),
-        })
-        .collect();
-    for m in messages {
-        if m.tick <= now_tick && now_tick - m.tick < SAY_SHOW_TICKS {
-            if let Some(seat) = out.get_mut(usize::from(m.slot)) {
-                seat.say = Some(m.text.to_owned());
-            }
-        }
-    }
-    out
+/// Builds the per-seat card extras: the bot's byline and, where the caller may show
+/// them, the keys held on the latest tick.
+pub fn seat_extras(count: usize, board: &DisplayBoard, keys: &[TankInput]) -> Vec<SeatExtra> {
+    (0..count)
+        .map(|slot| SeatExtra { byline: board.profile(slot).and_then(byline), keys: keys.get(slot).copied() })
+        .collect()
 }
 
 /// A replay's team messages and display changes, pulled out once so a frame does not
@@ -151,16 +130,16 @@ pub fn maze_css_rect(snapshot: &RenderSnapshot, viewport: Viewport) -> CssRect {
     CssRect::new(x0, y0, x1 - x0, y1 - y0)
 }
 
-/// Centres of the live tanks in viewport CSS pixels, for overlays that make way for them.
-pub fn live_tank_css(snapshot: &RenderSnapshot, viewport: Viewport) -> Vec<(f32, f32)> {
+/// Where the fighting is, in viewport CSS pixels: live tanks, bullets and other shots
+/// in flight. Overlays over the maze (kill feed, chat) turn see-through over these.
+pub fn battle_points_css(snapshot: &RenderSnapshot, viewport: Viewport) -> Vec<(f32, f32)> {
     let xf = css_xf(snapshot, viewport);
     let origin = arena_origin(snapshot);
-    snapshot
-        .tanks()
-        .iter()
-        .filter(|t| t.alive)
-        .map(|t| xf.apply((t.pose.position.x + origin.x) as f32, (t.pose.position.y + origin.y) as f32))
-        .collect()
+    let at = |p: tank_core::Point| xf.apply((p.x + origin.x) as f32, (p.y + origin.y) as f32);
+    let tanks = snapshot.tanks().iter().filter(|t| t.alive).map(|t| at(t.pose.position));
+    let bullets = snapshot.bullets().iter().map(|b| at(b.position));
+    let shots = snapshot.projectiles().iter().filter(|p| p.opacity > 0.0).map(|p| at(p.position));
+    tanks.chain(bullets).chain(shots).collect()
 }
 
 fn css_xf(snapshot: &RenderSnapshot, viewport: Viewport) -> Affine2d {
@@ -175,19 +154,13 @@ fn css_xf(snapshot: &RenderSnapshot, viewport: Viewport) -> Affine2d {
 mod tests {
     use super::*;
 
-    fn said(tick: u64, slot: u8, text: &str) -> Said<'_> {
-        Said { tick, slot, text }
-    }
-
     #[test]
-    fn card_keeps_only_the_latest_fresh_message_and_profile_line() {
+    fn card_extras_carry_the_profile_line_and_only_the_keys_given() {
         let mut board = DisplayBoard::default();
         board.register(1, BotProfile { name: "Foo".into(), author: "小明".into(), version: "v2".into(), color: String::new() });
-        let msgs = [said(10, 0, "旧的"), said(60, 0, "新的"), said(20, 1, "太早")];
         let keys = [TankInput { fire: true, ..TankInput::default() }];
-        let x = seat_extras(2, &board, msgs, 230, &keys);
-        assert_eq!(x[0].say.as_deref(), Some("新的"));
-        assert_eq!(x[1].say, None, "a message older than 8 s leaves the card");
+        let x = seat_extras(2, &board, &keys);
+        assert_eq!(x[0].byline, None);
         assert_eq!(x[1].byline.as_deref(), Some("作者 小明 · v2"));
         assert!(x[0].keys.is_some_and(|k| k.fire));
         assert_eq!(x[1].keys, None, "no keys unless the caller may show them");

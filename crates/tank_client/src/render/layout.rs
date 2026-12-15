@@ -59,36 +59,9 @@ pub struct SideLayout {
     pub empty: Vec<CssRect>,
 }
 
-/// A team's chat log drawn over the empty cells of its own column.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TeamChatBox {
-    pub team: u8,
-    pub right_side: bool,
-    pub rect: CssRect,
-}
-
 impl SideLayout {
     pub fn card(&self, slot: usize) -> Option<&SeatCard> {
         self.cards.iter().find(|c| c.slot == slot)
-    }
-
-    /// One box per column that holds a single team and has cells nobody sits in: the
-    /// box covers all of that column's empty cells, so it grows with the free space
-    /// (two cells in 2v2, one in 3v3, none in 4v4 or free-for-all).
-    pub fn team_chat_boxes(&self, snapshot: &RenderSnapshot) -> Vec<TeamChatBox> {
-        let mut out = Vec::new();
-        for (right_side, column) in [(false, self.left), (true, self.right)] {
-            let mut teams = self.cards.iter().filter(|c| c.right_side == right_side).map(|c| snapshot.tanks().get(c.slot).and_then(|t| snapshot.team_of(t.id)));
-            let Some(Some(team)) = teams.next() else { continue };
-            if teams.any(|t| t != Some(team)) {
-                continue;
-            }
-            let cells: Vec<CssRect> = self.empty.iter().copied().filter(|r| r.x >= column.x - 0.5 && r.right() <= column.right() + 0.5).collect();
-            let (Some(first), Some(last)) = (cells.first(), cells.last()) else { continue };
-            let rect = CssRect::new(first.x, first.y, first.w, last.bottom() - first.y);
-            out.push(TeamChatBox { team, right_side, rect });
-        }
-        out
     }
 }
 
@@ -307,36 +280,6 @@ mod tests {
         }
         assert!(side_layout(vp.classic(), &snap).is_none());
         assert!(side_layout(Viewport::compute(390.0, 844.0, 2.0, 2.0), &snap).is_none());
-    }
-
-    #[test]
-    fn a_team_alone_in_its_column_gets_its_empty_cells_as_a_chat_box() {
-        for (w, h) in [(1920.0, 1080.0), (844.0, 390.0)] {
-            let vp = Viewport::compute(w, h, 1.0, 1.0);
-            let snap = battle(4, Some(&[0, 0, 1, 1]));
-            let l = side_layout(vp, &snap).unwrap();
-            let boxes = l.team_chat_boxes(&snap);
-            assert_eq!(boxes.len(), 2, "2v2: one box per side");
-            for b in &boxes {
-                assert_eq!(b.right_side, b.team == 1);
-                let cells: Vec<_> = l.empty.iter().filter(|r| (r.x - b.rect.x).abs() < 0.5).collect();
-                assert_eq!(cells.len(), 2);
-                assert!((b.rect.y - cells[0].y).abs() < 0.01 && (b.rect.bottom() - cells[1].bottom()).abs() < 0.01, "covers both cells");
-            }
-            // 3v3: one cell each; 2v2v2: only the column holding one team.
-            let l6 = side_layout(vp, &battle(6, Some(&[0, 0, 0, 1, 1, 1]))).unwrap();
-            assert!(l6.team_chat_boxes(&battle(6, Some(&[0, 0, 0, 1, 1, 1]))).iter().all(|b| (b.rect.h - l6.empty[0].h).abs() < 0.01));
-            let three = battle(6, Some(&[0, 0, 1, 1, 2, 2]));
-            let l3 = side_layout(vp, &three).unwrap();
-            let b3 = l3.team_chat_boxes(&three);
-            assert_eq!(b3.len(), 1);
-            assert_eq!((b3[0].team, b3[0].right_side), (0, false));
-            // No box without teams or without empty cells.
-            let ffa = battle(4, None);
-            assert!(side_layout(vp, &ffa).unwrap().team_chat_boxes(&ffa).is_empty());
-            let full = battle(8, Some(&[0, 1, 0, 1, 0, 1, 0, 1]));
-            assert!(side_layout(vp, &full).unwrap().team_chat_boxes(&full).is_empty());
-        }
     }
 
     #[test]

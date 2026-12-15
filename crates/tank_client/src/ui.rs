@@ -24,7 +24,6 @@ use crate::painter::{
     Affine2d, Painter, Rgba, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
     ARENA_HEIGHT, STAGE_WIDTH,
 };
-use crate::render::side_panels::TeamChat;
 use crate::render::{arena_origin, arena_stage_view, RenderOptions, SceneRenderer, TankColors};
 use crate::replay_player::{ReplayBarAction, ReplayPlayer};
 use crate::seat_feed::{self, Said};
@@ -940,8 +939,6 @@ impl ClientApp {
             .collect()
     }
 
-    /// Whose chat box the online view may show: every team for a spectator, only the
-    /// player's own team otherwise.
     /// Nothing on screen answers the joystick: a replay, or watching an online match as a
     /// spectator. The touch controls hide then.
     fn no_tank_to_drive(&self) -> bool {
@@ -949,6 +946,8 @@ impl ClientApp {
             || (self.net_client.state() == NetConnState::InMatch && self.net_client.role() == SeatRole::Spectator)
     }
 
+    /// Whose team lines the online view may show: every team for a spectator, only the
+    /// player's own team otherwise.
     fn online_chat_team(&self, snapshot: &RenderSnapshot) -> Option<u8> {
         if self.net_client.role() == SeatRole::Spectator {
             return None;
@@ -960,6 +959,39 @@ impl ClientApp {
                 .and_then(|t| snapshot.team_of(t.id))
                 .unwrap_or(u8::MAX),
         )
+    }
+
+    /// Team lines of an online match in the maze corners.
+    fn draw_online_chat(&self, painter: &mut dyn Painter, viewport: Viewport, avoid: &[(f32, f32)]) {
+        let Some(snapshot) = self.net_client.snapshot() else { return };
+        let said = Self::online_said(&self.net_client);
+        let names = self.net_client.seat_names();
+        let feed = crate::chat_feed::ChatFeed {
+            said: &said,
+            now_tick: self.net_client.current_tick(),
+            only_team: self.online_chat_team(snapshot),
+            names,
+            laika_1v1: self.net_client.is_laika_1v1(),
+        };
+        let layout = crate::render::layout::side_layout(viewport, snapshot);
+        crate::chat_feed::draw_chat_feed(painter, viewport, snapshot, layout.as_ref(), &feed, avoid);
+    }
+
+    /// A replay's recorded team lines in the maze corners, every team's.
+    fn draw_replay_chat(&self, painter: &mut dyn Painter, viewport: Viewport, avoid: &[(f32, f32)]) {
+        let Some(rp) = self.replay_player.as_ref() else { return };
+        let snapshot = rp.snapshot();
+        let said: Vec<Said<'_>> = self.replay_feed.said().collect();
+        let names = rp.player_names();
+        let feed = crate::chat_feed::ChatFeed {
+            said: &said,
+            now_tick: u64::from(rp.current_tick()),
+            only_team: None,
+            names,
+            laika_1v1: replay_is_laika_1v1(rp),
+        };
+        let layout = crate::render::layout::side_layout(viewport, snapshot);
+        crate::chat_feed::draw_chat_feed(painter, viewport, snapshot, layout.as_ref(), &feed, avoid);
     }
 
     /// The viewport a frame is laid out in: the on-screen touch controls push the side
@@ -2340,20 +2372,14 @@ impl ClientApp {
         self.refresh_hover();
 
         let menu_button = self.menu_button_geom(viewport);
-        // With player columns the kill feed sits over the maze's top-right corner, so it
-        // makes way for tanks there and keeps only the two newest cards on a phone.
-        let (feed_right, feed_avoid, feed_max) =
-            if crate::render::layout::side_layout(viewport, self.active_snapshot()).is_some() {
-                let snapshot = self.active_snapshot();
-                let small = seat_feed::maze_css_rect(snapshot, viewport).h < 500.0;
-                (
-                    crate::render::arena_css_edges(snapshot, viewport).0 + 10.0,
-                    seat_feed::live_tank_css(snapshot, viewport),
-                    if small { 2 } else { crate::spectator_hud::MAX_KILL_FEED_ENTRIES },
-                )
-            } else {
-                (menu_button.rect.x - 8.0, Vec::new(), crate::spectator_hud::MAX_KILL_FEED_ENTRIES)
-            };
+        // The kill feed sits at the top middle of the maze and the team chat in its
+        // corners; both turn faint over the fighting. A phone keeps two kill cards.
+        let (feed_maze, feed_avoid, feed_max) = {
+            let snapshot = self.active_snapshot();
+            let maze = seat_feed::maze_css_rect(snapshot, viewport);
+            let max = if maze.h < 500.0 { 2 } else { crate::spectator_hud::MAX_KILL_FEED_ENTRIES };
+            (maze, seat_feed::battle_points_css(snapshot, viewport), max)
+        };
         let counts = if self.replay_player.is_some() {
             self.render_replay_world(painter, viewport)
         } else if self.net_client.state() == NetConnState::InMatch {
@@ -2365,20 +2391,22 @@ impl ClientApp {
 
         if !self.menu_open {
             if self.replay_player.is_some() {
+                self.draw_replay_chat(painter, viewport, &feed_avoid);
                 self.replay_hud
-                    .draw_kill_feed_over(painter, viewport, feed_right, &feed_avoid, feed_max);
+                    .draw_kill_feed_over(painter, viewport, feed_maze, &feed_avoid, feed_max);
                 if let Some(ref rp) = self.replay_player {
                     rp.draw_replay_bar(painter, viewport);
                 }
             } else if self.net_client.state() == NetConnState::InMatch {
                 self.draw_online_spawn_locator_tags(painter, viewport);
+                self.draw_online_chat(painter, viewport, &feed_avoid);
                 self.online_hud
-                    .draw_kill_feed_over(painter, viewport, feed_right, &feed_avoid, feed_max);
+                    .draw_kill_feed_over(painter, viewport, feed_maze, &feed_avoid, feed_max);
                 self.draw_online_top_status_bar(painter, viewport);
             } else {
                 self.draw_spawn_locator_tags(painter, viewport);
                 self.session
-                    .draw_kill_feed(painter, viewport, feed_right, &feed_avoid, feed_max);
+                    .draw_kill_feed(painter, viewport, feed_maze, &feed_avoid, feed_max);
                 if matches!(
                     self.net_client.state(),
                     NetConnState::Connecting | NetConnState::InLobby
@@ -3159,11 +3187,9 @@ impl ClientApp {
         let max_bullets = usize::from(self.net_client.room_config().max_bullets.clamp(1, 10));
         let laika_1v1 = self.net_client.is_laika_1v1();
         let now_tick = self.net_client.current_tick();
-        let said = Self::online_said(&self.net_client);
-        let only_team = self.online_chat_team(frame.snapshot);
         let seat_count = frame.snapshot.tanks().len();
         let display = self.net_client.display();
-        let extras = seat_feed::seat_extras(seat_count, display, said.iter().copied(), now_tick, self.net_client.spectator_inputs());
+        let extras = seat_feed::seat_extras(seat_count, display, self.net_client.spectator_inputs());
         for slot in 0..seat_count {
             self.online_hud.set_thought(slot, display.thought(slot, now_tick).map(str::to_owned));
         }
@@ -3176,7 +3202,6 @@ impl ClientApp {
             use_skin: self.session.use_skin(),
             max_bullets,
             seat_extras: Some(&extras),
-            team_chat: Some(TeamChat { said: &said, now_tick, only_team, hide_silent: false }),
             portraits: Some(self.portraits.online_sprites()),
             bullet_trails: self.session.bullet_trails(),
             replay: false,
@@ -3315,11 +3340,9 @@ impl ClientApp {
         let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let max_bullets = usize::from(rp.replay().max_bullets.clamp(1, 10));
         let replay_laika_1v1 = replay_is_laika_1v1(rp);
-        let now_tick = u64::from(rp.current_tick());
         let seat_count = frame.snapshot.tanks().len();
         let keys = rp.recorded_inputs_at_current_tick();
-        let extras = seat_feed::seat_extras(seat_count, self.replay_feed.board(), self.replay_feed.said(), now_tick, &keys);
-        let said: Vec<Said<'_>> = self.replay_feed.said().collect();
+        let extras = seat_feed::seat_extras(seat_count, self.replay_feed.board(), &keys);
         let opts = RenderOptions {
             player_names: &name_refs,
             show_nameplates: false,
@@ -3329,8 +3352,6 @@ impl ClientApp {
             use_skin: self.session.use_skin(),
             max_bullets,
             seat_extras: Some(&extras),
-            // A replay shows every team's box, except for teams that never speak in it.
-            team_chat: Some(TeamChat { said: &said, now_tick, only_team: None, hide_silent: true }),
             portraits: Some(self.portraits.replay_sprites()),
             bullet_trails: self.session.bullet_trails(),
             replay: true,
@@ -5234,7 +5255,7 @@ mod tests {
     }
 
     #[test]
-    fn spectators_read_each_teams_chat_in_its_own_column() {
+    fn spectators_read_each_teams_chat_in_its_own_corner() {
         let vp = Viewport::compute(1920.0, 1080.0, 1.0, 1.0);
         let mut app = ClientApp::new(4399, None);
         app.net_client = crate::net_client::tests::spectator_of_2v2_with_chat();
@@ -5242,14 +5263,14 @@ mod tests {
         let texts = |app: &ClientApp| ClientApp::online_said(&app.net_client).iter().map(|m| m.text.to_owned()).collect::<Vec<_>>();
         assert_eq!(texts(&app), ["红队进攻", "蓝队防守"]);
         let snapshot = app.net_client.battle().expect("in match").snapshot();
-        assert_eq!(app.online_chat_team(&snapshot), None, "a spectator sees every team's box");
+        assert_eq!(app.online_chat_team(&snapshot), None, "a spectator sees every team's lines");
         let mut painter = TestPainter::new(1920, 1080);
         let _ = app.render_frame(&mut painter, vp, Some(16.0));
         // Wrapped lines are drawn piece by piece, so look in all the text joined up.
         let all = painter.texts.concat();
         let seen = |s: &str| all.matches(s).count();
-        assert_eq!((seen("红队队聊"), seen("蓝队队聊")), (1, 1), "{all}");
-        assert_eq!((seen("红队进攻"), seen("蓝队防守")), (1, 1), "each line once, in its box: {all}");
+        assert_eq!(seen("队聊"), 0, "no chat boxes in the side cells: {all}");
+        assert_eq!((seen("红队进攻"), seen("蓝队防守")), (1, 1), "each line once, over the maze: {all}");
     }
 
     #[test]

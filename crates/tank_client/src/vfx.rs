@@ -3972,7 +3972,6 @@ mod tests {
                 use_skin: false,
                 max_bullets: 8,
                 seat_extras: None,
-                team_chat: None,
                 portraits: None,
                 bullet_trails: false,
                 replay: false,

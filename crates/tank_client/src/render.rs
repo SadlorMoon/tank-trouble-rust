@@ -240,12 +240,9 @@ pub struct RenderOptions<'a> {
     pub laika_1v1_appearance: bool,
     pub use_skin: bool,
     pub max_bullets: usize,
-    /// What the side cards show besides the battle state: bot profile, latest team
-    /// message and live keys. `None` outside the side layout or when nothing is known.
+    /// What the side cards show besides the battle state: bot profile and live keys.
+    /// `None` outside the side layout or when nothing is known.
     pub seat_extras: Option<&'a [side_panels::SeatExtra]>,
-    /// Team messages for the chat boxes in a team's empty side cells. `None` where the
-    /// screen has no team chat (local games, demos).
-    pub team_chat: Option<side_panels::TeamChat<'a>>,
     /// Pictures the players picked for their side cards, by seat. A seat without one
     /// shows its tank (or Laika) as before.
     pub portraits: Option<&'a [Option<crate::portraits::PortraitPicture>]>,
@@ -266,7 +263,6 @@ impl Default for RenderOptions<'static> {
             use_skin: true,
             max_bullets: 5,
             seat_extras: None,
-            team_chat: None,
             portraits: None,
             bullet_trails: false,
             replay: false,
@@ -1592,67 +1588,6 @@ mod tests {
         fn draw_text(&mut self, text: &str, _x: f32, _y: f32, _style: TextStyle) {
             self.text_draws.push(text.to_owned());
         }
-    }
-
-    #[test]
-    fn team_chat_boxes_follow_who_may_read_them() {
-        use crate::render::side_panels::TeamChat;
-        use crate::seat_feed::{seat_extras, Said};
-        let vp = Viewport::compute(1920.0, 1080.0, 1.0, 1.0);
-        let mut b = Battle::new_random_round(4, BattleSettings::default(), None, 2026).unwrap();
-        b.set_custom_teams(&[0, 0, 1, 1]).unwrap();
-        let snap = b.snapshot();
-        let layout = layout::side_layout(vp, &snap).unwrap();
-        let said = [Said { tick: 5, slot: 0, text: "红一说" }, Said { tick: 6, slot: 2, text: "蓝一说" }];
-        let board = tank_core::DisplayBoard::default();
-        let draw = |snap: &RenderSnapshot, chat: Option<(Option<u8>, bool, &[Said<'_>])>| -> Vec<String> {
-            let layout = layout::side_layout(vp, snap).unwrap();
-            let shown = chat.map_or(&said[..], |c| c.2);
-            let extras = seat_extras(snap.tanks().len(), &board, shown.iter().copied(), 10, &[]);
-            let opts = RenderOptions {
-                seat_extras: Some(&extras),
-                team_chat: chat.map(|(only_team, hide_silent, said)| TeamChat { said, now_tick: 10, only_team, hide_silent }),
-                ..RenderOptions::default()
-            };
-            let mut p = MockPainter::new(1920, 1080);
-            side_panels::draw_side_panels(&mut p, vp, &layout, (0.0, 0.0), 0, snap, &opts, None);
-            p.text_draws
-        };
-        let count = |texts: &[String], s: &str| texts.iter().filter(|t| t.contains(s)).count();
-        assert_eq!(layout.team_chat_boxes(&snap).len(), 2);
-
-        // A spectator: both boxes, each line once (no card bubble on top).
-        let all = draw(&snap, Some((None, false, &said)));
-        assert_eq!((count(&all, "红队队聊"), count(&all, "蓝队队聊")), (1, 1), "{all:?}");
-        assert_eq!((count(&all, "红一说"), count(&all, "蓝一说")), (1, 1), "{all:?}");
-        // A red player only ever gets red lines, and only the red box is drawn.
-        let red = draw(&snap, Some((Some(0), false, &said[..1])));
-        assert_eq!((count(&red, "红队队聊"), count(&red, "蓝队队聊"), count(&red, "红一说")), (1, 0, 1), "{red:?}");
-        // A replay recorded by a red player: blue never speaks, so blue gets no box.
-        let replay = draw(&snap, Some((None, true, &said[..1])));
-        assert_eq!(count(&replay, "蓝队队聊"), 0);
-        // A box with nothing said yet says so.
-        let quiet = draw(&snap, Some((None, false, &[])));
-        assert_eq!(count(&quiet, "还没有人说话"), 2);
-        // Without a box (free-for-all) the line stays on the card.
-        let ffa = Battle::new_random_round(4, BattleSettings::default(), None, 2026).unwrap().snapshot();
-        let bubbles = draw(&ffa, Some((None, false, &said)));
-        assert_eq!((count(&bubbles, "队聊"), count(&bubbles, "红一说")), (0, 1), "{bubbles:?}");
-        // Local games pass no team chat: plain grey cells, nothing else.
-        assert_eq!(count(&draw(&snap, None), "队聊"), 0);
-    }
-
-    #[test]
-    fn a_name_with_no_room_after_it_gets_its_own_line_in_the_chat_box() {
-        // A 146 px column at 1080p: "Laika1：" leaves no room for text on its line,
-        // so the name stands alone, whole, and the message goes below it.
-        let mut p = MockPainter::new(400, 400);
-        let msgs = [("Laika1".to_owned(), "冲！")];
-        let rect = layout::CssRect::new(0.0, 0.0, 146.0, 240.0);
-        side_panels::draw_chat_box_face(&mut p, rect, false, 1.0, false, 0xFF0000, "红", &msgs, false);
-        assert!(p.text_draws.iter().any(|t| t == "Laika1"), "{:?}", p.text_draws);
-        assert!(p.text_draws.iter().any(|t| t == "冲！"), "{:?}", p.text_draws);
-        assert!(!p.text_draws.iter().any(|t| t.contains('…')), "{:?}", p.text_draws);
     }
 
     #[test]

@@ -9,6 +9,7 @@ pub mod assets;
 pub mod audio;
 pub mod bullet_trails;
 pub mod busy_scene;
+pub mod chat_feed;
 pub mod input;
 pub mod interpolate;
 pub mod mouse;
