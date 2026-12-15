@@ -848,7 +848,7 @@ pub fn build_tick_observation_with_team_msgs(
                 locked: p.homing_active,
                 target: p.homing_target,
                 armed,
-                ticks_left: raw_proj_ticks.get(idx).copied(),
+                ticks_left: raw_proj_ticks.get(idx).copied().flatten(),
             }
         })
         .collect();

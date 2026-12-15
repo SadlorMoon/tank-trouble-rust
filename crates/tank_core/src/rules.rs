@@ -32,7 +32,7 @@ use crate::tank::{
     TANK_SCALE_FACTOR, TURN_SPEED_DEG,
 };
 
-pub const RULES_VERSION: &str = "pure-4399-v4.0-r1";
+pub const RULES_VERSION: &str = "pure-4399-v4.0-r2";
 pub const TICK_HZ: u32 = 25;
 
 /// 导出机器可读 JSON 规则表（所有数值直接来自 `tank_core` 编译期常量）。
@@ -84,7 +84,8 @@ pub fn rules_json() -> String {
             "\"frag\":{{",
             "\"speed_units\":{f_speed},\"lifetime_ticks\":{f_life},\"substeps\":{f_sub},",
             "\"deadly_delay_ticks\":{f_deadly},\"fragments\":{f_frags},",
-            "\"manual_detonate_on_fire_rising_edge\":true",
+            "\"manual_detonate_on_fire_rising_edge\":true,\"detonates_on_owner_death_tank_hit_or_expiry\":true,",
+            "\"fragments_have_no_lifetime\":true,\"fragment_fade_ticks_after_wall\":{frag_fade}",
             "}},",
             "\"gatling\":{{",
             "\"warmup_ticks\":{g_warm},\"bullets\":{g_cnt},\"fire_interval_ticks\":{g_int},",
@@ -94,34 +95,38 @@ pub fn rules_json() -> String {
             "\"homing\":{{",
             "\"speed_units\":{h_speed},\"lifetime_ticks\":{h_life},\"substeps\":{h_sub},",
             "\"startup_ticks\":{h_start},\"deadly_delay_ticks\":{h_deadly},",
-            "\"acceleration_units\":{h_accel},\"tracks_nearest_tank_including_owner\":true",
+            "\"acceleration_units\":{h_accel},\"tracks_nearest_tank_including_owner\":true,",
+            "\"nearest_by_maze_path\":true",
             "}},",
             "\"remote\":{{",
             "\"speed_units\":{r_speed},\"turn_deg_per_tick\":{r_turn},\"lifetime_ticks\":{r_life},",
             "\"substeps\":{r_sub},\"deadly_delay_ticks\":{r_deadly},",
             "\"signal_diameter_units\":{r_sig},\"locks_tank_movement\":true,",
-            "\"cancel_on_fire\":false",
+            "\"cancel_on_fire\":false,\"keeps_flying_after_owner_dies\":true",
             "}},",
             "\"death_ray\":{{",
             "\"warmup_ticks\":{dr_warm},\"active_ticks\":{dr_life},",
-            "\"min_radius_units\":{dr_min_r},\"pierces_shield\":true,\"locks_tank_movement\":true",
+            "\"min_radius_units\":{dr_min_r},\"pierces_shield\":true,\"locks_tank_movement\":true,",
+            "\"passes_inner_walls\":true,\"curves_toward_nearest_tank_ahead\":true",
             "}},",
             "\"mine\":{{",
             "\"count\":{m_cnt},\"speed_units\":{m_speed},\"substeps\":{m_sub},",
             "\"deadly_delay_ticks\":{m_deadly},\"detonate_delay_ticks\":{m_det},",
-            "\"fragments\":{m_frags},\"cloaks_after_settling\":true",
+            "\"fragments\":{m_frags},\"cloaks_after_settling\":true,",
+            "\"probe_points\":13,\"probe_ring_radius_units\":{m_ring},",
+            "\"arms_while_any_tank_hull_covers_a_probe\":true,\"detonates_after_tanks_leave\":true",
             "}}",
             "}},",
             "\"equipment\":{{",
             "\"shield\":{{",
             "\"diameter_units\":{sh_size},\"max_impacts\":{sh_imp},",
-            "\"blocks_bullets_and_projectiles\":true,\"pierced_by_laser_and_death_ray\":true,",
+            "\"turns_normal_bullets_only\":true,\"pierced_by_laser_and_death_ray\":true,",
             "\"ignores_walls_on_contact_circle\":true",
             "}},",
             "\"el_toro\":{{",
             "\"charge_ticks\":{et_charge},\"run_ticks\":{et_run},\"speed_units\":{et_speed},",
             "\"max_impacts\":{et_imp},\"requires_bullet_weapon\":true,",
-            "\"deflects_projectiles_with_front_horns\":true",
+            "\"front_horns_turn_normal_bullets_only\":true",
             "}}",
             "}},",
             "\"crates\":{{",
@@ -152,6 +157,9 @@ pub fn rules_json() -> String {
             "\"Shield contact uses a circle around the tank center without wall occlusion, so bullets across a thin wall within shield radius can trigger a shield impact.\",",
             "\"Remote missile locks the launching tank until the missile hits a tank or expires; pressing fire does NOT cancel it.\",",
             "\"Laser aimer reflects across multiple walls up to aimer_length_units; laser and death_ray pierce Shield.\",",
+            "\"A laser travels speed_units x lifetime_ticks (560 units at most), far past the 200-unit aimer; a new laser draws no path on its fire tick and starts on the next.\",",
+            "\"Shield and El Toro horns turn normal bullets only. Frag, fragments, gatling, homing, remote, mine, laser and death_ray all reach a shielded tank.\",",
+            "\"Every special round except the death ray can hit its own tank once its deadly delay is over; a normal bullet spares its owner only on its first movement tick. A death ray never hits its owner and vanishes if the owner dies.\",",
             "\"Holding fire continuously with normal bullets automatically fires again as soon as a bullet slot opens (rising edge still required for specials and El Toro).\"",
             "]",
             "}}"
@@ -216,6 +224,8 @@ pub fn rules_json() -> String {
         m_deadly = MINEDEADLY,
         m_det = MINEDETONATETIME,
         m_frags = MINEFRAGMENTS,
+        m_ring = crate::special::MINE_PROBE_RADIUS,
+        frag_fade = crate::special::FRAGMENT_FADE_TICKS,
         sh_size = SHIELDSIZE,
         sh_imp = SHIELD_MAX_IMPACTS,
         et_charge = ELTOROCHARGETIME,
@@ -253,7 +263,7 @@ mod tests {
     fn rules_json_contains_authoritative_constants() {
         let json = rules_json();
         assert!(json.starts_with('{') && json.ends_with('}'));
-        assert!(json.contains("\"rules_version\":\"pure-4399-v4.0-r1\""));
+        assert!(json.contains("\"rules_version\":\"pure-4399-v4.0-r2\""));
         assert!(json.contains("\"mouse_allowed_for_bots\":false"));
         assert!(json.contains("\"reaction_delay_ticks\":0"));
         assert!(json.contains("\"cancel_on_fire\":false"));

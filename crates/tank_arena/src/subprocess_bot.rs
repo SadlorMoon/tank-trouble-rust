@@ -255,6 +255,14 @@ struct Reply {
     bytes: Vec<u8>,
 }
 
+/// One of the first timeouts, and when its reply did come in after all.
+struct LateReply {
+    round: u64,
+    tick: u64,
+    start: Instant,
+    reply_ms: Option<f64>,
+}
+
 enum Request {
     Step(String),
     End(String, SyncSender<()>),
@@ -273,6 +281,31 @@ fn receive_before(rx: &Receiver<Reply>, deadline: Instant, now: Instant)
 
 pub const END_WINDOW: Duration = Duration::from_millis(500);
 
+/// Most bytes of one bot's stderr kept per game.
+pub const STDERR_LIMIT: usize = 1 << 20;
+
+fn keep_stderr(mut stderr: std::process::ChildStderr, mut log: std::fs::File) {
+    let mut buf = [0u8; 8192];
+    let mut kept = 0usize;
+    loop {
+        let n = match stderr.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        if kept < STDERR_LIMIT {
+            let take = n.min(STDERR_LIMIT - kept);
+            if log.write_all(&buf[..take]).is_err() {
+                kept = STDERR_LIMIT;
+                continue;
+            }
+            kept += take;
+            if kept == STDERR_LIMIT {
+                let _ = log.write_all(b"\n[stderr cut here: over 1 MiB]\n");
+            }
+        }
+    }
+}
+
 /// Non-blocking JSON-Lines subprocess bot wrapper with timeout enforcement and telemetry stats.
 pub struct SubprocessBot {
     command: String,
@@ -285,6 +318,7 @@ pub struct SubprocessBot {
     last_received_at: Option<Instant>,
     timeout: Duration,
     timeouts: Faults,
+    late_replies: Vec<LateReply>,
     total_ticks: u64,
     total_latency_us: u64,
     max_latency_us: u64,
@@ -297,6 +331,17 @@ impl SubprocessBot {
         Self::spawn_in(command,timeout,None)
     }
     pub fn spawn_in(command:&str,timeout:Duration,dir:Option<&std::path::Path>)->Result<Self,String>{
+        Self::spawn_logged(command, timeout, dir, None)
+    }
+
+    /// Like `spawn_in`; with `stderr_file`, what the bot writes to stderr is kept there
+    /// (at most `STDERR_LIMIT` bytes; the rest is read and dropped so the bot never blocks).
+    pub fn spawn_logged(
+        command: &str,
+        timeout: Duration,
+        dir: Option<&std::path::Path>,
+        stderr_file: Option<&std::path::Path>,
+    ) -> Result<Self, String> {
         let args = split_command_args(command);
         let Some((program, rest)) = args.split_first() else {
             return Err("bot command is empty".to_string());
@@ -324,12 +369,21 @@ impl SubprocessBot {
             .env("PYTHONIOENCODING", "utf-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(if stderr_file.is_some() { Stdio::piped() } else { Stdio::null() });
         configure_hidden_window(&mut cmd);
+        let log = stderr_file
+            .map(|path| {
+                std::fs::File::create(path)
+                    .map_err(|e| format!("cannot create bot stderr file {}: {e}", path.display()))
+            })
+            .transpose()?;
 
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn `{command}` (via `{resolved_program}`): {e}"))?;
+        if let (Some(log), Some(stderr)) = (log, child.stderr.take()) {
+            thread::spawn(move || keep_stderr(stderr, log));
+        }
 
         let stdin = child
             .stdin
@@ -387,6 +441,7 @@ impl SubprocessBot {
             max_processed_us: 0,
             timeout,
             timeouts: Faults::default(),
+            late_replies: Vec::new(),
             total_ticks: 0,
             total_latency_us: 0,
             max_latency_us: 0,
@@ -456,6 +511,11 @@ impl SubprocessBot {
 
     pub fn first_invalid_reply_ticks(&self) -> &[[u64; 2]] { &self.invalid_replies.first }
     pub fn first_timeout_ticks(&self) -> &[[u64; 2]] { &self.timeouts.first }
+    /// For each of `first_timeout_ticks`: how many ms after that tick was sent its reply
+    /// came in anyway, or `None` if it never came before the bot's next answer.
+    pub fn first_timeout_reply_ms(&self) -> Vec<Option<f64>> {
+        self.late_replies.iter().map(|late| late.reply_ms).collect()
+    }
 
     /// Sends one `TickObservation` JSON line and waits up to `timeout` for a `BotAction` reply.
     pub fn step(&mut self, obs: &TickObservation) -> TankInput {
@@ -478,21 +538,24 @@ impl SubprocessBot {
     pub fn step_outcome_since(&mut self, obs: &TickObservation, start: Instant) -> SubprocessStepOutcome {
         self.last_received_at = None;
         if !self.alive { return self.failed(obs); }
-        for _ in 0..4 { if self.rx.try_recv().is_err() { break; } }
+        for _ in 0..4 {
+            let Ok(line) = self.rx.try_recv() else { break };
+            self.note_late(&line);
+        }
         let deadline = start + self.timeout;
         self.total_ticks = self.total_ticks.saturating_add(1);
-        if Instant::now() > deadline { return self.timeout_outcome(obs); }
+        if Instant::now() > deadline { return self.timeout_outcome(obs, start); }
         let Ok(payload) = serde_json::to_string(obs) else { return self.failed(obs) };
         let Some(writer) = &self.writer else { return self.failed(obs) };
         match writer.try_send(Request::Step(payload)) {
             Ok(()) => (),
             Err(TrySendError::Disconnected(_)) => return self.failed(obs),
-            Err(TrySendError::Full(_)) => return self.timeout_outcome(obs),
+            Err(TrySendError::Full(_)) => return self.timeout_outcome(obs, start),
         }
         loop {
             match receive_before(&self.rx, deadline, Instant::now()) {
                 Ok(line) => {
-                    if line.received < start { continue; }
+                    if line.received < start { self.note_late(&line); continue; }
                     let parsed = serde_json::from_slice::<BotAction>(&line.bytes);
                     let elapsed_us = line.received.duration_since(start).as_micros() as u64;
                     match parsed {
@@ -500,6 +563,7 @@ impl SubprocessBot {
                             if let Some(reply_round) = action.round {
                                 if reply_round != obs.round {
                                     // Stale reply from a previous round (whose tick number may exceed obs.tick).
+                                    self.note_late(&line);
                                     continue;
                                 }
                             }
@@ -507,6 +571,7 @@ impl SubprocessBot {
                                 if reply_tick != obs.tick {
                                     // Explicit mismatched tick echo (including late previous-round replies with
                                     // tick > obs.tick from bots that omit `round`): discard and keep waiting.
+                                    self.note_late(&line);
                                     continue;
                                 }
                             }
@@ -535,7 +600,7 @@ impl SubprocessBot {
                         }
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => return self.timeout_outcome(obs),
+                Err(RecvTimeoutError::Timeout) => return self.timeout_outcome(obs, start),
                 Err(RecvTimeoutError::Disconnected) => {
                     return self.failed(obs);
                 }
@@ -543,12 +608,31 @@ impl SubprocessBot {
         }
     }
 
-    fn timeout_outcome(&mut self, obs: &TickObservation) -> SubprocessStepOutcome {
+    fn timeout_outcome(&mut self, obs: &TickObservation, start: Instant) -> SubprocessStepOutcome {
         self.timeouts.record(obs.round, obs.tick);
+        if self.late_replies.len() < FAULT_SAMPLE_LIMIT {
+            self.late_replies.push(LateReply { round: obs.round, tick: obs.tick, start, reply_ms: None });
+        }
         let cost = self.timeout.as_micros() as u64;
         self.total_latency_us = self.total_latency_us.saturating_add(cost);
         self.max_latency_us = self.max_latency_us.max(cost);
         SubprocessStepOutcome { timed_out: true, ..Default::default() }
+    }
+
+    /// A reply that came too late: if it answers one of the recorded timeouts, note when.
+    /// A reply that names its tick goes to that tick; one that does not, to the oldest open one.
+    fn note_late(&mut self, line: &Reply) {
+        if self.late_replies.iter().all(|late| late.reply_ms.is_some()) { return; }
+        let tag = serde_json::from_slice::<BotAction>(&line.bytes).ok().map(|a| (a.round, a.tick));
+        let open = |late: &&mut LateReply| late.reply_ms.is_none() && line.received >= late.start;
+        let found = match tag {
+            Some((round, Some(tick))) => self.late_replies.iter_mut().filter(open)
+                .find(|late| late.tick == tick && round.is_none_or(|r| r == late.round)),
+            _ => self.late_replies.iter_mut().find(|late| open(late)),
+        };
+        if let Some(late) = found {
+            late.reply_ms = Some(line.received.duration_since(late.start).as_micros() as f64 / 1000.0);
+        }
     }
 
     pub fn last_received_at(&self) -> Option<Instant> { self.last_received_at }

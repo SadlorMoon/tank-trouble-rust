@@ -8,7 +8,8 @@ pub const MINENUMBER: u32 = 3;
 pub const MINEDEADLY: u32 = 20;
 pub const MINEDETONATETIME: u32 = 6;
 pub const MINEFRAGMENTS: usize = 40;
-const MINE_PROBE_RADIUS: f64 = 25.0 * 0.25;
+/// Radius of the ring of 13 probe points, in units of `scale / 50`.
+pub const MINE_PROBE_RADIUS: f64 = 25.0 * 0.25;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MineSnapshot {

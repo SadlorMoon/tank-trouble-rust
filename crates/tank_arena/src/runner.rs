@@ -138,6 +138,8 @@ pub struct ArenaConfig {
     pub spawn_crate_at_start: bool,
     pub replay_path: Option<PathBuf>,
     pub telemetry_path: Option<PathBuf>,
+    /// Folder for each command bot's stderr, as `seat<N>_stderr.txt` (seats from 0).
+    pub bot_stderr_dir: Option<PathBuf>,
 }
 
 impl Default for ArenaConfig {
@@ -170,6 +172,7 @@ impl Default for ArenaConfig {
             spawn_crate_at_start: false,
             replay_path: None,
             telemetry_path: None,
+            bot_stderr_dir: None,
         }
     }
 }
@@ -232,6 +235,11 @@ pub struct SlotTelemetry {
     /// Observation tags [round, tick]; the counts above are not truncated.
     #[serde(default)]
     pub first_timeout_ticks: Vec<[u64; 2]>,
+    /// Lined up with `first_timeout_ticks`: ms from sending that tick to its late reply,
+    /// or null if none came. A few ms over the limit points at the bot; hundreds of ms,
+    /// or several bots at once, point at a busy machine.
+    #[serde(default)]
+    pub first_timeout_reply_ms: Vec<Option<f64>>,
     #[serde(default)]
     pub first_invalid_reply_ticks: Vec<[u64; 2]>,
     pub avg_latency_ms: f64,
@@ -295,6 +303,7 @@ impl SlotRuntime {
         seed: u64,
         timeout: Duration,
         dir:Option<&Path>,
+        stderr_dir: Option<&Path>,
     ) -> Result<Self, String> {
         let controller = match spec {
             BotSpec::Laika => {
@@ -329,7 +338,10 @@ impl SlotRuntime {
                 timeout,
             )?),
             BotSpec::Dummy => SlotController::Dummy,
-            BotSpec::Command(cmd) => SlotController::Subprocess(SubprocessBot::spawn_in(cmd, timeout,dir)?),
+            BotSpec::Command(cmd) => {
+                let log = stderr_dir.map(|d| d.join(format!("seat{slot}_stderr.txt")));
+                SlotController::Subprocess(SubprocessBot::spawn_logged(cmd, timeout, dir, log.as_deref())?)
+            }
         };
         Ok(Self {
             controller,
@@ -565,7 +577,7 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
         .bots
         .iter()
         .enumerate()
-        .map(|(slot, spec)| SlotRuntime::new(slot, spec, settings, config.seed, timeout,config.bot_dirs.get(&slot).map(PathBuf::as_path)))
+        .map(|(slot, spec)| SlotRuntime::new(slot, spec, settings, config.seed, timeout,config.bot_dirs.get(&slot).map(PathBuf::as_path), config.bot_stderr_dir.as_deref()))
         .collect::<Result<Vec<_>, _>>()?;
 
     if runtimes.iter().any(|r| matches!(r.controller, SlotController::Subprocess(_))) {
@@ -588,6 +600,7 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
             crashed_at: None, invalid_replies: 0,
             timeouts: 0,
             first_timeout_ticks: Vec::new(),
+            first_timeout_reply_ms: Vec::new(),
             first_invalid_reply_ticks: Vec::new(),
             avg_latency_ms: 0.0,
             max_latency_ms: 0.0,
@@ -875,6 +888,7 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
             per_slot[slot].crashed_at = bot.crashed_at();
             per_slot[slot].invalid_replies = bot.invalid_replies();
             per_slot[slot].first_timeout_ticks = bot.first_timeout_ticks().to_vec();
+            per_slot[slot].first_timeout_reply_ms = bot.first_timeout_reply_ms();
             per_slot[slot].first_invalid_reply_ticks = bot.first_invalid_reply_ticks().to_vec();
         }
         per_slot[slot].timeouts = runtime.timeouts();

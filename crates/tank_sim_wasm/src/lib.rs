@@ -719,7 +719,7 @@ fn serialize_world_state(world: &SimWorld, hits: &[tank_core::Hit]) -> Vec<u8> {
                 angle: p.angle_deg,
                 locked: p.homing_active,
                 target: p.homing_target,
-                ticks_left: raw_proj_ticks.get(i).copied(),
+                ticks_left: raw_proj_ticks.get(i).copied().flatten(),
             })
             .collect(),
         mines: snap
@@ -800,10 +800,10 @@ fn serialize_world_state(world: &SimWorld, hits: &[tank_core::Hit]) -> Vec<u8> {
 // C-ABI WASM Exports
 // ============================================================================
 
-/// 2 adds `sim_probe`; everything from version 1 is unchanged.
+/// 2 adds `sim_probe`; 3 adds `sim_trace_bullet_aged`. Earlier calls are unchanged.
 #[no_mangle]
 pub extern "C" fn sim_abi_version() -> u32 {
-    2
+    3
 }
 
 #[no_mangle]
@@ -1050,18 +1050,44 @@ pub extern "C" fn sim_trace_bullet(
         };
         let owner_opt = (owner >= 0).then_some(owner as TankId);
         let trace = world.trace_bullet(x, y, vx, vy, owner_opt, max_ticks);
-        let out = BulletTraceOut {
-            ok: true,
-            points: trace.points,
-            bounces: trace.bounces,
-            ticks: trace.ticks,
-            hit_tank: trace.hit_tank,
-            hit_shield: trace.hit_shield,
-            expired: trace.expired,
-        };
-        let bytes = serde_json::to_vec(&out).unwrap_or_default();
-        s.write_out(&bytes)
+        write_trace(s, trace)
     })
+}
+
+/// Same as `sim_trace_bullet` for a bullet that has already flown: `ticks_left` is the
+/// observation's field (1..=250, 250 = fired this tick). The trace stops when it runs out.
+#[no_mangle]
+pub extern "C" fn sim_trace_bullet_aged(
+    x: f64,
+    y: f64,
+    vx: f64,
+    vy: f64,
+    owner: i32,
+    max_ticks: u32,
+    ticks_left: u32,
+) -> u32 {
+    with_sim(|s| {
+        let Some(world) = s.world.as_ref() else {
+            return s.write_error("no observation loaded");
+        };
+        let owner_opt = (owner >= 0).then_some(owner as TankId);
+        let trace = world.trace_bullet_aged(x, y, vx, vy, owner_opt, max_ticks, ticks_left);
+        write_trace(s, trace)
+    })
+}
+
+fn write_trace(s: &mut SimEngine, trace: tank_core::sim::BulletTraceResult) -> u32 {
+    let out = BulletTraceOut {
+        ok: true,
+        points: trace.points,
+        bounces: trace.bounces,
+        ticks: trace.ticks,
+        hit_tank: trace.hit_tank,
+        hit_shield: trace.hit_shield,
+        expired: trace.expired,
+    };
+    let bytes = serde_json::to_vec(&out).unwrap_or_default();
+    s.write_out(&bytes)
 }
 
 #[cfg(test)]
@@ -1141,7 +1167,7 @@ mod tests {
 
     #[test]
     fn sim_wasm_abi_loads_steps_branches_and_traces_bit_exact() {
-        assert_eq!(sim_abi_version(), 2);
+        assert_eq!(sim_abi_version(), 3);
         assert!(sim_rules_json() > 100);
         let rules = read_out_json();
         assert_eq!(rules["tick_hz"], 25);

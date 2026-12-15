@@ -6,10 +6,10 @@
 //! - 物理步进与弹道反射 100% 复用 `tank_core::Battle::step_into` 与 `bullet::bounce_step`。
 
 use crate::battle::{Battle, Hit, SimEvent};
-use crate::bullet::{bounce_step, reflect, BULLET_LIFETIME, BULLET_SUBSTEPS};
+use crate::bullet::{Bullet, BULLET_LIFETIME};
 use crate::config::{BattleSettings, MAX_TANKS};
 use crate::crate_pickup::{CrateReward, CrateSystem};
-use crate::equipment::{repulsion, Equipment, ToroPhase};
+use crate::equipment::{Equipment, ToroPhase};
 use crate::math::Point;
 use crate::maze::Maze;
 use crate::replay::decode_input;
@@ -328,7 +328,11 @@ impl SimWorld {
         Ok(self.hits_buf.clone())
     }
 
-    /// 精确模拟一颗普通子弹在当前迷宫与当前活车状态下的反弹轨迹（与 `Bullet::advance` 逐子步同源）。
+    /// 预测一颗普通弹：在当前迷宫里，车不动、场上别的东西不管，只看这一颗。
+    /// 用的就是实局普通弹的代码（`Bullet::advance`），所以护盾每次挡弹都会缩小、
+    /// 挡满两次后收缩消失，离膛保护只在 `ticks_left` 为 250（刚开火）时才有。
+    /// `ticks_left` 是这颗弹还剩的寿命（1..=250，观测里的同名字段）；它用完就停，
+    /// 不会因为 `max_ticks` 更大而继续飞。`owner` 为空表示不属于任何车：谁都能打中。
     pub fn trace_bullet(
         &self,
         x: f64,
@@ -338,16 +342,24 @@ impl SimWorld {
         owner: Option<TankId>,
         max_ticks: u32,
     ) -> BulletTraceResult {
+        self.trace_bullet_aged(x, y, vx, vy, owner, max_ticks, BULLET_LIFETIME)
+    }
+
+    /// 同 [`Self::trace_bullet`]，但这颗弹已经飞了一段：`ticks_left` 照观测填。
+    #[allow(clippy::too_many_arguments)]
+    pub fn trace_bullet_aged(
+        &self,
+        x: f64,
+        y: f64,
+        vx: f64,
+        vy: f64,
+        owner: Option<TankId>,
+        max_ticks: u32,
+        ticks_left: u32,
+    ) -> BulletTraceResult {
         let max_ticks = max_ticks.clamp(1, BULLET_LIFETIME);
-        let maze = self.battle.maze();
-        let tanks = self.battle.tanks();
-        let custom_teams = self.battle.custom_teams();
-        let mut pos = Point::new(x, y);
-        let mut step = Point::new(vx / BULLET_SUBSTEPS as f64, vy / BULLET_SUBSTEPS as f64);
-
         let mut points = Vec::with_capacity(16);
-        points.push([pos.x, pos.y]);
-
+        points.push([x, y]);
         if !x.is_finite() || !y.is_finite() || !vx.is_finite() || !vy.is_finite() {
             return BulletTraceResult {
                 points,
@@ -358,70 +370,75 @@ impl SimWorld {
                 expired: false,
             };
         }
-
+        let maze = self.battle.maze();
+        let custom_teams = self.battle.custom_teams();
+        let mut tanks = self.battle.tanks().to_vec();
+        // 不属于任何车的弹：用一个不存在的车号，谁都能打中。
+        let owner_id = owner.unwrap_or(TankId::MAX);
+        let mut bullet =
+            Bullet::from_sim(owner_id, Point::new(x, y), Point::new(vx, vy), ticks_left);
+        let mut hits = Vec::new();
+        let mut events = Vec::new();
         let mut bounces = 0u32;
         let mut hit_shield = false;
-        let mut leaving_muzzle = owner.is_some();
-
+        let push = |points: &mut Vec<[f64; 2]>, p: Point| {
+            if points.last() != Some(&[p.x, p.y]) {
+                points.push([p.x, p.y]);
+            }
+        };
         for tick in 1..=max_ticks {
-            for _ in 0..BULLET_SUBSTEPS {
-                let prev = pos;
-                let bounced = bounce_step(maze, &mut pos, &mut step).is_some();
-                if bounced {
-                    bounces += 1;
-                    leaving_muzzle = false;
-                    if points.last() != Some(&[prev.x, prev.y]) {
-                        points.push([prev.x, prev.y]);
-                    }
-                }
-                for tank in tanks
-                    .iter()
-                    .filter(|t| t.is_alive() && t.equipment().is_some())
-                {
-                    if let Some((_, normal)) = repulsion(tank, pos, step, maze.scale())
-                        .filter(|(time, _)| *time == 0.0)
-                    {
-                        step = reflect(step, normal);
+            // 实局每拍先更新护盾，再推进上一拍就有的普通弹。
+            for tank in &mut tanks {
+                let alive = tank.is_alive();
+                tank.equipment.advance_shield(alive);
+            }
+            events.clear();
+            let flying = bullet.advance_traced(
+                maze,
+                &mut tanks,
+                &mut hits,
+                &mut events,
+                custom_teams.as_ref(),
+                |p, wall| {
+                    if wall {
+                        bounces += 1;
+                    } else {
                         hit_shield = true;
-                        leaving_muzzle = false;
-                        if points.last() != Some(&[pos.x, pos.y]) {
-                            points.push([pos.x, pos.y]);
-                        }
                     }
-                }
+                    push(&mut points, p);
+                },
+            );
+            if let Some(hit) = hits.first() {
+                push(&mut points, bullet.position());
+                return BulletTraceResult {
+                    points,
+                    bounces,
+                    ticks: tick,
+                    hit_tank: Some(hit.victim),
+                    hit_shield,
+                    expired: false,
+                };
             }
-            for tank in tanks.iter().filter(|t| t.is_alive()) {
-                let is_friendly = owner.is_some_and(|ow| {
-                    crate::battle::same_team(custom_teams.as_ref(), tanks.len(), ow, tank.id())
-                });
-                let self_safe = owner == Some(tank.id()) && leaving_muzzle;
-                if !is_friendly && !self_safe && tank.contains(pos) {
-                    if points.last() != Some(&[pos.x, pos.y]) {
-                        points.push([pos.x, pos.y]);
-                    }
-                    return BulletTraceResult {
-                        points,
-                        bounces,
-                        ticks: tick,
-                        hit_tank: Some(tank.id()),
-                        hit_shield,
-                        expired: false,
-                    };
-                }
+            if !flying {
+                push(&mut points, bullet.position());
+                return BulletTraceResult {
+                    points,
+                    bounces,
+                    ticks: tick,
+                    hit_tank: None,
+                    hit_shield,
+                    expired: true,
+                };
             }
-            leaving_muzzle = false;
         }
-
-        if points.last() != Some(&[pos.x, pos.y]) {
-            points.push([pos.x, pos.y]);
-        }
+        push(&mut points, bullet.position());
         BulletTraceResult {
             points,
             bounces,
             ticks: max_ticks,
             hit_tank: None,
             hit_shield,
-            expired: max_ticks >= BULLET_LIFETIME,
+            expired: false,
         }
     }
 }
@@ -541,5 +558,138 @@ mod tests {
         let trace = sim.trace_bullet(p0.x + s * 0.28, p0.y, spd, 0.0, Some(0), 60);
         assert_eq!(trace.hit_tank, Some(1));
         assert!(trace.ticks > 0 && trace.ticks < 60);
+    }
+}
+
+#[cfg(test)]
+mod bullet_preview_tests {
+    use super::*;
+    use crate::{Point, TankPose, WeaponKind};
+
+    fn world(shields: [bool; 2], poses: [TankPose; 2], bullet: Option<SimBulletSpec>) -> SimWorld {
+        let tank = |id: usize| SimTankSpec {
+            id,
+            pose: poses[id],
+            alive: true,
+            weapon: WeaponKind::Bullet,
+            mines_left: 0,
+            team: None,
+            equipment: shields[id].then_some(SimEquipmentSpec::Shield {
+                impacts_left: 2,
+                wave_phase: 0,
+            }),
+            missile_launched: false,
+            trigger_latched: false,
+        };
+        let spec = SimWorldSpec {
+            phase: None,
+            width: 5,
+            height: 3,
+            walls: Vec::new(),
+            tick: 0,
+            round: 1,
+            max_bullets: 5,
+            team_2v2: false,
+            tanks: vec![tank(0), tank(1)],
+            bullets: bullet.into_iter().collect(),
+            projectiles: Vec::new(),
+            mines: Vec::new(),
+            lasers: Vec::new(),
+            death_rays: Vec::new(),
+            gatlings: Vec::new(),
+            crates: Vec::new(),
+        };
+        SimWorld::from_spec(&spec).unwrap()
+    }
+
+    /// The preview must say what really happens to a lone bullet while the tanks stand
+    /// still: shields wear down as they turn it, and only a fresh shot spares its owner.
+    #[test]
+    fn bullet_preview_matches_real_steps_with_shields_and_aged_bullets() {
+        let s = 128.0;
+        let speed = crate::bullet::BULLET_SPEED * s / 50.0;
+        let mut seed = 12345u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 100_000) as f64 / 100_000.0
+        };
+        for case in 0..1500 {
+            let mut pose = || {
+                let at = Point::new((0.5 + next() * 4.0) * s, (0.5 + next() * 2.0) * s);
+                TankPose::new(at, (next() * 36.0).floor() * 10.0)
+            };
+            let poses = [pose(), pose()];
+            let shields = [case % 3 != 0, case % 2 == 0];
+            let (start, velocity, ticks_left) = if case % 4 == 0 {
+                let angle = poses[0].angle_deg.to_radians();
+                let dir = Point::new(angle.sin(), -angle.cos());
+                let muzzle = s * crate::bullet::BULLET_MUZZLE_OFFSET;
+                let at = poses[0].position.offset(dir, muzzle);
+                (
+                    at,
+                    Point::new(dir.x * speed, dir.y * speed),
+                    BULLET_LIFETIME,
+                )
+            } else {
+                let angle = next() * std::f64::consts::TAU;
+                let at = Point::new((0.2 + next() * 4.6) * s, (0.2 + next() * 2.6) * s);
+                (
+                    at,
+                    Point::new(angle.sin() * speed, -angle.cos() * speed),
+                    120,
+                )
+            };
+            let preview = world(shields, poses, None).trace_bullet_aged(
+                start.x,
+                start.y,
+                velocity.x,
+                velocity.y,
+                Some(0),
+                120,
+                ticks_left,
+            );
+            let bullet = SimBulletSpec {
+                owner: 0,
+                position: start,
+                velocity,
+                ticks_left,
+            };
+            let mut real = world(shields, poses, Some(bullet));
+            let mut outcome = None;
+            for tick in 1..=120 {
+                let hits = real.step_bytes(&[0, 0]).unwrap();
+                if let Some(hit) = hits.first() {
+                    outcome = Some((tick, hit.victim));
+                    break;
+                }
+                if real.battle().bullets().is_empty() {
+                    break;
+                }
+            }
+            let predicted = preview.hit_tank.map(|victim| (preview.ticks, victim));
+            assert_eq!(
+                predicted, outcome,
+                "case {case}: shields {shields:?}, ticks_left {ticks_left}"
+            );
+        }
+    }
+
+    #[test]
+    fn bullet_preview_stops_when_the_bullet_runs_out_of_life() {
+        let poses = [
+            TankPose::new(Point::new(64.0, 64.0), 0.0),
+            TankPose::new(Point::new(576.0, 320.0), 0.0),
+        ];
+        let preview = world([false, false], poses, None)
+            .trace_bullet_aged(200.0, 200.0, 0.0, 0.0, None, 250, 7);
+        assert_eq!(
+            (preview.ticks, preview.expired, preview.hit_tank),
+            (7, true, None)
+        );
+        let fresh =
+            world([false, false], poses, None).trace_bullet(200.0, 200.0, 0.0, 0.0, None, 40);
+        assert_eq!((fresh.ticks, fresh.expired), (40, false));
     }
 }

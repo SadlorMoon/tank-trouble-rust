@@ -9,6 +9,7 @@ use tank_arena::{
     parse_equipment, parse_weapon, run_arena, run_connect, ArenaConfig, BotSpec, ConnectConfig,
     ThinkingBudget, DEFAULT_BOT_TIMEOUT_MS, SDK_PROTOCOL_VERSION,
 };
+use tank_arena::ledger::{GameEnd, GameStart, Ledger, SeatEnd};
 use tank_core::{EquipmentKind, MazeOptions, WeaponKind};
 
 fn print_help() {
@@ -20,6 +21,8 @@ USAGE:
   tank_arena rules [--json]
   tank_arena replay <FILE.ttrep> [--seat S] [--from N] [--to N] [--before-death N]
   tank_arena connect --server <ADDR> --room <ROOM> --bot <SPEC> [CONNECT_OPTIONS]
+  tank_arena progress [<0-100> <NOTE>]
+  tank_arena budget [--json]
 
 SUBCOMMANDS:
   rules [--json]              Print authoritative machine-readable 4399 physics & weapon rules JSON
@@ -27,6 +30,15 @@ SUBCOMMANDS:
                               tanks, team says, thoughts and kills; --seat S adds the exact observation
                               that seat was sent; --before-death N keeps only N frames before each death
   connect [CONNECT_OPTIONS]   Connect an SDK Bot to a live online tank_server room (SeatRole::BotBridge)
+  progress <0-100> <NOTE>     Training package only: report your own progress estimate and one short
+                              line; it lands on 进度.html with the games and time the arena recorded.
+                              Without arguments prints the budget and the latest report
+  budget [--json]             Training package only: tier, games used and games left
+
+TRAINING PACKAGE (budget.json beside bin/):
+  Every game any command starts is written to ledger/games.jsonl and charged before it starts.
+  Saver tier: at most max_games games in all, one game at a time (later ones wait).
+  Free tier: no limits, still recorded.
 
 ARENA OPTIONS:
   --bot <SPEC>                Repeatable (2..=8): `laika` | `cmd:<COMMAND>`
@@ -53,6 +65,9 @@ ARENA OPTIONS:
   --spawn-crate-at-start      Attempt to spawn one crate at tick 0 of each round
   --replay <PATH>             Save .ttrep v2 replay (round 1 if --rounds 1, else most action-packed round)
   --telemetry <PATH>          Write full JSON TelemetryReport to file
+  --bot-stderr <DIR>          Keep each command bot's stderr as DIR/seat<N>_stderr.txt
+                              (up to 1 MiB each). In a training package this defaults
+                              to ledger/bot_stderr/<game id>/; empty files are removed.
   --json                      Print concise JSON telemetry summary to stdout
   -h, --help                  Show this help message
 
@@ -131,6 +146,12 @@ enum CliCommand {
     },
     Arena {
         config: ArenaConfig,
+        json_stdout: bool,
+    },
+    Progress {
+        report: Option<(u8, String)>,
+    },
+    Budget {
         json_stdout: bool,
     },
 }
@@ -288,6 +309,39 @@ fn parse_args_from(raw_args: Vec<String>) -> Result<CliCommand, String> {
 
     if raw_args.first().map(String::as_str) == Some("connect") {
         return parse_connect_args(raw_args.into_iter().skip(1));
+    }
+
+    if raw_args.first().map(String::as_str) == Some("progress") {
+        let rest: Vec<String> = raw_args.into_iter().skip(1).collect();
+        if rest.iter().any(|a| a == "-h" || a == "--help") {
+            return Ok(CliCommand::Help);
+        }
+        if rest.is_empty() {
+            return Ok(CliCommand::Progress { report: None });
+        }
+        let percent: u8 = rest[0]
+            .trim_end_matches('%')
+            .parse()
+            .ok()
+            .filter(|p| *p <= 100)
+            .ok_or_else(|| format!("progress needs a whole number 0..=100 first, got `{}`", rest[0]))?;
+        let note = rest[1..].join(" ");
+        if note.trim().is_empty() {
+            return Err("progress needs one short line after the number, e.g. progress 40 \"在调乱斗躲子弹\"".into());
+        }
+        return Ok(CliCommand::Progress { report: Some((percent, note)) });
+    }
+
+    if raw_args.first().map(String::as_str) == Some("budget") {
+        let mut json_stdout = false;
+        for arg in raw_args.iter().skip(1) {
+            match arg.as_str() {
+                "--json" => json_stdout = true,
+                "-h" | "--help" => return Ok(CliCommand::Help),
+                other => return Err(format!("unknown argument `{other}` for `budget` (expected optional `--json`)")),
+            }
+        }
+        return Ok(CliCommand::Budget { json_stdout });
     }
 
     let mut args = raw_args.into_iter();
@@ -459,6 +513,12 @@ fn parse_args_from(raw_args: Vec<String>) -> Result<CliCommand, String> {
                     .ok_or_else(|| "--telemetry requires a path".to_string())?;
                 config.telemetry_path = Some(PathBuf::from(val));
             }
+            "--bot-stderr" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--bot-stderr requires a folder".to_string())?;
+                config.bot_stderr_dir = Some(PathBuf::from(val));
+            }
             "--json" => {
                 json_stdout = true;
             }
@@ -512,6 +572,110 @@ fn parse_args_from(raw_args: Vec<String>) -> Result<CliCommand, String> {
         config,
         json_stdout,
     })
+}
+
+/// Drop the seats' empty stderr files, and the folder too if the ledger made it and
+/// nothing is left; name the files that hold something.
+fn report_bot_stderr(dir: &std::path::Path, seats: usize, own_folder: bool) {
+    let mut kept = Vec::new();
+    for seat in 0..seats {
+        let path = dir.join(format!("seat{seat}_stderr.txt"));
+        match std::fs::metadata(&path) {
+            Ok(m) if m.len() == 0 => {
+                let _ = std::fs::remove_file(&path);
+            }
+            Ok(_) => kept.push(path),
+            Err(_) => {}
+        }
+    }
+    if kept.is_empty() && own_folder {
+        let _ = std::fs::remove_dir(dir);
+    }
+    for path in kept {
+        eprintln!("bot stderr: {}", path.display());
+    }
+}
+
+fn training_ledger() -> Ledger {
+    match Ledger::find() {
+        Ok(Some(l)) => l,
+        Ok(None) => {
+            eprintln!(
+                "error: no budget.json beside this arena's bin/ folder: not a training package, nothing is recorded"
+            );
+            process::exit(2);
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            process::exit(2);
+        }
+    }
+}
+
+fn print_status(ledger: &Ledger) {
+    let s = ledger.status();
+    match (s.max_games, s.remaining_games) {
+        (Some(max), Some(left)) => println!(
+            "{}: {} / {max} games used, {left} left (one game at a time)",
+            s.tier.label(),
+            s.used_games
+        ),
+        _ => println!("{}: {} games recorded, no limit", s.tier.label(), s.used_games),
+    }
+    println!("page: {}", ledger.page_path().display());
+}
+
+fn game_start(config: &ArenaConfig) -> GameStart {
+    GameStart {
+        rounds: config.rounds as u64,
+        seed: config.seed,
+        mode: match config.mode {
+            tank_core::MatchMode::Classic => "classic",
+            tank_core::MatchMode::Brawl => "brawl",
+            tank_core::MatchMode::ItemSame => "item_same",
+            tank_core::MatchMode::ItemDifferent => "item_different",
+        }
+        .to_string(),
+        bots: config
+            .bots
+            .iter()
+            .map(|b| match b {
+                BotSpec::Command(c) => format!("cmd:{c}"),
+                other => other.kind_label(),
+            })
+            .collect(),
+        teams: config.teams.clone(),
+        team_chat: config.team_chat,
+        timeout_ms: config.timeout_ms,
+    }
+}
+
+fn game_end(outcome: &Result<tank_arena::ArenaResult, String>) -> GameEnd {
+    match outcome {
+        Err(err) => GameEnd { ok: false, error: Some(err.clone()), ..Default::default() },
+        Ok(r) => {
+            let t = &r.telemetry;
+            GameEnd {
+                ok: true,
+                error: None,
+                rounds_played: t.rounds as u64,
+                scores: t.scores.clone(),
+                ticks: t.total_ticks,
+                seats: t
+                    .per_slot
+                    .iter()
+                    .map(|s| SeatEnd {
+                        name: s.name.clone(),
+                        timeouts: s.timeouts,
+                        invalid_replies: s.invalid_replies,
+                        crashed: s.crashed_at.is_some(),
+                        max_latency_ms: s.max_latency_ms,
+                        max_processed_latency_ms: s.max_processed_latency_ms,
+                    })
+                    .collect(),
+            }
+        }
+    }
 }
 
 fn main() {
@@ -599,11 +763,68 @@ fn main() {
                 );
             }
         }
+        CliCommand::Progress { report } => {
+            let ledger = training_ledger();
+            if let Some((percent, note)) = report {
+                if let Err(err) = ledger.record_progress(percent, &note) {
+                    eprintln!("error: {err}");
+                    process::exit(1);
+                }
+            } else if let Err(err) = ledger.write_page() {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
+            print_status(&ledger);
+        }
+        CliCommand::Budget { json_stdout } => {
+            let ledger = training_ledger();
+            if json_stdout {
+                println!("{}", serde_json::to_string(&ledger.status()).expect("status JSON"));
+            } else {
+                print_status(&ledger);
+            }
+        }
         CliCommand::Arena {
-            config,
+            mut config,
             json_stdout,
         } => {
-            let result = match run_arena(&config) {
+            let ledger = match Ledger::find() {
+                Ok(l) => l,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    process::exit(2);
+                }
+            };
+            let ticket = match &ledger {
+                Some(l) => match l.begin_game(&game_start(&config)) {
+                    Ok(t) => Some(t),
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        process::exit(3);
+                    }
+                },
+                None => None,
+            };
+            let own_folder = config.bot_stderr_dir.is_none();
+            if let (Some(l), Some(t), true) = (&ledger, &ticket, own_folder) {
+                config.bot_stderr_dir = Some(l.stderr_dir(t));
+            }
+            if let Some(dir) = &config.bot_stderr_dir {
+                if let Err(err) = std::fs::create_dir_all(dir) {
+                    eprintln!("error: cannot create {}: {err}", dir.display());
+                    process::exit(2);
+                }
+            }
+            let outcome = run_arena(&config);
+            if let Some(dir) = &config.bot_stderr_dir {
+                report_bot_stderr(dir, config.bots.len(), own_folder);
+            }
+            if let (Some(l), Some(t)) = (&ledger, ticket) {
+                if let Err(err) = l.finish_game(t, &game_end(&outcome)) {
+                    eprintln!("warning: ledger: {err}");
+                }
+            }
+            let result = match outcome {
                 Ok(r) => r,
                 Err(err) => {
                     eprintln!("error: {err}");

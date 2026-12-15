@@ -32,9 +32,10 @@ const KILL_FEED_FADE_OUT_MS: f64 = 650.0;
 /// How strongly a kill card shows while the fighting is under it (same as the team chat).
 pub(crate) const KILL_FEED_COVERED_ALPHA: f32 = 0.35;
 const MAX_THOUGHT_CHARS: usize = 26;
-/// A thought is shown on an opaque tag for its first 3 s, then the tag turns
-/// see-through so it hides less of the maze.
-pub const THOUGHT_NEW_MS: f64 = 3000.0;
+/// How long a new thought keeps its tag opaque: its whole life, which the
+/// protocol sets to `THOUGHT_TTL` ticks (50 ticks, 2 s). A bot that repeats the
+/// same text does not extend it, so a thought never outlives this.
+pub const THOUGHT_NEW_MS: f64 = tank_core::display::THOUGHT_TTL as f64 * 40.0;
 /// Centre to barrel tip of a tank, plus a small gap, in arena units (hull half
 /// length 40.5 × 0.55 = 22.3; the barrel reaches about 31).
 const TANK_REACH_UNITS: f32 = 34.0;

@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
-"""Persistent T13 training ledger. No strategies, win threshold, selection or shell execution.
+"""Persistent T13/T23 training ledger. No strategies, win threshold, selection or shell execution.
 All candidates are operator-supplied local programs; snapshots provide reproducibility, not a sandbox.
+
+The tier comes from the package's budget.json, which the arena itself enforces for every game
+(saver: a fixed number of games, one at a time; free: no limits). This tool only checks before
+a job that the games it plans still fit, and records each finished job for 进度.html.
 """
 from __future__ import annotations
 
@@ -24,8 +28,7 @@ from _common import classify_round, configure_utf8_stdio, end_warnings, repo_roo
 
 ITEMS = "laser frag gatling homing remote death_ray mine shield el_toro".split()
 BUDGET = {"mode": "standard", "timeout_ms": 25}
-LIMIT = 4
-TRACKS = {"standard": LIMIT, "free": None}
+TRACKS = ("saver", "free")
 DECK = 13130009
 DEFAULT_SEED = 13130001
 TASKS = ("check", "full", "debug", "best", "coverage", "teams")
@@ -146,17 +149,50 @@ def verify_object(directory, obj):
     return src
 
 
-def schedule(kind, number, version, seed, mode="classic"):
-    """Slot assignments depend on seed and draw only. Swap programs, never rewards."""
+def parse_lineup(text):
+    """`me,me|laika,laika` → [["me","me"],["laika","laika"]]. Teams split by `|`, seats by `,`.
+    `me` is the version under test, `laika` the built-in bot, `vN` a frozen version of this training."""
+    groups = [[t.strip() for t in g.split(",") if t.strip()] for g in (text or "").split("|")]
+    seats = [t for g in groups for t in g]
+    if len(groups) < 2 or any(not g for g in groups) or not 2 <= len(seats) <= 8:
+        raise ValueError("--lineup 需要 2 队以上、共 2～8 个座位，例如 me,me|laika,laika")
+    if any(t != "me" and t != "laika" and not re.fullmatch(r"v\d+", t) for t in seats):
+        raise ValueError("--lineup 的座位只能写 me、laika 或已冻结的 v0/v1/…")
+    if sum("me" in g for g in groups) != 1:
+        raise ValueError("--lineup 里 me 必须出现，并且只在一个队里")
+    return groups
+
+
+def schedule(kind, number, version, seed, mode="classic", lineup=None, chat="on", seeds=None):
+    """Slot assignments depend on seed and draw only. Swap programs, never rewards.
+    Every seed is played once per team position: two teams swap sides, k teams rotate."""
+    if kind == "teams":
+        groups = parse_lineup(lineup or "me,me|laika,laika")
+        count = seeds or 10
+        labels = {"on": ["say_on"], "off": ["say_off"], "both": ["say_on", "say_off"]}[chat]
+        cases = []
+        for label in labels:
+            for i in range(count):
+                for side in range(len(groups)):
+                    order = groups[side:] + groups[:side]
+                    seats = [version if t == "me" else t for g in order for t in g]
+                    teams = [team for team, g in enumerate(order) for _ in g]
+                    ours = next(team for team, g in enumerate(order) if "me" in g)
+                    cases.append(dict(group=label, mode="classic", opponent="|".join(",".join(g) for g in groups), side=side,
+                                      seed=seed+i, draw=None, seats=seats, teams=teams,
+                                      lineup=[[t for t in g] for g in groups],
+                                      candidate_slots=[j for j, t in enumerate(t for g in order for t in g) if t == "me"],
+                                      team_slots=[j for j, team in enumerate(teams) if team == ours],
+                                      chat=label == "say_on"))
+        return cases
     groups = []
     if kind == "full":
+        # Items are the same nine every evaluation, so evaluations compare (T23).
         groups = [("1", "classic", "laika", 7), ("2", "brawl", "laika", 7),
-                  ("3a", "same", "laika", 7), ("3b", "different", "laika", 7),
+                  ("3a", "same", "laika", 9), ("3b", "different", "laika", 9),
                   ("4", "classic", f"v{number-1}", 7)]
     elif kind == "coverage":
         groups = [("9a", "same", "laika", 9), ("9b", "different", "laika", 9)]
-    elif kind == "teams":
-        groups = [("say_on", "classic", "laika", 10), ("say_off", "classic", "laika", 10)]
     elif kind == "best":
         groups = [("v0", "classic", "v0", 7)]
         if int(version[1:]) > 1:
@@ -168,20 +204,18 @@ def schedule(kind, number, version, seed, mode="classic"):
     for group, variant, opponent, count in groups:
         for i in range(count):
             for side in range(1 if kind in ("debug", "check") else 2):
-                slot_count = 2 if kind == "teams" else 1
-                seats = [version]*slot_count + [opponent]*slot_count
-                slots = list(range(side*slot_count, (side+1)*slot_count))
-                index = (7*(number-1) if kind == "full" else 0) + i
+                seats = [version, opponent]
                 cases.append(dict(group=group, mode=variant, opponent=opponent, side=side,
-                                  seed=seed+i, draw=index if variant in ("same", "different") else None,
+                                  seed=seed+i, draw=i if variant in ("same", "different") else None,
                                   seats=seats[::-1] if side else seats,
-                                  candidate_slots=slots, chat=group != "say_off"))
+                                  candidate_slots=[side], chat=True))
     return cases
 
 
 def command_for(binary, case, working, versions, destination):
     argv = [str(binary), "--seed", str(case["seed"]), "--rounds", "1", "--json",
-            "--telemetry", str(destination), "--replay", str(destination.parent / "replay.ttrep")]
+            "--telemetry", str(destination), "--replay", str(destination.parent / "replay.ttrep"),
+            "--bot-stderr", str(destination.parent)]
     for i, bot in enumerate(case["seats"]):
         if bot == "laika":
             argv += ["--bot", bot]
@@ -192,8 +226,8 @@ def command_for(binary, case, working, versions, destination):
                  "--item-index", str(case["draw"])]
     else:
         argv += ["--mode", case["mode"]]
-    if len(case["seats"]) == 4:
-        argv += ["--teams", "0,0,1,1"]
+    if case.get("teams"):
+        argv += ["--teams", ",".join(map(str, case["teams"]))]
     if not case["chat"]:
         argv += ["--no-team-chat"]
     return argv
@@ -202,10 +236,11 @@ def command_for(binary, case, working, versions, destination):
 def score(doc, case):
     """Only candidate-only faults count as losses. Never convert a broken opponent to a win."""
     n = len(case["seats"])
-    ours = case["candidate_slots"]
+    ours = case.get("team_slots", case["candidate_slots"])
+    mine = case["candidate_slots"]
     status, faults = classify_round(doc, n)
     if faults:
-        status = "forfeit" if all("error" not in f and f.get("slot") in ours for f in faults) else "invalid"
+        status = "forfeit" if all("error" not in f and f.get("slot") in mine for f in faults) else "invalid"
     if status == "invalid":
         return status, None, faults
     if status == "forfeit":
@@ -235,8 +270,8 @@ def inspect(doc, brief, case):
                 or len(items) != 2 or not set(items).issubset(ITEMS)
                 or ((items[0] == items[1]) != (case["mode"] == "same"))):
             raise ValueError("实际发放与道具池不符")
-    if len(case["seats"]) == 4 and [s["team"] for s in info["seats"]] != [0, 0, 1, 1]:
-        raise ValueError("2v2 队伍不符")
+    if case.get("teams") and [s["team"] for s in info["seats"]] != case["teams"]:
+        raise ValueError("实际队伍与排期不符")
     if not case["chat"] and any(s[k] for s in info["seats"]
                                  for k in ("say_sent", "say_received", "say_delivered")):
         raise ValueError("禁用队聊后不应转发")
@@ -284,13 +319,21 @@ def review_pairs(rows, kind):
     for (group, seed), pair in by_key.items():
         if kind in ("check", "debug"):
             continue
-        if len(pair) < 2 or any("detail" not in r for r in pair):
+        sides = len(pair[0]["case"].get("lineup") or [0, 0])
+        if len(pair) < sides or any("detail" not in r for r in pair):
             failures.append([group, seed, "incomplete"])
             continue
         def fingerprint(r):
             d = r["detail"]
             return (d["layout_id"], d["initial_checksum"], d["opening_items"], r["rules"], r["budget"])
-        if fingerprint(pair[0]) != fingerprint(pair[1]) or pair[0]["case"]["seats"] != pair[1]["case"]["seats"][::-1]:
+        def rotated(r):
+            c = r["case"]
+            if not c.get("lineup"):
+                return pair[0]["case"]["seats"] == pair[1]["case"]["seats"][::-1]
+            order = c["lineup"][c["side"]:] + c["lineup"][:c["side"]]
+            return [t for g in order for t in g] == [
+                "me" if x in c["candidate_slots"] else s for x, s in enumerate(c["seats"])]
+        if any(fingerprint(r) != fingerprint(pair[0]) for r in pair) or not all(rotated(r) for r in pair):
             failures.append([group, seed, "mismatch"])
             for row in pair:
                 row.update(status="invalid", result=None, faults=row["faults"]+[{"error": "pair mismatch"}])
@@ -299,7 +342,9 @@ def review_pairs(rows, kind):
             if group != "say_on":
                 continue
             off = by_key.get(("say_off", seed), [])
-            if (len(on) != 2 or len(off) != 2 or any("detail" not in r for r in on+off)
+            if not off:
+                continue
+            if (len(on) != len(off) or any("detail" not in r for r in on+off)
                     or any(a["detail"]["layout_id"] != b["detail"]["layout_id"]
                            or a["detail"]["initial_checksum"] != b["detail"]["initial_checksum"]
                            or {k: v for k, v in a["rules"].items() if k != "team_chat"}
@@ -400,7 +445,7 @@ def summarize(rows, job):
                  "seconds": sum(r["seconds"] for r in selected),
                  "startup_ms": sum(r["startup_ms"] or 0 for r in selected),
                  "sides": [outcomes([r for r in selected if r["case"]["side"] == side]) for side in (0, 1)]}
-        if opponent != "laika":
+        if opponent in job["versions"]:
             stats["same_version"] = job["versions"][opponent]["id"] == job["versions"][job["version"]]["id"]
         if stats["status"].get("normal", 0) != len(selected):
             stats["physical_normal"] = measurements([r for r in selected if r["status"] == "normal"])
@@ -409,7 +454,7 @@ def summarize(rows, job):
             exposures = [Counter(items[i] for items in side0) for i in range(2)]
             stats["draws_by_seat"] = exposures
             stats["missing_by_seat"] = [sorted(set(ITEMS)-set(c)) for c in exposures]
-            if any(len(c) != (9 if group.startswith("9") else 7) for c in exposures):
+            if any(len(c) != 9 for c in exposures):
                 failures.append([group, "item exposure"])
         groups[group] = stats
     return {"groups": groups, "pair_and_draw_errors": failures,
@@ -435,8 +480,47 @@ def table(result):
     return "\n".join(lines)
 
 
+def package_budget(binary):
+    """The package's tier and games left, as the arena reports them; None outside a training package."""
+    try:
+        proc = subprocess.run([str(binary), "budget", "--json"], capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        return json.loads(proc.stdout.decode("utf-8"))
+    except ValueError:
+        return None
+
+
+def check_budget(binary, games):
+    status = package_budget(binary)
+    left = status and status.get("remaining_games")
+    if status and left is not None and games > left:
+        raise ValueError(f"省钱档还剩 {left} 局，这次要 {games} 局；可以换小一点的评测（如 debug 单局），或者就此交卷")
+
+
+def record_eval(binary, directory, job, result):
+    """Feed 进度.html: the arena's package keeps ledger/evals.jsonl beside games.jsonl."""
+    if package_budget(binary) is None:
+        return
+    root = Path(binary).resolve().parent.parent / "ledger"
+    root.mkdir(exist_ok=True)
+    line = {"unix_ms": int(time.time()*1000), "job": job["id"], "kind": job["kind"],
+            "version": job["version"], "table": table(result), "training_dir": directory.name}
+    with (root / "evals.jsonl").open("a", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(line, ensure_ascii=False) + "\n")
+    subprocess.run([str(binary), "progress"], capture_output=True, timeout=30)
+
+
 def init(directory, track, binary):
     ledger = directory / "training.json"
+    status = package_budget(binary)
+    if status:
+        if track and track != status["tier"]:
+            raise ValueError(f"这个包是{'省钱档' if status['tier'] == 'saver' else '自由档'}，不能另选档位")
+        track = status["tier"]
     if ledger.exists():
         state = load(ledger)
         if track and track != state["track"]:
@@ -446,20 +530,17 @@ def init(directory, track, binary):
         return state
     if set(p.name for p in directory.iterdir()) - {".lock", "training.writing"}:
         raise ValueError("已存在训练数据却缺少 training.json；请恢复账本，不能重置计次")
-    state = {"training_id": uuid.uuid4().hex, "track": track or "standard",
+    state = {"training_id": uuid.uuid4().hex, "track": track or "free",
              "arena_sha256": digest(binary), "full_count": 0, "versions": {}, "jobs": [],
              "active": None, "best": None}
     save(ledger, state)
     return state
 
 
-def start(directory, state, kind, version, obj, seed, mode):
+def start(directory, state, kind, version, obj, seed, mode, lineup=None, chat="on", seeds=None, binary=None):
     if state["active"] is not None:
         raise ValueError("有未完成评测，请使用 --resume 恢复")
     if kind == "full":
-        limit = TRACKS[state["track"]]
-        if limit is not None and state["full_count"] >= limit:
-            raise ValueError(f"标准档完整评测上限 {limit} 次；调试、复核和专项仍可运行")
         if "v0" not in state["versions"]:
             raise ValueError("尚未选定首个通过运行检查的 v0")
         state["full_count"] += 1
@@ -473,10 +554,16 @@ def start(directory, state, kind, version, obj, seed, mode):
     seq = len(state["jobs"])+1
     if kind in ("check", "debug") and obj:
         version = f"trial{seq}"
-    plan = schedule(kind, state["full_count"], version, seed, mode)
+    plan = schedule(kind, state["full_count"], version, seed, mode, lineup, chat, seeds)
+    missing = sorted({v for c in plan for v in c["seats"]
+                      if v != "laika" and not (v == version and obj) and v not in state["versions"]})
+    if missing:
+        raise ValueError("还没有冻结的版本：" + ", ".join(missing))
+    if binary is not None:
+        check_budget(binary, len(plan))
     versions = {v: obj if v == version and obj else state["versions"][v]
                 for c in plan for v in c["seats"] if v != "laika"}
-    job = {"id": f"{seq:03d}-{kind}", "kind": kind, "version": version,
+    job = {"id": f"{seq:03d}-{kind}", "kind": kind, "version": version, "lineup": lineup if kind == "teams" else None,
            "number": state["full_count"] if kind == "full" else None, "versions": versions,
            "cases": plan, "began": time.time(), "model_usage": None,
            "previous": (f"v{int(version[1:])-1}" if kind == "best" and int(version[1:]) > 1 else None)}
@@ -535,6 +622,7 @@ def execute(directory, state, binary):
         job["first_normal"] = "v0"
     state["active"] = None
     save(directory / "training.json", state)
+    record_eval(binary, directory, job, result)
     print(job["id"], job["version"], "=>", base / "summary.json")
     print(table(result), flush=True)
     return result["ok"]
@@ -560,7 +648,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("task", choices=TASKS+("report",))
     ap.add_argument("--run", required=True, type=Path, help="持久训练目录，不能放在源码中")
-    ap.add_argument("--track", choices=TRACKS, help="首次默认 standard 4 次；另选 free 不限")
+    ap.add_argument("--track", choices=TRACKS, help="训练包里由 budget.json 决定，不用传")
     ap.add_argument("--source", type=Path, help="独立 Bot 目录，含依赖与锁文件，不含秘钥或无关文件")
     ap.add_argument("--cmd", help="明确授权的启动命令，例如 python bot.py；不从 bot.json 执行")
     ap.add_argument("--version", help="已冻结版本，例 v1；best 必须手选")
@@ -568,6 +656,10 @@ def main(argv=None):
     ap.add_argument("--resume", action="store_true", help="只继续同一份冻结候选")
     ap.add_argument("--seed", type=int, help="单项调试种子")
     ap.add_argument("--mode", choices=("classic", "brawl", "same", "different"), help="单项调试模式")
+    ap.add_argument("--lineup", help="teams 的队形：队之间用 |，座位之间用逗号；me=本版本，laika，vN=已冻结版本。"
+                                     "例：me,me|laika,laika；me,me,me|laika,laika,laika；me,laika|laika,laika；me,me|laika,laika|laika,laika")
+    ap.add_argument("--chat", choices=("on", "off", "both"), default="on", help="teams 开队聊、关队聊或两组都跑")
+    ap.add_argument("--seeds", type=int, help="teams 用几个种子（默认 10）；每个种子按队数轮换座位各跑一局")
     args = ap.parse_args(argv)
     directory = args.run.resolve()
     try:
@@ -579,6 +671,10 @@ def main(argv=None):
             state = init(directory, args.track, binary)
             if args.task != "debug" and (args.mode or args.seed is not None):
                 raise ValueError("仅 debug 可改变模式与种子")
+            if args.task != "teams" and (args.lineup or args.seeds is not None or args.chat != "on"):
+                raise ValueError("--lineup、--chat、--seeds 只用于 teams")
+            if args.seeds is not None and not 1 <= args.seeds <= 100:
+                raise ValueError("--seeds 取 1～100")
             if args.task == "report":
                 ok = state["active"] is None
             elif args.resume:
@@ -590,9 +686,6 @@ def main(argv=None):
             else:
                 if state["active"]:
                     raise ValueError("已有未完成任务，请恢复 "+state["active"]+" (--resume)")
-                if (args.task == "full" and TRACKS[state["track"]] is not None
-                        and state["full_count"] >= TRACKS[state["track"]]):
-                    raise ValueError("标准档完整评测上限 4 次；调试、复核和专项仍可运行")
                 if args.task in ("check", "full", "debug") and not args.version:
                     if args.source is None or not args.cmd:
                         raise ValueError("请给出 --source 与 --cmd")
@@ -602,7 +695,8 @@ def main(argv=None):
                 else:
                     raise ValueError("请使用 --version 指定冻结版本，或按需使用 --source 和 --cmd")
                 if args.task == "full" and "v0" not in state["versions"]:
-                    start(directory, state, "check", None, obj, DEFAULT_SEED-1, "classic")
+                    check_budget(binary, 1 + len(schedule("full", state["full_count"]+1, "v1", DEFAULT_SEED)))
+                    start(directory, state, "check", None, obj, DEFAULT_SEED-1, "classic", binary=binary)
                     if not execute(directory, state, binary):
                         totals(directory, state)
                         return 1
@@ -610,9 +704,13 @@ def main(argv=None):
                         "debug": DEFAULT_SEED+3000, "check": DEFAULT_SEED-1}.get(args.task, DEFAULT_SEED)
                 if args.seed is not None:
                     seed = args.seed
-                start(directory, state, args.task, args.version, obj, seed, args.mode or "classic")
+                start(directory, state, args.task, args.version, obj, seed, args.mode or "classic",
+                      args.lineup, args.chat, args.seeds, binary)
                 ok = execute(directory, state, binary)
             data = totals(directory, state)
+            budget = package_budget(binary)
+            if budget and budget.get("remaining_games") is not None:
+                print(f"省钱档：已用 {budget['used_games']} / {budget['max_games']} 局，还剩 {budget['remaining_games']} 局")
             print(f"训练 {data['training_id']} {data['track']} 完整计次 {data['full_count']} "
                   f"实报 {data['reported_games']} 局 / 启动 {data['actual_launches']} 次，"
                   f"已计评测 {data['seconds']:.3f} 秒；未知中断耗时 {data['unknown_interruption_seconds']} 次")

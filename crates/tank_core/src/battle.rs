@@ -1066,7 +1066,7 @@ impl Battle {
     }
 
     /// 返回当前可见特殊飞行物的剩余寿命 tick 列表（与 `snapshot().projectiles()` 顺序一一对应）。
-    pub fn projectile_ticks_left(&self) -> Vec<u32> {
+    pub fn projectile_ticks_left(&self) -> Vec<Option<u32>> {
         self.special.projectile_ticks_left()
     }
 

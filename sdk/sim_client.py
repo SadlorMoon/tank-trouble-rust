@@ -49,6 +49,10 @@ class SimClient:
         self._state_json = exports["sim_state_json"]
         self._trace_bullet = exports["sim_trace_bullet"]
         try:
+            self._trace_bullet_aged = exports["sim_trace_bullet_aged"]
+        except (KeyError, IndexError):  # sim.wasm before ABI version 3
+            self._trace_bullet_aged = None
+        try:
             self._probe = exports["sim_probe"]
         except (KeyError, IndexError):  # sim.wasm before ABI version 2
             self._probe = None
@@ -119,16 +123,20 @@ class SimClient:
         vy: float,
         owner: int = -1,
         max_ticks: int = 120,
+        ticks_left: int = 250,
     ) -> dict[str, Any]:
-        self._trace_bullet(
-            self._store,
-            float(x),
-            float(y),
-            float(vx),
-            float(vy),
-            int(owner),
-            int(max_ticks),
-        )
+        """Preview one normal bullet with the tanks standing still.
+
+        ticks_left is the bullet's remaining life from the observation (250 = fired this
+        tick); the preview stops when it runs out, and only a 250 bullet spares its owner.
+        """
+        args = (self._store, float(x), float(y), float(vx), float(vy), int(owner), int(max_ticks))
+        if int(ticks_left) == 250:
+            self._trace_bullet(*args)
+        elif self._trace_bullet_aged is None:
+            raise RuntimeError("this sim.wasm has no sim_trace_bullet_aged (needs sim_abi_version 3)")
+        else:
+            self._trace_bullet_aged(*args, int(ticks_left))
         return self._read_out_json()
 
     def probe(self, plans: Sequence[Sequence[Sequence[int]]], watch: int = -1) -> list[dict[str, Any]]:

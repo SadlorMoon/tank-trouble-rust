@@ -1412,7 +1412,7 @@ fn sdk_guide_observation_and_protocol_examples_match_engine() {
             rules["equipment"]["el_toro"]["run_ticks"]
         ),
         format!(
-            "进入 {} tick 倒计时",
+            "车离开后 {} tick 引爆",
             rules["weapons"]["mine"]["detonate_delay_ticks"]
         ),
         format!(
@@ -1816,4 +1816,27 @@ fn replay_dump_puts_out_of_order_messages_on_their_frames_and_ends_like_plain_st
     let end = lines.last().unwrap();
     let scores: Vec<_> = battle.snapshot().tanks().iter().map(|t| t.score).collect();
     assert_eq!(end["scores"], serde_json::json!(scores));
+}
+
+#[test]
+fn a_timeout_records_when_its_late_reply_came() {
+    let path = temp_test_path("late_reply.py");
+    fs::write(&path, r#"import json, sys, time
+for line in sys.stdin:
+    obs = json.loads(line)
+    if obs["type"] == "end": break
+    if obs["tick"] == 1: time.sleep(.12)
+    print(json.dumps({"round":obs["round"],"tick":obs["tick"]}), flush=True)
+"#).unwrap();
+    let result = run_arena(&ArenaConfig {
+        bots: vec![BotSpec::Command(format!("python -u \"{}\"", path.display())), BotSpec::Dummy],
+        max_ticks: 40, timeout_ms: 25, ..ArenaConfig::default()
+    }).unwrap();
+    let _ = fs::remove_file(path);
+    let seat = &result.telemetry.per_slot[0];
+    assert!(seat.timeouts >= 1, "{seat:?}");
+    assert_eq!(seat.first_timeout_ticks[0], [1, 1]);
+    assert_eq!(seat.first_timeout_reply_ms.len(), seat.first_timeout_ticks.len());
+    let late = seat.first_timeout_reply_ms[0].expect("tick 1's reply came before the game ended");
+    assert!((110.0..2000.0).contains(&late), "{late}");
 }

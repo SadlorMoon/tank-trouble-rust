@@ -18,7 +18,8 @@ def health(i):
 
 def telemetry(case):
     n = len(case["seats"])
-    seats = [{"team": None if n == 2 else i//2,
+    teams = case.get("teams") or [None]*n
+    seats = [{"team": teams[i],
               "say_submitted": 0, "say_sent": 0, "say_delivered": 0, "say_received": 0,
               "friendly_hits": 0, "friendly_kills": 0, "suicides": 0, "first_death": None,
               "crashed_at": None, "timeouts": 0, "invalid_replies": 0} for i in range(n)]
@@ -75,40 +76,90 @@ class TrainingTests(unittest.TestCase):
         obj = t.snapshot(self.run, self.src, "./run.sh")
         self.assertTrue(os.access(t.verify_object(self.run, obj)/"run.sh", os.X_OK))
 
-    def test_plan_limits_prior_candidate_and_explicit_choice(self):
-        for track, count in [("standard", 4), ("free", 7)]:
-            d = self.run/track
+    def test_plan_has_no_evaluation_limit_and_fixed_items(self):
+        # T23: the number of full evaluations is not capped by this tool; the package's
+        # game budget (enforced by the arena) is the only limit, and the tier cannot change.
+        d = self.run/"free"
+        d.mkdir()
+        state = t.init(d, "free", self.binary)
+        state["versions"]["v0"] = self.obj
+        for num in range(1, 7):
+            job = t.start(d, state, "full", None, self.obj, t.DEFAULT_SEED, "classic")
+            state = t.load(d/"training.json")
+            self.assertEqual(state["full_count"], num)
+            self.assertIsNone(state["best"])
+            self.assertEqual(len(job["cases"]), 78)
+            self.assertEqual(job["cases"][-1]["opponent"], "v"+str(num-1))
+            # Every evaluation deals the same nine items in 3a and 3b.
+            self.assertEqual([c["draw"] for c in job["cases"][28:46:2]], list(range(9)))
+            self.assertEqual(job["cases"][29]["draw"], 0)
+            with self.assertRaises(ValueError):
+                t.start(d, state, "full", None, self.obj, t.DEFAULT_SEED, "classic")
+            state["active"] = None
+        with self.assertRaisesRegex(ValueError, "档位"):
+            t.init(d, "saver", self.binary)
+        job = t.start(d, state, "best", "v2", None, t.DEFAULT_SEED, "classic")
+        self.assertEqual(state["best"], "v2")
+        self.assertEqual(job["previous"], "v1")
+        self.assertEqual(len(job["cases"]), 28)
+        self.assertEqual(len(t.schedule("best", 2, "v1", 1)), 14)
+
+    def test_budget_is_checked_before_a_job_is_charged(self):
+        d = self.run/"saver"
+        d.mkdir()
+        state = t.init(d, "saver", self.binary)
+        state["versions"]["v0"] = self.obj
+        status = {"tier": "saver", "max_games": 400, "used_games": 350, "remaining_games": 50}
+        with patch.object(t, "package_budget", return_value=status):
+            with self.assertRaisesRegex(ValueError, "还剩 50 局，这次要 78 局"):
+                t.start(d, state, "full", None, self.obj, t.DEFAULT_SEED, "classic", binary=self.binary)
+            job = t.start(d, state, "coverage", "v0", None, t.DEFAULT_SEED, "classic", binary=self.binary)
+        self.assertEqual(len(job["cases"]), 36)
+
+    def test_team_lineups_rotate_seats_and_score_the_whole_team(self):
+        with self.assertRaises(ValueError):
+            t.parse_lineup("me,me")
+        with self.assertRaises(ValueError):
+            t.parse_lineup("me|me")
+        with self.assertRaises(ValueError):
+            t.parse_lineup("me,bob|laika")
+        with self.assertRaises(ValueError):
+            t.parse_lineup("me,me,me,me,me|laika,laika,laika,laika")
+        cases = t.schedule("teams", 1, "v3", 50, lineup="me,me|laika,laika|laika,laika", seeds=2)
+        self.assertEqual(len(cases), 6)
+        self.assertEqual([c["seats"] for c in cases[:3]], [
+            ["v3", "v3", "laika", "laika", "laika", "laika"],
+            ["laika", "laika", "laika", "laika", "v3", "v3"],
+            ["laika", "laika", "v3", "v3", "laika", "laika"]])
+        self.assertEqual(cases[1]["teams"], [0, 0, 1, 1, 2, 2])
+        self.assertEqual(cases[1]["candidate_slots"], [4, 5])
+        self.assertEqual(cases[1]["team_slots"], [4, 5])
+        mixed = t.schedule("teams", 1, "v3", 50, lineup="me,laika|laika,laika", seeds=1)
+        self.assertEqual(mixed[0]["candidate_slots"], [0])
+        self.assertEqual(mixed[0]["team_slots"], [0, 1])
+        doc = telemetry(mixed[0])
+        doc["scores"] = [0, 1, 0, 0]  # the Laika teammate survived: the team won
+        self.assertEqual(t.score(doc, mixed[0])[:2], ("normal", "win"))
+        job = dict(kind="teams", version="v3", versions={"v3": self.obj}, cases=cases)
+        result = t.summarize([sample(c) for c in cases], job)
+        self.assertTrue(result["ok"], result["pair_and_draw_errors"])
+        self.assertEqual(result["groups"]["say_on"]["opponent"], "me,me|laika,laika|laika,laika")
+        broken = [sample(c) for c in cases]
+        broken[2]["case"] = dict(broken[2]["case"], side=0)
+        self.assertFalse(t.summarize(broken, job)["ok"])
+        cmd = t.command_for(self.binary, cases[1], self.run, {"v3": self.obj}, self.run/"x.json")
+        self.assertEqual(cmd[cmd.index("--teams")+1], "0,0,1,1,2,2")
+        with self.assertRaisesRegex(ValueError, "v1"):
+            d = self.run/"lineup"
             d.mkdir()
-            state = t.init(d, track, self.binary)
-            state["versions"]["v0"] = self.obj
-            for num in range(1, count+1):
-                job = t.start(d, state, "full", None, self.obj, t.DEFAULT_SEED, "classic")
-                state = t.load(d/"training.json")
-                self.assertEqual(state["full_count"], num)
-                self.assertIsNone(state["best"])
-                self.assertEqual(len(job["cases"]), 70)
-                self.assertEqual(job["cases"][-1]["opponent"], "v"+str(num-1))
-                self.assertEqual(job["cases"][28]["draw"], (num-1)*7)
-                self.assertEqual(job["cases"][29]["draw"], (num-1)*7)
-                with self.assertRaises(ValueError):
-                    t.start(d, state, "full", None, self.obj, t.DEFAULT_SEED, "classic")
-                state["active"] = None
-            if track == "standard":
-                with self.assertRaisesRegex(ValueError, "上限"):
-                    t.start(d, state, "full", None, self.obj, t.DEFAULT_SEED, "classic")
-                with self.assertRaises(ValueError):
-                    t.init(d, "free", self.binary)
-            job = t.start(d, state, "best", "v2", None, t.DEFAULT_SEED, "classic")
-            self.assertEqual(state["best"], "v2")
-            self.assertEqual(job["previous"], "v1")
-            self.assertEqual(len(job["cases"]), 28)
-            self.assertEqual(len(t.schedule("best", 2, "v1", 1)), 14)
-            self.assertEqual(state["full_count"], count)
+            state = t.init(d, "free", self.binary)
+            state["versions"]["v3"] = self.obj
+            t.start(d, state, "teams", "v3", None, 1, "classic", lineup="me,me|v1,v1")
 
     def test_resume_keeps_failures_and_same_ticket(self):
         # Only run three rows; record both a failure and an interrupted attempt on disk.
         (self.run / "runs").mkdir()
-        state = t.init(self.run/"runs", "standard", self.binary)
+        state = t.init(self.run/"runs", "saver", self.binary)
         state["versions"]["v0"] = self.obj
         job = t.start(self.run, state, "full", None, self.obj, 10, "classic")
         job["cases"] = job["cases"][:4]
@@ -155,8 +206,8 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual(t.score(doc, case)[:2], ("invalid", None))
 
     def test_fixed_pairs_complete_exposure_and_chat_only_control(self):
-        for kind, count in [("full", 70), ("coverage", 36), ("teams", 40)]:
-            cases = t.schedule(kind, 1, "v1", 123)
+        for kind, count in [("full", 78), ("coverage", 36), ("teams", 40)]:
+            cases = t.schedule(kind, 1, "v1", 123, chat="both")
             self.assertEqual(len(cases), count)
             job = dict(kind=kind, version="v1", versions={"v1": self.obj, "v0": self.obj}, cases=cases)
             rows = [sample(c) for c in cases]
@@ -164,7 +215,7 @@ class TrainingTests(unittest.TestCase):
             self.assertTrue(result["ok"])
             if kind == "full":
                 self.assertTrue(result["groups"]["4"]["same_version"])
-                self.assertEqual(len(result["groups"]["3a"]["missing_by_seat"][0]), 2)
+                self.assertEqual(result["groups"]["3a"]["missing_by_seat"], [[], []])
             elif kind == "coverage":
                 self.assertEqual(result["groups"]["9b"]["missing_by_seat"], [[], []])
             for i, c in enumerate(cases):

@@ -18,6 +18,7 @@ pub use self::death_ray::{
     DeathRaySnapshot, DEATHRAYLIFETIME, DEATHRAYWARMUPTIME, DEATHRAY_MIN_RADIUS,
 };
 pub use self::mine::{
+    MINE_PROBE_RADIUS,
     MineSnapshot, MINEDEADLY, MINEDETONATETIME, MINEFRAGMENTS, MINEHITCHECKINTERVALS, MINENUMBER,
     MINESPEED,
 };
@@ -917,11 +918,16 @@ impl SpecialWeapons {
         }
     }
 
-    pub(crate) fn projectile_ticks_left(&self) -> Vec<u32> {
+    /// Remaining life per visible projectile. Fragments have none: they fly until they
+    /// reach a wall, then fade out harmlessly, so they report `None` rather than 0.
+    pub(crate) fn projectile_ticks_left(&self) -> Vec<Option<u32>> {
         self.flights
             .iter()
             .filter(|flight| !matches!(flight.mode, FlightMode::Frag { detonated: true }))
-            .map(|flight| flight.ticks_left)
+            .map(|flight| match flight.mode {
+                FlightMode::Fragment { .. } => None,
+                _ => Some(flight.ticks_left),
+            })
             .collect()
     }
 

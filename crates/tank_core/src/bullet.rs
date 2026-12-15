@@ -276,11 +276,28 @@ impl Bullet {
         events: &mut Vec<SimEvent>,
         custom_teams: Option<&[u8; MAX_TANKS]>,
     ) -> bool {
+        self.advance_traced(maze, tanks, hits, events, custom_teams, |_, _| {})
+    }
+
+    /// `advance`, also reporting each turn: the point before a wall bounce step
+    /// (`true`), and the point where equipment turned the bullet (`false`). The SDK
+    /// bullet preview uses it, so the preview and the game run the same code.
+    pub(crate) fn advance_traced(
+        &mut self,
+        maze: &Maze,
+        tanks: &mut [Tank],
+        hits: &mut Vec<Hit>,
+        events: &mut Vec<SimEvent>,
+        custom_teams: Option<&[u8; MAX_TANKS]>,
+        mut turned: impl FnMut(Point, bool),
+    ) -> bool {
         let mut leaving_muzzle = self.ticks_left == BULLET_LIFETIME;
         let mut bounce_pos: Option<Point> = None;
         for _ in 0..BULLET_SUBSTEPS {
+            let before = self.position;
             let bounced = bounce_step(maze, &mut self.position, &mut self.step).is_some();
             if bounced {
+                turned(before, true);
                 bounce_pos.get_or_insert(self.position);
             }
             leaving_muzzle &= !bounced;
@@ -290,6 +307,7 @@ impl Bullet {
                     .filter(|(time, _)| *time == 0.0)
                 {
                     self.step = reflect(self.step, normal);
+                    turned(self.position, false);
                     if tank.equipment() == Some(crate::EquipmentKind::ElToro) {
                         tank.toro_visuals.hits.push((self.position, self.step));
                     }
