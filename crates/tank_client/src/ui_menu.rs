@@ -594,7 +594,7 @@ impl ClientApp {
         label_c(v, 400.0, 383.0, 300.0, format!("第 {}/{} 页 · 共 {} 条", self.replay_page + 1, pages, total), 14.0, false, TEXT_SUB);
         button(v, UiRect::new(670.0, 366.0, 110.0, 34.0), (start + REPLAY_ROWS < total).then_some(UiHit::ReplayPageNext), "下一页 ›", Look::Ghost);
         let hint = if self.keys_shown() {
-            "看回放时：空格 暂停 · ←→ 快退快进 · ↑↓ 跳到击杀 · G 接管操作 · Esc 菜单"
+            "看回放时：空格 暂停 · ←→ 快退快进 · ↑↓ 跳到击杀 · Esc 菜单"
         } else {
             "看回放时：点屏幕叫出下面的控制条，可以暂停、拖进度、自己接着打"
         };
@@ -685,7 +685,7 @@ impl ClientApp {
                 rows.push((Some(UiHit::SettingsToggleSkin), "原版贴图", format!("关掉后用简单图形画坦克{}", self.key_hint("（V）")), RowCtl::Switch(self.session.use_skin())));
                 rows.push((Some(UiHit::DevSpawnCrate), "刷一个道具箱", format!("测试用{}", self.key_hint("（C）")), RowCtl::Action("刷箱")));
                 if self.keys_shown() {
-                    label(v, 186.0, 260.0, 594.0, "其他快捷键：R 重开 · F4 帧数显示 · G 回放里接管操作", 14.0, false, TEXT_MUTED);
+                    label(v, 186.0, 260.0, 594.0, "其他快捷键：R 重开 · F4 帧数显示", 14.0, false, TEXT_MUTED);
                 }
             }
         }

@@ -52,7 +52,7 @@
 | `tank_server` | `crates/tank_server/` | 联机房间与静态资源 HTTP/WebSocket 服务器（2～8 人自由编队、权威 25Hz 帧广播、真人短按开火边沿有界队列、非真人瞄准剥离、内置子进程 `ModBot` 队聊互通、仅限本机回环 + 同源 `Origin` 校验的 `/api/preferences` 与 `4 MiB` `/api/replays/save`；静态文件带 `ETag`，浏览器再开只拿 `304`；局域网 / 外网浏览器拿 gzip（压一次存内存，`flate2`），本机回环不压缩；HTTP/1.1 连接保持（keep-alive），一条连接连续答多个文件，空闲 5 秒或第 1000 个请求后关，`Connection: close`、HTTP/1.0、`400`/`413`/`5xx` 答完即关，同一条连接上后来的 WebSocket 升级照常进游戏）。 |
 | `tank_arena` | `crates/tank_arena/` | 无头 Bot 评测器与联机桥接 CLI：支持 `rules --json` 单源规则导出、多子进程 JSON-Lines 对战评测，以及 `tank_arena connect` 将任意本地 SDK Bot 无缝接入远程联机房间（`SeatRole::BotBridge`）。 |
 | `tank_sim_wasm` | `crates/tank_sim_wasm/` | 供外部 AI Bot 推演的零作弊 WebAssembly 物理模拟器源码（编译产出 `sdk/sim.wasm`，60 种子 `16,378` 帧 `unexplained = 0`）。 |
-| `tank_client` | `crates/tank_client/` | 纯 Rust 零浏览器/OS 依赖客户端内核：`Painter` 抽象、75+5 张原版贴图 19 色预乘染色（含 `Tank.swf #304` 五层经典侧视 HUD 坦克）、三键区 9 连点边沿队列、真人无限角速鼠标与移动端触屏虚拟摇杆（含 `ActiveAimSource` 混合输入仲裁与 `+90°` 软横屏逆映射）、120Hz 帧间插值与呈现相机屏震精确逆变换、原版 4 层遮挡特效系统、`/?vfx=1` 十舞台展台、31 音效状态机、白底游戏菜单（对战中只留右上角半透明 `☰`，点开才展开首页和五个二级页；`ui_menu.rs`）、子弹按开火坦克着色与可开关的子弹轨迹（`bullet_trails.rs`，默认关）、WebSocket 联机状态机（含 `to_state_bytes` 隐藏状态纠偏回放重锚）与 `O(T+A)` 百帧关键帧回放器（`G` 残局接管 / `Backspace` 退回）。 |
+| `tank_client` | `crates/tank_client/` | 纯 Rust 零浏览器/OS 依赖客户端内核：`Painter` 抽象、75+5 张原版贴图 19 色预乘染色（含 `Tank.swf #304` 五层经典侧视 HUD 坦克）、三键区 9 连点边沿队列、真人无限角速鼠标与移动端触屏虚拟摇杆（含 `ActiveAimSource` 混合输入仲裁与 `+90°` 软横屏逆映射）、120Hz 帧间插值与呈现相机屏震精确逆变换、原版 4 层遮挡特效系统、`/?vfx=1` 十舞台展台、31 音效状态机、白底游戏菜单（对战中只留右上角半透明 `☰`，点开才展开首页和五个二级页；`ui_menu.rs`）、子弹按开火坦克着色与可开关的子弹轨迹（`bullet_trails.rs`，默认关）、WebSocket 联机状态机（含 `to_state_bytes` 隐藏状态纠偏回放重锚）与 `O(T+A)` 百帧关键帧回放器（只回放，不能接管，12-15 删掉了 `G` 残局接管）。 |
 | `tank_web` | `crates/tank_web/` | `wasm-bindgen` + `web-sys` 浏览器薄壳：真实 DPR 硬件加速 Canvas 2D 合批绘制、Web Audio `-10dB` 动态压缩混音与手势解锁、透明 `#tank-ime-input` 中文输入法与剪贴板、`sessionStorage` 重连令牌、`4 MiB` 会话回放环与逐条确认 `outbox` 可靠持久化、`/?bench=1` 压测入口。 |
 | `tank_desktop` | `crates/tank_desktop/` | Windows 轻量原生 WebView2 桌面壳（内嵌本地随机回环端口 `127.0.0.1:0` `tank_server` 与独立 WebView2 数据目录，支持 `--lan`）。 |
 
@@ -161,7 +161,7 @@ py -3 tools/publish_sdk_blackbox.py --build --platform windows --out <全新的�
    - 第 3 次盲测用的是 `sdk-blackbox@1ed96d3`；第 4 次改用新包 `sdk-blackbox@e103ab7`（含 `sim_probe`、逐拍复盘、多局录像局号等），提示词用 [ROADMAP 附录 A](./ROADMAP.md) 的 12-14 修订版（目标改回“尽量强”） 标准档。只给测试者黑盒包，不附历史 Bot、主干源码或验收资料。
 3. **下一阶段按 [ROADMAP](./ROADMAP.md) 执行**。
    - T12 和 T13 已联合发布。[第 3 次盲测](./blind_tests/第3次.md) 已验收归档（`main@29c6d4a`）。第 4 次用前三次同一模型（用户 12-14 定），待用户启动，独立复测请另选未公开种子。
-   - T7 的显示部分已在代码里做完：左右卡片、立绘、角落队聊（人类只读）、头顶想法（仅自己、队友、观众实时可见）、观战与回放实时按键、击杀播报、作者颜色、回放击杀标记与跳转。都还没在真机上试玩，试玩清单见 ROADMAP T6.12。立绘屏蔽开关用户 12-13 决定不做。
+   - T7 的显示部分已在代码里做完：左右卡片、立绘、队聊（人类只读；12-15 起放在本队空格合成的队聊框里，没有空格时是卡片气泡，不再有角落队聊）、头顶想法（仅自己、队友、观众实时可见；12-15 起写在头顶名牌里）、观战与回放实时按键（12-15 起是卡片底部横着一排）、击杀播报、作者颜色、回放击杀标记与跳转。都还没在真机上试玩，试玩清单见 ROADMAP T6.12。立绘屏蔽开关用户 12-13 决定不做。
 4. **时限**。外部 Bot 在 Arena 和 connect 的标准回包时限均为 25 ms，物理步长为 40 ms。非标准运行在文本和 JSON 报告中标记。
 
 桌面保存依赖回环来源：本机默认启动即可。给局域网联机请用 `--lan`（通配监听，壳仍访问回环）；若显式 `--bind <某个局域网地址>`，壳也只能访问该地址，网络隔离策略不会开放本机文件接口。

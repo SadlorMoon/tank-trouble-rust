@@ -1820,10 +1820,9 @@ impl PlayShellState {
             Some(slot) => slot.to_string(),
             None => String::from("null"),
         };
-        let (replay_tick_json, replay_total_json, in_takeover) = match self.app.replay_tick_summary()
-        {
-            Some((cur, tot, tk)) => (cur.to_string(), tot.to_string(), tk),
-            None => (String::from("null"), String::from("null"), false),
+        let (replay_tick_json, replay_total_json) = match self.app.replay_tick_summary() {
+            Some((cur, tot)) => (cur.to_string(), tot.to_string()),
+            None => (String::from("null"), String::from("null")),
         };
         let ime_focused = self.app.has_active_text_field();
         let force_landscape = self.app.force_landscape_active();
@@ -1836,7 +1835,7 @@ impl PlayShellState {
         format!(
             "{{\"booted\":true,\"menu_open\":{},\"mode\":{},\"active_tab\":\"{}\",\
              \"online_state\":\"{}\",\"your_slot\":{},\"is_host\":{},\"occupied_seats\":{},\
-             \"replay_tick\":{},\"replay_total_ticks\":{},\"in_takeover\":{},\
+             \"replay_tick\":{},\"replay_total_ticks\":{},\
              \"ime_focused\":{},\"force_landscape\":{},\
              \"tick\":{},\"round\":{},\"scores\":{},\
              \"tank_count\":{},\"alive_tanks\":{},\"maze_cols\":{},\"maze_rows\":{},\
@@ -1853,7 +1852,6 @@ impl PlayShellState {
             occupied_seats,
             replay_tick_json,
             replay_total_json,
-            in_takeover,
             ime_focused,
             force_landscape,
             snap.tick(),

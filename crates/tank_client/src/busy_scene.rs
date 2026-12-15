@@ -159,6 +159,7 @@ impl BusyBenchHarness {
             use_skin: true,
             max_bullets: 8,
             seat_extras: None,
+            team_chat: None,
             portraits: None,
             // The busy bench measures the worst case, so the optional trails are on.
             bullet_trails: true,

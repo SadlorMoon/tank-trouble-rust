@@ -9,7 +9,7 @@
 ### 1.1 双基线声明（视觉手感基线 vs 功能协议基线）
 
 - [x] **手感、浅色 4399 画面与菜单唯一基线：`main@2af1767`（`crates/tank_debug_app`）**
-  - 当年纯净 4399 原生桌面端终版 `2af1767`（2026-12-08，紧接 `a1c9cc7` 删除桌面调试端之前）完整定型了原版 4399 的纯白舞台（`PAGE = 0xFFFFFF`）、浅灰迷宫地面（`FLOOR = 0xE6E6E6`）、深灰方头墙体（`WALL = 0x4D4D4D`）、1px 纯黑外框、19 色预乘染色精灵、预烘 1:1 像素烟云与 30 相位护盾图块、9 连点不吞键队列、25Hz 逻辑 + 任意高刷帧间插值、右侧 9 钮快捷栏、不挤压战场的 760×540 浅色 4-Tab 悬浮弹窗、31 种音效状态机、回放变速/跳帧/残局接管及观战头顶名牌/击杀流。
+  - 当年纯净 4399 原生桌面端终版 `2af1767`（2026-12-08，紧接 `a1c9cc7` 删除桌面调试端之前）完整定型了原版 4399 的纯白舞台（`PAGE = 0xFFFFFF`）、浅灰迷宫地面（`FLOOR = 0xE6E6E6`）、深灰方头墙体（`WALL = 0x4D4D4D`）、1px 纯黑外框、19 色预乘染色精灵、预烘 1:1 像素烟云与 30 相位护盾图块、9 连点不吞键队列、25Hz 逻辑 + 任意高刷帧间插值、右侧 9 钮快捷栏、不挤压战场的 760×540 浅色 4-Tab 悬浮弹窗、31 种音效状态机、回放变速/跳帧（残局接管 12-15 已删）及观战头顶名牌/击杀流。
   - **为何严格排除 `dev-arena@223fb80`**：`dev-arena@223fb80`（2026-12-04）是早期魔改实验分支，包含 `crates/tank_debug_app/src/theme.rs`（内置 `neon_cyber`、`tactical_blueprint`、`esports_contrast` 等深色霓虹电竞主题）、`src/arena_menu.rs` 与 `src/render/overlay.rs`，直接违背 `docs/DECISIONS.md` 已拍板的**「纯 4399 浅色极简审美（白底、浅灰迷宫、深灰墙、鲜明坦克色），严禁引入深色霓虹电竞风」**铁律，且缺少 `2af1767` 后补齐的 `SimEvent` 武器击杀归因、`replay_player.rs` 与 `spectator_hud.rs`。因此移植时**严禁**从 `dev-arena@223fb80` 拷入任何主题或菜单代码。
 - [x] **功能、协议与规则唯一基线：`main@6a10d01`（当前主干）**
   - `2af1767` 之后主干演进出的所有正式规则、协议与跨端能力必须 100% 保留或按新约束升级，包括：`MAX_PLAYABLE_TANKS = 8`（2～8 人自由编队 + 全友伤，移除隐式 6 人 3v3）、5 种内置 AI 性格与社区扩展 Bot、`T0.5` 联机/多 Bot 开局回显确认状态机、`T2.1` 12 种 `SimEvent` 事件流、`T3` `SeatRole::BotBridge` 外部 SDK Bot 同房对战、`T4` 队内自由文字扩展协议（`*_ext` 编解码与 `.ttrep` v2 `TeamSay`，UI 展示留待 `T7`）、`.ttrep` v2 自动保存与最近 100 局滚动保留、Mod 皮肤/音效/特效包动态发现与切换（2026-12-14 注：特效包在新版客户端里一直没接上，已随 T16 瘦身去掉，见 `backup/README.md`）、真人专属经典鼠标 360° 瞄准、移动端触屏摇杆/开火/横竖屏/安全区/软键盘避让、中文输入法与剪贴板粘贴、移动端首次手势音频解锁、以及 `tank_desktop.exe`（WebView2 `127.0.0.1:0` 随机端口）本地 HTTP 确认落盘存储。
@@ -17,7 +17,7 @@
 ### 1.2 目标三层架构与 6 条防返工硬约束（对齐 `docs/ROADMAP.md` §六.2 & §六.4）
 
 - [x] **`crates/tank_client`（纯 Rust 客户端内核，零浏览器/OS API 依赖）**
-  - 统一承载：按键状态机与 9 连点边沿队列、经典/新版鼠标控制采样、移动端虚拟摇杆向量到 5-bit 输入转换、25Hz 固定步长推进与高刷帧间插值（`Snapshots` / `RenderFrame`）、全部 VFX 粒子物理与预烘图块请求、31 种音效推导状态机（`SoundTracker`）、舞台/底栏 HUD/右侧快捷栏/4-Tab 悬浮弹窗/回放底栏/观战名牌与击杀流的全部几何布局和指针命中检测、本地 `RoundRecorder` 录制、联机客户端状态机（含 `T0.5` 开局回显状态机与 `T4` `*_ext` 收发）、`.ttrep` v1/v2 回放与残局接管。
+  - 统一承载：按键状态机与 9 连点边沿队列、经典/新版鼠标控制采样、移动端虚拟摇杆向量到 5-bit 输入转换、25Hz 固定步长推进与高刷帧间插值（`Snapshots` / `RenderFrame`）、全部 VFX 粒子物理与预烘图块请求、31 种音效推导状态机（`SoundTracker`）、舞台/底栏 HUD/右侧快捷栏/4-Tab 悬浮弹窗/回放底栏/观战名牌与击杀流的全部几何布局和指针命中检测、本地 `RoundRecorder` 录制、联机客户端状态机（含 `T0.5` 开局回显状态机与 `T4` `*_ext` 收发）、`.ttrep` v1/v2 回放（残局接管 12-15 已删）。
   - 每帧直接通过平台无关的 **`Painter` 画图接口（`crates/tank_client/src/painter.rs`，不做二进制指令流或 JS 播放器）** 绘制画面并产出 **`SoundCue` 音效触发队列**，可在原生测试中直接无头断言。
 - [x] **`crates/tank_web`（`wasm-bindgen` + `web-sys` 浏览器薄壳执行层）**
   - **真实 DPR 直绘 Canvas 2D**：直接调用 `web_sys::CanvasRenderingContext2d`，按真实 `window.devicePixelRatio`（桌面最高 `3.0x`、移动最高 `2.5x`）设置物理像素帧缓冲，绝不在 WASM 内存里做整屏 CPU 像素软光栅再拷回 Canvas。
@@ -150,15 +150,14 @@
 - [x] **多声道混音限流与防削波保护（`Mixer`）**（`src/audio.rs:1206-1400`、`web/js/audio.js:5-24, 229-240`）
   - 并发发声上限与同族声部节流（反弹族、破片撞墙族、加特林族独立冷却/并发上限），Web Audio 主总线挂载 `DynamicsCompressorNode`（阈值 `-10dB`, ratio `6:1`）确保 8 车乱斗连环爆炸绝不破音。
 
-### 2.8 回放播放、变速、跳帧与残局接管（`src/replay_player.rs`）
+### 2.8 回放播放、变速与跳帧（`src/replay_player.rs`）
 
 - [x] **预扫描百帧关键帧索引（`KEYFRAME_INTERVAL = 100`）与击杀红点标记（`kill_ticks`）**（`src/replay_player.rs:9-10, 48-98`）
   - 加载 `.ttrep` 时一次性快进扫描全片，每 100 tick 保存一份 `Battle::to_state_bytes()` 二进制关键帧，并记录所有发生击毁的 `kill_ticks` 供进度条渲染红色击杀刻度点。
 - [x] **五档变速（`0.25x / 0.5x / 1.0x / 2.0x / 4.0x`）、任意拖拽跳帧（`seek`）与单步进退**（`src/replay_player.rs:10, 192-258`）
   - 拖动进度条或点按 `◀ 步退` / `步进 ▶` 时，从最近的前置百帧关键帧瞬间反序列化并快进至目标 tick（任意位置跳帧 `< 2ms`），自动重置 VFX/音效序号；播至末尾按播放键或 `Space` 自动回到帧 0 重播。
-- [x] **任意时刻残局接管（Endgame Takeover）与比特精确退回原片**（`src/replay_player.rs:263-345`）
-  - 在回放任意帧可选择场上任一槽位按 `G` 或点击「残局接管」立即亲自操控该坦克（支持键盘、鼠标或手机摇杆），其余所有存活坦克自动由实时 `LaikaBot` + `WorldThreats` 接手继续真刀真枪对战；
-  - 按 `Backspace` 或点击「退出接管」时，通过接管起点 `takeover_origin_tick` 从关键帧 **100% 比特精确还原**回原录像暂停画面，分毫不差。
+- **~~任意时刻残局接管与比特精确退回原片~~（2026-12-15 用户要求删掉：回放就是回放，不能接管）**
+  - `G` / `Backspace` 键、「残局接管」「退出接管」和选席按钮、接管横幅及接管用的实时 `LaikaBot` 都已删；回放和观战时手机摇杆、开火键不显示。
 
 ### 2.9 防遮挡头顶名牌与击杀播报（`src/spectator_hud.rs`）
 
@@ -171,7 +170,7 @@
 - [x] **右上角权威武器徽章击杀流（`draw_kill_feed`，上限 4 条、3.5 秒滑入渐隐）**（`src/spectator_hud.rs:20-21, 212-241, 1770-1885, 2077-2117`）
   - 基于 `SimEvent::Kill { owner, victim, weapon }` 权威事件生成 `[击杀者] [彩色武器胶囊] [被击毁者]`（自毁显示 `[玩家] [自爆]`），9 种击毁武器（普通弹/激光/破片/加特林/追踪弹/遥控弹/死光/地雷/斗牛）各配独立浅色高对比胶囊，自动避让右侧快捷栏绝不重叠。
 - [x] **紧凑悬浮回放控制底栏（`draw_replay_bar` & `replay_bar_hit_test`）**（`src/spectator_hud.rs:252-262, 1887-2062`）
-  - 集成播放/暂停、单步退/进、带红色击杀刻度的可拖拽进度条、当前帧/总时长读数、五档倍速切换、接管槽位选择与接管/退出按钮。
+  - 集成播放/暂停、单步退/进、带红色击杀刻度的可拖拽进度条、当前帧/总时长读数、五档倍速切换和退出按钮（接管按钮 12-15 已删）。
 
 ---
 
@@ -224,7 +223,7 @@
   - 必须保留：
     1. 支持 `关闭`、`4399 原版经典瞬转（默认开启时样式：mode = 1，车体 360° 瞬转直指光标、距离 > 60px 直行前进、贴墙丝滑摆炮、左键开火、遥控导弹瞬转跟光标）` 与“公平”（mode = 2，用户 12-15 改：10°/tick 量化转向 + 45° 油门锥，不倒车，遥控导弹用左右键按原版转速转，只发 5 个键）；三人同屏模式鼠标固定操控 P3；
     2. 启用且光标在画布内且未开弹窗时隐藏系统指针，按原版 `GameTank.swf` 绘制光标十字 `scopeCross` 与 60px 拴绳圆环 `scopeCircle`（仅公平模式 `> 60px` 会前进时切高亮帧 2）；
-    3. **公平边界**：鼠标瞄准坐标仅允许绑定本地真人操控槽位（单机真人槽、联机 `SeatRole::Human` 本人槽、回放残局接管槽），AI 槽位一律传 `None`。
+    3. **公平边界**：鼠标瞄准坐标仅允许绑定本地真人操控槽位（单机真人槽、联机 `SeatRole::Human` 本人槽；回放不能接管），AI 槽位一律传 `None`。
 - [x] **移动端触屏操控全套体验（单摇杆双模式 + 独立防丢帧开火 + 键位编辑器 + 横竖屏/安全区/软键盘避让）**
   - 源码坐标：`web/app.js:42-73, 432-1088, 2289-2327, 2870-2993`、`web/index.html:1-120`（`viewport-fit=cover`、`env(safe-area-inset-*)`、`body.force-landscape`）。
   - 必须保留：
@@ -264,7 +263,7 @@
 | **8** | `tank_net`（鼠标与 `T4` 队聊线缆） | 直接调 `ClientMsg::InputTick.encode()` 与 `ServerMsg::decode()` | 新增向后兼容帧尾扩展 **`encode_client_input_ext`** 与 **`decode_server_msg_ext`**（`tank_net/src/lib.rs:906-1103`），同时携带 `Option<MouseAimInput>` 与队内短消息 `NetTeamMsg` | 移植 `net_client.rs` 时一步到位使用 `encode_client_input_ext(tick, input_byte, checksum, mouse, say)` 与 `decode_server_msg_ext(raw)`；注意客户端 `InputTick.tick` 与每 64 帧附带的 `client_checksum` 对应**当前已完成步进的 `battle.tick()`**（对齐 `runtime.rs:561-565`）。 |
 | **9** | `tank_net::SeatRole` | 仅识别 `Human` / `ServerLaika` / `Spectator` | `SeatRole::BotBridge`（`= 1`）广泛用于服务端高阶 AI 席位与 `T3` `tank_arena connect` 外部接入 Bot（`room.rs:1369-1373`） | 大厅席位列表须为 `BotBridge` 显示 AI/外部 Bot 标识并计入 `ai_mask`；涂装判定必须先看 `team_of`，混战下仅名字以 `laika` 开头才用深灰，防止 `BotBridge` 席位全变灰色。 |
 | **10** | 高阶 AI 承载方式（`bot_pool.rs`） | `tank_debug_app/src/bot_pool.rs` 用本地 OS 线程 + `std::process::Command` 拉起 Python 子进程 | WASM 沙箱无子进程；本地 WASM 直接跑 `tank_ai::LaikaBot`，高阶性格（`EmbeddedBotKind` 内置免 Python 回退 + Python/社区脚本）与外部 Bot 由 `tank_server`（含 `tank_desktop` 内嵌服）承载 | **不移植 `bot_pool.rs` 的 OS 线程与子进程代码**；在 `tank_client` 中像 `web/app.js:1983-2058` 一样自动路由：全 Laika 阵容走本地零延迟 `Battle`，含 Master/Sniper/Rusher/Trapper/社区 Bot 阵容走 WebSocket 自动建房并进入 `T0.5` 回显开局状态机。 |
-| **11** | `tank_core::rules` & `sim` + `LaikaBot` | 无 `tank_core::rules` / `sim`；`LaikaBot` 无 `known_mines_count` | 新增 `tank_core::rules`（权威武器/物理参数表）、`tank_core::sim`；`LaikaBot` 保留 `status()` / `thought()` 并新增 `known_mines_count()`（`tank_ai/src/lib.rs:94-104`） | 本地对局与残局接管可直接从 `LaikaBot::thought()` 提取实时中文战术短语喂给透标头顶名牌第 2 行，无需额外字符串拼凑。 |
+| **11** | `tank_core::rules` & `sim` + `LaikaBot` | 无 `tank_core::rules` / `sim`；`LaikaBot` 无 `known_mines_count` | 新增 `tank_core::rules`（权威武器/物理参数表）、`tank_core::sim`；`LaikaBot` 保留 `status()` / `thought()` 并新增 `known_mines_count()`（`tank_ai/src/lib.rs:94-104`） | 本地对局可直接从 `LaikaBot::thought()` 提取实时中文战术短语喂给透标头顶名牌第 2 行，无需额外字符串拼凑。 |
 | **12** | 迷宫底图缓存键 `ArenaKey` | `render.rs:48-53` 仅比较 `(round, dimensions, wall_count, scene_size)` | 必须包含**全量 `wall_segments()` 坐标内容哈希** + 物理尺寸 + 缩放 + `(ox, oy)`（`hud_renderer.js:1327-1371`、`ROADMAP.md` §六.4 约束 ③） | 在 `tank_client` / `tank_web` 中对 `snapshot.wall_segments()` 全部线段端点做 64 位 FNV-1a 哈希写入 `ArenaKey`，彻底根除同回合号切回放/重同步时的旧迷宫残影。 |
 
 ---

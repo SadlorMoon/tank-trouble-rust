@@ -414,6 +414,9 @@ pub struct TouchController {
     force_landscape_active: bool,
     active_from_touch: bool,
     pinned_visible: bool,
+    /// No tank answers the controls here (a replay, an online
+    /// spectator): the joystick and fire button are hidden and let touches through.
+    no_seat: bool,
     editor_open: bool,
     joy_pointer_id: Option<i32>,
     joy_floating_origin: Option<(f32, f32)>,
@@ -441,6 +444,7 @@ impl TouchController {
             force_landscape_active: false,
             active_from_touch: false,
             pinned_visible: false,
+            no_seat: false,
             editor_open: false,
             joy_pointer_id: None,
             joy_floating_origin: None,
@@ -487,7 +491,15 @@ impl TouchController {
     }
 
     pub fn is_visible(&self) -> bool {
-        self.editor_open || self.pinned_visible || self.active_from_touch
+        self.editor_open || (!self.no_seat && (self.pinned_visible || self.active_from_touch))
+    }
+
+    /// See [`TouchController::no_seat`]. Called every frame by the UI.
+    pub fn set_no_seat(&mut self, no_seat: bool) {
+        if self.no_seat != no_seat {
+            self.no_seat = no_seat;
+            self.clear_active_touches();
+        }
     }
 
     /// Whether a finger is steering with the joystick.
@@ -765,6 +777,9 @@ impl TouchController {
             return Some(TouchUiAction::ToggleForceLandscape);
         }
 
+        if self.no_seat {
+            return None;
+        }
         let metrics = self.cluster_metrics(viewport);
 
         // 3. Multi-touch independent fire button (`pending_fire_taps` up to 9 + haptic pulse).
@@ -2155,6 +2170,27 @@ mod tests {
 
         assert!(touch.on_pointer_up(11));
         assert_eq!(touch.joy_vector(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn controls_hide_and_let_touches_through_when_no_tank_answers_them() {
+        let vp = Viewport::compute(844.0, 390.0, 2.0, 2.0);
+        let mut touch = TouchController::default();
+        touch.set_pinned_visible(true);
+        let (fire_x, fire_y) = (844.0 * 0.855, 390.0 * 0.66);
+        // Holding the joystick when the replay starts: the finger is let go.
+        assert!(touch.on_pointer_down(11, 844.0 * 0.14, 390.0 * 0.73, true, vp, false).is_some());
+        touch.set_no_seat(true);
+        assert!(!touch.is_visible());
+        assert_eq!(touch.joy_vector(), (0.0, 0.0));
+        assert_eq!(touch.on_pointer_down(22, fire_x, fire_y, true, vp, false), None);
+        assert!(!touch.hits_fixed_control(fire_x, fire_y, vp));
+        assert_eq!(touch.control_circles(vp), [None, None]);
+        assert!(!touch.sample_tick_input(None, 0).fire);
+        // Back in a game: the controls come back.
+        touch.set_no_seat(false);
+        assert!(touch.is_visible());
+        assert_eq!(touch.on_pointer_down(22, fire_x, fire_y, true, vp, false), Some(TouchUiAction::Consumed));
     }
 
     #[test]

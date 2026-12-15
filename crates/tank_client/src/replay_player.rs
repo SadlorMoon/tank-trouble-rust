@@ -1,31 +1,25 @@
 //! Pure-4399 `.ttrep` v1 & v2 replay player with 100-tick binary keyframes, red kill markers,
-//! five-tier playback speed, instant timeline scrubbing, bit-exact Endgame Takeover (`G` / `Backspace`),
-//! and a light-4399 floating replay control bottom bar.
-
-use std::borrow::Cow;
+//! five-tier playback speed, instant timeline scrubbing and a light-4399 floating replay
+//! control bottom bar. A replay only plays back what was recorded; nobody can step in.
 
 use tank_core::replay::ReplayActionIndex;
-use tank_ai::{LaikaBot, WorldThreats};
 use tank_core::{
     Battle, Hit, Point, RenderSnapshot, ReplayActionKind, SimEvent, TankInput, TtrepReplay,
     MAX_TANKS,
 };
 
 use crate::interpolate::{Interpolator, RenderFrame};
-use crate::mouse::MouseTickOutput;
 use crate::painter::{
     Affine2d, Painter, PathCmd, Rgba, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
-    STAGE_WIDTH,
 };
 use crate::render::TankColors;
 
-/// Committed 25 Hz replay or takeover step output: `(snapshot, authoritative_events, applied_inputs)`.
+/// Committed 25 Hz replay step output: `(snapshot, authoritative_events, applied_inputs)`.
 pub type ReplayStepInfo = (RenderSnapshot, Vec<SimEvent>, Vec<TankInput>);
 /// Keyframe snapshot interval in 25 Hz simulation ticks (`100` ticks = 4.0 seconds).
 pub const KEYFRAME_INTERVAL: u32 = 100;
 
 const BASE_TICK_MS: f64 = 40.0;
-const MAX_TAKEOVER_ACCUM_MS: f64 = 160.0;
 /// Real time a stalled frame may catch up in normal playback: the same 160 ms as
 /// live play (`session.rs` `MAX_ACCUM_MS`), so after a hitch a 1× replay drops the
 /// same time live play does and never runs ahead of it (T17). Slow tiers whose tick
@@ -48,9 +42,6 @@ const COL_RED_TINT: u32 = 0xFFF1F2;
 const COL_BLUE_ACTION: u32 = 0x1F2329;
 const COL_BLUE_HOVER: u32 = 0x3A3F47;
 const COL_BLUE_TINT: u32 = 0xF3F4F6;
-const COL_ORANGE_LIVE: u32 = 0xEA580C;
-const COL_ORANGE_HOVER: u32 = 0xC2410C;
-const COL_ORANGE_TINT: u32 = 0xFFF7ED;
 const COL_INK_DARK: u32 = 0x1E2430;
 const COL_INK_HOVER: u32 = 0x2D3648;
 const COL_TEXT_MAIN: u32 = 0x181C24;
@@ -134,8 +125,6 @@ pub enum ReplayBarAction {
     StepForward,
     SeekTick(u32),
     CycleSpeed,
-    CycleSlot,
-    ToggleTakeover,
     ExitReplay,
 }
 
@@ -146,8 +135,6 @@ enum BarHoverTarget {
     StepForward,
     Timeline,
     Speed,
-    Slot,
-    Takeover,
     Exit,
 }
 
@@ -178,15 +165,13 @@ impl BarRect {
 const RECT_PLAY: BarRect = BarRect::new(8.0, 6.0, 34.0, 30.0);
 const RECT_STEP_BACK: BarRect = BarRect::new(46.0, 6.0, 28.0, 30.0);
 const RECT_STEP_FWD: BarRect = BarRect::new(78.0, 6.0, 28.0, 30.0);
-const RECT_TIMELINE_HIT: BarRect = BarRect::new(112.0, 4.0, 238.0, 34.0);
+const RECT_TIMELINE_HIT: BarRect = BarRect::new(112.0, 4.0, 396.0, 34.0);
 const TRACK_LOCAL_X: f32 = 120.0;
 const TRACK_LOCAL_Y: f32 = 18.0;
-const TRACK_LOCAL_W: f32 = 222.0;
+const TRACK_LOCAL_W: f32 = 380.0;
 const TRACK_LOCAL_H: f32 = 6.0;
-const RECT_TIME_READOUT: BarRect = BarRect::new(354.0, 5.0, 116.0, 32.0);
-const RECT_SPEED: BarRect = BarRect::new(474.0, 6.0, 52.0, 30.0);
-const RECT_SLOT: BarRect = BarRect::new(530.0, 6.0, 68.0, 30.0);
-const RECT_TAKEOVER: BarRect = BarRect::new(602.0, 6.0, 82.0, 30.0);
+const RECT_TIME_READOUT: BarRect = BarRect::new(512.0, 5.0, 116.0, 32.0);
+const RECT_SPEED: BarRect = BarRect::new(632.0, 6.0, 52.0, 30.0);
 const RECT_EXIT: BarRect = BarRect::new(688.0, 6.0, 44.0, 30.0);
 
 struct BarGeometry {
@@ -286,12 +271,6 @@ struct ReplayKeyframe {
     active_aim: ActiveAimSlots,
 }
 
-struct TakeoverSession {
-    origin_tick: u32,
-    slot: usize,
-    bots: Vec<Option<LaikaBot>>,
-}
-
 /// Hands out `ReplayPlayer::load_id`s, unique for the life of the program.
 static NEXT_LOAD_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -312,12 +291,9 @@ pub struct ReplayPlayer {
     kill_owners: Vec<Option<usize>>,
     speed: ReplaySpeed,
     paused: bool,
-    selected_slot: usize,
-    takeover: Option<TakeoverSession>,
     accum_ms: f64,
     hovered: Option<BarHoverTarget>,
     bar_idle_ms: f64,
-    threats_scratch: WorldThreats,
     inputs_scratch: Vec<TankInput>,
     hits_scratch: Vec<Hit>,
 }
@@ -439,12 +415,9 @@ impl ReplayPlayer {
             kill_owners,
             speed: ReplaySpeed::X100,
             paused: false,
-            selected_slot: 0,
-            takeover: None,
             accum_ms: 0.0,
             hovered: None,
             bar_idle_ms: 0.0,
-            threats_scratch: WorldThreats::new(),
             inputs_scratch,
             hits_scratch,
         })
@@ -455,10 +428,9 @@ impl ReplayPlayer {
         self.replay.display_at(self.current_tick())
     }
 
-    /// Keys each seat held on the tick just played, as recorded. Empty at tick 0 and
-    /// during a takeover, when the recorded keys no longer drive the battle.
+    /// Keys each seat held on the tick just played, as recorded. Empty at tick 0.
     pub fn recorded_inputs_at_current_tick(&self) -> Vec<tank_core::TankInput> {
-        if self.is_takeover_active() || self.current_tick == 0 {
+        if self.current_tick == 0 {
             return Vec::new();
         }
         let count = usize::from(self.replay.tank_count);
@@ -513,41 +485,6 @@ impl ReplayPlayer {
         }
     }
 
-    pub fn is_takeover_active(&self) -> bool {
-        self.takeover.is_some()
-    }
-
-    pub fn takeover_slot(&self) -> usize {
-        self.takeover
-            .as_ref()
-            .map_or(self.selected_slot, |tk| tk.slot)
-    }
-
-    pub fn takeover_origin_tick(&self) -> Option<u32> {
-        self.takeover.as_ref().map(|tk| tk.origin_tick)
-    }
-
-    pub fn set_takeover_slot(&mut self, slot: usize) {
-        let count = self.battle.tanks().len().max(1);
-        self.selected_slot = slot % count;
-        if let Some(ref mut tk) = self.takeover {
-            let new_slot = self.selected_slot;
-            if tk.slot != new_slot {
-                self.battle.set_mouse_aim(tk.slot, None);
-                self.battle.set_remote_aim(tk.slot, None);
-                tk.slot = new_slot;
-                tk.bots = build_takeover_bots(&self.battle, self.replay.seed, tk.origin_tick, new_slot);
-            }
-        }
-    }
-
-    pub fn cycle_takeover_slot(&mut self) -> usize {
-        let count = self.battle.tanks().len().max(1);
-        let next = (self.takeover_slot() + 1) % count;
-        self.set_takeover_slot(next);
-        self.takeover_slot()
-    }
-
     pub fn current_tick(&self) -> u32 {
         self.current_tick
     }
@@ -566,11 +503,8 @@ impl ReplayPlayer {
     }
 
     /// Jumps to the run-up of the next (or previous) kill and pauses there. Returns the tick it
-    /// landed on, or `None` when there is no kill that way or a takeover is running.
+    /// landed on, or `None` when there is no kill that way.
     pub fn jump_to_kill(&mut self, forward: bool) -> Option<u32> {
-        if self.takeover.is_some() {
-            return None;
-        }
         let now = self.current_tick;
         let target = if forward {
             self.kill_ticks.iter().map(|&k| Self::kill_jump_target(k)).find(|&t| t > now)?
@@ -637,11 +571,7 @@ impl ReplayPlayer {
         if self.paused {
             return 1.0;
         }
-        let step_ms = if self.takeover.is_some() {
-            BASE_TICK_MS
-        } else {
-            BASE_TICK_MS / self.speed.multiplier()
-        };
+        let step_ms = BASE_TICK_MS / self.speed.multiplier();
         ((self.accum_ms / step_ms.max(1e-3)) as f32).clamp(0.0, 1.0)
     }
 
@@ -649,20 +579,9 @@ impl ReplayPlayer {
         self.interpolator.frame_f32(self.interpolation_alpha())
     }
 
-    /// Returns live tactical thought text for AI `slot` when Endgame Takeover is active.
-    pub fn takeover_ai_thought(&self, slot: usize) -> Option<&str> {
-        self.takeover
-            .as_ref()
-            .and_then(|tk| tk.bots.get(slot))
-            .and_then(Option::as_ref)
-            .map(LaikaBot::thought)
-    }
-
     /// Seeks to `target_tick` (`0..=total_ticks`) in at most 111 replay steps (including VFX prewarm) using the nearest
-    /// preceding 100-tick keyframe, resetting `Interpolator` cleanly. Automatically exits
-    /// Endgame Takeover if active.
+    /// preceding 100-tick keyframe, resetting `Interpolator` cleanly.
     pub fn seek_to_tick(&mut self, target_tick: u32) {
-        self.takeover = None;
         let clamped = target_tick.min(self.replay.total_ticks);
         let warm_start = clamped.saturating_sub(12);
         self.seek_warmup.clear();
@@ -707,9 +626,6 @@ impl ReplayPlayer {
     }
 
     pub fn step_forward_one(&mut self) {
-        if self.takeover.is_some() {
-            return;
-        }
         self.paused = true;
         self.accum_ms = 0.0;
         if self.current_tick < self.replay.total_ticks {
@@ -728,9 +644,6 @@ impl ReplayPlayer {
     }
 
     pub fn step_backward_one(&mut self) {
-        if self.takeover.is_some() {
-            return;
-        }
         self.paused = true;
         self.accum_ms = 0.0;
         let prev = self.current_tick.saturating_sub(1);
@@ -738,11 +651,6 @@ impl ReplayPlayer {
     }
 
     pub fn toggle_play_pause(&mut self) {
-        if self.takeover.is_some() {
-            self.paused = !self.paused;
-            self.accum_ms = 0.0;
-            return;
-        }
         if self.current_tick >= self.replay.total_ticks {
             self.seek_to_tick(0);
             self.paused = false;
@@ -752,88 +660,14 @@ impl ReplayPlayer {
         self.accum_ms = 0.0;
     }
 
-    /// Enters live Endgame Takeover (`G` key) on `slot` from the exact current `Battle` state,
-    /// spawning fair `visible_for(None)` `LaikaBot` opponents on all other slots.
-    pub fn enter_takeover(&mut self, slot: usize) -> bool {
-        let count = self.battle.tanks().len();
-        if slot >= count {
-            return false;
-        }
-        let origin_tick = self
-            .takeover
-            .as_ref()
-            .map_or(self.current_tick, |tk| tk.origin_tick);
-
-        for id in 0..count {
-            self.battle.set_mouse_aim(id, None);
-            self.battle.set_remote_aim(id, None);
-        }
-
-        let bots = build_takeover_bots(&self.battle, self.replay.seed, origin_tick, slot);
-        self.selected_slot = slot;
-        self.takeover = Some(TakeoverSession {
-            origin_tick,
-            slot,
-            bots,
-        });
-        self.paused = false;
-        self.accum_ms = 0.0;
-        self.interpolator = Interpolator::new(&self.battle);
-        true
-    }
-
-    /// Exits Endgame Takeover (`Backspace` key) and restores the original `.ttrep` replay
-    /// at `takeover_origin_tick` with 100% bit-exact `Battle` state in paused state.
-    pub fn exit_takeover(&mut self) {
-        let Some(tk) = self.takeover.take() else {
-            return;
-        };
-        self.seek_to_tick(tk.origin_tick);
-        self.paused = true;
-    }
-
-    /// Steps a single 25 Hz Endgame Takeover tick (for direct tick driving and unit tests).
-    pub fn step_takeover_tick(
-        &mut self,
-        human_input: TankInput,
-        mouse_sample: Option<MouseTickOutput>,
-    ) -> Option<(RenderSnapshot, Vec<SimEvent>, Vec<TankInput>)> {
-        self.takeover.as_ref()?;
-        Some(self.step_one_takeover_internal(human_input, mouse_sample))
-    }
-
-    /// Advances either normal replay playback (`40.0 / speed.multiplier()` ms per tick) or
-    /// active Endgame Takeover (`40.0` ms per tick), returning every committed tick's
-    /// `(snapshot, authoritative_events, applied_inputs)` for VFX, audio, and kill-feed consumers.
-    ///
-    /// `sample_takeover_step` is invoked **exclusively** on 40 ms takeover step boundaries
-    /// (`0` times during sub-tick `< 40 ms` frames or normal replay playback; `N` times on a
-    /// multi-step catch-up frame), preserving sub-tick keyboard/mouse/touch tap latches.
-    pub fn advance_playback_ms<F>(
-        &mut self,
-        dt_ms: f64,
-        mut sample_takeover_step: F,
-    ) -> Vec<ReplayStepInfo>
-    where
-        F: FnMut(usize, &RenderSnapshot) -> (TankInput, Option<MouseTickOutput>),
-    {
+    /// Advances replay playback (`40.0 / speed.multiplier()` ms per tick), returning every
+    /// committed tick's `(snapshot, authoritative_events, applied_inputs)` for VFX, audio,
+    /// and kill-feed consumers.
+    pub fn advance_playback_ms(&mut self, dt_ms: f64) -> Vec<ReplayStepInfo> {
         if self.paused || !dt_ms.is_finite() || dt_ms <= 0.0 {
             return Vec::new();
         }
         self.bar_idle_ms = (self.bar_idle_ms + dt_ms).min(BAR_AUTOHIDE_MS * 2.0);
-
-        if self.takeover.is_some() {
-            self.accum_ms = (self.accum_ms + dt_ms).min(MAX_TAKEOVER_ACCUM_MS);
-            let mut committed = Vec::new();
-            while self.accum_ms >= BASE_TICK_MS {
-                self.accum_ms -= BASE_TICK_MS;
-                let slot = self.takeover_slot();
-                let (human_input, mouse_sample) =
-                    sample_takeover_step(slot, self.interpolator.current());
-                committed.push(self.step_one_takeover_internal(human_input, mouse_sample));
-            }
-            return committed;
-        }
 
         if self.current_tick >= self.replay.total_ticks {
             self.paused = true;
@@ -876,82 +710,6 @@ impl ReplayPlayer {
         committed
     }
 
-    fn step_one_takeover_internal(
-        &mut self,
-        human_input: TankInput,
-        mouse_sample: Option<MouseTickOutput>,
-    ) -> (RenderSnapshot, Vec<SimEvent>, Vec<TankInput>) {
-        let count = self.battle.tanks().len();
-        let controlled_slot = self.takeover.as_ref().map_or(0, |tk| tk.slot);
-
-        // Strictly bind mouse aiming to the human takeover slot only; AI slots always get `None`.
-        for id in 0..count {
-            if id == controlled_slot {
-                if let Some(m_out) = mouse_sample {
-                    if let Some(pt) = m_out.engine_mouse_aim {
-                        self.battle.set_mouse_aim(controlled_slot, Some(pt));
-                        self.battle.set_remote_aim(controlled_slot, Some(pt));
-                    } else if let Some(pt) = m_out.engine_remote_aim {
-                        self.battle.set_mouse_aim(controlled_slot, None);
-                        self.battle.set_remote_aim(controlled_slot, Some(pt));
-                    } else {
-                        self.battle.set_mouse_aim(controlled_slot, None);
-                        self.battle.set_remote_aim(controlled_slot, None);
-                    }
-                } else {
-                    self.battle.set_mouse_aim(controlled_slot, None);
-                    self.battle.set_remote_aim(controlled_slot, None);
-                }
-            } else {
-                self.battle.set_mouse_aim(id, None);
-                self.battle.set_remote_aim(id, None);
-            }
-        }
-
-        // Fair AI vision (`visible_for(None)` hides cloaked mines with `opacity <= 0.0`).
-        let vis = self.interpolator.current().visible_for(None);
-        self.threats_scratch.update(self.battle.maze(), &vis);
-
-        self.inputs_scratch.clear();
-        if let Some(ref mut tk) = self.takeover {
-            for id in 0..count {
-                let input = if id == tk.slot {
-                    match mouse_sample {
-                        Some(m_out) => or_inputs(human_input, m_out.input),
-                        None => human_input,
-                    }
-                } else if let Some(Some(bot)) = tk.bots.get_mut(id) {
-                    bot.decide_snapshot_with_threats(
-                        self.battle.maze(),
-                        &vis,
-                        &self.threats_scratch,
-                    )
-                } else {
-                    TankInput::default()
-                };
-                self.inputs_scratch.push(input);
-            }
-        }
-
-        let prev_round = self.battle.round_number();
-        let _ = self
-            .battle
-            .step_into(&self.inputs_scratch, &mut self.hits_scratch);
-
-        if self.battle.round_number() != prev_round {
-            if let Some(ref mut tk) = self.takeover {
-                tk.bots = build_takeover_bots(&self.battle, self.replay.seed, tk.origin_tick, tk.slot);
-            }
-        }
-
-        self.interpolator.advance(&self.battle);
-        (
-            self.interpolator.current().clone(),
-            self.battle.last_events().to_vec(),
-            self.inputs_scratch.clone(),
-        )
-    }
-
     // --- Light-4399 Floating Replay Control Bottom Bar & Pointer Hit-Testing ---
 
     fn bar_geom(&self, viewport: Viewport) -> BarGeometry {
@@ -959,10 +717,10 @@ impl ReplayPlayer {
         BarGeometry::compute_for(viewport, arena)
     }
 
-    /// The control bar shows while paused, during takeover, under the pointer, and for a
-    /// few seconds after any pointer activity.
+    /// The control bar shows while paused, under the pointer, and for a few seconds after
+    /// any pointer activity.
     pub fn bar_visible(&self) -> bool {
-        self.paused || self.takeover.is_some() || self.hovered.is_some() || self.bar_idle_ms < BAR_AUTOHIDE_MS
+        self.paused || self.hovered.is_some() || self.bar_idle_ms < BAR_AUTOHIDE_MS
     }
 
     /// Brings the folded control bar back (pointer move, tap, key press).
@@ -974,7 +732,7 @@ impl ReplayPlayer {
         self.bar_visible() && self.bar_geom(viewport).card_css.contains(css_x, css_y)
     }
 
-    /// Hit-tests the floating replay control bar, immediately applies playback/seek/speed/takeover
+    /// Hit-tests the floating replay control bar, immediately applies playback/seek/speed
     /// state transitions to `self` (except [`ReplayBarAction::ExitReplay`], which is handled by
     /// the outer session/UI coordinator), and returns the triggered [`ReplayBarAction`].
     pub fn on_bar_pointer_down(
@@ -1007,7 +765,7 @@ impl ReplayPlayer {
             }
             BarHoverTarget::Timeline => {
                 let tick = match self.kill_marker_near(lx) {
-                    Some(kill) if self.takeover.is_none() => Self::kill_jump_target(kill),
+                    Some(kill) => Self::kill_jump_target(kill),
                     _ => geom.tick_at_local_x(lx, self.replay.total_ticks),
                 };
                 self.paused = true;
@@ -1015,23 +773,8 @@ impl ReplayPlayer {
                 ReplayBarAction::SeekTick(tick)
             }
             BarHoverTarget::Speed => {
-                if self.takeover.is_none() {
-                    self.cycle_speed();
-                }
+                self.cycle_speed();
                 ReplayBarAction::CycleSpeed
-            }
-            BarHoverTarget::Slot => {
-                self.cycle_takeover_slot();
-                ReplayBarAction::CycleSlot
-            }
-            BarHoverTarget::Takeover => {
-                if self.is_takeover_active() {
-                    self.exit_takeover();
-                } else {
-                    let slot = self.selected_slot;
-                    let _ = self.enter_takeover(slot);
-                }
-                ReplayBarAction::ToggleTakeover
             }
             BarHoverTarget::Exit => ReplayBarAction::ExitReplay,
         };
@@ -1059,7 +802,7 @@ impl ReplayPlayer {
         if dragging_timeline {
             let tick = geom.tick_at_local_x(lx, self.replay.total_ticks);
             self.paused = true;
-            if self.takeover.is_some() || tick != self.current_tick {
+            if tick != self.current_tick {
                 self.seek_to_tick(tick);
             }
             return Some(tick);
@@ -1068,12 +811,7 @@ impl ReplayPlayer {
     }
 
     pub fn draw_replay_bar(&self, painter: &mut dyn Painter, viewport: Viewport) {
-        // 1. Top-center Endgame Takeover indicator banner in stage coordinates when active.
-        if let Some(ref tk) = self.takeover {
-            self.draw_takeover_banner(painter, viewport, tk.slot, tk.origin_tick);
-        }
-
-        // 2. Bottom floating light-4399 control bar in logical `740x42` coordinates.
+        // Bottom floating light-4399 control bar in logical `740x42` coordinates.
         let geom = self.bar_geom(viewport);
         if !self.bar_visible() {
             // Folded: a thin progress line where the bar's timeline would be.
@@ -1116,26 +854,19 @@ impl ReplayPlayer {
             BAR_LOGICAL_W,
             BAR_LOGICAL_H,
             10.0,
-            Rgba::rgb(if self.is_takeover_active() {
-                COL_ORANGE_LIVE
-            } else {
-                COL_BORDER
-            }),
-            StrokeStyle::solid(if self.is_takeover_active() { 1.5 } else { 1.1 }),
+            Rgba::rgb(COL_BORDER),
+            StrokeStyle::solid(1.1),
         );
 
-        // Button 1: Play / Pause (or Live Takeover pause/resume)
+        // Button 1: Play / Pause
         self.draw_play_button(painter);
 
         // Buttons 2 & 3: Vector Step Back `|<` & Step Forward `>|`
-        let step_disabled = self.is_takeover_active();
         for (rect, is_back, hover_target) in [
             (RECT_STEP_BACK, true, BarHoverTarget::StepBack),
             (RECT_STEP_FWD, false, BarHoverTarget::StepForward),
         ] {
-            let (bg, fg, border) = if step_disabled {
-                (COL_SUB_BG, COL_TEXT_MUTED, COL_BORDER)
-            } else if self.hovered == Some(hover_target) {
+            let (bg, fg, border) = if self.hovered == Some(hover_target) {
                 (COL_SUB_BG, COL_TEXT_MAIN, 0x94A3B8)
             } else {
                 (COL_BAR_BG, COL_TEXT_MAIN, COL_BORDER)
@@ -1180,9 +911,7 @@ impl ReplayPlayer {
         self.draw_time_readout(painter);
 
         // Speed capsule
-        let (speed_label, speed_colors) = if self.is_takeover_active() {
-            ("实战1x", (COL_ORANGE_TINT, COL_ORANGE_LIVE, Some(COL_ORANGE_LIVE)))
-        } else {
+        let (speed_label, speed_colors) = {
             let hov = self.hovered == Some(BarHoverTarget::Speed);
             let active_non_1x = self.speed != ReplaySpeed::X100;
             let colors = if active_non_1x {
@@ -1199,31 +928,6 @@ impl ReplayPlayer {
             (self.speed.label(), colors)
         };
         draw_bar_pill(painter, RECT_SPEED, speed_label, 11.8, speed_colors);
-
-        // Takeover target slot capsule (with tank color dot)
-        self.draw_slot_button(painter);
-
-        // Takeover / Return button (`接管残局(G)` vs `退回原片(Bksp)`)
-        let tk_hov = self.hovered == Some(BarHoverTarget::Takeover);
-        if self.is_takeover_active() {
-            let bg = if tk_hov { COL_ORANGE_HOVER } else { COL_ORANGE_LIVE };
-            draw_bar_pill(
-                painter,
-                RECT_TAKEOVER,
-                "回到录像 ⌫",
-                10.8,
-                (bg, COL_BAR_BG, None),
-            );
-        } else {
-            let bg = if tk_hov { COL_BLUE_HOVER } else { COL_BLUE_ACTION };
-            draw_bar_pill(
-                painter,
-                RECT_TAKEOVER,
-                "我来打 G",
-                11.2,
-                (bg, COL_BAR_BG, None),
-            );
-        }
 
         // Exit button
         let exit_hov = self.hovered == Some(BarHoverTarget::Exit);
@@ -1244,9 +948,7 @@ impl ReplayPlayer {
 
     fn draw_play_button(&self, painter: &mut dyn Painter) {
         let hov = self.hovered == Some(BarHoverTarget::Play);
-        let bg = if self.is_takeover_active() {
-            if hov { COL_ORANGE_HOVER } else { COL_ORANGE_LIVE }
-        } else if self.paused {
+        let bg = if self.paused {
             if hov { COL_RED_HOVER } else { COL_RED_4399 }
         } else if hov {
             COL_INK_HOVER
@@ -1290,11 +992,7 @@ impl ReplayPlayer {
         let frac = (self.current_tick.min(self.replay.total_ticks) as f32 / total).clamp(0.0, 1.0);
         let fill_w = TRACK_LOCAL_W * frac;
         if fill_w > 0.5 {
-            let fill_rgb = if self.is_takeover_active() {
-                COL_ORANGE_LIVE
-            } else {
-                COL_BLUE_ACTION
-            };
+            let fill_rgb = COL_BLUE_ACTION;
             painter.fill_rounded_rect(
                 TRACK_LOCAL_X,
                 TRACK_LOCAL_Y,
@@ -1329,11 +1027,7 @@ impl ReplayPlayer {
         } else {
             5.6
         };
-        let ring_rgb = if self.is_takeover_active() {
-            COL_ORANGE_LIVE
-        } else {
-            COL_INK_DARK
-        };
+        let ring_rgb = COL_INK_DARK;
         painter.fill_circle(knob_x, knob_y, knob_r, Rgba::rgb(ring_rgb));
         painter.fill_circle(knob_x, knob_y, knob_r * 0.5, Rgba::WHITE);
     }
@@ -1342,11 +1036,7 @@ impl ReplayPlayer {
         let cur_time = format_ticks_duration(self.current_tick);
         let tot_time = format_ticks_duration(self.replay.total_ticks);
         let top_line = format!("{cur_time} / {tot_time}");
-        let bot_line = if let Some(origin) = self.takeover_origin_tick() {
-            format!("接管自 #{origin} 帧")
-        } else {
-            format!("{}/{}帧", self.current_tick, self.replay.total_ticks)
-        };
+        let bot_line = format!("{}/{}帧", self.current_tick, self.replay.total_ticks);
         let cx = RECT_TIME_READOUT.x + RECT_TIME_READOUT.w * 0.5;
         draw_fitted_text(
             painter,
@@ -1370,124 +1060,12 @@ impl ReplayPlayer {
             RECT_TIME_READOUT.w - 4.0,
             TextStyle {
                 size_px: 9.6,
-                weight_bold: self.is_takeover_active(),
-                color: Rgba::rgb(if self.is_takeover_active() {
-                    COL_ORANGE_LIVE
-                } else {
-                    COL_TEXT_MUTED
-                }),
+                weight_bold: false,
+                color: Rgba::rgb(COL_TEXT_MUTED),
                 align: TextAlign::Center,
                 baseline: TextBaseline::Middle,
             },
         );
-    }
-
-    fn draw_slot_button(&self, painter: &mut dyn Painter) {
-        let slot = self.takeover_slot();
-        let hov = self.hovered == Some(BarHoverTarget::Slot);
-        let bg = if hov { COL_SUB_BG } else { COL_BAR_BG };
-        let border = if self.is_takeover_active() {
-            COL_ORANGE_LIVE
-        } else if hov {
-            0x94A3B8
-        } else {
-            COL_BORDER
-        };
-        painter.fill_rounded_rect(
-            RECT_SLOT.x,
-            RECT_SLOT.y,
-            RECT_SLOT.w,
-            RECT_SLOT.h,
-            6.5,
-            Rgba::rgb(bg),
-        );
-        painter.stroke_rounded_rect(
-            RECT_SLOT.x,
-            RECT_SLOT.y,
-            RECT_SLOT.w,
-            RECT_SLOT.h,
-            6.5,
-            Rgba::rgb(border),
-            StrokeStyle::solid(1.0),
-        );
-
-        let snap = self.snapshot();
-        let laika_1v1 = snap.tanks().len() == 2
-            && self
-                .player_names
-                .get(1)
-                .is_some_and(|n| n.to_ascii_lowercase().starts_with("laika"));
-        let accent = TankColors::player_for_snapshot(slot, snap, laika_1v1).turret;
-        let cy = RECT_SLOT.y + RECT_SLOT.h * 0.5;
-        painter.fill_circle(RECT_SLOT.x + 10.0, cy, 3.6, Rgba::rgb(accent));
-
-        let slot_label = format!("{} 号位", slot + 1);
-        draw_fitted_text(
-            painter,
-            &slot_label,
-            RECT_SLOT.x + 18.0 + (RECT_SLOT.w - 22.0) * 0.5,
-            cy,
-            RECT_SLOT.w - 22.0,
-            TextStyle {
-                size_px: 11.2,
-                weight_bold: true,
-                color: Rgba::rgb(COL_TEXT_MAIN),
-                align: TextAlign::Center,
-                baseline: TextBaseline::Middle,
-            },
-        );
-    }
-
-    fn draw_takeover_banner(
-        &self,
-        painter: &mut dyn Painter,
-        viewport: Viewport,
-        slot: usize,
-        origin_tick: u32,
-    ) {
-        painter.set_transform(viewport.stage_to_backing());
-        let name: Cow<'_, str> = self
-            .player_names
-            .get(slot)
-            .map(|s| Cow::Borrowed(s.as_str()))
-            .unwrap_or_else(|| Cow::Owned(format!("玩家 {}", slot + 1)));
-        let banner_text = format!(
-            "残局接管中: P{} ({name}) · Backspace 退回 #{origin_tick} 帧原片",
-            slot + 1
-        );
-        let font_px = 11.2_f32;
-        let tw = painter.measure_text(&banner_text, font_px, true);
-        let bw = (tw + 26.0).clamp(240.0, STAGE_WIDTH - 24.0);
-        let bh = 25.0_f32;
-        let bx = 0.5 * (STAGE_WIDTH - bw);
-        let by = 8.0_f32;
-
-        painter.fill_rounded_rect(bx, by + 1.5, bw, bh, 6.0, Rgba::rgba(0x0F172A, 28));
-        painter.fill_rounded_rect(bx, by, bw, bh, 6.0, Rgba::rgba(COL_ORANGE_TINT, 245));
-        painter.stroke_rounded_rect(
-            bx,
-            by,
-            bw,
-            bh,
-            6.0,
-            Rgba::rgb(COL_ORANGE_LIVE),
-            StrokeStyle::solid(1.4),
-        );
-        draw_fitted_text(
-            painter,
-            &banner_text,
-            bx + bw * 0.5,
-            by + bh * 0.5,
-            bw - 16.0,
-            TextStyle {
-                size_px: font_px,
-                weight_bold: true,
-                color: Rgba::rgb(COL_ORANGE_HOVER),
-                align: TextAlign::Center,
-                baseline: TextBaseline::Middle,
-            },
-        );
-        painter.set_transform(Affine2d::IDENTITY);
     }
 }
 
@@ -1522,41 +1100,6 @@ fn update_active_aim_for_tick<'a>(
     }
 }
 
-fn build_takeover_bots(
-    battle: &Battle,
-    base_seed: u64,
-    origin_tick: u32,
-    human_slot: usize,
-) -> Vec<Option<LaikaBot>> {
-    let settings = battle.settings();
-    let seed_base = base_seed
-        .wrapping_add(battle.round_number())
-        .wrapping_add(u64::from(origin_tick));
-    (0..battle.tanks().len())
-        .map(|id| {
-            if id == human_slot {
-                None
-            } else {
-                Some(
-                    LaikaBot::new(id, settings)
-                        .with_round_start_seed(seed_base.wrapping_add(id as u64)),
-                )
-            }
-        })
-        .collect()
-}
-
-#[inline]
-fn or_inputs(a: TankInput, b: TankInput) -> TankInput {
-    TankInput {
-        forward: a.forward || b.forward,
-        backward: a.backward || b.backward,
-        left: a.left || b.left,
-        right: a.right || b.right,
-        fire: a.fire || b.fire,
-    }
-}
-
 fn hit_test_hover_target(lx: f32, ly: f32) -> Option<BarHoverTarget> {
     if RECT_PLAY.contains(lx, ly) {
         Some(BarHoverTarget::Play)
@@ -1568,10 +1111,6 @@ fn hit_test_hover_target(lx: f32, ly: f32) -> Option<BarHoverTarget> {
         Some(BarHoverTarget::Timeline)
     } else if RECT_SPEED.contains(lx, ly) {
         Some(BarHoverTarget::Speed)
-    } else if RECT_SLOT.contains(lx, ly) {
-        Some(BarHoverTarget::Slot)
-    } else if RECT_TAKEOVER.contains(lx, ly) {
-        Some(BarHoverTarget::Takeover)
     } else if RECT_EXIT.contains(lx, ly) {
         Some(BarHoverTarget::Exit)
     } else {
@@ -1731,7 +1270,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_replay_keyframes_kills_seek_steps_and_takeover_bit_exact_restore() {
+    fn v2_replay_keyframes_kills_seek_and_steps_match_the_recording() {
         let (raw, ground_truth_states) = record_v2_replay_with_kill_mouse_and_teamsay();
         let mut player = ReplayPlayer::from_ttrep_bytes(&raw).expect("decode v2 replay");
 
@@ -1783,50 +1322,6 @@ mod tests {
             ground_truth_states[(kill_tick - 1) as usize].1
         );
 
-        // 3. Endgame Takeover at frame N = 105: fight 20 ticks with human + Laika AI, then `exit_takeover()`
-        // and assert `Battle::to_state_bytes()` is 100% byte-for-byte identical to pre-takeover frame N!
-        let takeover_tick = 105u32;
-        player.seek_to_tick(takeover_tick);
-        let pre_takeover_bytes = player.battle().to_state_bytes();
-        assert_eq!(
-            pre_takeover_bytes,
-            ground_truth_states[takeover_tick as usize].1
-        );
-
-        assert!(player.enter_takeover(0));
-        assert!(player.is_takeover_active());
-        assert_eq!(player.takeover_slot(), 0);
-        assert_eq!(player.takeover_origin_tick(), Some(takeover_tick));
-
-        let aggressive_human = TankInput {
-            forward: true,
-            right: true,
-            fire: true,
-            ..TankInput::default()
-        };
-        // Drive 20 full 25 Hz takeover ticks (`20 * 40.0 ms`).
-        let mut stepped_ticks = 0usize;
-        for _ in 0..20 {
-            let events = player.advance_playback_ms(40.0, |_, _| (aggressive_human, None));
-            stepped_ticks += events.len();
-        }
-        assert_eq!(stepped_ticks, 20);
-        assert_ne!(
-            player.battle().to_state_bytes(),
-            pre_takeover_bytes,
-            "20 ticks of live takeover combat must advance and diverge from paused replay state"
-        );
-
-        player.exit_takeover();
-        assert!(!player.is_takeover_active());
-        assert!(player.is_paused());
-        assert_eq!(player.current_tick(), takeover_tick);
-        assert_eq!(
-            player.battle().to_state_bytes(),
-            pre_takeover_bytes,
-            "exit_takeover must restore 100% byte-identical Battle::to_state_bytes() at frame N"
-        );
-
         // 4. Playing to end and pressing play/Space automatically rewinds to tick 0.
         player.seek_to_tick(player.total_ticks());
         player.set_paused(true);
@@ -1834,7 +1329,7 @@ mod tests {
         assert_eq!(player.current_tick(), 0);
         assert!(!player.is_paused());
 
-        // 5. Exercise floating control bar hit-testing, scrubbing, speed cycle, and takeover button.
+        // 5. Exercise floating control bar hit-testing, scrubbing, speed cycle and exit.
         let vp = Viewport::compute(1280.0, 720.0, 1.0, 1.0);
         let geom = player.bar_geom(vp);
         let local_to_css = |lx: f32, ly: f32| -> (f32, f32) {
@@ -1911,175 +1406,6 @@ mod tests {
         );
         assert_eq!(player.current_tick(), landing);
     }
-
-    #[test]
-    fn takeover_step_aligned_sampling_preserves_sub_tick_taps_across_40ms_60hz_120hz_and_80ms() {
-        use crate::input::Keyboard;
-        use crate::mouse::{MouseController, MouseMode};
-        use crate::render::ArenaCamera;
-
-        let (raw, _) = record_v2_replay_with_kill_mouse_and_teamsay();
-        let vp = Viewport::compute(1280.0, 720.0, 1.0, 1.0);
-        let takeover_tick = 80u32;
-
-        let make_takeover_player = || {
-            let mut p = ReplayPlayer::from_ttrep_bytes(&raw).expect("decode replay");
-            p.seek_to_tick(takeover_tick);
-            assert!(p.enter_takeover(0));
-            p
-        };
-
-        // Idle baseline (no keyboard/mouse tap) to prove the sub-tick tap genuinely moves & fires.
-        let (idle_cs1, idle_cs2) = {
-            let mut p = make_takeover_player();
-            assert_eq!(
-                p.advance_playback_ms(40.0, |_, _| (TankInput::default(), None))
-                    .len(),
-                1
-            );
-            let cs1 = p.battle().state_checksum();
-            assert_eq!(
-                p.advance_playback_ms(40.0, |_, _| (TankInput::default(), None))
-                    .len(),
-                1
-            );
-            let cs2 = p.battle().state_checksum();
-            (cs1, cs2)
-        };
-
-        let make_controllers = || {
-            let kb = Keyboard::new();
-            let mut mouse = MouseController::new();
-            mouse.set_mode(MouseMode::Classic);
-            mouse.on_pointer_move(520.0, 220.0, true);
-            (kb, mouse)
-        };
-
-        let sample_step = |kb: &mut Keyboard,
-                           mouse: &mut MouseController,
-                           calls: &mut usize,
-                           slot: usize,
-                           snap: &RenderSnapshot| {
-            *calls += 1;
-            let kb_ticks = kb.next_tick_3p();
-            let human = or_inputs(kb_ticks[0], kb_ticks[1]);
-            let m_out = mouse.sample_human_tick(slot, ArenaCamera::at_rest(vp, snap), snap);
-            (human, Some(m_out))
-        };
-
-        // Schedule 1: Exact 25 Hz (`1 × 40.0ms`, then `1 × 40.0ms`) with sub-tick press+release before step 1.
-        let (cs1_40, cs2_40) = {
-            let mut p = make_takeover_player();
-            let (mut kb, mut mouse) = make_controllers();
-            let mut calls = 0usize;
-            kb.set_dom_key("KeyW", true);
-            kb.set_dom_key("KeyW", false);
-            mouse.on_mouse_down(520.0, 220.0);
-            mouse.on_mouse_up();
-
-            p.advance_playback_ms(40.0, |slot, snap| {
-                sample_step(&mut kb, &mut mouse, &mut calls, slot, snap)
-            });
-            assert_eq!(calls, 1);
-            let cs1 = p.battle().state_checksum();
-
-            p.advance_playback_ms(40.0, |slot, snap| {
-                sample_step(&mut kb, &mut mouse, &mut calls, slot, snap)
-            });
-            assert_eq!(calls, 2);
-            let cs2 = p.battle().state_checksum();
-            (cs1, cs2)
-        };
-        assert_ne!(cs1_40, idle_cs1, "sub-tick KeyW + mouse tap must take effect at tick 1");
-        assert_ne!(cs2_40, idle_cs2);
-
-        // Schedule 2: `16.0 + 16.0 + 8.0ms` (tap occurs between 16ms and 32ms!).
-        {
-            let mut p = make_takeover_player();
-            let (mut kb, mut mouse) = make_controllers();
-            let mut calls = 0usize;
-
-            p.advance_playback_ms(16.0, |slot, snap| {
-                sample_step(&mut kb, &mut mouse, &mut calls, slot, snap)
-            });
-            assert_eq!(calls, 0, "sub-tick 16ms frame must NOT drain tap latches");
-
-            kb.set_dom_key("KeyW", true);
-            mouse.on_mouse_down(520.0, 220.0);
-            p.advance_playback_ms(16.0, |slot, snap| {
-                sample_step(&mut kb, &mut mouse, &mut calls, slot, snap)
-            });
-            assert_eq!(calls, 0, "sub-tick 32ms frame must NOT drain tap latches");
-
-            kb.set_dom_key("KeyW", false);
-            mouse.on_mouse_up();
-            p.advance_playback_ms(8.0, |slot, snap| {
-                sample_step(&mut kb, &mut mouse, &mut calls, slot, snap)
-            });
-            assert_eq!(calls, 1);
-            assert_eq!(p.battle().state_checksum(), cs1_40);
-
-            for dt in [16.0, 16.0, 8.0] {
-                p.advance_playback_ms(dt, |slot, snap| {
-                    sample_step(&mut kb, &mut mouse, &mut calls, slot, snap)
-                });
-            }
-            assert_eq!(calls, 2);
-            assert_eq!(p.battle().state_checksum(), cs2_40);
-        }
-
-        // Schedule 3: `5 × 8.0ms` (120 Hz, press after frame 1, release after frame 2).
-        {
-            let mut p = make_takeover_player();
-            let (mut kb, mut mouse) = make_controllers();
-            let mut calls = 0usize;
-
-            for i in 0..5 {
-                if i == 1 {
-                    kb.set_dom_key("KeyW", true);
-                    mouse.on_mouse_down(520.0, 220.0);
-                }
-                if i == 2 {
-                    kb.set_dom_key("KeyW", false);
-                    mouse.on_mouse_up();
-                }
-                p.advance_playback_ms(8.0, |slot, snap| {
-                    sample_step(&mut kb, &mut mouse, &mut calls, slot, snap)
-                });
-                if i < 4 {
-                    assert_eq!(calls, 0);
-                }
-            }
-            assert_eq!(calls, 1);
-            assert_eq!(p.battle().state_checksum(), cs1_40);
-
-            for _ in 0..5 {
-                p.advance_playback_ms(8.0, |slot, snap| {
-                    sample_step(&mut kb, &mut mouse, &mut calls, slot, snap)
-                });
-            }
-            assert_eq!(calls, 2);
-            assert_eq!(p.battle().state_checksum(), cs2_40);
-        }
-
-        // Schedule 4: `1 × 80.0ms` slow catch-up frame (steps 2 ticks and invokes closure twice).
-        {
-            let mut p = make_takeover_player();
-            let (mut kb, mut mouse) = make_controllers();
-            let mut calls = 0usize;
-            kb.set_dom_key("KeyW", true);
-            kb.set_dom_key("KeyW", false);
-            mouse.on_mouse_down(520.0, 220.0);
-            mouse.on_mouse_up();
-
-            let steps = p.advance_playback_ms(80.0, |slot, snap| {
-                sample_step(&mut kb, &mut mouse, &mut calls, slot, snap)
-            });
-            assert_eq!(steps.len(), 2);
-            assert_eq!(calls, 2);
-            assert_eq!(p.battle().state_checksum(), cs2_40);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -2087,7 +1413,7 @@ mod t8_anchor_tests {
     use super::*;
     use tank_core::{RoundRecorder,BattleOptions,WeaponKind};
     #[test]
-    fn remote_latch_is_consistent_across_reset_reanchor_seek_and_takeover_return() {
+    fn remote_latch_is_consistent_across_reset_reanchor_and_seek() {
         let mut b=Battle::new_configured_round(2,BattleOptions::default(),None,78,false,false).unwrap();
         let p=Point::new(317.,191.);
         b.set_remote_aim(0,Some(p));
@@ -2108,7 +1434,5 @@ mod t8_anchor_tests {
         for i in 0..135 {assert!(rep.step_replay_tick(&mut seq,i,&mut inputs,&mut hits));assert_eq!(seq.to_state_bytes(),expected[i as usize+1]);}
         let mut player=ReplayPlayer::from_decoded(rep).unwrap();
         for i in [135,0,1,3,9,120,8,135] {player.seek_to_tick(i); assert_eq!(player.battle().to_state_bytes(),expected[i as usize]);}
-        player.seek_to_tick(120); assert!(player.enter_takeover(0));player.exit_takeover();
-        assert_eq!(player.battle().to_state_bytes(),expected[120]);
     }
 }

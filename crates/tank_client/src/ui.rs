@@ -1,7 +1,7 @@
 //! Light-4399 arcade UI shell and multi-mode client coordinator (`ClientApp`):
 //! - Three seamless runtime modes: `"local"` (`GameSession`), `"online_lobby"` / `"online_match"`
 //!   (`NetClient` + `T0.5` `AutoRoomPlan` for elite/community server bots), and `"replay"`
-//!   (`ReplayPlayer` with 100-tick keyframes, `G` Endgame Takeover, and `Backspace` bit-exact restore)
+//!   (`ReplayPlayer` with 100-tick keyframes; a replay only plays back, nobody steps in)
 //! - One faint `☰` menu button (`MenuButtonGeometry`) that leaves the battlefield and both side
 //!   columns free; clicking it (or Esc) opens the game menu drawn by [`menu`]: a home screen with
 //!   one big start button plus pages for quick duel, multi-seat builder, online lobby (3
@@ -17,13 +17,14 @@ use tank_net::{MouseAimInput, RoomConfig, SeatRole};
 use crate::audio::{SoundCue, SoundTracker};
 use crate::input::KeyCode;
 use crate::interpolate::RenderFrame;
-use crate::mouse::{MouseMode, MouseTickOutput};
+use crate::mouse::MouseMode;
 use crate::net_client::{AutoRoomPlan, NetClient, NetConnState, NetOutbound, PortraitEvent};
 use crate::portraits::{PortraitKey, PortraitStore, PORTRAIT_SEATS};
 use crate::painter::{
     Affine2d, Painter, Rgba, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
     ARENA_HEIGHT, STAGE_WIDTH,
 };
+use crate::render::side_panels::TeamChat;
 use crate::render::{arena_origin, arena_stage_view, RenderOptions, SceneRenderer, TankColors};
 use crate::replay_player::{ReplayBarAction, ReplayPlayer};
 use crate::seat_feed::{self, Said};
@@ -70,7 +71,6 @@ const FIELD_ID_WS_URL: u8 = 1;
 const FIELD_ID_ROOM_ID: u8 = 2;
 const FIELD_ID_NICKNAME: u8 = 3;
 
-const EXTRA_BIT_BACKSPACE: u8 = 1 << 0;
 const EXTRA_BIT_KEY_Z: u8 = 1 << 1;
 const EXTRA_BIT_F11: u8 = 1 << 2;
 const EXTRA_BIT_BRACKET_L: u8 = 1 << 3;
@@ -544,10 +544,6 @@ pub struct ClientApp {
     pending_portrait_tap: Option<PortraitKey>,
     /// A finger that went down on a side card (touch path): opens the picker if lifted there.
     pending_portrait_touch: Option<(i32, PortraitKey)>,
-    /// A formal spectator may follow one team's chat (`None` = everyone), switched with
-    /// `T` or by tapping the corner log, which is drawn at `team_chat_rect`.
-    chat_team_filter: Option<u8>,
-    team_chat_rect: Option<crate::render::layout::CssRect>,
     sound_cues: Vec<SoundCue>,
     audio_volume: f32,
 
@@ -638,8 +634,6 @@ impl ClientApp {
             portraits: PortraitStore::new(),
             pending_portrait_tap: None,
             pending_portrait_touch: None,
-            chat_team_filter: None,
-            team_chat_rect: None,
             sound_cues: Vec::new(),
             audio_volume: 0.80,
 
@@ -772,10 +766,10 @@ impl ClientApp {
         )
     }
 
-    pub fn replay_tick_summary(&self) -> Option<(u32, u32, bool)> {
+    pub fn replay_tick_summary(&self) -> Option<(u32, u32)> {
         self.replay_player
             .as_ref()
-            .map(|rp| (rp.current_tick(), rp.total_ticks(), rp.is_takeover_active()))
+            .map(|rp| (rp.current_tick(), rp.total_ticks()))
     }
 
     pub fn active_snapshot(&self) -> &RenderSnapshot {
@@ -936,56 +930,36 @@ impl ClientApp {
     /// Which picture a click at this point would change, if it lands on a side-card
     /// portrait the player may set: any seat of a local game, my own seat online, or,
     /// for the host, a server bot's seat online.
-    /// Teams of the online match, for a formal spectator only (players never filter).
-    fn spectator_chat_teams(&self) -> Vec<u8> {
-        if self.net_client.state() != NetConnState::InMatch || self.net_client.role() != SeatRole::Spectator {
-            return Vec::new();
-        }
-        let Some(battle) = self.net_client.battle() else { return Vec::new() };
-        let mut teams: Vec<u8> = (0..battle.tanks().len()).filter_map(|i| battle.team_of(i)).collect();
-        teams.sort_unstable();
-        teams.dedup();
-        if teams.len() < 2 { Vec::new() } else { teams }
-    }
-
-    /// The team whose chat the spectator follows now, if that team is still in the match.
-    fn active_chat_team_filter(&self) -> Option<u8> {
-        self.chat_team_filter.filter(|t| self.spectator_chat_teams().contains(t))
-    }
-
-    fn cycle_chat_team_filter(&mut self) -> bool {
-        let teams = self.spectator_chat_teams();
-        if teams.is_empty() {
-            return false;
-        }
-        self.chat_team_filter = seat_feed::next_team_filter(&teams, self.active_chat_team_filter());
-        true
-    }
-
-    /// Team messages the online view shows: all that reached this client, or one team's.
-    fn online_said(&self) -> Vec<Said<'_>> {
-        self.net_client
-            .team_messages_for(self.active_chat_team_filter())
+    /// Team messages that reached this client: teammates' for a player, everyone's for
+    /// a formal spectator (the server decides; see DECISIONS on team chat).
+    fn online_said(net: &NetClient) -> Vec<Said<'_>> {
+        net
+            .recent_team_msgs()
+            .iter()
             .map(|m| Said { tick: m.tick, slot: m.from, text: m.text.as_str() })
             .collect()
     }
 
-    fn chat_filter_header(&self) -> Option<String> {
-        if self.spectator_chat_teams().is_empty() {
-            return None;
-        }
-        Some(match self.active_chat_team_filter() {
-            Some(t) => format!("只看第 {} 队 · 按 T 或点这里切换", u16::from(t) + 1),
-            None => "全部队聊 · 按 T 或点这里只看一队".to_owned(),
-        })
+    /// Whose chat box the online view may show: every team for a spectator, only the
+    /// player's own team otherwise.
+    /// Nothing on screen answers the joystick: a replay, or watching an online match as a
+    /// spectator. The touch controls hide then.
+    fn no_tank_to_drive(&self) -> bool {
+        self.replay_player.is_some()
+            || (self.net_client.state() == NetConnState::InMatch && self.net_client.role() == SeatRole::Spectator)
     }
 
-    /// A tap on the spectator's corner log switches whose chat it follows.
-    fn tap_team_chat(&mut self, css_x: f32, css_y: f32) -> bool {
-        if self.menu_open || !self.team_chat_rect.is_some_and(|r| r.contains(css_x, css_y)) {
-            return false;
+    fn online_chat_team(&self, snapshot: &RenderSnapshot) -> Option<u8> {
+        if self.net_client.role() == SeatRole::Spectator {
+            return None;
         }
-        self.cycle_chat_team_filter()
+        Some(
+            self.net_client
+                .your_slot()
+                .and_then(|s| snapshot.tanks().get(usize::from(s)))
+                .and_then(|t| snapshot.team_of(t.id))
+                .unwrap_or(u8::MAX),
+        )
     }
 
     /// The viewport a frame is laid out in: the on-screen touch controls push the side
@@ -1470,20 +1444,11 @@ impl ClientApp {
                         self.replay_touch_scrub_id = Some(pointer_id);
                         self.sync_replay_after_seek();
                     }
-                    ReplayBarAction::StepBack
-                    | ReplayBarAction::StepForward
-                    | ReplayBarAction::ToggleTakeover => self.sync_replay_after_seek(),
-                    ReplayBarAction::TogglePlay
-                    | ReplayBarAction::CycleSpeed
-                    | ReplayBarAction::CycleSlot => {}
+                    ReplayBarAction::StepBack | ReplayBarAction::StepForward => self.sync_replay_after_seek(),
+                    ReplayBarAction::TogglePlay | ReplayBarAction::CycleSpeed => {}
                 }
                 return true;
             }
-        }
-
-        // 4b. The spectator's corner chat log: follow one team or all.
-        if self.tap_team_chat(css_x, css_y) {
-            return true;
         }
 
         // 5. A side card, unless the finger is on the fire button or the joystick's own
@@ -1903,7 +1868,7 @@ impl ClientApp {
             return false;
         }
 
-        // 2. Extra DOM keys outside `KeyCode` (`Backspace`, `KeyZ`, `F11`, `BracketLeft`, `BracketRight`).
+        // 2. Extra DOM keys outside `KeyCode` (`KeyZ`, `F11`, `BracketLeft`, `BracketRight`).
         if let Some(bit) = extra_dom_key_bit(dom_code) {
             let was_down = (self.extra_key_down & bit) != 0;
             if down {
@@ -1928,29 +1893,11 @@ impl ClientApp {
                     }
                     return true;
                 }
-                "Backspace" => {
-                    if !self.menu_open && is_press_edge {
-                        let mut exited = false;
-                        if let Some(ref mut rp) = self.replay_player {
-                            if rp.is_takeover_active() {
-                                rp.exit_takeover();
-                                exited = true;
-                            }
-                        }
-                        if exited {
-                            self.sync_replay_after_seek();
-                            return true;
-                        }
-                    }
-                    return self.replay_player.is_some();
-                }
                 "BracketLeft" => {
                     if !self.menu_open && is_press_edge {
                         if let Some(ref mut rp) = self.replay_player {
-                            if !rp.is_takeover_active() {
-                                rp.set_speed(rp.speed().speed_down());
-                                return true;
-                            }
+                            rp.set_speed(rp.speed().speed_down());
+                            return true;
                         }
                     }
                     return false;
@@ -1958,10 +1905,8 @@ impl ClientApp {
                 "BracketRight" => {
                     if !self.menu_open && is_press_edge {
                         if let Some(ref mut rp) = self.replay_player {
-                            if !rp.is_takeover_active() {
-                                rp.set_speed(rp.speed().speed_up());
-                                return true;
-                            }
+                            rp.set_speed(rp.speed().speed_up());
+                            return true;
                         }
                     }
                     return false;
@@ -2027,94 +1972,40 @@ impl ClientApp {
                 return true;
             }
         } else {
-            // Replay-mode specific controls (`Space`, `←/→`, `↑/↓` previous/next kill, `G` takeover, `Tab` slot cycle)
+            // Replay-mode controls (`Space`, `←/→` one tick, `↑/↓` previous/next kill).
             if self.replay_player.is_some() {
                 match key {
-                    KeyCode::KeyG => {
+                    KeyCode::Space => {
                         if is_press_edge {
-                            let mut entered = false;
                             if let Some(ref mut rp) = self.replay_player {
-                                if !rp.is_takeover_active() {
-                                    let slot = rp.takeover_slot();
-                                    entered = rp.enter_takeover(slot);
-                                }
-                            }
-                            if entered {
-                                self.session.keyboard_mut().reset();
-                                self.session.mouse_mut().clear_trigger_state();
-                                self.sync_replay_after_seek();
+                                rp.toggle_play_pause();
                             }
                         }
                         return true;
                     }
-                    KeyCode::Space => {
-                        let takeover = self
-                            .replay_player
-                            .as_ref()
-                            .is_some_and(ReplayPlayer::is_takeover_active);
-                        if !takeover {
-                            if is_press_edge {
-                                if let Some(ref mut rp) = self.replay_player {
-                                    rp.toggle_play_pause();
-                                }
-                            }
-                            return true;
-                        }
-                    }
-                    KeyCode::ArrowLeft => {
-                        let takeover = self
-                            .replay_player
-                            .as_ref()
-                            .is_some_and(ReplayPlayer::is_takeover_active);
-                        if !takeover {
-                            if is_press_edge {
-                                if let Some(ref mut rp) = self.replay_player {
-                                    rp.step_backward_one();
-                                }
-                                self.sync_replay_after_seek();
-                            }
-                            return true;
-                        }
-                    }
-                    KeyCode::ArrowRight => {
-                        let takeover = self
-                            .replay_player
-                            .as_ref()
-                            .is_some_and(ReplayPlayer::is_takeover_active);
-                        if !takeover {
-                            if is_press_edge {
-                                if let Some(ref mut rp) = self.replay_player {
-                                    rp.step_forward_one();
-                                }
-                                self.sync_replay_after_seek();
-                            }
-                            return true;
-                        }
-                    }
-                    KeyCode::ArrowUp | KeyCode::ArrowDown => {
-                        let takeover = self
-                            .replay_player
-                            .as_ref()
-                            .is_some_and(ReplayPlayer::is_takeover_active);
-                        if !takeover {
-                            if is_press_edge {
-                                let forward = key == KeyCode::ArrowDown;
-                                let jumped = self
-                                    .replay_player
-                                    .as_mut()
-                                    .and_then(|rp| rp.jump_to_kill(forward))
-                                    .is_some();
-                                if jumped {
-                                    self.sync_replay_after_seek();
-                                }
-                            }
-                            return true;
-                        }
-                    }
-                    KeyCode::Tab => {
+                    KeyCode::ArrowLeft | KeyCode::ArrowRight => {
                         if is_press_edge {
                             if let Some(ref mut rp) = self.replay_player {
-                                rp.cycle_takeover_slot();
+                                if key == KeyCode::ArrowLeft {
+                                    rp.step_backward_one();
+                                } else {
+                                    rp.step_forward_one();
+                                }
+                            }
+                            self.sync_replay_after_seek();
+                        }
+                        return true;
+                    }
+                    KeyCode::ArrowUp | KeyCode::ArrowDown => {
+                        if is_press_edge {
+                            let forward = key == KeyCode::ArrowDown;
+                            let jumped = self
+                                .replay_player
+                                .as_mut()
+                                .and_then(|rp| rp.jump_to_kill(forward))
+                                .is_some();
+                            if jumped {
+                                self.sync_replay_after_seek();
                             }
                         }
                         return true;
@@ -2123,12 +2014,6 @@ impl ClientApp {
                 }
             }
 
-            if key == KeyCode::KeyT && !self.spectator_chat_teams().is_empty() {
-                if is_press_edge {
-                    self.cycle_chat_team_filter();
-                }
-                return true;
-            }
             match key {
                 KeyCode::KeyR => {
                     if is_press_edge {
@@ -2292,12 +2177,6 @@ impl ClientApp {
             return;
         }
 
-        // 4b. The spectator's corner chat log: follow one team or all.
-        if self.tap_team_chat(css_x, css_y) {
-            self.refresh_hover();
-            return;
-        }
-
         // 5. A side-card portrait: choose a picture. With mouse aiming during live play
         //    the click stays a shot, since the cursor often sweeps over the columns.
         if !(hardware_mouse && self.mouse_aiming_live()) {
@@ -2326,12 +2205,8 @@ impl ClientApp {
                         self.replay_dragging_timeline = true;
                         self.sync_replay_after_seek();
                     }
-                    ReplayBarAction::StepBack
-                    | ReplayBarAction::StepForward
-                    | ReplayBarAction::ToggleTakeover => self.sync_replay_after_seek(),
-                    ReplayBarAction::TogglePlay
-                    | ReplayBarAction::CycleSpeed
-                    | ReplayBarAction::CycleSlot => {}
+                    ReplayBarAction::StepBack | ReplayBarAction::StepForward => self.sync_replay_after_seek(),
+                    ReplayBarAction::TogglePlay | ReplayBarAction::CycleSpeed => {}
                 }
                 self.refresh_hover();
                 return;
@@ -2404,8 +2279,8 @@ impl ClientApp {
                 }
             }
         }
-        let has_human_aim = if let Some(ref rp) = self.replay_player {
-            rp.is_takeover_active()
+        let has_human_aim = if self.replay_player.is_some() {
+            false
         } else if self.net_client.state() == NetConnState::InMatch {
             self.net_client.your_slot().is_some() && self.net_client.role() == SeatRole::Human
         } else {
@@ -2434,6 +2309,7 @@ impl ClientApp {
         }
         let viewport = self.layout_viewport(viewport);
         self.last_viewport = viewport;
+        self.touch.set_no_seat(self.no_tank_to_drive());
         let dt = dt_ms.filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0);
         if dt > 0.0 {
             self.clock_ms += dt;
@@ -2443,7 +2319,7 @@ impl ClientApp {
         // Step active runtime mode.
         if self.replay_player.is_some() {
             if dt > 0.0 && !self.menu_open {
-                self.advance_replay_mode(dt, viewport);
+                self.advance_replay_mode(dt);
             }
         } else if self.net_client.state() != NetConnState::Disconnected {
             self.advance_online_mode(dt, viewport);
@@ -3283,12 +3159,11 @@ impl ClientApp {
         let max_bullets = usize::from(self.net_client.room_config().max_bullets.clamp(1, 10));
         let laika_1v1 = self.net_client.is_laika_1v1();
         let now_tick = self.net_client.current_tick();
-        let said = self.online_said();
-        let chat_header = self.chat_filter_header();
+        let said = Self::online_said(&self.net_client);
+        let only_team = self.online_chat_team(frame.snapshot);
         let seat_count = frame.snapshot.tanks().len();
         let display = self.net_client.display();
         let extras = seat_feed::seat_extras(seat_count, display, said.iter().copied(), now_tick, self.net_client.spectator_inputs());
-        let chat = seat_feed::recent_chat(said, now_tick);
         for slot in 0..seat_count {
             self.online_hud.set_thought(slot, display.thought(slot, now_tick).map(str::to_owned));
         }
@@ -3301,6 +3176,7 @@ impl ClientApp {
             use_skin: self.session.use_skin(),
             max_bullets,
             seat_extras: Some(&extras),
+            team_chat: Some(TeamChat { said: &said, now_tick, only_team, hide_silent: false }),
             portraits: Some(self.portraits.online_sprites()),
             bullet_trails: self.session.bullet_trails(),
             replay: false,
@@ -3323,8 +3199,6 @@ impl ClientApp {
                 max_bullets,
                 laika_1v1,
             );
-            let drawn = seat_feed::draw_team_chat(painter, viewport, snapshot, &opts, &chat, chat_header.as_deref());
-            self.team_chat_rect = drawn.filter(|_| chat_header.is_some());
 
             if !self.menu_open
                 && self.touch.desktop_aim_allowed()
@@ -3350,35 +3224,16 @@ impl ClientApp {
         counts
     }
 
-    fn advance_replay_mode(&mut self, dt_ms: f64, viewport: Viewport) {
+    fn advance_replay_mode(&mut self, dt_ms: f64) {
         self.replay_hud.advance_time_ms(dt_ms);
-        let controls_blocked =
-            self.menu_open || self.touch.editor_open() || self.has_active_text_field();
-
         let mut prev_snap = self
             .replay_prev_snapshot
             .take()
             .or_else(|| self.replay_player.as_ref().map(|rp| rp.snapshot().clone()));
 
-        let session = &mut self.session;
-        let touch = &mut self.touch;
-        let committed = if let Some(ref mut rp) = self.replay_player {
-            rp.advance_playback_ms(dt_ms, |tk_slot, snap| {
-                if controls_blocked {
-                    return (tank_core::TankInput::default(), None);
-                }
-                let kb = session.keyboard_mut().next_tick_3p();
-                let kb_merged = or_inputs(kb[0], kb[1]);
-                let touch_out = touch.sample_tick(Some(snap), tk_slot);
-                let merged = or_inputs(kb_merged, touch_out.input);
-                let desktop = session.mouse_mut().sample_owned_tick(
-                    touch.desktop_aim_allowed(), tk_slot, self.aux_renderer.input_camera(viewport, snap), snap);
-                let combined = or_inputs(merged, desktop.input);
-                let aim = if touch.desktop_aim_allowed() { desktop } else { touch_out };
-                (combined, Some(MouseTickOutput { input: Default::default(), ..aim }))
-            })
-        } else {
-            Vec::new()
+        let committed = match self.replay_player {
+            Some(ref mut rp) => rp.advance_playback_ms(dt_ms),
+            None => Vec::new(),
         };
 
         if let Some(ref rp) = self.replay_player {
@@ -3411,19 +3266,12 @@ impl ClientApp {
     fn sync_replay_thoughts(&mut self) {
         if let Some(ref rp) = self.replay_player {
             let count = rp.snapshot().tanks().len();
-            if rp.is_takeover_active() {
-                for slot in 0..count {
-                    let th = rp.takeover_ai_thought(slot).map(str::to_owned);
-                    self.replay_hud.set_thought(slot, th);
-                }
-            } else {
-                // Recorded thoughts at the current tick, also right after a backward seek.
-                self.replay_feed.sync(rp.replay(), rp.load_id(), rp.current_tick());
-                let tick = u64::from(rp.current_tick());
-                for slot in 0..count {
-                    let th = self.replay_feed.board().thought(slot, tick).map(str::to_owned);
-                    self.replay_hud.set_thought(slot, th);
-                }
+            // Recorded thoughts at the current tick, also right after a backward seek.
+            self.replay_feed.sync(rp.replay(), rp.load_id(), rp.current_tick());
+            let tick = u64::from(rp.current_tick());
+            for slot in 0..count {
+                let th = self.replay_feed.board().thought(slot, tick).map(str::to_owned);
+                self.replay_hud.set_thought(slot, th);
             }
         }
     }
@@ -3461,21 +3309,8 @@ impl ClientApp {
                 .session
                 .render_world_with_touch(painter, viewport, Some(&self.touch));
         };
-        let raw_frame: RenderFrame<'_> = rp.interpolated_frame();
-        let camera = self.aux_renderer.prepare_camera(viewport, raw_frame.snapshot);
-        let instant_aim = if !self.menu_open && rp.is_takeover_active() {
-            let s = rp.takeover_slot();
-            let smooth = rp.replay().use_smooth_collision;
-            (if self.touch.desktop_aim_allowed() {
-                    self.session.mouse().live_classic_aim_deg(s, camera, raw_frame, self.menu_open, smooth)
-                } else {
-                    self.touch.live_classic_aim_deg(s, raw_frame.snapshot, self.menu_open, smooth)
-                })
-                .map(|deg| (s, deg))
-        } else {
-            None
-        };
-        let frame: RenderFrame<'_> = raw_frame.with_instant_aim_opt(instant_aim);
+        let frame: RenderFrame<'_> = rp.interpolated_frame();
+        let camera = self.aux_renderer.prepare_camera(viewport, frame.snapshot);
         let names = rp.player_names();
         let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let max_bullets = usize::from(rp.replay().max_bullets.clamp(1, 10));
@@ -3484,7 +3319,7 @@ impl ClientApp {
         let seat_count = frame.snapshot.tanks().len();
         let keys = rp.recorded_inputs_at_current_tick();
         let extras = seat_feed::seat_extras(seat_count, self.replay_feed.board(), self.replay_feed.said(), now_tick, &keys);
-        let chat = seat_feed::recent_chat(self.replay_feed.said(), now_tick);
+        let said: Vec<Said<'_>> = self.replay_feed.said().collect();
         let opts = RenderOptions {
             player_names: &name_refs,
             show_nameplates: false,
@@ -3494,6 +3329,8 @@ impl ClientApp {
             use_skin: self.session.use_skin(),
             max_bullets,
             seat_extras: Some(&extras),
+            // A replay shows every team's box, except for teams that never speak in it.
+            team_chat: Some(TeamChat { said: &said, now_tick, only_team: None, hide_silent: true }),
             portraits: Some(self.portraits.replay_sprites()),
             bullet_trails: self.session.bullet_trails(),
             replay: true,
@@ -3504,12 +3341,6 @@ impl ClientApp {
         if !matches!(snapshot.phase(), RoundPhase::Reset { .. }) {
             let origin = arena_origin(snapshot);
             let shake_backing = camera.shake;
-            let human_mask = if rp.is_takeover_active() && rp.takeover_slot() < 16 {
-                1u16 << rp.takeover_slot()
-            } else {
-                0
-            };
-
             self.replay_hud.draw_overhead_labels(
                 painter,
                 viewport,
@@ -3517,30 +3348,10 @@ impl ClientApp {
                 frame,
                 origin,
                 names,
-                human_mask,
+                0,
                 max_bullets,
                 replay_laika_1v1,
             );
-            let _ = seat_feed::draw_team_chat(painter, viewport, snapshot, &opts, &chat, None);
-
-            if !self.menu_open
-                && rp.is_takeover_active()
-                && self.touch.desktop_aim_allowed()
-                && self.session.mouse().mode() != MouseMode::Off
-            {
-                let active_skin = self
-                    .aux_renderer
-                    .skin()
-                    .filter(|_| self.session.use_skin());
-                self.session.mouse().draw_reticle(
-                    painter,
-                    camera,
-                    frame,
-                    rp.takeover_slot(),
-                    false,
-                    active_skin,
-                );
-            }
         }
         counts
     }
@@ -4318,9 +4129,7 @@ const fn cycle_opt_team(cur: Option<u8>) -> Option<u8> {
 }
 
 const fn extra_dom_key_bit(dom_code: &str) -> Option<u8> {
-    if eq_bytes(dom_code, "Backspace") {
-        Some(EXTRA_BIT_BACKSPACE)
-    } else if eq_bytes(dom_code, "KeyZ") {
+    if eq_bytes(dom_code, "KeyZ") {
         Some(EXTRA_BIT_KEY_Z)
     } else if eq_bytes(dom_code, "F11") {
         Some(EXTRA_BIT_F11)
@@ -5408,13 +5217,13 @@ mod tests {
             let (title, bytes) = app.flush_partial_replay_on_unload().expect("live play was recorded");
             app.load_replay_bytes(&title, &bytes).expect("replay loads");
             app.set_menu_open(false);
-            let (r0, total, _) = app.replay_tick_summary().expect("replay mode");
+            let (r0, total) = app.replay_tick_summary().expect("replay mode");
             assert!(total >= 240, "{hz} Hz: replay too short ({total} ticks)");
             let frames = (total.min(250) as f64 / 25.0 * hz) as usize;
             for _ in 0..frames {
                 let _ = app.render_frame(&mut painter, vp, Some(dt));
             }
-            let (r1, _, _) = app.replay_tick_summary().unwrap();
+            let (r1, _) = app.replay_tick_summary().unwrap();
             let replay_rate = f64::from(r1 - r0) / (frames as f64 * dt / 1000.0);
             // ...and so does a 1× replay, so it never runs ahead of live play.
             let _ = app.render_frame(&mut painter, vp, Some(400.0));
@@ -5425,42 +5234,22 @@ mod tests {
     }
 
     #[test]
-    fn spectators_can_follow_one_team_or_all_of_the_chat() {
+    fn spectators_read_each_teams_chat_in_its_own_column() {
         let vp = Viewport::compute(1920.0, 1080.0, 1.0, 1.0);
         let mut app = ClientApp::new(4399, None);
         app.net_client = crate::net_client::tests::spectator_of_2v2_with_chat();
         app.set_menu_open(false);
-        let texts = |app: &ClientApp| app.online_said().iter().map(|m| m.text.to_owned()).collect::<Vec<_>>();
+        let texts = |app: &ClientApp| ClientApp::online_said(&app.net_client).iter().map(|m| m.text.to_owned()).collect::<Vec<_>>();
         assert_eq!(texts(&app), ["红队进攻", "蓝队防守"]);
-        let press_t = |app: &mut ClientApp| {
-            assert!(app.on_key_event("KeyT", true));
-            app.on_key_event("KeyT", false);
-        };
-        press_t(&mut app);
-        assert_eq!(texts(&app), ["红队进攻"]);
-        press_t(&mut app);
-        assert_eq!(texts(&app), ["蓝队防守"]);
-        press_t(&mut app);
-        assert_eq!(texts(&app), ["红队进攻", "蓝队防守"]);
-
-        // The corner log carries the switch for touch screens and stays up while filtered.
+        let snapshot = app.net_client.battle().expect("in match").snapshot();
+        assert_eq!(app.online_chat_team(&snapshot), None, "a spectator sees every team's box");
         let mut painter = TestPainter::new(1920, 1080);
         let _ = app.render_frame(&mut painter, vp, Some(16.0));
-        let panel = app.team_chat_rect.expect("spectator chat log drawn");
-        let (x, y) = (panel.x + panel.w * 0.5, panel.y + panel.h * 0.5);
-        app.on_pointer_down(x, y, 0, vp);
-        app.on_pointer_up(0);
-        assert_eq!(texts(&app), ["红队进攻"]);
-        let _ = app.render_frame(&mut painter, vp, Some(16.0));
-        assert!(app.team_chat_rect.is_some());
-
-        // A seated player never filters, and T is not taken from them.
-        let mut player = ClientApp::new(4399, None);
-        player.select_duel_preset(DuelPreset::LocalTwo);
-        player.start_selected_duel();
-        player.set_menu_open(false);
-        assert!(player.spectator_chat_teams().is_empty());
-        assert!(!player.cycle_chat_team_filter());
+        // Wrapped lines are drawn piece by piece, so look in all the text joined up.
+        let all = painter.texts.concat();
+        let seen = |s: &str| all.matches(s).count();
+        assert_eq!((seen("红队队聊"), seen("蓝队队聊")), (1, 1), "{all}");
+        assert_eq!((seen("红队进攻"), seen("蓝队防守")), (1, 1), "each line once, in its box: {all}");
     }
 
     #[test]
@@ -6035,7 +5824,7 @@ mod tests {
     }
 
     #[test]
-    fn load_replay_bytes_enters_replay_mode_and_supports_g_takeover_and_backspace_restore() {
+    fn load_replay_bytes_enters_replay_mode_and_only_plays_back() {
         let vp = Viewport::compute(1280.0, 720.0, 1.0, 1.0);
         // Build a valid 40-tick 2-tank `.ttrep` v2 replay.
         let rep = TtrepReplay {
@@ -6065,14 +5854,14 @@ mod tests {
             .expect("load replay bytes");
         assert!(!app.menu_open());
         assert_eq!(app.active_mode_name(), "replay");
-        assert_eq!(app.replay_tick_summary(), Some((0, 40, false)));
+        assert_eq!(app.replay_tick_summary(), Some((0, 40)));
 
         // Advance 10 ticks (400 ms) of normal playback.
         let mut painter = TestPainter::new(1280, 720);
         for _ in 0..10 {
             let _ = app.render_frame(&mut painter, vp, Some(40.0));
         }
-        assert_eq!(app.replay_tick_summary(), Some((10, 40, false)));
+        assert_eq!(app.replay_tick_summary(), Some((10, 40)));
         let origin_state_bytes = app
             .replay_player
             .as_ref()
@@ -6080,33 +5869,23 @@ mod tests {
             .battle()
             .to_state_bytes();
 
-        // Press `G` to take over slot 0 and steer left + fire for 6 ticks.
-        assert!(app.on_key_event("KeyG", true));
-        assert!(app.on_key_event("KeyG", false));
-        assert_eq!(app.replay_tick_summary(), Some((10, 40, true)));
-
-        assert!(app.on_key_event("KeyA", true));
-        assert!(app.on_key_event("Space", true));
+        // A replay only plays back: keys that drive a tank change nothing.
+        for key in ["KeyG", "Backspace", "KeyA", "Tab"] {
+            app.on_key_event(key, true);
+            app.on_key_event(key, false);
+        }
         for _ in 0..6 {
             let _ = app.render_frame(&mut painter, vp, Some(40.0));
         }
-        assert!(app.on_key_event("KeyA", false));
-        assert!(app.on_key_event("Space", false));
-        assert_ne!(
-            app.replay_player.as_ref().unwrap().battle().to_state_bytes(),
-            origin_state_bytes,
-            "live Endgame Takeover must diverge from original replay timeline"
-        );
-
-        // Press `Backspace` to exit takeover and verify 100% bit-exact restoration to tick 10!
-        assert!(app.on_key_event("Backspace", true));
-        assert!(app.on_key_event("Backspace", false));
-        assert_eq!(app.replay_tick_summary(), Some((10, 40, false)));
+        assert_eq!(app.replay_tick_summary(), Some((16, 40)));
+        let mut straight = ReplayPlayer::from_ttrep_bytes(&bytes).expect("decode replay");
+        straight.seek_to_tick(16);
         assert_eq!(
             app.replay_player.as_ref().unwrap().battle().to_state_bytes(),
-            origin_state_bytes,
-            "Backspace must restore Battle state at takeover_origin_tick bit-for-bit"
+            straight.battle().to_state_bytes(),
+            "the replay keeps playing what was recorded"
         );
+        assert!(origin_state_bytes != straight.battle().to_state_bytes());
     }
 
     #[test]

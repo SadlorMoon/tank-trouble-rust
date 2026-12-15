@@ -1089,6 +1089,7 @@ impl GameSession {
             use_skin: self.use_skin,
             max_bullets: self.setup.max_bullets,
             seat_extras: None,
+            team_chat: None,
             portraits: Some(&self.portraits),
             bullet_trails: self.bullet_trails,
             replay: false,
@@ -1735,7 +1736,7 @@ mod tests {
             player.seek_to_tick(end);
             assert_eq!(player.battle().to_state_bytes(),live,"seek case {case}");
             player.seek_to_tick(end-1);
-            player.advance_playback_ms(40.,|_,_|unreachable!());
+            player.advance_playback_ms(40.);
             assert_eq!(player.battle().to_state_bytes(),live,"re-entry case {case}");
             // Simulate a segment starting exactly here, then continue on the live timeline.
             let mut seg = RoundRecorder::start(s.battle(),seed,None,s.setup.player_names.clone());
@@ -1749,7 +1750,7 @@ mod tests {
     }
 
     #[test]
-    fn brawl_switch_at_seal_is_visible_to_seek_play_takeover_without_a_phantom_tick() {
+    fn brawl_switch_at_seal_is_visible_to_seek_and_play_without_a_phantom_tick() {
         use crate::replay_player::ReplayPlayer;
         use tank_core::ReplayTickAction;
         let vp = Viewport::from_backing_pixels(712,490);
@@ -1779,7 +1780,7 @@ mod tests {
             let mut player=ReplayPlayer::from_decoded(replay).unwrap();
             let mut steps=0;
             while player.current_tick()<end {
-                steps+=player.advance_playback_ms(40.0,|_,_| unreachable!()).len();
+                steps+=player.advance_playback_ms(40.0).len();
             }
             assert_eq!(steps,end as usize);
             assert_eq!(player.battle().to_state_bytes(),live);
@@ -1787,12 +1788,7 @@ mod tests {
             assert_eq!(player.battle().to_state_bytes(),initial);
             player.seek_to_tick(end);
             assert_eq!(player.battle().to_state_bytes(),live);
-            assert!(player.enter_takeover(0));
-            assert_eq!(player.battle().to_state_bytes(),live);
-            player.step_takeover_tick(TankInput::default(),None).unwrap();
-            player.exit_takeover();
             assert_eq!(player.current_tick(),end);
-            assert_eq!(player.battle().to_state_bytes(),live);
         }
     }
 

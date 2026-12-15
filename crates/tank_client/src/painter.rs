@@ -244,6 +244,14 @@ impl Viewport {
         )
     }
 
+    /// Battle-screen text size in CSS pixels, chosen for a 1080p recording: `px_1080` on a
+    /// screen 1080 CSS px high, growing and shrinking with the screen height, never under
+    /// `min_px` (phones). The same text then takes the same share of every video frame.
+    #[inline]
+    pub fn video_px(&self, px_1080: f32, min_px: f32) -> f32 {
+        (px_1080 * self.css_height / 1080.0).max(min_px)
+    }
+
     /// Maps pointer `clientX` / `clientY` (relative to canvas top-left in CSS pixels) to `692x480` stage coordinates.
     #[inline]
     pub fn css_to_stage(&self, css_x: f32, css_y: f32) -> (f32, f32) {

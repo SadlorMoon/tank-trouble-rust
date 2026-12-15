@@ -2,7 +2,7 @@
 //!
 //! Provides:
 //! - [`LabelMode`] 3-state overhead label toggle (`FloatingTranslucent` / `CompactNameOnly` / `Hidden`)
-//! - Authoritative [`SimEvent::Kill`]-driven top-right sliding & fading Kill Feed (max 4 cards, `3500 ms`,
+//! - Authoritative [`SimEvent::Kill`]-driven top-right sliding & fading Kill Feed (max 4 cards, `5000 ms`,
 //!   aligned strictly left of `right_rail_left_css - 10.0` so it never overlaps the 9-button rail)
 //! - Anti-obstruction overhead nameplates with explicit team prefix (`RenderSnapshot::team_of` only),
 //!   local human `★` marker, weapon/shield/El Toro badges, mini ammo pips, 2nd-line Chinese AI thoughts,
@@ -17,18 +17,29 @@ use tank_core::{
 use crate::interpolate::RenderFrame;
 use crate::painter::{
     Affine2d, Painter, Rgba, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
-    ARENA_HEIGHT, STAGE_HEIGHT, STAGE_WIDTH,
+    ARENA_HEIGHT, STAGE_WIDTH,
 };
+use crate::render::side_panels::carry_to_next_line;
 use crate::render::{arena_stage_view, TankColors};
 
 pub const MAX_KILL_FEED_ENTRIES: usize = 4;
-pub const KILL_FEED_DURATION_MS: f64 = 3500.0;
+/// A kill card stays 5 s, long enough to read in a recorded video.
+pub const KILL_FEED_DURATION_MS: f64 = 5000.0;
 
 const KILL_FEED_SLIDE_IN_MS: f64 = 180.0;
 const KILL_FEED_FADE_OUT_MS: f64 = 650.0;
 /// How strongly a kill card shows while a live tank is under it (same as the team chat).
 const KILL_FEED_COVERED_ALPHA: f32 = 0.35;
 const MAX_THOUGHT_CHARS: usize = 26;
+/// A thought is shown on an opaque tag for its first 3 s, then the tag turns
+/// see-through so it hides less of the maze.
+pub const THOUGHT_NEW_MS: f64 = 3000.0;
+/// Centre to barrel tip of a tank, plus a small gap, in arena units (hull half
+/// length 40.5 × 0.55 = 22.3; the barrel reaches about 31).
+const TANK_REACH_UNITS: f32 = 34.0;
+/// Background alpha of a head tag: just after a new thought, and afterwards.
+const TAG_BG_NEW: f32 = 242.0;
+const TAG_BG_SETTLED: f32 = 150.0;
 
 const LABEL_MARGIN: f32 = 4.0;
 const LABEL_GAP_X: f32 = 2.5;
@@ -115,6 +126,8 @@ pub struct KillFeedEntry {
 pub struct SpectatorHud {
     pub label_mode: LabelMode,
     thoughts: Vec<Option<String>>,
+    /// How long each seat's thought has read as it does now, in ms.
+    thought_age_ms: Vec<f64>,
     kill_feed: VecDeque<KillFeedEntry>,
 }
 
@@ -129,6 +142,7 @@ impl SpectatorHud {
         Self {
             label_mode: LabelMode::FloatingTranslucent,
             thoughts: Vec::new(),
+            thought_age_ms: Vec::new(),
             kill_feed: VecDeque::with_capacity(MAX_KILL_FEED_ENTRIES + 1),
         }
     }
@@ -159,8 +173,9 @@ impl SpectatorHud {
         }
         if self.thoughts.len() <= slot {
             self.thoughts.resize(slot + 1, None);
+            self.thought_age_ms.resize(slot + 1, f64::INFINITY);
         }
-        self.thoughts[slot] = thought.and_then(|raw| {
+        let next = thought.and_then(|raw| {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 None
@@ -168,6 +183,15 @@ impl SpectatorHud {
                 Some(truncate_chars(trimmed, MAX_THOUGHT_CHARS))
             }
         });
+        if next != self.thoughts[slot] {
+            self.thought_age_ms[slot] = 0.0;
+            self.thoughts[slot] = next;
+        }
+    }
+
+    /// Whether this seat's thought changed in the last [`THOUGHT_NEW_MS`].
+    pub fn thought_is_new(&self, slot: usize) -> bool {
+        self.thought(slot).is_some() && self.thought_age_ms.get(slot).is_some_and(|&a| a < THOUGHT_NEW_MS)
     }
 
     pub fn thought(&self, slot: usize) -> Option<&str> {
@@ -178,13 +202,16 @@ impl SpectatorHud {
         &self.kill_feed
     }
 
-    /// Advances millisecond timers for kill-feed slide-in and fade-out, expiring entries at `3500 ms`.
+    /// Advances millisecond timers for kill-feed slide-in and fade-out, expiring entries at `5000 ms`.
     pub fn advance_time_ms(&mut self, dt_ms: f64) {
         if !dt_ms.is_finite() || dt_ms <= 0.0 {
             return;
         }
         for entry in &mut self.kill_feed {
             entry.elapsed_ms += dt_ms;
+        }
+        for age in &mut self.thought_age_ms {
+            *age += dt_ms;
         }
         while self
             .kill_feed
@@ -265,11 +292,12 @@ impl SpectatorHud {
             return;
         }
 
-        struct PreparedLabel<'a> {
+        struct PreparedLabel {
             rect: LabelRect,
             tank_pos: Point,
             header: String,
-            thought: Option<&'a str>,
+            thought: Vec<String>,
+            thought_new: bool,
             weapon: WeaponKind,
             live_bullets: usize,
             mines_left: u32,
@@ -283,20 +311,41 @@ impl SpectatorHud {
         let arena_xf = arena_stage_view(snapshot, origin, viewport);
         let shaken_stage_xf = stage_xf.post_translate(shake_backing.0, shake_backing.1);
         let cell_stage = (snapshot.scale() as f32 * arena_xf.a).max(16.0);
+        // The tag sits just past the barrel tip of a tank pointing straight at it, so it
+        // stays next to its own tank on a big screen without covering it.
+        let tag_clearance = (TANK_REACH_UNITS * arena_xf.a).min(cell_stage * 0.56);
+        // Tags stay above the maze's own bottom edge. Beside the player columns the maze
+        // reaches further down the screen than the classic stage did.
+        let (_, maze_h, border) = crate::render::layout::maze_footprint(snapshot);
+        let maze_bottom = arena_xf.apply(0.0, origin.y as f32 - border + maze_h).1;
+        let tag_bottom = ARENA_HEIGHT.max(maze_bottom);
         let bullet_cap = max_bullets.clamp(1, 10);
 
         let compact_crowd = count >= 7;
-        let header_size = if compact_crowd { 7.6_f32 } else { 8.4_f32 };
-        let thought_size = if compact_crowd { 6.8_f32 } else { 7.4_f32 };
-        let pad_x = if compact_crowd { 3.2_f32 } else { 3.8_f32 };
-        let dot_r = if compact_crowd { 1.85_f32 } else { 2.1_f32 };
-        let dot_gap = if compact_crowd { 2.6_f32 } else { 3.0_f32 };
-        let pip_gap = if compact_crowd { 3.2_f32 } else { 4.0_f32 };
-        let pip_r = if compact_crowd { 1.35_f32 } else { 1.55_f32 };
-        let pip_step = if compact_crowd { 3.5_f32 } else { 4.1_f32 };
+        // Text sizes are chosen in screen pixels for a 1080p recording (name 24 px,
+        // thought 22 px there; 22 / 20 with seven or more tanks), never below 11 / 10.5 px
+        // on a phone, and turned into stage units here. Everything else on the tag
+        // scales with the name.
+        let css_per_unit = (viewport.stage_scale / viewport.dpr.max(0.01)).max(0.01);
+        let (name_px, thought_px) = if compact_crowd {
+            (viewport.video_px(22.0, 11.0), viewport.video_px(20.0, 10.5))
+        } else {
+            (viewport.video_px(24.0, 11.0), viewport.video_px(22.0, 10.5))
+        };
+        let header_size = name_px / css_per_unit;
+        let thought_size = thought_px / css_per_unit;
+        let g = header_size / 8.4;
+        let pad_x = 3.8 * g;
+        let dot_r = 2.1 * g;
+        let dot_gap = 3.0 * g;
+        let pip_gap = 4.0 * g;
+        let pip_r = 1.55 * g;
+        let pip_step = 4.1 * g;
+        let top_row_h = 12.4 * g;
+        let thought_line_h = thought_size * 1.08;
         let show_rich = mode == LabelMode::FloatingTranslucent;
 
-        let mut prepared: Vec<PreparedLabel<'_>> = Vec::with_capacity(count);
+        let mut prepared: Vec<PreparedLabel> = Vec::with_capacity(count);
         for tank in snapshot.tanks().iter().filter(|t| t.alive) {
             let pose = frame.tank_pose(tank.id, tank.pose);
             let (sx, sy) = arena_xf.apply(
@@ -335,10 +384,7 @@ impl SpectatorHud {
                 None
             };
 
-            let header_w = painter.measure_text(&header, header_size, true).max(12.0);
-            let thought_w = thought.map_or(0.0, |th| {
-                painter.measure_text(th, thought_size, false).max(8.0)
-            });
+            let header_w = painter.measure_text(&header, header_size, true).max(12.0 * g);
             let pips_w = if show_rich {
                 overhead_pips_width(tank.weapon, bullet_cap, pip_r, pip_step)
             } else {
@@ -348,22 +394,20 @@ impl SpectatorHud {
                 + dot_gap
                 + header_w
                 + if pips_w > 0.0 { pip_gap + pips_w } else { 0.0 };
+            // A thought wraps onto at most two lines about three cells wide, so a long
+            // one makes the tag taller rather than wide across the maze.
+            let wrap_w = top_row_w.max(cell_stage * 2.8).max(thought_size * 10.0);
+            let thought_lines = thought.map_or_else(Vec::new, |th| wrap_thought(painter, th, wrap_w, thought_size));
+            let thought_w = thought_lines
+                .iter()
+                .map(|l| painter.measure_text(l, thought_size, false))
+                .fold(0.0, f32::max);
             let pill_w = top_row_w.max(thought_w) + pad_x * 2.0;
-            let pill_h = if thought.is_some() {
-                if compact_crowd {
-                    18.4_f32
-                } else {
-                    20.2_f32
-                }
-            } else if compact_crowd {
-                11.2_f32
-            } else {
-                12.4_f32
-            };
+            let pill_h = top_row_h + thought_lines.len() as f32 * thought_line_h + if thought_lines.is_empty() { 0.0 } else { 1.6 * g };
 
             let x0 = (sx - pill_w * 0.5)
                 .clamp(LABEL_MARGIN, (STAGE_WIDTH - pill_w - LABEL_MARGIN).max(LABEL_MARGIN));
-            let y0 = overhead_label_anchor_y(sy, cell_stage, pill_h);
+            let y0 = overhead_label_anchor_y(sy, tag_clearance, pill_h, tag_bottom);
             let accent = TankColors::player_for_snapshot(tank.id, snapshot, is_laika_1v1).turret;
 
             prepared.push(PreparedLabel {
@@ -376,7 +420,8 @@ impl SpectatorHud {
                 },
                 tank_pos: pose.position,
                 header,
-                thought,
+                thought_new: !thought_lines.is_empty() && self.thought_is_new(tank.id),
+                thought: thought_lines,
                 weapon: tank.weapon,
                 live_bullets: tank.live_bullets,
                 mines_left: tank.mines_left,
@@ -392,7 +437,7 @@ impl SpectatorHud {
             LABEL_MARGIN,
             STAGE_WIDTH - LABEL_MARGIN,
             LABEL_MARGIN,
-            ARENA_HEIGHT - LABEL_MARGIN,
+            tag_bottom - LABEL_MARGIN,
         );
         for resolved in rects {
             if let Some(item) = prepared.iter_mut().find(|p| p.rect.id == resolved.id) {
@@ -411,9 +456,11 @@ impl SpectatorHud {
                 cell_stage,
                 arena_xf,
             );
-            // Normal: light frosted 4399 capsule (`~0.76` bg, `~0.84` border).
-            // Close combat / bullet near box: `fade_factor` drops to `0.16`, yielding `~0.12` bg & `~0.13` border.
-            let bg_alpha = (194.0 * fade_factor).round().clamp(24.0, 220.0) as u8;
+            // A new thought: opaque white tag for 3 s so it is read; then see-through.
+            // Close combat / bullet near the tag: `fade_factor` drops to `0.16`, so the
+            // tag nearly disappears and the fight stays visible.
+            let bg_base = if item.thought_new { TAG_BG_NEW } else { TAG_BG_SETTLED };
+            let bg_alpha = (bg_base * fade_factor).round().clamp(18.0, 245.0) as u8;
             let border_alpha = (214.0 * fade_factor).round().clamp(30.0, 235.0) as u8;
             let text_factor = 0.62 + 0.38 * fade_factor;
             let text_alpha = (232.0 * text_factor).round().clamp(142.0, 240.0) as u8;
@@ -430,7 +477,7 @@ impl SpectatorHud {
                 item.rect.y0,
                 item.rect.w,
                 item.rect.h,
-                3.0,
+                3.0 * g,
                 Rgba::rgba(bg_rgb, bg_alpha),
             );
             painter.stroke_rounded_rect(
@@ -438,17 +485,12 @@ impl SpectatorHud {
                 item.rect.y0,
                 item.rect.w,
                 item.rect.h,
-                3.0,
+                3.0 * g,
                 Rgba::rgba(border_rgb, border_alpha),
-                StrokeStyle::solid(stroke_w),
+                StrokeStyle::solid(stroke_w * g.sqrt()),
             );
 
-            let top_cy = item.rect.y0
-                + if item.thought.is_some() {
-                    6.0
-                } else {
-                    item.rect.h * 0.5
-                };
+            let top_cy = item.rect.y0 + top_row_h * 0.5;
             let dot_cx = item.rect.x0 + pad_x + dot_r;
             painter.fill_circle(dot_cx, top_cy, dot_r, Rgba::rgba(item.accent, dot_alpha));
 
@@ -462,7 +504,7 @@ impl SpectatorHud {
                 true,
                 Rgba::rgba(0x181E27, text_alpha),
                 Rgba::rgba(0xFFFFFF, halo_alpha),
-                0.55,
+                0.55 * g,
             );
 
             if show_rich && item.pips_w > 0.0 {
@@ -483,18 +525,18 @@ impl SpectatorHud {
                 );
             }
 
-            if let Some(th) = item.thought {
-                let thought_cy = item.rect.y1() - 4.8;
+            for (i, line) in item.thought.iter().enumerate() {
+                let thought_cy = item.rect.y0 + top_row_h + thought_line_h * (i as f32 + 0.38);
                 draw_haloed_text(
                     painter,
-                    th,
+                    line,
                     item.rect.x0 + pad_x,
                     thought_cy,
                     thought_size,
                     false,
                     Rgba::rgba(0x243247, text_alpha),
                     Rgba::rgba(0xFFFFFF, halo_alpha),
-                    0.50,
+                    0.50 * g,
                 );
             }
         }
@@ -534,7 +576,9 @@ impl SpectatorHud {
         }
         .max(96.0);
 
-        let ui_scale = (viewport.css_height / STAGE_HEIGHT).clamp(0.82, 1.45);
+        // Sized for a 1080p recording: names about 29 px there, scaling with the screen
+        // height, never smaller than about 10.5 px on a phone.
+        let ui_scale = viewport.video_px(2.6, 0.95);
         let font_size = 11.0 * ui_scale;
         let badge_font_size = 10.0 * ui_scale;
         let card_h = 22.0 * ui_scale;
@@ -622,8 +666,8 @@ impl SpectatorHud {
                 card_w,
                 card_h,
                 4.5 * ui_scale,
-                Rgba::rgba(0xC6CEDB, border_alpha),
-                StrokeStyle::solid(1.0),
+                Rgba::rgba(0xA9B2C0, border_alpha),
+                StrokeStyle::solid(1.5),
             );
             // Left team accent stripe
             let stripe_rgb = if entry.is_self {
@@ -634,9 +678,9 @@ impl SpectatorHud {
             painter.fill_rounded_rect(
                 card_x + 1.5 * ui_scale,
                 cursor_y + 2.5 * ui_scale,
-                3.0 * ui_scale,
+                4.0 * ui_scale,
                 card_h - 5.0 * ui_scale,
-                1.5 * ui_scale,
+                2.0 * ui_scale,
                 Rgba::rgba(stripe_rgb, ink_alpha),
             );
 
@@ -723,10 +767,11 @@ impl SpectatorHud {
 
 /// Computes top-edge auto-flip Y coordinate in `692x400` stage space.
 /// When the tank is near the top wall of the maze, flips the nameplate cleanly below the tank hull.
-pub fn overhead_label_anchor_y(tank_stage_y: f32, cell_stage: f32, pill_h: f32) -> f32 {
-    let clearance = cell_stage * 0.56;
+/// `clearance` is the stage distance from the tank's centre to the near edge of the tag;
+/// `bottom` is the lowest stage y a tag may reach.
+pub fn overhead_label_anchor_y(tank_stage_y: f32, clearance: f32, pill_h: f32, bottom: f32) -> f32 {
     let above_y = tank_stage_y - clearance - pill_h;
-    let max_y = (ARENA_HEIGHT - pill_h - LABEL_MARGIN).max(LABEL_MARGIN);
+    let max_y = (bottom - pill_h - LABEL_MARGIN).max(LABEL_MARGIN);
     if above_y < LABEL_MARGIN {
         (tank_stage_y + clearance).clamp(LABEL_MARGIN, max_y)
     } else {
@@ -1109,6 +1154,46 @@ fn draw_mini_ammo_pips(
     }
 }
 
+/// Breaks a thought into at most two lines of `max_w`; the second ends in "…" if cut.
+/// Chinese breaks anywhere, Latin text prefers a space.
+fn wrap_thought(painter: &mut dyn Painter, text: &str, max_w: f32, size: f32) -> Vec<String> {
+    let mut buf = [0u8; 4];
+    let mut lines: Vec<String> = Vec::with_capacity(2);
+    let mut line = String::new();
+    let mut width = 0.0;
+    for ch in text.chars() {
+        let cw = painter.measure_text(ch.encode_utf8(&mut buf), size, false);
+        if width + cw > max_w && !line.is_empty() {
+            if lines.len() == 1 {
+                // Second line full: cut it with an ellipsis.
+                let ell = painter.measure_text("…", size, false);
+                while width + ell > max_w {
+                    match line.pop() {
+                        Some(c) => width -= painter.measure_text(c.encode_utf8(&mut buf), size, false),
+                        None => break,
+                    }
+                }
+                line.push('…');
+                lines.push(line);
+                return lines;
+            }
+            let carry = carry_to_next_line(&mut line, ch);
+            lines.push(line.trim_end().to_owned());
+            width = carry.chars().map(|c| painter.measure_text(c.encode_utf8(&mut buf), size, false)).sum();
+            line = carry;
+            if ch == ' ' {
+                continue;
+            }
+        }
+        line.push(ch);
+        width += cw;
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_haloed_text(
     painter: &mut dyn Painter,
@@ -1481,8 +1566,8 @@ mod tests {
             );
         }
 
-        // Advance past 3500ms total lifetime -> all entries expire cleanly.
-        hud.advance_time_ms(3400.0);
+        // Advance past the 5000ms lifetime -> all entries expire cleanly.
+        hud.advance_time_ms(KILL_FEED_DURATION_MS - 100.0);
         assert!(hud.kill_feed().is_empty());
     }
 
@@ -1491,13 +1576,13 @@ mod tests {
         let cell_stage = 50.0_f32;
         let pill_h = 18.0_f32;
         // Tank near top wall (`y = 20.0`) cannot fit label above without clipping `LABEL_MARGIN`, so it flips below!
-        let flipped_y = overhead_label_anchor_y(20.0, cell_stage, pill_h);
+        let flipped_y = overhead_label_anchor_y(20.0, cell_stage, pill_h, ARENA_HEIGHT);
         assert!(
             flipped_y > 20.0,
             "expected top-wall tank label to flip below hull, got y={flipped_y}"
         );
         // Tank in mid-arena (`y = 200.0`) anchors above the hull.
-        let normal_y = overhead_label_anchor_y(200.0, cell_stage, pill_h);
+        let normal_y = overhead_label_anchor_y(200.0, cell_stage, pill_h, ARENA_HEIGHT);
         assert!(normal_y < 200.0 - pill_h);
 
         // Two co-located tanks produce non-overlapping label rects after deterministic push-apart.
@@ -1551,7 +1636,7 @@ mod tests {
         let rect0 = LabelRect {
             id: 0,
             x0: sx0 - 40.0,
-            y0: overhead_label_anchor_y(sy0, cell_stage, 18.0),
+            y0: overhead_label_anchor_y(sy0, cell_stage, 18.0, ARENA_HEIGHT),
             w: 80.0,
             h: 18.0,
         };
@@ -1693,5 +1778,47 @@ mod tests {
         );
         assert!(p3.texts.is_empty());
         assert!(p3.rounded_rects.is_empty());
+    }
+
+    #[test]
+    fn a_new_thought_stays_opaque_for_three_seconds_then_goes_see_through() {
+        let mut hud = SpectatorHud::default();
+        hud.set_thought(2, Some("去右下角拿道具".into()));
+        assert!(hud.thought_is_new(2));
+        hud.advance_time_ms(THOUGHT_NEW_MS - 40.0);
+        assert!(hud.thought_is_new(2));
+        // The same text again does not restart the clock.
+        hud.set_thought(2, Some("去右下角拿道具".into()));
+        hud.advance_time_ms(80.0);
+        assert!(!hud.thought_is_new(2));
+        // A different text does.
+        hud.set_thought(2, Some("躲开子弹".into()));
+        assert!(hud.thought_is_new(2));
+        hud.set_thought(2, None);
+        assert!(!hud.thought_is_new(2));
+        assert!(!hud.thought_is_new(9));
+    }
+
+    #[test]
+    fn a_long_thought_wraps_to_two_lines_and_ends_in_an_ellipsis() {
+        let mut p = RecordingPainter::default();
+        // RecordingPainter: each char is 0.65 × size wide, so 10 px → 6.5 px a char.
+        assert_eq!(wrap_thought(&mut p, "躲开子弹", 100.0, 10.0), vec!["躲开子弹"]);
+        let two = wrap_thought(&mut p, "一二三四五六七八九十甲乙丙丁戊己", 66.0, 10.0);
+        assert_eq!(two, vec!["一二三四五六七八九十", "甲乙丙丁戊己"]);
+        let cut = wrap_thought(&mut p, &"想".repeat(40), 66.0, 10.0);
+        assert_eq!(cut.len(), 2);
+        assert!(cut[1].ends_with('…'));
+        assert!(p.measure_text(&cut[1], 10.0, false) <= 66.0);
+        // Latin text breaks at a space, not inside a word.
+        let words = wrap_thought(&mut p, "go to the left side", 66.0, 10.0);
+        assert_eq!(words[0], "go to the");
+        assert_eq!(words[1], "left side");
+        // Chinese after a name breaks where the line is full, not at the earlier space.
+        let mixed = wrap_thought(&mut p, "Laika1 在下面小心反弹", 66.0, 10.0);
+        assert_eq!(mixed, vec!["Laika1 在下面", "小心反弹"]);
+        // A comma never starts a line: the character before it moves down with it.
+        let comma = wrap_thought(&mut p, "Laika1 在下面，小心反弹", 66.0, 10.0);
+        assert_eq!(comma, vec!["Laika1 在下", "面，小心反弹"]);
     }
 }

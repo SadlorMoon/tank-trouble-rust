@@ -314,12 +314,6 @@ impl NetClient {
         }
     }
 
-    pub fn team_messages_for(&self, team: Option<u8>) -> impl Iterator<Item=&NetTeamMsg> {
-        self.recent_team_msgs.iter().filter(move |message| {
-            team.is_none_or(|t| self.battle.as_ref().and_then(|b| b.team_of(usize::from(message.from))) == Some(t))
-        })
-    }
-
     /// Keys each seat held on the latest tick, for the spectator view only: a player
     /// gets an empty slice, so opponents' keys never reach a seated player's screen.
     pub fn spectator_inputs(&self) -> &[TankInput] {

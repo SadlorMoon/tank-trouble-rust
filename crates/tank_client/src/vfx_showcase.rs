@@ -664,6 +664,7 @@ impl VfxShowcase {
             use_skin: self.renderer.has_skin(),
             max_bullets: 8,
             seat_extras: None,
+            team_chat: None,
             portraits: None,
             bullet_trails: false,
             replay: false,

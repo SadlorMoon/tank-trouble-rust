@@ -6,7 +6,7 @@
 //! - `menu`: Light-4399 4-Tab floating modal (`Tab 1: 原版 1v1`) + right 9-button quick rail + 1v1 stage.
 //! - `multi_8p`: `Tab 2: 多人/联机` 2-8P Free Team Builder with 8 multi-faction seats & AI personalities.
 //! - `settings`: `Tab 3: 对战设置` 2-column battle, audio, nameplate (`LabelMode`), and touch settings grid.
-//! - `replay_bar`: `.ttrep` v2 Replay mode with red kill markers, speed/slot pills, and `G` takeover bar.
+//! - `replay_bar`: `.ttrep` v2 Replay mode with kill markers and the speed pill.
 //! - `touch_mobile`: Mobile touch virtual analog joystick, fire button, safe-area rail, and layout editor.
 //! - `duel`: `1P vs Laika` mid-combat with Classic 4399 mouse crosshair & 60px-tethered scope circle.
 //! - `victory`: `1P vs Laika` `RoundPhase::Frozen` centered victory banner + bottom HUD score smoke.
@@ -1898,6 +1898,7 @@ where
         use_skin: pack.is_some(),
         max_bullets: 8,
         seat_extras: None,
+        team_chat: None,
         portraits: None,
         bullet_trails: false,
         replay: false,
