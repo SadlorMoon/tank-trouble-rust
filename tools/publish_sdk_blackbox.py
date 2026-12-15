@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Assemble a clean, zero-source-leakage Black-Box Bot SDK directory for the
 orphan `sdk-blackbox` branch (for external players and independent AI agents).
+Blind-test releases put two such directories on that one branch, 省钱档/
+(--tier saver) and 自由档/ (--tier free), with a short README at the root.
 
 Contents exported:
   - README.md + SHA256SUMS (exact package manifest)

@@ -82,7 +82,7 @@ $env:CARGO_TARGET_DIR = Join-Path $env:TEMP ("tank-sdk-" + [guid]::NewGuid())
 py -3 tools/publish_sdk_blackbox.py --build --platform windows --out .\logs\sdk_blackbox_dist
 Remove-Item Env:CARGO_TARGET_DIR
 # 盲测训练包另加 --tier saver（省钱档 400 局）或 --tier free（自由档），两者只差包根的 budget.json；
-# 可用 --arena 指向刚构建的同一个程序，再出另一档
+# 可用 --arena 指向刚构建的同一个程序，再出另一档；发布时两档放进 sdk-blackbox 同一个分支的 省钱档/、自由档/ 两个文件夹
 ```
 
 - SDK 模拟器：Python 封装先 `python -m pip install wasmtime`；Node 直接使用 `sdk/sim_client.js`，没有 npm 依赖。黑盒包可以导出录像，但没有回放查看器。
