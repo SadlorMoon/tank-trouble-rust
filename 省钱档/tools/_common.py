@@ -171,8 +171,15 @@ def classify_round(telemetry: Dict[str, Any], seats: int,
                     for k in ("invalid_replies", "timeouts"))):
             return "invalid", [{"error": "missing or malformed seat health", "slot": row["slot"]}]
         if row["crashed_at"] is not None or row["invalid_replies"] or row["timeouts"]:
-            faults.append({k: row.get(k) for k in
-                           ("slot", "crashed_at", "invalid_replies", "timeouts", "end_status")})
+            fault = {k: row.get(k) for k in
+                     ("slot", "crashed_at", "invalid_replies", "timeouts", "end_status")}
+            if row["timeouts"]:
+                # [round, tick, ms until the late reply came or None]: a few ms over the limit
+                # points at the bot, hundreds of ms or several seats at once at a busy machine.
+                ticks = row.get("first_timeout_ticks") or []
+                late = list(row.get("first_timeout_reply_ms") or []) + [None] * len(ticks)
+                fault["late_replies"] = [[r, t, ms] for (r, t), ms in zip(ticks[:5], late)]
+            faults.append(fault)
     if not faults:
         return "normal", faults
     if len(faults) == 1 and (candidate is None or faults[0]["slot"] == candidate):

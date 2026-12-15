@@ -45,8 +45,16 @@ class SimClient {
     return this._out();
   }
   state() { this.e.sim_state_json(); return this._out(); }
-  trace_bullet(x, y, vx, vy, owner = -1, max_ticks = 120) {
-    this.e.sim_trace_bullet(x, y, vx, vy, owner, max_ticks);
+  // Preview one normal bullet with the tanks standing still. ticks_left is the bullet's
+  // remaining life from the observation (250 = fired this tick): the preview stops when it
+  // runs out, and only a 250 bullet spares its owner.
+  trace_bullet(x, y, vx, vy, owner = -1, max_ticks = 120, ticks_left = 250) {
+    if (ticks_left === 250) {
+      this.e.sim_trace_bullet(x, y, vx, vy, owner, max_ticks);
+    } else {
+      if (!this.e.sim_trace_bullet_aged) throw new Error('this sim.wasm has no sim_trace_bullet_aged (needs sim_abi_version 3)');
+      this.e.sim_trace_bullet_aged(x, y, vx, vy, owner, max_ticks, ticks_left);
+    }
     return this._out();
   }
   // Try several key plans from the loaded state without changing it. plans[i][tick] is a row
