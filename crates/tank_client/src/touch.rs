@@ -1,7 +1,7 @@
 //! Pure-Rust Canvas 2D mobile touch controls (`main@2af1767` light-4399 arcade aesthetic):
-//! - Agile single-stick virtual analog joystick (`Smart` bi-directional with smooth reverse
-//!   hysteresis & `Heading` nose-following, inner `0.14..0.36` pure-rotation precision ring,
-//!   and automatic `RcMissile` yaw guidance)
+//! - Single-stick virtual joystick with two modes (user 12-15): flexible `ClassicMouse`
+//!   instant aim, or fair `Heading` that turns at the keyboard rate and never reverses;
+//!   inner `0.14..0.36` pure-rotation precision ring and `RcMissile` steering
 //! - Multi-touch independent fire button with 9-tap edge queue (`last_fire` unlatch) & haptic pulse
 //! - Visual drag-and-scale layout editor with independent landscape/portrait `TouchAnchorLayout`
 //! - Zero-dependency JSON persistence (`to_json_string` / `from_json_str`), safe-area insets,
@@ -18,9 +18,6 @@ const DEADZONE_MAG: f32 = 0.14;
 const INNER_PRECISION_MAX_MAG: f32 = 0.36;
 const STEER_DEADZONE_DEG: f64 = 5.0;
 const FORWARD_CONE_DEG: f64 = 55.0;
-const REVERSE_ENTER_DEG: f64 = 118.0;
-const REVERSE_EXIT_DEG: f64 = 96.0;
-const REVERSE_DRIVE_CONE_DEG: f64 = 58.0;
 const MAX_PENDING_FIRE_TAPS: usize = 9;
 
 // --- Light-4399 Touch & Editor Palette ---
@@ -33,7 +30,6 @@ const COL_RED_ACTIVE: u32 = 0xDC2626;
 const COL_RED_TINT: u32 = 0xFFF1F2;
 const COL_BLUE_ACTION: u32 = 0x1A53FF;
 const COL_BLUE_TINT: u32 = 0xEFF6FF;
-const COL_ORANGE_REV: u32 = 0xEA580C;
 const COL_INK_DARK: u32 = 0x1E2430;
 const COL_TEXT_MAIN: u32 = 0x181C24;
 const COL_TEXT_SUB: u32 = 0x475569;
@@ -49,41 +45,36 @@ pub enum JoystickMode {
     /// outer ring `>= 0.36` instant aim + full-speed forward drive + instant RC missile steering).
     #[default]
     ClassicMouse,
-    /// 5-key smart bi-directional mode (`10°/tick` turn speed + `118°/96°` reverse hysteresis).
-    Smart,
-    /// 5-key nose-following mode (`10°/tick` turn speed, never reverses).
+    /// Fair mode: plain 5-key input like the keyboard and bots (keyboard turn rate, never
+    /// reverses); a flying remote missile turns at the keyboard rate too.
     Heading,
 }
 
 impl JoystickMode {
     pub const fn cycle(self) -> Self {
         match self {
-            Self::ClassicMouse => Self::Smart,
-            Self::Smart => Self::Heading,
+            Self::ClassicMouse => Self::Heading,
             Self::Heading => Self::ClassicMouse,
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::ClassicMouse => "原版瞬转(无限角速)",
-            Self::Smart => "5键智能(含丝滑倒车)",
-            Self::Heading => "5键车头(限角速度)",
+            Self::ClassicMouse => "灵活（瞬间转向）",
+            Self::Heading => "公平（和键盘一样转）",
         }
     }
 
     pub const fn short_label(self) -> &'static str {
         match self {
-            Self::ClassicMouse => "模式:原版瞬转",
-            Self::Smart => "模式:5键智能",
-            Self::Heading => "模式:5键车头",
+            Self::ClassicMouse => "模式:灵活",
+            Self::Heading => "模式:公平",
         }
     }
 
     pub const fn as_id(self) -> &'static str {
         match self {
             Self::ClassicMouse => "classic_mouse",
-            Self::Smart => "smart",
             Self::Heading => "heading",
         }
     }
@@ -91,8 +82,8 @@ impl JoystickMode {
     fn from_id(id: &str) -> Option<Self> {
         match id.trim() {
             "classic_mouse" | "ClassicMouse" | "classic" => Some(Self::ClassicMouse),
-            "smart" | "Smart" => Some(Self::Smart),
-            "heading" | "Heading" => Some(Self::Heading),
+            // The old smart (auto-reverse) mode is gone; its saved setting becomes fair.
+            "heading" | "Heading" | "smart" | "Smart" => Some(Self::Heading),
             _ => None,
         }
     }
@@ -427,7 +418,6 @@ pub struct TouchController {
     joy_pointer_id: Option<i32>,
     joy_floating_origin: Option<(f32, f32)>,
     joy_vec: (f32, f32),
-    reverse_latched: bool,
     fire_pointers: Vec<i32>,
     pending_fire_taps: usize,
     last_fire: bool,
@@ -455,7 +445,6 @@ impl TouchController {
             joy_pointer_id: None,
             joy_floating_origin: None,
             joy_vec: (0.0, 0.0),
-            reverse_latched: false,
             fire_pointers: Vec::with_capacity(4),
             pending_fire_taps: 0,
             last_fire: false,
@@ -583,10 +572,6 @@ impl TouchController {
         self.editor_open
     }
 
-    pub fn reverse_latched(&self) -> bool {
-        self.reverse_latched
-    }
-
     pub fn joy_vector(&self) -> (f32, f32) {
         self.joy_vec
     }
@@ -657,7 +642,6 @@ impl TouchController {
         self.joy_pointer_id = None;
         self.joy_floating_origin = None;
         self.joy_vec = (0.0, 0.0);
-        self.reverse_latched = false;
         self.fire_pointers.clear();
         self.pending_fire_taps = 0;
         self.last_fire = false;
@@ -892,7 +876,6 @@ impl TouchController {
             self.joy_pointer_id = None;
             self.joy_floating_origin = None;
             self.joy_vec = (0.0, 0.0);
-            self.reverse_latched = false;
             return true;
         }
         if let Some(idx) = self.fire_pointers.iter().position(|&id| id == pointer_id) {
@@ -990,7 +973,6 @@ impl TouchController {
         if self.editor_open || !self.is_visible() {
             self.pending_fire_taps = 0;
             self.last_fire = false;
-            self.reverse_latched = false;
             return MouseTickOutput::default();
         }
 
@@ -999,10 +981,8 @@ impl TouchController {
                 if snap.frozen() {
                     self.pending_fire_taps = 0;
                     self.last_fire = false;
-                    self.reverse_latched = false;
                     return MouseTickOutput::default();
                 }
-                self.reverse_latched = false;
                 let fire = if self.pending_fire_taps == 0 {
                     !self.fire_pointers.is_empty()
                 } else if self.last_fire {
@@ -1120,7 +1100,6 @@ impl TouchController {
         if self.editor_open || !self.is_visible() {
             self.pending_fire_taps = 0;
             self.last_fire = false;
-            self.reverse_latched = false;
             return TankInput::default();
         }
 
@@ -1143,14 +1122,12 @@ impl TouchController {
     }
 
     /// Translates normalized joystick displacement `(joy_x, joy_y)` (`+X` right, `+Y` down)
-    /// into a legal 4-bit movement `TankInput` according to `self.config.mode` and hysteresis:
+    /// into a legal 4-bit movement `TankInput` (the fair mode; it never reverses):
     /// - `< 0.14`: deadzone (no movement, clears reverse latch)
     /// - `0.14..0.36`: inner precision ring (pure in-place rotation, zero forward/backward creep)
     /// - `>= 0.36`:
     ///   - Active `RcMissile`: continuous forward + left/right yaw steering (`5°` deadzone)
-    ///   - `Smart`: `<= 55°` forward + steer; `55°..118°` sharp in-place pivot;
-    ///     `>= 118°` (exit `<= 96°` hysteresis) smooth tail-aligned reverse
-    ///   - `Heading`: always steers nose toward stick, drives forward within `<= 55°`, never reverses.
+    ///   - otherwise steers the nose toward the stick and drives forward within `<= 55°`.
     pub fn translate_joystick_for_angle(
         &mut self,
         joy_x: f32,
@@ -1160,7 +1137,6 @@ impl TouchController {
     ) -> TankInput {
         let mag = joy_x.hypot(joy_y);
         if !mag.is_finite() || mag < DEADZONE_MAG {
-            self.reverse_latched = false;
             return TankInput::default();
         }
 
@@ -1170,7 +1146,6 @@ impl TouchController {
 
         // 1. Remote-controlled missile yaw guidance takes precedence whenever owned RC missile is airborne.
         if let Some(rc_deg) = rc_missile_angle_deg {
-            self.reverse_latched = false;
             let delta = normalize_signed_180(desired_deg - rc_deg);
             return TankInput {
                 forward: true,
@@ -1183,7 +1158,6 @@ impl TouchController {
 
         // Fallback 4-way D-pad mapping when tank orientation is unavailable.
         let Some(cur_deg) = tank_angle_deg else {
-            self.reverse_latched = false;
             return TankInput {
                 forward: joy_y < -0.22,
                 backward: joy_y > 0.22,
@@ -1198,7 +1172,6 @@ impl TouchController {
 
         // 2. Inner precision aim ring (`0.14 <= mag < 0.36`): pure in-place rotation, zero wall creep.
         if mag < INNER_PRECISION_MAX_MAG {
-            self.reverse_latched = false;
             return TankInput {
                 forward: false,
                 backward: false,
@@ -1208,43 +1181,14 @@ impl TouchController {
             };
         }
 
-        // 3. `Heading` nose-following mode: never reverses.
-        if self.config.mode == JoystickMode::Heading {
-            self.reverse_latched = false;
-            return TankInput {
-                forward: abs_delta <= FORWARD_CONE_DEG,
-                backward: false,
-                left: delta < -STEER_DEADZONE_DEG,
-                right: delta > STEER_DEADZONE_DEG,
-                fire: false,
-            };
-        }
-
-        // 4. `Smart` agile bi-directional mode with `118°` enter / `96°` exit reverse hysteresis.
-        if !self.reverse_latched && abs_delta >= REVERSE_ENTER_DEG {
-            self.reverse_latched = true;
-        } else if self.reverse_latched && abs_delta <= REVERSE_EXIT_DEG {
-            self.reverse_latched = false;
-        }
-
-        if !self.reverse_latched {
-            TankInput {
-                forward: abs_delta <= FORWARD_CONE_DEG,
-                backward: false,
-                left: delta < -STEER_DEADZONE_DEG,
-                right: delta > STEER_DEADZONE_DEG,
-                fire: false,
-            }
-        } else {
-            let rev_deg = (desired_deg + 180.0).rem_euclid(360.0);
-            let rev_delta = normalize_signed_180(rev_deg - cur_deg);
-            TankInput {
-                forward: false,
-                backward: rev_delta.abs() <= REVERSE_DRIVE_CONE_DEG,
-                left: rev_delta < -STEER_DEADZONE_DEG,
-                right: rev_delta > STEER_DEADZONE_DEG,
-                fire: false,
-            }
+        // 3. Outer ring: steer the nose toward the stick, drive forward once roughly facing it.
+        // Never reverses (user 12-15: no smart reverse).
+        TankInput {
+            forward: abs_delta <= FORWARD_CONE_DEG,
+            backward: false,
+            left: delta < -STEER_DEADZONE_DEG,
+            right: delta > STEER_DEADZONE_DEG,
+            fire: false,
         }
     }
 
@@ -1348,8 +1292,6 @@ impl TouchController {
         );
         let ring_col = if self.editor_open {
             COL_BLUE_ACTION
-        } else if self.reverse_latched {
-            COL_ORANGE_REV
         } else if active {
             COL_INK_DARK
         } else {
@@ -1386,9 +1328,7 @@ impl TouchController {
         // Displaced thumb knob
         let kx = cx + self.joy_vec.0 * m.joy_max_disp;
         let ky = cy + self.joy_vec.1 * m.joy_max_disp;
-        let knob_rgb = if self.reverse_latched {
-            COL_ORANGE_REV
-        } else if active {
+        let knob_rgb = if active {
             COL_INK_DARK
         } else {
             0x334155
@@ -1653,7 +1593,7 @@ impl TouchController {
             EDITOR_BTN_MODE,
             self.config.mode.short_label(),
             EditorBtn::CycleMode,
-            self.config.mode == JoystickMode::Smart,
+            self.config.mode == JoystickMode::Heading,
             false,
         );
         self.draw_editor_btn(
@@ -2137,52 +2077,42 @@ mod tests {
         let (dx2, dy2) = vec_at_deg_4399(220.0, 0.30);
         let in2 = touch.translate_joystick_for_angle(dx2, dy2, Some(0.0), None);
         assert!(in2.left && !in2.right && !in2.forward && !in2.backward);
-        assert!(!touch.reverse_latched());
     }
 
     #[test]
-    fn smart_outer_ring_drives_forward_pivots_and_reverses_with_hysteresis() {
+    fn fair_outer_ring_turns_at_key_rate_and_never_reverses() {
         let mut touch = TouchController::default();
-        touch.config_mut().mode = JoystickMode::Smart;
+        touch.config_mut().mode = JoystickMode::Heading;
 
-        // 1. Tank facing 0° (Up), push stick to 30° (within 55° cone) -> forward + right steer.
+        // Facing 0° (up), stick at 30° (inside the 55° cone) -> forward + steer right.
         let (fx, fy) = vec_at_deg_4399(30.0, 0.90);
         let fwd = touch.translate_joystick_for_angle(fx, fy, Some(0.0), None);
         assert!(fwd.forward && fwd.right && !fwd.backward && !fwd.left);
-        assert!(!touch.reverse_latched());
 
-        // 2. Push stick to 85° (55°..118°) -> sharp in-place pivot right, zero forward wall-slam!
+        // Stick at 85° (outside the cone) -> turn in place, no forward.
         let (px, py) = vec_at_deg_4399(85.0, 0.90);
         let pivot = touch.translate_joystick_for_angle(px, py, Some(0.0), None);
         assert!(pivot.right && !pivot.forward && !pivot.backward);
-        assert!(!touch.reverse_latched());
 
-        // 3. Pull stick behind tank to 150° (>= 118°) -> enters smooth reverse (`reverse_latched = true`)!
-        // Tail is at 180°, desired is 150° (30° diff <= 58° cone), nose needs to steer toward 330° (-30° -> left).
-        let (rx, ry) = vec_at_deg_4399(150.0, 0.95);
-        let rev = touch.translate_joystick_for_angle(rx, ry, Some(0.0), None);
-        assert!(touch.reverse_latched());
-        assert!(rev.backward && rev.left && !rev.forward && !rev.right);
+        // Stick behind the tank (150° and 175°) -> it turns around, never backs up.
+        for deg in [150.0, 175.0] {
+            let (bx, by) = vec_at_deg_4399(deg, 1.0);
+            let behind = touch.translate_joystick_for_angle(bx, by, Some(0.0), None);
+            assert!(behind.right && !behind.forward && !behind.backward, "{deg}");
+        }
 
-        // 4. Hysteresis band (`96° < 108° < 118°`): stays latched in reverse without flapping!
-        let (hx, hy) = vec_at_deg_4399(108.0, 0.95);
-        let _ = touch.translate_joystick_for_angle(hx, hy, Some(0.0), None);
-        assert!(touch.reverse_latched());
-
-        // 5. Sweep back to `90°` (`<= 96°`) -> cleanly exits reverse latch!
-        let (ex, ey) = vec_at_deg_4399(90.0, 0.95);
-        let exited = touch.translate_joystick_for_angle(ex, ey, Some(0.0), None);
-        assert!(!touch.reverse_latched());
-        assert!(!exited.backward && exited.right);
-
-        // 6. `Heading` mode never enters reverse even at 175°, and active RC missile overrides to yaw steering.
-        touch.config_mut().mode = JoystickMode::Heading;
+        // A flying remote missile is steered with left/right like the keyboard.
         let (bx, by) = vec_at_deg_4399(175.0, 1.0);
-        let h_in = touch.translate_joystick_for_angle(bx, by, Some(0.0), None);
-        assert!(!h_in.backward && !h_in.forward && h_in.right);
-
         let rc_in = touch.translate_joystick_for_angle(bx, by, Some(0.0), Some(200.0));
         assert!(rc_in.forward && rc_in.left && !rc_in.right);
+    }
+
+    #[test]
+    fn only_two_joystick_modes_and_old_smart_setting_becomes_fair() {
+        assert_eq!(JoystickMode::ClassicMouse.cycle(), JoystickMode::Heading);
+        assert_eq!(JoystickMode::Heading.cycle(), JoystickMode::ClassicMouse);
+        let cfg = TouchConfig::from_json_str(r#"{"mode": "smart"}"#).expect("old config still loads");
+        assert_eq!(cfg.mode, JoystickMode::Heading);
     }
 
     #[test]

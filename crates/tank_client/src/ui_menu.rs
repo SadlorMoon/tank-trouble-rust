@@ -153,8 +153,8 @@ pub(super) const fn preset_plain(p: DuelPreset) -> (&'static str, &'static str) 
 const fn mouse_plain(m: MouseMode) -> &'static str {
     match m {
         MouseMode::Off => "不用鼠标",
-        MouseMode::Classic => "原版（瞬间转向）",
-        MouseMode::New => "限速转向",
+        MouseMode::Classic => "灵活（瞬间转向）",
+        MouseMode::New => "公平（和键盘一样转）",
     }
 }
 
@@ -178,9 +178,8 @@ const fn labels_plain(m: LabelMode) -> &'static str {
 
 const fn touch_mode_plain(m: crate::touch::JoystickMode) -> &'static str {
     match m {
-        crate::touch::JoystickMode::ClassicMouse => "瞬间转向",
-        crate::touch::JoystickMode::Smart => "智能（能倒车）",
-        crate::touch::JoystickMode::Heading => "按车头方向",
+        crate::touch::JoystickMode::ClassicMouse => "灵活（瞬间转向）",
+        crate::touch::JoystickMode::Heading => "公平（和键盘一样转）",
     }
 }
 

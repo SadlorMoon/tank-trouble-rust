@@ -1,8 +1,9 @@
 //! Authentic Pure 4399 human-only mouse controller (`GameTank.swf` / `mouseTank`)
 //! and 60px-tethered scope reticle over [`Painter`].
 //!
-//! Fairness boundary: Mouse aiming coordinates and remote-missile cursor guidance are
-//! strictly bound to local human slots — AI slots never receive mouse coordinates.
+//! Two modes (user 12-15): fair `New` sends only the five keys, like the keyboard and bots;
+//! flexible `Classic` aims instantly. Mouse coordinates are bound to local human slots only —
+//! AI slots never receive them.
 
 use tank_core::{Point, ProjectileKind, RenderSnapshot, TankInput};
 
@@ -12,21 +13,24 @@ use crate::painter::{Affine2d, Painter, PathCmd, Rgba, StrokeStyle};
 use crate::render::{ArenaCamera, TankColors};
 
 const DEADZONE_RADIUS: f64 = 60.0;
-const REVERSE_ZONE_RADIUS: f64 = 120.0;
 const TURN_SPEED_DEG: f64 = 10.0;
 const TURN_DEADZONE_DEG: f64 = TURN_SPEED_DEG - 1.0; // 9.0 deg
 const THROTTLE_CONE_DEG: f64 = 45.0;
+/// Half of the engine's 15°/tick remote-missile turn, so fair steering settles instead of
+/// flapping left/right around the cursor.
+const REMOTE_TURN_DEADZONE_DEG: f64 = 7.5;
 const MAX_PENDING_CLICKS: usize = 9;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MouseMode {
     #[default]
     Off,
-    /// Original 4399 default (`settingsUseNewMouseControl = false`):
+    /// Flexible, not fair (menu "灵活"; original 4399 default `settingsUseNewMouseControl = false`):
     /// instant 360° tank rotation toward cursor + >60px forward drive + instant RC missile cursor tracking.
     Classic,
-    /// Original 4399 optional new mode (`settingsUseNewMouseControl = true`):
-    /// 10°/tick quantized turning + <120px smart reverse + 45° throttle cone + instant RC missile cursor tracking.
+    /// Fair (menu "公平", user 12-15): plain 5-key input like the keyboard and bots. Turns at the
+    /// keyboard rate toward the cursor (10° steps), drives forward inside a 45° cone beyond 60px,
+    /// never reverses, and steers a flying RC missile with left/right at its own turn rate.
     New,
 }
 
@@ -42,16 +46,16 @@ impl MouseMode {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Off => "关闭",
-            Self::Classic => "4399原版(无限角速)",
-            Self::New => "公平限速(限10°/帧)",
+            Self::Classic => "灵活（瞬间转向）",
+            Self::New => "公平（和键盘一样转）",
         }
     }
 
     pub const fn short_label(self) -> &'static str {
         match self {
             Self::Off => "鼠标:关",
-            Self::Classic => "鼠标:原版",
-            Self::New => "鼠标:限速",
+            Self::Classic => "鼠标:灵活",
+            Self::New => "鼠标:公平",
         }
     }
 }
@@ -250,18 +254,27 @@ impl MouseController {
                 engine_remote_aim: Some(world),
             },
             MouseMode::New => {
-                let has_remote = snapshot
+                // A flying RC missile turns with left/right like the keyboard, toward the cursor.
+                if let Some(rc) = snapshot
                     .projectiles()
                     .iter()
-                    .any(|p| p.owner == slot && p.kind == ProjectileKind::RcMissile);
-                if has_remote {
+                    .find(|p| p.owner == slot && p.kind == ProjectileKind::RcMissile)
+                {
+                    let (dx, dy) = (world.x - rc.position.x, world.y - rc.position.y);
+                    let delta = if dx == 0.0 && dy == 0.0 {
+                        0.0
+                    } else {
+                        normalize_signed_180(dy.atan2(dx).to_degrees() + 90.0 - rc.angle_deg)
+                    };
                     return MouseTickOutput {
                         input: TankInput {
+                            left: delta < -REMOTE_TURN_DEADZONE_DEG,
+                            right: delta > REMOTE_TURN_DEADZONE_DEG,
                             fire,
                             ..TankInput::default()
                         },
                         engine_mouse_aim: None,
-                        engine_remote_aim: Some(world),
+                        engine_remote_aim: None,
                     };
                 }
 
@@ -282,19 +295,7 @@ impl MouseController {
                 // Quantize to 10-degree `turnSpeed` steps (`GameTank.swf` L2829-2840, JS `Math.round` tie behavior).
                 target_rot = (target_rot / TURN_SPEED_DEG + 0.5).floor() * TURN_SPEED_DEG;
 
-                // Smart reverse inside 120px when target lies behind the hull (`90 < |diff| < 270`).
-                let mut reverse_mode = false;
-                let init_diff_abs = (target_rot - cur_rot).abs();
-                if delta_length < REVERSE_ZONE_RADIUS
-                    && init_diff_abs > 90.0
-                    && init_diff_abs < 270.0
-                {
-                    reverse_mode = true;
-                    target_rot += 180.0;
-                    if target_rot > 180.0 {
-                        target_rot -= 360.0;
-                    }
-                }
+                // No smart reverse (user 12-15): a target behind the hull means turning around.
 
                 // +/-180 seam normalization (`GameTank.swf` L2883-2907).
                 if ((target_rot - 180.0).abs() < 1e-9 && cur_rot < 0.0)
@@ -322,22 +323,18 @@ impl MouseController {
                 let angle_diff_abs = (target_rot - cur_rot).abs();
                 let in_throttle_cone =
                     !(THROTTLE_CONE_DEG..=360.0 - THROTTLE_CONE_DEG).contains(&angle_diff_abs);
-                let (forward, backward) = if delta_length > DEADZONE_RADIUS && in_throttle_cone {
-                    (!reverse_mode, reverse_mode)
-                } else {
-                    (false, false)
-                };
+                let forward = delta_length > DEADZONE_RADIUS && in_throttle_cone;
 
                 MouseTickOutput {
                     input: TankInput {
                         forward,
-                        backward,
+                        backward: false,
                         left,
                         right,
                         fire,
                     },
                     engine_mouse_aim: None,
-                    engine_remote_aim: Some(world),
+                    engine_remote_aim: None,
                 }
             }
         }
@@ -381,7 +378,7 @@ impl MouseController {
             (world.x, world.y)
         };
         let is_outer_forward =
-            self.mode == MouseMode::New && alive && delta_len > REVERSE_ZONE_RADIUS;
+            self.mode == MouseMode::New && alive && delta_len > DEADZONE_RADIUS;
 
         let origin = camera.origin;
         let shaken_xf = camera.local_to_backing();
@@ -518,7 +515,7 @@ mod tests {
         assert_eq!(mouse.cycle_mode(), MouseMode::Classic);
         assert!(!mouse.should_hide_os_cursor(false, false));
 
-        // Place cursor 150 world units East of Tank 0 (`> 60` deadzone and `> 120` reverse zone).
+        // Place cursor 150 world units East of Tank 0 (beyond the 60px deadzone).
         let target_east = Point::new(p0.x + 150.0, p0.y);
         let (css_x, css_y) = world_to_css(target_east, vp, &snap, origin);
         mouse.on_pointer_move(css_x, css_y, true);
@@ -547,18 +544,19 @@ mod tests {
         assert_eq!(mouse.cycle_mode(), MouseMode::New);
         let new_fwd = mouse.sample_human_tick(0, ArenaCamera::at_rest(vp, &snap), &snap);
         assert!(new_fwd.engine_mouse_aim.is_none());
-        assert!(new_fwd.engine_remote_aim.is_some());
+        assert!(new_fwd.engine_remote_aim.is_none(), "fair mode sends only keys");
         assert!(new_fwd.input.forward && !new_fwd.input.backward);
         assert!(!new_fwd.input.left && !new_fwd.input.right);
 
-        // Cursor 85px behind Tank 0 (West, `< 120` smart-reverse zone, `> 60` deadzone) -> smart reverse!
+        // Cursor 85px behind Tank 0: no reverse, the tank turns around in place.
         let target_behind_near = Point::new(p0.x - 85.0, p0.y);
         let (bx_css, by_css) = world_to_css(target_behind_near, vp, &snap, origin);
         mouse.on_pointer_move(bx_css, by_css, true);
-        let new_rev = mouse.sample_human_tick(0, ArenaCamera::at_rest(vp, &snap), &snap);
-        assert!(new_rev.input.backward && !new_rev.input.forward);
+        let new_turn = mouse.sample_human_tick(0, ArenaCamera::at_rest(vp, &snap), &snap);
+        assert!(!new_turn.input.backward && !new_turn.input.forward);
+        assert!(new_turn.input.left || new_turn.input.right);
 
-        // Active RcMissile in New mode delegates steering to `engine_remote_aim` without tank wheel bits.
+        // A flying RcMissile is steered with left/right keys toward the cursor, no instant aim.
         battle.debug_set_weapon(0, WeaponKind::RcMissile);
         battle
             .step(&[
@@ -571,9 +569,10 @@ mod tests {
             .unwrap();
         let rc_snap = battle.snapshot();
         let rc_out = mouse.sample_human_tick(0, ArenaCamera::at_rest(vp, &rc_snap), &rc_snap);
-        assert_eq!(rc_out.input, TankInput::default());
+        assert!(rc_out.input.left != rc_out.input.right, "turns one way toward the cursor");
+        assert!(!rc_out.input.forward && !rc_out.input.backward);
         assert!(rc_out.engine_mouse_aim.is_none());
-        assert!(rc_out.engine_remote_aim.is_some());
+        assert!(rc_out.engine_remote_aim.is_none());
     }
 }
 
