@@ -8,7 +8,7 @@
 
 use tank_core::{RenderSnapshot, RoundPhase, TankInput};
 
-use crate::assets::{LaikaPose, Skin, Team, PIXELS_PER_UNIT};
+use crate::assets::{Skin, Team, PIXELS_PER_UNIT};
 use crate::painter::{
     Affine2d, LayerKey, Painter, Rgba, SpriteRegion, StrokeStyle, TextAlign, TextBaseline, TextStyle, Viewport,
 };
@@ -19,7 +19,7 @@ use super::hud::{
 };
 use super::layout::{CssRect, SeatCard, SideLayout};
 use crate::portraits::PortraitPicture;
-use super::{fnv_mix, fnv_mix_bytes, laika_expression, RenderOptions, FNV_OFFSET, MUTED, TRACK};
+use super::{fnv_mix, fnv_mix_bytes, RenderOptions, FNV_OFFSET, MUTED, TRACK};
 
 /// Layer slots `base + 32 ..= base + 39` hold the eight cards.
 const CARD_LAYER_SLOT: u8 = 32;
@@ -202,7 +202,6 @@ fn card_hash(
     // Only whether a picture is there: the picture itself is drawn outside the layer.
     fnv_mix(&mut h, u64::from(picture(options, card.slot).is_some()));
     if laika {
-        fnv_mix(&mut h, laika_expression(snapshot) as u64);
         fnv_mix(&mut h, options.laika_status.map_or(0, |s| 1 + s as u64));
     }
     fnv_mix(&mut h, u64::from(matches!(snapshot.phase(), RoundPhase::Frozen { .. })));
@@ -502,8 +501,9 @@ fn draw_out_tag(painter: &mut dyn Painter, x: f32, y: f32, size: f32) {
 }
 
 /// Default portrait until players supply their own: the 4399 side-view tank in the
-/// seat colour, or Laika's own picture in a Laika duel, centred in `b`. A picked
-/// picture is drawn separately, outside the cached card layer.
+/// seat colour, centred in `b`, the same for every seat, Laika's included (user
+/// 12-15: one look for all cards). A picked picture is drawn separately, outside the
+/// cached card layer.
 #[allow(clippy::too_many_arguments)]
 fn draw_portrait(
     painter: &mut dyn Painter,
@@ -517,20 +517,13 @@ fn draw_portrait(
     mirror: bool,
 ) {
     let alpha = if alive { 1.0 } else { 0.38 };
-    let sprite = skin.and_then(|s| {
-        if laika {
-            let pose = if alive { laika_expression(snapshot) } else { LaikaPose::Growl };
-            s.laika(pose).or_else(|| s.laika(LaikaPose::Idle))
-        } else {
-            s.side_tank(Team::player_for_snapshot(id, snapshot, false))
-        }
-    });
+    let team = Team::player_for_snapshot(id, snapshot, laika);
+    let sprite = skin.and_then(|s| s.side_tank(team));
     if let Some(sprite) = sprite {
         sprite.ensure_registered(painter);
         let w_u = sprite.image.width as f32 / PIXELS_PER_UNIT;
         let h_u = sprite.image.height as f32 / PIXELS_PER_UNIT;
-        let fill = if laika { 0.92 } else { 0.82 };
-        let s = (b.w * fill / w_u).min(b.h * fill / h_u);
+        let s = (b.w * 0.82 / w_u).min(b.h * 0.82 / h_u);
         let dx = b.x + (b.w - w_u * s) * 0.5;
         let dy = b.y + (b.h - h_u * s) * 0.5;
         painter.save();
@@ -550,7 +543,7 @@ fn draw_portrait(
         painter.set_transform(Affine2d::scale(scale, scale)
             .post_translate(b.x + b.w * 0.5, b.y + b.h * 0.5 + 4.0 * scale)
             .post_concat(base));
-        let accent = Team::player_for_snapshot(id, snapshot, laika).rgb_pair().1;
+        let accent = team.rgb_pair().1;
         draw_score_tank(painter, 0.0, 0.0, if mirror { -1.0 } else { 1.0 }, if alive { accent } else { 0xB9BEC7 });
         painter.restore();
         painter.set_transform(base);
