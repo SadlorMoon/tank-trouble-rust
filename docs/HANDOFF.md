@@ -148,6 +148,8 @@
 $env:CARGO_TARGET_DIR = Join-Path $env:TEMP ("tank-sdk-" + [guid]::NewGuid())
 py -3 tools/publish_sdk_blackbox.py --build --platform windows --out <全新的空输出目录>
   ```
+  盲测训练包加 `--tier saver`（省钱档，400 局、一次一局）或 `--tier free`（自由档，不限），只多一个包根 `budget.json`，两档其余文件逐字节相同。竞技场看到它就记账，账本在包根 `ledger/`，进度页是包根 `进度.html` / `进度记录.md`（T23）。
+- **一键复测（T23 第八节，不进包）**：`python3 tools/retest_4399.py --bot <bot 文件夹>`（先 `cargo build --release -p tank_arena`），现场随机种子、一次一局，考经典、乱斗、九种道具、六种队形（另有 2v2、4v4 关队聊对照）、4 人和 8 人混战、历届 bot；输出 `retest/<名字>-<时间>/结果.md`、每局录像和 bot 报错。`--scale 0.1` 先小跑一遍。历届 bot 是 `docs/blind_tests/第2次`（包内文件已补齐）和第 4 次三家。
 
 ---
 

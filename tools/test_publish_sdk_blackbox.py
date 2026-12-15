@@ -67,6 +67,26 @@ class BlackboxPackageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SHA256SUMS"):
             sdk.verify(self.out)
 
+    def test_tier_packages_differ_only_in_budget(self):
+        saver, free = self.out.parent / "saver", self.out.parent / "free"
+        sdk.publish(self.root, saver, tier="saver")
+        sdk.publish(self.root, free, tier="free")
+        sdk.publish(self.root, self.out)
+        files = lambda d: {p.relative_to(d).as_posix() for p in d.rglob("*") if p.is_file()}
+        self.assertEqual(files(saver), sdk.PAYLOAD | {"SHA256SUMS", "budget.json"})
+        self.assertEqual(files(free), files(saver))
+        self.assertNotIn("budget.json", files(self.out))
+        self.assertIn('"max_games":400', (saver / "budget.json").read_text(encoding="utf-8"))
+        for name in sdk.PAYLOAD:
+            self.assertEqual((saver / name).read_bytes(), (free / name).read_bytes(), name)
+        sdk.verify(saver)
+        sdk.verify(free)
+        (free / "budget.json").write_text('{"tier":"saver","max_games":99999}\n', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "budget.json"):
+            sdk.verify(free)
+        with self.assertRaisesRegex(ValueError, "tier"):
+            sdk.publish(self.root, self.out.parent / "bad", tier="cheap")
+
     def test_linux_package_and_reject_mislabeled_binary(self):
         binary = self.root / "target/release/tank_arena"
         elf = bytearray(64)

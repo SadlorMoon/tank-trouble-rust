@@ -1,0 +1,9 @@
+{
+ "name": "Codex",
+ "bot": "docs/blind_tests/第4次/bot",
+ "cmd": "node bot.js",
+ "seed": 705791634,
+ "arena": "target/release/tank_arena",
+ "minutes": 9.3,
+ "games": 487
+}

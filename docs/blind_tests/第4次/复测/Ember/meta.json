@@ -1,0 +1,9 @@
+{
+ "name": "Ember",
+ "bot": "docs/blind_tests/第4次/Ember/bot",
+ "cmd": "python bot.py",
+ "seed": 475549029,
+ "arena": "target/release/tank_arena",
+ "games": 487,
+ "minutes": 10.5
+}

@@ -4,6 +4,7 @@ orphan `sdk-blackbox` branch (for external players and independent AI agents).
 
 Contents exported:
   - README.md + SHA256SUMS (exact package manifest)
+  - budget.json                (only with --tier: training package, saver or free)
   - .gitignore
   - bin/tank_arena.exe         (black-box 25Hz engine + built-in Laika benchmark opponent + `connect` online bridge)
   - sdk/sim.wasm               (zero-cheat lookahead physics simulator compiled from tank_core)
@@ -36,7 +37,7 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
 
 本分发包仅提供**黑盒无头对战引擎与联机桥接器（`bin/tank_arena.exe`）、零作弊物理推演模拟器（`sdk/sim.wasm`）、机器可读规则表（`docs/rules.json`）、内置原版 Laika 基准对手与三语起步模板**，任何语言（Rust / C++ / Go / Python / RL 等）只要能读写标准输入/输出（UTF-8 JSON-Lines）即可接入本地评测或联机房间对战。
 
-- 平台：本包为 **Windows x64**，在解压后的包根目录运行。Python 模板只需本机安装 Python 3，无需源码或 Cargo。
+- 平台：本包为 **Windows x64**，在解压后的包根目录运行。Python 模板只需本机安装 Python 3，无需源码或 Cargo；但 Python 要用模拟器 `sdk/sim.wasm`，还得另装 `wasmtime`（`python -m pip install wasmtime`），Node.js 不用装任何东西。
 - 25 Hz 表示每步 40 ms；Arena / connect 的外部 Bot 回包标准均为 **25 ms**。超时沿用上一帧五键（开局默认松开），不重发队聊；结果中 `thinking_budget.mode` 为 `standard`、`relaxed` 或 `tightened`。正式盲测不传 `--timeout-ms`。
 - `--teams 0,0,1,1`：队伍号按槽位顺序给出，全友伤。每拍 `events` 有 12 种可见事件；可选 `say` 最大 64 字符、间隔至少 5 拍，获准后下一拍仅交给其他队友，`team_msgs` 项为 `{from,tick,text}`。自己的开火锁存可见，对手锁存与撞墙随机侧滑不能由观测唯一恢复；模拟器不预知未来刷箱。字段和其余边界见包内指南。
 
@@ -55,26 +56,31 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
 
 ---
 
-## T12 / T13：一次完整训练
+## T23：训练（省钱档 / 自由档）
 
-在解压根目录运行（Python 3.9+，无第三方评测依赖）。模板目录可替换成自己的独立源码目录。只运行可信程序，命令由操作者明确确认，工具不读取 bot.json 的命令来启动进程。固定的程序副本不是安全沙盒。
+包根的 `budget.json` 写着这个包是哪一档（没有这个文件就是普通开发包，不记账）。竞技场每开一局都看它，不管局是训练工具开的、你直接调 `tank_arena` 开的，还是你自己的脚本开的：
+
+- **省钱档** `{"tier":"saver","max_games":400}`：整个训练总共 400 局，一局开始就记账；用完后竞技场拒绝开新局（退出码 3）。同一时间只跑一局，多开的会排队。不准开子代理。
+- **自由档** `{"tier":"free"}`：不限局数、时间和并行，照样记账。
 
 ~~~sh
-python tools/train_4399.py full --run runs/sample --track standard --source templates/python --cmd "python starter_bot.py"
-python tools/train_4399.py best --run runs/sample --version v1
-python tools/train_4399.py coverage --run runs/sample --version v1
-python tools/train_4399.py teams --run runs/sample --version v1
+./bin/tank_arena.exe budget                     # 用了多少局、还剩多少
+./bin/tank_arena.exe progress 30 "经典稳定了，在调乱斗"   # 报进度：0～100 和一句话
+python tools/train_4399.py full --run runs/sample --source templates/python --cmd "python starter_bot.py"
+python tools/train_4399.py teams --run runs/sample --version v1 --lineup "me,me,me|laika,laika,laika" --chat both
 python tools/train_4399.py report --run runs/sample
 ~~~
 
-第一次自动另跑一局运行检查来保存 v0；首次完整评测候选记 v1。完整评测 70 局，默认标准档 4 次，另一个新目录可在创建时选 --track free 不限次。两档都不传 --timeout-ms；没有胜率门槛，不会代选 best。完成后回填每轮 notes.json，保留整个训练目录。中断时按 training.json 的 active 恢复（如 python tools/train_4399.py full --run runs/sample --resume）。进程故障、弃权和无效局不能通过重启挑掉。
-
-四组选经典、乱斗、道具战相同/不同、与本次训练的冻结旧版，各行七个种子正反换边。道具按席位固定；单轮实际未覆盖项见 table.txt。coverage 单独实测全部九项，teams 开关队聊各 20 局。模式命令为 --mode classic、--mode brawl（第 75 拍及之后每 50 拍）、--mode item --item-mode same 或 different；旧 --brawl-crates 不等于新乱斗。Bot 的 thought 只用于展示和回放，最多 8 个 Unicode 字符，5 拍限频、50 拍失效，不进入对方或队友程序观测。更详细的口径和提交清单见 docs/BOT_SDK_4399.md。
+- 每报一次进度、每跑完一局，包根的 `进度.html`（给用户看，每 15 秒自己刷新）和 `进度记录.md`（同一份内容的文字版）都会重写。账本在 `ledger/`，不要改也不要删。
+- 一次 full 78 局：经典、乱斗各 14 局，相同道具、不同道具各 18 局（每次都是同一套九种），对冻结旧版 14 局。没有“最多几次完整评测”的限制，省钱档怎么分配 400 局由你定。
+- teams 接受任意队形，练什么由你定；用户最后用没见过的种子复测，会考 2v2、3v3、4v4、2v2v2、2v2v2v2、混编，以及 4 人、8 人混战。
+- 交付：整个训练目录和所有版本源码、`训练经过.md`（固定六节）、包根的 `进度记录.md`。`thought` 和 `say` 都要做，用户会在回放里看。细节见 `docs/BOT_SDK_4399.md` 开头的“规则速查”和末尾的 T23 一节。
 
 ## 目录一览
 
 ```text
 .
+├── budget.json                 # 训练包才有：省钱档或自由档（见上一节）
 ├── bin/
 │   └── tank_arena.exe          # 25Hz 黑盒无头竞技场 + `connect` 联机房间接入桥接器（内置 Laika 基准）
 ├── sdk/
@@ -89,7 +95,7 @@ python tools/train_4399.py report --run runs/sample
 │   ├── python/                 # starter_bot.py + 可选 bot.json
 │   └── cpp/starter_bot.cpp     # 零依赖 C++17 起步模板
 └── tools/
-    ├── train_4399.py           # 两档训练、冻结、四组换边、专项与原始账本
+    ├── train_4399.py           # 完整评测、冻结版本、道具覆盖、任意队形组队与报告
     ├── eval_4399_bot.py        # 单对手镜像批量评测（默认对战 laika）
     ├── weapon_drills.py        # 原版武器/装备专项体检
     └── cricket_tournament.py   # 多 Bot 循环赛与混战锦标赛
@@ -643,10 +649,23 @@ PAYLOAD = frozenset({
 })
 MANIFEST = "SHA256SUMS"
 LINUX_PAYLOAD = (PAYLOAD - {"bin/tank_arena.exe"}) | {"bin/tank_arena"}
+# A training package also carries budget.json; the two tiers differ only in this file (T23).
+BUDGET = "budget.json"
+TIERS = {
+    "saver": '{"tier":"saver","max_games":400}\n',
+    "free": '{"tier":"free"}\n',
+}
 
 
 def package_payload(directory: Path) -> frozenset[str]:
-    return LINUX_PAYLOAD if (directory / "bin/tank_arena").exists() else PAYLOAD
+    base = LINUX_PAYLOAD if (directory / "bin/tank_arena").exists() else PAYLOAD
+    return base | {BUDGET} if (directory / BUDGET).exists() else base
+
+
+def check_budget(directory: Path) -> None:
+    path = directory / BUDGET
+    if path.exists() and path.read_text(encoding="utf-8") not in TIERS.values():
+        raise ValueError(f"unexpected {BUDGET}; expected one of: {', '.join(TIERS)}")
 
 
 def is_link(path: Path) -> bool:
@@ -681,7 +700,7 @@ def check_tree(directory: Path, expected: frozenset[str]) -> None:
 
 def check_binary(directory: Path, payload: frozenset[str]) -> None:
     # Avoid an ELF named .exe (or PE named tank_arena) passing the hash-only check.
-    windows = payload == PAYLOAD
+    windows = "bin/tank_arena.exe" in payload
     path = directory / ("bin/tank_arena.exe" if windows else "bin/tank_arena")
     with path.open("rb") as f:
         header = f.read(64)
@@ -711,18 +730,23 @@ def verify(directory: Path) -> None:
     payload = package_payload(directory)
     check_tree(directory, payload | {MANIFEST})
     check_binary(directory, payload)
+    check_budget(directory)
     if (directory / MANIFEST).read_bytes() != checksums(directory):
         raise ValueError("SDK SHA256SUMS mismatch")
 
 
 def assemble(root: Path, out: Path, platform: str = "windows", arena: Path | None = None,
-             rules_arena: Path | None = None) -> None:
+             rules_arena: Path | None = None, tier: str | None = None) -> None:
     # The public branch stays Windows x64. A Linux x64 pack can be smoke-tested in isolation.
     if platform not in {"windows", "linux"}:
         raise ValueError(f"unsupported SDK platform: {platform}")
+    if tier is not None and tier not in TIERS:
+        raise ValueError(f"unsupported training tier: {tier}")
     name = "tank_arena.exe" if platform == "windows" else "tank_arena"
     arena_exe = arena if arena is not None else root / "target" / "release" / name
     payload = PAYLOAD if platform == "windows" else LINUX_PAYLOAD
+    if tier is not None:
+        payload = payload | {BUDGET}
     def platform_text(text: str) -> str:
         if platform == "linux":
             for old in ("tank_arena", "my_4399_bot", "my_cpp_bot"):
@@ -784,6 +808,10 @@ def assemble(root: Path, out: Path, platform: str = "windows", arena: Path | Non
         cleaned_tool = sanitize_blackbox_doc(raw_tool).replace('opponent="dummy"', 'opponent="laika"')
         (out / "tools" / tool_name).write_text(cleaned_tool, encoding="utf-8")
 
+    # 5. Training tier (T23): the arena reads it for every game; absent = plain package.
+    if tier is not None:
+        (out / BUDGET).write_text(TIERS[tier], encoding="utf-8")
+
     # No omissions, extra paths, or stale files can enter the manifest.
     check_tree(out, payload)
     audit_no_source_leakage(out)
@@ -799,7 +827,7 @@ def require_empty(out: Path) -> None:
 
 
 def publish(root: Path, out: Path, platform: str = "windows", arena: Path | None = None,
-            rules_arena: Path | None = None) -> None:
+            rules_arena: Path | None = None, tier: str | None = None) -> None:
     # A sibling temporary directory keeps the final rename on the same volume.
     # Do not remove, overlay or clean a user's existing files (including .git).
     require_empty(out)
@@ -807,7 +835,7 @@ def publish(root: Path, out: Path, platform: str = "windows", arena: Path | None
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=".sdk-stage-") as tmp:
         stage = Path(tmp) / "package"
         stage.mkdir()
-        assemble(root, stage, platform, arena, rules_arena)
+        assemble(root, stage, platform, arena, rules_arena, tier)
         require_empty(out)
         existed = out.exists()
         if existed:
@@ -862,6 +890,7 @@ def main() -> int:
     parser.add_argument("--target", help="Optional x86_64 cargo triple for --build (use --rules-arena for cross builds)")
     parser.add_argument("--arena", type=Path, help="Exact release binary to ship")
     parser.add_argument("--rules-arena", type=Path, help="Cross packaging only: host release binary built from the same source to export rules")
+    parser.add_argument("--tier", choices=tuple(TIERS), help="Training package: add budget.json (saver = 400 games, one at a time; free = no limits)")
     args = parser.parse_args()
     try:
         if args.build and (args.arena or args.verify) or args.target and not args.build:
@@ -872,11 +901,13 @@ def main() -> int:
         if args.verify:
             verify(args.out)
         else:
-            publish(Path(__file__).resolve().parent.parent, args.out, args.platform, args.arena, args.rules_arena)
+            publish(Path(__file__).resolve().parent.parent, args.out, args.platform, args.arena, args.rules_arena,
+                    args.tier)
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    print(f"Black-box SDK verified: {args.out} ({len(PAYLOAD)} files + {MANIFEST})")
+    files = len(package_payload(args.out))
+    print(f"Black-box SDK verified: {args.out} ({files} files + {MANIFEST})")
     return 0
 
 
