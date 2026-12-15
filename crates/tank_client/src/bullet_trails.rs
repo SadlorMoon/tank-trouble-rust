@@ -1,5 +1,7 @@
-//! Optional bullet trails: a short fading line behind every ordinary bullet and
-//! gatling round, in the colour of the tank that fired it.
+//! Optional bullet trails: a short, thin dashed line behind every ordinary bullet
+//! and gatling round, in the colour of the tank that fired it. See-through, no
+//! outline; only the older half fades out (user 12-15: simple, and it must not
+//! draw the eye away from the shots).
 //!
 //! Display only. The trail is rebuilt from the snapshots the screen already shows,
 //! so it never touches physics, replay files or what bots are told. It is off by
@@ -44,6 +46,9 @@ struct Trail {
     velocity: Point,
     /// Index of the shot in the latest snapshot, `None` once it is gone.
     live_index: Option<usize>,
+    /// Length of the path already dropped from the front of `points`, so the
+    /// dashes stay where they are on the ground while the trail moves on.
+    dropped_len: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -181,6 +186,7 @@ impl BulletTrails {
                     points: vec![(tick, shot.position)],
                     velocity: shot.velocity,
                     live_index: Some(shot.index),
+                    dropped_len: 0.0,
                 });
             }
         }
@@ -193,6 +199,10 @@ impl BulletTrails {
                 .rposition(|&(t, _)| t < cutoff)
                 .unwrap_or(0);
             if keep_from > 0 {
+                trail.dropped_len += trail.points[..=keep_from]
+                    .windows(2)
+                    .map(|w| len(Point::new(w[1].1.x - w[0].1.x, w[1].1.y - w[0].1.y)))
+                    .sum::<f64>();
                 trail.points.drain(..keep_from);
             }
         }
@@ -218,7 +228,6 @@ impl BulletTrails {
             return;
         }
         let now = tick as f64 - 1.0 + frame.alpha().clamp(0.0, 1.0);
-        let max_width = (2.2 * unit) as f32;
         let mut line: Vec<(f64, Point)> = Vec::with_capacity(24);
         for trail in &self.trails {
             line.clear();
@@ -242,22 +251,77 @@ impl BulletTrails {
                 continue;
             }
             let rgb = colour(trail.owner);
-            let width_scale = if trail.kind == ShotKind::Gatling { 0.55 } else { 1.0 };
-            for pair in line.windows(2) {
-                let (t0, p0) = pair[0];
-                let (t1, p1) = pair[1];
-                let age = now - 0.5 * (t0 + t1);
-                let fresh = (1.0 - age / TRAIL_TICKS).clamp(0.0, 1.0) as f32;
-                if fresh <= 0.0 {
-                    continue;
-                }
-                let alpha = (fresh * 0.62 * 255.0).round() as u8;
-                let width = (max_width * width_scale * (0.35 + 0.65 * fresh)).max(0.6);
-                let (x0, y0) = translate(p0);
-                let (x1, y1) = translate(p1);
-                painter.stroke_line(x0, y0, x1, y1, Rgba::rgba(rgb, alpha), StrokeStyle::round(width));
-            }
+            let (width, dash, gap) = match trail.kind {
+                ShotKind::Bullet => BULLET_DASH,
+                ShotKind::Gatling => GATLING_DASH,
+            };
+            let stroke = StrokeStyle::solid((width * unit).max(1.0) as f32);
+            draw_dashes(painter, &line, trail.dropped_len, dash, dash + gap, now, rgb, stroke, translate);
         }
+    }
+}
+
+/// Dashed trail sizes in arena units: (line width, dash, gap). Thin and see-through
+/// so it never draws the eye away from the shot itself (bullet 5 units across,
+/// gatling round 2.5).
+const BULLET_DASH: (f64, f64, f64) = (1.2, 3.5, 3.0);
+const GATLING_DASH: (f64, f64, f64) = (0.7, 2.5, 2.5);
+/// Opacity of the newest dashes. They stay flat for the first half of the trail
+/// and fade to nothing over the older half.
+const TRAIL_ALPHA: f32 = 0.45;
+const TRAIL_FLAT_TICKS: f64 = TRAIL_TICKS * 0.5;
+
+fn trail_alpha(age: f64) -> f32 {
+    let fade = ((TRAIL_TICKS - age) / (TRAIL_TICKS - TRAIL_FLAT_TICKS)).clamp(0.0, 1.0) as f32;
+    TRAIL_ALPHA * fade
+}
+
+/// Cuts the flight path into dashes laid out by distance travelled (counted from
+/// where the shot was fired, so they keep their place on the ground) and draws
+/// each one flat, at the opacity of its age. Dashes run round bounce corners.
+#[allow(clippy::too_many_arguments)]
+fn draw_dashes(
+    painter: &mut dyn Painter,
+    line: &[(f64, Point)],
+    start_len: f64,
+    dash: f64,
+    period: f64,
+    now: f64,
+    rgb: u32,
+    stroke: StrokeStyle,
+    translate: &dyn Fn(Point) -> (f32, f32),
+) {
+    let mut s0 = start_len;
+    for pair in line.windows(2) {
+        let (t0, p0) = pair[0];
+        let (t1, p1) = pair[1];
+        let seg = len(Point::new(p1.x - p0.x, p1.y - p0.y));
+        if seg <= 1e-9 {
+            continue;
+        }
+        let s1 = s0 + seg;
+        let mut k = (s0 / period).floor();
+        while k * period < s1 {
+            let a = (k * period).max(s0);
+            let b = (k * period + dash).min(s1);
+            k += 1.0;
+            if b <= a {
+                continue;
+            }
+            let at = |s: f64| {
+                let f = (s - s0) / seg;
+                (t0 + (t1 - t0) * f, Point::new(p0.x + (p1.x - p0.x) * f, p0.y + (p1.y - p0.y) * f))
+            };
+            let ((ta, pa), (tb, pb)) = (at(a), at(b));
+            let alpha = trail_alpha(now - 0.5 * (ta + tb));
+            if alpha <= 0.0 {
+                continue;
+            }
+            let (x0, y0) = translate(pa);
+            let (x1, y1) = translate(pb);
+            painter.stroke_line(x0, y0, x1, y1, Rgba::rgba(rgb, (alpha * 255.0).round() as u8), stroke);
+        }
+        s0 = s1;
     }
 }
 

@@ -1,6 +1,8 @@
-//! Battle screen layout: every player keeps one fixed card in a column on the left or
-//! right, and the maze is fitted into the space between the columns. There is no
-//! permanent strip above or below the battle; the maze may use the full height.
+//! Battle screen layout (user 12-15 sketch): a column on the left and on the right,
+//! each split into four cells of the same size, eight in all, whatever the player
+//! count. Every player keeps one fixed cell; cells nobody sits in are drawn as empty
+//! light grey places. The maze is fitted into the space between the columns. There
+//! is no permanent strip above or below the battle; the maze may use the full height.
 //!
 //! The simulation never changes. Only the presentation transform of the maze moves.
 
@@ -8,7 +10,7 @@ use tank_core::{Point, RenderSnapshot};
 
 use crate::painter::{Affine2d, Viewport};
 
-/// Above this many cards per side the cards shrink instead of adding a third column.
+/// Cells per column. Always four, so all eight cells keep one size.
 pub const CARDS_PER_SIDE: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -47,12 +49,14 @@ pub struct SideLayout {
     pub compact: bool,
     pub left: CssRect,
     pub right: CssRect,
-    /// Header row at the top of each column (round info on the left, menu on the right).
+    /// Slim row at the top of each column (round info on the left, menu on the right).
     pub left_header: CssRect,
     pub right_header: CssRect,
     /// Space between the columns that the maze is fitted into.
     pub arena: CssRect,
     pub cards: Vec<SeatCard>,
+    /// Cells nobody sits in (same size as the cards).
+    pub empty: Vec<CssRect>,
 }
 
 impl SideLayout {
@@ -131,17 +135,17 @@ pub fn side_layout(viewport: Viewport, snapshot: &RenderSnapshot) -> Option<Side
         panel_w += grow;
         arena_w -= 2.0 * grow;
     }
-    let header_h = if compact { 28.0 } else { (h * 0.06).clamp(46.0, 72.0) };
+    let header_h = if compact { 24.0 } else { (h * 0.035).clamp(28.0, 40.0) };
     let col_h = h - 2.0 * margin;
     let left = CssRect::new(margin, margin, panel_w, col_h);
     let right = CssRect::new(w - margin - panel_w, margin, panel_w, col_h);
     let arena = CssRect::new(margin + panel_w + gap, margin, arena_w, col_h);
 
     let (left_slots, right_slots) = split_sides(snapshot);
-    let per_side = left_slots.len().max(right_slots.len()).max(1);
+    let rows = CARDS_PER_SIDE;
     let cards_top = margin + header_h + gap;
     let mut cards_bottom = h - margin;
-    // Touch controls over a column push that column's cards up, if they still fit.
+    // Touch controls over a column push the cells up, if all four still fit.
     for (cx, cy, r) in viewport.touch_controls.into_iter().flatten() {
         let over_column = cx - r < left.right() || cx + r > right.x;
         if over_column && cy > h * 0.35 {
@@ -149,26 +153,21 @@ pub fn side_layout(viewport: Viewport, snapshot: &RenderSnapshot) -> Option<Side
         }
     }
     let min_card = if compact { 44.0 } else { 72.0 };
-    if cards_bottom - cards_top < per_side as f32 * (min_card + gap) {
+    if cards_bottom - cards_top < rows as f32 * (min_card + gap) {
         cards_bottom = h - margin;
     }
     let avail = (cards_bottom - cards_top).max(40.0);
-    // A card is about one upright picture plus a few text rows; fewer players get
-    // taller pictures, never wider columns.
-    let cap = if compact { panel_w * 1.15 } else { panel_w * 2.1 };
-    let card_h = ((avail - gap * (per_side - 1) as f32) / per_side as f32).min(cap).floor();
-    let stack_h = card_h * per_side as f32 + gap * (per_side - 1) as f32;
-    let y0 = (cards_top + ((avail - stack_h) * 0.5).max(0.0)).floor();
+    let card_h = ((avail - gap * (rows - 1) as f32) / rows as f32).floor();
 
     let mut cards = Vec::with_capacity(left_slots.len() + right_slots.len());
+    let mut empty = Vec::with_capacity(2 * rows - left_slots.len().min(rows) - right_slots.len().min(rows));
     for (side, slots, x) in [(false, &left_slots, left.x), (true, &right_slots, right.x)] {
-        for (row, &slot) in slots.iter().enumerate() {
-            let y = y0 + row as f32 * (card_h + gap);
-            cards.push(SeatCard {
-                slot,
-                rect: CssRect::new(x, y, panel_w, card_h),
-                right_side: side,
-            });
+        for row in 0..rows {
+            let rect = CssRect::new(x, cards_top + row as f32 * (card_h + gap), panel_w, card_h);
+            match slots.get(row) {
+                Some(&slot) => cards.push(SeatCard { slot, rect, right_side: side }),
+                None => empty.push(rect),
+            }
         }
     }
     Some(SideLayout {
@@ -179,6 +178,7 @@ pub fn side_layout(viewport: Viewport, snapshot: &RenderSnapshot) -> Option<Side
         right_header: CssRect::new(right.x, right.y, panel_w, header_h),
         arena,
         cards,
+        empty,
     })
 }
 
@@ -301,20 +301,51 @@ mod tests {
     }
 
     #[test]
-    fn touch_controls_over_a_column_push_cards_up_only_when_they_still_fit() {
-        let mut vp = Viewport::compute(800.0, 360.0, 3.0, 3.0);
+    fn touch_controls_over_a_column_push_cells_up_only_when_all_four_still_fit() {
+        // A tablet: all four cells fit above the controls, cards and empty cells alike.
+        let mut vp = Viewport::compute(1280.0, 720.0, 2.0, 2.0);
         let snap = battle(2, None);
         let free = side_layout(vp, &snap).unwrap();
-        // Joystick bottom-left over the left column, fire button over the right column.
-        vp.touch_controls = [Some((60.0, 270.0, 70.0)), Some((740.0, 250.0, 60.0))];
+        vp.touch_controls = [Some((90.0, 600.0, 80.0)), Some((1190.0, 590.0, 70.0))];
         let l = side_layout(vp, &snap).unwrap();
-        for c in &l.cards {
-            assert!(c.rect.bottom() <= 190.0 + 0.5, "card {:?} under the controls", c.rect);
+        let cells: Vec<CssRect> = l.cards.iter().map(|c| c.rect).chain(l.empty.iter().copied()).collect();
+        assert_eq!(cells.len(), 8);
+        for r in &cells {
+            assert!(r.bottom() <= 512.0 + 0.5, "cell {r:?} under the controls");
         }
         assert_eq!(l.arena, free.arena, "the maze does not move");
-        // Eight players cannot fit above the controls: fall back to the full column.
-        let crowded = battle(8, None);
-        let full = side_layout(Viewport::compute(800.0, 360.0, 3.0, 3.0), &crowded).unwrap();
-        assert_eq!(side_layout(vp, &crowded).unwrap().cards, full.cards);
+        // A small phone cannot fit four cells above the controls: keep the full column.
+        let mut phone = Viewport::compute(800.0, 360.0, 3.0, 3.0);
+        let full = side_layout(phone, &snap).unwrap();
+        phone.touch_controls = [Some((60.0, 270.0, 70.0)), Some((740.0, 250.0, 60.0))];
+        let pushed = side_layout(phone, &snap).unwrap();
+        assert_eq!(pushed.cards, full.cards);
+        assert_eq!(pushed.empty, full.empty);
+    }
+
+    #[test]
+    fn eight_equal_cells_whatever_the_player_count() {
+        for (w, h) in [(1920.0, 1080.0), (844.0, 390.0)] {
+            let vp = Viewport::compute(w, h, 2.0, 2.0);
+            for n in 2..=8 {
+                let snap = battle(n, None);
+                let l = side_layout(vp, &snap).unwrap();
+                assert_eq!(l.cards.len(), n);
+                assert_eq!(l.empty.len(), 8 - n);
+                let first = l.cards[0].rect;
+                for r in l.cards.iter().map(|c| c.rect).chain(l.empty.iter().copied()) {
+                    assert_eq!((r.w, r.h), (first.w, first.h), "{n} players {w}x{h}");
+                    assert!(r.y >= l.left_header.bottom(), "cells sit under the header row");
+                }
+                // Players fill each column from the top; the left column takes the extra one.
+                let left: Vec<f32> = l.cards.iter().filter(|c| !c.right_side).map(|c| c.rect.y).collect();
+                assert_eq!(left.len(), n.div_ceil(2));
+                assert!(left.windows(2).all(|p| p[0] < p[1]));
+                assert!((left[0] - (l.left_header.bottom() + if l.compact { 4.0 } else { 8.0 })).abs() < 0.01);
+                // The four cells fill the column down to the bottom margin.
+                let lowest = l.cards.iter().map(|c| c.rect.bottom()).chain(l.empty.iter().map(|r| r.bottom())).fold(0.0, f32::max);
+                assert!(h - lowest <= if l.compact { 4.0 } else { 10.0 } + 4.0, "{lowest} of {h}");
+            }
+        }
     }
 }

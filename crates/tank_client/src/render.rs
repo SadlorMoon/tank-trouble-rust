@@ -57,53 +57,32 @@ pub fn shot_rgb(owner: usize, snapshot: &RenderSnapshot, laika: bool) -> u32 {
     TankColors::player_for_snapshot(owner, snapshot, laika).body
 }
 
-/// The rim around a round shot: the shot colour darkened most of the way to black.
-fn shot_rim_rgb(core: u32) -> u32 {
-    let ch = |shift: u32| ((((core >> shift) & 0xFF) as f32) * 0.28 + 8.0).min(255.0) as u32;
-    (ch(16) << 16) | (ch(8) << 8) | ch(0)
-}
-
-/// Bakes an anti-aliased round shot: a flat disc in `core_rgb` with a dark rim
-/// (4×4 supersampling, straight RGBA, transparent outside the disc).
+/// Bakes an anti-aliased round shot: a flat disc in `core_rgb` and nothing else
+/// (no rim, per user 12-15; 4×4 supersampling, straight RGBA, transparent outside).
 fn bake_shot_sprite(core_rgb: u32) -> CachedBulletSprite {
     let outer_r2 = SHOT_TEX_RADIUS * SHOT_TEX_RADIUS;
-    let core_r = SHOT_TEX_RADIUS * 0.70;
-    let core_r2 = core_r * core_r;
-    let rim = shot_rim_rgb(core_rgb);
-    let rgb = |c: u32| {
-        (
-            ((c >> 16) & 0xFF) as f32,
-            ((c >> 8) & 0xFF) as f32,
-            (c & 0xFF) as f32,
-        )
-    };
-    let (rr, rg, rb) = rgb(rim);
-    let (cr, cg, cb) = rgb(core_rgb);
+    let rgb = [
+        ((core_rgb >> 16) & 0xFF) as u8,
+        ((core_rgb >> 8) & 0xFF) as u8,
+        (core_rgb & 0xFF) as u8,
+    ];
     let mut data = vec![0u8; (SHOT_TEX_SIZE as usize) * (SHOT_TEX_SIZE as usize) * 4];
     for py in 0..SHOT_TEX_SIZE {
         for px in 0..SHOT_TEX_SIZE {
-            let (mut a, mut r, mut g, mut b) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+            let mut covered = 0u32;
             for sy in 0..4u32 {
                 let dy = py as f32 + (sy as f32 + 0.5) * 0.25 - SHOT_TEX_CENTER;
                 for sx in 0..4u32 {
                     let dx = px as f32 + (sx as f32 + 0.5) * 0.25 - SHOT_TEX_CENTER;
-                    let d2 = dx * dx + dy * dy;
-                    if d2 > outer_r2 {
-                        continue;
+                    if dx * dx + dy * dy <= outer_r2 {
+                        covered += 1;
                     }
-                    let (sr, sg, sb) = if d2 <= core_r2 { (cr, cg, cb) } else { (rr, rg, rb) };
-                    a += 1.0;
-                    r += sr;
-                    g += sg;
-                    b += sb;
                 }
             }
-            if a > 0.0 {
+            if covered > 0 {
                 let idx = ((py * SHOT_TEX_SIZE + px) as usize) * 4;
-                data[idx] = (r / a).round() as u8;
-                data[idx + 1] = (g / a).round() as u8;
-                data[idx + 2] = (b / a).round() as u8;
-                data[idx + 3] = (a / 16.0 * 255.0).round() as u8;
+                data[idx..idx + 3].copy_from_slice(&rgb);
+                data[idx + 3] = (covered as f32 / 16.0 * 255.0).round() as u8;
             }
         }
     }
@@ -938,7 +917,7 @@ fn draw_game_arena(
 
     // 2. Ordinary Bullets & Special Projectiles (below owner tank barrel via `owner.swapDepths`).
     // Round shots (bullets, gatling rounds, frag bombs and their fragments) take the colour
-    // of the tank that fired them, with a thin dark rim so light colours stay visible.
+    // of the tank that fired them, drawn flat with no rim (user 12-15).
     if options.bullet_trails {
         let colour = |owner: usize| shot_rgb(owner, snapshot, laika);
         let to_local = |p: Point| {
@@ -1864,15 +1843,16 @@ mod tests {
             }
         }
 
-        // A round shot is transparent outside, opaque in its own colour at the centre,
-        // with a darker rim.
+        // A round shot is transparent outside and its own colour everywhere inside:
+        // no dark rim (user 12-15).
         let sample = bake_shot_sprite(0xE61919);
         assert_eq!((sample.bitmap.width, sample.bitmap.height), (40, 40));
         assert_eq!(&sample.bitmap.data[0..4], &[0, 0, 0, 0]);
         let center_px = ((20 * 40 + 20) * 4) as usize;
         assert_eq!(&sample.bitmap.data[center_px..center_px + 4], &[0xE6, 0x19, 0x19, 255]);
-        let rim_px = ((20 * 40 + 37) * 4) as usize;
-        assert!(sample.bitmap.data[rim_px] < 0x60 && sample.bitmap.data[rim_px + 3] > 200);
+        let edge_px = ((20 * 40 + 37) * 4) as usize;
+        assert_eq!(&sample.bitmap.data[edge_px..edge_px + 3], &[0xE6, 0x19, 0x19]);
+        assert!(sample.bitmap.data[edge_px + 3] > 200);
     }
 
     #[test]

@@ -1,6 +1,8 @@
-//! One fixed card per player in the left and right columns (see [`super::layout`]).
-//! A card keeps its place for the whole match, also after its player is out, so the
-//! audience can always match a card to a tank by colour, name and portrait.
+//! One fixed card per player in the eight equal cells of the left and right columns
+//! (see [`super::layout`]). The portrait fills the whole cell and the player's details
+//! sit on a light band along its bottom. A card keeps its place for the whole match,
+//! also after its player is out, so the audience can always match a card to a tank by
+//! colour, name and portrait. Cells nobody sits in are plain light grey.
 //!
 //! Each card is cached in its own layer and only redrawn when what it shows changes.
 
@@ -25,6 +27,10 @@ const CARD_LAYER_SLOT: u8 = 32;
 const CARD_BG: u32 = 0xF5F6F8;
 const CARD_BG_OUT: u32 = 0xECEDF0;
 const CARD_EDGE: u32 = 0xDDE1E7;
+const EMPTY_BG: u32 = 0xF2F3F5;
+const EMPTY_EDGE: u32 = 0xE4E7EB;
+/// The light band with the name, score and ammo along the bottom of a card.
+const BAND_BG: u32 = 0xFFFFFF;
 const OUT_RED: u32 = 0xB83227;
 const KEY_IDLE: u32 = 0xFFFFFF;
 const KEY_EDGE: u32 = 0xC5CAD3;
@@ -69,6 +75,13 @@ pub fn draw_side_panels(
     skin: Option<&Skin>,
 ) {
     let dpr = viewport.dpr;
+    let radius = card_radius(layout.compact);
+    painter.set_transform(Affine2d::scale(dpr, dpr).post_translate(offset_px.0, offset_px.1));
+    for r in &layout.empty {
+        painter.fill_rounded_rect(r.x, r.y, r.w, r.h, radius, Rgba::rgb(EMPTY_BG));
+        painter.stroke_rounded_rect(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, radius, Rgba::rgb(EMPTY_EDGE), StrokeStyle::solid(1.0));
+    }
+    painter.set_transform(Affine2d::IDENTITY);
     for (index, card) in layout.cards.iter().enumerate() {
         let Some(tank) = snapshot.tanks().get(card.slot) else {
             continue;
@@ -92,8 +105,8 @@ pub fn draw_side_panels(
             let base = Affine2d::scale(dpr, dpr).post_translate(offset_px.0 + x0, offset_px.1 + y0);
             painter.set_transform(base);
             draw_card_face(painter, local, layout.compact, tank.alive);
-            let rect = portrait_rect(local, card, layout.compact, snapshot, options);
-            draw_picture(painter, rect, pic, tank.alive, base);
+            let geom = card_geom(local, card, layout.compact, snapshot, options);
+            draw_picture(painter, geom.portrait, pic, tank.alive, base);
             painter.set_transform(Affine2d::IDENTITY);
         }
         painter.draw_cached_layer(key, offset_px.0 + x0, offset_px.1 + y0, &mut |layer| {
@@ -140,26 +153,14 @@ fn draw_round_header(
         vec![kind, format!("剩 {alive} 人")]
     };
     let line2 = parts.join(" · ");
-    if layout.compact {
-        draw_text_left_fit(painter, r.x + 4.0, r.w - 8.0, r.y + 12.0, 11.0, true, &line1, Rgba::rgb(TRACK));
-        draw_text_left_fit(painter, r.x + 4.0, r.w - 8.0, r.y + 25.0, 9.5, false, &line2, Rgba::rgb(MUTED));
-    } else {
-        let big = (r.h * 0.38).clamp(16.0, 24.0);
-        let small = (r.h * 0.28).clamp(12.0, 17.0);
-        draw_text_left_fit(painter, r.x + 2.0, r.w - 4.0, r.y + big + 2.0, big, true, &line1, Rgba::rgb(TRACK));
-        // A narrow column splits the totals over two lines rather than shrinking them.
-        let fits = painter.measure_text(&line2, small, false) <= r.w - 4.0;
-        if fits || parts.len() < 2 {
-            draw_text_left_fit(painter, r.x + 2.0, r.w - 4.0, r.y + big + small + 9.0, small, false, &line2, Rgba::rgb(MUTED));
-        } else {
-            let half = parts.len().div_ceil(2);
-            let small = small * 0.9;
-            for (i, chunk) in parts.chunks(half).enumerate() {
-                let y = r.y + big + small + 8.0 + i as f32 * (small + 3.0);
-                draw_text_left_fit(painter, r.x + 2.0, r.w - 4.0, y, small, false, &chunk.join(" · "), Rgba::rgb(MUTED));
-            }
-        }
-    }
+    // Two short lines in the slim header row; long lines shrink to fit the column.
+    let big = (r.h * 0.42).clamp(10.0, 17.0);
+    let small = (r.h * 0.32).clamp(8.5, 13.0);
+    let x = r.x + 2.0;
+    let w = r.w - 4.0;
+    let y1 = r.y + (r.h - big - small - 3.0) * 0.5 + big * 0.9;
+    draw_text_left_fit(painter, x, w, y1, big, true, &line1, Rgba::rgb(TRACK));
+    draw_text_left_fit(painter, x, w, y1 + small + 3.0, small, false, &line2, Rgba::rgb(MUTED));
 }
 
 fn is_laika_seat(snapshot: &RenderSnapshot, options: &RenderOptions<'_>, slot: usize) -> bool {
@@ -227,6 +228,52 @@ fn text(size: f32, bold: bool, color: u32, align: TextAlign) -> TextStyle {
     }
 }
 
+fn card_radius(compact: bool) -> f32 {
+    if compact { 3.0 } else { 4.0 }
+}
+
+/// Where things sit on a card, in card-local CSS pixels (the card starts at 0,0).
+struct CardGeom {
+    /// The picture area: the whole card except its colour strip and edge.
+    portrait: CssRect,
+    /// The part of the portrait above the info band (default art, keys, messages).
+    art: CssRect,
+    band: CssRect,
+    strip: f32,
+    pad: f32,
+    name_size: f32,
+    score_size: f32,
+    ammo_font: f32,
+    /// Whether the band has room for the AI status or bot byline row.
+    status_row: bool,
+}
+
+fn card_geom(
+    r: CssRect,
+    card: &SeatCard,
+    compact: bool,
+    snapshot: &RenderSnapshot,
+    options: &RenderOptions<'_>,
+) -> CardGeom {
+    let strip = if compact { 4.0 } else { 5.0 };
+    let x = if card.right_side { r.x + 1.0 } else { r.x + strip };
+    let portrait = CssRect::new(x, r.y + 1.0, r.w - strip - 1.0, r.h - 2.0);
+    let pad = if compact { 4.0 } else { (r.w * 0.05).clamp(5.0, 9.0) };
+    let name_size = if compact { (r.w * 0.125).clamp(9.5, 12.0) } else { (r.w * 0.1).clamp(13.0, 22.0) };
+    let score_size = name_size * 1.3;
+    let ammo_font = if compact { (name_size * 0.85).max(8.5) } else { (r.w * 0.075).clamp(11.0, 15.0) };
+    let laika = is_laika_seat(snapshot, options, card.slot);
+    let base_h = pad * 0.6 + score_size + ammo_font + 8.0 + pad * 0.4;
+    let status_h = ammo_font + 5.0;
+    let status_row = !compact
+        && status_line(options, card.slot, laika).is_some()
+        && base_h + status_h <= portrait.h * 0.6;
+    let band_h = (base_h + if status_row { status_h } else { 0.0 }).min(portrait.h * 0.7);
+    let band = CssRect::new(portrait.x, portrait.bottom() - band_h, portrait.w, band_h);
+    let art = CssRect::new(portrait.x, portrait.y, portrait.w, (portrait.h - band_h).max(1.0));
+    CardGeom { portrait, art, band, strip, pad, name_size, score_size, ammo_font, status_row }
+}
+
 /// Draws one card in card-local CSS pixels (`r` starts at 0,0); `base` maps CSS to layer pixels.
 #[allow(clippy::too_many_arguments)]
 fn draw_card(
@@ -245,100 +292,56 @@ fn draw_card(
     let team = Team::player_for_snapshot(tank.id, snapshot, laika);
     let accent = team.rgb_pair().1;
     let alive = tank.alive;
-    let radius = if compact { 5.0 } else { 8.0 };
     let pic = picture(options, card.slot);
+    let g = card_geom(r, card, compact, snapshot, options);
     if pic.is_none() {
         draw_card_face(painter, r, compact, alive);
+        painter.fill_rect(g.portrait.x, g.portrait.y, g.portrait.w, g.portrait.h, Rgba::rgb(accent).with_alpha(if alive { 34 } else { 16 }));
+        draw_portrait(painter, g.art, tank.id, alive, laika, snapshot, skin, base, card.right_side);
     }
     // Colour strip on the outer edge, so each column reads as a list of players.
-    let strip = if compact { 4.0 } else { 6.0 };
-    let strip_x = if card.right_side { r.right() - strip } else { r.x };
-    painter.fill_rect(strip_x, r.y + radius * 0.5, strip, r.h - radius, Rgba::rgb(accent).with_alpha(if alive { 255 } else { 110 }));
+    let radius = card_radius(compact);
+    let strip_x = if card.right_side { r.right() - g.strip } else { r.x };
+    painter.fill_rect(strip_x, r.y + radius * 0.5, g.strip, r.h - radius, Rgba::rgb(accent).with_alpha(if alive { 255 } else { 110 }));
 
-    let pad = if compact { 5.0 } else { (r.w * 0.06).clamp(6.0, 9.0) };
-    let inner_x = if card.right_side { r.x + pad } else { r.x + strip + pad };
-    let inner_w = r.w - strip - 2.0 * pad;
+    // Info band over the bottom of the portrait: name and score, ammo, then status.
+    let band = g.band;
+    painter.fill_rect(band.x, band.y, band.w, band.h, Rgba::rgb(BAND_BG).with_alpha(if pic.is_some() { 226 } else { 200 }));
+    let inner_x = band.x + g.pad;
+    let inner_w = band.w - 2.0 * g.pad;
     let name = options.resolve_name_cow(tank.id, tanks.len());
     let name_color = if alive { TRACK } else { MUTED };
     let score = tank.score.to_string();
-    let max_bullets = options.max_bullets.clamp(1, 10);
-    let equipment = equipment_label(snapshot, tank.id);
-
-    if compact {
-        // Name on top, portrait and score in the middle, ammo at the bottom.
-        let name_size = 11.0;
-        draw_text_left_fit(painter, inner_x, inner_w, r.y + pad + name_size, name_size, true, &name, Rgba::rgb(name_color));
-        let portrait = portrait_rect(r, card, compact, snapshot, options);
-        let (px, top, ph) = (portrait.x, portrait.y, portrait.h);
-        let (sx, salign) = if card.right_side {
-            (inner_x, TextAlign::Left)
-        } else {
-            (inner_x + inner_w, TextAlign::Right)
-        };
-        draw_portrait(painter, portrait, tank.id, accent, alive, laika, snapshot, skin, base, card.right_side, pic);
-        let score_size = (ph * 0.5).clamp(14.0, 24.0);
-        painter.draw_text(&score, sx, top + ph * 0.5 + score_size * 0.36, text(score_size, true, if alive { accent } else { MUTED }, salign));
-        draw_ammo_row(painter, alive, tank.weapon, tank.live_bullets, tank.mines_left, equipment,
-            max_bullets, accent, inner_x + inner_w * 0.5, inner_w, r.bottom() - pad - 1.0, 1.9, 5.0, 8.0, true);
-        // The picture is narrow here, so a message runs across the card, over the ammo row.
-        let bubble = CssRect::new(inner_x, top, inner_w, r.bottom() - pad + 2.0 - top);
-        draw_extras(painter, portrait, bubble, extra(options, card.slot), alive, accent, card.right_side, 8.5);
-        if !alive {
-            draw_out_tag(painter, px + 1.0, top + 1.0, 8.5);
+    let row1 = band.y + g.pad * 0.6 + g.score_size * 0.92;
+    let score_w = painter.measure_text(&score, g.score_size, true);
+    draw_text_left_fit(painter, inner_x, inner_w - score_w - 6.0, row1, g.name_size, true, &name, Rgba::rgb(name_color));
+    painter.draw_text(&score, inner_x + inner_w, row1, text(g.score_size, true, if alive { accent } else { MUTED }, TextAlign::Right));
+    let ammo_y = row1 + g.ammo_font + 7.0;
+    let (pip_r, pip_step) = if compact { (1.9, 5.0) } else { ((g.ammo_font * 0.24).clamp(2.4, 3.2), (g.ammo_font * 0.66).clamp(6.4, 8.6)) };
+    draw_ammo_row(painter, alive, tank.weapon, tank.live_bullets, tank.mines_left, equipment_label(snapshot, tank.id),
+        options.max_bullets.clamp(1, 10), accent, inner_x + inner_w * 0.5, inner_w, ammo_y, pip_r, pip_step, g.ammo_font,
+        compact || inner_w < 130.0);
+    if g.status_row {
+        if let Some(line) = status_line(options, card.slot, laika) {
+            draw_text_left_fit(painter, inner_x, inner_w, ammo_y + g.ammo_font + 4.0, g.ammo_font, false, &line, Rgba::rgb(MUTED));
         }
-        return;
     }
-
-    // Tall card: upright portrait across the top, then name and score, then ammo and status.
-    let tall = r.h > r.w * 0.78;
-    let name_size = (r.w * 0.11).clamp(13.0, 19.0);
-    let score_size = (r.w * 0.15).clamp(20.0, 30.0);
-    let ammo_font = (r.w * 0.08).clamp(10.5, 14.0);
-    let status_h = ammo_font + 10.0;
-    let status_line = status_line(options, card.slot, laika);
-    let portrait = portrait_rect(r, card, compact, snapshot, options);
-    if tall {
-        draw_portrait(painter, portrait, tank.id, accent, alive, laika, snapshot, skin, base, card.right_side, pic);
-        let row_y = portrait.bottom() + score_size + 4.0;
-        let score_w = painter.measure_text(&score, score_size, true);
-        draw_text_left_fit(painter, inner_x, inner_w - score_w - 8.0, row_y - 3.0, name_size, true, &name, Rgba::rgb(name_color));
-        painter.draw_text(&score, inner_x + inner_w, row_y, text(score_size, true, if alive { accent } else { MUTED }, TextAlign::Right));
-        let ammo_y = row_y + status_h;
-        draw_ammo_row(painter, alive, tank.weapon, tank.live_bullets, tank.mines_left, equipment,
-            max_bullets, accent, inner_x + inner_w * 0.5, inner_w, ammo_y, 3.2, 8.6, ammo_font, inner_w < 130.0);
-        if let Some(line) = status_line {
-            draw_text_left_fit(painter, inner_x, inner_w, ammo_y + ammo_font + 6.0, ammo_font, false, &line, Rgba::rgb(MUTED));
-        }
-        draw_extras(painter, portrait, portrait, extra(options, card.slot), alive, accent, card.right_side, (r.w * 0.085).clamp(11.0, 15.0));
-        if !alive {
-            draw_out_tag(painter, portrait.x + 4.0, portrait.y + 4.0, (r.w * 0.08).clamp(11.0, 15.0));
-        }
-    } else {
-        // Wide card: portrait on the inner side, details beside it.
-        let p = portrait.w;
-        let dx = if card.right_side { inner_x } else { inner_x + p + pad };
-        let dw = inner_w - p - pad;
-        draw_portrait(painter, portrait, tank.id, accent, alive, laika, snapshot, skin, base, card.right_side, pic);
-        let top = r.y + pad;
-        draw_text_left_fit(painter, dx, dw, top + name_size, name_size, true, &name, Rgba::rgb(name_color));
-        painter.draw_text(&score, dx, top + name_size + score_size + 2.0, text(score_size, true, if alive { accent } else { MUTED }, TextAlign::Left));
-        draw_ammo_row(painter, alive, tank.weapon, tank.live_bullets, tank.mines_left, equipment,
-            max_bullets, accent, dx + dw * 0.5, dw, r.bottom() - pad - 2.0, 2.3, 6.2, ammo_font, dw < 130.0);
-        draw_extras(painter, portrait, portrait, extra(options, card.slot), alive, accent, card.right_side, (p * 0.12).clamp(9.5, 14.0));
-        if !alive {
-            draw_out_tag(painter, portrait.x + 3.0, portrait.y + 3.0, 11.0);
-        }
+    let font = if compact { 8.5 } else { (r.w * 0.08).clamp(10.0, 15.0) };
+    draw_extras(painter, g.art, g.art, extra(options, card.slot), alive, accent, card.right_side, font);
+    if !alive {
+        let tag = if compact { 8.5 } else { (r.w * 0.075).clamp(10.0, 14.0) };
+        draw_out_tag(painter, g.portrait.x + 3.0, g.portrait.y + 3.0, tag);
     }
 }
 
 /// Card background and edge, under everything else on the card.
 fn draw_card_face(painter: &mut dyn Painter, r: CssRect, compact: bool, alive: bool) {
-    let radius = if compact { 5.0 } else { 8.0 };
+    let radius = card_radius(compact);
     painter.fill_rounded_rect(r.x, r.y, r.w, r.h, radius, Rgba::rgb(if alive { CARD_BG } else { CARD_BG_OUT }));
     painter.stroke_rounded_rect(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0, radius, Rgba::rgb(CARD_EDGE), StrokeStyle::solid(1.0));
 }
 
-/// AI status or the bot's byline, shown under the ammo row of a tall card.
+/// AI status or the bot's byline, shown under the ammo row when the card has room.
 fn status_line(options: &RenderOptions<'_>, slot: usize, laika: bool) -> Option<String> {
     if laika {
         if let Some(st) = options.laika_status {
@@ -346,43 +349,6 @@ fn status_line(options: &RenderOptions<'_>, slot: usize, laika: bool) -> Option<
         }
     }
     extra(options, slot).and_then(|x| x.byline.clone())
-}
-
-/// Where the portrait sits on a card, in the same card-local CSS pixels as `draw_card`.
-fn portrait_rect(
-    r: CssRect,
-    card: &SeatCard,
-    compact: bool,
-    snapshot: &RenderSnapshot,
-    options: &RenderOptions<'_>,
-) -> CssRect {
-    let strip = if compact { 4.0 } else { 6.0 };
-    let pad = if compact { 5.0 } else { (r.w * 0.06).clamp(6.0, 9.0) };
-    let inner_x = if card.right_side { r.x + pad } else { r.x + strip + pad };
-    let inner_w = r.w - strip - 2.0 * pad;
-    if compact {
-        let name_size = 11.0;
-        let ammo_h = 14.0;
-        let top = r.y + pad + name_size + 4.0;
-        // Upright picture: three wide, four high.
-        let ph = (r.bottom() - pad - ammo_h - top).clamp(12.0, inner_w * 0.75);
-        let p = (ph * 0.75).min(inner_w * 0.56);
-        let px = if card.right_side { inner_x + inner_w - p } else { inner_x };
-        return CssRect::new(px, top, p, ph);
-    }
-    if r.h > r.w * 0.78 {
-        let score_size = (r.w * 0.15).clamp(20.0, 30.0);
-        let ammo_font = (r.w * 0.08).clamp(10.5, 14.0);
-        let status_h = ammo_font + 10.0;
-        let laika = is_laika_seat(snapshot, options, card.slot);
-        let has_status = status_line(options, card.slot, laika).is_some();
-        let rows_h = score_size + 8.0 + status_h + if has_status { ammo_font + 6.0 } else { 0.0 };
-        let p_h = (r.h - 2.0 * pad - rows_h).clamp(24.0, inner_w * 2.2);
-        return CssRect::new(inner_x, r.y + pad, inner_w, p_h);
-    }
-    let p = (r.h - 2.0 * pad).min(inner_w * 0.45);
-    let px = if card.right_side { inner_x + inner_w - p } else { inner_x };
-    CssRect::new(px, r.y + pad, p, p)
 }
 
 /// A picked picture fills the whole portrait frame (cropped to fit) and is never mirrored.
@@ -536,28 +502,20 @@ fn draw_out_tag(painter: &mut dyn Painter, x: f32, y: f32, size: f32) {
 }
 
 /// Default portrait until players supply their own: the 4399 side-view tank in the
-/// seat colour, or Laika's own picture in a Laika duel. A picked picture is drawn
-/// separately, outside the cached card layer.
+/// seat colour, or Laika's own picture in a Laika duel, centred in `b`. A picked
+/// picture is drawn separately, outside the cached card layer.
 #[allow(clippy::too_many_arguments)]
 fn draw_portrait(
     painter: &mut dyn Painter,
     b: CssRect,
     id: usize,
-    accent: u32,
     alive: bool,
     laika: bool,
     snapshot: &RenderSnapshot,
     skin: Option<&Skin>,
     base: Affine2d,
     mirror: bool,
-    picture: Option<&PortraitPicture>,
 ) {
-    if picture.is_some() {
-        // Drawn under the cached card layer by `draw_side_panels`.
-        return;
-    }
-    let radius = (b.w.min(b.h) * 0.08).clamp(3.0, 8.0);
-    painter.fill_rounded_rect(b.x, b.y, b.w, b.h, radius, Rgba::rgb(accent).with_alpha(if alive { 34 } else { 16 }));
     let alpha = if alive { 1.0 } else { 0.38 };
     let sprite = skin.and_then(|s| {
         if laika {
@@ -592,6 +550,7 @@ fn draw_portrait(
         painter.set_transform(Affine2d::scale(scale, scale)
             .post_translate(b.x + b.w * 0.5, b.y + b.h * 0.5 + 4.0 * scale)
             .post_concat(base));
+        let accent = Team::player_for_snapshot(id, snapshot, laika).rgb_pair().1;
         draw_score_tank(painter, 0.0, 0.0, if mirror { -1.0 } else { 1.0 }, if alive { accent } else { 0xB9BEC7 });
         painter.restore();
         painter.set_transform(base);

@@ -5340,7 +5340,7 @@ mod tests {
 
     #[test]
     fn touch_taps_on_side_cards_use_the_drawn_cards_even_over_the_joystick_half() {
-        // A phone in landscape: the on-screen controls push the side cards up.
+        // A phone in landscape with the on-screen controls showing.
         let vp = Viewport::compute(844.0, 390.0, 3.0, 3.0);
         let mut app = ClientApp::new(4399, None);
         app.select_duel_preset(DuelPreset::LocalTwo);
@@ -5352,14 +5352,10 @@ mod tests {
         let _ = app.render_frame(&mut painter, vp, Some(16.0));
         let _ = app.drain_host_commands();
         let drawn = crate::render::layout::side_layout(app.last_viewport, app.active_snapshot()).expect("side columns");
-        let bare = crate::render::layout::side_layout(vp, app.active_snapshot()).expect("side columns");
         let card = |l: &crate::render::layout::SideLayout, slot| l.cards.iter().find(|c| c.slot == slot).unwrap().rect;
         for slot in [0usize, 1] {
-            let (d, b) = (card(&drawn, slot), card(&bare, slot));
-            assert!(d.y < b.y, "the controls should move card {slot} up in this layout");
-            // Inside the drawn card, above where the card would be without the controls.
+            let d = card(&drawn, slot);
             let (x, y) = (d.x + d.w * 0.5, d.y + 2.0);
-            assert!(!b.contains(x, y));
             assert_eq!(app.portrait_key_at(x, y, vp), Some(PortraitKey::Local(slot as u8)), "slot {slot}");
             // A finger lifted on the same card opens the picker; the left one must not start
             // the floating joystick, which covers the lower left half of the screen.
@@ -5377,6 +5373,40 @@ mod tests {
         assert!(app.on_touch_pointer_down(3, d.x + 4.0, d.y + 4.0, 844.0, 390.0, vp));
         app.on_touch_release_at(3, 422.0, 200.0, 844.0, 390.0, vp);
         assert!(!app.drain_host_commands().iter().any(|c| matches!(c, HostCommand::PickPortrait { .. })));
+    }
+
+    #[test]
+    fn live_play_and_replay_at_1x_both_step_25_ticks_per_real_second() {
+        // T17: ten real seconds of frames at common refresh rates must give the same
+        // 250 ticks in live play and in replay at 1×, as the original 25 fps SWF does.
+        for hz in [60.0, 144.0, 30.0] {
+            let vp = Viewport::compute(1920.0, 1080.0, 1.0, 1.0);
+            let mut app = ClientApp::new(4399, None);
+            app.select_duel_preset(DuelPreset::LocalTwo);
+            app.start_selected_duel();
+            app.set_menu_open(false);
+            let mut painter = TestPainter::new(1920, 1080);
+            let frames = (10.0 * hz) as usize;
+            let dt = 1000.0 / hz;
+            let t0 = app.active_snapshot().tick();
+            for _ in 0..frames {
+                let _ = app.render_frame(&mut painter, vp, Some(dt));
+            }
+            let live = app.active_snapshot().tick() - t0;
+            let (title, bytes) = app.flush_partial_replay_on_unload().expect("live play was recorded");
+            app.load_replay_bytes(&title, &bytes).expect("replay loads");
+            app.set_menu_open(false);
+            let (r0, total, _) = app.replay_tick_summary().expect("replay mode");
+            assert!(total >= 240, "{hz} Hz: replay too short ({total} ticks)");
+            let frames = (total.min(250) as f64 / 25.0 * hz) as usize;
+            for _ in 0..frames {
+                let _ = app.render_frame(&mut painter, vp, Some(dt));
+            }
+            let (r1, _, _) = app.replay_tick_summary().unwrap();
+            let replay_rate = f64::from(r1 - r0) / (frames as f64 * dt / 1000.0);
+            assert!((249..=251).contains(&live), "{hz} Hz live: {live} ticks in 10 s");
+            assert!((replay_rate - 25.0).abs() < 0.15, "{hz} Hz replay: {replay_rate} ticks/s");
+        }
     }
 
     #[test]
