@@ -8,6 +8,7 @@
 | `tools/dev_bench/bench.html` | `tools/dev_bench/` | T6.0 时期的离线压测页（手写 JS） | 压测已并进游戏本身：`/?bench=1`。这个旧页面需要的 JS 接口也已从 `tank_web` 去掉。 |
 | `docs/OVERNIGHT_PURE_4399_REPORT.md` | `docs/` | 很早一版的通宵验收报告（8 个 crate、`tank_wasm.wasm`、253 项测试） | 内容全部过时，没有任何文件引用它；现状看 `docs/HANDOFF.md` 和 `docs/ROADMAP.md`。 |
 | `mods/vfx/neon_arcade/vfx.json` | `mods/vfx/` | “特效包”示例 | 新版游戏从来不读特效包，服务器列出来也没人用；特效统一用原版 Flash 画法。 |
+| `early_exploration_20261202/` | 本机早期 `Desktop\tank` | 2026-12-01~02 最早期探索成果（4399 SWF 魔改版、立项讨论记录、AS1 物理对照脚本） | 属于 Rust 正式复刻之前的早期探索，保留在 `backup/` 供回看与留档。 |
 
 同一轮还从代码里删掉了（不是文件，所以没放进来，需要时看 Git 历史 `main` 上 2026-12-14 的瘦身提交）：
 
