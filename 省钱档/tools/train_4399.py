@@ -3,8 +3,9 @@
 All candidates are operator-supplied local programs; snapshots provide reproducibility, not a sandbox.
 
 The tier comes from the package's budget.json, which the arena itself enforces for every game
-(saver: a fixed number of games, one at a time; free: no limits). This tool only checks before
-a job that the games it plans still fit, and records each finished job for 进度.html.
+(saver: a time limit from the first use of the arena, one game at a time; free: no limits).
+This tool only checks before a job that there is time (or games) left, stops a job cleanly when
+the arena refuses a game, and records each finished job in the package ledger (ledger/evals.jsonl).
 """
 from __future__ import annotations
 
@@ -32,6 +33,7 @@ TRACKS = ("saver", "free")
 DECK = 13130009
 DEFAULT_SEED = 13130001
 TASKS = ("check", "full", "debug", "best", "coverage", "teams")
+REFUSED = 3  # tank_arena's exit code when the package budget refuses a game
 
 
 def load(path):
@@ -298,6 +300,10 @@ def run_case(directory, job, case, binary, attempt):
             with (attempt / "stdout.json").open("wb") as out, (attempt / "stderr.txt").open("wb") as err:
                 proc = subprocess.run(argv, cwd=work, stdout=out, stderr=err, timeout=180)
             row["exit"] = proc.returncode
+            if proc.returncode == REFUSED:
+                # The ledger refused the game before it started: nothing was played or charged.
+                row["refused"] = (attempt / "stderr.txt").read_text(encoding="utf-8", errors="replace").strip()
+                raise ValueError("arena refused a new game")
             if proc.returncode:
                 raise ValueError(f"arena exit {proc.returncode}")
             row.update(inspect(load(dest), load(attempt / "stdout.json"), case))
@@ -438,8 +444,9 @@ def summarize(rows, job):
     groups = {}
     failures = review_pairs(rows, job["kind"])
     for group in dict.fromkeys(c["group"] for c in job["cases"]):
+        planned = [c for c in job["cases"] if c["group"] == group]
         selected = [r for r in rows if r["case"]["group"] == group]
-        opponent = selected[0]["case"]["opponent"]
+        opponent = planned[0]["opponent"]
         actual = measurements(selected)
         stats = {**outcomes(selected), "opponent": opponent, "physical_all": actual,
                  "seconds": sum(r["seconds"] for r in selected),
@@ -449,6 +456,8 @@ def summarize(rows, job):
             stats["same_version"] = job["versions"][opponent]["id"] == job["versions"][job["version"]]["id"]
         if stats["status"].get("normal", 0) != len(selected):
             stats["physical_normal"] = measurements([r for r in selected if r["status"] == "normal"])
+        # A job the arena stopped part way still shows what was planned.
+        stats["scheduled"] = len(planned)
         if group in ("3a", "3b", "9a", "9b"):
             side0 = [r["detail"]["opening_items"] for r in selected if r["case"]["side"] == 0 and "detail" in r]
             exposures = [Counter(items[i] for items in side0) for i in range(2)]
@@ -475,13 +484,16 @@ def table(result):
         lines.append(f"{group}  {label}  {s['valid']}/{s['scheduled']}  {wld(s)}  {both}  "
                      f"{s['seconds']:.3f}  {s['startup_ms']/1000:.3f}  {missing}")
     lines.append("状态: " + json.dumps(result["status"], ensure_ascii=False))
+    if result.get("not_run"):
+        lines.append(f"竞技场不再开新局（省钱档限时已到或局数用完），没跑的局: {result['not_run']}")
     if result["pair_and_draw_errors"]:
         lines.append("配对/覆盖异常: " + str(result["pair_and_draw_errors"]))
     return "\n".join(lines)
 
 
 def package_budget(binary):
-    """The package's tier and games left, as the arena reports them; None outside a training package."""
+    """The package's tier, time and games, as the arena reports them; None outside a training package.
+    Asking starts the package clock if nothing else has (the arena counts from the first use)."""
     try:
         proc = subprocess.run([str(binary), "budget", "--json"], capture_output=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
@@ -494,15 +506,49 @@ def package_budget(binary):
         return None
 
 
-def check_budget(binary, games):
+def span(seconds):
+    """Same wording as the arena: "12 分 05 秒" / "1 小时 03 分"."""
+    s = max(0, int(seconds))
+    h, m, sec = s // 3600, s // 60 % 60, s % 60
+    return f"{h} 小时 {m:02d} 分" if h else f"{m} 分 {sec:02d} 秒"
+
+
+def time_up(status):
+    return bool(status) and status.get("remaining_ms") == 0
+
+
+def pace(state):
+    """Seconds per launched game over this training directory's finished jobs (tool overhead included)."""
+    jobs = [j for j in state["jobs"] if j.get("actual_launches")]
+    launches = sum(j["actual_launches"] for j in jobs)
+    return sum(j["seconds"] for j in jobs) / launches if launches else None
+
+
+def check_budget(binary, games, state=None):
     status = package_budget(binary)
-    left = status and status.get("remaining_games")
-    if status and left is not None and games > left:
+    if not status:
+        return
+    if time_up(status):
+        raise ValueError(f"省钱档限时 {status['max_minutes']} 分钟已到，竞技场不再开新局；"
+                         "从已经冻结的版本里选一版交卷（best 仍可记下你选的版本，只是不再实测）")
+    left = status.get("remaining_games")
+    if left is not None and games > left:
         raise ValueError(f"省钱档还剩 {left} 局，这次要 {games} 局；可以换小一点的评测（如 debug 单局），或者就此交卷")
+    remaining = status.get("remaining_ms")
+    if remaining is None:
+        return
+    line = f"省钱档还剩 {span(remaining/1000)}；这次 {games} 局"
+    per_game = pace(state) if state else None
+    if per_game:
+        need = games * per_game
+        line += f"，按这个训练目录之前平均每局 {per_game:.1f} 秒算约 {span(need)}"
+        if need > remaining/1000:
+            line += "。到点后竞技场不再开新局，这个任务会停在半路，已跑完的照样记下"
+    print(line, flush=True)
 
 
 def record_eval(binary, directory, job, result):
-    """Feed 进度.html: the arena's package keeps ledger/evals.jsonl beside games.jsonl."""
+    """For the person watching and 进度记录.md: the package keeps ledger/evals.jsonl beside games.jsonl."""
     if package_budget(binary) is None:
         return
     root = Path(binary).resolve().parent.parent / "ledger"
@@ -560,7 +606,7 @@ def start(directory, state, kind, version, obj, seed, mode, lineup=None, chat="o
     if missing:
         raise ValueError("还没有冻结的版本：" + ", ".join(missing))
     if binary is not None:
-        check_budget(binary, len(plan))
+        check_budget(binary, len(plan), state)
     versions = {v: obj if v == version and obj else state["versions"][v]
                 for c in plan for v in c["seats"] if v != "laika"}
     job = {"id": f"{seq:03d}-{kind}", "kind": kind, "version": version, "lineup": lineup if kind == "teams" else None,
@@ -587,6 +633,7 @@ def execute(directory, state, binary):
                                                 "video", "doc_gaps", "cost", "model_usage")))
     rows = []
     interrupted = []
+    refused = None
     for i, case in enumerate(job["cases"], start=1):
         folder = base / f"{i:03d}"
         finished = None
@@ -602,8 +649,13 @@ def execute(directory, state, binary):
         if finished is None:
             attempt = folder / f"try-{len(previous)+1:03d}"
             finished = run_case(directory, job, case, binary, attempt)
+        if finished.get("refused") is not None:
+            # No later game can start either: close the job with what was played.
+            refused = finished["refused"]
+            break
         rows.append({"case": case, **finished})
     result = summarize(rows, job)
+    result["not_run"] = len(job["cases"]) - len(rows)
     result["interrupted"] = interrupted
     result["seconds"] = sum(row["seconds"] for row in rows) + sum(x["seconds"] or 0 for x in interrupted)
     result["actual_launches"] = len(rows)+len(interrupted)
@@ -625,6 +677,9 @@ def execute(directory, state, binary):
     record_eval(binary, directory, job, result)
     print(job["id"], job["version"], "=>", base / "summary.json")
     print(table(result), flush=True)
+    if refused is not None:
+        print(f"竞技场不再开新局，{job['id']} 跑完 {len(rows)} / {len(job['cases'])} 局就停了：{refused}",
+              file=sys.stderr, flush=True)
     return result["ok"]
 
 
@@ -677,6 +732,18 @@ def main(argv=None):
                 raise ValueError("--seeds 取 1～100")
             if args.task == "report":
                 ok = state["active"] is None
+            elif (args.task == "best" and not args.resume and args.version and not (args.source or args.cmd)
+                  and time_up(package_budget(binary))):
+                # After the time is up the pick is still recorded, without games.
+                if args.version not in state["versions"]:
+                    raise ValueError("请用 --version 明确选择已冻结的 v0/v1/…")
+                if state["active"]:
+                    raise ValueError("已有未完成任务 "+state["active"])
+                state["best"] = args.version
+                state["best_unmeasured"] = args.version
+                save(directory / "training.json", state)
+                print(f"省钱档限时已到，没有再实测；已记下 best = {args.version}（成绩见之前的 table.txt）")
+                ok = True
             elif args.resume:
                 if any((args.source, args.cmd, args.version, args.mode, args.seed is not None)):
                     raise ValueError("恢复不得更换候选、命令或计划；只传 task --run … --resume")
@@ -695,7 +762,7 @@ def main(argv=None):
                 else:
                     raise ValueError("请使用 --version 指定冻结版本，或按需使用 --source 和 --cmd")
                 if args.task == "full" and "v0" not in state["versions"]:
-                    check_budget(binary, 1 + len(schedule("full", state["full_count"]+1, "v1", DEFAULT_SEED)))
+                    check_budget(binary, 1 + len(schedule("full", state["full_count"]+1, "v1", DEFAULT_SEED)), state)
                     start(directory, state, "check", None, obj, DEFAULT_SEED-1, "classic", binary=binary)
                     if not execute(directory, state, binary):
                         totals(directory, state)
@@ -709,6 +776,9 @@ def main(argv=None):
                 ok = execute(directory, state, binary)
             data = totals(directory, state)
             budget = package_budget(binary)
+            if budget and budget.get("remaining_ms") is not None:
+                print(f"省钱档：已用 {span(budget['used_ms']/1000)}，限时 {budget['max_minutes']} 分钟，"
+                      f"还剩 {span(budget['remaining_ms']/1000)}；竞技场共记 {budget['used_games']} 局")
             if budget and budget.get("remaining_games") is not None:
                 print(f"省钱档：已用 {budget['used_games']} / {budget['max_games']} 局，还剩 {budget['remaining_games']} 局")
             print(f"训练 {data['training_id']} {data['track']} 完整计次 {data['full_count']} "

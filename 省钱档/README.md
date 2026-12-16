@@ -27,19 +27,19 @@
 
 包根的 `budget.json` 写着这个包是哪一档（没有这个文件就是普通开发包，不记账）。竞技场每开一局都看它，不管局是训练工具开的、你直接调 `tank_arena` 开的，还是你自己的脚本开的：
 
-- **省钱档** `{"tier":"saver","max_games":400}`：整个训练总共 400 局，一局开始就记账；用完后竞技场拒绝开新局（退出码 3）。同一时间只跑一局，多开的会排队。不准开子代理。
-- **自由档** `{"tier":"free"}`：不限局数、时间和并行，照样记账。
+- **省钱档** `{"tier":"saver","max_minutes":30}`：限时 30 分钟，从第一次用竞技场（开局、报进度或查 budget）算起；到点后竞技场拒绝开新局（退出码 3），已经开始的那一局会跑完。局数不限，照样记账。同一时间只跑一局，多开的会排队。不准开子代理。
+- **自由档** `{"tier":"free"}`：不限时间、局数和并行，照样记账。
 
 ~~~sh
-./bin/tank_arena.exe budget                     # 用了多少局、还剩多少
+./bin/tank_arena.exe budget                     # 已用多久、还剩多久、跑了多少局
 ./bin/tank_arena.exe progress 30 "经典稳定了，在调乱斗"   # 报进度：0～100 和一句话
 python tools/train_4399.py full --run runs/sample --source templates/python --cmd "python starter_bot.py"
-python tools/train_4399.py teams --run runs/sample --version v1 --lineup "me,me,me|laika,laika,laika" --chat both
+python tools/train_4399.py teams --run runs/sample --version v1 --lineup "me,me,me|laika,laika,laika"
 python tools/train_4399.py report --run runs/sample
 ~~~
 
-- 每报一次进度、每跑完一局，包根的 `进度.html`（给用户看，每 15 秒自己刷新）和 `进度记录.md`（同一份内容的文字版）都会重写。账本在 `ledger/`，不要改也不要删。
-- 一次 full 78 局：经典、乱斗各 14 局，相同道具、不同道具各 18 局（每次都是同一套九种），对冻结旧版 14 局。没有“最多几次完整评测”的限制，省钱档怎么分配 400 局由你定。
+- 你报的进度用户那边随时看得到；每报一次、每跑完一局，包根的 `进度记录.md` 都会重写。账本在 `ledger/`，不要改也不要删。
+- 一次 full 78 局：经典、乱斗各 14 局，相同道具、不同道具各 18 局（每次都是同一套九种），对冻结旧版 14 局。没有“最多几次完整评测”的限制。训练工具每个任务开跑前会打印还剩多少时间、按这个训练目录之前的速度这次约要多久；到点时跑到一半的任务会停下，已跑完的照样记。
 - teams 接受任意队形，练什么由你定；用户最后用没见过的种子复测，会考 2v2、3v3、4v4、2v2v2、2v2v2v2、混编，以及 4 人、8 人混战。
 - 交付：整个训练目录和所有版本源码、`训练经过.md`（固定六节）、包根的 `进度记录.md`。`thought` 和 `say` 都要做，用户会在回放里看。细节见 `docs/BOT_SDK_4399.md` 开头的“规则速查”和末尾的 T23 一节。
 

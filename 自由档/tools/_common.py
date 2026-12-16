@@ -153,6 +153,17 @@ def find_slot_telemetry(telemetry: Dict[str, Any], slot: int) -> Dict[str, Any]:
     return {}
 
 
+# User decision 2026-12-16: a few timeouts do not decide a game (each one already reuses
+# the previous tick's keys). Timeouts make a seat faulty only past 1 % of the game's ticks,
+# rounded up; a crash or an invalid reply still does at once.
+TIMEOUT_SHARE = 100
+
+
+def allowed_timeouts(telemetry: Dict[str, Any]) -> int:
+    ticks = telemetry.get("total_ticks")
+    return -(-ticks // TIMEOUT_SHARE) if type(ticks) is int and ticks > 0 else 0
+
+
 def classify_round(telemetry: Dict[str, Any], seats: int,
                    candidate: Optional[int] = None) -> Tuple[str, List[Dict[str, Any]]]:
     """Assess every seat before scoring. In a symmetric tournament there is no candidate."""
@@ -165,12 +176,13 @@ def classify_round(telemetry: Dict[str, Any], seats: int,
             {r["slot"] for r in rows} != set(range(seats))):
         return "invalid", [{"error": "missing or malformed seats/scores"}]
     faults = []
+    allowed = allowed_timeouts(telemetry)
     for row in rows:
         if ("crashed_at" not in row or
                 any(type(row.get(k)) is not int or row[k] < 0
                     for k in ("invalid_replies", "timeouts"))):
             return "invalid", [{"error": "missing or malformed seat health", "slot": row["slot"]}]
-        if row["crashed_at"] is not None or row["invalid_replies"] or row["timeouts"]:
+        if row["crashed_at"] is not None or row["invalid_replies"] or row["timeouts"] > allowed:
             fault = {k: row.get(k) for k in
                      ("slot", "crashed_at", "invalid_replies", "timeouts", "end_status")}
             if row["timeouts"]:
