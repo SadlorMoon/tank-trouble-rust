@@ -37,6 +37,11 @@ pub const DEFAULT_BOT_TIMEOUT_MS: u64 = 25;
 /// pre-match window, before they can see any observation. Never per slot/round/tick.
 pub(crate) const BOT_STARTUP_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// Local arena games: each round's tick 0 waits up to this long for an external bot
+/// (user 12-16), so a warm-up on the first state is not a timeout. Every later tick
+/// keeps the per-tick limit; live rooms and `connect` do not use this.
+pub const ROUND_START_WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BudgetMode {

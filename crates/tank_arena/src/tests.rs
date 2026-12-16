@@ -1304,6 +1304,30 @@ for line in sys.stdin:
 }
 
 #[test]
+fn arena_round_start_tick_waits_longer_and_is_kept_out_of_tick_stats() {
+    let path = temp_test_path("round_start_wait.py");
+    fs::write(&path, r#"import json, sys, time
+for line in sys.stdin:
+    obs = json.loads(line)
+    if obs["type"] == "end": break
+    if obs["tick"] in (0, 2): time.sleep(.3)
+    print(json.dumps({"round":obs["round"],"tick":obs["tick"],"right":True}), flush=True)
+"#).unwrap();
+    let result = run_arena(&ArenaConfig {
+        bots: vec![BotSpec::Command(format!("python -u \"{}\"", path.display())), BotSpec::Dummy],
+        max_ticks: 3, timeout_ms: 25, ..ArenaConfig::default()
+    }).unwrap();
+    let _ = fs::remove_file(path);
+    // Tick 0 may wait up to ROUND_START_WAIT; tick 2 keeps the 25 ms limit.
+    assert!(crate::ROUND_START_WAIT >= std::time::Duration::from_millis(500));
+    let seat = &result.telemetry.per_slot[0];
+    assert_eq!(seat.first_timeout_ticks, [[1, 2]]);
+    assert_eq!(result.replay.inputs, [8, 0].repeat(3));
+    assert!(seat.round_start_max_ms >= 250.0, "{}", seat.round_start_max_ms);
+    assert!(seat.max_latency_ms <= 30.0, "{}", seat.max_latency_ms);
+}
+
+#[test]
 fn sdk_reports_invalid_and_exit_separately_and_keeps_last_keys() {
     let path = temp_test_path("protocol_health.py");
     fs::write(&path, r#"import json,sys
@@ -1384,6 +1408,7 @@ fn sdk_guide_observation_and_protocol_examples_match_engine() {
         ),
         format!("**{} ms**", crate::DEFAULT_BOT_TIMEOUT_MS),
         format!("留 {} ms", crate::BOT_STARTUP_WINDOW.as_millis()),
+        format!("每回合的第 0 拍最多等 {} ms", crate::ROUND_START_WAIT.as_millis()),
         format!("每局最多 `{}` tick", ArenaConfig::default().max_ticks),
         format!("每 {} tick 最多 1 条", tank_core::TEAM_MSG_COOLDOWN_TICKS),
         format!("{} 个字符", tank_core::MAX_TEAM_MSG_CHARS),

@@ -317,11 +317,16 @@ pub struct SubprocessBot {
     max_processed_us: u64,
     last_received_at: Option<Instant>,
     timeout: Duration,
+    /// Longest wait for a round's tick 0; zero keeps it at `timeout`.
+    round_start_wait: Duration,
     timeouts: Faults,
     late_replies: Vec<LateReply>,
     total_ticks: u64,
     total_latency_us: u64,
     max_latency_us: u64,
+    /// Tick-0 steps that had the longer wait, kept out of the per-tick latency stats.
+    round_start_steps: u64,
+    round_start_max_us: u64,
     last_thought: Option<String>,
     alive: bool,
 }
@@ -440,11 +445,14 @@ impl SubprocessBot {
             last_received_at: None,
             max_processed_us: 0,
             timeout,
+            round_start_wait: Duration::ZERO,
             timeouts: Faults::default(),
             late_replies: Vec::new(),
             total_ticks: 0,
             total_latency_us: 0,
             max_latency_us: 0,
+            round_start_steps: 0,
+            round_start_max_us: 0,
             last_thought: None,
             alive: true,
         }
@@ -517,6 +525,29 @@ impl SubprocessBot {
         self.late_replies.iter().map(|late| late.reply_ms).collect()
     }
 
+    /// Let each round's tick 0 wait up to `wait` when that is longer than the per-tick
+    /// limit, for interpreters and wasm runtimes that warm up on the first state.
+    /// Only local arena games set this; live rooms keep every tick at the limit.
+    pub fn set_round_start_wait(&mut self, wait: Duration) {
+        self.round_start_wait = wait;
+    }
+
+    fn long_wait(&self, obs: &TickObservation) -> bool {
+        obs.tick == 0 && self.round_start_wait > self.timeout
+    }
+
+    /// Per-tick stats leave out the longer tick-0 waits, which are kept on their own.
+    fn note_latency(&mut self, long: bool, reply_us: u64, processed_us: u64) {
+        if long {
+            self.round_start_steps = self.round_start_steps.saturating_add(1);
+            self.round_start_max_us = self.round_start_max_us.max(reply_us);
+        } else {
+            self.max_processed_us = self.max_processed_us.max(processed_us);
+            self.total_latency_us = self.total_latency_us.saturating_add(reply_us);
+            self.max_latency_us = self.max_latency_us.max(reply_us);
+        }
+    }
+
     /// Sends one `TickObservation` JSON line and waits up to `timeout` for a `BotAction` reply.
     pub fn step(&mut self, obs: &TickObservation) -> TankInput {
         self.step_outcome(obs).input
@@ -542,7 +573,8 @@ impl SubprocessBot {
             let Ok(line) = self.rx.try_recv() else { break };
             self.note_late(&line);
         }
-        let deadline = start + self.timeout;
+        let long = self.long_wait(obs);
+        let deadline = start + if long { self.round_start_wait } else { self.timeout };
         self.total_ticks = self.total_ticks.saturating_add(1);
         if Instant::now() > deadline { return self.timeout_outcome(obs, start); }
         let Ok(payload) = serde_json::to_string(obs) else { return self.failed(obs) };
@@ -577,9 +609,7 @@ impl SubprocessBot {
                             }
 
                             self.last_received_at = Some(line.received);
-                            self.max_processed_us = self.max_processed_us.max(start.elapsed().as_micros() as u64);
-                            self.total_latency_us = self.total_latency_us.saturating_add(elapsed_us);
-                            self.max_latency_us = self.max_latency_us.max(elapsed_us);
+                            self.note_latency(long, elapsed_us, start.elapsed().as_micros() as u64);
                             if let Some(thought)=action.truncated_thought(){
                                 self.last_thought=(!thought.is_empty()).then_some(thought);
                             }
@@ -592,9 +622,7 @@ impl SubprocessBot {
                         }
                         Err(_) => {
                             self.last_received_at = Some(line.received);
-                            self.max_processed_us = self.max_processed_us.max(start.elapsed().as_micros() as u64);
-                            self.total_latency_us = self.total_latency_us.saturating_add(elapsed_us);
-                            self.max_latency_us = self.max_latency_us.max(elapsed_us);
+                            self.note_latency(long, elapsed_us, start.elapsed().as_micros() as u64);
                             self.invalid_replies.record(obs.round, obs.tick);
                             return SubprocessStepOutcome { timed_out: true, ..Default::default() };
                         }
@@ -613,9 +641,9 @@ impl SubprocessBot {
         if self.late_replies.len() < FAULT_SAMPLE_LIMIT {
             self.late_replies.push(LateReply { round: obs.round, tick: obs.tick, start, reply_ms: None });
         }
-        let cost = self.timeout.as_micros() as u64;
-        self.total_latency_us = self.total_latency_us.saturating_add(cost);
-        self.max_latency_us = self.max_latency_us.max(cost);
+        let long = self.long_wait(obs);
+        let cost = if long { self.round_start_wait } else { self.timeout }.as_micros() as u64;
+        self.note_latency(long, cost, 0);
         SubprocessStepOutcome { timed_out: true, ..Default::default() }
     }
 
@@ -721,11 +749,17 @@ impl SubprocessBot {
     }
 
     pub fn avg_latency_ms(&self) -> f64 {
-        if self.total_ticks == 0 {
+        let ticks = self.total_ticks.saturating_sub(self.round_start_steps);
+        if ticks == 0 {
             0.0
         } else {
-            (self.total_latency_us as f64 / self.total_ticks as f64) / 1000.0
+            (self.total_latency_us as f64 / ticks as f64) / 1000.0
         }
+    }
+
+    /// Slowest reply to a round's tick 0 under the longer wait (0 if none had it).
+    pub fn round_start_max_ms(&self) -> f64 {
+        self.round_start_max_us as f64 / 1000.0
     }
 
     pub fn max_latency_ms(&self) -> f64 {

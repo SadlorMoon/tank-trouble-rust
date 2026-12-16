@@ -69,7 +69,7 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
 ./bin/tank_arena.exe budget                     # 用了多少局、还剩多少
 ./bin/tank_arena.exe progress 30 "经典稳定了，在调乱斗"   # 报进度：0～100 和一句话
 python tools/train_4399.py full --run runs/sample --source templates/python --cmd "python starter_bot.py"
-python tools/train_4399.py teams --run runs/sample --version v1 --lineup "me,me,me|laika,laika,laika" --chat both
+python tools/train_4399.py teams --run runs/sample --version v1 --lineup "me,me,me|laika,laika,laika"
 python tools/train_4399.py report --run runs/sample
 ~~~
 

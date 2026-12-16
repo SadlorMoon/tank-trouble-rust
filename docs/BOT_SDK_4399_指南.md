@@ -9,7 +9,8 @@
 下面每条都对照过原版 4399 v4.0 的源码，引擎和原版一致。数字以 `tank_arena rules --json` 为准；长度单位都是 `unit = S/50`，S 是格宽。
 
 **节奏和时限**
-- 每秒 25 拍。Bot 每拍最多想 25 ms，超时就沿用上一拍的按键，这一拍记一次超时；单候选有超时的局按弃权负。
+- 每秒 25 拍。Bot 每拍最多想 25 ms，超时就沿用上一拍的按键，这一拍记一次超时。本地竞技场里每回合的第 0 拍最多等 1000 ms。
+- 一局里超时次数超过这局拍数的 1%（向上取整，比如 200 拍的局最多 2 次）才按弃权负；没超过只记次数，不影响胜负。崩溃或回复无效，有一次就按弃权负。
 - 每次超时都会记下那一拍的回复晚到了多少毫秒（`first_timeout_reply_ms`），超了几毫秒多半是 Bot 慢，几百毫秒、或者几个 Bot 同时超时，多半是电脑忙。
 
 **谁能打中谁**
@@ -68,7 +69,7 @@
    ```
 
 6. **统一思考时限**：游戏为 25 Hz（40 ms 一拍）；Arena 和 `connect` 等待外部 Bot 回包的标准上限都是 **25 ms**。超时沿用该局上一次按键，尚无输入则五键全松，不重发队聊。显式改变 `--timeout-ms` 时，结果列出实际毫秒和 `thinking_budget.mode`（`standard` / `relaxed` / `tightened`）；传 0 沿用历史的 1 ms 下限。回包超时次数与每局 `--max-ticks` 截断是两回事。
-7. **冷启动边界**：SDK v1 不要求 Bot 回复 ready。一次评测先启动全部子进程，再统一留 500 ms 供解释器/导入初始化；不发送局面、不运行物理、不按席位或回合重复等。联机桥在入房前留同样的时间。第一份真实局面和之后每份都按正式时限等待，不给第一拍额外思考时间；若进程初始化超过预留，仍可能错过首拍。
+7. **冷启动边界**：SDK v1 不要求 Bot 回复 ready。一次评测先启动全部子进程，再统一留 500 ms 供解释器/导入初始化；不发送局面、不运行物理、不按席位或回合重复等。联机桥在入房前留同样的时间。本地竞技场里，每回合的第 0 拍最多等 1000 ms，之后每拍按正式时限；第 0 拍最慢的一次单独记在 `round_start_max_ms`，不算进 `max_latency_ms` 和 `avg_latency_ms`。联机桥的第 0 拍不多等。
 
 ---
 
@@ -291,17 +292,17 @@ sim.wasm 使用平滑碰撞，每车普通弹上限夹在闭区间 `1..=10`；�
 
 Arena、connect 和房间 ModBot 用同一条规则：每拍分派请求时开始计时（含工作线程排队、编码、写入），读线程**收齐带换行的整行**记单调时钟；到达时刻 ≤ 本拍截止才可能生效。超过截止，计超时且不应用按键和消息。消费线程晚取到不改变到达时刻；联机另有实时步进上限，不能追改已经广播的拍。无标签旧 Bot 在下一拍分派后才发来的旧回复，无法和新拍回复区分。
 
-子进程的 `max_latency_ms` 是从上面起点到收到整行（含本拍无效行）的最大耗时，按微秒截断后转成毫秒；超时样本按预算上限入账，不是迟到行实际时长。`max_processed_latency_ms` 另量到该行解析并校验标签完毕，包含消费者调度，可能超过预算；截止判定用未截断的时刻而不是这两个展示值。内置席没有子进程读写，延迟仅指本地计算。`end` 另有 **500 ms** 结算窗口，应在窗口内写出结束消息并正常退出。`end_status` 为 `ok`、`timeout`、`write_failed`、`exit_failed` 或 `not_running`，内置席为空；不计入逐拍 `timeouts`。这时胜负已定，结算异常只作提醒（结果里的 `end_warnings`），按实际比分计，不判弃权。
+子进程的 `max_latency_ms` 是从上面起点到收到整行（含本拍无效行）的最大耗时（本地竞技场不含每回合第 0 拍），按微秒截断后转成毫秒；超时样本按预算上限入账，不是迟到行实际时长。`max_processed_latency_ms` 另量到该行解析并校验标签完毕，包含消费者调度，可能超过预算；截止判定用未截断的时刻而不是这两个展示值。内置席没有子进程读写，延迟仅指本地计算。`end` 另有 **500 ms** 结算窗口，应在窗口内写出结束消息并正常退出。`end_status` 为 `ok`、`timeout`、`write_failed`、`exit_failed` 或 `not_running`，内置席为空；不计入逐拍 `timeouts`。这时胜负已定，结算异常只作提醒（结果里的 `end_warnings`），按实际比分计，不判弃权。
 
 `--json` 标准输出只给比分、局数、`thinking_budget` 和分席统计（胜负平、击杀/死亡/自杀、`weapon_shots`、`weapon_kills`、`crates_picked` 与回包/结算诊断等）。`pre_death_2s` 阵亡关键帧仅在 `--telemetry 文件名` 中。开火按核心发射事件及蛮牛启动事件计，捡箱按拾取事件计，不从键位或武器变化推断。
 
-包内评测脚本不指定 `--timeout-ms` 时不覆盖 Arena 的预算，展示实际 `thinking_budget`。逐席如有崩溃、逐拍超时或无效回复，单候选异常按弃权负计（结算窗口慢只记提醒，见上）；对手异常或双方异常为无效局，不进胜率分母。对称锦标赛只以正常局排名，单席故障标弃权、多席故障标无效。换边缺局标 `incomplete`，保留单腿统计。任一异常、无有效局或未达标均非零退出。
+包内评测脚本不指定 `--timeout-ms` 时不覆盖 Arena 的预算，展示实际 `thinking_budget`。逐席如有崩溃、无效回复，或逐拍超时超过本局拍数的 1%（向上取整），单候选异常按弃权负计；没超过的超时只记次数（结算窗口慢只记提醒，见上）；对手异常或双方异常为无效局，不进胜率分母。对称锦标赛只以正常局排名，单席故障标弃权、多席故障标无效。换边缺局标 `incomplete`，保留单腿统计。任一异常、无有效局或未达标均非零退出。
 
 倒计时阶段观测可带 `phase_ticks_left`；`aftermath`、`frozen`、`reset` 按阶段和剩余拍数一起恢复。正常 `playing` 可省略该字段。Python / Node 的 `load_obs` 均原样传递，状态输出同样携带阶段。缺少剩余拍数的旧观测仍可载入，只能按人数近似初始化，不能据此推断准确冻结时刻。
 
 ### Arena 成绩里的观测拍号
 
-`--telemetry` 写文件与 `--json` 标准输出同用 `per_slot`。按席看 `first_timeout_ticks`（超时）、`first_timeout_reply_ms`（与前者一一对应：那一拍发出后过了多少毫秒回复才到，没等到为 `null`）和 `first_invalid_reply_ticks`（无效回复）；每项是 Arena 计划交给该席位的观测拍 `[round,tick]`（写入队列已满也可能超时，并非证明 Bot 成功收到该观察）（局从 1 起，局内初始观测从 0 起），每席每类跨整场只保留最早的 32 条。总数仍看 `timeouts` / `invalid_replies`；无事发生时数组为空。格式合法但标签不匹配的迟到回复被丢弃，不因此记无效；截止仍无可用回复才算超时。进程退出另见 `crashed_at`。读取旧报告时缺失样本字段表示没有这份记录，不代表过去没发生。
+`--telemetry` 写文件与 `--json` 标准输出同用 `per_slot`。按席看 `first_timeout_ticks`（超时）、`first_timeout_reply_ms`（与前者一一对应：那一拍发出后过了多少毫秒回复才到，没等到为 `null`）和 `first_invalid_reply_ticks`（无效回复）；每项是 Arena 计划交给该席位的观测拍 `[round,tick]`（写入队列已满也可能超时，并非证明 Bot 成功收到该观察）（局从 1 起，局内初始观测从 0 起），每席每类跨整场只保留最早的 32 条。总数仍看 `timeouts` / `invalid_replies`；无事发生时数组为空。格式合法但标签不匹配的迟到回复被丢弃，不因此记无效；截止仍无可用回复才算超时。进程退出另见 `crashed_at`。`round_start_max_ms` 是每回合第 0 拍里回复最慢的一次（毫秒）。读取旧报告时缺失样本字段表示没有这份记录，不代表过去没发生。
 
 ### 逐拍复盘（`tank_arena replay`）
 
@@ -468,7 +469,7 @@ python tools/train_4399.py full --run runs/demo --source mybot --cmd "python bot
 python tools/train_4399.py debug --run runs/demo --source mybot --cmd "python bot.py" --mode brawl --seed 23
 python tools/train_4399.py best --run runs/demo --version v1
 python tools/train_4399.py coverage --run runs/demo --version v1
-python tools/train_4399.py teams --run runs/demo --version v1 --lineup "me,me,me|laika,laika,laika" --chat both
+python tools/train_4399.py teams --run runs/demo --version v1 --lineup "me,me,me|laika,laika,laika"
 python tools/train_4399.py report --run runs/demo
 ~~~
 
@@ -476,7 +477,7 @@ python tools/train_4399.py report --run runs/demo
 - 每个任务开跑前，工具先算这次要多少局；省钱档剩下的不够就不开，并告诉你还剩多少。没有“最多几次完整评测”的限制，怎么分配 400 局由你定。
 - **每次 full 共 78 局**：1 经典、2 乱斗（各 7 种子 × 双向换边 = 14 局，对 Laika），3a 相同道具、3b 不同道具（各 9 种子 × 双向换边 = 18 局，对 Laika），4 经典对冻结旧版（14 局）。每一对固定地图、出生、规则、种子、每席开局物品，只交换参赛程序；保留 layout_id、initial_checksum、effective_rules 和 thinking_budget。**3a、3b 每次都是同一套九种道具**（相同道具：九局各一种；不同道具：九局里每席九种各拿一次），所以前后两次 full 的道具成绩可以直接比。
 - coverage 另用 9 种子 × 双向换边 × 两项 = 36 局，每席必须全覆盖。debug 单项 1 局。best 只按操作者亲选的 --version 冻结，实测它对 v0；v2 起还实测对上一完整候选。v0/v1 没有前一完整候选，previous=null。可多次手选，但所有旧记录保留。
-- **teams 接受任意队形**：`--lineup` 里队之间用 `|`，同队座位之间用逗号；`me` 是本版本，`laika` 是 Laika，`v1`、`v2`… 是已冻结的旧版。例：`me,me|laika,laika`（2v2，默认）、`me,me,me|laika,laika,laika`（3v3）、`me,laika|laika,laika`（混编）、`me,me|laika,laika|laika,laika`（三队）。总人数 2～8。每个种子按队数轮换座位各跑一局（两队就是换边），`--seeds N` 定种子数（默认 10，最多 100），`--chat on|off|both` 定开队聊、关队聊或两组都跑。例如 3v3、`--chat both`、默认 10 种子 = 10 × 2 × 2 = 40 局。按整队算胜负。练哪些队形、练多少局都由你定；用户最后复测会考 2v2、3v3、4v4、2v2v2、2v2v2v2 和混编，以及 4 人、8 人混战。
+- **teams 接受任意队形**：`--lineup` 里队之间用 `|`，同队座位之间用逗号；`me` 是本版本，`laika` 是 Laika，`v1`、`v2`… 是已冻结的旧版。例：`me,me|laika,laika`（2v2，默认）、`me,me,me|laika,laika,laika`（3v3）、`me,laika|laika,laika`（混编）、`me,me|laika,laika|laika,laika`（三队）。总人数 2～8。每个种子按队数轮换座位各跑一局（两队就是换边），`--seeds N` 定种子数（默认 10，最多 100），`--chat on|off|both` 定开队聊、关队聊或两组都跑。例如 3v3、默认 10 种子 = 10 × 2 = 20 局，`--chat both` 再翻一倍。按整队算胜负。用户复测只看整队胜负，不比较开 / 关队聊。练哪些队形、练多少局都由你定；用户最后复测会考 2v2、3v3、4v4、2v2v2、2v2v2v2 和混编，以及 4 人、8 人混战。
 - 结果里 `candidate_slots` 是这一局候选坐的席位（换边后会变），`team_slots` 是候选那一队的全部席位。看 telemetry 里某一席时用它们对号。
 - 运行中断，读 training.json 的 active，例如 002-full 用 python tools/train_4399.py full --run runs/demo --resume。仅恢复该编号与原冻结输入，不接受新参数；已落盘的胜负、失败和无效局都不会重跑，未完成尝试保留并另开 try 编号。非正常强制终止可能缺少精确中断用时，单列未知次数，不猜值。若中断在自动初检，先恢复 check，再启动 full。省钱档里被打断的局已经计数，不退回。
 - 使用 --source 指向只含本 Bot 的源码、实际运行文件和依赖锁文件的独立目录。Python/Node 使用相对入口（python bot.py、node bot.js），本机编译程序可用 ./mybot.exe。模拟器及封装如需一起冻结也放在目录内，不依赖目录外的相对路径。快照忽略 .git 与 __pycache__，拒绝链接；不装依赖或联网，不自动执行 bot.json 命令。每席从原始快照复制到独立工作目录（--bot-dir 席号:目录），逐次核对哈希。解释器、系统库与外部安装包仍由操作者提供，版本与依赖清单请随源码提供。不要放入密钥、隐私文件或运行不可信程序；复制目录不提供安全隔离。

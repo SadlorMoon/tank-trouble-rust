@@ -242,8 +242,12 @@ pub struct SlotTelemetry {
     pub first_timeout_reply_ms: Vec<Option<f64>>,
     #[serde(default)]
     pub first_invalid_reply_ticks: Vec<[u64; 2]>,
+    /// Both leave out each round's tick 0, which may wait up to `ROUND_START_WAIT`.
     pub avg_latency_ms: f64,
     pub max_latency_ms: f64,
+    /// Slowest reply to a round's tick 0 (external bots only).
+    #[serde(default)]
+    pub round_start_max_ms: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -305,7 +309,7 @@ impl SlotRuntime {
         dir:Option<&Path>,
         stderr_dir: Option<&Path>,
     ) -> Result<Self, String> {
-        let controller = match spec {
+        let mut controller = match spec {
             BotSpec::Laika => {
                 SlotController::Laika(LaikaBot::new(slot, settings).with_round_start_seed(seed))
             }
@@ -343,6 +347,9 @@ impl SlotRuntime {
                 SlotController::Subprocess(SubprocessBot::spawn_logged(cmd, timeout, dir, log.as_deref())?)
             }
         };
+        if let SlotController::Subprocess(bot) = &mut controller {
+            bot.set_round_start_wait(crate::ROUND_START_WAIT);
+        }
         Ok(Self {
             controller,
             last_input: TankInput::default(),
@@ -604,6 +611,7 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
             first_invalid_reply_ticks: Vec::new(),
             avg_latency_ms: 0.0,
             max_latency_ms: 0.0,
+            round_start_max_ms: 0.0,
         })
         .collect();
 
@@ -890,6 +898,7 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
             per_slot[slot].first_timeout_ticks = bot.first_timeout_ticks().to_vec();
             per_slot[slot].first_timeout_reply_ms = bot.first_timeout_reply_ms();
             per_slot[slot].first_invalid_reply_ticks = bot.first_invalid_reply_ticks().to_vec();
+            per_slot[slot].round_start_max_ms = bot.round_start_max_ms();
         }
         per_slot[slot].timeouts = runtime.timeouts();
         per_slot[slot].avg_latency_ms = runtime.avg_latency_ms();
