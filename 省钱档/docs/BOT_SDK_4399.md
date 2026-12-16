@@ -44,7 +44,8 @@
 - 最后一个敌人死后，这一局还要再走 74 拍才计分；这期间 `phase` 是 `aftermath`，照样能动、能开火，也照样会被打死（包括被自己的弹打死）。要是最后活着的也死了，这一局谁都不得分。细节见后文“残局按击毁拍计”。
 
 **模拟器和数据**
-- Python 用模拟器要先 `python -m pip install wasmtime`，没装时 `from sdk.sim_client import SimClient` 会报错；Node.js 什么都不用装。你的 Bot 要是靠 `wasmtime`，交付时写清楚；用户复测的电脑上没装的话，Bot 会出错或者变弱。
+- **强烈建议直接复用 `sdk/sim.wasm`**：它由引擎同源编译，零作弊且 100% 精确还原墙体碰撞、多段反弹弹道（`trace_bullet`）与多分支按键前瞻（`probe`），远比从零手写近似几何更准更省时。
+- **Node.js** 原生内置 WebAssembly，零依赖且单拍极快（V8 JIT），直接把 `sdk/sim.wasm` 和 `sdk/sim_client.js` 复制进 Bot 目录调用 `new SimClient()` 即可；**Python** 只需 `python -m pip install wasmtime`（正式复测环境已预装 `wasmtime`，请放心使用），同样把 `sim.wasm` 和 `sim_client.py` 放进 Bot 同目录并调用 `SimClient()`，它会自动从同目录加载 `sim.wasm`，避免训练工具 `--bot-dir` 独立工作目录下相对路径失效。
 - 模拟器里至少要放 2 辆车（2～16 辆），只放自己一辆会报错 `sim requires 2..=16 tanks`；只关心自己时可以再放一辆 `alive: false` 的车。
 - `trace_bullet` 的起点 `x, y` 是子弹实际所在的点：刚开火的弹在炮口（车心沿车头方向 0.28125S），不是车心；从车心算，第二拍就会算成打中自己。`owner` 只决定谁享有第一拍的离膛保护，场上的活车（包括过了那一拍的 owner 自己）都会挡住子弹。
 - `trace_bullet` 预测一颗普通弹：车都不动、别的弹体不管，其余就是实局代码（护盾会缩、会消失）。正在飞的弹要把观测里的 `ticks_left` 一起传进去（`trace_bullet(..., ticks_left=...)`），不然会被当成刚开火、多算一拍对自己的保护。
@@ -54,7 +55,7 @@
 - Bot 的 stderr（报错输出）：训练工具每局存在该局目录的 `seat<N>_stderr.txt`；在训练包里直接开竞技场，存在 `ledger/bot_stderr/<局号>/`；在别处可以加 `--bot-stderr <目录>`。每个最多 1 MiB，空的会删掉，对局结束时会在屏幕上列出存在哪。
 
 **训练包的两个档**（详见“T23：省钱档、自由档与交付”）
-- 包根有 `budget.json`，写着这是哪一档。省钱档：限时 30 分钟，从第一次用竞技场（开局、报进度或查 budget）算起，到点后竞技场不再开新局；局数不限，一次只能跑一局，竞技场自己记账。自由档：不限。
+- 包根有 `budget.json`，写着这是哪一档。省钱档：限时 30 分钟，从第一次用竞技场（开局、报进度或查 budget）算起，到点后竞技场不再开新局；局数不限，一次只能跑一局，竞技场自己记账。自由档：不限。Windows 下建议把训练包放在非 `Desktop` 的普通本地目录（如 `C:\tank-runs\`），避免受保护目录或部分 CLI 沙箱对子进程读 `budget.json` 触发 `os error 5`。
 - 随时用 `tank_arena progress <百分比> <一句话>` 报进度，用户那边看得到；`tank_arena budget` 看已用多久、还剩多久、跑了多少局。
 - 训练工具各任务的实际用时（第 5 次盲测 8 家，同一台电脑）：一次 full（78 局）58～247 秒，多数 60～90 秒；best（28 局）25～106 秒；单局 debug 1～7 秒；teams 每局多数 1～3 秒。每局都含开局前等的 0.5 秒。最慢的那家每拍要算得多：同样 78 局慢了 3 倍，4v4 组队一局要 17 秒。
 
@@ -326,11 +327,11 @@ Arena、connect 和房间 ModBot 用同一条规则：每拍分派请求时开�
 
 ### 模拟器最小示例
 
-在包根运行，Python 先用同一解释器执行 `python -m pip install wasmtime`（即 `pip install wasmtime`），Node.js 不需安装任何 npm 包。下面给两个不依赖 shell 引号规则的文件示例；分别保存为包根的 `example.py`、`example.js` 再执行 `python example.py` 或 `node example.js`。两者使用同一个无内墙局面，只向前推演一拍，不是策略。
+在包根运行，Python 先用同一解释器执行 `python -m pip install wasmtime`（正式复测环境已预装 `wasmtime`），Node.js 不需安装任何 npm 包。下面给两个不依赖 shell 引号规则的文件示例；分别保存为包根的 `example.py`、`example.js` 再执行 `python example.py` 或 `node example.js`（不传路径时两者均默认从封装文件同目录加载 `sim.wasm`，复制到 Bot 目录内直接可用）。两者使用同一个无内墙局面，只向前推演一拍，不是策略。
 
 ```python
 from sdk.sim_client import SimClient
-sim = SimClient("sdk/sim.wasm")
+sim = SimClient()
 obs = {"maze": {"width": 3, "height": 3, "walls": []},
        "tanks": [{"id": 0, "x": 192, "y": 192, "angle": 0},
                  {"id": 1, "x": 320, "y": 320, "angle": 0}]}

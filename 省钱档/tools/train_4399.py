@@ -161,7 +161,7 @@ def parse_lineup(text):
     if any(t != "me" and t != "laika" and not re.fullmatch(r"v\d+", t) for t in seats):
         raise ValueError("--lineup 的座位只能写 me、laika 或已冻结的 v0/v1/…")
     if sum("me" in g for g in groups) != 1:
-        raise ValueError("--lineup 里 me 必须出现，并且只在一个队里")
+        raise ValueError("--lineup 里 me 必须出现，并且只在一个队里（例如 2v2v2 写 me,me|laika,laika|laika,laika，不要在多队里都写 me）")
     return groups
 
 
@@ -278,8 +278,15 @@ def inspect(doc, brief, case):
                                  for k in ("say_sent", "say_received", "say_delivered")):
         raise ValueError("禁用队聊后不应转发")
     status, result, faults = score(doc, case)
+    mine = set(case["candidate_slots"])
+    cand_slots = [s for s in doc.get("per_slot", []) if s.get("slot") in mine]
+    cand_max_ms = max((float(s.get("max_latency_ms") or 0.0) for s in cand_slots), default=0.0)
+    cand_avg_vals = [float(s["avg_latency_ms"]) for s in cand_slots if s.get("avg_latency_ms") is not None]
+    cand_avg_ms = (sum(cand_avg_vals) / len(cand_avg_vals)) if cand_avg_vals else 0.0
+    cand_timeouts = sum(int(s.get("timeouts") or 0) for s in cand_slots)
     return dict(status=status, result=result, faults=faults, end_warnings=end_warnings(doc),
                 startup_ms=doc["startup_ms"],
+                cand_max_ms=cand_max_ms, cand_avg_ms=cand_avg_ms, cand_timeouts=cand_timeouts,
                 budget=doc["thinking_budget"], rules=rules, detail=info)
 
 
@@ -448,9 +455,14 @@ def summarize(rows, job):
         selected = [r for r in rows if r["case"]["group"] == group]
         opponent = planned[0]["opponent"]
         actual = measurements(selected)
+        cand_rows = [r for r in selected if "cand_max_ms" in r]
         stats = {**outcomes(selected), "opponent": opponent, "physical_all": actual,
                  "seconds": sum(r["seconds"] for r in selected),
                  "startup_ms": sum(r["startup_ms"] or 0 for r in selected),
+                 "cand_max_ms": max((r["cand_max_ms"] for r in cand_rows), default=None),
+                 "cand_avg_ms": (sum(r["cand_avg_ms"] for r in cand_rows) / len(cand_rows)) if cand_rows else None,
+                 "cand_timeouts": sum(r.get("cand_timeouts", 0) for r in cand_rows),
+                 "team_count": len(planned[0].get("lineup") or [0, 0]),
                  "sides": [outcomes([r for r in selected if r["case"]["side"] == side]) for side in (0, 1)]}
         if opponent in job["versions"]:
             stats["same_version"] = job["versions"][opponent]["id"] == job["versions"][job["version"]]["id"]
@@ -484,8 +496,19 @@ def table(result):
         lines.append(f"{group}  {label}  {s['valid']}/{s['scheduled']}  {wld(s)}  {both}  "
                      f"{s['seconds']:.3f}  {s['startup_ms']/1000:.3f}  {missing}")
     lines.append("状态: " + json.dumps(result["status"], ensure_ascii=False))
+    avg_vals = [s["cand_avg_ms"] for s in result["groups"].values() if s.get("cand_avg_ms") is not None]
+    max_vals = [s["cand_max_ms"] for s in result["groups"].values() if s.get("cand_max_ms") is not None]
+    if avg_vals and max_vals:
+        overall_avg = sum(avg_vals) / len(avg_vals)
+        overall_max = max(max_vals)
+        total_to = sum(s.get("cand_timeouts", 0) for s in result["groups"].values())
+        lines.append(f"候选耗时: 平均 {overall_avg:.1f} ms / 最慢 {overall_max:.1f} ms，超时 {total_to} 次")
+        if overall_avg >= 8.0 or overall_max >= 20.0 or total_to > 0:
+            lines.append("提示: 单拍耗时接近 25 ms 上限，进入 3v3/4v4/8 人局（车数增加）时可能翻倍并触发超时弃权，建议按人数裁剪推演规模或换更轻的实现。")
+    if any(s.get("team_count", 2) > 2 for s in result["groups"].values()):
+        lines.append("注: 三队及以上时「正/反」列仅显示前两个队位，全队位总成绩看「胜-负-平」列。")
     if result.get("not_run"):
-        lines.append(f"竞技场不再开新局（省钱档限时已到或局数用完），没跑的局: {result['not_run']}")
+        lines.append(f"竞技场不再开新局（省钱档限时已到），没跑的局: {result['not_run']}")
     if result["pair_and_draw_errors"]:
         lines.append("配对/覆盖异常: " + str(result["pair_and_draw_errors"]))
     return "\n".join(lines)

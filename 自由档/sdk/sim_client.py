@@ -2,9 +2,9 @@
 """Optional lightweight Python wrapper for sdk/sim.wasm (requires `pip install wasmtime`).
 
 Usage inside a Python Bot:
-    from sdk.sim_client import SimClient
+    from sim_client import SimClient   # 或 from sdk.sim_client import SimClient
 
-    sim = SimClient("sdk/sim.wasm")
+    sim = SimClient()                  # 默认从 sim_client.py 同目录自动加载 sim.wasm
     rules = sim.rules()
     sim.load_obs(obs)
     sim.save_slot(0)
@@ -22,8 +22,26 @@ from pathlib import Path
 from typing import Any, Sequence
 
 
+def _resolve_wasm_path(wasm_path: str | Path | None) -> Path:
+    here = Path(__file__).resolve().parent
+    if wasm_path is None:
+        candidates = [here / "sim.wasm", Path("sdk/sim.wasm"), Path("sim.wasm")]
+    else:
+        p = Path(wasm_path)
+        if p.is_file():
+            return p
+        candidates = [p, here / p.name, here / p]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    tried = ", ".join(str(c) for c in candidates)
+    raise FileNotFoundError(
+        f"cannot locate sim.wasm (tried: {tried}); copy sim.wasm beside sim_client.py when freezing a bot"
+    )
+
+
 class SimClient:
-    def __init__(self, wasm_path: str | Path = "sdk/sim.wasm") -> None:
+    def __init__(self, wasm_path: str | Path | None = None) -> None:
         try:
             import wasmtime  # type: ignore
         except ImportError as exc:
@@ -31,8 +49,9 @@ class SimClient:
                 "wasmtime is required to run sim.wasm from Python: pip install wasmtime"
             ) from exc
 
+        resolved = _resolve_wasm_path(wasm_path)
         self._store = wasmtime.Store()
-        module = wasmtime.Module.from_file(self._store.engine, str(wasm_path))
+        module = wasmtime.Module.from_file(self._store.engine, str(resolved))
         self._instance = wasmtime.Instance(self._store, module, [])
         exports = self._instance.exports(self._store)
         self._mem = exports["memory"]

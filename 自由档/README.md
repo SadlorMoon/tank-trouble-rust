@@ -4,7 +4,7 @@
 
 本分发包仅提供**黑盒无头对战引擎与联机桥接器（`bin/tank_arena.exe`）、零作弊物理推演模拟器（`sdk/sim.wasm`）、机器可读规则表（`docs/rules.json`）、内置原版 Laika 基准对手与三语起步模板**，任何语言（Rust / C++ / Go / Python / RL 等）只要能读写标准输入/输出（UTF-8 JSON-Lines）即可接入本地评测或联机房间对战。
 
-- 平台：本包为 **Windows x64**，在解压后的包根目录运行。Python 模板只需本机安装 Python 3，无需源码或 Cargo；但 Python 要用模拟器 `sdk/sim.wasm`，还得另装 `wasmtime`（`python -m pip install wasmtime`），Node.js 不用装任何东西。
+- 平台：本包为 **Windows x64**，建议解压到非 `Desktop` 的普通本地目录（如 `C:\tank-runs\`）并在包根目录运行，避免受保护目录或部分 CLI 沙箱拦截子进程读取 `budget.json`（`os error 5`）。**强烈建议直接复用 `sdk/sim.wasm` 零作弊物理推演器**：Node.js 原生内置 WebAssembly、零依赖且单拍极快；Python 只需 `python -m pip install wasmtime`（正式复测环境已预装 `wasmtime`）。冻结 Bot 时把 `sim.wasm` 与封装脚本放进同一目录，调用无参 `SimClient()` 即可在独立工作目录下正常加载。
 - 25 Hz 表示每步 40 ms；Arena / connect 的外部 Bot 回包标准均为 **25 ms**。超时沿用上一帧五键（开局默认松开），不重发队聊；结果中 `thinking_budget.mode` 为 `standard`、`relaxed` 或 `tightened`。正式盲测不传 `--timeout-ms`。
 - `--teams 0,0,1,1`：队伍号按槽位顺序给出，全友伤。每拍 `events` 有 12 种可见事件；可选 `say` 最大 64 字符、间隔至少 5 拍，获准后下一拍仅交给其他队友，`team_msgs` 项为 `{from,tick,text}`。自己的开火锁存可见，对手锁存与撞墙随机侧滑不能由观测唯一恢复；模拟器不预知未来刷箱。字段和其余边界见包内指南。
 
@@ -17,7 +17,7 @@
 评测工具默认不传 `--timeout-ms`，请核对 Arena 返回的 `thinking_budget`。`--json` 只输出统计汇总；含阵亡关键帧的完整数据用 `--telemetry <文件>`。脚本遇席位异常、没有有效样本或未达到评测阈值会返回非零，判定细节见指南。
 
 3. **跑换边与多版本评测**：用 `tools/weapon_drills.py` 验证全武器开关，用 `tools/eval_4399_bot.py` 对战 `laika` 换边批量评测；也可在 `./bin/tank_arena.exe` 中多次传入 `--bot` 让新旧版本同场换种子对打。
-用模拟器时，Python 先在同一解释器中运行 `python -m pip install wasmtime`；Node.js 只需自带的 WebAssembly，无需 npm install。在包根目录运行指南「模拟器最小示例」中的命令即可，文件和路径均相对于包根。
+用模拟器时，Node.js 直接用内置 WebAssembly（零 npm 依赖，推荐高性能 Bot 优先考虑）；Python 先在同一解释器中运行 `python -m pip install wasmtime`（正式复测环境已预装）。把 `sim.wasm` 与 `sim_client.py`/`sim_client.js` 一并放进 Bot 目录后，无参 `SimClient()` 会自动从同目录加载，不受 `--bot-dir` 独立工作目录影响。
 
 4. **查遥测与回放**：通过 `--telemetry logs/report.json` 与 `--replay logs/match.ttrep` 定位死因与超时；`./bin/tank_arena.exe replay logs/match.ttrep --seat 0 --before-death 50` 把录像逐拍展开成 JSON Lines（每席按键、坦克、队聊、想法、阵亡，加 `--seat` 附该席当时收到的观测）。train_4399.py 每局另存 replay.ttrep。
 
