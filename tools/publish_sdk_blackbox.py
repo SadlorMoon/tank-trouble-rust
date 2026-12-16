@@ -588,7 +588,9 @@ sim.rules();
 let prevFire = false;
 
 function decide(obs) {
-  const me = obs.tanks.find(t => t.id === obs.my_id);
+  // Note: private self-only fields (live_bullets, my_frag, gatling, my_rc_missile, etc.) live in obs.me.
+  const myTank = obs.tanks.find(t => t.id === obs.my_id);
+  const me = myTank ? { ...myTank, ...(obs.me || {}) } : null;
   const out = {
     round: obs.round,
     tick: obs.tick,
@@ -626,6 +628,7 @@ function decide(obs) {
   out.forward = Math.abs(diff) < 0.7;
 
   // Example: use sim.trace_bullet to avoid immediate self-kill before firing a normal bullet.
+  // Note: trace_bullet models normal bullets (bounced by shields -> hit_shield); special weapons pierce shields.
   let safeShot = false;
   if (Math.abs(diff) < 0.18 && !prevFire) {
     const muzzle = 18;
