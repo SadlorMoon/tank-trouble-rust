@@ -9,7 +9,8 @@ use tank_arena::{
     parse_equipment, parse_weapon, run_arena, run_connect, ArenaConfig, BotSpec, ConnectConfig,
     ThinkingBudget, DEFAULT_BOT_TIMEOUT_MS, SDK_PROTOCOL_VERSION,
 };
-use tank_arena::ledger::{GameEnd, GameStart, Ledger, SeatEnd};
+use tank_arena::ledger::{now_ms, span_text, GameEnd, GameStart, Ledger, SeatEnd, Tier};
+use tank_arena::overview;
 use tank_core::{EquipmentKind, MazeOptions, WeaponKind};
 
 fn print_help() {
@@ -31,14 +32,15 @@ SUBCOMMANDS:
                               that seat was sent; --before-death N keeps only N frames before each death
   connect [CONNECT_OPTIONS]   Connect an SDK Bot to a live online tank_server room (SeatRole::BotBridge)
   progress <0-100> <NOTE>     Training package only: report your own progress estimate and one short
-                              line; it lands on 进度.html with the games and time the arena recorded.
-                              Without arguments prints the budget and the latest report
-  budget [--json]             Training package only: tier, games used and games left
+                              line; the person watching sees it with the games and time the arena
+                              recorded, and it goes into 进度记录.md. Without arguments prints the budget
+  budget [--json]             Training package only: tier, time used and left, games recorded
 
 TRAINING PACKAGE (budget.json beside bin/):
-  Every game any command starts is written to ledger/games.jsonl and charged before it starts.
-  Saver tier: at most max_games games in all, one game at a time (later ones wait).
-  Free tier: no limits, still recorded.
+  Every game any command starts is written to ledger/games.jsonl before it starts.
+  The clock starts at the first game, progress report or budget query in this package.
+  Saver tier: no new game once max_minutes have passed (a game already running plays to
+  its end); one game at a time (later ones wait). Free tier: no limits, still recorded.
 
 ARENA OPTIONS:
   --bot <SPEC>                Repeatable (2..=8): `laika` | `cmd:<COMMAND>`
@@ -153,6 +155,14 @@ enum CliCommand {
     },
     Budget {
         json_stdout: bool,
+    },
+    /// For the person watching; deliberately left out of `--help` (see `overview.rs`).
+    Overview {
+        roots: Vec<PathBuf>,
+        out: Option<PathBuf>,
+        all: bool,
+        watch: bool,
+        open: bool,
     },
 }
 
@@ -342,6 +352,26 @@ fn parse_args_from(raw_args: Vec<String>) -> Result<CliCommand, String> {
             }
         }
         return Ok(CliCommand::Budget { json_stdout });
+    }
+
+    if raw_args.first().map(String::as_str) == Some("overview") {
+        let (mut roots, mut out, mut all, mut watch, mut open) = (Vec::new(), None, false, false, false);
+        let mut args = raw_args.into_iter().skip(1);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--root" => roots.push(PathBuf::from(args.next().ok_or("--root needs a folder")?)),
+                "--out" => out = Some(PathBuf::from(args.next().ok_or("--out needs a file")?)),
+                "--all" => all = true,
+                "--watch" => watch = true,
+                "--open" => open = true,
+                other => {
+                    return Err(format!(
+                        "unknown argument `{other}` for `overview` (expected --root DIR, --out FILE, --all, --watch, --open)"
+                    ))
+                }
+            }
+        }
+        return Ok(CliCommand::Overview { roots, out, all, watch, open });
     }
 
     let mut args = raw_args.into_iter();
@@ -614,15 +644,79 @@ fn training_ledger() -> Ledger {
 
 fn print_status(ledger: &Ledger) {
     let s = ledger.status();
-    match (s.max_games, s.remaining_games) {
-        (Some(max), Some(left)) => println!(
-            "{}: {} / {max} games used, {left} left (one game at a time)",
-            s.tier.label(),
-            s.used_games
+    let label = s.tier.label();
+    match (s.max_minutes, s.remaining_ms) {
+        (Some(max), Some(0)) => println!(
+            "{label}: the {max}-minute limit is up ({} since the first use of the arena); no new games",
+            span_text(s.used_ms)
         ),
-        _ => println!("{}: {} games recorded, no limit", s.tier.label(), s.used_games),
+        (Some(max), Some(left)) => println!(
+            "{label}: {} used of {max} minutes, {} left (from the first use of the arena)",
+            span_text(s.used_ms),
+            span_text(left)
+        ),
+        _ => println!("{label}: {} since the first use of the arena, no time limit", span_text(s.used_ms)),
     }
-    println!("page: {}", ledger.page_path().display());
+    match (s.max_games, s.remaining_games) {
+        (Some(max), Some(left)) => println!("games: {} / {max} used, {left} left", s.used_games),
+        _ => println!("games: {} recorded", s.used_games),
+    }
+    if s.tier == Tier::Saver {
+        println!("one game at a time: a second arena waits for the running game");
+    }
+    println!("diary: {}", ledger.diary_path().display());
+}
+
+/// Opens the page in the default browser; the page reloads itself from then on.
+fn open_in_browser(path: &std::path::Path) {
+    let opener = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    // explorer exits with 1 even when it opened the file, so only a failure to start counts.
+    if let Err(err) = process::Command::new(opener).arg(path).status() {
+        eprintln!("没能打开浏览器（{err}），请自己双击 {}", path.display());
+    }
+}
+
+fn run_overview(roots: Vec<PathBuf>, out: Option<PathBuf>, all: bool, watch: bool, mut open: bool) {
+    let roots = if roots.is_empty() { overview::default_roots() } else { roots };
+    let out = match out {
+        Some(out) => out,
+        None => env::current_dir().unwrap_or_default().join(overview::OVERVIEW_FILE),
+    };
+    let places: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
+    println!("在这些文件夹下面找训练目录（最多往下三层）：{}", places.join("；"));
+    if watch {
+        println!("每 {} 秒更新一次；关掉这个窗口就停。", overview::REFRESH_SECS);
+    }
+    let mut shown = None;
+    loop {
+        match overview::write_overview(&roots, &out, all, now_ms()) {
+            Ok(n) if shown != Some(n) => {
+                println!("进度总览：{}（{n} 个训练）", out.display());
+                shown = Some(n);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                eprintln!("error: {err}");
+                if !watch {
+                    process::exit(1);
+                }
+            }
+        }
+        if open {
+            open_in_browser(&out);
+            open = false;
+        }
+        if !watch {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(overview::REFRESH_SECS));
+    }
 }
 
 fn game_start(config: &ArenaConfig) -> GameStart {
@@ -765,19 +859,23 @@ fn main() {
         }
         CliCommand::Progress { report } => {
             let ledger = training_ledger();
-            if let Some((percent, note)) = report {
-                if let Err(err) = ledger.record_progress(percent, &note) {
-                    eprintln!("error: {err}");
-                    process::exit(1);
-                }
-            } else if let Err(err) = ledger.write_page() {
+            let written = match report {
+                Some((percent, note)) => ledger.record_progress(percent, &note),
+                None => ledger.start_clock().and_then(|()| ledger.write_diary()),
+            };
+            if let Err(err) = written {
                 eprintln!("error: {err}");
                 process::exit(1);
             }
             print_status(&ledger);
         }
+        CliCommand::Overview { roots, out, all, watch, open } => run_overview(roots, out, all, watch, open),
         CliCommand::Budget { json_stdout } => {
             let ledger = training_ledger();
+            if let Err(err) = ledger.start_clock() {
+                eprintln!("error: {err}");
+                process::exit(1);
+            }
             if json_stdout {
                 println!("{}", serde_json::to_string(&ledger.status()).expect("status JSON"));
             } else {

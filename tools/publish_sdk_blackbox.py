@@ -2,7 +2,8 @@
 """Assemble a clean, zero-source-leakage Black-Box Bot SDK directory for the
 orphan `sdk-blackbox` branch (for external players and independent AI agents).
 Blind-test releases put two such directories on that one branch, 省钱档/
-(--tier saver) and 自由档/ (--tier free), with a short README at the root.
+(--tier saver) and 自由档/ (--tier free); --branch-root writes the short README
+and the 看进度.bat (one progress page for every run on the computer) beside them.
 
 Contents exported:
   - README.md + SHA256SUMS (exact package manifest)
@@ -62,19 +63,19 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
 
 包根的 `budget.json` 写着这个包是哪一档（没有这个文件就是普通开发包，不记账）。竞技场每开一局都看它，不管局是训练工具开的、你直接调 `tank_arena` 开的，还是你自己的脚本开的：
 
-- **省钱档** `{"tier":"saver","max_games":400}`：整个训练总共 400 局，一局开始就记账；用完后竞技场拒绝开新局（退出码 3）。同一时间只跑一局，多开的会排队。不准开子代理。
-- **自由档** `{"tier":"free"}`：不限局数、时间和并行，照样记账。
+- **省钱档** `{"tier":"saver","max_minutes":30}`：限时 30 分钟，从第一次用竞技场（开局、报进度或查 budget）算起；到点后竞技场拒绝开新局（退出码 3），已经开始的那一局会跑完。局数不限，照样记账。同一时间只跑一局，多开的会排队。不准开子代理。
+- **自由档** `{"tier":"free"}`：不限时间、局数和并行，照样记账。
 
 ~~~sh
-./bin/tank_arena.exe budget                     # 用了多少局、还剩多少
+./bin/tank_arena.exe budget                     # 已用多久、还剩多久、跑了多少局
 ./bin/tank_arena.exe progress 30 "经典稳定了，在调乱斗"   # 报进度：0～100 和一句话
 python tools/train_4399.py full --run runs/sample --source templates/python --cmd "python starter_bot.py"
 python tools/train_4399.py teams --run runs/sample --version v1 --lineup "me,me,me|laika,laika,laika"
 python tools/train_4399.py report --run runs/sample
 ~~~
 
-- 每报一次进度、每跑完一局，包根的 `进度.html`（给用户看，每 15 秒自己刷新）和 `进度记录.md`（同一份内容的文字版）都会重写。账本在 `ledger/`，不要改也不要删。
-- 一次 full 78 局：经典、乱斗各 14 局，相同道具、不同道具各 18 局（每次都是同一套九种），对冻结旧版 14 局。没有“最多几次完整评测”的限制，省钱档怎么分配 400 局由你定。
+- 你报的进度用户那边随时看得到；每报一次、每跑完一局，包根的 `进度记录.md` 都会重写。账本在 `ledger/`，不要改也不要删。
+- 一次 full 78 局：经典、乱斗各 14 局，相同道具、不同道具各 18 局（每次都是同一套九种），对冻结旧版 14 局。没有“最多几次完整评测”的限制。训练工具每个任务开跑前会打印还剩多少时间、按这个训练目录之前的速度这次约要多久；到点时跑到一半的任务会停下，已跑完的照样记。
 - teams 接受任意队形，练什么由你定；用户最后用没见过的种子复测，会考 2v2、3v3、4v4、2v2v2、2v2v2v2、混编，以及 4 人、8 人混战。
 - 交付：整个训练目录和所有版本源码、`训练经过.md`（固定六节）、包根的 `进度记录.md`。`thought` 和 `say` 都要做，用户会在回放里看。细节见 `docs/BOT_SDK_4399.md` 开头的“规则速查”和末尾的 T23 一节。
 
@@ -654,9 +655,52 @@ LINUX_PAYLOAD = (PAYLOAD - {"bin/tank_arena.exe"}) | {"bin/tank_arena"}
 # A training package also carries budget.json; the two tiers differ only in this file (T23).
 BUDGET = "budget.json"
 TIERS = {
-    "saver": '{"tier":"saver","max_games":400}\n',
+    "saver": '{"tier":"saver","max_minutes":30}\n',
     "free": '{"tier":"free"}\n',
 }
+
+# Beside the two tier folders on the branch (user-facing; never inside a package the AI gets).
+BRANCH_README = """# 坦克动荡 Bot SDK（黑盒包，Windows x64）
+
+这里有两个文件夹，是同一份 SDK，只差各自根目录里的 `budget.json`：
+
+- `省钱档/`：限时 30 分钟，从 AI 第一次用竞技场算起，到点后不能再开新局（正在跑的那一局会跑完）；局数不限，一次只跑一局，不准开子代理。用来横向比较模型。
+- `自由档/`：时间、局数、子代理都不限，竞技场只记账。
+
+怎么用：
+
+1. 把其中**一个**文件夹整个拷到一个全新的空目录。这个目录放在用户文件夹下面（例如 `C:\\Users\\你的名字\\blind06-codex`），看进度的页面才找得到。
+2. 开一个全新的 AI 对话，把对应那一份提示词（主仓库 `docs/ROADMAP.md` 附录 A）整段发过去。不要把另一个文件夹、历史 Bot 或复测种子给 AI。
+3. 看进度：双击这里的 `看进度.bat`。它打开一个页面，这台电脑上所有在跑的训练都在这一页里，开几个就排几格，每 10 秒自己刷新。黑窗口开着就一直更新，关掉就停；不开它也不影响训练。
+4. 交上来以后在主仓库里跑一键复测：`python tools/retest_4399.py --bot <交上来的 bot 文件夹>`。
+
+每个文件夹里的 `SHA256SUMS` 可以核对文件有没有被改过。
+"""
+
+# ASCII only, CRLF: cmd reads a batch file in the console code page.
+PROGRESS_BAT = "\r\n".join([
+    "@echo off",
+    "rem One page for every training run on this computer. Keep this window open to keep it updating.",
+    'cd /d "%~dp0"',
+    'set "ARENA="',
+    'for /d %%D in (*) do if exist "%%D\\bin\\tank_arena.exe" set "ARENA=%%D\\bin\\tank_arena.exe"',
+    "if not defined ARENA (",
+    "  echo tank_arena.exe not found in the folders next to this file.",
+    "  pause",
+    "  exit /b 1",
+    ")",
+    '"%ARENA%" overview --watch --open',
+    "pause",
+    "",
+])
+BRANCH_FILES = {"README.md": BRANCH_README, "看进度.bat": PROGRESS_BAT}
+
+
+def write_branch_root(directory: Path) -> None:
+    """The branch root's own files; the tier folders are assembled separately."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, text in BRANCH_FILES.items():
+        (directory / name).write_bytes(text.encode("ascii" if name.endswith(".bat") else "utf-8"))
 
 
 def package_payload(directory: Path) -> frozenset[str]:
@@ -892,8 +936,14 @@ def main() -> int:
     parser.add_argument("--target", help="Optional x86_64 cargo triple for --build (use --rules-arena for cross builds)")
     parser.add_argument("--arena", type=Path, help="Exact release binary to ship")
     parser.add_argument("--rules-arena", type=Path, help="Cross packaging only: host release binary built from the same source to export rules")
-    parser.add_argument("--tier", choices=tuple(TIERS), help="Training package: add budget.json (saver = 400 games, one at a time; free = no limits)")
+    parser.add_argument("--tier", choices=tuple(TIERS), help="Training package: add budget.json (saver = 30 minutes, one game at a time; free = no limits)")
+    parser.add_argument("--branch-root", action="store_true",
+                        help="Only write the branch root's README.md and 看进度.bat into --out")
     args = parser.parse_args()
+    if args.branch_root:
+        write_branch_root(args.out)
+        print(f"Branch root files written: {args.out} ({', '.join(BRANCH_FILES)})")
+        return 0
     try:
         if args.build and (args.arena or args.verify) or args.target and not args.build:
             raise ValueError("choose either --build [--target], --arena, or --verify")

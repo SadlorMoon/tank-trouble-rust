@@ -53,6 +53,11 @@ class TrainingTests(unittest.TestCase):
         (self.src/"requirements.txt").write_text("example==1")
         self.obj = t.snapshot(self.run, self.src, "python bot.py")
 
+    def fresh_state(self, binary):
+        """A new saver ledger whose objects live in self.run (where the snapshot is)."""
+        (self.run/"fresh").mkdir()
+        return t.init(self.run/"fresh", "saver", binary)
+
     def test_freeze_separates_commands_versions_and_dependencies(self):
         (self.src/"bot.py").write_text("print('B')")
         changed = t.snapshot(self.run, self.src, "python bot.py")
@@ -115,6 +120,85 @@ class TrainingTests(unittest.TestCase):
                 t.start(d, state, "full", None, self.obj, t.DEFAULT_SEED, "classic", binary=self.binary)
             job = t.start(d, state, "coverage", "v0", None, t.DEFAULT_SEED, "classic", binary=self.binary)
         self.assertEqual(len(job["cases"]), 36)
+
+    def test_saver_time_limit_is_checked_before_a_job_and_the_pace_is_shown(self):
+        d = self.run/"timed"
+        d.mkdir()
+        state = t.init(d, "saver", self.binary)
+        state["versions"]["v0"] = self.obj
+        up = {"tier": "saver", "max_minutes": 30, "used_ms": 1_900_000, "remaining_ms": 0,
+              "used_games": 120, "max_games": None, "remaining_games": None}
+        with patch.object(t, "package_budget", return_value=up):
+            with self.assertRaisesRegex(ValueError, "限时 30 分钟已到"):
+                t.start(d, state, "coverage", "v0", None, t.DEFAULT_SEED, "classic", binary=self.binary)
+        self.assertEqual(state["jobs"], [], "nothing is charged once the time is up")
+        # Five minutes left; earlier jobs here took 4 s a game, so 36 games may not fit.
+        state["jobs"].append({"actual_launches": 10, "seconds": 40.0})
+        left = dict(up, used_ms=1_500_000, remaining_ms=300_000)
+        out = io.StringIO()
+        with patch.object(t, "package_budget", return_value=left), contextlib.redirect_stdout(out):
+            t.start(d, state, "coverage", "v0", None, t.DEFAULT_SEED, "classic", binary=self.binary)
+        self.assertIn("省钱档还剩 5 分 00 秒；这次 36 局，按这个训练目录之前平均每局 4.0 秒算约 2 分 24 秒", out.getvalue())
+        self.assertNotIn("停在半路", out.getvalue())
+        state["active"] = None
+        state["jobs"][0]["seconds"] = 400.0
+        out = io.StringIO()
+        with patch.object(t, "package_budget", return_value=left), contextlib.redirect_stdout(out):
+            t.start(d, state, "coverage", "v0", None, t.DEFAULT_SEED, "classic", binary=self.binary)
+        self.assertIn("停在半路", out.getvalue())
+
+    def test_a_job_stops_cleanly_when_the_arena_refuses_new_games(self):
+        state = self.fresh_state(self.binary)
+        state["versions"]["v0"] = self.obj
+        job = t.start(self.run, state, "full", None, self.obj, 10, "classic")
+        calls = []
+        def run(directory, job, case, binary, attempt):
+            calls.append(case)
+            if len(calls) == 5:
+                return dict(status="error", result=None, seconds=0.0, startup_ms=None, exit=3,
+                            refused="省钱档限时 30 分钟……不能再开新局", faults=[{"error": "arena refused a new game"}])
+            return sample(case)
+        err = io.StringIO()
+        with patch.object(t, "run_case", side_effect=run), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            self.assertFalse(t.execute(self.run, state, self.binary))
+        self.assertEqual(len(calls), 5, "no game is tried after the refusal")
+        summary = t.load(self.run/job["id"]/"summary.json")
+        self.assertEqual((summary["not_run"], summary["actual_launches"]), (74, 4))
+        self.assertEqual(summary["groups"]["1"]["scheduled"], 14)
+        self.assertEqual(summary["groups"]["4"]["valid"], 0)
+        self.assertIsNone(state["active"], "the job is closed, not left to resume")
+        self.assertEqual(state["versions"]["v1"], self.obj, "the frozen candidate stays")
+        self.assertIn("没跑的局: 74", (self.run/job["id"]/"table.txt").read_text(encoding="utf-8"))
+        self.assertIn("跑完 4 / 78 局就停了", err.getvalue())
+
+    @unittest.skipIf(os.name == "nt", "fixture arena is a shell script")
+    def test_the_refusal_message_is_kept_from_the_arena(self):
+        arena = Path(self.tmp.name)/"refusing_arena"
+        arena.write_text("#!/bin/sh\necho 'saver tier: the 30-minute limit is up' >&2\nexit 3\n")
+        arena.chmod(0o755)
+        state = self.fresh_state(arena)
+        state["versions"]["v0"] = self.obj
+        job = t.start(self.run, state, "debug", "v0", None, 5, "classic")
+        row = t.run_case(self.run, job, job["cases"][0], arena, self.run/"probe"/"try-001")
+        self.assertEqual(row["exit"], 3)
+        self.assertEqual(row["refused"], "saver tier: the 30-minute limit is up")
+
+    def test_best_still_records_the_pick_after_the_time_is_up(self):
+        state = self.fresh_state(self.binary)
+        state["versions"]["v0"] = self.obj
+        state["versions"]["v1"] = self.obj
+        t.save(self.run/"training.json", state)
+        up = {"tier": "saver", "max_minutes": 30, "used_ms": 1_900_000, "remaining_ms": 0,
+              "used_games": 120, "max_games": None, "remaining_games": None}
+        out = io.StringIO()
+        with patch.object(t, "package_budget", return_value=up), contextlib.redirect_stdout(out):
+            code = t.main(["best", "--run", str(self.run), "--version", "v1", "--arena", str(self.binary)])
+        self.assertEqual(code, 0, out.getvalue())
+        state = t.load(self.run/"training.json")
+        self.assertEqual((state["best"], state["best_unmeasured"], state["jobs"]), ("v1", "v1", []))
+        self.assertIn("已记下 best = v1", out.getvalue())
+        self.assertIn("限时 30 分钟，还剩 0 分 00 秒", out.getvalue())
 
     def test_team_lineups_rotate_seats_and_score_the_whole_team(self):
         with self.assertRaises(ValueError):

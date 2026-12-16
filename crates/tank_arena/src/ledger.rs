@@ -4,12 +4,14 @@
 //! package. There the arena itself writes every game it plays into
 //! `ledger/games.jsonl`, whoever started it, so a budget cannot be dodged by
 //! calling the arena directly. In the saver tier the arena also refuses games
-//! beyond the budget and runs one game at a time, queueing the rest.
+//! once the time (or game) budget is spent and runs one game at a time,
+//! queueing the rest. The clock starts at the first use of the arena: a game,
+//! a progress report or a budget query.
 //!
 //! `tank_arena progress` lets the bot-writing AI report its own estimate, and
-//! every game or report rewrites `进度.html` for the person watching. The page
-//! states only what the ledger holds; it gives the AI nothing it does not
-//! already have.
+//! every game or report rewrites `进度记录.md`. The person watching reads all
+//! training folders at once on the page `tank_arena overview` writes
+//! (`overview.rs`); it states only what the ledgers hold.
 
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -23,16 +25,17 @@ pub const GAMES_FILE: &str = "games.jsonl";
 pub const PROGRESS_FILE: &str = "progress.jsonl";
 /// Written by the training tool after each evaluation job.
 pub const EVALS_FILE: &str = "evals.jsonl";
+/// When the clock started: written once, at the first use of the arena.
+pub const CLOCK_FILE: &str = "clock.json";
 const LOCK_FILE: &str = "arena.lock";
-pub const PAGE_FILE: &str = "进度.html";
-/// The same reports as a plain diary, for the hand-in.
+/// The reports, games and evaluations as a plain diary, for the hand-in.
 pub const DIARY_FILE: &str = "进度记录.md";
 const MAX_NOTE_CHARS: usize = 120;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Tier {
-    /// A fixed number of games, one at a time, no sub-agents.
+    /// A time limit (or a fixed number of games), one game at a time, no sub-agents.
     Saver,
     /// No limits; the ledger only records.
     Free,
@@ -54,6 +57,9 @@ pub struct Budget {
     /// Games (rounds) allowed in the saver tier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_games: Option<u64>,
+    /// Minutes allowed in the saver tier, from the first use of the arena.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_minutes: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +70,13 @@ pub struct Status {
     pub remaining_games: Option<u64>,
     pub games_started: u64,
     pub games_unfinished: u64,
+    /// The saver tier's time limit.
+    pub max_minutes: Option<u64>,
+    /// When the clock started; `None` before the first use of the arena.
+    pub started_ms: Option<u64>,
+    pub used_ms: u64,
+    /// Time left under the limit; 0 once it is up.
+    pub remaining_ms: Option<u64>,
 }
 
 /// What the arena knows about a game before it starts.
@@ -120,7 +133,7 @@ impl GameTicket {
     }
 }
 
-fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -186,10 +199,21 @@ impl Ledger {
         };
         let budget: Budget = serde_json::from_str(&text)
             .map_err(|e| format!("`{}` is not a valid budget file: {e}", path.display()))?;
-        if budget.tier == Tier::Saver && budget.max_games.is_none_or(|n| n == 0) {
-            return Err(format!("`{}`: the saver tier needs max_games ≥ 1", path.display()));
+        if budget.tier == Tier::Saver
+            && budget.max_games.is_none_or(|n| n == 0)
+            && budget.max_minutes.is_none_or(|n| n == 0)
+        {
+            return Err(format!(
+                "`{}`: the saver tier needs max_minutes ≥ 1 or max_games ≥ 1",
+                path.display()
+            ));
         }
         Ok(Some(Self { root: root.to_path_buf(), budget }))
+    }
+
+    /// The package folder this ledger belongs to.
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     pub fn budget(&self) -> &Budget {
@@ -200,20 +224,83 @@ impl Ledger {
         self.root.join(LEDGER_DIR)
     }
 
-    pub fn page_path(&self) -> PathBuf {
-        self.root.join(PAGE_FILE)
+    pub fn diary_path(&self) -> PathBuf {
+        self.root.join(DIARY_FILE)
+    }
+
+    pub fn games(&self) -> Vec<serde_json::Value> {
+        read_lines(&self.dir().join(GAMES_FILE))
+    }
+
+    pub fn reports(&self) -> Vec<serde_json::Value> {
+        read_lines(&self.dir().join(PROGRESS_FILE))
+    }
+
+    pub fn evals(&self) -> Vec<serde_json::Value> {
+        read_lines(&self.dir().join(EVALS_FILE))
+    }
+
+    fn clock_ms(&self) -> Option<u64> {
+        let text = fs::read_to_string(self.dir().join(CLOCK_FILE)).ok()?;
+        serde_json::from_str::<serde_json::Value>(&text).ok()?["started_unix_ms"].as_u64()
+    }
+
+    /// When the clock started: the clock file, or the earliest record if that is older
+    /// (a deleted clock file does not restart the clock).
+    pub fn started_ms(&self) -> Option<u64> {
+        let first = |v: Vec<serde_json::Value>| v.iter().filter_map(|x| x["unix_ms"].as_u64()).min();
+        [self.clock_ms(), first(self.games()), first(self.reports()), first(self.evals())]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// The latest thing written to the ledger.
+    pub fn last_activity_ms(&self) -> Option<u64> {
+        let last = |v: Vec<serde_json::Value>| v.iter().filter_map(|x| x["unix_ms"].as_u64()).max();
+        [self.clock_ms(), last(self.games()), last(self.reports()), last(self.evals())]
+            .into_iter()
+            .flatten()
+            .max()
+    }
+
+    /// Starts the clock if it has not started yet. Called by every use of the arena
+    /// that touches the ledger; reading the ledger from outside never starts it.
+    pub fn start_clock(&self) -> Result<(), String> {
+        if self.clock_ms().is_some() {
+            return Ok(());
+        }
+        let dir = self.dir();
+        fs::create_dir_all(&dir).map_err(|e| format!("cannot create `{}`: {e}", dir.display()))?;
+        let path = dir.join(CLOCK_FILE);
+        let started = self.started_ms().unwrap_or_else(now_ms);
+        let text = format!("{{\"started_unix_ms\":{started}}}\n");
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => file
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("cannot write `{}`: {e}", path.display())),
+            // Another arena started it a moment ago.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(format!("cannot create `{}`: {e}", path.display())),
+        }
     }
 
     pub fn status(&self) -> Status {
-        let lines = read_lines(&self.dir().join(GAMES_FILE));
+        self.status_at(now_ms())
+    }
+
+    pub fn status_at(&self, now: u64) -> Status {
+        let lines = self.games();
         let starts: Vec<&serde_json::Value> =
             lines.iter().filter(|v| v["event"] == "start").collect();
         let used: u64 = starts.iter().map(|v| v["rounds"].as_u64().unwrap_or(1)).sum();
         let ended = lines.iter().filter(|v| v["event"] == "end").count() as u64;
-        let max = match self.budget.tier {
-            Tier::Saver => self.budget.max_games,
-            Tier::Free => None,
+        let (max, minutes) = match self.budget.tier {
+            Tier::Saver => (self.budget.max_games, self.budget.max_minutes),
+            Tier::Free => (None, None),
         };
+        let started_ms = self.started_ms();
+        let used_ms = started_ms.map_or(0, |s| now.saturating_sub(s));
         Status {
             tier: self.budget.tier,
             max_games: max,
@@ -221,6 +308,10 @@ impl Ledger {
             remaining_games: max.map(|m| m.saturating_sub(used)),
             games_started: starts.len() as u64,
             games_unfinished: (starts.len() as u64).saturating_sub(ended),
+            max_minutes: minutes,
+            started_ms,
+            used_ms,
+            remaining_ms: minutes.map(|m| (m * 60_000).saturating_sub(used_ms)),
         }
     }
 
@@ -250,14 +341,24 @@ impl Ledger {
 
     /// Charges a game before anything starts, so a killed run still counts.
     /// In the saver tier this waits for any running game, then refuses a game
-    /// that would go over the budget.
+    /// once the time is up or when it would go over the game budget. A game that
+    /// started in time plays to its end.
     pub fn begin_game(&self, start: &GameStart) -> Result<GameTicket, String> {
         self.begin(start, true)
     }
 
     fn begin(&self, start: &GameStart, wait: bool) -> Result<GameTicket, String> {
         let lock = self.lock(wait)?;
+        self.start_clock()?;
         let status = self.status();
+        if let (Some(max), Some(0)) = (status.max_minutes, status.remaining_ms) {
+            return Err(format!(
+                "省钱档限时 {max} 分钟，从第一次用竞技场算起已过 {}，不能再开新局。\
+                 请从已经冻结的版本里选一版交卷。\
+                 (saver tier: the {max}-minute limit is up; no new games)",
+                span_text(status.used_ms)
+            ));
+        }
         if let (Some(max), Some(left)) = (status.max_games, status.remaining_games) {
             if start.rounds > left {
                 return Err(format!(
@@ -279,7 +380,7 @@ impl Ledger {
         Ok(GameTicket { id, started_ms, _lock: lock })
     }
 
-    /// Records how the game ended and refreshes the progress page.
+    /// Records how the game ended and refreshes the diary.
     pub fn finish_game(&self, ticket: GameTicket, end: &GameEnd) -> Result<(), String> {
         let ended_ms = now_ms();
         let mut value = serde_json::to_value(end).map_err(|e| e.to_string())?;
@@ -290,7 +391,7 @@ impl Ledger {
         obj.insert("wall_ms".into(), ended_ms.saturating_sub(ticket.started_ms).into());
         append_line(&self.dir().join(GAMES_FILE), &value)?;
         drop(ticket);
-        self.write_page()
+        self.write_diary()
     }
 
     /// The AI's own estimate: 0–100 and one short line.
@@ -303,24 +404,23 @@ impl Ledger {
             .map(|c| if c.is_control() { ' ' } else { c })
             .take(MAX_NOTE_CHARS)
             .collect();
+        self.start_clock()?;
         let value = serde_json::json!({
             "unix_ms": now_ms(),
             "percent": percent,
             "note": note.trim(),
         });
         append_line(&self.dir().join(PROGRESS_FILE), &value)?;
-        self.write_page()
+        self.write_diary()
     }
 
-    /// Rewrites `进度.html` and `进度记录.md` in the package root.
-    pub fn write_page(&self) -> Result<(), String> {
-        let now = now_ms();
-        write_atomic(&self.page_path(), &render_page(self, now))?;
-        write_atomic(&self.root.join(DIARY_FILE), &render_diary(self, now))
+    /// Rewrites `进度记录.md` in the package root.
+    pub fn write_diary(&self) -> Result<(), String> {
+        write_atomic(&self.diary_path(), &render_diary(self, now_ms()))
     }
 }
 
-fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("page");
     let tmp = path.with_file_name(format!(".{name}.writing"));
     fs::write(&tmp, text)
@@ -351,29 +451,25 @@ fn one_line(s: &str) -> String {
 }
 
 fn render_diary(ledger: &Ledger, now: u64) -> String {
-    let dir = ledger.dir();
-    let games = read_lines(&dir.join(GAMES_FILE));
-    let reports = read_lines(&dir.join(PROGRESS_FILE));
-    let evals = read_lines(&dir.join(EVALS_FILE));
-    let status = ledger.status();
-    let first = |v: &[serde_json::Value]| v.iter().filter_map(|x| x["unix_ms"].as_u64()).min();
-    let start = [first(&games), first(&reports), first(&evals)]
-        .into_iter()
-        .flatten()
-        .min()
-        .unwrap_or(now);
+    let reports = ledger.reports();
+    let evals = ledger.evals();
+    let status = ledger.status_at(now);
+    let start = status.started_ms.unwrap_or(now);
     let mut d = String::from(
-        "# 进度记录\n\n由竞技场自动生成，和 `进度.html` 同一份数据。时间按“开始后”算，开始 = 第一局或第一次报进度。\n\n",
+        "# 进度记录\n\n由竞技场自动生成。时间按“开始后”算，开始 = 第一次用竞技场（开局、报进度或查 budget）。\n\n",
     );
     d.push_str(&format!(
         "- 档位：{}\n- 开始：{}\n- 到这份记录更新时：{}\n",
         status.tier.label(),
         utc_text(start),
-        span_text(now.saturating_sub(start))
+        span_text(status.used_ms)
     ));
+    if let (Some(max), Some(left)) = (status.max_minutes, status.remaining_ms) {
+        d.push_str(&format!("- 限时：{max} 分钟，还剩 {}\n", span_text(left)));
+    }
     match status.max_games {
         Some(max) => d.push_str(&format!("- 局数：已用 {} / {max} 局\n", status.used_games)),
-        None => d.push_str(&format!("- 局数：已跑 {} 局（不限）\n", status.used_games)),
+        None => d.push_str(&format!("- 局数：已跑 {} 局\n", status.used_games)),
     }
     let full = evals.iter().filter(|v| v["kind"] == "full").count();
     d.push_str(&format!("- 完整评测：{full} 次\n\n## AI 报的进度\n\n"));
@@ -407,7 +503,7 @@ fn render_diary(ledger: &Ledger, now: u64) -> String {
     d
 }
 
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -433,143 +529,15 @@ pub fn span_text(ms: u64) -> String {
     }
 }
 
-/// Minutes still to go if the work keeps the pace of the latest report.
+/// Minutes still to go if the work keeps the pace of the latest report
+/// (from 5 % on, and from a report at least a minute after the start).
 pub fn eta_ms(start_ms: u64, report_ms: u64, percent: u8, now: u64) -> Option<i64> {
-    if !(5..100).contains(&percent) || report_ms < start_ms {
+    if !(5..100).contains(&percent) || report_ms < start_ms + 60_000 {
         return None;
     }
     let spent = (report_ms - start_ms) as f64;
     let total = spent * 100.0 / f64::from(percent);
     Some((total - now.saturating_sub(start_ms) as f64).round() as i64)
-}
-
-fn render_page(ledger: &Ledger, now: u64) -> String {
-    let dir = ledger.dir();
-    let games = read_lines(&dir.join(GAMES_FILE));
-    let reports = read_lines(&dir.join(PROGRESS_FILE));
-    let evals = read_lines(&dir.join(EVALS_FILE));
-    let status = ledger.status();
-    let first = |v: &[serde_json::Value]| v.iter().filter_map(|x| x["unix_ms"].as_u64()).min();
-    let start = [first(&games), first(&reports), first(&evals)]
-        .into_iter()
-        .flatten()
-        .min()
-        .unwrap_or(now);
-    let last_game = games.iter().filter_map(|v| v["unix_ms"].as_u64()).max();
-    let latest = reports.last();
-    let pct = latest.and_then(|v| v["percent"].as_u64()).unwrap_or(0).min(100) as u8;
-    let note = latest.and_then(|v| v["note"].as_str()).unwrap_or("");
-    let report_ms = latest.and_then(|v| v["unix_ms"].as_u64()).unwrap_or(start);
-    let full_count = evals.iter().filter(|v| v["kind"] == "full").count();
-    let last_eval = evals
-        .iter()
-        .rev()
-        .find(|v| !matches!(v["kind"].as_str(), Some("check" | "debug")));
-
-    let mut h = String::new();
-    h.push_str("<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">");
-    h.push_str("<meta http-equiv=\"refresh\" content=\"15\">");
-    h.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
-    h.push_str(&format!("<title>训练进度 {pct}%</title>"));
-    h.push_str(
-        "<style>body{font-family:system-ui,-apple-system,\"Segoe UI\",\"PingFang SC\",\"Microsoft YaHei\",sans-serif;\
-max-width:760px;margin:28px auto;padding:0 16px;color:#1f2733;background:#fff}\
-h1{font-size:22px;margin:0}h2{font-size:17px;margin:28px 0 8px}\
-.muted{color:#6b7685;font-size:14px}.big{font-size:44px;font-weight:700;margin-top:14px}\
-.note{font-size:18px;margin:2px 0 10px}\
-.bar{height:14px;background:#eef1f5;border-radius:7px;overflow:hidden;margin:6px 0 2px}\
-.bar>div{height:100%;background:#4c769c}.bar.games>div{background:#9aa6b5}\
-table{border-collapse:collapse;width:100%;font-size:15px}\
-th,td{border-bottom:1px solid #e6e9ee;padding:7px 4px;text-align:left;vertical-align:top}\
-th{font-weight:600;color:#4a5563;white-space:nowrap;width:9em}\
-.log th:nth-child(2),.log td:nth-child(2){width:4em}pre{background:#f7f8fa;padding:10px;overflow:auto;font-size:13px;line-height:1.45}</style></head><body>",
-    );
-    h.push_str(&format!(
-        "<h1>训练进度</h1><div class=\"muted\">{} · 每 15 秒自动刷新 · 这页更新于开始后 <span id=\"written\">{}</span></div>",
-        status.tier.label(),
-        span_text(now.saturating_sub(start))
-    ));
-    if latest.is_some() {
-        h.push_str(&format!(
-            "<div class=\"big\">{pct}%</div><div class=\"note\">{}</div>\
-<div class=\"bar\"><div style=\"width:{pct}%\"></div></div><div class=\"muted\">这个百分比是 AI 自己估的</div>",
-            escape(note)
-        ));
-    } else {
-        h.push_str("<div class=\"big\">—</div><div class=\"note\">AI 还没有报进度</div>");
-    }
-    h.push_str("<h2>实际数字（竞技场记的）</h2><table>");
-    h.push_str(&format!(
-        "<tr><th>已经做了</th><td id=\"elapsed\">{}（截至这页更新时）</td></tr>",
-        span_text(now.saturating_sub(start))
-    ));
-    let eta = match eta_ms(start, report_ms, pct, now) {
-        _ if pct >= 100 => "AI 报已完成".to_string(),
-        Some(ms) if ms > 0 => format!("约 {}（按 AI 最近一次报的进度推算）", span_text(ms as u64)),
-        Some(_) => "已超过按进度推算的时间".to_string(),
-        None => "进度到 5% 以后才估".to_string(),
-    };
-    h.push_str(&format!("<tr><th>估计还要</th><td id=\"eta\">{}</td></tr>", escape(&eta)));
-    match (status.max_games, status.remaining_games) {
-        (Some(max), Some(left)) => {
-            let used_pct = (status.used_games.min(max) * 100 / max.max(1)) as u32;
-            h.push_str(&format!(
-                "<tr><th>已用局数</th><td>{} / {max} 局（还剩 {left} 局）\
-<div class=\"bar games\"><div style=\"width:{used_pct}%\"></div></div></td></tr>",
-                status.used_games
-            ));
-        }
-        _ => h.push_str(&format!("<tr><th>已跑局数</th><td>{} 局（不限）</td></tr>", status.used_games)),
-    }
-    h.push_str(&format!("<tr><th>完整评测</th><td>{full_count} 次</td></tr>"));
-    if let Some(t) = last_game {
-        h.push_str(&format!(
-            "<tr><th>最近一局</th><td>开始后 {}</td></tr>",
-            span_text(t.saturating_sub(start))
-        ));
-    }
-    if status.games_unfinished > 0 {
-        h.push_str(&format!(
-            "<tr><th>没跑完的局</th><td>{} 局（正在跑，或被中途打断）</td></tr>",
-            status.games_unfinished
-        ));
-    }
-    h.push_str("</table>");
-    if let Some(e) = last_eval {
-        h.push_str(&format!(
-            "<h2>最近一次评测（{} {}）</h2><pre>{}</pre>",
-            escape(e["job"].as_str().unwrap_or("")),
-            escape(e["version"].as_str().unwrap_or("")),
-            escape(e["table"].as_str().unwrap_or(""))
-        ));
-    }
-    if !reports.is_empty() {
-        h.push_str("<h2>进度报告</h2><table class=\"log\"><tr><th>时间</th><th>进度</th><th>说明</th></tr>");
-        for r in reports.iter().rev() {
-            let at = r["unix_ms"].as_u64().unwrap_or(start);
-            h.push_str(&format!(
-                "<tr><td class=\"clock\" data-ms=\"{at}\">开始后 {}</td><td>{}%</td><td>{}</td></tr>",
-                span_text(at.saturating_sub(start)),
-                r["percent"].as_u64().unwrap_or(0),
-                escape(r["note"].as_str().unwrap_or(""))
-            ));
-        }
-        h.push_str("</table>");
-    }
-    // Live elapsed time and estimate between refreshes; the text above stands without it.
-    h.push_str(&format!(
-        "<script>(function(){{var s={start},r={report_ms},p={pct},w={now};\
-function t(ms){{ms=Math.max(0,ms);var x=Math.floor(ms/1000),hh=Math.floor(x/3600),m=Math.floor(x/60)%60,c=x%60;\
-return hh>0?hh+' 小时 '+(m<10?'0':'')+m+' 分':m+' 分 '+(c<10?'0':'')+c+' 秒';}}\
-var n=Date.now(),e=document.getElementById('elapsed'),a=document.getElementById('eta');\
-e.textContent=t(n-s)+(n-w>60000?'（这页 '+t(n-w)+' 前更新，可能没在跑了）':'');\
-if(p>=5&&p<100&&r>=s){{var left=(r-s)*100/p-(n-s);\
-a.textContent=left>0?'约 '+t(left)+'（按 AI 最近一次报的进度推算）':'已超过按进度推算的时间';}}\
-var c=document.querySelectorAll('.clock');for(var i=0;i<c.length;i++){{var d=new Date(+c[i].getAttribute('data-ms'));\
-c[i].textContent=d.toLocaleTimeString()+'（开始后 '+t(d-s)+'）';}}}})();</script>",
-    ));
-    h.push_str("</body></html>\n");
-    h
 }
 
 #[cfg(test)]
@@ -592,7 +560,11 @@ mod tests {
         let root = temp_root("none");
         assert!(Ledger::open(&root).unwrap().is_none());
         fs::write(root.join(BUDGET_FILE), r#"{"tier":"saver"}"#).unwrap();
-        assert!(Ledger::open(&root).is_err(), "saver needs a game count");
+        assert!(Ledger::open(&root).is_err(), "saver needs a time or game limit");
+        fs::write(root.join(BUDGET_FILE), r#"{"tier":"saver","max_minutes":0}"#).unwrap();
+        assert!(Ledger::open(&root).is_err());
+        fs::write(root.join(BUDGET_FILE), r#"{"tier":"saver","max_minutes":30}"#).unwrap();
+        assert!(Ledger::open(&root).unwrap().is_some());
         fs::write(root.join(BUDGET_FILE), r#"{"tier":"cheap","max_games":4}"#).unwrap();
         assert!(Ledger::open(&root).is_err());
         let _ = fs::remove_dir_all(&root);
@@ -630,8 +602,51 @@ mod tests {
         ledger.finish_game(t, &GameEnd::default()).unwrap();
         let s = ledger.status();
         assert_eq!((s.used_games, s.remaining_games, s.games_unfinished), (5, Some(0), 0));
+        assert_eq!((s.max_minutes, s.remaining_ms), (None, None), "no time limit unless asked");
         assert!(ledger.begin_game(&start(1)).is_err());
-        assert!(ledger.page_path().exists());
+        assert!(ledger.diary_path().exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_saver_clock_starts_at_first_use_and_stops_new_games_when_time_is_up() {
+        let root = temp_root("clock");
+        fs::write(root.join(BUDGET_FILE), r#"{"tier":"saver","max_minutes":30}"#).unwrap();
+        let ledger = Ledger::open(&root).unwrap().unwrap();
+        // Reading does not start the clock; the first use does.
+        let s = ledger.status();
+        assert_eq!((s.started_ms, s.used_ms, s.remaining_ms), (None, 0, Some(30 * 60_000)));
+        ledger.start_clock().unwrap();
+        let started = ledger.status().started_ms.unwrap();
+        ledger.start_clock().unwrap();
+        assert_eq!(ledger.status().started_ms, Some(started), "it starts once");
+        let s = ledger.status_at(started + 12 * 60_000);
+        assert_eq!((s.used_ms, s.remaining_ms), (12 * 60_000, Some(18 * 60_000)));
+        // Games are not limited, only recorded.
+        let t = ledger.begin_game(&start(500)).unwrap();
+        ledger.finish_game(t, &GameEnd::default()).unwrap();
+        assert_eq!((ledger.status().used_games, ledger.status().remaining_games), (500, None));
+
+        // 31 minutes ago: a game that had started plays on, no new one starts.
+        let old = started - 31 * 60_000;
+        fs::write(root.join(LEDGER_DIR).join(CLOCK_FILE), format!("{{\"started_unix_ms\":{old}}}")).unwrap();
+        assert_eq!(ledger.status().remaining_ms, Some(0));
+        let err = ledger.begin_game(&start(1)).err().unwrap();
+        assert!(err.contains("省钱档限时 30 分钟") && err.contains("交卷"), "{err}");
+        assert!(err.contains("limit is up"), "{err}");
+        // Deleting the clock file does not give the time back: the records are older.
+        let reports_file = root.join(LEDGER_DIR).join(PROGRESS_FILE);
+        fs::write(&reports_file, format!("{{\"unix_ms\":{old},\"percent\":0,\"note\":\"go\"}}\n")).unwrap();
+        fs::remove_file(root.join(LEDGER_DIR).join(CLOCK_FILE)).unwrap();
+        assert!(ledger.begin_game(&start(1)).is_err());
+        let diary = fs::read_to_string(ledger.diary_path()).unwrap();
+        assert!(diary.contains("- 限时：30 分钟"), "{diary}");
+
+        // The free tier has no limit.
+        fs::write(root.join(BUDGET_FILE), r#"{"tier":"free"}"#).unwrap();
+        let free = Ledger::open(&root).unwrap().unwrap();
+        assert_eq!(free.status().remaining_ms, None);
+        drop(free.begin_game(&start(1)).unwrap());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -658,19 +673,20 @@ mod tests {
     }
 
     #[test]
-    fn progress_reports_land_on_the_page_escaped() {
+    fn progress_reports_land_in_the_diary_on_one_line() {
         let root = temp_root("page");
-        fs::write(root.join(BUDGET_FILE), r#"{"tier":"saver","max_games":400}"#).unwrap();
+        fs::write(root.join(BUDGET_FILE), r#"{"tier":"saver","max_minutes":30}"#).unwrap();
         let ledger = Ledger::open(&root).unwrap().unwrap();
         assert!(ledger.record_progress(101, "x").is_err());
+        assert!(ledger.status().started_ms.is_none(), "a refused report starts nothing");
         ledger.record_progress(0, "先读文档，分四步").unwrap();
-        ledger.record_progress(40, "在调<乱斗>躲子弹\n").unwrap();
-        let page = fs::read_to_string(ledger.page_path()).unwrap();
-        assert!(page.contains("40%"));
-        assert!(page.contains("在调&lt;乱斗&gt;躲子弹"));
-        assert!(page.contains("先读文档，分四步"));
-        assert!(page.contains("0 / 400 局"));
-        assert!(page.contains("省钱档"));
+        ledger.record_progress(40, "在调乱斗躲子弹\n第二行").unwrap();
+        let diary = fs::read_to_string(ledger.diary_path()).unwrap();
+        assert!(diary.contains("| 40% | 在调乱斗躲子弹 第二行 |"), "{diary}");
+        assert!(diary.contains("先读文档，分四步"));
+        assert!(diary.contains("- 局数：已跑 0 局"));
+        assert!(diary.contains("省钱档"));
+        assert!(ledger.status().started_ms.is_some(), "a report starts the clock");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -682,6 +698,7 @@ mod tests {
         assert_eq!(eta_ms(0, 20 * min, 40, 25 * min), Some(25 * min as i64));
         assert_eq!(eta_ms(0, 20 * min, 4, 20 * min), None);
         assert_eq!(eta_ms(0, 20 * min, 100, 20 * min), None);
+        assert_eq!(eta_ms(0, 30_000, 40, 30_000), None, "too early to tell");
         assert_eq!(span_text(65_000), "1 分 05 秒");
         assert_eq!(span_text(3_780_000), "1 小时 03 分");
     }

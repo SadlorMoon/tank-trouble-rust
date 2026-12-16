@@ -76,16 +76,28 @@ class BlackboxPackageTests(unittest.TestCase):
         self.assertEqual(files(saver), sdk.PAYLOAD | {"SHA256SUMS", "budget.json"})
         self.assertEqual(files(free), files(saver))
         self.assertNotIn("budget.json", files(self.out))
-        self.assertIn('"max_games":400', (saver / "budget.json").read_text(encoding="utf-8"))
+        self.assertEqual((saver / "budget.json").read_text(encoding="utf-8"), '{"tier":"saver","max_minutes":30}\n')
         for name in sdk.PAYLOAD:
             self.assertEqual((saver / name).read_bytes(), (free / name).read_bytes(), name)
         sdk.verify(saver)
         sdk.verify(free)
-        (free / "budget.json").write_text('{"tier":"saver","max_games":99999}\n', encoding="utf-8")
+        (free / "budget.json").write_text('{"tier":"saver","max_minutes":99999}\n', encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "budget.json"):
             sdk.verify(free)
         with self.assertRaisesRegex(ValueError, "tier"):
             sdk.publish(self.root, self.out.parent / "bad", tier="cheap")
+
+    def test_branch_root_files_are_plain_and_the_bat_is_ascii(self):
+        root = self.out.parent / "branch"
+        sdk.write_branch_root(root)
+        self.assertEqual({p.name for p in root.iterdir()}, set(sdk.BRANCH_FILES))
+        bat = (root / "看进度.bat").read_bytes()
+        bat.decode("ascii")
+        self.assertTrue(bat.endswith(b"\r\n") and b"\n" not in bat.replace(b"\r\n", b""))
+        self.assertIn(b"overview --watch --open", bat)
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        self.assertIn("限时 30 分钟", readme)
+        self.assertIn("看进度.bat", readme)
 
     def test_linux_package_and_reject_mislabeled_binary(self):
         binary = self.root / "target/release/tank_arena"

@@ -6,6 +6,7 @@ pub mod builtin_bots;
 pub mod connect;
 pub mod evidence;
 pub mod ledger;
+pub mod overview;
 pub mod protocol;
 pub mod profile;
 pub mod replay_dump;
