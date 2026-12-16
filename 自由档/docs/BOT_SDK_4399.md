@@ -48,7 +48,8 @@
 - **Node.js** 原生内置 WebAssembly，零依赖且单拍极快（V8 JIT），直接把 `sdk/sim.wasm` 和 `sdk/sim_client.js` 复制进 Bot 目录调用 `new SimClient()` 即可；**Python** 只需 `python -m pip install wasmtime`（正式复测环境已预装 `wasmtime`，请放心使用），同样把 `sim.wasm` 和 `sim_client.py` 放进 Bot 同目录并调用 `SimClient()`，它会自动从同目录加载 `sim.wasm`，避免训练工具 `--bot-dir` 独立工作目录下相对路径失效。
 - 模拟器里至少要放 2 辆车（2～16 辆），只放自己一辆会报错 `sim requires 2..=16 tanks`；只关心自己时可以再放一辆 `alive: false` 的车。
 - `trace_bullet` 的起点 `x, y` 是子弹实际所在的点：刚开火的弹在炮口（车心沿车头方向 0.28125S），不是车心；从车心算，第二拍就会算成打中自己。`owner` 只决定谁享有第一拍的离膛保护，场上的活车（包括过了那一拍的 owner 自己）都会挡住子弹。
-- `trace_bullet` 预测一颗普通弹：车都不动、别的弹体不管，其余就是实局代码（护盾会缩、会消失）。正在飞的弹要把观测里的 `ticks_left` 一起传进去（`trace_bullet(..., ticks_left=...)`），不然会被当成刚开火、多算一拍对自己的保护。
+- `trace_bullet` 预测一颗**普通弹**：车都不动、别的弹体不管，其余就是实局代码（护盾会缩、会消失；普通弹遇盾会弹开并返回 `hit_shield`，而**特殊武器穿盾**，不要直接拿普通弹的 `hit_shield` 结果否定特殊武器射击）。正在飞的弹要把观测里的 `ticks_left` 一起传进去（`trace_bullet(..., ticks_left=...)`），不然会被当成刚开火、多算一拍对自己的保护。
+- 观测中本车的专属私有状态（如 `my_frag`、`live_bullets`、`gatling`、`my_rc_missile` 等）位于顶层 `obs.me` 而非 `obs.tanks[i]`，写 Bot 时请从 `obs.me` 读取或与本车条目合并。
 - 换边以后候选的席位号会变，看训练工具结果里的 `candidate_slots`（候选坐哪几个席位）和 `team_slots`（候选那一队的全部席位）。
 - “不同道具”模式按席位发：同一轮换里每席轮流拿到九种各一次，详见第 T12 节。
 - Windows PowerShell 5.1 里用 `>` 把 `--json` 的输出存成文件，会存成 UTF-16，Python 按 UTF-8 读会报错；要存文件请用 `--telemetry <文件>`（UTF-8，内容和 `--json` 相同）。
