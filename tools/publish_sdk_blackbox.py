@@ -63,7 +63,7 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
 
 包根的 `budget.json` 写着这个包是哪一档（没有这个文件就是普通开发包，不记账）。竞技场每开一局都看它，不管局是训练工具开的、你直接调 `tank_arena` 开的，还是你自己的脚本开的：
 
-- **省钱档** `{"tier":"saver","max_minutes":30}`：限时 30 分钟，从第一次用竞技场（开局、报进度或查 budget）算起；到点后竞技场拒绝开新局（退出码 3），已经开始的那一局会跑完。局数不限，照样记账。同一时间只跑一局，多开的会排队。不准开子代理。
+- **省钱档** `{"tier":"saver","max_minutes":30,"max_parallel":4}`：限时 30 分钟，从第一次用竞技场（开局、报进度或查 budget）算起；到点后竞技场拒绝开新局（退出码 3），已经开始的局会跑完。局数不限，照样记账。最多同时跑 4 局（`train_4399.py` 默认 4 并发），多开的会排队。不准开子代理。
 - **自由档** `{"tier":"free"}`：不限时间、局数和并行，照样记账。
 
 ~~~sh
@@ -655,7 +655,7 @@ LINUX_PAYLOAD = (PAYLOAD - {"bin/tank_arena.exe"}) | {"bin/tank_arena"}
 # A training package also carries budget.json; the two tiers differ only in this file (T23).
 BUDGET = "budget.json"
 TIERS = {
-    "saver": '{"tier":"saver","max_minutes":30}\n',
+    "saver": '{"tier":"saver","max_minutes":30,"max_parallel":4}\n',
     "free": '{"tier":"free"}\n',
 }
 
@@ -664,7 +664,7 @@ BRANCH_README = """# 坦克动荡 Bot SDK（黑盒包，Windows x64）
 
 这里有两个文件夹，是同一份 SDK，只差各自根目录里的 `budget.json`：
 
-- `省钱档/`：限时 30 分钟，从 AI 第一次用竞技场算起，到点后不能再开新局（正在跑的那一局会跑完）；局数不限，一次只跑一局，不准开子代理。用来横向比较模型。
+- `省钱档/`：限时 30 分钟，从 AI 第一次用竞技场算起，到点后不能再开新局（正在跑的局会跑完）；局数不限，最多同时跑 4 局，不准开子代理。用来横向比较模型。
 - `自由档/`：时间、局数、子代理都不限，竞技场只记账。
 
 怎么用：

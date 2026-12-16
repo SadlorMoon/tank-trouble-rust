@@ -76,7 +76,7 @@ class BlackboxPackageTests(unittest.TestCase):
         self.assertEqual(files(saver), sdk.PAYLOAD | {"SHA256SUMS", "budget.json"})
         self.assertEqual(files(free), files(saver))
         self.assertNotIn("budget.json", files(self.out))
-        self.assertEqual((saver / "budget.json").read_text(encoding="utf-8"), '{"tier":"saver","max_minutes":30}\n')
+        self.assertEqual((saver / "budget.json").read_text(encoding="utf-8"), '{"tier":"saver","max_minutes":30,"max_parallel":4}\n')
         for name in sdk.PAYLOAD:
             self.assertEqual((saver / name).read_bytes(), (free / name).read_bytes(), name)
         sdk.verify(saver)

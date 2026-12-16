@@ -662,7 +662,12 @@ fn print_status(ledger: &Ledger) {
         _ => println!("games: {} recorded", s.used_games),
     }
     if s.tier == Tier::Saver {
-        println!("one game at a time: a second arena waits for the running game");
+        let slots = s.max_parallel.unwrap_or(1);
+        if slots <= 1 {
+            println!("one game at a time: a second arena waits for the running game");
+        } else {
+            println!("up to {slots} games in parallel: extra arenas wait for a free slot");
+        }
     }
     println!("diary: {}", ledger.diary_path().display());
 }

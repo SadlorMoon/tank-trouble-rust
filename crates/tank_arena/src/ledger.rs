@@ -60,6 +60,9 @@ pub struct Budget {
     /// Minutes allowed in the saver tier, from the first use of the arena.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_minutes: Option<u64>,
+    /// Maximum concurrent games allowed in the saver tier (default 1 when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +75,9 @@ pub struct Status {
     pub games_unfinished: u64,
     /// The saver tier's time limit.
     pub max_minutes: Option<u64>,
+    /// The saver tier's concurrency limit (1 when omitted in budget.json).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel: Option<u64>,
     /// When the clock started; `None` before the first use of the arena.
     pub started_ms: Option<u64>,
     pub used_ms: u64,
@@ -295,9 +301,13 @@ impl Ledger {
             lines.iter().filter(|v| v["event"] == "start").collect();
         let used: u64 = starts.iter().map(|v| v["rounds"].as_u64().unwrap_or(1)).sum();
         let ended = lines.iter().filter(|v| v["event"] == "end").count() as u64;
-        let (max, minutes) = match self.budget.tier {
-            Tier::Saver => (self.budget.max_games, self.budget.max_minutes),
-            Tier::Free => (None, None),
+        let (max, minutes, parallel) = match self.budget.tier {
+            Tier::Saver => (
+                self.budget.max_games,
+                self.budget.max_minutes,
+                Some(self.budget.max_parallel.unwrap_or(1).max(1)),
+            ),
+            Tier::Free => (None, None, None),
         };
         let started_ms = self.started_ms();
         let used_ms = started_ms.map_or(0, |s| now.saturating_sub(s));
@@ -309,6 +319,7 @@ impl Ledger {
             games_started: starts.len() as u64,
             games_unfinished: (starts.len() as u64).saturating_sub(ended),
             max_minutes: minutes,
+            max_parallel: parallel,
             started_ms,
             used_ms,
             remaining_ms: minutes.map(|m| (m * 60_000).saturating_sub(used_ms)),
@@ -321,22 +332,57 @@ impl Ledger {
         }
         let dir = self.dir();
         fs::create_dir_all(&dir).map_err(|e| format!("cannot create `{}`: {e}", dir.display()))?;
-        let path = dir.join(LOCK_FILE);
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .map_err(|e| format!("cannot open `{}`: {e}", path.display()))?;
-        match file.try_lock() {
-            Ok(()) => return Ok(Some(file)),
-            Err(fs::TryLockError::WouldBlock) if wait => {}
-            Err(fs::TryLockError::WouldBlock) => return Err("another game is running".into()),
-            Err(fs::TryLockError::Error(e)) => return Err(format!("cannot lock `{}`: {e}", path.display())),
+        let slots = self.budget.max_parallel.unwrap_or(1).max(1);
+        if slots == 1 {
+            let path = dir.join(LOCK_FILE);
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+                .map_err(|e| format!("cannot open `{}`: {e}", path.display()))?;
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(file)),
+                Err(fs::TryLockError::WouldBlock) if wait => {}
+                Err(fs::TryLockError::WouldBlock) => return Err("another game is running".into()),
+                Err(fs::TryLockError::Error(e)) => {
+                    return Err(format!("cannot lock `{}`: {e}", path.display()))
+                }
+            }
+            eprintln!("省钱档一次只跑一局：等上一局结束… (saver tier: waiting for the running game to finish)");
+            file.lock().map_err(|e| format!("cannot lock `{}`: {e}", path.display()))?;
+            return Ok(Some(file));
         }
-        eprintln!("省钱档一次只跑一局：等上一局结束… (saver tier: waiting for the running game to finish)");
-        file.lock().map_err(|e| format!("cannot lock `{}`: {e}", path.display()))?;
-        Ok(Some(file))
+
+        let mut warned = false;
+        loop {
+            for slot in 0..slots {
+                let path = dir.join(format!("arena-slot-{slot}.lock"));
+                let file = OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(&path)
+                    .map_err(|e| format!("cannot open `{}`: {e}", path.display()))?;
+                match file.try_lock() {
+                    Ok(()) => return Ok(Some(file)),
+                    Err(fs::TryLockError::WouldBlock) => continue,
+                    Err(fs::TryLockError::Error(e)) => {
+                        return Err(format!("cannot lock `{}`: {e}", path.display()))
+                    }
+                }
+            }
+            if !wait {
+                return Err(format!("all {slots} parallel game slots are busy"));
+            }
+            if !warned {
+                eprintln!(
+                    "省钱档最多同时跑 {slots} 局：等空闲槽位… (saver tier: waiting for one of {slots} parallel slots)"
+                );
+                warned = true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 
     /// Charges a game before anything starts, so a killed run still counts.
@@ -701,5 +747,30 @@ mod tests {
         assert_eq!(eta_ms(0, 30_000, 40, 30_000), None, "too early to tell");
         assert_eq!(span_text(65_000), "1 分 05 秒");
         assert_eq!(span_text(3_780_000), "1 小时 03 分");
+    }
+
+    #[test]
+    fn saver_parallel_slots_enforce_limit_and_release() {
+        let root = temp_root("parallel4");
+        fs::write(
+            root.join(BUDGET_FILE),
+            r#"{"tier":"saver","max_minutes":30,"max_parallel":4}"#,
+        )
+        .unwrap();
+        let ledger = Ledger::open(&root).unwrap().unwrap();
+        assert_eq!(ledger.status().max_parallel, Some(4));
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(ledger.begin(&start(1), false).unwrap());
+        }
+        assert!(
+            ledger.begin(&start(1), false).is_err(),
+            "5th concurrent game must be blocked when max_parallel=4"
+        );
+        held.pop();
+        let fifth = ledger.begin(&start(1), false).unwrap();
+        drop(fifth);
+        drop(held);
+        let _ = fs::remove_dir_all(&root);
     }
 }
