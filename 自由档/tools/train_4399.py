@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
 import json
@@ -22,6 +23,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -33,6 +35,7 @@ TRACKS = ("saver", "free")
 DECK = 13130009
 DEFAULT_SEED = 13130001
 TASKS = ("check", "full", "debug", "best", "coverage", "teams")
+MAX_PARALLEL = 4
 REFUSED = 3  # tank_arena's exit code when the package budget refuses a game
 
 
@@ -643,10 +646,11 @@ def start(directory, state, kind, version, obj, seed, mode, lineup=None, chat="o
     return job
 
 
-def execute(directory, state, binary):
+def execute(directory, state, binary, jobs=1):
     job = state["jobs"][-1]
     if state["active"] != job["id"]:
         raise ValueError("没有可恢复的考核")
+    workers = max(1, min(int(jobs), MAX_PARALLEL))
     base = directory / job["id"]
     base.mkdir(exist_ok=True)
     for obj in job["versions"].values():
@@ -654,11 +658,13 @@ def execute(directory, state, binary):
     if not (base / "notes.json").exists():
         save(base / "notes.json", dict.fromkeys(("goal", "changes", "evidence", "effect", "discarded",
                                                 "video", "doc_gaps", "cost", "model_usage")))
-    rows = []
+    total_cases = len(job["cases"])
+    results_by_idx = [None] * total_cases
     interrupted = []
+    pending = []
     refused = None
-    for i, case in enumerate(job["cases"], start=1):
-        folder = base / f"{i:03d}"
+    for idx, case in enumerate(job["cases"]):
+        folder = base / f"{idx+1:03d}"
         finished = None
         previous = sorted(folder.glob("try-*"))
         for attempt in previous:
@@ -669,14 +675,44 @@ def execute(directory, state, binary):
             if (attempt / "command.json").exists():
                 interrupted.append({"path": str(attempt.relative_to(directory)),
                                     "seconds": load(timing)["seconds"] if timing.exists() else None})
-        if finished is None:
+        if finished is not None:
+            results_by_idx[idx] = finished
+        else:
             attempt = folder / f"try-{len(previous)+1:03d}"
+            pending.append((idx, case, attempt))
+
+    if workers <= 1 or len(pending) <= 1:
+        for idx, case, attempt in pending:
             finished = run_case(directory, job, case, binary, attempt)
-        if finished.get("refused") is not None:
-            # No later game can start either: close the job with what was played.
-            refused = finished["refused"]
-            break
-        rows.append({"case": case, **finished})
+            if finished.get("refused") is not None:
+                # No later game can start either: close the job with what was played.
+                refused = finished["refused"]
+                break
+            results_by_idx[idx] = finished
+    else:
+        stop_event = threading.Event()
+        refused_lock = threading.Lock()
+
+        def worker(item):
+            idx, case, attempt = item
+            if stop_event.is_set():
+                return
+            finished = run_case(directory, job, case, binary, attempt)
+            if finished.get("refused") is not None:
+                with refused_lock:
+                    nonlocal refused
+                    if refused is None:
+                        refused = finished["refused"]
+                stop_event.set()
+                return
+            results_by_idx[idx] = finished
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(worker, item) for item in pending]
+            for fut in futures:
+                fut.result()
+
+    rows = [{"case": case, **res} for case, res in zip(job["cases"], results_by_idx) if res is not None]
     result = summarize(rows, job)
     result["not_run"] = len(job["cases"]) - len(rows)
     result["interrupted"] = interrupted
@@ -738,9 +774,12 @@ def main(argv=None):
                                      "例：me,me|laika,laika；me,me,me|laika,laika,laika；me,laika|laika,laika；me,me|laika,laika|laika,laika")
     ap.add_argument("--chat", choices=("on", "off", "both"), default="on", help="teams 开队聊、关队聊或两组都跑")
     ap.add_argument("--seeds", type=int, help="teams 用几个种子（默认 10）；每个种子按队数轮换座位各跑一局")
+    ap.add_argument("--jobs", type=int, default=MAX_PARALLEL, help=f"并发对局数，默认 {MAX_PARALLEL}，上限 {MAX_PARALLEL}（1～{MAX_PARALLEL}）")
     args = ap.parse_args(argv)
     directory = args.run.resolve()
     try:
+        if not 1 <= args.jobs <= MAX_PARALLEL:
+            raise ValueError(f"--jobs 取 1～{MAX_PARALLEL}")
         arena = resolve_arena_cmd(args.arena, repo_root())
         if len(arena) != 1 or not Path(arena[0]).is_file():
             raise ValueError("请使用含 bin 的发行包或 --arena 指向已编译文件")
@@ -772,7 +811,7 @@ def main(argv=None):
                     raise ValueError("恢复不得更换候选、命令或计划；只传 task --run … --resume")
                 if not state["active"] or state["jobs"][-1]["kind"] != args.task:
                     raise ValueError("任务与未完成编号不符")
-                ok = execute(directory, state, binary)
+                ok = execute(directory, state, binary, jobs=args.jobs)
             else:
                 if state["active"]:
                     raise ValueError("已有未完成任务，请恢复 "+state["active"]+" (--resume)")
@@ -787,7 +826,7 @@ def main(argv=None):
                 if args.task == "full" and "v0" not in state["versions"]:
                     check_budget(binary, 1 + len(schedule("full", state["full_count"]+1, "v1", DEFAULT_SEED)), state)
                     start(directory, state, "check", None, obj, DEFAULT_SEED-1, "classic", binary=binary)
-                    if not execute(directory, state, binary):
+                    if not execute(directory, state, binary, jobs=args.jobs):
                         totals(directory, state)
                         return 1
                 seed = {"coverage": DEFAULT_SEED+1000, "teams": DEFAULT_SEED+2000,
@@ -796,7 +835,7 @@ def main(argv=None):
                     seed = args.seed
                 start(directory, state, args.task, args.version, obj, seed, args.mode or "classic",
                       args.lineup, args.chat, args.seeds, binary)
-                ok = execute(directory, state, binary)
+                ok = execute(directory, state, binary, jobs=args.jobs)
             data = totals(directory, state)
             budget = package_budget(binary)
             if budget and budget.get("remaining_ms") is not None:
