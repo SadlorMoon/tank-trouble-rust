@@ -15,6 +15,7 @@ Contents exported:
   - sdk/sim_client.py          (optional Python wasmtime wrapper for sdk/sim.wasm)
   - docs/BOT_SDK_4399.md       (pure black-box Protocol v1 + 4399 physics manual)
   - docs/rules.json            (machine-readable authoritative 4399 physics & weapon rules)
+  - templates/node/{starter_bot.js,bot.json}  (zero-dep Node.js starter wired to sdk/sim.wasm)
   - templates/python/{starter_bot.py,bot.json}
   - templates/rust/{Cargo.toml, src/protocol.rs, src/main.rs}  (100% standalone crate)
   - templates/cpp/starter_bot.cpp
@@ -38,7 +39,7 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
 
 欢迎来到 **Tank Trouble（坦克动荡 · 纯正 4399 v4.0）官方黑盒 Bot 开发与训练环境**。
 
-本分发包仅提供**黑盒无头对战引擎与联机桥接器（`bin/tank_arena.exe`）、零作弊物理推演模拟器（`sdk/sim.wasm`）、机器可读规则表（`docs/rules.json`）、内置原版 Laika 基准对手与三语起步模板**，任何语言（Rust / C++ / Go / Python / RL 等）只要能读写标准输入/输出（UTF-8 JSON-Lines）即可接入本地评测或联机房间对战。
+本分发包仅提供**黑盒无头对战引擎与联机桥接器（`bin/tank_arena.exe`）、零作弊物理推演模拟器（`sdk/sim.wasm`）、机器可读规则表（`docs/rules.json`）、内置原版 Laika 基准对手与四语起步模板**，任何语言（Node.js / Rust / C++ / Go / Python / RL 等）只要能读写标准输入/输出（UTF-8 JSON-Lines）即可接入本地评测或联机房间对战。
 
 - 平台：本包为 **Windows x64**，建议解压到非 `Desktop` 的普通本地目录（如 `C:\\tank-runs\\`）并在包根目录运行，避免受保护目录或部分 CLI 沙箱拦截子进程读取 `budget.json`（`os error 5`）。**强烈建议直接复用 `sdk/sim.wasm` 零作弊物理推演器**：Node.js 原生内置 WebAssembly、零依赖且单拍极快；Python 只需 `python -m pip install wasmtime`（正式复测环境已预装 `wasmtime`）。冻结 Bot 时把 `sim.wasm` 与封装脚本放进同一目录，调用无参 `SimClient()` 即可在独立工作目录下正常加载。
 - 25 Hz 表示每步 40 ms；Arena / connect 的外部 Bot 回包标准均为 **25 ms**。超时沿用上一帧五键（开局默认松开），不重发队聊；结果中 `thinking_budget.mode` 为 `standard`、`relaxed` 或 `tightened`。正式盲测不传 `--timeout-ms`。
@@ -49,7 +50,7 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
 ## 给 AI 的快速上手
 
 1. **读权威规则与协议字典**：先读 `docs/rules.json`（或运行 `./bin/tank_arena.exe rules --json`）获取精确物理/武器常数，再读 `docs/BOT_SDK_4399.md` 了解 `TickObservation`（含每帧 12 类 `events` 可见事件流与组队 `team_msgs`）、`BotAction`（5 键输入、回显 `round`/`tick`、可选 `say` 队内传话）与 `sdk/sim.wasm` 推演边界。
-2. **选起步模板**：直接复制 `templates/rust/`（独立 Cargo 工程）、`templates/python/starter_bot.py` 或 `templates/cpp/starter_bot.cpp`。
+2. **选起步模板**：优先推荐 `templates/node/`（零依赖 Node.js，开箱已接入 `sdk/sim.wasm` 并完成启动预热；冻结时把 `sdk/sim.wasm` 与 `sdk/sim_client.js` 一并放进你的 Bot 目录），也提供 `templates/python/starter_bot.py`、`templates/rust/`（独立 Cargo 工程）与 `templates/cpp/starter_bot.cpp`。
 评测工具默认不传 `--timeout-ms`，请核对 Arena 返回的 `thinking_budget`。`--json` 只输出统计汇总；含阵亡关键帧的完整数据用 `--telemetry <文件>`。脚本遇席位异常、没有有效样本或未达到评测阈值会返回非零，判定细节见指南。
 
 3. **跑换边与多版本评测**：用 `tools/weapon_drills.py` 验证全武器开关，用 `tools/eval_4399_bot.py` 对战 `laika` 换边批量评测；也可在 `./bin/tank_arena.exe` 中多次传入 `--bot` 让新旧版本同场换种子对打。
@@ -63,7 +64,7 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
 
 包根的 `budget.json` 写着这个包是哪一档（没有这个文件就是普通开发包，不记账）。竞技场每开一局都看它，不管局是训练工具开的、你直接调 `tank_arena` 开的，还是你自己的脚本开的：
 
-- **省钱档** `{"tier":"saver","max_minutes":30,"max_parallel":4}`：限时 30 分钟，从第一次用竞技场（开局、报进度或查 budget）算起；到点后竞技场拒绝开新局（退出码 3），已经开始的局会跑完。局数不限，照样记账。最多同时跑 4 局（`train_4399.py` 默认 4 并发），多开的会排队。不准开子代理。
+- **省钱档** `{"tier":"saver","max_minutes":30,"max_parallel":4}`：限时 30 分钟，从第一次用竞技场（开局、报进度或查 budget）算起；到点后竞技场拒绝开新局（退出码 3），已经开始的局会跑完。局数不限，照样记账。最多同时跑 4 局（`train_4399.py` 默认 `--jobs 4`，6～8 人大局自动收敛至 2 并发防挤占），多开的会排队。不准开子代理。若仍有明显弱项（如不同道具或多人队形胜率偏低）且剩余时间充裕（如还剩 10 分钟以上），请继续针对弱项迭代，不要过早冻结交卷。
 - **自由档** `{"tier":"free"}`：不限时间、局数和并行，照样记账。
 
 ~~~sh
@@ -94,6 +95,7 @@ python tools/train_4399.py report --run runs/sample
 │   ├── BOT_SDK_4399.md         # Protocol v1 协议字典（含 events / team_msgs / connect）与 4399 物理手册
 │   └── rules.json              # 权威物理与武器常数（由 tank_arena rules --json 自动导出）
 ├── templates/
+│   ├── node/                   # starter_bot.js（开箱接入 sim.wasm + 预热）+ bot.json
 │   ├── rust/                   # 独立 Rust 模板工程（回显 round/tick）
 │   ├── python/                 # starter_bot.py + 可选 bot.json
 │   └── cpp/starter_bot.cpp     # 零依赖 C++17 起步模板
@@ -559,6 +561,111 @@ int main() {
 """
 
 
+NODE_STARTER = """'use strict';
+// Zero-dependency Node.js Bot Starter wired to sdk/sim.wasm (Tank Trouble Pure-4399 SDK v1).
+// Run directly : ./bin/tank_arena.exe --bot "cmd:node templates/node/starter_bot.js" --bot laika --rounds 5
+// When freezing: copy sdk/sim.wasm and sdk/sim_client.js into your bot directory alongside bot.js.
+
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+
+function loadSimClient() {
+  for (const rel of ['./sim_client.js', '../../sdk/sim_client.js']) {
+    const p = path.resolve(__dirname, rel);
+    if (fs.existsSync(p)) {
+      return require(p).SimClient;
+    }
+  }
+  throw new Error('sim_client.js not found beside starter_bot.js or in ../../sdk/');
+}
+
+const SimClient = loadSimClient();
+// Construct & warm up WASM once at process startup so tick 0 never pays compile/JIT latency.
+const sim = new SimClient();
+sim.rules();
+
+let prevFire = false;
+
+function decide(obs) {
+  const me = obs.tanks.find(t => t.id === obs.my_id);
+  const out = {
+    round: obs.round,
+    tick: obs.tick,
+    forward: false,
+    backward: false,
+    left: false,
+    right: false,
+    fire: false,
+    thought: '待命中',
+  };
+  if (!me || !me.alive) {
+    prevFire = false;
+    return out;
+  }
+
+  // Load observation into the zero-cheat simulator (supports trace_bullet / probe / step_n).
+  sim.load_obs(obs);
+
+  const enemies = obs.tanks.filter(
+    t => t.alive && t.id !== obs.my_id && (me.team == null || t.team !== me.team),
+  );
+  if (!enemies.length) {
+    prevFire = false;
+    return out;
+  }
+  enemies.sort((a, b) => Math.hypot(a.x - me.x, a.y - me.y) - Math.hypot(b.x - me.x, b.y - me.y));
+  const target = enemies[0];
+  const want = Math.atan2(target.y - me.y, target.x - me.x);
+  let diff = want - me.angle;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+
+  out.left = diff < -0.1;
+  out.right = diff > 0.1;
+  out.forward = Math.abs(diff) < 0.7;
+
+  // Example: use sim.trace_bullet to avoid immediate self-kill before firing a normal bullet.
+  let safeShot = false;
+  if (Math.abs(diff) < 0.18 && !prevFire) {
+    const muzzle = 18;
+    const speed = 300;
+    const tr = sim.trace_bullet(
+      me.x + Math.cos(me.angle) * muzzle,
+      me.y + Math.sin(me.angle) * muzzle,
+      Math.cos(me.angle) * speed,
+      Math.sin(me.angle) * speed,
+      obs.my_id,
+      60,
+      250,
+    );
+    safeShot = tr.hit !== obs.my_id;
+  }
+  out.fire = safeShot;
+  out.thought = safeShot ? '试射中' : '转向接敌';
+  prevFire = out.fire;
+  return out;
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', line => {
+  if (!line) return;
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (msg.type === 'end') {
+    rl.close();
+    process.exit(0);
+  }
+  if (msg.type !== 'tick') return;
+  process.stdout.write(JSON.stringify(decide(msg)) + '\\n');
+});
+"""
+
+
 def sanitize_blackbox_doc(raw_md: str) -> str:
     """Remove any references to internal engine crates or source bot scripts."""
     replacements = [
@@ -645,6 +752,7 @@ def audit_no_source_leakage(out_dir: Path) -> None:
 PAYLOAD = frozenset({
     ".gitignore", "README.md", "bin/tank_arena.exe", "sdk/sim.wasm",
     "sdk/sim_client.py", "sdk/sim_client.js", "docs/BOT_SDK_4399.md", "docs/rules.json",
+    "templates/node/starter_bot.js", "templates/node/bot.json",
     "templates/python/starter_bot.py", "templates/python/bot.json", "templates/rust/Cargo.toml",
     "templates/rust/src/main.rs", "templates/rust/src/protocol.rs",
     "templates/cpp/starter_bot.cpp", "tools/_common.py", "tools/eval_4399_bot.py",
@@ -829,7 +937,13 @@ def assemble(root: Path, out: Path, platform: str = "windows", arena: Path | Non
     )
     (out / "docs" / "rules.json").write_text(rules_proc.stdout.strip() + "\n", encoding="utf-8")
 
-    # 3. Standalone templates (Python, Rust, C++ — echoing round & tick)
+    # 3. Standalone templates (Node.js, Python, Rust, C++ — echoing round & tick)
+    (out / "templates" / "node").mkdir(parents=True, exist_ok=True)
+    (out / "templates" / "node" / "starter_bot.js").write_text(platform_text(NODE_STARTER), encoding="utf-8")
+    (out / "templates" / "node" / "bot.json").write_text(
+        '{"name":"NodeStarter","author":"Example","version":"1.0","color":"#4C769C",'
+        '"command":["node","starter_bot.js"]}\n', encoding="utf-8")
+
     (out / "templates" / "python").mkdir(parents=True, exist_ok=True)
     py_template = root / "mods" / "_templates" / "bot_template" / "bot.py"
     shutil.copy2(py_template, out / "templates" / "python" / "starter_bot.py")
@@ -936,7 +1050,7 @@ def main() -> int:
     parser.add_argument("--target", help="Optional x86_64 cargo triple for --build (use --rules-arena for cross builds)")
     parser.add_argument("--arena", type=Path, help="Exact release binary to ship")
     parser.add_argument("--rules-arena", type=Path, help="Cross packaging only: host release binary built from the same source to export rules")
-    parser.add_argument("--tier", choices=tuple(TIERS), help="Training package: add budget.json (saver = 30 minutes, one game at a time; free = no limits)")
+    parser.add_argument("--tier", choices=tuple(TIERS), help="Training package: add budget.json (saver = 30 minutes, up to 4 parallel games; free = no limits)")
     parser.add_argument("--branch-root", action="store_true",
                         help="Only write the branch root's README.md and 看进度.bat into --out")
     args = parser.parse_args()

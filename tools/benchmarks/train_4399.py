@@ -651,6 +651,9 @@ def execute(directory, state, binary, jobs=1):
     if state["active"] != job["id"]:
         raise ValueError("没有可恢复的考核")
     workers = max(1, min(int(jobs), MAX_PARALLEL))
+    max_seats = max((len(c["seats"]) for c in job["cases"]), default=2)
+    if max_seats >= 6 and workers > 2:
+        workers = 2
     base = directory / job["id"]
     base.mkdir(exist_ok=True)
     for obj in job["versions"].values():

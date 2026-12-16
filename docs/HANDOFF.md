@@ -65,7 +65,7 @@
   # 同目录 Assets/{Tank,GameTank,Crate,Laika}.swf 均可按此方式取出
   ```
 - **`local_assets/skins/4399_original/` & `local_assets/sounds/4399_original/`**：默认加载的 4399 原版贴图（含 `tank/`、`crates/`、`projectiles/`、`effects/`、`laika/` 及 `T6.11` 新增的 `hud/classic_tank_*.png` `#304` 侧视坦克五层染色贴图）与 31 种原版音效。
-- **`sdk/` & `tools/publish_sdk_blackbox.py`**：面向外部 AI 的黑盒 Bot SDK 模板、`sim.wasm`、Python / Node 两个模拟器封装与干净 staging 19 文件精确白名单打包器。
+- **`sdk/` & `tools/publish_sdk_blackbox.py`**：面向外部 AI 的黑盒 Bot SDK 模板、`sim.wasm`、Python / Node 两个模拟器封装与干净 staging 21 文件精确白名单打包器。
 
 ---
 
@@ -144,7 +144,7 @@
   ```
   它用临时目录里的 `web/` 副本起服务器（录像和立绘不落进仓库），电脑 1920×1080 走菜单 → 开局 → 点左侧卡片选图（自动生成 PNG）→ 浏览器和本机服务器都存下 → 刷新后还在；手机 844×390 触屏走菜单 → 开局 → 点卡片弹出选图。任何控制台错误、页面报错或没反应都算失败（退出码 1），截图要自己看一眼。它只证明“能打开、点了有反应”，手感、帧率、真实手机和 Windows 桌面壳仍要真机。改了 `tank_client` / `tank_web` 先重编 `web/pkg` 再跑，否则测的是旧包。
 - **本机天梯（T5 第一步）**：`python3 tools/benchmarks/ladder.py init|run|board --dir <天梯目录>`，说明见 [本机天梯](./本机天梯.md)；测试 `python3 tools/test_ladder.py`。不进黑盒包。
-- **生成黑盒 Bot SDK 分发包**（19 项精确白名单 + SHA-256 校验，要求传入**空/新建**输出目录）：
+- **生成黑盒 Bot SDK 分发包**（21 项精确白名单 + SHA-256 校验，要求传入**空/新建**输出目录）：
   ```powershell
   # 发布必须单独构建 Laika-only，不能复用含策略的默认 release 目录
 $env:CARGO_TARGET_DIR = Join-Path $env:TEMP ("tank-sdk-" + [guid]::NewGuid())
