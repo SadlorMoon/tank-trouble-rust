@@ -1,0 +1,7 @@
+{
+  "name": "折线",
+  "author": "Codex",
+  "version": "v6",
+  "color": "#24A0A0",
+  "command": ["node", "bot.js"]
+}
