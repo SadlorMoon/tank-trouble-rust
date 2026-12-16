@@ -1,0 +1,1575 @@
+{
+  "tool": "weapon_drills",
+  "bot_spec": "cmd:./qwen_bot.exe",
+  "bot_name": "Qwen",
+  "arena": "C:\\Users\\USR\\Desktop\\桂\\tankbot\\qwen\\bin\\tank_arena.exe",
+  "fast_mode": false,
+  "timeout_ms": 200,
+  "elapsed_s": 55.072,
+  "overall_score": 75.4,
+  "overall_grade": "B",
+  "drills": [
+    {
+      "key": "bullet",
+      "title_zh": "普通弹反弹击杀",
+      "title_en": "Ricochet & Duel",
+      "kind": "weapon",
+      "score": 81.2,
+      "grade": "A",
+      "breakdown": {
+        "win_pts": 41.2,
+        "mastery_pts": 25.0,
+        "safety_pts": 15.0
+      },
+      "wins": 3,
+      "losses": 0,
+      "draws": 1,
+      "kills": 3,
+      "target_shots": 24,
+      "target_kills": 3,
+      "suicides": 0,
+      "timeouts": 0,
+      "avg_latency_ms": 6.35,
+      "max_latency_ms": 12.38,
+      "hints": [
+        "bullet: 3/4 wins — refine ricochet bank-shot aiming and bullet dodging"
+      ],
+      "cases": [
+        {
+          "seed": 439901,
+          "maze": "5x5",
+          "opponent": "dummy",
+          "role": "attack",
+          "start_weapons": [],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": false,
+          "lost": false,
+          "draw": true,
+          "kills": 0,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 9,
+          "target_shots": 9,
+          "target_kills": 0,
+          "weapon_shots": {
+            "bullet": 9
+          },
+          "weapon_kills": {},
+          "timeouts": 0,
+          "avg_latency_ms": 8.188855,
+          "max_latency_ms": 11.516,
+          "total_ticks": 600,
+          "replay_path": null,
+          "elapsed_s": 4.983
+        },
+        {
+          "seed": 439902,
+          "maze": "6x5",
+          "opponent": "laika",
+          "role": "attack",
+          "start_weapons": [],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 5,
+          "target_shots": 5,
+          "target_kills": 1,
+          "weapon_shots": {
+            "bullet": 5
+          },
+          "weapon_kills": {
+            "bullet": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 5.692912000000001,
+          "max_latency_ms": 12.375,
+          "total_ticks": 125,
+          "replay_path": null,
+          "elapsed_s": 0.759
+        },
+        {
+          "seed": 439903,
+          "maze": "6x5",
+          "opponent": "dummy",
+          "role": "attack",
+          "start_weapons": [],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 5,
+          "target_shots": 5,
+          "target_kills": 1,
+          "weapon_shots": {
+            "bullet": 5
+          },
+          "weapon_kills": {
+            "bullet": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 5.678604651162791,
+          "max_latency_ms": 11.132,
+          "total_ticks": 129,
+          "replay_path": null,
+          "elapsed_s": 0.77
+        },
+        {
+          "seed": 439904,
+          "maze": "5x5",
+          "opponent": "laika",
+          "role": "attack",
+          "start_weapons": [],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 5,
+          "target_shots": 5,
+          "target_kills": 1,
+          "weapon_shots": {
+            "bullet": 5
+          },
+          "weapon_kills": {
+            "bullet": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 5.845816455696203,
+          "max_latency_ms": 11.366,
+          "total_ticks": 158,
+          "replay_path": null,
+          "elapsed_s": 0.964
+        }
+      ]
+    },
+    {
+      "key": "laser",
+      "title_zh": "反射激光精准狙击",
+      "title_en": "Laser Aimer Bank-Shot",
+      "kind": "weapon",
+      "score": 78.8,
+      "grade": "B",
+      "breakdown": {
+        "win_pts": 41.2,
+        "mastery_pts": 22.5,
+        "safety_pts": 15.0
+      },
+      "wins": 3,
+      "losses": 0,
+      "draws": 1,
+      "kills": 3,
+      "target_shots": 3,
+      "target_kills": 3,
+      "suicides": 0,
+      "timeouts": 0,
+      "avg_latency_ms": 4.91,
+      "max_latency_ms": 35.93,
+      "hints": [
+        "laser: 3/4 wins (3 laser kills) — improve angle lock on moving targets"
+      ],
+      "cases": [
+        {
+          "seed": 439911,
+          "maze": "5x5",
+          "opponent": "dummy",
+          "role": "attack",
+          "start_weapons": [
+            "0:laser"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": false,
+          "lost": false,
+          "draw": true,
+          "kills": 0,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 0,
+          "target_shots": 0,
+          "target_kills": 0,
+          "weapon_shots": {},
+          "weapon_kills": {},
+          "timeouts": 0,
+          "avg_latency_ms": 4.7692250000000005,
+          "max_latency_ms": 35.932,
+          "total_ticks": 600,
+          "replay_path": null,
+          "elapsed_s": 2.921
+        },
+        {
+          "seed": 439912,
+          "maze": "6x5",
+          "opponent": "laika",
+          "role": "attack",
+          "start_weapons": [
+            "0:laser"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 1,
+          "target_shots": 1,
+          "target_kills": 1,
+          "weapon_shots": {
+            "laser": 1
+          },
+          "weapon_kills": {
+            "laser": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 5.462309941520468,
+          "max_latency_ms": 11.276,
+          "total_ticks": 171,
+          "replay_path": null,
+          "elapsed_s": 0.979
+        },
+        {
+          "seed": 439913,
+          "maze": "6x5",
+          "opponent": "dummy",
+          "role": "attack",
+          "start_weapons": [
+            "0:laser"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 1,
+          "target_shots": 1,
+          "target_kills": 1,
+          "weapon_shots": {
+            "laser": 1
+          },
+          "weapon_kills": {
+            "laser": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 4.71920987654321,
+          "max_latency_ms": 9.35,
+          "total_ticks": 81,
+          "replay_path": null,
+          "elapsed_s": 0.422
+        },
+        {
+          "seed": 439914,
+          "maze": "5x5",
+          "opponent": "laika",
+          "role": "attack",
+          "start_weapons": [
+            "0:laser"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 1,
+          "target_shots": 1,
+          "target_kills": 1,
+          "weapon_shots": {
+            "laser": 1
+          },
+          "weapon_kills": {
+            "laser": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 4.701384615384615,
+          "max_latency_ms": 9.794,
+          "total_ticks": 78,
+          "replay_path": null,
+          "elapsed_s": 0.406
+        }
+      ]
+    },
+    {
+      "key": "frag",
+      "title_zh": "破片弹二次引爆",
+      "title_en": "Frag Remote Detonation",
+      "kind": "weapon",
+      "score": 73.8,
+      "grade": "B",
+      "breakdown": {
+        "win_pts": 41.2,
+        "mastery_pts": 17.5,
+        "safety_pts": 15.0
+      },
+      "wins": 3,
+      "losses": 0,
+      "draws": 1,
+      "kills": 3,
+      "target_shots": 3,
+      "target_kills": 2,
+      "suicides": 0,
+      "timeouts": 0,
+      "avg_latency_ms": 6.1,
+      "max_latency_ms": 21.47,
+      "hints": [
+        "frag: 3/4 wins (2 frag kills) — tune remote detonation distance"
+      ],
+      "cases": [
+        {
+          "seed": 439921,
+          "maze": "5x5",
+          "opponent": "dummy",
+          "role": "attack",
+          "start_weapons": [
+            "0:frag"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": false,
+          "lost": false,
+          "draw": true,
+          "kills": 0,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 0,
+          "target_shots": 0,
+          "target_kills": 0,
+          "weapon_shots": {},
+          "weapon_kills": {},
+          "timeouts": 0,
+          "avg_latency_ms": 7.9569350000000005,
+          "max_latency_ms": 9.816,
+          "total_ticks": 600,
+          "replay_path": null,
+          "elapsed_s": 4.839
+        },
+        {
+          "seed": 439922,
+          "maze": "6x5",
+          "opponent": "laika",
+          "role": "attack",
+          "start_weapons": [
+            "0:frag"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 6,
+          "target_shots": 1,
+          "target_kills": 0,
+          "weapon_shots": {
+            "bullet": 5,
+            "frag": 1
+          },
+          "weapon_kills": {
+            "bullet": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 5.961888,
+          "max_latency_ms": 21.474,
+          "total_ticks": 500,
+          "replay_path": null,
+          "elapsed_s": 3.057
+        },
+        {
+          "seed": 439923,
+          "maze": "6x5",
+          "opponent": "dummy",
+          "role": "attack",
+          "start_weapons": [
+            "0:frag"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 1,
+          "target_shots": 1,
+          "target_kills": 1,
+          "weapon_shots": {
+            "frag": 1
+          },
+          "weapon_kills": {
+            "frag": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 5.094909090909091,
+          "max_latency_ms": 10.383,
+          "total_ticks": 187,
+          "replay_path": null,
+          "elapsed_s": 1.0
+        },
+        {
+          "seed": 439924,
+          "maze": "5x5",
+          "opponent": "laika",
+          "role": "attack",
+          "start_weapons": [
+            "0:frag"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 1,
+          "target_shots": 1,
+          "target_kills": 1,
+          "weapon_shots": {
+            "frag": 1
+          },
+          "weapon_kills": {
+            "frag": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 5.3911259842519685,
+          "max_latency_ms": 10.684,
+          "total_ticks": 127,
+          "replay_path": null,
+          "elapsed_s": 0.729
+        }
+      ]
+    },
+    {
+      "key": "gatling",
+      "title_zh": "加特林持续扫射",
+      "title_en": "Gatling Hold-Fire Spinup & Tracking",
+      "kind": "weapon",
+      "score": 65.0,
+      "grade": "B",
+      "breakdown": {
+        "win_pts": 27.5,
+        "mastery_pts": 22.5,
+        "safety_pts": 15.0
+      },
+      "wins": 2,
+      "losses": 0,
+      "draws": 2,
+      "kills": 3,
+      "target_shots": 60,
+      "target_kills": 3,
+      "suicides": 0,
+      "timeouts": 0,
+      "avg_latency_ms": 4.43,
+      "max_latency_ms": 11.35,
+      "hints": [],
+      "cases": [
+        {
+          "seed": 439931,
+          "maze": "5x5",
+          "opponent": "dummy",
+          "role": "attack",
+          "start_weapons": [
+            "0:gatling"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 20,
+          "target_shots": 20,
+          "target_kills": 1,
+          "weapon_shots": {
+            "gatling": 20
+          },
+          "weapon_kills": {
+            "gatling": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 5.237342105263157,
+          "max_latency_ms": 11.353,
+          "total_ticks": 114,
+          "replay_path": null,
+          "elapsed_s": 0.638
+        },
+        {
+          "seed": 439932,
+          "maze": "6x5",
+          "opponent": "laika",
+          "role": "attack",
+          "start_weapons": [
+            "0:gatling"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 20,
+          "target_shots": 20,
+          "target_kills": 1,
+          "weapon_shots": {
+            "gatling": 20
+          },
+          "weapon_kills": {
+            "gatling": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 4.8619375,
+          "max_latency_ms": 10.899,
+          "total_ticks": 128,
+          "replay_path": null,
+          "elapsed_s": 0.661
+        },
+        {
+          "seed": 439933,
+          "maze": "6x5",
+          "opponent": "dummy",
+          "role": "attack",
+          "start_weapons": [
+            "0:gatling"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": false,
+          "lost": false,
+          "draw": true,
+          "kills": 0,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 0,
+          "target_shots": 0,
+          "target_kills": 0,
+          "weapon_shots": {},
+          "weapon_kills": {},
+          "timeouts": 0,
+          "avg_latency_ms": 4.856615,
+          "max_latency_ms": 10.924,
+          "total_ticks": 600,
+          "replay_path": null,
+          "elapsed_s": 2.97
+        },
+        {
+          "seed": 439934,
+          "maze": "5x5",
+          "opponent": "laika",
+          "role": "attack",
+          "start_weapons": [
+            "0:gatling"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": false,
+          "lost": false,
+          "draw": true,
+          "kills": 1,
+          "deaths": 1,
+          "suicides": 0,
+          "shots_fired": 20,
+          "target_shots": 20,
+          "target_kills": 1,
+          "weapon_shots": {
+            "gatling": 20
+          },
+          "weapon_kills": {
+            "gatling": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 2.7704240506329114,
+          "max_latency_ms": 10.895,
+          "total_ticks": 158,
+          "replay_path": null,
+          "elapsed_s": 0.474
+        }
+      ]
+    },
+    {
+      "key": "homing",
+      "title_zh": "追踪导弹发射与规避",
+      "title_en": "Homing Launch & Dodge",
+      "kind": "mixed",
+      "score": 57.5,
+      "grade": "C",
+      "breakdown": {
+        "win_pts": 27.5,
+        "mastery_pts": 15.0,
+        "safety_pts": 15.0
+      },
+      "wins": 2,
+      "losses": 1,
+      "draws": 1,
+      "kills": 2,
+      "target_shots": 1,
+      "target_kills": 1,
+      "suicides": 0,
+      "timeouts": 0,
+      "avg_latency_ms": 4.11,
+      "max_latency_ms": 23.95,
+      "hints": [
+        "homing: died in 1/2 defense cases — break homing chase around corners and counter-fire"
+      ],
+      "cases": [
+        {
+          "seed": 439941,
+          "maze": "6x5",
+          "opponent": "laika",
+          "role": "attack",
+          "start_weapons": [
+            "0:homing"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 1,
+          "target_shots": 1,
+          "target_kills": 1,
+          "weapon_shots": {
+            "homing": 1
+          },
+          "weapon_kills": {
+            "homing": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 5.609848404255319,
+          "max_latency_ms": 12.277,
+          "total_ticks": 376,
+          "replay_path": null,
+          "elapsed_s": 2.173
+        },
+        {
+          "seed": 439942,
+          "maze": "6x5",
+          "opponent": "laika",
+          "role": "defend",
+          "start_weapons": [
+            "1:homing"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": false,
+          "lost": false,
+          "draw": true,
+          "kills": 1,
+          "deaths": 1,
+          "suicides": 0,
+          "shots_fired": 4,
+          "target_shots": 0,
+          "target_kills": 0,
+          "weapon_shots": {
+            "bullet": 4
+          },
+          "weapon_kills": {
+            "bullet": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 3.8068072916666664,
+          "max_latency_ms": 23.946,
+          "total_ticks": 192,
+          "replay_path": null,
+          "elapsed_s": 0.779
+        },
+        {
+          "seed": 439943,
+          "maze": "5x5",
+          "opponent": "laika",
+          "role": "attack",
+          "start_weapons": [
+            "0:homing"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": false,
+          "lost": true,
+          "draw": false,
+          "kills": 0,
+          "deaths": 1,
+          "suicides": 0,
+          "shots_fired": 0,
+          "target_shots": 0,
+          "target_kills": 0,
+          "weapon_shots": {},
+          "weapon_kills": {},
+          "timeouts": 0,
+          "avg_latency_ms": 1.316122807017544,
+          "max_latency_ms": 10.077,
+          "total_ticks": 114,
+          "replay_path": null,
+          "elapsed_s": 0.184
+        },
+        {
+          "seed": 439944,
+          "maze": "5x5",
+          "opponent": "laika",
+          "role": "defend",
+          "start_weapons": [
+            "1:homing"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 0,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 5,
+          "target_shots": 0,
+          "target_kills": 0,
+          "weapon_shots": {
+            "bullet": 5
+          },
+          "weapon_kills": {},
+          "timeouts": 0,
+          "avg_latency_ms": 5.6946532258064515,
+          "max_latency_ms": 12.88,
+          "total_ticks": 372,
+          "replay_path": null,
+          "elapsed_s": 2.181
+        }
+      ]
+    },
+    {
+      "key": "remote",
+      "title_zh": "遥控导弹迷宫穿行",
+      "title_en": "RC Missile Maze Steering",
+      "kind": "weapon",
+      "score": 68.8,
+      "grade": "B",
+      "breakdown": {
+        "win_pts": 41.2,
+        "mastery_pts": 12.5,
+        "safety_pts": 15.0
+      },
+      "wins": 3,
+      "losses": 0,
+      "draws": 1,
+      "kills": 3,
+      "target_shots": 3,
+      "target_kills": 1,
+      "suicides": 0,
+      "timeouts": 0,
+      "avg_latency_ms": 5.27,
+      "max_latency_ms": 31.85,
+      "hints": [
+        "remote: 3/4 wins (1 RC kills) — tighten missile steering around corners"
+      ],
+      "cases": [
+        {
+          "seed": 439951,
+          "maze": "5x5",
+          "opponent": "dummy",
+          "role": "attack",
+          "start_weapons": [
+            "0:remote"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": false,
+          "lost": false,
+          "draw": true,
+          "kills": 0,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 0,
+          "target_shots": 0,
+          "target_kills": 0,
+          "weapon_shots": {},
+          "weapon_kills": {},
+          "timeouts": 0,
+          "avg_latency_ms": 5.602046666666667,
+          "max_latency_ms": 11.734,
+          "total_ticks": 750,
+          "replay_path": null,
+          "elapsed_s": 4.265
+        },
+        {
+          "seed": 439952,
+          "maze": "6x5",
+          "opponent": "laika",
+          "role": "attack",
+          "start_weapons": [
+            "0:remote"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 9,
+          "target_shots": 1,
+          "target_kills": 0,
+          "weapon_shots": {
+            "bullet": 8,
+            "remote": 1
+          },
+          "weapon_kills": {
+            "bullet": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 5.706874015748031,
+          "max_latency_ms": 11.987,
+          "total_ticks": 381,
+          "replay_path": null,
+          "elapsed_s": 2.236
+        },
+        {
+          "seed": 439953,
+          "maze": "6x5",
+          "opponent": "dummy",
+          "role": "attack",
+          "start_weapons": [
+            "0:remote"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 1,
+          "target_shots": 1,
+          "target_kills": 1,
+          "weapon_shots": {
+            "remote": 1
+          },
+          "weapon_kills": {
+            "remote": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 4.425504424778761,
+          "max_latency_ms": 11.333,
+          "total_ticks": 113,
+          "replay_path": null,
+          "elapsed_s": 0.54
+        },
+        {
+          "seed": 439954,
+          "maze": "5x5",
+          "opponent": "laika",
+          "role": "attack",
+          "start_weapons": [
+            "0:remote"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 5,
+          "target_shots": 1,
+          "target_kills": 0,
+          "weapon_shots": {
+            "bullet": 4,
+            "remote": 1
+          },
+          "weapon_kills": {
+            "bullet": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 5.3509609375,
+          "max_latency_ms": 31.848,
+          "total_ticks": 128,
+          "replay_path": null,
+          "elapsed_s": 0.737
+        }
+      ]
+    },
+    {
+      "key": "death_ray",
+      "title_zh": "穿墙死光蓄力扫杀",
+      "title_en": "DeathRay Wall-Penetration",
+      "kind": "weapon",
+      "score": 95.0,
+      "grade": "S",
+      "breakdown": {
+        "win_pts": 55.0,
+        "mastery_pts": 25.0,
+        "safety_pts": 15.0
+      },
+      "wins": 4,
+      "losses": 0,
+      "draws": 0,
+      "kills": 4,
+      "target_shots": 4,
+      "target_kills": 3,
+      "suicides": 0,
+      "timeouts": 0,
+      "avg_latency_ms": 5.26,
+      "max_latency_ms": 10.96,
+      "hints": [],
+      "cases": [
+        {
+          "seed": 439961,
+          "maze": "5x5",
+          "opponent": "dummy",
+          "role": "attack",
+          "start_weapons": [
+            "0:death_ray"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 1,
+          "target_shots": 1,
+          "target_kills": 1,
+          "weapon_shots": {
+            "death_ray": 1
+          },
+          "weapon_kills": {
+            "death_ray": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 4.843522935779816,
+          "max_latency_ms": 10.033,
+          "total_ticks": 109,
+          "replay_path": null,
+          "elapsed_s": 0.568
+        },
+        {
+          "seed": 439962,
+          "maze": "6x5",
+          "opponent": "laika",
+          "role": "attack",
+          "start_weapons": [
+            "0:death_ray"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 1,
+          "target_shots": 1,
+          "target_kills": 1,
+          "weapon_shots": {
+            "death_ray": 1
+          },
+          "weapon_kills": {
+            "death_ray": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 5.265126213592233,
+          "max_latency_ms": 10.735,
+          "total_ticks": 103,
+          "replay_path": null,
+          "elapsed_s": 0.578
+        },
+        {
+          "seed": 439963,
+          "maze": "6x5",
+          "opponent": "dummy",
+          "role": "attack",
+          "start_weapons": [
+            "0:death_ray"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 1,
+          "target_shots": 1,
+          "target_kills": 1,
+          "weapon_shots": {
+            "death_ray": 1
+          },
+          "weapon_kills": {
+            "death_ray": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 5.08025,
+          "max_latency_ms": 10.714,
+          "total_ticks": 108,
+          "replay_path": null,
+          "elapsed_s": 0.589
+        },
+        {
+          "seed": 439964,
+          "maze": "5x5",
+          "opponent": "laika",
+          "role": "attack",
+          "start_weapons": [
+            "0:death_ray"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 6,
+          "target_shots": 1,
+          "target_kills": 0,
+          "weapon_shots": {
+            "bullet": 5,
+            "death_ray": 1
+          },
+          "weapon_kills": {
+            "bullet": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 5.842612021857923,
+          "max_latency_ms": 10.963,
+          "total_ticks": 183,
+          "replay_path": null,
+          "elapsed_s": 1.114
+        }
+      ]
+    },
+    {
+      "key": "mine",
+      "title_zh": "隐形地雷布雷与排雷",
+      "title_en": "Mine Trap & Evasion",
+      "kind": "mixed",
+      "score": 53.8,
+      "grade": "C",
+      "breakdown": {
+        "win_pts": 27.5,
+        "mastery_pts": 11.2,
+        "safety_pts": 15.0
+      },
+      "wins": 2,
+      "losses": 2,
+      "draws": 0,
+      "kills": 1,
+      "target_shots": 4,
+      "target_kills": 0,
+      "suicides": 0,
+      "timeouts": 0,
+      "avg_latency_ms": 4.79,
+      "max_latency_ms": 12.18,
+      "hints": [
+        "mine: died in 1/2 defense cases — remember enemy mine drop spots and detour around traps"
+      ],
+      "cases": [
+        {
+          "seed": 439971,
+          "maze": "5x5",
+          "opponent": "laika",
+          "role": "attack",
+          "start_weapons": [
+            "0:mine"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 5,
+          "target_shots": 3,
+          "target_kills": 0,
+          "weapon_shots": {
+            "bullet": 2,
+            "mine": 3
+          },
+          "weapon_kills": {
+            "bullet": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 5.492505016722408,
+          "max_latency_ms": 11.043,
+          "total_ticks": 299,
+          "replay_path": null,
+          "elapsed_s": 1.695
+        },
+        {
+          "seed": 439972,
+          "maze": "5x5",
+          "opponent": "laika",
+          "role": "defend",
+          "start_weapons": [
+            "1:mine"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 0,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 5,
+          "target_shots": 0,
+          "target_kills": 0,
+          "weapon_shots": {
+            "bullet": 5
+          },
+          "weapon_kills": {},
+          "timeouts": 0,
+          "avg_latency_ms": 5.975796825396825,
+          "max_latency_ms": 10.543,
+          "total_ticks": 315,
+          "replay_path": null,
+          "elapsed_s": 1.941
+        },
+        {
+          "seed": 439973,
+          "maze": "6x5",
+          "opponent": "laika",
+          "role": "attack",
+          "start_weapons": [
+            "0:mine"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": false,
+          "lost": true,
+          "draw": false,
+          "kills": 0,
+          "deaths": 1,
+          "suicides": 0,
+          "shots_fired": 1,
+          "target_shots": 1,
+          "target_kills": 0,
+          "weapon_shots": {
+            "mine": 1
+          },
+          "weapon_kills": {},
+          "timeouts": 0,
+          "avg_latency_ms": 3.6313673469387755,
+          "max_latency_ms": 11.64,
+          "total_ticks": 245,
+          "replay_path": null,
+          "elapsed_s": 0.931
+        },
+        {
+          "seed": 439974,
+          "maze": "6x5",
+          "opponent": "laika",
+          "role": "defend",
+          "start_weapons": [
+            "1:mine"
+          ],
+          "start_equips": [],
+          "ok": true,
+          "error": null,
+          "won": false,
+          "lost": true,
+          "draw": false,
+          "kills": 0,
+          "deaths": 1,
+          "suicides": 0,
+          "shots_fired": 5,
+          "target_shots": 0,
+          "target_kills": 0,
+          "weapon_shots": {
+            "bullet": 5
+          },
+          "weapon_kills": {},
+          "timeouts": 0,
+          "avg_latency_ms": 4.043407239819005,
+          "max_latency_ms": 12.181,
+          "total_ticks": 221,
+          "replay_path": null,
+          "elapsed_s": 0.943
+        }
+      ]
+    },
+    {
+      "key": "el_toro",
+      "title_zh": "蛮牛冲锋与反弹",
+      "title_en": "El Toro Charge & Deflect",
+      "kind": "equip",
+      "score": 79.8,
+      "grade": "B",
+      "breakdown": {
+        "win_pts": 41.2,
+        "mastery_pts": 23.5,
+        "safety_pts": 15.0
+      },
+      "wins": 3,
+      "losses": 1,
+      "draws": 0,
+      "kills": 3,
+      "target_shots": 4,
+      "target_kills": 0,
+      "suicides": 0,
+      "timeouts": 0,
+      "avg_latency_ms": 4.94,
+      "max_latency_ms": 11.48,
+      "hints": [
+        "el_toro: 3/4 wins — leverage El Toro speed & frontal bullet deflection to close distance aggressively"
+      ],
+      "cases": [
+        {
+          "seed": 439981,
+          "maze": "5x5",
+          "opponent": "dummy",
+          "role": "equip",
+          "start_weapons": [],
+          "start_equips": [
+            "0:el_toro"
+          ],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 6,
+          "target_shots": 1,
+          "target_kills": 0,
+          "weapon_shots": {
+            "bullet": 5,
+            "el_toro": 1
+          },
+          "weapon_kills": {
+            "bullet": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 5.8322529411764705,
+          "max_latency_ms": 11.209,
+          "total_ticks": 170,
+          "replay_path": null,
+          "elapsed_s": 1.028
+        },
+        {
+          "seed": 439982,
+          "maze": "6x5",
+          "opponent": "laika",
+          "role": "equip",
+          "start_weapons": [],
+          "start_equips": [
+            "0:el_toro"
+          ],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 6,
+          "target_shots": 1,
+          "target_kills": 0,
+          "weapon_shots": {
+            "bullet": 5,
+            "el_toro": 1
+          },
+          "weapon_kills": {
+            "bullet": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 5.790740540540541,
+          "max_latency_ms": 11.48,
+          "total_ticks": 185,
+          "replay_path": null,
+          "elapsed_s": 1.128
+        },
+        {
+          "seed": 439983,
+          "maze": "6x5",
+          "opponent": "dummy",
+          "role": "equip",
+          "start_weapons": [],
+          "start_equips": [
+            "0:el_toro"
+          ],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 6,
+          "target_shots": 1,
+          "target_kills": 0,
+          "weapon_shots": {
+            "bullet": 5,
+            "el_toro": 1
+          },
+          "weapon_kills": {
+            "bullet": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 6.122680981595092,
+          "max_latency_ms": 11.233,
+          "total_ticks": 163,
+          "replay_path": null,
+          "elapsed_s": 1.042
+        },
+        {
+          "seed": 439984,
+          "maze": "5x5",
+          "opponent": "laika",
+          "role": "equip",
+          "start_weapons": [],
+          "start_equips": [
+            "0:el_toro"
+          ],
+          "ok": true,
+          "error": null,
+          "won": false,
+          "lost": true,
+          "draw": false,
+          "kills": 0,
+          "deaths": 1,
+          "suicides": 0,
+          "shots_fired": 1,
+          "target_shots": 1,
+          "target_kills": 0,
+          "weapon_shots": {
+            "el_toro": 1
+          },
+          "weapon_kills": {},
+          "timeouts": 0,
+          "avg_latency_ms": 2.006451923076923,
+          "max_latency_ms": 10.248,
+          "total_ticks": 104,
+          "replay_path": null,
+          "elapsed_s": 0.245
+        }
+      ]
+    },
+    {
+      "key": "shield",
+      "title_zh": "能量护盾顶弹推进",
+      "title_en": "Shield Push-In",
+      "kind": "equip",
+      "score": 100.0,
+      "grade": "S",
+      "breakdown": {
+        "win_pts": 55.0,
+        "mastery_pts": 30.0,
+        "safety_pts": 15.0
+      },
+      "wins": 4,
+      "losses": 0,
+      "draws": 0,
+      "kills": 4,
+      "target_shots": 0,
+      "target_kills": 0,
+      "suicides": 0,
+      "timeouts": 0,
+      "avg_latency_ms": 5.75,
+      "max_latency_ms": 11.87,
+      "hints": [],
+      "cases": [
+        {
+          "seed": 439991,
+          "maze": "5x5",
+          "opponent": "laika",
+          "role": "equip",
+          "start_weapons": [],
+          "start_equips": [
+            "0:shield"
+          ],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 5,
+          "target_shots": 0,
+          "target_kills": 0,
+          "weapon_shots": {
+            "bullet": 5
+          },
+          "weapon_kills": {
+            "bullet": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 5.6666842105263155,
+          "max_latency_ms": 11.87,
+          "total_ticks": 114,
+          "replay_path": null,
+          "elapsed_s": 0.689
+        },
+        {
+          "seed": 439992,
+          "maze": "6x5",
+          "opponent": "laika",
+          "role": "equip",
+          "start_weapons": [],
+          "start_equips": [
+            "0:shield"
+          ],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 5,
+          "target_shots": 0,
+          "target_kills": 0,
+          "weapon_shots": {
+            "bullet": 5
+          },
+          "weapon_kills": {
+            "bullet": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 5.49881746031746,
+          "max_latency_ms": 10.423,
+          "total_ticks": 126,
+          "replay_path": null,
+          "elapsed_s": 0.738
+        },
+        {
+          "seed": 439993,
+          "maze": "5x5",
+          "opponent": "laika",
+          "role": "equip",
+          "start_weapons": [],
+          "start_equips": [
+            "0:shield"
+          ],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 2,
+          "target_shots": 0,
+          "target_kills": 0,
+          "weapon_shots": {
+            "bullet": 2
+          },
+          "weapon_kills": {
+            "bullet": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 5.788345454545454,
+          "max_latency_ms": 9.64,
+          "total_ticks": 110,
+          "replay_path": null,
+          "elapsed_s": 0.674
+        },
+        {
+          "seed": 439994,
+          "maze": "6x5",
+          "opponent": "laika",
+          "role": "equip",
+          "start_weapons": [],
+          "start_equips": [
+            "0:shield"
+          ],
+          "ok": true,
+          "error": null,
+          "won": true,
+          "lost": false,
+          "draw": false,
+          "kills": 1,
+          "deaths": 0,
+          "suicides": 0,
+          "shots_fired": 5,
+          "target_shots": 0,
+          "target_kills": 0,
+          "weapon_shots": {
+            "bullet": 5
+          },
+          "weapon_kills": {
+            "bullet": 1
+          },
+          "timeouts": 0,
+          "avg_latency_ms": 6.053135135135135,
+          "max_latency_ms": 10.79,
+          "total_ticks": 222,
+          "replay_path": null,
+          "elapsed_s": 1.388
+        }
+      ]
+    }
+  ]
+}

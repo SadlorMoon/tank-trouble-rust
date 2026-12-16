@@ -1,0 +1,966 @@
+{
+  "candidate": "StarterRust",
+  "bot_spec": "cmd:logs/starter.exe",
+  "mode": "classic",
+  "seeds_per_opponent": 6,
+  "elapsed_s": 1.57,
+  "overall": {
+    "wins": 0,
+    "losses": 43,
+    "draws": 17,
+    "errors": 0,
+    "win_rate_pct": 0.0,
+    "points_pct": 14.17,
+    "weighted_points_pct": 14.25,
+    "composite_score": 4.25,
+    "suicides": 36,
+    "timeouts": 0,
+    "avg_latency_ms": 0.15,
+    "max_latency_ms": 37.863
+  },
+  "per_opponent": {
+    "laika": {
+      "name": "Laika",
+      "wins": 0,
+      "losses": 3,
+      "draws": 9,
+      "errors": 0,
+      "win_rate_pct": 0.0,
+      "points_pct": 37.5,
+      "suicides": 9,
+      "timeouts": 0,
+      "avg_latency_ms": 0.288,
+      "max_latency_ms": 37.863,
+      "weapon_kills": {
+        "bullet": 8
+      }
+    },
+    "master": {
+      "name": "Master4399",
+      "wins": 0,
+      "losses": 10,
+      "draws": 2,
+      "errors": 0,
+      "win_rate_pct": 0.0,
+      "points_pct": 8.33,
+      "suicides": 6,
+      "timeouts": 0,
+      "avg_latency_ms": 0.15,
+      "max_latency_ms": 21.407,
+      "weapon_kills": {
+        "bullet": 1
+      }
+    },
+    "sniper": {
+      "name": "Sniper",
+      "wins": 0,
+      "losses": 9,
+      "draws": 3,
+      "errors": 0,
+      "win_rate_pct": 0.0,
+      "points_pct": 12.5,
+      "suicides": 8,
+      "timeouts": 0,
+      "avg_latency_ms": 0.112,
+      "max_latency_ms": 19.641,
+      "weapon_kills": {
+        "bullet": 2
+      }
+    },
+    "rusher": {
+      "name": "Rusher",
+      "wins": 0,
+      "losses": 11,
+      "draws": 1,
+      "errors": 0,
+      "win_rate_pct": 0.0,
+      "points_pct": 4.17,
+      "suicides": 7,
+      "timeouts": 0,
+      "avg_latency_ms": 0.119,
+      "max_latency_ms": 1.221,
+      "weapon_kills": {
+        "bullet": 1
+      }
+    },
+    "trapper": {
+      "name": "Trapper",
+      "wins": 0,
+      "losses": 10,
+      "draws": 2,
+      "errors": 0,
+      "win_rate_pct": 0.0,
+      "points_pct": 8.33,
+      "suicides": 6,
+      "timeouts": 0,
+      "avg_latency_ms": 0.083,
+      "max_latency_ms": 4.262,
+      "weapon_kills": {}
+    }
+  },
+  "death_autopsy": {
+    "fatal_weapon_counts": {
+      "SUICIDE:bullet": 36,
+      "bullet": 24
+    },
+    "sample_deaths": [
+      {
+        "opp": "Laika",
+        "seed": 4467,
+        "cand_slot": 0,
+        "tick": 45,
+        "weapon": "bullet",
+        "suicide": true,
+        "last_thoughts": [
+          "Rust开火",
+          "laika:Aiming"
+        ],
+        "tanks_summary": [
+          {
+            "id": 0,
+            "x": 279.1127040354319,
+            "y": 135.0702720217611,
+            "angle": 180.0,
+            "alive": false,
+            "weapon": "bullet"
+          },
+          {
+            "id": 1,
+            "x": 279.91011235955057,
+            "y": 217.70786516853934,
+            "angle": 80.0,
+            "alive": true,
+            "weapon": "bullet"
+          }
+        ],
+        "keyframes": [
+          {
+            "tick": 35,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 297.4031246019788,
+                "y": 93.02506906627339,
+                "angle": 250.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 279.91011235955057,
+                "y": 217.70786516853934,
+                "angle": 70.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "Rust巡航",
+              "laika:Dodging"
+            ]
+          },
+          {
+            "tick": 40,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 280.66178247868424,
+                "y": 110.36123632848387,
+                "angle": 200.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 279.91011235955057,
+                "y": 217.70786516853934,
+                "angle": 120.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "Rust巡航",
+              "laika:Dodging"
+            ]
+          },
+          {
+            "tick": 45,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 279.1127040354319,
+                "y": 135.0702720217611,
+                "angle": 180.0,
+                "alive": false,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 279.91011235955057,
+                "y": 217.70786516853934,
+                "angle": 80.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "Rust开火",
+              "laika:Aiming"
+            ]
+          }
+        ]
+      },
+      {
+        "opp": "Laika",
+        "seed": 4399,
+        "cand_slot": 1,
+        "tick": 53,
+        "weapon": "bullet",
+        "suicide": true,
+        "last_thoughts": [
+          "laika:Aiming",
+          "Rust开火"
+        ],
+        "tanks_summary": [
+          {
+            "id": 0,
+            "x": 110.94798861130374,
+            "y": 119.38299118170784,
+            "angle": 100.0,
+            "alive": true,
+            "weapon": "bullet"
+          },
+          {
+            "id": 1,
+            "x": 241.83156006591162,
+            "y": 122.82546741127352,
+            "angle": 270.0,
+            "alive": false,
+            "weapon": "bullet"
+          }
+        ],
+        "keyframes": [
+          {
+            "tick": 43,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 110.94798861130374,
+                "y": 119.38299118170784,
+                "angle": 100.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 272.2545804547666,
+                "y": 141.08293702533683,
+                "angle": 350.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "laika:Firing",
+              "Rust巡航"
+            ]
+          },
+          {
+            "tick": 48,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 110.94798861130374,
+                "y": 119.38299118170784,
+                "angle": 100.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 261.04296404340147,
+                "y": 125.651470897476,
+                "angle": 300.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "laika:Firing",
+              "Rust巡航"
+            ]
+          },
+          {
+            "tick": 53,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 110.94798861130374,
+                "y": 119.38299118170784,
+                "angle": 100.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 241.83156006591162,
+                "y": 122.82546741127352,
+                "angle": 270.0,
+                "alive": false,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "laika:Aiming",
+              "Rust开火"
+            ]
+          }
+        ]
+      },
+      {
+        "opp": "Laika",
+        "seed": 4399,
+        "cand_slot": 0,
+        "tick": 68,
+        "weapon": "bullet",
+        "suicide": true,
+        "last_thoughts": [
+          "Rust开火",
+          "laika:Aiming"
+        ],
+        "tanks_summary": [
+          {
+            "id": 0,
+            "x": 271.2724268871338,
+            "y": 153.89069023131893,
+            "angle": 180.0,
+            "alive": false,
+            "weapon": "bullet"
+          },
+          {
+            "id": 1,
+            "x": 275.1093329814839,
+            "y": 224.70662777141953,
+            "angle": 90.0,
+            "alive": true,
+            "weapon": "bullet"
+          }
+        ],
+        "keyframes": [
+          {
+            "tick": 58,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 253.0149572730705,
+                "y": 123.46766984246395,
+                "angle": 100.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 275.1093329814839,
+                "y": 224.70662777141953,
+                "angle": 170.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "Rust巡航",
+              "laika:Firing"
+            ]
+          },
+          {
+            "tick": 63,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 268.4464234009313,
+                "y": 134.67928625382905,
+                "angle": 150.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 275.1093329814839,
+                "y": 224.70662777141953,
+                "angle": 140.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "Rust巡航",
+              "laika:Aiming"
+            ]
+          },
+          {
+            "tick": 68,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 271.2724268871338,
+                "y": 153.89069023131893,
+                "angle": 180.0,
+                "alive": false,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 275.1093329814839,
+                "y": 224.70662777141953,
+                "angle": 90.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "Rust开火",
+              "laika:Aiming"
+            ]
+          }
+        ]
+      },
+      {
+        "opp": "Laika",
+        "seed": 4467,
+        "cand_slot": 1,
+        "tick": 45,
+        "weapon": "bullet",
+        "suicide": false,
+        "last_thoughts": [
+          "laika:Firing",
+          "Rust巡航"
+        ],
+        "tanks_summary": [
+          {
+            "id": 0,
+            "x": 279.91011235955057,
+            "y": 31.10112359550562,
+            "angle": 160.0,
+            "alive": true,
+            "weapon": "bullet"
+          },
+          {
+            "id": 1,
+            "x": 336.00362904016055,
+            "y": 85.0053059685881,
+            "angle": 40.0,
+            "alive": false,
+            "weapon": "bullet"
+          }
+        ],
+        "keyframes": [
+          {
+            "tick": 35,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 279.91011235955057,
+                "y": 31.10112359550562,
+                "angle": 190.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 290.2205085396619,
+                "y": 100.86891506010996,
+                "angle": 60.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "laika:Dodging",
+              "Rust巡航"
+            ]
+          },
+          {
+            "tick": 40,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 279.91011235955057,
+                "y": 31.10112359550562,
+                "angle": 160.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 314.34259497310927,
+                "y": 95.57009818512428,
+                "angle": 90.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "laika:Dodging",
+              "Rust巡航"
+            ]
+          },
+          {
+            "tick": 45,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 279.91011235955057,
+                "y": 31.10112359550562,
+                "angle": 160.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 336.00362904016055,
+                "y": 85.0053059685881,
+                "angle": 40.0,
+                "alive": false,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "laika:Firing",
+              "Rust巡航"
+            ]
+          }
+        ]
+      },
+      {
+        "opp": "Laika",
+        "seed": 4450,
+        "cand_slot": 0,
+        "tick": 61,
+        "weapon": "bullet",
+        "suicide": true,
+        "last_thoughts": [
+          "Rust开火",
+          "laika:Dodging"
+        ],
+        "tanks_summary": [
+          {
+            "id": 0,
+            "x": 230.51564497511634,
+            "y": 184.43991619522106,
+            "angle": 300.0,
+            "alive": false,
+            "weapon": "bullet"
+          },
+          {
+            "id": 1,
+            "x": 37.51533888627212,
+            "y": 85.60502845858863,
+            "angle": 320.0,
+            "alive": true,
+            "weapon": "bullet"
+          }
+        ],
+        "keyframes": [
+          {
+            "tick": 51,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 264.1816646452327,
+                "y": 229.40410425932544,
+                "angle": 0.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 37.51533888627212,
+                "y": 85.60502845858863,
+                "angle": 220.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "Rust巡航",
+              "laika:Aiming"
+            ]
+          },
+          {
+            "tick": 56,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 255.6601119869982,
+                "y": 201.13785130007804,
+                "angle": 320.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 37.51533888627212,
+                "y": 85.60502845858863,
+                "angle": 270.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "Rust巡航",
+              "laika:Aiming"
+            ]
+          },
+          {
+            "tick": 61,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 230.51564497511634,
+                "y": 184.43991619522106,
+                "angle": 300.0,
+                "alive": false,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 37.51533888627212,
+                "y": 85.60502845858863,
+                "angle": 320.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "Rust开火",
+              "laika:Dodging"
+            ]
+          }
+        ]
+      },
+      {
+        "opp": "Laika",
+        "seed": 4433,
+        "cand_slot": 1,
+        "tick": 28,
+        "weapon": "bullet",
+        "suicide": true,
+        "last_thoughts": [
+          "laika:Dodging",
+          "Rust开火"
+        ],
+        "tanks_summary": [
+          {
+            "id": 0,
+            "x": 313.89690721649487,
+            "y": 199.75257731958763,
+            "angle": 20.0,
+            "alive": true,
+            "weapon": "bullet"
+          },
+          {
+            "id": 1,
+            "x": 317.28686556026315,
+            "y": 107.69497760075856,
+            "angle": 180.0,
+            "alive": false,
+            "weapon": "bullet"
+          }
+        ],
+        "keyframes": [
+          {
+            "tick": 20,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 313.89690721649487,
+                "y": 199.75257731958763,
+                "angle": 310.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 329.9701065630336,
+                "y": 75.68225874839149,
+                "angle": 240.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "laika:Aiming",
+              "Rust巡航"
+            ]
+          },
+          {
+            "tick": 25,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 313.89690721649487,
+                "y": 199.75257731958763,
+                "angle": 0.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 317.6049698591427,
+                "y": 94.01432779590439,
+                "angle": 190.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "laika:Aiming",
+              "Rust开火"
+            ]
+          },
+          {
+            "tick": 28,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 313.89690721649487,
+                "y": 199.75257731958763,
+                "angle": 20.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 317.28686556026315,
+                "y": 107.69497760075856,
+                "angle": 180.0,
+                "alive": false,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "laika:Dodging",
+              "Rust开火"
+            ]
+          }
+        ]
+      },
+      {
+        "opp": "Laika",
+        "seed": 4484,
+        "cand_slot": 0,
+        "tick": 104,
+        "weapon": "bullet",
+        "suicide": true,
+        "last_thoughts": [
+          "Rust开火",
+          "laika:Aiming"
+        ],
+        "tanks_summary": [
+          {
+            "id": 0,
+            "x": 162.74737505301638,
+            "y": 99.66043213019029,
+            "angle": 300.0,
+            "alive": false,
+            "weapon": "bullet"
+          },
+          {
+            "id": 1,
+            "x": 134.11678814084704,
+            "y": 79.39826546788429,
+            "angle": 110.0,
+            "alive": true,
+            "weapon": "bullet"
+          }
+        ],
+        "keyframes": [
+          {
+            "tick": 94,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 177.54844623756247,
+                "y": 124.66454066283572,
+                "angle": 2.842170943040401e-14,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 134.11678814084704,
+                "y": 79.39826546788429,
+                "angle": 10.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "Rust巡航",
+              "laika:Aiming"
+            ]
+          },
+          {
+            "tick": 99,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 174.96461627949878,
+                "y": 109.3326670923344,
+                "angle": 330.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 134.11678814084704,
+                "y": 79.39826546788429,
+                "angle": 60.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "Rust巡航",
+              "laika:Aiming"
+            ]
+          },
+          {
+            "tick": 104,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 162.74737505301638,
+                "y": 99.66043213019029,
+                "angle": 300.0,
+                "alive": false,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 134.11678814084704,
+                "y": 79.39826546788429,
+                "angle": 110.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "Rust开火",
+              "laika:Aiming"
+            ]
+          }
+        ]
+      },
+      {
+        "opp": "Laika",
+        "seed": 4484,
+        "cand_slot": 1,
+        "tick": 59,
+        "weapon": "bullet",
+        "suicide": true,
+        "last_thoughts": [
+          "laika:Pursuing",
+          "Rust开火"
+        ],
+        "tanks_summary": [
+          {
+            "id": 0,
+            "x": 180.44641808892766,
+            "y": 294.78967997394597,
+            "angle": 50.0,
+            "alive": true,
+            "weapon": "bullet"
+          },
+          {
+            "id": 1,
+            "x": 176.58521304559812,
+            "y": 127.16112035308237,
+            "angle": 180.0,
+            "alive": false,
+            "weapon": "bullet"
+          }
+        ],
+        "keyframes": [
+          {
+            "tick": 49,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 149.91879041444662,
+                "y": 299.22893883394124,
+                "angle": 90.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 164.9685183305288,
+                "y": 100.45718070391077,
+                "angle": 110.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "laika:Pursuing",
+              "Rust巡航"
+            ]
+          },
+          {
+            "tick": 54,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 165.72125955024887,
+                "y": 299.22893883394124,
+                "angle": 90.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 175.60135533169353,
+                "y": 111.46780574021086,
+                "angle": 160.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "laika:Pursuing",
+              "Rust巡航"
+            ]
+          },
+          {
+            "tick": 59,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 180.44641808892766,
+                "y": 294.78967997394597,
+                "angle": 50.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 176.58521304559812,
+                "y": 127.16112035308237,
+                "angle": 180.0,
+                "alive": false,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "laika:Pursuing",
+              "Rust开火"
+            ]
+          }
+        ]
+      }
+    ],
+    "worst_loss_replay": null
+  }
+}

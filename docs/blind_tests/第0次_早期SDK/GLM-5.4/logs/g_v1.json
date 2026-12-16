@@ -1,0 +1,969 @@
+{
+  "candidate": "V1",
+  "bot_spec": "cmd:bot/dist/tankbot.exe",
+  "mode": "classic",
+  "seeds_per_opponent": 10,
+  "elapsed_s": 8.19,
+  "overall": {
+    "wins": 23,
+    "losses": 62,
+    "draws": 15,
+    "errors": 0,
+    "win_rate_pct": 23.0,
+    "points_pct": 30.5,
+    "weighted_points_pct": 30.35,
+    "composite_score": 19.95,
+    "suicides": 51,
+    "timeouts": 4,
+    "avg_latency_ms": 1.779,
+    "max_latency_ms": 86.11
+  },
+  "per_opponent": {
+    "laika": {
+      "name": "Laika",
+      "wins": 5,
+      "losses": 9,
+      "draws": 6,
+      "errors": 0,
+      "win_rate_pct": 25.0,
+      "points_pct": 40.0,
+      "suicides": 9,
+      "timeouts": 4,
+      "avg_latency_ms": 2.059,
+      "max_latency_ms": 86.11,
+      "weapon_kills": {
+        "bullet": 10
+      }
+    },
+    "master": {
+      "name": "Master4399",
+      "wins": 5,
+      "losses": 14,
+      "draws": 1,
+      "errors": 0,
+      "win_rate_pct": 25.0,
+      "points_pct": 27.5,
+      "suicides": 11,
+      "timeouts": 0,
+      "avg_latency_ms": 1.939,
+      "max_latency_ms": 68.169,
+      "weapon_kills": {
+        "bullet": 3
+      }
+    },
+    "sniper": {
+      "name": "Sniper",
+      "wins": 4,
+      "losses": 14,
+      "draws": 2,
+      "errors": 0,
+      "win_rate_pct": 20.0,
+      "points_pct": 25.0,
+      "suicides": 12,
+      "timeouts": 0,
+      "avg_latency_ms": 1.806,
+      "max_latency_ms": 29.504,
+      "weapon_kills": {
+        "bullet": 5
+      }
+    },
+    "rusher": {
+      "name": "Rusher",
+      "wins": 6,
+      "losses": 10,
+      "draws": 4,
+      "errors": 0,
+      "win_rate_pct": 30.0,
+      "points_pct": 40.0,
+      "suicides": 6,
+      "timeouts": 0,
+      "avg_latency_ms": 1.666,
+      "max_latency_ms": 6.912,
+      "weapon_kills": {
+        "bullet": 4
+      }
+    },
+    "trapper": {
+      "name": "Trapper",
+      "wins": 3,
+      "losses": 15,
+      "draws": 2,
+      "errors": 0,
+      "win_rate_pct": 15.0,
+      "points_pct": 20.0,
+      "suicides": 13,
+      "timeouts": 0,
+      "avg_latency_ms": 1.424,
+      "max_latency_ms": 6.594,
+      "weapon_kills": {
+        "bullet": 2
+      }
+    }
+  },
+  "death_autopsy": {
+    "fatal_weapon_counts": {
+      "SUICIDE:bullet": 51,
+      "bullet": 25,
+      "death_ray": 1
+    },
+    "sample_deaths": [
+      {
+        "opp": "Laika",
+        "seed": 4399,
+        "cand_slot": 0,
+        "tick": 32,
+        "weapon": "bullet",
+        "suicide": true,
+        "last_thoughts": [
+          "直瞄射击",
+          "laika:Pursuing"
+        ],
+        "tanks_summary": [
+          {
+            "id": 0,
+            "x": 146.68392571293185,
+            "y": 122.64490133244118,
+            "angle": 90.0,
+            "alive": false,
+            "weapon": "bullet"
+          },
+          {
+            "id": 1,
+            "x": 275.7949114160562,
+            "y": 244.35820975161087,
+            "angle": 0.0,
+            "alive": true,
+            "weapon": "bullet"
+          }
+        ],
+        "keyframes": [
+          {
+            "tick": 25,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 119.11469494370098,
+                "y": 122.64490133244118,
+                "angle": 90.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 270.7692307692308,
+                "y": 270.7692307692308,
+                "angle": 39.99999999999997,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "巡航",
+              "laika:Pursuing"
+            ]
+          },
+          {
+            "tick": 30,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 138.80700263600875,
+                "y": 122.64490133244118,
+                "angle": 90.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 275.7949114160562,
+                "y": 252.23513282853398,
+                "angle": 0.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "直瞄射击",
+              "laika:Pursuing"
+            ]
+          },
+          {
+            "tick": 32,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 146.68392571293185,
+                "y": 122.64490133244118,
+                "angle": 90.0,
+                "alive": false,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 275.7949114160562,
+                "y": 244.35820975161087,
+                "angle": 0.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "直瞄射击",
+              "laika:Pursuing"
+            ]
+          }
+        ]
+      },
+      {
+        "opp": "Laika",
+        "seed": 4416,
+        "cand_slot": 1,
+        "tick": 22,
+        "weapon": "bullet",
+        "suicide": false,
+        "last_thoughts": [
+          "laika:Firing",
+          "避弹"
+        ],
+        "tanks_summary": [
+          {
+            "id": 0,
+            "x": 84.21052631578947,
+            "y": 308.77192982456137,
+            "angle": 210.0,
+            "alive": true,
+            "weapon": "bullet"
+          },
+          {
+            "id": 1,
+            "x": 70.16193103792152,
+            "y": 346.0135434297405,
+            "angle": 40.0,
+            "alive": false,
+            "weapon": "bullet"
+          }
+        ],
+        "keyframes": [
+          {
+            "tick": 15,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 84.21052631578947,
+                "y": 308.77192982456137,
+                "angle": 180.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 52.020166889188324,
+                "y": 361.87181255909445,
+                "angle": 50.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "laika:Aiming",
+              "巡航"
+            ]
+          },
+          {
+            "tick": 20,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 84.21052631578947,
+                "y": 308.77192982456137,
+                "angle": 210.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 69.22256841887769,
+                "y": 347.43728378016806,
+                "angle": 50.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "laika:Firing",
+              "避弹"
+            ]
+          },
+          {
+            "tick": 22,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 84.21052631578947,
+                "y": 308.77192982456137,
+                "angle": 210.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 70.16193103792152,
+                "y": 346.0135434297405,
+                "angle": 40.0,
+                "alive": false,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "laika:Firing",
+              "避弹"
+            ]
+          }
+        ]
+      },
+      {
+        "opp": "Laika",
+        "seed": 4484,
+        "cand_slot": 0,
+        "tick": 58,
+        "weapon": "bullet",
+        "suicide": true,
+        "last_thoughts": [
+          "直瞄射击",
+          "laika:Pursuing"
+        ],
+        "tanks_summary": [
+          {
+            "id": 0,
+            "x": 171.83259557193978,
+            "y": 265.76293252050374,
+            "angle": 10.000000000000028,
+            "alive": false,
+            "weapon": "bullet"
+          },
+          {
+            "id": 1,
+            "x": 133.0358355891017,
+            "y": 76.42837274046212,
+            "angle": 160.0,
+            "alive": true,
+            "weapon": "bullet"
+          }
+        ],
+        "keyframes": [
+          {
+            "tick": 48,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 164.41247530143713,
+                "y": 286.19830112498573,
+                "angle": 40.00000000000003,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 119.24250476077654,
+                "y": 59.943611818512245,
+                "angle": 80.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "巡航",
+              "laika:Pursuing"
+            ]
+          },
+          {
+            "tick": 53,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 169.10520103935227,
+                "y": 278.0702617209307,
+                "angle": 20.00000000000003,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 124.63345656085257,
+                "y": 63.18282245425367,
+                "angle": 130.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "巡航",
+              "laika:Pursuing"
+            ]
+          },
+          {
+            "tick": 58,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 171.83259557193978,
+                "y": 265.76293252050374,
+                "angle": 10.000000000000028,
+                "alive": false,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 133.0358355891017,
+                "y": 76.42837274046212,
+                "angle": 160.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "直瞄射击",
+              "laika:Pursuing"
+            ]
+          }
+        ]
+      },
+      {
+        "opp": "Laika",
+        "seed": 4433,
+        "cand_slot": 0,
+        "tick": 95,
+        "weapon": "bullet",
+        "suicide": true,
+        "last_thoughts": [
+          "直瞄射击",
+          "laika:Aiming"
+        ],
+        "tanks_summary": [
+          {
+            "id": 0,
+            "x": 325.6367196445952,
+            "y": 129.99074951655547,
+            "angle": 0.0,
+            "alive": false,
+            "weapon": "bullet"
+          },
+          {
+            "id": 1,
+            "x": 321.51955207370116,
+            "y": 86.02724751782695,
+            "angle": 240.0,
+            "alive": true,
+            "weapon": "bullet"
+          }
+        ],
+        "keyframes": [
+          {
+            "tick": 85,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 325.6367196445952,
+                "y": 175.6484814753178,
+                "angle": 0.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 348.69770745083775,
+                "y": 88.8843720827162,
+                "angle": 270.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "避弹",
+              "laika:Recovering"
+            ]
+          },
+          {
+            "tick": 90,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 325.6367196445952,
+                "y": 152.81961549593663,
+                "angle": 0.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 326.0159609154953,
+                "y": 86.82008571293139,
+                "angle": 280.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "避弹",
+              "laika:Recovering"
+            ]
+          },
+          {
+            "tick": 95,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 325.6367196445952,
+                "y": 129.99074951655547,
+                "angle": 0.0,
+                "alive": false,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 321.51955207370116,
+                "y": 86.02724751782695,
+                "angle": 240.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "直瞄射击",
+              "laika:Aiming"
+            ]
+          }
+        ]
+      },
+      {
+        "opp": "Laika",
+        "seed": 4467,
+        "cand_slot": 1,
+        "tick": 106,
+        "weapon": "bullet",
+        "suicide": false,
+        "last_thoughts": [
+          "laika:Firing",
+          "避弹"
+        ],
+        "tanks_summary": [
+          {
+            "id": 0,
+            "x": 225.39616733412154,
+            "y": 29.189311323153238,
+            "angle": 200.0,
+            "alive": true,
+            "weapon": "bullet"
+          },
+          {
+            "id": 1,
+            "x": 210.2445071853503,
+            "y": 65.10141553104378,
+            "angle": 230.0,
+            "alive": false,
+            "weapon": "bullet"
+          }
+        ],
+        "keyframes": [
+          {
+            "tick": 96,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 225.39616733412154,
+                "y": 29.189311323153238,
+                "angle": 130.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 210.05976195323368,
+                "y": 66.05093602543583,
+                "angle": 250.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "laika:Aiming",
+              "避弹"
+            ]
+          },
+          {
+            "tick": 101,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 225.39616733412154,
+                "y": 29.189311323153238,
+                "angle": 180.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 204.6361529845836,
+                "y": 67.8509147162034,
+                "angle": 260.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "laika:Aiming",
+              "避弹"
+            ]
+          },
+          {
+            "tick": 106,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 225.39616733412154,
+                "y": 29.189311323153238,
+                "angle": 200.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 210.2445071853503,
+                "y": 65.10141553104378,
+                "angle": 230.0,
+                "alive": false,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "laika:Firing",
+              "避弹"
+            ]
+          }
+        ]
+      },
+      {
+        "opp": "Laika",
+        "seed": 4450,
+        "cand_slot": 0,
+        "tick": 196,
+        "weapon": "bullet",
+        "suicide": false,
+        "last_thoughts": [
+          "避弹",
+          "laika:Firing"
+        ],
+        "tanks_summary": [
+          {
+            "id": 0,
+            "x": 83.67351991601438,
+            "y": 35.35115297704964,
+            "angle": 40.0,
+            "alive": false,
+            "weapon": "bullet"
+          },
+          {
+            "id": 1,
+            "x": 102.9959301878428,
+            "y": 35.088583669629195,
+            "angle": 250.0,
+            "alive": true,
+            "weapon": "bullet"
+          }
+        ],
+        "keyframes": [
+          {
+            "tick": 186,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 62.78054279984408,
+                "y": 55.12871197054285,
+                "angle": 40.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 102.9959301878428,
+                "y": 35.088583669629195,
+                "angle": 170.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "避弹",
+              "laika:Aiming"
+            ]
+          },
+          {
+            "tick": 191,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 79.87488634906346,
+                "y": 38.034368421323464,
+                "angle": 50.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 102.9959301878428,
+                "y": 35.088583669629195,
+                "angle": 220.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "避弹",
+              "laika:Aiming"
+            ]
+          },
+          {
+            "tick": 196,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 83.67351991601438,
+                "y": 35.35115297704964,
+                "angle": 40.0,
+                "alive": false,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 102.9959301878428,
+                "y": 35.088583669629195,
+                "angle": 250.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "避弹",
+              "laika:Firing"
+            ]
+          }
+        ]
+      },
+      {
+        "opp": "Laika",
+        "seed": 4484,
+        "cand_slot": 1,
+        "tick": 200,
+        "weapon": "bullet",
+        "suicide": false,
+        "last_thoughts": [
+          "laika:Aiming",
+          "避弹"
+        ],
+        "tanks_summary": [
+          {
+            "id": 0,
+            "x": 190.485844865449,
+            "y": 97.79954576911524,
+            "angle": 290.0,
+            "alive": true,
+            "weapon": "bullet"
+          },
+          {
+            "id": 1,
+            "x": 124.8246463534656,
+            "y": 46.127189901664394,
+            "angle": 60.0,
+            "alive": false,
+            "weapon": "bullet"
+          }
+        ],
+        "keyframes": [
+          {
+            "tick": 190,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 173.36561700640007,
+                "y": 93.24784106427451,
+                "angle": 290.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 124.8246463534656,
+                "y": 46.127189901664394,
+                "angle": 60.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "laika:Dodging",
+              "避弹"
+            ]
+          },
+          {
+            "tick": 195,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 182.70464780461185,
+                "y": 96.4275107850803,
+                "angle": 280.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 124.8246463534656,
+                "y": 46.127189901664394,
+                "angle": 60.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "laika:Dodging",
+              "避弹"
+            ]
+          },
+          {
+            "tick": 200,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 190.485844865449,
+                "y": 97.79954576911524,
+                "angle": 290.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 124.8246463534656,
+                "y": 46.127189901664394,
+                "angle": 60.0,
+                "alive": false,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "laika:Aiming",
+              "避弹"
+            ]
+          }
+        ]
+      },
+      {
+        "opp": "Laika",
+        "seed": 4535,
+        "cand_slot": 1,
+        "tick": 92,
+        "weapon": "bullet",
+        "suicide": true,
+        "last_thoughts": [
+          "laika:Dodging",
+          "避弹"
+        ],
+        "tanks_summary": [
+          {
+            "id": 0,
+            "x": 59.03906289166263,
+            "y": 163.5440164923343,
+            "angle": 180.0,
+            "alive": true,
+            "weapon": "bullet"
+          },
+          {
+            "id": 1,
+            "x": 79.49503433766701,
+            "y": 211.67445369467976,
+            "angle": 320.0,
+            "alive": false,
+            "weapon": "bullet"
+          }
+        ],
+        "keyframes": [
+          {
+            "tick": 82,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 59.03906289166263,
+                "y": 147.74154735653204,
+                "angle": 180.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 88.74316026632926,
+                "y": 215.43115629799874,
+                "angle": 280.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "laika:Recovering",
+              "避弹"
+            ]
+          },
+          {
+            "tick": 87,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 59.03906289166263,
+                "y": 163.5440164923343,
+                "angle": 180.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 82.45485373901523,
+                "y": 214.88100076408273,
+                "angle": 310.0,
+                "alive": true,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "laika:Dodging",
+              "直瞄射击"
+            ]
+          },
+          {
+            "tick": 92,
+            "tanks_summary": [
+              {
+                "id": 0,
+                "x": 59.03906289166263,
+                "y": 163.5440164923343,
+                "angle": 180.0,
+                "alive": true,
+                "weapon": "bullet"
+              },
+              {
+                "id": 1,
+                "x": 79.49503433766701,
+                "y": 211.67445369467976,
+                "angle": 320.0,
+                "alive": false,
+                "weapon": "bullet"
+              }
+            ],
+            "last_thoughts": [
+              "laika:Dodging",
+              "避弹"
+            ]
+          }
+        ]
+      }
+    ],
+    "worst_loss_replay": null
+  }
+}
