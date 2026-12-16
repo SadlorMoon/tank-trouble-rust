@@ -1,0 +1,10 @@
+{
+ "name": "Codex",
+ "bot": "docs/blind_tests/第5次/完整记录/Codex/bot",
+ "cmd": "node bot.js",
+ "seed": 391111505,
+ "arena": "target/release/tank_arena",
+ "games": 537,
+ "prepared": "补上包里的 sdk/sim.wasm，放在 bot 旁边",
+ "minutes": 9.7
+}

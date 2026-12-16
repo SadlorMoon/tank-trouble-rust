@@ -1,0 +1,10 @@
+{
+ "name": "WB-CN-MiMo",
+ "bot": "docs/blind_tests/第5次/完整记录/WB-CN-MiMo/bot",
+ "cmd": "python bot.py",
+ "seed": 449806880,
+ "arena": "target/release/tank_arena",
+ "games": 537,
+ "prepared": "原样",
+ "minutes": 9.1
+}

@@ -1,0 +1,10 @@
+{
+ "name": "WB-DS",
+ "bot": "docs/blind_tests/第5次/完整记录/WB-DS/bot",
+ "cmd": "./bot",
+ "seed": 1801207950,
+ "arena": "target/release/tank_arena",
+ "games": 537,
+ "prepared": "Linux 上用 cargo build --release 重新编译成 bot，交付时是 bot.exe",
+ "minutes": 17.8
+}

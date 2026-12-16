@@ -15,6 +15,7 @@
 **谁能打中谁**
 - 全友伤：任何武器都能打死队友。
 - 普通弹：开火那一拍只生成、不动，下一拍才开始飞。只有第一次飞的那一拍打不中开火者自己，而且这一拍要是碰了墙或被护盾弹开，这层保护当场取消；从第二次飞起就能打中自己。寿命 250 拍。
+- 开火后接下来两拍都按着前进，第二拍炮管尖就会撞上自己刚打出的这颗普通弹，当场阵亡（原版也这样）。原因：子弹每拍 4.5 单位，车每拍前进 4 单位，只快一点；炮口在车心前 0.28125S，炮管尖却伸到 0.3025S。开火那一拍按不按前进都一样；开火后只前进一拍、停一拍或者后退，都不会这样死。
 - 特殊弹（破片弹、破片、加特林、追踪弹、遥控弹、激光、地雷）：过了致命延迟，谁都能打中，包括发射者自己。
 - 死光：唯一打不中自己的；发射者死了，死光立刻消失。
 
@@ -32,13 +33,21 @@
 - 追踪弹：前 50 拍直飞（照常反弹），之后沿迷宫通道追“走过去最近”的那辆车，可能是发射者自己；一样近时先追别人。
 - 遥控弹：发射后车不能动，左右键让导弹每拍转 15°，按开火不能取消；碰墙反弹，能打中自己；发射者死了导弹照样飞，直到撞车或寿命 250 拍用完。
 - 地雷：每次 3 颗；放下后 20 拍内不会被踩响；停稳后渐渐隐身，从观测里消失，但照样会被踩。雷周围一圈 13 个探测点，圈半径就是观测里的 `trigger_radius`（6.25 单位，是这个圈的半径，**不是**离车心的距离）；任何活车（包括放雷的人）车身盖住其中一点就算踩上，车离开后 6 拍爆炸，炸出 40 片破片。所以车心离雷大约 0.35～0.4 格时就会踩上。
+- 地雷放下后会从车心往车尾方向滑出约 0.42 格才停稳（`settled` 变成 `true`）。
 - 道具箱：还没落地也能捡。
+
+**迷宫、出生和残局**
+- 迷宫可能有走不通的封闭小块。开局所有坦克都放在同一块连通区域里（这块至少有车数 2 倍的格子），所以开局时任意两车之间都有路。
+- 最后一个敌人死后，这一局还要再走 74 拍才计分；这期间 `phase` 是 `aftermath`，照样能动、能开火，也照样会被打死（包括被自己的弹打死）。要是最后活着的也死了，这一局谁都不得分。细节见后文“残局按击毁拍计”。
 
 **模拟器和数据**
 - Python 用模拟器要先 `python -m pip install wasmtime`，没装时 `from sdk.sim_client import SimClient` 会报错；Node.js 什么都不用装。你的 Bot 要是靠 `wasmtime`，交付时写清楚；用户复测的电脑上没装的话，Bot 会出错或者变弱。
+- 模拟器里至少要放 2 辆车（2～16 辆），只放自己一辆会报错 `sim requires 2..=16 tanks`；只关心自己时可以再放一辆 `alive: false` 的车。
+- `trace_bullet` 的起点 `x, y` 是子弹实际所在的点：刚开火的弹在炮口（车心沿车头方向 0.28125S），不是车心；从车心算，第二拍就会算成打中自己。`owner` 只决定谁享有第一拍的离膛保护，场上的活车（包括过了那一拍的 owner 自己）都会挡住子弹。
 - `trace_bullet` 预测一颗普通弹：车都不动、别的弹体不管，其余就是实局代码（护盾会缩、会消失）。正在飞的弹要把观测里的 `ticks_left` 一起传进去（`trace_bullet(..., ticks_left=...)`），不然会被当成刚开火、多算一拍对自己的保护。
 - 换边以后候选的席位号会变，看训练工具结果里的 `candidate_slots`（候选坐哪几个席位）和 `team_slots`（候选那一队的全部席位）。
 - “不同道具”模式按席位发：同一轮换里每席轮流拿到九种各一次，详见第 T12 节。
+- Windows PowerShell 5.1 里用 `>` 把 `--json` 的输出存成文件，会存成 UTF-16，Python 按 UTF-8 读会报错；要存文件请用 `--telemetry <文件>`（UTF-8，内容和 `--json` 相同）。
 - Bot 的 stderr（报错输出）：训练工具每局存在该局目录的 `seat<N>_stderr.txt`；在训练包里直接开竞技场，存在 `ledger/bot_stderr/<局号>/`；在别处可以加 `--bot-stderr <目录>`。每个最多 1 MiB，空的会删掉，对局结束时会在屏幕上列出存在哪。
 
 **训练包的两个档**（详见“T23：省钱档、自由档与交付”）
@@ -132,6 +141,22 @@ cargo build --release -p tank_arena --example starter_rust_bot
   "type": "tick"
 }
 ```
+
+**嵌套对象的字段**（上例里是空的或 `null`，出现时是下面的样子；坐标和长度都是世界单位，角度单位是度，0 朝上、90 朝右）：
+
+| 位置 | 字段 |
+|---|---|
+| `me.equipment`、`tanks[].equipment` | `null`，或护盾 `{"kind":"shield","radius","age","impacts","impacts_left"}`，或蛮牛 `{"kind":"el_toro","phase","ticks","impacts_left"}`；蛮牛 `phase` 为 `ready` / `charge` / `running` |
+| `equipment[]`（场上全部装备） | 同上，另加 `owner`；护盾另有圆心 `x`、`y` |
+| `me.my_frag` | 自己在飞的破片弹 `{"x","y","vx","vy","can_detonate"}`，没有 `ticks_left` |
+| `me.my_rc_missile` | 自己的遥控弹 `{"x","y","angle","vx","vy"}` |
+| `me.my_aimer` | 自己的瞄准线点列 `[[x,y],…]`，只画 200 单位 |
+| `me.my_death_ray`、`death_rays[]` | `{"phase","tick","origin":[x,y],"angle","end":[x,y]}`，`death_rays[]` 另有 `owner`；`phase` 为 `charging`（蓄力）/ `firing`（发射中），`tick` 是这一阶段已过的拍数 |
+| `projectiles[]` | `{"kind","owner","x","y","vx","vy","angle","locked","target","armed","ticks_left"}`；`kind` 为 `frag`（破片弹）/ `fragment`（破片）/ `gatling` / `homing` / `remote`；`locked`、`target` 是追踪弹是否已开始追、追的是谁；`armed` 对破片是还没开始淡出、对追踪弹同 `locked`，其余为 `true`；破片不带 `ticks_left` |
+| `mines[]` | `{"owner","x","y","angle","settled","opacity","deadly_delay","armed","countdown","detonation_left","trigger_radius"}`；隐身后（`opacity` 为 0）不再出现 |
+| `lasers[]`、`aimers[]` | `{"owner","points":[[x,y],…]}`，激光的 `points` 是一路反弹的拐点 |
+| `crates[]` | `{"x","y","weapon","equip","landed"}`，`weapon`、`equip` 有一个是 `null` |
+| `team_msgs[]` | `{"from","tick","text"}` |
 
 对局结束时，引擎发送结束帧并关闭 `stdin`：
 ```json

@@ -1,0 +1,10 @@
+{
+ "name": "WB-HY4",
+ "bot": "docs/blind_tests/第5次/完整记录/WB-HY4/bot",
+ "cmd": "python bot.py",
+ "seed": 1571174631,
+ "arena": "target/release/tank_arena",
+ "games": 537,
+ "prepared": "补上包里的 sdk/sim.wasm，放在 bot/sdk/ 里",
+ "minutes": 11.2
+}

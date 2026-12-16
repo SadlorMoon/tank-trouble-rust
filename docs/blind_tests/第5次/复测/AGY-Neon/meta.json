@@ -1,0 +1,10 @@
+{
+ "name": "AGY-Neon",
+ "bot": "docs/blind_tests/第5次/完整记录/AGY-Neon/bot",
+ "cmd": "./neon_tank",
+ "seed": 320934181,
+ "arena": "target/release/tank_arena",
+ "games": 537,
+ "prepared": "Linux 上用 rustc --edition 2021 -O 重新编译成 neon_tank，交付时是 neon_tank.exe",
+ "minutes": 14.2
+}
