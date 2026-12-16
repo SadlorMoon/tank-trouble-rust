@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import math
 import random
@@ -62,6 +63,21 @@ FORMATIONS = [
 CHAT_OFF = ("2v2", "4v4")
 SECTIONS = ("classic", "brawl", "items", "teams", "ffa", "past")
 COPY_IGNORE = shutil.ignore_patterns(".git", "__pycache__", "logs")
+MAX_JOBS = 4
+
+
+def tier_workers(game: dict, max_jobs: int) -> int:
+    """Tiered concurrency: 1v1 up to 4, 3-4 seat games up to 2, 5-8 seat games always 1."""
+    seats = len(game["seats"])
+    if seats <= 2:
+        return max(1, min(max_jobs, 4))
+    if seats <= 4:
+        return max(1, min(max_jobs, 2))
+    return 1
+
+
+def needs_single_reverify(row: dict) -> bool:
+    return row.get("status") != "normal" or (row.get("timeouts") or 0) > 0
 
 
 def bot_command(folder: Path, given: str | None) -> str:
@@ -287,9 +303,16 @@ def seat_games(rows):
 
 def report(rows, meta) -> str:
     lines = [f"# 复测结果：{meta['name']}", ""]
+    jobs = meta.get("jobs", 1)
+    if jobs <= 1:
+        mode_note = "一次只跑一局"
+    else:
+        reverified = meta.get("single_reverified", 0)
+        mode_note = (f"分级并发（1v1 {min(jobs, 4)} / 4人局 {min(jobs, 2)} / 6～8人局 1；"
+                     f"超时或异常单核复验 {reverified} 局）")
     lines += [f"- bot 文件夹：`{meta['bot']}`，启动命令：`{meta['cmd']}`",
               f"- 种子：现场随机，起点 {meta['seed']}（用 `--seed {meta['seed']}` 能原样再跑一遍）",
-              f"- 一共 {len(rows)} 局，用时 {meta['minutes']:.1f} 分钟，一次只跑一局",
+              f"- 一共 {len(rows)} 局，用时 {meta['minutes']:.1f} 分钟，{mode_note}",
               f"- 竞技场：`{meta['arena']}`", ""]
     lines += ["## 成绩", "", "胜–负–平按 bot 这一方算；组队按整队算；混战是拿到第一才算胜。"
               "“异常”是崩溃、无效回复，或超时次数超过本局拍数 1%（向上取整）的局"
@@ -384,11 +407,15 @@ def main(argv=None):
     ap.add_argument("--scale", type=float, default=1.0, help="局数比例，0.2 = 每项约五分之一")
     ap.add_argument("--seed", type=int, help="种子起点；不给就现场随机")
     ap.add_argument("--no-past", action="store_true", help="不跑历届 bot")
+    ap.add_argument("--jobs", type=int, default=MAX_JOBS,
+                    help=f"分级并发上限（1～{MAX_JOBS}，默认 {MAX_JOBS}：1v1 最多 {MAX_JOBS}、4人局最多 2、6～8人局固定 1；并发出现超时或异常会自动单核复验）")
     args = ap.parse_args(argv)
     if args.report_only:
         return redo_report(args.report_only.resolve())
     if not args.bot:
         ap.error("要给 --bot（或者用 --report-only 重写结果）")
+    if not 1 <= args.jobs <= MAX_JOBS:
+        raise SystemExit(f"--jobs 取 1～{MAX_JOBS}")
 
     root = repo_root()
     folder = args.bot.resolve()
@@ -416,37 +443,90 @@ def main(argv=None):
     stamp = time.strftime("%Y%m%d-%H%M%S")
     out = (args.out or root / "retest" / f"{name}-{stamp}").resolve()
     (out / "replays").mkdir(parents=True, exist_ok=False)
-    meta = dict(name=name, bot=shown(folder, root), cmd=command, seed=seed, arena=shown(arena, root), games=len(games))
+    meta = dict(name=name, bot=shown(folder, root), cmd=command, seed=seed, arena=shown(arena, root),
+                games=len(games), jobs=args.jobs, single_reverified=0)
     (out / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
-    print(f"复测 {name}：{len(games)} 局，一次一局。跑的时候电脑上别开别的程序，不然会挤出超时。")
+    if args.jobs <= 1:
+        print(f"复测 {name}：{len(games)} 局，一次一局。跑的时候电脑上别开别的程序，不然会挤出超时。")
+    else:
+        print(f"复测 {name}：{len(games)} 局，分级并发（1v1 {min(args.jobs, 4)} / 4人局 {min(args.jobs, 2)} / 6～8人局 1；"
+              "并发出现超时或异常自动单核复验）。跑的时候电脑上别开别的重负载程序。")
     print(f"输出在 {out}")
     me = (folder, command)
     past_map = {label: (where, cmd) for label, where, cmd in past}
-    rows, kept = [], set()
+    rows_by_index: dict[int, dict] = {}
     started = time.monotonic()
     stopped = False
+    done_count = 0
+    reverified = 0
+
+    def execute_one(index: int, game: dict) -> dict:
+        result = run_game(arena, game, me, past_map, out, index)
+        return record(arena, game, result, out)
+
+    indexed = list(enumerate(games, start=1))
+    # Group into tier-ordered batches so 4-way, 2-way and 1-way never contend with each other.
+    batches: list[tuple[int, list[tuple[int, dict]]]] = []
+    for w_target in sorted({tier_workers(g, args.jobs) for _, g in indexed}, reverse=True):
+        group = [(idx, g) for idx, g in indexed if tier_workers(g, args.jobs) == w_target]
+        if group:
+            batches.append((w_target, group))
+
+    try:
+        for workers, batch in batches:
+            if workers <= 1 or len(batch) <= 1:
+                for index, game in batch:
+                    row = execute_one(index, game)
+                    rows_by_index[index] = row
+                    done_count += 1
+                    mark = {"win": "胜", "loss": "负", "draw": "平"}.get(row.get("result"), row["status"])
+                    print(f"[{done_count}/{len(games)}] {row['label']} 种子 {game['seed']}：{mark}"
+                          f"（{row['seconds']:.1f} 秒）", flush=True)
+            else:
+                to_reverify: list[tuple[int, dict]] = []
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futs = {pool.submit(execute_one, index, game): (index, game) for index, game in batch}
+                    for fut in as_completed(futs):
+                        index, game = futs[fut]
+                        row = fut.result()
+                        rows_by_index[index] = row
+                        done_count += 1
+                        mark = {"win": "胜", "loss": "负", "draw": "平"}.get(row.get("result"), row["status"])
+                        extra = " [待单核复验]" if needs_single_reverify(row) else ""
+                        print(f"[{done_count}/{len(games)}] {row['label']} 种子 {game['seed']}：{mark}"
+                              f"（{row['seconds']:.1f} 秒，{workers}并发）{extra}", flush=True)
+                        if needs_single_reverify(row):
+                            to_reverify.append((index, game))
+                for index, game in sorted(to_reverify, key=lambda x: x[0]):
+                    row = execute_one(index, game)
+                    row["single_reverified"] = True
+                    rows_by_index[index] = row
+                    reverified += 1
+                    mark = {"win": "胜", "loss": "负", "draw": "平"}.get(row.get("result"), row["status"])
+                    print(f"  [单核复验 #{index}] {row['label']} 种子 {game['seed']}：{mark}"
+                          f"（{row['seconds']:.1f} 秒，超时 {row.get('timeouts', 0)} 次）", flush=True)
+    except KeyboardInterrupt:
+        stopped = True
+        print(f"\n中途停了：只跑完 {len(rows_by_index)} / {len(games)} 局，结果.md 只算这些局。")
+
+    rows, kept = [], set()
     with (out / "results.jsonl").open("w", encoding="utf-8") as sink:
-        try:
-            for index, game in enumerate(games, start=1):
-                result = run_game(arena, game, me, past_map, out, index)
-                row = record(arena, game, result, out)
-                key = game.get("formation") or game["label"]
-                if row.get("replay") and key not in kept and game["section"] in ("teams", "ffa"):
-                    kept.add(key)
-                    copy = out / f"录像-{key}.ttrep"
-                    shutil.copyfile(out / row["replay"], copy)
-                    row["keep_replay"] = copy.name
-                rows.append(row)
-                sink.write(json.dumps(row, ensure_ascii=False) + "\n")
-                sink.flush()
-                mark = {"win": "胜", "loss": "负", "draw": "平"}.get(row.get("result"), row["status"])
-                print(f"[{index}/{len(games)}] {row['label']} 种子 {game['seed']}：{mark}"
-                      f"（{row['seconds']:.1f} 秒）", flush=True)
-        except KeyboardInterrupt:
-            stopped = True
-            print(f"\n中途停了：只跑完 {len(rows)} / {len(games)} 局，结果.md 只算这些局。")
+        for index, game in indexed:
+            row = rows_by_index.get(index)
+            if row is None:
+                continue
+            key = game.get("formation") or game["label"]
+            if row.get("replay") and key not in kept and game["section"] in ("teams", "ffa"):
+                kept.add(key)
+                copy = out / f"录像-{key}.ttrep"
+                shutil.copyfile(out / row["replay"], copy)
+                row["keep_replay"] = copy.name
+            rows.append(row)
+            sink.write(json.dumps(row, ensure_ascii=False) + "\n")
     meta["minutes"] = (time.monotonic() - started) / 60
+    meta["single_reverified"] = reverified
+    (out / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     text = report(rows, meta)
     if stopped:
         text = text.replace("\n\n", f"\n\n> 中途停了，只跑完 {len(rows)} / {len(games)} 局。\n\n", 1)
