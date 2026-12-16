@@ -1,0 +1,10 @@
+{
+ "name": "WB-DS",
+ "bot": "docs/blind_tests/第6次/完整记录/WB-DS/bot",
+ "cmd": "python bot.py",
+ "seed": 859177328,
+ "arena": "target/release/tank_arena.exe",
+ "games": 537,
+ "prepared": "直接使用官方冻结快照（含依赖文件）",
+ "minutes": 31.1
+}

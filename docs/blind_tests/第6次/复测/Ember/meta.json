@@ -1,0 +1,10 @@
+{
+ "name": "Ember",
+ "bot": "docs/blind_tests/第6次/完整记录/Ember/bot",
+ "cmd": "python bot.py",
+ "seed": 1991646983,
+ "arena": "target/release/tank_arena.exe",
+ "games": 537,
+ "prepared": "直接使用官方冻结快照（含依赖文件）",
+ "minutes": 11.4
+}

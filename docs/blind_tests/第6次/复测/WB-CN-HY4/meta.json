@@ -1,0 +1,10 @@
+{
+ "name": "WB-CN-HY4",
+ "bot": "docs/blind_tests/第6次/完整记录/WB-CN-HY4/bot",
+ "cmd": "python bot.py",
+ "seed": 185574762,
+ "arena": "target/release/tank_arena.exe",
+ "games": 537,
+ "prepared": "直接使用官方冻结快照（含依赖文件）",
+ "minutes": 60.0
+}
