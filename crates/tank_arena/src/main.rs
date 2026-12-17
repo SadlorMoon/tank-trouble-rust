@@ -40,7 +40,7 @@ TRAINING PACKAGE (budget.json beside bin/):
   Every game any command starts is written to ledger/games.jsonl before it starts.
   The clock starts at the first game, progress report or budget query in this package.
   Saver tier: no new game once max_minutes have passed (a game already running plays to
-  its end); one game at a time (later ones wait). Free tier: no limits, still recorded.
+  its end); up to max_parallel games in parallel (extra ones wait). Free tier: no limits, still recorded.
 
 ARENA OPTIONS:
   --bot <SPEC>                Repeatable (2..=8): `laika` | `cmd:<COMMAND>`
@@ -668,6 +668,9 @@ fn print_status(ledger: &Ledger) {
         } else {
             println!("up to {slots} games in parallel: extra arenas wait for a free slot");
         }
+        if s.remaining_ms.is_some_and(|rem| rem > 10 * 60 * 1000) {
+            println!("tip: 剩余时间仍充裕（> 10 分钟），如仍有失分项请继续拆解 replay 录像迭代，勿过早封版。");
+        }
     }
     println!("diary: {}", ledger.diary_path().display());
 }
@@ -909,6 +912,9 @@ fn main() {
                 None => None,
             };
             let own_folder = config.bot_stderr_dir.is_none();
+            if let Some(l) = &ledger {
+                config.stop_deadline_unix_ms = l.deadline_ms();
+            }
             if let (Some(l), Some(t), true) = (&ledger, &ticket, own_folder) {
                 config.bot_stderr_dir = Some(l.stderr_dir(t));
             }

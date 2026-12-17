@@ -499,8 +499,19 @@ def main(argv=None):
                         if needs_single_reverify(row):
                             to_reverify.append((index, game))
                 for index, game in sorted(to_reverify, key=lambda x: x[0]):
+                    prev_row = rows_by_index.get(index)
                     row = execute_one(index, game)
                     row["single_reverified"] = True
+                    if prev_row is not None:
+                        row["parallel_attempt"] = {
+                            "workers": workers,
+                            "status": prev_row.get("status"),
+                            "result": prev_row.get("result"),
+                            "timeouts": prev_row.get("timeouts", 0),
+                            "max_ms": prev_row.get("max_ms"),
+                            "seconds": prev_row.get("seconds"),
+                            "faults": prev_row.get("faults"),
+                        }
                     rows_by_index[index] = row
                     reverified += 1
                     mark = {"win": "胜", "loss": "负", "draw": "平"}.get(row.get("result"), row["status"])

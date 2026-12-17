@@ -145,6 +145,17 @@ pub struct SimWorld {
     inputs_buf: Vec<TankInput>,
 }
 
+/// 零折点分配的轻量弹道结果，用于高频多角度扫射。
+#[derive(Clone, Debug, PartialEq)]
+pub struct BulletTraceHit {
+    pub bounces: u32,
+    pub ticks: u32,
+    pub hit_tank: Option<TankId>,
+    pub hit_shield: bool,
+    pub expired: bool,
+    pub end: [f64; 2],
+}
+
 impl SimWorld {
     pub fn from_spec(spec: &SimWorldSpec) -> Result<Self, String> {
         if !(2..=MAX_TANKS).contains(&spec.tanks.len()) {
@@ -439,6 +450,106 @@ impl SimWorld {
             hit_tank: None,
             hit_shield,
             expired: false,
+        }
+    }
+
+    /// 轻量标量弹道推演：不分配折点 `Vec`，直接返回碰撞结果与终点。
+    pub fn trace_bullet_hit(
+        &self,
+        x: f64,
+        y: f64,
+        vx: f64,
+        vy: f64,
+        owner: Option<TankId>,
+        max_ticks: u32,
+    ) -> BulletTraceHit {
+        self.trace_bullet_aged_hit(x, y, vx, vy, owner, max_ticks, BULLET_LIFETIME)
+    }
+
+    /// 同 [`Self::trace_bullet_hit`]，支持为已飞行一段的子弹指定 `ticks_left`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn trace_bullet_aged_hit(
+        &self,
+        x: f64,
+        y: f64,
+        vx: f64,
+        vy: f64,
+        owner: Option<TankId>,
+        max_ticks: u32,
+        ticks_left: u32,
+    ) -> BulletTraceHit {
+        let max_ticks = max_ticks.clamp(1, BULLET_LIFETIME);
+        if !x.is_finite() || !y.is_finite() || !vx.is_finite() || !vy.is_finite() {
+            return BulletTraceHit {
+                bounces: 0,
+                ticks: 0,
+                hit_tank: None,
+                hit_shield: false,
+                expired: false,
+                end: [x, y],
+            };
+        }
+        let maze = self.battle.maze();
+        let custom_teams = self.battle.custom_teams();
+        let mut tanks = self.battle.tanks().to_vec();
+        let owner_id = owner.unwrap_or(TankId::MAX);
+        let mut bullet =
+            Bullet::from_sim(owner_id, Point::new(x, y), Point::new(vx, vy), ticks_left);
+        let mut hits = Vec::new();
+        let mut events = Vec::new();
+        let mut bounces = 0u32;
+        let mut hit_shield = false;
+        for tick in 1..=max_ticks {
+            for tank in &mut tanks {
+                let alive = tank.is_alive();
+                tank.equipment.advance_shield(alive);
+            }
+            events.clear();
+            let flying = bullet.advance_traced(
+                maze,
+                &mut tanks,
+                &mut hits,
+                &mut events,
+                custom_teams.as_ref(),
+                |_, wall| {
+                    if wall {
+                        bounces += 1;
+                    } else {
+                        hit_shield = true;
+                    }
+                },
+            );
+            if let Some(hit) = hits.first() {
+                let pos = bullet.position();
+                return BulletTraceHit {
+                    bounces,
+                    ticks: tick,
+                    hit_tank: Some(hit.victim),
+                    hit_shield,
+                    expired: false,
+                    end: [pos.x, pos.y],
+                };
+            }
+            if !flying {
+                let pos = bullet.position();
+                return BulletTraceHit {
+                    bounces,
+                    ticks: tick,
+                    hit_tank: None,
+                    hit_shield,
+                    expired: true,
+                    end: [pos.x, pos.y],
+                };
+            }
+        }
+        let pos = bullet.position();
+        BulletTraceHit {
+            bounces,
+            ticks: max_ticks,
+            hit_tank: None,
+            hit_shield,
+            expired: false,
+            end: [pos.x, pos.y],
         }
     }
 }

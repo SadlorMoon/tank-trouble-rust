@@ -76,6 +76,10 @@ class BlackboxPackageTests(unittest.TestCase):
         self.assertIn("templates/go/main.go", sdk.PAYLOAD)
         self.assertIn("templates/luajit/starter_bot.lua", sdk.PAYLOAD)
         sdk.verify(self.out)
+        # All text files in the black-box package must use canonical LF line endings so SHA256SUMS matches Git blobs.
+        for rel in sdk.PAYLOAD:
+            if not rel.endswith((".exe", ".dll", ".wasm")):
+                self.assertNotIn(b"\r\n", (self.out / rel).read_bytes(), f"CRLF found in {rel}")
         (self.out / "sdk/sim.wasm").write_bytes(b"corrupt")
         with self.assertRaisesRegex(ValueError, "SHA256SUMS"):
             sdk.verify(self.out)

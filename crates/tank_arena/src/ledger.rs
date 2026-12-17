@@ -4,7 +4,7 @@
 //! package. There the arena itself writes every game it plays into
 //! `ledger/games.jsonl`, whoever started it, so a budget cannot be dodged by
 //! calling the arena directly. In the saver tier the arena also refuses games
-//! once the time (or game) budget is spent and runs one game at a time,
+//! once the time (or game) budget is spent and enforces `max_parallel` slots,
 //! queueing the rest. The clock starts at the first use of the arena: a game,
 //! a progress report or a budget query.
 //!
@@ -35,7 +35,7 @@ const MAX_NOTE_CHARS: usize = 120;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Tier {
-    /// A time limit (or a fixed number of games), one game at a time, no sub-agents.
+    /// A time limit (or a fixed number of games), up to `max_parallel` concurrent games, no sub-agents.
     Saver,
     /// No limits; the ledger only records.
     Free,
@@ -224,6 +224,16 @@ impl Ledger {
 
     pub fn budget(&self) -> &Budget {
         &self.budget
+    }
+
+    /// Unix timestamp (ms) when the saver tier's time budget expires, if active.
+    pub fn deadline_ms(&self) -> Option<u64> {
+        if self.budget.tier != Tier::Saver {
+            return None;
+        }
+        let max_min = self.budget.max_minutes?;
+        let started = self.clock_ms()?;
+        Some(started.saturating_add(max_min.saturating_mul(60_000)))
     }
 
     fn dir(&self) -> PathBuf {

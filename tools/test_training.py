@@ -89,17 +89,18 @@ class TrainingTests(unittest.TestCase):
         state = t.init(d, "free", self.binary)
         state["versions"]["v0"] = self.obj
         for num in range(1, 7):
-            job = t.start(d, state, "full", None, self.obj, t.DEFAULT_SEED, "classic")
+            cand = dict(self.obj, id=f"cand-{num}")
+            job = t.start(d, state, "full", None, cand, t.DEFAULT_SEED, "classic")
             state = t.load(d/"training.json")
             self.assertEqual(state["full_count"], num)
             self.assertIsNone(state["best"])
-            self.assertEqual(len(job["cases"]), 78)
-            self.assertEqual(job["cases"][-1]["opponent"], "v"+str(num-1))
+            self.assertEqual(len(job["cases"]), 86)
+            self.assertEqual(job["cases"][-9]["opponent"], "v"+str(num-1))
             # Every evaluation deals the same nine items in 3a and 3b.
             self.assertEqual([c["draw"] for c in job["cases"][28:46:2]], list(range(9)))
             self.assertEqual(job["cases"][29]["draw"], 0)
             with self.assertRaises(ValueError):
-                t.start(d, state, "full", None, self.obj, t.DEFAULT_SEED, "classic")
+                t.start(d, state, "full", None, cand, t.DEFAULT_SEED, "classic")
             state["active"] = None
         with self.assertRaisesRegex(ValueError, "档位"):
             t.init(d, "saver", self.binary)
@@ -116,7 +117,7 @@ class TrainingTests(unittest.TestCase):
         state["versions"]["v0"] = self.obj
         status = {"tier": "saver", "max_games": 400, "used_games": 350, "remaining_games": 50}
         with patch.object(t, "package_budget", return_value=status):
-            with self.assertRaisesRegex(ValueError, "还剩 50 局，这次要 78 局"):
+            with self.assertRaisesRegex(ValueError, "还剩 50 局，这次要 72 局"):
                 t.start(d, state, "full", None, self.obj, t.DEFAULT_SEED, "classic", binary=self.binary)
             job = t.start(d, state, "coverage", "v0", None, t.DEFAULT_SEED, "classic", binary=self.binary)
         self.assertEqual(len(job["cases"]), 36)
@@ -152,7 +153,11 @@ class TrainingTests(unittest.TestCase):
     def test_a_job_stops_cleanly_when_the_arena_refuses_new_games(self):
         state = self.fresh_state(self.binary)
         state["versions"]["v0"] = self.obj
-        job = t.start(self.run, state, "full", None, self.obj, 10, "classic")
+        src2 = Path(self.tmp.name) / "bot_v1"
+        src2.mkdir()
+        (src2 / "bot.py").write_text("# v1 diff\nprint('{}')\n", encoding="utf-8")
+        cand = t.snapshot(self.run, src2, "python bot.py")
+        job = t.start(self.run, state, "full", None, cand, 10, "classic")
         calls = []
         def run(directory, job, case, binary, attempt):
             calls.append(case)
@@ -166,13 +171,13 @@ class TrainingTests(unittest.TestCase):
             self.assertFalse(t.execute(self.run, state, self.binary))
         self.assertEqual(len(calls), 5, "no game is tried after the refusal")
         summary = t.load(self.run/job["id"]/"summary.json")
-        self.assertEqual((summary["not_run"], summary["actual_launches"]), (74, 4))
+        self.assertEqual((summary["not_run"], summary["actual_launches"]), (82, 4))
         self.assertEqual(summary["groups"]["1"]["scheduled"], 14)
         self.assertEqual(summary["groups"]["4"]["valid"], 0)
         self.assertIsNone(state["active"], "the job is closed, not left to resume")
-        self.assertEqual(state["versions"]["v1"], self.obj, "the frozen candidate stays")
-        self.assertIn("没跑的局: 74", (self.run/job["id"]/"table.txt").read_text(encoding="utf-8"))
-        self.assertIn("跑完 4 / 78 局就停了", err.getvalue())
+        self.assertEqual(state["versions"]["v1"], cand, "the frozen candidate stays")
+        self.assertIn("没跑的局: 82", (self.run/job["id"]/"table.txt").read_text(encoding="utf-8"))
+        self.assertIn("跑完 4 / 86 局就停了", err.getvalue())
 
     @unittest.skipIf(os.name == "nt", "fixture arena is a shell script")
     def test_the_refusal_message_is_kept_from_the_arena(self):
@@ -296,7 +301,7 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual(t.score(doc, case)[:2], ("invalid", None))
 
     def test_fixed_pairs_complete_exposure_and_chat_only_control(self):
-        for kind, count in [("full", 78), ("coverage", 36), ("teams", 40)]:
+        for kind, count in [("full", 86), ("coverage", 36), ("teams", 40)]:
             cases = t.schedule(kind, 1, "v1", 123, chat="both")
             self.assertEqual(len(cases), count)
             job = dict(kind=kind, version="v1", versions={"v1": self.obj, "v0": self.obj}, cases=cases)
@@ -374,6 +379,21 @@ class TrainingTests(unittest.TestCase):
         self.assertIn("71.9%", warns[1])
         res["regression_warnings"] = warns
         self.assertIn("退化警示", t.table(res))
+
+    def test_luajit_snapshot_and_skip_same_prev(self):
+        lua_src = Path(self.tmp.name) / "lua_bot"
+        lua_src.mkdir()
+        (lua_src / "starter_bot.lua").write_text("print('{}')\n", encoding="utf-8")
+        obj = t.snapshot(self.run, lua_src, "luajit starter_bot.lua")
+        self.assertEqual(obj["cmd"], "luajit starter_bot.lua")
+        d = self.run / "same_prev"
+        d.mkdir()
+        state = t.init(d, "free", self.binary)
+        state["versions"]["v0"] = obj
+        job = t.start(d, state, "full", None, obj, t.DEFAULT_SEED, "classic")
+        # Same object as v0 skips group 4 (14 games), leaving 72 games (64 1v1 + 8 mp).
+        self.assertEqual(len(job["cases"]), 72)
+        self.assertNotIn("4", {c["group"] for c in job["cases"]})
 
 
 if __name__ == "__main__":

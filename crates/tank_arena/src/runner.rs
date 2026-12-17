@@ -140,6 +140,8 @@ pub struct ArenaConfig {
     pub telemetry_path: Option<PathBuf>,
     /// Folder for each command bot's stderr, as `seat<N>_stderr.txt` (seats from 0).
     pub bot_stderr_dir: Option<PathBuf>,
+    /// Optional unix-ms deadline (saver tier): stop starting new rounds once reached.
+    pub stop_deadline_unix_ms: Option<u64>,
 }
 
 impl Default for ArenaConfig {
@@ -173,6 +175,7 @@ impl Default for ArenaConfig {
             replay_path: None,
             telemetry_path: None,
             bot_stderr_dir: None,
+            stop_deadline_unix_ms: None,
         }
     }
 }
@@ -625,6 +628,20 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
     let has_laika = config.bots.iter().any(|b| matches!(b, BotSpec::Laika));
 
     for round_idx in 0..config.rounds {
+        if round_idx > 0 {
+            if let Some(deadline_ms) = config.stop_deadline_unix_ms {
+                let now_unix_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                if now_unix_ms >= deadline_ms {
+                    eprintln!(
+                        "省钱档限时已到：已结束前 {round_idx} 局，不再开启后续回合 (saver tier deadline reached after {round_idx} rounds)"
+                    );
+                    break;
+                }
+            }
+        }
         let round_number = (round_idx + 1) as u64;
         let round_seed = config.seed.wrapping_add(round_idx as u64);
 

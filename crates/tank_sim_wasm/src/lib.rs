@@ -1107,7 +1107,7 @@ pub extern "C" fn sim_trace_bullet_hit(
             return s.write_error("no observation loaded");
         };
         let owner_opt = (owner >= 0).then_some(owner as TankId);
-        let trace = world.trace_bullet(x, y, vx, vy, owner_opt, max_ticks);
+        let trace = world.trace_bullet_hit(x, y, vx, vy, owner_opt, max_ticks);
         write_trace_hit(s, trace)
     })
 }
@@ -1128,7 +1128,7 @@ pub extern "C" fn sim_trace_bullet_aged_hit(
             return s.write_error("no observation loaded");
         };
         let owner_opt = (owner >= 0).then_some(owner as TankId);
-        let trace = world.trace_bullet_aged(x, y, vx, vy, owner_opt, max_ticks, ticks_left);
+        let trace = world.trace_bullet_aged_hit(x, y, vx, vy, owner_opt, max_ticks, ticks_left);
         write_trace_hit(s, trace)
     })
 }
@@ -1175,22 +1175,35 @@ pub unsafe extern "C" fn sim_trace_bullet_json(ptr: *const u8, len: usize) -> u3
             Err(e) => return s.write_error(&format!("invalid trace request json: {e}")),
         };
         let owner_opt = (req.owner >= 0).then_some(req.owner as TankId);
-        let trace = if req.ticks_left == BULLET_LIFETIME {
-            world.trace_bullet(req.x, req.y, req.vx, req.vy, owner_opt, req.max_ticks)
-        } else {
-            world.trace_bullet_aged(
-                req.x,
-                req.y,
-                req.vx,
-                req.vy,
-                owner_opt,
-                req.max_ticks,
-                req.ticks_left,
-            )
-        };
         if req.hit_only {
+            let trace = if req.ticks_left == BULLET_LIFETIME {
+                world.trace_bullet_hit(req.x, req.y, req.vx, req.vy, owner_opt, req.max_ticks)
+            } else {
+                world.trace_bullet_aged_hit(
+                    req.x,
+                    req.y,
+                    req.vx,
+                    req.vy,
+                    owner_opt,
+                    req.max_ticks,
+                    req.ticks_left,
+                )
+            };
             write_trace_hit(s, trace)
         } else {
+            let trace = if req.ticks_left == BULLET_LIFETIME {
+                world.trace_bullet(req.x, req.y, req.vx, req.vy, owner_opt, req.max_ticks)
+            } else {
+                world.trace_bullet_aged(
+                    req.x,
+                    req.y,
+                    req.vx,
+                    req.vy,
+                    owner_opt,
+                    req.max_ticks,
+                    req.ticks_left,
+                )
+            };
             write_trace(s, trace)
         }
     })
@@ -1217,8 +1230,7 @@ fn write_trace(s: &mut SimEngine, mut trace: tank_core::sim::BulletTraceResult) 
     s.write_out(&bytes)
 }
 
-fn write_trace_hit(s: &mut SimEngine, trace: tank_core::sim::BulletTraceResult) -> u32 {
-    let end = trace.points.last().copied();
+fn write_trace_hit(s: &mut SimEngine, trace: tank_core::sim::BulletTraceHit) -> u32 {
     let out = BulletTraceHitOut {
         ok: true,
         bounces: trace.bounces,
@@ -1226,7 +1238,7 @@ fn write_trace_hit(s: &mut SimEngine, trace: tank_core::sim::BulletTraceResult) 
         hit_tank: trace.hit_tank,
         hit_shield: trace.hit_shield,
         expired: trace.expired,
-        end,
+        end: Some(trace.end),
     };
     let bytes = serde_json::to_vec(&out).unwrap_or_default();
     s.write_out(&bytes)

@@ -74,7 +74,7 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
 
 包根的 `budget.json` 写着这个包是哪一档（没有这个文件就是普通开发包，不记账）。竞技场每开一局都看它，不管局是训练工具开的、你直接调 `tank_arena` 开的，还是你自己的脚本开的：
 
-- **省钱档** `{"tier":"saver","max_minutes":30,"max_parallel":4}`：限时 30 分钟，从第一次用竞技场（开局、报进度或查 budget）算起；到点后竞技场拒绝开新局（退出码 3），已经开始的局会跑完。**计时公平规则（起步先开表）**：正式盲测时评测启动器会在启动 AI 前 0 秒自动执行 `./bin/tank_arena.exe budget` 开表；若启动时 `ledger/clock.json` 尚未创建，拿到任务后**第一步必须先执行 `./bin/tank_arena.exe progress 5 "开始读指南并选语言"` 或 `./bin/tank_arena.exe budget` 正式开表**，禁止先离线长时间写代码或跑模拟器自测后再首次调用 `tank_arena`。局数不限，照样记账。最多同时跑 4 局（`train_4399.py` 默认 `--jobs 4`，6～8 人大局自动收敛至 2 并发防挤占），多开的会排队。不准开子代理。**收敛与交付建议（软约束）**：30 分钟是完整研发预算，只要剩余时间仍 > 10 分钟且存在明显失分项（例如对 Laika 任一子模式胜率 < 85%、或不同道具/多人队形仍有明显短板），请优先用 `tank_arena replay` 拆解败局录像继续迭代，不要过早冻结交卷；仅当你通过多轮针对性迭代确认收益已封顶（如连续 2 轮大改无净提升）或临近时限时，再封版交付。
+- **省钱档** `{"tier":"saver","max_minutes":30,"max_parallel":4}`：限时 30 分钟，从第一次用竞技场（开局、报进度或查 budget）算起；到点后竞技场拒绝开新局（退出码 3），已经开始的局会跑完（多局命令 `--rounds N` 在到点后也会在当前回合结束时停止，不再开启后续回合）。**计时公平规则（起步先开表）**：正式盲测时评测启动器会在启动 AI 前 0 秒自动执行 `./bin/tank_arena.exe budget` 开表；若启动时 `ledger/clock.json` 尚未创建，拿到任务后**第一步必须先执行 `./bin/tank_arena.exe progress 5 "开始读指南并选语言"` 或 `./bin/tank_arena.exe budget` 正式开表**，禁止先离线长时间写代码或跑模拟器自测后再首次调用 `tank_arena`。局数不限，照样记账。最多同时跑 4 局（`train_4399.py` 默认 `--jobs 4`，6～8 人大局自动收敛至 2 并发防挤占），多开的会排队。不准开子代理。**收敛与交付建议**：30 分钟是完整研发预算，剩余时间 > 10 分钟且仍有明显失分项（或不同道具、组队、多人混战仍有短板）时，请优先用 `tank_arena replay` 拆解败局录像继续迭代，勿过早封版；确认收益已封顶或临近时限时再封版交付。
 - **自由档** `{"tier":"free"}`：不限时间、局数和并行，照样记账。
 
 ~~~sh
@@ -86,7 +86,7 @@ python tools/train_4399.py report --run runs/sample
 ~~~
 
 - 你报的进度用户那边随时看得到；每报一次、每跑完一局，包根的 `进度记录.md` 都会重写。账本在 `ledger/`，不要改也不要删。
-- 一次 full 78 局：经典、乱斗各 14 局，相同道具、不同道具各 18 局（每次都是同一套九种），对冻结旧版 14 局。没有“最多几次完整评测”的限制。训练工具每个任务开跑前会打印还剩多少时间、按这个训练目录之前的速度这次约要多久；到点时跑到一半的任务会停下，已跑完的照样记。
+- 一次 full 共 86 局：经典、乱斗各 14 局，相同道具、不同道具各 18 局（每次都是同一套九种），对冻结旧版 14 局（若与上一版完全相同则自动跳过），外加轻量组队/混战小考（`5a` 2v2 4 局 + `5b` 4 人混战 4 局）。没有“最多几次完整评测”的限制。训练工具每个任务开跑前会打印还剩多少时间、按这个训练目录之前的速度这次约要多久；到点时跑到一半的任务会停下，已跑完的照样记。
 - teams 接受任意队形，练什么由你定；用户最后用没见过的种子复测，会考 2v2、3v3、4v4、2v2v2、2v2v2v2、混编，以及 4 人、8 人混战。
 - 交付：整个训练目录和所有版本源码、`训练经过.md`（固定六节）、包根的 `进度记录.md`。`thought` 和 `say` 都要做，用户会在回放里看。细节见 `docs/BOT_SDK_4399.md` 开头的“规则速查”和末尾的 T23 一节。
 
@@ -1536,6 +1536,16 @@ def verify(directory: Path) -> None:
         raise ValueError("SDK SHA256SUMS mismatch")
 
 
+def write_lf(path: Path, text: str) -> None:
+    """Write UTF-8 text with canonical LF line endings so SHA256SUMS matches Git blobs on Windows."""
+    path.write_bytes(text.replace("\r\n", "\n").encode("utf-8"))
+
+
+def copy_lf(src: Path, dst: Path) -> None:
+    """Copy a UTF-8 text file normalizing CRLF -> LF for reproducible SHA256SUMS."""
+    dst.write_bytes(src.read_bytes().replace(b"\r\n", b"\n"))
+
+
 def assemble(root: Path, out: Path, arena: Path | None = None,
              rules_arena: Path | None = None, tier: str | None = None) -> None:
     # Windows x64 Black-Box SDK only.
@@ -1564,21 +1574,21 @@ def assemble(root: Path, out: Path, arena: Path | None = None,
 
     (out / "sdk").mkdir(parents=True, exist_ok=True)
     shutil.copy2(sim_native, out / "sdk" / sim_native_name)
-    shutil.copy2(sim_header, out / "sdk" / "tank_sim.h")
+    copy_lf(sim_header, out / "sdk" / "tank_sim.h")
     shutil.copy2(sim_wasm, out / "sdk" / "sim.wasm")
-    shutil.copy2(sim_client, out / "sdk" / "sim_client.py")
-    shutil.copy2(root / "sdk" / "sim_client.js", out / "sdk" / "sim_client.js")
-    shutil.copy2(sim_client_rs, out / "sdk" / "sim_client.rs")
-    shutil.copy2(sim_client_go, out / "sdk" / "sim_client.go")
-    shutil.copy2(sim_client_lua, out / "sdk" / "sim_client.lua")
-    shutil.copy2(lua_json, out / "sdk" / "json.lua")
+    copy_lf(sim_client, out / "sdk" / "sim_client.py")
+    copy_lf(root / "sdk" / "sim_client.js", out / "sdk" / "sim_client.js")
+    copy_lf(sim_client_rs, out / "sdk" / "sim_client.rs")
+    copy_lf(sim_client_go, out / "sdk" / "sim_client.go")
+    copy_lf(sim_client_lua, out / "sdk" / "sim_client.lua")
+    copy_lf(lua_json, out / "sdk" / "json.lua")
 
     # 2. Docs, authoritative rules.json & README
-    (out / "README.md").write_text(SDK_README.strip() + "\n", encoding="utf-8")
-    (out / ".gitignore").write_text(SDK_GITIGNORE, encoding="utf-8")
+    write_lf(out / "README.md", SDK_README.strip() + "\n")
+    write_lf(out / ".gitignore", SDK_GITIGNORE)
     (out / "docs").mkdir(parents=True, exist_ok=True)
     raw_doc = (root / "docs" / "BOT_SDK_4399_指南.md").read_text(encoding="utf-8")
-    (out / "docs" / "BOT_SDK_4399.md").write_text(sanitize_blackbox_doc(raw_doc), encoding="utf-8")
+    write_lf(out / "docs" / "BOT_SDK_4399.md", sanitize_blackbox_doc(raw_doc))
     rules_proc = subprocess.run(
         [str(rules_arena or (out / "bin" / name)), "rules", "--json"],
         capture_output=True,
@@ -1586,62 +1596,74 @@ def assemble(root: Path, out: Path, arena: Path | None = None,
         encoding="utf-8",
         check=True,
     )
-    (out / "docs" / "rules.json").write_text(rules_proc.stdout.strip() + "\n", encoding="utf-8")
+    write_lf(out / "docs" / "rules.json", rules_proc.stdout.strip() + "\n")
 
     # 3. Standalone templates (Node.js, Python, Rust, C++, Go, LuaJIT — echoing round & tick)
     (out / "templates" / "node").mkdir(parents=True, exist_ok=True)
-    (out / "templates" / "node" / "starter_bot.js").write_text(NODE_STARTER, encoding="utf-8")
-    (out / "templates" / "node" / "bot.json").write_text(
+    write_lf(out / "templates" / "node" / "starter_bot.js", NODE_STARTER)
+    write_lf(
+        out / "templates" / "node" / "bot.json",
         '{"name":"NodeStarter","author":"Example","version":"1.0","color":"#4C769C",'
-        '"command":["node","starter_bot.js"]}\n', encoding="utf-8")
+        '"command":["node","starter_bot.js"]}\n',
+    )
 
     (out / "templates" / "python").mkdir(parents=True, exist_ok=True)
-    (out / "templates" / "python" / "starter_bot.py").write_text(PYTHON_STARTER, encoding="utf-8")
+    write_lf(out / "templates" / "python" / "starter_bot.py", PYTHON_STARTER)
     # Only the bundled template and reviewed local command; no dynamic community catalog.
-    (out / "templates" / "python" / "bot.json").write_text(
+    write_lf(
+        out / "templates" / "python" / "bot.json",
         '{"name":"PythonStarter","author":"Example","version":"1.0","color":"#4C769C",'
-        '"command":["python","starter_bot.py"]}\n', encoding="utf-8")
+        '"command":["python","starter_bot.py"]}\n',
+    )
 
     (out / "templates" / "rust" / "src").mkdir(parents=True, exist_ok=True)
-    (out / "templates" / "rust" / "Cargo.toml").write_text(RUST_CARGO_TOML, encoding="utf-8")
-    (out / "templates" / "rust" / "src" / "protocol.rs").write_text(RUST_PROTOCOL_RS, encoding="utf-8")
-    shutil.copy2(sim_client_rs, out / "templates" / "rust" / "src" / "sim_client.rs")
-    (out / "templates" / "rust" / "src" / "main.rs").write_text(RUST_MAIN_RS, encoding="utf-8")
-    (out / "templates" / "rust" / "bot.json").write_text(
+    write_lf(out / "templates" / "rust" / "Cargo.toml", RUST_CARGO_TOML)
+    write_lf(out / "templates" / "rust" / "src" / "protocol.rs", RUST_PROTOCOL_RS)
+    copy_lf(sim_client_rs, out / "templates" / "rust" / "src" / "sim_client.rs")
+    write_lf(out / "templates" / "rust" / "src" / "main.rs", RUST_MAIN_RS)
+    write_lf(
+        out / "templates" / "rust" / "bot.json",
         '{"name":"RustStarter","author":"Example","version":"1.0","color":"#C86B3C",'
-        '"command":["./my_4399_bot.exe"]}\n', encoding="utf-8")
+        '"command":["./my_4399_bot.exe"]}\n',
+    )
 
     (out / "templates" / "cpp" / "include").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(cpp_json_hpp, out / "templates" / "cpp" / "include" / "json.hpp")
-    (out / "templates" / "cpp" / "starter_bot.cpp").write_text(CPP_STARTER, encoding="utf-8")
-    (out / "templates" / "cpp" / "bot.json").write_text(
+    copy_lf(cpp_json_hpp, out / "templates" / "cpp" / "include" / "json.hpp")
+    write_lf(out / "templates" / "cpp" / "starter_bot.cpp", CPP_STARTER)
+    write_lf(
+        out / "templates" / "cpp" / "bot.json",
         '{"name":"CppStarter","author":"Example","version":"1.0","color":"#5E8C61",'
-        '"command":["./my_cpp_bot.exe"]}\n', encoding="utf-8")
+        '"command":["./my_cpp_bot.exe"]}\n',
+    )
 
     (out / "templates" / "go").mkdir(parents=True, exist_ok=True)
-    (out / "templates" / "go" / "go.mod").write_text(GO_MOD, encoding="utf-8")
-    (out / "templates" / "go" / "main.go").write_text(GO_STARTER, encoding="utf-8")
-    shutil.copy2(sim_client_go, out / "templates" / "go" / "sim_client.go")
-    (out / "templates" / "go" / "bot.json").write_text(
+    write_lf(out / "templates" / "go" / "go.mod", GO_MOD)
+    write_lf(out / "templates" / "go" / "main.go", GO_STARTER)
+    copy_lf(sim_client_go, out / "templates" / "go" / "sim_client.go")
+    write_lf(
+        out / "templates" / "go" / "bot.json",
         '{"name":"GoStarter","author":"Example","version":"1.0","color":"#2D89A8",'
-        '"command":["./my_go_bot.exe"]}\n', encoding="utf-8")
+        '"command":["./my_go_bot.exe"]}\n',
+    )
 
     (out / "templates" / "luajit").mkdir(parents=True, exist_ok=True)
-    (out / "templates" / "luajit" / "starter_bot.lua").write_text(LUAJIT_STARTER, encoding="utf-8")
-    (out / "templates" / "luajit" / "bot.json").write_text(
+    write_lf(out / "templates" / "luajit" / "starter_bot.lua", LUAJIT_STARTER)
+    write_lf(
+        out / "templates" / "luajit" / "bot.json",
         '{"name":"LuaJitStarter","author":"Example","version":"1.0","color":"#7A5EA8",'
-        '"command":["luajit","starter_bot.lua"]}\n', encoding="utf-8")
+        '"command":["luajit","starter_bot.lua"]}\n',
+    )
 
     # 4. Evaluation tools (single-Laika benchmark baseline)
     (out / "tools").mkdir(parents=True, exist_ok=True)
     for tool_name in ("train_4399.py", "_common.py", "weapon_drills.py", "eval_4399_bot.py", "cricket_tournament.py"):
         raw_tool = (root / "tools" / "benchmarks" / tool_name).read_text(encoding="utf-8")
         cleaned_tool = sanitize_blackbox_doc(raw_tool).replace('opponent="dummy"', 'opponent="laika"')
-        (out / "tools" / tool_name).write_text(cleaned_tool, encoding="utf-8")
+        write_lf(out / "tools" / tool_name, cleaned_tool)
 
     # 5. Training tier (T23): the arena reads it for every game; absent = plain package.
     if tier is not None:
-        (out / BUDGET).write_text(TIERS[tier], encoding="utf-8")
+        write_lf(out / BUDGET, TIERS[tier])
 
     # No omissions, extra paths, or stale files can enter the manifest.
     check_tree(out, payload)
