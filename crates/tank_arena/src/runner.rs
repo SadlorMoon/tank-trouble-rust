@@ -116,6 +116,7 @@ pub struct ArenaConfig {
     pub seed: u64,
     pub rounds: usize,
     pub max_ticks: u64,
+    pub max_ticks_explicit: bool,
     pub fixed_maze: Option<MazeOptions>,
     pub max_bullets: usize,
     pub use_smooth_collision: bool,
@@ -152,6 +153,7 @@ impl Default for ArenaConfig {
             seed: 4399,
             rounds: 1,
             max_ticks: 1500,
+            max_ticks_explicit: false,
             fixed_maze: None,
             max_bullets: 5,
             use_smooth_collision: true,
@@ -525,6 +527,16 @@ fn write_json_file(path: &Path, report: &TelemetryReport) -> Result<(), String> 
         .map_err(|e| format!("failed to write telemetry `{}`: {e}", path.display()))
 }
 
+/// 默认单局拍数上限（25 Hz）：1～4 人 1500 拍（60 秒），5～6 人（15×10 大地图）2250 拍（90 秒），
+/// 7～8 人（18×12 大地图）3000 拍（120 秒）。显式传入 `--max-ticks` 时永远优先采用用户指定值。
+pub const fn default_max_ticks_for(tank_count: usize) -> u64 {
+    match tank_count {
+        0..=4 => 1500,
+        5..=6 => 2250,
+        _ => 3000,
+    }
+}
+
 /// Runs a complete headless Pure-4399 match across `config.rounds` rounds,
 /// collects telemetry + 2s pre-death captures, and optionally saves `.ttrep` and JSON telemetry.
 pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
@@ -720,7 +732,12 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
         let mut evidence=crate::evidence::RoundEvidence::new(&battle,round_number,round_seed);
         let mut full_snap = battle.snapshot();
 
-        for _ in 0..config.max_ticks {
+        let effective_max_ticks = if config.max_ticks_explicit || config.max_ticks != 1500 {
+            config.max_ticks
+        } else {
+            default_max_ticks_for(tank_count)
+        };
+        for _ in 0..effective_max_ticks {
             if matches!(
                 battle.phase(),
                 RoundPhase::Frozen { .. } | RoundPhase::Reset { .. }

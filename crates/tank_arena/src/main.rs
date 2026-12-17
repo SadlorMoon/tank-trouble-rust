@@ -49,7 +49,7 @@ ARENA OPTIONS:
   --name <NAME>               Repeatable display name per slot (defaults to Laika1/Bot1/etc.)
   --seed <u64>                Initial RNG seed (default: 4399; round r uses seed + r)
   --rounds <usize>            Number of rounds to run (default: 1)
-  --max-ticks <u64>           Max ticks per round at 25 Hz (default: 1500)
+  --max-ticks <u64>           Max ticks per round at 25 Hz (default: 1500 for <=4p, 2250 for 5-6p, 3000 for 7-8p)
   --maze <W>x<H>              Fixed maze grid dimensions, e.g. 5x5, 7x5
   --open-dead-ends            Open dead ends when using --maze
   --crate-max <usize>         Max simultaneous crates, 0..=10 (default: 3)
@@ -425,6 +425,7 @@ fn parse_args_from(raw_args: Vec<String>) -> Result<CliCommand, String> {
                 config.max_ticks = val
                     .parse()
                     .map_err(|_| format!("invalid --max-ticks `{val}`"))?;
+                config.max_ticks_explicit = true;
             }
             "--maze" => {
                 let val = args
