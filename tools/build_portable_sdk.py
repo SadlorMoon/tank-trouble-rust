@@ -200,7 +200,7 @@ def main() -> int:
     sdk.write_branch_root(out)
     tier_names = {"saver": "省钱档", "free": "自由档"}
     for t in args.tiers:
-        sdk.publish(REPO_ROOT, out / tier_names[t], platform="windows", arena=args.arena, tier=t)
+        sdk.publish(REPO_ROOT, out / tier_names[t], arena=args.arena, tier=t)
 
     # 2. Bundle portable toolchains beside the verified SDK folders
     bundled = copy_toolchains(tc_src, out / "toolchains", ["python", "node", "w64devkit", "go", "luajit"])

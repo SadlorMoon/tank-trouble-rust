@@ -16,7 +16,7 @@ class BlackboxPackageTests(unittest.TestCase):
         self.out = Path(self.tmp.name, "output")
         for name in (
             "target/release/tank_arena.exe",
-            "sdk/tank_sim.dll", "sdk/libtank_sim.so", "sdk/tank_sim.h",
+            "sdk/tank_sim.dll", "sdk/tank_sim.h",
             "sdk/sim.wasm", "sdk/sim_client.py", "sdk/sim_client.js", "sdk/sim_client.rs",
             "sdk/sim_client.go", "sdk/sim_client.lua", "sdk/json.lua",
             "sdk/cpp/json.hpp",
@@ -51,7 +51,6 @@ class BlackboxPackageTests(unittest.TestCase):
     def test_maintainer_document_counts_match_real_whitelist(self):
         repo = Path(__file__).resolve().parents[1]
         count = len(sdk.PAYLOAD)
-        self.assertEqual(count, len(sdk.LINUX_PAYLOAD))
         self.assertIn(f"{count} 文件白名单", (repo / "README.md").read_text(encoding="utf-8"))
         handoff = (repo / "docs/HANDOFF.md").read_text(encoding="utf-8")
         for phrase in [f"{count} 文件精确白名单", f"{count} 项精确白名单"]:
@@ -113,16 +112,12 @@ class BlackboxPackageTests(unittest.TestCase):
         self.assertIn("限时 30 分钟", readme)
         self.assertIn("看进度.bat", readme)
 
-    def test_linux_package_and_reject_mislabeled_binary(self):
+    def test_reject_non_windows_pe_binary(self):
         binary = self.root / "target/release/tank_arena"
         elf = bytearray(64)
         elf[:6] = b"\x7fELF\x02\x01"
         elf[18:20] = b"\x3e\0"
         binary.write_bytes(elf)
-        sdk.publish(self.root, self.out, "linux", binary)
-        sdk.verify(self.out)
-        self.assertTrue((self.out / "bin/tank_arena").is_file())
-        self.assertNotIn("bin/tank_arena.exe", (self.out / "README.md").read_text(encoding="utf-8"))
         with self.assertRaisesRegex(ValueError, "executable format"):
             sdk.publish(self.root, self.out.parent / "win", arena=binary)
 

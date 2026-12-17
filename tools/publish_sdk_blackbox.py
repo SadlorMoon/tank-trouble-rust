@@ -1412,7 +1412,6 @@ PAYLOAD = frozenset({
     "tools/weapon_drills.py", "tools/cricket_tournament.py", "tools/train_4399.py",
 })
 MANIFEST = "SHA256SUMS"
-LINUX_PAYLOAD = (PAYLOAD - {"bin/tank_arena.exe", "sdk/tank_sim.dll"}) | {"bin/tank_arena", "sdk/libtank_sim.so"}
 # A training package also carries budget.json; the two tiers differ only in this file (T23).
 BUDGET = "budget.json"
 TIERS = {
@@ -1466,8 +1465,7 @@ def write_branch_root(directory: Path) -> None:
 
 
 def package_payload(directory: Path) -> frozenset[str]:
-    base = LINUX_PAYLOAD if (directory / "bin/tank_arena").exists() else PAYLOAD
-    return base | {BUDGET} if (directory / BUDGET).exists() else base
+    return PAYLOAD | {BUDGET} if (directory / BUDGET).exists() else PAYLOAD
 
 
 def check_budget(directory: Path) -> None:
@@ -1507,20 +1505,15 @@ def check_tree(directory: Path, expected: frozenset[str]) -> None:
 
 
 def check_binary(directory: Path, payload: frozenset[str]) -> None:
-    # Avoid an ELF named .exe (or PE named tank_arena) passing the hash-only check.
-    windows = "bin/tank_arena.exe" in payload
-    path = directory / ("bin/tank_arena.exe" if windows else "bin/tank_arena")
+    # Only Windows x64 PE executables are supported by the Black-Box SDK.
+    path = directory / "bin/tank_arena.exe"
     with path.open("rb") as f:
         header = f.read(64)
-        if windows:
-            if len(header) == 64 and header.startswith(b"MZ"):
-                f.seek(int.from_bytes(header[60:64], "little"))
-                if f.read(6) == b"PE\0\0\x64\x86":
-                    return
-        elif (len(header) == 64 and header.startswith(b"\x7fELF\x02\x01")
-              and header[18:20] == b"\x3e\0"):
-            return
-    raise ValueError("unexpected SDK executable format; expected Windows x64 PE or Linux x64 ELF")
+        if len(header) == 64 and header.startswith(b"MZ"):
+            f.seek(int.from_bytes(header[60:64], "little"))
+            if f.read(6) == b"PE\0\0\x64\x86":
+                return
+    raise ValueError("unexpected SDK executable format; expected Windows x64 PE")
 
 
 def checksums(directory: Path) -> bytes:
@@ -1543,30 +1536,19 @@ def verify(directory: Path) -> None:
         raise ValueError("SDK SHA256SUMS mismatch")
 
 
-def assemble(root: Path, out: Path, platform: str = "windows", arena: Path | None = None,
+def assemble(root: Path, out: Path, arena: Path | None = None,
              rules_arena: Path | None = None, tier: str | None = None) -> None:
-    # The public branch stays Windows x64. A Linux x64 pack can be smoke-tested in isolation.
-    if platform not in {"windows", "linux"}:
-        raise ValueError(f"unsupported SDK platform: {platform}")
+    # Windows x64 Black-Box SDK only.
     if tier is not None and tier not in TIERS:
         raise ValueError(f"unsupported training tier: {tier}")
-    name = "tank_arena.exe" if platform == "windows" else "tank_arena"
+    name = "tank_arena.exe"
     arena_exe = arena if arena is not None else root / "target" / "release" / name
-    payload = PAYLOAD if platform == "windows" else LINUX_PAYLOAD
-    if tier is not None:
-        payload = payload | {BUDGET}
-    def platform_text(text: str) -> str:
-        if platform == "linux":
-            for old in ("tank_arena", "my_4399_bot", "my_cpp_bot", "my_go_bot"):
-                text = text.replace(old + ".exe", old)
-            text = text.replace("tank_sim.dll", "libtank_sim.so")
-            text = text.replace("**Windows x64**", "**Linux x86-64**")
-        return text
+    payload = PAYLOAD | {BUDGET} if tier is not None else PAYLOAD
     engine = root / "crates/tank_arena/assets/bots/engine.b64"
     if engine.is_file() and engine.read_bytes().strip()[:128] in arena_exe.read_bytes():
         raise ValueError("full game binary is not publishable; rebuild tank_arena --no-default-features")
     sim_wasm = root / "sdk" / "sim.wasm"
-    sim_native_name = "tank_sim.dll" if platform == "windows" else "libtank_sim.so"
+    sim_native_name = "tank_sim.dll"
     sim_native = root / "sdk" / sim_native_name
     sim_header = root / "sdk" / "tank_sim.h"
     sim_client = root / "sdk" / "sim_client.py"
@@ -1592,11 +1574,11 @@ def assemble(root: Path, out: Path, platform: str = "windows", arena: Path | Non
     shutil.copy2(lua_json, out / "sdk" / "json.lua")
 
     # 2. Docs, authoritative rules.json & README
-    (out / "README.md").write_text(platform_text(SDK_README.strip()) + "\n", encoding="utf-8")
+    (out / "README.md").write_text(SDK_README.strip() + "\n", encoding="utf-8")
     (out / ".gitignore").write_text(SDK_GITIGNORE, encoding="utf-8")
     (out / "docs").mkdir(parents=True, exist_ok=True)
     raw_doc = (root / "docs" / "BOT_SDK_4399_指南.md").read_text(encoding="utf-8")
-    (out / "docs" / "BOT_SDK_4399.md").write_text(platform_text(sanitize_blackbox_doc(raw_doc)), encoding="utf-8")
+    (out / "docs" / "BOT_SDK_4399.md").write_text(sanitize_blackbox_doc(raw_doc), encoding="utf-8")
     rules_proc = subprocess.run(
         [str(rules_arena or (out / "bin" / name)), "rules", "--json"],
         capture_output=True,
@@ -1606,15 +1588,15 @@ def assemble(root: Path, out: Path, platform: str = "windows", arena: Path | Non
     )
     (out / "docs" / "rules.json").write_text(rules_proc.stdout.strip() + "\n", encoding="utf-8")
 
-    # 3. Standalone templates (Node.js, Python, Rust, C++ — echoing round & tick)
+    # 3. Standalone templates (Node.js, Python, Rust, C++, Go, LuaJIT — echoing round & tick)
     (out / "templates" / "node").mkdir(parents=True, exist_ok=True)
-    (out / "templates" / "node" / "starter_bot.js").write_text(platform_text(NODE_STARTER), encoding="utf-8")
+    (out / "templates" / "node" / "starter_bot.js").write_text(NODE_STARTER, encoding="utf-8")
     (out / "templates" / "node" / "bot.json").write_text(
         '{"name":"NodeStarter","author":"Example","version":"1.0","color":"#4C769C",'
         '"command":["node","starter_bot.js"]}\n', encoding="utf-8")
 
     (out / "templates" / "python").mkdir(parents=True, exist_ok=True)
-    (out / "templates" / "python" / "starter_bot.py").write_text(platform_text(PYTHON_STARTER), encoding="utf-8")
+    (out / "templates" / "python" / "starter_bot.py").write_text(PYTHON_STARTER, encoding="utf-8")
     # Only the bundled template and reviewed local command; no dynamic community catalog.
     (out / "templates" / "python" / "bot.json").write_text(
         '{"name":"PythonStarter","author":"Example","version":"1.0","color":"#4C769C",'
@@ -1624,31 +1606,28 @@ def assemble(root: Path, out: Path, platform: str = "windows", arena: Path | Non
     (out / "templates" / "rust" / "Cargo.toml").write_text(RUST_CARGO_TOML, encoding="utf-8")
     (out / "templates" / "rust" / "src" / "protocol.rs").write_text(RUST_PROTOCOL_RS, encoding="utf-8")
     shutil.copy2(sim_client_rs, out / "templates" / "rust" / "src" / "sim_client.rs")
-    (out / "templates" / "rust" / "src" / "main.rs").write_text(platform_text(RUST_MAIN_RS), encoding="utf-8")
-    rust_bin = "./my_4399_bot.exe" if platform == "windows" else "./my_4399_bot"
+    (out / "templates" / "rust" / "src" / "main.rs").write_text(RUST_MAIN_RS, encoding="utf-8")
     (out / "templates" / "rust" / "bot.json").write_text(
         '{"name":"RustStarter","author":"Example","version":"1.0","color":"#C86B3C",'
-        f'"command":["{rust_bin}"]}}\n', encoding="utf-8")
+        '"command":["./my_4399_bot.exe"]}\n', encoding="utf-8")
 
     (out / "templates" / "cpp" / "include").mkdir(parents=True, exist_ok=True)
     shutil.copy2(cpp_json_hpp, out / "templates" / "cpp" / "include" / "json.hpp")
-    (out / "templates" / "cpp" / "starter_bot.cpp").write_text(platform_text(CPP_STARTER), encoding="utf-8")
-    cpp_bin = "./my_cpp_bot.exe" if platform == "windows" else "./my_cpp_bot"
+    (out / "templates" / "cpp" / "starter_bot.cpp").write_text(CPP_STARTER, encoding="utf-8")
     (out / "templates" / "cpp" / "bot.json").write_text(
         '{"name":"CppStarter","author":"Example","version":"1.0","color":"#5E8C61",'
-        f'"command":["{cpp_bin}"]}}\n', encoding="utf-8")
+        '"command":["./my_cpp_bot.exe"]}\n', encoding="utf-8")
 
     (out / "templates" / "go").mkdir(parents=True, exist_ok=True)
     (out / "templates" / "go" / "go.mod").write_text(GO_MOD, encoding="utf-8")
-    (out / "templates" / "go" / "main.go").write_text(platform_text(GO_STARTER), encoding="utf-8")
+    (out / "templates" / "go" / "main.go").write_text(GO_STARTER, encoding="utf-8")
     shutil.copy2(sim_client_go, out / "templates" / "go" / "sim_client.go")
-    go_bin = "./my_go_bot.exe" if platform == "windows" else "./my_go_bot"
     (out / "templates" / "go" / "bot.json").write_text(
         '{"name":"GoStarter","author":"Example","version":"1.0","color":"#2D89A8",'
-        f'"command":["{go_bin}"]}}\n', encoding="utf-8")
+        '"command":["./my_go_bot.exe"]}\n', encoding="utf-8")
 
     (out / "templates" / "luajit").mkdir(parents=True, exist_ok=True)
-    (out / "templates" / "luajit" / "starter_bot.lua").write_text(platform_text(LUAJIT_STARTER), encoding="utf-8")
+    (out / "templates" / "luajit" / "starter_bot.lua").write_text(LUAJIT_STARTER, encoding="utf-8")
     (out / "templates" / "luajit" / "bot.json").write_text(
         '{"name":"LuaJitStarter","author":"Example","version":"1.0","color":"#7A5EA8",'
         '"command":["luajit","starter_bot.lua"]}\n', encoding="utf-8")
@@ -1678,7 +1657,7 @@ def require_empty(out: Path) -> None:
         raise ValueError(f"refusing nonempty or non-directory --out: {out}; use a fresh directory")
 
 
-def publish(root: Path, out: Path, platform: str = "windows", arena: Path | None = None,
+def publish(root: Path, out: Path, arena: Path | None = None,
             rules_arena: Path | None = None, tier: str | None = None) -> None:
     # A sibling temporary directory keeps the final rename on the same volume.
     # Do not remove, overlay or clean a user's existing files (including .git).
@@ -1687,7 +1666,7 @@ def publish(root: Path, out: Path, platform: str = "windows", arena: Path | None
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=".sdk-stage-") as tmp:
         stage = Path(tmp) / "package"
         stage.mkdir()
-        assemble(root, stage, platform, arena, rules_arena, tier)
+        assemble(root, stage, arena, rules_arena, tier)
         require_empty(out)
         existed = out.exists()
         if existed:
@@ -1715,11 +1694,10 @@ def remapped_env(root: Path, environ: dict[str, str], sysroot: Path) -> dict[str
     return env
 
 
-def build_release_arena(root: Path, platform: str, target: str | None) -> Path:
-    if target and (not target.startswith("x86_64-") or
-                   (("windows" in target) != (platform == "windows"))):
-        raise ValueError("target triple does not match the requested x86-64 release platform")
-    if not target and (sys.platform.startswith("win") != (platform == "windows")):
+def build_release_arena(root: Path, target: str | None) -> Path:
+    if target and (not target.startswith("x86_64-") or "windows" not in target):
+        raise ValueError("target triple must be a Windows x86_64 target")
+    if not target and not sys.platform.startswith("win"):
         raise ValueError("cross compilation needs --target and a host --rules-arena")
     sysroot = subprocess.check_output([os.environ.get("RUSTC", "rustc"), "--print", "sysroot"],
                                       cwd=root, text=True).strip()
@@ -1729,17 +1707,15 @@ def build_release_arena(root: Path, platform: str, target: str | None) -> Path:
         cmd += ["--target", target]
     subprocess.run(cmd, cwd=root, env=env, check=True)
     directory = root / env.get("CARGO_TARGET_DIR", "target")
-    return directory / (target or "") / "release" / ("tank_arena.exe" if platform == "windows" else "tank_arena")
+    return directory / (target or "") / "release" / "tank_arena.exe"
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Assemble/verify a black-box SDK without touching git")
+    parser = argparse.ArgumentParser(description="Assemble/verify a Windows x64 black-box SDK without touching git")
     parser.add_argument("--out", required=True, type=Path, help="New or empty output directory")
     parser.add_argument("--verify", action="store_true", help="Only verify an existing package and SHA256SUMS")
-    parser.add_argument("--platform", choices=("windows", "linux"), default="windows",
-                        help="Payload target; public branch is Windows x64 (default)")
     parser.add_argument("--build", action="store_true", help="Build the Laika-only SDK CLI with path remapping before packaging")
-    parser.add_argument("--target", help="Optional x86_64 cargo triple for --build (use --rules-arena for cross builds)")
+    parser.add_argument("--target", help="Optional x86_64 Windows cargo triple for --build (use --rules-arena for cross builds)")
     parser.add_argument("--arena", type=Path, help="Exact release binary to ship")
     parser.add_argument("--rules-arena", type=Path, help="Cross packaging only: host release binary built from the same source to export rules")
     parser.add_argument("--tier", choices=tuple(TIERS), help="Training package: add budget.json (saver = 30 minutes, up to 4 parallel games; free = no limits)")
@@ -1755,11 +1731,11 @@ def main() -> int:
             raise ValueError("choose either --build [--target], --arena, or --verify")
         root = Path(__file__).resolve().parent.parent
         if args.build:
-            args.arena = build_release_arena(root, args.platform, args.target)
+            args.arena = build_release_arena(root, args.target)
         if args.verify:
             verify(args.out)
         else:
-            publish(Path(__file__).resolve().parent.parent, args.out, args.platform, args.arena, args.rules_arena,
+            publish(Path(__file__).resolve().parent.parent, args.out, args.arena, args.rules_arena,
                     args.tier)
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
