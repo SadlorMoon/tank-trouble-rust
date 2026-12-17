@@ -159,7 +159,7 @@ cd templates/rust && cargo build --release && cd ../..
 | `me.my_frag` | 自己在飞的破片弹 `{"x","y","vx","vy","can_detonate"}`，没有 `ticks_left` |
 | `me.my_rc_missile` | 自己的遥控弹 `{"x","y","angle","vx","vy"}` |
 | `me.my_aimer` | 自己的瞄准线点列 `[[x,y],…]`，只画 200 单位 |
-| `me.my_death_ray`、`death_rays[]` | `{"phase","tick","origin":[x,y],"angle","end":[x,y]}`，`death_rays[]` 另有 `owner`；`phase` 为 `charging`（蓄力）/ `firing`（发射中），`tick` 是这一阶段已过的拍数 |
+| `me.my_death_ray`、`death_rays[]` | `{"phase","tick","origin":[x,y],"angle","end":[x,y]}`，`death_rays[]` 另有 `owner`；`phase` 为 `charging`（蓄力）/ `firing`（发射中），`tick` 是这一阶段已过的拍数。观测中没有 `warmup_left` 或 `active_left`，请用对应阶段的总拍数减去 `tick`，再将预测下标限制在轨迹数组范围内 |
 | `projectiles[]` | `{"kind","owner","x","y","vx","vy","angle","locked","target","armed","ticks_left"}`；`kind` 为 `frag`（破片弹）/ `fragment`（破片）/ `gatling` / `homing` / `remote`；`locked`、`target` 是追踪弹是否已开始追、追的是谁；`armed` 对破片是还没开始淡出、对追踪弹同 `locked`，其余为 `true`；破片不带 `ticks_left` |
 | `mines[]` | `{"owner","x","y","angle","settled","opacity","deadly_delay","armed","countdown","detonation_left","trigger_radius"}`；隐身后（`opacity` 为 0）不再出现 |
 | `lasers[]`、`aimers[]` | `{"owner","points":[[x,y],…]}`，激光的 `points` 是一路反弹的拐点 |
@@ -224,7 +224,7 @@ cd templates/rust && cargo build --release && cd ../..
 6. **蛮牛冲锋 (`el_toro`)**：仅在主武器为普通弹时可装备并由 `fire` 触发（10 tick 蓄力 + 15 tick 冲锋），车头护盾区域只反弹普通弹，冲锋可撞毁敌车。
 7. **地雷 (`mine`)**：落地静止并完成潜伏后 `opacity` 变为 `0.0` 并从观测中消失。任意活车（含放雷者）车身盖住雷周 13 个探测点之一即踩上并显形，车离开后 6 tick 引爆；`trigger_radius` 是探测点圆圈的半径，不是车心距离。
 8. **每拍顺序**：先记录帧首已有的弹体。驾驶、采样瞄准线 → 发射 → 已有箱子落地/拾取 → 遥控转向与装备（含蛮牛撞击）→ 此前已有的普通弹移动与命中 → 特殊武器、粒子与刷箱计时 → 局末计分。新普通弹当拍只生成，不前进。
-9. **无头截断规则**：`tank_arena` 本地无头对局默认每局最多 `1500` tick（可通过 `--max-ticks` 修改），超时未分胜负判平局。
+9. **无头截断规则**：`tank_arena` 默认每局上限按开局人数确定。2～4 人每局最多 `1500` tick，5～6 人每局最多 `2250` tick，7～8 人每局最多 `3000` tick。显式指定 `--max-ticks` 时以该值为准。达到上限仍未分胜负判平局。
 
 ---
 
@@ -484,7 +484,7 @@ python tools/train_4399.py report --run runs/demo
 
 - 若还没有 v0，直接 full 会先单列一局 check，使用首次正常跑完的程序冻结 v0。已经通过的 check 或 debug 也会锁定 v0，不随之后改动覆盖。首次完整评测是 v1，以此类推。完整评测的第 4 组第一次对 v0，以后对上一次完整评测候选。same_version=true 表示源码和命令摘要相同，不能声称改进。
 - 每个任务开跑前，工具先算这次要多少局。省钱档会打印还剩多少时间，以及按这个训练目录之前的速度这次大约要多久；时间已到就不开。任务跑到一半时间到了，竞技场不再开新局，这个任务就停下：已跑完的局照样记进 table.txt 和 summary.json（最后一行写“没跑的局: N”），任务关闭，不用也不能 `--resume`。限时到了以后 `best --version vN` 仍可记下你选的版本（不再实测，成绩看之前的 table.txt）。没有“最多几次完整评测”的限制。
-- **每次 full 共 78 局**：1 经典、2 乱斗（各 7 种子 × 双向换边 = 14 局，对 Laika），3a 相同道具、3b 不同道具（各 9 种子 × 双向换边 = 18 局，对 Laika），4 经典对冻结旧版（14 局）。每一对固定地图、出生、规则、种子、每席开局物品，只交换参赛程序；保留 layout_id、initial_checksum、effective_rules 和 thinking_budget。**3a、3b 每次都是同一套九种道具**（相同道具：九局各一种；不同道具：九局里每席九种各拿一次），所以前后两次 full 的道具成绩可以直接比。
+- **每次 full 共 94 局**（若 v1 与 v0 相同则跳过第 4 组，为 80 局）：1 经典、2 乱斗（各 7 种子 × 双向换边 = 14 局，对 Laika），3a 相同道具、3b 不同道具（各 9 种子 × 双向换边 = 18 局，对 Laika），4 经典对冻结旧版（14 局），以及多人小考 5a 2v2（4 局）、5b 3v3（4 局）、5c 4v4（4 局）、5d 4 人混战（4 局）。每一对固定地图、出生、规则、种子、每席开局物品，只交换参赛程序；保留 layout_id、initial_checksum、effective_rules 和 thinking_budget。**3a、3b 每次都是同一套九种道具**（7 种特殊武器 + 蛮牛 + 护盾；相同道具：九局各一种；不同道具：九局里每席九种各拿一次），所以前后两次 full 的道具成绩可以直接比。**地图规则**：1v1（2 人）保持原版经典随机地图生成；人数大于 2 的所有对局（2v2/3v3/4v4/混战）默认自动采用大地图（3～4 人 `10×7`、5～6 人 `15×10`、7～8 人 `18×12`）并开启分散出生。
 - coverage 另用 9 种子 × 双向换边 × 两项 = 36 局，每席必须全覆盖。debug 单项 1 局。best 只按操作者亲选的 --version 冻结，实测它对 v0；v2 起还实测对上一完整候选。v0/v1 没有前一完整候选，previous=null。可多次手选，但所有旧记录保留。
 - **teams 接受任意队形**：`--lineup` 里队之间用 `|`，同队座位之间用逗号；`me` 是本版本，`laika` 是 Laika，`v1`、`v2`… 是已冻结的旧版。例：`me,me|laika,laika`（2v2，默认）、`me,me,me|laika,laika,laika`（3v3）、`me,laika|laika,laika`（混编）、`me,me|laika,laika|laika,laika`（三队）。总人数 2～8。每个种子按队数轮换座位各跑一局（两队就是换边），`--seeds N` 定种子数（默认 10，最多 100），`--chat on|off|both` 定开队聊、关队聊或两组都跑。例如 3v3、默认 10 种子 = 10 × 2 = 20 局，`--chat both` 再翻一倍。按整队算胜负。用户复测只看整队胜负，不比较开 / 关队聊。练哪些队形、练多少局都由你定；用户最后复测会考 2v2、3v3、4v4、2v2v2、2v2v2v2 和混编，以及 4 人、8 人混战。
 - 结果里 `candidate_slots` 是这一局候选坐的席位（换边后会变），`team_slots` 是候选那一队的全部席位。看 telemetry 里某一席时用它们对号。
