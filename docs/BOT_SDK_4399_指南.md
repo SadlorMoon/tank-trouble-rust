@@ -159,7 +159,7 @@ cargo build --release -p tank_arena --example starter_rust_bot
 | `me.my_frag` | 自己在飞的破片弹 `{"x","y","vx","vy","can_detonate"}`，没有 `ticks_left` |
 | `me.my_rc_missile` | 自己的遥控弹 `{"x","y","angle","vx","vy"}` |
 | `me.my_aimer` | 自己的瞄准线点列 `[[x,y],…]`，只画 200 单位 |
-| `me.my_death_ray`、`death_rays[]` | `{"phase","tick","origin":[x,y],"angle","end":[x,y]}`，`death_rays[]` 另有 `owner`；`phase` 为 `charging`（蓄力）/ `firing`（发射中），`tick` 是这一阶段已过的拍数 |
+| `me.my_death_ray`、`death_rays[]` | `{"phase","tick","origin":[x,y],"angle","end":[x,y]}`，`death_rays[]` 另有 `owner`；`phase` 为 `charging`（蓄力）/ `firing`（发射中），`tick` 是这一阶段已过的拍数。观测中没有 `warmup_left` 或 `active_left`，请用对应阶段的总拍数减去 `tick`，再将预测下标限制在轨迹数组范围内 |
 | `projectiles[]` | `{"kind","owner","x","y","vx","vy","angle","locked","target","armed","ticks_left"}`；`kind` 为 `frag`（破片弹）/ `fragment`（破片）/ `gatling` / `homing` / `remote`；`locked`、`target` 是追踪弹是否已开始追、追的是谁；`armed` 对破片是还没开始淡出、对追踪弹同 `locked`，其余为 `true`；破片不带 `ticks_left` |
 | `mines[]` | `{"owner","x","y","angle","settled","opacity","deadly_delay","armed","countdown","detonation_left","trigger_radius"}`；隐身后（`opacity` 为 0）不再出现 |
 | `lasers[]`、`aimers[]` | `{"owner","points":[[x,y],…]}`，激光的 `points` 是一路反弹的拐点 |
@@ -224,7 +224,7 @@ cargo build --release -p tank_arena --example starter_rust_bot
 6. **蛮牛冲锋 (`el_toro`)**：仅在主武器为普通弹时可装备并由 `fire` 触发（10 tick 蓄力 + 15 tick 冲锋），车头护盾区域只反弹普通弹，冲锋可撞毁敌车。
 7. **地雷 (`mine`)**：落地静止并完成潜伏后 `opacity` 变为 `0.0` 并从观测中消失。任意活车（含放雷者）车身盖住雷周 13 个探测点之一即踩上并显形，车离开后 6 tick 引爆；`trigger_radius` 是探测点圆圈的半径，不是车心距离。
 8. **每拍顺序**：先记录帧首已有的弹体。驾驶、采样瞄准线 → 发射 → 已有箱子落地/拾取 → 遥控转向与装备（含蛮牛撞击）→ 此前已有的普通弹移动与命中 → 特殊武器、粒子与刷箱计时 → 局末计分。新普通弹当拍只生成，不前进。
-9. **无头截断规则**：`tank_arena` 本地无头对局默认每局最多 `1500` tick（可通过 `--max-ticks` 修改），超时未分胜负判平局。
+9. **无头截断规则**：`tank_arena` 默认每局上限按开局人数确定。2～4 人每局最多 `1500` tick，5～6 人每局最多 `2250` tick，7～8 人每局最多 `3000` tick。显式指定 `--max-ticks` 时以该值为准。达到上限仍未分胜负判平局。
 
 ---
 

@@ -96,6 +96,9 @@ class BlackboxPackageTests(unittest.TestCase):
         self.assertEqual((saver / "budget.json").read_text(encoding="utf-8"), '{"tier":"saver","max_minutes":30,"max_parallel":4}\n')
         for name in sdk.PAYLOAD:
             self.assertEqual((saver / name).read_bytes(), (free / name).read_bytes(), name)
+        readme = (saver / "README.md").read_text(encoding="utf-8")
+        for label in ("94 局", "80 局", "`5b` 3v3", "`5c` 4v4", "`5d` 4 人混战"):
+            self.assertIn(label, readme)
         sdk.verify(saver)
         sdk.verify(free)
         (free / "budget.json").write_text('{"tier":"saver","max_minutes":99999}\n', encoding="utf-8")

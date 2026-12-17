@@ -219,18 +219,25 @@ async fn two_clients_plus_laika_deterministic_checksum_sync() {
         })
         .await;
 
-    let mut battle_a = Battle::new_random_round_with_options(
+    assert!(info_a.spread_spawns && info_b.spread_spawns);
+    assert_eq!(info_a.fixed_maze.map(|m| (m.width, m.height)), Some((10, 7)));
+    assert_eq!(info_a.fixed_maze, info_b.fixed_maze);
+    let mut battle_a = Battle::new_configured_round(
         usize::from(info_a.tank_count),
         info_a.options,
         info_a.fixed_maze,
         info_a.seed,
+        info_a.spread_spawns,
+        info_a.team_2v2,
     )
     .expect("init battle A");
-    let mut battle_b = Battle::new_random_round_with_options(
+    let mut battle_b = Battle::new_configured_round(
         usize::from(info_b.tank_count),
         info_b.options,
         info_b.fixed_maze,
         info_b.seed,
+        info_b.spread_spawns,
+        info_b.team_2v2,
     )
     .expect("init battle B");
 

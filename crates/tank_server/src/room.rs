@@ -1894,7 +1894,7 @@ impl Room {
 
         // T12 builders send an independent spread flag. Use the *resolved*
         // formation, not the legacy shortcut, and keep map size independent.
-        // Pre-T12 clients cannot set this flag; retain their exact layout policy.
+        // Pre-T12 clients retain their team formation rules under the current map policy.
         let builder_teams = self.config.spread_spawns && has_explicit_teams;
         let legacy_2v2 = self.config.team_2v2 && !builder_teams;
         let use_large_maze = MazeOptions::uses_large(tank_count, self.config.large_maze || legacy_2v2);
@@ -3547,7 +3547,7 @@ mod mode_tests {
                     let start = ServerMsg::MatchStart(active.match_start_info(Some(0)));
                     net.on_ws_binary(&start.encode(), 0.).unwrap();
                     let label = format!("{mode:?} large={large_maze} teams={teams:?} flag={team_2v2}");
-                    let want_large = large_maze || count >= 5;
+                    let want_large = large_maze || count > 2;
                     assert_eq!(active.fixed_maze.is_some(), want_large, "{label}");
                     if want_large {
                         let want = MazeOptions::large_dims(count);
@@ -3565,16 +3565,16 @@ mod mode_tests {
     }
 
     #[test]
-    fn t12_pre_builder_room_flags_keep_old_large_map_and_formation() {
-        // The old 2v2 shortcut implies a large maze. Explicit teams used to
-        // suppress its formation; without the new independent spread flag keep it.
+    fn t12_pre_builder_room_flags_keep_formation_on_large_four_player_map() {
+        // Four players always get the large map and spread spawns. Explicit teams
+        // still suppress the old shortcut's formation without the independent spread flag.
         let map = Some(MazeOptions { width: 10, height: 7, open_dead_ends: false });
         for (shortcut, explicit) in [(true, false), (true, true), (false, true)] {
             let mut room = Room::new_headless_benchmark(4, 4399).unwrap();
             room.config.team_2v2 = shortcut;
             let mut expected = Battle::new_configured_round(
-                4, room.config.to_battle_options(), if shortcut { map } else { None },
-                4399, shortcut, shortcut && !explicit,
+                4, room.config.to_battle_options(), map,
+                4399, true, shortcut && !explicit,
             ).unwrap();
             if explicit {
                 for (i, seat) in room.seats.iter_mut().enumerate() {

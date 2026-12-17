@@ -147,7 +147,7 @@ enum CliCommand {
         json_stdout: bool,
     },
     Arena {
-        config: ArenaConfig,
+        config: Box<ArenaConfig>,
         json_stdout: bool,
     },
     Progress {
@@ -600,7 +600,7 @@ fn parse_args_from(raw_args: Vec<String>) -> Result<CliCommand, String> {
     }
 
     Ok(CliCommand::Arena {
-        config,
+        config: Box::new(config),
         json_stdout,
     })
 }
