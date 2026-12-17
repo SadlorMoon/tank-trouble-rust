@@ -94,8 +94,8 @@ class TrainingTests(unittest.TestCase):
             state = t.load(d/"training.json")
             self.assertEqual(state["full_count"], num)
             self.assertIsNone(state["best"])
-            self.assertEqual(len(job["cases"]), 86)
-            self.assertEqual(job["cases"][-9]["opponent"], "v"+str(num-1))
+            self.assertEqual(len(job["cases"]), 94)
+            self.assertEqual(job["cases"][-17]["opponent"], "v"+str(num-1))
             # Every evaluation deals the same nine items in 3a and 3b.
             self.assertEqual([c["draw"] for c in job["cases"][28:46:2]], list(range(9)))
             self.assertEqual(job["cases"][29]["draw"], 0)
@@ -117,7 +117,7 @@ class TrainingTests(unittest.TestCase):
         state["versions"]["v0"] = self.obj
         status = {"tier": "saver", "max_games": 400, "used_games": 350, "remaining_games": 50}
         with patch.object(t, "package_budget", return_value=status):
-            with self.assertRaisesRegex(ValueError, "还剩 50 局，这次要 72 局"):
+            with self.assertRaisesRegex(ValueError, "还剩 50 局，这次要 80 局"):
                 t.start(d, state, "full", None, self.obj, t.DEFAULT_SEED, "classic", binary=self.binary)
             job = t.start(d, state, "coverage", "v0", None, t.DEFAULT_SEED, "classic", binary=self.binary)
         self.assertEqual(len(job["cases"]), 36)
@@ -171,13 +171,13 @@ class TrainingTests(unittest.TestCase):
             self.assertFalse(t.execute(self.run, state, self.binary))
         self.assertEqual(len(calls), 5, "no game is tried after the refusal")
         summary = t.load(self.run/job["id"]/"summary.json")
-        self.assertEqual((summary["not_run"], summary["actual_launches"]), (82, 4))
+        self.assertEqual((summary["not_run"], summary["actual_launches"]), (90, 4))
         self.assertEqual(summary["groups"]["1"]["scheduled"], 14)
         self.assertEqual(summary["groups"]["4"]["valid"], 0)
         self.assertIsNone(state["active"], "the job is closed, not left to resume")
         self.assertEqual(state["versions"]["v1"], cand, "the frozen candidate stays")
-        self.assertIn("没跑的局: 82", (self.run/job["id"]/"table.txt").read_text(encoding="utf-8"))
-        self.assertIn("跑完 4 / 86 局就停了", err.getvalue())
+        self.assertIn("没跑的局: 90", (self.run/job["id"]/"table.txt").read_text(encoding="utf-8"))
+        self.assertIn("跑完 4 / 94 局就停了", err.getvalue())
 
     @unittest.skipIf(os.name == "nt", "fixture arena is a shell script")
     def test_the_refusal_message_is_kept_from_the_arena(self):
@@ -301,7 +301,7 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual(t.score(doc, case)[:2], ("invalid", None))
 
     def test_fixed_pairs_complete_exposure_and_chat_only_control(self):
-        for kind, count in [("full", 86), ("coverage", 36), ("teams", 40)]:
+        for kind, count in [("full", 94), ("coverage", 36), ("teams", 40)]:
             cases = t.schedule(kind, 1, "v1", 123, chat="both")
             self.assertEqual(len(cases), count)
             job = dict(kind=kind, version="v1", versions={"v1": self.obj, "v0": self.obj}, cases=cases)
@@ -391,8 +391,8 @@ class TrainingTests(unittest.TestCase):
         state = t.init(d, "free", self.binary)
         state["versions"]["v0"] = obj
         job = t.start(d, state, "full", None, obj, t.DEFAULT_SEED, "classic")
-        # Same object as v0 skips group 4 (14 games), leaving 72 games (64 1v1 + 8 mp).
-        self.assertEqual(len(job["cases"]), 72)
+        # Same object as v0 skips group 4 (14 games), leaving 80 games (64 1v1 + 16 mp).
+        self.assertEqual(len(job["cases"]), 80)
         self.assertNotIn("4", {c["group"] for c in job["cases"]})
 
 

@@ -231,10 +231,13 @@ def schedule(kind, number, version, seed, mode="classic", lineup=None, chat="on"
                                   seats=seats[::-1] if side else seats,
                                   candidate_slots=[side], chat=True))
     if kind == "full":
-        # Lightweight multiplayer coverage inside `full`: 2v2 (4 games) + 4-player FFA (4 games).
+        # Multiplayer coverage inside `full`: 2v2 (4) + 3v3 (4) + 4v4 (4) + 4-player FFA (4).
+        # >2-player games automatically use the large maze (10x7 / 15x10 / 18x12) and spread spawns.
         for group_id, mp_lineup, mp_seeds, seed_off in [
             ("5a", "me,me|laika,laika", 2, 100),
-            ("5b", "me|laika|laika|laika", 1, 200),
+            ("5b", "me,me,me|laika,laika,laika", 2, 150),
+            ("5c", "me,me,me,me|laika,laika,laika,laika", 2, 200),
+            ("5d", "me|laika|laika|laika", 1, 250),
         ]:
             mp_groups = parse_lineup(mp_lineup)
             for i in range(mp_seeds):
@@ -729,7 +732,7 @@ def _laika_64_rate(summary):
 def _mp_rate(summary):
     groups = summary.get("groups") or {}
     wins = total = 0
-    for gk in ("5a", "5b"):
+    for gk in ("5a", "5b", "5c", "5d"):
         gv = groups.get(gk)
         if not isinstance(gv, dict):
             continue
@@ -803,8 +806,7 @@ def execute(directory, state, binary, jobs=1):
     job = state["jobs"][-1]
     if state["active"] != job["id"]:
         raise ValueError("没有可恢复的考核")
-    max_seats = max((len(c["seats"]) for c in job["cases"]), default=2)
-    workers = effective_workers(jobs, max_seats, package_budget(binary))
+    budget = package_budget(binary)
     base = directory / job["id"]
     base.mkdir(exist_ok=True)
     for obj in job["versions"].values():
@@ -835,36 +837,46 @@ def execute(directory, state, binary, jobs=1):
             attempt = folder / f"try-{len(previous)+1:03d}"
             pending.append((idx, case, attempt))
 
-    if workers <= 1 or len(pending) <= 1:
-        for idx, case, attempt in pending:
-            finished = run_case(directory, job, case, binary, attempt)
-            if finished.get("refused") is not None:
-                # No later game can start either: close the job with what was played.
-                refused = finished["refused"]
-                break
-            results_by_idx[idx] = finished
-    else:
-        stop_event = threading.Event()
-        refused_lock = threading.Lock()
+    # Split pending cases by seat count (<=4 vs >=5) so 1v1/2v2/4p keep 4-way parallelism
+    # while 3v3/4v4/8p safely throttle to 2-way parallelism.
+    batches = [
+        [item for item in pending if len(item[1]["seats"]) <= 4],
+        [item for item in pending if len(item[1]["seats"]) >= 5],
+    ]
+    for batch in batches:
+        if not batch or refused is not None:
+            continue
+        batch_seats = max(len(item[1]["seats"]) for item in batch)
+        workers = effective_workers(jobs, batch_seats, budget)
+        if workers <= 1 or len(batch) <= 1:
+            for idx, case, attempt in batch:
+                finished = run_case(directory, job, case, binary, attempt)
+                if finished.get("refused") is not None:
+                    refused = finished["refused"]
+                    break
+                results_by_idx[idx] = finished
+        else:
+            stop_event = threading.Event()
+            refused_lock = threading.Lock()
 
-        def worker(item):
-            idx, case, attempt = item
-            if stop_event.is_set():
-                return
-            finished = run_case(directory, job, case, binary, attempt)
-            if finished.get("refused") is not None:
-                with refused_lock:
-                    nonlocal refused
-                    if refused is None:
-                        refused = finished["refused"]
-                stop_event.set()
-                return
-            results_by_idx[idx] = finished
+            def worker(item):
+                idx, case, attempt = item
+                if stop_event.is_set():
+                    return
+                finished = run_case(directory, job, case, binary, attempt)
+                if finished.get("refused") is not None:
+                    with refused_lock:
+                        nonlocal refused
+                        if refused is None:
+                            refused = finished["refused"]
+                    stop_event.set()
+                    return
+                results_by_idx[idx] = finished
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(worker, item) for item in pending]
-            for fut in futures:
-                fut.result()
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(worker, item) for item in batch]
+                for fut in futures:
+                    fut.result()
 
     rows = [{"case": case, **res} for case, res in zip(job["cases"], results_by_idx) if res is not None]
     result = summarize(rows, job)

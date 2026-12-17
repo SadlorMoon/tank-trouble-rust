@@ -54,6 +54,7 @@ const BAR_LOGICAL_H: f32 = 42.0;
 pub enum ReplaySpeed {
     X025,
     X050,
+    X075,
     #[default]
     X100,
     X200,
@@ -61,9 +62,10 @@ pub enum ReplaySpeed {
 }
 
 impl ReplaySpeed {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::X025,
         Self::X050,
+        Self::X075,
         Self::X100,
         Self::X200,
         Self::X400,
@@ -72,7 +74,8 @@ impl ReplaySpeed {
     pub const fn cycle(self) -> Self {
         match self {
             Self::X025 => Self::X050,
-            Self::X050 => Self::X100,
+            Self::X050 => Self::X075,
+            Self::X075 => Self::X100,
             Self::X100 => Self::X200,
             Self::X200 => Self::X400,
             Self::X400 => Self::X025,
@@ -82,7 +85,8 @@ impl ReplaySpeed {
     pub const fn speed_up(self) -> Self {
         match self {
             Self::X025 => Self::X050,
-            Self::X050 => Self::X100,
+            Self::X050 => Self::X075,
+            Self::X075 => Self::X100,
             Self::X100 => Self::X200,
             Self::X200 | Self::X400 => Self::X400,
         }
@@ -91,7 +95,8 @@ impl ReplaySpeed {
     pub const fn speed_down(self) -> Self {
         match self {
             Self::X025 | Self::X050 => Self::X025,
-            Self::X100 => Self::X050,
+            Self::X075 => Self::X050,
+            Self::X100 => Self::X075,
             Self::X200 => Self::X100,
             Self::X400 => Self::X200,
         }
@@ -101,6 +106,7 @@ impl ReplaySpeed {
         match self {
             Self::X025 => 0.25,
             Self::X050 => 0.5,
+            Self::X075 => 0.75,
             Self::X100 => 1.0,
             Self::X200 => 2.0,
             Self::X400 => 4.0,
@@ -111,6 +117,7 @@ impl ReplaySpeed {
         match self {
             Self::X025 => "0.25x",
             Self::X050 => "0.5x",
+            Self::X075 => "0.75x",
             Self::X100 => "1.0x",
             Self::X200 => "2.0x",
             Self::X400 => "4.0x",

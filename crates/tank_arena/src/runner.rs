@@ -645,20 +645,26 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
         let round_number = (round_idx + 1) as u64;
         let round_seed = config.seed.wrapping_add(round_idx as u64);
 
-        let mut battle = if config.team_2v2 || config.spread_spawns {
+        // 1v1 保持原版随机地图生成；人数 > 2 未显式指定 --maze 时自动采用大地图并分散出生
+        let effective_maze = config
+            .fixed_maze
+            .or_else(|| MazeOptions::resolve(tank_count, false));
+        let effective_spread = config.spread_spawns || tank_count > 2;
+
+        let mut battle = if config.team_2v2 || effective_spread {
             Battle::new_configured_round(
                 tank_count,
                 options,
-                config.fixed_maze,
+                effective_maze,
                 round_seed,
-                config.spread_spawns,
+                effective_spread,
                 config.team_2v2,
             )
         } else {
             Battle::new_random_round_with_options(
                 tank_count,
                 options,
-                config.fixed_maze,
+                effective_maze,
                 round_seed,
             )
         }
@@ -698,7 +704,7 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
         let mut ring: VecDeque<PreDeathKeyframe> = VecDeque::with_capacity(PRE_DEATH_WINDOW_TICKS);
 
         let mut recorder =
-            RoundRecorder::start(&battle, round_seed, config.fixed_maze, names.clone());
+            RoundRecorder::start(&battle, round_seed, effective_maze, names.clone());
         let mut display=tank_core::DisplayBoard::default();
         for (slot,info) in profiles.iter().enumerate() {
             if let Some(profile)=info {
@@ -934,7 +940,7 @@ pub fn run_arena(config: &ArenaConfig) -> Result<ArenaResult, String> {
             "first_tick":(config.mode==tank_core::MatchMode::Brawl).then_some(tank_core::BRAWL_FIRST_TICK),
             "interval":(config.mode==tank_core::MatchMode::Brawl || config.brawl_crates).then_some(tank_core::BRAWL_CRATE_INTERVAL_TICKS),
             "classic_multiplier":(config.mode==tank_core::MatchMode::Classic).then_some(options.crates.spawn_interval_multiplier()),
-            "spread_spawns":config.spread_spawns, "teams":config.teams,
+            "spread_spawns":config.spread_spawns || tank_count > 2, "teams":config.teams,
             "item_seed":config.mode.item_mode().map(|_|config.item_seed.unwrap_or(config.seed)),
             "item_index":config.mode.item_mode().map(|_|config.item_index),
             "pool":config.mode.item_mode().map(|_|config.item_pool.iter().map(|v|v.sdk_name()).collect::<Vec<_>>()),

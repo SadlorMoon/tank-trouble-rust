@@ -48,10 +48,10 @@ impl MazeOptions {
         Self { width, height, open_dead_ends: false }
     }
 
-    /// Games with five or more tanks always get the large maze; the original random
-    /// sizes are too cramped for them. Four or fewer use it only when the player asked.
+    /// Games with more than two tanks always get the large maze (3-4: 10×7, 5-6: 15×10,
+    /// 7-8: 18×12); 1v1 (2 tanks) keeps the original random size unless the player opted in.
     pub const fn uses_large(tank_count: usize, opted_in: bool) -> bool {
-        opted_in || tank_count >= 5
+        opted_in || tank_count > 2
     }
 
     /// The fixed maze for a game, or `None` for the original random size.
@@ -217,12 +217,10 @@ mod tests {
     }
 
     #[test]
-    fn five_or_more_tanks_always_get_the_large_maze() {
-        for n in 2..=4 {
-            assert_eq!(MazeOptions::resolve(n, false), None);
-            assert_eq!(MazeOptions::resolve(n, true), Some(MazeOptions::large_for(n)));
-        }
-        for n in 5..=8 {
+    fn more_than_two_tanks_always_get_the_large_maze() {
+        assert_eq!(MazeOptions::resolve(2, false), None);
+        assert_eq!(MazeOptions::resolve(2, true), Some(MazeOptions::large_for(2)));
+        for n in 3..=8 {
             assert_eq!(MazeOptions::resolve(n, false), Some(MazeOptions::large_for(n)));
             assert_eq!(MazeOptions::resolve(n, true), Some(MazeOptions::large_for(n)));
         }

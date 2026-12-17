@@ -41,9 +41,37 @@ MODES = {
     "brawl": ["--mode", "brawl"],
     "item-same": ["--mode", "item", "--item-mode", "same"],
     "item-different": ["--mode", "item", "--item-mode", "different"],
+    "2v2-classic": ["--mode", "classic"],
+    "2v2-brawl": ["--mode", "brawl"],
+    "3v3-classic": ["--mode", "classic"],
+    "3v3-brawl": ["--mode", "brawl"],
+    "4v4-classic": ["--mode", "classic"],
+    "4v4-brawl": ["--mode", "brawl"],
 }
-MODE_NAMES = {"classic": "经典", "brawl": "乱斗", "item-same": "道具战·相同",
-              "item-different": "道具战·不同"}
+MODE_TEAM_SIZE = {
+    "classic": 1,
+    "brawl": 1,
+    "item-same": 1,
+    "item-different": 1,
+    "2v2-classic": 2,
+    "2v2-brawl": 2,
+    "3v3-classic": 3,
+    "3v3-brawl": 3,
+    "4v4-classic": 4,
+    "4v4-brawl": 4,
+}
+MODE_NAMES = {
+    "classic": "经典",
+    "brawl": "乱斗",
+    "item-same": "道具战·相同",
+    "item-different": "道具战·不同",
+    "2v2-classic": "2v2 经典",
+    "2v2-brawl": "2v2 乱斗",
+    "3v3-classic": "3v3 经典",
+    "3v3-brawl": "3v3 乱斗",
+    "4v4-classic": "4v4 经典",
+    "4v4-brawl": "4v4 乱斗",
+}
 ANCHOR = "laika"
 STANDARD_TIMEOUT_MS = 25
 
@@ -119,7 +147,7 @@ def command_text(args):
 
 def entry_index(args):
     """Index of the program file: after an interpreter and its flags, else the command itself."""
-    entry = 1 if re.fullmatch(r"(?:python(?:3(?:\.\d+)?)?|py|node|deno|bun)(?:\.exe)?",
+    entry = 1 if re.fullmatch(r"(?:python(?:3(?:\.\d+)?)?|py|node|deno|bun|luajit)(?:\.exe)?",
                                Path(args[0]).name, re.IGNORECASE) else 0
     while entry < len(args) and args[entry].startswith("-"):
         entry += 1
@@ -385,14 +413,24 @@ def assign_ids(directory, state, games):
     state["next_match"] = next_id
 
 
+def expanded_seats(game):
+    """Expand [team0_key, team1_key] into per-slot keys for 1v1 / 2v2 / 3v3 / 4v4."""
+    k = MODE_TEAM_SIZE.get(game["mode"], 1)
+    return [game["seats"][0]] * k + [game["seats"][1]] * k
+
+
 def arena_argv(binary, game, work, versions, cfg, telemetry, replay):
+    k = MODE_TEAM_SIZE.get(game["mode"], 1)
     argv = list(binary) + ["--seed", str(game["seed"]), "--rounds", "1", "--json",
                            "--telemetry", str(telemetry), "--replay", str(replay)] + MODES[game["mode"]]
-    for slot, key in enumerate(game["seats"]):
+    for slot, key in enumerate(expanded_seats(game)):
         if key == ANCHOR:
             argv += ["--bot", ANCHOR]
         else:
             argv += ["--bot", "cmd:" + versions[key]["cmd"], "--bot-dir", f"{slot}:{work / str(slot)}"]
+    if k > 1:
+        teams = ",".join(["0"] * k + ["1"] * k)
+        argv += ["--teams", teams, "--spread-spawns"]
     if cfg["timeout_ms"] is not None:
         argv += ["--timeout-ms", str(cfg["timeout_ms"])]
     return argv
@@ -401,9 +439,10 @@ def arena_argv(binary, game, work, versions, cfg, telemetry, replay):
 def check_telemetry(doc, game, cfg):
     rules = doc["effective_rules"]
     mode = MODES[game["mode"]]
+    k = MODE_TEAM_SIZE.get(game["mode"], 1)
     wanted_item = mode[3] if len(mode) > 2 else None
     budget = cfg["timeout_ms"] or STANDARD_TIMEOUT_MS
-    if (doc["seed"] != game["seed"] or doc["rounds"] != 1 or len(doc["scores"]) != 2
+    if (doc["seed"] != game["seed"] or doc["rounds"] != 1 or len(doc["scores"]) != 2 * k
             or rules["mode"] != mode[1] or rules["item_mode"] != wanted_item
             or doc["thinking_budget"].get("timeout_ms") != budget):
         raise ValueError("遥测里的种子、模式、局数或思考时间和安排不符")
@@ -414,13 +453,15 @@ def play(directory, binary, game, versions, cfg):
     folder.mkdir(parents=True)
     telemetry = folder / "telemetry.json"
     replay = folder / "replay.ttrep"
+    k = MODE_TEAM_SIZE.get(game["mode"], 1)
+    slots = expanded_seats(game)
     row = dict(game, status="error", winner=None, scores=None, faults=[], end_warnings=[],
                ticks=None, budget_ms=cfg["timeout_ms"] or STANDARD_TIMEOUT_MS)
     started = time.monotonic()
     try:
         with work_dir(prefix="ladder-") as tmp:
             work = Path(tmp)
-            for slot, key in enumerate(game["seats"]):
+            for slot, key in enumerate(slots):
                 if key != ANCHOR:
                     shutil.copytree(frozen(directory, versions[key]), work / str(slot))
             argv = arena_argv(binary, game, work, versions, cfg, telemetry, replay)
@@ -431,13 +472,20 @@ def play(directory, binary, game, versions, cfg):
             raise ValueError(f"tank_arena 退出码 {proc.returncode}：{tail[-1] if tail else ''}")
         doc = load(telemetry)
         check_telemetry(doc, game, cfg)
-        status, faults = classify_round(doc, 2)
+        status, faults = classify_round(doc, 2 * k)
         row.update(status=status, faults=faults, scores=doc["scores"], ticks=doc["total_ticks"],
                    end_warnings=end_warnings(doc))
         if status == "forfeit":
-            row["winner"] = 1 - faults[0]["slot"]
-        elif status == "normal" and doc["scores"][0] != doc["scores"][1]:
-            row["winner"] = 0 if doc["scores"][0] > doc["scores"][1] else 1
+            bad_teams = {0 if f["slot"] < k else 1 for f in faults if isinstance(f.get("slot"), int)}
+            if len(bad_teams) == 1:
+                row["winner"] = 1 - next(iter(bad_teams))
+            else:
+                row["status"] = "error"
+        elif status == "normal":
+            s0 = sum(doc["scores"][:k])
+            s1 = sum(doc["scores"][k:])
+            if s0 != s1:
+                row["winner"] = 0 if s0 > s1 else 1
     except subprocess.TimeoutExpired:
         row["faults"] = [{"error": f"超过 {cfg['max_seconds_per_game']} 秒没打完"}]
     except (ValueError, OSError, KeyError, TypeError, IndexError, json.JSONDecodeError) as exc:
@@ -495,9 +543,11 @@ def ratings(state, cfg, history):
             a["invalid"] += 1
             b["invalid"] += 1
             continue
+        k_team = MODE_TEAM_SIZE.get(row["mode"], 1)
         for warning in row.get("end_warnings") or []:
-            if warning.get("slot") in (0, 1):
-                (a, b)[warning["slot"]]["end_warnings"] += 1
+            slot = warning.get("slot")
+            if isinstance(slot, int) and 0 <= slot < 2 * k_team:
+                (a, b)[0 if slot < k_team else 1]["end_warnings"] += 1
         score_a = 0.5 if row["winner"] is None else (1.0 if row["winner"] == 0 else 0.0)
         expect_a = 1.0 / (1.0 + 10 ** ((b["rating"] - a["rating"]) / 400.0))
         deltas = []

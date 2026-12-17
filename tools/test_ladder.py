@@ -335,6 +335,33 @@ class Ladder(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("本机天梯排行", (self.dir / "leaderboard.md").read_text(encoding="utf-8"))
 
+    def test_team_modes_expand_seats_and_rate_cleanly(self):
+        """2v2 / 3v3 / 4v4 同门组队模式展开座位、传递 --teams 与 --spread-spawns 并独立计分。"""
+        versions = {
+            "a@1": {"cmd": "python bot.py"},
+            "b@1": {"cmd": "node bot.js"},
+        }
+        cfg = ladder.merged(ladder.DEFAULTS, {"modes": ["2v2-classic", "3v3-brawl", "4v4-classic"]})
+        for mode, k, expected_teams in [
+            ("2v2-classic", 2, "0,0,1,1"),
+            ("3v3-brawl", 3, "0,0,0,1,1,1"),
+            ("4v4-classic", 4, "0,0,0,0,1,1,1,1"),
+        ]:
+            game = {"id": 1, "mode": mode, "seed": 42, "seats": ["a@1", "b@1"]}
+            argv = ladder.arena_argv(["tank_arena"], game, self.dir, versions, cfg, self.dir / "t.json", self.dir / "r.ttrep")
+            self.assertEqual(argv.count("--bot"), 2 * k)
+            self.assertIn("--teams", argv)
+            self.assertEqual(argv[argv.index("--teams") + 1], expected_teams)
+            self.assertIn("--spread-spawns", argv)
+            doc = {
+                "seed": 42,
+                "rounds": 1,
+                "scores": [1] * k + [0] * k,
+                "effective_rules": {"mode": "brawl" if "brawl" in mode else "classic", "item_mode": None},
+                "thinking_budget": {"timeout_ms": 25},
+            }
+            ladder.check_telemetry(doc, game, cfg)
+
 
 if __name__ == "__main__":
     unittest.main()
