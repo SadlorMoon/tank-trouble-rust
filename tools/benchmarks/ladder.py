@@ -448,6 +448,28 @@ def check_telemetry(doc, game, cfg):
         raise ValueError("遥测里的种子、模式、局数或思考时间和安排不符")
 
 
+def resolve_team_outcome(status, faults, scores, k):
+    """Map per-slot faults/scores to team-level (status, winner) for 1v1/2v2/3v3/4v4.
+
+    If multiple slots on the *same* team fault (e.g. 2+ cars on team 1 time out in 4v4),
+    that team forfeits rather than escaping via `invalid`. Only faults on both teams
+    (or unattributed system faults) invalidate the game.
+    """
+    if faults:
+        if all(isinstance(f, dict) and isinstance(f.get("slot"), int) and "error" not in f for f in faults):
+            bad_teams = {0 if f["slot"] < k else 1 for f in faults}
+            if len(bad_teams) == 1:
+                return "forfeit", 1 - next(iter(bad_teams))
+        return "invalid", None
+    if status == "normal":
+        s0 = sum(scores[:k])
+        s1 = sum(scores[k:])
+        if s0 != s1:
+            return "normal", (0 if s0 > s1 else 1)
+        return "normal", None
+    return status, None
+
+
 def play(directory, binary, game, versions, cfg):
     folder = game_dir(directory, game["id"])
     folder.mkdir(parents=True)
@@ -473,19 +495,9 @@ def play(directory, binary, game, versions, cfg):
         doc = load(telemetry)
         check_telemetry(doc, game, cfg)
         status, faults = classify_round(doc, 2 * k)
-        row.update(status=status, faults=faults, scores=doc["scores"], ticks=doc["total_ticks"],
-                   end_warnings=end_warnings(doc))
-        if status == "forfeit":
-            bad_teams = {0 if f["slot"] < k else 1 for f in faults if isinstance(f.get("slot"), int)}
-            if len(bad_teams) == 1:
-                row["winner"] = 1 - next(iter(bad_teams))
-            else:
-                row["status"] = "error"
-        elif status == "normal":
-            s0 = sum(doc["scores"][:k])
-            s1 = sum(doc["scores"][k:])
-            if s0 != s1:
-                row["winner"] = 0 if s0 > s1 else 1
+        resolved_status, winner = resolve_team_outcome(status, faults, doc["scores"], k)
+        row.update(status=resolved_status, winner=winner, faults=faults, scores=doc["scores"],
+                   ticks=doc["total_ticks"], end_warnings=end_warnings(doc))
     except subprocess.TimeoutExpired:
         row["faults"] = [{"error": f"超过 {cfg['max_seconds_per_game']} 秒没打完"}]
     except (ValueError, OSError, KeyError, TypeError, IndexError, json.JSONDecodeError) as exc:

@@ -362,6 +362,12 @@ class Ladder(unittest.TestCase):
             }
             ladder.check_telemetry(doc, game, cfg)
 
+        # 同队多车同时超时判该队弃权负，不逃避为无效局；两队同时出错才判无效。
+        same_team_faults = [{"slot": 4, "timeouts": 8}, {"slot": 6, "timeouts": 9}]
+        self.assertEqual(ladder.resolve_team_outcome("invalid", same_team_faults, [0]*8, 4), ("forfeit", 0))
+        both_teams_faults = [{"slot": 1, "timeouts": 8}, {"slot": 5, "timeouts": 9}]
+        self.assertEqual(ladder.resolve_team_outcome("invalid", both_teams_faults, [0]*8, 4), ("invalid", None))
+
 
 if __name__ == "__main__":
     unittest.main()
