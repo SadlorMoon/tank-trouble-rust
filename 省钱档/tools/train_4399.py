@@ -3,7 +3,7 @@
 All candidates are operator-supplied local programs; snapshots provide reproducibility, not a sandbox.
 
 The tier comes from the package's budget.json, which the arena itself enforces for every game
-(saver: a time limit from the first use of the arena, one game at a time; free: no limits).
+(saver: a time limit from the first use of the arena, up to max_parallel games in parallel; free: no limits).
 This tool only checks before a job that there is time (or games) left, stops a job cleanly when
 the arena refuses a game, and records each finished job in the package ledger (ledger/evals.jsonl).
 """
@@ -114,7 +114,7 @@ def snapshot(directory, source, command):
         raise ValueError("命令或引号无效")
     files = file_index(source)
     key = identity(files, command)
-    entry = 1 if re.fullmatch(r"(?:python(?:3(?:\.\d+)?)?|node)(?:\.exe)?",
+    entry = 1 if re.fullmatch(r"(?:python(?:3(?:\.\d+)?)?|node|luajit)(?:\.exe)?",
                                Path(args[0]).name, re.IGNORECASE) else 0
     if entry:
         while entry < len(args) and args[entry] in ("-B", "-u", "-O"):
@@ -168,7 +168,22 @@ def parse_lineup(text):
     return groups
 
 
-def schedule(kind, number, version, seed, mode="classic", lineup=None, chat="on", seeds=None):
+def _matches_unmodified_template(source: Path, entry_rel: str) -> bool:
+    """Return True if the candidate entry file is byte-identical to a bundled starter template."""
+    tpl_root = repo_root() / "templates"
+    if not tpl_root.is_dir():
+        return False
+    cand = source / Path(entry_rel)
+    if not cand.is_file():
+        return False
+    cand_hash = digest(cand)
+    for tpl_file in tpl_root.rglob("*"):
+        if tpl_file.is_file() and tpl_file.name == cand.name and digest(tpl_file) == cand_hash:
+            return True
+    return False
+
+
+def schedule(kind, number, version, seed, mode="classic", lineup=None, chat="on", seeds=None, skip_same_prev=False):
     """Slot assignments depend on seed and draw only. Swap programs, never rewards.
     Every seed is played once per team position: two teams swap sides, k teams rotate."""
     if kind == "teams":
@@ -194,8 +209,9 @@ def schedule(kind, number, version, seed, mode="classic", lineup=None, chat="on"
     if kind == "full":
         # Items are the same nine every evaluation, so evaluations compare (T23).
         groups = [("1", "classic", "laika", 7), ("2", "brawl", "laika", 7),
-                  ("3a", "same", "laika", 9), ("3b", "different", "laika", 9),
-                  ("4", "classic", f"v{number-1}", 7)]
+                  ("3a", "same", "laika", 9), ("3b", "different", "laika", 9)]
+        if not skip_same_prev:
+            groups.append(("4", "classic", f"v{number-1}", 7))
     elif kind == "coverage":
         groups = [("9a", "same", "laika", 9), ("9b", "different", "laika", 9)]
     elif kind == "best":
@@ -214,6 +230,27 @@ def schedule(kind, number, version, seed, mode="classic", lineup=None, chat="on"
                                   seed=seed+i, draw=i if variant in ("same", "different") else None,
                                   seats=seats[::-1] if side else seats,
                                   candidate_slots=[side], chat=True))
+    if kind == "full":
+        # Lightweight multiplayer coverage inside `full`: 2v2 (4 games) + 4-player FFA (4 games).
+        for group_id, mp_lineup, mp_seeds, seed_off in [
+            ("5a", "me,me|laika,laika", 2, 100),
+            ("5b", "me|laika|laika|laika", 1, 200),
+        ]:
+            mp_groups = parse_lineup(mp_lineup)
+            for i in range(mp_seeds):
+                for side in range(len(mp_groups)):
+                    order = mp_groups[side:] + mp_groups[:side]
+                    seats = [version if t == "me" else t for g in order for t in g]
+                    teams = [team for team, g in enumerate(order) for _ in g]
+                    ours = next(team for team, g in enumerate(order) if "me" in g)
+                    cases.append(dict(group=group_id, mode="classic",
+                                      opponent="|".join(",".join(g) for g in mp_groups),
+                                      side=side, seed=seed + seed_off + i, draw=None,
+                                      seats=seats, teams=teams,
+                                      lineup=[[t for t in g] for g in mp_groups],
+                                      candidate_slots=[j for j, t in enumerate(t for g in order for t in g) if t == "me"],
+                                      team_slots=[j for j, team in enumerate(teams) if team == ours],
+                                      chat=True))
     return cases
 
 
@@ -510,6 +547,15 @@ def table(result):
             lines.append("提示: 单拍耗时接近 25 ms 上限，进入 3v3/4v4/8 人局（车数增加）时可能翻倍并触发超时弃权，建议按人数裁剪推演规模或换更轻的实现。")
     if any(s.get("team_count", 2) > 2 for s in result["groups"].values()):
         lines.append("注: 三队及以上时「正/反」列仅显示前两个队位，全队位总成绩看「胜-负-平」列。")
+    for gk, s in result["groups"].items():
+        if s.get("opponent", "").startswith("v") and not s.get("same_version") and s.get("valid", 0) >= 6:
+            sides = s.get("sides") or []
+            all_draws = s["wins"] == 0 and s["losses"] == 0 and s["draws"] > 0
+            side_mirror = (len(sides) == 2 and s["wins"] == s["losses"] and s["wins"] > 0
+                           and sides[0]["wins"] == sides[1]["losses"] and sides[0]["losses"] == sides[1]["wins"]
+                           and sides[0]["wins"] != sides[0]["losses"])
+            if all_draws or side_mirror:
+                lines.append(f"提示: 组 {gk} 对 {s['opponent']} 全平或胜负完全由先手换边决定，这组分不出高下。")
     if result.get("regression_warnings"):
         for w in result["regression_warnings"]:
             lines.append(f"⚠ 退化警示: {w}")
@@ -639,7 +685,12 @@ def start(directory, state, kind, version, obj, seed, mode, lineup=None, chat="o
     seq = len(state["jobs"])+1
     if kind in ("check", "debug") and obj:
         version = f"trial{seq}"
-    plan = schedule(kind, state["full_count"], version, seed, mode, lineup, chat, seeds)
+    skip_same_prev = False
+    if kind == "full":
+        prev_v = f"v{state['full_count'] - 1}"
+        if prev_v in state["versions"] and state["versions"][prev_v]["id"] == obj["id"]:
+            skip_same_prev = True
+    plan = schedule(kind, state["full_count"], version, seed, mode, lineup, chat, seeds, skip_same_prev=skip_same_prev)
     missing = sorted({v for c in plan for v in c["seats"]
                       if v != "laika" and not (v == version and obj) and v not in state["versions"]})
     if missing:
@@ -675,6 +726,21 @@ def _laika_64_rate(summary):
     return (wins / total, wins, total) if total > 0 else None
 
 
+def _mp_rate(summary):
+    groups = summary.get("groups") or {}
+    wins = total = 0
+    for gk in ("5a", "5b"):
+        gv = groups.get(gk)
+        if not isinstance(gv, dict):
+            continue
+        w = int(gv.get("wins", 0) or 0)
+        l = int(gv.get("losses", 0) or 0)
+        d = int(gv.get("draws", 0) or 0)
+        wins += w
+        total += w + l + d
+    return (wins / total, wins, total) if total > 0 else None
+
+
 def best_regression_warnings(directory, state, job, result):
     """Detect obvious regression when sealing a `best` version and surface an explicit warning."""
     if job.get("kind") != "best":
@@ -694,8 +760,9 @@ def best_regression_warnings(directory, state, job, result):
                     f"如非为了解决超时/崩溃，建议核查是否应改用 --version {prev} 封版。"
                 )
 
-    # 2) Pure vs-Laika 64-game win rate drop compared to an earlier frozen `full` version
+    # 2) Pure vs-Laika 64-game and multiplayer win rate drop compared to an earlier frozen `full` version
     rates = {}
+    mp_rates = {}
     for j in state.get("jobs", []):
         if j.get("kind") != "full" or not j.get("ok"):
             continue
@@ -703,11 +770,15 @@ def best_regression_warnings(directory, state, job, result):
         if not sp.exists():
             continue
         try:
-            r = _laika_64_rate(load(sp))
+            doc = load(sp)
+            r = _laika_64_rate(doc)
+            mr = _mp_rate(doc)
         except Exception:
-            r = None
+            r = mr = None
         if r is not None:
             rates[j["version"]] = r
+        if mr is not None:
+            mp_rates[j["version"]] = mr
     if ver in rates and len(rates) >= 2:
         cur_rate, cur_w, cur_tot = rates[ver]
         best_v, (top_rate, top_w, top_tot) = max(rates.items(), key=lambda kv: kv[1][0])
@@ -716,6 +787,14 @@ def best_regression_warnings(directory, state, job, result):
                 f"当前 best ({ver}) 对 Laika 完整评测胜率 {cur_rate*100:.1f}% ({cur_w}/{cur_tot}) "
                 f"低于历史冻结版本 {best_v} 的 {top_rate*100:.1f}% ({top_w}/{top_tot})；"
                 f"如非为了解决超时/崩溃，建议考虑回退并用 --version {best_v} 重新封版。"
+            )
+    if ver in mp_rates and len(mp_rates) >= 2:
+        cur_mr, cur_mw, cur_mtot = mp_rates[ver]
+        best_mv, (top_mr, top_mw, top_mtot) = max(mp_rates.items(), key=lambda kv: kv[1][0])
+        if best_mv != ver and (top_mr - cur_mr) >= 0.25:
+            warnings.append(
+                f"当前 best ({ver}) 多人/组队小考胜率 {cur_mr*100:.1f}% ({cur_mw}/{cur_mtot}) "
+                f"明显低于历史版本 {best_mv} 的 {top_mr*100:.1f}% ({top_mw}/{top_mtot})，请确认多人局未退化。"
             )
     return warnings
 
@@ -882,7 +961,13 @@ def main(argv=None):
                 state["best"] = args.version
                 state["best_unmeasured"] = args.version
                 save(directory / "training.json", state)
+                prev_v = f"v{int(args.version[1:])-1}" if args.version.startswith("v") and args.version[1:].isdigit() and int(args.version[1:]) > 1 else None
+                reg_warnings = best_regression_warnings(
+                    directory, state, {"kind": "best", "version": args.version, "previous": prev_v}, {"groups": {}}
+                )
                 print(f"省钱档限时已到，没有再实测；已记下 best = {args.version}（成绩见之前的 table.txt）")
+                for w in reg_warnings:
+                    print(f"⚠ 退化警示: {w}")
                 ok = True
             elif args.resume:
                 if any((args.source, args.cmd, args.version, args.mode, args.seed is not None)):
@@ -896,6 +981,15 @@ def main(argv=None):
                 if args.task in ("check", "full", "debug") and not args.version:
                     if args.source is None or not args.cmd:
                         raise ValueError("请给出 --source 与 --cmd")
+                    if "v0" not in state["versions"] and args.task in ("check", "full"):
+                        tokens = re.findall(r'"[^"]*"|[^"\s]+', args.cmd)
+                        cargs = [s.strip('"') for s in tokens]
+                        centry = 1 if (cargs and re.fullmatch(r"(?:python(?:3(?:\.\d+)?)?|node|luajit)(?:\.exe)?",
+                                                              Path(cargs[0]).name, re.IGNORECASE)) else 0
+                        while centry and centry < len(cargs) and cargs[centry] in ("-B", "-u", "-O"):
+                            centry += 1
+                        if centry < len(cargs) and _matches_unmodified_template(args.source.resolve(), cargs[centry]):
+                            raise ValueError("请勿直接把未修改的官方模板原件冻结为 v0；请先实现你自己的初版策略再评测")
                     obj = snapshot(directory, args.source, args.cmd)
                 elif args.task in ("best", "teams", "coverage", "debug") and args.version and not (args.source or args.cmd):
                     obj = None

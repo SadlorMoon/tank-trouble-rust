@@ -18,21 +18,26 @@ import (
 )
 
 // SimClient wraps `tank_sim.dll` via Windows LazyDLL (no cgo required).
+// All FFI calls are serialized onto a single OS-locked worker goroutine so
+// thread-local simulator state and error buffers in `tank_sim.dll` are never
+// accessed across OS thread hops.
 type SimClient struct {
-	dll                 *syscall.LazyDLL
-	loadedPath          string
-	fnAbiVersion        *syscall.LazyProc
-	fnOutPtr            *syscall.LazyProc
-	fnOutLen            *syscall.LazyProc
-	fnRulesJSON         *syscall.LazyProc
-	fnLoadObs           *syscall.LazyProc
-	fnSaveSlot          *syscall.LazyProc
-	fnRestoreSlot       *syscall.LazyProc
-	fnStep              *syscall.LazyProc
-	fnStepN             *syscall.LazyProc
-	fnStateJSON         *syscall.LazyProc
-	fnTraceBulletJSON   *syscall.LazyProc
-	fnProbe             *syscall.LazyProc
+	dll               *syscall.LazyDLL
+	loadedPath        string
+	fnAbiVersion      *syscall.LazyProc
+	fnOutPtr          *syscall.LazyProc
+	fnOutLen          *syscall.LazyProc
+	fnRulesJSON       *syscall.LazyProc
+	fnLoadObs         *syscall.LazyProc
+	fnSaveSlot        *syscall.LazyProc
+	fnRestoreSlot     *syscall.LazyProc
+	fnStep            *syscall.LazyProc
+	fnStepN           *syscall.LazyProc
+	fnStateJSON       *syscall.LazyProc
+	fnTraceBulletJSON *syscall.LazyProc
+	fnProbe           *syscall.LazyProc
+	callCh            chan func()
+	doneCh            chan struct{}
 }
 
 // NewSimClient loads `tank_sim.dll`. Pass "" to auto-locate beside the executable or under `sdk/`.
@@ -89,8 +94,36 @@ func NewSimClient(explicitPath string) (*SimClient, error) {
 		fnStateJSON:       dll.NewProc("sim_state_json"),
 		fnTraceBulletJSON: dll.NewProc("sim_trace_bullet_json"),
 		fnProbe:           dll.NewProc("sim_probe"),
+		callCh:            make(chan func()),
+		doneCh:            make(chan struct{}),
 	}
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		defer close(c.doneCh)
+		for fn := range c.callCh {
+			fn()
+		}
+	}()
 	return c, nil
+}
+
+// Close stops the dedicated OS-locked FFI worker goroutine.
+func (c *SimClient) Close() {
+	if c.callCh != nil {
+		close(c.callCh)
+		<-c.doneCh
+		c.callCh = nil
+	}
+}
+
+func (c *SimClient) onSimThread(fn func()) {
+	done := make(chan struct{})
+	c.callCh <- func() {
+		defer close(done)
+		fn()
+	}
+	<-done
 }
 
 func (c *SimClient) LoadedPath() string { return c.loadedPath }
@@ -112,13 +145,21 @@ func (c *SimClient) readOutBytes() []byte {
 }
 
 func (c *SimClient) AbiVersion() uint32 {
-	r, _, _ := c.fnAbiVersion.Call()
-	return uint32(r)
+	var res uint32
+	c.onSimThread(func() {
+		r, _, _ := c.fnAbiVersion.Call()
+		res = uint32(r)
+	})
+	return res
 }
 
 func (c *SimClient) RulesRaw() []byte {
-	c.fnRulesJSON.Call()
-	return c.readOutBytes()
+	var out []byte
+	c.onSimThread(func() {
+		c.fnRulesJSON.Call()
+		out = c.readOutBytes()
+	})
+	return out
 }
 
 func (c *SimClient) Rules() (map[string]any, error) {
@@ -128,13 +169,17 @@ func (c *SimClient) Rules() (map[string]any, error) {
 }
 
 func (c *SimClient) LoadObsRaw(obsJSON []byte) ([]byte, error) {
-	var p uintptr
-	if len(obsJSON) > 0 {
-		p = uintptr(unsafe.Pointer(&obsJSON[0]))
-	}
-	ok, _, _ := c.fnLoadObs.Call(p, uintptr(len(obsJSON)))
-	runtime.KeepAlive(obsJSON)
-	out := c.readOutBytes()
+	var out []byte
+	var ok uintptr
+	c.onSimThread(func() {
+		var p uintptr
+		if len(obsJSON) > 0 {
+			p = uintptr(unsafe.Pointer(&obsJSON[0]))
+		}
+		ok, _, _ = c.fnLoadObs.Call(p, uintptr(len(obsJSON)))
+		runtime.KeepAlive(obsJSON)
+		out = c.readOutBytes()
+	})
 	if uint32(ok) != 1 {
 		return out, fmt.Errorf("sim_load_obs failed: %s", string(out))
 	}
@@ -142,12 +187,18 @@ func (c *SimClient) LoadObsRaw(obsJSON []byte) ([]byte, error) {
 }
 
 func (c *SimClient) SaveSlot(slot uint32) bool {
-	ok, _, _ := c.fnSaveSlot.Call(uintptr(slot))
+	var ok uintptr
+	c.onSimThread(func() {
+		ok, _, _ = c.fnSaveSlot.Call(uintptr(slot))
+	})
 	return uint32(ok) == 1
 }
 
 func (c *SimClient) RestoreSlot(slot uint32) bool {
-	ok, _, _ := c.fnRestoreSlot.Call(uintptr(slot))
+	var ok uintptr
+	c.onSimThread(func() {
+		ok, _, _ = c.fnRestoreSlot.Call(uintptr(slot))
+	})
 	return uint32(ok) == 1
 }
 
@@ -157,13 +208,17 @@ func (c *SimClient) StepRaw(keys []byte) []byte {
 	for i, k := range keys {
 		masked[i] = k & 0x1F
 	}
-	var p uintptr
-	if len(masked) > 0 {
-		p = uintptr(unsafe.Pointer(&masked[0]))
-	}
-	c.fnStep.Call(p, uintptr(len(masked)))
-	runtime.KeepAlive(masked)
-	return c.readOutBytes()
+	var out []byte
+	c.onSimThread(func() {
+		var p uintptr
+		if len(masked) > 0 {
+			p = uintptr(unsafe.Pointer(&masked[0]))
+		}
+		c.fnStep.Call(p, uintptr(len(masked)))
+		runtime.KeepAlive(masked)
+		out = c.readOutBytes()
+	})
+	return out
 }
 
 // StepNRaw advances `ticks` ticks holding `keys` (indexed by obs.tanks list order, NOT tank.id).
@@ -172,18 +227,26 @@ func (c *SimClient) StepNRaw(keys []byte, ticks uint32) []byte {
 	for i, k := range keys {
 		masked[i] = k & 0x1F
 	}
-	var p uintptr
-	if len(masked) > 0 {
-		p = uintptr(unsafe.Pointer(&masked[0]))
-	}
-	c.fnStepN.Call(p, uintptr(len(masked)), uintptr(ticks))
-	runtime.KeepAlive(masked)
-	return c.readOutBytes()
+	var out []byte
+	c.onSimThread(func() {
+		var p uintptr
+		if len(masked) > 0 {
+			p = uintptr(unsafe.Pointer(&masked[0]))
+		}
+		c.fnStepN.Call(p, uintptr(len(masked)), uintptr(ticks))
+		runtime.KeepAlive(masked)
+		out = c.readOutBytes()
+	})
+	return out
 }
 
 func (c *SimClient) StateRaw() []byte {
-	c.fnStateJSON.Call()
-	return c.readOutBytes()
+	var out []byte
+	c.onSimThread(func() {
+		c.fnStateJSON.Call()
+		out = c.readOutBytes()
+	})
+	return out
 }
 
 type traceBulletReq struct {
@@ -208,10 +271,14 @@ func (c *SimClient) traceBulletInternal(x, y, vx, vy float64, owner int32, maxTi
 	if err != nil {
 		return nil, err
 	}
-	p := uintptr(unsafe.Pointer(&raw[0]))
-	c.fnTraceBulletJSON.Call(p, uintptr(len(raw)))
-	runtime.KeepAlive(raw)
-	return c.readOutBytes(), nil
+	var out []byte
+	c.onSimThread(func() {
+		p := uintptr(unsafe.Pointer(&raw[0]))
+		c.fnTraceBulletJSON.Call(p, uintptr(len(raw)))
+		runtime.KeepAlive(raw)
+		out = c.readOutBytes()
+	})
+	return out, nil
 }
 
 // TraceBulletRaw traces a normal bullet with polyline points (capped at 64 vertices).
@@ -234,11 +301,15 @@ func (c *SimClient) ProbeRaw(packedPlans []byte, stride, ticks uint32, watch int
 	for i, k := range packedPlans {
 		masked[i] = k & 0x1F
 	}
-	var p uintptr
-	if len(masked) > 0 {
-		p = uintptr(unsafe.Pointer(&masked[0]))
-	}
-	c.fnProbe.Call(p, uintptr(len(masked)), uintptr(stride), uintptr(ticks), uintptr(watch))
-	runtime.KeepAlive(masked)
-	return c.readOutBytes(), nil
+	var out []byte
+	c.onSimThread(func() {
+		var p uintptr
+		if len(masked) > 0 {
+			p = uintptr(unsafe.Pointer(&masked[0]))
+		}
+		c.fnProbe.Call(p, uintptr(len(masked)), uintptr(stride), uintptr(ticks), uintptr(watch))
+		runtime.KeepAlive(masked)
+		out = c.readOutBytes()
+	})
+	return out, nil
 }
