@@ -24,7 +24,7 @@ sim.rules();
 
 let prevFire = false;
 
-function decide(obs) {
+function decide(obs, rawLine) {
   // Note: private self-only fields (live_bullets, my_frag, gatling, my_rc_missile, etc.) live in obs.me.
   const myTank = obs.tanks.find(t => t.id === obs.my_id);
   const me = myTank ? { ...myTank, ...(obs.me || {}) } : null;
@@ -36,7 +36,7 @@ function decide(obs) {
     left: false,
     right: false,
     fire: false,
-    thought: '待命中',
+    thought: '',
   };
   if (!me || !me.alive) {
     prevFire = false;
@@ -44,7 +44,11 @@ function decide(obs) {
   }
 
   // Load observation into the zero-cheat simulator (supports trace_bullet / probe / step_n).
-  sim.load_obs(obs);
+  sim.load_obs(rawLine);
+
+  // Optional team chat (teammates only; max 64 chars, >= 5 ticks cooldown).
+  if (me.team != null && obs.tick === 0) out.say = 'ready';
+  const _inbox = obs.team_msgs || [];
 
   const enemies = obs.tanks.filter(
     t => t.alive && t.id !== obs.my_id && (me.team == null || t.team !== me.team),
@@ -55,34 +59,35 @@ function decide(obs) {
   }
   enemies.sort((a, b) => Math.hypot(a.x - me.x, a.y - me.y) - Math.hypot(b.x - me.x, b.y - me.y));
   const target = enemies[0];
-  const want = Math.atan2(target.y - me.y, target.x - me.x);
-  let diff = want - me.angle;
-  while (diff > Math.PI) diff -= Math.PI * 2;
-  while (diff < -Math.PI) diff += Math.PI * 2;
+  // Pure-4399 angle: 0 deg = up (0, -1), clockwise positive.
+  const goalDeg = ((Math.atan2(target.x - me.x, -(target.y - me.y)) * 180) / Math.PI + 360) % 360;
+  const diff = ((goalDeg - me.angle + 540) % 360) - 180;
 
-  out.left = diff < -0.1;
-  out.right = diff > 0.1;
-  out.forward = Math.abs(diff) < 0.7;
+  out.left = diff < -6;
+  out.right = diff > 6;
+  out.forward = Math.abs(diff) < 40;
 
   // Example: use sim.trace_bullet to avoid immediate self-kill before firing a normal bullet.
   // Note: trace_bullet models normal bullets (bounced by shields -> hit_shield); special weapons pierce shields.
   let safeShot = false;
-  if (Math.abs(diff) < 0.18 && !prevFire) {
-    const muzzle = 18;
-    const speed = 300;
-    const tr = sim.trace_bullet(
-      me.x + Math.cos(me.angle) * muzzle,
-      me.y + Math.sin(me.angle) * muzzle,
-      Math.cos(me.angle) * speed,
-      Math.sin(me.angle) * speed,
+  if (Math.abs(diff) < 12 && !prevFire) {
+    const scale = (obs.maze && obs.maze.scale) || 64;
+    const rad = (me.angle * Math.PI) / 180;
+    const muzzle = 0.28125 * scale;
+    const speed = 0.09 * scale;
+    const tr = sim.trace_bullet_hit(
+      me.x + Math.sin(rad) * muzzle,
+      me.y - Math.cos(rad) * muzzle,
+      Math.sin(rad) * speed,
+      -Math.cos(rad) * speed,
       obs.my_id,
       60,
       250,
     );
-    safeShot = tr.hit !== obs.my_id;
+    safeShot = tr.hit_tank !== obs.my_id;
   }
   out.fire = safeShot;
-  out.thought = safeShot ? '试射中' : '转向接敌';
+  out.thought = safeShot ? '试射' : '接敌';
   prevFire = out.fire;
   return out;
 }
@@ -101,5 +106,5 @@ rl.on('line', line => {
     process.exit(0);
   }
   if (msg.type !== 'tick') return;
-  process.stdout.write(JSON.stringify(decide(msg)) + '\n');
+  process.stdout.write(JSON.stringify(decide(msg, line)) + '\n');
 });

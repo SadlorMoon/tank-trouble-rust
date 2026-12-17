@@ -36,6 +36,7 @@ class SimClient {
   }
   save_slot(slot) { return this.e.sim_save_slot(slot) === 1; }
   restore_slot(slot) { return this.e.sim_restore_slot(slot) === 1; }
+  // IMPORTANT: keys[i] controls obs.tanks[i] (list index, NOT tank.id).
   step(keys) {
     this._with(Uint8Array.from(keys, k => k & 31), (p, n) => this.e.sim_step(p, n));
     return this._out();
@@ -47,7 +48,7 @@ class SimClient {
   state() { this.e.sim_state_json(); return this._out(); }
   // Preview one normal bullet with the tanks standing still. ticks_left is the bullet's
   // remaining life from the observation (250 = fired this tick): the preview stops when it
-  // runs out, and only a 250 bullet spares its owner.
+  // runs out, and only a 250 bullet spares its owner. `points` is capped at 64 vertices.
   trace_bullet(x, y, vx, vy, owner = -1, max_ticks = 120, ticks_left = 250) {
     if (ticks_left === 250) {
       this.e.sim_trace_bullet(x, y, vx, vy, owner, max_ticks);
@@ -57,8 +58,20 @@ class SimClient {
     }
     return this._out();
   }
+  // Lightweight variant of trace_bullet: omits `points` for fast multi-angle sweeps.
+  trace_bullet_hit(x, y, vx, vy, owner = -1, max_ticks = 120, ticks_left = 250) {
+    if (ticks_left === 250 && this.e.sim_trace_bullet_hit) {
+      this.e.sim_trace_bullet_hit(x, y, vx, vy, owner, max_ticks);
+      return this._out();
+    }
+    if (ticks_left !== 250 && this.e.sim_trace_bullet_aged_hit) {
+      this.e.sim_trace_bullet_aged_hit(x, y, vx, vy, owner, max_ticks, ticks_left);
+      return this._out();
+    }
+    return this.trace_bullet(x, y, vx, vy, owner, max_ticks, ticks_left);
+  }
   // Try several key plans from the loaded state without changing it. plans[i][tick] is a row
-  // of key bytes, one per tank, as in step(). Returns one result per plan, see sim_client.py.
+  // of key bytes indexed by obs.tanks list order (NOT tank.id); `watch` is a tank.id.
   probe(plans, watch = -1) {
     if (!this.e.sim_probe) throw new Error('this sim.wasm has no sim_probe (needs sim_abi_version 2)');
     const ticks = plans.length ? plans[0].length : 0;

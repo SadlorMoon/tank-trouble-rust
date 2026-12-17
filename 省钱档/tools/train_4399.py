@@ -510,6 +510,9 @@ def table(result):
             lines.append("提示: 单拍耗时接近 25 ms 上限，进入 3v3/4v4/8 人局（车数增加）时可能翻倍并触发超时弃权，建议按人数裁剪推演规模或换更轻的实现。")
     if any(s.get("team_count", 2) > 2 for s in result["groups"].values()):
         lines.append("注: 三队及以上时「正/反」列仅显示前两个队位，全队位总成绩看「胜-负-平」列。")
+    if result.get("regression_warnings"):
+        for w in result["regression_warnings"]:
+            lines.append(f"⚠ 退化警示: {w}")
     if result.get("not_run"):
         lines.append(f"竞技场不再开新局（省钱档限时已到），没跑的局: {result['not_run']}")
     if result["pair_and_draw_errors"]:
@@ -550,7 +553,16 @@ def pace(state):
     return sum(j["seconds"] for j in jobs) / launches if launches else None
 
 
-def check_budget(binary, games, state=None):
+def effective_workers(jobs, max_seats=2, status=None):
+    workers = max(1, min(int(jobs), MAX_PARALLEL))
+    if isinstance(status, dict) and status.get("max_parallel"):
+        workers = min(workers, max(1, int(status["max_parallel"])))
+    if max_seats >= 6 and workers > 2:
+        workers = 2
+    return workers
+
+
+def check_budget(binary, games, state=None, jobs=MAX_PARALLEL, max_seats=2):
     status = package_budget(binary)
     if not status:
         return
@@ -563,11 +575,12 @@ def check_budget(binary, games, state=None):
     remaining = status.get("remaining_ms")
     if remaining is None:
         return
-    line = f"省钱档还剩 {span(remaining/1000)}；这次 {games} 局"
+    workers = effective_workers(jobs, max_seats, status)
+    line = f"省钱档还剩 {span(remaining/1000)}；这次 {games} 局（{workers} 并发）"
     per_game = pace(state) if state else None
     if per_game:
-        need = games * per_game
-        line += f"，按这个训练目录之前平均每局 {per_game:.1f} 秒算约 {span(need)}"
+        need = (games * per_game) / workers
+        line += f"，按历史单局均值 {per_game:.1f} 秒 / {workers} 并发约 {span(need)}"
         if need > remaining/1000:
             line += "。到点后竞技场不再开新局，这个任务会停在半路，已跑完的照样记下"
     print(line, flush=True)
@@ -609,7 +622,7 @@ def init(directory, track, binary):
     return state
 
 
-def start(directory, state, kind, version, obj, seed, mode, lineup=None, chat="on", seeds=None, binary=None):
+def start(directory, state, kind, version, obj, seed, mode, lineup=None, chat="on", seeds=None, binary=None, jobs=MAX_PARALLEL):
     if state["active"] is not None:
         raise ValueError("有未完成评测，请使用 --resume 恢复")
     if kind == "full":
@@ -632,7 +645,8 @@ def start(directory, state, kind, version, obj, seed, mode, lineup=None, chat="o
     if missing:
         raise ValueError("还没有冻结的版本：" + ", ".join(missing))
     if binary is not None:
-        check_budget(binary, len(plan), state)
+        max_seats = max((len(c["seats"]) for c in plan), default=2)
+        check_budget(binary, len(plan), state, jobs=jobs, max_seats=max_seats)
     versions = {v: obj if v == version and obj else state["versions"][v]
                 for c in plan for v in c["seats"] if v != "laika"}
     job = {"id": f"{seq:03d}-{kind}", "kind": kind, "version": version, "lineup": lineup if kind == "teams" else None,
@@ -646,14 +660,72 @@ def start(directory, state, kind, version, obj, seed, mode, lineup=None, chat="o
     return job
 
 
+def _laika_64_rate(summary):
+    groups = summary.get("groups") or {}
+    wins = total = 0
+    for gk in ("1", "2", "3a", "3b"):
+        gv = groups.get(gk)
+        if not isinstance(gv, dict):
+            continue
+        w = int(gv.get("wins", 0) or 0)
+        l = int(gv.get("losses", 0) or 0)
+        d = int(gv.get("draws", 0) or 0)
+        wins += w
+        total += w + l + d
+    return (wins / total, wins, total) if total > 0 else None
+
+
+def best_regression_warnings(directory, state, job, result):
+    """Detect obvious regression when sealing a `best` version and surface an explicit warning."""
+    if job.get("kind") != "best":
+        return []
+    warnings = []
+    ver = job.get("version")
+    prev = job.get("previous")
+
+    # 1) Direct head-to-head loss against previous version inside `best`
+    for g in (result.get("groups") or {}).values():
+        if prev and g.get("opponent") == prev and not g.get("same_version"):
+            w, l, d = int(g.get("wins", 0)), int(g.get("losses", 0)), int(g.get("draws", 0))
+            decided = w + l
+            if decided >= 3 and l > w and (w / max(1, w + l + d)) < 0.40:
+                warnings.append(
+                    f"当前 best ({ver}) 对上一版本 {prev} 战绩为 {w}-{l}-{d}（明显落败）；"
+                    f"如非为了解决超时/崩溃，建议核查是否应改用 --version {prev} 封版。"
+                )
+
+    # 2) Pure vs-Laika 64-game win rate drop compared to an earlier frozen `full` version
+    rates = {}
+    for j in state.get("jobs", []):
+        if j.get("kind") != "full" or not j.get("ok"):
+            continue
+        sp = directory / j["id"] / "summary.json"
+        if not sp.exists():
+            continue
+        try:
+            r = _laika_64_rate(load(sp))
+        except Exception:
+            r = None
+        if r is not None:
+            rates[j["version"]] = r
+    if ver in rates and len(rates) >= 2:
+        cur_rate, cur_w, cur_tot = rates[ver]
+        best_v, (top_rate, top_w, top_tot) = max(rates.items(), key=lambda kv: kv[1][0])
+        if best_v != ver and (top_rate - cur_rate) >= 0.05:
+            warnings.append(
+                f"当前 best ({ver}) 对 Laika 完整评测胜率 {cur_rate*100:.1f}% ({cur_w}/{cur_tot}) "
+                f"低于历史冻结版本 {best_v} 的 {top_rate*100:.1f}% ({top_w}/{top_tot})；"
+                f"如非为了解决超时/崩溃，建议考虑回退并用 --version {best_v} 重新封版。"
+            )
+    return warnings
+
+
 def execute(directory, state, binary, jobs=1):
     job = state["jobs"][-1]
     if state["active"] != job["id"]:
         raise ValueError("没有可恢复的考核")
-    workers = max(1, min(int(jobs), MAX_PARALLEL))
     max_seats = max((len(c["seats"]) for c in job["cases"]), default=2)
-    if max_seats >= 6 and workers > 2:
-        workers = 2
+    workers = effective_workers(jobs, max_seats, package_budget(binary))
     base = directory / job["id"]
     base.mkdir(exist_ok=True)
     for obj in job["versions"].values():
@@ -726,6 +798,9 @@ def execute(directory, state, binary, jobs=1):
     result["version"] = job["version"]
     result["previous"] = job["previous"]
     result["classification"] = "measured; operator selects best, no threshold"
+    reg_warnings = best_regression_warnings(directory, state, job, result)
+    if reg_warnings:
+        result["regression_warnings"] = reg_warnings
     save(base / "summary.json", result)
     (base / "table.txt").write_text(table(result)+"\n", encoding="utf-8")
     job.update({k: result[k] for k in ("ok", "actual_launches", "seconds", "reported_games",
@@ -827,8 +902,8 @@ def main(argv=None):
                 else:
                     raise ValueError("请使用 --version 指定冻结版本，或按需使用 --source 和 --cmd")
                 if args.task == "full" and "v0" not in state["versions"]:
-                    check_budget(binary, 1 + len(schedule("full", state["full_count"]+1, "v1", DEFAULT_SEED)), state)
-                    start(directory, state, "check", None, obj, DEFAULT_SEED-1, "classic", binary=binary)
+                    check_budget(binary, 1 + len(schedule("full", state["full_count"]+1, "v1", DEFAULT_SEED)), state, jobs=args.jobs)
+                    start(directory, state, "check", None, obj, DEFAULT_SEED-1, "classic", binary=binary, jobs=args.jobs)
                     if not execute(directory, state, binary, jobs=args.jobs):
                         totals(directory, state)
                         return 1
@@ -837,7 +912,7 @@ def main(argv=None):
                 if args.seed is not None:
                     seed = args.seed
                 start(directory, state, args.task, args.version, obj, seed, args.mode or "classic",
-                      args.lineup, args.chat, args.seeds, binary)
+                      args.lineup, args.chat, args.seeds, binary, jobs=args.jobs)
                 ok = execute(directory, state, binary, jobs=args.jobs)
             data = totals(directory, state)
             budget = package_budget(binary)
