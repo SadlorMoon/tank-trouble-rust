@@ -10,15 +10,18 @@ Contents exported:
   - budget.json                (only with --tier: training package, saver or free)
   - .gitignore
   - bin/tank_arena.exe         (black-box 25Hz engine + built-in Laika benchmark opponent + `connect` online bridge)
-  - sdk/sim.wasm               (zero-cheat lookahead physics simulator compiled from tank_core)
+  - sdk/tank_sim.dll           (language-agnostic native C-ABI zero-cheat physics simulator, ~0.03ms/call)
+  - sdk/tank_sim.h             (zero-dep C/C++17 header dynamically loading tank_sim.dll)
+  - sdk/sim.wasm               (identical WASM build of the same zero-cheat simulator for Node.js / fallback)
   - sdk/sim_client.js          (Node built-in WebAssembly, no npm dependencies)
-  - sdk/sim_client.py          (optional Python wasmtime wrapper for sdk/sim.wasm)
+  - sdk/sim_client.py          (zero-dep Python ctypes wrapper for tank_sim.dll, with sim.wasm fallback)
+  - sdk/sim_client.rs          (zero-dep Rust runtime loader for tank_sim.dll)
   - docs/BOT_SDK_4399.md       (pure black-box Protocol v1 + 4399 physics manual)
   - docs/rules.json            (machine-readable authoritative 4399 physics & weapon rules)
-  - templates/node/{starter_bot.js,bot.json}  (zero-dep Node.js starter wired to sdk/sim.wasm)
-  - templates/python/{starter_bot.py,bot.json}
-  - templates/rust/{Cargo.toml, src/protocol.rs, src/main.rs}  (100% standalone crate)
-  - templates/cpp/starter_bot.cpp
+  - templates/node/{starter_bot.js,bot.json}       (zero-dep Node.js starter wired to sdk/sim.wasm)
+  - templates/python/{starter_bot.py,bot.json}     (zero-dep Python starter wired to sdk/tank_sim.dll)
+  - templates/rust/{Cargo.toml,bot.json,src/{protocol.rs,sim_client.rs,main.rs}}  (standalone Rust starter wired to tank_sim.dll)
+  - templates/cpp/{starter_bot.cpp,bot.json,include/json.hpp}  (portable C++17 starter with nlohmann/json + tank_sim.h)
   - tools/{_common.py, eval_4399_bot.py, weapon_drills.py, cricket_tournament.py, train_4399.py}
 """
 
@@ -39,9 +42,9 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
 
 欢迎来到 **Tank Trouble（坦克动荡 · 纯正 4399 v4.0）官方黑盒 Bot 开发与训练环境**。
 
-本分发包仅提供**黑盒无头对战引擎与联机桥接器（`bin/tank_arena.exe`）、零作弊物理推演模拟器（`sdk/sim.wasm`）、机器可读规则表（`docs/rules.json`）、内置原版 Laika 基准对手与四语起步模板**，任何语言（Node.js / Rust / C++ / Go / Python / RL 等）只要能读写标准输入/输出（UTF-8 JSON-Lines）即可接入本地评测或联机房间对战。
+本分发包仅提供**黑盒无头对战引擎与联机桥接器（`bin/tank_arena.exe`）、语言无关零作弊物理推演模拟器（原生 C-ABI 动态库 `sdk/tank_sim.dll` + 同源 WASM `sdk/sim.wasm`）、机器可读规则表（`docs/rules.json`）、内置原版 Laika 基准对手与六语便携起步模板**，任何语言（Python / Node.js / C++ / Rust / Go / LuaJIT 等）只要能读写标准输入/输出（UTF-8 JSON-Lines）即可平等接入本地评测或联机房间对战。
 
-- 平台：本包为 **Windows x64**，建议解压到非 `Desktop` 的普通本地目录（如 `C:\\tank-runs\\`）并在包根目录运行，避免受保护目录或部分 CLI 沙箱拦截子进程读取 `budget.json`（`os error 5`）。**强烈建议直接复用 `sdk/sim.wasm` 零作弊物理推演器**：Node.js 原生内置 WebAssembly、零依赖且单拍极快；Python 只需 `python -m pip install wasmtime`（正式复测环境已预装 `wasmtime`）。冻结 Bot 时把 `sim.wasm` 与封装脚本放进同一目录，调用无参 `SimClient()` 即可在独立工作目录下正常加载。
+- 平台：本包为 **Windows x64**，建议解压到非 `Desktop` 的普通本地目录（如 `C:\\tank-runs\\`）并在包根目录运行，避免受保护目录或部分 CLI 沙箱拦截子进程读取 `budget.json`（`os error 5`）。**强烈建议直接复用同源零作弊物理推演器**：原生 C-ABI 动态库 `sdk/tank_sim.dll` 支持 **Python（内置 `ctypes` 零第三方依赖）、C/C++（`sdk/tank_sim.h` + 便携 `include/json.hpp`）、Rust（`sdk/sim_client.rs`）、Go（`syscall.NewLazyDLL`）** 等任意语言直接调用（单次推演约 0.03 ms）；**Node.js** 另有内置 WebAssembly 零依赖封装 `sdk/sim_client.js` + `sdk/sim.wasm`。冻结 Bot 时把 `tank_sim.dll`（Node.js 为 `sim.wasm` + `sim_client.js`；Python 另加 `sim_client.py`）放进同一目录，无参 `SimClient()` 即可在独立工作目录下正常加载。
 - 25 Hz 表示每步 40 ms；Arena / connect 的外部 Bot 回包标准均为 **25 ms**。超时沿用上一帧五键（开局默认松开），不重发队聊；结果中 `thinking_budget.mode` 为 `standard`、`relaxed` 或 `tightened`。正式盲测不传 `--timeout-ms`。
 - `--teams 0,0,1,1`：队伍号按槽位顺序给出，全友伤。每拍 `events` 有 12 种可见事件；可选 `say` 最大 64 字符、间隔至少 5 拍，获准后下一拍仅交给其他队友，`team_msgs` 项为 `{from,tick,text}`。自己的开火锁存可见，对手锁存与撞墙随机侧滑不能由观测唯一恢复；模拟器不预知未来刷箱。字段和其余边界见包内指南。
 
@@ -50,11 +53,18 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
 ## 给 AI 的快速上手
 
 1. **读权威规则与协议字典**：先读 `docs/rules.json`（或运行 `./bin/tank_arena.exe rules --json`）获取精确物理/武器常数，再读 `docs/BOT_SDK_4399.md` 了解 `TickObservation`（含每帧 12 类 `events` 可见事件流与组队 `team_msgs`）、`BotAction`（5 键输入、回显 `round`/`tick`、可选 `say` 队内传话）与 `sdk/sim.wasm` 推演边界。
-2. **选起步模板**：优先推荐 `templates/node/`（零依赖 Node.js，开箱已接入 `sdk/sim.wasm` 并完成启动预热；冻结时把 `sdk/sim.wasm` 与 `sdk/sim_client.js` 一并放进你的 Bot 目录），也提供 `templates/python/starter_bot.py`、`templates/rust/`（独立 Cargo 工程）与 `templates/cpp/starter_bot.cpp`。
+2. **自由选语言与起步模板**：六套模板均已平等接入同源零作弊模拟器与启动预热，且只含最小 I/O 骨架（不预设固定策略），你可自由选择最擅长的语言与策略架构：
+   - `templates/python/`：零第三方依赖（标准库 `ctypes` 直连 `sdk/tank_sim.dll`，不再需要安装 `wasmtime`）；
+   - `templates/node/`：零 npm 依赖（内置 WebAssembly 直连 `sdk/sim.wasm`）；
+   - `templates/cpp/`：便携单头文件 `include/json.hpp` + `sdk/tank_sim.h`（直连 `sdk/tank_sim.dll`，无需 `.lib`）；
+   - `templates/rust/`：独立 Cargo 工程 + 零外部 FFI 依赖 `src/sim_client.rs`（直连 `sdk/tank_sim.dll`）；
+   - `templates/go/`：零 cgo、零第三方包（纯标准库 `syscall.NewLazyDLL` + `encoding/json` 直连 `sdk/tank_sim.dll`，`go build -o my_go_bot.exe .`）；
+   - `templates/luajit/`：零第三方依赖（内置 `ffi.load` 直连 `sdk/tank_sim.dll` + 单文件 `sdk/json.lua`，0 编译时间、接近 C 的 JIT 速度）；
+   - 其他支持 C-ABI 的语言也可按 `sdk/tank_sim.h` 中的签名直接动态加载 `sdk/tank_sim.dll`。
 评测工具默认不传 `--timeout-ms`，请核对 Arena 返回的 `thinking_budget`。`--json` 只输出统计汇总；含阵亡关键帧的完整数据用 `--telemetry <文件>`。脚本遇席位异常、没有有效样本或未达到评测阈值会返回非零，判定细节见指南。
 
 3. **跑换边与多版本评测**：用 `tools/weapon_drills.py` 验证全武器开关，用 `tools/eval_4399_bot.py` 对战 `laika` 换边批量评测；也可在 `./bin/tank_arena.exe` 中多次传入 `--bot` 让新旧版本同场换种子对打。
-用模拟器时，Node.js 直接用内置 WebAssembly（零 npm 依赖，推荐高性能 Bot 优先考虑）；Python 先在同一解释器中运行 `python -m pip install wasmtime`（正式复测环境已预装）。把 `sim.wasm` 与 `sim_client.py`/`sim_client.js` 一并放进 Bot 目录后，无参 `SimClient()` 会自动从同目录加载，不受 `--bot-dir` 独立工作目录影响。
+冻结 Bot 时把 `sdk/tank_sim.dll`（Python 另带 `sdk/sim_client.py`；Node.js 为 `sdk/sim.wasm` + `sdk/sim_client.js`）一并放进 Bot 目录，无参 `SimClient()` 会自动从同目录加载，不受 `--bot-dir` 独立工作目录影响。
 
 4. **查遥测与回放**：通过 `--telemetry logs/report.json` 与 `--replay logs/match.ttrep` 定位死因与超时；`./bin/tank_arena.exe replay logs/match.ttrep --seat 0 --before-death 50` 把录像逐拍展开成 JSON Lines（每席按键、坦克、队聊、想法、阵亡，加 `--seat` 附该席当时收到的观测）。train_4399.py 每局另存 replay.ttrep。
 
@@ -64,7 +74,7 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
 
 包根的 `budget.json` 写着这个包是哪一档（没有这个文件就是普通开发包，不记账）。竞技场每开一局都看它，不管局是训练工具开的、你直接调 `tank_arena` 开的，还是你自己的脚本开的：
 
-- **省钱档** `{"tier":"saver","max_minutes":30,"max_parallel":4}`：限时 30 分钟，从第一次用竞技场（开局、报进度或查 budget）算起；到点后竞技场拒绝开新局（退出码 3），已经开始的局会跑完。局数不限，照样记账。最多同时跑 4 局（`train_4399.py` 默认 `--jobs 4`，6～8 人大局自动收敛至 2 并发防挤占），多开的会排队。不准开子代理。若仍有明显弱项（如不同道具或多人队形胜率偏低）且剩余时间充裕（如还剩 10 分钟以上），请继续针对弱项迭代，不要过早冻结交卷。
+- **省钱档** `{"tier":"saver","max_minutes":30,"max_parallel":4}`：限时 30 分钟，从第一次用竞技场（开局、报进度或查 budget）算起；到点后竞技场拒绝开新局（退出码 3），已经开始的局会跑完。**计时公平规则（起步先开表）**：正式盲测时评测启动器会在启动 AI 前 0 秒自动执行 `./bin/tank_arena.exe budget` 开表；若启动时 `ledger/clock.json` 尚未创建，拿到任务后**第一步必须先执行 `./bin/tank_arena.exe progress 5 "开始读指南并选语言"` 或 `./bin/tank_arena.exe budget` 正式开表**，禁止先离线长时间写代码或跑模拟器自测后再首次调用 `tank_arena`。局数不限，照样记账。最多同时跑 4 局（`train_4399.py` 默认 `--jobs 4`，6～8 人大局自动收敛至 2 并发防挤占），多开的会排队。不准开子代理。**收敛与交付建议（软约束）**：30 分钟是完整研发预算，只要剩余时间仍 > 10 分钟且存在明显失分项（例如对 Laika 任一子模式胜率 < 85%、或不同道具/多人队形仍有明显短板），请优先用 `tank_arena replay` 拆解败局录像继续迭代，不要过早冻结交卷；仅当你通过多轮针对性迭代确认收益已封顶（如连续 2 轮大改无净提升）或临近时限时，再封版交付。
 - **自由档** `{"tier":"free"}`：不限时间、局数和并行，照样记账。
 
 ~~~sh
@@ -88,17 +98,25 @@ python tools/train_4399.py report --run runs/sample
 ├── bin/
 │   └── tank_arena.exe          # 25Hz 黑盒无头竞技场 + `connect` 联机房间接入桥接器（内置 Laika 基准）
 ├── sdk/
-│   ├── sim.wasm                # 零作弊前瞻物理推演模拟器（C-ABI WASM）
-│   ├── sim_client.py           # Python：先 pip install wasmtime
-│   └── sim_client.js           # Node：零 npm 依赖的同功能封装
+│   ├── tank_sim.dll            # 语言无关原生 C-ABI 零作弊物理推演模拟器（~0.03ms/次）
+│   ├── tank_sim.h              # C/C++17 零依赖单头文件动态加载封装
+│   ├── sim_client.py           # Python 零第三方依赖封装（ctypes 直连 tank_sim.dll，回退 sim.wasm）
+│   ├── sim_client.rs           # Rust 零外部 crate 依赖动态加载封装
+│   ├── sim_client.go           # Go 零 cgo / 零第三方包标准库封装（syscall.NewLazyDLL）
+│   ├── sim_client.lua          # LuaJIT 零依赖 FFI 封装（附单文件 json.lua）
+│   ├── json.lua                # MIT 单文件 JSON 编解码器（供 LuaJIT 使用）
+│   ├── sim.wasm                # 同源 WASM 版推演模拟器（供 Node.js 或回退）
+│   └── sim_client.js           # Node.js 零 npm 依赖封装
 ├── docs/
 │   ├── BOT_SDK_4399.md         # Protocol v1 协议字典（含 events / team_msgs / connect）与 4399 物理手册
 │   └── rules.json              # 权威物理与武器常数（由 tank_arena rules --json 自动导出）
 ├── templates/
-│   ├── node/                   # starter_bot.js（开箱接入 sim.wasm + 预热）+ bot.json
-│   ├── rust/                   # 独立 Rust 模板工程（回显 round/tick）
-│   ├── python/                 # starter_bot.py + 可选 bot.json
-│   └── cpp/starter_bot.cpp     # 零依赖 C++17 起步模板
+│   ├── python/                 # starter_bot.py（零依赖接入 tank_sim.dll + 预热）+ bot.json
+│   ├── node/                   # starter_bot.js（零依赖接入 sim.wasm + 预热）+ bot.json
+│   ├── rust/                   # 独立 Rust 工程（接入 tank_sim.dll + 预热）+ bot.json
+│   ├── cpp/                    # starter_bot.cpp + 便携 include/json.hpp + bot.json（接入 tank_sim.dll）
+│   ├── go/                     # 独立 Go 工程（零 cgo / 零依赖接入 tank_sim.dll）+ bot.json
+│   └── luajit/                 # starter_bot.lua（零依赖 FFI 接入 tank_sim.dll）+ bot.json
 └── tools/
     ├── train_4399.py           # 完整评测、冻结版本、道具覆盖、任意队形组队与报告
     ├── eval_4399_bot.py        # 单对手镜像批量评测（默认对战 laika）
@@ -525,38 +543,370 @@ pub struct BotAction {
 }
 """
 
-CPP_STARTER = """// Minimal zero-dependency C++17 JSON-Lines Bot Starter for Tank Trouble Pure-4399 SDK v1.
-// Compile: g++ -O3 -std=c++17 templates/cpp/starter_bot.cpp -o my_cpp_bot.exe
-// Run    : ./bin/tank_arena.exe --bot "cmd:./my_cpp_bot.exe" --bot laika --rounds 5
+CPP_STARTER = """// Portable C++17 Bot Starter wired to sdk/tank_sim.dll + bundled nlohmann/json.hpp.
+// Zero external dependencies (no .lib required; tank_sim.h loads tank_sim.dll at runtime).
+//
+// Compile examples (from package root):
+//   MinGW g++ : g++ -O3 -std=c++17 -static -I sdk -I templates/cpp/include templates/cpp/starter_bot.cpp -o my_cpp_bot.exe
+//   Clang++   : clang++ -O3 -std=c++17 -I sdk -I templates/cpp/include templates/cpp/starter_bot.cpp -o my_cpp_bot.exe
+//   MSVC cl   : cl /O2 /EHsc /std:c++17 /I sdk /I templates/cpp/include templates/cpp/starter_bot.cpp /Fe:my_cpp_bot.exe
+//
+// Run directly : ./bin/tank_arena.exe --bot "cmd:./my_cpp_bot.exe" --bot laika --rounds 5
+// When freezing: copy sdk/tank_sim.dll beside your compiled .exe in your bot directory.
 
+#include <cmath>
 #include <iostream>
 #include <string>
+#include <vector>
+
+#include "json.hpp"
+#include "tank_sim.h"
+
+using json = nlohmann::json;
 
 int main() {
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);
 
-    std::string line;
+    // Load & warm up the zero-cheat native simulator once at startup (~0.03 ms/call).
+    tank_sim::SimClient sim;
+    sim.rules();
+
+    constexpr double PI = 3.14159265358979323846;
     bool prev_fire = false;
-    int tick_count = 0;
+    std::string line;
 
     while (std::getline(std::cin, line)) {
         if (line.empty()) continue;
-        if (line.find("\\"type\\":\\"end\\"") != std::string::npos ||
-            line.find("\\"type\\": \\"end\\"") != std::string::npos) {
-            break;
-        }
-        // Replace with your JSON parser (e.g. nlohmann/json or simdjson) + AI logic!
-        bool fire = (!prev_fire) && (tick_count % 25 == 0);
-        prev_fire = fire;
-        tick_count++;
+        json obs = json::parse(line, nullptr, false);
+        if (obs.is_discarded()) continue;
+        if (obs.value("type", "") == "end") break;
+        if (obs.value("type", "") != "tick") continue;
 
-        std::cout << "{\\"forward\\":true,\\"backward\\":false,\\"left\\":false,\\"right\\":true,"
-                  << "\\"fire\\":" << (fire ? "true" : "false")
-                  << ",\\"thought\\":\\"C++ demo\\"}\\n"
-                  << std::flush;
+        json out = {
+            {"round", obs.value("round", 0)},
+            {"tick", obs.value("tick", 0)},
+            {"forward", false},
+            {"backward", false},
+            {"left", false},
+            {"right", false},
+            {"fire", false},
+            {"thought", ""},
+        };
+
+        // Private self-only fields (live_bullets, my_frag, gatling, my_rc_missile, etc.) live in obs["me"].
+        const int my_id = obs.value("my_id", 0);
+        json me = json::object();
+        if (obs.contains("tanks") && obs["tanks"].is_array()) {
+            for (const auto& t : obs["tanks"]) {
+                if (t.value("id", -1) == my_id) {
+                    me = t;
+                    break;
+                }
+            }
+        }
+        if (obs.contains("me") && obs["me"].is_object()) {
+            me.update(obs["me"]);
+        }
+
+        if (!me.value("alive", false)) {
+            prev_fire = false;
+            std::cout << out.dump() << '\\n' << std::flush;
+            continue;
+        }
+
+        // Load visible observation into the simulator (supports trace_bullet / probe / step_n).
+        sim.load_obs(line);
+
+        // Optional team chat (teammates only; max 64 chars, >= 5 ticks cooldown).
+        if (!me["team"].is_null() && obs.value("tick", -1) == 0) {
+            out["say"] = "ready";
+        }
+        // Incoming teammate messages: obs.value("team_msgs", json::array())
+
+        // Minimal placeholder movement (not a strategy): turn toward nearest enemy & safety-check shot.
+        const double mx = me.value("x", 0.0);
+        const double my = me.value("y", 0.0);
+        const double angle_deg = me.value("angle", 0.0);
+        double best_dist = 1e18;
+        const json* target = nullptr;
+        for (const auto& t : obs["tanks"]) {
+            if (!t.value("alive", false) || t.value("id", -1) == my_id) continue;
+            if (!me["team"].is_null() && t.contains("team") && t["team"] == me["team"]) continue;
+            double d = std::hypot(t.value("x", 0.0) - mx, t.value("y", 0.0) - my);
+            if (d < best_dist) {
+                best_dist = d;
+                target = &t;
+            }
+        }
+
+        if (target) {
+            double dx = target->value("x", 0.0) - mx;
+            double dy = target->value("y", 0.0) - my;
+            // Pure-4399 angle: 0 deg = up (0, -1), clockwise positive.
+            double goal_deg = std::fmod(std::atan2(dx, -dy) * 180.0 / PI + 360.0, 360.0);
+            double diff = std::fmod(goal_deg - angle_deg + 540.0, 360.0) - 180.0;
+            out["left"] = diff < -6.0;
+            out["right"] = diff > 6.0;
+            out["forward"] = std::fabs(diff) < 40.0;
+
+            bool safe_shot = false;
+            if (std::fabs(diff) < 12.0 && !prev_fire) {
+                double scale = obs["maze"].value("scale", 64.0);
+                double rad = angle_deg * PI / 180.0;
+                double muzzle = 0.28125 * scale;
+                double speed = 0.09 * scale;
+                // trace_bullet_hit models normal bullets (bounced by shields -> hit_shield); special weapons pierce shields.
+                auto tr = json::parse(sim.trace_bullet_hit(
+                    mx + std::sin(rad) * muzzle,
+                    my - std::cos(rad) * muzzle,
+                    std::sin(rad) * speed,
+                    -std::cos(rad) * speed,
+                    my_id, 60, 250));
+                safe_shot = !tr.contains("hit_tank") || tr["hit_tank"].is_null() || tr["hit_tank"].get<int>() != my_id;
+            }
+            out["fire"] = safe_shot;
+            out["thought"] = safe_shot ? "试射" : "接敌";
+            prev_fire = safe_shot;
+        } else {
+            prev_fire = false;
+        }
+
+        std::cout << out.dump() << '\\n' << std::flush;
     }
     return 0;
+}
+"""
+
+
+PYTHON_STARTER = """#!/usr/bin/env python3
+\"\"\"Zero-dependency Python Bot Starter wired to sdk/tank_sim.dll (Tank Trouble Pure-4399 SDK v1).
+
+Run directly : ./bin/tank_arena.exe --bot "cmd:python templates/python/starter_bot.py" --bot laika --rounds 5
+When freezing: copy sdk/tank_sim.dll and sdk/sim_client.py into your bot directory alongside bot.py.
+\"\"\"
+import json
+import math
+import sys
+from pathlib import Path
+
+
+def _load_sim_client():
+    here = Path(__file__).resolve().parent
+    for cand in (here, here.parent.parent / "sdk"):
+        if (cand / "sim_client.py").is_file():
+            sys.path.insert(0, str(cand))
+            from sim_client import SimClient  # type: ignore
+            return SimClient
+    raise RuntimeError("sim_client.py not found beside starter_bot.py or in ../../sdk/")
+
+
+SimClient = _load_sim_client()
+# Load & warm up the native simulator once at startup (ctypes -> tank_sim.dll, zero pip packages).
+sim = SimClient()
+sim.rules()
+
+prev_fire = False
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    obs = json.loads(line)
+    if obs.get("type") == "end":
+        break
+    if obs.get("type") != "tick":
+        continue
+
+    # Private self-only fields (live_bullets, my_frag, gatling, my_rc_missile, etc.) live in obs["me"].
+    my_id = int(obs.get("my_id", 0))
+    my_tank = next((t for t in (obs.get("tanks") or []) if int(t.get("id", -1)) == my_id), None)
+    me = {**(my_tank or {}), **(obs.get("me") or {})} if (my_tank or obs.get("me")) else {}
+    my_team = me.get("team")
+
+    out = {
+        "round": obs.get("round"),
+        "tick": obs.get("tick"),
+        "forward": False,
+        "backward": False,
+        "left": False,
+        "right": False,
+        "fire": False,
+        "thought": "",
+    }
+    if not me.get("alive"):
+        prev_fire = False
+        print(json.dumps(out, ensure_ascii=False), flush=True)
+        continue
+
+    # Load visible observation into the simulator (supports trace_bullet / probe / step_n).
+    sim.load_obs(line)
+
+    # Optional team chat (teammates only; max 64 chars, >= 5 ticks cooldown).
+    if my_team is not None and obs.get("tick") == 0:
+        out["say"] = "ready"
+    _inbox = obs.get("team_msgs", [])
+
+    # Minimal placeholder movement (not a strategy): turn toward nearest enemy & safety-check shot.
+    enemies = [
+        t for t in (obs.get("tanks") or [])
+        if t.get("alive") and int(t.get("id", -1)) != my_id and (my_team is None or t.get("team") != my_team)
+    ]
+    if enemies:
+        target = min(enemies, key=lambda t: math.hypot(t["x"] - me["x"], t["y"] - me["y"]))
+        # Pure-4399 angle: 0 deg = up (0, -1), clockwise positive.
+        goal = math.degrees(math.atan2(target["x"] - me["x"], -(target["y"] - me["y"]))) % 360.0
+        angle = float(me["angle"])
+        diff = (goal - angle + 180.0) % 360.0 - 180.0
+        out["left"] = diff < -6.0
+        out["right"] = diff > 6.0
+        out["forward"] = abs(diff) < 40.0
+
+        safe_shot = False
+        if abs(diff) < 12.0 and not prev_fire:
+            scale = float((obs.get("maze") or {}).get("scale", 64.0))
+            rad = math.radians(angle)
+            muzzle = 0.28125 * scale
+            speed = 0.09 * scale
+            # trace_bullet_hit models normal bullets (bounced by shields -> hit_shield); special weapons pierce shields.
+            tr = sim.trace_bullet_hit(
+                me["x"] + math.sin(rad) * muzzle,
+                me["y"] - math.cos(rad) * muzzle,
+                math.sin(rad) * speed,
+                -math.cos(rad) * speed,
+                owner=my_id,
+                max_ticks=60,
+                ticks_left=250,
+            )
+            safe_shot = tr.get("hit_tank") != my_id
+        out["fire"] = safe_shot
+        out["thought"] = "试射" if safe_shot else "接敌"
+        prev_fire = safe_shot
+    else:
+        prev_fire = False
+
+    print(json.dumps(out, ensure_ascii=False), flush=True)
+"""
+
+
+RUST_MAIN_RS = """//! Standalone Rust Bot Starter wired to sdk/tank_sim.dll (Tank Trouble Pure-4399 SDK v1).
+//!
+//! Build release binary:
+//!   cd templates/rust && cargo build --release && cd ../..
+//! Run directly:
+//!   ./bin/tank_arena.exe --bot "cmd:templates/rust/target/release/my_4399_bot.exe" --bot laika --rounds 5
+//! When freezing: copy sdk/tank_sim.dll beside your compiled .exe in your bot directory.
+
+mod protocol;
+mod sim_client;
+
+use std::io::{self, BufRead, BufWriter, Write};
+
+use protocol::{BotAction, TickObservation};
+use sim_client::SimClient;
+
+fn main() -> io::Result<()> {
+    // Load & warm up the zero-cheat native simulator once at startup (~0.03 ms/call).
+    let sim = SimClient::new(None).expect("failed to load tank_sim library");
+    let _rules = sim.rules();
+
+    let stdin = io::stdin();
+    let mut out = BufWriter::new(io::stdout().lock());
+    let mut prev_fire = false;
+
+    for line_res in stdin.lock().lines() {
+        let line = line_res?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(obs) = serde_json::from_str::<TickObservation>(&line) else {
+            continue;
+        };
+        if obs.msg_type == "end" {
+            break;
+        }
+        if obs.msg_type != "tick" {
+            continue;
+        }
+
+        let mut action = BotAction {
+            round: Some(obs.round),
+            tick: Some(obs.tick),
+            thought: Some(String::new()),
+            ..Default::default()
+        };
+
+        // Private self-only fields (live_bullets, my_frag, gatling, my_rc_missile, etc.) live in obs.me.
+        let me = &obs.me;
+        if !me.alive {
+            prev_fire = false;
+            serde_json::to_writer(&mut out, &action)?;
+            out.write_all(b"\\n")?;
+            out.flush()?;
+            continue;
+        }
+
+        // Load visible observation into the simulator (supports trace_bullet / probe_raw / step_n).
+        let _ = sim.load_obs(&line);
+
+        // Optional team chat (teammates only; max 64 chars, >= 5 ticks cooldown).
+        if me.team.is_some() && obs.tick == 0 {
+            action.say = Some("ready".to_string());
+        }
+        let _inbox = &obs.team_msgs;
+
+        // Minimal placeholder movement (not a strategy): turn toward nearest enemy & safety-check shot.
+        let target = obs
+            .tanks
+            .iter()
+            .filter(|t| t.alive && t.id != obs.my_id && (me.team.is_none() || t.team != me.team))
+            .min_by(|a, b| {
+                let da = (a.x - me.x).hypot(a.y - me.y);
+                let db = (b.x - me.x).hypot(b.y - me.y);
+                da.total_cmp(&db)
+            });
+
+        if let Some(t) = target {
+            let dx = t.x - me.x;
+            let dy = t.y - me.y;
+            // Pure-4399 angle: 0 deg = up (0, -1), clockwise positive.
+            let goal_deg = dx.atan2(-dy).to_degrees().rem_euclid(360.0);
+            let diff = (goal_deg - me.angle + 180.0).rem_euclid(360.0) - 180.0;
+            action.left = diff < -6.0;
+            action.right = diff > 6.0;
+            action.forward = diff.abs() < 40.0;
+
+            let mut safe_shot = false;
+            if diff.abs() < 12.0 && !prev_fire {
+                let scale = obs.maze.scale.max(1.0);
+                let rad = me.angle.to_radians();
+                let muzzle = 0.28125 * scale;
+                let speed = 0.09 * scale;
+                // trace_bullet_hit models normal bullets (bounced by shields -> hit_shield); special weapons pierce shields.
+                if let Ok(tr_raw) = sim.trace_bullet_hit(
+                    me.x + rad.sin() * muzzle,
+                    me.y - rad.cos() * muzzle,
+                    rad.sin() * speed,
+                    -rad.cos() * speed,
+                    obs.my_id as i32,
+                    60,
+                    250,
+                ) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&tr_raw) {
+                        safe_shot = v.get("hit_tank").and_then(|h| h.as_u64()) != Some(obs.my_id as u64);
+                    }
+                }
+            }
+            action.fire = safe_shot;
+            action.thought = Some((if safe_shot { "试射" } else { "接敌" }).to_string());
+            prev_fire = safe_shot;
+        } else {
+            prev_fire = false;
+        }
+
+        serde_json::to_writer(&mut out, &action)?;
+        out.write_all(b"\\n")?;
+        out.flush()?;
+    }
+    Ok(())
 }
 """
 
@@ -587,7 +937,7 @@ sim.rules();
 
 let prevFire = false;
 
-function decide(obs) {
+function decide(obs, rawLine) {
   // Note: private self-only fields (live_bullets, my_frag, gatling, my_rc_missile, etc.) live in obs.me.
   const myTank = obs.tanks.find(t => t.id === obs.my_id);
   const me = myTank ? { ...myTank, ...(obs.me || {}) } : null;
@@ -599,7 +949,7 @@ function decide(obs) {
     left: false,
     right: false,
     fire: false,
-    thought: '待命中',
+    thought: '',
   };
   if (!me || !me.alive) {
     prevFire = false;
@@ -607,7 +957,11 @@ function decide(obs) {
   }
 
   // Load observation into the zero-cheat simulator (supports trace_bullet / probe / step_n).
-  sim.load_obs(obs);
+  sim.load_obs(rawLine);
+
+  // Optional team chat (teammates only; max 64 chars, >= 5 ticks cooldown).
+  if (me.team != null && obs.tick === 0) out.say = 'ready';
+  const _inbox = obs.team_msgs || [];
 
   const enemies = obs.tanks.filter(
     t => t.alive && t.id !== obs.my_id && (me.team == null || t.team !== me.team),
@@ -618,34 +972,35 @@ function decide(obs) {
   }
   enemies.sort((a, b) => Math.hypot(a.x - me.x, a.y - me.y) - Math.hypot(b.x - me.x, b.y - me.y));
   const target = enemies[0];
-  const want = Math.atan2(target.y - me.y, target.x - me.x);
-  let diff = want - me.angle;
-  while (diff > Math.PI) diff -= Math.PI * 2;
-  while (diff < -Math.PI) diff += Math.PI * 2;
+  // Pure-4399 angle: 0 deg = up (0, -1), clockwise positive.
+  const goalDeg = ((Math.atan2(target.x - me.x, -(target.y - me.y)) * 180) / Math.PI + 360) % 360;
+  const diff = ((goalDeg - me.angle + 540) % 360) - 180;
 
-  out.left = diff < -0.1;
-  out.right = diff > 0.1;
-  out.forward = Math.abs(diff) < 0.7;
+  out.left = diff < -6;
+  out.right = diff > 6;
+  out.forward = Math.abs(diff) < 40;
 
   // Example: use sim.trace_bullet to avoid immediate self-kill before firing a normal bullet.
   // Note: trace_bullet models normal bullets (bounced by shields -> hit_shield); special weapons pierce shields.
   let safeShot = false;
-  if (Math.abs(diff) < 0.18 && !prevFire) {
-    const muzzle = 18;
-    const speed = 300;
-    const tr = sim.trace_bullet(
-      me.x + Math.cos(me.angle) * muzzle,
-      me.y + Math.sin(me.angle) * muzzle,
-      Math.cos(me.angle) * speed,
-      Math.sin(me.angle) * speed,
+  if (Math.abs(diff) < 12 && !prevFire) {
+    const scale = (obs.maze && obs.maze.scale) || 64;
+    const rad = (me.angle * Math.PI) / 180;
+    const muzzle = 0.28125 * scale;
+    const speed = 0.09 * scale;
+    const tr = sim.trace_bullet_hit(
+      me.x + Math.sin(rad) * muzzle,
+      me.y - Math.cos(rad) * muzzle,
+      Math.sin(rad) * speed,
+      -Math.cos(rad) * speed,
       obs.my_id,
       60,
       250,
     );
-    safeShot = tr.hit !== obs.my_id;
+    safeShot = tr.hit_tank !== obs.my_id;
   }
   out.fire = safeShot;
-  out.thought = safeShot ? '试射中' : '转向接敌';
+  out.thought = safeShot ? '试射' : '接敌';
   prevFire = out.fire;
   return out;
 }
@@ -664,8 +1019,296 @@ rl.on('line', line => {
     process.exit(0);
   }
   if (msg.type !== 'tick') return;
-  process.stdout.write(JSON.stringify(decide(msg)) + '\\n');
+  process.stdout.write(JSON.stringify(decide(msg, line)) + '\\n');
 });
+"""
+
+GO_MOD = """module my_go_bot
+
+go 1.21
+"""
+
+GO_STARTER = """// Minimal zero-cgo Go starter bot wired to the zero-cheat simulator (`sdk/tank_sim.dll`).
+//
+// Build (zero external packages, zero cgo):
+//   cd templates/go
+//   go build -o my_go_bot.exe .
+//
+// When freezing a bot directory, keep `my_go_bot.exe` and `tank_sim.dll` in the same folder.
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+)
+
+type TankObs struct {
+	ID    int     `json:"id"`
+	Team  *int    `json:"team"`
+	X     float64 `json:"x"`
+	Y     float64 `json:"y"`
+	Angle float64 `json:"angle"`
+	Alive bool    `json:"alive"`
+}
+
+type MazeObs struct {
+	Scale float64 `json:"scale"`
+}
+
+type TickObs struct {
+	Type     string            `json:"type"`
+	Round    int64             `json:"round"`
+	Tick     int64             `json:"tick"`
+	MyID     int               `json:"my_id"`
+	Maze     MazeObs           `json:"maze"`
+	Tanks    []TankObs         `json:"tanks"`
+	TeamMsgs []json.RawMessage `json:"team_msgs"`
+}
+
+type BotAction struct {
+	Round    int64  `json:"round"`
+	Tick     int64  `json:"tick"`
+	Forward  bool   `json:"forward"`
+	Backward bool   `json:"backward"`
+	Left     bool   `json:"left"`
+	Right    bool   `json:"right"`
+	Fire     bool   `json:"fire"`
+	Thought  string `json:"thought"`
+	Say      string `json:"say,omitempty"`
+}
+
+type TraceHitResp struct {
+	HitTank *int `json:"hit_tank"`
+}
+
+func main() {
+	sim, err := NewSimClient("")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	// Warm up once at process startup so tick 0 never pays cold-load latency.
+	_ = sim.RulesRaw()
+
+	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 256*1024), 4*1024*1024)
+	writer := bufio.NewWriter(os.Stdout)
+
+	prevFire := false
+	for scanner.Scan() {
+		raw := scanner.Bytes()
+		if len(raw) == 0 {
+			continue
+		}
+		var obs TickObs
+		if err := json.Unmarshal(raw, &obs); err != nil {
+			continue
+		}
+		if obs.Type == "end" {
+			break
+		}
+		if obs.Type != "tick" {
+			continue
+		}
+
+		act := BotAction{Round: obs.Round, Tick: obs.Tick}
+		var me *TankObs
+		for i := range obs.Tanks {
+			if obs.Tanks[i].ID == obs.MyID {
+				me = &obs.Tanks[i]
+				break
+			}
+		}
+		if me == nil || !me.Alive {
+			prevFire = false
+			b, _ := json.Marshal(act)
+			writer.Write(b)
+			writer.WriteByte('\\n')
+			writer.Flush()
+			continue
+		}
+
+		// Load observation into the zero-cheat simulator (supports trace_bullet_hit / probe_raw / step_n).
+		_, _ = sim.LoadObsRaw(raw)
+
+		// Optional team chat (teammates only; max 64 chars, >= 5 ticks cooldown).
+		if me.Team != nil && obs.Tick == 0 {
+			act.Say = "ready"
+		}
+		_ = obs.TeamMsgs
+
+		var target *TankObs
+		bestDist := 1e18
+		for i := range obs.Tanks {
+			t := &obs.Tanks[i]
+			if !t.Alive || t.ID == obs.MyID {
+				continue
+			}
+			if me.Team != nil && t.Team != nil && *me.Team == *t.Team {
+				continue
+			}
+			d := math.Hypot(t.X-me.X, t.Y-me.Y)
+			if d < bestDist {
+				bestDist = d
+				target = t
+			}
+		}
+
+		if target != nil {
+			// Pure-4399 angle: 0 deg = up (0, -1), clockwise positive.
+			goalDeg := math.Mod(math.Atan2(target.X-me.X, -(target.Y-me.Y))*180.0/math.Pi+360.0, 360.0)
+			diff := math.Mod(goalDeg-me.Angle+540.0, 360.0) - 180.0
+			act.Left = diff < -6.0
+			act.Right = diff > 6.0
+			act.Forward = math.Abs(diff) < 40.0
+
+			safeShot := false
+			if math.Abs(diff) < 12.0 && !prevFire {
+				scale := obs.Maze.Scale
+				if scale <= 0 {
+					scale = 64.0
+				}
+				rad := me.Angle * math.Pi / 180.0
+				muzzle := 0.28125 * scale
+				speed := 0.09 * scale
+				if trRaw, err := sim.TraceBulletHitRaw(
+					me.X+math.Sin(rad)*muzzle,
+					me.Y-math.Cos(rad)*muzzle,
+					math.Sin(rad)*speed,
+					-math.Cos(rad)*speed,
+					int32(obs.MyID), 60, 250,
+				); err == nil {
+					var tr TraceHitResp
+					if json.Unmarshal(trRaw, &tr) == nil {
+						safeShot = tr.HitTank == nil || *tr.HitTank != obs.MyID
+					}
+				}
+			}
+			act.Fire = safeShot
+			if safeShot {
+				act.Thought = "试射"
+			} else {
+				act.Thought = "接敌"
+			}
+			prevFire = safeShot
+		} else {
+			prevFire = false
+		}
+
+		b, _ := json.Marshal(act)
+		writer.Write(b)
+		writer.WriteByte('\\n')
+		writer.Flush()
+	}
+}
+"""
+
+LUAJIT_STARTER = """-- Minimal zero-dependency LuaJIT starter bot wired to `sdk/tank_sim.dll` via FFI.
+--
+-- Run:
+--   luajit templates/luajit/starter_bot.lua
+--
+-- When freezing a bot directory, copy `starter_bot.lua`, `sim_client.lua`, `json.lua`,
+-- and `tank_sim.dll` into the same folder.
+
+local src = debug.getinfo(1, "S").source
+if src:sub(1, 1) == "@" then src = src:sub(2) end
+local here = src:match("^(.*)[/\\\\]") or "."
+package.path = here .. "/?.lua;" .. here .. "/../../sdk/?.lua;sdk/?.lua;" .. package.path
+
+local json = require("json")
+local SimClient = require("sim_client").SimClient
+
+-- Construct & warm up native DLL once at process startup so tick 0 never pays cold-load latency.
+local sim = SimClient.new()
+sim:rules()
+
+local prev_fire = false
+
+for line in io.lines() do
+  if line ~= "" then
+    local ok_dec, obs = pcall(json.decode, line)
+    if ok_dec and type(obs) == "table" then
+      if obs.type == "end" then
+        break
+      elseif obs.type == "tick" then
+        local out = {
+          round = obs.round,
+          tick = obs.tick,
+          forward = false,
+          backward = false,
+          left = false,
+          right = false,
+          fire = false,
+          thought = "",
+        }
+        local me = nil
+        for _, t in ipairs(obs.tanks or {}) do
+          if t.id == obs.my_id then
+            me = t
+            break
+          end
+        end
+        if me and me.alive then
+          sim:load_obs(line)
+          if me.team ~= nil and obs.tick == 0 then
+            out.say = "ready"
+          end
+          local _inbox = obs.team_msgs or {}
+
+          local target, best_d = nil, 1e18
+          for _, t in ipairs(obs.tanks or {}) do
+            if t.alive and t.id ~= obs.my_id and (me.team == nil or t.team ~= me.team) then
+              local dx, dy = t.x - me.x, t.y - me.y
+              local d = math.sqrt(dx * dx + dy * dy)
+              if d < best_d then
+                best_d = d
+                target = t
+              end
+            end
+          end
+
+          if target then
+            -- Pure-4399 angle: 0 deg = up (0, -1), clockwise positive.
+            local goal_deg = (math.deg(math.atan2(target.x - me.x, -(target.y - me.y))) + 360) % 360
+            local diff = ((goal_deg - me.angle + 540) % 360) - 180
+            out.left = diff < -6
+            out.right = diff > 6
+            out.forward = math.abs(diff) < 40
+
+            local safe_shot = false
+            if math.abs(diff) < 12 and not prev_fire then
+              local scale = (obs.maze and obs.maze.scale) or 64
+              local rad = math.rad(me.angle)
+              local muzzle = 0.28125 * scale
+              local speed = 0.09 * scale
+              local tr = sim:trace_bullet_hit(
+                me.x + math.sin(rad) * muzzle,
+                me.y - math.cos(rad) * muzzle,
+                math.sin(rad) * speed,
+                -math.cos(rad) * speed,
+                obs.my_id, 60, 250
+              )
+              safe_shot = tr.hit_tank ~= obs.my_id
+            end
+            out.fire = safe_shot
+            out.thought = safe_shot and "试射" or "接敌"
+            prev_fire = safe_shot
+          else
+            prev_fire = false
+          end
+        else
+          prev_fire = false
+        end
+        io.write(json.encode(out) .. "\\n")
+        io.flush()
+      end
+    end
+  end
+end
 """
 
 
@@ -744,7 +1387,7 @@ def audit_no_source_leakage(out_dir: Path) -> None:
         "BEGIN OPENSSH " + "PRIVATE KEY",
     ]
     for f in out_dir.rglob("*"):
-        if not f.is_file() or f.parent == out_dir / "bin" or f.suffix.lower() in (".exe", ".wasm", ".bin", ".png", ".ttrep"):
+        if not f.is_file() or f.parent == out_dir / "bin" or f.suffix.lower() in (".exe", ".dll", ".so", ".dylib", ".wasm", ".bin", ".png", ".ttrep"):
             continue
         txt = f.read_text(encoding="utf-8", errors="ignore")
         for tok in forbidden_tokens:
@@ -753,16 +1396,23 @@ def audit_no_source_leakage(out_dir: Path) -> None:
 
 
 PAYLOAD = frozenset({
-    ".gitignore", "README.md", "bin/tank_arena.exe", "sdk/sim.wasm",
-    "sdk/sim_client.py", "sdk/sim_client.js", "docs/BOT_SDK_4399.md", "docs/rules.json",
+    ".gitignore", "README.md", "bin/tank_arena.exe",
+    "sdk/tank_sim.dll", "sdk/tank_sim.h", "sdk/sim.wasm",
+    "sdk/sim_client.py", "sdk/sim_client.js", "sdk/sim_client.rs",
+    "sdk/sim_client.go", "sdk/sim_client.lua", "sdk/json.lua",
+    "docs/BOT_SDK_4399.md", "docs/rules.json",
     "templates/node/starter_bot.js", "templates/node/bot.json",
-    "templates/python/starter_bot.py", "templates/python/bot.json", "templates/rust/Cargo.toml",
-    "templates/rust/src/main.rs", "templates/rust/src/protocol.rs",
-    "templates/cpp/starter_bot.cpp", "tools/_common.py", "tools/eval_4399_bot.py",
+    "templates/python/starter_bot.py", "templates/python/bot.json",
+    "templates/rust/Cargo.toml", "templates/rust/bot.json",
+    "templates/rust/src/main.rs", "templates/rust/src/protocol.rs", "templates/rust/src/sim_client.rs",
+    "templates/cpp/starter_bot.cpp", "templates/cpp/bot.json", "templates/cpp/include/json.hpp",
+    "templates/go/go.mod", "templates/go/main.go", "templates/go/sim_client.go", "templates/go/bot.json",
+    "templates/luajit/starter_bot.lua", "templates/luajit/bot.json",
+    "tools/_common.py", "tools/eval_4399_bot.py",
     "tools/weapon_drills.py", "tools/cricket_tournament.py", "tools/train_4399.py",
 })
 MANIFEST = "SHA256SUMS"
-LINUX_PAYLOAD = (PAYLOAD - {"bin/tank_arena.exe"}) | {"bin/tank_arena"}
+LINUX_PAYLOAD = (PAYLOAD - {"bin/tank_arena.exe", "sdk/tank_sim.dll"}) | {"bin/tank_arena", "sdk/libtank_sim.so"}
 # A training package also carries budget.json; the two tiers differ only in this file (T23).
 BUDGET = "budget.json"
 TIERS = {
@@ -780,10 +1430,11 @@ BRANCH_README = """# 坦克动荡 Bot SDK（黑盒包，Windows x64）
 
 怎么用：
 
-1. 把其中**一个**文件夹整个拷到一个全新的空目录。这个目录放在用户文件夹下面（例如 `C:\\Users\\你的名字\\blind06-codex`），看进度的页面才找得到。
-2. 开一个全新的 AI 对话，把对应那一份提示词（主仓库 `docs/ROADMAP.md` 附录 A）整段发过去。不要把另一个文件夹、历史 Bot 或复测种子给 AI。
-3. 看进度：双击这里的 `看进度.bat`。它打开一个页面，这台电脑上所有在跑的训练都在这一页里，开几个就排几格，每 10 秒自己刷新。黑窗口开着就一直更新，关掉就停；不开它也不影响训练。
-4. 交上来以后在主仓库里跑一键复测：`python tools/retest_4399.py --bot <交上来的 bot 文件夹>`。
+1. 把其中**一个**文件夹整个拷到一个全新的空目录（建议非 `Desktop` 的普通本地目录，例如 `C:\\tank-runs\\blind-xxx`）。
+2. **开始前 0 秒开表（省钱档强烈建议）**：在发提示词给 AI 前，先在新目录里跑一次 `.\\bin\\tank_arena.exe budget` 正式写入 `ledger/clock.json` 开表，避免模型先离线写代码或调模拟器很久再第一次调用竞技场而多占墙钟时间。
+3. 开一个全新的 AI 对话，把对应那一份提示词（主仓库 `docs/ROADMAP.md` 附录 A）整段发过去。不要把另一个文件夹、历史 Bot 或复测种子给 AI。
+4. 看进度：双击这里的 `看进度.bat`。它打开一个页面，这台电脑上所有在跑的训练都在这一页里，开几个就排几格，每 10 秒自己刷新。黑窗口开着就一直更新，关掉就停；不开它也不影响训练。
+5. 交上来以后在主仓库里跑一键复测：`python tools/retest_4399.py --bot <交上来的 bot 文件夹>`。
 
 每个文件夹里的 `SHA256SUMS` 可以核对文件有没有被改过。
 """
@@ -906,24 +1557,39 @@ def assemble(root: Path, out: Path, platform: str = "windows", arena: Path | Non
         payload = payload | {BUDGET}
     def platform_text(text: str) -> str:
         if platform == "linux":
-            for old in ("tank_arena", "my_4399_bot", "my_cpp_bot"):
+            for old in ("tank_arena", "my_4399_bot", "my_cpp_bot", "my_go_bot"):
                 text = text.replace(old + ".exe", old)
+            text = text.replace("tank_sim.dll", "libtank_sim.so")
             text = text.replace("**Windows x64**", "**Linux x86-64**")
         return text
     engine = root / "crates/tank_arena/assets/bots/engine.b64"
     if engine.is_file() and engine.read_bytes().strip()[:128] in arena_exe.read_bytes():
         raise ValueError("full game binary is not publishable; rebuild tank_arena --no-default-features")
     sim_wasm = root / "sdk" / "sim.wasm"
+    sim_native_name = "tank_sim.dll" if platform == "windows" else "libtank_sim.so"
+    sim_native = root / "sdk" / sim_native_name
+    sim_header = root / "sdk" / "tank_sim.h"
     sim_client = root / "sdk" / "sim_client.py"
+    sim_client_rs = root / "sdk" / "sim_client.rs"
+    sim_client_go = root / "sdk" / "sim_client.go"
+    sim_client_lua = root / "sdk" / "sim_client.lua"
+    lua_json = root / "sdk" / "json.lua"
+    cpp_json_hpp = root / "sdk" / "cpp" / "json.hpp"
 
-    # 1. Binaries & zero-cheat physics simulator (no obsolete tank_viewer.exe)
+    # 1. Binaries & language-agnostic zero-cheat physics simulator (native C-ABI + WASM)
     (out / "bin").mkdir(parents=True, exist_ok=True)
     shutil.copy2(arena_exe, out / "bin" / name)
 
     (out / "sdk").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(sim_native, out / "sdk" / sim_native_name)
+    shutil.copy2(sim_header, out / "sdk" / "tank_sim.h")
     shutil.copy2(sim_wasm, out / "sdk" / "sim.wasm")
     shutil.copy2(sim_client, out / "sdk" / "sim_client.py")
     shutil.copy2(root / "sdk" / "sim_client.js", out / "sdk" / "sim_client.js")
+    shutil.copy2(sim_client_rs, out / "sdk" / "sim_client.rs")
+    shutil.copy2(sim_client_go, out / "sdk" / "sim_client.go")
+    shutil.copy2(sim_client_lua, out / "sdk" / "sim_client.lua")
+    shutil.copy2(lua_json, out / "sdk" / "json.lua")
 
     # 2. Docs, authoritative rules.json & README
     (out / "README.md").write_text(platform_text(SDK_README.strip()) + "\n", encoding="utf-8")
@@ -948,21 +1614,44 @@ def assemble(root: Path, out: Path, platform: str = "windows", arena: Path | Non
         '"command":["node","starter_bot.js"]}\n', encoding="utf-8")
 
     (out / "templates" / "python").mkdir(parents=True, exist_ok=True)
-    py_template = root / "mods" / "_templates" / "bot_template" / "bot.py"
-    shutil.copy2(py_template, out / "templates" / "python" / "starter_bot.py")
+    (out / "templates" / "python" / "starter_bot.py").write_text(platform_text(PYTHON_STARTER), encoding="utf-8")
     # Only the bundled template and reviewed local command; no dynamic community catalog.
     (out / "templates" / "python" / "bot.json").write_text(
-        '{"name":"Starter","author":"Example","version":"1.0","color":"#4C769C",'
+        '{"name":"PythonStarter","author":"Example","version":"1.0","color":"#4C769C",'
         '"command":["python","starter_bot.py"]}\n', encoding="utf-8")
 
     (out / "templates" / "rust" / "src").mkdir(parents=True, exist_ok=True)
     (out / "templates" / "rust" / "Cargo.toml").write_text(RUST_CARGO_TOML, encoding="utf-8")
     (out / "templates" / "rust" / "src" / "protocol.rs").write_text(RUST_PROTOCOL_RS, encoding="utf-8")
-    rust_example = (root / "crates" / "tank_arena" / "examples" / "starter_rust_bot.rs").read_text(encoding="utf-8")
-    (out / "templates" / "rust" / "src" / "main.rs").write_text(platform_text(make_standalone_rust_main(rust_example)), encoding="utf-8")
+    shutil.copy2(sim_client_rs, out / "templates" / "rust" / "src" / "sim_client.rs")
+    (out / "templates" / "rust" / "src" / "main.rs").write_text(platform_text(RUST_MAIN_RS), encoding="utf-8")
+    rust_bin = "./my_4399_bot.exe" if platform == "windows" else "./my_4399_bot"
+    (out / "templates" / "rust" / "bot.json").write_text(
+        '{"name":"RustStarter","author":"Example","version":"1.0","color":"#C86B3C",'
+        f'"command":["{rust_bin}"]}}\n', encoding="utf-8")
 
-    (out / "templates" / "cpp").mkdir(parents=True, exist_ok=True)
+    (out / "templates" / "cpp" / "include").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(cpp_json_hpp, out / "templates" / "cpp" / "include" / "json.hpp")
     (out / "templates" / "cpp" / "starter_bot.cpp").write_text(platform_text(CPP_STARTER), encoding="utf-8")
+    cpp_bin = "./my_cpp_bot.exe" if platform == "windows" else "./my_cpp_bot"
+    (out / "templates" / "cpp" / "bot.json").write_text(
+        '{"name":"CppStarter","author":"Example","version":"1.0","color":"#5E8C61",'
+        f'"command":["{cpp_bin}"]}}\n', encoding="utf-8")
+
+    (out / "templates" / "go").mkdir(parents=True, exist_ok=True)
+    (out / "templates" / "go" / "go.mod").write_text(GO_MOD, encoding="utf-8")
+    (out / "templates" / "go" / "main.go").write_text(platform_text(GO_STARTER), encoding="utf-8")
+    shutil.copy2(sim_client_go, out / "templates" / "go" / "sim_client.go")
+    go_bin = "./my_go_bot.exe" if platform == "windows" else "./my_go_bot"
+    (out / "templates" / "go" / "bot.json").write_text(
+        '{"name":"GoStarter","author":"Example","version":"1.0","color":"#2D89A8",'
+        f'"command":["{go_bin}"]}}\n', encoding="utf-8")
+
+    (out / "templates" / "luajit").mkdir(parents=True, exist_ok=True)
+    (out / "templates" / "luajit" / "starter_bot.lua").write_text(platform_text(LUAJIT_STARTER), encoding="utf-8")
+    (out / "templates" / "luajit" / "bot.json").write_text(
+        '{"name":"LuaJitStarter","author":"Example","version":"1.0","color":"#7A5EA8",'
+        '"command":["luajit","starter_bot.lua"]}\n', encoding="utf-8")
 
     # 4. Evaluation tools (single-Laika benchmark baseline)
     (out / "tools").mkdir(parents=True, exist_ok=True)

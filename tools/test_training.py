@@ -138,8 +138,10 @@ class TrainingTests(unittest.TestCase):
         out = io.StringIO()
         with patch.object(t, "package_budget", return_value=left), contextlib.redirect_stdout(out):
             t.start(d, state, "coverage", "v0", None, t.DEFAULT_SEED, "classic", binary=self.binary)
-        self.assertIn("省钱档还剩 5 分 00 秒；这次 36 局，按这个训练目录之前平均每局 4.0 秒算约 2 分 24 秒", out.getvalue())
+        self.assertIn("省钱档还剩 5 分 00 秒；这次 36 局（4 并发），按历史单局均值 4.0 秒 / 4 并发约 0 分 36 秒", out.getvalue())
         self.assertNotIn("停在半路", out.getvalue())
+        self.assertEqual(t.effective_workers(4, max_seats=6), 2)
+        self.assertEqual(t.effective_workers(4, max_seats=2, status={"max_parallel": 2}), 2)
         state["active"] = None
         state["jobs"][0]["seconds"] = 400.0
         out = io.StringIO()
@@ -330,6 +332,48 @@ class TrainingTests(unittest.TestCase):
         self.assertIsNone(m["items"]["candidate"]["shield"]["use"])
         self.assertIsNone(m["items"]["all"]["shield"]["kill"])
         self.assertEqual(m["mean_spawns"], 1)
+
+    def test_best_regression_warning_flags_weaker_version(self):
+        (self.run / "002-full").mkdir(parents=True)
+        (self.run / "003-full").mkdir(parents=True)
+        t.save(self.run / "002-full" / "summary.json", {
+            "groups": {
+                "1": {"wins": 13, "losses": 1, "draws": 0},
+                "2": {"wins": 10, "losses": 3, "draws": 1},
+                "3a": {"wins": 12, "losses": 3, "draws": 3},
+                "3b": {"wins": 11, "losses": 4, "draws": 3},
+            }
+        })
+        t.save(self.run / "003-full" / "summary.json", {
+            "groups": {
+                "1": {"wins": 9, "losses": 4, "draws": 1},
+                "2": {"wins": 11, "losses": 2, "draws": 1},
+                "3a": {"wins": 11, "losses": 4, "draws": 3},
+                "3b": {"wins": 10, "losses": 2, "draws": 6},
+            }
+        })
+        state = {
+            "jobs": [
+                {"id": "002-full", "kind": "full", "version": "v1", "ok": True},
+                {"id": "003-full", "kind": "full", "version": "v2", "ok": True},
+            ]
+        }
+        job = {"id": "004-best", "kind": "best", "version": "v2", "previous": "v1"}
+        res = {
+            "groups": {
+                "prev": {"opponent": "v1", "wins": 1, "losses": 5, "draws": 8, "valid": 14, "scheduled": 14,
+                         "seconds": 1.0, "startup_ms": 100, "sides": [{"wins": 1, "losses": 2, "draws": 4},
+                                                                      {"wins": 0, "losses": 3, "draws": 4}]}
+            },
+            "status": {"normal": 14},
+            "pair_and_draw_errors": [],
+        }
+        warns = t.best_regression_warnings(self.run, state, job, res)
+        self.assertEqual(len(warns), 2)
+        self.assertIn("v1", warns[0])
+        self.assertIn("71.9%", warns[1])
+        res["regression_warnings"] = warns
+        self.assertIn("退化警示", t.table(res))
 
 
 if __name__ == "__main__":

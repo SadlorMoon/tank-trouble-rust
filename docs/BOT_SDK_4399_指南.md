@@ -44,11 +44,13 @@
 - 最后一个敌人死后，这一局还要再走 74 拍才计分；这期间 `phase` 是 `aftermath`，照样能动、能开火，也照样会被打死（包括被自己的弹打死）。要是最后活着的也死了，这一局谁都不得分。细节见后文“残局按击毁拍计”。
 
 **模拟器和数据**
-- **强烈建议直接复用 `sdk/sim.wasm`**：它由引擎同源编译，零作弊且 100% 精确还原墙体碰撞、多段反弹弹道（`trace_bullet`）与多分支按键前瞻（`probe`），远比从零手写近似几何更准更省时。
-- **Node.js** 原生内置 WebAssembly，零依赖且单拍极快（V8 JIT），直接把 `sdk/sim.wasm` 和 `sdk/sim_client.js` 复制进 Bot 目录调用 `new SimClient()` 即可；**Python** 只需 `python -m pip install wasmtime`（正式复测环境已预装 `wasmtime`，请放心使用），同样把 `sim.wasm` 和 `sim_client.py` 放进 Bot 同目录并调用 `SimClient()`，它会自动从同目录加载 `sim.wasm`，避免训练工具 `--bot-dir` 独立工作目录下相对路径失效。
+- **强烈建议直接复用同源零作弊模拟器（`sdk/tank_sim.dll` / `sdk/sim.wasm`）**：两者由同一份核心物理代码编译、输出 100% 逐字节一致，零作弊且精确还原墙体碰撞、多段反弹弹道（`trace_bullet`）与多分支按键前瞻（`probe`），远比从零手写近似几何更准更省时。
+- **任意语言均可零第三方依赖直连**：原生 C-ABI 动态库 `sdk/tank_sim.dll`（单次推演约 0.03 ms）支持 **Python**（内置 `ctypes`，直接 `SimClient()`，不再需要 `pip install wasmtime`）、**C/C++**（单头文件 `sdk/tank_sim.h` + 模板便携 `include/json.hpp`，无需 `.lib`）、**Rust**（`sdk/sim_client.rs` 零外部 FFI crate）、**Go**（`sdk/sim_client.go` 纯标准库 `syscall.NewLazyDLL` 零 cgo / 零第三方包）、**LuaJIT**（`sdk/sim_client.lua` + 单文件 `sdk/json.lua`，内置 FFI 零依赖）等；**Node.js** 另有内置 WebAssembly 零 npm 依赖封装 `sdk/sim_client.js` + `sdk/sim.wasm`。冻结 Bot 时把 `tank_sim.dll`（Python 另加 `sim_client.py`；LuaJIT 另加 `sim_client.lua` + `json.lua`；Node.js 为 `sim.wasm` + `sim_client.js`）放进 Bot 同目录，无参 `SimClient()` 会自动从同目录加载，不受 `--bot-dir` 独立工作目录影响。
 - 模拟器里至少要放 2 辆车（2～16 辆），只放自己一辆会报错 `sim requires 2..=16 tanks`；只关心自己时可以再放一辆 `alive: false` 的车。
-- `trace_bullet` 的起点 `x, y` 是子弹实际所在的点：刚开火的弹在炮口（车心沿车头方向 0.28125S），不是车心；从车心算，第二拍就会算成打中自己。`owner` 只决定谁享有第一拍的离膛保护，场上的活车（包括过了那一拍的 owner 自己）都会挡住子弹。
-- `trace_bullet` 预测一颗**普通弹**：车都不动、别的弹体不管，其余就是实局代码（护盾会缩、会消失；普通弹遇盾会弹开并返回 `hit_shield`，而**特殊武器穿盾**，不要直接拿普通弹的 `hit_shield` 结果否定特殊武器射击）。正在飞的弹要把观测里的 `ticks_left` 一起传进去（`trace_bullet(..., ticks_left=...)`），不然会被当成刚开火、多算一拍对自己的保护。
+- **关键坑点（下标 vs ID）**：`step` / `step_n` / `probe` 传入的输入字节数组是**按 `obs.tanks` 列表下标排序，而不是按 `tank.id` 排序**！换边坐 1 号位或多人局时，务必先找到 `t["id"] == my_id` 对应的列表下标 `my_idx`，把己方按键放到 `keys[my_idx]`（`probe` 的 `watch` 参数则是 `tank.id`）。
+- `trace_bullet` 的起点 `x, y` 是子弹实际所在的点：刚开火的弹在炮口（车心沿车头方向 0.28125S），不是车心；从车心算，第二拍就会算成打中自己。普通弹速为 **`4.5` 单位/拍（`0.09 * S`，基准格 `S=50`）**，传 `vx, vy` 时请乘以 `S / 50.0`（可从 `sim.rules()` 读取）。`owner` 只决定谁享有第一拍的离膛保护，场上的活车（包括过了那一拍的 owner 自己）都会挡住子弹。
+- `trace_bullet` 预测一颗**普通弹**：车都不动、别的弹体不管，其余就是实局代码（护盾会缩、会消失；普通弹遇盾会弹开并返回 `hit_shield: true`，此时 `ticks` 是整条弹道跑完的拍数、不区分护盾归属；而**特殊武器穿盾**，不要直接拿普通弹的 `hit_shield` 结果否定特殊武器射击）。正在飞的弹要把观测里的 `ticks_left` 一起传进去（`trace_bullet(..., ticks_left=...)`），不然会被当成刚开火、多算一拍对自己的保护。
+- **高频多角度扫射请优先用轻量接口 `trace_bullet_hit`**：`trace_bullet` 返回的折点数组已上限保护在 64 个折点以内（超过时标 `points_truncated: true`），但若你只需要 `hit_tank / hit_shield / bounces / ticks / end` 标量而不需要完整折线，调用 `trace_bullet_hit` 可完全跳过 `points` 序列化，单拍扫射速度显著更快。
 - 观测中本车的专属私有状态（如 `my_frag`、`live_bullets`、`gatling`、`my_rc_missile` 等）位于顶层 `obs.me` 而非 `obs.tanks[i]`，写 Bot 时请从 `obs.me` 读取或与本车条目合并。
 - 换边以后候选的席位号会变，看训练工具结果里的 `candidate_slots`（候选坐哪几个席位）和 `team_slots`（候选那一队的全部席位）。
 - “不同道具”模式按席位发：同一轮换里每席轮流拿到九种各一次，详见第 T12 节。
@@ -56,7 +58,7 @@
 - Bot 的 stderr（报错输出）：训练工具每局存在该局目录的 `seat<N>_stderr.txt`；在训练包里直接开竞技场，存在 `ledger/bot_stderr/<局号>/`；在别处可以加 `--bot-stderr <目录>`。每个最多 1 MiB，空的会删掉，对局结束时会在屏幕上列出存在哪。
 
 **训练包的两个档**（详见“T23：省钱档、自由档与交付”）
-- 包根有 `budget.json`，写着这是哪一档。省钱档：限时 30 分钟，从第一次用竞技场（开局、报进度或查 budget）算起，到点后竞技场不再开新局；局数不限，最多同时跑 4 局（`train_4399.py` 默认 4 并发），竞技场自己记账。自由档：不限。Windows 下建议把训练包放在非 `Desktop` 的普通本地目录（如 `C:\tank-runs\`），避免受保护目录或部分 CLI 沙箱对子进程读 `budget.json` 触发 `os error 5`。
+- 包根有 `budget.json`，写着这是哪一档。省钱档：限时 30 分钟，从第一次用竞技场（开局、报进度或查 budget）算起，到点后竞技场不再开新局；局数不限，最多同时跑 4 局（`train_4399.py` 默认 4 并发），竞技场自己记账。自由档：不限。**计时公平规则**：评测启动器应在启动 AI 前 0 秒执行 `./bin/tank_arena.exe budget` 正式开表；若启动时 `ledger/clock.json` 尚不存在，AI 拿到任务后第一步必须先执行 `./bin/tank_arena.exe progress 5 "开始读指南并选语言"`（或 `budget`）开表，禁止先离线开发/跑模拟器很久再首次调用 `tank_arena`。Windows 下建议把训练包放在非 `Desktop` 的普通本地目录（如 `C:\tank-runs\`），避免受保护目录或部分 CLI 沙箱对子进程读 `budget.json` 触发 `os error 5`。
 - 随时用 `tank_arena progress <百分比> <一句话>` 报进度，用户那边看得到；`tank_arena budget` 看已用多久、还剩多久、跑了多少局。
 - 训练工具各任务的实际用时（第 5 次盲测 8 家，同一台电脑）：一次 full（78 局）58～247 秒，多数 60～90 秒；best（28 局）25～106 秒；单局 debug 1～7 秒；teams 每局多数 1～3 秒。每局都含开局前等的 0.5 秒。最慢的那家每拍要算得多：同样 78 局慢了 3 倍，4v4 组队一局要 17 秒。
 
@@ -226,9 +228,9 @@ cargo build --release -p tank_arena --example starter_rust_bot
 
 ---
 
-## 5. 零作弊物理推演模拟器（`sdk/sim.wasm`）
+## 5. 语言无关零作弊物理推演模拟器（`sdk/tank_sim.dll` + `sdk/sim.wasm`）
 
-为避免参赛 Bot 把算力和开发额度浪费在手抄碰撞几何上，仓库直接提供由核心引擎编译的 **`sdk/sim.wasm`**（外加 [Python 封装](../sdk/sim_client.py) 和 [零 npm 依赖 Node.js 封装](../sdk/sim_client.js)）：
+为避免参赛 Bot 把算力和开发额度浪费在手抄碰撞几何上，同时让 Python / Node.js / C++ / Rust / Go 等任意语言都能平等调用同一套精确物理，仓库直接提供由核心引擎同源编译的原生 C-ABI 动态库 **`sdk/tank_sim.dll`**（单次推演约 0.03 ms）与同源 WASM **`sdk/sim.wasm`**，并随包附带零第三方依赖封装（[Python `ctypes` 封装](../sdk/sim_client.py)、[C/C++17 单头文件](../sdk/tank_sim.h)、[Rust 零依赖加载器](../sdk/sim_client.rs) 与 [Node.js 内置 WASM 封装](../sdk/sim_client.js)）：
 
 - **严格零作弊**：只能通过 `sim_load_obs` 加载公开可见的 `TickObservation` JSON（固定中性沙盘种子、关闭随机刷箱、严格拒绝 `opacity <= 0.0` 的隐身雷），绝不泄露实局隐藏信息。
 - **同源物理规则**：底层直接运行确定性物理步进与普通弹反弹逻辑。
@@ -248,10 +250,12 @@ cargo build --release -p tank_arena --example starter_rust_bot
   - `sim_rules_json() -> u32`：返回与 `tank_arena rules --json` 相同的权威规则 JSON
   - `sim_load_obs(ptr, len) -> u32`：从 `TickObservation` JSON 初始化当前推演世界
   - `sim_save_slot(slot: 0..16)` / `sim_restore_slot(slot: 0..16)`：按槽克隆当前状态并回滚，便于树搜索 / 分支推演
-  - `sim_step(inputs_ptr, inputs_len)` / `sim_step_n(inputs_ptr, inputs_len, ticks)`：按每车 1 字节 5 键掩码（`F=1, B=2, L=4, R=8, Fire=16`）推演 1 帧或 N 帧并返回最新可见状态与命中列表
-  - `sim_trace_bullet(x, y, vx, vy, owner, max_ticks)`：预测一颗**刚开火**的普通弹（`ticks_left` 当 250）在当前迷宫里的反弹路径和打中谁。车都不动，场上其他弹体不管，其余用的就是实局普通弹的代码：护盾每挡一次就缩一圈，挡满 2 次后收缩消失；离膛保护只给刚开火的这一颗；弹寿命用完就停（`expired: true`）。`owner < 0` 表示不属于任何车，谁都能打中。
-  - `sim_trace_bullet_aged(x, y, vx, vy, owner, max_ticks, ticks_left)`：同上，用于**已经在飞**的弹，`ticks_left` 照观测里那颗弹填。飞了一段的弹不再保护开火者，用上一个接口会把它当成刚开火、多给一拍保护。两种封装都是 `trace_bullet(..., ticks_left=250)`。
-  - `sim_probe(inputs_ptr, inputs_len, stride, ticks, watch) -> u32`：一次试多套按键计划，返回每套里坦克 `watch` 第几拍被击毁。从当前已载入的状态出发，**不改动当前状态和存档槽**。`inputs` 是若干套计划首尾相接，每套 `ticks` 行（1..=250），每行 `stride` 字节（每车 1 字节，同 `sim_step`；超出 `stride` 的车不按键）；一次最多 256 套。结果 `{"ok":true,"results":[{"hit_tick","hit_by","ticks","hits"}]}`：`hit_tick` 从 1 数，没被击毁为 `null`；`ticks` 是实际推演的拍数（被击毁后即停）；`hits` 列出途中每次击毁的 `tick`、`owner`、`victim`。`watch < 0` 时每套都跑满、只列击毁。两种封装都提供 `probe(plans, watch)`，`plans[i][t]` 是第 i 套第 t 拍的按键行。它只是把多次 `sim_step` 合成一次调用，推演规则和能看到的信息都没变，上面“刻意不建模”的边界照样存在。
+  - `sim_step(inputs_ptr, inputs_len)` / `sim_step_n(inputs_ptr, inputs_len, ticks)`：按每车 1 字节 5 键掩码（`F=1, B=2, L=4, R=8, Fire=16`）推演 1 帧或 N 帧并返回最新可见状态与命中列表（**注意：`inputs[i]` 对应 `obs.tanks[i]` 列表下标，不是 `tank.id`**）
+  - `sim_trace_bullet(x, y, vx, vy, owner, max_ticks)`：预测一颗**刚开火**的普通弹（`ticks_left` 当 250）在当前迷宫里的反弹路径和打中谁。车都不动，场上其他弹体不管，其余用的就是实局普通弹的代码：护盾每挡一次就缩一圈，挡满 2 次后收缩消失（遇盾返回 `hit_shield: true`，`ticks` 为弹道结束拍数、不标护盾归属）；离膛保护只给刚开火的这一颗；弹寿命用完就停（`expired: true`）。`owner < 0` 表示不属于任何车，谁都能打中。返回 `points` 最多保留 64 个折点（防止贴墙角往返折点拖慢 JSON 解析，截断时附带 `points_truncated: true`）。
+  - `sim_trace_bullet_aged(x, y, vx, vy, owner, max_ticks, ticks_left)`：同上，用于**已经在飞**的弹，`ticks_left` 照观测里那颗弹填。飞了一段的弹不再保护开火者，用上一个接口会把它当成刚开火、多给一拍保护。各语言封装统一为 `trace_bullet(..., ticks_left=250)`。
+  - `sim_trace_bullet_hit(x, y, vx, vy, owner, max_ticks)` / `sim_trace_bullet_aged_hit(..., ticks_left)`：与上面物理完全一致的**轻量标量版**，省略 `points` 折线数组，仅返回 `ok / bounces / ticks / hit_tank / hit_shield / expired / end`，适合每拍 36～72 方向高频扫射。各语言封装统一为 `trace_bullet_hit(..., ticks_left=250)`。
+  - `sim_trace_bullet_json(ptr, len)`：纯指针 JSON 参数入口（`{"x","y","vx","vy","owner","max_ticks","ticks_left","hit_only"}`），避免纯 Go `syscall.LazyDLL` 等无浮点寄存器 FFI 的 ABI 差异。
+  - `sim_probe(inputs_ptr, inputs_len, stride, ticks, watch) -> u32`：一次试多套按键计划，返回每套里坦克 `watch`（按 `tank.id`）第几拍被击毁。从当前已载入的状态出发，**不改动当前状态和存档槽**。`inputs` 是若干套计划首尾相接，每套 `ticks` 行（1..=250），每行 `stride` 字节（**每行按 `obs.tanks` 列表下标对应每辆车，不是按 `tank.id`**；超出 `stride` 的车不按键）；一次最多 256 套。结果 `{"ok":true,"results":[{"hit_tick","hit_by","ticks","hits"}]}`：`hit_tick` 从 1 数，没被击毁为 `null`；`ticks` 是实际推演的拍数（被击毁后即停）；`hits` 列出途中每次击毁的 `tick`、`owner`、`victim`。`watch < 0` 时每套都跑满、只列击毁。两种封装都提供 `probe(plans, watch)`，`plans[i][t]` 是第 i 套第 t 拍的按键行。它只是把多次 `sim_step` 合成一次调用，推演规则和能看到的信息都没变，上面“刻意不建模”的边界照样存在。
 
 ---
 
@@ -328,7 +332,7 @@ Arena、connect 和房间 ModBot 用同一条规则：每拍分派请求时开�
 
 ### 模拟器最小示例
 
-在包根运行，Python 先用同一解释器执行 `python -m pip install wasmtime`（正式复测环境已预装 `wasmtime`），Node.js 不需安装任何 npm 包。下面给两个不依赖 shell 引号规则的文件示例；分别保存为包根的 `example.py`、`example.js` 再执行 `python example.py` 或 `node example.js`（不传路径时两者均默认从封装文件同目录加载 `sim.wasm`，复制到 Bot 目录内直接可用）。两者使用同一个无内墙局面，只向前推演一拍，不是策略。
+在包根运行，Python（内置 `ctypes` 直连 `sdk/tank_sim.dll`，零第三方依赖；仅当删掉原生库改用 `sim.wasm` 时才需 `wasmtime`）与 Node.js（内置 WebAssembly 直连 `sdk/sim.wasm`，零 npm 依赖）均开箱可用；C/C++ 可直接 `#include "sdk/tank_sim.h"`，Rust 可直接 `mod sim_client;`。下面给两个不依赖 shell 引号规则的文件示例；分别保存为包根的 `example.py`、`example.js` 再执行 `python example.py` 或 `node example.js`（不传路径时均默认从同目录或 `sdk/` 自动加载，复制到 Bot 目录内直接可用）。两者使用同一个无内墙局面，只向前推演一拍，不是策略。
 
 ```python
 from sdk.sim_client import SimClient
@@ -449,7 +453,7 @@ console.log(sim.step([1, 0]).tanks[0].y);
 
 包根的 `budget.json` 写着这个包是哪一档，竞技场每开一局都看它，训练工具也从这里读，不用自己传：
 
-- **省钱档**（`{"tier":"saver","max_minutes":30,"max_parallel":4}`）：**限时 30 分钟**，从这个包里第一次用竞技场算起：开第一局、第一次报进度或第一次查 `budget`，哪个先到算哪个（只看 `--help`、`rules` 不算）。到点以后竞技场拒绝开新局（退出码 3，提示“省钱档限时 30 分钟……不能再开新局”），这就是交卷的时刻；到点前已经开始的那一局会跑完。不管怎么开的局都受限：训练工具的各项任务、自己直接调 `tank_arena`、自己写的脚本。局数不限，但每一局照样记账。**最多同时跑 4 局**（`train_4399.py` 默认 `--jobs 4`，6～8 人大局自动收敛至 2 并发防挤占），多开的会排队等待空槽。不准开子代理。若仍有明显短板（如不同道具或多人队形胜率偏低）且剩余时间充裕（例如还剩 10 分钟以上），请继续针对弱项迭代，不要过早冻结交卷。
+- **省钱档**（`{"tier":"saver","max_minutes":30,"max_parallel":4}`）：**限时 30 分钟**，从这个包里第一次用竞技场算起：开第一局、第一次报进度或第一次查 `budget`，哪个先到算哪个（只看 `--help`、`rules` 不算）。到点以后竞技场拒绝开新局（退出码 3，提示“省钱档限时 30 分钟……不能再开新局”），这就是交卷的时刻；到点前已经开始的那一局会跑完。不管怎么开的局都受限：训练工具的各项任务、自己直接调 `tank_arena`、自己写的脚本。局数不限，但每一局照样记账。**最多同时跑 4 局**（`train_4399.py` 默认 `--jobs 4`，6～8 人大局自动收敛至 2 并发防挤占），多开的会排队等待空槽。不准开子代理。**收敛与交付建议（软约束）**：30 分钟是完整研发预算，只要剩余时间仍 > 10 分钟且存在明显失分项（例如对 Laika 任一子模式胜率 < 85%、或不同道具/多人队形仍有明显短板），请优先用 `tank_arena replay` 拆解败局录像继续针对性迭代，不要过早冻结交卷；仅当你通过多轮针对性迭代确认收益封顶（如连续 2 轮大改无净提升）或临近时限时，再封版交付。
 - **自由档**（`{"tier":"free"}`）：时间、局数、并行都不限。账本照样记下每一局，进度照样要报。
 
 `tank_arena budget` 看已用多久、还剩多久、跑了多少局（加 `--json` 给程序读：`used_ms`、`remaining_ms`、`max_minutes`、`used_games` 等）。账本在包根的 `ledger/`：`clock.json` 开始计时的时刻，`games.jsonl` 每局的开始和结束（命令里的种子、模式、席位、队伍、比分、超时、最慢一拍），`progress.jsonl` 进度报告，`evals.jsonl` 训练工具跑完的任务。不要改动或删除它们；删掉 `clock.json` 也不会重新计时（按账本里最早的记录算）。

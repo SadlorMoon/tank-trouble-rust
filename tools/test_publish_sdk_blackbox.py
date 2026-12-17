@@ -15,9 +15,12 @@ class BlackboxPackageTests(unittest.TestCase):
         self.root = Path(self.tmp.name, "source")
         self.out = Path(self.tmp.name, "output")
         for name in (
-            "target/release/tank_arena.exe", "sdk/sim.wasm", "sdk/sim_client.py", "sdk/sim_client.js",
-            "docs/BOT_SDK_4399_指南.md", "mods/_templates/bot_template/bot.py",
-            "crates/tank_arena/examples/starter_rust_bot.rs",
+            "target/release/tank_arena.exe",
+            "sdk/tank_sim.dll", "sdk/libtank_sim.so", "sdk/tank_sim.h",
+            "sdk/sim.wasm", "sdk/sim_client.py", "sdk/sim_client.js", "sdk/sim_client.rs",
+            "sdk/sim_client.go", "sdk/sim_client.lua", "sdk/json.lua",
+            "sdk/cpp/json.hpp",
+            "docs/BOT_SDK_4399_指南.md",
             *(f"tools/benchmarks/{n}" for n in (
                 "train_4399.py", "_common.py", "weapon_drills.py", "eval_4399_bot.py", "cricket_tournament.py",
             )),
@@ -59,10 +62,20 @@ class BlackboxPackageTests(unittest.TestCase):
         sdk.publish(self.root, self.out)
         self.assertEqual({p.relative_to(self.out).as_posix() for p in self.out.rglob("*")
                           if p.is_file()}, sdk.PAYLOAD | {"SHA256SUMS"})
-        self.assertEqual(len((self.out / "SHA256SUMS").read_text().splitlines()), 21)
+        self.assertEqual(len((self.out / "SHA256SUMS").read_text().splitlines()), 37)
         self.assertIn("tools/train_4399.py", sdk.PAYLOAD)
+        self.assertIn("sdk/tank_sim.dll", sdk.PAYLOAD)
+        self.assertIn("sdk/tank_sim.h", sdk.PAYLOAD)
+        self.assertIn("sdk/sim_client.rs", sdk.PAYLOAD)
+        self.assertIn("sdk/sim_client.go", sdk.PAYLOAD)
+        self.assertIn("sdk/sim_client.lua", sdk.PAYLOAD)
+        self.assertIn("sdk/json.lua", sdk.PAYLOAD)
         self.assertIn("templates/node/starter_bot.js", sdk.PAYLOAD)
         self.assertIn("templates/python/bot.json", sdk.PAYLOAD)
+        self.assertIn("templates/cpp/include/json.hpp", sdk.PAYLOAD)
+        self.assertIn("templates/rust/src/sim_client.rs", sdk.PAYLOAD)
+        self.assertIn("templates/go/main.go", sdk.PAYLOAD)
+        self.assertIn("templates/luajit/starter_bot.lua", sdk.PAYLOAD)
         sdk.verify(self.out)
         (self.out / "sdk/sim.wasm").write_bytes(b"corrupt")
         with self.assertRaisesRegex(ValueError, "SHA256SUMS"):

@@ -76,7 +76,7 @@ py -3 tools/e2e_smoke.py
 Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
 cmd /c tools\build_wasm.cmd        # Linux / macOS：tools/build_wasm.sh
 
-# 导出干净的 21 文件白名单黑盒 Bot SDK 包（目标需为空目录）
+# 导出干净的 37 文件白名单黑盒 Bot SDK 包（目标需为空目录）
 # 发布必须单独构建 Laika-only，不能复用含策略的默认 release 目录
 $env:CARGO_TARGET_DIR = Join-Path $env:TEMP ("tank-sdk-" + [guid]::NewGuid())
 py -3 tools/publish_sdk_blackbox.py --build --platform windows --out .\logs\sdk_blackbox_dist

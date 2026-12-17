@@ -27,6 +27,8 @@ const MAX_SAVE_SLOTS: usize = 16;
 const MAX_STEP_N: u32 = 250;
 /// Upper bound on the plans one `sim_probe` call may try.
 const MAX_PROBE_PLANS: usize = 256;
+/// Upper bound on polyline vertices returned by `sim_trace_bullet*` (guards corner-bounce JSON bloat).
+const MAX_TRACE_POINTS: usize = 64;
 
 struct SimEngine {
     world: Option<SimWorld>,
@@ -640,11 +642,24 @@ struct SimStateOut {
 struct BulletTraceOut {
     ok: bool,
     points: Vec<[f64; 2]>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    points_truncated: bool,
     bounces: u32,
     ticks: u32,
     hit_tank: Option<TankId>,
     hit_shield: bool,
     expired: bool,
+}
+
+#[derive(Serialize)]
+struct BulletTraceHitOut {
+    ok: bool,
+    bounces: u32,
+    ticks: u32,
+    hit_tank: Option<TankId>,
+    hit_shield: bool,
+    expired: bool,
+    end: Option<[f64; 2]>,
 }
 
 fn projectile_kind_str(kind: ProjectileKind) -> &'static str {
@@ -1076,15 +1091,142 @@ pub extern "C" fn sim_trace_bullet_aged(
     })
 }
 
-fn write_trace(s: &mut SimEngine, trace: tank_core::sim::BulletTraceResult) -> u32 {
+/// Lightweight variant of `sim_trace_bullet`: omits the `points` polyline array and returns
+/// only scalar hit/bounce/tick fields plus `end: [x, y]`, ideal for fast multi-angle sweeps.
+#[no_mangle]
+pub extern "C" fn sim_trace_bullet_hit(
+    x: f64,
+    y: f64,
+    vx: f64,
+    vy: f64,
+    owner: i32,
+    max_ticks: u32,
+) -> u32 {
+    with_sim(|s| {
+        let Some(world) = s.world.as_ref() else {
+            return s.write_error("no observation loaded");
+        };
+        let owner_opt = (owner >= 0).then_some(owner as TankId);
+        let trace = world.trace_bullet(x, y, vx, vy, owner_opt, max_ticks);
+        write_trace_hit(s, trace)
+    })
+}
+
+/// Lightweight variant of `sim_trace_bullet_aged`: omits `points` for fast bullet-threat sweeps.
+#[no_mangle]
+pub extern "C" fn sim_trace_bullet_aged_hit(
+    x: f64,
+    y: f64,
+    vx: f64,
+    vy: f64,
+    owner: i32,
+    max_ticks: u32,
+    ticks_left: u32,
+) -> u32 {
+    with_sim(|s| {
+        let Some(world) = s.world.as_ref() else {
+            return s.write_error("no observation loaded");
+        };
+        let owner_opt = (owner >= 0).then_some(owner as TankId);
+        let trace = world.trace_bullet_aged(x, y, vx, vy, owner_opt, max_ticks, ticks_left);
+        write_trace_hit(s, trace)
+    })
+}
+
+#[derive(Deserialize)]
+struct TraceBulletReq {
+    x: f64,
+    y: f64,
+    vx: f64,
+    vy: f64,
+    #[serde(default = "default_neg_one")]
+    owner: i32,
+    #[serde(default = "default_trace_max_ticks")]
+    max_ticks: u32,
+    #[serde(default = "default_trace_ticks_left")]
+    ticks_left: u32,
+    #[serde(default)]
+    hit_only: bool,
+}
+
+fn default_neg_one() -> i32 {
+    -1
+}
+
+fn default_trace_max_ticks() -> u32 {
+    120
+}
+
+fn default_trace_ticks_left() -> u32 {
+    BULLET_LIFETIME
+}
+
+/// Pointer-only JSON entry point for bullet tracing (identical physics to `sim_trace_bullet*`).
+/// Avoids floating-point register ABI differences in FFI callers such as pure-Go `syscall.LazyDLL`.
+#[no_mangle]
+pub unsafe extern "C" fn sim_trace_bullet_json(ptr: *const u8, len: usize) -> u32 {
+    let raw = read_slice(ptr, len);
+    with_sim(|s| {
+        let Some(world) = s.world.as_ref() else {
+            return s.write_error("no observation loaded");
+        };
+        let req: TraceBulletReq = match serde_json::from_slice(raw) {
+            Ok(v) => v,
+            Err(e) => return s.write_error(&format!("invalid trace request json: {e}")),
+        };
+        let owner_opt = (req.owner >= 0).then_some(req.owner as TankId);
+        let trace = if req.ticks_left == BULLET_LIFETIME {
+            world.trace_bullet(req.x, req.y, req.vx, req.vy, owner_opt, req.max_ticks)
+        } else {
+            world.trace_bullet_aged(
+                req.x,
+                req.y,
+                req.vx,
+                req.vy,
+                owner_opt,
+                req.max_ticks,
+                req.ticks_left,
+            )
+        };
+        if req.hit_only {
+            write_trace_hit(s, trace)
+        } else {
+            write_trace(s, trace)
+        }
+    })
+}
+
+fn write_trace(s: &mut SimEngine, mut trace: tank_core::sim::BulletTraceResult) -> u32 {
+    let points_truncated = trace.points.len() > MAX_TRACE_POINTS;
+    if points_truncated {
+        let last = *trace.points.last().unwrap();
+        trace.points.truncate(MAX_TRACE_POINTS - 1);
+        trace.points.push(last);
+    }
     let out = BulletTraceOut {
         ok: true,
         points: trace.points,
+        points_truncated,
         bounces: trace.bounces,
         ticks: trace.ticks,
         hit_tank: trace.hit_tank,
         hit_shield: trace.hit_shield,
         expired: trace.expired,
+    };
+    let bytes = serde_json::to_vec(&out).unwrap_or_default();
+    s.write_out(&bytes)
+}
+
+fn write_trace_hit(s: &mut SimEngine, trace: tank_core::sim::BulletTraceResult) -> u32 {
+    let end = trace.points.last().copied();
+    let out = BulletTraceHitOut {
+        ok: true,
+        bounces: trace.bounces,
+        ticks: trace.ticks,
+        hit_tank: trace.hit_tank,
+        hit_shield: trace.hit_shield,
+        expired: trace.expired,
+        end,
     };
     let bytes = serde_json::to_vec(&out).unwrap_or_default();
     s.write_out(&bytes)
@@ -1262,6 +1404,36 @@ mod tests {
         let tr = read_out_json();
         assert_eq!(tr["ok"], true);
         assert_eq!(tr["hit_tank"], 1);
+        assert!(tr.get("points_truncated").is_none());
+
+        // Lightweight scalar trace matches full trace without returning `points`.
+        assert!(sim_trace_bullet_hit(0.5 * s + 0.28 * s, 0.5 * s, spd, 0.0, 0, 60) > 0);
+        let tr_hit = read_out_json();
+        assert_eq!(tr_hit["ok"], true);
+        assert_eq!(tr_hit["hit_tank"], tr["hit_tank"]);
+        assert_eq!(tr_hit["bounces"], tr["bounces"]);
+        assert_eq!(tr_hit["ticks"], tr["ticks"]);
+        assert!(tr_hit.get("points").is_none());
+        assert!(tr_hit["end"].is_array());
+
+        assert!(sim_trace_bullet_aged_hit(0.5 * s + 0.28 * s, 0.5 * s, spd, 0.0, 0, 60, 100) > 0);
+        let tr_aged_hit = read_out_json();
+        assert_eq!(tr_aged_hit["hit_tank"], 1);
+        assert!(tr_aged_hit.get("points").is_none());
+
+        // Pointer-only JSON trace entry point matches scalar/full results identically.
+        let req = serde_json::json!({
+            "x": 0.5 * s + 0.28 * s,
+            "y": 0.5 * s,
+            "vx": spd,
+            "vy": 0.0,
+            "owner": 0,
+            "max_ticks": 60,
+            "hit_only": true
+        })
+        .to_string();
+        assert!(unsafe { sim_trace_bullet_json(req.as_ptr(), req.len()) } > 0);
+        assert_eq!(read_out_json(), tr_hit);
 
         // sim_probe: tank 1 fires down the corridor at tank 0 in plan A and holds fire in plan B.
         const T: usize = 40;
