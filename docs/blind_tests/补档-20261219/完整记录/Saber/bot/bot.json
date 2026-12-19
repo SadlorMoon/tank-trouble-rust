@@ -1,0 +1,10 @@
+{
+  "name": "Saber",
+  "author": "autonomous",
+  "version": "1.0",
+  "color": "#E4572E",
+  "command": [
+    "python",
+    "bot.py"
+  ]
+}

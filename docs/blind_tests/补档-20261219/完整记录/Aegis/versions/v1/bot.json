@@ -1,0 +1,10 @@
+{
+  "name": "Aegis",
+  "author": "Independent",
+  "version": "1.0",
+  "color": "#33CC99",
+  "command": [
+    "python",
+    "bot.py"
+  ]
+}

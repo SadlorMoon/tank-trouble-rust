@@ -1,0 +1,10 @@
+{
+  "name": "折光",
+  "author": "GPT-6.2 Astra",
+  "version": "7",
+  "color": "#31c7b6",
+  "command": [
+    "node",
+    "bot.js"
+  ]
+}

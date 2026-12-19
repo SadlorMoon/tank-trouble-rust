@@ -1,0 +1,10 @@
+{
+  "name": "折影",
+  "author": "gpt-6.2-sol",
+  "version": "v8",
+  "color": "#337C83",
+  "command": [
+    "node",
+    "bot.js"
+  ]
+}

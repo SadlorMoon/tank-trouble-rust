@@ -1,0 +1,10 @@
+{
+  "name": "梯间回声",
+  "author": "gpt-6.1-terra max",
+  "version": "v2",
+  "color": "#4F91C4",
+  "command": [
+    "python",
+    "bot.py"
+  ]
+}

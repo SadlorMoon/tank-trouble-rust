@@ -1,0 +1,10 @@
+{
+  "name": "BulletThink",
+  "author": "USR",
+  "version": "1.1",
+  "color": "#3B82F6",
+  "command": [
+    "python",
+    "bot.py"
+  ]
+}

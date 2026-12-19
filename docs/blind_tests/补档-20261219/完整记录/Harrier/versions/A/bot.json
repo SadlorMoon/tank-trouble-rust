@@ -1,0 +1,10 @@
+{
+  "name": "Harrier",
+  "author": "USR",
+  "version": "0.1",
+  "color": "#4C769C",
+  "command": [
+    "node",
+    "bot.js"
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "name": "折光 · Prism",
+  "author": "OpenAI",
+  "version": "7",
+  "color": "#12BFA0",
+  "command": [
+    "./bot.exe"
+  ]
+}

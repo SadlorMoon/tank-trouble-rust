@@ -1,0 +1,8 @@
+{
+  "name": "ApexTank-Python",
+  "version": "交付版",
+  "command": [
+    "python",
+    "bot.py"
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "name": "GPT-6.2-Sol",
+  "version": "v4",
+  "command": [
+    "node",
+    "bot.js"
+  ]
+}

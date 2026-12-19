@@ -1,0 +1,10 @@
+{
+  "name": "ChampionBot",
+  "author": "AutonomousAI",
+  "version": "1.0",
+  "color": "#E63946",
+  "command": [
+    "python",
+    "bot.py"
+  ]
+}

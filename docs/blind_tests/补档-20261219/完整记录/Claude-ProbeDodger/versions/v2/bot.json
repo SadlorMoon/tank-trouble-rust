@@ -1,0 +1,10 @@
+{
+  "name": "ProbeDodger",
+  "author": "Claude",
+  "version": "1.0",
+  "color": "#C04040",
+  "command": [
+    "python",
+    "bot.py"
+  ]
+}

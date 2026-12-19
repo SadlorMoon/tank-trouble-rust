@@ -1,0 +1,9 @@
+{
+  "name": "ApexTank",
+  "author": "Gemini",
+  "version": "3.0",
+  "color": "#2E86DE",
+  "command": [
+    "./bot.exe"
+  ]
+}

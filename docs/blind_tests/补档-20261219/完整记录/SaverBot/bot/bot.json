@@ -1,0 +1,10 @@
+{
+  "name": "SaverBot",
+  "author": "agent",
+  "version": "1.0",
+  "color": "#2E7D32",
+  "command": [
+    "python",
+    "bot.py"
+  ]
+}

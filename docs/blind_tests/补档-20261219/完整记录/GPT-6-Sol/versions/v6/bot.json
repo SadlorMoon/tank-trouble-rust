@@ -1,0 +1,10 @@
+{
+  "name": "SolMaze",
+  "author": "OpenAI",
+  "version": "0.1",
+  "color": "#477AA9",
+  "command": [
+    "python",
+    "bot.py"
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "name": "Sparrow",
+  "author": "QwenWork",
+  "version": "0.1",
+  "color": "#4C769C",
+  "command": [
+    "python",
+    "bot.py"
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "name": "Luna Tactical",
+  "author": "USR",
+  "version": "v2",
+  "color": "#59a6ff",
+  "command": [
+    "python",
+    "bot.py"
+  ]
+}

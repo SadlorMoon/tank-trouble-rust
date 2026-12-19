@@ -1,0 +1,10 @@
+{
+  "name": "HeliumTank",
+  "author": "Gemini-Helium",
+  "version": "1.0",
+  "color": "#2E86AB",
+  "command": [
+    "python",
+    "bot.py"
+  ]
+}

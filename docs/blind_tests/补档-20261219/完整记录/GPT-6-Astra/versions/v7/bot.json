@@ -1,0 +1,10 @@
+{
+  "name": "镜线",
+  "author": "GPT-6 Astra",
+  "version": "v7",
+  "color": "#3972AD",
+  "command": [
+    "node",
+    "bot.js"
+  ]
+}

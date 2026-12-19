@@ -1,0 +1,9 @@
+{
+  "name": "ApexTank",
+  "author": "SoloDev",
+  "version": "1.0",
+  "color": "#1E88E5",
+  "command": [
+    "./bot.exe"
+  ]
+}

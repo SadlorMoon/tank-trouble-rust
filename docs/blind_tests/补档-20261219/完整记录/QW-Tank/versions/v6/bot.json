@@ -1,0 +1,9 @@
+{
+  "name": "QW-Tank",
+  "author": "QwenWork",
+  "version": "1.0",
+  "color": "#4C769C",
+  "command": [
+    "./bot.exe"
+  ]
+}

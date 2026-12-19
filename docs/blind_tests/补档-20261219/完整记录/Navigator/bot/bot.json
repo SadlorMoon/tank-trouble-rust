@@ -1,0 +1,8 @@
+{
+  "name": "Navigator",
+  "version": "交付版",
+  "command": [
+    "python",
+    "bot.py"
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "name": "Luna v3",
+  "author": "OpenAI",
+  "version": "v3",
+  "color": "#BA7742",
+  "command": [
+    "python",
+    "bot.py"
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "name": "BFS",
+  "version": "v6",
+  "command": [
+    "python",
+    "bot.py"
+  ]
+}

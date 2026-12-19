@@ -1,0 +1,10 @@
+{
+  "name": "折角",
+  "author": "gpt-6.1-sol",
+  "version": "v3",
+  "color": "#4299B8",
+  "command": [
+    "node",
+    "bot.js"
+  ]
+}
