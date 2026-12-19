@@ -591,6 +591,23 @@ def span(seconds):
     return f"{h} 小时 {m:02d} 分" if h else f"{m} 分 {sec:02d} 秒"
 
 
+def check_submission(status, track):
+    """Use the arena's package clock, including for a resumed final evaluation."""
+    if track != "saver":
+        return
+    if not status or status.get("tier") != "saver":
+        raise ValueError("无法核实省钱档计时，请先检查竞技场 budget --json")
+    if status.get("max_minutes") != 30:
+        return  # legacy game-count packages
+    used = status.get("used_ms")
+    if type(used) is not int or used < 0:
+        raise ValueError("无法核实省钱档已用时间")
+    wait = 28 * 60_000 - used
+    if wait > 0:
+        raise ValueError(f"省钱档满 28 分钟才能封版交卷，还需 {span((wait+999)//1000)}。"
+                         "请继续复盘、改进和实测，可用 full 保存候选，禁止空等。")
+
+
 def time_up(status):
     return bool(status) and status.get("remaining_ms") == 0
 
@@ -914,6 +931,8 @@ def execute(directory, state, binary, jobs=1):
 def totals(directory, state):
     result = {"training_id": state["training_id"], "track": state["track"], "full_count": state["full_count"],
               "active": state["active"], "best": state["best"], "jobs": []}
+    if "best_used_ms" in state:
+        result["best_used_ms"] = state["best_used_ms"]
     for job in state["jobs"]:
         notes = directory / job["id"] / "notes.json"
         record = {k: v for k, v in job.items() if k not in ("cases", "versions")}
@@ -961,10 +980,15 @@ def main(argv=None):
                 raise ValueError("--lineup、--chat、--seeds 只用于 teams")
             if args.seeds is not None and not 1 <= args.seeds <= 100:
                 raise ValueError("--seeds 取 1～100")
+            if args.task == "best":
+                submission = package_budget(binary)
+                check_submission(submission, state["track"])
+                if not args.resume and submission and submission.get("max_minutes") == 30:
+                    state["best_used_ms"] = submission["used_ms"]
             if args.task == "report":
                 ok = state["active"] is None
             elif (args.task == "best" and not args.resume and args.version and not (args.source or args.cmd)
-                  and time_up(package_budget(binary))):
+                  and time_up(submission)):
                 # After the time is up the pick is still recorded, without games.
                 if args.version not in state["versions"]:
                     raise ValueError("请用 --version 明确选择已冻结的 v0/v1/…")

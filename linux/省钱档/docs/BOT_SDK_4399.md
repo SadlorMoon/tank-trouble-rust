@@ -452,10 +452,10 @@ console.log(sim.step([1, 0]).tanks[0].y);
 
 包根的 `budget.json` 写着这个包是哪一档，竞技场每开一局都看它，训练工具也从这里读，不用自己传：
 
-- **省钱档**（`{"tier":"saver","max_minutes":30,"max_parallel":4}`）：**限时 30 分钟**，从这个包里第一次用竞技场算起：开第一局、第一次报进度或第一次查 `budget`，哪个先到算哪个（只看 `--help`、`rules` 不算）。到点以后竞技场拒绝开新局（退出码 3，提示“省钱档限时 30 分钟……不能再开新局”），这就是交卷的时刻；到点前已经开始的那一局会跑完（多局命令 `--rounds N` 到点后也会在当前回合结束时停止，不再开启后续回合）。不管怎么开的局都受限：训练工具的各项任务、自己直接调 `tank_arena`、自己写的脚本。局数不限，但每一局照样记账。**最多同时跑 4 局**（`train_4399.py` 默认 `--jobs 4`，6～8 人大局自动收敛至 2 并发防挤占），多开的会排队等待空槽。不准开子代理。**收敛与交付建议**：30 分钟是完整研发预算，剩余时间仍 > 10 分钟且仍有明显失分项（含不同道具、组队或多人混战短板）时，请优先用 `tank_arena replay` 拆解败局录像继续针对性迭代，勿过早封版；确认收益已封顶或临近时限时再封版交付。
+- **省钱档**（`{"tier":"saver","max_minutes":30,"max_parallel":4}`）：**限时 30 分钟**，从这个包里第一次用竞技场算起：开第一局、第一次报进度或第一次查 `budget`，哪个先到算哪个（只看 `--help`、`rules` 不算）。到点以后竞技场拒绝开新局（退出码 3，提示“省钱档限时 30 分钟……不能再开新局”），到点前已经开始的那一局会跑完（多局命令 `--rounds N` 到点后也会在当前回合结束时停止，不再开启后续回合）。不管怎么开的局都受限：训练工具的各项任务、自己直接调 `tank_arena`、自己写的脚本。局数不限，但每一局照样记账。**最多同时跑 4 局**（`train_4399.py` 默认 `--jobs 4`，6～8 人大局自动收敛至 2 并发防挤占），多开的会排队等待空槽。不准开子代理。**交卷限制**：开表后未满 28 分钟禁止交卷、提前结束或空等。持续复盘败局、改进策略并实测，记录每次尝试和结果，允许回退无收益的改动。期间可用 `full` 冻结候选。满 28 分钟后才可用 `best --version` 封版、报 `progress 100` 和提交成果。30 分钟后停止开新局，仍可从已冻结版本中选择最佳版本。
 - **自由档**（`{"tier":"free"}`）：时间、局数、并行都不限。账本照样记下每一局，进度照样要报。
 
-`tank_arena budget` 看已用多久、还剩多久、跑了多少局（加 `--json` 给程序读：`used_ms`、`remaining_ms`、`max_minutes`、`used_games` 等）。账本在包根的 `ledger/`：`clock.json` 开始计时的时刻，`games.jsonl` 每局的开始和结束（命令里的种子、模式、席位、队伍、比分、超时、最慢一拍），`progress.jsonl` 进度报告，`evals.jsonl` 训练工具跑完的任务。不要改动或删除它们；删掉 `clock.json` 也不会重新计时（按账本里最早的记录算）。
+`tank_arena budget` 看已用多久、还剩多久、跑了多少局（加 `--json` 给程序读：`used_ms`、`remaining_ms`、`submission_wait_ms`（距离允许交卷的毫秒数，0 表示可交卷）、`max_minutes`、`used_games` 等）。账本在包根的 `ledger/`：`clock.json` 开始计时的时刻，`games.jsonl` 每局的开始和结束（命令里的种子、模式、席位、队伍、比分、超时、最慢一拍），`progress.jsonl` 进度报告，`evals.jsonl` 训练工具跑完的任务。不要改动或删除它们；删掉 `clock.json` 也不会重新计时（按账本里最早的记录算）。
 
 ### 报进度
 
@@ -475,6 +475,7 @@ console.log(sim.step([1, 0]).tanks[0].y);
 python3 tools/train_4399.py check --run runs/demo --source mybot --cmd "python3 bot.py"
 python3 tools/train_4399.py full --run runs/demo --source mybot --cmd "python3 bot.py"
 python3 tools/train_4399.py debug --run runs/demo --source mybot --cmd "python3 bot.py" --mode brawl --seed 23
+# 省钱档须满 28 分钟。训练账本 training.json 和 totals.json 中的 best_used_ms 记录封版时已用毫秒数。
 python3 tools/train_4399.py best --run runs/demo --version v1
 python3 tools/train_4399.py coverage --run runs/demo --version v1
 python3 tools/train_4399.py teams --run runs/demo --version v1 --lineup "me,me,me|laika,laika,laika"
