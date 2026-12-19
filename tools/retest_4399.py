@@ -4,7 +4,7 @@
 只给用户用，不进 SDK 包。一次只跑一局；跑的时候电脑上别开别的程序，不然会挤出超时。
 
 用法（在仓库根运行，先 cargo build --release -p tank_arena）：
-  python tools/retest_4399.py --bot docs/blind_tests/第4次/bot
+  python tools/retest_4399.py --bot docs/blind_tests/第4次/完整记录/gpt-6.2-sol__ultra__Codex-CLI__越墙-v4__Node/bot
   python tools/retest_4399.py --bot 某个文件夹 --cmd "python bot.py" --name 小明
   python tools/retest_4399.py --bot 某个文件夹 --scale 0.2          # 每项只跑约五分之一，先试一下
   python tools/retest_4399.py --bot 某个文件夹 --only classic,teams  # 只跑其中几项
@@ -47,10 +47,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "benchmarks"))
 from _common import classify_round, configure_utf8_stdio, repo_root, resolve_arena_cmd  # noqa: E402
 
 PAST_BOTS = [
-    ("第2次", "docs/blind_tests/第2次", "node bot.js"),
-    ("第4次 Codex", "docs/blind_tests/第4次/bot", None),
-    ("第4次 DSH", "docs/blind_tests/第4次/DSH/bot", None),
-    ("第4次 Ember", "docs/blind_tests/第4次/Ember/bot", None),
+    ("第2次", "docs/blind_tests/第2次/完整记录/gpt-6.2-sol__ultra__Codex-CLI__R02__Node", "node bot.js"),
+    ("第4次 Codex", "docs/blind_tests/第4次/完整记录/gpt-6.2-sol__ultra__Codex-CLI__越墙-v4__Node/bot", None),
+    ("第4次 DSH", "docs/blind_tests/第4次/完整记录/DeepSeek-V4.1-Flash-1214__max__DSH__Tide-v1__Node/bot", None),
+    ("第4次 Ember", "docs/blind_tests/第4次/完整记录/muse-ember-1.1-free__max__OpenCode__EmberTank-v3__Python/bot", None),
 ]
 FORMATIONS = [
     ("2v2", "me,me|laika,laika"),

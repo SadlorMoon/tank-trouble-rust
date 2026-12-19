@@ -4,7 +4,7 @@
 
 | 模型目录 | CLI / 模型 / 思考强度 | Bot 名 · 最佳版 | 启动命令 | 用时 | 账本局数 | 完整评测 | 归档文件 |
 |---|---|---|---|---:|---:|---:|---|
-| `DSH` | DSH · deepseek-flash / max | IronTortoise · `v10` | `node bot.js` | 21 分 22 秒 | 1143 | 10 | [完整对话](DSH/完整对话.md) · [训练经过](DSH/训练经过.md) · [进度记录](DSH/进度记录.md) · [源码](DSH/bot/) · [会话包](DSH/conversation.zip)（191 KB） |
+| [`DSH`](deepseek-flash__max__DSH__IronTortoise-v10__Node/) | DSH · deepseek-flash / max | IronTortoise · `v10` | `node bot.js` | 21 分 22 秒 | 1143 | 10 | [完整对话](deepseek-flash__max__DSH__IronTortoise-v10__Node/完整对话.md) · [训练经过](deepseek-flash__max__DSH__IronTortoise-v10__Node/训练经过.md) · [进度记录](deepseek-flash__max__DSH__IronTortoise-v10__Node/进度记录.md) · [源码](deepseek-flash__max__DSH__IronTortoise-v10__Node/bot/) · [会话包](deepseek-flash__max__DSH__IronTortoise-v10__Node/conversation.zip)（191 KB） |
 
 ## 公开副本与脱敏说明
 

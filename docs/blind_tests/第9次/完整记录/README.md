@@ -4,7 +4,7 @@
 
 | 模型目录 | CLI / 模型 / 思考强度 | Bot 名 · 最佳版 | 启动命令 | 用时 | 账本局数 | 完整评测 | 归档文件 |
 |---|---|---|---|---:|---:|---:|---|
-| `Ember` | OpenCode · muse-ember-1.1-free / max | EmberOne · `v6` | `node bot.js` | 10 分 31 秒 | 604 | 6 | [完整对话](Ember/完整对话.md) · [训练经过](Ember/训练经过.md) · [进度记录](Ember/进度记录.md) · [源码](Ember/bot/) · [会话包](Ember/conversation.zip)（162 KB） |
+| [`Ember`](muse-ember-1.1-free__max__OpenCode__EmberOne-v6__Node/) | OpenCode · muse-ember-1.1-free / max | EmberOne · `v6` | `node bot.js` | 10 分 31 秒 | 604 | 6 | [完整对话](muse-ember-1.1-free__max__OpenCode__EmberOne-v6__Node/完整对话.md) · [训练经过](muse-ember-1.1-free__max__OpenCode__EmberOne-v6__Node/训练经过.md) · [进度记录](muse-ember-1.1-free__max__OpenCode__EmberOne-v6__Node/进度记录.md) · [源码](muse-ember-1.1-free__max__OpenCode__EmberOne-v6__Node/bot/) · [会话包](muse-ember-1.1-free__max__OpenCode__EmberOne-v6__Node/conversation.zip)（162 KB） |
 
 ## 公开副本与脱敏说明
 

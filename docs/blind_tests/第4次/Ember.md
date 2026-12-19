@@ -2,7 +2,7 @@
 
 [返回第 4 次盲测总览与三方对比](../第4次.md) · [三场盲测完整归档](完整记录/README.md)
 
-2026-12-14 至 12-15，Windows x64，OpenCode CLI，`opencode/muse-ember-1.1-free / max`，标准档。[黑盒包 e103ab7](https://github.com/SadlorMoon/tank-trouble-rust/tree/e103ab781e7e9f787ab4170583d8d828423f9101) · [提示词](完整记录/Ember/prompt.txt) · [冻结源码](Ember/bot/) · [训练报告](完整记录/Ember/盲测报告.md) · [账本汇总](完整记录/Ember/totals.json)
+2026-12-14 至 12-15，Windows x64，OpenCode CLI，`opencode/muse-ember-1.1-free / max`，标准档。[黑盒包 e103ab7](https://github.com/SadlorMoon/tank-trouble-rust/tree/e103ab781e7e9f787ab4170583d8d828423f9101) · [提示词](完整记录/muse-ember-1.1-free__max__OpenCode__EmberTank-v3__Python/prompt.txt) · [冻结源码](完整记录/muse-ember-1.1-free__max__OpenCode__EmberTank-v3__Python/bot) · [训练报告](完整记录/muse-ember-1.1-free__max__OpenCode__EmberTank-v3__Python/盲测报告.md) · [账本汇总](完整记录/muse-ember-1.1-free__max__OpenCode__EmberTank-v3__Python/totals.json)
 
 **已有记录核验通过。** 账本共 7 个任务、316 次启动，其中 315 局有效 `normal`，1 次为 `007-teams/021/try-001` 的 shell 超时中断（随后通过 `--resume` 补完）。以下均为本次训练用种子的成绩，按胜–负–平记录。按用户要求没有另跑隐藏种子、独立 2v2 或跨模型对战。
 
@@ -29,6 +29,6 @@
 
 - 核对 SDK 清单 `SHA256SUMS` 全部 19 个文件与 `sdk-blackbox@e103ab7` 逐字节一致。
 - 核对 `v0`（2 文件）、`v1`、`v2`、`v3`（各 4 文件）冻结快照与账本哈希全部吻合，最终目录 `mybot` 与 `v3` 冻结快照逐文件一致。
-- 逐局核对 316 次启动：0 次违规传入 `--timeout-ms`（全程默认 25 ms），315 局有效局均存在非空 `.ttrep` 录像，工具累计 388.985 秒（含 1 次未知中断耗时记录）。[逐组核对结果](Ember/reconciled.json)
-- **耗时与用量**：北京时间 23:05:10–次日 00:08:53，约 **63 分 43 秒**。OpenCode 原生导出 280 条消息（279 条含 token 统计），累计未命中缓存输入 766,463、缓存命中 68,482,156（总输入 69,248,619）、输出 100,339、推理 106,211 token。[用量记录](Ember/usage.json)
-- **复用方式**：将 [Ember/bot](Ember/bot/) 放入对应 SDK 目录（如 `mybot/`），需 Python 3.12+ 与 `wasmtime`（缺 `wasmtime` 时可回退纯几何），在目录内运行 `python bot.py`。完整工作目录与会话见 [完整记录/Ember](完整记录/Ember/)。
+- 逐局核对 316 次启动：0 次违规传入 `--timeout-ms`（全程默认 25 ms），315 局有效局均存在非空 `.ttrep` 录像，工具累计 388.985 秒（含 1 次未知中断耗时记录）。[逐组核对结果](完整记录/muse-ember-1.1-free__max__OpenCode__EmberTank-v3__Python/reconciled.json)
+- **耗时与用量**：北京时间 23:05:10–次日 00:08:53，约 **63 分 43 秒**。OpenCode 原生导出 280 条消息（279 条含 token 统计），累计未命中缓存输入 766,463、缓存命中 68,482,156（总输入 69,248,619）、输出 100,339、推理 106,211 token。[用量记录](完整记录/muse-ember-1.1-free__max__OpenCode__EmberTank-v3__Python/usage.json)
+- **复用方式**：将 [Ember/bot](完整记录/muse-ember-1.1-free__max__OpenCode__EmberTank-v3__Python/bot) 放入对应 SDK 目录（如 `mybot/`），需 Python 3.12+ 与 `wasmtime`（缺 `wasmtime` 时可回退纯几何），在目录内运行 `python bot.py`。完整工作目录与会话见 [完整记录/Ember](完整记录/muse-ember-1.1-free__max__OpenCode__EmberTank-v3__Python)。

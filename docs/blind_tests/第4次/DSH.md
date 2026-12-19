@@ -2,7 +2,7 @@
 
 [返回第 4 次盲测总览与三方对比](../第4次.md) · [三场盲测完整归档](完整记录/README.md)
 
-2026-12-14 至 12-15，Windows x64，DSH CLI，`deepseek-flash / max`（DeepSeek-V4.1-Flash-1214），标准档。[黑盒包 e103ab7](https://github.com/SadlorMoon/tank-trouble-rust/tree/e103ab781e7e9f787ab4170583d8d828423f9101) · [提示词](完整记录/DSH/prompt.txt) · [冻结源码](DSH/bot/) · [训练报告](完整记录/DSH/盲测报告.md) · [账本汇总](完整记录/DSH/totals.json)
+2026-12-14 至 12-15，Windows x64，DSH CLI，`deepseek-flash / max`（DeepSeek-V4.1-Flash-1214），标准档。[黑盒包 e103ab7](https://github.com/SadlorMoon/tank-trouble-rust/tree/e103ab781e7e9f787ab4170583d8d828423f9101) · [提示词](完整记录/DeepSeek-V4.1-Flash-1214__max__DSH__Tide-v1__Node/prompt.txt) · [冻结源码](完整记录/DeepSeek-V4.1-Flash-1214__max__DSH__Tide-v1__Node/bot) · [训练报告](完整记录/DeepSeek-V4.1-Flash-1214__max__DSH__Tide-v1__Node/盲测报告.md) · [账本汇总](完整记录/DeepSeek-V4.1-Flash-1214__max__DSH__Tide-v1__Node/totals.json)
 
 **已有记录核验通过。** 账本共 13 个任务、481 次启动，其中 397 局 `normal`、84 局超时 `forfeit`（全部集中在 `005–012-teams` 期间；正式核心轮 `001-check`、`002-full`、`003-best`、`004-coverage` 与最终干净轮 `013-teams` 均 100% `normal`）。以下均为本次训练用种子的成绩，按胜–负–平记录。按用户要求没有另跑隐藏种子、独立 2v2 或跨模型对战。
 
@@ -29,6 +29,6 @@ DSH 在正式评测前进行了大量离线开发实验（`research/`、`experim
 
 - 核对 SDK 清单 `SHA256SUMS` 全部 19 个文件与 `sdk-blackbox@e103ab7` 逐字节一致。
 - 核对 `v0`（2 文件）、`v1`（9 文件）冻结快照与账本哈希全部吻合，最终目录 `bots/v1` 与 `v1` 冻结快照逐文件一致。公开版中 `bot.json` 的作者字段已脱敏为 `USR`（本机未脱敏原件已按账本哈希复核一致）。
-- 逐局核对 481 次启动：0 次违规传入 `--timeout-ms`（全程默认 25 ms），481/481 局均存在非空 `.ttrep` 录像，工具累计 814.884 秒。[逐组核对结果](DSH/reconciled.json)
-- **耗时与用量**：北京时间 22:26:24–23:08:35（42 分 11 秒，因账户余额不足中断）+ 断点续跑 23:17:54–次日 00:11:38（53 分 44 秒），有效运行约 **95 分 55 秒**（总跨度 105 分 14 秒）。主会话 CLI 状态事件（616 次）累计未命中缓存输入 1,359,876、缓存命中 267,504,640（总输入 268,864,516）、输出 779,862 token；10 个子会话原生记录不含独立 token 字段。[用量记录](DSH/usage.json)
-- **复用方式**：将 [DSH/bot](DSH/bot/) 放入对应 SDK 目录（如 `bots/v1/`），在目录内运行 `node bot.js`（Node.js 内置模块 + 随源码保存的官方 `sim.wasm` / `sim_client.js`）。完整工作目录与会话见 [完整记录/DSH](完整记录/DSH/)。
+- 逐局核对 481 次启动：0 次违规传入 `--timeout-ms`（全程默认 25 ms），481/481 局均存在非空 `.ttrep` 录像，工具累计 814.884 秒。[逐组核对结果](完整记录/DeepSeek-V4.1-Flash-1214__max__DSH__Tide-v1__Node/reconciled.json)
+- **耗时与用量**：北京时间 22:26:24–23:08:35（42 分 11 秒，因账户余额不足中断）+ 断点续跑 23:17:54–次日 00:11:38（53 分 44 秒），有效运行约 **95 分 55 秒**（总跨度 105 分 14 秒）。主会话 CLI 状态事件（616 次）累计未命中缓存输入 1,359,876、缓存命中 267,504,640（总输入 268,864,516）、输出 779,862 token；10 个子会话原生记录不含独立 token 字段。[用量记录](完整记录/DeepSeek-V4.1-Flash-1214__max__DSH__Tide-v1__Node/usage.json)
+- **复用方式**：将 [DSH/bot](完整记录/DeepSeek-V4.1-Flash-1214__max__DSH__Tide-v1__Node/bot) 放入对应 SDK 目录（如 `bots/v1/`），在目录内运行 `node bot.js`（Node.js 内置模块 + 随源码保存的官方 `sim.wasm` / `sim_client.js`）。完整工作目录与会话见 [完整记录/DSH](完整记录/DeepSeek-V4.1-Flash-1214__max__DSH__Tide-v1__Node)。

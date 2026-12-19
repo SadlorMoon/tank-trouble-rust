@@ -1,0 +1,10 @@
+{
+  "name": "QW-Tank-v1",
+  "author": "QwenWork",
+  "version": "1.0",
+  "color": "#4C769C",
+  "command": [
+    "python",
+    "bot.py"
+  ]
+}

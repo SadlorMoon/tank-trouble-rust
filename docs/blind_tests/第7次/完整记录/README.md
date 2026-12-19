@@ -4,8 +4,8 @@
 
 | 模型目录 | CLI / 模型 / 思考强度 | Bot 名 · 最佳版 | 启动命令 | 用时 | 账本局数 | 完整评测 | 归档文件 |
 |---|---|---|---|---:|---:|---:|---|
-| `DSH` | DSH · deepseek-flash / max | Tactician · `v7` | `node bot.js` | 15 分 23 秒 | 674 | 7 | [完整对话](DSH/完整对话.md) · [训练经过](DSH/训练经过.md) · [进度记录](DSH/进度记录.md) · [源码](DSH/bot/) · [会话包](DSH/conversation.zip)（155 KB） |
-| `Ember` | OpenCode · muse-ember-1.1-free / max | EmberBot · `v6` | `python bot.py` | 16 分 58 秒 | 764 | 8 | [完整对话](Ember/完整对话.md) · [训练经过](Ember/训练经过.md) · [进度记录](Ember/进度记录.md) · [源码](Ember/bot/) · [会话包](Ember/conversation.zip)（196 KB） |
+| [`DSH`](deepseek-flash__max__DSH__Tactician-v7__Node/) | DSH · deepseek-flash / max | Tactician · `v7` | `node bot.js` | 15 分 23 秒 | 674 | 7 | [完整对话](deepseek-flash__max__DSH__Tactician-v7__Node/完整对话.md) · [训练经过](deepseek-flash__max__DSH__Tactician-v7__Node/训练经过.md) · [进度记录](deepseek-flash__max__DSH__Tactician-v7__Node/进度记录.md) · [源码](deepseek-flash__max__DSH__Tactician-v7__Node/bot/) · [会话包](deepseek-flash__max__DSH__Tactician-v7__Node/conversation.zip)（155 KB） |
+| [`Ember`](muse-ember-1.1-free__max__OpenCode__EmberBot-v6__Python/) | OpenCode · muse-ember-1.1-free / max | EmberBot · `v6` | `python bot.py` | 16 分 58 秒 | 764 | 8 | [完整对话](muse-ember-1.1-free__max__OpenCode__EmberBot-v6__Python/完整对话.md) · [训练经过](muse-ember-1.1-free__max__OpenCode__EmberBot-v6__Python/训练经过.md) · [进度记录](muse-ember-1.1-free__max__OpenCode__EmberBot-v6__Python/进度记录.md) · [源码](muse-ember-1.1-free__max__OpenCode__EmberBot-v6__Python/bot/) · [会话包](muse-ember-1.1-free__max__OpenCode__EmberBot-v6__Python/conversation.zip)（196 KB） |
 
 ## 公开副本与脱敏说明
 
