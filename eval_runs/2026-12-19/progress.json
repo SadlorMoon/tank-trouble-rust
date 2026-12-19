@@ -1,11 +1,11 @@
 {
  "stage": "T4",
- "finished": 50,
- "total": 635,
- "limit": 1,
- "active": 0,
- "polluted_total": 13,
+ "finished": 25,
+ "total": 595,
+ "limit": 2,
+ "active": 1,
+ "polluted_total": 14,
  "slow_bots": [],
- "elapsed_s": 257,
- "updated": "2026-12-19 20:52:58"
+ "elapsed_s": 178,
+ "updated": "2026-12-19 20:57:26"
 }
