@@ -191,6 +191,23 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual(row["exit"], 3)
         self.assertEqual(row["refused"], "saver tier: the 30-minute limit is up")
 
+    def test_saver_final_submission_boundary(self):
+        early = dict(tier="saver", max_minutes=30, used_ms=1_679_999, remaining_ms=120_001)
+        state = self.fresh_state(self.binary)
+        state["versions"]["v0"] = self.obj
+        t.save(self.run/"training.json", state)
+        for args in (["--version", "v0"], ["--resume"]):
+            err = io.StringIO()
+            with patch.object(t, "package_budget", return_value=early), contextlib.redirect_stderr(err):
+                code = t.main(["best", "--run", str(self.run), "--arena", str(self.binary), *args])
+            self.assertEqual(code, 2)
+            self.assertIn("28 分钟", err.getvalue())
+            self.assertEqual(t.load(self.run/"training.json"), state)
+        t.check_submission(dict(early, used_ms=1_680_000, remaining_ms=120_000), "saver")
+        t.check_submission(None, "free")
+        with self.assertRaises(ValueError):
+            t.check_submission(None, "saver")
+
     def test_best_still_records_the_pick_after_the_time_is_up(self):
         state = self.fresh_state(self.binary)
         state["versions"]["v0"] = self.obj

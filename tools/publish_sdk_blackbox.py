@@ -79,7 +79,7 @@ SDK_README = """# Tank Trouble (Pure-4399 v4.0) — Black-Box Bot SDK
 
 包根的 `budget.json` 写着这个包是哪一档（没有这个文件就是普通开发包，不记账）。竞技场每开一局都看它，不管局是训练工具开的、你直接调 `tank_arena` 开的，还是你自己的脚本开的：
 
-- **省钱档** `{"tier":"saver","max_minutes":30,"max_parallel":4}`：限时 30 分钟，从第一次用竞技场（开局、报进度或查 budget）算起；到点后竞技场拒绝开新局（退出码 3），已经开始的局会跑完（多局命令 `--rounds N` 在到点后也会在当前回合结束时停止，不再开启后续回合）。**计时公平规则（起步先开表）**：正式盲测时评测启动器会在启动 AI 前 0 秒自动执行 `./bin/tank_arena.exe budget` 开表；若启动时 `ledger/clock.json` 尚未创建，拿到任务后**第一步必须先执行 `./bin/tank_arena.exe progress 5 "开始读指南并选语言"` 或 `./bin/tank_arena.exe budget` 正式开表**，禁止先离线长时间写代码或跑模拟器自测后再首次调用 `tank_arena`。局数不限，照样记账。最多同时跑 4 局（`train_4399.py` 默认 `--jobs 4`，6～8 人大局自动收敛至 2 并发防挤占），多开的会排队。不准开子代理。**收敛与交付建议**：30 分钟是完整研发预算，剩余时间 > 10 分钟且仍有明显失分项（或不同道具、组队、多人混战仍有短板）时，请优先用 `tank_arena replay` 拆解败局录像继续迭代，勿过早封版；确认收益已封顶或临近时限时再封版交付。
+- **省钱档** `{"tier":"saver","max_minutes":30,"max_parallel":4}`：限时 30 分钟，从第一次用竞技场（开局、报进度或查 budget）算起；到点后竞技场拒绝开新局（退出码 3），已经开始的局会跑完（多局命令 `--rounds N` 在到点后也会在当前回合结束时停止，不再开启后续回合）。**计时公平规则（起步先开表）**：正式盲测时评测启动器会在启动 AI 前 0 秒自动执行 `./bin/tank_arena.exe budget` 开表；若启动时 `ledger/clock.json` 尚未创建，拿到任务后**第一步必须先执行 `./bin/tank_arena.exe progress 5 "开始读指南并选语言"` 或 `./bin/tank_arena.exe budget` 正式开表**，禁止先离线长时间写代码或跑模拟器自测后再首次调用 `tank_arena`。局数不限，照样记账。最多同时跑 4 局（`train_4399.py` 默认 `--jobs 4`，6～8 人大局自动收敛至 2 并发防挤占），多开的会排队。不准开子代理。**交卷限制**：开表后未满 28 分钟禁止交卷、提前结束或空等。持续复盘败局、改进策略并实测，记录每次尝试和结果，允许回退无收益的改动。期间可用 `full` 冻结候选。满 28 分钟后才可用 `best --version` 封版、报 `progress 100` 和提交成果。30 分钟后停止开新局，仍可从已冻结版本中选择最佳版本。
 - **自由档** `{"tier":"free"}`：不限时间、局数和并行，照样记账。
 
 ~~~sh
@@ -1434,13 +1434,13 @@ Windows 使用根目录的 `省钱档/` 或 `自由档/`。Linux 使用 `linux/�
 
 ## Linux 快速上手
 
-[下载 Linux 版及内置 Go 和 Zig 的离线便携包](https://github.com/SadlorMoon/tank-trouble-rust/releases/tag/sdk-linux-fdb6c7f)。便携包解压后进入 `portable/`，运行 `./build.sh free` 编译自由档 Go 模板，省钱档使用 `./build.sh saver`。首次构建无需联网或另装 Go、GCC。训练脚本另需 Python 3。
+[下载 Linux 版及内置 Go 和 Zig 的离线便携包](https://github.com/SadlorMoon/tank-trouble-rust/releases/tag/sdk-saver-28min)。便携包解压后进入 `portable/`，运行 `./build.sh free` 编译自由档 Go 模板，省钱档使用 `./build.sh saver`。首次构建无需联网或另装 Go、GCC。训练脚本另需 Python 3。
 
 使用普通包时，进入对应档位运行 `sha256sum -c SHA256SUMS`。若 ZIP 解压后丢失执行权限，先运行 `chmod +x bin/tank_arena`。正式训练前以 `./bin/tank_arena budget` 开表。Go 模板需要 cgo 与 C 编译器。
 
 ## 两档规则
 
-- `省钱档/`：限时 30 分钟，从 AI 第一次用竞技场算起，到点后不能再开新局（正在跑的局会跑完）；局数不限，最多同时跑 4 局，不准开子代理。用来横向比较模型。
+- `省钱档/`：限时 30 分钟，从 AI 第一次用竞技场算起，到点后不能再开新局（正在跑的局会跑完）；局数不限，最多同时跑 4 局，不准开子代理。用来横向比较模型。开表后未满 28 分钟禁止交卷、提前结束或空等。持续复盘败局、改进策略并实测，记录每次尝试和结果，允许回退无收益的改动。期间可用 `full` 冻结候选。满 28 分钟后才可用 `best --version` 封版、报 `progress 100` 和提交成果。30 分钟后停止开新局，仍可从已冻结版本中选择最佳版本。
 - `自由档/`：时间、局数、子代理都不限，竞技场只记账。
 
 ## Windows 使用方法

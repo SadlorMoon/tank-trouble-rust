@@ -81,6 +81,8 @@ pub struct Status {
     /// When the clock started; `None` before the first use of the arena.
     pub started_ms: Option<u64>,
     pub used_ms: u64,
+    /// Zero when final submission is open. The 30-minute saver tier reserves 28 minutes for iteration.
+    pub submission_wait_ms: u64,
     /// Time left under the limit; 0 once it is up.
     pub remaining_ms: Option<u64>,
 }
@@ -332,6 +334,7 @@ impl Ledger {
             max_parallel: parallel,
             started_ms,
             used_ms,
+            submission_wait_ms: if minutes == Some(30) { (28 * 60_000_u64).saturating_sub(used_ms) } else { 0 },
             remaining_ms: minutes.map(|m| (m * 60_000).saturating_sub(used_ms)),
         }
     }
@@ -461,6 +464,12 @@ impl Ledger {
             .take(MAX_NOTE_CHARS)
             .collect();
         self.start_clock()?;
+        if percent == 100 {
+            let wait = self.status().submission_wait_ms;
+            if wait > 0 {
+                return Err(format!("省钱档满 28 分钟才能交卷，还需 {} 秒。请继续复盘、改进和实测。", wait.div_ceil(1000)));
+            }
+        }
         let value = serde_json::json!({
             "unix_ms": now_ms(),
             "percent": percent,
@@ -678,6 +687,10 @@ mod tests {
         assert_eq!(ledger.status().started_ms, Some(started), "it starts once");
         let s = ledger.status_at(started + 12 * 60_000);
         assert_eq!((s.used_ms, s.remaining_ms), (12 * 60_000, Some(18 * 60_000)));
+        assert_eq!(ledger.status_at(started + 1_679_999).submission_wait_ms, 1);
+        assert_eq!(ledger.status_at(started + 1_680_000).submission_wait_ms, 0);
+        ledger.record_progress(99, "iterating").unwrap();
+        assert!(ledger.record_progress(100, "done").unwrap_err().contains("28"));
         // Games are not limited, only recorded.
         let t = ledger.begin_game(&start(500)).unwrap();
         ledger.finish_game(t, &GameEnd::default()).unwrap();

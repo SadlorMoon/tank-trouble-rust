@@ -418,6 +418,13 @@ mod tests {
         let at = |now| card(&dir, now).map(|c| chip(&c, now)).unwrap();
         assert_eq!(at(start + 60_000).0, "live");
         assert_eq!(at(start + 31 * 60_000), ("stop", "限时已到".to_string()));
+        assert!(ledger.record_progress(100, "early").is_err());
+        let old = start - 28 * 60_000;
+        fs::write(
+            dir.join(LEDGER_DIR).join(crate::ledger::CLOCK_FILE),
+            serde_json::json!({"started_unix_ms": old}).to_string(),
+        )
+        .unwrap();
         ledger.record_progress(100, "done").unwrap();
         assert_eq!(at(start + 31 * 60_000).1, "AI 报已完成");
         // The estimate follows the AI's pace but never runs past the limit.

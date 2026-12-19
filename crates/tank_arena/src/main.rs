@@ -669,8 +669,13 @@ fn print_status(ledger: &Ledger) {
         } else {
             println!("up to {slots} games in parallel: extra arenas wait for a free slot");
         }
-        if s.remaining_ms.is_some_and(|rem| rem > 10 * 60 * 1000) {
-            println!("tip: 剩余时间仍充裕（> 10 分钟），如仍有失分项请继续拆解 replay 录像迭代，勿过早封版。");
+        if s.submission_wait_ms > 0 {
+            println!(
+                "省钱档满 28 分钟才能交卷，还需 {} 秒。请继续复盘、改进和实测，不得空等。",
+                s.submission_wait_ms.div_ceil(1000)
+            );
+        } else if s.max_minutes == Some(30) {
+            println!("已满 28 分钟，可以封版交卷。");
         }
     }
     println!("diary: {}", ledger.diary_path().display());
