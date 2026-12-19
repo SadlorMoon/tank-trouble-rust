@@ -4,7 +4,7 @@
 set -eu
 [ "$#" -eq 4 ] || exit 2
 base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-tmp=$(mktemp -d)
+tmp=$(mktemp -d "$PWD/.tank-go.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 dst="$tmp/portable"
 mkdir -p "$dst/toolchain"
@@ -18,7 +18,7 @@ for tier in saver free; do
     shift
 done
 tar xzf "$1" -C "$dst/toolchain"
-unzip -q "$2" -d "$dst/toolchain"
+unzip -qo "$2" -d "$dst/toolchain"
 for file in build.sh go.sh tank-zig-cc README.md; do
     cp "$base/$file" "$dst/"
 done
