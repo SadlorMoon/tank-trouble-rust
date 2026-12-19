@@ -5,6 +5,11 @@ Blind-test releases put two such directories on that one branch, 省钱档/
 (--tier saver) and 自由档/ (--tier free); --branch-root writes the short README
 and the 看进度.bat (one progress page for every run on the computer) beside them.
 
+Linux x86-64: python3 tools/publish_sdk_blackbox.py --platform linux --build --tier saver --out out/saver
+Repeat with --tier free and a new output directory. For cross builds pass --arena,
+--native and --rules-arena from the same source revision. Ship the directory in
+a tar archive preserving bin/tank_arena mode 0755. Go requires cgo on Linux.
+
 Contents exported:
   - README.md + SHA256SUMS (exact package manifest)
   - budget.json                (only with --tier: training package, saver or free)
@@ -1411,6 +1416,9 @@ PAYLOAD = frozenset({
     "tools/_common.py", "tools/eval_4399_bot.py",
     "tools/weapon_drills.py", "tools/cricket_tournament.py", "tools/train_4399.py",
 })
+LINUX_PAYLOAD = (PAYLOAD - {"bin/tank_arena.exe", "sdk/tank_sim.dll"}) | {
+    "bin/tank_arena", "sdk/libtank_sim.so",
+}
 MANIFEST = "SHA256SUMS"
 # A training package also carries budget.json; the two tiers differ only in this file (T23).
 BUDGET = "budget.json"
@@ -1420,14 +1428,22 @@ TIERS = {
 }
 
 # Beside the two tier folders on the branch (user-facing; never inside a package the AI gets).
-BRANCH_README = """# 坦克动荡 Bot SDK（黑盒包，Windows x64）
+BRANCH_README = """# 坦克动荡 Bot SDK（黑盒包，Windows x64 与 Linux x86-64）
 
-这里有两个文件夹，是同一份 SDK，只差各自根目录里的 `budget.json`：
+Windows 使用根目录的 `省钱档/` 或 `自由档/`。Linux 使用 `linux/省钱档/` 或 `linux/自由档/`。同平台两个档位只差预算配置和相应的校验清单。
+
+## Linux 快速上手
+
+[下载 Linux 版及内置 Go 和 Zig 的离线便携包](https://github.com/SadlorMoon/tank-trouble-rust/releases/tag/sdk-linux-fdb6c7f)。便携包解压后进入 `portable/`，运行 `./build.sh free` 编译自由档 Go 模板，省钱档使用 `./build.sh saver`。首次构建无需联网或另装 Go、GCC。训练脚本另需 Python 3。
+
+使用普通包时，进入对应档位运行 `sha256sum -c SHA256SUMS`。若 ZIP 解压后丢失执行权限，先运行 `chmod +x bin/tank_arena`。正式训练前以 `./bin/tank_arena budget` 开表。Go 模板需要 cgo 与 C 编译器。
+
+## 两档规则
 
 - `省钱档/`：限时 30 分钟，从 AI 第一次用竞技场算起，到点后不能再开新局（正在跑的局会跑完）；局数不限，最多同时跑 4 局，不准开子代理。用来横向比较模型。
 - `自由档/`：时间、局数、子代理都不限，竞技场只记账。
 
-怎么用：
+## Windows 使用方法
 
 1. 把其中**一个**文件夹整个拷到一个全新的空目录（建议非 `Desktop` 的普通本地目录，例如 `C:\\tank-runs\\blind-xxx`）。
 2. **开始前 0 秒开表（省钱档强烈建议）**：在发提示词给 AI 前，先在新目录里跑一次 `.\\bin\\tank_arena.exe budget` 正式写入 `ledger/clock.json` 开表，避免模型先离线写代码或调模拟器很久再第一次调用竞技场而多占墙钟时间。
@@ -1465,7 +1481,8 @@ def write_branch_root(directory: Path) -> None:
 
 
 def package_payload(directory: Path) -> frozenset[str]:
-    return PAYLOAD | {BUDGET} if (directory / BUDGET).exists() else PAYLOAD
+    base = LINUX_PAYLOAD if (directory / "bin/tank_arena").exists() else PAYLOAD
+    return base | {BUDGET} if (directory / BUDGET).exists() else base
 
 
 def check_budget(directory: Path) -> None:
@@ -1505,7 +1522,16 @@ def check_tree(directory: Path, expected: frozenset[str]) -> None:
 
 
 def check_binary(directory: Path, payload: frozenset[str]) -> None:
-    # Only Windows x64 PE executables are supported by the Black-Box SDK.
+    if "bin/tank_arena" in payload:
+        for name in ("bin/tank_arena", "sdk/libtank_sim.so"):
+            with (directory / name).open("rb") as f:
+                header = f.read(64)
+            kinds = (2, 3) if name.startswith("bin/") else (3,)
+            if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01"
+                    or int.from_bytes(header[16:18], "little") not in kinds
+                    or header[18:20] != b"\x3e\x00"):
+                raise ValueError(f"unexpected SDK executable format for {name}; expected Linux x86-64 ELF")
+        return
     path = directory / "bin/tank_arena.exe"
     with path.open("rb") as f:
         header = f.read(64)
@@ -1546,24 +1572,51 @@ def copy_lf(src: Path, dst: Path) -> None:
     dst.write_bytes(src.read_bytes().replace(b"\r\n", b"\n"))
 
 
+def linux_text(text: str) -> str:
+    text = "".join(line for line in text.splitlines(keepends=True)
+                   if not line.startswith(("- Windows PowerShell", "//   MSVC cl")))
+    text = "".join(line.split("Windows 下建议把训练包")[0] + "请在可写且允许执行的目录解压。\n"
+                   if "Windows 下建议把训练包" in line else line for line in text.splitlines(keepends=True))
+    for before, after in (
+        ("Windows x64", "Linux x86-64"), ("tank_sim.dll", "libtank_sim.so"),
+        ("compiled .exe", "compiled binary"), ("MinGW g++", "GNU g++"),
+        ("-std=c++17 -static", "-std=c++17"), ("-o my_cpp_bot\n", "-o my_cpp_bot -ldl\n"),
+        ("zero cgo", "cgo enabled"), ("syscall.NewLazyDLL", "dlopen"),
+        ("**Windows 提示**", "**Linux 提示**"),
+        ("若系统默认 `python` 指向 Microsoft Store 占位程序，请使用 `py -3` 或完整 Python 路径。", "请使用 `python3`。"),
+        ('--source templates/python --cmd "python starter_bot.py"',
+         '--source mybot --cmd "python3 bot.py"'),
+        ("python tools/", "python3 tools/"), ("python templates/", "python3 templates/"),
+        ("python bot.py", "python3 bot.py"), ("python example.py", "python3 example.py"),
+        (".exe", ""), ('"python",', '"python3",'),
+        ("零 cgo", "需要 cgo 和 C 编译器"), ("zero-cgo", "cgo"),
+        ("纯标准库 `dlopen`", "`dlopen`"),
+    ):
+        text = text.replace(before, after)
+    return text
+
+
 def assemble(root: Path, out: Path, arena: Path | None = None,
-             rules_arena: Path | None = None, tier: str | None = None) -> None:
-    # Windows x64 Black-Box SDK only.
+             rules_arena: Path | None = None, tier: str | None = None, *,
+             platform: str = "windows", native: Path | None = None) -> None:
+    if platform not in ("windows", "linux"):
+        raise ValueError("unsupported platform")
+    linux = platform == "linux"
     if tier is not None and tier not in TIERS:
         raise ValueError(f"unsupported training tier: {tier}")
-    name = "tank_arena.exe"
+    name = "tank_arena" if linux else "tank_arena.exe"
     arena_exe = arena if arena is not None else root / "target" / "release" / name
-    payload = PAYLOAD | {BUDGET} if tier is not None else PAYLOAD
+    payload = (LINUX_PAYLOAD if linux else PAYLOAD) | ({BUDGET} if tier is not None else set())
     engine = root / "crates/tank_arena/assets/bots/engine.b64"
     if engine.is_file() and engine.read_bytes().strip()[:128] in arena_exe.read_bytes():
         raise ValueError("full game binary is not publishable; rebuild tank_arena --no-default-features")
     sim_wasm = root / "sdk" / "sim.wasm"
-    sim_native_name = "tank_sim.dll"
-    sim_native = root / "sdk" / sim_native_name
+    sim_native_name = "libtank_sim.so" if linux else "tank_sim.dll"
+    sim_native = native or (arena_exe.with_name("libtank_sim_wasm.so") if linux else root / "sdk" / sim_native_name)
     sim_header = root / "sdk" / "tank_sim.h"
     sim_client = root / "sdk" / "sim_client.py"
     sim_client_rs = root / "sdk" / "sim_client.rs"
-    sim_client_go = root / "sdk" / "sim_client.go"
+    sim_client_go = root / "sdk" / ("sim_client_linux.go" if linux else "sim_client.go")
     sim_client_lua = root / "sdk" / "sim_client.lua"
     lua_json = root / "sdk" / "json.lua"
     cpp_json_hpp = root / "sdk" / "cpp" / "json.hpp"
@@ -1659,11 +1712,28 @@ def assemble(root: Path, out: Path, arena: Path | None = None,
     for tool_name in ("train_4399.py", "_common.py", "weapon_drills.py", "eval_4399_bot.py", "cricket_tournament.py"):
         raw_tool = (root / "tools" / "benchmarks" / tool_name).read_text(encoding="utf-8")
         cleaned_tool = sanitize_blackbox_doc(raw_tool).replace('opponent="dummy"', 'opponent="laika"')
+        if linux:
+            cleaned_tool = cleaned_tool.replace("python bot.py", "python3 bot.py")
         write_lf(out / "tools" / tool_name, cleaned_tool)
 
     # 5. Training tier (T23): the arena reads it for every game; absent = plain package.
     if tier is not None:
         write_lf(out / BUDGET, TIERS[tier])
+
+    if linux:
+        (out / "bin" / name).chmod(0o755)
+        for relative in ("README.md", "docs/BOT_SDK_4399.md", "templates/cpp/starter_bot.cpp",
+                         "templates/python/starter_bot.py", "templates/rust/src/main.rs",
+                         "templates/go/main.go", "templates/luajit/starter_bot.lua",
+                         "templates/python/bot.json", "templates/cpp/bot.json",
+                         "templates/rust/bot.json", "templates/go/bot.json"):
+            path = out / relative
+            text = linux_text(path.read_text(encoding="utf-8"))
+            if relative == "README.md":
+                text = text.replace("python3 tools/train_4399.py full --run runs/sample",
+                                    "# 先在 mybot/ 实现自己的 bot.py，复制 sdk/sim_client.py 和 sdk/libtank_sim.so 进去。"
+                                    "官方模板原件不能直接参训。\npython3 tools/train_4399.py full --run runs/sample")
+            write_lf(path, text)
 
     # No omissions, extra paths, or stale files can enter the manifest.
     check_tree(out, payload)
@@ -1680,7 +1750,8 @@ def require_empty(out: Path) -> None:
 
 
 def publish(root: Path, out: Path, arena: Path | None = None,
-            rules_arena: Path | None = None, tier: str | None = None) -> None:
+            rules_arena: Path | None = None, tier: str | None = None, *,
+            platform: str = "windows", native: Path | None = None) -> None:
     # A sibling temporary directory keeps the final rename on the same volume.
     # Do not remove, overlay or clean a user's existing files (including .git).
     require_empty(out)
@@ -1688,7 +1759,7 @@ def publish(root: Path, out: Path, arena: Path | None = None,
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=".sdk-stage-") as tmp:
         stage = Path(tmp) / "package"
         stage.mkdir()
-        assemble(root, stage, arena, rules_arena, tier)
+        assemble(root, stage, arena, rules_arena, tier, platform=platform, native=native)
         require_empty(out)
         existed = out.exists()
         if existed:
@@ -1716,28 +1787,35 @@ def remapped_env(root: Path, environ: dict[str, str], sysroot: Path) -> dict[str
     return env
 
 
-def build_release_arena(root: Path, target: str | None) -> Path:
-    if target and (not target.startswith("x86_64-") or "windows" not in target):
+def build_release_arena(root: Path, target: str | None, platform: str = "windows") -> Path:
+    linux = platform == "linux"
+    if linux and target and target != "x86_64-unknown-linux-gnu":
+        raise ValueError("expected x86_64-unknown-linux-gnu")
+    if not linux and target and (not target.startswith("x86_64-") or "windows" not in target):
         raise ValueError("target triple must be a Windows x86_64 target")
-    if not target and not sys.platform.startswith("win"):
+    if not target and not sys.platform.startswith("linux" if linux else "win"):
         raise ValueError("cross compilation needs --target and a host --rules-arena")
     sysroot = subprocess.check_output([os.environ.get("RUSTC", "rustc"), "--print", "sysroot"],
                                       cwd=root, text=True).strip()
     env = remapped_env(root, dict(os.environ), Path(sysroot))
     cmd = ["cargo", "build", "--locked", "--release", "-p", "tank_arena", "--no-default-features"]
+    if linux:
+        cmd += ["-p", "tank_sim_wasm"]
     if target:
         cmd += ["--target", target]
     subprocess.run(cmd, cwd=root, env=env, check=True)
     directory = root / env.get("CARGO_TARGET_DIR", "target")
-    return directory / (target or "") / "release" / "tank_arena.exe"
+    return directory / (target or "") / "release" / ("tank_arena" if linux else "tank_arena.exe")
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Assemble/verify a Windows x64 black-box SDK without touching git")
+    parser = argparse.ArgumentParser(description="Assemble/verify a Windows or Linux x64 black-box SDK without touching git")
     parser.add_argument("--out", required=True, type=Path, help="New or empty output directory")
     parser.add_argument("--verify", action="store_true", help="Only verify an existing package and SHA256SUMS")
     parser.add_argument("--build", action="store_true", help="Build the Laika-only SDK CLI with path remapping before packaging")
-    parser.add_argument("--target", help="Optional x86_64 Windows cargo triple for --build (use --rules-arena for cross builds)")
+    parser.add_argument("--platform", choices=("windows", "linux"), help="Target platform (default Windows, auto-detect on verify)")
+    parser.add_argument("--native", type=Path, help="Native simulator library to package")
+    parser.add_argument("--target", help="Optional x86_64 cargo triple for --build (use --rules-arena for cross builds)")
     parser.add_argument("--arena", type=Path, help="Exact release binary to ship")
     parser.add_argument("--rules-arena", type=Path, help="Cross packaging only: host release binary built from the same source to export rules")
     parser.add_argument("--tier", choices=tuple(TIERS), help="Training package: add budget.json (saver = 30 minutes, up to 4 parallel games; free = no limits)")
@@ -1752,13 +1830,16 @@ def main() -> int:
         if args.build and (args.arena or args.verify) or args.target and not args.build:
             raise ValueError("choose either --build [--target], --arena, or --verify")
         root = Path(__file__).resolve().parent.parent
+        platform = args.platform or "windows"
         if args.build:
-            args.arena = build_release_arena(root, args.target)
+            args.arena = build_release_arena(root, args.target, platform)
         if args.verify:
             verify(args.out)
+            if args.platform and (args.out / "bin/tank_arena").exists() != (platform == "linux"):
+                raise ValueError("SDK platform mismatch")
         else:
             publish(Path(__file__).resolve().parent.parent, args.out, args.arena, args.rules_arena,
-                    args.tier)
+                    args.tier, platform=platform, native=args.native)
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

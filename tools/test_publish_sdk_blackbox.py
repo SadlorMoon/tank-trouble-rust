@@ -39,6 +39,31 @@ class BlackboxPackageTests(unittest.TestCase):
         rules.start()
         self.addCleanup(rules.stop)
 
+    def test_linux_tiers_and_native_architecture(self):
+        release = self.root / "target/release"
+        elf = bytearray(64)
+        elf[:7] = b"\x7fELF\x02\x01\x01"
+        elf[16:20] = b"\x03\x00\x3e\x00"
+        (release / "tank_arena").write_bytes(elf)
+        (release / "libtank_sim_wasm.so").write_bytes(elf)
+        (self.root / "sdk/sim_client_linux.go").write_text("// linux cgo\n", encoding="utf-8")
+        for tier in sdk.TIERS:
+            out = self.out / tier
+            sdk.publish(self.root, out, platform="linux", tier=tier)
+            sdk.verify(out)
+            self.assertEqual(sdk.package_payload(out), sdk.LINUX_PAYLOAD | {sdk.BUDGET})
+            self.assertIn("python3", (out / "templates/python/bot.json").read_text())
+            self.assertIn("linux cgo", (out / "templates/go/sim_client.go").read_text())
+            for lang in ("cpp", "go", "rust"):
+                self.assertNotIn(".exe", (out / f"templates/{lang}/bot.json").read_text())
+        for name in ("bin/tank_arena", "sdk/libtank_sim.so"):
+            with self.subTest(name=name):
+                path = out / name
+                path.write_bytes(elf[:18] + b"\xb7\x00" + elf[20:])
+                with self.assertRaisesRegex(ValueError, "Linux x86-64"):
+                    sdk.check_binary(out, sdk.LINUX_PAYLOAD)
+                path.write_bytes(elf)
+
     def test_release_path_remapping_handles_spaces_and_preserves_cross_flags(self):
         env=sdk.remapped_env(self.root, {"CARGO_HOME": str(self.root/"cargo home"), "RUSTFLAGS":"--test-flag"},
                              self.root/"rust sdk")
