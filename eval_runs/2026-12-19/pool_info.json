@@ -1,0 +1,633 @@
+{
+"b11_01": {
+"src": "DeepSeek-V4.1-Flash-1214__max__DSH__R11-DSH__Python",
+"round": "第11次",
+"model": "DeepSeek-V4.1-Flash-1214",
+"effort": "max",
+"harness": "DSH",
+"name": "R11-DSH",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b12_01": {
+"src": "muse-ember-1.1-free__max__OpenCode__R12-Ember__Python",
+"round": "第12次",
+"model": "muse-ember-1.1-free",
+"effort": "max",
+"harness": "OpenCode",
+"name": "R12-Ember",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b3_01": {
+"src": "gpt-6.2-sol__ultra__Codex-CLI__折线-v3__Python",
+"round": "第3次",
+"model": "gpt-6.2-sol",
+"effort": "ultra",
+"harness": "Codex-CLI",
+"name": "折线-v3",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b4_01": {
+"src": "DeepSeek-V4.1-Flash-1214__max__DSH__Tide-v1__Node",
+"round": "第4次",
+"model": "DeepSeek-V4.1-Flash-1214",
+"effort": "max",
+"harness": "DSH",
+"name": "Tide-v1",
+"lang": "Node",
+"cmd": [
+"node",
+"bot.js"
+]
+},
+"b4_02": {
+"src": "gpt-6.2-sol__ultra__Codex-CLI__越墙-v4__Node",
+"round": "第4次",
+"model": "gpt-6.2-sol",
+"effort": "ultra",
+"harness": "Codex-CLI",
+"name": "越墙-v4",
+"lang": "Node",
+"cmd": [
+"node",
+"bot.js"
+]
+},
+"b4_03": {
+"src": "muse-ember-1.1-free__max__OpenCode__EmberTank-v3__Python",
+"round": "第4次",
+"model": "muse-ember-1.1-free",
+"effort": "max",
+"harness": "OpenCode",
+"name": "EmberTank-v3",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b5_01": {
+"src": "Qwen3.8-Flash__adaptive+max__Qoder-CN__Forge-v3__Node",
+"round": "第5次",
+"model": "Qwen3.8-Flash",
+"effort": "adaptive+max",
+"harness": "Qoder-CN",
+"name": "Forge-v3",
+"lang": "Node",
+"cmd": [
+"node",
+"bot.js"
+]
+},
+"b5_02": {
+"src": "deepseek-flash__max__DSH__BaoFeng-v3__Node",
+"round": "第5次",
+"model": "deepseek-flash",
+"effort": "max",
+"harness": "DSH",
+"name": "BaoFeng-v3",
+"lang": "Node",
+"cmd": [
+"node",
+"bot.js"
+]
+},
+"b5_03": {
+"src": "deepseek-v4.1-flash__max__WorkBuddy-Intl__TankBot-v1__Rust",
+"round": "第5次",
+"model": "deepseek-v4.1-flash",
+"effort": "max",
+"harness": "WorkBuddy-Intl",
+"name": "TankBot-v1",
+"lang": "Rust",
+"cmd": [
+"./bot.exe"
+]
+},
+"b5_04": {
+"src": "gemini-4-neon-medium__medium__Antigravity-CLI__NeonTank-v4__Rust",
+"round": "第5次",
+"model": "gemini-4-neon-medium",
+"effort": "medium",
+"harness": "Antigravity-CLI",
+"name": "NeonTank-v4",
+"lang": "Rust",
+"cmd": [
+"./neon_tank.exe"
+]
+},
+"b5_05": {
+"src": "gpt-6.2-sol__max__Codex-CLI__回廊-v3__Node",
+"round": "第5次",
+"model": "gpt-6.2-sol",
+"effort": "max",
+"harness": "Codex-CLI",
+"name": "回廊-v3",
+"lang": "Node",
+"cmd": [
+"node",
+"bot.js"
+]
+},
+"b5_06": {
+"src": "hy4flash-free__max__WorkBuddy-Intl__Hy-Bot-v2__Python",
+"round": "第5次",
+"model": "hy4flash-free",
+"effort": "max",
+"harness": "WorkBuddy-Intl",
+"name": "Hy-Bot-v2",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b5_07": {
+"src": "mimo-v2.6-pro__max__WorkBuddy-CN__钢拳-v1__Python",
+"round": "第5次",
+"model": "mimo-v2.6-pro",
+"effort": "max",
+"harness": "WorkBuddy-CN",
+"name": "钢拳-v1",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b5_08": {
+"src": "muse-ember-1.1-free__max__OpenCode__EmberTank-v3__Python",
+"round": "第5次",
+"model": "muse-ember-1.1-free",
+"effort": "max",
+"harness": "OpenCode",
+"name": "EmberTank-v3",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b6_01": {
+"src": "deepseek-flash__max__DSH__TankFox-v4__Python",
+"round": "第6次",
+"model": "deepseek-flash",
+"effort": "max",
+"harness": "DSH",
+"name": "TankFox-v4",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b6_02": {
+"src": "deepseek-v4.1-flash__max__WorkBuddy-Intl__BulletThink-v3__Python",
+"round": "第6次",
+"model": "deepseek-v4.1-flash",
+"effort": "max",
+"harness": "WorkBuddy-Intl",
+"name": "BulletThink-v3",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b6_03": {
+"src": "gpt-6.2-sol__max__Codex-CLI__折线-v6__Node",
+"round": "第6次",
+"model": "gpt-6.2-sol",
+"effort": "max",
+"harness": "Codex-CLI",
+"name": "折线-v6",
+"lang": "Node",
+"cmd": [
+"node",
+"bot.js"
+]
+},
+"b6_04": {
+"src": "muse-ember-1.1-free__max__OpenCode__EmberBot-v4__Python",
+"round": "第6次",
+"model": "muse-ember-1.1-free",
+"effort": "max",
+"harness": "OpenCode",
+"name": "EmberBot-v4",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b7_01": {
+"src": "deepseek-flash__max__DSH__Tactician-v7__Node",
+"round": "第7次",
+"model": "deepseek-flash",
+"effort": "max",
+"harness": "DSH",
+"name": "Tactician-v7",
+"lang": "Node",
+"cmd": [
+"node",
+"bot.js"
+]
+},
+"b7_02": {
+"src": "muse-ember-1.1-free__max__OpenCode__EmberBot-v6__Python",
+"round": "第7次",
+"model": "muse-ember-1.1-free",
+"effort": "max",
+"harness": "OpenCode",
+"name": "EmberBot-v6",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b8_01": {
+"src": "deepseek-flash__max__DSH__IronTortoise-v10__Node",
+"round": "第8次",
+"model": "deepseek-flash",
+"effort": "max",
+"harness": "DSH",
+"name": "IronTortoise-v10",
+"lang": "Node",
+"cmd": [
+"node",
+"bot.js"
+]
+},
+"b9_01": {
+"src": "muse-ember-1.1-free__max__OpenCode__EmberOne-v6__Node",
+"round": "第9次",
+"model": "muse-ember-1.1-free",
+"effort": "max",
+"harness": "OpenCode",
+"name": "EmberOne-v6",
+"lang": "Node",
+"cmd": [
+"node",
+"bot.js"
+]
+},
+"b20261219_01": {
+"src": "Claude-版本未知__未知__未知__ProbeDodger__Python",
+"round": "补档-20261219",
+"model": "Claude-版本未知",
+"effort": "未知",
+"harness": "未知",
+"name": "ProbeDodger",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b20261219_02": {
+"src": "deepseek-flash__max__DSH__TankFox-v3__Python",
+"round": "补档-20261219",
+"model": "deepseek-flash",
+"effort": "max",
+"harness": "DSH",
+"name": "TankFox-v3",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b20261219_03": {
+"src": "gemini-helium-medium__medium__Antigravity__HeliumTank-v6__Python",
+"round": "补档-20261219",
+"model": "gemini-helium-medium",
+"effort": "medium",
+"harness": "Antigravity",
+"name": "HeliumTank-v6",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b20261219_04": {
+"src": "gpt-5.6-luna__max__未知__Luna-Tactical-v5__Python",
+"round": "补档-20261219",
+"model": "gpt-5.6-luna",
+"effort": "max",
+"harness": "未知",
+"name": "Luna-Tactical-v5",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b20261219_05": {
+"src": "gpt-6-astra__max__未知__镜线-v11__Node",
+"round": "补档-20261219",
+"model": "gpt-6-astra",
+"effort": "max",
+"harness": "未知",
+"name": "镜线-v11",
+"lang": "Node",
+"cmd": [
+"node",
+"bot.js"
+]
+},
+"b20261219_06": {
+"src": "gpt-6-luna__max__未知__Luna-v4__Python",
+"round": "补档-20261219",
+"model": "gpt-6-luna",
+"effort": "max",
+"harness": "未知",
+"name": "Luna-v4",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b20261219_07": {
+"src": "gpt-6-sol__max__未知__SolMaze-v15__Python",
+"round": "补档-20261219",
+"model": "gpt-6-sol",
+"effort": "max",
+"harness": "未知",
+"name": "SolMaze-v15",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b20261219_08": {
+"src": "gpt-6.1-sol__max__未知__折角-v12__Node",
+"round": "补档-20261219",
+"model": "gpt-6.1-sol",
+"effort": "max",
+"harness": "未知",
+"name": "折角-v12",
+"lang": "Node",
+"cmd": [
+"node",
+"bot.js"
+]
+},
+"b20261219_09": {
+"src": "gpt-6.1-terra__max__未知__梯间回声-v8__Python",
+"round": "补档-20261219",
+"model": "gpt-6.1-terra",
+"effort": "max",
+"harness": "未知",
+"name": "梯间回声-v8",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b20261219_10": {
+"src": "gpt-6.2-astra__max__未知__折光-v7__Node",
+"round": "补档-20261219",
+"model": "gpt-6.2-astra",
+"effort": "max",
+"harness": "未知",
+"name": "折光-v7",
+"lang": "Node",
+"cmd": [
+"node",
+"bot.js"
+]
+},
+"b20261219_11": {
+"src": "gpt-6.2-sol__max__未知__折影-v10__Node",
+"round": "补档-20261219",
+"model": "gpt-6.2-sol",
+"effort": "max",
+"harness": "未知",
+"name": "折影-v10",
+"lang": "Node",
+"cmd": [
+"node",
+"bot.js"
+]
+},
+"b20261219_12": {
+"src": "未知__未知__QwenWork__QW-Tank-v5__Python",
+"round": "补档-20261219",
+"model": "未知",
+"effort": "未知",
+"harness": "QwenWork",
+"name": "QW-Tank-v5",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b20261219_13": {
+"src": "未知__未知__QwenWork__QW-Tank-v7__Cpp",
+"round": "补档-20261219",
+"model": "未知",
+"effort": "未知",
+"harness": "QwenWork",
+"name": "QW-Tank-v7",
+"lang": "Cpp",
+"cmd": [
+"./bot.exe"
+]
+},
+"b20261219_14": {
+"src": "未知__未知__QwenWork__Sparrow-v3__Python",
+"round": "补档-20261219",
+"model": "未知",
+"effort": "未知",
+"harness": "QwenWork",
+"name": "Sparrow-v3",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b20261219_15": {
+"src": "未知__未知__未知__Aegis-v5__Python",
+"round": "补档-20261219",
+"model": "未知",
+"effort": "未知",
+"harness": "未知",
+"name": "Aegis-v5",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b20261219_16": {
+"src": "未知__未知__未知__ApexTank-Cpp-v6__Cpp",
+"round": "补档-20261219",
+"model": "未知",
+"effort": "未知",
+"harness": "未知",
+"name": "ApexTank-Cpp-v6",
+"lang": "Cpp",
+"cmd": [
+"./bot.exe"
+]
+},
+"b20261219_17": {
+"src": "未知__未知__未知__ApexTank-Linux-v4__Cpp",
+"round": "补档-20261219",
+"model": "未知",
+"effort": "未知",
+"harness": "未知",
+"name": "ApexTank-Linux-v4",
+"lang": "Cpp",
+"cmd": [
+"./bot.exe"
+]
+},
+"b20261219_18": {
+"src": "未知__未知__未知__ApexTank-Python__Python",
+"round": "补档-20261219",
+"model": "未知",
+"effort": "未知",
+"harness": "未知",
+"name": "ApexTank-Python",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b20261219_19": {
+"src": "未知__未知__未知__BFS-v4__Python",
+"round": "补档-20261219",
+"model": "未知",
+"effort": "未知",
+"harness": "未知",
+"name": "BFS-v4",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b20261219_20": {
+"src": "未知__未知__未知__BulletThink__Python",
+"round": "补档-20261219",
+"model": "未知",
+"effort": "未知",
+"harness": "未知",
+"name": "BulletThink",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b20261219_21": {
+"src": "未知__未知__未知__ChampionBot__Python",
+"round": "补档-20261219",
+"model": "未知",
+"effort": "未知",
+"harness": "未知",
+"name": "ChampionBot",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b20261219_22": {
+"src": "未知__未知__未知__Harrier__Node",
+"round": "补档-20261219",
+"model": "未知",
+"effort": "未知",
+"harness": "未知",
+"name": "Harrier",
+"lang": "Node",
+"cmd": [
+"node",
+"bot.js"
+]
+},
+"b20261219_23": {
+"src": "未知__未知__未知__IRONVEIL__Python",
+"round": "补档-20261219",
+"model": "未知",
+"effort": "未知",
+"harness": "未知",
+"name": "IRONVEIL",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b20261219_24": {
+"src": "未知__未知__未知__Navigator__Python",
+"round": "补档-20261219",
+"model": "未知",
+"effort": "未知",
+"harness": "未知",
+"name": "Navigator",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b20261219_25": {
+"src": "未知__未知__未知__Prism-v8__Cpp",
+"round": "补档-20261219",
+"model": "未知",
+"effort": "未知",
+"harness": "未知",
+"name": "Prism-v8",
+"lang": "Cpp",
+"cmd": [
+"./bot.exe"
+]
+},
+"b20261219_26": {
+"src": "未知__未知__未知__Saber__Python",
+"round": "补档-20261219",
+"model": "未知",
+"effort": "未知",
+"harness": "未知",
+"name": "Saber",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+},
+"b20261219_27": {
+"src": "未知__未知__未知__SaverBot-v3__Python",
+"round": "补档-20261219",
+"model": "未知",
+"effort": "未知",
+"harness": "未知",
+"name": "SaverBot-v3",
+"lang": "Python",
+"cmd": [
+"python",
+"bot.py"
+]
+}
+}
