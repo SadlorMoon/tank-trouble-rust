@@ -55,3 +55,7 @@
 {"stage": "A", "a": "b20261219_02", "b": "b6_03", "seed": 7002411, "n": 1, "w": [0, 1], "d": 0, "ticks": 160, "to": [0, 1], "inv": [0, 0], "crash": [null, null], "lat": [5.809, 25.0], "pollution_attempt_solo": false}
 {"stage": "A", "a": "b20261219_17", "b": "b20261219_05", "seed": 7001795, "n": 1, "w": [0, 1], "d": 0, "ticks": 523, "to": [1, 0], "inv": [0, 0], "crash": [null, null], "lat": [25.0, 7.039], "pollution_attempt_solo": false}
 {"stage": "A", "a": "b20261219_22", "b": "b7_01", "seed": 7003049, "n": 1, "w": [1, 0], "d": 0, "ticks": 202, "to": [1, 0], "inv": [0, 0], "crash": [null, null], "lat": [25.0, 7.99], "pollution_attempt_solo": false}
+{"stage": "A", "a": "b5_02", "b": "b20261219_20", "seed": 7003784, "n": 1, "w": [1, 0], "d": 0, "ticks": 472, "to": [0, 1], "inv": [0, 0], "crash": [null, null], "lat": [14.675, 25.0], "pollution_attempt_solo": false}
+{"stage": "A", "a": "b8_01", "b": "b20261219_20", "seed": 7000757, "n": 1, "w": [0, 0], "d": 1, "ticks": 1093, "to": [0, 2], "inv": [0, 0], "crash": [null, null], "lat": [7.964, 25.0], "pollution_attempt_solo": false}
+{"stage": "A", "a": "b20261219_04", "b": "b20261219_22", "seed": 7000655, "n": 1, "w": [0, 0], "d": 1, "ticks": 566, "to": [0, 3], "inv": [0, 0], "crash": [null, null], "lat": [6.33, 25.0], "pollution_attempt_solo": false}
+{"stage": "A", "a": "b20261219_20", "b": "b5_02", "seed": 7000757, "n": 1, "w": [0, 0], "d": 1, "ticks": 1500, "to": [2, 0], "inv": [0, 0], "crash": [null, null], "lat": [25.0, 15.019], "pollution_attempt_solo": false}
